@@ -4,6 +4,7 @@ active records."""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
@@ -22,15 +23,13 @@ _OP_SQL = {"eq": "=", "ne": "!=", "gt": ">", "gte": ">=", "lt": "<", "lte": "<="
 
 
 def _build_record_query(input: Any) -> tuple[str, dict[str, Any]]:
-    """Build (sql, params) for memory.record.query. Pure (no I/O) so the
-    predicate logic is unit-testable. Every value is parameterized; field names
+    """Build (sql, params) for memory.record.query with no time field. Pure (no I/O)
+    so the predicate logic is unit-testable. Every value is parameterized; field names
     are validated against FIELD_RE; ops and states come from fixed allowlists,
     so no caller input is interpolated into SQL.
 
-    Predicates are AND-composed as one `sumIf(...) > 0` HAVING term each over a
-    single record/fields JOIN. A `ne` predicate requires the field to be present
-    with a concrete value that differs from the target (absent/unknown does not
-    satisfy `ne`)."""
+    Predicates are AND-composed as one `sumIf(...) > 0` HAVING term each
+    (`_predicate_terms`) over a single record/fields JOIN."""
     where = [
         "r.org = {org:String}",
         "r.namespace = {ns:String}",
@@ -43,13 +42,38 @@ def _build_record_query(input: Any) -> tuple[str, dict[str, Any]]:
         "schema": input.schema_name,
         "lim": input.limit + 1,
     }
-    if input.as_of is not None:
-        where.append(
-            "(r.valid_at IS NULL OR r.valid_at <= {as_of:DateTime}) "
-            "AND (r.valid_to IS NULL OR r.valid_to >= {as_of:DateTime})"
+    having = _predicate_terms(input, params)
+    if not having:
+        # Zero predicates: plain record scan, no JOIN / GROUP BY needed.
+        sql = (
+            "SELECT toString(r.record_id) AS record_id "
+            "FROM loom.memory_records AS r FINAL "
+            f"WHERE {' AND '.join(where)} "
+            "ORDER BY r.updated_at DESC, r.record_id "
+            "LIMIT {lim:UInt32}"
         )
-        params["as_of"] = input.as_of
+        return sql, params
 
+    sql = (
+        "SELECT toString(r.record_id) AS record_id "
+        "FROM loom.memory_records AS r FINAL "
+        "LEFT JOIN loom.memory_record_fields AS f FINAL "
+        "ON r.org = f.org AND r.namespace = f.namespace "
+        "AND r.schema_name = f.schema_name AND r.record_id = f.record_id "
+        f"WHERE {' AND '.join(where)} "
+        "GROUP BY r.record_id, r.updated_at "
+        f"HAVING {' AND '.join(having)} "
+        "ORDER BY r.updated_at DESC, r.record_id "
+        "LIMIT {lim:UInt32}"
+    )
+    return sql, params
+
+
+def _predicate_terms(input: Any, params: dict[str, Any]) -> list[str]:
+    """One `sumIf(...) > 0` HAVING term for each filter and predicate of `input` over
+    the field rows `f`, with their values bound into `params`. A `ne` predicate requires
+    the field to be present with a concrete value that differs from the target
+    (absent/unknown does not satisfy `ne`)."""
     having: list[str] = []
 
     def _add_positive(field_param: str, value_clause: str) -> None:
@@ -136,31 +160,146 @@ def _build_record_query(input: Any) -> tuple[str, dict[str, Any]]:
                 },
             )
         i += 1
+    return having
 
-    if not having:
-        # Zero predicates: plain record scan, no JOIN / GROUP BY needed.
-        sql = (
-            "SELECT toString(r.record_id) AS record_id "
-            "FROM loom.memory_records AS r FINAL "
-            f"WHERE {' AND '.join(where)} "
-            "ORDER BY r.updated_at DESC, r.record_id "
-            "LIMIT {lim:UInt32}"
-        )
-        return sql, params
 
+# Each record of a schema as it stood at the record bound `k`: `s` is its newest row at
+# or below the bound. The columns go through a tuple because `argMax` skips a null
+# argument, which would take `valid_to` from an older row than `status`. A record
+# first written above the bound is not counted.
+_AS_OF_SOURCE = """
+    SELECT memory_key, record_id,
+           argMaxIf(tuple(memory_id, record_json, status, valid_at, valid_to, tombstoned_at,
+                          created_at, version, user_id), version, version <= {k:UInt64}) AS s,
+           min(version) AS first_version,
+           minIf(version, version > {k:UInt64}) AS next_version,
+           argMax(tombstoned_at IS NOT NULL, version) AS retired_now
+    FROM loom.memory_record_versions FINAL
+    WHERE org = {org:String} AND namespace = {ns:String} AND schema_name = {schema:String}
+    GROUP BY memory_key, record_id
+    HAVING first_version <= {k:UInt64}"""
+
+_AT_K = f"""
+    SELECT memory_key, record_id, s.1 AS memory_id, s.2 AS record_json, s.3 AS status,
+           s.4 AS valid_at, s.5 AS valid_to, s.6 AS tombstoned_at, s.7 AS created_at,
+           s.8 AS version, s.9 AS user_id, first_version, next_version, retired_now
+    FROM ({_AS_OF_SOURCE})"""
+
+# The record that applied at the world time `as_of`, one a logical key: among the records
+# counted at the bound that had started by then, the one first written last. A record
+# with no key is its own logical key.
+_DECIDERS = f"""
+    SELECT * FROM ({_AT_K}) AS a
+    WHERE coalesce(a.valid_at, a.created_at) <= {{as_of:DateTime}}
+    ORDER BY a.first_version DESC, a.record_id DESC
+    LIMIT 1 BY a.memory_key,
+               if(a.memory_key = '', a.record_id, toUUID('00000000-0000-0000-0000-000000000000'))"""
+
+# What `_live_record` serves, at the bound.
+_SERVED_AT_K = _live_record("r.")
+# The decider is served while it holds: a `rejected` or tombstoned one serves nothing,
+# and its end is half-open.
+_SERVED_AS_OF = (
+    "r.status IN ('active', 'superseded') AND r.tombstoned_at IS NULL "
+    "AND (r.valid_to IS NULL OR r.valid_to > {as_of:DateTime})"
+)
+
+# The records whose field rows pass every term. A record's field rows are written once,
+# with it, and only an erasure removes them.
+_FIELDS_PASS = """r.record_id IN (
+        SELECT f.record_id FROM loom.memory_record_fields AS f FINAL
+        WHERE f.org = {org:String} AND f.namespace = {ns:String}
+          AND f.schema_name = {schema:String}
+        GROUP BY f.record_id
+        HAVING """
+
+
+def _build_record_query_at(
+    input: Any, record_ns: int, world: datetime | None
+) -> tuple[str, dict[str, Any]]:
+    """(sql, params) for memory.record.query at the record bound `record_ns`, read from
+    the records' version history. With no `world` a record is served when its state at
+    the bound is what the query with no time field serves; with one, the record that
+    applied at that world time, one a logical key (`_DECIDERS`). Each row carries the
+    version row chosen, whether a later version exists (`since`, `next_version`), and
+    under `world` where its start came from (`valid_basis`). Pure, with every value
+    bound, as `_build_record_query` is."""
+    params: dict[str, Any] = {
+        "org": input.org,
+        "ns": input.namespace,
+        "schema": input.schema_name,
+        "lim": input.limit + 1,
+        "k": int(record_ns),
+    }
+    if world is None:
+        source, served, basis = _AT_K, _SERVED_AT_K, "CAST(NULL AS Nullable(String))"
+    else:
+        source, served = _DECIDERS, _SERVED_AS_OF
+        basis = "if(r.valid_at IS NULL, 'first_write', 'stated')"
+        params["as_of"] = world
+    having = _predicate_terms(input, params)
+    fields = f" AND {_FIELDS_PASS}{' AND '.join(having)})" if having else ""
     sql = (
-        "SELECT toString(r.record_id) AS record_id "
-        "FROM loom.memory_records AS r FINAL "
-        "LEFT JOIN loom.memory_record_fields AS f FINAL "
-        "ON r.org = f.org AND r.namespace = f.namespace "
-        "AND r.schema_name = f.schema_name AND r.record_id = f.record_id "
-        f"WHERE {' AND '.join(where)} "
-        "GROUP BY r.record_id, r.updated_at "
-        f"HAVING {' AND '.join(having)} "
-        "ORDER BY r.updated_at DESC, r.record_id "
+        "SELECT toString(r.record_id) AS rid, r.memory_key AS memory_key, "
+        "ifNull(toString(r.memory_id), '') AS mid, r.record_json AS record_json, "
+        "r.status AS status, r.valid_at AS valid_at, r.valid_to AS valid_to, "
+        "r.version AS version, r.next_version AS next_version, "
+        "r.retired_now AS retired_now, r.user_id AS user_id, "
+        "multiIf(r.next_version = 0, 'current', r.retired_now, 'deleted', 'changed') AS since, "
+        f"{basis} AS valid_basis "
+        f"FROM ({source}) AS r "
+        f"WHERE {served}{fields} "
+        "ORDER BY r.version DESC, r.record_id "
         "LIMIT {lim:UInt32}"
     )
     return sql, params
+
+
+async def record_history_start(
+    org: str,
+    namespace: str,
+    fenced_users: Sequence[str] = (),
+    *,
+    ch: _CHClient | None = None,
+) -> int:
+    """The oldest version stamp the namespace's record history holds; 0 when it holds
+    none. It reads the namespace's whole range of the history, so a caller reads it only
+    when its answer is needed. `fenced_users` are the users an erasure's fence holds,
+    lowercased: their records are left out, as the read drops them."""
+    ch = ch or _default_client()
+    params: dict[str, Any] = {"org": org, "ns": namespace}
+    fenced = ""
+    if fenced_users:
+        fenced = " AND lower(user_id) NOT IN {users:Array(String)}"
+        params["users"] = list(fenced_users)
+    row = await ch.query_one(
+        "SELECT min(version) AS oldest FROM loom.memory_record_versions "
+        f"WHERE org = {{org:String}} AND namespace = {{ns:String}}{fenced}",
+        params,
+    )
+    return int(row["oldest"]) if row else 0
+
+
+async def record_heads(
+    org: str,
+    namespace: str,
+    schema_name: str,
+    records: Sequence[tuple[str, str]],
+    *,
+    ch: _CHClient | None = None,
+) -> dict[str, bool]:
+    """The current row of each of `records`, a `(memory_key, record_id)` each, by record
+    id: whether it is tombstoned. A record with no current row is absent. The pairs
+    complete the table's sort key, so the read is a keyed one."""
+    ch = ch or _default_client()
+    rows = await ch.query_all(
+        "SELECT toString(record_id) AS rid, tombstoned_at IS NOT NULL AS retired "
+        "FROM loom.memory_records FINAL "
+        "WHERE org = {org:String} AND namespace = {ns:String} AND schema_name = {schema:String} "
+        "AND (memory_key, record_id) IN {pairs:Array(Tuple(String, UUID))}",
+        {"org": org, "ns": namespace, "schema": schema_name, "pairs": list(records)},
+    )
+    return {str(r["rid"]): bool(r["retired"]) for r in rows}
 
 
 async def active_record_tally(
@@ -177,3 +316,27 @@ async def active_record_tally(
         params,
     )
     return (int(row["n"]), row["latest"]) if row else (0, None)
+
+
+async def record_field_states(
+    org: str,
+    namespace: str,
+    schema_name: str,
+    record_ids: list[str],
+    *,
+    ch: _CHClient | None = None,
+) -> dict[str, dict[str, str]]:
+    """The state of each field of each of `record_ids`, records of `schema_name`, by
+    record id then field name."""
+    ch = ch or _default_client()
+    rows = await ch.query_all(
+        "SELECT toString(record_id) AS rid, field_name, value_state "
+        "FROM loom.memory_record_fields FINAL "
+        "WHERE org = {org:String} AND namespace = {ns:String} AND schema_name = {schema:String} "
+        "AND record_id IN {ids:Array(UUID)} AND tombstoned_at IS NULL",
+        {"org": org, "ns": namespace, "schema": schema_name, "ids": record_ids},
+    )
+    states: dict[str, dict[str, str]] = {}
+    for row in rows:
+        states.setdefault(str(row["rid"]), {})[str(row["field_name"])] = str(row["value_state"])
+    return states

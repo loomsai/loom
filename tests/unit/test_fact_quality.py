@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from server.memory.api.models_apply import ApplyRow, MemoryApplyOutput
 from server.memory.app.loom_search import answer_first as af
 from server.memory.domain import fact_quality as fq
 
@@ -330,13 +331,12 @@ def test_answer_first_says_why_weak_hits_left(monkeypatch):
 
     monkeypatch.setattr(settings, "mcp_loom_search_precision_floor", 0.37)
     p = _payload({"memory_key": "weak", "namespace": "z", "similarity": 0.2, "source": "fact"})
-    out = af.answer_first(p, "z")
-    assert out["memory"]["results"] == []
-    assert out["withheld"] == {"memory": 1, "reason": "below_precision_floor"}
-    assert "too weak" in af.withheld_note(out)
-    kept = af.answer_first(
-        _payload({"memory_key": "weak", "namespace": "z", "similarity": 0.2}), "z", explain=True
-    )
+    af.answer_first(p, "z")
+    assert p["memory"]["results"] == []
+    assert p["withheld"] == {"memory": 1, "reason": "below_precision_floor"}
+    assert "too weak" in af.withheld_note(p)
+    kept = _payload({"memory_key": "weak", "namespace": "z", "similarity": 0.2})
+    af.answer_first(kept, "z", explain=True)
     assert len(kept["memory"]["results"]) == 1
 
 
@@ -369,9 +369,13 @@ def test_cleanup_apply_labels_with_the_class(monkeypatch):
 
     async def fake(inp):
         seen.append(inp)
-        return type(
-            "O", (), {"matched": len(inp.target.keys), "would_apply": len(inp.target.keys)}
-        )()
+        return MemoryApplyOutput(
+            action=inp.action,
+            dry_run=inp.dry_run,
+            target="keys",
+            matched=len(inp.target.keys),
+            would_apply=len(inp.target.keys),
+        )
 
     monkeypatch.setattr(memory_apply, "handle_memory_apply", fake)
     cands = [
@@ -386,6 +390,67 @@ def test_cleanup_apply_labels_with_the_class(monkeypatch):
         ("fact_quality_junk", "junk:probe"),
     ]
     assert all(i.reason == "junk-class row, not a fact" for i in seen)
+
+
+def test_cleanup_apply_with_execute_previews_and_sends_the_previewed_rows(monkeypatch):
+    """With `execute` each slice is previewed by keys and then enforced by rows: the rows
+    the preview answered as `would_apply`, at the versions it showed. A second call that
+    named keys, or a row the preview refused, would write what no preview showed."""
+    import asyncio
+
+    from server.memory.app import activity_trivia_cleanup as atc
+    from server.memory.app import apply_ops as memory_apply
+
+    seen = []
+    versions = {"a": 2**53 + 1, "b": 12, "locked": 13}
+
+    async def fake(inp):
+        seen.append(inp)
+        out = MemoryApplyOutput(action=inp.action, dry_run=inp.dry_run, target=inp.target.kind)
+        if inp.dry_run:
+            for key in inp.target.keys:
+                status = "refused" if key == "locked" else "would_apply"
+                out.rows.append(ApplyRow(memory_key=key, status=status, version=versions[key]))
+            out.matched, out.would_apply, out.refused = 3, 2, 1
+        else:
+            # "b" moved between the two calls
+            out.matched, out.applied, out.refused = 2, 1, 1
+        return out
+
+    monkeypatch.setattr(memory_apply, "handle_memory_apply", fake)
+    cands = [
+        {"memory_key": key, "agent": "x", "user_id": "u", "session_id": "-"} for key in versions
+    ]
+    totals = asyncio.run(atc.apply("o", "ns", cands, execute=True))
+    preview, enforcing = seen
+    assert (preview.dry_run, preview.target.keys) == (True, ["a", "b", "locked"])
+    assert (enforcing.dry_run, enforcing.target.keys) == (False, None)
+    assert [(r.memory_key, r.version) for r in enforcing.target.rows] == [
+        ("a", versions["a"]),
+        ("b", versions["b"]),
+    ]
+    assert (enforcing.agent, enforcing.user_id, enforcing.action) == ("x", "u", "demote")
+    assert (enforcing.demote, enforcing.reason) == (preview.demote, preview.reason)
+    assert totals == {"groups": 1, "matched": 3, "applied": 1, "would_apply": 0, "refused": 2}
+
+    # A preview with nothing to apply sends no second call.
+    seen.clear()
+    locked = [{"memory_key": "locked", "agent": "x", "user_id": "u", "session_id": "-"}]
+
+    async def all_refused(inp):
+        seen.append(inp)
+        return MemoryApplyOutput(
+            action=inp.action,
+            dry_run=True,
+            target="keys",
+            matched=1,
+            refused=1,
+            rows=[ApplyRow(memory_key="locked", status="refused", version=13)],
+        )
+
+    monkeypatch.setattr(memory_apply, "handle_memory_apply", all_refused)
+    totals = asyncio.run(atc.apply("o", "ns", locked, execute=True))
+    assert len(seen) == 1 and totals["applied"] == 0 and totals["refused"] == 1
 
 
 def test_actor_names_come_from_the_setting(monkeypatch: pytest.MonkeyPatch) -> None:

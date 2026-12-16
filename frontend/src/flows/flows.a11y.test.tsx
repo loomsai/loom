@@ -1,10 +1,14 @@
-import { render, screen } from "../test/rtl";
+import { fireEvent, render, screen, waitFor } from "../test/rtl";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { axeViolations, unlabeledControls } from "../test/axe";
 import { useStore } from "../lib/state";
 import { AddMemoryDialog } from "./AddMemoryDialog";
 import { AddDocumentDialog } from "./AddDocumentDialog";
+import { ApplyReview } from "./ApplyReview";
+import { BulkExpireDialog } from "./BulkExpireDialog";
+import { CopyRuleDialog } from "./CopyRuleDialog";
+import { CopyRulePreviewDialog } from "./CopyRulePreviewDialog";
 import { CopyToNamespaceDialog } from "./CopyToNamespaceDialog";
 import { CreateNamespaceDialog } from "./CreateNamespaceDialog";
 import { EditDocumentMetadataDialog } from "./EditDocumentMetadataDialog";
@@ -24,6 +28,31 @@ vi.mock("../api", async (importOriginal) => {
   return {
     ...actual,
     listMemories: vi.fn(async () => ({ entries: [], truncated: false, total: 0 })),
+    liveRevision: vi.fn(async () => ({ revision: 3, ingested_at: "2026-01-01T00:00:00Z", title: "A", tags: ["x"] })),
+    // A bulk expire's preview and its write: one row with every mark, one refused.
+    applyMemories: vi.fn(async (_id: unknown, body: { dry_run: boolean }) => ({
+      dry_run: body.dry_run,
+      matched: 2,
+      applied: body.dry_run ? 0 : 1,
+      would_apply: body.dry_run ? 1 : 0,
+      refused: 1,
+      noop: 0,
+      failed: 0,
+      truncated: false,
+      protected: { pinned: 1, verified: 1, has_files: 1 },
+      rows: [
+        {
+          memory_key: "notes/a",
+          status: body.dry_run ? "would_apply" : "applied",
+          version_text: "1790000000000000001",
+          detail: "",
+          pinned: true,
+          verified: true,
+          has_files: true,
+        },
+        { memory_key: "notes/b", status: "refused", detail: "locked read_only: audit hold" },
+      ],
+    })),
     listMine: vi.fn(async () => [
       {
         namespace: "team",
@@ -73,6 +102,58 @@ vi.mock("../api", async (importOriginal) => {
 });
 
 const identity = { org: "dev", namespace: "team", agent: "dashboard" };
+
+// A copy rule's preview, and the run of it: two memories to propose, one held back, one
+// whose hash the server withholds.
+vi.mock("../api/copyRules", async (importOriginal) => {
+  const row = (memory_key: string, status: string, reason: string, content_sha256: string) => ({
+    memory_key,
+    agent: "planner",
+    session_id: "-",
+    memory_id: `id-${memory_key}`,
+    content_sha256,
+    status,
+    reason,
+    target_memory_id: "",
+  });
+  const hash = "0123456789abcdef".repeat(4);
+  const preview = {
+    rule_id: "runbooks",
+    revision: 2,
+    from_namespace: "other",
+    conditions_sha256: "c".repeat(64),
+    matched: 4,
+    would_apply: 2,
+    noop: 0,
+    refused: 2,
+    already_copied: 0,
+    truncated: false,
+    reasons: { collision: 1, sensitive: 1 },
+    rows: [
+      row("runbooks/deploy", "would_apply", "", hash),
+      row("runbooks/rollback", "would_apply", "", hash),
+      row("runbooks/paging", "refused", "collision", hash),
+      row("runbooks/keys", "refused", "sensitive", ""),
+    ],
+    dry_run: true,
+    applied: 0,
+    failed: 0,
+    pending: 0,
+  };
+  const ran = {
+    ...preview,
+    would_apply: 0,
+    dry_run: false,
+    applied: 2,
+    rows: preview.rows.map((r) => (r.status === "would_apply" ? { ...r, status: "applied" } : r)),
+  };
+  return {
+    ...(await importOriginal<typeof import("../api/copyRules")>()),
+    runCopyRule: vi.fn(async (_id: unknown, run: { revision?: number }) =>
+      run.revision === undefined ? preview : ran,
+    ),
+  };
+});
 
 // The task inbox plane's dialogs.
 vi.mock("../api/tasks", async (importOriginal) => {
@@ -197,11 +278,120 @@ describe("dialogs: every control is labelled and axe is clean", () => {
     await expectLabelledAndClean("AddDocumentDialog");
   });
 
+  // Fails when the form, the preview's rows or the write's answer has an unnamed control or
+  // an axe violation, or when the totals land outside a status region that was there first.
+  it("BulkExpireDialog, its form, a preview's rows and the result of the write", async () => {
+    render(<BulkExpireDialog identity={identity} agents={["bot"]} agent="bot" onClose={noop} onExpired={noop} />);
+    await expectLabelledAndClean("BulkExpireDialog");
+    const status = screen.getByRole("status");
+    expect(status).toBeEmptyDOMElement();
+    fireEvent.change(screen.getByLabelText("Tag"), { target: { value: "old" } });
+    fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "old notes" } });
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Preview" }));
+    await screen.findByRole("table", { name: "Memories the filter selects" });
+    expect(status).toHaveTextContent("2 match: 1 pinned, 1 verified, 1 with file rules");
+    await expectLabelledAndClean("BulkExpireDialog, preview");
+    await user.click(screen.getByRole("button", { name: "Expire 1 memory" }));
+    await waitFor(() => expect(status).toHaveTextContent("1 set to expire, 1 refused, 0 unchanged, 0 failed"));
+    await expectLabelledAndClean("BulkExpireDialog, after the write");
+  });
+
+  // Fails when the review's form, its preview's rows or the outcome of the write has an
+  // unnamed control or an axe violation, or when the totals land outside a status region
+  // that was there first.
+  it("ApplyReview, its form, a preview's rows and the outcome of the write", async () => {
+    const writer = { namespace: "team", agent: "bot", user_id: "-", session_id: "-" };
+    const rows = ["notes/a", "notes/b"].map((memory_key) => ({ id: memory_key, memory_key, writer }));
+    render(<ApplyReview identity={identity} action="expire" rows={rows} unavailable={null} onClose={noop} />);
+    await expectLabelledAndClean("ApplyReview");
+    const status = screen.getByRole("status");
+    expect(status).toBeEmptyDOMElement();
+    fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "old notes" } });
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Preview" }));
+    await screen.findByRole("table", { name: "Selected memories" });
+    expect(status).toHaveTextContent("2 selected: 1 set to expire, 1 refused, 0 unchanged, 0 not found");
+    await expectLabelledAndClean("ApplyReview, preview");
+    await user.click(screen.getByRole("button", { name: "Expire 1 memory" }));
+    await waitFor(() => expect(status).toHaveTextContent("1 set to expire, 1 refused, 0 unchanged, 0 failed"));
+    await expectLabelledAndClean("ApplyReview, after the write");
+  });
+
   it("CopyToNamespaceDialog", async () => {
     render(<CopyToNamespaceDialog open onOpenChange={noop} source={identity} memoryKey="user_coffee" />);
     // The destination Select leaves its loading state once the writable namespaces arrive.
     await screen.findByText("Select a namespace…");
     await expectLabelledAndClean("CopyToNamespaceDialog");
+  });
+
+  it("CopyRuleDialog, adding", async () => {
+    render(<CopyRuleDialog rule={null} rules={[]} onClose={noop} onSaved={noop} />);
+    // The From Select leaves its loading state once the readable namespaces arrive.
+    await screen.findByText("Select a namespace…");
+    await expectLabelledAndClean("CopyRuleDialog, adding");
+  });
+
+  it("CopyRuleDialog, revising, with its fixed name and source and a tag in each list", async () => {
+    const rule = {
+      rule_id: "runbooks",
+      from_namespace: "other",
+      conditions: { key_prefix: "runbooks/", tags_all: ["reviewed"], tags_any: ["public"], pinned: true },
+      enabled: true,
+      revision: 2,
+      owner: "op@example.com",
+      created_at: "2026-01-01T00:00:00",
+      updated_at: "2026-01-02T00:00:00",
+      readable: true,
+    };
+    render(<CopyRuleDialog rule={rule} rules={[rule]} onClose={noop} onSaved={noop} />);
+    await expectLabelledAndClean("CopyRuleDialog, revising");
+  });
+
+  // Fails when the preview or the run's answer has an unnamed control or an axe violation,
+  // or when the run's result lands outside a status region that was there before it.
+  it("CopyRulePreviewDialog, with a preview's rows and after its owner ran the rule", async () => {
+    const rule = {
+      rule_id: "runbooks",
+      from_namespace: "other",
+      conditions: { key_prefix: "runbooks/" },
+      enabled: true,
+      revision: 2,
+      owner: "op@example.com",
+      created_at: "2026-01-01T00:00:00",
+      updated_at: "2026-01-02T00:00:00",
+      readable: true,
+    };
+    render(<CopyRulePreviewDialog rule={rule} onClose={noop} onRule={noop} />);
+    await screen.findByRole("table", { name: "Memories the rule selects" });
+    await expectLabelledAndClean("CopyRulePreviewDialog, preview");
+    const status = screen.getByRole("status");
+    expect(status).toBeEmptyDOMElement();
+    await userEvent.setup().click(screen.getByRole("button", { name: "Propose 2 memories" }));
+    await waitFor(() => expect(status).toHaveTextContent("2 proposed. 0 could not be written. 2 were held back."));
+    await expectLabelledAndClean("CopyRulePreviewDialog, after a run");
+  });
+
+  // Fails when the preview opened as a consent has an unnamed control or an axe violation.
+  it("CopyRulePreviewDialog, as the consent to a schedule", async () => {
+    const rule = {
+      rule_id: "runbooks",
+      from_namespace: "other",
+      conditions: { key_prefix: "runbooks/" },
+      enabled: true,
+      revision: 2,
+      owner: "op@example.com",
+      created_at: "2026-01-01T00:00:00",
+      updated_at: "2026-01-02T00:00:00",
+      readable: true,
+    };
+    render(<CopyRulePreviewDialog rule={rule} consent onClose={noop} onRule={noop} />);
+    await screen.findByRole("table", { name: "Memories the rule selects" });
+    expect(screen.getByRole("button", { name: "Save schedule" })).toBeEnabled();
+    // The schedule's form is drawn: its number field and its unit select each have a name.
+    expect(screen.getByRole("checkbox", { name: "Run on a schedule" })).toBeChecked();
+    expect(screen.getByRole("group", { name: "Every" })).toBeInTheDocument();
+    await expectLabelledAndClean("CopyRulePreviewDialog, consent");
   });
 
   it("CreateNamespaceDialog", async () => {
@@ -218,7 +408,16 @@ describe("dialogs: every control is labelled and axe is clean", () => {
       chunk_count: 1,
       superseded: false,
     };
-    render(<EditDocumentMetadataDialog open onOpenChange={noop} identity={identity} entry={entry} onSaved={noop} />);
+    render(
+      <EditDocumentMetadataDialog
+        open
+        onOpenChange={noop}
+        identity={identity}
+        entry={entry}
+        onSaved={noop}
+        onReload={noop}
+      />,
+    );
     await expectLabelledAndClean("EditDocumentMetadataDialog");
   });
 

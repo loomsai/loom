@@ -57,15 +57,18 @@ def app(monkeypatch: pytest.MonkeyPatch) -> tuple[TestClient, Limiter, list[str]
     authorized: list[str] = []
 
     async def _authorize(op: Any, response: Any, call: Any, payload: Any) -> Any:
-        # The gate: a token reaches only its own org.
+        # The gate: a token reaches only its own org, read off the validated input.
         from server.transport import gates
 
         authorized.append(call.auth.subject)
-        if call.auth.org != call.identity["org"]:
+        if call.auth.org != payload.org:
             raise HTTPException(status_code=403, detail={"code": "AUTH_INSUFFICIENT"})
-        return gates.authz_target(
-            op, org=call.identity["org"], namespace=call.identity["namespace"], auth=call.auth
+        target = gates.authz_target(
+            op, org=payload.org, namespace=payload.namespace, auth=call.auth
         )
+        # As `http._authorize` fills them.
+        call.identity.update(org=target.org or "-", namespace=target.register_namespace or "-")
+        return target
 
     async def _noop(*_a: Any, **_k: Any) -> None:
         return None

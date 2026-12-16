@@ -123,6 +123,39 @@ async def test_a_set_with_relations_is_never_coalesced(agent: Agent) -> None:
     assert len([o for o, _ in t.calls if o == "/v1/memory.set"]) == 4
 
 
+_CITATION = {"ref": {"key": "doc://a", "version": 3}, "quote": "the quoted words here"}
+
+
+async def test_set_and_pin_send_a_proposal_and_its_citations_only_when_given(
+    agent: Agent,
+) -> None:
+    """Fails when either write drops `proposed` or `citations`, rewrites a citation, or
+    sends a key the caller did not give: a plain write must stay a plain write."""
+    t: Any = agent.transport
+    await agent.memory.set("k", "v", proposed=True, citations=[_CITATION])
+    await agent.memory.pin("k", "v", proposed=True, citations=[_CITATION])
+    for op in ("/v1/memory.set", "/v1/memory.pin"):
+        assert (t.last(op)["proposed"], t.last(op)["citations"]) == (True, [_CITATION])
+    await agent.memory.set("k", "v")
+    await agent.memory.pin("k", "v")
+    for op in ("/v1/memory.set", "/v1/memory.pin"):
+        assert not {"proposed", "citations"} & set(t.last(op))
+    await agent.memory.set("k", "v", proposed=False, citations=[])
+    await agent.memory.pin("k", "v", proposed=False, citations=[])
+    for op in ("/v1/memory.set", "/v1/memory.pin"):
+        assert not {"proposed", "citations"} & set(t.last(op))
+
+
+async def test_a_set_that_proposes_is_never_coalesced(agent: Agent) -> None:
+    """A bulk entry takes no `proposed`: fails when a burst of proposals is gathered
+    into `memory.bulk_set`, which would store each one as a served fact."""
+    t: Any = agent.transport
+    await asyncio.gather(*[agent.memory.set(k, "v", proposed=True) for k in "abcd"])
+    assert not [o for o, _ in t.calls if o == "/v1/memory.bulk_set"]
+    sets = [body for o, body in t.calls if o == "/v1/memory.set"]
+    assert len(sets) == 4 and all(body["proposed"] is True for body in sets)
+
+
 async def test_create_only_sets_keep_their_precondition_on_the_point_path(agent: Agent) -> None:
     t: Any = agent.transport
     await asyncio.gather(*[agent.memory.set(k, "v", if_match_sha256="absent") for k in "abcd"])
@@ -145,3 +178,13 @@ async def test_set_from_messages_sends_defer_only_when_given(agent: Agent) -> No
     assert t.last("/v1/memory.set_from_messages")["defer"] is False
     await agent.memory.set_from_messages(turns, defer=True)
     assert t.last("/v1/memory.set_from_messages")["defer"] is True
+
+
+async def test_verify_sends_the_hash_it_is_given(agent: Agent) -> None:
+    t: Any = agent.transport
+    await agent.memory.verify(memory_id="m1", if_match_sha256="abc")
+    assert t.last("/v1/memory.verify")["if_match_sha256"] == "abc"
+    await agent.memory.verify("k", revoke=True, if_match_sha256="abc")
+    assert t.last("/v1/memory.verify")["if_match_sha256"] == "abc"
+    await agent.memory.verify(memory_id="m1")
+    assert "if_match_sha256" not in t.last("/v1/memory.verify")

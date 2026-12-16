@@ -51,6 +51,9 @@ fn omitted_response_fields_keep_wire_defaults() {
     assert_eq!(hit.superseded_at, None);
     assert_eq!(hit.created_at, "");
     assert_eq!(hit.code_state, "");
+    assert_eq!(hit.code_changed_since, "");
+    assert_eq!(hit.code_rev, "");
+    assert!(hit.code_moved.is_empty());
     assert!(!hit.body_truncated);
     assert_eq!(hit.next, "");
     assert_eq!(hit.source_resource_id, "");
@@ -64,7 +67,8 @@ fn omitted_response_fields_keep_wire_defaults() {
     assert!(hit.score_components.is_empty());
     assert_eq!(hit.resolved_from, None);
 
-    let search: SearchResponse = serde_json::from_value(json!({"results": []})).unwrap();
+    let search: SearchResponse =
+        serde_json::from_value(json!({"results": [], "embedding_model": "embed"})).unwrap();
     assert!(search.results.is_empty());
     assert!(search.namespaces_searched.is_empty());
     assert_eq!(search.candidates_total, 0);
@@ -73,6 +77,7 @@ fn omitted_response_fields_keep_wire_defaults() {
     assert_eq!(search.abstain_reason, "");
     assert_eq!(search.abstain_code, "");
     assert_eq!(search.retrieval_risk, "");
+    assert_eq!(search.term_leg, "");
     assert_eq!(search.reinforcement, None);
     assert_eq!(search.pending_extraction, 0);
     assert!(search.degraded.is_empty());
@@ -116,7 +121,7 @@ fn unknown_response_fields_preserve_explicit_values() {
     assert_eq!(memory.pinned, Some(false));
 
     let search: SearchResponse = serde_json::from_value(json!({
-        "results": [{
+        "embedding_model": "embed", "results": [{
             "memory_key": "key", "memory_type": "semantic", "content_excerpt": "fact",
             "distance": 0.1, "similarity": 0.9, "version": u64::MAX,
             "namespace": "ns", "tags": [], "future_field": "extra"
@@ -163,7 +168,10 @@ fn assert_required<T: DeserializeOwned>(payload: Value, fields: &[&str]) {
 fn required_response_fields_cannot_be_omitted() {
     assert_required::<SetResponse>(json!({"version": 1}), &["version"]);
     assert_required::<GetResponse>(json!({"found": false}), &["found"]);
-    assert_required::<SearchResponse>(json!({"results": []}), &["results"]);
+    assert_required::<SearchResponse>(
+        json!({"results": [], "embedding_model": "embed"}),
+        &["results"],
+    );
     assert_required::<SearchHit>(
         json!({
             "memory_key": "key", "memory_type": "semantic", "content_excerpt": "fact",
@@ -197,6 +205,13 @@ fn search_preserves_chunk_parent_attribution_and_decision_signals() {
             "valid_at": "valid", "via_path": ["alice", "bob"], "entities": ["bob"],
             "user_id": "owner", "status": "superseded", "superseded_by": "successor",
             "superseded_at": "retired", "created_at": "created", "code_state": "changed",
+            "code_changed_since": "c0ffee", "code_rev": "ba5e",
+            "code_moved": [{
+                "code_namespace": "code-a", "path": "src/reader.py",
+                "symbol": "reader::load_rows", "start_line": 12, "end_line": 40,
+                "state": "changed", "was_path": "src/reader.py",
+                "was_symbol": "reader::fetch_rows"
+            }],
             "body_truncated": true, "next": "memory.get", "source_resource_id": "resource",
             "source_class": "extracted", "verified": true, "explanation": "citation",
             "session_id": "conversation", "speaker": "alice", "about_other": true,
@@ -206,7 +221,7 @@ fn search_preserves_chunk_parent_attribution_and_decision_signals() {
     )
     .unwrap();
     let search: SearchResponse = serde_json::from_value(json!({
-        "results": [hit],
+        "embedding_model": "embed", "results": [hit],
         "abstain": true, "abstain_reason": "Weak evidence", "abstain_code": "below_threshold",
         "retrieval_risk": "abstain", "reinforcement": "not_credited (no_consumer)",
         "pending_extraction": 2, "degraded": ["rerank: input_order_kept (ReadTimeout)"],
@@ -236,6 +251,13 @@ fn search_preserves_chunk_parent_attribution_and_decision_signals() {
     assert_eq!(hit.superseded_at.as_deref(), Some("retired"));
     assert_eq!(hit.created_at, "created");
     assert_eq!(hit.code_state, "changed");
+    assert_eq!(hit.code_changed_since, "c0ffee");
+    assert_eq!(hit.code_rev, "ba5e");
+    assert_eq!(hit.code_moved.len(), 1);
+    assert_eq!(hit.code_moved[0].symbol, "reader::load_rows");
+    assert_eq!(hit.code_moved[0].was_symbol, "reader::fetch_rows");
+    assert_eq!(hit.code_moved[0].start_line.to_string(), "12");
+    assert_eq!(hit.code_moved[0].end_line.to_string(), "40");
     assert!(hit.body_truncated);
     assert_eq!(hit.next, "memory.get");
     assert_eq!(hit.source_resource_id, "resource");
@@ -305,8 +327,41 @@ fn optional_search_disclosures_distinguish_absence_from_false_and_zero() {
     assert_eq!(hit.pinned, Some(false));
     assert_eq!(hit.resolved_from.as_deref(), Some(""));
     let search: SearchResponse = serde_json::from_value(json!({
-        "results": [], "reinforcement": null
+        "embedding_model": "embed", "results": [], "reinforcement": null
     }))
     .unwrap();
     assert_eq!(search.reinforcement, None);
+}
+
+#[test]
+fn category_register_answer_without_written_is_not_a_checked_write() {
+    use clickhouse_loom::NamespaceRegisterCategoryOutput;
+
+    // A server that does not check `if_match_sha256` answers without `written`.
+    let unchecked: NamespaceRegisterCategoryOutput =
+        serde_json::from_value(json!({"category_id": "c", "embedded": true})).unwrap();
+    assert_eq!(unchecked.written, None);
+    for wrote in [true, false] {
+        let checked: NamespaceRegisterCategoryOutput =
+            serde_json::from_value(json!({"category_id": "c", "embedded": true, "written": wrote}))
+                .unwrap();
+        assert_eq!(checked.written, Some(wrote));
+    }
+}
+
+#[test]
+fn code_lessons_preserve_map_field_access() {
+    use clickhouse_loom::CodeCallersOutput;
+
+    let response: CodeCallersOutput = serde_json::from_value(json!({
+        "edges": [],
+        "seed_symbols": [],
+        "lessons": [{"memory_key": "note", "use_guidance": {"next_step": "validate_lead"}}]
+    }))
+    .unwrap();
+    assert_eq!(response.lessons[0].get("memory_key"), Some(&json!("note")));
+    assert_eq!(
+        response.lessons[0]["use_guidance"]["next_step"],
+        "validate_lead"
+    );
 }

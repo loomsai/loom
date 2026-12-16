@@ -1,6 +1,6 @@
 // The memory drawer's lifecycle actions and its Evidence and Links reads. Imported by the
 // lazy drawer directly, not through `api.ts`, so the boot chunk does not carry them.
-import { post } from "../api";
+import { LONG_CALL_MS, post } from "../api";
 import type { Identity } from "../api";
 
 export type LockMode = "read_only" | "no_delete";
@@ -52,12 +52,22 @@ export interface MemoryEvidenceItem {
   observed_at: string | null;
   content: string;
   span: string;
+  /** The recorded conversation the turn is in, when the caller can open it; "" otherwise. */
+  thread_id?: string;
+  /** The turn in that conversation while it is live; "" otherwise. */
+  msg_id?: string;
+  /** Whether `thread_id` names a conversation the caller can open; null for a turn whose
+   *  capture named no session, for a memory, and for an evidence row the caller cannot
+   *  read. A server that predates turn links leaves it out. */
+  recorded?: boolean | null;
 }
 
+/** `degraded` names `memory.evidence: turn_links_unread` when the conversation links could
+ *  not be read: no item then carries one, whether or not its session is recorded. */
 export async function memoryEvidence(
   id: Identity,
   memoryKey: string,
-): Promise<{ found: boolean; items: MemoryEvidenceItem[]; truncated: boolean }> {
+): Promise<{ found: boolean; items: MemoryEvidenceItem[]; truncated: boolean; degraded?: string[] }> {
   return post("/v1/memory.evidence", { ...id, memory_key: memoryKey, limit: 20 });
 }
 
@@ -91,6 +101,38 @@ export async function recordMemoryOutcome(
   return post("/v1/memory.outcome", { ...id, memory_id: memoryId, outcome, source: "dashboard" });
 }
 
+/** POST /v1/memory.update_by_id: `value` as a new version of the row whose live content
+ *  hashes to `ifMatchSha256` (409 PRECONDITION_FAILED once it moved). The row keeps its
+ *  tags, pin, files and expiry; `charLimit` is the row's cap, which a write that leaves it
+ *  out drops. `updated: false` means the id reaches no one live row the caller can write:
+ *  none carries it, or two namespaces the caller writes both do. */
+export async function reviseMemoryById(
+  org: string,
+  memoryId: string,
+  value: unknown,
+  opts: { ifMatchSha256: string; charLimit?: number | null },
+): Promise<{ updated: boolean; new_version: number; content_sha256: string }> {
+  return post("/v1/memory.update_by_id", {
+    org,
+    memory_id: memoryId,
+    value,
+    if_match_sha256: opts.ifMatchSha256,
+    ...(opts.charLimit != null ? { char_limit: opts.charLimit } : {}),
+  });
+}
+
+/** The answer of memory.redact. The three counts are what was removed with the version:
+ *  decision records, cached answers and precedents made from it. A server that does not
+ *  count one leaves it out. */
+export interface RedactAnswer {
+  redacted: boolean;
+  refused_head: boolean;
+  redacted_at?: string | null;
+  records_deleted?: number;
+  cache_rows_deleted?: number;
+  precedent_rows_deleted?: number;
+}
+
 /** POST /v1/memory.redact (ADMIN): scrub one past version's value, keeping its row and
  *  audit trail. The live version is refused (`refused_head`); `redacted: false` otherwise
  *  means the version is not recorded or the caller is not admin of its namespace. */
@@ -99,6 +141,47 @@ export async function redactMemoryVersion(
   memoryId: string,
   versionText: string,
   reason: string,
-): Promise<{ redacted: boolean; refused_head: boolean }> {
-  return post("/v1/memory.redact", { org, memory_id: memoryId, version: versionText, reason });
+): Promise<RedactAnswer> {
+  // Under the Postgres storage authority the redaction first waits until no server process can
+  // still be copying the version into ClickHouse, which can outlast the 60 s default.
+  return post(
+    "/v1/memory.redact",
+    { org, memory_id: memoryId, version: versionText, reason },
+    AbortSignal.timeout(LONG_CALL_MS),
+  );
+}
+
+/** The answer of memory.amend, without its two versions: they are int64 epoch ns, which a
+ *  JavaScript number rounds, and the form reads neither. */
+export interface AmendAnswer {
+  amended: boolean;
+  reason: string;
+  memory_key: string;
+  content_sha256: string;
+  /** The current text's stated start after the call; null when it states none. */
+  head_valid_from: string | null;
+}
+
+/** POST /v1/memory.amend: `value` as what the key held from `span.from` up to, not
+ *  including, `span.to`. The current text is kept; `amended: false` means no live row
+ *  carries the key. `id` is the row's own identity (`rowIdentity`). `ifMatchSha256` is the
+ *  hash of the current value as the caller read it: the server refuses the amend with
+ *  409 PRECONDITION_FAILED once that value moved. A caller that read no hash sends none. */
+export async function amendMemory(
+  id: Identity,
+  memoryKey: string,
+  span: { from: string; to: string },
+  value: unknown,
+  reason: string,
+  ifMatchSha256?: string,
+): Promise<AmendAnswer> {
+  return post("/v1/memory.amend", {
+    ...id,
+    memory_key: memoryKey,
+    value,
+    valid_from: span.from,
+    valid_to: span.to,
+    ...(reason ? { reason } : {}),
+    ...(ifMatchSha256 ? { if_match_sha256: ifMatchSha256 } : {}),
+  });
 }

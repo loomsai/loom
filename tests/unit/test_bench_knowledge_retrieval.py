@@ -26,12 +26,12 @@ from bench.knowledge_retrieval import (
     search,
 )
 from server.knowledge.api.models_knowledge import KnowledgeSearchInput
-from server.knowledge.app.writes import _chunk_text
+from server.knowledge.app.writes import chunk_text
 
 
 def _ingest_chunks(docs: list[dict]) -> dict[str, list]:
     """Each document's chunks as ingest makes them, at the configured size and stride."""
-    return {d["source_uri"]: _chunk_text(d["content"]) for d in docs}
+    return {d["source_uri"]: chunk_text(d["content"]) for d in docs}
 
 
 # The handbook products: one question asked of each is one cluster.

@@ -1,7 +1,7 @@
 """Host-shared token buckets over a memory-mapped file.
 
 `uvicorn --workers N` forks N control-plane processes; with a set of buckets
-each, the limiter would divide every cap by N and a
+each, the limiter would divide every bucket's rate by N and a
 keep-alive client — which the kernel pins to the one process that accepted
 its connection — would see 1/N of the configured rate. This module gives
 the N processes one table.
@@ -48,6 +48,9 @@ _SLOT = struct.Struct("<Qdd")  # key hash, tokens, last refill
 SLOT_STRIDE = 32
 PROBE_WINDOW = 64
 MIN_SLOTS = 64
+# The per-process memo's bound, the in-process limiter's MAX_BUCKETS.
+# not a setting: it bounds Python memory per process; no caller's limit depends on it
+MAX_MEMO = 10_000
 
 
 def key_hash(key: str) -> int:
@@ -103,8 +106,7 @@ class SharedBucketStore:
         # Per-process memo: key -> (hash, last known slot). The slot is
         # re-verified under its lock on every use, so a stale entry costs one
         # probe, never a wrong bucket. Keys carry actors and namespaces, so the
-        # memo is bounded: past `slots` entries (more than the table can hold
-        # live) it starts over.
+        # memo is bounded: past `slots` or MAX_MEMO entries it starts over.
         self._memo: dict[str, tuple[int, int]] = {}
         size = HEADER_SIZE + self.slots * SLOT_STRIDE
         fd = open_table_fd(path)
@@ -195,7 +197,7 @@ class SharedBucketStore:
         return stalest
 
     def _remember(self, key: str, h: int, idx: int) -> None:
-        if len(self._memo) >= self.slots and key not in self._memo:
+        if len(self._memo) >= min(self.slots, MAX_MEMO) and key not in self._memo:
             self._memo.clear()
         self._memo[key] = (h, idx)
 
@@ -253,6 +255,36 @@ class SharedBucketStore:
             finally:
                 for i in reversed(order):
                     self._unlock_slot(idxs[i])
+
+    def refund(self, key: str, capacity: float, rate: float, amount: float = 1.0) -> None:
+        """Add `amount` tokens to `key`'s bucket, refilled first and capped at `capacity`.
+        A bucket no longer in the table (evicted) is left alone: a fresh one starts full."""
+        h = key_hash(key)
+        now = self._clock()
+        with self._lock:
+            idx = self._slot_of(h)
+            if idx is None:
+                return
+            self._lock_slot(idx)
+            try:
+                k, t, last = self._read(idx)
+                if k != h:
+                    return
+                tokens = min(capacity, t + max(0.0, now - last) * rate + amount)
+                self._write(idx, h, tokens, now)
+            finally:
+                self._unlock_slot(idx)
+
+    def _slot_of(self, h: int) -> int | None:
+        base = h % self.slots
+        for p in range(PROBE_WINDOW):
+            idx = (base + p) % self.slots
+            k = self._read(idx)[0]
+            if k == h:
+                return idx
+            if k == 0:
+                return None
+        return None
 
     def peek(self, key: str) -> tuple[float, float] | None:
         """(tokens, last_refill) for `key` as stored, or None. Test/diagnostic aid."""

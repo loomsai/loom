@@ -92,7 +92,7 @@ async def test_the_pool_collapses_before_the_duplicates_are_read(
     head = _wire("k", 0.5, "the value's head", ("a", "u", "s1"))
     passage = _wire("k", 0.9, "the passage", ("a", "u", "s1"))
     ctx = SimpleNamespace(
-        input=SimpleNamespace(namespace="n", exclude_keys=None, quality_filter=False),
+        input=SimpleNamespace(org="o", namespace="n", exclude_keys=None, quality_filter=False),
         all_hits=[head, passage],
         actual_work={},
         namespaces=["n"],

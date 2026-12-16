@@ -42,4 +42,28 @@ describe("DiffView", () => {
     expect(lines(removed.container).filter((l) => l.startsWith("−"))).toEqual(["−one", "−two"]);
     expect(screen.getByText("+ empty")).toBeTruthy();
   });
+
+  // Fails if the tall diff, which scrolls inside its own box and holds no control, takes
+  // no keyboard focus: the keys would not scroll it.
+  it("lets the keyboard scroll a tall diff, named by its two versions", () => {
+    render(<DiffView prev="old" next="new" prevLabel="SKILL.md, revision 2" nextLabel="SKILL.md, revision 3" tall />);
+    const box = screen.getByRole("group", { name: "Changes from SKILL.md, revision 2 to SKILL.md, revision 3" });
+    expect(box).toHaveAttribute("tabindex", "0");
+    expect(box.textContent).toBe("−old+new");
+  });
+
+  // Fails if two texts past the edit cap are drawn line by line rather than refused.
+  it("says when the versions differ too much to diff", () => {
+    const many = (tag: string) => Array.from({ length: 2_001 }, (_, i) => `${tag}${i}`).join("\n");
+    const { container } = render(<DiffView prev={many("a")} next={many("b")} prevLabel="v1" nextLabel="v2" />);
+    expect(screen.getByText("Too many changes to show a diff; compare the two sides.")).toBeTruthy();
+    expect(lines(container)).toEqual([]);
+  });
+
+  // Fails if a character that renders as nothing reaches the page raw.
+  it("writes a character that does not display as its escape", () => {
+    const { container } = render(<DiffView prev="run" next={"run\u{E0041}"} prevLabel="v1" nextLabel="v2" />);
+    expect(container.textContent).not.toContain("\u{E0041}");
+    expect(container.querySelector('mark.invisible-char[title="invisible character U+E0041"]')).not.toBeNull();
+  });
 });

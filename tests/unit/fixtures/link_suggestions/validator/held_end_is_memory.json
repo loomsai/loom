@@ -1,0 +1,23 @@
+{
+  "case": "A link between two new rows takes the held one as its memory end, whichever end it is.",
+  "new_rows": [
+    {"label": "N1", "key": "cold_start_measured", "value": "Measured: the cold start dropped from four seconds to two with the cache off.", "tags": ["source_role:user"]},
+    {"label": "N2", "key": "cache_off_claim", "value": "Turning the cache off may speed up the cold start.", "tags": ["source_role:user"], "held": true}
+  ],
+  "candidates": [],
+  "reply": {
+    "kinds": [
+      {"row": "N2", "kind": "hypothesis", "status": "open", "reason": "It is an unsettled claim."}
+    ],
+    "links": [
+      {"from": "N1", "to": "N2", "quote": "the cold start dropped from four seconds to two", "reason": "The measurement shows the gain.", "relation": "supports"}
+    ]
+  },
+  "expect": {
+    "kept": [
+      {"type": "kind", "memory": "N2", "target": null, "from": "N2", "to": null, "relation": "", "kind": "hypothesis", "status": "open", "said_by": "user"},
+      {"type": "link", "memory": "N2", "target": "N1", "from": "N1", "to": "N2", "relation": "supports", "kind": "", "status": "", "said_by": "user"}
+    ],
+    "drops": {}
+  }
+}

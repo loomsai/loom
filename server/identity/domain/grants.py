@@ -81,6 +81,9 @@ class PendingGrant:
     pending_role: GrantRole | None
     pending_since: datetime | None
     granted_at: datetime | None
+    # False when nobody holds an admin grant on the namespace. No default: a row read
+    # without it must not pass as one its reader administers, which skips the gate.
+    has_admin: bool
 
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> PendingGrant:
@@ -93,6 +96,7 @@ class PendingGrant:
             pending_role=row.get("pending_role") or None,
             pending_since=row.get("pending_since"),
             granted_at=row.get("granted_at"),
+            has_admin=bool(row["has_admin"]),
         )
 
 

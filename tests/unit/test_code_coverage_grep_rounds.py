@@ -170,7 +170,7 @@ class _Repo:
         )
 
     async def coverage_rows_for(self, org, ns, paths, *, limit=2000):
-        return []
+        return [], False
 
     async def coverage_files_for(self, org, ns, paths):
         return {}

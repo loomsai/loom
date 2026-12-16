@@ -8,6 +8,11 @@ The repository describes techniques, not products, people or its own history:
    person, contributor handle, personal address, internal host, repository,
    project or namespace, and not the tracker source's product name; it cites no
    paper and no design-decision record (the PR and the docs carry the why).
+   Comparison pages are the exception for product names: they may name the tools
+   they compare, and every fact there cites that tool's repository or docs.
+   People, contributor handles, hosts and the other banned digests still fail
+   on those pages. The digest list is unchanged, so a product name anywhere
+   else still fails.
 3. Server code names no public benchmark dataset as the reason for a choice: it
    states the behaviour and the measured effect. The adapters under bench/ ARE
    those benchmarks and keep their names; a lowercase namespace or agent prefix
@@ -174,6 +179,7 @@ SCAN_DIRS = (
     "deploy",
     "skills",
     "examples",
+    "source_worker",
     ".github",
     ".claude-plugin",
     ".agents/plugins",
@@ -220,6 +226,84 @@ SKIP_PREFIXES = ("schemas/migrations/", "schemas/schema.sql")
 # This lint holds the digests.
 SELF = "tests/unit/test_public_copy.py"
 
+# Pages that compare tools on purpose, including the guides that say when to
+# pick one. The guides index is included because it lists those pages by title.
+# A translation of the same path is covered too.
+COMPARISON_COPY = (
+    "docs/guides/compare-coding-agent-memory.md",
+    "docs/guides/loom-vs-mem0.md",
+    "docs/guides/loom-vs-claude-mem.md",
+    "docs/guides/loom-vs-supermemory.md",
+    "docs/guides/mem0-alternatives.md",
+    "docs/guides/best-memory-for-claude-code.md",
+    "docs/guides/best-memory-for-codex.md",
+    "docs/guides/best-memory-for-cursor.md",
+    "docs/guides/best-memory-for-gemini-cli.md",
+    "docs/guides/best-memory-for-multiple-agents.md",
+    "docs/guides/best-code-index-for-coding-agents.md",
+    "docs/guides/self-hosted-memory-setups.md",
+    "docs/guides/software-factory-tools.md",
+    "docs/guides/index.md",
+    "docs/use-cases/multi-agent.md",
+    "docs/faq.md",
+)
+
+
+def _comparison_copy(rel: str) -> bool:
+    return any(rel == path or rel.endswith("/" + path) for path in COMPARISON_COPY)
+
+
+# Product-name digests only. People, contributor handles, hosts and namespaces stay
+# in BANNED_DIGESTS and still fail on a comparison page. Hash with the command in
+# the BANNED_DIGESTS comment. Every entry here is also in that set.
+PRODUCT_DIGESTS = frozenset(
+    {
+        "0c52ce0ffa591ba8",
+        "1321e95ab8255216",
+        "3320129ca98837c9",
+        "425e9c6d24d1cfc0",
+        "5dd01599340bdf08",
+        "444b8c3e0920d233",
+        "6ca571903658b54a",
+        "741ea518ee031a43",
+        "92acaee9c4397a15",
+        "aeb831d00afaf3c4",
+        "af96b890924d1287",
+        "b7025b291e831af2",
+        "bc25c8cf48ee0eed",
+        "e80f51916307a1ed",
+        "ea202b8d8b85457e",
+        "eca3f6d456c7109a",
+    }
+)
+
+
+def _is_product_name(window: str) -> bool:
+    return hashlib.sha256(_SALT + window.encode()).hexdigest()[:16] in PRODUCT_DIGESTS
+
+
+def _banned_windows(line: str) -> list[str]:
+    found: list[str] = []
+    for run in _RUN.findall(line.lower()):
+        parts = re.split(r"([-_. ])", run)
+        words, seps = parts[0::2], parts[1::2]
+        for i in range(len(words)):
+            window = words[i]
+            for j in range(i, min(i + _WINDOW, len(words))):
+                if j > i:
+                    window += seps[j - 1] + words[j]
+                if _is_banned(window):
+                    found.append(window)
+    return found
+
+
+def _names_violation(rel: str, line: str) -> bool:
+    hits = _banned_windows(line)
+    if not hits:
+        return False
+    return not (_comparison_copy(rel) and all(_is_product_name(hit) for hit in hits))
+
+
 # Generated dependency metadata carries upstream package names, not authored copy.
 DEPENDENCY_LOCKS = {"integrations/n8n/pnpm-lock.yaml"}
 
@@ -236,13 +320,18 @@ DECISION_REFERENCE_DATA = {
 }
 
 
+# Scanned through git-tracked files only: `.claude/` holds worktrees and installed
+# skills, `docs/` generated site output and `source_worker/` an operator's ignored
+# configuration.
+TRACKED_ONLY_DIRS = {".claude", "docs", "source_worker"}
+
+
 def _iter_scan_files():
     for d in SCAN_DIRS:
         base = ROOT / d
         if not base.exists():
             continue
-        # `.claude/` holds worktrees and installed skills; `docs/` holds generated site output.
-        files = (ROOT / p for p in tracked(d)) if d in {".claude", "docs"} else base.rglob("*")
+        files = (ROOT / p for p in tracked(d)) if d in TRACKED_ONLY_DIRS else base.rglob("*")
         for path in sorted(files):
             if not path.is_file() or path.suffix not in SCAN_SUFFIXES:
                 continue
@@ -278,7 +367,7 @@ def test_source_tree_names_no_product_person_or_host() -> None:
         f"{rel}:{i}: {line.strip()[:120]!r}"
         for rel, lines in _scanned()
         for i, line in enumerate(lines, start=1)
-        if _banned_in(line)
+        if _names_violation(rel, line)
     ]
     assert not violations, (
         "a product, person or internal name; describe the technique or use a neutral "
@@ -315,6 +404,39 @@ def test_server_code_names_no_benchmark_dataset() -> None:
         "a benchmark dataset named in server code; state the behaviour and the measured "
         "effect (bench/ keeps the names):\n" + "\n".join(violations)
     )
+
+
+def test_comparison_pages_are_the_only_copy_that_may_name_products() -> None:
+    assert _comparison_copy("docs/guides/compare-coding-agent-memory.md")
+    assert _comparison_copy("docs/guides/best-memory-for-claude-code.md")
+    assert _comparison_copy("docs/faq.md")
+    assert _comparison_copy("i18n/ja/docs/guides/loom-vs-mem0.md")
+    assert not _comparison_copy("docs/index.md")
+    assert not _comparison_copy("README.md")
+    assert not _comparison_copy("docs/getting-started/quickstart.md")
+    assert PRODUCT_DIGESTS < BANNED_DIGESTS
+
+
+def test_comparison_pages_still_reject_a_non_product_name(monkeypatch) -> None:
+    """A comparison page may carry a product name. A person on the same line still fails."""
+    import sys
+
+    def digest(name: str) -> str:
+        return hashlib.sha256(_SALT + name.encode()).hexdigest()[:16]
+
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "BANNED_DIGESTS",
+        frozenset({digest("acmedb"), digest("pat example")}),
+    )
+    monkeypatch.setattr(sys.modules[__name__], "PRODUCT_DIGESTS", frozenset({digest("acmedb")}))
+    _seen.clear()
+    page = "docs/guides/compare-coding-agent-memory.md"
+    assert not _names_violation(page, "AcmeDB is one option")
+    assert _names_violation(page, "Pat Example wrote the note")
+    assert _names_violation(page, "AcmeDB, as Pat Example described it")
+    assert _names_violation("README.md", "AcmeDB is one option")
+    _seen.clear()
 
 
 def test_personal_address_pattern_distinguishes_public_role_inboxes() -> None:

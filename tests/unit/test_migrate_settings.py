@@ -1,10 +1,10 @@
 """Unit tests for the migration runner's per-statement experimental flags.
 
-Migrations use experimental ClickHouse features (column statistics,
-NLP stem/lemmatize materialized columns, vector-similarity HNSW indexes). The
-runner sends the matching `allow_experimental_*` flag ONLY for the statements
-that use the feature — attaching a flag to an unrelated statement makes some
-clusters reject that statement too. Pure function; no CH needed.
+Migrations use experimental ClickHouse features (column statistics, NLP
+stem/lemmatize materialized columns). The runner sends the matching
+`allow_experimental_*` flag ONLY for the statements that use the feature —
+attaching a flag to an unrelated statement makes some clusters reject that
+statement too. Pure function; no CH needed.
 """
 
 from __future__ import annotations
@@ -30,11 +30,13 @@ from server.core.schema.migrate import _stmt_experimental_settings
             {"allow_experimental_nlp_functions": 1},
             id="nlp stem",
         ),
+        # The vector index's setting is obsolete on ClickHouse 26.4, the oldest
+        # supported release, so the statement gets no flag.
         pytest.param(
             "ALTER TABLE loom.memory_chunks ADD INDEX emb_idx embedding "
             "TYPE vector_similarity('hnsw', 'cosineDistance', 1536, 'bf16', 256, 64)",
-            {"allow_experimental_vector_similarity_index": 1},
-            id="vector similarity index",
+            None,
+            id="vector similarity index gets no flag",
         ),
         pytest.param(
             "CREATE TABLE loom.foo (x UInt32) ENGINE = MergeTree ORDER BY x", None, id="plain"

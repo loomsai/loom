@@ -1,10 +1,6 @@
 name: docs site
 
-# Builds the documentation site from docs/ on pull requests that touch it and on every push
-# to main, and publishes it to GitHub Pages from main once the repository variable
-# DOCS_SITE_ENABLED is "true" (set it after Pages is switched to "GitHub Actions" in
-# Settings → Pages). Until then the deploy job is skipped, so main stays green. After a
-# deploy, the pages the push changed are submitted to IndexNow (scripts/docs_site/indexnow.py).
+# Submits changed production documentation URLs after deployment.
 on:
   push:
     branches: [main]
@@ -29,53 +25,39 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  build:
-    name: build
+  docs-tests:
+    name: docs tests
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          python-version: "3.12"
-      - name: Install the site builder
+          node-version: "22.23.4"
+          package-manager-cache: false
+      - name: Install docs dependencies
+        # npm 10, bundled with Node 22, misses the css-what override on svgo's and node-html-parser's copies.
         run: |
-          python -m pip install --require-hashes --no-deps --only-binary=:all: -r scripts/docs_site/requirements.txt
-      - name: Build
-        run: mkdocs build --strict
-      - if: github.event_name != 'pull_request'
-        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
-        with:
-          path: site
-
-  deploy:
-    name: deploy
-    if: github.ref == 'refs/heads/main' && vars.DOCS_SITE_ENABLED == 'true'
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - id: deployment
-        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+            --retry 2 --retry-all-errors --retry-max-time 85 --connect-timeout 10 --max-time 40 \
+            https://registry.npmjs.org/npm/-/npm-11.21.3.tgz --output "$RUNNER_TEMP/npm.tgz"
+          echo "e427fe8c4f9772d6e11ffce338ea970be8adcbb79e73f4e4938425dfcb5feb0fb586da76c183c7984e1cd51d44b370d8db6ec0735e3e48bae5609c2406271b4e  $RUNNER_TEMP/npm.tgz" | sha512sum --check --strict
+          tar -xzf "$RUNNER_TEMP/npm.tgz" -C "$RUNNER_TEMP"
+          node "$RUNNER_TEMP/package/bin/npm-cli.js" ci --prefix docs --no-audit --no-fund
+      - name: Run docs tests
+        working-directory: docs
+        run: npm test
 
   indexnow:
     name: indexnow
-    needs: deploy
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-    # A failed submission only delays indexing; it must not mark the deploy failed.
-    continue-on-error: true
+    timeout-minutes: 8
     permissions:
       contents: read
-      actions: read # to find the last successful run, below
+      actions: read # Find an earlier submission that succeeded.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -84,17 +66,62 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Submit the pages changed since the last successful run
+      - name: Submit changed pages after the production deployment
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # A push can carry several commits, and a pending run can be cancelled by a newer
-          # one, so diff from the last successful run on main. Fall back to HEAD~1 when
-          # there is none or it isn't an ancestor of HEAD. A run counts as successful even
-          # when its submission failed or the deploy was off, and those pages aren't resent.
-          base=$(gh run list -R "$GITHUB_REPOSITORY" --workflow docs-site.yml --branch main \
-            --event push --status success --limit 1 --json headSha --jq '.[0].headSha // empty')
-          if [ -z "$base" ] || ! git merge-base --is-ancestor "$base" HEAD; then base=HEAD~1; fi
-          git diff -z --name-only --no-renames "$base" HEAD | xargs -0 python scripts/docs_site/indexnow.py
+          # Only a successful IndexNow job advances the comparison point so the next run
+          # covers a failed submission.
+          base=
+          page=1
+          while [[ -z "$base" ]]; do
+            runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/docs-site.yml/runs?branch=main&status=completed&per_page=25&page=$page" \
+              --jq '.workflow_runs[] | [.id, .head_sha] | @tsv')
+            if [[ -z "$runs" ]]; then break; fi
+            while IFS=$'\t' read -r run commit; do
+              if ! git merge-base --is-ancestor "$commit" HEAD; then continue; fi
+              submitted=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs" \
+                --jq 'any(.jobs[]; .name == "indexnow" and .conclusion == "success")')
+              if [[ "$submitted" == true ]]; then
+                base="$commit"
+                break
+              fi
+            done <<< "$runs"
+            page=$((page + 1))
+          done
+
+          changed="$RUNNER_TEMP/indexnow-changes"
+          if [[ -n "$base" ]]; then
+            git diff -z --name-status --no-renames "$base" HEAD > "$changed"
+          else
+            # Without a recent checkpoint, submit the canonical site as a single batch.
+            printf '%s\0' M docs/blume.config.ts > "$changed"
+          fi
+          routes=docs/scripts/public-pages.json
+          previous_routes="$RUNNER_TEMP/indexnow-previous-public-pages.json"
+          if [[ -n "$base" ]] && git cat-file -e "$base:$routes" 2>/dev/null; then
+            git show "$base:$routes" > "$previous_routes"
+          else
+            printf '{}\n' > "$previous_routes"
+          fi
+          urls=$(python scripts/docs_site/indexnow.py --list --previous-public-pages "$previous_routes" --changes-file "$changed")
+          if [[ -z "$urls" ]]; then
+            echo 'indexnow: no public page changed'
+            exit 0
+          fi
+
+          # Read the revision from the live site. Preview and production deployments
+          # share the same GitHub commit status.
+          for attempt in {1..25}; do
+            deployed=$(curl -fsS --max-time 4 \
+              "https://loom.clickhouse.com/.well-known/loom-revision.txt?commit=$GITHUB_SHA&attempt=$attempt") || deployed=
+            if [[ "$deployed" == "$GITHUB_SHA" ]]; then
+              python scripts/docs_site/indexnow.py --previous-public-pages "$previous_routes" --changes-file "$changed"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo 'indexnow: production deployment was not confirmed' >&2
+          exit 1

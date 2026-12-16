@@ -6,7 +6,7 @@ import { listTokens, type TokenEntry } from "../api";
 import { getModelStatus } from "../api/models";
 import { useStore } from "../lib/state";
 import { FIRST_CALL_POLL_MS, FIRST_CALL_WAIT_MS } from "../lib/clients";
-import { parseChTime } from "../lib/format";
+import { parseChTime } from "../lib/chTime";
 import { useVisiblePoll } from "../lib/hooks";
 import { hasPlatformAdminClaim } from "../lib/role";
 import {
@@ -19,7 +19,7 @@ import {
   type OnboardingStep,
 } from "../lib/onboarding";
 import { AddMemoryDialog } from "../flows/AddMemoryDialog";
-import { DOCS_MCP_URL } from "../flows/TokenGate";
+import { DOCS_MCP_URL } from "../lib/docsLinks";
 import { ExternalLink, Loading, Panel } from "./ui";
 import type { Identity } from "../api";
 

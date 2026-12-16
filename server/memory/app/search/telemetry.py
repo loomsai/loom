@@ -146,6 +146,12 @@ def _loop_lag_column(work: Any) -> float:
     return 0.0
 
 
+def _ledger_session(input: MemorySearchInput) -> str | None:
+    """The session a ledger row names: the read's own session bound, else the session its
+    caller reads for (`_reader_session_id`)."""
+    return input.session_id or input._reader_session_id
+
+
 def _build_query_node_row(
     input: MemorySearchInput, output: Any, embedder: Any, query_vec: list[float] | None
 ) -> dict[str, Any] | None:
@@ -174,7 +180,7 @@ def _build_query_node_row(
         embedding_model=str(getattr(embedder, "model_name", "") or ""),
         returned_keys=[h.memory_key for h in hits],
         abstain=bool(getattr(output, "abstain", False)),
-        session_id=str(input.session_id or "-"),
+        session_id=str(_ledger_session(input) or "-"),
     )
 
 
@@ -193,7 +199,7 @@ def _schedule_exposure(input: MemorySearchInput, hits: list[Any]) -> None:
             namespace=input.namespace,
             agent=input.agent,
             user_id=input.user_id,
-            session_id=input.session_id,
+            session_id=_ledger_session(input),
             run_id=input.run_id,
             read_scope=str(input.read_scope or "namespace"),
             query=input.query,
@@ -238,7 +244,7 @@ def _schedule_trace_log(
                     [row],
                     settings={"async_insert": 1, "wait_for_async_insert": 0},
                 )
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:  # noqa: BLE001 — a ledger row, never the answer
                 log.warning("%s write failed (non-fatal): %s", table, e)
 
     after_write.schedule(_bg(), name="memory.search.trace_log")
@@ -413,7 +419,7 @@ async def _start_actual_work(input: MemorySearchInput) -> tuple[dict[str, Any], 
             actual_work["enumeration_shaped"] = True
             from server.observability.metrics import record_enumeration_shaped
 
-            record_enumeration_shaped(namespace=input.namespace)
+            record_enumeration_shaped()
     except Exception as e:  # noqa: BLE001 — a signal never fails a read
         log.debug("enumeration-shape check failed: %s", e)
 

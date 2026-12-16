@@ -46,6 +46,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
+from server.core import org_registry
 from server.core.datetimes import naive_utc_now_seconds
 from server.core.errors import LoomServerError, ValidationError
 from server.identity.domain.read_scope import WHOLE_NAMESPACE
@@ -307,15 +308,6 @@ def refused_at(org: str, namespace: str, schema_sha256: str) -> dict[str, tuple[
     }
 
 
-def _cursor() -> tuple[str, str] | None:
-    """The (org, namespace) the last pass stopped at; None for the first pass."""
-    try:
-        cursor = json.loads(pass_context.resume_cursor() or "[]")
-    except ValueError:
-        return None
-    return (str(cursor[0]), str(cursor[1])) if len(cursor) == 2 else None
-
-
 def _out_of_time(stop_at: float) -> bool:
     return time.monotonic() >= stop_at
 
@@ -451,7 +443,10 @@ async def run_pass(cfg: StructuredProfileConfig | None = None) -> StructuredProf
     result = StructuredProfileResult()
     with record_pass("structured_profile") as rec:
         _prune()
-        off = sorted(await customer.switched_off_orgs())
+        refused = await org_registry.work_refused()
+        if refused is None:  # a shut cell gate: nothing may be taken
+            return result
+        off = sorted(await customer.switched_off_orgs() | set(refused))
         max_users = settings.structured_profile_max_users_per_pass
         budget = max_users
         # The pass takes no user in the second half of its deadline, which leaves the
@@ -462,7 +457,7 @@ async def run_pass(cfg: StructuredProfileConfig | None = None) -> StructuredProf
         # Namespaces that used their whole share: the budget others left goes to them,
         # from the users their scan already found.
         hungry: list[ActiveSchema] = []
-        after = _cursor()
+        after = pass_context.resume_pair()
         wrapped = False
         while budget > 0 and not wrapped and not _out_of_time(stop_at):
             # Backing-off namespaces are left out in SQL so the limit counts only runnable ones.
@@ -482,7 +477,7 @@ async def run_pass(cfg: StructuredProfileConfig | None = None) -> StructuredProf
                 after = _key(rows[-1])
             spaces = [s for s in (_parse(r, result) for r in rows) if s is not None]
             share = math.ceil(budget / len(spaces)) if spaces else 0
-            for schema in spaces:
+            for schema in org_registry.taken(spaces, refused, lambda s: s.org):
                 if budget <= 0 or _out_of_time(stop_at):
                     break
                 pass_context.check_stop()
@@ -498,7 +493,7 @@ async def run_pass(cfg: StructuredProfileConfig | None = None) -> StructuredProf
                 if len(users) == limit:
                     hungry.append(schema)
                 await _build_users(schema, users, result, stop_at)
-        for schema in hungry:
+        for schema in org_registry.taken(hungry, refused, lambda s: s.org):
             if budget <= 0 or _out_of_time(stop_at):
                 break
             pass_context.check_stop()

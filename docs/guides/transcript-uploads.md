@@ -1,0 +1,214 @@
+---
+title: Upload a meeting transcript
+description: Upload a speech-to-text transcript as a .vtt or .transcript.json file, so Loom cites who spoke and when and reports the words its vendor heard with low confidence.
+---
+
+# Upload a meeting transcript
+
+A meeting transcript from a speech-to-text service goes into a namespace as a `.vtt` file
+or as a `.transcript.json` file, Loom's JSON form, which keeps the confidence the service
+gave each word. Loom converts either one itself, so no extractor service is needed. The
+document reads like a meeting synced from a recording source: one section per five
+minutes, a paragraph per speaker turn, and a turn map. Search hits, `knowledge.get` and
+`context.pack` use the map to say who spoke and where in the recording
+([discussion contract](../architecture/discussion-contract.md)). Words heard with low
+confidence are listed beside the text and never changed in it.
+
+## Upload the file
+
+Any way of ingesting a file works ([ingesting files](../features/knowledge.md#ingesting-files)):
+
+- Dashboard: **Library** > **Add document**, then pick or drop the file. The dialog shows
+  its format as `transcript`.
+- Python SDK: `await agent.knowledge.ingest_file("standup.transcript.json")`.
+- HTTP: `POST /v1/knowledge.upload?org=&namespace=&filename=standup.vtt` with the file as
+  the body, then `knowledge.ingest` with the `upload_id` it answers.
+
+The format is `options.format` when the ingest gives one, else the file name's (`.vtt`,
+`.transcript.json`, in any case), else the media type's (`text/vtt`), so a `call.vtt`
+ingested with `options.format: "text"` is stored as plain text. The document's title is
+the one the ingest gives, else the JSON file's `title`, else the file name. The dashboard,
+the ingest CLI and the SDKs' `ingest_file` give a `.vtt` file its name less the extension
+unless you set a title, and give a `.transcript.json` file none, so its own `title` is
+used. A file that breaks the format fails the job with `transcript_invalid`, and
+`error_message` names the field first, for example `turns[3].end: the end is before the
+start`.
+
+## The `.transcript.json` format
+
+A UTF-8 JSON object; a byte order mark is allowed. Keys the format does not name are
+ignored, so a converter may keep a vendor's extra fields.
+
+| Field                    | Rule                                                                                                                                                           |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `title`                  | Optional string of at most 1,024 characters. A title given with the ingest wins.                                                                               |
+| `started_at`             | Optional RFC 3339 time with an offset, such as `2026-11-03T14:00:00Z`. A time without an offset is refused. It dates the document and each turn.               |
+| `recording_link`         | Optional `https` link to the recording. A passcode in its query (`pwd=`) is removed before it is stored.                                                       |
+| `participants`           | Optional list of at most 1,000 `{"name": ..., "email": ...}`. A name has 1 to 200 characters; the email is optional and stored in lower case.                  |
+| `turns`                  | 1 to 50,000 turns, in the order they were said.                                                                                                                |
+| `turns[i].speaker`       | String of at most 200 characters; may be empty.                                                                                                                |
+| `turns[i].speaker_email` | Optional. It names the participant who spoke, and is added to the participants when they do not list it.                                                       |
+| `turns[i].start`, `.end` | Seconds from the start of the recording: numbers from 0 to 172,800 (48 hours), the end not before the start. A value in milliseconds must be divided by 1,000. |
+| `turns[i].text`          | The words of the turn; runs of whitespace become one space. A turn with no text is dropped, and the job's warnings count the dropped turns.                    |
+| `turns[i].confidence`    | Optional score from 0 to 1, or `null`: the service's confidence for the whole turn.                                                                            |
+| `turns[i].words`         | Optional list of at most 5,000 `{"text", "start", "end", "confidence"}`, in order. `start` and `end` are optional seconds; `confidence` is 0 to 1 or `null`.   |
+
+A minimal file:
+
+```json
+{
+  "title": "Pricing review",
+  "started_at": "2026-11-03T14:00:00Z",
+  "participants": [{ "name": "Ana Ruiz", "email": "ana@example.com" }],
+  "turns": [
+    {
+      "speaker": "Ana Ruiz",
+      "speaker_email": "ana@example.com",
+      "start": 754.0,
+      "end": 760.0,
+      "text": "We ship on Friday.",
+      "words": [
+        { "text": "We", "start": 754.0, "confidence": 0.98 },
+        { "text": "ship", "start": 754.4, "confidence": 0.97 },
+        { "text": "on", "start": 754.8, "confidence": 0.99 },
+        { "text": "Friday.", "start": 755.1, "confidence": 0.31 }
+      ]
+    }
+  ]
+}
+```
+
+A turn's speaker names a participant by `speaker_email`, else by name when exactly one
+participant has that name. Two people with one name are told apart only by email.
+
+## `.vtt` files
+
+A WebVTT file is read exactly as a recording source reads a meeting store's transcript,
+so the same file gives the same text and turns either way:
+
+- A cue's speaker is its `<v Name>` span, or a leading `Name: ` when most cues start that
+  way.
+- A cue with no text is dropped and counted in the job's warnings; a cue whose timing
+  cannot be read is skipped.
+- A cue's times are its offsets in the recording. The file gives no meeting start, so
+  turns have no UTC time, and no confidence.
+
+## Low-confidence words
+
+`LOOM_KNOWLEDGE_TRANSCRIPT_LOW_CONFIDENCE` (0.6 by default, a
+[live setting](../reference/configuration.md)) is the score below which a word is
+reported. A word at the threshold is not. Each word is found in its turn's text, as
+written or ignoring case. A word the text does not hold is skipped, never guessed. Words
+with only spaces between them are one report, with the lowest score and the time of the
+first word. A turn scored as a whole, with no words, is reported over its whole text
+when its score is below the threshold. A word with no letter or digit, such as a
+punctuation mark a service scores, is never reported.
+
+What reads them:
+
+- A search hit's `discussion.low_confidence_spans`: each report's char range in the hit's
+  `content`, its score and `offset_ms`, the time from the recording's start.
+- Agent text (`context.pack`, `loom_search`): a line after the passage,
+  `Low-confidence words, check the recording: Friday. at 12:35 into the recording`.
+- `loom docs cat --turns`: a `low confidence: Friday. (0.31)` line under the turn.
+- The Library: the words are underlined in the turn list and in passage rows, with a line
+  under the text that lists them.
+- Each turn's `asr_confidence`: the mean of its scored words.
+
+The score is the service's own, and Loom does not recalibrate it: services differ in how
+their scores spread, so pick the threshold for the service you use. The reports are made
+when the transcript is stored. A new threshold applies to transcripts ingested after it;
+ingest a file again to report it at the new threshold.
+
+## Convert a service's output
+
+Each recipe reads the service's JSON result and writes a `.transcript.json` file. Check
+the field names against the version of the service you use.
+
+### Deepgram
+
+With `utterances=true` and diarization on, `results.utterances[]` holds each turn, with
+times in seconds and `words[].confidence`.
+
+```python
+import json
+
+
+def deepgram(result: dict, title: str) -> dict:
+    turns = [
+        {
+            "speaker": f"Speaker {u.get('speaker', 0)}",
+            "start": u["start"],
+            "end": u["end"],
+            "text": u["transcript"],
+            "confidence": u.get("confidence"),
+            "words": [
+                {
+                    "text": w.get("punctuated_word", w["word"]),
+                    "start": w["start"],
+                    "end": w["end"],
+                    "confidence": w.get("confidence"),
+                }
+                for w in u.get("words", [])
+            ],
+        }
+        for u in result["results"]["utterances"]
+    ]
+    return {"title": title, "turns": turns}
+
+
+with open("standup.transcript.json", "w") as f:
+    json.dump(deepgram(json.load(open("deepgram.json")), "Standup"), f)
+```
+
+### AssemblyAI
+
+With speaker labels on, `utterances[]` holds each turn. Its times are milliseconds, so
+divide them by 1,000; `words[].confidence` is the word's score.
+
+```python
+def assemblyai(result: dict, title: str) -> dict:
+    turns = [
+        {
+            "speaker": f"Speaker {u['speaker']}",
+            "start": u["start"] / 1000,
+            "end": u["end"] / 1000,
+            "text": u["text"],
+            "confidence": u.get("confidence"),
+            "words": [
+                {
+                    "text": w["text"],
+                    "start": w["start"] / 1000,
+                    "end": w["end"] / 1000,
+                    "confidence": w.get("confidence"),
+                }
+                for w in u.get("words", [])
+            ],
+        }
+        for u in result["utterances"]
+    ]
+    return {"title": title, "turns": turns}
+```
+
+### WhisperX
+
+After alignment and diarization, `segments[]` holds each turn, with times in seconds. A
+word's `score` is the probability of its alignment to the audio, not a recognition
+confidence, so this recipe sends no confidence: a low alignment score marks a word placed
+badly in time, not a word heard wrongly. A word whose time could not be aligned, such as
+a number, has no `start`.
+
+```python
+def whisperx(result: dict, title: str) -> dict:
+    turns = [
+        {
+            "speaker": s.get("speaker", ""),
+            "start": s["start"],
+            "end": s["end"],
+            "text": s["text"],
+            "words": [{"text": w["word"], "start": w.get("start")} for w in s.get("words", [])],
+        }
+        for s in result["segments"]
+    ]
+    return {"title": title, "turns": turns}
+```

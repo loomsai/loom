@@ -8,14 +8,35 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from typing import Any
 
 from server.core.errors import VectorInputTooLargeError
 from server.memory.app.search.context import SearchContext
 from server.memory.app.search.scoring import drop_rerank_trail
 from server.memory.app.search.verdict import gate_order
-from server.memory.domain.search_types import hit_sort_key
+from server.memory.domain.search_types import hit_row_key, hit_sort_key
+from server.observability import degradations
 
 log = logging.getLogger(__package__)
+
+
+def merge_retry_rows(hits: list[Any], retry_hits: list[Any], namespace: str) -> list[Any]:
+    """`hits`, then each row of the retry pass that is not one of them. Rows are matched by
+    stored row, not by text: the retry pass served its rows shaped (bodies, dates in the
+    text), so the same row reads differently from this pass's copy. A record hit carries its
+    parent's key and session, so its record id keeps two records of one parent apart."""
+
+    def row(h: Any) -> tuple[Any, str]:
+        return (hit_row_key(h, namespace), str(getattr(h, "source_resource_id", "") or ""))
+
+    seen = {row(h) for h in hits}
+    out = list(hits)
+    for rh in retry_hits:
+        if (key := row(rh)) not in seen:
+            seen.add(key)
+            drop_rerank_trail(rh)  # a retry row's rerank trail is on the retry pool's scale
+            out.append(rh)
+    return out
 
 
 async def _maybe_iterative_retry(ctx: SearchContext) -> None:
@@ -30,9 +51,8 @@ async def _maybe_iterative_retry(ctx: SearchContext) -> None:
     if not (
         getattr(input, "recipe", "") == "quality"
         and 0.35 <= _iter_top_sim <= 0.65
-        # Chronological intent: the date IS the answer and the chronological sort owns the
-        # final order. This leg merges a recursive result and re-sorts by rank_score, which
-        # would clobber that date order.
+        # Chronological intent: the date sort breaks the window's rank ties by date, and
+        # this leg re-sorts the merged rows by `hit_sort_key`, which breaks them by distance.
         and not ctx.chronological_intent
         # One level of re-entry: a re-entered pass never retries again.
         and getattr(input, "_pass_depth", 0) == 0
@@ -86,26 +106,11 @@ async def _maybe_iterative_retry(ctx: SearchContext) -> None:
                 handle_memory_search(retry_input),
                 timeout=ctx.search_budget.remaining_wall_s(),
             )
-            # Merge dedup at the content-aware grain (namespace,
-            # memory_key, excerpt) — matching the sub-query / anchor merge.
-            seen_keys = {
-                (h.namespace or input.namespace, h.memory_key, h.content_excerpt)
-                for h in final_hits
-            }
-            for rh in retry_out.results:
-                rh_key = (
-                    rh.namespace or input.namespace,
-                    rh.memory_key,
-                    rh.content_excerpt,
-                )
-                if rh_key not in seen_keys:
-                    seen_keys.add(rh_key)
-                    # A retry row's rerank trail is on the retry pool's scale.
-                    drop_rerank_trail(rh)
-                    final_hits.append(rh)
+            final_hits = merge_retry_rows(final_hits, retry_out.results, input.namespace)
             final_hits.sort(key=hit_sort_key)
             ctx.final_hits = final_hits[: input.top_k]
         except VectorInputTooLargeError:
             raise
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001 — the first pass's hits answer without the retry's
+            degradations.partial("memory.search", "retry_dropped", e)
             log.warning("iterative retrieve retry failed: %s", e)

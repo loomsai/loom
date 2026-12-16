@@ -36,10 +36,10 @@ def _clean(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     ph.reset()
-    _cache._cache._store.clear()
+    _cache._cache.clear()
     yield
     ph.reset()
-    _cache._cache._store.clear()
+    _cache._cache.clear()
 
 
 def _openai(monkeypatch: pytest.MonkeyPatch, payload: dict, *, dim: int = 3):
@@ -69,7 +69,7 @@ async def test_openai_wrong_width_is_refused_and_marks_the_provider(monkeypatch)
     with pytest.raises(MalformedEmbedding):
         await emb._embed_one_raw("hello")
     assert ph.status()["providers"]["openai:embeddings"]["failing"] is True
-    assert _cache._cache._store == {}
+    assert len(_cache._cache) == 0
 
 
 async def test_openai_batch_with_a_repeated_index_fails_the_batch(monkeypatch) -> None:

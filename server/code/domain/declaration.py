@@ -14,7 +14,8 @@ from collections.abc import Iterator, Sequence
 from functools import lru_cache
 from typing import Any, NamedTuple
 
-from server.code.domain.anchor import NO_SHAPE, Shape, extension, fingerprint, language, unnumbered
+from server.code.domain.anchor import NO_SHAPE, Shape, extension, language, unnumbered
+from server.code.domain.anchor_state import fingerprint
 from server.code.domain.extract import bounded_parse
 from server.code.domain.extract.lang_typescript_nodes import (
     _is_function_like,
@@ -293,34 +294,71 @@ def _joined(shapes: Sequence[Shape]) -> Shape:
 
 class Member(NamedTuple):
     """One declaration: what its fingerprint covers, its rename shapes and the text the
-    judge reads, the first and last under its conditions."""
+    judge reads, the first and last under its conditions. `signature` is its head (the
+    tokens before its body, the declared name written `_`), `doc_blind` what it hashes
+    with a docstring's text left empty, `own` its tokens with each member declaration it
+    nests as one placeholder ('' when it nests none), and `members` each nested member's
+    name and fingerprint in source order."""
 
     hashed: str
     shape: Shape
     shown: str
+    signature: str = ""
+    doc_blind: str = ""
+    own: str = ""
+    members: tuple[tuple[str, str], ...] = ()
+
+    @classmethod
+    def unparsed(cls, hashed: str, shown: str) -> Member:
+        """A declaration the parser cannot single out: its whole text stands for its head
+        and its docstring-blind print, so any edit of it moves both, also beside parsed
+        declarations of its name."""
+        return cls(hashed, NO_SHAPE, shown, signature=hashed, doc_blind=hashed)
 
 
 class Prints(NamedTuple):
-    """A definition's fingerprints, and the text the judge reads of it."""
+    """A definition's fingerprints, and the text the judge reads of it. `signature`,
+    `doc_blind` and `own` print its declarations' heads, its text but docstrings, and its
+    own statements with each member as a placeholder ('' for a leaf); `members` holds a
+    container's (member name, member fingerprint), source order, overloads joined."""
 
     body: str
     shape: Shape
     shown: str
+    signature: str = ""
+    doc_blind: str = ""
+    own: str = ""
+    members: tuple[tuple[str, str], ...] = ()
 
     @classmethod
     def over(cls, members: Sequence[Member]) -> Prints:
         """The fingerprints and judge's text of `members` together, in order."""
+        own = [m.own for m in members]
         return cls(
             fingerprint([m.hashed for m in members]),
             _joined([m.shape for m in members]),
             "\n\n".join(m.shown for m in members),
+            fingerprint([m.signature for m in members]),
+            fingerprint([m.doc_blind for m in members]),
+            fingerprint(own) if any(own) else "",
+            _joined_members([m.members for m in members]),
         )
+
+
+def _joined_members(families: Sequence[tuple[tuple[str, str], ...]]) -> tuple[tuple[str, str], ...]:
+    """Each member name once, first seen first, with the fingerprint of its prints across
+    `families` (a container declared in several `#if` branches), in order."""
+    prints: dict[str, list[str]] = {}
+    for family in families:
+        for name, hashed in family:
+            prints.setdefault(name, []).append(hashed)
+    return tuple((n, h[0] if len(h) == 1 else fingerprint(h)) for n, h in prints.items())
 
 
 # Bump when fingerprints or shapes change for the same code: links hashed under another
 # `fingerprint_version` are re-hashed. Never reuse a number: a stored link under it would
 # read as current.
-_RULES = 8
+_RULES = 9
 
 
 # the words that open a scope, its name after them (`class DLL_EXPORT Foo`, a template
@@ -335,7 +373,7 @@ _BINDING_WORDS = {
 }
 
 
-def _grammar(path: str) -> str | None:
+def grammar_for(path: str) -> str | None:
     """The tree-sitter grammar of `path` by the language the index parses it as; None
     for one without."""
     grammar = _GRAMMARS.get(language(path))
@@ -362,7 +400,7 @@ def edit_pattern(name: str, path: str) -> str | None:
         pattern += (
             f"|{edge}({_SCOPE_WORDS})[^[:alnum:]_{{(]({between}[^[:alnum:]_{{(])?({named}){end}"
         )
-        if binding := _BINDING_WORDS.get(_grammar(path) or ""):
+        if binding := _BINDING_WORDS.get(grammar_for(path) or ""):
             pattern += f"|{edge}({binding})[[:space:]]+({named}){end}"
     return pattern
 
@@ -384,7 +422,9 @@ def fingerprint_version() -> str:
 
 
 @lru_cache(maxsize=8)
-def _parser(grammar: str) -> Any:
+def parser_for(grammar: str) -> Any:
+    """The tree-sitter parser of a grammar `grammar_for` names, built once; ImportError
+    when the grammar's package is not installed. Parse through `bounded_parse.parse`."""
     import importlib
 
     import tree_sitter
@@ -415,11 +455,11 @@ class Declarations:
     def parse(cls, path: str, source: bytes, tree: Any = None) -> Declarations | None:
         """`source`'s declarations; `tree`, the index's parse of the same bytes, is reused
         when it was made with this grammar."""
-        grammar = _grammar(path)
+        grammar = grammar_for(path)
         if grammar is None:
             return None
         try:
-            parser = _parser(grammar)
+            parser = parser_for(grammar)
             if tree is None or getattr(tree, "language", None) != parser.language:
                 tree = bounded_parse.parse(parser, source)
             return cls(source, tree.root_node, grammar)
@@ -551,11 +591,14 @@ class Declarations:
         at = self._at(line, name)
         return None if at is None else self._member(at, name, shapes)
 
-    def _member(self, at: tuple[Any, Any], name: str, shapes: bool) -> Member:
+    def _member(
+        self, at: tuple[Any, Any], name: str, shapes: bool, *, nested: bool = True
+    ) -> Member:
         """Its own bytes (not the lines it shares with others) under the conditions that
         select it, as its fingerprint covers them and as the judge reads them: one
         `(selected when: ...)` line a condition, then the code as written, from the
-        indent of its first line."""
+        indent of its first line. Its head, docstring-blind, own and member prints only
+        with `nested` (a member's own print is read without them)."""
         found = self._declared(at[1], name)
         guard, own = self._guard(at[1]), self._own_text(at, found)
         conditions = "".join(f"(selected when: {g})\n" for g in guard.splitlines())
@@ -563,12 +606,46 @@ class Declarations:
         indent = self.source[self.source.rfind(b"\n", 0, start) + 1 : start]
         shown = conditions + (indent.decode() if indent.isspace() else "") + own
         if found is None:
-            hashed, shape = own, NO_SHAPE
-        else:
-            tokens = self._tokens(at, found[0])
-            hashed = _hashed(tokens)
-            shape = self._shape(found, name, guard, tokens) if shapes else NO_SHAPE
-        return Member(f"{guard}\n{hashed}" if guard else hashed, shape, shown)
+            return Member.unparsed(_guarded(guard, own), shown)
+        tokens = self._tokens(at, found[0])
+        hashed = _guarded(guard, _hashed(tokens))
+        shape = self._shape(found, name, guard, tokens) if shapes else NO_SHAPE
+        if not nested:
+            return Member(hashed, shape, shown)
+        spans = self._nested(found[2]) if _is_container(found[0]) else []
+        return Member(
+            hashed,
+            shape,
+            shown,
+            _guarded(guard, _signature(found, tokens)),
+            _guarded(guard, _hashed(tokens._replace(texts=_doc_blind(tokens)))),
+            _guarded(guard, _own(tokens, [span for span, _, _ in spans])) if spans else "",
+            self._member_prints(spans),
+        )
+
+    def _nested(self, body: Any) -> list[tuple[tuple[int, int], str, tuple[Any, Any]]]:
+        """((start, end) bytes, name, (first node, node)) of each member declaration
+        directly in `body`, in source order; none for a body that declares none."""
+        if body is None:
+            return []
+        found = []
+        for spelling, nodes in self._members(_chain(body)).items():
+            for node in nodes:
+                at = _prefixed(node, self.grammar)
+                found.append(((at[0].start_byte, node.end_byte), spelling, at))
+        return sorted(found, key=lambda f: f[0])
+
+    def _member_prints(
+        self, spans: Sequence[tuple[tuple[int, int], str, tuple[Any, Any]]]
+    ) -> tuple[tuple[str, str], ...]:
+        """(name, fingerprint) of each nested member name, first declared first, its
+        declarations joined in source order."""
+        prints: dict[str, list[str]] = {}
+        for _, spelling, at in spans:
+            prints.setdefault(spelling, []).append(
+                self._member(at, spelling, False, nested=False).hashed
+            )
+        return tuple((n, fingerprint(h)) for n, h in prints.items())
 
     def _tokens(self, at: tuple[Any, Any], decl: Any) -> _Tokens:
         fields = _Fields()
@@ -776,6 +853,80 @@ def _hashed(tokens: _Tokens) -> str:
     parentheses are kept in C++, Go, Rust and Java."""
     _, marks, texts, _ = tokens
     return "\n".join([*(f"{m} {t}" for m, t in zip(marks, texts, strict=False)), marks[-1]])
+
+
+# Every symbol kind whose definition nests member definitions. An anchor on one follows
+# its own statements and the members the section that names it cites, not every member.
+CONTAINER_KINDS = frozenset(
+    {
+        "class",
+        "struct",
+        "union",
+        "interface",
+        "trait",
+        "enum",
+        "record",
+        "impl",
+        "module",
+        "namespace",
+        "object",
+    }
+)
+
+
+# the words a container's node type holds: its kind, or `mod` (Rust's `mod_item`)
+_CONTAINER_WORDS = CONTAINER_KINDS | {"mod"}
+
+
+def _is_container(decl: Any) -> bool:
+    """A declaration node of a container kind: one of its type's words is the kind
+    (`class_definition`, `impl_item`, `mod_item`, `abstract_class_declaration`), so a
+    `constructor_declaration` is not one."""
+    return not _CONTAINER_WORDS.isdisjoint(decl.type.split("_"))
+
+
+def _guarded(guard: str, text: str) -> str:
+    return f"{guard}\n{text}" if guard else text
+
+
+def _signature(found: tuple[Any, Any, Any], tokens: _Tokens) -> str:
+    """The declaration's head as its fingerprint covers it: the tokens before its body
+    (every token when it has none: an abstract method, an alias), the declared name token
+    written `_`. Comments and layout are already out of `tokens` (`_leaves`), so a
+    reformat or a comment leaves it, and so does a rename."""
+    _, named, body = found
+    leaves, marks, texts, _ = tokens
+    end = body.start_byte if body is not None else None
+    return "\n".join(
+        f"{marks[i]} {'_' if _same(x, named) else texts[i]}"
+        for i, x in enumerate(leaves)
+        if end is None or x.start_byte < end
+    )
+
+
+def _doc_blind(tokens: _Tokens) -> list[str]:
+    """`tokens`' texts with each docstring's text empty: a docstring-only edit leaves
+    what they hash."""
+    return [
+        "" if isinstance(x, _DocGap) else t
+        for x, t in zip(tokens.leaves, tokens.texts, strict=True)
+    ]
+
+
+def _own(tokens: _Tokens, spans: Sequence[tuple[int, int]]) -> str:
+    """The tokens outside `spans` (its nested members) with each span as one `<member>`
+    token; a token's closing marks are left out, so a member's own nesting never reaches
+    the tokens after it."""
+    out: list[str] = []
+    seen: set[tuple[int, int]] = set()
+    for x, mark, text in zip(tokens.leaves, tokens.marks, tokens.texts, strict=False):
+        span = next((s for s in spans if s[0] <= x.start_byte < s[1]), None)
+        if span is None:
+            out.append(f"{mark.replace(')', '')} {text}")
+        elif span not in seen:
+            seen.add(span)
+            out.append("<member>")
+    return "\n".join(out)
 
 
 def _ends(parent: Any, node: Any) -> bool:
@@ -1021,6 +1172,11 @@ class _Gap(NamedTuple):
     prev_sibling: Any = None
 
 
+class _DocGap(_Gap):
+    """A Python docstring's text: hashed as `_Gap` is, and left empty by the
+    docstring-blind print."""
+
+
 def _gaps(node: Any, source: bytes, grammar: str) -> list[Any]:
     """`node`'s children in order with the text between them that none covers, trimmed
     and only when not blank; a string's text as `_runs` reads it, a docstring as
@@ -1087,7 +1243,7 @@ def _docstring(node: Any, source: bytes) -> list[Any] | None:
         return None
     text = inspect.cleandoc(_decoded(source[opener.end_byte : closer.start_byte]))
     cleaned = "\n".join(line.rstrip() for line in text.splitlines())
-    return [opener, _Gap(opener.end_byte, closer.start_byte, cleaned), closer]
+    return [opener, _DocGap(opener.end_byte, closer.start_byte, cleaned), closer]
 
 
 def _decoded(text: bytes) -> str:

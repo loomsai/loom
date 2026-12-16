@@ -3,6 +3,8 @@ row (wire models in server/memory/api/models_crud.py)."""
 
 from __future__ import annotations
 
+from typing import Any
+
 from server.memory.api.models_apply import MemoryApplyInput, MemoryApplyOutput
 from server.memory.api.models_crud import MemorySweepExpiredInput, MemorySweepExpiredOutput
 
@@ -24,8 +26,22 @@ async def handle_memory_sweep_expired(inp: MemorySweepExpiredInput) -> MemorySwe
     return MemorySweepExpiredOutput(**res.as_dict())
 
 
+def apply_audit_subject(input: MemoryApplyInput, response: Any) -> dict[str, Any]:
+    """What a memory.apply's audit row records: the input as the default subject shapes
+    it, with `target.rows` kept as sent (each key and its version as decimal text). The
+    default hashes a list of objects whole, which would name no row."""
+    from server.observability import audit
+
+    subject = audit.input_subject(input)
+    if input.target.rows:
+        subject["target"]["rows"] = [
+            {"memory_key": ref.memory_key, "version": str(ref.version)} for ref in input.target.rows
+        ]
+    return subject
+
+
 async def handle_memory_apply(inp: MemoryApplyInput) -> MemoryApplyOutput:
-    from server.memory.app.apply import apply_one, resolve
+    from server.memory.app.apply import apply_named, apply_one, resolve
 
     rows, truncated = await resolve(inp)
     out = MemoryApplyOutput(
@@ -35,9 +51,15 @@ async def handle_memory_apply(inp: MemoryApplyInput) -> MemoryApplyOutput:
         matched=len(rows),
         truncated=truncated,
     )
-    for row in rows:
-        r = await apply_one(row, inp)
-        out.rows.append(r)
+    if inp.target.rows:
+        # Every row named, in the order sent, a key with no live head included.
+        heads = {row.memory_key: row for row in rows}
+        for ref in inp.target.rows:
+            out.rows.append(await apply_named(heads.get(ref.memory_key), ref, inp))
+    else:
+        for row in rows:
+            out.rows.append(await apply_one(row, inp))
+    for r in out.rows:
         if r.status == "applied":
             out.applied += 1
         elif r.status == "would_apply":
@@ -48,4 +70,7 @@ async def handle_memory_apply(inp: MemoryApplyInput) -> MemoryApplyOutput:
             out.noop += 1
         else:
             out.failed += 1
+        out.protected.pinned += r.pinned
+        out.protected.verified += r.verified
+        out.protected.has_files += r.has_files
     return out

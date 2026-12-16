@@ -45,7 +45,7 @@ def test_one_function_everywhere() -> None:
 @pytest.mark.asyncio
 async def test_cached_embed_sends_the_normalised_text(monkeypatch) -> None:
     monkeypatch.setattr(settings, "embedding_cache_shared", False)
-    ec._cache._store.clear()
+    ec._cache.clear()
     seen: list[str] = []
 
     async def fetch(text: str) -> list[float]:
@@ -95,7 +95,7 @@ async def test_batch_and_query_never_share_a_process_cache_entry(monkeypatch) ->
 
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     monkeypatch.setattr(settings, "embedding_cache_shared", False)
-    ec._cache._store.clear()
+    ec._cache.clear()
     sent: list[str] = []
 
     class _Resp:

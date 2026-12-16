@@ -89,22 +89,34 @@ async def test_an_empty_queue_is_one_statement() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_row_whose_value_vanished_between_the_statements_is_null_not_lost() -> None:
+async def test_a_located_row_the_fetch_did_not_return_keeps_its_place_with_no_value() -> None:
+    """The fetch omits a located pair when that version was merged away or erased after
+    the locate. The store returns every located row, so the handler's cursor is the
+    located page's, and that row has the value None; a stored empty value is `''`."""
     located = [
         {
-            "memory_id": "a",
-            "memory_key": "k1",
+            "memory_id": mid,
+            "memory_key": key,
             "memory_type": "fact",
-            "version": 20,
+            "version": version,
             "pinned": False,
             "created_at": _T,
             "conflict_with": [],
             "sensitivity": "",
         }
+        for mid, key, version in (("a", "k1", 30), ("b", "k2", 20), ("c", "k3", 10))
     ]
-    ch = _CH(located, [])
-    (row,) = await conflicts_repo.list_conflicted("o", "n", ch=ch, scope=WHOLE_NAMESPACE)
-    assert row["memory_key"] == "k1" and row["value"] is None
+    values = [
+        {"memory_id": "a", "version": 30, "value": '"one"'},
+        {"memory_id": "c", "version": 10, "value": ""},
+    ]
+    ch = _CH(located, values)
+    rows = await conflicts_repo.list_conflicted("o", "n", ch=ch, scope=WHOLE_NAMESPACE)
+    assert [(r["memory_key"], r["version"], r["value"]) for r in rows] == [
+        ("k1", 30, '"one"'),
+        ("k2", 20, None),
+        ("k3", 10, ""),
+    ]
 
 
 @pytest.mark.asyncio

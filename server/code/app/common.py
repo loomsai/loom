@@ -8,18 +8,21 @@ import asyncio
 import logging
 import time
 import uuid
+from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, TypedDict
 
+from server.code.app.call_identity import code_call_identity
 from server.code.app.spans import (
     current_otel_ids,
     set_code_span_attributes,
 )
-from server.code.app.ttl_cache import TtlCache
 from server.core.background import create_deferred_task
-from server.core.errors import PreconditionFailedError
+from server.core.errors import PreconditionFailedError, ValidationError, caller_text
 from server.core.relative_paths import without_dot_slashes
+from server.core.ttl_cache import TtlCache
+from server.observability import degradations
 from server.observability.consumer import current_consumer
 from server.settings import settings
 
@@ -71,8 +74,8 @@ if TYPE_CHECKING:
 
 
 def require_code_intel() -> None:
-    """Kill switch (rollback level 1): every code.* handler but `code.repo.remove`
-    calls this first."""
+    """Kill switch (rollback level 1): every code.* handler but `code.repo.remove` and
+    `code.repo.remove_all` calls this first."""
     if not settings.code_intel_enabled:
         raise PreconditionFailedError(
             "code intelligence is disabled on this deployment (LOOM_CODE_INTEL_ENABLED=false)"
@@ -123,6 +126,44 @@ def gate_default_refused() -> Exception | None:
     return _GATE_DEFAULT_REFUSED.get()
 
 
+# The most code namespaces a refusal names; `code.repos` lists the rest.
+NAMESPACES_NAMED = 20
+
+
+def name_a_namespace(readable: Sequence[str] | None = None) -> str:
+    """What a code call that names no namespace is told to do: name one of `readable`,
+    the code namespaces its caller reads (the first `NAMESPACES_NAMED`, then how many
+    more), or, with none or where they were not read (None), find one in `code.repos`."""
+    if not readable:
+        return "name the code namespace to read (code.repos lists them)"
+    more = len(readable) - NAMESPACES_NAMED
+    rest = f" and {more} more; code.repos lists them" if more > 0 else ""
+    named = ", ".join(readable[:NAMESPACES_NAMED])
+    return f"name one of the code namespaces you can read: {named}{rest}"
+
+
+def namespaces_field(readable: Sequence[str] | None) -> dict[str, list[str]]:
+    """The `namespaces` the body of such a refusal carries: the names its message gives,
+    possibly none. No field where the names were not read (None): an empty list would
+    say the caller reads none."""
+    return {} if readable is None else {"namespaces": list(readable[:NAMESPACES_NAMED])}
+
+
+class NoCodeNamespaceError(ValidationError):
+    """A code call in `org` names no namespace and the deployment sets no default. Its
+    body lists as `namespaces` the code namespaces the caller reads there, where they
+    were read. A handler does not know them and raises it without: the transport that
+    answers it reads them, within the caller's budget (`gates.handler_refusal`)."""
+
+    def __init__(self, org: str, readable: Sequence[str] | None = None) -> None:
+        super().__init__(
+            "no code namespace given and this deployment sets no default "
+            f"(LOOM_CODE_NAMESPACE); {name_a_namespace(readable)}",
+            **namespaces_field(readable),
+        )
+        self.org = org
+
+
 def resolve_code_identity(org: str, namespace: str) -> tuple[str, str]:
     """Default empty org/namespace to the deployment's code namespace so a
     caller on a personal namespace lands on the indexed repo without knowing
@@ -130,28 +171,31 @@ def resolve_code_identity(org: str, namespace: str) -> tuple[str, str]:
     deployment that sets no default (LOOM_CODE_ORG / LOOM_CODE_NAMESPACE empty)
     refuses a request naming none: a read of namespace "" answers nothing."""
     from server.code.domain.index.repos import default_code_namespace
-    from server.core.errors import ValidationError
 
     org = org or settings.code_org
     if not namespace and (refused := gate_default_refused()) is not None:
         raise refused  # the gate checked no namespace: a registry read since changes nothing
     namespace = namespace or default_code_namespace(org)
-    if not org or not namespace:
-        missing = " and ".join(n for n, v in (("org", org), ("namespace", namespace)) if not v)
+    if org and not namespace:
+        raise NoCodeNamespaceError(org)
+    if not org:
+        missing = "org" if namespace else "org and namespace"
         raise ValidationError(
-            f"no code {missing} given and this deployment sets no default "
-            f"(LOOM_CODE_{'ORG' if not org else 'NAMESPACE'}); name the code namespace "
-            "to read (code.repos lists them)"
+            f"no code {missing} given and this deployment sets no default (LOOM_CODE_ORG); "
+            f"{name_a_namespace()}"
         )
     return org, namespace
 
 
-async def resolve_code_thresholds(org: str, ns: str) -> tuple[float, float]:
-    """(abstain_threshold, noise_floor) — per-namespace calibration when
-    present (code.calibrate seeds it), scalar fallbacks otherwise."""
+async def resolve_code_thresholds(org: str, ns: str) -> tuple[float, float, float]:
+    """(abstain_threshold, noise_floor, confident_similarity): the last is the cosine
+    of a confident hit, the top of the scale `retrieval_confidence` is read on.
+    Per-namespace calibration when present (code.calibrate seeds it), else the
+    embedder's boot calibration, else the scalar fallbacks."""
     from server.memory.app.embedder_calibration import (
         effective_abstain_threshold,
         effective_noise_floor,
+        effective_rerank_skip_above,
         resolve_calibration,
     )
 
@@ -159,6 +203,7 @@ async def resolve_code_thresholds(org: str, ns: str) -> tuple[float, float]:
     return (
         effective_abstain_threshold(settings.memory_search_abstain_threshold, calibration),
         effective_noise_floor(settings.memory_search_min_similarity, calibration),
+        effective_rerank_skip_above(settings.llm_rerank_skip_above, calibration),
     )
 
 
@@ -178,21 +223,25 @@ def freshness_status(lag: int, stale: bool) -> str:
     return "fresh" if lag == 0 else "behind"
 
 
-# (org, ns) -> as_of block. The block is one point read of code_index_state plus a
-# cached rev-list, and a code.search fan-out asks for it once per namespace per call.
-# 30 s per namespace per worker; code.refresh and the ingest pass invalidate it when
-# git_head moves.
-_AS_OF_CACHE: TtlCache[tuple[str, str], dict[str, Any]] = TtlCache(30.0, maxsize=2000)
+# (org, ns) -> (as_of block, the failed lag read's text or ""). The block is one point
+# read of code_index_state plus a cached rev-list, and a code.search fan-out asks for it
+# once per namespace per call. 30 s per namespace per worker; code.refresh and the
+# ingest pass invalidate it when git_head moves.
+_AS_OF_CACHE: TtlCache[tuple[str, str], tuple[dict[str, Any], str]] = TtlCache(
+    30.0, name="code.as_of", maxsize=2000
+)
 
 
 def invalidate_index_as_of(org: str, ns: str) -> None:
     _AS_OF_CACHE.pop((org, ns))
 
 
-# (org, ns) -> note. Sixty seconds per namespace; the count behind it is
-# `table_counts`' fingerprint-cached scan, held a minute while the entry is building and
-# ten otherwise (code_context).
-_COVERAGE_NOTE_CACHE: TtlCache[tuple[str, str], str] = TtlCache(60.0, maxsize=256)
+# (org, ns) -> (note, failed read's text or ""). Sixty seconds per namespace; the count
+# behind it is `table_counts`' fingerprint-cached scan, held a minute while the entry is
+# building and ten otherwise (code_context).
+_COVERAGE_NOTE_CACHE: TtlCache[tuple[str, str], tuple[str, str]] = TtlCache(
+    60.0, name="code.coverage_note", maxsize=256
+)
 
 
 def coverage_note_text(coverage: float) -> str:
@@ -210,8 +259,15 @@ async def embedding_coverage_note(repo: CodeRepo, org: str, ns: str) -> str:
     namespace's vector leg covers less than the ready threshold of its chunks, ""
     otherwise. Fail-open to "": a note must never sink a served answer."""
     hit = _COVERAGE_NOTE_CACHE.get((org, ns))
-    if hit is not None:
-        return hit
+    if hit is None:
+        hit = await _coverage_note(repo, org, ns)
+        _COVERAGE_NOTE_CACHE.put((org, ns), hit)
+    if hit[1]:  # each answer served from a failed read names it
+        degradations.partial("code_index", "coverage_note_unread", hit[1])
+    return hit[0]
+
+
+async def _coverage_note(repo: CodeRepo, org: str, ns: str) -> tuple[str, str]:
     note = ""
     try:
         from server.code.app.index_status import _counts_max_age_s, coverage_fields
@@ -227,8 +283,8 @@ async def embedding_coverage_note(repo: CodeRepo, org: str, ns: str) -> str:
         note = coverage_note_text(float(coverage_fields(counts)["embedding_coverage"]))
     except Exception as e:  # noqa: BLE001 — the note is advisory
         logger.debug("code coverage note unavailable for %s/%s: %s", org, ns, e)
-    _COVERAGE_NOTE_CACHE.put((org, ns), note)
-    return note
+        return note, caller_text(e)
+    return note, ""
 
 
 async def index_as_of(repo: CodeRepo, org: str, ns: str) -> dict[str, Any]:
@@ -243,7 +299,9 @@ async def index_as_of(repo: CodeRepo, org: str, ns: str) -> dict[str, Any]:
     answer."""
     hit = _AS_OF_CACHE.get((org, ns))
     if hit is not None:
-        block = dict(hit)
+        block = dict(hit[0])
+        if hit[1]:  # each answer served from a failed lag read names it
+            degradations.partial("git_mirror", "lag_unknown", hit[1])
         if block:
             set_code_span_attributes(lag_commits=block["lag_commits"], stale=block["stale"])
         return block
@@ -258,14 +316,17 @@ async def index_as_of(repo: CodeRepo, org: str, ns: str) -> dict[str, Any]:
 
         cfg = repo_for_namespace(org, ns)
         updated = head.get("updated_at")
+        lag_failure = ""
         if cfg is None:
             lag = -1
         elif await present_dir(cfg):
-            lag = await _lag_commits_cached(cfg, commit)
+            lag, lag_failure = await _lag_commits_cached(cfg, commit)
+            if lag_failure:
+                degradations.partial("git_mirror", "lag_unknown", lag_failure)
         else:
             lag = _published_lag(state, cfg, commit)
         fetched = (state.get("clone_head") or {}).get("updated_at")
-        unfetched = mirror_fetch_overdue(fetched)
+        unfetched = mirror_fetch_overdue(fetched, indexed_at=updated)
         stale = lag > settings.code_stale_after_commits or unfetched
         # Freshness on the span wherever as_of is emitted (search, ask, grep):
         # "was the index stale when it served this" joins latency and quality.
@@ -284,9 +345,10 @@ async def index_as_of(repo: CodeRepo, org: str, ns: str) -> dict[str, Any]:
         if failing := failing_tiers(state, cfg, ingest_lag=lag):
             # A failing tier stops moving: what it answers may trail the head, and why.
             block["failing_tiers"] = failing
-        _AS_OF_CACHE.put((org, ns), block)
+        _AS_OF_CACHE.put((org, ns), (block, lag_failure))
         return dict(block)
-    except Exception:  # noqa: BLE001 — unknown freshness, not an error
+    except Exception as err:  # noqa: BLE001 — unknown freshness, not an error
+        degradations.partial("code_index", "as_of_unread", err)
         return {}
 
 
@@ -296,14 +358,17 @@ def failing_tiers(
     """The entry's failing tiers from their health records: tier, kind, failing_since, the
     failed passes in a row, the fix, and for a tier with a watermark how many commits
     that watermark trails the fetched tip by: `ingest_lag` (the block's own count) for the
-    parser tier, the published count for a compiler tier; -1 unknown."""
+    parser tier, the published count for a compiler tier; -1 unknown. A tier switched off
+    on Lite is left out (`switched_off_tiers`)."""
+    from server.code.app.index.tier_health import switched_off_tiers
     from server.code.app.index_status import published_clone_head, published_lags
     from server.code.domain.index import tier_health
 
     tip = published_clone_head(state, cfg.git_branch) if cfg else ""
+    off = switched_off_tiers()
     out: list[dict[str, Any]] = []
     for tier, health in tier_health.from_state(state).items():
-        if not health.failing:
+        if not health.failing or tier in off:
             continue
         row: dict[str, Any] = {
             "tier": tier,
@@ -321,31 +386,42 @@ def failing_tiers(
     return out
 
 
-def fetch_freshness(fetched_at: Any, now: datetime | None = None) -> tuple[str, bool]:
+def fetch_freshness(
+    fetched_at: Any, now: datetime | None = None, *, indexed_at: Any = None
+) -> tuple[str, bool]:
     """The mirror's last fetch as ISO-8601 UTC ('' when the `clone_head` row is missing)
     and whether it is overdue by `mirror_fetch_overdue`'s rule: what `code.index_status`
     and `code.repos` carry so a client's freshness verdict sees a stalled mirror."""
+    overdue = mirror_fetch_overdue(fetched_at, now, indexed_at=indexed_at)
     if not isinstance(fetched_at, datetime):
-        return "", False
+        return "", overdue
     ts = fetched_at if fetched_at.tzinfo else fetched_at.replace(tzinfo=UTC)
-    return ts.isoformat(), mirror_fetch_overdue(fetched_at, now)
+    return ts.isoformat(), overdue
 
 
-def mirror_fetch_overdue(fetched_at: Any, now: datetime | None = None) -> bool:
+def mirror_fetch_overdue(
+    fetched_at: Any, now: datetime | None = None, *, indexed_at: Any = None
+) -> bool:
     """The entry's mirror has not fetched for longer than
     `code_fetch_stale_after_seconds`. `fetched_at` is the `clone_head` row's `updated_at`
-    (UTC, naive from ClickHouse); unknown is never overdue, so a deployment without the
-    row keeps the lag-only verdict."""
+    (UTC, naive from ClickHouse). Every pass that fetches writes that row, so an entry
+    without it has an index no pass ever fetched for (a backfill with no poller and no
+    `code.refresh`): `indexed_at`, the `git_head` row's `updated_at`, stands in as the
+    last moment the mirror is known to have matched its remote. With neither there is no
+    index to be stale."""
     limit = int(settings.code_fetch_stale_after_seconds)
-    if limit <= 0 or not isinstance(fetched_at, datetime):
+    at = fetched_at if isinstance(fetched_at, datetime) else indexed_at
+    if limit <= 0 or not isinstance(at, datetime):
         return False
-    ts = fetched_at if fetched_at.tzinfo else fetched_at.replace(tzinfo=UTC)
+    ts = at if at.tzinfo else at.replace(tzinfo=UTC)
     return ((now or datetime.now(UTC)) - ts).total_seconds() > limit
 
 
-# (git_dir, branch, git_head) -> (expires_monotonic, lag). One rev-list per
+# (git_dir, branch, git_head) -> (lag, failed read's text or ""). One rev-list per
 # minute per repo instead of one subprocess per search call.
-_LAG_CACHE: TtlCache[tuple[str, str, str], int] = TtlCache(60.0, maxsize=64)
+_LAG_CACHE: TtlCache[tuple[str, str, str], tuple[int, str]] = TtlCache(
+    60.0, name="code.lag", maxsize=64
+)
 
 
 def _published_lag(state: Any, cfg: Any, git_head: str) -> int:
@@ -357,20 +433,25 @@ def _published_lag(state: Any, cfg: Any, git_head: str) -> int:
     return published_lags(state, {"git_head": git_head}, tip)["git_head"]
 
 
-async def _lag_commits_cached(cfg: Any, git_head: str) -> int:
+async def _lag_commits_cached(cfg: Any, git_head: str) -> tuple[int, str]:
+    """(lag, the failed read's text or ""); `index_as_of` names a failure on each
+    answer it serves from one."""
     from server.code.app.index import gitrepo
 
     key = (cfg.git_dir, cfg.git_branch, git_head)
     hit = _LAG_CACHE.get(key)
-    if hit is not None:
-        return hit
-    try:
-        tip = await gitrepo.head_sha(cfg.git_dir, cfg.git_branch)
-        lag = await gitrepo.commit_count_between(cfg.git_dir, git_head, tip)
-    except Exception:  # noqa: BLE001 — clone unreadable here: unknown, not stale
-        lag = -1
-    _LAG_CACHE.put(key, lag)
-    return lag
+    if hit is None:
+        try:
+            tip = await gitrepo.head_sha(cfg.git_dir, cfg.git_branch)
+            hit = (await gitrepo.commit_count_between(cfg.git_dir, git_head, tip), "")
+        except Exception as e:  # noqa: BLE001 — clone unreadable here: unknown, not stale
+            from server.code.app.index_status import _commit_missing
+
+            # A head the clone does not hold yet is unknown, not a failed read.
+            missing = await _commit_missing(gitrepo, cfg.git_dir, (git_head,))
+            hit = (-1, "" if missing else caller_text(e))
+        _LAG_CACHE.put(key, hit)
+    return hit
 
 
 def path_coverage(cfg: RepoConfig | None, path_prefix: str) -> tuple[bool, tuple[str, ...]]:
@@ -458,11 +539,15 @@ def schedule_code_trace(
 
     The row carries the OTel trace/span ids of the request it describes and the span
     carries `loom.code.trace_run_id`, so a HyperDX waterfall and a code_search_trace row
-    resolve to each other from either side."""
+    resolve to each other from either side.
+
+    The session, client, actor and origin are the request's (`code_call_identity`), read
+    here, on the request path, before the deferred write."""
     otel_trace_id, otel_span_id = current_otel_ids()
     set_code_span_attributes(trace_run_id=trace_run_id)
     if not settings.code_trace_log_enabled:
         return
+    ident = code_call_identity()
 
     # A read of a restricted namespace stores the query's digest and no returned paths /
     # scope; ids, scores and counts stay so the ledger still measures the plane.
@@ -513,6 +598,7 @@ def schedule_code_trace(
         "args_json": bounded_args_json(args, redacted=bool(redacted)),
         "error_code": str(error_code or "")[:32],
         "error_text": bounded_error_text(error_text),
+        **{c: getattr(ident, c) for c in _TRACE_IDENTITY_COLS},
     }
     if as_of is not None:
         row.update(as_of_columns(as_of))
@@ -520,10 +606,15 @@ def schedule_code_trace(
     async def _write() -> None:
         try:
             if "as_of_commit" not in row:
-                row.update(as_of_columns(await _trace_as_of(org, ns)))
+                # The row is telemetry, not the answer: its read must not add to `degraded`.
+                with degradations.scoped():
+                    row.update(as_of_columns(await _trace_as_of(org, ns)))
+            from server.core import write_deadline
             from server.core.ch import get_client
 
             cols = TRACE_COLUMNS
+            # The driver's insert skips CHClient's deadline check, so it is made here.
+            write_deadline.check("a code search trace insert")
             await get_client().client.insert(
                 "loom.code_search_trace",
                 [[row[c] for c in cols]],
@@ -590,6 +681,8 @@ _TRACE_DECIDABLE_COLS = [
     "error_code",
     "error_text",
 ]
+# Who made the call: the `CallIdentity` fields, stamped from the request.
+_TRACE_IDENTITY_COLS = ["session_id", "client", "actor", "origin"]
 # Every column the insert sends, in order.
 TRACE_COLUMNS: list[str] = (
     _TRACE_COLS
@@ -599,6 +692,7 @@ TRACE_COLUMNS: list[str] = (
     + _TRACE_RESTRICTED_COLS
     + _TRACE_STAGE_COLS
     + _TRACE_DECIDABLE_COLS
+    + _TRACE_IDENTITY_COLS
 )
 
 
@@ -731,40 +825,46 @@ _VALIDATION_ARG_KEYS = (
     "files",
     "summary_only",
     "path_prefix",
+    "at_commit",
 )
 
 
 def schedule_code_trace_validation_failure(
-    op_name: str, raw_body: dict[str, Any], errors: list[dict[str, Any]]
+    op_name: str, row_args: dict[str, Any], errors: list[dict[str, Any]], filed: dict[str, str]
 ) -> None:
     """The 422 path's trace row: a code.* request pydantic refused leaves a row with
     `error_code = VALIDATION_FAILED`, the failing field in `error_text`, and the knobs it
     sent in `args_json`, so a request retried unchanged is diagnosable from the ledger.
-    The query is stored as its digest (the request was never authorized). Never raises."""
-    if not str(op_name).startswith("code.") or not isinstance(raw_body, dict):
+    The query is stored as its digest (the request was never authorized). `filed` is the
+    identity the refusal's ledger row is filed under and `row_args` the arguments that
+    row is built from (the transport's `ledger_arguments`), never the call's own body:
+    the trace names the org, namespace, agent and user the ledger row names, whole, and
+    holds no argument of a call that row holds none of. Never raises."""
+    if not str(op_name).startswith("code.") or not isinstance(row_args, dict):
         return
     from server.auth import tenancy
 
     # Refused before the org was checked: on a cell, no row for an org it does not hold.
-    if not tenancy.attributable(str(raw_body.get("org") or "-")):
+    if not tenancy.attributable(filed["org"]):
         return
     try:
         from server.identity.app.restricted_access import digest_text
+        from server.observability.consumer import explicit_consumer
         from server.observability.event_args import validation_error_text
 
         query = str(
-            raw_body.get("query")
-            or raw_body.get("pattern")
-            or raw_body.get("name")
-            or raw_body.get("symbol_id")
-            or raw_body.get("subject")
+            row_args.get("query")
+            or row_args.get("pattern")
+            or row_args.get("name")
+            or row_args.get("symbol_id")
+            or row_args.get("subject")
             or ""
         )
-        diff = raw_body.get("diff")
+        diff = row_args.get("diff")
         extra = {"diff_bytes": len(diff)} if isinstance(diff, str) and diff else {}
         schedule_code_trace(
-            org=str(raw_body.get("org") or "-")[:200],
-            ns=str(raw_body.get("namespace") or "-")[:200],
+            org=filed["org"],
+            ns=filed["namespace"],
             op=str(op_name),
             query=digest_text(query) if query else "",
             route="validation_failed",
@@ -778,10 +878,10 @@ def schedule_code_trace_validation_failure(
             embedding_model="",
             started_monotonic=time.monotonic(),
             trace_run_id=new_trace_run_id(),
-            consumer=str(raw_body.get("consumer") or ""),
-            agent=str(raw_body.get("agent") or "-"),
-            user_id=str(raw_body.get("user_id") or "-"),
-            args=answer_args(raw_body, *_VALIDATION_ARG_KEYS, **extra),
+            consumer=explicit_consumer(row_args),
+            agent=filed["agent"],
+            user_id=filed["user_id"],
+            args=answer_args(row_args, *_VALIDATION_ARG_KEYS, **extra),
             error_code="VALIDATION_FAILED",
             error_text=validation_error_text(errors),
             as_of={},
@@ -825,7 +925,6 @@ def record_code_shunt(
     decision: str,
     count: int,
     tokens_saved: int,
-    namespace: str,
     reason: str = "",
 ) -> None:
     """Add to `loom.code.shunt` (attrs decision=hit|pass, reason = the pass reason from
@@ -850,7 +949,6 @@ def record_code_shunt(
         attrs = {
             "decision": decision if decision in ("hit", "pass") else "other",
             "reason": (reason or "")[:32],  # closed set: SHUNT_PASS_REASONS | unattributed | ''
-            "loom.namespace": (namespace or "-")[:64],
         }
         _SHUNT_COUNTER.add(max(1, int(count)), attributes=attrs)
         if tokens_saved > 0:
@@ -867,7 +965,7 @@ def reset_shunt_counters_for_tests() -> None:
 _OUTCOME_COUNTER: Any = None
 
 
-def record_code_outcome(*, action: str, reason: str, namespace: str) -> None:
+def record_code_outcome(*, action: str, reason: str) -> None:
     """Add to `loom.code.outcome` (attrs action = the retrieval outcome, reason = the
     fell_back_grep / ignored reason from OUTCOME_REASONS or ''). The table row stays the
     durable counter. Never raises."""
@@ -886,9 +984,38 @@ def record_code_outcome(*, action: str, reason: str, namespace: str) -> None:
             attributes={
                 "action": (action or "")[:32],
                 "reason": (reason or "")[:32],  # closed set: OUTCOME_REASONS | ''
-                "loom.namespace": (namespace or "-")[:64],
             },
         )
+    except Exception:  # noqa: BLE001 — metrics never fail an op
+        pass
+
+
+_HOOK_EVENTS_COUNTER: Any = None
+
+
+def record_hook_events(
+    client: str, *, decisions: Mapping[str, int], dropped: Mapping[str, int]
+) -> None:
+    """Add to `loom.code.hook_events` the events one `code.hook_events` call stored, by
+    decision, and those it dropped, as decision `dropped` with the dropped reason. Every
+    attribute comes from a closed set: `client` a hook client id or `unknown`, `decision`
+    one of DECISIONS or `dropped`, `reason` one of DROPPED_REASONS or ''. The table row
+    stays the durable counter. Never raises."""
+    global _HOOK_EVENTS_COUNTER
+    try:
+        from opentelemetry import metrics as _metrics
+
+        if _HOOK_EVENTS_COUNTER is None:
+            _HOOK_EVENTS_COUNTER = _metrics.get_meter("loom.code").create_counter(
+                name="loom.code.hook_events",
+                description="Code hook events posted, by client, decision and dropped reason",
+                unit="1",
+            )
+        counts = [((d, ""), n) for d, n in decisions.items()]
+        counts += [(("dropped", r), n) for r, n in dropped.items()]
+        for (decision, reason), n in counts:
+            attrs = {"client": client, "decision": decision, "reason": reason}
+            _HOOK_EVENTS_COUNTER.add(n, attributes=attrs)
     except Exception:  # noqa: BLE001 — metrics never fail an op
         pass
 
@@ -898,13 +1025,11 @@ _ASK_CACHE_COUNTERS: dict[str, Any] = {}
 
 def cache_outcome_label(cache: str) -> str:
     """The bounded label of a code.ask cache outcome: `reused_from:<ns>`
-    counts as `reused` (the namespace rides its own attribute)."""
+    counts as `reused`."""
     return "reused" if (cache or "").startswith("reused_from:") else (cache or "miss")[:16]
 
 
-def record_code_ask_cache(
-    *, cache: str, namespace: str, saved_ms: int = 0, saved_usd: float = 0.0
-) -> None:
+def record_code_ask_cache(*, cache: str, saved_ms: int = 0, saved_usd: float = 0.0) -> None:
     """Add to `loom.code.ask_cache` (attr outcome = hit | miss | stale | guarded |
     key_mismatch | negative | reused | bypassed) and, on a served entry, to
     `loom.code.ask_cache_saved_ms` / `loom.code.ask_cache_saved_usd`: the stored synthesis
@@ -929,10 +1054,7 @@ def record_code_ask_cache(
                 description="synthesis cost a served code.ask cache entry saved",
                 unit="USD",
             )
-        attrs = {
-            "outcome": cache_outcome_label(cache),
-            "loom.namespace": (namespace or "-")[:64],
-        }
+        attrs = {"outcome": cache_outcome_label(cache)}
         _ASK_CACHE_COUNTERS["outcome"].add(1, attributes=attrs)
         if saved_ms > 0:
             _ASK_CACHE_COUNTERS["ms"].add(int(saved_ms), attributes=attrs)

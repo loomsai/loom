@@ -4,13 +4,16 @@ read and write every table it knew afterwards, so a blue/green rollback is a
 proxy swap and never a schema rollback.
 
 Mechanised part: no migration drops or renames a table or a column, or
-exchanges tables. Widening a column's type, adding or dropping an index or a
-projection, changing a codec or a default, extending an enum, adding a column
-or a table are all additive and pass. Narrowing a type is a review question
-the rule text in docs/development/migrations.md carries; a regex cannot tell it from
-a widening.
+exchanges tables. `CREATE OR REPLACE TABLE` and `REPLACE TABLE` are exchanges:
+ClickHouse builds a new table, swaps it in and drops the old one with its rows,
+so each one passes only by name in REVIEWED_REPLACES. A dropped column passes only by
+name in REVIEWED_COLUMN_DROPS, when no release ever carried it. Widening a column's
+type, adding or dropping an index or a projection, changing a codec or a
+default, extending an enum, adding a column or a table are all additive and
+pass. Narrowing a type is a review question the rule text in
+docs/development/migrations.md carries; a regex cannot tell it from a widening.
 
-A rebuild (`-- loom: rebuild-if-empty <table>`) is the one exchange: the
+A rebuild (`-- loom: rebuild-if-empty <table>`) is another exchange: the
 runner swaps in a table with the same columns and a new sort or partition key,
 and the last test holds the target to those columns.
 
@@ -47,7 +50,8 @@ SOURCE_SUFFIXES = {".py", ".sh", ".sql"}
 FORBIDDEN = re.compile(
     r"\b(DROP\s+TABLE(?!\s+IF\s+EXISTS\s+loom\.\w+\s*;)|DROP\s+VIEW(?!\s+IF\s+EXISTS\s+loom\.\w+\s*;)|"
     r"DROP\s+DICTIONARY|DROP\s+COLUMN|RENAME\s+TABLE|"
-    r"RENAME\s+COLUMN|EXCHANGE\s+TABLES?|CLEAR\s+COLUMN)\b",
+    r"RENAME\s+COLUMN|EXCHANGE\s+TABLES?|CLEAR\s+COLUMN|"
+    r"CREATE\s+OR\s+REPLACE\s+TABLE|REPLACE\s+TABLE)\b",
     re.IGNORECASE,
 )
 
@@ -96,8 +100,28 @@ def _source() -> str:
     )
 
 
+# A table replace that loses no row, by migration file, with the reason.
+REVIEWED_REPLACES = {
+    "181_oauth_signin_state_key_limit.sql": "a KeeperMap on the same Keeper path with the "
+    "same columns: its keys live in Keeper, so the new table keeps every key and only its "
+    "key limit changes",
+}
+# A column drop no release can read, by migration file, with the reason.
+REVIEWED_COLUMN_DROPS = {
+    "217_memory_spelling_freq.sql": "content_excerpt_cased and content_excerpt_plain, "
+    "MATERIALIZED columns migration 185 added and no release carries: the last release never "
+    "names them, so it serves beside this one",
+}
+
+
 def test_every_migration_is_additive() -> None:
-    bad = {name: hits for name, sql in _migrations() if (hits := non_additive_statements(sql))}
+    bad = {
+        name: hits
+        for name, sql in _migrations()
+        if (hits := non_additive_statements(sql))
+        and not (name in REVIEWED_REPLACES and hits == ["CREATE OR REPLACE TABLE"])
+        and not (name in REVIEWED_COLUMN_DROPS and hits == ["DROP COLUMN"])
+    }
     assert not bad, (
         "migrations with a non-additive statement (a table or column dropped, renamed or "
         f"exchanged): {bad}. The old colour must keep serving through the new colour's boot; "
@@ -108,8 +132,9 @@ def test_every_migration_is_additive() -> None:
 
 def names_object(obj: str, server_src: str) -> bool:
     """`loom.<obj>` in SQL, or `<obj>` as a quoted literal (a table map's key).
-    A bare word is not enough: a Python module can share the table's name."""
-    return re.search(rf"\bloom\.{obj}\b|[\"']{obj}[\"']", server_src) is not None
+    A bare word is not enough: a Python module can share the table's name.
+    `loom.<obj>.<name>` is a metric, not the table."""
+    return re.search(rf"\bloom\.{obj}\b(?!\.\w)|[\"']{obj}[\"']", server_src) is not None
 
 
 def drop_violations(migrations: list[tuple[str, str]], server_src: str) -> list[str]:
@@ -227,6 +252,11 @@ def test_detector_reads_statements_not_comments() -> None:
         "RENAME TABLE"
     ]
     assert non_additive_statements("DROP TABLE loom.old;") == ["DROP TABLE"]
+    assert non_additive_statements("CREATE OR REPLACE TABLE loom.x (a UInt8)") == [
+        "CREATE OR REPLACE TABLE"
+    ]
+    assert non_additive_statements("REPLACE TABLE loom.x (a UInt8)") == ["REPLACE TABLE"]
+    assert non_additive_statements("CREATE OR REPLACE VIEW loom.v AS SELECT 1") == []
 
 
 # A rebuild (`-- loom: rebuild-if-empty <table>`, server/core/schema/table_rebuild.py)
@@ -273,6 +303,12 @@ def test_a_module_sharing_the_tables_name_does_not_name_it() -> None:
     drop = ("002_drop.sql", "DROP TABLE IF EXISTS loom.old;")
     assert drop_violations([_BASE, drop], server_src="from server.memory.app.old import x") == []
     assert len(drop_violations([_BASE, drop], server_src='TABLES = {"old": 1}')) == 1
+
+
+def test_a_metric_under_the_tables_name_does_not_name_it() -> None:
+    drop = ("002_drop.sql", "DROP TABLE IF EXISTS loom.old;")
+    assert drop_violations([_BASE, drop], server_src='name="loom.old.drift"') == []
+    assert len(drop_violations([_BASE, drop], server_src="SELECT loom.old.a FROM loom.old")) == 1
 
 
 def test_the_operator_tools_are_searched_with_the_server() -> None:

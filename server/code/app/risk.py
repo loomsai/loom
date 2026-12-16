@@ -15,7 +15,9 @@ gains a small risk block:
           test harnesses — read False as "no mapped test", never "untested".
   callees a capped one-hop callee slice {name, path, line}, so the agent
           sees a hit's immediate neighborhood without a second code.callers
-          round-trip.
+          round-trip. Only callees the repository defines: the compiler tier
+          also records every call to a built-in or a library
+          (code/app/own_callees.py).
 
 Budget contract: the caller RESERVES headroom out of the request's
 token_budget before retrieval fills bodies, then this module returns its
@@ -71,10 +73,13 @@ logger = logging.getLogger("loom.code_risk")
 CHURN_WINDOW_DAYS = 365
 CALLEES_PER_UNIT = 3
 # Rows read per source symbol for the callee slice: CALLEES_PER_UNIT plus
-# headroom for the two filters applied after the read (anonymous-namespace
-# names dropped, parser rows dropped where the compiler saw the same call).
+# headroom for the filters applied after the read (anonymous-namespace
+# names dropped, parser rows dropped where the compiler saw the same call,
+# compiler rows to a name the repository does not define dropped).
 # Both tiers can contribute up to this many rows each, ordered compiler
-# first, so the cap never removes a scip row in favour of a parser row.
+# first, so the cap never removes a scip row in favour of a parser row, and
+# within a tier the rows to a defined name first, so it never removes one
+# of those in favour of a call to a built-in or a library.
 CALLEES_PER_SOURCE_READ = CALLEES_PER_UNIT * 8
 # Per-unit reservation estimate: 3 short ints + bool (~14 tok) plus
 # CALLEES_PER_UNIT compact rows (~18 tok each). Used by the handler to
@@ -164,7 +169,8 @@ async def _read_unit_facts(
     served paths a mapped test reaches — a DISTINCT over the keyed rows, so a path with a
     few tests reads True even when a file with many more is served beside it. The two
     hops are reads of one table; the callee read is capped per source symbol in SQL so
-    one hub cannot spend the flat limit on itself while the other units get nothing."""
+    one hub cannot spend the flat limit on itself while the other units get nothing,
+    and marks the callees the repository defines, ordered ahead of the cap."""
 
     async def _none() -> list[dict[str, Any]]:
         return []
@@ -192,6 +198,7 @@ async def _read_unit_facts(
             edge_kinds=["calls"],
             limit=CALLEES_LIMIT,
             per_match=CALLEES_PER_SOURCE_READ,
+            own_first=True,
         )
         if symbol_ids
         else _none(),
@@ -214,6 +221,7 @@ def stage_units(
     """The attach's arithmetic, pure: (unit, churn, amp, tested, callees) per unit from
     the path facts and the unit facts. The live read and the precomputed table both go
     through here, so a row equals what the reads would have attached."""
+    from server.code.app.own_callees import own_callees
     from server.code.store.index import prefer_scip_edges
 
     unit_syms = symbols_of(units, symbol_rows)
@@ -223,7 +231,7 @@ def stage_units(
         callers_by_target.setdefault(str(r["to_symbol_id"]), set()).add(
             str(r["from_qualified_name"])
         )
-    for r in prefer_scip_edges(callee_raw):
+    for r in own_callees(callee_raw):
         if "$anonymous" in str(r["to_qualified_name"]):
             continue  # mangled anon-namespace names are noise to an agent
         lst = callees_by_source.setdefault(str(r["from_symbol_id"]), [])

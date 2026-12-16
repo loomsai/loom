@@ -115,6 +115,8 @@ OPTIONAL: dict[str, dict[str, str]] = {
         "stack_functions": "Array(String)",
         "error_code": "UInt",
         "created_at": "DateTime",
+        # the incidents-in-area read selects it
+        "has_test": "UInt",
     },
     "support_cases": {"id": "UUID", "source_id": "String", "title": "String"},
     "slack_threads": {"source_id": "String", "title": "String", "body": "String"},
@@ -200,6 +202,7 @@ ALIASES: dict[str, dict[str, tuple[Alias, ...]]] = {
         "review_requests_test": (
             Alias("CAST(NULL AS Nullable(UInt8))", note="not served upstream; unknown"),
         ),
+        "ci_result": (Alias("''", note="not served upstream; no CI result"),),
         "severity_level": (Alias("''", note="pull requests carry no severity upstream"),),
         "test_types": (Alias("CAST([] AS Array(String))", note="no test classification"),),
         "src_components": (Alias("CAST([] AS Array(String))", note="no src/ component paths"),),
@@ -214,6 +217,7 @@ ALIASES: dict[str, dict[str, tuple[Alias, ...]]] = {
     },
     "core_incidents": {
         "severity_level": (Alias("''", note="incidents carry no severity upstream"),),
+        "has_test": (_HAS_TEST_FROM_JSON, Alias("CAST(NULL AS Nullable(UInt8))", note="unknown")),
     },
     # the cross-source bug view the answer route reads (not a contract table)
     "qa_bugs": {
@@ -227,7 +231,8 @@ ALIASES: dict[str, dict[str, tuple[Alias, ...]]] = {
 _WRAPPERS = ("LowCardinality(", "Nullable(")
 
 
-def _unwrap(actual: str) -> str:
+def unwrap(actual: str) -> str:
+    """A type stripped of space and of its `LowCardinality` and `Nullable` wrappers."""
     t = (actual or "").strip()
     changed = True
     while changed:
@@ -240,9 +245,11 @@ def _unwrap(actual: str) -> str:
 
 
 def family_ok(expected: str, actual: str) -> bool:
-    """Whether a live column type satisfies a contract family."""
-    a = _unwrap(actual)
-    e = expected.strip()
+    """Whether a live column type satisfies a contract family. A `LowCardinality` or
+    `Nullable` wrapper counts on neither side, at the top or around an array's element:
+    an expected `Array(Nullable(String))` is the family `Array(String)`."""
+    a = unwrap(actual)
+    e = unwrap(expected)
     if e.startswith("Array(") and e.endswith(")"):
         return a.startswith("Array(") and a.endswith(")") and family_ok(e[6:-1], a[6:-1])
     if e == "String":

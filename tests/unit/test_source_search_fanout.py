@@ -12,6 +12,7 @@ from server.knowledge.app import knowledge_search, repo_docs, source_access
 from server.knowledge.app.source_corpus import LostCorpus
 from server.memory.api.models_search import MemorySearchOutput
 from server.memory.app.loom_search import fanout
+from server.memory.app.loom_search.answer_first import Lead
 
 
 def hit(uri, score):
@@ -114,7 +115,7 @@ def install(monkeypatch, *, ordinary_needs_widen=False, fail_ordinary_wider=Fals
     monkeypatch.setattr(fanout, "_conversation_leg", conversations)
     monkeypatch.setattr(fanout, "tracker_leg", tracker)
     monkeypatch.setattr(fanout, "request_scope", lambda: SimpleNamespace(narrowed=False))
-    monkeypatch.setattr(fanout, "answer_first", lambda payload, *_args, **_kwargs: payload)
+    monkeypatch.setattr(fanout, "answer_first", lambda *_args, **_kwargs: Lead())
     return SimpleNamespace(events=events, calls=calls, state=state)
 
 
@@ -126,6 +127,7 @@ async def run():
         query="cache",
         top_k=2,
         tags=[],
+        kinds_first=[],
         namespace_scope="this",
         recipe="",
         bodies="excerpt",

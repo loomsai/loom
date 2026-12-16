@@ -162,7 +162,7 @@ async def test_both_modes_coexist_in_one_list() -> None:
     assert by_key.get("coexist_pin") is True, by_key
 
 
-# The fields the dashboard's pin sends back from the row it read (frontend/src/api.ts
+# The fields the dashboard's pin sends back from the row it read (frontend/src/api/memory.ts
 # pinMemory): memory.pin writes a whole new version, so a field left out is lost.
 _PIN_ECHOED = (
     "value",

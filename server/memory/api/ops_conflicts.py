@@ -7,6 +7,8 @@ from server.memory.api.models_conflicts import (
     ConflictsAllowlistListOutput,
     ConflictsAllowlistRemoveInput,
     ConflictsAllowlistRemoveOutput,
+    ConflictsBulkAcceptInput,
+    ConflictsBulkAcceptOutput,
     ConflictsListInput,
     ConflictsListOutput,
     ConflictsProposeRevisionInput,
@@ -17,6 +19,7 @@ from server.memory.api.models_conflicts import (
 from server.memory.app.conflicts_ops import (
     handle_conflicts_allowlist_list,
     handle_conflicts_allowlist_remove,
+    handle_conflicts_bulk_accept,
     handle_conflicts_list,
     handle_conflicts_propose_revision,
     handle_conflicts_resolve,
@@ -41,6 +44,19 @@ conflicts_resolve = Operation(
     idempotent=True,
     required_role=Role.ADMIN,
     audit=True,
+    destructive=True,  # `revise` supersedes and `contract` tombstones the side that loses
+)
+
+conflicts_bulk_accept = Operation(
+    name="conflicts.bulk_accept",
+    maturity="experimental",
+    input_model=ConflictsBulkAcceptInput,
+    output_model=ConflictsBulkAcceptOutput,
+    handler=handle_conflicts_bulk_accept,
+    idempotent=True,
+    required_role=Role.ADMIN,
+    audit=True,
+    destructive=True,
 )
 
 
@@ -83,6 +99,7 @@ OPERATIONS: list[Operation] = [
     conflicts_list,
     conflicts_propose_revision,
     conflicts_resolve,
+    conflicts_bulk_accept,
     conflicts_allowlist_list,
     conflicts_allowlist_remove,
 ]

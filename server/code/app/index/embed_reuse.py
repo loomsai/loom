@@ -9,7 +9,10 @@ its vector. Identity is the embedded text itself, never a guess: a chunk whose
 LLM description differed embeds afresh.
 
 Bounded: one query per file, keyed on the primary-key prefix
-(org, namespace, embedding_model) plus `path`, so it costs a few ms.
+(org, namespace, embedding_model) plus `path`. A backfill round asks once for
+its files that have no chunk yet (`RoundReads.embeddings_for_texts`): under
+FINAL a query reads the whole granules its path touches, and one statement
+for the round's paths reads them once.
 """
 
 from __future__ import annotations

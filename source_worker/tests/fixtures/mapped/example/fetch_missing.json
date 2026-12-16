@@ -1,0 +1,8 @@
+{
+  "name": "fetch-page",
+  "arguments": { "id": "doc-0005" },
+  "result": {
+    "content": [{ "type": "text", "text": "Not found: no page has the id doc-0005." }],
+    "isError": true
+  }
+}

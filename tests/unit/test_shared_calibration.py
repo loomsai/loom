@@ -158,9 +158,10 @@ async def test_a_found_namespace_row_expires_so_another_replicas_write_serves(
     class _CH:
         async def query_one(self, sql: str, params: Any = None) -> Any:
             c = answers.pop(0)
-            return {k: v for k, v in asdict(c).items()}
+            return {**asdict(c), "embedder_model": ec.shared_key(c.embedder_model)}
 
     monkeypatch.setattr("server.core.ch.get_client", lambda: _CH())
+    monkeypatch.setattr(ec, "_served_model", lambda: MODEL)  # a row in another space is missing
     monkeypatch.setattr(ec.time, "monotonic", lambda: clock["t"])
     ec.clear_ns_overrides()
     first = await ec.get_namespace_calibration("o", "n")

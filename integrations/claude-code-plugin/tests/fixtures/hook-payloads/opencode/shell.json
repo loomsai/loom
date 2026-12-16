@@ -1,0 +1,19 @@
+{
+  "tool": "shell",
+  "info": {
+    "name": "shell",
+    "id": "shell",
+    "options": {
+      "codemode": false
+    }
+  },
+  "codemode": false,
+  "sessionID": "ses_d90a9a54effepypU1Q6nku9Pm2",
+  "agent": "build",
+  "messageID": "msg_26f5660ae001lHHY3kygBdKNSI",
+  "id": "call_04shell",
+  "input": {
+    "command": "cat a.cpp",
+    "workdir": "src"
+  }
+}

@@ -35,6 +35,8 @@ import { RowMenu, type RowMenuItem } from "../../components/ui/RowMenu";
  */
 export interface RowContext {
   now: number;
+  /** The viewer's subject: a question for them reads "For you". */
+  subject: string;
   ownerAgentOf: (inbox: string) => string | undefined;
   leaseSecondsOf: (inbox: string) => number;
   /** The latest progress note per task, from the histories the page has read. */
@@ -57,7 +59,7 @@ export const LANE_ROWS = 20;
 
 /** A row's second line. `plain` writes an outcome's URL as text, for a card that is itself a button. */
 export function SublineView({ r, ctx, plain = false }: { r: TaskListRow; ctx: RowContext; plain?: boolean }) {
-  const s: Subline | null = sublineOf(r, ctx.now, ctx.progressNotes.get(r.task_id));
+  const s: Subline | null = sublineOf(r, ctx.now, ctx.progressNotes.get(r.task_id), ctx.subject);
   return (
     <span className="tq-sub">
       <KindTag kind={r.kind} />
@@ -177,6 +179,8 @@ interface ListProps {
   onToggle: (g: Group) => void;
   /** With a filter on, every group opens (the person asked to see these rows). */
   forceOpen: boolean;
+  /** A line under the open Closed group: which closed tasks it holds, when not all. */
+  closedNote?: string;
 }
 
 // What an open, empty group says. Only Triage and Closed are listed while empty; the
@@ -197,7 +201,7 @@ export const NO_MATCH = "None match the filters.";
 const IN_ROW = '[role="row"][data-task-id] :is(a[href], button, [tabindex="0"])';
 
 // Memoised: a keystroke in the toolbar's search renders the page, not every row of every lane.
-export const TaskList = memo(function TaskList({ groups, ctx, collapsed, onToggle, forceOpen }: ListProps) {
+export const TaskList = memo(function TaskList({ groups, ctx, collapsed, onToggle, forceOpen, closedNote }: ListProps) {
   const [active, setActive] = useState<string | null>(null);
   const [all, setAll] = useState<ReadonlySet<Group>>(new Set());
   const drag = useTaskDrag(ctx.writeReason === null, ctx.onDrop);
@@ -340,6 +344,13 @@ export const TaskList = memo(function TaskList({ groups, ctx, collapsed, onToggl
                       tabStop={tabStop === `task:${r.task_id}`}
                     />
                   ))
+                )}
+                {g === "closed" && closedNote && (
+                  <div role="row">
+                    <div role="gridcell" className="px-3.5 py-2 text-xs text-text-muted">
+                      {closedNote}
+                    </div>
+                  </div>
                 )}
                 {rest > 0 && (
                   <div role="row">

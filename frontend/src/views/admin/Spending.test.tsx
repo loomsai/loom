@@ -101,6 +101,18 @@ describe("Spending budget cap editor", () => {
     expect(screen.queryByText("$0.0000 / $2.00 (namespace)")).toBeNull();
   });
 
+  it("with no namespace picked reads no namespace's row or cap and offers no cap to edit", async () => {
+    setNamespace("");
+    vi.mocked(api.getNamespace).mockClear();
+    vi.mocked(api.getBudgetStatus).mockResolvedValue(budget("", 0.5, 5, "global"));
+    vi.mocked(api.getOrgBudgetStatus).mockResolvedValue(budget("", 0.5, 5, "global"));
+    render(<Spending />);
+    expect(await screen.findByText("Org-wide 24h spend")).toBeInTheDocument();
+    expect(api.getNamespace).not.toHaveBeenCalled();
+    expect(api.getBudgetStatus).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: /Edit cap/ })).toBeNull();
+  });
+
   it("re-reads the budget after removing a cap and shows the global cap", async () => {
     vi.mocked(api.getBudgetStatus)
       .mockResolvedValueOnce(budget("team-a", 0.5, 5, "namespace"))

@@ -29,6 +29,17 @@ describe("tierCards", () => {
     expect(cards[0].lag).toBe(0);
     expect(cards[0].workers).toEqual(["code_scip_ts_delta"]);
     expect(cards[0].updatedAt).toBe("2026-09-18 20:54:08");
+    expect(cards[0].updatedLabel).toBe("advanced");
+  });
+
+  it("the JVM tier's time is when the fast tier reached its commit, not when it advanced", () => {
+    const cards = tierCards({
+      compiler_tiers: [
+        tier({ producer: "jvm", tool: "scip-java", label: "Java / Scala", watermark_key: "scip_commit_jvm" }),
+      ],
+    });
+    expect(cards[0].updatedLabel).toBe("as of");
+    expect(cards[0].icon).toBe("jvm");
   });
 
   it("a second live tier is marked as also indexed, after the primary", () => {
@@ -76,5 +87,7 @@ describe("tierCards", () => {
     expect(cards[0].title).toBe("Compiler tier · not configured");
     expect(cards[0].icon).toBe("none");
     expect(cards[0].lag).toBe(-1);
+    // a root pom.xml decides the JVM tier, as the other manifests decide theirs
+    expect(cards[0].note).toContain("pyproject.toml, pom.xml)");
   });
 });

@@ -107,6 +107,35 @@ def test_a_failed_read_says_so_after_an_earlier_one_succeeded(
         repo_registry.reset_for_tests()
 
 
+def test_a_refresh_that_keeps_the_last_snapshot_names_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`code.repos` lists the kept snapshot, which may lack an entry added since."""
+    import server.code.store.index as store
+    from server.observability import degradations
+
+    class _Down(_Repo):
+        async def registry_rows(self) -> list[dict[str, Any]]:
+            raise ConnectionError("store unreachable")
+
+    async def notes_of_refresh() -> list[str]:
+        with degradations.unit():
+            await repo_registry.refresh_db_repos(force=True)
+            return degradations.current()
+
+    monkeypatch.setattr(settings, "code_self_service_enabled", True)
+    repo_registry.reset_for_tests()
+    try:
+        monkeypatch.setattr(store, "CodeRepo", _Repo)
+        _Repo.rows = [_row("standard")]
+        assert asyncio.run(notes_of_refresh()) == []
+        monkeypatch.setattr(store, "CodeRepo", _Down)
+        assert asyncio.run(notes_of_refresh()) == ["code_index: registry_unread (ConnectionError)"]
+        assert [c.namespace for c in registry_repos()] == ["code-widgets"]
+    finally:
+        repo_registry.reset_for_tests()
+
+
 def test_the_snapshot_keeps_the_namespace_of_a_removed_page_branch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

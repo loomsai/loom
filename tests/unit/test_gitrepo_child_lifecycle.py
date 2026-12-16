@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import shutil
+import sys
+from typing import Any
 
 import pytest
 
@@ -50,8 +52,28 @@ def test_a_cancelled_read_kills_and_reaps_its_git(monkeypatch: pytest.MonkeyPatc
 def test_a_timed_out_read_kills_and_reaps_its_git(monkeypatch: pytest.MonkeyPatch) -> None:
     started: list = []
     _sleeping_git(monkeypatch, started)
-    with pytest.raises(gitrepo.GitError, match="timed out"):
+    with pytest.raises(gitrepo.GitTimedOut, match="timed out"):
         asyncio.run(gitrepo.run("/tmp/none.git", "log", timeout_s=0.1))
+    [proc] = started
+    assert proc.returncode is not None
+
+
+def test_a_timed_out_git_still_writing_is_reaped(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The cut read stops draining the pipe, so the reader pauses; the reap reads it
+    out, or `wait` never sees the pipe close."""
+    real = asyncio.create_subprocess_exec
+    started: list = []
+    flood = "import sys\nwhile True: sys.stdout.buffer.write(b'x' * 65536)"
+
+    async def _exec(*argv, **kw):
+        kw.pop("env", None)
+        started.append(proc := await real(sys.executable, "-c", flood, **kw))
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _exec)
+    read = gitrepo.run("/tmp/none.git", "rev-list", timeout_s=0.3)
+    with pytest.raises(gitrepo.GitTimedOut):
+        asyncio.run(asyncio.wait_for(read, 10))
     [proc] = started
     assert proc.returncode is not None
 
@@ -64,7 +86,7 @@ def test_a_git_command_that_names_no_timeout_gets_the_settings(
     started: list = []
     _sleeping_git(monkeypatch, started)
     monkeypatch.setattr(settings, "code_git_timeout_s", 0.1)
-    with pytest.raises(gitrepo.GitError, match="timed out after 0.1s"):
+    with pytest.raises(gitrepo.GitTimedOut, match="timed out after 0.1s"):
         asyncio.run(gitrepo.run("/tmp/none.git", "log"))
     seen: list[float] = []
 
@@ -76,3 +98,44 @@ def test_a_git_command_that_names_no_timeout_gets_the_settings(
     monkeypatch.setattr(settings, "code_git_fetch_timeout_s", 42.0)
     asyncio.run(gitrepo.fetch("/tmp/none.git", "https://example.invalid/r.git", "main"))
     assert seen == [42.0]
+
+
+_SHA = "a" * 40
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        lambda: gitrepo.run("/tmp/none.git", "log"),
+        lambda: gitrepo.run_bounded("/tmp/none.git", "log", max_bytes=10),
+        lambda: gitrepo.is_ancestor("/tmp/none.git", _SHA, "b" * 40, timeout_s=0.1),
+        lambda: gitrepo.show_file("/tmp/none.git", _SHA, "x.py"),
+        lambda: gitrepo.show_file("/tmp/none.git", _SHA, "x.py", max_bytes=10),
+        lambda: gitrepo.show_file("/tmp/none.git", _SHA, "a\nb.py", max_bytes=10),  # rev-parse
+    ],
+    ids=["run", "run_bounded", "is_ancestor", "show_file", "capped", "rev_parse"],
+)
+def test_every_local_git_timeout_is_a_git_timed_out(
+    monkeypatch: pytest.MonkeyPatch, read: Any
+) -> None:
+    """A caller tells a limit from a failed read by the type alone."""
+    from server.settings import settings
+
+    started: list = []
+    _sleeping_git(monkeypatch, started)
+    monkeypatch.setattr(settings, "code_git_timeout_s", 0.1)
+    with pytest.raises(gitrepo.GitTimedOut):
+        asyncio.run(read())
+    assert all(p.returncode is not None for p in started)
+
+
+def test_a_remote_git_timeout_is_a_git_timed_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    from server.code.app.index import sandbox
+
+    async def run_job(*a: Any, **kw: Any) -> Any:
+        raise TimeoutError
+
+    monkeypatch.setattr(sandbox, "run_job", run_job)
+    read = gitrepo._git("/tmp/none.git", "fetch", "origin", remote="https://example.invalid/r")
+    with pytest.raises(gitrepo.GitTimedOut):
+        asyncio.run(read)

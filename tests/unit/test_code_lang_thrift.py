@@ -7,9 +7,8 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from server.code.app.index.ingest_parse import LANE_UNIT_LANGS, _lane_module
 from server.code.domain.extract import lang_thrift as th
-from server.code.domain.extract.lane_units import bind_sites
+from server.code.domain.extract.lane_units import LANE_UNIT_LANGS, bind_sites, lane_module
 from server.code.domain.extract.lang_detect import detect_by_extension
 from server.code.domain.extract.name_scope import gate_name_table
 from tests.unit.code_fixtures import assert_linear
@@ -158,7 +157,7 @@ def test_unterminated_input_does_not_raise() -> None:
 def test_registered_as_a_lane() -> None:
     assert detect_by_extension("api/users.thrift") == "thrift"
     assert "thrift" in LANE_UNIT_LANGS
-    assert _lane_module("thrift") is th
+    assert lane_module("thrift") is th
     pf = th.parse_thrift("a.thrift", SRC)
     assert pf.lang == "thrift" and pf.tree is None and pf.includes == ["shared.thrift"]
 
@@ -184,6 +183,9 @@ def test_edges_bind_same_file_then_repo_wide_and_builtins_to_nothing() -> None:
     assert not any(t in th.BASE_TYPES for _f, t, _k in got)
 
 
+# The linear-time judges of this file time this thread's CPU, as the GraphQL and Ruby ones
+# do: a worker the runner preempts during the larger size adds wall time the code did not
+# spend. `thrift_units` runs in this thread, so all of its cost is counted.
 def _cost(n: int) -> float:
     text = "".join(
         f"struct S{i} {{ 1: list<S{i - 1}> a }}\nservice V{i} {{ S{i} f(1: S{i} x) }}\n"
@@ -191,9 +193,9 @@ def _cost(n: int) -> float:
     )
     best = float("inf")
     for _ in range(3):
-        t = time.perf_counter()
+        t = time.thread_time()
         th.thrift_units("a.thrift", text)
-        best = min(best, time.perf_counter() - t)
+        best = min(best, time.thread_time() - t)
     return best
 
 
@@ -204,9 +206,9 @@ def test_a_file_of_many_definitions_parses_in_linear_time() -> None:
 def test_unclosed_headers_repeated_cost_linear_time() -> None:
     def cost(n: int) -> float:
         text = "typedef list< struct A service S extends " * n
-        t = time.perf_counter()
+        t = time.thread_time()
         th.thrift_units("a.thrift", text)
-        return time.perf_counter() - t
+        return time.thread_time() - t
 
     assert_linear(cost, 2_000, 8_000)
 
@@ -286,9 +288,9 @@ def test_nested_xsd_attrs_preserve_source_order_without_recursion() -> None:
 def test_nested_xsd_attrs_cost_linear_time() -> None:
     def cost(n: int) -> float:
         text = _nested_attrs(n)
-        started = time.perf_counter()
+        started = time.thread_time()
         th.thrift_units("idl/main.thrift", text)
-        return time.perf_counter() - started
+        return time.thread_time() - started
 
     assert_linear(cost, 500, 2_000)
 

@@ -1,0 +1,20 @@
+{
+  "tool": "loom_loom_code_symbol",
+  "info": {
+    "name": "loom_code_symbol",
+    "id": "loom_loom_code_symbol",
+    "options": {
+      "namespace": "loom",
+      "codemode": false
+    }
+  },
+  "codemode": false,
+  "sessionID": "ses_d90a998cdffewTL3A504uqk2uf",
+  "agent": "build",
+  "messageID": "msg_26f566c0f001BI0rwwheAp2sf1",
+  "id": "call_01symbol",
+  "input": {
+    "name": "f0",
+    "namespace": "code-x"
+  }
+}

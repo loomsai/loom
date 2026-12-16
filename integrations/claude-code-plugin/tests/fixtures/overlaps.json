@@ -1,0 +1,145 @@
+{
+  "now": "2026-06-01T12:00:00Z",
+  "scope": {
+    "org": "acme",
+    "namespace": "dev",
+    "repo": {
+      "slug": "acme/billing",
+      "canonical": "github.com/acme/billing"
+    }
+  },
+  "rows": [
+    {
+      "name": "same_path",
+      "overlap": {
+        "hidden": false,
+        "presence_only": false,
+        "kind": "same_path",
+        "direction": "",
+        "path": "src/billing/report.py",
+        "run_id": "cc-7f3a2b",
+        "namespace": "dev",
+        "agent": "claude-code",
+        "client": "claude-code",
+        "actor": "human:alice",
+        "branch": "feat/invoice-rename",
+        "last_activity_at": "2026-06-01T11:56:00Z",
+        "own": false,
+        "their_paths": ["src/billing/report.py"],
+        "summary": "Rename Invoice.total to grand_total across billing"
+      },
+      "text": "Loom: alice's claude-code run on branch feat/invoice-rename (active 4 min ago) is editing `src/billing/report.py`. Keep going if your change is separate from theirs. If you change the same function or type, tell your person first and name that run. Its declared intent: \"Rename Invoice.total to grand_total across billing\"."
+    },
+    {
+      "name": "same_path.hidden",
+      "overlap": {
+        "hidden": true,
+        "presence_only": false,
+        "kind": "same_path",
+        "direction": "",
+        "path": "src/billing/report.py"
+      },
+      "text": "Loom: Another active run on this repository is editing `src/billing/report.py` (details hidden). Keep going if your change is separate from theirs. If you change the same function or type, tell your person first that another run is editing this file. Maintainers of acme/billing can see which run."
+    },
+    {
+      "name": "same_symbol",
+      "overlap": {
+        "hidden": false,
+        "presence_only": false,
+        "kind": "same_symbol",
+        "direction": "",
+        "path": "src/billing/invoice.py",
+        "symbol": "billing.invoice.Invoice.total",
+        "run_id": "cc-7f3a2b",
+        "namespace": "team-billing",
+        "agent": "claude-code",
+        "client": "claude-code",
+        "actor": "human:alice",
+        "branch": "feat/invoice-rename",
+        "last_activity_at": "2026-06-01T11:56:00Z",
+        "own": false,
+        "their_paths": ["src/billing/invoice.py"],
+        "summary": "Rename Invoice.total to grand_total across billing"
+      },
+      "text": "Loom: alice's claude-code run on branch feat/invoice-rename (active 4 min ago) is also changing `billing.invoice.Invoice.total`, which your changes to this file touch. Tell your person and name that run."
+    },
+    {
+      "name": "same_symbol.hidden",
+      "overlap": {
+        "hidden": true,
+        "presence_only": false,
+        "kind": "same_symbol",
+        "direction": "",
+        "path": "src/billing/invoice.py",
+        "symbol": "billing.invoice.Invoice.total"
+      },
+      "text": "Loom: Another active run on this repository is also changing `billing.invoice.Invoice.total`, which your changes to this file touch (details hidden). Tell your person that another run is changing `total`. Maintainers of acme/billing can see which run."
+    },
+    {
+      "name": "radius.calls",
+      "overlap": {
+        "hidden": false,
+        "presence_only": false,
+        "kind": "radius",
+        "direction": "calls",
+        "path": "src/billing/report.py",
+        "symbol": "billing.invoice.Invoice.total",
+        "run_id": "cc-7f3a2b",
+        "namespace": "dev",
+        "agent": "claude-code",
+        "client": "claude-code",
+        "actor": "human:alice",
+        "branch": "feat/invoice-rename",
+        "last_activity_at": "2026-06-01T11:56:00Z",
+        "own": false,
+        "their_paths": ["src/billing/invoice.py"]
+      },
+      "text": "Loom: alice's claude-code run on branch feat/invoice-rename (active 4 min ago) is changing `billing.invoice.Invoice.total`, which this file calls. Keep going unless your edit changes `total`'s signature or how this file calls it. If it does, tell your person first and name that run."
+    },
+    {
+      "name": "radius.calls.hidden",
+      "overlap": {
+        "hidden": true,
+        "presence_only": false,
+        "kind": "radius",
+        "direction": "calls",
+        "path": "src/billing/report.py",
+        "symbol": "billing.invoice.Invoice.total"
+      },
+      "text": "Loom: Another active run on this repository is changing `billing.invoice.Invoice.total`, which this file calls (details hidden). Keep going unless your edit changes `total`'s signature or how this file calls it. If it does, tell your person first that another run is changing `total`. Maintainers of acme/billing can see which run."
+    },
+    {
+      "name": "radius.called_by",
+      "overlap": {
+        "hidden": false,
+        "presence_only": true,
+        "kind": "radius",
+        "direction": "called_by",
+        "path": "",
+        "symbol": "billing.invoice.Invoice.total",
+        "run_id": "cc-7f3a2b",
+        "namespace": "payments",
+        "agent": "claude-code",
+        "client": "claude-code",
+        "actor": "human:alice",
+        "branch": "feat/invoice-rename",
+        "last_activity_at": "2026-06-01T11:56:00Z",
+        "own": false,
+        "their_paths": ["src/billing/report.py"]
+      },
+      "text": "Loom: alice's claude-code run on branch feat/invoice-rename (active 4 min ago) is editing `src/billing/report.py`, which calls `billing.invoice.Invoice.total`. If your edit changes `total`'s signature, tell your person first and name that run. A change inside `total` that keeps its signature needs nothing."
+    },
+    {
+      "name": "radius.called_by.hidden",
+      "overlap": {
+        "hidden": true,
+        "presence_only": false,
+        "kind": "radius",
+        "direction": "called_by",
+        "path": "",
+        "symbol": "billing.invoice.Invoice.total"
+      },
+      "text": "Loom: Another active run on this repository is editing a file that calls `billing.invoice.Invoice.total` (details hidden). If your edit changes `total`'s signature, tell your person first that another run depends on it. A change inside `total` that keeps its signature needs nothing. Maintainers of acme/billing can see which run."
+    }
+  ]
+}

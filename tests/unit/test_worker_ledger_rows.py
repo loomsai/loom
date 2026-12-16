@@ -150,7 +150,7 @@ def test_the_pass_row_ticks_the_cost_counters_once(
     _cost.report_llm("gpt-4.1-mini", 1000, 100)
     sup._emit_pass_row("reflection_distill", acc, started=time.monotonic(), success=True)
     ((op, kw),) = ticks
-    assert op == "worker.reflection_distill.pass" and kw["namespace"] == "-"
+    assert op == "worker.reflection_distill.pass" and "namespace" not in kw
     assert kw["llm_input_tokens"] == 1000 and kw["llm_output_tokens"] == 100
     assert kw["cost_usd"] == emitter.events[0].upstream_cost_usd > 0
 
@@ -172,3 +172,13 @@ def test_spend_a_worker_drained_itself_is_not_counted_again(
     assert [e.operation for e in emitter.events] == ["worker.titler"]
     assert ticks == ["worker.titler"]
     assert emitter.events[0].embedding_tokens == 50 and emitter.events[0].namespace == "n"
+
+
+def test_a_pass_starts_with_no_degradation_note() -> None:
+    """A worker task keeps its context from pass to pass: a note the last pass made must
+    not hold the next one's rows back (backport gaps, review briefs)."""
+    from server.observability import degradations
+
+    degradations.partial("code_index", "lexical_leg_dropped", "x")
+    sup._begin_pass_accounting()
+    assert degradations.current() == []

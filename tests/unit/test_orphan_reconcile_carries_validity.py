@@ -8,7 +8,8 @@ from typing import Any
 
 import pytest
 
-from server.memory.store.sweeps import find_memories_without_embedding_rows
+from server.memory.domain.repair_walk import KeySlice
+from server.memory.store.sweeps import find_memories_without_embedding_rows, find_orphans_in_slice
 
 
 class _CH:
@@ -23,9 +24,15 @@ class _CH:
 
 
 @pytest.mark.asyncio
-async def test_the_reconcile_select_carries_invalid_at_and_verified() -> None:
+@pytest.mark.parametrize("form", ["window", "slice"])
+async def test_the_reconcile_select_carries_invalid_at_and_verified(form: str) -> None:
     ch = _CH()
-    await find_memories_without_embedding_rows(batch_size=10, ch=ch)
+    if form == "window":
+        await find_memories_without_embedding_rows(
+            batch_size=10, embedding_model="m", since_seconds=900, ch=ch
+        )
+    else:
+        await find_orphans_in_slice(batch_size=10, key_slice=KeySlice("o", None, None), ch=ch)
     rows_sql = ch.sql[-1]
     assert "m.invalid_at" in rows_sql
     assert "AS verified" in rows_sql

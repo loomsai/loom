@@ -1,0 +1,8 @@
+{
+  "name": "query-collection",
+  "arguments": { "data": { "collection_id": "scope-0002", "page_size": 2 } },
+  "result": {
+    "content": [{ "type": "text", "text": "{\"results\":[],\"has_more\":false,\"next_cursor\":null}" }],
+    "isError": false
+  }
+}

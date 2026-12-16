@@ -137,6 +137,32 @@ class FacetsMixin(CodeRepoBase):
                 out.setdefault(str(r["path"]), []).append(r)
         return out
 
+    async def facets_in_scope(
+        self, org: str, ns: str, *, prefix: str, exact: str, kinds: list[str], limit: int = 500
+    ) -> list[dict[str, Any]]:
+        """The live facets of `kinds` in a draft's scope (the file at `exact`, or the
+        files under `prefix`), by path, at most `limit`. One range of the (org,
+        namespace, path) key prefix."""
+        return await self._ch.query_all(
+            """
+            SELECT facet_kind, name, path, ordinal, line
+            FROM loom.code_test_facets FINAL
+            WHERE org = {org:String} AND namespace = {ns:String}
+              AND (path = {exact:String} OR startsWith(path, {prefix:String}))
+              AND facet_kind IN {kinds:Array(String)} AND tombstoned_at IS NULL
+            ORDER BY path, facet_kind, name, ordinal
+            LIMIT {limit:UInt32}
+            """,
+            {
+                "org": org,
+                "ns": ns,
+                "exact": exact,
+                "prefix": prefix,
+                "kinds": kinds,
+                "limit": int(limit),
+            },
+        )
+
     async def live_dialect_facets(self, org: str, ns: str) -> list[dict[str, Any]]:
         """Every live file-level `dialect` facet of a namespace (the folder
         vote's input): `[{path, name, confidence}]`. Every file carries one,
@@ -309,6 +335,20 @@ class FacetsMixin(CodeRepoBase):
         )
         return {str(r["facet_kind"]) for r in rows}
 
+    async def live_test_pairs(self, org: str, ns: str, method: str) -> set[tuple[str, str]]:
+        """Every live (src_path, test_path) test-map row of the namespace written by
+        `method`: what that method's next run tombstones when it no longer yields
+        the pair."""
+        rows = await self._ch.query_all(
+            """
+            SELECT src_path, test_path FROM loom.code_test_map FINAL
+            WHERE org = {org:String} AND namespace = {ns:String}
+              AND method = {method:String} AND tombstoned_at IS NULL
+            """,
+            {"org": org, "ns": ns, "method": method},
+        )
+        return {(str(r["src_path"]), str(r["test_path"])) for r in rows}
+
     async def sources_of_tests(
         self, org: str, ns: str, test_paths: list[str], *, limit: int = 20
     ) -> list[str]:
@@ -333,28 +373,63 @@ class FacetsMixin(CodeRepoBase):
         return [str(r["src_path"]) for r in rows]
 
     async def test_map_for(
-        self, org: str, ns: str, paths: list[str], *, limit: int = 30
+        self, org: str, ns: str, paths: list[str], *, limit: int = 30, coverage: bool = True
     ) -> list[dict[str, Any]]:
         """The strongest `limit` (src_path, test_path) rows for the first 50
-        `paths`. The order is total: nearly every row ties
-        at one confidence, and a page cut from a tied `ORDER BY confidence
-        DESC` follows the server's whim — two processes could serve different
+        `paths`, each with the sorted `methods` that mined it. Strongest is by
+        class first, then confidence: a row the file changed with in merged
+        PRs, then one any other method than `coverage` found, then a coverage
+        run alone, which a suite that runs every function of a directory has
+        at a high confidence for each of them (`test_gate._map_class`), so
+        the cut at `limit` drops those first. The order is total: nearly
+        every row ties at one confidence, and a page cut from a tied order
+        follows the server's whim — two processes could serve different
         `impacted_tests` pages for one shape. `src_path, test_path` closes
         the tie; the caller decides which 50 paths arrive (and in what
-        order), so it must hand them over in a fixed order too."""
+        order), so it must hand them over in a fixed order too. `coverage=False`
+        leaves out the rows a coverage run wrote, for a reader that checks the
+        runs apart."""
         if not paths:
             return []
         return await self._ch.query_all(
             """
-            SELECT src_path, test_path, max(confidence) AS confidence
+            SELECT src_path, test_path, max(confidence) AS confidence,
+                   arraySort(groupUniqArray(method)) AS methods
             FROM loom.code_test_map FINAL
             WHERE org = {org:String} AND namespace = {ns:String}
               AND src_path IN {paths:Array(String)} AND tombstoned_at IS NULL
+              AND ({coverage:Bool} OR method != 'coverage')
             GROUP BY src_path, test_path
-            ORDER BY confidence DESC, src_path, test_path
+            ORDER BY countIf(method = 'pr_cooccurrence') > 0 DESC,
+                     countIf(method != 'coverage') > 0 DESC,
+                     confidence DESC, src_path, test_path
             LIMIT {limit:UInt32}
             """,
-            {"org": org, "ns": ns, "paths": paths[:50], "limit": limit},
+            {"org": org, "ns": ns, "paths": paths[:50], "limit": limit, "coverage": coverage},
+        )
+
+    async def test_map_in_scope(
+        self, org: str, ns: str, *, prefix: str, exact: str, limit: int = 200
+    ) -> list[dict[str, Any]]:
+        """`test_map_for` over a draft's scope (the file at `exact`, or the files under
+        `prefix`) in place of a path list: the strongest `limit` (src_path, test_path)
+        rows in the same total order. A test file inside the scope counts: a module's
+        own tests test it. One range of the (org, namespace, src_path) key prefix."""
+        return await self._ch.query_all(
+            """
+            SELECT src_path, test_path, max(confidence) AS confidence,
+                   arraySort(groupUniqArray(method)) AS methods
+            FROM loom.code_test_map FINAL
+            WHERE org = {org:String} AND namespace = {ns:String}
+              AND (src_path = {exact:String} OR startsWith(src_path, {prefix:String}))
+              AND tombstoned_at IS NULL
+            GROUP BY src_path, test_path
+            ORDER BY countIf(method = 'pr_cooccurrence') > 0 DESC,
+                     countIf(method != 'coverage') > 0 DESC,
+                     confidence DESC, src_path, test_path
+            LIMIT {limit:UInt32}
+            """,
+            {"org": org, "ns": ns, "exact": exact, "prefix": prefix, "limit": int(limit)},
         )
 
     async def test_map_detail(

@@ -97,13 +97,18 @@ describe("Ask about this in the document preview", () => {
     const preview = screen.getByRole("dialog", { name: "Billing notes" });
     const ask = within(preview).getByRole("button", { name: "Ask AI about this document" });
     expect(ask).toHaveTextContent("Ask about this");
-    // Secondary, just before the primary Download.
+    // Secondary, then the report of the document, then the primary Download.
     const actions = within(preview)
       .getAllByRole("button")
       .map((b) => b.getAttribute("aria-label") || b.textContent);
-    expect(actions.indexOf("Ask AI about this document")).toBe(actions.indexOf("Download text (.md)") - 1);
+    const at = actions.indexOf("Ask AI about this document");
+    expect(actions.slice(at, at + 3)).toEqual([
+      "Ask AI about this document",
+      "Report a problem…: Billing notes",
+      "Download text (.md)",
+    ]);
     await userEvent.setup().click(ask);
-    await waitFor(() => expect(screen.getByLabelText("Question")).toHaveFocus(), { timeout: 3000 });
+    await waitFor(() => expect(screen.getByLabelText("Question")).toHaveFocus());
     expect(screen.queryByRole("dialog", { name: "Billing notes" })).not.toBeInTheDocument();
     expect(useDock.getState().item).toMatchObject({
       view: "knowledge",

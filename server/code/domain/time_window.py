@@ -6,7 +6,7 @@ from __future__ import annotations
 import re
 from datetime import UTC, datetime, timedelta
 
-from server.core.datetimes import naive_utc_now_seconds
+from server.core.datetimes import naive_utc_now_seconds, to_naive_utc_second
 
 _RELATIVE_RE = re.compile(
     r"^(\d+)\s*(minute|min|hour|hr|day|week|month|year)s?\s+ago$", re.IGNORECASE
@@ -36,7 +36,7 @@ def _relative_when(raw: str, now: datetime) -> datetime | None:
     return None
 
 
-def _parse_when(text: str, *, now: datetime | None = None) -> datetime | None:
+def parse_when(text: str, *, now: datetime | None = None) -> datetime | None:
     """ISO-8601 (with `Z` or an offset), `YYYY-MM-DD[ HH:MM[:SS]]`, or a
     relative time ("7 days ago", "yesterday"), as UTC-naive."""
     raw = (text or "").strip()
@@ -60,5 +60,7 @@ def _parse_when(text: str, *, now: datetime | None = None) -> datetime | None:
     return dt
 
 
-def _iso(dt: datetime | None) -> str:
-    return dt.replace(microsecond=0).isoformat() + "Z" if dt else ""
+def iso_z(dt: datetime | None) -> str:
+    """A time as UTC in whole seconds with `Z`, as a `{x:DateTime}` bind applies it: a
+    naive one read as UTC, an aware one converted; '' for None."""
+    return to_naive_utc_second(dt).isoformat() + "Z" if dt else ""

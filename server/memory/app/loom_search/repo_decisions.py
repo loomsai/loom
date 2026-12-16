@@ -19,6 +19,7 @@ from server.core.errors import VectorInputTooLargeError
 from server.core.shielded import to_its_end
 from server.memory.api.models_search import MemorySearchInput, MemorySearchOutput, _MemorySearchHit
 from server.memory.domain import code_change
+from server.observability import degradations
 from server.settings import settings
 
 log = logging.getLogger("loom.loom_search")
@@ -51,6 +52,11 @@ async def search_repo_decisions(
         # Kept whole here: the merge elides them as the home search elides its own.
         explain=True,
         tags=mem_input.tags,
+        # The scoped repository's decisions pass the same review check and date window as
+        # the home rows.
+        reviewed_only=mem_input.reviewed_only,
+        since=mem_input.since,
+        until=mem_input.until,
         # Pinned to the stored clip, so a `unit` request spends no body budget on this
         # leg; an excerpt would serve a decision as stored too. bodies="none" still serves
         # keys only.
@@ -78,6 +84,7 @@ async def search_repo_decisions(
     except VectorInputTooLargeError:
         raise
     except Exception as e:  # noqa: BLE001 — an additive leg never fails the caller
+        degradations.partial("loom_search", "repo_decisions_dropped", e)
         log.info(
             "repo decisions search on %s/%s did not answer: %s", mem_input.org, repo_namespace, e
         )
@@ -147,11 +154,15 @@ async def memory_with_repo_decisions(
     """`loom_search`'s memory leg: the memory search, and — when the code
     scope names a repository the caller may read (`repo_namespace`) — its
     decisions, merged into the one section. Base failures and typed input
-    refusals from either read propagate."""
+    refusals from either read propagate. It marks `mem_input` as taking no
+    `body_budget_tokens` (`_no_larger_budget`), so a shared row the body budget
+    cut is named no larger budget: the leg is what every page of loom_search
+    runs, and loom_search takes none."""
     from server.memory.app.search import handle_memory_search
     from server.memory.app.search.request import apply_explain_default
     from server.memory.app.search.telemetry import credit_merged_hits
 
+    mem_input._no_larger_budget = True
     if not repo_namespace:
         return await handle_memory_search(mem_input)
     extra = asyncio.create_task(search_repo_decisions(mem_input, repo_namespace))
@@ -176,8 +187,10 @@ async def memory_with_repo_decisions(
     if not added:
         return base
     home = base._settled_input or mem_input
-    # the decisions whose code changed move down among the merged rows, as the base's
-    # did; the two searches' scores do not compare, so each keeps its own
+    # the decisions whose code or upstream changed, or that are set aside (marked by their
+    # own pass), move down
+    # among the merged rows, as the base's did; the two searches' scores do not compare,
+    # so each keeps its own
     places = settings.memory_search_code_changed_places
     hits = code_change.rank_down(hits, places, rescore=False)
     # Credited and elided as the base search credits and elides its own: for the hits
@@ -187,6 +200,7 @@ async def memory_with_repo_decisions(
     apply_explain_default(added, home)
     update: dict[str, Any] = {
         "results": hits,
+        "code_note": code_change.compared(h.code_state for h in hits),
         "candidates_total": base.candidates_total + len(added),
         "namespaces_searched": list(dict.fromkeys([*base.namespaces_searched, repo_namespace])),
     }

@@ -1,9 +1,11 @@
 """Postgres migrations: numbered SQL files in `schemas/pg_migrations/`, applied in
 order at boot under a session advisory lock, each ordinary file in a transaction
-with its ledger row (`loom.pg_migrations`, the file's SHA-256). Declared online indexes
-run concurrently outside transactions under a separate session key. The router's directory
-(`schemas/router_migrations/`, `server/router/directory.py`) migrates the same way,
-on its own database, ledger schema and lock. For schema `loom`, `migrate` also marks
+with its ledger row (`loom.pg_migrations`, the file's SHA-256). Declared online
+indexes, and their drops, run concurrently outside transactions under a separate
+session key; an index a later file drops is recorded without a build and checked on no
+boot. The router's directory (`schemas/router_migrations/`,
+`server/router/directory.py`) migrates the same way, on its own database, ledger schema
+and lock. For schema `loom`, `migrate` also marks
 its session as one that ran the tenancy check and, after the files and before the lock
 goes, runs `cell_triggers.ensure` (docs/architecture/cells.md).
 
@@ -35,7 +37,7 @@ from server.core.schema.journal import migration_number, sorted_migrations
 log = logging.getLogger(__name__)
 
 # A fixed key for pg_advisory_lock: every Loom process migrates under it.
-_LOCK_KEY = 0x6C6F6F6D_6D696772  # "loommigr"
+LOCK_KEY = 0x6C6F6F6D_6D696772  # "loommigr"
 
 
 def _ledger(schema: str) -> str:
@@ -97,7 +99,7 @@ async def migrate(
     *,
     connect: Callable[[], AbstractAsyncContextManager[Any]] | None = None,
     schema: str = "loom",
-    lock_key: int = _LOCK_KEY,
+    lock_key: int = LOCK_KEY,
 ) -> list[str]:
     """Apply every pending file; returns their names. Concurrent boots serialize on
     the advisory lock and the later ones find nothing pending. `connect`, `schema`
@@ -105,12 +107,12 @@ async def migrate(
     directory); the defaults are the memory authority's.
 
     On a connection of its own, with no client command timeout and no statement
-    timeout: DDL on a large table runs as long as it takes. A lock it waits for is
-    bounded (`lock_timeout`), so an `ALTER` queued behind a long transaction never
+    timeout: DDL on a large table runs as long as it takes. A lock an ordinary file waits
+    for is bounded (`lock_timeout`), so an `ALTER` queued behind a long transaction never
     holds every read and write of the table behind it; the file is retried. For schema
     `loom` it marks the session and runs `cell_triggers.ensure` before the lock goes."""
     files, indexes = _validated(mig_dir, schema)
-    cm = (connect or pg.dedicated)()
+    cm = (connect or pg.migration_session)()
     conn = await cm.__aenter__()
     task = asyncio.create_task(
         _owned_result(lambda: _migrate(conn, files, indexes, schema, lock_key))
@@ -148,7 +150,7 @@ async def _failed_migration(
         pass
     if not task.done():
         task.cancel()
-    task.add_done_callback(pg._retrieve_task)
+    task.add_done_callback(pg.retrieve_task)
     try:
         await asyncio.wait({task}, timeout=max(0, end - time.monotonic()))
     except BaseException:  # noqa: BLE001 — preserve the first failure on repeated cancellation.
@@ -172,18 +174,31 @@ async def _failed_migration(
     finally:
         if not release.done():
             release.cancel()
-        release.add_done_callback(pg._retrieve_task)
+        release.add_done_callback(pg.retrieve_task)
 
 
-def _validated(
-    mig_dir: Path, schema: str
-) -> tuple[list[Path], dict[str, pg_online_index.OnlineIndex | None]]:
+Online = pg_online_index.OnlineIndex | pg_online_index.DroppedIndex
+
+
+def _validated(mig_dir: Path, schema: str) -> tuple[list[Path], dict[str, Online | None]]:
     files = migration_files(mig_dir)
     # Validate every online declaration before even creating the ledger.
-    indexes = {f.name: pg_online_index.parse(f.read_text()) for f in files}
+    indexes = {f.name: pg_online_index.declared(f.read_text()) for f in files}
     if any(index is not None and index.schema != schema for index in indexes.values()):
         raise ValueError("online-index target differs from its ledger schema")
+    built: set[str] = set()
+    for f in files:
+        index = indexes[f.name]
+        if isinstance(index, pg_online_index.OnlineIndex):
+            built.add(index.qualified)
+        elif index is not None and index.qualified not in built:
+            raise ValueError(f"{f.name} drops an online index no earlier file declares")
     return files, indexes
+
+
+def _retired(indexes: dict[str, Online | None]) -> set[str]:
+    """The online indexes a file drops."""
+    return {i.qualified for i in indexes.values() if isinstance(i, pg_online_index.DroppedIndex)}
 
 
 async def migrate_borrowed(
@@ -191,7 +206,7 @@ async def migrate_borrowed(
     mig_dir: Path = PG_MIGRATIONS_DIR,
     *,
     schema: str = "loom",
-    lock_key: int = _LOCK_KEY,
+    lock_key: int = LOCK_KEY,
 ) -> list[str]:
     """Apply on the owner's session; its supervisor owns all failure cleanup.
 
@@ -202,7 +217,7 @@ async def migrate_borrowed(
     return await _migrate(conn, files, indexes, schema, lock_key)
 
 
-async def _lock(conn: Any, key: int) -> None:
+async def lock(conn: Any, key: int) -> None:
     while True:
         set_query_tag("migrate.postgres.lock")
         if await conn.fetchval("SELECT pg_try_advisory_lock($1)", key):
@@ -211,7 +226,7 @@ async def _lock(conn: Any, key: int) -> None:
         await sleep(0.1)
 
 
-async def _unlock(conn: Any, key: int) -> None:
+async def unlock(conn: Any, key: int) -> None:
     if not await conn.fetchval("SELECT pg_advisory_unlock($1)", key):
         raise RuntimeError("Postgres migration advisory lock was lost")
 
@@ -240,40 +255,45 @@ async def _record_online(conn: Any, path: Path, schema: str, *, pending: bool) -
                 checksum(path),
             )
         # A visible ledger from a cancelled synchronous commit needs a fresh flush.
-        await conn.execute(pg._DURABLE_MESSAGE)
+        await conn.execute(pg.DURABLE_MESSAGE)
 
 
 async def _online(
     conn: Any,
     path: Path,
-    index: pg_online_index.OnlineIndex,
+    index: Online,
     schema: str,
     lock_key: int,
     files: list[Path],
 ) -> bool:
-    await _unlock(conn, lock_key)
+    await unlock(conn, lock_key)
     online_key = _online_key(schema, lock_key)
-    await _lock(conn, online_key)
+    await lock(conn, online_key)
     applied = await _applied(conn, schema, files)
-    await pg_online_index.build(conn, index, recorded=path.name in applied)
+    if isinstance(index, pg_online_index.DroppedIndex):
+        if path.name not in applied:
+            await pg_online_index.drop(conn, index)
+    else:
+        await pg_online_index.build(conn, index, recorded=path.name in applied)
     # A shipped blocking migrator may wait here; the concurrent build is over.
-    await _lock(conn, lock_key)
+    await lock(conn, lock_key)
     applied = await _applied(conn, schema, files)
     pending = path.name not in applied
     await _record_online(conn, path, schema, pending=pending)
-    await _unlock(conn, online_key)
+    await unlock(conn, online_key)
     return pending
 
 
 async def _migrate(
     conn: Any,
     files: list[Path],
-    indexes: dict[str, pg_online_index.OnlineIndex | None],
+    indexes: dict[str, Online | None],
     schema: str,
     lock_key: int,
 ) -> list[str]:
     done: list[str] = []
-    await _lock(conn, lock_key)
+    retired = _retired(indexes)
+    await lock(conn, lock_key)
     if schema == "loom":
         await conn.execute(f"SET {pg.TENANCY_MARKER} = 'on'")
     await conn.execute("SET lock_timeout = '5s'")
@@ -283,7 +303,12 @@ async def _migrate(
     for path in files:
         set_query_tag("migrate.postgres.apply")
         index = indexes[path.name]
-        if index is not None:
+        if isinstance(index, pg_online_index.OnlineIndex) and index.qualified in retired:
+            # A later file drops it: never built, its file recorded as it stands.
+            changed = path.name not in applied
+            if changed:
+                await _record_online(conn, path, schema, pending=True)
+        elif index is not None:
             changed = await _online(conn, path, index, schema, lock_key, files)
             applied = await _applied(conn, schema, files)
         else:
@@ -295,30 +320,25 @@ async def _migrate(
             done.append(path.name)
     for index in indexes.values():
         set_query_tag("migrate.postgres.verify")
-        if index is not None and await pg_online_index.ready(conn, index) is not True:
+        if not isinstance(index, pg_online_index.OnlineIndex) or index.qualified in retired:
+            continue
+        if await pg_online_index.ready(conn, index) is not True:
             raise ValueError(f"recorded online-index {index.qualified} is absent or invalid")
     if schema == "loom":
         from server.core import cell_triggers
 
         await cell_triggers.ensure(conn)
     # A caller may lend its marked session and retain unrelated session keys.
-    await _unlock(conn, lock_key)
+    await unlock(conn, lock_key)
     return done
 
 
 async def _apply(conn: Any, name: str, sql: str, digest: str, *, schema: str = "loom") -> None:
-    import asyncpg
-
     record = f"INSERT INTO {schema}.pg_migrations (filename, checksum) VALUES ($1, $2)"
-    attempts = 5  # tries before the boot fails on a table lock held past `lock_timeout`
-    for attempt in range(1, attempts + 1):
-        try:
-            async with conn.transaction():
-                await conn.execute(sql)
-                await conn.execute(record, name, digest)
-            return
-        except asyncpg.exceptions.LockNotAvailableError:
-            if attempt == attempts:
-                raise
-            log.warning("Postgres migration %s waited too long for a lock; retrying", name)
-            await sleep(attempt)
+
+    async def _attempt() -> None:
+        async with conn.transaction():
+            await conn.execute(sql)
+            await conn.execute(record, name, digest)
+
+    await pg.retry_lock_waits(f"Postgres migration {name}", _attempt)

@@ -9,6 +9,10 @@ answered for no state of this cell, or it is late (older than the period it is r
 `LOOM_CELL_ROUTER_TIMEOUT_S`). Once the process has read `serving` it keeps it for its life
 and asks no more: only `loom cell restore` lowers it, and that restarts the processes.
 
+Apart from that, `placement_capacity` reads any cell's own placement limits
+(`GET /cells/v1/cells/<cell>/capacity`) on demand, for `/v1/health?include=capacity`; it
+is not limited to the first cell.
+
 A server process runs one background reader (`start_reader`) that asks every
 `min(LOOM_INSTANCE_HEARTBEAT_SECONDS, LOOM_TENANCY_MODE_CACHE_S)`; nothing awaits it, so a
 slow router never delays a request or a beat. A process without the reader (a CLI, the
@@ -28,9 +32,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 from server.core import cell
+from server.core.capped_body import read_capped
+from server.core.cell_identity import is_cell_name
+from server.core.strict_json import decode_json
 from server.settings import settings
 
 if TYPE_CHECKING:
@@ -55,6 +63,10 @@ _logged_why = ""
 # Whether this process runs the background reader; without it reads are on demand.
 _background = False
 _read: asyncio.Task[None] | None = None
+
+# A placement diagnostic never queues behind another observation in this process.
+_capacity_reading = False
+_CAPACITY_MAX_BYTES = 8192  # not a setting: six bounded identity/limit/time fields
 
 
 def router_url() -> str:
@@ -224,6 +236,83 @@ async def _ask(c: httpx.AsyncClient) -> tuple[str, bool | None, str, bool]:
     return (state if state in (ATTACHING, SERVING) else OTHER), True, "", False
 
 
+async def placement_capacity() -> dict[str, object]:
+    """Fresh own-cell placement evidence for the authorized opt-in health answer."""
+    import httpx
+
+    global _capacity_reading
+    unknown: dict[str, object] = {
+        "status": "unknown",
+        "source": "router",
+        "reason": "placement evidence unavailable",
+    }
+    name, deployment_id = settings.cell, cell.deployment_id()
+    if not is_cell_name(name) or not deployment_id or unset():
+        return unknown
+    if _capacity_reading:
+        return {**unknown, "reason": "a capacity observation is already in progress"}
+    _capacity_reading = True
+    limit = float(settings.cell_router_timeout_s)
+    try:
+        async with (
+            asyncio.timeout(limit),
+            httpx.AsyncClient(timeout=limit, follow_redirects=False) as client,
+        ):
+            async with client.stream(
+                "GET",
+                f"{router_url()}/cells/v1/cells/{name}/capacity",
+                headers={
+                    "Authorization": f"Bearer {settings.cell_router_token}",
+                    "Accept-Encoding": "identity",
+                },
+            ) as response:
+                # A compressed reply would be inflated before the byte bound sees it.
+                encoding = response.headers.get("content-encoding", "identity")
+                if response.status_code != 200 or encoding.lower() != "identity":
+                    return unknown
+                body = await read_capped(response, _CAPACITY_MAX_BYTES)
+            if body is None:
+                return unknown
+            answer = _placement_evidence(decode_json(body.decode()), name, deployment_id)
+            return (
+                {"status": "known", "source": "router", **answer} if answer is not None else unknown
+            )
+    except (httpx.HTTPError, httpx.InvalidURL, TimeoutError, ValueError):
+        return unknown
+    finally:
+        _capacity_reading = False
+
+
+def _placement_evidence(value: object, name: str, deployment_id: str) -> dict[str, object] | None:
+    """Trust only the recorded identity and the router's complete typed public answer."""
+    if not isinstance(value, dict) or set(value) != {
+        "cell",
+        "deployment_id",
+        "placed_orgs",
+        "placements_max",
+        "closed",
+        "observed_at",
+    }:
+        return None
+    if value["cell"] != name or value["deployment_id"] != deployment_id:
+        return None
+    placed, maximum, observed = value["placed_orgs"], value["placements_max"], value["observed_at"]
+    if type(placed) is not int or not 0 <= placed <= cell.PLACEMENTS_MAX:
+        return None
+    if maximum is not None and (
+        type(maximum) is not int or not 0 <= maximum <= cell.PLACEMENTS_MAX
+    ):
+        return None
+    if type(value["closed"]) is not bool or not isinstance(observed, str) or len(observed) > 64:
+        return None
+    try:
+        if datetime.fromisoformat(observed).tzinfo is None:
+            return None
+    except ValueError:
+        return None
+    return dict(value)
+
+
 def start_reader() -> asyncio.Task[None]:
     """The background reader of a server process with `LOOM_CELL` set: it waits for the
     `first` row, asks on a first cell until it has read `serving`, and ends on a later
@@ -264,6 +353,7 @@ def start_reader() -> asyncio.Task[None]:
 
 def _reset_for_tests() -> None:
     global _answer, _serving, _router, _router_why, _unauthorized_since, _background, _read
-    global _logged_why
+    global _logged_why, _capacity_reading
+    _capacity_reading = False
     _answer, _serving, _router, _router_why = None, False, None, ""
     _unauthorized_since, _background, _read, _logged_why = None, False, None, ""

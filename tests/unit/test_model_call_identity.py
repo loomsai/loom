@@ -216,6 +216,32 @@ def test_an_unreadable_identity_holds_the_call_and_a_stale_copy_serves(
     assert _sent()["X-Tenant"] == "t1"  # the copy in hand
 
 
+def test_past_its_cap_a_recent_copy_still_serves_a_failed_re_read(monkeypatch) -> None:
+    """The cap drops the least recently used copy, not every copy: one ClickHouse blip
+    after a full cache does not hold every call."""
+    import time
+
+    now = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(identity._kept, "_maxsize", 2)
+
+    async def read() -> str:
+        return "v"
+
+    async def fail() -> str:
+        raise ConnectionError("clickhouse is away")
+
+    def kept(subject: str, how: Any) -> str:
+        return asyncio.run(identity._kept_read(("email", "acme", subject), how, subject))
+
+    for subject in ("a", "b", "a", "c"):
+        kept(subject, read)
+    now[0] += 61  # past _KEEP_S: each call re-reads
+    assert kept("a", fail) == "v" and kept("c", fail) == "v"
+    with pytest.raises(identity.IdentityUnread):
+        kept("b", fail)
+
+
 def test_a_deployment_call_names_no_one(directory) -> None:
     with customer.system():
         assert _sent() == {}
@@ -240,9 +266,10 @@ class _Recorder:
         return httpx.Response(200, json=self.body, request=httpx.Request("POST", url))
 
 
-_CHAT = {
-    "choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}],
-    "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+_RESPONSE = {
+    "status": "completed",
+    "output": [{"type": "message", "content": [{"type": "output_text", "text": "hi"}]}],
+    "usage": {"input_tokens": 1, "output_tokens": 1},
 }
 _MESSAGES = {
     "content": [{"type": "text", "text": "hi"}],
@@ -260,7 +287,7 @@ def test_openai_chat_carries_the_identity(directory, monkeypatch) -> None:
     from server.llm import openai as chat_mod
 
     _as(AGENT)
-    chat = _Recorder(_CHAT)
+    chat = _Recorder(_RESPONSE)
     monkeypatch.setattr(chat_mod, "_http_client", lambda: chat)
     asyncio.run(chat_mod.OpenAILLMClient(model="gpt-4o-mini", api_key="k").complete("s", "u"))
     assert _carries(chat.calls[0]["headers"])
@@ -602,7 +629,7 @@ def test_a_loom_command_bills_its_namespaces_agent_and_one_naming_none_is_refuse
 ) -> None:
     import argparse
 
-    from server.cli import app
+    from server.cli import dispatch
 
     seen: list[dict[str, str]] = []
 
@@ -610,11 +637,13 @@ def test_a_loom_command_bills_its_namespaces_agent_and_one_naming_none_is_refuse
         seen.append(_sent())
         return 0
 
-    app._dispatch(argparse.Namespace(cmd="import", org="acme", namespace=AGENT_NS, func=command))
+    dispatch._dispatch(
+        argparse.Namespace(cmd="import", org="acme", namespace=AGENT_NS, func=command)
+    )
     assert seen[0]["X-Agent"] == "agent-7"  # the agent whose namespace it writes into
     with pytest.raises(customer.Unattributed, match="--namespace"):
         # --org alone: no agent to name, and never the gateway's default agent
-        app._dispatch(argparse.Namespace(cmd="import", org="acme", func=command))
+        dispatch._dispatch(argparse.Namespace(cmd="import", org="acme", func=command))
     assert len(seen) == 1  # the refused call returned nothing
 
 
@@ -623,7 +652,7 @@ def test_a_deployment_call_inside_a_loom_command_is_never_refused(directory) -> 
     deployment's own calls (`customer.system()`): no namespace is needed for them."""
     import argparse
 
-    from server.cli import app
+    from server.cli import dispatch
 
     seen: list[dict[str, str]] = []
 
@@ -633,5 +662,5 @@ def test_a_deployment_call_inside_a_loom_command_is_never_refused(directory) -> 
         return 0
 
     for org in ("", "acme"):
-        app._dispatch(argparse.Namespace(cmd="recalibrate", org=org, func=command))
+        dispatch._dispatch(argparse.Namespace(cmd="recalibrate", org=org, func=command))
     assert len(seen) == 2 and not any("X-Agent" in h for h in seen)

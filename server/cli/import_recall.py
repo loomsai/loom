@@ -14,7 +14,15 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 
-from server.cli._client import refused_for_agent, resolve_token
+from server.cli._client import (
+    count_notes,
+    error_line,
+    refused_for_agent,
+    resolve_token,
+    run_notes,
+    session_words,
+)
+from server.cli._proposed import stored_as_proposal, waiting_lines
 from server.core.pg_lease import PublicationPending
 
 log = logging.getLogger(__name__)
@@ -631,6 +639,12 @@ def _recall_preview(payload: dict[str, Any]) -> dict[str, Any]:
     return p
 
 
+# The options of this command a printed `loom proposals list` repeats, as that command
+# takes them.
+_LISTING_OPTIONS = (("--org", "org"), ("--server", "base_url"))
+
+
+@run_notes()
 def _cmd_import_recall(args: argparse.Namespace) -> int:
     """Import an external vector-recall agent-memory SQLite export into Loom.
 
@@ -718,19 +732,8 @@ def _cmd_import_recall(args: argparse.Namespace) -> int:
             return 0
 
         writer, closer = await _recall_make_writer(args)
-        ok = failed = 0
         try:
-            for w in writes:
-                try:
-                    await writer(w["op"], w["payload"])
-                    ok += 1
-                except Exception as e:  # noqa: BLE001 - one bad write shouldn't abort
-                    failed += 1
-                    ident = w["payload"].get("memory_key") or w["payload"].get("thread_id") or "?"
-                    print(
-                        f"  ! write failed ({w['op']} {ident}): {e}",
-                        file=sys.stderr,
-                    )
+            ok, failed, waiting = await _recall_write(writer, writes)
         except BaseException:  # an importer failure must survive its writer close
             with contextlib.suppress(BaseException):
                 await closer()
@@ -738,10 +741,39 @@ def _cmd_import_recall(args: argparse.Namespace) -> int:
         else:
             await closer()
 
-        print(f"✓ import complete: {ok} writes ok, {failed} failed")
+        for line in waiting_lines(waiting, ns, session_words(args, _LISTING_OPTIONS)):
+            print(line)
+        stored = len(waiting)
+        proposals = f"{stored} stored as {'a proposal' if stored == 1 else 'proposals'}, "
+        print(f"✓ import complete: {ok} writes ok, {proposals if stored else ''}{failed} failed")
         return 0 if failed == 0 else 1
 
     return asyncio.run(_run())
+
+
+async def _recall_write(writer: Any, writes: list[dict[str, Any]]) -> tuple[int, int, list[str]]:
+    """Send each planned write: how many the server took, how many failed, and the keys
+    of the `memory.set` writes it stored as proposals, which count as neither."""
+    import sys
+
+    ok = failed = 0
+    waiting: list[str] = []
+    for w in writes:
+        try:
+            answer = await writer(w["op"], w["payload"])
+        except Exception as e:  # noqa: BLE001 - one bad write shouldn't abort
+            failed += 1
+            ident = w["payload"].get("memory_key") or w["payload"].get("thread_id") or "?"
+            print(
+                f"  ! write failed ({w['op']} {ident}): {e}",
+                file=sys.stderr,
+            )
+            continue
+        if w["op"] == "memory.set" and stored_as_proposal(answer):
+            waiting.append(str(w["payload"].get("memory_key") or ""))
+        else:
+            ok += 1
+    return ok, failed, waiting
 
 
 _OpHandlers = dict[str, Callable[[dict[str, Any]], Awaitable[Any]]]
@@ -771,11 +803,20 @@ def _make_http_writer(
     client = httpx.AsyncClient(timeout=timeout_s, headers=headers)
     base = base_url.rstrip("/")
 
-    async def _http_writer(op: str, payload: dict[str, Any]) -> None:
+    async def _http_writer(op: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """The op's answer. A refusal is named by its error envelope, never by the raw
+        body, which can quote the payload; a 200 that is not JSON is no Loom answer."""
         r = await client.post(f"{base}/v1/{op}", json=_recall_jsonable(payload))
         if _publication_pending(r):
-            return  # committed; the server's delivery worker publishes it
-        r.raise_for_status()
+            return {}  # committed; the server's delivery worker publishes it
+        if r.status_code != 200:
+            raise RuntimeError(error_line(r.status_code, r.reason_phrase, r.content))
+        try:
+            answer = r.json()
+        except ValueError:
+            raise RuntimeError("HTTP 200, not a JSON answer") from None
+        count_notes(answer)
+        return answer if isinstance(answer, dict) else {}
 
     return _http_writer, client.aclose
 
@@ -786,7 +827,8 @@ async def _make_writer(
     """The (writer, closer) pair an importer writes through: `POST /v1/<op>`
     on --base-url with the resolved token when it is set, else the loom
     handlers in-process (`inproc_ops()` maps each op the importer sends to
-    its handler) on a connected ClickHouse client."""
+    its handler) on a connected ClickHouse client. The writer returns the op's
+    answer as a JSON object, `{}` for a write that answers none."""
     base_url = getattr(args, "base_url", None)
     if base_url:
         return _make_http_writer(args, base_url, timeout_s=timeout_s)
@@ -816,12 +858,15 @@ async def _make_writer(
             await disconnect(ch)
         raise
 
-    async def _inproc_writer(op: str, payload: dict[str, Any]) -> None:
+    async def _inproc_writer(op: str, payload: dict[str, Any]) -> dict[str, Any]:
         handler = handlers.get(op)
         if handler is None:
             raise ValueError(f"unknown op {op!r}")
+        out = None
         with contextlib.suppress(PublicationPending):  # committed; the worker publishes it
-            await handler(payload)
+            out = await handler(payload)
+        dump = getattr(out, "model_dump", None)
+        return dump(mode="json") if dump else {}
 
     async def close() -> None:
         try:
@@ -872,7 +917,11 @@ def _add_recall_import_parser(sub: Any) -> None:
         "Idempotent via deterministic keys.",
     )
     p_recall.add_argument("--sqlite", required=True, help="Path to the source SQLite export")
-    p_recall.add_argument("--org", required=True)
+    p_recall.add_argument(
+        "--org",
+        required=True,
+        help="Org of the destination namespace.",
+    )
     p_recall.add_argument(
         "--namespace",
         required=True,

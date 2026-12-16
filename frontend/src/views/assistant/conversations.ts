@@ -101,8 +101,9 @@ export function adoptEpoch(subject: string | null): void {
 
 /** Whether this tab may write now. */
 function mayWrite(owner: Owner): boolean {
-  if (isAuthDisabled()) return false;
   if (readEpoch() !== tabEpoch) return false;
+  // Auth off: the single user, with no token to own.
+  if (isAuthDisabled()) return true;
   if (isProxyMode()) return tabSubject === owner.subject;
   const t = storedToken();
   return !!t && ownsToken(t);

@@ -12,8 +12,10 @@ the operator backfill.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Final
 
+# A procedure's stored `memory_type`; "procedure" is only a display label, never stored.
+PROCEDURAL_TYPE: Final = "procedural"
 MIN_STEPS = 2
 RETYPE_TO = "semantic"
 RETYPE_TAG = "retyped_from:procedural"
@@ -54,7 +56,7 @@ def retype_for(memory_type: str, value: Any) -> Retype | None:
     the declared type. A procedural declaration on a non-procedure body
     becomes a searchable semantic row tagged with where it came from — the
     fact is kept, the type is honest, and the procedure plane stays clean."""
-    if memory_type != "procedural":
+    if memory_type != PROCEDURAL_TYPE:
         return None
     reason = procedure_shape_reason(value)
     if reason is None:

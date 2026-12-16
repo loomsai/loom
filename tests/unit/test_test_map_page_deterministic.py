@@ -1,6 +1,7 @@
 """The test-map page is deterministic.
 
-`test_map_for` orders by `confidence DESC, src_path, test_path` (and
+`test_map_for` orders by the row's class, then `confidence DESC, src_path,
+test_path` (and
 `test_map_detail` by `confidence DESC, src_path, test_path, method`), so a
 page cut from rows that all tie at one confidence is the same page on every
 process; and `code.impact` hands the read its paths in a fixed order —
@@ -17,6 +18,7 @@ from unittest.mock import patch
 
 import pytest
 
+from tests.unit import clickhouse_local
 from tests.unit.test_code_structural_verdicts import (  # noqa: F401 — the fixture pins org/ns
     _intel_on,
     _Repo,
@@ -41,13 +43,16 @@ def _order_by(sql: str) -> str:
     return m.group(1)
 
 
-def test_test_map_for_orders_the_tied_rows_by_path() -> None:
+def test_test_map_for_orders_by_class_then_confidence_then_path() -> None:
     from server.code.store.index import CodeRepo
 
     ch = _CH()
     asyncio.run(CodeRepo(ch).test_map_for("o", "n", ["src/B.cpp", "src/A.cpp"]))  # type: ignore[arg-type]
     ((sql, params),) = ch.calls
-    assert _order_by(sql) == "confidence DESC, src_path, test_path"
+    assert _order_by(sql) == (
+        "countIf(method = 'pr_cooccurrence') > 0 DESC, countIf(method != 'coverage') > 0 DESC, "
+        "confidence DESC, src_path, test_path"
+    )
     # the cut is the caller's order, not a re-sort inside the read
     assert params["paths"] == ["src/B.cpp", "src/A.cpp"] and params["limit"] == 30
 
@@ -103,9 +108,10 @@ def test_impact_hands_the_read_its_paths_seeds_first_then_sorted() -> None:
     assert out[0] == "src/zzz_seed.cpp" and len(out) == 81 and out[1:] == sorted(out[1:])
 
 
-def test_impacted_tests_follow_the_read_order_on_a_tie(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The handler keeps the page as the read ordered it (no re-sort, no set),
-    so a total order in SQL is a total order on the wire."""
+def test_impacted_tests_are_in_a_total_order_on_a_tie(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The handler lists the test map's rows under the gate's order (evidence kind,
+    confidence, test path), which is total: tied rows are the same page on every
+    process, whatever order the read returned them in."""
     from server.code.api.models_symbol import CodeImpactInput
     from server.code.app.symbol import impact as h
 
@@ -140,9 +146,55 @@ def test_impacted_tests_follow_the_read_order_on_a_tie(monkeypatch: pytest.Monke
     monkeypatch.setattr(h, "_declined_safe", _zero)
     with patch.object(h, "CodeRepo", return_value=Repo()):
         out = asyncio.run(h.handle_code_impact(CodeImpactInput(name="DB::A::f")))
-    assert [t["test_path"] for t in out.impacted_tests] == [
-        "tests/queries/0_stateless/2.sql",
-        "tests/queries/0_stateless/1.sql",
+    assert [(t["test_path"], t["why"], t["src_path"]) for t in out.impacted_tests] == [
+        ("tests/queries/0_stateless/1.sql", "test_map", "src/A.cpp"),
+        ("tests/queries/0_stateless/2.sql", "test_map", "src/A.cpp"),
     ]
     (paths,) = Repo.seen
     assert paths == sorted(paths) and paths[0] == "src/A.cpp"
+
+
+@pytest.mark.skipif(clickhouse_local.CLICKHOUSE is None, reason="clickhouse binary not installed")
+def test_impacted_tests_name_the_rows_that_tie_a_test_to_the_file_past_a_coverage_suite(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ninety tests a coverage run alone maps to the file at 0.9, above a co-change row
+    and a naming row: impact's 30-row read keeps the two, and its tests name them first,
+    then the suite rows up to four leads. Real SQL on clickhouse-local."""
+    from server.code.api.models_symbol import CodeImpactInput
+    from server.code.app.symbol import impact as h
+    from server.code.store.index import CodeRepo
+
+    q = "tests/queries/0_stateless/"
+    rows = [(f"{q}00534_functions_bad_arguments{i:02}.sh", "coverage", 0.9) for i in range(90)] + [
+        (f"{q}04241_live_values.sql", "pr_cooccurrence", 0.6),
+        (f"{q}03400_get_server_setting.sql", "content_reference", 0.7),
+    ]
+    values = ", ".join(f"('o', 'n', 'src/A.cpp', '{m}', '{t}', {c})" for t, m, c in rows)
+    ch = clickhouse_local.LocalCH(
+        clickhouse_local.ddl("code_test_map"),
+        "INSERT INTO loom.code_test_map (org, namespace, src_path, method, test_path, "
+        f"confidence) VALUES {values}",
+    )
+
+    class Repo(_Repo):
+        async def test_map_for(self, org: str, ns: str, paths: list[str]) -> list[dict[str, Any]]:
+            return await CodeRepo(ch).test_map_for(org, ns, paths)  # type: ignore[arg-type]
+
+    async def _none(*a: Any, **k: Any) -> Any:
+        return []
+
+    async def _zero(*a: Any, **k: Any) -> tuple[int, int]:
+        return 0, 0
+
+    monkeypatch.setattr(h, "schedule_code_trace", lambda **k: None)
+    monkeypatch.setattr(h, "_dispatch_seeds", _none)
+    monkeypatch.setattr(h, "_declined_safe", _zero)
+    with patch.object(h, "CodeRepo", return_value=Repo()):
+        out = asyncio.run(h.handle_code_impact(CodeImpactInput(name="DB::A::f")))
+    assert [t["test_path"].removeprefix(q) for t in out.impacted_tests] == [
+        "04241_live_values.sql",
+        "03400_get_server_setting.sql",
+        "00534_functions_bad_arguments00.sh",
+        "00534_functions_bad_arguments01.sh",
+    ]

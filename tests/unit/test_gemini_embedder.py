@@ -43,9 +43,9 @@ def _clean(monkeypatch: pytest.MonkeyPatch):
     # A key so the constructor doesn't raise; the client is mocked anyway.
     monkeypatch.setenv("GEMINI_API_KEY", "test-key-123")
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
-    cache_mod._cache._store.clear()
+    cache_mod._cache.clear()
     yield
-    cache_mod._cache._store.clear()
+    cache_mod._cache.clear()
 
 
 def _wire(monkeypatch: pytest.MonkeyPatch, payloads: list[dict]) -> _FakeClient:
@@ -112,3 +112,63 @@ def test_missing_key_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     with pytest.raises(RuntimeError, match="GEMINI_API_KEY"):
         GeminiEmbedder()
+
+
+@pytest.mark.asyncio
+async def test_cache_misses_are_reported_as_estimated_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server.embedding._provider import count_tokens
+    from server.observability import cost_accumulator
+
+    reported: list[tuple[str, int, bool]] = []
+    # The process cache keys by org: a call for no org is never cached.
+    monkeypatch.setattr("server.embedding._cache.request_org", lambda: "acme")
+    monkeypatch.setattr("server.observability.genai.request_org", lambda: "acme")
+    monkeypatch.setattr(
+        "server.embedding.gemini.report_embed",
+        lambda model, tokens, *, estimated=False: reported.append((model, tokens, estimated)),
+    )
+    _wire(
+        monkeypatch,
+        [
+            {"embedding": {"values": [0.5]}},
+            {"embeddings": [{"values": [1.0]}, {"values": [2.0]}]},
+            {"embeddings": [{"values": [3.0]}]},
+        ],
+    )
+    emb = GeminiEmbedder(dim=1)
+    await emb.embed("hello world")
+    await emb.embed("hello world")  # a cache hit: nothing sent, nothing reported
+    await emb.embed_many(["a", "b"])
+    await emb.embed_many(["a", "b", "c"])  # two hits, one sent
+    assert reported == [
+        ("gemini-embedding-001", count_tokens("hello world"), True),
+        ("gemini-embedding-001", count_tokens("a") + count_tokens("b"), True),
+        ("gemini-embedding-001", count_tokens("c"), True),
+    ]
+    assert cost_accumulator.is_priced_for("gemini-embedding-001", embedding=True)
+
+
+@pytest.mark.asyncio
+async def test_an_answer_that_fails_to_parse_is_still_reported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server.embedding._provider import MalformedEmbedding, count_tokens
+
+    reported: list[int] = []
+    monkeypatch.setattr(
+        "server.embedding.gemini.report_embed",
+        lambda model, tokens, *, estimated=False: reported.append(tokens),
+    )
+    # The provider answered, and billed, both calls; neither answer is usable.
+    _wire(
+        monkeypatch,
+        [{"embedding": {"values": [0.5, 0.5]}}, {"embeddings": [{"values": [1.0]}]}],
+    )
+    emb = GeminiEmbedder(dim=1)
+    with pytest.raises(MalformedEmbedding):
+        await emb.embed("hello world")
+    with pytest.raises(MalformedEmbedding):
+        await emb.embed_many(["a", "b"])
+    assert reported == [count_tokens("hello world"), count_tokens("a") + count_tokens("b")]

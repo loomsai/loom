@@ -5,19 +5,27 @@ import { useStore } from "../lib/state";
 import { invalidateShared } from "../lib/sharedReads";
 import { NamespacePicker } from "./NamespacePicker";
 
-// A namespace someone just shared is badged New in the picker until it is picked there,
-// which tells the server it was seen.
+// Picking a namespace in the picker is the caller's visit: it takes the namespace up, so
+// a row badged as not in the caller's sessions loses the badge once it is picked.
 
-const row = (namespace: string, is_new: boolean): MyNamespaceEntry => ({
+const row = (namespace: string, more: Partial<MyNamespaceEntry> = {}): MyNamespaceEntry => ({
   namespace,
   role: "viewer",
   status: "active",
   visibility: "private",
   description: "",
   joined_at: null,
-  is_new,
+  is_new: false,
+  ...more,
 });
-const rows = [row("team", false), row("billing", true)];
+const rows = [
+  row("team", { in_sessions: true }),
+  row("billing", { is_new: true, in_sessions: false }),
+  // From a server that serves no `in_sessions`.
+  row("legacy", { is_new: true }),
+  // Read through a token's creator, who did not take it up.
+  row("shared", { in_sessions: false, inherited: true }),
+];
 
 vi.mock("../api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../api")>()),
@@ -33,10 +41,10 @@ const whoami: WhoAmI = {
   subject: "v@x",
   org: "dev",
   roles: ["VIEWER"],
-  namespaces: ["team", "billing"],
+  namespaces: ["team", "billing", "legacy", "shared"],
 };
 
-describe("NamespacePicker's New badge", () => {
+describe("NamespacePicker: picking a namespace takes it up", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     invalidateShared();
@@ -59,22 +67,57 @@ describe("NamespacePicker's New badge", () => {
       expect(el).not.toBeNull();
       return el as HTMLElement;
     });
+  const stored = (name: string) => useStore.getState().myNamespaces?.find((r) => r.namespace === name);
 
-  it("badges a new namespace, and picking it marks it seen and clears is_new", async () => {
+  it("badges a namespace not in your sessions, and picking it marks it seen and says it is", async () => {
     open();
     const billing = await rowButton("billing");
-    expect(within(billing).getByText("New")).toBeInTheDocument();
+    expect(within(billing).getByText("Not in your sessions")).toBeInTheDocument();
     fireEvent.click(billing);
     await waitFor(() => expect(markNamespaceSeen).toHaveBeenCalledWith("dev", "billing"));
-    expect(useStore.getState().myNamespaces?.find((r) => r.namespace === "billing")?.is_new).toBe(false);
+    expect([stored("billing")?.is_new, stored("billing")?.in_sessions]).toEqual([false, true]);
   });
 
-  it("marks nothing when the namespace picked is not new", async () => {
+  it("marks nothing when the namespace picked is in your sessions", async () => {
     useStore.setState({ identity: { org: "dev", namespace: "billing", agent: "loom-ui" } });
     render(<NamespacePicker />);
     fireEvent.click(screen.getByRole("button", { name: /billing/ }));
     fireEvent.click(await rowButton("team"));
     await waitFor(() => expect(useStore.getState().identity?.namespace).toBe("team"));
     expect(markNamespaceSeen).not.toHaveBeenCalled();
+  });
+
+  it("marks a new namespace seen and states nothing where the server serves no such field", async () => {
+    open();
+    fireEvent.click(await rowButton("legacy"));
+    await waitFor(() => expect(markNamespaceSeen).toHaveBeenCalledWith("dev", "legacy"));
+    expect(stored("legacy")?.is_new).toBe(false);
+    expect(stored("legacy")?.in_sessions).toBeUndefined();
+  });
+
+  it("says the namespace is not in your sessions again when the visit was not recorded", async () => {
+    vi.mocked(markNamespaceSeen).mockRejectedValueOnce(new Error("503"));
+    open();
+    fireEvent.click(await rowButton("billing"));
+    await waitFor(() => expect(markNamespaceSeen).toHaveBeenCalledWith("dev", "billing"));
+    await waitFor(() => expect([stored("billing")?.is_new, stored("billing")?.in_sessions]).toEqual([true, false]));
+    expect(useStore.getState().identity?.namespace).toBe("billing");
+  });
+
+  it("states nothing again after a failed mark where the server serves no such field", async () => {
+    vi.mocked(markNamespaceSeen).mockRejectedValueOnce(new Error("503"));
+    open();
+    fireEvent.click(await rowButton("legacy"));
+    await waitFor(() => expect(markNamespaceSeen).toHaveBeenCalledWith("dev", "legacy"));
+    await waitFor(() => expect(stored("legacy")?.is_new).toBe(true));
+    expect(stored("legacy")?.in_sessions).toBeUndefined();
+  });
+
+  it("marks nothing for a namespace a token inherits: its creator takes it up", async () => {
+    open();
+    fireEvent.click(await rowButton("shared"));
+    await waitFor(() => expect(useStore.getState().identity?.namespace).toBe("shared"));
+    expect(markNamespaceSeen).not.toHaveBeenCalled();
+    expect(stored("shared")?.in_sessions).toBe(false);
   });
 });

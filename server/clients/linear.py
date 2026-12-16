@@ -1,5 +1,5 @@
 """Minimal client for a project tracker's documents, read over its GraphQL API with
-an API key.
+an API key. The tracker feed's issue and comment listings send through `graphql` too.
 
 The key goes in the `Authorization` header as it is (the tracker's API keys take
 no `Bearer` prefix). The host is a constant here, and every id travels as a
@@ -30,16 +30,17 @@ import httpx
 
 from server.clients._checked_access import CheckedAccess, Credential
 from server.clients._http import get_client
-from server.clients._vendor import read_capped
+from server.core.capped_body import read_capped
 from server.settings import settings
 
 _GRAPHQL_URL = "https://api.linear.app/graphql"
-# Nodes per page (documents, or projects by short id): the API's own default page size.
+# Nodes per page (documents, projects by short id, or the feed's issues and comments): the
+# API's own default page size.
 PAGE_SIZE = 50  # not a setting: the API's page size, the same on every deployment
 # Seconds between listing pages, so a long list stays under the API's hourly
 # request limit per key.
 PAGE_PACE_S = 0.5  # not a setting: the API's limit, the same on every deployment
-_sleep = asyncio.sleep  # the pause between pages; a test replaces it here alone
+pause = asyncio.sleep  # the pause between pages; a test replaces it here alone
 # A bound on one listing page's answer (50 nodes of ids, titles, stamps and links).
 _PAGE_MAX_BYTES = 4 * 1024 * 1024  # not a setting: far above any real page
 # The tracker's ids are UUIDs.
@@ -70,6 +71,15 @@ query ProjectsBySlug($slugs: [String!]!, $first: Int!) {
 _DOCUMENT = """
 query Document($id: String!) {
   document(id: $id) { id content updatedAt url }
+}
+"""
+
+_SEARCH_DOCUMENTS = """
+query SearchDocuments($term: String!, $first: Int!, $projects: [ID!]!) {
+  searchDocuments(term: $term, first: $first, includeArchived: false,
+                  includeComments: false, filter: {project: {id: {in: $projects}}}) {
+    nodes { id title url trashed archivedAt project { id } }
+  }
 }
 """
 
@@ -197,11 +207,19 @@ def _raise_for(status: int, body: Any, what: str) -> None:
         raise LinearError(what, "graphql_error", status=status)
 
 
-async def _query(
-    api_key: Credential, query: str, variables: dict[str, Any], what: str, *, max_bytes: int
+async def graphql(
+    api_key: Credential,
+    query: str,
+    variables: dict[str, Any],
+    what: str,
+    *,
+    max_bytes: int,
+    strict: bool = False,
 ) -> dict[str, Any]:
-    """The `data` of one GraphQL request, its answer read up to `max_bytes`."""
+    """The `data` of one GraphQL request, its answer read up to `max_bytes`. `strict`
+    refuses redirects and any non-2xx answer, as a checked credential does."""
     checked = api_key if isinstance(api_key, CheckedAccess) else None
+    strict = strict or checked is not None
     if isinstance(api_key, str):
         api_key = api_key.strip()  # a pasted key often ends in a newline
     if not valid_key(api_key):
@@ -218,7 +236,7 @@ async def _query(
                 _GRAPHQL_URL,
                 headers={"Authorization": authorization, "Content-Type": "application/json"},
                 json={"query": query, "variables": variables},
-                follow_redirects=False if checked is not None else httpx.USE_CLIENT_DEFAULT,
+                follow_redirects=False if strict else httpx.USE_CLIENT_DEFAULT,
             ) as resp:
                 raw = await read_capped(resp, max_bytes)
             if checked is not None:
@@ -232,7 +250,7 @@ async def _query(
     except ValueError:
         body = None
     _raise_for(resp.status_code, body, what)
-    if checked is not None and not resp.is_success:
+    if strict and not resp.is_success:
         raise LinearError(what, f"http_{resp.status_code}", status=resp.status_code)
     data = body.get("data") if isinstance(body, dict) else None
     if not isinstance(data, dict):
@@ -250,7 +268,7 @@ async def documents_page(
     variables: dict[str, Any] = {"id": project_id, "first": PAGE_SIZE}
     if after:
         variables["after"] = after
-    data = await _query(api_key, _PROJECT_DOCUMENTS, variables, what, max_bytes=_PAGE_MAX_BYTES)
+    data = await graphql(api_key, _PROJECT_DOCUMENTS, variables, what, max_bytes=_PAGE_MAX_BYTES)
     project = data.get("project")
     if not isinstance(project, dict):
         # Not the tracker's not-found error: no evidence the project is gone.
@@ -286,7 +304,7 @@ async def _acl_nodes(
     seen: set[str] = set()
     found: list[dict[str, Any]] = []
     while True:
-        data = await _query(
+        data = await graphql(
             api_key,
             query,
             {"id": ident, "first": PAGE_SIZE, "after": cursor or None},
@@ -316,7 +334,7 @@ async def _acl_nodes(
             raise LinearError("permissions", "invalid_cursor")
         seen.add(next_cursor)
         cursor = next_cursor
-        await _sleep(PAGE_PACE_S)
+        await pause(PAGE_PACE_S)
 
 
 async def project_member_emails(api_key: Credential, project_id: str) -> tuple[str, ...]:
@@ -339,7 +357,7 @@ async def project_member_emails(api_key: Credential, project_id: str) -> tuple[s
 
 async def organization_id(api_key: Credential) -> str:
     """The credential's organization, for binding incoming notifications."""
-    data = await _query(
+    data = await graphql(
         api_key, "query { organization { id } }", {}, "push identity", max_bytes=4096
     )
     org = data.get("organization")
@@ -359,7 +377,7 @@ async def project_documents(api_key: Credential, project_id: str) -> list[dict[s
         found.extend(nodes)
         if not cursor:
             return found
-        await _sleep(PAGE_PACE_S)
+        await pause(PAGE_PACE_S)
 
 
 async def project_ids(api_key: Credential, slug_ids: list[str]) -> dict[str, str]:
@@ -368,7 +386,7 @@ async def project_ids(api_key: Credential, slug_ids: list[str]) -> dict[str, str
     left out. One page answers them: the ops bound a call well under it."""
     if len(slug_ids) > PAGE_SIZE:
         raise ValueError(f"at most {PAGE_SIZE} short ids in one lookup")
-    data = await _query(
+    data = await graphql(
         api_key,
         _PROJECTS_BY_SLUG,
         {"slugs": slug_ids, "first": PAGE_SIZE},
@@ -400,7 +418,7 @@ async def document(api_key: Credential, document_id: str, *, max_bytes: int) -> 
     """One document's Markdown `content`, `updatedAt` and `url`, its answer read up to
     `max_bytes`; NotFound when the tracker says the key cannot see it."""
     what = f"document {document_id}"
-    data = await _query(
+    data = await graphql(
         api_key, _DOCUMENT, {"id": _checked(document_id)}, what, max_bytes=max_bytes
     )
     doc = data.get("document")
@@ -410,22 +428,42 @@ async def document(api_key: Credential, document_id: str, *, max_bytes: int) -> 
     return doc
 
 
-async def document_state(api_key: Credential, document_id: str) -> dict[str, Any]:
+async def document_state(
+    api_key: Credential, document_id: str, *, max_bytes: int = _PAGE_MAX_BYTES
+) -> dict[str, Any]:
     """A document's `trashed`, `archivedAt` and `project`; NotFound when the key
     cannot see it."""
     what = f"document {document_id}"
-    data = await _query(
+    data = await graphql(
         api_key,
         _DOCUMENT_STATE,
         {"id": _checked(document_id)},
         what,
-        max_bytes=_PAGE_MAX_BYTES,
+        max_bytes=max_bytes,
     )
     doc = data.get("document")
     if not isinstance(doc, dict):
         # Not the tracker's not-found error: no evidence the document is gone.
         raise LinearError(what, "no_document")
     return doc
+
+
+async def search_documents(
+    api_key: Credential, term: str, project_ids: list[str], *, first: int, max_bytes: int
+) -> list[Any]:
+    """Up to `first` documents in the given projects that match `term`, as raw nodes."""
+    data = await graphql(
+        api_key,
+        _SEARCH_DOCUMENTS,
+        {"term": term, "first": first, "projects": project_ids},
+        "document search",
+        max_bytes=max_bytes,
+    )
+    page = data.get("searchDocuments")
+    nodes = page.get("nodes") if isinstance(page, dict) else None
+    if not isinstance(nodes, list):
+        raise LinearError("document search", "malformed_page")
+    return nodes
 
 
 __all__ = [
@@ -439,8 +477,11 @@ __all__ = [
     "document",
     "document_state",
     "documents_page",
+    "graphql",
+    "pause",
     "project_documents",
     "project_ids",
+    "search_documents",
     "valid_id",
     "valid_key",
 ]

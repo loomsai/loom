@@ -32,6 +32,8 @@ def _config_from_settings() -> DistillConfig:
         min_confidence=float(settings.reflection_distill_min_confidence),
         min_pair_similarity=float(settings.reflection_distill_min_pair_similarity),
         model=str(settings.reflection_distill_model),
+        active_run_wait_hours=int(settings.reflection_distill_active_run_wait_hours),
+        max_pages_per_pass=int(settings.reflection_distill_max_pages_per_pass),
     )
 
 
@@ -42,6 +44,7 @@ async def run_pass(cfg: DistillConfig | None = None) -> DistillResult:
         rec.outcome = {
             "sessions_scanned": result.sessions_scanned,
             "labelled": result.labelled,
+            "deferred": result.deferred,
             "by_outcome": dict(result.by_outcome),
             "contrast_candidates": result.contrast_candidates,
             "reflections_written": result.reflections_written,
@@ -49,10 +52,11 @@ async def run_pass(cfg: DistillConfig | None = None) -> DistillResult:
             "failures": len(result.failures),
         }
     log.info(
-        "reflection distill pass: scanned=%d labelled=%d %s candidates=%d written=%d "
-        "unpaired=%d failures=%d",
+        "reflection distill pass: scanned=%d labelled=%d deferred=%d %s candidates=%d "
+        "written=%d unpaired=%d failures=%d",
         result.sessions_scanned,
         result.labelled,
+        result.deferred,
         result.by_outcome,
         result.contrast_candidates,
         result.reflections_written,

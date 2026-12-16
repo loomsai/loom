@@ -1,0 +1,104 @@
+# promtool tests for rules/meter.rules.yaml, run by `make check-alerts` against the
+# rendered rules (scripts/gates/alerts_promtool.py): one firing and one quiet case each.
+rule_files:
+  - alerts.rules.yaml
+
+evaluation_interval: 1m
+
+tests:
+  # LoomMeterUnlanded: one instance holds 900 s for 5 m; another holds 300 s.
+  - interval: 1m
+    input_series:
+      - series: 'loom_meter_unlanded_s{job="loom/loom.loom",instance="web-1"}'
+        values: "900x10"
+      - series: 'loom_meter_unlanded_s{job="loom/loom.loom",instance="web-2"}'
+        values: "300x10"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: LoomMeterUnlanded
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: LoomMeterUnlanded
+        exp_alerts:
+          - exp_labels:
+              severity: high
+              job: loom/loom.loom
+              instance: web-1
+            exp_annotations:
+              summary: "web-1: usage-meter totals have not landed for 900 s"
+              description: "The process's meter flushes to loom.usage_meter keep failing, so billing reads its totals late; it keeps them in memory, and loses them if it stops before a flush lands."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loommeterunlanded
+
+  # LoomMeterLost: one lost increment fires; a flat counter does not.
+  - interval: 1m
+    input_series:
+      - series: 'loom_meter_lost_total{job="loom/loom.loom",instance="web-1",reason="final_flush"}'
+        values: "0 0 0 1 1 1 1 1"
+      - series: 'loom_meter_lost_total{job="loom/loom.loom",instance="web-2",reason="final_flush"}'
+        values: "0x7"
+      - series: 'loom_meter_lost_total{job="loom/loom.loom",instance="web-2",reason="dropped_day"}'
+        values: "0x7"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: LoomMeterLost
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: LoomMeterLost
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: loom/loom.loom
+              instance: web-1
+              reason: final_flush
+            exp_annotations:
+              summary: "web-1: usage-meter increments lost (final_flush)"
+              description: "Metered requests or model spend never reached loom.usage_meter, so an invoice built from it is short."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loommeterlost
+
+  # LoomMeterNoOrgSpend: no_org spend fires; the deployment's own (system) does not.
+  - interval: 1m
+    input_series:
+      - series: 'loom_meter_unattributed_cost_nano_usd_total{job="loom/loom.loom",instance="web-1",reason="no_org"}'
+        values: "0 0 5000 5000 5000"
+      - series: 'loom_meter_unattributed_cost_nano_usd_total{job="loom/loom.loom",instance="web-2",reason="system"}'
+        values: "0 1000 2000 3000 4000"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: LoomMeterNoOrgSpend
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: LoomMeterNoOrgSpend
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              instance: web-1
+            exp_annotations:
+              summary: "web-1: model spend made for no org"
+              description: "A model call named no org and was not the deployment's own, so its spend is billed to nobody."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loommeternoorgspend
+
+  # LoomMeterUnadmittedRequests: no_admission fires; other_org and answer_token do not.
+  - interval: 1m
+    input_series:
+      - series: 'loom_meter_unmetered_requests_total{job="loom/loom.loom",instance="web-1",reason="no_admission"}'
+        values: "0 0 1 1 1"
+      - series: 'loom_meter_unmetered_requests_total{job="loom/loom.loom",instance="web-2",reason="other_org"}'
+        values: "0 5 10 15 20"
+      - series: 'loom_meter_unmetered_requests_total{job="loom/loom.loom",instance="web-2",reason="answer_token"}'
+        values: "0 5 10 15 20"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: LoomMeterUnadmittedRequests
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: LoomMeterUnadmittedRequests
+        exp_alerts:
+          - exp_labels:
+              severity: high
+              job: loom/loom.loom
+              instance: web-1
+            exp_annotations:
+              summary: "web-1: requests answered ok without an admission"
+              description: "A route wrote ok request rows without going through the op gate's admission, so the usage meter bills none of them."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loommeterunadmittedrequests

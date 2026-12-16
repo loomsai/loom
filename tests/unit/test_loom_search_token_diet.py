@@ -4,6 +4,7 @@ rule rides once per MCP session, and below-threshold padding is not served."""
 from __future__ import annotations
 
 import inspect
+import time
 
 import pytest
 
@@ -18,25 +19,27 @@ def _clean():
     mcp_tools._INSTRUCTED.clear()
 
 
-def test_the_rule_is_due_once_per_session_and_always_without_a_session() -> None:
-    assert mcp_tools._instructions_due("s1", now=100.0) is True
-    assert mcp_tools._instructions_due("s1", now=101.0) is False
-    assert mcp_tools._instructions_due("s2", now=101.0) is True
-    assert (
-        mcp_tools._instructions_due("", now=102.0) is True
-        and mcp_tools._instructions_due("", now=103.0) is True
-    )
-    assert mcp_tools._instructions_due("s1", now=100.0 + mcp_tools._INSTRUCTED_TTL_S + 1) is True, (
-        "expired: due again"
-    )
+def test_the_rule_is_due_once_per_session_and_always_without_a_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    assert mcp_tools._instructions_due("s1") is True
+    now[0] = 101.0
+    assert mcp_tools._instructions_due("s1") is False
+    assert mcp_tools._instructions_due("s2") is True
+    assert mcp_tools._instructions_due("") is True and mcp_tools._instructions_due("") is True
+    now[0] = 100.0 + mcp_tools._INSTRUCTED.ttl_s
+    assert mcp_tools._instructions_due("s1") is True, "expired: due again"
 
 
-def test_the_cap_evicts_the_oldest_tenth(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(mcp_tools, "_INSTRUCTED_CAP", 20)
-    for i in range(20):
-        mcp_tools._instructions_due(f"s{i}", now=float(i))
-    assert mcp_tools._instructions_due("new", now=50.0) is True
-    assert len(mcp_tools._INSTRUCTED) <= 20 and "s0" not in mcp_tools._INSTRUCTED
+def test_the_cap_drops_the_least_recently_read_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(mcp_tools._INSTRUCTED, "_maxsize", 3)
+    for sid in ("s0", "s1", "s2"):
+        mcp_tools._instructions_due(sid)
+    assert mcp_tools._instructions_due("s0") is False  # read again, so s1 is the one to go
+    assert mcp_tools._instructions_due("new") is True
+    assert len(mcp_tools._INSTRUCTED) == 3 and "s1" not in mcp_tools._INSTRUCTED
 
 
 def test_second_response_carries_the_pointer_not_the_rule() -> None:

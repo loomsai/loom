@@ -95,3 +95,12 @@ def test_brief_evidence_falls_back_to_top_results_when_nothing_cited(monkeypatch
     # no cited keys → surface the retrieved rows so the agent still sees anchors
     assert {e.memory_key for e in res.evidence} == {"m1", "m2"}
     assert any(e.source_class == "external" for e in res.evidence)
+
+
+def test_evidence_carries_stage(monkeypatch) -> None:
+    hit = _hit("m1", "extracted", excerpt="Pin exact versions — floated by the assistant")
+    hit.said_by, hit.stage = "assistant", "decided"
+    out = MemoryAskOutput(answer="a", abstain=False, memory_keys=["m1"], results=[hit])
+    res, _ = _brief(monkeypatch, out)
+    ev = res.evidence[0]
+    assert (ev.said_by, ev.stage, ev.excerpt) == ("assistant", "decided", "Pin exact versions")

@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from server.knowledge.domain.live_chunks import LIVE_CHUNK_SQL
+from server.knowledge.domain.live_chunks import live_chunk_sql
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "sdk" / "python"))
@@ -61,7 +61,7 @@ async def test_upsert_supersedes_prior_chunks(agent, ch_client) -> None:
     rows = ch_client.query(
         """
         SELECT content, NOT ("""
-        + LIVE_CHUNK_SQL
+        + live_chunk_sql(namespace="ns")
         + """) AS superseded
         FROM loom.chunks
         WHERE org = {org:String} AND namespace = {ns:String}

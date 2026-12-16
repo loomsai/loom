@@ -13,16 +13,25 @@ is up).
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
 import httpx
 import pytest
 
+from tests.integration._authority_reports import (
+    REPORTS,
+    answered,
+    differing,
+    sets_ledgered,
+    timeless,
+)
 from tests.integration._eventually import eventually
-from tests.integration._resources import unique_org
+from tests.integration._resources import unique_org, worker_history_orgs
 
 pytestmark = pytest.mark.asyncio
 
@@ -43,6 +52,7 @@ _PG_TABLES = (
     "knowledge_deliveries",
     "erased_documents",
     "erasure_ledger",
+    "memory_refusals",
 )
 _SECRET = "the vault code is 4417"
 
@@ -76,10 +86,13 @@ class _Org:
             + mint(org=self.org, namespaces=["*"], roles=["writer", "admin", "org_admin"])
         }
 
-    async def call(self, op: str, body: dict[str, Any]) -> dict[str, Any]:
+    async def post(self, op: str, body: dict[str, Any]) -> httpx.Response:
         # An erasure's mutations run as long as ClickHouse takes.
         async with httpx.AsyncClient(base_url=self.url, timeout=600) as c:
-            r = await c.post(f"/v1/{op}", json={"org": self.org, **body}, headers=self.headers)
+            return await c.post(f"/v1/{op}", json={"org": self.org, **body}, headers=self.headers)
+
+    async def call(self, op: str, body: dict[str, Any]) -> dict[str, Any]:
+        r = await self.post(op, body)
         assert r.status_code == 200, (op, r.text)
         return r.json()
 
@@ -146,6 +159,46 @@ async def _writes_after_the_backup(o: _Org) -> None:
     )
 
 
+async def _copy_authority_rows(org: str) -> str:
+    """The backup of a Postgres drill: a copy of the org's rows of every authority
+    table. Returns the tag `_put_back` finds the copy by."""
+    from server.core import pg
+
+    tag = uuid.uuid4().hex[:8]
+    async with pg.dedicated() as conn:
+        for t in _PG_TABLES:
+            await conn.execute(
+                f"CREATE TABLE public.drill_{tag}_{t} AS SELECT * FROM loom.{t} WHERE org = $1",
+                org,
+            )
+    return tag
+
+
+async def _put_back(org: str, tag: str) -> None:
+    """The point-in-time restore of a Postgres drill: the org's rows of every authority
+    table as the copy `tag` holds them, in one transaction; the copy is then dropped."""
+    from server.core import pg
+
+    async with pg.dedicated() as conn, conn.transaction():
+        for t in reversed(_PG_TABLES):
+            await conn.execute(f"DELETE FROM loom.{t} WHERE org = $1", org)
+        for t in _PG_TABLES:
+            cols = ", ".join(
+                r["column_name"]
+                for r in await conn.fetch(
+                    "SELECT column_name FROM information_schema.columns WHERE table_schema = "
+                    "'loom' AND table_name = $1 AND is_generated = 'NEVER' ORDER BY ordinal_position",
+                    t,
+                )
+            )
+            await conn.execute(
+                f"INSERT INTO loom.{t} ({cols}) SELECT {cols} FROM public.drill_{tag}_{t}"
+            )
+    async with pg.dedicated() as conn:
+        for t in _PG_TABLES:
+            await conn.execute(f"DROP TABLE public.drill_{tag}_{t}")
+
+
 async def test_a_clickhouse_restore_is_reconciled(
     control_plane_url: str, mint_test_token: Any, stores: Any, ch_client: Any
 ) -> None:
@@ -179,8 +232,13 @@ async def test_a_clickhouse_restore_is_reconciled(
             ch_client.insert(f"loom.{t}", rows.result_rows, column_names=rows.column_names)
     assert _ch_text(ch_client, o.org, _SECRET) > 0  # the erased memory came back
 
-    rc = await cli_restore.reconcile("clickhouse", point, apply=True, live=True, ch=stores)
-    assert rc == 0
+    rc = await cli_restore.reconcile(
+        "clickhouse", point, apply=True, live=True, ch=stores, steps=[]
+    )
+    # After a ClickHouse restore `loom reconcile` refuses a worker row that names no
+    # owner or no worker account, and removes a registration whose account Postgres
+    # does not hold: the orgs name the test that left a worker row.
+    assert rc == 0, f"orgs that hold source worker rows: {worker_history_orgs(ch_client)}"
     assert _ch_text(ch_client, o.org, _SECRET) == 0
     # The replayed erasure reads completed in the restored ledger: nothing for the
     # recovery worker to resume.
@@ -204,7 +262,7 @@ async def test_a_clickhouse_restore_is_reconciled(
 
 
 async def test_a_postgres_restore_is_reconciled(
-    control_plane_url: str, mint_test_token: Any, stores: Any, ch_client: Any
+    control_plane_url: str, mint_test_token: Any, stores: Any
 ) -> None:
     from server.cli import restore as cli_restore
     from server.core import pg
@@ -213,13 +271,7 @@ async def test_a_postgres_restore_is_reconciled(
     await o.set("u1", "k1", f"alpha: {_SECRET}")
     leaked = await o.set("u2", "k2", f"beta note: {_SECRET}")
     await _settled(o.org)
-    tag = uuid.uuid4().hex[:8]
-    async with pg.dedicated() as conn:
-        for t in _PG_TABLES:  # the backup: a copy of the org's rows of each table
-            await conn.execute(
-                f"CREATE TABLE public.drill_{tag}_{t} AS SELECT * FROM loom.{t} WHERE org = $1",
-                o.org,
-            )
+    tag = await _copy_authority_rows(o.org)
     point = datetime.now(UTC)
     await asyncio.sleep(1)
     # After the point: k2 rewritten and its leaked version redacted, u1 erased. The
@@ -233,37 +285,21 @@ async def test_a_postgres_restore_is_reconciled(
         "erasure.request",
         {"scope_type": "user_id", "scope_value": "u1", "purge": True, "requester": "drill"},
     )
+    later = "the delta observatory opens at nine"
+    await o.set("u1", "k4", later)  # after the erasure, so the restore loses its head
     await _settled(o.org)
     # Each Postgres step is recorded in the ledger row in the transaction it committed
     # in, which the restore below undoes with the rest.
     marked = await pg.fetchval("SELECT pg_steps FROM loom.erasure_ledger WHERE org = $1", o.org)
     assert {"pg_memory.delete", "pg_knowledge.delete"} <= set(marked)
 
-    # The point-in-time restore: the org's rows as they were at the point.
-    async with pg.dedicated() as conn, conn.transaction():
-        for t in reversed(_PG_TABLES):
-            await conn.execute(f"DELETE FROM loom.{t} WHERE org = $1", o.org)
-        for t in _PG_TABLES:
-            cols = ", ".join(
-                r["column_name"]
-                for r in await conn.fetch(
-                    "SELECT column_name FROM information_schema.columns WHERE table_schema = "
-                    "'loom' AND table_name = $1 AND is_generated = 'NEVER' ORDER BY ordinal_position",
-                    t,
-                )
-            )
-            await conn.execute(
-                f"INSERT INTO loom.{t} ({cols}) SELECT {cols} FROM public.drill_{tag}_{t}"
-            )
-    async with pg.dedicated() as conn:
-        for t in _PG_TABLES:
-            await conn.execute(f"DROP TABLE public.drill_{tag}_{t}")
+    await _put_back(o.org, tag)
     heads = await pg.fetchval(
         "SELECT count(*) FROM loom.memory_current WHERE org = $1 AND user_id = 'u1'", o.org
     )
     assert heads == 1  # the erased memory is a live head again
 
-    rc = await cli_restore.reconcile("postgres", point, apply=True, live=True, ch=stores)
+    rc = await cli_restore.reconcile("postgres", point, apply=True, live=True, ch=stores, steps=[])
     assert rc == 0
     assert not await pg.fetchval(
         "SELECT count(*) FROM loom.memory_current WHERE org = $1 AND user_id = 'u1'", o.org
@@ -277,6 +313,391 @@ async def test_a_postgres_restore_is_reconciled(
         {"namespace": o.ns, "agent": "a", "user_id": "u2", "memory_key": "k2"},
     )
     assert _SECRET not in str(got)
+    # The replay refused nothing the erased user wrote after the erasure: ClickHouse,
+    # which was not restored, still holds it, and it can be written again.
+    assert (await o.set("u1", "k4", later))["memory_id"]
+
+
+def _twin_rows(ch_sync: Any, org: str) -> set[tuple[Any, ...]]:
+    """The org's refusal rows in ClickHouse's twin, each by its Postgres key."""
+    rows = ch_sync.query(
+        "SELECT scope_kind, scope_value, user_id, kind, units, toString(digest) "
+        "FROM loom.memory_refusals WHERE org = {o:String}",
+        settings=_SEQUENTIAL,
+        parameters={"o": org},
+    ).result_rows
+    return {tuple(r) for r in rows}
+
+
+async def _pg_refusals(org: str) -> set[tuple[Any, ...]]:
+    from server.core import pg
+
+    rows = await pg.fetch(
+        "SELECT scope_kind, scope_value, user_id, kind, units, digest "
+        "FROM loom.memory_refusals WHERE org = $1 AND kind <> 'unmarked'",
+        org,
+    )
+    return {tuple(r.values()) for r in rows}
+
+
+@pytest.mark.parametrize("delivered", [True, False])
+async def test_a_postgres_restore_takes_an_erasures_refusals_back_from_the_twin(
+    control_plane_url: str, mint_test_token: Any, stores: Any, ch_client: Any, delivered: bool
+) -> None:
+    """After a user erasure ClickHouse's `loom.memory_refusals` holds the refusal rows its
+    captures recorded in Postgres. A Postgres restore to a point before the erasure loses
+    them with the memory written after the point, and no step run again can record them:
+    the erasure removed their sources. The reconcile copies them back before it runs the
+    erasure again, so the erased value written again is refused. A memory whose delivery
+    was not sent when the erasure ran is in no ClickHouse table, so only
+    `pg_memory.delete` records its refusals, and its page writes them to the twin."""
+    from server.cli import restore as cli_restore
+
+    o = _Org(control_plane_url, mint_test_token)
+    await o.set("u2", "k0", "the harbour office opens at nine")
+    await _settled(o.org)
+    tag = await _copy_authority_rows(o.org)
+    point = datetime.now(UTC)
+    await asyncio.sleep(1)
+    erased = f"alpha: {_SECRET}"
+    await o.set("u1", "k1", erased)  # after the point: the restore loses it
+    await _settled(o.org)
+    if not delivered:
+        for table in _CH_TABLES[:3]:
+            ch_client.command(
+                f"ALTER TABLE loom.{table} DELETE WHERE org = {{o:String}} AND user_id = 'u1'",
+                parameters={"o": o.org},
+                settings={"mutations_sync": 2},
+            )
+        assert _ch_text(ch_client, o.org, _SECRET) == 0
+    done = await o.call(
+        "erasure.request",
+        {"scope_type": "user_id", "scope_value": "u1", "purge": True, "requester": "drill"},
+    )
+    assert done["status"] == "completed", done
+    twin = _twin_rows(ch_client, o.org)
+    assert ("user_id", "u1") in {(kind, value) for kind, value, *_ in twin}
+    assert twin <= await _pg_refusals(o.org)
+
+    await _put_back(o.org, tag)
+    assert not await _pg_refusals(o.org)
+
+    rc = await cli_restore.reconcile("postgres", point, apply=True, live=True, ch=stores, steps=[])
+    assert rc == 0
+    assert twin <= await _pg_refusals(o.org)
+    again = await o.post(
+        "memory.set",
+        {
+            "namespace": o.ns,
+            "agent": "a",
+            "user_id": "u1",
+            "memory_key": "k1",
+            "memory_type": "semantic",
+            "value": erased,
+        },
+    )
+    assert again.status_code == 422, again.text
+    assert again.json()["detail"]["reason"] == "forgotten"
+
+
+@dataclass(frozen=True)
+class _Loss:
+    """A drill org whose authority is about to lose two revisions ClickHouse holds: a
+    rewrite of `kept` (at version `lost`, over `first`) and the proposal `gone` (at
+    version `born`), each with `nonce` in its value."""
+
+    o: _Org
+    tag: str
+    point: datetime
+    nonce: str
+    kept: str
+    gone: str
+    first: int
+    lost: int
+    born: int
+
+    def named_in(self, answer: Any, at: str = "") -> list[str]:
+        """Where `answer` names a lost revision: the path of each field that holds the
+        nonce, the lost key or a lost version number, as a name or as a value."""
+        marks = (self.nonce, self.gone, str(self.lost), str(self.born))
+        if isinstance(answer, dict):
+            found = [f"{at}.{k}" for k in answer if any(m in str(k) for m in marks)]
+            return found + [p for k, v in answer.items() for p in self.named_in(v, f"{at}.{k}")]
+        if isinstance(answer, list):
+            return [p for i, v in enumerate(answer) for p in self.named_in(v, f"{at}[{i}]")]
+        return [at] if any(m in str(answer) for m in marks) else []
+
+    async def lose(self) -> None:
+        """The failover that lost the commits after the copy: the org's authority rows
+        as the copy held them. ClickHouse keeps both lost revisions."""
+        from server.core import pg
+
+        await _put_back(self.o.org, self.tag)
+        heads = await pg.fetch(
+            "SELECT memory_key, version FROM loom.memory_current WHERE org = $1", self.o.org
+        )
+        assert [(h["memory_key"], int(h["version"])) for h in heads] == [(self.kept, self.first)]
+
+
+async def _revisions_to_lose(url: str, mint: Any, ch_sync: Any) -> _Loss:
+    """Write `kept`, copy the org's authority rows, then write what the put-back loses:
+    `kept` again as a JSON object (the audit's double-encoded finding cites it) and the
+    proposal `gone`. Returns once ClickHouse holds both and the event ledger holds the
+    three writes, so no later report counts one it had not counted before."""
+    o = _Org(url, mint)
+    nonce = f"nonce{uuid.uuid4().hex[:12]}"
+    kept, gone = f"drill/kept-{uuid.uuid4().hex[:8]}", f"drill/gone-{uuid.uuid4().hex[:8]}"
+    first = await o.set("-", kept, "the harbour office opens at nine")
+    await _settled(o.org)
+    tag = await _copy_authority_rows(o.org)
+    point = datetime.now(UTC)
+    await asyncio.sleep(1)  # the point is before everything below, at a second's grain
+    blob = json.dumps({"office": "harbour", "opens": f"at ten {nonce}"})
+    lost = await o.set("-", kept, blob)
+    born = await o.call(
+        "memory.set",
+        {
+            "namespace": o.ns,
+            "agent": "a",
+            "memory_key": gone,
+            "memory_type": "semantic",
+            "value": f"the harbour office closes at four {nonce}",
+            "proposed": True,
+        },
+    )
+    await _settled(o.org)
+    await sets_ledgered(ch_sync, o.org, 3)
+    return _Loss(
+        o=o,
+        tag=tag,
+        point=point,
+        nonce=nonce,
+        kept=kept,
+        gone=gone,
+        first=int(first["version"]),
+        lost=int(lost["version"]),
+        born=int(born["version"]),
+    )
+
+
+async def _reports(loss: _Loss) -> dict[str, dict[str, Any]]:
+    """Each report's answer without its clock fields, none naming a lost revision, in a
+    sample of the audit or anywhere else."""
+    out = {op: await answered(loss.o.post, op, loss.o.ns) for op in REPORTS}
+    named = {op: loss.named_in(answer) for op, answer in out.items()}
+    assert not any(named.values()), {op: paths for op, paths in named.items() if paths}
+    out = {op: timeless(op, answer) for op, answer in out.items()}
+    finding = _double_encoded(out["namespace.audit"])
+    assert finding["evidence"] == [], finding["evidence"]
+    # The version history is ClickHouse's, so the count keeps the three versions it
+    # holds; the sample of the key the authority no longer holds is left out, and the
+    # finding says its samples do not list every match.
+    churn = _finding(out["namespace.audit"], "version_churn")
+    assert churn["count"] == 3, churn
+    assert [s["memory_key"] for s in churn["samples"]] == [loss.kept], churn["samples"]
+    assert churn["samples_complete"] is False, churn
+    return out
+
+
+def _finding(audit: dict[str, Any], code: str) -> dict[str, Any]:
+    return next(f for f in audit["findings"] if f["code"] == code)
+
+
+def _double_encoded(audit: dict[str, Any]) -> dict[str, Any]:
+    return _finding(audit, "double_encoded_values")
+
+
+async def test_no_report_names_a_revision_the_authority_lost_before_or_after_the_reconcile(
+    control_plane_url: str, mint_test_token: Any, stores: Any, ch_client: Any
+) -> None:
+    """After a failover lost commits ClickHouse holds, no report holds their text or
+    their version numbers in any field, lists the proposal, cites the rewrite or names
+    the lost key, before the reconcile or after it, and the reconcile changes no
+    report."""
+    from server.cli import restore as cli_restore
+
+    loss = await _revisions_to_lose(control_plane_url, mint_test_token, ch_client)
+    o = loss.o
+    # The control, while the authority holds both: the audit cites the rewrite and
+    # samples both keys' version history, and the worklist lists the proposal. Without
+    # it an empty answer below would prove nothing.
+    audit = await answered(o.post, "namespace.audit", o.ns)
+    assert [e["version"] for e in _double_encoded(audit)["evidence"]] == [loss.lost]
+    churn = _finding(audit, "version_churn")
+    assert {s["memory_key"] for s in churn["samples"]} == {loss.kept, loss.gone}, churn
+    assert (churn["count"], churn["samples_complete"]) == (3, True), churn
+    worklist = await answered(o.post, "namespace.worklist", o.ns)
+    assert [(i["kind"], i["memory_key"]) for i in worklist["items"]] == [("proposal", loss.gone)]
+
+    await loss.lose()
+    before = await _reports(loss)
+    rc = await cli_restore.reconcile(
+        "postgres", loss.point, apply=True, live=True, ch=stores, steps=[]
+    )
+    assert rc == 0
+    after = await _reports(loss)
+    for op in REPORTS:
+        assert after[op] == before[op], (op, differing(after[op], before[op]))
+
+
+async def _citable_reads(loss: _Loss) -> dict[str, Any]:
+    """The answers of the reads an assistant's answer can cite a memory from, over both
+    keys: every agent's rows, proposals included."""
+    o = loss.o
+    row = {"namespace": o.ns, "agent": "a", "user_id": "-"}
+    search = {
+        "namespace": o.ns,
+        "agent": "*",
+        "query": f"when does the harbour office open {loss.nonce}",
+        "top_k": 10,
+        "include_proposed": True,
+    }
+    return {
+        "memory.get kept": await o.call("memory.get", {**row, "memory_key": loss.kept}),
+        "memory.get gone": await o.call("memory.get", {**row, "memory_key": loss.gone}),
+        "memory.search": await o.call("memory.search", search),
+        "memory.search_trace": await o.call("memory.search_trace", search),
+        "memory.list": await o.call("memory.list", {**row, "include_proposed": True}),
+        "memory.inspect": await o.call(
+            "memory.inspect", {"namespace": o.ns, "subject": "agent", "id": "a"}
+        ),
+        "memory.history kept": await o.call("memory.history", {**row, "memory_key": loss.kept}),
+        "memory.history gone": await o.call("memory.history", {**row, "memory_key": loss.gone}),
+    }
+
+
+async def test_a_point_read_a_search_a_listing_a_history_and_an_inspection_return_no_revision_the_authority_lost(
+    control_plane_url: str, mint_test_token: Any, stores: Any, ch_client: Any
+) -> None:
+    """After a failover lost commits ClickHouse holds, before the reconcile and after
+    it: `memory.get` serves the head the authority holds and finds nothing under the
+    lost key, `memory.list` and `memory.inspect` return no row of a lost revision,
+    `memory.history` lists the one version the authority holds of the kept key, as its
+    newest, and none of the lost key, and `memory.search` and `memory.search_trace`
+    return no hit of the key the authority no longer holds and none showing the lost
+    rewrite of the key it still holds: ClickHouse's document of that rewrite does not
+    hold the head's text, so the hit is dropped and counted."""
+    from server.cli import restore as cli_restore
+
+    loss = await _revisions_to_lose(control_plane_url, mint_test_token, ch_client)
+    # The control, while the authority holds both: each read returns a lost revision.
+    control = await _citable_reads(loss)
+    assert control["memory.get kept"]["version"] == loss.lost
+    assert control["memory.get gone"]["version"] == loss.born
+    for op in ("memory.search", "memory.search_trace"):
+        assert {h["memory_key"] for h in control[op]["results"]} == {loss.kept, loss.gone}, op
+    history = [int(r["version"]) for r in control["memory.history kept"]["rows"]]
+    assert history == [loss.lost, loss.first], history
+    # The first version's period ended at the rewrite.
+    assert control["memory.history kept"]["rows"][1]["held_for"]["end"] is not None
+    unnamed = [read for read, answer in control.items() if not loss.named_in(answer)]
+    assert not unnamed, f"reads that returned neither revision before the loss: {unnamed}"
+
+    await loss.lose()
+
+    async def served() -> None:
+        reads = await _citable_reads(loss)
+        got = reads["memory.get kept"]
+        assert (got["found"], got["version"]) == (True, loss.first), got
+        assert reads["memory.get gone"]["found"] is False, reads["memory.get gone"]
+        # The namespace's change marker is ClickHouse's newest version, a row's or not.
+        listed = {k: v for k, v in reads["memory.list"].items() if k != "namespace_version"}
+        whole = (
+            "memory.get kept",
+            "memory.get gone",
+            "memory.inspect",
+            "memory.history kept",
+            "memory.history gone",
+        )
+        named = {read: loss.named_in(reads[read]) for read in whole}
+        named["memory.list"] = loss.named_in(listed)
+        assert not any(named.values()), {r: n for r, n in named.items() if n}
+        for op in ("memory.search", "memory.search_trace"):
+            found = reads[op]
+            assert not loss.named_in(found["results"]), (op, found["results"])
+            # ClickHouse holds one document of the kept key, the lost rewrite's.
+            assert loss.kept not in [h["memory_key"] for h in found["results"]], (op, found)
+            assert found["stale_dropped"] >= 2, (op, found)  # the lost key's hit and the kept key's
+        # The history is read around the lost rewrite: the version the authority holds
+        # is the newest, and nothing ended its period.
+        (row,) = reads["memory.history kept"]["rows"]
+        assert (int(row["version"]), row["held_for"]["end"]) == (loss.first, None), row
+        assert reads["memory.history kept"]["next_cursor"] is None
+        assert reads["memory.history gone"]["rows"] == [], reads["memory.history gone"]
+
+    await served()
+    rc = await cli_restore.reconcile(
+        "postgres", loss.point, apply=True, live=True, ch=stores, steps=[]
+    )
+    assert rc == 0
+    await served()
+
+
+async def _page(o: _Org, search: dict[str, Any], handle: str) -> dict[str, Any]:
+    """The page of `search` that `handle` names, read once the insert that parked it
+    has landed."""
+
+    async def read() -> dict[str, Any] | None:
+        page = await o.call("memory.search", {**search, "page": handle})
+        return None if page.get("abstain_code") == "page_expired" else page
+
+    return await eventually(read, description=f"the page {handle} to be readable")
+
+
+async def test_a_later_page_of_a_search_serves_no_document_of_a_rewrite_the_authority_lost(
+    control_plane_url: str, mint_test_token: Any, stores: Any, ch_client: Any
+) -> None:
+    """A later page of `memory.search` drops ClickHouse's document of a rewrite the
+    authority lost and counts it, as the first page does: a page parked while the
+    authority held the rewrite and read after the failover, and, before the reconcile
+    and after it, a page parked after the failover from the ranked rows the first page
+    did not check."""
+    from server.cli import restore as cli_restore
+
+    loss = await _revisions_to_lose(control_plane_url, mint_test_token, ch_client)
+    o = loss.o
+    scope = {"namespace": o.ns, "agent": "*", "top_k": 1, "include_proposed": True}
+    # The lost proposal's own text ranks it first, so the rewrite is the page's tail.
+    early = {**scope, "query": f"the harbour office closes at four {loss.nonce}"}
+    first = await o.call("memory.search", {**early, "paging": True})
+    assert [h["memory_key"] for h in first["results"]] == [loss.gone], first
+    # The control, while the authority holds the rewrite: the later page serves it.
+    held = await _page(o, early, first["next_page"])
+    assert [h["memory_key"] for h in held["results"]] == [loss.kept], held
+    assert loss.named_in(held["results"]), held
+
+    await loss.lose()
+    after = await _page(o, early, first["next_page"])
+    assert (after["results"], after["stale_dropped"]) == ([], 1), after
+
+    # Two memories written after the failover hold the query's text, so they are the two
+    # rows a first page of one hit checks. The deep pool of five rows holds both lost
+    # documents behind them, unchecked.
+    late = {**scope, "query": "the tide table of the harbour office", "retrieval_budget": "deep"}
+    notes = {f"drill/note-{i}": f"{late['query']}, sheet {i}" for i in (1, 2)}
+    for key, value in notes.items():
+        await o.set("-", key, value)
+    await _settled(o.org)
+
+    async def walked() -> None:
+        page = await o.call("memory.search", {**late, "paging": True})
+        assert (len(page["results"]), page["stale_dropped"]) == (1, 0), page
+        served = [h["memory_key"] for h in page["results"]]
+        dropped = 0
+        while page["next_page"]:
+            page = await _page(o, late, page["next_page"])
+            assert not loss.named_in(page["results"]), page
+            served += [h["memory_key"] for h in page["results"]]
+            dropped += page["stale_dropped"]
+        # The lost key has no head, so no page holds its hit; the rewrite's is dropped.
+        assert (sorted(served), dropped) == (sorted(notes), 1), (served, dropped)
+
+    await walked()
+    rc = await cli_restore.reconcile(
+        "postgres", loss.point, apply=True, live=True, ch=stores, steps=[]
+    )
+    assert rc == 0
+    await walked()
 
 
 async def test_the_ledger_copy_fills_in_what_postgres_missed_and_keeps_what_it_ended(

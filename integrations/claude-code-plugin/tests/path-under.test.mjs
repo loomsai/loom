@@ -134,3 +134,12 @@ test("a Windows 8.3 spelling of the checkout keys the same shunt cache entry", {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a shunt cache is keyed by the token's jti, and a token without one by the token", () => {
+  const jwt = (claims, sig = "sig") => `e30.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.${sig}`;
+  const at = (token) => shuntCachePath("/r", os.tmpdir(), { serverUrl: "http://loom.test", token });
+  assert.equal(at(jwt({ jti: "a" })), at(jwt({ jti: "a" }, "other-sig")), "one jti, one file");
+  assert.notEqual(at(jwt({ jti: "a" })), at(jwt({ jti: "b" })));
+  assert.notEqual(at("opaque-one"), at("opaque-two"), "no jti: each token its own file");
+  assert.notEqual(at(jwt({ sub: "x" })), at(jwt({ sub: "y" })));
+});

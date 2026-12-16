@@ -40,6 +40,37 @@ const conflict = (i: number) => ({
   content_sha256: "",
 });
 
+// The advice the server sends with each proposal: none graded yet, ready to accept, and
+// ready but blocked, so the Fact cell draws the badge and one to three reason chips.
+const READY = { code: "policy_ready", title: "Meets the evidence thresholds" };
+const ADVICE = [
+  { advice: "", advice_reasons: [{ code: "untested", title: "No graded run relied on it" }] },
+  { advice: "accept", advice_reasons: [READY] },
+  {
+    advice: "",
+    advice_reasons: [
+      READY,
+      { code: "contradicts_fact", title: "A conflict is recorded" },
+      { code: "harm_reported", title: "A harm report is recorded" },
+    ],
+  },
+];
+
+const proposal = (i: number) => ({
+  memory_key: `alerts/threshold/lane-${i}`,
+  memory_id: `proposal-${i}`,
+  content_sha256: String(i).repeat(64),
+  agent: "oncall-agent",
+  actor: i % 2 ? "human:alice@example.com" : "process:sa:release-bot",
+  value_preview: `page when lane ${i} p95 latency is over ${300 + i} ms`,
+  sensitivity: "",
+  created_at: ago(i * 45),
+  graded_passes: i,
+  graded_fails: 0,
+  ready: i ? "accept" : "",
+  ...ADVICE[i],
+});
+
 const WORKERS = {
   workers: {
     embedding_worker: {
@@ -52,16 +83,18 @@ const WORKERS = {
       total_runs: 1200,
       rows_written: 44,
       reporting_from: "deploy:workers:green",
+      state: "healthy",
     },
-    dedup_worker: {
+    erasure_recovery: {
       effective: true,
       interval_seconds: 300,
       last_run_at: ago(3),
       last_duration_ms: 12_300,
       consecutive_failures: 3,
       last_error: "ConnectionError: refused",
+      state: "degraded",
     },
-    conflicts_worker: { effective: false, disabled_reason: "disabled_by_setting" },
+    pg_delivery: { effective: false, disabled_reason: "disabled_by_setting", state: "disabled" },
   },
   store: { table: "loom.worker_status", rows: 3, reporters: ["deploy:workers:green"] },
 };
@@ -103,6 +136,9 @@ async function withRows(page: Page) {
       },
     }),
   );
+  await page.route("**/v1/memory.proposals", (r) =>
+    r.fulfill({ json: { proposals: [0, 1, 2].map(proposal), total: 3 } }),
+  );
   await page.route("**/v1/admin/workers.status", (r) => r.fulfill({ json: WORKERS }));
 }
 
@@ -124,10 +160,11 @@ async function sideways(page: Page): Promise<number> {
 }
 
 const TABLES: [string, string][] = [
-  ["/runs", "Runs"],
+  ["/runs?runs_tab=history", "Runs"],
   ["/admin/users", "Users"],
   ["/admin/activity", "Audit events"],
   ["/admin/review_queue", "Conflicts"],
+  ["/admin/review_queue?tab=proposals", "Proposals"],
   ["/admin/health", "Workers"],
 ];
 
@@ -135,7 +172,7 @@ for (const width of [1400, 375]) {
   test.describe(`${width} px`, () => {
     test.use({ viewport: { width, height: 900 } });
     // Under 769 px the runs are list rows, not a table: see runs.spec.ts.
-    for (const [path, name] of TABLES.filter(([p]) => width > 768 || p !== "/runs")) {
+    for (const [path, name] of TABLES.filter(([p]) => width > 768 || !p.startsWith("/runs"))) {
       test(`${path} is a table with rows, axe clean and no sideways scroll`, async ({ page }) => {
         await withRows(page);
         await open(page, path);
@@ -178,7 +215,7 @@ test.describe("1280 px with the assistant docked", () => {
 
 test("runs page on the server and count its total", async ({ page }) => {
   await withRows(page);
-  await open(page, "/runs");
+  await open(page, "/runs?runs_tab=history");
   const table = page.getByRole("table", { name: "Runs", exact: true });
   await expect(table.locator("tbody tr")).toHaveCount(50);
   const bar = page.getByRole("search", { name: "Search and filters" });
@@ -217,6 +254,57 @@ test("the review queue loads more and counts what it holds of the total", async 
   await expect(table.locator("tbody tr")).toHaveCount(4);
   await expect(page.getByText("4 of 4")).toBeVisible();
   await expect(page.getByRole("button", { name: "Load more" })).toHaveCount(0);
+});
+
+// Under a finger a proposal's checkbox keeps its 16 px box and takes a 44 px tap, in Click
+// UI's cards on a phone and in the table at a tablet's width: a tap 20 px from the box's
+// centre on each side ticks or unticks it, and none opens the review.
+for (const width of [375, 1024]) {
+  test.describe(`a touch pointer at ${width} px`, () => {
+    test.use({ viewport: { width, height: 812 }, hasTouch: true, isMobile: true });
+    test("a proposal's checkbox is a 44 px target", async ({ page }) => {
+      await withRows(page);
+      await open(page, "/admin/review_queue?tab=proposals");
+      const check = page.getByRole("checkbox", { name: "Select alerts/threshold/lane-1" });
+      let checked = false;
+      for (const [dx, dy] of [
+        [-20, 0],
+        [20, 0],
+        [0, -20],
+        [0, 20],
+      ]) {
+        const box = await check.boundingBox();
+        if (!box) throw new Error("the checkbox has no box");
+        expect(Math.round(box.width)).toBeLessThan(44);
+        await page.touchscreen.tap(box.x + box.width / 2 + dx, box.y + box.height / 2 + dy);
+        checked = !checked;
+        await expect(check, `a tap ${dx}, ${dy} from the centre`).toBeChecked({ checked });
+      }
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+    });
+  });
+}
+
+// The panel that takes the focus as the selection bar leaves is the toolbar and the whole
+// table, taller than the window on a long list: focusing it scrolls nothing.
+test("clearing a proposal selection leaves the page where it was scrolled", async ({ page }) => {
+  await withRows(page);
+  const many = Array.from({ length: 40 }, (_, i) => ({
+    ...proposal(i % 3),
+    memory_key: `alerts/threshold/lane-${i}`,
+    memory_id: `proposal-${i}`,
+  }));
+  await page.route("**/v1/memory.proposals", (r) => r.fulfill({ json: { proposals: many, total: many.length } }));
+  await open(page, "/admin/review_queue?tab=proposals");
+  const main = page.locator("main#main");
+  expect(await main.evaluate((m) => m.scrollHeight - m.clientHeight)).toBeGreaterThan(0);
+  await page.getByRole("checkbox", { name: "Select alerts/threshold/lane-1", exact: true }).check();
+  const before = await main.evaluate((m) => m.scrollTop);
+  await page.getByRole("button", { name: "Clear selection" }).click();
+  await expect(page.getByRole("button", { name: "Clear selection" })).toHaveCount(0);
+  const bar = page.getByRole("group", { name: "Proposal count and selection" });
+  await expect(bar.locator("xpath=ancestor::div[@tabindex='-1'][1]")).toBeFocused();
+  expect(await main.evaluate((m) => m.scrollTop)).toBe(before);
 });
 
 test("repositories page above 50 and not below", async ({ page }) => {

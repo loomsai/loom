@@ -71,6 +71,10 @@ def test_langs_expand_to_extension_sets_and_unknown_is_refused() -> None:
     assert len(exts) == len(set(exts))
     with pytest.raises(ValidationError, match="unknown lang"):
         extensions_for(["cobol"])
+    assert build_scope(langs=["php"]).path_conditions() == (
+        ["arrayExists(e -> endsWith(path, e), {sc_exts:Array(String)})"],
+        {"sc_exts": [".php"]},
+    )
 
 
 # ---- build_scope --------------------------------------------------------------
@@ -307,7 +311,9 @@ def test_pattern_skips_the_symbol_route_and_constrains_both_legs() -> None:
     assert "constrained=pattern" in res.score_explanation
     assert "matched_files=12" in res.score_explanation
     assert res.retrieval_work["scope_count_queries"] == 1
-    assert "constrained=true" in res.calibration_explanation
+    assert res.calibration_explanation == (
+        "best_cosine=0.80, abstain_threshold=0.30, confident_similarity=0.62, constrained=true"
+    )
 
 
 def test_too_broad_pattern_is_refused_before_any_scan() -> None:
@@ -369,7 +375,14 @@ def test_constrained_calibration_does_not_read_a_small_pool_as_thin() -> None:
 def test_memo_key_includes_every_constrained_field() -> None:
     def key(**kw: Any) -> str:
         inp = CodeSearchInput(query="how are quotas parsed", **kw)
-        return memo.key_for(inp, embedding_model="m", rerank="", token_budget=3000, recent_dirs=[])
+        return memo.key_for(
+            inp,
+            embedding_model="m",
+            rerank="",
+            token_budget=3000,
+            recent_dirs=[],
+            thresholds=(0.3, 0.2, 0.6),
+        )
 
     base = key()
     assert base != key(pattern="quota")

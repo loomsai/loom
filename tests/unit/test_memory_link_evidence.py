@@ -1,5 +1,5 @@
 """memory.link carries its justification and canonicalizes the verb;
-`contradicts` between two live memories opens a conflict."""
+`contradicts` between two live memories opens a conflict, `refutes` opens none."""
 
 from __future__ import annotations
 
@@ -27,6 +27,13 @@ from server.memory.domain.edge_relations import CANONICAL_RELATIONS, canonical_l
         ("causes", "caused", False),
         ("related", "related_to", False),
         ("supports", "supports", False),
+        ("refutes", "refutes", False),
+        ("Refute", "refutes", False),
+        ("refuted_by", "refutes", True),
+        ("tests", "tests", False),
+        ("test", "tests", False),
+        ("tested_by", "tests", True),
+        ("disputes", "disputes", False),  # an unmapped verb stays its own
         ("some odd verb!", "some_odd_verb", False),  # unknown verbs pass through normalized
         ("", "", False),
     ],
@@ -80,6 +87,19 @@ def test_edge_row_carries_explanation_evidence_confidence_and_run() -> None:
     assert row["label"] == "v2" and row["tombstoned_at"] is None
 
 
+def test_edge_row_declares_the_edge_at_its_write_time() -> None:
+    # Fails when the row leaves `declared_at` out, or writes a column the stored edge is
+    # not read with: a copy of a stored edge spreads the read row.
+    from server.memory.app import ops as h
+    from server.memory.store import operator_edges
+
+    link = MemoryLinkInput(org="o", namespace="n", from_key="a", to_key="b")
+    row = h.edge_row(link, "a", "b", "supports", "ana")
+    assert row["created_at"] is not None and row["declared_at"] == row["created_at"]
+    read = operator_edges._WATCHED_EDGE_ROWS_SQL.split("SELECT", 1)[1].split("FROM", 1)[0]
+    assert set(row) == {"org", "namespace", *(c.strip() for c in read.split(","))}
+
+
 def test_reversed_verb_flips_the_edge_direction() -> None:
     fake = _FakeCH()
     out = _link(fake, relation="blocked_by")  # "a is blocked by b" == "b blocks a"
@@ -89,10 +109,36 @@ def test_reversed_verb_flips_the_edge_direction() -> None:
 
 def test_defaults_read_as_before() -> None:
     fake = _FakeCH()
-    out = _link(fake, relation="driven_by", label="GDPR")
+    out = _link(fake, relation="related", label="GDPR")
     row = fake.rows[0]
     assert row["explanation"] == "" and row["evidence"] == [] and row["confidence"] == 1.0
-    assert row["run_id"] == "-" and out.relation == "derived_from"
+    assert row["run_id"] == "-" and out.relation == "related_to"
+    assert out.watches_upstream is False and out.notes_settled == []
+
+
+def test_bare_from_is_its_own_verb_and_raises_no_note() -> None:
+    # Only verbs that say "rests on" fold onto the watched derived_from.
+    fake = _FakeCH()
+    out = _link(fake, relation="from")
+    assert out.relation == "from" and out.watches_upstream is False
+
+
+@pytest.mark.parametrize(
+    ("kw", "field", "reason"),
+    [
+        ({"reaffirm": True, "tombstone": True}, "tombstone", "field_not_allowed"),
+        ({"successor_key": "c"}, "successor_key", "field_not_allowed"),
+        ({"reaffirm": True, "successor_key": "b"}, "successor_key", "field_invalid"),
+    ],
+)
+def test_reaffirm_field_refusals_write_nothing(kw, field, reason) -> None:
+    from server.core.errors import ValidationError
+
+    fake = _FakeCH()
+    with pytest.raises(ValidationError) as e:
+        _link(fake, relation="depends_on", **kw)
+    assert e.value.extra["field"] == field and e.value.extra["reason"] == reason
+    assert fake.rows == []
 
 
 def _memory(mid: str):
@@ -128,6 +174,26 @@ def test_contradicts_between_two_memories_opens_a_conflict() -> None:
     assert fake.rows[0]["relation"] == "contradicts"  # the edge is written regardless
 
 
+@pytest.mark.parametrize(
+    ("relation", "edge"),
+    [("refutes", ("a", "b", "refutes")), ("refuted_by", ("b", "a", "refutes"))],
+)
+def test_refutes_writes_one_directional_edge_and_opens_no_conflict(
+    relation: str, edge: tuple[str, str, str]
+) -> None:
+    from server.memory.app import ops
+
+    async def no_conflict(*_: Any, **__: Any) -> bool:
+        pytest.fail("a refutes edge must open no conflict")
+
+    fake = _FakeCH()
+    with patch.object(ops, "_open_conflict_for_edge", no_conflict):
+        out = _link(fake, relation=relation)
+    assert (out.from_key, out.to_key, out.relation) == edge
+    assert out.conflict_opened is False and out.watches_upstream is False
+    assert [(r["from_key"], r["to_key"], r["relation"]) for r in fake.rows] == [edge]
+
+
 def test_contradicts_with_an_entity_endpoint_or_tombstone_opens_nothing() -> None:
     from server.memory import store as memory_repo
     from server.memory.app import conflicts
@@ -160,15 +226,27 @@ def test_contradicts_against_a_superseded_memory_opens_nothing() -> None:
     async def get_by_key(ident, key, **kw):
         return _memory("id-" + key)
 
-    async def get_by_id(memory_id, **kw):
-        return SimpleNamespace(memory_id=memory_id, status="superseded")
+    read: list[list[str]] = []
+
+    async def heads_by_ids(org, namespace, ids, **kw):
+        read.append(list(ids))
+        return {mid: SimpleNamespace(memory_id=mid, status="superseded") for mid in ids}
+
+    written: list[list[str]] = []
+
+    async def write(org, ids, update, **kw):
+        written.append(list(ids))
+        return len(ids)
 
     with (
         patch.object(memory_repo, "get_by_key", get_by_key),
-        patch.object(memory_repo, "get_by_id", get_by_id),
+        patch.object(memory_repo, "heads_by_ids", heads_by_ids),
+        patch.object(memory_repo, "write_versions_by_ids", write),
     ):
         out = _link(fake, relation="contradicts")
     assert out.linked is True and out.conflict_opened is False and len(fake.rows) == 1
+    # The peer was read, found superseded and left as it is.
+    assert read == [["id-b"]] and written == []
 
 
 def test_conflict_marking_failure_keeps_the_edge() -> None:

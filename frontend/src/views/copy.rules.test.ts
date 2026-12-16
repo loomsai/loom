@@ -207,7 +207,8 @@ describe("rendered text", () => {
     );
     expect(Object.keys(SOURCES).length).toBeGreaterThan(100);
     expect(hits).toEqual([]);
-  });
+    // Parses every view, component, flow and layout file.
+  }, 30_000);
 
   it("reads the text it checks: JSX text, visible props, toasts and confirmations, but not code", () => {
     const sample = [

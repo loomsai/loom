@@ -1,0 +1,298 @@
+# promtool tests for rules/requests.rules.yaml, run by `make check-alerts` against the
+# rendered rules (scripts/gates/alerts_promtool.py). Every series carries the job a
+# release named loom in namespace loom exports under, and every attribute its
+# instrument records.
+rule_files:
+  - alerts.rules.yaml
+evaluation_interval: 1m
+tests:
+  - name: one of three pods at 30% and the others at 0%
+    interval: 1m
+    input_series:
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+7.0x40
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="server",loom_over_budget="false"}
+        values: 0+3.0x40
+      - series: loom_request_errors_total{job="loom/loom.loom",instance="loom-web-1:12",loom_error_code="BACKEND_UNAVAILABLE",loom_transport="http",loom_status_class="server"}
+        values: 0+3.0x40
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-2:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+10x40
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-3:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+10x40
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LoomInstanceBackendUnavailable
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: LoomInstanceBackendUnavailable
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              pod: loom-web-1
+            exp_annotations:
+              summary: loom-web-1 answers BACKEND_UNAVAILABLE far more often than the other pods
+              description: "Over 20% of this pod's requests answer 503 BACKEND_UNAVAILABLE, four times the other pods' share: its own path to ClickHouse is broken, not ClickHouse."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loominstancebackendunavailable
+  - name: one of two pods at 30% in both its processes, the other pod's two at 0%
+    interval: 1m
+    input_series:
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+7.0x40
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="server",loom_over_budget="false"}
+        values: 0+3.0x40
+      - series: loom_request_errors_total{job="loom/loom.loom",instance="loom-web-1:12",loom_error_code="BACKEND_UNAVAILABLE",loom_transport="http",loom_status_class="server"}
+        values: 0+3.0x40
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:13",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+7.0x40
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:13",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="server",loom_over_budget="false"}
+        values: 0+3.0x40
+      - series: loom_request_errors_total{job="loom/loom.loom",instance="loom-web-1:13",loom_error_code="BACKEND_UNAVAILABLE",loom_transport="http",loom_status_class="server"}
+        values: 0+3.0x40
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-2:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+10x40
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-2:13",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+10x40
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LoomInstanceBackendUnavailable
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: LoomInstanceBackendUnavailable
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              pod: loom-web-1
+            exp_annotations:
+              summary: loom-web-1 answers BACKEND_UNAVAILABLE far more often than the other pods
+              description: "Over 20% of this pod's requests answer 503 BACKEND_UNAVAILABLE, four times the other pods' share: its own path to ClickHouse is broken, not ClickHouse."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loominstancebackendunavailable
+  - name: one of two pods at 30% and the other at 2%
+    interval: 1m
+    input_series:
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+7.0x40
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="server",loom_over_budget="false"}
+        values: 0+3.0x40
+      - series: loom_request_errors_total{job="loom/loom.loom",instance="loom-web-1:12",loom_error_code="BACKEND_UNAVAILABLE",loom_transport="http",loom_status_class="server"}
+        values: 0+3.0x40
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-2:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+9.8x40
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-2:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="server",loom_over_budget="false"}
+        values: 0+0.2x40
+      - series: loom_request_errors_total{job="loom/loom.loom",instance="loom-web-2:12",loom_error_code="BACKEND_UNAVAILABLE",loom_transport="http",loom_status_class="server"}
+        values: 0+0.2x40
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LoomInstanceBackendUnavailable
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: LoomInstanceBackendUnavailable
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              pod: loom-web-1
+            exp_annotations:
+              summary: loom-web-1 answers BACKEND_UNAVAILABLE far more often than the other pods
+              description: "Over 20% of this pod's requests answer 503 BACKEND_UNAVAILABLE, four times the other pods' share: its own path to ClickHouse is broken, not ClickHouse."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loominstancebackendunavailable
+  - name: all three pods at 30%
+    interval: 1m
+    input_series:
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+7.0x40
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="server",loom_over_budget="false"}
+        values: 0+3.0x40
+      - series: loom_request_errors_total{job="loom/loom.loom",instance="loom-web-1:12",loom_error_code="BACKEND_UNAVAILABLE",loom_transport="http",loom_status_class="server"}
+        values: 0+3.0x40
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-2:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+7.0x40
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-2:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="server",loom_over_budget="false"}
+        values: 0+3.0x40
+      - series: loom_request_errors_total{job="loom/loom.loom",instance="loom-web-2:12",loom_error_code="BACKEND_UNAVAILABLE",loom_transport="http",loom_status_class="server"}
+        values: 0+3.0x40
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-3:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+7.0x40
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-3:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="server",loom_over_budget="false"}
+        values: 0+3.0x40
+      - series: loom_request_errors_total{job="loom/loom.loom",instance="loom-web-3:12",loom_error_code="BACKEND_UNAVAILABLE",loom_transport="http",loom_status_class="server"}
+        values: 0+3.0x40
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LoomInstanceBackendUnavailable
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: LoomInstanceBackendUnavailable
+        exp_alerts: []
+  - name: 3 such errors on a quiet pod
+    interval: 1m
+    input_series:
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+0.7x40
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="server",loom_over_budget="false"}
+        values: 0+0.3x40
+      - series: loom_request_errors_total{job="loom/loom.loom",instance="loom-web-1:12",loom_error_code="BACKEND_UNAVAILABLE",loom_transport="http",loom_status_class="server"}
+        values: 0+0.3x40
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-2:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+10x40
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-3:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+10x40
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LoomInstanceBackendUnavailable
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: LoomInstanceBackendUnavailable
+        exp_alerts: []
+  - name: a single pod at 30%
+    interval: 1m
+    input_series:
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+7.0x40
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="server",loom_over_budget="false"}
+        values: 0+3.0x40
+      - series: loom_request_errors_total{job="loom/loom.loom",instance="loom-web-1:12",loom_error_code="BACKEND_UNAVAILABLE",loom_transport="http",loom_status_class="server"}
+        values: 0+3.0x40
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LoomInstanceBackendUnavailable
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: LoomInstanceBackendUnavailable
+        exp_alerts: []
+  - name: a single pod at 30% fires the server-fault fast burn, not its own alert
+    interval: 1m
+    input_series:
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+7.0x40
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="server",loom_over_budget="false"}
+        values: 0+3.0x40
+      - series: loom_request_errors_total{job="loom/loom.loom",instance="loom-web-1:12",loom_error_code="BACKEND_UNAVAILABLE",loom_transport="http",loom_status_class="server"}
+        values: 0+3.0x40
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: LoomServerFaultFastBurn
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: loom/loom.loom
+            exp_annotations:
+              summary: Server faults spend the 99.9% objective's budget 14.4 times too fast
+              description: "Over the last hour and the last 5 minutes more than 1.44% of requests failed on the server, with at least 5 such failures in the hour: 2% of 30 days' error budget in one hour. GET /v1/health names the failing dependency."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomserverfaultfastburn
+      - eval_time: 25m
+        alertname: LoomInstanceBackendUnavailable
+        exp_alerts: []
+  - name: three pods at 30% fire the server-fault fast burn once
+    interval: 1m
+    input_series:
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+7.0x40
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="server",loom_over_budget="false"}
+        values: 0+3.0x40
+      - series: loom_request_errors_total{job="loom/loom.loom",instance="loom-web-1:12",loom_error_code="BACKEND_UNAVAILABLE",loom_transport="http",loom_status_class="server"}
+        values: 0+3.0x40
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-2:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+7.0x40
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-2:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="server",loom_over_budget="false"}
+        values: 0+3.0x40
+      - series: loom_request_errors_total{job="loom/loom.loom",instance="loom-web-2:12",loom_error_code="BACKEND_UNAVAILABLE",loom_transport="http",loom_status_class="server"}
+        values: 0+3.0x40
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-3:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+7.0x40
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-3:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="server",loom_over_budget="false"}
+        values: 0+3.0x40
+      - series: loom_request_errors_total{job="loom/loom.loom",instance="loom-web-3:12",loom_error_code="BACKEND_UNAVAILABLE",loom_transport="http",loom_status_class="server"}
+        values: 0+3.0x40
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: LoomServerFaultFastBurn
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: loom/loom.loom
+            exp_annotations:
+              summary: Server faults spend the 99.9% objective's budget 14.4 times too fast
+              description: "Over the last hour and the last 5 minutes more than 1.44% of requests failed on the server, with at least 5 such failures in the hour: 2% of 30 days' error budget in one hour. GET /v1/health names the failing dependency."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomserverfaultfastburn
+      - eval_time: 25m
+        alertname: LoomInstanceBackendUnavailable
+        exp_alerts: []
+  - name: a rise in the rows the SLI rollup missed fires for 30 minutes, not for the day it is counted
+    interval: 1m
+    input_series:
+      - series: loom_sli_rollup_missed_rows_ratio{job="loom/loom.loom",instance="loom-workers-0:7"}
+        values: 0x10 3x60
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LoomSliRollupMissedRows
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: LoomSliRollupMissedRows
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+            exp_annotations:
+              summary: The SLI rollup missed more request rows in the last 30 minutes
+              description: "Their ledger insert committed after loom_telemetry.sli_minute's mark had passed them, so ops.incidents and the SLO dashboards undercount those minutes."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomslirollupmissedrows
+      - eval_time: 50m
+        alertname: LoomSliRollupMissedRows
+        exp_alerts: []
+  - name: rows missed while older ones leave the day fire, though the count is lower than 30 minutes ago
+    interval: 1m
+    input_series:
+      - series: loom_sli_rollup_missed_rows_ratio{job="loom/loom.loom",instance="loom-workers-0:7"}
+        values: 10x34 6x5 9x30
+    alert_rule_test:
+      - eval_time: 38m
+        alertname: LoomSliRollupMissedRows
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: LoomSliRollupMissedRows
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+            exp_annotations:
+              summary: The SLI rollup missed more request rows in the last 30 minutes
+              description: "Their ledger insert committed after loom_telemetry.sli_minute's mark had passed them, so ops.incidents and the SLO dashboards undercount those minutes."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomslirollupmissedrows
+  - name: missed rows leaving the day fire nothing
+    interval: 1m
+    input_series:
+      - series: loom_sli_rollup_missed_rows_ratio{job="loom/loom.loom",instance="loom-workers-0:7"}
+        values: 10x20 8x20 5x20
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: LoomSliRollupMissedRows
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: LoomSliRollupMissedRows
+        exp_alerts: []
+  - name: a new workers-lease holder reads the same missed rows and fires nothing
+    interval: 1m
+    input_series:
+      - series: loom_sli_rollup_missed_rows_ratio{job="loom/loom.loom",instance="loom-workers-0:7"}
+        values: 3x30
+      - series: loom_sli_rollup_missed_rows_ratio{job="loom/loom.loom",instance="loom-workers-1:7"}
+        values: _x25 3x40
+    alert_rule_test:
+      - eval_time: 28m
+        alertname: LoomSliRollupMissedRows
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: LoomSliRollupMissedRows
+        exp_alerts: []
+  - name: a rollup that missed no row
+    interval: 1m
+    input_series:
+      - series: loom_sli_rollup_missed_rows_ratio{job="loom/loom.loom",instance="loom-workers-0:7"}
+        values: 0x40
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: LoomSliRollupMissedRows
+        exp_alerts: []

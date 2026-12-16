@@ -1,8 +1,8 @@
 """Optical character recognition of an image, in this process, through the
-Tesseract and Leptonica C libraries (`libtesseract.so.5`, `libleptonica.so.6`)
-loaded with ctypes: no Python package, and no process started, which an
-extraction child may not do. The extractor image installs them (Debian's
-`libtesseract5` and `tesseract-ocr-eng`); without them `engine()` is None and a
+Tesseract and Leptonica C libraries (`_LIBRARIES`) loaded with ctypes: no Python
+package, and no process started, which an extraction child may not do. The
+extractor image installs them (Debian's `libtesseract5` and `tesseract-ocr-eng`),
+and on a Mac Homebrew's `tesseract` does; without them `engine()` is None and a
 page or slide whose text only an image holds fails as needing OCR.
 
 An image is given as the bytes of a file Leptonica reads (JPEG, PNG, TIFF, GIF,
@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ctypes
 import re
+import sys
 import time
 from collections.abc import Callable, Hashable, Iterator
 from dataclasses import dataclass, field
@@ -37,12 +38,24 @@ _TARGET_DPI = 300.0
 _MAX_SCALE = 3.0
 _RIL_TEXTLINE = 2
 _RIL_WORD = 3
-# Where a Debian, Alpine or source build puts the English model.
+# Where a Debian, Alpine, Fedora, Homebrew or source build puts the English model.
 _TESSDATA = (
     "/usr/share/tesseract-ocr/5/tessdata",
     "/usr/share/tessdata",
+    "/usr/share/tesseract/tessdata",
+    "/opt/homebrew/share/tessdata",
     "/usr/local/share/tessdata",
 )
+# The Tesseract and Leptonica libraries on each system, each pair tried in turn:
+# Linux's loader finds them by name; on macOS, Homebrew's (Apple silicon, then Intel)
+# by path, as a standalone Python's loader does not search Homebrew's directory.
+_LIBRARIES = {
+    "linux": (("libtesseract.so.5", "libleptonica.so.6"),),
+    "darwin": (
+        ("/opt/homebrew/lib/libtesseract.5.dylib", "/opt/homebrew/lib/libleptonica.6.dylib"),
+        ("/usr/local/lib/libtesseract.5.dylib", "/usr/local/lib/libleptonica.6.dylib"),
+    ),
+}
 
 
 # What a table's rules read as, in a word that touches one: a stroke at its
@@ -549,15 +562,31 @@ def _datapath(languages: str) -> str | None:
     )
 
 
+def _libraries() -> tuple[ctypes.CDLL, ctypes.CDLL] | str:
+    """Tesseract and Leptonica (`_LIBRARIES`), or the first library missing: the
+    first pair is where the supported platform installs them (Apple silicon's
+    Homebrew on a Mac)."""
+    missing = ""
+    for pair in _LIBRARIES.get(sys.platform, ()):
+        loaded = []
+        for lib in pair:
+            try:
+                loaded.append(ctypes.CDLL(lib))
+            except OSError:
+                missing = missing or f"{lib} is not installed"
+                break
+        else:
+            return loaded[0], loaded[1]
+    return missing or f"no Tesseract build is known for {sys.platform}"
+
+
 def check(languages: str) -> tuple[str, str]:
     """What keeps OCR with `languages` from running here, `libraries` or
     `model`, and why, or two empty strings when it can; the service checks it
     when it starts."""
-    for lib in ("libtesseract.so.5", "libleptonica.so.6"):
-        try:
-            ctypes.CDLL(lib)
-        except OSError:
-            return "libraries", f"{lib} is not installed"
+    libraries = _libraries()
+    if isinstance(libraries, str):
+        return "libraries", libraries
     if _datapath(languages) is None:
         return (
             "model",
@@ -572,10 +601,11 @@ def _load(languages: str) -> Engine | None:
         return None
     # The service starts a child with OpenMP held to one thread (`_NATIVE_ENV`):
     # a child may start none (RLIMIT_NPROC).
+    libraries = _libraries()
+    if isinstance(libraries, str):
+        return None
     try:
-        tess = ctypes.CDLL("libtesseract.so.5")
-        lept = ctypes.CDLL("libleptonica.so.6")
-        return Engine(tess, lept, datapath, languages)
+        return Engine(*libraries, datapath, languages)
     except (OSError, AttributeError):
         return None
 

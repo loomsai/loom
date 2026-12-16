@@ -4,7 +4,6 @@
 // sheet's history entry, what navigations, Back and resizes do to it, the page's inert
 // while it is modal, an /assistant address, and the deletion of another person's stored
 // conversations on a sign-in. The state it acts on is the shell's (lib/assistantDock.ts).
-import { isAuthDisabled } from "../api";
 import { chatOff, useDock, type AskItem } from "./assistantDock";
 import { claimReason } from "./assistantClaims";
 import { PANEL_KEY } from "./assistantStorage";
@@ -273,8 +272,9 @@ export function installDock(): void {
   };
   window.addEventListener("resize", onResize);
   const owner = (w: ReturnType<typeof useStore.getState>["whoami"]) => {
-    // Auth off stores nothing: there is no person to key it by.
-    if (isAuthDisabled() || !w?.subject) return;
+    // Auth off keys them by the single user, so a later sign-in drops them, and they drop
+    // an earlier signed-in person's.
+    if (!w?.subject) return;
     forgetOtherPeople(w.subject, w.org ?? "");
   };
   owner(useStore.getState().whoami);

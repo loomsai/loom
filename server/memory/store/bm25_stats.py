@@ -1,16 +1,18 @@
-"""BM25 statistics for embedding rows that land after their version's window.
+"""BM25 statistics and spelling counts for embedding rows that land after their
+version's window.
 
-`memory_doc_stats_refresh` and `memory_term_freq_refresh` fold memory_embeddings
-rows by version, each pass taking `version > watermark AND version <= now - 10 s`
-(the BM25 live tail reads the rows above the watermark). A write's embedding row
+`memory_doc_stats_refresh`, `memory_term_freq_refresh` and
+`memory_spelling_freq_refresh` fold memory_embeddings rows by version, each pass
+taking `version > watermark AND version <= now - 10 s` (the BM25 live tail reads
+the rows above the watermark). A write's embedding row
 carries its memory row's version, drawn when the write began, so a write that
 inserts more than the lag after drawing it (a long embed, a slow judge) can land
 under a watermark that already moved past it, and no pass would count it. Such a
 write indexes its own rows here with the views' expressions; a request does it after
 its response (`server.memory.app.after_write.index_late_rows`), so a slow write does
-not also wait on these inserts. Both tables take a repeat: doc stats collapse per row
-(ReplacingMergeTree on the row key) and a term's document frequency is a uniqExact
-over row identities.
+not also wait on these inserts. Each table takes a repeat: doc stats collapse per row
+(ReplacingMergeTree on the row key), and a term's document frequency and a spelling's
+count are states over row identities.
 """
 
 from __future__ import annotations
@@ -21,7 +23,9 @@ import time
 from typing import Any
 
 from server.core import bm25
+from server.core.ch_params import chunks
 from server.core.repo_base import _CHClient, _default_client
+from server.memory.domain import spelling_rollup_sql
 
 _log = logging.getLogger(__name__)
 
@@ -57,7 +61,11 @@ GROUP BY org, namespace, term
 """
 
 # Each table with the statement that folds a late row into it.
-_STATEMENTS = {"memory_doc_stats": _DOC_STATS, "memory_term_freq": _TERM_FREQ}
+_STATEMENTS = {
+    "memory_doc_stats": _DOC_STATS,
+    "memory_term_freq": _TERM_FREQ,
+    "memory_spelling_freq": spelling_rollup_sql.fold_sql(f"{_IDENTITY} IN {_KEYS}"),
+}
 
 
 def late_rows(rows: list[dict[str, Any]], *, now_ns: int | None = None) -> list[dict[str, Any]]:
@@ -74,8 +82,9 @@ def late_rows(rows: list[dict[str, Any]], *, now_ns: int | None = None) -> list[
 
 
 async def index_late_rows(rows: list[dict[str, Any]], *, ch: _CHClient | None = None) -> int:
-    """Fold a write's late embedding rows (`late_rows`) into the BM25 statistics. Never
-    raises: the write landed, and a miss only skews BM25 weights until a rebuild.
+    """Fold a write's late embedding rows (`late_rows`) into the BM25 statistics and
+    the spelling counts. Never raises: the write landed, and a miss only skews BM25
+    weights or a spelling's count until a rebuild.
     Returns the rows indexed."""
     late = late_rows(rows)
     if not late:
@@ -97,10 +106,12 @@ async def index_late_rows(rows: list[dict[str, Any]], *, ch: _CHClient | None = 
 
     async def _run(sql: str) -> None:
         # Inside a coroutine, a client that fails before returning one is a gathered
-        # failure like any other, so this never raises.
-        await ch.execute(sql, params={"keys": keys})
+        # failure like any other, so this never raises. Each statement sends the keys
+        # as a form field and folds its own table, whatever the others do.
+        for part in chunks(keys):
+            await ch.execute(sql, params={"keys": part})
 
-    # Independent statements, run concurrently; both end before this returns, so shutdown's
+    # Independent statements, run concurrently; all end before this returns, so shutdown's
     # drain never closes the client under one of them.
     results = await asyncio.gather(
         *(_run(sql) for sql in _STATEMENTS.values()), return_exceptions=True
@@ -111,8 +122,8 @@ async def index_late_rows(rows: list[dict[str, Any]], *, ch: _CHClient | None = 
         if isinstance(r, BaseException)
     ]
     for table, e in failed:
-        # The write landed; BM25 weights catch up on a rebuild.
+        # The write landed; the BM25 weights and spelling counts catch up on a rebuild.
         _log.warning(
-            "bm25 stats: late rows not folded into %s for %d keys: %s", table, len(keys), e
+            "bm25 stats: late rows of %d keys not all folded into %s: %s", len(keys), table, e
         )
     return 0 if failed else len(late)

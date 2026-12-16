@@ -1,0 +1,1288 @@
+{
+  "_about": "Audit rows of one document, in the subject shapes their writers emit, and the verdict, timeline and day groups the dashboard (auditGroups.ts) and `loom audit document` (cli_audit.py) build from them. `{when}` stands for the verdict row's time as each surface prints it, and `{until}` for the case's `until`, the UTC day its restore window ends, as each surface prints a day; verdicts are built at `now`; a case's `matched` holds the hashes `audit.list` answers in `document_sha256s`.",
+  "now": "2026-12-16T00:00:00Z",
+  "kinds": {
+    "board-calls": "recording",
+    "weekly-planning": "recording",
+    "eng-chat": "slack"
+  },
+  "cases": [
+    {
+      "name": "removed then purged, a recording source",
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "knowledge.document.purged",
+          "actor": "worker:knowledge-document-purge",
+          "namespace": "legal",
+          "subject": {
+            "address_sha256": "5a751dbdcb7220597c17667c74d095d9746221ee017cdfae104f54f4da3fca8d",
+            "purge_cause": "store_deleted",
+            "pass_id": "p_9f2c41d07a3e"
+          }
+        },
+        {
+          "ts": "2026-12-02T02:00:00Z",
+          "event_type": "knowledge.document.removed",
+          "actor": "worker:knowledge-source-sync",
+          "namespace": "legal",
+          "subject": {
+            "address_sha256": "5a751dbdcb7220597c17667c74d095d9746221ee017cdfae104f54f4da3fca8d",
+            "item_time": "2026-11-04T15:00:00",
+            "item_type": "meeting_transcript",
+            "cause": "store_deleted",
+            "pass_id": "p_7d1e40b2c9f1",
+            "source": "board-calls"
+          }
+        }
+      ],
+      "sentence": "Deleted for good after deletion at Zoom on {when}, pass p_9f2c41d07a3e.",
+      "timeline": [
+        {
+          "label": "Purged",
+          "actor": "worker:knowledge-document-purge",
+          "cause": "deleted at Zoom",
+          "item_type": "meeting_transcript",
+          "item_time": "2026-11-04T15:00:00"
+        },
+        {
+          "label": "Deleted for good",
+          "actor": "worker:knowledge-source-sync",
+          "cause": "deleted at Zoom",
+          "item_type": "meeting_transcript",
+          "item_time": "2026-11-04T15:00:00"
+        }
+      ]
+    },
+    {
+      "name": "removed then purged, no kinds",
+      "kinds": {},
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "knowledge.document.purged",
+          "actor": "worker:knowledge-document-purge",
+          "namespace": "legal",
+          "subject": {
+            "address_sha256": "5a751dbdcb7220597c17667c74d095d9746221ee017cdfae104f54f4da3fca8d",
+            "purge_cause": "store_deleted",
+            "pass_id": "p_9f2c41d07a3e"
+          }
+        },
+        {
+          "ts": "2026-12-02T02:00:00Z",
+          "event_type": "knowledge.document.removed",
+          "actor": "worker:knowledge-source-sync",
+          "namespace": "legal",
+          "subject": {
+            "address_sha256": "5a751dbdcb7220597c17667c74d095d9746221ee017cdfae104f54f4da3fca8d",
+            "item_time": "2026-11-04T15:00:00",
+            "item_type": "meeting_transcript",
+            "cause": "store_deleted",
+            "pass_id": "p_7d1e40b2c9f1",
+            "source": "board-calls"
+          }
+        }
+      ],
+      "sentence": "Deleted for good after deletion at the source on {when}, pass p_9f2c41d07a3e.",
+      "timeline": [
+        {
+          "label": "Purged",
+          "actor": "worker:knowledge-document-purge",
+          "cause": "deleted at the source",
+          "item_type": "meeting_transcript",
+          "item_time": "2026-11-04T15:00:00"
+        },
+        {
+          "label": "Deleted for good",
+          "actor": "worker:knowledge-source-sync",
+          "cause": "deleted at the source",
+          "item_type": "meeting_transcript",
+          "item_time": "2026-11-04T15:00:00"
+        }
+      ]
+    },
+    {
+      "name": "purged only",
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "knowledge.document.purged",
+          "actor": "worker:knowledge-document-purge",
+          "namespace": "legal",
+          "subject": {
+            "address_sha256": "5a751dbdcb7220597c17667c74d095d9746221ee017cdfae104f54f4da3fca8d",
+            "purge_cause": "retention",
+            "pass_id": "p_9f2c41d07a3e"
+          }
+        }
+      ],
+      "sentence": "Deleted for good by the source's retention on {when}, pass p_9f2c41d07a3e.",
+      "timeline": [
+        {
+          "label": "Purged",
+          "actor": "worker:knowledge-document-purge",
+          "cause": "retention passed",
+          "item_type": "",
+          "item_time": ""
+        }
+      ]
+    },
+    {
+      "name": "an unknown purge cause",
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "knowledge.document.purged",
+          "actor": "worker:knowledge-document-purge",
+          "namespace": "legal",
+          "subject": {
+            "address_sha256": "5a751dbdcb7220597c17667c74d095d9746221ee017cdfae104f54f4da3fca8d",
+            "purge_cause": "mystery",
+            "pass_id": "p_9f2c41d07a3e"
+          }
+        }
+      ],
+      "sentence": "Deleted for good for privacy on {when}, pass p_9f2c41d07a3e.",
+      "timeline": [
+        {
+          "label": "Purged",
+          "actor": "worker:knowledge-document-purge",
+          "cause": "mystery",
+          "item_type": "",
+          "item_time": ""
+        }
+      ]
+    },
+    {
+      "name": "removed by retention",
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "knowledge.document.removed",
+          "actor": "worker:knowledge-source-sync",
+          "namespace": "legal",
+          "subject": {
+            "address_sha256": "5a751dbdcb7220597c17667c74d095d9746221ee017cdfae104f54f4da3fca8d",
+            "item_time": "2026-11-04T15:00:00",
+            "item_type": "meeting_transcript",
+            "cause": "retention",
+            "pass_id": "p_7d1e40b2c9f1",
+            "source": "weekly-planning"
+          }
+        }
+      ],
+      "sentence": "Deleted for good by the source's retention on {when}, pass p_7d1e40b2c9f1.",
+      "timeline": [
+        {
+          "label": "Deleted for good",
+          "actor": "worker:knowledge-source-sync",
+          "cause": "retention passed",
+          "item_type": "meeting_transcript",
+          "item_time": "2026-11-04T15:00:00"
+        }
+      ]
+    },
+    {
+      "name": "removed by a rule",
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "knowledge.document.removed",
+          "actor": "worker:knowledge-source-sync",
+          "namespace": "legal",
+          "subject": {
+            "address_sha256": "5a751dbdcb7220597c17667c74d095d9746221ee017cdfae104f54f4da3fca8d",
+            "item_time": "2026-11-04T15:00:00",
+            "item_type": "meeting_transcript",
+            "cause": "rule",
+            "pass_id": "p_7d1e40b2c9f1",
+            "source": "weekly-planning"
+          }
+        }
+      ],
+      "sentence": "Deleted for good by an exclusion rule on {when}, pass p_7d1e40b2c9f1.",
+      "timeline": [
+        {
+          "label": "Deleted for good",
+          "actor": "worker:knowledge-source-sync",
+          "cause": "matched an exclusion rule",
+          "item_type": "meeting_transcript",
+          "item_time": "2026-11-04T15:00:00"
+        }
+      ]
+    },
+    {
+      "name": "removed after a channel change",
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "knowledge.document.removed",
+          "actor": "worker:knowledge-source-sync",
+          "namespace": "legal",
+          "subject": {
+            "address_sha256": "f8ecb6c278d4277eb613927843787845f032123a97ff7ea049a4f1c1093a8713",
+            "item_time": "2026-11-28T10:04:00",
+            "item_type": "slack_thread",
+            "cause": "channel_change",
+            "pass_id": "p_7d1e40b2c9f1",
+            "source": "eng-chat"
+          }
+        }
+      ],
+      "sentence": "Deleted for good after a Slack channel change on {when}, pass p_7d1e40b2c9f1.",
+      "timeline": [
+        {
+          "label": "Deleted for good",
+          "actor": "worker:knowledge-source-sync",
+          "cause": "channel changed",
+          "item_type": "slack_thread",
+          "item_time": "2026-11-28T10:04:00"
+        }
+      ]
+    },
+    {
+      "name": "removed by the opt-out reaction",
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "knowledge.document.removed",
+          "actor": "worker:knowledge-source-sync",
+          "namespace": "legal",
+          "subject": {
+            "address_sha256": "f8ecb6c278d4277eb613927843787845f032123a97ff7ea049a4f1c1093a8713",
+            "item_time": "2026-11-28T10:04:00",
+            "item_type": "slack_thread",
+            "cause": "optout",
+            "pass_id": "p_7d1e40b2c9f1",
+            "source": "eng-chat"
+          }
+        }
+      ],
+      "sentence": "Deleted for good by the opt-out reaction on {when}, pass p_7d1e40b2c9f1.",
+      "timeline": [
+        {
+          "label": "Deleted for good",
+          "actor": "worker:knowledge-source-sync",
+          "cause": "opted out",
+          "item_type": "slack_thread",
+          "item_time": "2026-11-28T10:04:00"
+        }
+      ]
+    },
+    {
+      "name": "removed by an erasure",
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "knowledge.document.removed",
+          "actor": "worker:knowledge-source-sync",
+          "namespace": "legal",
+          "subject": {
+            "address_sha256": "5a751dbdcb7220597c17667c74d095d9746221ee017cdfae104f54f4da3fca8d",
+            "item_time": "2026-11-04T15:00:00",
+            "item_type": "meeting_transcript",
+            "cause": "erasure",
+            "pass_id": "p_7d1e40b2c9f1",
+            "source": "board-calls"
+          }
+        }
+      ],
+      "sentence": "Deleted for good by an erasure on {when}, pass p_7d1e40b2c9f1.",
+      "timeline": [
+        {
+          "label": "Deleted for good",
+          "actor": "worker:knowledge-source-sync",
+          "cause": "erased",
+          "item_type": "meeting_transcript",
+          "item_time": "2026-11-04T15:00:00"
+        }
+      ]
+    },
+    {
+      "name": "deferred, retention",
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "knowledge.document.deferred",
+          "actor": "worker:knowledge-source-sync",
+          "namespace": "legal",
+          "subject": {
+            "address_sha256": "5a751dbdcb7220597c17667c74d095d9746221ee017cdfae104f54f4da3fca8d",
+            "item_time": "2026-11-04T15:00:00",
+            "item_type": "meeting_transcript",
+            "cause": "retention",
+            "pass_id": "p_7d1e40b2c9f1",
+            "source": "board-calls"
+          }
+        }
+      ],
+      "sentence": "Deletion deferred by a legal hold on {when} (retention passed), pass p_7d1e40b2c9f1.",
+      "timeline": [
+        {
+          "label": "Deletion deferred by a legal hold",
+          "actor": "worker:knowledge-source-sync",
+          "cause": "retention passed",
+          "item_type": "meeting_transcript",
+          "item_time": "2026-11-04T15:00:00"
+        }
+      ]
+    },
+    {
+      "name": "deferred, deleted at Zoom",
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "knowledge.document.deferred",
+          "actor": "worker:knowledge-source-sync",
+          "namespace": "legal",
+          "subject": {
+            "address_sha256": "5a751dbdcb7220597c17667c74d095d9746221ee017cdfae104f54f4da3fca8d",
+            "item_time": "2026-11-04T15:00:00",
+            "item_type": "meeting_transcript",
+            "cause": "store_deleted",
+            "pass_id": "p_7d1e40b2c9f1",
+            "source": "board-calls"
+          }
+        }
+      ],
+      "sentence": "Deletion deferred by a legal hold on {when} (deleted at Zoom), pass p_7d1e40b2c9f1.",
+      "timeline": [
+        {
+          "label": "Deletion deferred by a legal hold",
+          "actor": "worker:knowledge-source-sync",
+          "cause": "deleted at Zoom",
+          "item_type": "meeting_transcript",
+          "item_time": "2026-11-04T15:00:00"
+        }
+      ]
+    },
+    {
+      "name": "deferred, no cause",
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "knowledge.document.deferred",
+          "actor": "worker:knowledge-source-sync",
+          "namespace": "legal",
+          "subject": {
+            "address_sha256": "5a751dbdcb7220597c17667c74d095d9746221ee017cdfae104f54f4da3fca8d",
+            "item_time": "2026-11-04T15:00:00",
+            "item_type": "meeting_transcript",
+            "cause": "",
+            "pass_id": "p_7d1e40b2c9f1",
+            "source": "board-calls"
+          }
+        }
+      ],
+      "sentence": "Deletion deferred by a legal hold on {when}, pass p_7d1e40b2c9f1.",
+      "timeline": [
+        {
+          "label": "Deletion deferred by a legal hold",
+          "actor": "worker:knowledge-source-sync",
+          "cause": "",
+          "item_type": "meeting_transcript",
+          "item_time": "2026-11-04T15:00:00"
+        }
+      ]
+    },
+    {
+      "name": "rewritten, words removed",
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "knowledge.document.rewritten",
+          "actor": "worker:erasure",
+          "namespace": "legal",
+          "subject": {
+            "address_sha256": "5a751dbdcb7220597c17667c74d095d9746221ee017cdfae104f54f4da3fca8d",
+            "cause": "erasure",
+            "erasure_id": "e_51c2",
+            "turns": 3,
+            "participants": 1,
+            "retitled": false
+          }
+        }
+      ],
+      "sentence": "A person's words were removed from it by a speaker erasure on {when}.",
+      "timeline": [
+        {
+          "label": "Rewritten by a speaker erasure",
+          "actor": "worker:erasure",
+          "cause": "",
+          "item_type": "",
+          "item_time": ""
+        }
+      ]
+    },
+    {
+      "name": "rewritten, participant list only",
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "knowledge.document.rewritten",
+          "actor": "worker:erasure",
+          "namespace": "legal",
+          "subject": {
+            "address_sha256": "5a751dbdcb7220597c17667c74d095d9746221ee017cdfae104f54f4da3fca8d",
+            "cause": "erasure",
+            "erasure_id": "e_51c2",
+            "turns": 0,
+            "participants": 1,
+            "retitled": false
+          }
+        }
+      ],
+      "sentence": "A person was removed from its participant list by a speaker erasure on {when}.",
+      "timeline": [
+        {
+          "label": "Rewritten by a speaker erasure",
+          "actor": "worker:erasure",
+          "cause": "",
+          "item_type": "",
+          "item_time": ""
+        }
+      ]
+    },
+    {
+      "name": "a waiting erasure finished",
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "erasure.hold_wait.finished",
+          "actor": "worker:knowledge-source-sync",
+          "namespace": "legal",
+          "subject": {
+            "erasure_id": "e_51c2",
+            "address_sha256": "5a751dbdcb7220597c17667c74d095d9746221ee017cdfae104f54f4da3fca8d",
+            "scope_type": "speaker"
+          }
+        }
+      ],
+      "sentence": "An erasure that waited for a legal hold finished on {when}.",
+      "timeline": [
+        {
+          "label": "Waiting erasure finished",
+          "actor": "worker:knowledge-source-sync",
+          "cause": "",
+          "item_type": "",
+          "item_time": ""
+        }
+      ]
+    },
+    {
+      "name": "retired by an exclusion",
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "knowledge.delete",
+          "actor": "human:ana@acme.com",
+          "namespace": "legal",
+          "subject": {
+            "source_id": "6f1c2b9e-0d4a-4f5e-9b7a-2c3d4e5f6a7b",
+            "source_name": "board-calls",
+            "documents": 1,
+            "reason": "excluded",
+            "address_sha256s": [
+              "5a751dbdcb7220597c17667c74d095d9746221ee017cdfae104f54f4da3fca8d"
+            ]
+          }
+        }
+      ],
+      "sentence": "Excluded from board-calls on {when}; restorable until {until}.",
+      "until": "2027-03-02",
+      "timeline": [
+        {
+          "label": "Deleted",
+          "actor": "ana@acme.com",
+          "cause": "",
+          "item_type": "",
+          "item_time": ""
+        }
+      ]
+    },
+    {
+      "name": "retired with its source",
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "knowledge.delete",
+          "actor": "human:ana@acme.com",
+          "namespace": "legal",
+          "subject": {
+            "source_id": "6f1c2b9e-0d4a-4f5e-9b7a-2c3d4e5f6a7b",
+            "source_name": "board-calls",
+            "documents": 1,
+            "reason": "removed",
+            "address_sha256s": [
+              "5a751dbdcb7220597c17667c74d095d9746221ee017cdfae104f54f4da3fca8d"
+            ]
+          }
+        }
+      ],
+      "sentence": "Retired with its source on {when}; restorable until {until}.",
+      "until": "2027-03-02",
+      "timeline": [
+        {
+          "label": "Deleted",
+          "actor": "ana@acme.com",
+          "cause": "",
+          "item_type": "",
+          "item_time": ""
+        }
+      ]
+    },
+    {
+      "name": "retired, its copy expired",
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "knowledge.delete",
+          "actor": "worker:knowledge-source-sync",
+          "namespace": "legal",
+          "subject": {
+            "source_id": "6f1c2b9e-0d4a-4f5e-9b7a-2c3d4e5f6a7b",
+            "source_name": "board-calls",
+            "documents": 1,
+            "reason": "expired",
+            "address_sha256s": [
+              "5a751dbdcb7220597c17667c74d095d9746221ee017cdfae104f54f4da3fca8d"
+            ]
+          }
+        }
+      ],
+      "sentence": "Retired on {when} (copy expired); restorable until {until}.",
+      "until": "2027-03-02",
+      "timeline": [
+        {
+          "label": "Deleted",
+          "actor": "worker:knowledge-source-sync",
+          "cause": "",
+          "item_type": "",
+          "item_time": ""
+        }
+      ]
+    },
+    {
+      "name": "retired, gone from the store",
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "knowledge.delete",
+          "actor": "worker:knowledge-source-sync",
+          "namespace": "legal",
+          "subject": {
+            "source_id": "6f1c2b9e-0d4a-4f5e-9b7a-2c3d4e5f6a7b",
+            "source_name": "board-calls",
+            "documents": 1,
+            "reason": "reported",
+            "address_sha256s": [
+              "5a751dbdcb7220597c17667c74d095d9746221ee017cdfae104f54f4da3fca8d"
+            ]
+          }
+        }
+      ],
+      "sentence": "Retired on {when} because the store no longer has it; restorable until {until}.",
+      "until": "2027-03-02",
+      "timeline": [
+        {
+          "label": "Deleted",
+          "actor": "worker:knowledge-source-sync",
+          "cause": "",
+          "item_type": "",
+          "item_time": ""
+        }
+      ]
+    },
+    {
+      "name": "deleted after its legal hold was released",
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "knowledge.delete",
+          "actor": "worker:knowledge-source-sync",
+          "namespace": "legal",
+          "subject": {
+            "source_name": "board-calls",
+            "documents": 2,
+            "reason": "legal_hold_released",
+            "pass_id": "p_3a8b52e61d04",
+            "address_sha256s": [
+              "5a751dbdcb7220597c17667c74d095d9746221ee017cdfae104f54f4da3fca8d",
+              "c8945dda0f831d06b9f38fea1f24a0f922d9173c922ecb0f2f44693288fc8993"
+            ]
+          }
+        },
+        {
+          "ts": "2026-12-02T02:00:00Z",
+          "event_type": "knowledge.document.deferred",
+          "actor": "worker:knowledge-source-sync",
+          "namespace": "legal",
+          "subject": {
+            "address_sha256": "5a751dbdcb7220597c17667c74d095d9746221ee017cdfae104f54f4da3fca8d",
+            "item_time": "2026-11-04T15:00:00",
+            "item_type": "meeting_transcript",
+            "cause": "retention",
+            "pass_id": "p_7d1e40b2c9f1",
+            "source": "board-calls"
+          }
+        }
+      ],
+      "sentence": "Deleted after its legal hold was released on {when}, pass p_3a8b52e61d04; restorable until {until}.",
+      "until": "2027-03-02",
+      "timeline": [
+        {
+          "label": "Deleted",
+          "actor": "worker:knowledge-source-sync",
+          "cause": "",
+          "item_type": "",
+          "item_time": ""
+        },
+        {
+          "label": "Deletion deferred by a legal hold",
+          "actor": "worker:knowledge-source-sync",
+          "cause": "retention passed",
+          "item_type": "meeting_transcript",
+          "item_time": "2026-11-04T15:00:00"
+        }
+      ]
+    },
+    {
+      "name": "retired because the store no longer has it",
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "knowledge.delete",
+          "actor": "worker:knowledge-source-sync",
+          "namespace": "legal",
+          "subject": {
+            "org": "acme",
+            "namespace": "legal",
+            "source_uri": "https://drive.google.com/file/d/1AbC/view",
+            "expected_revision": null
+          }
+        }
+      ],
+      "sentence": "Retired on {when} because the store no longer has it; restorable until {until}.",
+      "until": "2027-03-02",
+      "timeline": [
+        {
+          "label": "Deleted",
+          "actor": "worker:knowledge-source-sync",
+          "cause": "",
+          "item_type": "",
+          "item_time": ""
+        }
+      ]
+    },
+    {
+      "name": "deleted by a person",
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "knowledge.delete",
+          "actor": "human:ana@acme.com",
+          "namespace": "legal",
+          "subject": {
+            "org": "acme",
+            "namespace": "legal",
+            "source_uri": "https://drive.google.com/file/d/1AbC/view",
+            "expected_revision": null
+          }
+        }
+      ],
+      "sentence": "Deleted on {when} by ana@acme.com; restorable until {until}.",
+      "until": "2027-03-02",
+      "timeline": [
+        {
+          "label": "Deleted",
+          "actor": "ana@acme.com",
+          "cause": "",
+          "item_type": "",
+          "item_time": ""
+        }
+      ]
+    },
+    {
+      "name": "deleted by a process on the last day of its restore window",
+      "rows": [
+        {
+          "ts": "2026-09-18T06:00:00Z",
+          "event_type": "knowledge.delete",
+          "actor": "process:ci-bot",
+          "namespace": "legal",
+          "subject": {
+            "org": "acme",
+            "namespace": "legal",
+            "source_uri": "https://drive.google.com/file/d/1AbC/view",
+            "expected_revision": null
+          }
+        }
+      ],
+      "sentence": "Deleted on {when} by ci-bot (process); restorable until {until}.",
+      "until": "2026-12-16",
+      "timeline": [
+        {
+          "label": "Deleted",
+          "actor": "ci-bot (process)",
+          "cause": "",
+          "item_type": "",
+          "item_time": ""
+        }
+      ]
+    },
+    {
+      "name": "deleted by a person a day past its restore window",
+      "rows": [
+        {
+          "ts": "2026-09-17T18:00:00Z",
+          "event_type": "knowledge.delete",
+          "actor": "human:ana@acme.com",
+          "namespace": "legal",
+          "subject": {
+            "org": "acme",
+            "namespace": "legal",
+            "source_uri": "https://drive.google.com/file/d/1AbC/view",
+            "expected_revision": null
+          }
+        }
+      ],
+      "sentence": "Deleted on {when} by ana@acme.com; no longer restorable.",
+      "timeline": [
+        {
+          "label": "Deleted",
+          "actor": "ana@acme.com",
+          "cause": "",
+          "item_type": "",
+          "item_time": ""
+        }
+      ]
+    },
+    {
+      "name": "bulk deleted by a person",
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "knowledge.bulk_delete",
+          "actor": "human:ana@acme.com",
+          "namespace": "legal",
+          "subject": {
+            "org": "acme",
+            "namespace": "legal",
+            "source_uris": [
+              "https://drive.google.com/file/d/1AbC/view"
+            ]
+          }
+        }
+      ],
+      "sentence": "Deleted on {when} by ana@acme.com; restorable until {until}.",
+      "until": "2027-03-02",
+      "timeline": [
+        {
+          "label": "Deleted",
+          "actor": "ana@acme.com",
+          "cause": "",
+          "item_type": "",
+          "item_time": ""
+        }
+      ]
+    },
+    {
+      "name": "moved",
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "knowledge.move",
+          "actor": "human:ana@acme.com",
+          "namespace": "eng-archive",
+          "subject": {
+            "from_namespace": "legal",
+            "source_uris": [
+              "https://drive.google.com/file/d/1AbC/view"
+            ]
+          }
+        }
+      ],
+      "sentence": "Moved to eng-archive on {when} by ana@acme.com.",
+      "timeline": [
+        {
+          "label": "Moved",
+          "actor": "ana@acme.com",
+          "cause": "",
+          "item_type": "",
+          "item_time": ""
+        }
+      ]
+    },
+    {
+      "name": "excluded from its source",
+      "matched": [
+        "33aab98c3dec64180ab209683cbb3cd622d28a42d0e3a685ba2e3f8ba96a05f5"
+      ],
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "knowledge.source.exclude",
+          "actor": "human:ana@acme.com",
+          "namespace": "legal",
+          "subject": {
+            "org": "acme",
+            "namespace": "legal",
+            "name": "board-calls",
+            "add": 1,
+            "remove": 0,
+            "excluded": 3,
+            "retired": 1,
+            "address_sha256s": [
+              "33aab98c3dec64180ab209683cbb3cd622d28a42d0e3a685ba2e3f8ba96a05f5"
+            ],
+            "released_sha256s": []
+          }
+        }
+      ],
+      "sentence": "Excluded from board-calls on {when} by ana@acme.com; restorable until {until}.",
+      "until": "2027-03-02",
+      "timeline": [
+        {
+          "label": "Excluded from its source",
+          "actor": "ana@acme.com",
+          "cause": "",
+          "item_type": "",
+          "item_time": ""
+        }
+      ]
+    },
+    {
+      "name": "let back in",
+      "matched": [
+        "33aab98c3dec64180ab209683cbb3cd622d28a42d0e3a685ba2e3f8ba96a05f5"
+      ],
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "knowledge.source.exclude",
+          "actor": "human:ana@acme.com",
+          "namespace": "legal",
+          "subject": {
+            "org": "acme",
+            "namespace": "legal",
+            "name": "board-calls",
+            "add": 0,
+            "remove": 1,
+            "excluded": 3,
+            "retired": 0,
+            "address_sha256s": [],
+            "released_sha256s": [
+              "33aab98c3dec64180ab209683cbb3cd622d28a42d0e3a685ba2e3f8ba96a05f5"
+            ]
+          }
+        },
+        {
+          "ts": "2026-12-02T02:00:00Z",
+          "event_type": "knowledge.source.exclude",
+          "actor": "human:ana@acme.com",
+          "namespace": "legal",
+          "subject": {
+            "org": "acme",
+            "namespace": "legal",
+            "name": "board-calls",
+            "add": 1,
+            "remove": 0,
+            "excluded": 3,
+            "retired": 1,
+            "address_sha256s": [
+              "33aab98c3dec64180ab209683cbb3cd622d28a42d0e3a685ba2e3f8ba96a05f5"
+            ],
+            "released_sha256s": []
+          }
+        }
+      ],
+      "sentence": "Let back in on {when} by ana@acme.com.",
+      "timeline": [
+        {
+          "label": "Let back in",
+          "actor": "ana@acme.com",
+          "cause": "",
+          "item_type": "",
+          "item_time": ""
+        },
+        {
+          "label": "Excluded from its source",
+          "actor": "ana@acme.com",
+          "cause": "",
+          "item_type": "",
+          "item_time": ""
+        }
+      ]
+    },
+    {
+      "name": "one exclusion call, checked for the document it let back in",
+      "matched": [
+        "adab8e1f1ada86e57e6993483790ac6bd64f74515bd6818f5ed0d019dc998be7"
+      ],
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "knowledge.source.exclude",
+          "actor": "human:ana@acme.com",
+          "namespace": "legal",
+          "subject": {
+            "org": "acme",
+            "namespace": "legal",
+            "name": "board-calls",
+            "add": 1,
+            "remove": 1,
+            "excluded": 3,
+            "retired": 1,
+            "address_sha256s": [
+              "1c672acd8131a6f107f79a01dc430940a51699fdf189710f74ec5b870fb7a1de"
+            ],
+            "released_sha256s": [
+              "adab8e1f1ada86e57e6993483790ac6bd64f74515bd6818f5ed0d019dc998be7"
+            ]
+          }
+        }
+      ],
+      "sentence": "Let back in on {when} by ana@acme.com.",
+      "timeline": [
+        {
+          "label": "Let back in",
+          "actor": "ana@acme.com",
+          "cause": "",
+          "item_type": "",
+          "item_time": ""
+        }
+      ]
+    },
+    {
+      "name": "one exclusion call, checked for the document it excluded",
+      "matched": [
+        "1c672acd8131a6f107f79a01dc430940a51699fdf189710f74ec5b870fb7a1de"
+      ],
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "knowledge.source.exclude",
+          "actor": "human:ana@acme.com",
+          "namespace": "legal",
+          "subject": {
+            "org": "acme",
+            "namespace": "legal",
+            "name": "board-calls",
+            "add": 1,
+            "remove": 1,
+            "excluded": 3,
+            "retired": 1,
+            "address_sha256s": [
+              "1c672acd8131a6f107f79a01dc430940a51699fdf189710f74ec5b870fb7a1de"
+            ],
+            "released_sha256s": [
+              "adab8e1f1ada86e57e6993483790ac6bd64f74515bd6818f5ed0d019dc998be7"
+            ]
+          }
+        }
+      ],
+      "sentence": "Excluded from board-calls on {when} by ana@acme.com; restorable until {until}.",
+      "until": "2027-03-02",
+      "timeline": [
+        {
+          "label": "Excluded from its source",
+          "actor": "ana@acme.com",
+          "cause": "",
+          "item_type": "",
+          "item_time": ""
+        }
+      ]
+    },
+    {
+      "name": "restored",
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "knowledge.restore",
+          "actor": "human:ana@acme.com",
+          "namespace": "legal",
+          "subject": {
+            "org": "acme",
+            "namespace": "legal",
+            "source_uri": "https://drive.google.com/file/d/1AbC/view",
+            "revision": 4,
+            "deleted_at": "2026-12-01T09:00:00+00:00",
+            "restored_version": 9
+          }
+        }
+      ],
+      "sentence": "Restored on {when} by ana@acme.com.",
+      "timeline": [
+        {
+          "label": "Restored",
+          "actor": "ana@acme.com",
+          "cause": "",
+          "item_type": "",
+          "item_time": ""
+        }
+      ]
+    },
+    {
+      "name": "a refused restore after a delete",
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "knowledge.restore",
+          "actor": "human:ana@acme.com",
+          "namespace": "legal",
+          "subject": {
+            "org": "acme",
+            "namespace": "legal",
+            "source_uri": "https://drive.google.com/file/d/1AbC/view",
+            "if_revision": null,
+            "restored": false,
+            "reason": "window_passed"
+          }
+        },
+        {
+          "ts": "2026-09-01T02:00:00Z",
+          "event_type": "knowledge.delete",
+          "actor": "human:ana@acme.com",
+          "namespace": "legal",
+          "subject": {
+            "org": "acme",
+            "namespace": "legal",
+            "source_uri": "https://drive.google.com/file/d/1AbC/view",
+            "expected_revision": null
+          }
+        }
+      ],
+      "sentence": "Deleted on {when} by ana@acme.com; no longer restorable.",
+      "verdict_ts": "2026-09-01T02:00:00Z",
+      "timeline": [
+        {
+          "label": "Restore refused",
+          "actor": "ana@acme.com",
+          "cause": "",
+          "item_type": "",
+          "item_time": ""
+        },
+        {
+          "label": "Deleted",
+          "actor": "ana@acme.com",
+          "cause": "",
+          "item_type": "",
+          "item_time": ""
+        }
+      ]
+    },
+    {
+      "name": "a preview newer than a removal",
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "knowledge.source.exclude",
+          "actor": "human:ana@acme.com",
+          "namespace": "legal",
+          "subject": {
+            "org": "acme",
+            "namespace": "legal",
+            "name": "board-calls",
+            "add": 1,
+            "remove": 0,
+            "excluded": 3,
+            "retired": 1,
+            "address_sha256s": [
+              "5a751dbdcb7220597c17667c74d095d9746221ee017cdfae104f54f4da3fca8d"
+            ],
+            "released_sha256s": [],
+            "dry_run": true
+          }
+        },
+        {
+          "ts": "2026-12-02T02:00:00Z",
+          "event_type": "knowledge.document.removed",
+          "actor": "worker:knowledge-source-sync",
+          "namespace": "legal",
+          "subject": {
+            "address_sha256": "5a751dbdcb7220597c17667c74d095d9746221ee017cdfae104f54f4da3fca8d",
+            "item_time": "2026-11-04T15:00:00",
+            "item_type": "meeting_transcript",
+            "cause": "retention",
+            "pass_id": "p_7d1e40b2c9f1",
+            "source": "board-calls"
+          }
+        }
+      ],
+      "sentence": "Deleted for good by the source's retention on {when}, pass p_7d1e40b2c9f1.",
+      "verdict_ts": "2026-12-02T02:00:00Z",
+      "timeline": [
+        {
+          "label": "Deleted for good",
+          "actor": "worker:knowledge-source-sync",
+          "cause": "retention passed",
+          "item_type": "meeting_transcript",
+          "item_time": "2026-11-04T15:00:00"
+        }
+      ]
+    },
+    {
+      "name": "only previews",
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "knowledge.source.exclude",
+          "actor": "human:ana@acme.com",
+          "namespace": "legal",
+          "subject": {
+            "action": "preview",
+            "address_sha256s": [
+              "5a751dbdcb7220597c17667c74d095d9746221ee017cdfae104f54f4da3fca8d"
+            ],
+            "released_sha256s": []
+          }
+        }
+      ],
+      "sentence": null,
+      "timeline": []
+    },
+    {
+      "name": "no rows",
+      "rows": [],
+      "sentence": null,
+      "timeline": []
+    }
+  ],
+  "day": {
+    "source": "board-calls",
+    "day": "2026-11-04",
+    "rows": [
+      {
+        "ts": "2026-12-03T14:12:00Z",
+        "event_type": "knowledge.document.purged",
+        "actor": "worker:knowledge-document-purge",
+        "namespace": "legal",
+        "subject": {
+          "address_sha256": "eaa09ff293dd9ac59652f47be5f27b98103e3c956e319a1ef498c5b79d2fa8cf",
+          "purge_cause": "retention",
+          "pass_id": "p_9f2c41d07a3e"
+        }
+      },
+      {
+        "ts": "2026-12-03T09:00:00Z",
+        "event_type": "knowledge.delete",
+        "actor": "worker:knowledge-source-sync",
+        "namespace": "legal",
+        "subject": {
+          "source_name": "board-calls",
+          "documents": 2,
+          "reason": "legal_hold_released",
+          "pass_id": "p_3a8b52e61d04",
+          "address_sha256s": [
+            "088de0da1f3175c51d5aa980e0331bab4eb9acf9aa101d9533c1ee56cd004e7d",
+            "c8945dda0f831d06b9f38fea1f24a0f922d9173c922ecb0f2f44693288fc8993"
+          ]
+        }
+      },
+      {
+        "ts": "2026-12-02T02:00:00Z",
+        "event_type": "knowledge.document.removed",
+        "actor": "worker:knowledge-source-sync",
+        "namespace": "legal",
+        "subject": {
+          "address_sha256": "eaa09ff293dd9ac59652f47be5f27b98103e3c956e319a1ef498c5b79d2fa8cf",
+          "item_time": "2026-11-04T15:00:00",
+          "item_type": "meeting_transcript",
+          "cause": "retention",
+          "pass_id": "p_7d1e40b2c9f1",
+          "source": "board-calls"
+        }
+      },
+      {
+        "ts": "2026-11-30T02:00:00Z",
+        "event_type": "knowledge.document.deferred",
+        "actor": "worker:knowledge-source-sync",
+        "namespace": "legal",
+        "subject": {
+          "address_sha256": "088de0da1f3175c51d5aa980e0331bab4eb9acf9aa101d9533c1ee56cd004e7d",
+          "item_time": "2026-11-04T09:30:00",
+          "item_type": "meeting_transcript",
+          "cause": "retention",
+          "pass_id": "p_7d1e40b2c9f1",
+          "source": "board-calls"
+        }
+      }
+    ],
+    "groups": [
+      {
+        "address_sha256": "088de0da1f3175c51d5aa980e0331bab4eb9acf9aa101d9533c1ee56cd004e7d",
+        "item_time": "2026-11-04T09:30:00",
+        "sentence": "Deleted after its legal hold was released on {when}, pass p_3a8b52e61d04; restorable until {until}.",
+        "until": "2027-03-02",
+        "timeline": [
+          {
+            "label": "Deleted",
+            "actor": "worker:knowledge-source-sync",
+            "cause": "",
+            "item_type": "",
+            "item_time": ""
+          },
+          {
+            "label": "Deletion deferred by a legal hold",
+            "actor": "worker:knowledge-source-sync",
+            "cause": "retention passed",
+            "item_type": "meeting_transcript",
+            "item_time": "2026-11-04T09:30:00"
+          }
+        ]
+      },
+      {
+        "address_sha256": "eaa09ff293dd9ac59652f47be5f27b98103e3c956e319a1ef498c5b79d2fa8cf",
+        "item_time": "2026-11-04T15:00:00",
+        "sentence": "Deleted for good by the source's retention on {when}, pass p_9f2c41d07a3e.",
+        "timeline": [
+          {
+            "label": "Purged",
+            "actor": "worker:knowledge-document-purge",
+            "cause": "retention passed",
+            "item_type": "meeting_transcript",
+            "item_time": "2026-11-04T15:00:00"
+          },
+          {
+            "label": "Deleted for good",
+            "actor": "worker:knowledge-source-sync",
+            "cause": "retention passed",
+            "item_type": "meeting_transcript",
+            "item_time": "2026-11-04T15:00:00"
+          }
+        ]
+      }
+    ]
+  },
+  "zoom_links": [
+    [
+      "https://acme.zoom.us/rec/share/abc",
+      true
+    ],
+    [
+      "https://zoom.us/j/95216734012",
+      true
+    ],
+    [
+      "acme.zoom.us/rec/share/abc",
+      true
+    ],
+    [
+      "https://api.zoom.us/v2/meetings/kJ8xQ2==/recordings",
+      false
+    ],
+    [
+      "https://docs.google.com/document/d/1AbC/edit",
+      false
+    ],
+    [
+      "https://notzoom.us/j/1",
+      false
+    ],
+    [
+      "docs://contract.pdf",
+      false
+    ]
+  ]
+}

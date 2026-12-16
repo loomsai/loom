@@ -1,0 +1,158 @@
+{
+  "description": "Op name vectors: a client that takes an op name by value posts a name of two or more parts joined by a dot, each part an ASCII letter followed by ASCII letters, digits and underscores, to /v1/<op>, and refuses every other name before a request is built. A refusal's text is the vector's text: it repeats a name of 1 to 64 characters, each U+0020 to U+007E, and holds 'the op name given' in place of any other name.",
+  "vectors": [
+    { "name": "two-parts", "op": "memory.get", "sent": true },
+    { "name": "three-parts-and-an-underscore", "op": "knowledge.source.worker_assign_preview", "sent": true },
+    { "name": "upper-case-and-a-digit", "op": "Memory.Get2", "sent": true },
+    { "name": "not-in-the-generated-table", "op": "future.op", "sent": true },
+    {
+      "name": "longer-than-64",
+      "op": "memory.xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "sent": true
+    },
+    { "name": "one-part", "op": "memory", "sent": false, "text": "memory: not an op name a request can carry" },
+    {
+      "name": "empty-last-part",
+      "op": "memory.",
+      "sent": false,
+      "text": "memory.: not an op name a request can carry"
+    },
+    { "name": "empty-first-part", "op": ".get", "sent": false, "text": ".get: not an op name a request can carry" },
+    {
+      "name": "empty-middle-part",
+      "op": "memory..get",
+      "sent": false,
+      "text": "memory..get: not an op name a request can carry"
+    },
+    { "name": "two-dots", "op": "..", "sent": false, "text": "..: not an op name a request can carry" },
+    {
+      "name": "part-starts-with-a-digit",
+      "op": "memory.9get",
+      "sent": false,
+      "text": "memory.9get: not an op name a request can carry"
+    },
+    {
+      "name": "part-starts-with-an-underscore",
+      "op": "memory._get",
+      "sent": false,
+      "text": "memory._get: not an op name a request can carry"
+    },
+    {
+      "name": "hyphen",
+      "op": "memory.get-all",
+      "sent": false,
+      "text": "memory.get-all: not an op name a request can carry"
+    },
+    { "name": "slash", "op": "memory/get", "sent": false, "text": "memory/get: not an op name a request can carry" },
+    {
+      "name": "two-dots-and-a-slash",
+      "op": "../memory.set",
+      "sent": false,
+      "text": "../memory.set: not an op name a request can carry"
+    },
+    {
+      "name": "question-mark",
+      "op": "memory.get?x=1",
+      "sent": false,
+      "text": "memory.get?x=1: not an op name a request can carry"
+    },
+    {
+      "name": "number-sign",
+      "op": "memory.get#frag",
+      "sent": false,
+      "text": "memory.get#frag: not an op name a request can carry"
+    },
+    {
+      "name": "percent-sign",
+      "op": "memory.get%",
+      "sent": false,
+      "text": "memory.get%: not an op name a request can carry"
+    },
+    {
+      "name": "percent-escape",
+      "op": "memory.g%65t",
+      "sent": false,
+      "text": "memory.g%65t: not an op name a request can carry"
+    },
+    { "name": "space", "op": "memory get", "sent": false, "text": "memory get: not an op name a request can carry" },
+    {
+      "name": "space-at-start",
+      "op": " memory.get",
+      "sent": false,
+      "text": " memory.get: not an op name a request can carry"
+    },
+    {
+      "name": "space-at-end",
+      "op": "memory.get ",
+      "sent": false,
+      "text": "memory.get : not an op name a request can carry"
+    },
+    {
+      "name": "64-characters",
+      "op": "memory get xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "sent": false,
+      "text": "memory get xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: not an op name a request can carry"
+    },
+    { "name": "empty", "op": "", "sent": false, "text": "the op name given: not an op name a request can carry" },
+    {
+      "name": "65-characters",
+      "op": "memory get xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "sent": false,
+      "text": "the op name given: not an op name a request can carry"
+    },
+    {
+      "name": "line-break-at-end",
+      "op": "memory.get\n",
+      "sent": false,
+      "text": "the op name given: not an op name a request can carry"
+    },
+    {
+      "name": "two-lines-each-a-name",
+      "op": "memory.get\nmemory.set",
+      "sent": false,
+      "text": "the op name given: not an op name a request can carry"
+    },
+    {
+      "name": "tab",
+      "op": "memory\tget",
+      "sent": false,
+      "text": "the op name given: not an op name a request can carry"
+    },
+    {
+      "name": "escape-character",
+      "op": "memory.get\u001b[0m",
+      "sent": false,
+      "text": "the op name given: not an op name a request can carry"
+    },
+    {
+      "name": "nul-character",
+      "op": "memory.get\u0000",
+      "sent": false,
+      "text": "the op name given: not an op name a request can carry"
+    },
+    {
+      "name": "delete-character",
+      "op": "memory.get\u007f",
+      "sent": false,
+      "text": "the op name given: not an op name a request can carry"
+    },
+    {
+      "name": "non-ascii-letter",
+      "op": "memory.g\u00e9t",
+      "sent": false,
+      "text": "the op name given: not an op name a request can carry"
+    },
+    {
+      "name": "kelvin-sign",
+      "op": "memory.\u212aeys",
+      "sent": false,
+      "text": "the op name given: not an op name a request can carry"
+    },
+    {
+      "name": "non-ascii-digit",
+      "op": "memory.get\u0661",
+      "sent": false,
+      "text": "the op name given: not an op name a request can carry"
+    }
+  ]
+}

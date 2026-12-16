@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from server.core.errors import NotFoundError
+from server.core.errors import NotFoundError, ValidationError
 
 
 def _value(
@@ -89,6 +89,10 @@ def test_match_labels_status_and_lists_candidates_last(monkeypatch: pytest.Monke
     )
     assert [m.memory_key for m in out.matches] == ["p:auth", "p:run", "p:tpl", "p:mined"]
     assert [m.status for m in out.matches] == ["authored", "exercised", "template", "candidate"]
+    assert [
+        match["use_guidance"]["lifecycle"]["procedure_status"]
+        for match in out.model_dump()["matches"]
+    ] == ["authored", "exercised", "template", "candidate"]
 
     out = asyncio.run(
         handle_procedure_match(
@@ -108,6 +112,27 @@ def test_match_never_returns_a_high_procedure(monkeypatch: pytest.MonkeyPatch) -
     out = asyncio.run(
         handle_procedure_match(ProcedureMatchInput(org="o", namespace="ns", situation="x"))
     )
+    assert [m.memory_key for m in out.matches] == ["p:auth"]
+
+
+def test_match_sent_an_empty_user_reads_the_row_add_stored_under_the_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`procedure.add` stores its row under `-` for a request that sends an empty user
+    or session, so a match sent the same reads the candidates' rows under `-`: a lookup
+    under the empty string finds no row and the match answers nothing."""
+    from server.memory.api.models_procedure import ProcedureMatchInput
+    from server.memory.app.procedure import handle_procedure_match
+
+    _stub_search_and_bulk(monkeypatch, {}, ["p:auth"])
+
+    async def _rows(ident: Any, keys: list[str], **_: Any) -> list[Any]:
+        stored = (ident.user_id, ident.session_id) == ("-", "-")
+        return [NS(memory_key=k, value=_value("auth"), expires_at=None) for k in keys if stored]
+
+    monkeypatch.setattr("server.memory.store.get_many_by_keys", _rows)
+    sent = ProcedureMatchInput(org="o", namespace="ns", situation="x", user_id="", session_id="")
+    out = asyncio.run(handle_procedure_match(sent))
     assert [m.memory_key for m in out.matches] == ["p:auth"]
 
 
@@ -147,7 +172,13 @@ def test_locate_reads_graph_and_renders_neighbourhood(monkeypatch: pytest.Monkey
 
     async def _get(inp: Any) -> Any:
         assert inp.memory_key == "p:ship"
-        return NS(value=_value("ship", total=2, ok=2, graph=graph), content_sha256="h")
+        return NS(
+            value=_value("ship", total=2, ok=2, graph=graph),
+            content_sha256="h",
+            agent=inp.agent,
+            user_id=inp.user_id,
+            session_id=inp.session_id,
+        )
 
     monkeypatch.setattr("server.memory.app.handlers.handle_memory_get", _get)
 
@@ -182,7 +213,13 @@ def _ledger_fixture(monkeypatch: pytest.MonkeyPatch, row_value: dict[str, Any]) 
     rec: dict[str, Any] = {"inserted": [], "sets": [], "unfolded": []}
 
     async def _get(inp: Any) -> Any:
-        return NS(value=row_value, content_sha256="h")
+        return NS(
+            value=row_value,
+            content_sha256="h",
+            agent=inp.agent,
+            user_id=inp.user_id,
+            session_id=inp.session_id,
+        )
 
     async def _set(inp: Any) -> Any:
         rec["sets"].append(inp.value)
@@ -347,8 +384,269 @@ def test_revise_opens_a_gated_revision_and_carries_stats(monkeypatch: pytest.Mon
     assert row["graph"]["edges"][0]["ok_weight"] == 2.0  # carried onto the unchanged edge
     assert row["revisions"][-1]["outcome"] == "pending"
 
-    # A second proposal while one is pending is refused.
-    with pytest.raises(ValueError, match="already pending"):
+    # A second proposal while one is under test supersedes it: it serves at once and is
+    # judged against the accepted revision 1, not the superseded revision 2.
+    other = _graph_ab()
+    other["nodes"].append({"id": "n4", "text": "check"})
+    other["edges"].append({"src": "n2", "dst": "n4"})
+    out2 = asyncio.run(
+        handle_procedure_revise(
+            ProcedureReviseInput(
+                org="o", namespace="ns", memory_key="p:ship", graph=other, reason="typo"
+            )
+        )
+    )
+    assert (out2.prior_revision, out2.revision, out2.outcome) == (1, 3, "superseded")
+    assert out2.steps == ["a", "b", "check"]
+    assert row["revision"] == 3
+    assert row["pending_revision"]["prior_revision"] == 1
+    assert [n["id"] for n in row["pending_revision"]["graph"]["nodes"]] == ["n1", "n2"]
+    assert [(r["revision"], r["outcome"]) for r in row["revisions"][-2:]] == [
+        (2, "superseded"),
+        (3, "pending"),
+    ]
+
+
+def test_revise_with_the_accepted_graph_withdraws_the_revision_under_test(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server.memory.api.models_procedure import ProcedureReviseInput
+    from server.memory.app.procedure_evolve import handle_procedure_revise
+
+    row = _pending_row()
+    _ledger_fixture(monkeypatch, row)
+    out = asyncio.run(
+        handle_procedure_revise(
+            ProcedureReviseInput(
+                org="o",
+                namespace="ns",
+                memory_key="p:ship",
+                graph=_graph_ab(),
+                reason="undo",
+                agent="refiner",
+            )
+        )
+    )
+    # The accepted graph serves under a fresh number, and the next revision is judged
+    # against revision 1's runs rather than revision 3's, which has none.
+    assert (out.prior_revision, out.revision, out.outcome) == (1, 3, "withdrawn")
+    assert "pending_revision" not in row and row["revision"] == 3
+    assert [n["id"] for n in row["graph"]["nodes"]] == ["n1", "n2"]
+    assert out.steps == row["steps"] == ["a", "b"]
+    assert row["revisions"][-1]["outcome"] == "withdrawn"
+    withdrawal = row["revisions"][-1]["withdrawn"]
+    assert (withdrawal["reason"], withdrawal["by"]) == ("undo", "refiner") and withdrawal["ts"]
+    assert not row.get("rejected")
+    nxt = asyncio.run(
+        handle_procedure_revise(
+            ProcedureReviseInput(
+                org="o", namespace="ns", memory_key="p:ship", graph=_graph_ab(extra=True)
+            )
+        )
+    )
+    assert (nxt.prior_revision, nxt.revision) == (3, 4)
+    assert row["pending_revision"]["same_graph_revisions"] == [1]
+    assert "baseline_revision" not in row
+    # The gate on revision 4 counts the accepted graph's runs under both numbers.
+    from server.memory.api.models_procedure import ProcedureEvolveInput
+    from server.memory.app.procedure_evolve import handle_procedure_evolve
+
+    _stub_by_revision(monkeypatch, {1: (10, 9), 2: (40, 0), 3: (10, 10), 4: (6, 6)})
+    verdict = asyncio.run(
+        handle_procedure_evolve(
+            ProcedureEvolveInput(
+                org="o", namespace="ns", memory_key="p:ship", gate_mode="margin", gate_min_runs=5
+            )
+        )
+    )
+    assert verdict.gate == "accept" and verdict.gate_before == {"total": 20, "ok": 19}
+
+    # An accepted graph that carries a rejected digest (a forced retry the gate kept)
+    # is still withdrawn to, not refused as rejected.
+    from server.memory.domain.procedure_graph import ProcedureGraph, graph_digest
+
+    row2 = _pending_row()
+    row2["rejected"] = [
+        {"revision": 1, "digest": graph_digest(ProcedureGraph.model_validate(_graph_ab()))}
+    ]
+    _ledger_fixture(monkeypatch, row2)
+    asyncio.run(
+        handle_procedure_revise(
+            ProcedureReviseInput(org="o", namespace="ns", memory_key="p:ship", graph=_graph_ab())
+        )
+    )
+    assert "pending_revision" not in row2
+    assert row2["revisions"][-1]["outcome"] == "withdrawn"
+
+
+def test_revise_ignores_a_withdrawal_baseline_whose_number_no_longer_serves(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server.memory.api.models_procedure import ProcedureReviseInput
+    from server.memory.app.procedure_evolve import handle_procedure_revise
+
+    # Revision 3 served after a withdrawal; another build then opened and settled
+    # revision 4 without clearing the marker.
+    row = _value("ship", graph=_graph_ab())
+    row["revision"] = 4
+    row["baseline_revision"] = {"serving": 3, "revisions": [1]}
+    _ledger_fixture(monkeypatch, row)
+    out = asyncio.run(
+        handle_procedure_revise(
+            ProcedureReviseInput(
+                org="o", namespace="ns", memory_key="p:ship", graph=_graph_ab(extra=True)
+            )
+        )
+    )
+    assert (out.prior_revision, out.revision) == (4, 5)
+    assert "baseline_revision" not in row
+
+
+def test_evolve_judges_a_superseding_revision_against_the_accepted_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server.memory.api.models_procedure import ProcedureEvolveInput, ProcedureReviseInput
+    from server.memory.app.procedure_evolve import handle_procedure_evolve, handle_procedure_revise
+
+    row = _pending_row()
+    _ledger_fixture(monkeypatch, row)
+    other = _graph_ab()
+    other["nodes"].append({"id": "n4", "text": "check"})
+    other["edges"].append({"src": "n2", "dst": "n4"})
+    asyncio.run(
+        handle_procedure_revise(
+            ProcedureReviseInput(org="o", namespace="ns", memory_key="p:ship", graph=other)
+        )
+    )
+    # Revision 2's runs (all failed) must count for neither side.
+    _stub_by_revision(monkeypatch, {1: (10, 9), 2: (40, 0), 3: (6, 3)})
+    out = asyncio.run(
+        handle_procedure_evolve(
+            ProcedureEvolveInput(
+                org="o", namespace="ns", memory_key="p:ship", gate_mode="margin", gate_min_runs=5
+            )
+        )
+    )
+    assert out.gate == "revert"
+    assert out.gate_before == {"total": 10, "ok": 9} and out.gate_after == {"total": 6, "ok": 3}
+    assert [n["id"] for n in row["graph"]["nodes"]] == ["n1", "n2"]
+    assert row["rejected"][-1]["revision"] == 3
+
+
+def test_evolve_accepts_a_superseding_revision_that_holds_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server.memory.api.models_procedure import ProcedureEvolveInput, ProcedureReviseInput
+    from server.memory.app.procedure_evolve import handle_procedure_evolve, handle_procedure_revise
+
+    row = _pending_row()
+    _ledger_fixture(monkeypatch, row)
+    other = _graph_ab()
+    other["nodes"].append({"id": "n4", "text": "check"})
+    other["edges"].append({"src": "n2", "dst": "n4"})
+    asyncio.run(
+        handle_procedure_revise(
+            ProcedureReviseInput(org="o", namespace="ns", memory_key="p:ship", graph=other)
+        )
+    )
+    _stub_by_revision(monkeypatch, {1: (10, 9), 2: (40, 0), 3: (6, 6)})
+    out = asyncio.run(
+        handle_procedure_evolve(
+            ProcedureEvolveInput(
+                org="o", namespace="ns", memory_key="p:ship", gate_mode="margin", gate_min_runs=5
+            )
+        )
+    )
+    assert out.gate == "accept" and out.revision == 3
+    assert "pending_revision" not in row
+    assert [(r["revision"], r["outcome"]) for r in row["revisions"][-2:]] == [
+        (2, "superseded"),
+        (3, "accepted"),
+    ]
+    assert [n["id"] for n in row["graph"]["nodes"]] == ["n1", "n2", "n4"]
+
+
+def test_revise_withdraws_only_the_revision_under_test_after_a_supersede(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server.memory.api.models_procedure import ProcedureReviseInput
+    from server.memory.app.procedure_evolve import handle_procedure_revise
+
+    row = _pending_row()
+    _ledger_fixture(monkeypatch, row)
+    other = _graph_ab()
+    other["nodes"].append({"id": "n4", "text": "check"})
+    other["edges"].append({"src": "n2", "dst": "n4"})
+    for graph in (other, _graph_ab()):
+        asyncio.run(
+            handle_procedure_revise(
+                ProcedureReviseInput(org="o", namespace="ns", memory_key="p:ship", graph=graph)
+            )
+        )
+    assert [(r["revision"], r["outcome"]) for r in row["revisions"][-2:]] == [
+        (2, "superseded"),
+        (3, "withdrawn"),
+    ]
+    assert row["revision"] == 4 and "pending_revision" not in row
+    assert row["baseline_revision"] == {"serving": 4, "revisions": [1]}
+
+
+def test_a_superseding_revision_keeps_the_numbers_a_restored_graph_served_under(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Withdraw (revision 2 -> serving 3), open 4, supersede it with 5: the gate on 5
+    still sums the accepted graph's runs under 3 and 1."""
+    from server.memory.api.models_procedure import ProcedureEvolveInput, ProcedureReviseInput
+    from server.memory.app.procedure_evolve import handle_procedure_evolve, handle_procedure_revise
+
+    row = _pending_row()
+    _ledger_fixture(monkeypatch, row)
+    other = _graph_ab()
+    other["nodes"].append({"id": "n4", "text": "check"})
+    other["edges"].append({"src": "n2", "dst": "n4"})
+    for graph in (_graph_ab(), _graph_ab(extra=True), other):
+        asyncio.run(
+            handle_procedure_revise(
+                ProcedureReviseInput(
+                    org="o", namespace="ns", memory_key="p:ship", graph=graph, force=True
+                )
+            )
+        )
+    assert row["revision"] == 5
+    assert row["pending_revision"]["prior_revision"] == 3
+    assert row["pending_revision"]["same_graph_revisions"] == [1]
+    _stub_by_revision(monkeypatch, {1: (10, 9), 3: (10, 10), 4: (40, 0), 5: (6, 6)})
+    out = asyncio.run(
+        handle_procedure_evolve(
+            ProcedureEvolveInput(
+                org="o", namespace="ns", memory_key="p:ship", gate_mode="margin", gate_min_runs=5
+            )
+        )
+    )
+    assert out.gate == "accept" and out.gate_before == {"total": 20, "ok": 19}
+
+
+def test_revise_refuses_an_invalid_graph_as_a_validation_error() -> None:
+    from server.memory.api.models_procedure import ProcedureReviseInput
+    from server.memory.app.procedure_evolve import handle_procedure_revise
+
+    graph = {"nodes": [{"id": "n1", "text": "a"}], "edges": [{"src": "n1", "dst": "missing"}]}
+    with pytest.raises(ValidationError, match="invalid procedure graph"):
+        asyncio.run(
+            handle_procedure_revise(
+                ProcedureReviseInput(org="o", namespace="ns", memory_key="p:ship", graph=graph)
+            )
+        )
+
+
+def test_revise_refusal_reaches_mcp_as_a_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A refused revision is a 4xx MCP returns with its message, not an internal error."""
+    from server.memory.api.models_procedure import ProcedureReviseInput
+    from server.memory.app.procedure_evolve import handle_procedure_revise
+    from server.transport.mcp_refusals import refusal_body
+
+    _ledger_fixture(monkeypatch, _value("ship", graph=_graph_ab()))
+    with pytest.raises(ValidationError) as refused:
         asyncio.run(
             handle_procedure_revise(
                 ProcedureReviseInput(
@@ -356,6 +654,10 @@ def test_revise_opens_a_gated_revision_and_carries_stats(monkeypatch: pytest.Mon
                 )
             )
         )
+    body = refusal_body(refused.value)
+    assert body is not None
+    assert (body["code"], body["status"]) == ("VALIDATION_FAILED", 422)
+    assert "identical" in body["message"]
 
 
 def test_revise_refuses_identical_and_rejected_topologies(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -365,7 +667,7 @@ def test_revise_refuses_identical_and_rejected_topologies(monkeypatch: pytest.Mo
 
     row = _value("ship", graph=_graph_ab())
     _ledger_fixture(monkeypatch, row)
-    with pytest.raises(ValueError, match="identical"):
+    with pytest.raises(ValidationError, match="identical"):
         asyncio.run(
             handle_procedure_revise(
                 ProcedureReviseInput(
@@ -383,7 +685,7 @@ def test_revise_refuses_identical_and_rejected_topologies(monkeypatch: pytest.Mo
             "after": {"total": 10, "ok": 4},
         }
     ]
-    with pytest.raises(ValueError, match="rejected at revision 2"):
+    with pytest.raises(ValidationError, match="rejected at revision 2"):
         asyncio.run(
             handle_procedure_revise(
                 ProcedureReviseInput(org="o", namespace="ns", memory_key="p:ship", graph=bad)
@@ -397,6 +699,61 @@ def test_revise_refuses_identical_and_rejected_topologies(monkeypatch: pytest.Mo
         )
     )
     assert out.revision == 2
+
+
+def test_revise_at_a_digest_refuses_a_procedure_that_serves_another_graph(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a revision written against one graph is applied to a procedure that
+    serves another, or when the digest it was written against refuses it."""
+    from server.core.errors import PreconditionFailedError
+    from server.memory.api.models_procedure import ProcedureReviseInput
+    from server.memory.app.procedure_evolve import handle_procedure_revise
+    from server.memory.domain.procedure_graph import ProcedureGraph, graph_digest
+
+    row = _value("ship", graph=_graph_ab())
+    rec = _ledger_fixture(monkeypatch, row)
+    serving = graph_digest(ProcedureGraph.model_validate(row["graph"]))
+    proposed = _graph_ab(extra=True)
+
+    def revision(at: str) -> ProcedureReviseInput:
+        revise = ProcedureReviseInput(org="o", namespace="ns", memory_key="p:ship", graph=proposed)
+        revise._if_digest = at
+        return revise
+
+    moved = graph_digest(ProcedureGraph.model_validate(proposed))
+    with pytest.raises(PreconditionFailedError) as refused:
+        asyncio.run(handle_procedure_revise(revision(moved)))
+    assert refused.value.extra["reason"] == "target_changed"
+    assert rec["sets"] == [] and row["revision"] == 1
+    out = asyncio.run(handle_procedure_revise(revision(serving)))
+    assert (out.revision, out.outcome, len(rec["sets"])) == (2, "opened", 1)
+
+
+def test_a_revise_body_cannot_set_the_trace_or_the_digest_condition() -> None:
+    """Fails when a wire `procedure.revise` body sets either private attribute, over the
+    HTTP transport's validation or the MCP tool's schema."""
+    import json
+
+    from server.memory.api.models_procedure import ProcedureReviseInput
+    from server.operations.registry import OPERATIONS_BY_NAME
+    from server.transport.arg_check import unknown_args
+    from server.transport.mcp_schemas import model_schema
+
+    model = OPERATIONS_BY_NAME["procedure.revise"].input_model
+    assert model is ProcedureReviseInput
+    forged = {"_trace": "correction:c1:steps", "_if_digest": "0" * 16}
+    forged.update(trace="correction:c1:steps", if_digest="0" * 16)
+    body = {"org": "o", "namespace": "ns", "memory_key": "p:ship", "graph": _graph_ab()}
+    # Both transports build the input with `model_validate` of the request's arguments.
+    for parsed in (
+        model.model_validate({**body, **forged}),
+        model.model_validate_json(json.dumps({**body, **forged})),
+    ):
+        assert (parsed._trace, parsed._if_digest) == ("", "")
+    assert set(unknown_args(model, {**body, **forged})) == set(forged)
+    for schema in (model.model_json_schema(), model_schema(model)):
+        assert not set(forged) & set(schema["properties"])
 
 
 def _pending_row() -> dict[str, Any]:
@@ -492,6 +849,25 @@ def test_evolve_gate_reverts_a_revision_that_hurts_and_remembers_it(
     assert row["rejected"][-1]["steps"] == ["a", "b", "verify"]
     assert row["revisions"][-1]["outcome"] == "reverted"
     assert out.revision == 3
+
+    # The next revision is judged on the restored graph's runs under both numbers it
+    # served under: 3, which had none when it began serving, and the accepted 1.
+    from server.memory.api.models_procedure import ProcedureReviseInput
+    from server.memory.app.procedure_evolve import handle_procedure_revise
+
+    nxt = asyncio.run(
+        handle_procedure_revise(
+            ProcedureReviseInput(
+                org="o",
+                namespace="ns",
+                memory_key="p:ship",
+                graph=_graph_ab(extra=True),
+                force=True,
+            )
+        )
+    )
+    assert (nxt.prior_revision, nxt.revision, nxt.outcome) == (3, 4, "opened")
+    assert row["pending_revision"]["same_graph_revisions"] == [1]
 
 
 def test_match_exposes_revision_and_rejected_topologies(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -663,7 +1039,13 @@ def test_locate_reports_loop_and_attaches_failure_notes(monkeypatch: pytest.Monk
     row["run_stats_by_agent"] = {"coder": {"total": 2, "ok": 1}}
 
     async def _get(inp: Any) -> Any:
-        return NS(value=row, content_sha256="h")
+        return NS(
+            value=row,
+            content_sha256="h",
+            agent=inp.agent,
+            user_id=inp.user_id,
+            session_id=inp.session_id,
+        )
 
     async def _notes(**kw: Any) -> list[dict[str, Any]]:
         return [
@@ -819,3 +1201,47 @@ def test_list_leaves_out_an_expired_body(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setattr("server.memory.app.query.handle_memory_list", _list)
     out = asyncio.run(handle_procedure_list(ProcedureListInput(org="o", namespace="ns")))
     assert [(p.situation, p.tags) for p in out.procedures] == [("", ["ops"])]
+
+
+def test_add_refuses_an_invalid_graph_as_a_validation_error() -> None:
+    from server.memory.api.models_procedure import ProcedureAddInput
+    from server.memory.app.procedure import handle_procedure_add
+
+    graph = {"nodes": [{"id": "n1", "text": "a"}], "edges": [{"src": "n1", "dst": "missing"}]}
+    with pytest.raises(ValidationError, match="invalid procedure graph"):
+        asyncio.run(
+            handle_procedure_add(
+                ProcedureAddInput(
+                    org="o",
+                    namespace="ns",
+                    name="ship",
+                    situation="release day",
+                    steps=["a", "b"],
+                    graph=graph,
+                )
+            )
+        )
+
+
+@pytest.mark.parametrize("record", [{}, {"reason": "written by hand"}])
+def test_a_pending_revision_without_its_baseline_counts_as_none(
+    monkeypatch: pytest.MonkeyPatch, record: dict[str, Any]
+) -> None:
+    from server.memory.api.models_procedure import ProcedureEvolveInput, ProcedureReviseInput
+    from server.memory.app.procedure_evolve import handle_procedure_evolve, handle_procedure_revise
+
+    row = _value("ship", graph=_graph_ab())
+    row["pending_revision"] = record
+    _ledger_fixture(monkeypatch, row)
+    out = asyncio.run(
+        handle_procedure_evolve(ProcedureEvolveInput(org="o", namespace="ns", memory_key="p:ship"))
+    )
+    assert out.gate == "none"
+    opened = asyncio.run(
+        handle_procedure_revise(
+            ProcedureReviseInput(
+                org="o", namespace="ns", memory_key="p:ship", graph=_graph_ab(extra=True)
+            )
+        )
+    )
+    assert opened.outcome == "opened" and opened.prior_revision == 1

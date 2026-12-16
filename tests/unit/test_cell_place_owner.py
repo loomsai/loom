@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -11,33 +10,33 @@ import pytest
 
 from server.cli import cell_control
 from server.core import pg
-from tests.unit.clock_fake import ManualClock
 from tests.unit.test_cell_attach import FakeConn
 
-pytestmark = pytest.mark.asyncio
+# Owner closes here run under sub-second budgets: a 0.04 s phase, a 0.2 s exit, a 0.1 s opening.
+pytestmark = [pytest.mark.asyncio(loop_scope="function"), pytest.mark.usefixtures("pg_clock")]
 
 
-async def test_custom_exit_is_used_only_outside_a_local_phase():
+async def test_custom_exit_is_used_only_outside_a_local_phase(pg_clock):
     owner = cell_control.Owner(exit_s=0.09)
     conn = FakeConn()
 
     async def opening():
         owner.conn = conn
 
-    before = time.monotonic()
+    before = pg_clock()
     assert await owner.run(opening, AsyncMock(return_value=17), opening_s=0.3) == 17
-    assert before + 0.09 <= owner.close_end <= time.monotonic() + 0.09
+    assert owner.close_end == before + 0.09
     assert conn.executed == ["CLOSE"]
 
 
 @pytest.mark.parametrize("occupied", ["conn", "phase", "task", "closed", "repeated"])
-async def test_command_entry_refuses_reuse_before_any_callback(occupied):
+async def test_command_entry_refuses_reuse_before_any_callback(occupied, pg_clock):
     owner = cell_control.Owner()
     held = None
     if occupied == "conn":
         owner.conn = FakeConn()
     elif occupied == "phase":
-        owner.phase_end = time.monotonic() + 1
+        owner.phase_end = pg_clock() + 1
     elif occupied == "task":
         held = owner._start(lambda: asyncio.Future())
     elif occupied == "closed":
@@ -109,11 +108,7 @@ async def test_native_wrapper_keeps_its_existing_three_budgets(monkeypatch):
     assert observed == {"opening": 75.0, "exit": pg._RELEASE_TIMEOUT_S, "phases": [75.0, 60.0]}
 
 
-async def test_failed_phase_keeps_its_end_instead_of_custom_exit(monkeypatch):
-    # Scheduling the timeout cannot spend the cleanup budget under test.
-    clock = ManualClock(t=time.monotonic())
-    monkeypatch.setattr(cell_control, "time", clock)
-    monkeypatch.setattr(pg, "time", clock)
+async def test_failed_phase_keeps_its_end_instead_of_custom_exit(pg_clock):
     owner = cell_control.Owner(exit_s=99)
     conn = FakeConn()
 
@@ -123,10 +118,10 @@ async def test_failed_phase_keeps_its_end_instead_of_custom_exit(monkeypatch):
     async def body():
         return await owner.call(lambda: asyncio.Future(), total_s=0.04)
 
-    before = clock.monotonic()
+    before = pg_clock()
     with pytest.raises(TimeoutError):
         await owner.run(opening, body, opening_s=0.1)
-    assert before < owner.close_end <= before + 0.1
+    assert owner.close_end == before + 0.04
     assert owner.close_end == owner.phase_end
     assert conn.executed == ["CLOSE"]
 
@@ -259,11 +254,7 @@ async def test_placement_fatal_stays_inside_owner_until_public_close(stage, kind
     assert "original-after-public-close" in result.stdout
 
 
-async def test_repeated_signals_cannot_extend_an_expired_public_close(monkeypatch):
-    clock = ManualClock(t=100.0)
-    local_time = SimpleNamespace(monotonic=clock.monotonic)
-    monkeypatch.setattr(cell_control, "time", local_time)
-    monkeypatch.setattr(pg, "time", local_time)
+async def test_repeated_signals_cannot_extend_an_expired_public_close(monkeypatch, pg_clock):
     closing = asyncio.Event()
     conn = FakeConn()
 
@@ -282,9 +273,9 @@ async def test_repeated_signals_cannot_extend_an_expired_public_close(monkeypatc
         assert len(waits) <= 2, "signals cannot grant another cleanup allowance"
         await closing.wait()
         if len(waits) == 1:
-            clock.advance(0.01)
+            pg_clock.advance(0.01)
         else:
-            clock.t = 100.04
+            pg_clock.advance(0.03)
         asyncio.current_task().cancel("first signal" if len(waits) == 1 else "second signal")
         await asyncio.sleep(0)
         raise AssertionError("cancellation must reach the public close")
@@ -299,6 +290,7 @@ async def test_repeated_signals_cannot_extend_an_expired_public_close(monkeypatc
             wait=signalled_wait,
         ),
     )
+    started = pg_clock()
     task = asyncio.create_task(owner.close())
     try:
         done, _ = await asyncio.wait({task}, timeout=0.2)
@@ -306,8 +298,8 @@ async def test_repeated_signals_cannot_extend_an_expired_public_close(monkeypatc
         with pytest.raises(asyncio.CancelledError, match="first signal"):
             await task
         assert waits == pytest.approx([0.04, 0.03])
-        assert clock.monotonic() - 100.0 == pytest.approx(0.04)
-        assert owner.close_end == 100.04
+        assert pg_clock() - started == pytest.approx(0.04)
+        assert owner.close_end == started + 0.04
         assert "TERMINATE" in conn.executed
     finally:
         task.cancel()

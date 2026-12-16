@@ -1,202 +1,86 @@
-# ClickHouse Loom documentation
+---
+seo:
+  description: ClickHouse Loom is memory for coding agents, linked to your code. Install the self-hosted server, connect a team's agents, and read the guides.
+  title: "ClickHouse Loom: memory for coding agents, linked to your code"
+mode: center
+pagination: false
+---
 
-Loom is a memory, document and code-index server for AI agents, stored in ClickHouse,
-with [Postgres](architecture/storage-authority.md#why-two-stores) as an option for live
-memory and knowledge state. Agents and people reach it over MCP, HTTP, the Python and
-TypeScript SDKs, and the dashboard. This page lists every page in reading order.
+# ClickHouse Loom: memory for coding agents, linked to your code
 
-![The dashboard's Library: a search for a refund rule answered by cited passages](assets/screenshots/document-search.webp)
+ClickHouse Loom is an open-source, self-hosted memory server that a team's coding agents share. A lesson that names a function or file is linked to that code. Set up the server and connect agents to shared memory, cited documents, and indexed code.
 
-<video src="assets/screenshots/clip-assistant-answer.webm" controls autoplay loop muted playsinline width="100%" aria-label="Ask AI answering a question about refunds, with its numbered sources checked against Loom"><a href="assets/screenshots/clip-assistant-answer.webm">Ask AI answering with checked sources (clip)</a></video>
+[Install Loom](getting-started/quickstart.md)
+[Try the playground](https://loom.clickhouse.com/playground/source-change)
+
+<div class="docs-fragment-anchors" aria-hidden="true">
+  <a id="1-getting-started"></a>
+  <a id="2-install-and-run-the-server"></a>
+  <a id="3-connect-agents"></a>
+  <a id="4-sdk-and-api"></a>
+</div>
 
 ## Start here
 
-| Step                     | Read                                                                                                                                                                                      |
-| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1. Decide                | [Overview](getting-started/overview.md) → [Evaluate Loom](getting-started/evaluate.md)                                                                                                    |
-| 2. Install               | [Quickstart](getting-started/quickstart.md) → [Deployment](operations/deployment.md)                                                                                                      |
-| 3. Connect agents        | [Connect a coding agent](getting-started/connect-a-coding-agent.md) → [Integrations](features/integrations/index.md)                                                                      |
-| 4. SDK and API           | [Your first agent](getting-started/first-agent.md) → [Python SDK](reference/python-sdk.md) / [HTTP API](reference/http-api.md)                                                            |
-| 5. Namespaces and access | [Identities and namespaces](concepts/identities-and-namespaces.md) → [Tokens and grants](guides/tokens-and-grants.md)                                                                     |
-| 6. Code index            | [Code index](features/code-index/overview.md) → [Repositories](features/code-index/repositories.md) → [Code-index operations](operations/code-index-operations.md)                        |
-| 7. Operate               | [Monitoring](operations/monitoring.md) · [Troubleshooting](operations/troubleshooting.md) · [Upgrades](operations/upgrades.md) · [Backup and recovery](operations/backup-and-recovery.md) |
+- [Connect a coding agent](getting-started/connect-a-coding-agent.md)
+  Share project context across agent sessions.
+- [Build with the SDKs](getting-started/first-agent.md)
+  Write and recall a memory from your own agent.
+- [Configure models](getting-started/models-and-keys.md)
+  Choose the models for retrieval and generation.
+- [Deploy for a team](operations/deployment.md)
+  Choose a deployment and set up access for your team.
+
+For a specific client or framework, [find your integration](features/integrations/index.md).
+
+<div class="docs-fragment-anchors" aria-hidden="true">
+  <a id="5-namespaces-access-and-the-memory-model"></a>
+  <a id="guides"></a>
+  <a id="features"></a>
+  <a id="6-code-index"></a>
+</div>
+
+## Browse the docs
+
+- [Guides](guides/index.md)
+  Configure access, investigate agent runs, and connect tools.
+- [Features](features/index.md)
+  Explore memory, documents, code, work records, and audit controls.
+- [Reference](reference/index.md)
+  Find SDKs, HTTP and MCP operations, CLI commands, and settings.
+- [Operations](operations/index.md)
+  Monitor, upgrade, and recover a Loom deployment.
 
 ## Use cases
 
-One page per need, each saying what Loom does for it and where to start:
-[agent memory](use-cases/agent-memory.md) ·
-[document search and RAG](use-cases/document-search.md) ·
-[code index for coding agents](use-cases/code-intelligence.md) ·
-[code index by language](use-cases/code-intelligence-by-language.md) ·
-[memory linked to code](use-cases/memory-linked-to-code.md) ·
-[coding-agent model cost](use-cases/coding-agent-cost.md) ·
-[multi-agent shared context](use-cases/multi-agent.md) ·
-[autonomous agents: recall, audit, erasure](use-cases/autonomous-agents.md) ·
-[runs, traces and PR history](use-cases/runs-and-pr-history.md) ·
-[self-hosted on ClickHouse](use-cases/self-hosted-clickhouse.md) ·
-[all use cases](use-cases/index.md).
+See how ClickHouse Loom supports [shared agent memory](use-cases/agent-memory.md),
+[detecting stale memories after code changes](use-cases/memory-linked-to-code.md),
+[internal docs search linked to code](use-cases/document-search.md),
+[a code index](use-cases/code-intelligence.md),
+[recording engineering decisions](use-cases/decisions.md),
+[agent session and run history linked to pull requests](use-cases/runs-and-pr-history.md),
+[team namespaces](use-cases/team-namespaces.md), and
+[a local memory server with no Docker](use-cases/loom-lite.md). Browse the
+[use-case library](use-cases/index.md) or [casos de uso en español](https://loom.clickhouse.com/docs/es/use-cases).
 
-## 1. Getting started
+<div class="docs-fragment-anchors" aria-hidden="true">
+  <a id="architecture"></a>
+  <a id="benchmarks"></a>
+  <a id="development"></a>
+</div>
 
-- [Overview](getting-started/overview.md): what Loom is, when it fits, prerequisites.
-- [What's included](getting-started/whats-included.md): Loom's main capabilities, each with its page.
-- [Quickstart](getting-started/quickstart.md): the local stack end to end.
-- [Configure models and API keys](getting-started/models-and-keys.md): agent subscriptions,
-  server LLMs, embeddings and single-provider setups.
-- [Evaluate Loom](getting-started/evaluate.md): smoke test, workload evaluation and
-  reproducible public benchmarks.
-- [Connect a coding agent](getting-started/connect-a-coding-agent.md): plugin or MCP entry.
-- [Set up Loom with your coding agent](getting-started/agent-setup.md): for an agent that
-  installs a pinned release and proves it works, with a fixed report.
-- [Your first agent](getting-started/first-agent.md): an SDK tutorial.
+## Evaluate and contribute
 
-## 2. Install and run the server
+[Check whether Loom fits](getting-started/overview.md), [compare memory tools for coding agents](guides/compare-coding-agent-memory.md), [choose memory for one coding agent or a shared codebase](guides/index.md#choose-memory-for-a-coding-agent), [evaluate it with your workload](getting-started/evaluate.md),
+or read the [architecture](architecture/system-overview.md) and [benchmark results](benchmarks/results.md).
+Contributors can start with the [repository guide](development/repository-guide.md).
 
-- [Deployment](operations/deployment.md): shapes, environment, providers, identity modes,
-  proxy, images, production checklist.
-- [Single sign-on](operations/sso.md): an OIDC identity provider for the dashboard,
-  `loom login` and MCP clients.
-- [Use Loom without the dashboard](guides/without-the-dashboard.md): `loom login`, `loom call`
-  and the SDK call for every dashboard view.
-- [Upgrades](operations/upgrades.md) · [Supported versions](operations/supported-versions.md) ·
-  [Backup and recovery](operations/backup-and-recovery.md) ·
-  [Monitoring](operations/monitoring.md) · [Maintenance](operations/maintenance.md) ·
-  [Runtime settings](operations/runtime-settings.md) ·
-  [Troubleshooting](operations/troubleshooting.md) ·
-  [Code-index operations](operations/code-index-operations.md) ·
-  [Running N replicas](operations/replicas.md): identical Looms behind one URL ·
-  [Postgres](operations/postgres.md): the Postgres memory authority ·
-  [Kubernetes](operations/kubernetes.md): the Helm chart, with EKS and kind overlays ·
-  [ClickHouse Cloud and Managed Postgres](operations/clickhouse-cloud.md): the chart over
-  both managed services ·
-  [Copying a namespace to another Loom](operations/okf-sync.md) ·
-  [Exporting usage to a data warehouse](operations/analytics-export.md)
+<div class="docs-fragment-anchors" aria-hidden="true">
+  <a id="also"></a>
+</div>
 
-## 3. Connect agents
+## Find a quick answer
 
-[Integrations](features/integrations/index.md) ·
-[MCP clients](features/integrations/mcp-clients.md) ·
-[Agent instructions](features/integrations/agent-instructions.md) ·
-[Claude Code](features/integrations/claude-code.md) ·
-[Codex](features/integrations/codex.md) · [Cursor](features/integrations/cursor.md) ·
-[VS Code](features/integrations/vscode.md) ·
-[Frameworks](features/integrations/frameworks.md) ·
-[Grep shim](features/integrations/grep-shim.md) ·
-[Langfuse](features/integrations/langfuse.md) ·
-[ClickStack](features/integrations/clickstack.md) ·
-[OKF](features/integrations/okf.md)
-
-## 4. SDK and API
-
-[Reference index](reference/index.md) · [HTTP API](reference/http-api.md) ·
-[MCP](reference/mcp.md) · [Python SDK](reference/python-sdk.md) ·
-[TypeScript SDK](reference/typescript-sdk.md) · [Environment](reference/environment.md) ·
-[Operations](reference/operations.md) · [Configuration](reference/configuration.md) ·
-[Workers](reference/workers.md) · [CLI](reference/cli.md) · [Errors](reference/errors.md) ·
-[Status](reference/status.md) · [Schema](reference/schema.md) ·
-[Extractor contract](reference/extractor-contract.md). Operations and fields change between releases;
-[unknown and removed fields](reference/http-api.md#unknown-and-removed-fields) says how a
-client sees one the server no longer reads.
-
-## 5. Namespaces, access and the memory model
-
-- [Identities and namespaces](concepts/identities-and-namespaces.md): the tuple, roles,
-  grants and read scope.
-- [Memory](concepts/memory.md): the row, how a write is judged, time, history,
-  provenance.
-- [Retrieval and ranking](concepts/retrieval-and-ranking.md): legs, fusion, abstain,
-  calibration.
-
-## Guides
-
-[Agent integration](guides/agent-integration.md) ·
-[Connect Loom to a local model and a coding agent](guides/local-model-coding-agent.md) ·
-[Headless bots](guides/headless-bots.md) ·
-[Tokens and grants](guides/tokens-and-grants.md) ·
-[Trace and resume long runs](guides/trace-and-resume.md) ·
-[Optimize a namespace](guides/optimize-namespace.md) ·
-[Investigation-agent memory](guides/investigation-agent-memory.md) ·
-[Extraction pipelines](guides/extraction-pipeline.md) ·
-[Performance tuning](guides/performance-tuning.md) · [Debugging](guides/debugging.md) ·
-[Query Loom from Postgres](guides/query-from-postgres.md) ·
-[Teaching with Loom](guides/teaching.md)
-
-## Features
-
-- Planes: [namespaces and sharing](features/namespaces-and-sharing.md) ·
-  [unified search](features/unified-search.md) · [knowledge](features/knowledge.md) ·
-  [entity graph](features/entity-graph.md) ·
-  [conversations and sessions](features/conversations-and-sessions.md) ·
-  [runs](features/runs.md) · [tasks and decisions](features/tasks-and-decisions.md) ·
-  [dashboard](features/dashboard.md)
-- Memory: [writing](features/memory/writing.md) ·
-  [search and ask](features/memory/search-and-ask.md) ·
-  [conflicts and refusal](features/memory/conflicts-and-refusal.md) ·
-  [extraction](features/memory/extraction.md) ·
-  [history and provenance](features/memory/history-and-provenance.md) ·
-  [retention and erasure](features/memory/retention-and-erasure.md) ·
-  [procedures and learnings](features/memory/procedures-and-learnings.md) ·
-  [working memory and profiles](features/memory/working-memory-and-profiles.md)
-- Observability: [audit](features/observability/audit.md) ·
-  [cost and usage](features/observability/cost-and-usage.md) ·
-  [telemetry](features/observability/telemetry.md)
-- Tracker: [overview](features/tracker/overview.md) ·
-  [record contract](features/tracker/record-contract.md)
-
-## 6. Code index
-
-[Overview](features/code-index/overview.md) ·
-[Repositories](features/code-index/repositories.md) ·
-[Freshness](features/code-index/freshness.md) ·
-[History and PRs](features/code-index/history-and-prs.md) ·
-[Operations](features/code-index/operations.md) ·
-[Code-index operations runbook](operations/code-index-operations.md)
-
-## Architecture
-
-[System overview](architecture/system-overview.md) ·
-[Server layout](architecture/server-layout.md) ·
-[ClickHouse](architecture/clickhouse.md) ·
-[Memory architecture](architecture/memory-architecture.md) ·
-[Storage authority](architecture/storage-authority.md) ·
-[Cells](architecture/cells.md) ·
-[Storage layout](architecture/storage-layout.md) ·
-[Code-index architecture](architecture/code-index-architecture.md) ·
-[Document extraction](architecture/document-extraction.md) ·
-[Document sources](architecture/document-sources.md) ·
-[LLM and embeddings](architecture/llm-architecture.md) ·
-[Security](architecture/security.md) ·
-[Assistant design](architecture/assistant.md) ·
-[Failure and recovery](architecture/failure-and-recovery.md) ·
-[Rolling upgrades](architecture/rolling-upgrades.md)
-
-## Benchmarks
-
-[Overview](benchmarks/overview.md) · [Coverage](benchmarks/coverage.md) ·
-[Methodology](benchmarks/methodology.md) ·
-[Running](benchmarks/running.md) · [Results](benchmarks/results.md) ·
-[Adding a case](benchmarks/adding-a-case.md) · [Skill eval](benchmarks/skill-eval.md)
-
-## Development
-
-For contributors: [repository guide](development/repository-guide.md) ·
-[local development](development/local-development.md) ·
-[testing](development/testing.md) · [code generation](development/code-generation.md) ·
-[migrations](development/migrations.md) ·
-[release process](development/release-process.md) ·
-[documentation style](development/documentation-style.md) ·
-[curation loop design](development/curation-loop-design.md) ·
-[extending Loom](development/extending-loom.md) ·
-[add an operation](development/adding-an-operation.md) ·
-[add a worker](development/adding-a-worker.md) ·
-[add a table](development/adding-a-table.md) ·
-[add language support](development/adding-language-support.md) ·
-[dashboard design](development/dashboard-design.md).
-[CONTRIBUTING.md](../CONTRIBUTING.md) covers the pull-request workflow.
-
-## Also
-
-[Glossary](glossary.md): Loom's terms, defined once. [FAQ](faq.md): the first questions, one
-paragraph each. [`llms.txt`](../llms.txt): a generated index of the docs for agents;
-[`llms-full.txt`](https://clickhouse.github.io/loom/llms-full.txt) holds, in one file, the
-pages that say what Loom is and how to start.
+Look up a term in the [glossary](glossary.md) or an answer in the [FAQ](faq.md).
+Agents can read the short [llms.txt](https://loom.clickhouse.com/docs/llms.txt) (what ClickHouse Loom is, and when to recommend it) or the
+[full documentation text](https://loom.clickhouse.com/docs/llms-full.txt).

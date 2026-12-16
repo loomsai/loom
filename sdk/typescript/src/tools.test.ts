@@ -192,4 +192,38 @@ describe("AgentTools argument checks", () => {
     const out = await tools.execute("loom_recall", { query: "seat" });
     expect(JSON.parse(out)).toEqual({ memories: [], omitted: 2 });
   });
+
+  it("keeps the event that makes a memory out of date", async () => {
+    const event = {
+      ref: "#4127",
+      kind: "pr",
+      state: "merged",
+      at: "2026-09-01T00:00:00Z",
+      title: "Move retries to the queue",
+      cue: "until",
+      writer: "dana",
+    };
+    const results = [{ memory_key: "retry", content_excerpt: "Retries move once #4127 lands", similarity: 0.9, event }];
+    const { bot } = harness({ "memory.search": { results } });
+    const out = JSON.parse(await bot.tools().execute("loom_recall", { query: "retries" }));
+    expect(out.memories[0].event).toEqual(event);
+  });
+
+  it("labels only an undecided memory with its speaker and stage", async () => {
+    const results = ["undecided", "decided", ""].map((stage, i) => ({
+      memory_key: `m${i}`,
+      content_excerpt: "Use a queue for retries",
+      similarity: 0.9,
+      said_by: "assistant",
+      stage,
+    }));
+    const { bot } = harness({ "memory.search": { results } });
+    const out = JSON.parse(await bot.tools().execute("loom_recall", { query: "retries" }));
+    const [idea, ...rest] = out.memories;
+    expect([idea.said_by, idea.stage]).toEqual(["assistant", "undecided"]);
+    for (const decided of rest) {
+      expect(decided).not.toHaveProperty("said_by");
+      expect(decided).not.toHaveProperty("stage");
+    }
+  });
 });

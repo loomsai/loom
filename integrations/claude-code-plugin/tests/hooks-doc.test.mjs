@@ -6,24 +6,44 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { RECORDERS, WAITED } from "../hooks/loom-record.mjs";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const doc = fs.readFileSync(path.join(root, "hooks", "HOOKS.md"), "utf8");
 const manifest = JSON.parse(fs.readFileSync(path.join(root, "hooks", "hooks.json"), "utf8"));
 
 // The code-plane scripts document their own settings.
-const CODE_PLANE = /code-shunt|test-gate|blast-radius|file-context|validate-gate|repo-scope/;
+const CODE_PLANE =
+  /code-shunt|code-policy|tracker-shunt|code-events|test-gate|blast-radius|file-context|validate-gate|repo-scope/;
 // Test seams, not settings.
-const NOT_SETTINGS = new Set(["LOOM_HOOK_NO_MAIN"]);
+// Test seams: LOOM_CLAUDE_MANAGED_DIR replaces the platform's managed settings
+// directory, as ensure-node.sh's tests use it.
+const NOT_SETTINGS = new Set(["LOOM_HOOK_NO_MAIN", "LOOM_CLAUDE_MANAGED_DIR"]);
+
+// The Script column of the events table: a row's second cell, after an Event
+// cell that may hold an escaped pipe.
+const EVENTS = doc.replace(/\r\n/g, "\n").split("\n## Events, in firing order\n")[1].split("\n## ")[0];
+const listed = new Set(
+  EVENTS.split("\n")
+    .filter((line) => line.startsWith("|"))
+    .map((line) => line.split(/(?<!\\)\|/)[2].trim()),
+);
 
 test("every script hooks.json wires is in the events table", () => {
   for (const groups of Object.values(manifest.hooks)) {
     for (const g of groups) {
       for (const h of g.hooks) {
         const script = h.args[0].match(/hooks\/(loom-[a-z-]+)\.mjs/)[1];
-        assert.match(doc, new RegExp(`\\|\\s*${script}\\s*\\|`), `${script} is missing from the events table`);
+        assert.ok(listed.has(script), `${script} is missing from the events table`);
       }
     }
+  }
+});
+
+test("every script the launcher runs is in the events table", () => {
+  const waited = Object.values(WAITED).flatMap((rows) => rows.map((row) => row.script));
+  for (const script of [...Object.values(RECORDERS).flat(), ...waited]) {
+    assert.ok(listed.has(script), `${script} is missing from the events table`);
   }
 });
 

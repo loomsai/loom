@@ -97,6 +97,59 @@ async def test_list_page_scopes_filters_and_keysets_below_the_cursor() -> None:
 
 
 @pytest.mark.asyncio
+async def test_list_page_keeps_only_the_rows_of_the_named_actors() -> None:
+    # The actors bind as one array ANDed with the scope: a predicate that named them in
+    # the statement's text, or one ORed with the scope, would fail here.
+    from server.insights.store.audit import list_page
+
+    ch = StubCH()
+    scope = {"scope_where": " AND namespace = {ns:String}", "scope_params": {"ns": "ns"}}
+    await list_page(
+        "clickhouse", actors=["sa:reader", "process:sa:reader"], limit=5, ch=ch, **scope
+    )
+    await list_page("clickhouse", limit=5, ch=ch, **scope)
+    (sql, params), (unfiltered, without) = ch.query_all_calls
+    assert "AND namespace = {ns:String} AND actor IN {actors:Array(String)}" in sql
+    assert params["actors"] == ["sa:reader", "process:sa:reader"] and "sa:reader" not in sql
+    # No actor named: no predicate, every actor of the scope.
+    assert "actor IN" not in unfiltered and "actors" not in without
+
+
+@pytest.mark.asyncio
+async def test_audit_list_sends_its_actor_filter_with_every_read_of_a_page(monkeypatch) -> None:
+    # A page that ends inside one write reads the write again whole and then whether
+    # anything is older: a read without the filter would add another actor's rows.
+    from server.auth import context as ctx
+    from server.insights.api.models_audit import AuditListInput
+    from server.insights.app import audit as h
+
+    monkeypatch.setattr(ctx, "current_auth", lambda: None)
+    tied = [{**_row(), "row_hash": b"\x00" * 64, "subject": n} for n in "123"]
+    ch = StubCH()
+    ch.query_all_returns.extend([tied[:2], tied, []])
+    monkeypatch.setattr(h, "get_client", lambda: ch)
+    asked = AuditListInput(org="clickhouse", namespace="ns", limit=1, actor=["claude-desktop"])
+    out = await h.handle_audit_list(asked)
+    assert [r.subject for r in out.rows] == ["1", "2", "3"]
+    assert len(ch.query_all_calls) == 3
+    for sql, params in ch.query_all_calls:
+        assert "AND actor IN {actors:Array(String)}" in sql
+        assert params["actors"] == ["claude-desktop"] and params["ns"] == "ns"
+
+
+@pytest.mark.parametrize("actors", [[], [""], [f"sa:{n}" for n in range(21)], ["a" * 513]])
+def test_an_actor_filter_is_one_to_twenty_exact_values(actors: list[str]) -> None:
+    from pydantic import ValidationError
+
+    from server.insights.api.models_audit import AuditListInput
+
+    with pytest.raises(ValidationError):
+        AuditListInput(org="clickhouse", actor=actors)
+    assert AuditListInput(org="clickhouse", actor=["sa:0"] * 20).actor == ["sa:0"] * 20
+    assert AuditListInput(org="clickhouse").actor is None
+
+
+@pytest.mark.asyncio
 async def test_the_cursor_reads_the_same_on_the_previous_build(monkeypatch) -> None:
     # During a rollout the next page may land on the previous build, whose decoder
     # (origin/main server/insights/app/audit.py) takes everything after the first

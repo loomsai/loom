@@ -6,13 +6,21 @@ surfaces (Claude Desktop, Cursor, custom agents) append to.
 
 from __future__ import annotations
 
-from datetime import datetime
+import re
+from datetime import UTC, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
+from server.core.naming import named
+from server.erasure.api.erasure import ErasureStatus
 from server.knowledge.domain.conversations import ConversationRole
+from server.knowledge.domain.session_refs import NO_SESSION, NoSession, parse_ref
+from server.operations.base import MCP_HIDDEN
 from server.operations.read_projection import ProjectedRow
+
+# A date with no time: `until` reads it as the whole day.
+_BARE_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
 class ConversationCreateInput(BaseModel):
@@ -28,7 +36,8 @@ class ConversationCreateInput(BaseModel):
     thread_id: str
     # Display title shown in thread lists; empty = untitled.
     title: str = ""
-    # Free-form JSON stored on the thread row; `conversation.get` returns it.
+    # Free-form JSON stored on the thread row and returned by `conversation.get`; NaN, an
+    # infinity, a lone surrogate or a value deeper than 1024 levels is refused (422).
     metadata: dict[str, Any] = Field(default_factory=dict)
     run_id: str = "-"
     user_id: str = "-"
@@ -63,16 +72,48 @@ class ConversationAppendInput(BaseModel):
     tokens: int = Field(default=0, ge=0)
 
 
+class ConversationImportInput(ConversationAppendInput):
+    """Historical turn import payload (keeps `conversation.append` wire-unchanged)."""
+
+    # Message time (UTC), stored as sent; refused over a minute ahead of the server's
+    # clock. When omitted, the server stamps now.
+    ts: datetime | None = None
+    # Provenance class for imported turns (always "imported").
+    source_class: Literal["imported"] = "imported"
+
+    @field_validator("ts")
+    @classmethod
+    def _ts_in_ch_range(cls, value: datetime | None) -> datetime | None:
+        if value is not None:
+            try:
+                norm = (
+                    value.astimezone(UTC) if value.tzinfo is not None else value.replace(tzinfo=UTC)
+                )
+            except OverflowError as e:
+                raise ValueError("ts must be 1900-01-01 or later and within UTC range") from e
+            if norm.year < 1900:
+                raise ValueError("ts must be 1900-01-01 or later")
+        return value
+
+
 class ConversationAppendOutput(BaseModel):
     # The message id: the one sent, or the content hash the server derived.
     msg_id: str
     # Server time of this call; the message's timestamp when it was written.
     ts: datetime
-    # False when recording is off or the turn was removed while embedding ran.
+    # False when recording is off, a new import is older than the namespace's retention,
+    # or the turn was deleted, before this call or while it ran.
     stored: bool = True
-    # "" (written), "duplicate" (this msg_id already landed; stored=True),
+    # "" (written), "duplicate" (this msg_id already landed and is live; stored=True),
     # "logging_disabled" or "deleted" (stored=False).
     reason: Literal["", "duplicate", "logging_disabled", "deleted"] = ""
+    # True when the turn holds a search vector after this call (written now, or already
+    # there on a duplicate); false when it is not stored or has none.
+    indexed: bool = False
+    # "embed_failed": no vector under the current embedder (the embed raised or did not
+    # finish; a re-sent conversation.import within retention embeds it); "high_sensitivity"
+    # or "role" (system or tool turn): never embedded; "" otherwise.
+    not_indexed: Literal["", "embed_failed", "high_sensitivity", "role"] = ""
 
 
 class ConversationSaveMessageInput(BaseModel):
@@ -160,7 +201,8 @@ class ConversationUnsaveMessageOutput(BaseModel):
 
 class ConversationSetLoggingInput(BaseModel):
     """Toggle whether this namespace records conversation transcripts. When
-    disabled, conversation.append accepts calls but stores nothing."""
+    disabled, conversation.append accepts calls but stores nothing. An admin of the
+    namespace may set it, and so may a writer in a namespace that is their own."""
 
     org: str
     namespace: str
@@ -172,12 +214,18 @@ class ConversationSetLoggingOutput(BaseModel):
     namespace: str
     # The logging switch as it now stands.
     enabled: bool
+    # When this call changed the switch, in epoch milliseconds (`namespace.get`'s
+    # `conversation_logging_set_at`).
+    set_at: int = 0
 
 
 class _ConversationEntry(BaseModel):
     msg_id: str
     # The agent that wrote this turn; a thread read with agent "*" holds several.
     agent: str = ""
+    # Who wrote the turn: empty when it is the caller (or a token the caller made), else
+    # the writer's name, `<person>(token)` for a token that acts as its maker, or `unknown`.
+    by: str = ""
     role: ConversationRole
     content: str
     reasoning: str
@@ -200,7 +248,8 @@ class ConversationUpdateInput(BaseModel):
     thread_id: str
     # Handler raises 400 if all three are absent (no-op signals a caller bug).
     title: str | None = None
-    # New metadata JSON, replacing the old object whole; None leaves it unchanged.
+    # New metadata JSON, replacing the old object whole and refused (422) as in
+    # `conversation.create`; None leaves it unchanged.
     metadata: dict[str, Any] | None = None
     # The thread's new run; None or "-" leaves it unchanged, "" detaches it from its run.
     run_id: str | None = None
@@ -216,50 +265,141 @@ class ConversationUpdateOutput(BaseModel):
 
 
 class ConversationDeleteInput(BaseModel):
-    """Soft-delete one thread: its messages, thread row and embeddings no other agent holds.
+    """Delete one session for good: its recorded turns, thread row and embeddings, and the
+    turns kept for memory extraction, every agent's. Memories learned from it stay.
 
-    Sets `tombstoned_at`: read paths filter tombstoned rows, and the retention TTL
-    on `loom.conversations`, when set, hard-deletes the messages. A turn another
-    agent of the thread holds live with the same text, as a turn search indexes (user,
-    assistant or a summary), keeps its embedding, which the two copies share.
+    Name the session by `thread_id` or by a search hit's `ref`. An admin of the namespace
+    may delete any session; anyone else only a session every row of which they wrote (as
+    themselves, or through a token they made that acts as them). A caller who wrote none of
+    it gets 404; one who wrote part of it gets 403, and an admin can delete it.
 
-    `confirm_thread_id` must equal `thread_id` — guards against UI-dropdown
-    accidents. Single-thread scope; for user/namespace-wide erasure use
-    `erasure.request` with `scope_type` `user_id` or `namespace`.
+    The delete runs as an erasure saga: `erasure.status` follows one that has not finished,
+    and a second delete of the same session while it runs answers that saga.
+    `confirm_thread_id` must equal the session id, a guard against a wrong pick in a list.
     """
 
     org: str
     namespace: str
+    # Part of the identity tuple; the delete covers every agent's turns of the session.
     agent: str
-    # The thread to soft-delete.
-    thread_id: str
-    # Must equal `thread_id`, or the call fails with 400 and nothing is deleted.
+    # The session to delete; pass it or `ref`. Never "-", which means no session.
+    thread_id: str | None = Field(default=None, min_length=1, max_length=256)
+    # A turn of a search hit (`session:<id>#<n>`): deletes that turn's whole session.
+    ref: str | None = Field(default=None, min_length=10, max_length=600)
+    # Must equal the session id (`thread_id`, or the id inside `ref`), or the call fails
+    # with 400 and nothing is deleted.
     confirm_thread_id: str = Field(..., min_length=1, max_length=256)
+
+    @field_validator("thread_id")
+    @classmethod
+    def _thread_id_names_a_session(cls, v: str | None) -> str | None:
+        if v is not None and named(v) is None:
+            raise ValueError(NO_SESSION)
+        return v
+
+    @field_validator("ref")
+    @classmethod
+    def _ref_names_a_turn(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        try:
+            parse_ref(v)
+        except NoSession:
+            raise
+        except ValueError:
+            raise ValueError(
+                "ref must look like session:<id>#<turn>, as a search hit gives it"
+            ) from None
+        return v.strip()
+
+    @model_validator(mode="after")
+    def _ref_or_thread_id(self) -> ConversationDeleteInput:
+        if self.ref is not None and self.thread_id is not None:
+            raise ValueError(
+                "pass ref (a session:<id>#<n> from a search hit) or thread_id, not both"
+            )
+        if self.ref is None and self.thread_id is None:
+            raise ValueError("pass ref or thread_id")
+        return self
+
+    @property
+    def session_id(self) -> str:
+        """The session named by `thread_id` or `ref`."""
+        return parse_ref(self.ref).session_id if self.ref is not None else str(self.thread_id)
 
 
 class ConversationDeleteOutput(BaseModel):
-    # The tombstone time stamped on every affected row.
-    tombstoned_at: datetime
-    # Echo of the input `thread_id`.
+    # The session id deleted.
     thread_id: str
-    # {table_name: rows tombstoned}; for loom.conversation_embeddings, turns (one per
-    # turn however many embedding models hold it).
-    rows_affected: dict[str, int]
-    # Sum of `rows_affected` across tables.
-    total: int
+    # The erasure saga's id; `erasure.status` and `erasure.list` answer it.
+    erasure_id: str
+    # `completed`, `in_progress` (a delete of the same session already running, answered
+    # as it stands, or one handed to the recovery worker) or `failed` (the recovery worker
+    # retries it).
+    status: ErasureStatus
+    # When the delete finished (UTC); None while it has not.
+    deleted_at: datetime | None = None
+    # {saga step: rows it deleted}; {} for a delete already running.
+    rows_affected: dict[str, int] = Field(default_factory=dict)
+    # Sum of `rows_affected`.
+    total: int = 0
+
+
+class ConversationUndoImportInput(BaseModel):
+    """Tombstone the turns one `loom ingest-transcript` run wrote, by its batch id.
+
+    Only turns the caller wrote (its writer list) are touched; a turn someone saved stays.
+    A thread left with no live turn loses its title too. The dedup key keeps tombstones,
+    so importing the same turns again stores nothing."""
+
+    org: str
+    namespace: str
+    # The batch id the import printed: `imp_` and 16 lowercase hex characters.
+    batch_id: str = Field(..., pattern=r"^imp_[0-9a-f]{16}$")
+    # True counts the batch's live turns and removes nothing; default false.
+    dry_run: bool = False
+
+
+class ConversationUndoImportOutput(BaseModel):
+    # Echo of the input `batch_id`.
+    batch_id: str
+    # Distinct turns this call tombstoned; with `dry_run`, the distinct live turns the batch
+    # still holds.
+    turns_removed: int = 0
+    # Threads this call changed: those its turns belong to, and those whose title it
+    # blanked for an earlier call that stopped; with `dry_run`, those an apply would
+    # change: the batch's, and up to 10 an earlier call emptied and left titled.
+    threads: int = 0
+    # True when more of the batch remains: call again with the same input.
+    more: bool = False
 
 
 class ConversationGetInput(BaseModel):
-    """Fetch one thread by id: thread metadata + optional messages."""
+    """Fetch one thread by id, or the turns around a search hit's `ref`.
+
+    A thread read returns the thread's metadata and, on request, its messages. A `ref` read
+    finds the session in the addressed namespace, else in the caller's other namespaces in
+    search's fan-out order, from its recorded conversation or, when it has none, from the
+    turns kept for memory extraction. It numbers the turns as the search did, so the window
+    holds the hit's turn and its neighbours, every agent's, under the caller's reach in that
+    namespace. A missing session, a turn the caller may not read and a turn whose text reads
+    as high all answer `found: false`."""
 
     org: str
     namespace: str
     # "*" or "-" reads every agent's turns in the thread (a turn two agents both logged
     # once), for a caller that has only its id, as conversation.search reads "*" and "-";
-    # any other value reads that one agent's.
+    # any other value reads that one agent's. A `ref` read reads every agent's.
     agent: str
-    # The thread to fetch.
-    thread_id: str
+    # The thread to fetch; pass it or `ref`.
+    thread_id: str | None = None
+    # A turn of a search hit (`session:<id>#<n>`): reads `window` turns on each side of it.
+    ref: str | None = Field(default=None, min_length=10, max_length=600)
+    # Turns read on each side of the `ref` turn (0-20).
+    window: int = Field(default=3, ge=0, le=20)
+    # Characters of each turn a `ref` read returns (40-8000); a longer turn is cut and
+    # marked `truncated`.
+    max_chars: int = Field(default=2000, ge=40, le=8000)
     # Default off: keeps the metadata lookup to two point reads. Flip on to replay.
     include_messages: bool = False
     # At most this many messages when `include_messages` is set (1-1000).
@@ -272,11 +412,52 @@ class ConversationGetInput(BaseModel):
     # of fetching the whole thread and slicing client-side.
     order: Literal["asc", "desc"] = "asc"
 
+    @field_validator("ref")
+    @classmethod
+    def _ref_names_a_turn(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        try:
+            parse_ref(v)
+        except NoSession:
+            raise
+        except ValueError:
+            raise ValueError(
+                "ref must look like session:<id>#<turn>, as a search hit gives it"
+            ) from None
+        return v.strip()
+
+    @model_validator(mode="after")
+    def _ref_or_thread_id(self) -> ConversationGetInput:
+        if self.ref is not None and self.thread_id is not None:
+            raise ValueError(
+                "pass ref (a session:<id>#<n> from a search hit) or thread_id, not both"
+            )
+        if self.ref is None and self.thread_id is None:
+            raise ValueError("pass ref or thread_id")
+        return self
+
+
+class _SessionTurn(BaseModel):
+    # session:<id>#<n>: this turn's place in its session, as a search hit names it.
+    ref: str
+    # Who spoke the turn.
+    said: Literal["user", "assistant"]
+    ts: datetime
+    # Who wrote the turn: empty when it is the caller (or a token the caller made), else
+    # the writer's name, `<person>(token)` for a token that acts as its maker, or `unknown`.
+    by: str = ""
+    # The turn's text, at most `max_chars` characters.
+    content: str
+    # The turn was longer than `max_chars` and `content` is cut.
+    truncated: bool = False
+
 
 class ConversationGetOutput(BaseModel):
-    # False when the thread has neither a thread row nor any live message.
+    # False when the thread has neither a thread row nor any live message; on a `ref`
+    # read, when the ref's turn cannot be read.
     found: bool
-    # Echo of the input `thread_id`.
+    # Echo of the input `thread_id`; on a `ref` read, the ref's session.
     thread_id: str
     # Title from `conversation.create` or `update`; empty when none was set.
     title: str = ""
@@ -292,7 +473,8 @@ class ConversationGetOutput(BaseModel):
     created_at: datetime | None = None
     # When the thread row last changed; None for a thread built by appends only.
     updated_at: datetime | None = None
-    # Live (not tombstoned) messages in the thread, returned even without messages.
+    # Live (not tombstoned) messages in the thread, returned even without messages; on a
+    # `ref` read, the session's highest turn number.
     msg_count: int = 0
     # Populated only when include_messages=True; simple limit/offset slicing
     # (cursor-paginated walks belong on conversation.list).
@@ -300,6 +482,18 @@ class ConversationGetOutput(BaseModel):
     # With `order="asc"`, the `conversation.list` cursor for the turns after this page;
     # None when the page reaches the end, or the order is `desc`.
     next_cursor: str | None = None
+    # On a `ref` read: where the turns were read from, the recorded conversation or the
+    # turns kept for memory extraction; empty on a thread read.
+    source: Literal["conversation", "evidence", ""] = ""
+    # On a `ref` read: the namespace the session was read in; empty on a thread read.
+    namespace: str = ""
+    # On a `ref` read: the ref's turn and its live neighbours within `window`, in order. A
+    # neighbour the caller may not read or whose text reads as high is left out, and the
+    # others keep their numbers.
+    turns: list[_SessionTurn] = Field(default_factory=list)
+    # Whether the caller may delete this session with `conversation.delete`: an admin of
+    # the namespace, or every row of the session is the caller's. The delete checks again.
+    deletable: bool = False
 
 
 class ConversationListInput(BaseModel):
@@ -327,55 +521,141 @@ class ConversationListOutput(BaseModel):
 
 
 class ConversationSearchInput(BaseModel):
-    """Rank conversation messages by embedding similarity to `query`.
+    """Find past-session user and assistant turns by words, phrase or meaning.
 
-    `thread_id`, `run_id` and `role` each narrow the hits, and they combine. User and
-    assistant turns and compaction summaries are embedded, unless their text reads as high;
-    when the embedder is unavailable a substring match stands in, newest first, and it also
-    matches the other system turns and tool turns. No path returns text that reads as high:
-    the vector path checks the text its embedding was built from, and the substring
-    fallback checks the whole turn."""
+    Turns come from the recorded conversations and from the turns kept for memory
+    extraction, which a namespace keeps with recording off too; a session in both is served
+    from its recording. They rank by their words (BM25 over the whole turn), by an exact
+    phrase, or by meaning (embedding similarity, recorded conversations only), each hit with
+    a ref to read around it. `hybrid` fuses the words and meaning rankings by reciprocal
+    rank. A turn several agents logged is one hit, and a page takes at most two hits of one
+    session. No hit returns text that reads as high: the page checks each turn whole. In a
+    namespace that is not the caller's own and does not record conversations, only the
+    caller's own sessions are searched. An empty answer says why in `empty_note`."""
 
     org: str
     namespace: str
     # "*" or "-" searches every agent's turns; any other value, that one agent's.
     agent: str
-    # Text matched against message content, by embedding similarity, or by substring
-    # when the embedder is unavailable.
-    query: str
+    # Words to rank turns by. Empty reads by phrase, time window or thread alone, newest first.
+    query: str = ""
+    # An exact phrase, case-insensitive and word-bounded: every hit holds it, in every mode.
+    phrase: str | None = Field(default=None, min_length=1, max_length=200)
+    # hybrid = words and meaning fused; lexical = words (BM25); semantic = meaning only, over
+    # recorded conversations alone.
+    search_mode: Literal["hybrid", "semantic", "lexical"] = "hybrid"
+    # relevance (needs a query) or recent (newest first). Unset: relevance with a query,
+    # recent without.
+    order: Literal["relevance", "recent"] | None = None
+    # Keep turns written at or after this ISO date or time (UTC when no offset is given; a
+    # bare date: its 00:00).
+    since: datetime | None = None
+    # Keep turns written at or before this ISO date or time (UTC when no offset is given; a
+    # bare date: through that day's end).
+    until: datetime | None = None
+    # A repository id as the plugin tags it (`repo:<id>` or `<id>`): only turns stamped with
+    # it, read by words alone. Turns written before the stamp existed never match.
+    repo: str | None = Field(default=None, min_length=1, max_length=200)
+    # Only the sessions the caller wrote, in every namespace searched.
+    mine: bool = False
     thread_id: str | None = None  # optional: scope to one thread
     run_id: str | None = None  # optional: filter by run_id; None or "-" = every run
-    # Filter by speaker; system turns other than compaction summaries, and tool turns,
-    # are not embedded, so they match only on the substring fallback.
+    # Only this speaker's turns; system and tool turns are never searched.
     role: ConversationRole | None = None
     # Optional owner filter; None or "-" = every user. Integrations that serve many
     # users from one namespace set it so a search cannot cross their user boundary.
     user_id: str | None = None
-    # At most this many hits (1-200). Across agents ("*" or "-") a turn several agents
-    # logged is one hit: the embeddings hold one row per turn, and the substring path
-    # collapses its copies before the limit.
+    # At most this many hits (1-200).
     top_k: int = Field(default=20, ge=1, le=200)
     # "all_mine" also reads the caller's own namespaces, up to
     # `memory_search_fanout_max_namespaces`, as knowledge.search does.
     namespace_scope: Literal["this", "all_mine"] = "all_mine"
+    # Weight of the words ranking in hybrid fusion (0-1); the meaning ranking weighs 1.
+    lexical_weight: float = Field(default=1.0, ge=0.0, le=1.0, json_schema_extra=MCP_HIDDEN)
+
+    @field_validator("phrase")
+    @classmethod
+    def _blank_phrase_is_none(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        return v.strip() or None
+
+    @field_validator("repo")
+    @classmethod
+    def _repo_id(cls, v: str | None) -> str | None:
+        """The id a turn's metadata holds: the tag's `repo:` prefix is not part of it."""
+        if v is None:
+            return None
+        return v.strip().removeprefix("repo:") or None
+
+    @field_validator("until", mode="before")
+    @classmethod
+    def _bare_until_date_covers_the_day(cls, v: Any) -> Any:
+        if isinstance(v, str) and _BARE_DATE.fullmatch(v.strip()):
+            return f"{v.strip()}T23:59:59.999+00:00"
+        return v
+
+    @field_validator("since", "until")
+    @classmethod
+    def _naive_is_utc(cls, v: datetime | None) -> datetime | None:
+        return v.replace(tzinfo=UTC) if v is not None and v.tzinfo is None else v
+
+    @model_validator(mode="after")
+    def _something_to_search(self) -> ConversationSearchInput:
+        has_query = bool(self.query.strip())
+        windowed = self.since is not None or self.until is not None
+        if not (has_query or self.phrase or windowed or self.thread_id):
+            raise ValueError(
+                "conversation.search needs a query, a phrase, a since/until window or a thread_id"
+            )
+        if self.search_mode == "semantic" and not has_query:
+            raise ValueError('search_mode "semantic" needs a query')
+        if self.order == "relevance" and not has_query:
+            raise ValueError('order "relevance" needs a query; use "recent" to list by time')
+        if self.since is not None and self.until is not None and self.since > self.until:
+            raise ValueError("since is after until")
+        return self
 
 
 class _ConversationHit(BaseModel):
+    # session:<id>#<n>: the session and the turn's place in it, to read around the turn.
+    ref: str
+    # The session id: the conversation's thread for a conversation hit, the kept turn's
+    # session for an evidence hit (no thread to open; see source).
     thread_id: str
-    msg_id: str
-    role: ConversationRole
-    content_excerpt: str  # truncated to 240 chars
+    msg_id: str = ""
+    # Who spoke the turn.
+    said: Literal["user", "assistant"]
     ts: datetime
-    namespace: str = ""  # populated on cross-namespace search
+    # The thread's title; empty when it has none.
+    title: str = ""
+    # Who wrote the session: empty when it is the caller (or a token the caller made), else
+    # the writer's name, `<person>(token)` for a token that acts as its maker, or `unknown`.
+    by: str = ""
+    # Characters of the turn (`conversation_search_excerpt_chars`) centred on the first match.
+    content_excerpt: str
+    # Set only when the hit is not in the addressed namespace.
+    namespace: str = ""
+    source: Literal["conversation", "evidence"] = "conversation"
+    # Which ranking found the turn: the words, the meaning, or both.
+    match: Literal["lexical", "semantic", "both"]
+    # Whether the caller may delete this hit's session with `conversation.delete`: an admin
+    # of its namespace, or every row of the session is the caller's. The delete checks again.
+    deletable: bool = False
 
 
 class ConversationSearchOutput(BaseModel):
-    # Matching messages, most similar first and empty when none clears the similarity
-    # floor; newest first, with no floor, on the substring fallback.
+    # Matching turns, best first (newest first under order "recent"); a meaning-only hit
+    # clears the similarity floor.
     hits: list[_ConversationHit]
     # Namespaces of the caller an all_mine search did not read because it stops
     # at `memory_search_fanout_max_namespaces`; address one by name to search it.
     namespaces_skipped: list[str] = Field(default_factory=list)
+    # More turns matched the words than `conversation_search_max_candidates`: the newest
+    # months were scored and older matches left out.
+    lexical_truncated: bool = False
+    # One sentence saying why `hits` is empty; empty when there are hits.
+    empty_note: str = ""
 
 
 class ConversationSearchSavedMessagesInput(BaseModel):
@@ -433,7 +713,7 @@ class ConversationListSavedMessagesInput(BaseModel):
     cursor: str | None = None
     # The output fields the caller reads (a whitelist resolved against the row model;
     # an unknown name is a 422); unset, every field.
-    fields: list[str] | None = None
+    fields: list[str] | None = Field(default=None, fail_fast=True)
 
 
 class ConversationSavedStatusInput(BaseModel):
@@ -477,7 +757,7 @@ class ConversationThreadsInput(BaseModel):
     # The output fields the caller reads (a whitelist
     # resolved against the row model; an unknown name is a 422); unset, every
     # field. Every list operation is projectable.
-    fields: list[str] | None = None
+    fields: list[str] | None = Field(default=None, fail_fast=True)
 
 
 class ConversationThreadSummary(ProjectedRow):

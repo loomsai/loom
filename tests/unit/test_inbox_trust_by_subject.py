@@ -13,6 +13,7 @@ from fastapi import HTTPException
 
 from server.tasks.api import models_task as wire
 from server.tasks.app import common, inboxes, transitions
+from server.tasks.domain.questions import QUESTION_INBOX_CREATOR
 from tests.unit.test_task_inbox import ORG, FakeRepo, _caller, _register, patch_handlers
 
 OWNER = "owner@acme.com"
@@ -210,6 +211,8 @@ def test_owner_subject_reads_both_actor_kinds() -> None:
     assert common.owner_subject({"created_by": "human:jdoe"}) == "jdoe"
     assert common.owner_subject({"created_by": "process:sa:x-1"}) == "sa:x-1"
     assert common.owner_subject({"created_by": ""}) == ""
+    # A default question inbox names no owner a token could be.
+    assert common.owner_subject({"created_by": QUESTION_INBOX_CREATOR}) == ""
 
 
 @pytest.mark.asyncio

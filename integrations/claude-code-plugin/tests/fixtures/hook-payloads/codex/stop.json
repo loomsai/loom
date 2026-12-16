@@ -1,0 +1,11 @@
+{
+  "session_id": "01a275fb-5ed0-7141-ad45-c86d3afa51df",
+  "turn_id": "01a275fb-5edd-7651-b779-ebefb4e14ad9",
+  "transcript_path": "{home}/.codex/sessions/rollout-cx02.jsonl",
+  "cwd": "{cwd}",
+  "hook_event_name": "Stop",
+  "model": "{model}",
+  "permission_mode": "default",
+  "stop_hook_active": false,
+  "last_assistant_message": "Fixed the parser test. The suite passes."
+}

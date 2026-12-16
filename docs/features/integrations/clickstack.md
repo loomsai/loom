@@ -85,20 +85,29 @@ so the backend (`ClickStackBackend` in `server/erasure/app/backends.py`) runs li
   `user_id,user.id,enduser.id,loom.user_id,langfuse.user.id`), ORed, since SDKs disagree
   on the key name. Loom's request span carries `enduser.id`; its model-call spans carry
   `loom.user_id` and `langfuse.user.id`, and with Langfuse configured so does every other
-  span the request opens once its caller is resolved. Each of them also carries
-  `loom.org`, so the org guard below applies.
+  span the request opens once its caller is resolved. The user on the spans of an
+  admitted call is the one its op ledger row (`loom.agent_events`) names: the `user_id`
+  the request names, the pinned user for a token pinned to one (`read_user_id`) whatever
+  the request names, and the token's subject for a request that names none. A call
+  refused before it is admitted, and the request span of an MCP batch, carry the token's
+  subject; with Langfuse configured so does a span that ends before its call is admitted
+  (the read of an HTTP request's body). Each of them also carries `loom.org`, so the org
+  guard below applies.
 - **A namespace scope** matches `loom.namespace` or `service.namespace`. Loom's exporter
   sets `service.namespace` to the constant `loom` and carries the tenant in
   `loom.namespace`; `service.namespace` covers other emitters writing into the same
   ClickStack, and its value `loom` is never matched.
 - **Org guard.** A row tagged with _another_ org's `loom.org` is never erased. A row
-  matched by `loom.namespace` must carry the erasing org's `loom.org`. Loom's op and
-  domain metrics (counters and histograms) carry `loom.namespace` and no org, so a
-  namespace erasure leaves them: they hold no memory content, but their `loom.namespace`
-  label is the namespace name, which for a personal namespace is derived from the user's
-  email. They stay until the collector table's own TTL, if it has one, removes them. A
-  row with no `loom.org` tag matched by a user key or by `service.namespace` (another
-  emitter) is erased, since it may hold the subject.
+  matched by `loom.namespace` must carry the erasing org's `loom.org`. Loom's metrics
+  carry no org, namespace or other tenant label, so a metric row holds no namespace name
+  for an erasure to reach. Metric rows an earlier build wrote may carry
+  `loom.namespace` and no org, and a namespace erasure leaves them: they hold no memory
+  content, but the label is the namespace name, which for a personal namespace is derived
+  from the user's email. They stay until the collector table's own TTL, if it has one,
+  removes them; to remove them sooner, delete the rows of the `otel_metrics_*` tables
+  that carry `Attributes['loom.namespace']` and are older than the upgrade. A row with no
+  `loom.org` tag matched by a user key or by `service.namespace` (another emitter) is
+  erased, since it may hold the subject.
 
 A lightweight delete writes only the row-existence mask, so rows leave every read at
 once and the bytes go at the next merge; `ALTER TABLE … DELETE` would rewrite every

@@ -10,19 +10,23 @@ from typing import Any
 from server.knowledge.app.source_corpus import LostCorpus
 from server.knowledge.app.source_passages import CheckedPassages, collect
 from server.memory.app.ask.source_context import PreparedKnowledge, prepare_knowledge
+from server.observability import degradations
 from server.observability.genai import current_stage, llm_stage
 from server.settings import settings
 
 logger = logging.getLogger(__name__)
 
 
-def knowledge_block_text(hits: list[Any]) -> str:
+def knowledge_block(hits: list[Any]) -> tuple[str, list[Any]]:
     """Render knowledge.search hits as one labelled block, each passage
-    bounded, the block bounded (lowest-ranked dropped first). Empty when there
-    are no hits with content."""
+    bounded, the block bounded (lowest-ranked dropped first), with the hits whose
+    line the block holds, in order: a passage cut to its bound is held, a hit with
+    no content and one dropped at the block's bound are not. Empty when there are
+    no hits with content."""
     passage_max = settings.memory_ask_knowledge_passage_max_chars
     block_max = settings.memory_ask_knowledge_block_max_chars
     lines: list[str] = []
+    kept: list[Any] = []
     for h in hits:
         content = str(getattr(h, "content", "") or "").strip()
         if not content:
@@ -34,11 +38,24 @@ def knowledge_block_text(hits: list[Any]) -> str:
         title = str(getattr(h, "title", "") or getattr(h, "section", "") or "").strip()
         head = f"[knowledge:{src}#{idx}]" + (f" ({title})" if title else "")
         lines.append(f"{head} {content}")
+        kept.append(h)
     while lines and sum(len(x) + 1 for x in lines) > block_max:
         lines.pop()
     if not lines:
-        return ""
-    return "KNOWLEDGE PASSAGES (documents this namespace holds; not memories):\n" + "\n".join(lines)
+        return "", []
+    text = "KNOWLEDGE PASSAGES (documents this namespace holds; not memories):\n" + "\n".join(lines)
+    return text, kept[: len(lines)]
+
+
+@dataclass(frozen=True)
+class AskBlock:
+    """The knowledge block one generation is called with: its text, the count of hits
+    it was rendered from (0 for an empty block), and the hits whose passage the text
+    holds, which a read receipt names."""
+
+    text: str = ""
+    hits: int = 0
+    passages: tuple[Any, ...] = ()
 
 
 @dataclass
@@ -53,13 +70,13 @@ class AskKnowledge:
         return self.passages is None or self.passages.fresh()
 
     @staticmethod
-    def _render(hits: list[Any]) -> tuple[str, int]:
-        block = knowledge_block_text(hits)
-        return block, len(hits) if block else 0
+    def _render(hits: list[Any]) -> AskBlock:
+        text, kept = knowledge_block(hits)
+        return AskBlock(text, len(hits) if text else 0, tuple(kept))
 
-    async def current(self) -> tuple[str, int]:
+    async def current(self) -> AskBlock:
         if self.passages is None:
-            return "", 0
+            return AskBlock()
         hits = await self.passages.current()
         if not self.passages.fresh():
             hits = await self.passages.ordinary()
@@ -71,9 +88,9 @@ class AskKnowledge:
             if self.passages.lost or not self.passages.fresh():
                 raise LostCorpus()
 
-    async def ordinary(self) -> tuple[str, int]:
+    async def ordinary(self) -> AskBlock:
         if self.passages is None:
-            return "", 0
+            return AskBlock()
         return self._render(await self.passages.ordinary())
 
 
@@ -116,7 +133,8 @@ async def knowledge_passages(
         return AskKnowledge(passages)
     except LostCorpus:
         raise
-    except Exception:  # noqa: BLE001 — an unavailable additive plane contributes no passages
+    except Exception as err:  # noqa: BLE001 — an unavailable additive plane contributes no passages
+        degradations.partial("memory.ask", "knowledge_dropped", err)
         logger.warning("knowledge plane on ask unavailable")
         return AskKnowledge()
 

@@ -20,9 +20,9 @@ gate's grant map (`server.core.grant_cache`) and the `grants.list` fold
 further fails closed, an unverified pair still ties: the grant map reads it
 to cap a claim, never to admit one, and a revocation (`spellings`) reaches it.
 
-Reads are cached per (org, subject) for `grant_cache_ttl_seconds`, the bound
-other processes see a grant change within: the auth context, the login
-widening and the restricted gate each ask once per request. A change to a
+Reads are cached per (org, subject) for `grant_cache_ttl_seconds` from the read's
+start, the bound other processes see a grant change within: the auth context, the
+login widening and the restricted gate each ask once per request. A change to a
 row's spellings calls `invalidate`, and a link or an unlink of an email
 `invalidate_org`; each clears this process's entries only.
 `canonical_subject`, which picks the subject a grant is written under, reads
@@ -38,12 +38,17 @@ from typing import Any
 
 from server.auth.fail_closed import note_unreadable
 from server.core.grant_sql import VERIFIED_EMAIL_SQL
+from server.core.logging_config import log_value
 from server.core.principals import has_aliases
+from server.core.ttl_cache import TtlCache
+from server.settings import settings
 
 log = logging.getLogger("loom.auth.aliases")
 
-_CACHE: dict[tuple[str, str], tuple[float, tuple[str, ...]]] = {}
-_CACHE_MAX = 10_000
+# (org, subject) -> the spellings tied to it, kept grant_cache_ttl_seconds from read start.
+_CACHE: TtlCache[tuple[str, str], tuple[str, ...]] = TtlCache(
+    lambda: settings.grant_cache_ttl_seconds, name="auth.aliases", maxsize=10_000
+)
 # Bumped by each invalidation of an org: a read in flight across one is not kept.
 _GENERATION: dict[str, int] = {}
 
@@ -57,29 +62,33 @@ def lowered(subjects: Iterable[str]) -> list[str]:
 async def subject_aliases(org: str, subject: str, *, ch: object | None = None) -> list[str]:
     """`subject` first, then the other spelling(s) the directory ties to it;
     the subject alone when the read fails or nothing is tied to it."""
-    from server.settings import settings
+    try:
+        return await aliases_of(org, subject, ch=ch)
+    except Exception:
+        log.warning(
+            "aliases: lookup failed for %s in %s; subject stands alone",
+            log_value(repr(subject)),
+            log_value(repr(org)),
+            exc_info=True,
+        )
+        note_unreadable()
+        return [subject]
 
+
+async def aliases_of(org: str, subject: str, *, ch: object | None = None) -> list[str]:
+    """`subject_aliases`, cached the same way, raising when the directory cannot be read:
+    for a caller that must not take a failed read for a subject nothing is tied to."""
     if not has_aliases(subject):
         return [subject] if subject else []
     key = (org, subject)
     hit = _CACHE.get(key)
-    now = time.monotonic()
-    if hit is not None and now - hit[0] < settings.grant_cache_ttl_seconds:
-        return list(hit[1])
+    if hit is not None:
+        return list(hit)
+    started = time.monotonic()
     generation = _GENERATION.get(org, 0)
-    try:
-        out = await read_aliases(org, subject, ch)
-    except Exception:
-        log.warning(
-            "aliases: lookup failed for %r in %r; subject stands alone", subject, org, exc_info=True
-        )
-        note_unreadable()
-        return [subject]
-    if _GENERATION.get(org, 0) != generation:
-        return out  # the directory changed while this read ran
-    if len(_CACHE) >= _CACHE_MAX:
-        _CACHE.clear()
-    _CACHE[key] = (now, tuple(out))
+    out = await read_aliases(org, subject, ch)
+    if _GENERATION.get(org, 0) == generation:  # else the directory changed while it ran
+        _CACHE.put(key, tuple(out), started=started)
     return out
 
 
@@ -128,9 +137,11 @@ def invalidate(org: str, subjects: Iterable[str]) -> None:
     `subjects`: a row naming them changed."""
     lowered = {s.lower() for s in subjects if s}
     _GENERATION[org] = _GENERATION.get(org, 0) + 1
-    for key, (_, spellings) in list(_CACHE.items()):
-        if key[0] == org and lowered & {s.lower() for s in (key[1], *spellings)}:
-            del _CACHE[key]
+    _CACHE.pop_where(
+        lambda key, spellings: (
+            key[0] == org and bool(lowered & {s.lower() for s in (key[1], *spellings)})
+        )
+    )
 
 
 def invalidate_org(org: str) -> None:
@@ -138,8 +149,7 @@ def invalidate_org(org: str) -> None:
     its accounts' emails are verified, and a link's owner may not be among
     the spellings a cached read found."""
     _GENERATION[org] = _GENERATION.get(org, 0) + 1
-    for key in [k for k in _CACHE if k[0] == org]:
-        del _CACHE[key]
+    _CACHE.pop_where(lambda key, _: key[0] == org)
 
 
 async def spellings(org: str, subject: str, *, ch: object | None = None) -> list[str]:
@@ -203,6 +213,19 @@ async def verified_spellings(org: str, subject: str, *, ch: object | None = None
     return (await verified_tie(org, subject, ch=ch))[0]
 
 
+async def verified_owner(org: str, subject: str, *, ch: object | None = None) -> str | None:
+    """The login handle (`owner_email`), as stored, of the active account `subject` is by
+    its handle or its verified email: one that is no email first, as `canonical_subject`
+    picks, then the first in sort order; None when none is. Read past a link another
+    process just made; raises when the directory cannot be read."""
+    from server.core.ch import own_write_reads
+
+    with own_write_reads():
+        rows = await _rows(org, subject, ch)
+    owners = (str(r["owner_email"]) for r in rows if r.get("owner_email"))
+    return min(owners, key=lambda o: ("@" in o, o), default=None)
+
+
 async def verified_tie(
     org: str, subject: str, *, ch: object | None = None
 ) -> tuple[list[str], bool]:
@@ -219,6 +242,7 @@ async def verified_tie(
 
 
 __all__ = [
+    "aliases_of",
     "canonical_subject",
     "invalidate",
     "invalidate_org",
@@ -226,6 +250,7 @@ __all__ = [
     "read_aliases",
     "spellings",
     "subject_aliases",
+    "verified_owner",
     "verified_spellings",
     "verified_tie",
 ]

@@ -1,5 +1,6 @@
-"""Every ClickHouse statement of `loom sql-access`: the scope rows in
-`loom.sql_access` and the SQL users of the surface (server.insights.domain.sql_surface)."""
+"""Every ClickHouse statement of `loom sql-access` and of `insights.sql_access`:
+the scope rows in `loom.sql_access` and the SQL users of the surface
+(server.insights.domain.sql_surface)."""
 
 from __future__ import annotations
 
@@ -45,6 +46,28 @@ async def grants(*, ch: _CHClient | None = None) -> list[dict[str, Any]]:
     )
 
 
+async def covering(
+    org: str, namespace: str, *, ch: _CHClient | None = None
+) -> list[dict[str, Any]]:
+    """The SQL users a granted scope row lets read `namespace` of `org`, by
+    name, each once: `scope` is the widest of its covering rows (the row names
+    the namespace, every namespace of the org, or the whole deployment) and
+    `at` when that row was written. A row whose org is `*` covers it whatever
+    namespace the row names, as the views admit it. One user more than an
+    answer lists, so the caller can say the list stops. No other namespace of
+    a user is read."""
+    ch = ch or _default_client()
+    return await ch.query_all(
+        "SELECT user_name, multiIf(max(org = '*'), 'deployment', "
+        "max(namespace = '*'), 'organization', 'namespace') AS scope, "
+        "argMax(updated_at, (org = '*', namespace = '*')) AS at "
+        "FROM loom.sql_access FINAL "
+        "WHERE granted AND (org = '*' OR (org = {org:String} AND namespace IN ({ns:String}, '*'))) "
+        "GROUP BY user_name ORDER BY user_name LIMIT {n:UInt32}",
+        params={"org": org, "ns": namespace, "n": surface.LISTED_USERS + 1},
+    )
+
+
 async def restricted(org: str, *, ch: _CHClient | None = None) -> set[tuple[str, str]]:
     """The namespaces of `org` (every org for ALL) the directory or the code
     registry classifies restricted; the views leave out the same."""
@@ -66,7 +89,7 @@ async def write_rows(rows: list[dict[str, object]], *, ch: _CHClient | None = No
 
 async def user_kind(user: str, *, ch: _CHClient | None = None) -> UserKind:
     """Whether a ClickHouse user named `user` exists, and if so whether it is
-    a SQL user of the surface (it carries the surface's profile)."""
+    a SQL user of the surface (it carries one of the surface's profiles)."""
     ch = ch or _default_client()
     row = await ch.query_one(
         "SELECT count() AS n FROM system.users WHERE name = {u:String}", params={"u": user}
@@ -75,10 +98,25 @@ async def user_kind(user: str, *, ch: _CHClient | None = None) -> UserKind:
         return ""
     own = await ch.query_one(
         "SELECT count() AS n FROM system.settings_profile_elements "
-        "WHERE user_name = {u:String} AND inherit_profile = {p:String}",
-        params={"u": user, "p": surface.PROFILE},
+        "WHERE user_name = {u:String} AND inherit_profile IN {p:Array(String)}",
+        params={"u": user, "p": list(surface.PROFILES)},
     )
     return "surface" if own and int(own["n"]) else "other"
+
+
+async def views_of(users: list[str], *, ch: _CHClient | None = None) -> dict[str, tuple[str, ...]]:
+    """The views each of `users` holds SELECT on, in the surface's order: an
+    empty tuple for a user that holds none. ClickHouse's refusal of the read
+    is raised as it is."""
+    ch = ch or _default_client()
+    rows = await ch.query_all(
+        "SELECT user_name, table FROM system.grants "
+        "WHERE user_name IN {users:Array(String)} AND access_type = 'SELECT' "
+        "AND database = {db:String} AND table IN {views:Array(String)} AND NOT is_partial_revoke",
+        params={"users": users, "db": database(), "views": list(surface.VIEWS)},
+    )
+    held = {(str(r["user_name"]), str(r["table"])) for r in rows}
+    return {u: tuple(v for v in surface.VIEWS if (u, v) in held) for u in users}
 
 
 async def run(statements: list[str], *, ch: _CHClient | None = None) -> None:

@@ -39,6 +39,7 @@ from urllib.parse import quote, unquote
 
 from server.core.ch import acquire_slot
 from server.core.errors import BackendUnavailableError, ValidationError
+from server.core.slots import loop_semaphore
 from server.settings import settings
 
 log = logging.getLogger(__name__)
@@ -322,31 +323,20 @@ async def transfer() -> AsyncIterator[Lease]:
         lease.close()
 
 
-def _semaphore(
-    registry: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore], size: int
-) -> asyncio.Semaphore:
-    """The running loop's semaphore in `registry`."""
-    loop = asyncio.get_running_loop()
-    slots = registry.get(loop)
-    if slots is None:
-        slots = registry[loop] = asyncio.Semaphore(size)
-    return slots
-
-
 async def _acquire_or_overload(
     registry: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore],
     size: int,
     what: str,
 ) -> asyncio.Semaphore:
     """One of the loop's slots in `registry`, held until the caller releases it."""
-    slots = _semaphore(registry, size)
+    slots = loop_semaphore(registry, size)
     await acquire_slot(slots, what)
     return slots
 
 
 async def _listing_or_delete(method: str, **kwargs: Any) -> Any:
     """One S3 call under one of the loop's listing and delete slots, waited for."""
-    slots = _semaphore(_LISTINGS, LISTING_SLOTS)
+    slots = loop_semaphore(_LISTINGS, LISTING_SLOTS)
     await slots.acquire()
     lease = Lease(slots)
     try:

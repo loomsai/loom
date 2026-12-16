@@ -46,6 +46,21 @@ before ClickHouse applies it; watch `system.mutations`.
     or thread again; the orphan-vector sweep tombstones a deleted memory's leftover
     vector, and an erasure's verify step finds the row and retries. `--in-database` reads
     each table once, as its statement starts, so run it while nothing redacts or erases.
+- **`memory.reindex`** is an operation, not a subcommand: call it with an admin session,
+  `loom call memory.reindex --org <org> --namespace <ns> [force:=true] [cursor=<next_cursor>]`
+  ([session commands](../reference/cli.md)). It re-embeds one namespace's memories from
+  their stored values: those with no vector of the configured model (another model's, or
+  a stub still waiting or marked `embed_failed_at` after its attempts ran out), or every
+  one with `force:=true`. Each call reads up to `limit` memories, newest first; pass its
+  `next_cursor` back as `cursor` until it comes back null. A memory whose text the model
+  does not take (too long by Loom's own count, or refused by the provider with a 400,
+  403, 413 or 422) is left as it was and counted in `left_out`, and the walk goes on past
+  it. Any other failure, or a provider that refuses a short probe word too, fails the
+  call: run it again with the same `cursor` once the cause is fixed. A page that would
+  outlast the call's [write deadline](../architecture/failure-and-recovery.md#the-write-deadline)
+  ends early, at the last memory it embedded or left out, and its `next_cursor` goes on from
+  there. One that neither embedded nor left out a memory by then, or that would start with a
+  minute or less left, fails with 504: run it again, with a smaller `limit` if it fails again.
 - **A model of another width.** On ClickHouse 26.8 or later a fresh install codes its
   vector columns (`Quantized`) where `enable_quantized_codec` can be on
   ([ClickHouse](../architecture/clickhouse.md#gated-clickhouse-settings)), and a coded
@@ -57,16 +72,45 @@ before ClickHouse applies it; watch `system.mutations`.
 - **`loom rechunk --org ORG --namespace NS`** re-runs every live document through
   `knowledge.upsert` from its stored content, so documents pick up the current chunking,
   chunk context and vectors (`--source-uri` for one document). Dry run until `--apply`.
+  The deployment's operator runs it, like every command on this page.
+  `knowledge.update_metadata` with `reindex=true` rewrites one text document the same
+  way through the API, and the chunk findings of
+  [`knowledge.inspect`](../features/knowledge.md#inspecting-a-namespaces-documents) name
+  it before this command. Without `--source-uri` the command also rewrites each ingested
+  file as a text document: in a namespace that holds ingested files, run it for one text
+  document at a time.
 - **`loom lexical-stats-rebuild --org ORG --namespace NS`** recomputes the BM25 document
-  frequencies from live rows. The term-frequency views see only inserts, so supersession,
-  tombstones and bulk deletes leave stale vocabulary behind until this runs
-  (`--no-memory` / `--no-knowledge` skip a side). It writes immediately.
+  frequencies, and the spelling counts of memory search's query spelling, from live rows.
+  The views that fold them see only inserts, so supersession, tombstones and bulk deletes
+  leave stale vocabulary behind until this runs (`--no-memory` / `--no-knowledge` /
+  `--no-sessions` skip a side). It writes immediately. The spelling counts are rebuilt under
+  a claim on the namespace that an erasure's rebuild also takes: the command waits up to
+  five minutes for another rebuild of the namespace to finish, then fails with `LeaseBusy`.
+  A run stopped mid-rebuild leaves the claim to expire within three minutes, as its fold
+  may still land. `--backfill`, with no org or namespace, fills the session statistics of
+  every namespace after an upgrade the migration refused to fill at boot
+  ([upgrades](./upgrades.md#session-searchs-word-indexes-and-statistics)).
+- **`loom lexical-postings-status --org ORG`** prints the state of each namespace's
+  postings (`none`, `filling` or `complete`), the largest namespace first, and
+  **`loom lexical-postings-reset --org ORG --namespace NS`** asks the worker that fills
+  them to delete one namespace's postings and write them again. The deployment's
+  operator runs both, like every command on this page. No operation requests a reset, so
+  the `lexical_ranks_from_text` finding of `knowledge.inspect` sends a namespace's
+  readers to the operator. The reset writes a request and deletes nothing itself; no
+  chunk changes, and search returns the same results throughout. A namespace is ranked
+  from its postings once they are `complete` and from chunk text until then, so searches
+  of a reset namespace cost more until the worker has refilled it
+  ([the lexical index of a namespace](../features/knowledge.md#searching)).
 - **`loom reextract --org ORG --namespace SRC --into DST`** replays a namespace's stored
   `set_from_messages` transcripts through a running server's current extractor into
   another namespace (`--token` is a writer token for `DST`, else `$LOOM_API_KEY`, else
   `~/.loom/token`). The source is only read, so you can compare the two namespaces before
   switching readers. `--dry-run` lists the sessions; `--limit-sessions N` replays a
-  sample.
+  sample. After its report it prints, on standard error, one line for each distinct list
+  of fields the server did not apply and one for each part an answer could not read, with
+  the number of calls that carried it:
+  `not applied by the server: <field>, ... (in <n> calls)` or
+  `degraded: <entry> (in <n> calls)`.
 - **`loom recalibrate`** re-probes the embedder and recomputes the adaptive similarity
   thresholds immediately; the `recalibration` worker otherwise does it weekly.
 
@@ -106,9 +150,10 @@ docker exec loom-server loom drops --namespace NS [--org ORG] [--hours 24]
 prints the counts by `stage` and `reason` for the window, with the last time each pair
 was seen; `SELECT * FROM loom.memory_drops WHERE namespace = '…' ORDER BY ts DESC`
 shows the items (`item` holds a key or field name, never used as a metric label).
-Stages include `extract.parse`, `extract.judge`, `extract.truncate`, `write`,
-`entity.extract`, `consolidate.merge`, `records.field`, `chunk.split` and
-`conflict.deferred`.
+Stages include `extract.parse`, `extract.judge`, `extract.truncate`, `extract.verify`,
+`extract.scope`, `write`, `entity.extract`, `consolidate.merge`, `records.field`,
+`chunk.split`, `restates.mark` (restatements of a replaced value left unflagged after the
+write answered) and `conflict.deferred`.
 
 An extraction that fails outright is not a drop: `set_from_messages` answers 502
 `EXTRACTION_FAILED`, and partial failures come back in the response's
@@ -120,22 +165,24 @@ The writers of `loom.entity_edges` filter lexical junk (pronouns, interjections,
 verbs, contraction fragments, two-character tokens) out of the graph.
 
 A namespace whose graph outlived its memories is listed by
-`loom erasure-re-verify --org ORG --orphan-graph` and purged with `--erase`.
+`loom erasure-re-verify --org ORG --orphan-graph`. Deleted, cleared and expired memories
+keep their edges, so the list can hold namespaces nobody asked to erase; `--erase` deletes
+every listed namespace, its restorable memories and graph history included.
 
 ## Erasure
 
-| Call                                                                            | Effect                                                                                                                                     | Use for                                                              |
-| ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------- |
-| `memory.clear` (`ADMIN`)                                                        | tombstones the memories of one `user_id` or `agent` in a namespace; `confirm_subject` must repeat the scope value                          | cleanup, test resets; reversible with `memory.restore`               |
-| `erasure.request` with `scope_type`: `user_id`, `namespace` or `namespace_list` | a resumable saga across every Loom table that can hold the subject's content, then the configured external backends (Langfuse, ClickStack) | erasing a user's data (the audit trail is kept); retiring namespaces |
+| Call                                                                                       | Effect                                                                                                                                     | Use for                                                              |
+| ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------- |
+| `memory.clear` (`ADMIN`)                                                                   | tombstones the memories of one `user_id` or `agent` in a namespace; `confirm_subject` must repeat the scope value                          | explicit removal; refused content cannot be restored                 |
+| `erasure.request` with `scope_type`: `user_id`, `namespace`, `namespace_list` or `session` | a resumable saga across every Loom table that can hold the subject's content, then the configured external backends (Langfuse, ClickStack) | erasing a user's data (the audit trail is kept); retiring namespaces |
 
 The saga checkpoints each step in `loom.erasure_requests` (`ReplacingMergeTree`, rows read
 for 89 days, dropped at 90). After its steps it runs a residue census over every table the
 read paths touch; any row still in scope fails the saga, and the final row carries
 `residue_count`, `residue`, `verified_at` and `census`. A backend that cannot confirm
 deletion fails the saga closed; the `erasure_recovery` worker retries it idempotently until
-`max_attempts`, then leaves it `failed`. `purge: true` hard-deletes instead of tombstoning
-(for throwaway namespaces; no restore window). `external: false` skips the external backends
+`max_attempts`, then leaves it `failed`. Every saga deletes the rows in scope, a tombstoned
+one too, and leaves no restore window. `external: false` skips the external backends
 and is accepted only for `namespace_list`. What erasure promises, and what it does not, is
 in [retention and erasure](../features/memory/retention-and-erasure.md).
 
@@ -146,20 +193,52 @@ WHERE status != 'completed' ORDER BY requested_at DESC LIMIT 20;
 ```
 
 `loom erasure-re-verify --org ORG` prints each failed saga's last reason and a fresh
-census of its scope, read-only (`--id` for one saga), a user saga's with the `purge` it
-was requested with. `--resume` re-runs failed sagas from their checkpoint, the same
-way, past the recovery worker's attempts budget; a step that owns a table the last
-census found rows in runs again even if the checkpoint lists it as done.
+census of its scope, read-only (`--id` for one saga). `--resume` re-runs failed sagas
+from their checkpoint, past the recovery worker's attempts budget; a step that owns a
+table the last census found rows in runs again even if the checkpoint lists it as done.
 `--skip-external` (with `--resume`, failed `namespace_list` sagas only; refused with
-`--completed-since`) finishes the Loom tables when an external backend keeps failing.
-`--completed-since <ISO timestamp>` takes the completed sagas whose census ran at or
-after that time instead of the failed ones (UTC unless the timestamp names an offset):
-after a rollout, the erasures the previous build ran. For those it counts, and with
-`--resume` deletes, only the orphan row links in the saga's scope (rows of
-`entity_triple_rows` and `entity_edge_rows` whose memory has no live row and no row
-written since the saga's census); it runs no saga step again, so data written after the
-erasure stays, even once `memory.delete` has tombstoned it. If a saga cannot be
-recovered, issue the same `erasure.request` again; the operation is idempotent.
+`--completed-since` and `--purge`) finishes the Loom tables when an external backend
+keeps failing. `--completed-since <ISO timestamp>` takes the completed sagas whose
+census ran at or after that time instead of the failed ones (UTC unless the timestamp
+names an offset): after a rollout, the erasures the previous build ran, and any erasure
+whose census a read receipt landed after. For those it counts, and with `--resume`
+deletes, three things in the saga's scope: the orphan row links (rows of
+`entity_triple_rows`, `entity_edge_rows` and `entity_type_rows` whose memory has no live
+row and no row written since the saga's census), the read receipts that landed after the
+census: a namespace's stamped before the second its census finished in, a user's stamped
+up to the second the erasure was recorded in
+([read receipts](../architecture/read-receipts.md#erasure)), and the
+rows of the history of shared copies (`loom.shared_versions`) stamped before the second
+the census finished in, which an erasure run by a build without the table left: a
+namespace's rows, or the rows of the copies promoted from a user's memories. The
+receipts leave through the saga's `read_receipts.delete` step and the history rows
+through its `shared_versions.delete` step, each bounded to that time; no other step
+runs again, so data written after the erasure stays, even once `memory.delete` has
+tombstoned it. A user saga's receipt count reads every receipt of
+the org under the DDL deadline (`LOOM_CH_TIMEOUT_DDL_S`), once per saga; with
+`--resume`, when it finds rows, the step's delete and a recount read them again:
+`--org` and `--id` narrow a run. A user saga whose directory cannot be read is reported
+and skipped, and the run exits 1. With `--completed-since`, a count that exceeds its
+deadline, or a delete still running after `LOOM_ERASURE_MUTATION_WAIT_S`
+(`MutationStillRunning`), ends the run with that error at that saga: sagas are taken
+oldest request first, and those after it are not checked. Run the command again: it
+finds a receipt delete that is still running and waits for it. When a user saga's
+receipt count timed out, set a higher `LOOM_CH_TIMEOUT_DDL_S` for the command. `--org`
+and `--id`, with ids read from `loom.erasure_requests`, reach the other sagas. If a saga
+cannot be recovered, issue the same `erasure.request` again; the operation is
+idempotent.
+
+`--purge` takes the completed sagas an older build may have tombstoned rather than deleted:
+those whose ledger row says `purge` false, and a single namespace's that completed before
+the ledger kept a census, which recorded the `purge` asked for and tombstoned anyway. With
+`--completed-since` it takes only those whose census ran since then. For each it counts, in
+the tables the census counts, the rows of the scope stamped (`tombstoned_at`, a document's
+`superseded_at`, a chunk's `doc_superseded_at`) at or before the saga's census, and with
+`--resume` deletes them: what the saga hid. A user's rows are deleted by the user steps as
+they find them, limited to those stamps. A row written since, served or stamped later,
+stays, so a scope used again after its erasure is cleaned too. Postgres needs nothing, as
+its steps always deleted. The orphan links and late read receipts are `--completed-since`'s.
+The ledger keeps a saga for 90 days, so an erasure older than that is not found.
 
 ### ClickStack erasure index
 
@@ -183,11 +262,12 @@ table, and re-issue the `MATERIALIZE` if it reads 0.
 
 ## Retention
 
-Loom keeps every row until its writer deletes it. Nothing is removed by age by default;
-the retention gauges (`loom.retention.*`) only count candidates.
+Loom keeps every row until its writer deletes it. Nothing is removed by age by default.
 
 - **Per table.** `LOOM_RETENTION_<TABLE>_DAYS=N` for `audit_log`, `agent_events`,
-  `memory`, `memory_embeddings`, `conversations`, `chunks` and `documents`.
+  `memory`, `memory_embeddings`, `conversations`, `chunks` and `documents`. The memory
+  window also expires `memory_versions`, a key's version history
+  ([retention and erasure](../features/memory/retention-and-erasure.md#configured-retention)).
 - **Per namespace.** `retention_days` in the namespace's registration
   (`namespace.register`); the managed tables' TTL becomes one `multiIf` over every
   namespace that sets it. Audit deletion uses only `LOOM_RETENTION_AUDIT_LOG_DAYS`;
@@ -222,11 +302,13 @@ docker exec loom-workers loom code compact --table all --apply # OPTIMIZE … FI
 ```
 
 It runs `OPTIMIZE … FINAL` on a code vector table (`code_chunks_prefix` by default,
-`code_chunks`, `all`, or a table in `LOOM_CODE_VECTOR_TABLES`) once its physical copies
-per key reach `--min-ratio` (default `LOOM_CODE_COMPACT_MIN_RATIO`, 1.5), and waits for
-the merge (`--timeout-s`). `code_chunks` is the largest table in a code-heavy deployment;
-compact it in an announced window. Bulk passes compact on their own after
-`LOOM_CODE_COMPACT_AFTER_BULK_ROWS` rows.
+`code_chunks`, `all`, or a table in `LOOM_CODE_VECTOR_TABLES`) once its physical copies per
+key reach `--min-ratio` (default `LOOM_CODE_COMPACT_MIN_RATIO`, 1.5), and waits for the
+merge (`--timeout-s`). `code_chunks` is the largest table in a code-heavy deployment and has
+no partition key, so its `OPTIMIZE … FINAL` is one merge of the whole table: it runs long
+and needs free disk about the size of the table, and where there is less the server refuses
+it and the command reports the error. Compact it in an announced window. Bulk passes compact
+on their own after `LOOM_CODE_COMPACT_AFTER_BULK_ROWS` rows.
 
 **Changing a table's sort key, partition key or vector codec** is a rebuild, never an
 `ALTER`: `scripts/ops/table_rebuild.py` and `scripts/ops/vector_codec_rebuild.py` copy
@@ -506,6 +588,97 @@ SELECT name, formatReadableSize(free_space) FROM system.disks;
 Let merges collapse versions after large erasures, compact the code vector tables, or
 opt into per-table retention. The symptom-first version of this is in
 [troubleshooting](./troubleshooting.md#the-host-or-clickhouse-runs-out-of-disk).
+
+## Counting proposals edited while pending
+
+What is known about a pending [proposal](../features/memory/writing.md#proposals) was
+learned from the text it held at that moment: a graded run relied on that text, and a
+model's opinion was asked for it. A writer who proposes other text under the same key
+before a reviewer decides leaves that evidence about text nobody is reviewing. The
+statements below count how often that happens in one namespace. They read keys, statuses
+and stored hashes, never a value, and write nothing. They are an operator's read on the
+database, outside Loom's API and its tenant check: bind `org` and `ns` every time.
+
+A key is one identity's row: `(org, namespace, agent, user_id, session_id, memory_key)`.
+The version history keeps every version of a row with its `status` and the hash of its
+text (`content_sha256`), and a version written as a proposal has `status = 'proposed'`.
+Each statement answers two numbers:
+
+- `proposed_keys`: the keys that held a proposed version;
+- `edited_while_pending`: of those, the keys whose proposed versions hold more than one
+  hash.
+
+A pin, a tag or a lock of a pending proposal writes a version with the same hash and
+counts nothing.
+
+Under the ClickHouse memory authority, read `loom.memory_versions`. A version that two
+parts still hold is one hash, so the statement needs no `FINAL`:
+
+```sql
+SELECT count() AS proposed_keys,
+       countIf(texts > 1) AS edited_while_pending
+FROM
+(
+    SELECT agent, user_id, session_id, memory_key,
+           uniqExact(content_sha256) AS texts
+    FROM loom.memory_versions
+    WHERE org = {org:String} AND namespace = {ns:String}
+      AND status = 'proposed'
+      AND match(content_sha256, '^[0-9a-f]{64}$')
+    GROUP BY agent, user_id, session_id, memory_key
+)
+```
+
+`match(content_sha256, '^[0-9a-f]{64}$')` keeps the versions that store a hash and leaves
+out one whose hash column is at its default. Save the statement to a file and bind the two
+parameters on the command line:
+
+```bash
+clickhouse-client --param_org='<org>' --param_ns='<namespace>' --queries-file pending-edits.sql
+```
+
+Under the [Postgres memory authority](./postgres.md), read the revision journal,
+`loom.memory_revisions`. A revision keeps its key and status in typed columns, and one
+written before those columns existed has them NULL with its payload in place, so the
+statement takes each from the column or, when it is NULL, from `row`
+([revision metadata](../architecture/storage-authority.md#revision-metadata)):
+
+```sql
+SELECT count(*) AS proposed_keys,
+       count(*) FILTER (WHERE texts > 1) AS edited_while_pending
+FROM (
+    SELECT coalesce(agent, row->>'agent') AS agent,
+           user_id,
+           coalesce(session_id, row->>'session_id') AS session_id,
+           coalesce(memory_key, row->>'memory_key') AS memory_key,
+           count(DISTINCT content_sha256) AS texts
+    FROM loom.memory_revisions
+    WHERE org = :'org' AND namespace = :'ns'
+      AND coalesce(status, row->>'status', 'active') = 'proposed'
+      AND content_sha256 ~ '^[0-9a-f]{64}$'
+    GROUP BY 1, 2, 3, 4
+) AS keys;
+```
+
+```bash
+psql "$LOOM_PG_DSN" -v org='<org>' -v ns='<namespace>' -f pending-edits-journal.sql
+```
+
+Under that authority the ClickHouse statement answers the same for every revision already
+delivered; the journal is the one to trust, since ClickHouse's history follows it.
+
+What the figure says and does not say:
+
+- The share `edited_while_pending / proposed_keys` says how often evidence gathered for a
+  proposal's earlier text would stand beside other text in this queue.
+- It counts keys, not edits: a proposal edited five times counts once.
+- It overstates when a key is proposed again. A key that was proposed, then decided or
+  deleted, and proposed again with other text has two hashes among its proposed versions
+  and counts as edited, though no text changed while it was pending. A rejected key that
+  its writer proposes again is the common form. The figure is an upper bound.
+- It counts what the history still holds. Versions an [erasure](#erasure) removed are not
+  counted.
+- A namespace with no proposal answers `0, 0`.
 
 ## Related
 

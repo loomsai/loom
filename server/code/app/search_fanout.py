@@ -7,9 +7,14 @@ so a 0.71 in one index is not a 0.71 in another — the rank is the one
 thing the namespaces share. Two caps bound the request: the single-namespace token
 budget (the interleaved list is budgeted again, so a fan-out never serves more than one
 namespace's call would — the byte cap) and a wall deadline (a namespace that has not
-answered is dropped and disclosed, never waited for — the latency cap). Every namespace
-is authorized before anything runs, because the transport bound only `namespace`: one
-unreadable namespace refuses the whole request; nothing is silently dropped.
+answered is dropped and disclosed, never waited for — the latency cap). At most
+`fanout_cap()` namespaces run at once, the rest waiting their turn inside the same
+deadline, which the request's own budget shortens: a namespace that gets its turn late
+gets only what is left of that budget, so queueing never stretches the reply past it
+(`fanout_timeout_ms`, `budget_left`). Every namespace is authorized before anything
+runs, because the transport bound only `namespace`: one unreadable namespace refuses
+the whole request; nothing is silently dropped. A repository group's members arrive
+authorized (`groups.scope_of`), up to 16 of them.
 
 The fan-out itself is not memoized and writes no trace row of its own: each
 per-namespace call goes through the ordinary handler and keeps its memo, its trace row
@@ -23,9 +28,15 @@ import asyncio
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
+from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
 
 from server.code.api.models_search import CodeSearchInput, CodeSearchOutput
+from server.code.app.search_legs import resolve_deadline_ms
+from server.code.domain import deadline as code_deadline
+from server.code.domain.repo_groups import MAX_GROUP_MEMBERS
+from server.core.ch import stops_when_cut
+from server.memory.domain.rerank_names import BUILTIN_PICK
 from server.settings import settings
 
 if TYPE_CHECKING:
@@ -42,6 +53,13 @@ _RISK_ORDER: dict[str, int] = {"low": 0, "medium": 1, "high": 2, "abstain": 3}
 Answered = dict[str, tuple["CodeSearchOutput", int]]
 
 
+async def bounded[T](slots: asyncio.Semaphore, make: Callable[[], Awaitable[T]]) -> T:
+    """`make()` once a slot is free. The call is made only then, so a task cancelled
+    while it waits leaves no coroutine that was never awaited."""
+    async with slots:
+        return await make()
+
+
 async def normalize(inp: CodeSearchInput) -> CodeSearchInput:
     """A one-entry list is the plain single-namespace search on that entry, once
     the entry is authorized: the gate checked `namespace`, not the list."""
@@ -54,22 +72,33 @@ async def normalize(inp: CodeSearchInput) -> CodeSearchInput:
     return inp.model_copy(update={"namespace": inp.namespaces[0], "namespaces": []})
 
 
-async def fan_out(inp: CodeSearchInput, single: SingleSearch) -> CodeSearchOutput:
-    """The whole fan-out: authorize, validate, run, interleave, budget, disclose."""
+async def fan_out(
+    inp: CodeSearchInput, single: SingleSearch, *, group: str = ""
+) -> CodeSearchOutput:
+    """The whole fan-out: authorize, validate, run, interleave, budget, disclose. With
+    `group`, `namespaces` are the members of that repository group, authorized already."""
     from server.code.app.common import resolve_code_identity
     from server.code.app.spans import set_code_span_attributes
 
     namespaces = list(inp.namespaces)
     org, _ = resolve_code_identity(inp.org, namespaces[0])
-    await authorize(org, namespaces)
-    validate(inp, namespaces)
-    timeout_ms = int(settings.code_search_fanout_timeout_ms)
-    answered, dropped = await run_all(inp, namespaces, single, timeout_ms=timeout_ms)
+    if not group:
+        await authorize(org, namespaces)
+    validate(inp, namespaces, cap=MAX_GROUP_MEMBERS if group else None)
+    # The listwise pick's word is of one ranking's first unit, and its call takes most of
+    # the fan-out's deadline: the namespaces are searched without it.
+    if inp.rerank == BUILTIN_PICK:
+        inp = inp.model_copy(update={"rerank": "none"})
+    request_budget = code_deadline.start(resolve_deadline_ms(inp.deadline_ms))
+    timeout_ms = fanout_timeout_ms(request_budget)
+    answered, dropped = await run_all(
+        inp, namespaces, single, timeout_ms=timeout_ms, request_budget=request_budget
+    )
     # The per-namespace searches noted their shape in their own tasks; the fan-out is
-    # priced as the hybrid it runs
+    # priced as the hybrid it runs, a group's as the waves its members may take
     from server.observability.budget_shape import note_budget_shape
 
-    note_budget_shape("hybrid")
+    note_budget_shape("group" if group else "hybrid")
     served, tokens = budget(interleave(answered, namespaces, inp.top_k), inp)
     out = assemble(
         inp,
@@ -80,9 +109,11 @@ async def fan_out(inp: CodeSearchInput, single: SingleSearch) -> CodeSearchOutpu
         tokens,
         timeout_ms=timeout_ms,
         output_model=CodeSearchOutput,
+        group=group,
     )
     set_code_span_attributes(
         fanout=len(namespaces),
+        group_members=len(namespaces) if group else None,
         fanout_dropped=len(dropped),
         route=out.route,
         results=len(out.results),
@@ -98,15 +129,17 @@ async def authorize(org: str, namespaces: list[str], *, op: str = "code.search")
     """Fail closed: every namespace must be readable by the principal, else the request
     is refused (403) — never trimmed to the readable subset. Shared with the presence
     mode of code.symbol / code.grep."""
-    from server.auth.authz import row_in_scope
-    from server.core.errors import AuthInsufficientError
+    from server.auth.authz import row_in_scope, scope_refusal
     from server.operations.base import Role
 
     verdicts = await asyncio.gather(*(row_in_scope(org, ns, Role.VIEWER) for ns in namespaces))
     refused = [ns for ns, ok in zip(namespaces, verdicts, strict=True) if not ok]
     if refused:
-        raise AuthInsufficientError(
-            f"{op}: not authorized to read namespace(s) {refused} in org {org!r}"
+        raise await scope_refusal(
+            f"{op}: not authorized to read namespace(s) {refused} in org {org!r}",
+            Role.VIEWER,
+            org,
+            *refused,
         )
 
 
@@ -116,13 +149,15 @@ async def readable_subset(
     """The namespaces the principal may read, and the rest as `{namespace, reason:
     "not_readable"}`. Only for namespaces LOOM added on its own (a release-branch fan-out,
     a trunk or sibling namespace); a list the caller named goes through `authorize`, which
-    fails closed."""
-    from server.auth.authz import row_in_scope
+    fails closed. One whose grant could not be read is skipped too and noted
+    (`identity: fanout_unverified`), naming no namespace."""
+    from server.auth.authz import row_reach
+    from server.observability import degradations
     from server.operations.base import Role
 
-    verdicts = await asyncio.gather(
-        *(row_in_scope(org, ns, Role.VIEWER, hides_answer=False) for ns in namespaces)
-    )
+    verdicts = await asyncio.gather(*(row_reach(org, ns, Role.VIEWER) for ns in namespaces))
+    if None in verdicts:
+        degradations.partial("identity", "fanout_unverified")
     readable = [ns for ns, ok in zip(namespaces, verdicts, strict=True) if ok]
     skipped = [
         {"namespace": ns, "reason": "not_readable"}
@@ -132,10 +167,34 @@ async def readable_subset(
     return readable, skipped
 
 
-def validate(inp: CodeSearchInput, namespaces: list[str]) -> None:
+def fanout_cap() -> int:
+    """The most namespaces an explicit `namespaces` list may name, and how many one call
+    runs at once: `MAX_NAMESPACES`, lowered by the deployment's
+    `code_search_fanout_max_namespaces`."""
+    return max(1, min(MAX_NAMESPACES, int(settings.code_search_fanout_max_namespaces)))
+
+
+def fanout_timeout_ms(request_budget: code_deadline.Budget | None) -> int:
+    """The fan-out's deadline: `code_search_fanout_timeout_ms`, or the request's budget
+    when that is shorter, so a member past it is cut instead of extending the reply."""
+    timeout_ms = int(settings.code_search_fanout_timeout_ms)
+    return timeout_ms if request_budget is None else min(timeout_ms, request_budget.ms)
+
+
+def budget_left(request_budget: code_deadline.Budget | None) -> dict[str, int]:
+    """The `deadline_ms` of a member whose slot just freed: what is left of the request's
+    budget, at least 1 ms because 0 reads as no budget. Empty without a budget."""
+    if request_budget is None:
+        return {}
+    return {"deadline_ms": max(1, request_budget.left_ms())}
+
+
+def validate(inp: CodeSearchInput, namespaces: list[str], *, cap: int | None = None) -> None:
+    """Refuse a list over `cap` (default: the explicit list's, `fanout_cap()`) and a
+    cursor."""
     from server.core.errors import ValidationError
 
-    cap = max(1, min(MAX_NAMESPACES, int(settings.code_search_fanout_max_namespaces)))
+    cap = fanout_cap() if cap is None else cap
     if len(namespaces) > cap:
         raise ValidationError(
             f"code.search: {len(namespaces)} namespaces exceed this deployment's fan-out "
@@ -156,15 +215,30 @@ async def _timed(ns: str, call: Awaitable[CodeSearchOutput]) -> tuple[str, CodeS
 
 
 async def run_all(
-    inp: CodeSearchInput, namespaces: list[str], single: SingleSearch, *, timeout_ms: int
+    inp: CodeSearchInput,
+    namespaces: list[str],
+    single: SingleSearch,
+    *,
+    timeout_ms: int,
+    request_budget: code_deadline.Budget | None = None,
 ) -> tuple[Answered, list[str]]:
-    """Run the single-namespace search per namespace concurrently under one
-    deadline. A namespace still running at the deadline is cancelled and
-    listed as dropped; a namespace that failed raises its own error."""
-    tasks: dict[str, asyncio.Task[tuple[str, CodeSearchOutput, int]]] = {}
-    for ns in namespaces:
-        sub = inp.model_copy(update={"namespace": ns, "namespaces": []})
-        tasks[ns] = asyncio.ensure_future(_timed(ns, single(sub)))
+    """Run the single-namespace search per namespace, `fanout_cap()` at once,
+    under one deadline that covers the wait for a slot. Each search gets what is left of
+    `request_budget` when its slot frees. A namespace still running or
+    waiting at the deadline is cancelled and listed as dropped, and its reads stop in
+    ClickHouse (`stops_when_cut`); a namespace that failed raises its own error."""
+
+    def search(ns: str) -> Awaitable[tuple[str, CodeSearchOutput, int]]:
+        sub = inp.model_copy(
+            update={"namespace": ns, "namespaces": [], **budget_left(request_budget)}
+        )
+        return _timed(ns, single(sub))
+
+    slots = asyncio.Semaphore(fanout_cap())
+    with stops_when_cut():
+        tasks = {
+            ns: asyncio.ensure_future(bounded(slots, partial(search, ns))) for ns in namespaces
+        }
     try:
         done, pending = await asyncio.wait(tasks.values(), timeout=max(0.001, timeout_ms / 1000.0))
     except BaseException:
@@ -236,7 +310,7 @@ def _merge_work(
 
 
 def _disclosure(
-    answered: Answered, namespaces: list[str], dropped: list[str], *, timeout_ms: int
+    answered: Answered, namespaces: list[str], dropped: list[str], *, timeout_ms: int, group: str
 ) -> dict[str, Any]:
     per: dict[str, Any] = {}
     for ns in namespaces:
@@ -257,6 +331,7 @@ def _disclosure(
         "timeout_ms": timeout_ms,
         "per_namespace": per,
         "dropped": list(dropped),
+        **({"repo_group": group} if group else {}),
     }
 
 
@@ -288,6 +363,7 @@ def assemble(
     *,
     timeout_ms: int,
     output_model: type[CodeSearchOutput],
+    group: str = "",
 ) -> CodeSearchOutput:
     """One response from the per-namespace ones: the first namespace that
     answered leads (route, as_of, calibration text, trace id); the risk is
@@ -339,7 +415,7 @@ def assemble(
         top_similarity=max((answered[ns][0].top_similarity for ns in returned), default=0.0),
         constrained=lead.constrained if lead is not None else False,
         matched_files=lead.matched_files if lead is not None else 0,
-        fanout=_disclosure(answered, namespaces, dropped, timeout_ms=timeout_ms),
+        fanout=_disclosure(answered, namespaces, dropped, timeout_ms=timeout_ms, group=group),
         **_partial_disclosure(answered, namespaces, dropped),
         # A namespace still embedding says so, by name
         note="; ".join(

@@ -1,0 +1,29 @@
+{
+  "case": "A new row takes at most three links: the fourth is left out.",
+  "new_rows": [
+    {"label": "N1", "key": "startup_numbers", "value": "The cache warms in two seconds, the queue drains in one, the index loads lazily, and the pool reuses connections.", "tags": ["source_role:user"]}
+  ],
+  "candidates": [
+    {"label": "S1", "key": "hyp:cache-warm", "value": "The cache warms fast enough to skip preloading.", "kind": "hypothesis", "status": "open"},
+    {"label": "S2", "key": "hyp:queue-drain", "value": "The queue drains before the first request.", "kind": "hypothesis", "status": "open"},
+    {"label": "S3", "key": "hyp:index-lazy", "value": "A lazy index does not slow the first search.", "kind": "hypothesis", "status": "open"},
+    {"label": "S4", "key": "hyp:pool-reuse", "value": "Reused connections cut the start time.", "kind": "hypothesis", "status": "open"}
+  ],
+  "reply": {
+    "kinds": [],
+    "links": [
+      {"from": "N1", "to": "S1", "quote": "The cache warms in two seconds", "reason": "Two seconds is fast enough.", "relation": "supports"},
+      {"from": "N1", "to": "S2", "quote": "the queue drains in one", "reason": "One second is before the first request.", "relation": "supports"},
+      {"from": "N1", "to": "S3", "quote": "the index loads lazily", "reason": "The index loads lazily.", "relation": "supports"},
+      {"from": "N1", "to": "S4", "quote": "the pool reuses connections", "reason": "The pool reuses connections.", "relation": "supports"}
+    ]
+  },
+  "expect": {
+    "kept": [
+      {"type": "link", "memory": "N1", "target": "S1", "from": "N1", "to": "S1", "relation": "supports", "kind": "", "status": "", "said_by": "user"},
+      {"type": "link", "memory": "N1", "target": "S2", "from": "N1", "to": "S2", "relation": "supports", "kind": "", "status": "", "said_by": "user"},
+      {"type": "link", "memory": "N1", "target": "S3", "from": "N1", "to": "S3", "relation": "supports", "kind": "", "status": "", "said_by": "user"}
+    ],
+    "drops": {"row_cap": 1}
+  }
+}

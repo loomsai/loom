@@ -168,12 +168,47 @@ def test_parse_transcript_arm_c_denial_and_loom_provenance() -> None:
     ]
 
 
+def test_parse_transcript_counts_a_code_hook_answer_with_no_permission_denial(
+    tmp_path: Path,
+) -> None:
+    refusal = (
+        "Answered from the Loom code index at 0123456 instead of running Read on "
+        "src/A.cpp; this is the result, not an error."
+    )
+    rows = [
+        {
+            "type": "assistant",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "t1",
+                        "name": "Read",
+                        "input": {"file_path": "/work/ch/src/A.cpp"},
+                    }
+                ]
+            },
+        },
+        {
+            "type": "user",
+            "message": {
+                "content": [{"type": "tool_result", "tool_use_id": "t1", "content": refusal}]
+            },
+        },
+    ]
+    path = tmp_path / "transcript.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    tr = parse_transcript(path, "/work/ch")
+    assert tr.denied_calls == 1
+    assert [e.path for e in tr.events if e.denied] == ["src/A.cpp"]
+
+
 # -- scoring -----------------------------------------------------------------
 
 
 def test_score_cell_view_b_ignores_loom_only_provenance(task) -> None:
     tr = parse_transcript(FIXTURE_DIR / "transcript_arm_C.jsonl")
-    sc = score_cell(task, tr, arm="C", seed=1, shunt_log_lines=2)
+    sc = score_cell(task, tr, arm="C", seed=1, hook_resolved=True)
     # the .h was named by loom AND grepped by the agent -> View B credits it;
     # a path only loom named would not appear in view_b_files
     assert sc.view_b_files == [
@@ -400,10 +435,12 @@ def test_dry_run_driver_composes_arms_without_spending(tmp_path) -> None:
     ]
 
 
-def test_shunt_only_plugin_copies_lib_and_one_hook(tmp_path) -> None:
+def test_shunt_only_plugin_copies_lib_the_hook_and_its_flusher(tmp_path) -> None:
     dest = build_shunt_only_plugin(PLUGIN_SRC, tmp_path / "p")
     assert (dest / "lib" / "code-shunt.mjs").exists()
     assert (dest / "hooks" / "loom-code-shunt.mjs").exists()
+    # lib/code-events.mjs starts it to post the hook's events.
+    assert (dest / "hooks" / "loom-code-events-flush.mjs").exists()
     assert not (dest / "hooks" / "loom-capture.mjs").exists()
     manifest = json.loads((dest / ".claude-plugin" / "plugin.json").read_text())
     assert manifest["name"] == "loom-shunt-only"
@@ -658,6 +695,16 @@ def test_shunt_repo_is_derived_from_the_mirrors_origin_never_a_path() -> None:
     assert slug_of_remote("git@github.com:ClickHouse/loom.git") == "clickhouse/loom"
     assert slug_of_remote("ssh://git@host/ClickHouse/loom") == "clickhouse/loom"
     assert slug_of_remote("/opt/loom") == "" and slug_of_remote("") == ""
+    # A URL's user info is no part of the slug: a path of one part is its host and name.
+    for url in (
+        "https://ci:made-up@git.example/api.git",
+        "https://made-up@git.example/api.git",
+        "https://ci@corp.example:made-up@git.example/api.git",
+        "helper::https://ci:made-up@git.example/api",
+        "HTTPS://ci:made-up@Git.Example/Api.git",
+        "ssh://git@git.example/api.git",
+    ):
+        assert slug_of_remote(url) == "git.example/api", url
 
 
 def test_shunt_resolved_reads_the_hooks_cache_in_the_cells_tmp(tmp_path) -> None:

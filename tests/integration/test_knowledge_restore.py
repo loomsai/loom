@@ -3,6 +3,7 @@ again, searches find it, and what an erasure reached stays retired."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 import uuid
@@ -17,7 +18,7 @@ from server.erasure.app import ledger_reads
 from server.erasure.store import ledger
 from server.knowledge.api.models_knowledge import KnowledgeRestoreInput
 from server.knowledge.app.restore import handle_knowledge_restore
-from server.knowledge.domain.live_chunks import LIVE_CHUNK_SQL
+from server.knowledge.domain.live_chunks import live_chunk_sql
 from server.knowledge.store.documents import DOCUMENT_COLUMNS
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -36,7 +37,7 @@ _DOC_FIELDS = tuple(c for c in DOCUMENT_COLUMNS if c not in ("version", "superse
 def _live_chunks(ch_client, ns: str, uri: str) -> int:
     rows = ch_client.query(
         "SELECT count() FROM loom.chunks WHERE org = {org:String} AND namespace = {ns:String}"
-        " AND source_uri = {uri:String} AND " + LIVE_CHUNK_SQL,
+        " AND source_uri = {uri:String} AND " + live_chunk_sql(namespace="ns"),
         parameters={"org": ORG, "ns": ns, "uri": uri},
     ).result_rows
     return int(rows[0][0])
@@ -63,6 +64,28 @@ def _doc_row(ch_client, ns: str, uri: str) -> dict:
     return dict(zip(res.column_names, row, strict=True))
 
 
+def _rows_left(ch_client, ns: str, uri: str) -> int:
+    """The document's rows and chunks of any version, retired ones too."""
+    params = {"org": ORG, "ns": ns, "uri": uri}
+    where = "org = {org:String} AND namespace = {ns:String} AND source_uri = {uri:String}"
+    return sum(
+        ch_client.query(
+            f"SELECT count() FROM loom.{t} WHERE {where}", parameters=params
+        ).result_rows[0][0]
+        for t in ("documents", "chunks")
+    )
+
+
+def _restore_records(ch_client, ns: str) -> list[dict]:
+    """The subject of each `knowledge.restore` audit row of the namespace, oldest first."""
+    rows = ch_client.query(
+        "SELECT subject FROM loom.audit_log WHERE org = {org:String}"
+        " AND namespace = {ns:String} AND event_type = 'knowledge.restore' ORDER BY ts",
+        parameters={"org": ORG, "ns": ns},
+    ).result_rows
+    return [json.loads(subject) for (subject,) in rows]
+
+
 @pytest.mark.asyncio
 async def test_a_deleted_document_is_restored_with_its_chunks(
     control_plane_url: str, ch_client
@@ -83,10 +106,23 @@ async def test_a_deleted_document_is_restored_with_its_chunks(
         assert live >= 1
         await a.knowledge.delete(uri)
         assert _live_chunks(ch_client, ns, uri) == 0
+        deleted_at = _doc_row(ch_client, ns, uri)["superseded_at"]
 
         out = await a.knowledge.restore(uri)
         assert out["restored"] is True
         assert (out["chunks_restored"], out["original"]) == (live, "none")
+        # The call's one audit row says when the document was deleted and the version
+        # the restore wrote: a read of a past time takes the interval between as deleted.
+        assert _restore_records(ch_client, ns) == [
+            {
+                "org": ORG,
+                "namespace": ns,
+                "source_uri": uri,
+                "revision": before["revision"],
+                "deleted_at": deleted_at.replace(tzinfo=UTC, microsecond=0).isoformat(),
+                "restored_version": _version(ch_client, ns, uri),
+            }
+        ]
         after = _doc_row(ch_client, ns, uri)
         assert after["superseded_at"] is None
         assert {f: after[f] for f in _DOC_FIELDS} == {f: before[f] for f in _DOC_FIELDS}
@@ -100,6 +136,20 @@ async def test_a_deleted_document_is_restored_with_its_chunks(
             "live",
             str(before["doc_id"]),
         )
+    # A call that restored nothing leaves one row too, without the two fields.
+    for _ in range(50):
+        records = _restore_records(ch_client, ns)
+        if len(records) == 2:
+            break
+        await asyncio.sleep(0.1)
+    assert records[1] == {
+        "org": ORG,
+        "namespace": ns,
+        "source_uri": uri,
+        "if_revision": None,
+        "restored": False,
+        "reason": "live",
+    }
 
 
 @pytest.mark.asyncio
@@ -153,12 +203,11 @@ def _forget_erasure(ch_client, value: str) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("deleted_first", [True, False])
-async def test_an_erased_document_is_not_restorable(
+async def test_an_erased_document_is_gone(
     control_plane_url: str, ch_client, deleted_first: bool
 ) -> None:
-    """A namespace erasure that keeps rows: one document deleted before it ran (its
-    retired chunks stamped, so it holds without the ledger row), and one live when it ran
-    (its row superseded in place, its chunks stamped, no supersession rows)."""
+    """A namespace erasure deletes every row of a document deleted before it ran, so
+    nothing is found without the ledger row, and of one live when it ran."""
     from loom import Agent
 
     ns = f"kr-{uuid.uuid4().hex[:6]}"
@@ -171,9 +220,8 @@ async def test_an_erased_document_is_not_restorable(
         if deleted_first:
             _forget_erasure(ch_client, ns)
         out = await a.knowledge.restore(uri)
-    assert (out["restored"], out["reason"]) == (False, "not_restorable")
-    assert _live_chunks(ch_client, ns, uri) == 0
-    assert _doc_row(ch_client, ns, uri)["superseded_at"] is not None
+    assert (out["restored"], out["reason"]) == (False, "not_found")
+    assert _rows_left(ch_client, ns, uri) == 0
 
 
 @pytest.mark.asyncio
@@ -181,8 +229,8 @@ async def test_an_erased_document_is_not_restorable(
 async def test_a_user_erasure_holds_only_that_user_s_deleted_document(
     control_plane_url: str, ch_client, mint_test_token, writer_erased: bool
 ) -> None:
-    """The writer's erasure stamps the retired chunks, so it holds without its ledger row;
-    another user's erasure leaves the document restorable."""
+    """The writer's erasure deletes the document, so nothing is found without its ledger
+    row; another user's erasure leaves the document restorable."""
     from loom import Agent
 
     ns = f"kr-{uuid.uuid4().hex[:6]}"
@@ -203,22 +251,20 @@ async def test_a_user_erasure_holds_only_that_user_s_deleted_document(
             # A user scope spans the org: the other tests' restores must not meet it.
             _forget_erasure(ch_client, erased)
     if writer_erased:
-        assert (out["restored"], out["reason"]) == (False, "not_restorable")
-        assert _live_chunks(ch_client, ns, uri) == 0
+        assert (out["restored"], out["reason"]) == (False, "not_found")
+        assert _rows_left(ch_client, ns, uri) == 0
     else:
         assert out["restored"] is True
         assert _live_chunks(ch_client, ns, uri) >= 1
 
 
-def _queue_erasure(
-    ch_client, scope_type: str, value: str, *, purge: bool = False, completed_at=None
-) -> None:
+def _queue_erasure(ch_client, scope_type: str, value: str, *, completed_at=None) -> None:
     """A ledger row: queued (the saga has not run, so only the ledger says it covers
     anything), or completed at `completed_at`."""
     status = "queued" if completed_at is None else "completed"
     ch_client.insert(
         "loom.erasure_requests",
-        [[uuid.uuid4(), ORG, scope_type, value, "t@x.io", status, 1, purge, completed_at]],
+        [[uuid.uuid4(), ORG, scope_type, value, "t@x.io", status, 1, True, completed_at]],
         column_names=[
             "id",
             "org",
@@ -261,7 +307,7 @@ async def test_a_pending_erasure_of_the_namespace_or_the_writer_keeps_the_docume
 @pytest.mark.asyncio
 async def test_the_ledger_read_returns_the_rows_that_may_reach_the_namespace(ch_client) -> None:
     ns, writer, other = (f"kr-{uuid.uuid4().hex[:6]}" for _ in range(3))
-    listed = json.dumps({"namespaces": [ns], "purge": False})
+    listed = json.dumps({"namespaces": [ns], "external": False})
     since = datetime.now(UTC).replace(tzinfo=None, microsecond=0)
     queued = [
         ("namespace", ns),
@@ -270,7 +316,7 @@ async def test_the_ledger_read_returns_the_rows_that_may_reach_the_namespace(ch_
         ("namespace_list", listed),
     ]
     for scope_type, value in queued:
-        _queue_erasure(ch_client, scope_type, value, purge=value == writer)
+        _queue_erasure(ch_client, scope_type, value)
     _queue_erasure(ch_client, "namespace", f"{ns}-other")
     # The time branch: one finished long before `since`, one after it.
     _queue_erasure(ch_client, "namespace", f"{ns}-old", completed_at=since - timedelta(days=1))
@@ -287,16 +333,12 @@ async def test_the_ledger_read_returns_the_rows_that_may_reach_the_namespace(ch_
         for value in names:
             _forget_erasure(ch_client, value)
     mine = {ns, writer, other, listed}
-    got = sorted(
-        (r["scope_type"], r["scope_value"], bool(r["purge"]))
-        for r in rows
-        if r["scope_value"] in mine
-    )
+    got = sorted((r["scope_type"], r["scope_value"]) for r in rows if r["scope_value"] in mine)
     want = [
-        ("namespace", ns, False),
-        ("namespace", ns, False),
-        ("namespace_list", listed, False),
-        ("user_id", writer, True),
+        ("namespace", ns),
+        ("namespace", ns),
+        ("namespace_list", listed),
+        ("user_id", writer),
     ]
     assert got == sorted(want)
     assert ("user_id", other) in {(r["scope_type"], r["scope_value"]) for r in everyone}
@@ -314,7 +356,7 @@ async def test_a_pending_erasure_listing_the_namespace_keeps_the_document(
     async with Agent(org=ORG, namespace=ns, agent="w", base_url=control_plane_url) as a:
         await a.knowledge.add(content="Russet voles burrow early.", source_uri=uri, title="v")
         await a.knowledge.delete(uri)
-        scope = json.dumps({"namespaces": [f" {ns} "], "purge": False})
+        scope = json.dumps({"namespaces": [f" {ns} "], "external": False})
         _queue_erasure(ch_client, "namespace_list", scope)
         try:
             out = await a.knowledge.restore(uri)
@@ -385,7 +427,7 @@ async def test_a_document_added_twice_comes_back_at_its_last_revision(
     rows = ch_client.query(
         "SELECT DISTINCT JSONExtractUInt(chunk_metadata, 'revision') FROM loom.chunks"
         " WHERE org = {org:String} AND namespace = {ns:String} AND source_uri = {uri:String}"
-        " AND " + LIVE_CHUNK_SQL,
+        " AND " + live_chunk_sql(namespace="ns"),
         parameters={"org": ORG, "ns": ns, "uri": uri},
     ).result_rows
     assert [r[0] for r in rows] == [rev]
@@ -444,13 +486,13 @@ def _partition(ch_client, ns: str, uri: str) -> str:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("merged", [False, True])
-async def test_a_purge_landing_between_the_ledger_reads_leaves_no_copy(
+async def test_an_erasure_landing_between_the_ledger_reads_leaves_no_copy(
     control_plane_url: str, ch_client, monkeypatch: pytest.MonkeyPatch, merged: bool
 ) -> None:
     """The undo's own statements on a real ClickHouse: the handler runs in this process,
-    and the second ledger read finds a purge that registered meanwhile. The undo deletes
+    and the second ledger read finds an erasure that registered meanwhile. The undo deletes
     its own row; merged first (the delete's row folded into it), that leaves none, as the
-    purge would."""
+    erasure would."""
     from loom import Agent
 
     ns = f"kr-{uuid.uuid4().hex[:6]}"
@@ -461,17 +503,17 @@ async def test_a_purge_landing_between_the_ledger_reads_leaves_no_copy(
     deleted_version = _version(ch_client, ns, uri)
     reads: list[int] = []
 
-    async def purge_on_second_read(*_a: object) -> list[dict[str, object]]:
+    async def erasure_on_second_read(*_a: object) -> list[dict[str, object]]:
         reads.append(1)
         if len(reads) < 2:
             return []
         if merged:
             partition = _partition(ch_client, ns, uri)
             ch_client.command(f"OPTIMIZE TABLE loom.documents PARTITION ID '{partition}' FINAL")
-        listed = json.dumps({"namespaces": [ns], "purge": True})
-        return [{"scope_type": "namespace_list", "scope_value": listed, "purge": True}]
+        listed = json.dumps({"namespaces": [ns], "external": False})
+        return [{"scope_type": "namespace_list", "scope_value": listed}]
 
-    monkeypatch.setattr(ledger_reads, "unfinished_reaching", purge_on_second_read)
+    monkeypatch.setattr(ledger_reads, "unfinished_reaching", erasure_on_second_read)
     client = get_client()
     await client.connect()
     try:

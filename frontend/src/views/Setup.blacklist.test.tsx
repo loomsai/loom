@@ -1,11 +1,11 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "../test/rtl";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "../test/rtl";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MyNamespaceEntry, TokenEntry, WhoAmI } from "../api";
 import { useStore } from "../lib/state";
 import { resetNamespaceRoleCache } from "../lib/namespaceRole";
 import { ScopeBadge } from "../components/ScopeBadge";
-import { PRIVACY_FILTERS_MANAGED_BY_ADMIN, PRIVACY_FILTERS_READ_ONLY } from "./admin/Blacklist";
+import { PRIVACY_FILTERS_READ_ONLY } from "./admin/Blacklist";
 import { Setup } from "./Setup";
 
 // Setup's "Never save" panel must not list the blacklist for every visitor: a
@@ -136,16 +136,16 @@ describe("Setup's 'Never save' panel", () => {
     expect(listBlacklist).not.toHaveBeenCalled();
     // The same rule covers the checklist's memory.list total.
     expect(countMemories).not.toHaveBeenCalled();
-    expect(screen.queryByLabelText("Substring to block")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Text to block")).not.toBeInTheDocument();
     expect(screen.queryByText(/Failed|Couldn't/)).not.toBeInTheDocument();
     expect(console.error).not.toHaveBeenCalled();
   });
 
-  it("no namespace selected: still no request", async () => {
+  it("no namespace selected: no Memory tab and no request", async () => {
     seed(viewerNoMemory, [codeRow("code-clickhouse", "code")], "");
     render(<Setup />);
-    await openMemoryTab();
-    expect(await screen.findByText(PRIVACY_FILTERS_MANAGED_BY_ADMIN, undefined, WAIT)).toBeInTheDocument();
+    await screen.findByRole("tab", { name: "Tokens" }, WAIT);
+    expect(screen.queryByRole("tab", { name: "Memory" })).toBeNull();
     expect(listBlacklist).not.toHaveBeenCalled();
     expect(countMemories).not.toHaveBeenCalled();
   });
@@ -171,7 +171,11 @@ describe("Setup's 'Never save' panel", () => {
     await waitFor(() => expect(listBlacklist).toHaveBeenCalledTimes(1), WAIT);
     expect(await screen.findByText("sk-[A-Za-z0-9]{20,}", undefined, WAIT)).toBeInTheDocument();
     expect(screen.getByText(PRIVACY_FILTERS_READ_ONLY)).toBeInTheDocument();
-    expect(screen.getByLabelText("Substring to block")).toBeDisabled();
+    expect(screen.getByLabelText("Text to block")).toBeDisabled();
+    // The type select is part of the form: disabled with it, the matching rule still shown.
+    expect(screen.getByLabelText("Match as")).toBeDisabled();
+    expect(screen.getByText(/^Contains text matches wherever the text appears/)).toBeInTheDocument();
+    expect(screen.getByText(/^A pattern is matched against the value as Loom stores it/)).toBeInTheDocument();
     const remove = screen.getByRole("button", { name: /Remove pattern/ });
     expect(remove).toHaveAttribute("aria-disabled", "true");
     expect(remove).toHaveAccessibleDescription(/^Needs admin on .+\. An admin of it can grant that\.$/);
@@ -179,7 +183,6 @@ describe("Setup's 'Never save' panel", () => {
     expect(addPattern).toHaveAccessibleDescription(/^Needs writer on .+\. An admin of it can grant that\.$/);
     fireEvent.click(addPattern);
     expect(addBlacklist).not.toHaveBeenCalled();
-    expect(screen.queryByText(PRIVACY_FILTERS_MANAGED_BY_ADMIN)).not.toBeInTheDocument();
     // Settings reads no memory count.
     expect(countMemories).not.toHaveBeenCalled();
     // Webhooks are ADMIN: a viewer sees the section, what it needs, and nothing is read.
@@ -214,14 +217,38 @@ describe("Setup's 'Never save' panel", () => {
     await openMemoryTab();
     await waitFor(() => expect(listBlacklist).toHaveBeenCalledTimes(1), WAIT);
     expect(vi.mocked(listBlacklist).mock.calls[0][0]).toEqual({ org: ORG, namespace: MEMORY_NS });
-    expect(await screen.findByLabelText("Substring to block", undefined, WAIT)).toBeInTheDocument();
+    expect(await screen.findByLabelText("Text to block", undefined, WAIT)).toBeInTheDocument();
     expect(await screen.findByRole("button", { name: "Remove pattern sk-[A-Za-z0-9]{20,}" }, WAIT)).toBeInTheDocument();
-    expect(screen.queryByText(PRIVACY_FILTERS_MANAGED_BY_ADMIN)).not.toBeInTheDocument();
     expect(screen.queryByText(PRIVACY_FILTERS_READ_ONLY)).not.toBeInTheDocument();
     expect(await screen.findByRole("heading", { name: "Webhooks" }, WAIT)).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Import a document" }));
     expect(await screen.findByRole("dialog", { name: "Import a document" }, WAIT)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Import" })).not.toHaveAttribute("aria-disabled");
+  }, 15_000);
+
+  // A suggested pattern is a regular expression: added as text, no value contains it.
+  it("a starter sets the regular expression type and adds as one", async () => {
+    const admin: WhoAmI = { authenticated: true, subject: "a@x", org: ORG, roles: ["ADMIN"] };
+    seed(admin, [], MEMORY_NS);
+    render(<Setup />);
+    await openMemoryTab();
+    expect(await screen.findByLabelText("Match as", undefined, WAIT)).toHaveTextContent("Contains text");
+    for (const starter of ["AWS key IDs", "Slack bot tokens", "US SSNs", "API keys"]) {
+      await userEvent.click(screen.getByRole("button", { name: starter }));
+      expect(screen.getByLabelText("Match as")).toHaveTextContent("Regular expression");
+      expect(screen.getByLabelText("Reason")).toHaveValue(starter);
+    }
+    expect(screen.getByLabelText("Regular expression to block")).toHaveValue("sk-[A-Za-z0-9]{20,}");
+    await userEvent.click(screen.getByRole("button", { name: "Add" }));
+    await waitFor(() => expect(addBlacklist).toHaveBeenCalledTimes(1), WAIT);
+    expect(addBlacklist).toHaveBeenCalledWith({ org: ORG, namespace: MEMORY_NS }, "sk-[A-Za-z0-9]{20,}", {
+      pattern_type: "regex",
+      scope: "namespace",
+      reason: "API keys",
+    });
+    // The row under the form reads as the select does.
+    const row = within(screen.getAllByText("sk-[A-Za-z0-9]{20,}")[0].parentElement as HTMLElement);
+    expect(row.getByText("Regular expression")).toBeInTheDocument();
   }, 15_000);
 
   it("drops the previous namespace's patterns on a switch: the list is keyed by its namespace", async () => {
@@ -291,6 +318,7 @@ describe("Setup's remembered connect choice", () => {
     const admin: WhoAmI = { authenticated: true, subject: "a@x", org: ORG, roles: ["ADMIN"] };
     seed(admin, [], MEMORY_NS);
     render(<Setup />);
+    await userEvent.click(await screen.findByRole("radio", { name: "Standard token" }, WAIT));
     await userEvent.click(await screen.findByRole("button", { name: /Create token/ }, WAIT));
     const picker = await screen.findByLabelText(/^Connect/, undefined, WAIT);
     expect(picker).toHaveTextContent("Claude Code");
@@ -301,6 +329,7 @@ describe("Setup's remembered connect choice", () => {
     const admin: WhoAmI = { authenticated: true, subject: "a@x", org: ORG, roles: ["ADMIN"] };
     seed(admin, [], MEMORY_NS);
     render(<Setup />);
+    await userEvent.click(await screen.findByRole("radio", { name: "Standard token" }, WAIT));
     await userEvent.click(await screen.findByRole("button", { name: /Create token/ }, WAIT));
     expect(await screen.findByLabelText(/^Connect/, undefined, WAIT)).toHaveTextContent("Claude Code");
     localStorage.clear();

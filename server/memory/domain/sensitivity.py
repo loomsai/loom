@@ -662,6 +662,28 @@ def high_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
+_MASK = "[redacted]"
+
+
+def mask_high(text: str) -> str:
+    """`text` with every range `high_spans` finds replaced by `[redacted]`, overlapping
+    and touching ranges as one; `text` itself when none is found."""
+    spans = sorted(high_spans(text))
+    if not spans:
+        return text
+    out: list[str] = []
+    kept = 0  # where the text after the last masked range starts
+    start, end = spans[0]
+    for s, e in spans[1:]:
+        if s <= end:
+            end = max(end, e)
+            continue
+        out += (text[kept:start], _MASK)
+        kept, start, end = end, s, e
+    out += (text[kept:start], _MASK, text[end:])
+    return "".join(out)
+
+
 def overlaps_high(source: str, ranges: list[tuple[int, int]]) -> list[bool]:
     """For each [start, end) range of `source` (a chunk's place in the text it was cut from),
     whether it overlaps a high shape in `source` or its own text reads as high. A chunk cut

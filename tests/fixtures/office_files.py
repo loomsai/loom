@@ -1,9 +1,12 @@
 """Files of the binary formats the reference extractor parses, built byte by byte
-for the tests: a PDF of text pages and image pages, with an outline."""
+for the tests: a PDF of text pages and image pages, with an outline, a DOCX of
+paragraphs and a PPTX of slides."""
 
 from __future__ import annotations
 
 import io
+import zipfile
+from collections.abc import Sequence
 
 from pypdf import PdfWriter
 
@@ -138,15 +141,18 @@ def laid_out_pdf(
     image: bytes | list[bytes] = b"",
     forms: tuple[bytes, ...] = (),
     chain: tuple[bytes, ...] = (),
+    cmap: bytes = b"",
 ) -> bytes:
     """A PDF of `pages`, each its content stream as written: fonts F1
-    (Helvetica), F2 (Helvetica-Bold) and F3 (Courier), `width` points wide and
+    (Helvetica), F2 (Helvetica-Bold) and F3 (Courier), and with `cmap` F4, a
+    Helvetica whose codes read through that ToUnicode map, `width` points wide and
     792 high, and `/Rotate 90` on the pages `rotate` lists. `image` is an image
     XObject's dictionary entries and stream (`/Width 1 ... >>\nstream\n...`),
     drawn as /Im1, or a list of them, drawn as /Im1, /Im2 and on. `forms` are
-    form XObjects' content streams, drawn as /Fm1, /Fm2 and on. `chain` is form
-    content streams each holding the next in its own resources (/Ch1 holds /Ch2,
-    the last holds /Im1), as a real file nests them; the page holds /Ch1."""
+    form XObjects' content streams, drawn as /Fm1, /Fm2 and on, with the page's
+    fonts. `chain` is form content streams each holding the next in its own
+    resources (/Ch1 holds /Ch2, the last holds /Im1), as a real file nests them;
+    the page holds /Ch1."""
     objs: list[bytes] = []
 
     def add(body: bytes) -> int:
@@ -163,6 +169,11 @@ def laid_out_pdf(
         )
         for i, name in enumerate((b"Helvetica", b"Helvetica-Bold", b"Courier"), start=1)
     )
+    if cmap:
+        ref = add(b"<< /Length %d >>\nstream\n%s\nendstream" % (len(cmap), cmap))
+        fonts += b" /F4 %d 0 R" % add(
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode %d 0 R >>" % ref
+        )
     entries = [
         b"/Im%d %d 0 R" % (n, add(b"<< /Type /XObject /Subtype /Image " + one + b"\nendstream"))
         for n, one in enumerate([image] if isinstance(image, bytes) else image, start=1)
@@ -172,14 +183,16 @@ def laid_out_pdf(
         % (
             n,
             add(
-                b"<< /Type /XObject /Subtype /Form /BBox [0 0 1 1] /Length %d >>\nstream\n%s\nendstream"
-                % (len(one), one)
+                b"<< /Type /XObject /Subtype /Form /BBox [0 0 1 1] /Resources << /Font << %s >> >>"
+                b" /Length %d >>\nstream\n%s\nendstream" % (fonts, len(one), one)
             ),
         )
         for n, one in enumerate(forms, start=1)
     ]
     if chain:
-        inner = b"/Im1 %d 0 R" % add(b"<< /Type /XObject /Subtype /Image " + GRAY_IMAGE + b"\nendstream")
+        inner = b"/Im1 %d 0 R" % add(
+            b"<< /Type /XObject /Subtype /Image " + GRAY_IMAGE + b"\nendstream"
+        )
         for n in range(len(chain), 0, -1):
             one = chain[n - 1]
             ref = add(
@@ -214,3 +227,137 @@ def text_at(x: float, y: float, text: str, font: int = 1, size: float = 11) -> b
 def rule(x0: float, y0: float, x1: float, y1: float) -> bytes:
     """A stroked line."""
     return b"%g %g m %g %g l S\n" % (x0, y0, x1, y1)
+
+
+# The namespace declarations of a DOCX part and of a PPTX part, and the base of a
+# relationship's type.
+WORD_NS = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+SLIDE_NS = (
+    'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+    'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+    'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'
+)
+MC_NS = 'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"'
+REL_TYPE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+
+def zip_parts(parts: dict[str, str | bytes]) -> bytes:
+    """A zip container of `parts`, each a part's name and its content."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for name, xml in parts.items():
+            z.writestr(name, xml)
+    return buf.getvalue()
+
+
+def rels(*entries: tuple[str, str, str]) -> str:
+    """A relationships part of `(id, type, target)` entries."""
+    body = "".join(
+        f'<Relationship Id="{i}" Type="{REL_TYPE}/{t}" Target="{target}"/>'
+        for i, t, target in entries
+    )
+    return f'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{body}</Relationships>'
+
+
+def wp(text: str, style: str = "", extra: str = "") -> str:
+    """One DOCX paragraph of `text`, with a paragraph style and `extra` paragraph
+    properties."""
+    ppr = f'<w:pPr><w:pStyle w:val="{style}"/>{extra}</w:pPr>' if style or extra else ""
+    return f"<w:p>{ppr}<w:r><w:t>{text}</w:t></w:r></w:p>"
+
+
+def docx(
+    body: str, *, footnotes: str = "", styles: str = "", background: str = "", settings: str = ""
+) -> bytes:
+    """A DOCX whose document part holds `body`, with heading and title styles and
+    `styles` (more style elements, the document defaults), a page colour of
+    `background` when one is given, and a settings part of `settings` when given."""
+    style_part = (
+        f"<w:styles {WORD_NS}>"
+        '<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/></w:style>'
+        '<w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/></w:style>'
+        '<w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/></w:style>'
+        '<w:style w:type="paragraph" w:styleId="Rubric"><w:name w:val="Rubric"/>'
+        '<w:basedOn w:val="Chapter"/></w:style>'
+        '<w:style w:type="paragraph" w:styleId="Chapter"><w:name w:val="Chapter"/>'
+        '<w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style>'
+        f"{styles}</w:styles>"
+    )
+    page = f'<w:background w:color="{background}"/>' if background else ""
+    parts = {
+        "word/document.xml": (
+            f"<w:document {WORD_NS} {MC_NS}>{page}<w:body>{body}</w:body></w:document>"
+        ),
+        "word/styles.xml": style_part,
+    }
+    if footnotes:
+        parts["word/footnotes.xml"] = f"<w:footnotes {WORD_NS}>{footnotes}</w:footnotes>"
+    if settings:
+        parts["word/settings.xml"] = f"<w:settings {WORD_NS}>{settings}</w:settings>"
+    return zip_parts(parts)
+
+
+def slide(shapes: str, show: str = "") -> str:
+    """A slide part of `shapes`."""
+    return f"<p:sld {SLIDE_NS}{show}><p:cSld><p:spTree>{shapes}</p:spTree></p:cSld></p:sld>"
+
+
+def sp(text: str, ph: str | None = None) -> str:
+    """One slide shape of `text`, a paragraph a line, in the placeholder `ph`."""
+    nv = f'<p:nvPr><p:ph type="{ph}"/></p:nvPr>' if ph else "<p:nvPr/>"
+    paras = "".join(f"<a:p><a:r><a:t>{line}</a:t></a:r></a:p>" for line in text.split("\n"))
+    return f"<p:sp><p:nvSpPr>{nv}</p:nvSpPr><p:txBody>{paras}</p:txBody></p:sp>"
+
+
+def pptx(slides: Sequence[str] | None = None) -> bytes:
+    """A deck of `slides`, each a slide part (`slide`), in deck order. With none
+    given: a titled slide with a group, a table and notes, a hidden slide, a slide
+    of one picture and an empty slide, whose part names are not in deck order."""
+    if slides is not None:
+        ids = "".join(f'<p:sldId id="{256 + n}" r:id="s{n}"/>' for n in range(len(slides)))
+        return zip_parts(
+            {
+                "ppt/presentation.xml": (
+                    f"<p:presentation {SLIDE_NS}><p:sldIdLst>{ids}</p:sldIdLst></p:presentation>"
+                ),
+                "ppt/_rels/presentation.xml.rels": rels(
+                    *((f"s{n}", "slide", f"slides/slide{n + 1}.xml") for n in range(len(slides)))
+                ),
+                **{f"ppt/slides/slide{n + 1}.xml": xml for n, xml in enumerate(slides)},
+            }
+        )
+    table = (
+        "<p:graphicFrame><a:graphic><a:graphicData><a:tbl>"
+        "<a:tr><a:tc><a:txBody><a:p><a:r><a:t>Region</a:t></a:r></a:p></a:txBody></a:tc>"
+        "<a:tc><a:txBody><a:p><a:r><a:t>Growth</a:t></a:r></a:p></a:txBody></a:tc></a:tr>"
+        "</a:tbl></a:graphicData></a:graphic></p:graphicFrame>"
+    )
+    notes = f"<p:notes {SLIDE_NS}><p:cSld><p:spTree>{sp('1', 'sldNum')}{sp('Mention EMEA.', 'body')}</p:spTree></p:cSld></p:notes>"
+    parts = {
+        "ppt/presentation.xml": (
+            f"<p:presentation {SLIDE_NS}><p:sldIdLst>"
+            '<p:sldId id="256" r:id="rB"/><p:sldId id="257" r:id="rA"/><p:sldId id="258" r:id="rC"/>'
+            '<p:sldId id="259" r:id="rD"/></p:sldIdLst></p:presentation>'
+        ),
+        "ppt/_rels/presentation.xml.rels": rels(
+            ("rA", "slide", "slides/slide1.xml"),
+            ("rB", "slide", "slides/slide2.xml"),
+            ("rC", "slide", "slides/slide3.xml"),
+            ("rD", "slide", "slides/slide4.xml"),
+        ),
+        # The deck's order is the id list's, not the part names'.
+        "ppt/slides/slide2.xml": slide(
+            sp("Revenue grew\nCosts flat")
+            + sp("Quarterly review", "title")
+            + f"<p:grpSp>{sp('Grouped note')}</p:grpSp>"
+            + table
+        ),
+        "ppt/slides/_rels/slide2.xml.rels": rels(
+            ("n1", "notesSlide", "../notesSlides/notesSlide1.xml")
+        ),
+        "ppt/notesSlides/notesSlide1.xml": notes,
+        "ppt/slides/slide1.xml": slide(sp("Untitled body"), show=' show="0"'),
+        "ppt/slides/slide3.xml": slide("<p:pic/>"),
+        "ppt/slides/slide4.xml": slide(""),
+    }
+    return zip_parts(parts)

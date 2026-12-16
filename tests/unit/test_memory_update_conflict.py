@@ -9,12 +9,15 @@ off skips the check; the row's own key is excluded by the check itself.
 
 from __future__ import annotations
 
+import contextlib
+from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 from fastapi import HTTPException
 
+from server.core.errors import PreconditionFailedError
 from server.memory.api.models_crud import MemoryUpdateInput
 from server.memory.app import conflicts as cf
 from server.memory.app import handlers as mem_handlers
@@ -23,7 +26,7 @@ from server.memory.app import restore as _restore_mod
 from server.memory.app import stack as _stack_mod
 from server.memory.app import update as update_mod
 from server.memory.domain.conflicts import ConflictPeer, ConflictResult
-from server.memory.store import MemoryRow
+from server.memory.store import MemoryRow, key_write_lock
 from server.memory.store import conflict_candidates as conflict_candidates
 
 _NOW = datetime.now(UTC).replace(tzinfo=None)
@@ -70,6 +73,8 @@ class _StubCH:
         self.inserts.append((table, rows))
 
     async def query_all(self, sql: str, params: Any = None, **kwargs: Any) -> list[dict[str, Any]]:
+        if "FROM loom.memory_refusals" in sql:
+            return []
         if (
             "FROM loom.memory FINAL" in sql
             and "PREWHERE (org, namespace, agent, user_id, session_id, memory_key)" in sql
@@ -186,7 +191,8 @@ async def test_clear_verdict_writes_an_active_version_and_resets_the_old_mark(wi
     assert rows[0]["status"] == "active" and rows[0]["conflict_with"] == []
     assert calls.embedding_rows[0]["status"] == "active"
     assert not calls.marked and not calls.refined
-    # Same-key supersession ran with the value-carrying one-row batch.
+    # Same-key supersession ran with the value-carrying one-row batch, which carries what
+    # the revision's stage is read from.
     assert calls.superseded == [
         [
             {
@@ -194,6 +200,11 @@ async def test_clear_verdict_writes_an_active_version_and_resets_the_old_mark(wi
                 "memory_key": "deploy_day",
                 "value": '"Deploys happen on Thursday"',
                 "user_id": "-",
+                "session_id": "-",
+                "memory_type": "semantic",
+                "tags": [],
+                "pinned": False,
+                "verification": "",
             }
         ]
     ]
@@ -225,6 +236,76 @@ async def test_conflict_verdict_flags_both_sides_after_the_write(wired) -> None:
     assert calls.marked == [
         {"org": "test", "new_memory_id": _ID_A, "peer_ids": [_ID_P], "namespace": "personal"}
     ]
+
+
+_IDEA_TAGS = ["source:claude-code", "source_role:assistant"]
+
+
+@pytest.mark.asyncio
+async def test_an_undecided_revision_disputes_nothing(wired, monkeypatch) -> None:
+    """A revision whose tags read undecided lands active and clear: no peer is flagged
+    and its vector owes the conflict resolver no judgement."""
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "memory_conflict_resolver_enabled", True)
+    ch, calls = wired(
+        ConflictResult(verdict="conflict", peers=[_peer()], review=True),
+        row=_row(memory_type="preference"),
+    )
+    out = await update_mod.handle_memory_update(_input(tags=_IDEA_TAGS))
+    assert out.updated and (out.conflict_verdict, out.conflict_peers) == ("clear", 0)
+    ((_, rows),) = ch.inserts
+    assert (rows[0]["status"], rows[0]["conflict_with"]) == ("active", [])
+    assert not calls.marked
+    assert calls.embedding_rows[0].get("conflict_checked_at") is None
+
+
+@pytest.mark.asyncio
+async def test_a_distilled_event_revision_disputes_nothing(wired, monkeypatch) -> None:
+    """A revision of an event a session's distillation wrote lands active and clear, and
+    owes the conflict resolver no judgement."""
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "memory_conflict_resolver_enabled", True)
+    ch, calls = wired(
+        ConflictResult(verdict="conflict", peers=[_peer()], review=True),
+        row=_row(source_trace="observe.extract:event:a>b"),
+    )
+    out = await update_mod.handle_memory_update(_input())
+    assert out.updated and (out.conflict_verdict, out.conflict_peers) == ("clear", 0)
+    ((_, rows),) = ch.inserts
+    assert (rows[0]["status"], rows[0]["conflict_with"]) == ("active", [])
+    assert not calls.marked
+    assert calls.embedding_rows[0].get("conflict_checked_at") is None
+
+
+@pytest.mark.asyncio
+async def test_a_verified_idea_revised_in_its_tags_alone_still_disputes(wired, monkeypatch) -> None:
+    """A person's attestation of the text the revision keeps still decides the row: its
+    conflict stands, the peer is flagged and the resolver owes the pair a judgement."""
+    from server.memory.store.conflict_resolver import OWED_MARK
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "memory_conflict_resolver_enabled", True)
+    sha = update_mod._content_sha256("Deploys happen on Tuesday")
+    verified = _row(
+        memory_type="preference",
+        status="active",
+        conflict_with=[],
+        tags=_IDEA_TAGS,
+        content_sha256=sha,
+        verified_by="human:alice",
+        verified_sha256=sha,
+    )
+    ch, calls = wired(
+        ConflictResult(verdict="conflict", peers=[_peer()], review=True), row=verified
+    )
+    out = await update_mod.handle_memory_update(_input(value=None, tags=[*_IDEA_TAGS, "ci"]))
+    assert out.updated and (out.conflict_verdict, out.conflict_peers) == ("conflict", 1)
+    assert [m["peer_ids"] for m in calls.marked] == [[_ID_P]]
+    assert calls.embedding_rows[0]["conflict_checked_at"] == OWED_MARK
+    # Same-key supersession reads the same stage.
+    assert calls.superseded[0][0]["verification"] == "human"
 
 
 @pytest.mark.asyncio
@@ -281,6 +362,41 @@ async def test_non_searchable_type_has_nothing_to_compare(wired) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored", "change", "written"),
+    [
+        # Another text is not the one the rule's run wrote.
+        ("copy_rule:shared@3", {"value": "Deploys happen on Thursday"}, ""),
+        # The same text, sent again or left out, is.
+        ("copy_rule:shared@3", {"value": "Deploys happen on Tuesday"}, "copy_rule:shared@3"),
+        ("copy_rule:shared@3", {"value": None, "tags": ["runbook"]}, "copy_rule:shared@3"),
+        # A caller's trace says nothing about the text.
+        ("ticket 12", {"value": "Deploys happen on Thursday"}, "ticket 12"),
+    ],
+)
+async def test_another_text_drops_a_copy_rules_marker(
+    wired, stored: str, change: dict[str, Any], written: str
+) -> None:
+    """Fails when a revision that holds another text still says a copy rule's run wrote
+    it, or when one that keeps the text, or a caller's trace, loses the row's trace."""
+    copy = _row(
+        status="active",
+        conflict_with=[],
+        source_trace=stored,
+        cross_promoted_from_namespace="notes",
+    )
+    ch, _calls = wired(ConflictResult(verdict="clear", peers=[]), row=copy)
+    out = await update_mod.handle_memory_update(_input(**change))
+    assert out.updated
+    ((_, rows),) = ch.inserts
+    # The lineage stays: the row is still the copy's.
+    assert (rows[0]["source_trace"], rows[0]["cross_promoted_from_namespace"]) == (
+        written,
+        "notes",
+    )
+
+
+@pytest.mark.asyncio
 async def test_update_by_id_reports_the_same_verdict(wired, monkeypatch) -> None:
     from server.memory.api.models_crud import MemoryUpdateByIdInput
 
@@ -309,6 +425,340 @@ async def test_an_update_is_judged_against_its_rows_user(wired, monkeypatch) -> 
         MemoryUpdateByIdInput(org="test", memory_id=_ID_A, value="Deploys happen on Friday")
     )
     assert calls.check[0]["new_user_id"] == "alice"
+
+
+@pytest.fixture
+def pipeline(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[dict[str, Any]]]:
+    """A pipeline of Loom's own writes, the key's lease free: the audit rows it leaves."""
+    from server.memory.domain.provenance import pipeline_actor
+    from server.observability import audit
+
+    audited: list[dict[str, Any]] = []
+
+    async def emit(**kw: Any) -> None:
+        audited.append(kw)
+
+    @contextlib.asynccontextmanager
+    async def no_lease(*_key: str) -> AsyncIterator[None]:
+        yield  # no Keeper here: the key's lease is free
+
+    monkeypatch.setattr(audit, "emit", emit)
+    monkeypatch.setattr(key_write_lock.key_write_locks, "hold", no_lease)
+    with pipeline_actor("process:code_rename"):
+        yield audited
+
+
+async def _revise_as_pipeline(row: MemoryRow, **files: Any) -> Any:
+    """The pipeline's revision of `row` as it read it: its text and its `files`."""
+    from server.core.hashing import served_content_sha256
+
+    return await update_mod.revise_as_pipeline(
+        "test",
+        "personal",
+        _ID_A,
+        "Deploys happen on Thursday",
+        if_match_sha256=served_content_sha256(row.value),
+        if_match_files=row.files,
+        **files,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_pipelines_revision_keeps_the_rows_writer_and_is_derived(wired, pipeline) -> None:
+    """Loom's own revision of a row: the version stays its writer's (a member's right to
+    their own row goes with `actor`) under the row's cap, what its writer asserted is
+    `derived` on the row and its search document, the audit row names the pipeline, it
+    lands only over the head it was planned for, and it retires no same-key row."""
+    from server.core.hashing import served_content_sha256
+
+    row = _row(actor="human:alice", source_class="asserted", status="active", char_limit=400)
+    ch, calls = wired(ConflictResult(verdict="clear", peers=[]), row=row)
+    planned_on = served_content_sha256(row.value)
+    out = await _revise_as_pipeline(row)
+    ((_, rows),) = ch.inserts
+    with pytest.raises(HTTPException) as refused:
+        await update_mod.revise_as_pipeline(
+            "test",
+            "personal",
+            _ID_A,
+            "Deploys happen on Friday",
+            if_match_sha256="0" * 64,
+            if_match_files=[],
+        )
+    missing = await update_mod.revise_as_pipeline(
+        "test",
+        "personal",
+        _ID_P,
+        "Deploys happen on Friday",
+        if_match_sha256=planned_on,
+        if_match_files=[],
+    )
+    assert out.updated and rows[0]["value"] == '"Deploys happen on Thursday"'
+    assert (rows[0]["actor"], rows[0]["source_class"]) == ("human:alice", "derived")
+    assert rows[0]["char_limit"] == 400
+    assert calls.embedding_rows[0]["source_class"] == "derived"
+    (event,) = pipeline
+    assert (event["event_type"], event["actor"]) == ("memory.update_by_id", "process:code_rename")
+    assert event["subject"]["source_class"] == "derived"
+    assert refused.value.status_code == 409 and len(ch.inserts) == 1
+    assert not missing.updated
+    assert calls.superseded == []  # a caller's revision retires its key's older rows
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source_class", ["external", "imported", "extracted", "observed", ""])
+async def test_a_pipelines_revision_never_promotes_the_row(
+    wired, pipeline, source_class: str
+) -> None:
+    """Only a downgrade: an `external` row is on probation until someone attests it and
+    an `imported` one ranks below a statement, and a rename nobody read lifts neither.
+    Every class but `asserted` is the row's own on the version, its search document and
+    the audit row."""
+    row = _row(actor="process:fetcher", source_class=source_class, status="active")
+    ch, calls = wired(ConflictResult(verdict="clear", peers=[]), row=row)
+    assert (await _revise_as_pipeline(row)).updated
+    ((_, rows),) = ch.inserts
+    assert (rows[0]["actor"], rows[0]["source_class"]) == ("process:fetcher", source_class)
+    assert calls.embedding_rows[0]["source_class"] == source_class
+    assert pipeline[0]["subject"]["source_class"] == source_class
+
+
+_OWED = ConflictResult(verdict="clear", peers=[], review=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "verdict",
+    [
+        ConflictResult(verdict="duplicate", peers=[_peer()], duplicate_of_id=_ID_P),
+        ConflictResult(verdict="merge", peers=[_peer()], existing_memory_id=_ID_P),
+        ConflictResult(verdict="refines", peers=[_peer()], refined_peers=[_peer()]),
+        ConflictResult(verdict="conflict", peers=[_peer()], review=True),
+        ConflictResult(verdict="rejected", peers=[_peer(pinned=True)], pinned_blocker_id=_ID_P),
+        _OWED,  # a peer the conflict resolver would judge the revision against
+    ],
+    ids=lambda v: "owed" if v is _OWED else v.verdict,
+)
+async def test_a_pipelines_revision_close_to_another_memory_is_refused(
+    wired, pipeline, monkeypatch, verdict: ConflictResult
+) -> None:
+    """Nobody asked for the revision, so it does nothing a writer's own does to another
+    row or to its own standing: not written as a duplicate, no peer flagged, superseded
+    or queued for the resolver. Refused (409) with nothing written; the text stays."""
+    from server.settings import settings
+
+    # the resolver's queue is read only where the resolver runs
+    monkeypatch.setattr(settings, "memory_conflict_resolver_enabled", verdict is _OWED)
+    row = _row(actor="human:alice", source_class="asserted", status="active")
+    ch, calls = wired(verdict, row=row)
+    with pytest.raises((PreconditionFailedError, HTTPException)) as refused:
+        await _revise_as_pipeline(row)
+    assert refused.value.status_code == 409
+    assert ch.inserts == [] and calls.embedding_rows == [] and pipeline == []
+    assert not calls.marked and not calls.refined and not calls.superseded
+
+
+_ACTIVE = {"actor": "human:alice", "source_class": "asserted", "status": "active"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("read", "since"),
+    [
+        ("active", {"pinned": True}),
+        ("active", {"verified_by": "human:bob"}),
+        # a service account's attestation of this text would be left stale
+        ("active", {"verified_by": "process:ci"}),
+        ("active", {"status": "superseded"}),
+        ("active", {"status": "duplicate", "duplicate_of": _ID_P}),
+        ("active", {"status": "conflicted"}),
+        # flagged before the pipeline read it: a `clear` check would drop its side alone
+        ("conflicted", {"status": "conflicted"}),
+    ],
+    ids=["pinned", "verified", "attested", "superseded", "duplicate", "flagged", "conflicted"],
+)
+async def test_a_pipelines_revision_is_refused_over_a_head_held_or_retired_since_it_was_read(
+    wired, pipeline, monkeypatch, read: str, since: dict[str, Any]
+) -> None:
+    """A pin, an attestation and a status change leave the content hash as the pipeline
+    read it, so the hash precondition passes: the head read under the key's lock is the
+    one that decides. Refused (409) before the embedding call, with nothing written."""
+    from server.core.hashing import served_content_sha256
+
+    row = _row(**_ACTIVE | {"status": read})
+    sha = served_content_sha256(row.value)
+    attestation = {"verified_sha256": sha} if "verified_by" in since else {}
+    ch, calls = wired(ConflictResult(verdict="clear", peers=[]), row=row)
+    reads = iter([row, _row(**_ACTIVE | since | attestation)])
+
+    async def get_by_id(memory_id: str, **_: Any) -> MemoryRow:
+        return next(reads)  # the pipeline's read, then the write's under the lock
+
+    monkeypatch.setattr("server.memory.store.get_by_id", get_by_id)
+    with pytest.raises(PreconditionFailedError) as refused:
+        await _revise_as_pipeline(row)
+    assert refused.value.status_code == 409 and next(reads, None) is None
+    assert ch.inserts == [] and calls.check == [] and calls.embedding_rows == []
+    assert pipeline == []
+
+
+@pytest.mark.asyncio
+async def test_a_pipelines_revision_is_refused_over_a_head_whose_files_changed(
+    wired, pipeline, monkeypatch
+) -> None:
+    """A write that keeps the text and changes `files` leaves the content hash as the
+    pipeline read it. What the pipeline made from the files it read (the memory's code
+    links) is of another head, and the `files` it gives would replace the writer's:
+    refused (409) before the embedding call, with nothing written."""
+    row = _row(**_ACTIVE, files=["src/io/reader.py"])
+    ch, calls = wired(ConflictResult(verdict="clear", peers=[]), row=row)
+    reads = iter([row, _row(**_ACTIVE, files=["src/io/reader.py", "docs/io.md"])])
+
+    async def get_by_id(memory_id: str, **_: Any) -> MemoryRow:
+        return next(reads)  # the pipeline's read, then the write's under the lock
+
+    monkeypatch.setattr("server.memory.store.get_by_id", get_by_id)
+    with pytest.raises(PreconditionFailedError) as refused:
+        await _revise_as_pipeline(row, files=["src/io/read.py"])
+    assert refused.value.status_code == 409 and next(reads, None) is None
+    assert ch.inserts == [] and calls.check == [] and calls.embedding_rows == []
+    assert pipeline == []
+
+
+@pytest.mark.asyncio
+async def test_a_pipelines_revision_writes_the_files_it_gives_over_those_it_read(
+    wired, pipeline
+) -> None:
+    """Listed in another order, the files are the ones it read: the row takes the
+    pipeline's. With none given, the row keeps its own."""
+    row = _row(**_ACTIVE, files=["src/io/reader.py", "docs/io.md"])
+    ch, _calls = wired(ConflictResult(verdict="clear", peers=[]), row=row)
+    assert (await _revise_as_pipeline(row, files=["docs/io.md", "src/io/read.py"])).updated
+    assert (await _revise_as_pipeline(row)).updated
+    (_, swapped), (_, kept) = ch.inserts
+    assert swapped[0]["files"] == ["docs/io.md", "src/io/read.py"]
+    assert kept[0]["files"] == ["src/io/reader.py", "docs/io.md"]
+
+
+@pytest.mark.asyncio
+async def test_a_pipelines_revision_replaces_the_tags_only_when_it_gives_them(
+    wired, pipeline
+) -> None:
+    row = _row(**_ACTIVE, tags=["ci", "decision:proposed"])
+    ch, _calls = wired(ConflictResult(verdict="clear", peers=[]), row=row)
+    assert (await _revise_as_pipeline(row, tags=["ci"])).updated
+    assert (await _revise_as_pipeline(row)).updated
+    (_, given), (_, kept) = ch.inserts
+    assert (given[0]["tags"], kept[0]["tags"]) == (["ci"], ["ci", "decision:proposed"])
+
+
+@pytest.mark.asyncio
+async def test_owed_ok_writes_an_owed_revision_with_its_mark(wired, pipeline, monkeypatch) -> None:
+    """A `clear` verdict the resolver owes a judgement is written with the mark on its
+    vector row; a `conflict` is still refused (409), with nothing written."""
+    from server.memory.store.conflict_resolver import OWED_MARK
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "memory_conflict_resolver_enabled", True)
+    row = _row(**_ACTIVE)
+    ch, calls = wired(_OWED, row=row)
+    assert (await _revise_as_pipeline(row, owed_ok=True)).updated
+    assert calls.embedding_rows[0]["conflict_checked_at"] == OWED_MARK and not calls.marked
+    ch, calls = wired(ConflictResult(verdict="conflict", peers=[_peer()], review=True), row=row)
+    with pytest.raises((PreconditionFailedError, HTTPException)) as refused:
+        await _revise_as_pipeline(row, owed_ok=True)
+    assert refused.value.status_code == 409 and ch.inserts == [] and not calls.marked
+
+
+@pytest.mark.asyncio
+async def test_adoption_lands_beside_resolver_band_peer(wired, pipeline, monkeypatch) -> None:
+    """A capture's adoption runs the real revision and conflict check: beside a decided
+    peer of the same type and another idea of the same writer, each at similarity 0.70,
+    the idea disputes nothing and the peer is owed a judgement. One version lands `clear`
+    with the owed mark on its vector row, and every column but the revised ones is the
+    head's (the write-path rule)."""
+    from server.memory.app import pipeline as mp
+    from server.memory.app.pipeline_state import WorkflowState
+    from server.memory.domain import memory_stage
+    from server.memory.domain.provenance import pipeline_actor
+    from server.memory.store.conflict_resolver import OWED_MARK
+    from server.memory.store.rows import build_memory_version_row
+    from server.settings import settings
+    from tests.unit.test_conflict_stage import _row as _peer_row
+    from tests.unit.test_conflict_stage import _RowsCH
+
+    real_check = cf.check_on_commit
+    idea_tags = ["source:claude-code", "decision", "decision:proposed", "source_role:assistant"]
+    head = _row(
+        **_ACTIVE | {"source_class": "extracted"},
+        memory_type="decision",
+        memory_key="ci_cache_redis_sidecar",
+        value="Move CI caching to a Redis sidecar — floated by the assistant",
+        tags=idea_tags,
+        conflict_with=[],
+    )
+    ch, calls = wired(ConflictResult(verdict="clear", peers=[]), row=head)
+    peers = _RowsCH(
+        [
+            _peer_row("rule", "CI caches build outputs in the Actions cache", 0.30),
+            _peer_row("idea2", "Run the test job as four shards", 0.30, undecided=True),
+        ]
+    )
+
+    async def threshold(*a: Any, **k: Any) -> float:
+        return 0.85
+
+    async def duplicate(*a: Any, **k: Any) -> float:
+        return 0.97
+
+    async def allow(*a: Any, **k: Any) -> dict[str, tuple[str, str]]:
+        return {}
+
+    async def policy(*a: Any, **k: Any) -> str:
+        return "auto_reinforce"
+
+    monkeypatch.setattr(cf, "check_on_commit", real_check)
+    monkeypatch.setattr(cf, "get_client", lambda: peers)
+    monkeypatch.setattr(cf, "_resolve_threshold", threshold)
+    monkeypatch.setattr(cf, "_resolve_duplicate_threshold", duplicate)
+    monkeypatch.setattr(cf, "_allowlisted_keys", allow)
+    monkeypatch.setattr(cf, "namespace_conflict_policy", policy)
+    monkeypatch.setattr(settings, "memory_conflict_resolver_enabled", True)
+    monkeypatch.setattr(settings, "memory_conflict_resolver_min_similarity", 0.60)
+    state = WorkflowState(
+        org="test",
+        namespace="personal",
+        agent="cursor",
+        messages=[{"role": "user", "content": "yes, move CI caching to the Redis sidecar"}],
+        extra_tags=["source:claude-code"],
+    )
+    decision = "CI caching moves to a Redis sidecar."
+    fact = {
+        "key": "ci_cache",
+        "value": decision,
+        "tags": ["decision"],
+        "source_message_indices": [0],
+    }
+    with pipeline_actor("human:alice"):
+        assert await mp._adopt(state, [(fact, _ID_A)]) == []
+    assert state.adopted == 1 and not calls.marked
+    ((_, rows),) = ch.inserts
+    assert calls.embedding_rows[0]["conflict_checked_at"] == OWED_MARK
+    tags = memory_stage.adopted_tags(idea_tags, ["user"])
+    assert (rows[0]["value"], rows[0]["tags"]) == (f'"{decision}"', tags)
+    expected = build_memory_version_row(head)
+    moved = {k for k in expected if rows[0][k] != expected[k]}
+    assert moved <= {"value", "tags", "version", "content_sha256", "source_class", "updated_at"}
+
+
+@pytest.mark.asyncio
+async def test_an_attestation_of_an_earlier_text_holds_no_pipeline_revision(
+    wired, pipeline
+) -> None:
+    """It binds nothing of the text as it is: a caller's own revision left it behind."""
+    row = _row(**_ACTIVE, verified_by="process:ci", verified_sha256="0" * 64)
+    ch, _calls = wired(ConflictResult(verdict="clear", peers=[]), row=row)
+    assert (await _revise_as_pipeline(row)).updated and len(ch.inserts) == 1
 
 
 def test_own_key_is_excluded_by_the_check_itself() -> None:
@@ -367,3 +817,139 @@ async def test_embedding_mirror_keeps_provenance_and_attestation(wired) -> None:
     )
     await update_mod.handle_memory_update(_input())
     assert calls.embedding_rows[0]["verified"] == 0
+
+
+# ---- the restate probe: the replaced value's restatements (`restates`)
+
+
+@pytest.fixture
+def probes(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Any, set[str]]]:
+    """The restate probes the revision ran: (probe, the peers its own verdict named)."""
+    from server.memory.app import restates
+
+    seen: list[tuple[Any, set[str]]] = []
+
+    async def read(probe: Any, verdict_peer_ids: Any) -> list[dict[str, Any]]:
+        seen.append((probe, set(verdict_peer_ids)))
+        return []
+
+    monkeypatch.setattr(restates, "_read_restaters", read)
+    return seen
+
+
+class _CountingEmbedder:
+    """One vector per text, each distinct; every provider request recorded."""
+
+    dim = 3
+    model_name = "counting"
+
+    def __init__(self) -> None:
+        self.requests: list[list[str]] = []
+
+    async def embed_many(self, texts: list[str]) -> list[list[float]]:
+        self.requests.append(list(texts))
+        return [[float(len(self.requests)), float(i), 1.0] for i in range(len(texts))]
+
+    async def embed(self, text: str) -> list[float]:
+        return (await self.embed_many([text]))[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verdict", ["clear", "conflict"])
+async def test_a_content_change_probes_the_replaced_value(
+    wired, probes, monkeypatch, verdict: str
+) -> None:
+    embedder = _CountingEmbedder()
+    monkeypatch.setattr(update_mod, "get_embedder", lambda: embedder)
+    old = _row(status="active", conflict_with=[], content_sha256="sha-tuesday")
+    peers = [_peer()] if verdict == "conflict" else []
+    ch, calls = wired(ConflictResult(verdict=verdict, peers=peers), row=old)
+    await update_mod.handle_memory_update(_input())
+    # The replaced text rode the revision's one embed request, last.
+    (request,) = embedder.requests
+    assert len(request) == 3 and "Tuesday" in request[-1] and "Thursday" in request[0]
+    ((probe, verdict_peers),) = probes
+    assert (probe.successor_id, probe.successor_key) == (_ID_A, "deploy_day")
+    assert probe.new_value == '"Deploys happen on Thursday"'
+    assert probe.retired_sha == "sha-tuesday" and probe.retired_embedding == [1.0, 2.0, 1.0]
+    assert probe.op == "memory.update"
+    # A peer the revision's own verdict flagged is left to that verdict.
+    assert verdict_peers == {p.memory_id for p in peers}
+
+
+@pytest.mark.asyncio
+async def test_the_probe_runs_beside_same_key_supersession(wired, monkeypatch) -> None:
+    import asyncio
+
+    from server.memory.app import restates
+
+    events: list[str] = []
+
+    async def read(*_: Any) -> list[dict[str, Any]]:
+        events.append("probe>")
+        await asyncio.sleep(0)
+        events.append("probe<")
+        return []
+
+    async def supersede(**_: Any) -> int:
+        events.append("supersede>")
+        await asyncio.sleep(0)
+        events.append("supersede<")
+        return 0
+
+    wired(ConflictResult(verdict="clear", peers=[]), row=_row(status="active"))
+    monkeypatch.setattr(restates, "_read_restaters", read)
+    monkeypatch.setattr(ks, "supersede_same_key_rows", supersede)
+    await update_mod.handle_memory_update(_input())
+    assert sorted(events[:2]) == ["probe>", "supersede>"]  # both started before either ended
+    assert sorted(events[2:]) == ["probe<", "supersede<"]
+
+
+@pytest.mark.asyncio
+async def test_a_pipelines_revision_probes_nothing(wired, pipeline, probes, monkeypatch) -> None:
+    embedder = _CountingEmbedder()
+    monkeypatch.setattr(update_mod, "get_embedder", lambda: embedder)
+    row = _row(status="active", conflict_with=[])
+    wired(ConflictResult(verdict="clear", peers=[]), row=row)
+    await _revise_as_pipeline(row)
+    assert probes == []
+    assert all("Tuesday" not in text for request in embedder.requests for text in request)
+
+
+@pytest.mark.asyncio
+async def test_an_undecided_revision_embeds_no_replaced_value(wired, probes, monkeypatch) -> None:
+    """An undecided revision disputes nothing, so the text it replaces is not embedded."""
+    embedder = _CountingEmbedder()
+    monkeypatch.setattr(update_mod, "get_embedder", lambda: embedder)
+    row = _row(memory_type="preference", status="active", conflict_with=[])
+    wired(ConflictResult(verdict="clear", peers=[]), row=row)
+    await update_mod.handle_memory_update(_input(tags=_IDEA_TAGS))
+    assert probes == [] and embedder.requests
+    assert all("Tuesday" not in text for request in embedder.requests for text in request)
+
+
+@pytest.mark.asyncio
+async def test_an_unchanged_value_probes_nothing(wired, probes, monkeypatch) -> None:
+    embedder = _CountingEmbedder()
+    monkeypatch.setattr(update_mod, "get_embedder", lambda: embedder)
+    wired(ConflictResult(verdict="clear", peers=[]), row=_row(status="active"))
+    await update_mod.handle_memory_update(_input(value="Deploys happen on Tuesday", tags=["ops"]))
+    assert probes == []
+    assert all(len(request) <= 2 for request in embedder.requests)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "verdict",
+    [
+        ConflictResult(verdict="merge", peers=[_peer()], existing_memory_id=_ID_P),
+        ConflictResult(verdict="duplicate", peers=[_peer()], duplicate_of_id=_ID_P),
+    ],
+    ids=["merge", "duplicate"],
+)
+async def test_a_merge_or_duplicate_verdict_probes_nothing(
+    wired, probes, verdict: ConflictResult
+) -> None:
+    wired(verdict, row=_row(status="active"))
+    out = await update_mod.handle_memory_update(_input())
+    assert out.duplicate_of == _ID_P and probes == []

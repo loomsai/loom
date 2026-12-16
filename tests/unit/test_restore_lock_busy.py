@@ -26,7 +26,7 @@ def _lock_failing_with(monkeypatch: pytest.MonkeyPatch, error: Exception) -> Non
 
 
 async def test_an_undo_meeting_a_conditional_write_says_to_retry_the_undo(monkeypatch) -> None:
-    _lock_failing_with(monkeypatch, key_write_lock._busy())
+    _lock_failing_with(monkeypatch, key_write_lock.KeyBusy())
     with pytest.raises(PreconditionFailedError) as e:
         await restore._restore_superseded(_UNDO, ch=None)
     assert e.value.status_code == 409
@@ -73,7 +73,7 @@ async def test_the_undo_of_a_delete_takes_the_keys_write_lock(monkeypatch) -> No
             }
 
     monkeypatch.setattr(restore, "get_client", lambda: CH())
-    _lock_failing_with(monkeypatch, key_write_lock._busy())
+    _lock_failing_with(monkeypatch, key_write_lock.KeyBusy())
     undo = MemoryRestoreInput(org="o", namespace="ns", agent="a", memory_key="k")
     with pytest.raises(PreconditionFailedError) as e:
         await restore.handle_memory_restore(undo)

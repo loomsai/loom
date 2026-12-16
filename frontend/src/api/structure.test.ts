@@ -57,4 +57,16 @@ describe("structure client", () => {
       ["/v1/memory.record.conflicts", { ...id, schema_name: "invoice", limit: 100 }],
     ]);
   });
+
+  // Fails if a time chosen in the control is left out of the query, which then reads
+  // today's records, or if a query of now sends an empty time field.
+  it("sends the two times of a record query only when they are chosen", async () => {
+    post.mockResolvedValue({ rows: [], truncated: false });
+    await queryRecords(id, "invoice", { known_as_of: "2030-01-01T09:00:00Z", as_of: "2029-06-01" });
+    await queryRecords(id, "invoice", { known_as_of: null, as_of: null });
+    expect(post.mock.calls.map((c) => c[1])).toEqual([
+      { ...id, schema_name: "invoice", limit: 100, known_as_of: "2030-01-01T09:00:00Z", as_of: "2029-06-01" },
+      { ...id, schema_name: "invoice", limit: 100 },
+    ]);
+  });
 });

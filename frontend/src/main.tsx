@@ -4,6 +4,7 @@ import * as RadixTooltip from "@radix-ui/react-tooltip";
 import App from "./App";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { installStaleChunkReload } from "./lib/staleChunk";
+import { helpAddressDocs } from "./lib/docsLinks";
 import { keepFocusThroughLoading, labelSelectSearch } from "./lib/clickUiFixes";
 import "click-ui-styles/tokens-dark.css";
 import "click-ui-styles/global.css";
@@ -14,18 +15,24 @@ installStaleChunkReload();
 labelSelectSearch();
 keepFocusThroughLoading();
 
-// A render error anywhere shows a message, Reload and Copy diagnostics instead of a blank
-// page.
 const root = document.getElementById("root");
 if (!root) throw new Error("index.html has no #root element to mount the app into");
-ReactDOM.createRoot(root).render(
-  <React.StrictMode>
-    {/* Click UI's components use tooltips internally and expect a provider above them,
+// A bookmarked docs address opens its page on the docs site instead of the dashboard.
+const docs = helpAddressDocs(window.location);
+if (docs) {
+  window.location.replace(docs);
+} else {
+  // A render error anywhere shows a message, Reload and Copy diagnostics instead of a blank
+  // page.
+  ReactDOM.createRoot(root).render(
+    <React.StrictMode>
+      {/* Click UI's components use tooltips internally and expect a provider above them,
         which ClickUIProvider would have mounted. */}
-    <RadixTooltip.Provider delayDuration={300}>
-      <ErrorBoundary>
-        <App />
-      </ErrorBoundary>
-    </RadixTooltip.Provider>
-  </React.StrictMode>,
-);
+      <RadixTooltip.Provider delayDuration={300}>
+        <ErrorBoundary>
+          <App />
+        </ErrorBoundary>
+      </RadixTooltip.Provider>
+    </React.StrictMode>,
+  );
+}

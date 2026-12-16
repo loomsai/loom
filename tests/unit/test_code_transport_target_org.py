@@ -206,6 +206,53 @@ def test_an_unauthorized_header_target_is_refused(transport: Any) -> None:
     assert response["result"]["isError"] is True, response
 
 
+@pytest.mark.parametrize("refused_at", ["the-gate", "validation"])
+@pytest.mark.parametrize("names", ["a-code-scope", "the-code-plane"])
+def test_a_refused_code_call_is_filed_in_an_org_its_token_may_act_in(
+    transport: Any, monkeypatch: pytest.MonkeyPatch, names: str, refused_at: str
+) -> None:
+    """Fails when the ledger row or the trace row of a `code.*` call refused over MCP
+    names an org the token may not act in, or the namespace named with it. The
+    connection's code scope and the code plane's org each fill one into a call that
+    names none. Both rows are in the token's org with no namespace."""
+    from server.code.app import common as code_common
+    from server.code.domain.scope import reset_code_scope, set_code_scope
+    from server.observability import ledger
+    from server.transport import mcp_tools
+
+    client, seen = transport
+    rows: list[Any] = []
+    traced: list[dict[str, Any]] = []
+    monkeypatch.setattr(mcp_call, "_emit_mcp_event", mcp_tools._emit_mcp_event)
+    monkeypatch.setattr(ledger, "_dispatch_event", rows.append)
+    monkeypatch.setattr(code_common, "schedule_code_trace", lambda **kw: traced.append(kw))
+    body: dict[str, Any] = {**INPUTS["code.search"], "agent": "a", "user_id": "u"}
+    if refused_at == "validation":
+        body["top_k"] = "many"
+    if names == "the-code-plane":
+        monkeypatch.setattr(settings, "code_org", "other-org")
+        monkeypatch.setattr(settings, "code_namespace", "code-repo")
+        body["org"] = ""  # a blank org is the org the call acts in: the plane's
+    scope = set_code_scope("other-org/code-repo" if names == "a-code-scope" else None)
+    try:
+        response = call(client, "mcp", "code.search", body, token())
+    finally:
+        reset_code_scope(scope)
+    assert response["result"]["isError"] is True, response
+    assert seen == []
+    (row,) = rows
+    code = "AUTH_INSUFFICIENT" if refused_at == "the-gate" else "VALIDATION_FAILED"
+    assert (row.success, row.error_code) == (False, code)
+    assert (row.org, row.namespace) == ("acme", "-")
+    assert (row.agent, row.user_id, row.subject) == ("a", "u", "reader")
+    if refused_at == "the-gate":
+        assert traced == []
+        return
+    (trace,) = traced
+    assert (trace["org"], trace["ns"]) == (row.org, row.namespace)
+    assert (trace["agent"], trace["user_id"]) == (row.agent, row.user_id)
+
+
 def test_required_identity_fields_are_not_filled_by_the_target() -> None:
     from pydantic import BaseModel
 

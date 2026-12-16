@@ -18,7 +18,7 @@ import pytest
 from server.cli.sql_access import _login_check
 from server.core.ch import get_client
 from server.insights.app import sql_access
-from server.insights.domain.sql_surface import VIEWS, Scope
+from server.insights.domain.sql_surface import VIEWS, Scope, short_names
 from server.settings import settings
 from tests.integration._resources import ch_client_from_env, unique_org
 
@@ -71,8 +71,15 @@ async def test_an_orgs_postgres_joins_its_tenants_memories(ch: Any, pg: Any) -> 
     owner, owner_password = f"app_owner_{tag}", uuid.uuid4().hex
     reader, reader_password = f"app_reader_{tag}", uuid.uuid4().hex
     dsn = os.environ["LOOM_PGCH_DSN"]
-    granted = await sql_access.grant(user, Scope(org, ("ns",)), login_check=_login_check, ch=ch)
-    assert granted.password
+    # The guide's grant: all six views, which the import below names.
+    granted = await sql_access.grant(
+        user,
+        Scope(org, ("ns",)),
+        login_check=_login_check,
+        views=tuple(short_names(VIEWS).split(",")),
+        ch=ch,
+    )
+    assert granted.password and granted.views == VIEWS and len(VIEWS) == 6
     own = app = None
     try:
         # Step 2, as a superuser: the extension is not trusted.

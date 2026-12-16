@@ -1,0 +1,13 @@
+{
+  "name": "fetch-page",
+  "arguments": { "id": "doc-0001" },
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "<page id=\"doc-0001\">\n<title>Deploy runbook</title>\n<content>\n# Deploy runbook\n\nRoll the canary first and watch its error rate for ten minutes.\n\n- Promote when the rate stays under the alert threshold.\n- Roll back to the previous tag otherwise.\n</content>\n</page>"
+      }
+    ],
+    "isError": false
+  }
+}

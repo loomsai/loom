@@ -9,7 +9,6 @@ from server.core.ch import sequential_reads, set_query_tag
 from server.core.diagnostics import private_work
 from server.knowledge.app.source_access import Admitted, ReadPlan
 from server.knowledge.app.source_corpus import LostCorpus, Proofs
-from server.knowledge.app.source_search import _chunk_key
 from server.knowledge.store import source_candidates as store
 
 
@@ -41,7 +40,7 @@ class SearchProofs:
 
     def __post_init__(self, items: tuple[Admitted, ...]) -> None:
         self._documents = Proofs(self.plan, items)
-        self._keys = tuple(sorted({_chunk_key(item.candidate) for item in items}))
+        self._keys = tuple(sorted({store.chunk_key(item.candidate) for item in items}))
         self.invalid = (
             self._documents.invalid
             or (bool(items) and not self.model)

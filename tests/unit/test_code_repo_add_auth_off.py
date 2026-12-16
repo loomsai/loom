@@ -22,6 +22,9 @@ async def test_auth_off_adder_becomes_maintainer(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(type(settings), "auth_actually_required", lambda _self: False)
     monkeypatch.setattr(repo_admin, "current_caller", lambda: ("", None))
     monkeypatch.setattr(repo_admin, "_namespace_taken", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        "server.identity.app.registration.namespace_row", AsyncMock(return_value=None)
+    )
     monkeypatch.setattr(repo_admin.reg, "insert_entry", AsyncMock())
     monkeypatch.setattr(repo_admin, "_empty_tracker_links", AsyncMock())
     monkeypatch.setattr(repo_admin.reg, "refresh_db_repos", AsyncMock())

@@ -110,6 +110,7 @@ CALLEES = [
         "confidence": 1.0,
         "from_qualified_name": "DB::Foo::bar",
         "to_qualified_name": "DB::Z::go",
+        "own": 1,  # as the callee read marks a parser edge
     },
     # plumbing: a constructor call every function makes — filtered from callees
     {
@@ -122,6 +123,7 @@ CALLEES = [
         "confidence": 1.0,
         "from_qualified_name": "DB::Foo::bar",
         "to_qualified_name": "DB::Exception::Exception",
+        "own": 1,  # as the callee read marks a parser edge
     },
     # external: never shown
     {
@@ -134,6 +136,7 @@ CALLEES = [
         "confidence": 1.0,
         "from_qualified_name": "DB::baz",
         "to_qualified_name": "std::vector::push_back",
+        "own": 0,  # as the callee read marks it: the namespace does not define it
     },
 ]
 TESTS = [
@@ -204,6 +207,7 @@ class _Repo:
         limit=200,
         min_confidence=0.0,
         per_match=None,
+        own_first=False,
     ):
         self.edge_reads.append(
             {
@@ -231,6 +235,9 @@ class _Repo:
 
     async def scip_stale_paths(self, org, ns, paths):
         return {p for p in paths if p in getattr(self, "stale_paths", set())}
+
+    async def scip_stale_sample(self, org, ns, tier=None, *, limit=3):
+        return set()
 
 
 @pytest.fixture(autouse=True)
@@ -314,3 +321,90 @@ def test_neighbours_need_matches_mode() -> None:
     # unset and False are fine on every mode
     CodeGrepInput(org="o", namespace="n", pattern="MAGIC_ERR", mode="files")
     CodeGrepInput(org="o", namespace="n", pattern="MAGIC_ERR", mode="files", neighbours=False)
+
+
+# ---- the envelope covers the callers list that is shown ------------------------
+
+
+def _entry(
+    callers: list[str], *, k: int = 2, fail: bool = False, marked: frozenset[str] = frozenset()
+) -> dict[str, Any]:
+    """The block's entry for one compiler-indexed anchor with no declined call site: its
+    envelope is `exact` when the callers shown are the callers the index holds."""
+    from server.code.app.symbol.neighbours import _attach_enclosing_neighbours
+
+    anchor = {
+        "symbol_id": "s",
+        "qualified_name": "DB::f",
+        "symbol": "f",
+        "path": "src/F.cpp",
+        "kind": "function",
+        "tier": "scip",
+    }
+
+    class _EdgeRepo:
+        async def scip_stale_sample(self, org, ns, tier=None, *, limit=3):
+            return set(marked)
+
+        async def edges_for_symbols(self, org, ns, ids, *, direction, edge_kinds=None, **kw):
+            if direction != "callers" or edge_kinds != ["calls"]:
+                return []
+            if fail:
+                raise RuntimeError("edges down")
+            return [
+                {
+                    "edge_kind": "calls",
+                    "from_symbol_id": name,
+                    "to_symbol_id": "s",
+                    "path": "src/Use.cpp",
+                    "line": line,
+                    "tier": "scip",
+                    "confidence": 1.0,
+                    "from_qualified_name": name,
+                    "to_qualified_name": "DB::f",
+                }
+                for line, name in enumerate(callers, start=1)
+            ][: kw["per_match"]]
+
+        async def test_map_for(self, org, ns, paths, *, limit=30):
+            return []
+
+        async def call_misses_for_names(self, org, ns, names):
+            return {}
+
+    entries, _capped, _tokens = asyncio.run(
+        _attach_enclosing_neighbours(_EdgeRepo(), "o", "n", [anchor], [], k)
+    )
+    return entries[0]
+
+
+def test_a_callers_list_that_is_whole_is_exact() -> None:
+    entry = _entry(["DB::a", "DB::b"])
+    assert entry["callers"] == ["DB::a", "DB::b"]
+    assert entry["epistemic"] == "exact" and entry["causes"] == []
+
+
+def test_a_callers_list_cut_at_k_is_a_lower_bound() -> None:
+    entry = _entry(["DB::a", "DB::b", "DB::c"])
+    assert entry["callers"] == ["DB::a", "DB::b"]
+    assert entry["epistemic"] == "lower_bound" and entry["causes"] == ["truncated"]
+
+
+def test_a_callers_read_that_filled_its_row_cap_is_a_lower_bound() -> None:
+    # one caller's call sites fill the 2k rows the read returns per definition: the
+    # callers past them were not read
+    entry = _entry(["DB::a"] * 5)
+    assert entry["callers"] == ["DB::a"]
+    assert entry["epistemic"] == "lower_bound" and entry["causes"] == ["truncated"]
+
+
+def test_a_file_marked_stale_anywhere_makes_the_callers_a_lower_bound() -> None:
+    # the compiler tier skipped another file's document: it may hold a caller of DB::f
+    entry = _entry(["DB::a"], marked=frozenset({"src/Skipped.cpp"}))
+    assert entry["epistemic"] == "lower_bound" and entry["causes"] == ["scip_stale_files"]
+
+
+def test_a_failed_callers_read_is_a_lower_bound() -> None:
+    entry = _entry([], fail=True)
+    assert entry["callers"] == []
+    assert entry["epistemic"] == "lower_bound" and entry["causes"] == ["truncated"]

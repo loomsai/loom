@@ -5,6 +5,7 @@ import userEvent from "@testing-library/user-event";
 import { useStore } from "../lib/state";
 import { resetNamespaceRoleCache } from "../lib/namespaceRole";
 import { invalidateSharedCollections } from "../lib/collectionPlaces";
+import { ApiError } from "../lib/errors";
 import { DRAG_TYPE } from "../lib/useDragHold";
 import { Documents } from "./Documents";
 
@@ -17,6 +18,8 @@ const api = vi.hoisted(() => ({
   ingestKnowledge: vi.fn(),
   knowledgeIngestStatus: vi.fn(),
   addKnowledge: vi.fn(),
+  // Nothing is live at the dropped file's address.
+  liveRevision: vi.fn(async () => null),
 }));
 vi.mock("../api", async (importOriginal) => ({ ...(await importOriginal<typeof import("../api")>()), ...api }));
 
@@ -138,7 +141,11 @@ describe("dropping into an empty collection", () => {
         await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
         expect(api.uploadKnowledgeFile.mock.calls[0][0]).toEqual({ org: "acme", namespace: "col-runbooks" });
         expect(api.uploadKnowledgeFile.mock.calls[0][1]).toBe(file);
-        expect(api.ingestKnowledge.mock.calls[0][1]).toMatchObject({ upload_id: "up-1", source_uri: "notes.txt" });
+        expect(api.ingestKnowledge.mock.calls[0][1]).toMatchObject({
+          upload_id: "up-1",
+          source_uri: "notes.txt",
+          expected_revision: 0,
+        });
         await userEvent.click(screen.getByRole("button", { name: "Add document" }));
         expect(screen.queryByDisplayValue("notes.txt")).not.toBeInTheDocument();
       }
@@ -161,5 +168,58 @@ describe("dropping into an empty collection", () => {
       dataTransfer: { types: [DRAG_TYPE], items: [], files: [] },
     });
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  });
+});
+
+describe("a suite's hold on text pasted into the collection shown", () => {
+  // Fails if the add dialog is not handed the row the Library holds for the collection it
+  // shows: the dialog's own read is the first page of `collection.list`, which ends before
+  // this collection, so its administrator would read the sentence for other roles.
+  it("offers its administrator the suite and the cases when the collection is past the first page listed", async () => {
+    const archive = { ...collection, namespace: "col-archive", title: "Archive" };
+    api.listCollections.mockImplementation(async (_org: string, opts?: { cursor?: string | null }) =>
+      opts?.cursor
+        ? { collections: [{ ...collection, role: "admin" }], next_cursor: null }
+        : { collections: [archive], next_cursor: "col-archive" },
+    );
+    api.addKnowledge.mockRejectedValueOnce(
+      new ApiError({
+        status: 409,
+        code: "CHECKS_REQUIRED",
+        message: "'kb://runbook' is held by required regression suite 'finance' (revision 3, failed).",
+        detail: {
+          held: [
+            {
+              source_uri: "kb://runbook",
+              suite: "finance",
+              revision: 3,
+              state: "failed",
+              passed: 4,
+              failed: 2,
+              unavailable: 0,
+              content_sha256: "51".repeat(32),
+            },
+          ],
+          held_total: 1,
+        },
+      }),
+    );
+    render(<Documents />);
+    // The collection is shown once the second page names it.
+    await screen.findByText("Drop files or folders here");
+    await userEvent.click(screen.getByRole("button", { name: "Add document" }));
+    const dialog = await screen.findByRole("dialog", { name: "Add document" });
+    await userEvent.click(within(dialog).getByRole("tab", { name: "Paste text" }));
+    await userEvent.type(within(dialog).getByLabelText("Content"), "Step 1: page the owner.");
+    await userEvent.type(within(dialog).getByLabelText(/^Source URI/), "kb://runbook");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Add" }));
+    const notice = await within(dialog).findByRole("alert");
+    expect(notice).toHaveTextContent("Suite finance, revision 3");
+    expect(api.addKnowledge.mock.calls[0][0]).toEqual({ org: "acme", namespace: "col-runbooks" });
+    const link = within(notice).getByRole("link", { name: "Open suite finance" });
+    expect(new URL(link.getAttribute("href") ?? "", location.origin).searchParams.get("suites_of")).toBe(
+      "col-runbooks",
+    );
+    expect(within(dialog).getByRole("button", { name: "Show the cases of finance" })).toBeInTheDocument();
   });
 });

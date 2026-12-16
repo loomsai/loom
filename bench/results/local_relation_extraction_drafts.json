@@ -1,0 +1,5593 @@
+{
+  "dataset": "bench/fixtures/service_notes_typed.jsonl",
+  "instrument": {
+    "server_version": "1.4.1",
+    "embedding_model": "fake-ngram-1024",
+    "embedding_dim": 3072,
+    "llm_model": "claude-sonnet-5-5",
+    "llm_provider": "anthropic",
+    "build_commit": "b4aeabf263"
+  },
+  "notes": [
+    "plain-001",
+    "plain-002",
+    "plain-003",
+    "plain-004",
+    "plain-005",
+    "plain-006",
+    "plain-007",
+    "plain-008",
+    "plain-009",
+    "plain-010",
+    "plain-011",
+    "plain-012",
+    "plain-013",
+    "plain-014",
+    "plain-015",
+    "plain-016",
+    "plain-017",
+    "plain-018",
+    "plain-019",
+    "plain-020",
+    "plain-021",
+    "plain-022",
+    "plain-023",
+    "plain-024",
+    "plain-025",
+    "plain-026",
+    "plain-027",
+    "plain-028",
+    "plain-029",
+    "plain-030",
+    "plain-031",
+    "plain-032",
+    "plain-033",
+    "plain-034",
+    "plain-035",
+    "plain-036",
+    "plain-037",
+    "plain-038",
+    "plain-039",
+    "plain-040",
+    "plain-041",
+    "plain-042",
+    "plain-043",
+    "plain-044",
+    "plain-045",
+    "plain-046",
+    "plain-047",
+    "plain-048",
+    "plain-049",
+    "plain-050",
+    "plain-051",
+    "plain-052",
+    "plain-053",
+    "plain-054",
+    "plain-055",
+    "plain-056",
+    "plain-057",
+    "plain-058",
+    "plain-059",
+    "plain-060",
+    "plain-061",
+    "plain-062",
+    "plain-063",
+    "plain-064",
+    "plain-065",
+    "plain-066",
+    "plain-067",
+    "plain-068",
+    "plain-069",
+    "plain-070",
+    "plain-071",
+    "plain-072",
+    "plain-073",
+    "plain-074",
+    "plain-075",
+    "plain-076",
+    "plain-077",
+    "plain-078",
+    "plain-079",
+    "plain-080",
+    "inverted-001",
+    "inverted-002",
+    "inverted-003",
+    "inverted-004",
+    "inverted-005",
+    "inverted-006",
+    "inverted-007",
+    "inverted-008",
+    "inverted-009",
+    "inverted-010",
+    "inverted-011",
+    "inverted-012",
+    "inverted-013",
+    "inverted-014",
+    "inverted-015",
+    "inverted-016",
+    "inverted-017",
+    "inverted-018",
+    "inverted-019",
+    "inverted-020",
+    "inverted-021",
+    "inverted-022",
+    "inverted-023",
+    "inverted-024",
+    "inverted-025",
+    "inverted-026",
+    "inverted-027",
+    "inverted-028",
+    "inverted-029",
+    "inverted-030",
+    "inverted-031",
+    "inverted-032",
+    "inverted-033",
+    "inverted-034",
+    "inverted-035",
+    "inverted-036",
+    "inverted-037",
+    "inverted-038",
+    "inverted-039",
+    "inverted-040",
+    "multi-001",
+    "multi-002",
+    "multi-003",
+    "multi-004",
+    "multi-005",
+    "multi-006",
+    "multi-007",
+    "multi-008",
+    "multi-009",
+    "multi-010",
+    "multi-011",
+    "multi-012",
+    "multi-013",
+    "multi-014",
+    "multi-015",
+    "multi-016",
+    "multi-017",
+    "multi-018",
+    "multi-019",
+    "multi-020",
+    "multi-021",
+    "multi-022",
+    "multi-023",
+    "multi-024",
+    "multi-025",
+    "multi-026",
+    "multi-027",
+    "multi-028",
+    "multi-029",
+    "multi-030",
+    "negated-001",
+    "negated-002",
+    "negated-003",
+    "negated-004",
+    "negated-005",
+    "negated-006",
+    "negated-007",
+    "negated-008",
+    "negated-009",
+    "negated-010",
+    "negated-011",
+    "negated-012",
+    "negated-013",
+    "negated-014",
+    "negated-015",
+    "negated-016",
+    "negated-017",
+    "negated-018",
+    "negated-019",
+    "negated-020",
+    "negated-021",
+    "negated-022",
+    "negated-023",
+    "negated-024",
+    "negated-025",
+    "negated-026",
+    "negated-027",
+    "negated-028",
+    "negated-029",
+    "negated-030",
+    "negated-031",
+    "negated-032",
+    "negated-033",
+    "negated-034",
+    "negated-035",
+    "negated-036",
+    "negated-037",
+    "negated-038",
+    "negated-039",
+    "negated-040",
+    "ambiguous-001",
+    "ambiguous-002",
+    "ambiguous-003",
+    "ambiguous-004",
+    "ambiguous-005",
+    "ambiguous-006",
+    "ambiguous-007",
+    "ambiguous-008",
+    "ambiguous-009",
+    "ambiguous-010",
+    "ambiguous-011",
+    "ambiguous-012",
+    "ambiguous-013",
+    "ambiguous-014",
+    "ambiguous-015",
+    "ambiguous-016",
+    "ambiguous-017",
+    "ambiguous-018",
+    "ambiguous-019",
+    "ambiguous-020",
+    "ambiguous-021",
+    "ambiguous-022",
+    "ambiguous-023",
+    "ambiguous-024",
+    "ambiguous-025",
+    "undeclared-001",
+    "undeclared-002",
+    "undeclared-003",
+    "undeclared-004",
+    "undeclared-005",
+    "undeclared-006",
+    "undeclared-007",
+    "undeclared-008",
+    "undeclared-009",
+    "undeclared-010",
+    "undeclared-011",
+    "undeclared-012",
+    "undeclared-013",
+    "undeclared-014",
+    "undeclared-015",
+    "undeclared-016",
+    "undeclared-017",
+    "undeclared-018",
+    "undeclared-019",
+    "undeclared-020",
+    "undeclared-021",
+    "undeclared-022",
+    "undeclared-023",
+    "undeclared-024",
+    "undeclared-025",
+    "cue_free-datastore-001",
+    "cue_free-datastore-002",
+    "cue_free-datastore-003",
+    "cue_free-datastore-004",
+    "cue_free-datastore-005",
+    "cue_free-datastore-006",
+    "cue_free-datastore-007",
+    "cue_free-datastore-008",
+    "cue_free-datastore-009",
+    "cue_free-datastore-010",
+    "cue_free-datastore-011",
+    "cue_free-datastore-012",
+    "cue_free-datastore-013",
+    "cue_free-datastore-014",
+    "cue_free-datastore-015",
+    "cue_free-datastore-016",
+    "cue_free-datastore-017",
+    "cue_free-datastore-018",
+    "cue_free-datastore-019",
+    "cue_free-datastore-020",
+    "cue_free-person-001",
+    "cue_free-person-002",
+    "cue_free-person-003",
+    "cue_free-person-004",
+    "cue_free-person-005",
+    "cue_free-person-006",
+    "cue_free-person-007",
+    "cue_free-person-008",
+    "cue_free-person-009",
+    "cue_free-person-010",
+    "cue_free-person-011",
+    "cue_free-person-012",
+    "cue_free-person-013",
+    "cue_free-person-014",
+    "cue_free-person-015",
+    "cue_free-person-016",
+    "cue_free-person-017",
+    "cue_free-person-018",
+    "cue_free-person-019",
+    "cue_free-person-020",
+    "cue_free-team-001",
+    "cue_free-team-002",
+    "cue_free-team-003",
+    "cue_free-team-004",
+    "cue_free-team-005",
+    "cue_free-team-006",
+    "cue_free-team-007",
+    "cue_free-team-008",
+    "cue_free-team-009",
+    "cue_free-team-010",
+    "cue_free-team-011",
+    "cue_free-team-012",
+    "cue_free-team-013",
+    "cue_free-team-014",
+    "cue_free-team-015",
+    "cue_free-team-016",
+    "cue_free-team-017",
+    "cue_free-team-018",
+    "cue_free-team-019",
+    "cue_free-team-020",
+    "cue_free-polysemous-001",
+    "cue_free-polysemous-002",
+    "cue_free-polysemous-003",
+    "cue_free-polysemous-004",
+    "cue_free-polysemous-005",
+    "cue_free-polysemous-006",
+    "cue_free-polysemous-007",
+    "cue_free-polysemous-008",
+    "cue_free-polysemous-009",
+    "cue_free-polysemous-010",
+    "cue_free-polysemous-011",
+    "cue_free-polysemous-012",
+    "cue_free-polysemous-013",
+    "cue_free-polysemous-014",
+    "cue_free-polysemous-015",
+    "cue_free-polysemous-016",
+    "cue_free-polysemous-017",
+    "cue_free-polysemous-018",
+    "cue_free-polysemous-019",
+    "cue_free-polysemous-020"
+  ],
+  "tunes": [
+    {
+      "latency_s": 8.054,
+      "model_used": true,
+      "skipped": [],
+      "drafts": [
+        {
+          "proposed": "depend_on",
+          "rationale": "`depend_on` relates 41 distinct pairs of entities across 41 memories, and no ontology entry names it. `depend_on` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "depend_on",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "call",
+          "rationale": "`call` relates 28 distinct pairs of entities across 28 memories, and no ontology entry names it. `call` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "call",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "track_in",
+          "rationale": "`track_in` relates 23 distinct pairs of entities across 23 memories, and no ontology entry names it. `track_in` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "track_in",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "serv_traffic_from",
+          "rationale": "`serv_traffic_from` relates 20 distinct pairs of entities across 21 memories, and no ontology entry names it. `serv_traffic_from` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "serv_traffic_from",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "own_by",
+          "rationale": "`own_by` relates 18 distinct pairs of entities across 18 memories, and no ontology entry names it. `own_by` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "own_by",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "read_from",
+          "rationale": "`read_from` relates 18 distinct pairs of entities across 18 memories, and no ontology entry names it. `read_from` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "read_from",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "current_release",
+          "rationale": "`current_release` relates 13 distinct pairs of entities across 13 memories, and no ontology entry names it. `current_release` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "current_release",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "own",
+          "rationale": "`own` relates 12 distinct pairs of entities across 12 memories, and no ontology entry names it. `own` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "own",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "not_depend_on",
+          "rationale": "`not_depend_on` relates 8 distinct pairs of entities across 8 memories, and no ontology entry names it. `not_depend_on` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "not_depend_on",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "stop_reading_from",
+          "rationale": "`stop_reading_from` relates 8 distinct pairs of entities across 8 memories, and no ontology entry names it. `stop_reading_from` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "stop_reading_from",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "service",
+          "rationale": "A model grouped 12 of the 81 untyped entities the most rows state facts about as `service`: `cart-service`, `notification-service`, `profile-api`, `search-indexer`, `inventory-api`, `billing-worker`, `checkout-api`, `rate-limiter`, `report-builder`, `export-scheduler`, `image-resizer`, `shipping-planner`. Extraction is offered the accepted types and labels an entity with one only when it clearly applies.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "entity_type",
+              "name": "service",
+              "description": "A deployable application component or API that calls or depends on other components.",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "datastore",
+          "rationale": "A model grouped 8 of the 81 untyped entities the most rows state facts about as `datastore`: `queue-redis`, `catalog-db`, `ledger-db`, `audit-postgre`, `session-redis`, `events-kafka`, `metrics-clickhouse`, `orders-postgre`. Extraction is offered the accepted types and labels an entity with one only when it clearly applies.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "entity_type",
+              "name": "datastore",
+              "description": "A database, cache, queue or message broker that holds data or sessions for services.",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "team",
+          "rationale": "A model grouped 10 of the 81 untyped entities the most rows state facts about as `team`: `storefront team`, `data infra team`, `growth team`, `risk team`, `payments team`, `platform team`, `atlas team`, `billing team`, `identity team`, `search team`. Extraction is offered the accepted types and labels an entity with one only when it clearly applies.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "entity_type",
+              "name": "team",
+              "description": "An organizational group that owns or reviews systems.",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "region",
+          "rationale": "A model grouped 6 of the 81 untyped entities the most rows state facts about as `region`: `ap-south-1`, `eu-west-2`, `us-east-1`, `staging`, `us-east`, `eu-west`. Extraction is offered the accepted types and labels an entity with one only when it clearly applies.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "entity_type",
+              "name": "region",
+              "description": "A geographic cloud region or deployment environment where traffic is served or deployments occur.",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        }
+      ]
+    },
+    {
+      "latency_s": 7.345,
+      "model_used": true,
+      "skipped": [],
+      "drafts": [
+        {
+          "proposed": "depend_on",
+          "rationale": "`depend_on` relates 41 distinct pairs of entities across 41 memories, and no ontology entry names it. `depend_on` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "depend_on",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "call",
+          "rationale": "`call` relates 28 distinct pairs of entities across 28 memories, and no ontology entry names it. `call` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "call",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "track_in",
+          "rationale": "`track_in` relates 23 distinct pairs of entities across 23 memories, and no ontology entry names it. `track_in` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "track_in",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "serv_traffic_from",
+          "rationale": "`serv_traffic_from` relates 20 distinct pairs of entities across 21 memories, and no ontology entry names it. `serv_traffic_from` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "serv_traffic_from",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "own_by",
+          "rationale": "`own_by` relates 18 distinct pairs of entities across 18 memories, and no ontology entry names it. `own_by` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "own_by",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "read_from",
+          "rationale": "`read_from` relates 18 distinct pairs of entities across 18 memories, and no ontology entry names it. `read_from` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "read_from",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "current_release",
+          "rationale": "`current_release` relates 13 distinct pairs of entities across 13 memories, and no ontology entry names it. `current_release` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "current_release",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "own",
+          "rationale": "`own` relates 12 distinct pairs of entities across 12 memories, and no ontology entry names it. `own` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "own",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "not_depend_on",
+          "rationale": "`not_depend_on` relates 8 distinct pairs of entities across 8 memories, and no ontology entry names it. `not_depend_on` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "not_depend_on",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "stop_reading_from",
+          "rationale": "`stop_reading_from` relates 8 distinct pairs of entities across 8 memories, and no ontology entry names it. `stop_reading_from` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "stop_reading_from",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "service",
+          "rationale": "A model grouped 12 of the 81 untyped entities the most rows state facts about as `service`: `cart-service`, `notification-service`, `profile-api`, `search-indexer`, `inventory-api`, `billing-worker`, `checkout-api`, `rate-limiter`, `report-builder`, `export-scheduler`, `image-resizer`, `shipping-planner`. Extraction is offered the accepted types and labels an entity with one only when it clearly applies.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "entity_type",
+              "name": "service",
+              "description": "A deployed application component or API that runs logic, calls other components and depends on them.",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "datastore",
+          "rationale": "A model grouped 8 of the 81 untyped entities the most rows state facts about as `datastore`: `queue-redis`, `catalog-db`, `ledger-db`, `audit-postgre`, `session-redis`, `events-kafka`, `metrics-clickhouse`, `orders-postgre`. Extraction is offered the accepted types and labels an entity with one only when it clearly applies.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "entity_type",
+              "name": "datastore",
+              "description": "A database, cache or message broker that holds data and is read from or written to by services.",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "team",
+          "rationale": "A model grouped 8 of the 81 untyped entities the most rows state facts about as `team`: `storefront team`, `data infra team`, `growth team`, `risk team`, `payments team`, `platform team`, `atlas team`, `billing team`. Extraction is offered the accepted types and labels an entity with one only when it clearly applies.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "entity_type",
+              "name": "team",
+              "description": "A group of people within the organization that owns or reviews systems.",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "cloud_region",
+          "rationale": "A model grouped 6 of the 81 untyped entities the most rows state facts about as `cloud_region`: `ap-south-1`, `eu-west-2`, `us-east-1`, `staging`, `us-east`, `eu-west`. Extraction is offered the accepted types and labels an entity with one only when it clearly applies.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "entity_type",
+              "name": "cloud_region",
+              "description": "A geographic region or environment location where traffic is served or deployments are made.",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        }
+      ]
+    },
+    {
+      "latency_s": 12.199,
+      "model_used": true,
+      "skipped": [],
+      "drafts": [
+        {
+          "proposed": "depend_on",
+          "rationale": "`depend_on` relates 41 distinct pairs of entities across 41 memories, and no ontology entry names it. `depend_on` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "depend_on",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "call",
+          "rationale": "`call` relates 28 distinct pairs of entities across 28 memories, and no ontology entry names it. `call` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "call",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "track_in",
+          "rationale": "`track_in` relates 23 distinct pairs of entities across 23 memories, and no ontology entry names it. `track_in` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "track_in",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "serv_traffic_from",
+          "rationale": "`serv_traffic_from` relates 20 distinct pairs of entities across 21 memories, and no ontology entry names it. `serv_traffic_from` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "serv_traffic_from",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "own_by",
+          "rationale": "`own_by` relates 18 distinct pairs of entities across 18 memories, and no ontology entry names it. `own_by` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "own_by",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "read_from",
+          "rationale": "`read_from` relates 18 distinct pairs of entities across 18 memories, and no ontology entry names it. `read_from` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "read_from",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "current_release",
+          "rationale": "`current_release` relates 13 distinct pairs of entities across 13 memories, and no ontology entry names it. `current_release` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "current_release",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "own",
+          "rationale": "`own` relates 12 distinct pairs of entities across 12 memories, and no ontology entry names it. `own` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "own",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "not_depend_on",
+          "rationale": "`not_depend_on` relates 8 distinct pairs of entities across 8 memories, and no ontology entry names it. `not_depend_on` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "not_depend_on",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "stop_reading_from",
+          "rationale": "`stop_reading_from` relates 8 distinct pairs of entities across 8 memories, and no ontology entry names it. `stop_reading_from` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "stop_reading_from",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "service",
+          "rationale": "A model grouped 12 of the 81 untyped entities the most rows state facts about as `service`: `cart-service`, `notification-service`, `profile-api`, `search-indexer`, `inventory-api`, `billing-worker`, `checkout-api`, `rate-limiter`, `report-builder`, `export-scheduler`, `image-resizer`, `shipping-planner`. Extraction is offered the accepted types and labels an entity with one only when it clearly applies.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "entity_type",
+              "name": "service",
+              "description": "A deployable application component or API that runs as a service or worker and calls or depends on other components.",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "datastore",
+          "rationale": "A model grouped 8 of the 81 untyped entities the most rows state facts about as `datastore`: `queue-redis`, `catalog-db`, `ledger-db`, `audit-postgre`, `session-redis`, `events-kafka`, `metrics-clickhouse`, `orders-postgre`. Extraction is offered the accepted types and labels an entity with one only when it clearly applies.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "entity_type",
+              "name": "datastore",
+              "description": "A database, cache, queue or message broker that stores or streams data for services.",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "team",
+          "rationale": "A model grouped 10 of the 81 untyped entities the most rows state facts about as `team`: `storefront team`, `data infra team`, `growth team`, `risk team`, `payments team`, `platform team`, `atlas team`, `billing team`, `identity team`, `search team`. Extraction is offered the accepted types and labels an entity with one only when it clearly applies.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "entity_type",
+              "name": "team",
+              "description": "An organizational group of people that owns or reviews systems.",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "cloud_region",
+          "rationale": "A model grouped 6 of the 81 untyped entities the most rows state facts about as `cloud_region`: `ap-south-1`, `eu-west-2`, `us-east-1`, `staging`, `us-east`, `eu-west`. Extraction is offered the accepted types and labels an entity with one only when it clearly applies.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "entity_type",
+              "name": "cloud_region",
+              "description": "A geographic cloud region or deployment environment where traffic is served or software is deployed.",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "person",
+          "rationale": "A model grouped 6 of the 81 untyped entities the most rows state facts about as `person`: `ines carvalho`, `mara`, `jona`, `jonas petrov`, `mara lindqvist`, `tomas okafor`. Extraction is offered the accepted types and labels an entity with one only when it clearly applies.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "entity_type",
+              "name": "person",
+              "description": "An individual human who owns systems or asks questions about them.",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        }
+      ]
+    },
+    {
+      "latency_s": 21.914,
+      "model_used": true,
+      "skipped": [],
+      "drafts": [
+        {
+          "proposed": "depend_on",
+          "rationale": "`depend_on` relates 41 distinct pairs of entities across 41 memories, and no ontology entry names it. `depend_on` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "depend_on",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "call",
+          "rationale": "`call` relates 28 distinct pairs of entities across 28 memories, and no ontology entry names it. `call` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "call",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "track_in",
+          "rationale": "`track_in` relates 23 distinct pairs of entities across 23 memories, and no ontology entry names it. `track_in` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "track_in",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "serv_traffic_from",
+          "rationale": "`serv_traffic_from` relates 20 distinct pairs of entities across 21 memories, and no ontology entry names it. `serv_traffic_from` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "serv_traffic_from",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "own_by",
+          "rationale": "`own_by` relates 18 distinct pairs of entities across 18 memories, and no ontology entry names it. `own_by` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "own_by",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "read_from",
+          "rationale": "`read_from` relates 18 distinct pairs of entities across 18 memories, and no ontology entry names it. `read_from` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "read_from",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "current_release",
+          "rationale": "`current_release` relates 13 distinct pairs of entities across 13 memories, and no ontology entry names it. `current_release` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "current_release",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "own",
+          "rationale": "`own` relates 12 distinct pairs of entities across 12 memories, and no ontology entry names it. `own` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "own",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "not_depend_on",
+          "rationale": "`not_depend_on` relates 8 distinct pairs of entities across 8 memories, and no ontology entry names it. `not_depend_on` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "not_depend_on",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "stop_reading_from",
+          "rationale": "`stop_reading_from` relates 8 distinct pairs of entities across 8 memories, and no ontology entry names it. `stop_reading_from` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "stop_reading_from",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "service",
+          "rationale": "A model grouped 12 of the 81 untyped entities the most rows state facts about as `service`: `cart-service`, `notification-service`, `profile-api`, `search-indexer`, `inventory-api`, `billing-worker`, `checkout-api`, `rate-limiter`, `report-builder`, `export-scheduler`, `image-resizer`, `shipping-planner`. Extraction is offered the accepted types and labels an entity with one only when it clearly applies.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "entity_type",
+              "name": "service",
+              "description": "A deployable application component or API that runs in the system and calls or depends on other components.",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "datastore",
+          "rationale": "A model grouped 8 of the 81 untyped entities the most rows state facts about as `datastore`: `queue-redis`, `catalog-db`, `ledger-db`, `audit-postgre`, `session-redis`, `events-kafka`, `metrics-clickhouse`, `orders-postgre`. Extraction is offered the accepted types and labels an entity with one only when it clearly applies.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "entity_type",
+              "name": "datastore",
+              "description": "A database, cache, queue or similar storage system that holds data for services.",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "team",
+          "rationale": "A model grouped 8 of the 81 untyped entities the most rows state facts about as `team`: `storefront team`, `data infra team`, `growth team`, `risk team`, `payments team`, `platform team`, `atlas team`, `billing team`. Extraction is offered the accepted types and labels an entity with one only when it clearly applies.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "entity_type",
+              "name": "team",
+              "description": "A group of people within the organization that owns or reviews systems.",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        }
+      ]
+    },
+    {
+      "latency_s": 5.761,
+      "model_used": true,
+      "skipped": [],
+      "drafts": [
+        {
+          "proposed": "depend_on",
+          "rationale": "`depend_on` relates 41 distinct pairs of entities across 41 memories, and no ontology entry names it. `depend_on` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "depend_on",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "call",
+          "rationale": "`call` relates 28 distinct pairs of entities across 28 memories, and no ontology entry names it. `call` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "call",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "track_in",
+          "rationale": "`track_in` relates 23 distinct pairs of entities across 23 memories, and no ontology entry names it. `track_in` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "track_in",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "serv_traffic_from",
+          "rationale": "`serv_traffic_from` relates 20 distinct pairs of entities across 21 memories, and no ontology entry names it. `serv_traffic_from` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "serv_traffic_from",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "own_by",
+          "rationale": "`own_by` relates 18 distinct pairs of entities across 18 memories, and no ontology entry names it. `own_by` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "own_by",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "read_from",
+          "rationale": "`read_from` relates 18 distinct pairs of entities across 18 memories, and no ontology entry names it. `read_from` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "read_from",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "current_release",
+          "rationale": "`current_release` relates 13 distinct pairs of entities across 13 memories, and no ontology entry names it. `current_release` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "current_release",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "own",
+          "rationale": "`own` relates 12 distinct pairs of entities across 12 memories, and no ontology entry names it. `own` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "own",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "not_depend_on",
+          "rationale": "`not_depend_on` relates 8 distinct pairs of entities across 8 memories, and no ontology entry names it. `not_depend_on` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "not_depend_on",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "stop_reading_from",
+          "rationale": "`stop_reading_from` relates 8 distinct pairs of entities across 8 memories, and no ontology entry names it. `stop_reading_from` is the stemmed form triples store it in. Once the namespace accepts an entity type, extraction is offered the first 20 of its accepted verbs as the relation words to prefer.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "relation_verb",
+              "name": "stop_reading_from",
+              "description": "",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "service",
+          "rationale": "A model grouped 12 of the 81 untyped entities the most rows state facts about as `service`: `cart-service`, `notification-service`, `profile-api`, `search-indexer`, `inventory-api`, `billing-worker`, `checkout-api`, `rate-limiter`, `report-builder`, `export-scheduler`, `image-resizer`, `shipping-planner`. Extraction is offered the accepted types and labels an entity with one only when it clearly applies.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "entity_type",
+              "name": "service",
+              "description": "A deployable application component or API that calls or depends on other components.",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "datastore",
+          "rationale": "A model grouped 8 of the 81 untyped entities the most rows state facts about as `datastore`: `queue-redis`, `catalog-db`, `ledger-db`, `audit-postgre`, `session-redis`, `events-kafka`, `metrics-clickhouse`, `orders-postgre`. Extraction is offered the accepted types and labels an entity with one only when it clearly applies.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "entity_type",
+              "name": "datastore",
+              "description": "A database, cache, queue or messaging system that stores or streams data for services.",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "team",
+          "rationale": "A model grouped 10 of the 81 untyped entities the most rows state facts about as `team`: `storefront team`, `data infra team`, `growth team`, `risk team`, `payments team`, `platform team`, `atlas team`, `billing team`, `identity team`, `search team`. Extraction is offered the accepted types and labels an entity with one only when it clearly applies.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "entity_type",
+              "name": "team",
+              "description": "An organizational group that owns or reviews systems.",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "person",
+          "rationale": "A model grouped 6 of the 81 untyped entities the most rows state facts about as `person`: `ines carvalho`, `mara`, `jona`, `jonas petrov`, `mara lindqvist`, `tomas okafor`. Extraction is offered the accepted types and labels an entity with one only when it clearly applies.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "entity_type",
+              "name": "person",
+              "description": "An individual human who owns systems or asks questions about them.",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        },
+        {
+          "proposed": "region",
+          "rationale": "A model grouped 6 of the 81 untyped entities the most rows state facts about as `region`: `ap-south-1`, `eu-west-2`, `us-east-1`, `us-east`, `eu-west`, `staging`. Extraction is offered the accepted types and labels an entity with one only when it clearly applies.",
+          "apply": {
+            "op": "namespace.register_ontology",
+            "via": "op",
+            "args": {
+              "org": "default",
+              "namespace": "bench-lre-sonnet-drafts1-drafts-loom-extract",
+              "kind": "entity_type",
+              "name": "region",
+              "description": "A geographic cloud region or deployment environment location that serves traffic or receives deployments.",
+              "status": "accepted"
+            },
+            "args_complete": true,
+            "required_role": "admin",
+            "guard": "None: registering a name again replaces its entry, including a decision made since the drafts were read."
+          }
+        }
+      ]
+    }
+  ],
+  "untyped_skipped": [],
+  "typed_skipped": [],
+  "untyped": {
+    "entities": {
+      "almanac": "",
+      "ap-south-1": "",
+      "atlas": "",
+      "atlas team": "",
+      "audit-postgre": "",
+      "auth-gateway": "",
+      "beacon": "",
+      "billing": "",
+      "billing team": "",
+      "billing-worker": "",
+      "cart-service": "",
+      "catalog-db": "",
+      "cellar": "",
+      "checkout-api": "",
+      "compass": "",
+      "compass team": "",
+      "data infra team": "",
+      "deploy window": "",
+      "eu-west": "",
+      "eu-west-2": "",
+      "events-kafka": "",
+      "export-scheduler": "",
+      "fraud-scorer": "",
+      "go": "",
+      "granary": "",
+      "growth": "",
+      "growth team": "",
+      "identity": "",
+      "identity team": "",
+      "image-resizer": "",
+      "ines carvalho": "",
+      "inventory-api": "",
+      "invoice-renderer": "",
+      "jona": "",
+      "jonas petrov": "",
+      "kotlin": "",
+      "ledger": "",
+      "ledger-db": "",
+      "mara": "",
+      "mara lindqvist": "",
+      "metrics-clickhouse": "",
+      "notification-service": "",
+      "ops-2093": "",
+      "ops-4411": "",
+      "ops-7310": "",
+      "orders-postgre": "",
+      "payments team": "",
+      "platform team": "",
+      "pricing-engine": "",
+      "profile-api": "",
+      "python": "",
+      "quarry": "",
+      "queue-redis": "",
+      "rate-limiter": "",
+      "report-builder": "",
+      "risk": "",
+      "risk team": "",
+      "search": "",
+      "search team": "",
+      "search-indexer": "",
+      "session-redis": "",
+      "shipping-planner": "",
+      "staging": "",
+      "storefront": "",
+      "storefront team": "",
+      "tomas okafor": "",
+      "us-east": "",
+      "us-east-1": "",
+      "v1.8.0": "",
+      "v3.0.4": "",
+      "vault": ""
+    },
+    "triples": [
+      [
+        "notification-service",
+        "store_sessions_in",
+        "almanac"
+      ],
+      [
+        "cart-service",
+        "keep_order_history_in",
+        "almanac"
+      ],
+      [
+        "rate-limiter",
+        "store_sessions_in",
+        "almanac"
+      ],
+      [
+        "shared dashboard",
+        "serv_traffic_from",
+        "ap-south-1"
+      ],
+      [
+        "compass",
+        "serv_traffic_from",
+        "ap-south-1"
+      ],
+      [
+        "session-redis",
+        "serv_traffic_from",
+        "ap-south-1"
+      ],
+      [
+        "invoice-renderer",
+        "serv_traffic_from",
+        "ap-south-1"
+      ],
+      [
+        "inventory-api",
+        "serv_traffic_from",
+        "ap-south-1"
+      ],
+      [
+        "export-scheduler",
+        "serv_traffic_from",
+        "ap-south-1"
+      ],
+      [
+        "checkout-api",
+        "serv_traffic_from",
+        "ap-south-1"
+      ],
+      [
+        "rate-limiter",
+        "serv_traffic_from",
+        "ap-south-1"
+      ],
+      [
+        "image-resizer",
+        "own_by",
+        "atlas"
+      ],
+      [
+        "invoice-renderer",
+        "call",
+        "atlas"
+      ],
+      [
+        "search-indexer",
+        "write_orders_to",
+        "atlas"
+      ],
+      [
+        "atlas",
+        "own",
+        "billing-worker"
+      ],
+      [
+        "cart-service",
+        "own_by",
+        "atlas"
+      ],
+      [
+        "checkout-api",
+        "write_orders_to",
+        "atlas"
+      ],
+      [
+        "notification-service",
+        "call",
+        "atlas"
+      ],
+      [
+        "atlas",
+        "depend_on",
+        "billing"
+      ],
+      [
+        "atlas",
+        "read_from",
+        "session-redis"
+      ],
+      [
+        "atlas team",
+        "not_owner_of",
+        "atlas"
+      ],
+      [
+        "atlas",
+        "own_by",
+        "growth team"
+      ],
+      [
+        "atlas",
+        "last_reviewed",
+        "2026-01-09"
+      ],
+      [
+        "atlas",
+        "read_from",
+        "queue-redis"
+      ],
+      [
+        "compass",
+        "depend_on",
+        "atlas"
+      ],
+      [
+        "atlas",
+        "current_release",
+        "v2.3.1"
+      ],
+      [
+        "compass",
+        "read_from",
+        "audit-postgre"
+      ],
+      [
+        "cart-service",
+        "not_depend_on",
+        "audit-postgre"
+      ],
+      [
+        "profile-api",
+        "not_depend_on",
+        "audit-postgre"
+      ],
+      [
+        "search-indexer",
+        "stop_reading_from",
+        "audit-postgre"
+      ],
+      [
+        "cart-service",
+        "depend_on",
+        "audit-postgre"
+      ],
+      [
+        "image-resizer",
+        "read_from",
+        "audit-postgre"
+      ],
+      [
+        "audit-postgre",
+        "own_by",
+        "storefront team"
+      ],
+      [
+        "audit-postgre",
+        "current_release",
+        "v3.0.4"
+      ],
+      [
+        "notification-service",
+        "read_from",
+        "audit-postgre"
+      ],
+      [
+        "audit-postgre",
+        "serv_traffic_from",
+        "eu-west-2"
+      ],
+      [
+        "mara",
+        "own",
+        "auth-gateway"
+      ],
+      [
+        "auth-gateway",
+        "write_to",
+        "vault"
+      ],
+      [
+        "auth-gateway",
+        "write_in",
+        "kotlin"
+      ],
+      [
+        "auth-gateway",
+        "deploy_to",
+        "eu-west"
+      ],
+      [
+        "auth-gateway",
+        "current_release",
+        "v1.8.0"
+      ],
+      [
+        "auth-gateway",
+        "depend_on",
+        "catalog-db"
+      ],
+      [
+        "image-resizer",
+        "call",
+        "auth-gateway"
+      ],
+      [
+        "auth-gateway",
+        "depend_on",
+        "fraud-scorer"
+      ],
+      [
+        "auth-gateway",
+        "call",
+        "search-indexer"
+      ],
+      [
+        "report-builder",
+        "call",
+        "auth-gateway"
+      ],
+      [
+        "notification-service",
+        "depend_on",
+        "auth-gateway"
+      ],
+      [
+        "auth-gateway",
+        "track_in",
+        "ops-4411"
+      ],
+      [
+        "report-builder",
+        "own_by",
+        "beacon"
+      ],
+      [
+        "search-indexer",
+        "call",
+        "beacon"
+      ],
+      [
+        "checkout-api",
+        "call",
+        "beacon"
+      ],
+      [
+        "export-scheduler",
+        "call",
+        "beacon"
+      ],
+      [
+        "export-scheduler",
+        "write_orders_to",
+        "beacon"
+      ],
+      [
+        "cart-service",
+        "call",
+        "beacon"
+      ],
+      [
+        "invoice-renderer",
+        "own_by",
+        "beacon"
+      ],
+      [
+        "beacon",
+        "own_by",
+        "storefront team"
+      ],
+      [
+        "beacon",
+        "track_in",
+        "ops-2093"
+      ],
+      [
+        "beacon",
+        "depend_on",
+        "compass"
+      ],
+      [
+        "beacon",
+        "relea",
+        "v1.8.0"
+      ],
+      [
+        "beacon",
+        "depend_on",
+        "billing"
+      ],
+      [
+        "search",
+        "depend_on",
+        "billing"
+      ],
+      [
+        "compass",
+        "depend_on",
+        "billing"
+      ],
+      [
+        "billing",
+        "read_from",
+        "session-redis"
+      ],
+      [
+        "billing team",
+        "own",
+        "billing"
+      ],
+      [
+        "billing-worker",
+        "write_orders_to",
+        "compass"
+      ],
+      [
+        "billing-worker",
+        "store_sessions_in",
+        "vault"
+      ],
+      [
+        "billing-worker",
+        "share_dashboard_with",
+        "pricing-engine"
+      ],
+      [
+        "billing-worker",
+        "deploy_to",
+        "staging"
+      ],
+      [
+        "profile-api",
+        "share_dashboard_with",
+        "billing-worker"
+      ],
+      [
+        "billing-worker",
+        "track_in",
+        "ops-4411"
+      ],
+      [
+        "billing-worker",
+        "not_depend_on",
+        "metrics-clickhouse"
+      ],
+      [
+        "export-scheduler",
+        "no_longer_depends_on",
+        "billing-worker"
+      ],
+      [
+        "data infra team",
+        "not_own",
+        "billing-worker"
+      ],
+      [
+        "billing-worker",
+        "not_depend_on",
+        "session-redis"
+      ],
+      [
+        "pricing-engine",
+        "call",
+        "billing-worker"
+      ],
+      [
+        "billing-worker",
+        "depend_on",
+        "orders-postgre"
+      ],
+      [
+        "billing-worker",
+        "depend_on",
+        "shipping-planner"
+      ],
+      [
+        "ledger-db",
+        "back",
+        "billing-worker"
+      ],
+      [
+        "fraud-scorer",
+        "depend_on",
+        "billing-worker"
+      ],
+      [
+        "billing-worker",
+        "read_from",
+        "catalog-db"
+      ],
+      [
+        "billing-worker",
+        "call",
+        "notification-service"
+      ],
+      [
+        "cart-service",
+        "write_invoices_to",
+        "vault"
+      ],
+      [
+        "cart-service",
+        "last_reviewed",
+        "2025-11-17"
+      ],
+      [
+        "cart-service",
+        "write_in",
+        "python"
+      ],
+      [
+        "image-resizer",
+        "share_dashboard_with",
+        "cart-service"
+      ],
+      [
+        "cart-service",
+        "stop_reading_from",
+        "events-kafka"
+      ],
+      [
+        "search-indexer",
+        "no_longer_depends_on",
+        "cart-service"
+      ],
+      [
+        "cart-service",
+        "stop_reading_from",
+        "orders-postgre"
+      ],
+      [
+        "cart-service",
+        "current_release",
+        "v1.8.0"
+      ],
+      [
+        "cart-service",
+        "track_in",
+        "ops-2093"
+      ],
+      [
+        "cart-service",
+        "stop_reading_from",
+        "ledger-db"
+      ],
+      [
+        "payments team",
+        "not_owner_of",
+        "cart-service"
+      ],
+      [
+        "cart-service",
+        "not_depend_on",
+        "events-kafka"
+      ],
+      [
+        "shipping-planner",
+        "depend_on",
+        "cart-service"
+      ],
+      [
+        "cart-service",
+        "depend_on",
+        "fraud-scorer"
+      ],
+      [
+        "cart-service",
+        "call",
+        "notification-service"
+      ],
+      [
+        "cart-service",
+        "call_by",
+        "search-indexer"
+      ],
+      [
+        "cart-service",
+        "depend_of",
+        "fraud-scorer"
+      ],
+      [
+        "search-indexer",
+        "depend_on",
+        "cart-service"
+      ],
+      [
+        "cart-service",
+        "depend_on",
+        "rate-limiter"
+      ],
+      [
+        "checkout-api",
+        "not_depend_on",
+        "catalog-db"
+      ],
+      [
+        "rate-limiter",
+        "stop_reading_from",
+        "catalog-db"
+      ],
+      [
+        "report-builder",
+        "stop_reading_from",
+        "catalog-db"
+      ],
+      [
+        "notification-service",
+        "read_from",
+        "catalog-db"
+      ],
+      [
+        "checkout-api",
+        "read_from",
+        "catalog-db"
+      ],
+      [
+        "catalog-db",
+        "back",
+        "pricing-engine"
+      ],
+      [
+        "catalog-db",
+        "current_release",
+        "v3.0.4"
+      ],
+      [
+        "catalog-db",
+        "own_by",
+        "storefront team"
+      ],
+      [
+        "export-scheduler",
+        "need_to_start",
+        "catalog-db"
+      ],
+      [
+        "profile-api",
+        "need_to_start",
+        "catalog-db"
+      ],
+      [
+        "profile-api",
+        "store_sessions_in",
+        "cellar"
+      ],
+      [
+        "pricing-engine",
+        "store_sessions_in",
+        "cellar"
+      ],
+      [
+        "risk",
+        "own",
+        "checkout-api"
+      ],
+      [
+        "fraud-scorer",
+        "share_dashboard_with",
+        "checkout-api"
+      ],
+      [
+        "checkout-api",
+        "serv_traffic_from",
+        "us-east-1"
+      ],
+      [
+        "data infra team",
+        "not_owner_of",
+        "checkout-api"
+      ],
+      [
+        "checkout-api",
+        "current_release",
+        "v1.8.0"
+      ],
+      [
+        "export-scheduler",
+        "no_longer_depends_on",
+        "checkout-api"
+      ],
+      [
+        "checkout-api",
+        "depend_on",
+        "queue-redis"
+      ],
+      [
+        "checkout-api",
+        "call",
+        "profile-api"
+      ],
+      [
+        "checkout-api",
+        "read_from",
+        "orders-postgre"
+      ],
+      [
+        "checkout-api",
+        "depend_of",
+        "profile-api"
+      ],
+      [
+        "profile-api",
+        "call",
+        "checkout-api"
+      ],
+      [
+        "checkout-api",
+        "track_in",
+        "ops-7310"
+      ],
+      [
+        "checkout-api",
+        "depend_of",
+        "inventory-api"
+      ],
+      [
+        "rate-limiter",
+        "depend_on",
+        "checkout-api"
+      ],
+      [
+        "export-scheduler",
+        "own_by",
+        "compass"
+      ],
+      [
+        "invoice-renderer",
+        "write_orders_to",
+        "compass"
+      ],
+      [
+        "rate-limiter",
+        "write_to",
+        "compass"
+      ],
+      [
+        "notification-service",
+        "call",
+        "compass"
+      ],
+      [
+        "compass",
+        "own_by",
+        "risk team"
+      ],
+      [
+        "compass",
+        "current_release",
+        "v3.0.4"
+      ],
+      [
+        "compass",
+        "track_in",
+        "ops-4411"
+      ],
+      [
+        "data infra team",
+        "review",
+        "checkout-api runbook"
+      ],
+      [
+        "data infra team",
+        "not_owner_of",
+        "notification-service"
+      ],
+      [
+        "ledger-db",
+        "own_by",
+        "data infra team"
+      ],
+      [
+        "metrics-clickhouse",
+        "serv_traffic_from",
+        "eu-west-2"
+      ],
+      [
+        "fraud-scorer",
+        "serv_traffic_from",
+        "eu-west-2"
+      ],
+      [
+        "profile-api",
+        "serv_traffic_from",
+        "eu-west-2"
+      ],
+      [
+        "search-indexer",
+        "serv_traffic_from",
+        "eu-west-2"
+      ],
+      [
+        "invoice-renderer",
+        "serv_traffic_from",
+        "eu-west-2"
+      ],
+      [
+        "migration",
+        "remov_call_to",
+        "events-kafka"
+      ],
+      [
+        "profile-api",
+        "read_from",
+        "events-kafka"
+      ],
+      [
+        "export-scheduler",
+        "depend_on",
+        "events-kafka"
+      ],
+      [
+        "pricing-engine",
+        "depend_on",
+        "events-kafka"
+      ],
+      [
+        "report-builder",
+        "depend_on",
+        "events-kafka"
+      ],
+      [
+        "events-kafka",
+        "last_reviewed",
+        "2026-01-09"
+      ],
+      [
+        "events-kafka",
+        "back",
+        "search-indexer"
+      ],
+      [
+        "events-kafka",
+        "own_by",
+        "storefront team"
+      ],
+      [
+        "export-scheduler",
+        "keep_order_history_in",
+        "ledger"
+      ],
+      [
+        "export-scheduler",
+        "write_in",
+        "go"
+      ],
+      [
+        "export-scheduler",
+        "track_in",
+        "ops-7310"
+      ],
+      [
+        "export-scheduler",
+        "track_in",
+        "ops-4411"
+      ],
+      [
+        "profile-api",
+        "call",
+        "export-scheduler"
+      ],
+      [
+        "export-scheduler",
+        "need_to_start",
+        "ledger-db"
+      ],
+      [
+        "fraud-scorer",
+        "depend_on",
+        "export-scheduler"
+      ],
+      [
+        "export-scheduler",
+        "need_to_start",
+        "queue-redis"
+      ],
+      [
+        "storefront",
+        "own",
+        "fraud-scorer"
+      ],
+      [
+        "fraud-scorer",
+        "store_sessions_in",
+        "vault"
+      ],
+      [
+        "fraud-scorer",
+        "current_release",
+        "v1.8.0"
+      ],
+      [
+        "search-indexer",
+        "depend_on",
+        "fraud-scorer"
+      ],
+      [
+        "inventory-api",
+        "depend_on",
+        "fraud-scorer"
+      ],
+      [
+        "fraud-scorer",
+        "read_from",
+        "ledger-db"
+      ],
+      [
+        "fraud-scorer",
+        "track_in",
+        "ops-4411"
+      ],
+      [
+        "fraud-scorer",
+        "review_on",
+        "2026-03-02"
+      ],
+      [
+        "shipping-planner",
+        "keep_order_history_in",
+        "granary"
+      ],
+      [
+        "rate-limiter",
+        "write_invoice_to",
+        "granary"
+      ],
+      [
+        "search-indexer",
+        "keep_order_history_in",
+        "granary"
+      ],
+      [
+        "growth",
+        "own",
+        "pricing-engine"
+      ],
+      [
+        "inventory-api",
+        "own_by",
+        "growth"
+      ],
+      [
+        "growth team",
+        "not_owner_of",
+        "profile-api"
+      ],
+      [
+        "growth team",
+        "own",
+        "orders-postgre"
+      ],
+      [
+        "queue-redis",
+        "own_by",
+        "growth team"
+      ],
+      [
+        "identity",
+        "last_reviewed",
+        "2026-01-09"
+      ],
+      [
+        "identity",
+        "read_from",
+        "session-redis"
+      ],
+      [
+        "identity team",
+        "own",
+        "identity"
+      ],
+      [
+        "image-resizer",
+        "share_dashboard_with",
+        "report-builder"
+      ],
+      [
+        "image-resizer",
+        "track_in",
+        "ops-7310"
+      ],
+      [
+        "image-resizer",
+        "deploy_to",
+        "us-east"
+      ],
+      [
+        "image-resizer",
+        "relea",
+        "v2.3.1"
+      ],
+      [
+        "image-resizer",
+        "stop_reading_from",
+        "orders-postgre"
+      ],
+      [
+        "image-resizer",
+        "not_depend_on",
+        "queue-redis"
+      ],
+      [
+        "inventory-api",
+        "depend_on",
+        "image-resizer"
+      ],
+      [
+        "inventory-api",
+        "call",
+        "image-resizer"
+      ],
+      [
+        "image-resizer",
+        "serv_traffic_from",
+        "us-east-1"
+      ],
+      [
+        "rate-limiter",
+        "call",
+        "image-resizer"
+      ],
+      [
+        "image-resizer",
+        "call",
+        "report-builder"
+      ],
+      [
+        "image-resizer",
+        "call",
+        "rate-limiter"
+      ],
+      [
+        "ines carvalho",
+        "ask_about",
+        "catalog-db retention"
+      ],
+      [
+        "ines carvalho",
+        "own",
+        "notification-service"
+      ],
+      [
+        "inventory-api",
+        "keep_order_history_in",
+        "ledger"
+      ],
+      [
+        "inventory-api",
+        "relea",
+        "v1.8.0"
+      ],
+      [
+        "inventory-api",
+        "deploy_to",
+        "staging"
+      ],
+      [
+        "inventory-api",
+        "last_reviewed_on",
+        "2026-01-09"
+      ],
+      [
+        "inventory-api",
+        "depend_on",
+        "orders-postgre"
+      ],
+      [
+        "inventory-api",
+        "depend_on",
+        "ledger-db"
+      ],
+      [
+        "inventory-api",
+        "track_in",
+        "ops-2093"
+      ],
+      [
+        "inventory-api",
+        "depend_on",
+        "session-redis"
+      ],
+      [
+        "inventory-api",
+        "depend_on",
+        "notification-service"
+      ],
+      [
+        "inventory-api",
+        "depend_on",
+        "queue-redis"
+      ],
+      [
+        "inventory-api",
+        "read_from",
+        "queue-redis"
+      ],
+      [
+        "inventory-api",
+        "serv_traffic_from",
+        "us-east-1"
+      ],
+      [
+        "inventory-api",
+        "call",
+        "notification-service"
+      ],
+      [
+        "pricing-engine",
+        "depend_on",
+        "inventory-api"
+      ],
+      [
+        "search-indexer",
+        "no_longer_depends_on",
+        "invoice-renderer"
+      ],
+      [
+        "invoice-renderer",
+        "relea",
+        "v3.0.4"
+      ],
+      [
+        "invoice-renderer",
+        "depend_on",
+        "ledger-db"
+      ],
+      [
+        "metrics-clickhouse",
+        "back",
+        "invoice-renderer"
+      ],
+      [
+        "invoice-renderer",
+        "track_in",
+        "ops-7310"
+      ],
+      [
+        "rate-limiter",
+        "call",
+        "invoice-renderer"
+      ],
+      [
+        "jona",
+        "own",
+        "profile-api"
+      ],
+      [
+        "jonas petrov",
+        "ask_about",
+        "session-redis retention"
+      ],
+      [
+        "pricing-engine",
+        "write_in",
+        "kotlin"
+      ],
+      [
+        "notification-service",
+        "keep_order_history_in",
+        "ledger"
+      ],
+      [
+        "search-indexer",
+        "depend_on",
+        "ledger-db"
+      ],
+      [
+        "pricing-engine",
+        "depend_on",
+        "ledger-db"
+      ],
+      [
+        "rate-limiter",
+        "read_from",
+        "ledger-db"
+      ],
+      [
+        "ledger-db",
+        "current_release",
+        "v2.3.1"
+      ],
+      [
+        "search-indexer",
+        "own_by",
+        "mara"
+      ],
+      [
+        "mara lindqvist",
+        "ask_about",
+        "metrics-clickhouse retention"
+      ],
+      [
+        "report-builder",
+        "stop_reading_from",
+        "metrics-clickhouse"
+      ],
+      [
+        "notification-service",
+        "depend_on",
+        "metrics-clickhouse"
+      ],
+      [
+        "shipping-planner",
+        "read_from",
+        "metrics-clickhouse"
+      ],
+      [
+        "shipping-planner",
+        "need_to_start",
+        "metrics-clickhouse"
+      ],
+      [
+        "metrics-clickhouse",
+        "own_by",
+        "storefront team"
+      ],
+      [
+        "payments team",
+        "not_owner_of",
+        "notification-service"
+      ],
+      [
+        "notification-service",
+        "move_away_from",
+        "payments team"
+      ],
+      [
+        "pricing-engine",
+        "no_longer_depends_on",
+        "notification-service"
+      ],
+      [
+        "notification-service",
+        "not_depend_on",
+        "orders-postgre"
+      ],
+      [
+        "notification-service",
+        "track_in",
+        "ops-7310"
+      ],
+      [
+        "notification-service",
+        "track_in",
+        "ops-4411"
+      ],
+      [
+        "notification-service",
+        "call",
+        "profile-api"
+      ],
+      [
+        "notification-service",
+        "current_release",
+        "v2.3.1"
+      ],
+      [
+        "search-indexer",
+        "call",
+        "notification-service"
+      ],
+      [
+        "search",
+        "track_in",
+        "ops-2093"
+      ],
+      [
+        "profile-api",
+        "track_in",
+        "ops-2093"
+      ],
+      [
+        "report-builder",
+        "track_in",
+        "ops-4411"
+      ],
+      [
+        "rate-limiter",
+        "track_in",
+        "ops-4411"
+      ],
+      [
+        "profile-api",
+        "track_in",
+        "ops-4411"
+      ],
+      [
+        "pricing-engine",
+        "track_in",
+        "ops-4411"
+      ],
+      [
+        "search-indexer",
+        "track_in",
+        "ops-4411"
+      ],
+      [
+        "report-builder",
+        "track_in",
+        "ops-7310"
+      ],
+      [
+        "pricing-engine",
+        "track_in",
+        "ops-7310"
+      ],
+      [
+        "shipping-planner",
+        "depend_on",
+        "orders-postgre"
+      ],
+      [
+        "platform team",
+        "review",
+        "export-scheduler runbook"
+      ],
+      [
+        "platform team",
+        "review",
+        "checkout-api runbook"
+      ],
+      [
+        "pricing-engine",
+        "write_invoices_to",
+        "vault"
+      ],
+      [
+        "shipping-planner",
+        "no_longer_depends_on",
+        "pricing-engine"
+      ],
+      [
+        "pricing-engine",
+        "read_from",
+        "queue-redis"
+      ],
+      [
+        "profile-api",
+        "write_invoices_to",
+        "quarry"
+      ],
+      [
+        "storefront team",
+        "not_owner_of",
+        "profile-api"
+      ],
+      [
+        "profile-api",
+        "no_longer_depends_on",
+        "shipping-planner"
+      ],
+      [
+        "profile-api",
+        "current_release",
+        "v2.3.1"
+      ],
+      [
+        "profile-api",
+        "call",
+        "shipping-planner"
+      ],
+      [
+        "report-builder",
+        "depend_of",
+        "profile-api"
+      ],
+      [
+        "rate-limiter",
+        "write_in",
+        "python"
+      ],
+      [
+        "shipping-planner",
+        "write_to",
+        "quarry"
+      ],
+      [
+        "report-builder",
+        "read_from",
+        "queue-redis"
+      ],
+      [
+        "shipping-planner",
+        "depend_on",
+        "queue-redis"
+      ],
+      [
+        "search-indexer",
+        "depend_on",
+        "queue-redis"
+      ],
+      [
+        "report-builder",
+        "need_to_start",
+        "queue-redis"
+      ],
+      [
+        "queue-redis",
+        "serv_traffic_from",
+        "us-east-1"
+      ],
+      [
+        "risk",
+        "own",
+        "rate-limiter"
+      ],
+      [
+        "rate-limiter",
+        "store_sessions_in",
+        "vault"
+      ],
+      [
+        "report-builder",
+        "call",
+        "rate-limiter"
+      ],
+      [
+        "rate-limiter",
+        "call",
+        "search-indexer"
+      ],
+      [
+        "report-builder",
+        "call",
+        "shipping-planner"
+      ],
+      [
+        "report-builder",
+        "serv_traffic_from",
+        "us-east-1"
+      ],
+      [
+        "shipping-planner",
+        "depend_on",
+        "report-builder"
+      ],
+      [
+        "report-builder",
+        "depend_on",
+        "session-redis"
+      ],
+      [
+        "risk team",
+        "review",
+        "report-builder runbook"
+      ],
+      [
+        "risk team",
+        "review",
+        "fraud-scorer runbook"
+      ],
+      [
+        "session-redis",
+        "own_by",
+        "risk team"
+      ],
+      [
+        "search team",
+        "own",
+        "search"
+      ],
+      [
+        "search-indexer",
+        "serv_traffic_from",
+        "us-east-1"
+      ],
+      [
+        "search-indexer",
+        "current_release",
+        "v1.8.0"
+      ],
+      [
+        "session-redis",
+        "back",
+        "search-indexer"
+      ],
+      [
+        "migration",
+        "remov_call_to",
+        "session-redis"
+      ],
+      [
+        "session-redis",
+        "relea",
+        "v3.0.4"
+      ],
+      [
+        "shipping-planner",
+        "own_by",
+        "storefront"
+      ],
+      [
+        "shipping-planner",
+        "deploy_to",
+        "us-east"
+      ],
+      [
+        "shipping-planner",
+        "relea",
+        "v3.0.4"
+      ],
+      [
+        "tomas okafor",
+        "ask_about",
+        "ledger-db retention"
+      ],
+      [
+        "billing-worker and pricing-engine shared dashboard",
+        "current_release",
+        "v3.0.4"
+      ]
+    ],
+    "types_degraded": []
+  },
+  "typed": {
+    "entities": {
+      "almanac": "datastore",
+      "ap-south-1": "region",
+      "atlas": "service",
+      "atlas team": "team",
+      "audit-postgre": "datastore",
+      "auth-gateway": "service",
+      "beacon": "service",
+      "beacon team": "team",
+      "billing": "service",
+      "billing team": "team",
+      "billing-worker": "service",
+      "cart-service": "service",
+      "catalog-db": "datastore",
+      "cellar": "datastore",
+      "checkout-api": "service",
+      "compass": "service",
+      "compass team": "team",
+      "dashboard": "",
+      "data infra team": "team",
+      "eu-west": "region",
+      "eu-west-2": "region",
+      "events-kafka": "datastore",
+      "export-scheduler": "service",
+      "fraud-scorer": "service",
+      "go": "",
+      "granary": "datastore",
+      "growth": "team",
+      "growth team": "team",
+      "identity": "service",
+      "identity team": "team",
+      "image-resizer": "service",
+      "ines carvalho": "",
+      "inventory-api": "service",
+      "invoice-renderer": "service",
+      "jona": "",
+      "jonas petrov": "",
+      "kotlin": "",
+      "ledger": "datastore",
+      "ledger-db": "datastore",
+      "mara": "",
+      "mara lindqvist": "",
+      "metrics-clickhouse": "datastore",
+      "notification-service": "service",
+      "ops-2093": "",
+      "ops-4411": "",
+      "ops-7310": "",
+      "orders-postgre": "datastore",
+      "payments team": "team",
+      "platform team": "team",
+      "pricing-engine": "service",
+      "profile-api": "service",
+      "python": "",
+      "quarry": "datastore",
+      "queue-redis": "datastore",
+      "rate-limiter": "service",
+      "report-builder": "service",
+      "risk": "team",
+      "risk team": "team",
+      "search": "service",
+      "search team": "team",
+      "search-indexer": "service",
+      "session-redis": "datastore",
+      "shipping-planner": "service",
+      "staging": "region",
+      "storefront": "team",
+      "storefront team": "team",
+      "tomas okafor": "",
+      "us-east": "region",
+      "us-east-1": "region",
+      "v1.8.0": "",
+      "v2.3.1": "",
+      "v3.0.4": "",
+      "vault": "datastore"
+    },
+    "triples": [
+      [
+        "notification-service",
+        "store_sessions_in",
+        "almanac"
+      ],
+      [
+        "cart-service",
+        "read_from",
+        "almanac"
+      ],
+      [
+        "rate-limiter",
+        "store_sessions_in",
+        "almanac"
+      ],
+      [
+        "dashboard",
+        "serv_traffic_from",
+        "ap-south-1"
+      ],
+      [
+        "compass",
+        "serv_traffic_from",
+        "ap-south-1"
+      ],
+      [
+        "session-redis",
+        "serv_traffic_from",
+        "ap-south-1"
+      ],
+      [
+        "invoice-renderer",
+        "serv_traffic_from",
+        "ap-south-1"
+      ],
+      [
+        "inventory-api",
+        "serv_traffic_from",
+        "ap-south-1"
+      ],
+      [
+        "export-scheduler",
+        "serv_traffic_from",
+        "ap-south-1"
+      ],
+      [
+        "metrics-clickhouse",
+        "serv_traffic_from",
+        "ap-south-1"
+      ],
+      [
+        "rate-limiter",
+        "serv_traffic_from",
+        "ap-south-1"
+      ],
+      [
+        "image-resizer",
+        "own_by",
+        "atlas"
+      ],
+      [
+        "invoice-renderer",
+        "call",
+        "atlas"
+      ],
+      [
+        "search-indexer",
+        "write_to",
+        "atlas"
+      ],
+      [
+        "billing-worker",
+        "own_by",
+        "atlas"
+      ],
+      [
+        "cart-service",
+        "own_by",
+        "atlas"
+      ],
+      [
+        "checkout-api",
+        "write_to",
+        "atlas"
+      ],
+      [
+        "notification-service",
+        "call",
+        "atlas"
+      ],
+      [
+        "atlas",
+        "depend_on",
+        "billing"
+      ],
+      [
+        "atlas",
+        "read_from",
+        "session-redis"
+      ],
+      [
+        "atlas team",
+        "not_own",
+        "atlas"
+      ],
+      [
+        "atlas",
+        "own_by",
+        "growth team"
+      ],
+      [
+        "atlas",
+        "read_from",
+        "queue-redis"
+      ],
+      [
+        "compass",
+        "depend_on",
+        "atlas"
+      ],
+      [
+        "compass",
+        "read_from",
+        "audit-postgre"
+      ],
+      [
+        "cart-service",
+        "not_depend_on",
+        "audit-postgre"
+      ],
+      [
+        "profile-api",
+        "not_depend_on",
+        "audit-postgre"
+      ],
+      [
+        "search-indexer",
+        "stop_reading_from",
+        "audit-postgre"
+      ],
+      [
+        "cart-service",
+        "depend_on",
+        "audit-postgre"
+      ],
+      [
+        "image-resizer",
+        "read_from",
+        "audit-postgre"
+      ],
+      [
+        "audit-postgre",
+        "own_by",
+        "storefront team"
+      ],
+      [
+        "audit-postgre",
+        "current_release",
+        "v3.0.4"
+      ],
+      [
+        "audit-postgre",
+        "serv_traffic_from",
+        "eu-west-2"
+      ],
+      [
+        "mara",
+        "own",
+        "auth-gateway"
+      ],
+      [
+        "auth-gateway",
+        "write_to",
+        "vault"
+      ],
+      [
+        "auth-gateway",
+        "write_in",
+        "kotlin"
+      ],
+      [
+        "auth-gateway",
+        "deploy_to",
+        "eu-west"
+      ],
+      [
+        "auth-gateway",
+        "current_release",
+        "v1.8.0"
+      ],
+      [
+        "auth-gateway",
+        "depend_on",
+        "catalog-db"
+      ],
+      [
+        "image-resizer",
+        "call",
+        "auth-gateway"
+      ],
+      [
+        "auth-gateway",
+        "depend_on",
+        "fraud-scorer"
+      ],
+      [
+        "auth-gateway",
+        "call",
+        "search-indexer"
+      ],
+      [
+        "report-builder",
+        "call",
+        "auth-gateway"
+      ],
+      [
+        "auth-gateway",
+        "depend_on",
+        "export-scheduler"
+      ],
+      [
+        "notification-service",
+        "depend_on",
+        "auth-gateway"
+      ],
+      [
+        "auth-gateway",
+        "track_in",
+        "ops-4411"
+      ],
+      [
+        "report-builder",
+        "own_by",
+        "beacon"
+      ],
+      [
+        "search-indexer",
+        "call",
+        "beacon"
+      ],
+      [
+        "checkout-api",
+        "call",
+        "beacon"
+      ],
+      [
+        "export-scheduler",
+        "call",
+        "beacon"
+      ],
+      [
+        "export-scheduler",
+        "write_to",
+        "beacon"
+      ],
+      [
+        "cart-service",
+        "call",
+        "beacon"
+      ],
+      [
+        "invoice-renderer",
+        "own_by",
+        "beacon"
+      ],
+      [
+        "beacon",
+        "own_by",
+        "storefront team"
+      ],
+      [
+        "beacon",
+        "track_in",
+        "ops-2093"
+      ],
+      [
+        "beacon",
+        "depend_on",
+        "compass"
+      ],
+      [
+        "beacon",
+        "current_release",
+        "v1.8.0"
+      ],
+      [
+        "beacon",
+        "depend_on",
+        "billing"
+      ],
+      [
+        "search",
+        "depend_on",
+        "billing"
+      ],
+      [
+        "compass",
+        "depend_on",
+        "billing"
+      ],
+      [
+        "billing",
+        "read_from",
+        "session-redis"
+      ],
+      [
+        "billing team",
+        "own",
+        "billing"
+      ],
+      [
+        "billing-worker",
+        "write_to",
+        "compass"
+      ],
+      [
+        "billing-worker",
+        "store_sessions_in",
+        "vault"
+      ],
+      [
+        "billing-worker",
+        "share_dashboard_with",
+        "pricing-engine"
+      ],
+      [
+        "billing-worker",
+        "deploy_to",
+        "staging"
+      ],
+      [
+        "profile-api",
+        "share_dashboard_with",
+        "billing-worker"
+      ],
+      [
+        "billing-worker",
+        "track_in",
+        "ops-4411"
+      ],
+      [
+        "payments team",
+        "not_own",
+        "billing-worker"
+      ],
+      [
+        "billing-worker",
+        "not_depend_on",
+        "metrics-clickhouse"
+      ],
+      [
+        "notification-service",
+        "not_depend_on",
+        "billing-worker"
+      ],
+      [
+        "export-scheduler",
+        "no_longer_depends_on",
+        "billing-worker"
+      ],
+      [
+        "data infra team",
+        "not_own",
+        "billing-worker"
+      ],
+      [
+        "billing-worker",
+        "not_depend_on",
+        "session-redis"
+      ],
+      [
+        "billing-worker",
+        "current_release",
+        "v2.3.1"
+      ],
+      [
+        "pricing-engine",
+        "call",
+        "billing-worker"
+      ],
+      [
+        "billing-worker",
+        "depend_on",
+        "shipping-planner"
+      ],
+      [
+        "billing-worker",
+        "depend_on",
+        "orders-postgre"
+      ],
+      [
+        "billing-worker",
+        "track_in",
+        "ops-7310"
+      ],
+      [
+        "billing-worker",
+        "read_from",
+        "ledger-db"
+      ],
+      [
+        "fraud-scorer",
+        "depend_on",
+        "billing-worker"
+      ],
+      [
+        "billing-worker",
+        "read_from",
+        "catalog-db"
+      ],
+      [
+        "billing-worker",
+        "call",
+        "notification-service"
+      ],
+      [
+        "cart-service",
+        "write_to",
+        "vault"
+      ],
+      [
+        "cart-service",
+        "write_in",
+        "python"
+      ],
+      [
+        "image-resizer",
+        "share_dashboard_with",
+        "cart-service"
+      ],
+      [
+        "cart-service",
+        "stop_reading_from",
+        "events-kafka"
+      ],
+      [
+        "search-indexer",
+        "no_longer_depends_on",
+        "cart-service"
+      ],
+      [
+        "cart-service",
+        "stop_reading_from",
+        "orders-postgre"
+      ],
+      [
+        "cart-service",
+        "current_release",
+        "v1.8.0"
+      ],
+      [
+        "cart-service",
+        "track_in",
+        "ops-2093"
+      ],
+      [
+        "cart-service",
+        "stop_reading_from",
+        "ledger-db"
+      ],
+      [
+        "cart-service",
+        "not_depend_on",
+        "events-kafka"
+      ],
+      [
+        "shipping-planner",
+        "depend_on",
+        "cart-service"
+      ],
+      [
+        "cart-service",
+        "depend_on",
+        "fraud-scorer"
+      ],
+      [
+        "checkout-api",
+        "call",
+        "cart-service"
+      ],
+      [
+        "cart-service",
+        "call",
+        "notification-service"
+      ],
+      [
+        "cart-service",
+        "call_by",
+        "search-indexer"
+      ],
+      [
+        "fraud-scorer",
+        "depend_on",
+        "cart-service"
+      ],
+      [
+        "search-indexer",
+        "depend_on",
+        "cart-service"
+      ],
+      [
+        "cart-service",
+        "depend_on",
+        "rate-limiter"
+      ],
+      [
+        "checkout-api",
+        "not_depend_on",
+        "catalog-db"
+      ],
+      [
+        "rate-limiter",
+        "stop_reading_from",
+        "catalog-db"
+      ],
+      [
+        "report-builder",
+        "stop_reading_from",
+        "catalog-db"
+      ],
+      [
+        "notification-service",
+        "read_from",
+        "catalog-db"
+      ],
+      [
+        "checkout-api",
+        "read_from",
+        "catalog-db"
+      ],
+      [
+        "pricing-engine",
+        "depend_on",
+        "catalog-db"
+      ],
+      [
+        "catalog-db",
+        "current_release",
+        "v3.0.4"
+      ],
+      [
+        "inventory-api",
+        "depend_on",
+        "catalog-db"
+      ],
+      [
+        "invoice-renderer",
+        "depend_on",
+        "catalog-db"
+      ],
+      [
+        "catalog-db",
+        "own_by",
+        "storefront team"
+      ],
+      [
+        "export-scheduler",
+        "depend_on",
+        "catalog-db"
+      ],
+      [
+        "profile-api",
+        "read_from",
+        "catalog-db"
+      ],
+      [
+        "profile-api",
+        "depend_on",
+        "catalog-db"
+      ],
+      [
+        "profile-api",
+        "read_from",
+        "cellar"
+      ],
+      [
+        "pricing-engine",
+        "read_from",
+        "cellar"
+      ],
+      [
+        "checkout-api",
+        "own_by",
+        "risk"
+      ],
+      [
+        "fraud-scorer",
+        "share_dashboard_with",
+        "checkout-api"
+      ],
+      [
+        "checkout-api",
+        "serv_traffic_from",
+        "us-east-1"
+      ],
+      [
+        "data infra team",
+        "not_own",
+        "checkout-api"
+      ],
+      [
+        "checkout-api",
+        "current_release",
+        "v1.8.0"
+      ],
+      [
+        "export-scheduler",
+        "no_longer_depends_on",
+        "checkout-api"
+      ],
+      [
+        "checkout-api",
+        "depend_on",
+        "queue-redis"
+      ],
+      [
+        "checkout-api",
+        "call",
+        "profile-api"
+      ],
+      [
+        "checkout-api",
+        "read_from",
+        "orders-postgre"
+      ],
+      [
+        "profile-api",
+        "depend_on",
+        "checkout-api"
+      ],
+      [
+        "profile-api",
+        "call",
+        "checkout-api"
+      ],
+      [
+        "checkout-api",
+        "track_in",
+        "ops-7310"
+      ],
+      [
+        "inventory-api",
+        "depend_on",
+        "checkout-api"
+      ],
+      [
+        "rate-limiter",
+        "depend_on",
+        "checkout-api"
+      ],
+      [
+        "export-scheduler",
+        "own_by",
+        "compass"
+      ],
+      [
+        "invoice-renderer",
+        "write_orders_to",
+        "compass"
+      ],
+      [
+        "rate-limiter",
+        "write_to",
+        "compass"
+      ],
+      [
+        "notification-service",
+        "call",
+        "compass"
+      ],
+      [
+        "compass",
+        "not_own_by",
+        "compass team"
+      ],
+      [
+        "compass",
+        "own_by",
+        "risk team"
+      ],
+      [
+        "compass",
+        "current_release",
+        "v3.0.4"
+      ],
+      [
+        "compass",
+        "track_in",
+        "ops-4411"
+      ],
+      [
+        "dashboard",
+        "current_release",
+        "v3.0.4"
+      ],
+      [
+        "data infra team",
+        "review",
+        "checkout-api runbook"
+      ],
+      [
+        "data infra team",
+        "not_own",
+        "notification-service"
+      ],
+      [
+        "ledger-db",
+        "own_by",
+        "data infra team"
+      ],
+      [
+        "search",
+        "serv_traffic_from",
+        "eu-west-2"
+      ],
+      [
+        "fraud-scorer",
+        "serv_traffic_from",
+        "eu-west-2"
+      ],
+      [
+        "profile-api",
+        "serv_traffic_from",
+        "eu-west-2"
+      ],
+      [
+        "profile-api",
+        "read_from",
+        "events-kafka"
+      ],
+      [
+        "export-scheduler",
+        "depend_on",
+        "events-kafka"
+      ],
+      [
+        "pricing-engine",
+        "depend_on",
+        "events-kafka"
+      ],
+      [
+        "report-builder",
+        "depend_on",
+        "events-kafka"
+      ],
+      [
+        "search-indexer",
+        "read_from",
+        "events-kafka"
+      ],
+      [
+        "events-kafka",
+        "own_by",
+        "storefront team"
+      ],
+      [
+        "export-scheduler",
+        "keep_order_history_in",
+        "ledger"
+      ],
+      [
+        "export-scheduler",
+        "write_in",
+        "go"
+      ],
+      [
+        "export-scheduler",
+        "track_in",
+        "ops-7310"
+      ],
+      [
+        "export-scheduler",
+        "track_in",
+        "ops-4411"
+      ],
+      [
+        "profile-api",
+        "call",
+        "export-scheduler"
+      ],
+      [
+        "export-scheduler",
+        "current_release",
+        "v3.0.4"
+      ],
+      [
+        "export-scheduler",
+        "depend_on",
+        "ledger-db"
+      ],
+      [
+        "fraud-scorer",
+        "depend_on",
+        "export-scheduler"
+      ],
+      [
+        "export-scheduler",
+        "depend_on",
+        "queue-redis"
+      ],
+      [
+        "storefront",
+        "own",
+        "fraud-scorer"
+      ],
+      [
+        "fraud-scorer",
+        "read_from",
+        "vault"
+      ],
+      [
+        "fraud-scorer",
+        "current_release",
+        "v1.8.0"
+      ],
+      [
+        "search-indexer",
+        "depend_on",
+        "fraud-scorer"
+      ],
+      [
+        "inventory-api",
+        "depend_on",
+        "fraud-scorer"
+      ],
+      [
+        "fraud-scorer",
+        "read_from",
+        "ledger-db"
+      ],
+      [
+        "fraud-scorer",
+        "track_in",
+        "ops-4411"
+      ],
+      [
+        "fraud-scorer",
+        "read_from",
+        "queue-redis"
+      ],
+      [
+        "shipping-planner",
+        "read_from",
+        "granary"
+      ],
+      [
+        "rate-limiter",
+        "write_to",
+        "granary"
+      ],
+      [
+        "notification-service",
+        "keep_in",
+        "granary"
+      ],
+      [
+        "search-indexer",
+        "read_from",
+        "granary"
+      ],
+      [
+        "growth",
+        "own",
+        "pricing-engine"
+      ],
+      [
+        "inventory-api",
+        "own_by",
+        "growth"
+      ],
+      [
+        "pricing-engine",
+        "move_away_from",
+        "growth team"
+      ],
+      [
+        "orders-postgre",
+        "own_by",
+        "growth team"
+      ],
+      [
+        "queue-redis",
+        "own_by",
+        "growth team"
+      ],
+      [
+        "identity",
+        "last_reviewed_on",
+        "2026-01-09"
+      ],
+      [
+        "identity",
+        "read_from",
+        "session-redis"
+      ],
+      [
+        "identity team",
+        "own",
+        "identity"
+      ],
+      [
+        "image-resizer",
+        "share_dashboard_with",
+        "report-builder"
+      ],
+      [
+        "image-resizer",
+        "track_in",
+        "ops-7310"
+      ],
+      [
+        "image-resizer",
+        "current_release",
+        "v2.3.1"
+      ],
+      [
+        "image-resizer",
+        "serv_traffic_from",
+        "us-east"
+      ],
+      [
+        "image-resizer",
+        "stop_reading_from",
+        "orders-postgre"
+      ],
+      [
+        "image-resizer",
+        "not_depend_on",
+        "queue-redis"
+      ],
+      [
+        "image-resizer",
+        "move_away_from",
+        "payments team"
+      ],
+      [
+        "inventory-api",
+        "depend_on",
+        "image-resizer"
+      ],
+      [
+        "inventory-api",
+        "call",
+        "image-resizer"
+      ],
+      [
+        "image-resizer",
+        "serv_traffic_from",
+        "us-east-1"
+      ],
+      [
+        "rate-limiter",
+        "call",
+        "image-resizer"
+      ],
+      [
+        "image-resizer",
+        "call",
+        "report-builder"
+      ],
+      [
+        "image-resizer",
+        "call",
+        "rate-limiter"
+      ],
+      [
+        "ines carvalho",
+        "ask_about",
+        "catalog-db retention"
+      ],
+      [
+        "notification-service",
+        "own_by",
+        "ines carvalho"
+      ],
+      [
+        "inventory-api",
+        "read_from",
+        "ledger"
+      ],
+      [
+        "inventory-api",
+        "deploy_to",
+        "staging"
+      ],
+      [
+        "inventory-api",
+        "current_release",
+        "v1.8.0"
+      ],
+      [
+        "inventory-api",
+        "depend_on",
+        "orders-postgre"
+      ],
+      [
+        "report-builder",
+        "call",
+        "inventory-api"
+      ],
+      [
+        "inventory-api",
+        "depend_on",
+        "ledger-db"
+      ],
+      [
+        "inventory-api",
+        "track_in",
+        "ops-2093"
+      ],
+      [
+        "inventory-api",
+        "depend_on",
+        "session-redis"
+      ],
+      [
+        "inventory-api",
+        "depend_on",
+        "notification-service"
+      ],
+      [
+        "inventory-api",
+        "depend_on",
+        "queue-redis"
+      ],
+      [
+        "inventory-api",
+        "read_from",
+        "queue-redis"
+      ],
+      [
+        "inventory-api",
+        "call",
+        "notification-service"
+      ],
+      [
+        "pricing-engine",
+        "depend_on",
+        "inventory-api"
+      ],
+      [
+        "platform team",
+        "not_own",
+        "invoice-renderer"
+      ],
+      [
+        "invoice-renderer",
+        "current_release",
+        "v3.0.4"
+      ],
+      [
+        "invoice-renderer",
+        "depend_on",
+        "ledger-db"
+      ],
+      [
+        "invoice-renderer",
+        "depend_on",
+        "metrics-clickhouse"
+      ],
+      [
+        "invoice-renderer",
+        "track_in",
+        "ops-7310"
+      ],
+      [
+        "invoice-renderer",
+        "depend_on",
+        "orders-postgre"
+      ],
+      [
+        "invoice-renderer",
+        "own_by",
+        "risk team"
+      ],
+      [
+        "profile-api",
+        "own_by",
+        "jona"
+      ],
+      [
+        "jonas petrov",
+        "ask_about",
+        "session-redis retention"
+      ],
+      [
+        "pricing-engine",
+        "write_in",
+        "kotlin"
+      ],
+      [
+        "notification-service",
+        "read_from",
+        "ledger"
+      ],
+      [
+        "search-indexer",
+        "depend_on",
+        "ledger-db"
+      ],
+      [
+        "pricing-engine",
+        "depend_on",
+        "ledger-db"
+      ],
+      [
+        "rate-limiter",
+        "read_from",
+        "ledger-db"
+      ],
+      [
+        "ledger-db",
+        "current_release",
+        "v2.3.1"
+      ],
+      [
+        "report-builder",
+        "read_from",
+        "ledger-db"
+      ],
+      [
+        "search-indexer",
+        "own_by",
+        "mara"
+      ],
+      [
+        "mara lindqvist",
+        "ask_about",
+        "metrics-clickhouse retention"
+      ],
+      [
+        "report-builder",
+        "no_longer_reads_from",
+        "metrics-clickhouse"
+      ],
+      [
+        "notification-service",
+        "depend_on",
+        "metrics-clickhouse"
+      ],
+      [
+        "report-builder",
+        "read_from",
+        "metrics-clickhouse"
+      ],
+      [
+        "shipping-planner",
+        "read_from",
+        "metrics-clickhouse"
+      ],
+      [
+        "shipping-planner",
+        "depend_on",
+        "metrics-clickhouse"
+      ],
+      [
+        "metrics-clickhouse",
+        "own_by",
+        "storefront team"
+      ],
+      [
+        "payments team",
+        "not_own",
+        "notification-service"
+      ],
+      [
+        "pricing-engine",
+        "not_depend_on",
+        "notification-service"
+      ],
+      [
+        "notification-service",
+        "not_depend_on",
+        "orders-postgre"
+      ],
+      [
+        "notification-service",
+        "track_in",
+        "ops-7310"
+      ],
+      [
+        "notification-service",
+        "track_in",
+        "ops-4411"
+      ],
+      [
+        "notification-service",
+        "call",
+        "profile-api"
+      ],
+      [
+        "notification-service",
+        "current_release",
+        "v2.3.1"
+      ],
+      [
+        "search-indexer",
+        "call",
+        "notification-service"
+      ],
+      [
+        "search",
+        "track_in",
+        "ops-2093"
+      ],
+      [
+        "pricing-engine",
+        "track_in",
+        "ops-2093"
+      ],
+      [
+        "profile-api",
+        "track_in",
+        "ops-4411"
+      ],
+      [
+        "rate-limiter",
+        "track_in",
+        "ops-4411"
+      ],
+      [
+        "search-indexer",
+        "track_in",
+        "ops-4411"
+      ],
+      [
+        "report-builder",
+        "track_in",
+        "ops-7310"
+      ],
+      [
+        "pricing-engine",
+        "track_in",
+        "ops-7310"
+      ],
+      [
+        "shipping-planner",
+        "depend_on",
+        "orders-postgre"
+      ],
+      [
+        "profile-api",
+        "depend_on",
+        "orders-postgre"
+      ],
+      [
+        "platform team",
+        "review",
+        "export-scheduler runbook"
+      ],
+      [
+        "platform team",
+        "review",
+        "checkout-api runbook"
+      ],
+      [
+        "search-indexer",
+        "no_longer_owned_by",
+        "platform team"
+      ],
+      [
+        "pricing-engine",
+        "write_to",
+        "vault"
+      ],
+      [
+        "shipping-planner",
+        "not_depend_on",
+        "pricing-engine"
+      ],
+      [
+        "pricing-engine",
+        "read_from",
+        "queue-redis"
+      ],
+      [
+        "profile-api",
+        "write_to",
+        "quarry"
+      ],
+      [
+        "storefront team",
+        "not_own",
+        "profile-api"
+      ],
+      [
+        "profile-api",
+        "not_depend_on",
+        "shipping-planner"
+      ],
+      [
+        "profile-api",
+        "current_release",
+        "v2.3.1"
+      ],
+      [
+        "profile-api",
+        "call",
+        "shipping-planner"
+      ],
+      [
+        "profile-api",
+        "depend_on",
+        "report-builder"
+      ],
+      [
+        "rate-limiter",
+        "write_in",
+        "python"
+      ],
+      [
+        "shipping-planner",
+        "write_to",
+        "quarry"
+      ],
+      [
+        "report-builder",
+        "read_from",
+        "queue-redis"
+      ],
+      [
+        "shipping-planner",
+        "depend_on",
+        "queue-redis"
+      ],
+      [
+        "search-indexer",
+        "depend_on",
+        "queue-redis"
+      ],
+      [
+        "queue-redis",
+        "serv_traffic_from",
+        "us-east-1"
+      ],
+      [
+        "risk",
+        "own",
+        "rate-limiter"
+      ],
+      [
+        "rate-limiter",
+        "store_sessions_in",
+        "vault"
+      ],
+      [
+        "rate-limiter",
+        "depend_on",
+        "session-redis"
+      ],
+      [
+        "rate-limiter",
+        "call",
+        "search-indexer"
+      ],
+      [
+        "report-builder",
+        "call",
+        "shipping-planner"
+      ],
+      [
+        "report-builder",
+        "serv_traffic_from",
+        "us-east-1"
+      ],
+      [
+        "shipping-planner",
+        "depend_on",
+        "report-builder"
+      ],
+      [
+        "report-builder",
+        "depend_on",
+        "session-redis"
+      ],
+      [
+        "report-builder",
+        "depend_on",
+        "search-indexer"
+      ],
+      [
+        "risk team",
+        "review",
+        "report-builder runbook"
+      ],
+      [
+        "risk team",
+        "review",
+        "fraud-scorer runbook"
+      ],
+      [
+        "session-redis",
+        "own_by",
+        "risk team"
+      ],
+      [
+        "search team",
+        "own",
+        "search"
+      ],
+      [
+        "search",
+        "current_release",
+        "v2.3.1"
+      ],
+      [
+        "search-indexer",
+        "serv_traffic_from",
+        "us-east-1"
+      ],
+      [
+        "search-indexer",
+        "current_release",
+        "v1.8.0"
+      ],
+      [
+        "session-redis",
+        "back",
+        "search-indexer"
+      ],
+      [
+        "session-redis",
+        "current_release",
+        "v3.0.4"
+      ],
+      [
+        "shipping-planner",
+        "own_by",
+        "storefront"
+      ],
+      [
+        "shipping-planner",
+        "serv_traffic_from",
+        "us-east"
+      ],
+      [
+        "shipping-planner",
+        "current_release",
+        "v3.0.4"
+      ],
+      [
+        "tomas okafor",
+        "ask_about",
+        "ledger-db retention"
+      ]
+    ],
+    "types_degraded": []
+  },
+  "untyped_written": [
+    "ambiguous-001",
+    "ambiguous-002",
+    "ambiguous-003",
+    "ambiguous-004",
+    "ambiguous-005",
+    "ambiguous-006",
+    "ambiguous-007",
+    "ambiguous-008",
+    "ambiguous-009",
+    "ambiguous-010",
+    "ambiguous-011",
+    "ambiguous-012",
+    "ambiguous-013",
+    "ambiguous-014",
+    "ambiguous-015",
+    "ambiguous-016",
+    "ambiguous-017",
+    "ambiguous-018",
+    "ambiguous-019",
+    "ambiguous-020",
+    "ambiguous-021",
+    "ambiguous-022",
+    "ambiguous-023",
+    "ambiguous-024",
+    "ambiguous-025",
+    "cue_free-datastore-001",
+    "cue_free-datastore-002",
+    "cue_free-datastore-003",
+    "cue_free-datastore-004",
+    "cue_free-datastore-005",
+    "cue_free-datastore-006",
+    "cue_free-datastore-007",
+    "cue_free-datastore-008",
+    "cue_free-datastore-009",
+    "cue_free-datastore-010",
+    "cue_free-datastore-011",
+    "cue_free-datastore-012",
+    "cue_free-datastore-013",
+    "cue_free-datastore-014",
+    "cue_free-datastore-015",
+    "cue_free-datastore-016",
+    "cue_free-datastore-017",
+    "cue_free-datastore-018",
+    "cue_free-datastore-019",
+    "cue_free-datastore-020",
+    "cue_free-person-001",
+    "cue_free-person-002",
+    "cue_free-person-003",
+    "cue_free-person-004",
+    "cue_free-person-005",
+    "cue_free-person-006",
+    "cue_free-person-007",
+    "cue_free-person-008",
+    "cue_free-person-009",
+    "cue_free-person-010",
+    "cue_free-person-011",
+    "cue_free-person-012",
+    "cue_free-person-013",
+    "cue_free-person-014",
+    "cue_free-person-015",
+    "cue_free-person-016",
+    "cue_free-person-017",
+    "cue_free-person-018",
+    "cue_free-person-019",
+    "cue_free-person-020",
+    "cue_free-polysemous-001",
+    "cue_free-polysemous-002",
+    "cue_free-polysemous-003",
+    "cue_free-polysemous-004",
+    "cue_free-polysemous-005",
+    "cue_free-polysemous-006",
+    "cue_free-polysemous-007",
+    "cue_free-polysemous-008",
+    "cue_free-polysemous-009",
+    "cue_free-polysemous-010",
+    "cue_free-polysemous-011",
+    "cue_free-polysemous-012",
+    "cue_free-polysemous-013",
+    "cue_free-polysemous-014",
+    "cue_free-polysemous-015",
+    "cue_free-polysemous-016",
+    "cue_free-polysemous-017",
+    "cue_free-polysemous-018",
+    "cue_free-polysemous-019",
+    "cue_free-polysemous-020",
+    "cue_free-team-001",
+    "cue_free-team-002",
+    "cue_free-team-003",
+    "cue_free-team-004",
+    "cue_free-team-005",
+    "cue_free-team-006",
+    "cue_free-team-007",
+    "cue_free-team-008",
+    "cue_free-team-009",
+    "cue_free-team-010",
+    "cue_free-team-011",
+    "cue_free-team-012",
+    "cue_free-team-013",
+    "cue_free-team-014",
+    "cue_free-team-015",
+    "cue_free-team-016",
+    "cue_free-team-017",
+    "cue_free-team-018",
+    "cue_free-team-019",
+    "cue_free-team-020",
+    "inverted-001",
+    "inverted-002",
+    "inverted-003",
+    "inverted-004",
+    "inverted-005",
+    "inverted-006",
+    "inverted-007",
+    "inverted-008",
+    "inverted-009",
+    "inverted-010",
+    "inverted-011",
+    "inverted-012",
+    "inverted-013",
+    "inverted-014",
+    "inverted-015",
+    "inverted-016",
+    "inverted-017",
+    "inverted-018",
+    "inverted-019",
+    "inverted-020",
+    "inverted-021",
+    "inverted-022",
+    "inverted-023",
+    "inverted-024",
+    "inverted-025",
+    "inverted-026",
+    "inverted-027",
+    "inverted-028",
+    "inverted-029",
+    "inverted-030",
+    "inverted-031",
+    "inverted-032",
+    "inverted-033",
+    "inverted-034",
+    "inverted-035",
+    "inverted-036",
+    "inverted-037",
+    "inverted-038",
+    "inverted-039",
+    "inverted-040",
+    "multi-001",
+    "multi-002",
+    "multi-003",
+    "multi-004",
+    "multi-005",
+    "multi-006",
+    "multi-007",
+    "multi-008",
+    "multi-009",
+    "multi-010",
+    "multi-011",
+    "multi-012",
+    "multi-013",
+    "multi-014",
+    "multi-015",
+    "multi-016",
+    "multi-017",
+    "multi-018",
+    "multi-019",
+    "multi-020",
+    "multi-021",
+    "multi-022",
+    "multi-023",
+    "multi-024",
+    "multi-025",
+    "multi-026",
+    "multi-027",
+    "multi-028",
+    "multi-029",
+    "multi-030",
+    "negated-001",
+    "negated-002",
+    "negated-003",
+    "negated-004",
+    "negated-005",
+    "negated-006",
+    "negated-007",
+    "negated-008",
+    "negated-009",
+    "negated-010",
+    "negated-011",
+    "negated-012",
+    "negated-013",
+    "negated-014",
+    "negated-015",
+    "negated-016",
+    "negated-017",
+    "negated-018",
+    "negated-019",
+    "negated-020",
+    "negated-021",
+    "negated-022",
+    "negated-023",
+    "negated-024",
+    "negated-025",
+    "negated-026",
+    "negated-027",
+    "negated-028",
+    "negated-029",
+    "negated-030",
+    "negated-031",
+    "negated-032",
+    "negated-033",
+    "negated-034",
+    "negated-035",
+    "negated-036",
+    "negated-037",
+    "negated-038",
+    "negated-039",
+    "negated-040",
+    "plain-001",
+    "plain-002",
+    "plain-003",
+    "plain-004",
+    "plain-005",
+    "plain-006",
+    "plain-007",
+    "plain-008",
+    "plain-009",
+    "plain-010",
+    "plain-011",
+    "plain-012",
+    "plain-013",
+    "plain-014",
+    "plain-015",
+    "plain-016",
+    "plain-017",
+    "plain-018",
+    "plain-019",
+    "plain-020",
+    "plain-021",
+    "plain-022",
+    "plain-023",
+    "plain-024",
+    "plain-025",
+    "plain-026",
+    "plain-027",
+    "plain-028",
+    "plain-029",
+    "plain-030",
+    "plain-031",
+    "plain-032",
+    "plain-033",
+    "plain-034",
+    "plain-035",
+    "plain-036",
+    "plain-037",
+    "plain-038",
+    "plain-039",
+    "plain-040",
+    "plain-041",
+    "plain-042",
+    "plain-043",
+    "plain-044",
+    "plain-045",
+    "plain-046",
+    "plain-047",
+    "plain-048",
+    "plain-049",
+    "plain-050",
+    "plain-051",
+    "plain-052",
+    "plain-053",
+    "plain-054",
+    "plain-055",
+    "plain-056",
+    "plain-057",
+    "plain-058",
+    "plain-059",
+    "plain-060",
+    "plain-061",
+    "plain-062",
+    "plain-063",
+    "plain-064",
+    "plain-065",
+    "plain-066",
+    "plain-067",
+    "plain-068",
+    "plain-069",
+    "plain-070",
+    "plain-071",
+    "plain-072",
+    "plain-073",
+    "plain-074",
+    "plain-075",
+    "plain-076",
+    "plain-077",
+    "plain-078",
+    "plain-079",
+    "plain-080",
+    "undeclared-001",
+    "undeclared-002",
+    "undeclared-003",
+    "undeclared-004",
+    "undeclared-005",
+    "undeclared-006",
+    "undeclared-007",
+    "undeclared-008",
+    "undeclared-009",
+    "undeclared-010",
+    "undeclared-011",
+    "undeclared-012",
+    "undeclared-013",
+    "undeclared-014",
+    "undeclared-015",
+    "undeclared-016",
+    "undeclared-017",
+    "undeclared-018",
+    "undeclared-019",
+    "undeclared-020",
+    "undeclared-021",
+    "undeclared-022",
+    "undeclared-023",
+    "undeclared-024",
+    "undeclared-025"
+  ],
+  "typed_written": [
+    "ambiguous-001",
+    "ambiguous-002",
+    "ambiguous-003",
+    "ambiguous-004",
+    "ambiguous-005",
+    "ambiguous-006",
+    "ambiguous-007",
+    "ambiguous-008",
+    "ambiguous-009",
+    "ambiguous-010",
+    "ambiguous-011",
+    "ambiguous-012",
+    "ambiguous-013",
+    "ambiguous-014",
+    "ambiguous-015",
+    "ambiguous-016",
+    "ambiguous-017",
+    "ambiguous-018",
+    "ambiguous-019",
+    "ambiguous-020",
+    "ambiguous-021",
+    "ambiguous-022",
+    "ambiguous-023",
+    "ambiguous-024",
+    "ambiguous-025",
+    "cue_free-datastore-001",
+    "cue_free-datastore-002",
+    "cue_free-datastore-003",
+    "cue_free-datastore-004",
+    "cue_free-datastore-005",
+    "cue_free-datastore-006",
+    "cue_free-datastore-007",
+    "cue_free-datastore-008",
+    "cue_free-datastore-009",
+    "cue_free-datastore-010",
+    "cue_free-datastore-011",
+    "cue_free-datastore-012",
+    "cue_free-datastore-013",
+    "cue_free-datastore-014",
+    "cue_free-datastore-015",
+    "cue_free-datastore-016",
+    "cue_free-datastore-017",
+    "cue_free-datastore-018",
+    "cue_free-datastore-019",
+    "cue_free-datastore-020",
+    "cue_free-person-001",
+    "cue_free-person-002",
+    "cue_free-person-003",
+    "cue_free-person-004",
+    "cue_free-person-005",
+    "cue_free-person-006",
+    "cue_free-person-007",
+    "cue_free-person-008",
+    "cue_free-person-009",
+    "cue_free-person-010",
+    "cue_free-person-011",
+    "cue_free-person-012",
+    "cue_free-person-013",
+    "cue_free-person-014",
+    "cue_free-person-015",
+    "cue_free-person-016",
+    "cue_free-person-017",
+    "cue_free-person-018",
+    "cue_free-person-019",
+    "cue_free-person-020",
+    "cue_free-polysemous-001",
+    "cue_free-polysemous-002",
+    "cue_free-polysemous-003",
+    "cue_free-polysemous-004",
+    "cue_free-polysemous-005",
+    "cue_free-polysemous-006",
+    "cue_free-polysemous-007",
+    "cue_free-polysemous-008",
+    "cue_free-polysemous-009",
+    "cue_free-polysemous-010",
+    "cue_free-polysemous-011",
+    "cue_free-polysemous-012",
+    "cue_free-polysemous-013",
+    "cue_free-polysemous-014",
+    "cue_free-polysemous-015",
+    "cue_free-polysemous-016",
+    "cue_free-polysemous-017",
+    "cue_free-polysemous-018",
+    "cue_free-polysemous-019",
+    "cue_free-polysemous-020",
+    "cue_free-team-001",
+    "cue_free-team-002",
+    "cue_free-team-003",
+    "cue_free-team-004",
+    "cue_free-team-005",
+    "cue_free-team-006",
+    "cue_free-team-007",
+    "cue_free-team-008",
+    "cue_free-team-009",
+    "cue_free-team-010",
+    "cue_free-team-011",
+    "cue_free-team-012",
+    "cue_free-team-013",
+    "cue_free-team-014",
+    "cue_free-team-015",
+    "cue_free-team-016",
+    "cue_free-team-017",
+    "cue_free-team-018",
+    "cue_free-team-019",
+    "cue_free-team-020",
+    "inverted-001",
+    "inverted-002",
+    "inverted-003",
+    "inverted-004",
+    "inverted-005",
+    "inverted-006",
+    "inverted-007",
+    "inverted-008",
+    "inverted-009",
+    "inverted-010",
+    "inverted-011",
+    "inverted-012",
+    "inverted-013",
+    "inverted-014",
+    "inverted-015",
+    "inverted-016",
+    "inverted-017",
+    "inverted-018",
+    "inverted-019",
+    "inverted-020",
+    "inverted-021",
+    "inverted-022",
+    "inverted-023",
+    "inverted-024",
+    "inverted-025",
+    "inverted-026",
+    "inverted-027",
+    "inverted-028",
+    "inverted-029",
+    "inverted-030",
+    "inverted-031",
+    "inverted-032",
+    "inverted-033",
+    "inverted-034",
+    "inverted-035",
+    "inverted-036",
+    "inverted-037",
+    "inverted-038",
+    "inverted-039",
+    "inverted-040",
+    "multi-001",
+    "multi-002",
+    "multi-003",
+    "multi-004",
+    "multi-005",
+    "multi-006",
+    "multi-007",
+    "multi-008",
+    "multi-009",
+    "multi-010",
+    "multi-011",
+    "multi-012",
+    "multi-013",
+    "multi-014",
+    "multi-015",
+    "multi-016",
+    "multi-017",
+    "multi-018",
+    "multi-019",
+    "multi-020",
+    "multi-021",
+    "multi-022",
+    "multi-023",
+    "multi-024",
+    "multi-025",
+    "multi-026",
+    "multi-027",
+    "multi-028",
+    "multi-029",
+    "multi-030",
+    "negated-001",
+    "negated-002",
+    "negated-003",
+    "negated-004",
+    "negated-005",
+    "negated-006",
+    "negated-007",
+    "negated-008",
+    "negated-009",
+    "negated-010",
+    "negated-011",
+    "negated-012",
+    "negated-013",
+    "negated-014",
+    "negated-015",
+    "negated-016",
+    "negated-017",
+    "negated-018",
+    "negated-019",
+    "negated-020",
+    "negated-021",
+    "negated-022",
+    "negated-023",
+    "negated-024",
+    "negated-025",
+    "negated-026",
+    "negated-027",
+    "negated-028",
+    "negated-029",
+    "negated-030",
+    "negated-031",
+    "negated-032",
+    "negated-033",
+    "negated-034",
+    "negated-035",
+    "negated-036",
+    "negated-037",
+    "negated-038",
+    "negated-039",
+    "negated-040",
+    "plain-001",
+    "plain-002",
+    "plain-003",
+    "plain-004",
+    "plain-005",
+    "plain-006",
+    "plain-007",
+    "plain-008",
+    "plain-009",
+    "plain-010",
+    "plain-011",
+    "plain-012",
+    "plain-013",
+    "plain-014",
+    "plain-015",
+    "plain-016",
+    "plain-017",
+    "plain-018",
+    "plain-019",
+    "plain-020",
+    "plain-021",
+    "plain-022",
+    "plain-023",
+    "plain-024",
+    "plain-025",
+    "plain-026",
+    "plain-027",
+    "plain-028",
+    "plain-029",
+    "plain-030",
+    "plain-031",
+    "plain-032",
+    "plain-033",
+    "plain-034",
+    "plain-035",
+    "plain-036",
+    "plain-037",
+    "plain-038",
+    "plain-039",
+    "plain-040",
+    "plain-041",
+    "plain-042",
+    "plain-043",
+    "plain-044",
+    "plain-045",
+    "plain-046",
+    "plain-047",
+    "plain-048",
+    "plain-049",
+    "plain-050",
+    "plain-051",
+    "plain-052",
+    "plain-053",
+    "plain-054",
+    "plain-055",
+    "plain-056",
+    "plain-057",
+    "plain-058",
+    "plain-059",
+    "plain-060",
+    "plain-061",
+    "plain-062",
+    "plain-063",
+    "plain-064",
+    "plain-065",
+    "plain-066",
+    "plain-067",
+    "plain-068",
+    "plain-069",
+    "plain-070",
+    "plain-071",
+    "plain-072",
+    "plain-073",
+    "plain-074",
+    "plain-075",
+    "plain-076",
+    "plain-077",
+    "plain-078",
+    "plain-079",
+    "plain-080",
+    "undeclared-001",
+    "undeclared-002",
+    "undeclared-003",
+    "undeclared-004",
+    "undeclared-005",
+    "undeclared-006",
+    "undeclared-007",
+    "undeclared-008",
+    "undeclared-009",
+    "undeclared-010",
+    "undeclared-011",
+    "undeclared-012",
+    "undeclared-013",
+    "undeclared-014",
+    "undeclared-015",
+    "undeclared-016",
+    "undeclared-017",
+    "undeclared-018",
+    "undeclared-019",
+    "undeclared-020",
+    "undeclared-021",
+    "undeclared-022",
+    "undeclared-023",
+    "undeclared-024",
+    "undeclared-025"
+  ],
+  "health": [
+    {
+      "arm": "first namespace (loom-extract)",
+      "repeat": 0,
+      "notes": 320,
+      "skipped": 0,
+      "skipped_share": 0.0,
+      "types_degraded": 0,
+      "types_degraded_share": 0.0,
+      "type_reads_degraded": 0,
+      "degradations": {}
+    },
+    {
+      "arm": "second namespace (drafts accepted)",
+      "repeat": 0,
+      "notes": 320,
+      "skipped": 0,
+      "skipped_share": 0.0,
+      "types_degraded": 0,
+      "types_degraded_share": 0.0,
+      "type_reads_degraded": 0,
+      "degradations": {}
+    }
+  ],
+  "scores": {
+    "calls": [
+      {
+        "recovered": {
+          "service": "service",
+          "datastore": "datastore",
+          "team": "team"
+        },
+        "types_recovered": 3,
+        "verbs": [
+          "depend_on",
+          "call",
+          "track_in",
+          "serv_traffic_from",
+          "own_by",
+          "read_from",
+          "current_release",
+          "own",
+          "not_depend_on",
+          "stop_reading_from"
+        ],
+        "verbs_recovered": [
+          "own_by",
+          "depend_on"
+        ],
+        "identifier_named": []
+      },
+      {
+        "recovered": {
+          "service": "service",
+          "datastore": "datastore",
+          "team": "team"
+        },
+        "types_recovered": 3,
+        "verbs": [
+          "depend_on",
+          "call",
+          "track_in",
+          "serv_traffic_from",
+          "own_by",
+          "read_from",
+          "current_release",
+          "own",
+          "not_depend_on",
+          "stop_reading_from"
+        ],
+        "verbs_recovered": [
+          "own_by",
+          "depend_on"
+        ],
+        "identifier_named": []
+      },
+      {
+        "recovered": {
+          "service": "service",
+          "datastore": "datastore",
+          "team": "team",
+          "person": "person"
+        },
+        "types_recovered": 4,
+        "verbs": [
+          "depend_on",
+          "call",
+          "track_in",
+          "serv_traffic_from",
+          "own_by",
+          "read_from",
+          "current_release",
+          "own",
+          "not_depend_on",
+          "stop_reading_from"
+        ],
+        "verbs_recovered": [
+          "own_by",
+          "depend_on"
+        ],
+        "identifier_named": []
+      },
+      {
+        "recovered": {
+          "service": "service",
+          "datastore": "datastore",
+          "team": "team"
+        },
+        "types_recovered": 3,
+        "verbs": [
+          "depend_on",
+          "call",
+          "track_in",
+          "serv_traffic_from",
+          "own_by",
+          "read_from",
+          "current_release",
+          "own",
+          "not_depend_on",
+          "stop_reading_from"
+        ],
+        "verbs_recovered": [
+          "own_by",
+          "depend_on"
+        ],
+        "identifier_named": []
+      },
+      {
+        "recovered": {
+          "service": "service",
+          "datastore": "datastore",
+          "team": "team",
+          "person": "person"
+        },
+        "types_recovered": 4,
+        "verbs": [
+          "depend_on",
+          "call",
+          "track_in",
+          "serv_traffic_from",
+          "own_by",
+          "read_from",
+          "current_release",
+          "own",
+          "not_depend_on",
+          "stop_reading_from"
+        ],
+        "verbs_recovered": [
+          "own_by",
+          "depend_on"
+        ],
+        "identifier_named": []
+      }
+    ],
+    "untyped": {
+      "cue_free_precision": null,
+      "cue_free_recall": 0.0,
+      "cue_free_f1": 0.0,
+      "cued_precision": null,
+      "cued_recall": 0.0,
+      "cued_f1": 0.0,
+      "all_precision": null,
+      "all_recall": 0.0,
+      "all_f1": 0.0,
+      "null_precision": 1.0,
+      "distractor_null_precision": 1.0,
+      "unmatched_share": 0.0986,
+      "span_precision": 0.8889,
+      "span_recall": 0.8615,
+      "span_f1": 0.875,
+      "edge_precision": 1.0,
+      "edge_recall": 0.5448,
+      "edge_f1": 0.7053,
+      "relation_precision": 1.0,
+      "relation_recall": 0.4265,
+      "relation_f1": 0.598
+    },
+    "typed": {
+      "cue_free_precision": 1.0,
+      "cue_free_recall": 0.6,
+      "cue_free_f1": 0.75,
+      "cued_precision": 1.0,
+      "cued_recall": 0.8667,
+      "cued_f1": 0.9286,
+      "all_precision": 1.0,
+      "all_recall": 0.7846,
+      "all_f1": 0.8793,
+      "null_precision": 0.625,
+      "distractor_null_precision": 0.6667,
+      "unmatched_share": 0.0959,
+      "span_precision": 0.8906,
+      "span_recall": 0.8769,
+      "span_f1": 0.8837,
+      "edge_precision": 1.0,
+      "edge_recall": 0.5842,
+      "edge_f1": 0.7376,
+      "relation_precision": 1.0,
+      "relation_recall": 0.5161,
+      "relation_f1": 0.6809
+    },
+    "typed_entities": 57,
+    "typed_share": 0.7808,
+    "latency_p95_s": 21.914,
+    "excluded": 0
+  }
+}

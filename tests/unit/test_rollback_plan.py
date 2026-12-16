@@ -8,9 +8,22 @@ from datetime import UTC, datetime
 import pytest
 
 from server.core.errors import ValidationError
-from server.memory.domain.rollback import plan_rollback, version_at
+from server.core.past_time import record_bound_ns
+from server.memory.domain.rollback import plan_rollback
 
 pytestmark = pytest.mark.usefixtures("no_blacklisted_values")
+
+
+@pytest.fixture(autouse=True)
+def no_retention_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The namespace has no memory retention window: the handler reads it before the
+    history, and `test_namespace_rollback_window.py` holds the cases with one."""
+    from server.memory.app import past_time
+
+    async def _none(org: str, namespace: str) -> None:
+        return None
+
+    monkeypatch.setattr(past_time, "window_days", _none)
 
 
 def _r(key: str, now: int, at: int, tomb: int = 0) -> dict:
@@ -25,10 +38,44 @@ def _r(key: str, now: int, at: int, tomb: int = 0) -> dict:
     }
 
 
-def test_version_at_is_epoch_ns_and_naive_means_utc() -> None:
+def test_the_rollback_bound_is_the_last_ns_of_the_microsecond_and_naive_means_utc() -> None:
     t = datetime(2026, 9, 12, 6, 45, tzinfo=UTC)
-    assert version_at(t) == int(t.timestamp()) * 1_000_000_000
-    assert version_at(t.replace(tzinfo=None)) == version_at(t)
+    assert record_bound_ns(t) == int(t.timestamp()) * 1_000_000_000 + 999
+    assert record_bound_ns(t.replace(tzinfo=None)) == record_bound_ns(t)
+
+
+async def test_the_plan_reads_versions_up_to_the_end_of_the_microsecond_asked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A version stamped inside `as_of`'s microsecond is at or below the threshold the
+    plan reads with: a floored threshold drops it and reinstates the version before."""
+    from server.identity.api.models import NamespaceRollbackInput
+    from server.identity.app import namespace_rollback as handler
+    from server.memory.app import namespace_rollback as memory_rollback
+
+    as_of = datetime(2026, 3, 4, 10, 0, 0, 123456, tzinfo=UTC)
+    stamped = int(as_of.timestamp()) * 1_000_000_000 + 123_456_789  # inside that microsecond
+    thresholds: list[int] = []
+
+    async def _earliest(*_a: object, **_k: object) -> int:
+        return 1
+
+    async def _rows(org: str, namespace: str, version_at: int, **_k: object) -> list:
+        thresholds.append(version_at)
+        return []
+
+    async def _published(*_a: object, **_k: object) -> None:
+        return None
+
+    monkeypatch.setattr(handler, "get_client", lambda: object())
+    monkeypatch.setattr(memory_rollback, "wait_published", _published)
+    monkeypatch.setattr(memory_rollback, "earliest_version", _earliest)
+    monkeypatch.setattr(memory_rollback, "change_rows", _rows)
+    out = await handler.handle_namespace_rollback(
+        NamespaceRollbackInput(org="o", namespace="n", as_of=as_of)
+    )
+    assert thresholds == [out.version_at]
+    assert stamped <= out.version_at < stamped + 1_000
 
 
 def test_reinstate_when_head_moved_after_t() -> None:
@@ -268,11 +315,13 @@ async def test_a_rollback_a_503_cuts_off_is_audited_with_what_landed(
     assert audited == []  # nothing landed, nothing to audit
 
 
+@pytest.mark.parametrize("dry_run", [True, False])
 async def test_the_plan_is_read_after_the_namespace_is_published(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, dry_run: bool
 ) -> None:
     """Under Postgres a write answers at its commit: the plan's first read of ClickHouse's
-    history waits until it holds the memory rows the namespace committed."""
+    history waits until it holds the memory rows the namespace committed, and for a
+    rollback that applies its search documents too, whose marks the stubs keep."""
     from server.identity.api.models import NamespaceRollbackInput
     from server.identity.app import namespace_rollback as handler
     from server.memory.app import namespace_rollback as memory_rollback
@@ -294,6 +343,370 @@ async def test_the_plan_is_read_after_the_namespace_is_published(
     monkeypatch.setattr(memory_rollback, "earliest_version", _earliest)
     with pytest.raises(ValidationError):
         await handler.handle_namespace_rollback(
-            NamespaceRollbackInput(org="o", namespace="n", as_of=datetime.now(UTC))
+            NamespaceRollbackInput(org="o", namespace="n", as_of=datetime.now(UTC), dry_run=dry_run)
         )
-    assert order == [f"admit ['n'] owed={pg_memory.MEMORY_ROW}", "earliest"]
+    owed = pg_memory.MEMORY_ROW if dry_run else pg_memory.SEARCHED
+    assert order == [f"admit ['n'] owed={owed}", "earliest"]
+
+
+# ------------------------------------------------- a required regression suite
+
+_SUITE, _PREFIX = "finance", "metric/"
+
+
+class _History:
+    """A namespace's version history and heads as the rollback reads them, with a
+    required suite over `metric/` that holds every text no result is recorded for."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, required: bool = True) -> None:
+        import server.memory.store as store
+        from server.knowledge.domain import suites
+        from server.memory.app import suite_holds
+        from server.memory.domain.suite_gate import Check, SuiteAnswer
+        from server.memory.store import suite_gate
+
+        self.versions: dict[tuple[str, int], store.MemoryRow] = {}
+        self.heads: dict[str, store.MemoryRow] = {}
+        self.cover_reads = 0
+        self.version_reads: list[int] = []
+        self.suite_reads: list[list[str]] = []
+        # The content hashes a result set satisfies, and the keys the suite holds at the
+        # commit only (a requirement published after the plan's read).
+        self.satisfied: set[str] = set()
+        self.late: set[str] = set()
+
+        async def _cover(org: str, namespace: str, *, ch: object) -> suite_holds.Cover:
+            self.cover_reads += 1
+            if not required:
+                return suite_holds.Cover()
+            return suite_holds.Cover(
+                suites.coverage([(_SUITE, [], [_PREFIX])]), frozenset({_SUITE})
+            )
+
+        async def _reader(org: str, namespace: str, pairs: list, ch: object) -> SuiteAnswer:
+            self.suite_reads.append([key for key, _ in pairs])
+            named = [(org, namespace, key, sha) for key, sha in pairs]
+            return SuiteAnswer(
+                frozenset(named),
+                {
+                    p: Check(_SUITE, 4, "satisfied" if p[3] in self.satisfied else "missing")
+                    for p in named
+                    if (p[2].startswith(_PREFIX) and required) or p[2] in self.late
+                },
+            )
+
+        async def _versions(org: str, ns: str, pairs: list, *, ch: object) -> list:
+            self.version_reads.append(len(pairs))
+            # Newest key first: the answer's order is the plan's, not this read's.
+            return [self.versions[p] for p in reversed(pairs) if p in self.versions]
+
+        async def _heads(keys: list, **_: object) -> dict:
+            return {k: self.heads[k[-1]] for k in keys if k[-1] in self.heads}
+
+        async def _nothing(*_a: object, **_k: object) -> None:
+            return None
+
+        async def _no_marks(*_a: object, **_k: object) -> dict:
+            return {}
+
+        monkeypatch.setattr(suite_holds, "required_cover", _cover)
+        monkeypatch.setattr(suite_gate, "_reader", _reader)
+        monkeypatch.setattr(store, "fetch_version_rows", _versions)
+        monkeypatch.setattr(store, "memory_rows_by_identity_keys", _heads)
+        monkeypatch.setattr(store, "insert_embedding_rows", _nothing)
+        monkeypatch.setattr(store, "conflict_marks", _no_marks)
+
+    def key(self, key: str, was: object, now: object = "now", **was_over: object) -> dict:
+        """A key whose version 200 held `was` and whose head holds `now`; the plan row."""
+        self.versions[(key, 200)] = _memory(key, 200, was, **was_over)
+        self.heads[key] = _memory(key, 300, now)
+        return _r(key, now=300, at=200)
+
+
+def _memory(key: str, version: int, value: object, **over: object):  # type: ignore[no-untyped-def]
+    import server.memory.store as store
+
+    fields: dict = {
+        "memory_id": "11111111-1111-1111-1111-111111111111",
+        "org": "o",
+        "namespace": "n",
+        "agent": "a",
+        "user_id": "-",
+        "session_id": "-",
+        "memory_key": key,
+        "memory_type": "semantic",
+        "value": value,
+        "confidence": 0.9,
+        "version": version,
+        "pinned": False,
+        "created_at": datetime(2026, 1, 1),
+        "expires_at": None,
+        **over,
+    }
+    return store.MemoryRow(**fields)
+
+
+def _rollback(monkeypatch: pytest.MonkeyPatch, rows: list[dict], ch: object = None) -> list[dict]:
+    """Serve `rows` as the plan's change rows to the handler. Returns the audit rows."""
+    from server.identity.app import namespace_rollback as handler
+    from server.memory.app import namespace_rollback as memory_rollback
+
+    async def _earliest(*_a: object, **_k: object) -> int:
+        return 1
+
+    async def _rows(*_a: object, **_k: object) -> list:
+        return rows
+
+    audited: list[dict] = []
+
+    async def _emit(**kw: object) -> None:
+        audited.append(kw["subject"])  # type: ignore[arg-type]
+
+    monkeypatch.setattr(handler, "get_client", lambda: ch or object())
+    monkeypatch.setattr(memory_rollback, "earliest_version", _earliest)
+    monkeypatch.setattr(memory_rollback, "change_rows", _rows)
+    monkeypatch.setattr("server.observability.audit.emit", _emit)
+    monkeypatch.setattr("server.identity.app.namespace.resolve_subject", lambda: "human:t")
+    return audited
+
+
+def _input(*, dry_run: bool):  # type: ignore[no-untyped-def]
+    from server.identity.api.models import NamespaceRollbackInput
+
+    return NamespaceRollbackInput(org="o", namespace="n", as_of=datetime.now(UTC), dry_run=dry_run)
+
+
+@pytest.mark.suite_gate
+async def test_the_plan_names_the_keys_a_required_suite_holds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a dry run does not say which reinstated keys a required suite holds,
+    lists more than 50, miscounts them, or lists them in another order than the plan's."""
+    from server.core.hashing import sha256_value
+    from server.identity.app import namespace_rollback as handler
+
+    history = _History(monkeypatch)
+    keys = [f"{_PREFIX}{i:02d}" for i in range(51)]
+    rows = [history.key(k, f"{k} as of T") for k in keys]
+    rows.append(history.key("notes/owner", "an uncovered key"))
+    _rollback(monkeypatch, rows)
+
+    out = await handler.handle_namespace_rollback(_input(dry_run=True))
+
+    assert (out.reinstate, out.held_total) == (52, 51)
+    assert [h.memory_key for h in out.held] == keys[:50]
+    first = out.held[0]
+    assert (first.suite, first.revision, first.state) == (_SUITE, 4, "missing")
+    assert (first.passed, first.failed, first.unavailable) == (0, 0, 0)
+    assert first.content_sha256 == sha256_value(f"{keys[0]} as of T")
+    # The covered keys only, in one slice: the uncovered key's history is not read.
+    assert history.version_reads == [51]
+
+
+@pytest.mark.suite_gate
+async def test_an_applied_rollback_with_a_held_key_writes_nothing_and_no_audit_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when an apply whose plan holds a key in its last position reaches the
+    writes (its earlier batches would land), or leaves an audit row for a rollback that
+    wrote nothing. The same plan is applied once results exist for the held text."""
+    from server.core.errors import ChecksRequiredError
+    from server.core.hashing import sha256_value
+    from server.identity.app import namespace_rollback as handler
+    from server.memory.app import namespace_rollback as memory_rollback
+
+    history = _History(monkeypatch)
+    rows = [history.key("notes/owner", "as of T"), history.key(f"{_PREFIX}net", "net as of T")]
+    audited = _rollback(monkeypatch, rows)
+    applies: list[int] = []
+
+    async def _apply(*_a: object, applied: memory_rollback.Applied, **_k: object) -> None:
+        applies.append(1)
+        applied.reinstated += 2
+
+    monkeypatch.setattr(memory_rollback, "apply_rollback", _apply)
+    with pytest.raises(ChecksRequiredError) as refused:
+        await handler.handle_namespace_rollback(_input(dry_run=False))
+    assert (applies, audited) == ([], [])
+    assert refused.value.status_code == 409
+    assert refused.value.extra["held_total"] == 1
+    assert [h["memory_key"] for h in refused.value.extra["held"]] == [f"{_PREFIX}net"]
+
+    history.satisfied.add(sha256_value("net as of T"))
+    out = await handler.handle_namespace_rollback(_input(dry_run=False))
+    assert (applies, out.reinstate, out.held, out.held_total) == ([1], 2, [], 0)
+    assert [a["completed"] for a in audited] == [True]
+
+
+@pytest.mark.suite_gate
+async def test_a_reinstated_tombstone_a_redacted_version_and_a_removal_are_not_held(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a rollback that serves no new text under a covered key is held: a
+    version reinstated as a tombstone, a redacted version, and a key that is removed."""
+    from server.memory.app import namespace_rollback as memory_rollback
+
+    history = _History(monkeypatch)
+    at = datetime(2026, 1, 2)
+    rows = [
+        history.key(f"{_PREFIX}deleted", "gone at T", tombstoned_at=at),
+        history.key(f"{_PREFIX}redacted", "", redacted_at=at),
+        _r(f"{_PREFIX}born_later", now=300, at=0),
+        history.key(f"{_PREFIX}held", "held at T"),
+    ]
+    plan = plan_rollback(rows)
+    assert (len(plan.reinstate), len(plan.remove)) == (3, 1)
+
+    held = await memory_rollback.held_by_suite("o", "n", plan, ch=object())
+
+    assert [h.memory_key for h in held] == [f"{_PREFIX}held"]
+
+
+@pytest.mark.suite_gate
+async def test_a_version_whose_text_the_key_serves_is_not_held(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a reinstated version that restates what its key serves now (a pin or a
+    tag was written since) is held, or when one erased since the plan is listed."""
+    from server.memory.app import namespace_rollback as memory_rollback
+
+    history = _History(monkeypatch)
+    rows = [
+        history.key(f"{_PREFIX}same", "unchanged text", now="unchanged text"),
+        history.key(f"{_PREFIX}erased", "erased since the plan"),
+    ]
+    del history.heads[f"{_PREFIX}erased"]
+
+    assert await memory_rollback.held_by_suite("o", "n", plan_rollback(rows), ch=object()) == []
+    # Asked about the one row that would be served over a head; it restates the head.
+    assert history.suite_reads == [[f"{_PREFIX}same"]]
+
+
+@pytest.mark.suite_gate
+async def test_a_namespace_with_no_required_suite_reads_no_historical_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when the check costs a namespace with no required suite more than the one
+    cover read, or when a plan that only removes keys reads the suites at all."""
+    from server.identity.app import namespace_rollback as handler
+    from server.memory.app import namespace_rollback as memory_rollback
+
+    history = _History(monkeypatch, required=False)
+    rows = [history.key(f"{_PREFIX}net", "as of T")]
+    _rollback(monkeypatch, rows)
+
+    out = await handler.handle_namespace_rollback(_input(dry_run=True))
+
+    assert (out.reinstate, out.held, out.held_total) == (1, [], 0)
+    assert (history.cover_reads, history.version_reads, history.suite_reads) == (1, [], [])
+
+    removes = plan_rollback([_r(f"{_PREFIX}born_later", now=300, at=0)])
+    assert await memory_rollback.held_by_suite("o", "n", removes, ch=object()) == []
+    assert history.cover_reads == 1
+
+
+@pytest.mark.suite_gate
+async def test_a_high_row_is_listed_without_its_hash(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fails when the plan, or the refusal of its apply, serves the content hash of a
+    held row graded `high`: the request carried no value."""
+    from server.core.errors import ChecksRequiredError
+    from server.identity.app import namespace_rollback as handler
+
+    history = _History(monkeypatch)
+    _rollback(monkeypatch, [history.key(f"{_PREFIX}net", "a secret", sensitivity="high")])
+
+    out = await handler.handle_namespace_rollback(_input(dry_run=True))
+    assert [(h.memory_key, h.content_sha256) for h in out.held] == [(f"{_PREFIX}net", "")]
+    with pytest.raises(ChecksRequiredError) as refused:
+        await handler.handle_namespace_rollback(_input(dry_run=False))
+    assert [h["content_sha256"] for h in refused.value.extra["held"]] == [""]
+
+
+@pytest.mark.suite_gate
+async def test_the_refusal_of_a_high_row_names_the_read_of_the_version_it_reinstates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when the refusal sends the caller to `memory.get_by_id` for the hash of a
+    held `high` row: that reads the key's head, whose text is not the text held, so
+    results recorded under its hash never release the rollback."""
+    from server.core.errors import ChecksRequiredError
+    from server.identity.app import namespace_rollback as handler
+
+    history = _History(monkeypatch)
+    _rollback(monkeypatch, [history.key(f"{_PREFIX}net", "a secret", sensitivity="high")])
+
+    with pytest.raises(ChecksRequiredError) as refused:
+        await handler.handle_namespace_rollback(_input(dry_run=False))
+
+    assert "memory.get_by_id" not in refused.value.message
+    assert (
+        "read the key's newest version at or before the rollback's instant with "
+        "memory.history (its `until`) for its content hash"
+    ) in refused.value.message
+
+
+@pytest.mark.suite_gate
+async def test_suites_that_cannot_be_read_refuse_the_plan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a dry run answers a plan with an empty `held` while the suites could
+    not be read: the plan cannot say what is held."""
+    from server.core.errors import BackendUnavailableError
+    from server.identity.app import namespace_rollback as handler
+    from server.memory.app import suite_holds
+
+    history = _History(monkeypatch)
+    _rollback(monkeypatch, [history.key(f"{_PREFIX}net", "as of T")])
+
+    async def _down(*_a: object, **_k: object) -> suite_holds.Cover:
+        raise ConnectionError("no replica answered")
+
+    monkeypatch.setattr(suite_holds, "required_cover", _down)
+    for dry_run in (True, False):
+        with pytest.raises(BackendUnavailableError, match="could not be read; nothing was written"):
+            await handler.handle_namespace_rollback(_input(dry_run=dry_run))
+
+
+@pytest.mark.suite_gate
+async def test_a_refusal_at_a_later_batch_is_audited_with_what_landed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A requirement published after the plan's read is met at the commit. Fails when
+    the batch that holds the key is written, when the batch before it is undone or goes
+    unaudited, or when the audit row says the rollback completed."""
+    from types import SimpleNamespace
+
+    import server.embedding as embedding
+    import server.memory.store as store
+    from server.core.errors import ChecksRequiredError
+    from server.identity.app import namespace_rollback as handler
+    from server.memory.app.namespace_rollback import _INSERT_BATCH
+
+    history = _History(monkeypatch, required=False)
+    keys = [f"notes/{i:04d}" for i in range(_INSERT_BATCH + 1)]
+    rows = [history.key(k, f"{k} as of T") for k in keys]
+    history.late.add(keys[-1])
+    inserted: list[str] = []
+
+    class _CH:
+        async def query_all(self, sql: str, params: dict | None = None) -> list:
+            return [
+                store.build_memory_version_row(history.heads[k[-1]])
+                for k in (params or {}).get("keys", [])
+            ]
+
+        async def insert(self, table: str, written: list[dict], **_: object) -> None:
+            assert table == "loom.memory"
+            inserted.extend(r["memory_key"] for r in written)
+
+    audited = _rollback(monkeypatch, rows, ch=_CH())
+    monkeypatch.setattr(embedding, "get_embedder", lambda: SimpleNamespace(dim=3, model_name="m"))
+
+    with pytest.raises(ChecksRequiredError) as refused:
+        await handler.handle_namespace_rollback(_input(dry_run=False))
+
+    assert [h["memory_key"] for h in refused.value.extra["held"]] == [keys[-1]]
+    # The held text is an earlier version here too: the refusal names the read of it.
+    assert refused.value.hash_read == ChecksRequiredError.ROLLED_BACK_ROW_READ
+    assert sorted(inserted) == keys[:_INSERT_BATCH]
+    assert [(a["reinstate"], a["completed"]) for a in audited] == [(_INSERT_BATCH, False)]

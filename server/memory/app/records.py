@@ -11,7 +11,8 @@ from typing import Any, Literal
 from fastapi import HTTPException
 
 from server.core.ch import CHClient, caller_shaped, get_client
-from server.core.datetimes import naive_utc_now
+from server.core.datetimes import naive_utc_now, utc_now
+from server.core.past_time import resolve_instants
 from server.memory.api.models_records import (
     MemoryRecordConflictRow,
     MemoryRecordConflictsInput,
@@ -34,6 +35,7 @@ from server.memory.api.models_records import (
     SchemaFieldInput,
     SchemaFieldOutput,
 )
+from server.memory.app.past_time_records import query_at
 from server.memory.domain import record_constraints
 from server.memory.domain.decision_schema import SCHEMA_NAME
 from server.memory.domain.record_values import FIELD_RE, _check_record_fields, coerce_record_value
@@ -148,24 +150,7 @@ async def handle_memory_schema_register(
     )
     await ch.insert(
         "loom.memory_schema_fields",
-        [
-            {
-                "org": input.org,
-                "namespace": input.namespace,
-                "schema_id": schema_id,
-                "field_name": field.name,
-                "field_type": field.type,
-                "required": field.required,
-                "identity": field.identity,
-                "enum_values": list(field.enum_values),
-                "constraints": record_constraints.dumps(record_constraints.from_field(field)),
-                "description": field.description,
-                "version": version,
-                "created_at": now,
-                "tombstoned_at": None,
-            }
-            for field in input.fields
-        ],
+        _field_rows(input.org, input.namespace, schema_id, input.fields, version=version, now=now),
     )
     return MemorySchemaRegisterOutput(
         schema_id=schema_id,
@@ -173,6 +158,54 @@ async def handle_memory_schema_register(
         field_count=len(input.fields),
         status=input.status,
     )
+
+
+def _field_rows(
+    org: str,
+    namespace: str,
+    schema_id: str,
+    fields: list[SchemaFieldInput],
+    *,
+    version: int,
+    now: datetime,
+) -> list[dict[str, Any]]:
+    """One `loom.memory_schema_fields` row per field of the schema `schema_id`."""
+    return [
+        {
+            "org": org,
+            "namespace": namespace,
+            "schema_id": schema_id,
+            "field_name": field.name,
+            "field_type": field.type,
+            "required": field.required,
+            "identity": field.identity,
+            "enum_values": list(field.enum_values),
+            "constraints": record_constraints.dumps(record_constraints.from_field(field)),
+            "description": field.description,
+            "version": version,
+            "created_at": now,
+            "tombstoned_at": None,
+        }
+        for field in fields
+    ]
+
+
+async def add_schema_fields(
+    org: str, namespace: str, schema_id: str, fields: list[SchemaFieldInput]
+) -> int:
+    """Add `fields` to the schema `schema_id`; how many were written. A schema in use only
+    gains optional fields, since a writer of a build that predates them leaves them out:
+    ValueError for a required or identity field. Two concurrent calls write the same
+    keys `(org, namespace, schema_id, field_name)`, which the table's merge folds."""
+    refused = [f.name for f in fields if f.required or f.identity]
+    if refused:
+        raise ValueError(f"a schema in use gains optional fields only: {refused}")
+    if fields:
+        rows = _field_rows(
+            org, namespace, schema_id, fields, version=next_version(), now=naive_utc_now()
+        )
+        await get_client().insert("loom.memory_schema_fields", rows)
+    return len(fields)
 
 
 async def handle_memory_schema_list(
@@ -657,6 +690,9 @@ async def _records_by_ids(
 async def handle_memory_record_query(
     input: MemoryRecordQueryInput,
 ) -> MemoryRecordQueryOutput:
+    instants = resolve_instants(known_as_of=input.known_as_of, as_of=input.as_of, now=utc_now())
+    if instants is not None:
+        return await query_at(input, instants)
     sql, params = _build_record_query(input)
     # the caller's filters shape the statement: the caller-shaped ceilings apply
     with caller_shaped():

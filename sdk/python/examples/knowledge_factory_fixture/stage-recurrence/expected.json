@@ -1,0 +1,151 @@
+{
+  "result": {
+    "stages_selected": ["recurrence"],
+    "stages": [
+      {
+        "stage": "recurrence",
+        "status": "passed",
+        "run": {
+          "run_id": "<run_id>",
+          "served": {
+            "governed": true,
+            "term_leg": "complete",
+            "text_equals_approved": true,
+            "waited_ms": "<waited_ms>"
+          },
+          "revision": {
+            "kind": "memory",
+            "namespace": "<namespace>",
+            "key": "definition/active-account",
+            "version": "<version>",
+            "read": "run.reliance: the newest version the run was served"
+          },
+          "grade": "fail"
+        },
+        "reports": {
+          "resolved": {
+            "report_id": "<report_id>",
+            "state": "resolved"
+          },
+          "recurrence": {
+            "report_id": "<report_id>",
+            "state": "open",
+            "related_to": {
+              "report_id": "<report_id>"
+            }
+          }
+        },
+        "revision_outcomes": {
+          "read": "run.revision_runs: runs_listed, reports",
+          "published": {
+            "version": "<version>",
+            "runs": [
+              {
+                "run_id": "<run_id>",
+                "grade": "pass"
+              },
+              {
+                "run_id": "<run_id>",
+                "grade": "fail"
+              }
+            ]
+          },
+          "report_id": "<report_id>"
+        }
+      }
+    ],
+    "coverage": {
+      "recurrence": {
+        "kind": "criterion",
+        "exercised": true,
+        "gates_qualified": false
+      }
+    },
+    "checks": [
+      {
+        "name": "run_3_first_result_governed",
+        "stage": "recurrence",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "run_3_term_leg_complete",
+        "stage": "recurrence",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "run_3_served_text_equals_approved",
+        "stage": "recurrence",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "run_3_graded_fail_once",
+        "stage": "recurrence",
+        "passed": true,
+        "detail": "200",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "run_3_revision_recorded",
+        "stage": "recurrence",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "run_3_served_the_published_copy",
+        "stage": "recurrence",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "second_report_is_a_new_report",
+        "stage": "recurrence",
+        "passed": true,
+        "detail": "",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "second_report_names_the_first_as_related",
+        "stage": "recurrence",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "first_report_unchanged",
+        "stage": "recurrence",
+        "passed": true,
+        "detail": "resolved",
+        "request_id": ""
+      },
+      {
+        "name": "run_3_listed_failed_under_the_published_revision",
+        "stage": "recurrence",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "run_2_still_listed_passed_under_the_published_revision",
+        "stage": "recurrence",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "published_revision_names_the_second_report_as_open",
+        "stage": "recurrence",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      }
+    ]
+  }
+}

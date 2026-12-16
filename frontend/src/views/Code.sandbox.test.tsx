@@ -51,6 +51,16 @@ describe("Repositories page without the repository-job sandbox", () => {
     vi.unstubAllGlobals();
   });
 
+  it("offers no add where health lists the missing sandbox as info", async () => {
+    useStore.setState({
+      whoami: { authenticated: true, subject: "op", org: "dev", roles: ["PLATFORM_ADMIN"], namespaces: ["*"] },
+    });
+    stubNetwork(() => [{ ...UNSANDBOXED, severity: "info" }]);
+    await mount();
+    expect(await screen.findByText(/List them in LOOM_CODE_REPOS_JSON\./)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Add repository" })).toBeNull();
+  });
+
   it("a first visit to an empty install offers no add and names the operator's route", async () => {
     useStore.setState({
       whoami: { authenticated: true, subject: "op", org: "dev", roles: ["PLATFORM_ADMIN"], namespaces: ["*"] },

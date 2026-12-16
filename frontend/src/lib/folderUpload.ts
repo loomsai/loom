@@ -8,11 +8,11 @@
  * upload's limits, or a Stop, makes no collection.
  */
 import { type CollectionEntry, createCollection } from "../api";
+import { inTurn } from "./inTurn";
 import {
   BATCH_OPEN,
   type BatchRow,
   capBatch,
-  inTurn,
   type KeptFields,
   type PickedEntry,
   skipRepeats,
@@ -28,7 +28,7 @@ export const MAX_DEPTH = 8;
 export const MAX_FOLDERS = 100;
 
 /** Folders never read into: what an operating system or a tool keeps beside the files. */
-function hiddenFolder(name: string): boolean {
+export function hiddenFolder(name: string): boolean {
   return name.startsWith(".") || name === "__MACOSX";
 }
 

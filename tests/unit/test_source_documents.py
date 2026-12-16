@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from server.knowledge.app.source_access import Admitted
+from server.observability import degradations
 
 MIRROR = "acl-" + "1" * 24
 
@@ -158,9 +159,11 @@ async def test_all_bounded_discovery_queries_run_after_an_earlier_failure(world)
         return []
 
     app.evidence.metadata.side_effect = broken
+    degradations.begin()
     assert await app.get(plan, "team", "gdrive:file#native") is None
     assert [len(batch) for batch in calls] == [64, 1]
     assert plan.failed and plan.unread
+    assert degradations.current() == ["knowledge: mirror_unread"]
     assert phases == []
     plan.check.assert_not_awaited()
     app.store.contents.assert_not_awaited()
@@ -171,8 +174,10 @@ async def test_conditional_failure_is_atomic_without_unread(world, stage):
     app, plan, _row, _phases = world
     target = plan.check if stage == "check" else app.store.contents
     target.side_effect = RuntimeError("private failure")
+    degradations.begin()
     assert await app.get(plan, "team", "gdrive:file#native") is None
     assert plan.failed and not plan.unread
+    assert degradations.current() == []  # a candidate's read: no marker
 
 
 async def test_cancellation_propagates(world):

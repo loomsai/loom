@@ -36,15 +36,22 @@ cp "$script_dir/code-toolchains/yarn-modern/package.json" "$script_dir/code-tool
 npm ci --prefix "$modern" --ignore-scripts --no-fund --no-audit
 ln -sf ../lib/loom-yarn-modern/node_modules/.bin/yarn "$toolchain_prefix/bin/yarn-modern"
 
-# The TypeScript tier installs with this pnpm and never fetches the one a repository
-# pins: it must load a workspace that sets lockfile options.
+# The TypeScript tier installs with the bundled pnpm, so check the workspace
+# settings and peer dependency selectors it needs to read.
 probe=$(mktemp -d)
 trap 'rm -rf "$probe"' EXIT
-printf 'packages: []\nlockfile:\n  includeResolutionSettings: true\n' >"$probe/pnpm-workspace.yaml"
+cat >"$probe/pnpm-workspace.yaml" <<'EOF'
+packages: []
+lockfile:
+  includeResolutionSettings: true
+overrides:
+  "example:peer": "1.0.0"
+EOF
 printf '{"name":"probe","private":true}\n' >"$probe/package.json"
-(cd "$probe" && "$toolchain_prefix/bin/pnpm" config list \
+(cd "$probe" && "$toolchain_prefix/bin/pnpm" install --lockfile-only --offline \
+  --ignore-scripts --ignore-pnpmfile \
   --config.manage-package-manager-versions=false >/dev/null) || {
-  echo 'The installed pnpm cannot load a pnpm-workspace.yaml that sets lockfile options.' >&2
+  echo 'The installed pnpm cannot load the probe workspace with lockfile options and a peer override.' >&2
   exit 1
 }
 

@@ -16,9 +16,13 @@ admin_users = Operation(
     output_model=AdminUsersOutput,
     handler=handle_admin_users,
     idempotent=True,
+    # No replay: the answer depends on what the calling token may read, and each call
+    # that names a restricted namespace the caller may read leaves its access row.
+    replays=False,
     required_role=Role.ORG_ADMIN,
     audit=False,
-    # Caller is platform/org admin — namespace-level grants don't apply.
+    # An org-level listing: the role is the gate, and the handler leaves out the
+    # restricted namespaces the caller may not read.
     skip_namespace_authz=True,
 )
 

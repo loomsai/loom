@@ -13,6 +13,7 @@ import fs, {
 import { rm } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
+import { inspect } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readEnv } from "./client.js";
 import {
@@ -25,6 +26,7 @@ import {
   LocalCredential,
   type LoginOptions,
   login,
+  loginCommand,
   logout,
   RELEASE_WAIT_MS,
   RENAME_TRIES,
@@ -34,7 +36,7 @@ import {
   type WhoAmI,
   whoami,
 } from "./credentials.js";
-import { AuthError, BackendUnavailable, LoomError } from "./errors.js";
+import { AuthError, BackendUnavailable, connectFailed, LoomError } from "./errors.js";
 import { MachineLogin } from "./machine.js";
 import { Transport } from "./transport.js";
 
@@ -235,7 +237,7 @@ describe("login", () => {
 
   it.each([
     ["access_denied", /denied/],
-    ["expired_token", /expired; run `loom login` again/],
+    ["expired_token", /expired; run `loom login --server https:\/\/loom\.example --profile default` again/],
   ])("%s ends the sign-in with an AuthError and stores nothing", async (error, message) => {
     const srv = fakeServer();
     srv.queue("/oauth/token", { status: 400, body: { error } });
@@ -264,6 +266,22 @@ describe("login", () => {
     const done = login(SERVER, { fetch: srv.fetch, echo: () => undefined });
     await expect(done).rejects.toThrow(LoomError);
     await expect(done).rejects.toThrow(/has no sign-in/);
+  });
+
+  it("names the host to sign in at when an org host hands sign-in off", async () => {
+    const srv = fakeServer();
+    const handed = { error: "sign_in_elsewhere", authorization_server: "https://loom.example" };
+    srv.queue("/.well-known/oauth-authorization-server", { status: 404, body: handed });
+    await expect(login(SERVER, { fetch: srv.fetch, echo: () => undefined })).rejects.toThrow(
+      `sign in at https://loom.example: ${SERVER} hands sign-in to it`,
+    );
+    // A session signed in there keeps refreshing and logging out at the org host itself.
+    store("default", { expires_at: now() - 1 });
+    srv.queue("/.well-known/oauth-authorization-server", { status: 404, body: handed });
+    expect(await accessToken(undefined, { fetch: srv.fetch })).toBe("a1");
+    srv.queue("/.well-known/oauth-authorization-server", { status: 404, body: handed });
+    expect(await logout(undefined, { fetch: srv.fetch })).toBe(true);
+    expect(srv.sent.slice(-1)[0].url).toBe(`${SERVER}/oauth/revoke`);
   });
 
   it("takes a credentials file whose profiles are not an object as empty", async () => {
@@ -406,6 +424,21 @@ describe("accessToken", () => {
     await expect(done).rejects.toThrow(AuthError);
     await expect(done).rejects.toThrow(/presented again; if you did not just lose a refresh, check/);
     expect(profiles()).toEqual({});
+  });
+
+  it("says why a refresh was refused for a suspended org, keeps the profile and sends nobody to sign in", async () => {
+    const srv = fakeServer();
+    store("default", { expires_at: now() - 1 });
+    const refused = { status: 403, body: { error: "access_denied", error_description: "org 'acme' is suspended" } };
+    srv.queue("/oauth/token", refused);
+    const err = (await accessToken(undefined, { fetch: srv.fetch }).catch((e: unknown) => e)) as Error;
+    expect(err).toBeInstanceOf(AuthError);
+    expect(err.message).toMatch(/access_denied \(org 'acme' is suspended\)$/);
+    expect(profiles().default.access_token).toBe("a0");
+    // Signing in again is refused for the same reason, not as a declined sign-in.
+    srv.queue("/oauth/token", refused);
+    const done = login(SERVER, { fetch: srv.fetch, profile: "other", echo: () => undefined, sleep: noSleep });
+    await expect(done).rejects.toThrow("the sign-in was refused: org 'acme' is suspended");
   });
 
   it("takes a marked session's 4xx without the marker as a previous build's, and keeps the profile", async () => {
@@ -998,6 +1031,56 @@ describe("logout and whoami", () => {
       org: "acme",
     });
   });
+
+  /** A whoami endpoint that keeps the `Authorization` value it is handed, as handed. */
+  function asked(applyHeaderRule = false) {
+    const handed: unknown[] = [];
+    const fetch = async (url: string, init: RequestInit): Promise<Response> => {
+      handed.push((init.headers as Record<string, unknown>).Authorization);
+      // The runtime's Request applies the header rule its fetch applies.
+      if (applyHeaderRule) new Request(url, init);
+      return Response.json({ subject: "ada", org: "acme" });
+    };
+    return { handed, fetch };
+  }
+  /** Whether `text` holds no part of the made-up token these cases store. */
+  const noPart = (text: string) => !text.includes("sk-made") && !text.includes("up-key");
+
+  it.each([
+    ["a line feed", "\n"],
+    ["a tab", "\t"],
+    ["U+00E9", "\u00e9"],
+    ["U+20AC", "\u20ac"],
+  ])("whoami refuses a profile's token with %s inside before any request", async (_, inside) => {
+    store("p", { access_token: `sk-made${inside}up-key` });
+    const srv = asked(true);
+    const err = (await whoami("p", { fetch: srv.fetch }).catch((e: unknown) => e)) as LoomError;
+    expect(err).toBeInstanceOf(AuthError);
+    expect([err.category, err.retryable]).toEqual(["auth", false]);
+    expect(err.message).toBe(
+      "the token from login:p must be printable ASCII: " +
+        "it holds a line break or another character outside printable ASCII",
+    );
+    expect(err.cause).toBeUndefined();
+    expect(noPart(inspect(err, { depth: 5, showHidden: true }))).toBe(true);
+    expect(noPart(String(err))).toBe(true);
+    expect(srv.handed).toEqual([]);
+  });
+
+  it("whoami sends a profile's token with its ends trimmed", async () => {
+    store("p", { access_token: " \tsk-madeup-key\r\n" });
+    const srv = asked();
+    await whoami("p", { fetch: srv.fetch });
+    expect(srv.handed).toEqual(["Bearer sk-madeup-key"]);
+  });
+
+  it("whoami sends a stored token that is not a string as its text", async () => {
+    // The credentials file is read unvalidated.
+    store("p", { access_token: 12345 as unknown as string });
+    const srv = asked();
+    await whoami("p", { fetch: srv.fetch });
+    expect(srv.handed).toEqual(["Bearer 12345"]);
+  });
 });
 
 describe("StoredLogin through the transport", () => {
@@ -1081,6 +1164,36 @@ describe("the credential a client picks", () => {
     expect(await sentAuth({ baseUrl: "https://other.example" })).toBeNull();
   });
 
+  /** A key that is empty once trimmed. */
+  const BLANKS = ["", "   ", "\t\n"];
+
+  it.each(BLANKS)("goes on from a blank LOOM_API_KEY (%j) to a bot, the login, then ~/.loom/token", async (blank) => {
+    store("default");
+    writeToken("file-token");
+    vi.stubEnv("LOOM_API_KEY", blank);
+    vi.stubEnv("LOOM_CLIENT_ID", "bot-1");
+    vi.stubEnv("LOOM_WORKLOAD_TOKEN", "wl");
+    expect(readEnv({ baseUrl: SERVER }).tokenProvider).toBeInstanceOf(MachineLogin);
+    vi.stubEnv("LOOM_CLIENT_ID", "");
+    expect(await sentAuth({ baseUrl: SERVER })).toBe("Bearer a0");
+    expect(await sentAuth({ baseUrl: "https://other.example" })).toBe("Bearer file-token");
+    await rm(join(home, ".loom", "token"));
+    expect(await sentAuth({ baseUrl: "https://other.example" })).toBeNull();
+  });
+
+  it.each(BLANKS)("goes on from a blank apiKey (%j) to LOOM_API_KEY, then the stored login", async (blank) => {
+    store("default");
+    vi.stubEnv("LOOM_API_KEY", "env-key");
+    expect(await sentAuth({ baseUrl: SERVER, apiKey: blank })).toBe("Bearer env-key");
+    vi.stubEnv("LOOM_API_KEY", "");
+    expect(await sentAuth({ baseUrl: SERVER, apiKey: blank })).toBe("Bearer a0");
+  });
+
+  it.each(BLANKS)("takes a blank apiKey (%j) beside `profile` as no second credential", (blank) => {
+    store("staging", { server: "https://staging.example", access_token: "stage-token" });
+    expect(readEnv({ profile: "staging", apiKey: blank }).tokenProvider).toBeInstanceOf(StoredLogin);
+  });
+
   it("uses LOOM_PROFILE's stored login, matched to the server as a browser compares origins", async () => {
     store("work", { access_token: "work-token", server: "https://loom.example:443" });
     vi.stubEnv("LOOM_PROFILE", "work");
@@ -1126,6 +1239,23 @@ describe("the credential a client picks", () => {
     expect(() => readEnv({ profile: "default" })).toThrow(/needs Node/);
   });
 
+  it("reads no stored login and refuses to sign in where process.getBuiltinModule is missing", async () => {
+    store("default");
+    writeToken("file-token");
+    const original = Object.getOwnPropertyDescriptor(process, "getBuiltinModule");
+    Object.defineProperty(process, "getBuiltinModule", { value: undefined, configurable: true });
+    try {
+      const srv = fakeServer();
+      expect(() => readEnv({ profile: "default" })).toThrow(/needs Node/);
+      await expect(login(SERVER, { fetch: srv.fetch, openBrowser: false })).rejects.toThrow(/needs Node/);
+      const t = new Transport({ ...readEnv({ baseUrl: SERVER, fetch: srv.fetch }), fetch: srv.fetch });
+      await t.post("memory.get", {});
+      expect(srv.sent.map((c) => c.auth)).toEqual([null]);
+    } finally {
+      if (original) Object.defineProperty(process, "getBuiltinModule", original);
+    }
+  });
+
   it("with `profile`, uses that session on its own server and refuses a second credential", async () => {
     store("staging", { server: "https://staging.example", access_token: "stage-token" });
     const opts = readEnv({ profile: "staging" });
@@ -1137,5 +1267,480 @@ describe("the credential a client picks", () => {
     expect(() => readEnv({ profile: "staging", apiKey: "k" })).toThrow(/pass one or the other/);
     expect(() => readEnv({ profile: "staging", baseUrl: SERVER })).toThrow(/is a session for https:\/\/staging/);
     expect(() => readEnv({ profile: "nobody" })).toThrow(AuthError);
+  });
+});
+
+describe("a server address in the sign-in's texts", () => {
+  const A = "https://ci:made-up@loom.example/base?key=word#frag";
+  const S = "https://loom.example/base";
+  /** The address of a stored session that holds a user:password@. */
+  const HELD = "https://ci:made-up@loom.example/base";
+  /** The address of a stored session that `URL` does not read. */
+  const UNREAD = "https://ci:made/up@loom.example";
+  const REFUSAL = "sign in at the server's address alone, without user:password@, query or fragment";
+  const WRITTEN = "; an @ in its path is written %40";
+  const DISCOVERY = "/base/.well-known/oauth-authorization-server";
+
+  /** Whether `text` names the server as `S` and holds nothing else of `A`. */
+  function showsTheAddressAlone(text: string): boolean {
+    return text.includes(S) && !["ci:", "made-up", "@", "key=word", "frag"].some((mark) => text.includes(mark));
+  }
+
+  /** The refusal of a `login` that sent no request and printed nothing, classed as the caller's to fix. */
+  async function refusedLogin(srv: ReturnType<typeof fakeServer>, given?: string): Promise<LoomError> {
+    const lines: string[] = [];
+    const opts: LoginOptions = { fetch: srv.fetch, echo: (l) => lines.push(l), sleep: noSleep, openBrowser: false };
+    const err = (await login(given, opts).catch((e: unknown) => e)) as LoomError;
+    expect(err).toBeInstanceOf(LoomError);
+    expect([err.category, err.retryable]).toEqual(["input", false]);
+    expect(srv.sent).toEqual([]);
+    expect(lines).toEqual([]);
+    return err;
+  }
+
+  /** The message `accessToken` rejects with for profile `p`, whose stored entry must stay byte for byte. */
+  async function refreshRefusal(srv: ReturnType<typeof fakeServer>, fetch = srv.fetch): Promise<string> {
+    const before = readFileSync(credentialsPath(), "utf8");
+    const err = (await accessToken("p", { fetch }).catch((e: unknown) => e)) as Error;
+    expect(err).toBeInstanceOf(BackendUnavailable);
+    expect(readFileSync(credentialsPath(), "utf8")).toBe(before);
+    return err.message;
+  }
+
+  it.each([
+    [A, `: ${S}`],
+    ["https://ci:made-up@loom.example", ": https://loom.example"],
+    ["https://loom.example/?key=word", ": https://loom.example/"],
+    ["https://loom.example#frag", ": https://loom.example"],
+    // Its parts cannot be told apart: the refusal names no address and says how to write one.
+    ["https://loom.example/@team", WRITTEN],
+    ["https://ci:made-up@loom.example:port", WRITTEN],
+    ["ci:made-up@loom.example", WRITTEN],
+    ["https://ci:8443/made-up@loom.example", WRITTEN],
+    // `URL` ends the authority at a backslash, so the @ stands in the path.
+    ["https://one.example\\@two.example", WRITTEN],
+    // A value with no @ has none to write as %40.
+    ["localhost:7777?x=1", ""],
+  ])("login takes the server's address alone: %s sends no request and stores nothing", async (given, named) => {
+    const srv = fakeServer();
+    expect((await refusedLogin(srv, given)).message).toBe(`${REFUSAL}${named}`);
+    expect(existsSync(credentialsPath())).toBe(false);
+    // A session the profile already holds is left byte for byte.
+    store("default");
+    const before = readFileSync(credentialsPath(), "utf8");
+    expect((await refusedLogin(srv, given)).message).toBe(`${REFUSAL}${named}`);
+    expect(readFileSync(credentialsPath(), "utf8")).toBe(before);
+  });
+
+  it("login refuses such an address read from LOOM_BASE_URL", async () => {
+    vi.stubEnv("LOOM_BASE_URL", A);
+    expect((await refusedLogin(fakeServer())).message).toBe(`${REFUSAL}: ${S}`);
+    expect(existsSync(credentialsPath())).toBe(false);
+  });
+
+  it("login signs in at an address whose path writes an @ as %40, and stores, prints and answers it as given", async () => {
+    const given = "https://loom.example/%40team";
+    const srv = fakeServer();
+    srv.queue("/%40team/.well-known/oauth-authorization-server", { status: 200, body: META });
+    srv.queue("/%40team/v1/whoami", { status: 200, body: { subject: "al", org: "acme" } });
+    const lines: string[] = [];
+    const info = await login(given, { fetch: srv.fetch, echo: (l) => lines.push(l), sleep: noSleep });
+    expect(srv.sent[0].url).toBe(`${given}/.well-known/oauth-authorization-server`);
+    expect(srv.sent.at(-1)?.url).toBe(`${given}/v1/whoami`);
+    expect(info.server).toBe(given);
+    expect(lines.at(-1)).toBe(`Signed in to ${given} as al (acme).`);
+    expect(profiles().default.server).toBe(given);
+  });
+
+  it("whoami answers a stored session's server by the rule and asks the address as stored", async () => {
+    const srv = fakeServer();
+    store("p", { server: HELD });
+    const before = readFileSync(credentialsPath(), "utf8");
+    srv.queue("/base/v1/whoami", { status: 200, body: { subject: "ada", org: "acme" } });
+    expect(await whoami("p", { fetch: srv.fetch })).toEqual({ profile: "p", server: S, subject: "ada", org: "acme" });
+    expect(srv.sent.map((c) => c.url)).toEqual([`${HELD}/v1/whoami`]);
+    // An answer that is no JSON object names the request by the rule, its route kept.
+    srv.queue("/base/v1/whoami", { status: 200, body: [] });
+    const err = (await whoami("p", { fetch: srv.fetch }).catch((e: unknown) => e)) as Error;
+    expect(err.message).toBe(`${S}/v1/whoami answered something that is not a JSON object`);
+    // So does an answer that is not JSON.
+    const page = async () => new Response("<html>");
+    const unread = (await whoami("p", { fetch: page }).catch((e: unknown) => e)) as Error;
+    expect(unread).toBeInstanceOf(BackendUnavailable);
+    expect(unread.message).toBe(`${S}/v1/whoami answered something that is not JSON`);
+    expect(readFileSync(credentialsPath(), "utf8")).toBe(before);
+  });
+
+  it("a client on the server's address alone still uses the session stored with user:password@", async () => {
+    const srv = fakeServer();
+    store("p", { server: HELD });
+    vi.stubEnv("LOOM_PROFILE", "p");
+    srv.queue("/base/v1/memory.get", { status: 200, body: { found: true } });
+    const t = new Transport({ ...readEnv({ baseUrl: S, fetch: srv.fetch }), fetch: srv.fetch });
+    await t.post("memory.get", {});
+    expect(srv.sent).toMatchObject([{ url: `${S}/v1/memory.get`, auth: "Bearer a0" }]);
+  });
+
+  it("names both addresses by the rule when the profile holds another session than the one asked for", async () => {
+    store("p", { server: HELD });
+    const before = readFileSync(credentialsPath(), "utf8");
+    const elsewhere = (await accessToken("p", { server: "https://ci:made-up@other.example" }).catch(
+      (e: unknown) => e,
+    )) as Error;
+    expect(elsewhere).toBeInstanceOf(AuthError);
+    expect(elsewhere.message).toBe(`profile 'p' is now signed in to ${S}, not https://other.example`);
+    // The two differ only in what a text does not show.
+    const again = (await accessToken("p", { server: S }).catch((e: unknown) => e)) as Error;
+    expect(again).toBeInstanceOf(AuthError);
+    expect(again.message).toBe(`profile 'p' signed in again to ${S}; build a new client to use its session`);
+    expect(readFileSync(credentialsPath(), "utf8")).toBe(before);
+  });
+
+  it("names a stored session's server by the rule when its refresh runs past the deadline", async () => {
+    const srv = fakeServer();
+    store("p", { server: HELD, expires_at: now() - 1 });
+    srv.queue(DISCOVERY, { status: 200, body: META });
+    srv.queue("/oauth/token", Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } }));
+    let skew = 0;
+    const real = performance.now.bind(performance);
+    vi.spyOn(performance, "now").mockImplementation(() => real() + skew);
+    const fetch = async (url: string, init: RequestInit) => {
+      if (new URL(url).pathname === "/oauth/token") skew += 90_000;
+      return srv.fetch(url, init);
+    };
+    try {
+      expect(await refreshRefusal(srv, fetch)).toBe(`refreshing the session at ${S} took over 90 s; retry`);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it.each([
+    [
+      "a build without `loom login`",
+      { status: 200, body: {} },
+      undefined,
+      `${S} answered from a build without \`loom login\`; retry (if it no longer signs in, run \`loom logout --profile p\`)`,
+    ],
+    [
+      "a previous build",
+      { status: 200, body: META },
+      { status: 400, body: { error: "invalid_grant" }, previousBuild: true },
+      `${S} answered from a build that predates this session; retry, or run \`loom login --server ${S} --profile p\` if it persists`,
+    ],
+    [
+      "a refusal",
+      { status: 200, body: META },
+      { status: 503, body: { error: "temporarily_unavailable" } },
+      `refreshing the session at ${S}: temporarily_unavailable; retry`,
+    ],
+  ])(
+    "names a stored session's server by the rule when its refresh is answered by %s",
+    async (_, discovery, token, text) => {
+      const srv = fakeServer();
+      store("p", { server: HELD, expires_at: now() - 1 });
+      srv.queue(DISCOVERY, discovery);
+      if (token) srv.queue("/oauth/token", token);
+      const message = await refreshRefusal(srv);
+      expect(message).toBe(text);
+      expect(showsTheAddressAlone(message)).toBe(true);
+      expect(srv.sent[0].url).toBe(`${HELD}/.well-known/oauth-authorization-server`);
+    },
+  );
+
+  it("names a stored session's server by the rule when a client is given the profile and a key", () => {
+    store("p", { server: HELD });
+    expect(() => readEnv({ profile: "p", apiKey: "k" })).toThrow(
+      `profile 'p' is a session for ${S}; pass one or the other`,
+    );
+  });
+
+  it("shows a StoredLogin's server by the rule in JSON, leaves it out of inspect and keeps it as stored", () => {
+    const held = new StoredLogin("p", HELD);
+    expect(JSON.stringify(held)).toBe(JSON.stringify({ profile: "p", server: S }));
+    const printed = inspect(held, { depth: 5 });
+    expect(printed).toContain("profile: 'p'");
+    expect(printed).toContain("label: 'login:p'");
+    expect(printed).toContain("origin: 'https://loom.example'");
+    for (const part of ["server", "ci:", "made-up", "@"]) expect(printed).not.toContain(part);
+    expect(held.server).toBe(HELD);
+  });
+
+  it("names a stored address the runtime cannot read by the placeholder when its server is not reached", async () => {
+    const srv = fakeServer();
+    store("p", { server: UNREAD });
+    const err = (await whoami("p", { fetch: srv.fetch }).catch((e: unknown) => e)) as Error;
+    expect(err).toBeInstanceOf(BackendUnavailable);
+    expect(err.message).toBe("cannot reach <server-url>: TypeError");
+    // The cause is the name and the code of the runtime's error, on an error of its own.
+    const cause = err.cause as Error & { code?: string };
+    expect(Object.getPrototypeOf(cause)).toBe(Error.prototype);
+    expect([cause.name, cause.message, cause.code, cause.cause]).toEqual([
+      "TypeError",
+      "",
+      "ERR_INVALID_URL",
+      undefined,
+    ]);
+    expect(Object.getOwnPropertyNames(cause).sort()).toEqual(["code", "name", "stack"]);
+  });
+
+  /** The runtime's own refusal to build the request; no connection is opened. */
+  const unbuilt = async (url: string, init: RequestInit): Promise<Response> => {
+    new Request(url, init);
+    throw new Error("the runtime built the request");
+  };
+
+  it.each([
+    [HELD, "cannot reach https://loom.example: TypeError"],
+    [UNREAD, "cannot reach <server-url>: ERR_INVALID_URL"],
+  ])(
+    "an error for a session stored at %s holds no part of its user:password@, its cause included",
+    async (server, text) => {
+      store("p", { server });
+      const err = (await whoami("p", { fetch: unbuilt }).catch((e: unknown) => e)) as Error;
+      expect(err).toBeInstanceOf(BackendUnavailable);
+      expect(err.message).toBe(text);
+      // A stack frame names a file of the checkout, never the address.
+      const printed = inspect(err, { depth: 5, showHidden: true }).replace(/^\s+at .*$/gm, "");
+      for (const part of ["ci:", "made", "@"]) expect(printed).not.toContain(part);
+    },
+  );
+
+  it("still tells a refused connection for an address with user:password@, and resends that refresh once", async () => {
+    const refused = () => Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } });
+    store("p", { server: HELD });
+    const down = async () => {
+      throw refused();
+    };
+    const err = (await whoami("p", { fetch: down }).catch((e: unknown) => e)) as Error;
+    expect(err.message).toBe("cannot reach https://loom.example: ECONNREFUSED");
+    expect(connectFailed(err)).toBe(true);
+    expect(err.cause).toMatchObject({ name: "TypeError", message: "", code: "ECONNREFUSED" });
+    // A token endpoint the server names with a user:password@: its refresh is sent once more.
+    const srv = fakeServer();
+    store("p", { server: HELD, expires_at: now() - 1 });
+    srv.queue(DISCOVERY, {
+      status: 200,
+      body: { ...META, token_endpoint: "https://ci:made-up@loom.example/oauth/token" },
+    });
+    srv.queue("/oauth/token", refused());
+    expect(await accessToken("p", { fetch: srv.fetch })).toBe("a1");
+    expect(srv.sent.filter((c) => c.path === "/oauth/token")).toHaveLength(2);
+  });
+
+  /** An error of a caller's `fetch` for `url`, with `fields` where a runtime puts them. */
+  const failure = (url: string, fields: object): Error => Object.assign(new Error(`request to ${url} failed`), fields);
+  const coded = (code: string, fields: object = {}): Error => Object.assign(new Error("failed"), { code, ...fields });
+  /** `leaf` under `depth` errors, each the cause of the one above. */
+  const under = (depth: number, leaf: unknown): unknown =>
+    depth === 0 ? leaf : Object.assign(new Error("failed"), { cause: under(depth - 1, leaf) });
+
+  it.each([
+    ["a connect timeout", { code: "ETIMEDOUT", syscall: "connect" }, true],
+    ["a read timeout", { code: "ETIMEDOUT", syscall: "read" }, false],
+    ["a refusal on each address of the host", { cause: new AggregateError([coded("ECONNREFUSED")]) }, true],
+    ["a refusal below a cause that has another code", { code: "ERR_FAILED", cause: coded("ECONNREFUSED") }, true],
+    ["a lost answer", { cause: coded("ECONNRESET") }, false],
+    ["a refusal on the deepest error read", { cause: under(2, coded("ECONNREFUSED")) }, true],
+    ["a refusal one error deeper", { cause: under(3, coded("ECONNREFUSED")) }, false],
+  ])(
+    "tells %s for an address with user:password@ as for one without, in an error that holds no part of it",
+    async (_, fields, unsent) => {
+      const told: boolean[] = [];
+      for (const server of [S, HELD]) {
+        store("p", { server });
+        const down = async (url: string) => {
+          throw failure(url, fields);
+        };
+        const err = (await whoami("p", { fetch: down }).catch((e: unknown) => e)) as Error;
+        expect(err).toBeInstanceOf(BackendUnavailable);
+        told.push(connectFailed(err));
+        if (server !== HELD) continue;
+        const printed = inspect(err, { depth: 5, showHidden: true }).replace(/^\s+at .*$/gm, "");
+        for (const part of ["ci:", "made", "@"]) expect(printed).not.toContain(part);
+      }
+      expect(told).toEqual([unsent, unsent]);
+    },
+  );
+
+  it("keeps the runtime's error as the cause for an address without user:password@", async () => {
+    const refused = Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } });
+    store("p", { server: S });
+    const down = async () => {
+      throw refused;
+    };
+    const err = (await whoami("p", { fetch: down }).catch((e: unknown) => e)) as Error;
+    expect(err.message).toBe("cannot reach https://loom.example: ECONNREFUSED");
+    expect(err.cause).toBe(refused);
+  });
+
+  it("builds no StoredLogin on a server address the runtime cannot read, in an error that holds no part of it", () => {
+    let err: unknown;
+    try {
+      new StoredLogin("p", "https://ci:made/up@loom.example");
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(AuthError);
+    // No address of the stored one can be named: the line holds the placeholder for it.
+    expect((err as Error).message).toBe(
+      "profile 'p' holds no server address a client can use; run `loom login --server '<server-url>' --profile p`",
+    );
+    const shown = inspect(err, { depth: 5, showHidden: true });
+    for (const part of ["ci:made", "made/up", "up@loom", "loom.example"]) expect(shown).not.toContain(part);
+  });
+
+  it("shows the address a server names for its sign-in by the rule", async () => {
+    const srv = fakeServer();
+    const opts: LoginOptions = { fetch: srv.fetch, echo: () => undefined };
+    const handed = { error: "sign_in_elsewhere", authorization_server: "https://ci:made-up@own.example" };
+    srv.queue("/.well-known/oauth-authorization-server", { status: 404, body: handed });
+    const own = (await login(SERVER, opts).catch((e: unknown) => e)) as Error;
+    expect(own.message).toBe(`sign in at https://own.example: ${SERVER} hands sign-in to it`);
+    srv.meta = { ...META, token_endpoint: "https://other.example/oauth/token?key=word" };
+    const other = (await login(SERVER, opts).catch((e: unknown) => e)) as Error;
+    expect(other.message).toBe(`${SERVER} signs in at https://other.example/oauth/token; use that as the server`);
+  });
+});
+
+describe("a message that tells you to sign in names the whole command", () => {
+  const WORK = "https://loom.work.example";
+  const AGAIN = `loom login --server ${WORK} --profile work`;
+  const WORK_META = Object.fromEntries(Object.entries(META).map(([name, url]) => [name, url.replace(SERVER, WORK)]));
+
+  interface Row {
+    name: string;
+    profile: string;
+    server: string | null;
+    login: string;
+  }
+  // A missing file fails the suite: the Python `login_command` is held to the same rows.
+  const ROWS: Row[] = JSON.parse(
+    readFileSync(new URL("../../testdata/sign_in_commands.json", import.meta.url), "utf8"),
+  ).rows;
+
+  /** A fake Loom at `WORK`. */
+  function workServer() {
+    const srv = fakeServer();
+    srv.meta = WORK_META;
+    return srv;
+  }
+
+  /** The message `done` rejects with, which must be an AuthError. */
+  async function refusal(done: Promise<unknown>): Promise<string> {
+    const err = (await done.catch((e: unknown) => e)) as Error;
+    expect(err).toBeInstanceOf(AuthError);
+    return err.message;
+  }
+
+  it.each(ROWS.map((row) => [row.name, row] as const))("loginCommand writes the shared row: %s", (_, row) => {
+    expect(loginCommand(row.profile, row.server ?? undefined)).toBe(row.login);
+  });
+
+  it("an ended session names its server though its entry is gone", async () => {
+    const srv = workServer();
+    store("work", { server: WORK, expires_at: now() - 1 });
+    srv.queue("/oauth/token", { status: 400, body: { error: "invalid_grant" } });
+    expect(await refusal(accessToken("work", { fetch: srv.fetch }))).toBe(
+      `the session for profile 'work' ended (expired); run \`${AGAIN}\``,
+    );
+    expect(profiles()).toEqual({});
+  });
+
+  it("a session with no refresh token names its server without a credential", async () => {
+    const srv = fakeServer();
+    store("work", { server: "https://ci:made-up@loom.example/base?key=word#frag", refresh_token: "", expires_at: 0 });
+    const message = await refusal(accessToken("work", { fetch: srv.fetch }));
+    expect(message).toBe(
+      "the session for profile 'work' ended; run `loom login --server https://loom.example/base --profile work`",
+    );
+    expect(srv.sent).toEqual([]);
+  });
+
+  it("a replayed refresh names the check and the sign-in of its profile", async () => {
+    const srv = workServer();
+    store("work", { server: WORK, expires_at: now() - 1 });
+    const replayed = "a spent refresh token was presented again";
+    srv.queue("/oauth/token", { status: 400, body: { error: "invalid_grant", error_description: replayed } });
+    expect(await refusal(accessToken("work", { fetch: srv.fetch }))).toBe(
+      `the session for profile 'work' ended (${replayed}; if you did not just lose a refresh, ` +
+        `check \`loom call /v1/me/service_accounts --profile work\`); run \`${AGAIN}\``,
+    );
+  });
+
+  it.each([
+    ["a profile alone", undefined, "loom login --profile staging"],
+    ["a server", "https://loom.staging.example", "loom login --server https://loom.staging.example --profile staging"],
+    [
+      "a server with a credential",
+      "https://ci:made-up@loom.staging.example?key=word",
+      "loom login --server https://loom.staging.example --profile staging",
+    ],
+    ["no address", "ci:made-up@loom.staging.example", "loom login --server '<server-url>' --profile staging"],
+  ])("a client given a profile that holds no session, and %s, names the sign-in whole", (_, baseUrl, named) => {
+    let err: unknown;
+    try {
+      readEnv({ profile: "staging", baseUrl });
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(AuthError);
+    expect((err as Error).message).toBe(`not signed in (profile 'staging'); run \`${named}\``);
+  });
+
+  it("a session that is gone names the server its client was built for", async () => {
+    store("work");
+    const held = new StoredLogin("work", SERVER);
+    rmSync(credentialsPath());
+    expect(await refusal(held.token())).toBe(
+      `not signed in (profile 'work'); run \`loom login --server ${SERVER} --profile work\``,
+    );
+    expect(await refusal(whoami("nobody"))).toBe("not signed in (profile 'nobody'); run `loom login --profile nobody`");
+  });
+
+  it.each([
+    ["/oauth/token", { status: 400, body: { error: "expired_token" } }, "the sign-in code expired"],
+    ["/oauth/token", { status: 400, body: { error: "invalid_grant" } }, "sign-in failed: invalid_grant"],
+    ["/oauth/device_authorization", { status: 401 }, "starting the sign-in: HTTP 401"],
+    ["/.well-known/oauth-authorization-server", { status: 403 }, "reading the server's sign-in endpoints: HTTP 403"],
+    ["/v1/whoami", { status: 401 }, "asking the server who you are: HTTP 401"],
+  ])("a login refused at %s names the server and profile of that sign-in", async (path, answer, said) => {
+    const srv = workServer();
+    srv.pending = 0;
+    srv.queue(path, answer);
+    const done = login(WORK, { profile: "work", fetch: srv.fetch, echo: () => undefined, sleep: noSleep });
+    expect(await refusal(done)).toBe(`${said}; run \`${AGAIN}\` again`);
+  });
+
+  it("whoami refused names the session's server and profile", async () => {
+    const srv = workServer();
+    store("work", { server: WORK });
+    srv.queue("/v1/whoami", { status: 401 });
+    expect(await refusal(whoami("work", { fetch: srv.fetch }))).toBe(
+      `asking the server who you are: HTTP 401; run \`${AGAIN}\` again`,
+    );
+  });
+
+  it("a previous build's answer names the sign-out of its profile", async () => {
+    const srv = workServer();
+    store("work", { server: WORK, expires_at: now() - 1 });
+    srv.queue("/.well-known/oauth-authorization-server", { status: 200, body: {} });
+    const err = (await accessToken("work", { fetch: srv.fetch }).catch((e: unknown) => e)) as Error;
+    expect(err).toBeInstanceOf(BackendUnavailable);
+    expect(err.message).toBe(
+      `${WORK} answered from a build without \`loom login\`; retry (if it no longer signs in, run \`loom logout --profile work\`)`,
+    );
+    expect(Object.keys(profiles())).toEqual(["work"]);
+  });
+
+  it("no text of the library names a sign-in command without its options", () => {
+    // In a template a backtick is written with a backslash before it.
+    const bare = /run \\?`loom (?:login|logout)\\?`|`loom call \/v1\/me\/service_accounts\\?`/;
+    const found = ["credentials.ts", "client.ts"].flatMap((name) =>
+      readFileSync(new URL(name, import.meta.url), "utf8")
+        .split("\n")
+        .flatMap((line, at) => (bare.test(line) ? [`${name}:${at + 1}`] : [])),
+    );
+    expect(found).toEqual([]);
   });
 });

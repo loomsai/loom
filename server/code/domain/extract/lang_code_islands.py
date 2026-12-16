@@ -2,8 +2,8 @@
 
 `lang_py_islands` lifts the SQL a Python file runs; this module is the same contract
 with the grammar as data, so Go (`db.QueryContext(ctx, "SELECT …")`, `sqlx.Get`, gorm
-`Raw`) and Java (`prepareStatement("…")`, `jdbcTemplate.query("…")`, `@Query("…")`) read
-through one walker:
+`Raw`), Java (`prepareStatement("…")`, `jdbcTemplate.query("…")`, `@Query("…")`) and Ruby
+(`connection.execute("…")`, `find_by_sql`) read through one walker:
 
   * an `IslandGrammar` names the call node, the string node types, the
     client method table (method → dialect), the object hints (`spark` →
@@ -75,10 +75,16 @@ class IslandGrammar:
     # argument starts the chain
     chain_methods: frozenset[str] = frozenset()
     chain_seed_node: str = ""
+    # the scope a file's statements are qualified by: the language's, so they class as its
+    # definitions do
+    scope: Callable[[str], str] = module_scope
+    # the line a string node's text runs from; a Ruby heredoc's body follows another line
+    string_line: Callable[[Any], int] = lambda n: n.start_point[0] + 1
 
 
 @dataclass
 class CodeSqlUnits:
+    scope: str = ""  # the statements' and objects' scope, which the edge stage names them by
     islands: list[Island] = field(default_factory=list)
     statements: list[Statement] = field(default_factory=list)
     symbols: list[Symbol] = field(default_factory=list)
@@ -188,7 +194,7 @@ def _island(
         return None
     return Island(
         text,
-        real[0].start_point[0] + 1,
+        g.string_line(real[0]),
         via,
         interpolated or holed or formatted or bool(n_named),
         (),
@@ -482,12 +488,12 @@ def code_sql_units(pf: ParsedFile, g: IslandGrammar, file_default: str = "") -> 
     """Statements, symbols (statement records, created objects, columns when column
     lineage is on) and facets for the SQL a file runs."""
     islands = settle_dialects(find_code_islands(pf, g), file_default)
-    units = CodeSqlUnits(islands=islands)
+    mod = g.scope(pf.path)
+    units = CodeSqlUnits(scope=mod, islands=islands)
     if not islands:
         return units
     pairs = island_statements(islands)
     statements = [st for st, _ in pairs]
-    mod = module_scope(pf.path)
     units.statements = statements
     symbols = [statement_symbol(pf.path, mod, st) for st in statements]
     symbols.extend(object_symbols(pf.path, mod, statements))

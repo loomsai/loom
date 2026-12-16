@@ -89,12 +89,23 @@ type SearchHit struct {
 	ContentExcerpt string  `json:"content_excerpt"`
 	Similarity     float64 `json:"similarity"`
 	Version        int64   `json:"version"`
+	// Origin says where a decision came from: meeting, chat, document or recorded; empty
+	// on any other row.
+	Origin string `json:"origin,omitempty"`
+	// Confirmation says whether a person stands behind a decision at its current content;
+	// a meeting or chat decision whose State is unconfirmed is a lead to check. Nil on any
+	// other row.
+	Confirmation *Confirmation `json:"confirmation,omitempty"`
+	// CheckFlags are a meeting decision's words to check against the recording.
+	CheckFlags []CheckFlagOut `json:"check_flags,omitempty"`
 }
 
 // SearchResult is what memory.search answers.
 type SearchResult struct {
 	// Results are the ranked hits, best first; empty when nothing passed the noise floor.
 	Results []SearchHit `json:"results"`
+	// Degraded names each fallback the answer was served from, as "provider: effect (kind)"; nil when there was none.
+	Degraded []string `json:"degraded"`
 }
 
 // Search ranks the memories that answer query. With no agent bound, it reads every

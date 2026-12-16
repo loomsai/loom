@@ -11,9 +11,7 @@ from server.transport import _common
 
 
 def _reset() -> None:
-    _common._BUDGET_LAST_EMIT.clear()
-    _common._BUDGET_WINDOW_ROWS.clear()
-    _common._BUDGET_SUPPRESSED.clear()
+    _common._BUDGET_WINDOWS.clear()
 
 
 def test_gate_writes_a_burst_then_counts_then_carries_the_count(
@@ -72,11 +70,12 @@ async def test_emit_budget_violation_writes_one_row_with_the_suppressed_count(
             namespace="n",
             agent="a",
             elapsed_ms=900,
+            loom_ms=900,
             budget_ms=600,
         )
     assert len(rows) == 1 and rows[0]["event_type"] == "budget.violated"
     assert rows[0]["kind"] == "budget_violation" and "suppressed_since_last" not in rows[0]
-    _common._BUDGET_LAST_EMIT["memory.set\x1fo\x1fn"] -= 61  # the window has passed
+    _common._BUDGET_WINDOWS.get("memory.set\x1fo\x1fn").start -= 61  # the window has passed
     await _common.emit_budget_violation(
         op_name="memory.set",
         request_id="r",
@@ -84,6 +83,7 @@ async def test_emit_budget_violation_writes_one_row_with_the_suppressed_count(
         namespace="n",
         agent="a",
         elapsed_ms=900,
+        loom_ms=900,
         budget_ms=600,
     )
     assert len(rows) == 2 and rows[1]["suppressed_since_last"] == 4
@@ -94,4 +94,21 @@ async def test_emit_budget_violation_writes_one_row_with_the_suppressed_count(
 def test_memory_set_budget_names_its_real_shape() -> None:
     from server.memory.api.ops_crud import memory_set
 
-    assert memory_set.budget_p99_ms == 200
+    assert memory_set.budget_p99_ms == 250
+
+
+def test_past_its_cap_only_the_least_recent_keys_count_is_lost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "budget_violation_audit_interval_s", 60.0)
+    monkeypatch.setattr(settings, "budget_violation_audit_burst", 1)
+    monkeypatch.setattr(_common._BUDGET_WINDOWS, "_maxsize", 2)
+    _reset()
+    g = _common._budget_violation_gate
+    for ns in ("a", "b"):
+        assert g("memory.set", "o", ns, now=1000.0) == 0
+        assert g("memory.set", "o", ns, now=1001.0) is None  # counted
+    assert g("memory.set", "o", "b", now=1002.0) is None  # b is now the most recent
+    assert g("memory.set", "o", "c", now=1003.0) == 0  # the cap drops a
+    assert g("memory.set", "o", "b", now=1061.0) == 2  # b's count still rides on its row
+    assert g("memory.set", "o", "a", now=1061.0) == 0  # a's was lost with it

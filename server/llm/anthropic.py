@@ -1,21 +1,28 @@
 """Anthropic (Claude) chat completion client for `llm_provider == "anthropic"`.
 
-JSON mode: the Messages API has no `response_format` parameter, so the
+JSON mode: the Messages API has no `response_format` parameter. A
 `{"type": "json_object"}` hint is honoured with a system-prompt directive
 plus code-fence stripping on the way out (assistant-prefill 400s on current
-models). Weaker than a hard constraint, but the extraction caller tolerates
-loose output and silently dropping the hint reintroduces parse-failure 500s.
+models). A `json_schema` format is sent as the Messages API's structured
+output (`output_config.format`), which constrains the reply to the schema;
+the schema is also written into the directive, so a model or gateway that
+refuses `output_config` still answers in the caller's shape.
 """
 
 from __future__ import annotations
 
+import json
 import logging
-from typing import Any
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any, ClassVar, Final, Literal
 
 import httpx
 
 from server.clients._http import get_model_client as _http_client
 from server.clients._http_errors import raise_for_status_with_detail as _raise_for_status
+from server.clients._retry import unavailable_after_retries
 from server.core.provider_keys import provider_key
 from server.llm import customer, gateway, traits
 from server.llm._retry import retrying
@@ -29,7 +36,21 @@ _ANTHROPIC_ROOT = "https://api.anthropic.com"
 
 # Fields a model may refuse; server/llm/traits.py learns which, per model, from
 # the 400 that names them (e.g. "`temperature` is deprecated for this model").
+# A 400 naming one key of output_config refuses that key alone
+# ("output_config.effort", "output_config.format"), so the other is still sent.
 _OPTIONAL = ("temperature", "output_config")
+# A 400 pointing inside the sent schema rejects that schema alone: the call is
+# re-sent without the format, and later requests still send theirs.
+_SCHEMA_REJECTED = "schema"
+_LEARNED = "learned"
+CacheTtl = Literal["5m", "1h"]
+# The provider's default lifetime of a cached prefix, asked for by sending no `ttl`.
+# A 400 naming a `ttl` that was sent refuses it for the model, like a field above:
+# the call is re-sent on the default.
+_DEFAULT_TTL: Final = "5m"
+_TTL = "cache_control.ttl"
+_SPLIT_KEYS = frozenset({"ephemeral_1h_input_tokens", "ephemeral_5m_input_tokens"})
+_cache_ttl: ContextVar[CacheTtl] = ContextVar("loom_anthropic_cache_ttl", default=_DEFAULT_TTL)
 
 _JSON_DIRECTIVE = (
     "Respond with exactly one valid JSON object and nothing else — "
@@ -37,13 +58,58 @@ _JSON_DIRECTIVE = (
 )
 
 
-def _split_cache_writes(usage: dict[str, Any], total_write: int) -> tuple[int, int]:
+def _json_schema(response_format: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The JSON Schema a chat-completions `json_schema` response format carries."""
+    if (response_format or {}).get("type") != "json_schema":
+        return None
+    spec = (response_format or {}).get("json_schema")
+    schema = spec.get("schema") if isinstance(spec, dict) else None
+    return schema if isinstance(schema, dict) else None
+
+
+def _json_request(
+    system: str, response_format: dict[str, Any] | None
+) -> tuple[str, dict[str, Any] | None, bool]:
+    """(system prompt, schema, JSON mode) for a chat-completions response format:
+    a JSON format appends the directive, naming the schema when there is one."""
+    kind = (response_format or {}).get("type")
+    if kind not in ("json_object", "json_schema"):
+        if response_format:
+            log.debug("anthropic client ignoring response_format=%s", response_format)
+        return system, None, False
+    schema = _json_schema(response_format)
+    directive = _JSON_DIRECTIVE
+    if schema is not None:
+        directive = f"{directive} The object matches this JSON Schema: {json.dumps(schema)}"
+    return (f"{system}\n\n{directive}" if system else directive), schema, True
+
+
+@contextmanager
+def cache_ttl(ttl: CacheTtl) -> Iterator[None]:
+    """Calls made inside ask the provider to keep their cached system prompt for
+    `ttl` (`1h`, or `5m`, the default). For a job whose calls send the same system
+    prompt and start more than five minutes apart: a 1-hour write costs 2x the
+    input rate against 1.25x, and each call that then reads it pays 0.1x or less."""
+    token = _cache_ttl.set(ttl)
+    try:
+        yield
+    finally:
+        _cache_ttl.reset(token)
+
+
+def _asked_one_hour(payload: dict[str, Any]) -> bool:
+    return any("ttl" in block["cache_control"] for block in payload.get("system", ()))
+
+
+def _split_cache_writes(
+    usage: dict[str, Any], total_write: int, asked_one_hour: bool
+) -> tuple[int, int]:
     """(1-hour, 5-minute) cache-write token counts. The API reports the TTL
     split under `usage.cache_creation.{ephemeral_1h,ephemeral_5m}_input_tokens`;
-    without it every write is a 5-minute write (the breakpoint loom sends)."""
+    without either count every write has the lifetime the request asked for."""
     detail = usage.get("cache_creation")
-    one_hour = 0
-    if isinstance(detail, dict):
+    one_hour = total_write if asked_one_hour else 0
+    if isinstance(detail, dict) and detail.keys() & _SPLIT_KEYS:
         raw = detail.get("ephemeral_1h_input_tokens", 0)
         if isinstance(raw, (int, float)) and not isinstance(raw, bool):
             one_hour = max(0, min(int(raw), total_write))
@@ -61,7 +127,12 @@ def _thinking_starved(data: dict[str, Any]) -> bool:
 
 
 def _payload(
-    model: str, system: str, user: str, max_tokens: int, temperature: float | None
+    model: str,
+    system: str,
+    user: str,
+    max_tokens: int,
+    temperature: float | None,
+    schema: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The request this call would like to send, minus what the model refused."""
     from server.settings import settings
@@ -74,39 +145,66 @@ def _payload(
         "max_tokens": traits.output_cap(model, max_tokens),
         "messages": [{"role": "user", "content": user}],
     }
-    if settings.llm_anthropic_effort and "output_config" not in t.refused:
-        payload["output_config"] = {"effort": settings.llm_anthropic_effort}
+    output_config: dict[str, Any] = {}
+    if settings.llm_anthropic_effort and "output_config.effort" not in t.refused:
+        output_config["effort"] = settings.llm_anthropic_effort
+    if schema is not None and "output_config.format" not in t.refused:
+        output_config["format"] = {"type": "json_schema", "schema": schema}
+    if output_config and "output_config" not in t.refused:
+        payload["output_config"] = output_config
     if system:
         # Prompt caching: the system prompt is the static prefix of every
         # loom call (extraction instructions, synthesis rules), the user
         # turn is the variable part. Marking the system block ephemeral
         # lets Anthropic serve it from cache on the next call with the
-        # same prefix; below the model's minimum cacheable length (1,024
-        # tokens on Sonnet/Opus, 2,048 on Haiku) the marker is a no-op,
-        # so it is always safe to send.
-        payload["system"] = [
-            {"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}
-        ]
+        # same prefix; below the model's minimum cacheable length the
+        # marker is a no-op, so it is always safe to send. The entry lives
+        # five minutes from its last use unless the caller's scope asks
+        # for longer (`cache_ttl`).
+        cache_control = {"type": "ephemeral"}
+        if _cache_ttl.get() != _DEFAULT_TTL and _TTL not in t.refused:
+            cache_control["ttl"] = _cache_ttl.get()
+        payload["system"] = [{"type": "text", "text": system, "cache_control": cache_control}]
     if temperature is not None and "temperature" not in t.refused:
         payload["temperature"] = temperature
     return payload
 
 
-def _learn_from_refusal(model: str, r: httpx.Response, payload: dict[str, Any]) -> bool:
-    """Whether a 400 named a field the model does not take (then re-sent without it)."""
+def _schema_rejected(body: Any, payload: dict[str, Any]) -> bool:
+    """Whether a 400 points inside the schema this request sent (a keyword the
+    API does not take). That rejects this schema, not the model's structured
+    output, so it is never learned for the model."""
+    sent = payload.get("output_config")
+    return (
+        isinstance(sent, dict)
+        and "format" in sent
+        and traits.names_inside(body, "output_config.format")
+    )
+
+
+def _refusal(model: str, r: httpx.Response, payload: dict[str, Any]) -> str | None:
+    """What a 400 refused, for a re-send without it: `_SCHEMA_REJECTED` for this
+    request's schema (dropped for this call alone), `_LEARNED` for a limit or a
+    field the model does not take (remembered for the model), None for no refusal."""
     if r.status_code != 400:
-        return False
+        return None
     try:
         body = r.json()
     except Exception:  # noqa: BLE001 — an undecodable body is not a refusal
-        return False
+        return None
+    if _schema_rejected(body, payload):
+        return _SCHEMA_REJECTED
     if traits.learn_output_limit(model, body):
-        return True
-    name = traits.refused_field(body, payload, _OPTIONAL)
+        return _LEARNED
+    name = traits.refused_key(body, payload, "output_config") or traits.refused_field(
+        body, payload, _OPTIONAL
+    )
+    if name is None and _asked_one_hour(payload) and traits.names(body, "ttl"):
+        name = _TTL
     if name is None:
-        return False
+        return None
     traits.traits(model).refused.add(name)
-    return True
+    return _LEARNED
 
 
 def _thinking_tokens(data: dict[str, Any]) -> int:
@@ -139,6 +237,8 @@ async def _post(
 
 
 class AnthropicLLMClient:
+    # The module that reports this client's usage (usage meter).
+    usage_reporter: ClassVar[str] = "server.llm.anthropic"
     provider = "anthropic"
 
     def __init__(self, model: str, *, api_key: str | None = None) -> None:
@@ -155,7 +255,7 @@ class AnthropicLLMClient:
         system: str,
         user: str,
         max_tokens: int = 1024,
-        response_format: dict[str, str] | None = None,
+        response_format: dict[str, Any] | None = None,
         temperature: float | None = 0.0,
     ) -> LLMResult:
         # Before the gateway token and outside `recording`: a call naming no
@@ -163,13 +263,8 @@ class AnthropicLLMClient:
         who = await customer.require()
         client = _http_client()
         data: dict[str, Any] = {}
-        json_mode = (response_format or {}).get("type") == "json_object"
-        if response_format and not json_mode:
-            # No Messages API equivalent for non-json_object formats; ignore loudly.
-            log.debug("anthropic client ignoring response_format=%s", response_format)
-        if json_mode:
-            system = f"{system}\n\n{_JSON_DIRECTIVE}" if system else _JSON_DIRECTIVE
-        payload = _payload(self.model, system, user, max_tokens, temperature)
+        system, schema, json_mode = _json_request(system, response_format)
+        payload = _payload(self.model, system, user, max_tokens, temperature, schema)
         from server.observability.genai import generation_span
         from server.observability.provider_health import recording
         from server.settings import settings
@@ -181,7 +276,10 @@ class AnthropicLLMClient:
         with generation_span(provider=self.provider, model=self.model) as _gen:
             # Retries exhausted or non-retryable: health reports a
             # configured-but-failing provider. Cancellation is not recorded.
-            with recording("anthropic:messages"):
+            with (
+                unavailable_after_retries(self.provider, self.model),
+                recording("anthropic:messages"),
+            ):
                 root = settings.anthropic_base_url.rstrip("/")
                 key = await gateway.bearer(self._api_key, root)  # an outage is the provider's
                 async for attempt in retrying():
@@ -190,9 +288,14 @@ class AnthropicLLMClient:
                         r = await _post(client, self.model, key, payload, who)
                         for _ in range(traits.MAX_NEGOTIATION):
                             # A refused field: re-send without it.
-                            if not _learn_from_refusal(self.model, r, payload):
+                            refused = _refusal(self.model, r, payload)
+                            if refused is None:
                                 break
-                            payload = _payload(self.model, system, user, max_tokens, temperature)
+                            if refused == _SCHEMA_REJECTED:
+                                schema = None  # the directive still names it
+                            payload = _payload(
+                                self.model, system, user, max_tokens, temperature, schema
+                            )
                             r = await _post(client, self.model, key, payload, who)
                         _raise_for_status(r, "anthropic:messages")
                         data = r.json()
@@ -223,21 +326,25 @@ class AnthropicLLMClient:
             # The token total folds all of them so `LLMResult.tokens_in`, the
             # ledger's input_tokens and the prompt_cache_hit_ratio gauge see
             # the same shape the OpenAI client reports (total prompt, cached
-            # subset); the DOLLARS are computed from the split
-            # (reads 0.1x, 5-minute writes 1.25x, 1-hour writes 2x).
+            # subset); the DOLLARS are computed from the split, at the cache
+            # rates of `cost_accumulator.turn_cost_usd`.
             cache_read = max(0, int(usage.get("cache_read_input_tokens", 0) or 0))
             cache_write = max(0, int(usage.get("cache_creation_input_tokens", 0) or 0))
-            cache_write_1h, cache_write_5m = _split_cache_writes(usage, cache_write)
+            cache_write_1h, cache_write_5m = _split_cache_writes(
+                usage, cache_write, _asked_one_hour(payload)
+            )
             tokens_in = uncached_in + cache_read + cache_write
             # Attribute cost to the active op; fail-quiet so it never breaks completion.
             try:
                 from server.observability.cost_accumulator import (
                     is_priced,
+                    named_price,
                     report_llm,
                 )
 
+                price = named_price(self.provider, self.model)
                 report_llm(
-                    self.model,
+                    price,
                     uncached_in,
                     tokens_out,
                     cache_read=cache_read,
@@ -247,7 +354,7 @@ class AnthropicLLMClient:
                 _gen.record_usage(
                     tokens_in,
                     tokens_out,
-                    priced=is_priced(self.model),
+                    priced=is_priced(price),
                     cached_input_tokens=min(cache_read, tokens_in),
                     cache_write_5m_tokens=cache_write_5m,
                     cache_write_1h_tokens=cache_write_1h,

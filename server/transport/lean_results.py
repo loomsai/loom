@@ -10,15 +10,23 @@ model too.
 
 `lean(payload)` strips the diagnostic keys at every depth and drops empty
 values (None, "", [], {}), leaving hits, their content, counts, paging,
-abstain flags and confidence. `explain=true` on the call keeps everything.
+abstain flags and confidence; a memory's `said_by` and `stage` stay only on an
+undecided one. `explain=true` on the call keeps everything.
 """
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable
-from typing import Any
+from datetime import datetime
+from functools import lru_cache
+from typing import Any, get_args
 
+from server.core.naming import SENTINEL
+from server.core.past_time import Coverage
+from server.knowledge.domain import mark_notes
+from server.observability.degradations import on_response
 from server.transport.assistant_call import assistant_call
 
 # Ranking and accounting detail the model never acts on. `explanation` is
@@ -56,13 +64,11 @@ DIAGNOSTIC_KEYS: frozenset[str] = frozenset(
         "triples_matched",
         "set_expansion_phrases",
         "top_k_ceiling",
-        "degraded",
         "pending_extraction",
         "derived_aggregate",
         # Per-hit bookkeeping the reader never acts on (otherwise a memory
         # hit carries ~15 fields for a one-word answer).
         "temporal_confidence",
-        "body_truncated",
         "verified",
         "about_other",
         "session_id",
@@ -75,6 +81,13 @@ DIAGNOSTIC_KEYS: frozenset[str] = frozenset(
         "section_path",
     }
 )
+
+# Flags kept only when set: a row served short says so (`body_truncated`), which nothing
+# else says for a row whose `next` is empty (a shared row whose copy no read returned or
+# that the same search at the largest body budget does not serve whole, and under
+# search.query any shared row); every other hit leaves it off. A conversation section
+# whose words ranking scored only the newest months says so (`lexical_truncated`).
+KEEP_WHEN_SET: frozenset[str] = frozenset({"body_truncated", "lexical_truncated"})
 
 # Keys whose empty value still carries meaning to a reader (a list that is
 # empty says "none"), so they survive the empty-value drop.
@@ -97,16 +110,34 @@ def _empty(v: Any) -> bool:
     return v is None or v == "" or v == [] or v == {}
 
 
+# A memory's speaker and stage (`memory_stage`): only an undecided memory asks something of
+# the reader, so a decided or unlabelled one sends neither. Keyed on `said_by`, so another
+# object's own `stage` (a decision record's) stays.
+_STAGE_KEYS = frozenset({"said_by", "stage"})
+
+
+def _drops_stage(payload: dict[str, Any]) -> bool:
+    return "said_by" in payload and payload.get("stage") != "undecided"
+
+
 def lean(payload: Any, *, top: bool = False) -> Any:
-    """The trimmed copy of `payload`: diagnostic keys removed at every depth,
-    empty values dropped (except the KEEP_EMPTY collections), order kept.
+    """The trimmed copy of `payload`: diagnostic keys removed at every depth, a
+    KEEP_WHEN_SET flag kept only when true, empty values dropped (except the KEEP_EMPTY
+    collections), order kept.
     At the `top` level an empty list survives whatever its key: `inbox.list`
     with no inboxes must not answer `{}`, or the model cannot tell "none" from
-    "broken"."""
+    "broken". A non-empty `degraded` is kept at the top only: a section's copy
+    repeats the request's notes, which the top one carries (`on_response`)."""
     if isinstance(payload, dict):
         out: dict[str, Any] = {}
+        drop_stage = _drops_stage(payload)
         for k, v in payload.items():
-            if k in DIAGNOSTIC_KEYS:
+            if (
+                k in DIAGNOSTIC_KEYS
+                or (k == "degraded" and not (top and v))
+                or (k in KEEP_WHEN_SET and v is not True)
+                or (drop_stage and k in _STAGE_KEYS)
+            ):
                 continue
             lv = lean(v)
             if _empty(lv) and k not in KEEP_EMPTY and not (top and isinstance(v, list)):
@@ -116,6 +147,39 @@ def lean(payload: Any, *, top: bool = False) -> Any:
     if isinstance(payload, list):
         return [lean(x) for x in payload]
     return payload
+
+
+@lru_cache(maxsize=1024)
+def coverage_field(output_model: Any) -> str | None:
+    """The output field typed as the shared coverage block of an answer about another
+    time, or None. Found by type: other outputs have a `coverage` field of their own
+    (an extraction report, a level, a ratio), and those are not this block."""
+    fields = getattr(output_model, "model_fields", None) or {}
+    for name, info in fields.items():
+        if info.annotation is Coverage or Coverage in get_args(info.annotation):
+            return str(name)
+    return None
+
+
+def keep_coverage(output_model: Any, full: Any, leaned: Any) -> Any:
+    """`leaned` with the coverage block of `full` whole: its empty `gaps` says the answer
+    is complete and its null fields say what was not asked, so none is trimmed."""
+    name = coverage_field(output_model)
+    if name is None or not isinstance(full, dict) or not isinstance(leaned, dict):
+        return leaned
+    block = full.get(name)
+    return {**leaned, name: block} if isinstance(block, dict) else leaned
+
+
+def tool_text(output_model: Any, leaned: Any) -> str:
+    """The text block of a tool result: the result as JSON, after the coverage
+    sentence when the answer carries the block, so a reader of the text alone sees what
+    the answer covers first."""
+    text = json.dumps(leaned, default=str)
+    name = coverage_field(output_model)
+    block = leaned.get(name) if name and isinstance(leaned, dict) else None
+    summary = block.get("summary") if isinstance(block, dict) else None
+    return f"{summary}\n{text}" if summary else text
 
 
 def lean_result(payload: Any, arguments: dict[str, Any] | None) -> Any:
@@ -133,6 +197,14 @@ def _explained(arguments: dict[str, Any] | None) -> bool:
     return assistant_call() or bool(arguments and arguments.get("explain"))
 
 
+def search_reply_is_places(arguments: dict[str, Any] | None) -> bool:
+    """Whether a `code.search` call is answered with places: it asked for neither the
+    full output nor source."""
+    from server.transport.code_lean import search_as_places
+
+    return not _explained(arguments) and search_as_places(arguments)
+
+
 # What an MCP client reads of a context.pack. The op's
 # output carries the same text three times — `rendered`, `sections{}` and
 # `blocks[].rendered` — plus per-section accounting (`section_meta`, the
@@ -140,14 +212,14 @@ def _explained(arguments: dict[str, Any] | None) -> bool:
 # breakpoints acts on, and that harness calls /v1/context.pack (the plugin
 # hooks do). Untrimmed, a pack of tokens_estimate ~1,000 costs ~3,600
 # response tokens over MCP.
-PACK_KEEP: tuple[str, ...] = ("rendered", "truncated")
+PACK_KEEP: tuple[str, ...] = ("rendered", "truncated", "use_guidance")
 
 
 def lean_pack(payload: Any) -> Any:
     """The MCP shape of a context.pack: the rendered bundle once, the
-    citations of its blocks (deduplicated, in pack order), `truncated` when
-    set, and the memory section's abstain / retrieval_risk verdict — the
-    one piece of section accounting a reader acts on."""
+    citations of its blocks (deduplicated, in pack order), guidance for
+    rendered items, `truncated` when set, and the memory section's abstain / retrieval_risk verdict.
+    """
     if not isinstance(payload, dict) or "rendered" not in payload:
         return payload
     out: dict[str, Any] = {k: payload[k] for k in PACK_KEEP if payload.get(k)}
@@ -173,6 +245,8 @@ _MEMBERSHIP_DEFAULTS: dict[str, Any] = {
     "status": "active",
     "inherited": False,
     "is_new": False,
+    # Not judged. A missing `in_sessions` is never read as taken up.
+    "in_sessions": None,
     "visibility": "private",
     "kind": "memory",
     "pending_role": None,
@@ -224,30 +298,70 @@ def _with_ignored_args(op_name: str, out: Any, arguments: dict[str, Any] | None)
     if op is not None:
         out = scrub(op.output_model, out)  # a zero date is "never"
     block = ignored_block(op, arguments) if op is not None else {}
-    if block:
-        _note(op_name, block["ignored_args"])
+    if block and op is not None:
+        _note(op, block["ignored_args"])
     return attach(out, block)
 
 
+# The memory.for_file fields the MCP result leaves out: `printed` and the documents
+# fields repeat lines of `rendered`, for a reader that takes lines out and for the
+# plugins' own block; the anchored symbols and the documents-off notice only the plugins
+# print.
+_FOR_FILE_NOT_IN_MCP = frozenset(
+    {
+        "printed",
+        "documents",
+        "documents_header",
+        "documents_more",
+        "documents_rendered",
+        "document_marks",
+        "document_marks_header",
+        "document_marks_more",
+        "anchored_symbols",
+        "anchored_more",
+        "repository_documents",
+    }
+)
+
+
 def mcp_op_result(
-    op_name: str, result: Any, arguments: dict[str, Any] | None, hint: tuple[str, str] | None
+    op_name: str,
+    result: Any,
+    arguments: dict[str, Any] | None,
+    hint: tuple[str, str] | None,
+    *,
+    toolset: str | None = None,
+    trim: bool = True,
 ) -> Any:
     """The structured result an MCP `tools/call` returns for a registry op:
-    the lean shape, a context.pack cut to its bundle, and
-    the mentor hint as a key — unless the payload already carries it (a
-    pack renders the same line in its `<mentor>` section)."""
-    out = lean_result(result, arguments)
+    the lean shape, a context.pack cut to its bundle, a memory.for_file without
+    the rows its `rendered` already prints, and the mentor hint as a key —
+    unless the payload already carries it (a pack renders the same line in its
+    `<mentor>` section). `trim` false keeps the empty values `lean` drops: an answer
+    cut for its depth holds a null where each array or object was."""
+    out = lean_result(result, arguments) if trim else result
     if op_name == "context.pack":
         out = lean_pack(out)
+    if op_name == "memory.for_file" and isinstance(out, dict):
+        out = {k: v for k, v in out.items() if k not in _FOR_FILE_NOT_IN_MCP}
     if op_name == "namespace.list_mine":
         out = lean_memberships(out)
     if op_name == "tracker.duplicate_check" and not _explained(arguments):
         out = lean_dupcheck(out)
     if op_name.startswith("code.") and not _explained(arguments):
         from server.transport.code_lean import lean_code
+        from server.transport.mcp_tools import listed_tool_names
 
-        out = lean_code(op_name, out)
-    out = _with_ignored_args(op_name, out, arguments)
+        followups: frozenset[str] = frozenset()
+        if op_name == "code.grep" and (arguments or {}).get("include_body") is False:
+            # Both are code tools, which the listing of code tools alone keeps:
+            # the toolset decides, whatever the URL's profile.
+            candidates = {"loom_code_read", "loom_code_edit_context"}
+            followups = frozenset(candidates.intersection(listed_tool_names(toolset)))
+        out = lean_code(op_name, out, arguments, followups=followups)
+    # The request's fallbacks at the top, after the lean pass dropped the sections'
+    # copies (`lean`).
+    out = on_response(_with_ignored_args(op_name, out, arguments))
     if hint is not None and isinstance(out, dict):
         if hint[1] not in str(out.get("rendered") or ""):
             # A key, never a prose prefix: content[0].text stays parseable JSON.
@@ -301,6 +415,17 @@ def lean_dupcheck(payload: Any) -> Any:
 # `memory_type`, dates that say WHEN the fact holds, and the key and excerpt
 # (the answer).
 SEARCH_HIT_DROP: frozenset[str] = frozenset({"similarity", "status", "source_class", "version"})
+# What a memory hit of a search at another time keeps beside the rest: the version
+# served, when it was recorded, what happened to the key since, which leg matched it
+# and why a hit has no text. An absent value is kept: it is part of the answer.
+PAST_TIME_HIT_KEEP: tuple[str, ...] = (
+    "version",
+    "recorded_at",
+    "since",
+    "superseded_at",
+    "matched_on",
+    "withheld",
+)
 
 
 def _explained_search(payload: dict[str, Any], why: Callable[[dict[str, Any]], str]) -> Any:
@@ -344,19 +469,29 @@ def lean_knowledge_hits(section: Any, bodies: Any, home_ns: str = "") -> None:
             h.pop(k, None)
         if not h.get("noise"):
             h.pop("noise", None)  # only a noise label reaches the model
+        if not h.get("hidden"):
+            h.pop("hidden", None)  # only a hidden-text label reaches the model
+        if h.get("discussion") is None:
+            h.pop("discussion", None)  # only a meeting's or chat's hit carries one
         if mode not in ("full", "unit"):
             h.pop("tags", None)
         if mode == "none":
             h.pop("content", None)
         if home_ns and str(h.get("namespace") or "") == home_ns:
             h.pop("namespace", None)
+        anchors = h.get("stale_anchors")
+        if isinstance(anchors, list) and len(anchors) > mark_notes.NAMED:
+            # the first anchors and how many more: the note already names what changed
+            h["stale_anchors_more"] = len(anchors) - mark_notes.NAMED
+            h["stale_anchors"] = anchors[: mark_notes.NAMED]
 
 
 def lean_conversation_hits(section: Any, bodies: Any, home_ns: str = "") -> None:
     """Trim loom_search's conversation hits in place: the
-    per-turn `msg_id` (the `thread_id` opens the thread; 13% of the section's
-    tokens), `ts` to the minute, the home namespace. `bodies="full"` /
-    `"unit"` keep the msg_id."""
+    per-turn `msg_id` (the `ref` reads around the turn and the `thread_id` opens the
+    thread; 13% of the section's tokens), the `source` and `match` the ranking used,
+    `deletable` (the leg never computes it), `ts` to the minute, the home namespace.
+    `bodies="full"` / `"unit"` keep the msg_id."""
     if not isinstance(section, dict):
         return
     keep_ids = str(bodies or "excerpt") in ("full", "unit")
@@ -365,9 +500,12 @@ def lean_conversation_hits(section: Any, bodies: Any, home_ns: str = "") -> None
             continue
         if not keep_ids:
             h.pop("msg_id", None)
+        h.pop("source", None)
+        h.pop("match", None)
+        h.pop("deletable", None)
         ts = h.get("ts")
-        if isinstance(ts, str) and len(ts) > 16:
-            h["ts"] = ts[:16]
+        if isinstance(ts, datetime):  # the payload's timestamps are unconverted
+            h["ts"] = ts.strftime("%Y-%m-%d %H:%M")
         if home_ns and str(h.get("namespace") or "") == home_ns:
             h.pop("namespace", None)
 
@@ -381,10 +519,13 @@ def lean_search_result(
     """`lean_result` for `loom_search`: the structured memory hits drop
     `similarity` (rank_score carries the order), `status` (always active on a
     served row), `source_class`, `version` (a write receipt, not a read),
-    `created_at` when the row carries a `valid_at` or `temporal_anchor`, and
+    `created_at` when the row carries a `valid_at` or `temporal_anchor` and no
+    `code_state` (the day a memory that names code was written), `user_id` when
+    it is the placeholder of a row no user wrote, and
     `namespace` when it is the caller's home namespace; the memory section
     drops its zero counters. `explain=true` adds a `why` per hit to that shape
-    when `why` is given."""
+    when `why` is given. An answer that has `coverage` keeps the block whole and
+    `PAST_TIME_HIT_KEEP` on each memory hit."""
     explain = bool(arguments and arguments.get("explain"))
     if explain and why is not None and isinstance(payload, dict):
         out: Any = _explained_search(payload, why)
@@ -395,16 +536,26 @@ def lean_search_result(
     bodies = (arguments or {}).get("bodies")
     lean_knowledge_hits(out.get("knowledge"), bodies, home_ns)
     lean_conversation_hits(out.get("conversations"), bodies, home_ns)
+    # An answer for another time carries its coverage block whole.
+    coverage = payload.get("coverage") if isinstance(payload, dict) else None
+    if coverage is not None:
+        out["coverage"] = coverage
     mem = out.get("memory")
     if not isinstance(mem, dict):
         return out
-    for h in mem.get("results") or []:
+    full_hits = (payload.get("memory") or {}).get("results") or [] if coverage is not None else []
+    for i, h in enumerate(mem.get("results") or []):
         if not isinstance(h, dict):
             continue
         for k in SEARCH_HIT_DROP:
             h.pop(k, None)
-        if h.get("valid_at") or h.get("temporal_anchor"):
+        if i < len(full_hits):
+            for k in PAST_TIME_HIT_KEEP:
+                h[k] = full_hits[i].get(k)
+        if (h.get("valid_at") or h.get("temporal_anchor")) and not h.get("code_state"):
             h.pop("created_at", None)
+        if h.get("user_id") == SENTINEL:
+            h.pop("user_id", None)
         if home_ns and str(h.get("namespace") or "") == home_ns:
             h.pop("namespace", None)
     for k in ("bodies_returned", "bodies_elided", "tokens_returned", "scratchpad_blocks"):

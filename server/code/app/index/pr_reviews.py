@@ -21,12 +21,15 @@ import logging
 from datetime import UTC, datetime
 from typing import Any
 
+from server.code.domain.pr_reviews import MAX_PRS
+from server.observability import degradations
+
 logger = logging.getLogger(__name__)
 
 MAX_PER_PR = 10
 EXCERPT_CHARS = 300
-# rows one read may return: per_pr in-range rows + one count row per PR
-MAX_ROWS = 600
+# rows one read may return: per_pr in-range rows + one count row for each of its PRs
+MAX_ROWS = MAX_PRS * (MAX_PER_PR + 1)
 
 
 def _iso(v: Any) -> str:
@@ -105,6 +108,7 @@ async def reviews_for(
         )
     except Exception as e:  # noqa: BLE001 — reviews enrich the rows, never gate them
         logger.info("pr_reviews: read failed for %s: %s", ns, e)
+        degradations.partial("code_index", "pr_reviews_unread", e)
         return None
     return fold(list(rows), nums, per)
 

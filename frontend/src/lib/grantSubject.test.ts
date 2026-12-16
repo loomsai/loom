@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { namesMe, subjectLabel } from "./grantSubject";
+import { displaySubject, isServiceSubject, namesMe, subjectLabel } from "./grantSubject";
 
 describe("grant subjects", () => {
   it("names the person under any spelling, in any case, as the gate matches", () => {
@@ -16,5 +16,30 @@ describe("grant subjects", () => {
     expect(subjectLabel("user:bob")).toBe("user bob");
     expect(subjectLabel("bob")).toBe("bob");
     expect(subjectLabel("everyone", "acme")).toBe("Everyone in acme");
+  });
+});
+
+describe("displaySubject", () => {
+  it("shows a dash for nothing", () => {
+    expect(displaySubject(null)).toBe("—");
+    expect(displaySubject(undefined)).toBe("—");
+    expect(displaySubject("")).toBe("—");
+  });
+
+  it("leaves human subjects alone", () => {
+    expect(displaySubject("alice@example.com")).toBe("alice@example.com");
+    expect(displaySubject("personal-alice")).toBe("personal-alice");
+    expect(isServiceSubject("alice@example.com")).toBe(false);
+  });
+
+  it("turns a service-account subject into `<Client> bot`", () => {
+    expect(isServiceSubject("sa:reporter-a1b2c3")).toBe(true);
+    expect(displaySubject("sa:reporter-a1b2c3")).toBe("Reporter bot");
+    expect(displaySubject("sa:data_sync-bot-0123456789ab")).toBe("Data Sync Bot bot");
+  });
+
+  it("falls back to `Service account` when no client name is left", () => {
+    expect(displaySubject("sa:")).toBe("Service account");
+    expect(displaySubject("sa:-abcdef")).toBe("Service account");
   });
 });

@@ -28,7 +28,7 @@ class _Client:
         self.calls += 1
         if self.fail_first and self.calls == 1:
             raise RuntimeError("boom")
-        return _Row([("acme", 3, 1, 0, 0, 0, 0)])
+        return _Row([(3, 0, 1, 0)])  # the agent trusts' totals
 
     def command(self, *a: Any, **k: Any) -> str:
         return "1"
@@ -48,7 +48,7 @@ def _fresh_cache() -> Any:
 def test_repeated_probes_build_one_client(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(otel_exporters, "_make_ch_client_for_otel", lambda: _Client())
     for _ in range(5):
-        otel_probes._probe_retention()
+        otel_probes._probe_agent_trusts()
     assert _Client.built == 1
 
 
@@ -64,11 +64,11 @@ def test_a_failing_probe_drops_the_client_and_the_next_call_rebuilds(
 
     monkeypatch.setattr(otel_exporters, "_make_ch_client_for_otel", factory)
     with pytest.raises(RuntimeError):
-        otel_probes._probe_retention()
+        otel_probes._probe_agent_trusts()
     assert made[0].closed is True  # the broken client was closed, not leaked
-    otel_probes._probe_retention()
+    otel_probes._probe_agent_trusts()
     assert len(made) == 2 and made[1].closed is False
-    otel_probes._probe_retention()
+    otel_probes._probe_agent_trusts()
     assert len(made) == 2  # steady state: still one live client
 
 
@@ -77,12 +77,12 @@ def test_a_new_factory_replaces_the_cached_client(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(
         otel_exporters, "_make_ch_client_for_otel", lambda: first.append(_Client()) or first[-1]
     )
-    otel_probes._probe_retention()
+    otel_probes._probe_agent_trusts()
     second: list[_Client] = []
     monkeypatch.setattr(
         otel_exporters, "_make_ch_client_for_otel", lambda: second.append(_Client()) or second[-1]
     )
-    otel_probes._probe_retention()
+    otel_probes._probe_agent_trusts()
     assert len(first) == 1 and first[0].closed is True and len(second) == 1
 
 
@@ -91,7 +91,7 @@ def test_probe_bodies_no_longer_build_their_own_client() -> None:
 
     for fn in (
         otel_probes._probe_state,
-        otel_probes._probe_retention,
+        otel_probes._probe_agent_trusts,
         otel_probes._probe_code_state,
     ):
         src = inspect.getsource(fn)
@@ -172,10 +172,10 @@ def test_each_probe_query_is_tagged_with_its_probe(monkeypatch: pytest.MonkeyPat
             return super().query(*a, **k)
 
     monkeypatch.setattr(otel_exporters, "_make_ch_client_for_otel", lambda: _Tagged())
-    otel_probes._probe_retention()
+    otel_probes._probe_agent_trusts()
+    assert [g["log_comment"] for g in got] == ["otel.probe.agent_trusts"]
     otel_probe_client._probe_client().query("SELECT 1", settings={"log_comment": "mine", "x": 1})
-    assert got[0]["log_comment"] == "otel.probe.retention"
-    assert got[1] == {"log_comment": "mine", "x": 1}  # a caller's own tag wins
+    assert got[-1] == {"log_comment": "mine", "x": 1}  # a caller's own tag wins
 
 
 def test_the_database_parameters_are_bound_only_for_a_statement_that_names_them(

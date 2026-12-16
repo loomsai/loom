@@ -27,6 +27,7 @@ from server.knowledge.api.models_query import (
     QueryResultColumn,
     QuerySnapshot,
 )
+from server.knowledge.app import copy_freshness
 from server.knowledge.app.datasets import json_value
 from server.knowledge.domain import datasets as ds
 from server.knowledge.domain import query as plan_domain
@@ -35,6 +36,14 @@ from server.knowledge.store import datasets as datasets_repo
 from server.knowledge.store import documents as documents_repo
 
 _NARROW = "a filter, fewer datasets, a join on a key that does not repeat"
+
+
+async def _live_versions(input: KnowledgeQueryInput, uris: list[str]) -> dict[str, int]:
+    """Each source's live document version. A copy of an assigned source nobody
+    verified within the bound is not read: its datasets answer as those of a source
+    with no live document."""
+    served = await copy_freshness.served(input.org, input.namespace, uris)
+    return await documents_repo.live_versions(input.org, input.namespace, served)
 
 
 async def _catalogs(
@@ -53,7 +62,7 @@ async def _catalogs(
         if not rows:
             # A publish of the source writes its document's new version, then deletes
             # the catalog rows of the one read: that is a change to retry, not a 404.
-            now = await documents_repo.live_versions(input.org, input.namespace, [d.source_uri])
+            now = await _live_versions(input, [d.source_uri])
             if now.get(d.source_uri) not in (None, version):
                 raise PreconditionFailedError(
                     f"{d.source_uri!r} was published again as the query read it; run it again"
@@ -76,7 +85,7 @@ async def _still_served(input: KnowledgeQueryInput, catalogs: dict[str, dict[str
     without waiting, an erasure serves none. A metadata edit moves the
     document's version but keeps the snapshot, so it is not a change."""
     uris = sorted({d.source_uri for d in input.datasets})
-    after = await documents_repo.live_versions(input.org, input.namespace, uris)
+    after = await _live_versions(input, uris)
     for d in input.datasets:
         now = after.get(d.source_uri)
         served = (
@@ -126,7 +135,7 @@ def _incomplete(s: QuerySnapshot) -> str:
 async def handle_knowledge_query(input: KnowledgeQueryInput) -> KnowledgeQueryOutput:
     uris = sorted({d.source_uri for d in input.datasets})
     with own_write_reads():  # a dataset an ingest or approval just published is read
-        versions = await documents_repo.live_versions(input.org, input.namespace, uris)
+        versions = await _live_versions(input, uris)
         catalogs = await _catalogs(input, versions)
     plan = input.model_dump(exclude={"org", "namespace"})
     try:

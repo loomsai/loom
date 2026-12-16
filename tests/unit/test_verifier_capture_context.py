@@ -15,6 +15,7 @@ import server.memory.app.pipeline as mp
 from server.memory.app import pipeline_state as pipeline_state
 from server.memory.domain.extraction_prompts import (
     DURABILITY_VERIFIER_PROMPT_VERSION,
+    DURABILITY_VERIFIER_SESSION_PROMPT,
     DURABILITY_VERIFIER_SYSTEM_PROMPT,
 )
 
@@ -53,7 +54,24 @@ def test_prompt_without_context_is_the_old_shape_plus_keys() -> None:
 def test_rubric_names_lookup_restatements_and_pins_the_version() -> None:
     assert "the tracker and the code index already hold them" in DURABILITY_VERIFIER_SYSTEM_PROMPT
     assert "Assistant stated" in DURABILITY_VERIFIER_SYSTEM_PROMPT
-    assert DURABILITY_VERIFIER_PROMPT_VERSION == "durability-verifier-v1"
+    assert DURABILITY_VERIFIER_PROMPT_VERSION == "durability-verifier-v5"
+
+
+def test_part_d_lists_a_users_decision_of_a_stored_idea_for_the_project_only() -> None:
+    """Part D names a stored fact only when it is marked undecided, decides only for the
+    project (a task-only turn is not listed), overrides Part A, and has its own answer
+    field; Part A keeps a proposed option."""
+    p = " ".join(DURABILITY_VERIFIER_SESSION_PROMPT.split())
+    assert "Do four things." in p
+    assert "KEEP a fact marked [proposed] that names a concrete option for the project." in p
+    assert (
+        "list each extracted fact marked [user] or [mixed] (a user turn among its turns) by"
+        " which that turn accepts or rejects one of them for the project" in p
+    )
+    assert "whatever A decided" in p
+    assert '"s" is always a stored fact named undecided' in p
+    assert "for this task, change or spike alone decides nothing: do not list it" in p
+    assert '"decides": [{"i": <n>, "s": <stored fact number>}]' in p
 
 
 class _Client:

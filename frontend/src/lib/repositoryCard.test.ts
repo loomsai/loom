@@ -1,13 +1,19 @@
 import { describe, expect, it } from "vitest";
 import type { CodeRepoSummary } from "../api";
 import {
+  branchState,
   buildCards,
   buildCodeFacet,
   buildRecordFacet,
-  canBeApproved,
+  leavable,
   maintainsOutOfScope,
   primaryAction,
+  retireAllMessage,
+  retireAllSummary,
+  retireAllTargets,
+  retireMessage,
   verbForState,
+  waiting,
 } from "./repositoryCard";
 import type { TrackerSource, TrackerSourceNamespace } from "./trackerSources";
 import { must } from "../test/must";
@@ -140,7 +146,7 @@ describe("buildCards joins code.repos and tracker.source.list by repository", ()
   it("sorts repositories you read first, then joinable ones, then by name", () => {
     const cards = buildCards(
       [
-        branch({ repo: "B/read", namespace: "b", my_status: "member" }),
+        branch({ repo: "B/read", namespace: "b", my_status: "member", my_role: "viewer" }),
         branch({ repo: "A/restricted", namespace: "a", join_policy: "approval" }),
         branch({ repo: "C/open", namespace: "c" }),
       ],
@@ -167,12 +173,12 @@ describe("buildCards joins code.repos and tracker.source.list by repository", ()
     );
     expect(member[0].restricted).toBe(true);
     const openMember = buildCards(
-      [branch({ join_policy: "open", classification: "standard", my_status: "member" })],
+      [branch({ join_policy: "open", classification: "standard", my_status: "member", my_role: "viewer" })],
       [],
     );
     expect(openMember[0].restricted).toBe(false);
     // without the field, approval alone is not restricted
-    const noClass = buildCards([branch({ join_policy: "approval", my_status: "member" })], []);
+    const noClass = buildCards([branch({ join_policy: "approval", my_status: "member", my_role: "viewer" })], []);
     expect(noClass[0].restricted).toBe(false);
   });
 
@@ -185,7 +191,7 @@ describe("buildCards joins code.repos and tracker.source.list by repository", ()
 
 describe("primaryAction: exactly one primary button", () => {
   it("Open the branch you read, before anything else", () => {
-    const [c] = buildCards([branch({ my_status: "member" })], [source()]);
+    const [c] = buildCards([branch({ my_status: "member", my_role: "viewer" })], [source()]);
     expect(primaryAction(c)).toMatchObject({ verb: "Open", branch: { branch: "master" } });
   });
   it("Open the record when only the record is read", () => {
@@ -228,11 +234,93 @@ describe("primaryAction: exactly one primary button", () => {
   });
 });
 
+describe("a delegated token's own grant its gate ignores", () => {
+  // code.repos: the token's own row (`my_status`), and no role its gate admits (`my_role`).
+  const own = branch({ my_status: "member", my_role: "", join_policy: "open", readable: false });
+  it("is not read, offers no join that would change nothing, and a leave still ends it", () => {
+    expect([branchState(own), leavable(own)]).toEqual(["held", true]);
+    const [c] = buildCards([own], []);
+    expect(c.code).toMatchObject({ joinedCount: 0, joinable: [] });
+  });
+});
+
+describe("a delegated token where neither it nor its creator reads", () => {
+  // Off a restricted namespace its gate reads only its creator's grant: a join of its own
+  // admits nothing there, and the account that created it joins.
+  const open = branch({ join_policy: "open", classification: "standard", readable: false });
+  const asked = branch({ namespace: "code-ch-1", branch: "25.1", join_policy: "approval", readable: false });
+  const restricted = branch({ namespace: "code-ch-r", join_policy: "approval", classification: "restricted" });
+  it("offers no join or request off a restricted namespace", () => {
+    expect([branchState(open, true), branchState(asked, true)]).toEqual(["closed", "closed"]);
+    const c = must(buildCards([open, asked], [source({ namespaces: [ns()] })], true)[0], "card");
+    expect(c.code).toMatchObject({ joinable: [], delegated: true });
+    expect(c.record?.namespaces.map((n) => n.state)).toEqual(["closed"]);
+    expect(primaryAction(c)).toBeNull();
+  });
+  it("keeps Join and Request on a restricted one, where its own grant is one factor of its gate", () => {
+    expect(branchState(restricted, true)).toBe("approval");
+    const record = ns({ classification: "restricted", join_policy: "approval" });
+    expect(buildRecordFacet([{ ns: record, source: source() }], true).namespaces[0].state).toBe("approval");
+  });
+  it("keeps what it holds: a role, a request, its own grant", () => {
+    expect(branchState({ ...open, my_role: "viewer" }, true)).toBe("member");
+    expect(branchState({ ...open, my_status: "pending" }, true)).toBe("pending");
+    expect(branchState({ ...open, my_status: "member" }, true)).toBe("held");
+  });
+  it("is the rule as before for any other caller, and on a branch the token reads with no role", () => {
+    expect([branchState(open), branchState(asked)]).toEqual(["open", "approval"]);
+    // An org-readable repository: its gate admits the read, so the row is not closed to it.
+    expect(branchState({ ...open, readable: true }, true)).toBe("open");
+  });
+});
+
+describe("a branch read with no role (an org-readable repository)", () => {
+  it("is read, and a grant of the caller's own there is still one to leave", () => {
+    const own = branch({ my_status: "member", my_role: "", join_policy: "open", readable: true });
+    expect([branchState(own), leavable(own)]).toEqual(["member", true]);
+  });
+});
+
+describe("a restricted branch the token does not name (`token_scope`)", () => {
+  const unnamed = branch({
+    join_policy: "approval",
+    classification: "restricted",
+    readable: false,
+    unreadable_reason: "token_scope",
+  });
+  it("offers no join or request, which the token's claim would still refuse", () => {
+    expect(branchState(unnamed)).toBe("closed");
+    expect(buildCards([unnamed], [])[0].code).toMatchObject({ joinable: [] });
+  });
+  it("keeps a role or a request the caller holds", () => {
+    expect(branchState({ ...unnamed, my_status: "member", my_role: "admin" })).toBe("member");
+    expect(branchState({ ...unnamed, my_status: "pending" })).toBe("pending");
+  });
+});
+
+describe("a branch read through an inheriting service account's creator", () => {
+  // code.repos names the creator's role (`my_role`) where the account holds no grant of its own.
+  const inherited = branch({ my_role: "admin" });
+  it("is read, so the card offers no join; no grant of its own to leave", () => {
+    expect(branchState(inherited)).toBe("member");
+    expect(leavable(inherited)).toBe(false);
+    expect(leavable(branch({ my_status: "member", my_role: "viewer" }))).toBe(true);
+    // A request of its own for more waits beside the role it reads.
+    const asking = branch({ my_status: "pending", my_role: "viewer", join_policy: "approval" });
+    expect([branchState(asking), waiting(asking), leavable(asking)]).toEqual(["member", true, false]);
+  });
+  it("opens, and counts as read and maintained", () => {
+    const [c] = buildCards([inherited], []);
+    expect(primaryAction(c)).toMatchObject({ verb: "Open", branch: { branch: "master" } });
+    expect(c.code).toMatchObject({ joinedCount: 1, maintained: true, joinable: [] });
+  });
+});
+
 describe("the Code facet keeps the group shape", () => {
   it("master first, release branches newest first; primary is master; head is the first read branch", () => {
     const f = buildCodeFacet(
       "ClickHouse/ClickHouse",
-      [...TEN].reverse().map((b, i) => (i === 3 ? { ...b, my_status: "member" as const } : b)),
+      [...TEN].reverse().map((b, i) => (i === 3 ? { ...b, my_status: "member" as const, my_role: "viewer" } : b)),
     );
     expect(f.branches[0].branch).toBe("master");
     expect(f.branches[1].branch).toBe("25.9");
@@ -267,8 +355,20 @@ describe("the record facet", () => {
       ]).freshness,
     ).toMatchObject({ issues: 22583 });
   });
-  it("neither list op says who can approve before the click: canBeApproved is unknown, so Request stays enabled", () => {
-    expect(canBeApproved(ns())).toBeNull();
+  it("is unfilled when the source whose counts it shows holds nothing and reported no feed run", () => {
+    const empty = { issues: 0, prs: 0, last_refresh_at: "" };
+    const unread = source({ name: "dry", freshness: {}, feed: null });
+    const nothing = source({ name: "new", freshness: empty, feed: null });
+    const facet = (...sources: TrackerSource[]) =>
+      buildRecordFacet(sources.map((s, i) => ({ ns: ns({ namespace: `tracker-${i}` }), source: s })));
+    expect(facet(nothing)).toMatchObject({ unfilled: true, freshness: empty });
+    // The counts shown are the first counted source's, and so is the warning.
+    expect(facet(unread, nothing)).toMatchObject({ unfilled: true, freshness: empty });
+    expect(facet(source({ feed: null }), nothing)).toMatchObject({ unfilled: false, freshness: { issues: 22583 } });
+    // No source carries counts: nothing is known.
+    expect(facet(unread)).toMatchObject({ unfilled: false, freshness: null });
+    // A server that sends no report.
+    expect(facet(source({ freshness: empty }))).toMatchObject({ unfilled: false });
   });
 });
 
@@ -278,5 +378,86 @@ describe("maintaining out of scope (`unreadable_reason`)", () => {
     expect(maintainsOutOfScope({ unreadable_reason: "token_scope", my_role: "viewer" })).toBe(false);
     expect(maintainsOutOfScope({ unreadable_reason: "not_member", my_role: "admin" })).toBe(false);
     expect(maintainsOutOfScope({ my_role: "admin" })).toBe(false);
+  });
+});
+
+describe("retireMessage", () => {
+  it("a configured index's confirmation says its configuration still lists it", () => {
+    const added = retireMessage({ namespace: "code-w", source: "registry" }, "branch");
+    expect(added).toContain("The index code-w is retired now");
+    expect(added).not.toContain("deployment config");
+    const configured = retireMessage({ namespace: "code-w", source: "config" }, "repository");
+    expect(configured).toContain("adding the repository again re-indexes from scratch");
+    expect(configured).toContain("The deployment config still lists this index");
+    expect(configured).toContain("an operator should remove its entry there");
+  });
+});
+
+describe("retireAllMessage and retireAllSummary", () => {
+  it("names every branch's namespace, and the configured ones' operator step", () => {
+    const branches = [
+      { namespace: "code-w", branch: "main", source: "registry" },
+      { namespace: "code-w-1-2", branch: "1.2", source: "config" },
+    ] as const;
+    const text = retireAllMessage("acme/w", branches);
+    expect(text).toContain("Every branch of acme/w you maintain is retired now: code-w (main), code-w-1-2 (1.2).");
+    expect(text).toContain("an operator should remove their entries there");
+    expect(retireAllMessage("acme/w", [branches[0]])).not.toContain("deployment config");
+  });
+
+  it("reports what was retired, then each branch that was not", () => {
+    expect(retireAllSummary({ repo: "acme/w", removed: [{ namespace: "code-w" }], refused: [] })).toBe(
+      "Retired 1 branch of acme/w · its rows are purging in the background",
+    );
+    expect(
+      retireAllSummary({
+        repo: "acme/w",
+        removed: [{ namespace: "code-w" }],
+        refused: [{ namespace: "code-w-1-2", message: "refused", retired: false }],
+      }),
+    ).toBe("Retired 1 branch of acme/w · code-w-1-2: refused");
+  });
+
+  it("counts a branch retired and not erased as retired", () => {
+    // The erasure did not start: the server answers every retired branch in `refused`.
+    expect(
+      retireAllSummary({
+        repo: "acme/w",
+        removed: [],
+        refused: [
+          { namespace: "code-w-2", message: "retired, and not erased", retired: true },
+          { namespace: "code-w", message: "retired, and not erased", retired: true },
+        ],
+      }),
+    ).toBe("Retired 2 branches of acme/w · code-w-2: retired, and not erased; code-w: retired, and not erased");
+  });
+
+  it("retires the branches the caller administers, under the anchor's exact name", () => {
+    const b = (namespace: string, repo: string, my_role: string) => ({ namespace, repo, my_role });
+    const branches = [
+      b("code-w-1-1", "acme/w", "viewer"),
+      b("code-w", "acme/w", "admin"),
+      b("code-w-2", "Acme/W", "admin"),
+      b("code-w-1-2", "acme/w", "admin"),
+    ];
+    expect(retireAllTargets(branches).map((r) => r.namespace)).toEqual(["code-w", "code-w-1-2"]);
+    expect(retireAllTargets([b("code-w", "acme/w", "writer")])).toEqual([]);
+  });
+
+  it("retires nothing where the page manages no repository", () => {
+    const branches = [
+      { namespace: "code-w", repo: "acme/w", my_role: "admin", source: "config" },
+      { namespace: "code-w-1-2", repo: "acme/w", my_role: "admin", source: "config" },
+    ];
+    expect(retireAllTargets(branches, false)).toEqual([]);
+    expect(retireAllTargets(branches).map((r) => r.namespace)).toEqual(["code-w", "code-w-1-2"]);
+  });
+
+  it("leaves out a branch this token does not name, which the server refuses", () => {
+    const branches = [
+      { namespace: "code-w", repo: "acme/w", my_role: "admin", unreadable_reason: "token_scope" },
+      { namespace: "code-w-1-2", repo: "acme/w", my_role: "admin" },
+    ];
+    expect(retireAllTargets(branches).map((r) => r.namespace)).toEqual(["code-w-1-2"]);
   });
 });

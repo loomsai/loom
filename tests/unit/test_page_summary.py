@@ -53,6 +53,12 @@ def test_a_long_link_target_does_not_push_the_cut_inside_the_link(tmp_path: Path
         ("one two three, four", 14, "one two three…"),  # a word that ends at a comma fits
         ("abcdefghij", 5, "abcd…"),  # a first word longer than the limit is cut
         ("one two/ three", 10, "one two…"),  # a trailing slash goes with the cut
+        ("see the `alpha beta` flag", 18, "see the…"),  # the slice ends inside a code span
+        ("limit (`reason: too_many`) reached", 20, "limit…"),  # the span's bracket goes too
+        ("set `alpha` and more words", 12, "set `alpha`…"),  # a closed span stays
+        ("set `alpha` or `beta gamma` here", 24, "set `alpha` or…"),  # the first span stays
+        ("`abcdefghij klm` more", 14, "…"),  # a span longer than the limit leaves nothing
+        ("an `odd one out and more", 12, "an `odd one…"),  # unpaired in the text: kept as is
     ],
 )
 def test_shorten_keeps_whole_words_from_the_start(text, limit, cut) -> None:

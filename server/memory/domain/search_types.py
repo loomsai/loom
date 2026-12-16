@@ -50,6 +50,9 @@ class SearchQuery:
     # Empty = no restriction. Combines with session_id (AND).
     session_ids: list[str] = field(default_factory=list)
     entity_filter: list[str] = field(default_factory=list)
+    # `entity_filter` by entity: the names of one cluster in the namespace's identity are
+    # one group. Empty = each name is its own group.
+    entity_groups: list[list[str]] = field(default_factory=list)
     # Category hard-filter. When set, the SQL adds a
     # WHERE clause restricting hits to memory_keys present in
     # loom.memory_categories for this category. Empty = no filter.
@@ -77,6 +80,15 @@ class SearchQuery:
     # A `status='proposed'` row (a fact on trial) is served
     # only to a read that asks.
     include_proposed: bool = False
+    # Narrow the legs to rows whose search copy carries a live attestation, a process's
+    # included: a superset of the rows `reviewed_only` serves, which its check decides.
+    reviewed_only: bool = False
+    # Narrow the fact leg to a superset of the rows dated inside [since, until] (naive UTC,
+    # each bound inclusive, None = open), by the search copy's `valid_at`, else its
+    # `created_at` for `since` alone. Other legs take no window: the search's date check
+    # decides on each row's head (`date_window`).
+    since: datetime | None = None
+    until: datetime | None = None
     category_soft: bool = False
     category_boost: float = 0.3
     confidence_weight: float = 0.1
@@ -182,23 +194,11 @@ class SearchQuery:
     # names {"asserted","observed","imported","external"} stops an LLM-derived
     # or extracted row from being boosted like something the user said.
     source_class_boost_eligible: list[str] | None = None
-    # Bi-temporal as-of filter. When set, the SQL drops rows whose
-    # coalesce(valid_at, temporal_anchor, created_at) > as_of (valid_time) or
-    # that were written after / retired before as_of (knowledge_time). One
-    # definition for every leg: server/memory/domain/temporal_sql.py.
-    # `valid_at` is denormalized onto memory_embeddings
-    # so this filter applies in the same WHERE pass as
-    # the identity / scope filters — no hot-path join.
-    as_of: datetime | None = None
-    # Which time axis `as_of` replays. "valid_time" (default):
-    # what was TRUE as of then — coalesce(valid_at, created_at) <= as_of.
-    # "knowledge_time": what loom KNEW as of then — created_at <= as_of AND not
-    # yet retired (invalid_at) or deleted (tombstoned_at) by as_of; a row
-    # superseded AFTER the anchor was still believed then and comes back.
-    # Ignores valid_at: a fact backdated to an earlier valid_at is still
-    # excluded until the write that recorded it. Use it for "what did we know
-    # at T" correctness replay.
-    as_of_basis: str = "valid_time"
+    # A search at another time: the statement that selects `(agent, user_id, session_id,
+    # memory_key, content hash)` of each key's head at the record bound, and its
+    # parameters. When set, the fact leg ranks only the stored vectors that statement
+    # names, in place of its live-state tests and its filters. None = today's rows.
+    as_of_set: tuple[str, dict[str, Any]] | None = None
     # Recency-intent boost. When the query is asking about
     # CURRENT state ("what is my latest X", "where do I work now",
     # "what is my most recent Y"), bias the rank_score toward rows
@@ -212,6 +212,19 @@ class SearchQuery:
     # questions ("which event happened first, X or Y"). Stronger than
     # recency_intent — the date is the answer, not a tiebreak.
     chronological_intent: str = ""
+
+    def entity_groups_lower(self) -> list[list[str]]:
+        """`entity_groups`, else each name of `entity_filter` alone, lower-cased and each
+        name once: what a rank term counts the entities a row shares with the filter
+        over, so a row naming any name of a group shares that entity once."""
+        seen: set[str] = set()
+        groups: list[list[str]] = []
+        for group in self.entity_groups or [[name] for name in self.entity_filter]:
+            names = [n for n in dict.fromkeys(name.lower() for name in group) if n not in seen]
+            seen.update(names)
+            if names:
+                groups.append(names)
+        return groups
 
 
 RowIdentity = tuple[str, str, str]
@@ -298,6 +311,7 @@ class SearchHit:
     # rows and uses their text to mask the sentences that restate them.
     status: str = ""
     version: int = 0
+    content_sha256: str = ""
     # The stored row's (agent, user_id, session_id) for a fact or chunk row; None for a
     # record and every other plane. Not on the wire.
     identity: RowIdentity | None = None

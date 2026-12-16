@@ -16,7 +16,7 @@ import pytest
 from tests import end_user_issuer
 from tests.integration._eventually import ACL_OPS, acl_change_adopted, wait_until
 from tests.integration._resources import unique_org
-from tests.integration._sources import retirement, seed_source
+from tests.integration._sources import CONFIG, NAME, retirement, seed_source
 
 pytestmark = pytest.mark.slow
 
@@ -539,11 +539,14 @@ def test_a_users_erasure_leaves_no_trace_and_keeps_others_documents(
     assert not any(mine in h["content"] for h in left["results"])
     listed = {"user_id": "bob", "conversation_id": "c1"}
     assert _chat_ok(gw, "bob", "conversation.list_saved_messages", listed)["rows"] == []
-    # The erasure tombstoned the saved turn, so saving it again is refused.
+    # The erasure deleted the saved turn rather than tombstoning it, so saving it again
+    # is a new write of bob's and is stored.
     again = _chat_ok(
         gw, "bob", "conversation.save_message", {**saved, "role": "user", "content": mine}
     )
-    assert (again["indexed"], again["reason"]) == (False, "deleted"), again
+    assert again["indexed"] is True, again
+    rows = _chat_ok(gw, "bob", "conversation.list_saved_messages", listed)["rows"]
+    assert [row["message_id"] for row in rows] == ["m1"], rows
 
 
 def test_a_create_cut_short_is_finished_by_its_creator_alone(gw: Gateway, ch_client: Any) -> None:
@@ -668,6 +671,53 @@ def test_a_deleted_collection_retires_its_document_sources(gw: Gateway, ch_clien
     seed_source(ch_client, gw.org, col)
     assert gw.ok("alice", "collection.delete", {"namespace": col})["deleted"] is True
     assert retirement(ch_client, gw.org, col) == [(False, "")]
+
+
+def test_two_people_keep_private_collections_and_share_one(gw: Gateway, ch_client: Any) -> None:
+    tag = uuid.uuid4().hex[:6]
+    alices = _collection(gw, "alice", f"col-alice-{tag}")
+    bobs = _collection(gw, "bob", f"col-bob-{tag}")
+    team = _collection(gw, "alice", f"col-team-{tag}")
+    common = _collection(gw, "alice", f"col-plans-{tag}", parent=team)
+    gw.ok("alice", "grants.create", {"namespace": team, "subject": "user:bob", "role": "viewer"})
+    for place in (alices, bobs, common):
+        seed_source(ch_client, gw.org, place)
+    reads = (("knowledge.source.list", {}), ("knowledge.source.inspect", {"name": NAME}))
+
+    def names(user: str, place: str) -> list[str]:
+        listed = gw.ok(user, "knowledge.source.list", {"namespace": place})
+        return [s["name"] for s in listed["sources"]]
+
+    # Each lists their own private collection's sources, and neither the other's.
+    for owner, other, place in (("alice", "bob", alices), ("bob", "alice", bobs)):
+        assert names(owner, place) == [NAME]
+        for op, named in reads:
+            refused = gw.call(other, op, {"namespace": place, **named})
+            assert refused.status_code == 403, (other, op, refused.text)
+            assert "access_rule" not in refused.text
+    # The grant on the parent reaches the common collection: its reader lists and
+    # inspects the sources there, each with the same rule.
+    listed = gw.ok("bob", "knowledge.source.list", {"namespace": common})
+    [entry] = listed["sources"]
+    assert entry["name"] == NAME and entry["access_rule"]["reader_policy"] == "collection_wide"
+    seen = gw.ok("bob", "knowledge.source.inspect", {"namespace": common, "name": NAME})
+    assert seen["access_rule"] == entry["access_rule"]
+    # A viewer adds nothing: the refusal answers no rule and leaves no row.
+    add = {"namespace": common, "name": "viewer-added", "kind": "gdrive", "config": CONFIG}
+    refused = gw.call("bob", "knowledge.source.add", {**add, "credential": "a-key"})
+    assert refused.status_code == 403, refused.text
+    assert "access_rule" not in refused.text
+    assert retirement(ch_client, gw.org, common) == [(True, "not-a-sealed-value")]
+    # A person's own place takes no source.
+    for user in ("alice", "bob"):
+        own = gw.ok(user, "knowledge.source.list", {"namespace": "@me"})
+        assert own["accepts_sources"] is False and own["sources"] == []
+    assert listed["accepts_sources"] is True
+    # A revoked reader lists and inspects nothing.
+    gw.ok("alice", "grants.revoke", {"namespace": team, "subject": "user:bob"})
+    for op, named in reads:
+        assert gw.call("bob", op, {"namespace": common, **named}).status_code == 403, op
+    assert names("alice", common) == [NAME]
 
 
 def test_a_grant_planted_on_a_name_keeps_it_from_becoming_a_collection(
@@ -1109,3 +1159,70 @@ def test_a_document_says_which_agent_and_session_wrote_it_and_what_it_is(gw: Gat
         {"namespace": col, "source_uri": "x", "content": "y", "source_class": "observed"},
     )
     assert refused.status_code == 422, "a body only declares a downgrade"
+
+
+def test_only_collection_admins_change_its_spend_policy_and_keep_other_settings(
+    gw: Gateway,
+) -> None:
+    tag = uuid.uuid4().hex[:8]
+    collection = _collection(gw, "alice", f"col-budget-{tag}")
+    foreign = _collection(gw, "alice", f"col-foreign-{tag}")
+    for user, role in (("bob", "viewer"), ("carol", "writer")):
+        gw.ok(
+            "alice",
+            "grants.create",
+            {"namespace": collection, "subject": f"user:{user}", "role": role},
+        )
+    before = gw.ok("alice", "namespace.get", {"namespace": collection})
+    original = {
+        field: before[field]
+        for field in ("daily_cost_cap_usd", "daily_user_cost_cap_usd", "budget_alert_inbox")
+    }
+    patch = {"namespace": collection, "daily_cost_cap_usd": 0.25, "daily_user_cost_cap_usd": 0.125}
+    for user in ("bob", "carol", "dan"):
+        assert gw.call(user, "collection.budget_set", patch).status_code == 403
+    other_org = httpx.post(
+        f"{gw.base}/v1/collection.budget_set",
+        json={"org": gw.org, **patch},
+        headers={"Authorization": f"Bearer {end_user_issuer.mint(gw.org + '-other', 'alice')}"},
+        timeout=60,
+    )
+    assert other_org.status_code == 403
+    own_inbox, foreign_inbox = f"budget-{tag}", f"other-{tag}"
+    for namespace, inbox in ((collection, own_inbox), (foreign, foreign_inbox)):
+        gw.ok(
+            "alice", "inbox.register", {"namespace": namespace, "inbox": inbox, "owner_agent": "-"}
+        )
+    rejected = gw.call(
+        "alice", "collection.budget_set", {**patch, "budget_alert_inbox": foreign_inbox}
+    )
+    assert rejected.status_code == 422 and "owned by this collection" in rejected.text
+    assert gw.ok("alice", "namespace.get", {"namespace": collection}) == before
+    changed = gw.ok("alice", "collection.budget_set", {**patch, "budget_alert_inbox": own_inbox})
+    assert changed["changed"] and changed["daily_cost_cap_usd"] == 0.25
+    after = gw.ok("alice", "namespace.get", {"namespace": collection})
+    expected = {
+        **before,
+        "daily_cost_cap_usd": 0.25,
+        "daily_user_cost_cap_usd": 0.125,
+        "budget_alert_inbox": own_inbox,
+    }
+    assert {key: value for key, value in after.items() if key != "updated_at"} == {
+        key: value for key, value in expected.items() if key != "updated_at"
+    }
+    status = gw.ok("alice", "cost.budget_status", {"namespace": collection})
+    assert status["user_id"] == "alice"
+    assert status["cap_source"] == "namespace_user" and status["cap_usd"] == 0.125
+    gw.ok("alice", "collection.budget_set", {"namespace": collection, **original})
+    restored = gw.ok("alice", "namespace.get", {"namespace": collection})
+    assert {key: value for key, value in restored.items() if key != "updated_at"} == {
+        key: value for key, value in before.items() if key != "updated_at"
+    }
+    wrong_route = gw.call(
+        "alice",
+        "namespace.register",
+        {"namespace": collection, "owner_email": "user:alice", "daily_cost_cap_usd": 1},
+    )
+    assert wrong_route.status_code == 403
+    assert "namespace.register is not open to an end user" in wrong_route.text
+    assert gw.ok("alice", "namespace.get", {"namespace": collection}) == restored

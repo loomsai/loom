@@ -1,7 +1,7 @@
 {
   "name": "clickhouse-loom",
-  "version": "1.3.0",
-  "description": "Shared long-term memory, document search and a code index for Gemini CLI from a self-hosted ClickHouse Loom server, over MCP.",
+  "version": "1.4.1",
+  "description": "Shared long-term memory, document search and a code index for Gemini CLI from a self-hosted ClickHouse Loom server, over MCP. The code hook, which answers whole-file reads from the index, installs with `loom install --client gemini`.",
   "mcpServers": {
     "loom": {
       "httpUrl": "${LOOM_MCP_URL}",

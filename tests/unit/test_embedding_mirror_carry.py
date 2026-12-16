@@ -106,7 +106,7 @@ def test_stub_and_orphan_selects_read_the_columns_the_carry_needs():
 
     # the orphan repair and memory.reindex read loom.memory, which has no
     # verified column; the class and the attestation state must come across
-    for fn in ("find_memories_without_embedding_rows", "find_memories_to_reindex"):
+    for fn in ("_orphan_heads", "find_memories_to_reindex"):
         assert "_EMBEDDING_MIRROR_COLUMNS" in _function_body(fn), fn
     assert "m.source_class" in _EMBEDDING_MIRROR_COLUMNS
     assert "m.content_sha256" in _EMBEDDING_MIRROR_COLUMNS

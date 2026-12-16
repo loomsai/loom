@@ -12,6 +12,8 @@ export type PushStatus = {
   verification_token: string;
   channels: number;
   expires_at: number;
+  /** When a verified notification last recorded a sync request, ISO UTC; "" for none, absent from an older server. */
+  last_delivery_at?: string;
 };
 
 export function sourcePushStatus(source: Source, reveal = false, signal?: AbortSignal): Promise<PushStatus> {

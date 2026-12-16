@@ -1,6 +1,7 @@
 """Cost plane handlers (`cost.summary`, `cost.budget_status`) — read the
 agent_cost_rollup_daily (refreshed once a minute) plus the live tail
-of agent_events newer than its mark, so a readout is exact at any instant.
+of the agent_events rows past each month's mark, so a readout is exact at
+any instant.
 
 Wire models are imported lazily inside the handlers to keep the
 operations→handlers layering acyclic.
@@ -40,18 +41,19 @@ _SCAN_DIMS = ("memory_key", "user_id", "model", "traffic_class", "instance_label
 _AHEAD_SLACK = timedelta(seconds=5)
 
 
-def _flat_platform_admin() -> bool:
-    """A narrowed token or missing auth grants no private spend detail."""
+def _is_platform_admin() -> bool:
+    """Only a token that wields platform_admin (`AuthorizationClaims.wielded_roles`) sees
+    private spend detail."""
     from server.auth.context import current_auth
     from server.operations.base import Role
 
     auth = current_auth()
-    return auth is not None and auth.has_role(Role.PLATFORM_ADMIN) and not auth.has_ns_roles()
+    return auth is not None and auth.has_role(Role.PLATFORM_ADMIN)
 
 
 def _marked_costs_allowed(input: CostSummaryInput) -> bool:
     """Only a verified operator or complete namespace-day totals include marked spend."""
-    if _flat_platform_admin():
+    if _is_platform_admin():
         return True
     dims = set(input.group_by)
     return (
@@ -200,12 +202,12 @@ async def handle_budget_status(input: BudgetStatusInput) -> BudgetStatusOutput:
         raise ValidationError("namespace is required for a user budget")
     if input.namespace:
         snapshot = await budget_snapshot(
-            input.org, input.namespace, user_id=user_id, read_uncapped=True, ch=ch
+            input.org, input.namespace, user_id=user_id, for_status=True
         )
         cap = snapshot.user_cap if user_id else snapshot.cap
         spent = snapshot.user_spent if user_id else snapshot.spent
         source = snapshot.user_cap_source if user_id else snapshot.cap_source
-        disclose_spend = not user_id or _flat_platform_admin()
+        disclose_spend = not user_id or _is_platform_admin()
         return BudgetStatusOutput(
             namespace=input.namespace,
             user_id=user_id or None,

@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from server.memory.domain.sensitivity import without_high
+from server.observability import degradations
 
 log = logging.getLogger(__name__)
 
@@ -215,6 +216,7 @@ async def _recall_turns(kwargs: dict[str, Any]) -> list[DatedTurn]:
 
         out = await handle_memory_recall(MemoryRecallInput(**kwargs))
     except Exception as e:  # noqa: BLE001 — the first answer stands when recall fails
+        degradations.partial("memory.ask", "dated_turns_dropped", e)
         log.warning("ask when-evidence recall failed (open): %s", e)
         return []
     turns: list[DatedTurn] = []
@@ -308,7 +310,8 @@ def cue_window_bounds(
     try:
         tw = resolve_time_window(question, str(observation_date)[:10])
         _date.fromisoformat(str(observation_date)[:10])
-    except Exception:  # noqa: BLE001 — a parser miss or a bad date means no window
+    except Exception as exc:  # noqa: BLE001 — a parser miss or a bad date means no window
+        degradations.partial("memory.ask", "time_cue_unparsed", exc)
         return None
     if tw is None or not tw.bounded or tw.kind == "habitual":
         obs = _date.fromisoformat(str(observation_date)[:10])

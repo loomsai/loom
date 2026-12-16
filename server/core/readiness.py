@@ -10,6 +10,15 @@ longer than `readiness_check_timeout_s` fails.
 
 `required=False` checks are reported but never make the process unready.
 
+A startup gate (`startup=True`) is evaluated on probes, under its TTL, until it
+first passes; from then on this process answers it as passed and never runs it
+again. Only the ClickHouse ping and the migrations check are startup gates:
+ClickHouse is one store every replica shares, so a check that read it on every
+probe would take every replica out of rotation at once during an outage, when
+each request can instead answer its own retryable 503. Gate state is per
+process, and the lifespan runs the gates once before the first probe
+(`run_startup_gates`).
+
 Draining is part of readiness: on SIGTERM the process answers 503 here while
 it keeps serving for `LOOM_SHUTDOWN_READY_DELAY_S`, so the load balancer
 takes it out of rotation before its port closes.
@@ -50,6 +59,8 @@ class _Entry:
     check: Check
     required: bool
     ttl_s: float
+    startup: bool = False
+    passed: bool = False
     at: float = 0.0
     last: CheckResult | None = None
     lock: asyncio.Lock | None = None
@@ -59,9 +70,11 @@ _CHECKS: dict[str, _Entry] = {}
 _draining = False
 
 
-def register(name: str, check: Check, *, required: bool = True, ttl_s: float = 0.0) -> None:
-    """Add (or replace) the check `name`."""
-    _CHECKS[name] = _Entry(name=name, check=check, required=required, ttl_s=ttl_s)
+def register(
+    name: str, check: Check, *, required: bool = True, ttl_s: float = 0.0, startup: bool = False
+) -> None:
+    """Add (or replace) the check `name`; `startup` makes it a startup gate."""
+    _CHECKS[name] = _Entry(name=name, check=check, required=required, ttl_s=ttl_s, startup=startup)
 
 
 def names() -> list[str]:
@@ -92,21 +105,29 @@ async def _run(entry: _Entry) -> CheckResult:
 
 
 async def _cached(entry: _Entry) -> CheckResult:
+    if entry.passed:
+        return CheckResult(True)
     if entry.ttl_s <= 0:
-        return await _run(entry)
-    if entry.lock is None:
-        entry.lock = asyncio.Lock()
-    async with entry.lock:  # concurrent probes share one evaluation
-        if entry.last is None or time.monotonic() - entry.at >= entry.ttl_s:
-            entry.last = await _run(entry)
-            entry.at = time.monotonic()
-        return entry.last
+        out = await _run(entry)
+    else:
+        if entry.lock is None:
+            entry.lock = asyncio.Lock()
+        async with entry.lock:  # concurrent probes share one evaluation
+            if entry.last is None or time.monotonic() - entry.at >= entry.ttl_s:
+                entry.last = await _run(entry)
+                entry.at = time.monotonic()
+            out = entry.last
+    if entry.startup and out.ok and not entry.passed:
+        entry.passed = True
+        log.info("readiness: startup gate %s passed", entry.name)
+    return out
 
 
 @dataclass(frozen=True)
 class Readiness:
     checks: dict[str, CheckResult]
     required: frozenset[str]
+    startup: frozenset[str] = frozenset()
 
     @property
     def failing(self) -> list[str]:
@@ -124,6 +145,10 @@ class Readiness:
                 checks[name]["reason"] = r.reason
             if name not in self.required:
                 checks[name]["required"] = False
+            # How the check is evaluated, passed or not: once passed, it says nothing
+            # about the store now.
+            if name in self.startup:
+                checks[name]["startup_gate"] = True
         return {"ready": self.ready, "failing": self.failing, "checks": checks}
 
 
@@ -134,7 +159,14 @@ async def evaluate() -> Readiness:
     checks = {"draining": result(not _draining, "shutting down")}
     checks.update(zip(entries, results, strict=True))
     required = frozenset({"draining", *(n for n, e in entries.items() if e.required)})
-    return Readiness(checks=dict(sorted(checks.items())), required=required)
+    startup = frozenset(n for n, e in entries.items() if e.startup)
+    return Readiness(checks=dict(sorted(checks.items())), required=required, startup=startup)
+
+
+async def run_startup_gates() -> None:
+    """Evaluate every startup gate not yet passed, concurrently. One that fails here is
+    evaluated again on later probes."""
+    await asyncio.gather(*(_cached(e) for e in _CHECKS.values() if e.startup))
 
 
 def _reset_for_tests() -> None:

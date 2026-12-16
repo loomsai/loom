@@ -12,6 +12,7 @@ import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -19,6 +20,7 @@ import pytest
 
 from server.code.app.index import compiler_tier
 from server.code.app.index import tier_health as recorder
+from server.code.app.index.output_mask import Unmasked
 from server.code.domain.index import tier_health
 from server.workers import pass_context
 
@@ -167,6 +169,81 @@ def test_a_file_error_is_recorded_with_the_file_and_a_permission_fix() -> None:
     assert "LOOM_CODE_REPOS_SHARED_GID" in health.fix
 
 
+def _permission_fix(error: recorder.ToolOutputError) -> str:
+    """The fix a tier's record of `error` carries, as `record` writes it."""
+    health = tier_health.failed(None, "jvm", recorder.error_text(error), T0, kind=error.kind)
+    assert health.kind == "permission"
+    return health.fix
+
+
+def test_permission_fix_for_a_cache_directory(tmp_path: Path) -> None:
+    from server.code.app.index import tier_caches
+
+    cfg = SimpleNamespace(org="o", namespace="ns")
+    entry = tmp_path / "unmarked" / "o" / "ns"
+    entry.mkdir(parents=True)
+    (entry / "file").write_text("theirs")
+    (tmp_path / "linked").mkdir()
+    (tmp_path / "linked" / "o").symlink_to(tmp_path / "unmarked" / "o")
+    for root, words in (("unmarked", "did not create"), ("linked", "a link or not")):
+        with pytest.raises(recorder.ToolOutputError) as error:
+            tier_caches.ensure_entry(str(tmp_path / root), cfg, "jvm")
+        assert words in str(error.value)
+        fix = _permission_fix(error.value)
+        assert "LOOM_CODE_SCIP_JVM_CACHE" in fix and "LOOM_CODE_SCIP_GO_MODCACHE" in fix
+        assert "LOOM_CODE_REPOS_SHARED_GID" not in fix
+
+
+def test_permission_fix_for_a_path_the_tier_cannot_remove(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+
+    from server.code.app.index import tier_caches, tier_checkout
+
+    def refuse(*_args: Any, **_kwargs: Any) -> None:
+        raise PermissionError(13, "Permission denied", "b")
+
+    (tmp_path / "work").mkdir()
+    monkeypatch.setattr(shutil, "rmtree", refuse)
+    with pytest.raises(recorder.ToolOutputError) as removal:
+        tier_caches.remove_tree(tmp_path / "work")
+    clean = recorder.ToolOutputError(
+        tier_checkout._clean_refused(tmp_path, "warning: failed to remove x: Permission denied"),
+        kind="permission",
+    )
+    for error in (removal.value, clean):
+        fix = _permission_fix(error)
+        assert "chattr +i" in fix and "ownership" in fix
+        assert "LOOM_CODE_REPOS_SHARED_GID" not in fix
+
+
+def test_permission_fix_for_a_checkout_the_tier_did_not_create(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server.code.app.index import tier_checkout
+    from server.settings import settings
+    from tests.unit.code_fixtures import repo_config
+
+    monkeypatch.setattr(settings, "code_scip_checkout_dir", str(tmp_path / "loom" / "checkout"))
+    clone = tmp_path / "work" / "myrepo"
+    (clone / ".git").mkdir(parents=True)
+    (clone / "notes.txt").write_text("mine")
+    with pytest.raises(recorder.ToolOutputError) as error:
+        tier_checkout.own_checkout(
+            repo_config(scip_checkout_dir=str(clone)), clone, "jvm", fresh=False
+        )
+    fix = _permission_fix(error.value)
+    assert "scip_checkout_dir" in fix and "LOOM_CODE_REPOS_SHARED_GID" not in fix
+
+
+def test_permission_fix_otherwise() -> None:
+    text = "GitError: git fetch failed: error: cannot open '.git/FETCH_HEAD': Permission denied"
+    health = tier_health.failed(None, "fetch", text, T0)
+    assert health.kind == "permission"
+    assert "LOOM_CODE_REPOS_SHARED_GID" in health.fix
+
+
 def test_an_os_error_without_a_file_is_recorded_by_its_kind_only() -> None:
     assert recorder.error_text(ConnectionRefusedError(111, "refused by 10.0.0.1")) == (
         "ConnectionRefusedError"
@@ -190,7 +267,7 @@ def test_a_credential_fix_names_the_host_the_submodule_and_the_setting() -> None
     "secret",
     [
         "https://x-access-token:ghs_abcdefghijklmnopqrstuvwxyz0123@github.com/o/r",
-        "token ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+        "token ghp_abc" + "0" * 33,
         "Authorization: Basic eC1hY2Nlc3MtdG9rZW46c2VjcmV0",
         "github_pat_11ABCDEFG0123456789_abcdefghijklmnop",
     ],
@@ -237,10 +314,12 @@ class _StateRepo:
 
 
 @pytest.mark.asyncio
-async def test_record_writes_a_failure_clears_it_once_and_then_writes_nothing() -> None:
+async def test_record_writes_each_change_of_state_once() -> None:
     repo = _StateRepo()
-    assert await recorder.record(repo, "o", "ns", "clang") is None  # healthy: no write
-    assert repo.writes == []
+    first = await recorder.record(repo, "o", "ns", "clang")  # the record counts the entry
+    assert first is not None and first.state == "ok"
+    assert await recorder.record(repo, "o", "ns", "clang") is None
+    assert len(repo.writes) == 1
     await recorder.record(repo, "o", "ns", "clang", recorder.ToolOutputError(SUBMODULE_NO_TOKEN))
     await recorder.record(repo, "o", "ns", "clang", recorder.ToolOutputError(SUBMODULE_NO_TOKEN))
     stored = json.loads(repo.state["tier_health:clang"])
@@ -252,7 +331,30 @@ async def test_record_writes_a_failure_clears_it_once_and_then_writes_nothing() 
     cleared = await recorder.record(repo, "o", "ns", "clang")
     assert cleared is not None and cleared.state == "ok"
     assert await recorder.record(repo, "o", "ns", "clang") is None
-    assert len(repo.writes) == 3
+    assert len(repo.writes) == 4
+
+
+@pytest.mark.asyncio
+async def test_a_disk_reserve_refusal_is_recorded_as_disk_with_the_setting() -> None:
+    from server.code.app.index.disk_reserve import DiskReserveReached
+
+    repo = _StateRepo()
+    refusal = DiskReserveReached(
+        "4.0 GiB free at /cache/checkout, at or below the 5 GiB reserve "
+        "(LOOM_CODE_MIN_FREE_DISK_GB)"
+    )
+    record = await recorder.record(repo, "o", "ns", "clang_full", refusal)
+    assert record is not None and record.kind == "disk"
+    assert "/cache/checkout" in record.error and "harness" not in record.error
+    assert "LOOM_CODE_MIN_FREE_DISK_GB" in record.fix
+    unreadable = DiskReserveReached("cannot read the free space at /cache/checkout", kind="unknown")
+    record = await recorder.record(repo, "o", "ns", "clang_full", unreadable)
+    assert record is not None and record.kind == "unknown"
+    assert "readable by the user the workers run as" in record.fix
+    full = recorder.ToolOutputError("write delta.json: No space left on device")
+    record = await recorder.record(repo, "o", "ns", "scip_py_delta", full)
+    assert record is not None and record.kind == "disk"
+    assert "LOOM_CODE_MIN_FREE_DISK_GB" not in record.fix
 
 
 @pytest.mark.asyncio
@@ -406,6 +508,92 @@ def test_status_rows_carry_each_recorded_tier_with_its_own_lag() -> None:
     assert rows["ingest"].state == "ok" and rows["ingest"].lag_commits == 0
 
 
+@pytest.mark.parametrize(
+    ("storage", "shown"), [("chdb", ["clang"]), ("clickhouse", ["clang", "python"])]
+)
+def test_lite_status_and_as_of_leave_out_a_tier_it_switched_off(
+    monkeypatch: pytest.MonkeyPatch, storage: str, shown: list[str]
+) -> None:
+    from server.code.app.common import failing_tiers
+    from server.code.app.index_status import tier_health_rows
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "storage", storage)
+    monkeypatch.setattr(settings, "code_scip_py_delta_enabled", False)
+    state = _state(
+        **{
+            f"tier_health:{tier}": tier_health.failed(None, tier, "harness exit 1: x", T0).to_json()
+            for tier in ("python", "clang")
+        }
+    )
+    assert sorted(r["tier"] for r in failing_tiers(state, None)) == shown
+    assert sorted(r.tier for r in tier_health_rows(state, {})) == shown
+
+
+def test_each_compiler_tier_is_written_by_a_switched_worker() -> None:
+    """`switched_off_tiers` hides a compiler tier's records by its writer's switch, so
+    each compiler tier's writer is one of the switches Lite and the chart turn off."""
+    from server.observability.problems import COMPILER_TIER_SWITCHES
+
+    tiers = (*tier_health.COMPILER_TIERS, "clang_full")
+    assert [tier for tier in tiers if tier not in recorder.RECORDED_BY] == []
+    assert recorder.RECORDED_BY["jvm"] == "code_scip_jvm_delta"
+    switches = {f"{recorder.RECORDED_BY[tier]}_enabled" for tier in tiers}
+    assert switches == set(COMPILER_TIER_SWITCHES)
+
+
+def test_every_compiler_tier_whose_worker_is_off_is_switched_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On Lite every compiler tier whose worker is off is switched off, and its records
+    are hidden, the jvm tier's with them; a server switches none off."""
+    from server.workers import registry
+
+    monkeypatch.setattr(registry, "enabled_worker_names", lambda: [])
+    monkeypatch.setattr(registry, "runs_nowhere_else", lambda: True)
+    off = recorder.switched_off_tiers()
+    assert {"clang", "clang_full", "go", "python", "typescript", "jvm"} <= off
+    monkeypatch.setattr(registry, "enabled_worker_names", lambda: ["code_scip_jvm_delta"])
+    assert "jvm" not in recorder.switched_off_tiers()
+    monkeypatch.setattr(registry, "runs_nowhere_else", lambda: False)
+    assert recorder.switched_off_tiers() == frozenset()
+
+
+def test_a_jvm_note_is_unavailable_with_its_own_kind_reason_owner_and_fix() -> None:
+    error = "./ (gradle: not built by this Loom version)"
+    note = tier_health.unavailable(None, "jvm", error, T0, kind="jvm_not_built")
+    assert (note.state, note.kind, note.error) == ("unavailable", "jvm_not_built", error)
+    assert not note.failing and note.failed_passes == 0
+    assert tier_health.REASONS["jvm_not_built"] == "no build root built"
+    assert tier_health.OWNER_BY_KIND["jvm_not_built"] == "tenant"
+    assert note.fix.startswith("No build root of this repository built")
+    assert "Gradle and sbt roots are not built by this Loom version" in note.fix
+    assert note.fix.endswith("The note clears at the first pass that builds a root.")
+    assert tier_health.parse("jvm", note.to_json()) == note
+    # a note without a kind is still a dependency the tier cannot fetch
+    go = tier_health.unavailable(None, "go", "m: go mod download failed", T0)
+    assert go.kind == "dependency_unavailable"
+
+
+def test_a_note_keeps_its_since_until_its_kind_changes() -> None:
+    first = tier_health.unavailable(None, "jvm", "./ (x)", T0, kind="jvm_not_built")
+    later = T0 + timedelta(hours=1)
+    same = tier_health.unavailable(first, "jvm", "./ (y)", later, kind="jvm_not_built")
+    assert same.failing_since == first.failing_since
+    assert same.last_failed_at == later.isoformat(timespec="seconds")
+    other = tier_health.unavailable(same, "jvm", "m: download failed", later)
+    assert other.kind == "dependency_unavailable"
+    assert other.failing_since == later.isoformat(timespec="seconds")
+
+
+@pytest.mark.asyncio
+async def test_note_unavailable_writes_a_note_of_another_kind_with_the_same_text() -> None:
+    repo = _StateRepo()
+    await recorder.note_unavailable(repo, "o", "ns", "jvm", "./ (x)")
+    await recorder.note_unavailable(repo, "o", "ns", "jvm", "./ (x)", kind="jvm_not_built")
+    assert tier_health.parse("jvm", repo.state["tier_health:jvm"]).kind == "jvm_not_built"
+
+
 def test_a_fix_names_the_repository_url_over_a_bare_host() -> None:
     text = (
         "fatal: could not read Username for 'https://github.com': terminal prompts disabled\n"
@@ -488,7 +676,7 @@ async def test_a_checkout_the_worker_cannot_search_is_not_the_tiers_failure(
             result = await _run_tier("server.code.workers.scip_full", repo, not_due)
     finally:
         checkout.chmod(0o700)
-    assert "tier_health:clang_full" not in repo.state
+    assert tier_health.parse("clang_full", repo.state["tier_health:clang_full"]).state == "ok"
     assert result.errors == []
 
 
@@ -574,7 +762,7 @@ async def test_the_ingest_pass_writes_its_outcomes_at_its_end(
     with patch("server.code.store.index.CodeRepo", return_value=repo):
         await ingest_pass.run_pass()
     assert tier_health.parse("fetch", repo.state["tier_health:fetch"]).kind == "network"
-    assert "tier_health:ingest" not in repo.state  # ok over no record: nothing to write
+    assert tier_health.parse("ingest", repo.state["tier_health:ingest"]).state == "ok"
 
 
 def test_as_of_counts_a_compiler_tiers_lag_from_the_published_status() -> None:
@@ -634,7 +822,7 @@ async def test_an_entry_the_budget_cut_is_not_recorded_healthy() -> None:
 
     await ingest_pass._run_leg(result, spent, [served, cut], "walk", never)
     assert result.unserved == {("o", "code-x"), ("o", "code-y")}
-    assert result.resume == "code-x:walk"  # the next pass starts at the first
+    assert result.resume == "o/code-x:walk"  # the next pass starts at the first
 
 
 @pytest.mark.asyncio
@@ -708,12 +896,13 @@ class _FullArgs:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["harness", "error", "lease_lost", "ok"])
+@pytest.mark.parametrize("outcome", ["harness", "disk", "error", "lease_lost", "ok"])
 async def test_scip_full_records_the_full_run(
-    outcome: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    outcome: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture
 ) -> None:
     from server.cli import code_scip
     from server.code.app.index import compiler_tier, scip_full
+    from server.code.app.index.disk_reserve import DiskReserveReached
     from server.code.app.index.entry_lock import EntryLockLost
 
     for d in ("checkout", "repo.git"):
@@ -729,6 +918,9 @@ async def test_scip_full_records_the_full_run(
     monkeypatch.setattr(compiler_tier, "unsandboxed_skip", lambda *_a, **_k: "")
     raised = {
         "harness": scip_full.FullIndexFailed(1, "cmake failed"),
+        "disk": DiskReserveReached(
+            "4.0 GiB free at /cache, at or below the 5 GiB reserve (LOOM_CODE_MIN_FREE_DISK_GB)"
+        ),
         "error": recorder.ToolOutputError("git submodule failed: Could not resolve host: h"),
         "lease_lost": EntryLockLost("entry lease lost"),
     }.get(outcome)
@@ -739,13 +931,19 @@ async def test_scip_full_records_the_full_run(
         return type("Stats", (), {"model_dump": lambda self: {}})(), ""
 
     monkeypatch.setattr(scip_full, "full_index", full_index)
+    notes: dict[str, Any] = {}
+    monkeypatch.setattr(code_scip, "_note", lambda **kw: notes.update(kw))
     repo = _StateRepo({"git_head": "b" * 40, "tier_health:clang_full": FAILING_FULL})
     with patch("server.code.store.index.CodeRepo", return_value=repo):
         if outcome in ("error", "lease_lost"):
             with pytest.raises(type(raised)):
                 await code_scip._scip_full_locked(_FullArgs(), "o", "ns", _Cfg())
         else:
-            await code_scip._scip_full_locked(_FullArgs(), "o", "ns", _Cfg())
+            code = await code_scip._scip_full_locked(_FullArgs(), "o", "ns", _Cfg())
+            assert code == (0 if outcome == "ok" else 1)
+    if outcome == "disk":
+        assert "stopped: 4.0 GiB free at /cache" in capsys.readouterr().err
+        assert notes["stopped"] == "disk"
     health = tier_health.parse("clang_full", repo.state["tier_health:clang_full"])
     assert health is not None
     if outcome == "lease_lost":
@@ -754,7 +952,7 @@ async def test_scip_full_records_the_full_run(
         assert not health.failing
     else:
         assert health.failed_passes == 2
-        assert health.kind == {"harness": "harness", "error": "network"}[outcome]
+        assert health.kind == {"harness": "harness", "disk": "disk", "error": "network"}[outcome]
 
 
 @pytest.mark.parametrize(
@@ -836,7 +1034,7 @@ async def test_apply_delta_records_the_apply_not_the_callers_input(
     if outcome != "missing":
         path.write_text("{" if outcome == "bad" else json.dumps({"commit": "a" * 40}))
 
-    async def apply(*_: Any) -> Any:
+    async def apply(*_: Any, **__: Any) -> Any:
         if outcome == "boom":
             raise RuntimeError("clickhouse down")
         return scip_delta.ScipApplyStats()
@@ -962,7 +1160,8 @@ def test_a_recorded_error_keeps_tool_output_and_cuts_any_other_text() -> None:
 
     driver = RuntimeError("Code: 210. Connection refused (ch-internal-7:9440) INSERT INTO x")
     assert health_app.error_text(driver) == "RuntimeError"
-    harness = compiler_tier.harness_failure(2, SUBMODULE_NO_TOKEN)
+    printed = Unmasked(SUBMODULE_NO_TOKEN.encode())
+    harness = compiler_tier.harness_failure(2, SUBMODULE_NO_TOKEN, printed)
     assert SUBMODULE_NO_TOKEN in health_app.error_text(harness)
     assert SUBMODULE_NO_TOKEN in health_app.error_text(GitError(SUBMODULE_NO_TOKEN))
 
@@ -972,3 +1171,220 @@ async def test_a_failed_git_step_keeps_its_output_for_the_record(tmp_path: Path)
     with pytest.raises(Exception) as ei:
         await compiler_tier.git(tmp_path, "rev-parse", "HEAD")
     assert "rev-parse" in recorder.error_text(ei.value)
+
+
+# --- the JVM tier's failure kinds -----------------------------------------------------
+
+_JVM_CLOSING = "jvm harness: a build failed — nothing written, the window retries"
+_EXIT_LINES = (
+    ">> jvm build failed: ./ (exit 152: a process used its CPU time limit, "
+    "LOOM_CODE_SANDBOX_CPU_SECONDS)",
+    ">> jvm build failed: ./ (exit 137: killed, often out of memory; "
+    "LOOM_CODE_SCIP_JVM_HEAP_MB, LOOM_CODE_SANDBOX_MEMORY_MB)",
+)
+
+
+# what a build prints before its failure, with the tree's path as the tools print it
+_JVM_PROGRESS = "".join(f"[INFO] Compiling /work/tree/src/main/java/F{n}.java\n" for n in range(40))
+
+
+def _jvm_output(*failed: tuple[str, str]) -> str:
+    """The JVM harness's output as `print_failures` prints it: for each failed root, the
+    last 40 lines of its log, then its fixed line; the closing line after the last."""
+    parts = []
+    for log, line in failed:
+        parts += [*(_JVM_PROGRESS + log).splitlines()[-40:], line]
+    return "\n".join([*parts, _JVM_CLOSING]) + "\n"
+
+
+def _jvm_record(out: str) -> tier_health.TierHealth:
+    """The record the worker writes for the harness exit that printed `out`."""
+    from server.code.app.index import tier_health as health_app
+
+    err = compiler_tier.harness_failure(1, out, Unmasked(out.encode()))
+    return tier_health.failed(None, "jvm", health_app.error_text(err), T0, kind=err.kind)
+
+
+def _jvm_cases() -> list[tuple[str, str]]:
+    """Each log of test_jvm_roots.py with the fixed line `failure` prints for it, and the
+    sandbox limits' lines over a Maven log."""
+    from tests.unit.test_jvm_roots import FAILED_LOGS, MAVEN_COMPILE
+
+    return [*FAILED_LOGS.values(), *((MAVEN_COMPILE, line) for line in _EXIT_LINES)]
+
+
+def _without_marker(line: str) -> str:
+    return line.split(": ", 1)[1]
+
+
+def test_jvm_error_line_from_the_kept_record() -> None:
+    """The record keeps 600 characters, which hold the last fixed line: the error line is
+    that line after its marker, the root, the why and the cause the harness read."""
+    for log, line in _jvm_cases():
+        rec = _jvm_record(_jvm_output((log, line)))
+        assert rec.kind == ("jvm_dependency" if "dependencies unavailable" in line else "jvm_build")
+        assert len(rec.error) == tier_health.ERROR_CHARS
+        assert line in rec.error
+        expected = _without_marker(line)
+        if len(expected) > tier_health.ERROR_LINE_CHARS:
+            expected = "…" + expected[-(tier_health.ERROR_LINE_CHARS - 1) :]
+        assert tier_health.error_line(rec.kind, rec.error) == expected
+        assert "/work/tree" not in tier_health.error_line(rec.kind, rec.error)
+
+
+def test_jvm_fix_agrees_between_the_record_and_the_banner() -> None:
+    """The stored fix reads the whole output, the problems banner the kept record: both
+    hold the same last fixed line, so the fixes are one."""
+    for log, line in _jvm_cases():
+        rec = _jvm_record(_jvm_output((log, line)))
+        assert tier_health.fix_for(rec.kind, rec.error, name_where=False) == rec.fix
+
+
+def test_jvm_kind_with_two_roots() -> None:
+    from tests.unit.test_jvm_roots import MAVEN_COMPILE, MAVEN_DEPENDENCY
+
+    build = (MAVEN_COMPILE, ">> jvm build failed: a: [ERROR] a/App.java:[1,1] cannot find symbol")
+    dependency = (
+        MAVEN_DEPENDENCY,
+        ">> jvm dependencies unavailable: b: [ERROR] Could not transfer",
+    )
+    rec = _jvm_record(_jvm_output(build, dependency))
+    assert rec.kind == "jvm_dependency"
+    assert tier_health.error_line(rec.kind, rec.error) == "b: [ERROR] Could not transfer"
+    assert rec.fix == tier_health.fix_for("jvm_dependency", "")
+    assert rec.fix.startswith("The build could not download a dependency or plugin")
+
+
+def test_jvm_kind_is_the_last_fixed_lines() -> None:
+    """A failed root's log tail comes before its fixed line and can hold a line that reads
+    as a fixed line: the last fixed line gives the kind, as it gives the error line."""
+    from tests.unit.test_jvm_roots import MAVEN_COMPILE, MAVEN_COMPILE_LINE
+
+    forged = f"{MAVEN_COMPILE}>> jvm dependencies unavailable: x\n"
+    rec = _jvm_record(_jvm_output((forged, MAVEN_COMPILE_LINE)))
+    assert rec.kind == "jvm_build"
+    assert tier_health.error_line(rec.kind, rec.error) == _without_marker(MAVEN_COMPILE_LINE)
+    assert rec.fix.startswith("The repository's build failed")
+    out = f">> jvm build failed: x\n>> jvm dependencies unavailable: ./: y\n{_JVM_CLOSING}\n"
+    assert tier_health.classify(out) == "jvm_dependency"
+
+
+def test_jvm_kinds_win_over_later_kinds() -> None:
+    """A build's log tail comes before the fixed lines and can read as any later kind;
+    a full disk stays the disk."""
+    refused = "Connection refused\n>> jvm dependencies unavailable: ./: Could not GET 'x'\n"
+    assert tier_health.classify(refused) == "jvm_dependency"
+    built = "fatal: could not read Username for 'https://h'\n>> jvm build failed: ./: x\n"
+    assert tier_health.classify(built) == "jvm_build"
+    for marker in (">> jvm build failed: ./", ">> jvm dependencies unavailable: ./"):
+        assert tier_health.classify(f"No space left on device\n{marker}: x\n") == "disk"
+
+
+@pytest.mark.parametrize(
+    ("why", "names"),
+    [
+        ("exit 152: a process used its CPU time limit", ["LOOM_CODE_SANDBOX_CPU_SECONDS"]),
+        (
+            "exit 137: killed, often out of memory",
+            ["LOOM_CODE_SCIP_JVM_HEAP_MB", ".mvn/jvm.config", "lowers it there"],
+        ),
+        ("a JVM ran out of heap", ["LOOM_CODE_SCIP_JVM_HEAP_MB", ".mvn/jvm.config", "raises"]),
+        ("a JVM could not reserve its memory", ["LOOM_CODE_SANDBOX_MEMORY_MB"]),
+        ("a JVM the build started was killed", ["the javac Maven forks"]),
+        ("a thread could not start", ["LOOM_CODE_SANDBOX_MAX_PIDS"]),
+        ("the build asks for a JDK the tier does not have", ["LOOM_CODE_SCIP_JVM_BIN_DIR"]),
+        (
+            "semanticdb-scalac has no release for this Scala version",
+            ["the plugin's version in the pom"],
+        ),
+        (
+            "com.acme:core is built in this repository, not by this root's default build",
+            ["the root's default build"],
+        ),
+    ],
+)
+def test_jvm_fix_by_why(why: str, names: list[str]) -> None:
+    """Each why the harness writes has its own fix, naming the side that acts and what
+    it changes; the why counts right after the root, not in the cause after it."""
+    cause = "[ERROR] (a JVM ran out of heap) in a test name"
+    fix = tier_health.fix_for(
+        "jvm_build", f"log\n>> jvm build failed: app ({why}): {cause}\n{_JVM_CLOSING}"
+    )
+    for name in names:
+        assert name in fix
+    assert fix.endswith("retries every pass.")
+    without_why = tier_health.fix_for("jvm_build", f">> jvm build failed: app: {cause}\n")
+    assert without_why.startswith("The repository's build failed")
+    assert fix != without_why
+
+
+def test_jvm_fix_without_a_why_is_the_builds() -> None:
+    """A why counts only at the line's first ` (`, before any `: `: a why's words in the
+    cause, or after a directory that holds ` (`, leave the build's fix."""
+    for line in (
+        ">> jvm build failed: app: [ERROR] cannot find symbol",
+        ">> jvm build failed: app (scip-java wrote no index)",
+        ">> jvm build failed: app: [ERROR] (a JVM ran out of heap) x",
+        ">> jvm build failed: app: [ERROR] x (a JVM ran out of heap)",
+        ">> jvm build failed: mods (old): [ERROR] (a JVM ran out of heap) x",
+    ):
+        fix = tier_health.fix_for("jvm_build", line)
+        assert fix.startswith("The repository's build failed: the error names the root")
+
+
+def test_jvm_fix_whys_are_the_harness_words() -> None:
+    """The fixes read the whys in the words `jvm_roots.py failure` writes them."""
+    from tests.unit.test_jvm_roots import jvm_roots
+
+    whys = [why for why, _ in jvm_roots._WORDS]
+    whys += list(jvm_roots.EXIT_WHYS.values()) + [f"g:a {jvm_roots.SIBLING_WHY}"]
+    generic = tier_health.fix_for("jvm_build", ">> jvm build failed: a: x")
+    fixes = {tier_health.fix_for("jvm_build", f">> jvm build failed: a ({why}): x") for why in whys}
+    assert generic not in fixes
+    assert len(fixes) == len(whys)
+
+
+def test_jvm_kinds_owners_and_reasons() -> None:
+    assert tier_health.REASONS["jvm_build"] == "JVM build failed"
+    assert tier_health.REASONS["jvm_dependency"] == "JVM dependency unavailable"
+    assert tier_health.REASONS["jvm_partly_built"] == "some sources not built"
+    assert tier_health.OWNER_BY_KIND["jvm_build"] == "tenant"
+    assert tier_health.OWNER_BY_KIND["jvm_partly_built"] == "tenant"
+    assert tier_health.OWNER_BY_KIND["jvm_dependency"] == "shared"
+
+
+def test_jvm_fixed_line_stays_in_the_classified_tail() -> None:
+    """A reactor of sixty modules keeps the fixed line in the tail the worker classifies."""
+    blocks = "".join(
+        f"[INFO] Building mod-{n} 1.0 [{n}/60]\n"
+        f"[INFO] --- maven-compiler-plugin:3.11.0:compile (default-compile) @ mod-{n} ---\n"
+        "[INFO] Compiling 12 source files with javac [debug target 17] to target/classes\n"
+        for n in range(1, 61)
+    )
+    error = (
+        "[ERROR] Failed to execute goal org.apache.maven.plugins:maven-compiler-plugin:3.11.0"
+        ":compile (default-compile) on project mod-60: Compilation failure"
+    )
+    out = f"{blocks}{error}\n>> jvm build failed: ./: {error}\n{_JVM_CLOSING}\n"
+    assert tier_health.classify(out[-compiler_tier.HARNESS_TAIL_CHARS :]) == "jvm_build"
+
+
+def test_partly_built_note() -> None:
+    error = "g (gradle: not built by this Loom version)"
+    note = tier_health.unavailable(None, "jvm", error, T0, kind="jvm_partly_built")
+    assert (note.state, note.kind, note.error) == ("unavailable", "jvm_partly_built", error)
+    assert not note.failing and note.failed_passes == 0
+    assert tier_health.owner(note.kind) == "tenant"
+    assert tier_health.reason(note.kind) == "some sources not built"
+    assert note.fix.startswith("Part of this repository was not built")
+    assert "Gradle and sbt roots are not built by this Loom version" in note.fix
+    assert note.fix.endswith("The note clears at the first pass that leaves no source out.")
+    later = T0 + timedelta(hours=1)
+    after = tier_health.unavailable(
+        tier_health.unavailable(None, "jvm", "./ (x)", T0, kind="jvm_not_built"),
+        "jvm",
+        error,
+        later,
+        kind="jvm_partly_built",
+    )
+    assert after.failing_since == later.isoformat(timespec="seconds")

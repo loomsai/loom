@@ -27,6 +27,7 @@ permissions:
 env:
   PYTHON_VERSION: "3.12"
   NODE_VERSION: "22"
+  RUST_CODEGEN_VERSION: "1.85.1"
   # The Python jobs install the exact versions in uv.lock with this uv.
   UV_VERSION: "0.12.19"
 
@@ -56,16 +57,20 @@ jobs:
     timeout-minutes: 10
     outputs:
       image: ${{ steps.resolve.outputs.image }}
+      oldest_image: ${{ steps.resolve.outputs.oldest_image }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # `latest` moves; every job of this run takes the release it names now.
+      # `latest` moves; every job of this run takes the release it names now, and
+      # integration-oldest the newest patch release of the oldest minor Loom runs on.
       # Assigned first: a failed lookup then fails the step instead of writing "image=".
       - id: resolve
         run: |
           image=$(bash dev/clickhouse_release.sh)
+          oldest_image=$(bash dev/clickhouse_release.sh oldest)
           echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "oldest_image=$oldest_image" >> "$GITHUB_OUTPUT"
 
   lint:
     needs: validate-ref
@@ -80,17 +85,33 @@ jobs:
         id: python
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
-          enable-cache: true
-          cache-dependency-glob: uv.lock
+          enable-cache: false
       - name: Install Loom from uv.lock (dev, code extras)
+        env:
+          PYTHON_PATH: ${{ steps.python.outputs.python-path }}
         run: |
-          uv sync --locked --python "${{ steps.python.outputs.python-path }}" --extra dev --extra code
+          uv sync --locked --python "${PYTHON_PATH}" --extra dev --extra code
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - name: ruff
-        run: ruff check server extractor sdk/python tests scripts .claude
+        run: ruff check server extractor sdk/python tests scripts .claude examples/software_factory
+      - name: Install Rust formatter for generated contracts
+        run: |
+          rustup toolchain install "$RUST_CODEGEN_VERSION" --profile minimal --component rustfmt
+          rustup override set "$RUST_CODEGEN_VERSION"
+      - name: generated Rust contracts are current
+        run: |
+          python scripts/codegen/sdk_rust_gen.py --check
+          python scripts/codegen/sdk_rust_gen.py --fixtures --check
+      - name: Install Go formatter for generated contracts
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.5"
+          cache: false
+      - name: generated Go contracts are current
+        run: python scripts/codegen/sdk_go_gen.py --check
       - name: ruff format
         run: ruff format --check .
       # The Python SDK's op table, TypedDicts and per-op client are generated
@@ -101,11 +122,27 @@ jobs:
           python scripts/codegen/sdk_py_gen.py --check
           python scripts/codegen/sdk_py_client_gen.py --check
           python scripts/codegen/sdk_py_admin_gen.py --check
+      # The SDK's copy of the section split, by which `loom docs stale` hashes a
+      # checkout's section as the server does, is the server module byte for byte.
+      - name: generated loom/_section_split.py is current
+        run: python scripts/codegen/sdk_section_split.py --check
+      # The plugins' copy of the `loom pr decisions` lines is generated from
+      # sdk/python/loom/pr_lines.py; a change to a line must regenerate it.
+      - name: plugin copy of the pr decisions lines is current
+        run: python scripts/codegen/pr_lines.py --check
       # The Codex plugin's hook scripts, library and skills are copies of the
       # Claude Code plugin's; a change to one must be synced. The check compares
       # bytes and the executable bit.
       - name: codex plugin copies are current (bytes and executable bit)
         run: python scripts/codegen/agent_plugin_sync.py --check
+      # The standalone skill bundles are the plugin's memory, code and status
+      # skills made portable; a change to one of those skills must regenerate them.
+      - name: standalone skill bundles are current
+        run: python scripts/codegen/standalone_skills.py --check
+      # The skills the MCP transport serves are generated from the Claude Code
+      # plugin's; a change to one of those must regenerate them.
+      - name: served skills are current
+        run: python scripts/codegen/served_skills.py --check
       # docs/reference/ (configuration and the generated tables) and
       # server/operations/reach_manifest.py are generated too; the unit suite
       # checks them, this step fails faster.
@@ -115,6 +152,10 @@ jobs:
           python scripts/codegen/settings_schema.py --check
           python scripts/codegen/docs_reference.py --check
           python scripts/codegen/op_reach_census.py --check
+      # The invisible-character ranges the dashboard and SDK ports test against are
+      # generated from server/core/invisible_chars.py.
+      - name: invisible-character fixture is current
+        run: python scripts/codegen/invisible_chars.py --check
       # The SDK ships py.typed: it is type-checked strictly
       # on its own, apart from the server's ratchet below.
       - name: mypy --strict on the Python SDK
@@ -146,8 +187,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The part count, 6, is also in docs/development/testing.md's unit row and
-        # the loom-investigate-ci row.
+        # Patch coverage and the unit test instructions also use this part count.
         part: [1, 2, 3, 4, 5, 6]
     env:
       LOOM_CLICKHOUSE_IMAGE: ${{ needs.clickhouse.outputs.image }}
@@ -163,17 +203,19 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
       # Node runs the TypeScript SDK's credentials beside the Python SDK's
       # (test_sdk_ts_credentials_compat.py).
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+          package-manager-cache: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
-          enable-cache: true
-          cache-dependency-glob: uv.lock
+          enable-cache: false
       - name: Install Loom from uv.lock (dev, code extras)
+        env:
+          PYTHON_PATH: ${{ steps.python.outputs.python-path }}
         run: |
-          uv sync --locked --python "${{ steps.python.outputs.python-path }}" --extra dev --extra code
+          uv sync --locked --python "${PYTHON_PATH}" --extra dev --extra code
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - name: Fetch origin/main for the migration-number check
         run: git fetch --no-tags --depth=1 origin +refs/heads/main:refs/remotes/origin/main
@@ -190,17 +232,44 @@ jobs:
           clickhouse local --query "SELECT version()"
       # Random order over one worker per core, so a test that depends on another
       # fails here; reproduce a failure as tests/README.md describes.
+      - name: Install the native worker debugger
+        if: matrix.part == 3
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y gdb
+      - name: Prepare native diagnostic core policy
+        if: matrix.part == 3
+        env:
+          NATIVE_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          NATIVE_JOB_CONTAINER_ID: ${{ job.container.id }}
+        run: |
+          test "$NATIVE_RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          test -z "$NATIVE_JOB_CONTAINER_ID"
+          sudo sysctl -w kernel.core_pattern=core
+          test "$(cat /proc/sys/kernel/core_pattern)" = core
+      - name: Check native worker transport and termination
+        if: matrix.part == 3
+        run: |
+          ulimit -S -c 0
+          python -m tests.unit.test_native_worker --mechanism
       - name: pytest unit (this part, random order)
         env:
+          SHARD_PART: ${{ matrix.part }}
           LOOM_TEST_SHARD: ${{ matrix.part }}/${{ strategy.job-total }}
           COVERAGE_FILE: .coverage.unit-${{ matrix.part }}
         run: |
-          SEED="${{ github.run_id }}${{ github.run_attempt }}"
+          SEED="${GITHUB_RUN_ID}${GITHUB_RUN_ATTEMPT}"
           echo "pytest-randomly seed: $SEED"
+          NATIVE_ARGS=()
+          if [ "${SHARD_PART}" = 3 ]; then
+            ulimit -S -c 0
+            NATIVE_ARGS=(--native-worker-signatures)
+          fi
           pytest tests/unit -vv -n auto -p randomly -p tests._worker_status --randomly-seed="$SEED" --durations=15 \
-            -o faulthandler_timeout=300 \
+            "${NATIVE_ARGS[@]}" \
             --cov=server --cov=sdk/python/loom --cov-branch --cov-report= \
-            --junitxml=junit-unit-${{ matrix.part }}.xml
+            --junitxml="junit-unit-${SHARD_PART}.xml"
       # Also after a failure: the failing part's test times are what a reader needs.
       - name: Upload this part's coverage data and test times
         if: always()
@@ -229,29 +298,21 @@ jobs:
         id: python
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
-          enable-cache: true
-          cache-dependency-glob: uv.lock
+          enable-cache: false
       - name: Install Loom from uv.lock (dev, code extras)
+        env:
+          PYTHON_PATH: ${{ steps.python.outputs.python-path }}
         run: |
-          uv sync --locked --python "${{ steps.python.outputs.python-path }}" --extra dev --extra code
+          uv sync --locked --python "${PYTHON_PATH}" --extra dev --extra code
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
-      - name: Download the parts' coverage data and test times
+      - name: Download the parts' coverage data
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: coverage-unit-*
           merge-multiple: true
-      # This run's seconds per test file, the weights the next split balances by
-      # when committed as tests/shard_weights.json (tests/_shards.py).
-      - name: Shard weights from this run
-        run: python -m tests._shards junit-unit-*.xml
-      - name: Upload shard weights
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: shard-weights
-          path: tests/shard_weights.json
       # One data file per part, measured in the same checkout path, so they combine
       # into the totals one run over the whole suite measures.
       - name: Combine coverage (floor 40%)
@@ -266,7 +327,14 @@ jobs:
         run: python -m tests.inventory.coverage_floors coverage.json
       # The published benchmark harnesses' scoring and dataset readers.
       - name: pytest bench harnesses
-        run: pytest bench -q -p randomly --randomly-seed="${{ github.run_id }}${{ github.run_attempt }}"
+        run: pytest bench -q -p randomly --randomly-seed="${GITHUB_RUN_ID}${GITHUB_RUN_ATTEMPT}"
+      - name: Offline software factory contracts
+        env:
+          PYTHON_PATH: ${{ steps.python.outputs.python-path }}
+        run: |
+          uv venv --python "${PYTHON_PATH}" .factory-venv
+          uv pip install --python .factory-venv/bin/python --require-hashes -r examples/software_factory/harbor/requirements.txt
+          PYTHONPATH="$PWD/sdk/python:$PWD" .factory-venv/bin/python -m unittest discover -s examples/software_factory/tests -t . -v
       # The generic ingest script's dry run goes through this checkout's CLI.
       - name: generic integration sample
         run: PYTHON=python bash integrations/generic/test.sh
@@ -276,6 +344,56 @@ jobs:
         with:
           name: coverage-xml
           path: coverage.xml
+
+  python-patch-coverage:
+    name: Python changed-line coverage (report only)
+    needs: [validate-ref, unit]
+    if: >-
+      github.event_name == 'pull_request' && !cancelled() &&
+      needs.validate-ref.result == 'success' &&
+      (needs.unit.result == 'success' || needs.unit.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      - name: Download the parts' coverage data
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: coverage-unit-*
+          merge-multiple: true
+      - name: Combine and export the Python coverage data
+        run: |
+          parts=(.coverage.unit-{1..6})
+          for part in "${parts[@]}"; do
+            test -s "$part"
+          done
+          coverage_package=$(python3 - <<'PY'
+          import tomllib
+          with open("uv.lock", "rb") as lock:
+              packages = tomllib.load(lock)["package"]
+          version = next(package["version"] for package in packages if package["name"] == "coverage")
+          print(f"coverage=={version}")
+          PY
+          )
+          uvx --python "$PYTHON_VERSION" --from "$coverage_package" coverage combine "${parts[@]}"
+          # Coverage can skip unreadable data without failing the combine.
+          for part in "${parts[@]}"; do
+            test ! -e "$part"
+          done
+          uvx --python "$PYTHON_VERSION" --from "$coverage_package" coverage lcov -o "$RUNNER_TEMP/python.lcov"
+      - name: Report Python changed-line coverage
+        uses: ClickHouse/loom/.github/actions/patch-coverage@63aa00bd388a5636573edaa5b10f34224785e018
+        with:
+          component: Python server and SDK
+          report: ${{ runner.temp }}/python.lcov
 
   sandbox:
     needs: validate-ref
@@ -292,14 +410,15 @@ jobs:
         id: python
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
-          enable-cache: true
-          cache-dependency-glob: uv.lock
+          enable-cache: false
       - name: Install Loom from uv.lock (dev, code extras)
+        env:
+          PYTHON_PATH: ${{ steps.python.outputs.python-path }}
         run: |
-          uv sync --locked --python "${{ steps.python.outputs.python-path }}" --extra dev --extra code
+          uv sync --locked --python "${PYTHON_PATH}" --extra dev --extra code
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       # prlimit comes with util-linux. Ubuntu 24.04 restricts unprivileged user
       # namespaces through AppArmor; the sandbox needs them.
@@ -309,10 +428,13 @@ jobs:
           sudo apt-get install -y --no-install-recommends bubblewrap util-linux
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           bwrap --unshare-user --ro-bind / / true
-      - name: pytest hostile sandbox suite
+      # The runner image's Maven and JDK: a JVM build compiles inside the sandbox.
+      - name: Check Maven and a JDK
+        run: mvn -v
+      - name: pytest hostile sandbox suite and the sandboxed JVM build
         env:
           LOOM_TEST_REQUIRE_SANDBOX: "1"
-        run: pytest tests/unit/test_repo_job_sandbox_hostile.py -q -p randomly --randomly-seed="${{ github.run_id }}${{ github.run_attempt }}"
+        run: pytest tests/unit/test_repo_job_sandbox_hostile.py tests/unit/test_jvm_build.py -q -p randomly --randomly-seed="${GITHUB_RUN_ID}${GITHUB_RUN_ATTEMPT}"
 
   schema-check:
     name: schema.sql in sync with migrations
@@ -335,24 +457,25 @@ jobs:
         id: python
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
-          enable-cache: true
-          cache-dependency-glob: uv.lock
+          enable-cache: false
       - name: Install Loom from uv.lock (no extras)
+        env:
+          PYTHON_PATH: ${{ steps.python.outputs.python-path }}
         run: |
-          uv sync --locked --python "${{ steps.python.outputs.python-path }}"
+          uv sync --locked --python "${PYTHON_PATH}"
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - name: Start ClickHouse (loom config + lemmagen dictionary)
         run: bash dev/ci_start_clickhouse.sh
       - name: Apply every migration to fresh ClickHouse
-        run: python -m server.core.schema.migrate
+        run: python -m server.cli migrate
       # The ledger reader the deploy preflight relies on:
       # after applying everything, ledger ⊆ repo files, no checksum drift,
       # nothing pending — or the strict dry-run exits 1.
       - name: Ledger is a subset of the repo (strict dry-run)
-        run: python -m server.core.schema.migrate --dry-run --strict
+        run: python -m server.cli migrate --dry-run --strict
       - name: Verify schemas/schema.sql matches what migrations produce
         id: schema_current
         run: make schema-check
@@ -376,11 +499,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
+          package-manager-cache: false
       - name: Install + build frontend (build runs tsc -b internally)
         working-directory: frontend
         run: |
@@ -401,9 +523,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
       - name: install shfmt v3.10.0
         run: |
           curl -sSfL -o /usr/local/bin/shfmt https://github.com/mvdan/sh/releases/download/v3.10.0/shfmt_v3.10.0_linux_amd64
@@ -446,21 +569,26 @@ jobs:
           # Every optional object on, so each template renders at least once.
           on=(--set analyticsExport.enabled=true --set analyticsExport.bucket=ci --set analyticsExport.nameKeySecret.name=ci)
           extractor=(--set extractor.enabled=true --set secrets.extractorToken="$(openssl rand -hex 24)")
-          assistant=(--set assistant.enabled=true --set assistant.existingSecret=ci)
-          # TLS on Loom's port, which the assistant (in "all") cannot reach: its own render.
+          assistant=(--set assistant.nativeEnabled=true --set env.LOOM_ASSISTANT_PROVIDER=fake)
+          # TLS on Loom's port; native tools stay in process.
           tls=(--set tls.secretName=ci --set 'ingress.annotations.alb\.ingress\.kubernetes\.io/backend-protocol=HTTPS' --set workers.enabled=true --set networkPolicy.enabled=true "${on[@]}" "${extractor[@]}")
           all=(--set workers.enabled=true --set workers.replicaCount=2 --set autoscaling.enabled=true --set networkPolicy.enabled=true --set alerts.prometheusRule.enabled=true --set mustMatchChange.publish=ci --set cellProbe.port=8777 --set settingsFile.memory_ask_recency_weight=0.3 "${on[@]}" "${extractor[@]}" "${assistant[@]}")
           # The PrometheusRule's schema: the CRD catalog at a pinned commit.
           crd='https://raw.githubusercontent.com/datreeio/CRDs-catalog/c86448cbf1a840ca62d119259864863897c8748a/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
 
-          # The Cloud overlay layers on the EKS one.
-          for overlays in values-eks.yaml values-kind.yaml "values-eks.yaml values-clickhouse-cloud.yaml"; do
+          # The Cloud overlay layers on the EKS one; the cell overlay on both, or on the EKS one
+          # alone; the Postgres cell's on all three.
+          for overlays in values-eks.yaml values-kind.yaml "values-eks.yaml values-clickhouse-cloud.yaml" "values-eks.yaml values-clickhouse-cloud.yaml values-cell.yaml" "values-eks.yaml values-cell.yaml" "values-eks.yaml values-clickhouse-cloud.yaml values-cell.yaml values-cell-postgres.yaml"; do
             args=(--set secrets.jwtSecret="$secret")
             for overlay in $overlays; do args+=(-f "$chart/$overlay"); done
+            # A publish runs every web pod twice over, which the Postgres cell's connection
+            # budget holds at 131 pods with the analytics export on, not its 211.
+            publish=()
+            if [[ $overlays == *values-cell-postgres.yaml ]]; then publish=(--set autoscaling.maxReplicas=131); fi
             helm lint --strict "$chart" "${args[@]}"
-            helm lint --strict "$chart" "${args[@]}" "${all[@]}"
+            helm lint --strict "$chart" "${args[@]}" "${all[@]}" "${publish[@]}"
             helm template loom "$chart" "${args[@]}" | kubeconform -strict -summary -kubernetes-version 1.30.0
-            helm template loom "$chart" "${args[@]}" "${all[@]}" | kubeconform -strict -summary -kubernetes-version 1.30.0 -schema-location default -schema-location "$crd"
+            helm template loom "$chart" "${args[@]}" "${all[@]}" "${publish[@]}" | kubeconform -strict -summary -kubernetes-version 1.30.0 -schema-location default -schema-location "$crd"
             helm lint --strict "$chart" "${args[@]}" "${tls[@]}"
             helm template loom "$chart" "${args[@]}" "${tls[@]}" | kubeconform -strict -summary -kubernetes-version 1.30.0
           done
@@ -484,8 +612,6 @@ jobs:
           refused "needs analyticsExport.bucket" "${on[@]}" --set analyticsExport.bucket=
           refused "needs analyticsExport.nameKeySecret.name" "${on[@]}" --set analyticsExport.nameKeySecret.name=
           refused "expectedBucketOwner must be a quoted string" "${on[@]}" --set analyticsExport.expectedBucketOwner=123456789012
-          refused "assistant.existingSecret is required" --set assistant.enabled=true
-          refused "assistant.enabled calls Loom's port over plain HTTP" "${assistant[@]}" --set tls.secretName=ci
           refused 'set ingress.annotations."alb.ingress.kubernetes.io/backend-protocol" to HTTPS' -f "$chart/values-eks.yaml" --set tls.secretName=ci
           # The release Secret (named after the release here) and envFrom Secrets reach every pod.
           shared="is a Secret every web and workers pod loads"
@@ -507,15 +633,133 @@ jobs:
           refused "networkPolicy.egressExcept must be a list of CIDRs" --set networkPolicy.egressExcept=169.254.169.254/32
           refused "networkPolicy.egressExcept must be a list of CIDRs" --set networkPolicy.egressExcept=
           refused "networkPolicy.egressExcept must be a list of CIDRs" --set networkPolicy.egressExcept=0
+          # An existing claim needs its name.
+          refused "cache.volume existingClaim needs cache.existingClaim" --set cache.volume=existingClaim
+          # A workers existing claim needs no claim size: the template it replaces is not rendered.
+          render() { helm template loom "$chart" -f "$chart/values-kind.yaml" --set secrets.jwtSecret="$secret" "$@"; }
+          count() { grep -c -e "$1" <<<"$2" || true; }
+          render --set workers.enabled=true --set workers.claim.size= --set workers.claim.existingClaim=ci-workers >/dev/null || { echo "a workers existing claim still requires claim.size"; exit 1; }
+          # A ReadWriteOnce claim serves one pod: the server's three replicas, an autoscaled
+          # server, two workers pods and one claim for both roles are each refused.
+          claim=(--set cache.volume=existingClaim --set cache.existingClaim=ci)
+          refused "a ReadWriteOnce claim is held by one pod" "${claim[@]}"
+          # An existing claim needs autoscaling off: the HPA owns the count and every
+          # revision records the live replica count, which no bound caps, so any bound
+          # can run more than one pod on the claim.
+          refused "autoscaling must stay off with an existing claim" "${claim[@]}" --set replicaCount=1 --set autoscaling.enabled=true
+          refused "autoscaling must stay off with an existing claim" "${claim[@]}" --set replicaCount=1 --set autoscaling.enabled=true --set autoscaling.maxReplicas=1 --set autoscaling.minReplicas=1
+          refused "autoscaling must stay off with an existing claim" "${claim[@]}" --set replicaCount=1 --set autoscaling.enabled=true --set autoscaling.maxReplicas=1 --set autoscaling.minReplicas=3
+          refused "a ReadWriteOnce claim is held by one pod" --set workers.enabled=true --set workers.replicaCount=2 --set workers.claim.existingClaim=ci
+          refused "would mount the same claim" "${claim[@]}" --set replicaCount=1 --set workers.enabled=true --set workers.claim.existingClaim=ci
+          # The same name arriving as an int on one side and a string on the other is still one
+          # claim, and the refusal must name it rather than fail on the comparison.
+          refused "would mount the same claim" --set cache.volume=existingClaim --set cache.existingClaim=123 --set replicaCount=1 --set workers.enabled=true --set-string workers.claim.existingClaim=123
+          # What an existing claim renders, read off the output: the named claim and the
+          # Recreate strategy on the web Deployment that mounts it, and nothing on one that does
+          # not. The workers keep a claim per pod unless the claim is theirs, and then the
+          # template leaves the StatefulSet and the pod mounts the name.
+          out=$(render --set replicaCount=1 "${claim[@]}" --show-only templates/deployment.yaml)
+          [ "$(count 'claimName: "ci"' "$out")" = 1 ] && [ "$(count 'type: Recreate' "$out")" = 1 ] || { echo "the web Deployment does not render its claim with Recreate"; exit 1; }
+          out=$(render --show-only templates/deployment.yaml)
+          [ "$(count 'claimName:' "$out")" = 0 ] && [ "$(count 'type: Recreate' "$out")" = 0 ] || { echo "a default render mounts a claim"; exit 1; }
+          out=$(render --set workers.enabled=true --show-only templates/workers.yaml)
+          [ "$(count 'volumeClaimTemplates:' "$out")" = 1 ] && [ "$(count 'claimName:' "$out")" = 0 ] || { echo "the default workers render does not keep a claim per pod"; exit 1; }
+          out=$(render --set workers.enabled=true --set workers.claim.existingClaim=ci-workers --show-only templates/workers.yaml)
+          [ "$(count 'volumeClaimTemplates:' "$out")" = 0 ] && [ "$(count 'claimName: "ci-workers"' "$out")" = 1 ] && [ "$(count 'podManagementPolicy: Parallel' "$out")" = 1 ] || { echo "a workers existing claim does not replace the claim template"; exit 1; }
+          both=(--set replicaCount=1 "${claim[@]}" --set workers.enabled=true --set workers.claim.existingClaim=ci-workers)
+          server=$(render "${both[@]}" --show-only templates/deployment.yaml)
+          workers=$(render "${both[@]}" --show-only templates/workers.yaml)
+          [ "$(count 'claimName: "ci"' "$server")" = 1 ] && [ "$(count 'claimName:' "$server")" = 1 ] && [ "$(count 'type: Recreate' "$server")" = 1 ] && [ "$(count 'claimName: "ci-workers"' "$workers")" = 1 ] && [ "$(count 'claimName:' "$workers")" = 1 ] || { echo "each role does not mount only its own claim"; exit 1; }
+          # One replica is the property the claim needs; Recreate alone does not say it, and a
+          # two-digit count would slip past a [2-9] match.
+          out=$(render "${both[@]}" --show-only templates/deployment.yaml)
+          [ "$(count '^  replicas: ' "$out")" = "$(count '^  replicas: 1$' "$out")" ] || { echo "an accepted render puts more than one replica on a claim"; exit 1; }
+          # No HPA targets the workers pods, so their claim renders with the server autoscaled:
+          # one HPA, the claim on the workers pod, none on the server.
+          ws=(--set replicaCount=1 --set autoscaling.enabled=true --set workers.enabled=true --set workers.claim.existingClaim=ci-workers)
+          out=$(render "${ws[@]}")
+          server=$(render "${ws[@]}" --show-only templates/deployment.yaml)
+          workers=$(render "${ws[@]}" --show-only templates/workers.yaml)
+          [ "$(count 'kind: HorizontalPodAutoscaler' "$out")" = 1 ] && [ "$(count 'claimName:' "$server")" = 0 ] && [ "$(count 'claimName: "ci-workers"' "$workers")" = 1 ] || { echo "a workers claim does not render with the server autoscaled"; exit 1; }
+          # A numeric server claim and a string workers claim are two different names, not a
+          # type error: both are valid claim names on their own.
+          out=$(render --set replicaCount=1 --set cache.volume=existingClaim --set cache.existingClaim=123 --set workers.enabled=true --set-string workers.claim.existingClaim=worker-cache)
+          [ "$(count 'claimName: "123"' "$out")" = 1 ] && [ "$(count 'claimName: "worker-cache"' "$out")" = 1 ] || { echo "a numeric claim and a string claim do not render together"; exit 1; }
+          # The other way round: a string server claim beside a numeric workers claim.
+          out=$(render --set replicaCount=1 --set cache.volume=existingClaim --set-string cache.existingClaim=srv --set workers.enabled=true --set workers.claim.existingClaim=456)
+          [ "$(count 'claimName: "srv"' "$out")" = 1 ] && [ "$(count 'claimName: "456"' "$out")" = 1 ] || { echo "a string claim and a numeric claim do not render together"; exit 1; }
+          # A numeric claim name must render as a quoted string: unquoted `claimName: 123`
+          # is YAML-parsed as an int and Kubernetes rejects the Deployment's string field.
+          out=$(render --set replicaCount=1 --set cache.volume=existingClaim --set cache.existingClaim=123 --show-only templates/deployment.yaml)
+          [ "$(count 'claimName: "123"' "$out")" = 1 ] || { echo "a numeric claim name does not render as a quoted string"; exit 1; }
+          # A claim name is read in its string form: `--set cache.existingClaim=0` arrives as an
+          # int, so testing the value itself refuses a name Kubernetes accepts as "0".
+          for zero in --set --set-string; do
+            if ! out=$(render --set replicaCount=1 --set cache.volume=existingClaim $zero cache.existingClaim=0 --show-only templates/deployment.yaml 2>&1); then
+              echo "$zero cache.existingClaim=0 does not render: $out"; exit 1
+            fi
+            [ "$(count 'claimName: "0"' "$out")" = 1 ] && [ "$(count 'type: Recreate' "$out")" = 1 ] || { echo "$zero cache.existingClaim=0 does not mount claim \"0\""; exit 1; }
+          done
+          # An empty name is what "needs cache.existingClaim" means, set to "" or left unset,
+          # and a blank one is no more a name than an empty one.
+          refused "cache.volume existingClaim needs cache.existingClaim" --set replicaCount=1 --set cache.volume=existingClaim --set-string cache.existingClaim=
+          refused "cache.volume existingClaim needs cache.existingClaim" --set replicaCount=1 --set cache.volume=existingClaim --set-string "cache.existingClaim= "
+          # The workers' name is read the same way: a numeric name mounts the claim instead of
+          # leaving the claim template in place, which keeps a claim per pod and mounts nothing named.
+          if ! out=$(render --set workers.enabled=true --set workers.claim.existingClaim=0 --show-only templates/workers.yaml 2>&1); then
+            echo "a numeric workers claim does not render: $out"; exit 1
+          fi
+          [ "$(count 'volumeClaimTemplates:' "$out")" = 0 ] && [ "$(count 'claimName: "0"' "$out")" = 1 ] || { echo "a numeric workers claim does not mount the claim"; exit 1; }
+          # One claim named 0 on one side and "0" on the other is still one claim.
+          refused "would mount the same claim" --set cache.volume=existingClaim --set cache.existingClaim=0 --set replicaCount=1 --set workers.enabled=true --set workers.claim.existingClaim=0
+          refused "would mount the same claim" --set cache.volume=existingClaim --set cache.existingClaim=0 --set replicaCount=1 --set workers.enabled=true --set-string workers.claim.existingClaim=0
+          # A zero-named claim takes the same autoscaling refusal as any other claim.
+          refused "autoscaling must stay off with an existing claim" --set cache.volume=existingClaim --set cache.existingClaim=0 --set replicaCount=1 --set autoscaling.enabled=true
+          # Both mounts read the name through loom.claimName, which trims it, so the guard
+          # compares that form. The raw values can differ by surrounding whitespace while
+          # both roles render one claim name: that must be refused, and the refusal must
+          # name the trimmed name rather than the padded value.
+          padded="cache.existingClaim ci: the server and the workers would mount the same claim"
+          refused "$padded" --set cache.volume=existingClaim --set "cache.existingClaim= ci" --set replicaCount=1 --set workers.enabled=true --set-string workers.claim.existingClaim=ci
+          # Whitespace on both sides is still one claim once trimmed.
+          refused "$padded" --set cache.volume=existingClaim --set "cache.existingClaim= ci" --set replicaCount=1 --set workers.enabled=true --set-string "workers.claim.existingClaim=ci "
+          # A numeric name padded on one side is the same name in its string form too.
+          refused "would mount the same claim" --set cache.volume=existingClaim --set cache.existingClaim=123 --set replicaCount=1 --set workers.enabled=true --set-string "workers.claim.existingClaim= 123"
+          # Different names still render, each role mounting its own trimmed name.
+          if ! out=$(render --set cache.volume=existingClaim --set "cache.existingClaim= ci" --set replicaCount=1 --set workers.enabled=true --set-string "workers.claim.existingClaim=ci-workers " 2>&1); then
+            echo "two differently named claims do not render: $out"; exit 1
+          fi
+          [ "$(count 'claimName: "ci"' "$out")" = 1 ] && [ "$(count 'claimName: "ci-workers"' "$out")" = 1 ] || { echo "two differently named claims do not render as two claims"; exit 1; }
+          [ "$(count 'claimName: " ci"' "$out")" = 0 ] && [ "$(count 'claimName: "ci-workers "' "$out")" = 0 ] || { echo "a claim mounts its name with surrounding whitespace"; exit 1; }
+          echo "an existing claim renders as expected"
+          # A value `--set` types as a number is compared in its string form. A digits-only
+          # Secret name is a legal name, and trustedProxies is a string; neither aborts the render.
+          if ! render --set secrets.existingSecret=12345 >/dev/null 2>"$RUNNER_TEMP/render.err"; then
+            echo "a numeric secrets.existingSecret does not render: $(cat "$RUNNER_TEMP/render.err")"; exit 1
+          fi
+          if ! out=$(render --set ingress.enabled=true --set trustedProxies=10 2>&1); then
+            echo "a numeric trustedProxies does not render: $out"; exit 1
+          fi
+          [ "$(count 'value: "10"' "$out")" -ge 1 ] || { echo "a numeric trustedProxies is not passed on"; exit 1; }
+          refused "ingress.enabled needs trustedProxies" --set ingress.enabled=true
+          # A numeric cache.volume reaches the chart's own refusal, not Helm's comparison error.
+          refused "cache.volume must be emptyDir, ephemeral or existingClaim" --set cache.volume=1
       - name: install PyYAML for the render gates
-        run: python3 -m pip install --quiet --user pyyaml==6.0.3
+        run: |
+          python3 -m pip install --quiet --user --require-hashes --only-binary=:all: -r scripts/gates/requirements.txt
+      # A Secret name `--set` types as a number reaches Kubernetes as a string, and `0` is a name.
+      - name: Secret name
+        run: python3 -m scripts.gates.helm_secret_name
       # What the extractor's pods can be reached by and reach, read off the render.
       - name: extractor isolation
         run: python3 scripts/gates/helm_extractor_isolation.py
       # No Loom pod reaches the instance metadata service, with the policy on or off.
       - name: metadata egress
         run: python3 scripts/gates/helm_metadata_egress.py
-      # What LibreChat and its MongoDB can be reached by and reach, read off the render.
+      # The workers StatefulSet: a claim per pod, a publish without a surge, the web cache unchanged.
+      - name: workers
+        run: python3 -m scripts.gates.helm_workers
+      # Native assistant enablement adds no workload, store or network access.
       - name: assistant isolation
         run: python3 scripts/gates/helm_assistant_isolation.py
       # The Postgres authority's DSN, password, CA mount and egress, and its refusals.
@@ -526,6 +770,28 @@ jobs:
         run: python3 -m scripts.gates.helm_tls
       - name: private cell probe
         run: python3 -m scripts.gates.helm_cell_probe
+      # The cell overlay: git mirrors cloned on the workers pods only, and settings the build has.
+      - name: cell values
+        run: python3 -m scripts.gates.helm_cell_values
+      # The web pods switch every compiler tier off; the chart's list matches COMPILER_TIER_SWITCHES.
+      - name: compiler tiers off the web pods
+        run: python3 -m scripts.gates.helm_compiler_tiers
+      # The alert rules: one PrometheusRule, every rule scoped to the release's job, the
+      # chart values in place and the service name refused elsewhere.
+      - name: alert rules
+        run: python3 -m scripts.gates.helm_alerts
+      - name: install promtool v3.5.0
+        run: |
+          curl -sSfL -o /tmp/prometheus.tgz https://github.com/prometheus/prometheus/releases/download/v3.5.0/prometheus-3.5.0.linux-amd64.tar.gz
+          echo "e811827af26d822afb09a4f28314f61b618b12cff5369835a67f674d8b46f39a  /tmp/prometheus.tgz" | sha256sum -c -
+          tar -xzf /tmp/prometheus.tgz -C /tmp prometheus-3.5.0.linux-amd64/promtool
+          sudo install /tmp/prometheus-3.5.0.linux-amd64/promtool /usr/local/bin/promtool
+      # The server-fault SLO expression monitoring.md states, run as a recording rule.
+      - name: server-fault SLO rule tests
+        run: python3 -m scripts.gates.server_fault_promtool
+      # Every alert rule, rendered: each fires and stays quiet where its tests say.
+      - name: alert rule tests
+        run: make check-alerts PYTHON=python3
 
   agent-plugins:
     needs: validate-ref
@@ -536,9 +802,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
       # The hook scripts have no dependencies and run under any Node >= 18;
       # their tests are node:test files beside them.
       - name: node --test (hook scripts shared by the Claude Code and Codex plugins)
@@ -550,7 +817,7 @@ jobs:
       - name: node --test (Cline hooks)
         run: node --test integrations/cline/tests/*.test.mjs
       - name: every hook, helper, shim and adapter script parses
-        run: for f in integrations/{claude-code-plugin,codex-plugin}/{hooks,lib,bin}/*.mjs integrations/cline/*.mjs integrations/grep-shim/bin/* integrations/grep-shim/lib/*.mjs; do node --check "$f"; done
+        run: for f in integrations/{claude-code-plugin,codex-plugin}/{hooks,lib,lib/adapters,bin}/*.mjs integrations/cline/*.mjs integrations/grep-shim/bin/* integrations/grep-shim/lib/*.mjs; do node --check "$f"; done
       - name: the Node launcher and the Cline hooks parse
         run: for f in integrations/{claude-code-plugin,codex-plugin}/bin/loom-node integrations/cline/hooks/*; do sh -n "$f"; done
       # The shim is installed by putting grep-shim/bin on PATH, and Cline runs
@@ -574,11 +841,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
+          package-manager-cache: false
       - name: npm ci
         working-directory: frontend
         run: npm ci --no-audit --no-fund
@@ -587,7 +853,39 @@ jobs:
       # isolation. jsdom, no browser.
       - name: vitest (unit + component + axe)
         working-directory: frontend
-        run: npm run test -- --shard=${{ matrix.part }}/${{ strategy.job-total }}
+        env:
+          SHARD: ${{ matrix.part }}/${{ strategy.job-total }}
+        run: npm run test -- --shard="$SHARD"
+
+  frontend-coverage:
+    needs: validate-ref
+    if: github.event_name == 'pull_request'
+    name: Dashboard changed-line coverage (report only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    continue-on-error: true
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+      - name: npm ci
+        run: npm ci --no-audit --no-fund
+      - name: Collect dashboard unit coverage
+        run: npm run test -- --coverage --testTimeout=10000
+      - name: Report dashboard changed-line coverage
+        uses: ClickHouse/loom/.github/actions/patch-coverage@63aa00bd388a5636573edaa5b10f34224785e018
+        with:
+          component: Dashboard
+          working-directory: frontend
+          report: frontend/coverage/lcov.info
 
   # With fullyParallel: false, --shard splits by spec file per project, not by test.
   frontend-e2e:
@@ -603,11 +901,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
+          package-manager-cache: false
       - name: npm ci
         working-directory: frontend
         run: npm ci --no-audit --no-fund
@@ -618,7 +915,9 @@ jobs:
       # call answered from fixtures.
       - name: playwright (e2e specs)
         working-directory: frontend
-        run: npm run e2e -- --shard=${{ matrix.part }}/${{ strategy.job-total }}
+        env:
+          SHARD: ${{ matrix.part }}/${{ strategy.job-total }}
+        run: npm run e2e -- --shard="$SHARD"
       - name: Upload screenshots and traces
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -632,19 +931,22 @@ jobs:
   # Each part is its own runner and ClickHouse. The numbered parts each run their
   # share of tests/integration (LOOM_TEST_SHARD, whole files: tests/_shards.py)
   # against an auth-off server; the isolation gates part runs the provider staging
-  # tests, the tenant-isolation gates against an auth-on server, and the
-  # analyzer corpus.
+  # tests, the tenant-isolation gates against an auth-on server, the usage meter's
+  # cases against a server enforcing the history policy, and the analyzer corpus.
   integration:
-    name: pytest integration ${{ matrix.part == 'isolation' && 'isolation gates' || format('part {0} of 4', matrix.part) }}
+    name: pytest integration ${{ matrix.part == 'isolation' && 'isolation gates' || format('part {0} of 8', matrix.part) }}
     needs: [validate-ref, clickhouse]
     runs-on: ubuntu-latest
+    # A numbered part's files weigh about 32 minutes in tests/shard_weights.json, before
+    # the setup and, in part 1, the native client steps; a part runs up to a quarter over
+    # its weight.
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        # The part count, 4, is also in this job's name, its LOOM_TEST_SHARD, the docs
+        # The part count, 8, is also in this job's name, its LOOM_TEST_SHARD, the docs
         # bullet on parts (docs/development/testing.md) and the loom-investigate-ci row.
-        part: ["1", "2", "3", "4", isolation]
+        part: ["1", "2", "3", "4", "5", "6", "7", "8", isolation]
     env:
       LOOM_CLICKHOUSE_IMAGE: ${{ needs.clickhouse.outputs.image }}
       LOOM_CH_HOST: localhost
@@ -660,6 +962,9 @@ jobs:
       LOOM_RUNTIME_OVERRIDES_REFRESH_SECONDS: "1"
       # Extraction policies and the model-call switch likewise; the tests wait it out.
       LOOM_MODEL_CALLS_POLICY_REFRESH_SECONDS: "2"
+      # A namespace's caps and spend reach every web process at its next read; the tests
+      # wait it out.
+      LOOM_BUDGET_SPEND_CACHE_SECONDS: "2"
       LOOM_BASE_URL: http://localhost:7777
       LOOM_EMBEDDING_MODEL: fake-ngram-1024
       LOOM_LLM_PROVIDER: fake
@@ -685,34 +990,53 @@ jobs:
       LOOM_CODE_ORG: ci
       LOOM_CODE_NAMESPACE: code-ci
       LOOM_CODE_REPO: example/ci
+    # The anchored steps are the ones integration-oldest and tenant-isolation run too
+    # (tenant-isolation-lite the first three).
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &integration_checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Install Go for SDK live regressions
+        if: matrix.part != 'isolation'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.5"
+          cache: false
+      - &integration_python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: python
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - &integration_uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
-          enable-cache: true
-          cache-dependency-glob: uv.lock
-      - name: Install Loom from uv.lock (dev, code extras)
+          enable-cache: false
+      - &integration_install
+        name: Install Loom from uv.lock (dev, code extras)
+        env:
+          PYTHON_PATH: ${{ steps.python.outputs.python-path }}
         run: |
-          uv sync --locked --python "${{ steps.python.outputs.python-path }}" --extra dev --extra code
+          uv sync --locked --python "${PYTHON_PATH}" --extra dev --extra code
+          # The worker package, beside the server: tests/integration/test_assigned_source_turn.py
+          # runs its turn against this job's server.
+          uv pip install --python "$PWD/.venv/bin/python" --no-deps ./source_worker
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
-      - name: Start ClickHouse (loom config + lemmagen dictionary)
+      - &integration_clickhouse
+        name: Start ClickHouse (loom config + lemmagen dictionary)
         run: bash dev/ci_start_clickhouse.sh
-      - name: Apply migrations
+      - &integration_migrate
+        name: Apply migrations
         id: migrate
-        run: python -m server.core.schema.migrate
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        if: matrix.part == '1'
+        run: python -m server.cli migrate
+      # every part but isolation: the TypeScript rename fixture's tests run under Node's
+      # type stripping (22.18 or later) in whichever part holds them
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: matrix.part != 'isolation'
         with:
           node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-          cache-dependency-path: sdk/typescript/package-lock.json
+          package-manager-cache: false
       - name: Install native framework clients
         if: matrix.part == '1'
         run: |
@@ -729,6 +1053,7 @@ jobs:
           tests/integration/test_provider_cache_live_ch.py
           tests/integration/test_provider_coordination_live_ch.py
           tests/integration/test_provider_cleanup_live_ch.py
+          tests/integration/test_provider_index_live_ch.py
           tests/integration/test_provider_inventory_live_ch.py
           tests/integration/test_provider_large_page_live_ch.py
           tests/integration/test_provider_prefix_live_ch.py
@@ -793,16 +1118,32 @@ jobs:
           done
           curl -sf http://127.0.0.1:5000/ >/dev/null
           echo "LOOM_TEST_S3_ENDPOINT=http://127.0.0.1:5000" >> "$GITHUB_ENV"
-      # Split ordinary integration cases over the parts. Signed mirror HTTP cases
-      # run in the authenticated isolation step below on every pull request.
+      # Split ordinary integration cases over the parts. Signed mirror HTTP cases run in the
+      # authenticated isolation step below on every pull request, and the two
+      # tenant-isolation files in the tenant-isolation job.
       - name: pytest (this part of tests/integration)
         if: matrix.part != 'isolation'
         env:
-          LOOM_TEST_SHARD: ${{ matrix.part }}/4
+          SHARD_PART: ${{ matrix.part }}
+          LOOM_TEST_SHARD: ${{ matrix.part }}/8
         run: >-
           pytest tests/integration -q --durations=20
           --ignore=tests/integration/test_mirror_checked_search_http.py
           --ignore=tests/integration/test_mirror_checked_list_http.py
+          --ignore=tests/integration/test_usage_meter_requests.py
+          --ignore=tests/integration/test_cross_principal_leakage.py
+          --ignore=tests/integration/test_read_scope_isolation.py
+          --junitxml="junit-integration-${SHARD_PART}.xml"
+      # Also after a failure: the shard-weights job reads the part's seconds per test file.
+      - name: Upload this part's test times
+        if: always() && matrix.part != 'isolation'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-integration-${{ matrix.part }}
+          path: junit-integration-${{ matrix.part }}.xml
+          if-no-files-found: warn
+          # A re-run of one failed part replaces the report its first attempt uploaded.
+          overwrite: true
       - name: Native Google ADK live tests (Python and TypeScript)
         if: matrix.part == '1'
         run: python -m tests.integration._google_adk_ci "$RUNNER_TEMP/loom-adk-client"
@@ -820,6 +1161,10 @@ jobs:
           LOOM_INSTANCE_LABEL: "ci:integration-auth"
           # The analysis probe cases wait on it; the test step reads the same value.
           LOOM_CH_ANALYSIS_PROBE_INTERVAL_S: "10"
+          # The assistant on its offline provider, which calls no model. It answers
+          # only where auth is on, so it is set on this server and not the parts' one.
+          LOOM_ASSISTANT_ENABLED: "true"
+          LOOM_ASSISTANT_PROVIDER: fake
         # Several web processes, as the image runs: a session's MCP calls and its
         # DELETE land on different ones.
         run: |
@@ -858,17 +1203,33 @@ jobs:
           name: pipecat-native-demo
           path: ${{ runner.temp }}/pipecat-native-demo.json
           if-no-files-found: error
+      - name: Install Rust for live SDK contracts
+        if: matrix.part == 'isolation' && !cancelled() && steps.auth_on.outcome == 'success'
+        run: rustup toolchain install stable --profile minimal
+      - name: Rust SDK live contracts (auth on)
+        if: matrix.part == 'isolation' && !cancelled() && steps.auth_on.outcome == 'success'
+        timeout-minutes: 6
+        env:
+          LOOM_AUTH_REQUIRED: "true"
+          LOOM_BASE_URL: http://localhost:7778
+          RUSTUP_TOOLCHAIN: stable
+        run: pytest -q tests/integration/_rust_sdk_ci.py
       - name: pytest isolation gates (auth on)
         if: matrix.part == 'isolation' && !cancelled() && steps.auth_on.outcome == 'success'
         env:
           LOOM_AUTH_REQUIRED: "true"
           LOOM_BASE_URL: http://localhost:7778
           LOOM_CH_ANALYSIS_PROBE_INTERVAL_S: "10"
+          # This server's assistant answers with its offline provider (set where it
+          # boots), so the test that asks it a question runs.
+          LOOM_TEST_ASSISTANT_OFFLINE: "1"
         run: >-
           pytest -q
-          tests/integration/test_cross_principal_leakage.py
+          tests/integration/test_conversation_reach.py
+          tests/integration/test_session_delete.py
+          tests/integration/test_own_namespace_recording.py
+          tests/integration/test_assistant_history.py
           tests/integration/test_analysis_isolation.py
-          tests/integration/test_read_scope_isolation.py
           tests/integration/test_extraction_status_mine.py
           tests/integration/test_token_mint.py
           tests/integration/_sdk_handoff_ci.py
@@ -877,10 +1238,56 @@ jobs:
           tests/integration/test_blacklist.py
           tests/integration/test_sensitivity_high_canary.py
           tests/integration/test_run_begin_claims.py
+          tests/integration/test_run_presence_leakage.py
+          tests/integration/test_decision_provenance.py
+          tests/integration/test_questions.py
+          tests/integration/test_cli_questions.py
+          tests/integration/test_plugin_run_ledger.py::test_the_person_is_told_of_their_own_questions_and_the_agent_of_none
+          tests/integration/test_plugin_run_ledger.py::test_an_answer_in_the_session_is_the_persons_decision_on_the_run
+          tests/integration/test_run_retract_credit.py
           tests/integration/test_mcp_session_run_scope.py
+          tests/integration/test_read_receipts_narrowed_token.py
           tests/integration/test_projection_failures_restricted.py
           tests/integration/test_mirror_checked_search_http.py
           tests/integration/test_mirror_checked_list_http.py
+          tests/integration/test_ops_incidents.py
+          tests/integration/test_knowledge_suites.py
+          tests/integration/test_knowledge_suite_drafts.py
+          tests/integration/test_suite_results.py
+          tests/integration/test_proposal_checks_state.py
+          tests/integration/test_proposal_checks_requirement.py
+          tests/integration/test_proposal_triage_set.py
+          tests/integration/test_required_suite_shared_rows.py
+          tests/integration/test_document_suite_requirement.py
+          tests/integration/test_collection_document_rules.py
+          tests/integration/test_copy_rules_stored.py
+          tests/integration/test_copy_rule_erasure.py
+          tests/integration/test_copy_rule_unattended.py
+          tests/integration/test_copy_rule_runs_worker.py
+          tests/integration/test_instructions.py
+      # The usage meter's billing cases include a POLICY_FORBIDDEN refusal, so they run
+      # against a server that enforces the history policy (`policy_mode` is read at boot).
+      - name: Boot control plane with the history policy enforced
+        id: policy_on
+        if: matrix.part == 'isolation' && !cancelled() && steps.migrate.outcome == 'success'
+        env:
+          LOOM_POLICY_MODE: enforce
+          LOOM_INSTANCE_LABEL: "ci:integration-policy"
+        run: |
+          LOOM_WEB_WORKERS=3 PORT=7779 nohup sh scripts/serve.sh > server-policy.log 2>&1 &
+          for _ in $(seq 1 60); do
+            curl -fsS http://localhost:7779/v1/health && exit 0
+            sleep 1
+          done
+          echo "policy-enforcing control plane never became healthy"
+          tail -100 server-policy.log
+          exit 1
+      - name: pytest usage meter (history policy enforced)
+        if: matrix.part == 'isolation' && !cancelled() && steps.policy_on.outcome == 'success'
+        env:
+          LOOM_BASE_URL: http://localhost:7779
+          LOOM_POLICY_MODE: enforce
+        run: pytest -q tests/integration/test_usage_meter_requests.py
       # The statement corpus: every builder's shapes through
       # EXPLAIN QUERY TREE on the migrated service, and shapes.txt in step
       # with the builders. ~10 s; a rejection here is a statement that would
@@ -896,18 +1303,175 @@ jobs:
           path: |
             server.log
             server-auth.log
+            server-policy.log
             extractor.log
 
-  integration-postgres:
-    name: pytest integration (Postgres ${{ matrix.postgres }} memory authority)
+  # The integration cases whose behaviour depends on the ClickHouse release
+  # (`-m oldest_clickhouse`), on the newest patch release of the oldest minor Loom runs
+  # on, migrated from empty. The numbered parts above run the same cases on the release
+  # `latest` names. No `make schema-check` here: schemas/schema.sql is the dump of that
+  # release, and the oldest one lacks a table setting and a codec that dump names, so
+  # its own dump differs.
+  integration-oldest:
+    name: pytest integration on the oldest ClickHouse release
     needs: [validate-ref, clickhouse]
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    # The oldest supported major and the newest.
+    timeout-minutes: 20
+    # The posture of the integration job's numbered parts on the other release:
+    # tests/unit/test_ci_clickhouse_pin.py holds the two envs equal but for the image.
+    env:
+      LOOM_CLICKHOUSE_IMAGE: ${{ needs.clickhouse.outputs.oldest_image }}
+      LOOM_CH_HOST: localhost
+      LOOM_CH_PORT: "8123"
+      LOOM_CH_USER: loom
+      LOOM_CH_READER_USER: loom_reader
+      LOOM_CH_PASSWORD: loomdev
+      LOOM_CH_DATABASE: loom
+      LOOM_CH_SECURE: "false"
+      LOOM_AUTH_REQUIRED: "false"
+      LOOM_JWT_SECRET: ci-only-jwt-secret
+      LOOM_RUNTIME_OVERRIDES_REFRESH_SECONDS: "1"
+      LOOM_MODEL_CALLS_POLICY_REFRESH_SECONDS: "2"
+      LOOM_BUDGET_SPEND_CACHE_SECONDS: "2"
+      LOOM_BASE_URL: http://localhost:7777
+      LOOM_EMBEDDING_MODEL: fake-ngram-1024
+      LOOM_LLM_PROVIDER: fake
+      LOOM_LATENCY_BUDGET_MULTIPLIER: "10"
+      LOOM_MEMORY_WEBHOOK_ALLOW_HTTP: "true"
+      LOOM_MEMORY_WEBHOOK_PRIVATE_HOSTS: "127.0.0.1"
+      LOOM_MEMORY_WEBHOOK_REFRESH_SECONDS: "1"
+      LOOM_BACKGROUND_WORKERS: "off"
+      LOOM_INSTANCE_LABEL: "ci:integration"
+      LOOM_CODE_ORG: ci
+      LOOM_CODE_NAMESPACE: code-ci
+      LOOM_CODE_REPO: example/ci
+    steps:
+      - *integration_checkout
+      - *integration_python
+      - *integration_uv
+      - *integration_install
+      - *integration_clickhouse
+      - *integration_migrate
+      - name: Boot control plane
+        run: |
+          LOOM_WEB_WORKERS=3 nohup sh scripts/serve.sh > server.log 2>&1 &
+          for _ in $(seq 1 60); do
+            curl -fsS http://localhost:7777/v1/health && exit 0
+            sleep 1
+          done
+          echo "control plane never became healthy"
+          tail -100 server.log
+          exit 1
+      # The two tenant-isolation files run in the tenant-isolation job alone.
+      - name: pytest (the cases marked oldest_clickhouse)
+        run: >-
+          pytest tests/integration -q --durations=20 -m oldest_clickhouse
+          --ignore=tests/integration/test_cross_principal_leakage.py
+          --ignore=tests/integration/test_read_scope_isolation.py
+      - name: Upload server log on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: server-log-oldest
+          path: server.log
+
+  # The seconds per test file of both suites, which the next split balances by when
+  # the artifact is committed as tests/shard_weights.json (tests/_shards.py), and those
+  # of the Postgres storage parts, as tests/shard_weights_postgres.json. It runs
+  # after a failed part too, and not in a cancelled run. A file no report names keeps
+  # its committed seconds.
+  shard-weights:
+    name: test file seconds of the unit, integration and Postgres storage parts
+    needs: [validate-ref, unit, integration, integration-postgres]
+    if: ${{ !cancelled() && needs.validate-ref.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: python
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      - name: Install Loom from uv.lock (dev, code extras)
+        env:
+          PYTHON_PATH: ${{ steps.python.outputs.python-path }}
+        run: |
+          uv sync --locked --python "${PYTHON_PATH}" --extra dev --extra code
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Download the unit parts' test times
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: coverage-unit-*
+          merge-multiple: true
+      - name: Download the integration parts' test times
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: junit-integration-*
+          merge-multiple: true
+      # Nothing to merge when no part wrote a report.
+      - name: Merge this run's seconds into the weights
+        id: merge
+        if: hashFiles('junit-unit-*.xml', 'junit-integration-*.xml') != ''
+        run: |
+          shopt -s nullglob
+          python -m tests._shards junit-unit-*.xml junit-integration-*.xml
+      # One major's reports, so each file weighs one run's seconds; both majors run the
+      # same files.
+      - name: Download the Postgres 18 storage parts' test times
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: junit-postgres-18-storage-*
+          merge-multiple: true
+      - name: Merge this run's Postgres storage seconds into their weights
+        id: merge_postgres
+        if: hashFiles('junit-postgres-18-storage-*.xml') != ''
+        env:
+          LOOM_TEST_SHARD_WEIGHTS: tests/shard_weights_postgres.json
+        run: python -m tests._shards junit-postgres-18-storage-*.xml
+      - name: Upload shard weights
+        if: steps.merge.outcome == 'success' || steps.merge_postgres.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: shard-weights
+          path: |
+            tests/shard_weights.json
+            tests/shard_weights_postgres.json
+          # A re-run of a failed part merges again and replaces the first attempt's file.
+          overwrite: true
+
+  # Each job is its own runner, stores and server. The storage profile runs in parts:
+  # each runs its share of the profile's files (LOOM_TEST_SHARD, whole files:
+  # tests/_shards.py, dealt by the Postgres seconds in tests/shard_weights_postgres.json),
+  # then the reconcile drills over its own database. The isolation profile runs whole.
+  integration-postgres:
+    name: pytest integration (Postgres ${{ matrix.postgres }}, ${{ matrix.profile == 'storage' && format('storage part {0} of 4', matrix.part) || matrix.profile }})
+    needs: [validate-ref, clickhouse]
+    runs-on: ubuntu-latest
+    # The isolation profile takes about half of it. A storage part's files weigh about
+    # 27 minutes in tests/shard_weights_postgres.json, before the setup, the reconcile
+    # drills and, in part 1, the durability drills.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
+        # The oldest supported major and the newest.
         postgres: ["16", "18"]
+        profile: [storage]
+        # The storage part count, 4, is also in this job's name, the storage step's
+        # LOOM_TEST_SHARD, the docs bullet on parts and this job's row
+        # (docs/development/testing.md) and the loom-investigate-ci row.
+        part: ["1", "2", "3", "4"]
+        include:
+          - postgres: "16"
+            profile: isolation
+          - postgres: "18"
+            profile: isolation
     env:
       LOOM_CLICKHOUSE_IMAGE: ${{ needs.clickhouse.outputs.image }}
       LOOM_CH_HOST: localhost
@@ -926,6 +1490,8 @@ jobs:
       LOOM_LATENCY_BUDGET_MULTIPLIER: "10"
       LOOM_BACKGROUND_WORKERS: "off"
       LOOM_INSTANCE_LABEL: "ci:integration-postgres"
+      # A sequential read names the code that asked for it, for the statement-shape test.
+      LOOM_CH_LOG_COMMENT_SEQ_SITE: "true"
       # The deployment's default code namespace, which the leakage gates' code-scope
       # cases resolve bare code.* calls to.
       LOOM_CODE_ORG: ci
@@ -936,6 +1502,14 @@ jobs:
       # Stock Postgres with one synchronous standby (dev/ci_start_postgres.sh).
       LOOM_STORAGE_AUTHORITY: postgres
       LOOM_PG_DSN: postgres://loom:loomdev@localhost:5432/loom
+      # The smallest pool and session caps boot accepts, so a request path that holds both
+      # pooled connections while it waits for a third (a nested hold) waits out the 5 s and
+      # fails its test. Reads that only queue side by side pass: the long wait keeps the
+      # other tests' requests from being refused.
+      LOOM_PG_POOL_MAX_SIZE: "2"
+      LOOM_PG_DEDICATED_MAX_SESSIONS: "1"
+      LOOM_PG_DEDICATED_LONG_MAX_SESSIONS: "1"
+      LOOM_PG_ACQUIRE_WAIT_MS: "5000"
       # The cells router's directory: a database of its own on the same server.
       LOOM_ROUTER_PG_DSN: postgres://loom:loomdev@localhost:5432/loom_router
       # An org's own Postgres with pg_clickhouse, reading the SQL surface
@@ -950,14 +1524,18 @@ jobs:
         id: python
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
-          enable-cache: true
-          cache-dependency-glob: uv.lock
+          enable-cache: false
       - name: Install Loom from uv.lock (dev, code extras)
+        env:
+          PYTHON_PATH: ${{ steps.python.outputs.python-path }}
         run: |
-          uv sync --locked --python "${{ steps.python.outputs.python-path }}" --extra dev --extra code
+          uv sync --locked --python "${PYTHON_PATH}" --extra dev --extra code
+          # The worker package, beside the server: tests/integration/test_worker_disconnect.py
+          # serves the worker's revoke route over its credential store.
+          uv pip install --python "$PWD/.venv/bin/python" --no-deps ./source_worker
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - name: Start ClickHouse (loom config + lemmagen dictionary)
         run: bash dev/ci_start_clickhouse.sh
@@ -965,6 +1543,25 @@ jobs:
         env:
           LOOM_PG_IMAGE: postgres:${{ matrix.postgres }}
         run: bash dev/ci_start_postgres.sh
+      # psql, pg_dump and pg_restore of the server's major, first on PATH, for the
+      # backup drill's Postgres stages (tests/integration/test_backup_drill_pg.py).
+      - name: Install the Postgres client of the server's major
+        if: ${{ matrix.profile == 'storage' }}
+        env:
+          PG_MAJOR: ${{ matrix.postgres }}
+        run: |
+          set -euo pipefail
+          keys=/usr/share/postgresql-common/pgdg
+          sudo install -d "$keys"
+          # The PGDG signing key, fingerprint B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8, pinned by hash.
+          sudo curl -fsSL -o "$keys/apt.postgresql.org.asc" https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "0144068502a1eddd2a0280ede10ef607d1ec592ce819940991203941564e8e76  $keys/apt.postgresql.org.asc" | sha256sum -c -
+          codename=$(. /etc/os-release && echo "$VERSION_CODENAME")
+          echo "deb [signed-by=$keys/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $codename-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends "postgresql-client-$PG_MAJOR"
+          echo "/usr/lib/postgresql/$PG_MAJOR/bin" >> "$GITHUB_PATH"
       - name: Create the router directory's database
         run: docker exec loom-pg psql -U loom -d loom -qc "CREATE DATABASE loom_router"
       - name: Start Postgres with pg_clickhouse
@@ -972,7 +1569,7 @@ jobs:
           LOOM_PGCH_POSTGRES: ${{ matrix.postgres }}
         run: bash dev/ci_start_pg_clickhouse.sh
       - name: Apply migrations
-        run: python -m server.core.schema.migrate
+        run: python -m server.cli migrate
       # The service in front of Loom that signs a token per end user, so the isolation
       # gates' end-user cases run against the Postgres read paths too.
       - name: Test end-user issuer
@@ -989,26 +1586,89 @@ jobs:
           tail -100 server.log
           exit 1
       - name: pytest (Postgres authority, memory, knowledge, isolation and the SQL surface)
+        id: storage_pytest
+        if: ${{ matrix.profile == 'storage' }}
+        env:
+          NATIVE_BOT_BOOTSTRAP_RECEIPT: ${{ runner.temp }}/native-bot-bootstrap-receipt.json
+          NATIVE_PREPARED_BOT_PROOF: ${{ runner.temp }}/native-prepared-bot-proof.json
+          LOOM_TEST_SHARD: ${{ matrix.part }}/4
+          LOOM_TEST_SHARD_WEIGHTS: tests/shard_weights_postgres.json
+          REPORT: junit-postgres-${{ matrix.postgres }}-storage-${{ matrix.part }}.xml
         run: >-
-          pytest -q
+          pytest -q --durations=20 --junitxml="$REPORT"
           tests/integration/test_pg_authority.py
+          tests/integration/test_pg_connection_budget.py
+          tests/integration/test_mcp_worker_pg_fence.py
+          tests/integration/test_worker_boundary_requirements.py
+          tests/integration/test_mcp_worker_pg_erasure.py
+          tests/integration/test_mcp_worker_pg_member_page.py
+          tests/integration/test_worker_authorize_routes.py
+          tests/integration/test_worker_disconnect.py
+          tests/integration/test_worker_setup_ops.py
+          tests/integration/test_worker_source_controls.py
+          tests/integration/test_worker_source_hints.py
           tests/integration/test_pg_durable_publish.py
           tests/integration/test_pg_pipeline_metrics.py
+          tests/integration/test_pg_retention_sweeps.py
+          tests/integration/test_audit_verifier.py
+          tests/integration/test_bench_drain_rate.py
+          tests/integration/test_pg_lanes.py
+          tests/integration/test_usage_cost_live.py
+          tests/integration/test_worker_refused_picks.py
           tests/integration/test_knowledge_pg_heads.py
+          tests/integration/test_document_purge.py
+          tests/integration/test_document_purge_pg.py
+          tests/integration/test_update_metadata_check.py
+          tests/integration/test_knowledge_guarded_writes.py::test_fifty_guarded_upserts_store_one_under_postgres
+          tests/integration/test_decision_lineage.py
+          tests/integration/test_decision_lineage_survivors.py
+          tests/integration/test_decision_cascade.py
+          tests/integration/test_decision_purge.py
+          tests/integration/test_decision_origin.py
+          tests/integration/test_decision_time.py
+          tests/integration/test_kind_reads.py
+          tests/integration/test_knowledge_pg_datasets.py
+          tests/integration/test_knowledge_pg_jobs.py
           tests/integration/test_knowledge.py
           tests/integration/test_knowledge_upsert.py
           tests/integration/test_knowledge_delete.py
           tests/integration/test_knowledge_bulk.py
           tests/integration/test_knowledge_bulk_delete.py
+          tests/integration/test_legal_holds.py
+          tests/integration/test_legal_hold_deferral.py
+          tests/integration/test_check_document.py
+          tests/integration/test_erasure_legal_holds.py
           tests/integration/test_knowledge_get.py
+          tests/integration/test_knowledge_grep.py::test_grep_under_the_postgres_authority
+          tests/integration/test_knowledge_covering.py::test_postgres_deleted_head_is_not_covered
+          tests/integration/test_knowledge_citations_check.py
+          tests/integration/test_citation_erased_source.py
           tests/integration/test_knowledge_ingest_queue.py
           tests/integration/test_knowledge_sharing.py
           tests/integration/test_knowledge_restore.py
+          tests/integration/test_living_documents_reads.py::test_marks_are_served_under_the_postgres_authority
+          tests/integration/test_living_documents_built_from_pg.py
+          tests/integration/test_document_suite_requirement.py
+          tests/integration/test_document_drafts.py::test_a_publish_and_a_user_erasure_under_the_postgres_authority
           tests/integration/test_restored_memory_ids.py
+          tests/integration/test_instance_consolidation.py
           tests/integration/test_memory_import.py
-          tests/integration/test_cross_principal_leakage.py
           tests/integration/test_memory_get.py
+          tests/integration/test_structured_value_strings.py
           tests/integration/test_served_reads.py
+          tests/integration/test_read_receipts.py
+          tests/integration/test_stewardship.py
+          tests/integration/test_proposal_checks_requirement.py
+          tests/integration/test_proposal_triage_set.py
+          tests/integration/test_proposals_listing.py
+          tests/integration/test_proposal_citations.py
+          tests/integration/test_proposal_advice.py
+          tests/integration/test_proposal_triage.py
+          tests/integration/test_documented_pending_edit_count.py
+          tests/integration/test_required_suite_write_gate.py
+          tests/integration/test_required_suite_batches.py
+          tests/integration/test_required_suite_shared_rows.py
+          tests/integration/test_review_policy.py
           tests/integration/test_memory_by_id.py
           tests/integration/test_memory_bulk.py
           tests/integration/test_memory_pin.py
@@ -1016,28 +1676,89 @@ jobs:
           tests/integration/test_memory_precondition.py
           tests/integration/test_memory_delete_list.py
           tests/integration/test_memory_conflicts.py
+          tests/integration/test_restate_flags.py
           tests/integration/test_memory_touch.py
+          tests/integration/test_memory_amend.py
           tests/integration/test_memory_history_redact.py
           tests/integration/test_memory_expiry.py
           tests/integration/test_memory_promote.py
           tests/integration/test_memory_search.py
+          tests/integration/test_upstream_notes.py
+          tests/integration/test_search_heads_pg.py
+          tests/integration/test_write_statement_shapes.py
+          tests/integration/test_query_vector_once.py
+          tests/integration/test_served_status_fixture.py
           tests/integration/test_memory_apply.py
+          tests/integration/test_corrections_apply.py::test_accept_under_the_postgres_authority_publishes_once
+          tests/integration/test_memory_set_audit_ack.py::test_a_postgres_write_keeps_its_receipt_when_the_audit_emit_fails
+          tests/integration/test_consolidate_apply.py
           tests/integration/test_memory_valid_at.py
           tests/integration/test_memory_verify.py
+          tests/integration/test_decision_review.py
+          tests/integration/test_review_queue.py
+          tests/integration/test_consolidation_run_ids.py
+          tests/integration/test_run_summary.py
+          tests/integration/test_decision_provenance.py
+          tests/integration/test_code_linked_runs_live_ch.py
+          tests/integration/test_code_why_live_ch.py
+          tests/integration/test_questions.py
+          tests/integration/test_code_catch_up_live_ch.py
+          tests/integration/test_memory_id_liveness.py
           tests/integration/test_bulk_conflicts.py
           tests/integration/test_blacklist.py
           tests/integration/test_idempotency.py
+          tests/integration/test_memory_move_rename.py
+          tests/integration/test_move_edges.py
+          tests/integration/test_history_rejection_reason.py
+          tests/integration/test_redact_clears_rejection_reason.py
+          tests/integration/test_graph_walk_support.py
+          tests/integration/test_graph_marks_postgres.py
+          tests/integration/test_suites_postgres.py
+          tests/integration/test_source_states_postgres.py
           tests/integration/test_erasure.py
+          tests/integration/test_erasure_mirror_mark.py
+          tests/integration/test_erasure_ledger_fences_pg.py
+          tests/integration/test_erasure_compaction_pass_ch.py
+          tests/integration/test_discussion_turns.py::test_a_postgres_authority_write_keeps_its_turn_map
           tests/integration/test_sql_surface_live_ch.py
           tests/integration/test_pg_clickhouse_live_ch.py
           tests/integration/test_cell_tenancy_pg.py
+          tests/integration/test_cell_each_native.py
           tests/integration/test_router_directory_pg.py
           tests/integration/test_pg_online_index.py
+          tests/integration/test_pg_newest_key_ids.py
+          tests/integration/test_pg_live_versions_by_ids.py
+          tests/integration/test_pg_validation_probes.py
+          tests/integration/test_pg_refusal_twin.py
+          tests/integration/test_past_time_list.py::test_list_refused_value_withheld
+          tests/integration/test_past_time_list.py::test_list_refused_value_withheld_on_a_page_of_many_users
+          tests/integration/test_pg_memory_reads_from_heads.py
+          tests/integration/test_pg_head_readers.py
+          tests/integration/test_memory_code_links_pg.py
+          tests/integration/test_pg_content_keys.py
+          tests/integration/test_pg_commit_generation.py
+          tests/integration/test_pg_file_rows.py
+          tests/integration/test_pg_delivery_barrier.py
           tests/integration/test_pg_owned_cleanup.py
+          tests/integration/test_pg_refusal_hints.py
+          tests/integration/test_pg_usage_reconcile.py
           tests/integration/test_cell_unset_gate_pg.py
+          tests/integration/test_cell_cli_unset_pg.py
+          tests/integration/test_cell_probe_stores.py
+          tests/integration/test_cell_scan.py
+          tests/integration/test_upgrade_vacuum_check_pg.py
+          tests/integration/test_backup_drill_pg.py
           tests/integration/test_cell_prepare.py
+          tests/integration/test_cell_heartbeat.py
+          tests/integration/test_cell_prepared_bot_native.py
+          tests/integration/test_cell_bot_bootstrap_native.py
+          tests/integration/test_capacity_observations_native.py
           tests/integration/test_cell_attach.py
+          tests/integration/test_authority_migrate.py
           tests/integration/test_cell_place.py
+          tests/integration/test_cell_restore.py
+          tests/integration/test_cell_restore_directory.py
+          tests/integration/test_cell_restore_reconcile.py
           tests/integration/test_cell_update_directory.py
           tests/integration/test_cell_update_addresses.py
           tests/integration/test_cell_update_run_pg.py
@@ -1051,16 +1772,45 @@ jobs:
           tests/integration/test_cell_control_fence.py
           tests/integration/test_directory_control_cleanup.py
           tests/integration/test_cell_org_triggers_pg.py
+          tests/integration/test_org_registry_pg.py
+          tests/integration/test_org_directory_pg.py
+          tests/integration/test_identity_index_pg.py
+          tests/integration/test_org_usage_counts_pg.py
+          tests/integration/test_org_scan_slots_pg.py
+          tests/integration/test_budget_warning_claims_pg.py
+          tests/integration/test_lease_rows_pg.py
+          tests/integration/test_supervisor_election_pg.py
+          tests/integration/test_election_fence_pg.py
+          tests/integration/test_cache_generations_pg.py
+          tests/integration/test_jobs_pg.py
+          tests/integration/test_delete_version_jobs_pg.py
+          tests/integration/test_pg_publish_jobs.py
+          tests/integration/test_mode_steps_pg.py
+          tests/integration/test_delete_checks_boot_pg.py
+          tests/integration/test_run_claims_pg.py
+          tests/integration/test_knowledge_uploads_pg.py
+          tests/integration/test_pg_threads_pg.py
+          tests/integration/test_knowledge_job_leases_pg.py
+          tests/integration/test_pg_learnings_erasure.py
+          tests/integration/test_learnings_postgres.py
+          tests/integration/test_chunk_vector_state_pg.py
+          tests/integration/test_instance_transfers_pg.py
+          tests/integration/test_instance_transfers_ch.py::test_an_org_exports_downloads_uploads_and_imports
+          tests/integration/test_instance_transfers_ch.py::test_a_boot_under_the_postgres_authority_carries_the_ledger_into_jobs
+          tests/integration/test_pg_journal_partitions.py
+          tests/integration/test_org_oidc_connections_pg.py
+          tests/integration/test_org_token_issuers_pg.py
           tests/integration/test_source_access_store.py
           tests/integration/test_source_document_store.py
+          tests/integration/test_worker_copy_withhold.py
           tests/integration/test_mirror_reader_evidence.py
           tests/integration/test_mirror_session_latch_native.py
+          tests/integration/test_mirror_latch_pg.py
           tests/integration/test_mirror_search_chunk_keys.py
           tests/integration/test_mirror_title_projection.py
           tests/integration/test_mirror_ask_http.py
           tests/integration/test_marked_admin_events_native.py
           tests/integration/test_marked_analytics_export_native.py
-          tests/integration/test_marked_assistant_ledger_native.py
           tests/integration/test_marked_cost_summary_native.py
           tests/integration/test_marked_derived_activity_native.py
           tests/integration/test_marked_event_readers_native.py
@@ -1068,7 +1818,58 @@ jobs:
           tests/integration/test_marked_rollup_migration_native.py
           tests/integration/test_marked_durable_folds_native.py
           tests/integration/test_marked_sql_surface_native.py
+          tests/integration/test_past_time_scenarios.py
+          tests/integration/test_past_time_questions.py
+          tests/integration/test_past_time_faults.py::test_a_delivery_that_has_not_cleared_refuses_the_read
+          tests/integration/test_graph_single_valued_settle.py::test_a_delete_under_postgres_is_settled_by_the_process_that_publishes_it
+          tests/integration/test_graph_single_valued_settle.py::test_a_row_that_holds_again_under_postgres_is_settled_once_it_is_published
+      # Also after a failure: the part's seconds per test file. The shard-weights job
+      # merges the Postgres 18 parts'.
+      - name: Upload this part's test times
+        if: ${{ always() && matrix.profile == 'storage' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-postgres-${{ matrix.postgres }}-storage-${{ matrix.part }}
+          path: junit-postgres-${{ matrix.postgres }}-storage-${{ matrix.part }}.xml
+          if-no-files-found: warn
+          # A re-run of one failed part replaces the report its first attempt uploaded.
+          overwrite: true
+      # A native bot test writes its receipt in the part that runs its file, the part
+      # whose report names it; that part fails when the receipt is missing. A test file
+      # named here that no longer exists fails the step.
+      - name: Native bot receipts this part owes
+        id: receipts
+        if: ${{ !cancelled() && steps.storage_pytest.outcome != 'skipped' }}
+        env:
+          REPORT: junit-postgres-${{ matrix.postgres }}-storage-${{ matrix.part }}.xml
+        run: |
+          for name in cell_bot_bootstrap_native cell_prepared_bot_native; do
+            test -f "tests/integration/test_$name.py"
+            if grep -qsE "classname=\"tests\.integration\.test_${name}[\".]" "$REPORT"; then
+              echo "$name=true" >> "$GITHUB_OUTPUT"
+            fi
+          done
+      - name: Upload native bot bootstrap receipt
+        if: ${{ !cancelled() && steps.receipts.outputs.cell_bot_bootstrap_native == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-bot-bootstrap-postgres-${{ matrix.postgres }}
+          path: ${{ runner.temp }}/native-bot-bootstrap-receipt.json
+          if-no-files-found: error
+          # A re-run of the part replaces the receipt its first attempt uploaded.
+          overwrite: true
+      - name: Upload prepared bot proof
+        if: ${{ !cancelled() && steps.receipts.outputs.cell_prepared_bot_native == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-prepared-bot-proof-postgres-${{ matrix.postgres }}
+          path: ${{ runner.temp }}/native-prepared-bot-proof.json
+          if-no-files-found: error
+          overwrite: true
+      # The durability drills run on physical pairs of their own, apart from the part's
+      # stores and rows, so they run once per major, in the first storage part.
       - name: pytest online-index durability on a private physical standby
+        if: ${{ matrix.profile == 'storage' && matrix.part == '1' }}
         timeout-minutes: 8
         env:
           LOOM_PG_IMAGE: postgres:${{ matrix.postgres }}
@@ -1096,7 +1897,48 @@ jobs:
           bash dev/ci_start_postgres.sh
           docker update --memory 1g --memory-swap 1g loom-scale-index-drill-pg loom-scale-index-drill-pg-standby
           pytest -q tests/integration/test_pg_online_index_durability.py
+      - name: pytest restore durability on a private physical standby
+        if: ${{ matrix.profile == 'storage' && matrix.part == '1' }}
+        timeout-minutes: 8
+        env:
+          LOOM_PG_IMAGE: postgres:${{ matrix.postgres }}
+          LOOM_PG_CONTAINER: loom-scale-restore-drill-pg
+          LOOM_PG_HOST_PORT: "0"
+          LOOM_CELL_RESTORE_DRILL: "1"
+        run: |
+          set -euo pipefail
+          for name in loom-scale-restore-drill-pg loom-scale-restore-drill-pg-standby; do
+            if docker container inspect "$name" >/dev/null 2>&1; then
+              echo "drill container already exists: $name" >&2
+              exit 1
+            fi
+          done
+          if docker network inspect loom-scale-restore-drill-pg-net >/dev/null 2>&1; then
+            echo "drill network already exists" >&2
+            exit 1
+          fi
+          cleanup() {
+            docker rm -f -v loom-scale-restore-drill-pg loom-scale-restore-drill-pg-standby || true
+            docker network rm loom-scale-restore-drill-pg-net || true
+          }
+          trap cleanup EXIT
+          bash dev/ci_start_postgres.sh
+          # Docker reserves the host port; use only this primary's loopback mapping.
+          mapping=$(docker port "$LOOM_PG_CONTAINER" 5432/tcp)
+          if [[ ! "$mapping" =~ ^127\.0\.0\.1:([1-9][0-9]{0,4})$ ]]; then
+            echo "invalid restore drill loopback mapping" >&2
+            exit 1
+          fi
+          port=${BASH_REMATCH[1]}
+          if (( port > 65535 )); then
+            echo "invalid restore drill loopback mapping" >&2
+            exit 1
+          fi
+          export LOOM_CELL_RESTORE_DRILL_DSN="postgres://loom:loomdev@127.0.0.1:$port/loom"
+          docker update --memory 1g --memory-swap 1g loom-scale-restore-drill-pg loom-scale-restore-drill-pg-standby
+          pytest -q tests/integration/test_cell_restore_durability.py
       - name: pytest placement durability on a private physical standby
+        if: ${{ matrix.profile == 'storage' && matrix.part == '1' }}
         timeout-minutes: 8
         env:
           LOOM_PG_IMAGE: postgres:${{ matrix.postgres }}
@@ -1135,12 +1977,12 @@ jobs:
           export LOOM_CELL_PLACE_DRILL_DSN="postgres://loom:loomdev@127.0.0.1:$port/loom"
           docker update --memory 1g --memory-swap 1g loom-scale-place-drill-pg loom-scale-place-drill-pg-standby
           pytest -q tests/integration/test_cell_place_durability.py
-      # The tenant-isolation gates again, against a second server that enforces auth:
+      # The tenant-isolation profile uses a second server that enforces auth:
       # the Postgres read paths (heads by key and by id, narrowed scopes) see real tokens.
-      # They run whether or not the memory suites passed (`!cancelled()`).
+      # Its matrix job runs independently of the storage profile's outcome.
       - name: Boot control plane with auth on
         id: auth_on
-        if: ${{ !cancelled() && steps.issuer.outcome == 'success' }}
+        if: ${{ !cancelled() && matrix.profile == 'isolation' && steps.issuer.outcome == 'success' }}
         env:
           LOOM_AUTH_REQUIRED: "true"
           LOOM_INSTANCE_LABEL: "ci:integration-postgres-auth"
@@ -1154,22 +1996,30 @@ jobs:
           echo "auth-on control plane never became healthy"
           tail -100 server-auth.log
           exit 1
-      # The isolation files that write or read memory. Two read-scope tests seed
-      # superseded and duplicate rows by writing ClickHouse directly, rows the Postgres
-      # authority never held, and the isolation part's other files (run claims, the
+      # The isolation part's files that write or read memory; the two tenant-isolation files
+      # run in the tenant-isolation job. The run claims file runs here too, because a claim
+      # is a `loom.run_claims` row under this authority. The part's other files (the
       # extraction queue, projection failures) hold no Postgres row: they run on the
-      # ClickHouse job.
+      # ClickHouse job. Of the copy rule runs, one test reads its proposal back through the
+      # Postgres read paths and one looks a `served_to` rule's receipts up by the
+      # authority's heads; the others read ClickHouse rows and run on that job. The
+      # presence leakage file holds no Postgres row either, but runs here too: the reads
+      # that answer a run across namespaces are checked under auth in both storage modes,
+      # as the tenant-isolation files are. The plugin's question cases record a person's
+      # in-session answer as a decision on their run, which writes memory under the
+      # authority. A brief save's claim is a Postgres row lease under the authority, so its
+      # two concurrent-save cases run here as well.
       - name: pytest isolation gates (Postgres authority, auth on)
-        if: ${{ !cancelled() && steps.auth_on.outcome == 'success' }}
+        if: ${{ !cancelled() && matrix.profile == 'isolation' && steps.auth_on.outcome == 'success' }}
         env:
           LOOM_AUTH_REQUIRED: "true"
           LOOM_BASE_URL: http://localhost:7778
           LOOM_CH_ANALYSIS_PROBE_INTERVAL_S: "10"
         run: >-
           pytest -q
-          tests/integration/test_cross_principal_leakage.py
-          tests/integration/test_read_scope_isolation.py
           tests/integration/test_session_briefs.py
+          tests/integration/test_session_brief_concurrent.py::test_two_concurrent_saves_keep_both_histories
+          tests/integration/test_session_brief_concurrent.py::test_a_brief_save_reads_its_head_again_under_the_claim
           tests/integration/test_token_mint.py
           tests/integration/_sdk_handoff_ci.py
           tests/integration/test_mcp_session_run_scope.py
@@ -1179,22 +2029,195 @@ jobs:
           tests/integration/test_mirror_checked_list_http.py
           tests/integration/test_analysis_isolation.py
           tests/integration/test_sensitivity_high_canary.py
+          tests/integration/test_run_presence_leakage.py
           tests/integration/test_pg_authority.py
-          -k "not test_a_duplicate_never_resolves_to_a_canonical_outside_the_scope
-          and not test_a_superseded_hit_never_names_a_successor_outside_the_scope"
-      # Last, on its own: `loom reconcile` acts on the whole database, every other test's
-      # rows included, so it runs after them all and in its file's order.
+          tests/integration/test_run_begin_claims.py
+          tests/integration/test_copy_rule_unattended.py::test_a_requested_run_proposes_under_the_postgres_authority
+          tests/integration/test_copy_rule_runs_worker.py::test_a_scheduled_pass_proposes_under_the_postgres_authority
+          tests/integration/test_copy_rule_runs_worker.py::test_a_pass_stopped_between_a_rules_writes_and_its_run_record_copies_nothing_twice
+          tests/integration/test_copy_rule_preview.py::test_a_rule_with_served_to_runs_under_the_postgres_authority
+          tests/integration/test_plugin_run_ledger.py::test_the_person_is_told_of_their_own_questions_and_the_agent_of_none
+          tests/integration/test_plugin_run_ledger.py::test_an_answer_in_the_session_is_the_persons_decision_on_the_run
+      # Last in each storage part: `loom reconcile` acts on the whole database, the
+      # part's storage tests' rows included, so it runs after them in its files' order.
+      # Every part runs it, so it reconciles what each storage file leaves behind.
       - name: pytest (loom reconcile drills)
-        if: ${{ !cancelled() }}
-        run: pytest -q -p no:randomly tests/integration/test_restore_reconcile.py
+        if: ${{ !cancelled() && matrix.profile == 'storage' }}
+        run: >-
+          pytest -q -p no:randomly
+          tests/integration/test_restore_reconcile.py
+          tests/integration/test_worker_restore_reconcile.py
       - name: Upload server log on failure
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: server-log-postgres-${{ matrix.postgres }}
+          name: server-log-postgres-${{ matrix.postgres }}-${{ matrix.profile }}${{ matrix.part && format('-part-{0}', matrix.part) || '' }}
           path: |
             server.log
             server-auth.log
+
+  # Tenant isolation: the two files that send every op under a token narrowed to one user
+  # and probe every read across principals, whole, against a server that requires auth, once
+  # per mode. Each mode is its own check, so a red one is an isolation failure and nothing
+  # else; no other step runs these files and they take no `-k`
+  # (tests/unit/test_isolation_gate_census.py). Loom Lite's check is tenant-isolation-lite.
+  tenant-isolation:
+    name: tenant isolation (${{ matrix.mode }})
+    needs: [validate-ref, clickhouse]
+    runs-on: ubuntu-latest
+    # The two files take about a quarter of an hour in each mode, before the setup.
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: clickhouse
+          # The oldest supported major and the newest.
+          - mode: postgres-16
+            postgres: "16"
+          - mode: postgres-18
+            postgres: "18"
+    env:
+      LOOM_CLICKHOUSE_IMAGE: ${{ needs.clickhouse.outputs.image }}
+      LOOM_CH_HOST: localhost
+      LOOM_CH_PORT: "8123"
+      LOOM_CH_USER: loom
+      LOOM_CH_READER_USER: loom_reader
+      LOOM_CH_PASSWORD: loomdev
+      LOOM_CH_DATABASE: loom
+      LOOM_CH_SECURE: "false"
+      LOOM_AUTH_REQUIRED: "true"
+      LOOM_JWT_SECRET: ci-only-jwt-secret
+      LOOM_RUNTIME_OVERRIDES_REFRESH_SECONDS: "1"
+      LOOM_MODEL_CALLS_POLICY_REFRESH_SECONDS: "2"
+      LOOM_BASE_URL: http://localhost:7777
+      LOOM_EMBEDDING_MODEL: fake-ngram-1024
+      LOOM_LLM_PROVIDER: fake
+      LOOM_LATENCY_BUDGET_MULTIPLIER: "10"
+      LOOM_BACKGROUND_WORKERS: "off"
+      LOOM_INSTANCE_LABEL: "ci:tenant-isolation"
+      # The assistant on its offline provider, which calls no model.
+      LOOM_ASSISTANT_ENABLED: "true"
+      LOOM_ASSISTANT_PROVIDER: fake
+      # The deployment's default code namespace, which the leakage file's code-scope cases
+      # resolve bare code.* calls to.
+      LOOM_CODE_ORG: ci
+      LOOM_CODE_NAMESPACE: code-ci
+      LOOM_CODE_REPO: example/ci
+    steps:
+      - *integration_checkout
+      - *integration_python
+      - *integration_uv
+      - *integration_install
+      - *integration_clickhouse
+      # integration-postgres's storage settings: a synchronous standby, the cells router's
+      # directory beside the cell's database, and the smallest pool and session caps boot
+      # accepts, so a request path that holds both pooled connections while it waits for a
+      # third waits out the 5 s and fails its test.
+      - name: Start Postgres with a synchronous standby
+        if: matrix.postgres
+        env:
+          LOOM_PG_IMAGE: postgres:${{ matrix.postgres }}
+        run: |
+          bash dev/ci_start_postgres.sh
+          docker exec loom-pg psql -U loom -d loom -qc "CREATE DATABASE loom_router"
+          {
+            echo "LOOM_STORAGE_AUTHORITY=postgres"
+            echo "LOOM_PG_DSN=postgres://loom:loomdev@localhost:5432/loom"
+            echo "LOOM_ROUTER_PG_DSN=postgres://loom:loomdev@localhost:5432/loom_router"
+            echo "LOOM_PG_POOL_MAX_SIZE=2"
+            echo "LOOM_PG_DEDICATED_MAX_SESSIONS=1"
+            echo "LOOM_PG_DEDICATED_LONG_MAX_SESSIONS=1"
+            echo "LOOM_PG_ACQUIRE_WAIT_MS=5000"
+          } >> "$GITHUB_ENV"
+      - *integration_migrate
+      # The service in front of Loom that signs a token per end user: the server trusts its
+      # fresh key (LOOM_JWT_END_USER_ISSUERS_JSON) and the tests sign with it.
+      - name: Test end-user issuer
+        run: python -m tests.end_user_issuer "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Start the reference extractor
+        run: |
+          token="$(openssl rand -hex 24)"
+          echo "::add-mask::$token"
+          (cd extractor && LOOM_EXTRACTOR_TOKEN="$token" LOOM_EXTRACTOR_PORT=8790 \
+            nohup python -m loom_extractor > "$GITHUB_WORKSPACE/extractor.log" 2>&1 &)
+          for _ in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8790/healthz >/dev/null && break
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8790/healthz >/dev/null || { tail -50 extractor.log; exit 1; }
+          echo "LOOM_DOCUMENT_EXTRACTOR_URL=http://127.0.0.1:8790" >> "$GITHUB_ENV"
+          echo "LOOM_DOCUMENT_EXTRACTOR_TOKEN=$token" >> "$GITHUB_ENV"
+      # Several web processes, as the image runs: a session's calls land on different ones.
+      - name: Boot control plane
+        run: |
+          LOOM_WEB_WORKERS=3 nohup sh scripts/serve.sh > server.log 2>&1 &
+          for _ in $(seq 1 60); do
+            curl -fsS http://localhost:7777/v1/health && exit 0
+            sleep 1
+          done
+          echo "control plane never became healthy"
+          tail -100 server.log
+          exit 1
+      - name: pytest tenant isolation
+        run: >-
+          pytest -q
+          tests/integration/test_cross_principal_leakage.py
+          tests/integration/test_read_scope_isolation.py
+      - name: Upload server log on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: server-log-tenant-isolation-${{ matrix.mode }}
+          path: |
+            server.log
+            extractor.log
+
+  # Tenant isolation on Loom Lite: the same two files against the Lite server on embedded
+  # chDB, which starts its own extractor, with auth on (tests/integration/_lite_server.py).
+  tenant-isolation-lite:
+    name: tenant isolation (chdb)
+    needs: validate-ref
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # Off until the chdb-core release Lite pins (lite/pyproject.toml) is on PyPI, where
+      # every install of Lite comes from. The pull request that turns the check on deletes
+      # this switch and the conditions on it, and is the check's first run.
+      CHDB_CHECK: "off"
+    steps:
+      - name: The chdb check is off
+        if: env.CHDB_CHECK != 'on'
+        run: >-
+          echo "::notice title=tenant isolation (chdb) is off::It runs nothing until the
+          chdb-core release Lite pins is on PyPI (CHDB_CHECK in ci.yml)."
+      - *integration_checkout
+      - *integration_python
+      - *integration_uv
+      - name: Install Loom from uv.lock (dev, code extras) and the engine Lite pins
+        if: env.CHDB_CHECK == 'on'
+        env:
+          PYTHON_PATH: ${{ steps.python.outputs.python-path }}
+        run: |
+          uv sync --locked --python "${PYTHON_PATH}" --extra dev --extra code
+          engine=$(sed -n 's/^ *"\(chdb-core==[^"]*\)".*/\1/p' lite/pyproject.toml)
+          uv pip install --python "$PWD/.venv/bin/python" "$engine"
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Test end-user issuer
+        if: env.CHDB_CHECK == 'on'
+        run: python -m tests.end_user_issuer "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: pytest tenant isolation on Loom Lite
+        if: env.CHDB_CHECK == 'on'
+        run: >-
+          python -m tests.integration._lite_server --auth --keep -q
+          tests/integration/test_cross_principal_leakage.py
+          tests/integration/test_read_scope_isolation.py
+      - name: Upload server log on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: server-log-tenant-isolation-chdb
+          path: /tmp/loom-lite-it-*/*.log
 
   mixed-version:
     needs: [validate-ref, clickhouse]
@@ -1209,74 +2232,118 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       # The gate builds each build's dashboard bundle.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
+          package-manager-cache: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: python
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
-          enable-cache: true
-          cache-dependency-glob: uv.lock
+          enable-cache: false
       - name: Install Loom from uv.lock
+        env:
+          PYTHON_PATH: ${{ steps.python.outputs.python-path }}
         run: |
-          uv sync --locked --python "${{ steps.python.outputs.python-path }}" --extra dev --extra code
+          uv sync --locked --python "${PYTHON_PATH}" --extra dev --extra code
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       # The base is HEAD~1: the previous commit on a push, and on a pull request the
       # first parent of its merge commit, the target branch as the merge was made. The
       # target branch's tip can carry a newer migration by the time the run starts.
       - name: Mixed-version gate
         run: python scripts/gates/mixed_version.py --require --base HEAD~1
-      - name: Published build ordinary-event compatibility
-        run: python scripts/gates/mixed_version.py --require --base 1cbaf0411114512957b96ec5ea7bbb8058828543
+      # v1.3.0 checks the analyst version before probing retired relations. Head creates
+      # the schema here (--schema-from-head): v1.3.0's migrations set the block-number
+      # columns with MODIFY SETTING, which the resolved ClickHouse release can refuse, and
+      # a published tag cannot change. The step checks that the published build serves
+      # beside head on head's schema, not that it installs on an empty ClickHouse or that
+      # head migrates a schema the published build created.
+      - name: Published build event-view compatibility
+        run: python scripts/gates/mixed_version.py --require --base 47b479dcdae4c089aef2690428fa4c9a8f54554c --schema-from-head
 
   sdk-rust:
     needs: validate-ref
-    name: rust sdk (${{ matrix.rust }}, fmt, tests, clippy, docs, package)
+    name: rust sdk (${{ matrix.rust }}, ${{ matrix.mode }}, fmt, tests, clippy, docs, package)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        rust: ["1.84.1", stable]
+        rust: ["1.85.1", stable]
+        mode: [async, blocking]
     defaults:
       run:
         working-directory: sdk/rust
     env:
       CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+      RUST_SDK_FEATURES: ${{ matrix.mode == 'blocking' && '--features blocking' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
       - name: Install Rust with format and lint components
+        env:
+          RUST_TOOLCHAIN: ${{ matrix.rust }}
         run: |
-          rustup toolchain install "${{ matrix.rust }}" --profile minimal --component rustfmt --component clippy
-          rustup override set "${{ matrix.rust }}"
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --component rustfmt --component clippy
+          rustup override set "${RUST_TOOLCHAIN}"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Check the independent Rust SDK version
+        run: python ../../scripts/release/rust_sdk.py check-version
       # The library leaves dependency locking to its consumers; each toolchain resolves once.
       - name: Resolve dependencies for this toolchain
         run: cargo generate-lockfile
       - name: Rust formatting
         run: cargo fmt --check
+      - name: Install Rust coverage tools
+        id: rust-coverage-tools
+        if: github.event_name == 'pull_request' && matrix.rust == 'stable'
+        continue-on-error: true
+        run: |
+          rustup component add llvm-tools-preview
+          cargo install --locked cargo-llvm-cov --version 0.9.2
       - name: Unit, HTTP contract and documentation tests
-        run: cargo test --locked
+        env:
+          COLLECT_RUST_COVERAGE: ${{ steps.rust-coverage-tools.outcome == 'success' }}
+        run: |
+          if [[ "$COLLECT_RUST_COVERAGE" == true ]]; then
+            cargo llvm-cov --locked --all-targets $RUST_SDK_FEATURES --no-report
+          else
+            cargo test --locked --all-targets $RUST_SDK_FEATURES
+          fi
+          cargo test --locked --doc $RUST_SDK_FEATURES
+      - name: Export Rust coverage as LCOV
+        id: rust-coverage
+        if: steps.rust-coverage-tools.outcome == 'success'
+        continue-on-error: true
+        run: cargo llvm-cov report $RUST_SDK_FEATURES --lcov --output-path "$RUNNER_TEMP/rust.lcov"
+      - name: Report Rust SDK changed-line coverage
+        if: steps.rust-coverage.outcome == 'success'
+        continue-on-error: true
+        uses: ClickHouse/loom/.github/actions/patch-coverage@63aa00bd388a5636573edaa5b10f34224785e018
+        with:
+          component: Rust SDK
+          working-directory: sdk/rust
+          report: ${{ runner.temp }}/rust.lcov
       - name: Lint the library, tests and examples
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets $RUST_SDK_FEATURES -- -D warnings
       - name: API documentation
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --locked --no-deps
+        run: cargo doc --locked --no-deps $RUST_SDK_FEATURES
       - name: Verify the distributable crate and its license
         run: |
-          cargo package --locked
-          for archive in target/package/clickhouse-loom-*.crate; do
-            package="$(basename "$archive" .crate)"
-            tar -xOf "$archive" "$package/LICENSE" | cmp - ../../LICENSE
-          done
+          version=$(python ../../scripts/release/rust_sdk.py check-version)
+          cargo package --locked $RUST_SDK_FEATURES
+          python ../../scripts/release/rust_sdk.py verify-package \
+            "target/package/clickhouse-loom-$version.crate" \
+            --expected-commit "$(git rev-parse HEAD)"
 
   sdk-typescript:
     needs: validate-ref
@@ -1287,29 +2354,30 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: python
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
-          enable-cache: true
-          cache-dependency-glob: uv.lock
+          enable-cache: false
       - name: Install Loom from uv.lock (no extras)
+        env:
+          PYTHON_PATH: ${{ steps.python.outputs.python-path }}
         run: |
-          uv sync --locked --python "${{ steps.python.outputs.python-path }}"
+          uv sync --locked --python "${PYTHON_PATH}"
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       # The SDK's operation table and wire types are generated from the
       # server's registry; a server change that alters a
       # request or response shape must regenerate them in the same PR.
       - name: generated ops.ts is current
         run: python scripts/codegen/sdk_ts_gen.py --check
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-          cache-dependency-path: sdk/typescript/package-lock.json
+          package-manager-cache: false
       - name: npm ci
         working-directory: sdk/typescript
         run: npm ci --no-audit --no-fund
@@ -1317,19 +2385,43 @@ jobs:
       # ts examples type-checked against src, vitest.
       - name: lint + type-check + version + README examples + unit tests
         working-directory: sdk/typescript
+        env:
+          LOOM_TEST_COVERAGE: ${{ github.event_name == 'pull_request' && '1' || '' }}
         run: npm run check
+      - name: Report TypeScript SDK changed-line coverage
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: ClickHouse/loom/.github/actions/patch-coverage@63aa00bd388a5636573edaa5b10f34224785e018
+        with:
+          component: TypeScript SDK
+          working-directory: sdk/typescript
+          report: sdk/typescript/coverage/lcov.info
       # ESM + CJS build, the dist tests over the exact export
       # list, publint and arethetypeswrong — the package must resolve for
       # CommonJS consumers and bundlers before it is ever published.
       - name: build + dist tests + publint + attw
         working-directory: sdk/typescript
         run: npm run check:dist
+      - name: SDK API documentation with locked tooling
+        working-directory: sdk/typescript
+        run: npm run docs
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22.13.0"
+          package-manager-cache: false
+      # Build tools run above on the development runtime. The packed SDK, with the locked
+      # Anthropic 1.8 baseline, runs at its floor, as does the 1.11 band below.
+      - name: Distribution and packed consumers on minimum Node
+        working-directory: sdk/typescript
+        run: npm run test:dist
       # Keep the locked 1.8 baseline above and qualify the other supported band
       # against the same source, native tool runner and package exports.
       - name: Claude memory tool with Anthropic 1.11
         working-directory: sdk/typescript
         run: |
-          npm install --no-save --package-lock=false --no-audit --no-fund @anthropic-ai/sdk@1.11.0
+          npm ci --prefix ../../.github/anthropic-sdk-1.11 --ignore-scripts --no-audit --no-fund
+          rm -r node_modules/@anthropic-ai/sdk
+          ln -s "$GITHUB_WORKSPACE/.github/anthropic-sdk-1.11/node_modules/@anthropic-ai/sdk" node_modules/@anthropic-ai/sdk
           npm run type-check
           npx vitest run src/integrations/claude-memory.test.ts src/integrations/claude-memory-runner.test.ts
           npx vitest run --config vitest.dist.config.ts test/package/exports.test.ts
@@ -1358,11 +2450,13 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
       - name: Adapter tests and mypy --strict
-        run: make test-sdk-adapters SDK_ADAPTERS_PYTHON="$(which python)" SDK_ADAPTERS_RESOLUTION="${{ matrix.lowest && 'lowest-direct' || 'highest' }}"
+        env:
+          RESOLUTION: ${{ matrix.lowest && 'lowest-direct' || 'highest' }}
+        run: make test-sdk-adapters SDK_ADAPTERS_PYTHON="$(which python)" SDK_ADAPTERS_RESOLUTION="${RESOLUTION}"
 
   sdk-python-package:
     needs: validate-ref
@@ -1392,8 +2486,9 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
-      - name: Install uv
-        run: pip install uv
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
       - name: Build wheel + sdist
         run: uv build sdk/python --out-dir dist
       - name: Install the wheel into a clean venv
@@ -1427,7 +2522,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
       - name: Build the SDK and extension distributions

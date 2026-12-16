@@ -1,0 +1,27 @@
+{
+  "about": "One skill package, its manifest and its content hash. The server's rule and the SDK's folder reader are both held to it. `files` is sorted by the path's UTF-8 bytes, which is not the order of its UTF-16 code units.",
+  "files": [
+    {
+      "path": "LICENSE",
+      "text": ""
+    },
+    {
+      "path": "SKILL.md",
+      "text": "---\nname: deploy-notes\ndescription: Use when deploying a release.\n---\n\nRead `references/steps.md`, then save what changed with `memory.set`.\n"
+    },
+    {
+      "path": "references/steps.md",
+      "text": "1. Check the window.\n2. Deploy.\n"
+    },
+    {
+      "path": "references/\uff5e.md",
+      "text": "A path above U+FFFF sorts after this one by UTF-8 bytes.\n"
+    },
+    {
+      "path": "references/\ud83d\ude00.md",
+      "text": "caf\u00e9\n"
+    }
+  ],
+  "manifest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  LICENSE\nbd8bd30f54b3933abf6065359eea5fd7e2cd43bfc0b479caafef228bb77d989a  SKILL.md\n8beedea287db08d14782618cfce156a49ac412ba79c446ed02eea5d99011bcd3  references/steps.md\nfd1ad74db67bde71df869e92ceeaebf3934b0a9ec157a029329e132ce736969c  references/\uff5e.md\n7b49b9e063bd91a4f9252b413261f5557b9c570aa61516989499f64a62dbcdd6  references/\ud83d\ude00.md\n",
+  "content_sha256": "cbd2e20464246e736c76af2d116af44a8478776821f87fb931ae5da7b4835cfc"
+}

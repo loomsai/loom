@@ -1,16 +1,37 @@
+---
+description: Connect Cursor to Loom over MCP. Share project decisions across sessions, use indexed code, and choose a local or team MCP setup.
+seo:
+  title: Shared agent memory for Cursor with MCP
+---
+
 # Cursor
 
-Cursor gets Loom in three pieces:
+Connect Cursor to Loom to save decisions and reuse lessons from earlier sessions.
+Other clients connected to the same Loom server with access to that namespace
+can recall those lessons.
 
-| Piece              | What it gives                                      | How                                                                                                                                                     |
-| ------------------ | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| MCP tools          | the `loom_*` tools in Cursor's agent               | the [plugin](#plugin), the [install link](#mcp-tools) for a local single-user server, or `loom install --client cursor` ([MCP clients](mcp-clients.md)) |
-| Skills             | the `loom` and `loom-code` skills                  | the [plugin](#plugin), or `npx skills add ClickHouse/loom --skill loom loom-code`                                                                       |
-| Transcript capture | each conversation's turns in `conversation.append` | the `sessionEnd` hook `integrations/cursor/cursor-session-hook.sh`                                                                                      |
+Cursor gets Loom in four pieces:
 
-The Cursor plugin carries the MCP entry and the `loom` and `loom-code` skills, and has no
-hooks: no code shunt and no capture of tool calls, runs or working memory; the
-[Claude Code](claude-code.md) and [Codex](codex.md) plugins have those.
+| Piece              | What it gives                                                              | How                                                                                                                                                      |
+| ------------------ | -------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| MCP tools          | the `loom_*` tools in Cursor's agent                                       | the [plugin](#plugin), the [install link](#mcp-tools) for a local single-user server, or `loom install --client cursor` ([MCP clients](mcp-clients.md))  |
+| Skills             | the root [skills](standalone-skills.md)                                    | the [plugin](#plugin), or `npx skills add ClickHouse/loom --skill loom loom-memory loom-code loom-status`                                                |
+| Code hook          | whole-file reads and one-file symbol searches answered from the code index | `loom install --client cursor` ([code hook in other clients](../../guides/code-hook-in-other-clients.md#cursor-grok-build))                              |
+| Transcript capture | each conversation's turns in `conversation.append`                         | the `sessionEnd` hook `integrations/cursor/cursor-session-hook.sh`, which `loom install --client cursor --record-sessions` registers ([below](#install)) |
+
+The Cursor plugin carries the MCP entry and the `loom`, `loom-memory`, `loom-code` and
+`loom-status` skills, and has no hooks. `loom install --client cursor` writes the MCP
+entry, the code hook's entries in `~/.cursor/hooks.json` and, if you choose it,
+transcript capture. The code hook is experimental, needs macOS or Linux and Node 18 or
+newer, and is checked with Grok Build 3.34.14 and 3.34.23. Its output for a call it lets
+run names no permission, so your run mode still decides whether a command asks. In
+recorded sessions, Cursor ran `Shell`, `Grep` and `Read` calls with that output (3.34.14),
+and in the Allowlist run mode still asked before a shell command that is not on the
+allowlist (3.34.23). Cursor puts your email address in every hook payload (`user_email`);
+the hook neither records nor sends it. The tools it refuses or only observes are in the
+[client table](../code-index/agent-use.md#clients-with-a-code-hook). Capture of tool
+calls, runs and working memory is in the [Claude Code](claude-code.md) and
+[Codex](codex.md) plugins.
 
 ## Plugin
 
@@ -57,12 +78,16 @@ loom install --client cursor --server-url https://loom.example.com --token "$LOO
 ```
 
 This merges a `mcpServers.loom` entry (`url` plus an `Authorization` header) into
-`~/.cursor/mcp.json`. Restart Cursor afterwards. Toolsets, the agent label and the
+`~/.cursor/mcp.json`. It also installs the
+[code hook](../../guides/code-hook-in-other-clients.md#cursor-grok-build); `--no-hook`
+writes the MCP entry only. Restart Cursor afterwards. Toolsets, the agent label and the
 per-client file table are in [MCP clients](mcp-clients.md#wire-a-client-with-loom-install).
 
 Then add `.cursor/rules/loom.mdc` from [agent instructions](agent-instructions.md), so
 the agent knows when to recall, save and use the code index, unless the repository's
 `AGENTS.md` already carries the block.
+Use the [shared-memory MCP check](mcp-clients.md#verify-shared-memory-through-mcp)
+to verify save and recall through separate authorized sessions.
 
 ### Connect an indexed checkout
 
@@ -139,11 +164,31 @@ access to that index. When saved lessons exist for the hit, they can accompany t
 
 ## Transcript capture
 
-A hook you register yourself. `cursor-session-hook.sh` hands a finished conversation's
+A `sessionEnd` hook. `cursor-session-hook.sh` hands a finished conversation's
 transcript to `loom ingest-transcript`, which posts each turn to `conversation.append`.
 Turns are stored only when the namespace has conversation logging on.
 
 ### Install
+
+`loom install --client cursor --record-sessions` registers the hook (on a terminal,
+answering yes to its "Keep full session transcripts?" question does the same). It keeps
+the token in `~/.loom/config.json`, writes a wrapper,
+`~/.loom/code-hook/<version>/cursor/loom-session-hook.sh`, that sets `LOOM_BASE_URL`,
+`LOOM_NAMESPACE` (the token's one namespace) and the `loom` CLI's directory on `PATH`
+before it runs the hook, and adds the wrapper to `~/.cursor/hooks.json` as a `sessionEnd`
+entry. Capture is installed with the
+[code hook](../../guides/code-hook-in-other-clients.md#cursor-grok-build), in one write of
+`~/.cursor/hooks.json`, so it needs what the hook needs: macOS or Linux, Node 18 or newer
+on `PATH` and a passing self-test. When the code hook fails, the command adds no capture,
+says so when you asked for capture and none is installed, and exits 1; the steps by hand
+below need no Node and no self-test. A first install with a token that names several
+namespaces adds no capture; a rerun with such a token keeps the installed capture as it
+is. Step 5 below is still yours. `loom install --client cursor --no-record-sessions` takes
+the entry and the wrapper out, and leaves the rest of `~/.cursor/hooks.json` as it is,
+even when the code hook fails. `loom install --remove --client cursor` takes them out too,
+and also removes the MCP entry `loom install` wrote.
+
+For a custom setup, register the hook by hand:
 
 1. Install the `loom` CLI from a Loom checkout (`pip install -e .`) or from git
    (`pip install "git+https://github.com/ClickHouse/loom"`), with `python3` on `PATH`.
@@ -161,8 +206,13 @@ Turns are stored only when the namespace has conversation logging on.
    ```
 
 4. Give the hook its environment. An app started from the dock does not see your shell
-   profile, so keep the token in `~/.loom/token` (`loom mint-token --save` writes it) and
-   set the rest in a wrapper that `hooks.json` points at:
+   profile, so sign in with `loom login`, or keep a token in `~/.loom/token`
+   (`loom mint-token --save` writes it), and set the rest in a wrapper that `hooks.json`
+   points at. `loom login`, and a run signed by its session, need the Python SDK beside
+   the CLI, which step 1 does not install: `pip install clickhouse-loom` of the same
+   release as the server package (from a clone, `pip install ./sdk/python`). A stored
+   sign-in signs a run only for the server it signed in to, so the wrapper leaves
+   `LOOM_BASE_URL` out or sets it to that address:
 
    ```bash
    #!/usr/bin/env bash
@@ -174,16 +224,21 @@ Turns are stored only when the namespace has conversation logging on.
    on the dashboard's Conversations page, or `conversation.set_logging`). Until then the
    server accepts the turns and stores none.
 
-| Variable                     | Default                 | Meaning                                                                                         |
-| ---------------------------- | ----------------------- | ----------------------------------------------------------------------------------------------- |
-| `LOOM_NAMESPACE`             | required                | namespace the thread is written to                                                              |
-| `LOOM_API_KEY`               | `~/.loom/token`         | the token; the CLI reads it from the environment, so it never appears on the command line       |
-| `LOOM_BASE_URL`              | `http://localhost:7777` | Loom server                                                                                     |
-| `LOOM_AGENT`                 | `cursor`                | `agent` on the conversation rows                                                                |
-| `LOOM_BIN`                   | `loom`                  | the CLI to run                                                                                  |
-| `LOOM_CAPTURE_CONVERSATIONS` | `true`                  | `false` turns the hook into a no-op                                                             |
-| `LOOM_INGEST_MAX_BYTES`      | `16777216`              | a larger transcript is skipped, not truncated                                                   |
-| `LOOM_INGEST_TIMEOUT`        | `120`                   | seconds the CLI may run (needs `timeout` or `gtimeout`); keep it under the `hooks.json` timeout |
+| Variable                     | Default                 | Meaning                                                                                                                                                                           |
+| ---------------------------- | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `LOOM_NAMESPACE`             | required                | namespace the thread is written to                                                                                                                                                |
+| `LOOM_API_KEY`               | resolved by the command | the token, which `loom ingest-transcript` reads from this variable first, never from argv; unset, the command resolves it ([where it runs](../../reference/cli.md#where-it-runs)) |
+| `LOOM_BASE_URL`              | resolved by the command | the Loom server, which `loom ingest-transcript` reads from this variable first; unset, the command resolves it (the same section)                                                 |
+| `LOOM_AGENT`                 | `cursor`                | `agent` on the conversation rows                                                                                                                                                  |
+| `LOOM_BIN`                   | `loom`                  | the CLI to run                                                                                                                                                                    |
+| `LOOM_CAPTURE_CONVERSATIONS` | `true`                  | `false` turns the hook into a no-op                                                                                                                                               |
+| `LOOM_INGEST_MAX_BYTES`      | `16777216`              | a larger transcript is skipped, not truncated                                                                                                                                     |
+| `LOOM_INGEST_TIMEOUT`        | `120`                   | seconds the CLI may run (needs `timeout` or `gtimeout`); keep it under the `hooks.json` timeout                                                                                   |
+
+For every run, `loom` first loads the `.env` of the directory the hook is started in (or
+the file `LOOM_ENV_FILE` names; empty for none) into its environment, without replacing a
+variable already set, so a `LOOM_BASE_URL`, `LOOM_API_KEY` or `LOOM_API_KEY_FILE` in that
+file counts as set for the command, ahead of a stored `loom login` session.
 
 ### What the hook reads
 
@@ -229,8 +284,13 @@ file is skipped with a message on stderr.
 - **Quiet.** Diagnostics are one line on stderr prefixed `loom-cursor-hook:` and name no
   transcript text and no token.
 - **Manual mode.** `cursor-session-hook.sh <transcript>` ingests one file and exits with
-  the CLI's code (`2` configuration, `3` the transcript was skipped, otherwise the
-  CLI's).
+  the CLI's code. `2` is a missing namespace, CLI or `python3`, a `LOOM_INGEST_MAX_BYTES`
+  or `LOOM_INGEST_TIMEOUT` that is not a whole number, or the command's refusal of a run
+  it finds no token for: the hook takes no `--token`, so sign in with `loom login` or set
+  `LOOM_API_KEY`. `3` is a transcript that was skipped. `1` is a transcript the hook
+  could not read, a server that stopped answering part-way, a token that holds a
+  character outside printable ASCII, or a stored `loom login` session that could not give
+  a token. Any other code is the CLI's.
 
 ## Limits
 

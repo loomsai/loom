@@ -73,7 +73,6 @@ def test_no_scalar_repo_configures_nothing(monkeypatch: pytest.MonkeyPatch) -> N
     repos._config_errors.clear()
     assert repos.configured_repos() == []
     assert repos.config_error_count() == 0
-    assert repos.default_git_dir() == ""
 
 
 def test_scalar_repo_without_org_or_namespace_is_a_config_error(

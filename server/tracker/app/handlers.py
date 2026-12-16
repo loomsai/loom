@@ -14,6 +14,7 @@ import logging
 from typing import Any
 
 from server.core.errors import ValidationError
+from server.observability import degradations
 from server.tracker.api.models import (
     TrackerAnswerInput,
     TrackerAnswerOutput,
@@ -98,6 +99,7 @@ async def _attach_fixed_by_files(src: Any, org: str, ns: str, items: list[dict[s
     try:
         files = await src.pr_files(org, ns, wanted[:32])
     except Exception as e:  # noqa: BLE001 — enrichment only
+        degradations.partial("tracker", "fixed_by_files_unread", e)
         common._unavailable("tracker.item/files", ns, e)
         return
     for it in items:
@@ -309,6 +311,7 @@ async def _answer_elsewhere(
     for ns, a in zip(namespaces, outs, strict=True):
         if isinstance(a, BaseException):
             logger.info("tracker.answer on %s failed inside a fan-out: %s", ns, a)
+            degradations.partial("tracker", "linked_tracker_unread", a)
             continue
         served = [s for s in a.sections if s.status == "served" and not s.params.get("numbers")]
         if not served:

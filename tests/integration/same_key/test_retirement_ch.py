@@ -170,6 +170,7 @@ async def test_a_retirement_a_later_write_overtook_is_not_reported(ch, org, monk
     # keeps the revision, so the retirement is neither reported nor mirrored.
     from server.memory import store as M
     from server.memory.app.auto_resolution import RetirementTracker
+    from server.memory.domain import standing
     from server.memory.store import lifecycle
 
     row = _row(org, "s2", "User lives in Paris", datetime(2023, 5, 1))
@@ -185,7 +186,8 @@ async def test_a_retirement_a_later_write_overtook_is_not_reported(ch, org, monk
         await insert(rows, ch=ch, **insert_options)
 
     monkeypatch.setattr(lifecycle, "insert_memory_versions", revision_first)
-    tracker = RetirementTracker()
+    # The winner stands as the row does, so only the race decides.
+    tracker = RetirementTracker(behind={str(row["memory_id"]): standing.of_row(row)})
     victims = [{**row, "superseded_by": "winner"}]
     n = await M.supersede_duplicates(
         org,
@@ -207,6 +209,7 @@ async def test_a_key_set_again_under_a_new_id_overtakes_the_retirement(
     # Deleted and set again after the retirement's read: a new memory_id at the key.
     from server.memory import store as M
     from server.memory.app.auto_resolution import RetirementTracker
+    from server.memory.domain import standing
     from server.memory.store import lifecycle
 
     row = _row(org, "s2", "User lives in Paris", datetime(2023, 5, 1))
@@ -218,7 +221,8 @@ async def test_a_key_set_again_under_a_new_id_overtakes_the_retirement(
         await insert(rows, ch=ch, **insert_options)
 
     monkeypatch.setattr(lifecycle, "insert_memory_versions", reset_first)
-    tracker = RetirementTracker()
+    # The winner stands as the row does, so only the race decides.
+    tracker = RetirementTracker(behind={str(row["memory_id"]): standing.of_row(row)})
     victims = [{**row, "superseded_by": "winner"}]
     n = await M.supersede_duplicates(
         org,
@@ -230,6 +234,74 @@ async def test_a_key_set_again_under_a_new_id_overtakes_the_retirement(
         namespace=NS,
     )
     assert n == 0 and tracker.retired(victims) == []
+
+
+async def _head(ch: Any, org: str, memory_id: Any) -> dict[str, Any]:
+    """Every column of the row's current version."""
+    (row,) = await ch.query_all(
+        "SELECT * FROM loom.memory FINAL WHERE org = {org:String} AND memory_id = {id:UUID}"
+        " SETTINGS select_sequential_consistency = 1",
+        params={"org": org, "id": str(memory_id)},
+    )
+    return row
+
+
+async def test_a_refused_retirement_leaves_both_rows_live_and_flagged_beside_each_other(
+    ch, org
+) -> None:
+    # A caller's statement, then a tool result under its key from another session.
+    from server.memory import store as M
+    from server.memory.app.key_supersession import supersede_same_key_rows
+
+    # `value_json` as a write of a string stores it, so a rewrite renders the same value.
+    said = {"source_class": "asserted", "value_json": "{}"}
+    read = {"source_class": "external", "value_json": "{}"}
+    stated = _row(org, "s2", "User lives in Paris", datetime(2023, 5, 1), **said)
+    fetched = _row(org, "s3", "User lives in Lyon", datetime(2023, 6, 1), **read)
+    await M.insert_memory_versions([stated, fetched], ch=ch)
+    written = [await _head(ch, org, r["memory_id"]) for r in (stated, fetched)]
+    retired = await supersede_same_key_rows(
+        org=org, namespace=NS, new_rows=[fetched], ch=ch, follows=[], policy="newest_wins"
+    )
+    assert retired == 0
+
+    # Each row reads back as it was written but for the flag, which names the other.
+    flag = {"status", "conflict_with", "version", "updated_at"}
+    for before, other in zip(written, reversed(written), strict=True):
+        after = await _head(ch, org, before["memory_id"])
+        assert (before["status"], before["conflict_with"]) == ("active", [])
+        assert (after["status"], after["conflict_with"]) == ("conflicted", [other["memory_id"]])
+        assert after["version"] > before["version"]
+        assert {k: v for k, v in after.items() if k not in flag} == {
+            k: v for k, v in before.items() if k not in flag
+        }
+        assert after["superseded_by"] == "" and after["tombstoned_at"] is None
+
+    # The refusal is recorded with ids, keys and identity; nothing is listed as retired.
+    (record,) = await ch.query_all(
+        "SELECT actor, namespace, subject FROM loom.audit_log WHERE org = {org:String}"
+        " AND event_type = 'memory.auto_supersede_refused'"
+        " SETTINGS select_sequential_consistency = 1",
+        params={"org": org},
+    )
+    assert (record["actor"], record["namespace"]) == ("process:loom", NS)
+    assert json.loads(record["subject"]) == {
+        "reason": "lower_standing_successor",
+        "path": "same_key_newest_wins",
+        "count": 1,
+        "kept": [
+            {
+                "memory_id": str(stated["memory_id"]),
+                "memory_key": KEY,
+                "agent": "bot",
+                "user_id": USER,
+                "session_id": "s2",
+                "successor": str(fetched["memory_id"]),
+                "successor_key": KEY,
+            }
+        ],
+    }
+    assert await _records(ch, org) == []
 
 
 async def test_a_retirement_chain_is_read_to_its_end(ch, org) -> None:
@@ -574,7 +646,7 @@ async def test_a_bulk_checking_its_revised_rows_edges_reads_once(ch, org, n) -> 
     write = MemoryBulkSetInput(org=org, namespace=NS, agent="bot", user_id=USER, entries=entries)
     counted = _Counted(ch)
     revised = {r.memory_id for r in results}
-    await _close_overtaken_edges(write, results, revised, high=set(), entity_map={}, ch=counted)
+    await _close_overtaken_edges(write, results, revised, high=set(), ch=counted)
     assert counted.sent == 1
 
 
@@ -721,7 +793,7 @@ async def test_failures_a_retry_would_leave_pending_hold_no_place_in_the_scan(
     await ch.insert("loom.memory_projection_failures", rows, settings={"async_insert": 0})
     try:
         scan = _OnlyOrgs(ch, [erasing, young, other])
-        scanned = await scan_active_projection_failures(limit=3, ch=scan)
+        scanned = await scan_active_projection_failures(limit=3, ch=scan, exclude_orgs=frozenset())
         assert [f.org for f in scanned] == [other]
     finally:
         await ch.execute(

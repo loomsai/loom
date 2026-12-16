@@ -110,6 +110,7 @@ def _chunk(cid: str, vec: list[float], *, tomb: Any = None) -> dict[str, Any]:
         "context_source": "structural",
         "lexemes": "",
         "symbol_ids": [],
+        "doc_lines": [],
         "embedding": vec,
         "embedding_dim": len(vec),
         "embed_attempts": 0,

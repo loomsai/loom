@@ -25,6 +25,7 @@ from datetime import datetime
 
 import pytest
 
+from server.cli import _client
 from server.cli.import_recall import (
     _cmd_import_recall,
     _recall_classify_table,
@@ -38,6 +39,7 @@ from server.cli.import_recall import (
     _recall_parse_dt,
     _recall_plan_writes,
 )
+from tests.unit.cli_commands import session_of
 
 # ---- synthetic fixture DB ------------------------------------------------
 
@@ -385,6 +387,102 @@ def test_cmd_import_recall_executes_plan_with_mocked_writer(tmp_path, monkeypatc
     assert ops.count("conversation.append") == 4
 
 
+def test_a_suite_refusal_is_printed_and_the_exit_code_is_1(tmp_path, monkeypatch, capsys) -> None:
+    """Fails when a write a required regression suite refused ends the run, is not
+    printed with the hash to record results under, or leaves the exit code 0."""
+    from server.core.errors import ChecksRequiredError
+    from server.memory.domain.suite_gate import Held
+
+    p = tmp_path / "recall.sqlite"
+    _build_fixture(str(p))
+    calls: list[str] = []
+    refused: list[str] = []
+
+    async def _writer(op, payload):
+        calls.append(op)
+        if op == "memory.set" and not refused:
+            key = payload["memory_key"]
+            refused.append(key)
+            identity = ("o", "n", "recall", "-", "-", key)
+            held = Held(key, "deploys", 3, "missing", 0, 0, 0, "c" * 64, False, identity)
+            raise ChecksRequiredError([held]).mark_value_carried()
+
+    async def _close():
+        pass
+
+    async def _make_writer(args):
+        return _writer, _close
+
+    monkeypatch.setattr("server.cli.import_recall._recall_make_writer", _make_writer)
+
+    class _Args:
+        sqlite = str(p)
+        org = "o"
+        namespace = "n"
+        agent = "recall"
+        base_url = None
+        token = None
+        dry_run = False
+
+    assert _cmd_import_recall(_Args()) == 1
+    # The writes after the refused one still went out.
+    assert calls.count("memory.set") == 2 and calls.count("conversation.append") == 4
+    printed = capsys.readouterr()
+    assert f"'{refused[0]}' is held by required regression suite 'deploys'" in printed.err
+    assert "content hash " + "c" * 64 in printed.err
+    assert "1 failed" in printed.out
+
+
+def test_a_write_stored_as_a_proposal_is_counted_apart_and_named(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    """Fails when a `memory.set` the namespace's review rule stored as a proposal counts
+    as a write that is served, when its key is not named before the last line, or when
+    the run exits 1."""
+    p = tmp_path / "recall.sqlite"
+    _build_fixture(str(p))
+    proposed: list[str] = []
+
+    async def _writer(op, payload):
+        if op == "memory.set" and not proposed:
+            proposed.append(payload["memory_key"])
+            return {"status": "proposed"}
+        return {"status": "active"} if op == "memory.set" else None
+
+    async def _close():
+        pass
+
+    async def _make_writer(args):
+        return _writer, _close
+
+    monkeypatch.setattr("server.cli.import_recall._recall_make_writer", _make_writer)
+
+    class _Args:
+        sqlite = str(p)
+        org = "o"
+        namespace = "n"
+        agent = "recall"
+        base_url = None
+        token = None
+        dry_run = False
+
+    assert _cmd_import_recall(_Args()) == 0
+    assert capsys.readouterr().out.splitlines()[-3:] == [
+        "1 write is stored as a proposal and is served after an admin accepts it "
+        "(loom proposals list --namespace n --org o):",
+        f"  {proposed[0]}",
+        "✓ import complete: 7 writes ok, 1 stored as a proposal, 0 failed",
+    ]
+    # An import sent to a server names it in the listing.
+    proposed.clear()
+    _Args.base_url = "http://loom.test"
+    assert _cmd_import_recall(_Args()) == 0
+    header = capsys.readouterr().out.splitlines()[-3]
+    listing = "loom proposals list --namespace n --org o --server http://loom.test"
+    assert header.endswith(f"({listing}):")
+    assert session_of(listing) == ("o", "http://loom.test", None)
+
+
 def test_cmd_import_recall_dry_run_writes_nothing(tmp_path, monkeypatch) -> None:
     p = tmp_path / "recall.sqlite"
     _build_fixture(str(p))
@@ -505,6 +603,79 @@ async def test_make_writer_over_http_posts_with_the_token(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
+async def test_the_http_writer_returns_the_answer_and_names_a_refusal_by_its_code(
+    monkeypatch,
+) -> None:
+    """Fails when the writer drops the op's answer, so a proposal cannot be told from a
+    served write; when a refusal prints without its code and message or with the raw
+    body, which echoes the value; or when a page on a 200 counts as a write."""
+    import argparse
+
+    import httpx
+
+    from server.cli import import_recall
+
+    message = "The key holds an accepted fact: propose a change to it instead."
+    refusal = {"detail": {"code": "KEY_HOLDS_FACT", "message": message, "echo": "SECRET"}}
+    answers = {
+        "/v1/memory.set": httpx.Response(200, json={"status": "proposed", "noop": False}),
+        "/v1/memory.update": httpx.Response(409, json=refusal),
+        "/v1/profile.set": httpx.Response(200, text="<html>sign in</html>"),
+        "/v1/knowledge.add": httpx.Response(200, json=["not", "an", "object"]),
+    }
+    real = httpx.AsyncClient
+    transport = httpx.MockTransport(lambda request: answers[request.url.path])
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=transport, **kw))
+    writer, closer = await import_recall._make_writer(
+        argparse.Namespace(base_url="http://loom.test", token="T"), dict, timeout_s=1.0
+    )
+    assert await writer("memory.set", {"value": "SECRET"}) == {"status": "proposed", "noop": False}
+    with pytest.raises(RuntimeError) as refused:
+        await writer("memory.update", {"value": "SECRET"})
+    assert str(refused.value) == f"HTTP 409 KEY_HOLDS_FACT: {message}"
+    with pytest.raises(RuntimeError, match="HTTP 200, not a JSON answer"):
+        await writer("profile.set", {})
+    assert await writer("knowledge.add", {}) == {}
+    await closer()
+
+
+@pytest.mark.asyncio
+async def test_the_in_process_writer_returns_the_handlers_answer(monkeypatch) -> None:
+    """Fails when the in-process writer drops what the handler returned, or answers
+    anything but an empty object for a handler that returns nothing."""
+    import argparse
+
+    from server.cli import import_recall
+    from server.memory.api.models_crud import MemorySetOutput
+
+    class _CH:
+        connected = False
+
+        async def connect(self) -> None: ...
+
+        async def disconnect(self) -> None: ...
+
+    monkeypatch.setattr("server.core.ch.get_client", lambda: _CH())
+    stored = MemorySetOutput(version=7, status="proposed", memory_key="k")
+
+    async def _set(p):
+        return stored
+
+    async def _nothing(p):
+        return None
+
+    writer, closer = await import_recall._make_writer(
+        argparse.Namespace(base_url=None, token=None, org="o"),
+        lambda: {"memory.set": _set, "profile.set": _nothing},
+        timeout_s=1.0,
+    )
+    assert await writer("memory.set", {}) == stored.model_dump(mode="json")
+    assert (await writer("memory.set", {}))["status"] == "proposed"
+    assert await writer("profile.set", {}) == {}
+    await closer()
+
+
+@pytest.mark.asyncio
 async def test_a_write_awaiting_publication_is_done_over_http_and_in_process(monkeypatch) -> None:
     """PUBLICATION_PENDING says the write committed and is not to be repeated: neither
     writer counts it as failed. Any other 503 still fails."""
@@ -527,8 +698,8 @@ async def test_a_write_awaiting_publication_is_done_over_http_and_in_process(mon
     writer, closer = await import_recall._make_writer(
         argparse.Namespace(base_url="http://loom.test/", token="T"), dict, timeout_s=1.0
     )
-    await writer("knowledge.add", {})
-    with pytest.raises(httpx.HTTPStatusError):
+    assert await writer("knowledge.add", {}) == {}
+    with pytest.raises(RuntimeError, match="HTTP 503 BACKEND_UNAVAILABLE"):
         await writer("memory.set", {})
     await closer()
 
@@ -549,5 +720,76 @@ async def test_a_write_awaiting_publication_is_done_over_http_and_in_process(mon
         lambda: {"knowledge.add": _pending},
         timeout_s=1.0,
     )
-    await writer("knowledge.add", {})
+    assert await writer("knowledge.add", {}) == {}
     await closer()
+
+
+def test_an_import_over_http_ends_with_the_notes_of_its_answers(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    """Fails when an import over `--base-url` whose answers name a field the server did
+    not apply and a part it could not read ends with its counts alone, when the notes
+    change standard output or the exit code, or when a dry run, which sends nothing,
+    prints a note."""
+    from tests.unit.cli_notes import NOTED, recall_answers, run_notes_of
+
+    p = tmp_path / "recall.sqlite"
+    _build_fixture(str(p))
+
+    class _Args:
+        sqlite = str(p)
+        org = "o"
+        namespace = "n"
+        agent = "recall"
+        base_url = "http://loom.test/"
+        token = "T"
+        dry_run = False
+
+    keys: dict = {}
+    answered = recall_answers(monkeypatch, keys)
+    assert _cmd_import_recall(_Args()) == 0
+    plain = capsys.readouterr()
+    keys.update(NOTED)
+    answered.clear()
+    assert _cmd_import_recall(_Args()) == 0
+    noted = capsys.readouterr()
+    assert plain.err == "" and noted.out == plain.out
+    assert len(answered) == 8 and noted.err == run_notes_of(answered)
+
+    answered.clear()
+    _Args.dry_run = True
+    assert _cmd_import_recall(_Args()) == 0
+    assert answered == [] and capsys.readouterr().err == ""
+
+
+async def test_a_write_made_in_process_is_counted_into_no_run(monkeypatch, capsys) -> None:
+    """Fails when the in-process writer counts its answers into the run's notes: no
+    transport answers there, and the `degraded` an in-process answer holds is not bound
+    to its call, so a number of calls made from it would be wrong."""
+    import argparse
+
+    from server.cli import import_recall
+    from server.memory.api.models_crud import MemorySetOutput
+
+    class _CH:
+        connected = False
+
+        async def connect(self) -> None: ...
+
+        async def disconnect(self) -> None: ...
+
+    monkeypatch.setattr("server.core.ch.get_client", lambda: _CH())
+    stored = MemorySetOutput(version=7, status="active", memory_key="k", degraded=["zz_part"])
+
+    async def _set(p):
+        return stored
+
+    writer, closer = await import_recall._make_writer(
+        argparse.Namespace(base_url=None, token=None, org="o"),
+        lambda: {"memory.set": _set},
+        timeout_s=1.0,
+    )
+    with _client.run_notes():
+        assert (await writer("memory.set", {}))["degraded"] == ["zz_part"]
+    await closer()
+    assert capsys.readouterr().err == ""

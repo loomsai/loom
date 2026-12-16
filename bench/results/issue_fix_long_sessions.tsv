@@ -1,0 +1,227 @@
+task	repository	arm	repetition	dollars	wall_seconds	answered_requests	graded	resolved
+astropy__astropy-18914	astropy/astropy	L	1	0.122400	47.9	8	no	
+astropy__astropy-18914	astropy/astropy	N	1	0.188216	91.9	11	no	
+astropy__astropy-18914	astropy/astropy	L	2	0.124594	50.1	8	no	
+astropy__astropy-18914	astropy/astropy	N	2	0.194996	90.2	13	no	
+astropy__astropy-18914	astropy/astropy	L	3	0.192837	92.7	12	no	
+astropy__astropy-18914	astropy/astropy	N	3	0.297378	145.5	17	no	
+astropy__astropy-18914	astropy/astropy	L	4	0.121256	45.4	8	no	
+astropy__astropy-18914	astropy/astropy	N	4	0.078544	13.0	5	no	
+astropy__astropy-18914	astropy/astropy	L	5	0.116889	48.4	7	no	
+astropy__astropy-18914	astropy/astropy	N	5	0.254302	156.3	20	no	
+astropy__astropy-8946	astropy/astropy	L	1	0.124549	147.3	9	yes	no
+astropy__astropy-8946	astropy/astropy	N	1	0.314530	512.9	32	yes	no
+astropy__astropy-8946	astropy/astropy	L	2	0.095489	22.3	6	yes	no
+astropy__astropy-8946	astropy/astropy	N	2	0.138415	111.8	11	yes	no
+astropy__astropy-8946	astropy/astropy	L	3	0.111608	94.4	8	yes	no
+astropy__astropy-8946	astropy/astropy	N	3	0.183903	193.7	18	yes	no
+astropy__astropy-8946	astropy/astropy	L	4	0.254153	246.5	22	yes	no
+astropy__astropy-8946	astropy/astropy	N	4	0.124593	138.1	11	yes	no
+astropy__astropy-8946	astropy/astropy	L	5	0.102957	97.5	7	yes	no
+astropy__astropy-8946	astropy/astropy	N	5	0.150437	172.9	15	yes	no
+psf__black-3855	psf/black	L	1	0.224298	141.5	20	yes	no
+psf__black-3855	psf/black	N	1	0.323111	295.3	32	yes	no
+psf__black-3855	psf/black	L	2	0.161137	109.7	15	yes	no
+psf__black-3855	psf/black	N	2	0.142532	66.9	12	yes	no
+psf__black-3855	psf/black	L	3	0.198001	152.4	18	yes	no
+psf__black-3855	psf/black	N	3	0.223698	165.4	21	yes	no
+psf__black-3855	psf/black	L	4	0.214837	180.0	20	yes	no
+psf__black-3855	psf/black	N	4	0.184125	95.5	15	yes	no
+psf__black-3855	psf/black	L	5	0.170596	86.0	15	yes	no
+psf__black-3855	psf/black	N	5	0.241170	142.5	24	yes	no
+psf__black-3926	psf/black	L	1	0.157059	110.8	13	yes	no
+psf__black-3926	psf/black	N	1	0.127082	141.7	12	yes	no
+psf__black-3926	psf/black	L	2	0.226813	139.9	18	yes	no
+psf__black-3926	psf/black	N	2	0.169631	78.9	15	yes	no
+psf__black-3926	psf/black	L	3	0.212935	100.0	19	yes	no
+psf__black-3926	psf/black	N	3	0.168759	76.5	15	yes	no
+psf__black-3926	psf/black	L	4	0.185642	116.6	16	yes	no
+psf__black-3926	psf/black	N	4	0.193664	209.6	15	yes	no
+psf__black-3926	psf/black	L	5	0.222971	102.9	17	yes	no
+psf__black-3926	psf/black	N	5	0.275074	154.7	24	yes	no
+psf__black-4231	psf/black	L	1	0.152483	194.6	13	yes	no
+psf__black-4231	psf/black	N	1	0.127302	69.9	11	yes	no
+psf__black-4231	psf/black	L	2	0.170331	130.8	15	yes	no
+psf__black-4231	psf/black	N	2	0.206651	188.8	20	yes	no
+psf__black-4231	psf/black	L	3	0.215990	200.0	20	yes	no
+psf__black-4231	psf/black	N	3	0.143983	130.9	14	yes	no
+psf__black-4231	psf/black	L	4	0.209590	280.3	19	yes	no
+psf__black-4231	psf/black	N	4	0.164811	215.1	16	yes	no
+psf__black-4231	psf/black	L	5	0.126075	58.6	10	yes	no
+psf__black-4231	psf/black	N	5	0.193569	274.2	18	yes	no
+pydata__xarray-10338	pydata/xarray	L	1	0.130163	55.4	9	yes	yes
+pydata__xarray-10338	pydata/xarray	N	1	0.153614	63.8	11	yes	yes
+pydata__xarray-10338	pydata/xarray	L	2	0.129606	58.0	8	yes	yes
+pydata__xarray-10338	pydata/xarray	N	2	0.133497	50.9	10	yes	yes
+pydata__xarray-10338	pydata/xarray	L	3	0.167026	67.9	12	yes	yes
+pydata__xarray-10338	pydata/xarray	N	3	0.144826	48.3	10	yes	yes
+pydata__xarray-10338	pydata/xarray	L	4	0.154612	71.0	12	yes	yes
+pydata__xarray-10338	pydata/xarray	N	4	0.154660	55.0	13	yes	yes
+pydata__xarray-10338	pydata/xarray	L	5	0.170939	77.3	13	yes	yes
+pydata__xarray-10338	pydata/xarray	N	5	0.141702	58.6	10	yes	yes
+pylint-dev__pylint-11295	pylint-dev/pylint	L	1	0.125587	45.1	9	yes	no
+pylint-dev__pylint-11295	pylint-dev/pylint	N	1	0.168120	239.4	16	yes	no
+pylint-dev__pylint-11295	pylint-dev/pylint	L	2	0.145138	54.1	13	yes	no
+pylint-dev__pylint-11295	pylint-dev/pylint	N	2	0.178636	60.0	20	yes	no
+pylint-dev__pylint-11295	pylint-dev/pylint	L	3	0.184149	238.1	19	yes	no
+pylint-dev__pylint-11295	pylint-dev/pylint	N	3	0.187883	207.8	22	yes	no
+pylint-dev__pylint-11295	pylint-dev/pylint	L	4	0.135517	48.2	11	yes	no
+pylint-dev__pylint-11295	pylint-dev/pylint	N	4	0.164614	56.8	17	yes	no
+pylint-dev__pylint-11295	pylint-dev/pylint	L	5	0.147606	68.6	14	yes	no
+pylint-dev__pylint-11295	pylint-dev/pylint	N	5	0.106815	32.8	8	yes	no
+pylint-dev__pylint-9126	pylint-dev/pylint	L	1	0.110468	33.5	8	yes	no
+pylint-dev__pylint-9126	pylint-dev/pylint	N	1	0.174390	129.1	15	yes	yes
+pylint-dev__pylint-9126	pylint-dev/pylint	L	2	0.104486	27.4	8	yes	no
+pylint-dev__pylint-9126	pylint-dev/pylint	N	2	0.176100	66.8	15	yes	no
+pylint-dev__pylint-9126	pylint-dev/pylint	L	3	0.094461	19.9	6	yes	no
+pylint-dev__pylint-9126	pylint-dev/pylint	N	3	0.199477	134.8	19	yes	no
+pylint-dev__pylint-9126	pylint-dev/pylint	L	4	0.212909	76.8	20	yes	no
+pylint-dev__pylint-9126	pylint-dev/pylint	L	5	0.227201	81.6	20	yes	no
+python__mypy-11347	python/mypy	L	1	0.168871	104.0	13	yes	yes
+python__mypy-11347	python/mypy	N	1	0.104971	189.8	9	yes	no
+python__mypy-11347	python/mypy	L	2	0.118092	55.2	8	yes	no
+python__mypy-11347	python/mypy	N	2	0.122608	53.6	11	yes	no
+python__mypy-11347	python/mypy	L	3	0.131171	71.6	11	yes	no
+python__mypy-11347	python/mypy	N	3	0.125479	64.1	10	yes	no
+python__mypy-11347	python/mypy	L	4	0.133376	60.5	11	yes	no
+python__mypy-11347	python/mypy	N	4	0.105575	54.0	8	yes	no
+python__mypy-11347	python/mypy	L	5	0.097795	204.1	4	yes	no
+python__mypy-11347	python/mypy	N	5	0.170637	257.2	15	yes	no
+python__mypy-12358	python/mypy	L	1	0.216521	104.2	19	no	
+python__mypy-12358	python/mypy	N	1	0.153700	66.2	13	no	
+python__mypy-12358	python/mypy	L	2	0.160191	58.9	12	no	
+python__mypy-12358	python/mypy	N	2	0.168977	61.7	16	no	
+python__mypy-12358	python/mypy	L	3	0.175109	72.6	15	no	
+python__mypy-12358	python/mypy	N	3	0.174317	65.1	16	no	
+python__mypy-12358	python/mypy	L	4	0.178230	94.4	15	no	
+python__mypy-12358	python/mypy	N	4	0.169126	81.2	13	no	
+python__mypy-12358	python/mypy	L	5	0.191701	86.5	17	no	
+python__mypy-12358	python/mypy	N	5	0.159544	67.3	15	no	
+python__mypy-12776	python/mypy	L	1	0.132023	49.7	11	yes	yes
+python__mypy-12776	python/mypy	N	1	0.178398	209.2	15	yes	yes
+python__mypy-12776	python/mypy	L	2	0.189789	421.9	17	yes	no
+python__mypy-12776	python/mypy	N	2	0.207969	253.2	21	yes	yes
+python__mypy-12776	python/mypy	L	3	0.231444	451.8	24	yes	yes
+python__mypy-12776	python/mypy	N	3	0.193113	274.9	17	yes	yes
+python__mypy-12776	python/mypy	L	4	0.186507	452.2	18	yes	yes
+python__mypy-12776	python/mypy	N	4	0.175334	267.9	16	yes	yes
+python__mypy-12776	python/mypy	L	5	0.208913	122.0	18	yes	yes
+python__mypy-12776	python/mypy	N	5	0.185502	233.7	17	yes	yes
+python__mypy-19110	python/mypy	L	1	0.258608	117.1	25	yes	no
+python__mypy-19110	python/mypy	N	1	0.268389	130.1	28	yes	no
+python__mypy-19110	python/mypy	L	2	0.214156	116.4	22	yes	no
+python__mypy-19110	python/mypy	N	2	0.367275	202.5	38	yes	no
+python__mypy-19110	python/mypy	L	3	0.166446	244.3	18	yes	no
+python__mypy-19110	python/mypy	N	3	0.271530	147.9	30	yes	no
+python__mypy-19110	python/mypy	L	4	0.355713	196.3	35	yes	no
+python__mypy-19110	python/mypy	N	4	0.229383	124.3	24	yes	no
+python__mypy-19110	python/mypy	L	5	0.231879	106.6	23	yes	no
+python__mypy-19110	python/mypy	N	5	0.170168	93.3	18	yes	no
+python__mypy-20608	python/mypy	L	1	0.428074	315.0	40	yes	yes
+python__mypy-20608	python/mypy	N	1	0.320345	298.6	35	yes	yes
+python__mypy-20608	python/mypy	L	2	0.394214	245.4	41	yes	yes
+python__mypy-20608	python/mypy	N	2	0.286828	284.4	30	yes	yes
+python__mypy-20608	python/mypy	L	3	0.494050	450.9	42	yes	yes
+python__mypy-20608	python/mypy	N	3	0.440370	354.9	48	yes	yes
+python__mypy-20608	python/mypy	L	4	0.366102	353.0	35	yes	yes
+python__mypy-20608	python/mypy	N	4	0.489690	551.5	51	yes	yes
+python__mypy-20608	python/mypy	L	5	0.364645	360.2	37	yes	yes
+python__mypy-20608	python/mypy	N	5	0.376723	336.5	37	yes	yes
+python__mypy-21102	python/mypy	L	1	0.215568	96.8	16	yes	yes
+python__mypy-21102	python/mypy	N	1	0.118497	38.7	9	yes	yes
+python__mypy-21102	python/mypy	L	2	0.209359	136.4	17	yes	yes
+python__mypy-21102	python/mypy	N	2	0.183652	99.9	18	yes	yes
+python__mypy-21102	python/mypy	L	3	0.126855	47.7	9	yes	yes
+python__mypy-21102	python/mypy	N	3	0.133192	53.1	10	yes	yes
+python__mypy-21102	python/mypy	L	4	0.269748	164.4	25	yes	yes
+python__mypy-21102	python/mypy	N	4	0.173596	85.7	16	yes	yes
+python__mypy-21102	python/mypy	L	5	0.240292	135.5	18	yes	yes
+python__mypy-21102	python/mypy	N	5	0.222291	366.3	17	yes	yes
+python__mypy-21273	python/mypy	L	1	0.165873	88.2	16	yes	yes
+python__mypy-21273	python/mypy	N	1	0.137143	317.4	13	yes	yes
+python__mypy-21273	python/mypy	L	2	0.191438	88.6	17	yes	yes
+python__mypy-21273	python/mypy	L	3	0.198449	249.3	21	yes	yes
+python__mypy-21273	python/mypy	N	3	0.246190	168.3	24	yes	no
+python__mypy-21273	python/mypy	L	4	0.138096	79.1	12	yes	yes
+python__mypy-21273	python/mypy	L	5	0.189269	143.5	17	yes	yes
+python__mypy-21273	python/mypy	N	5	0.208560	105.9	22	yes	yes
+python__mypy-21528	python/mypy	L	1	0.341233	188.9	36	yes	yes
+python__mypy-21528	python/mypy	N	1	0.384703	337.1	40	yes	yes
+python__mypy-21528	python/mypy	L	2	0.315302	288.1	31	yes	no
+python__mypy-21528	python/mypy	N	2	0.352096	482.7	37	yes	yes
+python__mypy-21528	python/mypy	L	3	0.386198	380.2	38	yes	no
+python__mypy-21528	python/mypy	N	3	0.244352	247.5	24	yes	yes
+python__mypy-21528	python/mypy	L	4	0.347698	205.9	36	yes	no
+python__mypy-21528	python/mypy	N	4	0.272085	267.0	29	yes	no
+python__mypy-21528	python/mypy	L	5	0.271643	174.5	28	yes	yes
+python__mypy-21528	python/mypy	N	5	0.402326	390.1	42	yes	yes
+python__mypy-21866	python/mypy	L	1	0.229189	281.4	22	yes	no
+python__mypy-21866	python/mypy	N	1	0.182109	221.2	19	yes	no
+python__mypy-21866	python/mypy	L	2	0.264157	267.7	27	yes	no
+python__mypy-21866	python/mypy	N	2	0.180561	231.7	21	yes	no
+python__mypy-21866	python/mypy	L	3	0.531384	495.6	50	yes	no
+python__mypy-21866	python/mypy	N	3	0.195300	309.3	21	yes	no
+python__mypy-21866	python/mypy	L	4	0.213330	274.8	22	yes	no
+python__mypy-21866	python/mypy	N	4	0.269636	406.2	31	yes	no
+python__mypy-21866	python/mypy	L	5	0.340918	513.2	35	yes	no
+python__mypy-21866	python/mypy	N	5	0.234973	262.7	25	yes	no
+sympy__sympy-16498	sympy/sympy	L	1	0.162520	265.3	11	no	
+sympy__sympy-16498	sympy/sympy	N	1	0.171506	230.7	14	no	
+sympy__sympy-16498	sympy/sympy	L	2	0.140691	171.8	9	no	
+sympy__sympy-16498	sympy/sympy	N	2	0.191649	321.7	17	no	
+sympy__sympy-16498	sympy/sympy	L	3	0.179402	206.6	12	no	
+sympy__sympy-16498	sympy/sympy	N	3	0.222145	738.9	19	no	
+sympy__sympy-16498	sympy/sympy	L	4	0.155320	210.3	11	no	
+sympy__sympy-16498	sympy/sympy	N	4	0.136046	274.2	11	no	
+sympy__sympy-16498	sympy/sympy	L	5	0.184922	370.5	12	no	
+sympy__sympy-16498	sympy/sympy	N	5	0.204038	514.3	21	no	
+sympy__sympy-23983	sympy/sympy	L	1	0.140425	270.4	12	no	
+sympy__sympy-23983	sympy/sympy	N	1	0.144526	254.8	15	no	
+sympy__sympy-23983	sympy/sympy	L	2	0.215833	366.8	21	no	
+sympy__sympy-23983	sympy/sympy	N	2	0.157945	262.3	15	no	
+sympy__sympy-23983	sympy/sympy	L	3	0.127203	118.0	10	no	
+sympy__sympy-23983	sympy/sympy	N	3	0.138939	235.6	14	no	
+sympy__sympy-23983	sympy/sympy	L	4	0.328584	273.1	29	no	
+sympy__sympy-23983	sympy/sympy	N	4	0.213585	453.4	23	no	
+sympy__sympy-23983	sympy/sympy	L	5	0.109697	82.7	8	no	
+sympy__sympy-23983	sympy/sympy	N	5	0.147937	183.6	15	no	
+sympy__sympy-30268	sympy/sympy	L	1	0.185402	231.9	13	yes	no
+sympy__sympy-30268	sympy/sympy	N	1	0.195516	186.7	19	yes	no
+sympy__sympy-30268	sympy/sympy	L	2	0.247118	237.3	19	yes	no
+sympy__sympy-30268	sympy/sympy	N	2	0.490356	538.7	42	yes	no
+sympy__sympy-30268	sympy/sympy	L	3	0.272256	312.1	19	yes	no
+sympy__sympy-30268	sympy/sympy	N	3	0.503672	687.0	41	yes	no
+sympy__sympy-30268	sympy/sympy	L	4	0.213231	348.4	17	yes	no
+sympy__sympy-30268	sympy/sympy	N	4	0.570092	564.5	47	yes	no
+sympy__sympy-30268	sympy/sympy	L	5	0.541630	578.5	44	yes	no
+sympy__sympy-30268	sympy/sympy	N	5	0.701103	697.2	55	yes	no
+sympy__sympy-30387	sympy/sympy	L	1	0.390023	434.2	26	yes	no
+sympy__sympy-30387	sympy/sympy	N	1	0.310599	242.4	23	yes	yes
+sympy__sympy-30387	sympy/sympy	L	2	0.525780	439.3	33	yes	no
+sympy__sympy-30387	sympy/sympy	N	2	0.373270	280.7	25	yes	no
+sympy__sympy-30387	sympy/sympy	L	3	0.334311	225.5	25	yes	yes
+sympy__sympy-30387	sympy/sympy	N	3	0.338128	395.6	26	yes	no
+sympy__sympy-30387	sympy/sympy	L	4	0.257220	267.4	19	yes	yes
+sympy__sympy-30387	sympy/sympy	N	4	0.376665	289.2	26	yes	no
+sympy__sympy-30387	sympy/sympy	L	5	0.260115	230.7	18	yes	yes
+sympy__sympy-30387	sympy/sympy	N	5	0.358015	363.2	28	yes	yes
+sympy__sympy-30714	sympy/sympy	L	1	0.125460	101.0	9	yes	yes
+sympy__sympy-30714	sympy/sympy	N	1	0.168706	143.1	17	yes	yes
+sympy__sympy-30714	sympy/sympy	L	2	0.138136	147.7	11	yes	yes
+sympy__sympy-30714	sympy/sympy	N	2	0.118197	90.5	11	yes	yes
+sympy__sympy-30714	sympy/sympy	L	3	0.135415	121.6	9	yes	yes
+sympy__sympy-30714	sympy/sympy	N	3	0.150515	104.8	15	yes	yes
+sympy__sympy-30714	sympy/sympy	L	4	0.195767	153.6	19	yes	yes
+sympy__sympy-30714	sympy/sympy	N	4	0.132767	148.6	11	yes	yes
+sympy__sympy-30714	sympy/sympy	L	5	0.098027	58.3	6	yes	yes
+sympy__sympy-30714	sympy/sympy	N	5	0.099275	114.9	8	yes	yes
+sympy__sympy-pr30601	sympy/sympy	L	1	0.252865	302.2	20	yes	no
+sympy__sympy-pr30601	sympy/sympy	N	1	0.187089	184.8	14	yes	no
+sympy__sympy-pr30601	sympy/sympy	L	2	0.309260	431.7	24	yes	no
+sympy__sympy-pr30601	sympy/sympy	N	2	0.246816	431.9	22	yes	no
+sympy__sympy-pr30601	sympy/sympy	L	3	0.275370	392.4	20	yes	no
+sympy__sympy-pr30601	sympy/sympy	N	3	0.417951	799.3	23	yes	no
+sympy__sympy-pr30601	sympy/sympy	L	4	0.280761	443.5	23	yes	no
+sympy__sympy-pr30601	sympy/sympy	N	4	0.200218	328.2	16	yes	no
+sympy__sympy-pr30601	sympy/sympy	L	5	0.265416	353.4	21	yes	no
+sympy__sympy-pr30601	sympy/sympy	N	5	0.422408	1010.0	28	yes	no

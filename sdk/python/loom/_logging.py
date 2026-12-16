@@ -21,12 +21,20 @@ from collections.abc import Mapping
 
 logger = logging.getLogger("loom")
 
-#: Credential headers: the scheme and the last four characters survive.
+#: Credential headers: at most the last four characters of the last word of the value
+#: survive, and for the two authorization headers a scheme word of `SCHEMES`.
 CREDENTIAL_HEADERS: frozenset[str] = frozenset(
     {"authorization", "proxy-authorization", "x-api-key", "cookie", "set-cookie"}
 )
 
-_BEARER_RE = re.compile(r"(?i)\b(Bearer|Basic|Token)\s+([A-Za-z0-9._~+/=-]{8,})")
+#: The credential headers whose value starts with a scheme word. A key or a cookie has none.
+SCHEME_HEADERS: frozenset[str] = frozenset({"authorization", "proxy-authorization"})
+
+#: The scheme words a line keeps, in lower case, in a header and in free text. Any other
+#: first word of a header is part of the secret.
+SCHEMES: tuple[str, ...] = ("bearer", "basic", "token")
+
+_BEARER_RE = re.compile(rf"(?i)\b({'|'.join(SCHEMES)})\s+([A-Za-z0-9._~+/=-]{{8,}})")
 
 
 def redact_secret(secret: str) -> str:
@@ -34,14 +42,24 @@ def redact_secret(secret: str) -> str:
     return f"…{secret[-4:]}" if len(secret) > 8 else "…"
 
 
+def _after_scheme(scheme: str, secret: str) -> str:
+    """`secret` behind its scheme word. A Basic credential decodes to a user name and a
+    password, so no character of it is shown."""
+    return f"{scheme} …" if scheme.lower() == "basic" else f"{scheme} {redact_secret(secret)}"
+
+
 def redact_header_value(name: str, value: str) -> str:
     """The value of header `name` as it may appear in a log line."""
-    if name.lower() not in CREDENTIAL_HEADERS:
+    lower = name.strip().lower()
+    if lower not in CREDENTIAL_HEADERS:
         return value
-    parts = value.strip().split(None, 1)
-    if len(parts) == 2:
-        return f"{parts[0]} {redact_secret(parts[1])}"
-    return redact_secret(value)
+    # The eight characters are counted on the last word, so a short one shows no character.
+    words = value.split()
+    if not words:
+        return "…"
+    if len(words) > 1 and lower in SCHEME_HEADERS and words[0].lower() in SCHEMES:
+        return _after_scheme(words[0], words[-1])
+    return redact_secret(words[-1])
 
 
 def redact_headers(headers: Mapping[str, str]) -> dict[str, str]:
@@ -51,7 +69,7 @@ def redact_headers(headers: Mapping[str, str]) -> dict[str, str]:
 
 def redact_text(text: str) -> str:
     """Rewrite bearer / basic / token credentials embedded in free text."""
-    return _BEARER_RE.sub(lambda m: f"{m.group(1)} {redact_secret(m.group(2))}", text)
+    return _BEARER_RE.sub(lambda m: _after_scheme(m.group(1), m.group(2)), text)
 
 
 class SensitiveHeadersFilter(logging.Filter):

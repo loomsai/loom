@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from server.core.hashing import sha256_value
+from server.identity.domain.read_scope import WHOLE_NAMESPACE
 from server.memory.api.models_observe import ObserveCrystallizeInput, ObserveRecordInput
 from server.memory.app import observe as observe_handlers
 from server.memory.app.observe import handle_observe_crystallize, handle_observe_record
@@ -175,48 +178,154 @@ async def test_record_idempotent_key_on_same_content(install_ch):
 @pytest.mark.asyncio
 async def test_crystallize_marks_pending_observations_ready(install_ch, monkeypatch):
     ch = install_ch(StubCH())
-    ch.query_all_returns.append([{"memory_key": "obs:sess-1:abcd1234"}])
+    keys = ["obs:sess-1:abcd1234", "obs:sess-1:efgh5678"]
+    ch.query_all_returns.append([{"memory_key": k} for k in keys])
 
     from server.memory import store as memory_repo
 
-    fake_row = memory_repo.MemoryRow(
-        memory_id="11111111-1111-1111-1111-111111111111",
-        org="o",
-        namespace="n",
-        agent="a",
-        user_id="-",
-        session_id="sess-1",
-        memory_key="obs:sess-1:abcd1234",
-        memory_type="episodic",
-        value={"kind": "file_edit", "narrative": "[file_edit] tool=Edit"},
-        confidence=1.0,
-        version=123,
-        pinned=False,
-        created_at=__import__("datetime").datetime(2026, 6, 12),
-        expires_at=None,
-        tags=[OBSERVATION_TAG, "file_edit"],
-        entities=["x.py"],
-    )
+    def _row(i, key):
+        return memory_repo.MemoryRow(
+            memory_id=f"1111111{i}-1111-1111-1111-111111111111",
+            org="o",
+            namespace="n",
+            agent="a",
+            user_id="-",
+            session_id="sess-1",
+            memory_key=key,
+            memory_type="episodic",
+            value={"kind": "file_edit", "narrative": "[file_edit] tool=Edit"},
+            confidence=1.0,
+            version=123,
+            pinned=False,
+            created_at=__import__("datetime").datetime(2026, 6, 12),
+            expires_at=None,
+            tags=[OBSERVATION_TAG, "file_edit"],
+            entities=["x.py"],
+        )
 
-    async def _fake_get_by_key(identity, key, **kw):
-        assert key == "obs:sess-1:abcd1234"
-        return fake_row
+    reads = []
 
-    monkeypatch.setattr(memory_repo, "get_by_key", _fake_get_by_key)
+    async def _fake_get_many_by_keys(identity, memory_keys, **kw):
+        reads.append((list(memory_keys), kw))
+        return [_row(i, k) for i, k in enumerate(memory_keys)]
+
+    async def _no_point_reads(*a, **kw):
+        raise AssertionError("crystallize reads its rows in one bulk read")
+
+    monkeypatch.setattr(memory_repo, "get_many_by_keys", _fake_get_many_by_keys)
+    monkeypatch.setattr(memory_repo, "get_by_key", _no_point_reads)
 
     out = await handle_observe_crystallize(
         ObserveCrystallizeInput(org="o", namespace="n", agent="a", session_id="sess-1")
     )
-    assert out.enqueued == 1
+    assert out.enqueued == 2
+    assert [r[0] for r in reads] == [keys]
+    assert reads[0][1]["strong"] is True
+    assert reads[0][1]["scope"] is WHOLE_NAMESPACE
     assert len(ch.insert_calls) == 1
-    written = ch.insert_calls[0][1][0]
-    assert CRYSTALLIZE_READY_TAG in written["tags"]
-    assert OBSERVATION_TAG in written["tags"]
-    assert "file_edit" in written["tags"]
+    written = ch.insert_calls[0][1]
+    assert [w["memory_key"] for w in written] == keys
+    for w in written:
+        assert CRYSTALLIZE_READY_TAG in w["tags"]
+        assert OBSERVATION_TAG in w["tags"]
+        assert "file_edit" in w["tags"]
+        assert w["entities"] == ["x.py"]
     scan_sql = ch.query_all_calls[0][0]
     assert "memory_type = 'episodic'" in scan_sql
     assert "has(tags, {obs_tag:String})" in scan_sql
     assert "NOT has(tags, {ready_tag:String})" in scan_sql
+
+
+@pytest.mark.asyncio
+async def test_crystallize_reads_a_large_flush_in_field_sized_slices(install_ch, monkeypatch):
+    """At the 2000-row cap with a long session id, neither the keys nor the read's
+    (memory_id, version) pairs go over one ClickHouse field."""
+    from server.core.ch_params import FIELD_BYTES, format_bind_value
+    from server.memory import store as memory_repo
+
+    ch = install_ch(StubCH())
+    sid = "s" * 120
+    keys = [f"obs:{sid}:{i:08x}" for i in range(2000)]
+    ch.query_all_returns.append([{"memory_key": k} for k in keys])
+    batches: list[list[str]] = []
+
+    async def _fake_get_many_by_keys(identity, memory_keys, **kw):
+        batches.append(list(memory_keys))
+        return []
+
+    monkeypatch.setattr(memory_repo, "get_many_by_keys", _fake_get_many_by_keys)
+
+    await handle_observe_crystallize(
+        ObserveCrystallizeInput(
+            org="o", namespace="n", agent="a", session_id=sid, max_observations=2000
+        )
+    )
+    assert [k for b in batches for k in b] == keys
+    assert len(batches) > 2, "a 120-character session id needs more than two slices"
+    widest_pairs = [("6e4944f5-4215-48e7-bd69-36d08ac79a8d", 2**64 - 1)]
+    for batch in batches:
+        assert len(format_bind_value(batch, top_level=False).encode()) <= FIELD_BYTES
+        pairs = format_bind_value(widest_pairs * len(batch), top_level=False)
+        assert len(pairs.encode()) <= FIELD_BYTES
+
+
+@pytest.mark.asyncio
+async def test_crystallize_at_the_cap_reads_two_slices_and_writes_sixteen_rows_at_a_time(
+    install_ch, monkeypatch
+):
+    """2,000 keys under a UUID session id are read in two slices and written 16 rows at a
+    time, and every row is counted."""
+    import datetime as _dt
+    import uuid
+
+    from server.memory import store as memory_repo
+
+    sid = "0f8fad5b-d9cb-469f-a165-70867728950e"
+    keys = [f"obs:{sid}:{i:08x}" for i in range(2000)]
+    reads: list[int] = []
+    writes: list[int] = []
+
+    async def _fake_get_many_by_keys(identity, memory_keys, **kw):
+        reads.append(len(memory_keys))
+        return [
+            memory_repo.MemoryRow(
+                memory_id=str(uuid.UUID(int=i + 1)),
+                org="o",
+                namespace="n",
+                agent="a",
+                user_id="-",
+                session_id=sid,
+                memory_key=k,
+                memory_type="episodic",
+                value={"kind": "file_edit"},
+                confidence=1.0,
+                version=1,
+                pinned=False,
+                created_at=_dt.datetime(2026, 6, 12),
+                expires_at=None,
+                tags=[OBSERVATION_TAG],
+            )
+            for i, k in enumerate(memory_keys)
+        ]
+
+    async def _fake_insert(rows, read, **kw):
+        assert [r["memory_key"] for r in rows] == [h.memory_key for h in read]
+        writes.append(len(rows))
+        return len(rows)
+
+    monkeypatch.setattr(memory_repo, "get_many_by_keys", _fake_get_many_by_keys)
+    monkeypatch.setattr(memory_repo, "insert_versions_over_heads", _fake_insert)
+    ch = install_ch(StubCH())
+    ch.query_all_returns.append([{"memory_key": k} for k in keys])
+
+    out = await handle_observe_crystallize(
+        ObserveCrystallizeInput(
+            org="o", namespace="n", agent="a", session_id=sid, max_observations=2000
+        )
+    )
+    assert reads == [1024, 976]
+    assert set(writes) == {16} and sum(writes) == 2000
+    assert out.enqueued == 2000
 
 
 @pytest.mark.asyncio
@@ -361,7 +470,9 @@ async def test_worker_scan_filters_ready_not_done(monkeypatch):
     ch = StubCH()
     monkeypatch.setattr("server.core.ch.get_client", lambda: ch)
     ch.query_all_returns.append([])
-    await observe_extract.find_ready_sessions(observe_extract.ObserveExtractConfig(), ch=ch)
+    await observe_extract.find_ready_sessions(
+        observe_extract.ObserveExtractConfig(), ch=ch, refused=()
+    )
     sql, _ = ch.query_all_calls[0]
     assert "memory_type = 'episodic'" in sql
     assert "has(tags, {ready_tag:String})" in sql
@@ -637,3 +748,333 @@ async def test_record_stores_no_content_that_a_blacklist_pattern_matches(install
     assert "sk-live" not in row["value"] and "deploy.sh" not in row["value"]
     assert "skipped:blacklisted" in row["tags"] and CRYSTALLIZE_DONE_TAG in row["tags"]
     assert row["entities"] == []
+
+
+# ---------------------------------------------------------------------------
+# The call's duration, id and agent ride in the row's value when the client sends them.
+# ---------------------------------------------------------------------------
+
+_CALL_FIELDS = {
+    "duration_ms": 1235,
+    "tool_use_id": "toolu_01",
+    "agent_id": "agent-7",
+    "agent_type": "Explore",
+}
+
+
+async def _recorded_value(ch: StubCH, **extra: Any) -> dict[str, Any]:
+    await handle_observe_record(
+        ObserveRecordInput(
+            org="o", namespace="n", agent="a", session_id="s", tool_name="Bash", **extra
+        )
+    )
+    return json.loads(ch.insert_calls[-1][1][0]["value"])
+
+
+@pytest.mark.asyncio
+async def test_record_stores_the_call_fields_in_the_value_not_the_tags(install_ch):
+    ch = install_ch(StubCH())
+    value = await _recorded_value(ch, metadata={**_CALL_FIELDS, "project": "p", "event": "x"})
+    for key, expected in _CALL_FIELDS.items():
+        assert value[key] == expected
+    # Context keys outside the four are still not stored; nothing reaches the tags.
+    assert "project" not in value and "event" not in value
+    tags = ch.insert_calls[-1][1][0]["tags"]
+    assert not any("toolu_01" in t or "1235" in t or "agent-7" in t for t in tags)
+
+
+@pytest.mark.asyncio
+async def test_record_keeps_the_call_fields_the_client_sent_and_no_others(install_ch):
+    ch = install_ch(StubCH())
+    value = await _recorded_value(ch, metadata={"tool_use_id": "toolu_02", "duration_ms": 0})
+    assert value["tool_use_id"] == "toolu_02" and value["duration_ms"] == 0
+    assert "agent_id" not in value and "agent_type" not in value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"duration_ms": -1},
+        {"duration_ms": 12.5},
+        {"duration_ms": "12"},
+        {"duration_ms": True},
+        {"duration_ms": 7 * 24 * 3600 * 1000 + 1},
+        {"tool_use_id": 5},
+        {"tool_use_id": ""},
+        {"tool_use_id": "x" * 201},
+        {"agent_id": ["a"]},
+        {"agent_type": {"k": "v"}},
+        {"agent_type": None},
+        {"other": "value"},
+    ],
+)
+async def test_record_drops_a_call_field_of_the_wrong_kind_or_size(install_ch, metadata):
+    ch = install_ch(StubCH())
+    value = await _recorded_value(ch, metadata=metadata)
+    for key in _CALL_FIELDS:
+        assert key not in value
+
+
+@pytest.mark.asyncio
+async def test_record_keeps_an_id_at_the_size_limit(install_ch):
+    ch = install_ch(StubCH())
+    value = await _recorded_value(ch, metadata={"tool_use_id": "x" * 200})
+    assert value["tool_use_id"] == "x" * 200
+
+
+@pytest.mark.asyncio
+async def test_record_without_metadata_stores_the_value_it_always_did(install_ch):
+    ch = install_ch(StubCH())
+    value = await _recorded_value(ch, tool_input={"command": "ls"})
+    assert set(value) == {"kind", "tool_name", "narrative", "file_paths"}
+
+
+@pytest.mark.asyncio
+async def test_record_takes_two_identical_calls_that_differ_only_in_call_id_for_one_observation(
+    install_ch,
+):
+    install_ch(StubCH())
+    base = dict(
+        org="o", namespace="n", agent="a", session_id="s", tool_name="Bash", tool_input={"c": 1}
+    )
+    first = await handle_observe_record(
+        ObserveRecordInput(**base, metadata={"tool_use_id": "toolu_a"})
+    )
+    second = await handle_observe_record(
+        ObserveRecordInput(**base, metadata={"tool_use_id": "toolu_b", "duration_ms": 5})
+    )
+    assert first.memory_key == second.memory_key
+
+
+@pytest.mark.asyncio
+async def test_record_keys_a_request_with_call_fields_as_the_build_without_them_does(install_ch):
+    # A replay across a rolling upgrade lands on both builds: the key must be the one the
+    # build before the call fields computed, from {kind, tool_name, narrative, file_paths}.
+    ch = install_ch(StubCH())
+    request = dict(
+        org="o", namespace="n", agent="a", session_id="s", tool_name="Bash", tool_input={"c": 1}
+    )
+    out = await handle_observe_record(ObserveRecordInput(**request, metadata=_CALL_FIELDS))
+    stored = json.loads(ch.insert_calls[-1][1][0]["value"])
+    old_value = {
+        "kind": stored["kind"],
+        "tool_name": "Bash",
+        "narrative": stored["narrative"],
+        "file_paths": stored["file_paths"],
+    }
+    old_sha = hashlib.sha256(
+        json.dumps(old_value, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    assert out.memory_key == f"obs:s:{old_sha[:8]}"
+    assert stored["duration_ms"] == 1235 and stored["tool_use_id"] == "toolu_01"
+    without = await handle_observe_record(ObserveRecordInput(**request))
+    assert without.memory_key == out.memory_key
+
+
+@pytest.mark.asyncio
+async def test_record_stores_the_hash_of_the_whole_value_under_the_old_key(install_ch):
+    ch = install_ch(StubCH())
+    out = await handle_observe_record(
+        ObserveRecordInput(
+            org="o",
+            namespace="n",
+            agent="a",
+            session_id="s",
+            tool_name="Bash",
+            metadata=_CALL_FIELDS,
+        )
+    )
+    row = ch.insert_calls[-1][1][0]
+    assert out.content_sha256 == row["content_sha256"]
+    assert out.content_sha256 == sha256_value(json.loads(row["value"]))
+
+
+def _blacklist_on(monkeypatch, label: str) -> list[str]:
+    """Install a blacklist whose one pattern matches `label`; return the pattern ids hit."""
+    from server.memory.app import blacklist_guard
+
+    hits: list[str] = []
+
+    async def _match(*, org: str, namespace: str, value: str) -> Any:
+        return SimpleNamespace(pattern_id="p-1") if label in value else None
+
+    async def _note(pattern_id: str) -> None:
+        hits.append(pattern_id)
+
+    monkeypatch.setattr(blacklist_guard, "find_match", _match)
+    monkeypatch.setattr(blacklist_guard, "note_hit", _note)
+    return hits
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["tool_use_id", "agent_id", "agent_type"])
+async def test_record_stores_no_call_field_when_a_blacklist_pattern_matches_only_it(
+    install_ch, monkeypatch, key
+):
+    ch = install_ch(StubCH())
+    hits = _blacklist_on(monkeypatch, "blocked-label")
+    out = await observe_handlers.handle_observe_record(
+        ObserveRecordInput(
+            org="o",
+            namespace="ns",
+            agent="a",
+            session_id="s1",
+            tool_name="Bash",
+            tool_input={"command": "ls /srv/app.py"},
+            metadata={**_CALL_FIELDS, key: "blocked-label"},
+        )
+    )
+    # The narrative is clean: the match is in the metadata alone, and answers as a
+    # narrative match does.
+    assert out.skipped_reason == "blacklisted" and hits == ["p-1"]
+    ((table, rows, _),) = ch.insert_calls
+    row = rows[0]
+    assert "blocked-label" not in row["value"] and "app.py" not in row["value"]
+    stored = json.loads(row["value"])
+    assert not set(_CALL_FIELDS) & set(stored)
+    assert "skipped:blacklisted" in row["tags"] and CRYSTALLIZE_DONE_TAG in row["tags"]
+    assert row["entities"] == []
+
+
+@pytest.mark.asyncio
+async def test_record_stores_the_call_fields_when_no_blacklist_pattern_matches_them(
+    install_ch, monkeypatch
+):
+    ch = install_ch(StubCH())
+    hits = _blacklist_on(monkeypatch, "blocked-label")
+    value = await _recorded_value(ch, metadata=_CALL_FIELDS)
+    for key, expected in _CALL_FIELDS.items():
+        assert value[key] == expected
+    assert hits == []
+
+
+_SELF_REFERENTIAL_TOOLS = ["mcp__loom__loom_memory_set", "ToolSearch"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", _SELF_REFERENTIAL_TOOLS)
+@pytest.mark.parametrize("key", ["tool_use_id", "agent_id", "agent_type"])
+async def test_record_stores_no_call_field_of_a_self_referential_tool_when_a_blacklist_pattern_matches_only_it(
+    install_ch, monkeypatch, tool_name, key
+):
+    ch = install_ch(StubCH())
+    hits = _blacklist_on(monkeypatch, "blocked-label")
+    out = await observe_handlers.handle_observe_record(
+        ObserveRecordInput(
+            org="o",
+            namespace="ns",
+            agent="a",
+            session_id="s1",
+            tool_name=tool_name,
+            tool_input={"query": "clean"},
+            metadata={**_CALL_FIELDS, key: "blocked-label"},
+        )
+    )
+    # The same answer as an ordinary tool's: the step stays, the call fields do not.
+    assert out.skipped_reason == "blacklisted" and hits == ["p-1"]
+    ((table, rows, _),) = ch.insert_calls
+    row = rows[0]
+    assert "blocked-label" not in row["value"]
+    assert not set(_CALL_FIELDS) & set(json.loads(row["value"]))
+    assert "skipped:blacklisted" in row["tags"] and CRYSTALLIZE_DONE_TAG in row["tags"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", _SELF_REFERENTIAL_TOOLS)
+async def test_record_stores_the_call_fields_of_a_self_referential_tool_when_no_blacklist_pattern_matches_them(
+    install_ch, monkeypatch, tool_name
+):
+    ch = install_ch(StubCH())
+    hits = _blacklist_on(monkeypatch, "blocked-label")
+    out = await observe_handlers.handle_observe_record(
+        ObserveRecordInput(
+            org="o",
+            namespace="ns",
+            agent="a",
+            session_id="s1",
+            tool_name=tool_name,
+            tool_input={"query": "clean"},
+            metadata=_CALL_FIELDS,
+        )
+    )
+    assert out.skipped_reason == "self_referential" and hits == []
+    ((table, rows, _),) = ch.insert_calls
+    value = json.loads(rows[0]["value"])
+    for key, expected in _CALL_FIELDS.items():
+        assert value[key] == expected
+
+
+def _the_key_a_build_without_call_fields_gives(session_id: str, value: dict[str, Any]) -> str:
+    """The key of the build before the call fields, from the value it hashed, with its own
+    hash written out here so the test does not lean on the code under test."""
+    digest = hashlib.sha256(
+        json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    return f"obs:{session_id}:{digest[:8]}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["tool_use_id", "agent_id", "agent_type"])
+@pytest.mark.parametrize("error", ["", "boom"])
+async def test_record_keys_a_replay_whose_only_refusal_is_a_call_id_as_the_build_before_did(
+    install_ch, monkeypatch, key, error
+):
+    ch = install_ch(StubCH())
+    hits = _blacklist_on(monkeypatch, "blocked-label")
+    out = await observe_handlers.handle_observe_record(
+        ObserveRecordInput(
+            org="o",
+            namespace="ns",
+            agent="a",
+            session_id="s1",
+            tool_name="Bash",
+            tool_input="ls /tmp/x.txt",
+            error=error,
+            metadata={key: "blocked-label", "duration_ms": 9},
+        )
+    )
+    kind = "error" if error else "command_run"
+    # The row keeps the step only, and the hit is counted once.
+    row = ch.insert_calls[-1][1][0]
+    stored = json.loads(row["value"])
+    assert out.skipped_reason == "blacklisted" and hits == ["p-1"]
+    assert stored["narrative"] == f"[{kind}] tool=Bash" and stored["file_paths"] == []
+    assert "error" not in stored and "duration_ms" not in stored and key not in stored
+    assert out.content_sha256 == sha256_value(stored)
+    # The build before read no metadata: it hashed the whole narrative and its paths.
+    full = {
+        "kind": kind,
+        "tool_name": "Bash",
+        "narrative": f"[{kind}] tool=Bash\ninput: ls /tmp/x.txt"
+        + (f"\nerror: {error}" if error else ""),
+        "file_paths": ["/tmp/x.txt"],
+    }
+    if error:
+        full["error"] = error
+    assert out.memory_key == _the_key_a_build_without_call_fields_gives("s1", full)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["tool_use_id", "agent_id", "agent_type"])
+async def test_record_keys_a_refused_narrative_or_self_referential_tool_as_the_build_before_did(
+    install_ch, monkeypatch, key
+):
+    install_ch(StubCH())
+    _blacklist_on(monkeypatch, "blocked-label")
+
+    async def record(**extra: Any) -> str:
+        out = await observe_handlers.handle_observe_record(
+            ObserveRecordInput(
+                org="o", namespace="ns", agent="a", session_id="s1", error="boom", **extra
+            )
+        )
+        return out.memory_key
+
+    for request in (
+        {"tool_name": "Bash", "tool_input": {"command": "echo blocked-label"}},
+        {"tool_name": "loom_memory_get", "tool_input": {"key": "k"}},
+    ):
+        plain = await record(**request)
+        assert await record(**request, metadata={key: "blocked-label"}) == plain
+        assert await record(**request, metadata={key: "fine", "duration_ms": 3}) == plain

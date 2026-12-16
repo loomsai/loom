@@ -29,6 +29,8 @@ import builtins
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
+from loom.run import current_run_id
+
 if TYPE_CHECKING:
     from loom.agent import Agent
 
@@ -62,17 +64,22 @@ class BriefsClient:
         branch: str = "",
         head_sha: str = "",
         session_id: str | None = None,
+        run_id: str | None = None,
         trigger: str = "manual",
         if_revision: int | None = None,
     ) -> dict[str, Any]:
         """Revise (or start) a brief. `sections` you wrote replace the stored
-        ones (decisions / dead ends append); `events` are revised into it
-        server-side. Returns ``{brief_key, revision, changed, author,
-        rendered, stats}``."""
+        ones, except constraints and pointers, which merge, and decisions, dead
+        ends and done items, which append; `events` are revised into it
+        server-side. The done items and dead ends the save adds join the change
+        summary of the run `run_id` names (unset, the active `run_scope`'s run),
+        unless `run.complete` sent that summary. Returns ``{brief_key, revision,
+        changed, author, rendered, stats}``."""
         return await self._post(
             "session.brief_save",
             {
                 **self._base(session_id=session_id),
+                "run_id": run_id or current_run_id(),
                 "brief_key": brief_key or None,
                 "sections": dict(sections) if sections is not None else None,
                 "events": [dict(e) for e in events] if events is not None else None,

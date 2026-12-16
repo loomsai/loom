@@ -32,7 +32,8 @@ def inserted(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
         return None
 
     async def _canonical(org: str, subject: str) -> str:
-        return subject
+        # As an account that verified bob@x.example.
+        return "bob" if subject == "bob@x.example" else subject
 
     monkeypatch.setattr(grants_repo, "find_active_grant", _find)
     monkeypatch.setattr(grants_repo, "insert_row", _insert)
@@ -62,6 +63,33 @@ async def test_the_authenticated_caller_is_the_granter(inserted: list[dict[str, 
     await grants_mod.handle_grants_create(_create(granted_by="the-ceo"))
     await grants_mod.handle_grants_create(_create(subject="dan"))
     assert [r["granted_by"] for r in inserted] == ["carol", "carol"]
+
+
+@pytest.mark.asyncio
+async def test_an_accepted_invitation_is_granted_by_its_maker(
+    inserted: list[dict[str, Any]],
+) -> None:
+    """The accepter signs in and calls; the row names the invitation's maker."""
+    set_current_auth(
+        AuthInfo(
+            subject="bob",
+            org="o",
+            namespaces=("home",),
+            roles=(Role.VIEWER,),
+            is_service_account=False,
+        )
+    )
+    await grants_mod.store_grant(_create(granted_by="the-ceo"), issuer="ann")
+    assert [(r["subject"], r["granted_by"]) for r in inserted] == [("bob", "ann")]
+
+
+@pytest.mark.asyncio
+async def test_store_grant_answers_the_subject_it_wrote(inserted: list[dict[str, Any]]) -> None:
+    """A verified email is written under its account's handle, and named so."""
+    _, stored = await grants_mod.store_grant(_create(subject="bob@x.example"))
+    assert stored == inserted[0]["subject"] == "bob"
+    out = await grants_mod.create_grant(_create(subject="bob@x.example"))
+    assert out.subject == "bob@x.example"  # `grants.create` answers as typed
 
 
 @pytest.mark.asyncio

@@ -1,5 +1,6 @@
-"""`loom code scip-*`, `entries` and `entry-lock`: the compiler-tier full and
-delta passes run by hand, and failed-batch retry."""
+"""`loom code scip-*`, `entries`, `entry-lock` and `forget-tier`: the compiler-tier
+full and delta passes run by hand, failed-batch retry, and dropping the failing records
+of a tier nothing runs any more."""
 
 from __future__ import annotations
 
@@ -7,18 +8,24 @@ import argparse
 import asyncio
 import contextlib
 import math
+import re
 import signal
 import sys
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from server.cli._ch import connect_code_plane, connect_declared, writes
 from server.cli.code_backfill import _record_manual_pass
-from server.cli.code_run import _identity, _note, _repo_cfg
+from server.cli.code_run import _identity, _local_entry, _note, _repo_cfg
 
 if TYPE_CHECKING:
     from server.code.app.index.delta_file import DeltaFile
+
+# The line a tier harness ends an upload run with when the tier's in-process worker owns
+# the entry (run_jvm_delta.sh, run_python_delta.sh): the worker's record stands.
+YIELD_RE = re.compile(r"^>> \S+: the code_scip_\w+ worker owns the \w+ tier — skipping$")
 
 
 async def _scip_apply_only(
@@ -44,7 +51,7 @@ async def _scip_apply_only(
             file=sys.stderr,
         )
     print(f"applying {args.apply_delta} ({len(delta.paths)} files)…")
-    stats = await apply_delta(repo, org, ns, delta)
+    stats = await apply_delta(repo, org, ns, delta, tier="clang")
     # scip-full runs scip-clang only, so its delta moves the C++ watermark, also
     # where clang is an extra tier beside the entry's own.
     key = watermark_key_for("clang")
@@ -67,7 +74,8 @@ async def _scip_full(args: argparse.Namespace) -> int:
     )
     from server.core.ch import get_client
 
-    cfg = _repo_cfg(args)  # before declaring the org: an unconfigured entry records nothing
+    # Before declaring the org: an unconfigured entry records nothing.
+    cfg = _local_entry(_repo_cfg(args))
     await connect_code_plane(get_client(), args)
     org, ns = _identity(args)
     # scip-full runs scip-clang; an entry another compiler tier owns (Go,
@@ -153,7 +161,7 @@ def _scip_full_paths(args: argparse.Namespace, cfg: Any) -> tuple[Path, Path, Pa
 
 async def _scip_full_locked(args: argparse.Namespace, org: str, ns: str, cfg: Any) -> int:
     """One entry's full compiler-tier run; the caller holds the entry lock."""
-    from server.code.app.index import scip_full, tier_health
+    from server.code.app.index import disk_reserve, scip_full, tier_health
     from server.code.app.index.compiler_tier import SANDBOX_REQUIRED_SKIP, unsandboxed_skip
     from server.code.app.index.entry_lock import EntryLockLost
     from server.code.store.index import CodeRepo
@@ -197,6 +205,11 @@ async def _scip_full_locked(args: argparse.Namespace, org: str, ns: str, cfg: An
         _write_tail(e.tail)
         print(f"harness failed (exit {e.returncode})", file=sys.stderr)
         _note(head=git_head[:12], harness_exit=e.returncode)
+        return 1
+    except disk_reserve.DiskReserveReached as e:
+        await tier_health.record(repo, org, ns, "clang_full", e)
+        print(f"stopped: {e}", file=sys.stderr)
+        _note(head=git_head[:12], stopped=e.kind)
         return 1
     except EntryLockLost:
         raise  # the entry is another host's now: no further write
@@ -274,7 +287,9 @@ async def _record_tier(
     the end of the command's output. The Go harness exits 0 when a module would not
     build: the module lines in the kept tail fail the record as the worker's do, and
     those whose dependency cannot be fetched from here are noted, as the worker notes
-    them. A clean exit with neither clears the record, as a run that builds does."""
+    them. A clean exit with neither clears the record, as a run that builds does. A run
+    that yields to the tier's worker (its last line says so) records nothing: the
+    worker's record stands."""
     from server.code.app.index import tier_health
     from server.code.app.index.compiler_tier import BASE_UNKNOWN_EXIT
     from server.code.domain.index.tier_health import (
@@ -286,23 +301,22 @@ async def _record_tier(
 
     if rc == BASE_UNKNOWN_EXIT:
         return  # the window's base is gone: the next run indexes in full, as in run_tier
+    text = tail.decode("utf-8", "replace").strip()
+    if rc == 0 and YIELD_RE.match(text.rpartition("\n")[2]):
+        return
     error = None
     if stopped and rc != 0:  # the caller's time limit (`timeout`) stopped it
         error = f"harness exit {rc}: stopped by signal (the caller's time limit)"
+    elif rc != 0:
+        text = without_module_failures(text)
+        error = f"harness exit {rc}: {text}" if text else f"harness exit {rc}"
     else:
-        text = tail.decode("utf-8", "replace").strip()
-        if rc != 0:
-            text = without_module_failures(text)
-            error = f"harness exit {rc}: {text}" if text else f"harness exit {rc}"
-        else:
-            broken, unreachable = split_module_failures(module_failures(text))
-            if broken:
-                error = "; ".join(unreachable + broken)
-            elif unreachable:
-                await tier_health.note_unavailable(
-                    CodeRepo(), org, ns, tier, "; ".join(unreachable)
-                )
-                return
+        broken, unreachable = split_module_failures(module_failures(text))
+        if broken:
+            error = "; ".join(unreachable + broken)
+        elif unreachable:
+            await tier_health.note_unavailable(CodeRepo(), org, ns, tier, "; ".join(unreachable))
+            return
     await tier_health.record(CodeRepo(), org, ns, tier, error)
 
 
@@ -385,6 +399,123 @@ async def _entries(args: argparse.Namespace) -> int:
         lock = entry_lock_path(c.org, c.namespace).resolve()
         print(c.org, c.namespace, c.scip_checkout_dir, lock)
     return 0
+
+
+# `forget-tier` exits with this while the tier's worker may still run: rerun it later.
+FORGET_TIER_WORKER_RUNS_EXIT = 4
+
+
+async def _worker_still_runs(tier: str) -> str:
+    """Why the worker that records `tier` may still run, '' when it is known not to.
+    Under chDB the server is stopped while this runs, so only the configuration counts.
+    On a server, a supervisor pass of that worker on any instance within two of its
+    intervals plus deadlines refuses; a manual pass (backfill, scip-delta) is no sign of
+    the worker and is not read."""
+    from server.code.app.index.tier_health import RECORDED_BY
+    from server.core.datetimes import utc_now
+    from server.workers import registry, status_store
+
+    worker = RECORDED_BY[tier]
+    if registry.runs_nowhere_else():
+        if worker in registry.enabled_worker_names():
+            return f"{worker} is enabled, so the server's next start records {tier} again"
+        return ""
+    for row in await status_store.supervisor_passes(worker):
+        finished = datetime.fromisoformat(row["finished"])
+        window = 2 * (float(row["interval_s"] or 0) + float(row["deadline_s"] or 0))
+        if utc_now() < finished + timedelta(seconds=window):
+            rerun = (finished + timedelta(seconds=window)).isoformat(timespec="seconds")
+            return (
+                f"{worker} passed at {finished.isoformat(timespec='seconds')} on "
+                f"{row['instance_label']}; rerun after {rerun}, once no instance runs {tier}"
+            )
+    return ""
+
+
+async def _forget_tier(args: argparse.Namespace) -> int:
+    """`loom code forget-tier`: drop the failing records of a tier nothing runs any more,
+    each under its entry's lock, skipping what a pass would skip. 0 when every one was
+    dropped, 1 when one was skipped or failed, 2 when --org or --namespace names no
+    configured entry, FORGET_TIER_WORKER_RUNS_EXIT while the tier's worker may still run."""
+    from server.code.domain.index.repos import configured_repos
+    from server.code.domain.index.tier_health import STATE_PREFIX
+    from server.code.store.index import CodeRepo
+    from server.core import org_registry
+    from server.core.ch import get_client
+
+    tier = args.tier
+    configured = {
+        (c.org, c.namespace)
+        for c in configured_repos()
+        if args.org in (None, c.org) and args.namespace in (None, c.namespace)
+    }
+    # Before declaring the org: a mistyped --org is no entry, and a `recording` cell
+    # records nothing for it.
+    if not configured and (args.org or args.namespace):
+        print("forget-tier: no configured entry matches --org and --namespace", file=sys.stderr)
+        return 2
+    if args.org:
+        await connect_declared(get_client(), orgs=(args.org,))
+    else:
+        await connect_declared(get_client(), org_free=writes("the cell's configured repositories"))
+    try:
+        why = await _worker_still_runs(tier)
+    except Exception as e:  # noqa: BLE001 — an unread worker state refuses the drop
+        print(f"forget-tier: worker state not read ({type(e).__name__}: {e})", file=sys.stderr)
+        return 1
+    if why:
+        print(f"forget-tier: {why}", file=sys.stderr)
+        return FORGET_TIER_WORKER_RUNS_EXIT
+    repo = CodeRepo()
+    entries = sorted(
+        (str(r["org"]), str(r["namespace"]))
+        for r in await repo.tier_records(STATE_PREFIX)
+        if r["tier"] == tier
+        and r["failing"]  # an ok record is no problem, and a disabled tier's is not counted
+        and (r["org"], r["namespace"]) in configured
+    )
+    # Every org is asked before any write, so an unread registry writes nothing.
+    refused = {
+        org for org in {o for o, _ in entries} if not (await org_registry.lookup(org)).admits
+    }
+    counts = {"dropped": 0, "failed": 0, "skipped": 0}
+    for org, ns in entries:
+        if org in refused:
+            outcome, reason = "skipped", "org not taking work"
+        else:
+            outcome, reason = await _forget_entry(repo, org, ns, tier)
+        counts[outcome] += 1
+        if outcome == "dropped":
+            print(org, ns)
+        else:
+            print(f"{org} {ns}: {outcome}: {reason}", file=sys.stderr)
+    print(
+        f"forget-tier {tier}: {counts['dropped']} dropped, {counts['failed']} failed, "
+        f"{counts['skipped']} skipped"
+    )
+    return 1 if counts["failed"] or counts["skipped"] else 0
+
+
+async def _forget_entry(
+    repo: Any, org: str, ns: str, tier: str
+) -> tuple[Literal["dropped", "skipped", "failed"], str]:
+    """Drop the entry's `tier` record under its lock, so an erasure recorded meanwhile
+    waits for the write and a compiler-tier run on the entry is not overlapped. Returns
+    the outcome and, for a skip or a failure, why."""
+    from server.code.app.index import erasing, tier_health
+    from server.code.app.index.entry_lock import EntryLockHeld, entry_lock
+
+    try:
+        async with entry_lock(org, ns, wait=False):
+            if await erasing.being_erased(org, ns):
+                return "skipped", "being erased"
+            if await tier_health.forget(repo, org, ns, (tier,)):
+                return "failed", "the record was not dropped (logged above)"
+    except EntryLockHeld:
+        return "skipped", "entry lock held"
+    except Exception as e:  # noqa: BLE001 — one entry's lock must not end the run
+        return "failed", f"{type(e).__name__}: {e}"
+    return "dropped", ""
 
 
 async def _scip_delta(args: argparse.Namespace) -> int:

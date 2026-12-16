@@ -63,10 +63,10 @@ const THREADS = [
   thread({ thread_id: "t-release", last_role: "user", last_content_excerpt: "Can you draft the release notes?" }),
   thread({ thread_id: UUID }),
 ];
-const hit = (thread_id: string, msg_id: string, role: ConversationHit["role"], content_excerpt: string) => ({
+const hit = (thread_id: string, msg_id: string, said: ConversationHit["said"], content_excerpt: string) => ({
   thread_id,
   msg_id,
-  role,
+  said,
   content_excerpt,
   ts: now,
 });
@@ -144,14 +144,15 @@ describe("Conversations list", () => {
     expect(screen.queryByText(/· open$/)).toBeNull();
   });
 
-  it("opens the replay at the hit line's turn, named by the thread's first user turn", async () => {
+  // A previous build's hit carries no ref: it opens its thread, at the hit's turn.
+  it("opens a hit with no ref in the replay at its turn, named by the thread's first user turn", async () => {
     api.searchConversations.mockResolvedValue({
       hits: [hit("t-incident", "a2", "user", "Are refunds still failing?")],
     });
     render(<Conversations />);
     await screen.findByText("Payments API 5xx spike");
     await search("refund");
-    await userEvent.click(await screen.findByRole("button", { name: /^User Are refunds still failing\?$/ }));
+    await userEvent.click(await screen.findByRole("button", { name: /^You Are refunds still failing\?/ }));
     // Named as the row names it until the detail lands; an untitled one then by its first
     // user turn.
     const dialog = await screen.findByRole("dialog");

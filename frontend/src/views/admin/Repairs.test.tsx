@@ -1,9 +1,9 @@
-import { cleanup, render, screen, waitFor } from "../../test/rtl";
+import { cleanup, render, screen, waitFor, within } from "../../test/rtl";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "../../api/maintenance";
 import { confirmAction } from "../../components/ConfirmDialog";
-import { toast } from "../../components/Toast";
+import { toast, toastError } from "../../components/Toast";
 import { useStore } from "../../lib/state";
 import { RepairsPanel } from "./Repairs";
 
@@ -21,13 +21,18 @@ vi.mock("../../api/maintenance", async (importOriginal) => {
       locked_skipped: 1,
       failures: [] as string[],
     })),
-    reembedMemories: vi.fn(async () => ({ processed: 4, target_model: "m" })),
+    reembedMemories: vi.fn(async () => ({ processed: 4, left_out: 0, target_model: "m", next_cursor: null })),
     expireAdapterFacts: vi.fn(async () => ({ expired_triples: 5, expired_triple_memories: 2 })),
     rollbackNamespace: vi.fn(async () => ({ reinstate: 3, remove: 1, truncated: false })),
     snapshotNamespace: vi.fn(async () => ({ snapshot_id: "s1" })),
     restoreNamespace: vi.fn(async () => ({ restored: true, counts: { memories: 7, erased_skipped: 0 } })),
   };
 });
+// Each key a rollback preview samples has 6 memories resting on it.
+vi.mock("../../api/upstream", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../api/upstream")>()),
+  countDependents: vi.fn(async () => 6),
+}));
 
 const scope = { org: "acme", namespace: "team" };
 beforeEach(() => useStore.setState({ identity: { ...scope, agent: "loom-ui" } }));
@@ -126,10 +131,14 @@ describe("RepairsPanel", () => {
     expect(api.sweepExpired).toHaveBeenCalledTimes(3);
   });
 
-  it("re-embeds, and says when none needs it or more remain", async () => {
+  it("re-embeds below the last run, and says when none needs it, more remain, some were left out or the run reached the oldest memory", async () => {
     vi.mocked(api.reembedMemories)
-      .mockResolvedValueOnce({ processed: 0, target_model: "m" })
-      .mockResolvedValueOnce({ processed: api.REEMBED_LIMIT, target_model: "m" });
+      .mockResolvedValueOnce({ processed: 0, left_out: 0, target_model: "m", next_cursor: null })
+      .mockResolvedValueOnce({ processed: api.REEMBED_LIMIT, left_out: 0, target_model: "m", next_cursor: "c" })
+      .mockResolvedValueOnce({ processed: 3, left_out: 1, target_model: "m", next_cursor: null })
+      .mockResolvedValueOnce({ processed: 0, left_out: 1, target_model: "m", next_cursor: null })
+      .mockResolvedValueOnce({ processed: 2, left_out: 0, target_model: "m", next_cursor: "d" })
+      .mockResolvedValueOnce({ processed: 0, left_out: 0, target_model: "m", next_cursor: null });
     render(<RepairsPanel />);
     const reembed = screen.getByRole("button", { name: "Re-embed stale vectors" });
     await userEvent.click(reembed);
@@ -138,6 +147,51 @@ describe("RepairsPanel", () => {
     await waitFor(() =>
       expect(toast).toHaveBeenCalledWith(`Re-embedded ${api.REEMBED_LIMIT} with m; run it again for the rest`, "ok"),
     );
+    await userEvent.click(reembed);
+    await waitFor(() =>
+      expect(toast).toHaveBeenCalledWith("Re-embedded 3 with m; left out 1 that m does not take", "info"),
+    );
+    // Once every other memory has a vector, a run reads only the ones left out before.
+    await userEvent.click(reembed);
+    await waitFor(() =>
+      expect(toast).toHaveBeenCalledWith("Re-embedded 0 with m; left out 1 that m does not take", "info"),
+    );
+    // A run that sent a cursor and found nothing below it reached the oldest memory.
+    await userEvent.click(reembed);
+    await waitFor(() => expect(toast).toHaveBeenCalledWith("Re-embedded 2 with m; run it again for the rest", "ok"));
+    await userEvent.click(reembed);
+    await waitFor(() =>
+      expect(toast).toHaveBeenCalledWith(
+        "This run reached the oldest memory; the next one starts again at the newest.",
+        "info",
+      ),
+    );
+    // The run after a full page goes on from its cursor; the one after the last page starts over.
+    expect(vi.mocked(api.reembedMemories).mock.calls.map((c) => c[1])).toEqual([
+      undefined,
+      undefined,
+      "c",
+      undefined,
+      undefined,
+      "d",
+    ]);
+  });
+
+  it("starts a re-embed over at the newest memory after a run failed", async () => {
+    vi.mocked(api.reembedMemories)
+      .mockResolvedValueOnce({ processed: api.REEMBED_LIMIT, left_out: 0, target_model: "m", next_cursor: "c" })
+      .mockRejectedValueOnce(new Error("cursor not issued"))
+      .mockResolvedValueOnce({ processed: 1, left_out: 0, target_model: "m", next_cursor: null });
+    render(<RepairsPanel />);
+    const reembed = screen.getByRole("button", { name: "Re-embed stale vectors" });
+    await userEvent.click(reembed);
+    await waitFor(() => expect(reembed).toBeEnabled());
+    await userEvent.click(reembed);
+    await waitFor(() => expect(toastError).toHaveBeenCalled());
+    await waitFor(() => expect(reembed).toBeEnabled());
+    await userEvent.click(reembed);
+    await waitFor(() => expect(api.reembedMemories).toHaveBeenCalledTimes(3));
+    expect(vi.mocked(api.reembedMemories).mock.calls.map((c) => c[1])).toEqual([undefined, "c", undefined]);
   });
 
   it("removes one extractor's facts once it is named", async () => {
@@ -160,6 +214,139 @@ describe("RepairsPanel", () => {
     expect(first[2]).toBe(true);
     expect(second[2]).toBe(false);
     expect(first[1]).toBe(new Date("2000-01-02T03:04").toISOString());
+  });
+
+  it("a rollback's confirm says how many memories rest on the rows it changes", async () => {
+    // The preview samples 2 of the 4 rows it changes, so the count is a lower bound.
+    vi.mocked(api.rollbackNamespace).mockResolvedValueOnce({
+      reinstate: 3,
+      remove: 1,
+      truncated: false,
+      sample: [{ memory_key: "a" }, { memory_key: "b" }],
+    });
+    vi.mocked(confirmAction).mockResolvedValueOnce(false);
+    render(<RepairsPanel />);
+    await userEvent.type(screen.getByLabelText("As of"), "2000-01-02T03:04");
+    await userEvent.click(screen.getByRole("button", { name: "Roll back" }));
+    await waitFor(() =>
+      expect(confirmAction).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: expect.stringContaining("At least 12 memories rest on rows this rollback changes."),
+        }),
+      ),
+    );
+  });
+
+  it("a rollback whose plan holds keys lists them and asks for no confirmation", async () => {
+    const plan = {
+      reinstate: 60,
+      remove: 0,
+      truncated: false,
+      held: [
+        {
+          memory_key: "metric/net_revenue/definition",
+          suite: "finance",
+          revision: 3,
+          state: "missing",
+          content_sha256: "390a6187",
+        },
+        // A memory graded high names no hash, and a narrowed token reads no state.
+        { memory_key: "metric/net_revenue/scope", suite: "finance", revision: 3, state: "", content_sha256: "" },
+      ],
+      held_total: 51,
+    };
+    vi.mocked(api.rollbackNamespace).mockResolvedValueOnce(plan);
+    render(<RepairsPanel />);
+    await userEvent.type(screen.getByLabelText("As of"), "2000-01-02T03:04");
+    await userEvent.click(screen.getByRole("button", { name: "Roll back" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "Not rolled back: a required regression suite holds 51 of these memories. Have the suite's runner record passing results for each content hash, or turn the requirement off on the suite's page, then roll back again.",
+    );
+    expect(alert).toHaveTextContent(
+      "metric/net_revenue/definition: suite finance, revision 3, missing, content hash 390a6187",
+    );
+    expect(alert).toHaveTextContent("metric/net_revenue/scope: suite finance, revision 3and 49 more");
+    expect(within(alert).getByRole("link", { name: /^How a runner records results/ })).toHaveAttribute(
+      "href",
+      expect.stringContaining("regression-suites"),
+    );
+    // The preview alone: no confirmation, no apply, no toast.
+    expect(api.rollbackNamespace).toHaveBeenCalledTimes(1);
+    expect(confirmAction).not.toHaveBeenCalled();
+    expect(toast).not.toHaveBeenCalled();
+    // Another time is another plan: the alert goes, and a plan that holds nothing is confirmed.
+    await userEvent.clear(screen.getByLabelText("As of"));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    await userEvent.type(screen.getByLabelText("As of"), "2000-01-03T03:04");
+    await userEvent.click(screen.getByRole("button", { name: "Roll back" }));
+    await waitFor(() => expect(api.rollbackNamespace).toHaveBeenCalledTimes(3));
+    expect(confirmAction).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("the alert of a held plan goes when the next preview holds nothing", async () => {
+    vi.mocked(api.rollbackNamespace).mockResolvedValueOnce({
+      reinstate: 1,
+      remove: 0,
+      truncated: false,
+      held: [{ memory_key: "metric/net_revenue/definition", suite: "finance", revision: 3 }],
+      held_total: 1,
+    });
+    render(<RepairsPanel />);
+    await userEvent.type(screen.getByLabelText("As of"), "2000-01-02T03:04");
+    const rollBack = screen.getByRole("button", { name: "Roll back" });
+    await userEvent.click(rollBack);
+    expect(await screen.findByRole("alert")).toHaveTextContent("holds 1 of these memories");
+    await userEvent.click(rollBack);
+    await waitFor(() => expect(toast).toHaveBeenCalledWith("Rolled back: 3 reinstated, 1 removed", "ok"));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("two held memories under one key are each listed", async () => {
+    // Two users' rows under one memory key, both graded high: the entries are alike.
+    const entry = { memory_key: "metric/net_revenue/scope", suite: "finance", revision: 3, content_sha256: "" };
+    vi.mocked(api.rollbackNamespace).mockResolvedValueOnce({
+      reinstate: 2,
+      remove: 0,
+      truncated: false,
+      held: [entry, { ...entry }],
+      held_total: 2,
+    });
+    const errors = vi.spyOn(console, "error");
+    render(<RepairsPanel />);
+    await userEvent.type(screen.getByLabelText("As of"), "2000-01-02T03:04");
+    await userEvent.click(screen.getByRole("button", { name: "Roll back" }));
+    const alert = await screen.findByRole("alert");
+    expect(within(alert).getAllByText("metric/net_revenue/scope: suite finance, revision 3")).toHaveLength(2);
+    expect(errors.mock.calls.map((c) => String(c[0])).filter((m) => m.includes("same key"))).toEqual([]);
+    errors.mockRestore();
+  });
+
+  it("a plan from a server without the held fields is confirmed as before", async () => {
+    render(<RepairsPanel />);
+    await userEvent.type(screen.getByLabelText("As of"), "2000-01-02T03:04");
+    await userEvent.click(screen.getByRole("button", { name: "Roll back" }));
+    await waitFor(() => expect(toast).toHaveBeenCalledWith("Rolled back: 3 reinstated, 1 removed", "ok"));
+    expect(confirmAction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: "3 memories go back to their version then and 1 created since are deleted.",
+      }),
+    );
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("a restore a required suite refuses says so and reports nothing restored", async () => {
+    const refusal = Object.assign(new Error("'metric/net_revenue/definition' is held by required regression suite"), {
+      code: "CHECKS_REQUIRED",
+      status: 409,
+    });
+    vi.mocked(api.restoreNamespace).mockRejectedValueOnce(refusal);
+    render(<RepairsPanel />);
+    const file = new File([JSON.stringify({ snapshot_id: "s1" })], "team.json", { type: "application/json" });
+    await userEvent.upload(screen.getByLabelText("Snapshot file"), file);
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Repair failed", refusal));
+    expect(toast).not.toHaveBeenCalled();
   });
 
   it("restores a snapshot file into this namespace", async () => {

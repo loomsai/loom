@@ -104,7 +104,14 @@ async def test_ensure_guards_every_org_table_of_an_enforced_cell(
         ]
         assert "scope_generations" in guarded and "tenancy" not in guarded
         assert "idempotency" not in guarded and "idempotency_fences" not in guarded
-        want = {(t, n, "O") for t in guarded for n in cell_triggers.ORG_TRIGGERS}
+        # Each partition of a guarded partitioned table carries a clone of its triggers.
+        partitions = await conn.fetch(
+            "SELECT p.relname AS parent, c.relname FROM pg_inherits i "
+            "JOIN pg_class c ON c.oid = i.inhrelid JOIN pg_class p ON p.oid = i.inhparent "
+            "JOIN pg_namespace n ON n.oid = p.relnamespace WHERE n.nspname = 'loom'"
+        )
+        tables = guarded + [r["relname"] for r in partitions if r["parent"] in guarded]
+        want = {(t, n, "O") for t in tables for n in cell_triggers.ORG_TRIGGERS}
         want.add(("tenancy", cell_triggers.TENANCY_TRIGGER, "O"))
         assert await _cell_triggers(conn) == want
         assert [d for d in await cell_triggers.missing(conn)] == []
@@ -173,25 +180,32 @@ async def test_an_unmarked_session_is_refused_an_unheld_org_on_an_enforced_cell(
 
 
 @pytest.mark.asyncio
-async def test_a_marked_session_writes_every_org_and_keeps_its_marker_through_release() -> None:
-    import asyncpg
+async def test_a_marked_session_writes_every_org_and_keeps_its_marker_through_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Loom's pool with LOOM_CELL set: the release ends only the transaction, so the one
+    pooled connection keeps the startup marker for the next block."""
+    from server.settings import settings
 
     async with _cell("enforced") as (dsn, conn):
         await cell_triggers.ensure(conn)
         await conn.execute(_INSERT, "unheld-org", "marked")
-        pool = await asyncpg.create_pool(
-            dsn, min_size=1, max_size=1, server_settings={"loom.tenancy_checked": "on"}
-        )
+        await pg.close_pool()
+        monkeypatch.setattr(settings, "pg_dsn", dsn)
+        monkeypatch.setattr(settings, "cell", "eu-1")
+        monkeypatch.setattr(settings, "pg_pool_min_size", 1)
+        monkeypatch.setattr(settings, "pg_pool_max_size", 1)
+        monkeypatch.setattr(pg, "_expected", None)
         try:
-            async with pool.acquire() as c:
-                await c.execute(_INSERT, "other-unheld", "a")
-            async with pool.acquire() as c:  # the same connection, after RESET ALL
-                assert (
-                    await c.fetchval("SELECT current_setting('loom.tenancy_checked', true)") == "on"
-                )
-                await c.execute(_INSERT, "other-unheld", "b")
+            for scope in ("a", "b"):  # "b" runs on the connection "a" released
+                async with pg.connection() as c:
+                    marker = await c.fetchval(
+                        "SELECT current_setting('loom.tenancy_checked', true)"
+                    )
+                    assert marker == "on", scope
+                    await c.execute(_INSERT, "other-unheld", scope)
         finally:
-            await pool.close()
+            await pg.close_pool()
 
 
 @pytest.mark.asyncio
@@ -381,17 +395,40 @@ async def test_a_migrating_boot_creates_the_triggers_and_its_files_pass_them(
 
 
 @pytest.mark.asyncio
-async def test_a_partitioned_org_table_is_named_unsupported_and_its_partitions_untouched() -> None:
-    async with _cell("enforced") as (_dsn, conn):
+async def test_a_partitioned_org_table_is_guarded_on_every_partition() -> None:
+    """The triggers go on the parent, and every partition carries a clone, one attached
+    after them included; a clone disabled by hand is named and enabled again."""
+    import asyncpg
+
+    async with _cell("enforced") as (dsn, conn):
         await conn.execute("CREATE TABLE loom.parted (org text NOT NULL) PARTITION BY LIST (org)")
         await conn.execute(
-            "CREATE TABLE loom.parted_a PARTITION OF loom.parted FOR VALUES IN ('a')"
+            "CREATE TABLE loom.parted_a PARTITION OF loom.parted FOR VALUES IN ('a', 'held-org')"
         )
         await cell_triggers.ensure(conn)
-        assert not {t for t in await _cell_triggers(conn) if t[0] in ("parted", "parted_a")}
+        await conn.execute("CREATE TABLE loom.parted_b (LIKE loom.parted)")
+        await conn.execute(
+            "ALTER TABLE loom.parted ATTACH PARTITION loom.parted_b FOR VALUES IN ('b')"
+        )
+        guarded = {t for t in await _cell_triggers(conn) if t[0].startswith("parted")}
+        assert guarded == {
+            (table, name, "O")
+            for table in ("parted", "parted_a", "parted_b")
+            for name in cell_triggers.ORG_TRIGGERS
+        }
+        assert await cell_triggers.missing(conn) == []
+        unmarked = await _unmarked(dsn)
+        try:
+            with pytest.raises(asyncpg.PostgresError, match="cell holds no tenancy row"):
+                await unmarked.execute("INSERT INTO loom.parted (org) VALUES ('b')")
+            await unmarked.execute("INSERT INTO loom.parted (org) VALUES ('held-org')")
+        finally:
+            await unmarked.close()
+        await conn.execute("ALTER TABLE loom.parted_b DISABLE TRIGGER tenancy_insert")
         defects = {(d.kind, d.text) for d in await cell_triggers.missing(conn)}
-        assert ("partitioned", "loom.parted is partitioned: unsupported") in defects
-        assert not any("parted_a" in text for _kind, text in defects)
+        assert defects == {("enabled", "loom.parted_b: tenancy_insert of loom.parted is not 'O'")}
+        await cell_triggers.ensure(conn)
+        assert await cell_triggers.missing(conn) == []
 
 
 @pytest.mark.asyncio
@@ -491,11 +528,11 @@ async def test_the_pages_drop_step_removes_the_cell_triggers_for_good() -> None:
         await conn.execute("ALTER TABLE loom.cell_first ENABLE ALWAYS TRIGGER cell_first_immutable")
         holder = await asyncpg.connect(dsn)
         try:
-            await holder.execute("SELECT pg_advisory_lock($1)", pg_migrate._LOCK_KEY)
+            await holder.execute("SELECT pg_advisory_lock($1)", pg_migrate.LOCK_KEY)
             with pytest.raises(asyncpg.exceptions.LockNotAvailableError):
                 await conn.execute(before)
             await conn.execute("ROLLBACK")
-            await holder.execute("SELECT pg_advisory_unlock($1)", pg_migrate._LOCK_KEY)
+            await holder.execute("SELECT pg_advisory_unlock($1)", pg_migrate.LOCK_KEY)
         finally:
             await holder.close()
         await conn.execute(before)

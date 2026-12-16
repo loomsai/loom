@@ -84,6 +84,10 @@ if (_ROOT := str(Path(__file__).resolve().parents[2])) not in sys.path:  # run a
 
 from server.core.paths import MIGRATIONS_DIR
 from server.core.schema import table_rebuild as tr
+from server.core.schema.replicated_mergetree import (
+    ledger_uses_replicated_mergetree,
+    replicated_mergetree_rewrite,
+)
 from server.core.schema.table_rebuild import (
     ABORTED,
     GATE_FAILED,
@@ -382,9 +386,13 @@ class Rebuild:
         if why:
             log("REFUSED:", why)
             return REFUSED
+        from server.settings import settings
+
+        if ledger_uses_replicated_mergetree(self.ch, settings.ch_replicated_mergetree):
+            self.stmt = replicated_mergetree_rewrite(self.stmt)
         if self.a.dry_run:
             log("dry run: twin DDL follows; nothing changed")
-            print(tr.twin_statement(self.stmt, self.t, self.twin))
+            print(tr.twin_ddl(self.ch, self.t, self.stmt)[0])
             return OK
         if not self.a.yes:
             log("plan only: pass --yes to copy and swap")
@@ -395,8 +403,9 @@ class Rebuild:
         """Create the twin; why not, or ''."""
         if self.exists(self.twin):  # refuse() let it through: --restart
             self.ch.command(f"DROP TABLE loom.{self.twin} SYNC")
+        create, settings = tr.twin_ddl(self.ch, self.t, self.stmt)
         try:
-            self.ch.command(tr.twin_statement(self.stmt, self.t, self.twin))
+            self.ch.command(create, settings=settings or None)
         except Exception as e:  # noqa: BLE001 - a lost CREATE race is a refusal, anything else too
             return f"could not create loom.{self.twin} (another run?): {str(e)[:160]}"
         tr.same_columns(self.ch, self.t, self.twin)

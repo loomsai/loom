@@ -119,6 +119,48 @@ function object(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+// What a text block may carry around the object it holds: Unicode white space, U+001C to
+// U+001F, U+FEFF and NUL. Every client's walk drops the same characters.
+const PADDING =
+  "\x00\t\n\v\f\r\x1c\x1d\x1e\x1f \x85\xa0\u1680" +
+  "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a" +
+  "\u2028\u2029\u202f\u205f\u3000\ufeff";
+
+/** The text between its first and its last character that is not padding. */
+function unpadded(text: string): string {
+  let start = 0;
+  let end = text.length;
+  while (start < end && PADDING.includes(text[start])) start++;
+  while (end > start && PADDING.includes(text[end - 1])) end--;
+  return text.slice(start, end);
+}
+
+// The arrays and objects one answer, frame or text block object may hold inside one another.
+const DEPTH = 512;
+
+/** The bytes of one answer or frame as text: it throws on bytes that are not UTF-8 and keeps a
+ * byte order mark, which is not JSON. */
+export function decodeAnswer(bytes: ArrayBuffer | Uint8Array): string {
+  return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+}
+
+/** One answer, frame or text block object as JSON: it throws on text that is not JSON and on
+ * more than `DEPTH` arrays and objects inside one another. */
+export function parseAnswer(text: string): unknown {
+  const value: unknown = JSON.parse(text);
+  let level: unknown[] = [value];
+  for (let depth = 0; depth < DEPTH && level.length; depth++) {
+    const next: unknown[] = [];
+    for (const node of level) {
+      if (node === null || typeof node !== "object") continue;
+      for (const child of Array.isArray(node) ? node : Object.values(node)) next.push(child);
+    }
+    level = next;
+  }
+  if (level.some((node) => node !== null && typeof node === "object")) throw new SessionProtectionUnavailable();
+  return value;
+}
+
 function markedEnvelope(value: unknown): boolean {
   const pending: unknown[] = [value];
   const visited = new Set<object>();
@@ -148,10 +190,13 @@ function markedEnvelope(value: unknown): boolean {
       for (const block of item.content) {
         if (!object(block) || block.type !== "text" || typeof block.text !== "string") continue;
         if (block.text.length > textBytes) throw new SessionProtectionUnavailable();
-        textBytes -= new TextEncoder().encode(block.text).byteLength;
+        // The block is parsed from the bytes that were counted: half of a surrogate pair is
+        // U+FFFD in both, so an escape in the block's own text cannot complete it.
+        const bytes = new TextEncoder().encode(block.text);
+        textBytes -= bytes.byteLength;
         if (textBytes < 0) throw new SessionProtectionUnavailable();
-        const text = block.text.trim();
-        if (text.startsWith("{")) pending.push(JSON.parse(text));
+        const text = unpadded(new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes));
+        if (text.startsWith("{")) pending.push(parseAnswer(text));
       }
     }
   }
@@ -180,7 +225,7 @@ export async function observeJsonResponse(
   let value: unknown;
   try {
     if (!text && status !== 204 && status !== 304) throw new SessionProtectionUnavailable();
-    value = text ? JSON.parse(text) : {};
+    value = text ? parseAnswer(text) : {};
   } catch {
     return refuseResponse(roots);
   }

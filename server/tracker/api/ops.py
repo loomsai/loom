@@ -174,8 +174,8 @@ tracker_links = Operation(
 )
 
 # Org-level (no namespace to bind); the handler checks the
-# caller belongs to the org. Two directory reads, one cached contract verdict
-# and two cached count reads per source.
+# caller belongs to the org. Two directory reads, one state read for every source's
+# feed report, one cached contract verdict and two cached count reads per source.
 tracker_source_list = Operation(
     name="tracker.source.list",
     input_model=TrackerSourceListInput,
@@ -192,14 +192,17 @@ tracker_source_list = Operation(
 )
 
 # Self-service registration. Org-level like code.repo.add; the
-# handler checks the org, the host, the credential's grants and the contract.
+# handler checks the org, the host, the credential's grants and the contract. A write:
+# it stores a credential and makes the source's namespaces and their first admin grant,
+# so the token's own role is writer or above (a signed-in member's is); grants are per
+# namespace and there is none to read here.
 tracker_source_add = Operation(
     name="tracker.source.add",
     input_model=TrackerSourceAddInput,
     output_model=TrackerSourceAddOutput,
     handler=handle_tracker_source_add,
     idempotent=False,
-    required_role=Role.VIEWER,
+    required_role=Role.WRITER,
     skip_namespace_authz=True,
     audit=True,
     audit_subject=source_add_audit_subject,
@@ -216,14 +219,16 @@ tracker_source_inspect = Operation(
     skip_namespace_authz=True,
     maturity="experimental",
 )
-# An admin of every namespace of the source (checked in the handler).
+# An admin of every namespace of the source (checked in the handler), on a token whose
+# own role is writer or above: a grant raises a read-only token inside its namespace,
+# and this op names none.
 tracker_source_set_mapping = Operation(
     name="tracker.source.set_mapping",
     input_model=TrackerSourceSetMappingInput,
     output_model=TrackerSourceSetMappingOutput,
     handler=handle_tracker_source_set_mapping,
     idempotent=True,
-    required_role=Role.VIEWER,
+    required_role=Role.WRITER,
     skip_namespace_authz=True,
     audit=True,
     maturity="experimental",
@@ -257,14 +262,15 @@ tracker_source_check = Operation(
     maturity="experimental",
 )
 # rotate / remove: the handler requires admin on every namespace of the source
-# (`sources._authority`); an org-level op has no namespace for the transport gate
+# (`sources._authority`); an org-level op has no namespace for the transport gate,
+# which asks the token's own role for writer, as for set_mapping
 tracker_source_rotate = Operation(
     name="tracker.source.rotate",
     input_model=TrackerSourceRotateInput,
     output_model=TrackerSourceRotateOutput,
     handler=handle_tracker_source_rotate,
     idempotent=False,
-    required_role=Role.VIEWER,
+    required_role=Role.WRITER,
     skip_namespace_authz=True,
     audit=True,
     audit_subject=source_rotate_audit_subject,
@@ -276,7 +282,7 @@ tracker_source_remove = Operation(
     output_model=TrackerSourceRemoveOutput,
     handler=handle_tracker_source_remove,
     idempotent=True,
-    required_role=Role.VIEWER,
+    required_role=Role.WRITER,
     skip_namespace_authz=True,
     audit=True,
     maturity="experimental",

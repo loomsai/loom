@@ -4,5 +4,5 @@
  * transport sends it in `User-Agent` and `X-Loom-SDK`.
  */
 export const SDK_NAME = "loom-ts";
-export const SDK_VERSION = "1.3.0";
+export const SDK_VERSION = "1.4.1";
 export const SDK_IDENT = `${SDK_NAME}/${SDK_VERSION}`;

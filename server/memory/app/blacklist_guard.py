@@ -4,6 +4,9 @@ Active rows are cached in-process so the hot path is memory-only.
 Cross-replica invalidation rides a version watermark in CH
 (loom.blacklist_version): add/remove inserts a row with a fresh version,
 replicas refresh on their next staleness check when the watermark moved.
+Under the Postgres authority a write that captured the policy generations
+refreshes when one is newer than the cache covers, or past the TTL, and reads
+no watermark.
 find_match returns the FIRST match, and the cache holds the most specific
 scope first, so a namespace pattern beats an org pattern beats a global one.
 """
@@ -16,8 +19,9 @@ import json
 import logging
 import threading
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
@@ -28,6 +32,7 @@ from server.core.caller_regex import compile_caller_regex
 from server.core.ch import get_client, sequential_reads
 from server.core.datetimes import naive_utc_now_seconds
 from server.core.errors import OverloadedError, ValidationError
+from server.core.ttl_cache import TtlCache
 from server.memory.store import blacklist as _repo
 from server.settings import settings
 
@@ -83,6 +88,21 @@ def regex_work_spent() -> int:
     """This request's regex work so far (0 outside a request)."""
     box = _request_work.get()
     return box[0] if box is not None else 0
+
+
+# An operator's own process (`loom instance import`) checks each value whole: no
+# request waits on it, so the work budget, which bounds a request, does not apply.
+_whole: ContextVar[bool] = ContextVar("blacklist_whole_checks", default=False)
+
+
+@contextmanager
+def whole_checks() -> Iterator[None]:
+    """Every value checked in this block is checked whole, past the regex work budget."""
+    token = _whole.set(True)
+    try:
+        yield
+    finally:
+        _whole.reset(token)
 
 
 def rewind_regex_work(spent: int) -> None:
@@ -183,17 +203,21 @@ def invalidate_cache() -> None:
         _dirty = True
 
 
-async def _is_stale() -> bool:
+async def _is_stale(*, watermark: bool = True) -> bool:
     # Cheap path first: in-process dirty flag, then a hard TTL backstop, then
     # a version watermark read at most once per check interval. The throttle
     # bounds the CH read rate under busy memory.set traffic: an unchanged
     # version restarts the interval, so a write does not pay for the read.
+    # Without `watermark` the TTL still bounds a change no policy generation shows:
+    # one whose bump failed after its row and watermark were written.
     global _last_version_check
     if _dirty:
         return True
     now = time.monotonic()
     if (now - _loaded_at) > settings.blacklist_cache_ttl_seconds:
         return True
+    if not watermark:
+        return False
     if (now - _last_version_check) >= settings.blacklist_version_check_interval_seconds:
         current = await _current_version()
         if current != _cached_version:
@@ -203,8 +227,10 @@ async def _is_stale() -> bool:
     return False
 
 
-async def _refresh_cache() -> None:
-    """Load every non-tombstoned blacklist row into the in-process cache."""
+async def _refresh_cache(*, watermark: bool = True) -> None:
+    """Load every non-tombstoned blacklist row into the in-process cache. Without
+    `watermark` (a write under the Postgres authority) the watermark is not read and the
+    cached one is kept: older than the rows, so a watermark check reads them again."""
     global _cache, _dirty, _cached_version, _last_version_check, _loaded_at, _installed
     ticket = next(_tickets)
     # The watermark is read BEFORE the rows: add/remove writes its pattern row
@@ -213,7 +239,7 @@ async def _refresh_cache() -> None:
     # row write the read below sees. Both read with sequential consistency: on a
     # lagging replica the rows could otherwise predate the watermark they follow.
     with sequential_reads():
-        new_version = await _current_version()
+        new_version = await _current_version() if watermark else None
         rows = await _repo.active_patterns(ch=get_client())
     new_cache: list[BlacklistPattern] = []
     program: dict[tuple[str, str, str], int] = {}
@@ -261,7 +287,8 @@ async def _refresh_cache() -> None:
         _installed = ticket
         _cache = new_cache
         _dirty = ticket < _invalidated
-        _cached_version = new_version
+        if new_version is not None:
+            _cached_version = new_version
         _last_version_check = _loaded_at = time.monotonic()
 
 
@@ -272,9 +299,15 @@ _covered: dict[tuple[str, str], int] = {}
 
 
 async def _ensure_loaded(policy: Mapping[tuple[str, str], int] | None = None) -> None:
+    from server.core import pg
+
     behind = policy is not None and any(g > _covered.get(s, -1) for s, g in policy.items())
-    if behind or await _is_stale():
-        await _refresh_cache()
+    # Under the Postgres authority the generations tell a write whether the patterns
+    # moved, and its commit refuses one that moved since: it reads no watermark. A caller
+    # without generations keeps the timed watermark check.
+    by_generation = policy is not None and pg.enabled()
+    if behind or await _is_stale(watermark=not by_generation):
+        await _refresh_cache(watermark=not by_generation)
     if policy is not None:
         # Loaded after the write captured `policy`: every change through it is in.
         for s, g in policy.items():
@@ -310,7 +343,7 @@ async def find_match(
     spent_box = _request_work.get()  # bound per request by the transports
     spent = (spent_box[0] if spent_box is not None else 0) + len(data) * program
     alone = len(data) * program > REGEX_WORK_BUDGET  # no smaller request checks it either
-    if spent > REGEX_WORK_BUDGET:
+    if spent > REGEX_WORK_BUDGET and not _whole.get():
         # A substring pattern costs no regex work: one that matches still names itself.
         substrings = [p for p in applicable if p.compiled is None]
         hit = await _substring_match(org, substrings, value)
@@ -391,6 +424,13 @@ def _first_match(
     )
 
 
+def match_value(patterns: list[BlacklistPattern], value: str) -> BlacklistPattern | None:
+    """The first of `patterns` that matches `value`, as a write is checked, for a caller
+    holding patterns that are not the cache's (an import's source refusals); no request
+    budget or matcher turn."""
+    return _first_match(patterns, value, value.encode("utf-8", "replace"))
+
+
 def _over_budget(
     org: str, namespace: str, scope: str, size: int, program: int, *, alone: bool
 ) -> BlacklistPattern:
@@ -423,7 +463,10 @@ def _over_budget(
 # interval (bounded by the number of patterns), the rest at shutdown.
 _HIT_FLUSH_INTERVAL_S = 30.0
 _pending_hits: dict[str, int] = {}
-_last_hit_flush: dict[str, float] = {}
+# The patterns whose hits were written within the interval.
+_hits_written: TtlCache[str, bool] = TtlCache(
+    _HIT_FLUSH_INTERVAL_S, name="memory.blacklist_hit_flushes", maxsize=10_000
+)
 
 
 async def note_hit(pattern_id: str) -> None:
@@ -434,10 +477,9 @@ async def note_hit(pattern_id: str) -> None:
         return
     with _lock:
         _pending_hits[pattern_id] = _pending_hits.get(pattern_id, 0) + 1
-        now = time.monotonic()
-        if now - _last_hit_flush.get(pattern_id, 0.0) < _HIT_FLUSH_INTERVAL_S:
+        if pattern_id in _hits_written:
             return
-        _last_hit_flush[pattern_id] = now
+        _hits_written.put(pattern_id, True)
         n = _pending_hits.pop(pattern_id, 0)
     await _write_hits(pattern_id, n)
 

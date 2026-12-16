@@ -2,7 +2,7 @@
 
 The access row wins over the deployment's entry (`_with_registry`), the
 handler writes registry + directory and drops the classification cache, a
-widening needs `confirm`, a restricted index is never open; the QA binding
+widening needs `confirm`, the op never sets a restricted index open; the QA binding
 override is read before the config map and "" clears it."""
 
 from __future__ import annotations
@@ -250,7 +250,7 @@ async def test_set_access_writes_registry_and_directory_and_needs_confirm_to_wid
         and out.directory_updated is True
         and out.effective_within_s > 0
     )
-    # a restricted index is never open; unknown values are refused; not a repo
+    # the op never sets a restricted index open; unknown values are refused; not a repo
     with pytest.raises(ValidationError) as e:
         await h.handle_code_repo_set_access(
             SimpleNamespace(
@@ -805,7 +805,7 @@ async def test_only_an_own_admin_grant_widens_a_restricted_branch(
         return [subject, "Mallory@corp.example"]
 
     monkeypatch.setattr("server.auth.aliases.subject_aliases", aliases)
-    monkeypatch.setattr("server.auth.context.current_auth", lambda: object())  # auth on
+    monkeypatch.setattr(h, "current_auth", lambda: object())  # auth on
     monkeypatch.setattr(h, "_require_same_org", lambda org: None)
     ch = _Grants({"org": ORG, "namespace": "code-weave-rc", "classification": "restricted"})
     monkeypatch.setattr("server.core.ch.get_client", lambda: ch)
@@ -845,17 +845,17 @@ def test_the_default_code_namespace_never_lands_on_a_member_branch(monkeypatch) 
     monkeypatch.setattr(repos, "_page_namespaces", frozenset())
     assert resolve_code_identity("", "") == (ORG, "code-weave")
     assert gate_ns("code.search") == "code-weave"
-    # A member added that namespace from the page: no call naming none lands there, and
-    # an op that takes no namespace is not refused for it.
+    # A member added that namespace from the page, or a maintainer retired it there: no
+    # call naming none lands there, and an op that takes no namespace is not refused for it.
     monkeypatch.setattr(repos, "_page_namespaces", frozenset({(ORG, "code-weave")}))
-    with pytest.raises(ValidationError, match="added from the Repositories page"):
+    with pytest.raises(ValidationError, match="added or retired on the Repositories page"):
         resolve_code_identity("", "")
     for op in ("code.search", "code.repos", "code.repo.add", "code.repo.remote_branches"):
         assert gate_ns(op) is None, op
     assert resolve_code_identity("", "code-weave") == (ORG, "code-weave")  # named: authz ran
     _, ns, why = asyncio.run(test_signal._code_namespace_authorized(ORG, ""))
-    assert ns == "" and "added from the Repositories page" in why
-    with pytest.raises(SystemExit, match="added from the Repositories page"):
+    assert ns == "" and "added or retired on the Repositories page" in why
+    with pytest.raises(SystemExit, match="added or retired on the Repositories page"):
         code_run._identity(argparse.Namespace(org="", namespace=""))
     # Unread, a member's namespace is not known yet.
     monkeypatch.setattr(repos, "_page_namespaces", frozenset())
@@ -913,7 +913,7 @@ async def test_a_scoped_token_gets_the_default_namespace_refusal(monkeypatch) ->
 
     monkeypatch.setattr("server.auth.authz.check_acted_for", _noop)
     monkeypatch.setattr("server.auth.personal_namespace.ensure_personal_namespace_cached", _noop)
-    monkeypatch.setattr(gates, "_admitted", _noop)
+    monkeypatch.setattr(gates, "admitted", _noop)
     monkeypatch.setattr(settings, "code_self_service_enabled", True)
     monkeypatch.setattr(settings, "code_org", ORG)
     monkeypatch.setattr(settings, "code_namespace", "code-weave")

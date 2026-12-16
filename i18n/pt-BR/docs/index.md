@@ -1,4 +1,4 @@
-<!-- i18n: source=docs/index.md blob=8be60892b839f6ffb2e7ba732e3f70bad9178f68 model=claude-sonnet-5-5 -->
+<!-- i18n: source=docs/index.md blob=173314858f057f518abf314eb98af3afff03c87b model=claude-sonnet-5-5 -->
 > Esta página é uma tradução automática da [página em inglês](https://github.com/ClickHouse/loom/blob/main/docs/index.md), que prevalece.
 > Machine-translated from the [English page](https://github.com/ClickHouse/loom/blob/main/docs/index.md), which is authoritative.
 

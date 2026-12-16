@@ -117,6 +117,7 @@ def test_whoami_with_a_valid_token_returns_its_claims(monkeypatch: pytest.Monkey
     assert body["authenticated"] is True
     assert (body["subject"], body["org"], body["namespaces"]) == ("alice", "o", ["n"])
     assert body["roles"] == ["WRITER"] and body["is_service_account"] is True
+    assert body["wielded_roles"] == ["WRITER"] and body["delegated"] is False
     assert isinstance(body["iat"], int)
     assert set(body) == {
         "authenticated",
@@ -124,11 +125,84 @@ def test_whoami_with_a_valid_token_returns_its_claims(monkeypatch: pytest.Monkey
         "org",
         "namespaces",
         "roles",
+        "wielded_roles",
         "is_service_account",
+        "delegated",
         "kid",
         "exp",
         "iat",
     }
+
+
+@pytest.mark.parametrize(
+    ("scope", "user", "expected"),
+    [
+        (None, "pinned", "own_user"),
+        ("namespace", "pinned", "own_user"),
+        ("own_user", None, "own_user"),
+        ("own_session", "pinned", "own_session"),
+        ("own_session", None, "own_session"),
+    ],
+)
+def test_whoami_reports_read_requirements_without_the_user_id(
+    monkeypatch: pytest.MonkeyPatch, scope: str | None, user: str | None, expected: str
+) -> None:
+    monkeypatch.setattr(rev, "_loaded", True)
+    token = mint_token(
+        subject="alice",
+        org="o",
+        namespaces=["n"],
+        roles=["viewer"],
+        read_scope=scope,
+        read_user_id=user,
+    )
+    body = _client().get("/v1/whoami", headers={"Authorization": f"Bearer {token}"}).json()
+    assert body["read_scope"] == expected
+    assert body["read_user_pinned"] is bool(user)
+    assert "read_user_id" not in body
+
+
+@pytest.mark.parametrize(
+    ("claims", "wielded"),
+    [
+        pytest.param({}, ["PLATFORM_ADMIN"], id="own token"),
+        pytest.param(
+            {"session_id": "s1", "first_party": True}, ["PLATFORM_ADMIN"], id="first-party session"
+        ),
+        pytest.param({"ns_roles": {"n": "admin"}}, ["WRITER"], id="scoped token"),
+        pytest.param(
+            {
+                "creator": "alice",
+                "parents": ["parent-jti"],
+                "parent_subjects": ["alice"],
+                "parent_iats": [1],
+            },
+            ["WRITER"],
+            id="delegated token",
+        ),
+        pytest.param({"session_id": "s1"}, ["WRITER"], id="third-party session"),
+    ],
+)
+def test_whoami_lists_the_roles_the_checks_count_beside_the_minted_ones(
+    monkeypatch: pytest.MonkeyPatch, claims: dict[str, object], wielded: list[str]
+) -> None:
+    """A `platform_admin` the token does not wield counts as `writer` (`wielded_roles`), the
+    role `require_admin` and every other check read; `roles` stays the claim as minted."""
+    monkeypatch.setattr(rev, "_loaded", True)
+    token = mint_token(
+        subject="alice",
+        org="o",
+        namespaces=["n"],
+        roles=["platform_admin"],
+        is_service_account=False,
+        ttl_seconds=3600,
+        **claims,  # type: ignore[arg-type]
+    )
+    body = _client().get("/v1/whoami", headers={"Authorization": f"Bearer {token}"}).json()
+    assert body["authenticated"] is True, body
+    assert body["roles"] == ["PLATFORM_ADMIN"]
+    assert body["wielded_roles"] == wielded
+    assert body["delegated"] is ("creator" in claims)
 
 
 def test_the_app_serves_the_routes() -> None:

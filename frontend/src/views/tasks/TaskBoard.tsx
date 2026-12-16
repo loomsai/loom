@@ -67,11 +67,14 @@ export const TaskBoard = memo(function TaskBoard({
   groups,
   ctx,
   filtering,
+  closedNote,
 }: {
   groups: Record<Group, TaskListRow[]>;
   ctx: RowContext;
   /** A filter is on: an empty column may hold tasks it hides. */
   filtering: boolean;
+  /** A line under the Closed column: which closed tasks it holds, when not all. */
+  closedNote?: string;
 }) {
   const drag = useTaskDrag(ctx.writeReason === null, ctx.onDrop);
   const [all, setAll] = useState<ReadonlySet<Group>>(new Set());
@@ -116,6 +119,7 @@ export const TaskBoard = memo(function TaskBoard({
                   {`Show all ${rows.length}`}
                 </Button>
               )}
+              {g === "closed" && closedNote && <p className="m-0 p-2 text-xs text-text-muted">{closedNote}</p>}
             </div>
           </section>
         );

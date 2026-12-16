@@ -402,9 +402,9 @@ def test_outcome_reason_rides_source_on_the_row_and_labels_the_counter(
     assert [r["source"] for r in inserted] == ["abstained", "clickgap", "plugin_hook"]
     assert [r["action"] for r in inserted] == ["fell_back_grep", "fell_back_grep", "opened_file"]
     assert counted == [
-        {"action": "fell_back_grep", "reason": "abstained", "namespace": "n"},
-        {"action": "fell_back_grep", "reason": "unattributed", "namespace": "n"},
-        {"action": "opened_file", "reason": "", "namespace": "n"},
+        {"action": "fell_back_grep", "reason": "abstained"},
+        {"action": "fell_back_grep", "reason": "unattributed"},
+        {"action": "opened_file", "reason": ""},
     ]
     assert [a["source"] for a in attrs] == ["abstained", "unattributed", "plugin_hook"]
 
@@ -413,6 +413,6 @@ def test_outcome_counter_labels_are_bounded_and_never_raise() -> None:
     from server.code.app import common as cc
 
     cc.reset_shunt_counters_for_tests()
-    cc.record_code_outcome(action="ignored", reason="stale", namespace="n")
-    cc.record_code_outcome(action="x" * 100, reason="y" * 100, namespace="")
+    cc.record_code_outcome(action="ignored", reason="stale")
+    cc.record_code_outcome(action="x" * 100, reason="y" * 100)
     cc.reset_shunt_counters_for_tests()

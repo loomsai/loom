@@ -22,6 +22,11 @@ later contradicting write closes the prior open interval the same way
 the live extractor would. Use single-valued relations only
 (`works_at`, `lives_in`, …) or the closure won't fire.
 
+Cases: the two inline ones, or with `--episodes N` the first two updates of N
+episodes of `bench/pi_llm.py`'s generated corpus (`corpus_cases`), written
+under `module_status`, which the `_status` suffix makes single-valued.
+`--org` names the org the namespaces are minted in (default `dev`).
+
 Run (needs a live control plane + CH):
     python bench/fama_forgetting.py --base-url http://localhost:7777 \
         --token "$LOOM_API_KEY" --out bench/fama_forgetting.csv
@@ -36,11 +41,13 @@ import sys
 import time
 import uuid
 from dataclasses import dataclass
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
 import httpx
 
+from bench import pi_llm
 from bench._http import post_json
 from bench.bench_namespaces import (
     erase_on_exit_sync,
@@ -92,6 +99,38 @@ CASES: list[ForgetCase] = [
         as_of_after="2024-01-01",
     ),
 ]
+
+# The generated corpus's attribute as a relation. Single-valued by the
+# `_status` suffix rule (`is_single_valued_relation`), so update 1 closes
+# update 0's interval.
+CORPUS_RELATION = "module_status"
+
+
+def corpus_cases(n: int) -> list[ForgetCase]:
+    """Updates 0 and 1 of the first `n` episodes of `pi_llm`'s corpus, one case
+    each: read at noon of update 0's day (inside its interval) and the day
+    after update 1 (after the close). The subject is the entity in lower case,
+    as the triple stores it."""
+    cases = []
+    for ep in range(n):
+        entity = pi_llm.entity_of(ep)
+        old, new = pi_llm._val(ep, 0), pi_llm._val(ep, 1)
+        opened, _ = pi_llm.update_text(entity, 0, old)
+        closed, _ = pi_llm.update_text(entity, 1, new)
+        cases.append(
+            ForgetCase(
+                case_id=f"corpus-e{ep}",
+                subject=entity.lower(),
+                relation=CORPUS_RELATION,
+                old_object=old,
+                new_object=new,
+                opened_at=opened,
+                closed_at=closed,
+                as_of_within=f"{opened}T12:00:00",
+                as_of_after=(date.fromisoformat(closed) + timedelta(days=1)).isoformat(),
+            )
+        )
+    return cases
 
 
 def _post(
@@ -173,16 +212,17 @@ def run_case(
     base_url: str,
     token: str,
     case: ForgetCase,
+    org: str,
 ) -> list[dict[str, str]]:
     namespace = f"bench-fama-{uuid.uuid4().hex[:10]}"
-    remember_bench_namespace("dev", namespace)
+    remember_bench_namespace(org, namespace)
     register_bench_namespace_sync(
         lambda p, b: _post(client, base_url, p.removeprefix("/v1/"), b, token),
-        org="dev",
+        org=org,
         namespace=namespace,
         description="forgetting case",
     )
-    identity = {"org": "dev", "namespace": namespace, "agent": "fama-bench"}
+    identity = {"org": org, "namespace": namespace, "agent": "fama-bench"}
 
     # 1. Open the old fact, then close it by writing the contradicting
     #    new fact dated at closed_at. The new write closes the prior open
@@ -281,9 +321,18 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default="http://localhost:7777")
     parser.add_argument("--token", default="")
+    parser.add_argument("--org", default="dev")
+    parser.add_argument(
+        "--episodes",
+        type=int,
+        default=0,
+        help="run the first N episodes of pi_llm's generated corpus, one case each; "
+        "0 = the two inline cases",
+    )
     parser.add_argument("--out", default="bench/fama_forgetting.csv")
     args = parser.parse_args()
     token = args.token or os.environ.get("LOOM_API_KEY", "")
+    cases = corpus_cases(args.episodes) if args.episodes else CASES
 
     out_rows: list[dict[str, str]] = []
     with httpx.Client() as client:
@@ -294,10 +343,10 @@ def main() -> int:
         # Each case's namespace is erased when the run exits, after a failure too.
         with erase_on_exit_sync(
             lambda p, b: _post(client, args.base_url, p.removeprefix("/v1/"), b, token),
-            org="dev",
+            org=args.org,
         ):
-            for case in CASES:
-                out_rows.extend(run_case(client, args.base_url, token, case))
+            for case in cases:
+                out_rows.extend(run_case(client, args.base_url, token, case, args.org))
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)

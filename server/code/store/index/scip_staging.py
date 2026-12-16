@@ -5,11 +5,13 @@ until the apply worker picks a complete batch up.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
 from datetime import datetime
-from typing import TypedDict, cast
+from typing import Any, TypedDict, cast
 
 from server.code.store.index.base import CodeRepoBase
 from server.code.store.index.rows import version_now
+from server.core import org_registry
 from server.core.datetimes import naive_utc_now as _now
 
 
@@ -118,13 +120,19 @@ class ScipStagingMixin(CodeRepoBase):
         return cast(ScipBatch, row) if row is not None else None
 
     async def pending_scip_batches(
-        self, *, per_namespace: int = 3, namespaces: int = 50
+        self, *, per_namespace: int = 3, namespaces: int = 50, refused: Sequence[str]
     ) -> list[PendingScipBatch]:
         """Pending batches whose every part has arrived, oldest first, at most
         `per_namespace` per (org, namespace) and `namespaces` namespaces' worth
         in one statement — every namespace that holds one, whether or not the
         registry lists it (a namespace indexed by the CLI alone, an evaluation
-        namespace, a repository registered after its first upload)."""
+        namespace, a repository registered after its first upload). The `refused`
+        orgs' batches wait and take no slot."""
+        params: dict[str, Any] = {
+            "per_ns": int(per_namespace),
+            "lim": int(per_namespace) * int(namespaces),
+        }
+        left_out = org_registry.ch_refused_sql("b.org", refused, params)
         rows = await self._ch.query_all(
             """
             SELECT b.*, parts.received AS received_parts
@@ -135,12 +143,14 @@ class ScipStagingMixin(CodeRepoBase):
                 GROUP BY org, namespace, batch_id
             ) AS parts ON parts.batch_id = b.batch_id
                 AND parts.org = b.org AND parts.namespace = b.namespace
-            WHERE b.status = 'pending' AND parts.received >= b.total_parts
+            WHERE b.status = 'pending' AND parts.received >= b.total_parts"""
+            + left_out
+            + """
             ORDER BY b.created_at
             LIMIT {per_ns:UInt32} BY b.org, b.namespace
             LIMIT {lim:UInt32}
             """,
-            {"per_ns": int(per_namespace), "lim": int(per_namespace) * int(namespaces)},
+            params,
         )
         return cast(list[PendingScipBatch], rows)
 

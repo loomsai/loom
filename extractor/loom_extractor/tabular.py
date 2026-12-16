@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -248,12 +249,19 @@ def heading(budget: Budget, sheet: str) -> bool:
 
 
 def table(
-    acc: Blocks, tid: str, name: str, rows: Rows, budget: Budget, *, sheet: str = ""
+    acc: Blocks,
+    tid: str,
+    name: str,
+    rows: Rows,
+    budget: Budget,
+    *,
+    sheet: str = "",
+    attrs: Mapping[str, object] | None = None,
 ) -> tuple[Table | None, list[Failure]]:
-    """`rows` as table `tid`, its row blocks added to `acc`, as far as `budget`
-    lets it write: the table (None when not even its header fits), and its
-    failed units (rows past the budget). A source leaves out the values past
-    MAX_COLUMNS itself, and counts them."""
+    """`rows` as table `tid`, its row blocks added to `acc`, each with `attrs` (a
+    hidden sheet's), as far as `budget` lets it write: the table (None when not
+    even its header fits), and its failed units (rows past the budget). A source
+    leaves out the values past MAX_COLUMNS itself, and counts them."""
     failed: list[Failure] = []
     header_end = rows.header_row + rows.header_rows - 1 if rows.header_row else 0
     width = max([len(rows.header), *(max(r) + 1 for _, r in rows.rows if r)], default=0)
@@ -265,8 +273,9 @@ def table(
     # The names in the table (each with its type), and as a block of their own
     # when no row follows (the names, cut to MAX_COLUMN_CHARS, not the cells' text).
     head = "; ".join(names[i] for i, c in enumerate(header) if c.kind != "empty")
-    # Each block names the sheet twice (its locator and its section path).
-    per_block = _BLOCK_OVERHEAD + 2 * _size(sheet)
+    # Each block names the sheet twice (its locator and its section path), and holds the attrs.
+    marks = dict(attrs or {})
+    per_block = _BLOCK_OVERHEAD + 2 * _size(sheet) + (_size(marks) if marks else 0)
     # The table writes its name and its sheet's in its locator too.
     own = _size(name) + 2 * _size(sheet) + per_block
     if not budget.spend(sum(_size(n) + 30 for n in names) + _size(head) + own):
@@ -305,7 +314,7 @@ def table(
         lines = [(n, line) for n, line in run if line]
         if lines:
             loc = Locator(sheet=sheet, row_start=lines[0][0], row_end=lines[-1][0])
-            acc.add("paragraph", "\n".join(line for _, line in lines), loc, table_id=tid)
+            acc.add("paragraph", "\n".join(line for _, line in lines), loc, table_id=tid, **marks)
             written = True
     if not written and head:
         # A header with nothing under it to read (a sheet of one note, a Parquet
@@ -315,7 +324,7 @@ def table(
             return None, failed
         budget.text -= len(head) + CHUNK_FLOOR
         loc = Locator(sheet=sheet, row_start=rows.header_row, row_end=header_end)
-        acc.add("paragraph", head, loc, table_id=tid)
+        acc.add("paragraph", head, loc, table_id=tid, **marks)
     # The rows the table came from: its header rows, or with none, its first row.
     first = rows.header_row or (grid[0][0] if grid else 0)
     last = grid[-1][0] if grid else header_end

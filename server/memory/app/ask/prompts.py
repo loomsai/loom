@@ -343,6 +343,18 @@ _SUPERSESSION_NOTE = (
     "dates, and never present the earlier position as the answer."
 )
 
+# Replaces the latest-word note for a window that holds definitions of one name
+# (`ask_definitions.holds_definitions_of_one_name`): a second definition of a name is
+# another team's, or an open disagreement, never a correction of the first.
+_DEFINITIONS_NOTE = (
+    "DEFINITIONS OF ONE NAME: when the memories hold more than one definition of a "
+    "name, state each definition, with the team, product or period it applies to when "
+    "one is given, and prefer none. Where a definition is marked DISPUTED, say that "
+    "the definitions disagree. A later date does not make one definition replace "
+    "another: the rules above on trusting the most recent memory do not apply to "
+    "definitions of one name."
+)
+
 _OPTIONS_SYSTEM = (
     " Answer options are given. Choose the ONE option that matches what the "
     "memories establish: when options are lists or sets of items, compare "

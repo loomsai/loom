@@ -71,6 +71,17 @@ describe("ErrorBoundary", () => {
     expect(await screen.findByRole("button", { name: "Copied" })).toBeInTheDocument();
   });
 
+  it("leaves an invitation link's secret out of the route it copies", async () => {
+    history.replaceState(null, "", "/spaces?x=1#invite=s3cret&org=o&namespace=n");
+    try {
+      const text = await buildDiagnostics(new Error("card exploded"), null);
+      expect(text).toContain("route: /spaces?x=1\n");
+      expect(text).not.toContain("s3cret");
+    } finally {
+      history.replaceState(null, "", "/");
+    }
+  });
+
   it("reads health with no token when the stored one names someone other than the page's person", async () => {
     const part = (o: object) => btoa(JSON.stringify(o)).replace(/=+$/, "");
     setPageOwner({ authenticated: true, subject: "alice", org: "o" });

@@ -20,7 +20,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
 
-from server.core.naming import SENTINEL
+from server.core.naming import SENTINEL, org_or_sentinel
+from server.observability import invocation
 from server.observability.sli import row_status
 
 # How many rows of each refusal a batch has written, while one runs.
@@ -77,11 +78,10 @@ def emit_token_refusal(
     unless this batch already wrote it. The copy is reset so earlier batch
     entries cannot contaminate the row. `request_id`: the call's, once it
     has one (its log lines and statements carry it); else a new one.
-    `consumer`: the one the connection names, below a token's claim."""
-
-    org = org or str(getattr(auth, "org", "") or "")
-    if org in ("", "*"):
-        org = SENTINEL
+    `consumer`: the one the connection names, below a token's claim. The
+    refused call's trace is named after the same op."""
+    invocation.name_call(op_name)
+    org = org_or_sentinel(org or getattr(auth, "org", ""))
     status = row_status(False, error_code, None, server_fault=server_fault)
     if not batch_allows_row(op_name, error_code, org, status):
         return

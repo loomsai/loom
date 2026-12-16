@@ -42,14 +42,41 @@ def _health_probe(scope: Scope) -> bool:
     return scope.get("path", "").rstrip("/") in _HEALTH_PATHS
 
 
+def _record_refusal(scope: Scope, code: str) -> None:
+    """One tick of `loom.process.refusals`. `op` for a request whose verified twin writes
+    a counted ledger row: a POST naming a registered op, the assistant's answers, and every
+    MCP POST (its body is not read here, so a refused initialize counts too)."""
+    from server.observability.metrics import record_process_refusal
+    from server.operations.registry import OPERATIONS_BY_NAME
+    from server.transport.tenancy_gate import ASSISTANT_PATH
+
+    path = scope.get("path", "").rstrip("/")
+    transport = "other"
+    if scope["type"] == "http" and (path == "/mcp" or path.startswith("/mcp/")):
+        transport = "mcp"
+    elif scope["type"] == "http" and path.startswith("/v1/"):
+        transport = "http"
+    post = scope["type"] == "http" and scope.get("method") == "POST"
+    op = path.startswith("/v1/") and path.removeprefix("/v1/") in OPERATIONS_BY_NAME
+    surface = "op" if post and (op or path in (ASSISTANT_PATH, "/mcp")) else "other"
+    record_process_refusal(code, transport=transport, surface=surface)
+
+
+async def _close(scope: Scope, send: Send, code: str) -> None:
+    """A websocket close 1013, counted as a refusal."""
+    _record_refusal(scope, code)
+    await send({"type": "websocket.close", "code": 1013})
+
+
 async def _refuse(
     scope: Scope, receive: Receive, send: Send, *, code: str, message: str, retry_after: str
 ) -> None:
     """A 503 that also closes the connection, or a websocket close 1013."""
     if scope["type"] == "websocket":
-        await send({"type": "websocket.close", "code": 1013})
+        await _close(scope, send, code)
         return
     response = _unavailable(
+        scope,
         code=code,
         message=message,
         headers={"Retry-After": retry_after, "Cache-Control": "no-store", "Connection": "close"},
@@ -70,9 +97,10 @@ async def _refuse_cell(scope: Scope, receive: Receive, send: Send, reason: str) 
     await _refuse(scope, receive, send, code="AUTH_UNAVAILABLE", message=message, retry_after="5")
 
 
-def _unavailable(*, code: str, message: str, headers: dict[str, str]) -> JSONResponse:
+def _unavailable(scope: Scope, *, code: str, message: str, headers: dict[str, str]) -> JSONResponse:
     """A 503 in the envelope every other error has (this middleware runs outside
-    the exception handlers)."""
+    the exception handlers), counted in `loom.process.refusals`."""
+    _record_refusal(scope, code)
     detail = classified({"code": code, "message": message}, 503)
     return JSONResponse({"detail": detail}, status_code=503, headers=headers)
 
@@ -92,6 +120,7 @@ async def _refuse_refused_configuration(scope: Scope, receive: Receive, send: Se
     rebuilding and only an operator ends it, so no Retry-After, and a code
     the SDKs never retry. The reason is in /v1/health, for the operator."""
     response = _unavailable(
+        scope,
         code="GATEWAY_REQUIRED",
         message="This server refuses model work: the model configuration saved in "
         "the dashboard sends model calls off the inference gateway "
@@ -141,12 +170,14 @@ class ModelMaintenanceMiddleware:
                 await self.app(scope, receive, send)
         except ModelChangeInProgress:
             if scope["type"] == "websocket":
-                await send({"type": "websocket.close", "code": 1013})
+                held = "GATEWAY_REQUIRED" if self.gate.refusal else "MODEL_CHANGE_IN_PROGRESS"
+                await _close(scope, send, held)
                 return
             if self.gate.refusal:
                 await _refuse_refused_configuration(scope, receive, send)
                 return
             response = _unavailable(
+                scope,
                 code="MODEL_CHANGE_IN_PROGRESS",
                 message="Embedding configuration is being rebuilt. Retry when setup is complete.",
                 headers={"Retry-After": "3", "Cache-Control": "no-store"},

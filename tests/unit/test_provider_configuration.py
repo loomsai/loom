@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from server.core import secrets_at_rest
-from server.insights.api.models_provider_setup import ProviderSetupInput
+from server.insights.api.models_provider_setup import EmbeddingSetup, ProviderSetupInput
 from server.insights.app.provider_credentials import open_configuration, seal_configuration
 from server.insights.store.provider_configuration import write_configuration
 from tests.unit.schema_ddl import column_names
@@ -42,6 +42,20 @@ def test_encrypted_envelope_round_trip(
     assert restored.embedding == setup.embedding
     assert restored.keys["anthropic"].get_secret_value() == "new-secret"
     assert restored.keys["openai"].get_secret_value() == "embedding-secret"
+
+
+def test_a_saved_local_embedder_opens(
+    monkeypatch: pytest.MonkeyPatch, setup: ProviderSetupInput
+) -> None:
+    # The reader half: a build that saves `local` follows one that opens it.
+    monkeypatch.setattr(
+        secrets_at_rest.settings, "jwt_secret", "test-signing-secret-at-least-32-chars"
+    )
+    embedding = EmbeddingSetup(provider="local", model="local:bge-base")
+    saved = seal_configuration(setup.model_copy(update={"embedding": embedding}), {})
+    restored = open_configuration(saved)
+    assert (restored.embedding.provider, restored.embedding.model) == ("local", "local:bge-base")
+    assert restored.embedding.dimensions == 768
 
 
 def test_rotated_secret_requires_reentry(

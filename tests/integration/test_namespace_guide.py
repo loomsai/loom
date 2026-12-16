@@ -69,6 +69,10 @@ def test_agents_edit_a_guide_by_revision_and_find_it(
         "summary": "Per-account plan facts",
         "note": "",
         "updated_by": "process:agent-a",
+        # Filled by a read at a record time alone.
+        "since": "",
+        "superseded_at": None,
+        "coverage": None,
     }
     assert (
         _ok(control_plane_url, viewer, "namespace.guide_get", {**base, "revision": 1})["content"]

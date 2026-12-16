@@ -19,7 +19,7 @@ from typing import Any
 
 import pytest
 
-from server.core.leases import ClaimExpired
+from server.core.leases import ClaimExpired, Lease
 from server.identity.domain.read_scope import WHOLE_NAMESPACE
 from server.tasks.api import models_task as wire
 from server.tasks.app import inboxes, transitions
@@ -65,20 +65,37 @@ async def test_a_create_that_raced_on_its_key_answers_with_the_stored_task(
         "disclosure": "internal",
         "idempotency_key": "k1",
     }
-    # Each insert waits a moment: without the key's lease the second call would
-    # look the key up before the first one's task landed.
+    # The retry starts while the first holds the key. Wait for the retry's
+    # failed lease attempt before letting the first write its task.
+    first_inserting = asyncio.Event()
+    retry_contended = asyncio.Event()
     insert = repo.insert_task_version
+    attempt = Lease.attempt
 
-    async def slow_insert(*args: Any, **kwargs: Any) -> None:
-        await asyncio.sleep(0.1)
+    async def pause_insert(*args: Any, **kwargs: Any) -> None:
+        first_inserting.set()
+        await retry_contended.wait()
         await insert(*args, **kwargs)
 
-    monkeypatch.setattr(repo, "insert_task_version", slow_insert)
-    first, second = await asyncio.gather(
-        transitions.handle_task_create(wire.TaskCreateInput(**body)),
-        _late(1, transitions.handle_task_create, wire.TaskCreateInput(**body, brief={"n": 2})),
-    )
+    async def record_contention(lease: Lease) -> bool:
+        won = await attempt(lease)
+        if not won and lease.name.startswith("task.create/"):
+            retry_contended.set()
+        return won
 
+    async def retry() -> wire.TaskCreateOutput:
+        await first_inserting.wait()
+        return await transitions.handle_task_create(wire.TaskCreateInput(**body, brief={"n": 2}))
+
+    monkeypatch.setattr(repo, "insert_task_version", pause_insert)
+    monkeypatch.setattr(Lease, "attempt", record_contention)
+    async with asyncio.timeout(30), asyncio.TaskGroup() as creates:
+        first_call = creates.create_task(
+            transitions.handle_task_create(wire.TaskCreateInput(**body))
+        )
+        retry_call = creates.create_task(retry())
+
+    first, second = first_call.result(), retry_call.result()
     assert first.created and not second.created
     assert second.task.task_id == first.task.task_id
     rows = await ch.query_all(
@@ -134,7 +151,7 @@ async def test_a_create_cut_off_after_its_insert_gets_its_event_and_a_lease_row_
     tid = retry.task.task_id
     assert await _lease(ch, tid) is None
     _only_strays_of(monkeypatch, tid)
-    await sweep.reconcile_leases(_later(), limit=10_000)
+    await sweep.reconcile_leases(_later(), limit=10_000, refused=[])
     assert await _lease(ch, tid) == {"owner": "", "fence": 0}
     # One created event, and a second retry writes no other.
     await transitions.handle_task_create(wire.TaskCreateInput(**body))
@@ -1023,7 +1040,7 @@ async def test_one_lease_sweep_puts_a_stranded_lease_row_right(
         await backend.ensure_row(tid, org, task["inbox"], int(task["fence"]))
     later = datetime.now(UTC).replace(tzinfo=None) + timedelta(minutes=5)
     _only_strays_of(monkeypatch, tid)
-    await sweep.reconcile_leases(later, limit=10_000)
+    await sweep.reconcile_leases(later, limit=10_000, refused=[])
     if stranded == "ended task":
         assert await _lease(ch, tid) is None
     else:
@@ -1078,7 +1095,7 @@ async def test_the_lease_reconcile_never_deletes_a_row_a_claim_took_since_its_re
 
     monkeypatch.setattr(backend, "delete_held", delete_held)
     _only_strays_of(monkeypatch, tid)
-    await sweep.reconcile_leases(_later(), limit=10_000)
+    await sweep.reconcile_leases(_later(), limit=10_000, refused=[])
     monkeypatch.undo()
     fence = claimed["task"].fence
     assert await _lease(ch, tid) == {"owner": "bot", "fence": fence}
@@ -1104,7 +1121,7 @@ async def test_the_lease_reconcile_gives_back_a_row_a_claim_cut_off_after_winnin
     past = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=10)
     assert (await backend.try_claim(tid, "dead-bot", expected_fence=0, lease_until=past)).won
     _only_strays_of(monkeypatch, tid)
-    await sweep.reconcile_leases(_later(), limit=10_000)
+    await sweep.reconcile_leases(_later(), limit=10_000, refused=[])
     assert await _lease(ch, tid) == {"owner": "", "fence": 0}
     assert (await _claim(org, tid)).task.status == "in_progress"
 
@@ -1149,7 +1166,7 @@ async def test_one_failing_lease_repair_does_not_stop_the_others(
 
     monkeypatch.setattr(backend, "ensure_row", ensure)
     _only_strays_of(monkeypatch, first, second)
-    await sweep.reconcile_leases(_later(), limit=10_000)
+    await sweep.reconcile_leases(_later(), limit=10_000, refused=[])
     monkeypatch.undo()
     assert await _lease(ch, first) is None
     assert await _lease(ch, second) == {"owner": "", "fence": 0}
@@ -1175,7 +1192,7 @@ async def test_the_lease_reconcile_counts_only_the_rows_it_changed(
         return [], [r for r in stray if r["task_id"] == tid]
 
     monkeypatch.setattr(repo, "lease_strays", only_this)
-    assert await sweep.reconcile_leases(_later(), limit=10_000) == 0
+    assert await sweep.reconcile_leases(_later(), limit=10_000, refused=[]) == 0
 
 
 async def _claim_one_at(backend: Any, tid: str, *, fence: int) -> None:
@@ -1220,7 +1237,7 @@ async def test_the_lease_reconcile_repairs_no_more_rows_than_its_limit(ch: Any) 
     and the next passes the rest."""
     from server.tasks.app import sweep
 
-    await sweep.reconcile_leases(_later(), limit=10_000)  # what other tests left behind
+    await sweep.reconcile_leases(_later(), limit=10_000, refused=[])  # what other tests left behind
     org = f"itest-reclimit-{uuid.uuid4().hex[:8]}"
     backend = await repo.lease_backend()
     tids = []
@@ -1230,7 +1247,7 @@ async def test_the_lease_reconcile_repairs_no_more_rows_than_its_limit(ch: Any) 
         task = await repo.fetch_task(org, tid)
         await backend.ensure_row(tid, org, task["inbox"], int(task["fence"]))  # the stray row
         tids.append(tid)
-    assert await sweep.reconcile_leases(_later(), limit=1) == 1
+    assert await sweep.reconcile_leases(_later(), limit=1, refused=[]) == 1
     assert [await _lease(ch, tid) is None for tid in tids].count(True) == 1
-    assert await sweep.reconcile_leases(_later(), limit=10_000) >= 2
+    assert await sweep.reconcile_leases(_later(), limit=10_000, refused=[]) >= 2
     assert [await _lease(ch, tid) for tid in tids] == [None, None, None]

@@ -1,9 +1,10 @@
 import { Dropdown } from "@clickhouse/click-ui/Dropdown";
 import type { ReactNode } from "react";
 
-/** A menu item. One a role cannot use (`reason`) stays listed, `aria-disabled` and described
- *  by its reason (`menuReasons`, said once below the items), and choosing it does nothing.
- *  Radix's own `disabled` would drop it from keyboard focus, so its reason would go unread. */
+/** A menu item. One the caller cannot use now (`reason`: their role, or a passing state)
+ *  stays listed, `aria-disabled` and described by its reason (`menuReasons`, said once
+ *  below the items), and choosing it does nothing. Radix's own `disabled` would drop it
+ *  from keyboard focus, so its reason would go unread. */
 export function GatedItem({
   reason,
   describedBy,

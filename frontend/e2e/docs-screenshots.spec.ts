@@ -211,6 +211,7 @@ function listEntry(m: DemoMemory) {
     memory_type: m.type,
     confidence: 0.95,
     version: m.version ?? 1,
+    version_text: String(m.version ?? 1),
     created_at: ago(m.hours),
     updated_at: ago(m.hours),
     expires_at: null,
@@ -393,6 +394,7 @@ const CODE_REPOS = [
 function coverage() {
   const lang = (name: string, files: number, symbols: number, scip: number) => ({
     lang: name,
+    tier: scip ? "compiler" : "fast",
     files,
     files_errored: 0,
     files_first_at: agoCh(900),
@@ -411,6 +413,7 @@ function coverage() {
     namespace: CODE_NS,
     as_of_commit: "4be19a0c7d2e5f13",
     languages: [lang("python", 1042, 15880, 15880), lang("typescript", 242, 2462, 0)],
+    text_languages: [],
     tiers: [{ tier: "scip", edges: 52110, edges_last_at: agoCh(0.4) }],
     gaps: null,
     pr_history_from: "2024-01-03",
@@ -603,6 +606,10 @@ function recallHitsFor(query: string) {
       memory_key: key,
       memory_type: m?.type ?? "semantic",
       content_excerpt: m?.value ?? "",
+      agent: m?.agent ?? "",
+      user_id: "-",
+      session_id: "-",
+      version_text: String(m?.version ?? 1),
       distance: 1 - sim,
       similarity: sim,
       rank_score: sim + boost,
@@ -1277,7 +1284,7 @@ test.describe("docs screenshots", () => {
     await expect(drawer.getByText("Conflicts with 1 other memory")).toBeVisible();
     await drawer.getByRole("button", { name: /History/ }).click();
     await drawer.getByRole("button", { name: /Provenance/ }).click();
-    const older = drawer.getByRole("button", { name: /^v1\b/ });
+    const older = drawer.locator("[data-history-row]").last();
     await older.click();
     await older.evaluate((el) => el.scrollIntoView({ block: "center" }));
     await capture(page, "dashboard-memory-detail");
@@ -1308,6 +1315,8 @@ test.describe("docs screenshots", () => {
     await page.getByRole("button", { name: "New token" }).click();
     await expect(page.getByRole("radio", { name: "Everything you belong to" })).toBeChecked();
     await capture(page, "dashboard-new-token");
+    // A signed-in person picks the credential type before Create token is enabled.
+    await page.getByRole("radio", { name: "Standard token" }).click();
     await page.getByRole("button", { name: "Create token" }).click();
     const dialog = page.getByRole("dialog");
     await expect(dialog.getByText("Token created")).toBeVisible();

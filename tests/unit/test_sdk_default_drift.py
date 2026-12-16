@@ -1,7 +1,6 @@
 """A value the SDK's domain clients put on the wire by default equals the
 server Input model's default for that field, so an unset SDK kwarg never
-overrides what the server would choose (a route-aware budget, a deployment
-setting). Each client method is called with only its required arguments
+overrides the deployment's settings. Each client method is called with only its required arguments
 against a recording transport; a server field without a default is skipped
 (there is nothing to drift from)."""
 
@@ -55,6 +54,13 @@ ALLOWED = {
 }
 
 OPS = {op.name: op for op in so.ALL_OPERATIONS}
+
+# (client, method) -> the arguments a call needs when every parameter is optional but the
+# method refuses a call that names none of a set: `catch_up` names exactly one of path,
+# prefix or symbol.
+CHOSEN = {
+    ("CodeClient", "catch_up"): {"path": "x"},
+}
 
 
 class _Recorder:
@@ -112,7 +118,7 @@ def _drift() -> set[tuple[str, str, Any, Any]]:
                 params = list(inspect.signature(fn).parameters.values())[1:]
                 required = {
                     p.name: _value_for(p) for p in params if p.default is inspect.Parameter.empty
-                }
+                } | CHOSEN.get((cls.__name__, name), {})
                 rec = _Recorder()
                 client = cls(SimpleNamespace(org="o", namespace="ns", agent="bot", transport=rec))
                 await fn(client, **required)

@@ -12,13 +12,12 @@ on:
         "server/**",
         "schemas/**",
         "scripts/gates/docker*",
-        "scripts/gates/cell_trigger_acceptance.py",
-        "scripts/gates/testsupport/cell_trigger/**",
-        "bench/cell_trigger_gate.py",
-        "tests/unit/test_cell_trigger_ci_creator.py",
+        "scripts/gates/sandbox-requirements.*",
         "frontend/**",
         "tests/fixtures/docker_provider_app.py",
+        "tests/fixtures/scip_jvm/**",
         "scripts/install-code-toolchains.sh",
+        "scripts/install-jvm-toolchain.sh",
         "scripts/code-toolchains/**",
         "scripts/serve.sh",
         "scripts/scip_harness/**",
@@ -38,9 +37,11 @@ on:
         "tests/unit/test_scip_checkout_fetch_ref.py",
         "install.sh",
         "pyproject.toml",
+        "hatch_build.py",
         "uv.lock",
         "dev/clickhouse-ci/log_queries_readonly.xml",
         "dev/clickhouse-ci/custom_settings_prefixes.xml",
+        ".github/mcp-inspector/**",
         ".github/workflows/docker-smoke.yml",
       ]
   pull_request:
@@ -53,13 +54,12 @@ on:
         "server/**",
         "schemas/**",
         "scripts/gates/docker*",
-        "scripts/gates/cell_trigger_acceptance.py",
-        "scripts/gates/testsupport/cell_trigger/**",
-        "bench/cell_trigger_gate.py",
-        "tests/unit/test_cell_trigger_ci_creator.py",
+        "scripts/gates/sandbox-requirements.*",
         "frontend/**",
         "tests/fixtures/docker_provider_app.py",
+        "tests/fixtures/scip_jvm/**",
         "scripts/install-code-toolchains.sh",
+        "scripts/install-jvm-toolchain.sh",
         "scripts/code-toolchains/**",
         "scripts/serve.sh",
         "scripts/scip_harness/**",
@@ -79,9 +79,11 @@ on:
         "tests/unit/test_scip_checkout_fetch_ref.py",
         "install.sh",
         "pyproject.toml",
+        "hatch_build.py",
         "uv.lock",
         "dev/clickhouse-ci/log_queries_readonly.xml",
         "dev/clickhouse-ci/custom_settings_prefixes.xml",
+        ".github/mcp-inspector/**",
         ".github/workflows/docker-smoke.yml",
       ]
   # Weekly, so a critical CVE fixed upstream fails here before a release's scan.
@@ -103,10 +105,20 @@ jobs:
     timeout-minutes: 10
     outputs:
       image: ${{ steps.resolve.outputs.image }}
+      gates_release: ${{ steps.gate.outputs.gates_release }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Whether this run gates a release: then it builds uncached and its scans fail on a
+      # finding, as the release's do (the script names the runs).
+      - id: gate
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          BASE: ${{ github.base_ref }}
+          TITLE: ${{ github.event.pull_request.title || github.event.head_commit.message }}
+        run: sh scripts/gates/docker_smoke_gate.sh >> "$GITHUB_OUTPUT"
       # Both architectures install the release `latest` names now.
       - id: resolve
         run: |
@@ -125,20 +137,19 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    # An uncached build (weekly, dispatched) about doubles the build; the
+    # An uncached build (a run that gates a release) about doubles the build; the
     # installer rehearsal adds about a quarter of an hour.
-    timeout-minutes: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 75 || 45 }}
+    timeout-minutes: ${{ needs.clickhouse.outputs.gates_release == 'true' && 75 || 45 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0 # the release tags, for the previous release's installer
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
+          node-version: "22.23.4"
+          package-manager-cache: false
       - name: Install dashboard browser-test dependencies
         working-directory: frontend
         run: |
@@ -151,11 +162,12 @@ jobs:
           context: .
           load: true
           tags: loom:docker-smoke
-          # The weekly or dispatched scan sees the packages the archives serve today.
-          no-cache: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+          # A run that gates a release sees the packages the archives serve today, as the release does.
+          no-cache: ${{ needs.clickhouse.outputs.gates_release == 'true' }}
           platforms: linux/${{ matrix.arch }}
           cache-from: type=gha,scope=docker-smoke-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=docker-smoke-${{ matrix.arch }}
+          # Two pushes to main can write one scope at once; a failed export leaves the built image usable.
+          cache-to: type=gha,mode=max,scope=docker-smoke-${{ matrix.arch }},ignore-error=true
       - name: Build the extractor image
         id: extractor
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -164,18 +176,26 @@ jobs:
           file: extractor/Dockerfile
           load: true
           tags: loom-extractor:docker-smoke
-          # The weekly or dispatched scan sees the packages the archives serve today.
-          no-cache: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+          # A run that gates a release sees the packages the archives serve today, as the release does.
+          no-cache: ${{ needs.clickhouse.outputs.gates_release == 'true' }}
           platforms: linux/${{ matrix.arch }}
           cache-from: type=gha,scope=docker-smoke-extractor-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=docker-smoke-extractor-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=docker-smoke-extractor-${{ matrix.arch }},ignore-error=true
+      - name: Install the locked MCP client
+        timeout-minutes: 5
+        working-directory: .github/mcp-inspector
+        run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Fresh installer, compiler indexing and dashboard provider recovery
         env:
           CLICKHOUSE_IMAGE: ${{ needs.clickhouse.outputs.image }}
+          MCP_INSPECTOR_SECRET_STORE: memory
+          MCP_STORAGE_DIR: ${{ runner.temp }}/mcp-inspector
         run: |
+          mkdir -p "$MCP_STORAGE_DIR"
           python3 scripts/gates/docker_quickstart_smoke.py --image loom:docker-smoke \
             --extractor-image loom-extractor:docker-smoke \
-            --clickhouse-image "$CLICKHOUSE_IMAGE"
+            --clickhouse-image "$CLICKHOUSE_IMAGE" \
+            --mcp-inspector .github/mcp-inspector/node_modules/.bin/mcp-inspector
       # The one-liner in clean Debian, Ubuntu and Alpine containers, from files
       # built as a release builds them: install, round trip, re-run, a refused
       # downgrade under each distribution's own sh and awk, and an upgrade over
@@ -197,11 +217,13 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           docker buildx prune -af >/dev/null
           df -h /
-      # The release refuses a fixed critical CVE; only a weekly or dispatched run fails on one here.
+      # The release refuses a fixed critical CVE, so a run that gates a release fails on
+      # one (scripts/gates/docker_smoke_gate.sh); elsewhere a CVE new to the scan's
+      # database only warns.
       - name: Scan the server image with the release's scan settings
         if: ${{ !cancelled() && steps.server.outcome == 'success' }}
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        continue-on-error: ${{ github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' }}
+        continue-on-error: ${{ needs.clickhouse.outputs.gates_release == 'false' }}
         env:
           TRIVY_PLATFORM: linux/${{ matrix.arch }}
         with:
@@ -212,7 +234,7 @@ jobs:
       - name: Scan the extractor image with the release's scan settings
         if: ${{ !cancelled() && steps.extractor.outcome == 'success' }}
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        continue-on-error: ${{ github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' }}
+        continue-on-error: ${{ needs.clickhouse.outputs.gates_release == 'false' }}
         env:
           TRIVY_PLATFORM: linux/${{ matrix.arch }}
         with:
@@ -224,12 +246,12 @@ jobs:
   sandbox-profile:
     # Where the shipped AppArmor profile first runs: the colours' security
     # options (dev/docker-compose.colour.yml) on Ubuntu 24.04 with its
-    # unprivileged user-namespace restriction left on, the probe and the
-    # hostile suite inside the production image. ci.yml's sandbox job runs on
+    # unprivileged user-namespace restriction left on, the probe, the hostile
+    # suite and the JVM tier inside the production image. ci.yml's sandbox job runs on
     # the host with that restriction off and tests bubblewrap, not the profile.
     name: Repository-job sandbox under the shipped profiles
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -250,7 +272,8 @@ jobs:
           dev/apparmor_check.sh dev/docker-compose.colour.yml
       # The image has no test runner; the versions are uv.lock's.
       - name: Install pytest for the container
-        run: python3 -m pip install --target "$RUNNER_TEMP/pylib" pytest==9.1.1 pytest-asyncio==1.4.0
+        run: |
+          python3 -m pip install --target "$RUNNER_TEMP/pylib" --require-hashes --only-binary=:all: -r scripts/gates/sandbox-requirements.txt
       - name: Probe and hostile suite under the profile
         run: |
           opts=(--rm --network none --user loom
@@ -271,49 +294,61 @@ jobs:
             -v "$RUNNER_TEMP/pylib:/pylib:ro" -e PYTHONPATH=/pylib -e PYTHONDONTWRITEBYTECODE=1 \
             -e LOOM_ENV_FILE= -e LOOM_TEST_REQUIRE_OWNER_CHECK=1 --entrypoint python loom:sandbox-ci \
             -m pytest -q -p no:cacheprovider tests/unit/test_scip_checkout_fetch_ref.py
+      # The worker's own steps on a Maven reactor: a full pass, the checkout's move and
+      # clean, a one-file window. The default bridge network: the egress relay needs a
+      # route to Maven Central.
+      - name: JVM tier under the profile
+        run: |
+          docker run --rm --user loom --pids-limit 8192 \
+            --security-opt seccomp=dev/seccomp/loom-repo-sandbox.json \
+            --security-opt apparmor=loom-repo-sandbox \
+            --security-opt systempaths=unconfined \
+            -w /app -v "$PWD:/src:ro" \
+            -e LOOM_ENV_FILE= -e LOOM_CODE_SANDBOX_REQUIRED=true -e PYTHONDONTWRITEBYTECODE=1 \
+            --entrypoint python loom:sandbox-ci \
+            /src/scripts/gates/docker_jvm_smoke.py --fixtures /src/tests/fixtures/scip_jvm
 
-  cell-trigger-acceptance:
-    name: Cell trigger end-to-end acceptance
-    if: github.event_name == 'pull_request' || github.event_name == 'push'
+  census-drill:
+    # Retiring a killed and replaced container's participants takes a
+    # container run as root in the Docker host's PID namespace, with CAP_SYS_PTRACE
+    # and no AppArmor profile. On a runner that container could read the job's
+    # processes and their Actions credentials, so the drill runs in a disposable
+    # KVM guest with no network device, which gets this checkout and the built image
+    # on a disk and nothing else; the runner reads only its serial console.
+    name: Host-census retirement in a disposable guest
     needs: clickhouse
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 150
-    env:
-      PYTHONDONTWRITEBYTECODE: "1"
-      LOOM_ENV_FILE: ""
-      LOOM_SETTINGS_FILE: ""
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        id: python
-        with:
-          python-version: "3.12"
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with:
-          version: "0.12.19"
-          enable-cache: true
-          cache-dependency-glob: uv.lock
-      - name: Install the locked native dependencies
-        run: uv sync --locked --python "${{ steps.python.outputs.python-path }}" --extra dev --extra code
-      - name: Check native tools
+      # The image, its saved copy on the guest's disk and the guest's own Docker
+      # storage do not fit beside the toolchains a hosted runner carries.
+      - name: Make room for the guest
         run: |
-          command -v docker
-          command -v openssl
-          docker info >/dev/null
-      - name: Check triggers against real API writes and delivery passes
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build the production image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: loom:census-drill
+          platforms: linux/amd64
+          cache-from: type=gha,scope=docker-smoke-amd64
+      - name: Install the virtual machine tools and open /dev/kvm
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Pause, kill and replace a container, and retire it from the guest's host census
         env:
           CLICKHOUSE_IMAGE: ${{ needs.clickhouse.outputs.image }}
-          PYTHONPYCACHEPREFIX: ${{ runner.temp }}/trigger-bytecode
-        run: .venv/bin/python -B scripts/gates/cell_trigger_acceptance.py --clickhouse-image "$CLICKHOUSE_IMAGE"
-      - name: Remove only this attempt's created stores
-        if: always()
-        run: .venv/bin/python -B scripts/gates/cell_trigger_acceptance.py --cleanup-only
-      - name: Retain sanitized trigger acceptance evidence
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: cell-trigger-acceptance
-          path: ${{ runner.temp }}/cell-trigger-artifacts
-          retention-days: 7
+        run: |
+          bash scripts/gates/docker_census_drill_vm.sh loom:census-drill "$CLICKHOUSE_IMAGE" \
+            "$RUNNER_TEMP/census-drill"

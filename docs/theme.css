@@ -1,21 +1,446 @@
-/* Keep every muted interactive surface as quiet as the sidebar hover. */
 :root {
-  --blume-muted: rgb(0 0 0 / 0.05);
+  --loom-docs-gutter: clamp(1rem, 3.2vw, 4rem);
+  --loom-docs-header-height: 4rem;
+  --loom-docs-navigation: clamp(14rem, 16vw, 17rem);
+  --loom-docs-outline: clamp(13.5rem, 14vw, 16rem);
+  --loom-docs-column-gutter: clamp(1.75rem, 3.2vw, 4rem);
+  --loom-docs-top: clamp(1.5rem, 2vw, 2.5rem);
+  scroll-padding-block-start: calc(var(--loom-docs-header-height) + 0.75rem);
 }
 
-:root[data-theme="dark"] {
-  --blume-muted: rgb(255 255 255 / 0.05);
+:root:not([data-theme="light"], [data-cui-theme="light"]) {
+  --blume-background: color-mix(in srgb, var(--click-global-color-background-default, #1f1f1c) 68%, black);
+  --blume-foreground: var(--click-global-color-text-default, #ffffff);
+  --blume-muted: var(--click-global-color-background-muted, #282828);
+  --blume-muted-foreground: var(--click-global-color-text-muted, #b3b6bd);
+  --blume-border: var(--click-global-color-stroke-intense, #414141);
+  --blume-accent: var(--click-global-color-accent-default, #faff69);
+  --blume-accent-foreground: var(--click-button-basic-color-primary-text-default, #1f1f1c);
+  --blume-action: var(--click-button-basic-color-primary-background-default, #faff69);
+  --blume-action-foreground: var(--blume-accent-foreground);
+  --blume-code-background: var(--click-global-color-background-muted, #282828);
+  --blume-radius: 0.5rem;
+  --blume-content-width: 100%;
+  --loom-docs-header-surface: color-mix(in srgb, var(--click-global-color-background-default, #1f1f1c) 79%, black);
+  color-scheme: dark;
 }
 
-:root[data-theme="dark"] .loom-logo-background {
-  fill: #1d1d1d;
+:root:not([data-theme="light"], [data-cui-theme="light"]) .loom-logo-background,
+:root:not([data-theme="light"], [data-cui-theme="light"]) .loom-logo-cutout {
+  fill: var(--blume-background);
 }
 
-:root[data-theme="dark"] .loom-logo-mark {
-  fill: #faff69;
-  stroke: #faff69;
+:root:not([data-theme="light"], [data-cui-theme="light"]) .loom-logo-mark {
+  fill: var(--blume-accent);
+  stroke: var(--blume-accent);
 }
 
-:root[data-theme="dark"] .loom-logo-cutout {
-  fill: #1d1d1d;
+[data-blume-header] {
+  block-size: var(--loom-docs-header-height);
+  background: var(--loom-docs-header-surface, var(--blume-background));
+  border-block-end: 1px solid var(--click-global-color-stroke-default, var(--blume-border));
+}
+
+@media (max-width: 58rem) {
+  [data-blume-header] > nav {
+    display: none;
+  }
+
+  [data-blume-nav-drawer] > nav.md\:hidden {
+    display: block;
+  }
+}
+
+:root:not([data-theme="light"], [data-cui-theme="light"])
+  [data-blume-header]
+  :is(.loom-logo-background, .loom-logo-cutout) {
+  fill: var(--loom-docs-header-surface, var(--blume-background));
+}
+
+[data-blume-header],
+[data-blume-footer] {
+  padding-inline: var(--loom-docs-gutter);
+}
+
+@media (min-width: 64rem) {
+  [data-blume-header] {
+    grid-template-columns: max-content minmax(0, 1fr) auto;
+    column-gap: clamp(0.75rem, 1.8vw, 2rem);
+  }
+
+  [data-blume-doc-grid] {
+    padding-inline: var(--loom-docs-gutter);
+  }
+
+  [data-blume-doc-grid]:has(> :where([data-blume-nav-drawer]:not(.lg\:hidden))) {
+    grid-template-columns: var(--loom-docs-navigation) minmax(0, 1fr);
+  }
+
+  [data-blume-nav-drawer] {
+    inset-block-start: var(--loom-docs-header-height);
+    block-size: calc(100dvh - var(--loom-docs-header-height));
+    padding-block-start: var(--loom-docs-top);
+    padding-inline: 0 1rem;
+    border-inline-end: 1px solid var(--blume-border);
+    overscroll-behavior-block: contain;
+  }
+}
+
+@media (min-width: 80rem) {
+  [data-blume-doc-grid]:has(> :where([data-blume-toc])) {
+    grid-template-columns: var(--loom-docs-navigation) minmax(0, 1fr) var(--loom-docs-outline);
+  }
+
+  [data-blume-toc] {
+    --blume-rail-inset: 0px;
+    inset-block-start: var(--loom-docs-header-height);
+    block-size: calc(100dvh - var(--loom-docs-header-height));
+    padding-block-start: var(--loom-docs-top);
+    overscroll-behavior-block: contain;
+  }
+}
+
+[data-blume-header] > nav {
+  justify-self: start;
+  align-items: center;
+  gap: clamp(0.125rem, 0.55vw, 0.5rem);
+}
+
+[data-blume-header] > nav a {
+  min-block-size: 2.75rem;
+  padding-inline: clamp(0.375rem, 0.75vw, 0.75rem);
+  border-radius: var(--blume-radius);
+  font-size: clamp(0.875rem, 1.1vw, 0.975rem);
+  font-weight: 550;
+  white-space: nowrap;
+}
+
+[data-blume-header] > nav a[aria-current="page"] {
+  color: var(--blume-foreground);
+  text-decoration: underline;
+  text-decoration-color: var(--blume-accent);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.45rem;
+}
+
+[data-blume-nav-tree] a[aria-current]:not([aria-current="false"]) {
+  background: color-mix(in srgb, var(--blume-accent) 8%, var(--blume-background));
+  color: var(--blume-accent);
+}
+
+[data-blume-nav-tree] :is(.blume-nav-link, .blume-nav-drill, .blume-nav-drill-link, .blume-nav-drill-toggle) {
+  min-block-size: 2.125rem;
+  border-radius: var(--blume-radius);
+}
+
+[data-blume-nav-tree] :is(.blume-nav-heading, .blume-nav-summary) {
+  font-weight: 600;
+}
+
+[data-blume-nav-tree] .blume-nav-heading + div {
+  margin-inline-start: 0.625rem;
+  padding-inline-start: 0.5rem;
+  border-inline-start: 1px solid var(--blume-border);
+}
+
+[data-blume-header] :is([data-blume-nav-toggle], [data-blume-dropdown]:has([data-blume-locale-choice]) > summary) {
+  min-block-size: 2.75rem;
+  min-inline-size: 2.75rem;
+  border-radius: var(--blume-radius);
+}
+
+[data-blume-toc] a[aria-current="location"] {
+  color: var(--blume-accent);
+}
+
+[data-blume-toc] blume-toc > ul {
+  border-inline-start: 1px solid var(--blume-border);
+}
+
+[data-blume-toc] blume-toc li {
+  position: relative;
+}
+
+[data-blume-toc] blume-toc a {
+  padding-inline-start: 0.75rem;
+}
+
+[data-blume-toc] blume-toc li:has(> a[aria-current="location"])::before {
+  position: absolute;
+  inset-block: 0.375rem;
+  inset-inline-start: -1px;
+  inline-size: 2px;
+  background: var(--blume-accent);
+  content: "";
+}
+
+#blume-content {
+  min-inline-size: 0;
+  padding-block-start: var(--loom-docs-top);
+  padding-inline: clamp(1rem, 3.2vw, 1.5rem);
+
+  @media (min-width: 64rem) {
+    padding-inline: var(--loom-docs-column-gutter);
+  }
+}
+
+.prose {
+  color: var(--blume-foreground);
+  font-size: 1rem;
+  line-height: 1.7;
+}
+
+.docs-fragment-anchors > a {
+  display: block;
+}
+
+.prose :where(h1) {
+  font-size: clamp(2rem, 3vw, 2.75rem);
+  font-weight: 600;
+  letter-spacing: -0.045em;
+  text-wrap: balance;
+}
+
+:root:has([data-docs-index]) .prose > h1 {
+  font-size: clamp(2.125rem, 4vw, 3.75rem);
+  font-weight: 660;
+  letter-spacing: -0.052em;
+  text-align: center;
+}
+
+:root:has([data-docs-index]) #blume-content {
+  inline-size: 100%;
+  max-inline-size: 72rem;
+  margin-inline: auto;
+  padding-block-start: clamp(3rem, 6vw, 5rem);
+}
+
+:root:has([data-docs-index]) #blume-content .prose {
+  max-inline-size: none;
+}
+
+:root:has([data-docs-index]) .prose > h1 + p {
+  max-inline-size: 58ch;
+  margin-inline: auto;
+  color: var(--blume-muted-foreground);
+  font-size: clamp(1rem, 1.8vw, 1.125rem);
+  text-align: center;
+}
+
+:root:has([data-docs-index]) :is([data-blume-toc], .docs-outline) {
+  display: none;
+}
+
+:root:not(:has([data-docs-index])) #blume-content .prose > h1 + p {
+  color: var(--blume-muted-foreground);
+  font-size: 1.125rem;
+  line-height: 1.6;
+}
+
+#blume-content .docs-landing-search {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 0.625rem;
+  inline-size: min(100%, 30rem);
+  min-block-size: 3rem;
+  margin-block-start: 1.75rem;
+  padding: 0.65rem 1rem;
+  border: 1px solid var(--blume-border);
+  border-radius: var(--click-button-radii-all, 0.25rem);
+  background: var(--blume-muted);
+  color: var(--blume-muted-foreground);
+  text-align: start;
+  cursor: pointer;
+}
+
+:root:has([data-docs-index]) #blume-content .docs-landing-search {
+  margin-inline: auto;
+}
+
+#blume-content .docs-landing-search:is(:hover, :focus-visible) {
+  border-color: var(--blume-accent);
+  color: var(--blume-foreground);
+}
+
+:root:has([data-docs-index])
+  .prose
+  > p:has(> a[href$="/getting-started/quickstart"] + a[href$="/playground/source-change"]) {
+  justify-content: center;
+  margin-block-end: clamp(2.5rem, 5vw, 4.5rem);
+}
+
+@media (min-width: 64rem) {
+  :root:has([data-docs-index]) [data-blume-doc-grid] {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  :root:has([data-docs-index]) [data-blume-nav-drawer] {
+    display: none;
+  }
+
+  :root:has([data-docs-index]) #blume-content {
+    --loom-docs-card-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+.prose :where(h2) {
+  margin-block-start: clamp(1.75rem, 3vw, 2.75rem);
+  margin-block-end: 0.875rem;
+  font-size: clamp(1.35rem, 2vw, 1.75rem);
+  font-weight: 600;
+  letter-spacing: -0.025em;
+}
+
+.prose :where(h3, h4) {
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+
+.prose :where(a:not(.blume-heading-anchor, [data-blume-card])) {
+  color: var(--click-global-color-text-link-default, var(--blume-accent));
+  text-decoration-style: solid;
+}
+
+.prose :where(a:not(.blume-heading-anchor, [data-blume-card])):hover {
+  color: var(--click-global-color-text-link-hover, var(--blume-accent));
+}
+
+.prose :where(img, video) {
+  border-radius: var(--blume-radius);
+}
+
+.prose > p:has(> a[href$="/getting-started/quickstart"] + a[href$="/playground/source-change"]) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-block: 1.5rem 2rem;
+
+  & > a {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.375rem;
+    min-block-size: 2.75rem;
+    padding: 0.625rem 1rem;
+    border: 1px solid var(--click-button-basic-color-secondary-stroke-default, var(--blume-border));
+    border-radius: var(--click-button-radii-all, 0.25rem);
+    color: var(--blume-foreground);
+    font-size: 0.875rem;
+    font-weight: 600;
+    line-height: 1.4;
+    text-decoration: none;
+  }
+
+  & > a:hover {
+    background: var(--blume-muted);
+    color: var(--blume-foreground);
+  }
+
+  & > a:first-child {
+    border-color: var(--blume-action);
+    background: var(--blume-action);
+    color: var(--blume-action-foreground);
+  }
+
+  & > a:first-child:hover {
+    background: var(--click-button-basic-color-primary-background-hover, #feffc2);
+    color: var(--blume-action-foreground);
+  }
+}
+
+.prose
+  > :is(
+    h2#start-here:has(~ h2#browse-the-docs),
+    h2#browse-the-docs,
+    h2#find-and-share-context,
+    h2#plan-a-deployment,
+    h2#look-up-an-interface
+  )
+  + ul {
+  display: grid;
+  grid-template-columns: var(--loom-docs-card-columns, repeat(2, minmax(0, 1fr)));
+  gap: 0.75rem;
+  padding: 0;
+  list-style: none;
+
+  @media (max-width: 39rem) {
+    grid-template-columns: 1fr;
+  }
+
+  & > li {
+    position: relative;
+    padding: 1.125rem;
+    margin: 0;
+    border: 1px solid var(--blume-border);
+    border-radius: var(--blume-radius);
+    background: var(--click-card-primary-color-background-default, var(--blume-background));
+    color: var(--blume-muted-foreground);
+    font-size: 0.875rem;
+    line-height: 1.6;
+  }
+
+  & > li:is(:hover, :focus-within) {
+    border-color: var(--blume-accent);
+    background: var(--click-card-primary-color-background-hover, var(--blume-muted));
+  }
+
+  & a {
+    display: block;
+    width: fit-content;
+    margin-block-end: 0.375rem;
+    color: var(--blume-foreground);
+    font-size: 1rem;
+    font-weight: 600;
+    text-decoration: none;
+  }
+
+  & a::after {
+    position: absolute;
+    inset: 0;
+    content: "";
+  }
+
+  & a:hover {
+    color: var(--blume-accent);
+  }
+}
+
+[data-blume-nav-tree] .truncate {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+[data-blume-search-dialog] {
+  background: var(--blume-background);
+}
+
+[data-blume-search-dialog] mark {
+  background: var(--blume-accent);
+  color: var(--blume-accent-foreground);
+}
+
+[data-blume-search-filters] button .opacity-60 {
+  opacity: 1;
+}
+
+:root:not([data-theme="light"], [data-cui-theme="light"]) .prose pre.astro-code span[style*="--shiki-dark:"] {
+  color: color-mix(in srgb, var(--shiki-dark) 76%, var(--blume-foreground));
+}
+
+blume-mermaid .edgeLabel p {
+  color: var(--blume-foreground) !important;
+}
+
+/* Keep procedural steps legible without borrowing the site's yellow accent. */
+.not-prose[style*="--blume-step-title-size"] {
+  border-color: rgb(0 0 0 / 0.3);
+}
+
+[data-blume-step] > span {
+  background-color: #fff;
+  color: #181818;
+}
+
+:root:not([data-theme="light"], [data-cui-theme="light"]) .not-prose[style*="--blume-step-title-size"] {
+  border-color: rgb(255 255 255 / 0.4);
 }

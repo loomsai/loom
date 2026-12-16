@@ -10,6 +10,10 @@ embedding input. A heading with no text under it and no subsection (a last
 heading, a document of headings alone) is a chunk of its own, so its words
 stay searchable.
 
+A block the original hid (`attrs.hidden_text`) is a chunk of its own, so a chunk
+is hidden or not as a whole; the blocks of a hidden slide or sheet, which are
+served labelled, pack together.
+
 Each chunk names the blocks it was cut from, the merged locator of their span
 and the union of their exact keys.
 
@@ -20,8 +24,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-from server.knowledge.domain.chunking import SEPARATOR, window
+from server.knowledge.domain import hidden_text
+from server.knowledge.domain.chunking import window
 from server.knowledge.domain.extract.artifact import Artifact, Block, Lines, Locator
+from server.knowledge.domain.section_split import SEPARATOR
 
 # Block types cited one at a time: never packed with a neighbour.
 _ALONE = {"sql_statement"}
@@ -105,11 +111,21 @@ def _owner(b: Block) -> str:
     return b.id if b.type == "toml_table" else b.parent
 
 
+def _apart(fmt: str, b: Block) -> tuple[str, str]:
+    """What a block packs apart by: ('', '') visible, (reason, '') a hidden slide's or
+    sheet's (they pack together), (reason, block id) a block the original hid (alone)."""
+    mark = hidden_text.block_mark(fmt, b.attrs, b.locator)
+    if mark is None:
+        return "", ""
+    return mark[0], "" if mark[0] in hidden_text.LABELLED_ONLY else b.id
+
+
 def chunk_artifact(artifact: Artifact, *, size: int, stride: int) -> list[StructuralChunk]:
     """Dense, ordered chunks of `artifact`. An artifact with no text blocks is
     no chunks; the caller decides whether that is a failure. A stride past the
     size steps one window, so no text falls between windows."""
     stride = min(stride, size)
+    fmt = artifact.format
     chunks: list[StructuralChunk] = []
     group: list[Block] = []
     used = 0  # the group's text with its separators, as `size` counts it
@@ -168,7 +184,11 @@ def chunk_artifact(artifact: Artifact, *, size: int, stride: int) -> list[Struct
             flush()
             emit(b.text, [b], b.locator)
             continue
-        if group and (_owner(group[0]) != _owner(b) or used + len(b.text) > size):
+        if group and (
+            _owner(group[0]) != _owner(b)
+            or _apart(fmt, group[0]) != _apart(fmt, b)
+            or used + len(b.text) > size
+        ):
             flush()
         group.append(b)
         used += len(b.text) + 2

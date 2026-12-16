@@ -9,8 +9,8 @@ from typing import Any
 
 from server.code.app.index import ingest_resolve
 from server.code.app.index.ingest_parse import parse_for_ingest
-from server.code.app.ttl_cache import TtlCache
 from server.code.domain.extract import lang_python, lang_rust
+from server.core.ttl_cache import TtlCache
 
 
 class _ProbingRepo:
@@ -50,7 +50,7 @@ def test_a_python_probe_builds_the_candidates_up_to_the_cut(monkeypatch: Any) ->
 
     monkeypatch.setattr(lang_python, "import_candidates", counted)
     repo = _ProbingRepo()
-    asyncio.run(ingest_resolve._resolve_py_includes(repo, "o", "probe-cut", pf))  # type: ignore[arg-type]
+    asyncio.run(ingest_resolve._resolve_py_includes(repo, "o", "probe-cut", pf, None))  # type: ignore[arg-type]
     assert repo.probes == [expected]
     assert len(built) < len(specs) // 10
 
@@ -75,7 +75,9 @@ def test_the_go_listing_rung_reads_a_bounded_number_of_directories(monkeypatch: 
         return [("m", "")]
 
     monkeypatch.setattr(ingest_resolve, "_go_module_index", index)
-    monkeypatch.setattr(ingest_resolve, "_GO_LISTING_CACHE", TtlCache(lambda: 60.0))
+    monkeypatch.setattr(
+        ingest_resolve, "_GO_LISTING_CACHE", TtlCache(lambda: 60.0, name="code.go_listing")
+    )
     dirs = ingest_resolve._MAX_GO_LISTINGS + 50
     imports = "".join(f'\t"m/p{i}"\n' for i in range(dirs))
     pf, _ = parse_for_ingest("a.go", f"package a\n\nimport (\n{imports})\n".encode())

@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from server.core import bm25
+from server.core.ttl_cache import TtlCache
 from server.memory.domain.search_types import _CHClient
+from server.observability import degradations
 from server.settings import settings
 
-_BM25_CORPUS_CACHE: dict[tuple[str, str], tuple[float, int, float]] = {}
+# (org, namespace) -> (read at, N, avgdl); the reader checks the stamp against the live TTL.
+_BM25_CORPUS_CACHE: TtlCache[tuple[str, str], tuple[float, int, float]] = TtlCache(
+    lambda: settings.memory_bm25_cache_ttl_s, name="memory.bm25_corpus", maxsize=50_000
+)
 
 
 def _bm25_sigmoid_params(n_terms: int, max_score: float) -> tuple[float, float]:
@@ -213,12 +219,11 @@ async def _bm25_df_and_corpus(
     """The df-per-term and corpus (N, avgdl) reads behind the two public
     readers; None when the roll-ups are cold or the read failed."""
     import asyncio as _asyncio
-    import time as _time
 
     cache_key = (org, namespace)
     cached = _BM25_CORPUS_CACHE.get(cache_key)
     use_cached_corpus = (
-        cached is not None and _time.time() - cached[0] < settings.memory_bm25_cache_ttl_s
+        cached is not None and time.monotonic() - cached[0] < settings.memory_bm25_cache_ttl_s
     )
     df_params = {"org": org, "ns": namespace, "tokens": tokens}
     corpus_params = {"org": org, "ns": namespace}
@@ -244,8 +249,9 @@ async def _bm25_df_and_corpus(
             avgdl = float(corpus_rows[0].get("avgdl") or 0.0)
             if n_total <= 0 or avgdl <= 0:
                 return None
-            _BM25_CORPUS_CACHE[cache_key] = (_time.time(), n_total, avgdl)
+            _BM25_CORPUS_CACHE.put(cache_key, (time.monotonic(), n_total, avgdl))
     except Exception as e:  # noqa: BLE001 — a failed BM25 stats read disables BM25 scoring
+        degradations.partial("memory.search", "bm25_unweighted", e)
         bm25.record_stats_failure("memory", e)
         return None
 

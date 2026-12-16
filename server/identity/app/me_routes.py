@@ -11,13 +11,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from server.core.datetimes import naive_utc_now_seconds
 from server.core.grant_sql import LIVE_GRANT
 from server.identity.app import me_callers, me_service_accounts
+from server.memory.app import served_reads
 from server.observability.store.event_reads import MASKED_EVENTS
-from server.settings import settings
 
 me_router = APIRouter()
 
@@ -31,7 +31,10 @@ async def me_set_default_namespace(
 
     The MCP transport reads `loom.user_state` to resolve the caller's
     default workspace, so the dashboard's selection becomes the default for MCP
-    clients too — single source of truth across surfaces.
+    clients too — single source of truth across surfaces. The name is stored as
+    given: the read (`caller_home._gate_view`) counts it only where the token making
+    the call reaches it by its claims and the caller's grants, never by platform
+    reach, which also covers a grant revoked later.
     """
     import time as _time
 
@@ -49,6 +52,9 @@ async def me_set_default_namespace(
     now = naive_utc_now_seconds()
     # The row carries every column anything reads. `extraction_paused` is left to its
     # default: the column stays in the table (migrations only add), and nothing reads it.
+    # Committed, not batched: the table is partitioned by org, so a shared flush still
+    # makes a part per org, and a flush that spans more than 100 orgs fails for every
+    # insert in it.
     await get_client().insert(
         "loom.user_state",
         [
@@ -106,6 +112,49 @@ _SHARING_RECALL_OPS = [
     "code.examples",
     "code.conventions",
 ]
+# The recorded `namespace_scope` values of a search that read more than the namespace it
+# was addressed to. An event records the scope as the caller sent it.
+_CROSS_NAMESPACE_SCOPES = ("all_mine", "taken_up")
+
+
+def _sharing_agent_statement(grant_subq: str) -> str:
+    """Each agent's activity in each namespace `grant_subq` selects, over seven days:
+    its writes and recalls, and the size of the context packs it received there.
+
+    A `context.pack` row is neither a write nor a recall, and `HAVING` keeps only the
+    agents with one of those, so the pack rows add figures to a row and never a row.
+    The size is read from the pack rows that recorded one (`out_pack_tokens`): a row
+    without the key is left out of the median, not counted as zero, and `pack_rows`
+    says how many held it. The two maxima are the largest size the sections served from
+    taken-up namespaces had, read from the row's `name=tokens` map."""
+    return f"""
+        WITH extractKeyValuePairs(args['out_pack_sections'], '=', ',') AS pack_sections
+        SELECT agent, namespace,
+               countIf(operation IN {{wops:Array(String)}}) AS writes,
+               countIf(operation IN {{rops:Array(String)}}) AS recalls,
+               countIf(operation IN {{rops:Array(String)}}
+                       AND args['namespace_scope'] IN {{cross:Array(String)}}) AS cross_ns,
+               countIf(operation = 'context.pack'
+                       AND mapContains(args, 'out_pack_tokens')) AS pack_rows,
+               quantileIf(0.5)(toUInt32OrZero(args['out_pack_tokens']),
+                   operation = 'context.pack'
+                   AND mapContains(args, 'out_pack_tokens')) AS pack_tokens_p50,
+               maxIf(toUInt32OrZero(pack_sections['other_namespaces']),
+                   operation = 'context.pack') AS other_namespaces_tokens_max,
+               maxIf(toUInt32OrZero(pack_sections['taken_up_memories']),
+                   operation = 'context.pack') AS taken_up_memories_tokens_max
+        FROM {MASKED_EVENTS}
+        WHERE org = {{org:String}}
+          AND namespace IN ({grant_subq})
+          AND ts > now() - INTERVAL 7 DAY
+          AND (operation IN {{wops:Array(String)}} OR operation IN {{rops:Array(String)}}
+               OR operation = 'context.pack')
+          AND success = true
+          AND agent != ''
+        GROUP BY agent, namespace
+        HAVING writes + recalls > 0
+        ORDER BY writes + recalls DESC
+        """
 
 
 def _fold_sharing_agent_rows(
@@ -113,16 +162,21 @@ def _fold_sharing_agent_rows(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """One row per agent × namespace, and the same summed per agent.
 
-    A cross-namespace recall is a read whose recorded `namespace_scope` was `all_mine` — it
-    spanned the caller's own namespaces (the all_mine fan-out), not only the one it was
-    addressed to. Rows logged without the argument are not claimed as cross-namespace; code
+    A cross-namespace recall is a read whose recorded `namespace_scope` is one of
+    `_CROSS_NAMESPACE_SCOPES`: it read the caller's own namespaces (the all_mine fan-out)
+    or the ones the caller took up, not only the one it was addressed to. Rows logged
+    without the argument are not claimed as cross-namespace; code
     reads never are, a repository is one namespace.
+
+    The pack figures stay on the namespace rows (a median is not summed across
+    namespaces), each None when no pack row of that agent and namespace recorded a size.
     """
     per_ns: list[dict[str, Any]] = []
     by_agent: dict[str, dict[str, int]] = {}
     for r in rows:
         agent = str(r["agent"])
         writes, recalls, cross = int(r["writes"]), int(r["recalls"]), int(r["cross_ns"])
+        sized = int(r["pack_rows"]) > 0
         per_ns.append(
             {
                 "agent": agent,
@@ -130,6 +184,13 @@ def _fold_sharing_agent_rows(
                 "writes": writes,
                 "recalls": recalls,
                 "cross_namespace_recalls": cross,
+                "pack_tokens_p50": round(float(r["pack_tokens_p50"])) if sized else None,
+                "other_namespaces_tokens_max": (
+                    int(r["other_namespaces_tokens_max"]) if sized else None
+                ),
+                "taken_up_memories_tokens_max": (
+                    int(r["taken_up_memories_tokens_max"]) if sized else None
+                ),
             }
         )
         acc = by_agent.setdefault(agent, {"writes": 0, "recalls": 0, "cross": 0})
@@ -148,16 +209,27 @@ def _fold_sharing_agent_rows(
     return agents, per_ns
 
 
+def _with_served(rows: list[dict[str, Any]], served: dict[str, int] | None) -> list[dict[str, Any]]:
+    """Each namespace row with its `served_7d`: the namespace's sum, 0 for a namespace
+    that served nothing, and None on every row when the read failed (`served` is None)."""
+    return [
+        {**row, "served_7d": None if served is None else served.get(row["namespace"], 0)}
+        for row in rows
+    ]
+
+
 @me_router.get("/v1/me/sharing-summary")
 async def me_sharing_summary(request: Request) -> dict[str, object]:
     """Aggregate multi-namespace memory sharing into one dashboard payload.
 
-    Three datasets, all scoped to namespaces the caller has an active
-    grant on (loom.namespace_grants):
+    Four datasets, all scoped to namespaces the caller has an active
+    grant on (loom.namespace_grants), the single user "you" with auth off:
       1. Per-agent activity (writes / recalls) in the last 7 days, per
-         namespace and summed.
+         namespace and summed, with the size of the agent's context packs
+         on each namespace row.
       2. Per-namespace membership + member counts.
       3. Per-namespace activity (writes / recalls) over the same window.
+      4. Per-namespace memories served to agents over the same window.
     """
     from server.core.ch import get_client
 
@@ -167,65 +239,32 @@ async def me_sharing_summary(request: Request) -> dict[str, object]:
     subs = await me_callers.lowered_aliases(org, subject)
 
     ch = get_client()
-    # auth_off only when we have no identifiable caller. With a verified
-    # subject (even in single-user mode) the subject-filtered path is used;
-    # otherwise fall back to the any(role) aggregation so the dashboard
-    # surfaces something rather than an empty state.
-    auth_off = not settings.auth_actually_required() and subject == "you"
-    if auth_off:
-        grant_subq = """
-            SELECT namespace FROM loom.namespace_grants FINAL
-            WHERE org = {org:String}
-              AND subject != 'test-suite'
-              AND {live}
-        """.replace("{live}", LIVE_GRANT)
-    else:
-        grant_subq = """
-            SELECT namespace FROM loom.namespace_grants FINAL
-            WHERE org = {org:String}
-              AND lower(subject) IN {subs:Array(String)}
-              AND {live}
-        """.replace("{live}", LIVE_GRANT)
+    grant_subq = """
+        SELECT namespace FROM loom.namespace_grants FINAL
+        WHERE org = {org:String}
+          AND lower(subject) IN {subs:Array(String)}
+          AND {live}
+    """.replace("{live}", LIVE_GRANT)
 
     # 1. Per-agent activity (writes + recalls) within my namespaces, per
     #    namespace (the Flow page filters to the namespace it shows) and summed per agent.
     write_ops = _SHARING_WRITE_OPS
     recall_ops = _SHARING_RECALL_OPS
     agent_rows = await ch.query_all(
-        f"""
-        SELECT agent, namespace,
-               countIf(operation IN {{wops:Array(String)}}) AS writes,
-               countIf(operation IN {{rops:Array(String)}}) AS recalls,
-               countIf(operation IN {{rops:Array(String)}}
-                       AND args['namespace_scope'] = 'all_mine') AS cross_ns
-        FROM {MASKED_EVENTS}
-        WHERE org = {{org:String}}
-          AND namespace IN ({grant_subq})
-          AND ts > now() - INTERVAL 7 DAY
-          AND (operation IN {{wops:Array(String)}} OR operation IN {{rops:Array(String)}})
-          AND success = true
-          AND agent != ''
-        GROUP BY agent, namespace
-        ORDER BY writes + recalls DESC
-        """,
-        params={"org": org, "subs": subs, "wops": write_ops, "rops": recall_ops},
+        _sharing_agent_statement(grant_subq),
+        params={
+            "org": org,
+            "subs": subs,
+            "wops": write_ops,
+            "rops": recall_ops,
+            "cross": list(_CROSS_NAMESPACE_SCOPES),
+        },
     )
     agents_payload, agent_namespaces_payload = _fold_sharing_agent_rows(agent_rows)
 
     # 2. Namespace membership + member counts. Combined in Python rather
     #    than a cross-FINAL SQL JOIN; the dataset is tens of rows per user.
-    my_grants_sql = (
-        """
-        SELECT namespace, any(role) AS role, max(granted_at) AS granted_at
-        FROM loom.namespace_grants FINAL
-        WHERE org = {org:String}
-          AND subject != 'test-suite'
-          AND {live}
-        GROUP BY namespace
-        ORDER BY granted_at DESC
-        """.replace("{live}", LIVE_GRANT)
-        if auth_off
-        else """
+    my_grants_sql = """
         SELECT namespace, role, granted_at
         FROM loom.namespace_grants FINAL
         WHERE org = {org:String}
@@ -233,7 +272,6 @@ async def me_sharing_summary(request: Request) -> dict[str, object]:
           AND {live}
         ORDER BY granted_at DESC
         """.replace("{live}", LIVE_GRANT)
-    )
     my_grants = await ch.query_all(
         my_grants_sql,
         params={"org": org, "subs": subs},
@@ -289,7 +327,7 @@ async def me_sharing_summary(request: Request) -> dict[str, object]:
     else:
         ns_activity = {}
 
-    namespaces_payload = [
+    namespace_rows = [
         {
             "namespace": r["namespace"],
             "role": r["role"],
@@ -300,17 +338,10 @@ async def me_sharing_summary(request: Request) -> dict[str, object]:
         }
         for r in my_grants
     ]
-    # Auth-off reads the whole org's grants, pulling in dormant + test
-    # namespaces. Surface the top 10 by recent activity (>=5 events/7d).
-    if auth_off:
-        namespaces_payload = [
-            n for n in namespaces_payload if (n["writes_7d"] + n["recalls_7d"]) >= 5
-        ]
-        namespaces_payload.sort(
-            key=lambda n: -(n["writes_7d"] + n["recalls_7d"]),
-        )
-        namespaces_payload = namespaces_payload[:10]
-
+    # 4. Memories each of those namespaces served to agents, in one grouped read.
+    namespaces_payload = _with_served(
+        namespace_rows, await served_reads.served_7d_by_namespace(org, my_ns_set)
+    )
     # Exclude sentinel agents (`*` SPA wildcard, `-` no-agent default) from
     # the cross-ns total so it reflects MCP/SDK activity, not dashboard browsing.
     real_agents = [a for a in agents_payload if a["agent"] not in ("*", "-")]
@@ -336,9 +367,12 @@ async def me_sharing_summary(request: Request) -> dict[str, object]:
 
 
 def attach(app: Any) -> None:
-    """Mount the caller API on the FastAPI app."""
-    app.include_router(me_router)
-    app.include_router(me_service_accounts.router)
+    """Mount the caller API on the FastAPI app. Both routers declare whole
+    paths and are included with no prefix: the ledger row and the query tag of
+    a route are named from the path its router declares."""
+    tagged = [Depends(me_callers.tag_route)]
+    app.include_router(me_router, dependencies=tagged)
+    app.include_router(me_service_accounts.router, dependencies=tagged)
 
 
 __all__ = ["attach", "me_router"]

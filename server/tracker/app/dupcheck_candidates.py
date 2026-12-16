@@ -11,6 +11,7 @@ import time
 from datetime import datetime
 from typing import Any
 
+from server.observability import degradations
 from server.settings import settings
 from server.tracker.api.models import (
     TrackerSimilarInput,
@@ -189,6 +190,7 @@ async def _resolve_error_name(src: Any, input: Any, q: Any, meta: dict[str, Any]
     try:
         codes = await src.error_name_codes(input.org, input.namespace)
     except Exception as e:  # noqa: BLE001 — the name only adds evidence
+        degradations.partial("tracker", "error_names_unread", e)
         logger.info("duplicate_check: error names unavailable (%s)", e)
         return
     for name in names:
@@ -223,6 +225,7 @@ async def _fingerprint_leg(
             limit=FINGERPRINT_MAX,
         )
     except Exception as e:  # noqa: BLE001 — the leg is skipped
+        degradations.partial("tracker", "fingerprint_leg_dropped", e)
         logger.info("duplicate_check: fingerprint leg skipped (%s)", e)
         return []
     own = int(getattr(q, "number", 0) or 0)

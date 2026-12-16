@@ -41,6 +41,7 @@ from server.core.ch import sequential_reads
 from server.core.datetimes import naive_utc_now
 from server.core.error_summary import error_summary
 from server.core.errors import LoomServerError, ValidationError, caller_text
+from server.core.logging_config import log_value
 from server.memory.app import webhooks
 from server.memory.domain.expire_reasons import SWEEP_REASON_PREFIX
 from server.memory.store.rows import MemoryRow, stored_value_text
@@ -176,7 +177,11 @@ async def sweep_pattern(
                 params=params,
             )
     except Exception as e:  # noqa: BLE001 — a failed sweep must not fail the add
-        log.warning("blacklist sweep %s: match query failed: %s", pattern_id, error_summary(e))
+        log.warning(
+            "blacklist sweep %s: match query failed: %s",
+            log_value(pattern_id),
+            error_summary(e),
+        )
         # The driver's text can carry the statement and the server's address.
         return SweepResult(
             pattern_id, 0, 0, False, error=f"the match query failed ({caller_text(e)})"
@@ -214,7 +219,7 @@ async def sweep_pattern(
         # A summary only: the rows this path writes match the pattern, often a secret.
         log.warning(
             "blacklist sweep %s: stopped after %d: %s",
-            pattern_id,
+            log_value(pattern_id),
             len(tombstoner.landed),
             error_summary(e),
         )

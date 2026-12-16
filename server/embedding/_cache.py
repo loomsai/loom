@@ -1,4 +1,4 @@
-"""In-process LRU cache for embedding results, with lazy TTL eviction.
+"""In-process LRU cache for embedding results, each kept `embedding_cache_ttl_s`.
 
 Keyed by (org, model, normalized_text): one org never shares an entry, an
 in-flight call or a shared-tier row with another, since a fast answer would
@@ -13,12 +13,13 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import hashlib
-import time
-from collections import OrderedDict
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 
+from server.core import request_work
 from server.core.background import TaskSet
 from server.core.errors import ModelCallRefused
+from server.core.ttl_cache import TtlCache
 from server.embedding.normalize import normalize_whitespace, query_text
 from server.llm import customer
 from server.observability.genai import request_org
@@ -51,40 +52,48 @@ def batch_key(model: str, text: str, org: str) -> str:
     return hashlib.sha1(raw).hexdigest()
 
 
-class _LRU:
-    def __init__(self, max_size: int, ttl_s: float) -> None:
-        self.max_size = max_size
-        self.ttl_s = ttl_s
-        self._store: OrderedDict[str, tuple[float, list[float]]] = OrderedDict()
-        self.hits = 0
-        self.misses = 0
-
-    def get(self, key: str) -> list[float] | None:
-        entry = self._store.get(key)
-        if entry is None:
-            self.misses += 1
-            return None
-        expires_at, vec = entry
-        if expires_at < time.monotonic():
-            del self._store[key]
-            self.misses += 1
-            return None
-        self._store.move_to_end(key)
-        self.hits += 1
-        return vec
-
-    def put(self, key: str, vec: list[float]) -> None:
-        if key in self._store:
-            self._store.move_to_end(key)
-        self._store[key] = (time.monotonic() + self.ttl_s, vec)
-        while len(self._store) > self.max_size:
-            self._store.popitem(last=False)
+# key -> vector, sized by its own setting (0 keeps nothing), with this process's hits and
+# misses beside it.
+_cache: TtlCache[str, list[float]] = TtlCache(
+    lambda: settings.embedding_cache_ttl_s,
+    name="embedding.vectors",
+    maxsize=lambda: settings.embedding_cache_size,
+)
+hits = 0
+misses = 0
 
 
-_cache = _LRU(max_size=settings.embedding_cache_size, ttl_s=settings.embedding_cache_ttl_s)
+def lookup(key: str) -> list[float] | None:
+    """The vector kept under `key`, counted as a hit or a miss."""
+    global hits, misses
+    vec = _cache.get(key)
+    if vec is None:
+        misses += 1
+    else:
+        hits += 1
+    return vec
 
-# key -> the future of the provider call embedding that text right now.
-_INFLIGHT: dict[str, asyncio.Future[list[float]]] = {}
+
+def keep(key: str, vec: list[float]) -> None:
+    """Keep `vec` under `key`, unless `embedding_cache_size` is 0."""
+    if settings.embedding_cache_size > 0:
+        _cache.put(key, vec)
+
+
+class _Flight:
+    """One text's embed in flight. `vector` holds its owner's outcome; `fetching` is set
+    when the owner calls its embedder, or ends without a call (a shared-tier hit, a
+    failure), so a waiter counts only a `remote` embedder's call as its provider wait."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, *, remote: bool) -> None:
+        self.remote = remote
+        self.fetching = asyncio.Event()
+        self.vector: asyncio.Future[list[float]] = loop.create_future()
+        self.vector.add_done_callback(consume_exception)
+
+
+# key -> the embed of that text in flight right now.
+_INFLIGHT: dict[str, _Flight] = {}
 
 
 async def cached_embed(
@@ -93,10 +102,13 @@ async def cached_embed(
     fetch: Callable[[str], Awaitable[list[float]]],
     *,
     dim: int,
+    remote: bool = True,
 ) -> tuple[list[float], bool]:
     """Return `(embedding, was_cache_hit)`. `dim` is the embedder's output
     width: a shared-tier row of another width (the same model before a
-    `LOOM_EMBEDDING_DIM` change) is not this embedder's vector.
+    `LOOM_EMBEDDING_DIM` change) is not this embedder's vector. `remote` is
+    False when `fetch` runs in this process (the local embedder): a call
+    waiting on its flight then waits on Loom's time, not a provider's.
 
     Checks the call's customer first (`server.llm.customer.require`), as
     every model call does before anything is cached: a refused call gets no
@@ -114,7 +126,7 @@ async def cached_embed(
         _last_tier.set("miss")
         return await fetch(query_text(text)), False
     k = _key(model, text, org)
-    hit = _cache.get(k)
+    hit = lookup(k)
     if hit is not None:
         _last_tier.set("process")
         return hit, True
@@ -127,26 +139,36 @@ async def cached_embed(
     # agent of the org, maybe), leaves the waiters to embed themselves.
     loop = asyncio.get_running_loop()
     pending = _INFLIGHT.get(k)
-    if pending is not None and pending.get_loop() is loop and not pending.done():
+    if pending is not None and pending.vector.get_loop() is loop and not pending.vector.done():
         try:
-            vec = await asyncio.shield(pending)
+            # The owner's shared-tier read is Loom's time; once it calls a remote provider,
+            # this request waits on that call as on its own.
+            await pending.fetching.wait()
+            wait = request_work.provider_wait() if pending.remote else nullcontext()
+            with wait:
+                vec = await asyncio.shield(pending.vector)
         except (_OwnerGone, ModelCallRefused):
             return await _embed_uncached(model, k, text, fetch, dim, org)
         _last_tier.set("inflight")
         return vec, True
-    fut: asyncio.Future[list[float]] = loop.create_future()
-    fut.add_done_callback(_consume_exception)
-    _INFLIGHT[k] = fut
+    flight = _Flight(loop, remote=remote)
+    _INFLIGHT[k] = flight
+
+    async def fetch_for_flight(t: str) -> list[float]:
+        flight.fetching.set()
+        return await fetch(t)
+
     try:
-        vec, was_hit = await _embed_uncached(model, k, text, fetch, dim, org)
+        vec, was_hit = await _embed_uncached(model, k, text, fetch_for_flight, dim, org)
     except BaseException as e:
-        fut.set_exception(e if isinstance(e, Exception) else _OwnerGone(repr(e)))
+        flight.vector.set_exception(e if isinstance(e, Exception) else _OwnerGone(repr(e)))
         raise
     else:
-        fut.set_result(vec)
+        flight.vector.set_result(vec)
         return vec, was_hit
     finally:
-        if _INFLIGHT.get(k) is fut:
+        flight.fetching.set()
+        if _INFLIGHT.get(k) is flight:
             del _INFLIGHT[k]
 
 
@@ -154,7 +176,7 @@ class _OwnerGone(RuntimeError):
     """The task embedding a text was cancelled; its waiters embed it themselves."""
 
 
-def _consume_exception(fut: asyncio.Future[list[float]]) -> None:
+def consume_exception(fut: asyncio.Future[list[float]]) -> None:
     if not fut.cancelled():
         fut.exception()  # a failure nobody awaited is not a loop warning
 
@@ -169,12 +191,12 @@ async def _embed_uncached(
 ) -> tuple[list[float], bool]:
     shared = await _shared_get(model, k, text, dim)
     if shared is not None:
-        _cache.put(k, shared)
+        keep(k, shared)
         _last_tier.set("shared")
         return shared, True
     # The provider embeds the text the key hashes.
     vec = await fetch(query_text(text))
-    _cache.put(k, vec)
+    keep(k, vec)
     _last_tier.set("miss")
     _shared_put(model, k, text, vec, org)
     return vec, False
@@ -268,16 +290,16 @@ def _shared_put(model: str, key: str, text: str, vec: list[float], org: str) -> 
 
 def clear_for_model_transition() -> None:
     """Only under drained admission: model labels can hide changed endpoints."""
-    if any(not future.done() for future in _INFLIGHT.values()):
+    if any(not flight.vector.done() for flight in _INFLIGHT.values()):
         raise RuntimeError("Embedding calls have not drained")
-    _cache._store.clear()
+    _cache.clear()
 
 
 def stats() -> dict[str, int]:
     return {
-        "size": len(_cache._store),
-        "hits": _cache.hits,
-        "misses": _cache.misses,
+        "size": len(_cache),
+        "hits": hits,
+        "misses": misses,
         "shared_hits": shared_hits,
         "shared_misses": shared_misses,
         "shared_errors": shared_errors,

@@ -24,6 +24,8 @@ def configured(monkeypatch):
     monkeypatch.setattr(settings, "identity_provider", "gateway")
     monkeypatch.setattr(doctor_cell, "_deployment_check", AsyncMock(return_value=""))
     monkeypatch.setattr(doctor_cell, "_unmarked_session", AsyncMock(return_value=False))
+    # The org registry's checks make their own reads (tests/unit/test_org_directory.py).
+    monkeypatch.setattr(doctor_cell, "_registry_reads", AsyncMock(return_value=[]))
     # The global view is deliberately unrelated; doctor must use its own bounded read.
     monkeypatch.setattr(cell, "_view", cell._View(first=(True, "another")))
 

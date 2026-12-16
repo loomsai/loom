@@ -40,6 +40,7 @@ class _FakeSettings:
     retention_conversations_days: int = 0
     retention_chunks_days: int = 0
     retention_documents_days: int = 0
+    retention_memory_usage_events_days: int = 0
 
     tiering_audit_log_warm_days: int = 0
     tiering_agent_events_warm_days: int = 0
@@ -124,7 +125,7 @@ def test_compute_alters_per_namespace_override_uses_multiif() -> None:
         ],
     )
     # Namespace retention leaves the audit table alone.
-    assert len(out) == 7
+    assert len(out) == 9
     event_alter = next(s for t, s, _ in out if t.table == "loom.agent_events")
     assert "multiIf" in event_alter
     assert "org = 'clickhouse'" in event_alter
@@ -238,7 +239,63 @@ def test_namespace_retention_preserves_audit_rows() -> None:
         "loom.documents",
         "loom.memory",
         "loom.memory_embeddings",
+        "loom.memory_vectors",
+        "loom.memory_versions",
     ]
+
+
+# ----------------------------------------------------------------------
+# loom.memory_versions — the memory window reaches a key's version history
+# ----------------------------------------------------------------------
+
+
+def _versions_alter(settings_obj: Any, overrides: list[dict[str, Any]]) -> str | None:
+    out = retention_overrides.compute_alters(settings_obj, namespace_overrides=overrides)
+    return next((sql for target, sql, _ in out if target.table == "loom.memory_versions"), None)
+
+
+def test_memory_versions_clause() -> None:
+    """The exact clause for a deployment window, an override, and both. The head's
+    `coalesce(expires_at, ...)` here would delete a short-lived version alone and
+    split a key."""
+    override = {"org": "o", "namespace": "n", "retention_days": 7, "warm_days": 0}
+    assert _versions_alter(_FakeSettings(retention_memory_days=30), []) == (
+        "ALTER TABLE loom.memory_versions MODIFY TTL created_at + INTERVAL 30 DAY DELETE"
+    )
+    assert _versions_alter(_FakeSettings(), [override]) == (
+        "ALTER TABLE loom.memory_versions MODIFY TTL multiIf(org = 'o' AND namespace = 'n', "
+        "created_at + INTERVAL 7 DAY, toDateTime('2099-12-31 23:59:59')) DELETE"
+    )
+    assert _versions_alter(_FakeSettings(retention_memory_days=30), [override]) == (
+        "ALTER TABLE loom.memory_versions MODIFY TTL multiIf(org = 'o' AND namespace = 'n', "
+        "created_at + INTERVAL 7 DAY, created_at + INTERVAL 30 DAY) DELETE"
+    )
+    assert _versions_alter(_FakeSettings(), []) is None
+
+
+def test_memory_versions_is_never_tiered() -> None:
+    """Neither the deployment's memory warm age nor a namespace's `warm_days` adds a
+    move to the history: with no window the table gets no clause at all."""
+    warm = {"org": "o", "namespace": "n", "retention_days": 0, "warm_days": 7}
+    assert _versions_alter(_FakeSettings(tiering_memory_warm_days=30), [warm]) is None
+    both = {"org": "o", "namespace": "n", "retention_days": 14, "warm_days": 7}
+    sql = _versions_alter(_FakeSettings(tiering_memory_warm_days=30), [both])
+    assert sql is not None and "TO VOLUME" not in sql and "INTERVAL 14 DAY" in sql
+    # The head still tiers.
+    out = retention_overrides.compute_alters(_FakeSettings(), namespace_overrides=[warm])
+    assert "TO VOLUME" in next(sql for target, sql, _ in out if target.table == "loom.memory")
+
+
+def test_memory_versions_skipped_under_postgres(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Under the Postgres authority neither the deployment window nor a namespace's
+    `retention_days` composes a clause for the history."""
+    from server.core import pg
+
+    override = {"org": "o", "namespace": "n", "retention_days": 7, "warm_days": 7}
+    monkeypatch.setattr(pg, "enabled", lambda: False)
+    assert _versions_alter(_FakeSettings(retention_memory_days=30), [override]) is not None
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    assert _versions_alter(_FakeSettings(retention_memory_days=30), [override]) is None
 
 
 # ----------------------------------------------------------------------
@@ -263,7 +320,7 @@ async def test_apply_uses_provided_overrides_without_ch_query() -> None:
 
 @pytest.mark.asyncio
 async def test_apply_per_namespace_emits_alters_for_all_tables() -> None:
-    """Namespace retention applies to seven tables and leaves audit rows alone."""
+    """Namespace retention applies to nine tables and leaves audit rows alone."""
     ch = _DiffCH({})
     n = await retention_overrides.apply(
         _FakeSettings(),
@@ -273,7 +330,7 @@ async def test_apply_per_namespace_emits_alters_for_all_tables() -> None:
         ],
         leader=True,
     )
-    assert n == 7
+    assert n == 9
 
 
 @pytest.mark.asyncio
@@ -315,14 +372,10 @@ class _DiffCH(StubCH):
         self.fail_lookup = fail_lookup
         self.lookups = 0
 
-    pending: dict[str, int] = {}
-
     async def query_one(self, sql: str, params: Any = None) -> dict[str, Any] | None:
         params = params or {}
         if "formatQuerySingleLine" in sql:
-            return {"f": params["q"]}
-        if "system.mutations" in sql:
-            return {"n": self.pending.get(params["name"], 0)}
+            return {"f": "".join(params[f"q{i}"] for i in range(len(params)))}
         if "system.tables" in sql:
             self.lookups += 1
             if self.fail_lookup:
@@ -352,8 +405,12 @@ async def test_unchanged_ttl_issues_no_alter_and_changed_ttl_does() -> None:
         {"audit_log": _planned_ttl("loom.audit_log"), "memory": "created_at + toIntervalDay(7)"}
     )
     n = await retention_overrides.apply(settings_obj, ch=ch, namespace_overrides=[], leader=True)
-    assert n == 1
-    assert all("loom.memory " in c for c in ch.execute_calls), ch.execute_calls  # audit_log skipped
+    assert n == 2
+    # audit_log is skipped; the head's TTL changes and the history gets its own
+    assert sorted(c.split(" MODIFY ")[0] for c in ch.execute_calls) == [
+        "ALTER TABLE loom.memory",
+        "ALTER TABLE loom.memory_versions",
+    ]
     assert ch.lookups == len(retention_overrides.TARGETS)  # each table read once
 
 
@@ -392,13 +449,67 @@ async def test_a_table_ttl_is_not_removed_when_its_lookup_fails() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_ttl_removal_waits_for_unfinished_mutations() -> None:
+async def test_a_ttl_change_is_sent_whatever_mutations_are_pending() -> None:
+    """A metadata-only MODIFY TTL or REMOVE TTL creates no mutation and is never held
+    behind recalculations or erasure: a lengthened window takes effect at the next pass."""
+
+    class _Busy(_DiffCH):
+        async def query_one(self, sql: str, params: Any = None) -> dict[str, Any] | None:
+            assert "system.mutations" not in sql
+            return await super().query_one(sql, params)
+
     left = "created_at + toIntervalDay(30) DELETE"
-    ch = _DiffCH({"memory": left, "audit_log": left})
-    ch.pending = {"memory": 2}
+    ch = _Busy({"memory": left, "audit_log": left})
     n = await retention_overrides.apply(_FakeSettings(), ch=ch, namespace_overrides=[], leader=True)
-    assert n == 1
-    assert ch.execute_calls == ["ALTER TABLE loom.audit_log REMOVE TTL"]
+    assert n == 2
+    assert ch.execute_calls == [
+        "ALTER TABLE loom.audit_log REMOVE TTL",
+        "ALTER TABLE loom.memory REMOVE TTL",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_alter_clickhouse_cannot_assign_yet_waits_for_the_next_pass(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class _NotAssigned(_DiffCH):
+        async def execute(self, sql: str, params: Any = None) -> None:
+            raise RuntimeError("Code: 517. DB::Exception: Metadata on replica is not up to date")
+
+    ch = _NotAssigned({})
+    with caplog.at_level(logging.INFO, logger="server.storage.retention_overrides"):
+        n = await retention_overrides.apply(
+            _FakeSettings(retention_audit_log_days=365), ch=ch, namespace_overrides=[], leader=True
+        )
+    assert n == 0
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+@pytest.mark.asyncio
+async def test_a_clause_longer_than_one_form_field_is_compared_in_pieces() -> None:
+    overrides = [
+        {"org": "o" * 2000, "namespace": f"ns{i}", "retention_days": 30, "warm_days": 0}
+        for i in range(70)
+    ]
+    planned = dict(
+        (t.table, sql)
+        for t, sql, _ in retention_overrides.compute_alters(
+            _FakeSettings(), namespace_overrides=overrides
+        )
+    )["loom.agent_events"]
+    assert len(planned) > 128 * 1024
+    ch = _DiffCH({"agent_events": planned.split(" MODIFY TTL ", 1)[1]})
+    seen: list[dict[str, Any]] = []
+    real = ch.query_one
+
+    async def query_one(sql: str, params: Any = None) -> dict[str, Any] | None:
+        if "formatQuerySingleLine" in sql:
+            seen.append(dict(params))
+        return await real(sql, params)
+
+    ch.query_one = query_one  # type: ignore[method-assign]
+    assert await retention_overrides.current_ttl_matches(ch, "loom.agent_events", planned)
+    assert all(len(v.encode()) <= 64 * 1024 for p in seen for v in p.values())
 
 
 @pytest.mark.asyncio
@@ -451,10 +562,12 @@ async def test_a_cleared_window_removes_the_ttl_on_real_tables(tmp_path: Path) -
         namespace_overrides=[{"org": "o", "namespace": "ns1", "retention_days": 30}],
         leader=True,
     )
-    retained = [t for t in tables if t != "audit_log"]
+    # A namespace's retention reaches neither the audit log nor the usage events.
+    retained = [t for t in tables if t not in ("audit_log", "memory_usage_events")]
     assert set_ttl == len(retained)
     assert all(" TTL " in _engine_full(tmp_path, t) for t in retained)
     assert " TTL " not in _engine_full(tmp_path, "audit_log")
+    assert " TTL " not in _engine_full(tmp_path, "memory_usage_events")
 
     removed = await retention_overrides.apply(
         _FakeSettings(), ch=ch, namespace_overrides=[], leader=True
@@ -569,56 +682,38 @@ def test_reconcile_worker_is_registered_by_default(monkeypatch: pytest.MonkeyPat
     assert "retention_reconcile" in names
 
 
-@pytest.mark.asyncio
-async def test_alter_is_deferred_while_the_table_has_unfinished_mutations() -> None:
-    """A table with mutations still running is left alone this pass (the
-    ALTER would queue behind them and, deep enough, be refused with
-    Code: 517); a table with an empty queue is altered."""
-    ch = _DiffCH({})
-    ch.pending = {"audit_log": 2}
-    n = await retention_overrides.apply(
-        _FakeSettings(retention_audit_log_days=365, retention_memory_days=30),
-        ch=ch,
-        namespace_overrides=[],
-        leader=True,
-    )
-    assert n == 1
-    assert all("loom.memory " in c for c in ch.execute_calls), ch.execute_calls
-
-
-@pytest.mark.asyncio
-async def test_mutation_queue_read_failure_is_fail_open() -> None:
-    class _NoMutationsView(_DiffCH):
-        async def query_one(self, sql: str, params: Any = None) -> dict[str, Any] | None:
-            if "system.mutations" in sql:
-                raise RuntimeError("Code: 497. DB::Exception: not enough privileges")
-            return await super().query_one(sql, params)
-
-    ch = _NoMutationsView({})
-    n = await retention_overrides.apply(
-        _FakeSettings(retention_audit_log_days=365), ch=ch, namespace_overrides=[], leader=True
-    )
-    assert n == 1
-
-
 def test_every_managed_table_reads_its_own_retention_and_tiering_settings() -> None:
     """Each setting pair reaches exactly its managed physical tables; both event
-    streams share the agent-events retention and tiering settings."""
+    streams share the agent-events retention and tiering settings, a key's version
+    history follows the memory window and the memory vector index the search documents'
+    window, neither with a warm tier."""
     from server.settings import Settings
 
     assert retention_overrides.compute_alters(Settings()) == []
+    shared = {
+        "agent_events_private": "agent_events",
+        "memory_versions": "memory",
+        "memory_vectors": "memory_embeddings",
+    }
     for target in retention_overrides.TARGETS:
         leaf = target.table.removeprefix("loom.")
-        source = "agent_events" if leaf == "agent_events_private" else leaf
-        fake = _FakeSettings(**{f"retention_{source}_days": 30, f"tiering_{source}_warm_days": 7})
+        source = shared.get(leaf, leaf)
+        warm = {f"tiering_{source}_warm_days": 7} if target.per_namespace else {}
+        fake = _FakeSettings(**{f"retention_{source}_days": 30, **warm})
         plan = retention_overrides.compute_alters(fake)
-        expected = (
-            ["loom.agent_events", "loom.agent_events_private"]
-            if source == "agent_events"
-            else [target.table]
-        )
+        expected = {
+            "agent_events": ["loom.agent_events", "loom.agent_events_private"],
+            "memory": ["loom.memory", "loom.memory_versions"],
+            "memory_embeddings": ["loom.memory_embeddings", "loom.memory_vectors"],
+        }.get(source, [target.table])
         assert [t.table for t, _, _ in plan] == expected
-        assert all(p["retention_global"] == 30 and p["tiering_global"] == 7 for _, _, p in plan)
+        assert all(p["retention_global"] == 30 for _, _, p in plan)
+        assert [p["tiering_global"] for _, _, p in plan] == [
+            0
+            if t.table in ("loom.memory_versions", "loom.memory_vectors") or not t.per_namespace
+            else 7
+            for t, _, _ in plan
+        ]
 
 
 def test_no_ttl_deletes_memory_or_its_vectors_under_the_postgres_authority(
@@ -659,7 +754,12 @@ def test_postgres_authority_puts_no_ttl_on_the_tables_it_holds(monkeypatch) -> N
         namespace_overrides=[{"org": "o", "namespace": "n", "retention_days": 7, "warm_days": 0}],
     )
     planned = {target.table: sql for target, sql, _ in alters}
-    assert not set(planned) & {"loom.memory", "loom.memory_embeddings", "loom.documents"}
+    assert not set(planned) & {
+        "loom.memory",
+        "loom.memory_versions",
+        "loom.memory_embeddings",
+        "loom.documents",
+    }
     assert "multiIf" not in planned["loom.chunks"]
     assert "INTERVAL 7 DAY" not in planned["loom.chunks"]
     assert "INTERVAL 30 DAY" in planned["loom.chunks"]
@@ -721,3 +821,63 @@ def test_namespace_tiering_preserves_dedicated_audit_retention() -> None:
     assert "TO VOLUME" in sql and "INTERVAL 7 DAY" in sql
     assert "INTERVAL 365 DAY DELETE" in sql
     assert "INTERVAL 1 DAY" not in sql
+
+
+# ----------------------------------------------------------------------
+# loom.memory_usage_events: one global window
+# ----------------------------------------------------------------------
+
+_NAMESPACE_DAYS = [
+    {"org": "o", "namespace": "n", "retention_days": 7, "warm_days": 0},
+    {"org": "o", "namespace": "w", "retention_days": 0, "warm_days": 3},
+]
+
+
+@pytest.mark.parametrize("postgres", [False, True])
+def test_the_usage_events_take_one_global_clause(
+    monkeypatch: pytest.MonkeyPatch, postgres: bool
+) -> None:
+    """No namespace's retention or warm days reach the table, under either authority,
+    nor its log line: its readers sum credits across namespaces under one window."""
+    from server.core import pg
+
+    monkeypatch.setattr(pg, "enabled", lambda: postgres)
+    for overrides in ([], _NAMESPACE_DAYS):
+        alters = retention_overrides.compute_alters(
+            _FakeSettings(retention_memory_usage_events_days=365),
+            namespace_overrides=overrides,
+            org_defaults={"o": 30},
+        )
+        planned = {target.table: (sql, params) for target, sql, params in alters}
+        assert planned["loom.memory_usage_events"] == (
+            "ALTER TABLE loom.memory_usage_events MODIFY TTL ts + INTERVAL 365 DAY DELETE",
+            {"retention_global": 365, "tiering_global": 0, "overrides": 0},
+        )
+    alters = retention_overrides.compute_alters(
+        _FakeSettings(), namespace_overrides=_NAMESPACE_DAYS
+    )
+    assert "loom.memory_usage_events" not in {target.table for target, _, _ in alters}
+
+
+@pytest.mark.asyncio
+async def test_a_usage_window_set_to_zero_removes_the_ttl() -> None:
+    ch = _DiffCH({"memory_usage_events": "ts + toIntervalDay(365)"})
+    await retention_overrides.apply(_FakeSettings(), ch=ch, namespace_overrides=[], leader=True)
+    assert ch.execute_calls == ["ALTER TABLE loom.memory_usage_events REMOVE TTL"]
+
+
+@pytest.mark.asyncio
+async def test_a_removed_usage_ttl_comes_back_while_the_window_is_set() -> None:
+    """A manual REMOVE TTL does not end the window: the next pass installs it again,
+    which is why a rollback sets the setting to 0 on every replica."""
+    ch = _DiffCH({})
+    await retention_overrides.apply(
+        _FakeSettings(retention_memory_usage_events_days=365),
+        ch=ch,
+        namespace_overrides=[],
+        leader=True,
+    )
+    assert ch.execute_calls == [
+        "ALTER TABLE loom.memory_usage_events MODIFY TTL ts + INTERVAL 365 DAY DELETE"
+        + retention_overrides.MATERIALIZE_OFF
+    ]

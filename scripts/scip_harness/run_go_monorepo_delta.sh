@@ -11,9 +11,12 @@
 #                  (per module, only the Go files the window
 #                  changed or deleted; a module with none is skipped)
 #
-# Env: LOOM_API_KEY (writer; upload mode), SCIP_GO, PYTHON, GOFLAGS, MODULES (a
-# newline list of module dirs to run instead of every go.mod; e.g. the ones a
-# merge touched), MIN_GO_FILES (skip modules with fewer .go files; default 1),
+# Env: LOOM_API_KEY (writer; upload mode), SCIP_GO, PYTHON, GOFLAGS, MODULES_FILE
+# (a NUL-separated list of module dirs to run instead of every go.mod; e.g. the ones
+# a merge touched — the worker writes it, because a module directory is a path and a
+# newline-joined variable cannot carry one that ends in a newline), MODULES (the same
+# list newline-separated, for a human at a terminal), MIN_GO_FILES (skip modules with
+# fewer .go files; default 1),
 # JOBS (parallel scip-go runs; default 2 — budget ~4 GB RAM each: the Go compiler
 # runs inside scip-go), EXCLUDE_GENERATED (default 1: drop generated documents). A module whose
 # `go mod download` fails is logged and skipped, never fatal to the run.
@@ -55,20 +58,57 @@ if [[ -n "$BASE" && "$BASE" != "--full" ]]; then
   require_base "$BASE" "$CHECKOUT"
 fi
 
-if [[ -n "${MODULES:-}" ]]; then
+# A module directory is a path: it may end in a newline, and `$(dirname ...)` would
+# strip it, so the `cd` would miss and the module would be skipped while the worker
+# advanced the watermark without its delta. `${m%/*}` keeps every byte; a module at the
+# checkout root has no separator and is `.`, as dirname spells it.
+if [[ -n "${MODULES_FILE:-}" ]]; then
+  [[ -r "$MODULES_FILE" ]] || {
+    echo "MODULES_FILE is not readable: $MODULES_FILE" >&2
+    exit 2
+  }
+  mapfile -t -d '' DIRS <"$MODULES_FILE"
+elif [[ -n "${MODULES:-}" ]]; then
   mapfile -t DIRS <<<"$MODULES"
 else
-  mapfile -t DIRS < <(cd "$CHECKOUT" && git_paths ls-files -- '**/go.mod' 'go.mod' | while IFS= read -r m; do dirname -- "$m"; done | sort -u)
+  mapfile -t -d '' DIRS < <(cd "$CHECKOUT" && git_paths ls-files -z -- '**/go.mod' 'go.mod' \
+    | while IFS= read -r -d '' m; do
+      case "$m" in
+        */*) printf '%s\0' "${m%/*}" ;;
+        *) printf '%s\0' . ;;
+      esac
+    done | sort -zu)
 fi
 
+# A module directory is written to the harness output as a token that holds only
+# `A-Za-z0-9._/+@~-` and `%XX` bytes: a space, a colon, a quote, a newline or any other byte
+# in the name is `%` and two hex digits. No directory can then spell a line break or part
+# of the `<dir>: ... failed` framing, and the worker reads the bytes back exactly.
+dir_token() {
+  local LC_ALL=C s=$1 out='' c i
+  for ((i = 0; i < ${#s}; i++)); do
+    c=${s:i:1}
+    case $c in
+      [A-Za-z0-9._/+@~-]) out+=$c ;;
+      *)
+        printf -v c '%%%02X' "'$c"
+        out+=$c
+        ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
 run_module() {
+  # an xargs child: without these a failed conversion would pass as `tail`'s exit
+  set -o pipefail
   local dir=$1 work
   work=$(mktemp -d)
   trap 'rm -rf "$work"' RETURN
   local n
-  n=$(cd "$CHECKOUT/$dir" && git_paths ls-files -- '*.go' ':!:*/vendor/*' | wc -l)
+  n=$(cd "$CHECKOUT/$dir" && git_paths ls-files -z -- '*.go' ':!:*/vendor/*' | grep -zc '')
   if ((n < MIN_GO_FILES)); then
-    echo "skip $dir ($n go files)"
+    echo "skip $(dir_token "$dir") ($n go files)"
     return 0
   fi
   local prefix=$dir
@@ -88,7 +128,7 @@ run_module() {
     # prefix), so the delta tombstones what the window removed
     (cd "$CHECKOUT" && window_files "$work" "$BASE" "$HEAD_SHA" "${prefix:+$prefix/}*.go")
     if [[ ! -s "$work/changed.txt" && ! -s "$work/deleted.txt" ]]; then
-      echo "skip $dir (no Go change in window)"
+      echo "skip $(dir_token "$dir") (no Go change in window)"
       return 0
     fi
     args+=(--base "$BASE" --changed-files "$work/changed.txt" --deleted-files "$work/deleted.txt")
@@ -96,19 +136,19 @@ run_module() {
   if ((window)) && [[ ! -s "$work/changed.txt" ]]; then
     : >"$work/index.scip" # only deletions: an empty Index, no scip-go run
   elif ! (cd "$CHECKOUT/$dir" && go mod download >"$work/download.log" 2>&1); then
-    echo "skip $dir: go mod download failed: $(tail -1 "$work/download.log")" >&2
+    echo "skip $(dir_token "$dir"): go mod download failed: $(tail -1 "$work/download.log")" >&2
     return 0
   elif ! (cd "$CHECKOUT/$dir" && "$SCIP_GO" --output "$work/index.scip" >"$work/scip-go.log" 2>&1); then
-    echo "skip $dir: scip-go failed: $(tail -1 "$work/scip-go.log")" >&2
+    echo "skip $(dir_token "$dir"): scip-go failed: $(tail -1 "$work/scip-go.log")" >&2
     return 0
   fi
   if [[ -n "${DELTA_OUT_DIR:-}" ]]; then
-    DELTA_OUT="$DELTA_OUT_DIR/${prefix//\//__}.json" convert_delta "${args[@]}" | tail -1
+    DELTA_OUT="$DELTA_OUT_DIR/${prefix//\//__}.json" convert_delta "${args[@]}" | tail -1 || return 1
   else
-    convert_delta "${args[@]}" | tail -1
+    convert_delta "${args[@]}" | tail -1 || return 1
   fi
-  echo "done $dir"
+  echo "done $(dir_token "$dir")"
 }
-export -f run_module git_paths window_files convert_delta
+export -f run_module dir_token git_paths window_files convert_delta
 export CHECKOUT SCIP_GO PYTHON HARNESS_DIR HEAD_SHA BASE LOOM_BASE_URL ORG NS MIN_GO_FILES DELTA_OUT_DIR LOOM_API_KEY EXCLUDE_GENERATED
-printf '%s\n' "${DIRS[@]}" | xargs -P "$JOBS" -I{} bash -c 'run_module "$@"' _ {}
+printf '%s\0' "${DIRS[@]}" | xargs -0 -P "$JOBS" -I{} bash -c 'run_module "$@"' _ {}

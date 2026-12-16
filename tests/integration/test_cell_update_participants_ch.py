@@ -1,4 +1,5 @@
-"""Update reads a scratch participant census and waits for actual stored successors."""
+"""Update reads a scratch participant census and waits for actual stored successors; the
+successor's cell row is the cell's Postgres row, served by the owner's connection."""
 
 from __future__ import annotations
 
@@ -18,6 +19,10 @@ from server.core import cell, instances, provider_process
 from server.core.ch import CHClient, query_tag
 from tests.unit.cell_control_owner import owner
 from tests.unit.test_cell_attach import FakeConn
+
+pytestmark = pytest.mark.lite_differs(
+    "cells span ClickHouse hosts and their users and grants; Lite refuses LOOM_CELL"
+)
 
 
 @pytest.mark.asyncio
@@ -41,11 +46,10 @@ async def test_postcutoff_census_waits_for_certified_old_row_and_serving_success
                     "CREATE TABLE {db:Identifier}._provider_participants AS loom._provider_participants",
                     {"db": database},
                 )
-                for table in ("instances", "cell_heartbeats"):
-                    await client.execute(
-                        f"CREATE TABLE {{db:Identifier}}.{table} AS loom.{table} ENGINE=MergeTree ORDER BY instance_id",
-                        {"db": database},
-                    )
+                await client.execute(
+                    "CREATE TABLE {db:Identifier}.instances AS loom.instances ENGINE=MergeTree ORDER BY instance_id",
+                    {"db": database},
+                )
                 monkeypatch.setattr(settings, "ch_database", database)
                 monkeypatch.setattr(settings, "ch_cluster", "")
                 old, new = uuid4(), uuid4()
@@ -70,6 +74,10 @@ async def test_postcutoff_census_waits_for_certified_old_row_and_serving_success
                 captured = asyncio.Event()
                 actual_census = update.census
                 reads = 0
+                cell_rows: list[dict[str, str]] = []
+
+                def read_cell_rows(ids: list[str]) -> list[dict[str, str]]:
+                    return [r for r in cell_rows if r["instance_id"] in ids]
 
                 async def census(ch):
                     nonlocal reads
@@ -104,24 +112,21 @@ async def test_postcutoff_census_waits_for_certified_old_row_and_serving_success
                         "stopped": 0,
                     }
                     await client.insert("loom.instances", [instance])
-                    await client.insert(
-                        "loom.cell_heartbeats",
-                        [
-                            {
-                                "instance_id": "successor",
-                                "cell": "first",
-                                "tenancy_mode": "enforced",
-                                "fingerprint": json.dumps(
-                                    target
-                                    | {
-                                        "participant_id": str(new),
-                                        "serves": True,
-                                        "marked": True,
-                                        "router": True,
-                                    }
-                                ),
-                            }
-                        ],
+                    cell_rows.append(
+                        {
+                            "instance_id": "successor",
+                            "cell": "first",
+                            "tenancy_mode": "enforced",
+                            "fingerprint": json.dumps(
+                                target
+                                | {
+                                    "participant_id": str(new),
+                                    "serves": True,
+                                    "marked": True,
+                                    "router": True,
+                                }
+                            ),
+                        }
                     )
 
                 monkeypatch.setattr(update, "census", census)
@@ -130,7 +135,7 @@ async def test_postcutoff_census_waits_for_certified_old_row_and_serving_success
                     ch=client,
                     args=SimpleNamespace(cell="first", wait=5),
                     row={"is_first": True},
-                    owner=owner(FakeConn()),
+                    owner=owner(FakeConn(routes=[(instances._CELL_ROWS, read_cell_rows)])),
                 )
                 task = asyncio.create_task(successor())
                 cleanup.push_async_callback(asyncio.gather, task, return_exceptions=True)

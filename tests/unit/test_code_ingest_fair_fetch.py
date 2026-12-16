@@ -1,5 +1,5 @@
 """Every entry's mirror is fetched every pass, one fetch per
-mirror; the pass's commits run oldest-first across entries; a commit that
+mirror; the pass's commits run round-robin across entries; a commit that
 cannot finish before the deadline waits for the next pass; and `as_of` says
 stale when the mirror has not fetched.
 
@@ -109,26 +109,21 @@ def test_fetch_many_is_one_git_fetch_with_a_refspec_per_branch(
 
 
 # ---------------------------------------------------------------------------
-# oldest first, across entries
+# round-robin across entries, oldest first within each
 # ---------------------------------------------------------------------------
 
 
 def _wire_streams(
     monkeypatch: pytest.MonkeyPatch,
     clock: _Clock,
-    times: dict[str, int],
     files: dict[str, int] | None = None,
     cost: float = 10.0,
 ) -> list[str]:
     ingested = _wire_commits(monkeypatch, clock, cost=cost)
 
-    async def meta(git_dir: str, shas: list[str]) -> dict[str, tuple[str, int]]:
-        return {s: ("", times[s]) for s in shas if s in times}
-
     async def names(git_dir: str, base: str, sha: str, limit: int = 2000) -> list[str]:
         return ["f"] * (files or {}).get(sha, 1)
 
-    monkeypatch.setattr(gitrepo, "commit_meta_many", meta)
     monkeypatch.setattr(gitrepo, "diff_name_only", names)
     return ingested
 
@@ -140,23 +135,21 @@ def _plan(ns: str, pending: list[str]) -> tuple[ingest_budget.RepoPass, _StateRe
     return plan, repo
 
 
-def test_the_commit_that_waited_longest_goes_first_whatever_entry_holds_it(
+def test_a_backlog_does_not_hold_the_phase_ahead_of_another_entrys_one_merge(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A release tree's backlog of twenty newer commits does not hold the
-    phase ahead of another entry's one older merge; each entry's own commits
-    still land oldest first (the watermark contract)."""
+    """A release tree's backlog of twenty commits does not hold the phase
+    ahead of another entry's one merge: the first round serves both; each
+    entry's own commits still land oldest first (the watermark contract)."""
     clock = _Clock()
-    now = int(clock.time())
     backlog = [f"p{i:02d}" for i in range(20)]
-    times = {sha: now - 600 + i for i, sha in enumerate(backlog)} | {"loom1": now - 3000}
-    ingested = _wire_streams(monkeypatch, clock, times)
+    ingested = _wire_streams(monkeypatch, clock)
     priv, priv_repo = _plan("code-private", backlog)
     loom, loom_repo = _plan("code-loom", ["loom1"])
     result = ingest_budget.CodeIngestResult()
     budget = ingest_budget.PassBudget(started=clock.now, stop_after=clock.now + 1000.0)
-    asyncio.run(ingest_stream.ingest_oldest_first([priv, loom], result, budget))
-    assert ingested[0] == "loom1" and ingested[1:] == backlog
+    asyncio.run(ingest_stream.ingest_round_robin([priv, loom], result, budget))
+    assert ingested[:2] == ["p00", "loom1"] and [s for s in ingested if s != "loom1"] == backlog
     assert loom_repo.state["git_head"] == "loom1" and priv_repo.state["git_head"] == backlog[-1]
     assert (priv.commits, loom.commits) == (20, 1) and result.commits_planned == 21
 
@@ -165,20 +158,17 @@ def test_the_pass_stops_between_commits_and_the_next_pass_continues_from_the_wat
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     clock = _Clock()
-    now = int(clock.time())
     commits = ["c1", "c2", "c3", "c4"]
-    ingested = _wire_streams(
-        monkeypatch, clock, {c: now - 100 + i for i, c in enumerate(commits)}, cost=100.0
-    )
+    ingested = _wire_streams(monkeypatch, clock, cost=100.0)
     plan, repo = _plan("code-a", commits)
     result = ingest_budget.CodeIngestResult()
     budget = ingest_budget.PassBudget(started=clock.now, stop_after=clock.now + 250.0)
-    asyncio.run(ingest_stream.ingest_oldest_first([plan], result, budget))
+    asyncio.run(ingest_stream.ingest_round_robin([plan], result, budget))
     # checked before each: 0, 100, 200 start; 300 does not
     assert ingested == commits[:3]
     assert result.commits_planned == 4 and result.commits_done == 3
     assert repo.state["git_head"] == commits[2], "the watermark is the resume point"
-    assert result.partial and result.resume == "code-a:commits@c3+1"
+    assert result.partial and result.resume == "o/code-a:commits@c3+1"
 
     # the next pass: what the watermark says, with a fresh budget
     ingested.clear()
@@ -188,63 +178,55 @@ def test_the_pass_stops_between_commits_and_the_next_pass_continues_from_the_wat
     nxt_plan.pending = commits[3:]
     nxt = ingest_budget.CodeIngestResult()
     budget = ingest_budget.PassBudget(started=clock.now, stop_after=clock.now + 1000.0)
-    asyncio.run(ingest_stream.ingest_oldest_first([nxt_plan], nxt, budget))
+    asyncio.run(ingest_stream.ingest_round_robin([nxt_plan], nxt, budget))
     assert ingested == commits[3:] and nxt.partial is False
     assert repo.state["git_head"] == commits[3]
 
 
-def test_at_the_budget_every_waiting_entry_is_cut_the_longest_waiting_first(
+def test_at_the_budget_every_waiting_entry_is_cut_the_next_to_serve_first(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     clock = _Clock()
-    now = int(clock.time())
-    times = {"a1": now - 50, "a2": now - 40, "b1": now - 45, "b2": now - 10}
-    ingested = _wire_streams(monkeypatch, clock, times, cost=100.0)
+    ingested = _wire_streams(monkeypatch, clock, cost=100.0)
     a, _ = _plan("code-a", ["a1", "a2"])
     b, _ = _plan("code-b", ["b1", "b2"])
     result = ingest_budget.CodeIngestResult()
     budget = ingest_budget.PassBudget(
         started=clock.now, stop_after=clock.now + 150.0
     )  # two start: 0, 100
-    asyncio.run(ingest_stream.ingest_oldest_first([a, b], result, budget))
+    asyncio.run(ingest_stream.ingest_round_robin([a, b], result, budget))
     assert ingested == ["a1", "b1"]
-    assert result.resume == "code-a:commits@a1+1", "a2 (−40 s) waited longer than b2 (−10 s)"
-    assert ingest_budget.cut_points(result.resume) == {"commits": "code-a"}
+    assert result.resume == "o/code-a:commits@a1+1", "one each landed: entry order breaks the tie"
+    assert ingest_budget.cut_points(result.resume) == {"commits": "o/code-a"}
 
 
-def test_an_old_dated_backlog_ties_at_the_horizon_instead_of_holding_the_phase(
+def test_a_two_commit_backlog_does_not_hold_another_entrys_one_commit_behind_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Commit dates do not order entries: the backlog's second commit
+    waits for the next round, after the other entry's one commit."""
     clock = _Clock()
-    now = int(clock.time())
-    times = {"old1": now - 90 * 86400, "old2": now - 89 * 86400, "new1": now - 60}
-    ingested = _wire_streams(monkeypatch, clock, times)
+    ingested = _wire_streams(monkeypatch, clock)
     a, _ = _plan("code-a", ["old1", "old2"])
     b, _ = _plan("code-b", ["new1"])
     asyncio.run(
-        ingest_stream.ingest_oldest_first(
+        ingest_stream.ingest_round_robin(
             [a, b],
             ingest_budget.CodeIngestResult(),
             ingest_budget.PassBudget(clock.now, clock.now + 1000.0),
         )
     )
-    assert ingested == ["old1", "old2", "new1"]  # both old ones are the horizon: entry order
-    assert ingest_stream._OLDEST_FIRST_HORIZON_S == 86_400
+    assert ingested == ["old1", "new1", "old2"]
 
 
-def test_two_old_backlogs_share_the_horizon_round_robin(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Commits past the horizon all sort at the floor; `landed` breaks the tie
-    so two entries with old backlogs alternate — entry order alone drained the
-    first one before the second got a commit."""
+def test_two_backlogs_alternate_round_robin(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two entries with backlogs alternate, one commit each per round."""
     clock = _Clock()
-    now = int(clock.time())
-    old = now - 30 * 86400
-    times = {s: old for s in ("a1", "a2", "a3", "b1", "b2", "b3")}
-    ingested = _wire_streams(monkeypatch, clock, times)
+    ingested = _wire_streams(monkeypatch, clock)
     a, _ = _plan("code-a", ["a1", "a2", "a3"])
     b, _ = _plan("code-b", ["b1", "b2", "b3"])
     asyncio.run(
-        ingest_stream.ingest_oldest_first(
+        ingest_stream.ingest_round_robin(
             [a, b],
             ingest_budget.CodeIngestResult(),
             ingest_budget.PassBudget(clock.now, clock.now + 1000.0),
@@ -268,18 +250,16 @@ def test_a_commit_that_would_run_past_the_deadline_is_not_started_unless_it_is_t
     commit starts — as a slice — while one round still fits; a commit whose
     round cannot fit waits."""
     clock = _Clock()
-    now = int(clock.time())
     monkeypatch.setattr(settings, "code_ingest_max_pass_seconds", 900)
     monkeypatch.setattr(settings, "code_ingest_seconds_per_file", 2.5)
-    times = {"s1": now - 100, "big": now - 90, "s2": now - 80}
     files = {"s1": 180, "big": 300, "s2": 4}
-    ingested = _wire_streams(monkeypatch, clock, times, files=files, cost=450.0)
+    ingested = _wire_streams(monkeypatch, clock, files=files, cost=450.0)
     a, _ = _plan("code-a", ["s1"])
     b, _ = _plan("code-b", ["big"])
     c, _ = _plan("code-c", ["s2"])
     result = ingest_budget.CodeIngestResult()
     budget = ingest_budget.PassBudget(started=clock.now, stop_after=clock.now + 675.0)
-    asyncio.run(ingest_stream.ingest_oldest_first([a, b, c], result, budget))
+    asyncio.run(ingest_stream.ingest_round_robin([a, b, c], result, budget))
     # s1 (first) runs to 450 s; one round of big (25 × 2.5 s) fits → it starts
     # (the fake ingests it whole; the real ingest slices it under the clock)
     assert ingested[:2] == ["s1", "big"]
@@ -296,7 +276,7 @@ def test_a_commit_that_would_run_past_the_deadline_is_not_started_unless_it_is_t
     ingested.clear()
     b2, _ = _plan("code-b", ["big"])
     asyncio.run(
-        ingest_stream.ingest_oldest_first(
+        ingest_stream.ingest_round_robin(
             [b2],
             ingest_budget.CodeIngestResult(),
             ingest_budget.PassBudget(clock.now, clock.now + 675.0),
@@ -314,35 +294,52 @@ def test_the_pace_learns_the_seconds_per_file_it_observes() -> None:
     )
 
 
+def test_the_pace_names_the_seconds_to_its_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The deadline is 95% of the pass seconds from the pass start, never past zero."""
+    from tests.unit.clock_fake import ManualClock
+
+    clock = ManualClock(t=1000.0)
+    monkeypatch.setattr(ingest_stream.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(settings, "code_ingest_max_pass_seconds", 1000)
+    assert ingest_stream._Pace(ingest_budget.PassBudget(100.0, 775.0)).seconds_left() == 50.0
+    assert ingest_stream._Pace(ingest_budget.PassBudget(0.0, 675.0)).seconds_left() == 0.0
+
+
 # ---------------------------------------------------------------------------
 # honest freshness
 # ---------------------------------------------------------------------------
 
 
 class _AsOfRepo:
-    def __init__(self, fetched: datetime | None) -> None:
-        self.fetched = fetched
+    def __init__(self, fetched: datetime | None, indexed: datetime) -> None:
+        self.fetched, self.indexed = fetched, indexed
 
     async def all_state(self, org: str, ns: str) -> dict[str, Any]:
-        st: dict[str, Any] = {
-            "git_head": {"value": "a" * 40, "updated_at": datetime(2026, 9, 24, 13, 23)}
-        }
+        st: dict[str, Any] = {"git_head": {"value": "a" * 40, "updated_at": self.indexed}}
         if self.fetched is not None:
             st["clone_head"] = {"value": "a" * 40, "updated_at": self.fetched}
         return st
 
 
-def _as_of(monkeypatch: pytest.MonkeyPatch, fetched: datetime | None) -> dict[str, Any]:
+def _ago(**delta: int) -> datetime:
+    """A naive UTC time that long ago, as ClickHouse hands `updated_at` back."""
+    return (datetime.now(UTC) - timedelta(**delta)).replace(tzinfo=None)
+
+
+def _as_of(
+    monkeypatch: pytest.MonkeyPatch, fetched: datetime | None, indexed: datetime | None = None
+) -> dict[str, Any]:
     cfg = SimpleNamespace(git_dir="loom.git", git_branch="main")
     monkeypatch.setattr("server.code.domain.index.repos.repo_for_namespace", lambda org, ns: cfg)
 
-    async def lag(cfg: Any, head: str) -> int:
-        return 0  # the mirror's own tip: "0 behind"
+    async def lag(cfg: Any, head: str) -> tuple[int, str]:
+        return 0, ""  # the mirror's own tip: "0 behind"
 
     monkeypatch.setattr(cc, "_lag_commits_cached", lag)
     cc.invalidate_index_as_of("o", "code-loom")
     try:
-        return asyncio.run(cc.index_as_of(_AsOfRepo(fetched), "o", "code-loom"))  # type: ignore[arg-type]
+        repo = _AsOfRepo(fetched, indexed or _ago(days=60))
+        return asyncio.run(cc.index_as_of(repo, "o", "code-loom"))  # type: ignore[arg-type]
     finally:
         cc.invalidate_index_as_of("o", "code-loom")
 
@@ -350,7 +347,7 @@ def _as_of(monkeypatch: pytest.MonkeyPatch, fetched: datetime | None) -> dict[st
 def test_a_mirror_that_has_not_fetched_for_an_hour_reads_stale_not_fresh(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    three_h = (datetime.now(UTC) - timedelta(hours=3, minutes=28)).replace(tzinfo=None)
+    three_h = _ago(hours=3, minutes=28)
     block = _as_of(monkeypatch, three_h)
     assert block["lag_commits"] == 0
     assert block["stale"] is True and block["status"] == "stale"
@@ -358,25 +355,85 @@ def test_a_mirror_that_has_not_fetched_for_an_hour_reads_stale_not_fresh(
     assert block["fetched_at"] == three_h.isoformat()
 
 
-def test_a_recent_fetch_or_no_row_keeps_todays_block(monkeypatch: pytest.MonkeyPatch) -> None:
-    recent = (datetime.now(UTC) - timedelta(minutes=14)).replace(tzinfo=None)
-    for fetched in (recent, None):
-        block = _as_of(monkeypatch, fetched)
+def test_a_recent_fetch_keeps_the_block_without_freshness_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # a recorded fetch, or with none on record an index that reached its head lately
+    for fetched, indexed in ((_ago(minutes=14), None), (None, _ago(minutes=14))):
+        block = _as_of(monkeypatch, fetched, indexed)
         assert block["status"] == "fresh" and block["stale"] is False
         assert "stale_reason" not in block and "fetched_at" not in block, (
             "no tokens on a healthy answer"
         )
     monkeypatch.setattr(settings, "code_fetch_stale_after_seconds", 0)
     assert _as_of(monkeypatch, datetime(2026, 1, 1))["status"] == "fresh", "0 disables"
+    assert _as_of(monkeypatch, None, datetime(2026, 1, 1))["status"] == "fresh", "0 disables"
+
+
+def test_an_index_no_pass_ever_fetched_for_reads_stale_once_its_head_is_old(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No `clone_head` row: a backfill built the index and nothing polls or refreshes
+    it. Its lag is 0 against a mirror nobody fetches, which is not fresh."""
+    block = _as_of(monkeypatch, None, _ago(hours=2))
+    assert block["lag_commits"] == 0
+    assert block["stale"] is True and block["status"] == "stale"
+    assert block["stale_reason"] == "mirror_not_fetched" and block["fetched_at"] == ""
+
+
+def test_a_failed_lag_read_is_named_on_each_answer_the_as_of_cache_serves(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The block keeps lag -1 for 30 s; every answer served from it names the failed
+    read, not only the one that made it."""
+    from server.observability import degradations
+
+    cfg = SimpleNamespace(git_dir="loom.git", git_branch="main")
+    monkeypatch.setattr("server.code.domain.index.repos.repo_for_namespace", lambda org, ns: cfg)
+    reads: list[str] = []
+
+    async def present(cfg: Any) -> bool:
+        return True
+
+    async def lag(cfg: Any, head: str) -> tuple[int, str]:
+        reads.append(head)
+        return -1, "GitError"
+
+    monkeypatch.setattr("server.code.app.index.mirrors.present_dir", present)
+    monkeypatch.setattr(cc, "_lag_commits_cached", lag)
+    repo = _AsOfRepo(_ago(minutes=5), _ago(minutes=5))
+
+    async def twice() -> list[tuple[int, list[str]]]:
+        served = []
+        for _ in range(2):
+            degradations.begin()
+            block = await cc.index_as_of(repo, "o", "code-loom")  # type: ignore[arg-type]
+            served.append((block["lag_commits"], degradations.current()))
+        return served
+
+    cc.invalidate_index_as_of("o", "code-loom")
+    try:
+        served = asyncio.run(twice())
+    finally:
+        cc.invalidate_index_as_of("o", "code-loom")
+    assert len(reads) == 1  # the second answer is the cached block
+    assert served == [(-1, ["git_mirror: lag_unknown (GitError)"])] * 2
 
 
 def test_mirror_fetch_overdue_reads_naive_clickhouse_utc() -> None:
     now = datetime(2026, 9, 24, 16, 45, tzinfo=UTC)
     assert cc.mirror_fetch_overdue(datetime(2026, 9, 24, 13, 17), now) is True
     assert cc.mirror_fetch_overdue(datetime(2026, 9, 24, 16, 30), now) is False
+    # no index and no fetch on record: nothing to be stale
     assert (
         cc.mirror_fetch_overdue(None, now) is False and cc.mirror_fetch_overdue("x", now) is False
     )
+    # no fetch on record: the time the index reached its head stands in
+    old, recent = datetime(2026, 9, 24, 13, 17), datetime(2026, 9, 24, 16, 30)
+    assert cc.mirror_fetch_overdue(None, now, indexed_at=old) is True
+    assert cc.mirror_fetch_overdue(None, now, indexed_at=recent) is False
+    # a recorded fetch decides alone, however old the index head is
+    assert cc.mirror_fetch_overdue(recent, now, indexed_at=old) is False
 
 
 def test_run_repo_skips_the_fetch_its_mirror_did_and_leaves_the_commits_pending(

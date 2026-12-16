@@ -12,7 +12,23 @@ import { newConversation } from "../chatStore";
 
 vi.mock("../../../api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../../api")>();
-  return { ...actual, mentorBrief: vi.fn(), auditNamespace: vi.fn(), listMine: vi.fn(async () => []) };
+  return {
+    ...actual,
+    mentorBrief: vi.fn(),
+    auditNamespace: vi.fn(),
+    // No day stored: the audit card's "Over time" is one sentence (AuditCard.test.tsx reads the counts).
+    namespaceFindingsHistory: async () => ({
+      org: "dev",
+      namespace: "a",
+      window_days: 30,
+      scheduled: true,
+      cadence_seconds: 86_400,
+      codes: [],
+      days: [],
+      not_shown: [],
+    }),
+    listMine: vi.fn(async () => []),
+  };
 });
 import { auditNamespace, mentorBrief } from "../../../api";
 

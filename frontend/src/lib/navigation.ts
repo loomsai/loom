@@ -12,6 +12,12 @@ export function goToConnectionConsent(url: string): void {
   window.location.assign(url);
 }
 
+/** Replace this page with another of the dashboard's own addresses, loaded from the server:
+ *  Back does not return to the page left. */
+export function replacePage(path: string): void {
+  window.location.replace(path);
+}
+
 let reloading = false;
 
 /** Load the page again from the server; once, however many changes ask for it. */

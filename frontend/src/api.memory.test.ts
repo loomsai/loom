@@ -1,5 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { getMemoryById, type MemoryDetail, pinMemory, unpinMemory } from "./api";
+import {
+  getMemoryById,
+  listMemories,
+  type MemoryDetail,
+  pinMemory,
+  rowIdentity,
+  unpinMemory,
+  verifyMemory,
+} from "./api";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -115,9 +123,110 @@ describe("pinMemory", () => {
     expect((await pinBody({ ...row, content_sha256: "abc" })).if_match_sha256).toBe("abc");
   });
 
+  // memory.pin answers 422 for a trace the server writes itself.
+  it("leaves out a source_trace the server reserves", async () => {
+    for (const trace of ["correction:cor-0123456789abcdef0123-01:price", "copy_rule:r1@3", "memory.delete_version:7"]) {
+      expect(await pinBody({ ...row, source_trace: trace })).not.toHaveProperty("source_trace");
+    }
+    expect((await pinBody({ ...row, source_trace: "corrections:t1" })).source_trace).toBe("corrections:t1");
+  });
+
   it("declares the row's source_class only when a caller may declare it", async () => {
     expect((await pinBody({ ...row, source_class: "imported" })).source_class).toBe("imported");
     expect(await pinBody({ ...row, source_class: "asserted" })).not.toHaveProperty("source_class");
+  });
+
+  // A row that reads undecided by its tags is pinned with the tags that decide it, so it
+  // stays decided after a later unpin.
+  it("writes the row's kept_tags in place of its tags when it has them", async () => {
+    const kept = ["infra", "source_role:assistant", "source_role:user"];
+    expect((await pinBody({ ...row, kept_tags: kept })).tags).toEqual(kept);
+    expect((await pinBody({ ...row, kept_tags: [] })).tags).toEqual(["infra", "prod"]);
+  });
+});
+
+describe("listMemories", () => {
+  async function listBody(opts: Parameters<typeof listMemories>[2]): Promise<Record<string, unknown>> {
+    vi.stubGlobal("localStorage", {
+      getItem: vi.fn(() => null),
+      setItem: vi.fn(),
+      removeItem: vi.fn(),
+      clear: vi.fn(),
+      key: vi.fn(() => null),
+      length: 0,
+    });
+    const fetchMock = vi.fn(
+      async (..._args: Parameters<typeof fetch>): Promise<Response> =>
+        new Response(JSON.stringify({ entries: [], total: 0, today: 0, truncated: false }), { status: 200 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    await listMemories({ org: "dev", namespace: "local", agent: "loom-ui" }, 50, opts);
+    return JSON.parse(String(fetchMock.mock.calls[0]![1]?.body));
+  }
+
+  it("asks for undecided rows only when the Undecided status is on", async () => {
+    expect((await listBody({ undecidedOnly: true })).undecided_only).toBe(true);
+    expect(await listBody({})).not.toHaveProperty("undecided_only");
+    expect(await listBody({ undecidedOnly: false })).not.toHaveProperty("undecided_only");
+  });
+});
+
+describe("verifyMemory", () => {
+  const row: MemoryDetail = {
+    found: true,
+    value: "deploys freeze on Fridays",
+    memory_type: "semantic",
+    confidence: 1,
+    version: 3,
+    pinned: false,
+    created_at: "2026-09-18T09:00:00Z",
+    agent: "support-bot",
+    user_id: "alice",
+    session_id: "s1",
+    content_sha256: "abc",
+  };
+
+  async function verifyBody(detail: MemoryDetail, revoke = false): Promise<Record<string, unknown>> {
+    vi.stubGlobal("localStorage", {
+      getItem: vi.fn(() => null),
+      setItem: vi.fn(),
+      removeItem: vi.fn(),
+      clear: vi.fn(),
+      key: vi.fn(() => null),
+      length: 0,
+    });
+    const fetchMock = vi.fn(
+      async (..._args: Parameters<typeof fetch>): Promise<Response> =>
+        new Response(JSON.stringify({ found: true, changed: true }), { status: 200 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const id = rowIdentity({ org: "dev", namespace: "local", agent: "loom-ui" }, detail);
+    await verifyMemory(id, "deploy/freeze", { revoke, ifMatchSha256: detail.content_sha256 });
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(url).toBe("/v1/memory.verify");
+    return JSON.parse(String(init?.body));
+  }
+
+  // The hash names one row's content: the call addresses that row, not the caller's own.
+  it("sends the hash of the content shown, at the row's own agent, user and session", async () => {
+    expect(await verifyBody(row)).toEqual({
+      consumer: "loom-ui",
+      org: "dev",
+      namespace: "local",
+      agent: "support-bot",
+      user_id: "alice",
+      session_id: "s1",
+      memory_key: "deploy/freeze",
+      revoke: false,
+      if_match_sha256: "abc",
+    });
+    expect(await verifyBody(row, true)).toMatchObject({ revoke: true, if_match_sha256: "abc" });
+  });
+
+  it("sends no precondition when the read carried no hash", async () => {
+    const body = await verifyBody({ ...row, user_id: undefined, session_id: undefined, content_sha256: undefined });
+    expect(body).not.toHaveProperty("if_match_sha256");
+    expect(body).toMatchObject({ agent: "support-bot", user_id: "-", session_id: "-" });
   });
 });
 
@@ -206,6 +315,63 @@ describe("the inspector's section reads", () => {
       if (i % 2 === 0) expect(body).toMatchObject({ agent: "claude-code", user_id: "ada", session_id: "-" });
       else expect(body).not.toHaveProperty("user_id");
     }
+  });
+
+  // A server that does not read `cursor` answers the newest versions again: appended as a
+  // next page they would be a second copy of the rows already shown.
+  it("memoryHistory fails a read whose cursor the server did not read", async () => {
+    vi.stubGlobal("localStorage", {
+      getItem: vi.fn(() => null),
+      setItem: vi.fn(),
+      removeItem: vi.fn(),
+      clear: vi.fn(),
+      key: vi.fn(() => null),
+      length: 0,
+    });
+    const newest = [
+      { version: 2, value: "b" },
+      { version: 1, value: "a" },
+    ];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ rows: newest, ignored_args: ["cursor"] }), { status: 200 })),
+    );
+    const { memoryHistory } = await import("./api");
+    const id = { org: "dev", namespace: "team", agent: "loom-ui" };
+    await expect(memoryHistory(id, "k", 20, { cursor: "c1" })).rejects.toThrow(/cursor/);
+    // The same answer to a read that sent no cursor names nothing the read asked for.
+    await expect(memoryHistory(id, "k", 20)).resolves.toMatchObject({ rows: newest });
+  });
+});
+
+describe("the change list's read", () => {
+  // Fails when a bound or an agent that was not chosen is sent (the server refuses an
+  // empty one), or when a chosen one is dropped and the list is the whole namespace's.
+  it("memoryChanges sends until and agent only when given", async () => {
+    const fetchMock = vi.fn(
+      async (..._args: Parameters<typeof fetch>): Promise<Response> =>
+        new Response(JSON.stringify({ changes: [] }), { status: 200 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const { memoryChanges } = await import("./api");
+    const id = { org: "dev", namespace: "team", agent: "loom-ui" };
+    const since = "2029-12-01T00:00:00Z";
+    const until = "2029-12-31T23:59:59.999Z";
+    await memoryChanges(id, since);
+    await memoryChanges({ ...id, user_id: "u1", session_id: "s1" }, since);
+    await memoryChanges(id, since, { until: "", agent: "" });
+    await memoryChanges(id, since, { until, agent: "support-bot", kinds: ["deleted"], cursor: "c-2" });
+    const bodies = fetchMock.mock.calls.map(([url, init]) => {
+      const { consumer: _, ...body } = JSON.parse(String(init?.body));
+      return [url, body];
+    });
+    const bare = { org: "dev", namespace: "team", since, limit: 200 };
+    expect(bodies).toEqual([
+      ["/v1/memory.changes", bare],
+      ["/v1/memory.changes", { ...bare, user_id: "u1", session_id: "s1" }],
+      ["/v1/memory.changes", bare],
+      ["/v1/memory.changes", { ...bare, until, agent: "support-bot", kinds: ["deleted"], cursor: "c-2" }],
+    ]);
   });
 });
 

@@ -1,0 +1,144 @@
+# The code-index fleet. The rules group by tier, or not at all: a tenant's own failure
+# (owner tenant) never pages, and each rule fires only above a fleet-relative floor of entries
+# and, for failures, orgs, so one tenant's entries stay on the dashboard and in its
+# code.repos tier_health. Every replica exports the same counts, so the rules take the
+# max across instances.
+groups:
+  - name: loom-code-tiers
+    rules:
+      - alert: LoomCodeTiersFailing
+        expr: |
+          max by (tier) (sum without (severity, kind, owner) (loom_code_tiers_failing{job="__JOB__",owner=~"operator|shared"})) >= __CODE_TIER_MIN_ENTRIES__
+          and max by (tier) (sum without (severity, kind, owner) (loom_code_tiers_failing{job="__JOB__",owner=~"operator|shared"}))
+            / max by (tier) (loom_code_tier_entries{job="__JOB__"}) > __CODE_TIER_FAILING_RATIO__
+          and max by (tier) (loom_code_tiers_failing_orgs{job="__JOB__"})
+            >= clamp_max(max by (tier) (loom_code_tier_orgs{job="__JOB__"}), __CODE_TIER_FAILING_MIN_ORGS__)
+        for: 15m
+        labels:
+          severity: warning
+          job: __JOB__
+        annotations:
+          summary: "{{ $value }} entries are failing the {{ $labels.tier }} code-index tier for operator-side or shared causes"
+          description: "Failing entries across several orgs point at a host, the egress path, a git proxy credential or an indexer image. The code plane dashboard's failing-tiers tile splits them by kind and owner; /v1/health (code_tier_failing) and code.repos tier_health give each entry's fix."
+          runbook_url: __RUNBOOK_URL__#loomcodetiersfailing
+      - alert: LoomCodeTiersFailingRose
+        expr: |
+          max by (tier) (sum without (severity, kind, owner) (loom_code_tiers_failing{job="__JOB__",owner=~"operator|shared"}))
+            - max by (tier) (sum without (severity, kind, owner) (loom_code_tiers_failing{job="__JOB__",owner=~"operator|shared"} offset 1h))
+            >= clamp_min(max by (tier) (loom_code_tier_entries{job="__JOB__"}) * __CODE_TIER_FAILING_RISE_RATIO__, __CODE_TIER_MIN_ENTRIES__)
+          and max by (tier) (loom_code_tiers_failing_orgs{job="__JOB__"})
+            >= clamp_max(max by (tier) (loom_code_tier_orgs{job="__JOB__"}), __CODE_TIER_FAILING_MIN_ORGS__)
+        for: 15m
+        labels:
+          severity: warning
+          job: __JOB__
+        annotations:
+          summary: "{{ $value }} more entries are failing the {{ $labels.tier }} code-index tier than an hour ago"
+          description: "A correlated new failure across orgs. The code plane dashboard's failing-tiers tile splits them by kind and owner; /v1/health (code_tier_failing) and code.repos tier_health give each entry's fix."
+          runbook_url: __RUNBOOK_URL__#loomcodetiersfailingrose
+      - alert: LoomCodeTiersFailingFarBehind
+        expr: |
+          max by (tier) (sum without (severity, kind, owner) (loom_code_tiers_failing{job="__JOB__",owner=~"operator|shared",severity="error"}))
+            >= clamp_min(max by (tier) (loom_code_tier_entries{job="__JOB__"}) * __CODE_TIER_FAILING_ERROR_RATIO__, __CODE_TIER_MIN_ENTRIES__)
+          and max by (tier) (loom_code_tiers_failing_orgs{job="__JOB__"})
+            >= clamp_max(max by (tier) (loom_code_tier_orgs{job="__JOB__"}), __CODE_TIER_FAILING_MIN_ORGS__)
+        for: 15m
+        labels:
+          severity: critical
+          job: __JOB__
+        annotations:
+          summary: "{{ $value }} entries failing the {{ $labels.tier }} code-index tier are far behind their branch"
+          description: "Each is failing and at least LOOM_CODE_TIER_FAILING_ERROR_LAG_COMMITS behind the fetched tip, so what the tier answers is far from the branch. The code plane dashboard's failing-tiers tile splits them by kind and owner; /v1/health (code_tier_failing) and code.repos tier_health give each entry's fix."
+          runbook_url: __RUNBOOK_URL__#loomcodetiersfailingfarbehind
+      - alert: LoomCodeTiersBehind
+        expr: |
+          max by (tier) (loom_code_tiers_behind{job="__JOB__"}) >= __CODE_TIER_MIN_ENTRIES__
+          and max by (tier) (loom_code_tiers_behind{job="__JOB__"})
+            / max by (tier) (loom_code_tiers_measured{job="__JOB__"}) > __CODE_TIER_BEHIND_RATIO__
+          and max by (tier) (loom_code_tiers_behind_orgs{job="__JOB__"})
+            >= clamp_max(max by (tier) (loom_code_tier_orgs{job="__JOB__"}), __CODE_TIER_FAILING_MIN_ORGS__)
+        for: 30m
+        labels:
+          severity: warning
+          job: __JOB__
+        annotations:
+          summary: "{{ $value }} entries are more than LOOM_CODE_STALE_AFTER_COMMITS behind on the {{ $labels.tier }} code-index tier"
+          description: "The tier is not keeping up with the branches it follows, with no failure recorded: a worker that stopped or falls behind its entries. code.status gives one entry's lag."
+          runbook_url: __RUNBOOK_URL__#loomcodetiersbehind
+      - alert: LoomCodeTierLagsUnmeasured
+        expr: |
+          max by (tier) (loom_code_tiers_unmeasured{job="__JOB__"}) >= __CODE_TIER_MIN_ENTRIES__
+          and max by (tier) (loom_code_tiers_unmeasured{job="__JOB__"})
+            / max by (tier) (loom_code_tier_entries{job="__JOB__"}) > __CODE_TIER_UNMEASURED_RATIO__
+          and max by (tier) (loom_code_tiers_unmeasured_orgs{job="__JOB__"})
+            >= clamp_max(max by (tier) (loom_code_tier_orgs{job="__JOB__"}), __CODE_TIER_FAILING_MIN_ORGS__)
+        for: 30m
+        labels:
+          severity: warning
+          job: __JOB__
+        annotations:
+          summary: "{{ $value }} entries running the {{ $labels.tier }} code-index tier have no known lag"
+          description: "The ingest pass has not fetched them within two of its passes: it falls behind its entries, their fetches fail, or nothing runs it. Check the code_ingest worker in /v1/admin/workers.status."
+          runbook_url: __RUNBOOK_URL__#loomcodetierlagsunmeasured
+      # Each process sums the last runs of the entries it runs (in Postgres mode, a workers
+      # pod's shard): an active sweep past 3.5 hours for a working day means the pod's
+      # entries wait that long between runs, and another workers pod would split them.
+      - alert: LoomCodeTierSweepHigh
+        expr: |
+          max by (tier) (loom_code_tier_sweep_seconds{job="__JOB__",scope="active"}) > 12600
+        for: 8h
+        labels:
+          severity: warning
+          job: __JOB__
+        annotations:
+          summary: "One sweep of the {{ $labels.tier }} code-index tier takes {{ $value }} s on a workers pod"
+          description: "The entries that ran in the last 7 days wait that long between runs of the tier. In Postgres mode, add workers pods (workers.replicaCount): each runs the entries it owns."
+          runbook_url: __RUNBOOK_URL__#loomcodetiersweephigh
+      # The bytes used on a workers pod's mirror disk plus the most one lost peer would hand
+      # it (`heir` is the pod's host, `instance` its host:pid), over the disk's size.
+      - alert: LoomCodeMirrorClaimFilling
+        expr: |
+          (
+            max by (pod) (label_replace(loom_code_mirror_bytes{job="__JOB__",heir="all"}, "pod", "$1", "instance", "(.+):[0-9]+"))
+            + (
+              max by (pod) (label_replace(loom_code_mirror_bytes{job="__JOB__",heir!="all"}, "pod", "$1", "heir", "(.+)"))
+              or 0 * max by (pod) (label_replace(loom_code_mirror_bytes{job="__JOB__",heir="all"}, "pod", "$1", "instance", "(.+):[0-9]+"))
+            )
+          )
+          / max by (pod) (label_replace(loom_code_mirror_disk_bytes{job="__JOB__"}, "pod", "$1", "instance", "(.+):[0-9]+"))
+          > 0.8
+        for: 30m
+        labels:
+          severity: warning
+          job: __JOB__
+        annotations:
+          summary: "{{ $labels.pod }}'s git mirrors would pass 80% of its disk after one workers pod is lost"
+          description: "Its mirrors plus the most one other workers pod would hand it pass 80% of its claim. Grow the claim (it grows online) or add workers pods."
+          runbook_url: __RUNBOOK_URL__#loomcodemirrorclaimfilling
+      - alert: LoomMemoryCodeLinksBehindRose
+        expr: |
+          max(loom_memory_code_link_repos_behind{job="__JOB__"}) - max(loom_memory_code_link_repos_behind{job="__JOB__"} offset 1h)
+            >= clamp_min(max(loom_memory_code_link_repos{job="__JOB__"}) * __CODE_LINKS_BEHIND_RISE_RATIO__, __CODE_TIER_MIN_ENTRIES__)
+        for: 15m
+        labels:
+          severity: warning
+          job: __JOB__
+        annotations:
+          summary: "{{ $value }} more repositories' memory links trail their indexed head than an hour ago"
+          description: "The memory link pass is failing, cut or skipped, so memories keep the link states of older commits. /v1/health (memory_links_behind) names the cause."
+          runbook_url: __RUNBOOK_URL__#loommemorycodelinksbehindrose
+      # Entries whose last content reconciliation found more stale paths than one pass
+      # heals: their function rows carry stale line numbers though every lag reads 0.
+      - alert: LoomCodeContentDrift
+        expr: |
+          max(loom_code_entries_with_stale_files{job="__JOB__"}) >= __CODE_TIER_MIN_ENTRIES__
+          and max(loom_code_entries_with_stale_files{job="__JOB__"})
+            / max(loom_code_tier_entries{job="__JOB__",tier="ingest"}) > __CODE_TIER_BEHIND_RATIO__
+        for: 3h
+        labels:
+          severity: warning
+          job: __JOB__
+        annotations:
+          summary: "{{ $value }} code-index entries have more stale paths than a reconcile pass heals"
+          description: "Content drifts faster than the hourly reconcile repairs it, or the heal fails, so positional answers (code.symbol lines, code.enclosing) are wrong for those files. The code plane dashboard's stale-files tile tracks it; loom code reconcile lists an entry's stale paths."
+          runbook_url: __RUNBOOK_URL__#loomcodecontentdrift

@@ -169,6 +169,14 @@ def codec_clause(dim: int, chain: str | None) -> str:
     return f"CODEC({inner})"
 
 
+def vector_column_re(col: str) -> re.Pattern[str]:
+    """A vector column's declaration in a migration's `CREATE`: its type, its DEFAULT
+    (group 1) and any plain `CODEC(...)`."""
+    return re.compile(
+        rf"`{re.escape(col)}`\s+Array\((?:Float32|BFloat16)\)((?:\s+DEFAULT\s+[^,\n]*?)?)(?:\s+CODEC\([^)]*\))?(?=\s*,|\s*\n|\s*\))"
+    )
+
+
 def rewrite_statement(stmt: str, dim: int) -> str | None:
     """The statement to run instead of `stmt` — `stmt` itself when it does
     not touch a coded table's vector column, `None` when it must be skipped."""
@@ -177,11 +185,8 @@ def rewrite_statement(stmt: str, dim: int) -> str | None:
         cols, chain = CODED_TABLES[m.group(1)]
         out = stmt
         for col in cols:
-            pat = re.compile(
-                rf"`{re.escape(col)}`\s+Array\((?:Float32|BFloat16)\)((?:\s+DEFAULT\s+[^,\n]*?)?)(?:\s+CODEC\([^)]*\))?(?=\s*,|\s*\n|\s*\))"
-            )
             replacement = f"`{col}` Array(BFloat16)\\1 {codec_clause(dim, chain)}"
-            out = pat.sub(replacement, out, count=1)
+            out = vector_column_re(col).sub(replacement, out, count=1)
         return out
     m = _ALTER_RE.search(stmt)
     if m and m.group(1) in CODED_TABLES:

@@ -1,0 +1,9 @@
+{
+  "name": "weekly account report",
+  "situation": "The weekly account report is due.",
+  "steps": [
+    "Ask Loom what an active account is and use the definition only when the hit is governed.",
+    "Read the week's numbers from the numbers source, never from Loom.",
+    "Report the account count, then the active rate from the column the definition names."
+  ]
+}

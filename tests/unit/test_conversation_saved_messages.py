@@ -13,8 +13,6 @@ from server.knowledge.api.models_conversations import (
     ConversationListSavedMessagesInput,
     ConversationSavedStatusInput,
     ConversationSaveMessageInput,
-    ConversationSearchInput,
-    ConversationSearchOutput,
     ConversationSearchSavedMessagesInput,
     ConversationUnsaveMessageInput,
 )
@@ -28,6 +26,15 @@ def _saved_write_leases(monkeypatch):
     from tests.unit.claims_fake import held_leases
 
     held_leases(monkeypatch)
+
+
+@pytest.fixture(autouse=True)
+def _every_session(monkeypatch):
+    """These tests are not about session reach: the caller reads every session."""
+    from server.knowledge.app import conversations as app
+    from tests.unit.session_reach_fakes import every_session
+
+    monkeypatch.setattr(app, "session_reach", every_session)
 
 
 _TS = datetime(2026, 1, 1)
@@ -404,145 +411,50 @@ async def test_a_transcript_embedding_landing_after_a_save_is_flagged(
 async def test_saved_message_search_has_a_user_and_selection_boundary(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from server.knowledge.app import conversations
+    """Session search over the saved turns of one user in one namespace; its hits keep
+    the saved-message shape."""
+    from server.knowledge.app import conversations, session_search
+    from server.knowledge.domain.session_refs import SessionHit
 
-    captured: dict[str, Any] = {}
+    captured: list[Any] = []
 
-    async def fake_search(
-        input: ConversationSearchInput, *, saved_only: bool
-    ) -> ConversationSearchOutput:
-        captured["input"] = input
-        captured["saved_only"] = saved_only
-        return ConversationSearchOutput(hits=[])
+    async def fake_search(q: Any) -> Any:
+        captured.append(q)
+        hit = SessionHit(
+            namespace="n",
+            session_id="c-1",
+            msg_id="m-1",
+            content_hash=1,
+            said="assistant",
+            ts=_TS,
+            writer="",
+            source="conversation",
+            match="both",
+            excerpt="…the saved answer…",
+        )
+        return session_search.SessionPage(hits=[hit])
 
-    async def fake_lexical(*args: Any, **kw: Any) -> list[dict[str, Any]]:
-        captured["lexical"] = (args, kw)
-        return []
-
-    from server.knowledge.store import conversations as conversation_repo
-
-    monkeypatch.setattr(conversations, "_search_conversations", fake_search)
-    monkeypatch.setattr(conversation_repo, "lexical_saved_messages", fake_lexical)
+    monkeypatch.setattr(session_search, "search", fake_search)
     out = await conversations.handle_conversation_search_saved_messages(
         ConversationSearchSavedMessagesInput(
             org="o", namespace="n", agent="client", user_id="u-1", query="saved answer"
         )
     )
-
-    request = captured["input"]
-    assert captured["saved_only"] is True
-    assert request.user_id == "u-1"
-    assert request.run_id is None
-    assert request.namespace_scope == "this"
-    args, kw = captured["lexical"]
-    assert args[:4] == ("o", "n", "client", ["saved", "answer"])
-    assert kw["user_id"] == "u-1"
-    assert kw["scope"].narrowed is False
-    assert out.hits == []
-
-
-def _hit(mid: str, excerpt: str = "x") -> Any:
-    from server.knowledge.api.models_conversations import _SavedMessageHit
-
-    return _SavedMessageHit(
-        conversation_id="c",
-        message_id=mid,
-        role="user",
-        content_excerpt=excerpt,
-        ts=datetime(2026, 1, 1),
-    )
-
-
-def test_fusion_rewards_a_message_both_legs_found_and_keeps_the_lexical_excerpt() -> None:
-    from server.knowledge.app.conversations import _fuse_saved
-
-    fused = _fuse_saved(
-        [_hit("a"), _hit("b", "opening"), _hit("c")],
-        [_hit("b", "…the matched words…"), _hit("d")],
-        top_k=3,
-        w_lex=1.0,
-    )
-    assert [h.message_id for h in fused] == ["b", "a", "d"]
-    assert fused[0].content_excerpt == "…the matched words…"
-
-
-def test_fusion_with_no_lexical_weight_keeps_the_semantic_order() -> None:
-    from server.knowledge.app.conversations import _fuse_saved
-
-    fused = _fuse_saved([_hit("a"), _hit("b")], [_hit("b"), _hit("z")], top_k=3, w_lex=0.0)
-    assert [h.message_id for h in fused][:2] == ["a", "b"]
-
-
-def test_fusion_ties_keep_the_semantic_order() -> None:
-    from server.knowledge.app.conversations import _fuse_saved
-
-    fused = _fuse_saved([_hit("a"), _hit("b")], [_hit("b"), _hit("a")], top_k=2, w_lex=1.0)
-    assert [h.message_id for h in fused] == ["a", "b"]
-
-
-@pytest.mark.parametrize("top_k", [1, 200])
-async def test_hybrid_search_ranks_agreement_below_each_legs_first_hit(
-    monkeypatch: pytest.MonkeyPatch,
-    top_k: int,
-) -> None:
-    from server.knowledge.api.models_conversations import _ConversationHit
-    from server.knowledge.app import conversations
-    from server.knowledge.store import conversations as conversation_repo
-
-    async def semantic(request: Any, *, saved_only: bool) -> ConversationSearchOutput:
-        return ConversationSearchOutput(
-            hits=[
-                _ConversationHit(
-                    thread_id="c",
-                    msg_id=mid,
-                    role="user",
-                    content_excerpt=mid,
-                    ts=datetime(2026, 1, 1),
-                )
-                for mid in [*[f"semantic-{i}" for i in range(top_k)], "agreement"][: request.top_k]
-            ]
-        )
-
-    async def lexical(*args: Any, **kw: Any) -> list[dict[str, Any]]:
-        return [
-            dict(thread_id="c", msg_id=mid, role="user", content=mid, saved_at=datetime(2026, 1, 1))
-            for mid in [*[f"lexical-{i}" for i in range(top_k)], "agreement"][: kw["limit"]]
-        ]
-
-    monkeypatch.setattr(conversations, "_search_conversations", semantic)
-    monkeypatch.setattr(conversation_repo, "lexical_saved_messages", lexical)
-    out = await conversations.handle_conversation_search_saved_messages(
-        ConversationSearchSavedMessagesInput(
-            org="o",
-            namespace="n",
-            agent="a",
-            user_id="u",
-            query="term",
-            top_k=top_k,
-        )
-    )
-    assert "agreement" in [h.message_id for h in out.hits]
-    assert len(out.hits) == top_k
-
-
-def test_snippet_centres_a_deep_match_and_keeps_an_early_one_at_the_start() -> None:
-    from server.knowledge.app.conversations import _snippet
-
-    deep = "filler " * 400 + "ticket INC-48213 closed"
-    out = _snippet(deep, ["inc"])
-    assert out.startswith("…") and "INC-48213" in out
-    early = "INC-48213 opens the message " + "filler " * 100
-    assert _snippet(early, ["inc"]).startswith("INC-48213")
+    [q] = captured
+    assert (q.saved_only, q.user_id, q.namespaces, q.agent) == (True, "u-1", ["n"], "client")
+    assert (q.run_id, q.thread_id, q.mine, q.mode) == (None, None, False, "hybrid")
+    assert q.scope.narrowed is False
+    [hit] = out.hits
+    assert (hit.conversation_id, hit.message_id, hit.role) == ("c-1", "m-1", "assistant")
+    assert hit.content_excerpt == "…the saved answer…"
 
 
 @pytest.mark.asyncio
 async def test_the_saved_message_cuts_follow_a_live_excerpt_length(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A saved listing's excerpt and a lexical hit's snippet read
-    conversation_search_excerpt_chars per call."""
+    """A saved listing's excerpt reads conversation_search_excerpt_chars per call."""
     from server.knowledge.app import conversations
-    from server.knowledge.app.conversations import _snippet
     from server.knowledge.domain.conversations import LISTED_MARGIN_CHARS
     from server.knowledge.store import conversations as conversation_repo
     from server.settings import settings
@@ -568,8 +480,6 @@ async def test_the_saved_message_cuts_follow_a_live_excerpt_length(
     )
     assert [r.content_excerpt for r in out.rows] == ["x" * 12 + "…"]
     assert listed == [12 + LISTED_MARGIN_CHARS]
-    window = _snippet("filler " * 400 + "ticket INC-48213 closed", ["inc"])
-    assert window.startswith("…") and len(window.strip("…")) == 12
 
 
 def test_saved_message_ops_are_registered_with_their_roles() -> None:
@@ -794,52 +704,6 @@ async def test_saved_status_answers_in_the_order_asked_without_repeats(
         )
     )
     assert out.saved == ["m-3", "m-1"]
-
-
-@pytest.mark.asyncio
-async def test_the_keyword_leg_holds_back_a_saved_message_that_reads_as_a_credential(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A message an earlier build saved with a key in it is never a keyword hit; the leg
-    asks for spare rows so the page is not left short."""
-    from server.knowledge.app import conversations
-    from server.knowledge.store import conversations as conversation_repo
-    from server.memory.domain.sensitivity import HELD_MARGIN
-
-    at = datetime(2026, 1, 1, 12, 0, 0)
-    asked: list[int] = []
-
-    def row(mid: str, content: str) -> dict[str, Any]:
-        return {
-            "thread_id": "c-1",
-            "msg_id": mid,
-            "role": "user",
-            "content": content,
-            "saved_at": at,
-        }
-
-    async def fake_lexical(*_a: Any, limit: int, **_kw: Any) -> list[dict[str, Any]]:
-        asked.append(limit)
-        return [
-            row("m-key", f"deploy key {OPENAI_KEY}"),
-            row("m-1", "deploy notes"),
-            row("m-2", "deploy"),
-        ]
-
-    monkeypatch.setattr(conversation_repo, "lexical_saved_messages", fake_lexical)
-    out = await conversations.handle_conversation_search_saved_messages(
-        ConversationSearchSavedMessagesInput(
-            org="o",
-            namespace="n",
-            agent="client",
-            user_id="u-1",
-            query="deploy",
-            search_mode="lexical",
-            top_k=2,
-        )
-    )
-    assert [h.message_id for h in out.hits] == ["m-1", "m-2"]
-    assert asked == [2 + HELD_MARGIN]
 
 
 @pytest.mark.asyncio

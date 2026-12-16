@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Button } from "@clickhouse/click-ui/Button";
 import {
+  discardModelConfiguration,
   getModelStatus,
   resetModelConfiguration,
   retryModelConfiguration,
@@ -9,7 +10,7 @@ import {
   type ModelStatus,
 } from "../api/models";
 import { ModelsForm } from "./ModelsForm";
-import { Alert, Loading } from "../components/ui";
+import { Alert, Loading, Summary } from "../components/ui";
 import { errorLine } from "../lib/errorWords";
 
 const PHASES: Record<string, string> = {
@@ -22,6 +23,8 @@ const PHASES: Record<string, string> = {
   activate: "Turning on the new model",
 };
 const ORDER = Object.keys(PHASES);
+// By these steps every live table holds the new vectors: only a retry can finish.
+const switched = (phase: unknown) => phase === "cleanup" || phase === "activate";
 
 function RebuildProgress({ pending }: { pending: NonNullable<ModelStatus["pending"]> }) {
   const { phase, rows_done: rows, table_index: index, table_count: tables } = pending.progress;
@@ -42,10 +45,13 @@ function RebuildProgress({ pending }: { pending: NonNullable<ModelStatus["pendin
         <p>
           The rebuild stopped{step >= 0 ? ` at “${PHASES[phase as string].toLowerCase()}”` : ""}. Agent requests stay
           paused and stored data is kept. Retry resumes from the last checkpoint.
+          {switched(phase)
+            ? " Stored vectors already use the new model, so only a retry can finish this change."
+            : " Discard keeps the models in force and resumes agent requests."}
         </p>
       )}
       <details className="mt-2 text-sm text-text-muted">
-        <summary>Technical details</summary>
+        <Summary>Technical details</Summary>
         {pending.error_code && <p>error: {pending.error_code}</p>}
         {Object.entries(pending.progress).map(([name, value]) => (
           <p key={name}>
@@ -59,11 +65,15 @@ function RebuildProgress({ pending }: { pending: NonNullable<ModelStatus["pendin
 
 export function ModelsSettings() {
   const [status, setStatus] = useState<ModelStatus | null>(null);
+  // A load error clears on the next good poll; an action's refusal stays until the next action.
+  const [loadError, setLoadError] = useState("");
   const [error, setError] = useState("");
   const [reload, setReload] = useState(0);
   const [resetting, setResetting] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
   const [retrying, setRetrying] = useState(false);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [discarding, setDiscarding] = useState(false);
   // Outlives the form, which remounts on the new version.
   const [saved, setSaved] = useState(false);
   useEffect(() => {
@@ -76,10 +86,12 @@ export function ModelsSettings() {
         const next = await getModelStatus(controller.signal);
         if (!controller.signal.aborted) {
           setStatus(next);
-          setError("");
+          // The confirmation clears once a poll sees the change no longer failed.
+          if (next.pending?.state !== "failed") setConfirmDiscard(false);
+          setLoadError("");
         }
       } catch (e) {
-        if (!controller.signal.aborted) setError(`Couldn't load model settings: ${errorLine(e, { read: true })}`);
+        if (!controller.signal.aborted) setLoadError(`Couldn't load model settings: ${errorLine(e, { read: true })}`);
       } finally {
         loading = false;
       }
@@ -94,8 +106,8 @@ export function ModelsSettings() {
     };
   }, [reload]);
   if (!status)
-    return error ? (
-      <Alert role="alert" state="danger" size="small" text={error} />
+    return loadError ? (
+      <Alert role="alert" state="danger" size="small" text={loadError} />
     ) : (
       <Loading label="Loading model settings" />
     );
@@ -106,6 +118,7 @@ export function ModelsSettings() {
         {status.source === "dashboard" ? "saved dashboard settings" : "server environment"}. Saved dashboard settings
         take precedence over environment defaults.
       </p>
+      {loadError && <Alert role="alert" state="danger" size="small" text={loadError} />}
       {error && <Alert role="alert" state="danger" size="small" text={error} />}
       {status.source === "dashboard" && !status.pending && (
         <div className="rounded-lg border border-border p-4">
@@ -126,6 +139,7 @@ export function ModelsSettings() {
                   onClick={async () => {
                     if (resetting) return;
                     setResetting(true);
+                    setError("");
                     try {
                       await resetModelConfiguration(status.version);
                       setConfirmReset(false);
@@ -160,31 +174,93 @@ export function ModelsSettings() {
                 The new embedding model is not active until its rebuild completes. Existing source data is retained.
               </p>
               <RebuildProgress pending={status.pending} />
-              {status.pending.state === "failed" && (
-                <Button
-                  type="primary"
-                  htmlType="button"
-                  loading={retrying}
-                  className="mt-3"
-                  onClick={async () => {
-                    if (!status.pending || retrying) return;
-                    setRetrying(true);
-                    try {
-                      await retryModelConfiguration(status.pending.config_id);
-                      setReload((value) => value + 1);
-                    } catch (e) {
-                      setError(`Couldn't retry the rebuild: ${errorLine(e)}`);
-                    } finally {
-                      setRetrying(false);
-                    }
-                  }}
-                >
-                  Retry rebuild
-                </Button>
-              )}
+              {status.pending.state === "failed" &&
+                (confirmDiscard && !switched(status.pending.progress.phase) ? (
+                  <div className="mt-3">
+                    <p>
+                      Loom keeps the models in force, removes this rebuild's temporary tables and resumes agent
+                      requests. Keys entered with this change are not kept.
+                    </p>
+                    <div className="mt-3 flex flex-wrap gap-2">
+                      <Button
+                        type="secondary"
+                        htmlType="button"
+                        disabled={discarding}
+                        onClick={() => setConfirmDiscard(false)}
+                      >
+                        Cancel
+                      </Button>
+                      <Button
+                        type="danger"
+                        htmlType="button"
+                        loading={discarding}
+                        onClick={async () => {
+                          if (!status.pending || discarding) return;
+                          setDiscarding(true);
+                          setError("");
+                          try {
+                            await discardModelConfiguration(status.pending.config_id);
+                            setConfirmDiscard(false);
+                            setReload((value) => value + 1);
+                          } catch (e) {
+                            setError(`Couldn't discard the change: ${errorLine(e)}`);
+                          } finally {
+                            setDiscarding(false);
+                          }
+                        }}
+                      >
+                        Confirm discard
+                      </Button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <Button
+                      type="primary"
+                      htmlType="button"
+                      loading={retrying}
+                      onClick={async () => {
+                        if (!status.pending || retrying) return;
+                        setRetrying(true);
+                        setError("");
+                        try {
+                          await retryModelConfiguration(status.pending.config_id);
+                          setReload((value) => value + 1);
+                        } catch (e) {
+                          setError(`Couldn't retry the rebuild: ${errorLine(e)}`);
+                        } finally {
+                          setRetrying(false);
+                        }
+                      }}
+                    >
+                      Retry rebuild
+                    </Button>
+                    {!switched(status.pending.progress.phase) && (
+                      <Button type="secondary" htmlType="button" onClick={() => setConfirmDiscard(true)}>
+                        Discard change
+                      </Button>
+                    )}
+                  </div>
+                ))}
             </>
           }
         />
+      ) : status.llm_provider === "vertex" ? (
+        <div className="space-y-3">
+          <h2>Models &amp; keys</h2>
+          <Alert
+            role="status"
+            state="info"
+            size="medium"
+            text={
+              <>
+                <strong>Vertex AI · {status.llm_model}</strong>
+                <p>Embedding model: {status.embedding_model}</p>
+                <p>Configure Vertex AI and the embedding model in the server environment.</p>
+              </>
+            }
+          />
+        </div>
       ) : (
         <>
           {saved && (

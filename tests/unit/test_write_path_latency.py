@@ -23,6 +23,9 @@ from server.memory.app import update as update_mod
 from server.memory.domain.conflicts import ConflictResult
 from tests.unit.test_memory_update_conflict import _ID_A, _input, _row, wired  # noqa: F401
 
+# The real projection, before a fixture replaces it.
+_PROJECT_FAIL_OPEN = set_commit._project_set_entities_fail_open
+
 # ---- after_write -------------------------------------------------------------
 
 
@@ -96,6 +99,7 @@ def post_insert(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(set_commit, "_project_set_entities_fail_open", _project)
     monkeypatch.setattr(ks, "supersede_same_key_rows", _supersede)
     monkeypatch.setattr(audit, "emit", _emit)
+    monkeypatch.setattr(audit, "emit_strict", _emit)
     monkeypatch.setattr(after_write, "schedule", _schedule)
     from server.memory.store import graph_projections
 
@@ -115,16 +119,24 @@ def _set_input(value: str = "Alice deploys Project Phoenix on Tuesday") -> Any:
 async def _post_insert(
     value: str = "Alice deploys Project Phoenix on Tuesday", revised: bool = False
 ) -> None:
+    w = set_commit._SetWrite(
+        input=_set_input(value),
+        version=1,
+        retyped_from="",
+        existing=None,
+        expires_at=None,
+        memory_id="m1",
+        new_sha="sha",
+        source_class="asserted",
+        writer_actor="u",
+        had_existing_row=revised,
+    )
     await set_commit._set_post_insert(
-        _set_input(value),
+        w,
         ch=object(),
         cfg=type("Cfg", (), {"policy": "newest_wins"})(),
-        memory_id="m1",
-        content_sha256="sha",
-        source_class="asserted",
         verdict="clear",
-        actor="u",
-        revised=revised,
+        project=True,
     )
 
 
@@ -182,6 +194,330 @@ async def test_a_plain_insert_projects_its_edges_as_an_embedded_write_does(
     await after_write.drain(timeout_s=1.0)
     assert seen["project_kw"]["wait_visible"] is True
     assert seen["project_kw"]["content_sha256"] == "sha"
+    # On ClickHouse every write answers once its row is in.
+    assert seen["project_kw"]["answered_at_commit"] is False
+
+
+# A write that answers at its commit (no relations, a revision too) never sees its flush
+# pending.
+_GRAPH_CASES = [
+    (revised, relations, flush)
+    for revised in (True, False)
+    for relations in (True, False)
+    for flush in ("landed", "pending")
+    if relations or flush == "landed"
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revised,relations,flush", _GRAPH_CASES)
+async def test_under_postgres_a_write_projects_its_graph_after_its_flush(
+    post_insert, monkeypatch, revised, relations, flush
+) -> None:
+    # Every edge close judges a pair by the rows in `loom.memory`. A write without
+    # relations, a revision too, answers at its commit and its projection waits for the
+    # flush; one with relations waits for its flush before answering. Past its lease each
+    # projects all the same.
+    from types import SimpleNamespace
+
+    from server.core import pg_lease
+    from server.memory.api.models_crud import MemorySetInput
+    from server.memory.store import pg_publish
+    from server.settings import settings
+
+    seen, gate = post_insert
+    gate.set()
+    stated: list[str] = []
+    waited: list[bool] = []
+
+    async def _commit(*_: Any, **__: Any) -> Any:
+        return SimpleNamespace()
+
+    async def _publish(*_: Any, wait: bool, **__: Any) -> None:
+        waited.append(wait)
+        if flush == "pending":
+            raise pg_lease.PublicationPending()
+
+    async def _relations(*_: Any, **__: Any) -> None:
+        stated.append("relations")
+
+    async def _nothing(*_: Any, **__: Any) -> None:
+        return None
+
+    monkeypatch.setattr(settings, "storage_authority", "postgres")
+    monkeypatch.setattr(set_commit, "commit_set_rows", _commit)
+    monkeypatch.setattr(pg_publish, "publish", _publish)
+    monkeypatch.setattr(set_commit, "_announce_set", _nothing)
+    monkeypatch.setattr(set_commit, "project_stated_relations", _relations)
+    w = set_commit._SetWrite(
+        input=MemorySetInput(
+            org="o",
+            namespace="n",
+            agent="a",
+            memory_key="k",
+            value="Alice works with Bob",
+            relations=[("alice", "works_with", "bob")] if relations else [],
+        ),
+        version=2,
+        retyped_from="",
+        existing=None,
+        expires_at=None,
+        new_sha="sha",
+        memory_row={"version": 2},
+        memory_id="m1",
+        had_existing_row=revised,
+    )
+    await asyncio.wait_for(set_commit._set_plain_insert(w, object()), timeout=1.0)
+    await after_write.drain(timeout_s=1.0)
+    waits = relations
+    assert waited == [waits]
+    assert seen["project_kw"]["content_sha256"] == "sha"
+    assert seen["project_kw"]["answered_at_commit"] is not waits
+    assert stated == ["relations"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revised,relations,flush", _GRAPH_CASES)
+async def test_under_postgres_an_embedded_write_projects_its_graph_after_its_flush(
+    post_insert, monkeypatch, revised, relations, flush
+) -> None:
+    # A searchable type takes the embedded path. A write without relations, a revision too,
+    # answers at its commit and its projection waits for the flush; past its lease any other
+    # write projects its edges and its stated relations all the same. A revision's
+    # projection lands before the close of what it dropped, and the follow comes after both.
+    from server.core import pg_lease
+    from server.memory.api.models_crud import MemorySetInput
+    from server.memory.app import set_chunks
+    from server.settings import settings
+
+    seen, gate = post_insert
+    gate.set()
+    stated: list[str] = []
+
+    async def _relations(*_: Any, **__: Any) -> None:
+        stated.append("relations")
+        seen["order"].append("relations")
+
+    async def _no_chunks(*_: Any, **__: Any) -> int:
+        return 0
+
+    monkeypatch.setattr(settings, "storage_authority", "postgres")
+    monkeypatch.setattr(set_commit, "project_stated_relations", _relations)
+    monkeypatch.setattr(
+        set_commit, "follow_beside_response", lambda **_: seen["order"].append("follow")
+    )
+    monkeypatch.setattr(set_chunks, "write_set_chunks_fail_open", _no_chunks)
+    w = set_commit._SetWrite(
+        input=MemorySetInput(
+            org="o",
+            namespace="n",
+            agent="a",
+            memory_key="k",
+            value="Alice works with Bob",
+            relations=[("alice", "works_with", "bob")] if relations else [],
+        ),
+        version=2,
+        retyped_from="",
+        existing=None,
+        expires_at=None,
+        new_sha="sha",
+        memory_row={"version": 2},
+        memory_id="m1",
+        had_existing_row=revised,
+    )
+    waits = relations
+    if flush == "pending":
+        w.pending = pg_lease.PublicationPending()
+    cfg = type("Cfg", (), {"policy": "newest_wins"})()
+    clear = ConflictResult(verdict="clear", peers=[])
+    await asyncio.wait_for(set_commit._set_after_write(w, object(), cfg, clear, "", []), 1.0)
+    await after_write.drain(timeout_s=1.0)
+    assert seen["project_kw"]["content_sha256"] == "sha"
+    assert seen["project_kw"]["answered_at_commit"] is not waits
+    assert stated == ["relations"]
+    if revised:
+        graph = [step for step in seen["order"] if step in ("entities", "relations", "follow")]
+        assert graph == ["entities", "relations", "follow"]
+
+
+def _revision(*, relations: bool = False, restated: bool = False, memory_type: str = "note") -> Any:
+    """A memory.set over a live row of key `k`; `restated`: the same value and columns."""
+    from types import SimpleNamespace
+
+    from server.memory.api.models_crud import MemorySetInput
+
+    head = SimpleNamespace(
+        content_sha256="sha" if restated else "old",
+        status="active",
+        memory_type=memory_type,
+        tags=[],
+        expires_at=None,
+        confidence=1.0,
+        valid_at=None,
+        valid_to=None,
+        sensitivity="",
+        files=[],
+        source_resource_id="",
+        source_class="",
+    )
+    return set_commit._SetWrite(
+        input=MemorySetInput(
+            org="o",
+            namespace="n",
+            agent="a",
+            memory_key="k",
+            value="Alice works with Bob",
+            relations=[("alice", "works_with", "bob")] if relations else [],
+        ),
+        version=2,
+        retyped_from="",
+        existing=head,
+        expires_at=None,
+        new_sha="sha",
+        memory_row={
+            "org": "o",
+            "namespace": "n",
+            "version": 2,
+            "status": "active",
+            "memory_type": memory_type,
+            "confidence": 1.0,
+            "sensitivity": "",
+            "source_class": "",
+        },
+        memory_id="m1",
+        had_existing_row=True,
+        restated=restated,
+    )
+
+
+def _graph_steps(seen: dict[str, Any]) -> list[str]:
+    """The in-flight record, the projection and the close, in the order they ran."""
+    return [step for step in seen["order"] if step in ("begin", "entities", "close")]
+
+
+@pytest.fixture
+def owed_delivery(post_insert, monkeypatch: pytest.MonkeyPatch):
+    """Under Postgres, a commit whose delivery the lanes have not cleared until `cleared`
+    is set; `polled` is set once something reads whether it is still owed. The projection
+    blocks until `gate` is set, and the close of what a revision dropped appends "close"
+    to the order."""
+    import time
+    from types import SimpleNamespace
+
+    from server.memory.store import pg_memory
+    from server.settings import settings
+
+    seen, gate = post_insert
+    owed = SimpleNamespace(seen=seen, gate=gate, cleared=asyncio.Event(), polled=asyncio.Event())
+
+    async def _commit(*_: Any, **__: Any) -> Any:
+        deadline = time.monotonic() + 5
+        return pg_memory.Committed([], [], [("o", "n", 7)], [0], deadline=deadline)
+
+    async def _owing(*_: Any) -> bool:
+        owed.polled.set()
+        return not owed.cleared.is_set()
+
+    async def _close(*_: Any, revised: bool, **__: Any) -> None:
+        assert revised
+        seen["order"].append("close")
+
+    async def _nothing(*_: Any, **__: Any) -> None:
+        return None
+
+    monkeypatch.setattr(settings, "storage_authority", "postgres")
+    monkeypatch.setattr(set_commit, "commit_set_rows", _commit)
+    monkeypatch.setattr(pg_memory, "owing", _owing)
+    monkeypatch.setattr(set_commit, "_announce_set", _nothing)
+    monkeypatch.setattr(set_commit, "project_stated_relations", _close)
+    return owed
+
+
+@pytest.mark.asyncio
+async def test_under_postgres_a_revision_answers_before_its_delivery_clears(
+    owed_delivery,
+) -> None:
+    # A revision of the default shape answers at its commit. Its projection and the close of
+    # what it dropped run beside the answer once its publication lands, recorded in flight
+    # first so a walk waits for them.
+    owed = owed_delivery
+    owed.gate.set()
+    out = await asyncio.wait_for(set_commit._set_plain_insert(_revision(), None), timeout=1.0)
+    assert out.version == 2
+    assert _graph_steps(owed.seen) == ["begin"] and owed.seen["scope"] == ("o", "n")
+    owed.cleared.set()
+    await after_write.drain(timeout_s=1.0)
+    assert _graph_steps(owed.seen) == ["begin", "entities", "close"]
+    assert owed.seen["project_kw"]["answered_at_commit"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("relations", "head_type", "row_type"),
+    [(True, "note", "note"), (False, "profile", "profile"), (False, "profile", "semantic")],
+)
+async def test_under_postgres_relations_or_a_section_make_a_revision_wait(
+    owed_delivery, relations: bool, head_type: str, row_type: str
+) -> None:
+    # Its relations are stated over its row in `loom.memory`, and `profile.render` reads
+    # sections there with no barrier, so it would keep serving the section a write replaced:
+    # it answers once its publication lands.
+    owed = owed_delivery
+    owed.gate.set()
+    revision = _revision(relations=relations, memory_type=head_type)
+    revision.memory_row["memory_type"] = row_type
+    write = asyncio.create_task(set_commit._set_plain_insert(revision, None))
+    await asyncio.wait_for(owed.polled.wait(), timeout=1.0)
+    assert not write.done()
+    owed.cleared.set()
+    await asyncio.wait_for(write, timeout=1.0)
+    assert _graph_steps(owed.seen) == ["entities", "close"]
+
+
+def test_under_postgres_a_first_section_write_waits_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The profile readers would miss a new section as well as serve a replaced one.
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "storage_authority", "postgres")
+    first = _revision(memory_type="profile")
+    first.existing, first.had_existing_row = None, False
+    assert not set_commit._answers_at_commit(first)
+    first.memory_row["memory_type"] = "note"
+    assert set_commit._answers_at_commit(first)
+
+
+@pytest.mark.asyncio
+async def test_under_postgres_a_reinforcing_revision_is_not_recorded_in_flight(
+    owed_delivery, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The same value and columns again moves no graph, so no walk waits for it. It answers
+    # with its projection still to run, and the projection reads `loom.memory` only once
+    # the publication lands.
+    from server.memory.app import edge_links
+
+    owed = owed_delivery
+    projecting = asyncio.Event()
+
+    async def _project(*_: Any, **__: Any) -> None:
+        owed.seen["published_first"] = owed.cleared.is_set()
+        owed.seen["order"].append("entities")
+        projecting.set()
+        await owed.gate.wait()
+
+    monkeypatch.setattr(set_commit, "_project_set_entities_fail_open", _PROJECT_FAIL_OPEN)
+    monkeypatch.setattr(edge_links, "project_memory_set_entities", _project)
+    out = await asyncio.wait_for(
+        set_commit._set_plain_insert(_revision(restated=True), None), timeout=1.0
+    )
+    assert out.version == 2
+    await asyncio.wait_for(owed.polled.wait(), timeout=1.0)  # the projection waits for it
+    assert _graph_steps(owed.seen) == []
+    owed.cleared.set()
+    await asyncio.wait_for(projecting.wait(), timeout=1.0)
+    assert owed.seen["published_first"] is True
+    owed.gate.set()
+    await after_write.drain(timeout_s=1.0)
+    assert _graph_steps(owed.seen) == ["entities", "close"]
 
 
 @pytest.mark.asyncio
@@ -202,6 +538,7 @@ async def test_set_returns_before_its_entity_projection_lands(post_insert) -> No
         "ents": ents,
         "content_sha256": "sha",
         "high": False,
+        "answered_at_commit": False,  # on ClickHouse its row is in before it answers
     }
     assert seen["project_kw"] == want
     assert "entities" not in seen["order"]
@@ -246,10 +583,10 @@ class _OneCallEmbedder:
 @pytest.mark.asyncio
 async def test_value_and_key_embed_in_one_round_trip() -> None:
     e = _OneCallEmbedder()
-    value, key = await update_mod._embed_value_and_key(e, "value text", "deploy day")
+    value, key, _ = await update_mod._embed_value_and_key(e, "value text", "deploy day")
     assert e.calls == [["value text", "deploy day"]] and value and key
 
-    assert await update_mod._embed_value_and_key(e, "v", "") == ([0.1, 0.2, 0.3], [])
+    assert await update_mod._embed_value_and_key(e, "v", "") == ([0.1, 0.2, 0.3], [], [])
     assert e.calls == [["value text", "deploy day"], ["v"]]
 
 
@@ -368,7 +705,9 @@ async def test_update_reads_its_write_config_in_one_prefetch(wired, monkeypatch)
 
     async def _prefetch(org: str, namespace: str, memory_type: str, memory_key: str) -> Any:
         fetched.append((namespace, memory_type, memory_key))
-        return conflict_rules.WriteConfig(0.9, 0.97, "newest_wins", {"allowed"}, None, memory_type)
+        return conflict_rules.WriteConfig(
+            0.9, 0.97, "newest_wins", {"allowed": ("", "")}, None, memory_type
+        )
 
     policies: list[Any] = []
 
@@ -382,7 +721,9 @@ async def test_update_reads_its_write_config_in_one_prefetch(wired, monkeypatch)
     assert fetched == [("personal", "semantic", "deploy_day")]
     kw = calls.check[0]
     assert kw["resolved_threshold"] == 0.9 and kw["resolved_duplicate_threshold"] == 0.97
-    assert kw["resolved_policy"] == "newest_wins" and kw["allowlisted_keys"] == {"allowed"}
+    assert kw["resolved_policy"] == "newest_wins" and kw["allowlisted_keys"] == {
+        "allowed": ("", "")
+    }
     assert policies == ["newest_wins"], "supersession takes the prefetched policy, no re-read"
 
 

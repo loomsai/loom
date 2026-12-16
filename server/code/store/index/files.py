@@ -5,10 +5,39 @@ the read path assembles.
 
 from __future__ import annotations
 
+from itertools import batched
 from typing import Any
 
+from server.code.domain.index.test_gate import TEST_PATH_PATTERN
 from server.code.store.index.base import CodeRepoBase
+from server.code.store.index.repair_evidence import RetiredRow
 from server.code.store.index.sql import _batched, _gather_batched, _hex
+
+REPAIR_DONE_TABLE = "loom.code_repair_done"
+# Every column a writer sends.
+REPAIR_DONE_COLUMNS: tuple[str, ...] = (
+    "org",
+    "namespace",
+    "head",
+    "path",
+    "source",
+    "model",
+    "qualified_name",
+    "row_id",
+    "version",
+)
+
+# not a setting: the prefixes one glob_hits statement reads; its text grows with each
+GLOB_PREFIXES_MAX = 32
+
+
+def _chunk_table(embedding_model: str) -> str:
+    """The table holding `embedding_model`'s chunk rows: `loom.code_chunks`, or the table
+    `LOOM_CODE_VECTOR_TABLES` maps the label to. Every read of a model's chunk rows that
+    the branch diff's fence makes takes it from here."""
+    from server.core.vectors.code_tables import code_vector_table
+
+    return code_vector_table(embedding_model)
 
 
 class FilesMixin(CodeRepoBase):
@@ -48,13 +77,13 @@ class FilesMixin(CodeRepoBase):
     async def live_chunk_index_for_path(
         self, org: str, ns: str, path: str, embedding_model: str
     ) -> list[dict[str, Any]]:
-        """(chunk_id, start_line, end_line, version) of one path's live
+        """(chunk_id, start_line, end_line, doc_lines, version) of one path's live
         chunks — what the content-addressed reconcile in ingest compares
         on. The full rows for the chunks it then rewrites (moved spans,
         tombstones) come from `chunks_full_by_ids`."""
         return await self._ch.query_all(
             """
-            SELECT chunk_id, start_line, end_line, kind, version
+            SELECT chunk_id, start_line, end_line, kind, doc_lines, version
             FROM loom.code_chunks FINAL
             WHERE org = {org:String} AND namespace = {ns:String}
               AND path = {path:String}
@@ -74,7 +103,7 @@ class FilesMixin(CodeRepoBase):
         for batch in _batched(sorted(out), 100):
             rows = await self._ch.query_all(
                 """
-                SELECT chunk_id, start_line, end_line, kind, version, path
+                SELECT chunk_id, start_line, end_line, kind, doc_lines, version, path
                 FROM loom.code_chunks FINAL
                 WHERE org = {org:String} AND namespace = {ns:String}
                   AND path IN {paths:Array(String)}
@@ -141,9 +170,139 @@ class FilesMixin(CodeRepoBase):
         )
         return [str(r["path"]) for r in rows]
 
+    async def live_paths_at_depth(
+        self, org: str, ns: str, prefix: str, *, depth: int, limit: int
+    ) -> list[str]:
+        """The distinct live paths under a directory prefix cut to their first `depth`
+        segments (a directory, or a file that ends sooner), sorted, at most `limit`:
+        every name once, however many files sort ahead of it. One range of the (org,
+        namespace, path) key."""
+        rows = await self._ch.query_all(
+            """
+            SELECT DISTINCT
+                   arrayStringConcat(arraySlice(splitByChar('/', path), 1, {depth:UInt32}), '/')
+                       AS head
+            FROM loom.code_files FINAL
+            WHERE org = {org:String} AND namespace = {ns:String}
+              AND startsWith(path, {prefix:String}) AND tombstoned_at IS NULL
+            ORDER BY head
+            LIMIT {limit:UInt32}
+            """,
+            {"org": org, "ns": ns, "prefix": prefix, "depth": int(depth), "limit": int(limit)},
+        )
+        return [str(r["head"]) for r in rows]
+
+    async def files_in_scope(
+        self, org: str, ns: str, *, prefix: str, exact: str, limit: int
+    ) -> list[dict[str, Any]]:
+        """The live files of a draft's scope (`draft_doc.Scope`: the file at `exact`, or
+        the files under `prefix`) by path, at most `limit`, with their language, module,
+        blob sha and line count. One range of the (org, namespace, path) key, where FINAL
+        merges one row per file."""
+        rows = await self._ch.query_all(
+            """
+            SELECT path, lang, module, blob_sha, loc
+            FROM loom.code_files FINAL
+            WHERE org = {org:String} AND namespace = {ns:String}
+              AND (path = {exact:String} OR startsWith(path, {prefix:String}))
+              AND tombstoned_at IS NULL
+            ORDER BY path
+            LIMIT {limit:UInt32}
+            """,
+            {"org": org, "ns": ns, "exact": exact, "prefix": prefix, "limit": int(limit)},
+        )
+        return [
+            {
+                "path": str(r["path"]),
+                "lang": str(r.get("lang") or ""),
+                "module": str(r.get("module") or ""),
+                "blob_sha": _hex(r.get("blob_sha")),
+                "loc": int(r.get("loc") or 0),
+            }
+            for r in rows
+        ]
+
+    async def scope_groups(
+        self,
+        org: str,
+        ns: str,
+        *,
+        prefix: str,
+        root_group: str,
+        non_code: list[str],
+        after: str,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        """A tree draft's documents under `prefix`, in path order after `after`, at most
+        `limit`: each live file's `module` when it lies under the prefix, else
+        `root_group` (the tree's own path), with its file count; a group holding no file
+        of a code language (`non_code` lists the others) is left out. One range of the
+        (org, namespace, path) key, grouped."""
+        return await self._ch.query_all(
+            """
+            SELECT if(startsWith(module, {prefix:String}) AND module != '', module,
+                      {root_group:String}) AS group_path,
+                   count() AS files,
+                   countIf(lang NOT IN {non_code:Array(String)}) AS code_files
+            FROM loom.code_files FINAL
+            WHERE org = {org:String} AND namespace = {ns:String}
+              AND startsWith(path, {prefix:String}) AND tombstoned_at IS NULL
+            GROUP BY group_path
+            HAVING code_files > 0 AND group_path > {after:String}
+            ORDER BY group_path
+            LIMIT {limit:UInt32}
+            """,
+            {
+                "org": org,
+                "ns": ns,
+                "prefix": prefix,
+                "root_group": root_group,
+                "non_code": non_code,
+                "after": after,
+                "limit": int(limit),
+            },
+        )
+
+    async def draft_target_counts(
+        self, org: str, ns: str, *, file: str, prefixes: list[str], non_code: list[str]
+    ) -> tuple[bool, list[int], list[int]]:
+        """Whether `file` is a live file of the index, and for each scope prefix
+        (`draft_doc.Scope.prefix`, '' for the root) its live files and those of a code
+        language (`non_code` lists the others). The file lies under every prefix, so one
+        range of the (org, namespace, path) key over the shortest covers all three; FINAL
+        merges one row per file."""
+        row = await self._ch.query_one(
+            """
+            SELECT countIf(path = {file:String}) > 0 AS file_indexed,
+                   sumForEach(arrayMap(p -> toUInt64(startsWith(path, p)),
+                                       {prefixes:Array(String)})) AS files,
+                   sumForEach(arrayMap(p -> toUInt64(startsWith(path, p)
+                                                     AND lang NOT IN {non_code:Array(String)}),
+                                       {prefixes:Array(String)})) AS code_files
+            FROM loom.code_files FINAL
+            WHERE org = {org:String} AND namespace = {ns:String}
+              AND startsWith(path, {outer:String}) AND tombstoned_at IS NULL
+            """,
+            {
+                "org": org,
+                "ns": ns,
+                "file": file,
+                "prefixes": prefixes,
+                "non_code": non_code,
+                "outer": min(prefixes, key=len),
+            },
+        )
+        if row is None:
+            return False, [], []
+        # No row matched: each sum is [] rather than zeros.
+        return (
+            bool(row["file_indexed"]),
+            [int(n) for n in row["files"]],
+            [int(n) for n in row["code_files"]],
+        )
+
     async def live_paths_for_lang(self, org: str, ns: str, lang: str) -> list[str]:
-        """The live file paths of one language (the SQL files a folder vote
-        may decide)."""
+        """The live file paths of one language."""
         rows = await self._ch.query_all(
             """
             SELECT path FROM loom.code_files FINAL
@@ -223,21 +382,86 @@ class FilesMixin(CodeRepoBase):
         )
         return [(str(r["kind"]), int(r["start_line"]), int(r["end_line"])) for r in rows]
 
+    async def function_chunk_starts(
+        self,
+        org: str,
+        ns: str,
+        model: str,
+        keys: list[tuple[str, str, int]],
+        *,
+        revisions: dict[str, str] | None = None,
+    ) -> dict[tuple[str, str, int], int]:
+        """The start of the chunk holding each selected definition's line."""
+        revision_clause = (
+            "  AND (path, toString(indexed_commit)) IN {revisions:Array(Tuple(String, String))}\n"
+            if revisions is not None
+            else ""
+        )
+        rows = await self._ch.query_all(
+            """
+            SELECT path, target.2 AS symbol_id, target.3 AS definition, min(start_line) AS start
+            FROM loom.code_chunks FINAL
+            ARRAY JOIN arrayFilter(
+                key -> key.1 = path AND has(symbol_ids, key.2)
+                    AND start_line <= key.3 AND key.3 <= end_line,
+                {keys:Array(Tuple(String, String, UInt32))}
+            ) AS target
+            WHERE org = {org:String} AND namespace = {ns:String}
+              AND embedding_model = {model:String} AND path IN {paths:Array(String)}
+              AND kind = 'function'
+              AND tombstoned_at IS NULL
+            """
+            + revision_clause
+            + """
+            GROUP BY path, symbol_id, definition
+            LIMIT {limit:UInt32}
+            """,
+            {
+                "org": org,
+                "ns": ns,
+                "model": model,
+                "paths": list(dict.fromkeys(path for path, _, _ in keys)),
+                "keys": keys,
+                "limit": len(keys),
+                **({"revisions": list(revisions.items())} if revisions is not None else {}),
+            },
+        )
+        return {
+            (str(r["path"]), str(r["symbol_id"]), int(r["definition"])): int(r["start"])
+            for r in rows
+        }
+
     async def source_chunks_for_span(
-        self, org: str, ns: str, path: str, start: int, end: int, embedding_model: str
+        self,
+        org: str,
+        ns: str,
+        path: str,
+        start: int,
+        end: int,
+        embedding_model: str,
+        *,
+        with_revision: bool = False,
+        owner: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Bounded live raw chunks overlapping a definition under one served label.
 
         The extra row detects a capped read; the caller never treats it as complete.
         """
+        revision_sql = ", toString(indexed_commit) AS indexed_commit" if with_revision else ""
+        span_sql = "start_line <= {end:UInt32} AND end_line >= {start:UInt32}"
+        if owner is not None:
+            span_sql = (
+                f"(({span_sql}) OR (kind = 'function' AND "
+                "hasAny(symbol_ids, {owner_ids:Array(String)})))"
+            )
         return await self._ch.query_all(
-            """
-            SELECT DISTINCT start_line, end_line, content, kind
+            f"""
+            SELECT DISTINCT start_line, end_line, content, kind, scope, symbol_ids{revision_sql}
             FROM loom.code_chunks FINAL
-            WHERE org = {org:String} AND namespace = {ns:String}
-              AND path = {path:String}
-              AND embedding_model = {model:String}
-              AND start_line <= {end:UInt32} AND end_line >= {start:UInt32}
+            WHERE org = {{org:String}} AND namespace = {{ns:String}}
+              AND path = {{path:String}}
+              AND embedding_model = {{model:String}}
+              AND {span_sql}
               AND kind != 'class_skeleton'
               AND tombstoned_at IS NULL
             ORDER BY start_line, end_line LIMIT 401
@@ -249,6 +473,7 @@ class FilesMixin(CodeRepoBase):
                 "start": start,
                 "end": end,
                 "model": embedding_model,
+                **({"owner_ids": owner} if owner is not None else {}),
             },
         )
 
@@ -296,6 +521,40 @@ class FilesMixin(CodeRepoBase):
             {"org": org, "ns": ns, "path": path},
         )
 
+    async def live_files_for_paths(
+        self, org: str, ns: str, paths: list[str]
+    ) -> dict[str, list[dict[str, Any]]]:
+        """`live_files_for_path` for a round of paths in one statement per 100, routed
+        back per path; every requested path present (an empty list for one with no
+        live file row)."""
+        out: dict[str, list[dict[str, Any]]] = {str(p): [] for p in paths}
+        for batch in _batched(sorted(out), 100):
+            rows = await self._ch.query_all(
+                """
+                SELECT * FROM loom.code_files FINAL
+                WHERE org = {org:String} AND namespace = {ns:String}
+                  AND path IN {paths:Array(String)} AND tombstoned_at IS NULL
+                """,
+                {"org": org, "ns": ns, "paths": batch},
+            )
+            for r in rows:
+                out.setdefault(str(r["path"]), []).append(r)
+        return out
+
+    async def live_paths_page(self, org: str, ns: str, after: str, limit: int) -> list[str]:
+        """The next `limit` live indexed paths past `after`, in order of `path` ('' reads from
+        the first): one bounded page of the namespace, for a scan that keeps its place."""
+        rows = await self._ch.query_all(
+            """
+            SELECT path FROM loom.code_files FINAL
+            WHERE org = {org:String} AND namespace = {ns:String} AND tombstoned_at IS NULL
+              AND path > {after:String}
+            ORDER BY path LIMIT {limit:UInt32}
+            """,
+            {"org": org, "ns": ns, "after": after, "limit": limit},
+        )
+        return [str(r["path"]) for r in rows]
+
     async def file_identities(self, org: str, ns: str) -> list[tuple[str, str, str]]:
         """(path, indexed_commit, blob_sha) for every live indexed path — the
         reconcile's input. `indexed_commit` is the commit the file was last
@@ -314,19 +573,281 @@ class FilesMixin(CodeRepoBase):
             out.append((str(r["path"]), _hex(r.get("c")), _hex(r.get("b"))))
         return out
 
+    async def file_manifest(
+        self,
+        org: str,
+        ns: str,
+        *,
+        prefix: str = "",
+        paths: list[str] | None = None,
+        limit: int = 0,
+        deleted: bool = False,
+    ) -> dict[str, tuple[str, str]]:
+        """path -> (blob_sha, content_hash) of the live files under `prefix` (a range
+        of the (org, namespace, path) key), or of exactly `paths` when given. The
+        manifest a branch comparison judges by blob; either hash is '' on a row older
+        than its column. At most `limit` rows when it is positive. With `deleted`, the
+        paths whose newest row is a tombstone instead, each with the blob of the row it
+        retired: a path the index held and no longer holds, which `code.branch.diff` asks
+        the head's tree about."""
+        out: dict[str, tuple[str, str]] = {}
+        batches = _batched(sorted(set(paths)), 500) if paths is not None else [None]
+        limit_sql = "LIMIT {limit:UInt64}" if limit > 0 else ""
+        live_sql = "IS NOT NULL" if deleted else "IS NULL"
+        for batch in batches:
+            paths_sql = "AND path IN {paths:Array(String)}" if batch is not None else ""
+            rows = await self._ch.query_all(
+                f"""
+                SELECT path, blob_sha, content_hash FROM loom.code_files FINAL
+                WHERE org = {{org:String}} AND namespace = {{ns:String}}
+                  AND startsWith(path, {{prefix:String}}) AND tombstoned_at {live_sql}
+                  {paths_sql}
+                ORDER BY path
+                {limit_sql}
+                """,
+                {
+                    "org": org,
+                    "ns": ns,
+                    "prefix": prefix,
+                    **({"paths": batch} if batch is not None else {}),
+                    **({"limit": int(limit)} if limit > 0 else {}),
+                },
+            )
+            for r in rows:
+                out[str(r["path"])] = (_hex(r.get("blob_sha")), _hex(r.get("content_hash")))
+        return out
+
+    async def set_repair_done(
+        self, org: str, ns: str, head: str, evidence: set[RetiredRow]
+    ) -> None:
+        """Record only tombstones a completed repair actually wrote at this head."""
+        for group in batched(sorted(evidence), 1000):
+            await self._fenced_insert(
+                REPAIR_DONE_TABLE,
+                [
+                    dict(zip(REPAIR_DONE_COLUMNS, (org, ns, head, *row), strict=True))
+                    for row in group
+                ],
+            )
+
+    async def rows_after_head(
+        self, org: str, ns: str, head: str, prefix: str, embedding_model: str
+    ) -> bool:
+        """Detect rows of a publication that git_head does not yet name.
+
+        A finished repair only settles its own tombstones, by row identity and version.
+        An incomplete repair, a concurrent writer, or a receipt for a different head
+        cannot settle them. This time comparison is an exclusion check, not a clock
+        fence. The branch diff also re-reads its definition rows and tests them against
+        the pinned Git tree. The symbol scan covers the namespace's tree-sitter key range.
+        """
+        table = _chunk_table(embedding_model)
+        mark = await self._ch.query_one(
+            """
+            SELECT max(version) AS v FROM loom.code_index_state
+            WHERE org = {org:String} AND namespace = {ns:String}
+              AND state_key = 'git_head' AND state_value = {head:String}
+            """,
+            {"org": org, "ns": ns, "head": head},
+        )
+        unsettled = (
+            "t.version > {v:UInt64} AND "
+            "(t.tombstoned_at IS NOT NULL OR t.indexed_commit != {head:String})"
+        )
+        row = await self._ch.query_one(
+            f"""
+            WITH done AS (
+              SELECT path, source, model, qualified_name, row_id, version
+              FROM loom.code_repair_done
+              WHERE org = {{org:String}} AND namespace = {{ns:String}}
+                AND head = {{head:String}} AND startsWith(path, {{prefix:String}}))
+            SELECT
+              (SELECT count() FROM loom.code_files AS t
+               LEFT ANTI JOIN done AS d ON d.path = t.path AND d.version = t.version
+                 AND d.source = 'code_files'
+               WHERE t.org = {{org:String}} AND t.namespace = {{ns:String}}
+                 AND startsWith(t.path, {{prefix:String}}) AND {unsettled})
+              + (SELECT count() FROM loom.code_symbols AS t
+                 LEFT ANTI JOIN done AS d ON d.path = t.path AND d.version = t.version
+                   AND d.source = 'code_symbols' AND d.qualified_name = t.qualified_name
+                   AND d.row_id = t.symbol_id
+                 WHERE t.org = {{org:String}} AND t.namespace = {{ns:String}}
+                   AND t.tier = 'treesitter'
+                   AND startsWith(t.path, {{prefix:String}}) AND {unsettled})
+              + (SELECT count() FROM {table} AS t
+                 LEFT ANTI JOIN done AS d ON d.path = t.path AND d.version = t.version
+                   AND d.source = 'code_chunks' AND d.model = t.embedding_model
+                   AND d.row_id = toString(t.chunk_id)
+                 WHERE t.org = {{org:String}} AND t.namespace = {{ns:String}}
+                   AND t.embedding_model = {{model:String}}
+                   AND startsWith(t.path, {{prefix:String}}) AND {unsettled}) AS n
+            """,
+            {
+                "org": org,
+                "ns": ns,
+                "prefix": prefix,
+                "model": embedding_model,
+                "head": head,
+                "v": int((mark or {}).get("v") or 0),
+            },
+        )
+        return bool(row and int(row["n"] or 0))
+
+    async def has_retired_file_chunks(
+        self, org: str, ns: str, paths: tuple[str, ...], embedding_model: str
+    ) -> bool:
+        """A live file records chunks whose newest rows under this model are all tombstones.
+
+        Full-file deletion retires every chunk before the file row. Count live untagged
+        chunks too: a settled file can have chunks without a definition tag. Requiring a
+        tombstone distinguishes a retired cohort from a model this path never populated.
+        """
+        table = _chunk_table(embedding_model)
+        for batch in _batched(sorted(set(paths)), 500):
+            row = await self._ch.query_one(
+                f"""
+                SELECT path
+                FROM {table} FINAL
+                WHERE org = {{org:String}} AND namespace = {{ns:String}}
+                  AND embedding_model = {{model:String}}
+                  AND path IN {{paths:Array(String)}}
+                  AND path IN (
+                      SELECT path FROM loom.code_files FINAL
+                      WHERE org = {{org:String}} AND namespace = {{ns:String}}
+                        AND path IN {{paths:Array(String)}}
+                        AND tombstoned_at IS NULL AND chunk_count > 0
+                  )
+                GROUP BY path
+                HAVING countIf(tombstoned_at IS NULL) = 0
+                LIMIT 1
+                """,
+                {"org": org, "ns": ns, "model": embedding_model, "paths": batch},
+            )
+            if row:
+                return True
+        return False
+
+    async def definition_fingerprints(
+        self, org: str, ns: str, paths: list[str], embedding_model: str
+    ) -> dict[tuple[str, str], str]:
+        """(path, symbol_id) -> one hash over the content hashes of the live chunks under
+        `embedding_model` that carry that definition's text, in line order: a function or
+        container chunk is the definition's by its first tag, and a packed chunk (kind `other`,
+        the SQL statement records) is every tagged statement's, since its text cannot say which
+        statement changed. It differs when any line of the definition's text differs and stays
+        equal when the definition only moved, since a chunk's hash covers its text and not its
+        position. A container's skeleton chunk lists the body-less declarations inside it after
+        its own id, so a declaration is not read from it and has no fingerprint, and an edit to
+        one declaration leaves its siblings' hashes alone. A definition no chunk owns is absent.
+        One read per 500 paths, a range of the (org, namespace, embedding_model, path) key."""
+        out: dict[tuple[str, str], str] = {}
+        table = _chunk_table(embedding_model)
+        for batch in _batched(sorted(set(paths)), 500):
+            rows = await self._ch.query_all(
+                f"""
+                SELECT path, sid, lower(hex(SHA256(arrayStringConcat(
+                    arrayMap(x -> x.2, arraySort(groupUniqArray((start_line, h)))), ','
+                )))) AS fp
+                FROM (
+                    SELECT path,
+                           arrayJoin(if(kind = 'other', symbol_ids, [symbol_ids[1]])) AS sid,
+                           start_line, toString(content_hash) AS h
+                    FROM {table} FINAL
+                    WHERE org = {{org:String}} AND namespace = {{ns:String}}
+                      AND embedding_model = {{model:String}}
+                      AND path IN {{paths:Array(String)}} AND tombstoned_at IS NULL
+                      AND content_hash != '' AND notEmpty(symbol_ids)
+                )
+                GROUP BY path, sid
+                """,
+                {"org": org, "ns": ns, "model": embedding_model, "paths": batch},
+            )
+            for r in rows:
+                out[(str(r["path"]), str(r["sid"]))] = str(r["fp"])
+        return out
+
+    async def definition_capture(
+        self, org: str, ns: str, paths: list[str], embedding_model: str, tier: str
+    ) -> tuple[dict[str, str], dict[str, set[str]]]:
+        """What the definitions of `paths` are read from, captured: per path a digest of the
+        live rows (`code_chunks` under `embedding_model` by chunk id and content hash,
+        `code_symbols` of `tier` by id, name, kind, span and signature), and every commit
+        those rows name with the paths they contributed. `code.branch.diff` reads the
+        capture with the definitions and again after them. A changed digest detects writes
+        during the read. An outside commit with different bytes at a captured path detects
+        writes before the read. Content only (a row rewritten with the
+        same text leaves it equal) and a path no live row stands for is absent. Two reads
+        per 500 paths: a range of the chunks key, and the namespace's tree-sitter scan
+        `rows_after_head` already counts.
+        """
+        digests: dict[str, str] = {}
+        origins: dict[str, set[str]] = {}
+        if not paths:
+            return digests, origins
+        table = _chunk_table(embedding_model)
+        for batch in _batched(sorted(set(paths)), 500):
+            chunk_rows = await self._ch.query_all(
+                f"""
+                SELECT path,
+                       toString(count()) AS n,
+                       lower(hex(SHA256(arrayStringConcat(arraySort(groupUniqArray(
+                           concat(toString(chunk_id), ':', lower(hex(content_hash)))
+                       )), ',')))) AS d,
+                       groupUniqArray(toString(indexed_commit)) AS commits
+                FROM {table} FINAL
+                WHERE org = {{org:String}} AND namespace = {{ns:String}}
+                  AND embedding_model = {{model:String}}
+                  AND path IN {{paths:Array(String)}} AND tombstoned_at IS NULL
+                  AND content_hash != '' AND notEmpty(symbol_ids)
+                GROUP BY path
+                """,
+                {"org": org, "ns": ns, "model": embedding_model, "paths": batch},
+            )
+            symbol_rows = await self._ch.query_all(
+                """
+                SELECT path,
+                       toString(count()) AS n,
+                       lower(hex(SHA256(arrayStringConcat(arraySort(groupUniqArray(
+                           concat(symbol_id, ':', qualified_name, ':', kind, ':',
+                               toString(start_line), '-', toString(end_line), ':', signature)
+                       )), ',')))) AS d,
+                       groupUniqArray(toString(indexed_commit)) AS commits
+                FROM loom.code_symbols FINAL
+                WHERE org = {org:String} AND namespace = {ns:String} AND tier = {tier:String}
+                  AND path IN {paths:Array(String)} AND tombstoned_at IS NULL
+                GROUP BY path
+                """,
+                {"org": org, "ns": ns, "tier": tier, "paths": batch},
+            )
+            held: dict[str, list[str]] = {}
+            for r in chunk_rows:
+                held.setdefault(str(r["path"]), ["-", "-"])[0] = f"{r['n']}:{r['d']}"
+                for commit in filter(None, r["commits"]):
+                    origins.setdefault(commit, set()).add(str(r["path"]))
+            for r in symbol_rows:
+                held.setdefault(str(r["path"]), ["-", "-"])[1] = f"{r['n']}:{r['d']}"
+                for commit in filter(None, r["commits"]):
+                    origins.setdefault(commit, set()).add(str(r["path"]))
+            for path, (chunks, symbols) in held.items():
+                digests[path] = f"{chunks}:{symbols}"
+        return digests, origins
+
     async def file_rows_for_paths(
         self, org: str, ns: str, paths: list[str]
     ) -> dict[str, dict[str, Any]]:
-        """path -> {lang, loc, indexed_commit} for the paths the index holds
-        a live file row for (a cited path exists, and a
-        cited line beyond `loc` is dead by an exact count). Point reads on
+        """Path to language, indexed revision, blob hash, line count, source chunk count
+        and the index error its ingest recorded ('' for none).
+
+        A result requires a live file record. A cited line beyond `loc`
+        is outside that file. Point reads on
         the (org, namespace, path) key, 200 paths per statement."""
         out: dict[str, dict[str, Any]] = {}
         wanted = list(dict.fromkeys(p for p in paths if p))
         for i in range(0, len(wanted), 200):
             rows = await self._ch.query_all(
                 """
-                SELECT path, lang, loc, indexed_commit FROM loom.code_files FINAL
+                SELECT path, lang, loc, indexed_commit, blob_sha, chunk_count, index_error
+                FROM loom.code_files FINAL
                 WHERE org = {org:String} AND namespace = {ns:String}
                   AND path IN {paths:Array(String)} AND tombstoned_at IS NULL
                 """,
@@ -337,6 +858,9 @@ class FilesMixin(CodeRepoBase):
                     "lang": str(r.get("lang") or ""),
                     "loc": int(r.get("loc") or 0),
                     "indexed_commit": _hex(r.get("indexed_commit")),
+                    "blob_sha": _hex(r.get("blob_sha")),
+                    "chunk_count": int(r.get("chunk_count") or 0),
+                    "index_error": str(r.get("index_error") or ""),
                 }
         return out
 
@@ -519,7 +1043,7 @@ class FilesMixin(CodeRepoBase):
             WHERE org = {{org:String}} AND namespace = {{ns:String}}
               AND embedding_model = {{model:String}} AND path IN {{paths:Array(String)}}
               AND tombstoned_at IS NULL
-            ORDER BY path, start_line
+            ORDER BY path, start_line, chunk_id
             LIMIT {{limit:UInt32}}
             """,
             {
@@ -546,9 +1070,10 @@ class FilesMixin(CodeRepoBase):
     ) -> list[dict[str, Any]]:
         """For each of `paths` (the nearest source files by
         card), the `per_path` chunks closest to the query by exact cosine —
-        the vector leg's unit columns plus `distance`, nearest first. A
-        keyed read of a few files' vectors; no FINAL-free trick needed at
-        this size."""
+        the vector leg's unit columns plus `distance`, nearest first,
+        chunks at one distance in file order (chunks with one text have one
+        vector). A keyed read of a few files' vectors; no FINAL-free trick
+        needed at this size."""
         if not paths:
             return []
         return await self._ch.query_all(
@@ -560,7 +1085,7 @@ class FilesMixin(CodeRepoBase):
             WHERE org = {org:String} AND namespace = {ns:String}
               AND embedding_model = {model:String} AND path IN {paths:Array(String)}
               AND embedding_dim > 0 AND tombstoned_at IS NULL
-            ORDER BY distance ASC
+            ORDER BY distance ASC, path, start_line, chunk_id
             LIMIT {per_path:UInt32} BY path
             LIMIT {lim:UInt32}
             """,
@@ -586,8 +1111,9 @@ class FilesMixin(CodeRepoBase):
     ) -> list[dict[str, Any]]:
         """Up to `per_path` live chunk rows per path in the shape the fusion
         consumes (unit_from_chunk), skeleton-level units first — the file
-        header / class skeleton is the unit a file-level vote stands for.
-        No vector column."""
+        header / class skeleton is the unit a file-level vote stands for,
+        then by line; the chunk id decides between chunks that start on one
+        line. No vector column."""
         if not paths:
             return []
         return await self._ch.query_all(
@@ -598,7 +1124,7 @@ class FilesMixin(CodeRepoBase):
             WHERE org = {org:String} AND namespace = {ns:String}
               AND embedding_model = {model:String} AND tombstoned_at IS NULL
               AND path IN {paths:Array(String)}
-            ORDER BY path, kind = 'class_skeleton' DESC, start_line
+            ORDER BY path, kind = 'class_skeleton' DESC, start_line, chunk_id
             LIMIT {per_path:UInt32} BY path
             """,
             {
@@ -763,6 +1289,51 @@ class FilesMixin(CodeRepoBase):
             {"org": org, "ns": ns, "stems": wanted, "limit": limit},
         )
 
+    async def test_paths_named(
+        self, org: str, ns: str, stems: list[str], *, limit: int = 2000
+    ) -> list[str]:
+        """Live Python test paths whose file name or a directory carries one of `stems`
+        (lowercase module names, at most 50): the candidates `mirror_test_paths` ranks,
+        which decides. A file's name is read as it is, without its `test_` prefix and
+        without its `_test` / `_tests` suffix, each without leading underscores; a
+        directory matches as `<stem>`, `<stem>_tests` or `test_<stem>`. Files that carry
+        a stem in their name come first, so a stem many directories hold cannot cut them
+        out of `limit`. One key-range read over loom.code_files (one row per file), no
+        chunk bodies."""
+        wanted = sorted({str(s) for s in stems if s})[:50]
+        if not wanted:
+            return []
+        rows = await self._ch.query_all(
+            """
+            SELECT path,
+                   lower(replaceRegexpOne(splitByChar('/', path)[-1], '\\.py$', '')) AS stem,
+                   hasAny(
+                       arrayMap(
+                           n -> trim(LEADING '_' FROM n),
+                           [stem,
+                            replaceRegexpOne(stem, '^test_', ''),
+                            replaceRegexpOne(stem, '_tests?$', '')]),
+                       {stems:Array(String)}) AS named
+            FROM loom.code_files FINAL
+            WHERE org = {org:String} AND namespace = {ns:String}
+              AND tombstoned_at IS NULL
+              AND endsWith(path, '.py') AND match(path, {test_path_pattern:String})
+              AND (named
+                   OR hasAny(arrayPopBack(splitByChar('/', lower(path))), {dirs:Array(String)}))
+            ORDER BY named DESC, path
+            LIMIT {limit:UInt32}
+            """,
+            {
+                "org": org,
+                "ns": ns,
+                "stems": wanted,
+                "dirs": [d for s in wanted for d in (s, f"{s}_tests", f"test_{s}")],
+                "test_path_pattern": TEST_PATH_PATTERN,
+                "limit": int(limit),
+            },
+        )
+        return [str(r["path"]) for r in rows]
+
     async def live_paths_present(self, org: str, ns: str, paths: list[str]) -> set[str]:
         """Which of `paths` the index holds live — a membership check on the
         file table's sort key (the `.reference` sibling next
@@ -780,6 +1351,43 @@ class FilesMixin(CodeRepoBase):
             {"org": org, "ns": ns, "paths": wanted},
         )
         return {str(r["path"]) for r in rows}
+
+    async def glob_hits(self, org: str, ns: str, globs: list[tuple[str, str]]) -> set[int]:
+        """The indexes of `globs` ((literal prefix, RE2) pairs, at most GLOB_PREFIXES_MAX
+        distinct prefixes) that match at least one live file. The prefixes bound the read
+        to their ranges of the sort key; a '' prefix reads the namespace's paths. The
+        statement text depends only on the number of prefixes."""
+        if not globs:
+            return set()
+        prefixes = sorted({prefix for prefix, _ in globs})
+        if len(prefixes) > GLOB_PREFIXES_MAX:
+            raise ValueError(f"at most {GLOB_PREFIXES_MAX} distinct prefixes a statement")
+        params: dict[str, Any] = {
+            "org": org,
+            "ns": ns,
+            "prefixes": [prefix for prefix, _ in globs],
+            "patterns": [pattern for _, pattern in globs],
+            "n": len(globs),
+        }
+        if "" in prefixes:
+            ranges = "1"
+        else:
+            ranges = " OR ".join(f"startsWith(path, {{p{i}:String}})" for i in range(len(prefixes)))
+            params.update({f"p{i}": prefix for i, prefix in enumerate(prefixes)})
+        rows = await self._ch.query_all(
+            f"""
+            SELECT DISTINCT arrayJoin(arrayFilter(
+                     i -> startsWith(path, {{prefixes:Array(String)}}[i])
+                          AND match(path, {{patterns:Array(String)}}[i]),
+                     range(1, {{n:UInt32}} + 1))) AS hit
+            FROM loom.code_files FINAL
+            WHERE org = {{org:String}} AND namespace = {{ns:String}} AND tombstoned_at IS NULL
+              AND ({ranges})
+            LIMIT {{n:UInt32}}
+            """,
+            params,
+        )
+        return {int(r["hit"]) - 1 for r in rows}
 
     async def live_path_set(self, org: str, ns: str) -> set[str]:
         """Every live path of the namespace: the oracle the
@@ -894,6 +1502,42 @@ class FilesMixin(CodeRepoBase):
                 "hashes": sorted(set(content_hashes)),
             },
         )
+        return rows
+
+    async def embeddings_for_paths(
+        self, org: str, ns: str, *, embedding_model: str, paths: list[str], limit: int
+    ) -> list[dict[str, Any]]:
+        """`embeddings_for_texts` for a round of paths, without its content-hash
+        filter: every live, embedded chunk of `paths`, each row with its `path` and
+        its `content_hash` as hex text, so the caller applies a file's filter in
+        memory. At most `limit` rows are read: a caller that gets `limit` back has
+        not read them all."""
+        rows: list[dict[str, Any]] = []
+        for batch in _batched(sorted(set(paths)), 100):
+            rows.extend(
+                await self._ch.query_all(
+                    """
+                    SELECT path, content_hash, context_text, embedding
+                    FROM loom.code_chunks FINAL
+                    WHERE org = {org:String} AND namespace = {ns:String}
+                      AND embedding_model = {model:String}
+                      AND path IN {paths:Array(String)}
+                      AND embedding_dim > 0 AND tombstoned_at IS NULL
+                    LIMIT {limit:UInt32}
+                    """,
+                    {
+                        "org": org,
+                        "ns": ns,
+                        "model": embedding_model,
+                        "paths": batch,
+                        "limit": max(1, limit - len(rows)),
+                    },
+                )
+            )
+            if len(rows) >= limit:
+                break
+        for r in rows:
+            r["content_hash"] = _hex(r["content_hash"])
         return rows
 
     async def chunk_page_for_copy(

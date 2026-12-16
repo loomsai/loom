@@ -26,42 +26,14 @@ def key_tokens(text: str) -> list[str]:
     return out[:32]
 
 
-# Words a key carries that say nothing about its subject: `user_coffee_type`
-# and `coffee_type` are the same key to a reader.
-_GENERIC_KEY_WORDS = frozenset({"user", "users", "my", "the", "a", "an", "of", "is", "s", "info"})
-
-
-def key_words(key: str) -> set[str]:
-    """The subject words of a memory key: split on the joints, generic words
-    dropped — `user_coffee_type` → {coffee, type}."""
-    words = re.split(r"[_:./\-]+", str(key or "").lower())
-    return {w for w in words if w and w not in _GENERIC_KEY_WORDS}
-
-
-def recall_echoes(
-    facts: list[dict[str, Any]],
-    existing_keys: set[str],
-    *,
-    recalled_keys: frozenset[str] | set[str] = frozenset(),
-) -> list[int]:
+def recall_echoes(facts: list[dict[str, Any]], existing_keys: set[str]) -> list[int]:
     """Indices of `facts` that echo a recall: the value names a key in
-    `existing_keys`, or the session's own words named a key in
-    `recalled_keys` and the fact's key carries that key's subject words —
-    `user_coffee_type` after the reply said "saved under `coffee_type`".
-    A fact that IS the key is a rewrite, not an echo, and is kept."""
-    hits: list[int] = []
-    for i, fact in enumerate(facts):
-        own = str(fact.get("memory_key") or "")
-        named = [
-            t for t in key_tokens(str(fact.get("value") or "")) if t in existing_keys and t != own
-        ]
-        if named:
-            hits.append(i)
-            continue
-        words = key_words(own)
-        for k in recalled_keys:
-            kw = key_words(k)
-            if k != own and kw and kw <= words:
-                hits.append(i)
-                break
-    return hits
+    `existing_keys`. A fact that IS the key is a rewrite, not an echo, and is kept."""
+    return [
+        i
+        for i, fact in enumerate(facts)
+        if any(
+            t in existing_keys and t != str(fact.get("key") or "")
+            for t in key_tokens(str(fact.get("value") or ""))
+        )
+    ]

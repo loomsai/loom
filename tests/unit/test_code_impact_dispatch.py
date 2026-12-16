@@ -54,7 +54,7 @@ def test_hunk_context_name_extraction() -> None:
 
 
 def test_parse_unified_diff_full_ranges_and_names() -> None:
-    ranges, names = diff._parse_unified_diff_full(DIFF)
+    ranges, names, _ = diff._parse_unified_diff_full(DIFF)
     assert ranges["src/Core/BaseSettings.h"] == [(707, 713), (313, 320)]
     assert names["src/Core/BaseSettings.h"] == {"BaseSettings::write"}
     assert names["src/Common/maskURIPassword.h"] == {"maskPresignedURLParameters"}
@@ -300,39 +300,149 @@ async def test_go_seed_keeps_the_hierarchy_walk_under_the_overrides_gate(
     assert await dispatch._dispatch_seeds(_Repo(), "o", "n", cpp) == []  # type: ignore[arg-type]
 
 
+class _SwiftExtensionRepo(_Repo):
+    """A Swift struct with five extensions in its file, the one that declares the
+    conformance the smallest: its `inherits` edge is what reaches the protocol's
+    requirement. The name read honours `limit` and sorts as the store does (the type, then
+    the longest span first)."""
+
+    async def edges_for_symbols(self, org, ns, ids, *, direction, edge_kinds=None, limit=200):
+        if direction == "callees" and "ext" in ids and edge_kinds == ["inherits"]:
+            return [{"to_qualified_name": "Sources.Notes.Note::Renderable", "to_symbol_id": "p"}]
+        return []
+
+    async def symbols_by_name(self, org, ns, name, *, limit=50):
+        if name == "Sources.Notes.Note::Note":
+            extensions = [f"ui{i}" for i in range(4)] + ["ext"]
+            return [
+                {"symbol_id": "st", "qualified_name": name, "kind": "struct"},
+                *(
+                    {"symbol_id": e, "qualified_name": name, "kind": "type_extension"}
+                    for e in extensions
+                ),
+            ][:limit]
+        if name == "Sources.Notes.Note::Renderable::display":
+            return [{"symbol_id": "req", "qualified_name": name, "kind": "function"}]
+        return []
+
+
+@pytest.mark.asyncio
+async def test_a_swift_method_reaches_its_requirement_through_the_extension() -> None:
+    seeds = [
+        {
+            "symbol_id": "m",
+            "qualified_name": "Sources.Notes.Note::Note::display",
+            "kind": "function",
+            "signature": "(width: Int) -> String",
+            "path": "Sources/Notes/Note.swift",
+        }
+    ]
+    out = await dispatch._dispatch_seeds(_SwiftExtensionRepo(), "o", "n", seeds)  # type: ignore[arg-type]
+    assert [(r["qualified_name"], r["via"]) for r in out] == [
+        ("Sources.Notes.Note::Renderable::display", "inherits")
+    ]
+
+
+class _SwiftEnumRepo(_Repo):
+    """A Swift enum that conforms to a protocol in its own declaration."""
+
+    async def edges_for_symbols(self, org, ns, ids, *, direction, edge_kinds=None, limit=200):
+        if direction == "callees" and ids == ["en"] and edge_kinds == ["inherits"]:
+            return [{"to_qualified_name": "Sources.Notes.Note::Renderable", "to_symbol_id": "p"}]
+        return []
+
+    async def symbols_by_name(self, org, ns, name, *, limit=50):
+        if name == "Sources.Notes.Note::Priority":
+            return [{"symbol_id": "en", "qualified_name": name, "kind": "enum"}]
+        if name == "Sources.Notes.Note::Renderable::display":
+            return [{"symbol_id": "req", "qualified_name": name, "kind": "function"}]
+        return []
+
+
+@pytest.mark.asyncio
+async def test_a_swift_enum_method_reaches_its_requirement() -> None:
+    seeds = [
+        {
+            "symbol_id": "m",
+            "qualified_name": "Sources.Notes.Note::Priority::display",
+            "kind": "function",
+            "signature": "(width: Int) -> String",
+            "path": "Sources/Notes/Note.swift",
+        }
+    ]
+    out = await dispatch._dispatch_seeds(_SwiftEnumRepo(), "o", "n", seeds)  # type: ignore[arg-type]
+    assert [(r["qualified_name"], r["via"]) for r in out] == [
+        ("Sources.Notes.Note::Renderable::display", "inherits")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_swift_extension_seed_folds_the_members_it_adds() -> None:
+    ext = "Sources.Note+Renderable::Note"
+    member = {"symbol_id": "d", "qualified_name": f"{ext}::display", "kind": "function"}
+
+    class _Members:
+        def __init__(self) -> None:
+            self.asked: list[list[str]] = []
+
+        async def members_of(self, org, ns, qualified_names, limit=64):
+            self.asked.append(list(qualified_names))
+            return [member]
+
+    repo = _Members()
+    seeds = [{"symbol_id": "x", "kind": "type_extension", "qualified_name": ext}]
+    assert await dispatch._member_seeds(repo, "o", "n", seeds) == [member]  # type: ignore[arg-type]
+    assert repo.asked == [[ext]]
+
+
 def test_partial_relationship_languages() -> None:
     assert dispatch._partial_relationships("clickhouse.go")
     assert dispatch._partial_relationships("web/src/Grid.tsx")
     assert dispatch._partial_relationships("server/memory/app/x.py")
+    assert dispatch._partial_relationships("Sources/Notes/Store.swift")  # no compiler tier
+    assert dispatch._partial_relationships("app/Models/Order.php")  # no compiler tier
     assert not dispatch._partial_relationships("src/Core/Field.cpp")
     assert not dispatch._partial_relationships("")
 
 
-def test_touched_rows_fold_a_definitions_tier_ids_and_rank_header_first() -> None:
-    def row(sid: str, name: str, path: str, start: int, end: int, tier: str) -> dict:
+def test_touched_rows_carry_a_definitions_tier_ids_and_rank_changed_lines_first() -> None:
+    def row(sid: str, name: str, path: str, start: int, end: int, **more: object) -> dict:
         return {
             "symbol_id": sid,
             "qualified_name": name,
             "path": path,
             "start_line": start,
             "end_line": end,
-            "tier": tier,
+            "tier": "scip",
+            **more,
         }
 
     rows = [
-        row("ts_f", "DB::f", "src/a.cpp", 10, 20, "treesitter"),  # same definition, parser tier
-        row("sc_f", "DB::f", "src/a.cpp", 10, 10, "scip"),
-        row("sc_g", "DB::g", "src/a.cpp", 30, 40, "scip"),  # a hunk inside g
-        row("sc_h", "DB::h", "src/a.cpp", 90, 99, "scip"),  # untouched
-        row("sc_k", "DB::k", "src/b.cpp", 1, 5, "scip"),  # files-only: every function
+        # one definition both tiers hold, as the store folds it: the compiler row carrying
+        # the parser row's extent and id
+        row("sc_f", "DB::f", "src/a.cpp", 10, 20, tier_ids=["sc_f", "ts_f"]),
+        row("sc_g", "DB::g", "src/a.cpp", 30, 40),  # a hunk inside g
+        row("sc_h", "DB::h", "src/a.cpp", 90, 90),  # one line: only a header can name it
+        row("sc_i", "DB::i", "src/a.cpp", 50, 60),  # only headers name it
+        row("get", "DB::C::x", "src/a.cpp", 100, 104),  # two definitions under one name
+        row("set", "DB::C::x", "src/a.cpp", 106, 110),
+        row("sc_k", "DB::k", "src/b.cpp", 1, 5),  # files-only: every function
     ]
-    touched, seed_ids = diff._touched_rows_for_diff(
-        rows, {"src/a.cpp": [(35, 36)]}, {"src/a.cpp": {"f"}}
-    )
+    hunks = [
+        diff.Hunk("i", ((35, 36),), ()),  # its lines sit in g, whatever the header says
+        diff.Hunk("", ((15, 15),), ()),  # inside f
+        diff.Hunk("h", ((95, 95),), ()),  # in no definition; h has no body extent
+        diff.Hunk("i", ((70, 70),), ()),  # in no definition; i's body ends above it
+        diff.Hunk("x", ((108, 108),), ()),  # in the second x only
+    ]
+    touched, seed_ids, unmapped = diff._touched_rows_for_diff(rows, {"src/a.cpp": hunks})
     assert [(r["symbol_id"], r["via"]) for r in touched] == [
-        ("sc_f", "header"),
+        ("sc_f", "hunk"),
         ("sc_g", "hunk"),
+        ("set", "hunk"),
+        ("sc_h", "header"),
         ("sc_k", "file"),
     ]
     assert touched[0]["tier_ids"] == ["sc_f", "ts_f"]
-    assert seed_ids == ["sc_f", "ts_f", "sc_g", "sc_k"]
+    assert seed_ids == ["sc_f", "ts_f", "sc_g", "set", "sc_h", "sc_k"]
+    assert unmapped == 1

@@ -9,6 +9,7 @@ assert result["status"] == "completed"
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -16,11 +17,6 @@ if TYPE_CHECKING:
 
 
 class ErasureClient:
-    # Erasure runs inline server-side and can take 30-90s; raise the
-    # client timeout above the default so the common path returns the
-    # actual outcome instead of a misleading ReadTimeout.
-    _ERASURE_TIMEOUT_S = 120.0
-
     def __init__(self, agent: Agent) -> None:
         self._agent = agent
 
@@ -40,11 +36,7 @@ class ErasureClient:
             "requester": requester,
             "urgency": urgency,
         }
-        return await self._agent.transport.post(
-            "/v1/erasure.request",
-            payload,
-            timeout_s=self._ERASURE_TIMEOUT_S,
-        )
+        return await self._agent.transport.post("/v1/erasure.request", payload)
 
     async def request_user_id(
         self,
@@ -105,7 +97,6 @@ class ErasureClient:
                 "include_tombstoned": include_tombstoned,
                 "section_limit": section_limit,
             },
-            timeout_s=self._ERASURE_TIMEOUT_S,
         )
 
     async def export_user_id(
@@ -124,3 +115,37 @@ class ErasureClient:
             scope_value=namespace,
             requester=requester,
         )
+
+    async def speaker_preview(
+        self,
+        *,
+        namespaces: list[str],
+        emails: Sequence[str] = (),
+        slack_user_ids: Sequence[str] = (),
+        speaker_names: Sequence[str] = (),
+        selection: Mapping[str, Mapping[str, list[str]]] | None = None,
+        earlier: Mapping[str, Mapping[str, list[str]]] | None = None,
+        earlier_revisions: Mapping[str, Mapping[str, int]] | None = None,
+    ) -> dict[str, Any]:
+        """Preview one person's words in meetings and chats: the documents and turns that
+        match, what could not be checked, names they may appear under, titles naming
+        them, documents on legal hold, and the decisions that quote or name them.
+        `["*"]` searches every namespace with meetings or chats (org admin). Writes
+        nothing but an audit row with hashed identifiers."""
+        payload: dict[str, Any] = {
+            "org": self._agent.org,
+            "namespaces": list(namespaces),
+            "identifiers": {
+                "emails": list(emails),
+                "slack_user_ids": list(slack_user_ids),
+                "speaker_names": list(speaker_names),
+            },
+        }
+        for key, value in (
+            ("selection", selection),
+            ("earlier", earlier),
+            ("earlier_revisions", earlier_revisions),
+        ):
+            if value:
+                payload[key] = {ns: dict(by_uri) for ns, by_uri in value.items()}
+        return await self._agent.transport.post("/v1/erasure.speaker_preview", payload)

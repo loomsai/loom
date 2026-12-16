@@ -7,7 +7,8 @@ round trip, and the check issues none of them again."""
 
 from __future__ import annotations
 
-from datetime import datetime
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace as NS
 from typing import Any
 
@@ -16,6 +17,7 @@ import pytest
 from server.memory.app import conflicts as cf
 from server.memory.domain import conflicts as conflict_rules
 from server.memory.domain.conflicts import ConflictPeer
+from server.memory.domain.fact_scope import EVERYWHERE_KEY
 from server.settings import settings
 
 _P1 = "11111111-1111-1111-1111-111111111111"
@@ -32,6 +34,7 @@ def _row(mid: str, key: str, value: str, dist: float, pinned: int = 0, run_id: s
         "session_id": "s",
         "run_id": run_id,
         "dist": dist,
+        "scope_tags": [],
         "valid_at": None,
     }
 
@@ -65,8 +68,8 @@ def env(monkeypatch: pytest.MonkeyPatch) -> NS:
     async def dthr(*a: Any, **k: Any) -> float:
         return 0.97
 
-    async def allow(*a: Any, **k: Any) -> set[str]:
-        return set()
+    async def allow(*a: Any, **k: Any) -> dict[str, tuple[str, str]]:
+        return {}
 
     async def policy(*a: Any, **k: Any) -> str:
         return "auto_reinforce"
@@ -90,13 +93,42 @@ async def _check(value: str, **kw: Any) -> Any:
         new_user_id="-",
     )
     base.update(kw)
-    return await cf.check_on_commit(**base)
+    return await cf.check_on_commit(**base, write_scope=EVERYWHERE_KEY)
 
 
 @pytest.mark.asyncio
 async def test_a_close_but_different_pair_is_a_conflict(env: NS) -> None:
     res = await _check("PR 1 is about the merge join")
     assert res.verdict == "conflict" and [p.memory_id for p in res.peers] == [_P1]
+
+
+@pytest.mark.asyncio
+async def test_a_check_names_every_row_of_its_scope_it_reached_its_verdict_on(env: NS) -> None:
+    """`read_ids` holds the id of each row the verdict was reached on, and not one of
+    another scope: a batch's commit sends a gap that changed one of them back to its
+    verdicts (`pg_admission.batch_gap_check`)."""
+    other = _row("p2", "other_key", "PR 2 is about storage", dist=0.1)
+    session = {
+        **_row("p3", "s_key", "PR 1 is in review", dist=0.05),
+        "scope_tags": ["scope:session"],
+    }
+    env.rows.extend([other, session])
+    res = await _check("PR 1 is about the merge join")
+    assert res.verdict == "conflict"
+    assert res.read_ids == {_P1, "p2"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["requirement", "hypothesis", "experiment"])
+async def test_a_kind_peer_at_0_95_gives_a_clear_verdict(env: NS, kind: str) -> None:
+    """A requirement, hypothesis or experiment is judged against no row under another key:
+    a peer of its type at cosine 0.95 is no conflict, and no peer is read."""
+    env.rows[:] = [_row(_P1, "exp:ledger-run-1", "Tried: 50 writers\nResult: p99 40 ms", dist=0.05)]
+    res = await _check(
+        "Tried: 50 writers\nResult: p99 90 ms", memory_type=kind, memory_key="exp:ledger-run-2"
+    )
+    assert (res.verdict, res.peers, res.review) == ("clear", [], False)
+    assert env.ch.sql == []
 
 
 @pytest.mark.asyncio
@@ -208,7 +240,7 @@ async def test_prefetch_reads_type_row_namespace_row_and_allowlist_once(monkeypa
     cfg = await cf.prefetch_write_config("o", "n", "semantic", "k1")
     assert cfg.threshold == settings.conflict_threshold
     assert cfg.duplicate_threshold == settings.duplicate_threshold
-    assert cfg.policy == "auto_reinforce" and cfg.allowlisted == set()
+    assert cfg.policy == "auto_reinforce" and cfg.allowlisted == {}
     assert cfg.memory_type == "semantic" and cfg.type_config is not None
     tables = [
         t
@@ -223,7 +255,7 @@ async def test_the_check_with_prefetched_config_issues_only_the_peer_statement(m
     ch = _RowsCH([_row(_P1, "old_key", "PR 1 has a bug in the hash join", dist=0.08)])
     monkeypatch.setattr(cf, "get_client", lambda: ch)
     monkeypatch.setattr("server.core.ch.get_client", lambda: ch)
-    cfg = conflict_rules.WriteConfig(0.85, 0.97, "auto_reinforce", set(), None, "semantic")
+    cfg = conflict_rules.WriteConfig(0.85, 0.97, "auto_reinforce", {}, None, "semantic")
     res = await _check("PR 1 is about the merge join", **cfg.check_kwargs())
     assert res.verdict == "conflict"
     # The peer read is two statements — the vectors, then the candidates' rows.
@@ -329,3 +361,104 @@ async def test_a_peer_erased_from_the_postgres_authority_is_no_peer(
     monkeypatch.setattr(pg_memory, "erased_ids", _erased)
     res = await _check("PR 1 is about the merge join")
     assert res.verdict == "clear" and res.peers == []
+
+
+@pytest.mark.asyncio
+async def test_check_on_commit_with_the_callers_peer_rows_issues_no_peer_statement(
+    monkeypatch,
+) -> None:
+    """The Postgres authority passes the peers it read (`candidate_rows`)."""
+    ch = _RowsCH([])
+    monkeypatch.setattr(cf, "get_client", lambda: ch)
+    res = await cf.check_on_commit(
+        write_scope=EVERYWHERE_KEY,
+        new_user_id="-",
+        org="o",
+        namespace="ns",
+        agent="a",
+        memory_type="semantic",
+        memory_key="user_home_city",
+        new_value="Lisbon",
+        new_embedding=[0.1, 0.2],
+        candidate_rows=[_row("p1", "user_city", "Lisbon", dist=0.05)],
+        resolved_threshold=0.85,
+        resolved_policy="auto_reinforce",
+    )
+    # Only the allowlist read hit ClickHouse; no threshold lookups, no peer statement.
+    assert ch.sql and all("conflict_allowlist" in sql for sql in ch.sql)
+    assert res.verdict == "merge" and res.peers[0].memory_key == "user_city"
+
+
+@pytest.mark.asyncio
+async def test_checks_against_bound_pairs_make_the_same_number_of_statements(
+    monkeypatch,
+) -> None:
+    """A check passed the peers its caller read (`candidate_rows`): an allowed pair that
+    holds hashes is judged on values the check already holds, so it costs no statement a
+    pair without hashes does not."""
+
+    async def statements(hashes: tuple[str, str] | None) -> tuple[int, str]:
+        ch = _RowsCH([])
+
+        async def query_all(sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            ch.sql.append(sql)
+            assert "loom.conflict_allowlist" in sql, "the peers were passed in"
+            if hashes is None:
+                return []
+            pair = {"memory_key_a": "city", "memory_key_b": (params or {})["k"]}
+            return [{**pair, "content_sha256_a": hashes[0], "content_sha256_b": hashes[1]}]
+
+        ch.query_all = query_all  # type: ignore[method-assign]
+        monkeypatch.setattr(cf, "get_client", lambda: ch)
+        res = await cf.check_on_commit(
+            write_scope=EVERYWHERE_KEY,
+            new_user_id="-",
+            org="o",
+            namespace="ns",
+            agent="a",
+            memory_type="semantic",
+            memory_key="home_city",
+            new_value='"Porto"',
+            new_embedding=[0.1, 0.2],
+            candidate_rows=[_row("p1", "city", '"Lisbon"', dist=0.05)],
+            resolved_threshold=0.85,
+            resolved_policy="auto_reinforce",
+        )
+        return len(ch.sql), res.verdict
+
+    from server.core.hashing import sha256_value_json
+
+    lisbon, porto = sha256_value_json('"Lisbon"'), sha256_value_json('"Porto"')
+    by_key, exempt = await statements(("", ""))
+    bound, allowed = await statements((lisbon, porto))
+    assert (exempt, allowed) == ("clear", "clear")
+    assert bound == by_key > 0, "an exempt write costs what it cost under a pair by key"
+    # A pair bound to other text exempts nothing: the write costs what it costs with no pair.
+    no_pair, flagged = await statements(None)
+    edited, judged = await statements((lisbon, "f" * 64))
+    assert (flagged, judged) == ("conflict", "conflict")
+    assert edited == no_pair
+
+
+def test_a_fact_with_an_end_and_no_start_is_dated_a_second_before_its_end() -> None:
+    """`memory.set` and `memory.bulk_set` order a new fact against its peers by this date:
+    its start, else, for a fact with an end and no start, a second before that end, so a
+    peer that starts at or after the end (the fact that replaced it, or a later plan) is
+    later and never retired by it. Fails when such a fact is undated, or dated at its end,
+    where a successor dated at that end is not later."""
+    end = datetime(2026, 3, 1)
+    date = conflict_rules.conflict_date
+    assert date(datetime(2025, 1, 1), end) == datetime(2025, 1, 1)
+    assert date(None, end) == datetime(2026, 2, 28, 23, 59, 59)
+    assert date(None, None) is None
+    successor = ConflictPeer(
+        memory_id="p", memory_key="k", similarity=0.9, pinned=False, canonical="v", valid_at=end
+    )
+    assert conflict_rules.later_valid_peers([successor], date(None, end)) == [successor]
+    coming = datetime(2027, 3, 1)
+    plan = replace(successor, valid_at=datetime(2027, 4, 1))
+    assert conflict_rules.later_valid_peers([plan], date(None, coming)) == [plan]
+    # An end with an offset is compared in UTC: midnight at +09:00 is 15:00 the day before.
+    tokyo = datetime(2027, 3, 1, tzinfo=timezone(timedelta(hours=9)))
+    evening = replace(successor, valid_at=datetime(2027, 2, 28, 18))
+    assert conflict_rules.later_valid_peers([evening], date(None, tokyo)) == [evening]

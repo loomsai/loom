@@ -12,6 +12,7 @@ as under the ClickHouse authority (`ingest_run._take`; rolling upgrades, rule 40
 from __future__ import annotations
 
 import itertools
+from collections.abc import Sequence
 from typing import Any
 
 from server.core import pg
@@ -24,6 +25,13 @@ _EARLIER_PAGE = 100  # not a setting: a source with more waits until they are re
 UNPROJECTED_PAGE = 1_000  # not a setting: a report's bound, said when reached
 # Which store's due jobs lead this process's next pass (`due`).
 _passes = itertools.count()  # not a setting: only the order of the two lists
+# The org whose jobs Postgres's queue last offered this process: the next pass reads the
+# first org past it (`pg_jobs.due`), so the orgs take turns.
+_last_org = ""
+
+
+def _key(job: dict[str, Any]) -> tuple[str, str, str]:
+    return (job["org"], job["namespace"], job["ingestion_id"])
 
 
 def _newer(held: dict[str, Any] | None, projected: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -116,18 +124,25 @@ async def cancel_requested(org: str, namespace: str, ingestion_id: str) -> bool:
     return await ingestions.cancel_requested(org, namespace, ingestion_id)
 
 
-async def due(limit: int, *, stale_after_s: float) -> list[dict[str, Any]]:
-    """The worker's queue (`ingestions.due`). Under Postgres its own queue and
-    ClickHouse's due jobs it does not offer (an older build's, or a projection behind
-    its job), up to `limit` from each and each one per namespace, interleaved; the two
-    lead in turn from one pass to the next, so neither waits out the other's backlog. A
-    ClickHouse job whose source holds a later job Postgres offers is offered too, and
-    that later job waits for it (`ingest_run._take`)."""
-    projected = await ingestions.due(limit, stale_after_s=stale_after_s)
+async def due(limit: int, *, stale_after_s: float, refused: Sequence[str]) -> list[dict[str, Any]]:
+    """The worker's queue (`ingestions.due`). Under Postgres: Postgres's queue for the org
+    in turn (`pg_jobs.due`) and ClickHouse's due jobs Postgres does not hold open,
+    interleaved, each leading every other pass; then ClickHouse's other due jobs, so a
+    process that loses a take still has jobs to try. A ClickHouse job whose source holds a
+    later job Postgres offers is offered too, and that later job waits for it
+    (`ingest_run._take`). Neither offers a job of the `refused` orgs
+    (`org_registry.work_refused`)."""
+    global _last_org
+    projected = await ingestions.due(limit, stale_after_s=stale_after_s, refused=refused)
     if not pg.enabled():
         return projected
-    held = await pg_jobs.due(limit, stale_after_s=stale_after_s)
-    offered = {(j["org"], j["namespace"], j["ingestion_id"]) for j in held}
-    rest = [j for j in projected if (j["org"], j["namespace"], j["ingestion_id"]) not in offered]
+    held = await pg_jobs.due(limit, stale_after_s=stale_after_s, refused=refused, after=_last_org)
+    if held:
+        _last_org = held[0]["org"]
+    open_here = await pg_jobs.open_among(projected)
+    in_turn = {_key(j) for j in held}
+    rest = [j for j in projected if _key(j) not in open_here]
+    spare = [j for j in projected if _key(j) in open_here and _key(j) not in in_turn]
     first, second = (held, rest) if next(_passes) % 2 == 0 else (rest, held)
-    return [j for pair in itertools.zip_longest(first, second) for j in pair if j is not None]
+    paired = [j for pair in itertools.zip_longest(first, second) for j in pair if j is not None]
+    return paired + spare

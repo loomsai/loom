@@ -1,6 +1,5 @@
 from collections import Counter
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -8,50 +7,49 @@ from scripts.i18n import chunks, lifecycle
 from scripts.i18n import translate as t
 
 
+def test_page_validation_parses_each_table_dialect_once(tmp_path: Path) -> None:
+    source = "docs/table.md"
+    english = "| Name | Value |\n| --- | --- |\n| color | blue |\n"
+    translated = "| 項目 | 値 |\n| --- | --- |\n| 色 | 青 |\n"
+    calls: Counter[str] = Counter()
+    site_tables = chunks._site_tables
+    github_parse = chunks.MarkdownIt.parse
+
+    def site(text: str):
+        calls["site"] += 1
+        return site_tables(text)
+
+    def github(parser, text, env=None):
+        calls["github"] += 1
+        return github_parse(parser, text, env)
+
+    path = tmp_path / source
+    path.parent.mkdir()
+    path.write_text(english)
+    with (
+        patch.multiple(
+            t,
+            ROOT=tmp_path,
+            sources=lambda: (source,),
+            blob=lambda _: "a" * 40,
+            # Request assembly has separate parser checks.
+            english_requests=lambda text: [text],
+        ),
+        patch.object(chunks, "_site_tables", site),
+        patch.object(chunks.MarkdownIt, "parse", github),
+    ):
+        lang = next(lang for lang in t.LANGUAGES if lang.code == "ja")
+        text = t.header(source, lang, t.DEFAULT_MODEL, "a" * 40) + translated
+        assert lifecycle.candidate_problems(f"i18n/ja/{source}", text) == []
+        assert calls == {"site": 2, "github": 2}
+        calls.clear()
+        for _ in range(2):
+            chunks.table_labels(english)
+            chunks.table_shape(english)
+        assert calls == {"site": 4, "github": 4}
+
+
 class TableAnalysisTests(TestCase):
-    def test_page_validation_parses_each_table_dialect_once(self) -> None:
-        source = "docs/table.md"
-        english = "| Name | Value |\n| --- | --- |\n| color | blue |\n"
-        translated = "| 項目 | 値 |\n| --- | --- |\n| 色 | 青 |\n"
-        calls: Counter[str] = Counter()
-        site_tables = chunks._site_tables
-        github_parse = chunks.MarkdownIt.parse
-
-        def site(text: str):
-            calls["site"] += 1
-            return site_tables(text)
-
-        def github(parser, text, env=None):
-            calls["github"] += 1
-            return github_parse(parser, text, env)
-
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            path = root / source
-            path.parent.mkdir()
-            path.write_text(english)
-            with (
-                patch.multiple(
-                    t,
-                    ROOT=root,
-                    sources=lambda: (source,),
-                    blob=lambda _: "a" * 40,
-                    # Request assembly has separate parser checks.
-                    english_requests=lambda text: [text],
-                ),
-                patch.object(chunks, "_site_tables", site),
-                patch.object(chunks.MarkdownIt, "parse", github),
-            ):
-                lang = next(lang for lang in t.LANGUAGES if lang.code == "ja")
-                text = t.header(source, lang, t.DEFAULT_MODEL, "a" * 40) + translated
-                self.assertEqual(lifecycle.candidate_problems(f"i18n/ja/{source}", text), [])
-                self.assertEqual(calls, {"site": 2, "github": 2})
-                calls.clear()
-                for _ in range(2):
-                    chunks.table_labels(english)
-                    chunks.table_shape(english)
-                self.assertEqual(calls, {"site": 4, "github": 4})
-
     def test_shared_analysis_keeps_duplicate_row_offsets(self) -> None:
         row = "| color | blue |\n"
         text = "| Name | Value |\n| --- | --- |\n" + row * 2

@@ -8,12 +8,8 @@ import time
 
 import pytest
 
-from server.knowledge.domain.chunking import (
-    chunk_document,
-    detect_sections,
-    outline,
-    window,
-)
+from server.knowledge.domain.chunking import chunk_document, outline, window
+from server.knowledge.domain.section_split import detect_sections
 
 DOC = """Preamble paragraph before any heading.
 
@@ -137,7 +133,7 @@ def test_chunk_text_uses_the_size_and_stride_settings(monkeypatch) -> None:
 
     monkeypatch.setattr(settings, "knowledge_chunk_size", 40)
     monkeypatch.setattr(settings, "knowledge_chunk_stride", 30)
-    structured = h._chunk_text(DOC)
+    structured = h.chunk_text(DOC)
     assert structured == chunk_document(DOC, size=40, stride=30)
     assert any(c.section_path for c in structured)
 
@@ -150,8 +146,8 @@ def test_a_stride_past_the_size_steps_one_window_so_no_text_is_skipped(monkeypat
 
     monkeypatch.setattr(settings, "knowledge_chunk_size", 40)
     monkeypatch.setattr(settings, "knowledge_chunk_stride", 55)
-    assert h._chunk_text(DOC) == chunk_document(DOC, size=40, stride=40)
-    assert h._chunk_text(DOC) != chunk_document(DOC, size=40, stride=55)
+    assert h.chunk_text(DOC) == chunk_document(DOC, size=40, stride=40)
+    assert h.chunk_text(DOC) != chunk_document(DOC, size=40, stride=55)
 
 
 def test_a_fence_closes_only_on_its_own_run_at_least_as_long() -> None:
@@ -381,3 +377,19 @@ def test_a_backtick_run_with_a_backtick_after_it_opens_no_fence() -> None:
 def test_an_underline_shorter_than_three_is_text() -> None:
     for text in ("Title\n--\n\nbody\n", "Title\n=\n\nbody\n"):
         assert not any(s.path for s in detect_sections(text)), text
+
+
+def test_a_marker_line_leaves_the_chunk_text_and_its_offsets() -> None:
+    text = "# Guide\n\n<!-- loom:covers src/a.py -->\nBody text.\n"
+    (chunk,) = chunk_document(text, size=2_000, stride=2_000)
+    assert "loom:covers" not in chunk.text
+    at = chunk.text.index("Body")
+    assert text[chunk.char_start + at :].startswith("Body text.")
+
+
+def test_a_frontmatter_stays_in_the_preamble_chunk() -> None:
+    """Its closing `---` never underlines the line above it as a heading."""
+    text = "---\ntitle: Guide\nowner: ada\n---\n# Guide\n\nBody.\n"
+    preamble, body = chunk_document(text, size=2_000, stride=2_000)
+    assert (preamble.section_path, preamble.text) == ((), "---\ntitle: Guide\nowner: ada\n---")
+    assert (body.section_path, body.text) == (("Guide",), "Body.")

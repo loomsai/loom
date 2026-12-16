@@ -25,6 +25,7 @@ import math
 from typing import Any
 
 from server.code.domain.units import CodeUnit, unit_from_symbol
+from server.observability import degradations
 
 logger = logging.getLogger("loom.code_fan_in")
 
@@ -78,6 +79,7 @@ async def annotate_units(
         try:
             stats = await stats_for(repo, org, ns, wanted[:1000])
         except Exception as e:  # noqa: BLE001 — the field is additive
+            degradations.partial("code_index", "fan_in_dropped", e)
             logger.debug("fan-in annotation skipped: %s", e)
             return 0
     n = 0

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import re
 
+from server.core.retention_stamps import STAMP_COLUMNS
 from server.memory.store import MEMORY_PERSISTED_COLS
 from tests.unit.schema_ddl import columns, ddl, engine, ttl, view_select
 
@@ -28,8 +29,9 @@ def test_versions_table_covers_the_row_builder_columns() -> None:
 
 def test_row_builder_writes_every_stored_memory_column() -> None:
     # A version row that omits a column gets its DDL default, and FINAL then
-    # serves that default over the previous version's value.
-    stored = set(columns("memory", materialized=False))
+    # serves that default over the previous version's value. The retention stamps are
+    # set on every row by ch.insert (server/core/retention_stamps.py).
+    stored = set(columns("memory", materialized=False)) - set(STAMP_COLUMNS)
     assert set(MEMORY_PERSISTED_COLS) == stored, (
         f"builder lacks {sorted(stored - set(MEMORY_PERSISTED_COLS))}, "
         f"schema lacks {sorted(set(MEMORY_PERSISTED_COLS) - stored)}"

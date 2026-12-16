@@ -22,6 +22,10 @@ no filesystem, no new tables:
      confidence = 0.9 / (1 + log10(document frequency)) — ubiquitous
      names (`count`, `toString`) self-damp instead of being blacklisted.
 
+The patterns and the damping live here; the reads of the chunks and the
+write of the rows belong to the `CrossrefStore` the caller passes in
+(`CodeRepo` is one), so this module does no I/O.
+
 Idempotent: rows key on (org, ns, src_path, method, test_path); re-runs
 replace under the RMT version. Names shorter than 3 chars or appearing in
 more than `max_df` test files are skipped as noise.
@@ -32,9 +36,7 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass, field
-from typing import Any
-
-from server.code.store.index import CodeRepo, build_row
+from typing import Any, Protocol
 
 logger = logging.getLogger("loom.code_index.crossref")
 
@@ -52,7 +54,7 @@ _MAX_EVIDENCE = 5
 # without the name-constant leg no test links to arrayJoin while thousands
 # link to Settings.cpp.
 _REGISTRATION_RE = (
-    r'register(?:Function|Alias\w*|Storage|TableFunction|DataType|'
+    r"register(?:Function|Alias\w*|Storage|TableFunction|DataType|"
     r'AggregateFunction\w*)\s*(?:<[^>()]{0,200}>)?\s*\(\s*"([A-Za-z_]\w{2,60})"'
 )
 _NAME_CONST_RE = r'constexpr\s+auto\s+name\s*=\s*"([A-Za-z_]\w{1,60})"'
@@ -60,7 +62,9 @@ _NAME_CONST_RE = r'constexpr\s+auto\s+name\s*=\s*"([A-Za-z_]\w{1,60})"'
 # SQL-visible identifier; elsewhere (Interpreters, Storages internals) a
 # class's `name` constant can be arbitrary prose.
 _NAME_CONST_PATHS = (
-    "src/Functions/%", "src/AggregateFunctions/%", "src/TableFunctions/%",
+    "src/Functions/%",
+    "src/AggregateFunctions/%",
+    "src/TableFunctions/%",
 )
 # Settings declarations: DECLARE(Type, name, ...) / DECLARE_WITH_ALIAS(...,
 # alias) in src/Core/*Settings*.cpp.
@@ -81,48 +85,52 @@ class CrossrefResult:
     skipped_high_df: list[str] = field(default_factory=list)
 
 
-async def run_crossref_pass(repo: CodeRepo, org: str, ns: str) -> CrossrefResult:
+@dataclass(frozen=True)
+class CrossrefLink:
+    """One test file linked to the C++ file that registers what it uses."""
+
+    src_path: str
+    test_path: str
+    confidence: float
+    evidence: str
+
+
+class CrossrefStore(Protocol):
+    """Where the pass reads chunk content and writes its links: the caller supplies it."""
+
+    async def crossref_registrations(
+        self,
+        org: str,
+        ns: str,
+        *,
+        registration_re: str,
+        name_const_re: str,
+        settings_decl_re: str,
+        settings_alias_re: str,
+        min_len: int,
+    ) -> list[dict[str, Any]]: ...
+
+    async def crossref_test_uses(
+        self, org: str, ns: str, names: list[str], *, call_re: str, setting_re: str
+    ) -> list[dict[str, Any]]: ...
+
+    async def write_crossref_links(self, org: str, ns: str, links: list[CrossrefLink]) -> None: ...
+
+
+async def run_crossref_pass(store: CrossrefStore, org: str, ns: str) -> CrossrefResult:
     res = CrossrefResult()
-    ch = repo._ch
 
     # 1) registration whitelist: name -> registering path (first-seen path
     # per name; a handful of names register in several files — any of them
     # is a correct "implementing file" answer for test mapping).
-    reg_rows = await ch.query_all(
-        """
-        SELECT name, any(path) AS path
-        FROM (
-            SELECT arrayJoin(extractAllGroups(content, {reg_re:String}))[1] AS name, path
-            FROM loom.code_chunks FINAL
-            WHERE org = {org:String} AND namespace = {ns:String}
-              AND path LIKE 'src/%' AND tombstoned_at IS NULL
-              AND match(content, 'register')
-            UNION ALL
-            SELECT arrayJoin(extractAllGroups(content, {name_re:String}))[1] AS name, path
-            FROM loom.code_chunks FINAL
-            WHERE org = {org:String} AND namespace = {ns:String}
-              AND multiMatchAny(path, ['^src/Functions/',
-                                       '^src/AggregateFunctions/',
-                                       '^src/TableFunctions/'])
-              AND tombstoned_at IS NULL
-              AND match(content, 'constexpr auto name')
-            UNION ALL
-            SELECT arrayJoin(extractAllGroups(content, {decl_re:String}))[1] AS name, path
-            FROM loom.code_chunks FINAL
-            WHERE org = {org:String} AND namespace = {ns:String}
-              AND path LIKE 'src/Core/%Settings%' AND tombstoned_at IS NULL
-            UNION ALL
-            SELECT arrayJoin(extractAllGroups(content, {alias_re:String}))[1] AS name, path
-            FROM loom.code_chunks FINAL
-            WHERE org = {org:String} AND namespace = {ns:String}
-              AND path LIKE 'src/Core/%Settings%' AND tombstoned_at IS NULL
-        )
-        WHERE length(name) >= {min_len:UInt8}
-        GROUP BY name
-        """,
-        {"org": org, "ns": ns, "min_len": _MIN_NAME_LEN,
-         "reg_re": _REGISTRATION_RE, "name_re": _NAME_CONST_RE,
-         "decl_re": _SETTINGS_DECL_RE, "alias_re": _SETTINGS_ALIAS_RE},
+    reg_rows = await store.crossref_registrations(
+        org,
+        ns,
+        registration_re=_REGISTRATION_RE,
+        name_const_re=_NAME_CONST_RE,
+        settings_decl_re=_SETTINGS_DECL_RE,
+        settings_alias_re=_SETTINGS_ALIAS_RE,
+        min_len=_MIN_NAME_LEN,
     )
     whitelist = {str(r["name"]): str(r["path"]) for r in reg_rows}
     res.registrations = len(whitelist)
@@ -133,26 +141,8 @@ async def run_crossref_pass(repo: CodeRepo, org: str, ns: str) -> CrossrefResult
     # 2) per-test-file matched names (call tokens + SET/SETTINGS names),
     # whitelist-intersected server-side. Combinator suffixes (countIf,
     # sumMap) fold onto their base aggregate by longest-prefix match below.
-    use_rows = await ch.query_all(
-        """
-        SELECT path AS test_path, groupUniqArray(1000)(name) AS names
-        FROM (
-            SELECT path, arrayJoin(extractAllGroups(content, {call_re:String}))[1] AS name
-            FROM loom.code_chunks FINAL
-            WHERE org = {org:String} AND namespace = {ns:String}
-              AND (path LIKE 'tests/queries/%' OR path LIKE 'tests/integration/%')
-              AND tombstoned_at IS NULL
-            UNION ALL
-            SELECT path, arrayJoin(extractAllGroups(content, {set_re:String}))[1] AS name
-            FROM loom.code_chunks FINAL
-            WHERE org = {org:String} AND namespace = {ns:String}
-              AND path LIKE 'tests/%' AND tombstoned_at IS NULL
-        )
-        WHERE name IN {names:Array(String)}
-        GROUP BY path
-        """,
-        {"org": org, "ns": ns, "names": sorted(whitelist),
-         "call_re": _SQL_CALL_RE, "set_re": _SQL_SETTING_RE},
+    use_rows = await store.crossref_test_uses(
+        org, ns, sorted(whitelist), call_re=_SQL_CALL_RE, setting_re=_SQL_SETTING_RE
     )
 
     # 3) document frequency -> damped confidence; write test-map rows.
@@ -161,7 +151,7 @@ async def run_crossref_pass(repo: CodeRepo, org: str, ns: str) -> CrossrefResult
         for n in r["names"]:
             df[str(n)] = df.get(str(n), 0) + 1
 
-    rows: list[dict[str, Any]] = []
+    links: list[CrossrefLink] = []
     linked_files = 0
     for r in use_rows:
         by_src: dict[str, list[tuple[float, str]]] = {}
@@ -177,11 +167,9 @@ async def run_crossref_pass(repo: CodeRepo, org: str, ns: str) -> CrossrefResult
             linked_files += 1
         for src_path, hits in by_src.items():
             hits.sort(reverse=True)
-            rows.append(
-                build_row(
-                    "code_test_map",
-                    org=org, namespace=ns, src_path=src_path,
-                    method="content_reference",
+            links.append(
+                CrossrefLink(
+                    src_path=src_path,
                     test_path=str(r["test_path"]),
                     confidence=hits[0][0],
                     evidence=",".join(n for _, n in hits[:_MAX_EVIDENCE]),
@@ -189,12 +177,13 @@ async def run_crossref_pass(repo: CodeRepo, org: str, ns: str) -> CrossrefResult
             )
     res.test_files_linked = linked_files
 
-    for start in range(0, len(rows), 5000):
-        await repo.insert_rows("code_test_map", rows[start : start + 5000])
-    res.rows_written = len(rows)
+    await store.write_crossref_links(org, ns, links)
+    res.rows_written = len(links)
     logger.info(
-        "crossref: %d registrations, %d test files linked, %d rows, "
-        "%d names over df cap",
-        res.registrations, linked_files, len(rows), len(res.skipped_high_df),
+        "crossref: %d registrations, %d test files linked, %d rows, %d names over df cap",
+        res.registrations,
+        linked_files,
+        len(links),
+        len(res.skipped_high_df),
     )
     return res

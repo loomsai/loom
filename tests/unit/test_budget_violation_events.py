@@ -16,9 +16,7 @@ from tests.unit.test_memory_search_service import StubCH
 
 
 def _reset() -> None:
-    _common._BUDGET_LAST_EMIT.clear()
-    _common._BUDGET_WINDOW_ROWS.clear()
-    _common._BUDGET_SUPPRESSED.clear()
+    _common._BUDGET_WINDOWS.clear()
     es._queue.clear()
     if es._drain_task is not None:
         es._drain_task.cancel()
@@ -66,12 +64,13 @@ async def test_budget_violation_is_an_event_on_the_stream_not_an_audit_row(
             namespace="n",
             agent="a",
             elapsed_ms=900,
+            loom_ms=900,
             budget_ms=600,
             transport="http",
         )
     assert audit_rows == [], "a budget violation is not an audit row"
     assert es.queued() == 1
-    _common._BUDGET_LAST_EMIT["memory.set\x1fo\x1fn"] -= 61
+    _common._BUDGET_WINDOWS.get("memory.set\x1fo\x1fn").start -= 61
     await _common.emit_budget_violation(
         op_name="memory.set",
         request_id="r2",
@@ -79,6 +78,7 @@ async def test_budget_violation_is_an_event_on_the_stream_not_an_audit_row(
         namespace="n",
         agent="a",
         elapsed_ms=1200,
+        loom_ms=1200,
         budget_ms=600,
     )
     n = await es.flush_now()
@@ -117,17 +117,17 @@ def test_the_stream_carries_budget_violations_only() -> None:
 async def test_admin_reader_reads_the_stream_by_kind() -> None:
     ch = StubCH()
     ch.query_all_returns.append([])
-    await admin_repo.budget_violations(600, 50, org="clickhouse", ch=ch)
+    await admin_repo.budget_violations(600, 50, orgs=["clickhouse"], ch=ch)
     sql, params = ch.query_all_calls[0]
     assert "FROM loom.events" in sql and "kind = 'budget_violation'" in sql
     assert "audit_log" not in sql and "JSONExtractString(payload, 'operation')" in sql
     assert "JSONExtractUInt(payload, 'suppressed_since_last')" in sql
-    assert params["org"] == "clickhouse" and params["since"] == 600 and params["lim"] == 50
-    assert "AND org = {org:String}" in sql
+    assert params["orgs"] == ["clickhouse"] and params["since"] == 600 and params["lim"] == 50
+    assert "AND org IN {orgs:Array(String)}" in sql
     ch2 = StubCH()
     ch2.query_all_returns.append([])
     await admin_repo.budget_violations(600, 50, ch=ch2)
-    assert "{org:String}" not in ch2.query_all_calls[0][0]
+    assert "{orgs:Array(String)}" not in ch2.query_all_calls[0][0]
 
 
 def test_an_http_violation_row_names_its_transport_as_mcp_does(

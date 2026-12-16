@@ -15,7 +15,7 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 import pytest
 
-from server.core import cell
+from server.core import cell, cell_triggers
 from server.router import app, directory
 from server.settings import settings
 from tests.unit.cell_control_owner import owner as _owner
@@ -453,7 +453,7 @@ async def test_backout_closure_serializes_queued_placement(
     async def call(path, body):
         response = await client.post("/cells/v1/operator/cells/first" + path, json=body)
         if response.status_code != 200:
-            raise cell_control._refused(response.json()["error"])
+            raise cell_control.refused(response.json()["error"])
         return response.json()
 
     async def wait_for_lock(key):
@@ -645,6 +645,16 @@ async def test_backout_close_cannot_be_reopened_before_same_session_cleanup(
     await local.execute("INSERT INTO loom.cell_first(is_first, cell) VALUES (true, 'first')")
     await local.execute("INSERT INTO loom.tenancy_mode(mode) VALUES ('recording')")
     await local.execute("INSERT INTO loom.cell_self(current_fp) VALUES ('{\"v\":1}')")
+    # The org triggers on the partitioned journal, which give its partition a clone of each.
+    await local.execute(
+        "CREATE TABLE loom.memory_journal_2000010100 (LIKE loom.memory_journal INCLUDING DEFAULTS)"
+    )
+    await local.execute(
+        "ALTER TABLE loom.memory_journal ATTACH PARTITION loom.memory_journal_2000010100 "
+        "FOR VALUES FROM ('2000-01-01 00:00+00') TO ('2000-01-01 01:00+00')"
+    )
+    for name in cell_triggers.ORG_TRIGGERS:
+        await local.execute(cell_triggers.create_statement("memory_journal", name))
     await apg.take_lock(local, "backout reopen test")
     pid = local.get_server_pid()
     before_close = opened = placement_error = None
@@ -695,6 +705,10 @@ async def test_backout_close_cannot_be_reopened_before_same_session_cleanup(
     assert local.get_server_pid() == pid and await apg.lock_held(local)
     for table in ("cell_first", "tenancy_mode", "cell_self", "tenancy"):
         assert not await local.fetchval(f"SELECT EXISTS(SELECT 1 FROM loom.{table})")
+    assert not await local.fetchval(
+        "SELECT EXISTS(SELECT 1 FROM pg_trigger WHERE tgname = ANY($1::text[]))",
+        list(cell_triggers.ORG_TRIGGERS),
+    )
 
 
 @pytest.mark.asyncio

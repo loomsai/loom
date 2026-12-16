@@ -25,7 +25,7 @@ pytestmark = pytest.mark.usefixtures("ch_target_required")
 
 def _status(mig_dir: Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, "-m", "server.core.schema.migrate", "--status", "--strict"]
+        [sys.executable, "-m", "server.cli", "migrate", "--status", "--strict"]
         + ["--migrations-dir", str(mig_dir)],
         cwd=ROOT,
         env={**os.environ, "PYTHONPATH": str(ROOT)},

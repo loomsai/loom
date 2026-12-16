@@ -24,6 +24,8 @@ import pytest
 from tests.integration._resources import unique_org
 from tests.integration._spawn import loom_server
 
+pytestmark = pytest.mark.lite_zero_server_uuid
+
 _SECRET = secrets.token_urlsafe(48)
 _KID = "default"  # the root secret signs as `default`
 _ISS, _AUD = "it-grant-revocation-issuer", "it-grant-revocation-audience"

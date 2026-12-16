@@ -78,6 +78,7 @@ class _FakeRepo:
                 "tier": "scip",
                 "edge_kind": "calls",
                 "confidence": 1.0,
+                "own": 1,  # the callee read marks it: the namespace defines the target
             },
         ]
 
@@ -91,9 +92,20 @@ class _FakeRepo:
         return [s for s in self.symbols if s["path"] in paths]
 
     async def edges_for_symbols(
-        self, org, ns, ids, *, direction, edge_kinds=None, limit=200, per_match=None
+        self,
+        org,
+        ns,
+        ids,
+        *,
+        direction,
+        edge_kinds=None,
+        limit=200,
+        per_match=None,
+        own_first=False,
     ):
-        self.edge_calls.append({"direction": direction, "per_match": per_match, "limit": limit})
+        self.edge_calls.append(
+            {"direction": direction, "per_match": per_match, "limit": limit, "own": own_first}
+        )
         rows = self.caller_edges if direction == "callers" else self.callee_edges
         key = "to_symbol_id" if direction == "callers" else "from_symbol_id"
         return [r for r in rows if r[key] in ids]
@@ -195,5 +207,7 @@ async def test_caller_and_callee_hops_are_read_together_and_callees_are_capped_p
     assert set(by_dir) == {"callers", "callees"}
     assert by_dir["callers"]["per_match"] is None  # amp counts every caller
     assert by_dir["callees"]["per_match"] == code_risk.CALLEES_PER_SOURCE_READ
+    # the cap keeps the callees the repository defines ahead of built-ins and libraries
+    assert by_dir["callees"]["own"] is True and by_dir["callers"]["own"] is False
     assert code_risk.CALLEES_PER_SOURCE_READ >= code_risk.CALLEES_PER_UNIT * 2
     assert units[0].callees and units[0].callees[0]["name"] == "DB::Z::helper"

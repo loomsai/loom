@@ -19,9 +19,9 @@ describe("DropZone", () => {
         <p>files</p>
       </DropZone>,
     );
-    // Idle: the cursor is the browser's, and the zone is tinted as a target.
+    // Idle: the cursor is the browser's, and the zone is marked as a target.
     expect(over(screen.getByTestId("zone"))).toBe("move");
-    expect(screen.getByTestId("zone").className).toContain("bg-accent-soft");
+    expect(screen.getByTestId("zone")).toHaveAttribute("data-over");
     fireEvent.drop(screen.getByTestId("zone"), { dataTransfer: { types: ["Files"], files: [] } });
     expect(onDrop).toHaveBeenCalledTimes(1);
     rerender(
@@ -30,9 +30,9 @@ describe("DropZone", () => {
       </DropZone>,
     );
     expect(over(screen.getByTestId("zone"))).toBe("none");
+    expect(screen.getByTestId("zone")).not.toHaveAttribute("data-over");
     fireEvent.drop(screen.getByTestId("zone"), { dataTransfer: { types: ["Files"], files: [] } });
     expect(onDrop).toHaveBeenCalledTimes(1); // the busy zone hands no drop on
-    expect(screen.getByTestId("zone").className).not.toContain("bg-accent-soft");
   });
 
   it("leaves alone a document or collection the page moves by dragging", () => {
@@ -46,7 +46,7 @@ describe("DropZone", () => {
     const dataTransfer = { types: [DRAG_TYPE], dropEffect: "move", files: [] };
     // Not cancelled: the browser shows no drop here.
     expect(fireEvent.dragOver(zone, { dataTransfer })).toBe(true);
-    expect(zone.className).not.toContain("bg-accent-soft");
+    expect(zone).not.toHaveAttribute("data-over");
     fireEvent.drop(zone, { dataTransfer });
     expect(onDrop).not.toHaveBeenCalled();
   });

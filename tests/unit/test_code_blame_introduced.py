@@ -16,7 +16,7 @@ import pytest
 import server.code.app.blame as h
 import server.tracker.app.binding as binding
 from server.code.api.models_history import CodeBlameRangeInput
-from server.code.app.index.gitrepo import GitError
+from server.code.app.index.gitrepo import GitError, GitTimedOut
 from server.code.domain.index import blame_introduced as intro
 from server.code.domain.index import blame_range as br
 from server.settings import settings
@@ -328,7 +328,7 @@ class _Cfg:
     def __init__(self, namespace: str, branch: str) -> None:
         self.org, self.namespace, self.git_branch = ORG, namespace, branch
         self.git_dir, self.repo = GIT, "ClickHouse/ClickHouse"
-        self.git_remote = "https://github.com/ClickHouse/ClickHouse.git"
+        self.git_remote, self.pr_source = "https://github.com/ClickHouse/ClickHouse.git", "github"
 
 
 class _Repo:
@@ -382,7 +382,7 @@ class _Git:
     def __init__(self) -> None:
         self.calls: list[tuple[str, ...]] = []
         self.blame_text = _porcelain([(C1, 10, "a();"), (C1, 11, "b();"), (C2, 12, "c();")])
-        self.blame_error = ""
+        self.blame_error: str | GitError = ""
         self.diffs: dict[str, str] = {}
         self.diff_error: set[str] = set()
 
@@ -406,6 +406,8 @@ class _Git:
             return REV_LIST + "\n"
         if cmd == "blame":
             if self.blame_error:
+                if isinstance(self.blame_error, GitError):
+                    raise self.blame_error
                 raise GitError(self.blame_error)
             return self.blame_text
         if cmd == "diff":
@@ -435,7 +437,7 @@ def wired(monkeypatch, tmp_path):
     monkeypatch.setattr(h, "CodeRepo", lambda: repo)
     monkeypatch.setattr(h, "require_code_intel", lambda: None)
     monkeypatch.setattr(h, "schedule_code_trace", lambda **kw: None)
-    monkeypatch.setattr(h.gitrepo, "run", git)
+    monkeypatch.setattr(h.gitrepo, "_git", git)  # `run` and the module's readers
     import server.code.domain.index.repos as repos
 
     monkeypatch.setattr(repos, "configured_repos", lambda: [_Cfg(NS, "master")])
@@ -615,11 +617,11 @@ async def test_blameless_range_falls_back_to_the_file_record(wired) -> None:
     assert out.verdict == "introduced_unknown" and out.lines["noise_only"]
     assert [c["pr_number"] for c in out.candidates] == [200, 400, 300, 100]
 
-    # the blame leg failed: the ledger floor, blame_failed named, introduced unknown
-    git.blame_error = "git blame timed out after 5.0s"
+    # the blame leg timed out: the ledger floor, blame_timed_out named, introduced unknown
+    git.blame_error = GitTimedOut("git blame timed out after 5.0s")
     h.reset_cache_for_tests()
     out = await h.handle_code_blame_range(_input())
-    assert out.verdict == "introduced_unknown" and out.causes == ["blame_failed"]
+    assert out.verdict == "introduced_unknown" and out.causes == ["blame_timed_out"]
     assert [c["pr_number"] for c in out.candidates] == [400, 300, 100]
 
     # the functions read failed: no symbol, the stage still runs on the ledger

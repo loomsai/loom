@@ -1,0 +1,43 @@
+# The usage meter (docs/operations/billing.md): totals a process could not land,
+# increments lost, model spend made for no org, and requests answered with no admission.
+# They group by instance and reason only, never an org.
+groups:
+  - name: loom-meter
+    rules:
+      - alert: LoomMeterUnlanded
+        expr: max by (instance) (loom_meter_unlanded_s{job="__JOB__"}) > 600
+        for: 5m
+        labels:
+          severity: high
+          job: __JOB__
+        annotations:
+          summary: "{{ $labels.instance }}: usage-meter totals have not landed for {{ $value }} s"
+          description: "The process's meter flushes to loom.usage_meter keep failing, so billing reads its totals late; it keeps them in memory, and loses them if it stops before a flush lands."
+          runbook_url: __RUNBOOK_URL__#loommeterunlanded
+      - alert: LoomMeterLost
+        expr: sum by (instance, reason) (increase(loom_meter_lost_total{job="__JOB__"}[15m])) > 0
+        labels:
+          severity: critical
+          job: __JOB__
+        annotations:
+          summary: "{{ $labels.instance }}: usage-meter increments lost ({{ $labels.reason }})"
+          description: "Metered requests or model spend never reached loom.usage_meter, so an invoice built from it is short."
+          runbook_url: __RUNBOOK_URL__#loommeterlost
+      - alert: LoomMeterNoOrgSpend
+        expr: sum by (instance) (increase(loom_meter_unattributed_cost_nano_usd_total{job="__JOB__",reason="no_org"}[30m])) > 0
+        labels:
+          severity: warning
+          job: __JOB__
+        annotations:
+          summary: "{{ $labels.instance }}: model spend made for no org"
+          description: "A model call named no org and was not the deployment's own, so its spend is billed to nobody."
+          runbook_url: __RUNBOOK_URL__#loommeternoorgspend
+      - alert: LoomMeterUnadmittedRequests
+        expr: sum by (instance) (increase(loom_meter_unmetered_requests_total{job="__JOB__",reason="no_admission"}[15m])) > 0
+        labels:
+          severity: high
+          job: __JOB__
+        annotations:
+          summary: "{{ $labels.instance }}: requests answered ok without an admission"
+          description: "A route wrote ok request rows without going through the op gate's admission, so the usage meter bills none of them."
+          runbook_url: __RUNBOOK_URL__#loommeterunadmittedrequests

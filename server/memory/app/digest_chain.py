@@ -28,6 +28,7 @@ import logging
 from datetime import datetime
 from typing import Any
 
+from server.core.ch_writes import batched_insert_settings
 from server.core.datetimes import naive_utc_now
 
 log = logging.getLogger(__name__)
@@ -177,7 +178,7 @@ async def link_digest(
                 )
             )
         if rows:
-            await ch.insert("loom.operator_edges", rows)
+            await ch.insert("loom.operator_edges", rows, settings=batched_insert_settings())
         return len(rows)
     except Exception as e:  # noqa: BLE001 — additive; the digest is already written
         log.warning("digest_chain: edge write skipped for session=%r: %s", session_id, e)

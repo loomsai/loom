@@ -239,6 +239,7 @@ async def test_historical_redaction_cannot_finish_before_late_status_send(
         namespace="n",
         content_sha256=served_content_sha256(json.loads(VALUE)),
         tags=(),
+        source_trace="",
     )
 
     async def page(org: str, namespace: str, after: str) -> Any:
@@ -272,6 +273,7 @@ async def test_historical_scrub_holds_writer_fence_until_all_versions_settle(
         namespace="n",
         content_sha256=served_content_sha256(json.loads(VALUE)),
         tags=(),
+        source_trace="",
     )
 
     async def page(org: str, namespace: str, after: str) -> Any:

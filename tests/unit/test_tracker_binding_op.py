@@ -59,7 +59,7 @@ def gate(monkeypatch):
         seen.append((org, ns, role.name))
         return ns in allowed
 
-    monkeypatch.setattr(authz, "row_in_scope", _scope)
+    monkeypatch.setattr(authz, "row_reach", _scope)
     return allowed, seen
 
 
@@ -127,7 +127,7 @@ async def test_a_failing_gate_is_closed_and_still_names_nothing(monkeypatch) -> 
     async def _boom(org, ns, role, *, hides_answer=True):
         raise RuntimeError(f"gate down for {ns}")
 
-    monkeypatch.setattr(authz, "row_in_scope", _boom)
+    monkeypatch.setattr(authz, "row_reach", _boom)
     out = await resolve_binding(ORG, "code-example-private")
     assert out["kind"] == "none" and not out["authorized"] and out["tracker_namespace"] == ""
     assert PRIV not in repr(out)

@@ -7,24 +7,32 @@ without the agent hearing of it. This module is the store telling it: the four
 audit checks that are cheap and decisive — `exact_key_store`,
 `double_encoded_values`, `unembedded_rows`, `coordination_as_memory` — run over
 the two summary reads they need, reduced to counts, shares and remedies (no samples), cached per
-(org, namespace) for `settings.namespace_health_ttl_seconds`, and rendered
+(org, namespace) for `settings.namespace_health_ttl_seconds` (past it the old answer serves,
+up to twice that age, while one background audit replaces it), and rendered
 as one compact block that `context.pack` places after the profile section
 when the namespace is unhealthy. A healthy namespace renders nothing.
 
-The audit's own SQL runs; nothing is duplicated here. A lookup failure
-returns None and is cached briefly so a pack never pays for it twice in a
-row. Nothing raises.
+The audit's own SQL runs; nothing is duplicated here. A failed refresh keeps
+the answer it was to replace until that answer is twice the TTL old; a failure
+with no answer to keep returns None and is remembered briefly, so a pack never
+pays for it twice in a row. Nothing raises.
 """
 
 from __future__ import annotations
 
+import contextvars
+import functools
 import logging
 import time
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import NamedTuple
 
 from server.core.datetimes import naive_utc_now
+from server.core.errors import caller_text
+from server.core.single_flight import SingleFlight
+from server.core.ttl_cache import TtlCache
+from server.observability import degradations
 from server.settings import settings
 
 log = logging.getLogger(__name__)
@@ -49,8 +57,6 @@ HEALTH_SUMMARY_STEPS: tuple[str, ...] = ("summary_live", "summary_ledger")
 
 # The pack block: one line per finding, hard-capped in characters.
 RENDER_CHARS = 400
-# Process cache size cap: (org, namespace) pairs held.
-CACHE_MAX_ENTRIES = 2048
 _TAIL = "Run `namespace.audit` for samples; `loom-optimize` reworks it with redirects."
 
 
@@ -76,20 +82,27 @@ class NamespaceHealth:
         return self.criticals >= 1 or self.warnings >= 2
 
 
-# (org, namespace) -> (expires_at on the monotonic clock, health or None for a failure)
-_cache: dict[tuple[str, str], tuple[float, NamespaceHealth | None]] = {}
+class _Entry(NamedTuple):
+    """One namespace's cached answer. Past `due` it still serves until its replacement lands,
+    for as long again or, for a kept answer, until it is twice the TTL old; then it is gone
+    and the pack waits for the audit."""
+
+    health: NamespaceHealth | None
+    failure: str  # why `health` is None, or ""
+    due: float  # monotonic time the next audit runs
+    computed: float  # monotonic start of the audit `health` comes from
+
+
+_cache: TtlCache[tuple[str, str], _Entry] = TtlCache(
+    lambda: 2 * settings.namespace_health_ttl_seconds,
+    name="memory.namespace_health",
+    maxsize=2048,
+)
+_computing: SingleFlight[tuple[str, str], _Entry] = SingleFlight()
 
 
 def reset_cache() -> None:
     _cache.clear()
-
-
-def _cache_put(key: tuple[str, str], expires_at: float, value: NamespaceHealth | None) -> None:
-    if key not in _cache and len(_cache) >= CACHE_MAX_ENTRIES:
-        # Drop the entry closest to expiry; a bounded dict, not an LRU.
-        oldest = min(_cache, key=lambda k: _cache[k][0])
-        _cache.pop(oldest, None)
-    _cache[key] = (expires_at, value)
 
 
 async def _compute(org: str, namespace: str, window_seconds: int) -> NamespaceHealth | None:
@@ -129,31 +142,60 @@ async def namespace_health(
     namespace: str,
     *,
     window_seconds: int = 7 * 86400,
-    clock: Callable[[], float] = time.monotonic,
 ) -> NamespaceHealth | None:
-    """The cached health of (org, namespace); None when the TTL is 0 (the
-    section is off), when the lookup failed, or when a failure is still
-    remembered. Never raises."""
+    """The cached health of (org, namespace); None when the TTL is 0 (the section is off), or
+    when a lookup failed with no earlier answer to keep and its failure is still remembered.
+    Past due, the cached answer serves while one audit replaces it, up to twice its life; a
+    namespace with no answer that young waits, on that same audit. Never raises."""
     ttl = int(settings.namespace_health_ttl_seconds)
     if ttl <= 0:
         return None
     key = (str(org), str(namespace))
-    now = clock()
     hit = _cache.get(key)
-    if hit is not None and hit[0] > now:
-        return hit[1]
+    if hit is None or time.monotonic() >= hit.due:
+        audit = functools.partial(_audit, key, hit, window_seconds, ttl)
+        # Every pack of the namespace reads its answer: no caller's context.
+        if hit is None:
+            hit = await _computing.run(key, audit, context=contextvars.Context())
+        else:
+            _computing.start(key, audit, context=contextvars.Context())
+    if hit.failure:
+        # every pack served from the remembered failure says so
+        degradations.partial("context.pack", "namespace_health_dropped", hit.failure)
+    return hit.health
+
+
+async def _audit(
+    key: tuple[str, str], stale: _Entry | None, window_seconds: int, ttl: int
+) -> _Entry:
+    """Compute and cache one namespace's health. A failure is due again after at most
+    `memory_namespace_health_failure_ttl_s`: it keeps the `stale` health it was to replace
+    while that health is younger than twice the TTL, or else is cached as None with its
+    reason."""
+    from server.auth.context import org_quota_key
+    from server.core.ch import set_query_tag, set_quota_key
+
+    org, namespace = key
+    set_query_tag("memory.namespace_health")
+    set_quota_key(org_quota_key(org))
+    started = time.monotonic()
+    failure = ""
     try:
         health = await _compute(org, namespace, window_seconds)
+        failure = "" if health is not None else "a check could not run"
     except Exception as exc:  # noqa: BLE001 — advisory; the pack must not fail on it
         log.warning("namespace_health %s/%s failed: %s", org, namespace, exc)
-        health = None
-    _cache_put(
-        key,
-        now
-        + (ttl if health is not None else min(ttl, settings.memory_namespace_health_failure_ttl_s)),
-        health,
-    )
-    return health
+        health, failure = None, caller_text(exc)
+    life = ttl if health is not None else min(ttl, settings.memory_namespace_health_failure_ttl_s)
+    if health is None and stale is not None and stale.health is not None:
+        left = stale.computed + 2 * ttl - started
+        if left > 0:  # a kept answer still ends at twice the TTL from its own audit
+            entry = _Entry(stale.health, "", started + life, stale.computed)
+            _cache.put(key, entry, ttl_s=min(2 * life, left), fresh_s=life, started=started)
+            return entry
+    entry = _Entry(health, failure, started + life, started)
+    _cache.put(key, entry, ttl_s=2 * life, fresh_s=life, started=started)
+    return entry
 
 
 def _first_clause(remedy: str) -> str:

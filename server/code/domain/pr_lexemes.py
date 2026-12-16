@@ -14,10 +14,13 @@ What is stored per PR:
   (leave one):", the category menu, the CI links block, HTML comments,
   checkbox lists, bare URLs) appear on nearly every PR and carry no
   localization signal; left in, they would give every PR the same
-  hundred tokens and flatten the idf of the words that matter.
+  hundred tokens and flatten the idf of the words that matter. The Loom
+  decisions block (`server.memory.domain.pr_block`) goes too: it restates
+  decisions recorded elsewhere.
 * `linked_issues` — issue numbers the description closes/fixes/resolves,
-  as `#123` or as a full `/issues/123` URL, taken from the FULL body at
-  fetch time (the stored excerpt is capped at 2,000 chars).
+  as `#123` or as a full `/issues/123` URL, taken from the FULL body
+  without its Loom decisions block at fetch time (the stored excerpt is
+  capped at BODY_EXCERPT_CHARS).
 
 The row builder over these, `pr_history_row` in the store's row builders, is
 the single place the worker, the backfill CLI and the lexeme backfill assemble a
@@ -28,8 +31,17 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
+from typing import Final
 
 from server.code.domain.extract.tokenize import code_tokens
+from server.core.hashing import as_valid_unicode
+from server.core.html_comments import drop_comments
+from server.memory.domain.decision_statement import collapse_ws
+from server.memory.domain.pr_block import strip_block
+
+# The stored `body_excerpt`: the start of the description, where the changelog
+# category sits.
+BODY_EXCERPT_CHARS: Final = 2000
 
 # (?i)(fix|close|resolve)\w*\s*:?\s*#(\d+) — plus the URL spelling GitHub
 # also auto-links ("Closes: https://github.com/Org/Repo/issues/123"). The space runs are
@@ -91,24 +103,13 @@ def linked_issues(body: str) -> list[int]:
     return out
 
 
-def _drop_html_comments(text: str) -> str:
-    """Each `<!-- … -->` replaced by a space. A `<!--` with no `-->` after it ends the
-    search, since none after it has one either: a pattern scans to the end from each."""
-    out: list[str] = []
-    i = 0
-    while (start := text.find("<!--", i)) >= 0 and (end := text.find("-->", start + 4)) >= 0:
-        out += [text[i:start], " "]
-        i = end + 3
-    return "".join(out) + text[i:]
-
-
 def strip_pr_template(body: str) -> str:
-    """The description minus the PR-template boilerplate: HTML comments and
-    the CI links block, markdown headings, checkbox items, the changelog
-    category menu, CI report lines and bare URLs. Prose, code spans and
-    identifiers survive — those are the signal."""
-    text = _CI_BLOCK_RE.sub(" ", body or "")
-    text = _drop_html_comments(text)
+    """The description minus the PR-template boilerplate: the Loom decisions
+    block, HTML comments and the CI links block, markdown headings, checkbox
+    items, the changelog category menu, CI report lines and bare URLs. Prose,
+    code spans and identifiers survive — those are the signal."""
+    text = _CI_BLOCK_RE.sub(" ", strip_block(body or ""))
+    text = drop_comments(text)
     kept: list[str] = []
     for line in text.splitlines():
         s = line.strip()
@@ -125,6 +126,17 @@ def strip_pr_template(body: str) -> str:
                 continue
         kept.append(_URL_RE.sub(" ", line))
     return "\n".join(kept)
+
+
+def strip_for_read_back(title: str, body: str) -> str:
+    """What read-back reads of a merged PR: its title, then its description
+    without the Loom block, HTML comments, the CI links block and checkbox
+    lines. LF, each lone surrogate as `?`, so the text is what a stored row holds."""
+    text = _CI_BLOCK_RE.sub(" ", strip_block(body or "").replace("\r\n", "\n"))
+    lines = [ln for ln in drop_comments(text).split("\n") if not _CHECKBOX_RE.match(ln)]
+    kept = "\n".join(lines).strip()
+    head = collapse_ws(title)
+    return as_valid_unicode(f"{head}\n\n{kept}" if head and kept else head or kept)
 
 
 def pr_lexemes(title: str, body: str, issue_titles: Iterable[str] = ()) -> str:

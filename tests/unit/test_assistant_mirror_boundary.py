@@ -52,7 +52,7 @@ async def test_an_answer_without_admission_never_discovers_a_mirror(
     async def authorized(*args: Any) -> None:
         seen.append("authorized")
 
-    async def active(*args: Any) -> list[dict[str, Any]]:
+    async def active(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
         seen.append("discovered")
         return [{"namespace": "notes", "source_id": "source"}]
 
@@ -92,7 +92,7 @@ def test_answer_admission_survives_signature_verification(admitted: bool) -> Non
 async def test_positive_admission_still_requires_the_fixed_caller_promise(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def unexpected(*args: Any) -> Any:
+    async def unexpected(*args: Any, **kwargs: Any) -> Any:
         pytest.fail("an undeclared answer queried mirrored registrations")
 
     monkeypatch.setattr(settings, "auth_required", True)
@@ -127,7 +127,7 @@ async def test_an_admitted_protected_answer_keeps_the_checked_mirror_path(
     async def authorized(*args: Any) -> None:
         seen.append("authorized")
 
-    async def active(*args: Any) -> list[dict[str, str]]:
+    async def active(*args: Any, **kwargs: Any) -> list[dict[str, str]]:
         seen.append("discovered")
         return [{"namespace": "notes", "source_id": "source"}]
 
@@ -172,7 +172,7 @@ def test_mcp_failures_keep_the_mark_after_protocol_unwrapping(
                 error,
                 1,
                 "loom_assistant_ask",
-                SimpleNamespace(name="assistant.ask", idempotent=False),
+                SimpleNamespace(name="assistant.ask", idempotent=False, read_only=False),
                 {},
                 None,
                 _caller(),

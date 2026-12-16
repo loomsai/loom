@@ -34,10 +34,11 @@ from server.memory.app.entity_resolution import (  # noqa: E402
     _short_name_mismatch,
     canonical_entity_text,
     choose_canonical_candidate,
-    compact_entity_text,
     entity_similarity,
+    identifier_mismatch,
     normalized_entropy,
 )
+from server.memory.domain.graph_quality import compact_canonical, compact_entity_text  # noqa: E402
 
 
 def _reference(
@@ -69,6 +70,7 @@ def _reference(
         and (best_score - second) >= min_gap
         and entropy <= max_entropy
         and not _short_name_mismatch(mention, best)
+        and not identifier_mismatch(mention, best)
     ):
         return EntityResolutionDecision(mention, best, best_score, "fuzzy")
     return EntityResolutionDecision(mention, mention, 1.0, "self")
@@ -137,9 +139,8 @@ def _mutations(word: str) -> list[str]:
 def test_prefilter_preserves_every_decision(candidate: str) -> None:
     """Each real-shaped candidate, plus typos/truncations/separator variants of
     it, must resolve identically with and without the prefilter."""
-    prepared = _prepare_candidates(CANDIDATES)
     for mention in _mutations(candidate):
-        got = choose_canonical_candidate(mention, prepared)
+        got = choose_canonical_candidate(mention, CANDIDATES)
         want = _reference(mention, CANDIDATES)
         assert (got.canonical_text, got.strategy) == (
             want.canonical_text,
@@ -152,14 +153,129 @@ def test_prefilter_preserves_decisions_on_random_strings() -> None:
     rng = random.Random(4242)
     alphabet = "abcdefghijklmnopqrstuvwxyz _-"
     pool = ["".join(rng.choice(alphabet) for _ in range(rng.randint(1, 24))) for _ in range(150)]
-    prepared = _prepare_candidates(CANDIDATES)
     for mention in pool:
-        got = choose_canonical_candidate(mention, prepared)
+        got = choose_canonical_candidate(mention, CANDIDATES)
         want = _reference(mention, CANDIDATES)
         assert (got.canonical_text, got.strategy) == (
             want.canonical_text,
             want.strategy,
         ), f"prefilter changed the decision for {mention!r}"
+
+
+@pytest.mark.parametrize(
+    ("mention", "candidates"),
+    [
+        # 0.952 against one more character, 0.947 against one fewer
+        ("ccbceecdhf", ["cccbceecdhf", "ccbeecdhf"]),
+        # 0.960 against two more characters, 0.941 against three more
+        (
+            "hgfedcbahgfdecabhgfcdeab",
+            ["hgfedcbaxhgfdecabhgfycdeab", "hgfedcbaxhgfdecabhgfycdezab"],
+        ),
+    ],
+)
+def test_a_runner_up_below_min_score_still_closes_the_gap(
+    mention: str, candidates: list[str]
+) -> None:
+    """The runner-up cannot reach min_score, so the length window drops it, yet it
+    sits within min_gap of the best, and the full scan refuses the merge."""
+    want = EntityResolutionDecision(mention, mention, 1.0, "self")
+    assert _reference(mention, candidates) == want
+    assert choose_canonical_candidate(mention, candidates) == want
+
+
+def test_prefilter_preserves_decisions_on_edited_variants() -> None:
+    """A mention against a few edits of itself scores around min_score, where the
+    runner-up the gap gate compares can fall below it."""
+    rng = random.Random(95)
+    alphabet = "abcdefgh"
+
+    def edited(word: str) -> str:
+        for _ in range(rng.randint(1, 3)):
+            i = rng.randrange(len(word))
+            word = rng.choice(
+                (
+                    word[:i] + rng.choice(alphabet) + word[i:],
+                    word[:i] + word[i + 1 :],
+                    word[:i] + rng.choice(alphabet) + word[i + 1 :],
+                )
+            )
+        return word
+
+    for _ in range(2000):
+        mention = "".join(rng.choice(alphabet) for _ in range(rng.randint(8, 30)))
+        candidates = [edited(mention) for _ in range(rng.randint(1, 5))]
+        got = choose_canonical_candidate(mention, candidates)
+        assert got == _reference(mention, candidates), (mention, candidates)
+
+
+@pytest.mark.parametrize(
+    ("mention", "candidates", "passes"),
+    [
+        # nothing in the window
+        ("ccbceecdhf", ["ccbeecdhf"], 1),
+        # an anagram passes both bounds and scores under min_score
+        ("abcdefghij", ["jihgfedcba"], 1),
+        # 0.976 against one more character: a runner-up under min_score is too far
+        ("abcdefghijklmnopqrst", ["abcdefghijxklmnopqrst", "abcdefghijklmnopqr"], 1),
+        # 0.952 against one more character
+        ("ccbceecdhf", ["cccbceecdhf", "ccbeecdhf"], 2),
+        ("ccbceecdhf", ["cccbceecdhf"], 2),
+    ],
+)
+def test_only_a_best_within_min_gap_of_min_score_takes_a_second_pass(
+    monkeypatch: pytest.MonkeyPatch, mention: str, candidates: list[str], passes: int
+) -> None:
+    from server.memory.app import entity_resolution as owner
+
+    original = owner._blocked_positions
+    calls = 0
+
+    def counted(*args):
+        nonlocal calls
+        calls += 1
+        return original(*args)
+
+    monkeypatch.setattr(owner, "_blocked_positions", counted)
+    assert owner.choose_canonical_candidate(mention, candidates) == _reference(mention, candidates)
+    assert calls == passes
+
+
+def test_the_second_pass_stops_at_the_first_runner_up_within_min_gap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server.memory.app import entity_resolution as owner
+
+    mention = "hgfedcbahgfdecabhgfcdeab"
+    best = "hgfedcbaxhgfdecabhgfycdeab"  # 0.960
+    candidates = [best] + [best[:i] + "z" + best[i:] for i in range(len(best))]  # 0.941
+    want = _reference(mention, candidates)
+    original = owner._prepared_similarity
+    scored = 0
+
+    def counted(*args):
+        nonlocal scored
+        scored += 1
+        return original(*args)
+
+    monkeypatch.setattr(owner, "_prepared_similarity", counted)
+    assert owner.choose_canonical_candidate(mention, candidates) == want
+    assert scored == 2
+
+
+@pytest.mark.parametrize(("min_score", "min_gap"), [(0.95, 1.0), (0.0, _MIN_TOP_GAP), (-1.0, 0.0)])
+def test_a_gate_at_or_under_zero_visits_only_the_lengths_held(
+    min_score: float, min_gap: float
+) -> None:
+    """Such a gate admits every length, in the first pass or, past a min_gap as wide
+    as the best score, in the second."""
+    import time
+
+    candidates = ["abc-defghij", "zz"]
+    t0 = time.perf_counter()
+    got = choose_canonical_candidate("abcdefghij", candidates, min_score=min_score, min_gap=min_gap)
+    assert time.perf_counter() - t0 < 5.0
+    assert got == _reference("abcdefghij", candidates, min_score=min_score, min_gap=min_gap)
 
 
 def test_ratio_upper_bound_is_actually_an_upper_bound() -> None:
@@ -190,16 +306,8 @@ def test_prepare_candidates_dedupes_and_normalises() -> None:
 
 
 def test_exact_match_still_short_circuits() -> None:
-    prepared = _prepare_candidates(CANDIDATES)
-    got = choose_canonical_candidate("ClickHouse Cloud", prepared)
+    got = choose_canonical_candidate("ClickHouse Cloud", CANDIDATES)
     assert (got.canonical_text, got.strategy) == ("clickhouse cloud", "exact")
-
-
-def test_plain_string_list_still_accepted() -> None:
-    """The public signature must keep working — callers outside the hot path pass
-    a list of strings."""
-    got = choose_canonical_candidate("clickhouse", CANDIDATES)
-    assert got.strategy == "exact"
 
 
 def test_prefilter_is_substantially_cheaper() -> None:
@@ -271,9 +379,8 @@ def test_overlap_bound_preserves_decisions_on_near_anagrams() -> None:
         "view materialized",
         "materialised view",
     ]
-    prepared = _prepare_candidates(CANDIDATES + pool)
     for mention in pool + _mutations("clickhouse cloud") + _mutations("materialized view"):
-        got = choose_canonical_candidate(mention, prepared)
+        got = choose_canonical_candidate(mention, CANDIDATES + pool)
         want = _reference(mention, CANDIDATES + pool)
         assert (got.canonical_text, got.strategy) == (want.canonical_text, want.strategy), mention
 
@@ -389,10 +496,9 @@ def test_blocking_is_substantially_cheaper_than_the_scan() -> None:
         }
     )[:3000]
     mentions = [" ".join(rng.choice(vocab) for _ in range(2)) + f" zz{i}" for i in range(10)]
-    prepared = _prepare_candidates(many)
     t0 = time.perf_counter()
     for m in mentions:
-        choose_canonical_candidate(m, prepared)
+        choose_canonical_candidate(m, many)
     blocked = time.perf_counter() - t0
     t0 = time.perf_counter()
     for m in mentions:
@@ -451,12 +557,10 @@ def test_entropy_rounding_boundaries_keep_the_full_scoring_decision():
 
 
 def test_compact_ascii_alphabet_and_unicode_letters():
-    from server.memory.app.entity_resolution import _compact_canonical
-
-    assert _compact_canonical("".join(map(chr, range(128)))) == (
+    assert compact_canonical("".join(map(chr, range(128)))) == (
         "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
     )
-    assert _compact_canonical("東京/café—Straße") == "東京caféStraße"
+    assert compact_canonical("東京/café—Straße") == "東京caféStraße"
     assert compact_entity_text("  Foo_Bar/Baz:123-.  ") == "foobarbaz123"
     assert compact_entity_text("cafe\u0301 cloud") == "cafécloud"
     assert compact_entity_text("İstanbul-TOKYO") == "istanbultokyo"

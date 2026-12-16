@@ -25,6 +25,7 @@ from server.core.datetimes import naive_utc_now
 from server.core.hashing import sha256_value
 from server.memory.api.models_bulk import (
     REFUSED,
+    REJECTED_BEFORE,
     MemoryBulkSetInput,
     _BulkSetEntry,
 )
@@ -133,8 +134,10 @@ class _StoreCH(StubCH):
             return [
                 {
                     "head_sha": r["content_sha256"],
+                    "session_id": r["session_id"],
                     "memory_key": r["memory_key"],
                     "memory_id": r["memory_id"],
+                    "head_tags": r["tags"],
                 }
                 for r in heads
                 if r["content_sha256"] in params["shas"]
@@ -173,11 +176,8 @@ def harness(monkeypatch: pytest.MonkeyPatch):
     what it leaves: embedding rows, usage events and audit rows. `verdicts` scripts the
     conflict check per value (clear otherwise); `blacklist` names a refused substring."""
     import server.core.ch as ch_mod
-    from server.settings import settings
 
     no_delete_in_flight(monkeypatch)
-    # One conflict statement per fact: the scripted check stands in for it.
-    monkeypatch.setattr(settings, "memory_write_candidate_batch", 0)
     real_client = ch_mod.get_client
     stubs: list[Any] = []
 
@@ -583,7 +583,8 @@ async def test_a_key_restored_after_its_delete_is_unchanged(harness) -> None:
 
 
 def test_every_verdict_a_bulk_write_refuses_names_its_check() -> None:
-    assert set(_import_mod._CHECK_OF) == REFUSED
+    # rejected_before refuses only a session capture held for review, which no import is.
+    assert set(_import_mod._CHECK_OF) == REFUSED - {REJECTED_BEFORE}
 
 
 @pytest.mark.asyncio
@@ -819,10 +820,10 @@ async def test_an_import_keeps_the_newest_statement_of_an_attribute(
     source exported them in, only the newest stays active, and each result keeps its own
     entry's key."""
 
-    async def _policy(*_: Any, **__: Any) -> str:
-        return "newest_wins"
+    async def _row(*_: Any, **__: Any) -> dict[str, Any]:
+        return {"default_conflict_policy": "newest_wins"}
 
-    monkeypatch.setattr("server.memory.app.conflicts.namespace_conflict_policy", _policy)
+    monkeypatch.setattr("server.memory.store.conflicts.namespace_write_row", _row)
     ch = _StoreCH()
     harness(ch)
     entries = [
@@ -1286,3 +1287,47 @@ async def test_an_entry_the_blacklist_could_not_check_names_that_reason(
     out = await handle_memory_import(_input({"value": long_text}, {"value": "Dog is Biscuit."}))
     assert _outcomes(out) == [("refused", "blacklist_unchecked"), ("written", "")]
     assert out.totals.refused == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.suite_gate
+async def test_a_suite_refusal_reads_refused_checks_required(harness) -> None:
+    """Fails when an item a required regression suite holds ends the import, is written,
+    or is reported without the hash to record results under; a dry run must agree."""
+    from server.memory.domain.suite_gate import Check, SuiteAnswer
+    from server.memory.store import suite_gate
+
+    held_text, free_text = "Deploys go out on Friday.", "Dog is Biscuit."
+
+    async def _required(org: str, namespace: str, pairs: Any, _ch: Any) -> SuiteAnswer:
+        return SuiteAnswer(
+            answered=frozenset((org, namespace, key, sha) for key, sha in pairs),
+            checks={
+                (org, namespace, key, sha): Check("deploys", 2, "missing")
+                for key, sha in pairs
+                if sha == sha256_value(held_text)
+            },
+        )
+
+    before = suite_gate._reader
+    suite_gate.use_reader(_required)
+    try:
+        ch = _StoreCH()
+        harness(ch)
+        entries = ({"value": held_text}, {"value": free_text}, {"value": held_text})
+        dry = await handle_memory_import(_input(*entries, dry_run=True))
+        assert ch.rows_for("loom.memory") == []
+        out = await handle_memory_import(_input(*entries))
+    finally:
+        suite_gate.use_reader(before)
+
+    expected = [("refused", "checks_required"), ("written", ""), ("refused", "checks_required")]
+    assert _outcomes(out) == _outcomes(dry) == expected
+    assert [r.content_sha256 for r in out.results] == [r.content_sha256 for r in dry.results]
+    assert [r.content_sha256 for r in out.results] == [
+        sha256_value(held_text),
+        "",
+        sha256_value(held_text),
+    ]
+    assert out.totals.model_dump() == {"written": 1, "held": 0, "skipped": 0, "refused": 2}
+    assert [json.loads(r["value"]) for r in ch.rows_for("loom.memory")] == [free_text]

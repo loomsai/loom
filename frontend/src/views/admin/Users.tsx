@@ -12,7 +12,7 @@ import { ListPager, usePageSize } from "../../components/ui/ListPager";
 import { hasOrgAdminClaim } from "../../lib/role";
 import { adminListUsers, claimRelease, type AdminUserRow, type AdminUsersResult } from "../../api";
 import { EmptyState } from "../../components/EmptyState";
-import { parseChTime } from "../../lib/format";
+import { parseChTime } from "../../lib/chTime";
 import { ListState } from "../../components/ui/ListState";
 import { ListTime } from "../../components/ui/ListTime";
 import { ListToolbar } from "../../components/ui/ListToolbar";
@@ -24,7 +24,7 @@ import { confirmAction } from "../../components/ConfirmDialog";
 import { PageContainer } from "../../layout/PageContainer";
 import { ScopeBadge } from "../../components/ScopeBadge";
 import { TableSkeleton } from "../../components/Skeleton";
-import { Alert, PageHeader, TipTarget } from "../../components/ui";
+import { Alert, PageHeader, PathSteps, TipTarget } from "../../components/ui";
 import { isCollectionName } from "../../lib/namespace";
 import {
   collectionPlace,
@@ -39,7 +39,7 @@ import {
 type Filter = "all" | "pending" | "active7d";
 
 /**
- * Users — platform-admin-only view. Aggregates every subject in the
+ * Users — org-admin view. Aggregates every subject in the
  * org with the set of namespaces they hold + role on each + last
  * activity. Service accounts hidden by default; toggle to surface.
  *
@@ -62,18 +62,21 @@ export function Users() {
   const [pageSize, setPageSize] = usePageSize("users");
   // A refresh keeps the list on screen, marked busy, until it answers.
   const [refreshing, setRefreshing] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
 
+  // admin.users requires ORG_ADMIN: without it the page says so and reads nothing.
+  const operator = hasOrgAdminClaim(whoami);
   // Refresh and Retry read again through the effect, so a newer read drops an older one.
   const [reads, setReads] = useState(0);
   const load = (signal: AbortSignal, live: () => boolean) => {
-    if (!identity) return;
+    if (!identity || !operator) return;
     setError(null);
     setRefreshing(true);
     adminListUsers(
       {
         org: identity.org,
         include_service_accounts: includeServiceAccounts,
-        // admin.users has no offset: one read of up to 1,000 accounts, paged here.
+        // Up to 1,000 accounts a read, paged here; "Load more accounts" reads the next ones.
         limit: 1000,
       },
       { signal },
@@ -90,14 +93,29 @@ export function Users() {
         if (live()) setRefreshing(false);
       });
   };
-  useAbortableEffect(load, [identity?.org, includeServiceAccounts, reads]);
+  useAbortableEffect(load, [identity?.org, includeServiceAccounts, reads, operator]);
+
+  // The next accounts after those loaded. They are added only to the read their cursor
+  // came from: a refresh or a toggle in the meantime replaced it.
+  const loadMore = () => {
+    const sent = data?.next_cursor;
+    if (!identity || !sent) return;
+    setLoadingMore(true);
+    adminListUsers({ org: identity.org, include_service_accounts: includeServiceAccounts, limit: 1000, cursor: sent })
+      .then((d) => {
+        // A server a release behind answers the first accounts again: none are added.
+        if (d.ignored_args?.includes("cursor")) throw new Error("This server does not page accounts yet.");
+        setData((cur) => (cur && cur.next_cursor === sent ? { ...d, users: [...cur.users, ...d.users] } : cur));
+      })
+      .catch((e) => toastError("Loading more accounts failed", e, { read: true }))
+      .finally(() => setLoadingMore(false));
+  };
 
   const rows = useMemo(() => filtered(data, filter), [data, filter]);
 
   if (!identity) return null;
 
-  // admin.users requires ORG_ADMIN.
-  if (!hasOrgAdminClaim(whoami)) {
+  if (!operator) {
     return (
       <PageContainer>
         <EmptyState
@@ -113,7 +131,7 @@ export function Users() {
   // toggle's read answers, its counts and rows are not drawn.
   const dataCurrent = dataWithServiceAccounts === includeServiceAccounts;
   const pageRows = rows.slice(page * pageSize, (page + 1) * pageSize);
-  // One read holds at most 1,000 accounts: past that the list says it holds the first ones.
+  // Until every page is loaded, the list says it holds the first accounts.
   const cut = data !== null && data.total > data.users.length;
   const count =
     !error && data && dataCurrent && rows.length > 0
@@ -126,7 +144,7 @@ export function Users() {
   const options = data
     ? [
         // Each counts the accounts loaded, as its filter lists them (the toolbar says when
-        // they are the first 1,000 of more).
+        // they are the first of more).
         { value: "all", label: "All", count: data.users.length },
         {
           value: "pending",
@@ -153,6 +171,7 @@ export function Users() {
       <div className="mb-6">
         <PageHeader
           title="Users"
+          description="See who can access the organization, what they can reach, and when they were last active."
           actions={
             <BusyButton
               type="secondary"
@@ -165,12 +184,8 @@ export function Users() {
             </BusyButton>
           }
         >
-          <ScopeBadge kind="namespace" value={identity.namespace} />
+          <ScopeBadge kind="org" value={identity.org} />
         </PageHeader>
-        <p className="text-sm text-text-muted max-w-2xl">
-          Every subject in <span className="font-mono">{identity.org}</span> with namespace grants + last-activity. Use
-          this to answer "who has access to X" and "when was Y last on."
-        </p>
       </div>
 
       {/* Mounted before the first read answers, so its count is announced when it lands; it
@@ -256,11 +271,18 @@ export function Users() {
             }}
             topId="users-list"
           />
+          {data.next_cursor && (
+            <BusyButton type="secondary" htmlType="button" onClick={loadMore} busy={loadingMore}>
+              Load more accounts
+            </BusyButton>
+          )}
 
           <div className="mt-3 text-xs text-text-muted">
             To make someone a platform admin, an operator adds their login handle, or the email they sign in with over
             SSO, to <code className="code-inline text-xs">LOOM_PLATFORM_ADMINS</code> in the deployment's environment,
-            and they sign in again.
+            and they sign in again. With SSO, members of the identity provider's group named by{" "}
+            <code className="code-inline text-xs">LOOM_OIDC_PLATFORM_ADMIN_GROUP</code> sign in as platform admins too;
+            Loom does not record who is in that group, so they carry no badge here.
           </div>
         </div>
       )}
@@ -272,7 +294,7 @@ export function Users() {
 
 const SEVEN_DAYS_MS = 7 * 24 * 3600 * 1000;
 
-/** The accounts the filter keeps (admin.users has no offset, so the pages are cut here). */
+/** The loaded accounts the filter keeps; the pages are cut here. */
 function filtered(data: AdminUsersResult | null, filter: Filter): AdminUserRow[] {
   if (!data) return [];
   if (filter === "pending") return data.users.filter((u) => u.grants.some((g) => g.pending_role));
@@ -477,7 +499,19 @@ function GrantBadges({ grants, read }: { grants: AdminUserRow["grants"]; read: C
         // Titles repeat: a collection's place and address are in its tip.
         const place = collectionPlace(g.namespace, collections);
         return (
-          <TipTarget key={key} tip={place ? `${place} · ${g.namespace}` : g.namespace}>
+          <TipTarget
+            key={key}
+            tip={
+              place.length > 0 ? (
+                <>
+                  <PathSteps steps={place} />
+                  {` · ${g.namespace}`}
+                </>
+              ) : (
+                g.namespace
+              )
+            }
+          >
             {badge}
           </TipTarget>
         );

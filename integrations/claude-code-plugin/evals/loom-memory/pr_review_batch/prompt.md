@@ -1,6 +1,8 @@
 ---
 name: pr_review_batch
+tags: [loom-memory]
 max_turns: 40
+timeout_seconds: 900
 allowed_tools: [Read, Skill]
 ---
 

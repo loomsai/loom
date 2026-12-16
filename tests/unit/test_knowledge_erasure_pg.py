@@ -162,7 +162,7 @@ def test_the_erasure_reads_each_named_namespace_once_with_an_idle_limit_for_it(
     conn = _ErasureConn()
 
     @contextlib.asynccontextmanager
-    async def dedicated() -> Any:
+    async def dedicated(**_: Any) -> Any:
         yield conn
 
     async def evidence(org: str, namespaces: Any, user_id: Any, **_: Any) -> Any:
@@ -172,27 +172,36 @@ def test_the_erasure_reads_each_named_namespace_once_with_an_idle_limit_for_it(
 
     monkeypatch.setattr(pg, "dedicated", dedicated)
     monkeypatch.setattr(steps_pg, "documents_in_clickhouse", evidence)
-    monkeypatch.setattr(steps_pg, "_evidence_idle_ms", lambda: 1234)
+    monkeypatch.setattr(pg, "idle_across_ch_read_ms", lambda: 1234)
     asyncio.run(steps_pg._erase_knowledge_once("o", ["a", "a"], None))
     assert read == [["a"]]
     assert "SET LOCAL idle_in_transaction_session_timeout = 1234" in executed
 
 
 @pytest.mark.parametrize(
-    ("read_s", "retries", "pool_ms", "expected"),
+    ("read_s", "write_s", "reads", "writes", "expected"),
     [
-        (30.0, 2, 10_000, 100_000),  # three attempts of 30 s, and 10 s of reconnects
-        (1.0, 1, 20_000, 20_000),  # never below the pool's own limit
-        (0.0, 2, 10_000, 0),  # reads unbounded: no idle limit
+        # Three attempts of each call (30 s reads, 60 s inserts), and 10 s each.
+        (30.0, 60.0, 1, 0, 100_000),
+        (30.0, 60.0, 2, 1, 390_000),
+        (0.0, 60.0, 0, 1, 190_000),  # an unbounded class the run does not use
+        (0.0, 60.0, 2, 1, 0),  # reads unbounded: no idle limit
+        (30.0, 0.0, 2, 1, 0),  # inserts unbounded: no idle limit
+        (1.0, 1.0, 1, 0, 20_000),  # never below the pool's own limit
     ],
 )
-def test_the_erasure_idle_limit_covers_every_attempt_of_one_read(
-    monkeypatch: pytest.MonkeyPatch, read_s: float, retries: int, pool_ms: int, expected: int
+def test_the_idle_limit_covers_every_attempt_of_each_read_and_insert(
+    monkeypatch: pytest.MonkeyPatch,
+    read_s: float,
+    write_s: float,
+    reads: int,
+    writes: int,
+    expected: int,
 ) -> None:
-    monkeypatch.setattr(ch, "class_timeout_s", lambda cls: read_s)
-    monkeypatch.setattr(settings, "ch_replica_bound_retries", retries)
-    monkeypatch.setattr(pg, "idle_timeout_ms", lambda: str(pool_ms))
-    assert steps_pg._evidence_idle_ms() == expected
+    monkeypatch.setattr(ch, "class_timeout_s", lambda cls: {"read": read_s, "write": write_s}[cls])
+    monkeypatch.setattr(settings, "ch_replica_bound_retries", 2)
+    monkeypatch.setattr(pg, "idle_timeout_ms", lambda: "20000")
+    assert pg.idle_across_ch_ms(reads=reads, writes=writes) == expected
 
 
 def test_the_knowledge_erasure_deletes_the_scope_s_dataset_catalog_rows_last(
@@ -221,7 +230,7 @@ def test_the_knowledge_erasure_deletes_the_scope_s_dataset_catalog_rows_last(
             yield
 
     @contextlib.asynccontextmanager
-    async def dedicated() -> Any:
+    async def dedicated(**_: Any) -> Any:
         yield _Conn()
 
     async def evidence(*a: Any, **k: Any) -> Any:
@@ -230,6 +239,6 @@ def test_the_knowledge_erasure_deletes_the_scope_s_dataset_catalog_rows_last(
 
     monkeypatch.setattr(pg, "dedicated", dedicated)
     monkeypatch.setattr(steps_pg, "documents_in_clickhouse", evidence)
-    monkeypatch.setattr(steps_pg, "_evidence_idle_ms", lambda: 1)
+    monkeypatch.setattr(pg, "idle_across_ch_read_ms", lambda: 1)
     removed, _ = asyncio.run(steps_pg._erase_knowledge_once("o", ["a"], None))
     assert deleted == ["loom.knowledge_jobs", "loom.knowledge_datasets"] and removed == 3

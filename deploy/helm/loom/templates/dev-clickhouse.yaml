@@ -1,53 +1,9 @@
 {{- if .Values.devClickhouse.enabled }}
 {{- $name := include "loom.chHost" . }}
-{{- /* Single-node ClickHouse with embedded Keeper for test clusters: the
-keeper, MergeTree, access-control and system-log defaults of
-deploy/clickhouse-config. No lemmatizer, so the migrations skip the NLP
-columns. */}}
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: {{ $name }}
-  labels:
-    {{- include "loom.labels" . | nindent 4 }}
-    app.kubernetes.io/component: clickhouse
-data:
-  keeper.xml: |
-    <clickhouse>
-      <keeper_server>
-        <tcp_port>9181</tcp_port>
-        <server_id>1</server_id>
-        <log_storage_path>/var/lib/clickhouse/coordination/log</log_storage_path>
-        <snapshot_storage_path>/var/lib/clickhouse/coordination/snapshots</snapshot_storage_path>
-        <raft_configuration>
-          <server><id>1</id><hostname>localhost</hostname><port>9234</port></server>
-        </raft_configuration>
-      </keeper_server>
-      <zookeeper>
-        <node><host>localhost</host><port>9181</port></node>
-      </zookeeper>
-      <keeper_map_path_prefix>/keeper_map_tables</keeper_map_path_prefix>
-    </clickhouse>
-  access_control.xml: |
-    <clickhouse>
-      <access_control_improvements>
-        <users_without_row_policies_can_read_rows>false</users_without_row_policies_can_read_rows>
-      </access_control_improvements>
-    </clickhouse>
-  system_logs.xml: |
-    <clickhouse>
-      <query_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></query_log>
-      <text_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></text_log>
-    </clickhouse>
-  merge_tree_settings.xml: |
-    <clickhouse>
-      <merge_tree>
-        <enable_block_number_column>1</enable_block_number_column>
-        <enable_block_offset_column>1</enable_block_offset_column>
-        <non_replicated_deduplication_window>1000</non_replicated_deduplication_window>
-      </merge_tree>
-    </clickhouse>
----
+{{- /* Single-node ClickHouse with embedded Keeper for test clusters, on the
+configuration of dev-clickhouse-config.yaml. ClickHouse reads it only when it
+starts, and a subPath mount never sees an update, so the pod rolls when its data
+changes (not its labels, which name the chart version). */}}
 apiVersion: v1
 kind: Service
 metadata:
@@ -84,7 +40,7 @@ spec:
         app.kubernetes.io/name: {{ $name }}
         app.kubernetes.io/instance: {{ .Release.Name }}
       annotations:
-        checksum/config: {{ .Values.devClickhouse | toJson | sha256sum }}
+        checksum/config: {{ list .Values.devClickhouse (include (print $.Template.BasePath "/dev-clickhouse-config.yaml") . | fromYaml).data | toJson | sha256sum }}
     spec:
       containers:
         - name: clickhouse
@@ -95,7 +51,7 @@ spec:
             - name: CLICKHOUSE_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "loom.secretName" . }}
+                  name: {{ include "loom.secretName" . | quote }}
                   key: LOOM_CH_PASSWORD
             - name: CLICKHOUSE_DB
               value: loom

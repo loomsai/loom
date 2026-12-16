@@ -4,7 +4,32 @@
  * these do too.
  */
 import type { GrantEntry } from "../api";
-import { displaySubject, isServiceSubject } from "./format";
+
+/** Service-account subjects are minted as `sa:<client>-<6 hex>` (see
+ *  server/identity/app/me_service_accounts.py). Nobody should read that string on a card:
+ *  `sa:reporter-a1b2c3` → "Reporter bot". Human subjects (emails, the self-signup
+ *  `personal-*` form) come back unchanged. */
+export function isServiceSubject(subject: string | null | undefined): boolean {
+  return !!subject && subject.startsWith("sa:");
+}
+
+export function displaySubject(subject: string | null | undefined): string {
+  if (!subject) return "—";
+  if (!isServiceSubject(subject)) return subject;
+  const name = subject.slice("sa:".length).replace(/-[0-9a-f]{6,}$/i, "");
+  const words = name
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1));
+  return words.length ? `${words.join(" ")} bot` : "Service account";
+}
+
+/** The name an actor label shows (`human:<subject>`, `process:<name>`, or `agent` when the
+ *  label is empty): its subject, as `displaySubject` shows it. */
+export function actorName(actor: string, agent = ""): string {
+  const a = actor || agent;
+  return displaySubject(a.replace(/^(human|process):/, ""));
+}
 
 /** A grant's spellings, lowered: its subject and the others folded onto it (`also`). */
 export function grantSpellings(r: Pick<GrantEntry, "subject" | "also">): string[] {

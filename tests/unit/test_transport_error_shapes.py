@@ -85,21 +85,23 @@ def test_mcp_answers_identity_incomplete_as_a_tool_result(org_level_tool: list[s
     assert org_level_tool == [], "a refused call never runs the handler"
 
 
-def test_mcp_internal_error_frame_carries_no_exception_text(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize(("op_name", "write"), [("memory.search", False), ("memory.set", True)])
+def test_mcp_internal_error_names_the_op_and_keeps_exception_text_in_logs(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, op_name: str, write: bool
 ) -> None:
+    from server.operations.registry import OPERATIONS_BY_NAME
+    from server.transport.mcp_refusals import classify_tool_errors
+
     monkeypatch.setattr(mcp_call, "_emit_mcp_event", lambda *a, **k: None)
     monkeypatch.setattr(mcp_outcome, "_emit_mcp_event", lambda *a, **k: None)
 
-    class _Op:
-        name = "memory.search"
-
+    op = OPERATIONS_BY_NAME[op_name]
     with caplog.at_level(logging.ERROR):
         out = mcp_outcome._handler_failed(
             RuntimeError(LEAK),
             3,
-            "loom_search",
-            _Op(),
+            op.mcp_tool_name,
+            op,
             {},
             None,
             None,
@@ -108,9 +110,14 @@ def test_mcp_internal_error_frame_carries_no_exception_text(
             rl_ns="ns",
             elapsed_ms=1,
         )
-    msg = out["error"]["message"]
-    assert "DB::Exception" not in msg and "SELECT" not in msg
-    assert "rid-123" in msg
+    error = classify_tool_errors(out)["error"]
+    msg, data = error["message"], error["data"]
+    assert "DB::Exception" not in str(error) and "SELECT" not in str(error)
+    assert op_name in msg and "rid-123" in msg and "Loom administrator" in msg
+    assert "objects" not in data
+    assert (data["op"], data["request_id"], data["retryable"]) == (op_name, "rid-123", False)
+    assert ("Check the saved state before retrying." in msg) is write
+    assert (data.get("outcome_unknown") is True) is write
     assert "DB::Exception" in caplog.text, "the full exception is logged server-side"
 
 
@@ -120,7 +127,6 @@ def test_http_internal_error_detail_carries_no_exception_text(
     import server.transport.http as http
 
     monkeypatch.setattr(http, "_emit_event", lambda *a, **k: None)
-    monkeypatch.setattr(http, "_record_failure", lambda *a, **k: None)
 
     async def _boom(inp: Any) -> _Out:
         raise RuntimeError(LEAK)

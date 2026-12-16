@@ -32,9 +32,10 @@ import { oneOf } from "../lib/oneOf";
  * One transition of a task, with its reason (every move off the happy path carries one).
  * Accept takes an optional priority edit; defer a resume time; block what it is blocked
  * on; reassign the inbox the task goes to. Unblock takes a note. The others take the
- * reason alone.
+ * reason alone; dismissing a question is its cancel. Dismiss, a reminder's close, asks for
+ * nothing and never opens it, and a question's answer has a dialog of its own.
  */
-export type ReasonAction = Exclude<TaskAction, "edit" | "resume" | "start">;
+export type ReasonAction = Exclude<TaskAction, "edit" | "resume" | "start" | "dismiss" | "answer">;
 
 interface Props {
   open: boolean;
@@ -69,7 +70,11 @@ const DESCRIPTION: Record<ReasonAction, string> = {
   reassign:
     "Cancels the task here and posts a copy into another inbox, whose trust policy applies to the original poster.",
   reopen: "Puts a failed, won't-do or cancelled task back in the queue.",
+  dismiss_question: "No decision is recorded. The asking agent reads the question as dismissed.",
 };
+
+// A title that says more than the move's label.
+const TITLE: Partial<Record<ReasonAction, string>> = { dismiss_question: "Dismiss question" };
 
 const NEEDS_REASON: ReadonlySet<ReasonAction> = new Set([
   "fail",
@@ -79,6 +84,7 @@ const NEEDS_REASON: ReadonlySet<ReasonAction> = new Set([
   "cancel",
   "reassign",
   "reopen",
+  "dismiss_question",
 ]);
 // The danger button for a move that throws work away. Won't do is a decision with a reason,
 // undone by Reopen: the primary.
@@ -163,6 +169,7 @@ export function TaskActionDialog({
           result = await unblockTask(identity, id, note.trim());
           break;
         case "cancel":
+        case "dismiss_question":
           result = await cancelTask(identity, id, r);
           break;
         case "reopen":
@@ -185,7 +192,7 @@ export function TaskActionDialog({
     <DialogFrame
       open={open}
       onOpenChange={onOpenChange}
-      title={ACTION_LABEL[action]}
+      title={TITLE[action] ?? ACTION_LABEL[action]}
       description={DESCRIPTION[action]}
       onCloseAutoFocus={onCloseAutoFocus}
       footer={

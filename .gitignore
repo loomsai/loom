@@ -15,6 +15,11 @@
 *.key
 secrets.json
 
+# Qualification state and results can contain credentials.
+/integrations/librechat/qualification/.state.json
+/integrations/librechat/qualification/results.json
+/integrations/librechat/qualification/results-*.json
+
 # ============================================================
 # Frontend (React/Vite dashboard served at /) — node deps + build output
 # ============================================================
@@ -36,7 +41,7 @@ frontend/e2e-screenshots/
 # ============================================================
 # Python
 # ============================================================
-.venv/
+.venv
 .venv-sdk-adapters/
 .venv-i18n/
 venv/
@@ -65,6 +70,9 @@ htmlcov/
 nosetests.xml
 coverage.xml
 coverage.json
+/frontend/coverage/
+/sdk/ruby/coverage/
+/sdk/typescript/coverage/
 *.cover
 *.py,cover
 .tox/
@@ -207,3 +215,6 @@ skills-lock.json
 
 # The documentation site build (mkdocs build)
 /site/
+
+# Operator secrets for the source worker Compose profile.
+/source_worker/operator/

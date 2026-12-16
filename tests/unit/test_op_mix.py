@@ -32,6 +32,7 @@ def test_classify_verbs() -> None:
     assert op_mix.classify("memory.delete") == "delete"
     assert op_mix.classify("working_memory.append") == "scratchpad"
     assert op_mix.classify("memory.consolidate") == "maintain"
+    assert op_mix.classify("memory.consolidate_apply") == "maintain"
     assert op_mix.classify("knowledge.search") == "other"
 
 

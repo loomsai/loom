@@ -80,7 +80,7 @@ async def test_github_readers_pass_the_base_branch(monkeypatch: pytest.MonkeyPat
 
     monkeypatch.setattr(gh, "_get", _get)
     await gh.merged_prs_since("o/r", "t", None, base="26.3")
-    await gh.merged_prs_window("o/r", "t", "2026-09-01", base="26.3")
+    [pr async for pr in gh.merged_prs_window("o/r", "t", "2026-09-01", base="26.3")]
     await gh.merged_prs_since("o/r", "t", None)  # no base -> no filter
     assert calls[0]["base"] == "26.3"
     assert " base:26.3" in calls[1]["q"]

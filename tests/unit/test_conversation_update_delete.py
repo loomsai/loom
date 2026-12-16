@@ -1,13 +1,15 @@
-"""Unit tests for conversation.update and conversation.delete.
+"""Unit tests for conversation.update, the thread metadata it and conversation.create
+refuse, conversation.delete's input guard and the embeddings tombstones of compaction (the
+delete itself: test_conversation_delete.py).
 
 Boundaries we stub:
   - conversation_repo.fetch_thread       (live row lookup)
   - conversation_repo.insert_thread      (update: RMT-collapsing rewrite)
-  - conversation_repo.tombstone_thread   (delete: bulk soft-delete)
 """
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from typing import Any
 
@@ -172,47 +174,100 @@ async def test_update_with_no_fields_raises_400() -> None:
     assert exc.value.detail["code"] == "NO_FIELDS_PROVIDED"
 
 
+_KEYS = {"org": "clickhouse", "namespace": "finance", "agent": "reviewer", "thread_id": "t-1"}
+_EXISTING = {**_KEYS, "title": "", "metadata": "{}", "run_id": "-", "user_id": "-"}
+
+
+def _nested(levels: int) -> dict[str, Any]:
+    """Metadata whose deepest value, an empty array, is at level `levels`, the outer object
+    being the first."""
+    value: list[Any] = []
+    for _ in range(levels - 2):
+        value = [value]
+    return {"x": value}
+
+
+async def _write(
+    monkeypatch: pytest.MonkeyPatch,
+    op: str,
+    metadata: dict[str, Any],
+    written: list[dict[str, Any]],
+) -> None:
+    """Runs `op` with `metadata`, appending the thread rows it writes to `written`; every
+    read and write is stubbed."""
+    from server.knowledge.api.models_conversations import (
+        ConversationCreateInput,
+        ConversationUpdateInput,
+    )
+    from server.knowledge.app import conversations
+    from server.knowledge.store import conversations as conversation_repo
+
+    async def fake_fetch(*a, **kw):
+        return _EXISTING
+
+    async def fake_insert(row, *, ch=None):
+        written.append(row)
+
+    monkeypatch.setattr(conversation_repo, "fetch_thread", fake_fetch)
+    monkeypatch.setattr(conversation_repo, "insert_thread", fake_insert)
+    if op == "create":
+        await conversations.handle_conversation_create(
+            ConversationCreateInput(**_KEYS, metadata=metadata)
+        )
+    else:
+        await conversations.handle_conversation_update(
+            ConversationUpdateInput(**_KEYS, metadata=metadata)
+        )
+
+
+@pytest.mark.parametrize("op", ["create", "update"])
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"project": "billing", "score": float("nan"), "ticket": "T-1"},
+        {"limit": float("inf")},
+        {"nested": [{"low": float("-inf")}]},
+        {"preview": "abc\ud83d"},
+        {"\ud800": 1},
+        _nested(1025),
+    ],
+    ids=["nan", "infinity", "nested", "lone-surrogate", "surrogate-key", "too-deep"],
+)
+@pytest.mark.asyncio
+async def test_thread_metadata_clickhouse_cannot_read_is_a_422_naming_it(
+    monkeypatch: pytest.MonkeyPatch, op: str, metadata: dict[str, Any]
+) -> None:
+    """Fails while such metadata is stored: ClickHouse's JSON functions read none of it, and
+    the titler's refusal mark would replace it whole."""
+    from server.core.errors import ValidationError
+
+    written: list[dict[str, Any]] = []
+    with pytest.raises(ValidationError) as refused:
+        await _write(monkeypatch, op, metadata, written)
+    assert written == []
+    assert refused.value.status_code == 422
+    assert refused.value.extra["field"] == "metadata"
+    # The 422 body encodes as UTF-8 JSON.
+    json.dumps(refused.value.to_detail(), allow_nan=False, ensure_ascii=False).encode()
+
+
+@pytest.mark.parametrize("op", ["create", "update"])
+@pytest.mark.asyncio
+async def test_thread_metadata_clickhouse_reads_is_stored(
+    monkeypatch: pytest.MonkeyPatch, op: str
+) -> None:
+    # The deepest metadata ClickHouse reads: a value at level 1024.
+    deep = _nested(1023)
+    metadata = {"emoji": "\U0001f600", "tiny": 1e-300, "big": 10**30, "none": None, "deep": deep}
+    written: list[dict[str, Any]] = []
+    await _write(monkeypatch, op, metadata, written)
+    [row] = written
+    assert json.loads(row["metadata"]) == metadata
+
+
 # ============================================================
 # conversation.delete
 # ============================================================
-
-
-@pytest.mark.asyncio
-async def test_delete_tombstones_three_tables(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from server.knowledge.api.models_conversations import ConversationDeleteInput
-    from server.knowledge.app.conversations import handle_conversation_delete
-    from server.knowledge.store import conversations as conversation_repo
-
-    captured: dict[str, Any] = {}
-
-    async def fake_tombstone(org, ns, agent, thread_id, *, when, ch=None):
-        captured["thread_id"] = thread_id
-        captured["when"] = when
-        return {
-            "loom.conversations": 42,
-            "loom.conversation_threads": 1,
-            "loom.conversation_embeddings": 42,
-        }
-
-    monkeypatch.setattr(conversation_repo, "tombstone_thread", fake_tombstone)
-
-    out = await handle_conversation_delete(
-        ConversationDeleteInput(
-            org="clickhouse",
-            namespace="finance",
-            agent="reviewer",
-            thread_id="t-1",
-            confirm_thread_id="t-1",
-        )
-    )
-    assert out.thread_id == "t-1"
-    assert out.total == 85
-    assert out.rows_affected["loom.conversations"] == 42
-    assert out.rows_affected["loom.conversation_threads"] == 1
-    assert out.rows_affected["loom.conversation_embeddings"] == 42
-    assert captured["thread_id"] == "t-1"
 
 
 @pytest.mark.asyncio
@@ -251,17 +306,14 @@ async def test_update_op_registered_with_writer_role() -> None:
 
 
 @pytest.mark.asyncio
-async def test_delete_op_registered_with_admin_role_and_audit() -> None:
-    """Destructive op: ADMIN-only and audit=True.
-
-    Single-thread soft-delete is bounded enough not to need the full
-    erasure saga, but it still mutates state — audit=True ensures the
-    event lands in loom.audit_log under the hash chain."""
+async def test_delete_op_registered_with_writer_role_and_audit() -> None:
+    """A writer may call it (the handler admits admins and the session's own writers),
+    and audit=True puts each delete in loom.audit_log under the hash chain."""
     from server.knowledge.api.ops_conversations import OPERATIONS
     from server.operations.base import Role
 
     op = next(o for o in OPERATIONS if o.name == "conversation.delete")
-    assert op.required_role == Role.ADMIN
+    assert op.required_role == Role.WRITER
     assert op.audit is True
 
 
@@ -295,7 +347,7 @@ async def test_named_turns_are_tombstoned_in_byte_bounded_slices() -> None:
 @pytest.mark.asyncio
 async def test_the_tombstone_reads_with_sequential_consistency() -> None:
     """The rows a tombstone copies and its re-read come from sequential reads: a lagging
-    replica must not miss a turn appended just before the delete."""
+    replica must not miss a turn appended just before the compaction."""
     from server.core.ch import query_settings
     from server.knowledge.store import conversations as repo
 
@@ -304,26 +356,21 @@ async def test_the_tombstone_reads_with_sequential_consistency() -> None:
     class _CH:
         async def query_all(self, sql: str, params: dict[str, Any] | None = None):
             seen.append(query_settings().get("select_sequential_consistency") == 1)
-            if sql.startswith("SELECT DISTINCT embedding_model, msg_id"):
-                return [{"embedding_model": "m", "msg_id": "m1"}]  # the delete's key read
             return []
 
         async def execute(self, sql: str, params: dict[str, Any] | None = None, **kw: Any):
             # The settings the client attaches to the statement it sends.
             seen.append(query_settings().get("select_sequential_consistency") == 1)
 
-    for msg_ids in (None, ["m1"]):
-        seen.clear()
-        await repo.tombstone_embeddings(
-            "o", "n", "a", "t", msg_ids=msg_ids, when=datetime(2026, 9, 1, 12, 0, 0), ch=_CH()
-        )
-        # The key read (delete only), the reconcile and its re-read.
-        assert len(seen) == (3 if msg_ids is None else 2) and all(seen)
+    await repo.tombstone_embeddings(
+        "o", "n", "a", "t", msg_ids=["m1"], when=datetime(2026, 9, 1, 12, 0, 0), ch=_CH()
+    )
+    # The reconcile and its re-read.
+    assert len(seen) == 2 and all(seen)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("msg_ids", [None, ["m1"]])
-async def test_a_reconcile_that_never_settles_fails_instead_of_looping(msg_ids) -> None:
+async def test_a_reconcile_that_never_settles_fails_instead_of_looping() -> None:
     """A re-read that keeps finding unheld rows stops after a fixed number of rounds and
     answers OVERLOADED, which the client retries."""
     from server.core.errors import OverloadedError
@@ -333,8 +380,6 @@ async def test_a_reconcile_that_never_settles_fails_instead_of_looping(msg_ids) 
         rounds = 0
 
         async def query_all(self, sql: str, params: dict[str, Any] | None = None):
-            if sql.startswith("SELECT DISTINCT embedding_model, msg_id"):
-                return [{"embedding_model": "m", "msg_id": "m1"}]  # the delete's key read
             return [{"1": 1}]
 
         async def execute(self, sql: str, params: dict[str, Any] | None = None, **kw: Any):
@@ -342,31 +387,6 @@ async def test_a_reconcile_that_never_settles_fails_instead_of_looping(msg_ids) 
 
     with pytest.raises(OverloadedError, match="kept changing"):
         await repo.tombstone_embeddings(
-            "o", "n", "a", "t", msg_ids=msg_ids, when=datetime(2026, 9, 1, 12, 0, 0), ch=_CH()
+            "o", "n", "a", "t", msg_ids=["m1"], when=datetime(2026, 9, 1, 12, 0, 0), ch=_CH()
         )
     assert _CH.rounds == repo._RECONCILE_ROUNDS
-
-
-@pytest.mark.asyncio
-async def test_the_delete_counts_embeddings_with_sequential_consistency() -> None:
-    """The embeddings tombstones are inserts, not a synchronous mutation, so the count
-    after them reads sequentially or a lagging replica undercounts."""
-    from server.core.ch import query_settings
-    from server.knowledge.store import conversations as repo
-
-    seen: dict[str, bool] = {}
-
-    class _CH:
-        async def query_one(self, sql: str, params: dict[str, Any] | None = None):
-            table = "embeddings" if "conversation_embeddings" in sql else "messages"
-            seen[table] = query_settings().get("select_sequential_consistency") == 1
-            return {"n": 1}
-
-        async def query_all(self, sql: str, params: dict[str, Any] | None = None):
-            return []
-
-        async def execute(self, sql: str, params: dict[str, Any] | None = None, **kw: Any):
-            return None
-
-    await repo.tombstone_thread("o", "n", "a", "t", when=datetime(2026, 9, 1, 12, 0, 0), ch=_CH())
-    assert seen["embeddings"] is True

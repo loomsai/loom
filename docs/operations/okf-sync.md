@@ -37,12 +37,21 @@ LOOM_API_KEY="$PUBLIC_WRITER" loom import-okf /tmp/bundle --server-url "$PUBLIC_
   import's `--agent`, written by its token, whose `source_trace` starts with `okf:` and
   whose key is no longer in the bundle. Rows anyone else wrote in the namespace stay. Give
   each bundle imported into the namespace its own `--agent` (`--prune` refuses without
-  one). A delete is a tombstone: `memory.restore` brings the row back within its 14-day
-  window.
+  one). Pruning tombstones the row and permanently refuses its removed content.
 
 The last line reports the counts:
-`500 rows from the bundle into acme/shared-lessons: 0 written, 500 unchanged, 0 failed …,
+`500 rows from the bundle into namespace shared-lessons: 0 written, 500 unchanged, 0 failed …,
 0 pruned`.
+A concept refused because a
+[required regression suite](../architecture/regression-suites.md#a-batch-write) covers its
+key is one of the failed, and the line adds the count:
+`2 failed (2 refused by a required suite)`. Each prints the suite and the content hash to
+record passing results under; the next sync then writes it.
+When an answer names fields the server did not apply, or a part it could not read, the
+export and the import each end with one line for each distinct list of fields and one
+for each part on standard error, with the number of calls that carried it:
+`not applied by the server: <field>, ... (in <n> calls)` or
+`degraded: <entry> (in <n> calls)`.
 Exit 1 means the target could not be read or a write, link, delete, evidence batch or
 `--verify` failed; exit 2 means the import refused before any request: a lint finding, a
 prune guard, a path that is not a directory, or a missing `--agent`, token or org.
@@ -92,8 +101,8 @@ Suspend the CronJob (`kubectl patch cronjob okf-sync -p '{"spec":{"suspend":true
 delete the copies on the public Loom with `memory.delete`, or through erasure when the
 content must go.
 
-A key pruned by mistake is written again by the next run whose bundle holds it, as a new
-row: its `memory_id` changes. `memory.restore` brings back the original row instead.
+Pruning is permanent content refusal. A later bundle or `memory.restore` cannot republish
+the removed value. Review the prune preview before applying it.
 
 ## What a run costs
 
@@ -162,8 +171,7 @@ knows a `high` row by its `sensitivity`, which it reads through `memory.bulk_get
 the `sensitivity:high` tag `memory.set` and `memory.update` add. Against a private Loom
 whose `memory.bulk_get` does not return `sensitivity`, every row stays home (the export
 counts them under "no known sensitivity"), so the bundle has no concepts and `--prune`
-refuses it. A prune is a tombstone: the value stays restorable for 14 days and in the
-public Loom's version history. Content that must leave the public Loom goes through
+refuses it. Pruning retains version history and refuses later publication of the removed value. Content that must leave the public Loom goes through
 [erasure](../features/memory/retention-and-erasure.md).
 
 ## Network

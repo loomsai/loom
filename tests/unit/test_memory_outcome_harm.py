@@ -42,7 +42,7 @@ def env(monkeypatch):
         events.append(kw)
 
     async def get_by_id(memory_id, **kw):
-        return SimpleNamespace(memory_id=memory_id, namespace="n")
+        return SimpleNamespace(memory_id=memory_id, namespace="n", evidence_count=1)
 
     monkeypatch.setattr(memory_repo, "record_usage_event", record)
     monkeypatch.setattr(memory_repo, "get_by_id", get_by_id)

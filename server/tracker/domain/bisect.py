@@ -20,6 +20,7 @@ from datetime import datetime
 from functools import lru_cache
 from typing import Any
 
+from server.core.html_comments import drop_comments
 from server.settings import settings
 
 CANDIDATES = "candidates"
@@ -99,7 +100,6 @@ _BOT_MARKERS = (
     (re.compile(r"<!--\s*([\w-]+):start\s*-->"), re.compile(r"<!--\s*([\w-]+):end\s*-->")),
     (re.compile(r"<!--\s*([\w-]+)\s*-->"), re.compile(r"<!--\s*/([\w-]+)\s*-->")),
 )
-_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
 _BOT_BLOCK_RES = (
     # a report template's metadata sections: what the triage found, not
     # what the reporter saw
@@ -372,10 +372,7 @@ def report_text(text: str) -> str:
     out = text or ""
     for opener, closer in _BOT_MARKERS:
         out = _without_blocks(out, opener, closer)
-    # no comment closes after the last `-->`, so an unclosed one is not rescanned
-    end = out.rfind("-->")
-    if end >= 0:
-        out = _COMMENT_RE.sub(" ", out[: end + 3]) + out[end + 3 :]
+    out = drop_comments(out)
     for rx in (*_BOT_BLOCK_RES, *_bot_signature_res(settings.code_bot_authors)):
         out = rx.sub(" ", out)
     return out

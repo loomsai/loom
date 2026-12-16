@@ -85,6 +85,29 @@ async def test_a_lease_left_to_expire_keeps_its_key_after_its_block() -> None:
     assert ch.holder("job") == lease.holder
 
 
+async def test_leases_held_together_are_taken_in_order_and_kept_past_a_raise() -> None:
+    """Of two holders that share names, neither waits for one the other holds while
+    holding one it waits for. A block that raises may have sent a statement that still
+    lands, so its keys stay until their TTL."""
+    ch = FakeLockTable()
+    async with leases.cluster_leases(["b", "a"], ttl_s=60, ch=ch) as held:
+        assert [lease.name for lease in held] == ["a", "b"]
+        assert ch.keys.keys() == {"a", "b"}
+    assert ch.keys == {}
+    with pytest.raises(TimeoutError):
+        async with leases.cluster_leases(["b", "a"], ttl_s=60, ch=ch) as held:
+            raise TimeoutError
+    assert {n: ch.holder(n) for n in ch.keys} == {lease.name: lease.holder for lease in held}
+    # one name busy past the wait: LeaseBusy names it, and the one taken first is let go
+    ch = FakeLockTable()
+    ch.seed("b", "other")
+    with pytest.raises(leases.LeaseBusy) as busy:
+        async with leases.cluster_leases(["b", "a"], ttl_s=60, ch=ch):
+            pass
+    assert (busy.value.name, busy.value.holder) == ("b", "other")
+    assert ch.keys.keys() == {"b"}
+
+
 async def test_a_held_key_is_read_not_inserted_against() -> None:
     """An INSERT of a held key is a KEEPER_EXCEPTION in the server's log, every poll."""
     ch = FakeLockTable()
@@ -135,6 +158,46 @@ async def test_an_expired_key_is_taken_over_unless_its_holder_may_still_run() ->
     assert lease is not None and ch.holder("job") == lease.holder
 
 
+async def test_a_busy_take_names_the_taker_that_won_the_takeover_race() -> None:
+    """Two takers race for an expired key: the one that loses names the winner, not the
+    holder whose key expired."""
+
+    class Raced(FakeLockTable):
+        async def execute(self, sql: str, params: dict[str, Any] | None = None, **kw: Any) -> None:
+            if " UPDATE holder = " in sql and params is not None:  # the other takeover lands first
+                self.keys[params["name"]] = {"holder": "winner", "renewed": self.now(), "ttl": 60}
+            await super().execute(sql, params, **kw)
+
+    ch = Raced()
+    ch.seed("job", "crashed", stale=True)
+    with pytest.raises(leases.LeaseBusy) as busy:
+        await leases.take("job", ttl_s=60, ch=ch, raise_busy=True)
+    assert busy.value.holder == "winner" and ch.holder("job") == "winner"
+
+
+async def test_an_attempt_that_finds_the_key_released_after_its_insert_names_no_holder() -> None:
+    """A key held at one attempt; at the next, another taker's insert lands before this
+    one's and is released before its read. That attempt names no holder, not the one the
+    earlier attempt read."""
+
+    class Released(FakeLockTable):
+        async def execute(self, sql: str, params: dict[str, Any] | None = None, **kw: Any) -> None:
+            if sql.startswith("INSERT INTO loom._migration_lock"):
+                self.sql.append(sql)  # another taker's key, released before the read
+                raise RuntimeError(
+                    "Code: 999. Transaction failed (Node exists). (KEEPER_EXCEPTION)"
+                )
+            await super().execute(sql, params, **kw)
+
+    ch = Released()
+    ch.seed("job", "other")
+    lease = leases.Lease("job", ttl_s=60, ch=ch)
+    assert not await lease.attempt() and lease.blocker == "other"
+    ch.keys.clear()  # "other" lets go
+    assert not await lease.attempt() and lease.blocker is None
+    assert _inserts(ch) != []  # the second attempt inserted, then read the key gone
+
+
 async def test_a_wait_takes_the_lease_once_its_holder_releases() -> None:
     ch = FakeLockTable()
     ch.seed("job", "other")
@@ -174,6 +237,39 @@ async def test_a_take_cancelled_after_its_insert_landed_releases_the_key() -> No
     taking.cancel()
     with pytest.raises(asyncio.CancelledError):
         await taking
+    assert ch.keys == {}
+
+
+async def test_a_block_cancelled_while_its_release_is_sent_still_gives_the_key_up() -> None:
+    """A deadline that lands on the release (a refresh's link recheck cut at the end of
+    its wait) must not leave the name held, unrenewed, until its TTL."""
+
+    class SlowRelease(FakeLockTable):
+        def __init__(self) -> None:
+            super().__init__()
+            self.sent = asyncio.Event()
+            self.answer = asyncio.Event()
+
+        async def execute(self, sql: str, params: Any = None, **kw: Any) -> None:
+            if sql == leases.LOCK_RELEASE:
+                self.sent.set()
+                await self.answer.wait()
+            await super().execute(sql, params, **kw)
+
+    ch = SlowRelease()
+
+    async def block() -> None:
+        async with leases.cluster_lease("job", ttl_s=60, ch=ch):
+            pass
+
+    running = asyncio.create_task(block())
+    await ch.sent.wait()
+    assert ch.keys
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    ch.answer.set()
+    await asyncio.gather(*leases._releases)
     assert ch.keys == {}
 
 
@@ -359,3 +455,192 @@ async def test_renewals_that_all_hang_still_lose_the_lease_at_half_its_ttl() -> 
             await asyncio.sleep(2)
     # at half the TTL, before another process may take the key over (at the TTL)
     assert 0.25 <= loop.time() - started < 0.6
+
+
+async def test_a_waiting_take_reports_each_new_holder_once() -> None:
+    """One report per holder a take waits on, the hand-on from one to the next included."""
+    ch = FakeLockTable()
+    ch.seed("job", "first")
+    seen: list[str] = []
+    reads = 0
+    real_query_one = ch.query_one
+
+    async def query_one(sql: str, params: dict[str, Any] | None = None, **kw: Any) -> Any:
+        nonlocal reads
+        reads += 1
+        if reads == 3:  # the first holder hands the key on
+            ch.seed("job", "second")
+        return await real_query_one(sql, params, **kw)
+
+    ch.query_one = query_one  # type: ignore[method-assign]
+    lease = await leases.take(
+        "job", ttl_s=60, ch=ch, wait_s=0.6, poll_s=0.05, poll_max_s=0.05, on_wait=seen.append
+    )
+    assert lease is None and seen == ["first", "second"]
+
+
+async def test_a_take_reports_the_holder_its_only_attempt_finds() -> None:
+    ch = FakeLockTable()
+    seen: list[str] = []
+    lease = await leases.take("job", ttl_s=60, ch=ch, wait_s=1, on_wait=seen.append)
+    assert lease is not None
+    await lease.release()
+    ch.seed("job", "other")
+    assert seen == []  # it won at once
+    assert await leases.take("job", ttl_s=60, ch=ch, wait_s=0, on_wait=seen.append) is None
+    assert seen == ["other"]
+
+
+class _Pauses:
+    """`leases`' clock and sleep: each sleep is recorded and moves the clock on."""
+
+    def __init__(self, monkeypatch: Any) -> None:
+        self.t = 0.0
+        self.pauses: list[float] = []
+
+        async def sleep(seconds: float) -> None:
+            self.pauses.append(seconds)
+            self.t += seconds
+
+        class LeaseAsyncio:
+            def __getattr__(self, name: str) -> Any:
+                return sleep if name == "sleep" else getattr(asyncio, name)
+
+        monkeypatch.setattr(leases, "time", SimpleNamespace(monotonic=lambda: self.t))
+        monkeypatch.setattr(leases, "asyncio", LeaseAsyncio())
+
+
+async def test_take_jitter_pauses_in_upper_half(monkeypatch: Any) -> None:
+    """Fails when a jittered wait pauses outside the upper half of the pause it would
+    take unjittered, or takes exactly that pause every time: contenders that started
+    together would poll in step."""
+    import random
+
+    clock = _Pauses(monkeypatch)
+    monkeypatch.setattr(leases, "random", random.Random(7))
+    ch = FakeLockTable()
+    ch.seed("job", "other-holder")
+    lease = await leases.take(
+        "job", ttl_s=60, wait_s=1.0, poll_s=0.1, poll_max_s=0.4, jitter=True, ch=ch
+    )
+    assert lease is None and len(clock.pauses) > 3
+    t, poll = 0.0, 0.1
+    for pause in clock.pauses:
+        nominal = min(poll, 1.0 - t)
+        assert nominal / 2 <= pause <= nominal
+        t, poll = t + pause, min(poll * 1.5, 0.4)
+    assert any(p < min(0.1 * 1.5**i, 0.4) for i, p in enumerate(clock.pauses))
+
+
+def _wave_inserts(ch: FakeLockTable) -> int:
+    return sum(s == leases.LOCK_INSERT_WAVE for s in ch.sql)
+
+
+async def test_holding_all_takes_names_sorted_in_waves_and_releases_them() -> None:
+    ch = FakeLockTable()
+    names = [f"n{i:03d}" for i in range(5)]
+    async with leases.holding_all(names[::-1] + names[:2], ttl_s=60, wave_max=2, ch=ch) as held:
+        assert held and sorted(ch.keys) == names
+    assert ch.keys == {}
+    assert _wave_inserts(ch) == 2  # n000-n001, n002-n003; n004 alone is a single take
+
+
+async def test_holding_all_takes_stale_wave_key_by_key() -> None:
+    """A wave with a stale key is taken key by key, in order, which takes it over."""
+    ch = FakeLockTable()
+    ch.seed("b", "dead-holder", stale=True)
+    async with leases.holding_all(["c", "a", "b"], ttl_s=60, ch=ch) as held:
+        assert held and sorted(ch.keys) == ["a", "b", "c"] and ch.holder("b") != "dead-holder"
+        assert _wave_inserts(ch) == 0
+        inserted = [s for s in ch.sql if s in (leases.LOCK_INSERT, leases.LOCK_TAKEOVER)]
+        assert inserted == [leases.LOCK_INSERT, leases.LOCK_TAKEOVER, leases.LOCK_INSERT]
+    assert ch.keys == {}
+
+
+async def test_holding_all_waits_on_busy_wave() -> None:
+    ch = FakeLockTable()
+    ch.seed("b", "other-holder")
+
+    async def other_releases() -> None:
+        await asyncio.sleep(0.05)
+        del ch.keys["b"]
+
+    releasing = asyncio.create_task(other_releases())
+    async with leases.holding_all(["a", "b"], ttl_s=60, wait_s=2, poll_s=0.01, ch=ch) as held:
+        assert held and sorted(ch.keys) == ["a", "b"] and ch.holder("b") != "other-holder"
+    await releasing
+    assert ch.keys == {}
+
+
+async def test_holding_all_times_out_and_releases() -> None:
+    """A later wave busy past the wait: none is held, and the waves taken are released."""
+    ch = FakeLockTable()
+    ch.seed("d", "other-holder")
+    entered = False
+    async with leases.holding_all(
+        ["a", "b", "c", "d"], ttl_s=60, wait_s=0.1, poll_s=0.01, wave_max=2, ch=ch
+    ) as held:
+        entered = held
+    assert not entered
+    assert ch.keys.keys() == {"d"} and ch.holder("d") == "other-holder"
+
+
+async def test_holding_all_block_deadline_from_earliest_wave() -> None:
+    """The block ends `_WORK_SHARE` of the TTL after the first wave was taken, however
+    long a later wave waited: the first wave's keys expire first."""
+    ch = FakeLockTable()
+    ch.seed("c", "other-holder")
+
+    async def other_releases() -> None:
+        await asyncio.sleep(0.3)
+        del ch.keys["c"]
+
+    releasing = asyncio.create_task(other_releases())
+    with pytest.raises(leases.ClaimExpired):
+        async with leases.holding_all(
+            ["a", "b", "c"], ttl_s=1.0, wait_s=2, poll_s=0.01, wave_max=2, ch=ch
+        ) as held:
+            assert held
+            await asyncio.sleep(0.2)  # 0.5 s after the first wave, 0.2 s after the last
+    await releasing
+    assert ch.keys == {}
+
+
+async def test_holding_all_of_no_names_holds_nothing() -> None:
+    ch = FakeLockTable()
+    async with leases.holding_all([], ttl_s=60, ch=ch) as held:
+        assert held
+    assert ch.sql == []
+
+
+async def test_held_reads_live_then_left_to_expire_then_stale_with_no_overlap() -> None:
+    """A held name is live, then left to expire once idle past its holder's block deadline
+    plus the margin, then stale past its TTL: never left to expire and stale at once, so
+    a deletion takes a stale name over instead of waiting for an expiry already past."""
+    rows = {
+        "live": {"stale": 0, "idle_ms": 1_000, "left_ms": 140_000, "ttl_s": 141},
+        "left": {"stale": 0, "idle_ms": 70_000, "left_ms": 71_000, "ttl_s": 141},
+        "stale": {"stale": 1, "idle_ms": 150_000, "left_ms": -9_000, "ttl_s": 141},
+    }
+
+    class Store:
+        async def query_all(self, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+            assert sql == leases.LOCK_HELD
+            return [{"name": name, **rows[name]} for name in params["names"]]
+
+    held = await leases._held(leases._Keys(Store()), ["live", "left", "stale"])
+    assert held == {
+        "live": leases.Held(stale=False, expiring=False, left_s=140.0),
+        "left": leases.Held(stale=False, expiring=True, left_s=71.0),
+        "stale": leases.Held(stale=True, expiring=False, left_s=0.0),
+    }
+    assert [held[name].live for name in rows] == [True, False, False]
+
+
+async def test_held_answers_lease_unavailable_when_the_store_does_not() -> None:
+    class Down:
+        async def query_all(self, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+            raise RuntimeError("connection refused")
+
+    with pytest.raises(leases.LeaseUnavailable):
+        await leases._held(leases._Keys(Down()), ["a"])

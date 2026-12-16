@@ -1,0 +1,33 @@
+{
+  "client": "opencode",
+  "checked_version": "2.5.1",
+  "note": "what the model got for a shell cat of a file over its limits, as the next request gave it: the output's first and last lines, each up to half of 2,000 lines and 50 KiB, around a note of the lines cut",
+  "outputs": [
+    {
+      "command": "cat big.txt",
+      "file": {
+        "bytes": 303000,
+        "lines": 3000
+      },
+      "model_sees": {
+        "head_lines": 253,
+        "tail_lines": 253,
+        "bytes": 51104,
+        "cut": "[lines 254-2747 of 3000 cut (246 KB); full output saved to {home}/.local/share/opencode/shell/bd90d098215b06ac09f096758c28be631fcdaf43/sh_2701e4acd001CKyfficxt3fmSz.out]"
+      }
+    },
+    {
+      "command": "cat short.txt",
+      "file": {
+        "bytes": 18000,
+        "lines": 3000
+      },
+      "model_sees": {
+        "head_lines": 1000,
+        "tail_lines": 1000,
+        "bytes": 11998,
+        "cut": "[lines 1001-2000 of 3000 cut (6 KB); full output saved to {home}/.local/share/opencode/shell/bd90d098215b06ac09f096758c28be631fcdaf43/sh_2701ec77a001GQoIYz2ZGAAk8W.out]"
+      }
+    }
+  ]
+}

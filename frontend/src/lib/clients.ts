@@ -16,6 +16,7 @@ export type ClientId =
   | "vscode"
   | "cline"
   | "windsurf"
+  | "devin"
   | "zed"
   | "gemini"
   | "opencode";
@@ -33,6 +34,7 @@ export const CLIENTS: MCPClient[] = [
   { id: "vscode", label: "VS Code" },
   { id: "cline", label: "Cline" },
   { id: "windsurf", label: "Windsurf" },
+  { id: "devin", label: "Devin" },
   { id: "zed", label: "Zed" },
   { id: "gemini", label: "Gemini CLI" },
   { id: "opencode", label: "OpenCode" },
@@ -63,10 +65,24 @@ export const CODING_TOOLSET_CLIENTS: ReadonlySet<ClientId> = new Set([
 // the token itself never sits in ~/.codex/config.toml.
 const CODEX_TOKEN_ENV = "LOOM_API_KEY";
 
+// Codex cuts an MCP tool's output to the model's default budget unless the tool's table
+// sets `output_token_limit`; these tools' replies run to about 17,000 estimated tokens
+// (server/code/domain/units.py LARGE_REPLY_TOOLS).
+const CODEX_LARGE_REPLY_TOOLS = ["loom_code_read", "loom_code_rename_plan", "loom_op"];
+const CODEX_OUTPUT_TOKEN_LIMIT = 25000;
+
 /** Append `?toolset=<tier>` to an MCP URL unless it already names one. */
 export function withToolset(mcpUrl: string, toolset: string): string {
   if (/[?&]toolset=/.test(mcpUrl)) return mcpUrl;
   return `${mcpUrl}${mcpUrl.includes("?") ? "&" : "?"}toolset=${toolset}`;
+}
+
+/** The complete endpoint Claude Code's plugin takes as `server_url`: the MCP URL
+ *  with the coding toolset and the plugin schema profile, keeping a `toolset` or
+ *  `schema_profile` the URL already names. */
+export function claudePluginEndpoint(mcpUrl: string): string {
+  const endpoint = withToolset(mcpUrl, CODING_TOOLSET);
+  return /[?&]schema_profile=/.test(endpoint) ? endpoint : `${endpoint}&schema_profile=plugin`;
 }
 
 /** The one command that registers Loom in Claude Code: user scope, stored in
@@ -83,10 +99,25 @@ export function codexMcpAddCommand(args: { mcpUrl: string; name?: string }): str
   return `codex mcp add ${name} --url "${args.mcpUrl}" --bearer-token-env-var ${CODEX_TOKEN_ENV}`;
 }
 
-/** The same Codex entry as TOML, for a hand edit of ~/.codex/config.toml. */
+/** The output limit of each tool that sends long replies, as config.toml tables, each
+ *  after a blank line. `codex mcp add` sets none, so they follow that command too. */
+export function codexToolTables(name = "loom"): string {
+  return CODEX_LARGE_REPLY_TOOLS.map(
+    (tool) => `\n[mcp_servers.${name}.tools.${tool}]\noutput_token_limit = ${CODEX_OUTPUT_TOKEN_LIMIT}\n`,
+  ).join("");
+}
+
+/** The same Codex entry as TOML, for a hand edit of ~/.codex/config.toml, with the
+ *  output limit of each tool that sends long replies. */
 function codexConfigToml(args: { mcpUrl: string; name?: string }): string {
   const name = args.name ?? "loom";
-  return `[mcp_servers.${name}]\nurl = "${args.mcpUrl}"\nbearer_token_env_var = "${CODEX_TOKEN_ENV}"\n`;
+  return `[mcp_servers.${name}]\nurl = "${args.mcpUrl}"\nbearer_token_env_var = "${CODEX_TOKEN_ENV}"\n${codexToolTables(name)}`;
+}
+
+function codexToolLimits(): Record<string, { output_token_limit: number }> {
+  return Object.fromEntries(
+    CODEX_LARGE_REPLY_TOOLS.map((tool) => [tool, { output_token_limit: CODEX_OUTPUT_TOKEN_LIMIT }]),
+  );
 }
 
 interface FormattedMcpConfig {
@@ -126,7 +157,9 @@ export function formatMcpConfig(args: { client: ClientId; token: string; mcpUrl:
   if (args.client === "codex") {
     return {
       configKey,
-      block: { mcp_servers: { loom: { url: mcpUrl, bearer_token_env_var: CODEX_TOKEN_ENV } } },
+      block: {
+        mcp_servers: { loom: { url: mcpUrl, bearer_token_env_var: CODEX_TOKEN_ENV, tools: codexToolLimits() } },
+      },
       command: codexMcpAddCommand({ mcpUrl }),
       fileText: codexConfigToml({ mcpUrl }),
       envLines: `export ${CODEX_TOKEN_ENV}="${args.token}"`,
@@ -174,11 +207,12 @@ export function configPreviewText(cfg: FormattedMcpConfig): string {
   return cfg.fileText ?? JSON.stringify(cfg.block, null, 2);
 }
 
-/** The two commands that install a client's Loom capture plugin (hooks +
- *  skills), or null for a client without one. */
+/** The commands that install a client's Loom capture plugin (hooks +
+ *  skills), or null for a client without one. Claude Code refreshes a
+ *  marketplace added before, which may not list clickhouse-loom yet. */
 export function pluginInstallLines(client: ClientId): string | null {
   if (client === "claude-code") {
-    return "claude plugin marketplace add ClickHouse/loom\nclaude plugin install loom@loom";
+    return "claude plugin marketplace add ClickHouse/loom\nclaude plugin marketplace update loom\nclaude plugin install clickhouse-loom@loom";
   }
   if (client === "codex") {
     return "codex plugin marketplace add ClickHouse/loom\ncodex plugin add loom@loom";

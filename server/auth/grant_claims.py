@@ -17,9 +17,12 @@ then the names of the tokens its former holder made (parent before child,
 `hand_down_lineage`); then an address's sign-up claim (`self_signup.email_claim`);
 then an org's collection tree or a SCIM group; then a subject's repository claim
 (`maintainers.repo_change`), the repository's admins and the namespaces'
-admins, or the trusts; then a bot or a grant (several sorted by namespace).
+admins, or the trusts; then a bot; then a grant (several sorted by namespace).
+The retention clauses' claim (`retention_clauses_change`) comes after an account claim
+or an org's default retention claim, and nothing is claimed inside it.
 Taken the other way round, two changes wait each other out and both answer
-503.
+503. An invitation's claim (`invite_change`) is held alone: accepting spends the
+link under it and grants after leaving it.
 """
 
 from __future__ import annotations
@@ -27,12 +30,15 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Coroutine
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextvars import ContextVar
+from typing import Any
 
 from server.core.ch import own_write_reads, statement_timeout
 from server.core.errors import BackendUnavailableError, GrantBusyError
 from server.core.leases import Lease, LeaseUnavailable, release_shielded, take, work_left
+from server.core.shielded import to_its_end
 
 # A change reads and writes one grant row, so a live one is done in seconds; the
 # rest is margin for a slow insert and the replicas' clocks.
@@ -49,10 +55,46 @@ class NotClaimed(BackendUnavailableError):
     """The claim could not be taken: the change did not start."""
 
 
+# The claims a change holds, and the monotonic time by which a write it runs on past its
+# bound must end: the first of them may be taken over soon after (`_claimed_all`).
+_held: ContextVar[tuple[float, tuple[Lease, ...]] | None] = ContextVar(
+    "grant_claims_held", default=None
+)
+
+
+async def to_its_end_within_claims[T](write: Coroutine[Any, Any, T], *, name: str) -> T:
+    """`to_its_end` past the change's bound, so the caller learns whether `write` landed even
+    then, but not past the claims it holds: cut off there (TimeoutError), it may still
+    commit, so the claims are left to expire by their TTL, and it never lands after a later
+    holder's write."""
+    held = _held.get()
+    left = None if held is None else held[0] - time.monotonic()
+
+    async def capped() -> T:
+        cap = asyncio.timeout(left)
+        try:
+            async with cap:
+                return await write
+        finally:
+            if cap.expired():
+                for lease in held[1] if held else ():
+                    lease.let_expire()
+
+    return await to_its_end(capped(), name=name)
+
+
 def grant_change(org: str, namespace: str, subject: str) -> AbstractAsyncContextManager[None]:
     """Hold the grant row of (org, namespace, subject) from a read to its write."""
     return _claimed(
         "grant:" + json.dumps([org, namespace, subject]), f"{subject!r} on {org}/{namespace}"
+    )
+
+
+def invite_change(org: str, namespace: str, invite_id: str) -> AbstractAsyncContextManager[None]:
+    """Hold one invitation from the read that finds it open to the write that accepts or
+    cancels it: two people opening one link at once must not both be let in."""
+    return _claimed(
+        "invite:" + json.dumps([org, namespace, invite_id]), f"an invitation to {org}/{namespace}"
     )
 
 
@@ -123,6 +165,19 @@ def model_calls_change(org: str) -> AbstractAsyncContextManager[None]:
     return _claimed("model_calls:" + json.dumps(org), f"the model-call switch of {org}")
 
 
+def org_retention_change(org: str) -> AbstractAsyncContextManager[None]:
+    """Hold the org's default retention from its read to its write: the change times a
+    write records follow the value it replaces."""
+    return _claimed("org_retention:" + json.dumps(org), f"the default retention of {org}")
+
+
+def retention_clauses_change() -> AbstractAsyncContextManager[None]:
+    """Hold the table TTLs' retention admission from its check to the write it admits,
+    deployment-wide: two changes checked apart could each fit a hold list or a clause
+    that both together overfill."""
+    return _claimed("retention_clauses", "the retention TTL clauses")
+
+
 def trusts_change() -> AbstractAsyncContextManager[None]:
     """Hold every workload trust while one is created: its checks against the
     others (names, tokens both could take) and its save are one step."""
@@ -167,8 +222,18 @@ async def _claimed_all(
             if lease is None:
                 raise GrantBusyError(f"another change to {guarded} is running; retry shortly")
             held.append(lease)
-        async with _bounded(what, statement_s, min(CHANGE_S, work_left(held[0], TTL_S))):
-            yield
+        # An insert sent just before this may still commit for its statement's bound, and
+        # the replicas' clocks differ by less than another.
+        end = held[0].renewed_at + TTL_S - 2 * statement_s
+        outer = _held.get()
+        token = _held.set(
+            (end, (*held,)) if outer is None else (min(outer[0], end), (*outer[1], *held))
+        )
+        try:
+            async with _bounded(what, statement_s, min(CHANGE_S, work_left(held[0], TTL_S))):
+                yield
+        finally:
+            _held.reset(token)
     finally:
         for lease in reversed(held):
             await release_shielded(lease)

@@ -16,6 +16,7 @@ vi.mock("../api", async (importOriginal) => {
 vi.mock("../components/Toast", () => ({ toast: vi.fn() }));
 
 import { addCodeRepo, remoteBranches } from "../api";
+import { toast } from "../components/Toast";
 
 const added = () => ({
   org: "dev",
@@ -117,9 +118,29 @@ describe("Add repository — fetching versus reading are two questions", () => {
     await waitFor(() => expect(onAdded).toHaveBeenCalled());
   });
 
+  it.each([
+    ["Open", "standard", "open", ""],
+    ["Open", "restricted", "approval", "; restricted, as its namespace was"],
+    ["Restricted", "restricted", "approval", ""],
+    ["Restricted", "restricted", "closed", "; restricted and closed to joins, as its namespace was"],
+  ])(
+    "the toast says what a namespace taken back kept: asked %s, answered %s %s",
+    async (asked, classification, join_policy, note) => {
+      vi.mocked(toast).mockClear();
+      vi.mocked(addCodeRepo).mockResolvedValueOnce({ ...added(), classification, join_policy });
+      mount();
+      await fillRepo();
+      if (asked === "Restricted") fireEvent.click(screen.getByLabelText(/Restricted/));
+      fireEvent.click(screen.getByRole("button", { name: /Add and start indexing/ }));
+      await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.stringMatching(/^Added acme\/app/), "ok"));
+      const [text] = vi.mocked(toast).mock.calls.find(([t]) => String(t).startsWith("Added")) ?? [""];
+      expect(String(text).endsWith(`you maintain them${note}`)).toBe(true);
+    },
+  );
+
   it("keeps the reading rule independent of the token, and other refusals stay errors", async () => {
     vi.mocked(addCodeRepo).mockRejectedValueOnce(
-      new ApiError({ status: 422, code: "REPO_QUOTA", message: "this org already holds 20 repository indexes" }),
+      new ApiError({ status: 409, code: "REPO_QUOTA", message: "this org already holds 20 repository indexes" }),
     );
     mount();
     await fillRepo();

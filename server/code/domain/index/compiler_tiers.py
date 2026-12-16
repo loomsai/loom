@@ -3,10 +3,11 @@
 Each compiler-tier producer keeps its own watermark in `code_index_state`
 (`watermark_key_for` in code_scip_apply: scip-clang advances `scip_commit`,
 scip-typescript `scip_commit_ts`, scip-go `scip_commit_go`, scip-python
-`scip_commit_py`). Reading the C++ and Python keys by name would make a TypeScript or Go
-repository report a tier it does not run and hide the one it does. This table is the one
-place that says, per producer, which key to read, what to call it and which workers move
-it; the status handler and the UI's Health tab read it.
+`scip_commit_py`, scip-java `scip_commit_jvm`). Reading the C++ and
+Python keys by name would make a TypeScript or Go repository report a tier it does not
+run and hide the one it does. This table is the one place that says, per producer, which
+key to read, what to call it and which workers move it; the status handler and the UI's
+Health tab read it.
 """
 
 from __future__ import annotations
@@ -59,8 +60,20 @@ TIERS: tuple[TierSpec, ...] = (
         ("code_scip_py_delta", "code_scip_apply"),
         "Per-merge delta in the tier's working tree; a first run indexes the tree.",
     ),
+    TierSpec(
+        "jvm",
+        "scip-java",
+        "Java / Scala",
+        "scip_commit_jvm",
+        ("code_scip_jvm_delta", "code_scip_apply"),
+        "Per-merge delta in the tier's working tree, one build per Maven root the window "
+        "touches; a first run indexes the tree. Uploads through code.scip_ingest move it too.",
+    ),
 )
 WATERMARK_KEYS: tuple[str, ...] = tuple(t.watermark_key for t in TIERS)
+# Every compiler tier's producer: the loops over the checkouts an entry may have
+# (checkout_for each) walk these.
+TIER_PRODUCERS: tuple[str, ...] = tuple(t.producer for t in TIERS)
 
 # The source files each producer emits documents for. An entry can run more than one
 # tier (Python and TypeScript in one repository); compiler rows carry no producer
@@ -84,6 +97,7 @@ SUFFIXES: dict[str, tuple[str, ...]] = {
     "typescript": (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"),
     "go": (".go",),
     "python": (".py", ".pyi"),
+    "jvm": (".java", ".scala"),
 }
 
 
@@ -162,6 +176,7 @@ def _value(state: IndexState, key: str) -> str:
 __all__ = [
     "SUFFIXES",
     "TIERS",
+    "TIER_PRODUCERS",
     "WATERMARK_KEYS",
     "TierSpec",
     "compiler_tiers",

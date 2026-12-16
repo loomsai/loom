@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { listCollections } from "../api";
 import { invalidateShared } from "./sharedReads";
 import {
+  collectionPlace,
   isOthersPersonal,
   landingWithCollections,
   readsCollections,
@@ -172,5 +173,32 @@ describe("landingWithCollections", () => {
       view: "setup",
       namespace: null,
     });
+  });
+});
+
+describe("collectionPlace", () => {
+  const entry = (namespace: string, parent: string, title: string) => ({
+    namespace,
+    parent,
+    personal: false,
+    role: "viewer" as const,
+    title,
+  });
+  const rows = [
+    entry("col-p", "", "Papers"),
+    entry("col-d", "col-p", "Drafts"),
+    entry("col-far", "col-hidden", "Far"),
+    entry("col-deep", "col-far", "Deep"),
+  ];
+
+  it("gives the steps above a collection, top first, stopping at one the caller cannot read", () => {
+    expect(collectionPlace("col-p", rows)).toEqual(["Library"]);
+    expect(collectionPlace("col-d", rows)).toEqual(["Library", "Papers"]);
+    expect(collectionPlace("col-deep", rows)).toEqual(["Library", "…", "Far"]);
+  });
+
+  it("claims no place for a collection whose row is not known", () => {
+    expect(collectionPlace("col-x", rows)).toEqual([]);
+    expect(collectionPlace("col-p", null)).toEqual([]);
   });
 });

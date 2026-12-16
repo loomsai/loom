@@ -46,6 +46,7 @@ async def test_list_pages_never_repeat_old_copies_or_replace_ordinary_families(m
 
     def row(ns, uri, stamp, title, tags, access=""):
         return documents.build_document_row(
+            prior=None,
             org=org,
             namespace=ns,
             source_uri=uri,

@@ -27,6 +27,7 @@ from server.code.app import presence as cp
 from server.code.app.symbol import symbol as hy
 from server.code.domain.units import CodeUnit
 from server.core.errors import AuthInsufficientError, ValidationError
+from server.settings import settings
 
 # ---- fixtures ------------------------------------------------------------------
 
@@ -133,7 +134,6 @@ def test_unset_presence_leaves_both_payloads_unchanged() -> None:
         "candidates",
         "tokens_returned",
         "trace_run_id",
-        "uses",
         "uses_truncated",
     }
     grep = _grep_out("n", 3)
@@ -264,7 +264,7 @@ def test_a_one_entry_list_naming_an_unreadable_namespace_is_refused_on_both_ops(
 def test_the_deployment_cap_can_lower_the_wire_cap(
     monkeypatch: pytest.MonkeyPatch, _authorized: None
 ) -> None:
-    monkeypatch.setattr(cp.settings, "code_search_fanout_max_namespaces", 2)
+    monkeypatch.setattr(settings, "code_search_fanout_max_namespaces", 2)
     with pytest.raises(ValidationError, match="cap of 2"):
         _run(cp.grep_presence(_grep(mode="presence", namespaces=BRANCHES[:3]), _Single({})))
 
@@ -376,7 +376,7 @@ def test_a_scan_cut_at_its_deadline_is_unknown_never_absent(
 def test_a_namespace_past_the_deadline_is_unknown_never_absent(
     monkeypatch: pytest.MonkeyPatch, _authorized: None, as_of: dict[str, dict[str, Any]]
 ) -> None:
-    monkeypatch.setattr(cp.settings, "code_search_fanout_timeout_ms", 50)
+    monkeypatch.setattr(settings, "code_search_fanout_timeout_ms", 50)
     outs = {ns: _sym_out(ns, 0) for ns in BRANCHES[:3]}
     cancelled: list[str] = []
 

@@ -23,6 +23,7 @@ class _Cfg:
     label = "o/code-x"
     repo = "Org/Repo"
     provider = "github"
+    pr_source = "github"
     github_token = "tok"
     git_dir = ""
     source = "config"
@@ -53,6 +54,7 @@ async def _noted(run: Any) -> pass_context.PassContext:
         ("code_scip_ts_delta", "server.code.workers.scip_ts_delta"),
         ("code_scip_py_delta", "server.code.workers.scip_py_delta"),
         ("code_scip_go_delta", "server.code.workers.scip_go_delta"),
+        ("code_scip_jvm_delta", "server.code.workers.scip_jvm_delta"),
     ],
 )
 async def test_a_compiler_tier_repo_failure_makes_the_pass_partial(

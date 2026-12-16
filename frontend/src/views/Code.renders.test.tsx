@@ -70,7 +70,7 @@ describe("Repositories card renders", () => {
 
   it("a keystroke whose filter every card still matches renders no card again", async () => {
     render(<CodeView />);
-    await screen.findByText("acme/web", {}, { timeout: 2000 });
+    await screen.findByText("acme/web");
     renders.count = 0;
     await act(async () => {
       fireEvent.change(screen.getByLabelText("Filter repositories"), { target: { value: "acme" } });
@@ -83,7 +83,7 @@ describe("Repositories card renders", () => {
     useStore.setState({ whoami });
     stubCodeFetch(() => REPOS, { "/v1/tracker.source.list": { sources: [source], self_service: true } });
     render(<CodeView />);
-    await screen.findByText("acme/web", {}, { timeout: 2000 });
+    await screen.findByText("acme/web");
     // The tracker read has landed: self-service offers Add a tracker, the card names the source.
     await screen.findByRole("button", { name: "Add a tracker" });
     await screen.findAllByText(/tracker-app/);

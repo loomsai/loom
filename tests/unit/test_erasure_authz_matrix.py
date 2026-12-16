@@ -27,8 +27,10 @@ from fastapi import HTTPException
 from server.auth import authz
 from server.auth.context import set_current_auth
 from server.auth.jwt import AuthInfo
+from server.core import request_work
 from server.core.errors import LoomServerError
-from server.core.naming import not_mirror_sql
+from server.core.naming import not_reserved_sql
+from server.core.principals import COLLECTION_PREFIX
 from server.erasure.api.erasure import (
     ErasureExportInput,
     ErasureListInput,
@@ -207,8 +209,8 @@ async def _list(ch: _ListCH) -> str:
     sql, params = ch.calls[-1]
     if "nslist" in params:
         return f"ns:{params['nslist']}"
-    # The wildcard view adds the bare term; NOT_ONLY_MIRRORS names it inside a NOT.
-    return "ns:*" if " AND scope_type = 'namespace'" in sql else "org"
+    # The wildcard view adds the namespace term; NOT_ONLY_RESERVED names it inside a NOT.
+    return "ns:*" if " AND (scope_type = 'namespace'" in sql else "org"
 
 
 # A namespace erasure needs admin on the target; user_id and namespace_list
@@ -227,14 +229,14 @@ REQUEST: dict[str, dict[str, str]] = {
     "writer": {"ns_own": "403", "ns_other": "403", "user_id": "403", "ns_list": "403"},
 }
 # A namespace export is checked against the namespace; a subject export needs
-# the org-wide view.
+# the org-wide view. A platform admin, of any org, reaches every standard namespace.
 EXPORT: dict[str, dict[str, str]] = {
     "admin": {"ns_own": "ok", "ns_other": "403", "user_id": "403"},
     "empty_subject": {"ns_own": "403", "ns_other": "403", "user_id": "403"},
     "org_admin": {"ns_own": "ok", "ns_other": "403", "user_id": "ok"},
     "org_admin_other_org": {"ns_own": "403", "ns_other": "403", "user_id": "403"},
     "org_admin_wildcard_org": {"ns_own": "ok", "ns_other": "403", "user_id": "ok"},
-    "platform_admin": {"ns_own": "403", "ns_other": "403", "user_id": "ok"},
+    "platform_admin": {"ns_own": "ok", "ns_other": "ok", "user_id": "ok"},
     "scoped": {"ns_own": "ok", "ns_other": "403", "user_id": "403"},
     "viewer": {"ns_own": "403", "ns_other": "403", "user_id": "403"},
     "wildcard_viewer": {"ns_own": "403", "ns_other": "403", "user_id": "403"},
@@ -261,8 +263,8 @@ STATUS: dict[str, dict[str, str]] = {
         "ns_list": "ok",
     },
     "platform_admin": {
-        "ns_own": "hidden",
-        "ns_other": "hidden",
+        "ns_own": "ok",
+        "ns_other": "ok",
         "user_id": "hidden",
         "ns_list": "hidden",
     },
@@ -310,6 +312,51 @@ async def test_erasure_status_matrix(world: Any, who: str, monkeypatch: pytest.M
 async def test_erasure_list_matrix(world: Any, who: str) -> None:
     set_current_auth(PRINCIPALS[who])
     assert await _list(world) == LIST[who]
+
+
+@pytest.mark.parametrize(
+    ("who", "scope", "answer", "filed"),
+    [
+        ("viewer", "ns_own", "ok", ("o", "A")),
+        ("viewer", "ns_other", "hidden", None),
+        ("org_admin", "user_id", "ok", None),
+        ("viewer", "ns_list", "ok", None),
+    ],
+)
+async def test_the_status_of_a_namespaces_erasure_notes_that_namespace_for_its_row(
+    world: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    who: str,
+    scope: str,
+    answer: str,
+    filed: tuple[str, str] | None,
+) -> None:
+    """Fails when reading the status of the erasure of a namespace the caller reads does
+    not note that namespace for the call's ledger row, or when a status answered as for
+    an unknown id, the erasure of a user or the erasure of a list of namespaces notes
+    one."""
+    set_current_auth(PRINCIPALS[who])
+    request_work.begin()
+    assert await _status(scope, monkeypatch) == answer
+    assert request_work.row_namespace() == filed
+
+
+async def test_a_status_read_that_no_namespace_check_admitted_notes_none_for_its_row(
+    world: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when the status of a namespace's erasure notes that namespace for the call's
+    ledger row although no check admitted the caller on it: an org admin reads the status
+    of a collection's erasure as the org's admin, which admits to the org and not to the
+    collection, and a server that verifies no token checks no namespace."""
+    monkeypatch.setitem(SCOPES, "collection", ("namespace", f"{COLLECTION_PREFIX}handbook"))
+    set_current_auth(PRINCIPALS["org_admin"])
+    request_work.begin()
+    assert await _status("collection", monkeypatch) == "ok"
+    assert request_work.row_namespace() is None
+    set_current_auth(None)
+    request_work.begin()
+    assert await _status("ns_own", monkeypatch) == "ok"
+    assert request_work.row_namespace() is None
 
 
 async def test_no_auth_context_passes_every_handler(
@@ -362,7 +409,7 @@ async def test_no_export_names_a_mirror(world: Any, principal: str | None, scope
 
 def test_an_export_never_shows_a_mirror() -> None:
     sql, _ = erasure_exports.Shown(hidden=("x",)).clause()
-    assert not_mirror_sql() in sql
+    assert not_reserved_sql() in sql
 
 
 @pytest.mark.parametrize("scope", [("namespace", MIRROR), ("namespace_list", f'["{MIRROR}"]')])
@@ -413,7 +460,7 @@ async def test_the_list_leaves_out_exactly_the_sagas_naming_only_mirrors() -> No
         "SELECT scope_value FROM (SELECT tupleElement(s, 1) AS scope_type,"
         " tupleElement(s, 2) AS scope_value"
         " FROM (SELECT arrayJoin({sagas:Array(Tuple(String, String))}) AS s))"
-        f" WHERE 1 {erasure_ledger.NOT_ONLY_MIRRORS}",
+        f" WHERE 1 {erasure_ledger.NOT_ONLY_RESERVED}",
         {"sagas": [(t, v) for t, v, _ in sagas]},
     )
     assert sorted(r["scope_value"] for r in rows) == sorted(v for _, v, kept in sagas if kept)
@@ -455,7 +502,7 @@ async def test_the_list_leaves_out_mirror_only_sagas_but_for_a_platform_admin(
     set_current_auth(PRINCIPALS[who] if who else None)
     await handlers.handle_erasure_list(ErasureListInput(org="o"))
     sql, _ = world.calls[-1]
-    assert (erasure_ledger.NOT_ONLY_MIRRORS in sql) is filtered
+    assert (erasure_ledger.NOT_ONLY_RESERVED in sql) is filtered
 
 
 # A platform-admin role on a scoped token: its authority is its namespaces, so it is no
@@ -482,3 +529,97 @@ async def test_a_scoped_platform_admin_token_neither_names_nor_reads_a_mirror_s_
     assert await _status("mirror", monkeypatch) == "hidden"
     # Its list is its own namespaces' sagas, and that list holds no mirror.
     assert await _list(world) == "ns:['A']"
+
+
+def _session(namespace: str) -> str:
+    return json.dumps({"namespace": namespace, "session_id": "s1"}, sort_keys=True)
+
+
+async def test_a_session_erasure_needs_admin_on_its_namespace(
+    world: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def _fleet_ready(*a: Any) -> bool:
+        return True
+
+    monkeypatch.setattr(handlers.machines, "fleet_at", _fleet_ready)
+
+    async def request(who: str, namespace: str) -> str:
+        set_current_auth(PRINCIPALS[who])
+        return await _outcome(
+            handlers.handle_erasure_request(
+                ErasureRequestInput(
+                    org="o", scope_type="session", scope_value=_session(namespace), requester="r"
+                )
+            )
+        )
+
+    assert await request("admin", "A") == "ok"
+    assert await request("scoped", "A") == "ok"
+    assert await request("org_admin", "B") == "ok"
+    assert await request("admin", "B") == "403"
+    assert await request("writer", "A") == "403"
+
+
+async def test_a_session_erasure_waits_for_every_replica_to_know_the_scope(
+    world: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def _fleet_behind(*a: Any) -> bool:
+        return False
+
+    monkeypatch.setattr(handlers.machines, "fleet_at", _fleet_behind)
+    set_current_auth(PRINCIPALS["admin"])
+    with pytest.raises(LoomServerError) as refused:
+        await handlers.handle_erasure_request(
+            ErasureRequestInput(
+                org="o", scope_type="session", scope_value=_session("A"), requester="r"
+            )
+        )
+    assert refused.value.status_code == 503
+
+
+async def test_status_of_session_saga_requester_or_namespace_admin(
+    world: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The requester reads its own session delete while it may read the namespace, and so
+    does an admin of the namespace; a flat member of the org and an org admin without a
+    restricted namespace's grant are answered as for an unknown id. A status that is read
+    notes the session's namespace for the call's ledger row, and a hidden one notes none."""
+
+    async def _restricted(org: str, namespace: str) -> bool:
+        return namespace == "R"
+
+    monkeypatch.setattr(authz, "may_be_restricted", _restricted)
+
+    async def status(who: str, namespace: str, requester: str) -> str:
+        async def _row(erasure_id: str) -> dict[str, Any]:
+            return {
+                "id": erasure_id,
+                "org": "o",
+                "scope_type": "session",
+                "scope_value": _session(namespace),
+                "requester": requester,
+                "status": "completed",
+                "current_step": 3,
+                "requested_at": None,
+                "completed_at": None,
+                "failure_reason": "",
+            }
+
+        monkeypatch.setattr(erasure_ledger, "fetch_request_status", _row)
+        set_current_auth(PRINCIPALS[who])
+        out = await handlers.handle_erasure_status(ErasureStatusInput(erasure_id="e1"))
+        return "ok" if out.found else "hidden"
+
+    assert await status("viewer", "A", "human:alice") == "ok"  # the requester
+    assert await status("admin", "A", "human:bob") == "ok"  # the namespace's admin
+    assert await status("writer", "A", "human:bob") == "hidden"  # a member, not the requester
+    assert await status("org_admin", "R", "human:bob") == "hidden"  # no grant on R
+    assert await status("viewer", "B", "human:alice") == "hidden"  # requester, no longer a reader
+    for who, requester, filed in (
+        ("viewer", "human:alice", ("o", "A")),
+        ("admin", "human:bob", ("o", "A")),
+        ("writer", "human:bob", None),
+    ):
+        request_work.begin()
+        assert await status(who, "A", requester) == ("ok" if filed else "hidden")
+        assert request_work.row_namespace() == filed

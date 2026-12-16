@@ -7,8 +7,9 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
+from server.auth import identity_index
 from server.auth.grant_claims import account_change
-from server.core import grant_cache
+from server.core import grant_cache, org_quota
 from server.core.ch import get_client
 from server.core.datetimes import naive_utc_now_seconds
 from server.core.grant_sql import LIVE_GRANT
@@ -30,6 +31,7 @@ from server.identity.store import namespaces as namespaces_repo
 from server.memory.app import blacklist_guard
 from server.memory.app import snapshot_rows as memory_snapshot
 from server.memory.app.provenance import writer_actor
+from server.memory.app.review_routes import refuse_non_person
 from server.observability import audit
 
 
@@ -102,6 +104,9 @@ async def handle_namespace_snapshot(
                 event_type=a["event_type"],
                 actor=a.get("actor") or "",
                 # An erasure failure an older build wrote with the driver's text is cut.
+                # A copy rule run's source counts and a repository group edit's member
+                # names are withheld for every caller: the tail leaves the server inside
+                # the snapshot, a file read later by people no scope check saw.
                 subject_json=caller_audit_subject(
                     str(a["event_type"]), str(a.get("subject_json") or "")
                 ),
@@ -178,6 +183,18 @@ async def _restore_payload(
         )
     )
     await blacklist_guard.enforce_rows(rows)
+    # Its batches commit one by one: a restore past the org's memories limit is refused
+    # whole here, counting each key whose last restored row is live as a new head.
+    last: dict[tuple[str, ...], dict[str, Any]] = {}
+    for r in rows:
+        key = tuple(str(r[c]) for c in ("agent", "user_id", "session_id", "memory_key"))
+        if key not in last or int(r["version"]) > int(last[key]["version"]):
+            last[key] = r
+    live = sum(1 for r in last.values() if r.get("tombstoned_at") is None)
+    await org_quota.refuse(input.org, org_quota.MEMORIES, live, read=True)
+    # Last: a refused restore leaves the target's namespace row, its grants and its
+    # memory as they were, and writes no audit row, so the same snapshot restores later.
+    await memory_snapshot.refuse_held(rows, ch=get_client())
     return rows, erased
 
 
@@ -185,9 +202,9 @@ async def handle_namespace_restore(
     input: NamespaceRestoreInput,
 ) -> NamespaceRestoreOutput:
     """Apply a snapshot's payload to a target namespace. The target is
-    auto-created if missing and the caller becomes its admin; a collection
-    is refused. One provenance audit row records the source snapshot_id +
-    namespace."""
+    auto-created if missing and the caller (a delegated token: the account
+    that created it) becomes its admin; a collection is refused. One
+    provenance audit row records the source snapshot_id + namespace."""
     import time as _time
 
     from server.auth.authz import identity_write
@@ -201,8 +218,8 @@ async def handle_namespace_restore(
     # Existing target, active or soft-deleted (namespace.delete leaves its data in place) ⇒
     # the admin + restricted check of namespace.register, less its pass for the
     # auto-registered owner (a restore writes grants), before anything about the
-    # target is read or answered. Fresh target ⇒ caller becomes admin via the auto-grant
-    # below.
+    # target is read or answered. Fresh target ⇒ caller (a delegated token: its creator)
+    # becomes admin via the auto-grant below.
     # Held from the read to the namespace row's write: a release landing between
     # them must not be written back over.
     async with account_change(input.org, input.target_namespace):
@@ -210,7 +227,7 @@ async def handle_namespace_restore(
         if target_existing is None:
             _registry.refuse_sso_name(input.target_namespace)
             if await registration.refused_as_in_use(input.org, input.target_namespace, ch=ch):
-                raise registration.not_admin_error(input.org, input.target_namespace, caller)
+                raise await registration.not_admin_error(input.org, input.target_namespace, caller)
         # A restore's audit row implies its namespace row (rewritten, never deleted), so a
         # replay below is answered only past this check.
         if target_existing is not None:
@@ -222,6 +239,8 @@ async def handle_namespace_restore(
                 visibility=None,
                 owner_may_complete=False,
             )
+            # A fresh target has no row and so no rule.
+            await refuse_non_person(input.org, input.target_namespace)
 
         # Idempotency: if this snapshot_id already appears as a restore
         # event on the target namespace's audit log, skip, answering its counts.
@@ -261,13 +280,16 @@ async def handle_namespace_restore(
         # soft-deleted one, which is reactivated with every other column
         # carried forward. Reuses the probe above.
         if target_existing is not None and not bool(target_existing.get("active", False)):
-            with identity_write():
-                await ch.insert(
-                    "loom.namespaces", [{**target_existing, "active": True, "updated_at": now}]
-                )
+            # A reactivated account's row of the router's email-to-org index, before it.
+            async with identity_index.bounded():
+                await identity_index.account_reactivated(target_existing, input.org)
+                with identity_write(input.org):
+                    await ch.insert(
+                        "loom.namespaces", [{**target_existing, "active": True, "updated_at": now}]
+                    )
             await grant_cache.changed(input.org)  # the claim cap reads account ties from this table
         elif target_existing is None:
-            with identity_write():
+            with identity_write(input.org):
                 await ch.insert(
                     "loom.namespaces",
                     [

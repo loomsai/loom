@@ -14,9 +14,10 @@ from server.identity.domain.read_scope import WHOLE_NAMESPACE
 from server.memory import store as memory_repo
 from server.memory.api.models_search import MemorySearchInput, _MemorySearchHit
 from server.memory.app import search_pages
-from server.memory.app.search import handler, output, pg_validation
+from server.memory.app.search import guidance, handler, output, pg_validation
 from server.memory.app.search.shared_definitions import without_withheld_definitions
 from server.memory.store import MemoryRow
+from server.memory.store.rows import IdentityKey
 from server.observability import degradations
 
 
@@ -52,7 +53,12 @@ async def _fresh(_org: str, _ns: str, hits: list[Any]) -> list[bool]:
 def _parked(key: str, agent: str) -> dict[str, Any]:
     """A hit as a parked page stores it."""
     hit = _MemorySearchHit(
-        memory_key=key, memory_type="definition", content_excerpt="x", distance=0.1, similarity=0.9
+        memory_key=key,
+        memory_type="definition",
+        content_excerpt="x",
+        distance=0.1,
+        similarity=0.9,
+        version=1,
     )
     hit._row_identity = (agent, "-", "-")
     return search_pages._parked(hit)
@@ -71,6 +77,10 @@ def sources(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         held = state["heads"].get(identity.namespace, {})
         return [held[k] for k in keys if k in held]
 
+    async def guidance_heads(keys: list[IdentityKey]) -> dict[IdentityKey, dict[str, Any]]:
+        return {key: {"version": 1, "status": "active"} for key in keys}
+
+    monkeypatch.setattr(guidance, "guidance_heads", guidance_heads)
     monkeypatch.setattr(memory_repo, "get_many_by_keys", heads)
     return state
 
@@ -149,7 +159,7 @@ async def test_the_check_runs_after_the_last_pool_and_before_fusion(
     async def nothing(*_a: Any, **_k: Any) -> None:
         return None
 
-    async def key_match(ctx: Any) -> None:
+    async def key_match(ctx: Any, _early: Any) -> None:
         ctx.all_hits.append(_hit("definition/arr"))
 
     async def staged(_ctx: Any, _name: str, coro: Any, *, active: bool) -> None:
@@ -184,9 +194,10 @@ async def test_the_check_runs_after_the_last_pool_and_before_fusion(
         sub_queries=[],
         set_expansion_phrases=[],
         effective_entity_filter=None,
+        entity_filter_by_ns={},
         resolved_dates=None,
     )
-    await handler._run_retrieval_stages(ctx, None, None, None, None)  # type: ignore[arg-type]
+    await handler._run_retrieval_stages(ctx, None, None, None, None, None)  # type: ignore[arg-type]
     assert fused == [["note"]]
     assert ctx.actual_work["shared_definitions_withheld"] == 1
 
@@ -234,7 +245,10 @@ async def test_a_parked_page_answers_with_the_withheld_note_on_degraded(
     sources: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async def page(*_a: Any, **_k: Any) -> dict[str, Any]:
-        return {"hits": [_parked("note", "bot"), _parked("definition/arr", "_shared")]}
+        return {
+            "first_page_scope": [],
+            "hits": [_parked("note", "bot"), _parked("definition/arr", "_shared")],
+        }
 
     async def readable(*_a: Any) -> set[str]:
         return {""}

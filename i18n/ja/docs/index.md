@@ -1,4 +1,4 @@
-<!-- i18n: source=docs/index.md blob=8be60892b839f6ffb2e7ba732e3f70bad9178f68 model=claude-sonnet-5-5 -->
+<!-- i18n: source=docs/index.md blob=173314858f057f518abf314eb98af3afff03c87b model=claude-sonnet-5-5 -->
 > このページは[英語の原文](https://github.com/ClickHouse/loom/blob/main/docs/index.md)の機械翻訳です。内容は英語の原文が優先されます。
 > Machine-translated from the [English page](https://github.com/ClickHouse/loom/blob/main/docs/index.md), which is authoritative.
 

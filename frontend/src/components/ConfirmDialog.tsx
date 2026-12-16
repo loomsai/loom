@@ -34,19 +34,32 @@ export interface ConfirmOptions {
   /** Renders the confirm button as Click UI's danger button. Use for destructive actions
    *  (delete, revoke, etc). */
   danger?: boolean;
+  /** Aborting it dismisses the confirm, answered "cancelled": the caller's dialog went away,
+   *  so nothing is sent from a confirm left open over another page. */
+  signal?: AbortSignal;
 }
 
 interface _PendingConfirm extends ConfirmOptions {
   resolve: (ok: boolean) => void;
+  /** Its signal's abort listener, removed when it settles. */
+  dismiss?: () => void;
+}
+
+/** Answers an entry and drops its abort listener, so a settled confirm keeps nothing. */
+function settle(p: _PendingConfirm, ok: boolean) {
+  if (p.dismiss) p.signal?.removeEventListener("abort", p.dismiss);
+  p.resolve(ok);
 }
 
 let _listener: ((p: _PendingConfirm) => void) | null = null;
 
 export function confirmAction(opts: ConfirmOptions): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
+    if (opts.signal?.aborted) return resolve(false);
     if (!_listener) {
-      // Viewport not mounted (e.g. SSR / test). Fall back to native
-      // so the caller's flow still works rather than hanging forever.
+      // Viewport not mounted (a test without the shell, or the shell's own import of this
+      // chunk failed). Fall back to native so the caller's flow still works rather than
+      // hanging forever.
       const ok =
         typeof window !== "undefined" && window.confirm(opts.title + (opts.message ? `\n\n${opts.message}` : ""));
       resolve(!!ok);
@@ -63,29 +76,33 @@ export function ConfirmViewport() {
   const pendingRef = useRef<_PendingConfirm | null>(null);
   const cancelRef = useRef<HTMLButtonElement | null>(null);
 
+  const close = (ok: boolean) => {
+    const current = pendingRef.current;
+    if (current) {
+      pendingRef.current = null;
+      setPending(null);
+      settle(current, ok);
+    }
+  };
+
   useEffect(() => {
     _listener = (p) => {
       const superseded = pendingRef.current;
       // A newer request replaces an open confirm: the older one answers "cancelled", so
       // its destructive action never runs and its caller's busy state clears. The dialog
       // stays open, so Modal still returns focus to what opened the first one.
-      superseded?.resolve(false);
+      if (superseded) settle(superseded, false);
       pendingRef.current = p;
       setPending(p);
+      if (p.signal) {
+        p.dismiss = () => close(false);
+        p.signal.addEventListener("abort", p.dismiss, { once: true });
+      }
     };
     return () => {
       _listener = null;
     };
   }, []);
-
-  const close = (ok: boolean) => {
-    const current = pendingRef.current;
-    if (current) {
-      pendingRef.current = null;
-      setPending(null);
-      current.resolve(ok);
-    }
-  };
 
   const open = pending !== null;
   const danger = pending?.danger;

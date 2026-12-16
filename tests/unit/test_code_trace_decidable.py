@@ -15,8 +15,12 @@ from fastapi.testclient import TestClient
 
 from server.code.app import common as cc
 from server.code.domain.index import verdicts
+from server.observability import degradations
 from server.observability.event_args import bounded_error, validation_error_text
 from server.settings import settings
+
+# The identity a refusal's ledger row is filed under, which its trace row names.
+_FILED = {"org": "o", "namespace": "n", "agent": "-", "user_id": "-", "session_id": "-"}
 
 # ---- pure helpers ----------------------------------------------------------------
 
@@ -227,6 +231,25 @@ async def test_row_carries_as_of_from_the_cache_inside_the_write_task(capture) -
 
 
 @pytest.mark.asyncio
+async def test_a_failed_as_of_read_in_the_write_task_adds_no_note_to_the_request(
+    capture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows, _, _ = capture
+
+    async def _lag_unknown(_repo, org, ns):
+        degradations.partial("git_mirror", "lag_unknown", RuntimeError("gone"))
+        return {}
+
+    monkeypatch.setattr(cc, "index_as_of", _lag_unknown)
+    degradations.begin()
+    _schedule()
+    await _flush()
+    (row,) = rows
+    assert row["lag_commits"] == -1
+    assert degradations.current() == []
+
+
+@pytest.mark.asyncio
 async def test_a_handler_supplied_as_of_block_skips_the_read_and_empty_means_unknown(
     capture,
 ) -> None:
@@ -308,10 +331,9 @@ async def test_the_422_row_names_the_failing_field_the_knobs_and_a_query_digest(
             "type": "less_than_equal",
             "loc": ["depth"],
             "msg": "Input should be less than or equal to 2",
-            "input": 3,
         }
     ]
-    cc.schedule_code_trace_validation_failure("code.impact", body, errors)
+    cc.schedule_code_trace_validation_failure("code.impact", body, errors, _FILED)
     await _flush()
     (row,) = rows
     assert reads == [], "a refused request names no index: no as_of read"
@@ -327,12 +349,47 @@ async def test_the_422_row_names_the_failing_field_the_knobs_and_a_query_digest(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("op", ["code.test_gate", "code.verify_citations"])
+async def test_the_422_row_names_the_at_commit_the_model_refused(capture, op) -> None:
+    """The row keeps the `at_commit` the model refused: a branch name in place of the hex
+    `code.test_gate` takes, and 65 characters, past the 64 `code.verify_citations`
+    takes."""
+    from pydantic import ValidationError as PydanticValidationError
+
+    from server.code.api.models_testing import CodeTestGateInput
+    from server.code.api.models_verify import CodeVerifyCitationsInput
+    from server.transport._common import validation_errors
+
+    rows, _, _ = capture
+    model, body, args = {
+        "code.test_gate": (
+            CodeTestGateInput,
+            {"files": ["src/a.cpp"], "at_commit": "main"},
+            {"files_n": 1, "at_commit": "main"},
+        ),
+        "code.verify_citations": (
+            CodeVerifyCitationsInput,
+            {"text": "see `f`", "at_commit": "a" * 65},
+            {"at_commit": "a" * 65},
+        ),
+    }[op]
+    body = {"org": "o", "namespace": "n", **body}
+    with pytest.raises(PydanticValidationError) as e:
+        model.model_validate(body)
+    cc.schedule_code_trace_validation_failure(op, body, validation_errors(e.value), _FILED)
+    await _flush()
+    (row,) = rows
+    assert row["error_text"].startswith("at_commit: ")
+    assert json.loads(row["args_json"]) == args
+
+
+@pytest.mark.asyncio
 async def test_the_422_row_is_written_for_code_ops_only(capture) -> None:
     rows, _, _ = capture
     cc.schedule_code_trace_validation_failure(
-        "memory.search", {"org": "o"}, [{"loc": ["top_k"], "msg": "x"}]
+        "memory.search", {"org": "o"}, [{"loc": ["top_k"], "msg": "x"}], _FILED
     )
-    cc.schedule_code_trace_validation_failure("code.grep", "not a body", [])  # type: ignore[arg-type]
+    cc.schedule_code_trace_validation_failure("code.grep", "not a body", [], _FILED)  # type: ignore[arg-type]
     await _flush()
     assert rows == []
 
@@ -354,7 +411,7 @@ def test_http_422_emits_the_field_on_the_event_and_a_code_trace_row(
     monkeypatch.setattr(
         http_mod,
         "schedule_code_trace_validation_failure",
-        lambda op, body, errs: traced.append((op, body, errs)),
+        lambda op, body, errs, filed: traced.append((op, body, errs)),
     )
     app = FastAPI()
     app.include_router(build_router())

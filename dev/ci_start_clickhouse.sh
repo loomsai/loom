@@ -15,7 +15,7 @@ set -euo pipefail
 
 ROOT="${GITHUB_WORKSPACE:-$(pwd)}"
 CFG="$ROOT/deploy/clickhouse-config"
-# A CI run passes the one release it resolved (dev/clickhouse_release.sh).
+# A CI job passes a release its run resolved (dev/clickhouse_release.sh).
 IMAGE="${LOOM_CLICKHOUSE_IMAGE:-clickhouse/clickhouse-server:latest}"
 # A moving tag is pulled every time, so a cached image cannot hold an older build.
 case "$IMAGE" in

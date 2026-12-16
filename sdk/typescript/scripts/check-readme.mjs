@@ -1,8 +1,9 @@
 // Type-checks every ```ts block in README.md against src/, so an example cannot
 // drift from the API it shows. Each block is its own module; the free names the
 // examples lean on (baseUrl, org, bot, …) are declared, missing imports added.
+// The .ts files under examples/ are compiled whole in the same run.
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -19,6 +20,7 @@ const FREE = {
   userText: "string",
   reply: "string",
   buildLog: "string",
+  issueText: "string",
   model: "string",
   messages: "any[]",
   openai: "any",
@@ -30,6 +32,7 @@ const FREE = {
 };
 const EXPORTS = ["LoomClient", "Datapack", "Agent", "NotFound", "RateLimited", "probe", "collect", "paginate"];
 
+const examples = readdirSync(join(root, "examples"), { recursive: true }).filter((f) => f.endsWith(".ts"));
 const readme = readFileSync(join(root, "README.md"), "utf8");
 const blocks = [...readme.matchAll(/```ts\n([\s\S]*?)```/g)].map((m) => m[1]);
 
@@ -65,12 +68,13 @@ writeFileSync(
         "@clickhouse/loom/integrations/claude-memory": [join(root, "src", "integrations", "claude-memory.ts")],
         "@clickhouse/loom/integrations/google-adk": [join(root, "src", "integrations", "google-adk.ts")],
         "@clickhouse/loom/integrations/langchain": [join(root, "src", "integrations", "langchain.ts")],
+        "@clickhouse/loom/integrations/langgraph": [join(root, "src", "integrations", "langgraph.ts")],
         "@clickhouse/loom/integrations/mastra": [join(root, "src", "integrations", "mastra.ts")],
         "@clickhouse/loom/integrations/openai-agents": [join(root, "src", "integrations", "openai-agents.ts")],
         "@clickhouse/loom/integrations/strands": [join(root, "src", "integrations", "strands.ts")],
       },
     },
-    include: [join(out, "*.mts")],
+    include: [join(out, "*.mts"), join(root, "examples", "**", "*.ts")],
   }),
 );
 
@@ -78,7 +82,7 @@ try {
   execFileSync(join(root, "node_modules", ".bin", "tsc"), ["-p", join(out, "tsconfig.json")], { stdio: "pipe" });
 } catch (e) {
   process.stderr.write(String(e.stdout));
-  console.error(`README.md: a ts example does not type-check (blocks are in ${out})`);
+  console.error(`README.md or examples/: a ts example does not type-check (README blocks are in ${out})`);
   process.exit(1);
 }
-console.log(`README.md: ${blocks.length} ts examples type-check`);
+console.log(`README.md: ${blocks.length} ts examples type-check; ts files under examples/: ${examples.length}`);

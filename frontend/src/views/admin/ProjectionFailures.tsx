@@ -16,11 +16,14 @@ import { ListState } from "../../components/ui/ListState";
 import { ListTime } from "../../components/ui/ListTime";
 import { ListToolbar } from "../../components/ui/ListToolbar";
 import { TableSkeleton } from "../../components/Skeleton";
+import { ScopeBadge } from "../../components/ScopeBadge";
 
 /**
  * Projection failures: derived rows (an embedding, a graph edge, a summary) a write
- * could not produce. Retry runs this namespace's newest failures again (`RETRY_LIMIT` a
- * call); Dismiss marks one resolved without retrying it. The ops are ORG_ADMIN.
+ * could not produce, in this namespace or, with none picked, in every namespace of the org
+ * the token reads (the scope is badged, and each row names its namespace). Retry runs the
+ * newest of them again (`RETRY_LIMIT` a call); Dismiss marks one resolved without retrying
+ * it. The ops are ORG_ADMIN.
  */
 export function ProjectionFailuresPanel() {
   const identity = useIdentity();
@@ -29,6 +32,7 @@ export function ProjectionFailuresPanel() {
   const [reload, setReload] = useState(0);
   const [busy, setBusy] = useState(false);
   const refresh = () => setReload((n) => n + 1);
+  const orgWide = !identity.namespace;
 
   useAbortableEffect(
     (signal, live) => {
@@ -77,6 +81,11 @@ export function ProjectionFailuresPanel() {
 
   return (
     <>
+      {orgWide && (
+        <div className="mb-3">
+          <ScopeBadge kind="org" value={identity.org} />
+        </div>
+      )}
       <ListToolbar
         label="Projection failures"
         search={false}
@@ -89,7 +98,7 @@ export function ProjectionFailuresPanel() {
           disabled={busy || !rows?.length}
           onClick={() => void retry()}
         >
-          Retry failures
+          {orgWide ? "Retry failures across the org" : "Retry failures"}
         </Button>
       </ListToolbar>
       {error ? (
@@ -99,7 +108,7 @@ export function ProjectionFailuresPanel() {
           kind="empty"
           icon="check-in-circle"
           title="No projection failures"
-          description="No write here is waiting on a projection."
+          description={`No write ${orgWide ? "in the org" : "here"} is waiting on a projection.`}
         />
       ) : (
         <Table
@@ -109,6 +118,7 @@ export function ProjectionFailuresPanel() {
           size="sm"
           headers={[
             { label: "Projection", width: "140px" },
+            ...(orgWide ? [{ label: "Namespace" }] : []),
             { label: "Memories" },
             { label: "Error" },
             { label: "When", width: "110px" },
@@ -118,6 +128,7 @@ export function ProjectionFailuresPanel() {
             id: f.failure_id,
             items: [
               { label: <span className="font-mono text-xs">{f.projection}</span> },
+              ...(orgWide ? [{ label: <span className="font-mono text-xs">{f.namespace}</span> }] : []),
               {
                 label: <span className="font-mono text-xs">{f.memory_keys.join(", ") || "—"}</span>,
                 overflowMode: "wrap",

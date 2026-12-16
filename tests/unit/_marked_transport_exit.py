@@ -138,6 +138,11 @@ def prepare(monkeypatch, transport):
         request_work._current.get().admitted = ("org-a", "team-a")
         return target
 
+    async def admitted_over_http(op, response, call, payload):
+        # As `http._authorize` fills them.
+        call.identity.update(org=target.org, namespace=target.register_namespace)
+        return await admitted()
+
     async def traffic(*args, **kwargs):
         return "interactive", "default"
 
@@ -156,7 +161,7 @@ def prepare(monkeypatch, transport):
     monkeypatch.setattr("server.observability.capture_consent.resolve", consent)
     monkeypatch.setattr("server.observability.otel.set_loom_attributes", lambda **kwargs: None)
     monkeypatch.setattr(http, "_extract_auth", AsyncMock(return_value=auth))
-    monkeypatch.setattr(http, "_authorize", admitted)
+    monkeypatch.setattr(http, "_authorize", admitted_over_http)
     monkeypatch.setattr(http, "post_handler_rows", post)
     monkeypatch.setattr(post_rows, "post_handler_rows", post)
     monkeypatch.setattr(mcp_call, "_caller_defaults", none)

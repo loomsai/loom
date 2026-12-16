@@ -123,6 +123,24 @@ def test_a_fanned_out_hit_is_named_by_its_own_namespace() -> None:
     assert found.sources == ["billing/doc://refunds#0"]
 
 
+def test_a_knowledge_passage_carries_the_stale_signal_its_hit_carries() -> None:
+    guidance: Any = {"next_step": "recheck_source", "reasons": ["code_recheck_needed"]}
+    stale = dataclasses.replace(
+        _chunk("doc://refunds", 0, "Annual plans refund pro rata."),
+        code_state="changed",
+        stale_note=" (code_state=changed) (the body of refund_amount changed in 4f1c2a9b0d3e)",
+        use_guidance=guidance,
+    )
+    fresh = dataclasses.replace(_chunk("doc://faq", 1, "text"), code_state="fresh")
+    found = LoomKnowledgeRetriever(_sync_agent(knowledge=_SyncSearch([stale, fresh])))("q")
+    assert found.metadata[0]["code_state"] == "changed"
+    assert found.metadata[0]["stale_note"] == stale.stale_note
+    assert found.metadata[0]["use_guidance"] == guidance
+    # Only what the hit carries: this one has a state and no note or guidance.
+    assert found.metadata[1]["code_state"] == "fresh"
+    assert "stale_note" not in found.metadata[1] and "use_guidance" not in found.metadata[1]
+
+
 def test_knowledge_search_fields_are_sent_only_when_set() -> None:
     knowledge = _SyncSearch([])
     LoomKnowledgeRetriever(

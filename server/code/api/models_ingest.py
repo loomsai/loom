@@ -6,6 +6,7 @@ code.calibrate.
 from __future__ import annotations
 
 import uuid
+from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -26,10 +27,13 @@ class CodeRefreshInput(_CodeIdentity):
 
     # The commit CI just merged; advisory, recorded in `last_refresh_detail` and never checked.
     expected_head: str = ""
-    # wait=True blocks until the pass completes (CI wants a sync signal);
-    # default fire-and-forget returns immediately.
+    # wait=True blocks until the pass completes (CI wants a sync signal), then rechecks the
+    # memories linked to the namespace's code unless another pass is checking them or the
+    # recheck fails; default fire-and-forget returns immediately.
     wait: bool = False
-    # With `wait`: seconds to wait for the pass (10..900); the call fails when the pass outlasts it.
+    # With `wait`: seconds to wait for the pass (10..900), and in Postgres mode first for a pass
+    # that holds the namespace's lease; the call fails when they outlast it, and a link recheck
+    # that outlasts it is left to the link worker.
     wait_timeout_seconds: int = Field(default=300, ge=10, le=900)
 
 
@@ -61,8 +65,8 @@ class CodeScipIngestInput(_CodeIdentity):
     commit_sha: str = ""
     # The commit the delta was computed from; recorded on the batch row.
     base_sha: str = ""
-    # The indexer that built the delta (scip-clang, scip-python, scip-typescript, scip-go); it
-    # picks the watermark key the batch advances, '' = the C++ key `scip_commit`.
+    # The indexer that built the delta (scip-clang, scip-python, scip-typescript, scip-go,
+    # scip-jvm); it picks the watermark key the batch advances, '' = the C++ key `scip_commit`.
     producer: str = ""
     payload: str  # one part of the JSON-encoded ScipDelta
     # The holder of the entry's lease the delta was built under (`loom code entry-lock`
@@ -145,13 +149,24 @@ class CodeCalibrateInput(_CodeIdentity):
 
 
 class CodeCalibrateOutput(BaseModel):
-    # Cosine below which a hit is noise: the distractors' 90th percentile plus 0.02.
+    # Cosine below which a hit is noise: the distractors' 90th percentile plus 0.02, or
+    # 0.05 under the abstain threshold when that is capped.
     noise_floor: float
-    # Cosine below which the search abstains: `noise_floor` plus 0.05.
+    # Cosine below which the search abstains: `noise_floor` plus 0.05, or the probes'
+    # 10th-percentile question-to-answer cosine when that is lower, unless the
+    # distractors' 90th percentile reaches the probes' 75th.
     abstain_threshold: float
+    # Cosine of a confident hit, the probes' 75th-percentile question-to-answer cosine and
+    # at least 0.01 over `noise_floor`: where `code.search`'s `retrieval_confidence` reads 1.0.
+    rerank_skip_above: float
     # The embedding model the probes ran against; the calibration applies to it.
     embedder_model: str
-    # Query/positive pairs read from the probe corpus.
+    # Query/positive pairs the thresholds were derived from.
     positives: int
-    # Query/distractor pairs read from the probe corpus.
+    # Query/distractor pairs the thresholds were derived from.
     distractors: int
+    # Where the probes came from: `namespace` (its own documented functions) or `fixture`
+    # (the fixed corpus).
+    probe_source: Literal["namespace", "fixture"] | None = None
+    # Language-and-directory strata the namespace probes were drawn from; 0 for the fixture.
+    strata: int | None = None

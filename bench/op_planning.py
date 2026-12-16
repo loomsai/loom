@@ -33,13 +33,21 @@ bench/fixtures/op_planning_tasks_retired.jsonl holds seven memory.apply
 tasks outside the main set; with `--tasks` it re-scores them, and with the
 main file's `legacy` cohort they make up the 37-task set earlier scores used,
 so a new score can be read against those. Both files
-are hand written; their unit test keeps the ids disjoint.
+are hand written; their unit test keeps the ids disjoint. No toolset this
+bench scores lists memory.apply, memory.history or memory.lock:
+`--with-tool OP` for each appends it in the compact shape `--with-tool`
+builds, so those tasks' scores do not compare with runs whose listing carried
+them.
 
 Usage:
-  # planning (needs ANTHROPIC_API_KEY); toolset = all | core | atomic,
-  # profile = compact | standard | full (standard and full send the model the
-  # same thing: the bench never forwards outputSchema)
+  # planning (needs ANTHROPIC_API_KEY); toolset = all | core | coding | atomic,
+  # profile = compact | standard | full | plugin (standard and full send the model
+  # the same thing: the bench never forwards outputSchema; plugin is the Claude Code
+  # plugin's listing on toolset coding). --with-tool OP appends an op the listing
+  # does not carry; --dry prints the listing and the tasks with no model call.
   python bench/op_planning.py plan --model claude-sonnet-5 --toolset all --runs 1
+  python bench/op_planning.py plan --toolset coding --profile plugin \\
+      --with-tool conversation.search --dry
   # execution against a running loom (LOOM_BASE_URL, LOOM_API_KEY or LOOM_JWT_SECRET)
   python bench/op_planning.py execute --base-url http://localhost:7789
 """
@@ -55,7 +63,7 @@ import sys
 import time
 import uuid
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -90,20 +98,30 @@ FIRST_TURN_DEFAULT = "auto"
 
 
 def load_tools(
-    toolset: str = "all", profile: str = "compact", code_tools: str = "env"
+    toolset: str = "all",
+    profile: str = "compact",
+    code_tools: str = "env",
+    *,
+    with_tools: Sequence[str] = (),
 ) -> list[dict[str, Any]]:
     """The MCP tools/list exactly as the server would emit it, offline.
 
     ``code_tools`` pins LOOM_MCP_CODE_TOOLS for the listing: ``on`` / ``off``,
     or ``env`` to take the loaded settings (the deployment's .env). The
-    ``coding`` toolset lists the code tools regardless."""
+    ``coding`` toolset lists the code tools regardless. ``with_tools`` names ops
+    the listing does not carry, each appended as the listing would describe it
+    (`agent_arms.listed_descriptor`): the listing a change that lists them would
+    serve. Every definition is sent to the model; a client's deferred loading is
+    not emulated, which is what a tool-choice test needs."""
+    from bench.agent_arms import listed_descriptor
     from server.settings import settings
     from server.transport.mcp_tools import _tools_descriptor
 
     settings.mcp_toolset = toolset
     if code_tools in ("on", "off"):
         settings.mcp_code_tools = code_tools == "on"
-    descriptors = asyncio.run(_tools_descriptor(schema_profile=profile))
+    descriptors = asyncio.run(_tools_descriptor(schema_profile=profile, toolset=toolset))
+    descriptors += [listed_descriptor(op) for op in with_tools]
     out = []
     for d in descriptors:
         schema = dict(d.get("inputSchema") or {})
@@ -223,16 +241,24 @@ READ_TOOLS = frozenset(
 )
 
 
-def _same_scope(a: dict[str, Any], b: dict[str, Any]) -> bool:
-    return _norm(a.get("target")) == _norm(b.get("target")) and a.get("action") == b.get("action")
+def _enforces_preview(preview: dict[str, Any], call: dict[str, Any]) -> bool:
+    """Whether `call` writes what `preview` listed: the same action over `target.rows`,
+    the previewed rows, which is the only target an enforcing call takes."""
+    target = call.get("target")
+    return (
+        call.get("action") == preview.get("action")
+        and isinstance(target, dict)
+        and bool(target.get("rows"))
+    )
 
 
 def lenient_calls(gold: list[dict[str, Any]], calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The protocol-lenient view of a plan (reported beside the strict one):
 
-    * a `memory.apply` preview immediately followed by the same-scope
-      enforcing call collapses into the enforcing call — that two-step is the
-      protocol the tool description asks for, not a wrong plan;
+    * a `memory.apply` preview immediately followed by the enforcing call of the same
+      action over the previewed rows collapses into the preview's call marked
+      `dry_run: false`, the call the gold's arguments describe — that two-step is
+      the protocol the tool description asks for, not a wrong plan;
     * read-only calls are dropped when the gold names no read tool — a read
       before a write (get_by_id → update_by_id) is caution, not a wrong op.
     """
@@ -251,9 +277,9 @@ def lenient_calls(gold: list[dict[str, Any]], calls: list[dict[str, Any]]) -> li
             and nxt is not None
             and nxt.get("name") == "loom_memory_apply"
             and (nxt.get("input") or {}).get("dry_run") is False
-            and _same_scope(c.get("input") or {}, nxt.get("input") or {})
+            and _enforces_preview(c.get("input") or {}, nxt.get("input") or {})
         ):
-            out.append(nxt)
+            out.append({**c, "input": {**(c.get("input") or {}), "dry_run": False}})
             i += 2
             continue
         out.append(c)
@@ -312,7 +338,13 @@ def _stub_result(call: dict[str, Any]) -> str:
     name = call.get("name", "")
     args = call.get("input") or {}
     if name == "loom_memory_apply" and args.get("dry_run", True):
-        rows = [{"memory_key": f"k{i}", "status": "would_apply"} for i in range(3)]
+        # Each row carries its version twice, as the server answers it: the enforcing
+        # call names a row by its `version_text`.
+        versions = [1_765_000_000_000_000_001 + i for i in range(3)]
+        rows = [
+            {"memory_key": f"k{i}", "status": "would_apply", "version": v, "version_text": str(v)}
+            for i, v in enumerate(versions)
+        ]
         return json.dumps(
             {"dry_run": True, "matched": 3, "would_apply": 3, "refused": 0, "rows": rows}
         )
@@ -416,13 +448,15 @@ def run_plan(
     first_turn: str = FIRST_TURN_DEFAULT,
     code_tools: str = "env",
     cohort_toolset: str = "",
+    with_tools: Sequence[str] = (),
 ) -> dict[str, Any]:
-    tools = load_tools(toolset, profile, code_tools)
+    tools = load_tools(toolset, profile, code_tools, with_tools=with_tools)
     if cohort_toolset:
         # the archetype cohort: tasks the named toolset lists every gold tool of
         cohort_names = {t["name"] for t in load_tools(cohort_toolset, profile, code_tools)}
         tasks = archetype_cohort(tasks, cohort_names)
-        tools = load_tools(toolset, profile, code_tools)  # restore the arm's listing
+        # restore the arm's listing
+        tools = load_tools(toolset, profile, code_tools, with_tools=with_tools)
     schemas = {t["name"]: t["input_schema"] for t in tools}
     names = set(schemas)
     gap_ids = set(gaps(tasks, names))
@@ -469,8 +503,40 @@ def run_plan(
         "first_turn": first_turn,
         "code_tools": code_tools,
         "cohort_toolset": cohort_toolset,
+        "with_tools": list(with_tools),
         "task_ids": [t["id"] for t in tasks],
     }
+
+
+def dry_plan(
+    tasks: list[dict[str, Any]],
+    *,
+    toolset: str,
+    profile: str,
+    code_tools: str = "env",
+    with_tools: Sequence[str] = (),
+) -> list[str]:
+    """What `plan` would score, with no model call: the listing and every task, a task
+    whose gold names a tool the listing lacks marked as a gap (never scored)."""
+    tools = load_tools(toolset, profile, code_tools, with_tools=with_tools)
+    names = {t["name"] for t in tools}
+    gap_ids = set(gaps(tasks, names))
+    cohorts = Counter(t.get("cohort", "legacy") for t in tasks)
+    added = f" (with {', '.join(with_tools)})" if with_tools else ""
+    lines = [
+        f"plan (dry, no model call): toolset {toolset}, profile {profile}{added}, "
+        f"{len(tools)} tools, {len(json.dumps(tools, separators=(',', ':'))):,} bytes",
+        f"tasks {len(tasks)} ("
+        + ", ".join(f"{name} {n}" for name, n in sorted(cohorts.items()))
+        + f"); gaps on this listing: {len(gap_ids)}",
+    ]
+    for t in tasks:
+        gold = (
+            " → ".join("|".join([g["tool"], *g.get("alt", [])]) for g in t["gold"]) or "(no call)"
+        )
+        mark = "  gap" if t["id"] in gap_ids else ""
+        lines.append(f"  {t['id']:<32} {gold}{mark}")
+    return lines
 
 
 def summarise_plan(res: dict[str, Any]) -> str:
@@ -500,7 +566,9 @@ def summarise_plan(res: dict[str, Any]) -> str:
         f"mean_in_tok={res['mean_input_tokens']:.0f} gaps={len(res['gaps'])} "
         f"first_turn={res.get('first_turn', 'any')} "
         f"code_tools={res.get('code_tools', 'env')} "
-        f"cohort_toolset={res.get('cohort_toolset') or '-'} tasks={len(res.get('task_ids', []))}",
+        f"cohort_toolset={res.get('cohort_toolset') or '-'} "
+        f"with_tools={','.join(res.get('with_tools') or []) or '-'} "
+        f"tasks={len(res.get('task_ids', []))}",
         f"  all           {agg(rows)}",
     ]
     if errors:
@@ -556,6 +624,29 @@ def _post(
 ) -> httpx.Response:
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     return client.post(f"{base_url}/v1/{op}", json=body, headers=headers, timeout=60)
+
+
+def _post_gold(
+    client: httpx.Client, base_url: str, token: str, op: str, body: dict[str, Any]
+) -> httpx.Response:
+    """One gold step. An enforcing `memory.apply` goes as the server takes it: the body
+    as a dry run, then the rows that preview answered as `would_apply`, each at the
+    version it showed. A preview that fails, or lists nothing to apply, is the answer."""
+    enforcing = op == "memory.apply" and body.get("dry_run", True) is False
+    if not enforcing or "rows" in (body.get("target") or {}):
+        return _post(client, base_url, token, op, body)
+    preview = _post(client, base_url, token, op, {**body, "dry_run": True})
+    if preview.status_code >= 300:
+        return preview
+    rows = [
+        {"memory_key": row["memory_key"], "version": row["version_text"]}
+        for row in preview.json().get("rows") or []
+        if row.get("status") == "would_apply"
+    ]
+    if not rows:
+        return preview
+    reviewed = {name: value for name, value in body.items() if name != "limit"}
+    return _post(client, base_url, token, op, {**reviewed, "target": {"rows": rows}})
 
 
 def _fill(obj: Any, ns: str, ids: dict[str, str]) -> Any:
@@ -673,7 +764,7 @@ def _execute_tasks(
             op = _tool_to_op(g["tool"])
             body = _fill(dict(g.get("args") or {}), ns, ids)
             body.update(_fill(g.get("exec_args") or {}, ns, ids))
-            r = _post(client, base_url, token, op, {**ident, **body})
+            r = _post_gold(client, base_url, token, op, {**ident, **body})
             if r.status_code >= 300:
                 failures.append(f"gold {op}: {r.status_code} {r.text[:200]}")
             elif g.get("save_id"):
@@ -748,7 +839,20 @@ def main() -> int:
     p.add_argument("--tasks", default=str(FIXTURE))
     p.add_argument("--model", default="claude-sonnet-5")
     p.add_argument("--toolset", default="all", choices=["all", "core", "coding", "atomic"])
-    p.add_argument("--profile", default="compact", choices=["compact", "standard", "full"])
+    p.add_argument(
+        "--profile", default="compact", choices=["compact", "standard", "full", "plugin"]
+    )
+    p.add_argument(
+        "--with-tool",
+        action="append",
+        default=[],
+        metavar="OP",
+        help="append this op's listed descriptor to the listing (repeatable), as a change "
+        "that lists it would serve",
+    )
+    p.add_argument(
+        "--dry", action="store_true", help="print the listing and the tasks; no model call"
+    )
     p.add_argument(
         "--code-tools",
         default="env",
@@ -784,6 +888,16 @@ def main() -> int:
     e.add_argument("--out", default="")
     args = ap.parse_args()
     tasks = load_tasks(Path(args.tasks), args.limit)
+    if args.mode == "plan" and args.dry:
+        for line in dry_plan(
+            tasks,
+            toolset=args.toolset,
+            profile=args.profile,
+            code_tools=args.code_tools,
+            with_tools=args.with_tool,
+        ):
+            print(line)
+        return 0
     if args.mode == "plan":
         key = os.environ.get("ANTHROPIC_API_KEY", "")
         if not key:
@@ -800,6 +914,7 @@ def main() -> int:
             first_turn=args.first_turn,
             code_tools=args.code_tools,
             cohort_toolset=args.cohort_toolset,
+            with_tools=args.with_tool,
         )
         print(summarise_plan(res))
         failed = len(res["errors"])

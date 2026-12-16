@@ -1,0 +1,96 @@
+# promtool tests for rules/vector-index.rules.yaml, run by `make check-alerts` against the
+# rendered rules (scripts/gates/alerts_promtool.py). Every series carries the job a
+# release named loom in namespace loom exports under, and every attribute its
+# instrument records.
+rule_files:
+  - alerts.rules.yaml
+evaluation_interval: 1m
+tests:
+  - name: a build that fails for the cache fires for its index until an hour has no failure
+    interval: 1m
+    input_series:
+      - series: loom_vector_index_failed_builds_total{job="loom/loom.loom",instance="loom-workers-0:7",index="chunk_vectors",reason="cache_too_small"}
+        values: 0x10 1x100
+      - series: loom_vector_index_failed_builds_total{job="loom/loom.loom",instance="loom-workers-0:7",index="chunk_vectors",reason="recall_check_failed"}
+        values: 0x110
+      - series: loom_vector_index_failed_builds_total{job="loom/loom.loom",instance="loom-workers-0:7",index="memory_vectors",reason="cache_too_small"}
+        values: 0x110
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LoomVectorIndexCacheTooSmall
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: LoomVectorIndexCacheTooSmall
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              index: chunk_vectors
+            exp_annotations:
+              summary: "A chunk_vectors build failed: the graphs do not fit ClickHouse's vector index cache"
+              description: "The ready graphs and this one would fill more than 80% of vector_similarity_index_cache_size, so the build failed and the index stays not ready until they fit. Without the chunk_vectors index a document namespace's searches scan; no search reads memory_vectors."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomvectorindexcachetoosmall
+      - eval_time: 80m
+        alertname: LoomVectorIndexCacheTooSmall
+        exp_alerts: []
+  - name: a recall failure, or the count a lease holder that stopped left behind, fires nothing
+    interval: 1m
+    input_series:
+      - series: loom_vector_index_failed_builds_total{job="loom/loom.loom",instance="loom-workers-0:7",index="memory_vectors",reason="recall_check_failed"}
+        values: 0x10 1x10 2x60
+      - series: loom_vector_index_failed_builds_total{job="loom/loom.loom",instance="loom-workers-0:7",index="chunk_vectors",reason="cache_too_small"}
+        values: 3x30
+      - series: loom_vector_index_failed_builds_total{job="loom/loom.loom",instance="loom-workers-1:7",index="chunk_vectors",reason="cache_too_small"}
+        values: _x30 0x50
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: LoomVectorIndexCacheTooSmall
+        exp_alerts: []
+      - eval_time: 70m
+        alertname: LoomVectorIndexCacheTooSmall
+        exp_alerts: []
+  - name: a replica that misses on most document reads, read by two lease holders
+    interval: 1m
+    input_series:
+      - series: loom_vector_index_document_reads{job="loom/loom.loom",instance="loom-workers-0:7",replica="ch-1"}
+        values: 40x60
+      - series: loom_vector_index_document_cache_misses{job="loom/loom.loom",instance="loom-workers-0:7",replica="ch-1"}
+        values: 30x60
+      - series: loom_vector_index_document_reads{job="loom/loom.loom",instance="loom-workers-1:7",replica="ch-1"}
+        values: 40x60
+      - series: loom_vector_index_document_cache_misses{job="loom/loom.loom",instance="loom-workers-1:7",replica="ch-1"}
+        values: 30x60
+      - series: loom_vector_index_document_reads{job="loom/loom.loom",instance="loom-workers-0:7",replica="ch-2"}
+        values: 40x60
+      - series: loom_vector_index_document_cache_misses{job="loom/loom.loom",instance="loom-workers-0:7",replica="ch-2"}
+        values: 1x60
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LoomDocumentIndexCacheMisses
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: LoomDocumentIndexCacheMisses
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              replica: ch-1
+            exp_annotations:
+              summary: Document searches on ClickHouse replica ch-1 average 0.75 vector index cache misses each
+              description: "A search misses once for each part whose graph the replica does not hold, and these miss more often than the threshold allows: the graphs do not stay in vector_similarity_index_cache_size, so searches load them again."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomdocumentindexcachemisses
+  - name: misses under the threshold, or on a replica under 20 reads, fire nothing
+    interval: 1m
+    input_series:
+      - series: loom_vector_index_document_reads{job="loom/loom.loom",instance="loom-workers-0:7",replica="ch-1"}
+        values: 40x60
+      - series: loom_vector_index_document_cache_misses{job="loom/loom.loom",instance="loom-workers-0:7",replica="ch-1"}
+        values: 16x60
+      - series: loom_vector_index_document_reads{job="loom/loom.loom",instance="loom-workers-0:7",replica="ch-2"}
+        values: 10x60
+      - series: loom_vector_index_document_cache_misses{job="loom/loom.loom",instance="loom-workers-0:7",replica="ch-2"}
+        values: 10x60
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: LoomDocumentIndexCacheMisses
+        exp_alerts: []

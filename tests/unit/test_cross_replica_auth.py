@@ -4,7 +4,6 @@ lag (`cross_replica_fake`): a plain read on B misses what A wrote moments ago.""
 from __future__ import annotations
 
 import asyncio
-from collections import OrderedDict
 from collections.abc import Iterator
 from datetime import datetime, timedelta
 from typing import Any
@@ -22,7 +21,7 @@ from tests.unit.cross_replica_fake import FakeCluster, install
 @pytest.fixture()
 def cluster(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeCluster]:
     monkeypatch.setattr(settings, "jwt_secret", "r" * 40)
-    monkeypatch.setattr(attempts, "_known_over", OrderedDict())
+    attempts._known_over.clear()
     keyring._reset_for_tests()
     c = FakeCluster(lag_s=3.6)
     install(monkeypatch, c)
@@ -76,9 +75,9 @@ def test_the_signup_tally_counts_every_replica(cluster: FakeCluster) -> None:
     async def run() -> None:
         with cluster.on(a):
             for _ in range(ss.HUMAN_SIGNUPS_PER_HOUR):
-                assert await ss._human_signups.allow("10.0.0.1")
+                assert await ss.human_signups.allow("10.0.0.1")
         with cluster.on(b):
-            assert not await ss._human_signups.allow("10.0.0.1")
+            assert not await ss.human_signups.allow("10.0.0.1")
 
     asyncio.run(run())
 

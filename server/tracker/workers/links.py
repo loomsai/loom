@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
+from server.core import org_registry
 from server.core.datetimes import naive_utc_now_seconds as _now
 from server.llm import customer
 from server.settings import settings
@@ -121,7 +122,9 @@ async def _run(
     started = time.monotonic()
     repo = repo or TrackerLinksRepo()
     make = source_factory or tracker_source
-    for ns, cfg in sorted(configured_namespaces().items()):
+    refused = await org_registry.work_refused()
+    namespaces = sorted(configured_namespaces().items())
+    for ns, cfg in org_registry.taken(namespaces, refused, lambda item: item[1].org):
         if cfg.restricted:
             # the table would hold the private record's titles in loom; a
             # restricted namespace answers `not_computed` until a title-free

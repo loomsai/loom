@@ -395,21 +395,17 @@ def _candidate_entities_from_value(value: Any) -> list[str]:
     from server.memory.domain.graph_quality import canonical_entity_text
 
     surfaces: list[str] = []
-
-    def _walk(v: Any) -> None:
+    stack: list[Any] = [value]  # a loop over its own stack reads a value of any depth
+    while stack:
+        v = stack.pop()
         if isinstance(v, str):
             if v.strip():
                 surfaces.append(v)
-        elif isinstance(v, (int, float, bool)):
-            return  # bare scalars carry no entity signal
         elif isinstance(v, dict):
-            for vv in v.values():
-                _walk(vv)
+            stack.extend(reversed(list(v.values())))
         elif isinstance(v, (list, tuple)):
-            for vv in v:
-                _walk(vv)
-
-    _walk(value)
+            stack.extend(reversed(v))
+        # any other scalar carries no entity signal
     text = " ".join(surfaces)
     if not text.strip():
         return []
@@ -456,6 +452,50 @@ def set_entities_for_projection(input: Any, value: Any) -> list[str]:
     if declared or transcript:
         return declared
     return _candidate_entities_from_value(value)
+
+
+def revision_entities(
+    sent: Sequence[Any] | None, stored: Sequence[Any] | None, value: Any, *, high: bool = False
+) -> list[str] | None:
+    """The entities a revision gives its row: the revision's own (`sent`, [] for a value
+    that names none), in the canonical form `memory.set` stores. A revision that sends
+    none keeps the entities `stored` on the row that the new `value` still names, by the
+    name test a carried relation takes (`tfr.named_in`); a `high` row keeps them all,
+    as its text is never read for the graph. None: the row stores no entity, or the
+    value is unchanged (`value` None), and the row's column is carried."""
+    from server.memory.domain.entity_sentinels import public_entities
+    from server.memory.domain.graph_quality import canonical_entities
+    from server.memory.domain.triple_provenance import carrier_text
+
+    if sent is not None:
+        return canonical_entities(str(e) for e in sent)
+    named = public_entities(stored)
+    if value is None or not named:
+        return None
+    return named if high else tfr.named_in(carrier_text(value), named)
+
+
+def stored_entities(entities: Sequence[str], *, declared: bool) -> list[str]:
+    """`entities` as a revision stores them. A list its writer declared empty carries the
+    entity worker's "names none" mark, which no read shows: the worker tags a row whose
+    array is empty. A list no stored name is left of was not declared, and stays empty
+    for the worker."""
+    from server.memory.domain.entity_sentinels import NONE_SENTINEL
+
+    return list(entities) or ([NONE_SENTINEL] if declared else [])
+
+
+def revision_entities_for_projection(
+    input: Any, value: Any, entities: Sequence[Any] | None, *, declared: bool
+) -> list[str]:
+    """The graph nodes a revision projects: its `entities` (`revision_entities`), alone
+    when the revision `declared` them. One that sent none also pairs the names mined
+    from the value (`set_entities_for_projection`): the stored list may be the entity
+    worker's tags, and no column tells them from a writer's."""
+    ents = declared_entities(entities)
+    if not declared:
+        ents += [e for e in set_entities_for_projection(input, value) if e not in ents]
+    return ents[:_SET_ENTITY_MAX_CANDIDATES]
 
 
 def declared_entities(entities: Sequence[Any] | None) -> list[str]:

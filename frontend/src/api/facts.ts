@@ -2,7 +2,7 @@
 // in that view's chunk and the shell evaluates only the functions it calls. Importers
 // still import from `api.ts`.
 import { post } from "../api";
-import type { RequestOpts } from "../api";
+import type { Coverage, RequestOpts } from "../api";
 
 // ---------------------------------------------------------------------------
 // Entity graph (facts.traverse, facts.related, facts.path, facts.list) — the Graph explorer.
@@ -21,12 +21,28 @@ export interface TraversalNode {
   // Validity window of the edge that reached this node; ISO text, "" when unbounded.
   valid_from?: string;
   valid_to?: string;
-  // Chain from the seed to this node, seed first.
+  // The stored chain to this node; it starts at the seed or another spelling of it.
   path: string[];
   // Reported but not expanded by the hub policy.
   hub?: boolean;
   // The node's co-occurrence degree as the hub policy read it; 0 when off.
   degree?: number;
+}
+
+/** One asked name the namespace's identity widened to more stored names, or hides
+ *  (`server/memory/api/models_identity.py::IdentityEntry`). */
+export interface IdentityEntry {
+  asked: string;
+  namespace?: string | null;
+  display_name: string;
+  /** At most 10: the asked name first, then the display name, then by graph degree. */
+  members_used: string[];
+  members_total: number;
+  /** A person marked the asked name not an entity: the read matched nothing for it. */
+  hidden?: boolean;
+  /** The `same` that joined its cluster, or the `not_entity` that hides it; null when the
+   *  join is automatic. */
+  decision?: { decision_id: string; decision: "same" | "not_entity"; actor: string; decided_at: string } | null;
 }
 
 export interface TraverseResponse {
@@ -37,6 +53,11 @@ export interface TraverseResponse {
   truncated?: boolean;
   // Entities the hub policy held back from expanding.
   hubs?: string[];
+  // Set when `as_of` was sent: the graph is today's, filtered by that date.
+  coverage?: Coverage | null;
+  // What the namespace's identity did to the seed: widened it to other stored names, or
+  // hides it; absent when it did neither.
+  identity?: IdentityEntry[];
 }
 
 export async function traverseFacts(
@@ -115,6 +136,8 @@ export interface PathResponse {
   edges: PathEdge[];
   hops: number;
   truncated: boolean;
+  // Set when `as_of` was sent: the graph is today's, filtered by that date.
+  coverage?: Coverage | null;
 }
 
 export async function pathFacts(
@@ -148,7 +171,8 @@ export async function pathFacts(
 }
 
 // Typed triples about an entity (facts.list), with the rows behind each and
-// the "stale" flag — an open triple whose every source row is superseded.
+// the "stale" flag: a served triple with no live source row. A source's `status` is
+// its row's, "deleted" for a deleted memory.
 export interface FactSourceRef {
   memory_key: string;
   status: string;
@@ -163,6 +187,14 @@ export interface FactRow {
   source_keys: string[];
   sources: FactSourceRef[];
   stale: boolean;
+  // The accepted entity type of each end, "" when it has none; absent from a server a
+  // release behind.
+  subject_type?: string;
+  object_type?: string;
+  // False when the identity joins this subject with another stored name that states a
+  // newer value of this single-valued relation; absent from a server a release behind.
+  current?: boolean;
+  not_current_reason?: string | null;
 }
 
 export async function listFacts(

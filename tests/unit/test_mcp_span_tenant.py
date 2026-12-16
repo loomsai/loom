@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+from functools import partial
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -61,8 +63,8 @@ def test_a_batch_entry_span_carries_none_of_the_previous_entrys_identity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A JSON-RPC batch shares one task, and the Langfuse span processor stamps
-    the published identity on every span it starts. Entry 2's span, and anything
-    it opens before publishing its own identity, must carry none of entry 1's."""
+    the published identity on every span it starts. Entry 1's call publishes its
+    tenant inside its call span; entry 2's span must carry none of it."""
     from opentelemetry import trace
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -74,10 +76,10 @@ def test_a_batch_entry_span_carries_none_of_the_previous_entrys_identity(
     monkeypatch.setattr(otel_langfuse.settings, "langfuse_sample_rate", 1.0)
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
+    # Langfuse drops batch entries, so keep every span to see what was stamped on it.
+    keep_all = SimpleNamespace(keep=lambda span: True)
     provider.add_span_processor(
-        otel_langfuse._langfuse_processor_class()(
-            SimpleSpanProcessor(exporter), otel_langfuse._LangfuseSpanFilter()
-        )
+        otel_langfuse._langfuse_processor_class()(SimpleSpanProcessor(exporter), keep_all)
     )
     monkeypatch.setattr(trace, "get_tracer", lambda name, *a, **k: provider.get_tracer(name))
 
@@ -86,8 +88,12 @@ def test_a_batch_entry_span_carries_none_of_the_previous_entrys_identity(
             genai.set_identity(org="acme", namespace="ns-a", user_id="u-a", session_id="s-a")
         return {"jsonrpc": "2.0", "id": req["id"], "result": {}}
 
-    batch = [{"id": 1, "method": "tools/call"}, {"id": 2, "method": "resources/read"}]
-    asyncio.run(mcp._dispatch_batch(batch, _dispatch))
+    batch = [
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {}},
+        {"jsonrpc": "2.0", "id": 2, "method": "resources/read"},
+    ]
+    observed = partial(mcp._gate_and_observe, headers={}, dispatch=_dispatch, auth=None)
+    asyncio.run(mcp._dispatch_batch(batch, observed))
     second = next(
         sp for sp in exporter.get_finished_spans() if sp.attributes.get("batch_index") == 1
     )

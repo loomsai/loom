@@ -188,3 +188,55 @@ def test_the_index_step_reads_the_registry_before_it_looks_up_the_entry(
     ):
         asyncio.run(S._index_step("org", "code-x", "abc", 1, str(tmp_path / "paths")))
     assert looked_up == []
+
+
+class _BackfillStarted(Exception):
+    """The step reached the backfill; the test ends there."""
+
+
+@pytest.mark.parametrize(
+    ("watermark", "delta_mode"), [("", "commit"), ("old", "repair")], ids=["backfill", "repair"]
+)
+def test_the_backfill_the_index_step_starts_stays_in_one_process(
+    monkeypatch, tmp_path, watermark: str, delta_mode: str
+) -> None:
+    """The step builds the backfill's arguments itself, and a worker process runs a
+    parsed command, which they are not. They name one worker, so the backfill starts
+    none: not on a host that sizes a run owing the edge pass at four, and not under a
+    deployment's `LOOM_CODE_BACKFILL_WORKERS`."""
+    from types import SimpleNamespace
+
+    from server.cli import code_backfill
+    from server.code.app.index import gitrepo, repo_registry
+    from server.code.domain.index import repos
+    from server.code.store import index
+    from server.core import ch, web_workers
+    from server.observability import cost_accumulator
+    from server.settings import settings
+
+    started: list[int] = []
+
+    async def _backfill(args) -> int:
+        for configured in (0, 3):  # sized from the host, then the deployment's count
+            monkeypatch.setattr(settings, "code_backfill_workers", configured)
+            started.append(
+                code_backfill._worker_count(args, 400, None, edge_pass=True, reused=False)
+            )
+        raise _BackfillStarted
+
+    monkeypatch.setattr(web_workers, "default_workers", lambda *, free: 8)
+    monkeypatch.setattr(web_workers, "cpu_limit", lambda: 8)
+    monkeypatch.setattr(cost_accumulator, "report_embed", cost_accumulator.report_embed)
+    monkeypatch.setattr(ch, "get_client", lambda: AsyncMock())
+    monkeypatch.setattr(repo_registry, "read_registry", AsyncMock(return_value=True))
+    monkeypatch.setattr(repos, "repo_for_namespace", lambda org, ns: SimpleNamespace(git_dir="/g"))
+    monkeypatch.setattr(
+        index, "CodeRepo", lambda: AsyncMock(get_state=AsyncMock(return_value=watermark))
+    )
+    changed = [SimpleNamespace(path="a.py", status="M")]
+    monkeypatch.setattr(gitrepo, "diff_files", AsyncMock(return_value=changed))
+    monkeypatch.setattr(code_backfill, "_backfill", _backfill)
+
+    with pytest.raises(_BackfillStarted):
+        asyncio.run(S._index_step("org", "code-x", "abc", 1, str(tmp_path / "paths"), delta_mode))
+    assert started == [1, 1]

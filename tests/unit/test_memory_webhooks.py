@@ -47,6 +47,7 @@ from server.workers import pass_context
 from tests.unit._hosts import resolves
 from tests.unit.ch_fake import RecordingCH
 from tests.unit.clock_fake import ManualClock
+from tests.unit.memory_store import heads_from
 from tests.unit.schema_ddl import column_names
 
 pytestmark = pytest.mark.usefixtures("no_blacklisted_values")
@@ -259,7 +260,7 @@ async def test_a_cold_read_that_fails_announces_nothing_until_a_read_lands(
 
     monkeypatch.setattr(store, "live_webhooks", slow_live)
     monkeypatch.setattr(settings, "memory_webhook_refresh_seconds", 30.0)
-    monkeypatch.setattr(app.degradations, "note", lambda p, e, r="": notes.append((p, e)))
+    monkeypatch.setattr(app.degradations, "partial", lambda p, e, r="": notes.append((p, e)))
     _unread_registry()
     ch = RecordingCH().install(monkeypatch)
     # Two writes at once: the second takes the first's failed read, not a second one.
@@ -700,6 +701,11 @@ async def test_a_delete_version_whose_key_moved_on_is_not_announced(
     assert announced == [] and current_budget_shape() == ""
 
 
+async def _no_marks(*_a: Any, **_k: Any) -> dict[Any, Any]:
+    """No key has a live vector row whose resolver mark a rollback's stub keeps."""
+    return {}
+
+
 @pytest.mark.asyncio
 async def test_a_rollback_announces_revisions_revivals_and_tombstones(
     monkeypatch: pytest.MonkeyPatch, announced: list[Any]
@@ -731,6 +737,7 @@ async def test_a_rollback_announces_revisions_revivals_and_tombstones(
     monkeypatch.setattr(memory_repo, "insert_embedding_rows", noop)
     monkeypatch.setattr(memory_repo, "retire_vectors_for_keys", noop)
     monkeypatch.setattr(memory_repo, "fence_vectors", noop)
+    monkeypatch.setattr(memory_repo, "conflict_marks", _no_marks)
     monkeypatch.setattr("server.memory.store.lifecycle.insert_memory_versions", noop)
 
     def act(key: str, action: str, to: int) -> RollbackAction:
@@ -780,6 +787,7 @@ async def test_a_rollback_names_its_caller_not_the_historical_writer(
     monkeypatch.setattr(memory_repo, "insert_embedding_rows", noop)
     monkeypatch.setattr(memory_repo, "retire_vectors_for_keys", noop)
     monkeypatch.setattr(memory_repo, "fence_vectors", noop)
+    monkeypatch.setattr(memory_repo, "conflict_marks", _no_marks)
     monkeypatch.setattr("server.memory.store.lifecycle.insert_memory_versions", noop)
     monkeypatch.setattr(app.provenance, "writer_actor", lambda *_: "user:bob")
     ch = RecordingCH().install(monkeypatch)
@@ -821,7 +829,7 @@ async def test_a_blacklist_sweep_announces_the_rows_it_tombstones(
         return 0
 
     # The real cascade, so the events carry the version it wrote.
-    monkeypatch.setattr(lifecycle, "get_by_id", get)
+    monkeypatch.setattr(lifecycle, "heads_by_ids", heads_from(get))
     monkeypatch.setattr(lifecycle, "insert_memory_versions", insert)
     monkeypatch.setattr(lifecycle, "mirror_status_to_embeddings", mirror)
     result = await blacklist_sweep.sweep_pattern(
@@ -1227,7 +1235,6 @@ def _clock_now() -> datetime:
 def fake(monkeypatch: pytest.MonkeyPatch) -> FakeStore:
     fs = FakeStore([_outbox_row(event_id="ev-1")], [_registration("wh1")])
     monkeypatch.setattr(worker, "store", fs)
-    monkeypatch.setattr(worker, "_health", {})
     monkeypatch.setattr(worker, "_warned_missing_secret", set())
     monkeypatch.setattr(signed, "vet_host", _public)
     CLOCK.t = _at(NOW)

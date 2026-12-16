@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from google.protobuf.message import DecodeError
 
 _HARNESS = Path(__file__).resolve().parents[2] / "scripts" / "scip_harness"
 _CONVERTER = _HARNESS / "scip_to_delta.py"
@@ -60,8 +61,9 @@ def _index(tmp_path: Path, name: str = "index.scip") -> Path:
 
 
 def _lines(tmp_path: Path, name: str, paths: list[str]) -> Path:
+    """A window list as `git_paths` writes it: NUL-separated raw names."""
     p = tmp_path / name
-    p.write_text("".join(f"{x}\n" for x in paths))
+    p.write_bytes(b"".join(x.encode() + b"\0" for x in paths))
     return p
 
 
@@ -341,6 +343,210 @@ def test_only_a_scip_clang_index_claims_constructor_calls(
         for e in f["edges"]
         if e["edge_kind"] == "calls" and e["to_qualified_name"].endswith("Foo::Foo")
     ]
-    assert (delta.get("features") == ["ctor_calls"]) is claims
+    # another scheme's full run speaks for no constructor call either way
+    assert delta.get("features") == (["ctor_calls", "full"] if claims else None)
     assert (delta["stats"]["factory_ctor_edges"] == 1) is claims
     assert bool(factory) is claims
+
+
+def test_a_record_that_runs_past_the_end_of_the_index_fails_the_run(tmp_path: Path) -> None:
+    """The reader used to cut such a record to the bytes left, so one more byte
+    in a document's length made the run succeed on the document it had."""
+    index = _index(tmp_path)
+    raw = index.read_bytes()
+    last = _pb().Index.FromString(raw).documents[-1].SerializeToString()
+    at = len(raw) - len(last) - 1
+    assert raw[at] == len(last) < 0x80
+    index.write_bytes(raw[:at] + bytes([len(last) + 1]) + raw[at + 1 :])
+    proc = subprocess.run(
+        [sys.executable, str(_CONVERTER), "--index", str(index), "--commit", "h" * 40]
+        + ["--source-root", "", "--dry-run", str(tmp_path / "delta.json")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert "past the end" in proc.stderr
+    assert not (tmp_path / "delta.json").exists()
+
+
+# Bytes after a valid index that the protobuf parser refuses (field 9 unless the case
+# is about the tag itself).
+_REFUSED_TAILS = {
+    "fixed32 with one payload byte": bytes([0x4D, 0x01]),
+    "fixed32 with no payload": bytes([0x4D]),
+    "fixed64 with seven payload bytes": bytes([0x49]) + bytes(7),
+    "fixed64 with no payload": bytes([0x49]),
+    "varint that runs off the end": bytes([0x48, 0x80]),
+    "varint with no byte": bytes([0x48]),
+    "varint longer than ten bytes": bytes([0x48]) + bytes([0x80] * 10) + bytes([0x00]),
+    "tag that runs off the end": bytes([0x80]),
+    "field number 0": bytes([0x00, 0x01]),
+    "group that is never closed": bytes([0x4B, 0x08, 0x01]),
+    "group closed by another field": bytes([0x4B, 0x54]),
+    "end group with no start": bytes([0x4C]),
+    "wire type 6": bytes([0x4E]),
+    "wire type 7": bytes([0x4F]),
+    "unknown record with a long length": bytes([0x4A, 0x05, 0x01]),
+}
+
+
+def _varint(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        low, n = n & 0x7F, n >> 7
+        out.append(low | (0x80 if n else 0))
+        if not n:
+            return bytes(out)
+
+
+def _tag(field: int, wire: int) -> bytes:
+    return _varint(field << 3 | wire)
+
+
+_MAX_FIELD = (1 << 29) - 1
+
+# More bytes the protobuf parser refuses: field numbers outside 1..2**29 - 1 (also in
+# group tags), tags and lengths longer than five bytes or beyond 32 bits, huge lengths.
+_REFUSED_TAILS.update(
+    {
+        "field number 2**29": _tag(_MAX_FIELD + 1, 2) + b"\x00",
+        "field number 2**29 on a varint": _tag(_MAX_FIELD + 1, 0) + b"\x01",
+        "field number 2**32": _tag(1 << 32, 2) + b"\x00",
+        "group with field number 2**29": _tag(_MAX_FIELD + 1, 3) + _tag(_MAX_FIELD + 1, 4),
+        "group holding field number 2**29": (
+            _tag(9, 3) + _tag(_MAX_FIELD + 1, 0) + b"\x01" + _tag(9, 4)
+        ),
+        "tag of six bytes": b"\xc8\x80\x80\x80\x80\x00\x01",
+        "tag of ten bytes": b"\xc8" + b"\x80" * 8 + b"\x00\x01",
+        "tag of five bytes beyond 32 bits": b"\xc8\xff\xff\xff\x1f\x01",
+        "length of six bytes": _tag(9, 2) + b"\x80" * 5 + b"\x00",
+        "length of ten bytes": _tag(9, 2) + b"\x80" * 9 + b"\x00",
+        "length of five bytes beyond 32 bits": _tag(9, 2) + b"\x80\x80\x80\x80\x10",
+        "length 2**63": _tag(9, 2) + _varint(1 << 63),
+        "length 2**64 - 1": _tag(9, 2) + _varint((1 << 64) - 1),
+        "group tag of six bytes inside a group": (
+            _tag(9, 3) + b"\xc8\x80\x80\x80\x80\x00\x01" + _tag(9, 4)
+        ),
+    }
+)
+
+# Bytes the parser accepts and skips: the reserved range 19000..19999, the largest
+# field number, and redundant trailing zero bytes within five bytes.
+_ACCEPTED_TAILS = {
+    "largest field number": _tag(_MAX_FIELD, 2) + b"\x00",
+    "largest field number on a varint": _tag(_MAX_FIELD, 0) + b"\x01",
+    "group with the largest field number": _tag(_MAX_FIELD, 3) + _tag(_MAX_FIELD, 4),
+    "reserved field 19000": _tag(19000, 2) + b"\x00",
+    "reserved field 19999 on a varint": _tag(19999, 0) + b"\x01",
+    "group holding a reserved field": _tag(9, 3) + _tag(19500, 0) + b"\x01" + _tag(9, 4),
+    "tag with one redundant zero byte": b"\xc8\x00\x01",
+    "tag padded to five bytes": b"\xc8\x80\x80\x80\x00\x01",
+    "end group tag padded": _tag(9, 3) + b"\xcc\x00",
+    "length padded to five bytes": _tag(9, 2) + b"\x81\x80\x80\x80\x00" + b"x",
+    "length with one redundant zero byte": _tag(9, 2) + b"\x81\x00" + b"x",
+}
+
+
+def _convert_raw(tmp_path: Path, raw: bytes) -> subprocess.CompletedProcess[str]:
+    index = tmp_path / "damaged.scip"
+    index.write_bytes(raw)
+    return subprocess.run(
+        [sys.executable, str(_CONVERTER), "--index", str(index), "--commit", "h" * 40]
+        + ["--source-root", "", "--dry-run", str(tmp_path / "delta.json")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize("how", list(_REFUSED_TAILS))
+def test_the_converter_refuses_what_the_protobuf_parser_refuses(tmp_path: Path, how: str) -> None:
+    """A fixed-width value, varint, tag or group cut short used to be skipped, so
+    the run converted the records before it and exited 0."""
+    raw = _index(tmp_path).read_bytes() + _REFUSED_TAILS[how]
+    with pytest.raises(DecodeError):
+        _pb().Index.FromString(raw)  # the case is one the parser refuses
+    proc = _convert_raw(tmp_path, raw)
+    assert proc.returncode != 0
+    assert "ValueError" in proc.stderr
+    assert not (tmp_path / "delta.json").exists()
+
+
+def test_the_converter_skips_a_balanced_unknown_group(tmp_path: Path) -> None:
+    raw = _index(tmp_path).read_bytes() + bytes([0x4B, 0x53, 0x54, 0x4C])
+    _pb().Index.FromString(raw)
+    proc = _convert_raw(tmp_path, raw)
+    assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.parametrize("how", list(_ACCEPTED_TAILS))
+def test_the_converter_accepts_what_the_protobuf_parser_accepts(tmp_path: Path, how: str) -> None:
+    raw = _index(tmp_path).read_bytes() + _ACCEPTED_TAILS[how]
+    _pb().Index.FromString(raw)
+    proc = _convert_raw(tmp_path, raw)
+    assert proc.returncode == 0, proc.stderr
+
+
+def _converter():
+    spec = importlib.util.spec_from_file_location("scip_to_delta_utf8", _CONVERTER)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# The three bytes a lone surrogate encodes to, which a JavaScript string can hold.
+_SURROGATE = b"\xed\xa0\x80"
+
+
+def test_documentation_that_is_not_utf8_is_read_and_the_rest_converted(tmp_path: Path) -> None:
+    pb = _pb()
+    index = pb.Index.FromString(_index(tmp_path).read_bytes())
+    info = index.documents[1].symbols.add()
+    info.symbol = _fn("f", "aa")
+    info.documentation.append("note-ZZZ")
+    raw = index.SerializeToString().replace(b"note-ZZZ", b"note-" + _SURROGATE)
+    with pytest.raises(DecodeError):
+        pb.Index.FromString(raw)
+    proc = _convert_raw(tmp_path, raw)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stderr.count("src/a.cpp: read text that is not UTF-8") == 1
+    delta = json.loads((tmp_path / "delta.json").read_text())
+    assert _names(delta) == {"src/a.cpp": ["DB::f", "DB::g"], "src/b.cpp": ["DB::h"]}
+    (f,) = (x for f in delta["files"] for x in f["symbols"] if x["qualified_name"] == "DB::f")
+    assert f["doc"] == "note-???"
+
+
+def test_a_symbol_that_is_not_utf8_skips_its_document(tmp_path: Path) -> None:
+    # a `?` in a name could make it another symbol's, so a name is never rewritten: the
+    # document that holds it is skipped (named, marked), and the rest of the index converts
+    raw = _index(tmp_path).read_bytes().replace(b"(cc)", _SURROGATE + b")")  # same length
+    with pytest.raises(DecodeError):
+        _pb().Index.FromString(raw)
+    proc = _convert_raw(tmp_path, raw)
+    assert proc.returncode == 0, proc.stderr
+    assert "warning: skipped document 'src/b.cpp'" in proc.stderr
+    assert "refused with its text read as UTF-8" in proc.stderr
+    delta = json.loads((tmp_path / "delta.json").read_text())
+    assert delta["skipped_files"] == ["src/b.cpp"]
+    assert "src/b.cpp" not in _names(delta)
+
+
+def test_only_the_bytes_of_text_fields_change() -> None:
+    pb = _pb()
+    doc = pb.Document(relative_path="src/a.ts", text="body-ZZZ")
+    occ = doc.occurrences.add(symbol="sym-ZZZ", range=[1, 2, 300])
+    occ.override_documentation.append("over-ZZZ")
+    info = doc.symbols.add(symbol="sym-ZZZ", display_name="name-ZZZ")
+    info.signature_documentation.text = "sig-ZZZ"
+    raw = doc.SerializeToString().replace(b"ZZZ", _SURROGATE)
+    raw += b"\x9a\x06\x02\xff\xff"  # an unknown length-delimited field, kept as it is
+    convert = _converter()
+    fixed = convert._text_as_utf8(raw, pb.Document.DESCRIPTOR)
+    assert len(fixed) == len(raw)
+    changed = {i for i, (a, b) in enumerate(zip(raw, fixed, strict=True)) if a != b}
+    text_at = [raw.index(t + _SURROGATE) + len(t) for t in (b"body-", b"over-", b"name-", b"sig-")]
+    assert changed == {at + k for at in text_at for k in range(3)}
+    assert fixed.count(b"sym-" + _SURROGATE) == 2  # the symbol, a name, is not rewritten
+    assert convert._text_as_utf8(raw[:-3], pb.Document.DESCRIPTOR) == raw[:-3]

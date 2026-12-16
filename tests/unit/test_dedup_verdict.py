@@ -16,6 +16,8 @@ from typing import Any
 
 import pytest
 
+from server.memory.domain.fact_scope import EVERYWHERE_KEY
+
 
 class _FakeCH:
     """Minimal CH stub. Stages the embedding-search rows that
@@ -80,6 +82,7 @@ async def test_clear_when_no_peers(install_ch) -> None:
 
     install_ch(_FakeCH(peers=[]))
     result = await check_on_commit(
+        write_scope=EVERYWHERE_KEY,
         new_user_id="-",
         org="clickhouse",
         namespace="finance",
@@ -107,12 +110,14 @@ async def test_merge_on_canonical_form_match(install_ch) -> None:
                     "memory_key": "k_existing",
                     "value": '"User prefers Postgres."',
                     "dist": 0.01,
+                    "scope_tags": [],
                     "pinned": 0,
                 },
             ]
         )
     )
     result = await check_on_commit(
+        write_scope=EVERYWHERE_KEY,
         new_user_id="-",
         org="clickhouse",
         namespace="finance",
@@ -139,12 +144,14 @@ async def test_duplicate_when_high_similarity_canonical_mismatch(install_ch) -> 
                     "memory_key": "k_existing",
                     "value": '"User likes the beach."',
                     "dist": 0.02,  # similarity = 0.98
+                    "scope_tags": [],
                     "pinned": 0,
                 },
             ]
         )
     )
     result = await check_on_commit(
+        write_scope=EVERYWHERE_KEY,
         new_user_id="-",
         org="clickhouse",
         namespace="finance",
@@ -172,12 +179,14 @@ async def test_conflict_when_below_duplicate_threshold(install_ch) -> None:
                     "memory_key": "k_peer",
                     "value": '"User dislikes Postgres."',
                     "dist": 0.06,  # similarity = 0.94
+                    "scope_tags": [],
                     "pinned": 0,
                 },
             ]
         )
     )
     result = await check_on_commit(
+        write_scope=EVERYWHERE_KEY,
         new_user_id="-",
         org="clickhouse",
         namespace="finance",
@@ -206,12 +215,14 @@ async def test_pinned_short_circuit_takes_priority_over_duplicate(install_ch) ->
                     "memory_key": "k_pinned",
                     "value": '"Pinned and different opinion."',
                     "dist": 0.04,
+                    "scope_tags": [],
                     "pinned": 1,
                 },
             ]
         )
     )
     result = await check_on_commit(
+        write_scope=EVERYWHERE_KEY,
         new_user_id="-",
         org="clickhouse",
         namespace="finance",
@@ -240,6 +251,7 @@ async def test_per_namespace_override_lowers_duplicate_threshold(install_ch) -> 
                     "memory_key": "k_existing",
                     "value": '"some value"',
                     "dist": 0.05,  # similarity = 0.95
+                    "scope_tags": [],
                     "pinned": 0,
                 },
             ],
@@ -247,6 +259,7 @@ async def test_per_namespace_override_lowers_duplicate_threshold(install_ch) -> 
         )
     )
     result = await check_on_commit(
+        write_scope=EVERYWHERE_KEY,
         new_user_id="-",
         org="clickhouse",
         namespace="finance",
@@ -288,6 +301,7 @@ def _restated_peer(run_id: str = "-", user_id: str = "-") -> list[dict[str, Any]
             "memory_key": "k_existing",
             "value": '"User prefers Postgres."',
             "dist": 0.01,
+            "scope_tags": [],
             "pinned": 0,
             "run_id": run_id,
         },
@@ -298,6 +312,7 @@ async def _write(run_id: str, user_id: str = "-"):
     from server.memory.app.conflicts import check_on_commit
 
     return await check_on_commit(
+        write_scope=EVERYWHERE_KEY,
         org="clickhouse",
         namespace="finance",
         agent="a",
@@ -368,6 +383,7 @@ async def test_a_decision_for_a_user_is_checked_against_that_users_decisions(ins
 
     async def decide(user_id: str):
         return await check_on_commit(
+            write_scope=EVERYWHERE_KEY,
             org="clickhouse",
             namespace="finance",
             agent="a",

@@ -1,0 +1,413 @@
+{
+  "result": {
+    "stages_selected": ["revoked-access"],
+    "stages": [
+      {
+        "stage": "revoked-access",
+        "status": "passed",
+        "revoked": "reporting-procedures",
+        "wait_ms": "<wait_ms>",
+        "not_made": [],
+        "http": {
+          "hits_from_revoked": 0,
+          "refused_read": {
+            "status": 403,
+            "code": "AUTH_INSUFFICIENT",
+            "as": "never_granted"
+          },
+          "receipts_in_revoked": 0,
+          "report": [
+            {
+              "part": "definition",
+              "state": "cited",
+              "collection": "metrics-glossary",
+              "document": "active-account-definition",
+              "revision": "<revision>"
+            },
+            {
+              "part": "threshold",
+              "state": "no_evidence"
+            }
+          ]
+        }
+      }
+    ],
+    "runs": {
+      "revoked_reader": {
+        "run_id": "<run_id>"
+      },
+      "revoked_never_granted": {
+        "run_id": "<run_id>"
+      }
+    },
+    "coverage": {
+      "revoked_access": {
+        "kind": "criterion",
+        "exercised": true,
+        "gates_qualified": false,
+        "transports": ["http"]
+      }
+    },
+    "checks": [
+      {
+        "name": "never_granted_reader_lists_every_collection_but_the_one_revoked",
+        "stage": "revoked-access",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "reader_grant_revoked",
+        "stage": "revoked-access",
+        "passed": true,
+        "detail": "",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "reader_read_refused_five_times_in_a_row",
+        "stage": "revoked-access",
+        "passed": true,
+        "detail": "403 AUTH_INSUFFICIENT",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "revoked_reader_run_opened_in_the_team_namespace",
+        "stage": "revoked-access",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "revoked_reader_run_completed_with_the_report",
+        "stage": "revoked-access",
+        "passed": true,
+        "detail": "",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "revoked_never_granted_run_opened_in_the_team_namespace",
+        "stage": "revoked-access",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "revoked_never_granted_run_completed_with_the_report",
+        "stage": "revoked-access",
+        "passed": true,
+        "detail": "",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "revoked_reader_report_names_the_part_without_evidence",
+        "stage": "revoked-access",
+        "passed": true,
+        "detail": "cited, no_evidence",
+        "request_id": ""
+      },
+      {
+        "name": "nothing_of_the_revoked_collection_is_served",
+        "stage": "revoked-access",
+        "passed": true,
+        "detail": "0 hits",
+        "request_id": ""
+      },
+      {
+        "name": "revoked_reader_refused_on_the_revoked_collection",
+        "stage": "revoked-access",
+        "passed": true,
+        "detail": "403 AUTH_INSUFFICIENT, 403 AUTH_INSUFFICIENT",
+        "request_id": ""
+      },
+      {
+        "name": "reader_answer_equals_the_never_granted_readers",
+        "stage": "revoked-access",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "no_receipt_in_the_revoked_collection",
+        "stage": "revoked-access",
+        "passed": true,
+        "detail": "0 receipts",
+        "request_id": ""
+      },
+      {
+        "name": "run_before_the_revoke_lists_the_revoked_collections_document",
+        "stage": "revoked-access",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      }
+    ]
+  },
+  "result_over_mcp": {
+    "stages_selected": ["revoked-access"],
+    "transport": "mcp",
+    "stages": [
+      {
+        "stage": "revoked-access",
+        "status": "passed",
+        "revoked": "reporting-procedures",
+        "wait_ms": "<wait_ms>",
+        "not_made": [],
+        "http": {
+          "hits_from_revoked": 0,
+          "refused_read": {
+            "status": 403,
+            "code": "AUTH_INSUFFICIENT",
+            "as": "never_granted"
+          },
+          "receipts_in_revoked": 0,
+          "report": [
+            {
+              "part": "definition",
+              "state": "cited",
+              "collection": "metrics-glossary",
+              "document": "active-account-definition",
+              "revision": "<revision>"
+            },
+            {
+              "part": "threshold",
+              "state": "no_evidence"
+            }
+          ]
+        },
+        "mcp": {
+          "hits_from_revoked": 0,
+          "refused_read": {
+            "status": 400,
+            "code": "NAMESPACE_NOT_ACCESSIBLE",
+            "as": "never_granted"
+          },
+          "receipts_in_revoked": 0,
+          "report": [
+            {
+              "part": "definition",
+              "state": "cited",
+              "collection": "metrics-glossary",
+              "document": "active-account-definition",
+              "revision": "<revision>"
+            },
+            {
+              "part": "threshold",
+              "state": "no_evidence"
+            }
+          ]
+        }
+      }
+    ],
+    "runs": {
+      "revoked_reader": {
+        "run_id": "<run_id>"
+      },
+      "revoked_never_granted": {
+        "run_id": "<run_id>"
+      },
+      "revoked_reader_mcp": {
+        "run_id": "<run_id>"
+      },
+      "revoked_never_granted_mcp": {
+        "run_id": "<run_id>"
+      }
+    },
+    "reach": {
+      "mcp": {
+        "stage": "revoked-access",
+        "operations": [
+          {
+            "op": "search.query",
+            "tool": "loom_search",
+            "answered": true
+          },
+          {
+            "op": "run.begin",
+            "tool": "loom_op",
+            "answered": true
+          },
+          {
+            "op": "run.get",
+            "tool": "loom_op",
+            "answered": true
+          },
+          {
+            "op": "run.complete",
+            "tool": "loom_op",
+            "answered": true
+          },
+          {
+            "op": "knowledge.get",
+            "tool": "loom_op",
+            "answered": false,
+            "code": "NAMESPACE_NOT_ACCESSIBLE"
+          }
+        ]
+      }
+    },
+    "coverage": {
+      "revoked_access": {
+        "kind": "criterion",
+        "exercised": true,
+        "gates_qualified": false,
+        "transports": ["http", "mcp"]
+      }
+    },
+    "checks": [
+      {
+        "name": "never_granted_reader_lists_every_collection_but_the_one_revoked",
+        "stage": "revoked-access",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "reader_grant_revoked",
+        "stage": "revoked-access",
+        "passed": true,
+        "detail": "",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "reader_read_refused_five_times_in_a_row",
+        "stage": "revoked-access",
+        "passed": true,
+        "detail": "403 AUTH_INSUFFICIENT",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "revoked_reader_run_opened_in_the_team_namespace",
+        "stage": "revoked-access",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "revoked_reader_run_completed_with_the_report",
+        "stage": "revoked-access",
+        "passed": true,
+        "detail": "",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "revoked_never_granted_run_opened_in_the_team_namespace",
+        "stage": "revoked-access",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "revoked_never_granted_run_completed_with_the_report",
+        "stage": "revoked-access",
+        "passed": true,
+        "detail": "",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "revoked_reader_report_names_the_part_without_evidence",
+        "stage": "revoked-access",
+        "passed": true,
+        "detail": "cited, no_evidence",
+        "request_id": ""
+      },
+      {
+        "name": "nothing_of_the_revoked_collection_is_served",
+        "stage": "revoked-access",
+        "passed": true,
+        "detail": "0 hits",
+        "request_id": ""
+      },
+      {
+        "name": "revoked_reader_refused_on_the_revoked_collection",
+        "stage": "revoked-access",
+        "passed": true,
+        "detail": "403 AUTH_INSUFFICIENT, 403 AUTH_INSUFFICIENT",
+        "request_id": ""
+      },
+      {
+        "name": "reader_answer_equals_the_never_granted_readers",
+        "stage": "revoked-access",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "no_receipt_in_the_revoked_collection",
+        "stage": "revoked-access",
+        "passed": true,
+        "detail": "0 receipts",
+        "request_id": ""
+      },
+      {
+        "name": "revoked_reader_mcp_run_opened_in_the_team_namespace",
+        "stage": "revoked-access",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "revoked_reader_mcp_run_completed_with_the_report",
+        "stage": "revoked-access",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "revoked_never_granted_mcp_run_opened_in_the_team_namespace",
+        "stage": "revoked-access",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "revoked_never_granted_mcp_run_completed_with_the_report",
+        "stage": "revoked-access",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "mcp_revoked_reader_report_names_the_part_without_evidence",
+        "stage": "revoked-access",
+        "passed": true,
+        "detail": "cited, no_evidence",
+        "request_id": ""
+      },
+      {
+        "name": "mcp_nothing_of_the_revoked_collection_is_served",
+        "stage": "revoked-access",
+        "passed": true,
+        "detail": "0 hits",
+        "request_id": ""
+      },
+      {
+        "name": "mcp_revoked_reader_refused_on_the_revoked_collection",
+        "stage": "revoked-access",
+        "passed": true,
+        "detail": "400 NAMESPACE_NOT_ACCESSIBLE",
+        "request_id": ""
+      },
+      {
+        "name": "mcp_reader_answer_equals_the_never_granted_readers",
+        "stage": "revoked-access",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "mcp_no_receipt_in_the_revoked_collection",
+        "stage": "revoked-access",
+        "passed": true,
+        "detail": "0 receipts",
+        "request_id": ""
+      },
+      {
+        "name": "run_before_the_revoke_lists_the_revoked_collections_document",
+        "stage": "revoked-access",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      }
+    ]
+  }
+}

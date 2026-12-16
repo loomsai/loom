@@ -8,8 +8,14 @@ from __future__ import annotations
 from typing import Any
 
 from server.code.app.candidates import overrides_of
-from server.code.app.ttl_cache import TtlCache
+from server.code.app.symbol.resolve import walk_ids
+from server.code.domain.anchor import unnumbered
+from server.code.domain.extract.name_scope import SCRIPT, qualified_name_class
 from server.code.store.index import CodeRepo
+from server.core.ch import shared_work
+from server.core.errors import caller_text
+from server.core.ttl_cache import TtlCache
+from server.observability import degradations
 
 
 async def _widen_dispatch(
@@ -45,11 +51,58 @@ async def _widen_dispatch(
     return via_for, seed_ids, dispatch, note
 
 
+# Paths whose parser rows spell a member after a `.` (`<scope>::Outer.Inner.run`)
+_DOT_MEMBER_SUFFIXES = (".java", ".scala", ".sc")
+# The JVM paths, whose classes may inherit from each other's: a base method is read under
+# both member spellings
+_JVM_SUFFIXES = (".java", ".kt", ".kts", ".scala", ".sc")
+# The kinds of a method seed's enclosing type the hierarchy walk starts from
+_DISPATCH_CLASS_KINDS = ("class", "struct", "enum", "type_extension", "record")
+
+
+def _type_and_member(q: str, path: str) -> tuple[str, str] | None:
+    """(type, member) of a method's qualified name: split at the last `::`, or for a Java
+    or Scala row at the last `.` after it (`m::Outer.Inner.run` → (`m::Outer.Inner`,
+    `run`)); None for a definition outside every type."""
+    if path.endswith(_DOT_MEMBER_SUFFIXES):
+        scope, sep, tail = q.rpartition("::")
+        owner, dot, member = tail.rpartition(".")
+        return (f"{scope}::{owner}", member) if sep and dot else None
+    cls, sep, method = q.rpartition("::")
+    return (cls, method) if sep else None
+
+
+def _member_owner(row: dict[str, Any]) -> str:
+    """The container a member row belongs to, in the row's own spelling."""
+    q = str(row["qualified_name"])
+    if str(row.get("path") or "").endswith(_DOT_MEMBER_SUFFIXES):
+        return q.rpartition(".")[0]
+    return q.rsplit("::", 1)[0]
+
+
 def _class_scoped(seeds: list[dict[str, Any]]) -> bool:
     return any(
-        "::" in str(r.get("qualified_name") or "") and r.get("kind") in (None, "method", "function")
+        _in_class_scope(str(r.get("qualified_name") or ""))
+        and r.get("kind") in (None, "method", "function")
         for r in seeds
     )
+
+
+def _in_class_scope(qualified_name: str) -> bool:
+    """A name scoped by something that can hold an override. A function of a script
+    module (`pkg.mod::helper`, `source.core.ky::ky`) is scoped by the module alone, a
+    dotted scope no class carries, so it has no base to override. A member that names
+    its class (Java `src.main.Widget::Widget.run`, Ruby `lib.widget::Widget#run`) is
+    class-scoped whatever the row's kind, and so is a name with a second `::`. The
+    ordinal the TypeScript tier appends to a colliding name (`ky#2`) is not part of
+    the member, so a repeated top-level function reads as the bare name."""
+    scope, sep, member = qualified_name.rpartition("::")
+    if not sep:
+        return False
+    member = unnumbered(member)
+    if "." in member or "#" in member or "::" in scope:
+        return True
+    return qualified_name_class(qualified_name) != SCRIPT
 
 
 async def _dispatch_missing(
@@ -72,42 +125,77 @@ async def _dispatch_missing(
     return not await _namespace_has_override_edges(repo, org, ns)
 
 
-_OVR_CACHE: TtlCache[tuple[str, str], bool] = TtlCache(3600.0)
-# How long a namespace probe's fail-closed answer after a read error is kept.
+# (has live `overrides` edges, the failed read's kind or "")
+_OVR_CACHE: TtlCache[tuple[str, str], tuple[bool, str]] = TtlCache(
+    3600.0, name="code.override_probe"
+)
+# How long a namespace probe's answer is kept when it is a read error or "no live edge".
 PROBE_ERROR_TTL_S = 30.0
 
 
-_PARTIAL_RELATIONSHIP_SUFFIXES = (".go", ".ts", ".tsx", ".js", ".jsx", ".py", ".java", ".kt", ".rs")
+_PARTIAL_RELATIONSHIP_SUFFIXES = (
+    ".go",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".jsx",
+    ".py",
+    ".java",
+    ".kt",
+    ".rs",
+    ".cs",
+    ".swift",
+    ".php",
+    ".scala",
+    ".sc",
+)
 
 
 def _partial_relationships(path: str) -> bool:
     """A seed whose compiler tier records override / implementation relationships only
     partially (scip-go: standard-library interfaces; scip-typescript: transitive bases;
-    the Python and Rust producers: none) keeps the fast-tier hierarchy walk."""
+    the Python and Rust producers: none) or not at all (C#, Swift and PHP, which have no
+    compiler tier) keeps the fast-tier hierarchy walk."""
     return path.endswith(_PARTIAL_RELATIONSHIP_SUFFIXES)
 
 
 async def _namespace_has_override_edges(repo: CodeRepo, org: str, ns: str) -> bool:
-    """Cached (1h) per namespace: does the compiler tier carry live `overrides`
-    edges at all? Fail-closed to False so a query error keeps the heuristics; that
-    answer is kept only `PROBE_ERROR_TTL_S`, so one transient error does not hold the
-    namespace on the slow heuristics for the hour."""
+    """Cached per namespace: does the compiler tier carry live `overrides` edges at
+    all? A `True` is kept for the cache's TTL (1h). A `False` is kept only
+    `PROBE_ERROR_TTL_S`, because the compiler tier can write edges after it and nothing
+    clears the cache then; the next probe after that reads again. A query error fails
+    closed to False so the heuristics stay on, is kept the same time, and is named in
+    `degraded` on every answer that serves it. The probe is every request's, so it runs
+    outside a best-effort block."""
     hit = _OVR_CACHE.get((org, ns))
-    if hit is not None:
-        return hit
-    ttl: float | None = None
-    try:
-        has = await repo.has_live_scip_override_edges(org, ns)
-    except Exception:  # noqa: BLE001 — fail closed to False: the heuristics stay on
-        has, ttl = False, PROBE_ERROR_TTL_S
-    _OVR_CACHE.put((org, ns), has, ttl_s=ttl)
-    return has
+    if hit is None:
+        try:
+            with shared_work():
+                hit = (await repo.has_live_scip_override_edges(org, ns), "")
+        except Exception as e:  # noqa: BLE001 — fail closed to False: the heuristics stay on
+            hit = (False, caller_text(e))
+        _OVR_CACHE.put((org, ns), hit, ttl_s=None if hit[0] else PROBE_ERROR_TTL_S)
+    if hit[1]:
+        degradations.partial("code_index", "override_coverage_unread", hit[1])
+    return hit[0]
 
 
-# Seed kinds whose direct members' callers count as the seed's callers (a class is used
-# through its methods). Distinct from the large-container outline set
-# (`outline._OUTLINE_CONTAINER_KINDS`).
-_MEMBER_FOLD_KINDS = frozenset({"class", "interface", "struct", "namespace", "module", "enum"})
+# Seed kinds whose direct members' callers count as the seed's callers (a class or trait
+# is used through its methods, a Swift extension through the ones it adds). Distinct from
+# the large-container outline set (`outline._OUTLINE_CONTAINER_KINDS`).
+_MEMBER_FOLD_KINDS = frozenset(
+    {
+        "class",
+        "interface",
+        "struct",
+        "trait",
+        "namespace",
+        "module",
+        "enum",
+        "type_extension",
+        "record",
+    }
+)
 
 
 async def _fold_members(
@@ -124,9 +212,7 @@ async def _fold_members(
     if not member_rows:
         return {}, seed_ids, note
     owners = {str(r["qualified_name"]): str(r["qualified_name"]) for r in seeds}
-    via_member = {
-        str(r["symbol_id"]): str(r["qualified_name"]).rsplit("::", 1)[0] for r in member_rows
-    }
+    via_member = {str(r["symbol_id"]): _member_owner(r) for r in member_rows}
     via_member = {k: owners.get(v, v) for k, v in via_member.items()}
     fold_note = (
         f"seed is a container; callers of {len(member_rows)} member(s) are included, "
@@ -169,24 +255,24 @@ async def _dispatch_seeds(
     exact_for: set[str] = set()  # qualified names already resolved via an overrides edge
     for s in seeds:
         q = str(s.get("qualified_name") or "")
-        if "::" not in q or s.get("kind") not in (None, "method", "function"):
+        path = str(s.get("path") or "")
+        split = _type_and_member(q, path)
+        if split is None or s.get("kind") not in (None, "method", "function"):
             continue
         if q in exact_for:
             continue  # the tree-sitter row of a symbol the compiler row already resolved
-        cls, method = q.rsplit("::", 1)
+        cls, method = split
         # 0. exact: `overrides` edges from the compiler index (scip-clang
         #    relationships). When present they are authoritative and the
         #    hierarchy walk below is skipped for this seed.
         try:
+            # an overload's lent compiler ids hold the compiler tier's overrides edges
+            ids = walk_ids(s)
             ov = await repo.edges_for_symbols(
-                org,
-                ns,
-                [str(s["symbol_id"])],
-                direction="callees",
-                edge_kinds=["overrides"],
-                limit=10,
+                org, ns, ids, direction="callees", edge_kinds=["overrides"], limit=10 * len(ids)
             )
-        except Exception:  # noqa: BLE001
+        except Exception as err:  # noqa: BLE001 — the walk goes on without the exact edges
+            degradations.partial("code_index", "override_edges_unread", err)
             ov = []
         exact = False
         for e in ov:
@@ -213,15 +299,12 @@ async def _dispatch_seeds(
         # tier is known to be partial the bounded hierarchy walk (rung 1: the seed's type →
         # `inherits` → `Base::method`, three keyed reads) still runs.
         has_overrides = await _namespace_has_override_edges(repo, org, ns)
-        if has_overrides and not _partial_relationships(str(s.get("path") or "")):
+        if has_overrides and not _partial_relationships(path):
             continue
         # The seed class must reach each candidate base through indexed inheritance.
         bases: list[str] = []
         try:
-            cls_rows = await repo.symbols_by_name(org, ns, cls, limit=5)
-            frontier = [
-                str(r["symbol_id"]) for r in cls_rows if r.get("kind") in ("class", "struct")
-            ]
+            frontier = await _class_ids(repo, org, ns, cls, path)
             for _ in range(3):
                 if not frontier:
                     break
@@ -239,12 +322,40 @@ async def _dispatch_seeds(
                     if b and b not in bases:
                         bases.append(b)
                         frontier.append(str(e["to_symbol_id"]))
-        except Exception:  # noqa: BLE001 — hierarchy is best-effort
+        except Exception as err:  # noqa: BLE001 — hierarchy is best-effort
+            degradations.partial("code_index", "inherited_dispatch_dropped", err)
             bases = []
         for b in bases:
-            for r in await repo.symbols_by_name(org, ns, f"{b}::{method}", limit=3):
+            for r in await _base_methods(repo, org, ns, b, method, path):
                 sid = str(r["symbol_id"])
                 if sid not in seen and str(r["qualified_name"]) != q:
                     seen.add(sid)
                     out.append({**r, "via": "inherits"})
     return out[:6]
+
+
+async def _class_ids(repo: CodeRepo, org: str, ns: str, cls: str, path: str) -> list[str]:
+    """The ids the hierarchy walk starts from for a method seed's type `cls`. A Java type is
+    read by qualified name in both tiers: no row's bare name holds the member chain
+    (`Outer.Inner`) `symbols_by_name` keys on, and the compiler tier's rows of the type hold
+    that tier's `inherits` edges. Elsewhere a Swift extension holds the conformances of the
+    methods it adds and a Swift enum conforms as a struct does; the read sorts by span
+    before its limit, which covers a type and its extensions in the file."""
+    if path.endswith(_DOT_MEMBER_SUFFIXES):
+        return (await repo.symbol_ids_for_names(org, ns, [cls])).get(cls, [])
+    rows = await repo.symbols_by_name(org, ns, cls, limit=16)
+    return [str(r["symbol_id"]) for r in rows if r.get("kind") in _DISPATCH_CLASS_KINDS]
+
+
+async def _base_methods(
+    repo: CodeRepo, org: str, ns: str, base: str, method: str, path: str
+) -> list[dict[str, Any]]:
+    """The declarations of `method` on `base`, three at most. Kotlin and Java classes extend
+    each other's, so a JVM seed's base method is read under both member spellings in one
+    keyed read of the tree-sitter rows, whichever tier's edge reached the base."""
+    if path.endswith(_JVM_SUFFIXES):
+        rows = await repo.parser_definitions(
+            org, ns, qualified_names=[f"{base}.{method}", f"{base}::{method}"]
+        )
+        return sorted(rows, key=lambda r: (str(r["path"]), int(r["start_line"])))[:3]
+    return await repo.symbols_by_name(org, ns, f"{base}::{method}", limit=3)

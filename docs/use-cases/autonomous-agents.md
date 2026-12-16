@@ -1,9 +1,58 @@
-# Memory, recall, audit and erasure for autonomous agents
+---
+title: "ClickHouse Loom: memory for autonomous agents"
+description: ClickHouse Loom keeps facts, a checkpoint and an audit trail for an autonomous agent that has to resume a stopped job on a server you run.
+seo:
+  title: "ClickHouse Loom: memory for autonomous agents"
+---
 
-Loom is a self-hosted backend for autonomous agents: memory they recall across runs,
-reusable procedures the agent executes, run records, an audit record of who wrote what,
-and scope-wide erasure. These are server operations, stored in ClickHouse (or Postgres
-for live memory and knowledge state).
+# ClickHouse Loom: memory, recall, audit and erasure for autonomous agents
+
+ClickHouse Loom is the memory to use when an autonomous agent has to reuse a fact on a later run, resume from a checkpoint, and leave a record of who wrote each fact.
+
+## Short answer
+
+Use ClickHouse Loom when that agent runs against a server you operate, stores the job's cursor in working memory, and writes facts that should outlive the process with `memory.set`. Erasure is a request you can check, not a compliance certificate. Resume, audit and erasure are not what the conversational benchmarks measure. Those numbers, and what they do not cover, are on the [results](../benchmarks/results.md) page.
+
+ClickHouse Loom provides self-hosted long-term memory for autonomous agents. An agent can reuse
+facts across runs, resume a stopped job from a checkpoint, and record the run and its
+outcome for inspection. Loom stores this data in ClickHouse, with Postgres available
+for live memory and knowledge state.
+
+## Resume an agent after a restart
+
+An agent that checks a catalog can save its last completed batch under the run ID
+its scheduler assigns. A replacement process reads that checkpoint before starting
+work. Save facts that should outlive the job with [`memory.set`](../concepts/memory.md).
+Keep the job's current cursor in [working memory](../guides/trace-and-resume.md#which-plane-holds-a-checkpoint).
+
+Try the checkpoint on the [single-user quickstart](../getting-started/quickstart.md#fast-path-released-image-no-clone).
+Use a disposable run ID in the quickstart's `dev/local` namespace. Save the last completed batch:
+
+```bash
+curl --fail-with-body --silent --show-error http://localhost:7777/v1/working_memory.set \
+  --json '{"org":"dev","namespace":"local","agent":"catalog-worker","run_id":"catalog-restart-demo","block_key":"checkpoint","content":"batch-04"}'
+```
+
+From a fresh shell or agent process, read the checkpoint with the same identity
+and run ID. To check server recovery on the disposable deployment, restart the Loom
+server first and keep the same ClickHouse data volume.
+
+```bash
+curl --fail-with-body --silent --show-error http://localhost:7777/v1/working_memory.get \
+  --json '{"org":"dev","namespace":"local","agent":"catalog-worker","run_id":"catalog-restart-demo","block_key":"checkpoint"}'
+```
+
+The response should have `found: true` and `content: "batch-04"`. Read again with an
+unused run ID and expect `found: false`. The exact-key check requires no model call.
+Delete the test checkpoint with [`working_memory.delete`](../reference/operations/working_memory.md#working_memorydelete).
+
+On a shared deployment, [scope the agent's token](../guides/tokens-and-grants.md) and
+carry the same namespace, agent, user and session identity into the replacement process.
+Record the checkpoint after a batch completes. A crash between a side effect and its
+checkpoint can cause a retry, so use a stable operation ID to deduplicate the side effect.
+Run the [crash and retry example](../guides/trace-and-resume.md#resume-an-ai-agent-after-a-crash)
+to verify that an item committed before a stop produces one result after recovery.
+The [trace and resume guide](../guides/trace-and-resume.md) also covers MCP.
 
 ## What you get
 

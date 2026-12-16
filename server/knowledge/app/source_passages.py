@@ -78,7 +78,15 @@ class CheckedPassages:
             first, saved, lambda hit: hit.tags, self._agent, self._top_k, keep=self._keep
         )
         self._used_wide = used_wide
+        if self._wide is not None and not used_wide:
+            self._wide.discard()  # the answer leaves it out; a later selection may read it again
         return result
+
+    def discard(self) -> None:
+        """Take both passes' notes back: the caller serves nothing of these passages."""
+        for child in (self._first, self._wide):
+            if child is not None:
+                child.discard()
 
     async def _fallback(self) -> list[_SearchHit]:
         if self._failed:
@@ -93,7 +101,7 @@ class CheckedPassages:
                 try:
                     wide = (await self._wide.ordinary()).results
                 except Exception:  # noqa: BLE001 — the first complete ordinary pass still answers
-                    self._wide = None
+                    self._wide = None  # its failed render took its notes back
             self.hits = await self._select(first, wide)
             self._ordinary_ready = True
         except BaseException:
@@ -140,10 +148,11 @@ async def collect(
     *,
     keep: Callable[[_SearchHit], bool] | None = None,
 ) -> CheckedPassages:
-    """Keep marked k/w requests distinct and ordinary widening lazy."""
+    """Keep marked k/w requests distinct and ordinary widening lazy. The passages are
+    served as text, never as hits, so no pass reads its hits' documents."""
     if request.input.org != plan.org:
         raise ValueError("document read scope changed")
-    request = replace(request, input=request.input.model_copy(deep=True))
+    request = replace(request, input=request.input.model_copy(deep=True), document_fields=False)
     agent = request_rule_agent(agent)
     top_k = request.input.top_k
     with private_work() if plan.marked else nullcontext():

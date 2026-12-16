@@ -11,6 +11,7 @@ import pytest
 
 from server.core.schema import migrate as _migrate
 from server.core.schema import table_rebuild as tr
+from server.core.schema import vector_codec_ddl
 from server.core.schema.journal import split_statements
 
 TARGET = """CREATE TABLE loom.t
@@ -32,11 +33,14 @@ class _Result:
 
 
 class _CH:
-    """Answers the few system-table reads the runner makes; records commands."""
+    """Answers the few system-table reads the runner makes; records commands and the
+    settings sent with each."""
 
     def __init__(self, tables: dict[str, tuple[str, str, int]]) -> None:
         self.tables = dict(tables)  # name -> (sorting key, partition key, rows)
+        self.columns = [("k", "String", "", "", ""), ("version", "UInt64", "", "", "")]
         self.commands: list[str] = []
+        self.sent: dict[str, Any] = {}  # command -> its settings
         self.race_rows = 0
 
     def query(
@@ -47,12 +51,20 @@ class _CH:
             t = self.tables.get(str(name))
             return _Result([(t[0], t[1])] if t else [])
         if "system.columns" in sql:
-            return _Result([("k", "String", "", "", ""), ("version", "UInt64", "", "", "")])
+            return _Result(self.columns)
+        if "system.settings" in sql:  # this user may turn the codec and a chain on
+            return _Result(
+                [
+                    ("enable_quantized_codec", "0", 0, None, None, []),
+                    ("allow_suspicious_codecs", "0", 0, None, None, []),
+                ]
+            )
         table = sql.split("FROM loom.", 1)[1].split()[0]
         return _Result([(self.tables[table][2],)])
 
     def command(self, stmt: str, settings: Any = None) -> None:
         self.commands.append(" ".join(stmt.split()))
+        self.sent[self.commands[-1]] = settings
         if stmt.startswith("CREATE TABLE loom.t_rebuild"):
             self.tables["t_rebuild"] = ("k, path", "", 0)
         elif stmt.startswith("EXCHANGE TABLES"):
@@ -75,6 +87,9 @@ def test_the_directive_and_its_target_statement_are_parsed() -> None:
     assert tr.declared_tables("-- rebuild-if-empty a without the prefix\n") == []
     assert tr.target_table(TARGET) == "t"
     assert tr.target_table("CREATE TABLE IF NOT EXISTS loom.t (k String)") is None
+    assert tr.created_table(TARGET) == "t"
+    assert tr.created_table("CREATE TABLE IF NOT EXISTS loom.t (k String)") == "t"
+    assert tr.created_table("CREATE TABLE other.t (k String)") is None
     assert tr.targets_in(FILE, split_statements(FILE)) == {TARGET: "t"}
 
 
@@ -105,11 +120,72 @@ def test_layouts_read_the_way_system_tables_prints_them(
     assert tr.layout_of(stmt) == tr.Layout(sorting, partition)
 
 
+def test_without_partition_key_drops_the_line_layout_of_reads() -> None:
+    stmt = "CREATE TABLE loom.t\n(\n    `k` String\n)\nENGINE = MergeTree\n"
+    keyed = stmt + "PARTITION BY toYYYYMM(ts)\nORDER BY k"
+    assert tr.without_partition_key(keyed) == stmt + "ORDER BY k"
+    assert tr.layout_of(tr.without_partition_key(keyed)) == tr.Layout("k", "")
+    assert tr.without_partition_key(stmt + "ORDER BY k") == stmt + "ORDER BY k"
+
+
 def test_the_twin_statement_renames_only_the_table() -> None:
     twin = tr.twin_statement(TARGET, "t", "t_rebuild")
     assert twin.startswith("CREATE TABLE loom.t_rebuild\n") and twin.count("loom.") == 1
     with pytest.raises(ValueError):
         tr.twin_statement(TARGET, "other", "other_rebuild")
+
+
+VECTOR_TARGET = """CREATE TABLE loom.t
+(
+    `k` String,
+    `embedding` Array(BFloat16) DEFAULT [] CODEC(NONE),
+    `version` UInt64
+)
+ENGINE = ReplacingMergeTree(version)
+ORDER BY (k, path)"""
+
+
+def _coded(monkeypatch: pytest.MonkeyPatch, codec: str, chain: str | None = None) -> _CH:
+    """An empty `loom.t` in the old layout whose vector column `embedding` has `codec`."""
+    monkeypatch.setitem(vector_codec_ddl.CODED_TABLES, "t", (("embedding",), chain))
+    ch = _CH({"t": ("path, k", "", 0)})
+    ch.columns = [
+        ("k", "String", "", "", ""),
+        ("embedding", "Array(BFloat16)", "DEFAULT", "[]", codec),
+        ("version", "UInt64", "", "", ""),
+    ]
+    return ch
+
+
+@pytest.mark.parametrize(
+    ("codec", "settings"),
+    [
+        # coded while the chain could not be on: the twin gains no chain now that it can
+        ("CODEC(Quantized('rabitq', 1024, 0))", {"enable_quantized_codec": 1}),
+        (
+            "CODEC(Quantized('rabitq', 768, 0), LZ4)",
+            {"enable_quantized_codec": 1, "allow_suspicious_codecs": 1},
+        ),
+        ("CODEC(NONE)", {}),
+    ],
+)
+def test_the_twin_takes_the_live_vector_column(
+    monkeypatch: pytest.MonkeyPatch, codec: str, settings: dict[str, int]
+) -> None:
+    # The install decides the codec and its width, so the file states the plain column.
+    stmt, sent = tr.twin_ddl(_coded(monkeypatch, codec, chain="LZ4"), "t", VECTOR_TARGET)
+    assert stmt.startswith("CREATE TABLE loom.t_rebuild\n")
+    assert f"`embedding` Array(BFloat16) DEFAULT [] {codec}," in stmt
+    assert sent == settings
+
+
+def test_an_empty_coded_table_is_rebuilt_with_the_codec_setting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ch = _coded(monkeypatch, "CODEC(Quantized('rabitq', 1024, 0))")
+    tr.apply(ch, "t", VECTOR_TARGET)
+    create = next(c for c in ch.commands if c.startswith("CREATE TABLE loom.t_rebuild"))
+    assert ch.sent[create] == {"enable_quantized_codec": 1}
 
 
 REBUILD_FIXTURE = Path(__file__).resolve().parent / "fixtures" / "rebuild_migrations"
@@ -181,6 +257,65 @@ def test_a_twin_with_rows_is_an_operator_run_in_progress() -> None:
     assert ch.commands == []
 
 
+@pytest.fixture
+def on_chdb(monkeypatch: pytest.MonkeyPatch) -> None:
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "storage", "chdb")
+
+
+@pytest.mark.usefixtures("on_chdb")
+def test_on_chdb_a_table_with_rows_is_copied_into_the_target(tmp_path: Path) -> None:
+    # Loom Lite ships no rebuild tool, and one process opens its store.
+    path = tmp_path / "999_keys.sql"
+    path.write_text(FILE)
+    ch = _CH({"t": ("path, k", "", 7)})
+    _migrate._apply_file(ch, path, dry=False)
+    heads = [c.split(" (")[0] for c in ch.commands]
+    assert heads == [
+        "CREATE TABLE loom.t_rebuild",
+        "INSERT INTO loom.t_rebuild",
+        "EXCHANGE TABLES loom.t AND loom.t_rebuild",
+        "DROP TABLE loom.t_rebuild SYNC",
+    ]
+    assert ch.commands[1].endswith("SELECT `k`, `version` FROM loom.t")
+    assert ch.tables == {"t": ("k, path", "", 0)}
+
+
+@pytest.mark.usefixtures("on_chdb")
+def test_on_chdb_the_copy_of_a_stopped_boot_is_dropped_and_made_again() -> None:
+    ch = _CH({"t": ("path, k", "", 7), "t_rebuild": ("k, path", "", 3)})
+    tr.apply(ch, "t", TARGET)
+    assert ch.commands[0] == "DROP TABLE loom.t_rebuild SYNC"
+    assert ch.commands[2].startswith("INSERT INTO loom.t_rebuild ")
+
+
+@pytest.mark.usefixtures("on_chdb")
+def test_on_chdb_the_old_table_a_stopped_boot_exchanged_out_is_dropped(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    ch = _CH({"t": ("k, path", "", 7), "t_rebuild": ("path, k", "", 7)})
+    assert tr.preflight(ch, FILE) == {"t": ("matches", 0)}
+    out = capsys.readouterr().out
+    assert "loom.t_rebuild, is dropped" in out
+    assert "nothing to do" not in out
+    tr.apply(ch, "t", TARGET)
+    assert ch.commands == ["DROP TABLE loom.t_rebuild SYNC"]
+    assert ch.tables == {"t": ("k, path", "", 7)}
+
+
+def test_on_a_server_the_old_table_the_tool_exchanged_out_is_kept(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # The tool's state between EXCHANGE and RENAME: the old table, kept for --rollback.
+    ch = _CH({"t": ("k, path", "", 7), "t_rebuild": ("path, k", "", 7)})
+    tr.preflight(ch, FILE)
+    assert "is dropped" not in capsys.readouterr().out
+    tr.apply(ch, "t", TARGET)
+    assert ch.commands == []
+    assert "t_rebuild" in ch.tables
+
+
 def test_a_directive_without_its_target_statement_is_an_error() -> None:
     with pytest.raises(ValueError, match="without a"):
         tr.preflight(_CH({}), "-- loom: rebuild-if-empty t\nSELECT 1;\n")
@@ -202,3 +337,16 @@ def test_a_dry_run_reports_a_blocked_rebuild_as_a_failure(tmp_path: Path) -> Non
     with pytest.raises(tr.RebuildBlocked):
         _migrate._apply_file(ch, path, dry=True)
     assert ch.commands == []
+
+
+@pytest.mark.parametrize(("storage", "flushed"), [("clickhouse", True), ("chdb", False)])
+def test_the_swap_flushes_the_async_queue_only_where_one_runs(
+    monkeypatch: pytest.MonkeyPatch, storage: str, flushed: bool
+) -> None:
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "storage", storage)
+    ch = _CH({"t": ("k", "", 3), "t_rebuild": ("k, path", "", 3)})
+    tr.swap_in(ch, "t")
+    assert ("SYSTEM FLUSH ASYNC INSERT QUEUE loom.t" in ch.commands) is flushed
+    assert "EXCHANGE TABLES loom.t AND loom.t_rebuild" in ch.commands

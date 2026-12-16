@@ -234,6 +234,9 @@ def test_request_work_columns_flatten_the_bag() -> None:
     bag = rw.begin()
     rw.note_ch_summary(_CLOUD_SUMMARY)
     rw.note_ch_summary({"read_rows": "2", "read_bytes": "8", "elapsed_ns": "500000"})
+    rw.note_pg_wait(0.3)
+    rw.note_pg_statement(2.0)
+    rw.note_pg_statement(1.5)
     rw.note_injected(facts=3, chunks=1)
     rw.note_schema_skipped("memory_reinforcement")
     rw.note_schema_skipped("memory_reinforcement")  # once
@@ -243,9 +246,43 @@ def test_request_work_columns_flatten_the_bag() -> None:
         "out_ch_read_rows": "40630",
         "out_ch_read_bytes": "1180913",
         "out_ch_elapsed_ms": "10.3",
+        "out_pg_statements": "2",
+        "out_pg_elapsed_ms": "3.5",
+        "out_pg_wait_ms": "0.3",
         "out_injected_facts": "3",
         "out_injected_chunks": "1",
         "schema_skipped": "memory_reinforcement",
+    }
+
+
+def test_refusals_and_the_pool_share_reach_the_row_and_a_marked_row_keeps_counts() -> None:
+    from server.observability.event_args import marked_request_args
+
+    bag = rw.begin()
+    rw.note_ch_refused()
+    rw.note_ch_refused()
+    rw.note_share_wait(12.34)
+    rw.note_share_wait(3.0)  # the longest wait is kept, not the sum
+    for delta in (1, 1, 1, -1, -1, 1, -1, -1):
+        rw.note_share_held(delta)
+    cols = request_work_columns(bag)
+    assert cols == {
+        "out_ch_refused": "2",
+        "out_ch_share_wait_ms": "12.3",
+        "out_ch_share_peak": "3",
+    }
+    assert bag.ch_share_in_use == 0
+    assert marked_request_args(cols) == cols
+
+
+def test_a_wait_that_got_no_connection_lands_on_the_ledger_row() -> None:
+    # A 503 POSTGRES_UNAVAILABLE sends no Server-Timing: the row is where the wait shows.
+    bag = rw.begin()
+    rw.note_pg_wait(2.0)
+    assert request_work_columns(bag) == {
+        "out_pg_statements": "0",
+        "out_pg_elapsed_ms": "0.0",
+        "out_pg_wait_ms": "2.0",
     }
 
 

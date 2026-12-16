@@ -54,6 +54,7 @@ class _Fact:
     valid_at: str = ""
     valid_to: str = ""
     judge_verdict: str = ""
+    scope: str = ""
 
 
 @dataclass

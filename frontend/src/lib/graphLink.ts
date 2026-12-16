@@ -8,10 +8,10 @@
 import { navigationHref, useStore } from "./state";
 
 /** The href a seed walk lives at — for anchors, so cmd-click opens a tab on the same
- *  namespace. */
-export function graphSeedHref(entity: string): string {
+ *  namespace, or on `namespace` for an entity read in another than the page's. */
+export function graphSeedHref(entity: string, namespace?: string): string {
   const seed = entity.trim().toLowerCase();
-  return navigationHref("graph", seed ? { seed } : {});
+  return navigationHref("graph", seed ? { seed } : {}, namespace);
 }
 
 /** Open the Explorer on `entity` in this tab, as a new history entry: Back returns to the
@@ -49,4 +49,11 @@ export function onGraphLinkClick(entity: string, opts: { from?: string; focusKey
     e.preventDefault();
     openGraphAt(entity, opts);
   };
+}
+
+/** The address of `entity`'s Identity section in the Graph view (Open identity): its walk,
+ *  with the node selected and the section open, so a person can share it with an admin. */
+export function identityHref(entity: string, namespace?: string): string {
+  const seed = entity.trim().toLowerCase();
+  return navigationHref("graph", { seed, panel: "identity" }, namespace);
 }

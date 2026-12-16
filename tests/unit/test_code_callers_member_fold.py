@@ -1,4 +1,4 @@
-"""Callers of a class seed include callers of its members,
+"""Callers of a class or trait seed include callers of its members,
 each such edge tagged `via: member`; a function seed never asks for members."""
 
 from __future__ import annotations
@@ -31,6 +31,29 @@ METHOD = {
     "signature": "",
     "language": "typescript",
 }
+TRAIT = {
+    "symbol_id": "t1",
+    "qualified_name": "app.Concerns.HasTotals::HasTotals",
+    "name": "HasTotals",
+    "kind": "trait",
+    "path": "app/Concerns/HasTotals.php",
+    "tier": "treesitter",
+    "start_line": 5,
+    "signature": "",
+    "language": "php",
+}
+TRAIT_METHOD = {
+    "symbol_id": "t2",
+    "qualified_name": "app.Concerns.HasTotals::HasTotals::subtotal",
+    "name": "subtotal",
+    "kind": "function",
+    "path": "app/Concerns/HasTotals.php",
+    "tier": "treesitter",
+    "start_line": 7,
+    "signature": "",
+    "language": "php",
+}
+MEMBERS = {CLASS["qualified_name"]: [METHOD], TRAIT["qualified_name"]: [TRAIT_METHOD]}
 EDGES = {
     "c1": [
         {
@@ -69,10 +92,26 @@ EDGES = {
             "to_qualified_name": METHOD["qualified_name"],
         },
     ],
+    "t2": [
+        {
+            "edge_kind": "calls",
+            "from_symbol_id": "f3",
+            "to_symbol_id": "t2",
+            "tier": "treesitter",
+            "path": "app/Http/Controllers/OrderController.php",
+            "line": 12,
+            "confidence": 0.6,
+            "from_qualified_name": "app.Http.Controllers.OrderController::OrderController::show",
+            "to_qualified_name": TRAIT_METHOD["qualified_name"],
+        }
+    ],
 }
 
 
 class _FakeRepo:
+    async def scip_stale_sample(self, org, ns, tier=None, *, limit=3):
+        return set()
+
     def __init__(self, seed: dict[str, Any]) -> None:
         self.seed = seed
         self.member_calls: list[list[str]] = []
@@ -85,7 +124,7 @@ class _FakeRepo:
 
     async def members_of(self, org, ns, qns, limit=64):
         self.member_calls.append(list(qns))
-        return [METHOD] if CLASS["qualified_name"] in qns else []
+        return [m for q in qns for m in MEMBERS.get(q, [])]
 
     async def edges_for_symbols(self, org, ns, ids, **kw):
         return [e for i in ids for e in EDGES.get(i, [])]
@@ -134,6 +173,16 @@ def test_a_class_seed_folds_its_members_callers_tagged_via_member(monkeypatch) -
     assert "1 member(s)" in out.note
     wire = out.model_dump()
     assert "via" not in wire["edges"][0] or wire["edges"][0]["via"]
+
+
+def test_a_trait_seed_folds_its_members_callers_tagged_via_member(monkeypatch) -> None:
+    # a PHP trait is used through its methods, as a class is
+    _settings(monkeypatch)
+    out, fake = _run(TRAIT)
+    assert fake.member_calls == [[TRAIT["qualified_name"]]]
+    assert [(e.from_symbol, e.via) for e in out.edges] == [
+        ("app.Http.Controllers.OrderController::OrderController::show", "member")
+    ]
 
 
 def test_a_method_seed_never_asks_for_members(monkeypatch) -> None:

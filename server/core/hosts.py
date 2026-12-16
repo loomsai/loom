@@ -1,11 +1,11 @@
-"""A host must be public before loom connects to it on a caller's behalf.
+"""DNS lookups on the event loop: the gate a host passes before loom connects to it on a
+caller's behalf (`vet_host`), and a name's TXT records (`txt_records`).
 
-It resolves, and every address it resolves to is globally reachable
-(`ipaddress.is_global`, not multicast) once an IPv4 address carried inside
-IPv6 (mapped, compatible, NAT64) is unwrapped. The caller connects to the
-address vetted here, so a second lookup cannot swap in another. Tracker
-sources, task and memory webhooks, a namespace's classifier and the
-repository-job egress proxy share this gate.
+A host must be public: it resolves, and every address it resolves to is globally reachable
+(`ipaddress.is_global`, not multicast) once an IPv4 address carried inside IPv6 (mapped,
+compatible, NAT64) is unwrapped. The caller connects to the address vetted here, so a
+second lookup cannot swap in another. Tracker sources, task and memory webhooks, a
+namespace's classifier and the repository-job egress proxy share this gate.
 """
 
 from __future__ import annotations
@@ -16,6 +16,10 @@ import os
 import socket
 
 import dns.asyncresolver
+import dns.exception
+import dns.resolver
+
+from server.core.errors import caller_text
 
 # The NAT64 well-known prefix: its low 32 bits are the IPv4 address a packet reaches
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")
@@ -88,6 +92,25 @@ async def _resolve_in_loop(host: str) -> list[str]:
     if not addrs and failed:
         raise failed[0]
     return list(dict.fromkeys(addrs))
+
+
+class DnsError(OSError):
+    """A lookup no nameserver answered, within its time or at all."""
+
+
+async def txt_records(name: str, *, timeout_s: float) -> list[str]:
+    """The TXT records published at `name`, each one's strings joined, looked up on the
+    event loop as `_resolve_in_loop` looks up addresses; [] when the name or its TXT
+    records do not exist. `DnsError` when no nameserver answers within `timeout_s`."""
+    try:
+        answer = await _async_resolver().resolve(
+            name, "TXT", lifetime=timeout_s, raise_on_no_answer=False
+        )
+    except dns.resolver.NXDOMAIN:
+        return []
+    except dns.exception.DNSException as e:
+        raise DnsError(f"the TXT lookup of {name} failed: {caller_text(e)}") from e
+    return [b"".join(record.strings).decode("utf-8", "replace") for record in answer]
 
 
 async def vet_host(

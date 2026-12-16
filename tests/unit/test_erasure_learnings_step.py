@@ -1,6 +1,8 @@
 """The learnings queue's erasure step on clickhouse-local: a user erasure deletes the
 user's supporter rows, deletes a pending candidate left unsupported and blanks a
-decided one, and a review or a filing that races the step is never lost."""
+decided one, and a review or a filing that races the step is never lost. A curator's
+draft that answers a missing-knowledge report leaves the same way once its report is
+gone."""
 
 from __future__ import annotations
 
@@ -11,6 +13,9 @@ from typing import Any
 import pytest
 
 from server.erasure.store import steps_ledgers as ledger_steps
+from server.erasure.store.predicates import ORPHAN_LEARNINGS
+from server.memory.domain import curator as codes
+from server.memory.domain.definitions import CURATOR_DRAFT_KIND
 from tests.unit.clickhouse_local import CLICKHOUSE, ddl, run
 
 _CANDIDATE, _OTHER = "00000000-0000-0000-0000-0000000000a1", "00000000-0000-0000-0000-0000000000b2"
@@ -57,7 +62,9 @@ class _LocalCH:
     def __init__(self, path, rows: dict[str, list[dict[str, Any]]], late=None) -> None:
         self.path, self.late = path, late or {}
         self.statements: list[str] = []
-        run([ddl("learnings_queue"), ddl("learnings_supporters")], "SELECT 1", path=path)
+        # The step's read of the candidates names the reports a curator's draft answers.
+        tables = ("learnings_queue", "learnings_supporters", "knowledge_reports")
+        run([ddl(table) for table in tables], "SELECT 1", path=path)
         for table, table_rows in rows.items():
             self._write(table, table_rows)
 
@@ -250,6 +257,88 @@ def test_a_late_review_on_the_older_of_two_decided_candidates_survives(tmp_path)
         (b, "rejected", "", 101),
         (b, "promoted", '"s"', 150),
     ]
+
+
+def _draft(cid: str, namespace: str, source: str, status: str = "pending") -> dict[str, Any]:
+    """A curator's draft whose candidate names `source`: a gap's id, or a report."""
+    return {
+        **_candidate(cid, status, '"a drafted answer"', 1),
+        "namespace": namespace,
+        "supporter_count": 0,
+        "supporters": [],
+        "source_kind": CURATOR_DRAFT_KIND,
+        "source_resource_id": source,
+    }
+
+
+def _report(namespace: str, report_id: str, version: int = 1) -> dict[str, Any]:
+    return {
+        "org": "o",
+        "namespace": namespace,
+        "report_id": report_id,
+        "version": version,
+        "kind": "missing",
+        "state": "open" if version == 1 else "taken",
+        "problem": "nothing says how refunds work",
+    }
+
+
+@_needs_clickhouse
+def test_a_draft_of_an_erased_report_is_an_orphan(tmp_path) -> None:
+    """Fails when the predicate misses a curator's draft whose report is gone, or matches
+    one whose report exists in any version, a gap's draft, or a draft whose report
+    exists in its own namespace under an id another namespace's report also has; and
+    when a pending orphan is kept or a decided one keeps its text."""
+    ids = [f"00000000-0000-0000-0000-0000000000{n:02x}" for n in range(1, 7)]
+    gone, decided, held, gap, elsewhere, crossed = ids
+    report = codes.report_source
+    ch = _LocalCH(
+        tmp_path,
+        {
+            "learnings_queue": [
+                _draft(gone, "ns", report("erased-1")),
+                _draft(decided, "ns", report("erased-2"), "rejected"),
+                _draft(held, "ns", report("kept")),
+                # A gap's id is 32 hex digits: it names no report.
+                _draft(gap, "ns", "0123456789abcdef0123456789abcdef"),
+                _draft(elsewhere, "other", report("kept-there")),
+                # The report `kept-there` is another namespace's: it does not hold this one.
+                _draft(crossed, "ns", report("kept-there")),
+            ],
+            # Two versions of one report, read without FINAL: either means it exists.
+            "knowledge_reports": [
+                _report("ns", "kept"),
+                _report("ns", "kept", 2),
+                _report("other", "kept-there"),
+            ],
+        },
+    )
+    orphans = run(
+        [],
+        "SELECT toString(candidate_id) AS id FROM loom.learnings_queue "
+        f"WHERE org = {{org:String}} AND {ORPHAN_LEARNINGS} ORDER BY id",
+        {"org": "o"},
+        path=tmp_path,
+    )
+    assert [r["id"] for r in orphans] == sorted([gone, decided, crossed])
+
+    _erase_alice(ch)
+    value = '"a drafted answer"'
+    assert ch.queue() == [
+        # The pending orphans are deleted, and the decided one keeps its decision alone.
+        (decided, "rejected", "", 2),
+        (held, "pending", value, 1),
+        (gap, "pending", value, 1),
+        (elsewhere, "pending", value, 1),
+    ]
+    # Nothing is left for the census to count.
+    left = run(
+        [],
+        f"SELECT count() AS n FROM loom.learnings_queue WHERE org = {{org:String}} AND {ORPHAN_LEARNINGS}",
+        {"org": "o"},
+        path=tmp_path,
+    )
+    assert int(left[0]["n"]) == 0
 
 
 def test_a_rerun_binds_the_same_delete_slices_whatever_order_it_reads(monkeypatch) -> None:

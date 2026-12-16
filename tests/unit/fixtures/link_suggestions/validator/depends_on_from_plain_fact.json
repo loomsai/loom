@@ -1,0 +1,23 @@
+{
+  "case": "depends_on starts at a row of a kind: from a plain fact it is left out, from a decision it is kept.",
+  "new_rows": [
+    {"label": "N1", "key": "export_reads_ledger", "value": "The export reads the ledger.", "tags": ["source_role:user"]},
+    {"label": "N2", "key": "export_from_ledger", "value": "Build the export from the ledger alone.", "tags": ["source_role:user"], "kind": "decision", "status": "decided"}
+  ],
+  "candidates": [
+    {"label": "S1", "key": "dec:ledger-final", "value": "The ledger is the final record of every write.", "kind": "decision", "status": "decided"}
+  ],
+  "reply": {
+    "kinds": [],
+    "links": [
+      {"from": "N1", "to": "S1", "quote": "The export reads the ledger", "reason": "The export needs the ledger.", "relation": "depends_on"},
+      {"from": "N2", "to": "S1", "quote": "from the ledger alone", "reason": "The export choice rests on the ledger being final.", "relation": "depends_on"}
+    ]
+  },
+  "expect": {
+    "kept": [
+      {"type": "link", "memory": "N2", "target": "S1", "from": "N2", "to": "S1", "relation": "depends_on", "kind": "", "status": "", "said_by": "user"}
+    ],
+    "drops": {"direction": 1}
+  }
+}

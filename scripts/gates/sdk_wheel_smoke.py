@@ -7,8 +7,9 @@ hides stdlib the SDK's Python floor lacks. This script runs in a clean venv
 holding only the wheel and its declared deps, on any supported Python: it
 imports every submodule (an adapter whose framework is an absent extra must
 fail with an ImportError naming it), sends a `memory.search` and a failing `memory.get`
-through a mocked transport, and, given the wheel file, checks it ships
-`py.typed` and the license.
+through a mocked transport, hashes the section corpus of `tests/fixtures/doc_sections/`
+with the SDK's copy of the section split as its `expected.json` pins, and, given the
+wheel file, checks it ships `py.typed` and the license.
 
     python scripts/gates/sdk_wheel_smoke.py [dist/clickhouse_loom-*.whl]
 
@@ -19,10 +20,13 @@ the smoke test into a pass.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import importlib
+import json
 import pkgutil
 import sys
 import zipfile
+from pathlib import Path
 
 import httpx
 import loom
@@ -36,6 +40,10 @@ HIT = {
     "similarity": 0.9,
     "score_components": {"sim": 0.9},
 }
+
+
+# The documents whose sections both the server and the SDK's copy must find.
+CORPUS = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "doc_sections"
 
 
 class SmokeFailure(Exception):
@@ -82,6 +90,16 @@ async def exercise() -> None:
             raise SmokeFailure("a 404 did not raise NotFound")
 
 
+def check_section_split() -> None:
+    from loom._section_split import hashed_sections
+
+    expected = json.loads((CORPUS / "expected.json").read_text(encoding="utf-8"))
+    for name, sections in expected.items():
+        text = (CORPUS / name).read_bytes().decode("utf-8")
+        got = [{**dataclasses.asdict(s), "path": list(s.path)} for s in hashed_sections(text)]
+        check(got == sections, f"loom._section_split splits {name} unlike expected.json")
+
+
 def import_submodules() -> None:
     for mod in pkgutil.walk_packages(loom.__path__, "loom."):
         try:
@@ -101,6 +119,7 @@ def main(argv: list[str]) -> int:
         for wheel in argv:
             check_wheel(wheel)
         import_submodules()
+        check_section_split()
         asyncio.run(exercise())
     except SmokeFailure as e:
         print(f"sdk-wheel-smoke: FAIL — {e}", file=sys.stderr)

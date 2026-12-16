@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 import server.memory.store as memory_repo
+from server.core import request_work
 from server.memory.app.id_namespace import namespace_for_id
 from server.memory.store import reads
 from server.operations.base import Role
@@ -56,6 +57,28 @@ async def test_an_unverified_holder_is_the_servers_failure_whatever_the_others(
     noted = _wire(monkeypatch, ["a", "b"], {"a": None, "b": True})
     assert await namespace_for_id("o", "m", Role.WRITER, strong=True) is None
     assert noted == [True]
+
+
+@pytest.mark.parametrize(
+    ("reach", "filed"),
+    [
+        ({"b": True}, ("o", "b")),
+        ({"a": True, "b": True}, None),
+        ({}, None),
+        ({"a": None, "b": True}, None),
+    ],
+)
+async def test_only_the_one_reachable_holder_is_noted_for_the_calls_row(
+    monkeypatch: pytest.MonkeyPatch, reach: dict[str, bool | None], filed: tuple[str, str] | None
+) -> None:
+    """Fails when `namespace_for_id` notes, for the call's ledger row, another namespace
+    than the one reachable holder it answers, or notes one when it answers None: two
+    reachable holders, none, or a holder whose grant could not be read."""
+    _wire(monkeypatch, ["a", "b"], reach)
+    request_work.begin()
+    answer = await namespace_for_id("o", "m", Role.WRITER, strong=True)
+    assert answer == (filed[1] if filed else None)
+    assert request_work.row_namespace() == filed
 
 
 _MID = "11111111-1111-1111-1111-111111111111"

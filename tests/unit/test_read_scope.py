@@ -165,6 +165,15 @@ def test_pinned_user_fills_an_absent_body_user_and_narrows():
     assert (rf.scope, rf.user_id) == ("own_user", "alice")
 
 
+def test_an_end_user_token_fills_an_absent_user_and_refuses_the_wildcard():
+    # the dashboard's legacy-hit lookup sends no user to such a token, never `*`
+    auth = _auth(read_scope="own_user", read_user_id="alice", subject="user:alice")
+    rf = resolve_read_filters(requested=None, user_id="-", session_id="*", auth=auth)
+    assert (rf.scope, rf.user_id, rf.session_id) == ("own_user", "alice", "*")
+    with pytest.raises(AuthInsufficientError):
+        resolve_read_filters(requested=None, user_id="*", session_id="*", auth=auth)
+
+
 def test_pinned_user_refuses_a_body_naming_another_user():
     auth = _auth(read_user_id="alice")
     with pytest.raises(AuthInsufficientError):
@@ -324,3 +333,21 @@ def test_a_payload_stored_before_scopes_replays_namespace_wide():
 def test_a_stored_scope_that_is_not_complete_never_replays(stored):
     with pytest.raises(ValueError):
         replayed_read_scope(stored)
+
+
+def test_a_narrowed_token_is_refused_schema_checks():
+    """Fails when a token bounded to one user or session can set, run, get or list a
+    schema check: a check is the namespace's record, and its target is content the
+    namespace shares."""
+    from server.identity.domain.read_scope import honours_read_scope
+    from server.knowledge.api.ops_schema_checks import OPERATIONS
+
+    assert [op.name for op in OPERATIONS] == [
+        "knowledge.schema_checks.set",
+        "knowledge.schema_checks.run",
+        "knowledge.schema_checks.get",
+        "knowledge.schema_checks.list",
+    ]
+    for op in OPERATIONS:
+        assert not honours_read_scope(op.name)
+    assert honours_read_scope("knowledge.search")

@@ -1,0 +1,257 @@
+# promtool tests for rules/workers.rules.yaml, run by `make check-alerts` against the
+# rendered rules (scripts/gates/alerts_promtool.py). Every series carries the job a
+# release named loom in namespace loom exports under, and every attribute its
+# instrument records.
+rule_files:
+  - alerts.rules.yaml
+evaluation_interval: 1m
+tests:
+  - name: an hourly worker's third failed pass in a row
+    interval: 1m
+    input_series:
+      - series: loom_worker_consecutive_failures_ratio{job="loom/loom.loom",instance="web-1",worker="audit_verifier"}
+        values: 0x59 1x60 2x60 3x60
+    alert_rule_test:
+      - eval_time: 2h30m
+        alertname: LoomWorkerFailing
+        exp_alerts: []
+      - eval_time: 3h10m
+        alertname: LoomWorkerFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              worker: audit_verifier
+            exp_annotations:
+              summary: The audit_verifier worker failed three passes in a row
+              description: "The supervisor logs 'audit_verifier: DEGRADED' at this streak. /v1/admin/workers.status names its last pass, the process that ran it and its error."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomworkerfailing
+  - name: a streak of 2, then a pass that succeeds
+    interval: 1m
+    input_series:
+      - series: loom_worker_consecutive_failures_ratio{job="loom/loom.loom",instance="web-1",worker="audit_verifier"}
+        values: 1x59 2x60 0x120
+    alert_rule_test:
+      - eval_time: 1h30m
+        alertname: LoomWorkerFailing
+        exp_alerts: []
+      - eval_time: 3h
+        alertname: LoomWorkerFailing
+        exp_alerts: []
+  - name: the old lease holder at a streak of 3 stops, the new holder passes
+    interval: 1m
+    input_series:
+      - series: loom_worker_consecutive_failures_ratio{job="loom/loom.loom",instance="loom-web-1:12",worker="code_ingest"}
+        values: 3x10 0x30
+      - series: loom_worker_consecutive_failures_ratio{job="loom/loom.loom",instance="loom-web-2:12",worker="code_ingest"}
+        values: 0x40
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LoomWorkerFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              worker: code_ingest
+            exp_annotations:
+              summary: The code_ingest worker failed three passes in a row
+              description: "The supervisor logs 'code_ingest: DEGRADED' at this streak. /v1/admin/workers.status names its last pass, the process that ran it and its error."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomworkerfailing
+      - eval_time: 15m
+        alertname: LoomWorkerFailing
+        exp_alerts: []
+  - name: 6 failures in 10 passes over 30 minutes
+    interval: 1m
+    input_series:
+      - series: loom_worker_passes_total{job="loom/loom.loom",instance="web-1",worker="code_ingest",outcome="failure"}
+        values: 0+0.2x60
+      - series: loom_worker_passes_total{job="loom/loom.loom",instance="web-1",worker="code_ingest",outcome="success"}
+        values: 0+0.133x60
+      - series: loom_worker_consecutive_failures_ratio{job="loom/loom.loom",instance="web-1",worker="code_ingest"}
+        values: 2x60
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: LoomWorkerFailingOften
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              worker: code_ingest
+            exp_annotations:
+              summary: The code_ingest worker failed more than half its passes in 30 minutes
+              description: At least 5 failed passes in 30 minutes, without three in a row. /v1/admin/workers.status and the worker's log lines name the errors.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomworkerfailingoften
+      - eval_time: 40m
+        alertname: LoomWorkerFailing
+        exp_alerts: []
+  - name: 4 failures in 4 passes
+    interval: 1m
+    input_series:
+      - series: loom_worker_passes_total{job="loom/loom.loom",instance="web-1",worker="code_ingest",outcome="failure"}
+        values: 0+0.133x60
+      - series: loom_worker_consecutive_failures_ratio{job="loom/loom.loom",instance="web-1",worker="code_ingest"}
+        values: 1x60
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: LoomWorkerFailingOften
+        exp_alerts: []
+  - name: 6 failures in 20 passes
+    interval: 1m
+    input_series:
+      - series: loom_worker_passes_total{job="loom/loom.loom",instance="web-1",worker="code_ingest",outcome="failure"}
+        values: 0+0.2x60
+      - series: loom_worker_passes_total{job="loom/loom.loom",instance="web-1",worker="code_ingest",outcome="success"}
+        values: 0+0.467x60
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: LoomWorkerFailingOften
+        exp_alerts: []
+  - name: 6 failures in 10 passes while the streak is 3
+    interval: 1m
+    input_series:
+      - series: loom_worker_passes_total{job="loom/loom.loom",instance="web-1",worker="code_ingest",outcome="failure"}
+        values: 0+0.2x60
+      - series: loom_worker_passes_total{job="loom/loom.loom",instance="web-1",worker="code_ingest",outcome="success"}
+        values: 0+0.133x60
+      - series: loom_worker_consecutive_failures_ratio{job="loom/loom.loom",instance="web-1",worker="code_ingest"}
+        values: 3x60
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: LoomWorkerFailingOften
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: LoomWorkerFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              worker: code_ingest
+            exp_annotations:
+              summary: The code_ingest worker failed three passes in a row
+              description: "The supervisor logs 'code_ingest: DEGRADED' at this streak. /v1/admin/workers.status names its last pass, the process that ran it and its error."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomworkerfailing
+  - name: the verifier five hours behind for 30 minutes
+    interval: 1m
+    input_series:
+      - series: loom_audit_verify_lag_seconds{job="loom/loom.loom",instance="web-1"}
+        values: 18000x60
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LoomAuditVerifyBehind
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: LoomAuditVerifyBehind
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+            exp_annotations:
+              summary: Audit rows older than four hours are not verified yet
+              description: The audit verifier has not verified the audit windows of the last 5h 0m 0s.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomauditverifybehind
+  - name: the verifier three hours behind
+    interval: 1m
+    input_series:
+      - series: loom_audit_verify_lag_seconds{job="loom/loom.loom",instance="web-1"}
+        values: 10800x60
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: LoomAuditVerifyBehind
+        exp_alerts: []
+  - name: an orphaned vector the census found, read on the workers-lease holder
+    interval: 1m
+    input_series:
+      - series: loom_integrity_orphan_vectors_ratio{job="loom/loom.loom",instance="loom-workers-0:7"}
+        values: 0x10 4x20
+      - series: loom_integrity_live_ns_unregistered_ratio{job="loom/loom.loom",instance="loom-workers-0:7"}
+        values: 0x30
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LoomIntegrityInvariantBroken
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: LoomIntegrityInvariantBroken
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+            exp_annotations:
+              summary: The integrity census found stored data that breaks an invariant
+              description: "One of the integrity gauges that read 0 on sound data is above 0: a defect that already happened and will not drain. The gauge's row in the integrity table names its repair."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomintegrityinvariantbroken
+  - name: graph facts the relink pass fixed are no defect
+    interval: 1m
+    input_series:
+      - series: loom_integrity_graph_facts_unlinked_ratio{job="loom/loom.loom",instance="loom-workers-0:7"}
+        values: 5x30
+      - series: loom_integrity_orphan_vectors_ratio{job="loom/loom.loom",instance="loom-workers-0:7"}
+        values: 0x30
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LoomIntegrityInvariantBroken
+        exp_alerts: []
+  - name: tombstones that kept their status and rows past their valid_to are ordinary data
+    interval: 1m
+    input_series:
+      - series: loom_integrity_tombstone_status_drift_ratio{job="loom/loom.loom",instance="loom-workers-0:7"}
+        values: 120x30
+      - series: loom_integrity_active_past_valid_to_ratio{job="loom/loom.loom",instance="loom-workers-0:7"}
+        values: 40x30
+      - series: loom_integrity_orphan_vectors_ratio{job="loom/loom.loom",instance="loom-workers-0:7"}
+        values: 0x30
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LoomIntegrityInvariantBroken
+        exp_alerts: []
+  - name: a namespace whose memories are all deleted keeps its entity edges, and that is no defect
+    interval: 1m
+    input_series:
+      - series: loom_integrity_orphan_graph_namespaces_ratio{job="loom/loom.loom",instance="loom-workers-0:7"}
+        values: 3x30
+      - series: loom_integrity_orphan_vectors_ratio{job="loom/loom.loom",instance="loom-workers-0:7"}
+        values: 0x30
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LoomIntegrityInvariantBroken
+        exp_alerts: []
+  - name: memories whose search documents the entity extractor's heal has not reached are no defect
+    interval: 1m
+    input_series:
+      - series: loom_integrity_divergent_entities_ratio{job="loom/loom.loom",instance="loom-workers-0:7"}
+        values: 4x30
+      - series: loom_integrity_orphan_vectors_ratio{job="loom/loom.loom",instance="loom-workers-0:7"}
+        values: 0x30
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LoomIntegrityInvariantBroken
+        exp_alerts: []
+  - name: a Slack source's walk 93,000 s behind stays quiet
+    interval: 1m
+    input_series:
+      - series: loom_knowledge_slack_follow_lag_seconds{job="loom/loom.loom",instance="loom-workers-0:7",check="walk"}
+        values: 93000x120
+    alert_rule_test:
+      - eval_time: 1h30m
+        alertname: LoomSlackFollowBehind
+        exp_alerts: []
+  - name: a Slack source's walk 94,000 s behind for an hour
+    interval: 1m
+    input_series:
+      - series: loom_knowledge_slack_follow_lag_seconds{job="loom/loom.loom",instance="loom-workers-0:7",check="walk"}
+        values: 94000x120
+      - series: loom_knowledge_slack_follow_lag_seconds{job="loom/loom.loom",instance="loom-workers-0:7",check="recent_replies"}
+        values: 3600x120
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: LoomSlackFollowBehind
+        exp_alerts: []
+      - eval_time: 1h30m
+        alertname: LoomSlackFollowBehind
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+            exp_annotations:
+              summary: "A Slack source has not followed Slack's deletions and edits for more than 26 hours"
+              description: "knowledge.source.list names it: slack_changes_reflected_at or slack_reply_edits_reflected_at in its sync block is older than 26 hours. Its turns may be rate limited, failing, or larger than their share of the pass (raise knowledge_source_sync_max_pass_seconds). The deployment may hold more Slack sources than one pass turns: about 5 typical sources per Slack app token and 80 in all at the defaults; split a token's sources over more Slack apps, or raise knowledge_source_sync_max_pass_seconds (each 600 s adds about 5 sources per token). Its daily walk lists every message since each channel was added and grows with the source's age: lower knowledge_source_sync_full_interval_seconds so walks start sooner (every source then lists in full more often)."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomslackfollowbehind

@@ -13,11 +13,11 @@ The scan reads, one statement per table and no long transaction:
   `clusterAllReplicas`, which must agree, and each replicated table synced on every replica
   before it is read.
 
-Log tables (`LOG_TABLES`) are listed and judged but never scanned: a log row keeps the org a
-caller typed, before any check, so placing a log-only org would let anyone pin an org name
-to this cell. Every refusal is a `Refusal`, returned by the listing (but for a host that
-answers outside the cluster's names, which raises `Refused`) and raised in `Refused` by the
-scan, so attach and doctor print the same names and reasons."""
+Log tables (`cell_ch.LOG_TABLES`) are listed and judged but never scanned: a log row keeps
+the org a caller typed, before any check, so placing a log-only org would let anyone pin an
+org name to this cell. Every refusal is a `Refusal`, returned by the listing (but for a host
+that answers outside the cluster's names, which raises `Refused`) and raised in `Refused` by
+the scan, so attach and doctor print the same names and reasons."""
 
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ from typing import Any
 from server.core import cell_sync, ch_errors, ch_names, pg
 from server.core.cell import ORG_FREE, named_org, org_name_refusal
 from server.core.cell_ch import (
+    LOG_TABLES,
     TAG,
     WHOLE,
     WHOLE_SQL,
@@ -48,23 +49,6 @@ from server.erasure.store.census import classified_tables
 from server.erasure.store.steps_pg import PG_CENSUS, PG_NO_MEMORY_CONTENT
 from server.insights.store.cell_catalog import own_refusals
 
-# Tables whose orgs are never placed: rows written before any check (a refused or
-# unauthenticated request's log row keeps the org it named), and tables a view fills from
-# one of them. `tests/unit/test_cell_scan_tables.py` holds every other table with an `org`
-# column, so each new one is judged here deliberately.
-LOG_TABLES = frozenset(
-    {
-        "loom.agent_events",
-        "loom.agent_events_private",
-        # A request refused at validation writes its row with the org it named.
-        "loom.code_search_trace",
-        # Refreshable views reading loom.agent_events.
-        "loom.agent_cost_rollup_daily",
-        "loom.subject_last_seen",
-        "loom_telemetry.sli_minute",
-    }
-)
-
 # Tables a worker drains into another table, deleting what it moved: each is scanned
 # before every table that is not one, so a row moved mid-scan is read where it was or where
 # it went. A table a materialized view reads is ordered the same way, from
@@ -80,17 +64,20 @@ MOVE_SOURCES = frozenset(
 
 # A refreshable view's temporary table while a refresh exchanges its target.
 _EXCHANGE = re.compile(r"^\.tmp\.inner(_id)?\.")
-# A provider transition's copies (server/erasure/store/provider_copies.py).
-_PROVIDER_COPY = "_provider_rebuild_"
 _SKIPPED_ENGINES = frozenset({"View", "MaterializedView"})
 
 _RETRY_PAUSE_S = 1.0  # not a setting: the pause before a transient failure's retry
 # How long past the budget a Postgres try may take before this side gives it up, so the
 # server's own statement timeout fires first when the server answers.
 _PG_MARGIN_S = 5.0  # not a setting: a margin over --scan-budget
-_UNKNOWN_TABLE_CODES = frozenset({60, 81})  # UNKNOWN_TABLE, UNKNOWN_DATABASE
+_UNKNOWN_TABLE_CODES = frozenset({ch_errors.UNKNOWN_TABLE_CODE, ch_errors.UNKNOWN_DATABASE_CODE})
 
 _sleep = asyncio.sleep  # the seam the retry tests replace
+
+# Org-keyed tables whose rows show no data of the org here: the org registry's replica
+# holds a row for each org placed on the cell, suspended and deleted ones too, so a row
+# there places nothing.
+NOT_ORG_DATA = frozenset({"loom.orgs"})
 
 
 def pg_quote(name: str) -> str:
@@ -198,7 +185,7 @@ def provider_copies(tables: Iterable[Table]) -> list[Refusal]:
     return [
         Refusal(f"clickhouse {t.canonical}", "a provider transition is running")
         for t in tables
-        if t.name.startswith(_PROVIDER_COPY)
+        if t.name.startswith(ch_names.PROVIDER_COPY_PREFIX)
     ]
 
 
@@ -298,18 +285,19 @@ async def detached_tables(
 
 
 async def list_postgres(conn: Any) -> tuple[list[str], list[Refusal]]:
-    """Every table of schema `loom` with an `org` column (`cell_triggers.ORG_TABLES`), and
-    the refusals: one erasure does not classify, and a classified table the listing leaves
-    out (a partition, or a relation of another kind) whose `pg_attribute` shows an `org`
-    column."""
-    names = [f"loom.{r['relname']}" for r in await conn.fetch(ORG_TABLES)]
+    """Every table of schema `loom` with an `org` column (`cell_triggers.ORG_TABLES`) but
+    `NOT_ORG_DATA`, and the refusals: one erasure does not classify, and a classified table
+    the listing leaves out (a partition, or a relation of another kind) whose
+    `pg_attribute` shows an `org` column."""
+    listed = [f"loom.{r['relname']}" for r in await conn.fetch(ORG_TABLES)]
+    names = [n for n in listed if n not in NOT_ORG_DATA]
     known = pg_classified()
     refusals = [
         Refusal(f"postgres {n}", "missing from erasure's table classification")
         for n in names
         if n not in known
     ]
-    for name in sorted(known - set(names)):
+    for name in sorted(known - set(listed)):
         has_org = await conn.fetchval(
             "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass($1) "
             "AND attname = 'org' AND attnum > 0 AND NOT attisdropped)",

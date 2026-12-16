@@ -1,0 +1,22 @@
+{
+  "case": "A stored row whose hypothesis kind is suggested and pending reads as a hypothesis for a link.",
+  "new_rows": [
+    {"label": "N1", "key": "first_try_failures", "value": "Of the last hundred failed jobs, ninety failed on the first try.", "tags": ["source_role:user"]}
+  ],
+  "candidates": [
+    {"label": "S1", "key": "first_try_claim", "value": "Most failed jobs fail on the first try.", "pending_kind": "hypothesis", "pending_status": "open"}
+  ],
+  "reply": {
+    "kinds": [],
+    "links": [
+      {"from": "N1", "to": "S1", "quote": "ninety failed on the first try", "reason": "Ninety of a hundred is most.", "relation": "supports"},
+      {"from": "N1", "to": "S1", "quote": "Of the last hundred failed jobs", "reason": "It counts failed jobs.", "relation": "tests"}
+    ]
+  },
+  "expect": {
+    "kept": [
+      {"type": "link", "memory": "N1", "target": "S1", "from": "N1", "to": "S1", "relation": "supports", "kind": "", "status": "", "said_by": "user"}
+    ],
+    "drops": {"direction": 1}
+  }
+}

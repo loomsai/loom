@@ -2,9 +2,9 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.ClickHouse/loom",
   "title": "ClickHouse Loom",
-  "description": "Shared long-term memory, document search and a code index for AI agents, self-hosted on ClickHouse.",
-  "version": "1.3.0",
-  "websiteUrl": "https://clickhouse.github.io/loom/",
+  "description": "Memory for coding agents, linked to your code: a code index, documents, decisions and run history.",
+  "version": "1.4.1",
+  "websiteUrl": "https://loom.clickhouse.com/docs/",
   "repository": {
     "url": "https://github.com/ClickHouse/loom",
     "source": "github"
@@ -47,7 +47,7 @@
   ],
   "_meta": {
     "io.modelcontextprotocol.registry/publisher-provided": {
-      "documentation": "https://clickhouse.github.io/loom/getting-started/connect-a-coding-agent/",
+      "documentation": "https://loom.clickhouse.com/docs/getting-started/connect-a-coding-agent/",
       "keywords": [
         "agent-memory",
         "long-term-memory",
@@ -59,7 +59,12 @@
         "mcp-server",
         "clickhouse",
         "claude-code",
-        "codex"
+        "codex",
+        "coding-agents",
+        "cursor",
+        "code-index",
+        "memory-linked-to-code",
+        "decision-records"
       ]
     }
   }

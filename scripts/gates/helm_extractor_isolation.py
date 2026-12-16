@@ -53,7 +53,8 @@ def check(docs: list[dict[str, Any]]) -> None:
     selecting = [
         f"{d['kind']}/{d['metadata']['name']}"
         for d in docs
-        if d["kind"] in ("Service", "NetworkPolicy", "PodDisruptionBudget", "Deployment")
+        if d["kind"]
+        in ("Service", "NetworkPolicy", "PodDisruptionBudget", "Deployment", "StatefulSet")
         and not d["metadata"]["name"].endswith("-extractor")
         and _selector(d)
         and _selects(_selector(d), labels)
@@ -84,7 +85,7 @@ def annotations(docs: list[dict[str, Any]]) -> dict[str, dict[str, str]]:
     return {
         d["metadata"]["name"]: d["spec"]["template"]["metadata"].get("annotations", {})
         for d in docs
-        if d["kind"] == "Deployment"
+        if d["kind"] in ("Deployment", "StatefulSet")
     }
 
 
@@ -100,7 +101,8 @@ def main() -> None:
             rotated = render(overlay, *on[:2], "secrets.extractorToken=" + "u" * 24)
             before, after = annotations(docs), annotations(rotated)
             changed = [name for name in before if before[name] != after[name]]
-            assert sorted(changed) == sorted(before), f"a new token restarts only {changed}"
+            want = ["loom", "loom-extractor", "loom-workers"]
+            assert sorted(changed) == want, f"a new token restarts {changed}, not {want}"
     # The chart points the Loom pods at its extractor, unless an operator's own
     # URL, through env or extraEnv, says otherwise.
     url = "http://loom-extractor:8790"

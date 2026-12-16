@@ -22,6 +22,7 @@ from server.auth import agents, claim_codes, device, login, oauth, passwords, re
 from server.identity.app import agent_claim
 from server.identity.app.directory import IdentityDirectory
 from server.identity.store import grants, namespaces
+from tests.unit import org_connection_fake
 from tests.unit.clickhouse_local import CLICKHOUSE, KeptCH, ddl
 from tests.unit.oauth_store_fake import MemoryOAuthStore, oauth_app
 
@@ -75,6 +76,7 @@ def world(monkeypatch: pytest.MonkeyPatch, auth_attempts: Any, tmp_path: Path) -
             for t in (
                 "namespaces",
                 "namespace_grants",
+                "org_admins",
                 "service_accounts",
                 "task_inboxes",
                 "task_poster_policies",
@@ -1041,6 +1043,16 @@ def test_no_claim_while_sso_is_on(world, monkeypatch) -> None:
     assert c.get("/oauth/agent-claim").status_code == 400
     assert _claim(c, world["code"], "correct horse").status_code == 400
     assert _row(world, _NS)["password_hash"].startswith(claim_codes.CLAIM_PREFIX)
+
+
+def test_no_claim_in_an_org_with_its_own_connection(world, monkeypatch) -> None:
+    org_connection_fake.serve(monkeypatch, org_connection_fake.connection("dev"))
+    r = _claim(_app(), world["code"], "correct horse")
+    assert r.status_code == 400 and "Claims are closed here" in r.text
+    assert _row(world, _NS)["password_hash"].startswith(claim_codes.CLAIM_PREFIX)
+    # Another org's connection leaves dev's claims open.
+    org_connection_fake.serve(monkeypatch, org_connection_fake.connection("beta"))
+    assert _claim(_app(), world["code"], "correct horse").status_code == 200
 
 
 # ---- the other password forms take no claim code ----

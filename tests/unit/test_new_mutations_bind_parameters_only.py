@@ -48,14 +48,10 @@ def _refused(statements: list[str]) -> list[str]:
     return out
 
 
-@pytest.mark.parametrize("purge", [False, True])
-async def test_every_user_erasure_step_mutates_by_bound_parameters_only(
-    run: Any,
-    purge: bool,
-) -> None:
+async def test_every_user_erasure_step_mutates_by_bound_parameters_only(run: Any) -> None:
     """The user saga end to end: every read answers one row, so every step reaches every
     mutation it can issue, each slice of it included."""
-    await run("user_id", "alice", purge=purge)
+    await run("user_id", "alice")
     mutations = [sql for sql in run.ch.executed if _MUTATION.match(sql)]
     assert len(mutations) > 40  # the stub's rows took every step to its mutations
     assert _refused(mutations) == []
@@ -63,7 +59,7 @@ async def test_every_user_erasure_step_mutates_by_bound_parameters_only(
 
 @pytest.mark.parametrize(
     ("scope_type", "scope_value"),
-    [("namespace", "a"), ("namespace_list", _ns_list(purge=True, external=False))],
+    [("namespace", "a"), ("namespace_list", _ns_list(external=False))],
 )
 async def test_every_namespace_erasure_step_mutates_by_bound_parameters_only(
     run: Any,
@@ -96,7 +92,7 @@ async def test_a_clear_mutates_by_bound_parameters_only(locked: int) -> None:
 
     class _ClearCH(_CH):
         async def query_all(self, sql: str, params: Any = None) -> list[dict[str, Any]]:
-            if "SELECT * FROM loom.memory FINAL" in sql:
+            if "LIMIT {clear_limit:UInt32}" in sql:
                 return []
             return await super().query_all(sql, params)
 
@@ -140,7 +136,9 @@ async def test_the_undeclared_edge_drop_deletes_by_parameters_only(monkeypatch) 
     await edge_links._drop_links_of(
         scope, {_ROW: {"alice", "bob"}}, {_ROW: 1}, ch=ch, op="memory.set"
     )
-    assert ch.executed and all("DELETE FROM" in sql for sql in ch.executed)
+    assert ch.executed and all(
+        "ALTER TABLE loom.entity_edge_rows DELETE" in sql for sql in ch.executed
+    )
     assert not [sql for sql in ch.executed if "SELECT" in sql]
 
 
@@ -189,7 +187,8 @@ async def test_an_orphan_written_again_before_the_delete_keeps_its_links(monkeyp
     await steps_graph.delete_orphan_row_links(
         "o", "namespace", ["ns"], verified_at=datetime(2026, 1, 1), ch=ch
     )
-    assert deleted == [[_ROW], [_ROW]]  # one DELETE per row-link table
+    # one DELETE per table the re-verify checks: the row links and the event refs
+    assert deleted == [[_ROW]] * len(steps_graph.ORPHAN_LINK_TABLES)
 
 
 async def test_the_edge_undo_binds_parameters_only() -> None:

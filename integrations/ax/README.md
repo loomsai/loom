@@ -130,9 +130,10 @@ A stop for the budget still exits 0, so AX reports the task as finished; the run
 ledger is where the stop shows.
 
 A SIGTERM that arrives while the run is still opening stops the task by
-default; if `run.begin` had already reached Loom, that run stays `active`, as
-only MCP session runs are closed for idleness. Complete or cancel it with
-`run.complete` if it matters.
+default; if `run.begin` had already reached Loom, that run stays `active`
+until the server closes it as idle, with outcome `none`
+(`LOOM_RUN_IDLE_CLOSE_SECONDS`, 4 hours by default). Complete or cancel it with
+`run.complete` when the outcome matters.
 
 A cost budget (`budget_usd`) needs a `session_id`, because a run's spend is the
 turns its session made while the run was open. The Claude Code plugin records

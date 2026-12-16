@@ -6,14 +6,17 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from server.core import tenant_slots
+from server.core.hashing import hash_text
 from server.core.vectors.private_first import each
 from server.memory.api.models_search import _MemorySearchHit
-from server.memory.app.search.context import SearchContext
+from server.memory.app.search.context import SearchContext, entities_for
 from server.memory.app.search.scoring import _anchor_rank_score
 from server.memory.app.search.sql import _anchor_pool_where, anchor_pool_sql
 from server.memory.app.search_tag_filter import stamp_row_tags as _stamp_row_tags
 from server.memory.domain.search_sql import agent_filter
 from server.memory.domain.search_types import hit_row_key, row_identity, row_key_of
+from server.observability import degradations
 
 log = logging.getLogger(__package__)
 
@@ -94,14 +97,15 @@ async def _run_anchor_pool(ctx: SearchContext) -> None:
             }
             # identity + `e.run_id = {run_id}` under a run
             where_parts = _anchor_pool_where(input, params)
-            if ctx.effective_entity_filter:
-                params["ents"] = [t.lower() for t in ctx.effective_entity_filter]
+            ents = [t.lower() for t in entities_for(ctx, ns)]
+            if ents:
+                params["ents"] = ents
             if ctx.resolved_dates:
                 params["anchor_dates"] = list(ctx.resolved_dates)
             # OR of the two anchor predicates. If only one is set,
             # the other is dropped at SQL compose time.
             anchor_preds = []
-            if ctx.effective_entity_filter:
+            if ents:
                 anchor_preds.append("hasAny(e.entities, {ents:Array(String)})")
             if ctx.resolved_dates:
                 anchor_preds.append(
@@ -114,12 +118,18 @@ async def _run_anchor_pool(ctx: SearchContext) -> None:
                     "          parseDateTimeBestEffortOrNull(d))) <= 14), "
                     "{anchor_dates:Array(String)})"
                 )
+            if not anchor_preds:
+                return ns, []  # every asked name is hidden here, and no date was resolved
             where_sql = " AND ".join(where_parts) + " AND (" + " OR ".join(anchor_preds) + ")"
-            anchor_sql = anchor_pool_sql(where_sql)
+            anchor_sql = anchor_pool_sql(where_sql, _anchor_limit)
             params["qv"] = ctx.query_vec
+            # A scan of the namespace's vectors, on the request's slot; a refusal drops the
+            # namespace's rows, as any error does.
             try:
-                return ns, await _ch_a.query_all(anchor_sql, params=params)
+                with tenant_slots.vector_scan(input.org):
+                    return ns, await _ch_a.query_all(anchor_sql, params=params)
             except Exception as e:  # noqa: BLE001 — one namespace's anchor pool failure must not fail search
+                degradations.partial("memory.search", "anchor_pool_dropped", e)
                 log.warning("anchor pool fetch failed for ns=%s (non-fatal): %s", ns, e)
                 return ns, []
 
@@ -143,6 +153,7 @@ async def _run_anchor_pool(ctx: SearchContext) -> None:
                         memory_key=mk,
                         memory_type=str(row.get("memory_type") or "semantic"),
                         version=int(row.get("version") or 0),
+                        status=str(row.get("status") or ""),
                         content_excerpt=excerpt,
                         distance=1.0 - sim,
                         similarity=sim,
@@ -158,6 +169,8 @@ async def _run_anchor_pool(ctx: SearchContext) -> None:
                     row.get("tags"),
                 )
                 hit._row_identity = row_identity(row)
+                hit._row_content_sha256 = hash_text(row.get("content_sha256"))
                 ctx.all_hits.append(_stamp_row_owner(hit, row.get("agent"), row.get("scope")))
     except Exception as e:  # noqa: BLE001 — the anchor pool is an optional recall stage
+        degradations.partial("memory.search", "anchor_pool_dropped", e)
         log.warning("anchor-pool stage failed (non-fatal): %s", e)

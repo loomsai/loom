@@ -10,6 +10,11 @@ page (a heading, list, `pre`, table or a second paragraph in a cell) is the
 blocks its cells hold; script, style and other invisible elements are dropped.
 Plain text is paragraphs: a `#` line in a log is not a heading.
 
+HTML's hidden text is lifted out of its block into a paragraph block of its own
+right after it (`attrs.hidden_text`, its reason and its line). What hides it is
+`htmlstyle`'s to say, under the elements as `htmltree` nests them; where the tree
+does not follow the nesting, the artifact says hidden text was not checked.
+
 Pure and I/O-free.
 """
 
@@ -32,6 +37,9 @@ from loom_extractor.artifact import (
     Locator,
     on_python,
 )
+from loom_extractor.hidden import Passages, mark
+from loom_extractor.htmlstyle import has_stylesheet
+from loom_extractor.htmltree import Tree
 from loom_extractor.markdown import (
     LIST_ITEM,
     SETEXT_UNDERLINE,
@@ -46,7 +54,7 @@ from loom_extractor.markdown import (
 
 # Bumped whenever these parsers' output changes, including through the heading,
 # fence and title rules in `markdown`, so a changed artifact is a new one.
-PARSER_VERSION = "2"
+PARSER_VERSION = "3"  # HTML marks hidden text
 
 # A list item that may interrupt a paragraph (CommonMark): a bullet, or an ordered
 # item numbered 1, with text. A wrapped line that starts "2019. The" stays prose.
@@ -280,11 +288,18 @@ _CONTAINERS = {
 }
 
 
+def _lines(data: str, line: int) -> tuple[int, int]:
+    """The lines `data`'s text starts and ends on, `data` starting on `line`."""
+    lead = data[: len(data) - len(data.lstrip())].count("\n")
+    return line + lead, line + data.rstrip().count("\n")
+
+
 @dataclass
 class _Open:
     tag: str
     line: int
     parts: list[str] = field(default_factory=list)
+    passages: Passages = field(default_factory=Passages)  # its hidden text, lifted out
     first_line: int = 0  # the line its first text starts on
     last_line: int = 0  # the line its last text ends on
     containers: int = 0  # containers opened inside it and not closed yet
@@ -297,13 +312,16 @@ class _Open:
         """Its text, each run of spacing one space."""
         return " ".join("".join(self.parts).split())
 
-    def take(self, data: str, line: int) -> None:
-        """Append `data`, which starts on `line`."""
+    def take(self, data: str, line: int, hidden: str = "") -> None:
+        """Append `data`, which starts on `line`, to its text, or with a `hidden`
+        reason to its hidden passages."""
+        first, last = _lines(data, line)
+        if self.passages.add(data, hidden, first, last):
+            return
         self.parts.append(data)
         if data.strip():
-            lead = data[: len(data) - len(data.lstrip())].count("\n")
-            self.first_line = self.first_line or line + lead
-            self.last_line = line + data.rstrip().count("\n")
+            self.first_line = self.first_line or first
+            self.last_line = last
 
     def span(self) -> Locator:
         first = self.first_line or self.line
@@ -487,9 +505,11 @@ class _HTMLBlocks(HTMLParser):
     visible character outside hidden elements lands in a block; `seen` counts
     them for the coverage record."""
 
-    def __init__(self) -> None:
+    def __init__(self, stylesheet: bool) -> None:
         super().__init__(convert_charrefs=True)
         self.acc = Blocks()
+        self.tree = Tree(stylesheet)  # the open elements and their styles
+        self._initial = True  # nothing read yet but comments and spacing: a doctype counts
         # Hidden elements open, by tag: counts, not a stack, so nesting costs
         # nothing per tag (an end tag closes the latest of its kind).
         self._hidden: dict[str, int] = {}
@@ -506,7 +526,19 @@ class _HTMLBlocks(HTMLParser):
             text = self._loose.text()
             if text:
                 self.acc.add("paragraph", text, self._loose.span())
+            self._lift(self._loose)
             self._loose = None
+
+    def _lift(self, o: _Open) -> None:
+        """The hidden passages read in `o`, each a paragraph block after it."""
+        for p in o.passages.read():
+            loc = Locator(line_start=p.first, line_end=max(p.first, p.last))
+            self.acc.add("paragraph", p.text, loc, hidden_text=mark(p.reason, f"line {p.first}"))
+
+    def handle_decl(self, decl: str) -> None:
+        if self._initial and decl[:7].lower() == "doctype":
+            self.tree.doctype(decl)
+        self._initial = False
 
     def close(self) -> None:
         """The end of the document closes whatever is still open."""
@@ -517,11 +549,19 @@ class _HTMLBlocks(HTMLParser):
 
     def _close_table(self) -> None:
         """The table as one block, a row per line and its cells joined by a pipe; its
-        captions and text in no cell are paragraphs before it, in order."""
+        captions and text in no cell are paragraphs before it, in order, and its
+        cells' hidden passages paragraphs after it."""
         t, self._table = self._table, None
         if t is None:
             return
         self._emit_runs(t, cells=False)
+        self._table_block(t)
+        for row in t.rows:
+            for cell in row:
+                self._lift(cell)
+
+    def _table_block(self, t: _Table) -> None:
+        """The table's visible cells as its one block."""
         cells = [c for row in t.rows for c in row if c.first_line]
         texts = [[c.text() for c in row] for row in t.rows]
         if not any(any(r) for r in texts):
@@ -572,6 +612,11 @@ class _HTMLBlocks(HTMLParser):
         o, self._open = self._open, None
         if o is None:
             return
+        self._add_open(o)
+        self._lift(o)
+
+    def _add_open(self, o: _Open) -> None:
+        """A closed block's visible text as its block."""
         raw = "".join(o.parts)
         loc = o.span()
         if o.tag == "pre":
@@ -602,6 +647,7 @@ class _HTMLBlocks(HTMLParser):
             self.hidden_seen = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._initial = False
         if self._hidden.get("head") and tag not in _HEAD_CONTENT and tag != "head":
             self._unhide("head")  # an unclosed <head> ends at the first body element
         if tag in _HIDDEN:
@@ -609,6 +655,7 @@ class _HTMLBlocks(HTMLParser):
             return
         if self._hidden:
             return
+        self.tree.start(tag, attrs)
         if self._table is not None and self._table_start(self._table, tag, attrs):
             return
         if tag == "table":
@@ -695,12 +742,27 @@ class _HTMLBlocks(HTMLParser):
         else:
             t.separate(tag, line)
 
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        """`<x/>`: HTML ignores the slash, so an element that is not void keeps its
+        styles until its own end tag; the blocks read it as opened and closed."""
+        self.handle_starttag(tag, attrs)
+        if tag in _HIDDEN:
+            self._unhide(tag)
+        elif not self._hidden:
+            self._block_end(tag)
+
     def handle_endtag(self, tag: str) -> None:
+        self._initial = False
         if tag in _HIDDEN:
             self._unhide(tag)
             return
         if self._hidden:
             return
+        self.tree.end(tag)
+        self._block_end(tag)
+
+    def _block_end(self, tag: str) -> None:
+        """An end tag's effect on the blocks."""
         if self._table is not None:
             self._table_end(self._table, tag)
             return
@@ -719,6 +781,7 @@ class _HTMLBlocks(HTMLParser):
             self._flush_loose()
 
     def handle_data(self, data: str) -> None:
+        self._initial = self._initial and not data.strip()
         if self._hidden == {"head": 1} and data.strip():
             self._hidden, self.hidden_seen = {}, 0  # text ends an unclosed <head>
         if self._hidden:
@@ -728,27 +791,32 @@ class _HTMLBlocks(HTMLParser):
             return
         self.seen += _visible(data)
         line = self.getpos()[0]
+        hidden = self.tree.text(data)
         if self._table is not None:
             t = self._table
             # Spacing between cells or rows starts no run of text; within one it parts words.
             if data.strip() or t.cell is not None or t.caption is not None or t.loose is not None:
-                t.text_target(line).take(data, line)
+                t.text_target(line).take(data, line, hidden)
         elif self._open is not None:
-            self._open.take(data, line)
+            self._open.take(data, line, hidden)
         elif data.strip():
             if self._loose is None:
                 self._loose = _Open("", line)
-            self._loose.take(data, line)
+            self._loose.take(data, line, hidden)
 
 
-def _html(text: str) -> tuple[list[Block], Coverage, dict[str, object]]:
-    """The page's blocks, their coverage, and its attrs (`title`, the text of its
-    `<title>`, which is no block: a page's name, not its body)."""
-    p = _HTMLBlocks()
+def _html(text: str) -> tuple[list[Block], Coverage, dict[str, object], tuple[str, ...]]:
+    """The page's blocks, their coverage, its attrs (`title`, the text of its
+    `<title>`, which is no block: a page's name, not its body; `hidden_checked`,
+    false where the reader could not follow its styles) and the warnings saying
+    where."""
+    p = _HTMLBlocks(stylesheet=has_stylesheet(text))
     p.feed(text)
     p.close()
     title = " ".join(p.title.split())
     attrs: dict[str, object] = {"title": title} if title else {}
+    attrs["hidden_checked"] = not p.tree.unchecked
+    warnings = tuple(p.tree.unchecked)
     # The visible characters the blocks hold, of those outside hidden elements: a
     # guard against a parser change that loses text, not a measure of loss within
     # a block.
@@ -766,8 +834,9 @@ def _html(text: str) -> tuple[list[Block], Coverage, dict[str, object]]:
                 failed=(Failure("document", f"{p.hidden_seen} characters inside unclosed {tags}"),),
             ),
             attrs,
+            warnings,
         )
-    return p.acc.blocks, Coverage("chars", p.seen, held), attrs
+    return p.acc.blocks, Coverage("chars", p.seen, held), attrs, warnings
 
 
 def extract_text(text: str, fmt: str) -> Artifact:
@@ -778,8 +847,9 @@ def extract_text(text: str, fmt: str) -> Artifact:
     for HTML (an unclosed hidden element's text counted as not read): a guard
     against a parser that drops text."""
     attrs: dict[str, object] = {}
+    warnings: tuple[str, ...] = ()
     if fmt == "html":
-        blocks, coverage, attrs = _html(text)
+        blocks, coverage, attrs, warnings = _html(text)
     else:
         blocks, coverage = (markdown_blocks if fmt == "markdown" else paragraph_blocks)(text)
     return Artifact(
@@ -790,5 +860,6 @@ def extract_text(text: str, fmt: str) -> Artifact:
         parser_version=on_python(PARSER_VERSION) if fmt == "html" else PARSER_VERSION,
         blocks=tuple(blocks),
         coverage=coverage,
+        warnings=warnings,
         attrs=attrs,
     )

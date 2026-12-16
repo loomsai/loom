@@ -79,7 +79,7 @@ def spawned(monkeypatch: pytest.MonkeyPatch) -> _Spawned:
         seen.argv, seen.env = list(argv), dict(env)
         return object()
 
-    async def _result(proc: object, job: Any) -> sandbox.JobResult:
+    async def _result(proc: object, job: Any, secrets: object) -> sandbox.JobResult:
         return sandbox.JobResult(0, b"", b"")
 
     monkeypatch.setattr(sandbox.asyncio, "create_subprocess_exec", _exec)
@@ -93,7 +93,7 @@ def _git_fails_saying(monkeypatch: pytest.MonkeyPatch, said: str) -> None:
     async def _exec(*_argv: str, **_kw: Any) -> object:
         return object()
 
-    async def _result(proc: object, job: Any) -> sandbox.JobResult:
+    async def _result(proc: object, job: Any, secrets: object) -> sandbox.JobResult:
         return sandbox.JobResult(128, b"", said.encode())
 
     monkeypatch.setattr(sandbox.asyncio, "create_subprocess_exec", _exec)
@@ -131,7 +131,7 @@ async def test_a_network_git_job_gets_the_proxy_and_its_credentials_in_its_own_e
     assert config["http.sslCAInfo"] == str(tmp_path / "ca.pem")
     # git takes the last value: ssh, which no HTTP proxy carries, is off for this job
     assert config["protocol.ssh.allow"] == "never"
-    assert spawned.argv == argv
+    assert spawned.argv == [*sandbox.oom_argv(), *argv]
     # the caller's mapping, which a harness environment is built like, is left alone
     assert given == before
 
@@ -379,6 +379,21 @@ async def test_the_password_is_taken_out_of_what_a_job_prints_in_every_spelling(
     assert f"http://{IDENTITY}:".encode() + git_proxy.REDACTED + b"@proxy.example:3128" in (
         done.stdout
     )
+
+
+@pytest.mark.parametrize("token", ["Q", "k9"], ids=["one byte", "two bytes"])
+async def test_a_short_password_is_taken_out_of_the_proxy_header(proxy: Path, token: str) -> None:
+    """The proxy's identity is known, so the whole Basic pair git builds is a spelling,
+    however short the password: git's output is masked, not withheld."""
+    _holds(proxy, token)
+    basic = base64.b64encode(f"{IDENTITY}:{token}".encode())
+    done = await sandbox.run_job(
+        ["echo", f"Proxy-Authorization: Basic {basic.decode()}"],
+        env={"PATH": "/usr/bin:/bin"},
+        timeout_s=30,
+        **gitrepo.remote_access(REMOTE, IDENTITY),
+    )
+    assert done.stdout == b"Proxy-Authorization: Basic " + git_proxy.REDACTED + b"\n"
 
 
 async def test_refs_a_caller_parses_are_left_as_the_remote_sent_them(

@@ -23,6 +23,7 @@ from tests.integration.test_cell_scim_census_live_ch import (
     genuine_cell_processes as genuine_cell_processes,
 )
 from tests.integration.test_cell_scim_census_live_ch import people as people
+from tests.integration.test_cell_scim_census_live_ch import router_dsn as router_dsn
 from tests.integration.test_scim_person_live_ch import People
 from tests.unit.cell_control_owner import owner
 

@@ -44,6 +44,7 @@ except ImportError as e:  # the framework is an optional extra
     ) from e
 
 from loom.integrations._session_protection import _CallbackProtection
+from loom.integrations._stale_signal import stale_signal
 from loom.session_protection import automatic_roots
 from loom.sync import SyncAgent
 
@@ -107,8 +108,9 @@ class LoomKnowledgeRetriever(_LoomRetriever):
     """Document chunks from ``knowledge.search``, one ``Document`` per chunk.
 
     ``page_content`` is the chunk text; ``metadata`` carries ``source_uri``,
-    ``chunk_idx``, ``similarity``, ``section``, ``namespace`` and ``tags``, and
-    the document id is ``<namespace>/<source_uri>#<chunk_idx>``.
+    ``chunk_idx``, ``similarity``, ``section``, ``namespace``, ``tags`` and, when the
+    hit carries them, ``code_state``, ``stale_note`` and ``use_guidance``; the
+    document id is ``<namespace>/<source_uri>#<chunk_idx>``.
     """
 
     client_name = "knowledge"
@@ -145,6 +147,7 @@ class LoomKnowledgeRetriever(_LoomRetriever):
                         "section": hit.section,
                         "namespace": namespace,
                         "tags": list(hit.tags),
+                        **stale_signal(hit),
                     },
                     id=f"{namespace}/{hit.source_uri}#{hit.chunk_idx}",
                 )

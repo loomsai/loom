@@ -42,7 +42,7 @@ def rule(mode="inherit", *, breadth=False, unresolved=False):
 
 class History:
     def __init__(self, *, marked=False, rows=None, error=False):
-        self.rows = [dict(protected_history=int(marked), n=1, total=2)] if rows is None else rows
+        self.rows = [dict(protected_history=int(marked), n=1)] if rows is None else rows
         self.error = error
         self.calls = []
 

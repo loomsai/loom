@@ -148,10 +148,7 @@ def test_insights_query_has_its_own_rate_limit_class() -> None:
 def test_a_reserved_scope_read_refused_for_want_of_grants_is_repairable(
     monkeypatch: pytest.MonkeyPatch, ready: None
 ) -> None:
-    async def canary(_: Any) -> bool:
-        return True
-
-    monkeypatch.setattr(app, "_canary_reads", canary)
+    monkeypatch.setattr(app, "_canary_refusal", _returns(("", "")))
     monkeypatch.setattr(
         app.store, "run_statement", _failing("Code: 497. DB::Exception: Not enough privileges")
     )
@@ -356,16 +353,24 @@ def test_unchecked_analyst_sql_refuses_before_any_connection_or_secret_draw(monk
     assert len(out.err.strip().splitlines()) == 1
 
 
-def test_a_column_grant_in_another_database_is_outside_the_allowlist(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("database", "option", "allowed"),
+    [("other", "", False), ("loom", "", True), ("loom", " WITH GRANT OPTION", True)],
+)
+def test_own_grants_recognizes_columns_in_the_loom_database(
+    monkeypatch: pytest.MonkeyPatch, database: str, option: str, allowed: bool
 ) -> None:
     class _Ch:
         async def query_columns(self, sql: str) -> Any:
-            return ["g"], ["String"], [("GRANT SELECT(org) ON other.memory TO loom_analyst",)]
+            return (
+                ["g"],
+                ["String"],
+                [(f"GRANT SELECT(org) ON {database}.memory TO loom_analyst{option}",)],
+            )
 
     monkeypatch.setattr(app.store, "database", lambda: "loom")
     held = asyncio.run(app.store.own_grants(password="pw", extra={}, ch=_Ch()))
-    assert ("memory", "org") not in held
+    assert (("memory", "org") in held) == allowed
 
 
 def test_analyst_statements_send_no_time_cap_of_their_own() -> None:
@@ -428,18 +433,39 @@ def test_guarded_apply_refusal_is_actionable_without_stdout(monkeypatch, capsys)
     from server.cli import ch_setup
 
     def refuse():
-        raise app.SetupRefused(
-            "ordinary event storage is not confirmed private-free on every writer"
-        )
+        raise app.SetupRefused("row policies Loom did not write are on the analysis tables")
 
     monkeypatch.setattr(ch_setup, "_apply_analyst", refuse)
     args = argparse.Namespace(print_analyst_sql=False, apply_analyst_sql=True, print_sql=False)
     assert ch_setup._cmd_ch_setup(args) == 2
     out = capsys.readouterr()
     assert not out.out
-    assert (
-        out.err.strip() == "✗ ordinary event storage is not confirmed private-free on every writer"
-    )
+    assert out.err.strip() == "✗ row policies Loom did not write are on the analysis tables"
+
+
+def test_guarded_apply_prints_the_access_management_refusal_whole(monkeypatch, capsys):
+    import argparse
+
+    from server.cli import ch_setup
+
+    monkeypatch.setattr(ch_setup, "run_connected", lambda fn, **declared: asyncio.run(fn(None)))
+    monkeypatch.setattr(app, "lease", _NoLease)
+    monkeypatch.setattr(app.store, "secrets_table_exists", _returns(True))
+    monkeypatch.setattr(app.store, "can_manage_access", _returns(False))
+    args = argparse.Namespace(print_analyst_sql=False, apply_analyst_sql=True, print_sql=False)
+    assert ch_setup._cmd_ch_setup(args) == 2
+    assert capsys.readouterr().err.rstrip().endswith("set to a user with access management")
+
+
+def test_ch_setups_analyst_line_prints_the_access_management_refusal_whole(monkeypatch, capsys):
+    from server.cli import ch_setup
+
+    monkeypatch.setattr(ch_setup, "run_connected", lambda fn, **declared: asyncio.run(fn(None)))
+    monkeypatch.setattr(app, "lease", _NoLease)
+    monkeypatch.setattr(app.store, "secrets_table_exists", _returns(True))
+    monkeypatch.setattr(app.store, "can_manage_access", _returns(False))
+    ch_setup._write_analyst()
+    assert capsys.readouterr().out.rstrip().endswith("set to a user with access management)")
 
 
 def test_rewrite_before_the_first_boot_says_to_run_again(
@@ -568,7 +594,7 @@ def test_an_unrefused_probe_is_named_by_the_column_not_the_sql(
 ) -> None:
     # /v1/health shows this text: no SQL, and no database name.
     async def run(sql: str, **_: Any) -> Any:
-        if ".agent_events_private" in sql:
+        if re.search(r"\.agent_events(?:_private)?(?:\s|$)", sql):
             raise RuntimeError("Code: 497. DB::Exception: Not enough privileges")
         if sql.startswith("SELECT count()") and "system." not in sql:
             return [], [], [(1,)] if boundary.CANARY_TABLE in sql else [(0,)]
@@ -751,8 +777,8 @@ def test_a_finding_whose_repair_fails_is_kept(monkeypatch: pytest.MonkeyPatch, r
     monkeypatch.setattr(app.store, "can_manage_access", _returns(True))
     monkeypatch.setattr(app, "_write_under_lease", write)
     asyncio.run(app.reprobe())
-    ready_now, problem, _ = app.analysis_state()
-    assert ready_now is False and problem == "loom_analyst holds grants outside the allowlist"
+    # A server that writes the entities keeps health's default fix.
+    assert app.analysis_state() == (False, "loom_analyst holds grants outside the allowlist", "")
 
 
 def _clean_ran(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1148,7 +1174,10 @@ def test_a_newer_boundary_is_trusted_only_after_its_key_canary(
     async def obsolete(*args: Any, **kwargs: Any) -> Any:
         raise AssertionError("an older replica must not probe a newer catalog's retired grants")
 
-    monkeypatch.setattr(app, "_canary_reads", _returns(canary))
+    refusal = (
+        ("", "") if canary else ("the analyst's policies do not accept this replica's key", "")
+    )
+    monkeypatch.setattr(app, "_canary_refusal", _returns(refusal))
     monkeypatch.setattr(app.store, "own_version", own_version)
     monkeypatch.setattr(app.store, "count_rows", obsolete)
     monkeypatch.setattr(app.store, "read_refused", obsolete)
@@ -1160,6 +1189,109 @@ def test_a_newer_boundary_is_trusted_only_after_its_key_canary(
     else:
         assert result == ("the analyst's policies do not accept this replica's key", True, "")
         assert seen == []
+
+
+_REFUSED_LOGIN = "Code: 516. DB::Exception: loom_analyst: Authentication failed"
+_REFUSED_READ = "Code: 497. DB::Exception: Not enough privileges"
+_REFUSED_LOGIN_PROBLEM = (
+    "ClickHouse refused loom_analyst's login: the user does not exist, or its password is "
+    "not the one this replica holds; a write never changes an existing user's password, so "
+    "drop the user (`DROP USER IF EXISTS loom_analyst`) and the next write creates it"
+)
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        (0, ("the analyst's policies do not accept this replica's key", True, "")),
+        (
+            _REFUSED_LOGIN,
+            (
+                _REFUSED_LOGIN_PROBLEM,
+                True,
+                _REFUSED_LOGIN,
+            ),
+        ),
+        (
+            _REFUSED_READ,
+            (
+                "the canary read as loom_analyst failed with Code 497: a privilege the "
+                "statement needs is missing",
+                True,
+                _REFUSED_READ,
+            ),
+        ),
+    ],
+)
+def test_the_canary_names_why_it_did_not_read(
+    monkeypatch: pytest.MonkeyPatch, ready: None, answer: int | str, expected: tuple
+) -> None:
+    # A missing user, a refused read and a key out of force each have their own fix;
+    # ClickHouse's error line is the detail, which goes to the log only.
+    async def run(sql: str, **_: Any) -> Any:
+        assert boundary.CANARY_TABLE in sql, "the probe stops at a failed canary"
+        if isinstance(answer, str):
+            raise RuntimeError(answer)
+        return [], [], [(answer,)]
+
+    monkeypatch.setattr(app.store, "run_statement", run)
+    assert asyncio.run(app._probe()) == expected
+
+
+def test_a_finding_a_write_repairs_names_the_admin_fix_without_access_management(
+    monkeypatch: pytest.MonkeyPatch, ready: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The write the refused login's text names never comes from this server: an admin's
+    # does. /v1/health shows Loom's own text; ClickHouse's error line goes to the log only.
+    monkeypatch.setattr(app.store, "sealed_secrets", _returns(None))
+    monkeypatch.setattr(app.store, "run_statement", _failing(_REFUSED_LOGIN))
+    monkeypatch.setattr(app.store, "can_manage_access", _returns(False))
+    asyncio.run(app.reprobe())
+    assert app.analysis_state() == (
+        False,
+        f"{_REFUSED_LOGIN_PROBLEM}; LOOM_CH_USER cannot manage access entities, so this "
+        "server never writes the analyst user",
+        "Give LOOM_CH_USER access management (the bundled ClickHouse's loom user has it): "
+        "the next probe writes the analyst user, and later builds keep it current. Or run "
+        "`loom ch-setup --apply-analyst-sql` in a server's environment with LOOM_CH_USER "
+        "and LOOM_CH_PASSWORD set to a user with access management, now and again after "
+        "each upgrade and each change to the insights.query caps: the probe flags neither "
+        "an older stored version nor changed caps, so an upgrade or a caps change can need "
+        "it with no finding.",
+    )
+    _named_in_the_log_only(caplog, app._problem, "Authentication failed")
+
+
+def test_a_finding_no_write_repairs_keeps_its_text_without_access_management(
+    monkeypatch: pytest.MonkeyPatch, ready: None
+) -> None:
+    # Only a write's repair needs access management; this finding names its own cause.
+    _clean_ran(monkeypatch)
+    monkeypatch.setattr(app, "_probe", _returns(("loom_analyst was not refused a read", False, "")))
+    asyncio.run(app.reprobe())
+    assert app.analysis_state() == (False, "loom_analyst was not refused a read", "")
+
+
+@pytest.mark.parametrize("reads", [True, False])
+def test_reprobe_moves_to_a_new_key_only_once_its_canary_reads(
+    monkeypatch: pytest.MonkeyPatch, ready: None, reads: bool
+) -> None:
+    new = (bytes(range(1, 33)), "pw2")
+
+    # The real canary runs: it must sign in with the new pair, not the one held.
+    async def run(sql: str, *, password: str, **_: Any) -> Any:
+        assert boundary.CANARY_TABLE in sql
+        if reads and password == new[1]:
+            return [], [], [(1,)]
+        raise RuntimeError(_REFUSED_LOGIN)
+
+    monkeypatch.setattr(app.store, "sealed_secrets", _returns("sealed"))
+    monkeypatch.setattr(app, "_opened", lambda _: new)
+    monkeypatch.setattr(app.store, "run_statement", run)
+    monkeypatch.setattr(app, "_probe", _returns(("", False, "")))
+    monkeypatch.setattr(app.store, "can_manage_access", _returns(False))
+    asyncio.run(app.reprobe())
+    assert app._loaded == (new if reads else SECRETS)
 
 
 def test_guarded_apply_refuses_a_new_key_beside_a_live_analyst_user(
@@ -1194,6 +1326,6 @@ def test_guarded_apply_cannot_draw_without_access_management(
     monkeypatch.setattr(app.store, "sealed_secrets", _returns(None))
     monkeypatch.setattr(app.store, "can_manage_access", _returns(False))
     monkeypatch.setattr(app, "load_secrets", load)
-    with pytest.raises(app.SetupRefused, match="access-management credentials"):
+    with pytest.raises(app.SetupRefused, match="set to a user with access management"):
         asyncio.run(app.rewrite())
     assert drew == []

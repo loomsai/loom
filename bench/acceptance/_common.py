@@ -20,6 +20,7 @@ for _p in (str(ROOT), str(ROOT / "sdk" / "python")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from loom.ops import spec  # noqa: E402
 from loom.reference_client import ReferenceClient  # noqa: E402
 
 from bench.bench_namespaces import erase_bench_namespaces  # noqa: E402
@@ -304,7 +305,9 @@ def bench_post(client: ReferenceClient) -> Callable[[str, dict[str, Any]], Await
 
     async def post(path: str, body: dict[str, Any]) -> Any:
         op = path.removeprefix("/v1/")
-        r = await client.call(op, body, timeout_s=120.0)
+        # 120 s, or the op's declared timeout where that is longer (an erasure's 300 s).
+        s = spec(op)
+        r = await client.call(op, body, timeout_s=max(120.0, s.client_timeout_s if s else 0))
         if not r.ok:
             raise RuntimeError(f"{op} refused [{r.code}]")
         return r.data

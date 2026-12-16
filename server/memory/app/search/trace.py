@@ -6,11 +6,16 @@ from __future__ import annotations
 from contextlib import nullcontext
 from typing import Any
 
-from server.core import pg
+from server.core import pg, tenant_slots
 from server.core.ch import get_client, sequential_reads
-from server.core.errors import VectorInputTooLargeError
+from server.core.errors import (
+    PastTimeUnsupportedError,
+    ValidationError,
+    VectorInputTooLargeError,
+)
 from server.core.naming import named
 from server.embedding import get_embedder
+from server.embedding.bound import bounded_embed
 from server.memory.api.models_search import (
     SEARCH_ENTITY_FILTER_MAX,
     MemorySearchTraceInput,
@@ -21,12 +26,13 @@ from server.memory.api.models_search import (
     _SearchTraceHit,
     _SearchTraceLogRow,
 )
+from server.memory.app import scan_ceiling
 from server.memory.app.search import pg_validation
-from server.memory.app.search.embed import _bounded_query_embed
 from server.memory.app.search.filters import read_filters
 from server.memory.app.search.query_spelling import embed_query
 from server.memory.app.search.shared_definitions import without_withheld_definitions
 from server.memory.app.search.vector_legs import _plane_fields, _stamp_row_fields
+from server.memory.domain.search_sql import reads_whole_namespace
 
 
 async def handle_memory_search_trace(input: MemorySearchTraceInput) -> Any:
@@ -39,14 +45,36 @@ async def handle_memory_search_trace(input: MemorySearchTraceInput) -> Any:
     from server.memory.app.retrieval import SearchQuery, vector_search_trace
     from server.observability.otel import traced
 
+    sent = [
+        name
+        for name in ("known_as_of", "as_of", "stated_dates_only")
+        if getattr(input, name) not in (None, False)
+    ]
+    if sent:
+        raise PastTimeUnsupportedError(
+            f"memory.search_trace does not take {', '.join(sent)}: it scores the vector leg "
+            "over today's rows. Send memory.search with the time field for the hits of "
+            "another time, or trace today's search without it."
+        )
+    if input.reviewed_only:
+        # The trace scores the vector leg alone and runs no review check.
+        raise ValidationError("reviewed_only is not served by memory.search_trace")
+    if input.since is not None or input.until is not None:
+        # Nor the date check, which dates a row by its head: the copies the leg reads would
+        # trace rows memory.search drops, and leave out rows it serves.
+        raise ValidationError("since and until are not served by memory.search_trace")
     if len(input.entity_filter) > SEARCH_ENTITY_FILTER_MAX:
         raise VectorInputTooLargeError("entity_filter accepts at most 64 raw names")
     input, _ = pin_read_filters(input, current_auth())
     input = input.model_copy(update={"run_id": named(input.run_id)})
+    if reads_whole_namespace(input):
+        scan_ceiling.refuse_search(input.org, input.namespace)
+    # The org's scan share is checked before the query embedding.
+    tenant_slots.check_vector_scan(input.org)
     embedder = get_embedder()
     with traced("embed.compute.query", model=embedder.model_name):
         query_vec, spellings = await embed_query(
-            lambda text: _bounded_query_embed(embedder, text),
+            lambda text: bounded_embed(embedder, text),
             input.query,
             input,
             embedder.model_name,
@@ -54,8 +82,9 @@ async def handle_memory_search_trace(input: MemorySearchTraceInput) -> Any:
 
     entity_filter_lower = [t.lower() for t in (input.entity_filter or [])]
 
-    # At the barrier a search waits at, read sequentially after a wait, as a search does.
-    sequential = await pg_validation.admit(input.org, [input.namespace])
+    # At the barrier a search waits at, read sequentially when the barrier says so, and
+    # name a parked write, as a search does.
+    sequential = await pg_validation.admit(input.org, [input.namespace], parked="heads")
     with (
         traced("ch.query.memory_embeddings", op="search_trace"),
         sequential_reads() if sequential else nullcontext(),
@@ -103,9 +132,9 @@ async def handle_memory_search_trace(input: MemorySearchTraceInput) -> Any:
 async def _served(input: MemorySearchTraceInput, hits: list[Any]) -> list[Any]:
     """The hits the Postgres authority still serves, checked as memory.search checks its
     own (`pg_validation`); all of them under the ClickHouse authority. The probes carry
-    only what the check reads: source, namespace, key, type, version and identity. A
-    replay (`as_of`) is served as it read, as memory.search serves one."""
-    if not pg.enabled() or input.as_of is not None:
+    only what the check reads: source, namespace, key, type, version, identity and the
+    row's content hash."""
+    if not pg.enabled():
         return hits
     probes = [
         _stamp_row_fields(
@@ -125,7 +154,7 @@ async def _served(input: MemorySearchTraceInput, hits: list[Any]) -> list[Any]:
     return [h for h, s in zip(hits, stale, strict=True) if not s]
 
 
-async def _reader_actors(org: str, me: str) -> list[str]:
+async def reader_actors(org: str, me: str) -> list[str]:
     """Every actor spelling of the caller's principal: `me`, plus the same kind over each
     spelling the directory ties to the subject (login handle and verified email,
     auth.aliases — the rule grants fold by), so one person reads one history."""
@@ -144,12 +173,23 @@ async def _reader_actors(org: str, me: str) -> list[str]:
     return list(dict.fromkeys([me, *(actor_for(s, is_service_account=sa) for s in spellings)]))
 
 
+def _empty_reason(*, admin: bool) -> str:
+    """Why an answer holds no rows. It reads the deployment's setting and the caller's
+    own role, never the table: a reader gets the same reason whether or not other
+    principals searched. The setting is checked first, as the cause whoever asks."""
+    from server.settings import settings
+
+    if not settings.search_trace_log_enabled:
+        return "log_off"
+    return "" if admin else "own_rows_only"
+
+
 async def handle_memory_search_trace_log(input: SearchTraceLogInput) -> SearchTraceLogOutput:
     """Read the per-query recall telemetry (loom.search_trace_log) for a
     namespace: query text, returned keys+scores, abstain/risk, latency. Lets a
     caller correlate recalled memories to downstream outcomes over the wire,
-    without direct ClickHouse access. Requires LOOM_SEARCH_TRACE_LOG_ENABLED
-    (else the table is empty)."""
+    without direct ClickHouse access. Rows are recorded only under
+    LOOM_SEARCH_TRACE_LOG_ENABLED; an empty answer says why in `empty_reason`."""
     where = [
         "org = {org:String}",
         "namespace = {ns:String}",
@@ -168,10 +208,11 @@ async def handle_memory_search_trace_log(input: SearchTraceLogInput) -> SearchTr
     from server.memory.app.provenance import writer_actor
     from server.operations.base import Role
 
-    if not await row_in_scope(input.org, input.namespace, Role.ADMIN):
-        actors = await _reader_actors(input.org, writer_actor())
+    admin = await row_in_scope(input.org, input.namespace, Role.ADMIN)
+    if not admin:
+        actors = await reader_actors(input.org, writer_actor())
         if not actors:
-            return SearchTraceLogOutput(rows=[])
+            return SearchTraceLogOutput(rows=[], empty_reason=_empty_reason(admin=False))
         where.append("actor IN {actors:Array(String)}")
         params["actors"] = actors
     if named(input.agent, wildcard=True):
@@ -210,5 +251,6 @@ async def handle_memory_search_trace_log(input: SearchTraceLogInput) -> SearchTr
                 operation=str(r.get("operation") or ""),
             )
             for r in rows
-        ]
+        ],
+        empty_reason="" if rows else _empty_reason(admin=admin),
     )

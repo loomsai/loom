@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from server.code.domain.extract.lang_reference import UNEMBEDDED_BY_DESIGN, UNEMBEDDED_EMBED_EXCLUDE
 from server.insights.app import provider_rebuild_batch
 from server.insights.app.provider_rebuild_batch import (
     PASSAGE_TABLES,
@@ -125,6 +126,23 @@ async def test_code_uses_context_and_falls_back_to_content(target):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("table", ["code_chunks", "code_summaries"])
+async def test_a_code_row_unembedded_by_design_is_staged_without_a_vector(table, target):
+    """A reference fixture or an `embed_exclude` path keeps its marker under the new model."""
+    marked = [
+        {**row_for(table), "embedding": [], "embedding_dim": 0, "embed_last_error": marker}
+        for marker in (UNEMBEDDED_BY_DESIGN, UNEMBEDDED_EMBED_EXCLUDE)
+    ]
+    out = (await rebuild_batch(table, [row_for(table), *marked], target)).rows
+    target.embed_many.assert_awaited_once()
+    assert [r["embedding_dim"] for r in out] == [2, 0, 0]
+    assert [r.get("embed_last_error", "") for r in out[1:]] == [
+        UNEMBEDDED_BY_DESIGN,
+        UNEMBEDDED_EMBED_EXCLUDE,
+    ]
+
+
+@pytest.mark.asyncio
 async def test_a_knowledge_chunk_embeds_its_context_before_its_text_as_its_write_did(target):
     contextual = row_for("chunks")
     raw = {**contextual, "context": ""}
@@ -187,7 +205,7 @@ async def test_invalid_provider_output_cannot_be_published(target, vectors, code
 
 
 @pytest.mark.asyncio
-async def test_provider_failure_is_safe_and_does_not_modify_source(target):
+async def test_provider_failure_is_safe_and_does_not_modify_source(target, caplog):
     target.embed_many.side_effect = RuntimeError("provider body containing a secret")
     row = row_for("chunks")
     before = deepcopy(row)
@@ -195,6 +213,27 @@ async def test_provider_failure_is_safe_and_does_not_modify_source(target):
         await rebuild_batch("chunks", [row], target)
     assert str(error.value) == "embedding_provider_failed"
     assert row == before
+    # The log names the provider error's type for the operator, never its text.
+    assert "rebuild batch (builtins.RuntimeError)" in caplog.text
+    assert "secret" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_raw_targets_failure_logs_the_providers_own_type(caplog):
+    import httpx
+
+    from server.insights.app.provider_rebuild_target import RebuildEmbedder
+
+    async def fetch(text):
+        response = httpx.Response(401, text="key sk-secret refused")
+        raise httpx.HTTPStatusError(
+            "401 with sk-secret", request=httpx.Request("POST", "http://p"), response=response
+        )
+
+    with pytest.raises(RebuildBatchError):
+        await rebuild_batch("chunks", [row_for("chunks")], RebuildEmbedder("model", 2, fetch))
+    assert "rebuild batch (httpx.HTTPStatusError)" in caplog.text
+    assert "secret" not in caplog.text
 
 
 @pytest.mark.asyncio

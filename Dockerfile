@@ -10,7 +10,7 @@ WORKDIR /build
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     && rm -rf /var/lib/apt/lists/*
-COPY pyproject.toml uv.lock README.md ./
+COPY pyproject.toml uv.lock README.md hatch_build.py ./
 COPY server ./server
 COPY sdk ./sdk
 # [lemma] (lemmagen3) ships in the image: it is the lexical leg's English
@@ -19,7 +19,7 @@ COPY sdk ./sdk
 # `pip install -e .` without a compiler).
 # [aws] (boto3) ships in the image for `loom export-analytics` and for
 # LOOM_DOCUMENT_OBJECT_STORE=s3 (document originals in a bucket).
-# [code] extras (tree-sitter, numpy) ship in the image: the code-plane
+# [code] extras (tree-sitter) ship in the image: the code-plane
 # workers and the async code.refresh path lazy-import them at runtime,
 # so a plain "." install boots green and then crashes on first ingest.
 # [local-embedder] (fastembed plus onnxruntime) ships in the image: the
@@ -101,6 +101,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && sha256sum -c /tmp/node.txz.sha256 \
     && mkdir -p /usr/local/node && tar -C /usr/local/node --strip-components=1 -xJf /tmp/node.txz && rm /tmp/node.txz /tmp/node.txz.sha256
 ENV PATH=/usr/local/node/bin:$PATH
+# The npm the Node tarball bundles carries cross-spawn 7.0.6, which has a critical
+# fixed CVE the release scan refuses, so a pinned npm replaces it: this one bundles no
+# cross-spawn. The server still runs `npm ci` (the TypeScript tier). A new NPM_VERSION
+# needs the sha256 of its registry tarball too. Scorecard flags any `npm install`, even
+# of a checked tarball, so the step unpacks the tarball, which bundles npm's
+# dependencies, into lib/node_modules/npm, where Node's bin/npm and bin/npx point.
+ARG NPM_VERSION=11.21.3
+ARG NPM_SHA256=ee5fc68e724c4bdba38db9d96d9c661d4e736e4be7001ae44d2fbbaa52159514
+RUN curl -fsSL --connect-timeout 20 --retry 5 --retry-all-errors --retry-delay 3 "https://registry.npmjs.org/npm/-/npm-${NPM_VERSION}.tgz" -o /tmp/npm.tgz \
+    && printf '%s  /tmp/npm.tgz\n' "${NPM_SHA256}" | sha256sum -c - \
+    && rm -rf /usr/local/node/lib/node_modules/npm && mkdir /usr/local/node/lib/node_modules/npm \
+    && tar -C /usr/local/node/lib/node_modules/npm --strip-components=1 -xzf /tmp/npm.tgz && rm /tmp/npm.tgz \
+    && test "$(npm --version)" = "${NPM_VERSION}"
 COPY scripts/install-code-toolchains.sh /tmp/install-code-toolchains.sh
 COPY scripts/code-toolchains /tmp/code-toolchains
 RUN LOOM_CODE_TOOLCHAIN_PREFIX=/usr/local/node sh /tmp/install-code-toolchains.sh \
@@ -134,6 +147,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
          && chmod 0755 /out/bin/scip-clang; \
        fi
 
+# JDK 21, Maven and scip-java for the JVM compiler tier's harness
+# (scripts/scip_harness/run_jvm_delta.sh), pinned and checked by
+# scripts/install-jvm-toolchain.sh against the checksums in
+# scripts/code-toolchains/jvm-toolchain.env; TARGETARCH picks the JDK.
+FROM python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1 AS jvm-builder
+ARG TARGETARCH
+COPY scripts/install-jvm-toolchain.sh /tmp/jvm/install-jvm-toolchain.sh
+COPY scripts/code-toolchains/jvm-toolchain.env /tmp/jvm/code-toolchains/jvm-toolchain.env
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && bash /tmp/jvm/install-jvm-toolchain.sh --prefix /opt/loom-jvm --arch "${TARGETARCH:-amd64}"
+
 FROM python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1
 # git: the code_ingest worker and async code.refresh maintain the bare
 # repo mirror (fetch + cat-file) by shelling out to git. Mounted repos are
@@ -143,19 +168,19 @@ FROM python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0
 # the compiler tiers run inside it). It needs user namespaces, which Docker's
 # default seccomp profile blocks: see "Repository-job sandbox" in
 # docs/operations/code-index-operations.md for the container options.
-# clang 21, lld, the llvm tools, cmake and ninja: the C++ tier's CMake configure
+# clang 22, lld, the llvm tools, cmake and ninja: the C++ tier's CMake configure
 # (plain http: apt checks the signature against the pinned key).
 COPY --from=cpp-builder /out/llvm.gpg /usr/share/keyrings/llvm.gpg
-RUN echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/trixie/ llvm-toolchain-trixie-21 main" \
+RUN echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/trixie/ llvm-toolchain-trixie-22 main" \
       >/etc/apt/sources.list.d/llvm.list \
     && apt-get update && apt-get install -y --no-install-recommends \
     bubblewrap \
     ca-certificates \
-    clang-21 \
+    clang-22 \
     cmake \
     git \
-    lld-21 \
-    llvm-21 \
+    lld-22 \
+    llvm-22 \
     ninja-build \
     xz-utils \
     && rm -rf /var/lib/apt/lists/* \
@@ -177,23 +202,23 @@ COPY --from=go-builder /usr/local/bin/scip-go /usr/local/bin/scip-go
 # so code_scip_ts_delta can run in the workers container (a repository's
 # TypeScript compiler tier refreshes per merge instead of by a host-side run)
 COPY --from=node-builder /usr/local/node /usr/local/node
-ENV PATH=/opt/venv/bin:/usr/local/node/bin:/usr/local/go/bin:$PATH GOFLAGS=-mod=mod GOMODCACHE=/app/var/gomodcache GOCACHE=/app/var/gocache
+# java, javac, jar, mvn and scip-java on PATH for the JVM harness
+COPY --from=jvm-builder /opt/loom-jvm /opt/loom-jvm
+ENV PATH=/opt/venv/bin:/usr/local/node/bin:/usr/local/go/bin:/opt/loom-jvm/bin:$PATH GOFLAGS=-mod=mod GOMODCACHE=/app/var/gomodcache GOCACHE=/app/var/gocache
 COPY server ./server
 COPY sdk ./sdk
 # Schema migrations: the `/v1/admin/schema.status` endpoint reads these
 # at runtime to compute expected-vs-present table drift. Without them
 # the endpoint flags every existing table as "extra".
 COPY schemas ./schemas
-# The assistant's agent definition, which a boot seeds into the LibreChat beside it.
-COPY integrations/librechat/agent.yaml ./integrations/librechat/agent.yaml
 # The compiler-tier workers (code_scip_delta, code_scip_go_delta,
 # code_scip_ts_delta, code_scip_py_delta) shell out to scripts/scip_harness/run_*.sh resolved
 # relative to server/ — without this COPY every in-container pass reports the
 # harness missing, whatever toolchain the image carries.
 COPY scripts/scip_harness ./scripts/scip_harness
 COPY scripts/serve.sh ./scripts/serve.sh
-# code.calibrate reads its probe corpus from bench/fixtures at a path
-# hard-coded relative to the handler — without this COPY the op 422s
+# code.calibrate reads its probe corpus from bench/fixtures
+# (server.core.paths.CODE_CALIBRATION_PROBES): without this COPY the op 422s
 # in-container ("probe corpus missing").
 COPY bench/fixtures ./bench/fixtures
 # mentor.guide serves the agent guide (SKILL.md, reference.md) from here.
@@ -248,6 +273,7 @@ HEALTHCHECK --interval=10s --timeout=5s --start-period=900s --retries=3 \
 # The web tier: scripts/serve.sh says how it starts and stops. On SIGTERM Loom
 # answers not-ready for LOOM_SHUTDOWN_READY_DELAY_S (15 s) while it serves, uvicorn
 # then waits at most LOOM_GRACEFUL_SHUTDOWN_S (10 s) for in-flight requests, the
-# lifespan drains take at most 40 s (server/boot.py SHUTDOWN_DRAIN_BUDGET_S), and
-# participant retirement runs last: compose's stop_grace_period is 75 s.
+# lifespan drains take at most 40 s (server/core/instances.py
+# SHUTDOWN_DRAIN_BUDGET_S), and participant retirement runs last: compose's
+# stop_grace_period is 75 s.
 CMD ["/app/scripts/serve.sh"]

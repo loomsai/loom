@@ -36,7 +36,7 @@ async def test_enrichment_skipped_when_principal_cannot_read_memory_namespace(
         raise AssertionError("memory.search must not run for an unauthorized principal")
 
     monkeypatch.setattr("server.memory.app.search.handle_memory_search", _boom)
-    assert (await ca._inject_memory_context("why?")).items == ()
+    assert (await ca._inject_memory_context("why?", "o")).items == ()
 
 
 @pytest.mark.asyncio
@@ -53,7 +53,7 @@ async def test_enrichment_runs_when_authorized(bound, monkeypatch) -> None:
         )
 
     monkeypatch.setattr("server.memory.app.search.handle_memory_search", fake_search)
-    memory = await ca._inject_memory_context("why?")
+    memory = await ca._inject_memory_context("why?", "o")
     assert memory.items == (("k", "because A double-freed", ""),)  # no tags read
 
 

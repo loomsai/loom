@@ -39,6 +39,7 @@ def _ctx() -> SimpleNamespace:
         query_vec=[0.1],
         pool_top_k=5,
         effective_entity_filter=None,
+        entity_filter_by_ns={},
     )
 
 

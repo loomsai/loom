@@ -5,11 +5,11 @@ import { ButtonGroup } from "@clickhouse/click-ui/ButtonGroup";
 import { Table } from "@clickhouse/click-ui/Table";
 import { useStore } from "../../lib/state";
 import { callReason } from "../../lib/callReason";
-import { useNamespaceRoleRead } from "../../lib/namespaceRole";
+import { NO_NAMESPACE_PICKED, useNamespaceRoleRead } from "../../lib/namespaceRole";
 import { ForgetMemoriesDialog } from "../../flows/ForgetMemoriesDialog";
 import { RowMenu } from "../../components/ui/RowMenu";
 import { listConnectedAgents, type ConnectedAgentRow } from "../../api";
-import { parseChTime } from "../../lib/format";
+import { parseChTime } from "../../lib/chTime";
 import { AgentBadge } from "../../components/AgentBadge";
 import { ListState } from "../../components/ui/ListState";
 import { ListTime } from "../../components/ui/ListTime";
@@ -61,7 +61,12 @@ export function Agents() {
   const whoami = useStore((s) => s.whoami);
   const roleRead = useNamespaceRoleRead(identity?.namespace);
   // Forget stays in each row's menu for a role that cannot call it, with the role it needs.
-  const forgetReason = identity ? callReason("memory.clear", roleRead, whoami, identity.namespace) : null;
+  // memory.clear names the picked namespace: with none picked there is nothing to clear.
+  const forgetReason = !identity
+    ? null
+    : identity.namespace
+      ? callReason("memory.clear", roleRead, whoami, identity.namespace)
+      : NO_NAMESPACE_PICKED;
   const [forget, setForget] = useState<string | null>(null);
   // A reason that appears while the dialog is open closes it, so nothing is sent below the gate.
   useEffect(() => {
@@ -193,7 +198,9 @@ export function Agents() {
                         name={r.agent}
                         items={[
                           {
-                            label: `Forget its memories in ${identity.namespace}`,
+                            label: identity.namespace
+                              ? `Forget its memories in ${identity.namespace}`
+                              : "Forget its memories",
                             icon: "trash",
                             danger: true,
                             reason: forgetReason,

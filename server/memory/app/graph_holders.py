@@ -1,37 +1,88 @@
 """Which rows hold a value, an edge or a fact now: the reads every graph write and
-repair fences on. They read `loom.memory`. Under the Postgres authority a first
-`memory.set` answers at its commit, so a fence of that write (its entity projection)
-first waits for its publication, up to its lease (`pg_batch.own_write_published`); every
-other row is read as ClickHouse holds it, as on a write whose publication is pending."""
+repair fences on. A fence on named values reads the authority's heads; the joins to
+triple links read `loom.memory` after the request's own publication
+(`pg_publish.own_write_published`). docs/architecture/storage-authority.md, "Publication",
+says what each sees between a commit and its publication."""
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import Any, NamedTuple
 
+from server.core import pg
 from server.core.datetimes import naive_utc_now, parse_iso_dt
 from server.core.repo_base import query_all_sliced
 from server.memory.domain import triples_follow_rows as tfr
 from server.memory.domain.temporal_sql import (
     EDGE_HOLDS_VALUE_SQL,
     GRAPH_HOLDER_SQL,
+    HOLDS_VALUE_SQL,
     LIVE_STATUSES,
+    VALUE_STATUSES,
+    edge_holder_sql,
 )
-from server.memory.store.pg_batch import own_write_published
+from server.memory.store import pg_memory
+from server.memory.store.pg_publish import own_write_published
+from server.memory.store.sql import final_sql, heads_sql
 
 log = logging.getLogger(__name__)
 
 
-def holds_graph_facts(row: Mapping[str, Any]) -> bool:
-    """`GRAPH_HOLDER_SQL` for a row in hand: live, not deleted, not ended, not 'high'."""
+def holds_edges(row: Mapping[str, Any]) -> bool:
+    """`EDGE_HOLDER_SQL` for a row in hand: live, not deleted, not ended."""
     if row.get("status") not in LIVE_STATUSES or row.get("tombstoned_at") is not None:
         return False
     ends = [parse_iso_dt(row.get(c)) for c in ("expires_at", "valid_to")]
-    if any(end is not None and end <= naive_utc_now() for end in ends):
-        return False
-    return row.get("sensitivity") != "high"
+    return not any(end is not None and end <= naive_utc_now() for end in ends)
+
+
+def holds_graph_facts(row: Mapping[str, Any]) -> bool:
+    """`GRAPH_HOLDER_SQL` for a row in hand: `holds_edges`, and not 'high'."""
+    return holds_edges(row) and row.get("sensitivity") != "high"
+
+
+def edge_holds_value(row: Mapping[str, Any]) -> bool:
+    """`EDGE_HOLDS_VALUE_SQL` for a row in hand: not deleted and not retired."""
+    return row.get("tombstoned_at") is None and row.get("status") in VALUE_STATUSES
+
+
+def holds_value(row: Mapping[str, Any]) -> bool:
+    """`HOLDS_VALUE_SQL` for a row in hand: `edge_holds_value`, and not 'high'."""
+    return edge_holds_value(row) and row.get("sensitivity") != "high"
+
+
+class HolderTest(NamedTuple):
+    """One test of whether a row holds a value, twice: as SQL over `loom.memory` with its
+    parameters, and as Python over a head in hand."""
+
+    sql: str
+    params: dict[str, Any]
+    holds: Callable[[Mapping[str, Any]], bool]
+
+
+# May hold graph facts (`GRAPH_HOLDER_SQL`).
+GRAPH_FACTS = HolderTest(GRAPH_HOLDER_SQL, {}, holds_graph_facts)
+# Holds its value and is not 'high' (`HOLDS_VALUE_SQL`).
+HOLDS_VALUE = HolderTest(HOLDS_VALUE_SQL, {}, holds_value)
+
+
+def edge_holder(entities: Sequence[str]) -> HolderTest:
+    """`edge_holder_sql` of `entities` as a `HolderTest`: a 'high' row holds the edges
+    between them only while it names every one."""
+    if not entities:
+        return HOLDS_VALUE
+    sql, params = edge_holder_sql(entities)
+    named = set(entities)
+
+    def holds(row: Mapping[str, Any]) -> bool:
+        if not edge_holds_value(row):
+            return False
+        return row.get("sensitivity") != "high" or named <= set(row.get("entities") or ())
+
+    return HolderTest(sql, params, holds)
 
 
 def as_text(raw: Any) -> str:
@@ -107,14 +158,13 @@ async def rows_holding(
     versions: list[tuple[str, str]],
     *,
     ch: Any,
-    holder: tuple[str, dict[str, Any]] = (GRAPH_HOLDER_SQL, {}),
+    holder: HolderTest = GRAPH_FACTS,
     key: tuple[str, str, str, str] | None = None,
 ) -> set[str]:
     """Of `versions`, (memory_id, content_sha256) pairs, the ids of the rows whose
-    current value is still that version and that pass `holder` (a test and its
-    parameters): by default GRAPH_HOLDER_SQL (may hold graph facts), or a weaker test
-    such as HOLDS_VALUE_SQL (not deleted, retired or 'high') or one `edge_holder_sql`
-    builds. `key` as `versions_held`."""
+    current value is still that version and that pass `holder`: by default GRAPH_FACTS
+    (may hold graph facts), or a weaker test such as HOLDS_VALUE (not deleted, retired or
+    'high') or one `edge_holder` builds. `key` as `versions_held`."""
     held = await versions_held(org, namespace, versions, ch=ch, holder=holder, key=key)
     return {memory_id for memory_id, _ in held}
 
@@ -125,22 +175,23 @@ async def versions_held(
     versions: list[tuple[str, str]],
     *,
     ch: Any,
-    holder: tuple[str, dict[str, Any]] = (GRAPH_HOLDER_SQL, {}),
+    holder: HolderTest = GRAPH_FACTS,
     key: tuple[str, str, str, str] | None = None,
 ) -> set[tuple[str, str]]:
     """`rows_holding`, answered by version: the pairs still current. A row revised
     twice in one write is asked about both values and holds only one. `key` (agent,
     user_id, session_id, memory_key), when every version is of that one row, narrows
-    the read to it through the table's sort key, as `memory.get_by_id` does."""
+    the read to it through that row's key on either authority."""
     if not versions:
         return set()
-    await own_write_published()
-    holder_sql, holder_params = holder
+    if pg.enabled():
+        heads = await pg_memory.heads_at_values(org, namespace, versions, key=key)
+        return {(h["memory_id"], h["content_sha256"]) for h in heads if holder.holds(h)}
     params: dict[str, Any] = {
         "org": org,
         "ns": namespace,
         "versions": sorted(set(versions)),
-        **holder_params,
+        **holder.params,
     }
     prewhere = ""
     if key is not None:
@@ -154,7 +205,7 @@ async def versions_held(
         {prewhere}
         WHERE org = {{org:String}} AND namespace = {{ns:String}}
           AND (memory_id, content_sha256) IN {{versions:Array(Tuple(UUID, String))}}
-          AND {holder_sql}
+          AND {holder.sql}
         SETTINGS select_sequential_consistency = 1
         """,
         params=params,
@@ -171,7 +222,16 @@ async def edge_holders(
     a high row still names its entities."""
     if not versions:
         return {}
-    await own_write_published()
+    if pg.enabled():
+        heads = await pg_memory.heads_at_values(org, namespace, versions)
+        return {
+            (h["memory_id"], h["content_sha256"]): (
+                str(h["sensitivity"]),
+                {str(e) for e in h["entities"]},
+            )
+            for h in heads
+            if edge_holds_value(h)
+        }
     found = await ch.query_all(
         f"""
         SELECT DISTINCT toString(memory_id) AS id, toString(content_sha256) AS sha,
@@ -198,6 +258,16 @@ class Holder(NamedTuple):
     updated_at: datetime
 
 
+class LiveHolders(NamedTuple):
+    """What `live_holders` answers. `owed`: the links its caller may write, one at the
+    row's current value for each triple a row carries from a value it was revised from
+    and does not link at that value, with the row's sort key and the kind (`inferred`)
+    of the link it carries."""
+
+    holders: dict[tfr.Triple, set[Holder]]
+    owed: list[tfr.RowLink]
+
+
 async def stated_by_live_rows(
     org: str,
     namespace: str,
@@ -210,7 +280,7 @@ async def stated_by_live_rows(
     stated for its current value, or carried from a value it was revised from
     (`tfr.carried`). `rows` (ids) limits the rows asked; without it, rows with no
     row links of their own count too (`held_by_unlinked_rows`)."""
-    return frozenset(await live_holders(org, namespace, triples, ch=ch, rows=rows))
+    return frozenset((await live_holders(org, namespace, triples, ch=ch, rows=rows)).holders)
 
 
 async def live_holders(
@@ -220,18 +290,26 @@ async def live_holders(
     *,
     ch: Any,
     rows: list[str] | None = None,
-) -> dict[tfr.Triple, set[Holder]]:
-    """`stated_by_live_rows`, with the rows holding each triple."""
+    two_step: bool = False,
+) -> LiveHolders:
+    """`stated_by_live_rows`, with the rows holding each triple and the links owed for
+    what they carry (`LiveHolders`). `two_step` reads the heads of the linked rows in two
+    steps by sort key (`heads_sql`), as the relink pass does for its `rows`; a write
+    reads them in one."""
     if not triples:
-        return {}
+        return LiveHolders({}, [])
     await own_write_published()
     only_rows = "AND memory_id IN {rows:Array(UUID)}" if rows is not None else ""
+    columns = "memory_id, content_sha256, value, updated_at, agent, user_id, session_id, memory_key"
+    of_links = "memory_id IN (SELECT memory_id FROM links)"
+    holding = f"{of_links} AND {GRAPH_HOLDER_SQL}"
+    live = heads_sql(columns, of_links, holding) if two_step else final_sql(columns, holding)
     # A parameter's worth of triples at a time: long names make a long list.
-    found = await query_all_sliced(
+    links = query_all_sliced(
         ch,
         f"""
         WITH links AS (
-            SELECT memory_id, content_sha256, subject, relation, object
+            SELECT memory_id, content_sha256, subject, relation, object, inferred
             FROM loom.entity_triple_rows
             WHERE org = {{org:String}} AND namespace = {{ns:String}}
               AND (subject, relation, object) IN {{triples:Array(Tuple(String, String, String))}}
@@ -239,21 +317,27 @@ async def live_holders(
         )
         SELECT toString(l.memory_id) AS id, toString(m.content_sha256) AS current,
                toString(l.content_sha256) AS sha, m.value AS value,
-               m.updated_at AS updated_at,
+               m.updated_at AS updated_at, l.inferred AS inferred,
+               m.agent AS agent, m.user_id AS user_id, m.session_id AS session_id,
+               m.memory_key AS memory_key,
                l.subject AS subject, l.relation AS relation, l.object AS object
         FROM links AS l
-        INNER JOIN (
-            SELECT memory_id, content_sha256, value, updated_at
-            FROM loom.memory FINAL
-            WHERE org = {{org:String}} AND namespace = {{ns:String}}
-              AND memory_id IN (SELECT memory_id FROM links)
-              AND {GRAPH_HOLDER_SQL}
+        INNER JOIN ({live}
         ) AS m ON l.memory_id = m.memory_id
         SETTINGS select_sequential_consistency = 1
         """,
         {"org": org, "ns": namespace, "triples": triples, "rows": rows or []},
         "triples",
     )
+    # The rows with no link of their own are read beside the links: neither read
+    # waits on the other.
+    unlinked: dict[tfr.Triple, set[Holder]] = {}
+    if rows is None:
+        found, unlinked = await asyncio.gather(
+            links, _unlinked_holders(org, namespace, triples, ch=ch)
+        )
+    else:
+        found = await links
     # A link to the row's current value holds; one to a value the row was revised
     # from is judged against the value it has now.
     held: dict[tfr.Triple, set[Holder]] = {}
@@ -272,19 +356,41 @@ async def live_holders(
                 "updated_at": f["updated_at"],
             }
             hashes.setdefault(mid, {}).setdefault(triple, set()).add(str(f["sha"]))
-    if rows is None:
-        for triple, holders in (await _unlinked_holders(org, namespace, triples, ch=ch)).items():
-            held.setdefault(triple, set()).update(holders)
+    for triple, holders in unlinked.items():
+        held.setdefault(triple, set()).update(holders)
     if not heads:
-        return held
+        return LiveHolders(held, [])
     stated_now = await _stated_links(org, namespace, list(heads.values()), ch=ch)
     holds = await carried_by(org, namespace, list(heads.values()), stated_now, hashes, ch=ch)
-    for mid, carried in holds.items():
+    for mid, kept in holds.items():
         head = heads[mid]
-        for triple in carried:
+        for triple in kept:
             holder = Holder(mid, str(head["content_sha256"]), head["updated_at"])
             held.setdefault(triple, set()).add(holder)
-    return held
+    return LiveHolders(held, _carried_links(found, holds))
+
+
+def _carried_links(
+    found: Sequence[Mapping[str, Any]], holds: Mapping[str, frozenset[tfr.Triple]]
+) -> list[tfr.RowLink]:
+    """The links at each row's current value for what it carries (`holds`, by row id)
+    and links only at a value it was revised from: `found` are the links `live_holders`
+    read, each with the row's current hash."""
+    linked_now = set()
+    older = []
+    for f in found:
+        link = (str(f["id"]), (str(f["subject"]), str(f["relation"]), str(f["object"])))
+        if f["sha"] == f["current"]:
+            linked_now.add(link)
+        else:
+            older.append((link, f))
+    return sorted(
+        {
+            tfr.RowLink(mid, str(f["current"]), tfr.SortKey.of(f), triple, bool(f["inferred"]))
+            for (mid, triple), f in older
+            if triple in holds.get(mid, ()) and (mid, triple) not in linked_now
+        }
+    )
 
 
 # The migration that started linking rows to triples: a value first written before it
@@ -313,6 +419,16 @@ async def held_by_unlinked_rows(
     return frozenset(await _unlinked_holders(org, namespace, triples, ch=ch, rows=rows))
 
 
+async def unlinked_holders(
+    org: str, namespace: str, triples: list[tfr.Triple], *, ch: Any, rows: list[str]
+) -> dict[tfr.Triple, set[Holder]]:
+    """`held_by_unlinked_rows` for `triples` and the rows `rows`, with the rows holding
+    each triple: the relink pass's read, which takes the heads in two steps by sort key
+    (`heads_sql`)."""
+    await own_write_published()
+    return await _unlinked_holders(org, namespace, triples, ch=ch, rows=rows, two_step=True)
+
+
 async def _unlinked_holders(
     org: str,
     namespace: str,
@@ -320,8 +436,10 @@ async def _unlinked_holders(
     *,
     ch: Any,
     rows: list[str] | None = None,
+    two_step: bool = False,
 ) -> dict[tfr.Triple, set[Holder]]:
-    """`held_by_unlinked_rows`, with the rows holding each triple."""
+    """`held_by_unlinked_rows`, with the rows holding each triple. `two_step` reads the
+    heads in two steps by sort key (`heads_sql`); a write reads them in one."""
     if triples is None:
         # The triples of the rows' keys, as the follow matched them by text.
         wanted = """memory_key IN (
@@ -331,6 +449,13 @@ async def _unlinked_holders(
     else:
         wanted = "(subject, relation, object) IN {triples:Array(Tuple(String, String, String))}"
     only_rows = "AND memory_id IN {rows:Array(UUID)}" if rows is not None else ""
+    columns = "memory_id, memory_key, value, content_sha256, updated_at"
+    keyed = "memory_key IN (SELECT memory_key FROM keyed)"
+    holding = f"{GRAPH_HOLDER_SQL} {only_rows}"
+    if two_step:
+        live = heads_sql(columns, f"{keyed} {only_rows}", holding)
+    else:
+        live = final_sql(columns, f"{keyed} AND {holding}")
     sql = f"""
         WITH keyed AS (
             SELECT memory_key, subject, relation, object, max(seen_at) AS seen_at
@@ -339,13 +464,7 @@ async def _unlinked_holders(
               AND {wanted}
             GROUP BY memory_key, subject, relation, object
         ),
-        live AS (
-            SELECT memory_id, memory_key, value, content_sha256, updated_at
-            FROM loom.memory FINAL
-            WHERE org = {{org:String}} AND namespace = {{ns:String}}
-              AND memory_key IN (SELECT memory_key FROM keyed)
-              AND {GRAPH_HOLDER_SQL}
-              {only_rows}
+        live AS ({live}
         ),
         -- When each value was first written: a pin, a lock or an Undo writes it again. A
         -- value older than the mirror has no version there, and joins as 0.

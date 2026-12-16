@@ -1,0 +1,63 @@
+import type { QueueRow } from "../api/reviewQueue";
+
+/** A meeting decision as decision.review_queue serves it: unconfirmed, quoted from Ben in
+ *  recording 2 of 2 of Weekly planning, and offering the caller Confirm. */
+export function queueRow(over: Partial<QueueRow> = {}): QueueRow {
+  return {
+    memory_id: "m-1",
+    namespace: "ns-a",
+    memory_key: "decision:1",
+    sensitivity: "",
+    content_sha256: "a".repeat(64),
+    version: 3,
+    outcome: "Roll out payments in Rusk at 18%",
+    category: "release",
+    scenario: "payments",
+    origin: "meeting",
+    confirmation: {
+      state: "unconfirmed",
+      by: [],
+      process_checked: false,
+      stale_review: false,
+      needs_evidence: false,
+      marked_wrong: null,
+    },
+    check_flags: [],
+    item: {
+      title: "Weekly planning",
+      topic: "",
+      item_time: "2026-11-03T14:00:00Z",
+      source_uri: "zoom://weekly",
+      source_name: "zoom",
+      link: "https://zoom.us/rec/share/x",
+    },
+    quote: {
+      text: "Ben: we roll out in Russia at 18% next week",
+      turn_id: 2,
+      speaker: "Ben",
+      offset_start_ms: 5000,
+      offset_end_ms: 9000,
+      said_at: "2026-11-03T14:20:00Z",
+      permalink: "",
+      recording_file: 2,
+      recording_files: 2,
+      offset_text: "0:05 into recording 2 of 2",
+      link: "https://zoom.us/rec/share/x",
+      link_kind: "recording",
+      time_precision: "turn",
+      section_window: "",
+      check_spans: [],
+      low_confidence_spans: [],
+      turn_before: "Ana Ruiz: Where do we start?",
+      turn_after: "Cy: Agreed.",
+    },
+    more_quotes_count: 0,
+    more_quotes: [],
+    review_actions: ["confirm"],
+    review_refusals: {},
+    review_refusal_text: {},
+    caller_participant: true,
+    caller_review: "",
+    ...over,
+  };
+}

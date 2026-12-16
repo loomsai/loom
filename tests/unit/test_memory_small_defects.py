@@ -19,6 +19,7 @@ from typing import Any
 
 import pytest
 
+from server.core import usage_counters
 from server.memory.api.models_crud import MemoryGetInput, MemoryGetOutput, MemoryListInput
 from server.memory.domain.search_types import hit_sort_key
 from server.memory.store.dedup import CanonicalRow
@@ -37,6 +38,8 @@ class _ListCH:
         self, sql: str, params: dict[str, Any] | None = None
     ) -> list[dict[str, Any]]:
         self.calls.append((sql, dict(params or {})))
+        if sql == usage_counters.TOTALS_BY_ID:
+            return []  # the served rows' usage, read by id
         return list(self.rows)
 
     async def query_one(self, sql: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -47,6 +50,7 @@ class _ListCH:
 def _list_row(agent: str) -> dict[str, Any]:
     now = datetime(2026, 9, 16, tzinfo=UTC)
     return {
+        "memory_id": "00000000-0000-0000-0000-000000000001",
         "memory_key": f"lesson_{agent}",
         "memory_type": "semantic",
         "confidence": 1.0,
@@ -89,6 +93,7 @@ async def test_list_by_score_drops_the_wildcard_axes_and_keeps_the_named_ones(mo
     assert "session_id = {sid:String}" in sql and params["sid"] == "-"
     assert "agent, user_id, session_id," in sql, "the writer columns ride the score read"
     assert [e.agent for e in out.entries] == ["reviewer", "bot"] and out.total == 2
+    assert out.rows_read == 2, "a client pages by the rows the score read returned"
 
     ch.calls.clear()
     await mq._handle_memory_list(
@@ -98,7 +103,7 @@ async def test_list_by_score_drops_the_wildcard_axes_and_keeps_the_named_ones(mo
     assert "agent = {agent:String}" in sql and params["agent"] == "a"
     assert "user_id = {uid:String}" not in sql and "uid" not in params
     assert "session_id = {sid:String}" in sql
-    count_sql, _ = ch.calls[1]
+    count_sql = [q for q, _ in ch.calls if q != usage_counters.TOTALS_BY_ID][1]
     assert "agent = {agent:String}" in count_sql, "the total uses the same predicate"
 
 
@@ -273,6 +278,7 @@ def _row(
     now = datetime(2026, 9, 12, tzinfo=UTC)
     return SimpleNamespace(
         memory_id=memory_id,
+        org="o",
         memory_key=key,
         namespace=namespace,
         value={"t": 1} if value is None else value,

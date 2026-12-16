@@ -1,5 +1,7 @@
 """Permanent retirement requires completion, never expiry or an API object's absence."""
 
+import subprocess
+import sys
 from time import monotonic
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
@@ -55,7 +57,31 @@ def test_changed_namespace_does_not_prove_old_container_ended(monkeypatch):
     fields[2] = "c" * 64
     fields[3] = "another-namespace"
     monkeypatch.setattr(provider_process, "_container", lambda: fields[2])
+    monkeypatch.setattr(provider_process, "_host_pidns", lambda proc="/proc": None)
     assert not provider_process.proves_stopped("|".join(fields))
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the macOS process identity")
+def test_a_macos_process_is_proven_stopped_only_once_reaped_or_reborn():
+    proof = provider_process.host_proof()
+    assert provider_process.has_certificate(provider_process.certified(proof))
+    assert not provider_process.proves_stopped(proof)  # this process
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    fields = proof.split("|")
+    fields[4:6] = [str(child.pid), provider_process._start_ticks(child.pid)]
+    try:
+        assert not provider_process.proves_stopped("|".join(fields))
+        other_birth = [*fields[:5], str(int(fields[5]) + 1), *fields[6:]]
+        assert provider_process.proves_stopped("|".join(other_birth))
+    finally:
+        child.kill()
+        child.wait()
+    assert provider_process.proves_stopped("|".join(fields))
+    # A host name the network changed since the write still names this boot.
+    assert provider_process.proves_stopped("|".join(["renamed-on-wifi", *fields[1:]]))
+    assert not provider_process.proves_stopped("|".join([fields[0], "another-boot", *fields[2:]]))
+    # A process this one may not inspect (launchd, another user's) proves nothing.
+    assert not provider_process.proves_stopped("|".join([*fields[:4], "1", "1", *fields[6:]]))
 
 
 @pytest.mark.asyncio
@@ -594,6 +620,9 @@ async def test_pod_object_death_never_retires_work_that_can_resume(
     monkeypatch.setattr(barrier, "prune_retired", AsyncMock())
     monkeypatch.setattr(barrier, "record_retirement", AsyncMock())
     monkeypatch.setattr(barrier, "_STALE", None)
+    monkeypatch.setattr(barrier, "_last_sweep", -float("inf"))
+    monkeypatch.setattr(barrier, "_sweep_after", None)
+    monkeypatch.setattr(barrier, "_sweep_stale", {})
     resume, admitted = asyncio.Event(), asyncio.Event()
     effects = []
 
@@ -708,7 +737,7 @@ async def test_shutdown_budget_does_not_wait_for_cancellation_deferring_drains(m
     monkeypatch.setattr(instances, "stop", AsyncMock())
     monkeypatch.setattr(main, "_shutdown_drains", drains)
     monkeypatch.setattr(boot, "leave_deployment", leave)
-    monkeypatch.setattr(boot, "SHUTDOWN_DRAIN_BUDGET_S", 0.01)
+    monkeypatch.setattr(instances, "SHUTDOWN_DRAIN_BUDGET_S", 0.01)
     monkeypatch.setattr(barrier, "record_retirement", AsyncMock())
     started = time.monotonic()
     try:
@@ -773,7 +802,8 @@ def test_nonmodel_principal_command_enrolls_before_acceptance(monkeypatch):
     assert retirement.get_gate().closed and retirement.get_gate().active == 0
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="function")
+@pytest.mark.usefixtures("_request_clock")
 async def test_stream_and_response_background_cleanup_remain_counted(monkeypatch):
     import asyncio
 
@@ -896,32 +926,22 @@ async def test_websocket_lifetime_and_shutdown_refusal_share_the_same_counter():
 
 
 @pytest_asyncio.fixture(loop_scope="function")
-async def _request_clock(monkeypatch):
+async def _request_clock():
+    """Loop time moves only while every task waits: these tests' waits span several
+    request task steps, and CPU load on the host must not expire them."""
     import asyncio
 
-    from tests.unit.clock_fake import ManualClock
+    from tests.unit.clock_fake import ManualClock, idle_time
 
     before = set(asyncio.all_tasks())
     loop = asyncio.get_running_loop()
-    clock = ManualClock(t=loop.time())
-    selector = loop._selector
-    real_select = selector.select
-
-    def select(timeout=None):
-        if timeout is not None:
-            clock.advance(max(0.0, timeout))
-            timeout = 0
-        return real_select(timeout)
-
-    # This cancellation protocol waits on idle timers, not machine scheduling.
-    monkeypatch.setattr(loop, "time", clock.monotonic)
-    monkeypatch.setattr(selector, "select", select)
-    yield clock
-    leaked = asyncio.all_tasks() - before - {asyncio.current_task()}
-    for task in leaked:
-        task.cancel()
-    await asyncio.gather(*leaked, return_exceptions=True)
-    assert not leaked, "retirement request leaves no task on its private loop"
+    with idle_time(loop, ManualClock(t=loop.time())) as clock:
+        yield clock
+        leaked = asyncio.all_tasks() - before - {asyncio.current_task()}
+        for task in leaked:
+            task.cancel()
+        await asyncio.gather(*leaked, return_exceptions=True)
+        assert not leaked, "retirement request leaves no task on its private loop"
 
 
 @pytest.mark.asyncio(loop_scope="function")

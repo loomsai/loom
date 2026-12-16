@@ -6,10 +6,36 @@ diff; a moved number is a changed namespace."""
 from __future__ import annotations
 
 import json
+import posixpath
+from typing import TYPE_CHECKING
 
 import pytest
 
-from tests.code_lanes.corpus import EXPECTED, summarize
+from tests.code_lanes.corpus import EXPECTED, ROOT, fixture_paths, lane_settings_on, summarize
+
+if TYPE_CHECKING:
+    from server.code.domain.extract.treesitter import ParsedFile
+
+# The JVM fixture files whose declared names no other corpus file declares: a name another
+# file shares turns that file's repository-unique 0.6 edges ambiguous and moves its prefix.
+# Names may repeat inside the list, as an override's does.
+_NEW_JVM_FIXTURES = (
+    "java/src/main/java/com/acme/web/UserController.java",
+    "java/src/main/java/com/acme/web/OrderResource.java",
+    "java/src/main/java/com/acme/web/BookController.java",
+    "java/src/main/java/com/acme/audit/AuditTagged.java",
+    "java/src/main/java/com/acme/legacy/CrudRepository.java",
+    "java/src/main/java/com/acme/repo/AccountCrud.java",
+    "java/src/main/java/com/acme/repo/AuditedRepository.java",
+    "java/src/main/java/com/acme/repo/UserCrud.java",
+    "java/src/main/java/com/acme/web/UserRoutes.java",
+    "scala/billing/scripts/report.sc",
+    "scala/billing/src/main/java/com/acme/billing/legacy/Daybook.java",
+    "scala/billing/src/main/scala/com/acme/billing/Billing.scala",
+    "scala/billing/src/main/scala/com/acme/billing/Folio.scala",
+    "scala/billing/src/main/scala/com/acme/billing/package.scala",
+    "scala/billing/src/test/scala/com/acme/billing/FolioSpec.scala",
+)
 
 
 @pytest.fixture(scope="module")
@@ -30,6 +56,42 @@ def test_corpus_matches_expected_json(summary: dict) -> None:
     )
     assert summary["edges"] == expected["edges"], "edge derivation drifted (see corpus.py)"
     assert summary["misses"] == expected["misses"]
+
+
+def _parsed(paths: list[str]) -> dict[str, ParsedFile]:
+    from server.code.app.index.ingest_parse import parse_for_ingest
+
+    out: dict[str, ParsedFile] = {}
+    with lane_settings_on():
+        for rel in paths:
+            with open(posixpath.join(ROOT, rel), "rb") as fh:
+                pf, _ = parse_for_ingest(rel, fh.read())
+            if pf is not None:
+                out[rel] = pf
+    return out
+
+
+def test_new_jvm_fixture_names_are_unique() -> None:
+    parsed = _parsed(fixture_paths())
+    names = {rel: {s.name for s in pf.symbols} for rel, pf in parsed.items()}
+    new = set().union(*(names[rel] for rel in _NEW_JVM_FIXTURES))
+    shared = {
+        (rel, name)
+        for rel, declared in names.items()
+        if rel not in _NEW_JVM_FIXTURES
+        for name in declared & new
+    }
+    assert not shared, f"corpus files that also declare a JVM fixture's name: {sorted(shared)}"
+
+
+def test_the_jvm_fixture_trees_have_no_error() -> None:
+    """The route reader gives up a file whose tree has an error, so a fixture with one
+    would hide its pinned routes, and a later `--write` would record the loss."""
+    jvm = [p for p in fixture_paths() if p.endswith((".java", ".scala", ".sc"))]
+    parsed = _parsed(jvm)
+    assert sorted(parsed) == sorted(jvm)
+    broken = [rel for rel, pf in parsed.items() if pf.tree is None or pf.tree.root_node.has_error]
+    assert not broken, f"JVM fixtures whose tree has an error: {broken}"
 
 
 def test_the_lanes_each_carry_their_rows(summary: dict) -> None:

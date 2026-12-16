@@ -139,3 +139,22 @@ def test_environment_factory_selects_compatible_endpoint(monkeypatch):
     assert isinstance(result, compatible.CompatibleEmbedder)
     assert result.dim == 2
     assert result._send_dimensions is True
+
+
+@pytest.mark.asyncio
+async def test_reports_the_usage_block_a_response_carries(monkeypatch):
+    reported = []
+    monkeypatch.setattr(compatible, "report_embed", lambda m, t: reported.append((m, t)))
+    usage = [{"prompt_tokens": 7, "total_tokens": 7}, None]
+
+    async def handler(request):
+        body = {"data": [{"index": 0, "embedding": [1, 0]}]}
+        if (block := usage.pop(0)) is not None:
+            body["usage"] = block
+        return httpx.Response(200, json=body)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        monkeypatch.setattr(compatible, "get_model_client", lambda: client)
+        await embedder().embed_many(["first"])
+        await embedder().embed_many(["second"])  # no usage block: nothing to report
+    assert reported == [("vendor/custom-embedding", 7)]

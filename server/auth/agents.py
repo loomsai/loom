@@ -13,13 +13,18 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Iterable
-from typing import Any
+from collections.abc import AsyncIterator, Iterable
+from contextlib import asynccontextmanager
+from typing import TYPE_CHECKING, Any
 
 from server.auth import machines
-from server.auth.grant_claims import account_change
+from server.auth.grant_claims import account_change, bot_change
 from server.core.ch import get_client
+from server.core.errors import GrantBusyError
 from server.observability import metrics
+
+if TYPE_CHECKING:
+    from server.auth.jwt import AuthInfo
 
 # The agent's name as its claim must give it: it becomes part of a subject and
 # a namespace, so it is refused, never rewritten into another agent's name.
@@ -54,6 +59,44 @@ def home_of(subject_: str) -> str:
     other subject."""
     found = parse(subject_)
     return namespace(*found) if found else ""
+
+
+def trust_of(subject_: str) -> str:
+    """The trust of the agent whose subject is `subject_`; "" for any other subject."""
+    found = parse(subject_)
+    return found[0] if found else ""
+
+
+# The ops an agent calls on its own namespace although they need `admin`: it holds
+# the owner's `admin` grant there (`ensure_namespace`), which its token names as a
+# writer's. Nobody sits at a dashboard for such a namespace, so its owner settles it.
+OWNER_OPS: frozenset[str] = frozenset({"conflicts.resolve"})
+
+
+async def owns(auth: AuthInfo | None, op_name: str, org: str | None, namespace: str | None) -> bool:
+    """True when `auth` is the agent whose own namespace `(org, namespace)` is, its
+    owner's `admin` grant there is live, and `op_name` is one the owner calls. Asked
+    once the ordinary gate refused the op's role; the caller must still pass that gate
+    as a writer, so every refusal but the role's stands (another org, an ended trust,
+    a token that may not write there). A restricted namespace is never settled this
+    way: there the token's own role must reach the op's."""
+    from server.auth.authz import check_authorized, claim_cap, may_be_restricted
+    from server.core.errors import IdentityIncompleteError
+    from server.operations.base import Role, grant_rank
+
+    if auth is None or not org or not namespace or op_name not in OWNER_OPS:
+        return False
+    if auth.org != org or home_of(auth.subject) != namespace:
+        return False
+    if await may_be_restricted(org, namespace):
+        return False
+    if await claim_cap(auth, org, namespace) != grant_rank("admin"):
+        return False
+    try:
+        await check_authorized(auth, Role.WRITER, org=org, namespace=namespace)
+    except (PermissionError, IdentityIncompleteError):
+        return False
+    return True
 
 
 async def granted(org: str, subject_: str) -> dict[str, str]:
@@ -149,9 +192,10 @@ async def ensure_namespace(m: machines.Machine, agent: str, *, by: str = "") -> 
     one cut off after the row); one revoked since leaves a row, so it stays
     revoked. Held as a release holds it (its reads are sequential under the
     claim), so two first exchanges make one, and one released is not made again.
-    `by` is who made it when not the trust's exchange (an admin's, ahead of it)."""
+    Each write is made from the trust read again under its claim (`_trust_held`),
+    not from `m`, which the caller read before. `by` is who made it when not the
+    trust's exchange (an admin's, ahead of it)."""
     from server.auth.directory import directory
-    from server.auth.grant_claims import bot_change
     from server.auth.self_signup import provision_account
 
     org, ns, who = m["org"], namespace(m["name"], agent), subject(m["name"], agent)
@@ -174,7 +218,8 @@ async def ensure_namespace(m: machines.Machine, agent: str, *, by: str = "") -> 
             if not await _granted(org, ns, who):
                 # The first exchange stopped after the row, before its grant,
                 # and so before it counted and audited the agent: this one does.
-                made = await _finish_grant(org, ns, who)
+                async with _trust_held(m):
+                    made = await _finish_grant(org, ns, who)
         else:
             # Data or grants under the name with no row are someone else's. The rows a
             # request writes about itself are not (a lookup's latency reading, a
@@ -182,10 +227,10 @@ async def ensure_namespace(m: machines.Machine, agent: str, *, by: str = "") -> 
             if await directory().in_use(org, ns, skip_request_traces=True):
                 raise machines.Refused("invalid_grant", f"{org}/{ns} is not this trust's")
             # The trust's own claim: two new agents at once must not both see room.
-            async with bot_change(m["name"]):
-                if await _made(org, m["name"]) >= m["max_agents"]:
+            async with _trust_held(m) as trust:
+                if await _made(org, m["name"]) >= trust["max_agents"]:
                     # A broken or compromised issuer could name agents without end.
-                    metrics.record_agent_provisioned(org, m["name"], outcome="at_cap")
+                    metrics.record_agent_provisioned(outcome="at_cap")
                     raise machines.Refused(
                         "invalid_grant", f"trust {m['name']} has made its agents"
                     )
@@ -202,7 +247,7 @@ async def ensure_namespace(m: machines.Machine, agent: str, *, by: str = "") -> 
     if made:
         from server.observability import audit
 
-        metrics.record_agent_provisioned(org, m["name"], outcome="made")
+        metrics.record_agent_provisioned(outcome="made")
         await audit.emit(
             "auth.agent_provisioned",
             org=org,
@@ -211,6 +256,38 @@ async def ensure_namespace(m: machines.Machine, agent: str, *, by: str = "") -> 
             subject={"agent": agent},
         )
     return ns
+
+
+@asynccontextmanager
+async def _trust_held(m: machines.Machine) -> AsyncIterator[machines.Machine]:
+    """The trust `m` names, read again under its claim and held while its agent's
+    namespace is written: a disable, a replace or a move saved since the caller read `m`
+    is the row that counts. Refused for a trust no longer active or telling agents apart;
+    GrantBusyError (retry) for one moved to another org, whose namespace this is not, or
+    one that changed what it takes a token by, which the caller checked on `m`."""
+    async with bot_change(m["name"]):
+        trust = await machines.get(m["name"])
+        if trust is None or not trust["agent_claim"]:
+            raise machines.Refused(
+                "invalid_client", f"no active bot {m['name']!r} with an agent claim"
+            )
+        if trust["org"] != m["org"]:
+            raise machines.moved(m["name"])
+        if _token_checks(trust) != _token_checks(m):
+            raise GrantBusyError(f"trust {m['name']!r} changed since it was read; send this again")
+        yield trust
+
+
+def _token_checks(m: machines.Machine) -> tuple[Any, ...]:
+    """What the exchange checked the caller's token against on the trust it read."""
+    return (
+        m["issuer"],
+        m["audience"],
+        m["jwks_uri"],
+        m["claims"],
+        m["max_token_s"],
+        m["agent_claim"],
+    )
 
 
 async def _granted(org: str, ns: str, who: str) -> bool:

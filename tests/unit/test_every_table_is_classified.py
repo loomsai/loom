@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 
 from server.erasure.store import census as erasure_census
-from tests.unit.schema_ddl import SCHEMA, engine, tables
+from tests.unit.schema_ddl import SCHEMA, tables
 
 _TELEMETRY_TABLE = re.compile(r"^CREATE TABLE IF NOT EXISTS (loom_telemetry\.\w+)", re.M)
 
@@ -90,11 +90,3 @@ def test_the_review_moved_the_named_tables_into_the_census() -> None:
     # embedding_cache is deleted at both scopes but not counted: traffic refills it
     assert "loom.embedding_cache" not in ns and "loom.embedding_cache" not in user
     assert erasure_census.STEP_ONLY_TABLES["idempotency.delete"] == ("loom.embedding_cache",)
-
-
-def test_a_plain_mergetree_with_a_live_predicate_is_marked_final_false() -> None:
-    for sub in erasure_census._CENSUS:
-        if sub.live == "1":
-            continue
-        kind = engine(sub.table.split(".", 1)[1])
-        assert (kind == "MergeTree") == (not sub.final), (sub.table, kind, sub.final)

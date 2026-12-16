@@ -110,6 +110,33 @@ async def test_events_tail_filters_by_success_false(
 
 
 @pytest.mark.asyncio
+async def test_the_tail_answers_the_pack_size(control_plane_url: str, ch_client) -> None:
+    """Fails when the tail's row of a `context.pack` answers a size other than the
+    pack's `tokens_estimate`, sections other than the answer's blocks, or anything but
+    null for the two fields on the row of another operation."""
+    ns = f"evt-pack-{uuid.uuid4().hex[:6]}"
+    scope = {"org": ORG, "namespace": ns, "agent": "w"}
+    async with httpx.AsyncClient(base_url=control_plane_url, timeout=30.0) as c:
+        pin = {"memory_key": "rules/lint", "value": "Run make lint before a push."}
+        wrote = await c.post("/v1/memory.pin", json={**scope, **pin})
+        assert wrote.status_code == 200, wrote.text
+        answer = await c.post("/v1/context.pack", json={**scope, "mode": "startup"})
+        assert answer.status_code == 200, answer.text
+        pack = answer.json()
+        # The pinned row is in the pack, so the row records a section.
+        assert pack["blocks"], pack["sections"]
+        await _wait_events(ch_client, ns, expected=2, timeout_s=10.0)
+        r = await c.post("/v1/admin/events.tail", json={"namespace": ns, "since_seconds": 300})
+    rows = r.json()["rows"]
+    [packed] = [row for row in rows if row["operation"] == "context.pack"]
+    assert packed["pack_tokens"] == pack["tokens_estimate"]
+    assert packed["pack_sections"] == {b["section"]: b["tokens_estimate"] for b in pack["blocks"]}
+    others = [row for row in rows if row["operation"] != "context.pack"]
+    assert others
+    assert all(row["pack_tokens"] is None and row["pack_sections"] is None for row in others)
+
+
+@pytest.mark.asyncio
 async def test_events_tail_validation_rejects_bad_window(
     control_plane_url: str,
 ) -> None:

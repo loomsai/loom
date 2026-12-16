@@ -100,7 +100,6 @@ def _record(
         from server.observability import metrics as _metrics
 
         _metrics.record_policy_decision(
-            namespace=ctx.namespace,
             mode=mode,
             decision=decision.decision,
             errored=bool(decision.errors),

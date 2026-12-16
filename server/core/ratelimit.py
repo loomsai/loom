@@ -1,17 +1,16 @@
 """Per-(namespace, op-class) token bucket rate limiter.
 
-Configured caps target the deployment-wide rate; each replica's cap is
-`configured / replicas`, where replicas is the hosts with a live serving
-`loom.instances` row (`replica_count()`), floored at LOOM_REPLICA_COUNT. That
-correction is approximate — a runaway tenant can hit each replica fresh, so
-aggregate burst can be up to N× the per-replica burst.
+Configured caps target the deployment-wide rate; each replica's bucket refills at
+`configured rate / replicas`, where replicas is the hosts with a live serving
+`loom.instances` row (`replica_count()`), floored at LOOM_REPLICA_COUNT, and keeps the
+configured capacity (`_scale_for_replicas`).
 
 Within one replica the web workers share one table: a
 memory-mapped file under /tmp holds the buckets for every process of a
 `uvicorn --workers N` server, so a keep-alive client pinned to one worker
-sees the whole per-replica cap, not 1/N of it. When the table cannot be
+sees the whole per-replica rate, not 1/N of it. When the table cannot be
 opened, or the server runs one worker, buckets live in this process and
-the cap is divided by the worker count;
+the rate is divided by the worker count too;
 `/v1/health` reports which (`ratelimit.backend`).
 
 Bucket fill is per host on purpose: it refills in seconds, and a ClickHouse
@@ -21,11 +20,13 @@ deployment's and live in loom.runtime_overrides (`adopt`).
 
 from __future__ import annotations
 
+import contextvars
 import functools
 import json
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -58,6 +59,27 @@ _OP_CLASS_OVERRIDES: dict[str, str] = {
     # One model-backed answer each, its tool calls a handful of reads: its own bucket,
     # so answers never spend the budget of the ops filed under default.
     "assistant.ask": "assistant.ask",
+    # A read, but one call reads up to 50 documents and holds the interpreter for the
+    # compared form of up to 2 MiB of text: its own bucket, which is the request's
+    # namespace's whatever its references name, so checks never spend the budget of the
+    # namespace's other knowledge reads.
+    "knowledge.citations.check": "knowledge.citations.check",
+    # One call can queue a mutation that rewrites every part of `loom.skills` holding a
+    # row of the skill, and a part holds every org's skills: its own bucket, sized by
+    # that rewrite and not by the request.
+    "skill.delete": "skill.delete",
+    # A worker subject's reads (its poll for a turn, a page of what its source holds)
+    # and its writes (an upload, a commit): their own buckets, so a fleet of workers
+    # never spends a namespace's knowledge.add budget, and a poll storm never refuses a
+    # commit.
+    "knowledge.source.worker.claim": "source.worker.poll",
+    "knowledge.source.worker.stored": "source.worker.poll",
+    "knowledge.source.worker.put": "source.worker.write",
+    "knowledge.source.worker.commit": "source.worker.write",
+    # A client's reports of its run's live state: their own bucket, so reports never
+    # spend the budget of the ops filed under default (the run's own begin and close
+    # among them), and a report storm stops at its own limit.
+    "run.progress": "run.progress",
 }
 
 # Exact-key memory reads: one primary-key lookup each, and the shape an agent that uses loom
@@ -80,23 +102,55 @@ _EXACT_KEY_READS: frozenset[str] = frozenset(
     }
 )
 
-# Knowledge reads other than search and query: a document, a listing, a job's status. A
-# dashboard page or an agent polling an ingest issues several in a row, which the
-# write-shaped knowledge.add bucket (burst 10) would refuse, and a read burst would then
-# refuse the namespace's next write. knowledge.inspect stays in knowledge.add: it reports
-# on the whole namespace, so the tight bucket bounds it.
+# Knowledge reads other than search, query and a citation check: a document, a listing, a
+# job's status. A dashboard page or an agent polling an ingest issues several in a row,
+# which the write-shaped knowledge.add bucket (burst 10) would refuse, and a read burst
+# would then refuse the namespace's next write. knowledge.inspect,
+# knowledge.schema_checks.list and knowledge.dedup_list stay in knowledge.add: each reads
+# the whole namespace (knowledge.dedup_list groups every live document, and on request
+# every live chunk, by content hash), so the tight bucket bounds it. knowledge.grep stays
+# there too: it scans the text of the documents of the namespaces it names. Every op named
+# here is `read_only` except eleven that change nothing. Nine are idempotent and read above
+# the viewer floor: the three knowledge.suites reads, knowledge.gaps.list,
+# knowledge.query_history.list and knowledge.source.worker_profiles (admin);
+# knowledge.corrections.get and knowledge.corrections.list (writer); and
+# knowledge.source.worker_resources (writer), where a person pages and searches an
+# account several times in a row, and the worker channel's four slots bound each call.
+# Two are not idempotent, so that an answer is never replayed:
+# knowledge.source.push_status (admin) and knowledge.source.worker_assign_preview (admin).
+# With the preview here, a dialog that previews before each save leaves the bucket the
+# assignment itself draws on full.
 _KNOWLEDGE_READS: frozenset[str] = frozenset(
     {
+        "knowledge.corrections.get",
+        "knowledge.corrections.list",
+        "knowledge.covering",
         "knowledge.dataset_get",
         "knowledge.formats",
+        "knowledge.gaps.list",
         "knowledge.get",
         "knowledge.ingest_status",
         "knowledge.list",
         "knowledge.outline",
+        "knowledge.query_history.list",
         "knowledge.reads",
+        "knowledge.reports.get",
+        "knowledge.reports.list",
+        "knowledge.schema_checks.get",
         "knowledge.source.inspect",
         "knowledge.source.list",
+        "knowledge.source.live",
         "knowledge.source.parse_links",
+        "knowledge.source.push_status",
+        "knowledge.source.worker_accounts",
+        "knowledge.source.worker_assign_preview",
+        "knowledge.source.worker_capabilities",
+        "knowledge.source.worker_profiles",
+        "knowledge.source.worker_resources",
+        "knowledge.suites.get",
+        "knowledge.suites.list",
+        "knowledge.suites.results",
+        "knowledge.vector_search_status",
     }
 )
 
@@ -139,6 +193,12 @@ DEFAULT_LIMITS: dict[str, Limit] = {
     "knowledge.query": Limit(capacity=20, rate=3),  # ~200/min
     "knowledge.add": Limit(capacity=10, rate=2),  # ~100/min (embedding is downstream-limited)
     "knowledge.read": Limit(capacity=50, rate=10),  # ~600/min, as default: no embedding call
+    # Sized by the interpreter time of a call at its bounds, not by its statements, so
+    # that one caller at the sustained rate holds the interpreter for well under half of
+    # each second: the compared form of the 2 MiB one call may read took about 0.2 s in
+    # bench/knowledge_citations_cost.py, a fifth of each second at this rate. One call
+    # carries up to 50 citations.
+    "knowledge.citations.check": Limit(capacity=10, rate=1),  # ~60/min
     "memory.import": Limit(capacity=10, rate=2),  # each call up to 200 embedded items
     # Read-shaped code-intelligence ops; agents burst on session start.
     "code": Limit(capacity=60, rate=10),  # ~600/min
@@ -147,6 +207,20 @@ DEFAULT_LIMITS: dict[str, Limit] = {
     # One answer per call, each held to the assistant's budget share and its
     # per-process limit; the bucket bounds a burst of asks before those apply.
     "assistant.ask": Limit(capacity=10, rate=1),  # ~60/min
+    # One mutation per delete. The burst covers an administrator who removes several
+    # revisions in a row; the sustained rate keeps queued rewrites of the table apart.
+    "skill.delete": Limit(capacity=10, rate=1 / 60),  # 1/min
+    # One worker subject's polls: an agent's draw on its own namespace, any other
+    # subject's on a slot of its own. A claim names no namespace, so its handler draws
+    # these buckets, not the transport; a fleet shares the org's (`DEFAULT_ORG_LIMITS`).
+    "source.worker.poll": Limit(capacity=20, rate=2),
+    # A turn commits a checkpoint every few seconds at most and ends within its bound.
+    "source.worker.write": Limit(capacity=40, rate=0.5),
+    # Two point reads and one batched insert each: a namespace's clients may send 50 a
+    # second, about five reports a minute from each of 600 sessions. The org's bucket,
+    # three times that, stays under the 250 a second one replica served, and 500 a second
+    # ran out of its ClickHouse connections (docs/architecture/run-coordination.md).
+    "run.progress": Limit(capacity=100, rate=50),
     "default": Limit(capacity=50, rate=10),
 }
 
@@ -156,6 +230,16 @@ DEFAULT_ORG_LIMITS: dict[str, Limit] = {
     op_class: Limit(capacity=lim.capacity * 3, rate=lim.rate * 3)
     for op_class, lim in DEFAULT_LIMITS.items()
 }
+# One org is a fleet of worker subjects spread over many namespace buckets: its buckets
+# are sized by the fleet, not by three namespaces. 40 polls a second serve 24,000
+# workers that each poll every ten minutes.
+DEFAULT_ORG_LIMITS["source.worker.poll"] = Limit(capacity=200, rate=40)
+DEFAULT_ORG_LIMITS["source.worker.write"] = Limit(capacity=200, rate=20)
+
+# A `skill.delete` queues a rewrite of the one table that holds every org's skills and
+# answers before the rewrite runs, so no in-flight cap bounds a burst of them: each
+# replica's copy of its buckets divides the capacity as well as the rate.
+_DIVIDED_CAPACITY = frozenset({"skill.delete"})
 
 # Per-actor tier: one verified token subject cannot spend a
 # namespace's whole budget on its own. Keyed per (namespace, actor, op-class)
@@ -180,8 +264,62 @@ def actor_fraction() -> float:
     return frac if frac > 0 else 1.0
 
 
-# Cap to prevent unbounded growth from misbehaving tenants
+def subject_fraction() -> float:
+    """LOOM_RATELIMIT_SUBJECT_FRACTION: a credential's share of its org's bucket."""
+    return float(settings.ratelimit_subject_fraction)
+
+
+def caller_org(auth: Any) -> str | None:
+    """The org a verified token acts in, or None for none or a wildcard-org token (`*`)."""
+    org = str(getattr(auth, "org", "") or "").strip() if auth is not None else ""
+    return org if org and org != "*" else None
+
+
+def caller_credential(auth: Any) -> str | None:
+    """The credential a call's subject bucket is keyed on: the end-user issuer
+    (`impersonated_by`) when there is one, else the bearer's subject. None with no token,
+    and for a trusted caller (`LOOM_TRUSTED_CALLERS`)."""
+    if auth is None:
+        return None
+    credential = str(getattr(auth, "impersonated_by", "") or getattr(auth, "subject", "") or "")
+    if not credential or credential in settings.trusted_callers_set:
+        return None
+    return credential
+
+
+# Trust-domain tier: the agents of one workload trust (`sa:<trust>:<agent>`) are a fleet
+# that polls and writes from as many namespaces as it has agents, so the namespace tier
+# bounds one agent and the org's bucket is the only one the fleet shares. For the two
+# worker classes the org's limit is therefore divided, in equal parts, among the trust
+# domains of the org that made an attempt in the last GROUP_ACTIVE_SECONDS: one domain's
+# fleet cannot take the part of another's. A domain alone in its org has the whole
+# limit, in a bucket drawn only together with the org's, so it is admitted as an org
+# with no such tier admits it. The callers name the group from the verified token
+# (`server.auth.agents.trust_of`); an empty group, no org and every other class draw
+# no such bucket.
+GROUP_CLASSES: frozenset[str] = frozenset({"source.worker.poll", "source.worker.write"})
+# Long enough that a domain between two polls of a turn stays counted, short enough
+# that a finished import returns its share within a minute.
+GROUP_ACTIVE_SECONDS = 60.0  # not a setting: the share has no control but the org's limit
+
+# Cap to prevent unbounded growth from misbehaving tenants. Past it the least recently
+# used bucket goes first.
 MAX_BUCKETS = 10_000
+
+
+def _lru_get[V](buckets: dict[tuple[str, ...], V], key: tuple[str, ...]) -> V | None:
+    """The bucket (or other entry) at `key`, moved to the end of the eviction order."""
+    bucket = buckets.pop(key, None)
+    if bucket is not None:
+        buckets[key] = bucket
+    return bucket
+
+
+def _lru_put[V](buckets: dict[tuple[str, ...], V], key: tuple[str, ...], bucket: V) -> None:
+    """Store a new entry, evicting the least recently used one at MAX_BUCKETS."""
+    if len(buckets) >= MAX_BUCKETS:
+        buckets.pop(next(iter(buckets)))
+    buckets[key] = bucket
 
 
 # Traffic classes. `production` and `interactive` draw from
@@ -246,19 +384,22 @@ def _scale_for_class(limit: Limit, traffic_class: str) -> Limit:
     return Limit(capacity=max(1.0, limit.capacity * frac), rate=limit.rate * frac)
 
 
-def _scale_for_replicas(base: Limit, *, shared: bool = False) -> Limit:
-    """Divide a deployment-wide cap by the processes that hold separate copies
-    of it: replicas × web workers with per-process buckets, replicas alone
-    when the workers share one table.
+def _scale_for_replicas(base: Limit, op_class: str, *, shared: bool = False) -> Limit:
+    """Divide a deployment-wide rate by the processes that hold separate copies
+    of the bucket: replicas × web workers with per-process buckets, replicas
+    alone when the workers share one table.
 
-    Floored at the configured cap (n>=1) so a misconfig doesn't open the throttle,
-    and the burst at one request.
+    Each copy keeps the configured capacity: requests reach the copies at random,
+    and a divided burst would refuse a caller inside its rate. A class in
+    `_DIVIDED_CAPACITY` divides the capacity too, never under one token.
     """
     n = effective_divisor(shared=shared)
     if n == 1:
         return base
-    # A request costs one token: a share below one would refuse every request.
-    return Limit(capacity=max(1.0, base.capacity / n), rate=base.rate / n)
+    capacity = base.capacity
+    if op_class in _DIVIDED_CAPACITY:
+        capacity = max(1.0, capacity / n)
+    return Limit(capacity=capacity, rate=base.rate / n)
 
 
 class TokenBucket:
@@ -294,6 +435,10 @@ class TokenBucket:
             return True
         return False
 
+    def give_back(self, cost: float = 1.0) -> None:
+        self._refill()
+        self.tokens = min(self.capacity, self.tokens + cost)
+
     def seconds_until_available(self, cost: float = 1.0) -> float:
         self._refill()
         if self.tokens >= cost:
@@ -326,17 +471,32 @@ def replica_count() -> int:
 
 def effective_replicas() -> int:
     """Processes sharing the deployment-wide cap: replicas × uvicorn workers
-    per replica. Each process with its own buckets caps at
-    configured / this."""
+    per replica. Each process with its own buckets refills at the configured
+    rate / this."""
     from server.settings import settings as _s
 
     return replica_count() * max(1, int(_s.web_workers))
 
 
 def effective_divisor(*, shared: bool) -> int:
-    """What one bucket's cap is divided by: the replica count when the
+    """What one bucket's rate is divided by: the replica count when the
     replica's workers share a table, every process otherwise."""
     return replica_count() if shared else effective_replicas()
+
+
+def _resize(buckets: dict[tuple[str, ...], TokenBucket]) -> None:
+    """Size each live bucket to the limit its key has now, keeping its fill."""
+    for b in buckets.values():
+        limit = b.limit_of() if b.limit_of is not None else None
+        if limit is not None:
+            b.capacity, b.rate = limit.capacity, limit.rate
+            b.tokens = min(b.tokens, b.capacity)
+
+
+def _shared_key(tier: str, *parts: str, cls: str) -> str:
+    """A bucket's key in the host-shared table: the tier, its parts, then the carved-out
+    traffic class when there is one."""
+    return "\0".join((tier, *parts, cls) if cls else (tier, *parts))
 
 
 def _wants_table(mode: str, workers: int) -> bool:
@@ -378,8 +538,16 @@ class Limiter:
         self._org_overrides: dict[tuple[str, str], Limit] = {}
         self._actor_buckets: dict[tuple[str, ...], TokenBucket] = {}
         self._actor_overrides: dict[tuple[str, str, str], Limit] = {}
-        # Unusable override rows already warned about, said once per row.
-        self._unusable_warned: set[tuple[str, tuple[str, ...], str]] = set()
+        # (org or '*', credential, op_class): the credential's share of its org's bucket.
+        self._subject_buckets: dict[tuple[str, ...], TokenBucket] = {}
+        # (org, group, op_class): a trust domain's share of its org's bucket.
+        self._group_buckets: dict[tuple[str, ...], TokenBucket] = {}
+        # (org, op_class), keyed as the buckets are -> group -> when the group last made
+        # an attempt, on the limiter's clock. This process's own record under both
+        # backends, rebuilt from traffic: it sizes a share and admits nothing by itself.
+        self._group_seen: dict[tuple[str, ...], dict[str, float]] = {}
+        # Override rows already warned about (skipped or raised), said once per row.
+        self._warned_rows: set[tuple[str, tuple[str, ...], str]] = set()
         # Host-shared table. Resolved lazily from settings on
         # first use and re-resolved when the governing settings change, so a
         # test that flips them gets the backend it asked for.
@@ -389,6 +557,8 @@ class Limiter:
         # The divisor this process's buckets were sized with; a change in the
         # live replica count resizes them (`_follow_divisor`).
         self._divisor = 0
+        # The subject fraction the subject buckets were sized at (`_follow_subject_fraction`).
+        self._subject_fraction = 0.0
 
     # -- backend selection ---------------------------------
 
@@ -439,20 +609,30 @@ class Limiter:
         limit changed."""
         from server.core import runtime_overrides as ro
 
+        def warn_once(kind: str, k: tuple[str, ...], v: Any, note: str) -> None:
+            row = (kind, k, repr(v))
+            if row not in self._warned_rows:
+                self._warned_rows.add(row)
+                log.warning("rate limiter: override %s %s (%r): %s", kind, k, v, note)
+
         def limits(kind: str) -> dict[tuple[str, str], Limit]:
             out: dict[tuple[str, str], Limit] = {}
             for k, v in snapshot.get(kind, {}).items():
                 try:
                     lim = Limit(float(v["capacity"]), float(v["rate"]))
-                    if len(k) == 2 and lim.capacity > 0 and lim.rate >= 0:
-                        out[(k[0], k[1])] = lim
-                        continue
+                    usable = len(k) == 2 and lim.capacity > 0 and lim.rate >= 0
                 except (KeyError, TypeError, ValueError):
-                    pass
-                row = (kind, k, repr(v))
-                if row not in self._unusable_warned:
-                    self._unusable_warned.add(row)
-                    log.warning("rate limiter: override %s %s unusable (%r); skipped", kind, k, v)
+                    usable = False
+                if not usable:
+                    warn_once(kind, k, v, "unusable; skipped")
+                    continue
+                if lim.capacity < 1:
+                    # A call costs one token, so a smaller bucket would refuse every call.
+                    # An N-1 replica, or an earlier release, can store one; it applies at
+                    # one token so the row still throttles.
+                    warn_once(kind, k, v, "capacity below the one token a call costs; raised to 1")
+                    lim = Limit(1.0, lim.rate)
+                out[(k[0], k[1])] = lim
             return out
 
         ns, org = limits(ro.RATELIMIT_NAMESPACE), limits(ro.RATELIMIT_ORG)
@@ -466,7 +646,10 @@ class Limiter:
             self._restore_default(self._ns_buckets, key, DEFAULT_LIMITS, skip=1)
         for key in self._org_overrides.keys() - org.keys():
             self._restore_default(self._org_buckets, key, DEFAULT_ORG_LIMITS)
+        changed = org != self._org_overrides
         self._ns_overrides, self._org_overrides = ns, org
+        if changed:
+            _resize(self._subject_buckets)  # a share of the org's limit
 
     @property
     def shared_active(self) -> bool:
@@ -474,7 +657,7 @@ class Limiter:
         return self._store() is not None
 
     def backend_status(self) -> dict[str, object]:
-        """For /v1/health: which backend holds the buckets and what one cap is divided by."""
+        """For /v1/health: which backend holds the buckets and what one rate is divided by."""
         store = self._store()
         out: dict[str, object] = {
             "backend": "shared" if store is not None else "per-process",
@@ -501,7 +684,9 @@ class Limiter:
                 DEFAULT_LIMITS["default"],
             )
         )
-        return _scale_for_class(_scale_for_replicas(base, shared=self.shared_active), traffic_class)
+        return _scale_for_class(
+            _scale_for_replicas(base, op_class, shared=self.shared_active), traffic_class
+        )
 
     def _org_limit_for(self, org: str, op_class: str, traffic_class: str = "") -> Limit:
         ov = self._org_overrides.get((org, op_class))
@@ -513,7 +698,9 @@ class Limiter:
                 DEFAULT_ORG_LIMITS["default"],
             )
         )
-        return _scale_for_class(_scale_for_replicas(base, shared=self.shared_active), traffic_class)
+        return _scale_for_class(
+            _scale_for_replicas(base, op_class, shared=self.shared_active), traffic_class
+        )
 
     def _actor_limit_for(
         self, namespace: str, actor: str, op_class: str, traffic_class: str = ""
@@ -525,7 +712,7 @@ class Limiter:
         ov = self._actor_overrides.get((namespace, actor, op_class))
         if ov is not None:
             return _scale_for_class(
-                _scale_for_replicas(ov, shared=self.shared_active), traffic_class
+                _scale_for_replicas(ov, op_class, shared=self.shared_active), traffic_class
             )
         frac = actor_fraction()
         if frac >= 1.0:
@@ -533,6 +720,14 @@ class Limiter:
         # already replica- and class-scaled
         ns = self._ns_limit_for(namespace, op_class, traffic_class)
         return Limit(capacity=max(1.0, ns.capacity * frac), rate=ns.rate * frac)
+
+    def _subject_limit_for(self, org: str, op_class: str, traffic_class: str = "") -> Limit:
+        """A credential's share of its org's limit (already replica- and class-scaled)."""
+        base = self._org_limit_for(org, op_class, traffic_class)
+        frac = subject_fraction()
+        if frac >= 1.0:
+            return base
+        return Limit(capacity=max(1.0, base.capacity * frac), rate=base.rate * frac)
 
     @staticmethod
     def _key(*parts: str, traffic_class: str) -> tuple[str, ...]:
@@ -543,13 +738,11 @@ class Limiter:
         self, org: str, namespace: str, actor: str, op_class: str, traffic_class: str = ""
     ) -> TokenBucket | None:
         key = self._key(org, namespace, actor, op_class, traffic_class=traffic_class)
-        bucket = self._actor_buckets.get(key)
+        bucket = _lru_get(self._actor_buckets, key)
         if bucket is None:
             limit = self._actor_limit_for(namespace, actor, op_class, traffic_class)
             if limit is None:
                 return None
-            if len(self._actor_buckets) >= MAX_BUCKETS:
-                self._actor_buckets.pop(next(iter(self._actor_buckets)))
             bucket = TokenBucket(
                 limit,
                 clock=self._clock,
@@ -557,7 +750,19 @@ class Limiter:
                     self._actor_limit_for, namespace, actor, op_class, traffic_class
                 ),
             )
-            self._actor_buckets[key] = bucket
+            _lru_put(self._actor_buckets, key, bucket)
+        return bucket
+
+    def _bucket(
+        self,
+        buckets: dict[tuple[str, ...], TokenBucket],
+        key: tuple[str, ...],
+        limit_of: Callable[[], Limit],
+    ) -> TokenBucket:
+        bucket = _lru_get(buckets, key)
+        if bucket is None:
+            bucket = TokenBucket(limit_of(), clock=self._clock, limit_of=limit_of)
+            _lru_put(buckets, key, bucket)
         return bucket
 
     def _ns_bucket(
@@ -565,26 +770,77 @@ class Limiter:
     ) -> TokenBucket:
         # Keyed on (org, namespace): two orgs' same-named namespaces are two
         # tenants and never share a budget. Overrides stay keyed on the name.
-        key = self._key(org, namespace, op_class, traffic_class=traffic_class)
-        bucket = self._ns_buckets.get(key)
-        if bucket is None:
-            if len(self._ns_buckets) >= MAX_BUCKETS:
-                self._ns_buckets.pop(next(iter(self._ns_buckets)))
-            limit_of = functools.partial(self._ns_limit_for, namespace, op_class, traffic_class)
-            bucket = TokenBucket(limit_of(), clock=self._clock, limit_of=limit_of)
-            self._ns_buckets[key] = bucket
-        return bucket
+        return self._bucket(
+            self._ns_buckets,
+            self._key(org, namespace, op_class, traffic_class=traffic_class),
+            functools.partial(self._ns_limit_for, namespace, op_class, traffic_class),
+        )
 
     def _org_bucket(self, org: str, op_class: str, traffic_class: str = "") -> TokenBucket:
+        return self._bucket(
+            self._org_buckets,
+            self._key(org, op_class, traffic_class=traffic_class),
+            functools.partial(self._org_limit_for, org, op_class, traffic_class),
+        )
+
+    def _subject_bucket(
+        self, org: str, credential: str, op_class: str, traffic_class: str = ""
+    ) -> TokenBucket:
+        return self._bucket(
+            self._subject_buckets,
+            self._key(org, credential, op_class, traffic_class=traffic_class),
+            functools.partial(self._subject_limit_for, org, op_class, traffic_class),
+        )
+
+    def _group_active(self, org: str, group: str, op_class: str, traffic_class: str = "") -> int:
+        """Record an attempt of `group` in `op_class`, before it is judged, and count
+        the groups of `org` that made one in the last GROUP_ACTIVE_SECONDS, this one
+        included. A carved-out traffic class is counted apart, as its buckets are
+        apart: its domains divide its own limit and take no part of production's."""
+        now = self._clock()
         key = self._key(org, op_class, traffic_class=traffic_class)
-        bucket = self._org_buckets.get(key)
+        seen = _lru_get(self._group_seen, key)
+        if seen is None:
+            seen = {}
+            _lru_put(self._group_seen, key, seen)
+        seen[group] = now
+        for name in [g for g, at in seen.items() if now - at > GROUP_ACTIVE_SECONDS]:
+            del seen[name]
+        return len(seen)
+
+    def _group_limit(self, org: str, op_class: str, traffic_class: str, active: int) -> Limit:
+        """One of `active` equal parts of the org's limit (already replica- and
+        class-scaled), the capacity never under one token."""
+        base = self._org_limit_for(org, op_class, traffic_class)
+        if active <= 1:
+            return base
+        return Limit(capacity=max(1.0, base.capacity / active), rate=base.rate / active)
+
+    def _group_bucket(
+        self, org: str, group: str, op_class: str, traffic_class: str = ""
+    ) -> TokenBucket:
+        """The trust domain's bucket, sized to its share as it is now: the number of
+        active domains moves, so the share is set at every check, the fill kept and
+        capped at the new size."""
+        share = self._group_limit(
+            org, op_class, traffic_class, self._group_active(org, group, op_class, traffic_class)
+        )
+        key = self._key(org, group, op_class, traffic_class=traffic_class)
+        bucket = _lru_get(self._group_buckets, key)
         if bucket is None:
-            if len(self._org_buckets) >= MAX_BUCKETS:
-                self._org_buckets.pop(next(iter(self._org_buckets)))
-            limit_of = functools.partial(self._org_limit_for, org, op_class, traffic_class)
-            bucket = TokenBucket(limit_of(), clock=self._clock, limit_of=limit_of)
-            self._org_buckets[key] = bucket
+            bucket = TokenBucket(share, clock=self._clock)
+            _lru_put(self._group_buckets, key, bucket)
+        else:
+            bucket.capacity, bucket.rate = share.capacity, share.rate
+            bucket.tokens = min(bucket.tokens, bucket.capacity)
         return bucket
+
+    def _group_entry(self, org: str, group: str, op_class: str, cls: str) -> tuple[str, Limit]:
+        """The trust domain's bucket in the host-shared table, at its share as this
+        process counts the active domains."""
+        active = self._group_active(org, group, op_class, cls)
+        share = self._group_limit(org, op_class, cls, active)
+        return _shared_key("group", org, group, op_class, cls=cls), share
 
     def check(
         self,
@@ -594,6 +850,8 @@ class Limiter:
         org: str | None = None,
         actor: str | None = None,
         traffic_class: str = "",
+        org_tier: bool = True,
+        group: str = "",
     ) -> CheckResult:
         """Try to acquire one token from the namespace bucket AND (if provided)
         the org and actor buckets. If any bucket is empty, none is decremented —
@@ -614,22 +872,116 @@ class Limiter:
         production, interactive and an unclassified check draw from the base
         bucket the configured caps bound. A refusal in one class's bucket
         spends nothing in another's.
+
+        `org_tier=False` keys the namespace bucket on `org` but leaves the org bucket
+        out: the request's early charge (`check_caller`) already drew it.
+
+        `group` is the trust domain of the calling agent (`GROUP_CLASSES`): its share
+        of the org's bucket is drawn with the org tier, last, so a tie reads as an
+        earlier tier's. Ignored with no org, for an empty group and in any other class.
         """
         op_class = op_class_for(op_name)
         cls = bucket_class(traffic_class)
+        share_of = org if org_tier and group and op_class in GROUP_CLASSES else None
         store = self._store()
         if store is not None:
             return self._check_shared(
-                store, namespace, op_class, org=org, actor=actor, traffic_class=cls
+                store,
+                namespace,
+                op_class,
+                org=org,
+                actor=actor,
+                traffic_class=cls,
+                org_tier=org_tier,
+                group=group if share_of else "",
             )
         self._follow_divisor()
         buckets: list[TokenBucket] = [self._ns_bucket(org or "", namespace, op_class, cls)]
-        if org:
+        if org and org_tier:
             buckets.append(self._org_bucket(org, op_class, cls))
         if actor:
             ab = self._actor_bucket(org or "", namespace, actor, op_class, cls)
             if ab is not None:
                 buckets.append(ab)
+        if share_of:
+            buckets.append(self._group_bucket(share_of, group, op_class, cls))
+        return self._acquire(buckets)
+
+    def check_caller(
+        self,
+        org: str | None,
+        credential: str | None,
+        op_name: str,
+        *,
+        traffic_class: str = "",
+        group: str = "",
+    ) -> CheckResult | None:
+        """The early charge, made from the token before any gate work: one token from the
+        org bucket, the credential's subject bucket and, for an agent's worker call, its
+        trust domain's (`group`, as `check` takes it), all or none. `org` is None for a
+        wildcard-org token, whose subject key names '*' and whose org bucket the
+        namespace tier draws once the target org is authorized. None when no tier
+        applies (no token)."""
+        op_class = op_class_for(op_name)
+        cls = bucket_class(traffic_class)
+        share_of = org if group and op_class in GROUP_CLASSES else None
+        store = self._store()
+        if store is not None:
+            entries: list[tuple[str, Limit]] = []
+            if org:
+                entries.append(self._org_entry(org, op_class, cls))
+            if credential:
+                entries.append(
+                    (
+                        _shared_key("subject", org or "*", credential, op_class, cls=cls),
+                        self._subject_limit_for(org or "*", op_class, cls),
+                    )
+                )
+            if share_of:
+                entries.append(self._group_entry(share_of, group, op_class, cls))
+            return self._acquire_shared(store, entries) if entries else None
+        self._follow_divisor()
+        self._follow_subject_fraction()
+        buckets: list[TokenBucket] = []
+        if org:
+            buckets.append(self._org_bucket(org, op_class, cls))
+        if credential:
+            buckets.append(self._subject_bucket(org or "*", credential, op_class, cls))
+        if share_of:
+            buckets.append(self._group_bucket(share_of, group, op_class, cls))
+        return self._acquire(buckets) if buckets else None
+
+    def refund(self, org: str, op_name: str, *, traffic_class: str = "", group: str = "") -> None:
+        """Give back the org token an early charge took, and the token of the trust
+        domain it drew with it (`group`), each capped at its bucket's size, for a call
+        refused before its handler ran. A bucket evicted since is left alone."""
+        op_class = op_class_for(op_name)
+        cls = bucket_class(traffic_class)
+        grouped = bool(group) and op_class in GROUP_CLASSES
+        store = self._store()
+        if store is not None:
+            key, lim = self._org_entry(org, op_class, cls)
+            store.refund(key, lim.capacity, lim.rate)
+            if grouped:
+                # The share as it was last counted: a refund is no attempt.
+                seen = self._group_seen.get(self._key(org, op_class, traffic_class=cls), ())
+                active = len(seen)
+                share = self._group_limit(org, op_class, cls, active)
+                store.refund(
+                    _shared_key("group", org, group, op_class, cls=cls), share.capacity, share.rate
+                )
+            return
+        bucket = self._org_buckets.get(self._key(org, op_class, traffic_class=cls))
+        if bucket is not None:
+            bucket.give_back()
+        if grouped:
+            part = self._group_buckets.get(self._key(org, group, op_class, traffic_class=cls))
+            if part is not None:
+                part.give_back()
+
+    @staticmethod
+    def _acquire(buckets: list[TokenBucket]) -> CheckResult:
+        """One token from every bucket, or from none."""
 
         def _result(b: TokenBucket, *, allowed: bool, wait: float) -> CheckResult:
             return CheckResult(
@@ -665,12 +1017,20 @@ class Limiter:
         old, self._divisor = self._divisor, n
         if not old:
             return
-        for buckets in (self._ns_buckets, self._org_buckets, self._actor_buckets):
-            for b in buckets.values():
-                limit = b.limit_of() if b.limit_of is not None else None
-                if limit is not None:
-                    b.capacity, b.rate = limit.capacity, limit.rate
-                    b.tokens = min(b.tokens, b.capacity)
+        for buckets in (
+            self._ns_buckets,
+            self._org_buckets,
+            self._actor_buckets,
+            self._subject_buckets,
+        ):
+            _resize(buckets)
+
+    def _follow_subject_fraction(self) -> None:
+        """Resize the live subject buckets when LOOM_RATELIMIT_SUBJECT_FRACTION changed."""
+        frac = subject_fraction()
+        if frac != self._subject_fraction:
+            self._subject_fraction = frac
+            _resize(self._subject_buckets)
 
     def _check_shared(
         self,
@@ -681,29 +1041,37 @@ class Limiter:
         org: str | None,
         actor: str | None,
         traffic_class: str = "",
+        org_tier: bool = True,
+        group: str = "",
     ) -> CheckResult:
-        """The same three tiers, acquired together in the host-shared table.
+        """The same tiers, acquired together in the host-shared table.
         Keys carry the tier name so a namespace and an org with the same
         spelling never share a bucket, the org so two orgs' same-named
         namespaces never share one, and the traffic class as a trailing
         component for the carved-out class (`bench`)."""
         cls = bucket_class(traffic_class)
-        suffix = f"\0{cls}" if cls else ""
         o = org or ""
         entries: list[tuple[str, Limit]] = [
             (
-                f"ns\0{o}\0{namespace}\0{op_class}{suffix}",
+                _shared_key("ns", o, namespace, op_class, cls=cls),
                 self._ns_limit_for(namespace, op_class, cls),
             )
         ]
-        if org:
-            entries.append(
-                (f"org\0{org}\0{op_class}{suffix}", self._org_limit_for(org, op_class, cls))
-            )
+        if org and org_tier:
+            entries.append(self._org_entry(org, op_class, cls))
         if actor:
             al = self._actor_limit_for(namespace, actor, op_class, cls)
             if al is not None:
-                entries.append((f"actor\0{o}\0{namespace}\0{actor}\0{op_class}{suffix}", al))
+                entries.append((_shared_key("actor", o, namespace, actor, op_class, cls=cls), al))
+        if org and group:  # `check` names a group only where the tier applies
+            entries.append(self._group_entry(org, group, op_class, cls))
+        return self._acquire_shared(store, entries)
+
+    def _org_entry(self, org: str, op_class: str, cls: str) -> tuple[str, Limit]:
+        return _shared_key("org", org, op_class, cls=cls), self._org_limit_for(org, op_class, cls)
+
+    @staticmethod
+    def _acquire_shared(store: SharedBucketStore, entries: list[tuple[str, Limit]]) -> CheckResult:
         res = store.check([(k, lim.capacity, lim.rate) for k, lim in entries])
         lim = entries[res.binding][1]
         remaining = res.remaining[res.binding]
@@ -730,10 +1098,12 @@ class Limiter:
         fan-out across all of the org's namespaces for this op class."""
         self._org_overrides[(org, op_class)] = limit
         self._apply_override(self._org_buckets, (org, op_class), limit)
+        _resize(self._subject_buckets)
 
     def clear_org_limit(self, org: str, op_class: str) -> None:
         self._org_overrides.pop((org, op_class), None)
         self._restore_default(self._org_buckets, (org, op_class), DEFAULT_ORG_LIMITS)
+        _resize(self._subject_buckets)
 
     def set_actor_limit(self, namespace: str, actor: str, op_class: str, limit: Limit) -> None:
         """Install a per-(namespace, actor) override for one op_class. Creates
@@ -749,19 +1119,20 @@ class Limiter:
         *,
         skip: int = 0,
     ) -> None:
-        """Resize the live bucket(s) an override reaches: the base key and every
-        class-suffixed key on it, sized as a fresh bucket would be: the
-        replica share of the override, times a carved-out class's fraction.
-        `skip` leading key elements (the org) are not part of what the
-        override names."""
+        """Resize the live bucket(s) an override reaches: the base key, which ends
+        with the op class, and every class-suffixed key on it, sized as a fresh
+        bucket would be: the replica share of the override, times a carved-out
+        class's fraction. `skip` leading key elements (the org) are not part of
+        what the override names."""
         self._follow_divisor()
+        share = _scale_for_replicas(limit, op_class=base[-1], shared=self.shared_active)
         for full_key, existing in buckets.items():
             key = full_key[skip:]
             if key[: len(base)] != base or len(key) > len(base) + 1:
                 continue
             cls = key[len(base)] if len(key) > len(base) else ""
             # As a fresh bucket would be: the replica share, then the class's.
-            scaled = _scale_for_class(_scale_for_replicas(limit, shared=self.shared_active), cls)
+            scaled = _scale_for_class(share, cls)
             existing.capacity = scaled.capacity
             existing.rate = scaled.rate
             existing.tokens = min(existing.tokens, scaled.capacity)
@@ -786,6 +1157,9 @@ class Limiter:
         self._ns_buckets.clear()
         self._org_buckets.clear()
         self._actor_buckets.clear()
+        self._subject_buckets.clear()
+        self._group_buckets.clear()
+        self._group_seen.clear()
         if self._shared is not None:
             self._shared.reset()
 
@@ -794,6 +1168,9 @@ class Limiter:
         self._ns_buckets.clear()
         self._org_buckets.clear()
         self._actor_buckets.clear()
+        self._subject_buckets.clear()
+        self._group_buckets.clear()
+        self._group_seen.clear()
         self._ns_overrides.clear()
         self._org_overrides.clear()
         self._actor_overrides.clear()
@@ -816,18 +1193,28 @@ def admit_route(
     actor: str | None,
     label: str = "",
     traffic_class: str = "",
+    org_tier: bool = True,
+    group: str = "",
 ) -> None:
     """The rate-limit buckets of `op_name`, drawn for a route that serves it outside
     the op dispatcher, as the transports draw them for the op in `traffic_class` (''
     for a route that does not classify its calls): RATE_LIMITED when one is empty; a
     limiter that fails admits the request, as it admits an op, and its log names `label`
-    (the route) or the op."""
+    (the route) or the op. `org_tier=False` when the request's early charge drew the org
+    bucket. `group` is the trust domain of a calling agent, whose share is drawn with
+    the org tier (`Limiter.check`)."""
     from server.core import fail_open
     from server.core.errors import RateLimitedError
 
     try:
         rl = get_limiter().check(
-            namespace, op_name, org=org, actor=actor or None, traffic_class=traffic_class
+            namespace,
+            op_name,
+            org=org,
+            actor=actor or None,
+            traffic_class=traffic_class,
+            org_tier=org_tier,
+            group=group,
         )
     except Exception as e:  # noqa: BLE001 — the limiter fails open: the request is admitted
         fail_open.note("rate_limit", label or op_name, e)
@@ -835,3 +1222,143 @@ def admit_route(
     if not rl.allowed:
         wait = max(1, int(rl.retry_after_s + 0.99))
         raise RateLimitedError("rate limit exceeded; retry later", retry_after_s=wait)
+
+
+def admit_route_org(
+    op_name: str, auth: Any, org: str, *, label: str = "", traffic_class: str = ""
+) -> None:
+    """The org bucket of `op_name` for a route call that names no namespace, when the
+    request's early charge did not draw it (a wildcard-org token, or an early charge
+    that failed open): RATE_LIMITED when it is empty. Nothing with auth off; a limiter
+    that fails admits the call and its log names `label` (the route) or the op."""
+    if auth is None or not org or org_charged():
+        return
+    from server.core import fail_open
+    from server.core.errors import RateLimitedError
+
+    try:
+        rl = get_limiter().check_caller(org, None, op_name, traffic_class=traffic_class)
+    except Exception as e:  # noqa: BLE001 — the limiter fails open: the request is admitted
+        fail_open.note("rate_limit", label or op_name, e)
+        return
+    if rl is not None and not rl.allowed:
+        wait = max(1, int(rl.retry_after_s + 0.99))
+        raise RateLimitedError("rate limit exceeded; retry later", retry_after_s=wait)
+
+
+@dataclass(slots=True)
+class CallerCharge:
+    """One request's early charge (`Limiter.check_caller`). When the call is refused before
+    its handler starts, `settle` gives back the org token and the trust domain's (`group`),
+    but only when the charge also drew a subject token: the subject token, never given
+    back, pays for the gate work the refused call caused. A charge with no credential (a
+    trusted caller) keeps its org token. Once the handler starts, or a stored answer is
+    replayed, it is kept."""
+
+    org: str | None
+    credential: str | None
+    op_name: str
+    traffic_class: str
+    result: CheckResult | None  # None: no tier applied, or the limiter failed (admitted)
+    kept: bool = False
+    group: str = ""
+
+    @property
+    def refused(self) -> bool:
+        return self.result is not None and not self.result.allowed
+
+    @property
+    def retry_after_s(self) -> int:
+        return max(1, int(self.result.retry_after_s + 0.99)) if self.result is not None else 1
+
+    @property
+    def drew_org(self) -> bool:
+        """Whether this charge took a token from the org bucket."""
+        return bool(self.org) and self.result is not None and self.result.allowed
+
+    def settle(self) -> None:
+        """Give back the org token of a call refused before its handler started."""
+        org = self.org if self.drew_org else None
+        if org is None or self.kept or not self.credential:
+            return
+        try:
+            get_limiter().refund(
+                org, self.op_name, traffic_class=self.traffic_class, group=self.group
+            )
+        except Exception as e:  # noqa: BLE001 — a lost refund costs the org one token, never the call
+            from server.core import fail_open
+
+            fail_open.note("rate_limit", self.op_name, e)
+
+
+_CHARGE: contextvars.ContextVar[CallerCharge | None] = contextvars.ContextVar(
+    "loom_caller_charge", default=None
+)
+
+
+def charge_caller(
+    op_name: str,
+    *,
+    org: str | None,
+    credential: str | None,
+    traffic_class: str = "",
+    group: str = "",
+) -> CallerCharge:
+    """Draw the early charge for a call to `op_name`, with the share of the calling
+    agent's trust domain (`group`). A limiter that fails admits the call, as the
+    namespace tier does."""
+    from server.core import fail_open
+
+    try:
+        result = get_limiter().check_caller(
+            org, credential, op_name, traffic_class=traffic_class, group=group
+        )
+    except Exception as e:  # noqa: BLE001 — the limiter fails open: the request is admitted
+        fail_open.note("rate_limit", op_name, e)
+        result = None
+    return CallerCharge(org, credential, op_name, traffic_class, result, group=group)
+
+
+@contextmanager
+def charged(charge: CallerCharge) -> Iterator[CallerCharge]:
+    """`charge` as the running request's for the block; its org token is given back when
+    the block ends before `keep_charge`."""
+    token = _CHARGE.set(charge)
+    try:
+        yield charge
+    finally:
+        _CHARGE.reset(token)
+        charge.settle()
+
+
+def keep_charge() -> None:
+    """The running request's handler started (or its stored answer is replayed): its
+    early charge is kept."""
+    charge = _CHARGE.get()
+    if charge is not None:
+        charge.kept = True
+
+
+def org_charged() -> bool:
+    """Whether the running request's early charge drew its org bucket, so a later draw
+    leaves the org tier out."""
+    charge = _CHARGE.get()
+    return charge is not None and charge.drew_org
+
+
+def charge_route(op_name: str, auth: Any, *, traffic_class: str = "") -> CallerCharge:
+    """The early charge for a route served outside the op dispatcher, from its verified
+    token: RATE_LIMITED when the org or the credential's bucket is empty."""
+    from server.core.errors import RateLimitedError
+
+    charge = charge_caller(
+        op_name,
+        org=caller_org(auth),
+        credential=caller_credential(auth),
+        traffic_class=traffic_class,
+    )
+    if charge.refused:
+        raise RateLimitedError(
+            "rate limit exceeded; retry later", retry_after_s=charge.retry_after_s
+        )
+    return charge

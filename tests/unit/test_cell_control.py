@@ -13,20 +13,13 @@ from server.cli import cell_control
 from tests.unit.test_cell_attach import FakeConn
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="function")
+@pytest.mark.usefixtures("pg_clock")
 async def test_uncertain_commit_closes_before_cancelling_work(monkeypatch):
-    from server.core import pg
-    from tests.unit.clock_fake import ManualClock
-
-    clock = ManualClock()
-    monkeypatch.setattr(cell_control, "time", clock)
-    monkeypatch.setattr(pg, "time", clock)
-
     class Stalled(FakeConn):
         async def execute(self, sql: str, *args: Any) -> str:
             answer = await super().execute(sql, *args)
             if sql == "COMMIT":
-                clock.advance(0.03)
                 try:
                     await asyncio.Future()
                 finally:
@@ -57,7 +50,8 @@ async def test_failure_never_starts_rollback_or_replaces_original():
     assert "ROLLBACK" not in conn.executed and "TERMINATE" not in conn.executed
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="function")
+@pytest.mark.usefixtures("pg_clock")
 async def test_cancellation_during_body_closes_before_work_cancel():
     conn = FakeConn()
     owner = cell_control.Owner()
@@ -112,9 +106,9 @@ def snapshot():
 @pytest.mark.parametrize("after_claim", [False, True])
 async def test_lost_lock_never_reconnects_or_continues_claim(monkeypatch, after_claim):
     lock = AsyncMock(
-        side_effect=[None, cell_control._refused("lost")]
+        side_effect=[None, cell_control.refused("lost")]
         if after_claim
-        else cell_control._refused("lost")
+        else cell_control.refused("lost")
     )
     monkeypatch.setattr(cell_control, "check_lock", lock)
     monkeypatch.setattr(cell_control, "paired", AsyncMock())
@@ -228,22 +222,12 @@ async def test_terminal_mode_failure_never_resets_unknown_or_retries(failed):
     assert conn.executed.count("BEGIN") == 1
 
 
-@pytest.mark.asyncio
-async def test_expired_phase_does_not_receive_another_exit_allowance(monkeypatch):
-    import time
-
-    from server.core import pg
-    from tests.unit.clock_fake import ManualClock
-
-    clock = ManualClock()
-    monkeypatch.setattr(cell_control, "time", clock)
-    monkeypatch.setattr(pg, "time", clock)
-
+@pytest.mark.asyncio(loop_scope="function")
+async def test_expired_phase_does_not_receive_another_exit_allowance(monkeypatch, pg_clock):
     class StalledClose(FakeConn):
         async def close(self, **kwargs):
             self.timeouts = [kwargs["timeout"]]
             self.executed.append("CLOSE START")
-            clock.advance(kwargs["timeout"])
             await asyncio.Future()
 
     conn = StalledClose()
@@ -255,22 +239,23 @@ async def test_expired_phase_does_not_receive_another_exit_allowance(monkeypatch
     monkeypatch.setattr(cell_control, "TRANSACTION_S", 0.04)
 
     async def stalled():
-        clock.advance(0.03)
         await asyncio.Future()
 
     async def body(owned):
         return await owned.transaction(stalled)
 
-    started = time.monotonic()
+    started = pg_clock()
     with pytest.raises(TimeoutError):
         await cell_control.run("test", body)
-    assert time.monotonic() - started < 0.3
+    assert pg_clock() - started == pytest.approx(0.04)
     assert conn.executed.count("CLOSE START") == 1
-    assert 0 < conn.timeouts[0] <= 0.02
+    # The phase waits 0.03 s; the close gets the rest of its 0.04 s end, not an exit allowance.
+    assert conn.timeouts[0] == pytest.approx(0.01)
     assert "TERMINATE" in conn.executed
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="function")
+@pytest.mark.usefixtures("pg_clock")
 async def test_late_connection_is_discarded_without_starting_command_work(monkeypatch):
     import asyncpg
 
@@ -328,7 +313,8 @@ async def test_successful_body_cannot_hide_failed_required_close(monkeypatch):
     assert "TERMINATE" in conn.executed
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="function")
+@pytest.mark.usefixtures("pg_clock")
 async def test_late_connection_arriving_inside_reserve_is_closed_once(monkeypatch):
     import asyncpg
 

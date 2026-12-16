@@ -7,22 +7,22 @@ and the limits look as they do: docs/architecture/security.md ("Device grant").
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import hmac
 import html
 import secrets
 import time
-from collections import OrderedDict
 from typing import Any
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 
-from server.auth import attempts, claims, oauth, oidc, scim
+from server.auth import attempts, claims, oauth, scim
 from server.auth.attempts import Attempts, address_key, client_address
 from server.auth.jwt import new_jti
 from server.auth.oauth_store import CodeReplayed, Device, token_id
+from server.auth.org_connections import DEPLOYMENT_IDP, Via
+from server.core.ttl_cache import TtlCache
 from server.observability import audit
 from server.settings import settings
 
@@ -41,9 +41,9 @@ _USER_CODE_LENGTH = 8  # 20**8 ≈ 2**34.6, against 10 guesses per address per 1
 _requests_by_address = Attempts("device.start", 30, 900)
 _wrong_codes_by_address = Attempts("device.wrong_code", 10, 900)
 # One poll per interval (with a second of slack for timer jitter); a faster
-# poll gets `slow_down`. Pacing, not a limit, so it is kept per process.
-_last_polls: OrderedDict[str, float] = OrderedDict()
-_LAST_POLLS_KEPT = 10_000
+# poll gets `slow_down`. Pacing, not a limit, so it is kept per process: a device
+# polled in the last `_INTERVAL - 1` seconds.
+_last_polls: TtlCache[str, bool] = TtlCache(_INTERVAL - 1, name="auth.device_polls", maxsize=10_000)
 
 
 class _TooManyWrong(Exception):
@@ -72,14 +72,9 @@ async def _look_up_counted(code_id: str, key: str) -> Device | None:
 
 
 def _polled_too_soon(device_id: str) -> bool:
-    now = time.monotonic()
-    last = _last_polls.get(device_id)
-    if last is not None and now - last < _INTERVAL - 1:
+    if device_id in _last_polls:
         return True
-    _last_polls[device_id] = now
-    _last_polls.move_to_end(device_id)
-    if len(_last_polls) > _LAST_POLLS_KEPT:
-        _last_polls.popitem(last=False)
+    _last_polls.put(device_id, True)
     return False
 
 
@@ -145,12 +140,12 @@ async def device_authorization(request: Request) -> JSONResponse:
     )
 
 
-def _code_form(user_code: str, error: str = "", status_code: int = 200) -> Response:
-    sso = settings.oauth_login_provider == "oidc"
+async def _code_form(user_code: str, error: str = "", status_code: int = 200) -> Response:
     sign_in = (
         '<button type="submit">Continue with single sign-on</button>'
-        if sso
-        else """<input name="identifier" placeholder="email or namespace"
+        if await oauth.sso_offered()
+        else f"""{oauth.org_field()}
+<input name="identifier" placeholder="email or namespace"
        autocomplete="username" required>
 <input name="password" type="password" placeholder="password"
        autocomplete="current-password" required>
@@ -171,13 +166,18 @@ def _code_form(user_code: str, error: str = "", status_code: int = 200) -> Respo
 
 
 @router.get("/oauth/device")
-async def device_page(user_code: str = "") -> Response:
-    return _code_form(user_code)
+async def device_page(request: Request, user_code: str = "") -> Response:
+    return await _code_form(user_code)
 
 
 @router.post("/oauth/device")
 async def device_sign_in(request: Request) -> Response:
-    from server.auth.login import LoginThrottled, resolve_user_credentials
+    from server.auth.login import (
+        LoginThrottled,
+        password_org,
+        resolve_user_credentials,
+        sso_only_refusal,
+    )
 
     f = await oauth.form_body(request)
     typed = f.get("user_code", "")
@@ -186,36 +186,41 @@ async def device_sign_in(request: Request) -> Response:
     try:
         device = await _look_up_counted(_user_code_id(user_code), address_key(address))
     except _TooManyWrong:
-        return _code_form(typed, "Too many wrong codes. Try again later.", 429)
+        return await _code_form(typed, "Too many wrong codes. Try again later.", 429)
     if device is None:
-        return _code_form(typed, "That code is wrong or has expired.", 400)
+        return await _code_form(typed, "That code is wrong or has expired.", 400)
     if device["status"] != "pending":
-        return _decided_page(device)
-    if settings.oauth_login_provider == "oidc":
+        return await _decided_page(device)
+    connection = await oauth.host_connection()
+    if connection is not None or settings.oauth_login_provider == "oidc":
         return await oauth.start_oidc_login(
             "device",
             address,
+            connection=connection,
             user_code=user_code,  # the cookie is sealed whole
         )
+    org = password_org(f.get("org", ""))
+    if refusal := await sso_only_refusal(org):
+        return await _code_form(typed, refusal, 404)
     try:
         identity = await resolve_user_credentials(
-            f.get("identifier", ""), f.get("password", ""), address=address
+            f.get("identifier", ""), f.get("password", ""), address=address, org=org
         )
     except LoginThrottled:
-        return _code_form(typed, "Too many failed sign-ins. Try again later.", 429)
+        return await _code_form(typed, "Too many failed sign-ins. Try again later.", 429)
     if identity is None:
-        return _code_form(typed, "Invalid email or password.", 401)
+        return await _code_form(typed, "Invalid email or password.", 401)
     return await signed_in(user_code, identity, "")
 
 
-def _decided_page(device: Device) -> Response:
+async def _decided_page(device: Device) -> Response:
     # Approved by whoever entered the code first: if that was not this person,
     # the terminal is signed in as someone else.
     if device["status"] == "approved":
         error = "That code was already used. If you did not approve it, run loom logout there."
     else:
         error = "That sign-in was ended. Run loom login again."
-    return _code_form("", error, 400)
+    return await _code_form("", error, 400)
 
 
 def _expired_page() -> Response:
@@ -242,9 +247,10 @@ def _busy_page() -> Response:
     )
 
 
-async def _revoke_all(*tokens: str) -> None:
-    for token in tokens:
-        await oidc.revoke(token)  # a no-op for ''
+async def _revoke_all(dropped: list[tuple[str, Via]]) -> None:
+    """Revoke each IdP refresh token at the IdP it came from."""
+    for token, via in dropped:
+        await oauth.revoke_at_idp(token, via)  # a no-op for ''
 
 
 async def signed_in(
@@ -253,15 +259,16 @@ async def signed_in(
     upstream_refresh: str,
     *,
     verified_email: str = "",
+    via: Via = DEPLOYMENT_IDP,
 ) -> Response:
     """The user has signed in: remember who, and ask them to confirm. Two
     different people signing in with one code means one of them got it from
     the other's screen; neither can tell which, so the grant ends and the
-    terminal has to start again."""
+    terminal has to start again. `via`: the IdP the sign-in came through."""
     subject, org, *_ = identity
     if refused := await oauth._refused_sign_in(
         subject,
-        {"kind": "device", "user_code": user_code},
+        {"kind": "device", "user_code": user_code, **via.pending_fields()},
         upstream_refresh,
         org=org,
         verified_email=verified_email,
@@ -272,11 +279,16 @@ async def signed_in(
         for attempt in range(3):
             device = await oauth.store.device_by_user_code(_user_code_id(user_code))
             if device is None or device["status"] != "pending":
-                outcome, dropped = "decided", [upstream_refresh]
+                outcome, dropped = "decided", [(upstream_refresh, via)]
                 break
             try:
                 outcome, dropped = await _sign_in(
-                    device, identity, upstream_refresh, ticket, verified_email=verified_email
+                    device,
+                    identity,
+                    upstream_refresh,
+                    ticket,
+                    verified_email=verified_email,
+                    via=via,
                 )
                 break
             except claims.Changed:
@@ -284,13 +296,13 @@ async def signed_in(
                     raise
                 # Someone signed in on it at the same moment: decide again on what they wrote.
     except claims.Busy:
-        await _revoke_all(upstream_refresh)
+        await _revoke_all([(upstream_refresh, via)])
         return _busy_page()
-    await _revoke_all(*dropped)
+    await _revoke_all(dropped)
     if device is None:
         return _expired_page()
     if outcome == "decided":
-        return _decided_page(device)
+        return await _decided_page(device)
     if outcome == "conflict":
         return oauth.html_page(
             "Sign-in stopped",
@@ -326,18 +338,19 @@ async def _sign_in(
     ticket: str,
     *,
     verified_email: str = "",
-) -> tuple[str, list[str]]:
+    via: Via = DEPLOYMENT_IDP,
+) -> tuple[str, list[tuple[str, Via]]]:
     """Record who signed in on `device`: the outcome, and the IdP tokens no
-    longer needed."""
+    longer needed with the IdP each came from."""
     subject, org, namespaces, roles = identity
+    held = device["upstream_refresh"], Via.from_session(device)
     # One principal is its (org, subject): an `alice` of another org is someone else.
     if device["subject"] and (device["org"], device["subject"]) != (org, subject):
         await oauth.store.save_device(
             device | {"status": "denied", "ticket": "", "upstream_refresh": ""}
         )
-        return "conflict", [upstream_refresh, device["upstream_refresh"]]
+        return "conflict", [(upstream_refresh, via), held]
     # The same person signing in again replaces their IdP token.
-    previous = device["upstream_refresh"]
     signed_in_device: Device = {
         **device,
         "subject": subject,
@@ -347,9 +360,11 @@ async def _sign_in(
         "upstream_refresh": upstream_refresh,
         "verified_email": scim.normalized(verified_email),
         "ticket": token_id(ticket),
+        "connection_id": via.connection_id,
+        "connection_issuer": via.issuer,
     }
     await oauth.store.save_device(signed_in_device)
-    return "confirm", [previous] if previous != upstream_refresh else []
+    return "confirm", [held] if held[0] != upstream_refresh else []
 
 
 async def deny(user_code: str) -> None:
@@ -380,11 +395,18 @@ async def device_approve(request: Request) -> Response:
             or not secrets.compare_digest(device["ticket"], token_id(ticket))
         ):
             return _expired_page()
-        if approved and await scim.refuses_subject(
-            device["subject"], org=device["org"], verified_email=device.get("verified_email", "")
+        via = Via.from_session(device)
+        # The org connection it signed in through may have changed since: then it mints nothing.
+        if approved and (
+            await scim.refuses_subject(
+                device["subject"],
+                org=device["org"],
+                verified_email=device.get("verified_email", ""),
+            )
+            or not await oauth.connection_serves(via)
         ):
             approved = False
-        dropped = "" if approved else device["upstream_refresh"]
+        dropped = [("" if approved else device["upstream_refresh"], via)]
         device |= {
             "status": "approved" if approved else "denied",
             "ticket": "",  # one use
@@ -412,6 +434,7 @@ async def device_approve(request: Request) -> Response:
             "family": device["family"],
             "requested_from": device["address"],
             "approved_from": client_address(request),
+            **({"roles": device["roles"]} if approved else {}),  # what the approval minted
         },
     )
     if not approved:
@@ -446,14 +469,7 @@ async def device_code_grant(f: dict[str, str]) -> dict[str, Any]:
         raise oauth.OAuthError("authorization_pending")
     if device["status"] != "approved":
         raise oauth.OAuthError("access_denied")
-    try:
-        return await oauth.issue_tokens(device, DEVICE_CLIENT_ID, since=device["exp"] - _DEVICE_TTL)
-    except oauth.OAuthError:
-        raise  # a refusal stands
-    except asyncio.CancelledError:  # cancelled at shutdown: the device code is the CLI's again
-        await oauth.put_back(oauth.store.save_device(device))
-        raise
-    except Exception as e:  # Loom's own failure: unspend the code so the next poll is no replay
-        oauth.log.warning("oauth: issuing tokens for a device grant failed: %s", e)
-        await oauth.put_back(oauth.store.save_device(device))
-        raise oauth.OAuthError("temporarily_unavailable", 503, headers={"Retry-After": "5"}) from e
+    since = device["exp"] - _DEVICE_TTL
+    return await oauth.issue_first_tokens(
+        device, DEVICE_CLIENT_ID, since, lambda: oauth.store.save_device(device)
+    )

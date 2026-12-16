@@ -5,11 +5,11 @@ verified token's own org, or in the sign-up org an org-less or `*` token is serv
 
 The op routes and MCP check the org each call acts in at the op gate
 (`gates.authorize`); a route that acts in an org its request names checks that org
-itself (`check_authorized`, `admit_org`); the rest act in no org. Only the routes
-`acts_in_token_org` names are checked here, the ones the route census marks `token`,
-so a platform admin whose own org lives elsewhere still reaches the routes that act
-in no org or in a held one. A request with no bearer, a malformed header or a token
-that does not verify passes to the route, which answers it.
+itself (`check_authorized`, `admit_org` or `tenancy.acted_for_and_held`); the rest act in
+no org. Only the routes `acts_in_token_org` names are checked here, the ones the route
+census marks `token`, so a platform admin whose own org lives elsewhere still reaches the
+routes that act in no org or in a held one. A request with no bearer, a malformed header
+or a token that does not verify passes to the route, which answers it.
 """
 
 from __future__ import annotations
@@ -38,7 +38,10 @@ log = logging.getLogger(__name__)
 
 # The routes that act in the caller's org (the route census's `token`): the token's, or
 # on two of them the sign-up org (`acting_org`).
-_TOKEN_ORG_ROUTES = frozenset({"/v1/assistant/chat/completions"})
+ASSISTANT_PATH = "/v1/assistant/chat/completions"
+_TOKEN_ORG_ROUTES = frozenset(
+    {ASSISTANT_PATH, "/v1/worker-connect/start", "/v1/worker-connect/finish"}
+)
 _TOKEN_ORG_PREFIXES = ("/scim/v2/Groups", "/v1/me/")
 
 
@@ -91,7 +94,9 @@ class TenancyMiddleware:
             # gets the error's kind; the text is logged.
             from server.observability.metrics import record_auth_refusal
 
-            record_auth_refusal(e, transport="http")
+            # The assistant's answers count as assistant.ask's requests; the rest are other.
+            surface = "op" if path == ASSISTANT_PATH else "other"
+            record_auth_refusal(e, transport="http", surface=surface)
             kind = shown_unauthenticated(log, "tenancy middleware", e)
             message = f"this server cannot judge the token yet ({kind}); retry shortly"
             await _refuse(
@@ -111,15 +116,12 @@ class TenancyMiddleware:
             return
         try:
             org = acting_org(path, info)
-            from server.auth.authz import check_acted_for
-
             caller = (
                 replace(info, org=org) if not info.org and path in _SIGN_UP_ORG_ROUTES else info
             )
-            await check_acted_for(caller, org)
             # The sign-up org a route falls back to is not the token's: no principal, so
             # it is recorded or refused, never placed, as for a sign-up.
-            await tenancy.ensure_held(org, info if org == info.org else None)
+            await tenancy.acted_for_and_held(org, caller, principal=org == info.org)
         except PermissionError as e:
             log.info("tenancy middleware refused caller: %s", e)
             await _refuse(

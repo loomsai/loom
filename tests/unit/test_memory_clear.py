@@ -198,7 +198,7 @@ async def test_clear_star_agent_tombstones_without_an_agent_filter(
             org="acme", namespace="chat", user_id="u1", agent="*", confirm_subject="u1"
         )
     )
-    memory_read = ch.statements("SELECT * FROM loom.memory FINAL")[0]
+    memory_read = ch.statements("LIMIT {clear_limit:UInt32}")[0]
     assert "user_id = {" in memory_read.sql
     assert "agent = {" not in memory_read.sql
     assert "agent" not in memory_read.params
@@ -218,7 +218,7 @@ async def test_clear_star_user_tombstones_without_a_user_filter(
             org="acme", namespace="chat", user_id="*", agent="bot", confirm_subject="bot"
         )
     )
-    memory_read = ch.statements("SELECT * FROM loom.memory FINAL")[0]
+    memory_read = ch.statements("LIMIT {clear_limit:UInt32}")[0]
     assert "agent = {" in memory_read.sql
     assert "user_id = {" not in memory_read.sql
     assert "uid" not in memory_read.params
@@ -292,7 +292,7 @@ async def test_a_clear_keeps_vectors_only_for_the_locked_identity_in_clickhouse(
     ch = (
         RecordingCH()
         .on("SELECT max(version) AS v", [{"v": 0}])
-        .on("SELECT * FROM loom.memory FINAL", [])
+        .on("LIMIT {clear_limit:UInt32}", [])
         .on("SELECT count() AS n FROM loom.memory FINAL", [{"n": 1}], times=1)
     )
     ch.on("SELECT count() AS n", [{"n": 1}])
@@ -345,7 +345,7 @@ async def test_a_bucketed_clear_keeps_every_locked_identitys_vector_in_clickhous
     ch = (
         RecordingCH()
         .on("SELECT max(version) AS v", [{"v": 0}])
-        .on("SELECT * FROM loom.memory FINAL", [])
+        .on("LIMIT {clear_limit:UInt32}", [])
         .on("SELECT count() AS n FROM loom.memory FINAL", [{"n": 4}], times=1)
     )
     ch.on("SELECT count() AS n", [{"n": 1}])
@@ -388,7 +388,7 @@ async def test_a_clear_names_a_bounded_number_of_locked_identities_per_mutation(
     ch = (
         RecordingCH()
         .on("SELECT max(version) AS v", [{"v": 0}])
-        .on("SELECT * FROM loom.memory FINAL", [])
+        .on("LIMIT {clear_limit:UInt32}", [])
         .on("SELECT count() AS n FROM loom.memory FINAL", [{"n": locked_n}], times=1)
     )
     ch.on("SELECT count() AS n", [{"n": 100_000}])
@@ -462,7 +462,7 @@ async def test_clear_accepts_dash_beside_a_named_axis(
             org="acme", namespace="chat", user_id=user_id, agent=agent, confirm_subject=named
         )
     )
-    memory_read = ch.statements("SELECT * FROM loom.memory FINAL")[0]
+    memory_read = ch.statements("LIMIT {clear_limit:UInt32}")[0]
     assert "user_id = {" in memory_read.sql and "agent = {" in memory_read.sql
     assert (memory_read.params["uid"], memory_read.params["agent"]) == (user_id, agent)
 
@@ -494,7 +494,12 @@ async def test_clear_refuses_a_scope_that_names_nobody(
     assert exc.value.detail["code"] == "MISSING_SCOPE"
 
 
-def _clear_ch(monkeypatch: pytest.MonkeyPatch, tombstoned: list[dict]):
+def _clear_ch(monkeypatch: pytest.MonkeyPatch, tombstoned: list[dict], rendered: str = ""):
+    """A ClickHouse that holds `tombstoned` (two rows when empty) as the heads of the scope.
+    The page answers each row with its stored text; the read by identity answers the
+    same, or with `rendered` as the full projection does: `value` the rendering and
+    `value_text` the text."""
+    from collections import Counter
     from unittest.mock import AsyncMock
 
     from server.memory.store import lifecycle
@@ -519,8 +524,14 @@ def _clear_ch(monkeypatch: pytest.MonkeyPatch, tombstoned: list[dict]):
         for row in supplied
     ]
 
+    asked: Counter[tuple | None] = Counter()
+
     def page(sql, params):
         after = params.get("after")
+        # A clear whose write is refused reads its page again: bounded here, since the
+        # loop awaits nothing but this client.
+        asked[after] += 1
+        assert asked[after] < 3, f"the clear read the page after {after} a third time"
         return [r for r in rows if after is None or lifecycle.key_in_namespace(r) > after][
             : params["clear_limit"]
         ]
@@ -530,15 +541,26 @@ def _clear_ch(monkeypatch: pytest.MonkeyPatch, tombstoned: list[dict]):
         .on("SELECT max(version) AS v", [{"v": 0}])
         .on("SELECT count() AS n FROM loom.memory FINAL", [{"n": 0}], times=1)
     )
+    ch.on("FROM loom.memory_refusals", [])
     ch.on("SELECT count() AS n", [{"n": 2}])
-    ch.on("SELECT * FROM loom.memory FINAL", page)
+    ch.on("LIMIT {clear_limit:UInt32}", page)
     ch.on("SELECT DISTINCT cityHash64", [])
-    ch.on(
-        "PREWHERE (org, namespace, agent, user_id, session_id, memory_key)",
-        lambda sql, params: [
-            r for r in ch.inserted("memory") if lifecycle.identity_key(r) in params["keys"]
-        ],
-    )
+
+    def heads(sql, params):
+        current = {}
+        for row in [*rows, *ch.inserted("memory")]:
+            key = lifecycle.identity_key(row)
+            if key not in current or row["version"] >= current[key]["version"]:
+                current[key] = row
+        found = [current[key] for key in params["keys"] if key in current]
+        if rendered:
+            return [
+                {**r, "value": rendered, "value_text": r["value"], "value_json": rendered}
+                for r in found
+            ]
+        return found
+
+    ch.on("PREWHERE (org, namespace, agent, user_id, session_id, memory_key)", heads)
     monkeypatch.setattr(lifecycle, "reemit_embedding_rows_for_keys", AsyncMock(return_value=0))
     return ch.install(monkeypatch)
 
@@ -558,6 +580,28 @@ async def test_clear_without_subscribers_still_writes_complete_versions(
     assert out.rows_affected == {"loom.memory": 2, "loom.memory_embeddings": 2}
     assert len(ch.inserted("memory")) == 2
     assert len(ch.statements("ALTER TABLE", kind="execute")) == 1
+
+
+@pytest.mark.asyncio
+async def test_clear_tombstones_an_object_whose_rendering_is_not_its_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when the clear compares the stored text of its page's row with the rendering
+    the read under the fence serves: a whole float, a null member and an empty object
+    member make the two differ, the write is refused as contended, and the clear reads
+    the same page again."""
+    from server.memory.api.models_crud import MemoryClearInput
+    from server.memory.app.handlers import handle_memory_clear
+
+    text = '{"a": 1.0, "b": null, "c": {}}'
+    ch = _clear_ch(monkeypatch, [{"memory_key": "a", "value": text}], rendered='{"a":1}')
+    out = await handle_memory_clear(
+        MemoryClearInput(org="acme", namespace="chat", user_id="u1", confirm_subject="u1")
+    )
+    assert out.rows_affected["loom.memory"] == 1
+    written = ch.inserted("memory")
+    assert [(r["memory_key"], r["value"]) for r in written] == [("a", text)]
+    assert written[0]["tombstoned_at"] is not None and written[0]["version"] > 7
 
 
 async def test_clear_reads_copied_and_protected_heads_under_sequential_consistency(
@@ -586,6 +630,43 @@ async def test_clear_reads_copied_and_protected_heads_under_sequential_consisten
 
 
 @pytest.mark.asyncio
+async def test_clear_writes_an_object_value_as_json_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when the clear's page selects `value_json` bare: the client decodes a JSON
+    column into a dict, and the tombstone carries the dict's text, which the insert
+    refuses, or another serialisation than the column's own text."""
+    import json
+
+    from server.memory.api.models_crud import MemoryClearInput
+    from server.memory.app.handlers import handle_memory_clear
+
+    stored, rendered = '{"v": 1, "inner": {"list": [1.5]}}', '{"inner":{"list":[1.5]},"v":1}'
+    ch = _clear_ch(monkeypatch, [{"memory_key": "a", "value": stored, "value_json": rendered}])
+    query_all = ch.query_all
+
+    async def as_the_client_answers(sql, *args, **kwargs):
+        """The fake's rows as the client hands them back: the JSON column as text where
+        the statement selects `toString(value_json)`, as a dict where it selects it bare."""
+        rows = await query_all(sql, *args, **kwargs)
+        if "toString(value_json) AS value_json" in sql:
+            return rows
+        return [
+            {**r, "value_json": json.loads(r["value_json"])} if "value_json" in r else r
+            for r in rows
+        ]
+
+    monkeypatch.setattr(ch, "query_all", as_the_client_answers)
+    out = await handle_memory_clear(
+        MemoryClearInput(org="acme", namespace="chat", user_id="u1", confirm_subject="u1")
+    )
+    assert out.rows_affected["loom.memory"] == 1
+    (written,) = ch.inserted("memory")
+    assert written["tombstoned_at"] is not None
+    assert (written["value"], written["value_json"]) == (stored, rendered)
+
+
+@pytest.mark.asyncio
 async def test_a_clear_that_tombstones_nothing_announces_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -603,7 +684,7 @@ async def test_a_clear_that_tombstones_nothing_announces_nothing(
     ch = (
         RecordingCH()
         .on("SELECT max(version) AS v", [{"v": 0}])
-        .on("SELECT * FROM loom.memory FINAL", [])
+        .on("LIMIT {clear_limit:UInt32}", [])
         .on("SELECT DISTINCT cityHash64", [])
         .on("SELECT count() AS n", [{"n": 0}])
         .install(monkeypatch)
@@ -656,9 +737,8 @@ async def test_clear_announces_what_it_tombstoned_a_page_at_a_time(
     written = ch.inserted("memory")
     assert [r["memory_key"] for r in written] == ["a", "b", "c"]
     assert all(r["tombstoned_at"] is not None and r["version"] > 7 for r in written)
-    assert all(
-        read.params["clear_limit"] == 2 for read in ch.statements("SELECT * FROM loom.memory")
-    )
+    pages = ch.statements("LIMIT {clear_limit:UInt32}")
+    assert pages and all(read.params["clear_limit"] == 2 for read in pages)
 
 
 @pytest.mark.asyncio

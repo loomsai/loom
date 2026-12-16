@@ -176,12 +176,15 @@ def _bash_parser() -> Any:
 def _parses_as_shell(source: bytes) -> bool:
     """The extensionless-test-tree heuristic: bash parses it with no ERROR
     node and it holds a command. Cheap (one parse), applied only to
-    extensionless files under test-ish directories."""
+    extensionless files under test-ish directories. A parse that could not run
+    here (`bounded_parse.ran_here`) raises: a later read may answer."""
     if not source.strip() or _BINARY_HEAD.search(source[:4096]):
         return False
     try:
         tree = bounded_parse.parse(_bash_parser(), source)
-    except Exception:  # noqa: BLE001 — grammar missing, a parser fault or a timeout: not shell
+    except Exception as e:  # grammar missing, a parser fault or a timeout: not shell
+        if not bounded_parse.ran_here(e):
+            raise  # a parse that could not run here says nothing of the file
         return False
     root = tree.root_node
     if root.has_error:
@@ -254,6 +257,16 @@ LANG_BY_EXTENSION: dict[str, str] = {
     ".rs": "rust",
     ".go": "go",
     ".java": "java",
+    ".rb": "ruby",
+    ".rake": "ruby",
+    ".gemspec": "ruby",
+    ".cs": "csharp",
+    ".kt": "kotlin",
+    ".kts": "kotlin",
+    ".swift": "swift",
+    ".php": "php",
+    ".scala": "scala",
+    ".sc": "scala",
     ".prisma": "prisma",
     ".vue": "vue",  # Parsed as its script's typescript / javascript
     ".svelte": "svelte",
@@ -297,16 +310,20 @@ LANG_BY_EXTENSION: dict[str, str] = {
 
 
 _CONFIG_BASENAMES: frozenset[str] = frozenset({"go.mod", "go.work"})
+_RUBY_BASENAMES: frozenset[str] = frozenset({"gemfile", "rakefile"})
 
 
 def detect_by_extension(path: str) -> str:
     """The language of a path by its extension for the languages the
-    lane parsers read (TypeScript / JavaScript, Rust, Prisma, Go, Java,
-    protobuf, Go templates) and the two chunk-only ones (CSS, MDX as a
-    doc); '' when none applies."""
+    lane parsers read (TypeScript / JavaScript, Rust, Prisma, Go, Java, Ruby, C#,
+    Kotlin, Swift, PHP, Scala, protobuf, Go templates) and the two chunk-only ones (CSS, MDX
+    as a doc); '' when none applies."""
     lower = path.lower()
-    if lower.rsplit("/", 1)[-1] in _CONFIG_BASENAMES:
+    base = lower.rsplit("/", 1)[-1]
+    if base in _CONFIG_BASENAMES:
         return "config"  # Go.mod is read for the module path
+    if base in _RUBY_BASENAMES:
+        return "ruby"
     if lower.endswith(".component.html"):
         return "angular_template"  # A component's external template
     dot = lower.rfind(".")

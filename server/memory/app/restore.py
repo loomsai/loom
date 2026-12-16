@@ -16,13 +16,14 @@ from server.core import pg
 from server.core.ch import get_client
 from server.core.datetimes import naive_utc_now
 from server.core.error_summary import error_summary
-from server.core.errors import BackendUnavailableError, LoomServerError
+from server.core.errors import BackendUnavailableError, ChecksRequiredError, LoomServerError
+from server.core.hashing import served_content_sha256
 from server.identity.domain.read_scope import WHOLE_NAMESPACE
 from server.memory.api.models_crud import (
     MemoryRestoreInput,
     MemoryRestoreOutput,
 )
-from server.memory.app import blacklist_guard, webhooks
+from server.memory.app import blacklist_guard, graph_write_marks, webhooks
 from server.memory.app.provenance import writer_actor
 from server.memory.domain.excerpt import build_excerpt
 from server.memory.domain.temporal_sql import SERVED_STATUSES
@@ -34,6 +35,7 @@ from server.memory.store.rows import (
     version_over,
     version_time,
 )
+from server.observability import degradations
 from server.observability.budget_shape import note_budget_shape
 
 if TYPE_CHECKING:
@@ -121,6 +123,12 @@ async def _insert_restore(
             policy=policy,
             on_commit=on_commit,
         )
+        graph_write_marks.note_rows([row])  # the row holds its pairs again
+    except ChecksRequiredError as e:
+        # The key holds no live row to read the hash of a `high` row from: its history
+        # serves the version this restore brings back.
+        e.mark_hash_read(e.DELETED_ROW_READ)
+        raise
     except _DocumentFailed as failed:  # it carries its cause's summary
         outcome = "is left owed" if owes_document else "failed"
         log.warning(
@@ -285,6 +293,7 @@ async def _plain_restore_finishes_an_undo(
     try:
         return await _an_undos_restore(input, memory_id, version)
     except Exception as e:  # noqa: BLE001 — an unread record is no restore to finish
+        degradations.partial("memory.restore", "undo_record_unread", e)
         log.warning(
             "memory.restore: Undo record read failed for %s: %s", memory_id, error_summary(e)
         )
@@ -473,7 +482,7 @@ async def _reopen_facts(
     )
 
 
-def _served_now(row: MemoryRow) -> bool:
+def served_now(row: MemoryRow) -> bool:
     """Whether reads serve `row` now: not deleted, a served status, not ended."""
     if row.tombstoned_at is not None or row.status not in SERVED_STATUSES:
         return False
@@ -500,7 +509,7 @@ async def _status_before_retirement(row: MemoryRow, *, ch: Any) -> str:
             strong=True,
         )
         # Reads only stand the original in for it while it is served and not ended.
-        return "duplicate" if original is not None and _served_now(original) else "active"
+        return "duplicate" if original is not None and served_now(original) else "active"
     if was != "conflicted":
         return "active"
     # A peer deleted or resolved while this row was retired leaves nothing to review.
@@ -619,7 +628,7 @@ async def _restore_embedding_mirror(
             entities=list(existing.entities or []),
             # Carried forward so restore doesn't zero them under FINAL.
             files=list(getattr(existing, "files", None) or []),
-            content_sha256=str(getattr(existing, "content_sha256", "") or ""),
+            content_sha256=served_content_sha256(existing.value),
             concepts=list(getattr(existing, "concepts", None) or []),
             status=str(existing.status or "active"),
             temporal_anchor=existing.temporal_anchor,
@@ -637,20 +646,19 @@ async def _restore_embedding_mirror(
             mentioned_at=existing.mentioned_at,
             source_resource_id=existing.source_resource_id or "",
         )
-        await ch.insert(
-            "loom.memory_embeddings",
-            [restore_emb_row],
-            settings={"async_insert": 0, "wait_for_async_insert": 1},
-        )
+        from server.memory.store import insert_embedding_rows
+
+        await insert_embedding_rows([restore_emb_row], ch=ch)
 
 
 async def handle_memory_restore(input: MemoryRestoreInput) -> MemoryRestoreOutput:
-    """Undo a delete, or an automatic retirement.
+    """Reverse an automatic tombstone or supersession when consent permits it.
 
-    A delete within the 14-day grace window: copy the tombstoned row forward with a
-    higher version and tombstoned_at=NULL so RMT collapses the pair live, on both
-    loom.memory and loom.memory_embeddings. A tombstone past the 14-day TTL returns
-    expired=True.
+    Within the 14-day grace window, a restorable tombstone is copied forward with
+    a higher version and tombstoned_at=NULL on memory and its search mirror.
+    An older tombstone answers expired=True. Explicit deletion or clearing leaves
+    permanent refusal, so its content cannot be republished.
+
 
     A retired (`superseded`) row is served again by `_restore_superseded`, whose two
     preconditions hold it to the retirement on screen: `if_superseded_by` (still
@@ -722,6 +730,9 @@ async def handle_memory_restore(input: MemoryRestoreInput) -> MemoryRestoreOutpu
             tombstoned_at=None,
             invalid_at=_invalid_at_after_restore(existing),
             expires_at=None,
+            # A move's tombstone names the row it moved to; the restored row stays at its
+            # key. A deleted duplicate keeps naming its original.
+            duplicate_of=existing.duplicate_of if existing.status == "duplicate" else "",
         )
         # Its search document mirrors the delete's logic, for every memory type.
         mirror = functools.partial(

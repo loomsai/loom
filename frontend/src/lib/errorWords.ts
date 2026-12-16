@@ -1,14 +1,16 @@
 // How the dashboard words a failure: one line that says what happened and what to do
-// (docs/development/dashboard-design.md, errors). Kept out of lib/format.ts so the boot
-// chunk does not carry it: the toast viewport loads it soon after the shell paints, and
+// (docs/development/dashboard-design.md, errors). Kept out of the modules the shell imports,
+// so the boot chunk does not carry it: the toast viewport loads it soon after the shell paints, and
 // toastError falls back to its context alone if it cannot. lib/staleChunk.ts does not reload
 // when this chunk fails to load, where the browser names the file (Chrome, Firefox).
 // The order a line is built in:
 //   1. the code's own sentence, where it says more than its category or status;
 //   2. the body's category, unless `input` (the server's word for any other 4xx);
 //   3. the HTTP status;
-// then the server's words, then one tail from the body: when it can go again, that it may
-// have saved (a write; `read` drops it), or that only a change to the setup helps.
+// then the server's words (for a validation refusal that lists its errors, the first four
+// as `field: message` and a count of the others), then one tail from the body: when it can
+// go again, that it may have saved (a write; `read` drops it), or that only a change to
+// the setup helps.
 import {
   ApiError,
   isLostConnection,
@@ -18,8 +20,9 @@ import {
   mayHaveSaved,
   PUBLICATION_PENDING,
   TIMED_OUT,
+  errorRequestId,
 } from "./errors";
-import { errorRequestId } from "./format";
+import { isRecord } from "./guards";
 import { toastError, toastWithId, type ToastOpts } from "../components/Toast";
 
 /** Sentences for the server's error codes (`server/core/errors.py` and the
@@ -49,6 +52,7 @@ export const ERROR_CODE_PREFIXES: Record<string, string> = {
   UNSUPPORTED_FILE: "Loom can't read this file type:",
   IDEMPOTENT_CONFLICT: "This request key was already used for a different request:",
   BLACKLISTED: "Blocked by a privacy filter:",
+  CHECKS_REQUIRED: "Held by a required regression suite:",
   BLOB_GONE: "The original file is no longer stored, so it can't be downloaded or extracted:",
   RATE_LIMITED: "Over a limit for now:",
   OVERLOADED: "Loom is busy right now:",
@@ -71,9 +75,13 @@ export const ERROR_CODE_PREFIXES: Record<string, string> = {
   MODEL_CALLS_DISABLED:
     "Model calls are off for this org; an org admin can turn them on in Admin › Guardrails unless a platform admin locked them:",
   SANDBOX_UNAVAILABLE: "Adding repositories is turned off on this deployment:",
-  SELF_SERVICE_OFF: "Adding repositories is turned off on this deployment:",
+  // Shared by repositories, tracker sources and document sources: the server's words name the action.
+  SELF_SERVICE_OFF: "The operator turned this off:",
+  // A refresh of a worker source that was paused after the list was read.
+  SOURCE_PAUSED: "Paused: resume it first.",
   REPO_EXISTS: "This repository is already indexed:",
   REPO_QUOTA: "The repository limit is reached:",
+  QUOTA_EXCEEDED: "This org holds as much as its limit allows:",
 };
 
 /** Refusals whose check could not run answer with category `dependency` (server
@@ -155,7 +163,7 @@ function bareJoin(sentence: string, message: string): string {
 
 /** A server message closed with a full stop, and otherwise left as written, since its first
  *  word may be a name (a lowercase namespace, a subject) that a capital would change. */
-function asSentence(msg: string): string {
+export function asSentence(msg: string): string {
   const t = msg.trim();
   return /[.!?]$/.test(t) ? t : `${t}.`;
 }
@@ -229,7 +237,7 @@ export const CONDITIONAL_SENTENCES = {
 };
 
 /** Refusals about the token itself, not the caller's role (the assistant's, in
- *  `server/assistant/app/bridge.py`; docs/reference/errors.md). */
+ *  `server/assistant/app/runtime.py`; docs/reference/errors.md). */
 const TOKEN_REASONS = new Set(["org_wide", "narrowed", "token_expires_soon"]);
 
 /** The code's own sentence, when it says more than its category or status. */
@@ -240,6 +248,36 @@ function codeSentence(err: ApiError): string | undefined {
     return CONDITIONAL_SENTENCES.token;
   if (UNVERIFIED_CODES.has(err.code) && category === "dependency") return CONDITIONAL_SENTENCES.unverified;
   return ERROR_CODE_PREFIXES[err.code];
+}
+
+/** How many errors of a validation refusal a line names: as many as the MCP tool error. */
+const LISTED_ERRORS = 4;
+/** How a line counts the errors it does not name. The command lines count in the same
+ *  words (`cli.refused_more`, sdk/python/loom/cli_docs.py); a unit test holds them equal. */
+const MORE_ERRORS = "and {n} more not listed";
+
+/** The words of a validation refusal that lists its errors (`detail.errors`,
+ *  docs/reference/errors.md): the first four that say something, each `field: message`,
+ *  then how many others there are, listed or counted by the server (`detail.errors_more`).
+ *  "" for any other error and for a list that says nothing. "" too for an error built with
+ *  words that are not the body's message: a dialog that puts the first error under its
+ *  field words it itself, and keeps those words. */
+function listedErrors(err: ApiError): string {
+  const { errors, errors_more: more, message } = err.detail;
+  if (err.code !== "VALIDATION_FAILED" || !Array.isArray(errors)) return "";
+  if (err.serverMessage !== (typeof message === "string" ? message : "")) return "";
+  const said: string[] = [];
+  for (const named of errors) {
+    if (said.length === LISTED_ERRORS) break;
+    if (!isRecord(named) || typeof named.msg !== "string" || !named.msg.trim()) continue;
+    const field = Array.isArray(named.loc) ? named.loc.join(".") : "";
+    said.push(field ? `${field}: ${named.msg}` : named.msg);
+  }
+  if (said.length === 0) return "";
+  const counted = typeof more === "number" && Number.isInteger(more) && more >= 1 ? more : 0;
+  const others = errors.length - said.length + counted;
+  if (others > 0) said.push(MORE_ERRORS.replace("{n}", String(others)));
+  return said.join("; ");
 }
 
 function humanizeApiError(err: ApiError, bare: boolean, read: boolean): string {
@@ -264,11 +302,12 @@ function humanizeApiError(err: ApiError, bare: boolean, read: boolean): string {
   }
   const own = codeSentence(err);
   const lead = own ?? CATEGORY_SENTENCES[categoryOf(err)] ?? sentenceForStatus(err.status);
+  const said = listedErrors(err) || err.serverMessage;
   let text: string;
-  if (err.serverMessage && bare) {
+  if (said && bare) {
     // The caller's lead-in replaces a generic one; a code's sentence stays.
-    text = own ? bareJoin(own, err.serverMessage) : asSentence(err.serverMessage);
-  } else if (err.serverMessage) text = joinSentence(lead, err.serverMessage);
+    text = own ? bareJoin(own, said) : asSentence(said);
+  } else if (said) text = joinSentence(lead, said);
   // With no message the code is all the server said: kept for support, never the sentence.
   // A generic lead-in says little, so the code goes with it; after a caller's own lead-in a
   // category's words still say what happened, a status's do not. A code's own sentence
@@ -292,6 +331,27 @@ export function errorLine(err: unknown, opts: { read?: boolean } = {}): string {
   const rid = errorRequestId(err);
   const text = humanizeError(err, { bare: true, read: opts.read === true });
   return rid && !text.includes(rid) ? withTail(text, `Request id ${rid}.`) : text;
+}
+
+/** The control of the Library's passage search a refusal is shown under, by the server's
+ *  code (`server/core/errors.py`): the order, the date range or the query. */
+export type RefusedSearchControl = "order" | "range" | "query";
+const SEARCH_REFUSALS: Record<string, RefusedSearchControl> = {
+  ORDER_RECENT_NEEDS_LEXICAL: "order",
+  ORDER_RECENT_NEEDS_A_WORD: "order",
+  DATE_RANGE_EMPTY: "range",
+  TOO_MANY_TOKENS: "query",
+};
+
+/** The control a refused passage search names, or null for any other failure. */
+export function refusedSearchControl(err: unknown): RefusedSearchControl | null {
+  return err instanceof ApiError ? (SEARCH_REFUSALS[err.code] ?? null) : null;
+}
+
+/** A refusal of a `cursor` made for another query or other filters: the list is read
+ *  again from its first page. */
+export function cursorFiltersChanged(err: unknown): boolean {
+  return err instanceof ApiError && err.code === "CURSOR_FILTERS_CHANGED";
 }
 
 // Here, not in Toast.tsx: the boot chunk is at its budget, and the pages that write load this.

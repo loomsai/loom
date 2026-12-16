@@ -33,6 +33,7 @@ Ordinal 0 has no suffix.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import io
 import uuid
@@ -50,6 +51,30 @@ _COMMENT_LEADER = {
     "typescript": "//", "javascript": "//", "rust": "//", "prisma": "//", "css": "/*",
     "go": "//", "java": "//",
 }
+_CONTINUATION_MARKER = " … continued from "
+
+
+def continuation_prefix(leader: str) -> str:
+    """What opens every piece of a split unit after the first: the leader, the marker."""
+    return leader + _CONTINUATION_MARKER
+
+
+@functools.cache
+def continuation_prefixes() -> tuple[str, ...]:
+    """Every prefix a chunker writes a continuation piece with, grammar and lane chunkers
+    alike. `code.calibrate`'s readers skip a piece that opens with one (the store's
+    `calibration_units` read and `calibration_probes.without_doc`), and `code.grep` reads
+    the whole unit's span for it.
+
+    The grammar chunker writes the leader of its language (`_COMMENT_LEADER`); a lane cut
+    by `lane_units.span_chunks` writes the first comment leader of its own options. The set
+    is read from both where they are written, so a lane added later is in it."""
+    from server.code.domain.extract.lane_units import lane_leaders
+
+    leaders = {*_COMMENT_LEADER.values(), *lane_leaders()}
+    return tuple(sorted(continuation_prefix(leader) for leader in leaders))
+
+
 # Symbol kinds chunked as skeletons (bodies of inner functions elided)
 # BESIDE class / struct, per language. C++ and Python have none here: a C++
 # `enum` or a Python module constant is not chunked as a container.
@@ -110,6 +135,12 @@ class Chunk:
     # carry (the callee outline's caller names). Empty by default; placed
     # before the content so the 512-token cap never drops them on a long unit.
     extra_lexemes: str = ""
+    # 1-indexed rows of `content` that hold the unit's doc comment: the copy written
+    # ahead of the body, and the copy the source keeps inside the chunk's own line
+    # range (a Python docstring, which the parser reports on the symbol). A
+    # calibration probe takes exactly these rows off, so it never has to decide from
+    # the text what is a comment and what is a string.
+    doc_lines: list[int] = field(default_factory=list)
 
     @property
     def content_hash(self) -> str:
@@ -126,6 +157,12 @@ class Chunk:
         if self.extra_lexemes:
             return lexemes_text(f"{self.path} {self.scope} {self.extra_lexemes} {self.content}")
         return lexemes_text(f"{self.path} {self.scope} {self.content}")
+
+
+def _oversized_doc_prefix(doc: str, max_chars: int) -> str:
+    prefix = doc + "\n" if doc else ""
+    # Keep at least a quarter of the cap available for source in the first piece.
+    return prefix if max_chars - len(prefix) >= max_chars // 4 else ""
 
 
 def _split_oversized(
@@ -153,16 +190,10 @@ def _split_oversized(
     lines = list(io.StringIO(content, newline="\n"))
     if not lines:
         return []
-    prefix = f"{leader} … continued from {header.strip()[:160]}\n"
-    doc_prefix = doc + "\n" if doc else ""
+    prefix = f"{continuation_prefix(leader)}{header.strip()[:160]}\n"
+    doc_prefix = _oversized_doc_prefix(doc, max_chars)
     budget = max(max_chars - len(prefix), max_chars // 2, 1)
-    # The doc comment rides the first piece; a doc that would leave that
-    # piece less than a quarter of the cap is dropped from the pieces (it
-    # stays on the symbol row) rather than starving them.
     first_budget = max_chars - len(doc_prefix)
-    if first_budget < max_chars // 4:
-        doc_prefix = ""
-        first_budget = max_chars
     base_row = start_line - 1
 
     def seg_fn(n: Any, lo: int, hi: int) -> list[tuple[int, int, Any]]:
@@ -481,8 +512,28 @@ def _file_header_chunk(
     )
 
 
+def _doc_rows(
+    doc_prefix: str, first: int, last: int, *, span: tuple[int, int] = (0, 0),
+    continuation: bool = False,
+) -> list[int]:
+    """The 1-indexed doc rows in a piece, including the copied prefix and the
+    parser's whole source rows. `first` is the piece's first source row."""
+    # The parser and the writer count LF bytes. Each copied prefix row ends in LF,
+    # including blank rows. A continuation has one generated header row instead.
+    prefix_rows = doc_prefix.count("\n")
+    rows = list(range(1, prefix_rows + 1))
+    if span[0]:
+        base = prefix_rows + int(continuation)
+        rows.extend(
+            base + (row - first) + 1
+            for row in range(max(span[0], first), min(span[1], last) + 1)
+        )
+    return rows
+
+
 def chunk_file(
-    pf: ParsedFile, max_chars: int = 6000, merge_target_chars: int = 0
+    pf: ParsedFile, max_chars: int = 6000, merge_target_chars: int = 0, *,
+    prefix_starts: dict[Symbol, int] | None = None,
 ) -> list[Chunk]:
     """Chunk a parsed file. The AST path is language-agnostic — it works
     off symbol line spans, so any parsed language (cpp/python/shell) gets
@@ -508,16 +559,19 @@ def chunk_file(
 
     covered = [False] * (len(src_lines) + 2)
     container_source = [False] * len(covered)
+    prefix_starts = prefix_starts or {}
 
     # function chunks (whole definitions, with the doc comment attached)
     for fn in sorted(fn_syms, key=lambda s: (s.start_line, -s.end_line)):
-        if covered[fn.start_line]:
+        definition = fn.start_line
+        if covered[definition]:
             continue  # nested/lambda duplication guard
-        start = fn.start_line
+        start = prefix_starts.get(fn, definition)
         doc = fn.doc_comment
         body = "".join(src_lines[start - 1 : fn.end_line])
-        content = (doc + "\n" if doc else "") + body
-        header = src_lines[start - 1] if start - 1 < len(src_lines) else fn.qualified_name
+        doc_prefix = doc + "\n" if doc else ""
+        content = doc_prefix + body
+        header = src_lines[definition - 1] if definition - 1 < len(src_lines) else fn.qualified_name
         for i in range(start, fn.end_line + 1):
             if i < len(covered):
                 covered[i] = True
@@ -531,13 +585,16 @@ def chunk_file(
                     end_line=fn.end_line,
                     content=content,
                     symbol_ids=[fn.id],
+                    doc_lines=_doc_rows(doc_prefix, start, fn.end_line, span=fn.doc_span),
                 )
             )
         else:
-            node = _body_node(_unit_node(pf, start, fn.end_line, _FUNCTION_NODE_TYPES))
-            for piece, s_ln, e_ln in _split_oversized(
+            node = _body_node(_unit_node(pf, definition, fn.end_line, _FUNCTION_NODE_TYPES))
+            pieces = _split_oversized(
                 body, header, start, max_chars, node=node, doc=doc, leader=leader
-            ):
+            )
+            doc_prefix = _oversized_doc_prefix(doc, max_chars)
+            for index, (piece, s_ln, e_ln) in enumerate(pieces):
                 chunks.append(
                     Chunk(
                         path=pf.path,
@@ -547,6 +604,10 @@ def chunk_file(
                         end_line=e_ln,
                         content=piece,
                         symbol_ids=[fn.id],
+                        doc_lines=_doc_rows(
+                            doc_prefix if index == 0 else "", s_ln, e_ln,
+                            span=fn.doc_span, continuation=index > 0,
+                        ),
                     )
                 )
 
@@ -562,7 +623,8 @@ def chunk_file(
         decl_ids = [
             d.id for d in decl_syms if cls.start_line <= d.start_line <= cls.end_line
         ]
-        content = (cls.doc_comment + "\n" if cls.doc_comment else "") + skel
+        doc_prefix = cls.doc_comment + "\n" if cls.doc_comment else ""
+        content = doc_prefix + skel
         if len(content) <= max_chars:
             pieces = [(content, cls.start_line, cls.end_line)]
         else:
@@ -585,6 +647,7 @@ def chunk_file(
                 skel, header, cls.start_line, max_chars,
                 doc=cls.doc_comment, leader=leader, cut_rows=cut_rows,
             )
+            doc_prefix = _oversized_doc_prefix(cls.doc_comment, max_chars)
             # piece spans are skeleton-relative; map them back to source rows
             pieces = []
             for piece, s_ln, e_ln in raw_pieces:
@@ -595,7 +658,8 @@ def chunk_file(
                     pieces.append((piece, rows_in[0] + 1, rows_in[-1] + 1))
                 else:
                     pieces.append((piece, cls.start_line, cls.end_line))
-        for piece, s_ln, e_ln in pieces:
+        # Skeletons have no one-to-one source mapping. Report the copied prefix only.
+        for index, (piece, s_ln, e_ln) in enumerate(pieces):
             chunks.append(
                 Chunk(
                     path=pf.path,
@@ -605,6 +669,7 @@ def chunk_file(
                     end_line=e_ln,
                     content=piece,
                     symbol_ids=[cls.id, *decl_ids],
+                    doc_lines=_doc_rows(doc_prefix if index == 0 else "", s_ln, e_ln),
                 )
             )
         for i in range(cls.start_line, cls.end_line + 1):
@@ -621,12 +686,12 @@ def chunk_file(
     if header_chunk is not None:
         chunks.append(header_chunk)
 
-    # leftovers: uncovered source runs (blank lines and covered lines end
-    # a run), optionally merged across blank lines up to merge_target_chars
+    # Container separators are source too; a missing blank line prevents
+    # complete body reads. Blank lines outside containers still end a run.
     runs: list[tuple[int, int]] = []
     run_start = None
     for i in range(1, len(src_lines) + 1):
-        uncovered = not covered[i] and src_lines[i - 1].strip() != ""
+        uncovered = not covered[i] and (container_source[i] or src_lines[i - 1].strip() != "")
         if uncovered and run_start is None:
             run_start = i
         boundary = (not uncovered) or i == len(src_lines)

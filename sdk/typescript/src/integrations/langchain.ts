@@ -48,7 +48,10 @@ export interface LoomMemoryRetrieverOptions extends LoomRetrieverOptions {
   honourAbstain?: boolean;
 }
 
-/** Chunks from `knowledge.search`, one `Document` per chunk; the id is `<namespace>/<source_uri>#<chunk_idx>`. */
+/**
+ * Chunks from `knowledge.search`, one `Document` per chunk; the id is `<namespace>/<source_uri>#<chunk_idx>`.
+ * The metadata carries `code_state`, `stale_note` and `use_guidance` when the hit does.
+ */
 export class LoomKnowledgeRetriever extends BaseRetriever {
   lc_namespace = ["loom", "retrievers", "knowledge"];
   private readonly k: number;
@@ -84,6 +87,9 @@ export class LoomKnowledgeRetriever extends BaseRetriever {
           section: h.section ?? "",
           namespace,
           tags: [...h.tags],
+          ...(h.code_state ? { code_state: h.code_state } : {}),
+          ...(h.stale_note ? { stale_note: h.stale_note } : {}),
+          ...(h.use_guidance ? { use_guidance: h.use_guidance } : {}),
         },
         id: `${namespace}/${h.source_uri}#${h.chunk_idx}`,
       });

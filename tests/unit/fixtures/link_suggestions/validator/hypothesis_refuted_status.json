@@ -1,0 +1,21 @@
+{
+  "case": "A hypothesis is suggested open only, a decision with no status, an experiment planned or done.",
+  "new_rows": [
+    {"label": "N1", "key": "pool_claim", "value": "The pool may run out of connections under load.", "tags": ["source_role:user"]},
+    {"label": "N2", "key": "pick_pool", "value": "We picked a pool of twenty connections.", "tags": ["source_role:user"]},
+    {"label": "N3", "key": "pool_test", "value": "Load test of the pool at twenty connections.", "tags": ["source_role:user"]}
+  ],
+  "candidates": [],
+  "reply": {
+    "kinds": [
+      {"row": "N1", "kind": "hypothesis", "status": "refuted", "reason": "It failed."},
+      {"row": "N2", "kind": "decision", "status": "decided", "reason": "It is a choice."},
+      {"row": "N3", "kind": "experiment", "status": "", "reason": "It is a run."}
+    ],
+    "links": []
+  },
+  "expect": {
+    "kept": [],
+    "drops": {"status": 3}
+  }
+}

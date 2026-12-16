@@ -123,7 +123,11 @@ async def test_a_read_your_writes_reread_reports_the_ceiling_the_first_pass_appl
         )
 
     monkeypatch.setattr(pkg, "handle_memory_search", reread)
-    monkeypatch.setattr(consistency, "written_recently", lambda *a: True)
+
+    async def _yes(*a: object, **k: object) -> bool:
+        return True
+
+    monkeypatch.setattr(consistency, "_written_within_window", _yes)
     monkeypatch.setattr(memory_repo, "read_your_writes_enabled", lambda: True)
     current_auth_var.set(_scoped("viewer"))
     out = await search(_input(30))

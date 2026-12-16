@@ -1,0 +1,15 @@
+flowchart LR
+%% code.diagram calls at 1a2b3c4
+subgraph g1 ["server/code/app/read.py"]
+  n3["_verified_blob (server/code/app/read.py:84)"]
+  n4["fill_verified_ranges (server/code/app/read.py:147)"]
+  n5["handle_code_read (server/code/app/read.py:204)"]
+end
+n1["code_read_op (server/code/api/ops.py:382)"]
+n2["show_file (server/code/app/index/gitrepo.py:1310)"]
+n1 --> n5
+n3 --> n2
+n4 -->|"2 sites"| n3
+n5 ==> n4
+classDef touched fill:#fff3bf,stroke:#e8590c,stroke-width:2px,color:#212529
+class n5 touched

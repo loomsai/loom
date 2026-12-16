@@ -215,6 +215,8 @@ describe("autoResolveReasonText", () => {
   it("has one wording per reason", () => {
     expect(autoResolveReasonText("conflict_resolver")).toBe("Replaced by a later statement of the same attribute");
     expect(autoResolveReasonText("newest_wins_contradiction")).toBe(autoResolveReasonText("same_key_newest_wins"));
+    // A person's keep in review retired it, and the words say so.
+    expect(autoResolveReasonText("kept_in_review")).toBe("Replaced by a session memory kept in review");
     expect(autoResolveReasonText("toString")).toBeNull();
   });
 });

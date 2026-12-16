@@ -33,7 +33,7 @@ export interface ListToolbarProps {
     count: number;
     onClear: () => void;
     actions: ListToolbarAction[];
-    /** The select-all checkbox, as Click UI's Table header has: every row on the page. */
+    /** The select-all checkbox, as Click UI's Table header has: `total` counts the rows it takes. */
     all?: { total: number; checked: boolean; onToggle: () => void };
   } | null;
 }
@@ -42,7 +42,7 @@ export interface ListToolbarProps {
  * A list page's toolbar, the one element on the page that stays at the top as the list
  * scrolls. It is one fixed 48 px row (a 32 px Click UI field and 8 px around it): while
  * rows are selected, the selection and its actions take the search's place in the same
- * row, so the bar never grows over the rows beneath it. Below 640 px of toolbar space,
+ * row, so the bar never grows over the rows beneath it. Below 680 px of toolbar space,
  * the actions fold into one "Actions" menu. Its bottom edge shows only once it is stuck, Click UI's 1 px
  * separator. `main` keeps a matching scroll padding (styles.css), so a row reached with
  * Tab is never hidden under it.
@@ -59,7 +59,8 @@ export function ListToolbar({ label, search = true, children, count, selection }
   }, []);
 
   // The selection's Clear button leaves with it (Clear itself, or a bulk action that empties
-  // the selection): focus that fell to the page goes to the search the bar brings back.
+  // the selection): focus that fell to the page goes to the search the bar brings back. A
+  // bar with no search leaves that focus to its page.
   const bar = useRef<HTMLDivElement>(null);
   const actionsTrigger = useRef<HTMLButtonElement>(null);
   const Bar = search ? "search" : "div";
@@ -69,7 +70,7 @@ export function ListToolbar({ label, search = true, children, count, selection }
   useLayoutEffect(() => {
     if (wasSelecting.current && !selecting) {
       const lost = !document.activeElement || document.activeElement === document.body;
-      if (lost) bar.current?.querySelector<HTMLElement>("input, button")?.focus();
+      if (lost && search) bar.current?.querySelector<HTMLElement>("input, button")?.focus();
     }
     wasSelecting.current = selecting;
   }, [selecting]);
@@ -100,7 +101,7 @@ export function ListToolbar({ label, search = true, children, count, selection }
             <Button type="empty" htmlType="button" onClick={selection.onClear} aria-label="Clear selection">
               Clear
             </Button>
-            <div className="ml-auto hidden items-center gap-2 @min-[640px]:flex">
+            <div className="ml-auto hidden items-center gap-2 @min-[680px]:flex">
               {selection.actions.map((a) => (
                 <Unavailable key={a.label} reason={a.reason}>
                   <Button
@@ -116,7 +117,7 @@ export function ListToolbar({ label, search = true, children, count, selection }
                 </Unavailable>
               ))}
             </div>
-            <div className="ml-auto @min-[640px]:hidden">
+            <div className="ml-auto @min-[680px]:hidden">
               <Dropdown modal={false}>
                 <MenuTrigger>
                   <Button ref={actionsTrigger} type="secondary" htmlType="button" iconRight="chevron-down">

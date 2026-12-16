@@ -164,7 +164,7 @@ describe("the count and the no-match state follow the rows, not the box", () => 
     await screen.findByText("beta");
     await typeHeld(screen.getByLabelText("Search namespaces"), "alp");
     expect(screen.getByText("beta")).toBeInTheDocument();
-    expect(screen.getByLabelText("Namespaces")).toHaveTextContent("2 namespaces");
+    expect(screen.getByLabelText("Namespaces")).toHaveTextContent("2 public namespaces");
   });
 
   it("Namespaces in your org: with no public namespaces, a typed name waits for the rows before offering a request", async () => {
@@ -185,14 +185,14 @@ describe("the count and the no-match state follow the rows, not the box", () => 
     await userEvent.type(box, "zzz");
     await screen.findByText("No listed public namespace named", { exact: false });
     await clearHeld(box);
-    expect(screen.getByLabelText("Namespaces")).toHaveTextContent("0 namespaces");
+    expect(screen.getByLabelText("Namespaces")).toHaveTextContent("0 public namespaces");
     expect(screen.getAllByText("zzz", { selector: ".font-mono" }).length).toBeGreaterThan(0);
   });
 
   it("Repositories: the count and the no-match row follow the cards, not the box", async () => {
     stubCodeFetch(() => [codeRepoFixture]);
     render(<CodeView />);
-    expect((await screen.findAllByText("acme/app", {}, { timeout: 2000 })).length).toBeGreaterThan(0);
+    expect((await screen.findAllByText("acme/app")).length).toBeGreaterThan(0);
     const box = screen.getByLabelText("Filter repositories");
     await typeHeld(box, "zzz");
     expect(toolbar()).toHaveTextContent("1 repository · 1 branch");

@@ -1,3 +1,9 @@
+---
+description: Save checkpoints in named working memory blocks and load user or agent profiles with each session’s context.
+seo:
+  title: AI agent working memory and profiles
+---
+
 # Working memory and profiles
 
 Two planes hold text an agent is given every time instead of finding it by search:
@@ -57,6 +63,24 @@ async with Agent(org="acme", namespace="support", agent="triage-bot") as bot:
     # <working-memory block="state">cursor: ticket 4812 ...</working-memory>
 ```
 
+### Concurrent writes
+
+Writes to one block run one at a time. Each holds the block's lease from its read of the
+block to the end of its insert, so concurrent appends each build on the one before and none
+is lost.
+
+- A write that waits longer than `LOOM_WORKING_MEMORY_LEASE_WAIT_S` (1 s by default) for
+  another write to the block answers 503 `BACKEND_UNAVAILABLE` with `outcome_unknown` false
+  and `retryable` true. It wrote nothing: send it again after `retry_after_s`. The SDKs
+  resend `set`, `replace` and `delete` themselves, not `append`.
+- A write that fails after its insert was sent answers 503 with `outcome_unknown` true: it
+  may have landed. For about two and a half minutes after it (the block lease's TTL with
+  the default write timeout), every write to the block is refused as above.
+- Read the block with `working_memory.get` before you resend an `append` or a `replace` that
+  answered 503, and resend it only if its change is absent, or write the whole content with
+  `set`. An SDK raises the answer of its last attempt, so the refusal it raises can follow
+  an earlier attempt that landed.
+
 ## Profiles
 
 A profile section is a memory row with `memory_type='profile'` whose key is the section
@@ -84,12 +108,16 @@ Field lists: [operations reference](../../reference/operations.md#profile).
   (`user_id` `-`) render.
 - **Search.** Profile rows stay out of `memory.search`. The `loom_search` tool has a
   profile leg that scores sections by meaning when a question is about the user; each
-  section's vector is refreshed off the request path after every write. See
+  section's vector is refreshed off the request path after every write. A section that
+  is proposed, rejected or retired is no hit, as it is no part of the render. See
   [unified search](../unified-search.md).
 - **Folding facts into a profile.** The `profile_consolidation` worker (off by default,
   `LOOM_PROFILE_CONSOLIDATION_ENABLED`) folds a user's preference and decision memories
   into a versioned section (label `consolidated_profile`) with a model call. Rows tagged
-  with a protected attribute are left out. Its provenance is `derived`
+  with a protected attribute are left out, and so are memories nobody decided
+  (`stage=undecided`: a decision recorded as proposed, or a coding capture's rule the
+  assistant alone said, unpinned; see
+  [stage and speaker](extraction.md#stage-and-speaker)). Its provenance is `derived`
   (`source_trace` `profile.fold:<label>:<memory ids>`, the facts it read).
 
 ```python
@@ -163,25 +191,29 @@ async with Agent(org="acme", namespace="support", agent="chat") as bot:
   pinned, locked or labelled `high`.
 - **Sources.** The user's current `semantic`, `preference` and `decision` facts, under the
   same filter as the free-text fold: never a `high` row, a duplicate (its canonical row
-  counts), a fact about someone else (`about:other`), a protected attribute or a stored
-  request to forget. Each fact is dated by when it became true (`valid_at`), else when it last
-  changed, and a build reads the most confident and most recently changed first, so an
-  edit is read as the newest statement.
+  counts), a fact about someone else (`about:other`), a protected attribute, a memory
+  nobody decided (`stage=undecided`) or a stored request to forget. A pinned memory is
+  decided, and its fact reads the option without the hedge it was stored with. Each fact is
+  dated by when it became true (`valid_at`), else when it last changed, and a build reads
+  the most confident and most recently changed first, so an edit is read as the newest
+  statement.
 - **Staleness.** Each profile carries the hash of its schema's properties (a `title` or
   the properties' order changes none), a digest of its sources (each one's id, content
   hash, confidence, and the date a build reads and orders by: `valid_at`, else the last
   change) and their count. A new or edited fact, a revert, a restore, a deleted fact, a
   changed confidence or date, and a change that moves a row into or out of the sources (it
-  turns `high`, changes type, gains or loses an `about:other`, `attribute:` or `forget`
-  tag, expires or passes its `valid_to`) changes the digest. A restatement or a
-  reinforcement does too, since it moves the fact to the newest place in what the model
-  reads: it costs one rebuild after the cooldown. So does a `memory.lock` or
-  `memory.unlock` of a source fact: it writes a new version with the same content, which
-  dates the fact at the lock and moves it to the newest place in what the model reads and
-  into the newest of the facts a build reads. Of two facts that disagree under different
-  keys, the one locked or unlocked last then reads as the most recent. A recall or a
-  backfill, which keeps the row's last change, does not. The digest covers every source,
-  while a build reads only the `LOOM_STRUCTURED_PROFILE_MEMORY_LIMIT` (100) most confident
+  turns `high`, changes type, gains or loses an `about:other`, `attribute:`,
+  `decision:proposed` or `forget` tag, is pinned or unpinned while it reads undecided by
+  its tags, expires or passes its `valid_to`) changes the
+  digest. A restatement or a reinforcement does too, since it moves the fact to the
+  newest place in what the model reads: it costs one rebuild after the cooldown.
+  So does a `memory.lock` or `memory.unlock` of a source fact: it writes a new
+  version with the same content, which dates the fact at the lock and moves it
+  to the newest place in what the model reads and into the newest of the facts
+  a build reads. Of two facts that disagree under different keys, the one locked
+  or unlocked last then reads as the most recent. A recall or a backfill, which
+  keeps the row's last change, does not. The digest covers every source, while a
+  build reads only the `LOOM_STRUCTURED_PROFILE_MEMORY_LIMIT` (100) most confident
   and newest: for a user with more facts than that, a change to one outside that set still
   costs a model call that cannot change the answer. A schema change is rebuilt from the
   next pass on, at most `LOOM_STRUCTURED_PROFILE_MAX_USERS_PER_PASS` profiles a pass. A

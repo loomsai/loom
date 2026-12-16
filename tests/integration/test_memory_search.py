@@ -12,17 +12,22 @@ Verifies:
 
 from __future__ import annotations
 
+import json
+import re
 import sys
 import uuid
 from pathlib import Path
+from typing import Any
 
+import httpx
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "sdk" / "python"))
 sys.path.insert(0, str(ROOT))
 
-from tests.integration._eventually import eventually  # noqa: E402
+from tests.integration._eventually import eventually, wait_until  # noqa: E402
+from tests.integration._resources import unique_org  # noqa: E402
 
 # ch_client fixture comes from tests/conftest.py (env-aware so Cloud runs work)
 
@@ -202,6 +207,260 @@ async def test_memory_search_membership_reads_all_agents(detector_agent, validat
         top_k=5,
     )
     assert "detector_lesson" not in {h.memory_key for h in hits}
+
+
+@pytest.mark.asyncio
+async def test_kinds_first_leads_and_a_summary_is_served_short(agent) -> None:
+    """A pull-request summary close to the query outranks a review lesson; with
+    `kinds_first` the lesson is served ahead of it, and `short_summaries` serves the
+    summary by its head, the stored value one memory.get away."""
+    query = "lightweight update of TTL columns"
+    summary_key = "review/summary/136432"
+    lesson_key = "review/false_positive/ttl-update"
+    summary = "PR#136432 (SQL): lightweight update of TTL columns is refused. " + (
+        "The lightweight update of TTL columns checks every TTL expression. " * 4
+    )
+    await agent.memory.set(summary_key, summary, memory_type="semantic", tags=["kind:summary"])
+    # in the query's words, so it clears the abstain threshold and is ranked, not filler
+    await agent.memory.set(
+        lesson_key,
+        "Reporting the refused lightweight update of TTL columns as a bug is a false positive.",
+        memory_type="semantic",
+        tags=["kind:false_positive"],
+    )
+
+    async def both_served():
+        hits = await agent.memory.search(query, top_k=5)
+        return hits if len(hits) == 2 else None
+
+    ranked = await eventually(both_served, description="both embedding rows to be flushed")
+    # the control: by rank the summary leads, served as stored
+    assert [h.memory_key for h in ranked] == [summary_key, lesson_key]
+    assert ranked[0].body_truncated is False and len(ranked[0].content_excerpt) > 200
+
+    hits = await agent.memory.search(
+        query, top_k=5, kinds_first=["false_positive"], short_summaries=True
+    )
+    assert [h.memory_key for h in hits] == [lesson_key, summary_key]
+    short = hits[1]
+    # the excerpt is of the stored JSON string, so it opens with its quote
+    assert short.content_excerpt.startswith('"PR#136432') and len(short.content_excerpt) <= 200
+    assert short.body_truncated is True
+    # the call names the row's namespace and agent; its user and session are '-', so it names neither
+    assert short.next == (
+        f'memory.get(namespace="{agent.namespace}", memory_key="{summary_key}", agent="test-agent")'
+    )
+    assert hits[0].body_truncated is False and "false positive" in hits[0].content_excerpt
+    stored = await agent.memory.get(summary_key)
+    assert stored is not None and stored["value"] == summary
+
+
+@pytest.mark.asyncio
+async def test_a_summary_served_short_names_the_get_that_reads_it(agent) -> None:
+    """A summary written under another session, and one written by another user, are
+    served short by search.query; the memory.get each one's `next` names reads its stored
+    value."""
+    query = "lightweight update of TTL columns"
+    summaries = {
+        "review/summary/136432": (
+            {"session_id": "s1"},
+            "PR#136432 (SQL): lightweight update of TTL columns is refused. "
+            + "The lightweight update of TTL columns checks every TTL expression. " * 4,
+        ),
+        "review/summary/140001": (
+            {"user_id": "u2"},
+            "PR#140001 (storage): lightweight update of TTL columns on a replicated table. "
+            + "Each replica applies the lightweight update of TTL columns after a merge. " * 4,
+        ),
+    }
+    for key, (writer, text) in summaries.items():
+        await agent.memory.set(key, text, memory_type="semantic", tags=["kind:summary"], **writer)
+
+    async def both_served():
+        out = await agent.call("search.query", query=query, top_k=5, namespace_scope="this")
+        rows = out["memory"]["results"]
+        return rows if len(rows) == 2 else None
+
+    rows = await eventually(both_served, description="both embedding rows to be flushed")
+    for row in rows:
+        assert row["body_truncated"] is True, row["memory_key"]
+        got = await _follow(agent, row["next"])
+        assert got is not None, row["next"]
+        assert got["value"] == summaries[row["memory_key"]][1]
+
+
+def _get_args(call_text: str) -> dict[str, str]:
+    """The fields the `memory.get` in a hit's `next` names, each value a JSON string."""
+    return {k: json.loads(v) for k, v in re.findall(r'(\w+)=("(?:[^"\\]|\\.)*")', call_text)}
+
+
+async def _follow(agent: Any, call_text: str) -> dict[str, Any] | None:
+    """The `memory.get` a hit's `next` names, called with every field it names. The SDK's
+    agent reads the namespace it is bound to, which the call names."""
+    call = _get_args(call_text)
+    assert call["namespace"] == agent.namespace, call_text
+    return await agent.memory.get(
+        call["memory_key"],
+        agent_id=call.get("agent"),
+        user_id=call.get("user_id"),
+        session_id=call.get("session_id"),
+    )
+
+
+@pytest.mark.asyncio
+async def test_each_row_of_one_key_names_the_get_that_reads_that_row(agent) -> None:
+    """One key holds a row per writer and session. Each row served short names the
+    memory.get that reads that row, not the newest row of the key."""
+    query = "lightweight update of TTL columns"
+    key = "review/summary/136432"
+    rows = {
+        "PR#136432": {"agent_id": "pr-bot", "session_id": "s1"},
+        "PR#136433": {"agent_id": "pr-bot", "session_id": "s2"},
+        "PR#136434": {"agent_id": "pr-bot", "user_id": "u2"},
+    }
+    texts = {}
+    for marker, writer in rows.items():
+        texts[marker] = (
+            f"{marker} (SQL, {writer}): lightweight update of TTL columns is refused. "
+            + f"{marker} checks every TTL expression of the lightweight update of TTL columns. " * 3
+        )
+        await agent.memory.set(key, texts[marker], tags=["kind:summary"], **writer)
+
+    async def all_served():
+        out = await agent.call("search.query", query=query, top_k=5, namespace_scope="this")
+        served = [r for r in out["memory"]["results"] if r["memory_key"] == key]
+        return served if len(served) == 3 else None
+
+    served = await eventually(all_served, description="the three embedding rows to be flushed")
+    for row in served:
+        marker = next(m for m in texts if m in row["content_excerpt"])
+        got = await _follow(agent, row["next"])
+        assert got is not None and got["value"] == texts[marker], row["next"]
+
+    # a search narrowed to the writer, the user or the session names the same calls
+    narrowed = {
+        "agent": ({"agent_id": "pr-bot"}, {"PR#136432", "PR#136433", "PR#136434"}),
+        "user": ({"user_id": "u2"}, {"PR#136434"}),
+        "session": ({"session_id": "s1"}, {"PR#136432"}),
+    }
+    for name, (narrowing, expected) in narrowed.items():
+        hits = await agent.memory.search(query, top_k=5, short_summaries=True, **narrowing)
+        mine = [h for h in hits if h.memory_key == key]
+        markers = {next(m for m in texts if m in h.content_excerpt) for h in mine}
+        assert expected <= markers, (name, markers)
+        for h in mine:
+            marker = next(m for m in texts if m in h.content_excerpt)
+            got = await _follow(agent, h.next)
+            assert got is not None and got["value"] == texts[marker], (name, h.next)
+
+
+def _post(base: str, token: str, op: str, body: dict[str, Any]) -> dict[str, Any]:
+    with httpx.Client(base_url=base, timeout=60.0) as c:
+        r = c.post(f"/v1/{op}", json=body, headers={"Authorization": f"Bearer {token}"})
+    assert r.status_code == 200, f"{op}: {r.status_code} {r.text[:400]}"
+    return dict(r.json())
+
+
+# Every toolset that lists `loom_memory_get`, a union included.
+_TOOLSETS = ("core", "coding", "atomic", "all", "readonly", "coding+tracker", "assistant")
+
+
+def _mcp(base: str, token: str, toolset: str, method: str, params: dict[str, Any]) -> Any:
+    """One MCP JSON-RPC call on a `?toolset=` connection, and its result."""
+    rpc = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+    with httpx.Client(base_url=base, timeout=60.0) as c:
+        r = c.post(
+            f"/mcp?toolset={toolset}",
+            json=rpc,
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        )
+    assert r.status_code == 200, r.text[:400]
+    return r.json()["result"]
+
+
+def _mcp_get(base: str, token: str, toolset: str, call_text: str) -> dict[str, Any]:
+    """`loom_memory_get` on `toolset`, called with exactly the fields the `memory.get` in a
+    hit's `next` names, each one a property the toolset's listing gives the tool."""
+    arguments = _get_args(call_text)
+    tools = _mcp(base, token, toolset, "tools/list", {})["tools"]
+    listed = next(t for t in tools if t["name"] == "loom_memory_get")["inputSchema"]
+    assert set(arguments) <= set(listed["properties"]), (toolset, call_text)
+    params = {"name": "loom_memory_get", "arguments": arguments}
+    return dict(_mcp(base, token, toolset, "tools/call", params))
+
+
+def test_a_read_scoped_token_follows_each_summary_to_its_row(
+    control_plane_url: str, mint_test_token: Any
+) -> None:
+    """Under a token pinned to one user, an own-user token and an own-session token, each
+    summary served short names a memory.get that reads its own row with the same token:
+    over HTTP, and over MCP on every toolset with exactly the arguments the hint names.
+    search.query takes no user or session, so the unpinned tokens read through
+    memory.search."""
+    org, ns = unique_org("short-summary"), f"ss-{uuid.uuid4().hex[:8]}"
+
+    def mint(**claims: Any) -> str:
+        subject = f"sa:short-summary-{uuid.uuid4().hex[:6]}"
+        return str(
+            mint_test_token(org=org, namespaces=[ns], ttl_seconds=900, subject=subject, **claims)
+        )
+
+    query = "lightweight update of TTL columns"
+    key = "review/summary/136432"
+    writer = mint()
+    texts = {}
+    for marker, user_id, session_id in (
+        ("PR#136432", "u1", "s1"),
+        ("PR#136433", "u1", "s2"),
+        ("PR#136434", "u2", "s1"),
+    ):
+        texts[marker] = (
+            f"{marker} (SQL, {user_id}/{session_id}): lightweight update of TTL columns. "
+            + f"{marker} checks every TTL expression of the lightweight update of TTL columns. " * 3
+        )
+        body = {"org": org, "namespace": ns, "agent": "pr-bot", "user_id": user_id}
+        body |= {"session_id": session_id, "memory_key": key, "value": texts[marker]}
+        _post(control_plane_url, writer, "memory.set", {**body, "tags": ["kind:summary"]})
+
+    def marker_of(row: dict[str, Any]) -> str:
+        return next(m for m in texts if m in row["content_excerpt"])
+
+    def follow(token: str, row: dict[str, Any]) -> None:
+        call = _get_args(row["next"])
+        assert row["body_truncated"] is True, row
+        # only the fields the hint names, and the org an HTTP body carries
+        got = _post(control_plane_url, token, "memory.get", {"org": org, **call})
+        assert got["value"] == texts[marker_of(row)], row["next"]
+        for toolset in _TOOLSETS:
+            res = _mcp_get(control_plane_url, token, toolset, row["next"])
+            value = (res.get("structuredContent") or {}).get("value")
+            assert value == texts[marker_of(row)], (toolset, row["next"], res)
+
+    pinned = mint(read_user_id="u1")
+    search = {"org": org, "namespace": ns, "query": query, "top_k": 5, "namespace_scope": "this"}
+
+    def pinned_rows() -> list[dict[str, Any]]:
+        rows = _post(control_plane_url, pinned, "search.query", search)["memory"]["results"]
+        return rows if len(rows) == 2 else []
+
+    rows = wait_until(pinned_rows, description="u1's two embedding rows to be flushed")
+    assert sorted(marker_of(r) for r in rows) == ["PR#136432", "PR#136433"]
+    for row in rows:
+        follow(pinned, row)
+
+    own_user = mint(read_scope="own_user")
+    mine = {**search, "user_id": "u1", "short_summaries": True}
+    out = _post(control_plane_url, own_user, "memory.search", mine)
+    assert sorted(marker_of(r) for r in out["results"]) == ["PR#136432", "PR#136433"]
+    for row in out["results"]:
+        follow(own_user, row)
+
+    own_session = mint(read_scope="own_session")
+    for session_id, marker in (("s1", "PR#136432"), ("s2", "PR#136433")):
+        narrowed = {**mine, "session_id": session_id}
+        out = _post(control_plane_url, own_session, "memory.search", narrowed)
+        assert [marker_of(r) for r in out["results"]] == [marker]
+        follow(own_session, out["results"][0])
 
 
 @pytest.mark.asyncio

@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "link_origins": ["https://wiki.example.test"],
+  "limits": { "max_result_bytes": 400000, "max_text_bytes": 100000, "max_pages_per_turn": 8 },
+  "fetch": {
+    "tool": "get-page",
+    "definition_sha256": "9e3cca2f72bb5b02e01ab1b1c1d2298bb8bea5ce1065a11b1518f2f0687a0390",
+    "arguments": { "title": { "$value": "document_id" }, "metadata": true },
+    "result": "structured",
+    "id_path": ["title"],
+    "title_path": ["title"],
+    "text_path": ["source"],
+    "link_path": ["url"],
+    "revision_path": ["latestRevisionTimestamp"],
+    "truncated_marker": "\"truncation\":{"
+  },
+  "list": {
+    "tool": "get-recent-changes",
+    "definition_sha256": "2bc201822fb95157d4785ef7de5735e11965d6c54b2c059a734e5202c920ba97",
+    "arguments": {
+      "user": { "$value": "scope" },
+      "since": { "$value": "since" },
+      "continue": { "$value": "cursor" }
+    },
+    "result": "structured",
+    "items_path": ["changes"],
+    "id_path": ["title"],
+    "revision_path": ["timestamp"],
+    "modified_path": ["timestamp"],
+    "title_path": ["title"],
+    "next_cursor_path": ["truncation", "continueWith", "value"],
+    "complete": false,
+    "changed_since": true
+  },
+  "removed": {
+    "mode": "fetch_not_found",
+    "not_found": { "is_error": true, "text_prefix": "{\"category\":\"not_found\"" }
+  }
+}

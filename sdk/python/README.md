@@ -1,6 +1,6 @@
 # clickhouse-loom
 
-Python SDK for [ClickHouse Loom](https://clickhouse.github.io/loom/), a self-hosted server that gives AI agents shared long-term memory, document search and a code index.
+Python SDK for [ClickHouse Loom](https://loom.clickhouse.com/docs/), memory for coding agents, linked to your code. The server is self-hosted and stores shared memory, a code index, document search, decision records, and run history.
 
 This package contains the **client SDK only**. The server runs as the Docker image `ghcr.io/clickhouse/loom` against ClickHouse: on your own machine as a single-user install, or as a team deployment an operator runs.
 
@@ -49,9 +49,9 @@ session and refreshes it; or pass a token from **Settings → Tokens**, or one y
 operator mints, as `api_key=` or `LOOM_API_KEY`. A token is the right choice for CI and
 services.
 
-The `Agent` exposes 28 client modules: `client`, `account`, `deployment`, `assistant`, `memory`, `working_memory`, `knowledge`, `conversations`, `profile`, `context`, `facts`, `learnings`, `conflicts`, `blacklist`, `grants`, `erasure`, `cost`, `audit`, `namespaces`, `procedure`, `run`, `tasks`, `policy`, `decision`, `calibration`, `briefs`, `code`, `tracker`. Each of the named ones is the hand-written layer over a wire-op group on the Loom server (`account`, `deployment` and `assistant` cover the routes outside the op registry: service accounts, MCP setup, model settings, worker health, the assistant's streamed chat); `client` holds every served op as a generated method (below).
+The `Agent` exposes 30 client modules: `client`, `account`, `deployment`, `assistant`, `memory`, `working_memory`, `knowledge`, `conversations`, `profile`, `context`, `facts`, `learnings`, `conflicts`, `blacklist`, `grants`, `erasure`, `cost`, `audit`, `namespaces`, `procedure`, `run`, `tasks`, `questions`, `policy`, `decision`, `calibration`, `briefs`, `code`, `tracker`, `instance`. Each of the named ones is the hand-written layer over a wire-op group on the Loom server (`account`, `deployment` and `assistant` cover the routes outside the op registry: service accounts, MCP setup, model settings, worker health, the assistant's streamed chat); `client` holds every served op as a generated method (below).
 
-Framework adapters live under `loom.integrations`: LangChain retrievers (`pip install 'clickhouse-loom[langchain]'`), a LlamaIndex retriever and memory block (`[llamaindex]`), a Haystack document store and retriever (`[haystack]`), OpenAI Agents SDK tools and sessions (`[openai-agents]`), CrewAI crew memory (`[crewai]`), an AutoGen memory (`[autogen]`), an AG2 recall policy and tools (`[ag2]`), a Microsoft Agent Framework context provider (`[agent-framework]`), a Claude API memory tool backend (`[claude-memory]`), a Google ADK memory service (`[google-adk]`), an Agno user-memory database (`[agno]`), a Pydantic AI toolset (`[pydantic-ai]`), a Pipecat memory service (`[pipecat]`), DSPy retrievers (`[dspy]`), a LangGraph store and a Strands Agents memory store ([frameworks](https://github.com/ClickHouse/loom/blob/main/docs/features/integrations/frameworks.md)).
+Framework adapters live under `loom.integrations`: LangChain retrievers (`pip install 'clickhouse-loom[langchain]'`), a LlamaIndex retriever and memory block (`[llamaindex]`), a Haystack document store and retriever (`pip install "clickhouse-loom[haystack]"`), OpenAI Agents SDK tools and sessions (`[openai-agents]`), CrewAI crew memory (`[crewai]`), an AutoGen memory (`[autogen]`), an AG2 recall policy and tools (`[ag2]`), a Microsoft Agent Framework context provider (`[agent-framework]`), a Claude API memory tool backend (`[claude-memory]`), a Google ADK memory service (`[google-adk]`), an Agno user-memory database (`[agno]`), a Pydantic AI toolset (`[pydantic-ai]`), a Pipecat memory service (`[pipecat]`), DSPy retrievers (`[dspy]`), a LangGraph store and a Strands Agents memory store ([frameworks](https://github.com/ClickHouse/loom/blob/main/docs/features/integrations/frameworks.md)).
 
 For Pipecat installation, pipeline placement, the single-file text example and its
 checked scope, see the [Pipecat integration README](https://github.com/ClickHouse/loom/blob/main/sdk/python/examples/pipecat/README.md).
@@ -60,7 +60,7 @@ Full guide: [docs/reference/python-sdk.md](https://github.com/ClickHouse/loom/bl
 
 ## Every op by name, any op by call, a probe before you rely
 
-`loom.ops` is generated from the server's operation registry: `OPS` (name → idempotency, required role, maturity, latency budget), `OpName`, and one `TypedDict` per request / response (`MemorySearchInput`, …) with `Required[...]` on the fields the server requires — names for your editor and type checker while the SDK stays dict-in / dict-out. `MemorySearchBody` is the same shape with the identity keys (`org`, `namespace`, `agent`, `user_id`, `session_id`, `run_id`) optional: what you write when `agent.call` stamps the identity for you.
+`loom.ops` is generated from the server's operation registry: `OPS` (name → idempotency, required role, maturity, latency budget, audit, read-only, client timeout), `OpName`, and one `TypedDict` per request / response (`MemorySearchInput`, …) with `Required[...]` on the fields the server requires — names for your editor and type checker while the SDK stays dict-in / dict-out. `MemorySearchBody` is the same shape with the identity keys (`org`, `namespace`, `agent`, `user_id`, `session_id`, `run_id`) optional: what you write when `agent.call` stamps the identity for you.
 
 `agent.client` has one method per served op, generated from the same registry: the group is the op name's first segment and the method the rest with `.` → `_`, so `tracker.source.add` is `agent.client.tracker.source_add({...})`. It takes the op's `<Op>Body`, returns its `<Op>Output`, and passes `user_id=`, `session_id=`, `timeout_s=` and the other `agent.call` options through. The TypeScript SDK exposes the same ops at the same group, camel-cased: `loom.tracker.sourceAdd({...})`; a unit test fails when the two differ.
 
@@ -167,8 +167,24 @@ result = await tools.execute("loom_code_lookup", {"kind": "symbol", "target": "p
 
 Code results preserve valid JSON within the character cap and disclose whole-body or
 row omissions. Honor abstention, ambiguity, source citations and graph lower bounds.
-See the [code tools guide](https://clickhouse.github.io/loom/guides/code-tools/) and
+See the [code tools guide](https://loom.clickhouse.com/docs/guides/code-tools/) and
 [`examples/code_lookup.py`](https://github.com/ClickHouse/loom/blob/main/sdk/python/examples/code_lookup.py).
+
+A pipeline that writes a coding agent's prompt itself can put the code index's pointers
+above the task before the agent starts:
+
+```python
+block = await agent.code.pointer_block(issue_text, namespace="code-repo")
+prompt = f"{block}\n\n{task_prompt}" if block else task_prompt
+```
+
+It is built by the coding-agent plugins' rule (the same query, and the same gate and
+text for the same answer), or `""` when the index does not stand behind its answer. One
+`code.search` with no reranker and no model-backed leg, unless `server_defaults=True`
+leaves both to the deployment's settings; of the prompt it sends at most 2,000 characters of the request inside it, with
+credentials replaced. `python -m loom pointers --namespace code-repo < issue.md` prints
+the same block. See the
+[code pointers guide](https://loom.clickhouse.com/docs/guides/issue-code-pointers/).
 
 `loom_remember` returns the server's receipt: `stored` confirms a persisted row, while
 `noop` and `merged_into_key` distinguish reuse of an existing fact. Conflicts retain their
@@ -209,7 +225,7 @@ await agent.call("memory.get", memory_key="k", retry={"max_attempts": 1})  # thi
 await agent.call("memory.set_from_messages", messages=msgs, retry={"retry_timeouts": "always"})
 ```
 
-The SDK logs through the stdlib logger `loom` (a `NullHandler` by default; your logging config routes it): one line per completed call at INFO (`/v1/memory.get 200 12 ms attempts=2 rid=…`), retries and rate-limit waits at WARNING, the final failure at ERROR, the request headers at DEBUG. `LOOM_LOG_LEVEL` (any stdlib level name — `debug`, `info`, `warning`, `error`, `critical` — or `off`) sets the logger's level when your application has not; a value it cannot read is a warning, not an import error. Credential headers are redacted to their scheme and last four characters, and a filter on the logger rewrites any bearer token that reaches a record anyway.
+The SDK logs through the stdlib logger `loom` (a `NullHandler` by default; your logging config routes it): one line per completed call at INFO (`/v1/memory.get 200 12 ms attempts=2 rid=…`), retries and rate-limit waits at WARNING, the final failure at ERROR, the request headers at DEBUG. `LOOM_LOG_LEVEL` (any stdlib level name — `debug`, `info`, `warning`, `error`, `critical` — or `off`) sets the logger's level when your application has not; a value it cannot read is a warning, not an import error. A credential header (`Authorization`, `Proxy-Authorization`, `X-Api-Key`, `Cookie`, `Set-Cookie`) is logged as `…` followed by the last four characters of the last word of its value, and by none when that word is eight characters or fewer; `Authorization` and `Proxy-Authorization` keep their scheme word when it is `Bearer`, `Basic` or `Token` in any letter case (`Bearer …1234`), a `Basic` credential shows no character, and a value of one word is all secret. A filter on the logger rewrites any bearer token that reaches a record anyway.
 
 ## Examples
 

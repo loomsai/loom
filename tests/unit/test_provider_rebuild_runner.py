@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from server.insights.app import provider_rebuild_runner as runner
+from server.insights.app.provider_rebuild_batch import RebuildBatchError
 from server.insights.domain.provider_rebuild_manifest import RebuildManifest, RebuildTablePlan
 
 
@@ -104,7 +105,7 @@ async def test_unacknowledged_drain_cannot_snapshot_or_advance(backend):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("phase", ["snapshot", "verify", "publish", "cleanup"])
-async def test_backend_failure_retains_checkpoint_and_sanitizes_error(backend, phase):
+async def test_backend_failure_retains_checkpoint_and_sanitizes_error(backend, phase, caplog):
     getattr(backend, phase).side_effect = RuntimeError("source text and API secret")
     original = row(phase, rows_done=47)
     failed = await runner.run_rebuild_step(original, backend)
@@ -112,10 +113,22 @@ async def test_backend_failure_retains_checkpoint_and_sanitizes_error(backend, p
     assert failed["error_code"] == f"rebuild_{phase}_failed"
     assert json.loads(failed["progress"])["rows_done"] == 47
     assert "API secret" not in json.dumps(failed, default=str)
+    # The log names the phase and the error's type for the operator, never its text.
+    assert f"in its {phase} phase (builtins.RuntimeError)" in caplog.text
+    assert "API secret" not in caplog.text
     assert original["state"] == "rebuilding"
     backend.reset_mock()
     assert await runner.run_rebuild_step(failed, backend) == failed
     backend.drain.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_rebuild_batch_logs_its_safe_code(backend, caplog):
+    backend.rebuild.side_effect = RebuildBatchError("embedding_provider_failed")
+    failed = await runner.run_rebuild_step(row("rebuild", cursor=20, rows_done=20), backend)
+    assert failed["error_code"] == "rebuild_rebuild_failed"
+    assert "in its rebuild phase (" in caplog.text
+    assert "RebuildBatchError: embedding_provider_failed)" in caplog.text
 
 
 @pytest.mark.asyncio

@@ -2,7 +2,12 @@ from __future__ import annotations
 
 import pytest
 
-from server.code.domain.index.remote import parse_remote, repo_key
+from server.code.domain.index.remote import (
+    parse_remote,
+    repo_key,
+    without_user_info,
+    written_ref,
+)
 
 
 @pytest.mark.parametrize(
@@ -136,3 +141,75 @@ def test_keys_tell_repositories_and_hosts_apart() -> None:
     assert repo_key("", "https://www.gitlab.com/g/t") == "gitlab.com/g/t"
     assert repo_key("", "https://www.bitbucket.org/a/w.git") == "bitbucket.org/a/w"
     assert repo_key("", "https://bitbucket.org:8443/a/w") == "bitbucket.org/a/w"
+
+
+@pytest.mark.parametrize(
+    ("ref", "shown"),
+    [
+        ("acme/billing", "acme/billing"),
+        (" repo:0123456789 ", "repo:0123456789"),
+        ("https://user:token@github.com/acme/billing.git", "github.com/acme/billing"),
+        ("git@github.com:acme/billing.git", "github.com/acme/billing"),
+        ("https://user:token@git.example.com:8443/acme", "git.example.com/acme"),
+        ("user:token@git.example.com/acme", "git.example.com/acme"),
+        ("https://user:token@git.example.com", "git.example.com"),
+    ],
+)
+def test_a_written_ref_keeps_no_scheme_or_user_info(ref: str, shown: str) -> None:
+    """Shown back in an answer, a reference keeps no credentials, also when it names no
+    owner/name."""
+    assert written_ref(ref) == shown
+
+
+# The same forms as the Python SDK's cases (tests/unit/test_checkout.py) and the plugins'
+# (integrations/claude-code-plugin/tests/code-shunt.test.mjs): the three hold one rule.
+# The plugins' cases hold the last two rows too: an empty user info, and white space
+# around the value.
+@pytest.mark.parametrize(
+    ("remote", "read"),
+    [
+        ("https://ci:made-up@git.example/acme/api.git", "https://git.example/acme/api.git"),
+        ("https://made-up@git.example/api.git", "https://git.example/api.git"),
+        (
+            "https://ci@corp.example:made-up@git.example/acme/api.git",
+            "https://git.example/acme/api.git",
+        ),
+        (
+            "HTTPS://ci:made-up@Git.Example:8443/Acme/Api.git/",
+            "HTTPS://Git.Example:8443/Acme/Api.git/",
+        ),
+        ("ssh://git@git.example:2222/acme/api.git", "ssh://git.example:2222/acme/api.git"),
+        ("helper::https://ci:made-up@git.example/acme/api", "helper::https://git.example/acme/api"),
+        ("a::b::https://ci:made-up@git.example/acme/api", "a::b::https://git.example/acme/api"),
+        ("https://@git.example/acme/api.git", "https://git.example/acme/api.git"),
+        ("  https://ci:made-up@git.example/acme/api.git \n", "https://git.example/acme/api.git"),
+    ],
+)
+def test_a_remote_is_read_without_the_user_info_of_a_url_with_a_scheme(
+    remote: str, read: str
+) -> None:
+    """Fails when a checkout's remote is read with the user info of a URL with a scheme
+    (its authority up to the last `@`, an empty user info too, after any remote-helper
+    prefixes and after white space before the value), or when anything else of the URL
+    changes."""
+    assert without_user_info(remote) == read
+
+
+@pytest.mark.parametrize(
+    "remote",
+    [
+        "https://git.example/acme/api.git",
+        "git@git.example:acme/api.git",
+        "file:///srv/git/team@corp/api.git",
+        "https://git.example/acme/api@v2.git?x=a@b",
+        "/srv/git/team@corp/api.git",
+        "ext::ssh git@git.example %S /acme/api.git",
+        "helper::address@thing",
+        "",
+    ],
+)
+def test_a_remote_with_no_scheme_or_no_user_info_is_read_as_given(remote: str) -> None:
+    """Fails when a URL with no user info changes, when the cut reaches an `@` after the
+    authority (in the path or the query), or when the SSH login name of `user@host:path`,
+    an `@` in a local path or a helper address that is no URL is cut."""
+    assert without_user_info(remote) == remote

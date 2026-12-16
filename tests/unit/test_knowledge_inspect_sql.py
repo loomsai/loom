@@ -230,6 +230,22 @@ def test_newest_documents_are_the_live_ones_newest_first() -> None:
     assert (int(pdf["revision"]), pdf["ingestion_id"]) == (0, "")
 
 
+def test_newest_documents_fill_their_page_past_the_rows_left_out() -> None:
+    """Fails when the rows a term leaves out take places of the page: a listing of the
+    newest three would then hold fewer than three while older documents are live."""
+
+    def exclude(params: dict[str, Any]) -> str:
+        params["left_out"] = [INGEST, "docs/twice.md"]
+        return "NOT has({left_out:Array(String)}, source_uri)"
+
+    whole = _go(store.newest_documents("o", "ns", limit=5, ch=_Local()))
+    rows = _go(store.newest_documents("o", "ns", limit=3, exclude=exclude, ch=_Local()))
+    assert [r["source_uri"] for r in whole[:2]] == [INGEST, "docs/twice.md"]
+    assert [r["source_uri"] for r in rows] == [r["source_uri"] for r in whole[2:5]]
+    none = _go(store.newest_documents("o", "ns", limit=3, exclude=lambda _p: "", ch=_Local()))
+    assert none == whole[:3]
+
+
 def test_document_chunks_measure_the_live_chunks_of_the_listed_documents() -> None:
     rows = _go(
         store.document_chunks(
@@ -292,6 +308,14 @@ DECISIONS = [
         verified_by="'human:x'",
         verified_sha256=f"'{SHA}'",
     ),
+    # Checked by a service account at its content: unconfirmed, and counted apart.
+    _decision(
+        "d9",
+        "knowledge:ns/docs/a.md#v2#Plan",
+        content_sha256=f"'{SHA}'",
+        verified_by="'process:ci'",
+        verified_sha256=f"'{SHA}'",
+    ),
     _decision("d3", "knowledge:ns/docs/a.md#Plan", tags="['decision', 'source-changed']"),
     _decision("d4", "knowledge:ns/docs/other.md#S", tags="['decision:outcome-known']"),
     _decision("d5", "knowledge:ns/docs/a.md#Gone", tombstoned_at="now()"),
@@ -333,12 +357,20 @@ def test_decisions_go_to_the_longest_uri_their_citation_names_by_stage(
     assert int(by["docs/a.md", 0]["total"]) == a_decided
     if scope is WHOLE_NAMESPACE:
         a, v2, rest = by["docs/a.md", 0], by["docs/a.md#v2", 0], by["", 0]
-        assert (int(a["confirmed"]), int(a["source_changed"])) == (1, 1)  # d1 is pinned
-        assert (int(v2["total"]), int(v2["confirmed"])) == (1, 1)  # attested in its content
+        # d1 is pinned with no person's confirmation: pinned, not confirmed.
+        assert (int(a["confirmed"]), int(a["pinned_unconfirmed"])) == (0, 1)
+        assert int(a["source_changed"]) == 1
+        # d2 a person attested in its content; d9 only a service account checked.
+        assert (int(v2["total"]), int(v2["confirmed"]), int(v2["process_checked"])) == (2, 1, 1)
+        assert int(v2["pinned_unconfirmed"]) == 0
         assert (int(rest["total"]), int(rest["outcome_known"])) == (1, 1)
         # The two proposals are their own row: one pinned, one source-changed.
         p = by["docs/a.md", 1]
-        assert (int(p["total"]), int(p["confirmed"]), int(p["source_changed"])) == (2, 1, 1)
+        assert (int(p["total"]), int(p["pinned_unconfirmed"]), int(p["source_changed"])) == (
+            2,
+            1,
+            1,
+        )
         assert set(by) == {("docs/a.md", 0), ("docs/a.md", 1), ("docs/a.md#v2", 0), ("", 0)}
     else:
         assert set(by) == {("docs/a.md", 0)}

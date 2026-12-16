@@ -205,7 +205,7 @@ def test_the_image_and_the_release_ask_for_latest_when_they_apply_it() -> None:
     """Asked in the job that applies it, so a re-run after a newer tag shipped
     does not take Latest back, and of the tags, which exist from the push on."""
     jobs = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())["jobs"]
-    for name in ("docker-tag", "github-release"):
+    for name in ("docker-tag", "github-release", "npm"):
         (answer,) = [s for s in jobs[name]["steps"] if s.get("id") == "latest"]
         # An assignment, which fails the step under `bash -e` when the listing fails.
         assert answer["run"].startswith(
@@ -218,10 +218,9 @@ def test_the_image_and_the_release_ask_for_latest_when_they_apply_it() -> None:
     assert "latest" not in meta["with"]["tags"]
     (tag,) = [s for s in jobs["docker-tag"]["steps"] if s.get("name") == "Tag the scanned images"]
     assert tag["env"]["LATEST"] == "${{ steps.latest.outputs.latest }}"
-    (publish,) = [
-        s for s in jobs["github-release"]["steps"] if "action-gh-release" in s.get("uses", "")
-    ]
-    assert publish["with"]["make_latest"] == "${{ steps.latest.outputs.latest }}"
+    (publish,) = [s for s in jobs["github-release"]["steps"] if s.get("id") == "publish-release"]
+    assert publish["env"]["LATEST"] == "${{ steps.latest.outputs.latest }}"
+    assert '--latest="$LATEST"' in publish["run"]
     assert "latest" not in jobs["version"].get("outputs", {})
 
 
@@ -407,7 +406,7 @@ def test_published_images_fails_on_an_outage_instead_of_rebuilding(tmp_path: Pat
 
 
 def test_a_run_on_a_published_tag_builds_and_tags_no_image() -> None:
-    """The registry dispatch on a released tag: an uncached rebuild would move
+    """A repeat run on a released tag: an uncached rebuild would move
     the version's tags onto other bytes."""
     jobs = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())["jobs"]
     assert (
@@ -421,14 +420,14 @@ def test_a_run_on_a_published_tag_builds_and_tags_no_image() -> None:
     assert "needs.preflight.outputs.images_published != 'true'" in jobs["docker-tag"]["if"]
 
 
-@pytest.mark.parametrize("name", ["pypi", "npm", "mcp-registry"])
+@pytest.mark.parametrize("name", ["pypi", "pypi-lite", "npm", "mcp-registry", "crates-io"])
 def test_the_registries_publish_after_a_release_that_skipped_its_image_jobs(name: str) -> None:
     """An implicit success() reads every job upstream: on a dispatch on a
     published tag the skipped docker jobs would skip every registry publish."""
     job = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())["jobs"][name]
     condition = job["if"]
-    assert condition.startswith("${{ !cancelled() && needs.github-release.result == 'success' && ")
-    assert "github.event_name == 'workflow_dispatch'" in condition
+    assert condition.startswith("${{ !cancelled() && needs.release-check.result == 'success'")
+    assert "github.event_name" not in condition
 
 
 def test_the_workflow_images_are_the_docker_matrix_images() -> None:
@@ -442,7 +441,15 @@ def test_only_the_signing_jobs_and_the_registries_get_an_oidc_token() -> None:
     assert "id-token" not in workflow["permissions"]
     jobs = workflow["jobs"]
     oidc = [name for name, job in jobs.items() if "id-token" in job.get("permissions", {})]
-    assert set(oidc) == {"sign", "sign-files", "pypi", "npm", "mcp-registry"}
+    assert set(oidc) == {
+        "sign",
+        "sign-files",
+        "pypi",
+        "pypi-lite",
+        "npm",
+        "mcp-registry",
+        "crates-io",
+    }
 
 
 def test_npm_publishes_only_through_its_trusted_publisher() -> None:
@@ -551,9 +558,8 @@ def test_npm_latest_follows_the_github_releases_latest(
     tmp_path: Path, version: str, prerelease: str, latest: str, tag: str
 ) -> None:
     jobs = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())["jobs"]
-    assert jobs["github-release"]["outputs"]["latest"] == "${{ steps.latest.outputs.latest }}"
-    assert jobs["npm"]["env"]["LATEST"] == "${{ needs.github-release.outputs.latest }}"
     (step,) = [s for s in jobs["npm"]["steps"] if s.get("id") == "publish"]
+    assert step["env"]["LATEST"] == "${{ steps.latest.outputs.latest }}"
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     # npm view finds nothing published; npm publish logs its arguments.
@@ -594,11 +600,15 @@ def test_the_python_sdk_takes_the_tags_pep440_version(
     (sdk / "loom" / "__init__.py").write_text("from loom._version import __version__\n")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    # pip installs nothing; python is this interpreter, and `python -m venv DIR`
+    # Both pip entry points install nothing; `python -m venv DIR`
     # makes a venv whose python imports the synced SDK above.
-    (bin_dir / "pip").write_text("#!/bin/sh\nexit 0\n")
+    (bin_dir / "pip").write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$PIP_CALLS"\n')
     (bin_dir / "python").write_text(
         "#!/bin/sh\n"
+        'if [ "$1" = -m ] && [ "$2" = pip ]; then\n'
+        "  shift 2\n"
+        '  exec pip "$@"\n'
+        "fi\n"
         'if [ "$1" = -m ] && [ "$2" = venv ]; then\n'
         '  mkdir -p "$3/bin"\n'
         '  printf "#!/bin/sh\\nexit 0\\n" > "$3/bin/pip"\n'
@@ -615,12 +625,16 @@ def test_the_python_sdk_takes_the_tags_pep440_version(
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "VERSION": tag_version,
         "RUNNER_TEMP": str(tmp_path / "runner"),
+        "PIP_CALLS": str(tmp_path / "pip-calls"),
     }
     for step in (sync, installed):
         result = subprocess.run(
             ["bash", "-e", "-c", step["run"]], env=env, cwd=tmp_path, capture_output=True
         )
         assert result.returncode == 0, result.stderr
+    assert (tmp_path / "pip-calls").read_text().splitlines() == [
+        "install --require-hashes --only-binary=:all: -r scripts/release/requirements.txt"
+    ]
     assert f'version = "{python_version}"' in (sdk / "pyproject.toml").read_text()
     assert (sdk / "loom" / "_version.py").read_text() == f'__version__ = "{python_version}"\n'
 
@@ -738,7 +752,7 @@ def test_release_sdk_inventory_generates_canonical_extra_and_peerless_row(tmp_pa
     assert json.loads(outputs["node_peers"]) == {
         "include": [
             {"peer": "none", "requirement": ""},
-            {"peer": "@example/adapter", "requirement": "@example/adapter@>=1 <2"},
+            {"peer": "@example/adapter", "requirement": ">=1 <2"},
         ]
     }
 
@@ -788,3 +802,151 @@ def test_release_sdk_inventory_rejects_changed_requirements_with_extra_name_reta
     assert result.returncode != 0
     assert "published Python requirements differ from the release tag" in result.stderr
     assert outputs == {}
+
+
+def test_the_typescript_sdk_checks_the_tag_version_before_packing() -> None:
+    workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
+    steps = workflow["jobs"]["build"]["steps"]
+    sync = next(
+        i
+        for i, step in enumerate(steps)
+        if step.get("name") == "Sync the TypeScript SDK version to the tag"
+    )
+    checks = next(i for i, step in enumerate(steps) if step.get("run") == "npm run check")
+    package = next(i for i, step in enumerate(steps) if step.get("name") == "Build the npm tarball")
+    assert sync < checks < package
+    assert "if" not in steps[checks]
+
+
+@pytest.mark.parametrize(("ready_on", "attempts"), [(1, 1), (3, 3), (0, 12)])
+def test_the_rust_sdk_install_waits_for_crates_io(
+    tmp_path: Path, ready_on: int, attempts: int
+) -> None:
+    workflow = yaml.safe_load((ROOT / ".github/workflows/release-check.yml").read_text())
+    (step,) = workflow["jobs"]["sdk-rust"]["steps"]
+    calls = tmp_path / "calls"
+    stub = """
+cargo_attempts=0
+cargo() {
+  printf '%s\\n' "$*" >> "$CALLS"
+  if [ "$1" = add ]; then
+    cargo_attempts=$((cargo_attempts + 1))
+    [ "$cargo_attempts" -eq "$READY_ON" ]
+  fi
+}
+sleep() { printf 'sleep %s\\n' "$*" >> "$CALLS"; }
+"""
+    env = {
+        **os.environ,
+        "RUNNER_TEMP": str(tmp_path),
+        "CALLS": str(calls),
+        "READY_ON": str(ready_on),
+        "CRATE_VERSION": "0.1.2",
+    }
+    result = subprocess.run(
+        ["bash", "-e", "-c", stub + "\n" + step["run"]], env=env, capture_output=True, text=True
+    )
+    assert (result.returncode == 0) == (ready_on > 0), result.stderr
+    commands = calls.read_text().splitlines()
+    assert (
+        commands.count("add --registry crates-io --features blocking clickhouse-loom@=0.1.2")
+        == attempts
+    )
+    assert commands.count("sleep 10") == attempts - 1
+    assert ("check --locked" in commands) == (ready_on > 0)
+
+
+@pytest.mark.parametrize(("ready_on", "views"), [(1, 1), (3, 3), (0, 30)])
+def test_the_npm_sdk_install_waits_for_npm_to_list_the_version(
+    tmp_path: Path, ready_on: int, views: int
+) -> None:
+    workflow = yaml.safe_load((ROOT / ".github/workflows/release-check.yml").read_text())
+    (step,) = [
+        s
+        for s in workflow["jobs"]["sdks"]["steps"]
+        if s.get("name") == "npm install @clickhouse/loom"
+    ]
+    calls = tmp_path / "calls"
+    # The step calls npm view in a command substitution, so the count lives in a file.
+    stub = """
+npm() {
+  printf '%s\\n' "$*" >> "$CALLS"
+  if [ "$1" = view ]; then
+    n=$(( $(cat "$COUNT" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$COUNT"
+    if [ "$READY_ON" -gt 0 ] && [ "$n" -ge "$READY_ON" ]; then echo "$VERSION"; fi
+  fi
+}
+node() { :; }
+sleep() { printf 'sleep %s\\n' "$*" >> "$CALLS"; }
+"""
+    env = {
+        **os.environ,
+        "RUNNER_TEMP": str(tmp_path),
+        "CALLS": str(calls),
+        "COUNT": str(tmp_path / "count"),
+        "READY_ON": str(ready_on),
+        "VERSION": "1.4.0",
+    }
+    result = subprocess.run(
+        ["bash", "-e", "-c", stub + "\n" + step["run"]], env=env, capture_output=True, text=True
+    )
+    assert (result.returncode == 0) == (ready_on > 0), result.stdout
+    commands = calls.read_text().splitlines()
+    assert sum(c.startswith("view @clickhouse/loom@1.4.0 version") for c in commands) == views
+    assert commands.count("sleep 20") == views - 1
+    assert any(c.startswith("ci ") for c in commands) == (ready_on > 0)
+
+
+PUBLISHED = '{"vers":"0.1.1","yanked":false}\n{"vers":"0.1.2","yanked":false}\n'
+YANKED = '{"vers":"0.1.1","yanked":false}\n{"vers":"0.1.2","yanked":true}\n'
+ABSENT = '{"vers":"0.1.1","yanked":false}\n'
+# Each job's step that reads the crates.io index.
+INDEX_STEPS = {
+    "crates-io": "Check whether the independent crate version is published",
+    "rust-package": "Refuse a yanked crate version",
+}
+
+
+def _index_step(job: str, curl: str, tmp_path: Path) -> subprocess.CompletedProcess[str]:
+    jobs = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())["jobs"]
+    (step,) = [s for s in jobs[job]["steps"] if s.get("name") == INDEX_STEPS[job]]
+    env = {**os.environ, "CRATE_VERSION": "0.1.2", "GITHUB_OUTPUT": str(tmp_path / "output")}
+    return subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", f"curl() {{ {curl}; }}\n" + step["run"]],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("index", "published"),
+    [(PUBLISHED, "true"), (YANKED, "true"), (ABSENT, "false")],
+    ids=["published", "yanked", "absent"],
+)
+def test_the_crate_publish_skips_a_version_crates_io_lists(
+    tmp_path: Path, index: str, published: str
+) -> None:
+    result = _index_step("crates-io", f"printf '%s' {shlex.quote(index)}", tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "output").read_text() == f"published={published}\n"
+
+
+@pytest.mark.parametrize(
+    ("index", "refused"),
+    [(PUBLISHED, False), (YANKED, True), (ABSENT, False)],
+    ids=["published", "yanked", "absent"],
+)
+def test_the_crate_check_before_image_tagging_refuses_a_yanked_version(
+    tmp_path: Path, index: str, refused: bool
+) -> None:
+    jobs = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())["jobs"]
+    assert "rust-package" in jobs["docker-tag"]["needs"]
+    result = _index_step("rust-package", f"printf '%s' {shlex.quote(index)}", tmp_path)
+    assert (result.returncode != 0) == refused, result.stdout
+    assert ("bump the version in sdk/rust/Cargo.toml" in result.stdout) == refused
+
+
+@pytest.mark.parametrize("job", INDEX_STEPS)
+def test_the_crate_checks_fail_when_the_index_cannot_be_read(tmp_path: Path, job: str) -> None:
+    assert _index_step(job, "return 22", tmp_path).returncode != 0

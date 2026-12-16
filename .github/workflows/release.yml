@@ -1,14 +1,10 @@
 name: release
 
-# A `v*` tag push builds and verifies the release files and attaches them to a
-# GitHub Release; nothing leaves GitHub. A manual dispatch on the same tag
-# (`gh workflow run release.yml --ref vX.Y.Z`) runs the same jobs, building no
-# image the tag run published, then publishes the verified SDK files to PyPI
-# and npm and lists the server in the MCP Registry. Every tag publishes the
-# server and extractor images to ghcr.io before making the GitHub Release
-# visible, so the release's one-line installer never points at an image that
-# does not exist. A dispatch with `dry_run` on any branch runs every build,
-# check and smoke test and publishes nothing.
+# A `v*` tag publishes both images, the signed GitHub Release, the SDKs, and
+# the MCP Registry listing. The installer and signatures must pass the outside
+# check before registries publish. A dispatch on the same tag resumes
+# publication, reusing the tag's images when they are out and building them
+# when not. A dry run builds and checks without publishing.
 # docs/development/release-process.md is the maintainer procedure.
 #
 # Jobs: version (derive and gate the version) -> preflight (the owner-granted
@@ -17,20 +13,20 @@ name: release
 # (inspect the exact files) -> docker (build and scan each image on each
 # architecture's own runner) -> docker-tag -> sign (keyless, the indexes
 # docker-tag made; every run verifies both images' X.Y.Z tag) and
-# docker-smoke (the quickstart and the installer rehearsal) -> github-release
+# docker-smoke (the quickstart and the installer rehearsal), with rust-package
+# (the verified crate) -> github-release
 # -> sign-files (keyless, each file the release serves) -> attach-signatures
-# -> release-check (tag push only), and pypi, npm, mcp-registry (dispatch
-# only). A re-run after a partial publish is safe: the stack bundle keeps the
+# -> release-check -> pypi, npm, crates-io, mcp-registry -> sdk-check; and lite
+# (lite.yml: Loom Lite's wheels, built, scanned and smoke-tested) -> pypi-lite
+# (both wheels, a final only) -> pypi (a final's SDK runs that Lite).
+# A re-run after a partial publish is safe: the stack bundle keeps the
 # ClickHouse release it was first published with, the release is updated in
-# place, PyPI skips files it already has, npm and the MCP Registry skip a
-# version they already have, a re-run of failed jobs tags the same build again,
-# and a run on a tag whose images are published builds and tags none. A tag
-# run whose file signing failed is the exception: re-run its failed jobs
-# before any dispatch (docs/development/release-process.md).
-#
-# The PyPI, npm and MCP Registry jobs are dispatch-only, so a tag's GitHub
-# Release can be checked before the SDKs and the server listing reach the
-# registries.
+# place, PyPI skips files it already has (pypi-lite reads lite's kept wheels),
+# npm, crates.io and the MCP Registry skip a version they already have, a
+# re-run of failed jobs tags the same build again, and a run on a tag whose
+# images are published builds and tags none. A tag run whose file signing
+# failed is the exception: re-run its failed jobs before any dispatch
+# (docs/development/release-process.md).
 
 on:
   push:
@@ -82,10 +78,14 @@ jobs:
     name: Version from the tag or the server
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read # The release pull request's reviewed notes.
     outputs:
       version: ${{ steps.parse.outputs.version }}
       prerelease: ${{ steps.parse.outputs.prerelease }}
       previous: ${{ steps.checks.outputs.previous }}
+      previous_version: ${{ steps.checks.outputs.previous_version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -126,8 +126,9 @@ jobs:
           echo "Releasing v$VERSION (prerelease: $PRERELEASE, dry run: $DRY_RUN)"
       # Every version file names the tag's final, the candidate order holds, and the
       # chart's own version moved (release-process.md); check-tag skips off the tag's
-      # commit in a dry run. `previous` is the tag the generated release notes start
-      # from (github-release's previous_tag).
+      # commit in a dry run. `previous` is the final the release body's generated list
+      # starts from (release_body.sh) and, as `previous_version`, the release the outside
+      # check upgrades from.
       - name: Version files, the candidate order and the chart
         id: checks
         env:
@@ -141,6 +142,18 @@ jobs:
           python3 scripts/release/prepare.py check-chart "$VERSION"
           previous=$(python3 scripts/release/prepare.py previous "$VERSION")
           echo "previous=$previous" >> "$GITHUB_OUTPUT"
+          echo "previous_version=${previous#v}" >> "$GITHUB_OUTPUT"
+      # A tag's first run stops here, before any image is tagged, when a final has no
+      # reviewed notes; github-release reads them again only to create the release. A
+      # dispatch on the tag skips this, so an edit to the pull request's description
+      # after the tag run cannot fail a recovery of a release that exists.
+      - name: The release pull request's reviewed notes
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.parse.outputs.version }}
+          PRERELEASE: ${{ steps.parse.outputs.prerelease }}
+        run: scripts/release/reviewed_notes.sh "${VERSION%%-*}" "$PRERELEASE" "$RUNNER_TEMP/reviewed-release-notes.md"
 
   # What only an owner can grant (a public repository; ghcr.io packages this
   # workflow can push and anyone can pull), checked before the builds rather
@@ -165,8 +178,12 @@ jobs:
           REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
           MODE: ${{ inputs.dry_run && 'report' || 'strict' }}
         run: bash scripts/release/preflight.sh "$MODE"
-      # The registry dispatch on a tag whose images the tag run published keeps
-      # them: an uncached rebuild would move the version's tags onto other bytes.
+      # A warning only, as lite's own: until the release Lite pins is on PyPI, no Lite is
+      # published.
+      - name: Is the chDB engine Loom Lite pins on PyPI
+        run: python3 scripts/gates/lite_engine.py --report
+      # A repeat run reuses published images. An uncached rebuild would move
+      # the version's tags onto other bytes.
       - name: Are this version's images published
         id: images
         if: ${{ !inputs.dry_run }}
@@ -204,12 +221,14 @@ jobs:
         id: python
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
       - name: Install Loom from uv.lock (no extras)
+        env:
+          PYTHON_PATH: ${{ steps.python.outputs.python-path }}
         run: |
-          uv sync --locked --python "${{ steps.python.outputs.python-path }}"
+          uv sync --locked --python "${PYTHON_PATH}"
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       # release_clickhouse.sh decides which release, in order of
       # preference. A downgrade is refused here so the run stops before it
@@ -229,7 +248,7 @@ jobs:
           LOOM_CLICKHOUSE_IMAGE: ${{ steps.resolve.outputs.image }}
         run: |
           bash dev/ci_start_clickhouse.sh
-          python -m server.core.schema.migrate
+          python -m server.cli migrate
           make schema-check
 
   build:
@@ -246,9 +265,10 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
       # The SDK sources carry the tag's version, so every published file names it.
       # The Python SDK takes its PEP 440 form (1.2.0rc1 for 1.2.0-rc.1): the
       # build backend writes the version into METADATA as given, and the verify
@@ -256,7 +276,7 @@ jobs:
       - name: Sync the Python SDK version to the tag
         id: sync-python
         run: |
-          pip install packaging==26.3
+          python -m pip install --require-hashes --only-binary=:all: -r scripts/release/requirements.txt
           python - <<'PY'
           import os, pathlib, re
           from packaging.version import Version
@@ -275,15 +295,14 @@ jobs:
           sed -i "s/export const SDK_VERSION = \".*\";/export const SDK_VERSION = \"$VERSION\";/" src/version.ts
       - name: Build Python sdist + wheel
         run: |
-          pip install build==1.6.1
+          python -m pip install --require-hashes --only-binary=:all: -r scripts/release/requirements.txt
           python -m build sdk/python --outdir release/python
       - name: npm ci
         working-directory: sdk/typescript
         run: npm ci --no-audit --no-fund
       # Lint, types, version across sources, README examples and unit tests
       # gate a registry publish.
-      - name: npm run check (before a registry publish)
-        if: github.event_name == 'workflow_dispatch'
+      - name: Check the TypeScript SDK
         working-directory: sdk/typescript
         run: npm run check
       # ESM + CJS build, dist tests, publint and arethetypeswrong.
@@ -301,6 +320,10 @@ jobs:
           zip -q "release/plugins/loom-claude-code-plugin-v${VERSION}.zip" LICENSE NOTICE THIRD_PARTY_NOTICES
           zip -q "release/plugins/loom-codex-plugin-v${VERSION}.zip" LICENSE NOTICE THIRD_PARTY_NOTICES
           ls -la release/*
+      # The memory, code and status skills for a client without the plugin: a zip
+      # of each and one of all three, under names that do not carry the version.
+      - name: Zip the standalone skill bundles
+        run: python scripts/codegen/standalone_skills.py --zip release/skills
       # docs/getting-started/agent-setup.md with this release's version and commit.
       - name: Render agent-setup.txt
         run: |
@@ -344,7 +367,7 @@ jobs:
       # plugin zips without tests and with the executable bits git records.
       - name: Files carry this version and the expected contents
         run: |
-          pip install packaging==26.3
+          python -m pip install --require-hashes --only-binary=:all: -r scripts/release/requirements.txt
           python - <<'PY'
           import json, os, pathlib, subprocess, sys, tarfile, zipfile
           from packaging.version import Version
@@ -447,6 +470,10 @@ jobs:
               print(f"::error::{e}")
           sys.exit(1 if errors else 0)
           PY
+      # The four skill zips hold what this commit's plugin skills generate, at the
+      # server's version, and nothing else.
+      - name: Skill bundles are the ones the source generates
+        run: python scripts/codegen/standalone_skills.py --check --zip release/skills
       # The wheel alone in a clean venv: it imports, talks through a mocked
       # transport, and ships py.typed and the license.
       - name: Smoke-test the wheel
@@ -454,6 +481,50 @@ jobs:
           python -m venv /tmp/sdk-smoke
           /tmp/sdk-smoke/bin/pip install release/python/*.whl
           /tmp/sdk-smoke/bin/python scripts/gates/sdk_wheel_smoke.py release/python/*.whl
+
+  rust-package:
+    name: Verify the Rust SDK crate
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+    env:
+      CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Package and verify the crate
+        id: package
+        working-directory: sdk/rust
+        run: |
+          version=$(python3 ../../scripts/release/rust_sdk.py check-version)
+          cargo generate-lockfile
+          cargo package --locked --all-features
+          python3 ../../scripts/release/rust_sdk.py verify-package \
+            "target/package/clickhouse-loom-$version.crate" --expected-commit "$GITHUB_SHA"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      # crates.io never takes a version again, yanked or not: a yanked one stops
+      # the run here, before any image is tagged, not after PyPI and npm publish.
+      - name: Refuse a yanked crate version
+        env:
+          CRATE_VERSION: ${{ steps.package.outputs.version }}
+        run: |
+          versions=$(curl -fsS --retry 3 https://index.crates.io/cl/ic/clickhouse-loom)
+          yanked=$(jq -s --arg version "$CRATE_VERSION" 'any(.[]; .vers == $version and .yanked)' <<<"$versions")
+          if [ "$yanked" = true ]; then
+            echo "::error::clickhouse-loom $CRATE_VERSION is yanked on crates.io, which never takes a version again: bump the version in sdk/rust/Cargo.toml"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !inputs.dry_run }}
+        with:
+          name: rust-lockfile
+          path: sdk/rust/Cargo.lock
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
 
   docker:
     # The server's image, and the document extractor service's (extractor/), which
@@ -478,7 +549,7 @@ jobs:
             pin: image.digest
             # Title and description are the repository's, metadata-action's defaults.
             labels: |
-              org.opencontainers.image.documentation=https://clickhouse.github.io/loom/
+              org.opencontainers.image.documentation=https://loom.clickhouse.com/docs/
           - artifact: extractor
             image: ghcr.io/clickhouse/loom-extractor
             file: extractor/Dockerfile
@@ -486,7 +557,7 @@ jobs:
             labels: |
               org.opencontainers.image.title=loom-extractor
               org.opencontainers.image.description=Loom's document extractor service, which parses originals apart from the server
-              org.opencontainers.image.documentation=https://clickhouse.github.io/loom/
+              org.opencontainers.image.documentation=https://loom.clickhouse.com/docs/
           - arch: amd64
             runner: ubuntu-latest
           - arch: arm64
@@ -495,7 +566,7 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
-      packages: write
+      packages: write # Push release images to the registry.
     env:
       DRY_RUN: ${{ inputs.dry_run == true }}
     steps:
@@ -578,14 +649,14 @@ jobs:
   docker-tag:
     name: Tag every scanned image
     if: ${{ !inputs.dry_run && needs.preflight.outputs.images_published != 'true' }}
-    needs: [version, preflight, docker]
+    needs: [version, preflight, rust-package, docker]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
       digests: ${{ steps.tag.outputs.digests }}
     permissions:
       contents: read
-      packages: write
+      packages: write # Write release image tags to the registry.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -649,13 +720,13 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-      packages: write
+      packages: write # Write image signatures to the registry.
       id-token: write # the keyless signature's certificate names this workflow and tag
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Log in to ghcr.io
         id: login
         if: ${{ needs.docker-tag.result == 'success' }}
@@ -705,11 +776,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0 # the release tags, for the previous release's installer
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
+          package-manager-cache: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-files
@@ -757,8 +827,8 @@ jobs:
 
   github-release:
     name: GitHub Release (artifacts attached)
-    if: ${{ !cancelled() && !inputs.dry_run && needs.verify.result == 'success' && needs.docker-smoke.result == 'success' && needs.sign.result == 'success' }}
-    needs: [version, verify, sign, docker-smoke]
+    if: ${{ !cancelled() && !inputs.dry_run && needs.verify.result == 'success' && needs.rust-package.result == 'success' && needs.docker-smoke.result == 'success' && needs.sign.result == 'success' }}
+    needs: [version, verify, rust-package, sign, docker-smoke]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # One publish at a time across every tag, so the downgrade check below
@@ -766,14 +836,14 @@ jobs:
     concurrency:
       group: release-publish
       cancel-in-progress: false
-    outputs:
-      latest: ${{ steps.latest.outputs.latest }}
     permissions:
-      contents: write
+      contents: write # Create the release and attach its artifacts.
+      pull-requests: read # Read the merged release pull request's notes.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0 # check that the reviewed release notes are from this tag's history
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-files
@@ -817,44 +887,52 @@ jobs:
               ;;
             *) exit "$status" ;;
           esac
-      # Notes are generated only when this run creates the release: on an existing
-      # one the action appends them again, under notes edited by hand.
       - name: Is there a release for this tag already
         id: existing
         env:
           GH_TOKEN: ${{ github.token }}
-        # Only a 404 means there is none: any other failure would regenerate the notes.
+        # A single lookup includes drafts and keeps API failures distinct from absence.
         run: |
-          if out=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" 2>&1); then
-            echo "release=true" >>"$GITHUB_OUTPUT"
-          elif grep -q "(HTTP 404)" <<<"$out"; then
-            echo "release=false" >>"$GITHUB_OUTPUT"
-          else
-            echo "$out" >&2
-            echo "::error::could not tell whether $GITHUB_REF_NAME has a release"
-            exit 1
-          fi
-      # An existing release for the tag is updated and its other files replaced,
-      # so a re-run or the later dispatch leaves the published bytes attached.
+          release=$(gh api graphql \
+            -f query='query($owner: String!, $name: String!, $tag: String!) {
+              repository(owner: $owner, name: $name) {
+                release(tagName: $tag) { id }
+              }
+            }' \
+            -f owner="${GITHUB_REPOSITORY%%/*}" -f name="${GITHUB_REPOSITORY#*/}" -f tag="$GITHUB_REF_NAME" \
+            --jq '.data.repository | if has("release") then .release != null else error("Missing release result") end')
+          echo "release=$release" >>"$GITHUB_OUTPUT"
+      - name: Read the reviewed release notes
+        if: steps.existing.outputs.release == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
+        run: scripts/release/reviewed_notes.sh "${VERSION%%-*}" "$PRERELEASE" "$RUNNER_TEMP/reviewed-release-notes.md"
       - name: Create or update the release with notes and files
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
-        with:
-          tag_name: ${{ github.ref_name }}
-          name: ${{ github.ref_name }}
-          generate_release_notes: ${{ steps.existing.outputs.release != 'true' }}
-          # Since the previous final release, not the candidate on this commit.
-          previous_tag: ${{ needs.version.outputs.previous }}
-          draft: false
-          prerelease: ${{ needs.version.outputs.prerelease == 'true' }}
-          make_latest: ${{ steps.latest.outputs.latest }}
-          overwrite_files: true
-          fail_on_unmatched_files: true
-          files: |
-            release/python/*
-            release/npm/*.tgz
-            release/plugins/*.zip
-            release/stack/*
-            release/agent/agent-setup.txt
+        id: publish-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION_EXISTS: ${{ steps.existing.outputs.release }}
+          PREVIOUS_TAG: ${{ needs.version.outputs.previous }}
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
+          LATEST: ${{ steps.latest.outputs.latest }}
+        run: |
+          files=(release/python/* release/npm/*.tgz release/plugins/*.zip release/skills/*.zip release/stack/* release/agent/agent-setup.txt)
+          for file in "${files[@]}"; do
+            test -f "$file" || { echo "::error::Missing release file $file"; exit 1; }
+          done
+          if [ "$VERSION_EXISTS" = true ]; then
+            # Keep the existing notes, which may include edits from maintainers.
+            gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            scripts/release/release_body.sh "$RUNNER_TEMP/reviewed-release-notes.md" "$RUNNER_TEMP/release-body.md"
+            gh release create "$GITHUB_REF_NAME" "${files[@]}" --draft --verify-tag --title "$GITHUB_REF_NAME" \
+              --notes-file "$RUNNER_TEMP/release-body.md" --prerelease="$PRERELEASE" --repo "$GITHUB_REPOSITORY"
+          fi
+          # Publish separately so a failed response leaves the release and its assets available.
+          gh release edit "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --draft=false \
+            --prerelease="$PRERELEASE" --latest="$LATEST" --repo "$GITHUB_REPOSITORY"
 
   # Signs the files the release serves, downloaded as users download them, when
   # they are the bytes this run built (sign_release_files.sh). Its own job, so
@@ -873,7 +951,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-files
@@ -902,7 +980,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: write
+      contents: write # Attach signatures to the existing release.
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -913,22 +991,72 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$GITHUB_REF_NAME" sigstore/*.sigstore.json --clobber --repo "$GITHUB_REPOSITORY"
 
-  # The published release as a user meets it, signed in to nothing. The SDKs are
-  # checked by a dispatch of release-check after the registry dispatch.
+  # The published installer and signatures must pass before the registry jobs.
   release-check:
     name: Published release from outside
-    if: ${{ !cancelled() && needs.attach-signatures.result == 'success' && github.event_name == 'push' }}
+    if: ${{ !cancelled() && needs.attach-signatures.result == 'success' }}
     needs: [version, attach-signatures]
     uses: ./.github/workflows/release-check.yml
     with:
       version: ${{ needs.version.outputs.version }}
+      previous_version: ${{ needs.version.outputs.previous_version }}
+
+  # Loom Lite's wheels, built, scanned and smoke-tested at this tag (lite.yml).
+  lite:
+    name: Loom Lite
+    needs: preflight
+    uses: ./.github/workflows/lite.yml
+    with:
+      release: true
+      dry_run: ${{ inputs.dry_run == true }}
+
+  pypi-lite:
+    name: PyPI (clickhouse-loom-server, clickhouse-loom-lite)
+    # After the release is out, as the SDK: a tag whose run fails before then publishes
+    # nothing. A final only: a candidate's version is not the one the wheels carry. And
+    # only once the chdb-core release Lite pins is on PyPI, so every Lite published installs.
+    if: >-
+      ${{ !cancelled() && needs.release-check.result == 'success' && needs.lite.result == 'success'
+      && needs.version.outputs.prerelease != 'true' && needs.lite.outputs.engine_published == 'true' }}
+    needs: [version, release-check, lite]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: pypi-lite
+      url: https://pypi.org/p/clickhouse-loom-lite
+    permissions:
+      id-token: write # trusted publishing (OIDC), which attests each file
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: lite-dist
+          path: dist
+      - name: The wheels carry the release's version
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          ls "dist/clickhouse_loom_server-$VERSION-py3-none-any.whl" \
+            "dist/clickhouse_loom_lite-$VERSION-py3-none-any.whl"
+          rm dist/lite-requirements.txt
+      - name: Publish (trusted publishing)
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/
+          skip-existing: true
 
   pypi:
     name: PyPI (clickhouse-loom)
-    # !cancelled(): an implicit success() would read the docker jobs a dispatch on
-    # a published tag skips, and skip this one too.
-    if: ${{ !cancelled() && needs.github-release.result == 'success' && github.event_name == 'workflow_dispatch' }}
-    needs: github-release
+    # !cancelled() in place of the implicit success(): on a tag whose images are
+    # published, docker and docker-tag upstream are skipped, and this still runs.
+    # A final's SDK runs Loom Lite through uvx at its own version, so it waits until
+    # pypi-lite published that Lite; a candidate's runs the newest final and does not.
+    # While PyPI says the chdb-core release Lite pins is not there, no Lite is published
+    # and the SDK goes out without waiting; when PyPI did not answer, it waits.
+    if: >-
+      ${{ !cancelled() && needs.release-check.result == 'success'
+      && (needs.pypi-lite.result == 'success' || needs.version.outputs.prerelease == 'true'
+      || needs.lite.outputs.engine_published == 'false') }}
+    needs: [version, release-check, lite, pypi-lite]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment:
@@ -950,35 +1078,48 @@ jobs:
   npm:
     name: npm (@clickhouse/loom)
     # !cancelled(): as in the pypi job.
-    if: ${{ !cancelled() && needs.github-release.result == 'success' && github.event_name == 'workflow_dispatch' }}
-    needs: [version, github-release]
+    if: ${{ !cancelled() && needs.release-check.result == 'success' }}
+    needs: [version, release-check]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment:
       name: npm
       url: https://www.npmjs.com/package/@clickhouse/loom
     permissions:
+      contents: read
       id-token: write # npm trusted publishing (OIDC) and provenance
     env:
       VERSION: ${{ needs.version.outputs.version }}
       PRERELEASE: ${{ needs.version.outputs.prerelease }}
-      LATEST: ${{ needs.github-release.outputs.latest }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # Trusted publishing needs npm 11.5.1 or later, which current Node 24
       # ships; the tarball itself is built on NODE_VERSION.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
+          package-manager-cache: false
           registry-url: https://registry.npmjs.org
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-files
           path: release
+      - name: Is this the highest final version
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest=$(python3 scripts/release/make_latest.py "$VERSION")
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
       # `latest` follows the GitHub Release's Latest: a prerelease goes to `next`
       # and a patch to an older line to its own `release-X.Y`, so `npm install`
       # keeps the highest final.
       - name: Publish the verified tarball (provenance)
         id: publish
+        env:
+          LATEST: ${{ steps.latest.outputs.latest }}
         run: |
           if npm view "@clickhouse/loom@$VERSION" version >/dev/null 2>&1; then
             echo "@clickhouse/loom@$VERSION is already published"
@@ -993,12 +1134,55 @@ jobs:
           fi
           npm publish "release/npm/clickhouse-loom-$VERSION.tgz" --provenance --access public --tag "$TAG"
 
+  crates-io:
+    name: crates.io (clickhouse-loom)
+    if: ${{ !cancelled() && needs.release-check.result == 'success' && needs.version.outputs.prerelease != 'true' }}
+    needs: [version, rust-package, release-check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: crates-io
+      url: https://crates.io/crates/clickhouse-loom
+    permissions:
+      contents: read
+      id-token: write # trusted publishing (OIDC)
+    env:
+      CRATE_VERSION: ${{ needs.rust-package.outputs.version }}
+      CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+    steps:
+      - name: Check whether the independent crate version is published
+        id: existing
+        run: |
+          versions=$(curl -fsS --retry 3 https://index.crates.io/cl/ic/clickhouse-loom)
+          # rust-package refused a yanked version, so a listed one is published.
+          published=$(jq -s --arg version "$CRATE_VERSION" 'any(.[]; .vers == $version)' <<<"$versions")
+          echo "published=$published" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.existing.outputs.published == 'false'
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.existing.outputs.published == 'false'
+        with:
+          name: rust-lockfile
+          path: sdk/rust
+      - name: Authenticate with crates.io
+        id: crates-auth
+        if: steps.existing.outputs.published == 'false'
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish the Rust SDK
+        if: steps.existing.outputs.published == 'false'
+        working-directory: sdk/rust
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
+        run: cargo publish --locked --all-features
+
   mcp-registry:
     name: MCP Registry (io.github.ClickHouse/loom)
     # A prerelease is not listed. The listing links the repository and its
     # icon, which preflight has checked are public.
-    if: ${{ !cancelled() && needs.github-release.result == 'success' && github.event_name == 'workflow_dispatch' && needs.version.outputs.prerelease != 'true' }}
-    needs: [version, github-release]
+    if: ${{ !cancelled() && needs.release-check.result == 'success' && needs.version.outputs.prerelease != 'true' }}
+    needs: [version, release-check]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:
@@ -1033,3 +1217,15 @@ jobs:
           tar xzf mcp-publisher.tar.gz mcp-publisher
           ./mcp-publisher login github-oidc
           ./mcp-publisher publish
+
+  sdk-check:
+    name: Published SDKs from outside
+    # PyPI and npm are checked even when crates.io failed; the crate only once it published.
+    if: ${{ !cancelled() && needs.pypi.result == 'success' && needs.npm.result == 'success' }}
+    needs: [version, rust-package, pypi, npm, crates-io]
+    uses: ./.github/workflows/release-check.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+      installer: false
+      sdks: true
+      rust_sdk_version: ${{ needs.crates-io.result == 'success' && needs.rust-package.outputs.version || '' }}

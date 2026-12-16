@@ -26,8 +26,12 @@ from datetime import datetime
 from typing import Any
 
 from server.code.domain.index.repos import registry_unread
+from server.core.datetimes import utc_now
 from server.core.llm_free import reads_llm_free
+from server.core.past_time import KindCoverage, todays_coverage
+from server.core.ttl_cache import MISS, TtlCache
 from server.llm import customer
+from server.observability import degradations
 from server.settings import settings
 from server.tracker.api.models import (
     TrackerDuplicateCheckInput,
@@ -69,36 +73,44 @@ async def prepare_duplicate_check(input: TrackerDuplicateCheckInput) -> Duplicat
     from server.tracker.app.dupcheck_fanout import readable_tracker_namespaces
     from server.tracker.domain.namespaces import tracker_namespace
 
-    input = common._with_default_org(input)
-    requested = list(input.namespaces or [])
     # A registry read may discover more bindings; resolve before remembering an answer.
-    cache = not registry_unread()
-    explicit = tracker_namespace(input.org, input.namespace) is not None and not requested
-    linked = [] if explicit else await common.linked_trackers(input.org, input.namespace)
-    code_ns = "" if explicit or tracker_namespace(input.org, input.namespace) else input.namespace
-    input = await common._bound_input(input)
-    if (
-        not str(input.title or "").strip()
-        and not str(input.body or "").strip()
-        and int(input.issue_number or 0) <= 0
-    ):
-        raise ValidationError("title, body or issue_number is required")
-    if explicit:
-        targets = [input.namespace]
-    else:
-        bound = input.namespace if tracker_namespace(input.org, input.namespace) is not None else ""
-        # An unbound repository must not receive clearance from an unrelated tracker.
-        targets = (
-            await readable_tracker_namespaces(
-                input.org,
-                bound,
-                requested,
-                int(settings.tracker_dupcheck_fanout_namespaces),
-                linked=linked,
-            )
-            if bound or linked or requested
-            else []
+    registry_read = not registry_unread()
+    with degradations.unit():
+        input = common._with_default_org(input)
+        requested = list(input.namespaces or [])
+        explicit = tracker_namespace(input.org, input.namespace) is not None and not requested
+        linked = [] if explicit else await common.linked_trackers(input.org, input.namespace)
+        code_ns = (
+            "" if explicit or tracker_namespace(input.org, input.namespace) else input.namespace
         )
+        input = await common._bound_input(input)
+        if (
+            not str(input.title or "").strip()
+            and not str(input.body or "").strip()
+            and int(input.issue_number or 0) <= 0
+        ):
+            raise ValidationError("title, body or issue_number is required")
+        if explicit:
+            targets = [input.namespace]
+        else:
+            bound = (
+                input.namespace if tracker_namespace(input.org, input.namespace) is not None else ""
+            )
+            # An unbound repository must not receive clearance from an unrelated tracker.
+            targets = (
+                await readable_tracker_namespaces(
+                    input.org,
+                    bound,
+                    requested,
+                    int(settings.tracker_dupcheck_fanout_namespaces),
+                    linked=linked,
+                )
+                if bound or linked or requested
+                else []
+            )
+        # A target a gate could not verify, or an unread binding, is noted: the answer
+        # may lack a tracker, so it is not remembered.
+        cache = registry_read and degradations.keepable()
     return DuplicateCheckPlan(input, tuple(targets), code_ns, explicit, cache)
 
 
@@ -114,25 +126,49 @@ async def execute_duplicate_check(plan: DuplicateCheckPlan) -> TrackerDuplicateC
     title, body = str(input.title or "").strip(), str(input.body or "").strip()
     wall = parse_as_of(input.as_of)
     wants_prs = bool(input.related_prs) and not plan.explicit
-    pr_task = _start_pr_check(input.org, plan.code_namespace, title, body) if wants_prs else None
-    deadline = dl.start_deadline()
-    try:
-        inputs = [input.model_copy(update={"namespace": ns}) for ns in plan.targets] or [input]
-        out = await _checked(inputs, wall, int(input.top_k))
-        return await _with_links(
-            out,
-            input.org,
-            inputs[0].namespace,
-            pr_task,
-            wall,
-            plan.code_namespace,
-            title,
-            cache=plan.cache,
+    # The answer's own notes, the PR search's among them, decide whether `_with_links`
+    # may remember it.
+    with degradations.unit():
+        pr_task = (
+            _start_pr_check(input.org, plan.code_namespace, title, body) if wants_prs else None
         )
-    finally:
-        dl.end_deadline(deadline)
-        if pr_task is not None and not pr_task.done():
-            pr_task.cancel()
+        deadline = dl.start_deadline()
+        try:
+            inputs = [input.model_copy(update={"namespace": ns}) for ns in plan.targets] or [input]
+            out = await _checked(inputs, wall, int(input.top_k))
+            out = await _with_links(
+                out,
+                input.org,
+                inputs[0].namespace,
+                pr_task,
+                wall,
+                plan.code_namespace,
+                title,
+                cache=plan.cache,
+            )
+            return out if wall is None else _walled(out, wall, str(input.namespace or ""))
+        finally:
+            dl.end_deadline(deadline)
+            if pr_task is not None and not pr_task.done():
+                pr_task.cancel()
+
+
+# Why a walled answer is at `identified`, not `exact`.
+_WALLED = "which items existed and whether each was closed are as of the instant"
+
+
+def _walled(out: Any, wall: datetime, namespace: str) -> Any:
+    """`out` with the coverage block of a replay walled at `wall`: the candidates are the
+    items created before it, each with its open or closed state then, and their titles,
+    texts, vectors and the thresholds are today's. On a copy: `out` may be remembered."""
+    block = todays_coverage(
+        wall,
+        namespace=namespace,
+        kind=KindCoverage(kind="tracker", level="identified", reason=_WALLED),
+        todays=["ranking", "vectors", "access", "title"],
+        now=utc_now(),
+    )
+    return out.model_copy(update={"coverage": block})
 
 
 def _start_pr_check(org: str, code_ns: str, title: str, body: str) -> Any:
@@ -150,6 +186,7 @@ def _start_pr_check(org: str, code_ns: str, title: str, body: str) -> Any:
                 CodePrCheckInput(org=org, namespace=code_ns, title=title[:500], body=body[:20000])
             )
         except Exception as e:  # noqa: BLE001 — fail open: the issue answer stands alone
+            degradations.partial("code_index", "related_prs_skipped", e)
             logger.info("tracker.duplicate_check: related PR search skipped: %s", e)
             return None
 
@@ -169,7 +206,8 @@ async def _with_links(
 ) -> TrackerDuplicateCheckOutput:
     """Every issue row shown carries its linked PRs and the release its fix ships in; on
     none / related the PRs that may already address the draft ride along; and one sentence
-    leads the answer. Each read fails open to the answer as it was."""
+    leads the answer. Each read fails open to the answer as it was, noted; an answer with a
+    note is not remembered for `recent_answer`."""
     from server.tracker.app import dupcheck_links as dl
 
     if out is None or getattr(out, "tracker_unavailable", False):
@@ -187,6 +225,7 @@ async def _with_links(
                 timeout=settings.tracker_dupcheck_links_budget_s,
             )
         except Exception as e:  # noqa: BLE001 — rows keep whatever landed in time
+            degradations.partial("tracker", "fix_links_cut", e)
             logger.info("tracker.duplicate_check: fix links cut short: %s", e)
     related: list[dict[str, Any]] = []
     lead = dl.lead_issue(d)
@@ -196,7 +235,8 @@ async def _with_links(
             pc_out = await asyncio.wait_for(
                 asyncio.shield(pr_task), timeout=settings.tracker_dupcheck_pr_wait_s
             )
-        except Exception:  # noqa: BLE001 — a slow or failed search adds nothing
+        except Exception as e:  # noqa: BLE001 — a slow or failed search adds nothing
+            degradations.partial("code_index", "related_prs_cut", e)
             pc_out = None
         exclude = {int(lk.get("number") or 0) for r in rows for lk in (r.get("links") or [])}
         related = dl.related_prs(pc_out, exclude) if pc_out is not None else []
@@ -205,8 +245,8 @@ async def _with_links(
     final = out.model_copy(
         update={k: d.get(k) for k in ("items", "closest", "nearest", "related_prs", "answer")},
     )
-    if wall is None and code_ns and cache:
-        remember_answer(org, code_ns, title, final)
+    if wall is None and code_ns and cache and degradations.keepable():
+        remember_answer(org, code_ns, title, final)  # a degraded answer is not replayed
     return final
 
 
@@ -219,16 +259,21 @@ async def _links_and_releases(
     try:
         await dl.release_of_merges(org, code_ns, rows)
     except Exception as e:  # noqa: BLE001 — the tracker's estimate stands
+        degradations.partial("git_mirror", "fix_releases_unread", e)
         logger.info("tracker.duplicate_check: release lookup skipped: %s", e)
 
 
 # Recent full answers, so bisect's own check on a report the session already checked costs
-# nothing. Per process (a uvicorn worker), keyed by the draft's words; entries live
-# `tracker_dupcheck_recent_ttl_s`. An answer spans every tracker record its caller could
-# read and links fixes in one code namespace, so it is served back only to the same
-# principal asking about the same code namespace.
-_RECENT: dict[str, tuple[float, frozenset[str], Any]] = {}
-_RECENT_MAX = 256
+# nothing. Per process (a uvicorn worker), each live `tracker_dupcheck_recent_ttl_s`. An
+# answer spans every tracker record its caller could read and links fixes in one code
+# namespace, so it is served back only to the same principal asking about the same code
+# namespace: the key is that scope (org, principal, code namespace), and the value its
+# newest _RECENT_MAX answers as (answered at, the draft's words, the answer), oldest first.
+# The cap counts scopes, so one busy scope never drops another's answers.
+_RECENT_MAX = 16
+_RECENT: TtlCache[tuple[str, str, str], tuple[tuple[float, frozenset[str], Any], ...]] = TtlCache(
+    lambda: settings.tracker_dupcheck_recent_ttl_s, name="tracker.dupcheck_recent", maxsize=256
+)
 _RECENT_JACCARD = 0.7
 
 
@@ -238,10 +283,10 @@ def _words(text: str) -> frozenset[str]:
     return frozenset(w for w in _re.findall(r"[a-z0-9_]{3,}", text.lower()))
 
 
-def _recent_scope(org: str, code_ns: str) -> str:
+def _recent_scope(org: str, code_ns: str) -> tuple[str, str, str]:
     from server.auth.context import current_caller
 
-    return f"{org}|{current_caller()[0]}|{code_ns}|"
+    return org, current_caller()[0], code_ns
 
 
 def remember_answer(org: str, code_ns: str, text: str, out: Any) -> None:
@@ -249,11 +294,11 @@ def remember_answer(org: str, code_ns: str, text: str, out: Any) -> None:
     if len(words) < 3:
         return
     now = time.monotonic()
-    for k in [k for k, v in _RECENT.items() if now - v[0] > settings.tracker_dupcheck_recent_ttl_s]:
-        _RECENT.pop(k, None)
-    if len(_RECENT) >= _RECENT_MAX:
-        _RECENT.pop(min(_RECENT, key=lambda k: _RECENT[k][0]), None)
-    _RECENT[_recent_scope(org, code_ns) + " ".join(sorted(words))] = (now, words, out)
+    scope = _recent_scope(org, code_ns)
+    ttl = settings.tracker_dupcheck_recent_ttl_s
+    kept = [a for a in _RECENT.get(scope, ()) if now - a[0] <= ttl and a[1] != words]
+    kept.append((now, words, out))
+    _RECENT.put(scope, tuple(kept[-_RECENT_MAX:]))
 
 
 def recent_answer(org: str, code_ns: str, title: str, body: str) -> Any:
@@ -263,10 +308,9 @@ def recent_answer(org: str, code_ns: str, title: str, body: str) -> Any:
     if len(words) < 3:
         return None
     now = time.monotonic()
-    scope = _recent_scope(org, code_ns)
     best, best_j = None, 0.0
-    for key, (at, w, out) in list(_RECENT.items()):
-        if not key.startswith(scope) or now - at > settings.tracker_dupcheck_recent_ttl_s:
+    for at, w, out in _RECENT.get(_recent_scope(org, code_ns), ()):
+        if now - at > settings.tracker_dupcheck_recent_ttl_s:
             continue
         j = len(words & w) / max(1, len(words | w))
         if j >= _RECENT_JACCARD and j > best_j:
@@ -302,6 +346,7 @@ async def _attach_links(
     for res in results:
         if isinstance(res, BaseException):
             logger.info("tracker.duplicate_check: fix links skipped: %s", res)
+            degradations.partial("tracker", "fix_links_unread", res)
 
 
 async def _checked(
@@ -341,6 +386,7 @@ async def _checked(
                 logger.info(
                     "tracker.duplicate_check on %s failed inside a fan-out: %s", inp.namespace, o
                 )
+                degradations.partial("tracker", "fanout_namespace_unread", o)
                 kept.append(None)
             else:
                 kept.append(o)
@@ -470,6 +516,7 @@ async def _check_one(input: Any, wall: datetime | None, pool_ready: Any = None) 
             try:
                 pool = await _rerank_pool(src, input, run, wall)
             except Exception as e:  # noqa: BLE001 — the rerank is optional
+                degradations.partial("tracker", "rerank_pool_dropped", e)
                 logger.info("duplicate_check: rerank pool failed (%s)", e)
                 pool = []
             title, body = _draft_text(input, run)
@@ -525,6 +572,7 @@ async def _rerank_pool(
             )
         )
     except Exception as e:  # noqa: BLE001 — no text, no rerank
+        degradations.partial("tracker", "rerank_text_unread", e)
         logger.info("duplicate_check: rerank text unavailable (%s)", e)
         return []
     by = {int(r["number"]): r for r in rows if int(r.get("number") or 0) > 0}
@@ -578,7 +626,8 @@ async def _rerank_call(input: Any, cands: list[dict[str, Any]]) -> Any:
             dr.rerank(get_llm_client_for_model(model), title, body, cands, body_chars=chars),
             timeout=timeout,
         )
-    except TimeoutError:
+    except TimeoutError as e:
+        degradations.partial("llm", "dupcheck_rerank_skipped", e)
         return dr.Rerank(pool=len(cands), error="timeout")
 
 
@@ -591,38 +640,34 @@ def _after(created: Any, wall: datetime | None) -> bool:
 
 
 def _row_view(r: dict[str, Any], wall: datetime | None) -> dict[str, Any]:
-    """title, state (as of the wall) and url of a text row."""
+    """title and state (as of the wall) of a text row."""
     closed = r.get("closed_at")
     is_closed = isinstance(closed, datetime) and (
         wall is None or closed.replace(tzinfo=None) < wall.replace(tzinfo=None)
     )
-    sid = str(r.get("source_id") or "")
-    repo, _, num = sid.rpartition("#")
-    return {
-        "title": r.get("title") or "",
-        "state": "closed" if is_closed else "open",
-        "url": f"https://github.com/{repo}/issues/{num}" if repo and num else "",
-    }
+    return {"title": r.get("title") or "", "state": "closed" if is_closed else "open"}
 
 
 # ---------------------------------------------------------------------------
 # the stored fit, read once per namespace per TTL
 # ---------------------------------------------------------------------------
 
-_FIT_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any] | None]] = {}
+_FIT_CACHE: TtlCache[tuple[str, str], dict[str, Any] | None] = TtlCache(
+    lambda: settings.tracker_dupcheck_fit_ttl_s, name="tracker.dupcheck_fits", maxsize=10_000
+)
 
 
 async def cached_fit(org: str, ns: str) -> dict[str, Any] | None:
     from server.tracker.app import dupcheck_fit as df
 
     now = time.monotonic()
-    hit = _FIT_CACHE.get((org, ns))
-    if hit is not None and hit[0] > now:
-        return hit[1]
+    hit = _FIT_CACHE.get((org, ns), MISS)
+    if hit is not MISS:
+        return hit
     fit = await df.stored_fit(df.state_repo(), org, ns)
     if fit is None:
         fit = await _borrowed_fit(df, org, ns)
-    _FIT_CACHE[(org, ns)] = (now + settings.tracker_dupcheck_fit_ttl_s, fit)
+    _FIT_CACHE.put((org, ns), fit, started=now)
     return fit
 
 

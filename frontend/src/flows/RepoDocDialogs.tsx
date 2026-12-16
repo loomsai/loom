@@ -200,7 +200,7 @@ export function RepoDocAddDialog({
         </Tabs.TriggersList>
         <Tabs.Content value="file" className="pt-4">
           {/* Not Click UI's FileUpload: its file input has no name, and it cannot show what was read. */}
-          <DropZone busy={busy !== null} onDrop={onDrop} className="p-5 text-center text-sm">
+          <DropZone busy={busy !== null} onDrop={onDrop} className="text-center text-sm">
             {file && verdict ? (
               <PickedFile file={file} verdict={verdict} />
             ) : (
@@ -210,7 +210,7 @@ export function RepoDocAddDialog({
                 {readable ? `(reads ${readable})` : ""}
               </p>
             )}
-            <div className="mt-3 flex justify-center">
+            <div className="flex justify-center">
               <Button
                 type="secondary"
                 htmlType="button"

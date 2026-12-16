@@ -22,6 +22,7 @@ from server.tracker.domain import test_daily as td
 from server.tracker.domain import test_signal as ts
 from server.tracker.domain.errors import TrackerUnavailable
 from tests.unit._tracker_config import tracker_credentials_json, tracker_sources_json
+from tests.unit.clickhouse_local import CLICKHOUSE, run
 
 ORG, NS = "clickhouse", "tracker-clickhouse"
 REPO = "ClickHouse/ClickHouse"
@@ -525,7 +526,10 @@ async def test_day_statements_run_whole_at_the_remote_under_the_daily_budget(mon
         "(test_name, pull_request_number, check_name) IN ( SELECT test_name, pull_request_number, check_name FROM default.checks"
         in sql
     )
-    assert "toUInt32(if(first_pass_from_end = 0, runs, first_pass_from_end - 1)) AS tail" in sql
+    assert (
+        "if(first_pass_from_end = 0, toUInt32(runs), toUInt32(first_pass_from_end - 1)) AS tail"
+        in sql
+    )
     assert "groupArrayIf((pr, fails, tail, last_failed), pr > 0) AS per_pr_raw" in sql
     assert extra["max_execution_s"] == 60.0
     # the view path: a plain subquery over the clause
@@ -894,7 +898,7 @@ def wired(monkeypatch):
     async def _ok(org, ns, role=None, *, hides_answer=True):
         return True
 
-    monkeypatch.setattr(authz, "row_in_scope", _ok)
+    monkeypatch.setattr(authz, "row_reach", _ok)
     return repo
 
 
@@ -1106,3 +1110,36 @@ def test_op_fields_settings_and_descriptions_cite_the_decision() -> None:
     )
     assert settings.tracker_test_daily_budget_ms == 60000
     assert settings.tracker_test_signal_smell_chunks == 6
+
+
+@pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
+@pytest.mark.asyncio
+async def test_the_day_statements_run_on_a_server_without_variant_supertypes(monkeypatch) -> None:
+    """A server that does not make a Variant of UInt64 and Int64 (an older one, or
+    `use_variant_as_common_type = 0`) still runs the day statements and a test's history,
+    and the trailing failure run counts as it should."""
+    setup = [
+        "SET use_variant_as_common_type = 0",
+        "CREATE DATABASE qa_intelligence",
+        "CREATE TABLE qa_intelligence.checks (test_name String, pull_request_number UInt32,"
+        " check_name String, check_start_time DateTime, test_status String,"
+        " commit_sha String, head_ref String) ENGINE = MergeTree ORDER BY test_name",
+        "INSERT INTO qa_intelligence.checks VALUES"
+        " ('t', 7, 'c', '2026-01-02 01:00:00', 'OK', 'a', 'h'),"
+        " ('t', 7, 'c', '2026-01-02 02:00:00', 'FAIL', 'b', 'h'),"
+        " ('t', 7, 'c', '2026-01-02 03:00:00', 'FAIL', 'c', 'h')",
+    ]
+
+    async def query_rows(sql, params=None, *, credential="qa", **kw):
+        return run(setup, sql, params)
+
+    monkeypatch.setattr(qi, "query_rows", query_rows)
+    monkeypatch.setattr(settings, "tracker_checks_from", "qa_intelligence.checks")
+    s = src.TrackerSource(ORG, NS)
+    d0, d1 = datetime(2026, 1, 2, tzinfo=UTC), datetime(2026, 1, 3, tzinfo=UTC)
+    assert [r["test_name"] for r in await s.test_day_fold(ORG, NS, since=d0, until=d1)] == ["t"]
+    (row,) = await s.test_day_sequences(ORG, NS, since=d0, until=d1)
+    # PR 7: two failures, a trailing run of two, its latest run failed
+    assert [list(p) for p in row["per_pr_raw"]] == [[7, 2, 2, 1]]
+    history = await s.test_history(ORG, NS, "t", since=d0, until=d1)
+    assert history is not None and [list(p) for p in history["per_pr_raw"]] == [[7, 2, 2, 1]]

@@ -1,0 +1,68 @@
+{
+  "case": "A reply keeps its first 20 suggestions, kinds first, in the reply's order.",
+  "new_rows": [
+    {"label": "N1", "key": "import_run_1", "value": "Run 1: batch 1 of the import took less time with one transaction.", "tags": ["source_role:user"]},
+    {"label": "N2", "key": "import_run_2", "value": "Run 2: batch 2 of the import took less time with one transaction.", "tags": ["source_role:user"]},
+    {"label": "N3", "key": "import_run_3", "value": "Run 3: batch 3 of the import took less time with one transaction.", "tags": ["source_role:user"]},
+    {"label": "N4", "key": "import_run_4", "value": "Run 4: batch 4 of the import took less time with one transaction.", "tags": ["source_role:user"]},
+    {"label": "N5", "key": "import_run_5", "value": "Run 5: batch 5 of the import took less time with one transaction.", "tags": ["source_role:user"]},
+    {"label": "N6", "key": "import_run_6", "value": "Run 6: batch 6 of the import took less time with one transaction.", "tags": ["source_role:user"]},
+    {"label": "N7", "key": "import_run_7", "value": "Run 7: batch 7 of the import took less time with one transaction.", "tags": ["source_role:user"]}
+  ],
+  "candidates": [
+    {"label": "S1", "key": "hyp:one-transaction-faster", "value": "One transaction per batch makes the import faster.", "kind": "hypothesis", "status": "open"},
+    {"label": "S2", "key": "dec:import-batches", "value": "Import in batches.", "kind": "decision", "status": "decided"}
+  ],
+  "reply": {
+    "kinds": [
+      {"row": "N1", "kind": "experiment", "status": "done", "reason": "It is a run with a result."},
+      {"row": "N2", "kind": "experiment", "status": "done", "reason": "It is a run with a result."},
+      {"row": "N3", "kind": "experiment", "status": "done", "reason": "It is a run with a result."},
+      {"row": "N4", "kind": "experiment", "status": "done", "reason": "It is a run with a result."},
+      {"row": "N5", "kind": "experiment", "status": "done", "reason": "It is a run with a result."},
+      {"row": "N6", "kind": "experiment", "status": "done", "reason": "It is a run with a result."},
+      {"row": "N7", "kind": "experiment", "status": "done", "reason": "It is a run with a result."}
+    ],
+    "links": [
+      {"from": "N1", "to": "S1", "quote": "took less time with one transaction", "reason": "The run was faster.", "relation": "supports"},
+      {"from": "N1", "to": "S2", "quote": "batch 1 of the import", "reason": "The run follows the batch decision.", "relation": "depends_on"},
+      {"from": "N2", "to": "S1", "quote": "took less time with one transaction", "reason": "The run was faster.", "relation": "supports"},
+      {"from": "N2", "to": "S2", "quote": "batch 2 of the import", "reason": "The run follows the batch decision.", "relation": "depends_on"},
+      {"from": "N3", "to": "S1", "quote": "took less time with one transaction", "reason": "The run was faster.", "relation": "supports"},
+      {"from": "N3", "to": "S2", "quote": "batch 3 of the import", "reason": "The run follows the batch decision.", "relation": "depends_on"},
+      {"from": "N4", "to": "S1", "quote": "took less time with one transaction", "reason": "The run was faster.", "relation": "supports"},
+      {"from": "N4", "to": "S2", "quote": "batch 4 of the import", "reason": "The run follows the batch decision.", "relation": "depends_on"},
+      {"from": "N5", "to": "S1", "quote": "took less time with one transaction", "reason": "The run was faster.", "relation": "supports"},
+      {"from": "N5", "to": "S2", "quote": "batch 5 of the import", "reason": "The run follows the batch decision.", "relation": "depends_on"},
+      {"from": "N6", "to": "S1", "quote": "took less time with one transaction", "reason": "The run was faster.", "relation": "supports"},
+      {"from": "N6", "to": "S2", "quote": "batch 6 of the import", "reason": "The run follows the batch decision.", "relation": "depends_on"},
+      {"from": "N7", "to": "S1", "quote": "took less time with one transaction", "reason": "The run was faster.", "relation": "supports"},
+      {"from": "N7", "to": "S2", "quote": "batch 7 of the import", "reason": "The run follows the batch decision.", "relation": "depends_on"}
+    ]
+  },
+  "expect": {
+    "kept": [
+      {"type": "kind", "memory": "N1", "target": null, "from": "N1", "to": null, "relation": "", "kind": "experiment", "status": "done", "said_by": "user"},
+      {"type": "kind", "memory": "N2", "target": null, "from": "N2", "to": null, "relation": "", "kind": "experiment", "status": "done", "said_by": "user"},
+      {"type": "kind", "memory": "N3", "target": null, "from": "N3", "to": null, "relation": "", "kind": "experiment", "status": "done", "said_by": "user"},
+      {"type": "kind", "memory": "N4", "target": null, "from": "N4", "to": null, "relation": "", "kind": "experiment", "status": "done", "said_by": "user"},
+      {"type": "kind", "memory": "N5", "target": null, "from": "N5", "to": null, "relation": "", "kind": "experiment", "status": "done", "said_by": "user"},
+      {"type": "kind", "memory": "N6", "target": null, "from": "N6", "to": null, "relation": "", "kind": "experiment", "status": "done", "said_by": "user"},
+      {"type": "kind", "memory": "N7", "target": null, "from": "N7", "to": null, "relation": "", "kind": "experiment", "status": "done", "said_by": "user"},
+      {"type": "link", "memory": "N1", "target": "S1", "from": "N1", "to": "S1", "relation": "supports", "kind": "", "status": "", "said_by": "user"},
+      {"type": "link", "memory": "N1", "target": "S2", "from": "N1", "to": "S2", "relation": "depends_on", "kind": "", "status": "", "said_by": "user"},
+      {"type": "link", "memory": "N2", "target": "S1", "from": "N2", "to": "S1", "relation": "supports", "kind": "", "status": "", "said_by": "user"},
+      {"type": "link", "memory": "N2", "target": "S2", "from": "N2", "to": "S2", "relation": "depends_on", "kind": "", "status": "", "said_by": "user"},
+      {"type": "link", "memory": "N3", "target": "S1", "from": "N3", "to": "S1", "relation": "supports", "kind": "", "status": "", "said_by": "user"},
+      {"type": "link", "memory": "N3", "target": "S2", "from": "N3", "to": "S2", "relation": "depends_on", "kind": "", "status": "", "said_by": "user"},
+      {"type": "link", "memory": "N4", "target": "S1", "from": "N4", "to": "S1", "relation": "supports", "kind": "", "status": "", "said_by": "user"},
+      {"type": "link", "memory": "N4", "target": "S2", "from": "N4", "to": "S2", "relation": "depends_on", "kind": "", "status": "", "said_by": "user"},
+      {"type": "link", "memory": "N5", "target": "S1", "from": "N5", "to": "S1", "relation": "supports", "kind": "", "status": "", "said_by": "user"},
+      {"type": "link", "memory": "N5", "target": "S2", "from": "N5", "to": "S2", "relation": "depends_on", "kind": "", "status": "", "said_by": "user"},
+      {"type": "link", "memory": "N6", "target": "S1", "from": "N6", "to": "S1", "relation": "supports", "kind": "", "status": "", "said_by": "user"},
+      {"type": "link", "memory": "N6", "target": "S2", "from": "N6", "to": "S2", "relation": "depends_on", "kind": "", "status": "", "said_by": "user"},
+      {"type": "link", "memory": "N7", "target": "S1", "from": "N7", "to": "S1", "relation": "supports", "kind": "", "status": "", "said_by": "user"}
+    ],
+    "drops": {"reply_cap": 1}
+  }
+}

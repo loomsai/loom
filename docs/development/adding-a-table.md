@@ -18,7 +18,7 @@ flowchart TD
 
 [Migrations](migrations.md) owns the rules: numbering, what counts as additive, runner directives, sort-key rebuilds, and `make schema-dump` / `make schema-check` against the pinned ClickHouse. In short:
 
-- Add `schemas/migrations/<NNN>_<what>.sql` with the next free number. Its header comment says what the change is for and what old rows and old builds see.
+- Add `schemas/migrations/<NNN>_<what>.sql` with the number one above the highest on current `origin/main`. Its header comment says what the change is for and what old rows and old builds see.
 - Address tables as `loom.<table>` and write `IF NOT EXISTS` / `IF EXISTS`. Telemetry derived from Loom's own tables goes in `loom_telemetry` instead ([why](../architecture/clickhouse.md)); preflight already checks its grants, and the erasure census names the table with its database.
 - Never edit or delete a merged migration. Fix a mistake with a new file.
 - Run `make migrate`, `make schema-dump`, then `python scripts/codegen/docs_reference.py` so the [schema reference](../reference/schema.md) lists the table.
@@ -46,13 +46,13 @@ Any new write path sets the server-stamped `actor` and `source_class` (`server.m
 
 ## 3. Classify the table for erasure
 
-Erasure is a saga (`server/erasure/app/saga.py`). Its last step is a residue census over every table the read paths touch; any live row in scope fails the saga closed. `tests/unit/test_every_table_is_classified.py` fails for any `CREATE TABLE` in `schema.sql` that is not in exactly one of three lists in `server/erasure/store/census.py`:
+Erasure is a saga (`server/erasure/app/saga.py`). Its last step is a residue census over every table the read paths touch; any row in scope, a tombstoned one too, fails the saga closed. `tests/unit/test_every_table_is_classified.py` fails for any `CREATE TABLE` in `schema.sql` that is not in exactly one of three lists in `server/erasure/store/census.py`:
 
-| List                | Put the table here when                                                                                                               | You also add                                                                                                                          |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `_CENSUS`           | It can hold memory content a read path serves.                                                                                        | A saga step that removes the rows in scope, and a `Substrate(table, live, user_pred, ns_step, user_step)` naming that step per scope. |
-| `STEP_ONLY_TABLES`  | A saga step mutates it but the census does not count it (derived ledgers, alias maps), with the reason in the comment above the dict. | The step, keyed by its name.                                                                                                          |
-| `NO_MEMORY_CONTENT` | It holds no memory content in scope (counts, cursors, caches of public data).                                                         | A one-line reason.                                                                                                                    |
+| List                | Put the table here when                                                                                                           | You also add                                                                                                                          |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `_CENSUS`           | It can hold memory content a read path serves.                                                                                    | A saga step that removes the rows in scope, and a `Substrate(table, live, user_pred, ns_step, user_step)` naming that step per scope. |
+| `STEP_ONLY_TABLES`  | A saga step mutates it but the census does not count it (derived ledgers, grants), with the reason in the comment above the dict. | The step, keyed by its name.                                                                                                          |
+| `NO_MEMORY_CONTENT` | It holds no memory content in scope (counts, cursors, caches of public data).                                                     | A one-line reason.                                                                                                                    |
 
 For a `_CENSUS` table:
 
@@ -66,7 +66,7 @@ For a `_CENSUS` table:
 - A resumed saga re-runs the owner step of any table the last census found rows in
   (`steps_to_reopen`), so the step must be idempotent.
 - A code-plane table keyed by `(org, namespace)` usually belongs in
-  `CODE_INDEX_STEP_ONLY_TABLES` (removed by the saga's `code_index.purge` step); a unit test holds that tuple
+  `CODE_INDEX_TABLES` (removed by the saga's `code_index.purge` step); a unit test holds that tuple
   to the schema.
 
 Test the step's statement shape with a stub client, as `tests/unit/test_erasure_repo.py` and
@@ -76,7 +76,7 @@ Test the step's statement shape with a stub client, as `tests/unit/test_erasure_
 
 An `ALTER TABLE loom.<t> UPDATE|DELETE` is a ClickHouse mutation: it rewrites parts asynchronously and is not transactional. `tests/unit/test_clickhouse_mutation_inventory.py` counts every visible one under `server/` against `_EXPECTED_MUTATIONS`. A new one fails until you add it there with a comment saying why.
 
-Prefer a new version row on a `ReplacingMergeTree`, a tombstone column, or a lightweight `DELETE FROM`. Never use a mutation as a claim or lock a request waits on; the task inbox claims through a `KeeperMap` lease table instead.
+Prefer a new version row on a `ReplacingMergeTree`, a tombstone column, or a lightweight `DELETE FROM`. A table that carries a projection takes no lightweight delete: the same test fails on a `DELETE FROM` that names one, in the statement or through a constant of its module, because ClickHouse 26.4 keeps the masked rows in the projection ([rows that hold facts](../architecture/memory-architecture.md#rows-that-hold-facts)); delete from it with `ALTER TABLE … DELETE`. Never use a mutation as a claim or lock a request waits on; the task inbox claims through a `KeeperMap` lease table instead.
 
 ## Checklist
 

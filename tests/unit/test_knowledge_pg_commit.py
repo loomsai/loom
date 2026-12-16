@@ -30,10 +30,19 @@ class _Conn:
     async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
         self.statements.append(sql)
         self.calls.append((sql, args))
+        if "usage_delta" in sql:
+            # The org usage counter's statement: an org never counted, its change applied.
+            orgs, _shards, deltas, caps, retiring, _unit = args
+            return [
+                {"org": o, "n": 0, "counted_at": None, "cap": cap, "delta": delta}
+                | {"retiring": retiring, "applied": True}
+                for o, delta, cap in zip(orgs, deltas, caps, strict=True)
+            ]
         # The heads of the sources asked for, in the namespace asked for.
         org, namespace, uris = args
         assert (org, namespace) == ("o", "n")
-        return [{"source_uri": u, "version": v} for u, v in sorted(self.held.items()) if u in uris]
+        held = sorted(self.held.items())
+        return [{"source_uri": u, "version": v, "deleted": False} for u, v in held if u in uris]
 
     async def fetchval(self, sql: str, *args: Any) -> Any:
         self.statements.append(sql)

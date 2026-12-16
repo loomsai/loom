@@ -42,6 +42,7 @@ def world(monkeypatch):
     monkeypatch.setattr(ledger, "_event_hold", hold)
     spend = SimpleNamespace(
         cost_usd=0.125,
+        cost_estimated=False,
         embed_tokens=13,
         llm_input_tokens=17,
         llm_output_tokens=19,
@@ -229,6 +230,7 @@ async def test_stored_marked_row_keeps_work_but_no_document_projection(world, ma
     bag = request_work.current()
     bag.ch_statements, bag.ch_read_rows, bag.ch_read_bytes = 3, 17, 91
     bag.ch_elapsed_ms, bag.injected_facts, bag.injected_chunks = 4.5, 2, 5
+    bag.pg_statements, bag.pg_elapsed_ms, bag.pg_wait_ms = 4, 2.5, 0.5
     bag.schema_skipped = ["private-schema-canary"]
     bag.stage_ms["private-stage-canary"] = 3.0
     ledger.emit_agent_event(
@@ -261,6 +263,9 @@ async def test_stored_marked_row_keeps_work_but_no_document_projection(world, ma
             "out_ch_read_rows": "17",
             "out_ch_read_bytes": "91",
             "out_ch_elapsed_ms": "4.5",
+            "out_pg_statements": "4",
+            "out_pg_elapsed_ms": "2.5",
+            "out_pg_wait_ms": "0.5",
             "out_injected_facts": "2",
             "out_injected_chunks": "5",
         }

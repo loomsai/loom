@@ -46,21 +46,39 @@ async def test_append_reports_a_written_turn_and_a_duplicate(monkeypatch) -> Non
     from server.knowledge.api.models_conversations import ConversationAppendInput
     from server.knowledge.app import conversations as h
     from server.knowledge.store import conversations as conversation_repo
+    from server.knowledge.store.conversations import StoredEmbedding, StoredMessage
 
     async def enabled(org, ns, **k):
         return True
 
-    seen = {"v": False}
+    seen: dict = {"row": None}
 
     async def exists(*a, **k):
-        return seen["v"]
+        return seen["row"] is not None
 
-    async def fake_append(*a, **k):
-        seen["v"] = True
+    async def fake_append(row, **k):
+        seen["row"] = row
+
+    async def state(*a, **k):
+        row = seen["row"]
+        return StoredMessage(
+            role=row.role,
+            content=row.content,
+            run_id=row.run_id,
+            ts=row.ts,
+            owners=(row.user_id,),
+            tombstoned=False,
+            unsaved=1,
+        )
+
+    async def no_vector(*a, **k):
+        return StoredEmbedding(current=0, unsaved=0, foreign=0)
 
     monkeypatch.setattr(conversation_repo, "namespace_logging_enabled", enabled)
     monkeypatch.setattr(conversation_repo, "message_exists", exists)
     monkeypatch.setattr(conversation_repo, "append", fake_append)
+    monkeypatch.setattr(conversation_repo, "message_state", state)
+    monkeypatch.setattr(conversation_repo, "embedding_state", no_vector)
 
     # A system turn takes the no-embed path; it is the shortest real write.
     inp = ConversationAppendInput(
@@ -75,7 +93,7 @@ async def test_append_reports_a_written_turn_and_a_duplicate(monkeypatch) -> Non
     first = await h.handle_conversation_append(inp)
     assert first.stored is True and first.reason == ""
     again = await h.handle_conversation_append(inp)
-    assert again.stored is True and again.reason == "duplicate"
+    assert (again.stored, again.reason, again.not_indexed) == (True, "duplicate", "role")
 
 
 @pytest.mark.asyncio
@@ -154,6 +172,8 @@ async def test_set_logging_persists_without_an_existing_row(monkeypatch, row_pre
     assert rows[0]["namespace"] == "ns"
     assert rows[0]["conversation_logging_enabled"] is True
     assert "updated_at" in rows[0]
+    # The change time is stamped beside the switch, in epoch milliseconds, and answered.
+    assert rows[0]["conversation_logging_set_at"] == out.set_at > 0
     if row_present:
         assert rows[0]["owner_email"] == "a@b"  # carried forward, not reset
 

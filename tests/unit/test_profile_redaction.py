@@ -21,7 +21,7 @@ from typing import Any
 import pytest
 from clickhouse_connect.driver.binding import format_bind_value
 
-from tests.unit.clickhouse_local import CLICKHOUSE, ddl, run
+from tests.unit.clickhouse_local import CLICKHOUSE, SHARED, ddl, run
 
 _SECRET = "00000000-0000-0000-0000-00000000000a"
 _OTHER = "00000000-0000-0000-0000-00000000000b"
@@ -76,7 +76,7 @@ _PROFILE_TABLES = (
     ddl("memory_embeddings"),
     ddl("memory_chunks"),
     ddl("memory_code_links"),
-    ddl("shared"),
+    *SHARED,
 )
 
 
@@ -278,7 +278,7 @@ def _redact_setup(monkeypatch: pytest.MonkeyPatch) -> _StatefulLocalCH:
     monkeypatch.setattr(redaction, "_default_client", lambda: ch)
     monkeypatch.setattr(history, "_default_client", lambda: ch)
 
-    async def in_scope(*_a: Any) -> bool:
+    async def in_scope(*_a: Any, **_k: Any) -> bool:
         return True
 
     async def head(*_a: Any, **_k: Any) -> _Head:
@@ -420,6 +420,41 @@ async def test_redact_announces_the_memory_and_each_profile_key_it_scrubbed(monk
         ("memory.redacted", "structured_profile", 3),
     ]
     assert rows[1]["memory_id"] == _PROFILE
+
+
+@pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
+@pytest.mark.asyncio
+@pytest.mark.authority_copy
+async def test_a_redaction_reaches_a_pre_copy_after_its_announcement(monkeypatch) -> None:
+    """While a `loom authority migrate` pre-copy exists, the redaction removes the
+    namespace from it after receivers heard of the scrub: a removal that fails (no copy
+    Postgres here) answers the error, and the caller's retry reaches the copy."""
+    from server.core import authority_copy
+    from server.memory.api.models_crud import MemoryRedactInput
+    from server.memory.app import curation, webhooks
+
+    _redact_setup(monkeypatch)
+    calls: list[Any] = []
+    copy = authority_copy.Marker("d", "c")
+
+    async def announce(events: list[tuple[str, Any]]) -> None:
+        calls.append("announce")
+
+    async def marker(ch: Any = None) -> authority_copy.Marker:
+        return copy
+
+    async def forget(marked: Any, org: str, namespaces: Any) -> int:
+        calls.append(("forget", marked, org, list(namespaces)))
+        raise RuntimeError("set LOOM_PG_DSN")
+
+    monkeypatch.setattr(webhooks, "announce", announce)
+    monkeypatch.setattr(authority_copy, "marker", marker)
+    monkeypatch.setattr(authority_copy, "forget", forget)
+    with pytest.raises(RuntimeError, match="LOOM_PG_DSN"):
+        await curation.handle_memory_redact(
+            MemoryRedactInput(org="o", memory_id=_SECRET, version=1, reason="pii")
+        )
+    assert calls == ["announce", ("forget", copy, "o", ["n"])]
 
 
 @pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")

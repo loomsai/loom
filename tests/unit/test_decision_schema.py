@@ -1,9 +1,11 @@
-"""The decision predicates: which rows are decisions, and which are read whole."""
+"""The decision predicates: which rows are decisions, which are read whole, and which text
+is a decision key."""
 
 from __future__ import annotations
 
 import pytest
 
+from server.memory.app.decisions import decision_key
 from server.memory.domain import decision_schema as schema
 
 # memory_type, tags, is_decision, is_whole_row
@@ -57,3 +59,24 @@ def test_the_look_alike_tags_are_the_ones_a_decision_row_carries() -> None:
         schema.OUTCOME_KNOWN_TAG,
         schema.PROPOSED_TAG,
     } == {"decision:success", "decision:failure", "decision:outcome-known", "decision:proposed"}
+
+
+@pytest.mark.parametrize(
+    ("text", "key"),
+    [
+        pytest.param("decision:3f9a0c2e7b1d4a55", True, id="key"),
+        pytest.param("decision:3F9A0C2E7B1D4A55", False, id="upper-hex"),
+        pytest.param("decision:3f9a0c2e7b1d4a5", False, id="15-hex"),
+        pytest.param("decision:3f9a0c2e7b1d4a55a", False, id="17-hex"),
+        pytest.param(" decision:3f9a0c2e7b1d4a55", False, id="leading-space"),
+        pytest.param("decision:3f9a0c2e7b1d4a55\n", False, id="trailing-newline"),
+        pytest.param("team/decision:3f9a0c2e7b1d4a55", False, id="qualified"),
+        pytest.param("fact:3f9a0c2e7b1d4a55", False, id="other-schema"),
+    ],
+)
+def test_is_decision_key(text: str, key: bool) -> None:
+    assert schema.is_decision_key(text) is key
+
+
+def test_a_written_decision_key_is_a_decision_key() -> None:
+    assert schema.is_decision_key(decision_key("deploy", "How releases roll out"))

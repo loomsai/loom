@@ -57,7 +57,8 @@ export async function tokenChangedElsewhere(token: string | null, lost: string |
     return;
   }
   // The card going away is the sign that the session is back.
-  useStore.setState({ whoami: now, sessionExpired: false });
+  s().setWhoami(now);
+  s().setSessionExpired(false);
   sessionEndedNote();
   try {
     invalidateShared();

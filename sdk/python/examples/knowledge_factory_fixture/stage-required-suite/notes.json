@@ -1,0 +1,16 @@
+{
+  "suite": "kf-report-rounding",
+  "memory_key": "note/report-rounding",
+  "case": {
+    "case_id": "rounding-of-a-rate",
+    "kind": "expect",
+    "prompt": "How is a rate rounded in the weekly account report?",
+    "expectation": "A rate is rounded to the nearest tenth of a percent, and a half rounds up."
+  },
+  "text_a": {
+    "note": "Round each rate of the weekly account report to the nearest tenth of a percent."
+  },
+  "text_b": {
+    "note": "Round each rate of the weekly account report to the nearest tenth of a percent, and round a half up."
+  }
+}

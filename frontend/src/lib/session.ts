@@ -44,11 +44,11 @@ export function endSession(lost = storedToken()): void {
  *  which stays as it is. */
 export async function whoamiWhenReady(asToken?: string): Promise<WhoAmI> {
   // A token stored meanwhile is not the one asked about; with asToken the stored one plays no part.
-  const asked = asToken ? null : storedToken();
-  const changed = () => !asToken && storedToken() !== asked;
+  const asked = asToken ?? storedToken();
+  const changed = () => asToken === undefined && storedToken() !== asked;
   for (let attempt = 1; ; attempt++) {
     try {
-      return await whoami(asToken);
+      return await whoami(asked);
     } catch (e) {
       // Only a 503 (an ApiError's status; any other error has none) is asked again.
       if (!changed() && (attempt >= 6 || (e as ApiError).status !== 503)) throw e;

@@ -9,6 +9,7 @@ from dataclasses import field as dc_field
 from typing import Any, Literal
 
 from server.memory.app.ask.prompts import _INFERENCE_MARK, _WORLD_KNOWLEDGE_MARK
+from server.memory.domain.ask_definitions import other_claims
 
 AnswerGrounding = Literal["", "memory", "mixed"]
 
@@ -35,6 +36,8 @@ class MemoryAskResult:
     memory_keys: list[str] = dc_field(default_factory=list)
     # Knowledge passages shown to the synthesizer.
     knowledge_hits: int = 0
+    # The hits whose passage the block given to the model held, for the read receipts.
+    knowledge_passages: list[Any] = dc_field(default_factory=list)
     # The raw retrieved memories (MemorySearchOutput.results) so callers can
     # still inspect the sources behind the answer.
     results: list[Any] = dc_field(default_factory=list)
@@ -198,8 +201,9 @@ _CITE_PAREN_RE = re.compile(r"\(([^()]{3,400})\)")
 
 def _keys_cited(answer: str, memories: list[Any]) -> list[str]:
     """The grounding memories the answer cites — as "[key]", "(#key, #key2)" or
-    a bare "#key" — in grounding order. Empty when nothing matches (caller
-    falls back to citing every grounding memory rather than nothing)."""
+    a bare "#key" — in grounding order, a definition's other claims after it. Empty
+    when nothing matches (caller falls back to citing every grounding memory rather
+    than nothing)."""
     # Normalise the marker text: gpt-4o-mini-class models write
     # "[#user_task_deadline]" or "[`key`]" for a key shown as "[key]" — most
     # cheap answers carry a "#" prefix, which would read as "cited nothing" and
@@ -221,7 +225,8 @@ def _keys_cited(answer: str, memories: list[Any]) -> list[str]:
         return []
     out: list[str] = []
     for m in memories:
-        k = getattr(m, "memory_key", "") or ""
-        if k and k in marked and k not in out:
-            out.append(k)
+        # A definition's other claims are printed under it, each under its own key.
+        for k in (getattr(m, "memory_key", "") or "", *(o.memory_key for o in other_claims(m))):
+            if k and k in marked and k not in out:
+                out.append(k)
     return out

@@ -73,12 +73,16 @@ def _recover_specifics(
 
 
 def _repair(
-    facts: list[ExtractedFact], messages: Sequence[Mapping[str, object]] | None
+    facts: list[ExtractedFact],
+    messages: Sequence[Mapping[str, object]] | None,
+    *,
+    keep_speaker: bool = False,
 ) -> list[ExtractedFact]:
-    """Citation repair (`extraction_citations.repair_citations`)."""
+    """Citation repair (`extraction_citations.repair_citations`); `keep_speaker` for
+    a coding session, whose assistant-cited facts keep their speaker."""
     if not messages:
         return facts
-    return repair_citations(facts, messages)
+    return repair_citations(facts, messages, keep_speaker=keep_speaker)
 
 
 def _apply_code_facets(

@@ -1,7 +1,7 @@
-"""The root Agent Skills (loom-code, loom) keep the Agent Skills shape, and
-loom-code names only operations that exist — the skills are read by agents on
-other tools, so a renamed op would send them to a 404 with no hook to correct
-it. The loom skill's ops: test_mentor_guide.py."""
+"""The root Agent Skills: `loom`, the guide `mentor.guide` serves, and the memory,
+code and status skills generated from the plugin's (test_standalone_skills.py).
+They are read by agents on other tools, with no hook to correct a stale name; the
+ops they name are checked in test_mentor_guide.py and test_agent_instructions.py."""
 
 from __future__ import annotations
 
@@ -11,9 +11,10 @@ from pathlib import Path
 
 import pytest
 
+from scripts.codegen import portable_skills
+
 ROOT = Path(__file__).resolve().parents[2]
-SKILL = ROOT / "skills" / "loom-code" / "SKILL.md"
-ROOT_SKILLS = ("loom-code", "loom")
+ROOT_SKILLS = ("loom", *portable_skills.SKILLS)
 
 
 def _frontmatter(text: str) -> dict[str, str]:
@@ -27,26 +28,20 @@ def _frontmatter(text: str) -> dict[str, str]:
     return out
 
 
+def test_the_root_skills_are_the_guide_and_the_generated_bundles() -> None:
+    names = {p.parent.name for p in (ROOT / "skills").glob("*/SKILL.md")}
+    assert names == {"loom", "loom-memory", "loom-code", "loom-status"} == set(ROOT_SKILLS)
+
+
 @pytest.mark.parametrize("name", ROOT_SKILLS)
 def test_skill_frontmatter_follows_agent_skills_shape(name: str) -> None:
     text = (ROOT / "skills" / name / "SKILL.md").read_text()
     fm = _frontmatter(text)
     assert fm["name"] == name
-    assert "WHEN:" in fm["description"], (
-        "description carries the trigger (WHEN:) like the MCP tool prose"
+    assert re.search(r"WHEN:|\bUse (when|before)\b", fm["description"]), (
+        "description carries the trigger like the MCP tool prose"
     )
     assert len(fm["description"]) <= 1024
-
-
-def test_skill_names_only_registered_code_operations() -> None:
-    from server.operations.registry import ALL_OPERATIONS
-
-    registered = {op.name for op in ALL_OPERATIONS}
-    named = set(re.findall(r"`?(code\.[a-z_]+)`?", SKILL.read_text()))
-    unknown = sorted(n for n in named if n not in registered)
-    assert not unknown, f"skill names unregistered ops: {unknown}"
-    # the route-then-read core must be present
-    assert {"code.search", "code.symbol", "code.callers", "code.outcome"} <= named
 
 
 def test_marketplace_lists_the_skill_plugin_with_repo_root_source() -> None:

@@ -147,7 +147,7 @@ def probe(monkeypatch: pytest.MonkeyPatch, plane: None) -> dict[str, Any]:
         return tokens[token]
 
     monkeypatch.setattr(member_writes, "authorize_op", _authorize_op)
-    monkeypatch.setattr("server.transport.gates._admitted", _noop)
+    monkeypatch.setattr("server.transport.gates.admitted", _noop)
     monkeypatch.setattr("server.auth.personal_namespace.ensure_personal_namespace_cached", _noop)
     monkeypatch.setattr(ratelimit_mod, "get_limiter", lambda: limiter)
     monkeypatch.setattr(settings, "auth_required", True)

@@ -74,7 +74,8 @@ def client(monkeypatch: pytest.MonkeyPatch) -> tuple[TestClient, dict[str, Any],
     monkeypatch.setattr(type(settings), "auth_actually_required", lambda self: True)
     monkeypatch.setattr(bearer_mod, "authenticate_token", AsyncMock(side_effect=_verify))
 
-    async def _admit(*_a: Any, **_k: Any) -> gates.Target:
+    async def _admit(_op: Any, _response: Any, call: Any, _payload: Any) -> gates.Target:
+        call.identity.update(org="o", namespace="n")  # as `http._authorize` fills them
         return gates.Target(org="o", namespace="n", named_namespace="n", register_namespace="n")
 
     monkeypatch.setattr(http_mod, "_authorize", _admit)

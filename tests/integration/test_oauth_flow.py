@@ -102,11 +102,11 @@ def oauth_server(ch_client):
         "LOOM_JWT_SECRET": _JWT_SECRET,
     }
     with loom_server("oauth", env) as base:
-        yield base, email, password, ns
+        yield base, email, password, ns, org
 
 
 def test_full_oauth_handshake(oauth_server) -> None:
-    base, email, password, ns = oauth_server
+    base, email, password, ns, org = oauth_server
 
     # 1. discovery
     md = httpx.get(f"{base}/.well-known/oauth-authorization-server").json()
@@ -132,6 +132,7 @@ def test_full_oauth_handshake(oauth_server) -> None:
             "code_challenge_method": "S256",
             "identifier": email,
             "password": password,
+            "org": org,
             "state": "xyz",
         },
         follow_redirects=False,
@@ -204,6 +205,7 @@ def test_full_oauth_handshake(oauth_server) -> None:
             "code_challenge_method": "S256",
             "identifier": email,
             "password": password,
+            "org": org,
         },
         follow_redirects=False,
     )

@@ -26,6 +26,10 @@ def test_the_token_is_a_sensitive_setting_sent_as_a_bearer() -> None:
 
 
 def test_the_extension_name_and_install_line_match_the_docs() -> None:
-    page = (ROOT / "docs/features/integrations/mcp-clients.md").read_text()
-    assert f"gemini extensions config {MANIFEST['name']}" in page
-    assert "gemini extensions install https://github.com/ClickHouse/loom" in page
+    for rel in (
+        "docs/features/integrations/mcp-clients.md",
+        "docs/features/integrations/gemini-cli.md",
+    ):
+        page = (ROOT / rel).read_text()
+        assert f"gemini extensions config {MANIFEST['name']}" in page, rel
+        assert "gemini extensions install https://github.com/ClickHouse/loom" in page, rel

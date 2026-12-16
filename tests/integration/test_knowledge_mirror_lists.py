@@ -92,8 +92,7 @@ async def test_a_list_rewrite_keeps_the_copy_searchable(monkeypatch: pytest.Monk
         )
         before = await documents.get_one(org, mirror, uri)
         assert before is not None
-        written = await source_sync_mirror._write_lists(src, {uri: access_list.AccessList()})
-        assert written
+        assert not await source_sync_mirror._write_lists(src, {uri: access_list.AccessList()})
 
         with sequential_reads():
             [copy] = await store.every_copy(org, mirror, tag)

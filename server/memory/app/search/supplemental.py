@@ -8,10 +8,12 @@ import logging
 from dataclasses import replace
 from typing import Any
 
+from server.embedding.bound import bounded_embed
 from server.memory.api.models_search import _MemorySearchHit
 from server.memory.app.search.context import SearchContext
 from server.memory.app.search.vector_legs import _search_query_for, _wire_hit
 from server.memory.domain import set_expansion as _set_expansion
+from server.observability import degradations
 
 log = logging.getLogger(__package__)
 
@@ -31,8 +33,9 @@ async def _supplemental_leg(
     input = ctx.input
     try:
         ctx.actual_work["embedding_calls"] = int(ctx.actual_work["embedding_calls"]) + 1
-        sub_vec = await ctx.embedder.embed(sub_q)
-    except Exception:  # noqa: BLE001 — a failed sub-query embed drops only that sub-query
+        sub_vec = await bounded_embed(ctx.embedder, sub_q, ctx.actual_work)
+    except Exception as err:  # noqa: BLE001 — a failed sub-query embed drops only that sub-query
+        degradations.partial("embedder", "sub_query_dropped", err)
         return []
     ctx.actual_work["vector_queries"] = int(ctx.actual_work["vector_queries"]) + len(ctx.namespaces)
     sub_per_ns = await asyncio.gather(
@@ -96,6 +99,7 @@ async def _run_set_expansion(ctx: SearchContext) -> None:
             *[_supplemental_leg(ctx, ph, leg_top_k, seen_keys) for ph in phrases]
         )
     except Exception as e:  # noqa: BLE001 — additive legs
+        degradations.partial("memory.search", "set_expansion_dropped", e)
         log.warning("set expansion legs failed (non-fatal): %s", e)
         return
     # A phrase names the question's entity; a row that answers it does too.

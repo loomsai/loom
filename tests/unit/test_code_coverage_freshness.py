@@ -29,7 +29,7 @@ class CoverageRepo:
 
     async def coverage_rows_for(self, org, ns, paths):
         assert (org, ns) == (ORG, NS)
-        return [
+        rows = [
             {
                 "src_path": SRC,
                 "test_path": TEST,
@@ -37,6 +37,7 @@ class CoverageRepo:
                 "evidence": cr.pair_evidence(self.measured, [(10, 12)], 3),
             }
         ]
+        return rows, False
 
     async def get_state(self, org, ns, key):
         assert (org, ns, key) == (ORG, NS, "git_head")
@@ -155,9 +156,9 @@ async def test_mixed_commits_are_reported_per_file_without_inventing_one_commit(
 async def test_pair_uses_its_own_commit_even_when_file_measurement_is_current(monkeypatch):
     class OldPairRepo(CoverageRepo):
         async def coverage_rows_for(self, org, ns, paths):
-            rows = await super().coverage_rows_for(org, ns, paths)
+            rows, capped = await super().coverage_rows_for(org, ns, paths)
             rows[0]["evidence"] = cr.pair_evidence("different", [(10, 12)], 3)
-            return rows
+            return rows, capped
 
     repo = OldPairRepo(indexed="current", measured="current")
     out = await run_claim(monkeypatch, repo, (10, 12))
@@ -256,7 +257,7 @@ async def test_symbol_file_association_without_span_identity_stays_historical():
 async def test_measured_execution_without_a_specific_test_is_not_uncovered(monkeypatch):
     class SharedLinesRepo(CoverageRepo):
         async def coverage_rows_for(self, org, ns, paths):
-            return []
+            return [], False
 
     repo = SharedLinesRepo(indexed="current", measured="current")
     out = await run_claim(monkeypatch, repo, (10, 12))

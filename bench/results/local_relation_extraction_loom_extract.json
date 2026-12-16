@@ -1,0 +1,274 @@
+{
+  "dataset": "bench/out/sample60.jsonl",
+  "hardware": {
+    "machine": "x86_64",
+    "system": "Linux-6.18.33.2-microsoft-standard-WSL2-x86_64-with-glibc2.36",
+    "cpus": 22,
+    "python": "3.12.12"
+  },
+  "arms": [
+    {
+      "arm": "loom-extract",
+      "available": true,
+      "version": "loom local:qwen2.5:3b",
+      "notes": 60,
+      "coverage": 1.0,
+      "entity_precision": 1.0,
+      "entity_recall": 0.1045,
+      "span_accuracy": 1.0,
+      "relation_precision": 1.0,
+      "relation_recall": 0.1379,
+      "relation_false_positives": 0,
+      "wrong_direction": 0,
+      "corrections_per_note": 2.8333,
+      "by_category": {
+        "plain": {
+          "notes": 10,
+          "coverage": 1.0,
+          "entity_precision": null,
+          "entity_recall": 0.0,
+          "span_accuracy": null,
+          "relation_precision": null,
+          "relation_recall": 0.0,
+          "relation_false_positives": 0,
+          "wrong_direction": 0,
+          "corrections_per_note": 3.0
+        },
+        "inverted": {
+          "notes": 10,
+          "coverage": 1.0,
+          "entity_precision": 1.0,
+          "entity_recall": 0.3,
+          "span_accuracy": 1.0,
+          "relation_precision": 1.0,
+          "relation_recall": 0.3,
+          "relation_false_positives": 0,
+          "wrong_direction": 0,
+          "corrections_per_note": 2.1
+        },
+        "multi": {
+          "notes": 10,
+          "coverage": 1.0,
+          "entity_precision": 1.0,
+          "entity_recall": 0.1111,
+          "span_accuracy": 1.0,
+          "relation_precision": 1.0,
+          "relation_recall": 0.1154,
+          "relation_false_positives": 0,
+          "wrong_direction": 0,
+          "corrections_per_note": 5.5
+        },
+        "negated": {
+          "notes": 10,
+          "coverage": 1.0,
+          "entity_precision": null,
+          "entity_recall": 0.0,
+          "span_accuracy": null,
+          "relation_precision": null,
+          "relation_recall": 0.0,
+          "relation_false_positives": 0,
+          "wrong_direction": 0,
+          "corrections_per_note": 2.4
+        },
+        "ambiguous": {
+          "notes": 10,
+          "coverage": 1.0,
+          "entity_precision": 1.0,
+          "entity_recall": 0.1818,
+          "span_accuracy": 1.0,
+          "relation_precision": 1.0,
+          "relation_recall": 0.2,
+          "relation_false_positives": 0,
+          "wrong_direction": 0,
+          "corrections_per_note": 2.6
+        },
+        "undeclared": {
+          "notes": 10,
+          "coverage": 1.0,
+          "entity_precision": null,
+          "entity_recall": 0.0,
+          "span_accuracy": null,
+          "relation_precision": null,
+          "relation_recall": null,
+          "relation_false_positives": 0,
+          "wrong_direction": 0,
+          "corrections_per_note": 1.4
+        }
+      },
+      "denied_relations_extracted": {
+        "no longer depends": 0,
+        "does not depend": 0,
+        "is not the owner": 0,
+        "stopped reading": 0,
+        "moved away": 0,
+        "owned by X, not Y": 0
+      },
+      "skipped": [],
+      "notes_per_s": 0.018,
+      "cold_start_s": 187.731,
+      "cpu_s_per_note": null,
+      "peak_rss_mb": null,
+      "loom_triples": {
+        "plain-001": [
+          [
+            "platform team",
+            "own_by",
+            "image-resizer"
+          ]
+        ],
+        "plain-002": [
+          [
+            "risk team",
+            "own_by",
+            "audit-postgre"
+          ]
+        ],
+        "plain-003": [],
+        "plain-004": [],
+        "plain-005": [],
+        "plain-006": [],
+        "plain-007": [],
+        "plain-008": [],
+        "plain-009": [
+          [
+            "notifications_service",
+            "own_by",
+            "payments_team"
+          ]
+        ],
+        "plain-010": [
+          [
+            "payments team",
+            "own_by",
+            "audit-postgre"
+          ]
+        ],
+        "inverted-001": [
+          [
+            "payments team",
+            "own",
+            "search-indexer"
+          ]
+        ],
+        "inverted-002": [
+          [
+            "mara lindqvist",
+            "own_by",
+            "inventory-api"
+          ]
+        ],
+        "inverted-003": [],
+        "inverted-004": [
+          [
+            "ledger-db",
+            "back",
+            "billing-worker"
+          ]
+        ],
+        "inverted-005": [],
+        "inverted-006": [
+          [
+            "data_infra_team",
+            "own",
+            "inventory-api"
+          ]
+        ],
+        "inverted-007": [
+          [
+            "aiko_morland",
+            "own_by",
+            "cart_service"
+          ]
+        ],
+        "inverted-008": [],
+        "inverted-009": [],
+        "inverted-010": [],
+        "multi-001": [],
+        "multi-002": [],
+        "multi-003": [],
+        "multi-004": [],
+        "multi-005": [
+          [
+            "image-resizer",
+            "call",
+            "auth-gateway"
+          ],
+          [
+            "image-resizer",
+            "read_from",
+            "audit-postgre"
+          ],
+          [
+            "data infra team",
+            "own",
+            "image-resizer"
+          ]
+        ],
+        "multi-006": [],
+        "multi-007": [],
+        "multi-008": [],
+        "multi-009": [],
+        "multi-010": [],
+        "negated-001": [],
+        "negated-002": [],
+        "negated-003": [],
+        "negated-004": [],
+        "negated-005": [
+          [
+            "aiko morland",
+            "own_by",
+            "search indexer"
+          ]
+        ],
+        "negated-006": [],
+        "negated-007": [],
+        "negated-008": [],
+        "negated-009": [],
+        "negated-010": [
+          [
+            "aiko morland",
+            "own_by",
+            "invoice-renderer"
+          ]
+        ],
+        "ambiguous-001": [],
+        "ambiguous-002": [],
+        "ambiguous-003": [],
+        "ambiguous-004": [],
+        "ambiguous-005": [
+          [
+            "atlas_team",
+            "own",
+            "atlas"
+          ]
+        ],
+        "ambiguous-006": [],
+        "ambiguous-007": [],
+        "ambiguous-008": [],
+        "ambiguous-009": [
+          [
+            "identity team",
+            "own",
+            "identity"
+          ]
+        ],
+        "ambiguous-010": [],
+        "undeclared-001": [],
+        "undeclared-002": [],
+        "undeclared-003": [],
+        "undeclared-004": [],
+        "undeclared-005": [],
+        "undeclared-006": [],
+        "undeclared-007": [],
+        "undeclared-008": [],
+        "undeclared-009": [],
+        "undeclared-010": []
+      },
+      "loom_rejected": {
+        "declared": 16,
+        "rejected": 8,
+        "reversed": 7
+      }
+    }
+  ]
+}

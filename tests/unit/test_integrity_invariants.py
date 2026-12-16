@@ -15,25 +15,28 @@ next instance of the class rather than one known bug.
 
 The distinction matters for how they are read. A level gauge (`embed_pending`) is
 expected to be non-zero and to drain. An invariant gauge is expected to be zero
-forever, and a non-zero reading is a bug that has already happened.
+forever, and a non-zero reading is a bug that has already happened, except the
+ones ordinary data reads above zero (`ABOVE_ZERO_ON_ORDINARY_DATA`).
 """
 
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
+
+import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-OTEL = ROOT / "server" / "observability" / "otel_probes.py"
 METRICS = ROOT / "server" / "observability" / "metrics_gauges.py"
+RULES = ROOT / "deploy" / "helm" / "loom" / "rules" / "workers.rules.yaml"
 
 INVARIANT_GAUGES = {
     "loom.integrity.divergent_entities": "divergent_entities",
     "loom.integrity.orphan_vectors": "orphan_vectors",
     # Erasure residue outside the saga census.
-    "loom.integrity.orphan_entity_vectors": "orphan_entity_vectors",
     "loom.integrity.orphan_graph_namespaces": "orphan_graph_namespaces",
     # Live memory with no registry row (owner, kind, policy).
     "loom.integrity.live_ns_unregistered": "live_ns_unregistered",
@@ -43,19 +46,29 @@ INVARIANT_GAUGES = {
     "loom.integrity.tombstone_status_drift": "tombstone_status_drift",
     "loom.integrity.active_past_valid_to": "active_past_valid_to",
     "loom.integrity.high_with_embedding": "high_with_embedding",
+    # What the relink worker's last pass found unlinked.
+    "loom.integrity.graph_facts_unlinked": "graph_facts_unlinked",
 }
 
 
 def test_probe_returns_every_invariant_key() -> None:
-    """`_probe_state` must return the keys the gauges read, or the gauges emit
-    nothing at all — silently, because a missing key yields no Observation."""
-    src = OTEL.read_text()
+    """The census must return the keys the gauges read, or the gauges emit nothing at
+    all — silently, because a missing key yields no Observation."""
+    from server.observability import integrity_census, otel_probes
+
+    columns = (*integrity_census.COUNTS, "mutations_pending", "graph_facts_unlinked")
     for key in INVARIANT_GAUGES.values():
-        assert f'"{key}": int(' in src, (
-            f"_probe_state does not return {key!r}; the gauge reading it will "
+        assert key in columns, (
+            f"the census does not return {key!r}; the gauge reading it will "
             "emit no observations and the dashboard will look healthy"
         )
-        assert f"AS {key}" in src, f"_probe_state SQL does not compute {key!r}"
+    # The readings are named by position: each statement computes them in this order.
+    for names, sql in (
+        ((*integrity_census.SLICE_COUNTS, "emptied", "open_live"), _census_sql()),
+        (("mutations_pending", "graph_facts_unlinked"), otel_probes._LEVELS_SQL),
+    ):
+        at = [sql.index(f" AS {key}") for key in names]
+        assert at == sorted(at)
 
 
 def test_gauges_are_registered_against_those_keys() -> None:
@@ -66,9 +79,11 @@ def test_gauges_are_registered_against_those_keys() -> None:
 
 
 def _census_sql() -> str:
-    from server.observability import otel_probes
+    from server.observability import integrity_census
 
-    return otel_probes._invariants_sql()
+    return integrity_census.slice_sql(
+        " AND org = {slice_org:String}", bounded_below=False, bounded_above=False
+    )
 
 
 def test_invariant_queries_scope_to_live_rows() -> None:
@@ -76,14 +91,13 @@ def test_invariant_queries_scope_to_live_rows() -> None:
     legitimately has no memory. Counting those would make both gauges read
     non-zero permanently, and a gauge that is always red gets ignored."""
     sql = _census_sql()
-    # The vector and entity-vector sides read live rows only; the memory side
-    # reads every FINAL row (the drift count needs the tombstoned ones) and
-    # carries liveness as a flag every join-shaped count is gated on.
-    assert sql.count("WHERE tombstoned_at IS NULL") == 2
+    # The vector side reads live rows only; the memory side reads every FINAL row (the
+    # drift count needs the tombstoned ones) and carries liveness as a flag every
+    # join-shaped count is gated on.
+    assert sql.count("WHERE tombstoned_at IS NULL AND org = {slice_org:String}") == 1
     assert "tombstoned_at IS NULL AS live" in sql
     assert "sum(is_m AND live) AS m_live" in sql
     assert "if(m_live = 0, e_vec, 0) AS orphan_vec" in sql
-    assert "if(live5 = 0, sum(ev_rows), 0) AS orphan_ev5" in sql
 
 
 def test_embed_pending_counts_only_memories_that_get_a_vector() -> None:
@@ -91,14 +105,14 @@ def test_embed_pending_counts_only_memories_that_get_a_vector() -> None:
     ones grow with every session. Counting them would keep the backlog gauge
     rising on a healthy deployment, and a backlog alert on it would never clear."""
     from server.memory.domain.memory_types import NON_SEARCHABLE_TYPES
-    from server.observability import otel_probes
+    from server.observability.state_inputs import state_inputs
 
     sql = _census_sql()
     assert "memory_type NOT IN {unembedded:Array(String)}" in sql
     assert "AND sensitivity != 'high' AS embeds" in sql
     assert "if(e_vec = 0, sum(is_m AND live AND embeds), 0) AS pending" in sql
-    assert "sum(s.pending) AS embed_pending" in sql
-    assert otel_probes._invariants_parameters() == {"unembedded": sorted(NON_SEARCHABLE_TYPES)}
+    assert "sum(pending) AS n_pending" in sql and "sum(n_pending) AS embed_pending" in sql
+    assert list(state_inputs().unembedded_memory_types) == sorted(NON_SEARCHABLE_TYPES)
 
 
 def test_divergence_compares_sorted_arrays() -> None:
@@ -118,20 +132,43 @@ def test_joins_use_the_full_tenancy_identity() -> None:
     A correctness signal that exaggerates is worse than none: the first person to
     check one of its findings by hand stops trusting the rest."""
     sql = _census_sql()
-    # memory <-> vector counts group on the full identity; the entity-vector
-    # anti join on its own identity (the table has no session_id).
+    # memory <-> vector counts group on the full identity.
     assert "GROUP BY org, namespace, agent, user_id, session_id, memory_key" in sql
-    assert "GROUP BY org, namespace, agent, user_id, memory_key" in sql
 
 
-def test_descriptions_say_the_expected_value_is_zero() -> None:
+# The gauges ordinary data reads above 0: the alert rule leaves them out.
+ABOVE_ZERO_ON_ORDINARY_DATA = {
+    "loom.integrity.divergent_entities",
+    "loom.integrity.orphan_graph_namespaces",
+    "loom.integrity.tombstone_status_drift",
+    "loom.integrity.active_past_valid_to",
+}
+# Left out too: the relink pass that counts these also links them, so the next pass reads 0.
+FIXED_BY_THEIR_PASS = {"loom.integrity.graph_facts_unlinked"}
+
+
+def test_descriptions_say_what_ordinary_data_reads() -> None:
     """These read differently from level gauges and the description is the only
-    place a 3am reader learns that."""
+    place a 3am reader learns that: either a non-zero value is a defect, or ordinary
+    data reads above 0."""
     src = METRICS.read_text()
     for gauge in INVARIANT_GAUGES:
         idx = src.index(f'name="{gauge}"')
-        block = src[idx : idx + 600]
-        assert "Should be 0" in block, (
-            f"{gauge}'s description must say it should be 0, so a non-zero "
-            "reading is not mistaken for a backlog that will drain"
+        # Up to the next gauge, whose description must not answer for this one.
+        block = src[idx:].split("meter.create_observable_gauge", 1)[0]
+        expected = (
+            "Reads above 0 on ordinary data"
+            if gauge in ABOVE_ZERO_ON_ORDINARY_DATA
+            else "Should be 0"
         )
+        assert expected in block, f"{gauge}'s description must say {expected!r}"
+
+
+def test_the_alert_rule_reads_exactly_the_gauges_that_should_be_0() -> None:
+    """A gauge that reads above 0 on ordinary data would keep the rule firing, and an
+    invariant whose gauge it leaves out would break with no alert."""
+    (group,) = yaml.safe_load(RULES.read_text(encoding="utf-8"))["groups"]
+    (rule,) = [r for r in group["rules"] if r.get("alert") == "LoomIntegrityInvariantBroken"]
+    read = set(re.findall(r"loom_integrity_(\w+)_ratio", rule["expr"]))
+    should_be_0 = set(INVARIANT_GAUGES) - ABOVE_ZERO_ON_ORDINARY_DATA - FIXED_BY_THEIR_PASS
+    assert read == {g.removeprefix("loom.integrity.") for g in should_be_0}

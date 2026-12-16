@@ -207,7 +207,7 @@ def test_a_lookup_error_credits_nothing_and_caches_nothing() -> None:
             raise RuntimeError("ch down")
 
     assert asyncio.run(rc.consumer_closed_loop("o", "clickgap", ch=_Boom())) is False
-    assert rc._CLOSER_CACHE == {}
+    assert len(rc._CLOSER_CACHE) == 0
 
 
 def test_decide_recall_credit_end_to_end() -> None:
@@ -245,7 +245,7 @@ def test_decide_recall_credit_end_to_end() -> None:
 def test_note_closer_from_request_uses_the_named_consumer() -> None:
     consumer_mod.set_current_consumer("service-account", SOURCE_CLASS)
     rc.note_closer_from_request("o")
-    assert rc._CLOSER_CACHE == {}
+    assert len(rc._CLOSER_CACHE) == 0
     consumer_mod.set_current_consumer("clickgap", SOURCE_SELF_REPORTED)
     rc.note_closer_from_request("o")
     assert ("o", "clickgap") in rc._CLOSER_CACHE
@@ -440,7 +440,7 @@ async def test_usage_event_carries_the_consumer_column(monkeypatch: pytest.Monke
             self.inserted: list[tuple[str, list[dict[str, Any]]]] = []
 
         async def insert(
-            self, table: str, rows: list[dict[str, Any]], settings: Any = None
+            self, table: str, rows: list[dict[str, Any]], settings: Any = None, **_: Any
         ) -> None:
             self.inserted.append((table, rows))
 
@@ -459,7 +459,7 @@ async def test_usage_event_carries_the_consumer_column(monkeypatch: pytest.Monke
         finally:
             consumer_mod.set_current_consumer("", "")
         await mru.record_usage_event(memory_id="m1", org="o", namespace="n", event_type="acted")
-        await mru._flush_usage_buffer_now(background=True)
+        await mru._flush_once(background=True)
     finally:
         mru._reset_for_tests()
     rows = [r for table, batch in ch.inserted if table == "loom.memory_usage_events" for r in batch]
@@ -476,8 +476,12 @@ async def test_usage_event_carries_the_consumer_column(monkeypatch: pytest.Monke
         "event_count",
         "agent",
         "consumer",
+        "run_id",
+        "actor",
         "ts",
     }
+    # Only an agent's label names a run and a principal; the server's own events do not.
+    assert all((r["run_id"], r["actor"]) == ("", "") for r in rows)
 
 
 def test_usage_events_are_projected_onto_the_live_table() -> None:

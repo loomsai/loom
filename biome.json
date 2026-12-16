@@ -17,6 +17,8 @@
       "!var",
       "!scripts/**/*.json",
       "!schemas/loom-settings.schema.json",
+      "!source_worker/tests/fixtures/worker_ops.json",
+      "!integrations/claude-code-plugin/evals/mocks",
       "!dev/seccomp",
       "!scripts/scip_harness/vendor",
       "!**/package-lock.json",

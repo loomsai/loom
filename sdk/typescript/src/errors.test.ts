@@ -8,6 +8,7 @@ import {
   errorFromResponse,
   IdempotentConflict,
   IdempotentInProgress,
+  Locked,
   LoomError,
   NETWORK_ERROR_CODE,
   NotFound,
@@ -27,6 +28,7 @@ describe("errorFromResponse", () => {
     [409, "IDEMPOTENT_CONFLICT", IdempotentConflict],
     [409, "WRONG_CELL", WrongCell],
     [409, "OVERRIDE_NOT_STORED", LoomError],
+    [423, "LOCKED", Locked],
     [503, "IDEMPOTENT_IN_PROGRESS", IdempotentInProgress],
     [422, "BAD_NAMESPACE", ValidationError],
     [503, "OVERLOADED", BackendUnavailable],
@@ -46,10 +48,27 @@ describe("errorFromResponse", () => {
     expect((unnamed as WrongCell).cell).toBe("");
   });
 
+  it("names what holds a LOCKED refusal", () => {
+    const detail = {
+      code: "LOCKED",
+      message: "m",
+      reason: "mirrored_from_repository",
+      repo: "github.com/acme/billing",
+      repo_path: "docs/billing.md",
+    };
+    const e = errorFromResponse("knowledge.upsert", 423, { detail }, "rid") as Locked;
+    expect([e.reason, e.repo, e.repoPath]).toEqual([detail.reason, detail.repo, detail.repo_path]);
+    expect([e.protectedBy, e.protectedAt, e.prefix, e.refusedAction]).toEqual(["", "", "", ""]);
+    const memory = { code: "LOCKED", message: "m", refused_action: "update" };
+    const held = errorFromResponse("memory.set", 423, { detail: memory }, "rid") as Locked;
+    expect([held.refusedAction, held.repo]).toEqual(["update", ""]);
+    expect(errorFromResponse("memory.set", 423, { detail: "Locked" }, "rid")).toBeInstanceOf(Locked);
+  });
+
   it("keeps an unmapped status generic", () => {
-    const e = errorFromResponse("memory.set", 423, { detail: { code: "LOCKED", message: "held" } }, "rid");
+    const e = errorFromResponse("memory.set", 410, { detail: { code: "GONE", message: "gone" } }, "rid");
     expect(e.constructor).toBe(LoomError);
-    expect(e.code).toBe("LOCKED");
+    expect(e.code).toBe("GONE");
   });
 
   it("builds a 429's RateLimited with the wait it is given, one second by default", () => {

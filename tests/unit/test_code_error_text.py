@@ -19,7 +19,7 @@ class _Repo:
     def __init__(self) -> None:
         self.marked: list[dict[str, Any]] = []
 
-    async def pending_scip_batches(self, per_namespace: int) -> list[dict[str, Any]]:
+    async def pending_scip_batches(self, **_: Any) -> list[dict[str, Any]]:
         return [{"org": "o", "namespace": "code-r", "batch_id": "b1", "commit_sha": "c" * 40}]
 
     async def scip_parts(self, org: str, ns: str, batch_id: str) -> list[dict[str, Any]]:

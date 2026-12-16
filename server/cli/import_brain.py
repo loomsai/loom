@@ -7,6 +7,7 @@ import contextlib
 import logging
 from typing import Any
 
+from server.cli._client import run_notes
 from server.cli.import_recall import _make_writer, _OpHandlers
 
 log = logging.getLogger(__name__)
@@ -92,6 +93,7 @@ async def _brain_make_writer(args: argparse.Namespace) -> tuple[Any, Any]:
     return await _make_writer(args, _brain_inproc_ops, timeout_s=60.0)
 
 
+@run_notes()
 def _cmd_import_brain(args: argparse.Namespace) -> int:
     import asyncio
     import os
@@ -186,8 +188,17 @@ def _add_brain_import_parser(sub: Any) -> None:
         help="Path to the workspace/brain dir (contains MEMORY.md "
         "and optionally memory/contexts/*.md)",
     )
-    p_brain.add_argument("--org", required=True)
-    p_brain.add_argument("--namespace", required=True)
+    p_brain.add_argument(
+        "--org",
+        required=True,
+        help="Org of the destination namespace.",
+    )
+    p_brain.add_argument(
+        "--namespace",
+        required=True,
+        help="Destination namespace for MEMORY.md profile sections and memory/contexts/*.md "
+        "knowledge docs (use a dedicated one so rollback = namespace.delete).",
+    )
     p_brain.add_argument(
         "--agent",
         default="default",

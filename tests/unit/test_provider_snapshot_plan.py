@@ -31,8 +31,11 @@ def copies():
     return job, names, schema, snapshot, target
 
 
-def test_complete_receipts_recognize_both_owned_copies(copies):
+@pytest.mark.parametrize("prefix", ["", "Replicated"])
+def test_complete_receipts_recognize_both_owned_copies(copies, prefix):
     job, names, schema, snapshot, target = copies
+    snapshot["engine"] = prefix + "MergeTree"
+    target["engine"] = prefix + "ReplacingMergeTree"
     assert plan._recovery_copies(job, "b" * 64, {names.table: schema}, [snapshot, target]) == {
         names.snapshot: snapshot["uuid"],
         names.target: target["uuid"],

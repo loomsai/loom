@@ -108,13 +108,17 @@ async def test_reindex_stamps_its_rows_above_the_keys_newest_row() -> None:
         async def query_all(self, sql: str, params: Any = None) -> list[Any]:
             self.calls += 1
             if self.calls == 1:
-                return [{**ident, "version": 10}, {**ident, "memory_key": "k2", "version": 20}]
+                return [
+                    {**ident, "version": 10, "created_at_s": 2},
+                    {**ident, "memory_key": "k2", "version": 20, "created_at_s": 1},
+                ]
             assert "max(version) AS ev" in sql and params["model"] == "m"
             return [{**ident, "ev": 15}]
 
-    rows = await memory_repo.find_memories_to_reindex(
+    rows, position = await memory_repo.find_memories_to_reindex(
         "o", "n", embedding_model="m", force=False, limit=5, ch=_CH()
     )
+    assert position is None  # a page short of the limit is the last
     # above the newer embedding row of k; above its own memory row for k2
     assert [r["version"] for r in rows] == [16, 21]
 

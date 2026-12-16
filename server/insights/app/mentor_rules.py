@@ -29,6 +29,11 @@ PROFILE_MAX_HINTS = 8
 LARGE_VALUE_CHARS = 4000
 HUGE_VALUE_CHARS = 20000
 SET_CHURN_PER_SESSION = 5
+# The key names one session's state counts sets of. `set_churn` answers when one key
+# reaches SET_CHURN_PER_SESSION, and a session that churns sets a few keys over and over,
+# so 256 names are far more than the rule needs.
+# not a setting: bounds memory; a key first set past it only goes without `set_churn`
+SET_KEYS_MAX = 256
 # Profile rule thresholds.
 KEY_ONLY_MIN_GETS = 50
 KEY_ONLY_RATIO = 5.0
@@ -77,9 +82,6 @@ SETS = (
 )
 PACKS = ("context.pack", "loom_activate", "memory.stack", "memory.brief")
 HISTORY_OPS = ("code.blame_range", "code.history", "code.symbol_history")
-
-# Who acts on a conflict: an agent cannot settle one over MCP.
-_CONFLICTS_ACTOR = "the user resolves conflicts in the dashboard's Review queue"
 
 # The plane an op belongs to, for `mentor.brief`'s planes table and the
 # "when" a hint points at. Prefix → (plane, one-line when).
@@ -160,8 +162,30 @@ PLANES: tuple[tuple[str, str, str, bool], ...] = (
     (
         "conflicts",
         "conflicts",
-        "two facts that disagree: " + _CONFLICTS_ACTOR,
+        "two facts that disagree: conflicts.list, then conflicts.resolve as the namespace's "
+        "admin, or as a workload trust's agent on its own namespace",
         True,
+    ),
+    (
+        "skill",
+        "skills",
+        "published instructions for a kind of task: skill.list names them, skill.get "
+        "loads the one that fits before you start",
+        False,
+    ),
+    (
+        "task",
+        "tasks",
+        "work queued between agents: inbox.list names the inboxes, task.pull claims your "
+        "next task, task.create posts work into another agent's inbox",
+        False,
+    ),
+    (
+        "inbox",
+        "tasks",
+        "work queued between agents: inbox.list names the inboxes, task.pull claims your "
+        "next task, task.create posts work into another agent's inbox",
+        False,
     ),
     (
         "conversation",
@@ -210,8 +234,9 @@ def hint_plane(ops: list[str] | tuple[str, ...]) -> str | None:
 
 
 def plane_mentored(plane: str) -> bool:
-    """Planes the mentor has a rule for. The transcript, the profile, the
-    namespace ops and erasure are not things an agent is nudged toward."""
+    """Planes the mentor has a rule for. Skills, the task inbox, the transcript, the profile,
+    the namespace ops and erasure have none: they are listed and counted, never reported as
+    unused."""
     for _, name, _, mentored in PLANES:
         if name == plane:
             return mentored
@@ -288,9 +313,6 @@ def _unlisted(ops: tuple[str, ...]) -> str:
         except Exception:  # noqa: BLE001 — an op with no toolset entry is skipped
             continue
         if op in _MCP_HIDDEN_OPS:
-            # Name who acts, never a route an agent could chase.
-            if op.startswith("conflicts."):
-                return f" ({_CONFLICTS_ACTOR})"
             return f" ({op} is not an agent tool; skip it over MCP)"
         if "core" not in sets:
             return _LOOM_OP_NOTE.format(op)
@@ -636,17 +658,15 @@ def _rules_shapes(c: _Ctx) -> None:
         and int(c.usage.get("memory.record.write", 0)) == 0
     ):
         counts = "" if int(c.usage.get("memory.aggregate", 0)) else "; memory.aggregate counts them"
-        top = c.facts.get("top_prefix")
-        prefix = _quoted(top) if top else "one prefix"
         c.add(
             "records_for_identities",
             "info",
             f"{idk} writes keyed by a number, {c.fact('top_prefix_sets')} of them "
-            f"under {prefix}: facts with identity — "
+            "under one prefix: facts with identity — "
             f"memory_schema.register once, then memory.record.write{counts}.",
             ("memory_schema.register", "memory.record.write", "memory.aggregate"),
             id_keyed_sets=idk,
-            top_prefix=c.facts.get("top_prefix", ""),
+            top_prefix_sets=c.fact("top_prefix_sets"),
         )
     dup, sets = c.fact("dup_sets"), c.sets
     if dup >= DUP_MIN and sets > 0 and dup >= DUP_SHARE * sets:
@@ -666,32 +686,51 @@ def _rules_shapes(c: _Ctx) -> None:
             "conflicts_pending",
             "info",
             f"{conflicted} facts in this namespace disagree with another and nobody has looked: "
-            f"conflicts.list shows the pairs, conflicts.resolve settles one; "
+            "conflicts.list shows the pairs, and conflicts.resolve settles one for the "
+            "namespace's admin or a workload trust's agent on its own namespace; "
             "search penalises them until then.",
             ("conflicts.list", "conflicts.resolve"),
             conflicted_rows=conflicted,
         )
 
 
-def _coordination_sentence(c: _Ctx, hot_set: bool, hot_get: bool) -> tuple[str, str]:
-    """What the hot-key facts say, naming each key with ITS OWN count: the
-    hottest written key and the hottest read key are different rows in
-    different sessions more often than not. Returns (sentence, key)."""
+def _coordination_sentence(c: _Ctx, hot_set: bool, hot_get: bool) -> str:
+    """What the hot-key counts say, each side with ITS OWN count: the hottest
+    written key and the hottest read key are different rows in different
+    sessions more often than not. No key is named."""
     ms, mg = c.fact("max_sets_one_key"), c.fact("max_gets_one_key")
-    set_key = str(c.facts.get("hot_set_key") or "")
-    get_key = str(c.facts.get("hot_get_key") or "")
-    if hot_set and hot_get and set_key == get_key:
-        return (
-            f"key {_quoted(set_key)} was written {ms}× and read {mg}× in one session",
-            set_key,
-        )
-    parts: list[str] = []
-    each = ECHO_CHARS // (2 if hot_set and hot_get else 1)  # the two keys share the budget
+    if hot_set and hot_get:
+        other = "" if c.facts.get("hot_keys_same") else "another was "
+        return f"one key was written {ms}× and {other}read {mg}× in one session"
     if hot_set:
-        parts.append(f"key {_quoted(set_key, each)} was written {ms}×")
-    if hot_get:
-        parts.append(f"key {_quoted(get_key, each)} was read {mg}×")
-    return " and ".join(parts) + " in one session", set_key if hot_set else get_key
+        return f"one key was written {ms}× in one session"
+    return f"one key was read {mg}× in one session"
+
+
+def fired_on_writes(evidence: dict[str, Any]) -> bool:
+    """Whether a `coordination_loop` hint with this evidence fired on writes; one that did
+    not fired on reads alone."""
+    return int(evidence.get("max_sets_one_key") or 0) >= HOT_SET_PER_SESSION
+
+
+def coordination_key(evidence: dict[str, Any], hot: dict[str, Any]) -> str:
+    """The key a brief names for a `coordination_loop` hint: of the side the hint fired
+    on, from the read made for this brief, while that side is still at its count there.
+    A read key is named only while its live value is `coordination_sized` too, a length
+    the caller reads."""
+    if fired_on_writes(evidence):
+        side, least = "set", HOT_SET_PER_SESSION
+    else:
+        side, least = "get", HOT_GET_PER_SESSION
+    if int(hot.get(f"max_{side}s_one_key") or 0) < least:
+        return ""
+    return str(hot.get(f"hot_{side}_key") or "")
+
+
+def coordination_sized(chars: int) -> bool:
+    """Whether a hot read key's live value can be coordination state: short, or of
+    unknown length (0). A long row read in a loop is a memory recalled by key."""
+    return chars == 0 or chars < COORDINATION_VALUE_CHARS
 
 
 def _rules_coordination(c: _Ctx) -> None:
@@ -702,10 +741,10 @@ def _rules_coordination(c: _Ctx) -> None:
     ms, mg = c.fact("max_sets_one_key"), c.fact("max_gets_one_key")
     chars = c.fact("hot_get_key_chars")
     hot_set = ms >= HOT_SET_PER_SESSION
-    hot_get = mg >= HOT_GET_PER_SESSION and (chars == 0 or chars < COORDINATION_VALUE_CHARS)
+    hot_get = mg >= HOT_GET_PER_SESSION and coordination_sized(chars)
     if not (hot_set or hot_get):
         return
-    what, key = _coordination_sentence(c, hot_set, hot_get)
+    what = _coordination_sentence(c, hot_set, hot_get)
     c.add(
         "coordination_loop",
         "warning",
@@ -715,7 +754,6 @@ def _rules_coordination(c: _Ctx) -> None:
         max_sets_one_key=ms,
         max_gets_one_key=mg,
         hot_get_key_chars=chars,
-        key=key,
     )
 
 
@@ -869,8 +907,11 @@ def _rule_set_churn(
     key = str(args.get("memory_key") or "")
     if op not in SETS or not key:
         return None
-    n = st["set_keys"].get(key, 0) + 1
-    st["set_keys"][key] = n
+    held = st["set_keys"]
+    if key not in held and len(held) >= SET_KEYS_MAX:
+        return None
+    n = held.get(key, 0) + 1
+    held[key] = n
     if n < SET_CHURN_PER_SESSION:
         return None
     return (
@@ -1089,7 +1130,10 @@ __all__ = [
     "MentorProfile",
     "clip",
     "clip_keeping_note",
+    "coordination_key",
+    "coordination_sized",
     "evaluate_rules",
+    "fired_on_writes",
     "hint_plane",
     "issue_references",
     "known_plane",

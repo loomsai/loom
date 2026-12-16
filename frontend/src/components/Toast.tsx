@@ -2,8 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { Button } from "@clickhouse/click-ui/Button";
 import { Icon, type IconName } from "@clickhouse/click-ui/Icon";
 import { IconButton } from "./IconButton";
-import { isPublicationPending, PUBLICATION_PENDING, writeWarning } from "../lib/errors";
-import { errorRequestId } from "../lib/format";
+import { isPublicationPending, PUBLICATION_PENDING, writeWarning, errorRequestId } from "../lib/errors";
 
 /**
  * Transient notifications.
@@ -21,7 +20,8 @@ import { errorRequestId } from "../lib/format";
  *
  * A toast with an `action` (a delete's Undo) has no clock, so a keyboard or screen-reader
  * user has time to reach it (WCAG 2.2.1): it stays until the action runs, it is dismissed,
- * or four later toasts push it off the stack.
+ * or four later toasts push it off the stack. A toast raised with `stays` has no clock
+ * either: it says something to read after its surface closed, and leaves the same ways.
  *
  * Announcement: the viewport is a persistent `aria-live="polite"` region,
  * so success and info toasts inserted into it are read; an error toast
@@ -31,7 +31,7 @@ import { errorRequestId } from "../lib/format";
  * itself — a toast raised from inside the inspector stays audible.
  *
  * Click UI's anatomy and place (card, stroke, radius, shadow, 332 px, title and
- * description type, state icons, bottom right) on Loom's own element. Click UI 0.13's
+ * description type, state icons, bottom right) on Loom's own element. Click UI 0.16's
  * Toast has no keyed replacement, no request-id line, and a close button named after its
  * icon ("cross"); its viewport also sits inside a modal's aria-hidden.
  *
@@ -56,6 +56,8 @@ export interface ToastItem {
   durationMs?: number;
   /** One button that runs `run` and dismisses the toast. */
   action?: ToastAction;
+  /** No clock: the toast leaves when it is dismissed or pushed off the stack. */
+  stays?: boolean;
 }
 
 export interface ToastAction {
@@ -68,6 +70,7 @@ export interface ToastOpts {
   key?: string;
   durationMs?: number;
   action?: ToastAction;
+  stays?: boolean;
 }
 
 let _toastSeq = 1;
@@ -83,6 +86,7 @@ export function toast(msg: string, kind: ToastKind = "ok", opts: ToastOpts = {})
     key: opts.key,
     durationMs: opts.durationMs,
     action: opts.action,
+    stays: opts.stays,
   };
   _listeners.forEach((l) => l(item));
 }
@@ -218,10 +222,10 @@ function ToastCard({ item, onDismiss }: { item: ToastItem; onDismiss: (id: numbe
   }, []);
 
   const resume = useCallback(() => {
-    if (action || timer.current != null || hovered.current || focused.current) return;
+    if (action || item.stays || timer.current != null || hovered.current || focused.current) return;
     startedAt.current = Date.now();
     timer.current = window.setTimeout(() => onDismiss(item.id), remaining.current);
-  }, [item.id, action, onDismiss]);
+  }, [item.id, item.stays, action, onDismiss]);
 
   useEffect(() => {
     resume();

@@ -1,4 +1,4 @@
-import { cleanup, render } from "../../test/rtl";
+import { cleanup, render, waitFor } from "../../test/rtl";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PriorityBar, copyTaskId } from "./TaskBits";
 
@@ -33,7 +33,7 @@ describe("copyTaskId", () => {
     const writeText = vi.fn(async () => {});
     vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
     copyTaskId("t-1");
-    await vi.waitFor(() => expect(toast).toHaveBeenCalledWith("Task id copied", "ok"));
+    await waitFor(() => expect(toast).toHaveBeenCalledWith("Task id copied", "ok"));
     expect(writeText).toHaveBeenCalledWith("t-1");
   });
 });

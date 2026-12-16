@@ -180,7 +180,7 @@ def test_each_mcp_call_starts_without_the_previous_calls_scope() -> None:
             bind_request_read_filters(token, ReadFilters("own_session", "u1", "s1"))
             assert request_read_filters(token).session_id == "s1"
             await mcp_call._bind_caller_identity(OP, {"user_id": "u9"}, token, None)
-            return _common.ledger_identity({"user_id": "u9", "session_id": "s9"})
+            return _common.ledger_identity(OP.name, {"user_id": "u9", "session_id": "s9"})
         finally:
             set_current_auth(None)
 

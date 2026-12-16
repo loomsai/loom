@@ -23,7 +23,11 @@ def _inp(**kw):
 
 def _key(inp, **kw):
     base = dict(
-        embedding_model="text-embedding-3-large", rerank="", token_budget=3000, recent_dirs=[]
+        embedding_model="text-embedding-3-large",
+        rerank="",
+        token_budget=3000,
+        recent_dirs=[],
+        thresholds=(0.3, 0.2, 0.6),
     )
     base.update(kw)
     return memo.key_for(inp, **base)
@@ -34,6 +38,10 @@ def test_key_ignores_attribution_and_whitespace_but_not_shape() -> None:
     assert k == _key(_inp(agent="bot", consumer="claude-code"))  # attribution only
     assert k == _key(_inp(query="how  does the parser\nresolve aliases"))  # whitespace
     assert k != _key(_inp(top_k=6))
+    # the report the definition leg reads, with its lines
+    report = 'File "pkg/q.py", line 3, in run\n    go()'
+    assert k != _key(_inp(report=report))
+    assert _key(_inp(report=report)) != _key(_inp(report=report.replace("\n", " ")))
     assert k != _key(_inp(path_prefix="src/Parsers"))
     assert k != _key(_inp(bodies="none"))
     assert k != _key(_inp(), embedding_model="text-embedding-3-small")
@@ -41,6 +49,33 @@ def test_key_ignores_attribution_and_whitespace_but_not_shape() -> None:
     assert k != _key(_inp(), token_budget=1200)
     assert k != _key(_inp(), recent_dirs=["src/Parsers"])
     assert _key(_inp(), recent_dirs=["b", "a"]) == _key(_inp(), recent_dirs=["a", "b"])
+    # the thresholds the search applies: a calibration row moves the explanation, the abstain
+    # verdict and the confidence the memo would replay
+    assert k != _key(_inp(), thresholds=(0.52, 0.47, 0.78))
+    assert k != _key(_inp(), thresholds=(0.3, 0.2, 0.7))
+    # the value as compared, not a rounded one
+    assert k != _key(_inp(), thresholds=(0.30000001, 0.2, 0.6))
+
+
+def test_a_threshold_inside_the_fourth_decimal_is_its_own_key() -> None:
+    """`finalize_abstain` switches on `top_similarity < abstain_threshold`, so two
+    thresholds 0.00003 apart answer a top hit between them differently: the key the
+    memo replays under must name the threshold as compared, not one rounded to four
+    places that collapses them onto the same key."""
+    from server.memory.domain.retrieval_calibration import finalize_abstain
+
+    low, high, top = 0.30001, 0.30004, 0.30002
+
+    def verdict(threshold: float) -> tuple[bool, str]:
+        abstain, code, _ = finalize_abstain(
+            top_similarity=top, calibration=object(), abstain_threshold=threshold
+        )
+        return abstain, code
+
+    assert verdict(low) == (False, "")
+    assert verdict(high) == (True, "below_threshold")
+    # the same pair the two verdicts are taken on: one key each
+    assert _key(_inp(), thresholds=(low, 0.2, 0.6)) != _key(_inp(), thresholds=(high, 0.2, 0.6))
 
 
 def test_another_build_or_ranking_setting_computes_its_own_answer(
@@ -140,6 +175,36 @@ async def test_put_respects_the_payload_cap(monkeypatch: pytest.MonkeyPatch) -> 
     before = set(memo._TASKS)
     memo.put("o", "n", "k", _output(), indexed_commit="a" * 40)
     assert set(memo._TASKS) == before  # over the cap: nothing scheduled, nothing awaited
+
+
+@pytest.mark.asyncio
+async def test_a_memo_written_under_one_boundary_threshold_does_not_replay_under_the_other(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A top hit between two thresholds inside the fourth decimal took two verdicts;
+    each stored answer is reachable only by the key of the threshold it was computed
+    with, so neither replays the other's abstain verdict."""
+    import server.core.ch as ch_mod
+
+    rows: dict[str, dict[str, Any]] = {}
+
+    class _CH:
+        async def insert(self, table: str, incoming: Any, settings: Any = None) -> None:
+            for row in incoming:
+                rows[row["key"]] = row
+
+        async def query_one(self, sql: str, params: Any = None) -> dict[str, Any] | None:
+            return rows.get(params["key"])
+
+    monkeypatch.setattr(ch_mod, "get_client", lambda: _CH())
+    low = _key(_inp(), thresholds=(0.30001, 0.2, 0.6))
+    high = _key(_inp(), thresholds=(0.30004, 0.2, 0.6))
+    assert low != high
+    memo.put("o", "n", low, _output(), indexed_commit="a" * 40)
+    await asyncio.gather(*list(memo._TASKS))
+    assert set(rows) == {low}
+    assert (await memo.get("o", "n", low))["payload"]
+    assert await memo.get("o", "n", high) is None
 
 
 @pytest.mark.asyncio

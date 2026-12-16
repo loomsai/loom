@@ -65,7 +65,13 @@ def test_record_run_defaults_steps_to_the_path_and_writes_cost(
     rec: list[dict[str, Any]] = []
 
     async def _get(inp: Any) -> Any:
-        return NS(value=row, content_sha256="h")
+        return NS(
+            value=row,
+            content_sha256="h",
+            agent=inp.agent,
+            user_id=inp.user_id,
+            session_id=inp.session_id,
+        )
 
     async def _record(**kw: Any) -> Any:
         rec.append(kw)
@@ -131,7 +137,13 @@ def _evolve_fixture(
     from server.memory.app import procedure_ledger
 
     async def _get(inp: Any) -> Any:
-        return NS(value=row, content_sha256="h")
+        return NS(
+            value=row,
+            content_sha256="h",
+            agent=inp.agent,
+            user_id=inp.user_id,
+            session_id=inp.session_id,
+        )
 
     async def _set(inp: Any) -> Any:
         row.clear()
@@ -246,3 +258,65 @@ def test_success_gate_still_reverts_on_a_drop_with_reason_success(
         )
     )
     assert out.gate == "revert" and out.gate_reason == "success"
+
+
+def test_cost_gate_pools_every_number_the_accepted_graph_served_under(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After a restore the accepted graph served under 3 and, before, 1; revision 4 is
+    judged on the runs of both, and the ledger reports their costs pooled under 3."""
+    from server.memory.api.models_procedure import ProcedureEvolveInput
+    from server.memory.app import procedure_ledger
+    from server.memory.app.procedure_evolve import handle_procedure_evolve
+
+    row = _pending_row(prior_rev=3, cur_rev=4)
+    row["pending_revision"]["same_graph_revisions"] = [1]
+    _evolve_fixture(monkeypatch, row, {1: (10, 10), 3: (10, 10), 4: (10, 10)}, {})
+    pools: list[list[int] | None] = []
+
+    async def _cost(**kw: Any) -> dict[int, dict[str, float]]:
+        pools.append(kw.get("pool"))
+        return {3: {"samples": 4, "p50_steps": 5}, 4: {"samples": 10, "p50_steps": 9}}
+
+    monkeypatch.setattr(procedure_ledger, "cost_by_revision", _cost)
+    out = asyncio.run(
+        handle_procedure_evolve(
+            ProcedureEvolveInput(org="o", namespace="ns", memory_key="p:ship", strike_limit=0)
+        )
+    )
+    assert pools == [[3, 1]]
+    assert out.gate_before == {"total": 20, "ok": 20}
+    assert out.gate == "revert" and out.gate_reason == "cost"
+    assert out.gate_cost_before["p50_steps"] == 5
+
+
+def test_cost_gate_is_undecided_when_the_ledger_was_read_for_another_baseline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A revise that lands between the ledger read and the row write changes the
+    baseline; costs pooled for the old one must not judge the new one."""
+    from server.memory.api.models_procedure import ProcedureEvolveInput
+    from server.memory.app import procedure_evolve
+    from server.memory.app.procedure_evolve import handle_procedure_evolve
+
+    row = _pending_row(prior_rev=5, cur_rev=6)
+    row["pending_revision"]["same_graph_revisions"] = [3, 1]
+    _evolve_fixture(
+        monkeypatch,
+        row,
+        {1: (10, 10), 3: (10, 10), 5: (10, 10), 6: (10, 10)},
+        {5: {"samples": 1, "p50_steps": 5}, 6: {"samples": 10, "p50_steps": 9}},
+    )
+    real = procedure_evolve._evolve_ledger
+
+    async def _stale(inp: Any) -> Any:
+        pending, by_rev, cost, _ = await real(inp)
+        return pending, by_rev, cost, [3, 1]
+
+    monkeypatch.setattr(procedure_evolve, "_evolve_ledger", _stale)
+    out = asyncio.run(
+        handle_procedure_evolve(
+            ProcedureEvolveInput(org="o", namespace="ns", memory_key="p:ship", strike_limit=0)
+        )
+    )
+    assert out.gate == "undecided" and row.get("pending_revision") is not None

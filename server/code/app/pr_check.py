@@ -22,6 +22,7 @@ from server.code.domain.extract.tokenize import code_tokens
 from server.code.store.index import CodeRepo
 from server.core.datetimes import naive_utc_now
 from server.core.errors import ValidationError
+from server.observability import degradations
 from server.settings import settings
 
 _GH_POOL = 400
@@ -83,6 +84,7 @@ async def _leg(status: dict[str, Any], name: str, coro: Any) -> list[dict[str, A
         rows = await coro
     except Exception as e:  # noqa: BLE001 — a slow replica, a refused read
         status[name] = f"unavailable: {type(e).__name__}"
+        degradations.partial("code_index", f"{name}_leg_dropped", e)
         return []
     status[name] = len(rows)
     return list(rows)
@@ -97,32 +99,37 @@ async def _merged_candidates(
     *,
     since: datetime,
 ) -> tuple[dict[int, set[str]], dict[str, float]]:
-    """Merged-PR numbers per leg plus the idf table of the draft's title tokens."""
+    """Merged-PR numbers per leg plus the idf table of the draft's title tokens. The
+    reads take the whole ledger (`within_head=False`): a duplicate merged after the
+    indexed head is still a duplicate."""
     legs: dict[int, set[str]] = {}
     idf: dict[str, float] = {t: 1.0 for t in draft.title_tokens}
     if draft.paths:
         for r in await _leg(
             status,
             "merged_paths",
-            repo.pr_history_for(org, ns, paths=draft.paths, limit=_PATHS_POOL),
+            repo.pr_history_for(org, ns, paths=draft.paths, limit=_PATHS_POOL, within_head=False),
         ):
             legs.setdefault(int(r["pr_number"]), set()).add("paths")
     if draft.title_tokens:
         try:
-            dfs, n_prs = await repo.pr_corpus_stats(org, ns, draft.title_tokens)
+            dfs, n_prs = await repo.pr_corpus_stats(org, ns, draft.title_tokens, within_head=False)
             idf = pc.idf_table(draft.title_tokens, [int(d) for d in dfs], int(n_prs))
             idfs = [idf[t] for t in draft.title_tokens]
-            rows = await repo.pr_history_search(org, ns, draft.title_tokens, idfs, pool=_TEXT_POOL)
+            rows = await repo.pr_history_search(
+                org, ns, draft.title_tokens, idfs, pool=_TEXT_POOL, within_head=False
+            )
             status["merged_text"] = len(rows)
             for r in rows:
                 legs.setdefault(int(r["pr_number"]), set()).add("text")
         except Exception as e:  # noqa: BLE001 — the leg reports unavailable
             status["merged_text"] = f"unavailable: {type(e).__name__}"
+            degradations.partial("code_index", "merged_text_leg_dropped", e)
     if draft.issues:
         for r in await _leg(
             status,
             "merged_issues",
-            repo.prs_linking_issue(org, ns, draft.issues, limit=_ISSUE_POOL),
+            repo.prs_linking_issue(org, ns, draft.issues, limit=_ISSUE_POOL, within_head=False),
         ):
             legs.setdefault(int(r["pr_number"]), set()).add("issue")
     # merged PRs older than the window are history, not a duplicate (the paths

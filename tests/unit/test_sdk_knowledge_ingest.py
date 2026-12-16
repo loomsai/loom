@@ -156,6 +156,42 @@ async def test_ingest_names_the_upload_and_the_document(monkeypatch: pytest.Monk
     assert body["options"] == {"format": "markdown"} and body["allow_partial"] is False
 
 
+_SOURCE = {
+    "source_link": "https://pages.example.com/spec",
+    "source_modified_at": "2024-05-01T12:00:00+02:00",
+    "source_class": "external",
+}
+
+
+async def test_ingest_sends_the_source_link_date_and_class_only_when_given(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when `ingest` drops one of the three, renames one, or sends a key the
+    caller did not give."""
+    server = _Server(monkeypatch)
+    async with _agent() as a:
+        await a.knowledge.ingest("up-1", source_uri="repo://spec.pdf", **_SOURCE)
+        await a.knowledge.ingest("up-1", source_uri="repo://spec.pdf")
+    given, plain = [
+        json.loads(r.content) for r in server.requests if r.url.path == "/v1/knowledge.ingest"
+    ]
+    assert {name: given[name] for name in _SOURCE} == _SOURCE
+    assert not set(_SOURCE) & set(plain)
+
+
+async def test_ingest_file_passes_them_to_ingest(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    doc = tmp_path / "spec.md"
+    doc.write_bytes(b"# Spec")
+    server = _Server(monkeypatch)
+    async with _agent() as a:
+        queued = await a.knowledge.ingest_file(doc, wait=False, **_SOURCE)
+    assert queued["state"] == "pending"
+    body = server.body("knowledge.ingest")
+    assert {name: body[name] for name in _SOURCE} == _SOURCE
+
+
 async def test_wait_for_ingest_returns_the_status_once_the_job_ends(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -202,6 +238,20 @@ async def test_ingest_file_uploads_ingests_and_waits(
     assert json.loads(second.content)["title"] == "runbook"  # the name less its extension
     uploads = [r for r in server.requests if r.url.path == "/v1/knowledge.upload"]
     assert [r.url.params["filename"] for r in uploads] == ["runbook.md", "runbook.md"]
+
+
+async def test_ingest_file_leaves_a_json_transcripts_title_to_the_file_unless_given_one(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    doc = tmp_path / "pricing.transcript.json"
+    doc.write_bytes(b'{"title": "Pricing review", "turns": []}')
+    server = _Server(monkeypatch)
+    async with _agent() as a:
+        await a.knowledge.ingest_file(doc, wait=False)
+        await a.knowledge.ingest_file(doc, wait=False, title="Q4 pricing")
+    ingests = [r for r in server.requests if r.url.path == "/v1/knowledge.ingest"]
+    # An ingest that names no title has the server take the file's own.
+    assert [json.loads(r.content)["title"] for r in ingests] == ["", "Q4 pricing"]
 
 
 def test_the_sync_agent_ingests_a_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

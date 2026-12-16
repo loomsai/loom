@@ -5,7 +5,7 @@ import { Dropdown } from "@clickhouse/click-ui/Dropdown";
 import { Icon, type IconName } from "@clickhouse/click-ui/Icon";
 import { SearchField } from "@clickhouse/click-ui/SearchField";
 import { useStore } from "../lib/state";
-import { isProxyMode, signOut } from "../api";
+import { isAuthDisabled, isProxyMode, signOut } from "../api";
 import { toast } from "../components/Toast";
 import { NamespacePicker as RichNamespacePicker } from "../components/NamespacePicker";
 // The shell evaluates what it shows. The two dialogs open on a click and the search box's
@@ -25,7 +25,8 @@ import { IconButton } from "../components/IconButton";
 import { Unavailable } from "../components/ui";
 import { Tip } from "../components/ui/Tooltip";
 import { useMedia } from "../lib/useMedia";
-import { canWrite, needsRole, useNamespaceRole } from "../lib/namespaceRole";
+import { NO_NAMESPACE_PICKED, canWrite, needsRole, useNamespaceRole } from "../lib/namespaceRole";
+import { isMemoryNamespace } from "../lib/namespace";
 import { MenuTrigger } from "../components/ui/Menu";
 import { forgetAssistantConversations } from "../lib/assistantStorage";
 import { openNewDialog, useNewDialogs } from "../lib/newDialogs";
@@ -47,7 +48,8 @@ import { AssistantLauncher } from "./AssistantLauncher";
  * (layout/AssistantLauncher.tsx). "New" shows its word from lg and below it its icon with a
  * tooltip; below md it is in the More sheet instead (layout/MobileMore.tsx), whose dialogs
  * the header still mounts. It is disabled with a tooltip when the caller's role on the
- * namespace is viewer.
+ * namespace is viewer, or when no namespace is picked, and not drawn on a code or tracker
+ * namespace.
  */
 export function Header() {
   const whoami = useStore((s) => s.whoami);
@@ -65,9 +67,28 @@ export function Header() {
   useEffect(() => {
     if (libraryElsewhere) useNewDialogs.setState({ document: false });
   }, [libraryElsewhere]);
+  // Both dialogs add to the picked namespace, and only a memory namespace takes them: no code
+  // or tracker namespace takes a memory from the dashboard, a repository adds its documents
+  // from its card, and a tracker namespace holds none. New is not drawn on one; a Back to
+  // one, or to no pick, closes them.
+  const myNamespaces = useStore((s) => s.myNamespaces);
+  const namespace = identity?.namespace;
+  const takesNew = isMemoryNamespace(namespace ?? "", myNamespaces);
+  useEffect(() => {
+    if (!takesNew) useNewDialogs.setState({ memory: false, document: false });
+  }, [takesNew]);
   const [mobileSearch, setMobileSearch] = useState(false);
   const role = useNamespaceRole(identity?.namespace);
-  const readOnly = !canWrite(role);
+  // New adds to the picked namespace: with none picked there is nowhere to add.
+  const newReason = !identity?.namespace
+    ? NO_NAMESPACE_PICKED
+    : canWrite(role)
+      ? null
+      : needsRole("writer", identity.namespace);
+
+  const authOff = isAuthDisabled();
+  // With auth off nobody signs in: the page acts as the server's single user.
+  const who = authOff ? "Sign-in is off. Acting as" : "Signed in as";
 
   const onLogout = () => {
     const out = signOut();
@@ -78,7 +99,7 @@ export function Header() {
   };
 
   return (
-    <header className="min-h-14 border-b border-border bg-surface flex flex-wrap md:flex-nowrap items-center gap-x-2 gap-y-1.5 md:gap-3 px-3 py-2 md:px-5 md:py-0 shrink-0">
+    <header className="workspace-header min-h-14 border-b border-border flex flex-wrap md:flex-nowrap items-center gap-x-2 gap-y-1.5 md:gap-3 px-3 py-2 md:px-5 md:py-0 shrink-0">
       {/* Left cluster — namespace context. Capped so a long namespace truncates
           instead of squeezing the search. */}
       {/* On a phone it takes the room the actions leave (a basis of 0, so the row never
@@ -123,22 +144,16 @@ export function Header() {
 
         {identity &&
           newShown &&
-          (readOnly ? (
-            <DisabledNew reason={needsRole("writer", identity.namespace)} />
+          (takesNew || !namespace) &&
+          (newReason ? (
+            <DisabledNew reason={newReason} />
           ) : (
             <Menu
               label="New"
               // Icon-only below lg: the tooltip names it there, as every icon button's does.
               tip={newWorded ? undefined : "New"}
               trigger={
-                // A tooltip that only repeats the name is not read again as its description.
-                <Button
-                  type="secondary"
-                  htmlType="button"
-                  iconLeft="plus"
-                  aria-label="New"
-                  aria-describedby={undefined}
-                >
+                <Button type="secondary" htmlType="button" iconLeft="plus" aria-label="New">
                   <NewLabel />
                 </Button>
               }
@@ -158,8 +173,9 @@ export function Header() {
 
         {/* A dialog is mounted while it is open. Mounted closed, its hooks and
             element tree would run on every page's boot — about 42 ms of main
-            thread at 4x CPU for nothing on the screen. */}
-        {identity && addMemOpen && (
+            thread at 4x CPU for nothing on the screen. Each adds to the picked namespace,
+            so with none picked neither mounts. */}
+        {identity?.namespace && addMemOpen && (
           <Suspense fallback={null}>
             <AddMemoryDialog
               open={addMemOpen}
@@ -169,7 +185,7 @@ export function Header() {
             />
           </Suspense>
         )}
-        {identity && addDocOpen && (
+        {identity?.namespace && addDocOpen && (
           <Suspense fallback={null}>
             <AddDocumentDialog
               open={addDocOpen}
@@ -189,7 +205,7 @@ export function Header() {
 
         {whoami && (
           <Menu
-            label={`Signed in as ${whoami.subject}, org ${whoami.org}`}
+            label={`${who} ${whoami.subject}, org ${whoami.org}`}
             trigger={
               <button
                 type="button"
@@ -197,8 +213,9 @@ export function Header() {
                 className="inline-flex items-center gap-2 h-8 pl-1 pr-2 rounded-sm hover:bg-surface-2 data-[state=open]:bg-surface-2 transition-colors"
               >
                 <Avatar text={(whoami.subject || "?").charAt(0)} aria-hidden="true" />
-                <span className="text-sm text-text hidden lg:inline truncate max-w-[140px]" aria-hidden="true">
-                  {whoami.subject}
+                <span className="hidden xl:grid min-w-0 max-w-32 text-left" aria-hidden="true">
+                  <span className="truncate text-xs font-medium text-text">{whoami.subject}</span>
+                  <span className="truncate text-xs text-text-muted">{whoami.org}</span>
                 </span>
               </button>
             }
@@ -206,7 +223,7 @@ export function Header() {
             {/* No menu item, so a screen reader in the menu never reads it: the menu's name says it. */}
             <Dropdown.Group aria-hidden="true">
               <div className="px-4 py-2">
-                <div className="text-xs text-text-muted">Signed in as</div>
+                <div className="text-xs text-text-muted">{who}</div>
                 <div className="text-sm font-medium text-text truncate">{whoami.subject}</div>
                 <div className="text-xs text-text-muted mt-0.5 truncate">{whoami.org}</div>
               </div>
@@ -214,7 +231,8 @@ export function Header() {
             <Dropdown.Item onSelect={() => useStore.getState().setView("setup")}>
               <ItemLabel icon="gear">Settings</ItemLabel>
             </Dropdown.Item>
-            {!isProxyMode() && (
+            {/* With auth off there is no session to end: boot signed out any stored token. */}
+            {!isProxyMode() && !authOff && (
               <Dropdown.Item onSelect={onLogout}>
                 <ItemLabel icon="slide-out">Sign out</ItemLabel>
               </Dropdown.Item>
@@ -242,8 +260,9 @@ function Menu({
   return (
     <Dropdown modal={false}>
       {/* One tree with or without a tip, so a change of width keeps the trigger (and its
-          focus); MenuTrigger keeps its own open state under the tooltip's. */}
-      <Tip content={tip ?? label} disabled={!tip}>
+          focus); MenuTrigger keeps its own open state under the tooltip's. The tip only
+          names a trigger that shows no word: it is not read again. */}
+      <Tip content={tip ?? label} disabled={!tip} describes={false}>
         <MenuTrigger>{trigger}</MenuTrigger>
       </Tip>
       {/* Radix names the menu after its trigger with aria-labelledby, which outranks
@@ -266,7 +285,7 @@ function ItemLabel({ icon, children }: { icon: IconName; children: ReactNode }) 
   );
 }
 
-/** "New" for a read-only role: unavailable, with the reason. */
+/** "New" for a read-only role, or with no namespace picked: unavailable, with the reason. */
 function DisabledNew({ reason }: { reason: string }) {
   return (
     <Unavailable reason={reason}>

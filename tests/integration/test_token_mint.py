@@ -7,7 +7,10 @@ it with every MCP client's setup and where its unaddressed calls save.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
+import subprocess
 import sys
 import time
 import uuid
@@ -20,19 +23,12 @@ import jwt as pyjwt
 import pytest
 
 from tests.integration._eventually import eventually
-from tests.integration._resources import unique_org
+from tests.integration._resources import auth_on, unique_org
 from tests.integration.test_mcp import _post as _mcp_post
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "sdk" / "python"))
 sys.path.insert(0, str(ROOT))
-
-
-async def _auth_on(control_plane_url: str) -> bool:
-    """Whether the server checks bearers: a read route answers 401 without one."""
-    async with httpx.AsyncClient(base_url=control_plane_url, timeout=10.0) as c:
-        r = await c.get("/v1/me/service_accounts")
-    return r.status_code == 401
 
 
 async def _post(control_plane_url: str, token: str | None, body: dict) -> httpx.Response:
@@ -116,7 +112,7 @@ async def test_a_default_token_reads_everything_and_carries_every_client_setup(
     # the person's own with login; single-user mode names the one it serves,
     # which the test grants them too.
     shown = body["saves_to"]
-    if await _auth_on(control_plane_url):
+    if await auth_on(control_plane_url):
         assert shown == personal
     _grant_writer(ch_client, org, shown, person, revoke=False)
     try:
@@ -148,6 +144,49 @@ async def test_a_default_token_reads_everything_and_carries_every_client_setup(
     # Saved to the person's token list under its own subject.
     assert decoded["sub"] == body["sa_subject"] and decoded["sub"].startswith(f"sa:{body['name']}-")
     assert decoded["org"] == org and decoded["namespaces"] == ["*"]
+
+
+def _mint_cli(home: Path, org: str, namespaces: str, saves_to: str) -> Any:
+    """`loom mint-token --saves-to` as an operator runs it, on the suite's ClickHouse and
+    signing key. An empty home: no sign-in or settings file of this machine reaches it."""
+    command = [sys.executable, "-m", "server.cli", "mint-token", "--org", org]
+    command += ["--subject", f"sa:mint-{uuid.uuid4().hex[:8]}", "--ttl-days", "1"]
+    command += ["--namespaces", namespaces, "--roles", "writer", "--saves-to", saves_to]
+    return subprocess.run(
+        command,
+        env={**os.environ, "HOME": str(home)},
+        capture_output=True,
+        text=True,
+        cwd=ROOT,
+        timeout=120,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("ch_target_required")  # the CLI reads LOOM_CH_* itself
+async def test_a_minted_tokens_write_with_no_namespace_lands_in_the_named_one(
+    control_plane_url: str, tmp_path: Path
+) -> None:
+    """`loom mint-token --saves-to` signs the claim the server reads: the token lists two
+    namespaces and its write that names none lands in the second, the one the flag names."""
+    org = unique_org("mint")
+    bot, team = f"bot-{uuid.uuid4().hex[:8]}", f"team-{uuid.uuid4().hex[:8]}"
+    minted = await asyncio.to_thread(_mint_cli, tmp_path, org, f"{bot},{team}", team)
+    assert minted.returncode == 0, minted.stderr
+    token = minted.stdout.strip()
+    decoded = pyjwt.decode(token, options={"verify_signature": False})
+    assert decoded["saves_to"] == team and decoded["namespaces"] == [bot, team]
+
+    # A namespace outside the list: refused before anything is signed.
+    outside = f"other-{uuid.uuid4().hex[:8]}"
+    refused = await asyncio.to_thread(_mint_cli, tmp_path, org, f"{bot},{team}", outside)
+    assert refused.returncode == 2, refused.stderr
+    assert refused.stdout == ""
+    assert refused.stderr.startswith("  ✗ --saves-to") and outside in refused.stderr
+
+    if not await auth_on(control_plane_url):
+        pytest.skip("the server reads no bearer: a token's claims place no write")
+    await _assert_unaddressed_write_lands_in(control_plane_url, token, team)
 
 
 def _save_default(ch_client: Any, org: str, subject: str, namespace: str) -> None:
@@ -242,7 +281,7 @@ async def test_the_mint_requires_auth(control_plane_url: str) -> None:
     """When auth_required=True and no token is presented, return 401."""
     # Ask the server, not the process env: single-user mode skips the bearer check
     # even with LOOM_AUTH_REQUIRED=true. With auth off this POST would mint a token.
-    if not await _auth_on(control_plane_url):
+    if not await auth_on(control_plane_url):
         pytest.skip(
             "server isn't enforcing auth; set LOOM_AUTH_REQUIRED=true AND "
             "LOOM_IDENTITY_PROVIDER=trust-network to exercise this path"
@@ -275,7 +314,7 @@ async def test_a_restricted_namespace_beside_star_reads_at_the_persons_grant(
     refuses."""
     from server.auth.jwt import mint_token
 
-    if not await _auth_on(control_plane_url):
+    if not await auth_on(control_plane_url):
         pytest.skip("server runs with auth off: every namespace is readable")
     org = unique_org("mintr")
     person, other = f"mint-{uuid.uuid4().hex[:8]}", f"mint-{uuid.uuid4().hex[:8]}"
@@ -365,7 +404,7 @@ async def test_personal_agent_mint_preserves_its_real_row_and_revocation(
                 "creator": "another-person",
             },
         )
-        if not await _auth_on(control_plane_url):
+        if not await auth_on(control_plane_url):
             assert response.status_code == 403
             assert _personal_token_row(ch_client, org, name) is None
             return

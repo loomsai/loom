@@ -15,7 +15,12 @@ import pytest
 
 from server.settings import settings
 
-pytestmark = pytest.mark.usefixtures("ch_target_required")
+pytestmark = [
+    pytest.mark.usefixtures("ch_target_required"),
+    pytest.mark.lite_differs(
+        "stands a second ClickHouse user with another time zone in for a server; chDB has one user"
+    ),
+]
 
 _USER = "tz_probe"
 _PASSWORD = "tz-probe-password"

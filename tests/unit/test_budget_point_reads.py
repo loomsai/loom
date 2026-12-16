@@ -8,7 +8,9 @@ from typing import Any
 
 import pytest
 
+from server.core.ttl_cache import clear_all
 from server.observability import budget
+from tests.unit.budget_fake import spend_rows
 
 
 class _CH:
@@ -16,13 +18,12 @@ class _CH:
         self.cap, self.spent, self.boom = cap, spent, boom
         self.statements: list[str] = []
 
-    async def query_one(self, sql: str, params: dict[str, Any]) -> dict[str, Any] | None:
+    async def query_all(self, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
         if self.boom:
             raise RuntimeError("ch down")
         self.statements.append(sql)
-        if "daily_cost_cap_usd" in sql:
-            return None if self.cap is None else {"daily_cost_cap_usd": self.cap}
-        return {"spent": self.spent}
+        policy = None if self.cap is None else {"daily_cost_cap_usd": self.cap}
+        return spend_rows(("o", "n"), params, policy=policy, ops={"": self.spent})
 
 
 def _read(monkeypatch: pytest.MonkeyPatch, ch: _CH, default_cap: float) -> tuple[bool, float]:
@@ -30,15 +31,17 @@ def _read(monkeypatch: pytest.MonkeyPatch, ch: _CH, default_cap: float) -> tuple
 
     monkeypatch.setattr("server.core.ch.get_client", lambda: ch)
     monkeypatch.setattr(settings, "default_daily_cost_cap_usd", default_cap)
+    clear_all()  # each pair of checks reads as a new process does
     over = asyncio.run(budget.namespace_over_cap("o", "n"))
     ratio = asyncio.run(budget.namespace_budget_ratio("o", "n"))
     return over, ratio
 
 
-def test_uncapped_reads_no_spend(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_caps_and_the_spend_are_one_statement(monkeypatch: pytest.MonkeyPatch) -> None:
     ch = _CH(cap=0.0, spent=99.0)
     assert _read(monkeypatch, ch, default_cap=0.0) == (False, 0.0)
-    assert not any("agent_events" in s for s in ch.statements)
+    [sql] = ch.statements
+    assert "FROM loom.namespaces FINAL" in sql and "FROM loom.agent_spend_hourly" in sql
 
 
 def test_namespace_cap_wins_over_the_default(monkeypatch: pytest.MonkeyPatch) -> None:

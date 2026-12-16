@@ -1,17 +1,21 @@
 import { describe, expect, it } from "vitest";
-import type { MyNamespaceEntry } from "../api";
+import type { MyNamespaceEntry, WhoAmI } from "../api";
 import {
+  claimStanding,
   canReadNamespace,
   deepLinkNamespace,
   isMemoryNamespace,
+  isOwnPlace,
   isPersonalNamespace,
   isSelectableNamespace,
+  landableClaims,
   landingNamespace,
   landingTarget,
   needsMemoryNamespace,
   reachableNamespaces,
   referenceNamespaces,
   WILDCARD_NAMESPACE,
+  withReached,
 } from "./namespace";
 
 // The landing rule: saved pick if reachable → the user's own namespace → the first real
@@ -45,6 +49,13 @@ describe("landingNamespace: the saved pick wins when it is still reachable", () 
 
   it("ignores a saved pick the user can no longer reach", () => {
     expect(landingNamespace("gone", ["team-b"], [])).toBe("team-b");
+  });
+
+  it("lands on no claim list_mine leaves out: a soft-deleted namespace a sign-in names for its take-back", () => {
+    const mine = [entry("team-b", { role: "jwt" })];
+    const claims = landableClaims(["vault", "team-b"], mine);
+    expect(claims).toEqual(["team-b"]);
+    expect(landingNamespace("vault", claims, mine)).toBe("team-b");
   });
 });
 
@@ -258,7 +269,16 @@ describe("deepLinkNamespace: an explicit path keeps its view and takes the names
   });
 
   it("a memory view with a code/QA-only token gets no namespace — it renders its own empty state", () => {
-    for (const v of ["memories", "recall", "profile", "knowledge", "sharing", "sessions", "runs"] as const) {
+    for (const v of [
+      "memories",
+      "recall",
+      "copy-rules",
+      "profile",
+      "knowledge",
+      "sharing",
+      "sessions",
+      "runs",
+    ] as const) {
       expect(needsMemoryNamespace(v)).toBe(true);
       expect(deepLinkNamespace(v, null, claims, codeTrackerOnly)).toBeNull();
     }
@@ -284,6 +304,16 @@ describe("isMemoryNamespace: what a memory view may read from", () => {
     expect(isMemoryNamespace("team", mine)).toBe(true);
     expect(isMemoryNamespace("unlisted", mine)).toBe(true);
     expect(isMemoryNamespace("anything", null)).toBe(true);
+  });
+});
+
+describe("withReached: the membership rows plus the namespaces platform reach opened", () => {
+  it("appends the reached rows the membership rows do not name, and returns the rows themselves when none", () => {
+    const rows = [admin("team"), entry("asked", { status: "pending", pending_role: null })];
+    const reached = entry("other", { role: "jwt" });
+    // A pending request's row keeps its place: its kind is the server's.
+    expect(withReached(rows, [reached, entry("asked", { role: "jwt" })])).toEqual([...rows, reached]);
+    expect(withReached(rows, [])).toBe(rows);
   });
 });
 
@@ -320,6 +350,31 @@ describe("isPersonalNamespace: the auto-claimed personal-<subject> row", () => {
   });
 });
 
+describe("isOwnPlace: a person's own namespace, by the server's rule", () => {
+  it.each([
+    ["personal-alice", undefined],
+    ["col-me-0a1b2c3d", undefined],
+    ["u-alice-0a1b2c3d", undefined],
+    ["u-alice-0a1b2c3d-2", undefined],
+    ["u-alice-0a1b2c3d-9f8e7d6c", undefined],
+    // Claimed at signup: the registry row names the namespace itself as its owner.
+    ["alice-notes", "alice-notes"],
+  ])("%s owned by %s is one", (namespace, owner) => {
+    expect(isOwnPlace(namespace, owner)).toBe(true);
+  });
+
+  it.each([
+    ["team", "owner@example.com"],
+    ["team", undefined],
+    // Not the single sign-on form: no 8 hex digits, or a suffix outside it.
+    ["u-boat", undefined],
+    ["u-alice-0a1b2c3d-7", undefined],
+    ["menu-alice-0a1b2c3d", undefined],
+  ])("%s owned by %s is not", (namespace, owner) => {
+    expect(isOwnPlace(namespace, owner)).toBe(false);
+  });
+});
+
 describe("a collection is never a namespace the header holds", () => {
   const COLLECTION = (namespace: string, over: Partial<MyNamespaceEntry> = {}) =>
     admin(namespace, { kind: "collection", ...over });
@@ -343,6 +398,43 @@ describe("a collection is never a namespace the header holds", () => {
     expect(landingTarget(null, [], [COLLECTION("col-a", { role: "viewer" })])).toEqual({
       view: "setup",
       namespace: null,
+    });
+  });
+});
+
+describe("claimStanding: whether a grant row caps what the token reaches", () => {
+  const who = (namespaces: string[], extra: Partial<WhoAmI> = {}): WhoAmI => ({
+    authenticated: true,
+    subject: "alice",
+    org: "dev",
+    namespaces,
+    ...extra,
+  });
+
+  it("a person's token that names the namespace is capped by a row there; one that does not is not", () => {
+    expect(claimStanding(who(["team"]), "team")).toEqual({ claimed: true, uncapped: false });
+    expect(claimStanding(who(["other"]), "team")).toEqual({ claimed: false, uncapped: false });
+    expect(claimStanding(null, "team")).toEqual({ claimed: false, uncapped: false });
+  });
+
+  it("a `*` claim reaches what it does not name uncapped, and is capped where it names it", () => {
+    expect(claimStanding(who(["*"]), "team")).toEqual({ claimed: false, uncapped: true });
+    expect(claimStanding(who(["*", "team"]), "team")).toEqual({ claimed: true, uncapped: false });
+  });
+
+  it.each([
+    ["platform authority", { roles: ["platform_admin"] }],
+    // A delegated token always, and an inheriting account's where its own row grants nothing live.
+    ["a service account, which may read through its creator's grant", { subject: "sa:bot", is_service_account: true }],
+  ])("%s is uncapped and never claimed", (_, extra) => {
+    expect(claimStanding(who(["team"], extra), "team")).toEqual({ claimed: false, uncapped: true });
+  });
+
+  it("a person's token is capped whatever its `sa` claim says, as `loom mint-token` sets it", () => {
+    // The server reads a creator only for an `sa:` subject (`service_accounts.read_sa_creator`).
+    expect(claimStanding(who(["team"], { is_service_account: true }), "team")).toEqual({
+      claimed: true,
+      uncapped: false,
     });
   });
 });

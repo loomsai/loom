@@ -332,6 +332,7 @@ async def test_an_open_run_stamps_writes_and_leaves_reads_unfiltered() -> None:
             "memory.set": {"version": 1},
             "memory.search": {"results": []},
             "memory.ask": {"answer": "", "abstained": True},
+            "memory.promote": {"shared_memory_key": "k1"},
             "run.complete": {"run_id": "r1", "status": "completed"},
         }
     )
@@ -340,14 +341,16 @@ async def test_an_open_run_stamps_writes_and_leaves_reads_unfiltered() -> None:
     await c.set("k1", "v")
     await c.search("q")
     await c.ask("q")
+    await c.call("memory.promote", {"memory_key": "k1"})
     assert t.payloads("memory.set")[0]["run_id"] == "r1"
     assert "run_id" not in t.payloads("memory.search")[0]
     assert "run_id" not in t.payloads("memory.ask")[0]
-    # The reads are labelled with the run instead, so the ledger counts them.
+    # Every call is labelled with the run, so the ledger counts the reads and names the
+    # run on an op with no `run_id` field (memory.promote), whose body run_id the server drops.
     by_op = {call[0]: h for call, h in zip(t.calls, t.headers, strict=True)}
-    assert by_op["/v1/memory.search"] == {"X-Loom-Run-Id": "r1"}
-    assert by_op["/v1/memory.ask"] == {"X-Loom-Run-Id": "r1"}
-    assert by_op["/v1/memory.set"] == {}
+    assert by_op["/v1/run.begin"] == {}
+    for op in ("memory.search", "memory.ask", "memory.set", "memory.promote"):
+        assert by_op[f"/v1/{op}"] == {"X-Loom-Run-Id": "r1"}, op
     r = await c.run_complete(memories_used=["k1"], outcome="positive")
     assert r.ok and c.run_id is None
     p = t.payloads("run.complete")[0]
@@ -357,7 +360,7 @@ async def test_an_open_run_stamps_writes_and_leaves_reads_unfiltered() -> None:
 
 
 async def test_an_injected_transport_without_extra_headers_still_works() -> None:
-    """The label goes only on a recall read under an open run; every other call keeps the
+    """The label goes only on a call under an open run; every other call keeps the
     plain `post_with_meta` signature a caller's own transport may have."""
 
     class _Plain:

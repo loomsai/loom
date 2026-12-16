@@ -28,6 +28,7 @@ from server.transport.mcp_config import (
     protocol_version_supported,
     requested_meta_version,
 )
+from tests.unit._mcp_request import handle_request
 
 META = "io.modelcontextprotocol/protocolVersion"
 
@@ -41,7 +42,13 @@ def _client(monkeypatch: pytest.MonkeyPatch):
 
     monkeypatch.setattr(settings, "identity_provider", "single-user")
 
-    async def _instr(auth: Any, toolset: str | None = None) -> str:
+    async def _instr(
+        auth: Any,
+        toolset: str | None = None,
+        *,
+        schema_profile: str | None = None,
+        client_name: str | None = None,
+    ) -> str:
         return "PRIMER"
 
     monkeypatch.setattr(mcp, "_initialize_instructions", _instr)
@@ -91,27 +98,37 @@ def test_requested_meta_version_reads_only_the_documented_key() -> None:
 
 
 def test_initialize_echoes_the_clients_version_when_served(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def _instr(auth: Any, toolset: str | None = None) -> str:
+    async def _instr(
+        auth: Any,
+        toolset: str | None = None,
+        *,
+        schema_profile: str | None = None,
+        client_name: str | None = None,
+    ) -> str:
         return ""
 
     monkeypatch.setattr(mcp, "_initialize_instructions", _instr)
     for v in MCP_SUPPORTED_PROTOCOL_VERSIONS:
-        resp = asyncio.run(
-            mcp._handle_request(_rpc("initialize", {"protocolVersion": v}), auth=None)
-        )
+        resp = asyncio.run(handle_request(_rpc("initialize", {"protocolVersion": v}), auth=None))
         assert resp["result"]["protocolVersion"] == v, v
 
 
 def test_initialize_answers_the_latest_served_version_to_an_unknown_one(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def _instr(auth: Any, toolset: str | None = None) -> str:
+    async def _instr(
+        auth: Any,
+        toolset: str | None = None,
+        *,
+        schema_profile: str | None = None,
+        client_name: str | None = None,
+    ) -> str:
         return ""
 
     monkeypatch.setattr(mcp, "_initialize_instructions", _instr)
     for v in ("2026-07-28", "1.0.0", None):
         params: dict[str, Any] = {} if v is None else {"protocolVersion": v}
-        resp = asyncio.run(mcp._handle_request(_rpc("initialize", params), auth=None))
+        resp = asyncio.run(handle_request(_rpc("initialize", params), auth=None))
         assert resp["result"]["protocolVersion"] == MCP_PROTOCOL_VERSION, v
 
 
@@ -121,12 +138,18 @@ def test_initialize_answers_the_latest_served_version_to_an_unknown_one(
 def test_discover_lists_served_versions_capabilities_identity_and_instructions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def _instr(auth: Any, toolset: str | None = None) -> str:
+    async def _instr(
+        auth: Any,
+        toolset: str | None = None,
+        *,
+        schema_profile: str | None = None,
+        client_name: str | None = None,
+    ) -> str:
         return "SESSION-START-PRIMER"
 
     monkeypatch.setattr(mcp, "_initialize_instructions", _instr)
     resp = asyncio.run(
-        mcp._handle_request(_rpc("server/discover", {"_meta": {META: "2026-07-28"}}), auth=None)
+        handle_request(_rpc("server/discover", {"_meta": {META: "2026-07-28"}}), auth=None)
     )
     r = resp["result"]
     assert r["resultType"] == "complete"
@@ -142,12 +165,18 @@ def test_discover_is_answered_whatever_version_the_probe_names(
 ) -> None:
     """The probe exists to be answered before the client has picked a version."""
 
-    async def _boom(auth: Any, toolset: str | None = None) -> str:
+    async def _boom(
+        auth: Any,
+        toolset: str | None = None,
+        *,
+        schema_profile: str | None = None,
+        client_name: str | None = None,
+    ) -> str:
         raise RuntimeError("CH down")
 
     monkeypatch.setattr(mcp, "_initialize_instructions", _boom)
     resp = asyncio.run(
-        mcp._handle_request(_rpc("server/discover", {"_meta": {META: "2099-01-01"}}), auth=None)
+        handle_request(_rpc("server/discover", {"_meta": {META: "2099-01-01"}}), auth=None)
     )
     assert "error" not in resp
     assert "instructions" not in resp["result"]  # render failure is non-fatal
@@ -161,9 +190,7 @@ def test_unserved_meta_version_gets_the_recognised_modern_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     resp = asyncio.run(
-        mcp._handle_request(
-            _rpc("tools/list", {"_meta": {META: "2026-07-28"}}, rid="d-1"), auth=None
-        )
+        handle_request(_rpc("tools/list", {"_meta": {META: "2026-07-28"}}, rid="d-1"), auth=None)
     )
     err = resp["error"]
     assert resp["id"] == "d-1"
@@ -175,9 +202,7 @@ def test_unserved_meta_version_gets_the_recognised_modern_error(
 
 
 def test_served_meta_version_is_served(monkeypatch: pytest.MonkeyPatch) -> None:
-    resp = asyncio.run(
-        mcp._handle_request(_rpc("ping", {"_meta": {META: "2025-11-25"}}), auth=None)
-    )
+    resp = asyncio.run(handle_request(_rpc("ping", {"_meta": {META: "2025-11-25"}}), auth=None))
     assert resp == {"jsonrpc": "2.0", "id": 1, "result": {}}
 
 
@@ -221,18 +246,18 @@ def test_header_check_precedes_auth_and_keeps_the_frame_id_a_string_or_number(
 def test_list_results_carry_cache_hints_and_the_primer_is_private(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    tools = asyncio.run(mcp._handle_request(_rpc("tools/list"), auth=None))["result"]
-    prompts = asyncio.run(mcp._handle_request(_rpc("prompts/list"), auth=None))["result"]
-    resources = asyncio.run(mcp._handle_request(_rpc("resources/list"), auth=None))["result"]
+    tools = asyncio.run(handle_request(_rpc("tools/list"), auth=None))["result"]
+    prompts = asyncio.run(handle_request(_rpc("prompts/list"), auth=None))["result"]
+    resources = asyncio.run(handle_request(_rpc("resources/list"), auth=None))["result"]
     for r in (tools, prompts, resources):
         assert r["cacheScope"] == "public" and r["ttlMs"] == 300_000
 
-    async def _primer(auth: Any, *, toolset: str | None = None) -> str:
+    async def _primer(auth: Any, **_selectors: Any) -> str:
         return "PRIMER"
 
     monkeypatch.setattr(mcp_primer, "_loom_primer_text", _primer)
     read = asyncio.run(
-        mcp._handle_request(
+        handle_request(
             _rpc("resources/read", {"uri": mcp_config._LOOM_PRIMER_RESOURCE_URI}), auth=None
         )
     )["result"]
@@ -240,8 +265,53 @@ def test_list_results_carry_cache_hints_and_the_primer_is_private(
     assert read["contents"][0]["text"] == "PRIMER"
 
 
+def test_a_listing_that_follows_the_repository_header_is_the_clients_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A `coding` connection whose URL asks for the compact profile lists less once
+    bound, so no shared cache keeps either answer. The listing of code tools alone
+    lists no prompt and no resource. A compact profile that is only the deployment's
+    default is not that listing."""
+    from server.code.domain.scope import reset_code_scope, set_code_scope
+    from server.settings import settings
+
+    def listed(method: str, profile: str | None) -> dict[str, Any]:
+        request = handle_request(_rpc(method), auth=None, toolset="coding", schema_profile=profile)
+        return asyncio.run(request)["result"]
+
+    lists = (("tools/list", "tools"), ("prompts/list", "prompts"), ("resources/list", "resources"))
+    for method, key in lists:
+        assert listed(method, "compact")["cacheScope"] == "private"
+        assert listed(method, "compact")[key]
+        assert listed(method, "standard")["cacheScope"] == "public"
+    bound = set_code_scope("acme/code-repo")
+    try:
+        for method, key in lists:
+            assert listed(method, "compact")["cacheScope"] == "private"
+            assert listed(method, "standard")["cacheScope"] == "public"
+            assert listed(method, "standard")[key]
+        assert listed("tools/list", "compact")["tools"]
+        assert listed("prompts/list", "compact")["prompts"] == []
+        assert listed("resources/list", "compact")["resources"] == []
+        monkeypatch.setattr(settings, "mcp_schema_profile", "compact")
+        for method, key in lists:
+            assert listed(method, None)["cacheScope"] == "public"
+            assert listed(method, None)[key]
+        names = {tool["name"] for tool in listed("tools/list", None)["tools"]}
+        assert {"loom_op", "loom_search", "loom_memory_set"} <= names
+    finally:
+        reset_code_scope(bound)
+    # A plugin connection's `tools/list` follows its `X-Loom-Tool-Loading` header; its
+    # prompts and resources follow the URL alone.
+    monkeypatch.setattr(settings, "mcp_schema_profile", "standard")
+    for profile in ("plugin", "plugin-code", "plugin-memory"):
+        assert listed("tools/list", profile)["cacheScope"] == "private"
+        assert listed("prompts/list", profile)["cacheScope"] == "public"
+        assert listed("resources/list", profile)["cacheScope"] == "public"
+
+
 def test_tools_list_order_is_deterministic() -> None:
-    a = asyncio.run(mcp._handle_request(_rpc("tools/list"), auth=None))["result"]["tools"]
-    b = asyncio.run(mcp._handle_request(_rpc("tools/list"), auth=None))["result"]["tools"]
+    a = asyncio.run(handle_request(_rpc("tools/list"), auth=None))["result"]["tools"]
+    b = asyncio.run(handle_request(_rpc("tools/list"), auth=None))["result"]["tools"]
     assert [t["name"] for t in a] == [t["name"] for t in b]
     assert len(a) == len({t["name"] for t in a})

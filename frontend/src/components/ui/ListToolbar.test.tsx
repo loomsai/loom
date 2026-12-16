@@ -59,6 +59,26 @@ describe("ListToolbar", () => {
     expect(screen.getByLabelText("Search memories")).toHaveFocus();
   });
 
+  // A bar of filters has no search to return to: its page says where that focus goes, and a
+  // filter that took it first would hold it.
+  it("leaves the focus to the page when a bar with no search loses its selection", () => {
+    const sel = (count: number) => ({ count, onClear: () => {}, actions: [] });
+    const filters = <button type="button">Newest first</button>;
+    const { rerender } = render(
+      <ListToolbar label="Order and count" search={false} selection={sel(2)}>
+        {filters}
+      </ListToolbar>,
+    );
+    screen.getByRole("button", { name: "Clear selection" }).focus();
+    rerender(
+      <ListToolbar label="Order and count" search={false} selection={sel(0)}>
+        {filters}
+      </ListToolbar>,
+    );
+    expect(screen.getByRole("button", { name: "Newest first" })).not.toHaveFocus();
+    expect(document.body).toHaveFocus();
+  });
+
   // Click UI Table's header checkbox: select every row on the page, mixed while some are.
   it("leads the selection with a select-all checkbox, mixed while some rows are selected", () => {
     const onToggleAll = vi.fn();

@@ -17,7 +17,7 @@ from server.operations.base import Operation
 from server.operations.registry import ALL_OPERATIONS
 from server.settings import settings
 
-_SERVED_WITH_THE_SWITCH_OFF = {"code.repo.remove"}
+_SERVED_WITH_THE_SWITCH_OFF = {"code.repo.remove", "code.repo.remove_all"}
 _CODE_OPS = sorted(
     (
         op

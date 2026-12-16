@@ -88,20 +88,29 @@ def test_admin_route_allows_admin_bearer(
 ) -> None:
     from server.insights.store import admin as admin_repo
 
+    read: list[list[str] | None] = []
+
     async def fake(
         since_seconds: int,
         limit: int,
         *,
+        orgs: list[str] | None = None,
         filters: dict[str, Any] | None = None,
         operator: bool = False,
     ) -> list[dict[str, Any]]:
+        read.append(orgs)
         return []
 
+    async def event_orgs(since_seconds: int) -> list[str]:
+        return ["dev"]
+
+    monkeypatch.setattr(admin_repo, "event_orgs", event_orgs)
     monkeypatch.setattr(admin_repo, "events_tail", fake)
     r = admin_client.post(
         "/v1/admin/events.tail", json={}, headers=_bearer(_mint(["platform_admin"]))
     )
     assert r.status_code == 200, r.text
+    assert read == [["dev"]]  # naming no org, it reads each org the admin passes in
 
 
 # --- MCP OAuth challenge: 401 + WWW-Authenticate so a native connector

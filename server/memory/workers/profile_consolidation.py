@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from server.core import ch as core_ch
+from server.core import org_registry
 from server.core.ch_params import fitting
 from server.identity.domain.read_scope import WHOLE_NAMESPACE
 from server.llm import client as llm_client
@@ -97,6 +98,13 @@ async def run_pass(
         # just-folded top identities every pass and never reach the rest.
         # `updated_at`, not `created_at`: a rewrite keeps the section's
         # creation time.
+        refused = await org_registry.work_refused()
+        if refused is None:  # a shut cell gate: nothing may be taken
+            return result
+        params: dict[str, Any] = {}
+        waiting = org_registry.ch_refused_sql(
+            "m.org", sorted(await customer.switched_off_orgs() | set(refused)), params, "off"
+        )
         held = fitting(sorted(_HELD.current()))  # one parameter, one form field
         held_sql = (
             "AND (m.org, m.namespace, m.user_id) NOT IN {held:Array(Tuple(String, String, String))}"
@@ -116,7 +124,7 @@ async def run_pass(
               AND m.memory_type IN {types:Array(String)}
               -- an org whose model calls are switched off waits, and takes no slot;
               -- so does an identity whose fold is held (`held`)
-              AND NOT has({off:Array(String)}, m.org) /*held*/
+              /*off*/ /*held*/
               AND (m.org, m.namespace, m.user_id) NOT IN (
                   SELECT org, namespace, user_id
                   FROM loom.memory FINAL
@@ -128,18 +136,18 @@ async def run_pass(
             HAVING n >= {minm:UInt32}
             ORDER BY n DESC
             LIMIT {lim:UInt32}
-            """.replace("/*held*/", held_sql),
+            """.replace("/*off*/", waiting).replace("/*held*/", held_sql),
             params={
+                **params,
                 "minm": int(cfg.min_memories),
                 "lim": int(max(1, cfg.max_identities_per_pass)) * _OVERFETCH,
                 "types": ["preference", "decision"],
                 "label": cfg.label,
                 "cool": int(max(0, cfg.cooldown_seconds)),
-                "off": sorted(await customer.switched_off_orgs()),
                 **({"held": held} if held else {}),
             },
         )
-        await _fold(ch, identities, cfg, result)
+        await _fold(ch, identities, cfg, result, refused)
         rec.outcome = {
             "identities_scanned": result.identities_scanned,
             "profiles_written": result.profiles_written,
@@ -153,6 +161,7 @@ async def _fold(
     identities: list[dict[str, Any]],
     cfg: ProfileConsolidationConfig,
     result: ProfileConsolidationResult,
+    refused: list[str],
 ) -> None:
     """Fold `identities` in their order until the pass's slots are spent. A held
     fold is no failure and takes no slot: the identity is left out of the next
@@ -161,6 +170,8 @@ async def _fold(
     for row in identities:
         if slots <= 0:
             break
+        if not org_registry.takes_work(str(row["org"]), refused):
+            continue
         result.identities_scanned += 1
         try:
             if await _consolidate_identity(ch, row, cfg):

@@ -20,8 +20,8 @@ import httpx
 import pytest
 
 from server.cli import cell as cell_cli
-from server.cli import cell_prepare
-from server.core import cell, cell_probe, instances, pg
+from server.cli import cell_control, cell_prepare
+from server.core import cell, cell_probe, deployment_config, instances, pg
 from server.core.ch import get_client
 from server.core.leases import LOCK_TABLE
 from server.core.schema import pg_migrate
@@ -75,14 +75,10 @@ async def stores(monkeypatch: pytest.MonkeyPatch):
             _live(live),
         )
         # The first cell's processes run without LOOM_CELL until attach.
-        await ch.insert(instances.CELL_TABLE, [{**instances.cell_row(), "cell": ""}])
+        await _beat({**instances.cell_row(), "cell": ""})
         yield ch, live
     finally:
         cell.set_deployment_id("")
-        await ch.execute(
-            f"ALTER TABLE {instances.CELL_TABLE} DELETE WHERE instance_id LIKE {{p:String}}",
-            {"p": instances.instance_id() + "%"},
-        )
         await ch.disconnect()
         await pg.close_pool()
         await directory.close()
@@ -90,9 +86,22 @@ async def stores(monkeypatch: pytest.MonkeyPatch):
         await drop_database(router_dsn, router_db)
 
 
+async def _beat(row: dict[str, Any]) -> None:
+    """A process's cell row in the cell's Postgres, as its beat writes it; the row goes
+    with the test's database."""
+    await pg.execute(
+        instances._UPSERT_CELL,
+        row["instance_id"],
+        row["cell"],
+        row["tenancy_mode"],
+        row["fingerprint"],
+    )
+
+
 def _live(ids: list[str]) -> Any:
     async def read_live(_ch: Any, *, all_deployments: bool = False) -> list[dict[str, Any]]:
-        return [{"instance_id": i} for i in ids]
+        keys_fp = deployment_config.fingerprints(settings)["keys_fp"]
+        return [{"instance_id": i, "keys_fp": keys_fp} for i in ids]
 
     return read_live
 
@@ -103,6 +112,7 @@ def _args(**over: Any) -> argparse.Namespace:
         "host": "LOOM.example",
         "credential_sha256": CREDENTIAL_SHA,
         "probe_url": "",
+        "upstream_url": None,
         "wait": 0,
         "router": "http://127.0.0.1:7900",
     }
@@ -194,14 +204,11 @@ async def test_the_first_cell_registers_and_writes_its_rows_once(stores, capsys)
     # Before attach the own row stands: a process on neither its current nor its next
     # (a configuration rolled out without `loom cell update`) is refused, nothing written.
     drifted = cell.as_value({**cell.mine(), "oidc_client_id": "drifted"})
-    await ch.insert(
-        instances.CELL_TABLE,
-        [{**instances.cell_row(), "fingerprint": json.dumps(drifted, sort_keys=True)}],
-    )
+    await _beat({**instances.cell_row(), "fingerprint": json.dumps(drifted, sort_keys=True)})
     with pytest.raises(cell_prepare.Refused, match="neither this cell's own row's current"):
         await _prepare(ch, _args(), _router_transport())
     assert (await _cell_rows())["current"] == reported
-    await ch.insert(instances.CELL_TABLE, [instances.cell_row()])
+    await _beat(instances.cell_row())
     # Once attach wrote the cell's fingerprint to the directory, a rerun writes the own row
     # from it, overwriting one that differs.
     import asyncpg
@@ -233,7 +240,7 @@ async def test_processes_that_disagree_write_no_row(stores) -> None:
     with pytest.raises(cell_prepare.Refused, match="no readable heartbeat row"):
         await _prepare(ch, _args(), _router_transport())
     theirs = {**instances.cell_row(), "instance_id": other}
-    await ch.insert(instances.CELL_TABLE, [{**theirs, "cell": "eu-2"}])
+    await _beat({**theirs, "cell": "eu-2"})
     with pytest.raises(cell_prepare.Refused, match="another LOOM_CELL"):
         await _prepare(ch, _args(), _router_transport())
     assert await directory.first_cell() is None
@@ -241,10 +248,7 @@ async def test_processes_that_disagree_write_no_row(stores) -> None:
     # to say (after attach, a rollout runs `current` and `next`), so the cell registers and
     # no row is written until they agree; a rerun then finishes.
     fields = {**cell.mine(), "oidc_client_id": "another-client"}
-    await ch.insert(
-        instances.CELL_TABLE,
-        [{**theirs, "fingerprint": json.dumps(cell.as_value(fields), sort_keys=True)}],
-    )
+    await _beat({**theirs, "fingerprint": json.dumps(cell.as_value(fields), sort_keys=True)})
     with pytest.raises(cell_prepare.Refused, match="different configurations"):
         await _prepare(ch, _args(), _router_transport())
     assert await _cell_rows() == {"first": None, "mode": None, "current": None, "next": None}
@@ -284,6 +288,8 @@ async def test_a_later_cell_registers_after_the_first_as_enforced(
         await pg.close_pool()
         monkeypatch.setattr(settings, "pg_dsn", later_dsn)
         monkeypatch.setattr(settings, "cell", "eu-2")
+        monkeypatch.setattr(settings, "public_base_url", "https://eu-2.loom.example")
+        monkeypatch.setattr(settings, "oauth_issuer", "https://eu-2.loom.example")
         await pg_migrate.migrate()
         later_id = f"dep-{uuid.uuid4().hex[:8]}"
         await pg.execute(
@@ -291,21 +297,20 @@ async def test_a_later_cell_registers_after_the_first_as_enforced(
             later_id,
         )
         cell.set_deployment_id(later_id)
-        await ch.insert(instances.CELL_TABLE, [instances.cell_row()])
+        await _beat(instances.cell_row())
         sha = hashlib.sha256(b"lcr_eu-2").hexdigest()
         args = _args(
             cell="eu-2",
             host="eu-2.loom.example",
             credential_sha256=sha,
             probe_url="http://eu-2.internal:7790",
+            upstream_url="http://eu-2.internal:7777",
         )
         # A live process without its LOOM_CELL: a later cell runs with it from its first
         # boot, so the router registers nothing.
         unset = instances.instance_id() + "-unset"
         live_ids.append(unset)
-        await ch.insert(
-            instances.CELL_TABLE, [{**instances.cell_row(), "instance_id": unset, "cell": ""}]
-        )
+        await _beat({**instances.cell_row(), "instance_id": unset, "cell": ""})
         with pytest.raises(cell_prepare.Refused, match="without its LOOM_CELL"):
             await _prepare(ch, args, transport)
         cells, _aliases = await directory.routing()
@@ -337,6 +342,14 @@ async def test_a_later_cell_registers_after_the_first_as_enforced(
             "next": None,
         }
         assert await _nonces_left(ch) == (0, 0)
+        prepared = await cell_control.request(
+            cell_cli.operator_router(args), args.cell, transport, "", method="GET"
+        )
+        local = await _cell_rows()
+        assert (prepared["current_fp"], prepared["next_fp"]) == (
+            local["current"],
+            local["next"],
+        )
     finally:
         await pg.close_pool()
         await drop_database(cell_dsn, later_db)
@@ -346,10 +359,10 @@ async def test_a_later_cell_registers_after_the_first_as_enforced(
 async def test_a_run_deletes_only_its_own_nonces(stores) -> None:
     """Another run that started meanwhile replaced them, and its probe still needs them."""
     ch, _live_ids = stores
-    mine, theirs = cell_prepare._new_nonces(), cell_prepare._new_nonces()
-    await cell_prepare._write_nonces(ch, mine)
-    await cell_prepare._write_nonces(ch, theirs)
-    await cell_prepare._delete_nonces(ch, mine)
+    mine, theirs = cell_prepare.new_nonces(), cell_prepare.new_nonces()
+    await cell_prepare.write_nonces(ch, mine)
+    await cell_prepare.write_nonces(ch, theirs)
+    await cell_prepare.delete_nonces(ch, mine)
     assert await cell_probe.nonces() == {**theirs, "bucket": None}
-    await cell_prepare._delete_nonces(ch, theirs)
+    await cell_prepare.delete_nonces(ch, theirs)
     assert await _nonces_left(ch) == (0, 0)

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, NamedTuple
 
 from server.core import pg
 from server.core.repo_base import _CHClient, _default_client
 from server.knowledge.domain.serving import Serving
+from server.knowledge.domain.source_bindings import WORKER_HISTORY
+from server.knowledge.domain.source_fields import DATE_KEY, dated_at
 from server.knowledge.store.pg_documents import decode_row
 
 # Content and arbitrary metadata are read only after admission, at the checked version.
@@ -36,21 +39,51 @@ _METADATA = (
 )
 
 
+# A worker row whose raw registration (`mcp_worker_source.encode_worker_source`) asks for an
+# owner-only copy; `decode_worker_source` still decides.
+_REGISTRATION = "JSONExtractString(config_json, 'worker_registration')"
+_COPIED_WORKER = (
+    f"(credential_mode = 'worker' AND JSONExtractString({_REGISTRATION}, 'mode') "
+    f"IN ('snapshot', 'selected_refresh') "
+    f"AND JSONExtractString({_REGISTRATION}, 'reader_policy') = 'owner_only')"
+)
+
+
+# The one key of a head's metadata read before admission: the source's date, for the
+# `dated_at` a ClickHouse row carries as a column (`metadata`).
+_PG_SOURCE_DATE = (
+    "CASE WHEN pg_input_is_valid(h.row ->> 'metadata', 'jsonb') "
+    f"THEN (h.row ->> 'metadata')::jsonb ->> '{DATE_KEY}' END"
+)
+
+
 class ReadHead(NamedTuple):
     row: dict[str, Any]
     serving: Serving
 
 
+def _dated(row: dict[str, Any], source_date: object) -> dict[str, Any]:
+    """A head's row with its `dated_at`; a row with no write time gets none."""
+    if isinstance(row.get("ingested_at"), datetime):
+        row["dated_at"] = dated_at(source_date, row["ingested_at"])
+    return row
+
+
 async def active_sources(
-    org: str, namespaces: list[str], *, ch: _CHClient | None = None
+    org: str, namespaces: list[str], *, workers: bool = False, ch: _CHClient | None = None
 ) -> list[dict[str, Any]]:
+    """The active mirrored registrations; with `workers`, the worker rows whose stored
+    registration names an owner-only copy mode too, which the caller decodes before it
+    trusts one. A live worker row has no copy, so it is left out here."""
     if not namespaces:
         return []
+    native = f"NOT {WORKER_HISTORY}"
+    rows = f"({native} OR {_COPIED_WORKER})" if workers else native
     return await (ch or _default_client()).query_all(
-        "SELECT namespace, name, credential_mode, toString(source_id) AS source_id "
-        "FROM loom.knowledge_sources FINAL "
+        "SELECT namespace, name, credential_mode, toString(source_id) AS source_id, "
+        "owner_subject FROM loom.knowledge_sources FINAL "
         "WHERE org = {org:String} AND namespace IN {names:Array(String)} "
-        "AND active AND access = 'mirrored' ORDER BY namespace, name",
+        f"AND active AND access = 'mirrored' AND {rows} ORDER BY namespace, name",
         params={"org": org, "names": sorted(set(namespaces))},
     )
 
@@ -61,7 +94,8 @@ async def listings(
     if not pairs:
         return []
     return await (ch or _default_client()).query_all(
-        "SELECT namespace, source_id, started_at FROM loom.knowledge_source_listings FINAL "
+        "SELECT namespace, source_id, started_at, crawl_generation "
+        "FROM loom.knowledge_source_listings FINAL "
         "WHERE org = {org:String} AND (namespace, source_id) "
         "IN {pairs:Array(Tuple(String, String))} "
         "LIMIT {limit:UInt32}",
@@ -75,7 +109,7 @@ async def metadata(
     if not pairs:
         return []
     return await (ch or _default_client()).query_all(
-        f"SELECT {', '.join(_METADATA)} FROM loom.documents FINAL "
+        f"SELECT {', '.join(_METADATA)}, dated_at FROM loom.documents FINAL "
         "WHERE org = {org:String} AND (namespace, source_uri) "
         "IN {pairs:Array(Tuple(String, String))} "
         "LIMIT {limit:UInt32}",
@@ -104,7 +138,8 @@ async def heads(org: str, pairs: list[tuple[str, str]]) -> dict[tuple[str, str],
     fields = ", ".join(f"'{col}', h.row -> '{col}'" for col in _METADATA)
     rows = await pg.fetch(
         f"SELECT h.namespace, h.source_uri, jsonb_build_object({fields}) AS row, "
-        "h.deleted, h.revision, h.chunks_revision, h.chunks_version "
+        "h.deleted, h.revision, h.chunks_revision, h.chunks_version, "
+        f"{_PG_SOURCE_DATE} AS source_date "
         "FROM loom.knowledge_heads h "
         "JOIN unnest($2::text[], $3::text[]) AS s(namespace, source_uri) "
         "ON (h.namespace, h.source_uri) = (s.namespace, s.source_uri) WHERE h.org = $1",
@@ -114,7 +149,7 @@ async def heads(org: str, pairs: list[tuple[str, str]]) -> dict[tuple[str, str],
     )
     return {
         (str(r["namespace"]), str(r["source_uri"])): ReadHead(
-            decode_row(r["row"]),
+            _dated(decode_row(r["row"]), r["source_date"]),
             Serving(
                 bool(r["deleted"]),
                 int(r["revision"]),

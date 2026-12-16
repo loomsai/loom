@@ -15,13 +15,14 @@ import { Loading, PageHeader } from "../components/ui";
 import { BusyButton } from "../components/ui/BusyButton";
 import { ListState } from "../components/ui/ListState";
 import { SectionHeading } from "../components/ui/SectionHeading";
+import { Unavailable } from "../components/ui/Unavailable";
 import { PageContainer } from "../layout/PageContainer";
-import { canCallOwnConnections } from "../lib/canCall";
 import { useAbortableEffect, useMounted } from "../lib/hooks";
 import { goToConnectionConsent } from "../lib/navigation";
 import { urlParam, useStore } from "../lib/state";
-
-const LABELS: Record<ConnectionKind, string> = { gdrive: "Google Drive", notion: "Notion", linear: "Linear" };
+import { PROVIDER_LABELS } from "../lib/connections";
+import { canCallOwnConnections } from "../lib/ownConnections";
+import { isAuthDisabled } from "../api";
 
 export function ConnectedAccounts() {
   const whoami = useStore((s) => s.whoami);
@@ -48,7 +49,9 @@ export function ConnectedAccounts() {
         <OwnConnections key={JSON.stringify([org, whoami.subject])} org={org} subject={whoami.subject} />
       ) : (
         <p role="status" className="text-sm text-text-muted">
-          Sign in with a personal account to manage connected accounts.
+          {isAuthDisabled()
+            ? "Sign-in is off on this server. Connected accounts need it (LOOM_AUTH_REQUIRED=true)."
+            : "Sign in with a personal account to manage connected accounts."}
         </p>
       )}
     </PageContainer>
@@ -110,14 +113,14 @@ function OwnConnections({ org, subject }: { org: string; subject: string }) {
   );
 
   const act = async (entry: ConnectionEntry, disconnect: boolean) => {
-    if (busyRef.current || reading || !current()) return;
+    if (busyRef.current || reading || !current() || (!disconnect && entry.connect_available === false)) return;
     busyRef.current = true;
     setBusy({ kind: entry.kind, disconnect });
     try {
       if (disconnect) {
         const confirmed = await confirmAction({
-          title: `Disconnect ${LABELS[entry.kind]}?`,
-          message: "This stops your document sources that use this connection.",
+          title: `Disconnect ${PROVIDER_LABELS[entry.kind]}?`,
+          message: "This stops your document sources that use this connection and retires their imported copies.",
           confirmLabel: "Disconnect",
           danger: true,
         });
@@ -129,13 +132,27 @@ function OwnConnections({ org, subject }: { org: string; subject: string }) {
           setConnections(
             (rows) =>
               rows?.map((row) =>
-                row.kind === entry.kind ? { ...row, connected: false, account_email: null, scopes: [] } : row,
+                row.kind === entry.kind
+                  ? { ...row, connected: false, stored: false, account_email: null, scopes: [] }
+                  : row,
               ) ?? null,
           );
-          toast(`${LABELS[entry.kind]} disconnected`, "ok");
+          toast(`${PROVIDER_LABELS[entry.kind]} disconnected`, "ok");
         }
         setReload((n) => n + 1);
       } else {
+        // The server replaces a stored connection on reconnect, usable or not, and retires the
+        // sources that use it.
+        if (entry.connected || entry.stored) {
+          const confirmed = await confirmAction({
+            title: `Reconnect ${PROVIDER_LABELS[entry.kind]}?`,
+            message:
+              "Reconnecting replaces this connection, stops the document sources that use it and retires their imported copies. Add them again afterwards.",
+            confirmLabel: "Reconnect",
+            danger: true,
+          });
+          if (!confirmed || !current()) return;
+        }
         const result = await startConnection(entry.kind, { signal: actions.current?.signal });
         if (current()) goToConnectionConsent(result.authorization_url);
       }
@@ -168,38 +185,62 @@ function OwnConnections({ org, subject }: { org: string; subject: string }) {
         <ul ref={providerList} className="divide-y divide-border">
           {CONNECTION_KINDS.map((kind) => {
             const entry = connections.find((row) => row.kind === kind);
+            const unavailable =
+              entry?.connect_available === false
+                ? `An operator must configure ${PROVIDER_LABELS[kind]} connections before you can connect your account.`
+                : null;
+            // A stored connection the server cannot use now is still the one a connect replaces.
+            const kept = !!entry && (entry.connected || !!entry.stored);
             return (
               <li key={kind} className="flex flex-wrap items-center gap-3 py-4">
                 <div className="min-w-0 flex-1 basis-40">
-                  <SectionHeading id={`connection-${kind}`} label={LABELS[kind]} level={2} focusable />
+                  <SectionHeading id={`connection-${kind}`} label={PROVIDER_LABELS[kind]} level={2} focusable />
                   {entry?.connected && entry.account_email && (
                     <p className="m-0 break-all text-sm text-text-muted">{entry.account_email}</p>
                   )}
                   <Badge
-                    text={entry ? (entry.connected ? "Connected" : "Not connected") : "Unavailable"}
+                    text={
+                      entry
+                        ? entry.connected
+                          ? "Connected"
+                          : entry.stored
+                            ? "Not usable"
+                            : "Not connected"
+                        : "Unavailable"
+                    }
                     state={entry?.connected ? "success" : "neutral"}
                     size="sm"
                   />
+                  {kept && !entry?.connected && (
+                    <p className="m-0 mt-1 text-sm text-text-muted">
+                      {unavailable
+                        ? "This connection is stored but cannot be used now. You can disconnect it."
+                        : "This connection is stored but cannot be used now. Reconnect to replace it, or disconnect it."}
+                    </p>
+                  )}
+                  {unavailable && <p className="m-0 mt-1 text-sm text-text-muted">{unavailable}</p>}
                 </div>
                 {entry && (
                   <div className="flex flex-wrap gap-2">
-                    <Button
-                      type="secondary"
-                      htmlType="button"
-                      disabled={reading || busy !== null}
-                      loading={busy?.kind === kind && !busy.disconnect}
-                      aria-label={`${entry.connected ? "Reconnect" : "Connect"} ${LABELS[kind]}`}
-                      onClick={() => void act(entry, false)}
-                    >
-                      {entry.connected ? "Reconnect" : "Connect"}
-                    </Button>
-                    {entry.connected && (
+                    <Unavailable reason={unavailable}>
+                      <Button
+                        type="secondary"
+                        htmlType="button"
+                        disabled={reading || busy !== null}
+                        loading={busy?.kind === kind && !busy.disconnect}
+                        aria-label={`${kept ? "Reconnect" : "Connect"} ${PROVIDER_LABELS[kind]}`}
+                        onClick={() => void act(entry, false)}
+                      >
+                        {kept ? "Reconnect" : "Connect"}
+                      </Button>
+                    </Unavailable>
+                    {kept && (
                       <Button
                         type="danger"
                         htmlType="button"
                         disabled={reading || busy !== null}
                         loading={busy?.kind === kind && busy.disconnect}
-                        aria-label={`Disconnect ${LABELS[kind]}`}
+                        aria-label={`Disconnect ${PROVIDER_LABELS[kind]}`}
                         onClick={() => void act(entry, true)}
                       >
                         Disconnect

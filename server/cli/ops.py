@@ -1,6 +1,6 @@
 """Operator command bodies for the `loom` CLI: recalibration, knowledge rechunk
-and lexical stats, and the sensitivity and integrity repairs. `loom --help`
-lists them."""
+and lexical stats, the state and the reset of a namespace's postings, and the
+sensitivity and integrity repairs. `loom --help` lists them."""
 
 from __future__ import annotations
 
@@ -64,6 +64,7 @@ async def rechunk_namespace(
     (sections + breadcrumb) and embedder replace the chunks, old chunks are
     superseded, and the term-frequency views see the new rows. Blobs are
     carried forward by upsert. Returns counts; `dry_run` only lists."""
+    # not served: re-chunks the stored text, whose hidden marks the same text keeps
     from server.core.pg_lease import PublicationPending
     from server.knowledge.api.models_knowledge import KnowledgeUpsertInput
     from server.knowledge.app.writes import handle_knowledge_upsert
@@ -125,8 +126,9 @@ async def rechunk_namespace(
                     tags=list(row.tags or []),
                     metadata=meta if isinstance(meta, dict) else {},
                 ),
-                # Under the Postgres authority a write since the read refuses this one.
+                # A write of the source since the read refuses this one.
                 read_version=row.version,
+                review_route="internal:rechunk",
             )
         except PublicationPending:
             # Committed: the delivery worker publishes the row, and the answer carries
@@ -168,20 +170,48 @@ def _cmd_rechunk(args: argparse.Namespace) -> int:
 
 
 # ----------------------------------------------------------------------
-# loom lexical-stats-rebuild — recompute BM25 document frequency from live rows
+# loom lexical-stats-rebuild — recompute BM25 document frequency and spelling counts
 # ----------------------------------------------------------------------
 
 
 def _cmd_lexical_stats_rebuild(args: argparse.Namespace) -> int:
     """Recompute BM25 document frequency for a namespace from its live rows
-    (knowledge chunks, memory excerpts). Run after bulk deletes / supersessions
-    or on a schedule; the views only see inserts."""
+    (knowledge chunks, memory excerpts, session turns), and the spelling counts of its
+    memory excerpts. Run after bulk deletes / supersessions or on a schedule; the views
+    only see inserts. `--backfill` fills the session statistics of every namespace
+    instead."""
 
     from server.memory.store import term_freq as term_freq_repo
 
-    planes = tuple(p for p in ("knowledge", "memory") if getattr(args, p, True))
+    if args.backfill:
+        if args.org or args.namespace:
+            print(
+                "error: --backfill fills every namespace: drop --org and --namespace",
+                file=sys.stderr,
+            )
+            return 2
+
+        async def _backfill(ch: Any) -> int:
+            n = await term_freq_repo.backfill_sessions(ch)
+            print(f"session statistics filled for {n} namespace(s)")
+            return 0
+
+        return run_connected(
+            _backfill, org_free=writes("session statistics of every org's namespaces")
+        )
+    if not (args.org and args.namespace):
+        print(
+            "error: name the namespace with --org and --namespace, or pass --backfill",
+            file=sys.stderr,
+        )
+        return 2
+    # The spelling counts are of memory excerpts: --no-memory skips them too.
+    planes = tuple(
+        p for p in term_freq_repo.PLANES if getattr(args, "memory" if p == "spelling" else p, True)
+    )
 
     async def _run(ch: Any) -> int:
+        # not served: term counts only
         deleted = await term_freq_repo.rebuild(
             ch, org=args.org, namespace=args.namespace, planes=planes
         )
@@ -190,6 +220,128 @@ def _cmd_lexical_stats_rebuild(args: argparse.Namespace) -> int:
         return 0
 
     return run_connected(_run, orgs=(args.org,))
+
+
+# ----------------------------------------------------------------------
+# loom lexical-postings-status / lexical-postings-reset — a namespace's postings
+# ----------------------------------------------------------------------
+
+
+def _at(when: Any) -> str:
+    """A time ClickHouse answered, in UTC to the second."""
+    return f"{when:%Y-%m-%dT%H:%M:%SZ}"
+
+
+def _postings_line(org: str, row: Mapping[str, Any]) -> str:
+    """One namespace's postings as `loom lexical-postings-status` prints them."""
+    line = (
+        f"{org}/{row['namespace']}  {row['state']}  "
+        f"{int(row['chunk_rows'])} of {int(row['rankable_chunks'])} chunk(s) with postings  "
+    )
+    if row["checked_at"]:
+        line += (
+            f"last check {_at(row['checked_at'])}: filled {int(row['filled_by_last_check'])}, "
+            f"found {int(row['orphans_found_by_last_check'])} version(s) without chunks"
+        )
+    else:
+        line += "no finished check on record"
+    if row["reset_requested_at"]:
+        line += f"  reset requested {_at(row['reset_requested_at'])}"
+    return line
+
+
+def _cmd_lexical_postings_status(args: argparse.Namespace) -> int:
+    """Print the state of the postings of each namespace of an org, or of one: its
+    state, its chunk rows against the chunks lexical search ranks (the two counts a
+    search compares before it ranks a complete namespace from its postings), the last
+    check and a reset still to be answered; the largest first. It writes nothing."""
+    from server.embedding import get_embedder
+    from server.knowledge.store import chunk_terms
+
+    async def _run(ch: Any) -> int:
+        rows = await chunk_terms.postings(
+            args.org, args.namespace or None, model=get_embedder().model_name, ch=ch
+        )
+        for row in rows:
+            print(_postings_line(args.org, row))
+        if not rows:
+            scope = f"{args.org}/{args.namespace}" if args.namespace else args.org
+            print(f"{scope} holds no document chunk and no postings")
+        return 0
+
+    return run_connected(_run, org_free=reads("reads the state of an org's postings"))
+
+
+def _cmd_lexical_postings_reset(args: argparse.Namespace) -> int:
+    """Ask the postings worker to delete one namespace's postings and write them again
+    from its chunks. The command writes the request and deletes nothing: the worker
+    marks the namespace `filling`, deletes the postings `RESET_HOLD_SECONDS` later and
+    fills them. From that mark until the worker's clean check, searches of the namespace
+    rank from chunk text: the same results, at the cost of reading its text. The parser
+    requires `--namespace`, and the command refuses a namespace that holds no chunk and
+    no postings, which the request would otherwise leave a row for."""
+    from server.embedding import get_embedder
+    from server.knowledge.domain.chunk_terms import RESET_HOLD_SECONDS
+    from server.knowledge.store import chunk_terms
+    from server.memory.domain.provenance import cli_actor
+
+    scope = f"{args.org}/{args.namespace}"
+
+    async def _run(ch: Any) -> int:
+        held = await chunk_terms.postings(
+            args.org, args.namespace, model=get_embedder().model_name, ch=ch
+        )
+        if not held:
+            print(
+                f"error: {scope} holds no document chunk and no postings: nothing to reset",
+                file=sys.stderr,
+            )
+            return 1
+        await chunk_terms.request_terms_reset(
+            args.org, args.namespace, actor=cli_actor(args.cmd), ch=ch
+        )
+        print(
+            f"reset requested for the postings of {scope}; nothing is deleted yet.\n"
+            "The postings worker marks the namespace filling at its next pass, deletes "
+            f"its postings {RESET_HOLD_SECONDS} s later and writes them again from the "
+            "namespace's chunks. No chunk is touched.\n"
+            "Search of the namespace answers throughout with the same results: from "
+            "that pass on its lexical leg ranks from chunk text, which costs more a "
+            "search, until the worker has refilled the namespace and found it complete.\n"
+            f"Follow it with: loom lexical-postings-status --org {args.org} "
+            f"--namespace {args.namespace}"
+        )
+        return 0
+
+    return run_connected(_run, orgs=(args.org,))
+
+
+def _add_lexical_postings_parsers(sub: Any) -> None:
+    """`loom lexical-postings-status` and `loom lexical-postings-reset`."""
+    p_status = sub.add_parser(
+        "lexical-postings-status",
+        help="Print the state of the postings (each chunk's stored term counts) of every "
+        "namespace of an org, the largest first: none, filling or complete, the chunks "
+        "with postings, the last check and a reset still to be answered. Read-only.",
+    )
+    p_status.add_argument("--org", required=True, help="Org whose namespaces are listed")
+    p_status.add_argument("--namespace", default="", help="Only this namespace")
+    p_status.set_defaults(func=_cmd_lexical_postings_status)
+
+    p_reset = sub.add_parser(
+        "lexical-postings-reset",
+        help="Ask the postings worker to delete one namespace's postings and write them "
+        "again from its chunks, after a suspected fault. The command deletes nothing "
+        "itself and touches no chunk. Search answers throughout with the same results: "
+        "searches of the namespace rank from chunk text, at a higher cost, until the "
+        "worker has refilled it. "
+        "It does not rebuild document frequencies: that is lexical-stats-rebuild.",
+    )
+    p_reset.add_argument("--org", required=True, help="Org that owns the namespace")
+    p_reset.add_argument(
+        "--namespace", required=True, help="Namespace whose postings are written again"
+    )
+    p_reset.set_defaults(func=_cmd_lexical_postings_reset)
 
 
 # ---------------------------------------------------------------------------

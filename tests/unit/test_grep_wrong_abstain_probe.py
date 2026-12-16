@@ -1,14 +1,11 @@
-"""code.grep wrong-abstain gate: the pure fold, the needle
-batching, the scoped recount and its padding, the behind-schema ledger
-fallback, the gauge series and its slow clock, and the bench's report."""
+"""code.grep wrong-abstain replay (bench/code_grep_replay.py): the pure fold, the
+needle batching, the scoped recount and its padding, and the bench's report."""
 
 from __future__ import annotations
 
 from typing import Any
 
-import pytest
-
-from server.observability import grep_replay_probe as gp
+from bench import code_grep_replay as gp
 
 
 class _Res:
@@ -132,103 +129,6 @@ def test_fold_counts_wrong_calls_in_scope_per_consumer_and_keeps_a_clean_consume
         and by[("o", "n", "bench")]["abstain_calls"] == 4
     )
     assert by[("o", "n2", "clickgap")]["wrong_calls"] == 0  # recount said absent there
-    s = gp.series(out)["code_grep_wrong_abstain_24h"]
-    assert (3.0, {"loom.org": "o", "loom.namespace": "n", "loom.consumer": "clickgap"}) in s
-    assert (0.0, {"loom.org": "o", "loom.namespace": "n", "loom.consumer": "bench"}) in s
-
-
-def test_wrong_abstains_reads_the_ledger_once_and_recounts_once_per_namespace() -> None:
-    ch = _CH(
-        [
-            ("o", "n", "clickgap", "Alias", "", 1),
-            ("o", "n", "clickgap", "zzz", "", 1),
-            ("o", "n2", "x", "Alias", "src/", 1),
-        ],
-        {("Alias", ""): 5, ("Alias", "src/"): 2},
-    )
-    out = gp.wrong_abstains(ch, hours=24)
-    ledger = [c for c in ch.calls if "code_search_trace" in c[0]]
-    recounts = [c for c in ch.calls if "multiSearchAllPositions" in c[0]]
-    assert len(ledger) == 1 and ledger[0][1] == {"hours": 24} and "path_prefix" in ledger[0][0]
-    assert sorted(c[1]["ns"] for c in recounts) == ["n", "n2"]
-    assert {r["consumer"]: r["wrong_calls"] for r in out} == {"clickgap": 1, "x": 1}
-
-
-def test_a_ledger_read_error_raises() -> None:
-    class _Other:
-        def query(self, *a: Any, **k: Any) -> Any:
-            raise RuntimeError("Code: 497. Not enough privileges")
-
-    with pytest.raises(RuntimeError):
-        gp.ledger_abstains(_Other())
-
-
-def test_probe_never_raises() -> None:
-    class _Boom:
-        def query(self, *a: Any, **k: Any) -> Any:
-            raise RuntimeError("grant refused")
-
-    assert gp.probe(_Boom()) == {}
-
-
-def test_gauge_runs_on_its_own_clock_and_can_be_turned_off(monkeypatch: pytest.MonkeyPatch) -> None:
-    from server.observability import otel_probes
-    from server.settings import settings
-
-    calls: list[int] = []
-    monkeypatch.setattr(
-        gp,
-        "probe",
-        lambda client, hours=24: (
-            calls.append(hours),
-            {"code_grep_wrong_abstain_24h": [(1.0, {})]},
-        )[1],
-    )
-    monkeypatch.setattr(otel_probes, "_GREP_REPLAY_CACHE", {"at": 0.0, "series": {}})
-    monkeypatch.setattr(settings, "otel_code_grep_replay_cache_s", 3600, raising=False)
-    assert otel_probes._grep_wrong_abstain_series(object(), 1000.0) == {
-        "code_grep_wrong_abstain_24h": [(1.0, {})]
-    }
-    assert otel_probes._grep_wrong_abstain_series(object(), 1000.0 + 3599) == {
-        "code_grep_wrong_abstain_24h": [(1.0, {})]
-    }
-    assert calls == [24], "inside the ttl the cached series is served"
-    otel_probes._grep_wrong_abstain_series(object(), 1000.0 + 3600)
-    assert calls == [24, 24]
-    monkeypatch.setattr(settings, "otel_code_grep_replay_cache_s", 0, raising=False)
-    assert otel_probes._grep_wrong_abstain_series(object(), 99999.0) == {}
-    assert calls == [24, 24], "0 = off: no probe call"
-
-
-def test_gauge_is_registered_with_the_probe_series(monkeypatch: pytest.MonkeyPatch) -> None:
-    from server.observability import metrics_gauges
-
-    names: dict[str, Any] = {}
-
-    class _Meter:
-        def create_observable_gauge(
-            self, *, name: str, callbacks: Any, description: str = "", unit: str = ""
-        ) -> None:
-            names[name] = callbacks[0]
-
-        def create_counter(self, *a: Any, **k: Any) -> Any:  # pragma: no cover - not used here
-            return None
-
-    attrs = {"loom.org": "o", "loom.namespace": "n", "loom.consumer": "c"}
-    metrics_gauges.register_state_gauges(
-        _Meter(), ch_probe=dict, code_probe=lambda: {"code_grep_wrong_abstain_24h": [(3.0, attrs)]}
-    )
-    cb = names["loom.code.grep.wrong_abstain_24h"]
-    # the TTL cache produces in a background thread: the first read is empty
-    import time
-
-    obs: Any = []
-    for _ in range(50):
-        obs = cb(None)
-        if obs:
-            break
-        time.sleep(0.02)
-    assert [(o.value, dict(o.attributes)) for o in obs] == [(3.0, attrs)]
 
 
 def _row(**kw: Any) -> dict[str, Any]:
@@ -349,20 +249,3 @@ def test_bench_report_folds_ledger_rows_in_scope_and_flags_replayed_wrong_abstai
         {"matches": [{"path": "b"}, {"path": "a"}, {"path": "b"}]}, "matches"
     ) == ["b", "a"]
     assert b.served_files({"files": [{"path": "f"}]}, "files") == ["f"]
-
-
-def test_series_bounds_consumer_labels_per_namespace() -> None:
-    """`consumer` is self-reported: a flood of distinct tags must not become a
-    flood of gauge series. The worst SERIES_MAX_CONSUMERS keep their names,
-    the rest sum under OTHER_CONSUMER, and no wrong call is lost."""
-    abstains = [("o", "n", f"tag-{i:03d}", "Alias", "", i + 1) for i in range(200)]
-    abstains.append(("o", "n2", "clickgap", "Alias", "", 2))
-    out = gp.fold(abstains, {("o", "n"): {("Alias", ""): 5}, ("o", "n2"): {("Alias", ""): 5}})
-    s = gp.series(out)["code_grep_wrong_abstain_24h"]
-    labels = [a["loom.consumer"] for _, a in s if a["loom.namespace"] == "n"]
-    assert len(labels) == gp.SERIES_MAX_CONSUMERS + 1
-    assert labels[: gp.SERIES_MAX_CONSUMERS] == [f"tag-{i:03d}" for i in range(199, 191, -1)]
-    assert labels[-1] == gp.OTHER_CONSUMER
-    assert sum(v for v, a in s if a["loom.namespace"] == "n") == sum(range(1, 201))
-    # another namespace keeps its own budget
-    assert (2.0, {"loom.org": "o", "loom.namespace": "n2", "loom.consumer": "clickgap"}) in s

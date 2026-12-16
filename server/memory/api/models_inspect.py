@@ -9,6 +9,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator
 
 from server.core.naming import SENTINEL
+from server.memory.api.models_trust import DecisionTrustOptional
 
 InspectSubject = Literal["user", "agent", "session"]
 
@@ -50,7 +51,7 @@ class InspectCount(BaseModel):
     rows: int
 
 
-class InspectRow(BaseModel):
+class InspectRow(DecisionTrustOptional):
     """One live row, with the identifiers a citation needs and a short excerpt."""
 
     memory_key: str
@@ -103,7 +104,9 @@ class InspectView(BaseModel):
     # write, not its first).
     first_updated_at: datetime | None = None
     last_updated_at: datetime | None = None
-    # The newest rows, at most `sample_limit`.
+    # The newest rows, at most `sample_limit`, without a row whose listed version was gone
+    # before its excerpt was read. Such a row's key was written again, or erased, while
+    # the read ran.
     newest: list[InspectRow] = Field(default_factory=list)
     # True when `newest` lists every row of the view and the view's counts were read, and,
     # under Postgres, ClickHouse held what the namespace committed (else `skipped` names

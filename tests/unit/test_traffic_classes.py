@@ -9,6 +9,7 @@ cost.summary dimension, the token claim and the registry row.
 
 from __future__ import annotations
 
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -241,7 +242,7 @@ async def test_registry_cache_expires_and_note_registered_fills_it(
 ) -> None:
     settings_override(traffic_class_registry_ttl_seconds=10)
     now = [1000.0]
-    monkeypatch.setattr(reg.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
     ch = _RegistryCH({"kind": "memory", "tags": []})
     assert await reg.registry_class("o", "n", ch=ch) == "production"
     now[0] += 11

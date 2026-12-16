@@ -12,9 +12,9 @@ import asyncio
 
 import pytest
 
-import server.transport.mcp as mcp
 from server.transport import mcp_primer
 from server.transport.mcp_config import _LOOM_PRIMER_RESOURCE_URI
+from tests.unit._mcp_request import handle_request
 
 
 @pytest.fixture(autouse=True)
@@ -29,7 +29,7 @@ def _rpc(method, params=None):
     payload = {"jsonrpc": "2.0", "id": 1, "method": method}
     if params is not None:
         payload["params"] = params
-    return asyncio.run(mcp._handle_request(payload, auth=None))
+    return asyncio.run(handle_request(payload, auth=None))
 
 
 def test_initialize_advertises_resources_capability():

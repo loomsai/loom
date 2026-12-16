@@ -1,6 +1,7 @@
 """Proposals are served only when asked, never retire or flag
-an established fact, and are decided on graded counts only under an
-owner-set policy."""
+an established fact, are rejected on failed graded runs only under an
+owner-set `auto` policy, and are accepted only by a human administrator
+who is not the proposer."""
 
 from __future__ import annotations
 
@@ -17,6 +18,9 @@ from server.memory.app import proposals as p
 from server.memory.domain import proposal_policy as pp
 from server.memory.domain import temporal_sql as ts
 from server.observability.audit import digest
+from tests.unit.memory_store import heads_from
+from tests.unit.proposal_caller import decide_as_caller, own_namespace
+from tests.unit.proposal_history import no_text_history
 
 _HASH = sha256_value("candidate fact")
 
@@ -26,8 +30,7 @@ def test_served_statuses_admit_proposed_only_when_asked() -> None:
     assert "proposed" not in ts.served_statuses(include_duplicates=True, include_superseded=True)
     assert ts.served_statuses(include_proposed=True)[-1] == "proposed"
     assert "'proposed'" in ts.served_status_sql(include_proposed=True)
-    assert "'proposed'" not in ts.status_predicate()
-    assert "'proposed'" in ts.status_predicate(include_proposed=True)
+    assert "'proposed'" not in ts.served_status_sql()
 
 
 def test_policy_parses_defaults_and_never_turns_auto_on_by_accident() -> None:
@@ -82,6 +85,9 @@ def _proposal_row(key: str, status: str, conflict_with: list[str] | None = None)
 
 
 class _CH:
+    async def query_all(self, *args, **kwargs):
+        return []
+
     def __init__(self) -> None:
         self.inserts: list[list[dict[str, Any]]] = []
 
@@ -107,6 +113,7 @@ def repo(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     )
     monkeypatch.setattr(authz.CachedGate, "admits", admits)
     monkeypatch.setattr(aliases, "read_aliases", subjects)
+    own_namespace(monkeypatch, False)
 
     rows = {
         "p1": _proposal_row("p1", "proposed"),
@@ -127,6 +134,16 @@ def repo(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         assert strong and ident.agent == "*"
         return [rows[k] for k in keys if k in rows]
 
+    async def _pending(org: str, namespace: str, keys: list[str], **_: Any) -> list[Any]:
+        return [
+            {"memory_key": k, "memory_id": rows[k].memory_id, "content_sha256": _HASH}
+            for k in keys
+            if k in rows and rows[k].status == "proposed"
+        ]
+
+    async def _whole(org: str, namespace: str, heads: list[Any], **_: Any) -> dict[str, Any]:
+        return {h["memory_id"]: rows[h["memory_key"]] for h in heads}
+
     async def _heads(keys: Any, **kwargs: Any) -> dict[Any, Any]:
         from server.memory.store.rows import identity_key
 
@@ -134,29 +151,35 @@ def repo(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
     monkeypatch.setattr("server.memory.store.write_fence.memory_rows_by_identity_keys", _heads)
 
-    async def _mirror(batch: list[dict[str, Any]], *, ch: Any = None) -> int:
+    async def _mirror(batch: list[dict[str, Any]], *, ch: Any = None, **_: Any) -> int:
         seen["mirror"].extend(batch)
         return len(batch)
 
-    async def _emit(event_type: str, **kw: Any) -> str:
-        seen["audit"].append((event_type, kw["actor"], kw["subject"]["memory_key"]))
-        seen["subjects"].append(kw["subject"])
-        return ""
+    async def _emit(event_type: str, *, subjects: list[dict[str, Any]], **kw: Any) -> None:
+        seen["audit"].extend((event_type, kw["actor"], s["memory_key"]) for s in subjects)
+        seen["subjects"].extend(subjects)
 
     async def _flag(
-        org: str, ids: list[str], update: Any, *, ch: Any = None, namespace: str | None = None
+        org: str, ids: list[str], update: Any, *, namespace: str | None = None, **_: Any
     ) -> int:
         seen["flagged"].append((ids, update(_proposal_row("fact", "active"))))
         return len(ids)
 
+    async def _by_ids(org: str, namespace: str, ids: list[str], **_: Any) -> dict[str, Any]:
+        by_id = {row.memory_id: row for row in rows.values()}
+        return {i: by_id[i] for i in ids if i in by_id}
+
     monkeypatch.setattr(memory_repo, "get_many_by_keys", _many)
+    monkeypatch.setattr(memory_repo, "heads_by_ids", _by_ids)
+    monkeypatch.setattr(memory_repo, "pending_heads_by_keys", _pending)
+    monkeypatch.setattr(memory_repo, "whole_rows", _whole)
     monkeypatch.setattr(memory_repo, "mirror_status_to_embeddings", _mirror)
     monkeypatch.setattr(memory_repo, "write_versions_by_ids", _flag)
 
     async def _announce(changes: Any) -> None:
         seen["announced"].extend((event, row["memory_key"]) for event, row in changes)
 
-    monkeypatch.setattr(audit, "emit", _emit)
+    monkeypatch.setattr(audit, "emit_many", _emit)
     monkeypatch.setattr(p.webhooks, "announce", _announce)
     seen["rows"] = rows
     return seen
@@ -172,7 +195,7 @@ def test_a_proposal_cannot_be_accepted_without_a_human_principal(
     monkeypatch.setattr(context, "current_auth", lambda: auth)
     ch = _CH()
     with pytest.raises(HTTPException) as failure:
-        asyncio.run(p.decide("o", "n", ["p1"], "accept", actor="process:author", ch=ch))
+        asyncio.run(decide_as_caller("o", "n", ["p1"], "accept", actor="process:author", ch=ch))
     assert failure.value.status_code == 403
     assert ch.inserts == []
     assert repo["announced"] == []
@@ -193,7 +216,7 @@ def test_a_human_cannot_accept_their_own_proposal(
     repo["rows"]["p1"] = repo["rows"]["p1"].model_copy(update={"actor": "human:t"})
     ch = _CH()
     out = asyncio.run(
-        p.decide(
+        decide_as_caller(
             "o",
             "n",
             ["p1"],
@@ -203,15 +226,17 @@ def test_a_human_cannot_accept_their_own_proposal(
             ch=ch,
         )
     )
-    assert out[0].decided is False
+    assert out[0].decided is False and out[0].code == "not_independent"
     assert ch.inserts == []
 
 
-def test_proposal_decisions_require_administrator_access() -> None:
+def test_proposal_decisions_need_a_writer_and_the_handler_decides_the_rest() -> None:
+    """A writer reaches the op: in a namespace that is its own it decides the session
+    memories it wrote; everything else stays an administrator's (`proposals.Decider`)."""
     from server.memory.api.ops_proposals import memory_proposal_decide
     from server.operations.base import Role
 
-    assert memory_proposal_decide.required_role is Role.ADMIN
+    assert memory_proposal_decide.required_role is Role.WRITER
 
 
 def test_graded_runs_cannot_automatically_accept_a_proposal(
@@ -220,8 +245,11 @@ def test_graded_runs_cannot_automatically_accept_a_proposal(
     async def policy(*args: Any, **kwargs: Any) -> pp.ProposalPolicy:
         return pp.ProposalPolicy(mode="auto", min_passes=2)
 
-    async def proposed(*args: Any, **kwargs: Any) -> list[str]:
-        return ["p1"]
+    from server.memory import store as memory_repo
+
+    async def heads(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        # The pending row of `p1` is read, so the policy judges the key.
+        return [{"memory_key": "p1"}]
 
     async def counts(*args: Any, **kwargs: Any) -> dict[str, Any]:
         return {"p1": p.GradedCounts(passes=20, fails=0)}
@@ -230,8 +258,9 @@ def test_graded_runs_cannot_automatically_accept_a_proposal(
         return [p.DecideResult("p1", True, "active")]
 
     monkeypatch.setattr(p, "policy_for", policy)
-    monkeypatch.setattr(p, "proposal_keys_among", proposed)
     monkeypatch.setattr(p, "graded_counts", counts)
+    monkeypatch.setattr(memory_repo, "pending_heads_by_keys", heads)
+    no_text_history(monkeypatch)
     monkeypatch.setattr(p, "decide", decide)
     assert asyncio.run(p.apply_policy("o", "n", ["p1"], ch=object())) == []
 
@@ -239,7 +268,7 @@ def test_graded_runs_cannot_automatically_accept_a_proposal(
 def test_decide_changes_only_proposals_and_mirrors_every_decided_row(repo: dict[str, Any]) -> None:
     ch = _CH()
     out = asyncio.run(
-        p.decide(
+        decide_as_caller(
             "o",
             "n",
             ["p1", "fact", "gone"],
@@ -249,10 +278,10 @@ def test_decide_changes_only_proposals_and_mirrors_every_decided_row(repo: dict[
             ch=ch,
         )
     )
-    assert [(r.memory_key, r.decided, r.status) for r in out] == [
-        ("p1", True, "active"),
-        ("fact", False, "active"),
-        ("gone", False, ""),
+    assert [(r.memory_key, r.decided, r.status, r.code) for r in out] == [
+        ("p1", True, "active", ""),
+        ("fact", False, "active", "not_proposed"),
+        ("gone", False, "", "not_found"),
     ]
     assert [r["status"] for r in ch.inserts[0]] == ["active"]
     assert ch.inserts[0][0]["requires_review"] == 0
@@ -268,7 +297,7 @@ def test_an_accepted_proposal_that_met_a_contradiction_lands_conflicted(
 ) -> None:
     ch = _CH()
     asyncio.run(
-        p.decide(
+        decide_as_caller(
             "o",
             "n",
             ["p2"],
@@ -290,8 +319,15 @@ def test_an_accepted_proposal_that_met_a_contradiction_lands_conflicted(
 def test_reject_records_the_reason(repo: dict[str, Any]) -> None:
     ch = _CH()
     asyncio.run(
-        p.decide(
-            "o", "n", ["p1"], "reject", actor="process:proposal_policy", reason="3 fails", ch=ch
+        decide_as_caller(
+            "o",
+            "n",
+            ["p1"],
+            "reject",
+            actor="human:t",
+            reason="3 fails",
+            approved_sha256={"p1": _HASH},
+            ch=ch,
         )
     )
     row = ch.inserts[0][0]
@@ -303,7 +339,7 @@ def test_the_reject_audit_row_holds_the_reasons_hash_not_its_text(repo: dict[str
     which it does not, keeps its hash and length."""
     reason = "Dana Reyes says the vault code 4417 is wrong"
     asyncio.run(
-        p.decide(
+        decide_as_caller(
             "o",
             "n",
             ["p1"],
@@ -332,6 +368,7 @@ def test_a_policy_decision_audit_row_records_the_policy(
             ["p1"],
             "reject",
             actor="process:proposal_policy",
+            decider=p.INTERNAL,
             reason=f"owner policy: {policy.model_dump_json()}",
             policy=policy,
             ch=_CH(),
@@ -350,7 +387,7 @@ def test_a_policy_decision_audit_row_records_the_policy(
 def test_an_accepted_proposal_is_announced_as_written(repo: dict[str, Any]) -> None:
     """The proposal was never served: accepting it is the key's first served write."""
     asyncio.run(
-        p.decide(
+        decide_as_caller(
             "o",
             "n",
             ["p1", "fact"],
@@ -366,7 +403,7 @@ def test_an_accepted_proposal_is_announced_as_written(repo: dict[str, Any]) -> N
 def test_a_rejected_proposal_is_not_announced(repo: dict[str, Any]) -> None:
     """A rejected proposal was never served or announced: nothing changed for a reader."""
     asyncio.run(
-        p.decide(
+        decide_as_caller(
             "o",
             "n",
             ["p1"],
@@ -386,8 +423,10 @@ def test_apply_policy_does_nothing_under_manual(monkeypatch: pytest.MonkeyPatch)
     async def _boom(*a: Any, **k: Any) -> Any:
         raise AssertionError("manual mode must not read or decide")
 
+    from server.memory import store as memory_repo
+
     monkeypatch.setattr(p, "policy_for", _policy)
-    monkeypatch.setattr(p, "proposal_keys_among", _boom)
+    monkeypatch.setattr(memory_repo, "pending_heads_by_keys", _boom)
     assert asyncio.run(p.apply_policy("o", "n", ["p1"], ch=object())) == []
 
 
@@ -418,7 +457,7 @@ def test_mark_peers_keeps_a_proposal_on_trial(monkeypatch: pytest.MonkeyPatch) -
         return _proposal_row(mid, "active")
 
     monkeypatch.setattr(memory_repo, "write_versions_by_ids", _write)
-    monkeypatch.setattr(memory_repo, "get_by_id", _get)
+    monkeypatch.setattr(memory_repo, "heads_by_ids", heads_from(_get))
     asyncio.run(
         conflicts.mark_peers_conflicted(
             org="o", namespace="ns", new_memory_id="new", peer_ids=["peer"]
@@ -476,8 +515,8 @@ def test_a_proposal_supersedes_nothing_on_any_refines_path(monkeypatch: pytest.M
 
 def test_acceptance_requires_the_reviewed_content_hash(repo):
     ch = _CH()
-    out = asyncio.run(p.decide("o", "n", ["p1"], "accept", actor="human:t", ch=ch))
-    assert not out[0].decided and "approved_sha256" in out[0].reason
+    out = asyncio.run(decide_as_caller("o", "n", ["p1"], "accept", actor="human:t", ch=ch))
+    assert not out[0].decided and out[0].code == "hash_required"
     assert ch.inserts == []
 
 
@@ -485,9 +524,11 @@ def test_an_agent_cannot_replace_the_content_after_it_was_reviewed(repo):
     repo["rows"]["p1"] = repo["rows"]["p1"].model_copy(update={"value": "replacement fact"})
     ch = _CH()
     out = asyncio.run(
-        p.decide("o", "n", ["p1"], "accept", actor="human:t", approved_sha256={"p1": _HASH}, ch=ch)
+        decide_as_caller(
+            "o", "n", ["p1"], "accept", actor="human:t", approved_sha256={"p1": _HASH}, ch=ch
+        )
     )
-    assert not out[0].decided and ch.inserts == []
+    assert not out[0].decided and out[0].code == "changed" and ch.inserts == []
 
 
 def test_an_unreadable_alias_directory_cannot_establish_an_independent_reviewer(repo, monkeypatch):
@@ -498,7 +539,7 @@ def test_an_unreadable_alias_directory_cannot_establish_an_independent_reviewer(
     ch = _CH()
     with pytest.raises(TimeoutError):
         asyncio.run(
-            p.decide(
+            decide_as_caller(
                 "o", "n", ["p1"], "accept", actor="human:t", approved_sha256={"p1": _HASH}, ch=ch
             )
         )
@@ -513,9 +554,23 @@ def test_a_linked_alias_cannot_approve_its_own_proposal(repo, monkeypatch):
     repo["rows"]["p1"] = repo["rows"]["p1"].model_copy(update={"actor": "human:CONTACT"})
     ch = _CH()
     out = asyncio.run(
-        p.decide("o", "n", ["p1"], "accept", actor="human:t", approved_sha256={"p1": _HASH}, ch=ch)
+        decide_as_caller(
+            "o", "n", ["p1"], "accept", actor="human:t", approved_sha256={"p1": _HASH}, ch=ch
+        )
     )
-    assert not out[0].decided and ch.inserts == []
+    assert not out[0].decided and out[0].code == "not_independent" and ch.inserts == []
+
+
+def test_a_human_administrator_can_accept_what_a_pipeline_proposed(repo):
+    """A pipeline's actor names no principal, so every reviewer is independent of it."""
+    repo["rows"]["p1"] = repo["rows"]["p1"].model_copy(update={"actor": "process:consolidation"})
+    ch = _CH()
+    out = asyncio.run(
+        decide_as_caller(
+            "o", "n", ["p1"], "accept", actor="human:t", approved_sha256={"p1": _HASH}, ch=ch
+        )
+    )
+    assert out[0].decided and len(ch.inserts) == 1
 
 
 async def test_listing_decodes_the_native_fixed_string_hash(monkeypatch):
@@ -523,9 +578,20 @@ async def test_listing_decodes_the_native_fixed_string_hash(monkeypatch):
     from server.memory.app import proposals_ops
 
     class CH:
-        async def query_all(self, sql, **kwargs):
-            if "substring(value" in sql:
-                return [{"memory_key": "p", "mid": "m", "content_sha256": _HASH.encode()}]
+        async def query_all(self, sql, params=None, **kwargs):
+            # The locate answers the stored hash; the reads beside it answer nothing.
+            if "content_sha256" in sql and "loom.memory_versions" not in sql:
+                return [
+                    {
+                        "agent": "a",
+                        "user_id": "-",
+                        "session_id": "-",
+                        "memory_key": "p",
+                        "mid": "m",
+                        "version": 1,
+                        "content_sha256": _HASH.encode(),
+                    }
+                ]
             return []
 
     async def policy(*args, **kwargs):
@@ -535,3 +601,164 @@ async def test_listing_decodes_the_native_fixed_string_hash(monkeypatch):
     monkeypatch.setattr(p, "policy_for", policy)
     out = await proposals_ops.handle_memory_proposals(MemoryProposalsInput(org="o", namespace="n"))
     assert out.proposals[0].content_sha256 == _HASH
+
+
+class _CountingCH:
+    def __init__(self, n: int = 0) -> None:
+        self.n = n
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def query_all(self, sql: str, params: dict[str, Any] | None = None, **_: Any):
+        self.calls.append((sql, dict(params or {})))
+        return [{"n": self.n}] if "count()" in sql else []
+
+
+async def test_count_only_answers_every_pending_proposal_past_the_scan_cap(monkeypatch):
+    from server.memory.api.models_proposals import MemoryProposalsInput
+    from server.memory.app import proposals_ops
+    from server.settings import settings
+
+    ch = _CountingCH(n=settings.memory_proposals_scan_cap + 500)
+
+    async def policy(*args, **kwargs):
+        return pp.ProposalPolicy()
+
+    monkeypatch.setattr(proposals_ops, "get_client", lambda: ch)
+    monkeypatch.setattr(p, "policy_for", policy)
+    out = await proposals_ops.handle_memory_proposals(
+        MemoryProposalsInput(org="o", namespace="n", count_only=True)
+    )
+    assert out.total == settings.memory_proposals_scan_cap + 500 and out.proposals == []
+    [(sql, _)] = ch.calls
+    assert "count()" in sql and "value" not in sql and "LIMIT" not in sql
+
+
+async def test_count_only_counts_what_the_listing_would_list(monkeypatch):
+    from server.memory.api.models_proposals import MemoryProposalsInput
+    from server.memory.app import proposals_ops
+
+    ch = _CountingCH()
+
+    async def policy(*args, **kwargs):
+        return pp.ProposalPolicy()
+
+    monkeypatch.setattr(proposals_ops, "get_client", lambda: ch)
+    monkeypatch.setattr(p, "policy_for", policy)
+    narrow = {"org": "o", "namespace": "n", "prefix": "lesson_", "tags": ["deploy"]}
+    await proposals_ops.handle_memory_proposals(MemoryProposalsInput(**narrow, count_only=True))
+    await proposals_ops.handle_memory_proposals(MemoryProposalsInput(**narrow))
+    (count_sql, count_params), (list_sql, list_params) = ch.calls[0], ch.calls[1]
+
+    def where(sql: str) -> str:
+        return sql.split("WHERE", 1)[1].split("ORDER BY")[0].strip()
+
+    list_params.pop("cap")
+    assert where(count_sql) == where(list_sql) and count_params == list_params
+    assert count_params["p"] == "lesson_" and count_params["tags"] == ["deploy"]
+
+
+# The response model's default policy is manual: a count answers the namespace's own.
+async def test_count_only_answers_the_namespace_policy(monkeypatch):
+    from server.memory.api.models_proposals import MemoryProposalsInput
+    from server.memory.app import proposals_ops
+
+    auto = pp.ProposalPolicy(mode="auto", min_passes=3, reject_after_fails=2)
+
+    async def policy(org, namespace, **kwargs):
+        assert (org, namespace) == ("o", "n")
+        return auto
+
+    monkeypatch.setattr(proposals_ops, "get_client", lambda: _CountingCH(n=4))
+    monkeypatch.setattr(p, "policy_for", policy)
+    out = await proposals_ops.handle_memory_proposals(
+        MemoryProposalsInput(org="o", namespace="n", count_only=True)
+    )
+    assert out.model_dump(mode="json") == {
+        "proposals": [],
+        "total": 4,
+        "policy": {"mode": "auto", "min_passes": 3, "max_fails": 0, "reject_after_fails": 2},
+        # A count is not a page: it carries no cursor.
+        "next_cursor": "",
+        # Only a count of `mine` answers the capture review counts.
+        "expiring_3d": 0,
+        "corrected_7d": 0,
+        "capture_ttl_days": 0,
+        # No proposal on a count, so no label to explain.
+        "legend": "",
+    }
+
+
+async def test_count_only_refuses_a_ready_filter_in_the_handler(monkeypatch):
+    from server.core import errors
+    from server.memory.api.models_proposals import MemoryProposalsInput
+    from server.memory.app import proposals_ops
+
+    def no_client():
+        raise AssertionError("the refusal reads nothing")
+
+    monkeypatch.setattr(proposals_ops, "get_client", no_client)
+    # The model takes the pair, so the transports run the grant check before this refusal.
+    inp = MemoryProposalsInput(org="o", namespace="n", count_only=True, only="ready")
+    with pytest.raises(errors.ValidationError, match="count_only"):
+        await proposals_ops.handle_memory_proposals(inp)
+
+
+def test_count_only_with_ready_is_refused_after_the_grant_check_on_both_transports(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    import server.transport.mcp_call as mcp_call
+    from server.operations.registry import OPERATIONS_BY_NAME
+    from server.transport import gates
+    from server.transport import http as http_mod
+    from tests.unit.mcp_probe import serve_probe
+
+    tokens = serve_probe(monkeypatch)["tokens"]
+    op = OPERATIONS_BY_NAME["memory.proposals"]
+    monkeypatch.setattr(http_mod, "ALL_OPERATIONS", [op])
+    app = FastAPI()
+    app.include_router(http_mod.build_router())
+    http = TestClient(app)
+
+    async def authorize(_op: Any, auth: Any, *_a: Any, **_k: Any) -> None:
+        if auth.subject == "intruder":
+            raise PermissionError("not a member")
+
+    monkeypatch.setattr(gates, "authorize", authorize)
+    body = {"org": "acme", "namespace": "team", "count_only": True, "only": "ready"}
+    for who, code in (("intruder", "AUTH_INSUFFICIENT"), ("alice", "VALIDATION_FAILED")):
+        r = http.post("/v1/memory.proposals", json=body, headers={"Authorization": f"Bearer {who}"})
+        assert r.json()["detail"]["code"] == code, r.text
+        params = {"name": op.mcp_tool_name, "arguments": dict(body)}
+        out = asyncio.run(mcp_call._call_tool(1, params, auth=tokens[who]))
+        assert out["result"]["structuredContent"]["code"] == code, out
+
+
+async def test_usage_counts_fall_back_when_the_totals_read_fails(monkeypatch):
+    """The totals statement raises to its caller; the proposals listing is the caller
+    that answers without the counts and says so."""
+    from server.memory.app import proposals_ops
+    from server.memory.store import usage
+
+    class Down:
+        async def query_all(self, sql, params=None, **_):
+            raise RuntimeError("usage totals unreadable")
+
+    class Up:
+        async def query_all(self, sql, params=None, **_):
+            assert "FROM loom.memory_usage_totals" in sql
+            assert (params["org"], params["ns"], params["ids"]) == ("o", "n", ["m1"])
+            return [{"mid": "m1", "used": 3, "harm": 1, "evidence": 2}]
+
+    noted: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        proposals_ops.degradations, "partial", lambda op, effect, e: noted.append((op, effect))
+    )
+    with pytest.raises(RuntimeError, match="unreadable"):
+        await usage.usage_totals("o", "n", ["m1"], ch=Down())
+    # Unread, which is not the same answer as no counter.
+    assert await proposals_ops._usage_counts(Down(), "o", "n", ["m1"]) is None
+    assert noted == [("memory.proposals", "usage_unread")]
+    assert await proposals_ops._usage_counts(Up(), "o", "n", ["m1"]) == {"m1": (3, 1, 2)}
+    # No id, no statement: a client that fails every read is never asked.
+    assert await usage.usage_totals("o", "n", [], ch=Down()) == {}

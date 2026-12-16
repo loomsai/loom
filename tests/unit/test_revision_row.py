@@ -29,11 +29,16 @@ def test_every_column_is_carried_or_reset_by_the_documented_rule() -> None:
     row = mr.build_revision_row(src, _new())
     assert set(row) == set(mr.MEMORY_PERSISTED_COLS)
     resets = rows_mod.REVISION_RESETS
+    # A capture origin holds for the value it was stamped with, and a writer with none
+    # changed it.
+    capture = {"capture_origin": "", "capture_sha256": ""}
     for col in mr.MEMORY_PERSISTED_COLS:
         if col in _new():
             assert row[col] == _new()[col], col
         elif col in resets:
             assert row[col] == resets[col], col
+        elif col in capture:
+            assert row[col] == capture[col], col
         else:
             assert row[col] == carried[col], col
     # the usage and lineage columns, by name
@@ -71,6 +76,22 @@ def test_what_the_write_sets_wins_over_a_reset() -> None:
     src = _every_column_row()
     row = mr.build_revision_row(src, _new(status="conflicted", grounding="quoted"))
     assert row["status"] == "conflicted" and row["grounding"] == "quoted"
+
+
+def test_a_revision_mapping_cannot_supply_capture_origin() -> None:
+    src = _every_column_row().model_copy(
+        update={"capture_origin": "codex", "capture_sha256": "a" * 64, "content_sha256": "a" * 64}
+    )
+    changed = _new(capture_origin="claude-code", capture_sha256="b" * 64)
+    assert mr.build_revision_row(src, changed)["capture_origin"] == ""
+
+    same = _new(
+        value=mr.build_memory_version_row(src)["value"],
+        content_sha256=src.content_sha256,
+        capture_origin="claude-code",
+    )
+    row = mr.build_revision_row(src, same)
+    assert (row["capture_origin"], row["capture_sha256"]) == ("codex", "a" * 64)
 
 
 def test_rows_get_their_own_lists() -> None:

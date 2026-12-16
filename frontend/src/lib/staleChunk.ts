@@ -11,7 +11,7 @@
 // is not a stale tab, so it falls through to the error boundary.
 
 const KEY = "loom_stale_chunk_reload_at";
-/** The error wording's module (lib/errorWords.ts), whose chunk the build names after it. */
+/** The error wording's module (lib/errorWords.ts), whose chunk `vite.config.ts` names after it. */
 export const WORDING_CHUNK = "errorWords";
 /** A reload this recent means the chunk is missing from the current build too. */
 export const STALE_CHUNK_RETRY_WINDOW_MS = 30_000;

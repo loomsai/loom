@@ -13,10 +13,13 @@ the coding-agent plugins and how a change that removes something is announced.
 | N−1  | the minor release before it: security fixes and fixes for data loss or a wrong answer, as patches |
 | N−2  | none: upgrade to N or N−1                                                                         |
 
-A minor release comes from `main` about every two weeks; a patch comes from the line's
-`release/X.Y` branch, with the fix merged to `main` first. An upgrade follows
+A minor release comes from `main` about every two weeks; a patch comes from the line's `release/X.Y`
+branch, with the fix merged to `main` first. A patch carries no migration: a fix that needs a schema
+change ships only in the next minor release ([numbering](../development/migrations.md#numbering)); a
+deployment on N−1 gets it by upgrading through N to that release. An upgrade follows
 [upgrades](./upgrades.md); two adjacent versions serve side by side while one replaces the other
-([rolling upgrades](../architecture/rolling-upgrades.md)).
+([rolling upgrades](../architecture/rolling-upgrades.md)), except into the first release after
+1.4, [a full stop](./upgrades.md#the-full-stop-from-14).
 
 ## SDKs and servers
 
@@ -41,13 +44,21 @@ say what an SDK at `X.0` needs.
 An older SDK keeps working against a newer server for as long as the server serves what it calls;
 a removal follows the rule below.
 
+The TypeScript SDK requires Node 22.13.0 or later. Its optional framework peers and their own
+dependencies can need a later release, and building the SDK from source needs a later one too
+([TypeScript SDK](../reference/typescript-sdk.md)).
+
 ## Coding-agent plugins
 
 The Claude Code and Codex plugins carry their own version, and name the oldest server their
 hooks support (`MIN_SERVER_VERSION` in `lib/server-version.mjs`). A session against an older
 server starts with one `loom:` line saying so, and the plugin goes on working where it can
 ([Claude Code](../features/integrations/claude-code.md)). The Claude Code plugin needs Claude Code
-2.1.139 or newer, the first that runs a hook's `args` with no shell.
+2.1.139 or newer, the first that runs a hook's `args` with no shell. Claude Code reads a
+repository's `AGENTS.md` from 2.1.277 (2.1.281 on every model provider), under the default of
+its **Project instructions** setting: an older client, or one whose setting reads `CLAUDE.md`
+alone, needs a `CLAUDE.md` that imports the `AGENTS.md` holding Loom's block
+([the instruction block](../features/integrations/claude-code.md#the-instruction-block)).
 
 ## Removing something
 

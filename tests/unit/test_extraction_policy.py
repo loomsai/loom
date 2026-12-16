@@ -5,6 +5,7 @@ call them, and every extraction path that ends its prompt with it."""
 from __future__ import annotations
 
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -14,6 +15,13 @@ from server.memory.app import extraction_policy
 from server.memory.domain.extraction_policy import combine, policy_block, with_policy
 from server.settings import settings
 from tests.unit.switch_state import policies_read_now, policies_unread
+
+
+@pytest.fixture(autouse=True)
+def _no_refused_intake(monkeypatch):
+    # Pipeline and projection cases; actual refusal admission is tested separately.
+    monkeypatch.setattr("server.memory.store.refusals.check_intake", AsyncMock())
+
 
 _POLICY = "Never store credentials, payment card data or health data."
 _MSGS = [
@@ -182,29 +190,45 @@ async def test_the_typed_value_stage_ends_with_the_policy(monkeypatch) -> None:
     assert all(_POLICY not in s for s in llm.systems if s not in value_stage)
 
 
-async def test_the_session_digest_ends_with_the_policy(monkeypatch) -> None:
-    import server.llm.client as llm_client
-    from server.memory.app import session_summary
+async def test_the_session_digest_uses_committed_policy_filtered_facts_only(
+    monkeypatch, no_blacklisted_values
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
 
-    llm = _Provider(text="On 2026-01-01 the user said they live in Lisbon.")
-    monkeypatch.setattr(llm_client, "get_llm_client", lambda: llm)
+    from server.memory import store
+    from server.memory.app import digest_chain, session_summary
+    from tests.unit.test_memory_verify import _row
 
-    class _Embedder:
-        model_name = "fake"
-        dim = 1
+    source = _row(value="Lives in Lisbon.")
+    ch = SimpleNamespace(insert=AsyncMock(), query_all=AsyncMock(return_value=[]))
 
-        async def embed(self, text: str) -> list[float]:
-            return [1.0]
+    async def heads(keys, **kwargs):
+        from server.memory.store import identity_key
 
-        async def embed_many(self, texts: list[str]) -> list[list[float]]:
-            return [await self.embed(text) for text in texts]
+        return {identity_key(source): source}
 
-    monkeypatch.setattr(session_summary, "get_embedder", lambda: _Embedder())
-    draft = await session_summary._draft_session_summary(
-        object(), _MSGS, "2026-01-01", operator_policy=_POLICY
+    monkeypatch.setattr("server.memory.store.summary_sources.memory_rows_by_identity_keys", heads)
+    monkeypatch.setattr(session_summary, "get_client", lambda: ch)
+    monkeypatch.setattr(session_summary, "get_embedder", lambda: SimpleNamespace(model_name="fake"))
+    monkeypatch.setattr(session_summary, "document_vector", AsyncMock(return_value=[1.0]))
+    monkeypatch.setattr(store, "get_by_id", AsyncMock(return_value=source))
+    monkeypatch.setattr(digest_chain, "link_digest", AsyncMock())
+    inp = SimpleNamespace(
+        org=source.org,
+        namespace=source.namespace,
+        agent=source.agent,
+        user_id=source.user_id,
+        session_id=source.session_id,
     )
-    assert draft is not None
-    assert llm.systems == [with_policy(session_summary._SESSION_SUMMARY_SYSTEM, _POLICY)]
+    state = SimpleNamespace(
+        written=[{"memory_id": source.memory_id, "version": source.version}],
+        extracted_facts=[{"value": "forbidden raw detail"}],
+        operator_policy=_POLICY,
+        observation_date=None,
+    )
+    await session_summary._write_session_summary(inp, state)
+    assert ch.insert.call_args.args[1][0]["summary_text"] == "Lives in Lisbon."
 
 
 async def test_trajectory_events_and_notes_end_with_the_policy(
@@ -266,7 +290,7 @@ async def test_under_a_policy_the_write_step_writes_no_premise_fact(monkeypatch)
 
     written: list[str] = []
 
-    async def bulk(input: Any) -> Any:
+    async def bulk(input: Any, **_kw: Any) -> Any:
         written.extend(e.value for e in input.entries)
         return SimpleNamespace(written=[], stage_ms={})
 
@@ -566,8 +590,11 @@ def test_a_policy_is_at_most_4096_characters() -> None:
         ExtractionPolicySetInput(org="acme", scope="org", policy="x" * 4097)
 
 
-async def test_only_an_org_admin_of_the_org_calls_the_ops() -> None:
-    from server.auth.authz import check_authorized
+async def test_set_and_clear_are_the_org_admins_and_get_is_decided_by_its_handler() -> None:
+    """Fails when set or clear opens below the org's admin, when get's gate refuses a
+    caller its handler would admit (or stops authorizing the namespace in the handler),
+    or when a token of another org passes any of the three gates."""
+    from server.auth.authz import check_authorized, scope_flags
     from server.auth.jwt import AuthInfo
     from server.memory.api import ops_extraction_policy as ops
     from server.operations.base import Role
@@ -575,17 +602,35 @@ async def test_only_an_org_admin_of_the_org_calls_the_ops() -> None:
     def who(org: str, *role: Role, ns: tuple[str, ...] = ()) -> AuthInfo:
         return AuthInfo(subject="s", org=org, namespaces=ns, roles=role, is_service_account=False)
 
-    refused = [
+    below = [
         who("acme", Role.VIEWER),  # what an end-user token carries
         who("acme", Role.WRITER, ns=("chat",)),
         who("acme", Role.ADMIN, ns=("chat",)),
-        who("beta", Role.ORG_ADMIN),
     ]
-    for op in ops.OPERATIONS:
+    scoped_admin = AuthInfo(
+        subject="s",
+        org="acme",
+        namespaces=("chat",),
+        roles=(),
+        is_service_account=False,
+        ns_roles=(("chat", "admin"),),
+    )
+    for op in (ops.extraction_policy_set, ops.extraction_policy_clear):
         assert op.required_role is Role.ORG_ADMIN and op.skip_namespace_authz
-        for auth in refused:
+        assert not op.row_scoped
+        for auth in below:
             with pytest.raises(PermissionError):
-                await check_authorized(auth, op.required_role, "acme", None)
+                await check_authorized(auth, op.required_role, "acme", None, **scope_flags(op))
+    get = ops.extraction_policy_get
+    assert get.required_role is Role.VIEWER and get.skip_namespace_authz and get.row_scoped
+    # The gate lets a caller of the org through, a scoped token on its best role: the
+    # handler decides.
+    for auth in (*below, scoped_admin):
+        await check_authorized(auth, get.required_role, "acme", None, **scope_flags(get))
+    for op in ops.OPERATIONS:
+        for other in (who("beta", Role.ORG_ADMIN), who("beta", Role.VIEWER)):
+            with pytest.raises(PermissionError):
+                await check_authorized(other, op.required_role, "acme", None, **scope_flags(op))
     await check_authorized(who("acme", Role.ORG_ADMIN), Role.ORG_ADMIN, "acme", None)
     assert [op.audit for op in ops.OPERATIONS] == [True, False, True]
 
@@ -595,7 +640,7 @@ async def test_only_an_org_admin_of_the_org_calls_the_ops() -> None:
 
 def _wire(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     """The handler with every write stubbed: what reached the pipeline and the
-    digest draft, and whether the evidence write ran."""
+    committed state, and whether the evidence write ran."""
     import server.identity.app.namespace_ontology as ont
     import server.memory.app.extract.handler as mx
     import server.memory.app.pipeline as pipe
@@ -610,9 +655,6 @@ def _wire(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         seen["state_policy"] = state.operator_policy
         return state
 
-    async def _draft(*args: Any, **kw: Any) -> None:
-        seen["draft_policy"] = kw.get("operator_policy")
-
     async def _nothing(*args: Any, **kw: Any) -> Any:
         return 0
 
@@ -621,7 +663,6 @@ def _wire(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
     monkeypatch.setattr(mx, "_write_source_evidence", _evidence)
     monkeypatch.setattr(pipe, "run_pipeline", _pipeline)
-    monkeypatch.setattr(mx, "_draft_session_summary", _draft)
     monkeypatch.setattr(mx, "_link_written_memories_to_evidence", _nothing)
     monkeypatch.setattr(mx, "write_memory_chunks", _nothing)
     monkeypatch.setattr(mx, "_write_session_summary", _nothing)
@@ -654,7 +695,6 @@ async def test_set_from_messages_runs_under_the_stored_policy_whatever_it_asks(
     )
     effective = f"{_POLICY}\n\nNo addresses."
     assert seen["state_policy"] == effective
-    assert seen["draft_policy"] == effective
     assert out.under_operator_policy is True
     policies_read_now({})
     assert (await mx.handle_memory_set_from_messages(_request())).under_operator_policy is False
@@ -1164,7 +1204,6 @@ async def test_set_from_messages_under_a_policy_writes_no_speaker_or_path_from_t
     no_delete_in_flight(monkeypatch)
     monkeypatch.setattr(pipe, "_newest_wins", no_conflict_policy)
     monkeypatch.setattr(mx, "_write_source_evidence", no_evidence)
-    monkeypatch.setattr(mx, "_draft_session_summary", nothing)
     monkeypatch.setattr(mx, "_link_written_memories_to_evidence", nothing)
     monkeypatch.setattr(mx, "write_memory_chunks", nothing)
     monkeypatch.setattr(mx, "_write_session_summary", nothing)

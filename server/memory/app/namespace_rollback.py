@@ -14,8 +14,13 @@ from typing import Any
 
 import server.memory.store as store
 from server.core import pg
-from server.memory.app import webhooks
+from server.core.datetimes import naive_utc_now
+from server.core.error_summary import error_summary
+from server.core.errors import BackendUnavailableError
+from server.memory.app import graph_write_marks, suite_holds, webhooks
 from server.memory.domain import rollback as svc
+from server.memory.domain import suite_gate
+from server.memory.domain.suite_gate import Held
 from server.memory.domain.webhook_events import EventType
 from server.memory.store import pg_memory
 from server.memory.store.rows import stored_value_text
@@ -25,19 +30,28 @@ log = logging.getLogger(__name__)
 _INSERT_BATCH = 500
 
 
-async def wait_published(org: str, namespace: str) -> None:
-    """Under Postgres, until ClickHouse holds every memory row the namespace committed
-    (503 PROJECTION_BEHIND past the wait): a write answers at its commit, and the plan
-    reads ClickHouse's history."""
+async def wait_published(org: str, namespace: str, *, documents: bool) -> None:
+    """Under Postgres, until ClickHouse holds every memory row the namespace committed,
+    and with `documents` every search document too (503 PROJECTION_BEHIND past the
+    wait): a write answers at its commit, the plan reads ClickHouse's history, and a
+    reinstated stub takes its resolver mark from the vector row it replaces
+    (`store.conflict_marks`)."""
     from server.memory.app.search import pg_validation
 
-    await pg_validation.admit(org, [namespace], owed=pg_memory.MEMORY_ROW)
+    owed = pg_memory.SEARCHED if documents else pg_memory.MEMORY_ROW
+    await pg_validation.admit(org, [namespace], owed=owed)
 
 
-async def earliest_version(org: str, namespace: str, *, ch: Any) -> int:
-    """Oldest version stamp the history holds for the namespace; 0 when none."""
+async def earliest_version(
+    org: str, namespace: str, *, retention_days: int | None, now: datetime, ch: Any
+) -> int:
+    """Oldest version stamp the history retains for the namespace; 0 when none.
+    `retention_days` and `now` are those of `change_rows`: a version past the window is
+    not read."""
     with _history_reads():
-        return await store.earliest_version_in_namespace(org, namespace, ch=ch)
+        return await store.earliest_version_in_namespace(
+            org, namespace, retention_days=retention_days, now_s=int(now.timestamp()), ch=ch
+        )
 
 
 def _history_reads() -> contextlib.AbstractContextManager[None]:
@@ -54,13 +68,91 @@ async def change_rows(
     *,
     memory_keys: list[str] | None,
     limit: int,
+    retention_days: int | None,
+    now: datetime,
     ch: Any,
 ) -> list[dict[str, Any]]:
-    """Keys whose head differs from their head as of `version_at` (up to `limit + 1`)."""
+    """Keys whose head differs from their head as of `version_at` (up to `limit + 1`).
+    `retention_days` is the window in force (`app.past_time.window_days`) and `now` the
+    instant the handler tested `as_of` against it: a version past the window at `now` is
+    not read, and a live key whose history it removed is not one of the keys, since the
+    plan would read it as written after `version_at` and remove it."""
     with _history_reads():
         return await store.rollback_change_rows(
-            org, namespace, version_at, memory_keys=memory_keys, limit=limit, ch=ch
+            org,
+            namespace,
+            version_at,
+            memory_keys=memory_keys,
+            limit=limit,
+            retention_days=retention_days,
+            now_s=int(now.timestamp()),
+            ch=ch,
         )
+
+
+async def held_by_suite(org: str, namespace: str, plan: svc.RollbackPlan, *, ch: Any) -> list[Held]:
+    """The keys of `plan` a required regression suite holds, in plan order: each
+    reinstated version that would serve text its key does not serve now, with no
+    satisfied results for that text at the suite's current revision. Read before the
+    first write, so a rollback with a held key writes nothing. A plan that reinstates
+    nothing reads no suite; a namespace with no required suite costs the one cover read.
+    Only the historical rows and heads of the covered keys are read, a slice at a time.
+    Suites that cannot be read raise 503: a plan that cannot say what is held is not
+    answered."""
+    if not plan.reinstate:
+        return []
+    try:
+        cover = await suite_holds.required_cover(org, namespace, ch=ch)
+    except Exception as e:  # noqa: BLE001 — an unread suite must refuse the plan, not pass it
+        log.warning("required-suite read failed for %s/%s: %s", org, namespace, error_summary(e))
+        raise BackendUnavailableError(suite_gate.SUITES_UNREAD) from None
+    if not cover:
+        return []
+    covered = [a for a in plan.reinstate if cover.covers(a.memory_key)]
+    # The apply stamps its own time; the stamp is no part of the content the suites judge.
+    stamp = naive_utc_now()
+    held: list[Held] = []
+    for start in range(0, len(covered), _INSERT_BATCH):
+        part = covered[start : start + _INSERT_BATCH]
+        # The version read answers in its own order; the answer keeps the plan's.
+        place = {(a.agent, a.user_id, a.session_id, a.memory_key): i for i, a in enumerate(part)}
+        reinstated = sorted(
+            (
+                (h, head)
+                for h, head in await _reinstated(org, namespace, part, ch=ch)
+                if head is not None  # erased since the plan: the apply leaves it too
+            ),
+            key=lambda pair: place[
+                (pair[0].agent, pair[0].user_id, pair[0].session_id, pair[0].memory_key)
+            ],
+        )
+        held += await suite_holds.held_now(
+            [_reinstate_row(h, head, stamp) for h, head in reinstated],
+            {store.identity_key(head): head for _, head in reinstated},
+            ch=ch,
+        )
+    return held
+
+
+def _reinstate_row(
+    historical: store.MemoryRow, head: store.MemoryRow, updated_at: datetime
+) -> dict[str, Any]:
+    """The row that makes `historical` its key's head again, above the key's `head`
+    now, a delete included: one whose writer's clock runs ahead does not outrank the
+    reinstated version. The suite check and the apply pass both build it here, so the
+    check hashes what the apply writes."""
+    return store.build_memory_version_row(
+        historical,
+        version=store.version_over(head),
+        updated_at=updated_at,
+        # A tombstone as it was at T, a sweep's or a delete_version's marker too
+        # (the builder drops them from every other version).
+        **(
+            {"expire_reason": historical.expire_reason, "source_trace": historical.source_trace}
+            if historical.tombstoned_at
+            else {}
+        ),
+    )
 
 
 async def apply_rollback(
@@ -101,7 +193,11 @@ async def apply_rollback(
     stub_vector: list[float] = []
 
     def _stub(
-        row: store.MemoryRow, *, version: int, tombstoned_at: datetime | None
+        row: store.MemoryRow,
+        *,
+        version: int,
+        tombstoned_at: datetime | None,
+        conflict_checked_at: datetime | None = None,
     ) -> dict[str, Any]:
         serialized = row.value if isinstance(row.value, str) else json.dumps(row.value, default=str)
         return store.build_embedding_row(
@@ -110,11 +206,12 @@ async def apply_rollback(
             agent=row.agent,
             user_id=row.user_id,
             session_id=row.session_id,
-            run_id=row.run_id or "-",
+            run_id=row.run_id,
             memory_key=row.memory_key,
             memory_type=row.memory_type,
             scope="private",
             content_excerpt=build_excerpt(serialized, memory_key=row.memory_key),
+            content_sha256=row.content_sha256,
             embedding_model=embedder.model_name,
             embedding_dim=0,
             embedding=stub_vector,
@@ -122,58 +219,61 @@ async def apply_rollback(
             created_at=applied_at,
             # The new memory row's version, so a concurrent high write's fence outranks it.
             version=version,
-            tags=list(row.tags or []),
-            entities=list(row.entities or []),
-            status=str(row.status or "active"),
-            confidence=float(row.confidence),
+            tags=list(row.tags),
+            entities=list(row.entities),
+            status=row.status,
+            confidence=row.confidence,
             temporal_anchor=row.temporal_anchor,
-            temporal_confidence=float(row.temporal_confidence or 0.0),
+            temporal_confidence=row.temporal_confidence,
             valid_at=row.valid_at,
             valid_to=row.valid_to,
             invalid_at=row.invalid_at,
-            reinforcement_count=int(getattr(row, "reinforcement_count", 1) or 1),
-            source_resource_id=getattr(row, "source_resource_id", "") or "",
-            source_class=getattr(row, "source_class", "") or "",
+            reinforcement_count=row.reinforcement_count,
+            last_reinforced_at=row.last_reinforced_at,
+            mentioned_at=row.mentioned_at,
+            source_resource_id=row.source_resource_id,
+            source_class=row.source_class,
             expires_at=row.expires_at,
-            files=list(getattr(row, "files", None) or []),
-            concepts=list(getattr(row, "concepts", None) or []),
+            files=list(row.files),
+            concepts=list(row.concepts),
             # The reinstated version's attestation, if it still binds its content.
-            verified=int(
-                attests(
-                    getattr(row, "verified_by", ""),
-                    getattr(row, "verified_sha256", ""),
-                    getattr(row, "content_sha256", ""),
-                )
-            ),
+            verified=int(attests(row.verified_by, row.verified_sha256, row.content_sha256)),
+            conflict_checked_at=conflict_checked_at,
         )
 
     # --- reinstate: the historical row becomes the head again ---------------
     for i in range(0, len(plan.reinstate), _INSERT_BATCH):
         batch: list[_Planned] = []
-        for h, head in await _reinstated(
-            org, namespace, plan.reinstate[i : i + _INSERT_BATCH], ch=ch
-        ):
+        reinstated = await _reinstated(org, namespace, plan.reinstate[i : i + _INSERT_BATCH], ch=ch)
+        # The stub replaces its key's live vector row, and the fill keeps the stub's
+        # resolver mark: a reinstated text that row holds keeps the row's mark, owed or
+        # judged. Another text's mark does not apply to it.
+        marks = await store.conflict_marks(
+            [
+                store.identity_key(h)
+                for h, head in reinstated
+                if head is not None and not h.tombstoned_at
+            ],
+            model=embedder.model_name,
+            ch=ch,
+        )
+        for h, head in reinstated:
             if head is None:
                 continue  # erased since the plan: a rollback never brings it back
-            # Above the key's head now, a delete included: one whose writer's clock runs
-            # ahead does not outrank the reinstated version.
-            new_version = store.version_over(head)
-            row = store.build_memory_version_row(
-                h,
-                version=new_version,
-                updated_at=applied_at,
-                # A tombstone as it was at T, a sweep's or a delete_version's marker too
-                # (the builder drops them from every other version).
-                **(
-                    {"expire_reason": h.expire_reason, "source_trace": h.source_trace}
-                    if h.tombstoned_at
-                    else {}
-                ),
-            )
+            row = _reinstate_row(h, head, applied_at)
+            new_version = int(row["version"])
             # A version the authority holds redacted serves no search document.
             embedded = is_embedded(h.memory_type, h.sensitivity) and h.redacted_at is None
+            held, mark = marks.get(store.identity_key(h), ("", None))
             stub = (
-                _stub(h, version=new_version, tombstoned_at=h.tombstoned_at) if embedded else None
+                _stub(
+                    h,
+                    version=new_version,
+                    tombstoned_at=h.tombstoned_at,
+                    conflict_checked_at=mark if held == h.content_sha256 else None,
+                )
+                if embedded
+                else None
             )
             source = None if h.redacted_at else (str(h.memory_id), h.version)
             batch.append(_Planned(row, head, _reinstate_event(h, head), stub, source))
@@ -245,10 +345,23 @@ async def _write(
 ) -> None:
     """Commit the batch over its heads; `landed` counts and announces it, `_follow_ups`
     retires and fences (ClickHouse) and inserts its stubs; under Postgres the publish
-    retires the vectors and `fenced_once_committed` fences the batch's 'high' rows."""
+    retires the vectors and sends the live keys' stubs, and `fenced_once_committed`
+    fences the batch's 'high' rows."""
     from server.memory.app.high_fence import fence_high, fenced_once_committed
 
     unembedded = [p.row for p in batch if p.stub is None]
+    # Each key's live stub, or None: a reinstated live row owes its document until it lands.
+    live = [
+        p.stub if p.stub is not None and p.stub["tombstoned_at"] is None else None for p in batch
+    ]
+    stubs = [p.stub for p in batch if p.stub is not None]
+    documents: list[dict[str, Any]] = []
+    if pg.enabled():
+        # A live key's stub goes after its row, in the send that settles the document the
+        # row owes: inserted before, the embedding worker would judge it by ClickHouse's
+        # old head. A tombstone's owes none, and goes in with the follow-ups.
+        documents = [s for s in live if s is not None]
+        stubs = [s for s in stubs if s["tombstoned_at"] is not None]
     fence = [
         (store.identity_key(r), int(r["version"])) for r in unembedded if r["sensitivity"] == "high"
     ]
@@ -265,7 +378,6 @@ async def _write(
                 await store.retire_vectors_for_keys(retire, ch=ch)
             finally:  # at the same version, the later insert wins the tie
                 await fence_high(fence, ch=ch)
-        stubs = [p.stub for p in batch if p.stub is not None]
         if stubs:
             await store.insert_embedding_rows(stubs, ch=ch)
 
@@ -276,12 +388,14 @@ async def _write(
             ch=ch,
             then=_follow_ups,
             landed=_announce,
-            # A reinstated live row's document is owed until its stub lands.
-            documented=[p.stub is not None and p.row["tombstoned_at"] is None for p in batch],
+            documented=[s is not None for s in live],
+            documents=documents,
             sources=[p.source for p in batch if p.source is not None],
             policy=policy,
             on_commit=answer.mark_committed,
         )
+        # Each row holds the pairs of the value it went back to.
+        graph_write_marks.note_rows(p.row for p in batch)
 
 
 async def _reinstated(

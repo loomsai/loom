@@ -144,3 +144,50 @@ async def measured_for(
         unmeasured_paths=[p for p in src_paths if p not in files],
     )
     return out
+
+
+async def measured_definitions(
+    repo: CodeRepo, org: str, ns: str, rows: list[dict[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    """What a coverage run measured of each definition row (`symbol_id`, `path`, `kind` and
+    `tier_ids`, every tier's id of it): symbol_id -> {executed, commit, body}. `body` is
+    the line ranges the run is read against: of every extent a tier holds of the
+    definition that is wider than one line, the lines after the first. The first line is
+    the declaration, which runs when the module is imported, under whichever test imports
+    it first; a one-line extent is that line alone. A definition is absent unless the run
+    measured its file at the commit the index parsed both the file and one of those
+    extents at; one measured unexecuted also needs the run at the index watermark, as the
+    coverage claim's `uncovered` does. The extents are read with their parsing commit and
+    matched by id, so a definition whose tiers were parsed at different commits is
+    measured on the extent the run's commit holds. No coverage rows, one read."""
+    paths = list(dict.fromkeys(str(r.get("path") or "") for r in rows if r.get("path")))
+    files = await repo.coverage_files_for(org, ns, paths) if paths else {}
+    if not files:
+        return {}
+    kinds = tuple(sorted({str(r.get("kind") or "function") for r in rows}))
+    (head, indexed), extents = await asyncio.gather(
+        source_identities(repo, org, ns, list(files)),
+        repo.functions_for_paths(org, ns, list(files), limit=2000, kinds=kinds, with_revision=True),
+    )
+    bodies: dict[tuple[str, str], set[cr.Range]] = {}
+    for e in extents:
+        path, start, end = str(e["path"]), int(e["start_line"] or 0), int(e["end_line"] or 0)
+        parsed_at = str(e.get("extent_commit") or "").rstrip("\0")
+        commit = str(files.get(path, {}).get("commit_sha") or "")
+        if 0 < start < end and verified_source(path, commit, head, indexed, {path: {parsed_at}}):
+            for sid in e.get("tier_ids") or [e["symbol_id"]]:
+                bodies.setdefault((path, str(sid)), set()).add((start + 1, end))
+    ran = {p: cr.json_ranges(str(f.get("lines") or "[]")) for p, f in files.items()}
+    out: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        path, sid = str(r.get("path") or ""), str(r.get("symbol_id") or "")
+        body = sorted(
+            {b for i in r.get("tier_ids") or [sid] for b in bodies.get((path, str(i)), ())}
+        )
+        if not body:
+            continue
+        commit = str(files[path].get("commit_sha") or "")
+        executed = any(cr.intersects(ran[path], start, end) for start, end in body)
+        if executed or commit == head:
+            out[sid] = {"executed": executed, "commit": commit, "body": body}
+    return out

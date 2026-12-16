@@ -11,7 +11,7 @@ import pytest
 from server.core import rmt_carry
 from server.core.ch import _FENCE_MAX_S, DEADLINE_MESSAGE
 from server.core.errors import BackendUnavailableError
-from server.knowledge.domain.live_chunks import LIVE_CHUNK_SQL
+from server.knowledge.domain.live_chunks import live_chunk_sql
 from server.knowledge.store.chunks import (
     ChunkRow,
     count_active_by_uri,
@@ -23,6 +23,7 @@ from server.knowledge.store.chunks import (
     retire_versions,
 )
 from server.settings import settings
+from tests.unit.ch_fake import server_error
 
 
 class StubCH:
@@ -110,7 +111,8 @@ async def test_mark_doc_superseded_lists_the_ingestions_instead_of_updating() ->
     assert "UPDATE" not in sql
     assert "SELECT DISTINCT org, namespace, embedding_model, source_uri, doc_version, now()" in sql
     assert "source_uri = {uri:String}" in sql and "embedding_model = {em:String}" in sql
-    assert LIVE_CHUNK_SQL in sql  # only still-live ingestions are listed
+    # only still-live ingestions are listed
+    assert live_chunk_sql(namespace="ns") in sql
     assert params["em"] == "text-embedding-3-small"
 
 
@@ -135,7 +137,7 @@ async def test_count_active_for_doc_scopes_to_one_uri() -> None:
     n = await count_active_for_doc("clickhouse", "ns", "kb://policy.md", ch=ch)
     sql, params = ch.query_one_calls[0]
     assert "source_uri = {uri:String}" in sql
-    assert LIVE_CHUNK_SQL in sql
+    assert live_chunk_sql(namespace="ns") in sql
     assert params["uri"] == "kb://policy.md"
     assert n == 7
 
@@ -267,7 +269,7 @@ async def test_a_retirement_sent_under_a_lease_starts_by_its_end(
 
     class _Late(StubCH):
         async def execute(self, sql: str, params: Any = None, **kw: Any) -> None:
-            raise RuntimeError(f"Code: 395. DB::Exception: {DEADLINE_MESSAGE}")
+            raise server_error(f"{DEADLINE_MESSAGE}: while executing throwIf")
 
     with (
         rmt_carry.under_lease(time.monotonic() + 30),

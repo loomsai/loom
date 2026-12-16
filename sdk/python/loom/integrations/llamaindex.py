@@ -49,6 +49,7 @@ except ImportError as e:  # the framework is an optional extra
     ) from e
 
 from loom.integrations._session_protection import _CallbackProtection
+from loom.integrations._stale_signal import STALE_FIELDS, stale_signal
 from loom.session_protection import automatic_roots
 from loom.sync import SyncAgent
 
@@ -65,7 +66,8 @@ class LoomRetriever(BaseRetriever):
 
     The node's text is the chunk, its id ``<namespace>/<source_uri>#<chunk_idx>``,
     its score the similarity, and its metadata ``source_uri``, ``chunk_idx``,
-    ``section`` (when the chunk has one), ``namespace`` and ``tags``.
+    ``section`` (when the chunk has one), ``namespace``, ``tags`` and, when the hit
+    carries them, ``code_state``, ``stale_note`` and ``use_guidance``.
     ``namespace_scope="this"`` searches the agent's namespace; ``all_mine`` adds
     the caller's other namespaces, up to the server's fan-out cap. ``retrieve``
     needs a ``loom.SyncAgent``; ``aretrieve`` takes a ``loom.Agent`` or a
@@ -115,6 +117,12 @@ class LoomRetriever(BaseRetriever):
 
 
 _BOOKKEEPING = ("chunk_idx", "namespace", "tags")
+# Kept out of the text a synthesizer sends the model: bookkeeping, and the guidance, which
+# is structured for the program. The code state and the stale note reach the model.
+_NOT_FOR_THE_MODEL = (*_BOOKKEEPING, "use_guidance")
+# Kept out of the text an embedder reads: bookkeeping, and the stale signal, which
+# describes the code, not the chunk.
+_NOT_EMBEDDED = (*_BOOKKEEPING, *STALE_FIELDS)
 
 
 def _nodes(hits: list[Any], agent_namespace: str) -> list[NodeWithScore]:
@@ -132,10 +140,10 @@ def _nodes(hits: list[Any], agent_namespace: str) -> list[NodeWithScore]:
                 **({"section": hit.section} if hit.section else {}),
                 "namespace": namespace,
                 "tags": list(hit.tags),
+                **stale_signal(hit),
             },
-            # Bookkeeping, not context: keep it out of the text a synthesizer sends the model.
-            excluded_llm_metadata_keys=list(_BOOKKEEPING),
-            excluded_embed_metadata_keys=list(_BOOKKEEPING),
+            excluded_llm_metadata_keys=list(_NOT_FOR_THE_MODEL),
+            excluded_embed_metadata_keys=list(_NOT_EMBEDDED),
         )
         nodes.append(NodeWithScore(node=node, score=hit.similarity))
     return nodes

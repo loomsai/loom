@@ -6,9 +6,23 @@ import { render, screen, fireEvent, waitFor } from "../test/rtl";
 import { MembersDialog } from "./MembersDialog";
 import { useStore } from "../lib/state";
 import * as api from "../api";
+import * as invites from "../api/invites";
 import { ApiError } from "../lib/errors";
 import { ToastViewport } from "../components/Toast";
 
+vi.mock("../api/invites", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../api/invites")>()),
+  invite: vi.fn(async (_id: unknown, subject: string, role: string) => ({
+    outcome: "granted" as const,
+    role,
+    subject,
+    invite_id: "",
+    link_path: "",
+    url: "",
+    expires_at: null,
+    emailed: false,
+  })),
+}));
 vi.mock("../api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api")>();
   return {
@@ -41,6 +55,7 @@ const elsewhere = {
 beforeEach(() => {
   vi.mocked(api.approveGrant).mockClear();
   vi.mocked(api.createGrant).mockClear();
+  vi.mocked(invites.invite).mockClear();
   useStore.setState({
     whoami: { authenticated: true, subject: "alice", org: "clickhouse", roles: ["ADMIN"] },
   });
@@ -94,6 +109,8 @@ describe("MembersDialog approves a requester on every waiting branch at once", (
   it("without siblings the decision stays on this namespace alone and the heading falls back to the identifier", async () => {
     render(<MembersDialog open onOpenChange={noop} org="clickhouse" namespace="code-example-private" kind="code" />);
     expect(await screen.findByRole("dialog", { name: /Readers of code-example-private/ })).toBeInTheDocument();
+    // The request is worded as the repository names its roles.
+    expect(screen.getByRole("dialog")).toHaveTextContent(/requested reader ·/);
     fireEvent.click(await screen.findByRole("button", { name: /^Approve as reader$/ }));
     await waitFor(() => expect(api.approveGrant).toHaveBeenCalledTimes(1));
     expect(vi.mocked(api.approveGrant).mock.calls[0][0]).toEqual({
@@ -110,12 +127,12 @@ describe("MembersDialog approves a requester on every waiting branch at once", (
     ] as const) {
       const addButtons = await screen.findAllByRole("button", { name: /Add reader/ });
       fireEvent.click(addButtons[addButtons.length - 1]);
-      expect(screen.getByRole("button", { name: "Role for the new member" })).toHaveTextContent("Reader");
-      fireEvent.change(screen.getByRole("textbox", { name: /member to add/ }), { target: { value: subject } });
+      expect(screen.getByRole("button", { name: "Role for the new reader" })).toHaveTextContent("Reader");
+      fireEvent.change(screen.getByRole("textbox", { name: /reader to add/ }), { target: { value: subject } });
       fireEvent.click(screen.getByRole("button", { name: /^Add$/ }));
-      await waitFor(() => expect(api.createGrant).toHaveBeenCalledTimes(n));
+      await waitFor(() => expect(invites.invite).toHaveBeenCalledTimes(n));
     }
-    expect(vi.mocked(api.createGrant).mock.calls.map((c) => [c[1], c[2]])).toEqual([
+    expect(vi.mocked(invites.invite).mock.calls.map((c) => [c[1], c[2]])).toEqual([
       ["reader-a", "viewer"],
       ["reader-b", "viewer"],
     ]);

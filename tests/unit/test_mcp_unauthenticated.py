@@ -340,3 +340,58 @@ def test_an_unknown_auth_mode_fails_at_load(typo: str) -> None:
 
     with pytest.raises(ValueError, match="mcp_auth_mode"):
         Settings(_env_file=None, mcp_auth_mode=typo)  # type: ignore[call-arg, arg-type]
+
+
+@pytest.mark.parametrize(
+    "claims",
+    [
+        {"jti": "assistant-answer-expired"},
+        {"consumer": "loom-assistant"},
+        {"parents": ["assistant-answer-parent"], "parent_subjects": ["you"], "parent_iats": [1]},
+    ],
+)
+def test_auth_off_refuses_an_answer_token_that_fails_verification(monkeypatch, claims) -> None:
+    """Served as no token, an answer's tool call would lose its one-namespace viewer
+    scope, so open mode refuses it rather than falling back."""
+    import time
+
+    c = _client(monkeypatch, auth_required=False)
+    expired = mint_token(
+        subject="you",
+        org="dev",
+        namespaces=["n"],
+        roles=["viewer"],
+        ttl_seconds=60,
+        is_service_account=False,
+        issued_at=int(time.time()) - 600,
+        **claims,
+    )
+    r = c.post(
+        "/mcp?toolset=assistant",
+        json={"jsonrpc": "2.0", "id": 7, "method": "ping"},
+        headers={"Authorization": f"Bearer {expired}"},
+    )
+    _assert_challenge(r, invalid_token=True)
+    _assert_frame_id_echoes(r, 7)
+
+
+def test_auth_off_still_serves_another_failed_bearer_as_no_token(monkeypatch) -> None:
+    import time
+
+    c = _client(monkeypatch, auth_required=False)
+    expired = mint_token(
+        subject="you",
+        org="dev",
+        namespaces=["n"],
+        roles=["viewer"],
+        ttl_seconds=60,
+        is_service_account=False,
+        issued_at=int(time.time()) - 600,
+    )
+    r = c.post(
+        "/mcp",
+        json={"jsonrpc": "2.0", "id": 8, "method": "ping"},
+        headers={"Authorization": f"Bearer {expired}"},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["result"] == {}

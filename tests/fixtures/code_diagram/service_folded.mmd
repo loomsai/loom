@@ -1,0 +1,14 @@
+flowchart LR
+%% code.diagram service of platform
+n1["code-svc-00"]
+n2["code-svc-01"]
+n3["code-svc-02"]
+n4["code-svc-03"]
+n5["12 more repositories not shown"]
+n1 -.->|"HTTP 16"| n2
+n2 -.->|"HTTP 15"| n3
+n3 -.->|"HTTP 14"| n4
+classDef touched fill:#fff3bf,stroke:#e8590c,stroke-width:2px,color:#212529
+classDef more fill:#f1f3f5,stroke:#868e96,stroke-dasharray:4 3,color:#212529
+class n1 touched
+class n5 more

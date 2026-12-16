@@ -100,18 +100,23 @@ async def test_target_for_different_embedding_space_is_rejected(target):
 
 
 @pytest.mark.asyncio
-async def test_create_target_copies_schema_without_copying_old_vectors(target):
+@pytest.mark.parametrize("replicated", [False, True])
+async def test_create_target_copies_schema_without_copying_old_vectors(target, replicated):
     names, schema, snapshot, identity, _, client = target
-    existing = client.query_one.return_value
+    engine = "ReplicatedReplacingMergeTree" if replicated else "ReplacingMergeTree"
+    existing = {**client.query_one.return_value, "engine": engine}
     client.query_one.side_effect = [
         {"uuid": snapshot, "comment": completion_marker(names, schema)},
         None,
         existing,
     ]
-    assert await ensure_target(names, schema, snapshot, "a" * 64, ch=client) == identity
+    assert (
+        await ensure_target(names, schema, snapshot, "a" * 64, ch=client, replicated=replicated)
+        == identity
+    )
     (sql,) = client.execute.await_args.args
     assert "AS SELECT" not in sql
-    assert "ENGINE = ReplacingMergeTree ORDER BY _loom_rebuild_ordinal" in sql
+    assert f"ENGINE = {engine} ORDER BY _loom_rebuild_ordinal" in sql
 
 
 @pytest.mark.asyncio

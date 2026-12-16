@@ -1,0 +1,119 @@
+{
+  "result": {
+    "stages_selected": ["use-guidance"],
+    "stages": [
+      {
+        "stage": "use-guidance",
+        "status": "passed",
+        "note": {
+          "key": "note/report-timezone",
+          "readings": [
+            {
+              "after": "write",
+              "next_step": "validate_lead",
+              "reason": "no_attestation",
+              "review": "none",
+              "reasons": "<reasons>"
+            },
+            {
+              "after": "process_review",
+              "next_step": "validate_lead",
+              "reason": "process_review_current",
+              "review": "process",
+              "reasons": "<reasons>"
+            },
+            {
+              "after": "person_review",
+              "next_step": "follow_if_applicable",
+              "reason": "human_review_current",
+              "review": "human",
+              "reasons": "<reasons>"
+            }
+          ]
+        },
+        "hits": "<hits>",
+        "definition": "<definition>",
+        "reply": "<reply>"
+      }
+    ],
+    "coverage": {
+      "use_guidance": {
+        "kind": "extension",
+        "exercised": true,
+        "gates_qualified": false
+      }
+    },
+    "checks": [
+      {
+        "name": "guidance_note_written",
+        "stage": "use-guidance",
+        "passed": true,
+        "detail": "active",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "unreviewed_note_is_a_lead",
+        "stage": "use-guidance",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "process_review_recorded",
+        "stage": "use-guidance",
+        "passed": true,
+        "detail": "process",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "process_reviewed_note_is_a_lead",
+        "stage": "use-guidance",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "person_review_recorded",
+        "stage": "use-guidance",
+        "passed": true,
+        "detail": "human",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "person_reviewed_note_may_be_followed",
+        "stage": "use-guidance",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "guidance_on_every_hit",
+        "stage": "use-guidance",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "guidance_equal_on_both_reads",
+        "stage": "use-guidance",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "definition_guidance_printed",
+        "stage": "use-guidance",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "reply_built_from_no_lead",
+        "stage": "use-guidance",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      }
+    ]
+  }
+}

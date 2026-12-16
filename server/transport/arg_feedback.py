@@ -8,23 +8,42 @@ model, which then reads Loom's source or guesses field names for a few turns.
 carries instead: each field error (loc, type, msg), every unknown key with the
 field it most likely meant (nested models too: `target.memory_keys` →
 `target.keys`), the op's required and optional args, and one example call —
-the caller's own arguments with those keys renamed and any missing required
-arg filled with a placeholder.
+an argument template for missing fields or a validated correction for
+misspelled keys. The example shows `…` in place of the value of an argument
+whose name marks a credential (`masked`), as the caller wrote the name and as the
+example corrects it, and the line after such an example says so
+(`HIDDEN_VALUE_LINE`).
 """
 
 from __future__ import annotations
 
 import json
-from typing import Any
+import re
+import types
+from typing import Annotated, Any, Union, get_args, get_origin
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from server.core.errors import ValidationError as LoomValidationError
-from server.transport.arg_check import IDENTITY_KEYS, TRANSPORT_KEYS, did_you_mean, unknown_args
+from server.core.hashing import valid_unicode
+from server.observability.audit import is_credential, is_vocabulary
+from server.operations.arguments import IDENTITY_KEYS, TRANSPORT_KEYS, known_fields
+from server.transport.arg_check import (
+    asks_namespace,
+    did_you_mean,
+    names_fit,
+    quoted_name,
+    unknown_args,
+)
 
 _MAX_ERRORS = 4
 _MAX_OPTIONAL = 14
 _MAX_EXAMPLE_CHARS = 320
+# The line after an example that hides a value the caller sent. A missing argument reads
+# `…` too and the error lines name it, so this line tells the two apart for the retry.
+HIDDEN_VALUE_LINE = (
+    'A "…" where you sent a value hides that value: send your own value there again.'
+)
 
 
 def _hidden(info: Any) -> bool:
@@ -32,25 +51,49 @@ def _hidden(info: Any) -> bool:
     return isinstance(extra, dict) and bool(extra.get("x-mcp-hidden"))
 
 
-def _args(model: type[BaseModel], *, required: bool) -> list[str]:
+def filled_identity_keys(op: Any) -> frozenset[str]:
+    """The identity keys MCP fills for `op`, so never names: all but the `namespace` it
+    asks for (`asks_namespace`, the rule its listed schema keeps too)."""
+    return IDENTITY_KEYS - {"namespace"} if asks_namespace(op.name) else IDENTITY_KEYS
+
+
+def _args(op: Any, *, required: bool) -> list[str]:
+    filled = filled_identity_keys(op)
     return [
         n
-        for n, f in model.model_fields.items()
-        if f.is_required() == required and n not in IDENTITY_KEYS and not _hidden(f)
+        for n, f in op.input_model.model_fields.items()
+        if f.is_required() == required and n not in filled and not _hidden(f)
     ]
 
 
-def required_args(model: type[BaseModel]) -> list[str]:
-    return _args(model, required=True)
+def required_args(op: Any) -> list[str]:
+    return _args(op, required=True)
 
 
-def optional_args(model: type[BaseModel]) -> list[str]:
-    return _args(model, required=False)
+def optional_args(op: Any) -> list[str]:
+    return _args(op, required=False)
 
 
-def _nested_model(model: type[BaseModel], field: str) -> type[BaseModel] | None:
+def _model_from_annotation(ann: Any) -> type[BaseModel] | None:
+    if isinstance(ann, type) and issubclass(ann, BaseModel):
+        return ann
+    origin = get_origin(ann)
+    if origin is Annotated:
+        return _model_from_annotation(get_args(ann)[0])
+    if origin in (Union, types.UnionType):
+        non_none = [arg for arg in get_args(ann) if arg is not type(None)]
+        if len(non_none) == 1:
+            return _model_from_annotation(non_none[0])
+    return None
+
+
+def _nested_model(
+    model: type[BaseModel], field: str, *, unwrap_optional: bool = False
+) -> type[BaseModel] | None:
     info = model.model_fields.get(field)
     ann = getattr(info, "annotation", None)
+    if unwrap_optional:
+        return _model_from_annotation(ann)
     return ann if isinstance(ann, type) and issubclass(ann, BaseModel) else None
 
 
@@ -65,27 +108,43 @@ def shaped(model: type[BaseModel], field: str) -> str:
     return f"{field}{{{'|'.join(inner)}}}" if inner else field
 
 
+def _unknown_nested_keys(model: type[BaseModel], value: dict[str, Any]) -> list[str]:
+    known = known_fields(model, include_forbidden=True)
+    if known is None:
+        return []
+    return sorted(k for k in value if isinstance(k, str) and k not in known)
+
+
+def _walk_guesses(
+    model: type[BaseModel],
+    arguments: dict[str, Any],
+    prefix: str,
+    out: dict[str, str | None],
+    seen: frozenset[type[BaseModel]],
+) -> None:
+    keys = unknown_args(model, arguments) if not prefix else _unknown_nested_keys(model, arguments)
+    # A level's unknown keys are named whole or not at all: the top level's passed the
+    # refusal before validation, so this leaves out a nested object's.
+    if not names_fit(f"{prefix}{k}" for k in keys):
+        keys = []
+    near = did_you_mean(model, keys)
+    out.update({f"{prefix}{k}": (f"{prefix}{near[k]}" if k in near else None) for k in keys})
+    for field, value in arguments.items():
+        if not isinstance(field, str) or not isinstance(value, dict):
+            continue
+        sub = _nested_model(model, field, unwrap_optional=True)
+        if sub is None or sub in seen:
+            continue
+        _walk_guesses(sub, value, f"{prefix}{field}.", out, seen | {sub})
+
+
 def guesses(model: type[BaseModel], arguments: Any) -> dict[str, str | None]:
-    """`{unknown key path: field it meant or None}` at the top level and one
-    level into each nested-model argument."""
+    """`{unknown key path: field it meant or None}` at the top level and into
+    each nested-model argument."""
     out: dict[str, str | None] = {}
     if not isinstance(arguments, dict):
         return out
-    keys = unknown_args(model, arguments)
-    near = did_you_mean(model, keys)
-    out.update({k: near.get(k) for k in keys})
-    for field, value in arguments.items():
-        sub = _nested_model(model, field) if isinstance(field, str) else None
-        if sub is None or not isinstance(value, dict):
-            continue
-        sub_keys = unknown_args(sub, value)
-        sub_near = did_you_mean(sub, sub_keys)
-        out.update(
-            {
-                f"{field}.{k}": (f"{field}.{sub_near[k]}" if k in sub_near else None)
-                for k in sub_keys
-            }
-        )
+    _walk_guesses(model, arguments, "", out, frozenset({model}))
     return out
 
 
@@ -102,82 +161,262 @@ def _placeholder(model: type[BaseModel], field: str) -> Any:
     return "…"
 
 
-def _short(value: Any) -> Any:
-    if isinstance(value, str) and len(value) > 40:
-        return value[:37] + "…"
-    if isinstance(value, list):
-        return [_short(v) for v in value[:2]] + (["…"] if len(value) > 2 else [])
-    if isinstance(value, dict):
-        return {k: _short(v) for k, v in value.items()}
-    return value
-
-
-def _renamed(value: dict[str, Any], near: dict[str, str | None], prefix: str) -> dict[str, Any]:
+def _renamed(
+    value: dict[str, Any], near: dict[str, str | None], prefix: str
+) -> dict[str, Any] | None:
     out: dict[str, Any] = {}
-    for k, v in value.items():
-        path = f"{prefix}{k}"
-        if path in near:
-            target = near[path]
+    for key, item in value.items():
+        name = key
+        address = f"{prefix}{key}"
+        if address in near:
+            target = near[address]
             if target is None:
-                continue
-            k = target.rsplit(".", 1)[-1]
-        out[k] = v
+                return None
+            scope, _, name = target.rpartition(".")
+            if scope != prefix.removesuffix("."):
+                return None
+        if name in out:
+            return None
+        out[name] = item
     return out
 
 
-def example(model: type[BaseModel], arguments: Any, near: dict[str, str | None]) -> dict[str, Any]:
-    """The caller's arguments with unknown keys renamed to the field they
-    meant (or dropped), identity keys left to the server's defaults, and a
-    placeholder for each missing required arg."""
-    args = arguments if isinstance(arguments, dict) else {}
-    skip = IDENTITY_KEYS | TRANSPORT_KEYS
-    call = _renamed({k: v for k, v in args.items() if k not in skip}, near, "")
-    for field, value in list(call.items()):
-        if isinstance(value, dict) and _nested_model(model, field) is not None:
-            call[field] = _renamed(value, near, f"{field}.")
-    for field in required_args(model):
-        call.setdefault(field, _placeholder(model, field))
-    return {k: _short(v) for k, v in call.items()}
+def _rename_nested(
+    model: type[BaseModel],
+    value: dict[str, Any],
+    near: dict[str, str | None],
+    prefix: str,
+    seen: frozenset[type[BaseModel]],
+) -> dict[str, Any] | None:
+    renamed = _renamed(value, near, prefix)
+    if renamed is None:
+        return None
+    for field, item in list(renamed.items()):
+        if not isinstance(field, str) or not isinstance(item, dict):
+            continue
+        sub = _nested_model(model, field, unwrap_optional=True)
+        if sub is None or sub in seen:
+            continue
+        child = _rename_nested(sub, item, near, f"{prefix}{field}.", seen | {sub})
+        if child is None:
+            return None
+        renamed[field] = child
+    return renamed
+
+
+def example(
+    op: Any,
+    arguments: dict[str, Any],
+    near: dict[str, str | None],
+    *,
+    fill_missing: bool = True,
+) -> dict[str, Any] | None:
+    """Keep supplied values while correcting names and filling missing slots."""
+    model = op.input_model
+    skip = filled_identity_keys(op) | TRANSPORT_KEYS
+    if any(target in skip for target in near.values()):
+        return None
+    call = _rename_nested(
+        model,
+        {k: v for k, v in arguments.items() if k not in skip},
+        near,
+        "",
+        frozenset({model}),
+    )
+    if call is None:
+        return None
+    if fill_missing:
+        for field in required_args(op):
+            call.setdefault(field, _placeholder(model, field))
+    return call
+
+
+class TooLongToShow(Exception):
+    """A call holds more members, or more characters of the strings an example keeps, than
+    an example has characters, or a name longer than one."""
+
+
+# The name rule reads a field name in lower snake case; an object with no model holds
+# the caller's own spelling. Each pattern is one reading of where the words of a name
+# break, and a name marks a credential when any reading does. All three break at a
+# character that is no ASCII letter or digit (`client-secret`, `X-Api-Key`). The first
+# also breaks at a capital after a lower-case letter or a digit and at the last capital
+# of a run before a lower-case letter (`apiKey`, `DBPassword`); the second keeps a run
+# of capitals whole before a lower-case word (`APIkey`, `DBpassword`); the third breaks
+# at no capital (`passWord`, `PASSword`).
+_WORD_BREAKS = (
+    re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|[^A-Za-z0-9]+"),
+    re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z][A-Z])(?=[a-z])|[^A-Za-z0-9]+"),
+    re.compile(r"[^A-Za-z0-9]+"),
+)
+
+
+def _marks_credential(key: str) -> bool:
+    return any(is_credential(breaks.sub("_", key).lower()) for breaks in _WORD_BREAKS)
+
+
+def masked(model: type[BaseModel] | None, value: Any, *, as_sent: bool = False) -> Any:
+    """`value` as an example shows it: in every object, at any depth, `…` in place of a
+    non-empty string, array or object under a name that marks a credential
+    (`audit.is_credential`, on each reading of the name in lower snake case,
+    `_WORD_BREAKS`). A field `model` declares as a Literal or Enum keeps its value, which
+    names a mode; an object in an array is read with no model. A missing array argument
+    under such a name reads the plain `…`, not the one-item array that is its template.
+    `value` and what it holds are not changed.
+
+    Raises `TooLongToShow` once the members of the objects and arrays read and the
+    characters of the strings kept are together more than an example has characters, or
+    at a name longer than an example. A member and a character of a kept string are each
+    at least one character of the text and a name is in it whole, so no example shows
+    that call, and the rest of it is not read. With `as_sent`, `value` is the arguments
+    as sent, read before a correction renames a key: a string kept there can still be
+    hidden under its corrected name, so only members and names are counted. Those are
+    counted to bound the read: a call past the room there gets no example, even when its
+    correction would hide the members or rename the key."""
+    room = _MAX_EXAMPLE_CHARS
+    counted = (dict, list) if as_sent else (dict, list, str)
+
+    def walk(model: type[BaseModel] | None, value: Any) -> Any:
+        nonlocal room
+        if isinstance(value, counted):
+            room -= len(value)
+            if room < 0:
+                raise TooLongToShow
+        if not isinstance(value, dict | list):
+            return value
+        if isinstance(value, list):
+            return [walk(None, item) for item in value]
+        fields = model.model_fields if model is not None else {}
+        out: dict[Any, Any] = {}
+        for key, item in value.items():
+            if isinstance(key, str) and len(key) > _MAX_EXAMPLE_CHARS:
+                raise TooLongToShow
+            info = fields.get(key) if isinstance(key, str) else None
+            annotation = info.annotation if info is not None else None
+            if (
+                isinstance(key, str)
+                and _marks_credential(key)
+                and item
+                and isinstance(item, str | list | dict)
+                and not is_vocabulary(annotation)
+            ):
+                out[key] = "…"
+            else:
+                out[key] = walk(_model_from_annotation(annotation), item)
+        return out
+
+    return walk(model, value)
+
+
+def _retry_example(
+    op: Any,
+    arguments: Any,
+    near: dict[str, str | None],
+    errors: list[dict[str, Any]],
+) -> tuple[dict[str, Any], str, bool] | None:
+    """The example call as shown, its text, and whether the example hides a value the
+    caller sent: the `…` that fills a missing argument hides none."""
+    if not isinstance(arguments, dict):
+        return None
+    has_correction = any(near.values())
+    if not has_correction:
+        fillable = {(field,) for field in required_args(op)}
+        if not errors or any(
+            error.get("type") != "missing" or tuple(error.get("loc") or ()) not in fillable
+            for error in errors
+        ):
+            return None
+    call = example(op, arguments, near, fill_missing=not has_correction)
+    if call is None:
+        return None
+    model = op.input_model
+    # A value is hidden under the name as sent and under the name a correction gives its
+    # key. The first pass reads the arguments an example keeps and no others, so its
+    # copy renames to an object whenever `call` is one.
+    unshown = filled_identity_keys(op) | TRANSPORT_KEYS
+    kept = {k: v for k, v in arguments.items() if k not in unshown}
+    try:
+        sent = masked(model, kept, as_sent=True)
+        told = masked(model, example(op, sent, near, fill_missing=not has_correction))
+    except TooLongToShow:
+        return None
+    shown = json.dumps(told, ensure_ascii=False, default=str)
+    if len(shown) > _MAX_EXAMPLE_CHARS or not valid_unicode(shown):
+        return None
+    if has_correction:
+        # The values as sent decide whether the corrected call is valid: the placeholder
+        # of a credential is not the value a retry sends.
+        identity = {k: v for k, v in arguments.items() if k in IDENTITY_KEYS}
+        try:
+            model.model_validate({**identity, **call})
+        except ValidationError:
+            return None
+    # A correction fills nothing, so every argument of its example was sent; without one
+    # an argument the call did not hold is a filled slot. A value the reads returned as
+    # it is hides nothing: a NaN is shown as sent and is not equal to itself.
+    was_sent = call.keys() if has_correction else call.keys() & kept.keys()
+    hides = any(told[key] is not call[key] and told[key] != call[key] for key in was_sent)
+    return told, shown, hides
+
+
+def _one_line(text: str) -> str:
+    """`text` as it is when every character is printable, else as an answer repeats a
+    name (`quoted_name`): quoted with each control character escaped, or not shown. A
+    line break in it then makes no line of its own."""
+    return text if text.isprintable() else quoted_name(text)
 
 
 def _error_line(e: dict[str, Any]) -> str:
-    loc = ".".join(str(p) for p in e.get("loc") or ()) or "arguments"
-    msg = str(e.get("msg") or "").removeprefix("Value error, ")
-    return f"{loc}: {msg} [{e.get('type') or 'invalid'}]"
+    loc = e.get("loc") or ()
+    path = ".".join(_one_line(p) if isinstance(p, str) else str(p) for p in loc) or "arguments"
+    msg = _one_line(str(e.get("msg") or "").removeprefix("Value error, "))
+    return f"{path}: {msg} [{e.get('type') or 'invalid'}]"
 
 
-def feedback(op: Any, arguments: Any, errors: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
+def feedback(
+    op: Any,
+    arguments: Any,
+    errors: list[dict[str, Any]],
+    *,
+    left_out: int = 0,
+    include_example: bool = True,
+) -> tuple[str, dict[str, Any]]:
     """`(message, data)` for a call whose arguments failed validation: the
     message is the whole correction in one line-per-part block; `data`
-    carries the same parts typed, plus pydantic's `errors`."""
+    carries the same parts typed, plus the `errors` the refusal lists
+    (`validation_errors`) and, as `errors_more`, the `left_out` count of those it
+    does not."""
     model = op.input_model
     near = guesses(model, arguments)
-    req, opt = required_args(model), optional_args(model)
-    call = example(model, arguments, near)
+    req, opt = required_args(op), optional_args(op)
+    retry = _retry_example(op, arguments, near, errors) if include_example else None
     lines = [f"{op.name}: invalid arguments."]
     lines += [_error_line(e) for e in errors[:_MAX_ERRORS]]
-    if len(errors) > _MAX_ERRORS:
-        lines.append(f"(+{len(errors) - _MAX_ERRORS} more errors)")
+    if len(errors) + left_out > _MAX_ERRORS:
+        lines.append(f"(+{len(errors) + left_out - _MAX_ERRORS} more errors)")
     for key, target in near.items():
         lines.append(f"unknown {key!r}" + (f" — did you mean {target!r}?" if target else ""))
     lines.append("required: " + (", ".join(req) or "none"))
     if opt:
         more = f" (+{len(opt) - _MAX_OPTIONAL})" if len(opt) > _MAX_OPTIONAL else ""
         lines.append("optional: " + ", ".join(opt[:_MAX_OPTIONAL]) + more)
-    shown = json.dumps(call, ensure_ascii=False, default=str)
-    if len(shown) <= _MAX_EXAMPLE_CHARS:
-        lines.append(f"example: {shown}")
     data = {
         # HTTP's code for the same request (a 422 `detail.code`).
         "code": LoomValidationError.code,
-        # pydantic's `input` echoes the whole call on a missing field
-        "errors": [{k: v for k, v in e.items() if k not in ("input", "url")} for e in errors],
+        "errors": errors,
         "op": op.name,
         "required": req,
         "optional": opt,
         "unknown": near,
-        "example": call,
     }
+    if left_out:
+        data["errors_more"] = left_out
+    if retry is not None:
+        call, shown, hides = retry
+        lines.append(f"example: {shown}")
+        if hides:
+            lines.append(HIDDEN_VALUE_LINE)
+        data["example"] = call
     return "\n".join(lines), data
 
 
@@ -199,7 +438,7 @@ def refused_result(op: Any, detail: dict[str, Any]) -> dict[str, Any]:
     help call."""
     message = str(detail.get("message") or f"{op.name}: argument refused")
     if detail.get("code") == "UNKNOWN_ARGUMENT":
-        req, opt = required_args(op.input_model), optional_args(op.input_model)
+        req, opt = required_args(op), optional_args(op)
         message += "\nrequired: " + (", ".join(req) or "none")
         if opt:
             message += "\noptional: " + ", ".join(opt[:_MAX_OPTIONAL])

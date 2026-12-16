@@ -14,10 +14,22 @@ from __future__ import annotations
 
 from typing import Any
 
+from server.memory.domain.trust import attests
+
 
 def is_probationary(hit: Any) -> bool:
     return str(getattr(hit, "source_class", "") or "") == "external" and not bool(
         getattr(hit, "verified", False)
+    )
+
+
+def row_is_probationary(row: Any) -> bool:
+    """`is_probationary` for a stored row, whose attestation is its three columns, read
+    as the `verified` of a hit is written."""
+    return str(getattr(row, "source_class", "") or "") == "external" and not attests(
+        getattr(row, "verified_by", ""),
+        getattr(row, "verified_sha256", ""),
+        getattr(row, "content_sha256", ""),
     )
 
 

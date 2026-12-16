@@ -6,30 +6,21 @@ from __future__ import annotations
 
 import json
 import re
-import unicodedata
 from pathlib import Path
 
-from tests.unit.markdown_links import FENCE, HEADING
+from tests.unit.markdown_links import FENCE, HEADING, site_ids
 
 ROOT = Path(__file__).resolve().parents[2]
 CLAUDE = ROOT / "integrations" / "claude-code-plugin"
 CODEX = ROOT / "integrations" / "codex-plugin"
 
-SITE = "https://clickhouse.github.io/loom/"
+SITE = "https://loom.clickhouse.com/docs/"
 
 
 def _site_anchors(page: Path) -> set[str]:
-    """Heading ids as the site's Markdown renderer makes them (its default slugify):
-    ASCII only, and runs of hyphens and spaces folded into one hyphen."""
-    out = set()
-    for h in HEADING.findall(FENCE.sub("", page.read_text())):
-        text = (
-            unicodedata.normalize("NFKD", re.sub(r"<[^>]+>", "", h))
-            .encode("ascii", "ignore")
-            .decode()
-        )
-        out.add(re.sub(r"[-\s]+", "-", re.sub(r"[^\w\s-]", "", text).strip().lower()))
-    return out
+    """The heading ids the docs site gives a page."""
+    headings = HEADING.finditer(FENCE.sub("", page.read_text()))
+    return set(site_ids([(len(h[0]) - len(h[0].lstrip("#")), h[1]) for h in headings])) - {None}
 
 
 def _site_page(url: str) -> Path:

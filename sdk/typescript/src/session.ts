@@ -107,7 +107,8 @@ export class Session {
   /**
    * Whether the transcript is being stored: undefined until the first turn
    * is appended, false when the namespace has conversation logging off (an
-   * admin turns it on with `conversation.set_logging`); extraction and
+   * admin of the namespace, or a writer in a namespace of their own, turns it
+   * on with `conversation.set_logging`); extraction and
    * `resume()` keep working either way.
    */
   transcriptStored: boolean | undefined = undefined;
@@ -248,7 +249,7 @@ export class Session {
           if (res.stored === false && res.reason === "logging_disabled") {
             this.transcriptStored = false;
             this.agent.client.transport.log.warn(
-              `session ${this.sessionId}: conversation logging is off for namespace ${this.agent.namespace}; turns are not stored in the transcript (an admin enables it with conversation.set_logging). Extraction still runs.`,
+              `session ${this.sessionId}: conversation logging is off for namespace ${this.agent.namespace}; turns are not stored in the transcript (an admin of the namespace, or a writer in a namespace of their own, turns it on with conversation.set_logging). Extraction still runs.`,
             );
             break;
           }

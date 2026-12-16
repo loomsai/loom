@@ -1,25 +1,29 @@
 # Loom test suite
 
-| Directory                                                                 | Layer                                                                                        | Needs                                                | CI job                |
-| ------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- | ---------------------------------------------------- | --------------------- |
-| `tests/unit/`                                                             | unit and contract tests: pure logic, handlers against fakes, registry and snapshot contracts | nothing: no network, no ClickHouse, no credential    | `unit` (random order) |
-| `tests/unit/snapshots/`, `tests/unit/sdk_typing/`, `tests/unit/fixtures/` | pinned surfaces, type-contract cases, recorded inputs                                        |                                                      | `unit`                |
-| `tests/integration/`                                                      | real serialization, auth, ClickHouse semantics, transports, workers                          | a control plane (`LOOM_BASE_URL`) and its ClickHouse | `integration`         |
-| `tests/analyzer/`                                                         | every statement builder's shapes through the ClickHouse analyzer                             | a migrated ClickHouse                                | `integration`         |
-| `tests/code_lanes/`, `tests/fixtures/code_lanes/`                         | the multilingual extraction corpus and its expected rows                                     | nothing                                              | `unit`                |
-| `tests/inventory/`                                                        | the inventory and feature ledger ([README](inventory/README.md))                             | git                                                  | `unit`                |
+| Directory                                                                 | Layer                                                                                        | Needs                                                                                        | CI job                |
+| ------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- | --------------------- |
+| `tests/unit/`                                                             | unit and contract tests: pure logic, handlers against fakes, registry and snapshot contracts | nothing: no network, no ClickHouse, no credential                                            | `unit` (random order) |
+| `tests/unit/snapshots/`, `tests/unit/sdk_typing/`, `tests/unit/fixtures/` | pinned surfaces, type-contract cases, recorded inputs                                        |                                                                                              | `unit`                |
+| `tests/integration/`                                                      | real serialization, auth, ClickHouse semantics, transports, workers                          | a control plane (`LOOM_BASE_URL`) and its ClickHouse                                         | `integration`         |
+| `tests/analyzer/`                                                         | every statement builder's shapes through the ClickHouse analyzer                             | a migrated ClickHouse                                                                        | `integration`         |
+| `tests/snapshots/`                                                        | the ClickHouse statements of each write and present-time read, a file an op and authority    | a control plane (`LOOM_BASE_URL`) and its ClickHouse; `make write-shapes` rewrites the files | `integration`         |
+| `tests/code_lanes/`, `tests/fixtures/code_lanes/`                         | the multilingual extraction corpus and its expected rows                                     | nothing                                                                                      | `unit`                |
+| `tests/fixtures/code_diagram/`, `tests/fixtures/code_diagram_graphs.py`   | Mermaid goldens: `test_code_mermaid.py` renders and checks them, vitest parses them          | nothing                                                                                      | `unit`, vitest        |
+| `tests/fixtures/curator/`                                                 | the missing-knowledge report cases `test_curator_pass.py` drafts from                        | a control plane (`LOOM_BASE_URL`) and its ClickHouse                                         | `integration`         |
+| `tests/inventory/`                                                        | the inventory and feature ledger ([README](inventory/README.md))                             | git                                                                                          | `unit`                |
 
 ## Tiers and markers
 
 Marks must be registered (`strict_markers`). An unknown mark fails collection.
 
-| Marker        | Meaning                                                           | Where it runs                |
-| ------------- | ----------------------------------------------------------------- | ---------------------------- |
-| none          | ordinary test of its directory's layer                            | the directory's job          |
-| `slow`        | takes more than a few seconds                                     | `integration`                |
-| `destructive` | stops merges, or drops or rewrites shared objects                 | a disposable ClickHouse only |
-| `provider`    | calls a real LLM or embedding provider                            | skips without its key        |
-| `recovery`    | kills, restarts or resumes a worker, saga or migration mid-flight | `integration`                |
+| Marker              | Meaning                                                               | Where it runs                                                              |
+| ------------------- | --------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| none                | ordinary test of its directory's layer                                | the directory's job                                                        |
+| `slow`              | takes more than a few seconds                                         | `integration`                                                              |
+| `destructive`       | stops merges, or drops or rewrites shared objects                     | a disposable ClickHouse only                                               |
+| `provider`          | calls a real LLM or embedding provider                                | skips without its key                                                      |
+| `recovery`          | kills, restarts or resumes a worker, saga or migration mid-flight     | `integration`                                                              |
+| `oldest_clickhouse` | an integration file whose behaviour depends on the ClickHouse release | `integration`, and `integration-oldest` on the oldest release Loom runs on |
 
 `pytest.mark.flaky` (rerunfailures) hides a flake instead of fixing it. The inventory lists every use as a smell.
 
@@ -32,35 +36,42 @@ Marks must be registered (`strict_markers`). An unknown mark fails collection.
 - **Collection is deterministic.** Every xdist worker collects the suite and must get the same test ids, so a parametrize id never comes from `uuid4()`, the clock or a random draw.
 - **State goes back as it was found.** `tests/unit/conftest.py` holds autouse guards. Each one resets its state and fails the test that leaked it:
   - settings fields: use the `settings_override` fixture or `monkeypatch.setattr(settings, ...)`;
-  - the auth principal; the query tag and the cost accumulator (reset, not failed);
+  - the auth principal; the query tag, the cost accumulator and the saved provider keys (reset, not failed);
   - environment variables, the working directory, `logging.disable` and non-daemon threads left running: use `monkeypatch`, and join what you start. The root logger (handlers, level and the CLI's logging latch) is reset after every test without failing it. `sys.path` is not checked, because bench modules insert their directory on first import;
   - pending tasks on the session loop;
   - the LLM and embedder singletons. A test double left in either cache fails the test, and the embedding cache is emptied after every test;
   - a test double bound at import: a repository module outside `tests/` and dot directories (`server/`, `scripts/`, `bench/`, ...) first imported while a test patches a name it imports (`from pkg import Name` under `patch("pkg.Name")`) would keep the double for the rest of the process. A double is a mock (an autospec'd function included), an instance of a class defined under `tests/`, or a function or class defined under `tests/`; a `SimpleNamespace`, a `partial` or a plain value is not one. After such a test every repository module first imported in it, `tests/` helpers included, is dropped (reset, not failed), so the next import binds the real names. A module first imported in a module-, class- or session-scoped fixture's setup is outside that window.
 
-  They also empty the module caches (search key axis, corpus stats, error codes, deferred ledgers) before and after every test.
+  They also empty the module caches (search key axis, corpus stats, error codes, deferred ledgers) before and after every test. `tests/conftest.py` unfreezes the garbage collector after every test of every suite, since the server's startup freezes its heap (reset, not failed).
 
-- **Async tests.** The event loop is session-scoped (`asyncio_mode = "auto"`), so `@pytest.mark.asyncio` is optional. Use `await asyncio.sleep(...)`, never `time.sleep`. To wait for a condition, poll with a bounded `time.monotonic()` deadline rather than a fixed sleep.
-- **Deterministic time and randomness.** Inject a clock (a `_utcnow`-style seam) instead of comparing with the wall clock, and pass seeds explicitly. A dated fixture compared against today's date will eventually fail.
+- **Async tests.** The event loop is session-scoped (`asyncio_mode = "auto"`), so `@pytest.mark.asyncio` is optional. Use `await asyncio.sleep(...)`, never `time.sleep`. To wait for a condition, poll with a bounded `time.monotonic()` deadline rather than a fixed sleep. A test that leaves the process's Postgres pool on another loop (one `asyncio.run` opened, or a function loop) fails at its teardown, as does an integration test that leaves the ClickHouse client connected there (`tests/_loop_state.py`): while such a pool is held, every `pg.close_pool()` on the session loop raises `ProcessStopping`. Await that work in an async test instead; a test that needs a loop of its own patches in a registry of its own (`pg._pools`, `pg._opening` and `pg._closing`).
+- **Deterministic time and randomness.** Inject a clock (a `_utcnow`-style seam) instead of comparing with the wall clock, and pass seeds explicitly. A dated fixture compared against today's date will eventually fail. A new test that waits on a sub-second cleanup deadline read by `pg`, `pg_migrate`, `cell_control` or `provider_barrier`, or by the test's own loop (a native-command drain), takes the `pg_clock` fixture from `tests/unit/conftest.py` and runs on a function loop, so a paused process cannot spend the deadline. A module with its own clock is added to the fixture before its first such test. A test whose close child can cancel itself stays on the wall clock with bounds far above a pause. If a close (`Owner.close`, `pg.close_owned`) looped on a cancelled close child, it would always be ready to run, a manual clock would never reach its deadline, and the test would hang (the suite has no per-test timeout) instead of failing.
 - **Unit tests never read the developer's environment.** The unit conftest removes `LOOM_*` and provider keys before `server.settings` loads, and it shadows the integration suite's `.env` loader and token minting.
 
 ## Shared unit helpers
 
 Each helper is narrow, typed and has its own test. A helper builds the input or plays a boundary; the scenario and its assertions stay in the test.
 
-| Module                             | What it gives a test                                                                 |
-| ---------------------------------- | ------------------------------------------------------------------------------------ |
-| `tests/unit/ch_fake.py`            | `RecordingCH`: routed reads, recorded writes, and a failure on an unrouted read      |
-| `tests/unit/llm_fake.py`           | `ScriptedLLM`: scripted replies and faults, recorded prompts                         |
-| `tests/unit/clock_fake.py`         | `ManualClock`: time that moves only when told, and a record of every sleep           |
-| `tests/unit/principals.py`         | `principal(...)` builds an `AuthInfo`; `acting_as(...)` sets it and always resets it |
-| `tests/unit/memory_rows.py`        | a full `loom.memory` FINAL projection row                                            |
-| `tests/unit/schema_ddl.py`         | one object's DDL and columns from `schemas/schema.sql`                               |
-| `tests/unit/_tracker_config.py`    | the tracker source and credential JSON, the way a deploy sets them                   |
-| `tests/unit/install_versions.py`   | `GUARD_CASES`: release versions as `install.sh`'s downgrade guard orders them        |
-| `tests/unit/_memory_search_pkg.py` | patching a name every module of `server/memory/app/search/` binds                    |
-| `tests/unit/git_repo.py`           | `git(repo, ...)`: git in a repository the test made, no signing, no hooks            |
-| `tests/unit/markdown_links.py`     | the links and GitHub heading anchors of a Markdown page                              |
+| Module                                | What it gives a test                                                                                                                               |
+| ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tests/unit/ch_fake.py`               | `RecordingCH`: routed reads, recorded writes, and a failure on an unrouted read                                                                    |
+| `tests/unit/llm_fake.py`              | `ScriptedLLM`: scripted replies and faults, recorded prompts                                                                                       |
+| `tests/unit/clock_fake.py`            | `ManualClock`: time that moves only when told, and a record of every sleep; `idle_time`: a loop whose deadlines expire only while every task waits |
+| `tests/unit/principals.py`            | `principal(...)` builds an `AuthInfo`; `acting_as(...)` sets it and always resets it                                                               |
+| `tests/unit/memory_rows.py`           | a full `loom.memory` FINAL projection row                                                                                                          |
+| `tests/unit/schema_ddl.py`            | one object's DDL and columns from `schemas/schema.sql`                                                                                             |
+| `tests/unit/_tracker_config.py`       | the tracker source and credential JSON, the way a deploy sets them                                                                                 |
+| `tests/unit/install_versions.py`      | `GUARD_CASES`: release versions as `install.sh`'s downgrade guard orders them                                                                      |
+| `tests/unit/_memory_search_pkg.py`    | patching a name every module of `server/memory/app/search/` binds                                                                                  |
+| `tests/unit/git_repo.py`              | `git(repo, ...)`: git in a repository the test made, no signing, no hooks                                                                          |
+| `tests/unit/markdown_links.py`        | the links and GitHub heading anchors of a Markdown page                                                                                            |
+| `tests/unit/workflow_expressions.py`  | `expression_value(...)`: a workflow's `${{ }}` expression worked out as Python, over the contexts the test supplies                                |
+| `tests/unit/code_edit_fakes.py`       | `EditRepo` and `run_edit_context(...)`: `code.edit_context` over made-up index rows                                                                |
+| `tests/unit/code_bundle_fakes.py`     | `World`, `FakeRepo` and `install(...)`: `code.read` with `prefix` over made-up index rows, mirror blobs and call sites                             |
+| `tests/unit/join_fake.py`             | `wire_join(...)` and `directory_row(...)`: `namespace.join` over a fake directory row, admin list and grant lookup, with the rows it writes        |
+| `tests/unit/sdk_signin_header.py`     | `assert_refusal(...)`, `Op` and `blocking_get(...)`: the SDK's refusal of a sign-in token, an op that keeps each header, one blocking request      |
+| `tests/knowledge_factory_example.py`  | `comparable(...)`: an example result without the values that differ between runs                                                                   |
+| `tests/knowledge_factory_scripted.py` | `ScriptedLoom`: a scripted server for the knowledge factory example, with `run(...)` and `cleanup(...)` of its two commands                        |
 
 A new shared helper earns its place when several independent files need the same stable boundary. Don't create a catch-all utils module.
 

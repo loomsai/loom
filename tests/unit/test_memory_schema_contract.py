@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from server.core.retention_stamps import STAMP_COLUMNS
 from server.insights.app.ops import REQUIRED_SCHEMA_COLUMNS
 from server.memory.store import MEMORY_PERSISTED_COLS
 
@@ -35,7 +36,8 @@ def _columns_from_schema(table: str, *, materialized: bool = True) -> set[str]:
 def test_memory_persisted_cols_match_schema_dump() -> None:
     """RMT version writers must mirror every persisted loom.memory column."""
 
-    schema_columns = _columns_from_schema("memory", materialized=False)
+    # `ch.insert` sets the retention stamps on every row (`server/core/retention_stamps.py`).
+    schema_columns = _columns_from_schema("memory", materialized=False) - set(STAMP_COLUMNS)
     mirrored_columns = set(MEMORY_PERSISTED_COLS)
 
     assert mirrored_columns <= schema_columns

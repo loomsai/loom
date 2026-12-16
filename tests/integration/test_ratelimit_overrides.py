@@ -6,6 +6,7 @@ import asyncio
 import os
 import sys
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 
 import httpx
@@ -17,6 +18,7 @@ sys.path.insert(0, str(ROOT))
 
 from server.core.ratelimit import Limit, get_limiter  # noqa: E402
 from tests.integration._eventually import overrides_adopted  # noqa: E402
+from tests.integration._resources import minted_identity  # noqa: E402
 
 
 def _auth_headers() -> dict[str, str]:
@@ -33,24 +35,29 @@ async def _clean_limiter():
 
 @pytest.mark.asyncio
 async def test_success_response_carries_ratelimit_headers(
-    control_plane_url: str,
+    control_plane_url: str, mint_test_token: Callable[..., str]
 ) -> None:
-    ns = f"rl-h-{uuid.uuid4().hex[:6]}"
+    # Its own org's token: the headers show the bucket with the least room, and the
+    # suite's shared token draws one subject bucket for every test that sends it.
+    who = minted_identity(mint_test_token, "rl-h")
     async with httpx.AsyncClient(
-        base_url=control_plane_url, timeout=5.0, headers=_auth_headers()
+        base_url=control_plane_url,
+        timeout=5.0,
+        headers={"Authorization": f"Bearer {who['token']}"},
     ) as c:
         r = await c.post(
             "/v1/knowledge.add",
             json={
-                "org": f"test-org-{uuid.uuid4().hex[:6]}",
-                "namespace": ns,
+                "org": who["org"],
+                "namespace": who["namespace"],
                 "content": "x",
                 "source_uri": "s",
                 "tags": [],
             },
         )
     assert r.status_code == 200
-    # knowledge.add default: capacity=10, rate=2
+    # knowledge.add default: capacity=10, rate=2. In an org of its own the namespace
+    # bucket (9 of 10 left) has less room than the org's and the subject's (29 of 30).
     assert r.headers["X-RateLimit-Limit"] == "10"
     # First request consumed one token; remaining ~9
     assert int(r.headers["X-RateLimit-Remaining"]) in (8, 9)

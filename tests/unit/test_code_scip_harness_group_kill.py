@@ -37,7 +37,7 @@ def _alive(pid: int) -> bool:
 
 class _Repo:
     async def get_state(self, org: str, ns: str, key: str) -> str:
-        return {"git_head": "b" * 40, "scip_commit": "a" * 40}[key]
+        return {"git_head": "b" * 40, "scip_commit": "a" * 40}.get(key, "")
 
 
 def _cpp(tmp: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[], Awaitable[Any]]:
@@ -46,10 +46,10 @@ def _cpp(tmp: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[], Awaitable[A
     clang.write_text("")
     monkeypatch.setattr(code_scip_delta.settings, "code_scip_clang_path", str(clang))
 
-    async def _no_git(*_a: Any, **_k: Any) -> None:
+    async def _no_checkout(*_a: Any, **_k: Any) -> None:
         return None
 
-    monkeypatch.setattr(code_scip_delta, "git", _no_git)
+    monkeypatch.setattr(code_scip_delta, "move_checkout", _no_checkout)
     cfg = repo_config(org="o", namespace="ns", scip_checkout_dir=str(tmp), git_dir=str(tmp))
     repo: Any = _Repo()
     return lambda: code_scip_delta._run_repo(repo, cfg, code_scip_delta.CodeScipDeltaResult())
@@ -64,12 +64,16 @@ def _go(tmp: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[], Awaitable[An
 
 def _py(tmp: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[], Awaitable[Any]]:
     monkeypatch.setattr(code_scip_py_delta, "_harness_env", lambda *a: {})
-    return lambda: code_scip_py_delta._run_harness(tmp, "a", "b", tmp / "d.json")
+    cfg = repo_config()
+    return lambda: code_scip_py_delta._run_harness(tmp, "a", "b", tmp / "d.json", cfg=cfg)
 
 
 def _ts(tmp: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[], Awaitable[Any]]:
     monkeypatch.setattr(code_scip_ts_delta, "_harness_env", lambda *a: {})
-    return lambda: code_scip_ts_delta._run_harness(tmp, "a", "b", tmp / "d.json")
+    cfg = repo_config()
+    return lambda: code_scip_ts_delta._run_harness(
+        tmp, "a", "b", tmp / "d.json", (), paths=True, cfg=cfg
+    )
 
 
 _HARNESSES = {"cpp": _cpp, "go": _go, "py": _py, "ts": _ts}

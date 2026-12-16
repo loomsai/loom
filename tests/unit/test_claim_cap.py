@@ -233,6 +233,17 @@ def test_a_failed_grant_read_serves_the_last_answer_then_refuses(
         asyncio.run(grant_cache.grant_map(ORG, "alice"))
 
 
+def test_past_its_cap_the_least_recently_read_subject_reads_again(
+    ch: _CH, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(grant_cache._entries, "_maxsize", 2)
+    for subject in ("alice", "bob", "alice", "carol", "alice", "carol"):
+        asyncio.run(grant_cache.grant_map(ORG, subject))
+    assert ch.grant_reads == 3
+    asyncio.run(grant_cache.grant_map(ORG, "bob"))
+    assert ch.grant_reads == 4
+
+
 def test_concurrent_misses_read_the_grants_once(ch: _CH) -> None:
     async def _many() -> None:
         await asyncio.gather(*(grant_cache.grant_map(ORG, "alice") for _ in range(5)))

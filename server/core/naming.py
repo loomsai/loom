@@ -23,6 +23,10 @@ NAMESPACE_MAX_LEN = 128
 # The value of an absent optional identity field (user_id, session_id, run_id)
 # on the wire and in every row.
 SENTINEL = "-"
+# The values that name no user, session or run. The spend rollup's view
+# (170_agent_spend_hourly.sql) lists the same two, so a ledger row it counts
+# for no user is one `named` reads as no user.
+ANONYMOUS_IDS = ("", SENTINEL)
 # Namespaces single sign-on creates on a first sign-in (`u-<name>-<hash>`).
 # Their names follow from the email, so where it creates them nobody else
 # may: it would be waiting, with its creator's grants, for that person's
@@ -72,32 +76,75 @@ def mirror_name_sql(column: str = "namespace") -> str:
     return f"match({column}, '^{_MIRROR_FORM}$')"
 
 
-def not_mirror_sql(column: str = "namespace") -> str:
-    """A WHERE term that leaves mirrors out of a read over `column`."""
-    return f"NOT {mirror_name_sql(column)}"
+# A code store holds the chunks that several branches of one repository share
+# (docs/architecture/code-index-architecture.md). Like a mirror it is internal: no token is
+# admitted to a name of this form and no org-wide scope reaches one. Both forms are
+# refused at the same places, and they are read through the helpers below, so a reader
+# that must leave out what no caller may name calls one function. (Not to be confused with
+# `reserved_for_sso`, which keeps a different prefix for the accounts single sign-on makes.)
+_STORE_FORM = "crs-[0-9a-f]{24}"
+_STORE_NAME = re.compile(_STORE_FORM)
+_RESERVED_FORM = "(acl|crs)-[0-9a-f]{24}"
+_RESERVED_NAME = re.compile(_RESERVED_FORM)
+STORE_REFUSED = "names of the form crs-<24 hex> are reserved for code stores"
+RESERVED_REFUSED = (
+    "names of the form acl-<24 hex> and crs-<24 hex> are reserved for mirrors and code stores"
+)
 
 
-# `not_mirror_sql` over `namespace`, in Postgres's regex operator.
-NOT_MIRROR_PG = f"namespace !~ '^{_MIRROR_FORM}$'"
+def is_store_name(namespace: str) -> bool:
+    """Whether `namespace` has a code store's name."""
+    return _STORE_NAME.fullmatch(namespace) is not None
+
+
+def store_name_sql(column: str = "namespace") -> str:
+    """`is_store_name` over `column`, as a ClickHouse term."""
+    return f"match({column}, '^{_STORE_FORM}$')"
+
+
+def is_reserved_name(namespace: str) -> bool:
+    """Whether `namespace` has a mirror's or a code store's name: a name the gate admits no
+    token to, and no org-wide read or export shows."""
+    return _RESERVED_NAME.fullmatch(namespace) is not None
+
+
+def reserved_name_sql(column: str = "namespace") -> str:
+    """`is_reserved_name` over `column`, as a ClickHouse term."""
+    return f"match({column}, '^{_RESERVED_FORM}$')"
+
+
+def not_reserved_sql(column: str = "namespace") -> str:
+    """A WHERE term that leaves mirrors and code stores out of a read over `column`."""
+    return f"NOT {reserved_name_sql(column)}"
+
+
+# `not_reserved_sql` over `namespace`, in Postgres's regex operator.
+NOT_RESERVED_PG = f"namespace !~ '^{_RESERVED_FORM}$'"
 
 
 def named(value: str | None, *, wildcard: bool = False) -> str | None:
     """An identity filter's value, or None when it names nothing: empty, or the
     SENTINEL the SDKs stamp on every call that names no user, session or run.
     With `wildcard`, "*" (every agent / session) names nothing too."""
-    if not value or value == SENTINEL or (wildcard and value == "*"):
+    if value is None or value in ANONYMOUS_IDS or (wildcard and value == "*"):
         return None
     return value
 
 
+def org_or_sentinel(org: str) -> str:
+    """SENTINEL for an org that names none ("", "-" or "*"), so no org's erasure matches it."""
+    return named(org, wildcard=True) or SENTINEL
+
+
 def is_anonymous_user(user_id: str) -> bool:
-    """Whether `user_id` names no user: the sentinel, or sent empty (stored as given)."""
+    """Whether `user_id` names no user: the sentinel, or the empty string a stored row
+    may carry."""
     return named(user_id) is None
 
 
 def session_spellings(session_id: str) -> list[str]:
-    """The stored session ids that mean `session_id`: no session is '-' or sent empty
-    (stored as given), so either spelling is the other."""
+    """The stored session ids that mean `session_id`: no session is '-', or the empty
+    string a stored row may carry, so either spelling is the other."""
     return [SENTINEL, ""] if named(session_id) is None else [session_id]
 
 

@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Awaitable
 from typing import Any, cast
 
 from server.code.api.models_conventions import CodeSettingFactsOutput
@@ -25,14 +26,17 @@ from server.code.app.common import (
     schedule_code_trace,
 )
 from server.code.app.spans import code_span, set_code_span_attributes
-from server.code.app.ttl_cache import TtlCache
 from server.code.domain.index import setting_facts as sf
 from server.code.store.index import CodeRepo
+from server.core.ttl_cache import TtlCache
+from server.observability import degradations
 from server.settings import settings
 
 logger = logging.getLogger(__name__)
 
-_history_cache: TtlCache[str, list[dict[str, Any]]] = TtlCache(600.0, maxsize=256)
+_history_cache: TtlCache[str, list[dict[str, Any]]] = TtlCache(
+    600.0, name="code.history_chunks", maxsize=256
+)
 
 
 async def history_chunks(repo: CodeRepo, org: str, ns: str) -> list[dict[str, Any]]:
@@ -96,15 +100,11 @@ async def _declaration(repo: CodeRepo, org: str, ns: str, name: str) -> sf.Decla
     return None
 
 
-async def _control(repo: CodeRepo, org: str, ns: str) -> tuple[bool, str]:
-    probe = str(settings.code_setting_control)
-    if not probe:  # no control configured: the absence of a name proves nothing
-        return False, ""
-    try:
-        return (await _declaration(repo, org, ns, probe)) is not None, probe
-    except Exception as e:  # noqa: BLE001 — a failed control is a failed control
-        logger.info("setting_facts control failed: %s", e)
-        return False, probe
+async def _control(repo: CodeRepo, org: str, ns: str, probe: str) -> bool:
+    """Whether the index holds the declaration of the control setting `probe`; False with
+    no control configured, where the absence of a name proves nothing. A read that raises
+    raises: the handler names it `control_unread`."""
+    return bool(probe) and (await _declaration(repo, org, ns, probe)) is not None
 
 
 async def handle_code_setting_facts(input: Any) -> Any:
@@ -116,34 +116,45 @@ async def handle_code_setting_facts(input: Any) -> Any:
     facts = sf.Facts(name=name)
     if not sf.valid_name(name):
         return CodeSettingFactsOutput(name=name, verdict="not_a_setting", causes=["invalid_name"])
+    probe = str(settings.code_setting_control)
     with code_span("setting_facts.reads", seeds=1):
-        gathered = await asyncio.gather(
-            _control(repo, org, ns),
-            _declaration(repo, org, ns, name),
-            history_chunks(repo, org, ns),
-            repo.chunk_contains(org, ns, sf.RANDOMIZER_FILE, f'"{name}":', limit=4),
-            repo.grep_files(org, ns, name, path_prefix="tests/", limit=1),
-            return_exceptions=True,
-        )
-    control_ok, probe = (
-        cast(tuple[bool, str], gathered[0])
-        if not isinstance(gathered[0], BaseException)
-        else (False, "")
-    )
-    decl = gathered[1] if not isinstance(gathered[1], BaseException) else None
-    hist_rows = gathered[2] if not isinstance(gathered[2], BaseException) else []
-    rand_rows = gathered[3] if not isinstance(gathered[3], BaseException) else []
-    grep_res = gathered[4] if not isinstance(gathered[4], BaseException) else ([], 0)
-    for g in gathered:
+        # each read, and what it answers when it fails
+        reads: list[tuple[str, Awaitable[Any], Any]] = [
+            ("control", _control(repo, org, ns, probe), False),
+            ("declaration", _declaration(repo, org, ns, name), None),
+            ("history", history_chunks(repo, org, ns), []),
+            (
+                "randomizer",
+                repo.chunk_contains(org, ns, sf.RANDOMIZER_FILE, f'"{name}":', limit=4),
+                [],
+            ),
+            ("tests", repo.grep_files(org, ns, name, path_prefix="tests/", limit=1), ([], 0)),
+        ]
+        gathered = await asyncio.gather(*(r[1] for r in reads), return_exceptions=True)
+    got: list[Any] = []
+    unread: list[str] = []
+    for (read, _, default), g in zip(reads, gathered, strict=True):
         if isinstance(g, BaseException):
-            logger.info("setting_facts read failed (open): %s", g)
-    facts.declaration = cast(sf.Declaration | None, decl)
-    facts.history = sf.parse_history(cast(list[dict[str, Any]], hist_rows), name)
-    facts.randomization = sf.parse_randomization(cast(list[dict[str, Any]], rand_rows), name)
-    facts.tests_total = int(cast(tuple[Any, int], grep_res)[1] or 0)
+            degradations.partial("code_index", f"setting_{read}_unread", g)
+            logger.info("setting_facts: %s read failed (open): %s", read, g)
+            unread.append(read)
+            g = default
+        got.append(g)
+    control_ok = got[0] is True
+    facts.declaration = cast(sf.Declaration | None, got[1])
+    facts.history = sf.parse_history(cast(list[dict[str, Any]], got[2]), name)
+    facts.randomization = sf.parse_randomization(cast(list[dict[str, Any]], got[3]), name)
+    facts.tests_total = int(cast(tuple[Any, int], got[4])[1] or 0)
     verdict, causes = sf.verdict_of(facts, control_ok=control_ok)
-    if isinstance(gathered[2], BaseException):
-        causes = [*causes, "history_unread"]
+    if "control" in unread and "control_failed" in causes:
+        # a control read that raised is no control that found nothing: a later read may run it
+        causes = [c for c in causes if c != "control_failed"] + ["control_unread"]
+    if "declaration" in unread:
+        # an unread declaration is no absent one: the name may be a setting
+        verdict = "unknown" if verdict == "not_a_setting" else verdict
+        causes = [c for c in causes if c != "no_declaration"] + ["declaration_unread"]
+    # an unread test count is named in `degraded` only
+    causes += [f"{r}_unread" for r in unread if r in ("history", "randomizer")]
     trace_run_id = new_trace_run_id()
     schedule_code_trace(
         org=org,

@@ -19,6 +19,7 @@ allow-list line that no longer occurs, so the list only shrinks.
 from __future__ import annotations
 
 import ast
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -64,10 +65,14 @@ CORE_IO = (
     "server.core.idempotency",
     "server.core.ratelimit_shared",
     "server.core.namespace_write_marks",
+    "server.core.write_stamps",
     "server.core.hosts",
     "server.core.webhooks",
     "server.core.leases",
     "server.core.object_store",
+    "server.core.vectors.index.state",
+    "server.core.vectors.index.pg_state",
+    "server.core.vectors.index.build",
 )
 
 
@@ -254,3 +259,35 @@ def test_the_server_parses_no_original_and_the_extractor_reads_no_server_code() 
     assert not _importers(SERVER, ("loom_extractor", "sqlglot", "pypdf"))
     assert not _importers(SERVER / "knowledge", ("tomllib", "html.parser", "zipfile", "xml"))
     assert not _importers(ROOT / "extractor", ("server",))
+
+
+def test_the_rename_domain_reads_only_the_code_domain_and_the_standard_library() -> None:
+    """A rename plan's pure parts take tree-sitter objects and file bytes as arguments,
+    so a plan can be built and tested from any facts without a parser or a store."""
+    code = SERVER / "code" / "domain"
+    modules = [code / "identifiers.py", *sorted((code / "rename").glob("*.py"))]
+    outside = sorted(
+        f"{p.relative_to(ROOT)} imports {name}"
+        for p in modules
+        for name in _all_imports(p)
+        if name.partition(".")[0] not in sys.stdlib_module_names
+        and not name.startswith("server.code.domain.")
+    )
+    assert len(modules) > 2 and not outside
+
+
+def test_the_follow_engine_imports_only_the_code_plane_and_the_core() -> None:
+    """The engine follows any anchor table through its subject and reads no setting; the
+    domain rules let one plane's app import another's, so this names the engine's modules."""
+    engine = [
+        SERVER / "code" / "app" / "anchor_follow.py",
+        SERVER / "code" / "app" / "anchor_reads.py",
+        SERVER / "code" / "domain" / "anchor_rows.py",
+    ]
+    assert not [
+        f"{p.relative_to(ROOT)} imports {name}"
+        for p in engine
+        for name in _all_imports(p)
+        if name.partition(".")[0] == "server"
+        and not name.startswith(("server.code.", "server.core."))
+    ]

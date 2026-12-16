@@ -65,6 +65,31 @@ describe("RowMenu", () => {
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
     expect(trigger).toHaveFocus();
   });
+
+  // The tooltip would cover the control beside the trigger, which a click then cannot reach.
+  it("opens no tooltip on the focus a closing menu gives back, and does on the next focus", async () => {
+    const user = userEvent.setup();
+    render(
+      <>
+        <RowMenu name="row" items={items()} />
+        <button type="button">Next</button>
+      </>,
+    );
+    const trigger = screen.getByRole("button", { name: "Actions for row" });
+    trigger.focus();
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("More actions");
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(screen.getByRole("menuitem", { name: "Rename" })).toHaveFocus());
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    expect(trigger).toHaveFocus();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    await user.tab();
+    await user.tab({ shift: true });
+    expect(trigger).toHaveFocus();
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("More actions");
+  });
 });
 
 describe("RowMenu in a one-tab-stop grid row", () => {

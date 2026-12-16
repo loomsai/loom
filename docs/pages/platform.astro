@@ -1,0 +1,179 @@
+---
+import { GridContainer } from "@clickhouse/click-ui/GridContainer";
+import { Icon } from "@clickhouse/click-ui/Icon";
+import { Link } from "@clickhouse/click-ui/Link";
+import { Panel } from "@clickhouse/click-ui/Panel";
+import { Text } from "@clickhouse/click-ui/Text";
+import { Title } from "@clickhouse/click-ui/Title";
+import { Image } from "astro:assets";
+import SiteFrame from "../components/SiteFrame.astro";
+import memories from "../assets/screenshots/memories.webp";
+import documents from "../assets/screenshots/document-search.webp";
+import callers from "../assets/screenshots/code-callers.webp";
+
+const capabilities = [
+  {
+    id: "memory",
+    title: "Shared memory",
+    outcome: "Keep the decision and the reason behind it",
+    detail:
+      "Save what an agent learned as a fact, decision, or procedure. Retrieve it in later sessions, see why a memory changed, and review conflicts before your team relies on them.",
+    example: "A reviewer can check an earlier release decision and the evidence behind it.",
+    image: memories,
+    alt: "Loom memory dashboard showing saved facts, a pinned memory, and a flagged conflict",
+    href: "/docs/use-cases/agent-memory",
+    cta: "Explore agent memory",
+  },
+  {
+    id: "documents",
+    title: "Document search",
+    outcome: "Find an answer you can check",
+    detail:
+      "Search connected documents and retrieve passages with citations. People and agents can open the document revision behind an answer and verify the passage in context.",
+    example: "An agent can retrieve an approval policy and cite the passage that sets the limit.",
+    image: documents,
+    alt: "Loom document search results with citations to document revisions and line ranges",
+    href: "/docs/use-cases/document-search",
+    cta: "Explore document search",
+  },
+  {
+    id: "code",
+    title: "Code intelligence",
+    outcome: "See how a change travels through code",
+    detail:
+      "Index your repositories to find definitions, callers, and affected code. Attach memories to files and symbols and check whether the source they describe has changed.",
+    example: "An agent can find who calls a function and recover a decision about its behavior before editing.",
+    image: callers,
+    alt: "Loom repository explorer showing a function definition and its callers",
+    href: "/docs/use-cases/code-intelligence",
+    cta: "Explore code intelligence",
+  },
+];
+
+const workflows = [
+  {
+    title: "Sessions and runs",
+    detail: "Recover context from recorded conversations, pick up a session, and trace what an agent run did.",
+    href: "/docs/use-cases/runs-and-pr-history",
+    cta: "Explore sessions and runs",
+  },
+  {
+    title: "Tasks and decisions",
+    detail: "Hand off work and record decisions with the context other agents need to act on them.",
+    href: "/docs/features/tasks-and-decisions",
+    cta: "Explore tasks and decisions",
+  },
+  {
+    title: "Tracker and pull request history",
+    detail: "Connect issues, related pull requests, and review history to the repositories your agents work on.",
+    href: "/docs/features/tracker/overview",
+    cta: "Explore tracker and PR history",
+  },
+  {
+    title: "Usage and audit",
+    detail:
+      "See memory changes and API activity, review model usage and costs, and export usage to your data warehouse.",
+    href: "/docs/features/observability/cost-and-usage",
+    cta: "Explore usage and costs",
+  },
+];
+---
+
+<SiteFrame
+  title="Product | ClickHouse Loom"
+  description="Explore Loom's shared agent memory, cited document search, code intelligence, and workflows across sessions."
+  path="/platform"
+>
+  <div class="product-intro">
+    <div>
+      <Title type="h1" size="xl" family="brand">Memory, documents, and code in one place</Title>
+      <Text color="muted" className="lead">Find the decision, verify its source, and hand that context to the next agent.</Text>
+      <div class="site-actions">
+        <Link className="primary" href="/playground/source-change">Try the Playground <Icon name="arrow-right" size="sm" className="link-arrow" aria-hidden="true" /></Link>
+        <Link className="secondary" href="/use-cases">Browse use cases</Link>
+      </div>
+    </div>
+    <nav class="jump-links" aria-label="On this page">
+      {capabilities.map(({ id, title }) => <Link href={`#${id}`}>{title}<Icon aria-hidden="true" className="jump-icon" name="arrow-down" size="sm" /></Link>)}
+      <Link href="#workflows">Agent workflows<Icon aria-hidden="true" className="jump-icon" name="arrow-down" size="sm" /></Link>
+      <Link href="#connect">Connect your tools<Icon aria-hidden="true" className="jump-icon" name="arrow-down" size="sm" /></Link>
+    </nav>
+  </div>
+
+  {capabilities.map(({ id, title, outcome, detail, example, image, alt, href, cta }) => (
+    <section class="site-section capability" id={id} aria-labelledby={`${id}-title`}>
+      <div class="section-copy">
+        <Text color="muted" className="capability-label">{title}</Text>
+        <Title type="h2" size="lg" id={`${id}-title`}>{outcome}</Title>
+        <Text color="muted">{detail}</Text>
+        <Text color="muted" className="example">{example}</Text>
+        <div class="site-actions">
+          <Link className="text-link" href={href}>{cta} <Icon name="arrow-right" size="sm" className="link-arrow" aria-hidden="true" /></Link>
+          {id === "memory" && <Link className="secondary" href="/agent-memory-selector">Compare memory setups</Link>}
+        </div>
+      </div>
+      <Image
+        src={image}
+        format="webp"
+        widths={[360, 480, 640, 800, 960, image.width]}
+        sizes="(max-width: 55rem) 94vw, (min-width: 96rem) 56vw, 50vw"
+        alt={alt}
+        loading="lazy"
+        decoding="async"
+      />
+    </section>
+  ))}
+
+  <section class="site-section" id="workflows" aria-labelledby="workflows-title">
+    <div class="section-copy">
+      <Title type="h2" size="lg" id="workflows-title">Coordinate work across agents</Title>
+      <Text color="muted">Follow agent activity, recover earlier context, and hand work between agents. The <Link href="/docs/guides/software-factory-tools">AI software factory tools guide</Link> shows how to test those handoffs with your repository, CI, and review process.</Text>
+    </div>
+    <GridContainer className="site-grid" isResponsive={false}>
+      {workflows.map(({ title, detail, href, cta }) => (
+        <Panel orientation="vertical" alignItems="start" gap="none" hasBorder role="article" className="site-panel">
+          <Title type="h3" size="md">{title}</Title>
+          <Text color="muted">{detail}</Text>
+          <Link href={href}>{cta} <Icon name="arrow-right" size="sm" className="link-arrow" aria-hidden="true" /></Link>
+        </Panel>
+      ))}
+    </GridContainer>
+  </section>
+
+  <section class="site-section" id="connect" aria-labelledby="connect-title">
+    <div class="section-copy">
+      <Title type="h2" size="lg" id="connect-title">Connect your tools</Title>
+      <Text color="muted">Connect a coding agent through its plugin or MCP, or add Loom to your application with an SDK.</Text>
+    </div>
+    <div class="site-actions">
+      <Link className="primary" href="/docs/features/integrations">Find your integration</Link>
+      <Link className="secondary" href="/docs/getting-started/connect-a-coding-agent">Connect a coding agent</Link>
+      <Link className="secondary" href="/docs/getting-started/first-agent">Build with an SDK</Link>
+    </div>
+  </section>
+</SiteFrame>
+
+<style>
+  .product-intro { display: grid; grid-template-columns: minmax(0, 2fr) minmax(16rem, 1fr); align-items: end; gap: clamp(1.5rem, 5vw, 5rem); }
+  .jump-links { display: grid; gap: 0.2rem; padding-block: 0.1rem; }
+  .jump-links a { display: flex; justify-content: space-between; align-items: center; gap: 0.55rem; min-height: 2.75rem; border-bottom: 1px solid var(--line); text-decoration: none; font-size: 0.92rem; }
+  .jump-links :global(.jump-icon), .jump-links a:hover { color: var(--accent); }
+  .jump-links :global(.jump-icon) { flex: none; }
+  .capability { display: grid; grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr); align-items: center; gap: clamp(1.5rem, 5vw, 5rem); }
+  .capability img { min-width: 0; display: block; width: 100%; height: auto; border: 1px solid var(--line); border-radius: var(--radius); }
+  .capability-label { color: var(--accent); font-size: 0.88rem; font-weight: 650; margin-bottom: 0.7rem; }
+  .section-copy .example { border-inline-start: 2px solid var(--line); padding-inline-start: 0.85rem; margin-top: 1.05rem; }
+  #workflows .site-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  @media (min-width: 55.01rem) { .capability:nth-of-type(even) { grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr); } .capability:nth-of-type(even) img { grid-area: 1 / 1; } }
+  @media (min-width: 96rem) {
+    .jump-links { grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 1.25rem; }
+    .capability { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); }
+    .capability:nth-of-type(even) { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
+    #workflows .site-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  }
+  @media (max-width: 55rem) {
+    .capability, .product-intro { grid-template-columns: minmax(0, 1fr); }
+    .jump-links { grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 0.85rem; }
+  }
+  @media (max-width: 40rem) { #workflows .site-grid { grid-template-columns: minmax(0, 1fr); } }
+</style>

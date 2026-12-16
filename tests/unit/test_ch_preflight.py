@@ -237,6 +237,81 @@ def test_a_missing_database_is_created_only_when_asked() -> None:
         preflight.check(FakeCH(database=False), need="read")
 
 
+def test_replicated_mergetree_requires_a_precreated_database(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "ch_replicated_mergetree", True)
+    ch = FakeCH(database=False)
+
+    with pytest.raises(preflight.PreflightError, match="ENGINE = Replicated") as e:
+        preflight.check(ch, need="server")
+
+    assert not e.value.needs_admin
+    assert not any(sql.startswith("CREATE DATABASE") for sql in ch.ran)
+
+
+@pytest.mark.parametrize("database", ["loom", "custom_loom"])
+def test_preflight_reports_ledger_conflict_before_database_layout(
+    monkeypatch: pytest.MonkeyPatch, database: str
+) -> None:
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "ch_database", database)
+    monkeypatch.setattr(settings, "ch_telemetry_database", "custom_telemetry")
+    monkeypatch.setattr(settings, "ch_replicated_mergetree", True)
+
+    class ExistingInstall(FakeCH):
+        def query(self, sql: str, **kwargs: Any) -> SimpleNamespace:
+            if "countIf" in sql and "system.tables" in sql:
+                return SimpleNamespace(result_rows=[(0, 1, 1)])
+            if "system.tables" in sql and "_migrations" in sql:
+                assert kwargs["parameters"]["db"] == database
+                return SimpleNamespace(result_rows=[("ReplacingMergeTree",)])
+            if "system.databases" in sql:
+                return SimpleNamespace(result_rows=[(database, "Atomic")])
+            return super().query(sql, **kwargs)
+
+    ch = ExistingInstall()
+    with pytest.raises(
+        preflight.PreflightError, match="conflicts with the existing _migrations"
+    ) as e:
+        preflight.check(ch, need="server")
+    assert "ReplacingMergeTree" in str(e.value)
+    assert "Create both databases" not in str(e.value)
+    assert not e.value.needs_admin
+    assert not any(sql.startswith("CREATE") for sql in ch.ran)
+
+
+@pytest.mark.parametrize("engine", [None, "Atomic", "Replicated"])
+def test_replicated_preflight_checks_the_configured_telemetry_database(
+    monkeypatch: pytest.MonkeyPatch, engine: str | None
+) -> None:
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "ch_replicated_mergetree", True)
+    monkeypatch.setattr(settings, "ch_telemetry_database", "custom_telemetry")
+
+    class Databases(FakeCH):
+        def query(self, sql: str, **kwargs: Any) -> SimpleNamespace:
+            if "system.databases" in sql:
+                assert kwargs["parameters"]["names"] == ["loom", "custom_telemetry"]
+                rows = [("loom", "Replicated")]
+                if engine is not None:
+                    rows.append(("custom_telemetry", engine))
+                return SimpleNamespace(result_rows=rows)
+            return super().query(sql, **kwargs)
+
+    ch = Databases()
+    if engine == "Replicated":
+        preflight.check(ch, need="server")
+    else:
+        with pytest.raises(preflight.PreflightError, match="custom_telemetry.*ENGINE = Replicated"):
+            preflight.check(ch, need="server")
+    assert not any(sql.startswith("CREATE DATABASE") for sql in ch.ran)
+
+
 def test_the_admin_pointer_is_in_the_message_but_not_the_reason() -> None:
     e = preflight.PreflightError("an admin has to run Loom's setup SQL", needs_admin=True)
     assert "`loom ch-setup --print-sql` prints it" in str(e)
@@ -807,7 +882,7 @@ def test_every_process_needs_what_the_workers_run() -> None:
     # Boot migrations off changes nothing: the workers and provider rebuilds run.
     with pytest.raises(preflight.PreflightError) as e:
         preflight.check(NoWorkerGrants(), need="server", migrates=False)
-    assert "is missing OPTIMIZE, TRUNCATE on loom.*" in str(e.value)
+    assert "is missing OPTIMIZE, TRUNCATE, SYSTEM REFRESH VIEW on loom.*" in str(e.value)
 
 
 class _NoTelemetryGrants(FakeCH):
@@ -881,32 +956,68 @@ async def test_boot_and_the_doctor_say_whether_this_process_migrates(
     assert seen == [boot_migrate, boot_migrate]
 
 
-def test_a_server_without_refresh_view_boots_with_a_warning() -> None:
-    class NoRefresh(FakeCH):
+class _NoRefresh(FakeCH):
+    """Every grant but SYSTEM REFRESH VIEW, alone or in the server list."""
+
+    def command(self, sql: str, **kwargs: Any) -> Any:
+        if sql.startswith("CHECK GRANT ") and "SYSTEM REFRESH VIEW" in sql:
+            return 0
+        return super().command(sql, **kwargs)
+
+
+def test_a_server_without_refresh_view_does_not_boot() -> None:
+    with pytest.raises(preflight.PreflightError) as e:
+        preflight.check(_NoRefresh(), need="server")
+    assert e.value.needs_admin
+    assert "is missing SYSTEM REFRESH VIEW on loom.*" in str(e.value)
+    assert "GRANT CURRENT GRANTS ON loom.* TO `loom`" in str(e.value)
+    preflight.check(_NoRefresh(), need="read")
+
+
+def test_the_missing_refresh_grant_names_the_physical_database(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server.settings import settings
+
+    class NoRefreshOnCell(FakeCH):
         def command(self, sql: str, **kwargs: Any) -> Any:
-            if sql == f"CHECK GRANT {preflight.REFRESH_GRANT} ON loom.*":
+            if sql.startswith("CHECK GRANT ") and "SYSTEM REFRESH VIEW ON cell_7.*" in sql:
                 return 0
             return super().command(sql, **kwargs)
 
-    server = preflight.check(NoRefresh(), need="server")
-    assert server.no_refresh
-    assert "may not SYSTEM REFRESH VIEW on loom.*" in preflight.warnings(server)
-    assert not preflight.check(NoRefresh(), need="read").no_refresh
+    monkeypatch.setattr(settings, "ch_database", "cell_7")
+    with pytest.raises(preflight.PreflightError) as e:
+        preflight.check(NoRefreshOnCell(), need="server")
+    assert "is missing SYSTEM REFRESH VIEW on cell_7.*" in str(e.value)
+    assert "GRANT CURRENT GRANTS ON cell_7.* TO" in str(e.value)
 
 
-def test_ch_setup_says_a_missing_refresh_grant_and_how_to_give_it(
+async def test_boot_and_the_doctor_refuse_a_server_without_refresh_view(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server import boot
+    from server.cli import doctor
+
+    def ready(**kwargs: Any) -> preflight.Server:
+        return preflight.check(_NoRefresh(), need=kwargs["need"], migrates=kwargs["migrates"])
+
+    monkeypatch.setattr(preflight, "require_ready", ready)
+    with pytest.raises(RuntimeError, match="ClickHouse preflight: .*SYSTEM REFRESH VIEW"):
+        await boot.require_clickhouse_ready()
+    name, status, detail = doctor._doctor_preflight_check()
+    assert (name, status) == ("clickhouse_preflight", doctor.FAIL)
+    assert "is missing SYSTEM REFRESH VIEW on loom.*" in detail
+
+
+def test_ch_setup_says_a_missing_refresh_grant_and_prints_the_admin_sql(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    class NoRefresh(FakeCH):
-        def command(self, sql: str, **kwargs: Any) -> Any:
-            if sql == f"CHECK GRANT {preflight.REFRESH_GRANT} ON loom.*":
-                return 0
-            return super().command(sql, **kwargs)
-
     monkeypatch.setattr(ch_setup, "reader_objects", lambda ch, reader: "config")
     monkeypatch.setattr(ch_setup, "reader_status", lambda reader: (True, ""))
-    assert ch_setup._set_up(NoRefresh(), "loom_app", "loom_reader") == 0
-    assert "GRANT SYSTEM REFRESH VIEW ON loom.* TO `loom_app`" in capsys.readouterr().out
+    assert ch_setup._set_up(_NoRefresh(), "loom_app", "loom_reader") == 1
+    err = capsys.readouterr().err
+    assert err.startswith("✗ ") and "is missing SYSTEM REFRESH VIEW on loom.*" in err
+    assert "GRANT CURRENT GRANTS ON loom.* TO `loom_app`" in err
 
 
 def test_a_reader_rebuilt_for_new_caps_says_to_recreate_loom(

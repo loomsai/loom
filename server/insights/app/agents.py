@@ -6,6 +6,7 @@ import time
 from typing import Any
 
 from server.core.ch import get_client
+from server.core.ttl_cache import TtlCache
 from server.insights.api.models_agents import (
     AgentsConnectedInput,
     AgentsConnectedOutput,
@@ -14,7 +15,15 @@ from server.insights.api.models_agents import (
 from server.insights.store import agents as agents_store
 from server.settings import settings
 
-_connected_cache: dict[tuple[str, str, int, str], tuple[float, AgentsConnectedOutput]] = {}
+# key -> (read at, answer), kept the TTL read at the put; the setting is live, so a reader
+# checks the age too.
+_connected_cache: TtlCache[tuple[str, str, int, str], tuple[float, AgentsConnectedOutput]] = (
+    TtlCache(
+        lambda: settings.insights_agents_connected_ttl_s,
+        name="insights.agents_connected",
+        maxsize=512,
+    )
+)
 # How far back `first_seen` looks. Partitioned by month, so a month is one or two partitions
 # instead of the whole table.
 _FIRST_SEEN_LOOKBACK_DAYS = 30
@@ -69,7 +78,7 @@ async def handle_agents_connected(input: AgentsConnectedInput) -> AgentsConnecte
             where, params, lookback_days=_FIRST_SEEN_LOOKBACK_DAYS, ch=ch
         )
         out = AgentsConnectedOutput(rows=[], window_hours=int(input.window_hours), new_count=n)
-        _connected_cache[cache_key] = (time.monotonic(), out)
+        _connected_cache.put(cache_key, (time.monotonic(), out))
         return out
     # `first_seen` tells a recently-active agent from a newly-appeared one. The badge asks
     # "new in the last day", and an agent idle for the whole lookback and back reads as new
@@ -92,7 +101,5 @@ async def handle_agents_connected(input: AgentsConnectedInput) -> AgentsConnecte
         ],
         window_hours=int(input.window_hours),
     )
-    if len(_connected_cache) > 512:
-        _connected_cache.clear()
-    _connected_cache[cache_key] = (time.monotonic(), out)
+    _connected_cache.put(cache_key, (time.monotonic(), out))
     return out

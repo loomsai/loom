@@ -204,3 +204,51 @@ async def test_list_pages_through_every_grant(
 
         with pytest.raises(ValidationError):
             await adm.call("grants.list", namespace=other, cursor=pages[0]["next_cursor"])
+
+
+@pytest.mark.asyncio
+async def test_org_lists_page_through_every_user_and_namespace(
+    control_plane_url,
+    mint_test_token,
+) -> None:
+    """admin.users and namespace.list walk an org a page at a time: every user and every
+    namespace comes back once, the last page says so, and a cursor is refused under
+    other filters."""
+    from loom import Agent
+    from loom.errors import ValidationError
+
+    org = f"grants-{uuid.uuid4().hex[:6]}"
+    names = sorted(f"ns-{i}-{uuid.uuid4().hex[:6]}" for i in range(3))
+    admin_tok = mint_test_token(
+        org=org, namespaces=["*"], roles=["org_admin", "admin"], subject="admin@x"
+    )
+
+    async with Agent(
+        org=org, namespace=names[0], agent="adm", base_url=control_plane_url, api_key=admin_tok
+    ) as adm:
+        for name in names:
+            await adm.call("namespace.register", namespace=name, owner_email="admin@x")
+        members = sorted(f"member{i}@x" for i in range(3))
+        for subject in members:
+            await adm.call("grants.create", subject=subject, role="viewer", granted_by="admin@x")
+
+        async def walk(op: str, key: str, rows: str, **filters: object) -> list[list[str]]:
+            pages: list[list[str]] = []
+            cursor = None
+            while len(pages) < 10:
+                page = await adm.call(op, limit=2, cursor=cursor, **filters)
+                pages.append([row[key] for row in page[rows]])
+                assert page["truncated"] is (page["next_cursor"] is not None)
+                if page["next_cursor"] is None:
+                    return pages
+                cursor = page["next_cursor"]
+            raise AssertionError(f"{op} did not end")
+
+        users = await walk("admin.users", "subject", "users", include_service_accounts=True)
+        assert sum(users, []) == sorted(["admin@x", *members])
+        assert all(len(p) == 2 for p in users[:-1])
+        assert sum(await walk("namespace.list", "namespace", "rows"), []) == names
+
+        first = await adm.call("admin.users", limit=1, include_service_accounts=True)
+        with pytest.raises(ValidationError):
+            await adm.call("admin.users", limit=1, cursor=first["next_cursor"])

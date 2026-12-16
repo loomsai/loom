@@ -1,3 +1,8 @@
+---
+seo:
+  title: Duplicate issues and regression candidates
+---
+
 # Issue duplicate checks and regression candidates for agents
 
 With `LOOM_TRACKER_ORG` set and a registered source, Loom lets agents check whether a bug is already reported and rank changes that may
@@ -62,8 +67,11 @@ repository not listed is never read.
 | restricted | private rows too; every read needs a token that names the namespace plus a live direct grant                  | `approval`                     |
 
 Readers join with `namespace.join` (`role: "viewer"`): an open namespace admits at once,
-service accounts included; a restricted one waits for its admin. Layouts and enforcement
-are in [public and private](record-contract.md#public-and-private); the access model is in
+service accounts included. A restricted one takes no join from a reader with no grant or
+request there, and answers as for an absent name: its admin adds the reader
+(`grants.invite` for a person, `grants.create` for a service account). Layouts and
+enforcement are in [public and private](record-contract.md#public-and-private); the
+access model is in
 [identities and namespaces](../../concepts/identities-and-namespaces.md).
 
 ## The operations
@@ -145,8 +153,8 @@ stored logistic fit:
 
 `none` means "no calibrated evidence of a duplicate", not "not reported"; read the
 `related` list anyway. Addressed to a code namespace, the check reads every tracker the
-caller may read, the bound one first, up to `LOOM_TRACKER_DUPCHECK_FANOUT_NAMESPACES`
-(default 4), and names each item's namespace.
+caller may read, the bound one first and no other soft-deleted one, up to
+`LOOM_TRACKER_DUPCHECK_FANOUT_NAMESPACES` (default 4), and names each item's namespace.
 
 ### Bisect
 
@@ -296,28 +304,74 @@ repository stays closed to anyone the gate refuses. `tracker.binding` reports wh
 namespace resolves to; unbound, refused and "no tracker" are the same answer
 (`kind: "none"`), so a refusal reveals nothing.
 
+## What fills a tracker
+
+Loom reads a tracker's database and never writes it. Something else writes the issues
+and pull requests:
+
+- the tracker feed, `loom tracker-feed sync`, run on a schedule on a host, for
+  [GitHub](github-feed.md) or [Linear](linear-feed.md);
+- or a job of the team's own, which writes rows of the [record contract](record-contract.md).
+
+After each `sync` the feed records how the run ended, and `tracker.source.list` answers
+it as `feed` on the source's row:
+
+| Key           | Value                                                                    |
+| ------------- | ------------------------------------------------------------------------ |
+| `provider`    | `github` or `linear`; empty when the run could not read it               |
+| `last_run_at` | When the run ended, as the feed host's clock read it, in UTC             |
+| `ok`          | Whether the run ended without an error                                   |
+| `error`       | Empty for a run that ended without an error, else one of the codes below |
+
+| `error`      | The run ended because                                                                                                            |
+| ------------ | -------------------------------------------------------------------------------------------------------------------------------- |
+| `credential` | the provider refused the feed's credential: GitHub answered that the token expired or was revoked, or Linear refused the API key |
+| `provider`   | the provider did not answer, or answered with a status or in a form the feed refuses                                             |
+| `capacity`   | the run reached its page limit before it could move on                                                                           |
+| `refused`    | one of the feed's own checks refused its settings, a credential or the record                                                    |
+| `timeout`    | the run passed its time limit                                                                                                    |
+| `internal`   | of any other error, a busy writer lease included; the job's output names it                                                      |
+
+The report holds a provider name, a time and a code. It never holds the error's text, a
+repository, a host or a token. There is one report per source: the last run of any of
+its repositories replaces it. `feed` is `null` when no run was reported, which is also
+what a source filled by the team's own job answers, and the key is absent when the
+report could not be read. `init`, `configure`, `documents` and `ignore` report nothing,
+and a `sync` refused before its source is known to be registered reports nothing either.
+
+On the Repositories page a tracker read through Loom's views that has no reported run,
+and whose counts show no issue and no pull request, is marked _Nothing fills it yet_, in
+the Trackers list and on the repository's card. The counts come from a standard
+namespace's view, so a tracker with only restricted namespaces is never marked. A
+maintainer's Settings on the card show the provider, the last run and the last error.
+Retiring the source clears the report.
+
 ## Adding a tracker from the dashboard
+
+Adding a tracker registers a database for Loom to read;
+[what fills a tracker](#what-fills-a-tracker) says what writes its rows.
 
 Any signed-in org member can add a tracker from the Trackers list on the Repositories
 page, while `LOOM_TRACKER_SELF_SERVICE_ENABLED` is on (default) and the org holds fewer
 than `LOOM_TRACKER_SELF_SERVICE_MAX_SOURCES` (10). The flow shows the contract first, then
 the connection (or a proposed mapping from `tracker.source.inspect`), then a
 `dry_run: true` check that returns a `CREATE OR REPLACE VIEW` draft per failing table.
-_Add_ stays disabled until the checked form is the one it sends. The registrant becomes
-the first admin. The steps as ops, the read-only user's SQL and the operator's form are in
-[adding a tracker source](record-contract.md#adding-a-tracker-source).
+_Add_ stays disabled until the checked form is the one it sends. The registrant (through a
+[delegated token](../../guides/tokens-and-grants.md#delegated-tokens), the account that
+created it) becomes the first admin. The steps as ops, the read-only user's SQL and the
+operator's form are in [adding a tracker source](record-contract.md#adding-a-tracker-source).
 
 ## Settings that change it
 
-| Setting                                                      | Default  | Effect                                                                          |
-| ------------------------------------------------------------ | -------- | ------------------------------------------------------------------------------- |
-| `LOOM_TRACKER_ORG`                                           | `""`     | the org tracker namespaces belong to; empty = no tracker namespace serves       |
-| `LOOM_TRACKER_LIVE_SERVE`                                    | on       | kill switch: off = every tracker read answers `tracker_unavailable`             |
-| `LOOM_TRACKER_LIVE_BUDGET_MS`, `LOOM_TRACKER_LIVE_TIMEOUT_S` | 300, 1.5 | caller-side budget per read and the remote `max_execution_time`                 |
-| `LOOM_TRACKER_CIRCUIT_FAILURE_THRESHOLD`, `_COOLDOWN_S`      | 3, 120   | consecutive failures that open a source's breaker, and how long it stays open   |
-| `LOOM_TRACKER_EMBED_ENABLED`                                 | on       | the `tracker_embed` pass that fills the vector leg                              |
-| `LOOM_TRACKER_LINKS_ENABLED`                                 | on       | the daily link-recovery pass, which also refits the duplicate-check calibration |
-| `LOOM_TRACKER_TEST_DAILY_ENABLED`                            | on       | the per-test daily CI roll-up                                                   |
+| Setting                                                      | Default  | Effect                                                                                                                                                                           |
+| ------------------------------------------------------------ | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `LOOM_TRACKER_ORG`                                           | `""`     | the org tracker namespaces belong to; empty = no tracker namespace serves                                                                                                        |
+| `LOOM_TRACKER_LIVE_SERVE`                                    | on       | kill switch: off = every tracker read answers `tracker_unavailable`                                                                                                              |
+| `LOOM_TRACKER_LIVE_BUDGET_MS`, `LOOM_TRACKER_LIVE_TIMEOUT_S` | 300, 1.5 | caller-side budget of a read that names none, and its remote `max_execution_time` ([across a WAN](../../guides/performance-tuning.md#tracker-and-enrichment-reads-across-a-wan)) |
+| `LOOM_TRACKER_CIRCUIT_FAILURE_THRESHOLD`, `_COOLDOWN_S`      | 3, 120   | consecutive failures that open a source's breaker, and how long it stays open                                                                                                    |
+| `LOOM_TRACKER_EMBED_ENABLED`                                 | on       | the `tracker_embed` pass that fills the vector leg                                                                                                                               |
+| `LOOM_TRACKER_LINKS_ENABLED`                                 | on       | the daily link-recovery pass, which also refits the duplicate-check calibration                                                                                                  |
+| `LOOM_TRACKER_TEST_DAILY_ENABLED`                            | on       | the per-test daily CI roll-up                                                                                                                                                    |
 
 Thresholds, legs, judge, rerank, bisect scope and test-signal settings are in the
 [configuration reference](../../reference/configuration.md#tracker).
@@ -341,6 +395,9 @@ Thresholds, legs, judge, rerank, bisect scope and test-signal settings are in th
 ## Related
 
 - [GitHub feed](github-feed.md): maintain a team-owned record with a scheduled CLI job
+- [Linear feed](linear-feed.md): copy a Linear team into the same kind of record
+- [Post task results to GitHub or Linear](../../guides/post-task-results.md): results go
+  back through the team's own receiver; Loom reads trackers only
 - [Record contract](record-contract.md): tables, columns, aliases, mapping mode, sources
 - [History and PRs](../code-index/history-and-prs.md): the code-plane ops that read a tracker
 - [Adding repositories](../code-index/repositories.md)

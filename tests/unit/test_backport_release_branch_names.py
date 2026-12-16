@@ -1,7 +1,7 @@
 """A release-branch namespace whose git branch is
 named `release/26.9` (the private repository's convention) carries the
 version `26.9` for `code.backport_gap`, like the public `26.9` branch does:
-such namespaces stay in `release_namespaces` (no empty version, no `unknown` /
+such namespaces stay in the release set (no empty version, no `unknown` /
 `no_branch_version` verdict), and a bare `26.8` in `branches` resolves to its
 release branch instead of being refused as a namespace named `26.8`."""
 
@@ -43,7 +43,7 @@ def _repos():
 
 def test_private_release_namespaces_carry_their_version_newest_first() -> None:
     with patch("server.code.domain.index.repos.configured_repos", return_value=_repos()):
-        got = h.release_namespaces("clickhouse", "code-example-private")
+        got = h.resolve_branches("clickhouse", "code-example-private", [])
     assert got == [
         ("code-example-private-26-9", "26.9"),
         ("code-example-private-26-8", "26.8"),
@@ -51,7 +51,7 @@ def test_private_release_namespaces_carry_their_version_newest_first() -> None:
     ]
     # the public repository's set is untouched and never mixes repositories
     with patch("server.code.domain.index.repos.configured_repos", return_value=_repos()):
-        assert h.release_namespaces("clickhouse", "code-clickhouse") == [
+        assert h.resolve_branches("clickhouse", "code-clickhouse", []) == [
             ("code-clickhouse-26-8", "26.8")
         ]
 
@@ -91,11 +91,11 @@ def test_another_orgs_entries_never_join_the_branch_set() -> None:
     ]
     ours = [SimpleNamespace(**{**vars(r), "git_dir": "/ours/mirror"}) for r in _repos()]
     with patch("server.code.domain.index.repos.configured_repos", return_value=other + ours):
-        assert h.release_namespaces("clickhouse", "code-clickhouse") == [
+        assert h.resolve_branches("clickhouse", "code-clickhouse", []) == [
             ("code-clickhouse-26-8", "26.8")
         ]
         git_dir, refs = h.branch_refs("clickhouse", "code-clickhouse")
         assert git_dir == "/ours/mirror" and refs == {"code-clickhouse-26-8": "26.8"}
         # a namespace this org does not configure has no branches, whoever else does
-        assert h.release_namespaces("nobody", "code-clickhouse") == []
+        assert h.resolve_branches("nobody", "code-clickhouse", []) == []
         assert h.branch_refs("nobody", "code-clickhouse") == ("", {})

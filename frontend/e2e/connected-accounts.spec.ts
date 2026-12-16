@@ -46,7 +46,11 @@ for (const width of [1400, 375]) {
       }
       await page.getByRole("button", { name: "Disconnect Google Drive" }).click();
       const confirm = page.getByRole("dialog", { name: "Disconnect Google Drive?", exact: true });
-      await expect(confirm.getByText("This stops your document sources that use this connection.")).toBeVisible();
+      await expect(
+        confirm.getByText(
+          "This stops your document sources that use this connection and retires their imported copies.",
+        ),
+      ).toBeVisible();
       await expect(confirm.getByRole("button", { name: "Cancel", exact: true })).toBeFocused();
       await confirm.getByRole("button", { name: "Cancel", exact: true }).click();
       expect(disconnects).toBe(0);

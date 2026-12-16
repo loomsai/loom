@@ -1,0 +1,139 @@
+{
+  "machine": {
+    "cores": 8,
+    "memory_gb": 31
+  },
+  "calls": 50,
+  "reads": {
+    "hub-small": {
+      "facts.list": {
+        "calls": 50,
+        "p50_ms": 218.4,
+        "p95_ms": 913.8,
+        "read_rows": 114688,
+        "read_bytes": 2730163
+      },
+      "facts.list by subject": {
+        "calls": 50,
+        "p50_ms": 100.4,
+        "p95_ms": 404.1,
+        "read_rows": 8192,
+        "read_bytes": 123372
+      },
+      "facts.related": {
+        "calls": 50,
+        "p50_ms": 103.0,
+        "p95_ms": 706.2,
+        "read_rows": 122880,
+        "read_bytes": 1160131
+      },
+      "facts.traverse from the hub": {
+        "calls": 50,
+        "p50_ms": 558.8,
+        "p95_ms": 1654.1,
+        "read_rows": 292548,
+        "read_bytes": 2772616
+      },
+      "facts.traverse": {
+        "calls": 50,
+        "p50_ms": 286.4,
+        "p95_ms": 1042.2,
+        "read_rows": 285537,
+        "read_bytes": 2474958
+      },
+      "facts.traverse labeled from the hub": {
+        "calls": 50,
+        "p50_ms": 454.4,
+        "p95_ms": 1462.3,
+        "read_rows": 303105,
+        "read_bytes": 4366535
+      },
+      "facts.traverse labeled": {
+        "calls": 50,
+        "p50_ms": 492.5,
+        "p95_ms": 1314.2,
+        "read_rows": 294913,
+        "read_bytes": 4014525
+      },
+      "facts.path": {
+        "calls": 50,
+        "p50_ms": 249.7,
+        "p95_ms": 801.9,
+        "read_rows": 236385,
+        "read_bytes": 3641559
+      },
+      "memory.search in graph mode": {
+        "calls": 50,
+        "p50_ms": 1741.0,
+        "p95_ms": 3706.6,
+        "read_rows": 245967,
+        "read_bytes": 44956465
+      }
+    },
+    "relations-small": {
+      "facts.list": {
+        "calls": 50,
+        "p50_ms": 990.8,
+        "p95_ms": 2223.1,
+        "read_rows": 1103504,
+        "read_bytes": 25135348
+      },
+      "facts.list by subject": {
+        "calls": 50,
+        "p50_ms": 123.6,
+        "p95_ms": 1159.1,
+        "read_rows": 42245,
+        "read_bytes": 948456
+      },
+      "facts.related": {
+        "calls": 50,
+        "p50_ms": 241.9,
+        "p95_ms": 772.8,
+        "read_rows": 1113029,
+        "read_bytes": 9679699
+      },
+      "facts.traverse from the hub": {
+        "calls": 50,
+        "p50_ms": 375.1,
+        "p95_ms": 1789.3,
+        "read_rows": 298821,
+        "read_bytes": 4066147
+      },
+      "facts.traverse": {
+        "calls": 50,
+        "p50_ms": 433.5,
+        "p95_ms": 1621.0,
+        "read_rows": 395180,
+        "read_bytes": 11051292
+      },
+      "facts.traverse labeled from the hub": {
+        "calls": 50,
+        "p50_ms": 1304.2,
+        "p95_ms": 2891.9,
+        "read_rows": 2164184,
+        "read_bytes": 24270018
+      },
+      "facts.traverse labeled": {
+        "calls": 50,
+        "p50_ms": 1062.5,
+        "p95_ms": 2699.9,
+        "read_rows": 2275589,
+        "read_bytes": 26120556
+      },
+      "facts.path": {
+        "calls": 50,
+        "p50_ms": 263.8,
+        "p95_ms": 719.0,
+        "read_rows": 347777,
+        "read_bytes": 12461365
+      },
+      "memory.search in graph mode": {
+        "calls": 50,
+        "p50_ms": 1548.6,
+        "p95_ms": 4117.3,
+        "read_rows": 295743,
+        "read_bytes": 41402902
+      }
+    }
+  }
+}

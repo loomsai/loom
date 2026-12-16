@@ -2,7 +2,7 @@
 mkdocs-material==9.7.7
 # Shared with translation table verification.
 Markdown==3.11.2
-markdown-it-py==4.0.0
+markdown-it-py==4.3.0
 # Lets list content nest at 2 spaces, as Prettier writes the docs.
 mdx-truly-sane-lists==1.3
 # mkdocs.yml loads pymdownx.tasklist and pymdownx.superfences; 11.0.1 and later carry the advisory fixes.

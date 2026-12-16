@@ -130,7 +130,7 @@ def test_each_colour_is_a_web_tier_and_a_workers_container() -> None:
     assert env["LOOM_WEB_WORKERS"] == "${LOOM_WEB_WORKERS:-1}"
     assert "ports" not in workers and web["ports"]
     assert "LOOM_RATELIMIT_SHARED_PATH" in env and "LOOM_RATELIMIT_SHARED_PATH" not in wenv
-    assert set(web["volumes"]) == set(workers["volumes"])
+    assert web["volumes"] == workers["volumes"]
     assert env["LOOM_INSTANCE_LABEL"] == "deploy:web:${LOOM_COLOUR}"
     assert wenv["LOOM_INSTANCE_LABEL"] == "deploy:workers:${LOOM_COLOUR}"
 

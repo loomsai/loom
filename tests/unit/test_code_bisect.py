@@ -130,6 +130,9 @@ class _Repo:
     def __init__(self) -> None:
         self.calls: list[str] = []
 
+    async def all_state(self, org, ns):
+        return {}  # nothing indexed: no head to stay inside
+
     async def symbols_by_name(self, org, ns, name, *, limit=50):
         self.calls.append(name)
         if "loadDataParts" in name:

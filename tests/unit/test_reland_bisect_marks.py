@@ -215,7 +215,7 @@ def wired_blame(monkeypatch, tmp_path):
     monkeypatch.setattr(h, "CodeRepo", lambda: repo)
     monkeypatch.setattr(h, "require_code_intel", lambda: None)
     monkeypatch.setattr(h, "schedule_code_trace", lambda **kw: None)
-    monkeypatch.setattr(h.gitrepo, "run", git)
+    monkeypatch.setattr(h.gitrepo, "_git", git)  # `run` and the module's readers
     import server.code.domain.index.repos as repos
 
     monkeypatch.setattr(repos, "configured_repos", lambda: [_Cfg(NS, "master")])

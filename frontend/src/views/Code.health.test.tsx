@@ -1,14 +1,17 @@
 /**
  * The Health tab's coverage table and index-error list read beside the status row. A read
- * that fails ends its loading state with a stated error; it never leaves a loader up.
+ * that fails ends its loading state with a stated error; it never leaves a loader up. The
+ * coverage table names each language's tier, and the languages searched only as text follow
+ * it, with the command that re-reads one not re-read yet.
  */
-import { act, cleanup, render, screen, waitFor } from "../test/rtl";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "../test/rtl";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "../lib/errors";
-import type { CodeRepoSummary, MyNamespaceEntry } from "../api";
+import type { CodeCoverage, CodeRepoSummary, CodeTextLanguage, MyNamespaceEntry } from "../api";
 import { resetNamespaceRoleCache } from "../lib/namespaceRole";
 import { useStore } from "../lib/state";
 import { invalidateShared } from "../lib/sharedReads";
+import { axeViolations } from "../test/axe";
 import { HealthTab } from "./Code";
 
 const ST = {
@@ -72,6 +75,132 @@ describe("HealthTab: failed reads", () => {
   });
 });
 
+describe("HealthTab: coverage tiers", () => {
+  const lang = (name: string, tier: string | undefined, symbols_scip = 0) => ({
+    lang: name,
+    ...(tier === undefined ? {} : { tier }),
+    files: 3,
+    files_errored: 0,
+    files_first_at: "",
+    files_last_at: "",
+    chunks: 9,
+    chunks_embedded: 9,
+    chunks_described: 0,
+    chunks_last_at: "",
+    symbols_treesitter: 0,
+    symbols_treesitter_last_at: "",
+    symbols_scip,
+    symbols_scip_last_at: "",
+  });
+  const coverage = (over: Partial<CodeCoverage> = {}): CodeCoverage => ({
+    org: "dev",
+    namespace: "code-app",
+    as_of_commit: "abc123def456",
+    languages: [
+      lang("python", "compiler", 40),
+      lang("typescript", "fast"),
+      lang("text", "text_search_only"),
+      lang("", ""),
+    ],
+    tiers: [],
+    gaps: null,
+    pr_history_from: "",
+    pr_history_to: "",
+    pr_history_last_fetch_at: "",
+    pr_history_enabled: true,
+    context_packs_last_at: "",
+    summaries_last_at: "",
+    ...over,
+  });
+  const text = (name: string, extensions: string[], files: number, next_step = ""): CodeTextLanguage => ({
+    name,
+    extensions,
+    files,
+    tier: "text_search_only",
+    next_step,
+  });
+  const REREAD = "loom code backfill --org dev --namespace code-app --languages csharp --embed";
+
+  async function open(cov: CodeCoverage) {
+    codeCoverage.mockResolvedValue(cov);
+    codeIndexErrors.mockResolvedValue({ rows: [], total: 0 });
+    const view = render(<HealthTab id={{ org: "dev", namespace: "code-app" }} repo={REPO} />);
+    const table = (await screen.findByRole("columnheader", { name: "Tier" })).closest("table");
+    if (!table) throw new Error("no coverage table");
+    // The row's Tier cell, which Click UI prefixes with the column's name for a narrow screen.
+    const tierOf = (row: string) =>
+      within(within(within(table).getByText(row).closest("tr") as HTMLElement).getAllByRole("cell")[1]);
+    return { ...view, table, tierOf };
+  }
+
+  it("names each language's tier in the words the server uses, and says what each tier answers", async () => {
+    const { table, tierOf } = await open(coverage());
+    expect(
+      within(table)
+        .getAllByRole("columnheader")
+        .map((h) => h.textContent)
+        .slice(0, 3),
+    ).toEqual(["Language", "Tier", "Files"]);
+    expect(tierOf("python").getByText("compiler")).toBeInTheDocument();
+    expect(tierOf("typescript").getByText("fast")).toBeInTheDocument();
+    expect(tierOf("text").getByText("text search only")).toBeInTheDocument();
+    expect(tierOf("(outside indexed paths)").getByText("—")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /Text search only: search and grep find the files, and no parser reads the language; any syntax symbols on a config row come from its Dockerfiles, Makefiles and CI files\./,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("lists the languages searched only as text, in the server's order, with no re-read step", async () => {
+    const { container } = await open(
+      coverage({ text_languages: [text("Elixir", [".ex", ".exs"], 5), text("Dart", [".dart"], 1)] }),
+    );
+    const line = await screen.findByText("Elixir · .ex .exs · 5 files, Dart · .dart · 1 file");
+    expect(line).toHaveTextContent(/^Searched only as text, with no symbols or callers: Elixir/);
+    expect(screen.queryByRole("button", { name: /^Copy command/ })).toBeNull();
+    expect(await axeViolations(container)).toEqual([]);
+  });
+
+  it("gives the command that re-reads a language not re-read yet, and copies it", async () => {
+    const writeText = vi.fn(async () => undefined);
+    Object.assign(navigator, { clipboard: { writeText } });
+    const { container } = await open(
+      coverage({
+        text_languages: [text("C# (not re-read yet)", [".cs"], 12, REREAD), text("Dart", [".dart"], 1)],
+      }),
+    );
+    expect(await screen.findByText("C# (not re-read yet) · .cs · 12 files")).toHaveTextContent(
+      "searched only as text until an operator re-reads them with",
+    );
+    expect(screen.getByText(REREAD)).toBeInTheDocument();
+    // The language a re-read fixes is not listed again among those with no parser.
+    expect(screen.getByText("Dart · .dart · 1 file")).not.toHaveTextContent("C#");
+    fireEvent.click(screen.getByRole("button", { name: "Copy command for C# (not re-read yet)" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(REREAD));
+    expect(await axeViolations(container)).toEqual([]);
+  });
+
+  it("names a language a compiler tier reads apart from those searched only as text", async () => {
+    const { container } = await open(
+      coverage({
+        text_languages: [{ ...text("Scala", [".scala"], 3), tier: "compiler" }, text("Dart", [".dart"], 1)],
+      }),
+    );
+    expect(await screen.findByText("Scala · .scala · 3 files")).toHaveTextContent(
+      /^No parser; symbols and callers from a compiler tier: Scala/,
+    );
+    expect(screen.getByText("Dart · .dart · 1 file")).toHaveTextContent(/^Searched only as text/);
+    expect(await axeViolations(container)).toEqual([]);
+  });
+
+  it("reads a server a release behind, which sends no tier and no text-only languages", async () => {
+    const { tierOf } = await open(coverage({ languages: [lang("python", undefined, 40)] }));
+    expect(tierOf("python").getByText("—")).toBeInTheDocument();
+    expect(screen.queryByText(/^Searched only as text/)).toBeNull();
+  });
+});
+
 describe("HealthTab: spend", () => {
   it("counts every operation the rollup recorded, priced or not", async () => {
     listCostRollup.mockResolvedValueOnce({
@@ -85,6 +214,34 @@ describe("HealthTab: spend", () => {
     codeIndexErrors.mockRejectedValue(new Error("boom"));
     render(<HealthTab id={{ org: "dev", namespace: "code-app" }} repo={REPO} />);
     expect(await screen.findByText("1,234 operations recorded in the last 7 days")).toBeInTheDocument();
+  });
+});
+
+describe("HealthTab: compiler-tier cards", () => {
+  it("dates the JVM tier by when the fast tier reached its commit, another tier by its advance", async () => {
+    const tier = { commit: "abc123def456", lag: 0, updated_at: "2026-09-18 20:54:08", note: "", workers: [] };
+    sharedIndexStatus.mockResolvedValueOnce({
+      ...ST,
+      compiler_tiers: [
+        { ...tier, producer: "clang", tool: "scip-clang", label: "C++", watermark_key: "scip_commit", primary: true },
+        {
+          ...tier,
+          producer: "jvm",
+          tool: "scip-java",
+          label: "Java / Scala",
+          watermark_key: "scip_commit_jvm",
+          primary: false,
+        },
+      ],
+    } as unknown as typeof ST);
+    // Only the cards matter here; the other reads fail, which the tab states and moves past.
+    codeCoverage.mockRejectedValue(new Error("boom"));
+    codeIndexErrors.mockRejectedValue(new Error("boom"));
+    render(<HealthTab id={{ org: "dev", namespace: "code-app" }} repo={REPO} />);
+    const card = async (title: string) =>
+      within((await screen.findByText(title)).closest(".rounded-xl") as HTMLElement);
+    expect((await card("Compiler tier · Java / Scala (scip-java) · also indexed")).getByText(/· as of /)).toBeVisible();
+    expect((await card("Compiler tier · C++ (scip-clang)")).getByText(/· advanced /)).toBeVisible();
   });
 });
 

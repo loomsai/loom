@@ -21,13 +21,18 @@ cases/               one module per plane; each exposes cases() -> list[Case]
   legs.py            chunk leg stages, lexical union, key-match arm, graph/summary
                      fetches, memory store readers/finders/worker scans, deep evidence
   code.py            CodeRepo: search legs, edges, PR readers, point readers
-  erasure.py         every saga step (namespace / list / user, tombstone / purge,
-                     lightweight / rewrite), census, exports, ledger reads
+  erasure.py         every saga step (namespace / list / user, lightweight /
+                     rewrite), census, exports, ledger reads
   planes.py          handlers through their Input models (`filled` axis fills every
                      optional field with a typed dummy) + the plane repositories
+  knowledge_sources.py
+                     checked sources: mirror access reads, chunk and search-candidate
+                     statements, document reads and discovery, source history
   workers.py         pure *_sql builders and constants, recall builder, worker passes,
                      admin readers, boot reads
   tracker.py         tracker links, daily roll-up, backport report and record-vector readers
+  auth.py            server/auth/: grant and revocation reads, the sign-in state's
+                     compare-and-set, the JIT registry reads, SCIM reads
 shapes.txt           committed shape list: <shape12>\t<200-char head, literals masked>
 test_corpus.py       the tests CI runs
 ```
@@ -57,7 +62,9 @@ test_corpus.py       the tests CI runs
    `server/core/ch.py` does at run time.
 4. `shapes.txt` is the review surface: `test_shapes_file_matches_builders`
    fails when the rendered set differs from the file, so a PR that changes a
-   statement's shape shows the new head in its diff.
+   statement's shape shows the new head in its diff. `render_all` pins
+   `auth_required` off, the value of the CI step, so the file is the same
+   whatever `LOOM_AUTH_REQUIRED` the environment sets.
 
 Three more tests keep the case set honest, and none of them needs ClickHouse:
 
@@ -86,7 +93,7 @@ docker run -d --pull always --name corpus-ch -p 127.0.0.1:18160:8123 -e CLICKHOU
   clickhouse/clickhouse-server:latest
 export LOOM_CH_HOST=127.0.0.1 LOOM_CH_PORT=18160 LOOM_CH_USER=loom LOOM_CH_PASSWORD=loomdev \
        LOOM_CH_DATABASE=loom LOOM_CH_SECURE=false
-python -m server.core.schema.migrate
+python -m server.cli migrate
 
 pytest tests/analyzer -q                              # what CI runs
 python -m tests.analyzer.corpus --report              # coverage table, no ClickHouse
@@ -100,7 +107,7 @@ the target's tables, so a database whose `loom._migrations` ledger lacks repo
 files rejects every shape that reads what those files add (code 60 unknown
 table, code 47 unknown identifier) — the target is behind, not the statement.
 `--check` prints a warning naming the pending files; the pytest test skips
-with the same reason (and fails under `CI`, where `python -m server.core.schema.migrate`
+with the same reason (and fails under `CI`, where `python -m server.cli migrate`
 runs first). The local dev container at `localhost:8123`, the default when
 no `LOOM_CH_*` is set, is migrated only by a server boot or `make migrate`.
 

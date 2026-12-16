@@ -1,0 +1,466 @@
+---
+import { BigStat } from "@clickhouse/click-ui/BigStat";
+import { Button } from "@clickhouse/click-ui/Button";
+import { Link } from "@clickhouse/click-ui/Link";
+import { Panel } from "@clickhouse/click-ui/Panel";
+import { Table } from "@clickhouse/click-ui/Table";
+import { Text } from "@clickhouse/click-ui/Text";
+import { Title } from "@clickhouse/click-ui/Title";
+import { groupDailySeries, periodStart } from "../lib/adoption-chart-series.mjs";
+import type { readAdoptionPage } from "../lib/adoption-request.mjs";
+import {
+  adoptionGrowthForRange,
+  adoptionPaths,
+  daysBefore,
+  domainActivityForRange,
+  firstDailyAccountReport,
+  thresholds,
+  usageMetricGroups,
+} from "../lib/adoption-view.mjs";
+import { repositoryUrl } from "../lib/site-identity.mjs";
+import AdoptionActivity from "./AdoptionActivity.astro";
+import AdoptionDomainDirectory from "./AdoptionDomainDirectory.astro";
+import AdoptionDomainOverview from "./AdoptionDomainOverview.astro";
+import AdoptionDownload from "./AdoptionDownload.astro";
+import AdoptionFilterForm from "./AdoptionFilterForm.astro";
+import AdoptionGrowth from "./AdoptionGrowth.astro";
+import AdoptionLifecycle from "./AdoptionLifecycle.astro";
+import AdoptionMetricPair from "./AdoptionMetricPair.astro";
+import AdoptionPicker from "./AdoptionPicker.astro";
+import AdoptionTrend from "./AdoptionTrend.astro";
+import AdoptionState from "./AdoptionState.astro";
+import AdoptionUsageTrends from "./AdoptionUsageTrends.astro";
+import SiteFrame from "./SiteFrame.astro";
+
+type Props = Exclude<Awaited<ReturnType<typeof readAdoptionPage>>, Response> & { directoryRefresh?: boolean };
+
+const { tab, path, params, filters, today, selfHosted, events, lifecycle, oss, directoryRefresh } = Astro.props;
+const { days, grain } = filters;
+const cutoff = daysBefore(today, days);
+const lastDay = daysBefore(today, 1);
+const number = new Intl.NumberFormat("en-US");
+const date = new Intl.DateTimeFormat("en", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
+const showDay = (day: string) => date.format(Date.parse(day));
+const showCount = (value: number | null | undefined) =>
+  typeof value === "number" && Number.isFinite(value) ? number.format(value) : "—";
+const dateRange = date.formatRange(new Date(cutoff), new Date(lastDay));
+const input = (name: string) => {
+  const value = params.get(name);
+  return typeof value === "string" ? value : "";
+};
+
+const ranked = selfHosted.domainDirectories?.[days];
+const directoryNames = ranked ?? (days === 90 ? selfHosted.domains : null);
+const directoryMetrics = selfHosted.domainAccounts?.[days];
+const summary = selfHosted.totals?.find(
+  ({ range_days, comparison }) => range_days === days && comparison === "current_complete",
+);
+const firstAccountDay = firstDailyAccountReport(selfHosted.activity, cutoff, today);
+const growthMetrics = [
+  { value: "installations", label: "Installations" },
+  { value: "domains", label: "Active domains" },
+  { value: "accounts", label: "Users" },
+  { value: "requests", label: "Requests" },
+] as const;
+const selectedGrowth = growthMetrics.find(({ value }) => value === input("growth"))?.value ?? "installations";
+
+const contactTrends = selfHosted.companyTrends?.filter(
+  ({ range_days, period }) => range_days === days || (range_days === undefined && period >= cutoff),
+);
+const domainSeries = domainActivityForRange(contactTrends, grain, cutoff, today);
+const activeDomainSeries = domainActivityForRange(selfHosted.activeDomainTrends?.[days], grain, cutoff, today);
+const growth = adoptionGrowthForRange(selfHosted.growth, filters, today);
+const observation = selfHosted.firstObservation;
+
+const usageOptions = usageMetricGroups.flatMap(({ title, metrics }) =>
+  metrics.map(([value, label]) => ({ value, label, group: title })),
+);
+const hasUsagePoints = ({ value }) => events.some((row) => Number.isFinite(row[value]));
+const usageHasValue = (option) => hasUsagePoints(option) || Number.isFinite(summary?.[option.value]);
+const selectedUsage =
+  usageOptions.find(({ value }) => value === input("usage")) ??
+  usageOptions.find(hasUsagePoints) ??
+  usageOptions.find(usageHasValue) ??
+  usageOptions[0];
+
+const versionRows = (selfHosted.versions ?? []).filter(({ range_days = 30 }) => range_days === days);
+const hasOpeningPeriod =
+  events.some(({ opening }) => opening) ||
+  growth.some(({ period }) => period < cutoff) ||
+  (selectedGrowth === "domains" && activeDomainSeries.some(({ day }) => day < cutoff)) ||
+  domainSeries.some(({ day }) => day < cutoff);
+
+const lifecycleGrain = filters.cohort;
+const lifecycleThresholds = Object.entries(thresholds).map(([value, label]) => ({
+  value,
+  label: Number(value) ? label + " requests per month" : label,
+}));
+const hasLifecycle = selfHosted.lifecycle.some(
+  ({ complete_coverage, min_requests, bucket, new: arriving, retained, reactivated, inactive }) =>
+    complete_coverage === 1 &&
+    min_requests === 0 &&
+    bucket >= cutoff &&
+    (arriving > 0 || retained > 0 || reactivated > 0 || inactive > 0),
+);
+
+const sdk = oss.filter(({ sdkName, isDownload }) => sdkName && isDownload);
+const sdkChoices = sdk.map(({ id, sdkName }) => ({ value: id, label: sdkName }));
+const selectedSdk =
+  sdk.find(({ id }) => id === input("sdk")) ?? sdk.find(({ history }) => history.length > 0) ?? sdk[0];
+const sdkSeries = groupDailySeries(selectedSdk?.history ?? [], grain, { start: cutoff, end: today });
+const stars = oss.find(({ id }) => id === "stars");
+const starSeries = groupDailySeries(stars?.history ?? [], grain, {
+  start: cutoff,
+  end: today,
+  kind: "gauge",
+  includeCurrent: true,
+});
+const distribution = oss.filter(({ id }) => id === "releases" || id === "pulls");
+const selectedDistribution =
+  distribution.find(({ id }) => id === input("distribution")) ??
+  distribution.find(({ history }) => history.length > 0) ??
+  distribution[0];
+const distributionSeries = groupDailySeries(selectedDistribution?.history ?? [], grain, {
+  start: cutoff,
+  end: today,
+  kind: "gauge",
+  includeCurrent: true,
+});
+const moreSdks = [
+  ["Go SDK", "/docs/reference/go-sdk"],
+  ["Ruby SDK", repositoryUrl + "/tree/main/sdk/ruby"],
+  [".NET SDK", repositoryUrl + "/tree/main/sdk/dotnet"],
+  ["Java SDK", repositoryUrl + "/tree/main/sdk/java"],
+];
+
+const state = Object.fromEntries(
+  Object.entries({
+    days,
+    grain,
+    cohort: filters.cohort,
+    installation: filters.installation,
+    domain: filters.domain,
+    growth: selectedGrowth,
+    usage: selectedUsage?.value,
+    sdk: selectedSdk?.id,
+    distribution: selectedDistribution?.id,
+    domain_q: input("domain_q").trim().slice(0, 253),
+    domain_sort: input("domain_sort") === "name" ? "name" : "usage",
+    domain_page: Math.min(Number.MAX_SAFE_INTEGER, Math.max(1, Math.floor(Number(input("domain_page"))) || 1)),
+  }).filter((entry): entry is [string, string | number] => entry[1] !== undefined),
+);
+const directory = {
+  names: directoryNames,
+  ranked: ranked != null,
+  metrics: directoryMetrics,
+  days,
+  path,
+  state,
+};
+---
+
+{directoryRefresh ? <>
+  <AdoptionDomainOverview names={directoryNames} metrics={directoryMetrics} {days} />
+  <AdoptionDomainDirectory {...directory} />
+</> : (
+<SiteFrame
+  title={tab === "oss" ? "Open Source Adoption | ClickHouse Loom" : "Self-hosted Adoption | ClickHouse Loom"}
+  description={tab === "oss" ? "Follow Loom SDK downloads, repository activity, and release distribution." : "Explore self-hosted Loom adoption, active domains, and feature usage."}
+  {path}
+>
+  <div class="adoption">
+    <header class="adoption-intro">
+      <Title type="h1" size="xl" family="brand">Loom adoption</Title>
+      <Text size="lg" color="muted">{tab === "self-hosted"
+        ? "Follow self-hosted Loom usage across reporting installations."
+        : "Follow SDK downloads, GitHub activity, and release distribution."}</Text>
+    </header>
+
+    <nav class="adoption-tabs" aria-label="Adoption views">
+      <Link href={adoptionPaths["self-hosted"]} aria-current={tab === "self-hosted" ? "page" : undefined}>Self-hosted</Link>
+      <Link href={adoptionPaths.oss} aria-current={tab === "oss" ? "page" : undefined}>Open source</Link>
+    </nav>
+    <div class="adoption-controls">
+      <AdoptionFilterForm {path} {state} {days} {grain} />
+      <div class="adoption-window">
+        <Text size="sm" color="muted">{dateRange} UTC</Text>
+        {tab === "self-hosted" && hasOpeningPeriod &&
+          <Text size="sm" color="muted">The first chart period is a partial calendar week or month.</Text>}
+      </div>
+    </div>
+
+    {tab === "self-hosted" ? <>
+      <section aria-label="Self-hosted adoption overview" class="overview">
+        <AdoptionDomainOverview names={directoryNames} metrics={directoryMetrics} {days} />
+        <div class="coverage">
+          {observation && <Text size="sm" color="muted">Earliest retained report {showDay(observation.day)} UTC · Loom {observation.loom_version} · ClickHouse {observation.clickhouse_version}</Text>}
+          <Link size="sm" href="/telemetry">Telemetry definitions</Link>
+        </div>
+      </section>
+
+      <section aria-labelledby="growth-title" class="growth-section" id="growth">
+        <div class="section-heading">
+          <Title type="h2" size="lg" id="growth-title">Self-hosted growth</Title>
+          <Link href="#reported-contact-domains" size="sm">Browse domains</Link>
+        </div>
+        <form method="post" action={path + "#growth"} class="growth-controls" aria-label="Growth metric">
+          <AdoptionState {state} omit={["growth"]} />
+          {growthMetrics.map(({ value, label }) => <Button
+            {...{ name: "growth", value }}
+            htmlType="submit"
+            type={selectedGrowth === value ? "secondary" : "empty"}
+            aria-pressed={selectedGrowth === value}
+            {label}
+          />)}
+        </form>
+        {selectedGrowth === "installations"
+          ? <AdoptionGrowth rows={growth} {grain} rangeStart={cutoff} rangeEnd={lastDay} />
+          : selectedGrowth === "domains"
+            ? <AdoptionMetricPair
+                label="Active domains"
+                description="Each assigned domain with a successful request counts once per period."
+                rows={activeDomainSeries}
+                {grain}
+                kind="gauge"
+                observedLabel={"Active domains per " + grain}
+                axisStart={cutoff}
+                axisEnd={lastDay}
+              />
+            : <AdoptionActivity
+              rows={events}
+              {grain}
+              view={selectedGrowth}
+              rangeStart={cutoff}
+              rangeEnd={lastDay}
+              firstAccountReport={firstAccountDay && showDay(firstAccountDay)}
+            />}
+      </section>
+
+      <AdoptionDomainDirectory {...directory} />
+
+      <section class="adoption-section" aria-labelledby="activity-title" id="activity">
+        <div class="section-heading">
+          <Title type="h2" size="lg" id="activity-title">Activity over time</Title>
+          {events.length > 0 && <AdoptionDownload {path} {state} dataset="activity" label="Export activity CSV" />}
+        </div>
+        <div class="activity-details">
+          <AdoptionMetricPair
+            label="Active contact domains"
+            description="Each reported namespace contact domain counts once per period."
+            rows={domainSeries}
+            {grain}
+            kind="gauge"
+            axisStart={cutoff}
+            axisEnd={lastDay}
+          />
+          <AdoptionActivity rows={events} {grain} view="activity" rangeStart={cutoff} rangeEnd={lastDay} />
+        </div>
+      </section>
+
+      <section class="adoption-section" aria-labelledby="usage-title" id="usage">
+        <div class="section-heading">
+          <Title type="h2" size="lg" id="usage-title">What teams use</Title>
+          {usageOptions.some(hasUsagePoints) && <AdoptionDownload {path} {state} dataset="usage" label="Export usage CSV" />}
+        </div>
+        <div class="section-controls">
+          <AdoptionPicker {path} {state} anchor="usage" name="usage" label="Loom metric" value={selectedUsage.value} options={usageOptions} />
+          {Number.isFinite(summary?.[selectedUsage.value]) && <Text size="sm" color="muted">
+            {showCount(summary[selectedUsage.value])} {selectedUsage.value.startsWith("median_") ? "median in this window" : "in this window"}
+          </Text>}
+        </div>
+        <AdoptionUsageTrends rows={events} {grain} metric={selectedUsage.value} rangeStart={cutoff} rangeEnd={lastDay} />
+      </section>
+
+      {hasLifecycle && (
+        <section class="adoption-section" aria-labelledby="lifecycle-title" id="lifecycle">
+          <div class="section-heading">
+            <div>
+              <Title type="h2" size="lg" id="lifecycle-title">New and returning activity</Title>
+              <Text size="sm" color="muted">Compare complete UTC periods using successful Loom requests.</Text>
+            </div>
+            {lifecycle.some(({ rows }) => rows.length > 0) &&
+              <AdoptionDownload {path} {state} dataset="lifecycle" label="Export lifecycle CSV" />}
+          </div>
+          <div class="section-controls">
+            <AdoptionPicker {path} {state} anchor="lifecycle" name="cohort" label="Lifecycle interval"
+              value={lifecycleGrain} options={[{ value: "week", label: "Weekly" }, { value: "month", label: "Monthly" }]} />
+          </div>
+          <div class="two-column">
+            {lifecycle.map(({ entity, title, rows, threshold }) => <div class="lifecycle-chart">
+              <AdoptionPicker {path} {state} anchor="lifecycle" name={entity === "deployment" ? "installation" : "domain"}
+                label={entity === "deployment" ? "Instance activity" : "Domain activity"}
+                value={String(threshold)} options={lifecycleThresholds} />
+              <AdoptionLifecycle label={title} {rows} grain={lifecycleGrain} rangeStart={cutoff} rangeEnd={lastDay} />
+            </div>)}
+          </div>
+          <details class="version-detail">
+            <summary>How lifecycle is counted</summary>
+            <Text size="sm" color="muted">New means first observed at the selected threshold. Retained means active in both periods. Reactivated means active again after a gap. Became inactive means active in the prior period only.</Text>
+            <Text size="sm" color="muted">Net change adds new and reactivated activity and subtracts those that became inactive. Weekly cutoffs use 7/30 of the monthly threshold. A domain combines requests from all of its reporting installations.</Text>
+            <Link href="/telemetry" size="sm">Telemetry definitions</Link>
+          </details>
+        </section>
+      )}
+
+      {versionRows.length > 0 && (
+        <section class="adoption-section" aria-labelledby="versions-title" id="versions">
+          <div class="section-heading"><Title type="h2" size="lg" id="versions-title">Software versions</Title></div>
+          <Text size="sm" color="muted">Active installations in the last {days} complete UTC days.</Text>
+          <Table
+            size="sm"
+            aria-label="Versions in use by active installations"
+            mobileLayout="scroll"
+            headers={[{ label: "Loom" }, { label: "ClickHouse" }, { label: "Active installations" }]}
+            rows={versionRows.map(({ loom_version, clickhouse_version, active_installations }) => ({
+              id: loom_version + "/" + clickhouse_version,
+              items: [{ label: loom_version }, { label: clickhouse_version }, { label: showCount(active_installations) }],
+            }))}
+          />
+        </section>
+      )}
+    </> : <>
+      <section aria-labelledby="downloads-title" id="downloads">
+        <div class="section-heading">
+          <Title type="h2" size="lg" id="downloads-title">SDK downloads</Title>
+          {sdk.some(({ history }) => history.length > 0) && <AdoptionDownload {path} {state} dataset="downloads" label="Export downloads CSV" />}
+        </div>
+        <div class="sdk-metrics">
+          {sdk.map(({ sdkName, source, packageUrl, value, days: coverage }) => (
+            <Panel className="adoption-stat" orientation="vertical" alignItems="start" padding="md" gap="xs" hasBorder fillWidth>
+              <BigStat className="metric-value" height="auto" order="titleBottom" size="lg" label={sdkName} title={showCount(value)} />
+              <div class="sdk-caption">
+                <Link href={packageUrl} size="sm">{source} package</Link>
+                {coverage != null && coverage < days && <Text size="sm" color="muted">{coverage} of {days} days reported</Text>}
+              </div>
+            </Panel>
+          ))}
+        </div>
+        {selectedSdk && <>
+          <div class="section-controls">
+            <AdoptionPicker {path} {state} anchor="downloads" name="sdk" label="SDK trend" value={selectedSdk.id} options={sdkChoices} />
+          </div>
+          <AdoptionMetricPair
+            label={selectedSdk.label}
+            description="Registry downloads can include automated builds and retries."
+            rows={sdkSeries}
+            {grain}
+            axisStart={cutoff}
+            axisEnd={lastDay}
+            growthLabel="Cumulative downloads in this window"
+          />
+        </>}
+        <ul class="sdk-list" aria-label="More Loom SDKs" role="list">
+          {moreSdks.map(([label, href]) => <li><Link {href} size="sm">{label}</Link></li>)}
+        </ul>
+      </section>
+
+      <section class="adoption-section" id="repository" aria-labelledby="repository-title">
+        <div class="section-heading">
+          <Title type="h2" size="lg" id="repository-title">GitHub stars</Title>
+          {stars?.history.some(({ reconstructed }) => !reconstructed) &&
+            <AdoptionDownload {path} {state} dataset="stars" label="Export UTC totals CSV" />}
+        </div>
+        <Panel className="stars-chart" orientation="vertical" alignItems="start" padding="lg" gap="xs" hasBorder fillWidth>
+          <AdoptionTrend
+            label="GitHub stars over time"
+            rows={starSeries}
+            {grain}
+            mode="line"
+            axisStart={periodStart(cutoff, grain)}
+            axisEnd={periodStart(stars?.day === today ? today : lastDay, grain)}
+            emptyMessage="Star history is unavailable for this window."
+          />
+          {stars?.history.some(({ reconstructed }) => reconstructed) && (
+            <Text size="sm" color="muted">Earlier points use GitHub’s daily star counts and reporting calendar.</Text>
+          )}
+        </Panel>
+      </section>
+
+      {selectedDistribution && (
+        <section class="adoption-section" id="distribution" aria-labelledby="distribution-title">
+          <div class="section-heading">
+            <Title type="h2" size="lg" id="distribution-title">Release distribution</Title>
+          </div>
+          <div class="sdk-metrics counters">
+            {distribution.map(({ label, value, day, source }) => (
+              <Panel className="adoption-stat" orientation="vertical" alignItems="start" padding="md" gap="xs" hasBorder fillWidth>
+                <BigStat className="metric-value" height="auto" order="titleBottom" size="lg" {label} title={showCount(value)} />
+                <Text size="sm" color="muted">{source}{day && " · " + showDay(day) + " UTC"}</Text>
+              </Panel>
+            ))}
+          </div>
+          <div class="section-controls">
+            <AdoptionPicker {path} {state} anchor="distribution" name="distribution" label="Distribution metric"
+              value={selectedDistribution.id} options={distribution.map(({ id, label }) => ({ value: id, label }))} />
+          </div>
+          <AdoptionMetricPair
+            label={selectedDistribution.label}
+            rows={distributionSeries}
+            {grain}
+            kind="gauge"
+            axisStart={cutoff}
+            axisEnd={selectedDistribution.day === today ? today : lastDay}
+            observedLabel="Cumulative snapshot"
+            growthLabel={"Net change per " + grain}
+          />
+        </section>
+      )}
+    </>}
+
+    <div class="adoption-cta">
+      <Link className="primary" href="/docs/getting-started/quickstart">Get started with Loom</Link>
+    </div>
+  </div>
+</SiteFrame>
+)}
+
+<style>
+  :global(#content):has(> .adoption) { padding-block-start: clamp(1.5rem, 3.8vw, 3.5rem); }
+  .adoption { display: grid; grid-template-columns: minmax(0, 1fr); min-inline-size: 0; }
+  .adoption-intro { display: grid; gap: 0.4rem; margin-block-end: clamp(1rem, 3vw, 2rem); }
+  .adoption-intro h1 { font-size: clamp(2.35rem, 5.75vw, 4.25rem); }
+  .adoption-tabs { display: flex; align-items: end; gap: 0.5rem; border-block-end: 1px solid var(--line); }
+  .adoption-tabs :global(a) { display: inline-flex; align-items: center; min-block-size: 3rem; padding-inline: 0.9rem; border-block-end: 2px solid transparent; color: var(--muted); font-weight: 600; text-decoration: none; }
+  .adoption-tabs :global(a:hover), .adoption-tabs :global(a[aria-current="page"]) { color: var(--click-global-color-text-default); }
+  .adoption-tabs :global(a[aria-current="page"]) { border-block-end-color: var(--accent); }
+  .adoption-controls, .section-heading, .section-controls, .coverage, .sdk-caption { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem 1rem; }
+  .adoption-controls, .section-heading { justify-content: space-between; }
+  .adoption-controls { padding-block: 0.9rem clamp(1rem, 2.5vw, 1.65rem); }
+  .adoption-window { display: grid; gap: 0.2rem; text-align: end; }
+  .overview { margin-block-end: clamp(1.35rem, 3vw, 2.25rem); }
+  .sdk-metrics, .two-column { display: grid; gap: 0.75rem; }
+  .sdk-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .counters, .two-column { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .two-column > :only-child { grid-column: 1 / -1; }
+  .growth-section { display: grid; min-inline-size: 0; margin-block-end: clamp(1.6rem, 4vw, 3.2rem); }
+  .growth-controls {
+    display: flex;
+    flex-wrap: wrap;
+    justify-self: start;
+    gap: 0.15rem;
+    padding: 0.15rem;
+    margin-block-end: 0.8rem;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+  }
+  .growth-controls :global(button) { min-block-size: 2.5rem; padding-inline: 0.7rem; border-color: transparent; font-size: 0.875rem; }
+  .growth-controls :global(button[aria-pressed="false"]) { color: var(--muted); }
+  .growth-controls :global(button[aria-pressed="true"]) { background: var(--surface-raised); color: var(--click-global-color-text-default); }
+  .activity-details { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr)); gap: 0.75rem; }
+  .adoption :global(.adoption-stat) { min-inline-size: 0; overflow-wrap: anywhere; }
+  .adoption :global(.metric-value) { padding: 0; border: 0; background: transparent; font-variant-numeric: tabular-nums; }
+  .coverage { margin-block-start: 0.65rem; }
+  .adoption-section { margin-block-start: clamp(1.6rem, 3.5vw, 3.2rem); padding-block-start: clamp(1rem, 2.6vw, 1.8rem); border-block-start: 1px solid var(--line); min-inline-size: 0; }
+  .section-heading { margin-block-end: 0.9rem; }
+  .section-controls { align-items: end; margin-block: 0.85rem; }
+  .lifecycle-chart { display: grid; gap: 0.75rem; min-inline-size: 0; }
+  .adoption :global(.stars-chart) { min-inline-size: 0; }
+  .version-detail { margin-block-start: 0.8rem; }
+  .version-detail p { margin-block-end: 0.45rem; }
+  .version-detail summary { cursor: pointer; padding-block: 0.6rem; color: var(--click-global-color-text-link-default); }
+  .sdk-list { display: flex; flex-wrap: wrap; gap: 0 1rem; list-style: none; padding: 0; margin-block: 0.65rem 0; }
+  .sdk-list :global(a) { display: inline-flex; align-items: center; min-block-size: 2.75rem; }
+  .adoption-cta { margin-block-start: clamp(1.4rem, 3vw, 2.75rem); }
+  @media (max-width: 43rem) { .two-column, .sdk-metrics { grid-template-columns: minmax(0, 1fr); } }
+  @media (max-width: 38rem) { .adoption-window { text-align: start; } }
+</style>

@@ -15,25 +15,35 @@ export function NamespaceNoAccess({ namespace }: { namespace: string }) {
   const setView = useStore((s) => s.setView);
   const openNamespacePicker = useStore((s) => s.openNamespacePicker);
   const current = identity?.namespace ?? "";
-
-  const why = unchecked
-    ? "Loom could not read your memberships just now."
+  // Boot asked namespace.get for a platform admin's link, which found nothing live or refused
+  // it (a restricted namespace that is not a repository).
+  const refused = useStore((s) => s.reachRefused === namespace);
+  const copy = unchecked
+    ? { title: "Try again in a moment", why: "Loom could not read your memberships just now.", lead: "Until then you" }
     : pending
-      ? "It opens once one of its admins approves your request."
-      : "Ask one of its admins for a grant, or join a public namespace from the namespace picker.";
+      ? {
+          title: "Your request to join is waiting for approval",
+          why: "It opens once one of its admins approves your request.",
+          lead: "Until then you",
+        }
+      : refused
+        ? {
+            title: "Loom finds no namespace by this name that your role reaches",
+            why: "Check the name. A restricted namespace other than a repository also needs a grant and a token that names it.",
+            lead: "You",
+          }
+        : {
+            title: "Your account cannot read this namespace",
+            why: "Ask one of its admins for a grant, or join a public namespace from the namespace picker.",
+            lead: "Until then you",
+          };
   return (
     <PageContainer>
       <PageHeader title={unchecked ? `Couldn't check your access to ${namespace}` : `No access to ${namespace}`} />
       <EmptyState
         icon={unchecked ? "warning" : pending ? "clock" : "lock"}
-        title={
-          unchecked
-            ? "Try again in a moment"
-            : pending
-              ? "Your request to join is waiting for approval"
-              : "Your account cannot read this namespace"
-        }
-        description={current ? `${why} Until then you can keep working in ${current}.` : why}
+        title={copy.title}
+        description={current ? `${copy.why} ${copy.lead} can keep working in ${current}.` : copy.why}
         action={
           unchecked || (identity && current)
             ? undefined

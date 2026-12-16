@@ -48,6 +48,45 @@ async def test_per_match_caps_rows_per_matched_symbol_in_the_directions_column()
 
 
 @pytest.mark.asyncio
+async def test_first_paths_order_their_call_sites_ahead_of_tier_and_confidence() -> None:
+    ch = _StubCH()
+    repo = CodeRepo(ch)  # type: ignore[arg-type]
+    await repo.edges_for_symbols(
+        "o", "n", ["s1"], direction="callers", tests_only=True, first_paths=["tests/test_a.py"]
+    )
+    sql, params = ch.calls[0]
+    assert "ORDER BY has({first_paths:Array(String)}, path) DESC, tier DESC, confidence DESC" in (
+        _norm(sql)
+    )
+    assert params["first_paths"] == ["tests/test_a.py"]
+
+    await repo.edges_for_symbols("o", "n", ["s1"], direction="callers", tests_only=True)
+    sql, params = ch.calls[1]
+    assert "ORDER BY tier DESC, confidence DESC, path, line" in _norm(sql)
+    assert "first_paths" not in params and "first_paths" not in sql
+
+
+@pytest.mark.asyncio
+async def test_test_paths_named_reads_the_file_table_for_the_stems_and_their_directories() -> None:
+    ch = _StubCH()
+    repo = CodeRepo(ch)  # type: ignore[arg-type]
+    assert await repo.test_paths_named("o", "n", []) == []
+    assert ch.calls == []
+    await repo.test_paths_named("o", "n", ["app", "app", "blueprints"])
+    sql, params = ch.calls[0]
+    assert "FROM loom.code_files FINAL" in sql and "ORDER BY named DESC, path" in _norm(sql)
+    assert params["stems"] == ["app", "blueprints"]
+    assert params["dirs"] == [
+        "app",
+        "app_tests",
+        "test_app",
+        "blueprints",
+        "blueprints_tests",
+        "test_blueprints",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_without_per_match_the_statement_is_unchanged() -> None:
     ch = _StubCH()
     repo = CodeRepo(ch)  # type: ignore[arg-type]
@@ -72,3 +111,25 @@ async def test_the_order_is_total_so_a_capped_read_is_reproducible() -> None:
         "tier DESC, confidence DESC, path, line, to_qualified_name, from_qualified_name, "
         "to_symbol_id, from_symbol_id"
     )
+
+
+@pytest.mark.asyncio
+async def test_production_only_leaves_out_test_paths_before_the_limit_in_both_reads() -> None:
+    from server.code.domain.index.test_gate import TEST_PATH_PATTERN
+
+    ch = _StubCH()
+    repo = CodeRepo(ch)  # type: ignore[arg-type]
+    await repo.edges_for_symbols(
+        "o", "n", ["s1"], direction="callers", limit=500, production_only=True
+    )
+    await repo.live_call_misses_for_names("o", "n", ["get"], limit=500, production_only=True)
+    for sql, params in ch.calls:
+        n = _norm(sql)
+        where = n.index("AND NOT match(path, {test_path_pattern:String})")
+        assert where < n.index("LIMIT {limit:UInt32}")
+        assert params["test_path_pattern"] == TEST_PATH_PATTERN
+
+    with pytest.raises(ValueError):
+        await repo.edges_for_symbols(
+            "o", "n", ["s1"], direction="callers", tests_only=True, production_only=True
+        )

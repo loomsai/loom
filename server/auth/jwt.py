@@ -9,17 +9,22 @@ issued-before cutoff that spares a re-mint.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import secrets
 import time
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
 
 import jwt
 
+from server.auth import org_host
 from server.auth.authz import Role, grant_role
-from server.core.principals import RESERVED_SUBJECT, is_reserved_subject
+from server.core.principals import BLANK_SUBJECT, RESERVED_SUBJECT, is_reserved_subject
 from server.settings import EndUserIssuer, settings
+
+if TYPE_CHECKING:
+    from server.auth.org_issuers import OrgIssuer
 
 
 class TokenError(Exception):
@@ -93,14 +98,50 @@ class KeyringUnavailable(AuthUnavailable):
     `jwt_revocation_max_stale_seconds`, so a retired kid may not be known."""
 
 
+def _key_fingerprint(key: Any) -> str:
+    value = key.encode() if isinstance(key, str) else key
+    if not isinstance(value, bytes):
+        from cryptography.hazmat.primitives import serialization
+
+        value = key.public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+    return hashlib.sha256(value).hexdigest()
+
+
+@dataclass(frozen=True, repr=False)
+class SigningAuthority:
+    """The successful verifier's identity, not a bearer or a stored signing key."""
+
+    issuer: str
+    kid: str
+    algorithm: str
+    fingerprint: str
+
+    def current(self) -> bool:
+        from server.auth import keyring
+
+        return (
+            keyring.loaded()
+            and not keyring.stale()
+            and self.issuer in settings.trusted_issuers()
+            and self.algorithm in keyring.ALGORITHMS
+            and bool(self.fingerprint)
+            and any(
+                secrets.compare_digest(self.fingerprint, _key_fingerprint(key))
+                for key in keyring.verification_keys(self.kid, self.algorithm)
+            )
+        )
+
+
 @dataclass(frozen=True)
-class AuthInfo:
-    """The authenticated principal. Passed through to handlers."""
+class AuthorizationClaims:
+    """Verified claim metadata, without making it an incoming request principal."""
 
     subject: str  # effective subject (post-impersonation if any)
     org: str
     namespaces: tuple[str, ...]  # readable namespaces (the `namespaces` claim)
-    roles: tuple[Role, ...]
+    roles: tuple[Role, ...]  # the `roles` claim as minted; checks count `wielded_roles`
     is_service_account: bool
     # `ns_write` claim. Empty => writable wherever readable. Set => the only
     # scope new rows may be written to, so read-down inheritance is safe (a
@@ -110,7 +151,9 @@ class AuthInfo:
     # capped at the minter's live grant at mint time. When set, it is the
     # AUTHORITATIVE per-namespace role — a flat `roles` does not apply to
     # every namespace in the claim (that would let a reader token write).
-    # Empty => flat token: fall back to flat `roles` + grant lookup.
+    # Empty => flat token: fall back to flat `roles` + grant lookup. A flat
+    # token leaves the claim out or sends null: the verifier refuses any other
+    # claim that is not an object with at least one entry.
     # Priority/order lives in `namespaces` (a list), not here.
     ns_roles: tuple[tuple[str, str], ...] = ()
     # Bearer's real subject under X-Loom-On-Behalf-Of (`subject` holds the one it acts
@@ -139,6 +182,9 @@ class AuthInfo:
     # first); rows it stamps read `consumer_source = claimed`. '' = the
     # request's field, else the subject class, and the row reads self-reported.
     consumer: str = ""
+    # `capture_origin` claim: the integration a captured credential writes as
+    # (claude-code | codex), stamped on its rows; '' = none. Never delegated.
+    capture_origin: str = ""
     # `traffic_class` claim: the operator's override of the
     # class every request under this token runs as — production |
     # interactive | bench. '' = the namespace row (then the request's hint,
@@ -181,9 +227,38 @@ class AuthInfo:
     issued_at: int | None = None
     # `exp` as unix seconds; None for a token without one.
     expires_at: int | None = None
+    # Filled only by the normal verifier after it finds the actual successful key.
+    signing_authority: SigningAuthority | None = field(default=None, repr=False)
 
     def has_role(self, required: Role) -> bool:
-        return any(r.value >= required.value for r in self.roles)
+        return any(r.value >= required.value for r in self.wielded_roles)
+
+    @property
+    def wielded_roles(self) -> tuple[Role, ...]:
+        """`roles` as every check counts them. `platform_admin` spans every org, so it
+        counts only on a token whose principal wields it itself: an unscoped token (no
+        `ns_roles`) that acts for no other subject and was made from no other token (no
+        `creator` or `parents`), minted outside a sign-in session or in one of Loom's own
+        (`first_party`: the dashboard, `loom login`). On any other token, a third-party
+        client's session included, it counts as `writer`, the role a sign-in carries
+        without it (`login.platform_roles`): an admin reach over every org would let such
+        a token grant lasting access anywhere. On an org host (`server.auth.org_host`) it
+        counts as `org_admin`, of the host's org alone: there it acts in no other org."""
+        if Role.PLATFORM_ADMIN not in self.roles:
+            return self.roles
+        if self.wields_platform_admin and not org_host.current():
+            return self.roles
+        lowered = Role.ORG_ADMIN if self.wields_platform_admin else Role.WRITER
+        return tuple(lowered if r is Role.PLATFORM_ADMIN else r for r in self.roles)
+
+    @property
+    def wields_platform_admin(self) -> bool:
+        """Whether a `platform_admin` this token holds counts off an org host: its
+        principal wields it itself (`wielded_roles`)."""
+        return Role.PLATFORM_ADMIN in self.roles and (
+            not (self.ns_roles or self.impersonated_by or self.creator or self.parents)
+            and (not self.session_id or self.first_party)
+        )
 
     def has_ns_roles(self) -> bool:
         """True when this token carries an authoritative per-namespace role map
@@ -233,6 +308,11 @@ class AuthInfo:
         return namespace in self.write_namespaces or "*" in self.write_namespaces
 
 
+@dataclass(frozen=True)
+class AuthInfo(AuthorizationClaims):
+    """An authenticated request principal, passed through to handlers."""
+
+
 # The `read_scope` claim's values, widest first.
 READ_SCOPES: tuple[str, ...] = ("namespace", "own_user", "own_session")
 
@@ -259,6 +339,7 @@ def mint_token(
     read_user_id: str | None = None,
     traffic_class: str | None = None,
     consumer: str | None = None,
+    capture_origin: str | None = None,
     jti: str | None = None,
     session_id: str | None = None,
     first_party: bool = False,
@@ -303,6 +384,11 @@ def mint_token(
     if is_reserved_subject(subject):
         # Only an end-user issuer's tokens carry these.
         raise ValueError(f"{RESERVED_SUBJECT}: {subject!r}")
+    if not subject or subject != subject.strip():
+        raise ValueError(f"{BLANK_SUBJECT}: {subject!r}")
+    if ns_roles is not None and not ns_roles:
+        # A map is the token's per-namespace authority; a flat token carries none.
+        raise ValueError("ns_roles must hold at least one entry; pass None for a flat token")
     now = int(time.time()) if issued_at is None else issued_at
     payload: dict[str, Any] = {
         "sub": subject,
@@ -327,22 +413,11 @@ def mint_token(
         payload["read_scope"] = validate_read_scope(read_scope)
     if read_user_id:
         payload["read_user_id"] = str(read_user_id)
-    if traffic_class:
-        from server.observability.traffic_class import TRAFFIC_CLASSES, normalize_class
-
-        tc = normalize_class(traffic_class)
-        if not tc:
-            raise TokenError(
-                f"traffic_class must be one of {TRAFFIC_CLASSES}, got {traffic_class!r}"
-            )
-        payload["traffic_class"] = tc
-    if consumer:
-        from server.observability.consumer import claim_consumer
-
-        c = claim_consumer(consumer)
-        if not c:
-            raise TokenError(f"consumer must be a printable name, got {consumer!r}")
-        payload["consumer"] = c
+    payload.update(
+        _label_claims(
+            traffic_class, consumer, capture_origin, is_service_account=is_service_account
+        )
+    )
     if parents:
         payload["parents"] = list(parents)
     if parent_subjects:
@@ -414,7 +489,7 @@ def verify_token(token: str, *, secret: str | None = None) -> AuthInfo:
     trusted = settings.trusted_issuers()
 
     try:
-        decoded = _decode(token, candidates, algorithm)
+        decoded, fingerprint = _decode(token, candidates, algorithm)
     except jwt.ExpiredSignatureError as e:
         raise TokenError(f"token expired: {e}", reason="expired") from e
     except jwt.PyJWTError as e:  # InvalidKeyError is not an InvalidTokenError
@@ -443,20 +518,23 @@ def verify_token(token: str, *, secret: str | None = None) -> AuthInfo:
         except KeyError as e:
             raise TokenError(f"unknown role in token: {name!r}") from e
 
-    ns_roles_claim = decoded.get("ns_roles") or {}
-    if not isinstance(ns_roles_claim, dict):
-        raise TokenError("claim 'ns_roles' must be an object")
+    ns_roles_claim = _ns_roles_claim(decoded)
     org = decoded.get("org", "")
     if not isinstance(org, str):
         raise TokenError("claim 'org' must be a string")
-    if "\x00" in str(decoded["sub"]):
+    sub = decoded["sub"]
+    if not isinstance(sub, str) or not sub or sub != sub.strip():
+        raise TokenError(f"claim 'sub': {BLANK_SUBJECT}")
+    if "\x00" in sub:
         raise TokenError("claim 'sub' may not contain a NUL character")
-    if is_reserved_subject(str(decoded["sub"])):
+    if is_reserved_subject(sub):
         raise TokenError(f"claim 'sub': {RESERVED_SUBJECT}")
+    if Role.ORG_ADMIN in roles and org not in ("", "*"):
+        _check_org_admin_kept(decoded, org)
     exp = decoded.get("exp")
 
     return AuthInfo(
-        subject=str(decoded["sub"]),
+        subject=sub,
         org=org,
         namespaces=tuple(_str_list(decoded, "namespaces")),
         write_namespaces=tuple(_str_list(decoded, "ns_write")),
@@ -468,6 +546,7 @@ def verify_token(token: str, *, secret: str | None = None) -> AuthInfo:
         token_id=token_id_of(token, decoded.get("jti")),
         traffic_class=_traffic_class_claim(decoded.get("traffic_class")),
         consumer=_consumer_claim(decoded.get("consumer")),
+        capture_origin=_capture_origin_claim(decoded),
         parents=tuple(_str_list(decoded, "parents")),
         parent_subjects=tuple(_str_list(decoded, "parent_subjects")),
         parent_iats=tuple(_parent_iats(decoded)),
@@ -480,19 +559,26 @@ def verify_token(token: str, *, secret: str | None = None) -> AuthInfo:
         first_party=_bool_claim(decoded, "fps"),
         issued_at=_iat_of(decoded),
         expires_at=int(exp) if exp is not None else None,
+        signing_authority=(
+            SigningAuthority(str(decoded["iss"]), token_kid, algorithm, fingerprint)
+            if secret is None
+            else None
+        ),
     )
 
 
 class EndUserKeysUnavailable(AuthUnavailable):
-    """An end-user issuer's JWKS has not been fetched in this process yet."""
+    """An end-user issuer's JWKS could not be fetched in this process (`issuer_keys`)."""
 
 
-def _end_user_key(token: str) -> tuple[str, EndUserIssuer, Any] | None:
-    """(issuer, its spec, public key) when `token` names an end-user issuer
-    (its `iss`, checked against the signature after), else None. The key is the
-    issuer's own of the token's `kid`: from its `keys`, or its last fetched JWKS."""
-    from server.auth import end_user_keys
+class OrgIssuersUnavailable(AuthUnavailable):
+    """An org's own end-user issuers, or the set of orgs that have one, could not be read
+    in this process within `org_identity_cache_s` (`server.auth.org_issuers`)."""
 
+
+def _end_user_issuer(token: str) -> tuple[str, EndUserIssuer, str] | None:
+    """(issuer, its spec, the token's kid) when `token` names an end-user issuer (its
+    `iss`, checked against the signature after), else None."""
     issuers = settings.end_user_issuers()
     if not issuers:
         return None
@@ -503,15 +589,109 @@ def _end_user_key(token: str) -> tuple[str, EndUserIssuer, Any] | None:
         raise TokenError(f"invalid token: {e}") from e
     if not isinstance(iss, str) or iss not in issuers:
         return None
-    spec = issuers[iss]
-    found = spec.keys.get(kid) if isinstance(kid, str) else None
-    if found is None and isinstance(kid, str):
-        found = end_user_keys.key(iss, kid)
+    return iss, issuers[iss], kid if isinstance(kid, str) else ""
+
+
+def _unverified(token: str) -> tuple[dict[str, Any], str] | None:
+    """The claims and header `kid` of `token`, read before its signature is checked; None
+    for a token that is no JWT, which `verify_token` refuses."""
+    try:
+        claims = jwt.decode(token, options={"verify_signature": False})
+        kid = jwt.get_unverified_header(token).get("kid")
+    except jwt.PyJWTError:
+        return None
+    return claims, kid if isinstance(kid, str) else ""
+
+
+async def _fetch_end_user_key(iss: object, kid: str) -> None:
+    """Fetch key `kid` of the platform end-user issuer `iss` from its `jwks_url` when its
+    `keys` lack it (`issuer_keys`), so `verify_token` finds it in memory. Any other `iss`
+    fetches nothing."""
+    from server.auth import issuer_keys
+
+    spec = settings.end_user_issuers().get(iss) if isinstance(iss, str) else None
+    if spec is None or not spec.jwks_url or kid in spec.keys:
+        return
+    try:
+        await issuer_keys.key_for(spec.jwks_url, kid, sign_in=False)
+    except issuer_keys.KeysUnavailable as e:
+        raise EndUserKeysUnavailable(f"the keys of {iss!r} cannot be fetched; retry shortly") from e
+
+
+def _end_user_key(token: str) -> tuple[str, EndUserIssuer, Any] | None:
+    """(issuer, its spec, public key) when `token` names an end-user issuer, else None. The
+    key is the issuer's own of the token's `kid`: from its `keys`, or the set this process
+    fetched from its `jwks_url` (`_fetch_end_user_key`), never a federated key."""
+    from server.auth import issuer_keys
+
+    named = _end_user_issuer(token)
+    if named is None:
+        return None
+    iss, spec, kid = named
+    found = spec.keys.get(kid)
+    if found is None and spec.jwks_url:
+        try:
+            fetched = issuer_keys.held_key(spec.jwks_url, kid)
+        except issuer_keys.KeysUnavailable as e:
+            raise EndUserKeysUnavailable(
+                f"the keys of {iss!r} are not fetched yet; retry shortly"
+            ) from e
+        found = fetched.key if fetched is not None and not fetched.federated else None
     if found is None:
-        if spec.jwks_url and not end_user_keys.loaded(iss):
-            raise EndUserKeysUnavailable(f"the keys of {iss!r} are not fetched yet; retry shortly")
         raise TokenError(f"token kid {kid!r} is not a key of {iss!r}")
     return iss, spec, found
+
+
+async def _org_issuer_key(claims: dict[str, Any], kid: str) -> tuple[OrgIssuer, Any] | None:
+    """(the row, its public key) when the unverified `claims` are a token of an org's own
+    end-user issuer (`server.auth.org_issuers`) for the org they name; None for any other
+    token, which `verify_token` judges as before. Under the Postgres authority, a token
+    naming one org whose `iss` the deployment does not accept itself is refused here when
+    that org has no such enabled issuer: from memory for an org with none, before any
+    signature check."""
+    from server.auth import issuer_keys, org_issuers
+    from server.core import cell, pg
+    from server.core.errors import LoomServerError
+
+    if not pg.enabled() or cell.gate_reason():
+        return None  # nothing to read here; a gated process is refused by verify_token
+    iss, org = claims.get("iss"), claims.get("org")
+    if not isinstance(iss, str) or not isinstance(org, str) or org in ("", "*"):
+        return None
+    if org_issuers.deployment_accepts(iss):
+        return None
+    try:
+        found = await org_issuers.for_token(org, iss)
+    except LoomServerError as e:  # the index or the rows unread: refused, never honoured stale
+        raise OrgIssuersUnavailable(
+            f"the token issuers of org {org!r} cannot be read; retry shortly"
+        ) from e
+    if found is None:
+        raise TokenError(f"untrusted issuer {iss!r}")
+    try:
+        held = await issuer_keys.key_for(found.jwks_url, kid, sign_in=False, tenant=True)
+    except issuer_keys.KeysUnavailable as e:
+        raise EndUserKeysUnavailable(f"the keys of {iss!r} cannot be fetched; retry shortly") from e
+    if held is None or held.federated:
+        raise TokenError(f"token kid {kid!r} is not a key of {iss!r}")
+    return found, held.key
+
+
+async def _read_ahead(token: str) -> tuple[OrgIssuer, Any] | None:
+    """What an end-user token's check reads before its signature, from one unverified
+    decode: a platform issuer's key, fetched into memory, and an org's own issuer's row and
+    key (`_org_issuer_key`), returned. With ClickHouse alone and no platform issuer it
+    decodes nothing."""
+    from server.core import pg
+
+    if not pg.enabled() and not settings.end_user_issuers():
+        return None
+    unverified = _unverified(token)
+    if unverified is None:
+        return None
+    claims, kid = unverified
+    await _fetch_end_user_key(claims.get("iss"), kid)
+    return await _org_issuer_key(claims, kid)
 
 
 # Claims an end-user token may not carry: its identity is the user, nothing more.
@@ -527,6 +707,7 @@ _NOT_FOR_END_USERS = (
     "creator",
     "saves_to",
     "parents",
+    "capture_origin",
 )
 
 
@@ -539,8 +720,22 @@ async def authenticate_token(
     the returned token identity remains unchanged.
     """
     from server.auth import login, scim
+    from server.core import cell
 
-    auth = verify_token(token, secret=secret)
+    org_issuer = None if secret is not None else await _read_ahead(token)
+    if org_issuer is None:
+        auth = verify_token(token, secret=secret)
+    else:
+        # An org's own issuer: verified with the row and key just read, as verify_token
+        # verifies a platform end-user issuer's token, gate first.
+        if reason := cell.gate_reason():
+            raise CellUnavailable(reason)
+        row, key = org_issuer
+        auth = _verify_end_user(token, row.issuer, row, key, audience=row.audience())
+    host = org_host.current()
+    if host and auth.org not in (host, "*"):
+        # The host only narrows: a token of another org is not one this host accepts.
+        raise TokenError(f"this host serves org {host!r} only")
     org = fallback_org if auth.org in ("", "*") else None
     try:
         refused = (
@@ -559,17 +754,25 @@ async def authenticate_token(
     return auth
 
 
-def _verify_end_user(token: str, issuer: str, spec: EndUserIssuer, public_key: Any) -> AuthInfo:
+def _verify_end_user(
+    token: str,
+    issuer: str,
+    spec: EndUserIssuer | OrgIssuer,
+    public_key: Any,
+    *,
+    audience: str | list[str] | None = None,
+) -> AuthInfo:
     """A short-lived token an end-user issuer signed for one of its users: one
     org, `sub: user:<id>`, and the agent the request runs inside when there is
     one (`agent: agent:<id>`, signed, since an agent's grants widen the
     request). It runs as that user alone: an org member with no claim, whose
     reads are pinned to the user's rows (`own_user`) and who reaches what
-    grants give the user, the user's groups and the agent."""
+    grants give the user, the user's groups and the agent. Its `aud` is one of
+    `audience`, by default Loom's own."""
     from server.core.principals import AGENT, USER, end_user_revocation_subject, principal_id
 
     try:
-        decoded = _decode(token, [public_key], "RS256")
+        decoded, _ = _decode(token, [public_key], "RS256", audience=audience)
     except jwt.ExpiredSignatureError as e:
         raise TokenError(f"token expired: {e}", reason="expired") from e
     except jwt.PyJWTError as e:
@@ -622,21 +825,25 @@ def _verify_end_user(token: str, issuer: str, spec: EndUserIssuer, public_key: A
     )
 
 
-def _decode(token: str, keys: list[Any], algorithm: str) -> dict[str, Any]:
-    """The claims under the first of `keys` the signature matches. `issuer=` is
-    checked by the caller (PyJWT takes one string, not a set); `exp` is not
-    required (indefinite tokens) but enforced when present."""
+def _decode(
+    token: str, keys: list[Any], algorithm: str, *, audience: str | list[str] | None = None
+) -> tuple[dict[str, Any], str]:
+    """The claims under the first of `keys` the signature matches, for one of `audience`
+    (by default `jwt_audience`). `issuer=` is checked by the caller (PyJWT takes one
+    string, not a set); `exp` is not required (indefinite tokens) but enforced when
+    present."""
     error = jwt.InvalidSignatureError("no key")
     for key in keys:
         try:
-            return jwt.decode(
+            decoded = jwt.decode(
                 token,
                 key,
                 algorithms=[algorithm],
-                audience=settings.jwt_audience,
+                audience=audience or settings.jwt_audience,
                 options={"require": ["iat", "sub", "iss", "aud"]},
                 leeway=settings.jwt_leeway_seconds,  # clock-skew tolerance
             )
+            return decoded, _key_fingerprint(key)
         except jwt.InvalidSignatureError as e:
             error = e
     raise error
@@ -664,20 +871,41 @@ def _check_not_revoked(decoded: dict[str, Any]) -> None:
     sid = decoded.get("sid")
     if sid and is_revoked(str(sid)):
         raise TokenError("the sign-in session of this token has ended", reason="revoked")
-    issued_at = _iat_of(decoded)
-    sub_for_revoke = decoded.get("sub")
-    if sub_for_revoke and is_revoked(str(sub_for_revoke), issued_at=issued_at):
-        raise TokenError(f"token sub {sub_for_revoke!r} is revoked", reason="revoked")
+    (sub, issued_at), (creator, oldest), *chain = _holders(decoded)
+    if sub and is_revoked(sub, issued_at=issued_at):
+        raise TokenError(f"token sub {sub!r} is revoked", reason="revoked")
     if any(is_revoked(parent) for parent in _str_list(decoded, "parents")):
         raise TokenError("a parent of this token is revoked", reason="revoked")
-    parent_iats = _parent_iats(decoded)
-    creator = _creator_claim(decoded)
-    oldest = min([*parent_iats, issued_at]) if issued_at is not None else None
     if creator and is_revoked(creator, issued_at=oldest):
         raise TokenError(f"token creator {creator!r} is revoked", reason="revoked")
-    chain = zip(_str_list(decoded, "parent_subjects"), parent_iats, strict=True)
-    if any(is_revoked(sub, issued_at=iat) for sub, iat in chain):
+    if any(is_revoked(parent, issued_at=iat) for parent, iat in chain):
         raise TokenError("a parent of this token is revoked", reason="revoked")
+
+
+def _holders(decoded: dict[str, Any]) -> list[tuple[str, int | None]]:
+    """The subjects a token is held by, each with the iat a cutoff judges it by: its `sub`
+    at its own iat, its creator at the root's (the oldest in the chain), then each of
+    `parent_subjects` at its `parent_iats` entry. A missing creator is ''."""
+    issued_at = _iat_of(decoded)
+    parent_iats = _parent_iats(decoded)
+    oldest = min([*parent_iats, issued_at]) if issued_at is not None else None
+    return [
+        (str(decoded.get("sub") or ""), issued_at),
+        (_creator_claim(decoded), oldest),
+        *zip(_str_list(decoded, "parent_subjects"), parent_iats, strict=True),
+    ]
+
+
+def _check_org_admin_kept(decoded: dict[str, Any], org: str) -> None:
+    """Refuse a token carrying org_admin in `org` that was issued to any of its holders
+    (`_holders`) before org.update removed that subject's org admin role in `org`
+    (`revocation.org_admin_key`). The same subject name in another org is another account,
+    untouched."""
+    from server.auth.revocation import is_revoked, org_admin_key
+
+    held = _holders(decoded)
+    if any(s and is_revoked(org_admin_key(org, s), issued_at=iat) for s, iat in held):
+        raise TokenError("this token's org_admin role in its org was removed", reason="revoked")
 
 
 def _bool_claim(decoded: dict[str, Any], claim: str) -> bool:
@@ -710,6 +938,18 @@ def _creator_claim(decoded: dict[str, Any]) -> str:
     if not isinstance(creator, str):
         raise TokenError("claim 'creator' must be a string")
     return creator
+
+
+def _ns_roles_claim(decoded: dict[str, Any]) -> dict[str, Any]:
+    """The `ns_roles` map; empty when the claim is left out or JSON null (a flat token).
+    Any other claim is an object with at least one entry: the map is the token's
+    per-namespace authority, and one without an entry holds a role on no namespace."""
+    value = decoded.get("ns_roles")
+    if value is None:
+        return {}
+    if not isinstance(value, dict) or not value:
+        raise TokenError("claim 'ns_roles' must be an object with at least one entry")
+    return value
 
 
 def _str_list(decoded: dict[str, Any], claim: str) -> list[str]:
@@ -768,6 +1008,63 @@ def _consumer_claim(raw: Any) -> str:
     from server.observability.consumer import claim_consumer
 
     return claim_consumer(raw)
+
+
+CAPTURE_ORIGINS = frozenset({"claude-code", "codex"})
+
+
+def _label_claims(
+    traffic_class: str | None,
+    consumer: str | None,
+    capture_origin: str | None,
+    *,
+    is_service_account: bool,
+) -> dict[str, str]:
+    """The claims that label a token's traffic: its class, its consumer and the integration
+    a captured service-account credential writes as. A value none of them takes refuses
+    the mint."""
+    claims: dict[str, str] = {}
+    if traffic_class:
+        from server.observability.traffic_class import TRAFFIC_CLASSES, normalize_class
+
+        tc = normalize_class(traffic_class)
+        if not tc:
+            raise TokenError(
+                f"traffic_class must be one of {TRAFFIC_CLASSES}, got {traffic_class!r}"
+            )
+        claims["traffic_class"] = tc
+    if consumer:
+        from server.observability.consumer import claim_consumer
+
+        c = claim_consumer(consumer)
+        if not c:
+            raise TokenError(f"consumer must be a printable name, got {consumer!r}")
+        claims["consumer"] = c
+    if capture_origin:
+        if not is_service_account:
+            raise TokenError(
+                "capture_origin is only valid on an approved service-account credential"
+            )
+        if capture_origin not in CAPTURE_ORIGINS:
+            raise TokenError("capture_origin must be claude-code or codex")
+        claims["capture_origin"] = capture_origin
+    return claims
+
+
+def _capture_origin_claim(decoded: dict[str, Any]) -> str:
+    """The `capture_origin` claim; one that names no known integration, or rides a token
+    that is not a service account's, refuses the token."""
+    if "capture_origin" not in decoded:
+        return ""
+    origin = decoded["capture_origin"]
+    # A list or object is unhashable: refuse it before the set lookup raises.
+    if (
+        not isinstance(origin, str)
+        or origin not in CAPTURE_ORIGINS
+        or not _bool_claim(decoded, "sa")
+    ):
+        raise TokenError("claim 'capture_origin' is not a captured credential's")
+    return str(origin)
 
 
 def _traffic_class_claim(raw: Any) -> str:

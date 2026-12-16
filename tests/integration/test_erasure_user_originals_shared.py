@@ -19,16 +19,21 @@ pytestmark = pytest.mark.usefixtures("ch_target_required")
 
 
 def _own(ch_client: Any, org: str, uid: str) -> set[str]:
-    from server.erasure.store.steps_memory import _USERS_OWN_ORIGINALS
+    from server.core import pg
+    from server.erasure.store import steps_memory
 
-    rows = ch_client.query(_USERS_OWN_ORIGINALS, parameters={"org": org, "uid": uid}).result_rows
+    # The ClickHouse authority's statement: there the uploads are ClickHouse's.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(pg, "enabled", lambda: False)
+        sql, _ = steps_memory._users_own_originals()
+    rows = ch_client.query(sql, parameters={"org": org, "uid": uid}).result_rows
     return {str(sha) for _ns, sha in rows}
 
 
 def test_an_original_another_user_still_holds_is_not_the_erased_users(ch_client: Any) -> None:
     org, ns = unique_org("erase-shared"), "docs"
     shared_doc, shared_upload, shared_job, alone = (f"{i:064x}" for i in (1, 2, 3, 4))
-    now = datetime.now(UTC).replace(tzinfo=None)
+    now = datetime.now(UTC)  # aware: the client reads a naive value as local time
     # The erased user uploaded every one of the four originals.
     ch_client.insert(
         "loom.blob_uploads",

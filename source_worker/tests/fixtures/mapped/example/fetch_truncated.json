@@ -1,0 +1,13 @@
+{
+  "name": "fetch-page",
+  "arguments": { "id": "doc-0003" },
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "<page id=\"doc-0003\" truncated=\"true\">\n<title>Capacity review</title>\n<content>\n# Capacity review\n\nThe figures of the first quarter, region by region, begin below.\n</content>\n</page>"
+      }
+    ],
+    "isError": false
+  }
+}

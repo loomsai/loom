@@ -21,6 +21,7 @@ from fastapi import HTTPException
 import server.auth.self_signup as ss
 from server.auth import claim_codes, passwords
 from server.auth.jwt import verify_token
+from tests.unit import org_connection_fake
 
 
 class _FakeCH:
@@ -124,7 +125,7 @@ async def test_every_process_counts_the_same_attempts(auth_attempts: Any) -> Non
         assert await ss._agent_signups.allow("1.2.3.4")
     elsewhere = Attempts("signup.agent", ss.AGENT_SIGNUPS_PER_HOUR, 3600)
     assert not await elsewhere.allow("1.2.3.4")
-    assert await ss._human_signups.allow("1.2.3.4")
+    assert await ss.human_signups.allow("1.2.3.4")
 
 
 # ---- the route ----
@@ -212,6 +213,27 @@ async def test_signup_is_gated_like_the_human_route(
     with pytest.raises(HTTPException) as e:
         await _signup(_open)
     assert e.value.detail["code"] == "SELF_SIGNUP_SSO"
+
+
+@pytest.mark.asyncio
+async def test_no_sign_up_lands_in_an_org_with_its_own_connection(
+    monkeypatch: pytest.MonkeyPatch, _open: _FakeCH
+) -> None:
+    from server.auth.login import ORG_SSO_ONLY
+
+    org_connection_fake.serve(monkeypatch, org_connection_fake.connection("dev"))
+    refused = {"code": "SELF_SIGNUP_SSO", "message": ORG_SSO_ONLY}
+    with pytest.raises(HTTPException) as e:
+        await _signup(_open)
+    assert (e.value.status_code, e.value.detail) == (404, refused)
+    person = ss.SelfSignupInput(namespace="lee", email="lee@example.com", password="hunter2-pw")
+    with pytest.raises(HTTPException) as e:
+        await ss.self_signup(person, _Req())  # type: ignore[arg-type]
+    assert (e.value.status_code, e.value.detail) == (404, refused)
+    assert _open.inserts == []
+    # Another org's connection leaves dev's sign-ups open.
+    org_connection_fake.serve(monkeypatch, org_connection_fake.connection("beta"))
+    assert (await _signup(_open)).org == "dev"
 
 
 @pytest.mark.asyncio
@@ -306,6 +328,108 @@ def test_cli_no_files_json_is_one_parseable_document(
     )
     assert ci._cmd_init(args) == 0
     assert json.loads(capsys.readouterr().out) == reply
+
+
+_CREDENTIAL = "https://robot:s3cret@loom.example/base?key=word#frag"
+# A transport's reason for no answer, which quotes part of the address it was given.
+_REASON = "InvalidURL: nonnumeric port: 's3cret@loom.example'"
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "line"),
+    [
+        (
+            0,
+            {"detail": _REASON},
+            "could not reach https://loom.example/base: the address holds a credential, a "
+            "query or a fragment, which is not shown. Is the server up? "
+            "(`loom up`, or --server-url)",
+        ),
+        (
+            404,
+            {"detail": {"code": "SELF_SIGNUP_DISABLED", "message": "off"}},
+            "https://loom.example/base does not accept agent sign-ups (SELF_SIGNUP_DISABLED): "
+            "off. Ask the operator for a token (`loom mint-token --save`) or to set "
+            "LOOM_SELF_SIGNUP=open.",
+        ),
+        (
+            404,
+            {"detail": "Not Found"},
+            "https://loom.example/base has no agent-signup route (check --server-url): Not Found",
+        ),
+    ],
+)
+def test_a_failed_sign_up_names_the_server_without_a_credential(
+    status: int, body: dict[str, Any], line: str
+) -> None:
+    """Fails when the line of a sign-up that failed holds the `user:password@`, the
+    query or the fragment of the server's address, or the transport's reason beside an
+    address it does not show as given; or when it changes an address that holds none,
+    or leaves the reason out beside it."""
+    import server.cli.init as ci
+
+    assert ci.explain_failure(status, body, _CREDENTIAL) == line
+    assert "s3cret" not in line
+    plain = "http://[::1]:7777/base"
+    assert ci.explain_failure(status, body, plain) == line.replace(
+        "https://loom.example/base", plain
+    ).replace(ci.REASON_NOT_SHOWN, _REASON)
+
+
+def test_the_connect_block_hands_an_address_on_whole_or_as_the_placeholder() -> None:
+    """Fails when a line of a sign-up that hands the server's address to a shell or to
+    another program to store holds part of an address that cannot be shown whole, when
+    a plain address is changed, or when the claim page is not the one the server
+    answered."""
+    import server.cli.init as ci
+
+    out = {"namespace": "agent-x", "org": "dev", "subject": "sa:x", "claim_code": "C"}
+    claim = " and enter name 'agent-x' and code C where it asks"
+    lines = ci.connect_lines(out, base_url="https://h", token_path="t", config_path="c")
+    assert "    export LOOM_BASE_URL=https://h\n" in lines
+    assert lines.count(f" 'https://h/mcp?toolset={ci.CODING_TOOLSET}' ") == 2
+    assert f"    open https://h/{claim}\n" in lines
+
+    lines = ci.connect_lines(out, base_url=_CREDENTIAL, token_path="t", config_path="c")
+    assert "    export LOOM_BASE_URL='<server-url>'\n" in lines
+    assert lines.count(f" '<server-url>/mcp?toolset={ci.CODING_TOOLSET}' ") == 2
+    assert f"    open https://loom.example/base/{claim}\n" in lines
+    assert not any(mark in lines for mark in ("robot", "s3cret", "key=word", "frag"))
+
+    answered = {**out, "claim_url": "https://claim.example/c?next=1"}
+    lines = ci.connect_lines(answered, base_url=_CREDENTIAL, token_path="t", config_path="c")
+    assert f"    open https://claim.example/c?next=1{claim}\n" in lines
+
+
+def test_the_connect_block_holds_the_address_as_one_word_of_a_shell() -> None:
+    """Fails when a line of the connect block that is pasted into a shell holds the
+    address other than as one word quoted for it: a shell then reads a `$(`, a backquote
+    or a quote of the address, and runs something other than the one command shown."""
+    import shlex
+
+    import server.cli.init as ci
+
+    out = {"namespace": "agent-x", "org": "dev", "subject": "sa:x", "claim_code": "C"}
+    address = "https://h.example/$(id)/`id`/\"it's"
+    mcp = f"{address}/mcp?toolset={ci.CODING_TOOLSET}"
+    block = ci.connect_lines(out, base_url=address, token_path="t", config_path="c")
+
+    def after(mark: str) -> str:
+        return next(line for line in block.splitlines() if mark in line).split(mark)[1]
+
+    assert shlex.split(after("export LOOM_BASE_URL=")) == [address]
+    assert shlex.split(after("# Claude Code:")) == (
+        ["claude", "mcp", "add", "--transport", "http", "loom", mcp]
+        + ["-H", "Authorization: Bearer $LOOM_API_KEY", "-s", "user"]
+    )
+    assert shlex.split(after("# Codex:")) == (
+        ["codex", "mcp", "add", "loom", "--url", mcp, "--bearer-token-env-var", "LOOM_API_KEY"]
+    )
+    # A POSIX shell expands `$(` and a backquote inside double quotes and not inside
+    # single quotes, where `shlex.quote` puts them.
+    marks = ((address, "export LOOM_BASE_URL="), (mcp, "# Claude Code:"), (mcp, "# Codex:"))
+    for word, mark in marks:
+        assert shlex.quote(word) in after(mark), mark
 
 
 def test_cli_explains_each_refusal(

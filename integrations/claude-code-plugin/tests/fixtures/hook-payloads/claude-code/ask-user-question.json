@@ -1,0 +1,36 @@
+{
+  "session_id": "0b9d3c1e-cc01",
+  "transcript_path": "{cwd}/transcript.jsonl",
+  "cwd": "{cwd}",
+  "prompt_id": "5d1f0c2a-p001",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "model": "{model}",
+  "context_window": {
+    "context_window_size": 1000000
+  },
+  "hook_event_name": "PreToolUse",
+  "tool_name": "AskUserQuestion",
+  "tool_input": {
+    "questions": [
+      {
+        "question": "Which parser should the fix target?",
+        "header": "Parser",
+        "options": [
+          {
+            "label": "JSON",
+            "description": "the JSON parser"
+          },
+          {
+            "label": "YAML",
+            "description": "the YAML parser"
+          }
+        ],
+        "multiSelect": false
+      }
+    ]
+  },
+  "tool_use_id": "toolu_01ask"
+}

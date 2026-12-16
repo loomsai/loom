@@ -29,6 +29,15 @@ async def mirrors_of(
     return {str(r["mirror"]): str(r["namespace"]) for r in rows}
 
 
+async def any_live(*, ch: _CHClient | None = None) -> bool:
+    """Whether any namespace of any org has a mirror not written `deleted`, whose documents
+    a namespace erasure has not purged (`loom reconcile` after a Postgres restore)."""
+    row = await (ch or _default_client()).query_one(
+        f"SELECT 1 AS live FROM {TABLE} FINAL WHERE NOT deleted LIMIT 1"
+    )
+    return row is not None
+
+
 async def forget_mirrors(org: str, mirrors: dict[str, str], *, ch: _CHClient | None = None) -> None:
     """Write each mirror `deleted`, so its namespace registered again gets a new one."""
     if mirrors:
@@ -53,6 +62,7 @@ async def record_listing(
     name: str,
     started_at: datetime,
     *,
+    crawl_generation: str = "",
     ch: _CHClient | None = None,
 ) -> None:
     """The start of a mirrored source's last complete listing, written once every list
@@ -63,6 +73,7 @@ async def record_listing(
         "source_id": source_id,
         "name": name,
         "started_at": started_at,
+        "crawl_generation": crawl_generation,
     }
     await (ch or _default_client()).insert(LISTINGS, [row])
 

@@ -8,25 +8,30 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from datetime import datetime
 from typing import Any
 
 import httpx
 import pytest
 
+from server.auth import machines
 from server.auth.context import current_auth
 from server.clients import gdrive
 from server.clients._checked_access import CheckedAccess
 from server.core import request_work
-from server.core.errors import ValidationError
+from server.core.errors import BadConfigError, ValidationError
 from server.core.secrets_at_rest import unseal
 from server.knowledge.api.models_sources import (
+    KnowledgeSourceAddInput,
     KnowledgeSourceCheckInput,
+    KnowledgeSourceInspectInput,
+    KnowledgeSourceListInput,
     KnowledgeSourceRemoveInput,
     KnowledgeSourceSyncNowInput,
     KnowledgeSourceUpdateInput,
 )
 from server.knowledge.app import connected_accounts as accounts
-from server.knowledge.app import sources
+from server.knowledge.app import connected_sources, source_access, source_titles, sources
 from server.knowledge.domain.connected_accounts import CREDENTIAL_PURPOSE
 from server.knowledge.domain.sources import KnowledgeSource
 from server.knowledge.store import mirrors, source_push, source_retirements
@@ -71,6 +76,9 @@ class _World(_AuthorityWorld):
         self.pause_native = False
         self.native_entered = asyncio.Event()
         self.native_release = asyncio.Event()
+        # The module binds the client at its import, so patching `ch.get_client` reaches it
+        # only when a test is the first to import it.
+        monkeypatch.setattr(connected_sources, "get_client", lambda: self)
         monkeypatch.setattr(accounts.leases, "holding", self.holding)
         monkeypatch.setattr(sources.store, "insert_source", self.insert_source)
         monkeypatch.setattr(sources.store, "read_states", self.read_states)
@@ -147,8 +155,8 @@ class _World(_AuthorityWorld):
         self.source_writes.append(source)
         self.source = source
 
-    async def read_states(self, org: str, namespace: str, names: list[str], **_kw: Any):
-        assert (org, namespace, names) == ("team", "shared-space", ["documents"])
+    async def read_states(self, org: str, namespace: str, names: dict[str, str], **_kw: Any):
+        assert (org, namespace, list(names)) == ("team", "shared-space", ["documents"])
         return {}
 
     async def write_state(self, org: str, namespace: str, name: str, **kw: Any) -> None:
@@ -247,10 +255,29 @@ async def test_owner_update_probes_and_commits_only_the_selected_connected_sourc
     )
     assert saved.connection_id == state.rows[_KEY].connection_id and saved.credential_enc == ""
     assert state.state_writes[0]["detail"]["full"] is True
-    assert state.state_writes[0]["detail"]["requested_at"]
+    # To the microsecond: a request stamped to the second equals another made in it.
+    stamp = str(state.state_writes[0]["detail"]["requested_at"])
+    assert datetime.fromisoformat(stamp).isoformat(timespec="microseconds") == stamp
     assert len(state.refresh_requests) == len(state.native_requests) == 1
     assert state.native_callers == ["person@example.com"]
     assert answer["probe"]["documents"] == 0
+
+
+async def test_a_connected_update_naming_only_the_mining_switch_is_not_told_to_name_it(
+    world,
+) -> None:
+    """A connected source is mirrored and never mined, so the switch is no change to it:
+    the refusal names what its update takes."""
+    state, bag = world
+    with (
+        request_work.bind(bag),
+        acting_as(_auth()),
+        pytest.raises(BadConfigError, match="^name an item, a link or include to change$"),
+    ):
+        await sources.handle_knowledge_source_update(
+            KnowledgeSourceUpdateInput(**_SCOPE, mine_decisions=False)
+        )
+    assert state.source_writes == []
 
 
 async def test_namespace_admin_cannot_choose_new_items_for_another_owners_account(world) -> None:
@@ -405,3 +432,240 @@ async def test_foreign_writer_is_refused_but_current_admin_can_run_local_control
         result = await _local_operation(operation)
         _private_answer(result, bag)
     _assert_local_result(state, result, operation)
+
+
+# What a connected folder-store source answers: a reader the provider admits, with no
+# group expanded and no link share read.
+_CHECKED = {
+    "reader_policy": "source_permission_checked",
+    "reason": "",
+    "stores_copy": True,
+    "later_matches": False,  # its one item names one file
+    "limits": ["groups_not_expanded", "link_shares_not_read"],
+}
+
+
+def _reads(state: _World, monkeypatch: pytest.MonkeyPatch, *listed: KnowledgeSource) -> None:
+    """Serve list and inspect from `listed` (the world's own source when none is given)."""
+
+    async def list_sources(org: str, namespace: str) -> list[KnowledgeSource]:
+        assert (org, namespace) == ("team", "shared-space")
+        return list(listed) or [state.source]
+
+    async def read_states(org: str, namespace: str, names: list[str]) -> dict[str, Any]:
+        return {name: {"detail": json.dumps({"status": "ok", "changed": 7})} for name in names}
+
+    async def get_source(org: str, namespace: str, name: str) -> KnowledgeSource | None:
+        return next((s for s in await list_sources(org, namespace) if s.name == name), None)
+
+    async def accepted(*_a: Any) -> None:
+        return None
+
+    async def no_mirror_plan(*_a: Any) -> Any:
+        return source_access.ReadPlan("team")
+
+    async def no_titles(*_a: Any, **_kw: Any) -> list[Any]:
+        return []
+
+    monkeypatch.setattr(sources.store, "list_sources", list_sources)
+    monkeypatch.setattr(sources.store, "read_states", read_states)
+    monkeypatch.setattr(sources.store, "get_source", get_source)
+    monkeypatch.setattr(sources, "_source_refusal", accepted)
+    monkeypatch.setattr(source_access, "prepare", no_mirror_plan)
+    monkeypatch.setattr(source_titles, "collect", no_titles)
+
+
+async def _listed_and_inspected(name: str = "documents") -> tuple[Any, Any]:
+    listing = await sources.handle_knowledge_source_list(
+        KnowledgeSourceListInput(org="team", namespace="shared-space")
+    )
+    (entry,) = [e for e in listing.sources if e.name == name]
+    seen = await sources.handle_knowledge_source_inspect(
+        KnowledgeSourceInspectInput(org="team", namespace="shared-space", name=name)
+    )
+    return entry, seen
+
+
+async def test_a_connected_add_reads_live_processes_through_the_world(world) -> None:
+    """`connected_sources` binds `get_client` when it is imported, which this file does
+    before any world exists, as an earlier test of the process may. A world that patches
+    only `server.core.ch.get_client` leaves the add's fleet gate on the client the module
+    bound: it reads no live process and every connected add answers OverloadedError."""
+    state, _bag = world
+    assert connected_sources.get_client() is state
+    assert await machines.fleet_at(
+        connected_sources.get_client(), connected_sources._CONNECTIONS_MIGRATION
+    )
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+async def test_every_source_answer_states_its_access_rule(
+    world, monkeypatch: pytest.MonkeyPatch, dry_run: bool
+) -> None:
+    state, bag = world
+
+    async def free(*_a: Any, **_kw: Any) -> None:
+        return None
+
+    for check in ("_require_source_namespace", "_require_no_erasure", "_require_free"):
+        monkeypatch.setattr(sources, check, free)
+    held, state.source = state.source, None  # the name is free: the add registers it
+    with request_work.bind(bag), acting_as(_auth()):
+        added = await sources.handle_knowledge_source_add(
+            KnowledgeSourceAddInput(
+                **_SCOPE,
+                kind="gdrive",
+                credential_mode="connected",
+                items=[{"type": "file", "id": _FILE}],
+                include=["pdf"],
+                dry_run=dry_run,
+            )
+        )
+        _private_answer(added, bag)
+        assert len(state.source_writes) == (0 if dry_run else 1)
+        assert added.access_rule is not None and added.access_rule.model_dump() == _CHECKED
+        state.source = held
+        _reads(state, monkeypatch)
+        for answer in await _listed_and_inspected():
+            assert answer.owned_by_caller and answer.items == [{"type": "file", "id": _FILE}]
+            assert answer.access_rule is not None
+            assert answer.access_rule.model_dump() == _CHECKED
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+async def test_a_writer_through_a_parent_alone_is_refused_a_connected_add(
+    world, monkeypatch: pytest.MonkeyPatch, dry_run: bool
+) -> None:
+    """The gate admits a writer whose grant sits on a collection above the place. A
+    connected source's owner needs a grant in their own name on the place itself, so the
+    add is refused before the provider is asked and before a row is written."""
+    state, bag = world
+
+    async def free(*_a: Any, **_kw: Any) -> None:
+        return None
+
+    for check in ("_require_source_namespace", "_require_no_erasure", "_require_free"):
+        monkeypatch.setattr(sources, check, free)
+    request = KnowledgeSourceAddInput(
+        **_SCOPE,
+        kind="gdrive",
+        credential_mode="connected",
+        items=[{"type": "file", "id": _FILE}],
+        include=["pdf"],
+        dry_run=dry_run,
+    )
+    state.source = None  # the name is free: the add registers it
+    with request_work.bind(bag), acting_as(_auth()):
+        # With the person's own grant on the place the same request is served: the refusal
+        # below comes from the missing grant, not from the request.
+        await sources.handle_knowledge_source_add(request)
+    served = (len(state.source_writes), len(state.native_requests))
+    assert served == (0 if dry_run else 1, 1)
+
+    answered = state.query_one
+
+    async def no_grant_on_the_place(query: str, params: dict[str, Any], **kw: Any):
+        if "SELECT role FROM loom.namespace_grants" in query:
+            assert params["ns"] == "shared-space"
+            return None  # the person's grant sits on a parent, not here
+        return await answered(query, params, **kw)
+
+    monkeypatch.setattr(state, "query_one", no_grant_on_the_place)
+    state.source = None
+    with request_work.bind(bag), acting_as(_auth()), pytest.raises(ValidationError) as refused:
+        await sources.handle_knowledge_source_add(request)
+    assert refused.value.to_detail()["code"] == "CONNECTION_UNAVAILABLE"
+    assert (len(state.source_writes), len(state.native_requests)) == served
+
+
+async def test_a_reader_of_anothers_connected_source_gets_the_rule_and_no_selection(
+    world, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state, bag = world
+    _reads(state, monkeypatch)
+    # A reader by the collection's grant as by the token: an administrator's grant would
+    # name the owner.
+    state.roles["operator"] = Role.VIEWER
+    with request_work.bind(bag), acting_as(_operator(Role.VIEWER)):
+        for answer in await _listed_and_inspected():
+            assert not answer.owned_by_caller
+            assert answer.items == answer.include == [] and answer.config == {}
+            assert answer.owner_subject == "" and answer.sync.status == ""
+            # The policy, its limits and that a copy is stored follow from the kind and
+            # mode every reader is shown; what follows from the items is withheld.
+            assert answer.access_rule is not None
+            assert answer.access_rule.model_dump() == _CHECKED | {"later_matches": None}
+            assert _FILE not in answer.model_dump_json()
+
+
+async def test_sources_that_differ_only_in_hidden_fields_answer_one_rule_to_a_viewer(
+    world, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state, bag = world
+    assert state.source is not None
+    other = replace(
+        state.source,
+        name="folders",
+        source_id="99999999-2222-4333-8444-555555555555",
+        items=[{"type": "folder", "id": "a-folder-0001", "recursive": True}],
+        owner_subject="another-person",
+        created_by="another-person",
+    )
+    _reads(state, monkeypatch, state.source, other)
+    state.roles["operator"] = Role.VIEWER
+    with request_work.bind(bag), acting_as(_operator(Role.VIEWER)):
+        one = await _listed_and_inspected("documents")
+        two = await _listed_and_inspected("folders")
+    rules = [answer.access_rule for answer in (*one, *two)]
+    # One file or a walked folder, either owner, any sync state: a viewer who is shown
+    # none of them reads the same rule for both.
+    assert all(rule is not None and rule == rules[0] for rule in rules)
+    assert rules[0] is not None and rules[0].later_matches is None
+
+
+async def test_an_administrator_reads_who_connected_a_source(
+    world, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The collection's administrator, who is not the source's owner, is told whom to
+    ask to reconnect it and nothing the owner selected or synced."""
+    state, bag = world
+    _reads(state, monkeypatch)
+    with request_work.bind(bag), acting_as(_operator()):
+        for answer in await _listed_and_inspected():
+            assert answer.owner_subject == "person" and not answer.owned_by_caller
+            assert answer.items == answer.include == [] and answer.config == {}
+            assert answer.created_by == "" and answer.sync.status == ""
+            assert answer.access_rule is not None
+            assert answer.access_rule.model_dump() == _CHECKED | {"later_matches": None}
+            assert _FILE not in answer.model_dump_json()
+        assert bag.mirror_marked
+
+
+async def test_a_list_of_100_sources_checks_the_administrator_grant_once(
+    world, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state, bag = world
+    assert state.source is not None
+    listed = [
+        replace(
+            state.source,
+            name=f"documents-{n}",
+            source_id=f"{n:08d}-2222-4333-8444-555555555555",
+            owner_subject=f"person-{n}",
+        )
+        for n in range(100)
+    ]
+    _reads(state, monkeypatch, *listed)
+    checked: list[tuple[str, str, Role]] = []
+
+    async def administers(org: str, namespace: str, role: Role, **_kw: Any) -> bool:
+        checked.append((org, namespace, role))
+        return True
+
+    monkeypatch.setattr(sources.authz, "row_in_scope", administers)
+    with request_work.bind(bag), acting_as(_operator()):
+        listing = await sources.handle_knowledge_source_list(
+            KnowledgeSourceListInput(org="team", namespace="shared-space")
+        )
+    assert [e.owner_subject for e in listing.sources] == [f"person-{n}" for n in range(100)]
+    assert checked == [("team", "shared-space", Role.ADMIN)]

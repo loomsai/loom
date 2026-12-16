@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from server.code.app.index.delta_file import open_delta
 from server.code.domain.index.tier_health import classify
 
 _HARNESS = Path(__file__).resolve().parents[2] / "scripts" / "scip_harness"
@@ -112,13 +113,14 @@ class _Window:
 
     def run(self, head: str, index_docs: list[str]) -> dict | None:
         _write_index(self.index, index_docs)
-        subprocess.run(
+        proc = subprocess.run(
             ["bash", str(self.script), str(self.repo), self.base, head],
             env=self.env,
             check=True,
             capture_output=True,
             text=True,
         )
+        self.output = proc.stdout + proc.stderr
         return json.loads(self.delta.read_text()) if self.delta.exists() else None
 
     @property
@@ -135,6 +137,32 @@ def test_a_modified_file_is_read_from_the_index(tmp_path: Path, tier: str) -> No
     assert delta is not None and w.indexed
     assert [f["path"] for f in delta["files"]] == [w.path("a")]
     assert delta["deleted_files"] == [] and delta["base"] == w.base
+
+
+@pytest.mark.parametrize("tier", sorted(_TIERS))
+def test_with_the_stop_switch_a_failed_document_fails_the_run(tmp_path: Path, tier: str) -> None:
+    """SCIP_STOP_ON_FAILED_DOCUMENT=1 (`code_scip_stop_on_failed_document`): a document
+    that does not parse fails the run and writes no delta, so the worker keeps its
+    watermark. The Go harness converts each module in an `xargs` job, which passes the
+    failure on."""
+    w = _Window(tmp_path, tier)
+    (w.repo / w.path("a")).write_text("x_a = 2\n")
+    head = _commit(w.repo, "edit a")
+    _write_index(w.index, [w.path("a")])
+    raw = w.index.read_bytes()
+    assert raw.count(b"m/f0(") == 1
+    # same length, so every length prefix holds; python-protobuf refuses the symbol
+    w.index.write_bytes(raw.replace(b"m/f0(", b"m/\xff0("))
+    proc = subprocess.run(
+        ["bash", str(w.script), str(w.repo), w.base, head],
+        env={**w.env, "SCIP_STOP_ON_FAILED_DOCUMENT": "1"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0, proc.stdout + proc.stderr
+    assert "DecodeError" in proc.stderr
+    assert not w.delta.exists()
 
 
 @pytest.mark.parametrize("tier", sorted(_TIERS))
@@ -229,7 +257,7 @@ class _CppWindow:
             for n in ("a.cpp", "b.cpp")
         ]
         (self.repo / "build" / "compile_commands.json").write_text(json.dumps(compdb))
-        # a cache made here, whose compilers the host has: the reconfigure tests keep it
+        # a cache made here, naming the compilers CC and CXX pick: the reconfigure tests keep it
         (self.repo / "build" / "CMakeCache.txt").write_text(
             f"CMAKE_CACHEFILE_DIR:INTERNAL={self.repo / 'build'}\n"
             "CMAKE_GENERATOR:INTERNAL=Ninja\n"
@@ -256,12 +284,15 @@ class _CppWindow:
             "SCIP_CLANG": str(bin_dir / "scip-clang"),
             "JOBS": "1",
             "CMAKE_CALLS": str(self.cmake_calls),
+            "CC": "/bin/sh",
+            "CXX": "/bin/sh",
             "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
         }
 
     def run(self, head: str, index_docs: list[str]) -> dict | None:
         proc = self.run_unchecked(head, index_docs)
         assert proc.returncode == 0, proc.stdout
+        self.output = proc.stdout
         return json.loads(self.delta.read_text()) if self.delta.exists() else None
 
     def run_unchecked(
@@ -387,31 +418,85 @@ def test_a_full_index_whose_reconfigure_fails_fails(tmp_path: Path) -> None:
         None,
         "CMAKE_C_COMPILER:FILEPATH=/bin/sh\nCMAKE_CXX_COMPILER:FILEPATH=/nonexistent/clang++-18\n",
         "CMAKE_C_COMPILER:FILEPATH=/nonexistent/clang-18\nCMAKE_CXX_COMPILER:FILEPATH=/bin/sh\n",
-        "CMAKE_CACHEFILE_DIR:INTERNAL=/elsewhere/build\nCMAKE_CXX_COMPILER:FILEPATH=/bin/sh\n",
+        "CMAKE_CACHEFILE_DIR:INTERNAL=/elsewhere/build\n"
+        "CMAKE_C_COMPILER:FILEPATH=/bin/sh\nCMAKE_CXX_COMPILER:FILEPATH=/bin/sh\n",
+        "CMAKE_C_COMPILER:FILEPATH=/bin/sh\nCMAKE_CXX_COMPILER:FILEPATH=/bin/true\n",
+        "CMAKE_C_COMPILER:FILEPATH=/bin/true\nCMAKE_CXX_COMPILER:FILEPATH=/bin/sh\n",
     ],
-    ids=["no cache", "missing C++ compiler", "missing C compiler", "made elsewhere"],
+    ids=[
+        "no cache",
+        "missing C++ compiler",
+        "missing C compiler",
+        "made elsewhere",
+        "other C++ compiler",
+        "other C compiler",
+    ],
 )
 def test_a_cache_that_cannot_be_reconfigured_is_configured_from_scratch(
     tmp_path: Path, cache: str | None
 ) -> None:
-    """No cache, or one made in another directory or naming a compiler the host no longer
-    has: the pinned first configure, not a reconfigure that would fail on every run."""
+    """No cache, or one made in another directory or naming a compiler other than the one
+    picked (gone from the host, or older than a clang installed since): the pinned first
+    configure, not a reconfigure that would keep the old compiler."""
     w = _CppWindow(tmp_path)
     if cache is None:
         (w.repo / "build" / "CMakeCache.txt").unlink()
     else:
         (w.repo / "build" / "CMakeCache.txt").write_text(cache)
-    assert (
-        w.run_unchecked(index_docs=["src/a.cpp", "src/b.cpp"], CC="cc", CXX="c++").returncode == 0
-    )
+    assert w.run_unchecked(index_docs=["src/a.cpp", "src/b.cpp"]).returncode == 0
     assert len(w.cmake_runs) == 1 and "-G Ninja" in w.cmake_runs[0]
 
 
-def test_a_first_configure_without_clang_on_path_fails_classified_cmake(tmp_path: Path) -> None:
-    """No CC/CXX and no clang on PATH: the run fails with the configure marker rather than
-    letting CMake fall back to another compiler."""
+def test_a_cache_naming_a_link_to_the_picked_compiler_is_reconfigured_on(tmp_path: Path) -> None:
+    """clang++-22 and /usr/lib/llvm-22/bin/clang++ are one compiler: a cache naming a link
+    to the picked compiler keeps it."""
     w = _CppWindow(tmp_path)
-    (w.repo / "build" / "CMakeCache.txt").unlink()
+    link = tmp_path / "sh-link"
+    link.symlink_to("/bin/sh")
+    (w.repo / "build" / "CMakeCache.txt").write_text(
+        f"CMAKE_CACHEFILE_DIR:INTERNAL={w.repo / 'build'}\n"
+        f"CMAKE_C_COMPILER:FILEPATH={link}\nCMAKE_CXX_COMPILER:FILEPATH={link}\n"
+    )
+    assert w.run_unchecked(index_docs=["src/a.cpp", "src/b.cpp"]).returncode == 0
+    assert w.cmake_runs == ["cmake -B build -S ."]
+
+
+def test_the_newest_clang_is_picked_and_an_older_cache_is_configured_again(
+    tmp_path: Path,
+) -> None:
+    """clang-22 wins over clang-21 on PATH, and a cache naming clang-21 is not reconfigured
+    on (its CMake may refuse it) but configured from scratch with clang-22."""
+    w = _CppWindow(tmp_path)
+    fakes = tmp_path / "fakes"
+    fakes.mkdir()
+    for name in ("clang-21", "clang++-21", "clang-22", "clang++-22"):
+        (fakes / name).write_text("#!/bin/sh\n")
+        (fakes / name).chmod(0o755)
+    (w.repo / "build" / "CMakeCache.txt").write_text(
+        f"CMAKE_CACHEFILE_DIR:INTERNAL={w.repo / 'build'}\n"
+        f"CMAKE_C_COMPILER:FILEPATH={fakes / 'clang-21'}\n"
+        f"CMAKE_CXX_COMPILER:FILEPATH={fakes / 'clang++-21'}\n"
+    )
+    w.env = {k: v for k, v in w.env.items() if k not in ("CC", "CXX")}
+    w.env["PATH"] = f"{fakes}{os.pathsep}{w.env['PATH']}"
+    proc = w.run_unchecked(index_docs=["src/a.cpp", "src/b.cpp"])
+    assert proc.returncode == 0, proc.stdout
+    assert f"with {fakes / 'clang++-22'}" in proc.stdout
+    assert (
+        len(w.cmake_runs) == 1 and f"-DCMAKE_CXX_COMPILER={fakes / 'clang++-22'}" in w.cmake_runs[0]
+    )
+
+
+@pytest.mark.parametrize("keep_cache", [False, True], ids=["no cache", "usable cache"])
+def test_a_run_without_clang_on_path_fails_classified_cmake(
+    tmp_path: Path, keep_cache: bool
+) -> None:
+    """No CC/CXX and no clang on PATH: the run fails with the configure marker rather than
+    letting CMake fall back to another compiler, also when a cache exists (the compiler is
+    picked before the cache is checked against it)."""
+    w = _CppWindow(tmp_path)
+    if not keep_cache:
+        (w.repo / "build" / "CMakeCache.txt").unlink()
     tools = tmp_path / "tools"
     tools.mkdir()
     for d in ("/usr/bin", "/bin"):
@@ -436,18 +521,19 @@ def test_a_failed_configure_from_scratch_is_retried_on_the_next_run(tmp_path: Pa
     )
     (w.repo / "src" / "a.cpp").write_text("int a() { return 3; }\n")
     head = _commit(w.repo, "edit a")
-    assert w.run_unchecked(head, CMAKE_FAIL="1", CC="cc", CXX="c++").returncode == 1
-    (w.repo / "build" / "CMakeCache.txt").write_text("CMAKE_CXX_COMPILER:FILEPATH=/bin/sh\n")
-    assert w.run_unchecked(head, ["src/a.cpp"], CC="cc", CXX="c++").returncode == 0
+    assert w.run_unchecked(head, CMAKE_FAIL="1").returncode == 1
+    # a cache the next run would keep: only the deleted compile database makes it configure
+    (w.repo / "build" / "CMakeCache.txt").write_text(
+        "CMAKE_C_COMPILER:FILEPATH=/bin/sh\nCMAKE_CXX_COMPILER:FILEPATH=/bin/sh\n"
+    )
+    assert w.run_unchecked(head, ["src/a.cpp"]).returncode == 0
     assert len(w.cmake_runs) == 2 and all("-G Ninja" in run for run in w.cmake_runs)
 
 
 def test_a_first_configure_is_not_followed_by_a_reconfigure(tmp_path: Path) -> None:
     w = _CppWindow(tmp_path)
     (w.repo / "build" / "compile_commands.json").unlink()
-    assert (
-        w.run_unchecked(index_docs=["src/a.cpp", "src/b.cpp"], CC="cc", CXX="c++").returncode == 0
-    )
+    assert w.run_unchecked(index_docs=["src/a.cpp", "src/b.cpp"]).returncode == 0
     assert len(w.cmake_runs) == 1 and "-G Ninja" in w.cmake_runs[0]
     assert w.compdbs == [["a.cpp", "b.cpp"]]
 
@@ -496,6 +582,106 @@ def test_a_window_without_cpp_changes_writes_no_delta(tmp_path: Path) -> None:
     (w.repo / "README.md").write_text("docs\n")
     head = _commit(w.repo, "docs only")
     assert w.run(head, []) is None and w.compdbs == []
+
+
+def test_a_module_directory_ending_in_a_newline_is_still_indexed(tmp_path: Path) -> None:
+    """`git_paths ls-files` names each `go.mod` verbatim, and a module directory may end
+    in a newline. The discovery strips the file name with a parameter expansion: a
+    command substitution such as `$(dirname ...)` drops the trailing newline, so the run
+    probes a directory that does not exist, skips the module and advances its index
+    without that module's rows."""
+    w = _Window(tmp_path, "go")
+    module = "line\n"
+    (w.repo / module).mkdir()
+    (w.repo / module / "go.mod").write_text("module example.com/line\n")
+    (w.repo / module / "x.go").write_text("package line\n")
+    w.base = _commit(w.repo, "add a module directory ending in a newline")
+    (w.repo / module / "x.go").write_text("package line\n\nvar X = 1\n")
+    head = _commit(w.repo, "edit its one file")
+
+    _write_index(w.index, ["x.go"])
+    subprocess.run(
+        ["bash", str(w.script), str(w.repo), w.base, head],
+        env=w.env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    out = tmp_path / "out" / f"{module}.json"
+    assert out.exists(), "the module under a name ending in a newline was skipped"
+    delta = json.loads(out.read_text())
+    assert [f["path"] for f in delta["files"]] == [f"{module}/x.go"]
+
+
+# One name per way a name fails to be UTF-8: a lone continuation byte, a byte no sequence
+# starts with, and a sequence cut short.
+_BAD_SUFFIXES = {"edited": b"\xe9", "deleted": b"\xff\xfe", "added": b"\xc3"}
+
+
+def _non_utf8_window(w: _Window | _CppWindow, ext: str, valid: str) -> tuple[str, dict[str, bytes]]:
+    """Move `w` to a base that holds two non-UTF-8 names, then commit a head that edits
+    one, deletes the other, adds a third and edits `valid`. Returns the head and the
+    three names' bytes."""
+    names = {
+        how: b"src/bad_" + how.encode() + suffix + b"." + ext.encode()
+        for how, suffix in _BAD_SUFFIXES.items()
+    }
+
+    def at(how: str) -> Path:
+        return w.repo / os.fsdecode(names[how])
+
+    for how in ("edited", "deleted"):
+        at(how).write_text("old\n")
+    w.base = _commit(w.repo, "add the odd names")
+    at("edited").write_text("new\n")
+    at("added").write_text("new\n")
+    _git(w.repo, "rm", "-q", os.fsdecode(names["deleted"]))
+    (w.repo / valid).write_text("edit\n")
+    return _commit(w.repo, "edit, add and delete odd names"), names
+
+
+def _assert_non_utf8_names_are_dropped(
+    w: _Window | _CppWindow,
+    delta: dict | None,
+    valid: str,
+    names: dict[str, bytes],
+) -> None:
+    """The valid edit converts, the odd names are in neither list, each is named in a
+    warning (once per list the harness reads it from, so more than once where the
+    harness lists the tree as well as the window), and the file the server reads accepts
+    the delta."""
+    assert delta is not None
+    assert [f["path"] for f in delta["files"]] == [valid] and delta["deleted_files"] == []
+    warned = [ln for ln in w.output.splitlines() if ln.startswith("scip_to_delta: warning:")]
+    for name in names.values():
+        assert any(repr(name) in ln for ln in warned), (name, warned)
+    assert all(any(repr(n) in ln for n in names.values()) for ln in warned), warned
+    opened = open_delta(w.delta)
+    assert opened.paths == [valid] and opened.deleted_files == []
+
+
+@pytest.mark.parametrize("tier", sorted(_TIERS))
+def test_a_window_with_non_utf8_names_converts_the_rest(tmp_path: Path, tier: str) -> None:
+    """No tier holds a row under such a name (an index document's path is a `string`), so
+    the converter drops it from both lists with a warning instead of failing the pass."""
+    w = _Window(tmp_path, tier)
+    head, names = _non_utf8_window(w, w.ext, w.path("a"))
+    delta = w.run(head, [w.path("a"), w.path("b")])
+    _assert_non_utf8_names_are_dropped(w, delta, w.path("a"), names)
+
+
+@pytest.mark.parametrize("ext", ["md", "cpp"])
+def test_a_cpp_window_with_non_utf8_names_converts_the_rest(tmp_path: Path, ext: str) -> None:
+    """The C++ window lists files of any type, and selects its translation units from the
+    list before the converter reads it: an edited, added or deleted file with such a name,
+    a `.cpp` among them, does not fail the pass, and a dropped `.cpp` is not indexed, nor
+    does an added one reconfigure the build."""
+    w = _CppWindow(tmp_path)
+    head, names = _non_utf8_window(w, ext, "src/a.cpp")
+    delta = w.run(head, ["src/a.cpp"])
+    _assert_non_utf8_names_are_dropped(w, delta, "src/a.cpp", names)
+    assert w.cmake_runs == [] and w.compdbs == [["a.cpp"]]
 
 
 _UNKNOWN_BASE = "0123456789abcdef0123456789abcdef01234567"

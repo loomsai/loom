@@ -74,45 +74,45 @@ def test_unprobed_state_keeps_the_deployment_answer() -> None:
     """Never probed = the deployment-wide fragment: withholding the flag from a
     coded, patch-free table costs several times the bytes read, sending it to a
     patched one a few percent."""
-    assert _FLAG in search_sql.vector_search_settings(table="loom.memory_chunks")
-    assert _FLAG in search_sql.vector_search_settings()
+    assert _FLAG in search_sql.vector_search_settings(limit=60, table="loom.memory_chunks")
+    assert _FLAG in search_sql.vector_search_settings(limit=60)
 
 
 def test_plain_column_gets_no_flag_and_coded_one_does() -> None:
     vector_codes_state.set_coded({"loom.code_chunks.embedding", "loom.memory_embeddings.embedding"})
-    assert _FLAG in search_sql.vector_search_settings(table="loom.code_chunks")
+    assert _FLAG in search_sql.vector_search_settings(limit=60, table="loom.code_chunks")
     # the prefix twin and the file cards are CODEC(NONE) here
-    assert _FLAG not in search_sql.vector_search_settings(table="loom.code_chunks_prefix")
-    assert _FLAG not in search_sql.vector_search_settings(table="loom.code_summaries")
+    assert _FLAG not in search_sql.vector_search_settings(limit=60, table="loom.code_chunks_prefix")
+    assert _FLAG not in search_sql.vector_search_settings(limit=60, table="loom.code_summaries")
     # the column matters, not just the table
     assert _FLAG not in search_sql.vector_search_settings(
-        table="loom.memory_embeddings", column="memory_key_embedding"
+        limit=60, table="loom.memory_embeddings", column="memory_key_embedding"
     )
     # unqualified names resolve to the loom database
-    assert _FLAG in search_sql.vector_search_settings(table="code_chunks")
+    assert _FLAG in search_sql.vector_search_settings(limit=60, table="code_chunks")
 
 
 def test_a_patched_table_gets_no_flag_until_its_patches_merge_away() -> None:
     vector_codes_state.set_coded({"loom.chunks.embedding"})
     patch_parts.set_reading(1, "loom.chunks")
     # without the flag the read is a plain exact scan and carries no settings
-    assert search_sql.vector_search_settings(table="loom.chunks") == ""
+    assert search_sql.vector_search_settings(limit=60, table="loom.chunks") == ""
     patch_parts.set_reading(0, "loom.chunks")
-    assert _FLAG in search_sql.vector_search_settings(table="loom.chunks")
+    assert _FLAG in search_sql.vector_search_settings(limit=60, table="loom.chunks")
     # a failed patch probe (None) is unknown, not "patched"
     patch_parts.set_reading(None, "loom.chunks")
-    assert _FLAG in search_sql.vector_search_settings(table="loom.chunks")
+    assert _FLAG in search_sql.vector_search_settings(limit=60, table="loom.chunks")
 
 
 def test_explicit_quantized_and_the_replica_probe_still_win() -> None:
     vector_codes_state.set_coded(set())
     # the main fact leg decides for itself
     assert _FLAG in search_sql.vector_search_settings(
-        table="loom.memory_embeddings", quantized=True
+        limit=60, table="loom.memory_embeddings", quantized=True
     )
     vector_codes_state.set_coded({"loom.chunks.embedding"})
     quantized_setting.set_quantized_codes_supported(False)
-    assert _FLAG not in search_sql.vector_search_settings(table="loom.chunks")
+    assert _FLAG not in search_sql.vector_search_settings(limit=60, table="loom.chunks")
 
 
 @pytest.mark.asyncio
@@ -157,18 +157,18 @@ async def test_a_stale_reading_refreshes_in_the_background(monkeypatch: pytest.M
     ch = _FakeCH(coded=[("chunks", "embedding")], patches={"chunks": 0})
     await vector_codes_state.probe(ch)
     n = len(ch.calls)
-    search_sql.vector_search_settings(table="loom.chunks")  # fresh: no refresh
+    search_sql.vector_search_settings(limit=60, table="loom.chunks")  # fresh: no refresh
     await asyncio.sleep(0)
     assert len(ch.calls) == n
     monkeypatch.setattr(settings, "vector_codes_state_probe_seconds", 0)
     ch.patches["chunks"] = 2
     assert _FLAG in search_sql.vector_search_settings(
-        table="loom.chunks"
+        limit=60, table="loom.chunks"
     )  # this statement: the old reading
     await _the_refresh()
     assert len(ch.calls) > n
     monkeypatch.setattr(settings, "vector_codes_state_probe_seconds", 60)
-    assert _FLAG not in search_sql.vector_search_settings(table="loom.chunks")
+    assert _FLAG not in search_sql.vector_search_settings(limit=60, table="loom.chunks")
 
 
 @pytest.mark.asyncio
@@ -357,6 +357,53 @@ async def test_concurrent_refusals_share_one_reread(monkeypatch: pytest.MonkeyPa
     )
     assert all(isinstance(r, CodedWidthMismatchError) for r in results)
     assert len(ch.calls) - n == 1
+
+
+def _probe_cancelled_by_its_loop(ch: _FakeCH) -> None:
+    """A statement starts the background probe of a stale reading, and its loop closes
+    before ClickHouse answers: the loop cancels the probe. A process that runs one event
+    loop after another (a CLI command, a test) keeps this state between them."""
+    answered = ch.query_all
+
+    async def unanswered(sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        await asyncio.Event().wait()
+        return []
+
+    async def statement_then_close() -> None:
+        vector_codes_state.codes_apply("loom.chunks")
+
+    ch.query_all = unanswered  # type: ignore[method-assign]
+    asyncio.run(statement_then_close())
+    ch.query_all = answered  # type: ignore[method-assign]
+    assert vector_codes_state._state.refresh is not None
+    assert vector_codes_state._state.refresh.cancelled()
+
+
+def test_a_write_after_a_closed_loop_is_judged_on_a_probe_of_its_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ch = _FakeCH(coded=[("chunks", "embedding")], patches={}, width=1024)
+    asyncio.run(vector_codes_state.probe(ch))
+    _age_reading(monkeypatch)
+    _probe_cancelled_by_its_loop(ch)
+    ch.width = 3072  # rebuilt outside Loom
+    asyncio.run(vector_codes_state.refuse_width("chunks", 3072))
+    assert vector_codes_state.stored_width("chunks", "embedding") == 3072
+
+
+def test_a_read_after_a_closed_loop_probes_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    ch = _FakeCH(coded=[("chunks", "embedding")], patches={"chunks": 0})
+    asyncio.run(vector_codes_state.probe(ch))
+    _age_reading(monkeypatch)
+    _probe_cancelled_by_its_loop(ch)
+    ch.patches["chunks"] = 2
+
+    async def read() -> None:
+        vector_codes_state.codes_apply("loom.chunks")
+        await _the_refresh()
+
+    asyncio.run(read())
+    assert patch_parts.last_reading("loom.chunks") == 2
 
 
 @pytest.mark.asyncio

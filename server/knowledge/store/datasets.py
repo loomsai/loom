@@ -353,11 +353,13 @@ async def forget_published(
     version it was written at while a metadata edit carries its snapshot to a
     later one (`app.datasets.carry`), so the rows of a snapshot a catalog row
     past the bound still serves stay with it. That holds for an edit whose
-    carry landed before the catalog read here. One that lands between it and
-    the delete (a delete takes no claim) may revive the document over this
-    delete, when its version is the later one: its chunks are tombstoned and
-    its datasets serve with their rows deleted, the race a claim-free delete
-    has with an edit; a delete of the source settles both."""
+    carry landed before the catalog read here; a delete calls this once its
+    tombstone is in, and an edit carries under the source's claim and only for
+    a live document, so none lands later. An older build's delete takes no
+    claim: an edit that lands between the read and that delete may revive the
+    document over it, when its version is the later one (its chunks
+    tombstoned, its datasets serving with their rows deleted); a delete of the
+    source settles both."""
     if not through:  # no source has a document row: no catalog read
         return
     # Under the Postgres authority its catalog rows go first, and the snapshots its later

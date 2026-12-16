@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from server import embedding
-from server.knowledge.app import pg_serving, search
+from server.knowledge.app import hit_documents, pg_serving, search
 from server.knowledge.app.knowledge_search import not_noise
 from server.knowledge.app.search import ChunkHit, HybridSearchQuery
 from server.knowledge.app.search_legs import LegPools
@@ -15,6 +15,7 @@ from server.knowledge.app.source_search_passes import SearchPasses
 from server.knowledge.app.source_search_proofs import SearchProofs
 from server.memory.app.agent_rules import request_rule_agent, served_hits
 from server.memory.domain.assistant_rules import hits_to_ask
+from server.observability import degradations
 
 
 @dataclass
@@ -23,6 +24,9 @@ class StackKnowledge:
     _ordinary: list[ChunkHit]
     proofs: SearchProofs | None
     lost: bool = False
+    # Whether the source of each hit that may be a worker's copy is syncing, by the
+    # `(namespace, source_uri)` that stores it (`hit_documents.source_states`).
+    source_states: dict[tuple[str, str], str] = field(default_factory=dict)
 
     def ordinary(self) -> list[ChunkHit]:
         if self.proofs is not None:
@@ -97,7 +101,8 @@ async def collect(
         selected = await served_hits(
             first, ordinary, lambda hit: hit.tags, agent, top_k, keep=not_noise()
         )
-        return StackKnowledge(selected, selected, None)
+        states = await hit_documents.source_states(org, selected)
+        return StackKnowledge(selected, selected, None, source_states=states)
     passes = SearchPasses(plan)
     await collect_pass(top_k, first)
     width = hits_to_ask(top_k)
@@ -106,7 +111,8 @@ async def collect(
         try:
             wider = await ordinary(width)
             await collect_pass(width, wider)
-        except Exception:  # noqa: BLE001 — a wider ordinary failure must preserve the usable first pass
+        except Exception as err:  # noqa: BLE001 — a wider ordinary failure must preserve the usable first pass
+            degradations.partial("memory.stack", "knowledge_short", err)
             wider = None
     pools = await passes.finish()
     mixed = [[ranked.chunk for ranked in pool] for pool in pools]
@@ -116,6 +122,12 @@ async def collect(
     output, used_wide = await _select(mixed[0], mixed_wide, agent, top_k)
     passes.restrict_proofs(pools[:2] if used_wide else pools[:1])
     baseline, _ = await _select(fallback[0], ordinary_wide, agent, top_k)
-    result = StackKnowledge(output, baseline, passes.proofs if passes.proofs.mirrored else None)
+    result = StackKnowledge(
+        output,
+        baseline,
+        passes.proofs if passes.proofs.mirrored else None,
+        # One read for both selections: the ordinary one is served after a lost proof.
+        source_states=await hit_documents.source_states(org, [*output, *baseline]),
+    )
     await result.current()
     return result

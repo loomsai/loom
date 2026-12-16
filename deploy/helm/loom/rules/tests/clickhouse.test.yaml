@@ -1,0 +1,96 @@
+# promtool tests for rules/clickhouse.rules.yaml, run by `make check-alerts` against the
+# rendered rules (scripts/gates/alerts_promtool.py). Every series carries the job a
+# release named loom in namespace loom exports under, and every attribute its
+# instrument records.
+rule_files:
+  - alerts.rules.yaml
+evaluation_interval: 1m
+tests:
+  - name: one process with waiters and refusals for 10 minutes
+    interval: 1m
+    input_series:
+      - series: loom_ch_pool_waiters_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 3x30
+      - series: loom_ch_pool_overloaded_total_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 0+2x30
+      - series: loom_ch_pool_waiters_ratio{job="loom/loom.loom",instance="web-2"}
+        values: "0x30"
+      - series: loom_ch_pool_overloaded_total_ratio{job="loom/loom.loom",instance="web-2"}
+        values: 7x30
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LoomClickHousePoolSaturated
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: LoomClickHousePoolSaturated
+        exp_alerts:
+          - exp_labels:
+              severity: high
+              job: loom/loom.loom
+              instance: web-1
+            exp_annotations:
+              summary: web-1 has statements waiting for a ClickHouse slot and refuses some with OVERLOADED
+              description: "The process's ClickHouse pool has had waiters for 10 minutes and refused statements with 503 OVERLOADED: it runs out of connections."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomclickhousepoolsaturated
+  - name: waiters with no refusal
+    interval: 1m
+    input_series:
+      - series: loom_ch_pool_waiters_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 3x30
+      - series: loom_ch_pool_overloaded_total_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 7x30
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LoomClickHousePoolSaturated
+        exp_alerts: []
+  - name: two processes hold 24 of a pool of 30 for 5 minutes
+    interval: 1m
+    input_series:
+      - series: loom_search_pool_slots_held_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 4x2 14x20
+      - series: loom_search_pool_slots_held_ratio{job="loom/loom.loom",instance="web-2"}
+        values: 2x2 10x20
+      - series: loom_search_pool_slots_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 30x22
+      - series: loom_search_pool_slots_ratio{job="loom/loom.loom",instance="web-2"}
+        values: 30x22
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LoomSearchScanPoolHeld
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: LoomSearchScanPoolHeld
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+            exp_annotations:
+              summary: 80% of the cell's pool of search scan slots is held
+              description: "Orgs searching past their own scan slots have held at least 80% of the cell's pool for 5 minutes: one more such org's searches wait for a slot or answer 429 RATE_LIMITED."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomsearchscanpoolheld
+  - name: a pool held under 80%, and no pool
+    interval: 1m
+    input_series:
+      - series: loom_search_pool_slots_held_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 23x20
+      - series: loom_search_pool_slots_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 30x20
+      - series: loom_search_pool_slots_held_ratio{job="loom/loom.loom",instance="web-2"}
+        values: 0x20
+      - series: loom_search_pool_slots_ratio{job="loom/loom.loom",instance="web-2"}
+        values: 30x20
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: LoomSearchScanPoolHeld
+        exp_alerts: []
+  - name: no pool configured
+    interval: 1m
+    input_series:
+      - series: loom_search_pool_slots_held_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 0x20
+      - series: loom_search_pool_slots_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 0x20
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: LoomSearchScanPoolHeld
+        exp_alerts: []

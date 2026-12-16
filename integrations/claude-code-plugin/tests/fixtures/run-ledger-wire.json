@@ -1,0 +1,505 @@
+{
+  "scope": {
+    "org": "acme",
+    "namespace": "dev",
+    "session_id": "0b9d3c1e-wire"
+  },
+  "repo": {
+    "remote": "https://github.com/acme/api.git",
+    "canonical": "github.com/acme/api",
+    "repo_id": "e1dcaa3496"
+  },
+  "tool_call": {
+    "tool_name": "Bash",
+    "tool_use_id": "toolu_01wire",
+    "tool_input": {
+      "command": "cd /work/api && ruff check . && uv run pytest -k parser"
+    },
+    "tool_response": {
+      "stdout": "All checks passed!\n....F........\n=========================== 1 failed, 12 passed in 0.52s ===========================\n",
+      "stderr": ""
+    },
+    "duration_ms": 5210
+  },
+  "requests": {
+    "run.begin": {
+      "org": "acme",
+      "namespace": "dev",
+      "agent": "claude-code",
+      "session_id": "0b9d3c1e-wire",
+      "run_id": "cc-0b9d3c1e-wire",
+      "goal": "Fix the flaky parser test",
+      "user_request": "Fix the flaky parser test",
+      "environment": "claude-code",
+      "consumer": "claude-code",
+      "repo": "github.com/acme/api",
+      "presence": "off",
+      "metadata": {
+        "project": "api",
+        "repo_id": "e1dcaa3496",
+        "repo_slug": "acme/api",
+        "cwd": "/work/api",
+        "tags": ["project:api"]
+      },
+      "branch": "fix/parser",
+      "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "base_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "run.begin.off": {
+      "org": "acme",
+      "namespace": "dev",
+      "agent": "claude-code",
+      "session_id": "0b9d3c1e-wire",
+      "run_id": "cc-0b9d3c1e-wire",
+      "goal": "(off the record)",
+      "user_request": "",
+      "environment": "claude-code",
+      "consumer": "claude-code",
+      "repo": "github.com/acme/api",
+      "presence": "off",
+      "metadata": {
+        "project": "api",
+        "repo_id": "e1dcaa3496",
+        "repo_slug": "acme/api",
+        "cwd": "/work/api",
+        "tags": ["project:api"],
+        "off_record": true,
+        "off_record_spans": 1
+      }
+    },
+    "run.progress.prompt": {
+      "org": "acme",
+      "namespace": "dev",
+      "session_id": "0b9d3c1e-wire",
+      "run_id": "cc-0b9d3c1e-wire",
+      "waiting": "",
+      "signal_seq": 1765700000000,
+      "turn_open": true,
+      "last_action": "prompt"
+    },
+    "run.progress.tool": {
+      "org": "acme",
+      "namespace": "dev",
+      "session_id": "0b9d3c1e-wire",
+      "run_id": "cc-0b9d3c1e-wire",
+      "waiting": "",
+      "signal_seq": 1765700060001,
+      "turn_open": true,
+      "last_action": "ran pytest"
+    },
+    "run.progress.wait": {
+      "org": "acme",
+      "namespace": "dev",
+      "session_id": "0b9d3c1e-wire",
+      "run_id": "cc-0b9d3c1e-wire",
+      "waiting": "permission",
+      "signal_seq": 1765700061000,
+      "turn_open": true
+    },
+    "run.progress.stop": {
+      "org": "acme",
+      "namespace": "dev",
+      "session_id": "0b9d3c1e-wire",
+      "run_id": "cc-0b9d3c1e-wire",
+      "waiting": "",
+      "signal_seq": 1765700090000,
+      "turn_open": false,
+      "branch": "fix/parser",
+      "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "base_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "doing": "Fixed the parser test."
+    },
+    "run.progress.off": {
+      "org": "acme",
+      "namespace": "dev",
+      "session_id": "0b9d3c1e-wire",
+      "run_id": "cc-0b9d3c1e-wire",
+      "waiting": "",
+      "signal_seq": 1765700120000,
+      "turn_open": false
+    },
+    "run.progress.checks": {
+      "org": "acme",
+      "namespace": "dev",
+      "session_id": "0b9d3c1e-wire",
+      "run_id": "cc-0b9d3c1e-wire",
+      "waiting": "",
+      "signal_seq": 1765700070000,
+      "turn_open": true,
+      "last_action": "ran pytest",
+      "checks": [
+        {
+          "check_id": "toolu_01wire:0",
+          "name": "ruff",
+          "command": "cd /work/api && ruff check . && uv run pytest -k parser",
+          "result": "pass",
+          "summary": "All checks passed!",
+          "source": "hook",
+          "ran_at": "2025-12-14T08:14:29.500Z",
+          "duration_ms": 5210
+        },
+        {
+          "check_id": "toolu_01wire:1",
+          "name": "pytest",
+          "command": "cd /work/api && ruff check . && uv run pytest -k parser",
+          "result": "fail",
+          "summary": "1 failed, 12 passed in 0.52s",
+          "source": "hook",
+          "ran_at": "2025-12-14T08:14:29.500Z",
+          "duration_ms": 5210
+        }
+      ]
+    },
+    "run.progress.commit": {
+      "org": "acme",
+      "namespace": "dev",
+      "session_id": "0b9d3c1e-wire",
+      "run_id": "cc-0b9d3c1e-wire",
+      "waiting": "",
+      "signal_seq": 1765700400000,
+      "turn_open": true,
+      "last_action": "ran git commit",
+      "commits": [
+        {
+          "sha": "61d4d0489ea9b16692ea20c0f2a65433ebd2139a",
+          "branch": "fix/parser",
+          "subject": "Fix the flaky parser test",
+          "committed_at": "2025-12-14T08:20:00.000Z"
+        }
+      ],
+      "branch": "fix/parser",
+      "head_sha": "61d4d0489ea9b16692ea20c0f2a65433ebd2139a"
+    },
+    "run.progress.pr": {
+      "org": "acme",
+      "namespace": "dev",
+      "session_id": "0b9d3c1e-wire",
+      "run_id": "cc-0b9d3c1e-wire",
+      "waiting": "",
+      "signal_seq": 1765700460000,
+      "turn_open": true,
+      "last_action": "ran gh pr",
+      "pr_number": 812,
+      "branch": "fix/parser"
+    },
+    "run.complete": {
+      "org": "acme",
+      "namespace": "dev",
+      "session_id": "0b9d3c1e-wire",
+      "run_id": "cc-0b9d3c1e-wire",
+      "status": "completed",
+      "final_response": "Fixed the parser test.",
+      "outcome": "none",
+      "metadata": {
+        "session_end_reason": "exit"
+      },
+      "checks": [
+        {
+          "check_id": "toolu_01wire:0",
+          "name": "ruff",
+          "command": "cd /work/api && ruff check . && uv run pytest -k parser",
+          "result": "pass",
+          "summary": "All checks passed!",
+          "source": "hook",
+          "ran_at": "2025-12-14T08:14:29.500Z",
+          "duration_ms": 5210
+        },
+        {
+          "check_id": "toolu_01wire:1",
+          "name": "pytest",
+          "command": "cd /work/api && ruff check . && uv run pytest -k parser",
+          "result": "fail",
+          "summary": "1 failed, 12 passed in 0.52s",
+          "source": "hook",
+          "ran_at": "2025-12-14T08:14:29.500Z",
+          "duration_ms": 5210
+        }
+      ],
+      "commits": [
+        {
+          "sha": "61d4d0489ea9b16692ea20c0f2a65433ebd2139a",
+          "branch": "fix/parser",
+          "subject": "Fix the flaky parser test",
+          "committed_at": "2025-12-14T08:20:00.000Z"
+        }
+      ]
+    },
+    "session.brief_save": {
+      "org": "acme",
+      "namespace": "dev",
+      "agent": "claude-code",
+      "brief_key": "auto/api/fix-parser",
+      "session_id": "0b9d3c1e-wire",
+      "run_id": "cc-0b9d3c1e-wire",
+      "project": "api",
+      "repo": "acme/api",
+      "branch": "fix/parser",
+      "head_sha": "61d4d0489ea9b16692ea20c0f2a65433ebd2139a",
+      "trigger": "session_end",
+      "events": [
+        {
+          "kind": "user",
+          "text": "Fix the flaky parser test",
+          "ts": "2025-12-14T08:10:00.000Z"
+        },
+        {
+          "kind": "assistant",
+          "text": "Fixed the parser test.",
+          "ts": "2025-12-14T08:21:00.000Z"
+        }
+      ],
+      "event_cursor": "2"
+    },
+    "run.intent.first_edit": {
+      "org": "acme",
+      "namespace": "dev",
+      "agent": "claude-code",
+      "session_id": "0b9d3c1e-wire",
+      "run_id": "cc-0b9d3c1e-wire",
+      "paths": ["src/parser.py"],
+      "source": "edited",
+      "repo": "github.com/acme/api"
+    },
+    "run.intent.diff": {
+      "org": "acme",
+      "namespace": "dev",
+      "agent": "claude-code",
+      "session_id": "0b9d3c1e-wire",
+      "run_id": "cc-0b9d3c1e-wire",
+      "paths": ["src/parser.py"],
+      "source": "edited",
+      "repo": "github.com/acme/api",
+      "diff": "diff --git a/src/parser.py b/src/parser.py\n--- a/src/parser.py\n+++ b/src/parser.py\n@@ -12,2 +12,3 @@ parse_line("
+    },
+    "decision.record.in_session": {
+      "org": "acme",
+      "namespace": "dev",
+      "agent": "claude-code",
+      "session_id": "-",
+      "run_id": "cc-0b9d3c1e-wire",
+      "category": "question",
+      "scenario": "Which parser should the fix target?",
+      "outcome": "YAML",
+      "alternatives": ["JSON: the JSON parser"],
+      "reasoning": "the YAML parser",
+      "stage": "decided",
+      "decision_maker": "",
+      "answered_via": "in_session",
+      "tags": ["repo:e1dcaa3496"]
+    },
+    "namespace.list_mine": {
+      "org": "acme",
+      "consumer": "loom-runs"
+    },
+    "run.active.mine": {
+      "org": "acme",
+      "namespace": "dev",
+      "namespaces": ["dev", "team"],
+      "mine": true,
+      "limit": 50,
+      "consumer": "loom-runs"
+    },
+    "task.counts.questions": {
+      "org": "acme",
+      "namespace": "dev",
+      "agent": "claude-code",
+      "question_namespaces": ["dev", "team"],
+      "consumer": "loom-runs"
+    },
+    "task.list.questions": {
+      "org": "acme",
+      "namespace": "dev",
+      "agent": "claude-code",
+      "inbox": "questions-dev",
+      "kinds": ["question"],
+      "statuses": ["blocked"],
+      "fields": ["task_id", "inbox", "namespace", "title", "created_at", "q_addressed_to"],
+      "limit": 20,
+      "for_me": true,
+      "consumer": "loom-runs"
+    }
+  },
+  "responses": {
+    "health": {
+      "status": "ok",
+      "run_intent_hook": true,
+      "run_presence_scope": "maintainers"
+    },
+    "run.intent": {
+      "recorded": 2,
+      "run_id": "cc-0b9d3c1e-wire",
+      "overlaps": [
+        {
+          "kind": "radius",
+          "direction": "calls",
+          "path": "src/parser.py",
+          "symbol": "api.tokens.tokenize",
+          "hidden": false,
+          "presence_only": false,
+          "run_id": "cc-41c2",
+          "namespace": "dev",
+          "agent": "claude-code",
+          "client": "claude-code",
+          "actor": "human:alice",
+          "branch": "feat/parser-rewrite",
+          "last_activity_at": "2026-06-01T11:58:00Z",
+          "their_paths": ["src/tokens.py"],
+          "own": false
+        }
+      ],
+      "changed_on_trunk": [],
+      "cause": "",
+      "truncated": false
+    },
+    "task.counts": {
+      "counts": [
+        {
+          "inbox": "dev-bot",
+          "status": "todo",
+          "blocked_on": "",
+          "for_me": true,
+          "n": 2,
+          "oldest": "2026-06-01T11:20:00Z"
+        },
+        {
+          "inbox": "questions-dev",
+          "status": "blocked",
+          "blocked_on": "human",
+          "for_me": true,
+          "n": 2,
+          "oldest": "2026-06-01T11:40:00Z"
+        },
+        {
+          "inbox": "questions-dev",
+          "status": "blocked",
+          "blocked_on": "human",
+          "for_me": false,
+          "n": 3,
+          "oldest": "2026-06-01T11:30:00Z"
+        }
+      ],
+      "questions": [],
+      "question_namespaces_read": []
+    },
+    "run.active": {
+      "runs": [
+        {
+          "run_id": "cc-1a2b3c4d-5e6f-4a1b-9c8d-0e1f2a3b4c5d",
+          "namespace": "dev",
+          "agent": "claude-code",
+          "client": "claude-code",
+          "actor": "human:sam",
+          "repo": "acme/api",
+          "repo_id": "e1dcaa3496",
+          "branch": "fix/parser",
+          "state": "waiting_on_person",
+          "reason": "permission",
+          "state_since": "2026-06-01T11:55:00Z",
+          "last_activity_at": "2026-06-01T11:58:00Z",
+          "started_at": "2026-06-01T10:00:00Z",
+          "checks": [
+            {
+              "name": "pytest",
+              "latest": "fail",
+              "streak": 3,
+              "failures": 3,
+              "last_ran_at": "2026-06-01T11:50:00Z"
+            }
+          ],
+          "open_questions": 0,
+          "own": true,
+          "cwd": "/home/sam/src/api-parser"
+        },
+        {
+          "run_id": "cx-9f8e7d6c-5b4a-4c3d-8e2f-1a0b9c8d7e6f",
+          "namespace": "dev",
+          "agent": "codex",
+          "client": "codex",
+          "actor": "human:sam",
+          "repo": "acme/web",
+          "repo_id": "0c1d2e3f4a",
+          "branch": "main",
+          "state": "working",
+          "reason": "",
+          "state_since": "2026-06-01T11:00:00Z",
+          "last_activity_at": "2026-06-01T11:58:00Z",
+          "started_at": "2026-06-01T10:00:00Z",
+          "checks": [
+            {
+              "name": "ruff",
+              "latest": "pass",
+              "streak": 4,
+              "failures": 0,
+              "last_ran_at": "2026-06-01T11:57:00Z"
+            }
+          ],
+          "open_questions": 0,
+          "own": true,
+          "cwd": "/home/sam/src/web"
+        },
+        {
+          "run_id": "cc-77aa88bb-99cc-4dde-8eff-001122334455",
+          "namespace": "team",
+          "agent": "claude-code",
+          "client": "claude-code",
+          "actor": "human:sam",
+          "repo": "acme/ledger",
+          "repo_id": "5a6b7c8d9e",
+          "branch": "ledger-rewrite",
+          "state": "working",
+          "reason": "",
+          "state_since": "2026-06-01T11:00:00Z",
+          "last_activity_at": "2026-06-01T11:59:00Z",
+          "started_at": "2026-06-01T10:00:00Z",
+          "checks": [],
+          "open_questions": 0,
+          "own": true,
+          "cwd": "/home/sam/src/ledger-rewrite"
+        }
+      ],
+      "truncated": false,
+      "namespaces_read": ["dev", "team"],
+      "repos_read": [],
+      "presence_scope": "maintainers",
+      "generated_at": "2026-06-01T12:00:00Z"
+    },
+    "task.list": {
+      "tasks": [
+        {
+          "org": "acme",
+          "task_id": "3f2a9c1e-0b7d-4e5f-8a6b-1c2d3e4f5a6b",
+          "inbox": "questions-dev",
+          "namespace": "dev",
+          "status": "blocked",
+          "version": 2,
+          "title": "Which retry policy should export_invoices use?",
+          "created_at": "2026-06-01T09:00:00Z",
+          "q_addressed_to": ""
+        },
+        {
+          "org": "acme",
+          "task_id": "c0ffee12-3456-4789-8abc-def012345678",
+          "inbox": "questions-dev",
+          "namespace": "dev",
+          "status": "blocked",
+          "version": 2,
+          "title": "Bump the minimum Python to 3.12 in this change?",
+          "created_at": "2026-06-01T11:30:00Z",
+          "q_addressed_to": ""
+        },
+        {
+          "org": "acme",
+          "task_id": "8d4e6f10-2a3b-4c5d-9e8f-7a6b5c4d3e2f",
+          "inbox": "questions-dev",
+          "namespace": "dev",
+          "status": "blocked",
+          "version": 2,
+          "title": "Keep the v1 parser behind a flag or drop it?",
+          "created_at": "2026-06-01T11:48:00Z",
+          "q_addressed_to": "human:sam"
+        }
+      ],
+      "truncated": false
+    }
+  }
+}

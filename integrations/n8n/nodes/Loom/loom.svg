@@ -1,6 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40" width="40" height="40">
-  <!-- Loom mark (mirrors LoomMark in Sidebar.tsx) on a dark tile so the
-       bright accent stays visible on both light and dark browser tabs. -->
+  <!-- Loom's mark on a dark tile, so the yellow shows in light and dark themes. -->
   <rect width="40" height="40" rx="9" fill="#1d1d1d"/>
   <g stroke="#faff69" stroke-width="2.2" stroke-linecap="round">
     <line x1="20" y1="20" x2="20" y2="6"/>

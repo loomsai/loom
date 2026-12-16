@@ -1,9 +1,11 @@
 """Who reaches `/v1/admin/*`. Deployment-wide endpoints need PLATFORM_ADMIN;
 the org-scoped ones (token.mint, namespace.adopt, claim_release) need ORG_ADMIN
 pinned to the caller's own org. A per-namespace admin, flat or scoped, never
-passes. Every route of the two admin routers and of the model-setup router
-(`/v1/admin/models`) is iterated, so a new one there cannot be missed;
-`/v1/admin/claim_release` checks inside its handler and has its own tests
+passes, and neither does a scoped token or a third-party client's session holding
+PLATFORM_ADMIN, which counts it as writer, as `/v1/whoami`'s `wielded_roles` says;
+Loom's own sign-in session passes. Every route of the two admin routers and of the
+model-setup router (`/v1/admin/models`) is iterated, so a new one there cannot be
+missed; `/v1/admin/claim_release` checks inside its handler and has its own tests
 below."""
 
 from __future__ import annotations
@@ -16,6 +18,8 @@ from fastapi import FastAPI, HTTPException
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
+import server.auth.revocation as rev
+from server.auth import routes as auth_routes
 from server.auth.jwt import mint_token
 from server.insights.app import admin_routes as admin
 from server.insights.app import provider_routes
@@ -26,9 +30,18 @@ ORG_SCOPED = {"/v1/admin/token.mint", "/v1/admin/namespace.adopt"}
 CALLERS: dict[str, dict[str, Any]] = {
     "namespace-admin": {"roles": ["admin"]},
     "scoped-admin": {"roles": [], "ns_roles": {"n": "admin"}},
+    "scoped-platform-admin": {"roles": ["platform_admin"], "ns_roles": {"n": "admin"}},
     "org-admin": {"roles": ["org_admin"]},
     "platform-admin": {"roles": ["platform_admin"]},
+    "platform-admin-session": {
+        "roles": ["platform_admin"],
+        "session_id": "s-1",
+        "first_party": True,
+    },
+    "third-party-session": {"roles": ["platform_admin"], "session_id": "s-1"},
 }
+WIELDS_PLATFORM_ADMIN = {"platform-admin", "platform-admin-session"}
+HOLDS_IT_UNWIELDED = {"scoped-platform-admin", "third-party-session"}
 
 
 def _token(caller: str, org: str = "acme") -> str:
@@ -67,7 +80,7 @@ async def test_every_admin_route_admits_only_its_authority(
         expected = admin.require_admin
     assert gates == [expected]
     request: Any = SimpleNamespace(headers={"Authorization": f"Bearer {_token(caller)}"})
-    allowed = caller == "platform-admin" or (caller == "org-admin" and path in ORG_SCOPED)
+    allowed = caller in WIELDS_PLATFORM_ADMIN or (caller == "org-admin" and path in ORG_SCOPED)
     if allowed:
         admitted = await gates[0](request)
         # require_model_operator answers None once it admits
@@ -76,6 +89,9 @@ async def test_every_admin_route_admits_only_its_authority(
     with pytest.raises(HTTPException) as err:
         await gates[0](request)
     assert err.value.status_code == 403
+    # The role as minted shows in /v1/whoami, so the refusal says why it does not count.
+    held_only = "counts as WRITER" in str(err.value.detail)
+    assert held_only == (caller in HOLDS_IT_UNWIELDED)
 
 
 @pytest.mark.parametrize(
@@ -106,7 +122,7 @@ def test_an_org_admin_of_another_org_is_refused(
     assert r.json()["detail"]["code"] == "AUTH_INSUFFICIENT"
 
 
-@pytest.mark.parametrize("caller", ["namespace-admin", "scoped-admin"])
+@pytest.mark.parametrize("caller", ["namespace-admin", "scoped-admin", "third-party-session"])
 def test_claim_release_admits_no_namespace_admin(
     monkeypatch: pytest.MonkeyPatch, caller: str
 ) -> None:
@@ -125,6 +141,24 @@ def test_claim_release_admits_no_namespace_admin(
         headers={"Authorization": f"Bearer {_token(caller)}"},
     )
     assert r.status_code == 403, r.text
+
+
+@pytest.mark.parametrize("caller", list(CALLERS))
+def test_whoami_lists_platform_admin_as_wielded_for_the_callers_the_gate_admits(
+    monkeypatch: pytest.MonkeyPatch, caller: str
+) -> None:
+    """The dashboard offers a platform page on `/v1/whoami`'s `wielded_roles`, which names
+    PLATFORM_ADMIN for exactly the callers `require_admin` admits above."""
+    monkeypatch.setattr(rev, "_loaded", True)
+    app = FastAPI()
+    auth_routes.attach(app)
+    body = (
+        TestClient(app)
+        .get("/v1/whoami", headers={"Authorization": f"Bearer {_token(caller)}"})
+        .json()
+    )
+    assert body["roles"] == [r.upper() for r in CALLERS[caller]["roles"]]
+    assert ("PLATFORM_ADMIN" in body["wielded_roles"]) == (caller in WIELDS_PLATFORM_ADMIN)
 
 
 def test_auth_off_leaves_the_gates_open(monkeypatch: pytest.MonkeyPatch) -> None:

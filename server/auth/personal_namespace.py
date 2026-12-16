@@ -3,7 +3,7 @@
 Every authenticated human caller gets a ``personal-<slug>`` namespace that
 is unambiguously theirs. This module owns the slug rules and the idempotent
 "create if missing" path, with a process-local cache so the hot path is one
-set-membership check.
+membership check.
 
 Runs from the HTTP auth pre-step after each successful JWT verify, so
 federated callers get a personal namespace without touching the dashboard.
@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 from contextlib import AsyncExitStack
 from typing import Any, Final
 
@@ -23,11 +24,14 @@ from server.auth.grant_claims import account_change
 from server.auth.sharing import is_personal
 from server.core.errors import GrantBusyError
 from server.core.naming import is_sso_namespace_name, slugify
+from server.core.ttl_cache import TtlCache
 
 log = logging.getLogger(__name__)
 
-_seen: Final[set[tuple[str, str]]] = set()
-_MAX_CACHE = 100_000
+# (org, subject) pairs this process resolved. A pair the cap drops reads again.
+_seen: Final[TtlCache[tuple[str, str], bool]] = TtlCache(
+    math.inf, name="auth.personal_namespace", maxsize=100_000
+)
 # The claim outlives the read and the two inserts; a dead holder's is taken over.
 CLAIM_TTL_S = 30
 
@@ -174,7 +178,7 @@ async def ensure_personal_namespace_cached(
     matching grants row on file.
 
     Caches each ``(org, subject)`` pair after the first resolution so
-    the hot path is one set-membership check.
+    the hot path is one membership check.
 
     Errors are swallowed and logged — provisioning is opportunistic; if
     ClickHouse is unhappy, the request still goes through and the next
@@ -187,10 +191,6 @@ async def ensure_personal_namespace_cached(
     key = (org, subject)
     if key in _seen:
         return
-    if len(_seen) >= _MAX_CACHE:
-        # Forget, don't stop: a full cache must not end provisioning for every
-        # new subject. The next call per subject re-reads one grant row.
-        _seen.clear()
 
     try:
         from server.auth.aliases import subject_aliases
@@ -213,7 +213,7 @@ async def ensure_personal_namespace_cached(
         )
         if owned is None:
             await ensure_personal_namespace(ch, org, subject)
-        _seen.add(key)
+        _seen.put(key, True)
     except PersonalNamespaceBusy:
         return  # another request is provisioning it; not cached, so the next one checks
     except Exception:

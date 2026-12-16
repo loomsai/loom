@@ -210,6 +210,54 @@ def _fallback_class(e: LoomError) -> tuple[ErrorCategory, bool]:
     return "input", False
 
 
+class PastTimeNotAnswered(LoomError):
+    """A request asked an op for another time (`known_as_of`, `as_of` or `version`) and
+    the answer carries no coverage block: the server that answered did not read the
+    time field, as an older build during a rolling upgrade does not, and served today's
+    state. The answer is not one for the time asked; send the request again. `.fields`
+    names the time fields the request sent."""
+
+    code = "PAST_TIME_NOT_ANSWERED"
+    _sdk_class = ("dependency", True)
+    fields: tuple[str, ...] = ()
+
+    def __init__(self, message: str = "", fields: tuple[str, ...] = ()) -> None:
+        super().__init__(message)
+        self.fields = fields
+
+
+class NotAppliedError(LoomError):
+    """A field the call sent was not applied: the server that answered does not know it,
+    as an older build does during a rolling upgrade. `.fields` names them (`.field` the
+    first); `.stored` is True when the call was a write the server made without them. The
+    SDK raises it on a 2xx answer (`loom._not_applied.check_applied`); retryable only when
+    nothing was stored."""
+
+    code = "NOT_APPLIED"
+    fields: tuple[str, ...] = ()
+    stored: bool = False
+
+    def __init__(
+        self, message: str = "", fields: tuple[str, ...] = (), stored: bool = False
+    ) -> None:
+        super().__init__(message)
+        self.fields = fields
+        self.stored = stored
+        _set_sdk_class(self, "dependency", not stored)
+
+    @property
+    def field(self) -> str:
+        return self.fields[0] if self.fields else ""
+
+
+class OlderReplicaError(NotAppliedError):
+    """A write sent `expected_revision` and the server that answered did not check it: it
+    stored the write unguarded (an older replica during a rolling upgrade). Read the
+    document back and compare its revision and hash with what you meant to write."""
+
+    code = "GUARD_NOT_APPLIED"
+
+
 class IdempotentConflict(LoomError):
     """An Idempotency-Key was reused with a different request body."""
 
@@ -222,8 +270,10 @@ class PreconditionFailed(LoomError):
     (retry the restore; no hash).
 
     A mismatch carries the server's current hash in `.current_sha256` so a caller
-    can re-read and retry without an extra get round-trip. For a definition's
-    `approved_sha256`, show the current text again and approve that: never resend
+    can re-read and retry without an extra get round-trip. It is empty for a row
+    graded `high`, on every op: read the row by key and retry with the hash that
+    read returns. For `memory.verify` and a definition's `approved_sha256`, read
+    the current text again and attest or approve that: never resend
     `.current_sha256` unseen. Any 409 the SDK has no class for (such as
     `DEFINITION_NAME_TAKEN`) arrives as this class, with no hash: check `.code`.
     """
@@ -234,6 +284,39 @@ class PreconditionFailed(LoomError):
     def __init__(self, message: str = "", current_sha256: str = "") -> None:
         super().__init__(message)
         self.current_sha256 = current_sha256
+
+
+class Locked(LoomError):
+    """423 LOCKED: nothing was stored because what the call changes is locked. A memory
+    under a lock names `.refused_action`; only its user unlocks it. A document a person
+    protected, or an address under a protected prefix (`.reason == "document_protected"`),
+    names `.protected_by`, `.protected_at`, `.refused_action` and `.prefix` (the whole
+    namespace's is '', and `.detail["prefix"]` is None when no prefix covers it): leave
+    it and tell the user. A document mirrored from a repository file names `.repo` and
+    `.repo_path`, the file to edit and commit instead. Each attribute is the error's
+    `detail` field of that name, '' when it has none: `.reason`, `.protected_by`,
+    `.protected_at`, `.refused_action`, `.prefix`, `.repo`, `.repo_path`."""
+
+    code = "LOCKED"
+    reason: str = ""
+    protected_by: str = ""
+    protected_at: str = ""
+    refused_action: str = ""
+    prefix: str = ""
+    repo: str = ""
+    repo_path: str = ""
+
+
+#: The `detail` fields a `Locked` error carries as attributes.
+_LOCKED_FIELDS = (
+    "reason",
+    "protected_by",
+    "protected_at",
+    "refused_action",
+    "prefix",
+    "repo",
+    "repo_path",
+)
 
 
 class WrongCell(PreconditionFailed):
@@ -260,6 +343,11 @@ ERROR_CODES: dict[str, type[LoomError]] = {
     "IDEMPOTENT_CONFLICT": IdempotentConflict,
     "IDEMPOTENT_IN_PROGRESS": IdempotentInProgress,
     "PRECONDITION_FAILED": PreconditionFailed,
+    "LOCKED": Locked,
+    # Document drafts: one draft too many for an author or a namespace, and a publish of a
+    # draft a newer revision overtook. Both are 409s; `.code` tells them apart.
+    "DRAFT_LIMIT": PreconditionFailed,
+    "DRAFT_OUTDATED": PreconditionFailed,
     "WRONG_CELL": WrongCell,
     # ClickHouse refused to store an override: no precondition, and not retried.
     "OVERRIDE_NOT_STORED": LoomError,
@@ -277,6 +365,7 @@ _STATUS_CLASSES: dict[int, type[LoomError]] = {
     409: PreconditionFailed,
     412: PreconditionFailed,
     422: ValidationError,
+    423: Locked,
 }
 
 
@@ -325,4 +414,7 @@ def from_response(
     if isinstance(err, WrongCell):
         err.org = str(err.detail.get("org") or "")
         err.cell = str(err.detail.get("cell") or "")
+    if isinstance(err, Locked):
+        for name in _LOCKED_FIELDS:
+            setattr(err, name, str(err.detail.get(name) or ""))
     return err

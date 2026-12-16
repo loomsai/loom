@@ -213,6 +213,21 @@ async def _refresh_calibration() -> None:
         embedder_calibration.start_refresh_loop()
 
 
+def _embedding_target(setup: ProviderSetupInput | None) -> tuple[str, str, int, str, bool]:
+    """The embedding space a committed configuration serves; None is a reset to the
+    environment's."""
+    if setup is None:
+        return environment_embedding()
+    embedding = setup.embedding
+    return (
+        embedding.provider,
+        embedding.model,
+        embedding.dimensions,
+        embedding.base_url,
+        embedding.send_dimensions,
+    )
+
+
 def _serving_settings(
     rows: list[dict[str, Any]], active: dict[str, Any], target: tuple[str, str, int, str, bool]
 ) -> dict[str, str]:
@@ -246,14 +261,17 @@ def _serving_settings(
     return {}
 
 
-async def load_active_configuration() -> None:
+async def load_active_configuration(rows: list[dict[str, Any]] | None = None) -> None:
     """Keep unfinished rebuilds closed across refreshes and process restarts.
+
+    `rows` are the configurations the refresh pass read; None reads them here.
 
     This local reconciliation is not a distributed drain acknowledgement. The
     coordinator must separately await deferred writes and all other replicas.
     """
     environment_settings()
-    rows = await configurations()
+    if rows is None:
+        rows = await configurations()
     pending = pending_configuration(rows)
     if pending is not None:
         _hold_admission(str(pending["config_id"]))
@@ -262,17 +280,7 @@ async def load_active_configuration() -> None:
     if active is None or str(active["version"]) == _applied_version:
         return
     setup = _active_setup(active)
-    target = (
-        environment_embedding()
-        if setup is None
-        else (
-            setup.embedding.provider,
-            setup.embedding.model,
-            setup.embedding.dimensions,
-            setup.embedding.base_url,
-            setup.embedding.send_dimensions,
-        )
-    )
+    target = _embedding_target(setup)
     changed = target != current_embedding()
     if setup is not None and _refuse(setup, pending is None, str(active["config_id"])):
         return  # held or kept, retried at the next refresh
@@ -305,6 +313,47 @@ async def load_active_configuration() -> None:
     _applied_version = str(active["version"])
 
 
+class ServedSettingsRefused(RuntimeError):
+    """The stored configuration holds model work: no read is served under a model."""
+
+
+# The embedding and serving vector fields a committed configuration sets.
+SERVED_FIELDS = (
+    *embedding_space.FIELDS,
+    "code_vector_tables",
+    "code_search_vector_models",
+    "code_search_vector_model_default",
+)
+
+
+def served_settings(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """The values of SERVED_FIELDS that `load_active_configuration` sets for `rows`,
+    the environment's where no configuration is committed. Read-only: it takes no gate,
+    drains nothing, installs no key and calibrates nothing, so an operator tool can read
+    under the model the server serves. ServedSettingsRefused where the server holds model
+    work (a pending configuration, a setup the gateway check refuses); the RuntimeError
+    or ValueError `load_active_configuration` raises where the server refuses to start
+    (an envelope it cannot open, a reset or recipe that differs from the space)."""
+    served = {name: environment_settings()[name] for name in SERVED_FIELDS}
+    pending = pending_configuration(rows)
+    if pending is not None:
+        raise ServedSettingsRefused(
+            f"model configuration {pending['config_id']} is {pending['state']}: model work is held"
+        )
+    active = committed_configuration(rows)
+    if active is None:
+        return served
+    setup = _active_setup(active)
+    target = _embedding_target(setup)
+    if setup is not None:
+        if refusal := gateway_refusal(setup):
+            raise ServedSettingsRefused(f"saved model configuration not applied: {refusal}")
+        # A reset serves the environment's values as they are, not their identity.
+        served.update(zip(embedding_space.FIELDS, target, strict=True))
+    served.update(_serving_settings(rows, active, target))
+    return served
+
+
 def _refuse(setup: ProviderSetupInput, hold: bool, config_id: str) -> bool:
     """Whether the gateway check refuses the committed `setup`, as it refuses
     it at load. Then nothing of it applies, its serving vector settings
@@ -330,10 +379,12 @@ async def refresh_loop() -> None:
     while True:
         await asyncio.sleep(3)
         try:
-            await load_active_configuration()
+            # One read a pass: every process runs it every few seconds.
+            rows = await configurations()
+            await load_active_configuration(rows)
             from server.insights.app.provider_coordinator import coordinate_once
 
-            await coordinate_once()
+            await coordinate_once(rows)
         except Exception:  # noqa: BLE001 — retain last good settings on transient DB/decryption failures
             log.warning(
                 "Model configuration refresh failed; retaining last successfully loaded settings"

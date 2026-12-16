@@ -1,8 +1,10 @@
-"""A checked download owns its stream and renews admission before emitting bytes."""
+"""A checked download owns its stream and renews admission before emitting bytes.
+
+Only a person reads the passages the original hid, as on a namespace's own document
+(`download_routes`)."""
 
 from __future__ import annotations
 
-import time
 from collections.abc import AsyncIterator, Iterator
 from contextlib import AsyncExitStack, contextmanager
 from dataclasses import dataclass
@@ -18,10 +20,12 @@ from server.auth.context import current_auth
 from server.core import request_work
 from server.core.ch import sequential_reads, set_query_tag
 from server.core.diagnostics import private_work
-from server.knowledge.app import source_documents, source_publication
+from server.core.errors import AuthInsufficientError
+from server.knowledge.app import hidden_reads, source_documents, source_publication
 from server.knowledge.app.download_routes import _HEAD_BYTES, _headers
 from server.knowledge.app.source_access import ReadPlan
 from server.knowledge.app.source_documents import CheckedDocument
+from server.knowledge.domain import hidden_text, mark_notes
 from server.knowledge.domain.documents import text_download_filename
 from server.knowledge.store import blobs
 from server.observability import cost_accumulator
@@ -55,13 +59,13 @@ def download_request(org: str, namespace: str) -> Iterator[None]:
         "impersonated_by": auth.impersonated_by if auth is not None else "",
         "transport": "http",
     }
-    began = time.perf_counter()
+    began = request_work.request_began()
     with required_call_exit(**metadata, run_id=""):
         yield
         if request_work.mirror_marked():
             emit_agent_event(
                 **metadata,
-                latency_ms=int((time.perf_counter() - began) * 1000),
+                latency_ms=request_work.ms_since(began),
                 success=True,
                 error_code="",
             )
@@ -75,6 +79,10 @@ class _Gone(Exception):
     pass
 
 
+class _HiddenOriginal(Exception):
+    """The original holds text hidden from agents and the caller is no person."""
+
+
 @dataclass
 class _Opened:
     head: bytes
@@ -83,6 +91,7 @@ class _Opened:
     content_type: str
     source: str
     body: AsyncIterator[bytes]
+    hidden_omitted: int = 0  # hidden passages left out of a text download
 
 
 async def _prefixed(
@@ -96,13 +105,20 @@ async def _prefixed(
 
 class CheckedDownload(StreamingResponse):
     def __init__(
-        self, plan: ReadPlan, document: CheckedDocument, public_uri: str, *, inline: bool
+        self,
+        plan: ReadPlan,
+        document: CheckedDocument,
+        public_uri: str,
+        *,
+        inline: bool,
+        person: bool,
     ) -> None:
         super().__init__(())
         self.plan = plan
         self.document = document
         self.public_uri = public_uri
         self.inline = inline
+        self.person = person  # whether the caller reads the hidden passages
         self._began = False
         self._publication = source_publication.retain_document(plan, document)
 
@@ -113,10 +129,17 @@ class CheckedDownload(StreamingResponse):
         self.document = refreshed
 
     async def _open(self, stack: AsyncExitStack) -> _Opened:
+        # served: hidden_text.served
         await self._require_current()
         doc = self.document.row
         if not doc.blob_path:
-            data = doc.content.encode("utf-8")
+            text, omitted = doc.content, 0
+            if not self.person:
+                served = hidden_reads.served(
+                    doc.content, doc.hidden_json, doc.hidden_visible, op="knowledge.download"
+                )
+                text, omitted = served.text, served.omitted
+            data = text.encode("utf-8")
             return _Opened(
                 data,
                 len(data),
@@ -124,7 +147,10 @@ class CheckedDownload(StreamingResponse):
                 "text/markdown",
                 "text",
                 _prefixed(data),
+                omitted,
             )
+        if not self.person and hidden_text.holds_hidden_text(doc.hidden_json, doc.hidden_visible):
+            raise _HiddenOriginal
         stored = await blobs.locate(self.plan.org, doc.namespace, doc.blob_path)
         await self._require_current()
         if stored is None:
@@ -177,11 +203,18 @@ class CheckedDownload(StreamingResponse):
                         inline=self.inline,
                         source=opened.source,
                     )
+                    if opened.hidden_omitted:
+                        headers["X-Loom-Hidden-Omitted"] = str(opened.hidden_omitted)
                     self.init_headers(headers)
                     self.body_iterator = opened.body
                     await super().__call__(scope, receive, send)
             except ClientDisconnect:
                 raise ClientDisconnect from None
+            except _HiddenOriginal:
+                raise AuthInsufficientError(
+                    mark_notes.refusal_text("download_hidden"),
+                    reason="include_hidden_person_only",
+                ) from None
             except _Gone:
                 raise HTTPException(
                     status_code=410,

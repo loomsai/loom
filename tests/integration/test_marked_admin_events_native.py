@@ -93,9 +93,7 @@ async def reader() -> AsyncIterator[Any]:
 async def test_event_tail_keeps_ordinary_rows_and_masks_private_fields(
     reader: Any, operator: bool
 ) -> None:
-    rows = await admin.events_tail(
-        3600, 10, filters={"org": "example"}, operator=operator, ch=reader
-    )
+    rows = await admin.events_tail(3600, 10, orgs=["example"], operator=operator, ch=reader)
     assert len(rows) == 2
     private = next(r for r in rows if r["agent"] == "private")
     assert private["latency_ms"] == (999 if operator else 0)
@@ -108,7 +106,7 @@ async def test_event_tail_keeps_ordinary_rows_and_masks_private_fields(
 async def test_consumer_error_latency_and_cost_samples_are_ordinary_below_operator(
     reader: Any, operator: bool
 ) -> None:
-    rows = await admin.consumers(3600, 10, org="example", operator=operator, ch=reader)
+    rows = await admin.consumers(3600, 10, orgs=["example"], operator=operator, ch=reader)
     assert len(rows) == 1
     row = rows[0]
     assert row["calls"] == (2 if operator else 1)
@@ -122,7 +120,7 @@ async def test_consumer_error_latency_and_cost_samples_are_ordinary_below_operat
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operator", [False, True])
 async def test_tagging_uses_ordinary_rows_below_operator(reader: Any, operator: bool) -> None:
-    rows = await admin.consumer_tagging(3600, 10, org="example", operator=operator, ch=reader)
+    rows = await admin.consumer_tagging(3600, 10, orgs=["example"], operator=operator, ch=reader)
     assert {r["agent"] for r in rows} == ({"ordinary", "private"} if operator else {"ordinary"})
     assert all(r["calls"] == r["tagged"] == 1 for r in rows)
 

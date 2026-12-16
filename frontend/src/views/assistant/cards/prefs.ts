@@ -22,7 +22,7 @@ interface StarterPrefs {
   cannotAnswer: string | null;
 }
 
-// With the chat off nothing asks a model: the box is not shown and reads off.
+// With the chat off nothing asks the chat's model: the box is not shown and reads off.
 export const useStarterPrefs = create<StarterPrefs>(() => ({
   alsoAsk: !chatOff() && readAlsoAsk(),
   cannotAnswer: null,

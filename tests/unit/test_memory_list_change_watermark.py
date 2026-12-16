@@ -145,3 +145,24 @@ def test_the_watermark_read_has_no_final_and_no_value_column() -> None:
     src = text[start : text.index("\n\n\nasync def", start)]
     sql = src.split('"""')[3]
     assert "max(version)" in sql and "FINAL" not in sql and "value" not in sql
+
+
+@pytest.mark.asyncio
+async def test_a_version_the_rows_were_read_under_is_the_only_one_served(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A write between the version sample and the row read leaves the rows newer than the
+    version, so the answer names no version rather than one that covers rows it does not."""
+    from server.memory.api.models_crud import MemoryListInput
+    from server.memory.app.query import _handle_memory_list
+
+    seen = iter([4200, 4201])
+
+    async def moving(org: str, ns: str, **kw: Any) -> int:
+        return next(seen)
+
+    monkeypatch.setattr(memory_repo, "namespace_version", moving)
+    out = await _handle_memory_list(
+        MemoryListInput(org="acme", namespace="team", agent="*", limit=100, offset=100)
+    )
+    assert out.namespace_version == ""

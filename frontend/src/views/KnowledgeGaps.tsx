@@ -11,7 +11,7 @@ import { humanizeError } from "../lib/errorWords";
 import { BusyButton } from "../components/ui/BusyButton";
 import { useMounted } from "../lib/hooks";
 import { useAbortableEffect } from "../lib/hooks";
-import { isOpAbsent } from "../lib/trackerSources";
+import { isOpAbsent } from "../lib/opAbsent";
 
 type State =
   | { kind: "loading" }

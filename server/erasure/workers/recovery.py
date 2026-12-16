@@ -23,6 +23,7 @@ from server.erasure.domain.failure_reason import (
     caller_reason,
 )
 from server.erasure.domain.receipts import audit_subject
+from server.erasure.store import stamped
 from server.erasure.store.rows import LedgerRow, ResumeRow, VerifyColumns, census_kept
 from server.observability import audit
 from server.workers import pass_context
@@ -78,7 +79,8 @@ async def run_pass(cfg: RecoveryConfig | None = None) -> RecoveryResult:
 
         for row in stuck:
             try:
-                await _recover_one(row=row, cfg=cfg, result=result)
+                if not await _recover_one(row=row, cfg=cfg, result=result):
+                    break  # the long session is busy: the rest would wait for it too
             except Exception as e:  # noqa: BLE001 — one saga's terminal write never stops the rest
                 _note_abandon_failure(row, e, result)
 
@@ -152,6 +154,23 @@ async def _recover_one(
     row: ResumeRow,
     cfg: RecoveryConfig,
     result: RecoveryResult,
+) -> bool:
+    """Resume one Saga on the long Postgres session it reserves first. False, with the
+    row left as it is and no attempt counted, when every long session of this process
+    is open."""
+    from server.erasure.app.saga import run_on_saga_session
+
+    return await run_on_saga_session(
+        lambda: _resume_one(row=row, cfg=cfg, result=result),
+        busy_log=f"erasure_recovery: no long Postgres session free; id={row['id']} waits",
+    )
+
+
+async def _resume_one(
+    *,
+    row: ResumeRow,
+    cfg: RecoveryConfig,
+    result: RecoveryResult,
 ) -> None:
     """Resume one Saga. A saga error is caught here and counted; an error in
     the abandonment write (checkpoint, audit) propagates to the pass loop,
@@ -197,12 +216,19 @@ async def _recover_one(
             mirror_marked=bool(row.get("mirror_marked")),
         )
 
+        skipped = previously_completed
+        if not row.get("purge"):
+            # A saga an older build started and tombstoned: what its finished steps stamped
+            # is residue now, so the steps that own those tables run again in this attempt
+            # rather than after a failed one.
+            census_scope = "user_id" if input_obj.scope_type == "user_id" else "namespace"
+            skipped = previously_completed - stamped.owner_steps(census_scope)
         out = await run_saga(
             input=input_obj,
             row=request_row,
             erasure_id=erasure_id,
             requested_at=row["requested_at"],
-            previously_completed=previously_completed,
+            previously_completed=skipped,
             # The last census: its tables' owner steps re-run
             # even though the checkpoint names them.
             residue=row.get("residue"),
@@ -227,7 +253,8 @@ async def _recover_one(
         else:
             # out.status == "failed" already wrote its own checkpoint (step
             # reason + census tail); the row keeps getting picked up until
-            # max_attempts.
+            # max_attempts. "in_progress": another run of the saga holds a step's
+            # claim and is still working, and writes the row itself.
             last_error = out.failure_reason or last_error
             completed_now |= set(out.steps_completed or [])
     except Exception as e:
@@ -241,16 +268,20 @@ async def _recover_one(
 
     if request_row is not None and request_row.get("mirror_marked"):
         row["mirror_marked"] = True
+    # The attempts the saga left: one less when it gave the attempt back
+    # (`saga._gives_back_attempt`).
+    attempts = int(request_row["attempts"]) if request_row is not None else new_attempts
 
-    # Permanent-fail once attempts hit max and the Saga still didn't complete.
-    if new_attempts >= cfg.max_attempts and (out is None or out.status != "completed"):
+    # Permanent-fail once attempts hit max and the Saga failed (not completed, nor left
+    # to another run of it).
+    if attempts >= cfg.max_attempts and (out is None or out.status == "failed"):
         from server.erasure.app.saga import verify_columns_from_output
 
         await _abandon(
             row=row,
             cfg=cfg,
             result=result,
-            attempts=new_attempts,
+            attempts=attempts,
             last_error=last_error,
             completed=completed_now,
             verify=verify_columns_from_output(out),

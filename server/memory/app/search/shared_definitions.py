@@ -63,7 +63,7 @@ async def withheld_definition_flags(org: str, namespace: str, hits: list[Any]) -
         )
         # Once per request: a parked page's refill window reads its sources again.
         if not any(d.startswith(_WITHHELD) for d in degradations.current()):
-            degradations.note(_PROVIDER, _EFFECT, e, health=False)
+            degradations.partial(_PROVIDER, _EFFECT, e)
         return [w is not None for w in wanted]
     served = {
         (ns, head.memory_key)

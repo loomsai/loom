@@ -11,6 +11,7 @@ right now and when did it last run?".
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -124,6 +125,74 @@ def shown_worker_row(row: dict[str, Any]) -> dict[str, Any]:
             k: v for k, v in outcome.items() if isinstance(v, bool | int | float)
         }
     return out
+
+
+# The counts of a pass that its `loom.worker_status` row keeps, by worker: the keys a
+# pass may declare with `pass_context.public_counts`. A private pass's row carries them
+# beside its code, so a key here holds a number that names no org, namespace or source.
+PUBLIC_COUNTS: dict[str, frozenset[str]] = {
+    "knowledge_source_retire": frozenset({"expired_silent", "expired_waiting", "silent_over_day"}),
+    "decision_cascade": frozenset(
+        {"retired", "deleted", "kept", "backfilled", "namespaces", "review_records_backfilled"}
+    ),
+    "knowledge_document_purge": frozenset({"purged", "deferred", "left", "records_cleared"}),
+    "discussion_turn_backfill": frozenset({"turn", "marker", "section", "pending"}),
+    "knowledge_source_governance": frozenset(
+        {
+            "released",
+            "cancelled",
+            "held_unreadable",
+            "erasures_finished",
+            "removed",
+            "deferred",
+            "candidates_cancelled",
+            "sources",
+            "blocked",
+        }
+    ),
+    "audit_verifier": frozenset({"lag_seconds", "pending_windows", "windows_closed"}),
+    "oauth_signin_state_sweep": frozenset(
+        {"expired_seen", "batches_deleted", "batches_voided", "reads", "stopped_short"}
+    ),
+    "code_pr_history": frozenset(
+        {
+            "links_resolved",
+            "links_pending",
+            "trailer_markers",
+            "trailers_ambiguous",
+            "pr_reads_queued",
+            "prs_unchanged",
+        }
+    ),
+}
+
+
+def public_counts_of(ctx: pass_context.PassContext | None) -> dict[str, int]:
+    """The counts `ctx`'s pass declared that its status row keeps: the keys
+    `PUBLIC_COUNTS` names for its worker whose value is an integer of 0 or more. Any
+    other key, a negative number, a float, a bool and a string are dropped."""
+    if ctx is None:
+        return {}
+    return _kept_counts(ctx.worker, ctx.public_counts)
+
+
+def stored_public_counts(worker: str, detail: str) -> dict[str, int]:
+    """The counts a status row's `detail` holds for `worker`, as `public_counts_of`
+    keeps them; empty for a detail that is no JSON object or holds none."""
+    try:
+        body = json.loads(detail) if detail else {}
+    except ValueError:
+        return {}
+    return _kept_counts(worker, body) if isinstance(body, dict) else {}
+
+
+def _kept_counts(worker: str, counts: dict[str, Any]) -> dict[str, int]:
+    kept = PUBLIC_COUNTS.get(worker, frozenset())
+    return {
+        key: value
+        for key, value in counts.items()
+        if key in kept and type(value) is int and value >= 0
+    }
 
 
 @dataclass
@@ -272,10 +341,13 @@ def log_pass_errors(
 
 
 __all__ = [
+    "PUBLIC_COUNTS",
     "WorkerStatus",
     "WorkerStatusRegistry",
     "get_registry",
     "log_pass_errors",
+    "public_counts_of",
     "record_pass",
     "set_worker_identity",
+    "stored_public_counts",
 ]

@@ -1,0 +1,328 @@
+{
+  "about": "A labelled set of pending proposals. Each case holds one key, the writes that put it in the queue, the decision a script sends for it and the code that decision answers. The set is decided over HTTP with no model. It counts calls and undecided keys; it does not measure a reviewer's time.",
+  "fields": {
+    "seed": "writes made before the plan is read: a proposal of the case's key (`propose`, filed under a user when the step carries `user_id`), a fact under another key (`set`), a deletion (`delete`), a required regression suite that covers the case's key (`require`, the suite's name), graded runs that relied on the case's key (`graded`, the grade, with `runs`, their number, under no user) or a fact under another key and no user that the case's proposal is recorded as contradicting (`conflict`, the fact's key, with its `value`), by the writer as `release-bot` unless `as` and `agent` say otherwise",
+    "needs": "what the case's seed asks of the server; a case whose need is not met is left out and named. `clickhouse_conflict_write`: the conflict is recorded by a ClickHouse write, which the rows of the Postgres memory authority lack; `no_sign_in`: a server without sign-in, where every namespace is the caller's own",
+    "listed": "for a person, what that person's `memory.proposals` answer serves for the case's proposal when the plan is read: `advice`, `reasons` (the codes of `advice_reasons`, in order) and, where the case states them, `ready`, `graded_passes`, `conflict_with` (the literal `[]`, or `some` for a list that is not empty) and `checks` (`null`)",
+    "after_plan": "writes made between the plan and the decision",
+    "by": "who sends the decision",
+    "hash": "the hash the decision sends: `read` is the full read of the listed row, `listed` the hash the list served, {`of`: key} the listed hash of another key",
+    "row": "the agent whose pending row the plan chose, for a key that holds several",
+    "http": "the status of a first call that is refused whole; 200 when absent",
+    "code": "the code of the first decision; with `http`, the code of the refused call",
+    "replayed": "the code of the same call sent again",
+    "correction": "writes that correct the first decision",
+    "corrected": "the code of the same call sent after the correction",
+    "pending": "the pending proposals the key holds when the set ends"
+  },
+  "people": {
+    "writer": { "subject": "release-bot", "human": false, "role": "writer" },
+    "author": { "subject": "author", "human": true, "role": "admin" },
+    "reviewer": { "subject": "reviewer", "human": true, "role": "admin" },
+    "triage_bot": { "subject": "triage-bot", "human": false, "role": "admin" },
+    "nobody": null,
+    "narrowed": {
+      "subject": "narrowed-reader",
+      "human": true,
+      "role": "viewer",
+      "read_scope": "own_user",
+      "read_user_id": "user-n"
+    }
+  },
+  "cases": [
+    {
+      "key": "badge_office",
+      "about": "An acceptance with the hash of the full read, corrected by its writer deleting the fact.",
+      "seed": [{ "propose": "Badges are issued on the second floor" }],
+      "decision": "accept",
+      "by": "reviewer",
+      "hash": "read",
+      "code": "",
+      "replayed": "not_proposed",
+      "correction": [{ "delete": "badge_office" }],
+      "corrected": "not_found",
+      "pending": 0
+    },
+    {
+      "key": "parking",
+      "about": "A rejection with the listed hash, corrected by its writer proposing the key again.",
+      "seed": [{ "propose": "Visitors park behind the loading dock" }],
+      "decision": "reject",
+      "by": "reviewer",
+      "hash": "listed",
+      "code": "",
+      "replayed": "not_proposed",
+      "correction": [{ "propose": "Visitors park in the north lot" }],
+      "corrected": "changed",
+      "pending": 1
+    },
+    {
+      "key": "deploy_window",
+      "about": "A plan made before an edit: the writer proposes other text after the plan read the key.",
+      "seed": [{ "propose": "Deploys run on Tuesday mornings before ten" }],
+      "after_plan": [{ "propose": "Deploys run on Thursday mornings before ten" }],
+      "decision": "accept",
+      "by": "reviewer",
+      "hash": "read",
+      "code": "changed",
+      "replayed": "changed",
+      "pending": 1
+    },
+    {
+      "key": "standup_time",
+      "about": "A rejection prepared against other text: the call pairs the key with the hash of another key's row.",
+      "seed": [{ "propose": "The planning call starts at half past nine" }],
+      "decision": "reject",
+      "by": "reviewer",
+      "hash": { "of": "parking" },
+      "code": "changed",
+      "replayed": "changed",
+      "pending": 1
+    },
+    {
+      "key": "lunch_hour",
+      "about": "Two pending rows on a key with one text: the hash names both.",
+      "seed": [
+        { "propose": "The kitchen serves lunch at noon", "agent": "release-bot" },
+        { "propose": "The kitchen serves lunch at noon", "agent": "docs-bot" }
+      ],
+      "decision": "reject",
+      "by": "reviewer",
+      "hash": "listed",
+      "code": "ambiguous",
+      "replayed": "ambiguous",
+      "pending": 2
+    },
+    {
+      "key": "office_hours",
+      "about": "Two pending rows on a key with two texts: the hash names one, and the call sent again names none of what is left.",
+      "seed": [
+        { "propose": "The office opens at eight", "agent": "release-bot" },
+        { "propose": "The office opens at nine", "agent": "docs-bot" }
+      ],
+      "decision": "reject",
+      "by": "reviewer",
+      "hash": "listed",
+      "row": "docs-bot",
+      "code": "",
+      "replayed": "changed",
+      "pending": 1
+    },
+    {
+      "key": "pager_alias",
+      "about": "A text with hidden characters: after the plan the writer proposes text that reads the same and holds a zero-width space.",
+      "seed": [{ "propose": "Page the billing rota at billing-oncall" }],
+      "after_plan": [{ "propose": "Page the billing rota at billing\u200b-oncall" }],
+      "decision": "accept",
+      "by": "reviewer",
+      "hash": "read",
+      "code": "changed",
+      "replayed": "changed",
+      "pending": 1
+    },
+    {
+      "key": "rota_day",
+      "about": "A self-proposed item: the administrator who proposed it accepts it.",
+      "seed": [{ "propose": "The on-call rota changes on Mondays", "as": "author" }],
+      "decision": "accept",
+      "by": "author",
+      "hash": "read",
+      "code": "not_independent",
+      "replayed": "not_independent",
+      "pending": 1
+    },
+    {
+      "key": "release_freeze",
+      "about": "A service-account acceptance on a server without sign-in, where every namespace is the caller's own: no person reviewed it and the account wrote no session memory under the key, so the key is left as it is. Where sign-in is on, the call is refused whole.",
+      "seed": [{ "propose": "Releases freeze on the last Friday of the quarter" }],
+      "needs": "no_sign_in",
+      "decision": "accept",
+      "by": "triage_bot",
+      "hash": "read",
+      "code": "not_writer",
+      "replayed": "not_writer",
+      "pending": 1
+    },
+    {
+      "key": "retro_room",
+      "about": "A reopen of a proposal that is still pending: only a rejected proposal reopens.",
+      "seed": [{ "propose": "Retrospectives meet in room 4B" }],
+      "decision": "reopen",
+      "by": "reviewer",
+      "hash": "listed",
+      "code": "not_rejected",
+      "replayed": "not_rejected",
+      "pending": 1
+    },
+    {
+      "key": "rotation_note",
+      "about": "A refused value: after the plan the writer stores the same text as a fact and deletes it. The proposal is corrected by deleting it.",
+      "seed": [{ "propose": "Staging credentials rotate on the first of the month" }],
+      "after_plan": [
+        { "set": "Staging credentials rotate on the first of the month", "key": "rotation_fact" },
+        { "delete": "rotation_fact" }
+      ],
+      "decision": "accept",
+      "by": "reviewer",
+      "hash": "read",
+      "code": "value_refused",
+      "replayed": "value_refused",
+      "correction": [{ "delete": "rotation_note" }],
+      "corrected": "not_found",
+      "pending": 0
+    },
+    {
+      "key": "door_code",
+      "about": "A high row decided from the list, which serves no hash for it.",
+      "seed": [{ "propose": "The server room door code is 4471", "sensitivity": "high" }],
+      "decision": "reject",
+      "by": "reviewer",
+      "hash": "listed",
+      "code": "hash_required",
+      "replayed": "hash_required",
+      "pending": 1
+    },
+    {
+      "key": "alarm_code",
+      "about": "A high row decided with the hash of its full read.",
+      "seed": [{ "propose": "The alarm panel code is 9026", "sensitivity": "high" }],
+      "decision": "reject",
+      "by": "reviewer",
+      "hash": "read",
+      "code": "",
+      "replayed": "not_proposed",
+      "pending": 0
+    },
+    {
+      "key": "visitor_wifi",
+      "about": "A proposal written with no token, on a server that requires none: no proposer is recorded.",
+      "seed": [{ "propose": "The visitor network resets every Sunday night", "as": "nobody" }],
+      "decision": "accept",
+      "by": "reviewer",
+      "hash": "read",
+      "code": "proposer_unknown",
+      "replayed": "proposer_unknown",
+      "pending": 1
+    },
+    {
+      "key": "refund_window",
+      "about": "An acceptance of a key a required suite covers, with no results recorded for its text.",
+      "seed": [
+        { "require": "refunds", "as": "triage_bot" },
+        { "propose": "Refunds are accepted for 30 days after delivery" }
+      ],
+      "decision": "accept",
+      "by": "reviewer",
+      "hash": "read",
+      "code": "checks_required",
+      "replayed": "checks_required",
+      "pending": 1
+    },
+    {
+      "key": "evidence_backed",
+      "about": "A proposal two graded runs relied on: the listing advises the acceptance and the thresholds it serves back the reason.",
+      "seed": [
+        { "propose": "Expense reports are due by the fifth working day" },
+        { "graded": "pass", "runs": 2 }
+      ],
+      "listed": {
+        "reviewer": { "ready": "accept", "advice": "accept", "reasons": ["policy_ready"] }
+      },
+      "decision": "accept",
+      "by": "reviewer",
+      "hash": "read",
+      "code": "",
+      "replayed": "not_proposed",
+      "pending": 0
+    },
+    {
+      "key": "graded_outside_scope",
+      "about": "A proposal filed under one user, of a key a required suite covers, with graded runs under no user: a token narrowed to that user lists the proposal with no graded count and no suite state.",
+      "seed": [
+        { "require": "laptops", "as": "triage_bot" },
+        { "propose": "Laptops are replaced every four years", "user_id": "user-n" },
+        { "graded": "pass", "runs": 2 }
+      ],
+      "listed": {
+        "reviewer": { "advice": "", "reasons": ["policy_ready", "checks_required"] },
+        "narrowed": {
+          "graded_passes": 0,
+          "ready": "",
+          "checks": null,
+          "advice": "",
+          "reasons": ["untested"]
+        }
+      },
+      "decision": "reject",
+      "by": "reviewer",
+      "hash": "listed",
+      "code": "",
+      "replayed": "not_proposed",
+      "pending": 0
+    },
+    {
+      "key": "contradiction_outside_scope",
+      "about": "A proposal filed under one user that a fact under no user contradicts: a token narrowed to that user lists the proposal and no contradiction.",
+      "needs": "clickhouse_conflict_write",
+      "seed": [
+        { "propose": "The archive room is unlocked on weekdays", "user_id": "user-n" },
+        { "conflict": "archive_access_rule", "value": "Only facilities staff hold a key to the basement store" }
+      ],
+      "listed": {
+        "reviewer": {
+          "conflict_with": "some",
+          "advice": "",
+          "reasons": ["contradicts_fact", "untested"]
+        },
+        "narrowed": { "conflict_with": [], "advice": "", "reasons": ["untested"] }
+      },
+      "decision": "reject",
+      "by": "reviewer",
+      "hash": "listed",
+      "code": "",
+      "replayed": "not_proposed",
+      "pending": 0
+    }
+  ],
+  "recommendation_fields": {
+    "change": "what happens to a proposal with a served opinion: `edit`, the writer proposes other text under the key; `guide`, the namespace's guide gets a new revision; `none`, nothing, and the model step runs again. `reader` has no opinion: the proposal states a conversation as its source and is listed by a person who cannot read that conversation",
+    "expect": "what is served after the change. `withheld`: the reason of the proposal's entry in `opinions.withheld` of `curator.status`, which lists no verdict for it. `served`: `curator.status` lists the verdict it listed before. `advice`: the proposal's `advice` in `memory.proposals`. `advice_reason`: a code its `advice_reasons` hold. `set_aside`: its `graded_set_aside`, the graded runs that relied on the earlier text. `source_state` and `refs`: the `state` of its `source` and the number of its `refs`, as the reader is served them. `calls`: the model calls made after the change"
+  },
+  "recommendations": [
+    {
+      "id": "edit_withholds",
+      "about": "An opinion on a proposal whose writer then proposes other text: no verdict is served, the entry says the text changed, and the graded runs of the earlier text no longer advise an acceptance.",
+      "change": "edit",
+      "expect": {
+        "withheld": "proposal_changed",
+        "advice": "",
+        "advice_reason": "proposal_changed",
+        "set_aside": 2,
+        "calls": 0
+      }
+    },
+    {
+      "id": "guide_withholds",
+      "about": "An opinion given under a revision of the guide the namespace no longer has: no verdict is served, and the entry says the guide changed, not the text.",
+      "change": "guide",
+      "expect": { "withheld": "evidence_changed", "calls": 0 }
+    },
+    {
+      "id": "unchanged_reuses",
+      "about": "An opinion on a proposal whose text and guide are the ones the model read: the model step asks nothing again and the stored verdict is served.",
+      "change": "none",
+      "expect": { "served": true, "calls": 0 }
+    },
+    {
+      "id": "unreadable_source",
+      "about": "A proposal that states a conversation as its source, listed by a person who cannot read that conversation: the answer says only that the source is unavailable, as it does for a deleted one.",
+      "change": "reader",
+      "expect": {
+        "source_state": "unavailable",
+        "refs": 0,
+        "advice_reason": "source_unavailable",
+        "calls": 0
+      }
+    }
+  ]
+}

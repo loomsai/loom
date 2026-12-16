@@ -28,7 +28,9 @@ NOW = datetime(2025, 1, 1, tzinfo=UTC)
 
 def title(uri="gdrive:file#native", when=NOW):
     proof = SimpleNamespace(mirrored=True, check=AsyncMock(), fresh=lambda: True)
-    return source_titles.Title(uri, "Mirror title", "markdown", "gdrive", "r1", 17, 0, when, proof)
+    return source_titles.Title(
+        uri, "Mirror title", "markdown", "gdrive", "r1", 17, 0, when, proof, ("acl-m", uri)
+    )
 
 
 def ordinary(uri="https://example.com/ordinary", when=NOW):
@@ -68,7 +70,9 @@ def world(monkeypatch):
         events.append("prepare")
         return plan
 
-    async def inspect(_input):
+    async def inspect(_input, *, checks):
+        # A namespace of copies served per reader runs no document check.
+        assert checks is not plan.marked
         events.append("ordinary")
         return report
 

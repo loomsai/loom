@@ -1,0 +1,26 @@
+{
+  "contract": 1,
+  "task": {
+    "case_id": "example/dev/rollout/norvale",
+    "arm": "loom",
+    "request": "Write the release note line for the norvale rollout: its window, its owner and the state of its checklist.",
+    "scope": { "team": "tides" },
+    "asks": [
+      { "id": "norvale window", "line": "the rollout window of norvale" },
+      { "id": "norvale owner", "line": "the team that owns the norvale rollout" },
+      { "id": "norvale checklist", "line": "the state of the norvale rollout checklist" }
+    ]
+  },
+  "endpoint": {
+    "base_url": "http://127.0.0.1:7777",
+    "org": "example-org",
+    "run_id": "run-0001",
+    "namespace": "team-tides",
+    "namespaces": ["docs-tides", "docs-shared"],
+    "ops": ["memory.search", "knowledge.search"],
+    "fields": { "knowledge.search": { "top_k": 5 } },
+    "agent": "release-notes",
+    "mcp_url": "http://127.0.0.1:7777/mcp"
+  },
+  "budget": { "max_seconds": 60, "max_calls": 4 }
+}

@@ -10,6 +10,13 @@ from unittest.mock import AsyncMock
 import pytest
 
 from server.core import lease_writes as writes
+from tests.unit.claims_fake import keys_one_by_one
+
+
+@pytest.fixture(autouse=True)
+def _keys_one_by_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The multi-key tests here stub `leases.take`; a one-key fence takes no wave."""
+    keys_one_by_one(monkeypatch)
 
 
 @pytest.mark.asyncio
@@ -22,7 +29,7 @@ async def test_fence_retains_only_uncertain_holder(
     def expire() -> None:
         state.expired = True
 
-    lease = SimpleNamespace(let_expire=expire)
+    lease = SimpleNamespace(name="scope", let_expire=expire)
     take = AsyncMock(return_value=lease)
     release = AsyncMock()
     monkeypatch.setattr(writes.leases, "take", take)
@@ -244,7 +251,7 @@ async def test_fence_deadline_is_typed_and_preserves_unknown_outcome(monkeypatch
 
     from server.core.errors import BackendUnavailableError
 
-    lease = SimpleNamespace(let_expire=Mock())
+    lease = SimpleNamespace(name="key", let_expire=Mock())
     release = AsyncMock()
     monkeypatch.setattr(writes.leases, "take", AsyncMock(return_value=lease))
     monkeypatch.setattr(writes.leases, "release_shielded", release)
@@ -264,7 +271,7 @@ async def test_fence_deadline_is_typed_and_preserves_unknown_outcome(monkeypatch
 async def test_inner_timeout_keeps_its_original_error(monkeypatch):
     from unittest.mock import Mock
 
-    lease = SimpleNamespace(let_expire=Mock())
+    lease = SimpleNamespace(name="key", let_expire=Mock())
     release = AsyncMock()
     monkeypatch.setattr(writes.leases, "take", AsyncMock(return_value=lease))
     monkeypatch.setattr(writes.leases, "release_shielded", release)
@@ -574,3 +581,350 @@ async def test_backend_failure_cleanup_finishes_before_caller_cancellation(
         finish_release.set()
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+# What a fence refusal and a lease left to expire say in the logs.
+
+_TAKE_FREE = writes.leases.take_free  # before the module's fixture stubs it
+
+
+def _fence(scope: str, stripe: int) -> str:
+    import hashlib
+
+    return f"memory_refusal/{hashlib.sha256(scope.encode()).hexdigest()}/{stripe}"
+
+
+def _short(name: str) -> str:
+    digest, stripe = name.split("/")[1:]
+    return f"{digest[:8]}/{stripe}"
+
+
+def test_a_fence_id_is_a_digest_prefix_and_never_a_plain_name() -> None:
+    name = _fence("org", 7)
+    assert writes.fence_id(name) == _short(name)
+    assert writes.fence_id("definition.writer/acme") == ""
+    assert writes.fence_id("memory_refusal/not-a-digest/3") == ""
+
+
+def test_a_gate_fence_id_names_the_gate() -> None:
+    from server.memory.store import refusals
+
+    scope = refusals._scope("user_id", "acme", "-")
+    gate = refusals._gate(scope)
+    assert writes.fence_id(gate) == f"{_fence(scope, 0).split('/')[1][:8]}/gate"
+    assert writes.fence_id("memory_gate/acme") == ""
+
+
+@pytest.mark.asyncio
+async def test_a_busy_fence_names_the_key_found_busy(monkeypatch) -> None:
+    from tests.unit.claims_fake import FakeLockTable
+
+    store = FakeLockTable()
+    a, b = _fence("org", 1), _fence("ns", 1)
+    store.seed(b, "another-writer")
+    monkeypatch.setattr(writes.leases, "take_free", _TAKE_FREE)
+    with pytest.raises(writes.FenceUnavailableError) as wave:  # take_free's LeaseBusy
+        async with writes.fenced_many([a, b], ch=store):
+            pytest.fail("a busy key was admitted")
+    assert (wave.value.kind, wave.value.fence) == ("busy", _short(b))
+    with pytest.raises(writes.FenceUnavailableError) as alone:  # a take that returned None
+        async with writes.fenced_many([b], ch=store):
+            pytest.fail("a busy key was admitted")
+    assert (alone.value.kind, alone.value.fence) == ("busy", _short(b))
+
+
+@pytest.mark.asyncio
+async def test_an_admission_past_its_wait_names_the_last_busy_fence(monkeypatch) -> None:
+    elapsed = 0.0
+
+    async def pause(delay):
+        nonlocal elapsed
+        elapsed += delay
+
+    name = _fence("org", 4)
+    monkeypatch.setattr(writes.leases, "take", AsyncMock(return_value=None))
+    monkeypatch.setattr(writes, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    monkeypatch.setattr(writes.asyncio, "sleep", pause)
+    with pytest.raises(writes.FenceUnavailableError) as failed:
+        async with writes.fenced_many([name], wait_s=0.25):
+            pytest.fail("a busy holder was admitted")
+    assert (failed.value.kind, failed.value.fence) == ("admission_deadline", _short(name))
+    monkeypatch.setattr(writes.leases, "take", AsyncMock(return_value=None))
+    with pytest.raises(writes.FenceUnavailableError) as busy:
+        async with writes.fenced_many([name], wait_s=0):
+            pytest.fail("a busy holder was admitted")
+    assert (busy.value.kind, busy.value.fence) == ("busy", _short(name))
+
+
+@pytest.mark.asyncio
+async def test_a_busy_take_that_uses_up_the_wait_is_an_admission_deadline(monkeypatch) -> None:
+    elapsed = 0.0
+    attempts = 0
+
+    async def take(*_args, **_kw):
+        nonlocal elapsed, attempts
+        attempts += 1
+        elapsed += 0.3
+        return None
+
+    name = _fence("org", 6)
+    monkeypatch.setattr(writes.leases, "take", take)
+    monkeypatch.setattr(writes, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    sleep = AsyncMock()
+    monkeypatch.setattr(writes.asyncio, "sleep", sleep)
+    with pytest.raises(writes.FenceUnavailableError) as failed:
+        async with writes.fenced_many([name], wait_s=0.25):
+            pytest.fail("a busy holder was admitted")
+    assert (failed.value.kind, failed.value.fence) == ("admission_deadline", _short(name))
+    assert attempts == 1
+    sleep.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_the_admission_deadline_names_the_last_busy_fence(monkeypatch) -> None:
+    name = _fence("org", 5)
+    attempts = 0
+
+    async def take(*_args, **_kw):
+        nonlocal attempts
+        attempts += 1
+        return None
+
+    deadlines = []
+    timeout_at = asyncio.timeout_at
+
+    def deadline(when):
+        deadlines.append(timeout_at(when))
+        return deadlines[-1]
+
+    async def pause(delay):
+        deadlines[0].reschedule(asyncio.get_running_loop().time())
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(writes.asyncio, "timeout_at", deadline)
+    monkeypatch.setattr(writes.leases, "take", take)
+    monkeypatch.setattr(writes.asyncio, "sleep", pause)
+    with pytest.raises(writes.FenceUnavailableError) as failed:
+        async with writes.fenced_many([name], wait_s=60):
+            pytest.fail("a busy holder was admitted")
+    assert (failed.value.kind, failed.value.fence) == ("admission_deadline", _short(name))
+    assert attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_an_expired_write_lease_is_its_own_kind(monkeypatch) -> None:
+    lease = SimpleNamespace(name="key", let_expire=lambda: None)
+    monkeypatch.setattr(writes.leases, "take", AsyncMock(return_value=lease))
+    monkeypatch.setattr(writes.leases, "release_shielded", AsyncMock())
+    monkeypatch.setattr(writes.leases, "work_left", lambda *args: 0.0)
+    with pytest.raises(writes.FenceUnavailableError) as failed:
+        async with writes.fenced_many(["key"]):
+            pytest.fail("an expired lease was admitted")
+    assert failed.value.kind == "lease_expired"
+
+
+@pytest.mark.asyncio
+async def test_counting_admission_records_each_send_it_gathers(monkeypatch) -> None:
+    from server.core import leases
+
+    elapsed = 0.0
+    busy_once = {"a": True}
+
+    async def take(name, **_kw):
+        if busy_once.pop(name, False):
+            return None
+        if name == "down":
+            raise leases.LeaseUnavailable("the lease store did not answer", operation=name)
+        return SimpleNamespace(name=name, let_expire=lambda: None)
+
+    async def pause(delay):
+        nonlocal elapsed
+        elapsed += delay
+
+    monkeypatch.setattr(writes.leases, "take", take)
+    monkeypatch.setattr(writes.leases, "release_shielded", AsyncMock())
+    monkeypatch.setattr(writes.leases, "work_left", lambda *args: 24.0)
+    monkeypatch.setattr(writes, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    monkeypatch.setattr(writes.asyncio, "sleep", pause)
+    a = _fence("org", 2)
+    busy_once[a] = True
+
+    async def send(name: str) -> None:
+        async with writes.fenced_many([name], wait_s=5):
+            pass
+
+    async with writes.fenced_many(["outside"], wait_s=5):
+        pass  # no list set: nothing recorded, nothing raised
+    with writes.counting_admission() as waits:
+        await asyncio.gather(send(a), send("b"))
+        with pytest.raises(leases.LeaseUnavailable):
+            await send("down")
+    # b's, a's after one busy take, and the one the lease store did not answer
+    assert sorted(waits, key=lambda w: w[1]) == [
+        (0.0, ""),
+        (0.0, ""),
+        (pytest.approx(0.1), _short(a)),
+    ]
+    assert writes._admissions.get() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["take", "read", "wave_insert"])
+async def test_a_lease_store_refusal_logs_its_fence_id_and_not_its_name(monkeypatch, where):
+    from server.core import leases
+    from tests.unit.claims_fake import FakeLockTable
+
+    class Store(FakeLockTable):
+        async def query_all(self, sql, params=None):
+            if where == "read" and "WHERE name IN" in sql:
+                raise RuntimeError("Code: 999. Coordination error: connection loss")
+            return await super().query_all(sql, params)
+
+        async def execute(self, sql, params=None, **kw):
+            if sql.startswith("INSERT") and (where == "take") != ("arrayJoin" in sql):
+                raise RuntimeError("Code: 999. Coordination error: connection loss")
+            return await super().execute(sql, params, **kw)
+
+    monkeypatch.setattr(writes.leases, "take_free", _TAKE_FREE)
+    names = [_fence("org", 3)] if where == "take" else [_fence("org", 3), _fence("ns", 3)]
+    with pytest.raises(leases.LeaseUnavailable) as failed:
+        async with writes.fenced_many(names, ch=Store()):
+            pytest.fail("an unanswered take was admitted")
+    cause = writes.cause_summary(failed.value)
+    assert cause == f"LeaseUnavailable status 503 kind=lease_store fence={_short(names[0])}"
+    assert names[0].split("/")[1] not in cause and "operation=" not in cause
+    plain = leases.LeaseUnavailable("x", operation="definition.writer/acme")
+    assert writes.cause_summary(plain) == "LeaseUnavailable status 503 kind=lease_store fence="
+
+
+def test_a_loom_error_logs_its_operation_unless_it_names_a_lease() -> None:
+    from server.core.errors import BackendUnavailableError
+
+    deadline = BackendUnavailableError("x", operation="leased_write")
+    assert writes.cause_summary(deadline).endswith(" operation=leased_write")
+    assert "operation" not in writes.cause_summary(BackendUnavailableError("x"))
+    claim = BackendUnavailableError("x", operation="definition.writer/acme")
+    assert "acme" not in writes.cause_summary(claim)
+
+
+@pytest.mark.asyncio
+async def test_admission_does_not_retry_an_unanswered_lease_store(monkeypatch) -> None:
+    from server.core import leases
+    from tests.unit.claims_fake import FakeLockTable
+
+    store = FakeLockTable()
+    store.down = True
+    names = [_fence("org", 6), _fence("ns", 6)]
+    monkeypatch.setattr(writes.leases, "take_free", _TAKE_FREE)
+    sleep = AsyncMock()
+    monkeypatch.setattr(writes.asyncio, "sleep", sleep)
+    with pytest.raises(leases.LeaseUnavailable):
+        async with writes.fenced_many(names, ch=store, wait_s=60):
+            pytest.fail("an unanswered take was admitted")
+    assert len(store.sql) == 1 and "WHERE name IN" in store.sql[0]  # one read, no retry
+    sleep.assert_not_awaited()
+    assert store.keys == {}
+
+
+@pytest.mark.asyncio
+async def test_a_take_whose_release_failed_leaves_its_key_busy(monkeypatch) -> None:
+    from server.core import leases
+    from tests.unit.claims_fake import FakeLockTable
+
+    class Store(FakeLockTable):
+        async def execute(self, sql, params=None, **kw):
+            if "DELETE" not in sql:  # the insert lands, unanswered; the release fails
+                await super().execute(sql, params, **kw)
+            raise RuntimeError("Code: 999. Coordination error: operation timeout")
+
+    store = Store()
+    names = [_fence("org", 8), _fence("ns", 8)]
+    monkeypatch.setattr(writes.leases, "take_free", _TAKE_FREE)
+    with pytest.raises(leases.LeaseUnavailable):
+        async with writes.fenced_many(names, ch=store):
+            pytest.fail("an unanswered take was admitted")
+    assert set(store.keys) == set(names)  # left to its TTL
+    store.execute = FakeLockTable.execute.__get__(store)  # type: ignore[method-assign]
+    with pytest.raises(writes.FenceUnavailableError) as busy:
+        async with writes.fenced_many(names, ch=store):
+            pytest.fail("a key left held was admitted")
+    assert busy.value.kind == "busy" and busy.value.fence in {_short(n) for n in names}
+
+
+def _named_leases(monkeypatch) -> list[SimpleNamespace]:
+    from unittest.mock import Mock
+
+    made: list[SimpleNamespace] = []
+
+    async def take(name, **_kw):
+        made.append(SimpleNamespace(name=name, let_expire=Mock()))
+        return made[-1]
+
+    monkeypatch.setattr(writes.leases, "take", take)
+    monkeypatch.setattr(writes.leases, "release_shielded", AsyncMock())
+    monkeypatch.setattr(writes.leases, "work_left", lambda *args: 24.0)
+    return made
+
+
+def _late() -> BaseException:
+    from server.core.ch import LateSendError
+
+    return LateSendError("rmt carry: a write to loom.memory reached the server too late; retry")
+
+
+def _refused() -> BaseException:
+    from clickhouse_connect.driver.exceptions import DatabaseError
+
+    return DatabaseError("Code: 241. DB::Exception: Memory limit exceeded. (MEMORY_LIMIT_EXCEEDED)")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "cause"),
+    [
+        (_late, "LateSendError status 503"),
+        (lambda: TimeoutError("insert outcome unknown"), "TimeoutError"),
+        (_refused, "DatabaseError code 241"),
+        (asyncio.CancelledError, "CancelledError"),
+    ],
+)
+async def test_an_uncertain_send_logs_the_fences_it_leaves_to_expire(
+    monkeypatch, caplog, error, cause
+) -> None:
+    import logging
+
+    made = _named_leases(monkeypatch)
+    names = [_fence("org", 9), _fence("ns", 9), "memory_insert/acme/k"]
+    failure = error()
+    with caplog.at_level(logging.WARNING, logger=writes.__name__):
+        with pytest.raises(type(failure)):
+            async with writes.fenced_many(names) as mark:
+                mark(True)
+                raise failure
+    lines = [r.getMessage() for r in caplog.records if "left to expire" in r.getMessage()]
+    assert len(lines) == 1
+    line = lines[0]
+    assert line.startswith(
+        f"lease_writes: fences left to expire: fences=3 ids={_short(names[0])},{_short(names[1])}"
+        " held_s="
+    )
+    assert " ttl_s=" in line and line.endswith(f" cause={cause}")
+    assert "acme" not in line
+    assert all(lease.let_expire.called for lease in made)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marked", ["never", "cleared"])
+async def test_a_send_that_is_not_uncertain_logs_no_fences_left(monkeypatch, caplog, marked):
+    import logging
+
+    made = _named_leases(monkeypatch)
+    with caplog.at_level(logging.WARNING, logger=writes.__name__):
+        with pytest.raises(TimeoutError):
+            async with writes.fenced_many([_fence("org", 10)]) as mark:
+                if marked == "cleared":
+                    mark(True)
+                    mark(False)
+                raise TimeoutError("after the send's answer")
+    assert "left to expire" not in caplog.text
+    assert not any(lease.let_expire.called for lease in made)

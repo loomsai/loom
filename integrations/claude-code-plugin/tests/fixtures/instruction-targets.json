@@ -1,0 +1,58 @@
+{
+  "cases": [
+    {
+      "name": "codex reads the override file",
+      "files": { "AGENTS.override.md": "# Local overrides\n" },
+      "client": "codex",
+      "target": "AGENTS.override.md"
+    },
+    {
+      "name": "claude-code never reads the override file",
+      "files": { "AGENTS.override.md": "# Local overrides\n" },
+      "client": "claude-code",
+      "target": "AGENTS.md"
+    },
+    {
+      "name": "codex prefers the override file to AGENTS.md",
+      "files": { "AGENTS.md": "# App\n", "AGENTS.override.md": "# Local overrides\n" },
+      "client": "codex",
+      "target": "AGENTS.override.md"
+    },
+    {
+      "name": "codex in a bare repository",
+      "files": {},
+      "client": "codex",
+      "target": "AGENTS.md"
+    },
+    {
+      "name": "claude-code in a bare repository",
+      "files": {},
+      "client": "claude-code",
+      "target": "AGENTS.md"
+    },
+    {
+      "name": "an empty CLAUDE.md is still chosen",
+      "files": { "CLAUDE.md": "" },
+      "client": "claude-code",
+      "target": "CLAUDE.md"
+    },
+    {
+      "name": "a CLAUDE.md that imports AGENTS.md",
+      "files": { "CLAUDE.md": "@AGENTS.md\n\nUse the Makefile.\n", "AGENTS.md": "# App\n\nRun make check.\n" },
+      "client": "claude-code",
+      "target": "AGENTS.md"
+    },
+    {
+      "name": "a standalone CLAUDE.md",
+      "files": { "CLAUDE.md": "# App\n\nRun make check.\n", "AGENTS.md": "# App\n" },
+      "client": "claude-code",
+      "target": "CLAUDE.md"
+    },
+    {
+      "name": ".claude/CLAUDE.md alone",
+      "files": { ".claude/CLAUDE.md": "# App\n\nRun make check.\n" },
+      "client": "claude-code",
+      "target": ".claude/CLAUDE.md"
+    }
+  ]
+}

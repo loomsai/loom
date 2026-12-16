@@ -7,6 +7,7 @@ import re
 import pytest
 
 from scripts.codegen import docs_reference as gen
+from server.operations.toolsets import CURATED_TOOLSETS, curated_roster
 
 PAGES = sorted(p for p in gen.REFERENCE.glob("*.md") if gen.REGION.search(p.read_text()))
 
@@ -40,12 +41,6 @@ def test_every_group_field_page_is_current() -> None:
     assert not stale, f"stale field pages {stale}: run {gen.COMMAND}"
 
 
-def test_llms_txt_is_current() -> None:
-    assert gen.LLMS_TXT.read_text(encoding="utf-8") == gen.render_llms_txt(), (
-        f"llms.txt is stale: run {gen.COMMAND}"
-    )
-
-
 def test_listed_under_all_column_matches_the_mcp_listing(monkeypatch) -> None:
     from server.operations import registry
     from server.operations.toolsets import _MCP_HIDDEN_OPS, SYNTHETIC_TOOL_OPS
@@ -60,6 +55,30 @@ def test_listed_under_all_column_matches_the_mcp_listing(monkeypatch) -> None:
         if gen._listed_under_all(op) != (op.name in listed)
     ]
     assert not wrong, wrong
+
+
+def _tabled_ops(cell: str) -> set[str]:
+    """The ops a reference cell names: `memory.set/update` is two ops of one family, and
+    a bare `grep` after `code.search` is one more op of the family named before it."""
+    ops: set[str] = set()
+    family = ""
+    for span in re.findall(r"`([^`]+)`", cell):
+        head, *leaves = span.split("/")
+        if "." in head:
+            family = head.rsplit(".", 1)[0]
+            ops.add(head)
+        else:
+            ops.add(f"{family}.{head}")
+        ops.update(f"{family}.{leaf}" for leaf in leaves)
+    return ops
+
+
+@pytest.mark.parametrize("toolset", sorted(CURATED_TOOLSETS))
+def test_the_mcp_reference_names_every_op_each_curated_roster_lists(toolset: str) -> None:
+    page = (gen.REFERENCE / "mcp.md").read_text(encoding="utf-8")
+    rows = dict(re.findall(r"^\| `(\w+)`\s*\|([^|]*)\|", page, re.MULTILINE))
+    missing = curated_roster(toolset, code_tools=False) - _tabled_ops(rows[toolset])
+    assert not missing, f"docs/reference/mcp.md: the `{toolset}` row leaves out {sorted(missing)}"
 
 
 def test_status_switches_list_what_loads_false_not_what_is_declared_false(monkeypatch) -> None:
@@ -101,21 +120,127 @@ def test_status_ops_lists_each_experimental_op_once_and_counts_the_rest() -> Non
     assert rendered[0] == f"{total} operations, {len(listed)} of them experimental."
 
 
-def test_llms_txt_puts_install_faq_and_contributor_pages_where_readers_expect() -> None:
-    text = gen.render_llms_txt()
-    sections = [line for line in text.splitlines() if line.startswith("## ")]
-    # Contributor pages are last, in the section the llms.txt format lets a reader skip.
-    assert sections[-1] == "## Optional"
-    # What Loom is for leads: an agent that cuts the file short still reads it.
-    assert sections[:4] == [
-        "## Getting started",
-        "## Use cases",
-        "## FAQ and glossary",
-        "## Concepts",
-    ]
-    assert "## Development" not in sections
-    getting_started = text.split("## Getting started\n", 1)[1].split("\n## ", 1)[0]
-    entries = [line for line in getting_started.splitlines() if line.startswith("- [")]
-    # The plugin-free install route closes Getting started, after the section's own pages.
-    assert entries[-1].startswith("- [Install Loom as an MCP server](llms-install.md): ")
-    assert "docs/development/" in text.split("## Optional\n", 1)[1]
+def _address_lines() -> dict[str, str]:
+    """Each op's address line on its group page: the line that names its route and tool."""
+    lines: dict[str, str] = {}
+    for text in gen.render_group_pages().values():
+        for m in re.finditer(r"^`POST /v1/(?P<op>[a-z0-9_.]+)` · .*$", text, re.MULTILINE):
+            lines[m.group("op")] = m.group(0)
+    return lines
+
+
+def _mcp_serves_somewhere(op) -> bool:
+    """Whether `tools/call` answers the op on some connection: any op MCP does not hide,
+    a hidden one where the upload switch serves it, and a hidden read of the assistant
+    toolset. Asked of the functions the transport calls, not of the generator."""
+    from server.operations.toolsets import MCP_ASSISTANT_OPS, hidden_from_mcp
+
+    if not hidden_from_mcp(op.name, code_upload_tools=True):
+        return True
+    return op.name in MCP_ASSISTANT_OPS and op.read_only
+
+
+def test_no_mcp_tool_is_named_for_an_op_mcp_does_not_serve() -> None:
+    """A line that carries `loom_<op>` for an op `tools/call` refuses on every connection
+    sends a reader to a tool that does not exist; the index marks the same ops `hidden`."""
+    from server.operations import registry
+    from server.operations.toolsets import _MCP_HIDDEN_OPS
+
+    lines = _address_lines()
+    assert set(lines) == {op.name for op in registry.ALL_OPERATIONS}
+    unserved = [op for op in registry.ALL_OPERATIONS if not _mcp_serves_somewhere(op)]
+    assert unserved, "the registry has ops MCP hides everywhere"
+    for op in registry.ALL_OPERATIONS:
+        line = lines[op.name]
+        if op in unserved:
+            assert " · not served over MCP · " in line and "loom_" not in line, line
+        else:
+            assert f" · MCP `{op.mcp_tool_name}`" in line and "not served" not in line, line
+
+    index = gen.render_operations()
+    for op in registry.ALL_OPERATIONS:
+        row = next(r for r in index.splitlines() if r.startswith(f"| [`{op.name}`]("))
+        cell = row.split(" | ")[-2]
+        assert (cell == "hidden") == (op.name in _MCP_HIDDEN_OPS), row
+        assert cell in {"yes", "no", "hidden"}, row
+    for intro in (index, gen.render_group("memory", gen._op_groups()["memory"])):
+        assert "and, unless its line says otherwise, as the MCP tool `loom_<op>`" in intro
+
+
+def test_an_op_served_in_one_place_names_the_place() -> None:
+    """A hidden op one kind of connection serves names that connection: a bare tool name
+    reads as a tool every connection calls, and no tool name as one none does."""
+    from server.operations import registry
+    from server.operations.toolsets import _MCP_HIDDEN_OPS
+    from server.settings import Settings
+
+    lines = _address_lines()
+    assistant = " on the `assistant` toolset only · "
+    upload = " where `LOOM_MCP_CODE_UPLOAD_TOOLS` is set · "
+    assert "mcp_code_upload_tools" in Settings.model_fields  # the switch the line names
+    assert f"MCP `loom_memory_search`{assistant}" in lines["memory.search"]
+    # Callable by name on every listing: the plain address, as any op MCP serves.
+    assert "MCP `loom_knowledge_search` · " in lines["knowledge.search"]
+    assert f"MCP `loom_code_scip_ingest`{upload}" in lines["code.scip_ingest"]
+    assert f"MCP `loom_code_scip_status`{upload}" in lines["code.scip_status"]
+    for op in registry.ALL_OPERATIONS:
+        line = lines[op.name]
+        one_place = op.name in _MCP_HIDDEN_OPS and _mcp_serves_somewhere(op)
+        assert one_place == (assistant in line or upload in line), line
+        # The place says where the op is listed too: no second clause about `all`.
+        assert not (op.name in _MCP_HIDDEN_OPS and "not listed under" in line), line
+
+
+def _option(*spellings: str, action: str = "_StoreAction") -> dict:
+    return {"option_strings": list(spellings), "dest": "x", "action": action, "metavar": None}
+
+
+def _positional(dest: str, metavar: object = None) -> dict:
+    return {"option_strings": [], "dest": dest, "action": "_StoreAction", "metavar": metavar}
+
+
+def test_cli_flags_leave_out_every_help_option() -> None:
+    """A parser with its own help action (`loom call`) lists no `--help` either."""
+    node = {"arguments": [_option("-h", "--help", action="_CallHelp"), _option("--namespace")]}
+    assert gen._flags(node) == "`--namespace`"
+
+
+@pytest.mark.parametrize(
+    ("argument", "cell"),
+    [
+        (_positional("key", "KEY"), "`<KEY>`"),
+        # A pipe in a name would end the table cell.
+        (_positional("ref", "EVENT_ID|MEMORY_KEY"), "`<EVENT_ID\\|MEMORY_KEY>`"),
+        # argparse takes a tuple of names for `nargs=2`; the snapshot holds it as a list.
+        (_positional("pair", ["A", "B"]), "`<pair>`"),
+    ],
+)
+def test_cli_flags_name_a_positional(argument: dict, cell: str) -> None:
+    assert gen._flags({"arguments": [argument]}) == cell
+
+
+def test_cli_flags_end_with_the_fields_of_the_op_a_command_declares() -> None:
+    arguments = [_option("--namespace"), _option("--json")]
+    plain = gen._flags({"arguments": arguments})
+    assert plain == "`--namespace`, `--json`"
+    assert gen._flags({"arguments": arguments, "defaults": {"command": "list"}}) == plain
+    declared = {"arguments": arguments, "defaults": {"tokens_op": "knowledge.reports.list"}}
+    assert gen._flags(declared) == (
+        f"{plain}, `name=value` [fields](#operation-fields) of `knowledge.reports.list`"
+    )
+    assert gen.CLI_FIELDS_ANCHOR == "#operation-fields"
+
+
+@pytest.mark.parametrize(
+    ("spellings", "shown"),
+    [
+        (("--yes", "-y"), "`--yes`"),
+        (("-o", "--output"), "`--output`"),
+        (("--server-url", "--server"), "`--server`"),
+        (("-l",), "`-l`"),
+    ],
+)
+def test_cli_flags_show_the_long_spelling(spellings: tuple[str, ...], shown: str) -> None:
+    """An option is listed by its last long spelling, and by a short one only when it
+    has no other."""
+    assert gen._flags({"arguments": [_option(*spellings)]}) == shown

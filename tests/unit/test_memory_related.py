@@ -39,7 +39,9 @@ async def test_returns_hits_ranked_by_overlap(
         _row(key="qux", overlap=1, shared=["module-foo"]),
     ]
 
-    async def fake_find(identity, memory_key, *, top_k, min_overlap, ch=None, scope=None):
+    async def fake_find(
+        identity, memory_key, *, top_k, min_overlap, groups=None, ch=None, scope=None
+    ):
         assert memory_key == "src"
         assert top_k == 10
         assert min_overlap == 1
@@ -148,7 +150,9 @@ async def test_min_overlap_passed_through(
 
     seen = {}
 
-    async def fake_find(identity, memory_key, *, top_k, min_overlap, ch=None, scope=None):
+    async def fake_find(
+        identity, memory_key, *, top_k, min_overlap, groups=None, ch=None, scope=None
+    ):
         seen["top_k"] = top_k
         seen["min_overlap"] = min_overlap
         return (["kafka"], [_row(key="bar", overlap=2, shared=["kafka", "x"])])
@@ -209,3 +213,59 @@ async def test_operation_registered_with_viewer_role() -> None:
     assert op.required_role == Role.VIEWER
     assert op.idempotent is True
     assert op.audit is False
+
+
+@pytest.mark.asyncio
+async def test_a_cluster_counts_once_and_a_hidden_entity_shares_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The source names `tom` and `thomas`, which the map joins, and `misc`, which a
+    person hides: the scan gets one group for the cluster, with its other stored name,
+    and none for `misc`. Fails when each name is its own group or `misc` is matched."""
+    from datetime import UTC, datetime
+
+    from server.memory import store as memory_repo
+    from server.memory.api.models_graph import MemoryRelatedInput
+    from server.memory.app import identity as identity_app
+    from server.memory.app.dedup import handle_memory_related
+    from server.memory.domain.entity_identity import (
+        Decision,
+        Facts,
+        MapRow,
+        clusters,
+        decisions,
+    )
+
+    hide = Decision("d1", "not_entity", "misc", "", "", "admin", datetime(2026, 1, 1, tzinfo=UTC))
+    facts = Facts(
+        forward={"tom": MapRow("tom", "thomas"), "tommy": MapRow("tommy", "thomas")},
+        decisions=decisions([hide]),
+    )
+    names = ["misc", "thomas", "tom", "tommy"]
+
+    async def fake_resolve(org, namespace, asked, **_kw):
+        return identity_app.EntityIdentity(
+            org,
+            namespace,
+            asked=tuple(asked),
+            facts=facts,
+            by_name=clusters(facts, names),
+            read=frozenset(names),
+        )
+
+    seen: dict[str, Any] = {}
+
+    async def fake_find(identity, memory_key, *, top_k, min_overlap, groups, ch=None, scope=None):
+        seen["groups"] = await groups(["tom", "thomas", "misc"])
+        return (["tom", "thomas", "misc"], [_row(key="bar", overlap=1, shared=["tommy"])])
+
+    monkeypatch.setattr(identity_app, "resolve", fake_resolve)
+    monkeypatch.setattr(memory_repo, "find_related_by_entities", fake_find)
+    out = await handle_memory_related(
+        MemoryRelatedInput(org="o", namespace="n", agent="a", memory_key="src")
+    )
+    [group] = seen["groups"]
+    # `thoma`: the spelling an older canonical form stored `thomas` in
+    assert set(group) == {"tom", "thomas", "thoma", "tommy"}
+    hidden = {e.asked for e in out.identity or [] if e.hidden}
+    assert hidden == {"misc"}

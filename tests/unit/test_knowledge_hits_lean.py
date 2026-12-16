@@ -5,6 +5,7 @@ relevant hits). `bodies` decides tags and text."""
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -76,7 +77,8 @@ def test_conversation_hits_drop_msg_id_trim_ts_and_home_namespace() -> None:
                     "msg_id": "m1",
                     "role": "user",
                     "content_excerpt": "is this a bug?",
-                    "ts": "2026-07-14T16:56:50.532000",
+                    # as the fan-out serves it: the section is an unconverted dump
+                    "ts": datetime(2026, 7, 14, 16, 56, 50, 532000, tzinfo=UTC),
                     "namespace": "home",
                 },
                 {
@@ -84,7 +86,7 @@ def test_conversation_hits_drop_msg_id_trim_ts_and_home_namespace() -> None:
                     "msg_id": "m2",
                     "role": "assistant",
                     "content_excerpt": "yes",
-                    "ts": "2026-07-15T01:02:03",
+                    "ts": datetime(2026, 7, 15, 1, 2, 3, tzinfo=UTC),
                     "namespace": "other",
                 },
             ]
@@ -96,7 +98,7 @@ def test_conversation_hits_drop_msg_id_trim_ts_and_home_namespace() -> None:
         "thread_id": "t1",
         "role": "user",
         "content_excerpt": "is this a bug?",
-        "ts": "2026-07-14T16:56",
+        "ts": "2026-07-14 16:56",
     }
     assert b["namespace"] == "other" and "msg_id" not in b
     full = lr.lean_search_result(
@@ -107,3 +109,13 @@ def test_conversation_hits_drop_msg_id_trim_ts_and_home_namespace() -> None:
         {"query": "q", "bodies": "full"},
     )
     assert full["conversations"]["results"][0]["msg_id"] == "m"
+
+
+def test_four_stale_anchors_lean_to_two_and_more() -> None:
+    payload = _payload()
+    anchors = [{"key": f"p{i}", "state": "changed"} for i in range(4)]
+    payload["knowledge"]["results"][0]["stale_anchors"] = anchors
+    out = lr.lean_search_result(payload, {"query": "q"}, home_ns="home")
+    hit = out["knowledge"]["results"][0]
+    assert hit["stale_anchors"] == anchors[:2] and hit["stale_anchors_more"] == 2
+    assert payload["knowledge"]["results"][0]["stale_anchors"] == anchors  # the op keeps all four

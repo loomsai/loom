@@ -191,6 +191,52 @@ async def test_a_profile_is_built_in_the_schema_shape_and_kept_current(
     assert gone["found"] is False
 
 
+@pytest.mark.asyncio
+async def test_a_proposed_decision_stays_out_of_the_rendered_profile(
+    control_plane_url: str, admin: str, ns: str
+) -> None:
+    """A decision recorded as proposed was put forward, not chosen: the profile the
+    worker builds, and so profile.render, carries only the decided one."""
+    base = control_plane_url
+    schema = {
+        "type": "object",
+        "properties": {
+            "build_tool": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "the build tools the user chose",
+            },
+        },
+    }
+    body = {"org": ORG, "namespace": ns, "json_schema": schema}
+    _ok(_post(base, admin, "profile_schema.set", body))
+    decision = {
+        "org": ORG,
+        "namespace": ns,
+        "agent": "bot",
+        "user_id": "u1",
+        "category": "tooling",
+        "reasoning": "remote caching",
+    }
+    decided = {**decision, "scenario": "Pick the build tool for the API", "outcome": "Bazel"}
+    proposed = {
+        **decision,
+        "scenario": "Pick the build tool for the docs",
+        "outcome": "Pants",
+        "stage": "proposed",
+    }
+    _ok(_post(base, admin, "decision.record", decided))
+    _ok(_post(base, admin, "decision.record", proposed))
+
+    # The fake model lists every fact that names a build tool, so a build that read
+    # the proposed decision would print "Pants".
+    await _build(ns)
+    render = {"org": ORG, "namespace": ns, "agent": "bot", "user_id": "u1", "format": "markdown"}
+    rendered = _ok(_post(base, admin, "profile.render", render))["rendered"]
+    assert "Decided Bazel" in rendered
+    assert "Pants" not in rendered
+
+
 def test_a_bad_schema_is_refused(control_plane_url: str, admin: str, ns: str) -> None:
     bad = {"type": "object", "properties": {"timezone": {"type": "string"}}}
     r = _post(
@@ -270,9 +316,7 @@ async def test_erasing_a_user_removes_their_profile(
     assert _read(base, admin, ns, "carol")["status"] == "ready"
 
     org_admin = mint_test_token(org=ORG, namespaces=["*"], roles=["org_admin", "admin", "writer"])
-    async with Agent(
-        org=ORG, namespace=ns, agent="ops", base_url=base, timeout_s=60.0, api_key=org_admin
-    ) as a:
+    async with Agent(org=ORG, namespace=ns, agent="ops", base_url=base, api_key=org_admin) as a:
         result = await a.erasure.request_user_id("carol", requester="ops@example.com")
     assert result["status"] == "completed"
 

@@ -11,15 +11,16 @@ The original is stored as any other (`loom.document_blobs`, or the bucket) and
 the upload row holds it from the originals sweep until it expires.
 
 The route bounds its own body (the request-body cap passes it through) and is
-admitted as an op is: after authorization it draws `knowledge.add`'s rate-limit
-buckets, registers the namespace as `knowledge.ingest`'s transport would
-(`maybe_autoregister`), and holds one of the org's in-flight slots while it reads and
-stores.
+admitted as an op is: once the token is verified it draws `knowledge.add`'s org and
+credential buckets and holds one of the org's in-flight slots until it has stored the
+file; after authorization it draws the namespace's bucket, then leaves the audit row and
+registers the namespace as `knowledge.ingest`'s transport would (`maybe_autoregister`).
 """
 
 from __future__ import annotations
 
 import hashlib
+from contextlib import ExitStack
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
@@ -29,7 +30,8 @@ from server.auth.authz import check_acted_for, check_authorized
 from server.auth.bearer import missing_bearer, verify_bearer_header
 from server.auth.context import set_current_auth
 from server.auth.gateway import effective_auth, personal_namespace
-from server.core import tenant_slots
+from server.auth.single_user import bind_http_peer
+from server.core import ratelimit, tenant_slots
 from server.core.document_formats import format_of
 from server.identity.app.namespace_autoregister import maybe_autoregister
 from server.identity.app.restricted_access import note_restricted_access
@@ -69,17 +71,23 @@ def _bucket_org(auth: Any, org: str) -> str:
     return str(token_org) if token_org and token_org != "*" else org
 
 
-def _admit(auth: Any, org: str, namespace: str) -> None:
-    """`knowledge.add`'s rate-limit buckets, as the transports draw them for an op, as
-    interactive traffic (an upload is not classified)."""
-    from server.core.ratelimit import admit_route
+def _class(auth: Any) -> str:
+    """The upload's traffic class: its token's claim (an upload has no JSON body to hint
+    one)."""
+    return str(getattr(auth, "traffic_class", "") or "")
 
-    admit_route(
+
+def _admit(auth: Any, org: str, namespace: str) -> None:
+    """`knowledge.add`'s namespace bucket, as the transports draw it for an op; the org's
+    too for a wildcard-org token, whose early charge could not draw it."""
+    ratelimit.admit_route(
         "knowledge.add",
         namespace,
         org=_bucket_org(auth, org),
         actor=getattr(auth, "subject", None),
         label="knowledge.upload",
+        traffic_class=_class(auth),
+        org_tier=not ratelimit.org_charged(),
     )
 
 
@@ -109,26 +117,38 @@ async def knowledge_upload(
         fmt = format_of(name, content_type)
     except ValueError as e:
         raise _refuse(415, "UNSUPPORTED_FILE", str(e)) from e
-    try:
-        if auth is not None:
-            auth = effective_auth(auth, request.headers.get("X-Loom-On-Behalf-Of") or "")
-        set_current_auth(auth)  # the upload's author, as an op's transport binds it
-        namespace = personal_namespace(auth, org, namespace)
-        await check_acted_for(auth, org)  # what the op gate checks before it authorizes
-        await check_authorized(auth, Role.WRITER, org=org, namespace=namespace)
-    except ValueError as e:
-        raise _refuse(400, "VALIDATION_FAILED", str(e)) from e
-    except PermissionError as e:
-        raise _refuse(403, "AUTH_INSUFFICIENT", str(e)) from e
-    await note_restricted_access(
-        auth, op="knowledge.upload", org=org, namespace=namespace, transport="http"
-    )
-    _admit(auth, org, namespace)
-    # Register before the upload's own rows can make a fresh name read as in use.
-    from server.knowledge.api.ops_knowledge import knowledge_ingest
+    charge = ratelimit.charge_route("knowledge.add", auth, traffic_class=_class(auth))
+    with ExitStack() as slots:
+        slots.enter_context(ratelimit.charged(charge))
+        token_org = ratelimit.caller_org(auth)
+        if token_org:
+            slots.enter_context(tenant_slots.hold(token_org))
+        try:
+            if auth is not None:
+                auth = effective_auth(auth, request.headers.get("X-Loom-On-Behalf-Of") or "")
+            set_current_auth(auth)  # the upload's author, as an op's transport binds it
+            # And its peer, so a single user's upload and `knowledge.ingest` from this
+            # machine name the same actor (`document_rules.review_actor`).
+            bind_http_peer(request.client.host if request.client else "")
+            namespace = personal_namespace(auth, org, namespace)
+            await check_acted_for(auth, org)  # what the op gate checks before it authorizes
+            await check_authorized(auth, Role.WRITER, org=org, namespace=namespace)
+        except ValueError as e:
+            raise _refuse(400, "VALIDATION_FAILED", str(e)) from e
+        except PermissionError as e:
+            raise _refuse(403, "AUTH_INSUFFICIENT", str(e)) from e
+        if not token_org:
+            # A wildcard-org token's slot is the org it is authorized in.
+            slots.enter_context(tenant_slots.hold(org))
+        _admit(auth, org, namespace)
+        await note_restricted_access(
+            auth, op="knowledge.upload", org=org, namespace=namespace, transport="http"
+        )
+        # Register before the upload's own rows can make a fresh name read as in use.
+        from server.knowledge.api.ops_knowledge import knowledge_ingest
 
-    await maybe_autoregister(knowledge_ingest, org=org, namespace=namespace, auth=auth)
-    with tenant_slots.hold(_bucket_org(auth, org)):
+        await maybe_autoregister(knowledge_ingest, org=org, namespace=namespace, auth=auth)
+        ratelimit.keep_charge()
         return await _store(request, org, namespace, name, fmt, content_type, sha256)
 
 
@@ -142,8 +162,10 @@ async def _store(
     sha256: str,
 ) -> JSONResponse:
     """Read, check and store the file; answers the upload."""
+    from server.core import pg
+    from server.knowledge.app import document_rules
     from server.knowledge.app.writes import authorship_of
-    from server.knowledge.store import blobs, ingestions
+    from server.knowledge.store import blobs, ingestions, pg_uploads
 
     data = await _read_body(request, settings.knowledge_upload_max_bytes)
     if not data:
@@ -151,8 +173,9 @@ async def _store(
     digest = hashlib.sha256(data).hexdigest()
     if sha256 and sha256.lower() != digest:
         raise _refuse(422, "CHECKSUM_MISMATCH", "the bytes do not hash to the sha256 sent")
-    author = authorship_of(agent="", session_id="", source_class=None)
-    await blobs.put(org, namespace, data, uploader=author["user_id"])
+    author = authorship_of(
+        agent="", session_id="", source_class=None, actor=document_rules.review_actor()
+    )
     row = ingestions.upload_row(
         org=org,
         namespace=namespace,
@@ -164,7 +187,18 @@ async def _store(
         author=author,
         ttl_s=settings.knowledge_upload_ttl_seconds,
     )
-    await ingestions.insert_upload(row)
+    # Refused before the bytes are stored, so a refused upload writes nothing.
+    if pg.enabled() and not pg_uploads.storable(row):
+        raise _refuse(
+            422,
+            "VALIDATION_FAILED",
+            "the file name, media type or author holds a NUL or a lone surrogate",
+        )
+    await blobs.put(org, namespace, data, uploader=author["user_id"])
+    if pg.enabled():
+        await pg_uploads.insert(row)
+    else:
+        await ingestions.insert_upload(row)
     return JSONResponse(
         {
             "upload_id": row["upload_id"],

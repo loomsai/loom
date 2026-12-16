@@ -110,6 +110,21 @@ describe("NamespaceSettingsDialog cost cap", () => {
     await act(async () => fireEvent.blur(reopened));
     expect(api.reregisterNamespace).not.toHaveBeenCalled();
   });
+
+  it("a confidence draft abandoned by closing is gone on reopen, before the reopen's read answers", async () => {
+    vi.mocked(api.getNamespace).mockResolvedValue({ ...row("ns", 5), captured_conflict_policy: "resolver_update" });
+    const { rerender } = render(
+      <NamespaceSettingsDialog open onOpenChange={() => undefined} org="dev" namespace="ns" />,
+    );
+    await act(async () => undefined);
+    fireEvent.change(screen.getByLabelText("Minimum confidence"), { target: { value: "0.7" } });
+    rerender(<NamespaceSettingsDialog open={false} onOpenChange={() => undefined} org="dev" namespace="ns" />);
+    await act(async () => undefined);
+    vi.mocked(api.getNamespace).mockReturnValue(new Promise<NamespaceInfo | null>(() => undefined));
+    rerender(<NamespaceSettingsDialog open onOpenChange={() => undefined} org="dev" namespace="ns" />);
+    await act(async () => undefined);
+    expect(screen.getByLabelText("Minimum confidence")).toHaveValue(0.98);
+  });
 });
 
 it.each([

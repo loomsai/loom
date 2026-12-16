@@ -170,7 +170,7 @@ async def stats_by_revision(
     *, org: str, namespace: str, memory_key: str
 ) -> dict[int, tuple[int, int]]:
     """{revision: (total, ok)} over the whole ledger for one procedure. The
-    acceptance gate compares the revision under test with the one before."""
+    acceptance gate compares the revision under test with the accepted graph's runs."""
     from server.core.ch import get_client
 
     rows = await get_client().query_all(
@@ -188,16 +188,18 @@ async def stats_by_revision(
 
 
 async def cost_by_revision(
-    *, org: str, namespace: str, memory_key: str
+    *, org: str, namespace: str, memory_key: str, pool: list[int]
 ) -> dict[int, dict[str, float]]:
     """{revision: {samples, p50_steps, p50_duration_ms, p50_tokens}} over the
-    *successful* runs that reported any cost. The gate
-    compares the revision under test with the one before on these."""
+    *successful* runs that reported any cost. The gate compares the revision
+    under test with the accepted graph's runs on these. `pool` lists
+    revision numbers that served one graph: their runs are reported together under
+    the first, since medians cannot be combined after the fact."""
     from server.core.ch import get_client
 
     rows = await get_client().query_all(
         f"""
-        SELECT revision,
+        SELECT if(has({{pool:Array(UInt32)}}, revision), {{head:UInt32}}, revision) AS rev,
                count() AS samples,
                quantileExact(0.5)(steps_taken) AS p50_steps,
                quantileExact(0.5)(duration_ms) AS p50_duration_ms,
@@ -205,12 +207,18 @@ async def cost_by_revision(
         FROM {TABLE}
         WHERE org = {{org:String}} AND namespace = {{ns:String}} AND memory_key = {{key:String}}
           AND ok AND (steps_taken > 0 OR duration_ms > 0 OR tokens > 0)
-        GROUP BY revision
+        GROUP BY rev
         """,
-        {"org": org, "ns": namespace, "key": memory_key},
+        {
+            "org": org,
+            "ns": namespace,
+            "key": memory_key,
+            "pool": pool,
+            "head": pool[0],
+        },
     )
     return {
-        int(r.get("revision") or 0): {
+        int(r.get("rev") or 0): {
             "samples": float(r.get("samples") or 0),
             "p50_steps": float(r.get("p50_steps") or 0.0),
             "p50_duration_ms": float(r.get("p50_duration_ms") or 0.0),

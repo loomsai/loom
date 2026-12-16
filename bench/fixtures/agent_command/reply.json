@@ -1,0 +1,24 @@
+{
+  "contract": 1,
+  "answer": {
+    "action": "answer_part",
+    "parts": {
+      "norvale window": "14 days",
+      "norvale owner": null,
+      "norvale checklist": "signed"
+    },
+    "text": "The norvale rollout window is 14 days and its checklist is signed. Nothing served names its owner."
+  },
+  "relied_on": [
+    { "kind": "memory", "namespace": "team-tides", "key": "norvale-rollout" },
+    { "kind": "document", "namespace": "docs-shared", "key": "docs://runbooks/norvale.md" }
+  ],
+  "models": ["example-model-1"],
+  "configuration": { "agent": "example", "reader": "model", "temperature": 0, "tools": false },
+  "usage": {
+    "calls": 2,
+    "input_tokens": 1840,
+    "output_tokens": 96,
+    "by_model": { "example-model-1": { "input_tokens": 1840, "output_tokens": 96 } }
+  }
+}

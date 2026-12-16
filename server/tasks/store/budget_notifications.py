@@ -3,11 +3,36 @@
 from __future__ import annotations
 
 import uuid
+from datetime import date
 from typing import Any
 
+from server.core import pg
 from server.core.repo_base import _CHClient, _default_client
 
 EVENT = "budget.warning"
+
+# Under Postgres, one row per warning sent (`loom.budget_warning_claims`). A claim also
+# deletes the org's rows from before the previous day: no warning of theirs is still owed.
+_CLAIM = """
+    WITH expired AS (
+        DELETE FROM loom.budget_warning_claims WHERE org = $1 AND day < $3::date - 1
+    )
+    INSERT INTO loom.budget_warning_claims (org, event_id, day) VALUES ($1, $2, $3)
+    ON CONFLICT DO NOTHING
+    RETURNING 1
+"""
+_RELEASE = "DELETE FROM loom.budget_warning_claims WHERE org = $1 AND event_id = $2 AND day = $3"
+
+
+async def claim(org: str, event_id: str, day: date) -> bool:
+    """Whether this call won the warning's send: of every process that reaches the send
+    of one event, one claims it."""
+    return await pg.fetchval(_CLAIM, org, uuid.UUID(event_id), day) is not None
+
+
+async def release(org: str, event_id: str, day: date) -> None:
+    """Give a claim back, so a later check sends the warning again."""
+    await pg.execute(_RELEASE, org, uuid.UUID(event_id), day)
 
 
 async def event_seqs(

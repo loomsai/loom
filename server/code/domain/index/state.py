@@ -7,6 +7,7 @@ import re
 from datetime import datetime
 from typing import TypedDict
 
+from server.core.datetimes import as_aware_utc
 from server.core.errors import stored_caller_text
 
 
@@ -17,13 +18,38 @@ class StateEntry(TypedDict, total=False):
     value: str
     detail: str
     updated_at: datetime
+    version: int  # the row's version (ClickHouse's clock in ns): set by the reads that need it
 
 
 # state_key -> entry: what `CodeRepo.all_state` reads for one namespace.
 IndexState = dict[str, StateEntry]
 
+
+def written_at(entry: StateEntry | None) -> int:
+    """When `entry` was written, as Unix seconds (its `updated_at`, naive UTC) on the
+    clock of the server process that wrote it, the clock that also stamps
+    `code_files.created_at`; 0 for no entry."""
+    at = as_aware_utc((entry or {}).get("updated_at"))
+    return int(at.timestamp()) if at else 0
+
+
 # The state key of an entry's bootstrap stage, whose detail is JSON.
 STAGE_KEY = "bootstrap_stage"
+# The state row a repair writes after it rewrites the name table at a fixed commit.
+NAME_TABLE_KEY = "name_table"
+# Where a namespace's calibration took its probes: `namespace`, or, for the fixed
+# corpus, the chunk-stage stamp (`extractor_stamp_chunk`) its chunks were at then.
+CALIBRATION_SOURCE_KEY = "calibration_source"
+# A file whose compiler-tier document the tier's last delta for it skipped (it failed
+# to parse or convert) keeps the rows of an earlier state: `scip_stale:<tier>:<path>`
+# holds that delta's commit, under the tier that applied it whatever the path's suffix,
+# until a later delta of that tier applies or deletes the file and empties it once the
+# whole apply has landed, applies at a commit that holds no file at the path
+# (`_gone_at`), or applies once the entry no longer keeps the path (its scope or
+# exclude globs changed). A build that writes no marks never empties one, and lists them in its
+# whole-namespace state reads.
+# `scip_stale_paths` reads these rows by key; the whole-namespace reads leave them out.
+SCIP_STALE_PREFIX = "scip_stale:"
 # A failed clone's reasons, as the mirror job writes them into the bootstrap stage's
 # `{"reason": ...}` detail; `code.repos` and `code.index_status` show only these, and
 # `CLONE_FAILED` for a reason in no shape the job writes.

@@ -1,0 +1,26 @@
+{
+  "case": "A kind for a row that does not exist and for a stored row, and a link from a row that does not exist, are left out; the valid link stays.",
+  "new_rows": [
+    {"label": "N1", "key": "ledger_row_ids", "value": "The ledger keeps row ids so a replay can skip rows it already wrote.", "tags": ["source_role:user"]}
+  ],
+  "candidates": [
+    {"label": "S1", "key": "dec:ledger-final", "value": "The ledger is the final record of every write.", "kind": "decision", "status": "decided"},
+    {"label": "S2", "key": "hyp:replay-finds-rows", "value": "A replay can find the rows it already wrote.", "kind": "hypothesis", "status": "open"}
+  ],
+  "reply": {
+    "kinds": [
+      {"row": "N9", "kind": "hypothesis", "status": "open", "reason": "It is a claim."},
+      {"row": "S1", "kind": "requirement", "status": "", "reason": "It is a rule."}
+    ],
+    "links": [
+      {"from": "S7", "to": "N1", "quote": "keeps row ids", "reason": "It rests on it.", "relation": "depends_on"},
+      {"from": "N1", "to": "S2", "quote": "keeps row ids so a replay can skip rows", "reason": "Kept row ids let a replay find its rows.", "relation": "supports"}
+    ]
+  },
+  "expect": {
+    "kept": [
+      {"type": "link", "memory": "N1", "target": "S2", "from": "N1", "to": "S2", "relation": "supports", "kind": "", "status": "", "said_by": "user"}
+    ],
+    "drops": {"bad_ref": 3}
+  }
+}

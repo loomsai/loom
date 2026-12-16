@@ -21,6 +21,7 @@ from server.core.errors import BackendUnavailableError, PreconditionFailedError,
 from server.erasure.app.ledger_reads import LEDGER_CLOCK_MARGIN_S
 from server.knowledge.api.models_knowledge import KnowledgeRestoreInput
 from server.knowledge.app import restore
+from server.knowledge.domain.removals import Removal
 from server.knowledge.store.documents import DocumentRow
 
 # The clock the handler reads (patched in `_World`): written three days before it,
@@ -50,14 +51,8 @@ def _doc(**over: Any) -> DocumentRow:
     return DocumentRow(**{**fields, **over})
 
 
-# A namespace list that purges, as the saga reads it: from its scope.
-_PURGE = [
-    {
-        "scope_type": "namespace_list",
-        "scope_value": json.dumps({"namespaces": ["team"], "purge": True}),
-        "purge": True,
-    }
-]
+# A namespace list, as the saga reads it: from its scope.
+_LIST = [{"scope_type": "namespace_list", "scope_value": json.dumps({"namespaces": ["team"]})}]
 
 
 class _World:
@@ -69,7 +64,7 @@ class _World:
         self.live: list[int] = []
         self.ledger_reads = 0
         self.ledger_rows: list[dict[str, Any]] = [
-            {"scope_type": "namespace", "scope_value": "team", "purge": False}
+            {"scope_type": "namespace", "scope_value": "team"}
         ]
         self.ledger_args: tuple[str, int, int] | None = None
         self.erasure_after: int | None = None
@@ -82,9 +77,31 @@ class _World:
         self.original: object | None = object()
         self.held = True
         self.over: list[int] = []  # the version each write was made over
-        self.dropped_commits: list[int] = []  # Postgres commits a purge undo took back
+        self.dropped_commits: list[int] = []  # Postgres commits an erased undo took back
         self.undo_error: BaseException | None = None  # raised by the second insert
+        # The audit rows: a restore's record (strict) and the row of a call that restored
+        # nothing (best effort), and the order of the record and the first write.
+        self.records: list[dict[str, Any]] = []
+        self.notes: list[dict[str, Any]] = []
+        self.record_error: BaseException | None = None
+        self.order: list[str] = []
+        # The address's removed and purged records, per read (the last one repeats).
+        self.removal_reads: list[list[Removal]] = [[]]
+        self.removal_calls = 0
         w = self
+
+        async def emit_strict(
+            event_type: str, *_a: Any, subject: dict[str, Any], **_k: Any
+        ) -> None:
+            assert event_type == "knowledge.restore"
+            if w.record_error is not None:
+                raise w.record_error
+            w.records.append(subject)
+            w.order.append("record")
+
+        async def emit(event_type: str, *_a: Any, subject: dict[str, Any], **_k: Any) -> None:
+            assert event_type == "knowledge.restore"
+            w.notes.append(subject)
 
         async def get_one(*_a: Any, **_k: Any) -> DocumentRow | None:
             return w.reads[0] if len(w.reads) == 1 else w.reads.pop(0)
@@ -133,6 +150,7 @@ class _World:
 
         async def unretire(_o: str, _n: str, _u: str, vs: list[int], at: datetime) -> None:
             w.unretired.append((vs, at))
+            w.order.append("unretire")
 
         async def locate(*_a: Any) -> object | None:
             return w.original
@@ -144,6 +162,12 @@ class _World:
         @contextlib.asynccontextmanager
         async def claim(*_a: Any) -> AsyncIterator[bool]:
             yield w.held
+
+        async def removed_records_of(_o: str, _n: str, uris: list[str]) -> dict[str, list[Removal]]:
+            w.removal_calls += 1
+            reads = w.removal_reads
+            records = reads[0] if len(reads) == 1 else reads.pop(0)
+            return {uris[0]: records} if records else {}
 
         monkeypatch.setattr(restore.documents_repo, "get_one", get_one)
         monkeypatch.setattr(restore.documents_repo, "insert_one", insert_one)
@@ -158,7 +182,10 @@ class _World:
         monkeypatch.setattr(restore.chunks_repo, "mark_doc_superseded", mark_doc_superseded)
         monkeypatch.setattr(restore.restore_repo, "delete_row", delete_row)
         monkeypatch.setattr(restore.documents_repo, "drop_committed", drop_committed)
-        monkeypatch.setattr("server.knowledge.app.ingest_run.claim_source", claim)
+        monkeypatch.setattr("server.knowledge.app.source_claims.claim_source", claim)
+        monkeypatch.setattr(restore.audit, "emit_strict", emit_strict)
+        monkeypatch.setattr(restore.audit, "emit", emit)
+        monkeypatch.setattr(restore.document_removals, "removed_records_of", removed_records_of)
 
 
 def _restore(**over: Any) -> Any:
@@ -176,6 +203,48 @@ def test_a_deleted_document_and_its_chunks_come_back(monkeypatch: pytest.MonkeyP
     assert row["superseded_at"] is None and row["version"] > 7
     assert (row["doc_id"], row["revision"], row["blob_path"]) == ("d1", 3, "sha")
     assert w.over == [7]  # over the version read under the claim: a commit's precondition
+    # The record holds when the document was deleted and the version written, and it is
+    # the call's one audit row, written before the retirement rows are removed.
+    assert w.records == [
+        {
+            "org": "acme",
+            "namespace": "team",
+            "source_uri": "doc://a",
+            "revision": 3,
+            "deleted_at": _AT.replace(tzinfo=UTC).isoformat(),
+            "restored_version": row["version"],
+        }
+    ]
+    assert w.order == ["record", "unretire"] and w.notes == []
+
+
+def test_a_record_that_cannot_be_written_restores_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a restore whose record was not written removes the delete's retirement
+    rows: the interval the document was deleted for would then read as live."""
+    w = _World(monkeypatch, _doc())
+    w.record_error = RuntimeError("the audit insert failed")
+    with pytest.raises(BackendUnavailableError) as refused:
+        _restore()
+    assert "call knowledge.restore again" in str(refused.value)
+    assert (w.unretired, w.inserted, w.records) == ([], [], [])
+
+
+def test_a_call_that_restores_nothing_leaves_one_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    w = _World(monkeypatch, None)
+    out = _restore(if_revision=2)
+    assert (out.restored, out.reason) == (False, "not_found")
+    assert w.records == [] and w.notes == [
+        {
+            "org": "acme",
+            "namespace": "team",
+            "source_uri": "doc://a",
+            "if_revision": 2,
+            "restored": False,
+            "reason": "not_found",
+        }
+    ]
 
 
 def test_a_document_never_written_is_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -291,30 +360,23 @@ def test_the_window_stays_inside_the_erasure_ledger_ttl() -> None:
     assert restore.RESTORE_WINDOW.days < int(ttl.group(1))
 
 
-def test_an_erasure_registered_during_the_restore_takes_it_back(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Its row written back retired (never deleted: a merge may have folded the delete's
-    row in), its ingestions listed again at the delete's own time."""
-    w = _World(monkeypatch, _doc())
-    w.erasure_after = 1  # the second ledger read, after the row lands, finds it
-    assert _restore().reason == "not_restorable"
-    restored, retired = w.inserted
-    assert not w.deleted_rows and retired["superseded_at"] == _AT
-    assert w.retired_again == [(41, _AT)]
-
-
 @pytest.mark.parametrize(
-    "purge", [_PURGE, [{"scope_type": "user_id", "scope_value": "u1", "purge": True}]]
+    "erasure",
+    [
+        [{"scope_type": "namespace", "scope_value": "team"}],
+        _LIST,
+        [{"scope_type": "user_id", "scope_value": "u1"}],
+    ],
 )
-def test_a_purge_registered_during_the_restore_deletes_its_row(
-    monkeypatch: pytest.MonkeyPatch, purge: list[dict[str, Any]]
+def test_an_erasure_registered_during_the_restore_deletes_its_row(
+    monkeypatch: pytest.MonkeyPatch, erasure: list[dict[str, Any]]
 ) -> None:
-    """A purge, of the namespace's list or of the writer, must find no copy of the
-    content: the restore's own row goes."""
+    """An erasure, of the namespace, of a list naming it or of the writer, must find no
+    copy of the content: the restore's own row goes, and its ingestions are listed again
+    at the delete's own time."""
     w = _World(monkeypatch, _doc())
-    w.ledger_rows = purge
-    w.erasure_after = 1
+    w.ledger_rows = erasure
+    w.erasure_after = 1  # the second ledger read, after the row lands, finds it
     assert _restore().reason == "not_restorable"
     (row,) = w.inserted
     assert w.deleted_rows == [row["version"]] and w.retired_again == [(41, _AT)]
@@ -322,22 +384,12 @@ def test_a_purge_registered_during_the_restore_deletes_its_row(
     assert w.dropped_commits == [row["version"]]
 
 
-def test_a_namespace_erasure_is_never_a_purge(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Its saga only supersedes in place, whatever the row's `purge` column says: the row
-    goes back retired, not deleted."""
-    w = _World(monkeypatch, _doc())
-    w.ledger_rows = [{"scope_type": "namespace", "scope_value": "team", "purge": True}]
-    w.erasure_after = 1
-    assert _restore().reason == "not_restorable"
-    assert not w.deleted_rows and w.inserted[-1]["superseded_at"] == _AT
-
-
 @pytest.mark.parametrize(("user", "blocked"), [("u1", True), ("someone-else", False)])
 def test_a_user_erasure_covers_a_restore_only_of_what_that_user_wrote(
     monkeypatch: pytest.MonkeyPatch, user: str, blocked: bool
 ) -> None:
     w = _World(monkeypatch, _doc(user_id="u1"))
-    w.ledger_rows = [{"scope_type": "user_id", "scope_value": user, "purge": False}]
+    w.ledger_rows = [{"scope_type": "user_id", "scope_value": user}]
     w.erasure = True
     assert (_restore().reason == "not_restorable") is blocked
 
@@ -348,7 +400,7 @@ def test_any_user_erasure_covers_a_cut_off_restores_leftovers(
     """Without the delete's signature nothing says whose the live chunks are."""
     w = _World(monkeypatch, _doc(user_id="u1"))
     w.retired, w.live = [], [41]
-    w.ledger_rows = [{"scope_type": "user_id", "scope_value": "someone-else", "purge": False}]
+    w.ledger_rows = [{"scope_type": "user_id", "scope_value": "someone-else"}]
     w.erasure = True
     assert _restore().reason == "not_restorable"
 
@@ -435,12 +487,12 @@ def _failing_second_read(monkeypatch: pytest.MonkeyPatch, undo_read: Any) -> Non
     monkeypatch.setattr(restore.ledger_reads, "unfinished_reaching", reads)
 
 
-def test_a_failed_second_read_under_a_purge_deletes_its_row(
+def test_a_failed_second_read_under_an_erasure_deletes_its_row(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The undo reads the ledger again and finds a purge: it must find no copy left."""
+    """The undo reads the ledger again and finds an erasure: it must find no copy left."""
     w = _World(monkeypatch, _doc())
-    _failing_second_read(monkeypatch, _PURGE)
+    _failing_second_read(monkeypatch, _LIST)
     with pytest.raises(RuntimeError):
         _restore()
     (row,) = w.inserted
@@ -473,7 +525,7 @@ def test_the_undo_leaves_a_later_write_alone(monkeypatch: pytest.MonkeyPatch) ->
 
 
 def test_the_undo_writes_nothing_back_when_no_row_is_left(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A purge took every row of the source before the undo read it (its ledger read
+    """An erasure took every row of the source before the undo read it (its ledger read
     failed): writing the deleted row back would restore erased content."""
     w = _World(monkeypatch, _doc())
     w.reads = [_doc(), _doc(), None]  # the first read, the claim's, the undo's
@@ -484,15 +536,13 @@ def test_the_undo_writes_nothing_back_when_no_row_is_left(monkeypatch: pytest.Mo
     assert restored["superseded_at"] is None and w.retired_again == [(41, _AT)]
 
 
-def test_another_users_purge_does_not_delete_a_failed_restores_row(
+def test_another_users_erasure_does_not_delete_a_failed_restores_row(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The undo reads the ledger as the restore did: a purge of a user who did not write
-    the revision does not reach it."""
+    """The undo reads the ledger as the restore did: an erasure of a user who did not
+    write the revision does not reach it."""
     w = _World(monkeypatch, _doc(user_id="u1"))
-    _failing_second_read(
-        monkeypatch, [{"scope_type": "user_id", "scope_value": "someone-else", "purge": True}]
-    )
+    _failing_second_read(monkeypatch, [{"scope_type": "user_id", "scope_value": "someone-else"}])
     with pytest.raises(RuntimeError):
         _restore()
     assert not w.deleted_rows and len(w.inserted) == 2
@@ -501,12 +551,14 @@ def test_another_users_purge_does_not_delete_a_failed_restores_row(
 def test_the_undo_keeps_an_erasures_stamps_on_the_restored_row(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A non-purge erasure stamped the restored row in place before the undo ran."""
+    """The undo could not read the ledger, so it writes the row back retired over the
+    newest one, which an erasure's original step stamped in place: the stamps stay."""
     stamped = _doc(version=time.time_ns() + 10**12, superseded_at=_NOW, blob_erased_at=_NOW)
     w = _World(monkeypatch, _doc())
     w.reads = [_doc(), _doc(), stamped]  # the first read, the claim's, the undo's
-    w.erasure_after = 1
-    assert _restore().reason == "not_restorable"
+    _failing_second_read(monkeypatch, None)
+    with pytest.raises(RuntimeError):
+        _restore()
     _restored, retired = w.inserted
     assert retired["blob_erased_at"] == _NOW and retired["superseded_at"] == _NOW
     assert retired["version"] > stamped.version
@@ -523,7 +575,14 @@ def test_a_cancelled_request_takes_its_restore_back_under_the_claim(
     if erasure:
         w.erasure_after = 1
     record = restore.documents_repo.insert_one
+    delete = restore.restore_repo.delete_row
     events: list[str] = []
+
+    async def delete_then_note(*args: Any) -> None:
+        await delete(*args)
+        events.append("delete")
+
+    monkeypatch.setattr(restore.restore_repo, "delete_row", delete_then_note)
 
     @contextlib.asynccontextmanager
     async def claim(*_a: Any) -> AsyncIterator[bool]:
@@ -532,7 +591,7 @@ def test_a_cancelled_request_takes_its_restore_back_under_the_claim(
         finally:
             events.append("released")
 
-    monkeypatch.setattr("server.knowledge.app.ingest_run.claim_source", claim)
+    monkeypatch.setattr("server.knowledge.app.source_claims.claim_source", claim)
 
     async def main() -> None:
         async with anyio.create_task_group() as tg:
@@ -550,9 +609,14 @@ def test_a_cancelled_request_takes_its_restore_back_under_the_claim(
         await shielded.drain()
 
     asyncio.run(main())
+    assert w.retired_again == [(41, _AT)]
+    if erasure:  # the restored row goes, as the erasure deletes every row it reaches
+        (restored,) = w.inserted
+        assert w.deleted_rows == [restored["version"]]
+        assert events == ["insert", "delete", "released"]
+        return
     restored, retired = w.inserted
-    assert w.retired_again == [(41, _AT)] and retired["superseded_at"] == _AT
-    assert retired["version"] > restored["version"]
+    assert retired["superseded_at"] == _AT and retired["version"] > restored["version"]
     assert events == ["insert", "insert", "released"]
 
 
@@ -570,7 +634,7 @@ def test_a_request_cancelled_before_the_writes_writes_nothing(
         finally:
             events.append("released")
 
-    monkeypatch.setattr("server.knowledge.app.ingest_run.claim_source", claim)
+    monkeypatch.setattr("server.knowledge.app.source_claims.claim_source", claim)
 
     async def main() -> None:
         async with anyio.create_task_group() as tg:
@@ -607,19 +671,19 @@ def test_a_restore_taken_back_after_its_commit_answers_retryable(
     assert retired["superseded_at"] is not None
 
 
-def test_an_undo_whose_retirement_is_pending_still_answers_not_restored(
+def test_an_undo_whose_retirement_is_pending_still_raises_the_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An erasure turned up while the restore ran, and the undo's retired row committed
-    and was left to the delivery worker (PUBLICATION_PENDING): what is committed is the
-    document deleted again, so the answer is "not restorable", never "committed"."""
+    """The restore failed, and the undo's retired row committed and was left to the
+    delivery worker (PUBLICATION_PENDING): what is committed is the document deleted
+    again, and the caller hears of the failure, never "committed"."""
     from server.core.pg_lease import PublicationPending
 
     w = _World(monkeypatch, _doc())
     w.undo_error = PublicationPending()
-    w.ledger_rows = [{"scope_type": "user_id", "scope_value": "u1", "purge": False}]
-    w.erasure_after = 1
-    assert _restore().reason == "not_restorable"
+    _failing_second_read(monkeypatch, None)
+    with pytest.raises(RuntimeError, match="ledger down"):
+        _restore()
     assert w.inserted[-1]["superseded_at"] is not None
 
 
@@ -627,16 +691,17 @@ def test_an_undo_whose_retirement_is_pending_still_answers_not_restored(
 def test_an_undo_refused_by_another_write_or_an_erasure_still_retires_the_chunks(
     monkeypatch: pytest.MonkeyPatch, refusal: str
 ) -> None:
-    """The undo's retired row is refused: a later write took the source, or an erasure
-    removed it. The chunks the restore brought back are retired again all the same."""
+    """The undo, which could not read the ledger, has its retired row refused: a later
+    write took the source, or an erasure removed it. The chunks the restore brought back
+    are retired again all the same."""
     from server.knowledge.store.pg_documents import DocumentErased, HeadMoved
 
     w = _World(monkeypatch, _doc())
     w.undo_error = HeadMoved("doc://a") if refusal == "moved" else DocumentErased()
-    w.ledger_rows = [{"scope_type": "user_id", "scope_value": "u1", "purge": False}]
-    w.erasure_after = 1
-    assert _restore().reason == "not_restorable"
-    assert w.retired_again == [(41, _AT)]
+    _failing_second_read(monkeypatch, None)
+    with pytest.raises(RuntimeError, match="ledger down"):
+        _restore()
+    assert len(w.inserted) == 2 and w.retired_again == [(41, _AT)]
 
 
 def test_a_write_back_an_erasure_refused_answers_not_restorable(

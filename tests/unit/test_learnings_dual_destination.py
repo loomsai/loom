@@ -210,7 +210,7 @@ async def test_do_promote_to_knowledge_builds_correct_input(
 
     captured = []
 
-    async def fake_upsert(inp):
+    async def fake_upsert(inp, **_):
         captured.append(inp)
 
         class _Out:
@@ -255,7 +255,7 @@ async def test_a_promotion_whose_write_awaits_publication_is_made(
     from server.knowledge.app import writes as knowledge_handler
     from server.memory.app import learnings as h
 
-    async def pending_upsert(inp):
+    async def pending_upsert(inp, **_):
         raise PublicationPending()
 
     monkeypatch.setattr(knowledge_handler, "handle_knowledge_upsert", pending_upsert)

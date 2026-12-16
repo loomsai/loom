@@ -1,0 +1,27 @@
+{
+  "case": "A new row with no user or assistant role is said by the assistant: a suggestion never names a person the roles do not show.",
+  "new_rows": [
+    {"label": "N1", "key": "pool_size", "value": "Pick a pool of twenty connections.", "tags": []},
+    {"label": "N2", "key": "pool_note", "value": "The pool must not exceed twenty connections.", "tags": ["source_role:tool"]}
+  ],
+  "candidates": [
+    {"label": "S1", "key": "hyp:pool-runs-out", "value": "The pool runs out of connections under load.", "kind": "hypothesis", "status": "open"}
+  ],
+  "reply": {
+    "kinds": [
+      {"row": "N1", "kind": "decision", "status": "", "reason": "It is a choice."},
+      {"row": "N2", "kind": "requirement", "status": "", "reason": "It is a rule."}
+    ],
+    "links": [
+      {"from": "N1", "to": "S1", "quote": "a pool of twenty connections", "reason": "The size rests on the load claim.", "relation": "depends_on"}
+    ]
+  },
+  "expect": {
+    "kept": [
+      {"type": "kind", "memory": "N1", "target": null, "from": "N1", "to": null, "relation": "", "kind": "decision", "status": "", "said_by": "assistant"},
+      {"type": "kind", "memory": "N2", "target": null, "from": "N2", "to": null, "relation": "", "kind": "requirement", "status": "", "said_by": "assistant"},
+      {"type": "link", "memory": "N1", "target": "S1", "from": "N1", "to": "S1", "relation": "depends_on", "kind": "", "status": "", "said_by": "assistant"}
+    ],
+    "drops": {}
+  }
+}

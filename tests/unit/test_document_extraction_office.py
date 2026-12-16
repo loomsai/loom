@@ -22,63 +22,22 @@ from tests.fixtures.office_files import (
     UNDRAWN_IMAGE,
     pdf,
 )
+from tests.fixtures.office_files import MC_NS as _MC
+from tests.fixtures.office_files import SLIDE_NS as _P
+from tests.fixtures.office_files import WORD_NS as _W
+from tests.fixtures.office_files import docx as _docx
+from tests.fixtures.office_files import pptx as _pptx
+from tests.fixtures.office_files import rels as _rels
+from tests.fixtures.office_files import slide as _slide
+from tests.fixtures.office_files import sp as _sp
+from tests.fixtures.office_files import wp as _wp
+from tests.fixtures.office_files import zip_parts as _zip
 
 
 @pytest.fixture(autouse=True)
 def _no_ocr(monkeypatch: pytest.MonkeyPatch) -> None:
     """These files' pictures need OCR whether or not this machine has Tesseract."""
     monkeypatch.setattr(ocr, "engine", lambda: None)
-
-
-_W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
-_P = (
-    'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
-    'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
-    'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'
-)
-_MC = 'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"'
-_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
-
-
-def _zip(parts: dict[str, str | bytes]) -> bytes:
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w") as z:
-        for name, xml in parts.items():
-            z.writestr(name, xml)
-    return buf.getvalue()
-
-
-def _rels(*rels: tuple[str, str, str]) -> str:
-    body = "".join(
-        f'<Relationship Id="{i}" Type="{_REL}/{t}" Target="{target}"/>' for i, t, target in rels
-    )
-    return f'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{body}</Relationships>'
-
-
-def _wp(text: str, style: str = "", extra: str = "") -> str:
-    ppr = f'<w:pPr><w:pStyle w:val="{style}"/>{extra}</w:pPr>' if style or extra else ""
-    return f"<w:p>{ppr}<w:r><w:t>{text}</w:t></w:r></w:p>"
-
-
-def _docx(body: str, *, footnotes: str = "") -> bytes:
-    styles = (
-        f"<w:styles {_W}>"
-        '<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/></w:style>'
-        '<w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/></w:style>'
-        '<w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/></w:style>'
-        '<w:style w:type="paragraph" w:styleId="Rubric"><w:name w:val="Rubric"/>'
-        '<w:basedOn w:val="Chapter"/></w:style>'
-        '<w:style w:type="paragraph" w:styleId="Chapter"><w:name w:val="Chapter"/>'
-        '<w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style>'
-        "</w:styles>"
-    )
-    parts = {
-        "word/document.xml": f"<w:document {_W} {_MC}><w:body>{body}</w:body></w:document>",
-        "word/styles.xml": styles,
-    }
-    if footnotes:
-        parts["word/footnotes.xml"] = f"<w:footnotes {_W}>{footnotes}</w:footnotes>"
-    return _zip(parts)
 
 
 def test_a_docx_title_paragraph_holds_the_headings_under_it() -> None:
@@ -203,54 +162,6 @@ def test_docx_headings_lists_tables_and_notes_read_in_document_order() -> None:
     assert [b.depth for b in a.blocks if b.type == "heading"] == [1, 2, 1]
     assert a.coverage.to_dict()["complete"] and a.coverage.unit == "paragraphs"
     assert a.coverage.total == 11  # ten body units with text and one footnote
-
-
-def _slide(shapes: str, show: str = "") -> str:
-    return f"<p:sld {_P}{show}><p:cSld><p:spTree>{shapes}</p:spTree></p:cSld></p:sld>"
-
-
-def _sp(text: str, ph: str | None = None) -> str:
-    nv = f'<p:nvPr><p:ph type="{ph}"/></p:nvPr>' if ph else "<p:nvPr/>"
-    paras = "".join(f"<a:p><a:r><a:t>{line}</a:t></a:r></a:p>" for line in text.split("\n"))
-    return f"<p:sp><p:nvSpPr>{nv}</p:nvSpPr><p:txBody>{paras}</p:txBody></p:sp>"
-
-
-def _pptx() -> bytes:
-    table = (
-        "<p:graphicFrame><a:graphic><a:graphicData><a:tbl>"
-        "<a:tr><a:tc><a:txBody><a:p><a:r><a:t>Region</a:t></a:r></a:p></a:txBody></a:tc>"
-        "<a:tc><a:txBody><a:p><a:r><a:t>Growth</a:t></a:r></a:p></a:txBody></a:tc></a:tr>"
-        "</a:tbl></a:graphicData></a:graphic></p:graphicFrame>"
-    )
-    notes = f"<p:notes {_P}><p:cSld><p:spTree>{_sp('1', 'sldNum')}{_sp('Mention EMEA.', 'body')}</p:spTree></p:cSld></p:notes>"
-    parts = {
-        "ppt/presentation.xml": (
-            f"<p:presentation {_P}><p:sldIdLst>"
-            '<p:sldId id="256" r:id="rB"/><p:sldId id="257" r:id="rA"/><p:sldId id="258" r:id="rC"/>'
-            '<p:sldId id="259" r:id="rD"/></p:sldIdLst></p:presentation>'
-        ),
-        "ppt/_rels/presentation.xml.rels": _rels(
-            ("rA", "slide", "slides/slide1.xml"),
-            ("rB", "slide", "slides/slide2.xml"),
-            ("rC", "slide", "slides/slide3.xml"),
-            ("rD", "slide", "slides/slide4.xml"),
-        ),
-        # The deck's order is the id list's, not the part names'.
-        "ppt/slides/slide2.xml": _slide(
-            _sp("Revenue grew\nCosts flat")
-            + _sp("Quarterly review", "title")
-            + f"<p:grpSp>{_sp('Grouped note')}</p:grpSp>"
-            + table
-        ),
-        "ppt/slides/_rels/slide2.xml.rels": _rels(
-            ("n1", "notesSlide", "../notesSlides/notesSlide1.xml")
-        ),
-        "ppt/notesSlides/notesSlide1.xml": notes,
-        "ppt/slides/slide1.xml": _slide(_sp("Untitled body"), show=' show="0"'),
-        "ppt/slides/slide3.xml": _slide("<p:pic/>"),
-        "ppt/slides/slide4.xml": _slide(""),
-    }
-    return _zip(parts)
 
 
 def test_a_pptx_slide_of_text_with_a_picture_or_a_chart_names_it_as_not_read() -> None:
@@ -553,8 +464,8 @@ def test_pdf_pages_are_cited_by_page_and_the_outline_gives_their_sections() -> N
         {"page_start": 1, "page_end": 1},
         {"page_start": 2, "page_end": 2},
     ]
-    assert a.attrs == {"pages": 3}
-    assert a.parser_version.startswith("4+pypdf")
+    assert a.attrs == {"pages": 3, "hidden_checked": True}
+    assert a.parser_version.startswith("5+pypdf")
     # The image-only page needs OCR: the extraction says so and is not complete.
     assert (a.coverage.unit, a.coverage.total, a.coverage.extracted) == ("pages", 3, 2)
     assert a.coverage.failed[0].unit == "page 3" and "OCR" in a.coverage.failed[0].reason

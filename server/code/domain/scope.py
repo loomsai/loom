@@ -49,17 +49,24 @@ def current_code_scope() -> tuple[str, str] | None:
     return _SCOPE.get()
 
 
+# The code.* ops whose `namespace` names where they write, not the code namespace they
+# read: the scope fills their `repo`, and an empty `namespace` keeps its own meaning.
+_SCOPE_FILLS_REPO = frozenset({"code.draft_doc"})
+
+
 def apply_code_scope(
     op_name: str, arguments: dict[str, Any], scope: tuple[str, str] | None
 ) -> bool:
     """Fill ``namespace`` (and ``org`` when absent) on a ``code.*`` call that
     names no namespace (missing, blank or "-"), the ``code.repo.*`` writes
-    included: the scope names the checkout's repository. Returns True when the
-    scope was applied. Other ops and explicit namespaces are untouched."""
-    if not scope or not op_name.startswith("code.") or present(arguments.get("namespace")):
+    included: the scope names the checkout's repository. An op in
+    ``_SCOPE_FILLS_REPO`` gets ``repo`` instead, when it names none. Returns True
+    when the scope was applied. Other ops and explicit values are untouched."""
+    field = "repo" if op_name in _SCOPE_FILLS_REPO else "namespace"
+    if not scope or not op_name.startswith("code.") or present(arguments.get(field)):
         return False
     org, namespace = scope
-    arguments["namespace"] = namespace
+    arguments[field] = namespace
     if not present(arguments.get("org")):
         arguments["org"] = org
     return True

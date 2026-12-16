@@ -27,7 +27,6 @@ from server.observability import metrics_gauges
 # set is either unbounded or high-cardinality.
 _ALLOWED_KEYS = {
     "loom.operation",
-    "loom.namespace",
     "loom.transport",
     "reason",
     "plane",
@@ -36,7 +35,16 @@ _ALLOWED_KEYS = {
     "stage",
 }
 
-_FORBIDDEN_SUBSTRINGS = ("memory_key", "user_id", "session", "query", "trace", "request_id")
+_FORBIDDEN_SUBSTRINGS = (
+    "memory_key",
+    "user_id",
+    "session",
+    "query",
+    "trace",
+    "request_id",
+    "namespace",
+    "org",
+)
 
 
 class _Recorder:
@@ -100,7 +108,7 @@ def test_no_unbounded_attribute_keys(instruments) -> None:
         namespace="clickgap-public",
         result=_response(abstain=True, abstain_reason="weak_top_hit"),
     )
-    m.record_memory_write(namespace="clickgap-public", outcome="conflicted")
+    m.record_memory_write(outcome="conflicted")
     attrs = _all_attrs(instruments)
     assert attrs, "nothing recorded — fixture wiring is wrong"
     for a in attrs:
@@ -347,15 +355,25 @@ def test_other_ops_that_also_return_results_are_not_counted_as_searches(
     assert spans == [], "non-search op stamped loom.search.* on its span"
 
 
-def test_namespace_is_length_clamped(instruments) -> None:
-    m.record_memory_write(namespace="n" * 500, outcome="created")
-    ns = instruments["_memory_writes"].calls[0][1]["loom.namespace"]
-    assert len(ns) <= 64
+def test_a_search_metric_carries_no_namespace_and_the_trace_score_keeps_it(
+    instruments, monkeypatch
+) -> None:
+    from server.observability import langfuse_scores
+
+    seen: list[str] = []
+    monkeypatch.setattr(
+        langfuse_scores, "record_search_scores", lambda **kw: seen.append(kw["namespace"])
+    )
+    m.record_search_quality("memory.search", namespace="n" * 70, result=_response())
+    m.record_search_quality("memory.search", namespace="", result=_response())
+    assert all("loom.namespace" not in a for a in _all_attrs(instruments))
+    # the Langfuse score gets what it got before: cut at 64, '-' for none
+    assert seen == ["n" * 64, "-"]
 
 
-def test_empty_namespace_becomes_the_sentinel(instruments) -> None:
-    m.record_memory_write(namespace="", outcome="created")
-    assert instruments["_memory_writes"].calls[0][1]["loom.namespace"] == "-"
+def test_short_label_cuts_at_64_and_names_an_empty_value() -> None:
+    assert m._short_label("w" * 70) == "w" * 64
+    assert m._short_label("") == "-" and m._short_label(None) == "-"
 
 
 def test_never_raises_on_a_malformed_response(instruments) -> None:
@@ -376,7 +394,7 @@ def test_no_ops_cleanly_when_uninitialised(monkeypatch) -> None:
     monkeypatch.setattr(m, "_search_results", None)
     monkeypatch.setattr(m, "_memory_writes", None)
     m.record_search_quality("memory.search", namespace="ns", result=_response())
-    m.record_memory_write(namespace="ns", outcome="created")
+    m.record_memory_write(outcome="created")
 
 
 def _drain(cache: metrics_gauges._TTLCache, timeout_s: float = 5.0) -> None:
@@ -398,7 +416,7 @@ def test_ttl_cache_first_refresh_runs_on_a_host_younger_than_the_ttl(monkeypatch
 
     def producer():
         calls["n"] += 1
-        return {"agent_labels_24h": [(1.0, {"loom.kind": "used"})]}
+        return {"agent_trusts": [(1.0, {})]}
 
     # The clock stays at 5 s for the whole test: restoring it early would make
     # the second read see `now - 5.0 >= 900` and start a legitimate second refresh.
@@ -409,7 +427,7 @@ def test_ttl_cache_first_refresh_runs_on_a_host_younger_than_the_ttl(monkeypatch
         started = c._refreshing or c._fetched_at > 0.0
     assert started
     _drain(c)
-    assert c.get() == {"agent_labels_24h": [(1.0, {"loom.kind": "used"})]}
+    assert c.get() == {"agent_trusts": [(1.0, {})]}
     assert calls["n"] == 1  # within the TTL: no second refresh
 
 
@@ -691,48 +709,99 @@ def test_workers_that_bind_a_cost_accumulator_also_drain_it() -> None:
     )
 
 
-def test_code_lag_series_measures_commits_not_time(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A branch sitting exactly at its tip reads zero lag however old its last
-    commit is: lag is computed in commits from the bare clone per configured
-    repo, not as an age."""
-    import server.operations  # noqa: F401
-    from server.code.domain.index import repos as r
-    from server.observability import otel_probes
-
-    class _Cfg:
-        def __init__(self, ns: str, branch: str) -> None:
-            self.org, self.namespace, self.git_branch, self.git_dir = "o", ns, branch, "/bare"
-
-    monkeypatch.setattr(
-        r, "configured_repos", lambda: [_Cfg("code-x", "master"), _Cfg("code-x-26-1", "26.1")]
-    )
-    rows = [
-        ("o", "code-x", "state:git_head", 0.0, "h1"),
-        ("o", "code-x", "state:scip_commit", 0.0, "s1"),
-        ("o", "code-x-26-1", "state:git_head", 0.0, "t261"),
-        ("o", "code-x-26-1", "state:scip_commit", 0.0, "t261"),
-        ("o", "code-x-26-1", "files_errored", 3.0, ""),
-    ]
-    tips = {"master": "tip1", "26.1": "t261"}
-    counts = {("h1", "tip1"): 7, ("s1", "h1"): 120, ("t261", "t261"): 0}
-    out = otel_probes._code_lag_series(
-        rows,
-        tip_of=lambda d, b: tips[b],
-        lag_of=lambda d, a, b: (counts.get((a, b), -1), 1.0 if counts.get((a, b)) else 0.0),
-    )
-    by = {(k, a["loom.namespace"]): v for k, xs in out.items() for v, a in xs}
-    assert by[("code_index_lag_commits", "code-x")] == 7.0
-    assert by[("code_scip_lag_commits", "code-x")] == 120.0
-    assert by[("code_index_lag_commits", "code-x-26-1")] == 0.0
-    assert by[("code_scip_lag_commits", "code-x-26-1")] == 0.0
-
-
 def test_memory_drop_counter_is_bounded_and_counts_n(instruments) -> None:
-    m.record_memory_drop(namespace="ns", stage="extract.judge", reason="wrong", n=3)
+    m.record_memory_drop(stage="extract.judge", reason="wrong", n=3)
     calls = instruments["_memory_drops"].calls
-    assert calls == [(3, {"loom.namespace": "ns", "stage": "extract.judge", "reason": "wrong"})]
+    assert calls == [(3, {"stage": "extract.judge", "reason": "wrong"})]
     for k in calls[0][1]:
         assert k in _ALLOWED_KEYS
     # No instrument -> silent no-op, never an exception.
     m._memory_drops = None
-    m.record_memory_drop(namespace="ns", stage="x", reason="y")
+    m.record_memory_drop(stage="x", reason="y")
+
+
+def test_a_second_read_of_a_graph_hop_is_counted_by_operation(monkeypatch) -> None:
+    # Fails when the count names anything but the operation: a walk's namespace or seed
+    # would make a series per tenant.
+    counter = _Recorder()
+    monkeypatch.setattr(m, "_graph_support_rereads", counter)
+    m.record_graph_support_reread(op="facts.traverse")
+    assert counter.calls == [(1, {"loom.operation": "facts.traverse"})]
+    assert set(counter.calls[0][1]) <= _ALLOWED_KEYS
+    monkeypatch.setattr(m, "_graph_support_rereads", None)
+    m.record_graph_support_reread(op="facts.path")  # no instrument: nothing is raised
+
+
+# A tenant or caller-reported label: one series per tenant, and a name erasure cannot reach.
+_TENANT_KEYS = {
+    "loom.org",
+    "loom.namespace",
+    "loom.agent",
+    "loom.user_id",
+    "loom.session_id",
+    "loom.trust",
+    "loom.consumer",
+    "loom.pid",
+    "loom.kind",
+}
+_INSTRUMENTS = {
+    "create_counter",
+    "create_up_down_counter",
+    "create_histogram",
+    "create_gauge",
+    "create_observable_gauge",
+    "create_observable_counter",
+    "create_observable_up_down_counter",
+}
+
+
+# Observability modules that make no instrument and feed no gauge: genai.py stamps the
+# tenant keys on model-call spans through a loop variable.
+_SPAN_ONLY = {"server/observability/genai.py"}
+
+
+def test_no_module_that_makes_an_instrument_names_a_tenant_label_outside_a_span() -> None:
+    """Every module under server/ that creates a metric instrument, and every module under
+    server/observability/ (the gauge probes build their series' attributes there), names
+    a tenant key only as a span attribute (`span.set_attribute(key, ...)`), never in a
+    metric's attributes."""
+    import ast
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    found: list[str] = []
+    modules = 0
+    for path in sorted((root / "server").rglob("*.py")):
+        rel = path.relative_to(root).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)]
+        names = {getattr(c.func, "attr", getattr(c.func, "id", "")) for c in calls}
+        observability = rel.startswith("server/observability/") and rel not in _SPAN_ONLY
+        if not (names & _INSTRUMENTS or observability):
+            continue
+        modules += 1
+        on_spans = {
+            id(c.args[0])
+            for c in calls
+            if getattr(c.func, "attr", "") == "set_attribute" and c.args
+        }
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Constant)
+                and node.value in _TENANT_KEYS
+                and id(node) not in on_spans
+            ):
+                found.append(f"{rel}:{node.lineno} {node.value}")
+    assert modules >= 5
+    assert found == []
+    assert all((root / rel).is_file() for rel in _SPAN_ONLY)
+
+
+def test_governance_removals_count_by_kind_and_cause_only(monkeypatch) -> None:
+    removed, deferred = _Recorder(), _Recorder()
+    monkeypatch.setattr(m, "_governance_removed", removed)
+    monkeypatch.setattr(m, "_governance_deferred", deferred)
+    m.record_governance_removals(kind="recording", cause="retention", removed=497, deferred=3)
+    m.record_governance_removals(kind="gdrive", cause="retention", removed=0, deferred=0)
+    attrs = {"kind": "recording", "cause": "retention"}
+    assert removed.calls == [(497, attrs)] and deferred.calls == [(3, attrs)]

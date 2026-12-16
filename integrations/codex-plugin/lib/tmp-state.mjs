@@ -159,10 +159,18 @@ export function writeCursor(file, n) {
 }
 
 export const STALE_STATE_MS = 24 * 60 * 60 * 1000;
-// tmpStatePath's names but the code shunt's decision log (a log the user reads, not
-// session state), and the recalled-key and code-trace stashes named by session id.
+/** How long state that may still hold a session off the record is kept. */
+export const OFF_RECORD_KEEP_MS = 90 * 24 * 60 * 60 * 1000;
+// tmpStatePath's names but the MCP project contexts (lib/mcp-project.mjs removes those
+// once their client exits) and the code hook's event files (lib/code-events.mjs keeps
+// their lines until the server has them, and drops them after seven days), and the
+// recalled-key and code-trace stashes named by session id. An offhold file's two
+// extensions keep it out of this pattern (sweepOffhold).
 const STATE_FILE_RE =
-  /^loom-(?!shunt-log-)(?:[a-z0-9-]+-[0-9a-f]{12}(?:\.[a-z]+)?|(?:recalled|code-trace)-[\w-]+\.json)$/;
+  /^loom-(?!mcp-project-|code-events)(?:[a-z0-9-]+-[0-9a-f]{12}(?:\.[a-z]+)?|(?:recalled|code-trace)-[\w-]+\.json)$/;
+const OFFHOLD_FILE_RE = /^loom-offhold-[0-9a-f]{12}\.hold\.json$/;
+// An offhold's temporary file, left by a process that stopped before its rename.
+const OFFHOLD_TMP_RE = /^loom-offhold-[0-9a-f]{12}\.hold\.json\.\d+\.[0-9a-f]{6}\.tmp$/;
 
 /** Remove this user's state files in `tmp` untouched for `maxAgeMs`: a session's
  *  journal and cursors outlive it, since SessionEnd hooks run in parallel and none
@@ -177,7 +185,11 @@ export function sweepStaleStateFiles({ tmp = os.tmpdir(), maxAgeMs = STALE_STATE
   }
   const uid = typeof process.getuid === "function" ? process.getuid() : null;
   for (const name of names) {
-    if (!STATE_FILE_RE.test(name)) continue;
+    if (OFFHOLD_FILE_RE.test(name)) {
+      if (sweepOffhold(path.join(tmp, name), { uid, now })) removed += 1;
+      continue;
+    }
+    if (!STATE_FILE_RE.test(name) && !OFFHOLD_TMP_RE.test(name)) continue;
     const file = path.join(tmp, name);
     try {
       const st = fs.lstatSync(file);
@@ -189,4 +201,25 @@ export function sweepStaleStateFiles({ tmp = os.tmpdir(), maxAgeMs = STALE_STATE
     }
   }
   return removed;
+}
+
+/** Remove an offhold file (lib/session-lineage.mjs) once it can hold no live
+ *  session off: after OFF_RECORD_KEEP_MS, or after STALE_STATE_MS when the
+ *  transcript it names, which existed when it was written, is gone. A fresh
+ *  one is never read, and one that does not parse waits for the long bound. */
+function sweepOffhold(file, { uid, now }) {
+  try {
+    const st = fs.lstatSync(file);
+    if (!st.isFile() || (uid !== null && st.uid !== uid)) return false;
+    const age = now - st.mtimeMs;
+    if (age < STALE_STATE_MS) return false;
+    if (age < OFF_RECORD_KEEP_MS) {
+      const transcript = JSON.parse(readPrivateFile(file))?.transcript;
+      if (typeof transcript !== "string" || !transcript || fs.existsSync(transcript)) return false;
+    }
+    fs.unlinkSync(file);
+    return true;
+  } catch {
+    return false; // gone already, unparseable, or not ours to remove
+  }
 }

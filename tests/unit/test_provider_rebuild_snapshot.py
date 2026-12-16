@@ -31,8 +31,15 @@ def backend(monkeypatch):
 async def test_manifest_can_be_recovered_with_identical_receipts(backend):
     schemas, source_ids, target_ids, preflight, sources, targets = backend
     job = uuid4()
-    first = await snapshot.snapshot_rebuild_manifest(job, "b" * 64, prefix_dimensions=(256,))
-    second = await snapshot.snapshot_rebuild_manifest(job, "b" * 64, prefix_dimensions=(256,))
+    ch = AsyncMock()
+    ch.query_one.return_value = {"engine": "ReplicatedReplacingMergeTree"}
+    first = await snapshot.snapshot_rebuild_manifest(job, "b" * 64, prefix_dimensions=(256,), ch=ch)
+    second = await snapshot.snapshot_rebuild_manifest(
+        job, "b" * 64, prefix_dimensions=(256,), ch=ch
+    )
+    assert all(
+        call.kwargs["replicated"] for call in sources.await_args_list + targets.await_args_list
+    )
     assert first == second
     assert first.prefix_dimensions == (256,)
     assert tuple(table.table for table in first.tables) == REBUILD_TABLES
@@ -59,8 +66,10 @@ async def test_inventory_failure_prevents_every_copy(backend):
 async def test_unconfirmed_snapshot_never_creates_a_target(backend):
     *_, sources, targets = backend
     sources.side_effect = RuntimeError("snapshot response lost")
+    ch = AsyncMock()
+    ch.query_one.return_value = None
     with pytest.raises(RuntimeError, match="response lost"):
-        await snapshot.snapshot_rebuild_manifest(uuid4(), "b" * 64, prefix_dimensions=())
+        await snapshot.snapshot_rebuild_manifest(uuid4(), "b" * 64, prefix_dimensions=(), ch=ch)
     targets.assert_not_awaited()
 
 

@@ -20,7 +20,7 @@ from server.code.api.models_status import CodeCommitCoverage
 from server.code.app import watches as svc
 from server.code.app.common import require_code_intel, resolve_code_identity
 from server.code.store import coverage_watches as repo
-from server.core.errors import AuthInsufficientError, NotFoundError, ValidationError
+from server.core.errors import NotFoundError, ValidationError
 
 _FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 _SHORT_SHA = re.compile(r"^[0-9a-f]{7,39}$")
@@ -28,20 +28,23 @@ _SHORT_SHA = re.compile(r"^[0-9a-f]{7,39}$")
 
 async def _authorize(org: str, ns: str, inbox: str) -> dict[str, Any]:
     """The inbox row, after both sides' checks."""
-    from server.auth.authz import row_in_scope
+    from server.auth.authz import row_in_scope, scope_refusal
     from server.operations.base import Role
     from server.tasks.app.inboxes import fetch_inbox
 
     if not await row_in_scope(org, ns, Role.VIEWER):
-        raise AuthInsufficientError(f"not a viewer of code namespace {ns!r}")
+        raise await scope_refusal(f"not a viewer of code namespace {ns!r}", Role.VIEWER, org, ns)
     row = await fetch_inbox(org, inbox)
     # Someone who cannot even read the owner namespace gets the unknown-inbox answer,
     # so the refusal does not confirm the inbox exists; a reader short of writer
     # already sees the inbox and gets the 403.
     if row is None or not await row_in_scope(org, str(row["owner_namespace"]), Role.VIEWER):
         raise NotFoundError(f"inbox {inbox!r} is not registered")
-    if not await row_in_scope(org, str(row["owner_namespace"]), Role.WRITER):
-        raise AuthInsufficientError("not a writer on the inbox's owner namespace")
+    owner = str(row["owner_namespace"])
+    if not await row_in_scope(org, owner, Role.WRITER):
+        raise await scope_refusal(
+            "not a writer on the inbox's owner namespace", Role.WRITER, org, owner
+        )
     return row
 
 
@@ -55,8 +58,12 @@ def _repo_cfg(org: str, ns: str) -> Any:
 
 
 async def _full_sha(cfg: Any, commit: str) -> str:
-    """A 40-hex SHA as given; an abbreviation resolved through the mirror."""
-    from server.code.app.index import gitrepo
+    """A 40-hex SHA as given; an abbreviation resolved through the mirror, for a commit
+    the indexed head contains. The mirror runs ahead of the index, so an abbreviation of
+    a commit the index has not reached answers as one the mirror lacks: the watch of a
+    commit still to come names it in full."""
+    from server.code.app.index import gitrepo, history_bound
+    from server.code.store.index import CodeRepo
 
     sha = commit.strip().lower()
     if _FULL_SHA.match(sha):
@@ -68,12 +75,14 @@ async def _full_sha(cfg: Any, commit: str) -> str:
     git_dir, gap = await history_dir(cfg)
     if gap:
         raise ValidationError(f"commit {commit!r} not resolved ({gap}); pass the full 40-hex SHA")
+    not_yet = f"commit {commit!r} is not in the mirror yet; pass the full 40-hex SHA"
     try:
-        return await gitrepo.resolve_commit(git_dir, sha)
+        full = await gitrepo.resolve_commit(git_dir, sha)
     except (ValueError, gitrepo.GitError) as e:
-        raise ValidationError(
-            f"commit {commit!r} is not in the mirror yet; pass the full 40-hex SHA"
-        ) from e
+        raise ValidationError(not_yet) from e
+    if not await history_bound.holds(CodeRepo(), cfg.org, cfg.namespace, git_dir, full):
+        raise ValidationError(not_yet)
+    return full
 
 
 def _caller_subject() -> str:

@@ -18,6 +18,11 @@ failed anchor explicitly as unresolved rather than as a fabricated score.
               to specific turns without a verbatim span
   derived     neither — nothing ties the fact to a turn
 
+A fifth grade is not graded here. `cited` marks a row whose `evidence` holds
+references to the document revisions it cites
+(`server.knowledge.domain.citation_pointer`); it is written only together with
+those references, by the write that checked them.
+
 Pure functions; the extractor calls `grade_facts` before the judge so the
 judge can weigh the grade too.
 """
@@ -33,6 +38,7 @@ VERBATIM = "verbatim"
 OBSERVED = "observed"
 DERIVED = "derived"
 UNRESOLVED = "unresolved"
+CITED = "cited"
 
 _MIN_QUOTE_CHARS = 3
 _MAX_QUOTE_CHARS = 400

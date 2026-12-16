@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import time
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -104,21 +105,23 @@ def test_a_miss_is_remembered_for_a_minute(setup, monkeypatch: pytest.MonkeyPatc
     for _ in range(3):
         assert client.get("/assets/probe-12345678.js").status_code == 404
     assert fake.reads == 1
-    monkeypatch.setattr(frontend_assets, "_MISS_TTL_S", 0.0)
-    frontend_assets._MISSES.clear()
+    later = time.monotonic() + frontend_assets._MISS_TTL_S + 1
+    monkeypatch.setattr(time, "monotonic", lambda: later)
+    client.get("/assets/probe-12345678.js")  # the minute is over: read again
     client.get("/assets/probe-12345678.js")
-    client.get("/assets/probe-12345678.js")
-    assert fake.reads == 3
+    assert fake.reads == 2
 
 
 def test_the_miss_memory_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     from server.storage import frontend_assets
 
     frontend_assets.cache_clear()
-    monkeypatch.setattr(frontend_assets, "_MISSES_MAX", 3)
+    monkeypatch.setattr(frontend_assets._MISSES, "_maxsize", 3)
     for i in range(5):
-        frontend_assets._remember_miss(f"p-{i:08d}.js")
-    assert list(frontend_assets._MISSES) == [f"p-{i:08d}.js" for i in (2, 3, 4)]
+        frontend_assets._MISSES.put(f"p-{i:08d}.js", True)
+    assert [f"p-{i:08d}.js" in frontend_assets._MISSES for i in range(5)] == [False, False] + [
+        True
+    ] * 3
     frontend_assets.cache_clear()
 
 

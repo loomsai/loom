@@ -16,6 +16,7 @@ import server.code.app.pr_check as h
 from server.code.api.models_review import CodePrCheckInput
 from server.code.domain import pr_check as pc
 from server.core.errors import ValidationError
+from server.memory.domain import pr_block
 from server.operations.base import Role
 from server.operations.registry import OPERATIONS_BY_NAME
 from server.settings import settings
@@ -39,6 +40,18 @@ def test_draft_collects_tokens_paths_and_issue_numbers_from_text_and_input() -> 
     assert "quotastore" in d.title_tokens and "reserve" in d.title_tokens
     assert not d.empty()
     assert pc.Draft.build(title="", body="", paths=[], symbols=[], issues=[]).empty()
+
+
+def test_a_reference_in_the_decisions_block_is_no_issue_of_the_draft() -> None:
+    entry = pr_block.BlockEntry(
+        "decision:" + "1" * 16, "decided", "Retry uploads", "Retries", "", ()
+    )
+    block = pr_block.render([entry], (), more=0, private=0, run_ids=[]).text
+    typed = block.replace("**Loom key:**", "fixes #13, see #14\n**Loom key:**")
+    d = pc.Draft.build(
+        title="Retry", body=f"Fixes #120\n\n{typed}\n", paths=[], symbols=[], issues=[]
+    )
+    assert d.issues == [120] and "13" not in d.body
 
 
 def _cand(**kw: Any) -> pc.Candidate:
@@ -149,6 +162,7 @@ class _Repo:
     def __init__(self, *, fail: set[str] = frozenset()) -> None:
         self.fail = set(fail)
         self.calls: list[str] = []
+        self.within_head: list[bool] = []
 
     def _maybe(self, name: str) -> None:
         self.calls.append(name)
@@ -213,24 +227,37 @@ class _Repo:
         ]
 
     async def pr_history_for(
-        self, org: str, ns: str, *, paths: list[str], limit: int
+        self, org: str, ns: str, *, paths: list[str], limit: int, within_head: bool
     ) -> list[dict[str, Any]]:
+        self.within_head.append(within_head)
         self._maybe("merged_paths")
         return [{"pr_number": 700}, {"pr_number": 600}]
 
-    async def pr_corpus_stats(self, org: str, ns: str, tokens: list[str]) -> tuple[list[int], int]:
+    async def pr_corpus_stats(
+        self, org: str, ns: str, tokens: list[str], *, within_head: bool
+    ) -> tuple[list[int], int]:
+        self.within_head.append(within_head)
         self._maybe("corpus")
         return [1 for _ in tokens], 100
 
     async def pr_history_search(
-        self, org: str, ns: str, tokens: list[str], idfs: list[float], *, pool: int
+        self,
+        org: str,
+        ns: str,
+        tokens: list[str],
+        idfs: list[float],
+        *,
+        pool: int,
+        within_head: bool,
     ) -> list[dict[str, Any]]:
+        self.within_head.append(within_head)
         self._maybe("text")
         return [{"pr_number": 700}]
 
     async def prs_linking_issue(
-        self, org: str, ns: str, numbers: list[int], *, limit: int
+        self, org: str, ns: str, numbers: list[int], *, limit: int, within_head: bool
     ) -> list[dict[str, Any]]:
+        self.within_head.append(within_head)
         self._maybe("issues")
         return [{"pr_number": 600}]
 
@@ -334,6 +361,16 @@ async def test_unavailable_legs_are_stated_never_a_500(monkeypatch) -> None:
     monkeypatch.setattr(h, "CodeRepo", lambda: repo)
     out = await h.handle_code_pr_check(_input())
     assert out.verdict == "duplicate_of" and out.epistemic == "lower_bound"
+
+
+@pytest.mark.asyncio
+async def test_the_merged_legs_read_the_whole_ledger(stub) -> None:
+    """A duplicate merged after the indexed head is still a duplicate: the four merged
+    reads lift the bound the history reads take by default."""
+    out = await h.handle_code_pr_check(_input())
+    assert out.legs["merged_paths"] == 2 and out.legs["merged_text"] == 1
+    assert out.legs["merged_issues"] == 1
+    assert stub.within_head == [False, False, False, False]
 
 
 # ---------------------------------------------------------------- registration

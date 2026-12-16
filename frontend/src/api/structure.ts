@@ -1,7 +1,7 @@
 // A namespace's declared structure: typed-record schemas and their records, the profile
 // schema, the graph's ontology and the category registry.
 import { post } from "../api";
-import type { Identity, RequestOpts } from "../api";
+import type { Coverage, Identity, RequestOpts } from "../api";
 
 type Scope = Pick<Identity, "org" | "namespace">;
 const scope = (id: Scope) => ({ org: id.org, namespace: id.namespace });
@@ -60,16 +60,36 @@ export interface TypedRecord {
   status: string;
   valid_at: string | null;
   valid_to: string | null;
+  /** Set only by a query at a time: when the version shown was recorded. */
+  recorded_at?: string | null;
+  /** Set only by a query at a time: `current`, `changed` or `deleted` since. */
+  since?: string | null;
+  /** Set only by a query with "About the date": `stated`, or `first_write` when the record
+   *  states no date. */
+  valid_basis?: string | null;
 }
 
 export const RECORD_LIMIT = 100;
 
+/** The records of a schema: the active ones, or with a time the records of then.
+ *  `known_as_of` is a record time and `as_of` a world time; an answer for a time carries
+ *  `coverage`, and one without it is not an answer for the time asked. */
 export async function queryRecords(
   id: Scope,
   schemaName: string,
-  opts: RequestOpts = {},
-): Promise<{ rows: TypedRecord[]; truncated: boolean }> {
-  return post("/v1/memory.record.query", { ...scope(id), schema_name: schemaName, limit: RECORD_LIMIT }, opts.signal);
+  opts: RequestOpts & { known_as_of?: string | null; as_of?: string | null } = {},
+): Promise<{ rows: TypedRecord[]; truncated: boolean; coverage?: Coverage | null }> {
+  return post(
+    "/v1/memory.record.query",
+    {
+      ...scope(id),
+      schema_name: schemaName,
+      limit: RECORD_LIMIT,
+      ...(opts.known_as_of ? { known_as_of: opts.known_as_of } : {}),
+      ...(opts.as_of ? { as_of: opts.as_of } : {}),
+    },
+    opts.signal,
+  );
 }
 
 export async function recordHistory(
@@ -185,11 +205,21 @@ export async function listCategories(id: Scope, opts: RequestOpts = {}): Promise
 }
 
 /** `embedded: false` when the embedder failed: the category is stored, but category
- *  search cannot find it until it is registered again. */
+ *  search cannot find it until it is registered again. `ifMatchSha256` is the guard:
+ *  `absent` refuses a name that is registered, a hash refuses a description other than the
+ *  one read, each with 409 `PRECONDITION_FAILED`. `written: false` when the category
+ *  already held this description. A server that predates the guard names it in
+ *  `ignored_args` and replaces the category. */
 export async function registerCategory(
   id: Scope,
   name: string,
   description: string,
-): Promise<{ category_id: string; embedded: boolean }> {
-  return post("/v1/namespace.register_category", { ...scope(id), name, description });
+  ifMatchSha256?: string,
+): Promise<{ category_id: string; embedded: boolean; written?: boolean; ignored_args?: string[] }> {
+  return post("/v1/namespace.register_category", {
+    ...scope(id),
+    name,
+    description,
+    ...(ifMatchSha256 ? { if_match_sha256: ifMatchSha256 } : {}),
+  });
 }

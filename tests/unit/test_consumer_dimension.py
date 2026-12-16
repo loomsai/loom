@@ -313,6 +313,54 @@ def test_effective_budget_ms_applies_the_deployment_multiplier_after_the_consume
 
 
 @pytest.mark.asyncio
+async def test_capabilities_publish_the_budget_the_callers_requests_are_held_to(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`ops.capabilities` names each op's own p99 target and its shapes', and beside them
+    what this deployment holds the caller's requests to: its consumer's override, then
+    the multiplier, for the consumer the request is resolved to, as its requests are."""
+    from server.insights.api.models_ops import OpsCapabilitiesInput
+    from server.insights.app.ops import handle_ops_capabilities
+    from server.observability import budgets
+    from server.observability.budget_shape import budget_shape_var
+    from server.observability.budgets import effective_budget_ms
+    from server.operations.registry import OPERATIONS_BY_NAME
+
+    b = BudgetOverrides()
+    monkeypatch.setattr(budgets, "_overrides", b)
+    monkeypatch.setattr(settings, "latency_budget_overrides", "")
+    monkeypatch.setattr(settings, "latency_budget_overrides_by_consumer", "")
+    monkeypatch.setattr(settings, "latency_budget_multiplier", 20.0)
+    b.set_for_consumer("bench", "*", "2x")
+
+    async def capability_for(consumer: str) -> Any:
+        # the handler reads the consumer the transport bound, not the body field
+        cons.set_current_consumer(consumer)
+        try:
+            out = await handle_ops_capabilities(OpsCapabilitiesInput(consumer="bench"))
+        finally:
+            cons.set_current_consumer("")
+        return next(o for o in out.ops if o.name == "code.edit_context")
+
+    declared = OPERATIONS_BY_NAME["code.edit_context"]
+    base, shapes = declared.budget_p99_ms, dict(declared.shape_budgets_p99_ms)
+    assert shapes  # the op prices a shape apart
+    plain, bench = await capability_for("plugin"), await capability_for("bench")
+    assert plain.budget_p99_ms == bench.budget_p99_ms == base
+    assert plain.shape_budgets_p99_ms == shapes
+    assert plain.held_budget_ms == 20 * base and bench.held_budget_ms == 40 * base
+    assert plain.held_shape_budgets_ms == {k: 20 * v for k, v in shapes.items()}
+    assert bench.held_shape_budgets_ms == {k: 40 * v for k, v in shapes.items()}
+    # what is published is what a request of that shape is held to
+    for shape, held in bench.held_shape_budgets_ms.items():
+        token = budget_shape_var.set(shape)
+        try:
+            assert effective_budget_ms("code.edit_context", base, consumer="bench") == held
+        finally:
+            budget_shape_var.reset(token)
+
+
+@pytest.mark.asyncio
 async def test_budget_violation_row_carries_the_consumer(monkeypatch: pytest.MonkeyPatch) -> None:
     # The violation is a `budget_violation` event on loom.events;
     # the consumer rides the event's payload (the identity columns are typed).
@@ -326,7 +374,7 @@ async def test_budget_violation_row_carries_the_consumer(monkeypatch: pytest.Mon
 
     monkeypatch.setattr(events_stream, "record", _record)
     monkeypatch.setattr(settings, "budget_violation_audit_interval_s", 0.0)
-    _common._BUDGET_LAST_EMIT.clear()
+    _common._BUDGET_WINDOWS.clear()
     cons.set_current_consumer("qa-agent")
     await _common.emit_budget_violation(
         op_name="memory.search",
@@ -335,6 +383,7 @@ async def test_budget_violation_row_carries_the_consumer(monkeypatch: pytest.Mon
         namespace="n",
         agent="a",
         elapsed_ms=900,
+        loom_ms=900,
         budget_ms=600,
     )
     await _common.emit_budget_violation(
@@ -344,6 +393,7 @@ async def test_budget_violation_row_carries_the_consumer(monkeypatch: pytest.Mon
         namespace="n",
         agent="a",
         elapsed_ms=900,
+        loom_ms=900,
         budget_ms=600,
         consumer="plugin",
     )
@@ -414,7 +464,12 @@ def test_admin_consumers_joins_calls_and_outcome_feedback_per_window(
     seen: list[tuple[str, int]] = []
 
     async def _consumers(
-        since: int, limit: int, *, org: str | None = None, operator: bool = False, ch: Any = None
+        since: int,
+        limit: int,
+        *,
+        orgs: list[str] | None = None,
+        operator: bool = False,
+        ch: Any = None,
     ) -> list[dict[str, Any]]:
         seen.append(("c", since))
         return [
@@ -449,7 +504,7 @@ def test_admin_consumers_joins_calls_and_outcome_feedback_per_window(
         ]
 
     async def _outcomes(
-        since: int, limit: int, *, org: str | None = None, ch: Any = None
+        since: int, limit: int, *, orgs: list[str] | None = None, ch: Any = None
     ) -> list[dict[str, Any]]:
         seen.append(("o", since))
         return [
@@ -566,10 +621,8 @@ async def test_ops_capabilities_lists_every_served_op_with_fields_role_budget_an
         by["memory.search"].required_role == "VIEWER"
         and "query" in by["memory.search"].request_fields
     )
-    assert by["memory.set"].budget_p99_ms == 200 and by["memory.set"].required_role == "WRITER"
-    assert (
-        by["code.search"].mcp_tier == "code" and by["memory.pin"].mcp_tier == "core"
-    )  # pin is core
+    assert by["memory.set"].budget_p99_ms == 250 and by["memory.set"].required_role == "WRITER"
+    assert by["code.search"].mcp_tier == "code" and by["blacklist.add"].mcp_tier == "core"
     assert all(o.request_fields == sorted(o.request_fields) for o in out.ops)
     assert out.consumer_field == "consumer"
     assert op.required_role.name == "VIEWER" and op.skip_namespace_authz and op.idempotent
@@ -662,9 +715,9 @@ async def test_consumer_aggregate_falls_back_to_args_for_rows_without_the_column
             return []
 
     ch = _CH()
-    await admin_repo.consumers(3600, 10, org="dev", ch=ch)  # type: ignore[arg-type]
+    await admin_repo.consumers(3600, 10, orgs=["dev"], ch=ch)  # type: ignore[arg-type]
     assert "if(consumer = '', args['consumer'], consumer)" in ch.calls[0][0]
-    assert ch.calls[0][1]["org"] == "dev"
+    assert ch.calls[0][1]["orgs"] == ["dev"]
 
 
 def test_scoped_token_reads_capabilities_over_http(monkeypatch: pytest.MonkeyPatch) -> None:

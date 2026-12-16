@@ -1,0 +1,1903 @@
+"""`loom authority migrate`'s pre-copy (docs/architecture/authority-migration.md): every
+Postgres table has a class, a ClickHouse row converts to the row a commit stores, the
+copy and its read-back hash alike, a fingerprint pass reads again exactly the
+partitions it must, a scope cut short or failing verification is copied again, and the
+preconditions refuse what they name. The copy's Postgres statements run against real
+stores in `tests/integration/test_authority_migrate.py`."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from datetime import UTC, datetime
+from typing import Any
+from uuid import UUID
+
+import pytest
+
+from server.cli import authority_migrate
+from server.cli import authority_mover as mover
+from server.core import authority_copy, pg
+from server.core.errors import ValidationError
+from server.core.paths import MIGRATIONS_DIR, PG_MIGRATIONS_DIR
+from server.memory.store import pg_memory
+from server.memory.store.rows import MEMORY_PERSISTED_COLS, build_first_version_row
+from server.settings import settings
+from tests.fixtures.previous_usage_fold import fold_alter
+from tests.unit.clickhouse_local import CLICKHOUSE, LocalCH, ddl, run
+
+NOW = datetime(2030, 1, 2, 3, 4, 5)
+
+
+def test_every_postgres_table_has_a_class() -> None:
+    created = {
+        m.group(1)
+        for path in sorted(PG_MIGRATIONS_DIR.glob("*.sql"))
+        for m in re.finditer(
+            r"CREATE (?:UNLOGGED )?TABLE IF NOT EXISTS loom\.(\w+)", path.read_text()
+        )
+    }
+    assert created == set(authority_copy.TABLE_CLASSES)
+
+
+def test_an_erasure_reaches_every_table_the_pre_copy_fills_but_the_refusals() -> None:
+    """A refusal outlives an erasure under the Postgres authority too."""
+    assert set(authority_copy.FORGOTTEN_TABLES) == {
+        t
+        for t, c in authority_copy.TABLE_CLASSES.items()
+        if c.startswith("copied") and "window" not in c
+    } - {"memory_refusals"}
+    # Each is removed by namespace and found by user.
+    for table in authority_copy.FORGOTTEN_TABLES:
+        sql = "\n".join(p.read_text() for p in sorted(PG_MIGRATIONS_DIR.glob("*.sql")))
+        body = sql.split(f"CREATE TABLE IF NOT EXISTS loom.{table} (", 1)[1].split(");", 1)[0]
+        assert "namespace text" in body and "user_id text" in body, table
+
+
+def _writer_row(**over: Any) -> dict[str, Any]:
+    """A `loom.memory` row as a writer builds it."""
+    row = build_first_version_row(
+        {
+            "org": "o",
+            "namespace": "n",
+            "agent": "a",
+            "user_id": "u",
+            "session_id": "-",
+            "memory_key": "k",
+            "memory_type": "fact",
+            "value": '{"x": 1}',
+            "confidence": 0.9,
+            "version": 1_900_000_000_123_456_789,
+            "content_sha256": "ab" * 32,
+            "status": "active",
+            "actor": "sa:w",
+            "source_class": "direct",
+            "memory_id": str(UUID(int=1)),
+        },
+        now=NOW,
+    )
+    row.update(over)
+    return {c: row.get(c) for c in MEMORY_PERSISTED_COLS}
+
+
+def _ch_row(**over: Any) -> dict[str, Any]:
+    """The same row as a raw ClickHouse read returns it: the hash as padded bytes, ids as
+    UUIDs and `value_json` as a parsed object."""
+    row = _writer_row(**over)
+    row["memory_id"] = UUID(str(row["memory_id"]))
+    row["conflict_with"] = [UUID(str(i)) for i in row["conflict_with"] or []]
+    row["content_sha256"] = str(row["content_sha256"]).encode().ljust(64, b"\x00")
+    row["value_json"] = json.loads(row["value"]) if row["value"].startswith("{") else {}
+    return row
+
+
+def test_a_clickhouse_row_converts_to_the_row_a_commit_stores() -> None:
+    """The mover stores what a commit of the writer's row stores."""
+    for over in (
+        {},
+        {"conflict_with": [str(UUID(int=7))]},
+        {"value": "plain text"},
+        # Shorter than the FixedString(64) column, which pads it with NULs.
+        {"content_sha256": "ab" * 8},
+    ):
+        writer = _writer_row(**over)
+        writer["value_json"] = writer["value"] if writer["value"].startswith("{") else "{}"
+        assert mover.stored_row(_ch_row(**over)) == pg_memory.sparse_row(
+            pg_memory.encode_row(writer)
+        )
+
+
+def test_a_row_lacking_a_column_is_refused() -> None:
+    row = _ch_row()
+    del row["actor"]
+    with pytest.raises(RuntimeError, match="actor"):
+        mover.stored_row(row)
+
+
+def test_a_value_postgres_cannot_store_is_refused_naming_its_scope_and_key() -> None:
+    with pytest.raises(mover.Refused, match=r"scope o/n, key 'k'"):
+        mover._convert(("o", "n"), _ch_row(value="a\x00b"))
+    with pytest.raises(ValidationError):
+        mover.stored_row(_ch_row(value="a\x00b"))
+
+
+def test_a_revision_keeps_only_a_profile_payload_and_always_its_metadata() -> None:
+    fact = mover.revision(mover.stored_row(_ch_row()))
+    assert fact["row"] is None
+    assert (fact["agent"], fact["memory_key"], fact["status"]) == ("a", "k", "active")
+    assert fact["committed_at"] == datetime(2030, 3, 17, 17, 46, 40, 123456, tzinfo=UTC)
+    assert fact["audit"] == {"migrated": True}
+    assert set(fact) == set(mover.REVISION_COLUMNS)
+    profile = mover.revision(mover.stored_row(_ch_row(agent="-", memory_type="profile")))
+    assert profile["row"] is not None and profile["row"]["memory_type"] == "profile"
+    # An agent's own `profile` row is cleared, as `pg_memory.CLEARABLE` clears it.
+    agents = mover.revision(mover.stored_row(_ch_row(agent="a", memory_type="profile")))
+    assert agents["row"] is None
+
+
+def test_the_copy_and_its_read_back_hash_alike() -> None:
+    """Postgres reads a timestamptz back aware in its session's zone, a uuid as a UUID,
+    and jsonb through JSON; the copy built them naive or aware, as text, and as dicts."""
+    stored = mover.stored_row(_ch_row(agent="-", memory_type="profile"))
+    built = mover.revision(stored)
+    naive = dict(built) | {"committed_at": built["committed_at"].replace(tzinfo=None)}
+    read_back = dict(built) | {
+        "memory_id": UUID(built["memory_id"]),
+        "committed_at": built["committed_at"].astimezone(datetime.now().astimezone().tzinfo),
+        "row": json.loads(json.dumps(built["row"])),
+        "audit": json.loads(json.dumps(built["audit"])),
+    }
+    assert mover.digest(built) == mover.digest(read_back) == mover.digest(naive)
+    assert mover.digest(built) != mover.digest(built | {"status": "deleted"})
+    assert mover.digest(mover.head(stored)) != mover.digest(
+        mover.head(mover.stored_row(_ch_row(redacted_at=NOW)))
+    )
+
+
+# ---- real SQL on clickhouse-local -------------------------------------------------------
+
+needs_clickhouse = pytest.mark.skipif(CLICKHOUSE is None, reason="no clickhouse binary")
+
+
+def _insert(*rows: dict[str, Any]) -> str:
+    cols = sorted({c for r in rows for c in r})
+    values = ", ".join(
+        "(" + ", ".join("NULL" if r.get(c) is None else repr(r[c]) for c in cols) + ")"
+        for r in rows
+    )
+    return f"INSERT INTO loom.memory ({', '.join(cols)}) VALUES {values}"
+
+
+def _row(key: str, version: int, **over: Any) -> dict[str, Any]:
+    return {
+        "org": "o",
+        "namespace": "n",
+        "agent": "a",
+        "user_id": "u",
+        "session_id": "-",
+        "memory_key": key,
+        "version": version,
+        "content_sha256": "x",
+        "created_at": "2026-01-05 00:00:00",
+        **over,
+    }
+
+
+async def _fingerprint(*rows: dict[str, Any]) -> str:
+    ch = LocalCH("USE loom", ddl("memory"), _insert(*rows))
+    out = await mover._partition_fingerprints(ch, "memory", "202601", 1, mover.ServerPin())
+    return out[("o", "n")]
+
+
+@needs_clickhouse
+@pytest.mark.asyncio
+async def test_the_fingerprint_counts_a_row_holding_a_null() -> None:
+    """cityHash64 of a NULL argument is NULL, which `sum` skips: the row with no
+    `redacted_at` still changes the hash when its hash column does."""
+    one = await _fingerprint(_row("k", 1), _row("j", 1))
+    assert one.startswith(f"{mover.FORM}:2:2:")
+    assert await _fingerprint(_row("k", 1), _row("j", 1, content_sha256="y")) != one
+    assert await _fingerprint(_row("k", 1), _row("j", 1, redacted_at=str(NOW))) != one
+
+
+@needs_clickhouse
+@pytest.mark.asyncio
+async def test_a_lightweight_update_changes_its_partition_part_set() -> None:
+    """A lightweight update writes a patch part under `patch-<hash>-<partition>`: it
+    counts in the data partition's set."""
+    setup = ["USE loom", "SET enable_lightweight_update = 1", ddl("memory"), _insert(_row("k", 1))]
+    before = await mover._part_sets(LocalCH(*setup), "memory", mover.ServerPin())
+    after = await mover._part_sets(
+        LocalCH(*setup, "UPDATE loom.memory SET recall_count = 3 WHERE memory_key = 'k'"),
+        "memory",
+        mover.ServerPin(),
+    )
+    assert set(before) == set(after) == {"202601"}
+    assert before["202601"] != after["202601"]
+
+
+@needs_clickhouse
+@pytest.mark.asyncio
+async def test_pages_read_every_row_once_across_tied_leading_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(mover, "PAGE_ROWS", 2)
+    rows = [
+        _row(key, v, agent=agent)
+        for agent in ("a", "b")
+        for key, v in (("k", 1), ("k", 2), ("j", 1))
+    ]
+    ch = LocalCH(
+        "USE loom",
+        ddl("memory_versions"),
+        _insert(*rows).replace("loom.memory ", "loom.memory_versions "),
+    )
+    for size in (2, 3, 6, 7):
+        monkeypatch.setattr(mover, "PAGE_ROWS", size)
+        seen = [
+            (r["agent"], r["memory_key"], int(r["version"]))
+            async for page in mover._pages(
+                ch, "memory_versions", ("o", "n"), mover.REVISION_ORDER, 1, mover.ServerPin()
+            )
+            for r in page
+        ]
+        assert sorted(seen) == sorted((r["agent"], r["memory_key"], r["version"]) for r in rows)
+        assert len(seen) == len(set(seen)) == 6, size
+
+
+@needs_clickhouse
+@pytest.mark.asyncio
+async def test_a_head_whose_versions_sit_in_two_partitions_is_read_once() -> None:
+    """Fails when a profile that sets `do_not_merge_across_partitions_select_final`
+    makes FINAL keep a head's older version from another partition beside its newest."""
+    ch = LocalCH(
+        "USE loom",
+        "SET do_not_merge_across_partitions_select_final = 1",
+        ddl("memory"),
+        _insert(_row("k", 1), _row("k", 2, created_at="2026-02-05 00:00:00")),
+    )
+    seen = [
+        int(r["version"])
+        async for page in mover._pages(
+            ch, "memory", ("o", "n"), mover.HEAD_ORDER, 1, mover.ServerPin()
+        )
+        for r in page
+    ]
+    assert seen == [2]
+
+
+@needs_clickhouse
+@pytest.mark.asyncio
+async def test_every_read_of_a_pass_refuses_a_second_server() -> None:
+    """Fails when the part sets, a partition's fingerprints or a scope's pages are read
+    from a server other than the one the pass read before."""
+    ch = LocalCH("USE loom", ddl("memory"), _insert(_row("k", 1)))
+    reads = (
+        lambda pin: mover._part_sets(ch, "memory", pin),
+        lambda pin: mover._partition_fingerprints(ch, "memory", "202601", 1, pin),
+        lambda pin: _drain(mover._pages(ch, "memory", ("o", "n"), mover.HEAD_ORDER, 1, pin)),
+    )
+    for read in reads:
+        assert await read(mover.ServerPin())
+        pin = mover.ServerPin()
+        pin.check("another-server")
+        with pytest.raises(mover.Refused, match="two ClickHouse servers"):
+            await read(pin)
+
+
+async def _drain(pages: Any) -> list[Any]:
+    return [page async for page in pages]
+
+
+@needs_clickhouse
+@pytest.mark.asyncio
+async def test_a_copied_head_carries_the_counters_a_read_serves() -> None:
+    """Fails when a head is copied with the counters of its last write: the usage fold
+    does not raise them on `loom.memory`, so a Postgres-served export would lose them."""
+    used, seeded = (f"00000000-0000-0000-0000-00000000000{i}" for i in (1, 2))
+    recalled = datetime(2026, 1, 6)
+    ch = LocalCH(
+        "USE loom",
+        ddl("memory"),
+        ddl("memory_usage_totals"),
+        _insert(_row("used", 1, memory_id=used), _row("seeded", 1, memory_id=seeded)),
+        "ALTER TABLE loom.memory UPDATE evidence_count = 7 WHERE memory_key = 'seeded' "
+        "SETTINGS mutations_sync = 2",
+        "INSERT INTO loom.memory_usage_totals (memory_id, org, namespace, evidence_count, "
+        f"recall_count, last_recalled_at) VALUES ('{used}', 'o', 'n', 2, 50, '{recalled}'), "
+        # The same id in another namespace counts for nothing here.
+        f"('{seeded}', 'o', 'other', 40, 40, '{recalled}')",
+    )
+    [page] = await _drain(
+        mover._pages(ch, "memory", ("o", "n"), mover.HEAD_ORDER, 1, mover.ServerPin())
+    )
+    heads = mover._counted(page, await mover._scope_totals(ch, ("o", "n"), 1))
+    # clickhouse-local answers a time as its text.
+    assert {
+        r["memory_key"]: (r["evidence_count"], r["recall_count"], r["last_recalled_at"])
+        for r in heads
+    } == {"used": (3, 50, str(recalled)), "seeded": (7, 0, None)}
+
+
+class _CappedLater(LocalCH):
+    """The last page's read capped below the scope's rows: ClickHouse refuses it when
+    its index analysis leaves the whole scope to read."""
+
+    async def query_all(self, sql: str, params: dict[str, Any] | None = None, **_: Any) -> Any:
+        if params and params.get("k3", "") >= "k039999":
+            return run([*self.setup, "SET max_rows_to_read = 20000"], sql, params)
+        return await super().query_all(sql, params)
+
+
+@needs_clickhouse
+@pytest.mark.asyncio
+async def test_a_later_page_reads_a_range_of_the_index_not_the_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a page past the first reads the scope from its start (a tuple
+    comparison, which the primary index does not narrow on): a copy quadratic in the
+    scope's rows."""
+    monkeypatch.setattr(mover, "PAGE_ROWS", 10_000)
+    ch = _CappedLater(
+        "USE loom",
+        ddl("memory"),
+        "INSERT INTO loom.memory (org, namespace, agent, user_id, session_id, memory_key, "
+        "version, created_at) SELECT 'o', 'n', 'a', 'u', '-', "
+        "concat('k', leftPad(toString(number), 6, '0')), 1, '2026-01-05' FROM numbers(50000)",
+    )
+    sizes = [
+        len(page)
+        async for page in mover._pages(
+            ch, "memory", ("o", "n"), mover.HEAD_ORDER, 1, mover.ServerPin()
+        )
+    ]
+    assert sizes == [10_000] * 5
+
+
+class _Reads:
+    """A ClickHouse answering nothing, keeping the statements it was sent."""
+
+    def __init__(self) -> None:
+        self.sql: list[str] = []
+        self.params: list[Any] = []
+
+    async def query_all(self, sql: str, params: Any = None) -> list[Any]:
+        self.sql.append(sql)
+        self.params.append(params)
+        return []
+
+
+@pytest.mark.asyncio
+async def test_a_pass_reads_with_its_read_settings() -> None:
+    """Fails when a page or a partition fingerprint reads without sequential
+    consistency (a replica that has not fetched a quorum insert answers without it),
+    folds a key only within a partition, or ignores the thread cap."""
+    ch = _Reads()
+    await _drain(mover._pages(ch, "memory", ("o", "n"), mover.HEAD_ORDER, 2, mover.ServerPin()))
+    await mover._partition_fingerprints(ch, "memory", "202601", 2, mover.ServerPin())
+    assert len(ch.sql) == 2 and [p["threads"] for p in ch.params] == [2, 2]
+    for sql in ch.sql:
+        assert sql.endswith(
+            "SETTINGS max_threads = {threads:UInt32}, select_sequential_consistency = 1, "
+            "do_not_merge_across_partitions_select_final = 0"
+        ), sql
+
+
+def _fold_statement() -> tuple[str, Any]:
+    """The previous build's usage fold fallback ALTER UPDATE and its parameters."""
+    when = datetime(2026, 1, 1, tzinfo=UTC)
+    return fold_alter(
+        "o", "n", "00000000-0000-0000-0000-000000000001", evidence=3, recall=2, recalled=when
+    )
+
+
+def _held_back(sql: str, params: Any) -> list[tuple[str, bool]]:
+    """Each mutation `sql` makes in clickhouse-local, and whether the pass's predicate
+    holds a pass back for it."""
+    rows = run(
+        ["USE loom", ddl("memory"), sql],
+        "SELECT command, NOT match(command, {c:String}) AS held FROM system.mutations",
+        {**params, "c": mover.COUNTERS_ONLY},
+    )
+    return [(str(r["command"]), bool(int(r["held"]))) for r in rows]
+
+
+def _fold_command() -> str:
+    """`system.mutations.command` of the usage fold's fallback, as ClickHouse spells it."""
+    [(command, held)] = _held_back(*_fold_statement())
+    assert not held, command
+    return command
+
+
+@needs_clickhouse
+@pytest.mark.asyncio
+async def test_only_the_usage_folds_counter_mutation_holds_no_pass_back() -> None:
+    """Fails when the usage fold's counter-only fallback, as the previous build's fold
+    writes it, holds passes back, or when a mutation that sets any column beside the recall
+    counters (before, between or after them) or removes rows is left out of the
+    hold-back."""
+    fold = _fold_command()
+    # Spelt with or without the parentheses ClickHouse puts around it.
+    assert re.match(mover.COUNTERS_ONLY, fold) and re.match(mover.COUNTERS_ONLY, fold[1:])
+    first = "(UPDATE evidence_count = "
+    between = "), recall_count = "
+    before_where = ") WHERE "
+    assert fold.count(between) == 1 and fold.count(before_where) == 1
+    recall = fold[fold.index("recall_count = ") : fold.index("), last_recalled_at = ")]
+    held = (
+        fold.replace(first, "(UPDATE value = lower(value), evidence_count = "),
+        # The fold's whole text after another assignment: held only with the anchor.
+        "(UPDATE value = lower(value), " + fold[1:],
+        fold.replace(between, "), value = lower(value), recall_count = "),
+        # An assignment between two copies of the fold's own text, which a span that may
+        # cross `=` would swallow.
+        fold.replace(between, f"), value = lower(value), {recall}{between}"),
+        fold.replace(before_where, "), value = lower(value) WHERE "),
+        fold.replace(before_where, "), tombstoned_at = now() WHERE "),
+        "(UPDATE tombstoned_at = now(), value = '' WHERE org = 'o')",
+        "(DELETE WHERE org = 'o' AND user_id = 'u')",
+    )
+    ch = LocalCH()
+    for command in (fold, *held):
+        [row] = await ch.query_all(
+            "SELECT NOT match({s:String}, {c:String}) AS held",
+            params={"s": command, "c": mover.COUNTERS_ONLY},
+        )
+        assert bool(int(row["held"])) is (command != fold), command
+    # A further command in the fold's ALTER is a mutation of its own, held back.
+    sql, params = _fold_statement()
+    both = sql.replace(
+        " SETTINGS mutations_sync", ", DELETE WHERE org = 'o' SETTINGS mutations_sync"
+    )
+    assert sorted(held for _command, held in _held_back(both, params)) == [False, True]
+
+
+def test_reads_from_two_servers_refuse() -> None:
+    pin = mover.ServerPin()
+    pin.check("h1")
+    pin.check("h1")
+    with pytest.raises(mover.Refused, match="two ClickHouse servers"):
+        pin.check("h2")
+
+
+# ---- the fingerprint pass ---------------------------------------------------------------
+
+
+class _CH:
+    def __init__(self, parts: dict[str, str], scopes: dict[str, dict[tuple[str, str], int]]):
+        self.parts, self.scopes = parts, scopes
+        self.read: list[str] = []
+
+    async def query_all(self, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "system.parts" in sql:
+            return [{"partition": p, "parts": s, "mover_host": "h"} for p, s in self.parts.items()]
+        self.read.append(params["p"])
+        return [
+            {"org": o, "namespace": n, "n": f, "u": 1, "h": 2, "mover_host": "h"}
+            for (o, n), f in self.scopes.get(params["p"], {}).items()
+        ]
+
+
+class _MoverRows:
+    """A Postgres connection whose mover rows are `rows`."""
+
+    def __init__(self, rows: list[tuple[str, str, str, str, str]]) -> None:
+        self.rows = rows
+
+    async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
+        assert "FROM loom.authority_mover_scopes WHERE source_table = $1" in sql
+        return [
+            {"org": o, "namespace": n, "partition_id": p, "fingerprint": f, "parts": s}
+            for o, n, p, f, s in self.rows
+        ]
+
+
+def _recording(monkeypatch: pytest.MonkeyPatch, rows: list[tuple[str, str, str, str, str]]) -> None:
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def dedicated(**_: Any) -> Any:
+        yield _MoverRows(rows)
+
+    monkeypatch.setattr(pg, "dedicated", dedicated)
+
+
+def _fp(n: int) -> str:
+    return f"{mover.FORM}:{n}:1:2"
+
+
+async def _pass(ch: _CH) -> mover.Pass:
+    return await mover.fingerprint_pass(ch, "memory", threads=1, pin=mover.ServerPin())
+
+
+@pytest.mark.asyncio
+async def test_a_pass_reads_only_partitions_whose_parts_or_form_changed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _recording(
+        monkeypatch,
+        [
+            ("o", "same", "p1", _fp(3), "s1"),
+            ("o", "merged", "p2", _fp(3), "old"),
+            ("o", "written", "p3", _fp(3), "old"),
+            ("o", "gone", "p4", _fp(3), "s4"),
+            ("o", "old-form", "p5", "3:1:2", "s5"),
+        ],
+    )
+    ch = _CH(
+        {"p1": "s1", "p2": "new", "p3": "new", "p5": "s5", "p6": "s6"},
+        {
+            "p2": {("o", "merged"): 3},
+            "p3": {("o", "written"): 4},
+            "p5": {("o", "old-form"): 3},
+            "p6": {("o", "fresh"): 1},
+        },
+    )
+    out = await _pass(ch)
+    assert sorted(ch.read) == ["p2", "p3", "p5", "p6"]
+    assert out.changed == {("o", "written"), ("o", "gone"), ("o", "old-form"), ("o", "fresh")}
+    assert out.parts["p4"] == "" and out.scopes["p4"] == {}
+    assert mover._fingerprints_for(("o", "gone"), {"memory": out}) == {("memory", "p4"): ""}
+    # Only the recomputed partitions a scope holds rows or a mover row in: a first pass
+    # writes no mover row for a partition the scope never had rows in.
+    assert mover._fingerprints_for(("o", "fresh"), {"memory": out}) == {("memory", "p6"): _fp(1)}
+    # Rows count every partition: as recorded where skipped, as read where recomputed.
+    assert out.rows[("o", "same")] == 3 and out.rows[("o", "written")] == 4
+    assert ("o", "gone") not in out.rows
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marked", [mover.PENDING + _fp(3), mover.PENDING, "forgotten"])
+async def test_a_scope_left_unverified_or_forgotten_is_copied_again(
+    monkeypatch: pytest.MonkeyPatch, marked: str
+) -> None:
+    """A copy cut short or failing verification leaves its rows pending with no part set,
+    and an erasure marks them forgotten: their partitions are read again and the scope
+    counts as changed though nothing was written since, while a verified scope beside
+    it stays unchanged."""
+    _recording(
+        monkeypatch,
+        [("o", "a", "p1", _fp(3), "s1"), ("o", "s", "p1", marked, "")],
+    )
+    ch = _CH({"p1": "s1"}, {"p1": {("o", "a"): 3, ("o", "s"): 3}})
+    out = await _pass(ch)
+    assert ch.read == ["p1"]
+    assert out.changed == {("o", "s")}
+
+
+# ---- the pass loop ----------------------------------------------------------------------
+
+
+class _Calls:
+    def __init__(self, outcomes: list[Any]) -> None:
+        self.outcomes, self.verified = outcomes, 0
+        self.waits: list[float] = []
+
+
+def _loop(monkeypatch: pytest.MonkeyPatch, outcomes: list[Any]) -> _Calls:
+    """`_copy_verified` with each copy's outcome scripted: a list of problems, or an
+    exception the copy raises."""
+    calls = _Calls(outcomes)
+
+    async def copy_scope(*_: Any) -> mover.Copied:
+        outcome = calls.outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        calls.problems = outcome  # type: ignore[attr-defined]
+        return mover.Copied(heads=1, revisions=2)
+
+    async def verify_scope(scope: Any, copied: Any) -> list[str]:
+        return calls.problems  # type: ignore[attr-defined,no-any-return]
+
+    async def verified(scope: Any) -> None:
+        calls.verified += 1
+
+    async def sleep(seconds: float) -> None:
+        calls.waits.append(seconds)
+
+    monkeypatch.setattr(mover, "copy_scope", copy_scope)
+    monkeypatch.setattr(mover, "verify_scope", verify_scope)
+    monkeypatch.setattr(mover, "_verified", verified)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_a_scope_verifying_on_a_later_try_is_recorded_verified(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a scope verifying on a later try is not recorded, or when a torn read,
+    which a replica's fetch of the revision's part may end, is tried again at once."""
+    calls = _loop(monkeypatch, [["hashes differ"], mover.Torn("torn"), []])
+    copied = await mover._copy_verified(None, ("o", "n"), {}, 1, mover.ServerPin())
+    assert (copied.heads, copied.revisions, calls.verified) == (1, 2, 1)
+    assert calls.waits == [mover.TORN_WAIT_S]
+
+
+@pytest.mark.asyncio
+async def test_three_failures_stop_the_run_naming_the_scope_its_rows_left_pending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = _loop(monkeypatch, [["a"], mover.Torn("heads read without their revision"), ["c"]])
+    with pytest.raises(mover.Refused, match=r"scope o/n failed verification 3 times: c"):
+        await mover._copy_verified(None, ("o", "n"), {}, 1, mover.ServerPin())
+    assert calls.verified == 0 and not calls.outcomes
+    # A torn last try refuses without a wait after it.
+    calls = _loop(monkeypatch, [["a"], ["b"], mover.Torn("heads read without their revision")])
+    with pytest.raises(mover.Refused, match="3 times: heads read without"):
+        await mover._copy_verified(None, ("o", "n"), {}, 1, mover.ServerPin())
+    assert calls.waits == []
+
+
+@pytest.mark.asyncio
+async def test_a_copy_error_is_not_retried_as_a_verification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _loop(monkeypatch, [RuntimeError("Postgres went away"), []])
+    with pytest.raises(RuntimeError, match="went away"):
+        await mover._copy_verified(None, ("o", "n"), {}, 1, mover.ServerPin())
+
+
+# ---- preconditions ----------------------------------------------------------------------
+
+
+class _GrantsCH:
+    def __init__(
+        self,
+        grants: list[tuple[Any, ...]],
+        *,
+        roles: int = 0,
+        users: dict[str, str] | None = None,
+        me: str = "loom_mover",
+        granted: bytes = b"1\n",
+    ) -> None:
+        self.grants, self.roles, self.me, self.granted = grants, roles, me, granted
+        self.users = {"loom_app": "local_directory", "loom_next": "local_directory"}
+        self.users.update(users or {})
+
+    async def query_one(self, sql: str, params: dict[str, Any] | None = None) -> Any:
+        if "currentUser" in sql:
+            return {"u": self.me}
+        if "system.users" in sql:
+            storage = self.users.get((params or {})["u"])
+            return None if storage is None else {"storage": storage}
+        return {"n": self.roles}
+
+    async def query_all(self, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        # A grant's third field marks a partial revoke, which the query leaves out.
+        grants = [(*g, False)[:3] for g in self.grants]
+        if "AND NOT is_partial_revoke" in sql:
+            grants = [g for g in grants if not g[2]]
+        return [{"access_type": a, "database": d, "own": d == "loom"} for a, d, _ in grants]
+
+    async def raw_bytes(self, sql: str) -> bytes:
+        return self.granted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "grants",
+    [
+        [("INSERT", "loom")],
+        [("ALL", "loom")],
+        [("SELECT", "loom"), ("INSERT", None)],
+        # A REVOKE of one table from `ALL` on the database lists a partial revoke.
+        [("ALL", "loom"), ("ALL", None, True)],
+    ],
+)
+async def test_a_user_holding_insert_directly_can_be_fenced(grants: Any) -> None:
+    await mover.check_fenceable(_GrantsCH(grants), "loom_app")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ch", "reason"),
+    [
+        (_GrantsCH([("INSERT", "loom"), ("ROLE ADMIN", None)]), "manage access"),
+        (_GrantsCH([("ALL", None)]), "manage access"),
+        (_GrantsCH([("INSERT", "loom"), ("ACCESS MANAGEMENT", None)]), "manage access"),
+        (_GrantsCH([("INSERT", "other")]), "no INSERT directly"),
+        (_GrantsCH([("INSERT", "loom")], roles=1), "holds roles"),
+        (_GrantsCH([("INSERT", "loom")], users={"loom_app": "users_xml"}), "defined in XML"),
+        (_GrantsCH([("INSERT", "loom")], me="loom_app"), "the user it fences"),
+    ],
+)
+async def test_a_user_a_revoke_cannot_fence_is_refused(ch: _GrantsCH, reason: str) -> None:
+    with pytest.raises(mover.Refused, match=reason):
+        await mover.check_fenceable(ch, "loom_app")
+    with pytest.raises(mover.Refused, match="no user loom_gone"):
+        await mover.check_fenceable(_GrantsCH([]), "loom_gone")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ch", "next_user", "reason"),
+    [
+        (_GrantsCH([]), "loom_app", "a user of its own"),
+        (_GrantsCH([], me="loom_next"), "loom_next", "a user of its own"),
+        (_GrantsCH([], users={"loom_next": "users_xml"}), "loom_next", "defined in XML"),
+        (_GrantsCH([]), "loom_none", "no user loom_none"),
+        (_GrantsCH([], granted=b"0\n"), "loom_next", "lacks INSERT"),
+    ],
+)
+async def test_a_next_user_the_switch_cannot_start_on_is_refused(
+    ch: _GrantsCH, next_user: str, reason: str
+) -> None:
+    with pytest.raises(mover.Refused, match=reason):
+        await mover.check_next_user(ch, "loom_app", next_user, "pw")
+
+
+@pytest.mark.asyncio
+async def test_a_next_user_that_writes_memory_passes() -> None:
+    await mover.check_next_user(_GrantsCH([]), "loom_app", "loom_next", "pw")
+
+
+class _OneCH:
+    def __init__(self, one: Any = None, rows: list[dict[str, Any]] | None = None) -> None:
+        self.one, self.rows = one, rows or []
+
+    async def query_one(self, sql: str, params: Any = None) -> Any:
+        return self.one
+
+    async def query_all(self, sql: str, params: Any = None) -> list[dict[str, Any]]:
+        return self.rows
+
+
+@pytest.mark.asyncio
+async def test_the_capacity_estimate_keeps_its_headroom() -> None:
+    ch = _OneCH({"b": 8 * 10**9})
+    assert await mover.check_capacity(ch, 10.5) == 8 * 10**9
+    with pytest.raises(mover.Refused, match="30% headroom exceeds --pg-capacity-gb 10"):
+        await mover.check_capacity(ch, 10)
+
+
+@pytest.mark.asyncio
+async def test_a_table_ttl_refuses_and_a_column_naming_ttl_does_not() -> None:
+    """Fails when a TTL that deletes rows passes, or one that only moves parts (tiering,
+    which the Postgres authority keeps) or a column's text naming TTL refuses."""
+    column = "CREATE TABLE loom.memory (`c` String COMMENT ' TTL ') ENGINE = RMT ORDER BY c"
+    await mover.check_no_ttl(_OneCH(rows=[{"name": "memory", "create_table_query": column}]))
+    table = "CREATE TABLE loom.memory (`c` DateTime) ENGINE = RMT ORDER BY c TTL c + 1"
+    with pytest.raises(mover.Refused, match="memory"):
+        await mover.check_no_ttl(_OneCH(rows=[{"name": "memory", "create_table_query": table}]))
+    base = "CREATE TABLE loom.memory (`c` DateTime) ENGINE = RMT ORDER BY c TTL "
+    tiering = (
+        "multiIf(namespace = 'a,b', c + toIntervalDay(3), c + toIntervalDay(9)) TO VOLUME 'warm'"
+    )
+    kept = (
+        tiering,
+        f"{tiering}, c + toIntervalDay(30) TO DISK 'cold' SETTINGS index_granularity = 64",
+        "c + toIntervalDay(1) RECOMPRESS CODEC(ZSTD(9))",
+    )
+    deleting = (
+        f"{tiering}, c + toIntervalDay(90)",
+        f"c + toIntervalDay(90) DELETE, {tiering}",
+        "c + toIntervalDay(90) DELETE WHERE namespace = 'x'",
+        "c + toIntervalDay(90) GROUP BY c SET n = sum(n)",
+        # Quoted text that spells a clause is not one.
+        "c + toIntervalDay(90) DELETE WHERE namespace = ' TO VOLUME '",
+        "c + toIntervalDay(90) TO VOLUME ' SETTINGS ', c + toIntervalDay(99)",
+    )
+    for ttl in kept:
+        assert not mover.deleting_ttl(base + ttl), ttl
+    for ttl in deleting:
+        assert mover.deleting_ttl(base + ttl), ttl
+    # A column TTL clears the column's values in place.
+    columns = "CREATE TABLE loom.memory (`c` DateTime, `value` String TTL c + toIntervalDay(30)"
+    assert mover.deleting_ttl(columns + ") ENGINE = RMT ORDER BY c")
+    named = "CREATE TABLE loom.memory (`c` DateTime, ` TTL ` String DEFAULT ' TTL '"
+    assert not mover.deleting_ttl(named + ") ENGINE = RMT ORDER BY c")
+
+
+@needs_clickhouse
+def test_a_ttl_as_clickhouse_spells_it() -> None:
+    """Fails when the TTL's elements are read past its clause into the table's settings,
+    which ClickHouse lists after it, several of them."""
+    create = (
+        "CREATE TABLE loom.t (c DateTime, n UInt32) ENGINE = MergeTree ORDER BY c "
+        "TTL c + toIntervalDay(1) RECOMPRESS CODEC(ZSTD(9))"
+    )
+    [kept] = run(
+        [create + " SETTINGS index_granularity = 64, merge_with_ttl_timeout = 3600"],
+        "SELECT create_table_query FROM system.tables WHERE name = 't'",
+    )
+    query = str(kept["create_table_query"])
+    assert query.count(" SETTINGS ") == 1 and ", merge_with_ttl_timeout" in query, query
+    assert not mover.deleting_ttl(query)
+    [deleting] = run(
+        [f"{create}, c + toIntervalDay(90) SETTINGS index_granularity = 64"],
+        "SELECT create_table_query FROM system.tables WHERE name = 't'",
+    )
+    assert mover.deleting_ttl(str(deleting["create_table_query"]))
+    [column] = run(
+        [
+            "CREATE TABLE loom.t (c DateTime, v String TTL c + toIntervalDay(30) COMMENT 'x') "
+            "ENGINE = MergeTree ORDER BY c"
+        ],
+        "SELECT create_table_query FROM system.tables WHERE name = 't'",
+    )
+    assert mover.deleting_ttl(str(column["create_table_query"])), column
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("record", "reason"),
+    [
+        (None, "records no authority"),
+        ({"authority": "migrating", "epoch": 2}, "the switch has begun"),
+        ({"authority": "postgres", "epoch": 1}, "already postgres"),
+    ],
+)
+async def test_the_pre_copy_needs_a_clickhouse_record(
+    monkeypatch: pytest.MonkeyPatch, record: Any, reason: str
+) -> None:
+    from server.core import pg_profile
+
+    async def recorded(ch: Any, *, warn: bool = True) -> Any:
+        return record
+
+    monkeypatch.setattr(pg_profile, "ch_record_if_migrated", recorded)
+    with pytest.raises(mover.Refused, match=reason):
+        await mover.ch_record(None)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "reason"),
+    [
+        ("storage_authority", "postgres", "LOOM_STORAGE_AUTHORITY=clickhouse"),
+        ("pg_dsn", "", "LOOM_PG_DSN"),
+        ("retention_memory_days", 30, "TTLs"),
+        ("retention_memory_embeddings_days", 30, "TTLs"),
+        ("retention_documents_days", 30, "TTLs"),
+        ("ch_timeout_read_s", 0, "LOOM_CH_TIMEOUT_READ_S"),
+        ("ch_timeout_read_s", float("nan"), "LOOM_CH_TIMEOUT_READ_S"),
+        ("ch_timeout_read_s", float("inf"), "LOOM_CH_TIMEOUT_READ_S"),
+    ],
+)
+def test_the_settings_a_pre_copy_refuses(
+    monkeypatch: pytest.MonkeyPatch, field: str, value: Any, reason: str
+) -> None:
+    monkeypatch.setattr(settings, "storage_authority", "clickhouse")
+    monkeypatch.setattr(settings, "pg_dsn", "postgres://x")
+    monkeypatch.setattr(settings, "ch_timeout_read_s", 30)
+    mover.check_settings()
+    monkeypatch.setattr(settings, field, value)
+    with pytest.raises(mover.Refused, match=reason):
+        mover.check_settings()
+
+
+class _PG:
+    """A Postgres with the mover's binding statements: `held` is its authority record
+    (absent when the table is), `memory` whether it holds a memory head, `copy` the id
+    of the pre-copy it holds, `binding` whether another first pass binds it now."""
+
+    def __init__(
+        self, held: dict[str, Any] | None, *, tables: bool, memory: bool, copy: str | None = None
+    ) -> None:
+        self.held, self.tables, self.memory, self.copy = held, tables, memory, copy
+        self.migrated = False
+        self.binding = False
+        self.inserted: list[Any] = []
+
+    async def fetchval(self, sql: str, *args: Any) -> Any:
+        if "pg_try_advisory_xact_lock" in sql:
+            assert args == (mover._PASS_LOCK,)
+            return not self.binding
+        if "to_regclass" in sql:
+            return self.tables or self.migrated
+        if "SELECT copy_id" in sql:
+            return self.copy
+        return 1 if self.memory else None
+
+    async def fetchrow(self, sql: str, *args: Any) -> Any:
+        return self.held
+
+    async def execute(self, sql: str, *args: Any) -> None:
+        if "INSERT INTO loom.authority_mover_copy" in sql:
+            self.copy = args[0]
+        self.inserted.append(args)
+
+
+def _bound(monkeypatch: pytest.MonkeyPatch, store: _PG) -> None:
+    from contextlib import asynccontextmanager
+
+    from server.core.schema import pg_migrate
+
+    async def migrate() -> None:
+        store.migrated = True
+
+    @asynccontextmanager
+    async def transaction() -> Any:
+        yield store
+
+    monkeypatch.setattr(pg_migrate, "migrate", migrate)
+    monkeypatch.setattr(pg, "fetchval", store.fetchval)
+    monkeypatch.setattr(pg, "fetchrow", store.fetchrow)
+    monkeypatch.setattr(pg, "transaction", transaction)
+    monkeypatch.setattr(pg, "connection", transaction)
+
+
+_RECORD = {"authority": "clickhouse", "epoch": 4, "deployment_id": "d1"}
+_MIGRATING = {"authority": "migrating", "deployment_id": "d1"}
+
+
+@pytest.mark.asyncio
+async def test_an_empty_postgres_is_bound_to_the_deployment_with_a_copy_of_its_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _PG(None, tables=False, memory=False)
+    _bound(monkeypatch, store)
+    copy = await mover.bind_postgres(_RECORD, None)
+    assert copy.deployment_id == "d1" and copy.copy_id == store.copy
+    assert store.migrated and store.inserted == [(4, "d1"), (copy.copy_id,)]
+
+
+@pytest.mark.asyncio
+async def test_a_first_pass_binding_while_another_binds_refuses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when two first passes on an empty Postgres both insert its record, where
+    the second fails on the key instead of refusing."""
+    store = _PG(None, tables=False, memory=False)
+    store.binding = True
+    _bound(monkeypatch, store)
+    with pytest.raises(mover.Refused, match="another `loom authority migrate` pass"):
+        await mover.bind_postgres(_RECORD, None)
+    assert store.inserted == []
+
+
+@pytest.mark.asyncio
+async def test_the_movers_own_copy_is_taken_up_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = _PG(_MIGRATING, tables=True, memory=True, copy="c1")
+    _bound(monkeypatch, store)
+    marked = authority_copy.Marker("d1", "c1")
+    assert await mover.bind_postgres(_RECORD, marked) == marked
+    assert store.inserted == []
+
+
+@pytest.mark.asyncio
+async def test_a_copy_that_changed_while_postgres_migrated_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when the binding trusts its check from before the migrations: another
+    mover bound the same Postgres in between."""
+    from server.core.schema import pg_migrate
+
+    store = _PG(_MIGRATING, tables=True, memory=True, copy="c1")
+    _bound(monkeypatch, store)
+
+    async def migrate() -> None:
+        store.copy = "c2"
+
+    monkeypatch.setattr(pg_migrate, "migrate", migrate)
+    with pytest.raises(mover.Refused, match="marks the pre-copy c1, .* holds c2"):
+        await mover.bind_postgres(_RECORD, authority_copy.Marker("d1", "c1"))
+    assert store.inserted == []
+    # Another deployment's mover recorded `migrating` here while this one migrated.
+    other = _PG(None, tables=False, memory=False)
+    _bound(monkeypatch, other)
+
+    async def taken() -> None:
+        other.migrated = True
+        other.held = {"authority": "migrating", "deployment_id": "d2"}
+
+    monkeypatch.setattr(pg_migrate, "migrate", taken)
+    with pytest.raises(mover.Refused, match="not this mover's copy"):
+        await mover.bind_postgres(_RECORD, None)
+    assert other.inserted == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("store", "marked", "reason"),
+    [
+        # Another Postgres holds the marked copy: the erasures reach only that one.
+        (_PG(None, tables=False, memory=False), "c1", "holds none"),
+        (_PG(_MIGRATING, tables=True, memory=True, copy="c2"), "c1", "holds c2"),
+    ],
+)
+async def test_a_postgres_other_than_the_marked_copy_is_refused_before_it_is_migrated(
+    monkeypatch: pytest.MonkeyPatch, store: _PG, marked: str, reason: str
+) -> None:
+    _bound(monkeypatch, store)
+    with pytest.raises(mover.Refused, match=f"marks the pre-copy {marked}, .* {reason}"):
+        await mover.bind_postgres(_RECORD, authority_copy.Marker("d1", marked))
+    assert not store.migrated and store.inserted == []
+    with pytest.raises(mover.Refused, match="marks a pre-copy of deployment d0"):
+        await mover.bind_postgres(_RECORD, authority_copy.Marker("d0", "c1"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("held", "memory", "reason"),
+    [
+        ({"authority": "migrating", "deployment_id": "d2"}, False, "not this mover's copy"),
+        ({"authority": "postgres", "deployment_id": "d1"}, False, "records postgres"),
+        (None, True, "holds memory and records no authority"),
+    ],
+)
+async def test_a_postgres_another_deployment_holds_is_refused_before_it_is_migrated(
+    monkeypatch: pytest.MonkeyPatch, held: Any, memory: bool, reason: str
+) -> None:
+    store = _PG(held, tables=True, memory=memory)
+    _bound(monkeypatch, store)
+    with pytest.raises(mover.Refused, match=reason):
+        await mover.bind_postgres(_RECORD, None)
+    assert not store.migrated and store.inserted == []
+
+
+@pytest.mark.asyncio
+async def test_a_copy_with_memory_that_no_marker_names_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a pass reuses a copy holding memory after its marker went: erasures
+    since did not reach it. A copy bound before its first mark holds no memory yet."""
+    store = _PG(_MIGRATING, tables=True, memory=True, copy="c1")
+    _bound(monkeypatch, store)
+    with pytest.raises(mover.Refused, match="holds the pre-copy c1 with memory, .* marks no"):
+        await mover.bind_postgres(_RECORD, None)
+    assert not store.migrated and store.inserted == []
+    empty = _PG(_MIGRATING, tables=True, memory=False, copy="c1")
+    _bound(monkeypatch, empty)
+    copy = await mover.bind_postgres(_RECORD, None)
+    assert copy == authority_copy.Marker("d1", "c1") and empty.migrated
+
+
+# ---- status and the command -------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_status_refuses_before_any_pre_copy(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fetchval(sql: str, *args: Any) -> Any:
+        return False
+
+    monkeypatch.setattr(pg, "fetchval", fetchval)
+    with pytest.raises(mover.Refused, match="no pre-copy pass has run"):
+        await mover.status(None, 1, "d1")
+
+
+@pytest.mark.asyncio
+async def test_status_refuses_a_postgres_that_is_not_this_movers_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when `--status` reports every scope of a Postgres-authority deployment as
+    changed instead of refusing it."""
+    store = _PG({"authority": "postgres", "deployment_id": "d1"}, tables=True, memory=True)
+    _bound(monkeypatch, store)
+    with pytest.raises(mover.Refused, match="records postgres"):
+        await mover.status(None, 1, "d1")
+
+
+@pytest.mark.authority_copy
+@pytest.mark.asyncio
+async def test_status_counts_the_changed_scopes_rows_and_predicts_from_the_copy_rate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when --status counts other scopes' rows, predicts from anything but the
+    last copy rate, misses a scope a pass would refuse, or reads a Postgres that is not
+    the copy ClickHouse marks."""
+
+    async def fingerprints(
+        ch: Any, threads: int, pin: Any, timeout_s: float
+    ) -> dict[str, mover.Pass]:
+        assert timeout_s == 45.0
+        return {
+            "memory": mover.Pass(
+                changed={("o", "a"), ("o", "b\x00")},
+                rows={("o", "a"): 40, ("o", "quiet"): 9000},
+            ),
+            "memory_versions": mover.Pass(changed=set(), rows={("o", "a"): 60}),
+        }
+
+    async def last_rate(ch: Any) -> float:
+        return 50.0
+
+    marked: list[Any] = [authority_copy.Marker("d1", "c")]
+
+    async def marker(*_: Any) -> Any:
+        return marked[0]
+
+    _bound(monkeypatch, _PG(_MIGRATING, tables=True, memory=True, copy="c"))
+    monkeypatch.setattr(authority_copy, "marker", marker)
+    monkeypatch.setattr(mover, "fingerprints", fingerprints)
+    monkeypatch.setattr(mover, "last_rate", last_rate)
+    state = await mover.status(None, 1, "d1", 45.0)
+    assert state.rows == 100 and state.changed == {"memory": 2, "memory_versions": 0}
+    assert state.predicted_seconds == pytest.approx(state.fingerprint_seconds + 2.0)
+    assert state.unstorable == [("o", "b\x00")]
+    marked[0] = authority_copy.Marker("d1", "other")
+    with pytest.raises(mover.Refused, match="marks the pre-copy other"):
+        await mover.status(None, 1, "d1")
+    # No marker, and a copy with memory: erasures since did not reach it.
+    marked[0] = None
+    with pytest.raises(mover.Refused, match="holds the pre-copy c with memory"):
+        await mover.status(None, 1, "d1")
+
+    # Two first passes raced: a refusal naming both copies, not a traceback.
+    async def two(*_: Any) -> Any:
+        raise authority_copy.TwoMarkers("loom.authority_copy names more than one pre-copy (c1, c2)")
+
+    monkeypatch.setattr(authority_copy, "marker", two)
+    with pytest.raises(mover.Refused, match=r"\(c1, c2\)"):
+        await mover.status(None, 1, "d1")
+
+
+@pytest.mark.asyncio
+async def test_the_last_rate_is_rows_per_second_of_copying() -> None:
+    assert await mover.last_rate(_OneCH({"rows": "600", "copy_ms": "2000"})) == 300.0
+    assert await mover.last_rate(_OneCH(None)) is None
+
+
+def _run(argv: list[str]) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    authority_migrate.add_parser(parser.add_subparsers(dest="cmd"))
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+def test_the_command_refuses_bad_arguments_before_connecting(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def no_connect(*_: Any, **__: Any) -> int:
+        raise AssertionError("connected")
+
+    monkeypatch.setattr(authority_migrate, "run_connected", no_connect)
+    assert _run(["authority", "migrate", "--status", "--threads", "0"]) == 2
+    for timeout in ("0", "nan", "inf"):
+        assert _run(["authority", "migrate", "--status", "--fingerprint-timeout", timeout]) == 2
+    for capacity in ("0", "nan", "inf"):
+        argv = ["authority", "migrate", "--precopy", "--loom-user", "u", "--next-user", "n"]
+        assert _run([*argv, "--pg-capacity-gb", capacity]) == 2
+    assert _run(["authority", "migrate", "--precopy", "--loom-user", "u"]) == 2
+    assert "--next-user, --pg-capacity-gb" in capsys.readouterr().err
+
+
+def test_the_fingerprint_timeout_defaults_to_the_movers() -> None:
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    authority_migrate.add_parser(parser.add_subparsers(dest="cmd"))
+    args = parser.parse_args(["authority", "migrate", "--status"])
+    assert args.fingerprint_timeout == mover.FINGERPRINT_TIMEOUT_S
+
+
+@pytest.mark.asyncio
+async def test_status_passes_the_fingerprint_timeout(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import argparse
+
+    seen: list[Any] = []
+
+    async def ch_record(_: Any) -> dict[str, Any]:
+        return {"deployment_id": "d"}
+
+    async def status(*a: Any) -> mover.Status:
+        seen.append(a)
+        return mover.Status(changed={}, rows=0, fingerprint_seconds=0.0, last_rate=None)
+
+    monkeypatch.setattr(mover, "check_settings", lambda: None)
+    monkeypatch.setattr(mover, "ch_record", ch_record)
+    monkeypatch.setattr(mover, "status", status)
+    args = argparse.Namespace(threads=2, fingerprint_timeout=60.0)
+    assert await authority_migrate._status(None, args) == 0
+    assert seen == [(None, 2, "d", 60.0)]
+
+
+@pytest.mark.asyncio
+async def test_status_checks_the_settings_before_it_reads_clickhouse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import argparse
+
+    async def ch_record(_: Any) -> dict[str, Any]:
+        raise AssertionError("read ClickHouse")
+
+    monkeypatch.setattr(settings, "storage_authority", "clickhouse")
+    monkeypatch.setattr(settings, "pg_dsn", "postgres://x")
+    monkeypatch.setattr(settings, "ch_timeout_read_s", 0)
+    monkeypatch.setattr(mover, "ch_record", ch_record)
+    args = argparse.Namespace(threads=1, fingerprint_timeout=60.0)
+    with pytest.raises(mover.Refused, match="LOOM_CH_TIMEOUT_READ_S"):
+        await authority_migrate._status(None, args)
+
+
+@pytest.mark.asyncio
+async def test_only_the_fingerprint_reads_run_under_the_fingerprint_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a fingerprint read keeps the read class's deadline, or when the wider
+    one outlives the fingerprints (a copy's reads, which bound its idle transaction)."""
+    from server.core import ch as ch_mod
+
+    monkeypatch.setattr(settings, "ch_timeout_read_s", 30)
+    seen: list[float] = []
+
+    async def fingerprint_pass(ch: Any, table: str, threads: int, pin: Any) -> Any:
+        seen.append(ch_mod.class_timeout_s("read"))
+        return mover.Pass()
+
+    monkeypatch.setattr(mover, "fingerprint_pass", fingerprint_pass)
+    await mover.fingerprints(None, 1, mover.ServerPin(), 77.0)
+    assert seen == [77.0] * len(mover.FINGERPRINTED)
+    assert ch_mod.class_timeout_s("read") == 30
+
+
+@pytest.mark.asyncio
+async def test_recording_part_sets_takes_each_org_s_lock_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when `_settle_parts` changes mover rows outside the lock of the org they
+    belong to, which an erasure's removal from the copy takes to mark the same rows."""
+    from contextlib import asynccontextmanager
+
+    events: list[Any] = []
+
+    class _Conn(_CopyConn):
+        async def fetch(self, sql: str, *args: Any) -> list[Any]:
+            events.append(("pg", "orgs", args))
+            return [{"org": "b"}, {"org": "a"}]
+
+        async def execute(self, sql: str, *args: Any) -> str:
+            statements.append(sql)
+            return await super().execute(sql, *args)
+
+        def transaction(self) -> Any:
+            @asynccontextmanager
+            async def tx() -> Any:
+                events.append(("pg", "begin", ()))
+                self.open = True
+                yield
+                self.open = False
+                events.append(("pg", "commit", ()))
+
+            return tx()
+
+    statements: list[str] = []
+    conn = _Conn(events)
+
+    @asynccontextmanager
+    async def dedicated(**_: Any) -> Any:
+        yield conn
+
+    monkeypatch.setattr(pg, "dedicated", dedicated)
+    passes = {
+        "memory": mover.Pass(parts={"202601": "p1"}),
+        "memory_versions": mover.Pass(parts={"202601": "p2", "202602": "p3"}),
+    }
+    await mover._settle_parts(passes)
+    tables = ["memory", "memory_versions", "memory_versions"]
+    partitions = ["202601", "202601", "202602"]
+    lock = "SELECT pg_advisory_xact_lock($1, hashtext($2))"
+    update = "UPDATE loom.authority_mover_scopes s SET parts = v.parts FROM unnest($2::text[], $3::text[], $4::text[]) AS v(t, p, parts)"
+    assert events == [
+        ("pg", "orgs", (tables, partitions)),
+        ("pg", "begin", ()),
+        ("pg", lock, (authority_copy.ORG_LOCK, "a")),
+        ("pg", update, ("a", tables, partitions, ["p1", "p2", "p3"])),
+        ("pg", "commit", ()),
+        ("pg", "begin", ()),
+        ("pg", lock, (authority_copy.ORG_LOCK, "b")),
+        ("pg", update, ("b", tables, partitions, ["p1", "p2", "p3"])),
+        ("pg", "commit", ()),
+    ]
+    # Each update reaches only the rows of the org whose lock it holds.
+    updates = [sql for sql in statements if sql.startswith("UPDATE")]
+    assert len(updates) == 2 and all("WHERE s.org = $1 AND" in sql for sql in updates)
+    events.clear()
+    await mover._settle_parts({"memory": mover.Pass()})
+    assert events == []
+
+
+@pytest.mark.asyncio
+async def test_promoting_a_verified_scope_takes_the_org_lock_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when `_verified` changes mover rows before it holds the org lock an
+    erasure's removal from the copy takes to mark the same rows (the two deadlock), or
+    touches rows other than the scope's pending ones: a verified fingerprint in a
+    skipped partition, cut out of its form, would make every later pass copy it again."""
+    from contextlib import asynccontextmanager
+
+    events: list[Any] = []
+    statements: list[str] = []
+
+    class _Conn(_CopyConn):
+        async def execute(self, sql: str, *args: Any) -> str:
+            statements.append(sql)
+            return await super().execute(sql, *args)
+
+    @asynccontextmanager
+    async def dedicated(**_: Any) -> Any:
+        yield _Conn(events)
+
+    monkeypatch.setattr(pg, "dedicated", dedicated)
+    await mover._verified(("o", "n"))
+    assert events[0] == (
+        "pg",
+        "SELECT pg_advisory_xact_lock($1, hashtext($2))",
+        (authority_copy.ORG_LOCK, "o"),
+    )
+    assert [e[1].split()[0] for e in events[1:]] == ["DELETE", "UPDATE"]
+    deleted, promoted = statements[1:]
+    assert deleted.endswith("WHERE org = $1 AND namespace = $2 AND fingerprint = $3")
+    assert events[1][2] == ("o", "n", mover.PENDING)
+    assert promoted.endswith("WHERE org = $1 AND namespace = $2 AND fingerprint LIKE $3")
+    assert events[2][2] == ("o", "n", mover.PENDING + "%", len(mover.PENDING) + 1)
+
+
+@pytest.mark.asyncio
+async def test_the_command_closes_its_postgres_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+    closed: list[bool] = []
+
+    async def close_pool() -> None:
+        closed.append(True)
+
+    async def work() -> int:
+        raise mover.Refused("no")
+
+    monkeypatch.setattr(pg, "close_pool", close_pool)
+    with pytest.raises(mover.Refused):
+        await authority_migrate._closing_pg(work())
+    assert closed == [True]
+
+
+def test_the_build_check_names_the_markers_migration() -> None:
+    """Fails when the marker's migration is renumbered and the build check still admits
+    a process whose schema lacks it: its erasures would not reach the copy."""
+    [marker] = MIGRATIONS_DIR.glob("*_authority_copy.sql")
+    assert marker.name == f"{mover.COPY_MIGRATION:03d}_authority_copy.sql"
+
+
+@pytest.mark.asyncio
+async def test_a_live_process_of_an_older_build_refuses_the_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a pass starts while a process whose erasures cannot reach the copy
+    serves the deployment."""
+    from server.core import instances
+
+    live: list[dict[str, Any]] = []
+
+    async def read_live(ch: Any, *, all_deployments: bool = False) -> list[dict[str, Any]]:
+        assert all_deployments
+        return live
+
+    monkeypatch.setattr(instances, "read_live", read_live)
+    live[:] = [{"label": "new", "instance_id": "i1", "schema_version": mover.COPY_MIGRATION}]
+    await mover.check_live_builds(None)
+    live.append({"label": "", "instance_id": "i2", "schema_version": mover.COPY_MIGRATION - 1})
+    with pytest.raises(mover.Refused, match="i2; roll this build out first"):
+        await mover.check_live_builds(None)
+
+
+class _Mutations:
+    """A server applying `pending[i]` mutations at its i-th check, with `degraded`
+    read-only replicas."""
+
+    def __init__(self, *pending: int, degraded: int = 0) -> None:
+        self.pending, self.degraded = list(pending), degraded
+
+    async def query_one(self, sql: str, params: Any = None) -> dict[str, Any]:
+        assert "FROM system.mutations" in sql and "NOT is_done" in sql
+        assert "FROM system.replicas" in sql and "is_readonly OR is_session_expired" in sql
+        assert params == {"t": ["memory", "memory_versions"], "c": mover.COUNTERS_ONLY}
+        assert "AND NOT match(command, {c:String})" in sql
+        n = self.pending.pop(0)
+        failed = "Memory limit exceeded" if n else ""
+        return {
+            "n": n,
+            "id": "0000000007" if n else "",
+            "failed": failed,
+            "degraded": self.degraded,
+            "mover_host": "h1",
+        }
+
+
+@pytest.mark.asyncio
+async def test_a_copy_waits_for_its_servers_mutations(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fails when a copy reads while the server still applies a mutation of a copied
+    table (an erasure another replica finished), or waits past its bound."""
+    monkeypatch.setattr(mover, "_MUTATION_POLL_S", 0)
+    ch = _Mutations(2, 1, 0)
+    await mover.wait_for_mutations(ch, mover.ServerPin())
+    assert ch.pending == []
+    monkeypatch.setattr(mover, "MUTATION_WAIT_S", -1)
+    with pytest.raises(
+        mover.Refused,
+        match="still waits: mutation 0000000007 .* is applying, failing with: Memory limit "
+        "exceeded; .*KILL MUTATION",
+    ):
+        await mover.wait_for_mutations(_Mutations(1), mover.ServerPin())
+    with pytest.raises(mover.Refused, match="still waits: its replica .* is read-only"):
+        await mover.wait_for_mutations(_Mutations(0, degraded=1), mover.ServerPin())
+    with pytest.raises(mover.Refused, match="two ClickHouse servers"):
+        pin = mover.ServerPin()
+        pin.check("h0")
+        await mover.wait_for_mutations(_Mutations(0), pin)
+
+
+@pytest.mark.authority_copy
+@pytest.mark.asyncio
+async def test_the_pre_copy_checks_everything_before_it_binds_or_marks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a step of `--precopy` is dropped or reordered: the marker before the
+    first copy, and every precondition before Postgres is bound or the marker set."""
+    import argparse
+
+    calls: list[str] = []
+
+    passed: dict[str, tuple[Any, ...]] = {}
+
+    def step(name: str, result: Any = None) -> Any:
+        async def run(*a: Any, **__: Any) -> Any:
+            calls.append(name)
+            passed[name] = a
+            if name == refuse_at:
+                raise mover.Refused(name)
+            return result
+
+        return run
+
+    refuse_at = ""
+    monkeypatch.setattr(mover, "check_settings", lambda: calls.append("settings"))
+    for name, result in {
+        "ch_record": {"deployment_id": "d", "epoch": 1},
+        "check_no_ttl": None,
+        "check_fenceable": None,
+        "check_next_user": None,
+        "check_live_builds": None,
+        "check_capacity": 1,
+        "bind_postgres": authority_copy.Marker("d", "c"),
+        "precopy": mover.Report(),
+        "record_pass": None,
+    }.items():
+        monkeypatch.setattr(mover, name, step(name, result))
+    marked: list[Any] = [None]
+
+    async def marker(*_: Any) -> Any:
+        calls.append("marker")
+        if marked[0] == "two":
+            raise authority_copy.TwoMarkers("names more than one pre-copy (c, other)")
+        return marked[0]
+
+    async def mark(_ch: Any, copy: Any) -> None:
+        calls.append("mark")
+        assert copy == authority_copy.Marker("d", "c")
+        marked[0] = landed
+
+    landed: Any = authority_copy.Marker("d", "c")
+
+    monkeypatch.setattr(authority_copy, "marker", marker)
+    monkeypatch.setattr(authority_copy, "mark", mark)
+    args = argparse.Namespace(
+        loom_user="u", next_user="n", pg_capacity_gb=1.0, threads=1, fingerprint_timeout=60.0
+    )
+    assert await authority_migrate._precopy(None, args) == 0
+    assert passed["precopy"] == (None, 1, 60.0)
+    order = [
+        "settings",
+        "ch_record",
+        "check_no_ttl",
+        "check_fenceable",
+        "check_next_user",
+        "check_live_builds",
+        "check_capacity",
+        "marker",
+        "bind_postgres",
+        "mark",
+        "marker",
+        "precopy",
+        "record_pass",
+    ]
+    assert calls == order
+    # A pass after the first keeps the marker it finds: its copy id names this Postgres.
+    calls.clear()
+    assert await authority_migrate._precopy(None, args) == 0
+    assert calls == [c for c in order if c != "mark"][:-3] + ["precopy", "record_pass"]
+    # Another first pass marked its own copy at the same time: this one copies nothing.
+    marked[0], landed = None, authority_copy.Marker("d", "other")
+    calls.clear()
+    with pytest.raises(mover.Refused, match="marks other, not the pre-copy c"):
+        await authority_migrate._precopy(None, args)
+    assert "precopy" not in calls
+    # It reads both rows: the refusal names both copies, and this one copies nothing.
+    marked[0], landed = None, "two"
+    calls.clear()
+    with pytest.raises(mover.Refused, match=r"\(c, other\)"):
+        await authority_migrate._precopy(None, args)
+    assert calls[-2:] == ["mark", "marker"]
+    marked[0] = None
+    for refuse_at in order[1:7]:
+        calls.clear()
+        with pytest.raises(mover.Refused):
+            await authority_migrate._precopy(None, args)
+        assert "bind_postgres" not in calls and "mark" not in calls, refuse_at
+
+
+@pytest.mark.authority_copy
+@pytest.mark.asyncio
+async def test_a_pass_refuses_two_markers_before_it_binds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import argparse
+
+    async def nothing(*_: Any, **__: Any) -> Any:
+        return {"deployment_id": "d", "epoch": 1}
+
+    async def two(*_: Any) -> Any:
+        raise authority_copy.TwoMarkers("names more than one pre-copy (c1, c2)")
+
+    async def bind(*_: Any) -> Any:
+        raise AssertionError("bound")
+
+    monkeypatch.setattr(mover, "check_settings", lambda: None)
+    for name in ("ch_record", "check_no_ttl", "check_fenceable", "check_next_user"):
+        monkeypatch.setattr(mover, name, nothing)
+    for name in ("check_live_builds", "check_capacity"):
+        monkeypatch.setattr(mover, name, nothing)
+    monkeypatch.setattr(authority_copy, "marker", two)
+    monkeypatch.setattr(mover, "bind_postgres", bind)
+    args = argparse.Namespace(
+        loom_user="u", next_user="n", pg_capacity_gb=1.0, threads=1, fingerprint_timeout=60.0
+    )
+    with pytest.raises(mover.Refused, match="c1, c2"):
+        await authority_migrate._precopy(None, args)
+
+
+class _CopyConn:
+    """A dedicated Postgres connection that appends each statement to `events`."""
+
+    def __init__(self, events: list[Any]) -> None:
+        self.events = events
+        self.open = False
+        self.sql: list[str] = []  # each statement whole
+
+    def transaction(self) -> Any:
+        from contextlib import asynccontextmanager
+
+        @asynccontextmanager
+        async def tx() -> Any:
+            self.open = True
+            yield
+            self.open = False
+
+        return tx()
+
+    async def execute(self, sql: str, *args: Any) -> str:
+        assert self.open
+        self.sql.append(sql)
+        self.events.append(("pg", sql.split(" WHERE")[0], args))
+        return "OK"
+
+    async def fetch(self, sql: str, *args: Any) -> list[Any]:
+        self.events.append(("pg", "fetch", ()))
+        return []
+
+    async def fetchrow(self, sql: str, *args: Any) -> dict[str, int]:
+        self.events.append(("pg", "fetchrow", ()))
+        return {"n": 0, "digest": 0}
+
+
+class _EmptyCH:
+    """A ClickHouse with no rows in the scope and no pending mutation."""
+
+    def __init__(self, events: list[Any]) -> None:
+        self.events = events
+
+    async def query_one(self, sql: str, params: Any = None) -> dict[str, Any]:
+        assert "FROM system.mutations" in sql
+        self.events.append(("ch", "mutations"))
+        return {"n": 0, "id": "", "failed": "", "degraded": 0, "mover_host": "h"}
+
+    async def query_all(self, sql: str, params: Any = None) -> list[Any]:
+        self.events.append(("ch", sql.split(" FROM ", 1)[1].split()[0]))
+        return []
+
+
+@pytest.mark.asyncio
+async def test_a_copy_locks_then_checks_mutations_before_it_touches_the_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a copy deletes or reads before it holds the lock an erasure's removal
+    from the copy takes, reads before the mutation check under that lock, holds the
+    pool's idle timeout or none instead of one covering two ClickHouse reads in a row (the
+    heads' last page and the revisions' first), or reads the revisions before the heads."""
+    from contextlib import asynccontextmanager
+
+    events: list[Any] = []
+
+    conns: list[_CopyConn] = []
+
+    @asynccontextmanager
+    async def dedicated(**_: Any) -> Any:
+        events.append(("pg", "dedicated"))
+        conns.append(_CopyConn(events))
+        yield conns[-1]
+
+    monkeypatch.setattr(pg, "dedicated", dedicated)
+    monkeypatch.setattr(pg, "idle_across_ch_read_ms", lambda: 1234)
+    await mover.copy_scope(_EmptyCH(events), ("o", "n"), {}, 1, mover.ServerPin())
+    assert events[:8] == [
+        ("pg", "dedicated"),
+        ("pg", "SET LOCAL idle_in_transaction_session_timeout = 2468", ()),
+        ("pg", "SELECT pg_advisory_xact_lock($1, hashtext($2))", (authority_copy.ORG_LOCK, "o")),
+        ("ch", "mutations"),
+        ("pg", "DELETE FROM loom.memory_current", ("o", "n")),
+        ("pg", "DELETE FROM loom.memory_revisions", ("o", "n")),
+        ("pg", mover._STAGE_HEADS[0], ()),
+        ("pg", mover._STAGE_REVISIONS[0], ()),
+    ]
+    assert [e[1] for e in events if e[0] == "ch"][1:] == [
+        "loom.memory_usage_totals",
+        "loom.memory",
+        "loom.memory_versions",
+    ]
+    # The scope's mover rows are written pending, the partitions it left included, and
+    # nothing promotes them until `_verified`.
+    events.clear()
+    read = {("memory", "202601"): "f1:3:3:9", ("memory_versions", "202602"): ""}
+    await mover.copy_scope(_EmptyCH(events), ("o", "n"), read, 1, mover.ServerPin())
+    rows = [e for e in events if e[0] == "pg" and "authority_mover_scopes" in e[1]]
+    assert [e[1].split()[0] for e in rows] == ["DELETE", "INSERT"]
+    assert rows[0][2] == ("o", "n", ["memory", "memory_versions"], ["202601", "202602"])
+    assert rows[1][2] == (
+        "o",
+        "n",
+        ["memory", "memory_versions"],
+        ["202601", "202602"],
+        mover.PENDING,
+        ["f1:3:3:9", ""],
+    )
+    # Only the partitions this pass read again: a skipped partition keeps the scope's
+    # verified row, so the next pass skips it too.
+    deleted = next(q for q in conns[-1].sql if q.startswith("DELETE FROM loom.authority_mover"))
+    assert deleted.endswith(
+        "AND (source_table, partition_id) IN (SELECT * FROM unnest($3::text[], $4::text[]))"
+    )
+
+
+class _Applying(_EmptyCH):
+    """A server applying a mutation (`n`), or with a read-only replica (`degraded`)."""
+
+    def __init__(self, events: list[Any], n: int = 1, degraded: int = 0) -> None:
+        super().__init__(events)
+        self.n, self.degraded = n, degraded
+
+    async def query_one(self, sql: str, params: Any = None) -> dict[str, Any]:
+        self.events.append(("ch", "mutations"))
+        return {
+            "n": self.n,
+            "id": "0000000009",
+            "failed": "",
+            "degraded": self.degraded,
+            "mover_host": "h",
+        }
+
+
+@pytest.mark.asyncio
+async def test_a_copy_meeting_a_mutation_under_its_lock_is_deferred_having_written_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a copy reads while its server applies a mutation an erasure on another
+    replica already waited out and removed from the copy."""
+    from contextlib import asynccontextmanager
+
+    events: list[Any] = []
+
+    @asynccontextmanager
+    async def dedicated(**_: Any) -> Any:
+        yield _CopyConn(events)
+
+    monkeypatch.setattr(pg, "dedicated", dedicated)
+    with pytest.raises(mover.Deferred, match="mutation 0000000009 .* is applying"):
+        await mover.copy_scope(_Applying(events), ("o", "n"), {}, 1, mover.ServerPin())
+    assert events[-1] == ("ch", "mutations")
+    assert not [e for e in events if e[0] == "pg" and "DELETE" in str(e[1])]
+    events.clear()
+    with pytest.raises(mover.Deferred, match="read-only or lost its Keeper session"):
+        await mover.copy_scope(
+            _Applying(events, n=0, degraded=1), ("o", "n"), {}, 1, mover.ServerPin()
+        )
+    assert events[-1] == ("ch", "mutations")
+    assert not [e for e in events if e[0] == "pg" and "DELETE" in str(e[1])]
+
+
+class _ReadBack:
+    """A Postgres copy holding nothing, on whichever connection reads it."""
+
+    def __init__(self, events: list[Any]) -> None:
+        self.events = events
+
+    def transaction(self) -> Any:
+        from contextlib import nullcontext
+
+        return nullcontext()
+
+    async def cursor(self, sql: str, *args: Any, prefetch: int) -> Any:
+        self.events.append(("read", sql.split(" FROM ")[1].split(" ")[0]))
+        rows: list[dict[str, Any]] = []
+        for row in rows:
+            yield row
+
+    async def fetchval(self, sql: str, *args: Any) -> Any:
+        return 0
+
+
+@pytest.mark.asyncio
+async def test_verification_reads_on_a_dedicated_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when verification reads the copy through the pool, whose statement timeout
+    a large scope's read-back runs past."""
+    from contextlib import asynccontextmanager
+
+    events: list[Any] = []
+
+    @asynccontextmanager
+    async def dedicated(**_: Any) -> Any:
+        events.append(("dedicated",))
+        yield _ReadBack(events)
+
+    def pooled(*_: Any, **__: Any) -> Any:
+        raise AssertionError("verification read through the pool")
+
+    monkeypatch.setattr(pg, "dedicated", dedicated)
+    monkeypatch.setattr(pg, "connection", pooled)
+    monkeypatch.setattr(pg, "transaction", pooled)
+    assert await mover.verify_scope(("o", "n"), mover.Copied()) == []
+    assert events == [
+        ("dedicated",),
+        ("read", "loom.memory_revisions"),
+        ("read", "loom.memory_current"),
+    ]
+
+
+def test_a_pass_refuses_scopes_postgres_cannot_store_before_any_copy() -> None:
+    """Fails when a scope whose org or namespace holds a NUL or a lone surrogate reaches
+    the copy, where Postgres would fail it mid-pass."""
+    mover.check_storable({("o", "a"), ("o2", "b")})
+    with pytest.raises(mover.Refused, match=re.escape("cannot store: [('o', 'b\\x00')]")):
+        mover.check_storable({("o", "a"), ("o", "b\x00")})
+    with pytest.raises(mover.Refused, match="cannot store"):
+        mover.check_storable({("o\ud800", "a")})
+
+
+@pytest.mark.asyncio
+async def test_a_pass_leaves_a_deferred_scope_and_records_no_part_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a pass waits on mutations after it read the fingerprints, stops at a
+    deferred scope, records the part sets a deferred scope's older fingerprints
+    would then be skipped at, takes its session lock on a pooled connection, or holds
+    the only short session place the pass's own reads need."""
+    import weakref
+
+    monkeypatch.setattr(settings, "ch_timeout_read_s", 30)
+    monkeypatch.setattr(settings, "pg_statement_timeout_ms", 100)
+    monkeypatch.setattr(settings, "pg_dedicated_max_sessions", 1)
+    monkeypatch.setattr(settings, "pg_dedicated_long_max_sessions", 1)
+    monkeypatch.setattr(pg, "_class_places_by_loop", weakref.WeakKeyDictionary())
+
+    calls: list[Any] = []
+
+    class _Lock:
+        async def fetchval(self, sql: str, *args: Any) -> bool:
+            return True
+
+        async def execute(self, sql: str, *args: Any) -> None:
+            calls.append("unlock")
+
+        async def close(self, **_: float) -> None:
+            pass
+
+    # The pass lock is a session lock, so it is taken on a dedicated connection.
+    async def connect_dedicated(**_: Any) -> _Lock:
+        return _Lock()
+
+    async def wait(*_: Any) -> None:
+        calls.append("wait")
+
+    async def fingerprints(*a: Any) -> dict[str, mover.Pass]:
+        async with pg.dedicated():  # a short session, as the fingerprint reads open
+            pass
+        calls.append(f"fingerprints {a[3]:.0f}")
+        return {"memory": mover.Pass(changed={("o", "a"), ("o", "b")})}
+
+    async def copy(ch: Any, scope: Any, *_: Any) -> mover.Copied:
+        from server.core import ch as ch_mod
+
+        # A copy's reads, which bound its idle transaction, keep the read class's deadline.
+        assert ch_mod.class_timeout_s("read") == settings.ch_timeout_read_s
+        calls.append(scope)
+        if scope == ("o", "a"):
+            raise mover.Deferred("mutation 1 is applying")
+        return mover.Copied(heads=2, revisions=3)
+
+    async def settle(*_: Any) -> None:
+        calls.append("settle")
+
+    monkeypatch.setattr(pg, "connect_dedicated", connect_dedicated)
+    monkeypatch.setattr(pg, "connection", None)
+    monkeypatch.setattr(mover, "wait_for_mutations", wait)
+    monkeypatch.setattr(mover, "fingerprints", fingerprints)
+    monkeypatch.setattr(mover, "_copy_verified", copy)
+    monkeypatch.setattr(mover, "_settle_parts", settle)
+    report = await mover.precopy(None, 1, 45.0)
+    assert (report.scopes, report.deferred, report.rows) == (1, 1, 5)
+    assert calls == ["wait", "fingerprints 45", ("o", "a"), ("o", "b"), "unlock"]
+    calls.clear()
+    monkeypatch.setattr(mover, "_copy_verified", lambda *_: _copied())
+    await mover.precopy(None, 1)
+    assert calls == ["wait", f"fingerprints {mover.FINGERPRINT_TIMEOUT_S:.0f}", "settle", "unlock"]
+    # A changed scope Postgres cannot store refuses the pass before any copy.
+    calls.clear()
+    changed = {("o", "a"), ("o", "b\x00")}
+    monkeypatch.setattr(mover, "fingerprints", lambda *_: _passes(changed))
+    with pytest.raises(mover.Refused, match="cannot store"):
+        await mover.precopy(None, 1)
+    assert calls == ["wait", "unlock"]
+
+
+async def _passes(changed: set[Any]) -> dict[str, mover.Pass]:
+    return {"memory": mover.Pass(changed=changed)}
+
+
+async def _copied() -> mover.Copied:
+    return mover.Copied()
+
+
+class _Recorded:
+    def __init__(self) -> None:
+        self.rows: list[dict[str, Any]] = []
+
+    async def insert(self, table: str, rows: list[dict[str, Any]], **_: Any) -> None:
+        assert table == "loom.agent_events"
+        self.rows += rows
+
+
+_EVENT_COLUMNS = {
+    "ts": "DateTime64(3)",
+    "org": "String",
+    "namespace": "String",
+    "agent": "String",
+    "operation": "String",
+    "args": "Map(String, String)",
+}
+
+
+@needs_clickhouse
+@pytest.mark.asyncio
+async def test_the_last_rate_reads_what_a_pass_records() -> None:
+    """Fails when `record_pass` and `last_rate` disagree on the event they share, or the
+    rate comes from a pass other than the last one that copied rows."""
+    recorded = _Recorded()
+    await mover.record_pass(recorded, mover.Report(scopes=1, rows=100, copy_seconds=1.0))
+    await mover.record_pass(recorded, mover.Report(scopes=2, rows=900, copy_seconds=3.0))
+    await mover.record_pass(recorded, mover.Report(scopes=0, rows=0, copy_seconds=0.5))
+    await mover.record_pass(recorded, mover.Report(scopes=1, rows=10, copy_seconds=0.0))
+    for i, row in enumerate(recorded.rows):
+        row["ts"] = datetime(2020, 1, 1, 0, 0, i, tzinfo=UTC).strftime("%Y-%m-%d %H:%M:%S")
+    names = ", ".join(_EVENT_COLUMNS)
+    structure = ", ".join(f"{c} {t}" for c, t in _EVENT_COLUMNS.items())
+    data = "\n".join(
+        json.dumps({c: r[c] for c in _EVENT_COLUMNS}, default=str) for r in recorded.rows
+    )
+    ch = LocalCH(
+        "USE loom",
+        ddl("agent_events"),
+        f"INSERT INTO loom.agent_events ({names}) SELECT {names} "
+        f"FROM format(JSONEachRow, '{structure}', $${data}$$)",
+    )
+    assert await mover.last_rate(ch) == pytest.approx(300.0)
+
+
+def test_no_copy_rate_predicts_no_window() -> None:
+    assert (
+        mover.Status(changed={}, rows=5, fingerprint_seconds=1.0, last_rate=None).predicted_seconds
+        is None
+    )

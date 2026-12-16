@@ -36,9 +36,9 @@ def instrumentor_background_state():
             BackgroundTask._otel_original_call = original_hook
 
 
-def flags(scope):
+def owner_marked(scope):
     owner = scope.get(_OWNER_KEY)
-    return bool(owner and owner.mirror_marked), bool(owner and owner.mirror_unread)
+    return bool(owner and owner.mirror_marked)
 
 
 @pytest.fixture
@@ -60,18 +60,15 @@ def application(state, endpoint):
         try:
             return await call_next(request)
         finally:
-            state.seen.append((request.url.path, flags(request.scope)))
+            state.seen.append((request.url.path, owner_marked(request.scope)))
 
     inner = BaseHTTPMiddleware(endpoint, dispatch=observe)
     outer = BaseHTTPMiddleware(inner, dispatch=observe)
     return owner_application(outer)
 
 
-@pytest.mark.parametrize("unread", [False, True])
 @pytest.mark.parametrize("replace_child_bag", [False, True])
-async def test_http_owner_survives_private_child_and_bag_replacement(
-    world, unread, replace_child_bag
-):
+async def test_http_owner_survives_private_child_and_bag_replacement(world, replace_child_bag):
     async def endpoint(scope, receive, send):
         world.scopes.append(scope)
         parent = request_work.begin()
@@ -81,7 +78,7 @@ async def test_http_owner_survives_private_child_and_bag_replacement(
                 request_work.begin()
             with private_work():
                 assert request_work.current() is None
-                assert request_work.mark_mirrored(unread=unread)
+                assert request_work.mark_mirrored()
 
         task = asyncio.create_task(child())
         try:
@@ -91,12 +88,12 @@ async def test_http_owner_survives_private_child_and_bag_replacement(
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         assert parent.mirror_marked is (not replace_child_bag)
-        assert flags(scope) == (True, unread)
+        assert owner_marked(scope)
         # A later logical operation has independent counters and local flags.
         next_bag = request_work.begin()
         assert next_bag is not parent and not request_work.mirror_marked()
         assert next_bag.ch_statements == 0
-        assert flags(scope) == (True, unread)
+        assert owner_marked(scope)
         await PlainTextResponse("ready")(scope, receive, send)
 
     async with httpx.AsyncClient(
@@ -104,19 +101,19 @@ async def test_http_owner_survives_private_child_and_bag_replacement(
     ) as client:
         response = await client.get("/marked")
     assert response.status_code == 200 and response.text == "ready"
-    assert world.seen == [("/marked", (True, unread)), ("/marked", (True, unread))]
-    assert flags(world.scopes[0]) == (True, unread)
+    assert world.seen == [("/marked", True), ("/marked", True)]
+    assert owner_marked(world.scopes[0])
     assert request_work._current.get() is None
 
 
 async def test_sequential_http_requests_keep_owner_and_accounting_separate(world):
     async def endpoint(scope, receive, send):
         world.scopes.append(scope)
-        assert flags(scope) == (False, False)
+        assert not owner_marked(scope)
         assert request_work._current.get() is None
         bag = request_work.begin()
         if scope["path"] == "/marked":
-            assert request_work.mark_mirrored(unread=True)
+            assert request_work.mark_mirrored()
             bag.ch_statements = 11
         else:
             assert not request_work.mirror_marked() and bag.ch_statements == 0
@@ -129,10 +126,10 @@ async def test_sequential_http_requests_keep_owner_and_accounting_separate(world
         assert (await client.get("/ordinary")).status_code == 200
     assert world.scopes[0].get(_OWNER_KEY) is not world.scopes[1].get(_OWNER_KEY)
     assert world.seen == [
-        ("/marked", (True, True)),
-        ("/marked", (True, True)),
-        ("/ordinary", (False, False)),
-        ("/ordinary", (False, False)),
+        ("/marked", True),
+        ("/marked", True),
+        ("/ordinary", False),
+        ("/ordinary", False),
     ]
     assert request_work._current.get() is None
 
@@ -148,10 +145,10 @@ async def test_overlapping_http_requests_have_distinct_owners(world):
             assert request_work.mark_mirrored()
             marked.set()
             await asyncio.wait_for(ordinary.wait(), timeout=5)
-            assert flags(scope) == (True, False)
+            assert owner_marked(scope)
         else:
             await asyncio.wait_for(marked.wait(), timeout=5)
-            assert not request_work.mirror_marked() and flags(scope) == (False, False)
+            assert not request_work.mirror_marked() and not owner_marked(scope)
             ordinary.set()
         await PlainTextResponse("ready")(scope, receive, send)
 
@@ -170,10 +167,10 @@ async def test_overlapping_http_requests_have_distinct_owners(world):
     by_path = {scope["path"]: scope for scope in world.scopes}
     assert by_path["/marked"].get(_OWNER_KEY) is not by_path["/ordinary"].get(_OWNER_KEY)
     assert sorted(world.seen) == [
-        ("/marked", (True, False)),
-        ("/marked", (True, False)),
-        ("/ordinary", (False, False)),
-        ("/ordinary", (False, False)),
+        ("/marked", True),
+        ("/marked", True),
+        ("/ordinary", False),
+        ("/ordinary", False),
     ]
     assert request_work._current.get() is None
 
@@ -192,7 +189,7 @@ async def test_http_owner_restores_context_after_endpoint_failure(world, cancel)
         world.scopes.append(scope)
         assert request_work._current.get() is None
         request_work.begin()
-        assert request_work.mark_mirrored(unread=False)
+        assert request_work.mark_mirrored()
         raise failure
 
     async with httpx.AsyncClient(
@@ -207,39 +204,20 @@ async def test_http_owner_restores_context_after_endpoint_failure(world, cancel)
         assert caught.value.__context__ is failure
         assert caught.value.__suppress_context__
         assert str(caught.value) == "Private request failed"
-    assert flags(world.scopes[0]) == (True, False)
+    assert owner_marked(world.scopes[0])
     assert request_work._current.get() is prior and not prior.mirror_marked
 
     request_work.begin()
-    assert request_work.mark_mirrored(unread=True)
-    assert flags(world.scopes[0]) == (True, False)
+    assert request_work.mark_mirrored()
+    assert owner_marked(world.scopes[0])
 
 
 def test_worker_bag_without_http_owner_remains_fresh(world):
     first = request_work.begin()
-    assert request_work.mark_mirrored(unread=True)
+    assert request_work.mark_mirrored()
     second = request_work.begin()
-    assert first is not second and first.mirror_marked and first.mirror_unread
-    assert not request_work.mirror_marked() and not second.mirror_unread
-
-
-async def test_http_owner_unread_is_monotonic_across_distinct_logical_bags(world):
-    async def endpoint(scope, receive, send):
-        world.scopes.append(scope)
-        request_work.begin()
-        assert request_work.mark_mirrored(unread=True)
-        assert flags(scope) == (True, True)
-        next_bag = request_work.begin()
-        assert request_work.mark_mirrored(unread=False)
-        assert next_bag.mirror_marked and not next_bag.mirror_unread
-        assert flags(scope) == (True, True)
-        await PlainTextResponse("ready")(scope, receive, send)
-
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=application(world, endpoint)), base_url="http://test"
-    ) as client:
-        assert (await client.get("/marked")).status_code == 200
-    assert world.seen == [("/marked", (True, True)), ("/marked", (True, True))]
+    assert first is not second and first.mirror_marked and not second.mirror_marked
+    assert not request_work.mirror_marked()
 
 
 async def test_outside_request_mark_cannot_mutate_a_completed_http_owner(world):
@@ -253,10 +231,10 @@ async def test_outside_request_mark_cannot_mutate_a_completed_http_owner(world):
     ) as client:
         assert (await client.get("/ordinary")).status_code == 200
     completed = world.scopes[0]
-    assert flags(completed) == (False, False)
+    assert not owner_marked(completed)
     request_work.begin()
-    assert request_work.mark_mirrored(unread=True)
-    assert flags(completed) == (False, False)
+    assert request_work.mark_mirrored()
+    assert not owner_marked(completed)
 
 
 async def test_owner_survives_installed_instrumentor_finalizers(world):

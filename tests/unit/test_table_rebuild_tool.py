@@ -82,6 +82,9 @@ class _CH:
     def query(self, sql: str, parameters: Any = None, settings: Any = None) -> _Result:
         p = parameters or {}
         name = str(p.get("t", ""))
+        if "name = '_migrations'" in sql:
+            ledger = self.t.get("_migrations")
+            return _Result([(ledger["engine"],)] if ledger else [])
         if "system.disks" in sql:
             return _Result([(1e15,)])
         if "FROM system.tables" in sql:
@@ -182,6 +185,19 @@ def test_the_dry_run_prints_the_twin_ddl_and_the_next_step(capsys: Any) -> None:
     assert _run(ch, "--dry-run") == tool.OK and ch.commands == []
     out = capsys.readouterr().out
     assert "CREATE TABLE loom.code_test_facets_rebuild" in out and "--yes` runs it" in out
+
+
+def test_replicated_twin_matches_the_preview(capsys: Any) -> None:
+    ch = _CH(
+        code_test_facets=_table(OLD, 5, "ReplicatedReplacingMergeTree"),
+        _migrations=_table(OLD, 1, "ReplicatedReplacingMergeTree"),
+    )
+    assert _run(ch, "--dry-run") == tool.OK
+    preview = " ".join(capsys.readouterr().out.split())
+    assert _run(ch, "--yes") == tool.OK
+    create = next(sql for sql in ch.commands if sql.startswith("CREATE TABLE"))
+    assert "ENGINE = ReplicatedReplacingMergeTree(version)" in create
+    assert create in preview
 
 
 def test_a_confirmed_rebuild_copies_swaps_and_checks_the_result() -> None:

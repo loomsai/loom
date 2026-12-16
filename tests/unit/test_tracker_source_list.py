@@ -5,6 +5,7 @@ Org-level, viewer role, no secret on the wire."""
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from typing import Any
 
@@ -55,10 +56,16 @@ def _cfg(monkeypatch):
 
 
 class _Ch:
-    """loom's own ClickHouse: the directory rows and the caller's grants."""
+    """loom's own ClickHouse: the directory rows, the caller's grants and the sources'
+    state rows (none unless given)."""
 
-    def __init__(self, rows: list[dict[str, Any]], grants: list[dict[str, Any]]) -> None:
-        self.rows, self.grants, self.calls = rows, grants, []
+    def __init__(
+        self,
+        rows: list[dict[str, Any]],
+        grants: list[dict[str, Any]],
+        states: list[dict[str, Any]] | None = None,
+    ) -> None:
+        self.rows, self.grants, self.states, self.calls = rows, grants, states or [], []
 
     async def query_all(self, sql: str, params: dict[str, Any] | None = None) -> list[dict]:
         self.calls.append((" ".join(sql.split()), dict(params or {})))
@@ -66,6 +73,9 @@ class _Ch:
             return [r for r in self.rows if r["namespace"] in params["names"]]
         if "FROM loom.namespace_grants" in sql:
             return [g for g in self.grants if g["namespace"] in params["names"]]
+        if "FROM loom.code_index_state" in sql and "pairs" in (params or {}):
+            # The one read of every source's state the listing makes.
+            return [s for s in self.states if (s["org"], s["namespace"]) in params["pairs"]]
         raise AssertionError(sql)
 
 
@@ -129,6 +139,7 @@ async def test_list_names_every_source_with_its_namespaces_rule_and_standing(mon
     assert "user" not in json.dumps(out.model_dump()) or '"user"' not in json.dumps(qa)
     assert qa["contract"]["ok"] is False and "missing tables" in qa["contract"]["summary"]
     assert qa["breaker"]["state"] == "CLOSED"
+    assert qa["feed"] is None and by["clickstack"]["feed"] is None  # no run was reported
     assert qa["freshness"] == {
         "issues": 42452,
         "prs": 190889,
@@ -139,6 +150,7 @@ async def test_list_names_every_source_with_its_namespaces_rule_and_standing(mon
     assert ns[PUB]["join_policy"] == "open" and ns[PUB]["kind"] == "tracker"
     assert ns[PUB]["visibility"] == "private" and ns[PUB]["classification"] == "standard"
     assert ns[PUB]["member_role"] == "viewer" and ns[PUB]["pending_role"] == ""
+    assert ns[PUB]["held_role"] == "viewer"  # a person reads with its own grant
     assert ns[PUB]["repos"] == [REPO] and ns[PUB]["registered"] is True
     # inherit + private resolves to approval; the caller's request is pending
     assert ns[PRIV]["join_policy"] == "approval" and ns[PRIV]["classification"] == "restricted"
@@ -163,6 +175,126 @@ async def test_list_names_every_source_with_its_namespaces_rule_and_standing(mon
     # read itself carries the caller under every spelling
     grant_calls = [c for c in ch.calls if "namespace_grants" in c[0]]
     assert len(grant_calls) == 1 and grant_calls[0][1]["subs"] == ["alice"]
+
+
+async def _listed_as_inheriting_account(
+    monkeypatch, own: list[dict[str, Any]], creator_map: Any, auth: AuthInfo | None = None
+) -> dict[str, dict[str, Any]]:
+    """Each namespace's view as `auth` sees it, by default `sa:bot`, an account that
+    inherits `ann`'s grants; `sa:child` was minted from sa:bot's token, so its row names
+    sa:bot. It holds `own` rows itself; `creator_map` is ann's grant map, or an exception
+    it raises."""
+    from server.auth import service_accounts
+    from server.core import grant_cache
+
+    async def _creator(org: str, subject: str, **_k: Any) -> str | None:
+        return {"sa:bot": "ann", "sa:child": "sa:bot"}.get(subject)
+
+    async def _grants(org: str, subject: str) -> Any:
+        assert subject == "ann"
+        if isinstance(creator_map, Exception):
+            raise creator_map
+        return creator_map
+
+    monkeypatch.setattr("server.core.ch.get_client", lambda: _Ch(ROWS, own))
+    monkeypatch.setattr(qi, "query_rows", _upstream)
+    monkeypatch.setattr(service_accounts, "inheriting_creator", _creator)
+    monkeypatch.setattr(grant_cache, "grant_map", _grants)
+    token = current_auth_var.set(auth or _auth("sa:bot"))
+    try:
+        out = await handle_tracker_source_list(TrackerSourceListInput(org=ORG))
+    finally:
+        current_auth_var.reset(token)
+    return {v["namespace"]: v for s in out.sources for v in s["namespaces"]}
+
+
+@pytest.mark.asyncio
+async def test_an_inheriting_account_reads_each_namespace_with_its_creators_role(
+    monkeypatch,
+) -> None:
+    """As the gate admits it (`authz._lookup_grant`): the creator's live role where the
+    account holds no grant of its own, its own grant where it holds one, and none on a
+    restricted namespace, whose gate reads no inheritance. `member_role` stays the
+    account's own, which a leave ends."""
+    from server.core.grant_cache import GrantMap
+
+    creator = GrantMap(ranks={PUB: 3, PRIV: 3, "tracker-clickstack": 1})
+    ns = await _listed_as_inheriting_account(monkeypatch, [], creator)
+    assert ns[PUB]["held_role"] == "admin" and ns[PUB]["member_role"] == ""
+    assert ns[PRIV]["held_role"] == ""
+    assert ns["tracker-clickstack"]["held_role"] == "viewer"
+
+    own = [{"namespace": PUB, "role": "viewer", "status": "active", "pending_role": ""}]
+    ns = await _listed_as_inheriting_account(monkeypatch, own, creator)
+    assert ns[PUB]["member_role"] == "viewer" and ns[PUB]["held_role"] == "viewer"
+
+
+@pytest.mark.asyncio
+async def test_a_delegated_token_reads_its_creators_role_capped_at_its_own_claim(
+    monkeypatch,
+) -> None:
+    """A delegated token's gate reads the creator its claim names, whatever its account row
+    names, and admits at most the token's own claim (`authz._check_delegated`). Its own
+    grant counts only on a restricted namespace its claim names."""
+    from server.core.grant_cache import GrantMap
+
+    creator = GrantMap(ranks={PUB: 3, PRIV: 3, "tracker-clickstack": 1})
+    # A list token naming PUB alone, at viewer: nothing where its claim does not reach.
+    listed = dataclasses.replace(_auth("sa:child"), creator="ann")
+    ns = await _listed_as_inheriting_account(monkeypatch, [], creator, listed)
+    assert ns[PUB]["held_role"] == "viewer"
+    assert ns["tracker-clickstack"]["held_role"] == "" and ns[PRIV]["held_role"] == ""
+    # A `*` token minted from a writer session: writer at most, the creator's role below it.
+    flat = dataclasses.replace(listed, namespaces=("*",), roles=(Role.WRITER,))
+    ns = await _listed_as_inheriting_account(monkeypatch, [], creator, flat)
+    assert ns[PUB]["held_role"] == "writer"
+    assert ns["tracker-clickstack"]["held_role"] == "viewer" and ns[PRIV]["held_role"] == ""
+    # The dashboard's usual list token: its `ns_roles` entry is the ceiling.
+    mapped = dataclasses.replace(listed, ns_roles=((PUB, "writer"),))
+    ns = await _listed_as_inheriting_account(monkeypatch, [], creator, mapped)
+    assert ns[PUB]["held_role"] == "writer" and ns["tracker-clickstack"]["held_role"] == ""
+    # An admin `*` token whose write claim leaves PUB out reads PUB, and administers it not.
+    narrow = dataclasses.replace(
+        flat, roles=(Role.ADMIN,), write_namespaces=("tracker-clickstack",)
+    )
+    ns = await _listed_as_inheriting_account(monkeypatch, [], creator, narrow)
+    assert ns[PUB]["held_role"] == "viewer"
+    # A grant of the token's own is its `member_role`, which a leave ends, and raises
+    # nothing: the creator's role within the claim stands beside it, and alone it reads
+    # nothing.
+    own = [
+        {"namespace": PUB, "role": "viewer", "status": "active", "pending_role": ""},
+        {
+            "namespace": "tracker-clickstack",
+            "role": "viewer",
+            "status": "active",
+            "pending_role": "",
+        },
+    ]
+    ns = await _listed_as_inheriting_account(monkeypatch, own, GrantMap(ranks={PUB: 3}), flat)
+    assert ns[PUB]["member_role"] == "viewer" and ns[PUB]["held_role"] == "writer"
+    assert ns["tracker-clickstack"]["member_role"] == "viewer"
+    assert ns["tracker-clickstack"]["held_role"] == ""
+    # A restricted namespace the claim names needs the token's own direct grant as well.
+    naming = dataclasses.replace(listed, namespaces=(PUB, PRIV))
+    mine = [{"namespace": PRIV, "role": "viewer", "status": "active", "pending_role": ""}]
+    ns = await _listed_as_inheriting_account(monkeypatch, mine, creator, naming)
+    assert ns[PRIV]["held_role"] == "viewer"
+    ns = await _listed_as_inheriting_account(monkeypatch, [], creator, naming)
+    assert ns[PRIV]["held_role"] == ""
+
+
+@pytest.mark.asyncio
+async def test_an_unread_creator_grant_map_lists_no_held_role(monkeypatch) -> None:
+    """A failed read of the creator's grants reads as no inheritance, as the gate's own
+    does: the listing answers and notes it."""
+    from server.observability import degradations
+
+    noted: list[str] = []
+    monkeypatch.setattr(degradations, "partial", lambda _p, effect, _r="": noted.append(effect))
+    ns = await _listed_as_inheriting_account(monkeypatch, [], ConnectionError("down"))
+    assert {v["held_role"] for v in ns.values()} == {""}
+    assert "inherited_roles_unread" in noted
 
 
 @pytest.mark.asyncio

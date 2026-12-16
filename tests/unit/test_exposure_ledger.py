@@ -1,17 +1,22 @@
 """The exposure ledger: one row per read, keyed on the token,
 carrying the returned keys and a query digest — never the text.
 
-Pure unit: the builder, the gate, the hit projection, the SQL shapes and the
-table shapes in the schema dump. No ClickHouse.
+Pure unit: the builder, the gate, the batch the rows are sent in, the hit projection,
+the SQL shapes and the table shapes in the schema dump. No ClickHouse.
 """
 
 from __future__ import annotations
 
+import asyncio
 import re
 from types import SimpleNamespace
+from typing import Any
 
 from server.auth.jwt import AuthInfo, mint_token, verify_token
+from server.memory.app import after_write
 from server.memory.app import exposure_ledger as led
+from server.memory.store import exposure_ledger as store
+from tests.unit.clock_fake import ManualClock, idle_time
 from tests.unit.schema_ddl import column_names, ddl
 
 _SECRET = "unit-secret-unit-secret-unit-secret-32"
@@ -116,6 +121,111 @@ def test_record_builds_the_row_from_the_request_context(monkeypatch):
     assert row["operation"] == "memory.ask"
 
 
+class _Inserts:
+    """A client that keeps each insert: its table, its rows and its settings."""
+
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, list[dict[str, Any]], dict[str, Any]]] = []
+
+    async def insert(self, table: str, rows: list[dict[str, Any]], **kw: Any) -> None:
+        self.sent.append((table, rows, kw.get("settings") or {}))
+
+
+def test_the_reads_of_half_a_second_share_one_exposure_insert(monkeypatch):
+    """Fails when each read sends its own insert: ten reads 40 ms apart are one insert
+    of ten rows, a waited async insert sent after the answers."""
+    import server.core.ch as ch_mod
+    from server.settings import settings
+
+    ch = _Inserts()
+    monkeypatch.setattr(settings, "memory_exposure_ledger_enabled", True)
+    monkeypatch.setattr(ch_mod, "get_client", lambda: ch)
+
+    async def reads() -> None:
+        for n in range(10):
+            led.record_exposure(operation="memory.get", org="o", namespace="n", keys=[f"k{n}"])
+            await asyncio.sleep(0.04)
+        await after_write.drain()
+
+    # On a manual clock the ten reads are inside one interval however slow the host.
+    with asyncio.Runner() as runner, idle_time(runner.get_loop(), ManualClock()):
+        runner.run(reads())
+    [(table, rows, sent)] = ch.sent
+    assert table == store.TABLE
+    assert [row["returned_keys"] for row in rows] == [[f"k{n}"] for n in range(10)]
+    assert (sent["async_insert"], sent["wait_for_async_insert"]) == (1, 1)
+
+
+def test_a_memory_keys_read_does_not_lose_the_rows_its_batch_shares(monkeypatch):
+    """Fails when a count larger than its UInt16 column holds reaches the batch: memory.keys
+    records its default limit of 100,000 as top_k, and the insert that refuses the row loses
+    the other reads' rows with it."""
+    import server.core.ch as ch_mod
+    from server.memory.api.models_crud import MemoryKeysInput
+    from server.memory.app import query
+    from server.settings import settings
+    from tests.unit.insert_encoding import EncodingClient
+
+    ch = EncodingClient()
+    monkeypatch.setattr(settings, "memory_exposure_ledger_enabled", True)
+    monkeypatch.setattr(ch_mod, "get_client", lambda: ch)
+
+    async def reads() -> None:
+        query._record_read_exposure("memory.keys", MemoryKeysInput(org="a", namespace="n"), ["k1"])
+        led.record_exposure(operation="memory.get", org="b", namespace="n", keys=["k2"])
+        await after_write.drain()
+
+    with asyncio.Runner() as runner, idle_time(runner.get_loop(), ManualClock()):
+        runner.run(reads())
+    [(table, rows)] = ch.inserts
+    assert table == store.TABLE
+    assert [(row["operation"], row["top_k"]) for row in rows] == [
+        ("memory.keys", 65_535),
+        ("memory.get", 0),
+    ]
+
+
+def test_receipts_and_exposure_rows_share_one_sender(monkeypatch):
+    """One sender per process sends both tables: the rows of one interval are one insert
+    a table, sent one after the other."""
+    import server.core.ch as ch_mod
+    from server.memory.app import read_receipts
+    from server.settings import settings
+
+    sent: list[tuple[str, int]] = []
+    out = peak = 0
+
+    class _OneAtATime:
+        async def insert(self, table: str, rows: list[dict[str, Any]], **_kw: Any) -> None:
+            nonlocal out, peak
+            out += 1
+            peak = max(peak, out)
+            await asyncio.sleep(0.01)
+            sent.append((table, len(rows)))
+            out -= 1
+
+    ch = _OneAtATime()
+
+    async def receipts(rows: list[dict[str, Any]]) -> None:
+        await ch.insert("loom.read_receipts", rows)
+
+    monkeypatch.setattr(settings, "memory_exposure_ledger_enabled", True)
+    monkeypatch.setattr(ch_mod, "get_client", lambda: ch)
+    monkeypatch.setattr(read_receipts.RECEIPTS, "insert", receipts)
+
+    async def reads() -> None:
+        for n in range(3):
+            led.record_exposure(operation="memory.get", org="o", namespace="n", keys=[f"k{n}"])
+            read_receipts.RECEIPTS.enqueue([{"item_key": f"k{n}"}])
+        assert after_write.pending() == 1
+        await after_write.drain()
+
+    with asyncio.Runner() as runner, idle_time(runner.get_loop(), ManualClock()):
+        runner.run(reads())
+    assert peak == 1, "two inserts out at once"
+    assert sorted(sent) == [("loom.memory_exposures", 3), ("loom.read_receipts", 3)]
+
+
 def test_jti_becomes_token_id():
     import jwt as pyjwt
 
@@ -147,11 +257,29 @@ def test_summary_sql_merges_the_breadth_states():
     assert "uniqExactMerge(calls_state)" in led.SUMMARY_SQL
     assert led.BREADTH_TABLE in led.SUMMARY_SQL
     assert "{org:String}" in led.SUMMARY_SQL and "{ns:String}" in led.SUMMARY_SQL
-    assert "tombstoned_at IS NULL" in led.NAMESPACE_ROWS_SQL
+
+
+async def test_summarize_returns_the_rows_and_the_live_row_count(monkeypatch):
+    import server.core.ch as ch_mod
+
+    summary = [{"actor": "sa:shop-bot", "agent": "a", "distinct_keys": 3, "calls": 4}]
+    counts = []
+
+    class FakeClient:
+        async def query_all(self, sql, params=None):
+            return summary
+
+        async def query_one(self, sql, params=None):
+            counts.append(params)
+            return {"n": 7}
+
+    monkeypatch.setattr(ch_mod, "get_client", lambda: FakeClient())
+    assert await led.summarize("acme", "shop") == (summary, 7)
+    assert counts == [{"org": "acme", "ns": "shop"}]
 
 
 def test_schema_has_the_ledger_the_writer_fills():
-    ledger = ddl(led.TABLE.removeprefix("loom."))
+    ledger = ddl(store.TABLE.removeprefix("loom."))
     breadth = ddl(led.BREADTH_TABLE.removeprefix("loom."))
     refresh = ddl("memory_exposure_breadth_hourly_refresh")
     row = led.build_row(operation="memory.search", org="o", namespace="n", keys=["k"])

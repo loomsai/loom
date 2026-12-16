@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from typing import Any
 
@@ -246,6 +247,84 @@ async def test_a_retrys_rows_carry_no_rerank_position_into_the_gates(
     assert merged["user_location"].score_components["rerank_from"] == 0.0
 
 
+def _sessions_of_one_key(scores: list[float]) -> list[_MemorySearchHit]:
+    """A row of `user_city` from each of `len(scores)` sessions, one a day: the older the
+    row, the better it ranks."""
+    rows = [_hit("user_city", score, f"s{day}") for day, score in enumerate(scores, start=1)]
+    for day, row in enumerate(rows, start=1):
+        row.valid_at = f"2025-03-{day:02d} 09:00:00"
+    return rows
+
+
+@pytest.mark.asyncio
+async def test_a_retry_row_does_not_unseat_a_keys_newest_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The retry sorts the merged rows by score and cuts to `top_k`. The key's newest row
+    holds its seat's score, so a retry row that outscores the newest row's own match takes
+    no seat from it: the pages were split with that row counted as served."""
+    import server.memory.app.search as search_pkg
+    from server.memory.api.models_search import MemorySearchInput
+    from server.memory.app import search_llm
+    from server.memory.app.search import fallbacks
+
+    rows = _sessions_of_one_key([0.60, 0.58, 0.56, 0.50, 0.40])
+    block = assemble_context_block(rows, top_k=3, per_key_cap=3)
+    assert [h.session_id for h in block] == ["s1", "s2", "s5"]
+    retry_row = _hit("user_employer", 0.50)  # above the newest row's own 0.40
+
+    async def _judge(query: str, excerpts: list[str]) -> tuple[bool, str]:
+        return False, "where does the user work?"
+
+    async def _search(_input: Any) -> Any:
+        return SimpleNamespace(results=[retry_row])
+
+    budget = SimpleNamespace(
+        fallback_affordable=lambda **_k: True,
+        try_spend_llm=lambda _n: True,
+        note_llm_call=lambda _n: None,
+        try_spend_fallback=lambda **_k: True,
+        remaining_wall_s=lambda: 5.0,
+    )
+    ctx = SimpleNamespace(
+        input=MemorySearchInput(org="o", namespace="n", query="q", recipe="quality", top_k=3),
+        final_hits=block,
+        chronological_intent=None,
+        llm_free=False,
+        search_budget=budget,
+        namespaces=["n"],
+        actual_work={},
+    )
+    monkeypatch.setattr(search_llm, "judge_results_iteratively", _judge)
+    monkeypatch.setattr(search_pkg, "handle_memory_search", _search)
+    await fallbacks._maybe_iterative_retry(ctx)
+    assert [(h.memory_key, h.session_id) for h in ctx.final_hits] == [
+        ("user_city", "s1"),
+        ("user_city", "s2"),
+        ("user_city", "s5"),
+    ]
+
+
+def test_a_keys_newest_row_is_gated_where_its_match_ranked_it() -> None:
+    """The margin is the top row's cosine less the runner-up's. A key's newest row holds
+    its seat by date: read as the runner-up, its low cosine would widen the margin."""
+    from server.memory.app.search.verdict import gate_order
+
+    rows = _sessions_of_one_key([0.60, 0.55, 0.30])
+    other = _hit("user_employer", 0.50)
+    block = assemble_context_block([*rows, other], top_k=10, per_key_cap=2)
+    assert [h.session_id for h in block] == ["s1", "s3", "s1"]
+    assert block[2] is other
+    gated = gate_order(block)
+    assert [h.memory_key for h in gated] == ["user_city", "user_employer", "user_city"]
+    assert 1.0 - gated[1].distance == pytest.approx(0.50)
+    # A newest row that no served row outscores is read where it is served.
+    alone = assemble_context_block(
+        _sessions_of_one_key([0.60, 0.55, 0.30]), top_k=10, per_key_cap=2
+    )
+    assert [h.session_id for h in gate_order(alone)] == ["s1", "s3"]
+
+
 @pytest.mark.asyncio
 async def test_a_reranker_that_moved_nothing_leaves_the_floors_order(
     monkeypatch: pytest.MonkeyPatch,
@@ -441,3 +520,145 @@ async def test_a_single_unpinned_row_makes_no_reranker_call(
     await ranking._run_external_rerank(ctx)
     assert called == [] and "external_rerank_used" not in ctx.actual_work
     assert not any(k.startswith("rerank_") for h in (pinned, other) for k in h.score_components)
+
+
+@pytest.fixture
+def stalled(monkeypatch: pytest.MonkeyPatch):
+    """Every reranker kind configured, each one's call never answering, and a 0.05 s
+    reranker timeout."""
+    from server.memory.app import rerank as rerank_mod
+    from server.observability import degradations, provider_health
+    from server.settings import settings
+
+    async def _never(*_a: Any, **_k: Any) -> Any:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(settings, "memory_search_rerank_timeout_s", 0.05)
+    monkeypatch.setattr(
+        type(settings), "rerank_endpoint_map", lambda self: {"ops": "https://rerank.example"}
+    )
+    monkeypatch.setenv("COHERE_API_KEY", "key")
+    monkeypatch.setattr(rerank_mod, "_post", _never)
+    monkeypatch.setattr(
+        "server.llm.client.get_llm_client", lambda: SimpleNamespace(complete=_never)
+    )
+    provider_health.reset()
+    degradations.begin()
+    yield
+    provider_health.reset()
+
+
+def _failing() -> dict[str, bool]:
+    from server.observability import provider_health
+
+    return {k: v["failing"] for k, v in provider_health.status()["providers"].items()}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("endpoint", "label"), [("ops", "rerank"), ("builtin:cohere", "rerank:cohere")]
+)
+async def test_a_stalled_reranker_keeps_the_input_order_within_its_timeout(
+    stalled, monkeypatch: pytest.MonkeyPatch, endpoint: str, label: str
+) -> None:
+    """The timeout covers the provider call, connect included, and reads in `degraded` and
+    provider health as that reranker's own failure does; its next answer clears it."""
+    import httpx
+
+    from server.memory.app import rerank as rerank_mod
+    from server.observability import degradations
+
+    ctx = _ctx([_hit("user_name", 0.40), _hit("user_editor", 0.37)])
+    ctx.endpoint = endpoint
+    async with asyncio.timeout(1):
+        await ranking._run_external_rerank(ctx)
+    assert [(h.memory_key, h.rank_score) for h in ctx.all_hits] == [
+        ("user_name", 0.40),
+        ("user_editor", 0.37),
+    ]
+    assert degradations.current() == [f"{label}: input_order_kept (TimeoutError)"]
+    assert _failing() == {label: True}
+
+    async def _answers(url: str, body: Any, headers: Any) -> httpx.Response:
+        return httpx.Response(
+            200, json={"ranked": [], "results": []}, request=httpx.Request("POST", url)
+        )
+
+    monkeypatch.setattr(rerank_mod, "_post", _answers)
+    await ranking._run_external_rerank(ctx)
+    assert _failing() == {label: False}
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_llm_reranker_keeps_the_input_order_within_its_timeout(stalled) -> None:
+    """The cut call reads in `degraded` and sets no health entry, since nothing records a
+    success under rerank:openai."""
+    from server.observability import degradations
+
+    ctx = _ctx([_hit("user_name", 0.40), _hit("user_editor", 0.37)])
+    async with asyncio.timeout(1):
+        await ranking._run_external_rerank(ctx)
+    assert [h.memory_key for h in ctx.all_hits] == ["user_name", "user_editor"]
+    assert degradations.current() == ["rerank:openai: input_order_kept (TimeoutError)"]
+    assert _failing() == {}
+
+
+@pytest.mark.asyncio
+async def test_a_switched_off_org_still_fails_the_search(
+    stalled, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server.llm import customer
+
+    async def _refused() -> Any:
+        raise customer.ModelCallsDisabled("model calls are switched off for org 'o'")
+
+    monkeypatch.setattr(customer, "require", _refused)
+    ctx = _ctx([_hit("user_name", 0.40), _hit("user_editor", 0.37)])
+    ctx.endpoint = "ops"
+    with pytest.raises(customer.ModelCallsDisabled):
+        await ranking._run_external_rerank(ctx)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["ops", "builtin:cohere", "builtin:openai"])
+async def test_a_slow_identity_check_is_not_cut_as_the_rerankers_failure(
+    stalled, monkeypatch: pytest.MonkeyPatch, endpoint: str
+) -> None:
+    """The timeout bounds the provider call only: a slow identity check is waited for and
+    the reranker's answer is used, with no degradation and no failing health entry."""
+    import httpx
+
+    from server.llm import customer
+    from server.memory.app import rerank as rerank_mod
+    from server.observability import degradations
+
+    reads: list[str] = []
+
+    async def _slow_require() -> Any:
+        # A cold read stalls; the copies it fills answer the next check at once.
+        if not reads:
+            reads.append("cold")
+            await asyncio.sleep(0.15)
+        return None
+
+    async def _answers(url: str, body: Any, headers: Any) -> httpx.Response:
+        ranked = [{"memory_key": "user_editor", "namespace": "n", "rank_score": 0.9}]
+        payload = {"ranked": ranked, "results": [{"index": 1}, {"index": 0}]}
+        return httpx.Response(200, json=payload, request=httpx.Request("POST", url))
+
+    async def _complete(**_k: Any) -> Any:
+        await customer.require()  # as the LLM client's own check does
+        return SimpleNamespace(text='{"ranked": [1, 0]}')
+
+    monkeypatch.setattr(customer, "require", _slow_require)
+    monkeypatch.setattr(customer, "headers", lambda who: {})
+    monkeypatch.setattr(rerank_mod, "_post", _answers)
+    monkeypatch.setattr(
+        "server.llm.client.get_llm_client", lambda: SimpleNamespace(complete=_complete)
+    )
+    ctx = _ctx([_hit("user_name", 0.40), _hit("user_editor", 0.37)])
+    ctx.endpoint = endpoint
+    await ranking._run_external_rerank(ctx)
+    assert [h.memory_key for h in ctx.all_hits] == ["user_editor", "user_name"]
+    assert degradations.current() == []
+    assert not any(_failing().values())

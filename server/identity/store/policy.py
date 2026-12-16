@@ -13,6 +13,7 @@ import json
 from datetime import UTC, datetime
 from typing import Any
 
+from server.core.ch_writes import batched_insert_settings, encodable_row
 from server.core.repo_base import _CHClient, _default_client
 from server.identity.domain.policy_rules import PolicyRule, parse_rule
 from server.identity.domain.read_scope import ReadFilters, scope_and
@@ -189,28 +190,30 @@ def decision_row(
     detail: dict[str, Any],
     latency_ms: int,
 ) -> dict[str, Any]:
-    return {
-        "ts": datetime.now(UTC),
-        "org": org,
-        "namespace": namespace,
-        "agent": agent,
-        "user_id": user_id,
-        "session_id": session_id,
-        "operation": operation,
-        "request_id": request_id,
-        "mode": mode,
-        "decision": decision,
-        "enforced": bool(enforced),
-        "determining_rules": list(determining_rules),
-        "errors": [e[:400] for e in errors][:8],
-        "detail": json.dumps(detail, default=str)[:8000],
-        "latency_ms": int(latency_ms),
-    }
+    return encodable_row(
+        {
+            "ts": datetime.now(UTC),
+            "org": org,
+            "namespace": namespace,
+            "agent": agent,
+            "user_id": user_id,
+            "session_id": session_id,
+            "operation": operation,
+            "request_id": request_id,
+            "mode": mode,
+            "decision": decision,
+            "enforced": bool(enforced),
+            "determining_rules": list(determining_rules),
+            "errors": [e[:400] for e in errors][:8],
+            "detail": json.dumps(detail, default=str)[:8000],
+            "latency_ms": int(latency_ms),
+        }
+    )
 
 
 async def insert_decision(row: dict[str, Any], *, ch: _CHClient | None = None) -> None:
     ch = ch or _default_client()
-    await ch.insert("loom.policy_decisions", [row])
+    await ch.insert("loom.policy_decisions", [row], settings=batched_insert_settings())
 
 
 async def list_decisions(

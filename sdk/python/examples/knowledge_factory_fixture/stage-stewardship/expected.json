@@ -1,0 +1,111 @@
+{
+  "result": {
+    "stages_selected": ["stewardship"],
+    "stages": [
+      {
+        "stage": "stewardship",
+        "status": "passed",
+        "assignment": {
+          "target_kind": "memory",
+          "target_key": "definition/active-account",
+          "steward": "kf-reviewer",
+          "review_every_days": 90
+        },
+        "state_before": "never_reviewed",
+        "state_after": "current",
+        "reviewed": {
+          "sha256": "<sha256>",
+          "result": "confirmed",
+          "of_current_content": true
+        },
+        "next_review_in_days": 90
+      }
+    ],
+    "coverage": {
+      "stewardship": {
+        "kind": "extension",
+        "exercised": true,
+        "gates_qualified": false
+      }
+    },
+    "checks": [
+      {
+        "name": "text_to_review_is_the_published_text",
+        "stage": "stewardship",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "curator_stewardship_assign_refused",
+        "stage": "stewardship",
+        "passed": true,
+        "detail": "403 AUTH_INSUFFICIENT",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "definition_has_no_steward_before_the_assign",
+        "stage": "stewardship",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "reviewer_assigned_as_steward",
+        "stage": "stewardship",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "new_assignment_reads_never_reviewed",
+        "stage": "stewardship",
+        "passed": true,
+        "detail": "never_reviewed",
+        "request_id": ""
+      },
+      {
+        "name": "review_recorded_for_the_published_text",
+        "stage": "stewardship",
+        "passed": true,
+        "detail": "200",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "item_reads_current_after_the_review",
+        "stage": "stewardship",
+        "passed": true,
+        "detail": "current",
+        "request_id": ""
+      },
+      {
+        "name": "review_is_of_the_current_content",
+        "stage": "stewardship",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "next_review_is_90_days_after_the_review",
+        "stage": "stewardship",
+        "passed": true,
+        "detail": "90.00 days",
+        "request_id": ""
+      },
+      {
+        "name": "definition_still_governed_after_the_review",
+        "stage": "stewardship",
+        "passed": true,
+        "detail": "",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "definition_hash_unchanged_by_the_review",
+        "stage": "stewardship",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      }
+    ]
+  }
+}

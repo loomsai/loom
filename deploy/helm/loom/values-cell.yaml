@@ -1,0 +1,101 @@
+# A deployment that holds many orgs: a cell behind `loom router serve`
+# (docs/architecture/cells.md), on the EKS and ClickHouse Cloud overlays
+# (docs/operations/clickhouse-cloud.md#a-multi-org-deployment):
+#   helm install loom deploy/helm/loom -f deploy/helm/loom/values-eks.yaml \
+#     -f deploy/helm/loom/values-clickhouse-cloud.yaml \
+#     -f deploy/helm/loom/values-cell.yaml -f deploy/helm/loom/values-cell-postgres.yaml \
+#     --set publicBaseUrl=https://loom.example.com --set clickhouse.host=... \
+#     --set postgres.host=... --set settingsFile.document_s3_bucket=...
+# values-cell-postgres.yaml sizes the web pods and Postgres connections for a cell's peak.
+# A ClickHouse-only deployment with no router (docs/architecture/cells.md#with-no-router)
+# takes this overlay over the EKS one alone, without the Cloud and Postgres cell overlays
+# and postgres.host.
+# LOOM_CELL and the router URL are set per cell (docs/operations/cell-attach.md), not here.
+# Platform sign-in keeps its default: a JIT user lands in the one org that
+# env.LOOM_OIDC_JIT_ORG names.
+
+settingsFile:
+  # Each namespace searched with `hnsw` is a partition of chunk_vectors, so one an org
+  # keeps that table at the org count.
+  knowledge_vector_index_max_namespaces_per_org: 1
+  # Originals' bytes in the bucket rather than in ClickHouse rows and their backups.
+  document_object_store: s3
+  # Empty on purpose: the server refuses to start until the install names the bucket.
+  document_s3_bucket: ""
+  document_s3_region: us-east-1
+  # Off for namespaces and new orgs: an operator makes each org, so the org count stays
+  # what the operator chose (docs/operations/clickhouse-cloud.md).
+  self_signup: "off"
+  self_signup_new_org: false
+  # Vectors are stored coded in ClickHouse in both modes, and a plain vector table is
+  # coded only by a rebuild with every writer stopped.
+  vector_codec_required: true
+  # Full precision until scripts/ops/vector_codes_recall.py exits 0 on this deployment.
+  vector_search_quantized_codes: false
+  # Full-precision search past 25,000 vector rows misses 200 ms; after the recall probe
+  # passes, its printed ceiling.
+  namespace_scan_ceiling_rows: 25000
+  # The journal keeps metadata only past the horizon, about half its size at a cell's
+  # write rate; needs Postgres 17+ and two kept ClickHouse backups (clickhouse-cloud.md).
+  # Under the ClickHouse authority its passes are idle.
+  pg_payload_clear_enabled: true
+  # The ClickHouse service's backup frequency: never set below it.
+  ch_backup_interval_minutes: 1440
+  # One row per op in agent_events and agent_events_private, kept 90 days rather than
+  # forever. This is the table default, not a cap: a namespace's own retention_days, or
+  # under the Postgres authority its org's default, replaces it on both ledgers, longer
+  # or shorter, and the deployment keeps more rows for each tenant above 90 days.
+  # namespace.audit, namespace.tune, the mentor and memory.inspect read at most 90 days
+  # back, and the cost roll-up refolds two months; the SQL surface and erasure.export,
+  # which read with no time bound, see only the rows kept. Cost history stays in
+  # agent_cost_rollup_daily, which no retention reaches.
+  retention_agent_events_days: 90
+  # A compaction pass every 12 hours rather than 24, so a lightweight delete's rows, erased
+  # ones among them, leave the parts and the next backups sooner.
+  erasure_compaction_interval_hours: 12
+
+# Under the Postgres authority only; a ClickHouse-only deployment keeps the defaults.
+settingsFileWithPostgres:
+  # Entity extraction at a cell's write rate: passes of 2,000 rows 1 s apart, with up to 32
+  # model calls of 20 values in flight. A pass sends new groups of values to the model in
+  # the first half of its deadline, cuts the calls still running at three quarters of it and
+  # writes what the finished ones extracted.
+  entity_extract_pass_rows: 2000
+  entity_extract_call_rows: 20
+  entity_extract_call_concurrency: 32
+  entity_extract_interval_seconds: 1
+  entity_extract_max_pass_seconds: 600
+  # Re-embedding at a restore's rate: passes of 4,000 stubs back to back, four embedding
+  # calls in flight (docs/operations/cell-administration.md).
+  embedding_worker_batch_size: 4000
+  embedding_worker_concurrency: 4
+  embedding_worker_interval_seconds: 0
+  # A namespace's model spend a day, every model call it makes counted, extraction's
+  # included; a namespace's own daily_cost_cap_usd replaces it.
+  default_daily_cost_cap_usd: 5.0
+  # A quarter of each process's pools kept for orgs that hold little of them, so one org
+  # cannot take a process from the others (docs/architecture/failure-and-recovery.md).
+  tenant_pool_reserve: 0.25
+  # Search scan slots counted across the cell: 8 an org and a pool of 30 the orgs past
+  # theirs share, each running at most 2 statements of 2 threads, so one org runs at most
+  # 152 ClickHouse threads and all orgs past their own 8 at most 120. Size ClickHouse for
+  # the cell's peak plus those 120 threads
+  # (docs/operations/cell-administration.md#size-a-cells-search-scan-slots).
+  memory_search_org_vector_slots: 8
+  memory_search_cell_pool_slots: 30
+  memory_search_slot_linger_ms: 25
+  memory_search_slot_statements: 2
+  memory_search_scan_max_threads: 2
+  # The leader's ingest pass runs eight entries' commits side by side; a code.refresh on a
+  # web pod covers one entry, so only the workers pods' passes use the lanes.
+  code_ingest_lanes: 8
+
+workers:
+  enabled: true
+  # Under the Postgres authority each workers pod runs code_ingest and the compiler tiers
+  # over the code entries it owns: max(2, ceil(entries / 250)) pods, so the EKS overlay's
+  # 2 hold up to 500 entries.
+
+cache:
+  # The workers pods' claims keep the git mirrors across rollouts; a web pod's go with it.
+  cloneMirrors: false

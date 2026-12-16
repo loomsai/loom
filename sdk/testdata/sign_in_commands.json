@@ -1,0 +1,101 @@
+{
+  "description": "The `loom login` command a message of the Python or TypeScript SDK names for a profile and a server: `login_command(profile, server)` and `loginCommand(profile, server)` each answer the row's login. The line is the words `loom login`, `--server` with the address as a text shows it when a server is given, then `--profile`, each word quoted as a POSIX shell reads it back, a value that begins with a dash joined to its option by `=`, and every character that is not printable written as its escape.",
+  "rows": [
+    {
+      "name": "a server and a profile",
+      "profile": "work",
+      "server": "https://loom.work.example",
+      "login": "loom login --server https://loom.work.example --profile work"
+    },
+    {
+      "name": "a profile and no server",
+      "profile": "default",
+      "server": null,
+      "login": "loom login --profile default"
+    },
+    {
+      "name": "a server with a user:password@, a query and a fragment",
+      "profile": "staging",
+      "server": "https://ci:made-up@loom.example/base?key=word#frag",
+      "login": "loom login --server https://loom.example/base --profile staging"
+    },
+    {
+      "name": "a server that cannot be shown",
+      "profile": "p",
+      "server": "ci:made-up@loom.example",
+      "login": "loom login --server '<server-url>' --profile p"
+    },
+    {
+      "name": "a server whose path holds an @",
+      "profile": "p",
+      "server": "https://loom.example/@team",
+      "login": "loom login --server '<server-url>' --profile p"
+    },
+    {
+      "name": "a profile that begins with a dash",
+      "profile": "-p",
+      "server": "https://loom.example",
+      "login": "loom login --server https://loom.example --profile=-p"
+    },
+    {
+      "name": "a server that begins with a dash",
+      "profile": "default",
+      "server": "-x",
+      "login": "loom login --server=-x --profile default"
+    },
+    {
+      "name": "every character a shell reads bare",
+      "profile": "Az09_@%+=:,./-",
+      "server": null,
+      "login": "loom login --profile Az09_@%+=:,./-"
+    },
+    {
+      "name": "a space and a single quote",
+      "profile": "it's mine",
+      "server": "https://loom.example/a b",
+      "login": "loom login --server 'https://loom.example/a b' --profile 'it'\"'\"'s mine'"
+    },
+    {
+      "name": "a backslash and a double quote",
+      "profile": "a\\b\"c",
+      "server": null,
+      "login": "loom login --profile 'a\\b\"c'"
+    },
+    {
+      "name": "an empty profile",
+      "profile": "",
+      "server": null,
+      "login": "loom login --profile ''"
+    },
+    {
+      "name": "control characters",
+      "profile": "a\u001bb\nc\td\re\u0000f\u007fg\u0085h",
+      "server": null,
+      "login": "loom login --profile 'a\\x1bb\\nc\\td\\re\\x00f\\x7fg\\x85h'"
+    },
+    {
+      "name": "a letter outside ASCII",
+      "profile": "café",
+      "server": null,
+      "login": "loom login --profile 'café'"
+    },
+    {
+      "name": "a no-break space, a zero-width space and a line separator",
+      "profile": "a\u00a0b\u200bc\u2028d",
+      "server": null,
+      "login": "loom login --profile 'a\\xa0b\\u200bc\\u2028d'"
+    },
+    {
+      "name": "a printable character above the basic plane",
+      "profile": "a𝕏b",
+      "server": null,
+      "login": "loom login --profile 'a𝕏b'"
+    },
+    {
+      "name": "a character above the basic plane that is not printable",
+      "profile": "a\udb40\udc01b",
+      "server": null,
+      "login": "loom login --profile 'a\\U000e0001b'"
+    }
+  ]
+}

@@ -73,3 +73,55 @@ def test_off_unless_the_request_sets_them() -> None:
 
 def test_fail_open() -> None:
     assert _run(neighbours=True, fail=True)[0] == ([], 0)
+
+
+def test_an_anchor_matches_the_ids_its_row_joined_or_was_lent() -> None:
+    """A `path:line` answers one row per definition: a twin keeps the parser id in
+    `tier_ids`, an overload row its file's compiler ids in `overload_ids`. The edges of
+    those ids are the anchor's."""
+    from server.code.app.symbol.neighbours import _attach_enclosing_neighbours
+
+    rows = [
+        {**ROWS[0], "symbol_id": "a2", "tier": "scip", "tier_ids": ["a2", "a"]},
+        {**ROWS[2], "tier": "treesitter", "symbol_id": "c0", "overload_ids": ["c"]},
+    ]
+    anchors = [
+        {"symbol_id": r["symbol_id"], "qualified_name": r["qualified_name"], "symbol": r["name"]}
+        | {"path": r["path"], "kind": "function"}
+        for r in rows
+    ]
+
+    class _Repo:
+        async def edges_for_symbols(self, org, ns, ids, *, direction, edge_kinds=None, **kw):
+            if direction != "callers":
+                return []
+            to = {"a": "DB::Foo::bar", "c": "DB::baz"}
+            return [
+                {
+                    "edge_kind": "calls",
+                    "from_symbol_id": f"u{sid}",
+                    "to_symbol_id": sid,
+                    "path": "src/Use.cpp",
+                    "line": 1,
+                    "tier": "treesitter" if sid == "a" else "scip",
+                    "confidence": 1.0,
+                    "from_qualified_name": f"DB::use_{sid}",
+                    "to_qualified_name": to[sid],
+                }
+                for sid in ids
+                if sid in to
+            ]
+
+        async def test_map_for(self, org, ns, paths, *, limit=30):
+            return []
+
+        async def call_misses_for_names(self, org, ns, names):
+            return {}
+
+    entries, _capped, _tokens = asyncio.run(
+        _attach_enclosing_neighbours(_Repo(), "o", "n", anchors, rows, 5)
+    )
+    assert [(e["qualified_name"], e["callers"]) for e in entries] == [
+        ("DB::Foo::bar", ["DB::use_a"]),
+        ("DB::baz", ["DB::use_c"]),
+    ]

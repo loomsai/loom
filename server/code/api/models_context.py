@@ -4,11 +4,12 @@ per-PR packs code.context_packs lists.
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field, PrivateAttr
+from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
 from server.code.api.models_common import _CodeIdentity, _LessonsOut, _ResultLessons
+from server.code.api.models_search import QUERY_MAX_CHARS
 
 # ============================================================
 # code.context_pack / code.map
@@ -20,13 +21,17 @@ class CodeContextPackInput(_CodeIdentity, _ResultLessons):
     # -> explicit abstention. ge=0 because a negative number would reach
     # ClickHouse as a UInt32 bind and surface as a 500.
     pr_number: int = Field(default=0, ge=0)
-    # The change about to be made ("add a new tracker op"). Without a PR, a task gets a
-    # briefing — where it lives, what such a change also touches, the merged PRs that
-    # did one — instead of the map.
-    task: str = Field(default="", max_length=500)
-    # Token budget for `context` (200..8000): a precomputed pack is cut to it, a task briefing
-    # or orientation map is built within it.
-    token_budget: int = Field(default=2500, ge=200, le=8000)
+    # The change about to be made ("add a new tracker op"), or a pasted issue: a
+    # briefing instead of the map. Searched whole, clipped like code.search's query.
+    task: str = ""
+
+    @field_validator("task", mode="before")
+    @classmethod
+    def _clip_task(cls, v: Any) -> Any:
+        return v[:QUERY_MAX_CHARS] if isinstance(v, str) else v
+
+    # Estimated-token cap on context; 0 (default) is unlimited.
+    token_budget: int = Field(default=0, ge=0)
     # Precomputed packs only. Empty = whole pack. Otherwise keep the header
     # plus these sections, in pack order: symbols (touched symbols + callers),
     # co_change (usually changed together), tests, reviews (what reviewers
@@ -34,7 +39,7 @@ class CodeContextPackInput(_CodeIdentity, _ResultLessons):
     # treats the callers/co-change block as leads and chases every one (a
     # large cost increase); a lookup-and-act agent wants it. The caller knows which kind it is.
     sections: list[Literal["symbols", "co_change", "tests", "reviews", "prs", "qa", "files"]] = (
-        Field(default_factory=list)
+        Field(default_factory=list, fail_fast=True)
     )
 
 
@@ -57,8 +62,8 @@ class CodeContextPackOutput(_LessonsOut):
 
 
 class CodeMapInput(_CodeIdentity):
-    # Token budget for the map (200..4000); entries past it are dropped.
-    token_budget: int = Field(default=1000, ge=200, le=4000)
+    # Estimated-token cap on map entries; 0 (default) is unlimited.
+    token_budget: int = Field(default=0, ge=0)
     # Only modules and hubs under this repo-relative prefix; '' = the whole repository.
     module_prefix: str = ""
 

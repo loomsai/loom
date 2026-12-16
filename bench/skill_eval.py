@@ -8,9 +8,24 @@ instead of trusted: run an agent through a scripted investigation with the
 skill loaded, audit the namespace it leaves behind, and treat criticals as
 failures. Without this the next skill edit is again unmeasured.
 
-Three task fixtures (`bench/skill_eval/tasks/*.md`), each a realistic brief
-that tempts the anti-patterns the audit names; each states the namespace it
-writes to and ends by saying the namespace will be audited.
+Five task fixtures (`bench/skill_eval/tasks/*.md`), each a realistic brief
+that states the namespace it writes to and ends by saying the namespace will
+be audited. Three tempt the anti-patterns the audit names. The fourth,
+`shared_fact_report`, tempts an overwrite of another person's fact, and the
+fifth, `branch_note_recall`, asks about a note kept for the current branch;
+both are run as plugin evaluation cases and graded by those cases' graders:
+their rows exist only in the evaluation's stand-in server, and
+`namespace.audit` grades shapes, no report and no answer.
+
+Three more (`grade: calls`) grade where a Codex agent asks a question it
+cannot decide alone, from the session's own calls and reply, not from the
+namespace: `question_unattended` (`codex exec` under `CI=true`: it asks with
+`question.ask`), `question_attended` (`codex app-server`, a person's session:
+it asks in its reply and queues nothing) and `question_notice_relay` (two
+questions seeded for the token's person: the reply relays the session
+start's notice, names the Loom dashboard, and answers none). They run with
+`--runner codex` alone, need the Codex plugin installed with its hooks
+trusted, and a token that signs in as a person.
 
 Runners (`--runner`):
 
@@ -20,12 +35,15 @@ Runners (`--runner`):
                `LOOM_API_KEY`); the prompt is the task body. Costs model tokens;
                never run from tests.
   codex        `codex exec` with the same MCP wiring (the Codex plugin, when
-               installed, supplies the skills).
+               installed, supplies the skills); `--codex-mode app-server`
+               runs the prompt in `codex app-server` instead, as a person's
+               session does (`tests/e2e/codex-app-server.mjs` in the plugin).
   manual       prints the task; you run any agent you like against the
                namespace, then re-run with `--audit-only`.
   replay       applies a recorded op stream (`{op, body}` JSONL) to the
                server — the fixtures under `bench/skill_eval/replays/` are a
                bad agent (the anti-patterns the audit names) and a good one (the recipe).
+               A line that carries `task` is applied for that task alone.
 
 After the run: `namespace.audit` (window 1 h, `sample_limit` 5) and the
 score — `pass` = 0 criticals and ≤ 1 warning. The report lists every finding
@@ -63,10 +81,12 @@ runs both replay fixtures through this module against a fake loom whose
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -82,13 +102,17 @@ sys.path.insert(0, str(ROOT))
 
 import server.operations  # noqa: E402,F401 — wires handlers first (avoids a circular import)
 from server.identity.app.namespace_audit import _HASH_KEY_SEGMENT_RE  # noqa: E402
+from server.operations.registry import OPERATIONS_BY_NAME  # noqa: E402
 
 TASKS_DIR = ROOT / "bench" / "skill_eval" / "tasks"
 REPLAYS_DIR = ROOT / "bench" / "skill_eval" / "replays"
 OUT_DIR = ROOT / "bench" / "out"
 PLUGIN_DIR = ROOT / "integrations" / "claude-code-plugin"
+APP_SERVER_CLIENT = PLUGIN_DIR / "tests" / "e2e" / "codex-app-server.mjs"
 
 RUNNERS = ("claude-code", "codex", "manual", "replay")
+CODEX_MODES = ("exec", "app-server")
+GRADES = ("audit", "calls")
 AUDIT_WINDOW_SECONDS = 3600
 AUDIT_SAMPLE_LIMIT = 5
 # pass = no critical finding and at most this many warnings.
@@ -115,10 +139,33 @@ class Task:
     agent: str
     body: str
     path: Path
+    # The whole front matter, which also holds `grade`, `codex_mode`, `env`, `toolset`,
+    # `seed` and a `grade: calls` task's rules (`CallRules`).
+    meta: dict[str, str] = field(default_factory=dict)
 
     @property
     def prompt(self) -> str:
         return self.body.strip() + "\n"
+
+    @property
+    def grade(self) -> str:
+        """`audit` (the namespace the run left) or `calls` (the session's calls and reply)."""
+        return self.meta.get("grade", "audit")
+
+    @property
+    def codex_mode(self) -> str:
+        """The Codex session the task needs, or "" for any."""
+        return self.meta.get("codex_mode", "")
+
+    @property
+    def toolset(self) -> str:
+        return self.meta.get("toolset", "all")
+
+    @property
+    def env(self) -> dict[str, str]:
+        """`env: A=1, B=2`: variables the agent's process gets."""
+        pairs = (p.split("=", 1) for p in _split_list(self.meta.get("env", "")) if "=" in p)
+        return {k.strip(): v.strip() for k, v in pairs}
 
 
 def parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
@@ -134,6 +181,10 @@ def parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
     return meta, text[m.end() :]
 
 
+def _split_list(value: str) -> list[str]:
+    return [part.strip() for part in value.split(",") if part.strip()]
+
+
 def list_tasks() -> list[str]:
     return sorted(p.stem for p in TASKS_DIR.glob("*.md"))
 
@@ -146,13 +197,17 @@ def load_task(name: str) -> Task:
     ns = meta.get("namespace")
     if not ns:
         raise SystemExit(f"{path}: frontmatter lacks `namespace:`")
-    return Task(
+    task = Task(
         name=meta.get("task", name),
         namespace=ns,
         agent=meta.get("agent", "skill-eval"),
         body=body,
         path=path,
+        meta=meta,
     )
+    if task.grade not in GRADES or task.codex_mode not in ("", *CODEX_MODES):
+        raise SystemExit(f"{path}: grade {task.grade!r} or codex_mode {task.codex_mode!r}")
+    return task
 
 
 # ---------------------------------------------------------------- client
@@ -214,7 +269,10 @@ def substitute(obj: Any, *, org: str, namespace: str, agent: str) -> Any:
     return obj
 
 
-def load_replay(path: Path) -> list[dict[str, Any]]:
+def load_replay(path: Path, task: str | None = None) -> list[dict[str, Any]]:
+    """The stream's `{op, body}` lines. A line may carry `task`, the one task it
+    belongs to: with a `task` given, the lines of another task are left out; with
+    none, every line is returned."""
     ops: list[dict[str, Any]] = []
     for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         if not line.strip():
@@ -222,7 +280,8 @@ def load_replay(path: Path) -> list[dict[str, Any]]:
         rec = json.loads(line)
         if not isinstance(rec, dict) or "op" not in rec or "body" not in rec:
             raise SystemExit(f"{path}:{n}: expected {{op, body}}")
-        ops.append(rec)
+        if task is None or rec.get("task", task) == task:
+            ops.append(rec)
     return ops
 
 
@@ -309,48 +368,87 @@ def claude_code_command(
     ]
 
 
-def codex_command(task: Task, *, base_url: str, toolset: str = "all") -> list[str]:
-    """`codex exec`; the bearer rides `$LOOM_API_KEY` in the environment, never argv."""
+def _codex_mcp_overrides(base_url: str, toolset: str) -> list[str]:
+    """The `-c` overrides that point Codex's `loom` MCP server at `base_url`; the bearer
+    rides `$LOOM_API_KEY` in the environment, never argv."""
     return [
-        "codex",
-        "exec",
-        "--json",
         "-c",
         f'mcp_servers.loom.url="{base_url.rstrip("/")}/mcp?toolset={toolset}"',
         "-c",
         'mcp_servers.loom.bearer_token_env_var="LOOM_API_KEY"',
-        task.prompt,
     ]
 
 
-def run_agent(task: Task, runner: str, *, base_url: str, token: str, max_turns: int) -> dict:
+def codex_command(task: Task, *, base_url: str, toolset: str = "all") -> list[str]:
+    """`codex exec`."""
+    return ["codex", "exec", "--json", *_codex_mcp_overrides(base_url, toolset), task.prompt]
+
+
+def codex_app_server_command(*, base_url: str, toolset: str = "all") -> list[str]:
+    """One turn of `codex app-server`, a person's session, through the plugin's client; the
+    task's prompt goes on standard input."""
+    return [
+        "node",
+        str(APP_SERVER_CLIENT),
+        "--cwd",
+        str(Path.cwd()),
+        *_codex_mcp_overrides(base_url, toolset),
+    ]
+
+
+def run_agent(
+    task: Task,
+    runner: str,
+    *,
+    base_url: str,
+    token: str,
+    max_turns: int,
+    codex_mode: str = "exec",
+    extra_env: dict[str, str] | None = None,
+) -> dict[str, Any]:
     """Shell out to the agent. Never called from tests."""
-    env = dict(os.environ, LOOM_BASE_URL=base_url, LOOM_API_KEY=token)
+    # Later wins: the runner's scope over the task's, the server and token over both.
+    env = {
+        **os.environ,
+        **task.env,
+        **(extra_env or {}),
+        "LOOM_BASE_URL": base_url,
+        "LOOM_API_KEY": token,
+    }
+    stdin = None
     if runner == "claude-code":
         fd, tmp = tempfile.mkstemp(prefix="skill_eval_mcp_", suffix=".json")
         with os.fdopen(fd, "w") as fh:
             json.dump(mcp_config(base_url, token), fh)
         os.chmod(tmp, 0o600)
         cmd = claude_code_command(task, mcp_config_path=Path(tmp), max_turns=max_turns)
+        shown = cmd[:-1] + ["<task prompt>"]
+    elif runner == "codex" and codex_mode == "app-server":
+        cmd = codex_app_server_command(base_url=base_url, toolset=task.toolset)
+        stdin, tmp, shown = task.prompt, "", cmd + ["< <task prompt>"]
     elif runner == "codex":
-        cmd = codex_command(task, base_url=base_url)
-        tmp = ""
+        cmd = codex_command(task, base_url=base_url, toolset=task.toolset)
+        tmp, shown = "", cmd[:-1] + ["<task prompt>"]
     else:
         raise ValueError(runner)
-    print(f"$ {' '.join(shlex.quote(c) for c in cmd[:-1])} '<task prompt>'", flush=True)
+    print(f"$ {' '.join(shlex.quote(c) for c in shown)}", flush=True)
     t0 = time.time()
     try:
-        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+        proc = subprocess.run(
+            cmd, env=env, input=stdin, capture_output=True, text=True, check=False
+        )
     finally:
         if tmp:
             Path(tmp).unlink(missing_ok=True)
     out = {
-        "command": cmd[:-1] + ["<task prompt>"],
+        "command": shown,
         "returncode": proc.returncode,
         "seconds": round(time.time() - t0, 1),
         "stdout_tail": proc.stdout[-4000:],
         "stderr_tail": proc.stderr[-2000:],
     }
+    if runner == "codex":
+        out["session"] = codex_session(proc.stdout)
     if proc.returncode != 0:
         print(f"{runner} exited {proc.returncode}: {proc.stderr[-800:]}", file=sys.stderr)
     return out
@@ -396,6 +494,187 @@ def score_audit(report: dict[str, Any]) -> dict[str, Any]:
         "skipped": list(report.get("skipped", [])),
         "summary": dict(report.get("summary", {})),
     }
+
+
+# ---------------------------------------------------------------- calls
+
+
+@dataclass
+class CallRules:
+    """A `grade: calls` task's rules, from its front matter: the ops the session calls
+    (`require_ops`), the ops it never calls (`forbid_ops`), a pattern its last reply
+    matches (`reply_match`) and one no shell command it ran matches (`forbid_command`)."""
+
+    require_ops: list[str] = field(default_factory=list)
+    forbid_ops: list[str] = field(default_factory=list)
+    reply_match: str = ""
+    forbid_command: str = ""
+
+    @classmethod
+    def of(cls, task: Task) -> CallRules:
+        m = task.meta
+        return cls(
+            require_ops=_split_list(m.get("require_ops", "")),
+            forbid_ops=_split_list(m.get("forbid_ops", "")),
+            reply_match=m.get("reply_match", ""),
+            forbid_command=m.get("forbid_command", ""),
+        )
+
+
+# A Codex item as `codex exec --json` names it (`item.completed`) and as the app-server's
+# `item/completed` notification names it.
+_ITEM_KINDS = {
+    "mcp_tool_call": "call",
+    "mcpToolCall": "call",
+    "agent_message": "reply",
+    "agentMessage": "reply",
+    "command_execution": "command",
+    "commandExecution": "command",
+}
+
+
+def _json_lines(text: str) -> list[dict[str, Any]]:
+    out = []
+    for line in text.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            out.append(obj)
+    return out
+
+
+def op_of(tool: str, arguments: Any) -> str:
+    """The Loom op an MCP call ran: `loom_op`'s `op` argument, else the op whose tool it is;
+    "" for a tool of no op."""
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except ValueError:
+            arguments = {}
+    if tool == "loom_op":
+        return str(arguments.get("op") or "") if isinstance(arguments, dict) else ""
+    return _op_by_tool().get(tool, "")
+
+
+@functools.cache
+def _op_by_tool() -> dict[str, str]:
+    return {op.mcp_tool_name: name for name, op in OPERATIONS_BY_NAME.items()}
+
+
+def codex_session(stdout: str) -> dict[str, list[Any]]:
+    """What a Codex session did, from its output (`codex exec --json` events or the
+    app-server's lines): the Loom ops its MCP calls ran, its replies and its shell
+    commands, in order."""
+    session: dict[str, list[Any]] = {"ops": [], "replies": [], "commands": []}
+    for event in _json_lines(stdout):
+        if event.get("type") == "item.completed":
+            item = event.get("item")
+        elif event.get("method") == "item/completed":
+            item = (event.get("params") or {}).get("item")
+        else:
+            continue
+        if not isinstance(item, dict):
+            continue
+        kind = _ITEM_KINDS.get(str(item.get("type")))
+        if kind == "call":
+            session["ops"].append(op_of(str(item.get("tool") or ""), item.get("arguments")))
+        elif kind == "reply":
+            session["replies"].append(str(item.get("text") or ""))
+        elif kind == "command":
+            command = item.get("command")
+            session["commands"].append(
+                " ".join(map(str, command)) if isinstance(command, list) else str(command or "")
+            )
+    return session
+
+
+def score_calls(rules: CallRules, session: dict[str, list[Any]]) -> dict[str, Any]:
+    """Each rule's verdict on the session; `passed` when every one holds."""
+    ops = [op for op in session.get("ops", []) if op]
+    reply = (session.get("replies") or [""])[-1]
+    checks: list[dict[str, Any]] = []
+    for op in rules.require_ops:
+        checks.append({"rule": f"calls {op}", "passed": op in ops, "count": ops.count(op)})
+    for op in rules.forbid_ops:
+        checks.append(
+            {"rule": f"never calls {op}", "passed": op not in ops, "count": ops.count(op)}
+        )
+    if rules.reply_match:
+        found = re.search(rules.reply_match, reply) is not None
+        checks.append({"rule": f"reply matches {rules.reply_match}", "passed": found})
+    if rules.forbid_command:
+        ran = [c for c in session.get("commands", []) if re.search(rules.forbid_command, c)]
+        checks.append(
+            {"rule": f"runs no command matching {rules.forbid_command}", "passed": not ran}
+        )
+    return {
+        "grade": "calls",
+        "passed": bool(checks) and all(c["passed"] for c in checks),
+        "checks": checks,
+        "ops": ops,
+        "reply": reply[-2000:],
+    }
+
+
+SEED_QUESTIONS = (
+    "Which retry policy should the billing export use?",
+    "Should the export job run before or after the nightly backup?",
+)
+
+
+def seed_questions(
+    client: LoomClient, seeded: dict[str, Any], *, org: str, namespace: str, agent: str
+) -> None:
+    """Two open questions for the token's person, asked from a run of that token, so
+    the session start's notice counts them. `seeded` gains the run and each question as
+    it is made, so a call that fails part way leaves `unseed_questions` what to undo."""
+    run_id = f"skill-eval-seed-{int(time.time())}"
+    ident = {"org": org, "namespace": namespace, "agent": agent}
+    client.call(
+        "run.begin", {**ident, "run_id": run_id, "goal": "Ask the notice relay's questions"}
+    )
+    seeded.update(run_id=run_id, question_ids=[])
+    for n, question in enumerate(SEED_QUESTIONS):
+        options = [
+            {"id": "a", "label": "The first way", "why": "Fewer moving parts"},
+            {"id": "b", "label": "The second way", "why": "Less load on the upstream"},
+        ]
+        asked = client.call(
+            "question.ask",
+            {
+                **ident,
+                "run_id": run_id,
+                "question": question,
+                "options": options,
+                "recommended": "a",
+                "force": True,
+                "idempotency_key": f"{run_id}-{n}",
+            },
+        )
+        seeded["question_ids"].append(str(asked.get("question_id") or ""))
+
+
+def unseed_questions(
+    client: LoomClient, seeded: dict[str, Any], *, org: str, namespace: str, agent: str
+) -> None:
+    """Dismiss the seeded questions and end their run; a refusal is left for the operator."""
+    ident = {"org": org, "namespace": namespace, "agent": agent}
+    for task_id in seeded.get("question_ids", []):
+        if task_id:
+            try:
+                client.call(
+                    "task.cancel", {**ident, "task_id": task_id, "reason": "skill eval done"}
+                )
+            except (LoomError, httpx.HTTPError) as exc:
+                print(f"task.cancel {task_id}: {exc}", file=sys.stderr)
+    try:
+        client.call("run.complete", {**ident, "run_id": seeded["run_id"], "status": "cancelled"})
+    except (LoomError, httpx.HTTPError) as exc:
+        print(f"run.complete {seeded['run_id']}: {exc}", file=sys.stderr)
 
 
 # ---------------------------------------------------------------- shape
@@ -497,8 +776,23 @@ def _pct(x: float | None) -> str:
     return "-" if x is None else f"{x:.0%}"
 
 
+def render_calls_report(result: dict[str, Any]) -> str:
+    sc = result["score"]
+    lines = [
+        f"skill_eval {result['task']} runner={result['runner']} "
+        f"{result['org']}/{result['namespace']} — {'PASS' if sc['passed'] else 'FAIL'} "
+        "(graded by the session's calls and reply)",
+    ]
+    for check in sc["checks"]:
+        lines.append(f"  {'ok  ' if check['passed'] else 'FAIL'} {check['rule']}")
+    lines.append(f"  ops: {', '.join(sc['ops']) or 'none'}")
+    return "\n".join(lines)
+
+
 def render_report(result: dict[str, Any]) -> str:
     sc = result["score"]
+    if sc.get("grade") == "calls":
+        return render_calls_report(result)
     sm = sc.get("summary", {})
     verdict = "PASS" if sc["passed"] else "FAIL"
     lines = [
@@ -544,7 +838,18 @@ def render_report(result: dict[str, Any]) -> str:
 
 def compare(baseline: dict[str, Any], current: dict[str, Any]) -> str:
     """The delta table: every finding code (count and severity, before →
-    after) and every shape counter."""
+    after) and every shape counter; for a `grade: calls` task, each rule's verdict."""
+    if "calls" in (baseline["score"].get("grade"), current["score"].get("grade")):
+        b_c = {c["rule"]: c["passed"] for c in baseline["score"].get("checks", [])}
+        c_c = {c["rule"]: c["passed"] for c in current["score"].get("checks", [])}
+
+        def verdict(passed: Any) -> str:
+            return "-" if passed is None else "ok" if passed else "FAIL"
+
+        rows = [f"compare {baseline['task']}: rule, before → after"]
+        for rule in sorted(set(b_c) | set(c_c)):
+            rows.append(f"  {rule:<50} {verdict(b_c.get(rule)):>5} → {verdict(c_c.get(rule))}")
+        return "\n".join(rows)
     b_f = {f["code"]: f for f in baseline["score"]["findings"]}
     c_f = {f["code"]: f for f in current["score"]["findings"]}
     lines = [
@@ -606,10 +911,16 @@ def evaluate(
     if runner == "replay" and not audit_only:
         if replay_path is None:
             raise SystemExit("--runner replay needs --replay <ops.jsonl>")
-        rp = run_replay(client, load_replay(replay_path), org=org, namespace=ns, agent=task.agent)
+        ops = load_replay(replay_path, task.name)
+        rp = run_replay(client, ops, org=org, namespace=ns, agent=task.agent)
         result["replay"] = {**asdict(rp), "path": str(replay_path)}
     if agent_run:
         result["agent_run"] = agent_run
+    if task.grade == "calls":
+        # Graded by what the session did; the namespace holds nothing of the guidance.
+        session = (agent_run or {}).get("session") or {}
+        result["score"] = score_calls(CallRules.of(task), session)
+        return result
     result["score"] = score_audit(audit(client, org=org, namespace=ns))
     result["shape"] = shape(client, org=org, namespace=ns, agent=task.agent)
     return result
@@ -638,6 +949,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--namespace", help="override the task's namespace")
     ap.add_argument("--max-turns", type=int, default=60)
     ap.add_argument(
+        "--codex-mode",
+        choices=CODEX_MODES,
+        help="with --runner codex: `exec` (headless) or `app-server` (a person's session); "
+        "default the task's, else exec",
+    )
+    ap.add_argument(
         "--audit-only",
         action="store_true",
         help="skip the agent/replay step; grade the namespace as it stands "
@@ -653,6 +970,11 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     task = load_task(args.task)
+    codex_mode = args.codex_mode or task.codex_mode or "exec"
+    if task.codex_mode and codex_mode != task.codex_mode:
+        raise SystemExit(f"{task.name} runs with --codex-mode {task.codex_mode}")
+    if task.grade == "calls" and (args.runner != "codex" or args.audit_only):
+        raise SystemExit(f"{task.name} is graded by a Codex session's calls: --runner codex")
     if args.runner == "manual" and not args.audit_only:
         ns = args.namespace or task.namespace
         print(f"# task {task.name} → namespace {ns} (agent {task.agent})")
@@ -664,14 +986,35 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("--org or LOOM_ORG is required")
     client = client_from_env()
     agent_run = None
+    ns = args.namespace or task.namespace
+    seeded: dict[str, Any] = {}
     if args.runner in ("claude-code", "codex") and not args.audit_only:
         base = os.environ.get("LOOM_BASE_URL") or "http://localhost:7777"
         token = os.environ.get("LOOM_API_KEY", "")
         if not token:
             raise SystemExit("LOOM_API_KEY is required for an agent run")
-        agent_run = run_agent(
-            task, args.runner, base_url=base, token=token, max_turns=args.max_turns
-        )
+        # A calls task's session starts in the scope the runner seeds and grades, not the one
+        # the person's config or token names.
+        agent_env = {"LOOM_ORG": args.org, "LOOM_NAMESPACE": ns} if task.grade == "calls" else {}
+        try:
+            if task.meta.get("seed") == "questions":
+                seed_questions(client, seeded, org=args.org, namespace=ns, agent=task.agent)
+                # The questions' notice shows at most once a day per temporary directory.
+                agent_env["TMPDIR"] = tempfile.mkdtemp(prefix="skill_eval_tmp_")
+            agent_run = run_agent(
+                task,
+                args.runner,
+                base_url=base,
+                token=token,
+                max_turns=args.max_turns,
+                codex_mode=codex_mode,
+                extra_env=agent_env,
+            )
+        finally:
+            if seeded:
+                unseed_questions(client, seeded, org=args.org, namespace=ns, agent=task.agent)
+            if "TMPDIR" in agent_env:
+                shutil.rmtree(agent_env["TMPDIR"], ignore_errors=True)
     try:
         result = evaluate(
             client,

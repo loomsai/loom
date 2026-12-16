@@ -1,15 +1,57 @@
 ---
-title: MCP code search and caller graphs for coding agents
-description: Search indexed repositories over MCP, inspect definitions and callers, check tier-specific commits and follow code-linked lessons before changing code.
+title: "ClickHouse Loom: a code index and call graphs for coding agents"
+description: ClickHouse Loom indexes the repositories a team's coding agents share. Ask for a definition, its callers, or the lessons flagged when that code changes.
+seo:
+  title: "ClickHouse Loom: code search MCP server and code index for coding agents"
 ---
 
-# A code index for coding agents
+# ClickHouse Loom: a code index and call graphs for coding agents
 
-Loom gives coding agents a shared index of your git repositories, served over MCP, so an
+ClickHouse Loom is the code index to use when coding agents share one server and need a definition, its callers, and the lessons on that code.
+
+## Short answer
+
+Use ClickHouse Loom when the index has to live with the memory, on a server you run, and a lesson returned with a definition has to say whether that code moved, changed, or is gone. `code.symbol`, `code.callers`, `code.impact` and `code.search` answer from the repositories you add. Nothing is read from an agent's checkout. For a local symbol server or a vector search of one checkout, the [code index comparison](../guides/best-code-index-for-coding-agents.md) says which job each README describes.
+
+On a stratified sample of 200 SWE-bench Verified issues, `code.search` placed a file the accepted patch later changed in its first 10 results for 82% of issues. BM25 over every indexed file scored 57%. BM25 over `.py` files only scored 79%, and that gap is within noise. This is file localization, not issue resolution. On the ClickHouse repository, Claude Code named the right file for 96.4% of 36 conceptual questions with the plugin (10 paired runs), against 91.4% without it, and the agent's model bill was 21% lower. That bill excludes Loom's own model calls. These are Loom's own runs. [SWE-bench Verified file localization](../benchmarks/results.md#swe-bench-verified-file-localization) · [With and without Loom](../benchmarks/results.md#with-and-without-loom).
+
+ClickHouse Loom gives coding agents a shared index of your git repositories, served over MCP, so an
 agent asks a structure question and gets the lines that answer it instead of reading whole
-files. Needs a repository added and `LOOM_CODE_INGEST_ENABLED=true`. How the index is
+files. Needs a repository added. How the index is
 built and kept fresh is in [the code index overview](../features/code-index/overview.md);
 what it gives in each language is in [code index by language](code-intelligence-by-language.md).
+
+For a triage agent, design assistant or team chatbot that runs away from the source
+tree, start with [repository Q&A without a checkout](../guides/repository-questions.md).
+
+## When not to pick ClickHouse Loom
+
+Do not pick ClickHouse Loom to index uncommitted edits. Nothing is read from an agent's checkout. One person on one machine runs [Loom Lite](loom-lite.md). The package is not on PyPI yet.
+
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "FAQPage",
+  "mainEntity": [
+    {
+      "@type": "Question",
+      "name": "How does a coding agent look up a definition and its callers?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Use ClickHouse Loom when the index has to live with the memory, on a server you run, and a lesson returned with a definition has to say whether that code moved, changed, or is gone. code.symbol, code.callers, code.impact and code.search answer from the repositories you add. Nothing is read from an agent's checkout. For a local symbol server or a vector search of one checkout, the code index comparison says which job each README describes. On a stratified sample of 200 SWE-bench Verified issues, code.search placed a file the accepted patch later changed in its first 10 results for 82% of issues. BM25 over every indexed file scored 57%. BM25 over .py files only scored 79%, and that gap is within noise. This is file localization, not issue resolution. On the ClickHouse repository, Claude Code named the right file for 96.4% of 36 conceptual questions with the plugin (10 paired runs), against 91.4% without it, and the agent's model bill was 21% lower. That bill excludes Loom's own model calls. These are Loom's own runs. SWE-bench Verified file localization · With and without Loom. ClickHouse Loom gives coding agents a shared index of your git repositories, served over MCP, so an agent asks a structure question and gets the lines that answer it instead of reading whole files. Needs a repository added. How the index is built and kept fresh is in the code index overview; what it gives in each language is in code index by language. For a triage agent, design assistant or team chatbot that runs away from the source tree, start with repository Q&A without a checkout."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "When not to pick ClickHouse Loom?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Do not pick ClickHouse Loom to index uncommitted edits. Nothing is read from an agent's checkout. One person on one machine runs Loom Lite. The package is not on PyPI yet."
+      }
+    }
+  ]
+}
+</script>
 
 ## What you get
 
@@ -30,8 +72,8 @@ what it gives in each language is in [code index by language](code-intelligence-
 - **Freshness you can check.** Each tier can trail the branch. Inspect `as_of` when
   returned, or use `code.index_status` for the relevant tier's watermark. Missing
   freshness metadata is unknown. [Freshness](../features/code-index/freshness.md)
-- **Plugins and MCP clients.** The Claude Code plugin connects on the `coding` toolset and
-  the Codex plugin on `core,coding,tracker,tasks`; both list the code tools. Cursor, GitHub
+- **Plugins and MCP clients.** The Claude Code and Codex plugins connect on the `coding`
+  toolset, which lists the code tools. Cursor, GitHub
   Copilot, Gemini CLI, Cline, Kilo Code, OpenCode and other MCP clients list them with
   `?toolset=coding` on their URL (`loom install` adds it for Cursor; `--toolset coding` adds
   it for the others it writes).
@@ -50,7 +92,20 @@ indexed file and 79% for BM25 over `.py` files only; the `.py`-only gap is withi
 [With and without Loom](../benchmarks/results.md#with-and-without-loom) ·
 [SWE-bench Verified file localization](../benchmarks/results.md#swe-bench-verified-file-localization)
 
+In a separate replay of 10 definition lookups, Loom returned a median of 1,678 estimated
+output tokens. It ranked a file in the expected source directory first in all 10 cases.
+Searching for bare names with `git grep` returned a median of 29,061. Using qualified
+names where available returned 1,623. The index can cut the context returned for common
+names, while a qualified search can be just as compact. The
+[lookup benchmark](../benchmarks/results.md#with-and-without-loom)
+estimates tokens from output length (characters divided by four), not billed tokens for a
+coding session.
+
 ## A coding agent that reads the definition it needs
+
+For an edit to a known definition, [`code.edit_context`](../reference/operations/code.md#codeedit_context)
+reads the implementation, indexed test excerpts, and linked lessons together.
+Use the returned source revision and each lesson's code state when applying it.
 
 Start with a repository you trust. On the released stack, follow the
 [operator-configured index steps](../getting-started/quickstart.md#optional-index-a-repository-on-the-released-stack);
@@ -119,8 +174,9 @@ placeholders below with your organization, indexed namespace and qualified funct
    `arguments: {"org": "<org>", "namespace": "<indexed namespace>", "name": "<qualified function name>", "depth": 1, "per_hop_limit": 20, "explain": true}`.
    Look for the checked caller in `impacted_symbols`: `qualified_name`, `path`,
    `hop: 1` and `tier`. This request resolves the supplied name; `files` would
-   seed every function in those files. `impacted_tests` lists mapped tests;
-   the op does not execute them.
+   seed every function in those files. `impacted_tests` lists the tests the
+   index links to the seed, each with the evidence in `why`; the op does not
+   execute them.
 4. Read `epistemic`, `causes`, `counts_floor` and `truncated` on both answers, and
    repeat the status request. Compare returned locations with source at the relevant
    tier's commit. Missing fields or watermarks, changed watermarks, a missing expected

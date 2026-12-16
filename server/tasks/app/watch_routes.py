@@ -16,9 +16,11 @@ the inbox's owner namespace; the poster side (``posted_by_me=1``) streams
 the events of tasks the caller's subject posted. The stream is bounded
 (``max_seconds``, ≤ 600) so the proxy's read timeout never cuts it mid
 frame, and it writes no ledger row (it is not a registered operation; the
-pulls it wakes are). An admitted watch of an inbox in a restricted namespace
-leaves a ``namespace.restricted_access`` audit row for the inbox's owner
-namespace, as the op gate does for the namespace a request names.
+pulls it wakes are). A watch draws the ``task.updates`` rate buckets once
+per stream and holds one of its org's held slots until its last frame. An
+admitted watch of an inbox in a restricted namespace leaves a
+``namespace.restricted_access`` audit row for the inbox's owner namespace,
+as the op gate does for the namespace a request names.
 """
 
 from __future__ import annotations
@@ -32,9 +34,11 @@ from typing import Any
 from fastapi import APIRouter, Request
 from starlette.responses import StreamingResponse
 
+from server.core import ratelimit, tenant_slots
+from server.operations.base import Role
 from server.settings import settings
 from server.tasks.app import wakeups as task_wakeups
-from server.tasks.app.common import _err, _warning_read_filters
+from server.tasks.app.common import _err, _role_refused, _warning_read_filters
 from server.tasks.domain import cursors as task_cursors
 from server.tasks.store.rows import TaskEventRow
 
@@ -142,17 +146,25 @@ async def _resolve_key(
     org: str, inbox: str, posted_by_me: bool, from_subject: str, auth: Any
 ) -> tuple[str, str | None, str | None]:
     """(wake-up key, inbox filter, from_subject filter) for the side asked for,
-    after the handlers' authorization rule; an admitted inbox watch leaves the
-    restricted-access row for the inbox's owner namespace."""
+    after the handlers' authorization rule; an inbox watch then draws the owner
+    namespace's task.updates bucket, and once admitted leaves the restricted-access row
+    for it. A poster watch names no namespace: a wildcard-org token draws the org's
+    bucket here, which its early charge could not."""
     from server.auth import tenancy
-    from server.auth.authz import may_act_in_org
     from server.identity.app.restricted_access import note_restricted_access
-    from server.tasks.app.common import _caller_subject, _in_scope
+    from server.tasks.app.common import _in_scope, _poster_cursor_subject
     from server.tasks.store import repo as repo
 
-    if auth is not None and not may_act_in_org(auth, org):
-        raise _err(403, "AUTH_INSUFFICIENT", "token is for another org")
-    await tenancy.ensure_held(org, auth)
+    # The poster side reads no namespace, so this is its only check.
+    try:
+        await tenancy.acted_for_and_held(org, auth)
+    except PermissionError as e:
+        message = f"cannot watch org {org!r}: {tenancy.refused_because(e, auth)}"
+        raise _err(403, "AUTH_INSUFFICIENT", message) from e
+    token_org = ratelimit.caller_org(auth)
+    if not token_org:
+        tenant_slots.hold_until_answered(org)  # a wildcard-org token's, once authorized
+    traffic_class = str(getattr(auth, "traffic_class", "") or "")
     if inbox:
         row = await repo.fetch_inbox_row(org, inbox)
         # Someone who cannot even read the owner namespace gets the unknown-
@@ -161,16 +173,27 @@ async def _resolve_key(
         if row is None or not await _in_scope(org, row["owner_namespace"], write=False):
             raise _err(404, "RESOURCE_NOT_FOUND", "inbox not found")
         if not await _in_scope(org, row["owner_namespace"], write=True):
-            raise _err(403, "AUTH_INSUFFICIENT", "not a writer on the inbox's owner namespace")
+            message = "not a writer on the inbox's owner namespace"
+            raise await _role_refused(message, Role.WRITER, org, row["owner_namespace"])
+        ratelimit.admit_route(
+            "task.updates",
+            row["owner_namespace"],
+            org=token_org or org,
+            actor=getattr(auth, "subject", None),
+            label="task.watch",
+            traffic_class=traffic_class,
+            org_tier=not ratelimit.org_charged(),
+        )
         await note_restricted_access(
             auth, op="task.watch", org=org, namespace=row["owner_namespace"], transport="http"
         )
         return task_wakeups.inbox_key(org, inbox), inbox, None
     if not posted_by_me:
         raise _err(422, "VALIDATION_FAILED", "name inbox= or posted_by_me=1")
-    subject = _caller_subject(from_subject)
-    if not subject:
-        raise _err(422, "VALIDATION_FAILED", "no caller subject; name from_subject in dev mode")
+    ratelimit.admit_route_org(
+        "task.updates", auth, org, label="task.watch", traffic_class=traffic_class
+    )
+    subject = _poster_cursor_subject(from_subject)
     return task_wakeups.poster_key(org, subject), None, subject
 
 
@@ -200,9 +223,15 @@ async def task_watch(
     set_query_tag("task.watch")
     auth = await _bearer_auth(request)
     set_current_auth(auth)
-    key, inbox_filter, subject = await _resolve_key(
-        org, inbox, bool(posted_by_me), from_subject, auth
-    )
+    # task.updates' org and credential buckets, once per stream, before anything is read;
+    # the org's held slot until the stream ends.
+    cls = str(getattr(auth, "traffic_class", "") or "") if auth is not None else ""
+    with ratelimit.charged(ratelimit.charge_route("task.updates", auth, traffic_class=cls)):
+        tenant_slots.hold_until_answered(ratelimit.caller_org(auth))
+        key, inbox_filter, subject = await _resolve_key(
+            org, inbox, bool(posted_by_me), from_subject, auth
+        )
+        ratelimit.keep_charge()
     warning_scope = _warning_read_filters()
 
     async def read(cursor: int) -> list[TaskEventRow]:

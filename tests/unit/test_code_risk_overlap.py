@@ -68,6 +68,7 @@ def _edge(
         "tier": tier,
         "edge_kind": "calls",
         "confidence": conf,
+        "own": 1,  # a callee read marks its rows: the namespace defines every target here
     }
 
 
@@ -123,7 +124,16 @@ class _Repo:
         return [s for s in self.symbols if s["path"] in paths][:limit]
 
     async def edges_for_symbols(
-        self, org, ns, ids, *, direction, edge_kinds=None, limit=200, per_match=None
+        self,
+        org,
+        ns,
+        ids,
+        *,
+        direction,
+        edge_kinds=None,
+        limit=200,
+        per_match=None,
+        own_first=False,
     ):
         self.calls.append((direction, sorted(ids), limit))
         rows = self.callers if direction == "callers" else self.callees

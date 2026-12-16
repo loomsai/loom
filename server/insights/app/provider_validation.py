@@ -7,13 +7,15 @@ they may contain credentials or request headers.
 
 import asyncio
 import math
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from typing import Literal
 
 import httpx
 
-from server.clients._http_errors import provider_error_code
-from server.core.errors import GatewayRequiredError
+from server.clients._http_errors import REFUSED_KEY_CODE, provider_error_code, refused_credentials
+from server.clients._retry import last_failure
+from server.core.errors import GatewayRequiredError, ProviderUnavailableError
 from server.core.llm_provider import provider_of
 from server.core.schema.vector_codec_ddl import codable
 from server.core.vectors import codes_state
@@ -21,6 +23,7 @@ from server.embedding._provider import MalformedEmbedding
 from server.embedding.bedrock import BedrockEmbedder
 from server.embedding.compatible import CompatibleEmbedder
 from server.embedding.gemini import GeminiEmbedder
+from server.embedding.local import LocalEmbedder
 from server.embedding.openai import OpenAIEmbedder
 from server.insights.api.models_provider_setup import (
     ProviderCheck,
@@ -36,6 +39,19 @@ from server.observability.genai import llm_stage
 from server.settings import settings
 from server.settings.budgets import llm_max_tokens
 
+LOCAL_EXTRA_MISSING = (
+    "A local embedding model needs the server's `local-embedder` extra (the `fastembed` package)."
+)
+
+
+@contextmanager
+def _raise_last_failure() -> Iterator[None]:
+    """The check names what the provider answered on the client's last try."""
+    try:
+        yield
+    except ProviderUnavailableError as e:
+        raise last_failure(e) from None
+
 
 async def _probe_llm(provider: str, model: str, key: str) -> None:
     client = (
@@ -47,7 +63,7 @@ async def _probe_llm(provider: str, model: str, key: str) -> None:
             else OpenAILLMClient(model, api_key=key)
         )
     )
-    with llm_stage("provider_validation"), customer.system():
+    with llm_stage("provider_validation"), customer.system(), _raise_last_failure():
         result = await client.complete(
             "This is a connection check. Reply with OK.",
             "Connection check.",
@@ -65,29 +81,27 @@ async def _probe_embedding(
     base_url: str = "",
     send_dimensions: bool = False,
 ) -> None:
-    client = (
-        BedrockEmbedder(model=model, dim=dimensions)
-        if provider == "bedrock"
-        else (
-            CompatibleEmbedder(
-                model=model,
-                dim=dimensions,
-                api_key=key,
-                base_url=base_url,
-                send_dimensions=send_dimensions,
-            )
-            if provider == "compatible"
-            else (
-                OpenAIEmbedder(model=model, dim=dimensions, api_key=key)
-                if provider == "openai"
-                else GeminiEmbedder(model=model, dim=dimensions, api_key=key)
-            )
-        )
-    )
+    if provider == "local":
+        # In-process, nothing is sent; uncached, as the hosted ones are.
+        embed = LocalEmbedder(spec=model)._embed_one
+    elif provider == "bedrock":
+        embed = BedrockEmbedder(model=model, dim=dimensions)._embed_one_raw
+    elif provider == "compatible":
+        embed = CompatibleEmbedder(
+            model=model,
+            dim=dimensions,
+            api_key=key,
+            base_url=base_url,
+            send_dimensions=send_dimensions,
+        )._embed_one_raw
+    elif provider == "openai":
+        embed = OpenAIEmbedder(model=model, dim=dimensions, api_key=key)._embed_one_raw
+    else:
+        embed = GeminiEmbedder(model=model, dim=dimensions, api_key=key)._embed_one_raw
     # Bypass the vector cache: a cache hit would falsely validate an invalid key.
     # Also do not insert a validation-only vector into any data-plane table.
-    with customer.system():
-        vector = await client._embed_one_raw("Loom provider connection check.")
+    with customer.system(), _raise_last_failure():
+        vector = await embed("Loom provider connection check.")
     if len(vector) != dimensions or not all(math.isfinite(v) for v in vector):
         raise ValueError("invalid embedding dimensions or values")
     if not any(vector):
@@ -106,10 +120,11 @@ async def _check(
     check = ProviderCheck(
         role=role, provider=provider, model=model, ready=False, code="provider_error"
     )
-    if provider not in ("openai", "anthropic", "gemini", "compatible", "bedrock"):
+    hosted = ("openai", "anthropic", "gemini", "compatible", "bedrock")
+    if provider not in hosted and (role, provider) != ("embedding", "local"):
         check.code = "unsupported_provider"
         return check
-    keyless = provider == "bedrock" or (
+    keyless = provider in ("bedrock", "local") or (
         provider in ("openai", "anthropic", "compatible") and gateway.keyless()
     )
     if not key.strip() and not keyless:
@@ -117,7 +132,10 @@ async def _check(
         return check
     try:
         with provider_health.unrecorded():
-            async with asyncio.timeout(settings.provider_check_timeout_s):
+            # A local model's first check fetches its pinned files, each read of
+            # them bounded (`local_models`); a hosted check is one request.
+            deadline = None if provider == "local" else settings.provider_check_timeout_s
+            async with asyncio.timeout(deadline):
                 if role == "llm":
                     await _probe_llm(provider, model, key)
                 else:
@@ -130,10 +148,12 @@ async def _check(
         check.code = "timeout"
     except httpx.HTTPStatusError as exc:
         status = exc.response.status_code
-        # The body's error code only: its message can quote part of the key.
-        code = provider_error_code(exc)
+        # Gemini refuses a key with a 400 (refused_credentials).
+        refused = status == 400 and bool(refused_credentials(exc))
+        # An error code only, never the message, which can quote part of the key.
+        code = REFUSED_KEY_CODE if refused else provider_error_code(exc)
         check.detail = f"HTTP {status} ({code})" if code else f"HTTP {status}"
-        if status in (401, 403):
+        if status in (401, 403) or refused:
             check.code = "invalid_credentials"
         elif status == 404:
             check.code = "model_unavailable"
@@ -147,6 +167,14 @@ async def _check(
         check.detail = str(exc)
     except (ValueError, KeyError, IndexError, TypeError):
         check.code = "invalid_output"
+    except ImportError:
+        # A local model on a server without the local-embedder extra, named in Loom's
+        # own words; any other provider's import failure is the server's own.
+        if provider == "local":
+            check.code = "unsupported_provider"
+            check.detail = LOCAL_EXTRA_MISSING
+        else:
+            check.code = "provider_error"
     except Exception:  # noqa: BLE001 — isolate probe failure; never expose upstream secret-bearing errors
         check.code = "provider_error"
     else:

@@ -9,6 +9,10 @@ What a service returns is untrusted: a call is bounded in time as a whole,
 its response in size while it is read, and `parse_artifact` checks the
 artifact before anything uses it. The wire contract is
 docs/reference/extractor-contract.md.
+
+Whether each service a checked format (DOCX, HTML, PDF) goes to detects hidden
+text is kept in a snapshot a background loop refreshes, which health and
+`ops.capabilities` read without I/O.
 """
 
 from __future__ import annotations
@@ -24,7 +28,9 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from server.core.ch import set_query_tag
 from server.core.document_formats import format_of_media_type, media_type_of
+from server.knowledge.domain import hidden_text
 from server.knowledge.domain.extract import (
     KNOWN_FORMATS,
     SCHEMA_VERSION,
@@ -34,6 +40,7 @@ from server.knowledge.domain.extract import (
     parse_artifact,
     refuse_past_source,
 )
+from server.observability import degradations
 from server.settings import settings
 
 logger = logging.getLogger("loom.knowledge.extractors")
@@ -83,6 +90,9 @@ class Capabilities:
     name: str
     formats: frozenset[str]
     max_bytes: int
+    # `hidden_text: true`: its DOCX, HTML and PDF artifacts say in
+    # `attrs.hidden_checked` whether they checked the whole file for hidden text.
+    hidden_text: bool = False
 
 
 _declared: dict[str, tuple[float, Capabilities]] = {}
@@ -158,6 +168,7 @@ def _capabilities(data: bytes) -> Capabilities:
             f["format"] for f in formats if isinstance(f, dict) and f.get("format") in KNOWN_FORMATS
         ),
         max_bytes=max_bytes,
+        hidden_text=d.get("hidden_text") is True,
     )
 
 
@@ -222,6 +233,7 @@ async def _formats_within(url: str, timeout_s: float) -> frozenset[str] | None:
         async with asyncio.timeout(timeout_s):
             return (await capabilities(url)).formats
     except (ExtractorUnavailable, TimeoutError) as e:
+        degradations.partial("knowledge", "extractor_formats_unread", e)
         logger.warning("document extractor %s: %s", _origin(url), str(e) or "timed out")
         return None
 
@@ -279,20 +291,92 @@ class Service:
     formats: frozenset[str] | None
 
 
-async def configured_services(*, timeout_s: float) -> list[Service]:
-    """Every configured service with what it declares, each read once and all at once, so
-    the whole read takes at most `timeout_s` (a service slower than that reads as
-    unread)."""
+def _setting_names() -> dict[str, str]:
+    """Each configured service's base URL with the setting that names it (`Service`)."""
     named: dict[str, str] = {}
     if settings.document_extractor_url:
         named[settings.document_extractor_url.rstrip("/")] = "LOOM_DOCUMENT_EXTRACTOR_URL"
     for key, url in sorted(settings.document_extractor_routes().items()):
         named.setdefault(url.rstrip("/"), f"LOOM_DOCUMENT_EXTRACTORS_JSON[{json.dumps(key)}]")
+    return named
+
+
+async def configured_services(*, timeout_s: float) -> list[Service]:
+    """Every configured service with what it declares, each read once and all at once, so
+    the whole read takes at most `timeout_s` (a service slower than that reads as
+    unread)."""
 
     async def read(url: str, setting: str) -> Service:
         return Service(setting, url, await _formats_within(url, timeout_s))
 
-    return list(await asyncio.gather(*(read(u, s) for u, s in named.items())))
+    return list(await asyncio.gather(*(read(u, s) for u, s in _setting_names().items())))
+
+
+@dataclass(frozen=True)
+class HiddenTextRoute:
+    """One configured service a checked format goes to, as health and
+    `ops.capabilities` name it."""
+
+    setting: str  # as `Service.setting`; never the URL
+    # The checked formats a source can go to it as (`_endpoints`) that it declares; all
+    # of them when its capabilities were not read.
+    formats: tuple[str, ...]
+    hidden_text: bool | None  # None: its capabilities were not read
+
+
+# The last refresh's routes; None before the first one ends.
+_hidden_routes: tuple[HiddenTextRoute, ...] | None = None
+
+
+async def refresh_hidden_text_routes() -> None:
+    """Read the capabilities of every service a checked format can go to, all at once
+    within CAPABILITIES_READ_S, into the snapshot `hidden_text_routes` serves. Never
+    raises: a service not read is kept with `hidden_text` None."""
+    global _hidden_routes
+    named = _setting_names()
+    candidates: dict[str, list[str]] = {}
+    for fmt in hidden_text.CHECKED_FORMATS:
+        for url in _endpoints(fmt):
+            candidates.setdefault(url, []).append(fmt)
+
+    async def read(url: str, formats: list[str]) -> HiddenTextRoute | None:
+        try:
+            async with asyncio.timeout(CAPABILITIES_READ_S):
+                caps = await capabilities(url)
+        except (ExtractorUnavailable, TimeoutError):
+            return HiddenTextRoute(named.get(url, ""), tuple(formats), None)
+        declared = tuple(f for f in formats if f in caps.formats)
+        return HiddenTextRoute(named.get(url, ""), declared, caps.hidden_text) if declared else None
+
+    read_all = await asyncio.gather(*(read(u, f) for u, f in candidates.items()))
+    _hidden_routes = tuple(r for r in read_all if r is not None)
+
+
+def hidden_text_routes() -> tuple[HiddenTextRoute, ...] | None:
+    """The snapshot's routes; None before the first refresh ends."""
+    return _hidden_routes
+
+
+def hidden_text_missing() -> tuple[str, ...] | None:
+    """`<setting> (docx, pdf)` for each route whose service declares a checked format
+    and not `hidden_text`; None before the first refresh ends."""
+    if _hidden_routes is None:
+        return None
+    return tuple(
+        f"{r.setting} ({', '.join(r.formats)})" for r in _hidden_routes if r.hidden_text is False
+    )
+
+
+async def capabilities_refresh_loop() -> None:
+    """Refresh the hidden-text snapshot every _CAPABILITIES_TTL_S, for as long as the
+    process serves."""
+    set_query_tag("knowledge.extractor_capabilities")
+    while True:
+        try:
+            await refresh_hidden_text_routes()
+        except Exception as e:  # noqa: BLE001 — the snapshot must outlive one bad refresh
+            logger.warning("extractor capabilities refresh failed: %s", type(e).__name__)
+        await asyncio.sleep(_CAPABILITIES_TTL_S)
 
 
 def _refusal(status: int, data: bytes) -> ExtractionFailed | ExtractorUnavailable:

@@ -259,8 +259,16 @@ async def test_build_for_merge_reads_the_author_from_the_ledger_when_not_given(
             self.state[risk_fit.STATE_KEY] = _fit_json()
 
         async def pr_merge_facts(
-            self, org: str, ns: str, *, pr_number: int = 0, merge_sha: str = ""
+            self,
+            org: str,
+            ns: str,
+            *,
+            pr_number: int = 0,
+            merge_sha: str = "",
+            within_head: bool = True,
         ) -> dict[str, Any]:
+            # The ingest briefs a merge before the head moves to it: the whole ledger.
+            assert within_head is False
             self.asked.append(pr_number)
             return {"pr_number": pr_number, "author": "kdev", "title": "t", "files": []}
 

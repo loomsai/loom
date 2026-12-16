@@ -26,6 +26,7 @@ from server.memory.app import restore as _restore_mod
 from server.memory.app import restore as restore_mod
 from server.memory.app import stack as _stack_mod
 from server.memory.store import MEMORY_PERSISTED_COLS, MemoryRow
+from server.memory.store.sql import SERVED_VALUE
 from tests.unit.claims_fake import fake_key_locks
 
 pytestmark = pytest.mark.usefixtures("no_blacklisted_values")
@@ -87,16 +88,21 @@ def _same_bytes_and_hash(written: str, stored: str, parsed: Any) -> None:
 class _CH:
     def __init__(self, routes: list[tuple[str, list[dict[str, Any]]]] | None = None) -> None:
         self.inserts: list[tuple[str, list[dict[str, Any]], dict[str, Any]]] = []
+        self.heads = {}
         self.routes = routes or []
         self.query_one_result: dict[str, Any] | None = None
 
     async def insert(self, table: str, rows: list[dict[str, Any]], settings: Any = None) -> None:
         self.inserts.append((table, [dict(r) for r in rows], settings or {}))
+        if table == "loom.memory":
+            self.heads.update({mr.identity_key(r): dict(r) for r in rows})
 
     async def query_one(self, *_: Any, **__: Any) -> dict[str, Any] | None:
         return self.query_one_result
 
     async def query_all(self, sql: str, params: Any = None, **_: Any) -> list[dict[str, Any]]:
+        if params and "keys" in params and "FROM loom.memory FINAL" in sql:
+            return [self.heads[k] for k in params["keys"] if k in self.heads]
         for needle, result in self.routes:
             if needle in sql:
                 return [dict(r) for r in result]
@@ -120,7 +126,15 @@ _EMB_ROW = {
 
 
 def _wire(monkeypatch: pytest.MonkeyPatch, existing: MemoryRow) -> _CH:
-    ch = _CH(routes=[("FROM loom.memory_embeddings", [dict(_EMB_ROW)])])
+    ch = _CH(
+        routes=[
+            (
+                "FROM loom.memory_embeddings",
+                [dict(_EMB_ROW, content_sha256=existing.content_sha256)],
+            )
+        ]
+    )
+    ch.heads[mr.identity_key(existing)] = mr.build_memory_version_row(existing)
     monkeypatch.setattr(mem_handlers, "get_client", lambda: ch)
     monkeypatch.setattr(_stack_mod, "get_client", lambda: ch)
     monkeypatch.setattr(_restore_mod, "get_client", lambda: ch)
@@ -231,6 +245,20 @@ def test_hydrate_takes_the_raw_value_column_on_a_select_star_read() -> None:
     assert mr.build_memory_version_row(m, version=200)["value"] == stored
 
 
+def test_hydrate_gives_json_text_for_a_json_column_the_client_decoded() -> None:
+    """Fails when `_hydrate` takes `str()` of the cell: a statement that selects
+    `value_json` bare gets a dict, and a version row built from it would carry the
+    dict's text, which the JSON column cannot parse."""
+    stored, parsed = _CASES["object"]
+    decoded = {**parsed, "whole": 1.0, "inner": {"list": [1, {"on": True}]}}
+    m = mr._hydrate(_ch_row(value=stored, value_json=decoded))
+    assert json.loads(m.value_json) == decoded
+    assert json.loads(mr.build_memory_version_row(m, version=200)["value_json"]) == decoded
+    assert mr._hydrate(_ch_row(value=stored, value_json={})).value_json == "{}"
+    assert mr._hydrate(_ch_row(value=stored)).value_json == "{}"
+    assert mr._hydrate(_ch_row(value=stored, value_json=stored)).value_json == stored
+
+
 def test_hydrate_carries_no_text_for_a_preview_page() -> None:
     m = mr._hydrate(_ch_row(value='{"a": 1', value_truncated=1))
     assert m.value_text == "" and m.value_truncated is True
@@ -238,8 +266,8 @@ def test_hydrate_carries_no_text_for_a_preview_page() -> None:
 
 def test_the_final_projection_selects_the_raw_column_beside_the_rendering() -> None:
     proj = mr._MEMORY_FINAL_PROJECTION
-    assert "value AS value_text" in proj
-    assert "toString(value_json), value) AS value" in proj
+    assert " memory.value AS value_text," in proj
+    assert f"{SERVED_VALUE} AS value," in proj
 
 
 # ------------------------------------------------------------- the handlers

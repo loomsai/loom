@@ -60,7 +60,7 @@ FreeFont fonts (Debian's `fonts-freefont-ttf`) for the whiteboard photo:
         -v "$PWD/bench/docparse/corpus:/c" docparse-tools:local sleep infinity
     uv run --with reportlab --with python-docx --with python-pptx --with pillow --with pypdf \\
         python -m bench.docparse build --src <dir with the PEP pages>
-    docker rm -f docparse-tools-run
+    docker rm -f -v docparse-tools-run
 
 The PEP pages are `https://peps.python.org/pep-0NNN/` saved as `pepNNN.html`
 (public domain); everything else is synthetic.

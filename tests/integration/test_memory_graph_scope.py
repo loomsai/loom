@@ -9,7 +9,6 @@ from unittest.mock import AsyncMock
 from server.core import ch as ch_module
 from server.core.ch import CHClient
 from server.memory.app import search_llm
-from server.memory.app.retrieval import graph as graph_reads
 from server.memory.app.search.graph import _run_graph_stages
 from tests.integration._resources import unique_org
 
@@ -32,6 +31,8 @@ def _context(org: str, user: str | None) -> Any:
         ),
         actual_work={},
         effective_entity_filter=["topic"],
+        entity_filter_by_ns={},
+        identity_by_ns={},
         namespaces=["graph"],
         query_anchor_iso="",
         obs_date="",
@@ -40,7 +41,7 @@ def _context(org: str, user: str | None) -> Any:
         triple_matched_by_ns={},
         query_triples=[],
         llm_free=False,
-        search_budget=SimpleNamespace(note_llm_call=lambda: None),
+        search_budget=SimpleNamespace(note_llm_call=lambda _n=1: None),
     )
 
 
@@ -54,7 +55,7 @@ async def test_outside_graph_evidence_changes_only_the_namespace_control(
     monkeypatch.setattr("server.memory.app.search.graph.get_client", lambda: ch)
     triples = AsyncMock(return_value=[("topic", "likes", "outsider")])
     monkeypatch.setattr(search_llm, "extract_query_triples_llm", triples)
-    monkeypatch.setattr(graph_reads, "expand_verb_synonyms", AsyncMock(return_value=["likes"]))
+    monkeypatch.setattr(search_llm, "expand_verb_synonyms", AsyncMock(return_value=["likes"]))
     try:
         before = _context(org, "reader")
         await _run_graph_stages(before)

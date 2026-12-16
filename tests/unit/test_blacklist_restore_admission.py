@@ -1,6 +1,6 @@
 """Restoration admission follows its own grant writes and keeps rollback reads bounded."""
 
-from collections import OrderedDict, defaultdict
+from collections import defaultdict
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -62,15 +62,19 @@ async def test_restore_rechecks_policy_after_its_real_admin_grant(monkeypatch, c
 
     ch = SimpleNamespace(query_one=AsyncMock(return_value=None), insert=AsyncMock())
     publish = AsyncMock()
+
+    async def changed(org, _subjects, _kind):  # the grant's generation and policy bump
+        await bump(org)
+
     monkeypatch.setattr(pg, "enabled", lambda: True)
-    monkeypatch.setattr(pg, "bump_policy", bump)
+    monkeypatch.setattr(grant_cache, "_changed_in_postgres", changed)
     monkeypatch.setattr(pg_memory, "policy_generations", generations)
     monkeypatch.setattr(pg_memory, "erased_ids", AsyncMock(return_value=set()))
     monkeypatch.setattr(blacklist_guard, "_ensure_loaded", AsyncMock())
     monkeypatch.setattr(blacklist_guard, "note_hit", AsyncMock())
     monkeypatch.setattr(blacklist_guard, "_cache", [])
     monkeypatch.setattr(grant_cache, "_generation", defaultdict(int))
-    monkeypatch.setattr(grant_cache, "_entries", OrderedDict())
+    grant_cache._entries.clear()
     monkeypatch.setattr(grant_cache, "_loading", {})
     monkeypatch.setattr(namespaces, "account_change", lock)
     monkeypatch.setattr(namespaces, "get_client", lambda: ch)
@@ -111,7 +115,7 @@ async def test_restore_rechecks_policy_after_its_real_admin_grant(monkeypatch, c
     assert len(committed) == (count if change == "none" else 0)
     assert publish.await_count == (1 if change == "none" and count else 0)
     assert any(args[0] == "loom.namespace_grants" for args, _ in ch.insert.call_args_list)
-    assert any(args[0] == "loom.acl_versions" for args, _ in ch.insert.call_args_list)
+    assert not any(args[0] == "loom.acl_versions" for args, _ in ch.insert.call_args_list)
 
 
 @pytest.mark.parametrize("count", [2, 3])

@@ -1,0 +1,716 @@
+{
+  "result": {
+    "mode": "deterministic",
+    "status": "passed",
+    "qualified": null,
+    "case": "dispute",
+    "transport": "http",
+    "stages_selected": [],
+    "run": {
+      "id": "<id>",
+      "marker": "<marker>",
+      "base_url": "<base_url>",
+      "org": "<org>",
+      "team_namespace": "<team_namespace>",
+      "reporter_namespace": "<reporter_namespace>",
+      "subjects": {
+        "reviewer": "kf-reviewer",
+        "curator": "sa:kf-curator",
+        "reporter": "sa:kf-reporter"
+      }
+    },
+    "stages": [
+      {
+        "stage": "preflight",
+        "status": "passed",
+        "misses": []
+      },
+      {
+        "stage": "setup",
+        "status": "passed",
+        "revision": {
+          "kind": "memory",
+          "namespace": "<namespace>",
+          "key": "definition/active-customer",
+          "version": "<version>",
+          "sha256": "<sha256>",
+          "read": "memory.get before the promotion"
+        },
+        "promotion_event": "<promotion_event>",
+        "copy": {
+          "kind": "memory",
+          "namespace": "<namespace>",
+          "key": "definition/active-customer",
+          "version": "<version>",
+          "read": "memory.search: scope shared, the term leg off"
+        }
+      },
+      {
+        "stage": "dispute",
+        "status": "passed",
+        "name": "active customer",
+        "state": "suspected",
+        "suspected": ["active customer"],
+        "claims": [
+          {
+            "key": "definition/active-customer",
+            "source": "product handbook",
+            "version": "<version>",
+            "sha256": "<sha256>"
+          },
+          {
+            "key": "definition/active-customer-finance",
+            "source": "finance glossary",
+            "version": "<version>",
+            "sha256": "<sha256>"
+          }
+        ],
+        "alternatives": ["churned customer"],
+        "compared": 4,
+        "withheld": {
+          "skipped_before": 0,
+          "skipped_after": 1,
+          "in_answer": false
+        },
+        "hit": {
+          "http": {
+            "next_step": "clarify_dispute",
+            "dispute": "unresolved",
+            "state": "suspected",
+            "others": [
+              {
+                "memory_key": "definition/active-customer-finance",
+                "version": "<version>",
+                "sha256": "<sha256>",
+                "applies_to": {}
+              }
+            ]
+          }
+        }
+      },
+      {
+        "stage": "resolution",
+        "status": "passed",
+        "state": "allowed",
+        "suspected": [],
+        "exception": {
+          "keys": ["definition/active-customer", "definition/active-customer-finance"],
+          "sha256": "<sha256>",
+          "allowed_by": "<allowed_by>",
+          "current": true
+        },
+        "served": {
+          "before": {
+            "kind": "memory",
+            "namespace": "<namespace>",
+            "key": "definition/active-customer",
+            "version": "<version>",
+            "read": "run.reliance: the newest version the run was served"
+          },
+          "after": {
+            "kind": "memory",
+            "namespace": "<namespace>",
+            "key": "definition/active-customer",
+            "version": "<version>",
+            "read": "run.reliance: the newest version the run was served"
+          }
+        },
+        "note": "the allow changes no served text",
+        "hit": {
+          "http": {
+            "next_step": "validate_lead",
+            "dispute": "none",
+            "state": "allowed",
+            "others": [
+              {
+                "memory_key": "definition/active-customer-finance",
+                "version": "<version>",
+                "sha256": "<sha256>",
+                "applies_to": {}
+              }
+            ]
+          }
+        }
+      },
+      {
+        "stage": "reopen",
+        "status": "passed",
+        "state": "suspected",
+        "suspected": ["active customer"],
+        "exception": {
+          "current": false
+        },
+        "hit": {
+          "http": {
+            "next_step": "clarify_dispute",
+            "dispute": "unresolved",
+            "state": "suspected",
+            "others": [
+              {
+                "memory_key": "definition/active-customer-finance",
+                "version": "<version>",
+                "sha256": "<sha256>",
+                "applies_to": {}
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "runs": {
+      "before_allow": {
+        "run_id": "<run_id>",
+        "revision": {
+          "kind": "memory",
+          "namespace": "<namespace>",
+          "key": "definition/active-customer",
+          "version": "<version>",
+          "read": "run.reliance: the newest version the run was served"
+        }
+      },
+      "after_allow": {
+        "run_id": "<run_id>",
+        "revision": {
+          "kind": "memory",
+          "namespace": "<namespace>",
+          "key": "definition/active-customer",
+          "version": "<version>",
+          "read": "run.reliance: the newest version the run was served"
+        }
+      }
+    },
+    "reach": {
+      "role": "reporter",
+      "http": {
+        "stage": "dispute",
+        "operations": [
+          {
+            "op": "memory.definitions.disputes",
+            "answered": true
+          },
+          {
+            "op": "memory.get",
+            "answered": true
+          },
+          {
+            "op": "memory.search",
+            "answered": true
+          },
+          {
+            "op": "search.query",
+            "answered": true
+          },
+          {
+            "op": "run.begin",
+            "answered": true
+          },
+          {
+            "op": "run.complete",
+            "answered": true
+          },
+          {
+            "op": "run.reliance",
+            "answered": true
+          }
+        ]
+      }
+    },
+    "links": [],
+    "observations": {},
+    "coverage": {
+      "run_1": {
+        "kind": "stage",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "report": {
+        "kind": "stage",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "investigation": {
+        "kind": "stage",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "review": {
+        "kind": "stage",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "publication": {
+        "kind": "stage",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "run_2": {
+        "kind": "stage",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "evidence": {
+        "kind": "stage",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "control_question": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "curation_pass": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "revision_receipts": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "repeated_report": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "interrupted_pass_retry": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "stale_source_refusal": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "duplicate_publication_guard": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "real_agent_run": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "--case correction"
+      },
+      "mcp_path": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "--case correction"
+      },
+      "two_source_report": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "--case two-source"
+      },
+      "review_policy": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "--case correction"
+      },
+      "revoked_access": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "--case two-source --stage revoked-access"
+      },
+      "revision_outcomes": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "--case correction"
+      },
+      "recurrence": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "--case correction"
+      },
+      "skills": {
+        "kind": "extension",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "--case correction"
+      },
+      "stewardship": {
+        "kind": "extension",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "--case correction"
+      },
+      "source_schema_check": {
+        "kind": "extension",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "registered_database_source"
+      },
+      "required_suite": {
+        "kind": "extension",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "--case correction"
+      },
+      "audience": {
+        "kind": "extension",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "--case two-source"
+      },
+      "disputes": {
+        "kind": "extension",
+        "exercised": true,
+        "gates_qualified": false
+      },
+      "use_guidance": {
+        "kind": "extension",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "--case correction"
+      }
+    },
+    "checks": [
+      {
+        "name": "curator_definitions_list_refused",
+        "stage": "preflight",
+        "passed": true,
+        "detail": "403 AUTH_INSUFFICIENT",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "reporter_definitions_list_refused",
+        "stage": "preflight",
+        "passed": true,
+        "detail": "403 AUTH_INSUFFICIENT",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "preflight_found_no_miss",
+        "stage": "preflight",
+        "passed": true,
+        "detail": "0 miss(es)",
+        "request_id": ""
+      },
+      {
+        "name": "reporter_namespace_registered_with_the_marker",
+        "stage": "setup",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "reporter_holds_the_only_grant_on_its_namespace",
+        "stage": "setup",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "curator_reporter_namespace_refused",
+        "stage": "setup",
+        "passed": true,
+        "detail": "403 AUTH_INSUFFICIENT",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "reviewer_namespace_registered_with_the_marker",
+        "stage": "setup",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "published_definition_written",
+        "stage": "setup",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "published_definition_governed",
+        "stage": "setup",
+        "passed": true,
+        "detail": "governed",
+        "request_id": ""
+      },
+      {
+        "name": "second_definition_and_alternatives_written",
+        "stage": "setup",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "dispute_listed_suspected_with_both_claims",
+        "stage": "dispute",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "claims_carry_the_rows_version_and_hash",
+        "stage": "dispute",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "different_teams_read_as_alternatives",
+        "stage": "dispute",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "retry_keeps_both_claims",
+        "stage": "dispute",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "edit_keeps_both_claims",
+        "stage": "dispute",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "published_definition_unchanged_by_retry_and_edit",
+        "stage": "dispute",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "allow_by_the_curator_refused",
+        "stage": "dispute",
+        "passed": true,
+        "detail": "403 AUTH_INSUFFICIENT",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "withheld_claim_changes_no_dispute_and_no_other_count",
+        "stage": "dispute",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "withheld_claim_counted_once_as_skipped",
+        "stage": "dispute",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "withheld_claim_absent_from_the_answer",
+        "stage": "dispute",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "dispute_hit_reads_unresolved_with_the_other_claim",
+        "stage": "dispute",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "dispute_hit_agrees_on_both_http_reads",
+        "stage": "dispute",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "withheld_claim_in_no_hit_and_no_guidance",
+        "stage": "dispute",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "before_allow_first_result_governed",
+        "stage": "resolution",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "before_allow_term_leg_complete",
+        "stage": "resolution",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "before_allow_served_text_equals_approved",
+        "stage": "resolution",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "before_allow_revision_recorded",
+        "stage": "resolution",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "before_allow_served_the_published_copy",
+        "stage": "resolution",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "allow_recorded",
+        "stage": "resolution",
+        "passed": true,
+        "detail": "",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "dispute_reads_allowed",
+        "stage": "resolution",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "exception_names_both_keys_and_the_reviewer",
+        "stage": "resolution",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "allowed_claims_hold_the_hashes_the_allow_named",
+        "stage": "resolution",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "after_allow_first_result_governed",
+        "stage": "resolution",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "after_allow_term_leg_complete",
+        "stage": "resolution",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "after_allow_served_text_equals_approved",
+        "stage": "resolution",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "after_allow_revision_recorded",
+        "stage": "resolution",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "after_allow_served_the_published_copy",
+        "stage": "resolution",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "allow_changes_no_served_revision",
+        "stage": "resolution",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "allow_names_the_served_text",
+        "stage": "resolution",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "resolution_hit_reads_no_dispute_and_carries_the_allowed_claim",
+        "stage": "resolution",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "resolution_hit_agrees_on_both_http_reads",
+        "stage": "resolution",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "dispute_listed_again_after_the_edit",
+        "stage": "reopen",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "exception_no_longer_current",
+        "stage": "reopen",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "edited_claim_holds_a_hash_the_allow_did_not_name",
+        "stage": "reopen",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "reopen_hit_reads_unresolved_with_the_edited_claim",
+        "stage": "reopen",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "reopen_hit_agrees_on_both_http_reads",
+        "stage": "reopen",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      }
+    ],
+    "ids": {},
+    "cleanup": "not_run"
+  }
+}

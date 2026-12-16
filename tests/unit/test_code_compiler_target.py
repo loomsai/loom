@@ -82,7 +82,7 @@ async def test_the_python_worker_indexes_the_mirror_head(monkeypatch, tmp_path: 
     async def fake_git(cwd, *args, **kw):
         return None
 
-    async def fake_harness(co, base, target, delta_path):
+    async def fake_harness(co, base, target, delta_path, **_):
         windows.append((base, target))  # no delta file: no Python changes
 
     monkeypatch.setattr(py_w, "git", fake_git)

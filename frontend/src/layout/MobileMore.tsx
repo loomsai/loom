@@ -2,45 +2,61 @@ import { Button } from "@clickhouse/click-ui/Button";
 import { Icon } from "@clickhouse/click-ui/Icon";
 import { Modal } from "../components/ui/Modal";
 import { Unavailable } from "../components/ui/Unavailable";
-import { canWrite, needsRole, useNamespaceRole } from "../lib/namespaceRole";
+import { NO_NAMESPACE_PICKED, canWrite, needsRole, useNamespaceRoleRead } from "../lib/namespaceRole";
 import { openNewDialog } from "../lib/newDialogs";
+import { isMemoryNamespace } from "../lib/namespace";
 import type { MyNamespaceEntry, WhoAmI } from "../api";
 import { useStore, viewHref, type AdminBadges } from "../lib/state";
-import { adminItems, NavBadge, RAIL_GROUPS, SETTINGS_ITEM, type NavItem } from "./Sidebar";
+import {
+  adminItems,
+  DOCS_LINK,
+  groupAdminItems,
+  NavBadge,
+  NavDot,
+  railGroups,
+  reviewEntry,
+  SETTINGS_ITEM,
+  type NavItem,
+  type NavLink,
+  type ReviewEntry,
+} from "./Sidebar";
 import { ACTIVE, PRIMARY_IDS } from "./mobileTabs";
 
 // The sheet is generated from the sidebar's own nav arrays rather than a second hand-written
 // list, which drifts. Whatever the sidebar shows, the phone shows, under the same label and
 // the same route.
 
+/** One group of the sheet: its views, then the entries that leave the dashboard. */
+export interface MoreGroup {
+  group: string;
+  items: NavItem[];
+  links?: NavLink[];
+}
+
+// A tile's frame; a view's tile adds its active or resting fill.
+const TILE =
+  "flex min-h-11 items-center gap-2 border border-border p-2.5 rounded-sm transition-colors no-underline hover:no-underline text-text";
+const TILE_REST = "bg-surface-2 hover:bg-surface-3";
+
 /**
- * Everything the sidebar routes to, grouped the way the sheet shows it. The Admin group is
- * the sidebar's own admin list (`adminItems`), with the badges the sidebar last read.
+ * Everything the sidebar routes to, grouped the way the sheet shows it. The rail's groups
+ * are the sidebar's own (`railGroups`, Review queue as `review` lists it) and the Admin
+ * groups its admin list (`adminItems`), both with the badges the sidebar last read.
  */
 export function mobileMoreItems(
   whoami: WhoAmI | null,
   mine: MyNamespaceEntry[] | null,
   namespace: string,
   badges: AdminBadges | null,
-): Array<{ group: string; items: NavItem[] }> {
-  // The sheet shows the rail's own groups; the two primary tabs are left out of theirs,
-  // and Settings closes the list. An unlabelled rail group (Profile) joins the first
-  // labelled one on the phone rather than heading a one-item group of its own.
-  const groups: Array<{ group: string; items: NavItem[] }> = [];
-  let carry: NavItem[] = [];
-  for (const g of RAIL_GROUPS) {
-    const items = [...carry, ...g.items.filter((m) => !PRIMARY_IDS.includes(m.id))];
-    if (!g.label) {
-      carry = items;
-      continue;
-    }
-    carry = [];
-    if (items.length > 0) groups.push({ group: g.label, items });
-  }
-  if (carry.length > 0) groups.push({ group: "Main", items: carry });
-  groups.push({ group: "Settings", items: [SETTINGS_ITEM] });
-  const admin = adminItems(whoami, mine, namespace, badges);
-  if (admin.length > 0) groups.push({ group: "Admin", items: admin });
+  review: ReviewEntry,
+): MoreGroup[] {
+  const groups: MoreGroup[] = railGroups(review, badges).map(({ label, items }) => ({
+    group: label,
+    items: items.filter(({ id }) => !PRIMARY_IDS.includes(id)),
+  }));
+  const admin = groupAdminItems(adminItems(whoami, mine, namespace, badges));
+  groups.push(...admin.map(({ label, items }) => ({ group: label, items })));
+  groups.push({ group: "Workspace", items: [SETTINGS_ITEM], links: [DOCS_LINK] });
   return groups;
 }
 
@@ -54,20 +70,23 @@ export default function MoreSheet({ onClose }: { onClose: () => void }) {
   const namespace = useStore((s) => s.identity?.namespace ?? "");
   // The sidebar stays mounted below md and reads the badges; the sheet shows its latest answer.
   const badges = useStore((s) => s.adminBadges);
-  const groups = mobileMoreItems(whoami, myNamespaces, namespace, badges);
+  const roleRead = useNamespaceRoleRead(namespace || undefined);
+  const role = roleRead.role;
+  const review = reviewEntry(whoami, roleRead, namespace, roleRead.rows);
+  const groups = mobileMoreItems(whoami, myNamespaces, namespace, badges, review);
   const libraryElsewhere = useStore((s) => s.libraryElsewhere);
-  const role = useNamespaceRole(namespace || undefined);
-  // The same rules as the header's New: a read-only role sees both unavailable with the
-  // reason, and Document goes while the Library shows a collection (its own Add document
-  // adds there).
-  const reason = canWrite(role) ? null : needsRole("writer", namespace);
+  // The same rules as the header's New: a read-only role, or no namespace picked, sees both
+  // unavailable with the reason, Document goes while the Library shows a collection (its
+  // own Add document adds there), and a code or tracker namespace takes neither.
+  const reason = !namespace ? NO_NAMESPACE_PICKED : canWrite(role) ? null : needsRole("writer", namespace);
+  const offersNew = !namespace || isMemoryNamespace(namespace, myNamespaces);
   const add = (which: "memory" | "document") => {
     onClose();
     openNewDialog(which);
   };
   return (
     <Modal open onOpenChange={(o) => !o && onClose()} title="More" className="w-full max-w-[520px]">
-      {namespace && (
+      {offersNew && (
         <section aria-labelledby="more-new" className="mb-4">
           <div id="more-new" className="section-label mb-1.5 px-1">
             New
@@ -106,7 +125,7 @@ export default function MoreSheet({ onClose }: { onClose: () => void }) {
       {groups.map((g) => (
         <nav key={g.group} aria-label={g.group} className="mb-4">
           <div className="section-label mb-1.5 px-1">{g.group}</div>
-          <div className="grid grid-cols-3 gap-2">
+          <div className="grid grid-cols-2 gap-2">
             {g.items.map((m) => {
               const active = view === m.id || (m.id === "setup" && view === "connected-accounts");
               return (
@@ -120,16 +139,25 @@ export default function MoreSheet({ onClose }: { onClose: () => void }) {
                     onClose();
                   }}
                   aria-current={active ? "page" : undefined}
-                  className={`flex flex-col items-center justify-center gap-1.5 py-3 rounded-sm transition-colors no-underline hover:no-underline text-text ${
-                    active ? `${ACTIVE} font-medium` : "bg-surface-2 hover:bg-surface-3"
-                  }`}
+                  className={`${TILE} ${active ? ACTIVE : TILE_REST}`}
                 >
-                  <Icon name={m.icon} size="md" aria-hidden="true" />
-                  <span className="text-xs font-medium text-center">{m.label}</span>
+                  {/* The accent icon marks the current tile, as the accent bar marks the rail's row: hover lifts a tile's fill too. */}
+                  <Icon name={m.icon} size="md" color={active ? "var(--color-accent)" : undefined} aria-hidden="true" />
+                  <span className="min-w-0 text-xs font-medium">{m.label}</span>
                   {!!m.badge && <NavBadge count={m.badge} tone={m.badgeTone ?? "default"} collapsed={false} />}
+                  {m.dot && <NavDot label={m.dot} collapsed={false} />}
                 </a>
               );
             })}
+            {g.links?.map((l) => (
+              <a key={l.href} href={l.href} target="_blank" rel="noreferrer" className={`${TILE} ${TILE_REST}`}>
+                <Icon name={l.icon} size="md" aria-hidden="true" />
+                <span className="min-w-0 text-xs font-medium">
+                  {l.label} <span className="sr-only">(opens in a new tab)</span>
+                </span>
+                <Icon name="popout" size="xs" aria-hidden="true" className="ml-auto text-text-muted" />
+              </a>
+            ))}
           </div>
         </nav>
       ))}

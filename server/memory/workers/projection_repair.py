@@ -11,6 +11,7 @@ import logging
 from dataclasses import dataclass, field
 from datetime import datetime
 
+from server.core import org_registry
 from server.llm import customer
 from server.settings import settings
 from server.workers.status import record_pass
@@ -53,12 +54,18 @@ async def run_pass(
             scan_active_projection_failures,
         )
 
-        failures = await scan_active_projection_failures(
-            limit=limit,
-            exclude_orgs=await customer.switched_off_orgs(),  # theirs wait, taking no slot
-            after=_after,
+        refused = await org_registry.work_refused()
+        failures = []
+        if refused is not None:
+            failures = await scan_active_projection_failures(
+                limit=limit,
+                # theirs wait, taking no slot
+                exclude_orgs=await customer.switched_off_orgs() | set(refused),
+                after=_after,
+            )
+        retries = await retry_failures(
+            [f for f in failures if org_registry.takes_work(f.org, refused)]
         )
-        retries = await retry_failures(failures)
         result.scanned = len(retries)
         for retry in retries:
             if retry.retried:

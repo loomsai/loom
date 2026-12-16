@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from server.memory.domain.fact_scope import EVERYWHERE_KEY
 from server.settings import settings
 from tests.integration._resources import unique_org
 
@@ -64,7 +65,7 @@ async def _seed(ch: Any, org: str, types: str) -> None:
 
 
 async def _logged(ch: Any, tag: str) -> list[dict[str, Any]]:
-    await ch.execute("SYSTEM FLUSH LOGS")
+    await ch.execute("SYSTEM FLUSH LOGS query_log")
     return await ch.query_all(
         """
         SELECT query, read_rows, read_bytes, memory_usage
@@ -103,8 +104,7 @@ async def test_a_narrowed_writers_conflict_reads_cost_at_most_two_namespace_read
 
     org = unique_org("conflict-cost")
     await _seed(ch, org, types)
-    # Row 47 is u7's and pinned, so it is the write's nearest row. Rounded so four
-    # facts' vectors fit in ClickHouse's HTTP form-field limit.
+    # Row 47 is u7's and pinned, so it is the write's nearest row.
     emb = [round(float(x), 3) for x in (await ch.query_one(f"SELECT {_vec('47')} AS v"))["v"]]
     params = {
         "org": org,
@@ -115,7 +115,6 @@ async def test_a_narrowed_writers_conflict_reads_cost_at_most_two_namespace_read
         "max_dist": 2.0,
         "dim": _DIM,
     }
-    items = [("semantic", f"new{i}", emb, 2.0) for i in range(4)]
     run = secrets.token_hex(4)
 
     async def measured(phase: str, call: Any) -> Any:
@@ -125,13 +124,8 @@ async def test_a_narrowed_writers_conflict_reads_cost_at_most_two_namespace_read
         finally:
             set_query_tag("")
 
-    wide = await measured("wide", lambda: conflicts.nearest_peer_rows(ch, params))
-    wide_bulk = await measured(
-        "wide_bulk",
-        lambda: conflicts.candidate_rows_many(
-            user_id="-", org=org, namespace=_NS, items=items, batch=4, ch=ch
-        ),
-    )
+    ew = EVERYWHERE_KEY
+    wide = await measured("wide", lambda: conflicts.nearest_peer_rows(ch, params, write_scope=ew))
     set_current_auth(
         AuthInfo(
             subject="sa:bot",
@@ -144,13 +138,11 @@ async def test_a_narrowed_writers_conflict_reads_cost_at_most_two_namespace_read
     )
     try:
         scope = conflicts._writer_scope("u3")
-        own = await measured("scoped", lambda: conflicts.nearest_peer_rows(ch, params, scope))
-        pinned = await measured("pinned", lambda: conflicts._foreign_pinned_rows(ch, params, scope))
-        bulk = await measured(
-            "bulk",
-            lambda: conflicts.candidate_rows_many(
-                user_id="u3", org=org, namespace=_NS, items=items, batch=4, ch=ch
-            ),
+        own = await measured(
+            "scoped", lambda: conflicts.nearest_peer_rows(ch, params, scope, write_scope=ew)
+        )
+        pinned = await measured(
+            "pinned", lambda: conflicts._foreign_pinned_rows(ch, params, scope, write_scope=ew)
         )
     finally:
         set_current_auth(None)
@@ -159,24 +151,20 @@ async def test_a_narrowed_writers_conflict_reads_cost_at_most_two_namespace_read
     assert len(own) == 10 and all(r["user_id"] == "u3" for r in own)
     assert [r["memory_key"] for r in pinned][:1] == ["k47"]
     assert all(r["pinned"] and r["user_id"] != "u3" for r in pinned)
-    assert len(wide_bulk) == len(bulk) == 4
-    for rows in bulk.values():
-        assert sum(1 for r in rows if r["user_id"] == "u3" and not r["pinned"]) == 10
-        assert any(r["memory_key"] == "k47" for r in rows)
 
     cost = {
         phase: _cost(await _logged(ch, f"it.conflict_cost.{run}.{phase}"))
-        for phase in ("wide", "wide_bulk", "scoped", "pinned", "bulk")
+        for phase in ("wide", "scoped", "pinned")
     }
     for phase, c in cost.items():
         print(f"{phase}: {c['read_rows']} rows, {c['read_bytes']} B, {c['memory_usage']} B mem")
     # With pins spread over every granule the pinned arm reads about as much as
     # the namespace-wide stage A (every vector, brute force, no vector index), so a
-    # narrowed write costs its own scoped read on top of what any other writer pays.
+    # narrowed write costs its own scoped read on top of what any other writer pays. A
+    # bulk write's facts each read as this one does.
     single = cost["scoped"]["read_bytes"] + cost["pinned"]["read_bytes"]
     assert single <= 2 * cost["wide"]["read_bytes"]
     assert cost["scoped"]["read_bytes"] < cost["wide"]["read_bytes"] / 5
-    assert cost["bulk"]["read_bytes"] <= 2 * cost["wide_bulk"]["read_bytes"]
 
 
 def _small(i: int) -> str:
@@ -216,32 +204,51 @@ async def _seed_close_rows(ch: Any, org: str, own_rows: int, vector_type: str) -
 async def test_a_foreign_pinned_row_blocks_a_narrowed_write_single_and_bulk(
     ch: Any, monkeypatch: pytest.MonkeyPatch, own_rows: int, vector_type: str
 ) -> None:
+    from types import SimpleNamespace
+
     from server.auth.context import set_current_auth
     from server.auth.jwt import AuthInfo
-    from server.memory.app import conflicts
+    from server.core.ch import set_query_tag
+    from server.memory.app import bulk_set, conflicts
 
     org = unique_org("conflict-pinned")
     await _seed_close_rows(ch, org, own_rows, vector_type)
     monkeypatch.setattr(conflicts, "get_client", lambda: ch)
     emb = [1.0] + [0.0] * (_DIM - 1)
+    keys = ["new0", "new1"]
 
-    def check(candidate_rows: Any) -> Any:
+    def check(key: str) -> Any:
         return conflicts.check_on_commit(
             new_user_id="U",
             org=org,
             namespace=_NS,
             agent="bot",
             memory_type="semantic",
-            memory_key="new",
+            memory_key=key,
             new_value="U lives in Lisbon",
             new_embedding=emb,
-            candidate_rows=candidate_rows,
             resolved_threshold=0.85,
             resolved_duplicate_threshold=0.9,
             resolved_policy="auto_reinforce",
-            allowlisted_keys=set(),
+            allowlisted_keys={},
+            write_scope=EVERYWHERE_KEY,
         )
 
+    put = SimpleNamespace(
+        org=org,
+        namespace=_NS,
+        agent="bot",
+        user_id="U",
+        session_id="-",
+        run_id="-",
+        valid_at=None,
+    )
+    metas = [
+        (SimpleNamespace(memory_type="semantic", memory_key=k, valid_at=None), "U lives in Lisbon")
+        + ([], None, None)
+        for k in keys
+    ]
+    tag = f"it.conflict_pinned.{secrets.token_hex(4)}.bulk"
     set_current_auth(
         AuthInfo(
             subject="sa:bot",
@@ -253,12 +260,26 @@ async def test_a_foreign_pinned_row_blocks_a_narrowed_write_single_and_bulk(
         )
     )
     try:
-        single = await check(None)
-        rows = await conflicts.candidate_rows_many(
-            user_id="U", org=org, namespace=_NS, items=[("semantic", "new", emb, 0.3)], ch=ch
+        singles = [await check(k) for k in keys]
+        set_query_tag(tag)
+        bulk = await bulk_set._bulk_conflict_verdicts(
+            put,
+            [{"memory_type": "semantic"}] * len(keys),
+            metas,
+            [(i, None, None, None) for i in range(len(keys))],
+            [emb] * len(keys),
+            floors={"semantic": (0.85, 0.3)},
+            ns_row={"default_conflict_policy": "auto_reinforce", "duplicate_threshold": 0.9},
         )
-        batched = await check(rows[0])
     finally:
+        set_query_tag("")
         set_current_auth(None)
-    assert single.verdict == batched.verdict == "rejected"
-    assert all(p.user_id == "U" for p in single.peers + batched.peers), "V's row is never named"
+    for i, single in enumerate(singles):
+        assert single.verdict == bulk[i].verdict == "rejected"
+        assert single.pinned_blocker_id == bulk[i].pinned_blocker_id
+        assert all(p.user_id == "U" for p in single.peers + bulk[i].peers), "V's row is unnamed"
+    # Each fact read its peers codes-first, as memory.set does: one stage A per fact, no
+    # batched join.
+    logged = [q["query"] for q in await _logged(ch, tag)]
+    assert len([q for q in logged if "embedding.size0" in q]) == len(keys)
+    assert not [q for q in logged if "qidx" in q or "length(e.embedding)" in q]

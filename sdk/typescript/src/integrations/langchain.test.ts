@@ -61,6 +61,27 @@ describe("LoomKnowledgeRetriever (LangChain.js adapter)", () => {
     expect(docs[0].metadata.namespace).toBe("other");
   });
 
+  it("carries the stale signal a hit carries, and only that", async () => {
+    const guidance = { next_step: "recheck_source", reasons: ["code_recheck_needed"] };
+    const stale = {
+      ...chunk,
+      code_state: "changed",
+      stale_note: " (code_state=changed) (the body of refund_amount changed in 4f1c2a9b0d3e)",
+      use_guidance: guidance,
+    };
+    const fresh = { ...chunk, chunk_idx: 3, code_state: "fresh" };
+    const { agent } = harness({ results: [stale, fresh], embedding_model: "m" });
+    const [first, second] = await new LoomKnowledgeRetriever(agent).invoke("q");
+    expect(first.metadata).toMatchObject({
+      code_state: "changed",
+      stale_note: stale.stale_note,
+      use_guidance: guidance,
+    });
+    expect(second.metadata.code_state).toBe("fresh");
+    expect(second.metadata).not.toHaveProperty("stale_note");
+    expect(second.metadata).not.toHaveProperty("use_guidance");
+  });
+
   it("sends its filters, and k wins over a top_k in searchKwargs", async () => {
     const { agent, calls } = harness({ results: [], embedding_model: "m" });
     await new LoomKnowledgeRetriever(agent, {

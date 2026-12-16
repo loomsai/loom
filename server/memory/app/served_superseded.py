@@ -11,8 +11,9 @@ This module is the read-side rule, the mirror of `served_duplicates`: a
 search, ask or list carries no `superseded` row unless the call asks
 (`include_superseded`); when it does, each superseded hit names its successor
 (`superseded_by`, the key when the successor row is live, else its id) and
-the moment it was retired (`superseded_at`), read in one keyed statement over
-`loom.memory`. The mirror's own `status` is trusted for the predicate: the
+the moment it was retired (`superseded_at`), read by key from the memory
+authority's heads (`loom.memory_current` under Postgres, `loom.memory` under
+ClickHouse). The mirror's own `status` is trusted for the predicate: the
 supersession write re-emits both tables (`supersede_duplicates` in the
 repository), so the `memory_embeddings` rows behind superseded memories carry
 `superseded` and every superseded row names a successor. The successor
@@ -26,6 +27,7 @@ from typing import Any, TypedDict
 
 from server.identity.app.request_scope import request_scope
 from server.memory.domain.search_types import hit_row_key, names_row, record_row_key
+from server.observability import degradations
 
 log = logging.getLogger(__name__)
 
@@ -81,11 +83,11 @@ def superseded_label(m: Any) -> str:
 
 
 async def annotate_pool_superseded(ctx: Any) -> None:
-    """Name the successor on every superseded hit in the pool that names its row (one
-    keyed statement over `loom.memory`, only when the call asked for superseded rows and
-    one is in the pool) and count them in `retrieval_work` as `superseded_served`. A hit
-    that names no row could match none. Fail-open: a failed read leaves the hits with their
-    `status` and nothing else."""
+    """Name the successor on every superseded hit in the pool that names its row (a keyed
+    read of the heads, only when the call asked for superseded rows and one is in the pool)
+    and count them in `retrieval_work` as `superseded_served`. A hit that names no row could
+    match none. Fail-open: a failed read leaves the hits with their `status` and nothing
+    else."""
     input = ctx.input
     if hide_superseded(input):
         return
@@ -102,6 +104,7 @@ async def annotate_pool_superseded(ctx: Any) -> None:
             input.org, [hit_row_key(h, ns_default) for h in old], scope=scope
         )
     except Exception as e:  # noqa: BLE001 — naming the successor never fails a search
+        degradations.partial("memory.search", "successor_unread", e)
         log.warning("memory.search: superseded successor read failed: %s", e)
         return
     by_row = {record_row_key(r): r for r in rows}

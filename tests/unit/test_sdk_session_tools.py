@@ -117,7 +117,10 @@ async def test_session_stops_writing_the_transcript_when_logging_is_off(
     with caplog.at_level("WARNING", logger="loom"):
         await s.append({"role": "user", "content": "a"}, {"role": "assistant", "content": "b"})
     assert s.transcript_stored is False
-    assert any("conversation logging is off" in r.getMessage() for r in caplog.records)
+    warnings = [r.getMessage() for r in caplog.records if "logging is off" in r.getMessage()]
+    assert len(warnings) == 1
+    # A writer in a namespace of their own turns recording on without an admin.
+    assert "or a writer in a namespace of their own" in warnings[0]
     await s.append({"role": "user", "content": "c"})
     assert sum(1 for op, _ in calls if op == "conversation.append") == 1
     assert len(s.buffered) == 3

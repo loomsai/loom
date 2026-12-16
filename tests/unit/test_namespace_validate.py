@@ -7,18 +7,22 @@ still return. Severity totals drive `healthy`; `strict` folds warnings in.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 
 from server.identity.api.models_namespace_catalog import NamespaceValidateInput
 from server.identity.app import namespace_validate as nv
-from server.memory.app import code_link_reads
+from server.memory.app import code_link_reads, event_ref_reads
 from server.operations import toolsets
 from server.transport import mcp_descriptions
+from tests.unit.event_ref_fakes import marked, repo_entry
 
 _STALE_LINKS = code_link_reads.stale_links  # the real read, before `_no_code_links`
+_SKIP_CAUSE = event_ref_reads.event_stale_skip_cause  # the real one, before `_no_event_refs`
+# the checks read from the code links or the event refs rather than with SQL of their own
+_CODE_LINK_CHECKS = ("code_links_stale", "code_rename_edits", "event_stale")
 
 
 class _CH:
@@ -53,6 +57,20 @@ def _no_code_links(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("server.memory.app.code_link_reads.stale_links", stale_links)
 
 
+@pytest.fixture(autouse=True)
+def _no_event_refs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`event_stale` runs and finds nothing, whatever repositories are configured."""
+
+    async def skip_cause(org: str, ns: str) -> str:
+        return ""
+
+    async def marked_memories(org: str, ns: str, **kw: Any) -> tuple[list[Any], bool]:
+        return [], False
+
+    monkeypatch.setattr(event_ref_reads, "event_stale_skip_cause", skip_cause)
+    monkeypatch.setattr(event_ref_reads, "marked_memories", marked_memories)
+
+
 def _inp(**kw: Any) -> NamespaceValidateInput:
     base = {"org": "o", "namespace": "ns"}
     base.update(kw)
@@ -69,7 +87,8 @@ async def test_clean_namespace_is_healthy_and_lists_every_check(
     assert out.healthy is True
     assert (out.errors, out.warnings, out.infos) == (0, 0, 0)
     names = [f.check for f in out.findings]
-    assert set(names) == {*nv._CHECKS, "code_links_stale"} and "unresolved_evidence" in names
+    assert set(names) == {*nv._CHECKS, *_CODE_LINK_CHECKS, *nv._CODE_UNLINKED}
+    assert "unresolved_evidence" in names
     assert all(f.count == 0 and f.samples == [] for f in out.findings)
     assert out.skipped == []
     # the identity join is on the FULL tenancy tuple, never the coarse key
@@ -136,7 +155,9 @@ async def test_one_failing_check_is_skipped_not_raised(monkeypatch: pytest.Monke
     out = await nv.handle_namespace_validate(_inp())
     assert out.skipped == ["orphan_vectors: RuntimeError"]
     assert "orphan_vectors" not in [f.check for f in out.findings]
-    assert len(out.findings) == len(nv._CHECKS)  # every other check, and the code links
+    # every other check, the two read from the code links and the unlinked memories by cause
+    others = len(nv._CHECKS) - 1
+    assert len(out.findings) == others + len(_CODE_LINK_CHECKS) + len(nv._CODE_UNLINKED)
     assert out.healthy is True
 
 
@@ -288,7 +309,11 @@ async def test_stale_code_links_count_memories_and_sample_the_links_read(
 
     asked: list[Any] = []
 
-    async def stale_links(org: str, namespace: str, keys: Any = None, *, limit: int) -> Any:
+    async def stale_links(
+        org: str, namespace: str, keys: Any = None, *, limit: int, states: Any = ()
+    ) -> Any:
+        if "moved" in states:
+            return []  # the rename check's read
         asked.append((keys, limit))
         return [link("new")]
 
@@ -302,10 +327,11 @@ async def test_stale_code_links_count_memories_and_sample_the_links_read(
 
 
 def test_every_check_declares_its_kind_version_and_uncertainty() -> None:
-    assert set(nv._CONTRACT) == {*nv._CHECKS, "code_links_stale"}
+    assert set(nv._CONTRACT) == {*nv._CHECKS, *_CODE_LINK_CHECKS, *nv._CODE_UNLINKED}
     assert {r.kind for r in nv._CONTRACT.values()} == {
         "contract_violation",
         "usage_heuristic",
+        "system_state",  # a memory waiting for the link pass or the index
     }
     assert all(r.version >= 1 for r in nv._CONTRACT.values())
     # Every heuristic says why a hit may still be a legitimate design.
@@ -344,7 +370,7 @@ async def test_findings_carry_the_contract_and_cite_the_live_revisions(
                     "memory_id": "00000000-0000-0000-0000-0000000000ff",
                 },
             ],
-            "IN {identities:Array(Tuple(String, String, String, String))}": [revision],
+            "toString(memory_id) AS id, version, sensitivity": [revision],
         }
     )
     monkeypatch.setattr(nv, "get_client", lambda: ch)
@@ -381,6 +407,14 @@ def test_the_time_cue_pattern_is_pinned_to_its_rule_version() -> None:
     )
 
 
+def test_the_event_cue_classes_are_pinned_to_their_rule_version() -> None:
+    # Adding or dropping a cue class without raising the check's version fails here.
+    from server.memory.domain.event_refs import CUE_CLASSES
+
+    assert nv._CONTRACT["event_stale"].version == 2
+    assert CUE_CLASSES == {"until", "in_progress", "not_merged", "draft"}
+
+
 @pytest.mark.asyncio
 async def test_an_unpublished_projection_reads_on_and_marks_the_report_incomplete(
     monkeypatch: pytest.MonkeyPatch,
@@ -414,5 +448,279 @@ async def test_stale_code_links_are_named_skipped_while_the_code_registry_is_unr
     monkeypatch.setattr(code_link_reads, "stale_links", _STALE_LINKS)
     monkeypatch.setattr(nv, "get_client", lambda: _CH({}))
     out = await nv.handle_namespace_validate(_inp())
-    assert out.skipped == ["code_links_stale: RegistryUnread"]
+    # every check that reads which repositories are configured, `event_stale` apart
+    # (`test_event_stale_skipped_while_registry_unread`)
+    assert out.skipped == [
+        f"{check}: RegistryUnread"
+        for check in (*_CODE_LINK_CHECKS, *nv._CODE_UNLINKED)
+        if check != "event_stale"
+    ]
     assert out.coverage.complete is False
+
+
+@pytest.mark.asyncio
+async def test_unlinked_code_memories_are_counted_by_cause_from_one_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A memory that names code and holds no link reads exactly as one whose code is
+    current; the report counts them by why, as information: `info` never blocks a stop
+    nor makes a namespace unhealthy, even under `strict`."""
+    from server.memory.app import code_unlinked
+
+    asked: list[Any] = []
+
+    def memory(n: int, **more: str) -> dict[str, str]:
+        return {"memory_key": f"k{n}", "memory_id": f"00000000-0000-0000-0000-{n:012d}", **more}
+
+    async def unlinked(org: str, namespace: str, keys: Any = None) -> dict[str, list[Any]]:
+        asked.append((org, namespace, keys))
+        return {
+            code_unlinked.NO_REPOSITORY: [memory(1), memory(2), memory(3)],
+            code_unlinked.FILE_NOT_INDEXED: [memory(4)],
+            code_unlinked.NAME_UNRESOLVED: [],
+            code_unlinked.PENDING: [memory(5, waits_for="link_pass")],
+        }
+
+    monkeypatch.setattr(code_unlinked, "unlinked", unlinked)
+    monkeypatch.setattr(nv, "get_client", lambda: _CH({}))
+    out = await nv.handle_namespace_validate(_inp(keys=["k1"], sample_limit=2, strict=True))
+    by_check = {f.check: f for f in out.findings}
+    assert {name: by_check[name].count for name in nv._CODE_UNLINKED} == {
+        "code_unlinked_no_repository": 3,
+        "code_unlinked_file_not_indexed": 1,
+        "code_unlinked_name_unresolved": 0,
+        "code_unlinked_pending": 1,
+    }
+    no_repository = by_check["code_unlinked_no_repository"]
+    assert [s["memory_key"] for s in no_repository.samples] == ["k1", "k2"]
+    assert no_repository.samples_complete is False and "total" not in no_repository.samples[0]
+    assert by_check["code_unlinked_pending"].samples == [memory(5, waits_for="link_pass")]
+    assert by_check["code_unlinked_pending"].kind == "system_state"
+    assert all(by_check[name].severity == "info" for name in nv._CODE_UNLINKED)
+    assert (out.infos, out.warnings, out.errors, out.healthy) == (5, 0, 0, True)
+    # one read answers the four causes, scoped to the keys asked for
+    assert asked == [("o", "ns", ["k1"])]
+    await nv.handle_namespace_validate(_inp())
+    assert asked[-1] == ("o", "ns", None)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_unlinked_read_skips_its_four_checks_and_no_other(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server.memory.app import code_unlinked
+
+    reads = 0
+
+    async def unlinked(org: str, namespace: str, keys: Any = None) -> dict[str, list[Any]]:
+        nonlocal reads
+        reads += 1
+        raise TimeoutError("read timed out")
+
+    monkeypatch.setattr(code_unlinked, "unlinked", unlinked)
+    monkeypatch.setattr(nv, "get_client", lambda: _CH({}))
+    out = await nv.handle_namespace_validate(_inp())
+    assert out.skipped == [f"{check}: TimeoutError" for check in nv._CODE_UNLINKED]
+    assert reads == 1 and {f.check for f in out.findings} == {*nv._CHECKS, *_CODE_LINK_CHECKS}
+
+
+@pytest.mark.asyncio
+async def test_rename_edits_are_listed_with_their_totals_by_outcome(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A memory whose link followed a rename is listed with the edits its text allows,
+    or the reason it gets none; the totals count every memory listed, not only the
+    samples. Information: it never makes a namespace unhealthy, even under `strict`."""
+    from server.memory.app import code_renames
+
+    asked: list[Any] = []
+    edit = {"start": 1, "end": 10, "old": "read_rows", "new": "fetch_rows"}
+
+    def memory(n: int, **more: Any) -> dict[str, Any]:
+        return {"memory_key": f"k{n}", "memory_id": f"00000000-0000-0000-0000-{n:012d}", **more}
+
+    found = [
+        memory(1, edits=[edit], content_sha256="a" * 64),
+        memory(2, reason="prose_occurrence"),
+        memory(3, reason="old_name_still_defined"),
+        memory(4, reason="prose_occurrence"),
+    ]
+
+    async def planned(org: str, namespace: str, keys: Any = None) -> list[dict[str, Any]]:
+        asked.append((org, namespace, keys))
+        return found
+
+    monkeypatch.setattr(code_renames, "planned", planned)
+    monkeypatch.setattr(nv, "get_client", lambda: _CH({}))
+    out = await nv.handle_namespace_validate(_inp(keys=["k1"], sample_limit=2, strict=True))
+    renames = next(f for f in out.findings if f.check == "code_rename_edits")
+    assert renames.count == 4 and renames.samples == found[:2]
+    assert renames.samples_complete is False and renames.severity == "info"
+    assert renames.totals == {"edits": 1, "old_name_still_defined": 1, "prose_occurrence": 2}
+    assert (out.infos, out.warnings, out.errors, out.healthy) == (4, 0, 0, True)
+    assert "memory.update" in renames.detail and "if_match_sha256" in renames.detail
+    assert asked == [("o", "ns", ["k1"])]
+    # no sample asked for: every memory is still counted, by outcome
+    out = await nv.handle_namespace_validate(_inp(sample_limit=0))
+    renames = next(f for f in out.findings if f.check == "code_rename_edits")
+    assert (renames.count, renames.samples) == (4, []) and sum(renames.totals.values()) == 4
+    assert asked[-1] == ("o", "ns", None)
+    # a check with no classes of its own carries no totals
+    assert all(f.totals == {} for f in out.findings if f.check != "code_rename_edits")
+
+
+@pytest.mark.asyncio
+async def test_a_failed_rename_read_skips_its_check_and_no_other(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server.memory.app import code_renames
+
+    async def planned(org: str, namespace: str, keys: Any = None) -> list[dict[str, Any]]:
+        raise TimeoutError("read timed out")
+
+    monkeypatch.setattr(code_renames, "planned", planned)
+    monkeypatch.setattr(nv, "get_client", lambda: _CH({}))
+    out = await nv.handle_namespace_validate(_inp())
+    assert out.skipped == ["code_rename_edits: TimeoutError"]
+    assert "code_rename_edits" not in {f.check for f in out.findings}
+
+
+@pytest.mark.asyncio
+async def test_rename_edits_list_nothing_of_a_repository_the_caller_may_not_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The listing starts from the links into repositories the caller may read: with
+    none readable, no memory, link or index row is read and nothing is listed."""
+    from server.memory.app import code_renames
+
+    async def none_readable(org: str, namespaces: set[str]) -> set[str]:
+        return set()
+
+    async def unread(*args: Any, **kw: Any) -> Any:
+        raise AssertionError("nothing is read of an unreadable repository")
+
+    monkeypatch.setattr(code_link_reads, "stale_links", _STALE_LINKS)
+    monkeypatch.setattr(code_link_reads.code, "trunk_namespace", lambda org, ns: "secret-code")
+    monkeypatch.setattr(code_link_reads, "readable_namespaces", none_readable)
+    for name in ("stale_of_served", "memory_heads", "for_memories"):
+        monkeypatch.setattr(code_renames.store, name, unread)
+    monkeypatch.setattr(code_renames.code, "candidates", unread)
+    monkeypatch.setattr(nv, "get_client", lambda: _CH({}))
+    out = await nv.handle_namespace_validate(_inp())
+    renames = next(f for f in out.findings if f.check == "code_rename_edits")
+    assert (renames.count, renames.samples, renames.totals) == (0, [], {})
+
+
+# --- event_stale --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_event_stale_counts_out_of_date_memories_and_samples_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    asked: list[dict[str, Any]] = []
+
+    async def marked_memories(org: str, ns: str, **kw: Any) -> tuple[list[Any], bool]:
+        asked.append(kw)
+        return [marked(1), marked(2), marked(3)], False
+
+    monkeypatch.setattr(event_ref_reads, "marked_memories", marked_memories)
+    monkeypatch.setattr(nv, "get_client", lambda: _CH({}))
+    out = await nv.handle_namespace_validate(_inp(keys=["project/status/1"], sample_limit=2))
+
+    stale = next(f for f in out.findings if f.check == "event_stale")
+    assert (stale.count, stale.severity, stale.detail) == (3, "warning", nv.meaning("event_stale"))
+    assert stale.samples[0] == {
+        "memory_key": "project/status/1",
+        "memory_id": "00000000-0000-0000-0000-000000000001",
+        "ref": "#1",
+        "kind": "pr",
+        "state": "merged",
+        "state_reason": "",
+        "event_at": datetime(2026, 12, 5, 9, 0, tzinfo=UTC),
+        "cue": "in_progress",
+        "by": "human:ana",
+    }
+    assert len(stale.samples) == 2
+    assert asked == [{"keys": ["project/status/1"], "limit": nv._EVENT_STALE_COUNTED}]
+    assert out.warnings == 3 and "event_stale" in out.coverage.rules_run
+
+
+@pytest.fixture
+def _skip_cause(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The real skip cause, over a namespace whose memories name no repository."""
+    from server.memory.store import event_refs
+
+    async def code_namespaces_of(org: str, ns: str, *, limit: int) -> list[str]:
+        return []
+
+    monkeypatch.setattr(event_ref_reads, "event_stale_skip_cause", _SKIP_CAUSE)
+    monkeypatch.setattr(event_refs, "code_namespaces_of", code_namespaces_of)
+    monkeypatch.setattr(nv, "get_client", lambda: _CH({}))
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_skip_cause")
+async def test_event_stale_skipped_while_registry_unread(monkeypatch: pytest.MonkeyPatch) -> None:
+    from server.code.domain.index import repos
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "code_self_service_enabled", True)
+    monkeypatch.setattr(repos, "_registry_loaded", False)
+    out = await nv.handle_namespace_validate(_inp())
+    assert "event_stale: RegistryUnread" in out.skipped
+    assert "event_stale" not in {f.check for f in out.findings}
+    assert out.coverage.complete is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_skip_cause")
+@pytest.mark.parametrize("pr_history", [False, True])
+async def test_event_stale_skipped_repo_not_indexed_without_any_repository(
+    monkeypatch: pytest.MonkeyPatch, pr_history: bool
+) -> None:
+    """No repository is configured: turning PR history on would cure nothing."""
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "code_pr_history_enabled", pr_history)
+    out = await nv.handle_namespace_validate(_inp())
+    assert out.skipped == ["event_stale: repo_not_indexed"]
+    # the rule does not apply here: named, and the report is still complete
+    assert out.coverage.rules_skipped == [] and out.coverage.complete
+    assert "event_stale" not in out.coverage.rules_run
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_skip_cause")
+async def test_event_stale_skipped_link_worker_off_without_refs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With PR history or the link worker off no ref can mark or none is written, so a
+    run would report zero findings for a check that read nothing. The rule does not
+    apply there, which leaves the report complete."""
+    from server.code.domain.index.repos import set_registry_repos
+    from server.settings import settings
+
+    def event_stale_skips(out: Any) -> list[str]:
+        return [s for s in out.skipped if s.startswith("event_stale")]
+
+    set_registry_repos(
+        [repo_entry("https://github.com/acme/widgets.git", "code-widgets", "acme/widgets")],
+        frozenset(),
+    )
+    try:
+        monkeypatch.setattr(settings, "code_pr_history_enabled", False)  # the default
+        out = await nv.handle_namespace_validate(_inp())
+        assert event_stale_skips(out) == ["event_stale: pr_history_off"]
+        assert "event_stale" not in out.coverage.rules_skipped
+
+        monkeypatch.setattr(settings, "code_pr_history_enabled", True)
+        monkeypatch.setattr(settings, "memory_code_links_enabled", False)
+        out = await nv.handle_namespace_validate(_inp())
+        assert event_stale_skips(out) == ["event_stale: link_worker_off"]
+
+        monkeypatch.setattr(settings, "memory_code_links_enabled", True)
+        out = await nv.handle_namespace_validate(_inp())
+        assert event_stale_skips(out) == [] and "event_stale" in out.coverage.rules_run
+    finally:
+        set_registry_repos([], frozenset())

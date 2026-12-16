@@ -9,6 +9,7 @@ from typing import Any, Literal
 from server.core.errors import caller_text
 from server.core.paths import SCHEMA_SQL
 from server.insights.api.models_ops import (
+    ExtractorRoute,
     OpCapability,
     OpsCapabilitiesInput,
     OpsCapabilitiesOutput,
@@ -25,6 +26,7 @@ from server.insights.api.models_ops import (
     ProjectionFailureRow,
 )
 from server.insights.store import ops as ops_store
+from server.knowledge.domain.session_refs import GAP_EXTRACTION_OFF, GAP_NO_EMBEDDER
 from server.memory.app.projection_failures import TEXT_REASON
 
 log = logging.getLogger(__name__)
@@ -410,6 +412,77 @@ async def _clickhouse_parts_check(ch: Any) -> OpsHealthCheck:
         )
 
 
+# Session search's text indexes (migration 199), per table. Parts written before it lack
+# them until scripts/ops/materialize_partitions.py builds them.
+SESSION_TEXT_INDEXES = {
+    "conversations": {"content_text": "lowerUTF8(content)"},
+    "memory_evidence": {"content_lc_text": "content_lc"},
+}
+SESSION_BUILD_COMMANDS = (
+    "python -P -m scripts.ops.materialize_partitions --table conversations"
+    " --index content_text --yes",
+    "python -P -m scripts.ops.materialize_partitions --table memory_evidence"
+    " --index content_lc_text --yes",
+)
+
+
+async def session_search_checks(ch: Any) -> list[OpsHealthCheck]:
+    """The gaps in past-session search, a `warn` check named `session_search` each: the
+    extraction worker is off (it writes the turns a client sends with `defer`, the only
+    ones a namespace keeps with recording off; a fake LLM still writes them), no embedder
+    (no search by meaning), or old parts without the text indexes (word search reads them
+    whole). One `ok` check when there is none. `ops.health` and `loom doctor` print them."""
+    from server.embedding.embedder import embedder_is_fake
+    from server.settings import settings
+
+    def gap(detail: str, repair: str, **data: Any) -> OpsHealthCheck:
+        return OpsHealthCheck(
+            name="session_search", status="warn", detail=detail, data=data, repair=repair
+        )
+
+    checks = []
+    if not settings.extraction_queue_enabled:
+        checks.append(gap(GAP_EXTRACTION_OFF, "set LOOM_EXTRACTION_QUEUE_ENABLED=true"))
+    if embedder_is_fake():
+        checks.append(gap(GAP_NO_EMBEDDER, "set LOOM_EMBEDDING_MODEL to an embedding model"))
+    try:
+        lacking = {
+            table: await ops_store.parts_lacking(table, indexes, ch=ch)
+            for table, indexes in SESSION_TEXT_INDEXES.items()
+        }
+    except Exception as e:  # noqa: BLE001 — a failing probe is a fail check; the others still run
+        checks.append(
+            OpsHealthCheck(
+                name="session_search",
+                status="fail",
+                detail=_probe_error("session_search", e),
+                repair="check SELECT on "
+                + ", ".join(f"loom.{table}" for table in SESSION_TEXT_INDEXES)
+                + " and migration 199",
+            )
+        )
+        return checks
+    old_parts = sum(n for by_index in lacking.values() for n in by_index.values())
+    if old_parts:
+        checks.append(
+            gap(
+                f"partial: session word search — {old_parts} old parts not indexed yet; "
+                "the Loom operator runs scripts/ops/materialize_partitions.py",
+                "build them out of band: " + "; then ".join(SESSION_BUILD_COMMANDS),
+                parts_lacking=lacking,
+            )
+        )
+    if checks:
+        return checks
+    return [
+        OpsHealthCheck(
+            name="session_search",
+            status="ok",
+            detail="session search reads recorded and kept turns by words and by meaning",
+        )
+    ]
+
+
 def _probe_error(check: str, e: Exception) -> str:
     """A failed probe's detail: `caller_text(e)`. The driver's text can carry a
     statement or the server's address, so it is logged."""
@@ -490,6 +563,7 @@ async def handle_ops_health(input: OpsHealthInput) -> OpsHealthOutput:
         )
 
     checks.append(await _clickhouse_parts_check(ch))
+    checks.extend(await session_search_checks(ch))
 
     try:
         from server.insights.app import op_mix as _op_mix
@@ -709,11 +783,38 @@ async def handle_projection_failures_retry(
 
 
 async def handle_ops_capabilities(input: OpsCapabilitiesInput) -> OpsCapabilitiesOutput:
+    from server.knowledge.app import extractors
+    from server.observability.budgets import held_budget_ms
+    from server.observability.consumer import current_consumer
     from server.operations.capabilities import capability_snapshot
 
     snap = capability_snapshot()
+    routes = extractors.hidden_text_routes() or ()
+    # the consumer this request resolves to (token claim, else the body's `consumer`, else
+    # the subject class), as enforcement resolves it for every request
+    consumer = current_consumer()
+
+    def held(name: str, spec: dict[str, Any]) -> dict[str, Any]:
+        shapes = spec["shape_budgets_p99_ms"]
+        return {
+            "held_budget_ms": held_budget_ms(name, spec["budget_p99_ms"], consumer=consumer),
+            "held_shape_budgets_ms": {
+                shape: held_budget_ms(name, ms, consumer=consumer) for shape, ms in shapes.items()
+            },
+        }
+
     return OpsCapabilitiesOutput(
         build_commit=snap["build_commit"],
         schema_version=snap["schema_version"],
-        ops=[OpCapability(name=name, **spec) for name, spec in snap["ops"].items()],
+        ops=[
+            OpCapability(name=name, **spec, **held(name, spec))
+            for name, spec in snap["ops"].items()
+        ],
+        extractors=[
+            ExtractorRoute(setting=r.setting, formats=list(r.formats), hidden_text=r.hidden_text)
+            for r in routes
+        ],
+        hidden_text_unchecked=sorted(
+            {f for r in routes if r.hidden_text is False for f in r.formats}
+        ),
     )

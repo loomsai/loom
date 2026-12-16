@@ -1,0 +1,57 @@
+# The lease holder's retention workers report these per table. A restamp writes a
+# retention change onto the rows written before it, once a day by default; a hold keeps a
+# lengthened namespace's rows until then. A TTL the reconcile pass cannot install is
+# reported in both modes.
+groups:
+  - name: loom-retention
+    rules:
+      - alert: LoomRetentionRestampBehind
+        expr: time() - min by (table) (loom_retention_restamp_oldest_change_time_seconds{job="__JOB__"} > 0) > 172800
+        for: 30m
+        labels:
+          severity: warning
+          job: __JOB__
+        annotations:
+          summary: "{{ $labels.table }}: a retention change is not on the rows written before it after two days"
+          description: "The oldest retention change {{ $labels.table }} has not restamped is {{ $value | humanizeDuration }} old, so rows written before it still expire by the old value."
+          runbook_url: __RUNBOOK_URL__#loomretentionrestampbehind
+      - alert: LoomRetentionHoldUnapplied
+        expr: max by (table) (loom_retention_hold_unapplied_namespaces_ratio{job="__JOB__"}) > 0
+        for: 10m
+        labels:
+          severity: critical
+          job: __JOB__
+        annotations:
+          summary: "{{ $labels.table }}: a lengthened retention is not in the table's TTL"
+          description: "{{ $value }} lengthened namespaces or org defaults are missing from the installed TTL of {{ $labels.table }}, so their rows can expire by the shorter value they carry."
+          runbook_url: __RUNBOOK_URL__#loomretentionholdunapplied
+      - alert: LoomRetentionTtlUnapplied
+        expr: max by (table) (loom_retention_ttl_unapplied_ratio{job="__JOB__"}) > 0
+        for: 30m
+        labels:
+          severity: critical
+          job: __JOB__
+        annotations:
+          summary: "{{ $labels.table }}: the table's retention TTL cannot be installed"
+          description: "The reconcile pass has not installed the planned TTL of {{ $labels.table }} for 30 minutes, so no retention change reaches that table."
+          runbook_url: __RUNBOOK_URL__#loomretentionttlunapplied
+      - alert: LoomDocumentPurgeBehind
+        expr: max(loom_knowledge_purge_lag_s_seconds{job="__JOB__"}) > 21600
+        for: 30m
+        labels:
+          severity: warning
+          job: __JOB__
+        annotations:
+          summary: "A privacy removal has waited more than 6 hours for its purge"
+          description: "The oldest document removed for privacy is still not purged. Look for an unfinished mutation of a purged table (system.mutations), a purge batch slower than 60 s, or a record whose residue never reads clean. The purge runs again knowledge_document_purge_behind_interval_seconds after a pass that left work."
+          runbook_url: __RUNBOOK_URL__#loomdocumentpurgebehind
+      - alert: LoomDocumentPurgeStalled
+        expr: max(loom_knowledge_purge_lag_s_seconds{job="__JOB__"}) > 43200
+        for: 30m
+        labels:
+          severity: critical
+          job: __JOB__
+        annotations:
+          summary: "A privacy removal has waited more than 12 hours for its purge"
+          description: "Half of the 24-hour purge bound is gone and the vector copies still have to leave. Same causes as LoomDocumentPurgeBehind."
+          runbook_url: __RUNBOOK_URL__#loomdocumentpurgestalled

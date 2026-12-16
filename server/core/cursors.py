@@ -21,6 +21,7 @@ import json
 from collections.abc import Sequence
 from datetime import datetime
 
+from server.core.datetimes import as_aware_utc
 from server.core.errors import ValidationError
 
 
@@ -63,7 +64,39 @@ def decode_bound_cursor(cursor: str, scope: Sequence[str]) -> tuple[datetime, st
             return datetime.fromisoformat(ts_str), extra
     except ValueError:
         pass
-    raise ValidationError("cursor is not one this op issued for this request")
+    raise not_issued()
+
+
+def encode_bound_key(scope: Sequence[str], key: str) -> str:
+    """A bound cursor for a list in the order of one string key (a subject, a
+    namespace name): base64 of `<mac>|<key>`."""
+    return base64.urlsafe_b64encode(f"{_mac(scope, key)}|{key}".encode()).decode("ascii")
+
+
+def decode_bound_key(cursor: str, scope: Sequence[str]) -> str:
+    """Reverse of `encode_bound_key` under the same `scope`; anything else is the
+    caller's error: `ValidationError` (422)."""
+    try:
+        mac, _, key = (
+            base64.urlsafe_b64decode(cursor.encode("ascii")).decode("utf-8").partition("|")
+        )
+    except ValueError:
+        raise not_issued() from None
+    if not hmac.compare_digest(mac.encode(), _mac(scope, key).encode()):
+        raise not_issued()
+    return key
+
+
+def not_issued() -> ValidationError:
+    """The refusal of a bound cursor that does not read back under its request: the
+    scope differs, or the position it carries is not one the op wrote."""
+    return ValidationError("cursor is not one this op issued for this request")
+
+
+def sent_instant(at: datetime | None) -> str:
+    """An instant of a request as a bound cursor's scope names it: the empty string
+    for one not sent, so a continuation must repeat the bounds as first sent."""
+    return "" if at is None else as_aware_utc(at).isoformat()
 
 
 def _mac(scope: Sequence[str], raw: str) -> str:

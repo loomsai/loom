@@ -6,15 +6,15 @@ import { PasswordField } from "@clickhouse/click-ui/PasswordField";
 import { Select } from "@clickhouse/click-ui/Select";
 import { TextField } from "@clickhouse/click-ui/TextField";
 import {
+  isEmbeddingProvider,
   MODEL_JOBS,
-  type EmbeddingProvider,
   type LlmProvider,
   type ModelConfiguration,
   type ModelKeyProvider,
   type ModelStatus,
   type ModelValidation,
 } from "../api/models";
-import { Loading } from "../components/ui";
+import { Loading, Summary } from "../components/ui";
 
 const PROVIDER_LABELS = {
   openai: "OpenAI",
@@ -39,14 +39,9 @@ const errorMessages: Record<string, string> = {
 export function initialModelConfiguration(status: ModelStatus): ModelConfiguration {
   const llm =
     status.llm_provider === "bedrock" ? "bedrock" : status.llm_provider === "anthropic" ? "anthropic" : "openai";
-  const embedding =
-    status.embedding_provider === "bedrock"
-      ? "bedrock"
-      : status.embedding_provider === "compatible"
-        ? "compatible"
-        : status.embedding_provider === "gemini"
-          ? "gemini"
-          : "openai";
+  const reported = status.embedding_provider;
+  const configured = isEmbeddingProvider(reported);
+  const embedding = configured ? reported : "openai";
   return {
     llm: {
       provider: llm,
@@ -62,14 +57,12 @@ export function initialModelConfiguration(status: ModelStatus): ModelConfigurati
     embedding: {
       provider: embedding,
       model:
-        ["openai", "gemini", "compatible", "bedrock"].includes(status.embedding_provider) && status.embedding_model
+        configured && status.embedding_model
           ? status.embedding_model
           : embedding === "gemini"
             ? "gemini-embedding-001"
             : "text-embedding-3-large",
-      dimensions: ["openai", "gemini", "compatible", "bedrock"].includes(status.embedding_provider)
-        ? status.embedding_dimensions
-        : 3072,
+      dimensions: configured ? status.embedding_dimensions : 3072,
       ...(embedding === "compatible"
         ? { base_url: status.embedding_base_url ?? "", send_dimensions: status.embedding_send_dimensions ?? false }
         : {}),
@@ -186,8 +179,8 @@ export function ModelsForm({ status, onValidate, onSave }: Props) {
             label="Embedding provider"
             disabled={embeddingLocked}
             value={configuration.embedding.provider}
-            onSelect={(value) => {
-              const provider = value as EmbeddingProvider;
+            onSelect={(provider) => {
+              if (!isEmbeddingProvider(provider)) return;
               change({
                 ...configuration,
                 embedding: {
@@ -199,8 +192,11 @@ export function ModelsForm({ status, onValidate, onSave }: Props) {
                         ? ""
                         : provider === "gemini"
                           ? "gemini-embedding-001"
-                          : "text-embedding-3-large",
-                  dimensions: provider === "bedrock" ? 1536 : 3072,
+                          : provider === "local"
+                            ? "local"
+                            : "text-embedding-3-large",
+                  // The server sets a local model's own width.
+                  dimensions: provider === "bedrock" ? 1536 : provider === "local" ? 384 : 3072,
                 },
               });
             }}
@@ -209,6 +205,7 @@ export function ModelsForm({ status, onValidate, onSave }: Props) {
             <Select.Item value="gemini">Google Gemini</Select.Item>
             <Select.Item value="compatible">Other (OpenAI-compatible API)</Select.Item>
             <Select.Item value="bedrock">Amazon Bedrock (Cohere Embed v4)</Select.Item>
+            <Select.Item value="local">Local model on this server (no key)</Select.Item>
           </Select>
           <TextField
             label="Embedding model"
@@ -255,9 +252,16 @@ export function ModelsForm({ status, onValidate, onSave }: Props) {
           </div>
         )}
         <p className="text-sm text-text-muted">
-          LLM and embedding models are configured separately. Bedrock uses the deployment's AWS credentials; no AWS
-          access keys are saved here. Other providers use API keys.
+          LLM and embedding models are configured separately. Bedrock uses the deployment's AWS credentials and local
+          models need no key; no AWS access keys are saved here. Other providers use API keys.
         </p>
+        {configuration.embedding.provider === "local" && (
+          <p className="text-sm text-text-muted">
+            Enter local (bge-small, 384 dimensions), local:bge-base (768 dimensions, slower and larger) or local:minilm
+            (384 dimensions). The model runs on this server with no key. The image carries local; the first check of
+            another model downloads it into LOOM_LOCAL_EMBEDDING_MODEL_DIR, which must be writable.
+          </p>
+        )}
         {configuration.embedding.provider === "bedrock" && (
           <p className="text-sm text-text-muted">Cohere Embed v4 supports 256, 512, 1024 or 1536 dimensions.</p>
         )}
@@ -286,7 +290,7 @@ export function ModelsForm({ status, onValidate, onSave }: Props) {
             ))}
         </div>
         <details className="rounded-lg border border-border p-4">
-          <summary className="cursor-pointer font-medium">Advanced models per job</summary>
+          <Summary className="font-medium">Advanced models per job</Summary>
           <p className="my-3 text-sm text-text-muted">
             Leave overrides blank to use the main model. Optional tiers stay off unless configured. Cross-provider
             overrides need that provider's key, or the deployment's AWS credentials for Bedrock.
@@ -323,7 +327,7 @@ export function ModelsForm({ status, onValidate, onSave }: Props) {
                 })
               }
             />
-            {configuration.embedding.provider !== "compatible" && dimensionsField}
+            {!["compatible", "local"].includes(configuration.embedding.provider) && dimensionsField}
           </div>
         </details>
         <p className="text-sm text-text-muted">

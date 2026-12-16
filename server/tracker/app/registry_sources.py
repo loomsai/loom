@@ -26,6 +26,7 @@ from typing import Any
 from server.core import readiness
 from server.core.datetimes import naive_utc_now_seconds as _now
 from server.core.secrets_at_rest import seal, unseal
+from server.observability import degradations
 from server.settings import settings
 from server.tracker.domain import sources
 from server.tracker.domain.sources import DbSource
@@ -54,10 +55,17 @@ def decrypt_password(enc: str) -> str:
 _LOADED_AT = 0.0
 
 
-def _namespaces_of(raw: Any) -> dict[str, dict[str, Any]]:
+def _namespaces_of(raw: Any, *, org: str, name: str) -> dict[str, dict[str, Any]]:
     try:
         data = json.loads(raw) if isinstance(raw, str) else dict(raw or {})
-    except Exception:  # noqa: BLE001 — an unparseable stored map links no namespace
+    except Exception as e:  # noqa: BLE001 — an unparseable stored map links no namespace
+        # The kind only: the stored text names the source's namespaces.
+        logger.warning(
+            "tracker source %s/%s: stored namespace map did not parse (%s); it links no namespace",
+            org,
+            name,
+            type(e).__name__,
+        )
         return {}
     out: dict[str, dict[str, Any]] = {}
     for ns, spec in (data or {}).items():
@@ -95,7 +103,9 @@ def row_to_source(r: dict[str, Any]) -> DbSource:
         database=str(r.get("database") or ""),
         user=str(r.get("user") or ""),
         password=decrypt_password(str(r.get("password_enc") or "")),
-        namespaces=_namespaces_of(r.get("namespaces_json")),
+        namespaces=_namespaces_of(
+            r.get("namespaces_json"), org=str(r.get("org") or ""), name=str(r.get("name") or "")
+        ),
         created_by=str(r.get("created_by") or ""),
         mapping_json=str(r.get("mapping_json") or ""),
         created_at=r.get("created_at") if isinstance(r.get("created_at"), datetime) else None,
@@ -114,17 +124,19 @@ async def refresh_db_sources(*, force: bool = False, ch: Any | None = None) -> l
     if not force and _LOADED_AT and now - _LOADED_AT < ttl:
         return sources.registered()
     try:
-        from server.core.ch import get_client, sequential_reads
+        from server.core.ch import get_client, sequential_reads, shared_work
 
         client = ch or get_client()
         # A forced refresh follows a write (add, rotate, retire)
         # or a miss right after one on another process; on Cloud a plain read
-        # can land on a replica that has not seen that write yet
-        with sequential_reads() if force else contextlib.nullcontext():
+        # can land on a replica that has not seen that write yet. Every request reads
+        # the snapshot, so the read runs outside a best-effort lane.
+        with shared_work(), sequential_reads() if force else contextlib.nullcontext():
             rows = await _read_rows(client)
         sources.set_registered([row_to_source(r) for r in rows if r.get("name") and r.get("host")])
         _LOADED_AT = now
     except Exception as e:  # noqa: BLE001 — keep the last snapshot
+        degradations.partial("tracker", "sources_registry_unread", e)
         logger.warning(
             "tracker_sources: refresh failed, keeping %d entries: %s",
             len(sources.registered()),

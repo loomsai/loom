@@ -6,8 +6,8 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
-from server.core.llm_free import reads_llm_free
 from server.memory.api.models_search import MemorySearchInput
+from server.memory.app.search import date_window
 from server.memory.app.search.query_plan import (
     _enrichment_parser_gate_active,
     _is_llm_free,
@@ -28,8 +28,9 @@ def _quality_pool(input: Any, pool_top_k: int, settings_obj: Any) -> int:
     A quality-filtered search widens the pool by `memory_search_quality_pool_multiplier` first:
     in a namespace where most of a fact leg's rows are junk the filter drops, the real answer
     often sits just below the cut, so filtering an unwidened pool leaves the window to
-    transcript chunks."""
-    if getattr(input, "quality_filter", False):
+    transcript chunks. `reviewed_only` widens it by the same multiplier, once for both: the
+    rows a process attested pass the legs and are dropped before the cut."""
+    if getattr(input, "quality_filter", False) or getattr(input, "reviewed_only", False):
         pool_top_k *= max(1, int(settings_obj.memory_search_quality_pool_multiplier))
     return min(pool_top_k, max(int(settings_obj.memory_search_max_pool_top_k), int(input.top_k)))
 
@@ -66,13 +67,12 @@ async def _resolve_query_enrichment(
     return obs_date, parsed_intent, parsed_intent.enrichment_signal()
 
 
-def _collect_set_expansion(
-    input: MemorySearchInput, fast_posture: bool, actual_work: dict[str, Any]
-) -> list[str]:
+def _collect_set_expansion(input: MemorySearchInput, actual_work: dict[str, Any]) -> list[str]:
     """Phase 6: the set-question instance phrases, de-duplicated — the parser's deterministic
     collective-noun phrases, no model call, which ride the sub-query fusion as extra vector
-    legs. None under fast posture or while reads are LLM-free (one query embedding per read)."""
-    if fast_posture or reads_llm_free():
+    legs. None for an LLM-free read (the fast posture, a pack, or the process-wide switch):
+    each phrase is another embedding call and another leg."""
+    if _is_llm_free(input):
         phrases: list[str] = []
     else:
         phrases = list(dict.fromkeys(_set_expansion.collective_phrases(input.query)))
@@ -123,6 +123,10 @@ def _plan_retrieval(
             hyde=False,
             rerank="" if search_plan.rerank.startswith(BUILTIN_OPENAI) else search_plan.rerank,
         )
+    if input.reviewed_only or date_window.asked(input):
+        # A record is no memory row, which both checks drop: its plane is not planned, so
+        # the plan and its estimate name what runs.
+        search_plan = replace(search_plan, planes=[p for p in search_plan.planes if p != "record"])
     input = input.model_copy(update=search_plan.input_updates)
     return input, search_plan
 

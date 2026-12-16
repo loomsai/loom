@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -26,6 +27,8 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     launcher's fixed directories are switched off in `_checks`."""
     monkeypatch.setattr(dc, "GUI_PATH", str(tmp_path / "gui-path"))
     monkeypatch.setattr(dc, "DARWIN", True)
+    monkeypatch.setitem(dc._CLAUDE_MANAGED_DIRS, sys.platform, tmp_path / "managed")
+    monkeypatch.setitem(dc._CLAUDE_MDM_DIRS, sys.platform, tmp_path / "mdm")
     _settings(tmp_path, {})
     return tmp_path
 
@@ -106,6 +109,12 @@ def test_a_node_only_on_the_shell_path_warns_for_claude_code(home: Path) -> None
     assert grade == dc.WARN
     assert line.startswith(f"Loom hook runtime ready: {node} (v24.0.0), but only with this shell")
     assert "set PATH in the `env` block of ~/.claude/settings.json" in line
+    # With CLAUDE_CONFIG_DIR, the settings.json Claude Code reads is in that folder.
+    cfg = home / ".claude"
+    line = _checks(home, PATH=str(node.parent), CLAUDE_CONFIG_DIR=str(cfg))[
+        "client:claude-code:node"
+    ][1]
+    assert f"set PATH in the `env` block of {cfg / 'settings.json'}" in line
 
 
 def test_off_macos_a_shell_path_node_passes_with_no_gui_run(
@@ -144,6 +153,24 @@ def test_an_old_node_on_the_gui_path_warns_for_claude_code(home: Path) -> None:
     assert "finds no Node.js 18+ as `node`" in line
 
 
+def test_a_path_in_the_project_settings_counts_in_that_project(home: Path) -> None:
+    _install(home, ".claude", "1.2.7")
+    node = _node(home / "project-node", "v24.0.0")
+    project = home / "repo"
+    (project / ".claude").mkdir(parents=True)
+    (project / ".claude" / "settings.local.json").write_text(
+        json.dumps({"env": {"PATH": str(node.parent)}})
+    )
+    base = {"HOME": str(home), "PATH": "/nowhere", "LOOM_NODE_SYSTEM_DIRS": ""}
+    there = {n: (g, d) for n, g, d in dc.node_checks(home, base, project)}
+    assert there["client:claude-code:node"] == (
+        dc.PASS,
+        f"Loom hook runtime ready: {node} (v24.0.0)",
+    )
+    elsewhere = {n: g for n, g, _ in dc.node_checks(home, base, home / "other")}
+    assert elsewhere["client:claude-code:node"] == dc.FAIL
+
+
 def test_a_path_in_claude_settings_counts_for_claude_code_only(home: Path) -> None:
     _install(home, ".claude", "1.2.7")
     _install(home, ".codex", "1.2.8")
@@ -165,6 +192,13 @@ def test_loom_node_reaches_codex_hooks_but_not_its_header_helper(home: Path) -> 
     grade, line = _checks(home, LOOM_NODE=str(node))["client:codex:node"]
     assert grade == dc.WARN
     assert "the MCP header helper, which Codex runs without LOOM_NODE" in line
+
+
+def test_a_codex_config_tomllib_cannot_read_names_no_codex_node(home: Path) -> None:
+    """codex_checks reports the file; the node check reads it as no plugin on."""
+    _install(home, ".codex", "1.3.0")
+    (home / ".codex" / "config.toml").write_text('[plugins."loom@loom"]\nenabled = true\n[x\n')
+    assert "client:codex:node" not in _checks(home)
 
 
 def test_an_old_node_on_the_path_fails(home: Path) -> None:
@@ -217,8 +251,8 @@ def test_settings_env_keeps_only_strings(home: Path) -> None:
     (home / ".claude" / "settings.json").write_text(
         json.dumps({"env": {"LOOM_HOOK_TIMEOUT_MS": None, "LOOM_NODE": "/x", "N": 0}})
     )
-    assert dc._claude_settings_env(home) == {"LOOM_NODE": "/x"}
-    assert dc.hook_override_check(home, {}) == []
+    assert dc._claude_settings_env(home, None) == {"LOOM_NODE": "/x"}
+    assert dc.hook_override_check(home, {}, None) == []
 
 
 def test_a_cache_left_after_uninstalling_or_disabling_gets_no_line(home: Path) -> None:
@@ -234,6 +268,37 @@ def test_a_cache_left_after_uninstalling_or_disabling_gets_no_line(home: Path) -
     assert _checks(home) == {}
 
 
+def test_the_renamed_claude_plugin_is_the_install(home: Path) -> None:
+    launcher = _install(home, ".claude", "1.2.228")
+    record = home / ".claude" / "plugins" / "installed_plugins.json"
+    record.write_text(record.read_text().replace('"loom@loom"', '"clickhouse-loom@loom"'))
+    assert dc._claude_plugin_record(home) == ("clickhouse-loom@loom", launcher.parent.parent)
+
+
+def test_a_renamed_install_is_told_its_own_commands(home: Path) -> None:
+    launcher = _install(home, ".claude", "1.2.20")
+    install = launcher.parent.parent
+    record = home / ".claude" / "plugins" / "installed_plugins.json"
+    record.write_text(record.read_text().replace('"loom@loom"', '"clickhouse-loom@loom"'))
+    old = _node(home / "old", "v16.20.2")
+    grade, line = _checks(home, PATH=str(old.parent))["client:claude-code:node"]
+    assert grade == dc.FAIL and line.endswith("Fix: /clickhouse-loom:loom-status.")
+    hook = {"type": "command", "command": 'sh "${CLAUDE_PLUGIN_ROOT}/bin/loom-node" x.mjs Stop'}
+    (install / "hooks" / "hooks.json").write_text(
+        json.dumps({"hooks": {"Stop": [{"hooks": [hook]}]}})
+    )
+    assert _checks(home)["client:claude-code:node"][1].endswith(
+        "Fix: `claude plugin update clickhouse-loom@loom`."
+    )
+    shutil.rmtree(install)
+    assert _checks(home)["client:claude-code:node"][1].endswith(
+        "Fix: `claude plugin marketplace update loom && claude plugin uninstall "
+        "clickhouse-loom@loom && claude plugin install clickhouse-loom@loom "
+        '--config "server_url=<endpoint>"`, with a `--config` for each other option that '
+        "was set, `token=…` too if one was set."
+    )
+
+
 def test_a_disabled_claude_code_plugin_gets_no_line(home: Path) -> None:
     _install(home, ".claude", "1.3.0")
     (home / ".claude" / "settings.json").write_text(
@@ -242,13 +307,30 @@ def test_a_disabled_claude_code_plugin_gets_no_line(home: Path) -> None:
     assert _checks(home) == {}
 
 
+def test_a_project_that_enables_the_plugin_gets_the_line(home: Path) -> None:
+    _install(home, ".claude", "1.3.0")
+    (home / ".claude" / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"loom@loom": False}})
+    )
+    project = home / "repo"
+    (project / ".claude").mkdir(parents=True)
+    (project / ".claude" / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"loom@loom": True}})
+    )
+    base = {"HOME": str(home), "PATH": "/nowhere", "LOOM_NODE_SYSTEM_DIRS": ""}
+    names = {name for name, _, _ in dc.node_checks(home, base, project)}
+    assert "client:claude-code:node" in names
+    elsewhere = dc.node_checks(home, base, home / "other")
+    assert not any(name == "client:claude-code:node" for name, _, _ in elsewhere)
+
+
 def test_the_installed_version_is_checked_not_the_newest_cached(home: Path) -> None:
     record = home / ".claude" / "plugins" / "installed_plugins.json"
     installed = _install(home, ".claude", "1.2.7")
     kept = record.read_text()
     _install(home, ".claude", "9.9.9")  # a newer cache with a real launcher
     record.write_text(kept)
-    assert dc.claude_plugin_install(home) == installed.parent.parent
+    assert dc._claude_plugin_record(home) == ("loom@loom", installed.parent.parent)
 
 
 def test_only_the_user_scope_install_is_checked(home: Path) -> None:
@@ -264,9 +346,9 @@ def test_only_the_user_scope_install_is_checked(home: Path) -> None:
     record = home / ".claude" / "plugins" / "installed_plugins.json"
     record.parent.mkdir(parents=True)
     record.write_text(json.dumps({"version": 2, "plugins": {"loom@loom": installs}}))
-    assert dc.claude_plugin_install(home) == cache / "1.2.6"
+    assert dc._claude_plugin_record(home) == ("loom@loom", cache / "1.2.6")
     record.write_text(json.dumps({"version": 2, "plugins": {"loom@loom": installs[:1]}}))
-    assert dc.claude_plugin_install(home) is None
+    assert dc._claude_plugin_record(home) is None
 
 
 @pytest.mark.parametrize("installs", [[{"scope": "user"}], {"scope": "user"}, [], "loom"], ids=str)
@@ -299,8 +381,18 @@ def test_a_plugin_with_the_launcher_wiring_is_named(home: Path) -> None:
     assert _checks(home)["client:claude-code:node"] == (
         dc.WARN,
         f"the installed plugin at {install} starts its hooks through an older wiring this "
-        "check does not judge. Fix: `claude plugin update loom@loom`.",
+        "check does not judge. Fix: `claude plugin marketplace update loom && "
+        "claude plugin uninstall loom@loom && claude plugin install clickhouse-loom@loom "
+        '--config "server_url=<endpoint>"`, with a `--config` for each other option that '
+        "was set, `token=…` too if one was set.",
     )
+    # The managed settings keep clickhouse-loom@loom off: moving first would
+    # leave no plugin, so whoever sets them comes first.
+    remote = home / ".claude" / "remote-settings.json"
+    remote.write_text(json.dumps({"enabledPlugins": {"clickhouse-loom@loom": False}}))
+    line = _checks(home)["client:claude-code:node"][1]
+    assert f"The managed settings in {remote}, which override every other settings file" in line
+    assert "ask whoever sets them to turn it on, then `claude plugin marketplace update" in line
 
 
 def test_an_install_that_is_not_on_disk_is_named(home: Path) -> None:
@@ -309,8 +401,17 @@ def test_an_install_that_is_not_on_disk_is_named(home: Path) -> None:
     assert _checks(home)["client:claude-code:node"] == (
         dc.WARN,
         f"the installed plugin at {launcher.parent.parent} is not on disk. Fix: "
-        "`claude plugin uninstall loom@loom && claude plugin install loom@loom`.",
+        "`claude plugin marketplace update loom && claude plugin uninstall loom@loom && "
+        "claude plugin install clickhouse-loom@loom "
+        '--config "server_url=<endpoint>"`, with a `--config` for each other option that '
+        "was set, `token=…` too if one was set.",
     )
+    # The managed settings keep clickhouse-loom@loom off: whoever sets them first.
+    remote = home / ".claude" / "remote-settings.json"
+    remote.write_text(json.dumps({"enabledPlugins": {"clickhouse-loom@loom": False}}))
+    line = _checks(home)["client:claude-code:node"][1]
+    assert f"The managed settings in {remote}, which override every other settings file" in line
+    assert "ask whoever sets them to turn it on, then `claude plugin marketplace update" in line
 
 
 @pytest.mark.parametrize("settings", ["{not json", "[]", '{"enabledPlugins": []}'])

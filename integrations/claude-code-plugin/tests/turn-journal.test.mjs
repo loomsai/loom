@@ -56,6 +56,11 @@ test("parseJournal: keeps well-formed rows with their line index, skips the rest
   assert.equal(firstUser(rows), "hi");
   assert.equal(lastAssistant(rows), "hello");
   assert.deepEqual(journalTurns(rows)[1], { role: "assistant", content: "hello", timestamp: "t2" });
+  // With the session id, each turn names its row as loom-conversation.mjs records it.
+  assert.deepEqual(
+    journalTurns(rows, "s1").map((t) => t.msg_id),
+    ["s1-j0", "s1-j4"],
+  );
 });
 
 test("appendTurn / readJournal round-trip in a session file; paths hash the session id", () => {

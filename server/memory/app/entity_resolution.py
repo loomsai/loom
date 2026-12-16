@@ -1,31 +1,67 @@
-"""Namespace-scoped canonical entity resolution.
+"""Namespace-scoped entity resolution: the alias map's automatic joins.
 
-This service maps mention-level entity strings to one canonical text inside a
-single namespace. It never reads or writes aliases across namespaces: a shared
-memory product must treat cross-namespace over-merge as a privacy bug.
+`resolve_entities_for_write` maps each name a write stores that the alias map has never
+seen, once: to the head of a stored name it shares a blocking key with
+(`server.memory.domain.entity_blocking`), or to itself. A name with a map row is never
+mapped again, and nothing a write stores is rewritten by the map: rows hold names as
+written, and every read resolves them through `server.memory.app.identity`. It never
+reads or writes aliases across namespaces: a shared memory product must treat
+cross-namespace over-merge as a privacy bug.
 """
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import math
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from difflib import SequenceMatcher
-from typing import Any, cast
+from typing import Any, Final
 
-from server.core.ch_writes import committed_insert_settings
-from server.core.datetimes import naive_utc_now
-from server.core.errors import VectorInputTooLargeError
-from server.memory.api.models_search import SEARCH_ENTITY_FILTER_MAX
-from server.memory.domain.graph_quality import canonical_entity_text
+from server.core import namespace_write_marks
+from server.core.background import bounded_gather
+from server.core.ch import get_client, plain_reads, sequential_reads
+from server.core.ch_params import chunks, chunks_multi, rendered_width
+from server.core.repo_base import _CHClient
+from server.memory.domain.entity_blocking import (
+    WINDOW_KINDS,
+    QueryKey,
+    matched,
+    prefix_range,
+    query_keys,
+)
+from server.memory.domain.entity_identity import (
+    HOPS,
+    Decision,
+    Facts,
+    MapRow,
+    cut,
+    decisions,
+    star,
+)
+from server.memory.domain.graph_quality import (
+    canonical_entity_text,
+    compact_canonical,
+    compact_entity_text,
+    identifier_key,
+    identifier_kind,
+    identifier_mismatch,
+    is_lexical_junk_entity,
+)
+from server.memory.store import entity_identity as store
+from server.memory.store import read_your_writes_enabled
+from server.observability.otel import traced
+from server.settings import settings
+
+log = logging.getLogger(__name__)
 
 _MIN_FUZZY_SCORE = 0.95
 _MAX_NORMALIZED_ENTROPY = 0.55
 _MIN_TOP_GAP = 0.02
-_MAX_NAMESPACE_CANDIDATES = 5000
-# not a setting: the documented entity-filter contract accepts at most 256 effective names.
-_MAX_EFFECTIVE_ENTITY_FILTER = 256
+# not a setting: statements one resolution has in flight at once
+_READS_AT_ONCE: Final = 4
 
 
 @dataclass(frozen=True)
@@ -36,25 +72,9 @@ class EntityResolutionDecision:
     strategy: str
 
 
-_ASCII_COMPACT_DELETE = str.maketrans(
-    "", "", "".join(chr(i) for i in range(128) if not chr(i).isalnum())
-)
-
-
-def _compact_canonical(text: str) -> str:
-    if text.isascii():
-        return text.translate(_ASCII_COMPACT_DELETE)
-    return "".join(char for char in text if char.isalnum())
-
-
-def compact_entity_text(text: str) -> str:
-    """Normalize away separators for near-exact product/org spellings."""
-
-    return _compact_canonical(canonical_entity_text(text))
-
-
 def entity_similarity(a: str, b: str) -> float:
-    """String similarity over canonical and compact forms."""
+    """The score `choose_canonical_candidate` gates on, for one pair of raw names: the
+    oracle the blocking keys and the prefilter are tested against."""
 
     a_canon = canonical_entity_text(a)
     b_canon = canonical_entity_text(b)
@@ -62,8 +82,8 @@ def entity_similarity(a: str, b: str) -> float:
         return 0.0
     if a_canon == b_canon:
         return 1.0
-    compact_a = _compact_canonical(a_canon)
-    compact_b = _compact_canonical(b_canon)
+    compact_a = compact_canonical(a_canon)
+    compact_b = compact_canonical(b_canon)
     return _prepared_similarity(a_canon, b_canon, compact_a, compact_b)
 
 
@@ -119,13 +139,9 @@ PreparedCandidate = tuple[str, str, int, int]
 
 
 # --- candidate prefilter -------------------------------------------------------
-# Scoring every mention against every candidate in the namespace costs up to
-# 100,000 `entity_similarity` calls per write (~20 mentions x 5,000 capped
-# canonical-map rows), each running two `SequenceMatcher` passes: ~5.7 s for a
-# cold write on a 5,000-row namespace, against ~85 ms on a small one. Only
-# mentions NOT already in the canonical map pay it (a known mention is answered
-# from `by_mention`), so the slow path is a write that introduces new entities.
-# With the prefilter the same cold write takes ~1.2 s.
+# `choose_canonical_candidate` scores a mention against every candidate it is given,
+# each score two `SequenceMatcher` passes, so a long candidate list (the heads of
+# every stored name a new name's keys hold) costs seconds without the prefilter below.
 # The prefilter is EXACT, not heuristic. `SequenceMatcher.ratio()` is 2*M/T where
 # M is matched characters and T the combined length, so it is bounded above by
 # 2*min(la, lb) / (la + lb). If that bound is below `min_score` the pair cannot
@@ -134,9 +150,13 @@ PreparedCandidate = tuple[str, str, int, int]
 # Decision-preservation also holds for the two gates that look at OTHER
 # candidates, which is the part worth being careful about:
 #   * `min_gap`: removing candidates can only LOWER the runner-up score, which
-#     widens the gap. And a genuine near-tie has both candidates within ~0.02 of
-#     `best`, hence both above min_score, hence both inside the window — so the
-#     tie is preserved and still rejected.
+#     widens the gap. A runner-up that closes the gap scores above
+#     best - min_gap, which for a best of at least min_score + min_gap is above
+#     min_score, inside the bounds. Under that, the runner-up can score below
+#     min_score (ten characters score 0.952 against one more and 0.947 against
+#     one fewer), so a best in [min_score, min_score + min_gap) takes a second
+#     pass over what the bounds admit down to best - min_gap. A mention whose
+#     best is outside that band skips it.
 #   * `normalized_entropy`: computed only over scores >= min_score, every one of
 #     which the filter provably keeps.
 # Blocking: two more steps, both exact, on top of the length bound above:
@@ -170,18 +190,21 @@ PreparedCandidate = tuple[str, str, int, int]
 class PreparedCandidates(list[PreparedCandidate]):
     """The prepared list plus two length indexes (positions bucketed by
     canonical length and by compact length) so a mention can visit only the
-    buckets its admissible window covers, and a lazy cache of character
-    multisets for the overlap bound. Behaves as a plain list."""
+    buckets its admissible window covers, a lazy cache of character
+    multisets for the overlap bound, and a lazy index of identifiers by
+    kind and identity key. Behaves as a plain list."""
 
     by_len: dict[int, list[int]]
     by_clen: dict[int, list[int]]
     _chars: dict[int, tuple[Counter[str], Counter[str]]]
+    _identities: dict[tuple[str, str], str] | None
 
     def __init__(self, items: Iterable[PreparedCandidate] = ()) -> None:
         super().__init__(items)
         self.by_len = {}
         self.by_clen = {}
         self._chars = {}
+        self._identities = None
         for pos, (_canon, _compact, c_len, c_clen) in enumerate(self):
             self.by_len.setdefault(c_len, []).append(pos)
             self.by_clen.setdefault(c_clen, []).append(pos)
@@ -197,28 +220,30 @@ class PreparedCandidates(list[PreparedCandidate]):
             self._chars[pos] = got
         return got
 
+    def candidate_with_key(self, kind: str, key: str) -> str | None:
+        """The candidate of this kind with this identity key, the shortest (the
+        plain `src/x.py` over `/src/x.py`, `a/src/x.py` or `src/x.py:9`), the first in
+        sort order on a tie; the index is built on the first identifier-shaped mention."""
+        if self._identities is None:
+            self._identities = {}
+            for canon, _compact, _l, _cl in self:
+                if found := identifier_kind(canon):
+                    identity = (found, identifier_key(canon))
+                    held = self._identities.get(identity)
+                    if held is None or len(canon) < len(held):
+                        self._identities[identity] = canon
+        return self._identities.get((kind, key))
+
 
 def _prepare_candidates(candidates: Iterable[str]) -> PreparedCandidates:
-    """(canonical, compact, len(canonical), len(compact), chars, compact chars)
-    once per resolution, sorted, with the length indexes built.
-
-    Hoisted out of the per-mention loop so `choose_canonical_candidate` does
-    not re-canonicalize, de-duplicate and sort the whole candidate list on
-    every call (a further ~6% of the cost).
-    """
-    return _prepare_canonical_candidates(
-        canonical_entity_text(raw) if raw else "" for raw in candidates
-    )
-
-
-def _prepare_canonical_candidates(candidates: Iterable[str]) -> PreparedCandidates:
-    """Index normalized names without repeating their idempotent normalization."""
+    """Each candidate's (canonical, compact, len(canonical), len(compact)), once per
+    canonical name, sorted, with the length indexes built."""
     prepared: dict[str, PreparedCandidate] = {}
-    for canon in candidates:
-        if not canon or canon in prepared:
-            continue
-        compact = _compact_canonical(canon)
-        prepared[canon] = (canon, compact, len(canon), len(compact))
+    for raw in candidates:
+        canon = canonical_entity_text(raw) if raw else ""
+        if canon and canon not in prepared:
+            compact = compact_canonical(canon)
+            prepared[canon] = (canon, compact, len(canon), len(compact))
     return PreparedCandidates(prepared[k] for k in sorted(prepared))
 
 
@@ -265,6 +290,9 @@ def _blocked_positions(
     downstream stable sort breaks score ties alphabetically."""
     lo, hi = _length_window(m_len, min_score)
     clo, chi = _length_window(m_clen, min_score)
+    # A gate at or under zero admits every length: stop at the longest name held.
+    hi = min(hi, max(prepared.by_len, default=0))
+    chi = min(chi, max(prepared.by_clen, default=0))
     positions: set[int] = set()
     for length in range(lo, hi + 1):
         positions.update(prepared.by_len.get(length, ()))
@@ -296,7 +324,7 @@ def _overlap_upper_bound(chars_a: Counter[str], la: int, chars_b: Counter[str], 
 
 def choose_canonical_candidate(
     mention_text: str,
-    candidates: Sequence[str] | Sequence[PreparedCandidate],
+    candidates: Sequence[str],
     *,
     min_score: float = _MIN_FUZZY_SCORE,
     max_entropy: float = _MAX_NORMALIZED_ENTROPY,
@@ -307,20 +335,20 @@ def choose_canonical_candidate(
     The gate is intentionally conservative: a candidate must be very similar,
     the top score must dominate the runner-up, and the score distribution must
     be low-entropy. Ambiguous short names therefore become self-canonical.
+    An identifier joins a candidate of its kind with an equal identity key at any
+    score; otherwise the score gates decide, and `identifier_mismatch` can only
+    refuse their winner.
     """
 
     mention = canonical_entity_text(mention_text)
     if not mention:
         return EntityResolutionDecision("", "", 0.0, "empty")
-    prepared: PreparedCandidates
-    if isinstance(candidates, PreparedCandidates):
-        prepared = candidates
-    elif candidates and isinstance(candidates[0], tuple):
-        prepared = PreparedCandidates(cast("Sequence[PreparedCandidate]", candidates))
-    else:
-        prepared = _prepare_candidates(cast("Sequence[str]", candidates))
+    prepared = _prepare_candidates(candidates)
     if any(c[0] == mention for c in prepared):
         return EntityResolutionDecision(mention, mention, 1.0, "exact")
+    kind = identifier_kind(mention)
+    if kind and (same := prepared.candidate_with_key(kind, identifier_key(mention))) is not None:
+        return EntityResolutionDecision(mention, same, 1.0, "fuzzy")
     m_compact = compact_entity_text(mention)
     m_len, m_clen = len(mention), len(m_compact)
     m_chars, m_cchars = Counter(mention), Counter(m_compact)
@@ -355,236 +383,307 @@ def choose_canonical_candidate(
         return EntityResolutionDecision(mention, mention, 1.0, "self")
     best, best_score = scored[0]
     second = scored[1][1] if len(scored) > 1 else 0.0
+    # A runner-up within min_gap of a best under min_score + min_gap can itself score
+    # under min_score, where the bounds dropped it: score what they admit down to
+    # best - min_gap, less a rounding margin.
+    floor = best_score - min_gap - 1e-9
+    if min_score <= best_score and floor < min_score and best_score - second >= min_gap:
+        kept = {name for name, _ in scored}
+        for i in _blocked_positions(prepared, m_len, m_clen, floor):
+            if prepared[i][0] not in kept and _overlap_admits(
+                prepared, i, m_len, m_clen, m_chars, m_cchars, floor
+            ):
+                score = _prepared_similarity(mention, prepared[i][0], m_compact, prepared[i][1])
+                if best_score - score < min_gap:
+                    return EntityResolutionDecision(mention, mention, 1.0, "self")
     entropy = normalized_entropy([score for _, score in scored if score >= min_score])
     if (
         best_score >= min_score
         and (best_score - second) >= min_gap
         and entropy <= max_entropy
         and not _short_name_mismatch(mention, best)
+        and not identifier_mismatch(mention, best)
     ):
         return EntityResolutionDecision(mention, best, best_score, "fuzzy")
     return EntityResolutionDecision(mention, mention, 1.0, "self")
 
 
 async def resolve_entities_for_write(
-    ch: Any,
-    *,
-    org: str,
-    namespace: str,
-    entity_texts: list[str],
-) -> dict[str, str]:
-    """Resolve and persist namespace-local mention→canonical mappings."""
-
-    mentions = sorted({canonical_entity_text(e) for e in entity_texts if canonical_entity_text(e)})
-    if not mentions:
-        return {}
+    org: str, namespace: str, mentions: Iterable[str], *, ch: _CHClient | None = None
+) -> None:
+    """Map each name of `mentions` the alias map has never seen, once its blocking keys
+    are filed; a name with a map row keeps it. The map is all it maintains: the write
+    stores its names as written. A failure is logged and leaves the names unmapped, for
+    the next write that names them."""
+    names = sorted(
+        {n for m in mentions if (n := canonical_entity_text(m)) and not is_lexical_junk_entity(n)}
+    )
+    if not names:
+        return
+    reads = _Reads(ch or get_client(), org, namespace)
     try:
-        rows = await ch.query_all(
-            """
-            SELECT mention_text, canonical_text, confidence, evidence_count,
-                   created_at
-            FROM loom.entity_canonical_map FINAL
-            WHERE org = {org:String}
-              AND namespace = {ns:String}
-              AND tombstoned_at IS NULL
-            LIMIT {lim:UInt32}
-            """,
-            params={
-                "org": org,
-                "ns": namespace,
-                "lim": _MAX_NAMESPACE_CANDIDATES,
-            },
+        with traced("entity.resolve", mentions=len(names)), plain_reads():
+            await _map_new_names(reads, names)
+    except Exception as e:  # noqa: BLE001 — the map is upkeep: the write stands, its names wait
+        log.warning("entity resolution failed, names left unmapped: %s", type(e).__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class _Reads:
+    """The resolver's statements on one namespace. A list a statement binds is cut to fit
+    one parameter, and at most `_READS_AT_ONCE` statements are in flight."""
+
+    ch: Any
+    org: str
+    namespace: str
+
+    async def _parts[T](
+        self, read: Callable[[list[str]], Awaitable[T]], names: Iterable[str]
+    ) -> list[T]:
+        return await bounded_gather(_READS_AT_ONCE, (read(p) for p in chunks(sorted(names))))
+
+    async def _merged[V](
+        self, read: Callable[[list[str]], Awaitable[dict[str, V]]], names: Iterable[str]
+    ) -> dict[str, V]:
+        return {k: v for found in await self._parts(read, names) for k, v in found.items()}
+
+    async def forward(self, names: Iterable[str]) -> dict[str, MapRow]:
+        return await self._merged(
+            lambda part: store.map_rows(
+                self.ch, org=self.org, namespace=self.namespace, names=part
+            ),
+            names,
         )
-    except Exception:  # noqa: BLE001 — a failed candidate read keeps mentions as written
-        return {mention: mention for mention in mentions}
 
-    by_mention: dict[str, Any] = {}
-    candidates: set[str] = set()
-    # Direct attestation is the maximum self-row evidence, even if a later
-    # duplicate row is the one the mention lookup retains.
-    self_evidence: dict[str, int] = {}
-    for row in rows:
-        raw_mention = row.get("mention_text")
-        raw_canonical = row.get("canonical_text")
-        mention_raw = str(raw_mention or "")
-        canonical_raw = str(raw_canonical or "")
-        m_text = canonical_entity_text(mention_raw)
-        c_text = m_text if canonical_raw == mention_raw else canonical_entity_text(canonical_raw)
-        if raw_mention:
-            by_mention[m_text] = row
-        if raw_canonical:
-            candidates.add(c_text)
-        if m_text and m_text == c_text:
-            self_evidence[m_text] = max(
-                self_evidence.get(m_text, 0), int(row.get("evidence_count") or 0)
+    async def decisions(self, names: Iterable[str], *, sequential: bool) -> list[Decision]:
+        with sequential_reads() if sequential else plain_reads():
+            parts = await self._parts(
+                lambda part: store.decisions_naming(
+                    self.ch, org=self.org, namespace=self.namespace, names=part
+                ),
+                names,
             )
-    # The rows are normalized once; ranking still receives the same sorted,
-    # distinct names and uses the same length and character-overlap indexes.
-    prepared_candidates = _prepare_canonical_candidates(candidates)
+        return [r.decision() for rows in parts for r in rows]
 
-    decisions: list[EntityResolutionDecision] = []
-    redirects: dict[str, str] = {}  # flipped canonical -> new canonical
-    for mention in mentions:
-        existing = by_mention.get(mention)
-        if existing is not None:
-            mapped = (
-                canonical_entity_text(str(existing.get("canonical_text") or mention)) or mention
+    async def members(self, heads: Iterable[str]) -> dict[str, list[str]]:
+        async def read(part: list[str]) -> dict[str, list[str]]:
+            found, _capped = await store.members_of(
+                self.ch, org=self.org, namespace=self.namespace, heads=part
             )
-            mention_evidence = int(existing.get("evidence_count") or 0) + 1
-            if mapped != mention and mention_evidence > self_evidence.get(mapped, 0):
-                # This observation tips the mention's direct attestation
-                # past its current canonical's: flip direction and re-point
-                # the old canonical's cluster below.
-                redirects[mapped] = mention
-                decisions.append(EntityResolutionDecision(mention, mention, 1.0, "self"))
-                continue
-            decisions.append(
-                EntityResolutionDecision(
-                    mention,
-                    mapped,
-                    float(existing.get("confidence") or 1.0),
-                    "existing",
-                )
-            )
-            continue
-        decision = choose_canonical_candidate(mention, prepared_candidates)
-        if decision.strategy == "fuzzy" and self_evidence.get(decision.canonical_text, 0) < 1:
-            # The matched canonical was never directly observed as a
-            # mention itself — the observed surface is the better-attested
-            # variant, so it becomes the canonical.
-            redirects[decision.canonical_text] = mention
-            decisions.append(
-                EntityResolutionDecision(mention, mention, decision.confidence, "self")
-            )
-            continue
-        decisions.append(decision)
+            return found
 
-    now = naive_utc_now()
-    insert_rows: list[dict[str, Any]] = []
-    for decision in decisions:
-        if not decision.mention_text:
-            continue
-        existing = by_mention.get(decision.mention_text) or {}
-        canonical = redirects.get(decision.canonical_text, decision.canonical_text)
-        insert_rows.append(
-            {
-                "org": org,
-                "namespace": namespace,
-                "mention_text": decision.mention_text,
-                "canonical_text": canonical,
-                "confidence": float(decision.confidence),
-                "strategy": decision.strategy,
-                "evidence_count": int(existing.get("evidence_count") or 0) + 1,
-                "created_at": existing.get("created_at") or now,
-                "updated_at": now,
-                "tombstoned_at": None,
+        return await self._merged(read, heads)
+
+    async def degree(self, names: Iterable[str]) -> dict[str, int]:
+        return await self._merged(
+            lambda part: store.degree(self.ch, org=self.org, namespace=self.namespace, names=part),
+            names,
+        )
+
+    async def filed(
+        self, wanted: dict[str, list[QueryKey]]
+    ) -> tuple[list[tuple[str, str, int, str]], bool]:
+        """The (kind, key, clen, name) rows filed under the keys the new names read, and
+        whether a key held more names than one read answers."""
+
+        def bound(names: list[str]) -> tuple[list[tuple[str, str, int]], list[tuple[str, str]]]:
+            keys = [k for n in names for k in wanted[n]]
+            windowed = {
+                (k.kind, k.key, clen) for k in keys if k.windowed for clen in range(k.lo, k.hi + 1)
             }
+            return sorted(windowed), sorted({(k.kind, k.key) for k in keys if not k.windowed})
+
+        def widths(name: str) -> tuple[int, int]:
+            windowed, plain = bound([name])
+            return sum(map(rendered_width, windowed)), sum(map(rendered_width, plain))
+
+        async def read(names: list[str]) -> list[tuple[str, str, int, str]]:
+            windowed, plain = bound(names)
+            return await store.candidates_by_point(
+                self.ch, org=self.org, namespace=self.namespace, windowed=windowed, plain=plain
+            )
+
+        parts = await bounded_gather(
+            _READS_AT_ONCE, (read(p) for p in chunks_multi(sorted(wanted), widths=widths))
         )
-    # Re-point every row in a flipped canonical's cluster (including the old
-    # canonical's own self-row) so later lookups — and later sessions of the
-    # SAME ingest — resolve through the new canonical. The map is
-    # ReplacingMergeTree(version): every persisted column is mirrored from
-    # the fetched row; only canonical_text/confidence/updated_at change.
-    if redirects:
-        decided = {d.mention_text for d in decisions if d.mention_text}
-        for row in rows:
-            m_text = canonical_entity_text(str(row.get("mention_text") or ""))
-            c_text = canonical_entity_text(str(row.get("canonical_text") or ""))
-            new_canonical = redirects.get(c_text)
-            if not m_text or new_canonical is None or m_text in decided:
-                continue
-            insert_rows.append(
-                {
-                    "org": org,
-                    "namespace": namespace,
-                    "mention_text": m_text,
-                    "canonical_text": new_canonical,
-                    "confidence": entity_similarity(m_text, new_canonical),
-                    "strategy": "fuzzy",
-                    "evidence_count": int(row.get("evidence_count") or 0),
-                    "created_at": row.get("created_at") or now,
-                    "updated_at": now,
-                    "tombstoned_at": None,
-                }
-            )
-    if insert_rows:
-        try:
-            # Committed: partitioned by org, so a shared flush that spans more than
-            # max_partitions_per_insert_block orgs would fail every insert waiting on it.
-            await ch.insert(
-                "loom.entity_canonical_map",
-                insert_rows,
-                settings=committed_insert_settings(),
-            )
-        except Exception:  # noqa: BLE001 — a failed map write must not fail the ingest
-            pass
-    return {
-        d.mention_text: redirects.get(d.canonical_text, d.canonical_text)
-        for d in decisions
-        if d.mention_text
-    }
+        cut_short = any(
+            count >= store.PER_KEY
+            for part in parts
+            for count in Counter(
+                (kind, key, clen if kind in WINDOW_KINDS else 0) for kind, key, clen, _ in part
+            ).values()
+        )
+        return [row for part in parts for row in part], cut_short
+
+    async def ranges(self, prefixes: dict[str, str]) -> tuple[dict[str, list[str]], bool]:
+        """The longer file names each new name's prefix range holds, and whether a range
+        held more than one read answers."""
+        names = sorted(prefixes)
+        found = await bounded_gather(
+            _READS_AT_ONCE,
+            (
+                store.candidates_by_range(
+                    self.ch, org=self.org, namespace=self.namespace, prefix=prefixes[n]
+                )
+                for n in names
+            ),
+        )
+        cut_short = any(len(longer) >= store.RANGE_CAP for longer in found)
+        return dict(zip(names, found, strict=True)), cut_short
 
 
-async def lookup_canonical_entities(
-    ch: Any,
-    *,
-    org: str,
-    namespaces: list[str],
-    entity_texts: list[str],
-) -> list[str]:
-    """Return raw canonical texts plus namespace-local resolved aliases."""
+async def _map_new_names(reads: _Reads, names: list[str]) -> None:
+    """Map the names no map row holds: keys first, then one map row per name."""
+    own, named = await asyncio.gather(
+        reads.forward(names), reads.decisions(names, sequential=False)
+    )
+    new = [n for n in names if n not in own]
+    if not new:
+        return
+    # A name a person decision names maps to itself: the machine never joins it.
+    person = {n for d in named for n in d.names()}
+    plain = [n for n in new if n not in person]
+    joined = await _joins(reads, plain) if plain else {}
+    rows = [
+        store.map_row(
+            reads.org,
+            reads.namespace,
+            d.mention_text,
+            d.canonical_text,
+            strategy=d.strategy,
+            confidence=d.confidence,
+        )
+        for d in (joined.get(n) or EntityResolutionDecision(n, n, 1.0, "self") for n in new)
+    ]
+    # Keys before map rows: a name a map row holds is never mapped again, so it must be
+    # findable by then; keys without a map row make no candidate.
+    await store.insert_keys(reads.ch, store.key_rows(reads.org, reads.namespace, new))
+    await store.insert_map_rows(reads.ch, rows)
 
-    if len(entity_texts) > SEARCH_ENTITY_FILTER_MAX:
-        raise VectorInputTooLargeError("entity_filter accepts at most 64 raw names")
-    # Input order is kept (a cited entity precedes a mentioned
-    # one, and the bodies="unit" budget reads the list in order); resolved aliases
-    # that were not mentioned follow, sorted.
-    ordered: list[str] = []
-    for e in entity_texts:
-        c = canonical_entity_text(e)
-        if c and c not in ordered:
-            ordered.append(c)
-    mentions = sorted(ordered)
-    if not mentions:
-        return []
-    out = set(mentions)
+
+async def sharing_a_key(ch: Any, org: str, namespace: str, name: str) -> set[str]:
+    """The stored names that share a blocking key with `name` at a length its key
+    allows, read as the resolver reads a new name's candidates."""
+    keys = query_keys(name)
+    filed, _cut = await _Reads(ch, org, namespace).filed({name: keys})
+    return matched(keys, filed)
+
+
+async def _joins(reads: _Reads, plain: list[str]) -> dict[str, EntityResolutionDecision]:
+    """The new names that join a head, and how: the heads of the stored names sharing a
+    blocking key with each, less a candidate a `different` cut from its head, a hidden
+    head and a head the identifier gate refuses; then a spelling variant's largest
+    star, else `choose_canonical_candidate`. Spellings of one name that join no stored
+    head join each other (`_variants_of_each_other`)."""
+    wanted = {n: query_keys(n) for n in plain}
+    prefixes = {n: prefix for n in plain if (prefix := prefix_range(n))}
+    (filed, keys_cut), (longer, ranges_cut), fresh = await asyncio.gather(
+        reads.filed(wanted), reads.ranges(prefixes), _in_window(reads)
+    )
+    if keys_cut or ranges_cut:
+        # The cut is in key order, the same on every replica: what was read is judged.
+        log.info("entity resolution: a blocking key held more names than one read answers")
+    shared = {n: matched(wanted[n], filed) | set(longer.get(n, ())) for n in plain}
+    facts = await _candidate_facts(reads, set().union(*shared.values()), sequential=fresh)
+    # A key without a map row is no candidate.
+    held = sorted(c for c in set().union(*shared.values()) if c in facts.forward)
+    after_cuts = cut(facts, held)
+    hidden = facts.decisions.hidden
+    out: dict[str, EntityResolutionDecision] = {}
+    for n in plain:
+        heads = {
+            after_cuts[c] for c in shared[n] if c in after_cuts and after_cuts[c] == star(facts, c)
+        }
+        joinable = sorted(
+            h for h in heads - {n} if h not in hidden and not identifier_mismatch(n, h)
+        )
+        decision = await _decide(reads, n, joinable)
+        if decision.canonical_text != n:
+            out[n] = decision
+    out.update(_variants_of_each_other([n for n in plain if n not in out]))
+    return out
+
+
+def _variants_of_each_other(selves: list[str]) -> dict[str, EntityResolutionDecision]:
+    """The joins among `selves`, the sorted new names that joined no stored head: each
+    one that is no identifier joins the smallest spelling variant of it among them that
+    the identifier gate allows, as it would had that one been written first."""
+    heads: dict[str, list[str]] = {}
+    out: dict[str, EntityResolutionDecision] = {}
+    for n in selves:
+        if identifier_kind(n):
+            continue
+        variants = heads.setdefault(compact_canonical(n), [])
+        head = next((h for h in variants if not identifier_mismatch(n, h)), None)
+        if head is None:
+            variants.append(n)
+        else:
+            out[n] = EntityResolutionDecision(n, head, 1.0, "variant")
+    return out
+
+
+async def _decide(reads: _Reads, name: str, heads: list[str]) -> EntityResolutionDecision:
+    """`name`'s join among `heads`: a spelling variant of a name that is no identifier
+    joins the variant head whose star has the highest summed graph degree (the smaller
+    name on a tie); otherwise the fuzzy gate picks one or none."""
+    if not identifier_kind(name):
+        variants = [h for h in heads if compact_canonical(h) == compact_canonical(name)]
+        if variants:
+            head = variants[0] if len(variants) == 1 else await _largest_star(reads, variants)
+            return EntityResolutionDecision(name, head, 1.0, "variant")
+    if not heads:
+        return EntityResolutionDecision(name, name, 1.0, "self")
+    return choose_canonical_candidate(name, heads)
+
+
+async def _largest_star(reads: _Reads, heads: list[str]) -> str:
+    """The head whose star (it and the members the map points at it) has the highest
+    summed graph degree, the smaller name on a tie."""
+    members = await reads.members(heads)
+    degree = await reads.degree({*heads, *(m for ms in members.values() for m in ms)})
+
+    def weight(head: str) -> int:
+        return sum(degree.get(n, 0) for n in (head, *members.get(head, ())))
+
+    return min(heads, key=lambda h: (-weight(h), h))
+
+
+async def _candidate_facts(reads: _Reads, candidates: set[str], *, sequential: bool) -> Facts:
+    """What `star` and `cut` need for `candidates`: rounds of map rows and decisions from
+    the candidates to the names their rows point at (a round a hop) and the names their
+    decisions name, until none is new; one round past `HOPS` reads the decisions of a
+    head that far away. `sequential` reads the decisions with sequential consistency."""
+    forward: dict[str, MapRow] = {}
+    fetched: list[Decision] = []
+    read: set[str] = set()
+    todo = set(candidates)
+    for _ in range(HOPS + 1):
+        if not todo:
+            break
+        fwd, dec = await asyncio.gather(
+            reads.forward(todo), reads.decisions(todo, sequential=sequential)
+        )
+        read |= todo
+        forward.update(fwd)
+        fetched += dec
+        todo = ({r.canonical for r in fwd.values()} | {n for d in dec for n in d.names()}) - read
+    return Facts(forward=forward, decisions=decisions(fetched))
+
+
+async def _in_window(reads: _Reads) -> bool:
+    """Whether the candidates' decisions are read with sequential consistency: the
+    namespace's identity key, which `entity.decide` lands before its rows, landed within
+    the read-your-writes window, or could not be read."""
+    if not read_your_writes_enabled():
+        return False
     try:
-        rows = await ch.query_all(
-            """
-            SELECT DISTINCT canonical_text
-            FROM loom.entity_canonical_map FINAL
-            WHERE org = {org:String}
-              AND namespace IN {namespaces:Array(String)}
-              AND mention_text IN {mentions:Array(String)}
-              AND tombstoned_at IS NULL
-            LIMIT 257
-            """,
-            params={
-                "org": org,
-                "namespaces": sorted(set(namespaces)),
-                "mentions": mentions,
-            },
+        landed = await namespace_write_marks.identity_keys_within(
+            reads.org,
+            [reads.namespace],
+            float(settings.ch_read_your_writes_window_s),
+            ch=reads.ch,
         )
-    except VectorInputTooLargeError:
-        raise
-    except Exception:  # noqa: BLE001 — a failed alias read keeps the given entities
-        return ordered
-    # A full sentinel page cannot prove that omitted aliases fit the bound.
-    if len(rows) > _MAX_EFFECTIVE_ENTITY_FILTER:
-        raise VectorInputTooLargeError("entity alias expansion exceeds 256 names")
-    for row in rows:
-        canon = canonical_entity_text(str(row.get("canonical_text") or ""))
-        if canon:
-            out.add(canon)
-    if len(out) > _MAX_EFFECTIVE_ENTITY_FILTER:
-        raise VectorInputTooLargeError("entity alias expansion exceeds 256 names")
-    return ordered + sorted(out - set(ordered))
-
-
-def apply_entity_resolution(raw: str, resolved: dict[str, str] | None) -> str:
-    """Apply a precomputed resolution map to one entity surface."""
-
-    canon = canonical_entity_text(raw)
-    if not canon:
-        return ""
-    return (resolved or {}).get(canon, canon)
+    except Exception as e:  # noqa: BLE001 — an unread key counts as in the window
+        log.debug("identity key unread: %s", type(e).__name__)
+        return True
+    return reads.namespace in landed

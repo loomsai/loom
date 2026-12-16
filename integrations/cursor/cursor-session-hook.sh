@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Cursor hook: hand one agent conversation's transcript to
-# `loom ingest-transcript`. README.md next to this file holds the contract:
-# the events it reads, the transcript shape, identity and what is captured.
+# `loom ingest-transcript`. integrations/cursor/README.md in the Loom
+# repository holds the contract: the events it reads, the transcript shape,
+# identity and what is captured.
 #
 # Hook mode (no argument): the hook JSON arrives on stdin. Every outcome
 # exits 0 and prints `{}` on stdout, because stdout is the hook's JSON reply
@@ -43,10 +44,6 @@ fi
 
 if [[ -z "${LOOM_NAMESPACE:-}" ]]; then
   log "LOOM_NAMESPACE is not set; nothing sent"
-  finish 2
-fi
-if [[ -z "${LOOM_API_KEY:-}" && ! -s "$HOME/.loom/token" ]]; then
-  log "no token: set LOOM_API_KEY or save one to ~/.loom/token; nothing sent"
   finish 2
 fi
 LOOM_BIN="${LOOM_BIN:-loom}"
@@ -173,8 +170,10 @@ elif command -v gtimeout >/dev/null 2>&1; then
   cmd=(gtimeout "$TIMEOUT_S" "${cmd[@]}")
 fi
 
-# The CLI reads LOOM_BASE_URL and LOOM_API_KEY from the environment, so the
-# token never appears in argv. Its stdout goes to stderr: stdout is the reply.
+# The server and the token are the command's: it is handed no flag for either,
+# so it reads LOOM_BASE_URL and LOOM_API_KEY first and resolves the rest itself,
+# and refuses a run it finds no token for. The token is never on argv. Its
+# stdout goes to stderr: stdout is the reply.
 "${cmd[@]}" >&2
 code=$?
 if [[ $code -ne 0 ]]; then

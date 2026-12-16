@@ -73,6 +73,10 @@ class PolledCopy[T]:
         self._changes_read = changes
         self._next_read = time.monotonic() + refresh_s
 
+    def in_hand(self) -> T | None:
+        """The copy the last read brought, however old; None before the first read."""
+        return self._value
+
     def note_change(self) -> None:
         """A change was made here: the next call reads, and calls during a read
         wait for it."""

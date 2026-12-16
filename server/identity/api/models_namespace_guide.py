@@ -4,8 +4,11 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, Field
+
+from server.core.past_time import Coverage
 
 
 class NamespaceGuideGetInput(BaseModel):
@@ -13,6 +16,9 @@ class NamespaceGuideGetInput(BaseModel):
     namespace: str
     # A past revision to read; 0 (the default) reads the current guide.
     revision: int = Field(default=0, ge=0, le=2**32 - 1)
+    # A record time: read the revision that was current at that time. Not with a
+    # `revision`. The answer carries `coverage`.
+    known_as_of: datetime | None = None
 
 
 class NamespaceGuideGetOutput(BaseModel):
@@ -31,6 +37,13 @@ class NamespaceGuideGetOutput(BaseModel):
     updated_by: str = ""
     # When the revision was written (UTC); None when the namespace never had a guide.
     updated_at: datetime | None = None
+    # With `known_as_of`: `current` when the revision read is the newest, `changed`
+    # when a later one exists.
+    since: Literal["", "current", "changed"] = ""
+    # With `known_as_of`: when the next revision was written; None while current.
+    superseded_at: datetime | None = None
+    # With `known_as_of`: what the answer covers and what it may leave out.
+    coverage: Coverage | None = None
 
 
 # The longest guide a write takes.

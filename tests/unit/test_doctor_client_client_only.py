@@ -130,7 +130,10 @@ def test_no_plugin_and_no_entry_names_both_fixes(tmp_path: Path) -> None:
     checks = dc.claude_code_checks(tmp_path, "https://loom.test")
     assert _grades(checks)["client:claude-code:mcp"] == "WARN"
     d = _detail(checks, "client:claude-code:mcp")
-    assert "claude plugin install loom@loom" in d and "loom install --client claude-code" in d
+    assert (
+        "claude plugin install clickhouse-loom@loom" in d
+        and "loom install --client claude-code" in d
+    )
 
 
 def _cfg(home: Path, token: str) -> None:
@@ -161,6 +164,16 @@ def test_claude_code_settings_env_token_is_seen_even_when_this_shell_lacks_it(
     out = dc.token_shadow_check("fresh", "~/.loom/config.json", tmp_path, {})
     assert _grades(out)["client:token-shadow"] == "WARN"
     assert "~/.claude/settings.json env.LOOM_API_KEY" in _detail(out, "client:token-shadow")
+    # CLAUDE_CONFIG_DIR moves the file, and the grep names it quoted.
+    config = tmp_path / "claude config"
+    config.mkdir()
+    (config / "settings.json").write_text(json.dumps({"env": {"LOOM_API_KEY": "old"}}))
+    env = {"CLAUDE_CONFIG_DIR": str(config)}
+    detail = _detail(
+        dc.token_shadow_check("fresh", "~/.loom/config.json", tmp_path, env), "client:token-shadow"
+    )
+    assert f"{config / 'settings.json'} env.LOOM_API_KEY" in detail
+    assert f"~/.bashrc '{config / 'settings.json'}'`" in detail
 
 
 def test_matching_copies_and_a_single_source_are_silent(tmp_path: Path) -> None:

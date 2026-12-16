@@ -103,6 +103,28 @@ def test_mint_save_takes_a_custom_path_and_json_reports_the_path_only(
     assert err == ""  # a TTL was given: nothing to warn about
 
 
+def test_mint_save_json_is_the_summary_the_cell_trigger_gate_pins(
+    home: Path, quiet_secret: None, capsys: pytest.CaptureFixture[str], monkeypatch
+) -> None:
+    """The nightly cell trigger gate refuses any other summary, and runs on no PR."""
+    import sys
+
+    from scripts.gates.testsupport.cell_trigger import fixture
+
+    monkeypatch.setitem(sys.modules, "fixture", fixture)
+    from scripts.gates.testsupport.cell_trigger import capture
+
+    token_path = home / "writer.jwt"
+    argv = ["mint-token", "--subject", "benchmark", "--org", "o", "--namespaces", "n"]
+    argv += ["--roles", "writer", "--service-account", "--ttl-days", "1"]
+    assert cli.main([*argv, "--save", str(token_path), "--json"]) == 0
+    summary = json.loads(capsys.readouterr().out)
+    protocol = Path(fixture.__file__).with_name(fixture.PROTOCOL).read_text()
+    assert set(summary) == set(json.loads(protocol)["mint_summary_fields"])
+    del summary["jti"]
+    assert summary == capture.expected_mint_summary("o", "n", token_path)
+
+
 def test_mint_save_retightens_an_existing_loose_file(
     home: Path, quiet_secret: None, capsys: pytest.CaptureFixture[str]
 ) -> None:

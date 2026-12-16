@@ -90,7 +90,7 @@ def test_key_resolution_retries_consistently_on_a_miss(monkeypatch: pytest.Monke
             return []
 
     rows = asyncio.run(
-        update_mod._live_rows_for_key(MemoryUpdateInput(**_ID, memory_key="k", value="v"), _CH())
+        update_mod.live_rows_for_key(MemoryUpdateInput(**_ID, memory_key="k", value="v"), _CH())
     )
     assert [r["memory_id"] for r in rows] == ["m"]
     assert len(sqls) == 2 and "select_sequential_consistency = 1" in sqls[1]
@@ -119,7 +119,7 @@ async def test_key_resolution_sees_a_postgres_commit_before_publication(monkeypa
 
     monkeypatch.setattr(update_mod.pg, "enabled", lambda: True)
     monkeypatch.setattr(update_mod.pg_memory, "update_key_candidates", heads)
-    rows = await update_mod._live_rows_for_key(
+    rows = await update_mod.live_rows_for_key(
         MemoryUpdateInput(**_ID, memory_key="k", value="v"), UnpublishedCH()
     )
     assert rows == [committed]
@@ -163,7 +163,7 @@ async def test_postgres_key_candidates_are_bounded_metadata_in_the_store(monkeyp
     monkeypatch.setattr(update_mod.pg_memory.pg, "fetch", fetch)
     scope = ReadFilters(scope="own_session", user_id="u", session_id="s")
     with read_filters_bound(current_auth(), scope):
-        rows = await update_mod._live_rows_for_key(
+        rows = await update_mod.live_rows_for_key(
             MemoryUpdateInput(**_ID, memory_key="k", value="v", user_id="u", session_id="s"),
             None,
         )
@@ -202,7 +202,7 @@ async def test_postgres_key_resolution_passes_named_identity_filters_to_the_stor
     monkeypatch.setattr(update_mod.pg, "enabled", lambda: True)
     monkeypatch.setattr(update_mod.pg_memory, "update_key_candidates", committed)
     inp = MemoryUpdateInput(org="test", namespace="personal", memory_key="k", value="v", **identity)
-    assert await update_mod._live_rows_for_key(inp, None) == []
+    assert await update_mod.live_rows_for_key(inp, None) == []
 
 
 async def test_postgres_key_resolution_uses_the_token_scope(monkeypatch):
@@ -219,7 +219,7 @@ async def test_postgres_key_resolution_uses_the_token_scope(monkeypatch):
     monkeypatch.setattr(update_mod.pg_memory, "update_key_candidates", committed)
     with read_filters_bound(current_auth(), scope):
         assert (
-            await update_mod._live_rows_for_key(
+            await update_mod.live_rows_for_key(
                 MemoryUpdateInput(**_ID, memory_key="k", value="v"), None
             )
             == []
@@ -233,7 +233,7 @@ async def test_postgres_key_resolution_does_not_fall_back_after_a_store_failure(
     monkeypatch.setattr(update_mod.pg, "enabled", lambda: True)
     monkeypatch.setattr(update_mod.pg_memory, "update_key_candidates", failed)
     with pytest.raises(RuntimeError, match="authority unavailable"):
-        await update_mod._live_rows_for_key(
+        await update_mod.live_rows_for_key(
             MemoryUpdateInput(**_ID, memory_key="k", value="v"), None
         )
 

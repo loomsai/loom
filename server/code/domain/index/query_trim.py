@@ -22,11 +22,17 @@ This module is the plan for such a question, pure and unit-testable:
   nothing).
 * the vector leg embeds the first `EMBED_MAX_WORDS` words of the cleaned
   text instead of the raw body.
+* `search_text` is what a deployment can search with in place of a long report
+  (`code_search_report_prose`): its prose (`prose`), without the pasted
+  reproducer and form scaffolding. The rarest words of a report read whole are
+  the reporter's own variable names, and they take the gate's slots from the
+  words that name the subject.
 
-Nothing here runs for a question whose tokenizer output fits the cap: the
-plan's `lexical_query`, `embed_text` and `tokens` are then the raw inputs,
-so every statement and the embedding cache key are byte-identical to the
-untrimmed path (asserted in tests/unit/test_code_search_query_trim.py).
+Nothing here changes a question whose tokenizer output fits the cap: the search
+text is the question, and the plan's `lexical_query`, `embed_text` and `tokens`
+are the raw inputs, so every statement and the embedding cache key are
+byte-identical to the untrimmed path (asserted in
+tests/unit/test_code_search_query_trim.py).
 """
 
 from __future__ import annotations
@@ -75,6 +81,44 @@ _QUALIFIED_RE = re.compile(
 # Tokens that cannot name a subject: a bare number, or a hex fragment of a
 # commit / fiddle hash (letters a–f with at least one digit, 4+ chars).
 _NOISE_RE = re.compile(r"^(?:[0-9]+|(?=.*[0-9])[0-9a-f]{4,})$")
+# What a report pastes beside its prose: a fenced block, a `{{{ }}}` block, a
+# `<details>` block and an HTML comment, each opened at the start of a line, at any
+# indent: under a list item the block is indented as the item's text is. Inside a
+# line the same characters are a mention ("the <details> element is not rendered") or
+# inline code. A fence is a run of three or more backticks with no other backtick on
+# its line, or three tildes, and it closes at a line that starts with the same run, at
+# any indent up to three columns past the opener's: a deeper run is the block's own
+# text, a longer run of tildes is a reStructuredText underline, and a run with text and
+# a backtick after it is inline code. A block with no close runs to the end of the text
+# (a text cut inside one), which also keeps the scan to one pass. The match takes the
+# rest of the closing line when that is blank (a carriage return is: a form posts its
+# lines with one), so a removed block leaves no blank line that would end the list
+# item it stands in.
+_PASTED_BLOCK_RE = re.compile(
+    r"^([ \t]*+)(?:"
+    r"(`{3,}(?=[^`\n]*$)|~~~(?!~)).*?(?:^(?!\1[ \t]{4})[ \t]*+\2|\Z)"
+    r"|\{\{\{.*?(?:\}\}\}|\Z)"
+    r"|<details\b.*?(?:</details>|\Z)"
+    r"|<!--.*?(?:-->|\Z)"
+    r")(?:[ \t\r]*+\n)?",
+    re.DOTALL | re.IGNORECASE | re.MULTILINE,
+)
+# An interpreter prompt line and the line that continues its statement, at any indent
+# (a session pasted under a list item), and a task-list line.
+_PROMPT_LINE_RE = re.compile(r"[ \t]*+>>>(?:[ \t]|$)")
+_PROMPT_MORE_RE = re.compile(r"[ \t]*+\.\.\.(?:[ \t]|$)")
+_TASK_LINE_RE = re.compile(r"\s*[-*] \[[ xX]\]")
+# A quote line one or two levels deep, at any indent, as a prompt line is. In a text
+# that holds one, a `>>>` line is a quote three levels deep and not a prompt.
+_QUOTE_LINE_RE = re.compile(r"^[ \t]*+>{1,2}(?!>)", re.MULTILINE)
+# The first line of a list item: a bullet or a number, one space, then text. A line of
+# a pasted diff that adds or removes an indented line has more spaces there.
+_LIST_ITEM_RE = re.compile(r"[ \t]{0,3}(?:[-*+]|\d{1,9}[.)]) \S")
+# A Markdown heading line. A text with this many is a filled-in form, whose headings
+# are the template's and not the report's; with fewer, a heading is the title or the
+# request. The plugins cut the query they send by the same rule (`withoutFormLines`).
+_HEADING_LINE_RE = re.compile(r"[ \t]{0,3}#{1,6}[ \t]+\S")
+_FORM_MIN_HEADINGS = 3
 
 
 @dataclass(frozen=True)
@@ -99,6 +143,66 @@ def strip_boilerplate(text: str) -> tuple[str, int]:
     if n == 0:
         return text, 0
     return " ".join(cleaned.split()), n
+
+
+def _prose_lines(text: str) -> list[str]:
+    """The lines of `text` outside its pasted blocks that are prose. An indented line is
+    code, unless it stands directly under a list item, with no blank line between: there
+    it is the item's wrapped text or a nested item. A prompt line and the `...` lines
+    under it are code; the output under them is kept, since a report often goes on in
+    prose with no blank line after it. A task-list line is a form's. A removed block
+    and a prompt's lines end no list item: the line under them is still the item's."""
+    body = _PASTED_BLOCK_RE.sub("", text)
+    quoted = bool(_QUOTE_LINE_RE.search(body))
+    lines: list[str] = []
+    item = prompt = False  # the line above is a list item's text; is a prompt's code
+    for ln in body.splitlines():
+        prompt = not quoted and bool(
+            _PROMPT_LINE_RE.match(ln) or (prompt and _PROMPT_MORE_RE.match(ln))
+        )
+        dropped = (
+            prompt or (not item and ln.startswith(("    ", "\t"))) or bool(_TASK_LINE_RE.match(ln))
+        )
+        kept_text = not dropped and bool(ln.strip())
+        item = (item and (prompt or kept_text)) or (kept_text and bool(_LIST_ITEM_RE.match(ln)))
+        if not dropped:
+            lines.append(ln)
+    return lines
+
+
+def pastes_block(text: str) -> bool:
+    """Whether `text` holds a block pasted beside its prose (`_PASTED_BLOCK_RE`), as a
+    bug report pastes its reproducer or its output. A request written in prose alone,
+    whatever its length, holds none."""
+    return bool(_PASTED_BLOCK_RE.search(text))
+
+
+def prose(text: str) -> str:
+    """`text` on one line without what a report pastes beside its prose: fenced,
+    `{{{ }}}` and `<details>` blocks, HTML comments, indented code lines, interpreter
+    prompt lines, task-list lines and the heading lines of a filled-in form."""
+    lines = _prose_lines(text)
+    form = sum(1 for ln in lines if _HEADING_LINE_RE.match(ln)) >= _FORM_MIN_HEADINGS
+    return " ".join(
+        " ".join(ln for ln in lines if not (form and _HEADING_LINE_RE.match(ln))).split()
+    )
+
+
+def search_text(query: str, report: str, max_tokens: int) -> str:
+    """The prose of a long report, for the legs and the priors to read in place of
+    `query`, or `query` itself. `report` is the whole text when `query` is only its
+    opening ("" = the query is the whole text); its prose is read no further than the
+    length the caller cut `query` to. The prose replaces a query with more lexemes than
+    `max_tokens` (the deployment's code_search_query_max_tokens, <= 0 = off) only when
+    the prose is itself that long and holds other lexemes: a report that is mostly
+    code, or one with nothing dropped, is searched as sent."""
+    cap = int(max_tokens)
+    tokens = code_tokens(query)
+    if cap <= 0 or len(tokens) <= cap:
+        return query
+    lead = prose(report or query)[: len(query)]
+    lead_tokens = code_tokens(lead)
+    return query if len(lead_tokens) <= cap or lead_tokens == tokens else lead
 
 
 def identifier_forms(text: str) -> frozenset[str]:

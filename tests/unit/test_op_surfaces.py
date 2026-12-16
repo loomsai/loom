@@ -138,3 +138,26 @@ def test_an_op_a_refusal_sends_the_agent_to_is_on_mcp():
             assert tool in mcp_op.TOOLS_BY_NAME or tool == mcp_op.LOOM_OP_TOOL_NAME, (name, tool)
         for other in re.findall(r"[a-z_]+(?:\.[a-z_]+)+", instead):
             assert other in OPERATIONS_BY_NAME and other not in _MCP_HIDDEN_OPS, (name, other)
+
+
+def _every_flag_on(model: type) -> object:
+    """An input of `model` with every yes-or-no field true but `dry_run`, and the rest as
+    defaulted: the call that gives each field a person may give."""
+    flags = {
+        name: name != "dry_run"
+        for name, field in model.model_fields.items()
+        if field.annotation in (bool, bool | None)
+    }
+    return model.model_construct(**flags)
+
+
+def test_a_field_only_a_person_gives_is_a_field_of_its_op_and_mcp_says_what_instead():
+    """`Operation.person_fields` keeps an op on MCP and refuses the call that gives one
+    of the fields; each name must be its input's, and the refusal must say what to do."""
+    declared = [op for op in ALL_OPERATIONS if op.person_fields is not None]
+    assert {op.name for op in declared} >= {"knowledge.source.add", "knowledge.source.update"}
+    for op in declared:
+        assert not mcp_op.is_hidden(op.name), op.name
+        named = op.person_fields(_every_flag_on(op.input_model))
+        assert named and set(named) <= set(op.input_model.model_fields), op.name
+        assert mcp_op.person_field_refusal(op.name, named)["instead"], op.name

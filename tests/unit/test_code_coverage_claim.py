@@ -10,12 +10,41 @@ import pytest
 import server.code.app.coverage as h
 from server.code.api.models_testing import CodeCoverageClaimInput, CodeTestHomeInput
 from server.code.domain.index import coverage_claim as cc
+from server.code.store.index import CodeRepo
+from server.code.store.index.coverage import COVERAGE_ROW_PATHS
+from tests.unit.ch_fake import RecordingCH
 
 # The scalar code repository these tests model (none is configured by default).
 pytestmark = pytest.mark.usefixtures("scalar_code_repo")
 
 ST = cc.STATELESS
 ORG, NS = "clickhouse", "code-clickhouse"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path_count", "row_count", "expected_capped"),
+    [(0, 0, False), (1, 1, False), (1, 2, True), (COVERAGE_ROW_PATHS + 1, 1, True)],
+)
+async def test_coverage_read_reports_its_path_and_row_bounds(
+    path_count: int, row_count: int, expected_capped: bool
+) -> None:
+    paths = [f"src/file_{i}.py" for i in range(path_count)]
+    rows = [
+        {"src_path": "src/file_0.py", "test_path": f"tests/test_{i}.py"} for i in range(row_count)
+    ]
+    ch = RecordingCH().on("method = 'coverage'", rows)
+
+    assert await CodeRepo(ch).coverage_rows_for(ORG, NS, paths, limit=2) == (rows, expected_capped)
+    if paths:
+        assert ch.calls[0].params == {
+            "org": ORG,
+            "ns": NS,
+            "paths": paths[:COVERAGE_ROW_PATHS],
+            "limit": 2,
+        }
+    else:
+        assert not ch.calls
 
 
 # ---- pure helpers -------------------------------------------------------------
@@ -178,7 +207,7 @@ class _Repo:
         )
 
     async def coverage_rows_for(self, org, ns, paths, *, limit=2000):
-        return []
+        return [], False
 
     async def coverage_files_for(self, org, ns, paths):
         return {}

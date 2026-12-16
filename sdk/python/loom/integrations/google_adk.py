@@ -68,6 +68,7 @@ except ImportError as e:  # the framework is an optional extra
     ) from e
 
 from loom.integrations._session_protection import _CallbackProtection
+from loom.integrations._stale_signal import stale_signal
 from loom.session_protection import automatic_roots
 from loom.sync import SyncAgent
 
@@ -214,6 +215,7 @@ class LoomMemoryService(BaseMemoryService):
                             "source": "knowledge",
                             "source_uri": hit.source_uri,
                             "chunk_idx": hit.chunk_idx,
+                            **stale_signal(hit),
                         },
                     )
                     for hit in documents[: self._top_k - len(memories)]

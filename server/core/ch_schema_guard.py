@@ -20,9 +20,14 @@ log = logging.getLogger(__name__)
 # continues without it, and the request's ledger row says which table
 # it went without (`args.schema_skipped`). The pending set comes from the
 # same ledger read `/v1/health` already makes (`schema_status`, one per
-# minute per process); DDL is never refused (a migrator creates what is
-# pending). One warning per (table, process).
+# minute per process); a read the guard starts carries the guard's own query
+# tag. DDL is never refused (a migrator creates what is pending). One warning
+# per (table, process).
 _SCHEMA_GUARD_TTL_S = 60.0
+# The refresh is the service's own read: `system.query_log` lists it under the
+# guard, not under the request, worker pass or command whose statement found
+# the set stale.
+_SCHEMA_GUARD_TAG = "ch.schema_guard"
 # A branch server is a handful of files ahead of the service. A ledger read
 # that reports nothing applied, or more pending files than this, is not skew
 # but an anomaly (an empty or foreign `_migrations`, a fake in a test) and
@@ -43,7 +48,8 @@ async def pending_tables(*, now: float | None = None) -> dict[str, str]:
     """`{table: migration}` a pending migration would create; {} when
     nothing is pending or the ledger is unreadable. Refreshed
     at most once per TTL; a refresh in flight (or the ledger read itself,
-    which comes back through this client) sees the previous answer."""
+    which comes back through this client) sees the previous answer. The
+    ledger read carries the guard's tag, not the calling task's."""
     t = time.monotonic() if now is None else now
     at = _schema_guard["at"]
     cached: dict[str, str] = _schema_guard["tables"]
@@ -52,9 +58,11 @@ async def pending_tables(*, now: float | None = None) -> dict[str, str]:
     _schema_guard["refreshing"] = True
     tables: dict[str, str] = {}
     try:
+        from server.core.ch import query_tag
         from server.core.schema.status import pending_created_tables, schema_status
 
-        status = await schema_status()
+        with query_tag(_SCHEMA_GUARD_TAG):
+            status = await schema_status()
         pending = status.get("pending") or []
         applied = int(status.get("applied") or 0)
         if pending and (applied == 0 or len(pending) > _SCHEMA_GUARD_MAX_PENDING):

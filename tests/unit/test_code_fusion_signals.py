@@ -4,11 +4,18 @@ from __future__ import annotations
 
 from server.code.app.search.priors import (
     _COHERENCE_FRAC,
+    _INTENT_HEAD_LEXEMES,
     _NOISE_PENALTY,
     _STEM_BOOST_CAP,
     _apply_fusion_signals,
+    asks_for_docs,
+    asks_for_tests,
 )
 from server.code.domain.units import CodeUnit
+from server.settings import settings
+
+# Plain words of one lexeme each: the text of a question of a chosen length.
+_WORDS = [c + v for c in "bdfghjklmn" for v in ("ala", "ele", "ili", "olo", "ulu", "ara")]
 
 
 def _u(path: str, score: float, symbol: str = "") -> CodeUnit:
@@ -161,6 +168,53 @@ def test_prose_penalty_skips_documentation_questions() -> None:
     assert out[0].path == notes.path
 
 
+def _question(lexemes: int, word: str, at: int) -> str:
+    """A question of `lexemes` lexemes whose lexeme at index `at` is `word`."""
+    words = _WORDS[:lexemes]
+    words[at] = word
+    return " ".join(words)
+
+
+def test_a_question_up_to_the_issue_body_length_is_read_whole(monkeypatch) -> None:
+    cap = 48  # within the word list, whatever the environment sets
+    monkeypatch.setattr(settings, "code_search_query_max_tokens", cap)
+    assert asks_for_tests(_question(cap, "tests", cap - 1))
+    assert asks_for_docs(_question(cap, "docs", cap - 1))
+    assert not asks_for_tests(_question(cap, "docs", cap - 1))
+
+
+def test_an_issue_body_asks_for_tests_or_docs_only_in_its_opening(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "code_search_query_max_tokens", 48)
+    longer = 49
+    assert asks_for_tests(_question(longer, "tests", _INTENT_HEAD_LEXEMES - 1))
+    assert not asks_for_tests(_question(longer, "tests", _INTENT_HEAD_LEXEMES))
+    assert asks_for_docs(_question(longer, "changelog", 0))
+    assert not asks_for_docs(_question(longer, "changelog", longer - 1))
+
+
+def test_every_question_is_read_whole_with_the_long_question_trim_off(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "code_search_query_max_tokens", 0)
+    assert asks_for_tests(_question(60, "tests", 59))
+    assert asks_for_docs(_question(60, "docs", 59))
+
+
+def test_a_report_that_mentions_a_test_and_a_release_keeps_both_path_penalties() -> None:
+    """A pasted report names a test or a release where the fault showed; its fix is
+    in source. A long prompt that opens with the request still gets what it asks for."""
+    test = _u("tests/migrations/test_writer.py", 0.031)
+    notes = _u("docs/releases/4.2.txt", 0.031)
+    impl = _u("django/db/migrations/serializer.py", 0.030)
+    body = " ".join(_WORDS[:56])
+    report = _apply_fusion_signals(
+        [test, notes, impl], f"{body} pytest 7.1 after the release", prose_penalty=0.25
+    )
+    assert report[0].path == impl.path
+    request = _apply_fusion_signals(
+        [test, notes, impl], f"write tests and docs for {body}", prose_penalty=0.25
+    )
+    assert request[-1].path == impl.path
+
+
 def test_prose_paths_are_matched_by_file_not_by_directory_word() -> None:
     from server.code.app.search.priors import is_prose_path
 
@@ -179,3 +233,115 @@ def test_prose_penalty_reads_code_search_prose_penalty(monkeypatch) -> None:
     monkeypatch.setattr(settings, "code_search_prose_penalty", 0.4)
     assert _prose_penalty(eligible=True) == 0.4
     assert _prose_penalty(eligible=False) == 1.0
+
+
+def test_a_generated_file_ranks_below_an_equal_source_hit(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "code_search_generated_globs", "clients/**")
+    impl = _u("api/http.py", 0.030)
+    client = _u("clients/go/model_request.go", 0.030)
+    stub = _u("proto/request.pb.go", 0.030)
+    out = _apply_fusion_signals(
+        [client, stub, impl], "background merge selection", generated_penalty=0.25
+    )
+    assert out[0].path == impl.path
+    assert all(u.score < out[0].score for u in out[1:])
+
+
+def test_a_generated_penalty_of_one_changes_nothing(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "code_search_generated_globs", "clients/**")
+    units = [_u("clients/go/model_request.go", 0.031), _u("api/http.py", 0.030)]
+    plain = _apply_fusion_signals(units, "background merge selection")
+    off = _apply_fusion_signals(units, "background merge selection", generated_penalty=1.0)
+    assert [(u.path, u.score) for u in off] == [(u.path, u.score) for u in plain]
+
+
+def test_without_globs_only_the_built_in_shapes_are_generated(monkeypatch) -> None:
+    from server.code.app.search.priors import is_generated_file
+
+    monkeypatch.setattr(settings, "code_search_generated_globs", "")
+    units = [_u("clients/go/model_request.go", 0.031), _u("api/http.py", 0.030)]
+    plain = _apply_fusion_signals(units, "background merge selection")
+    demoted = _apply_fusion_signals(units, "background merge selection", generated_penalty=0.25)
+    assert [(u.path, u.score) for u in demoted] == [(u.path, u.score) for u in plain]
+    assert is_generated_file("proto/request.pb.go")
+    assert not is_generated_file("clients/go/model_request.go")
+
+
+def test_a_glob_the_scope_parser_refuses_is_left_out(monkeypatch) -> None:
+    from server.code.app.search.priors import is_generated_file
+
+    monkeypatch.setattr(
+        settings, "code_search_generated_globs", "x" * 201 + ",clients/[z-a],clients/**"
+    )
+    assert is_generated_file("clients/go/model_request.go")
+    assert not is_generated_file("api/http.py")
+
+
+def test_a_brace_alternative_in_a_generated_glob_keeps_its_comma(monkeypatch) -> None:
+    from server.code.app.search.priors import is_generated_file
+
+    monkeypatch.setattr(settings, "code_search_generated_globs", "clients/{web,mobile}/api.py")
+    assert is_generated_file("clients/web/api.py")
+    assert is_generated_file("clients/mobile/api.py")
+    assert not is_generated_file("clients/desktop/api.py")
+    assert not is_generated_file("api/http.py")
+
+
+def test_globs_around_a_brace_alternative_are_still_listed(monkeypatch) -> None:
+    from server.code.app.search.priors import is_generated_file
+
+    monkeypatch.setattr(
+        settings, "code_search_generated_globs", "sdk/**, clients/{web,mobile}/api.py ,**/*.gen.go"
+    )
+    assert is_generated_file("sdk/go/client.go")
+    assert is_generated_file("clients/mobile/api.py")
+    assert is_generated_file("internal/store/store.gen.go")
+    assert not is_generated_file("clients/desktop/api.py")
+
+
+def test_an_unclosed_brace_swallows_the_rest_and_is_left_out(monkeypatch) -> None:
+    from server.code.app.search.priors import is_generated_file
+
+    monkeypatch.setattr(
+        settings, "code_search_generated_globs", "clients/{web,mobile/api.py,sdk/**"
+    )
+    assert not is_generated_file("clients/web/api.py")
+    assert not is_generated_file("sdk/go/client.go")
+
+
+def test_an_unclosed_bracket_does_not_pair_with_a_later_glob(monkeypatch) -> None:
+    from server.code.app.search.priors import is_generated_file
+
+    monkeypatch.setattr(settings, "code_search_generated_globs", "gen[x,sdk/**,z]q")
+    assert is_generated_file("sdk/go/client.go")
+    assert is_generated_file("gen[x")
+    assert not is_generated_file("genxq")
+
+
+def test_a_comma_in_a_character_class_stays_in_its_glob(monkeypatch) -> None:
+    from server.code.app.search.priors import is_generated_file
+
+    monkeypatch.setattr(settings, "code_search_generated_globs", "a/[,.]x,sdk/**")
+    assert is_generated_file("a/,x")
+    assert is_generated_file("a/.x")
+    assert is_generated_file("sdk/go/client.go")
+    assert not is_generated_file("a/bx")
+
+
+def test_a_mock_keeps_its_score_on_a_test_question(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "code_search_generated_globs", "")
+    units = [_u("internal/store/mocks/store.go", 0.030), _u("internal/store/helper.go", 0.029)]
+    question = "how is the store mock set up in tests"
+    plain = _apply_fusion_signals(units, question)
+    demoted = _apply_fusion_signals(units, question, generated_penalty=0.25)
+    assert [(u.path, u.score) for u in demoted] == [(u.path, u.score) for u in plain]
+    other = _apply_fusion_signals(units, "background merge selection", generated_penalty=0.25)
+    assert other[-1].path == "internal/store/mocks/store.go"
+
+
+def test_generated_penalty_reads_code_search_generated_penalty(monkeypatch) -> None:
+    from server.code.app.search.priors import _generated_penalty
+
+    monkeypatch.setattr(settings, "code_search_generated_penalty", 0.4)
+    assert _generated_penalty(eligible=True) == 0.4
+    assert _generated_penalty(eligible=False) == 1.0

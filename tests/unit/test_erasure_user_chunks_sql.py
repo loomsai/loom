@@ -1,6 +1,5 @@
-"""A user erasure tombstones the user's verbatim chunks, run as real SQL on
-clickhouse-local: another user's chunks of the same (namespace, memory_key) stay
-live. Users share a key within a namespace (`user_employer`), and each memory's
+"""A user erasure deletes the user's verbatim chunks, run as real SQL on
+clickhouse-local: another user's chunks of the same (namespace, memory_key) stay. Users share a key within a namespace (`user_employer`), and each memory's
 chunks carry their writer's user_id; a no-user ('-') chunk of the key may be the
 user's legacy chunk and goes with them, as the write path retires it."""
 
@@ -11,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from server.erasure.store import steps_memory as memory_steps
-from server.erasure.store.predicates import LIVE, USER_CHUNKS
+from server.erasure.store.predicates import USER_CHUNKS
 from server.memory.app.set_chunks import set_chunk_session_id
 from tests.unit.clickhouse_local import CLICKHOUSE, VECTOR, KeptCH, ddl
 
@@ -51,22 +50,15 @@ async def test_another_users_chunks_of_the_same_key_stay_live(tmp_path: Path) ->
         # A no-user chunk of the key in a namespace where u1 holds nothing.
         _chunk("-", 3, namespace="other"),
     )
-    n = await memory_steps.tombstone_memory_chunks_by_user("o", "u1", ch=ch)
+    n = await memory_steps.delete_memory_chunks_by_user("o", "u1", ch=ch)
     rows = await ch.query_all(
-        "SELECT user_id, tombstoned_at IS NOT NULL AS gone"
-        " FROM loom.memory_chunks FINAL ORDER BY chunk_index"
+        "SELECT user_id, chunk_index FROM loom.memory_chunks ORDER BY chunk_index"
     )
-    assert [(r["user_id"], r["gone"]) for r in rows] == [
-        ("u1", 1),
-        ("u2", 0),
-        ("-", 1),
-        ("-", 0),
-    ]
+    assert [(r["user_id"], r["chunk_index"]) for r in rows] == [("u2", 1), ("-", 3)]
     assert n == 2
-    # The census form counts what the step left: nothing of u1's, u2's chunk live.
+    # The census form counts what the step left: nothing of u1's, u2's chunk.
     census = (
-        "SELECT count() AS n FROM loom.memory_chunks FINAL WHERE org = {org:String}"
-        f" AND {LIVE} AND {USER_CHUNKS}"
+        f"SELECT count() AS n FROM loom.memory_chunks WHERE org = {{org:String}} AND {USER_CHUNKS}"
     )
     assert (await ch.query_one(census, {"org": "o", "uid": "u1"}))["n"] == 0
     assert (await ch.query_one(census, {"org": "o", "uid": "u2"}))["n"] == 1

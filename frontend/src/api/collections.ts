@@ -1,11 +1,27 @@
 // The API client is split by plane behind the `api.ts` barrel, so a view's client rides
 // in that view's chunk and the shell evaluates only the functions it calls. Importers
 // still import from `api.ts`.
-import { post } from "../api";
+import { LONG_CALL_MS, post } from "../api";
 import type { GrantRole, RequestOpts } from "../api";
+import type { DocumentRulesOut } from "./knowledge";
 import { COLLECTIONS_PAGE } from "../lib/collections";
 
 // ===== Collections =====
+
+export interface CollectionBudgetPolicy {
+  daily_cost_cap_usd: number;
+  daily_user_cost_cap_usd: number;
+  budget_alert_inbox: string;
+}
+
+/** Change only the explicitly supplied spend policy fields of an administered collection. */
+export async function setCollectionBudget(
+  org: string,
+  namespace: string,
+  patch: Partial<CollectionBudgetPolicy>,
+): Promise<CollectionBudgetPolicy & { namespace: string; changed: boolean }> {
+  return post("/v1/collection.budget_set", { ...patch, org, namespace });
+}
 
 /** Mirrors `server/identity/api/models_collections.py::_CollectionEntry`. */
 export interface CollectionEntry {
@@ -22,6 +38,12 @@ export interface CollectionEntry {
   title?: string;
   /** Live documents directly in this collection; unknown unless counts were requested. */
   document_count?: number | null;
+  /** Whether the caller took it up, so the coding plugins' file hook offers its documents;
+   *  null or absent states nothing. */
+  in_sessions?: boolean | null;
+  /** Its rules for its documents; null when it holds none or they were not read, absent
+   *  from a server a release behind. */
+  document_rules?: DocumentRulesOut | null;
 }
 
 export interface CollectionListPage {
@@ -74,14 +96,16 @@ export interface CollectionDeleteResult {
   deleted: boolean;
   /** The erasure of what it held; `erasure.status` follows it. */
   erasure_id: string;
-  /** `completed`, or `failed` while the recovery worker retries it. */
+  /** `completed`, `failed` while the recovery worker retries it, or `in_progress` while
+   *  another run of it is still at work. */
   erasure_status: string;
 }
 
 /** Delete a collection with what it holds: a purging erasure of its namespace, then it
- *  leaves the directory and the tree, and its children become top-level. */
+ *  leaves the directory and the tree, and its children become top-level. The erasure runs
+ *  inside the call, so it gets the long-call bound. */
 export async function deleteCollection(org: string, namespace: string): Promise<CollectionDeleteResult> {
-  return post("/v1/collection.delete", { org, namespace });
+  return post("/v1/collection.delete", { org, namespace }, AbortSignal.timeout(LONG_CALL_MS));
 }
 
 /** POST /v1/collection.move (ADMIN): put a collection under `parent`, or "" to make it

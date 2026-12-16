@@ -43,6 +43,24 @@ def public_base_url(request: Any, *, configured: str | None = None) -> str:
     return f"{scheme if scheme in ('http', 'https') else 'http'}://{host}"
 
 
+def own_origin(request: Any) -> str:
+    """This host's own origin: `https://<org>.<suffix>` on a request to an org host
+    (`server.auth.org_host`), else `public_base_url`. Own-origin checks compare with it, and
+    the URLs a client of this host is handed start with it; a URL registered at an upstream
+    provider, or one that must not depend on the request, keeps `public_base_url`."""
+    from server.auth import org_host
+
+    org = org_host.current()
+    return org_host.origin(org) if org else public_base_url(request)
+
+
+def on_own_host(request: Any) -> str:
+    """The URL of `request`'s path and query on the deployment's own host, for a page an
+    org host sends there: one whose upstream provider calls back on the own host."""
+    query = f"?{request.url.query}" if request.url.query else ""
+    return f"{public_base_url(request)}{request.url.path}{query}"
+
+
 def is_loopback_host(host: str) -> bool:
     """True for localhost, 127.0.0.0/8 and ::1 (a bind address or hostname)."""
     host = host.strip().strip("[]").lower()

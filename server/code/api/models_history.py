@@ -1,5 +1,6 @@
 """Change history: code.bisect_candidates, code.backport_gap(s),
-code.blame_range, code.symbol_history, code.first_build and code.history.
+code.blame_range, code.why, code.catch_up, code.symbol_history, code.first_build and
+code.history.
 """
 
 from __future__ import annotations
@@ -15,7 +16,16 @@ from pydantic import (
     model_validator,
 )
 
-from server.code.api.models_common import _CodeIdentity, _git_sha, _trim_namespaces
+from server.code.api.models_common import (
+    CodeDecisionRef,
+    _CodeIdentity,
+    _git_sha,
+    _NamedNamespace,
+    _trim_namespaces,
+)
+from server.code.domain import pr_reviews
+from server.code.domain.index.symbol_history import PR_WINDOW
+from server.tasks.api.models_run import LinkedRun
 
 # What may bound a frameless bisect scan
 _WIDENERS = frozenset({"patterns", "component", "fix_candidate"})
@@ -88,7 +98,8 @@ class CodeBisectCandidatesInput(_CodeIdentity):
     # Optional lower bound of the merge-time window (ISO-8601); must be earlier than `before`.
     after: str = Field(default="", max_length=40)
     # A commit (hex) whose commit time on the code mirror becomes `before` when `before`
-    # is unset; a sha the mirror lacks is refused with `BAD_SHA`.
+    # is unset; a namespace with no repository entry, or a sha the mirror lacks or holds
+    # past the namespace's indexed head, is refused with `BAD_SHA`.
     bad_sha: str = Field(default="", max_length=64)
     # The newest release that the caller or an upstream test observed as clean; Loom
     # does not test it, and the value wins over the issue's `clean_on`. "" = from the
@@ -478,7 +489,9 @@ class CodeBlameRangeInput(_CodeIdentity):
     to_version: str = Field(default="", max_length=32)
     # Window start as a commit sha; give a version or a sha, not both.
     from_sha: str = Field(default="", max_length=40)
-    # Window end as a commit sha; give a version or a sha, not both.
+    # Window end as a commit sha; give a version or a sha, not both. An end outside the
+    # indexed head of this namespace, and of every namespace of the repository the
+    # caller may read, does not resolve.
     to_sha: str = Field(default="", max_length=40)
     # At most this many candidates (1–25).
     limit: int = Field(default=10, ge=1, le=25)
@@ -516,7 +529,8 @@ class CodeBlameRangeOutput(BaseModel):
     # candidates | no_candidates | unknown | introduced_unknown (stage introduced:
     # blame saw no in-window line; the list is the file-touching fallback)
     verdict: str = "unknown"
-    # window_unresolved | path_not_indexed | blame_failed | ledger_failed | tracker_unavailable
+    # window_unresolved | path_not_indexed | range_past_end | blame_timed_out | blame_failed |
+    # ledger_failed | tracker_unavailable
     causes: list[str] = Field(default_factory=list)
     # exact when the blame leg ran (line attribution), lower_bound when only
     # the ledger answered (file-level) or the introduced stage is blameless
@@ -553,6 +567,9 @@ class CodeBlameRangeOutput(BaseModel):
     latest_pr: int = 0
     # {total, attributed, noise, outside_window, unmapped}
     lines: dict[str, Any] = Field(default_factory=dict)
+    # In-window commits whose lines no PR claims (direct pushes), in blame order; at
+    # most 20.
+    unmapped_commits: list[str] = Field(default_factory=list)
     # {blame{status, warm, ms, window_commits, graph_truncated},
     #  ledger{status, skipped: [{namespace, reason: not_readable}] when the trunk is unreadable},
     #  introduced{status ok|skipped, ms, git_calls, demoted, promoted, blameless}}
@@ -568,20 +585,292 @@ class CodeBlameRangeOutput(BaseModel):
     trace_run_id: str = ""
 
 
+class CodeWhyInput(_NamedNamespace):
+    """Why these lines exist: the merged pull requests that last changed them, the runs that
+    made each one, with their goal, summary, decisions, checks and requirement coverage,
+    and the decisions linked to the file. Needs PR history; `verdict` says what is missing.
+
+    The repository is `repo`, or the code `namespace` the identity names. A caller who
+    cannot read its code namespace gets the answer an unknown repository gets. A linked run
+    in a namespace the caller cannot read is listed as presence (`presence_only`: its
+    checks and requirement coverage, no goal, summary or decisions) when the run shows
+    its presence and the caller is in its audience (by default the repository's
+    maintainers); any other is left out and not counted: with no run left the verdict is
+    `no_readable_run`, the same as for a pull request no run is linked to."""
+
+    # The repository: owner/name, host/owner/name, a remote URL or a code namespace;
+    # '' reads the code `namespace` the identity names.
+    repo: str = Field(
+        default="",
+        max_length=300,
+        description="owner/name, host/owner/name, a remote URL or a code namespace; "
+        "'' reads `namespace`",
+    )
+    # The repository-relative file (a leading `/` is stripped).
+    path: str = Field(min_length=1, max_length=512)
+    # First line of the range, 1-based, as read at `at_commit`.
+    start_line: int = Field(ge=1)
+    # Last line, inclusive, not below `start_line`; a range over 400 lines is cut to 400
+    # from `start_line`.
+    end_line: int = Field(ge=1, description="inclusive; a range over 400 lines is cut to 400")
+    # The commit the line numbers were read at, which the indexed head must contain; the
+    # lines are placed at the indexed head first. '' reads them at the indexed head.
+    at_commit: str = Field(
+        default="",
+        max_length=40,
+        pattern=r"^[0-9a-fA-F]{0,40}$",
+        description="the commit the line numbers were read at; '' = the indexed head",
+    )
+    # At most this many pull requests (1-5), those that last changed the most lines first.
+    limit_prs: int = Field(default=3, ge=1, le=5)
+
+
+class WhyPr(BaseModel):
+    """A merged pull request that last changed lines of the range."""
+
+    pr_number: int
+    title: str = ""
+    author: str = ""
+    # When it merged, ISO-8601 UTC.
+    merged_at: str = ""
+    # Its page on GitHub or a Forgejo host; '' on any other server.
+    url: str = ""
+    # How many of the range's lines it last changed, blank, comment and brace lines left
+    # out.
+    lines_blamed: int = 0
+    # Its merge commit; '' when neither the ledger nor the mirror names one.
+    merge_sha: str = ""
+
+
+class CodeWhyOutput(BaseModel):
+    # `found` (a run the caller reads or sees as presence is linked), `no_readable_run`
+    # (no such run is linked: none exists, or none is one the caller sees; the answer does
+    # not say which) or `unknown` (`causes` says why).
+    verdict: Literal["found", "no_readable_run", "unknown"] = "unknown"
+    # repo_not_indexed | pr_history_off | no_ledger | path_not_at_head |
+    # line_changed_since_at | window_unresolved | range_past_end | blame_timed_out |
+    # blame_failed | ledger_failed | path_not_indexed | before_pr_history | links_unread |
+    # checks_unread | decisions_unread | decisions_cut | related_decisions_unread
+    causes: list[str] = Field(default_factory=list)
+    # The repository's owner/name; '' with `repo_not_indexed`.
+    repo: str = ""
+    # The code namespace read; '' with `repo_not_indexed`.
+    namespace: str = ""
+    # The path as asked.
+    path: str = ""
+    # The lines read at the indexed head: {start, end, truncated}.
+    range: dict[str, Any] = Field(default_factory=dict)
+    # Where `at_commit`'s lines are at the indexed head when the head moved them:
+    # {from_commit, to_commit, path, start_line, end_line}; {} otherwise.
+    mapped: dict[str, Any] = Field(default_factory=dict)
+    # The merged pull requests that last changed lines of the range, most lines first.
+    prs: list[WhyPr] = Field(default_factory=list)
+    # The runs the caller reads linked to those pull requests (by their `pr_number`), then
+    # those that pushed a range's commit straight to the trunk (`pr_number` 0), each with
+    # its goal, summary, requirements, checks and decisions; and those it sees as presence
+    # (`presence_only`), each with its checks and requirement coverage alone.
+    runs: list[LinkedRun] = Field(default_factory=list)
+    # Up to 5 decisions and constraints of the repository linked to the file.
+    related_decisions: list[CodeDecisionRef] = Field(default_factory=list)
+    # The day of the PR history's oldest merge (ISO-8601); lines last changed before it
+    # name no pull request.
+    pr_history_from: str = ""
+    # Id of this call's trace row; pass it to `code.outcome`.
+    trace_run_id: str = ""
+
+
+class CodeCatchUpInput(_NamedNamespace):
+    """What merged in an area since you last caught up there: the merged pull requests,
+    oldest first and grouped by module, each with its stored review brief's headline, the
+    changed definitions others call most, the runs you can read or see as presence
+    linked to it, its decisions and a summary of those runs' checks. Needs PR history.
+
+    Name exactly one of `path`, `prefix` or `symbol`. A read moves no position: only
+    `remember: true` keeps the newest pull request returned as your position, which a
+    later `since: "last"` starts after. The repository is `repo`, or the code `namespace`
+    the identity names; one whose code namespace you cannot read answers as one that is
+    not indexed."""
+
+    # The repository: owner/name, host/owner/name, a remote URL or a code namespace;
+    # '' reads the code `namespace` the identity names.
+    repo: str = Field(
+        default="",
+        max_length=300,
+        description="owner/name, host/owner/name, a remote URL or a code namespace; "
+        "'' reads `namespace`",
+    )
+    # A file, from the repository's root.
+    path: str = Field(default="", max_length=512, description="a file, from the repository's root")
+    # A folder, from the repository's root; "/" is the whole repository.
+    prefix: str = Field(
+        default="", max_length=512, description="a folder; '/' is the whole repository"
+    )
+    # A symbol: the pull requests that changed a file defining it.
+    symbol: str = Field(
+        default="", max_length=512, description="a symbol; the files that define it are read"
+    )
+    # Where the list starts: `last` (after your position here; the last 30 days when you
+    # have none), a date (YYYY-MM-DD, from its first second) or a date and time (ISO
+    # 8601, UTC unless it names an offset), a `next_since` token (after that pull
+    # request), or a commit of 7 to 40 hex characters (after its commit time).
+    since: str = Field(
+        default="last",
+        max_length=64,
+        description="last | YYYY-MM-DD[THH:MM[:SS]][Z] | a next_since token | a 7-40 hex commit",
+    )
+    # Where it ends: '' (the indexed head), a date (through its last second), a date and
+    # time, or a commit (its commit time).
+    until: str = Field(
+        default="",
+        max_length=64,
+        description="'' = the indexed head; a date, a date and time, or a commit",
+    )
+    # Keep the newest pull request returned as your position here. Set it only when the
+    # person asks to mark the area as read; a read without it moves nothing.
+    remember: bool = Field(
+        default=False,
+        description="true only when the person asks to mark the area as read",
+    )
+    # At most this many pull requests (1-200), the oldest first; more sets `truncated`.
+    limit: int = Field(default=100, ge=1, le=200)
+
+
+class CatchUpCoverage(BaseModel):
+    """What the answer could cover."""
+
+    # `off` while LOOM_CODE_PR_HISTORY_ENABLED is off: nothing is listed.
+    pr_history: Literal["on", "off"] = "off"
+    # Whether the repository is in the code index and you can read its code namespace.
+    indexed: bool = False
+    # The day of the PR history's oldest merge (ISO 8601); '' when it is not known.
+    pr_history_from: str = ""
+    # `off` while LOOM_READ_RECEIPTS_ENABLED is off: no position is kept or read, so
+    # `since: "last"` always reads the default window.
+    receipts: Literal["on", "off"] = "on"
+
+
+class CatchUpChecks(BaseModel):
+    """The checks of the runs you can read or see as presence linked to a pull request."""
+
+    # How many check names last passed, over every listed run.
+    passed: int = 0
+    # How many check names last failed or errored, over every listed run.
+    failed: int = 0
+    # The check names, at most 10.
+    names: list[str] = Field(default_factory=list)
+
+
+class CatchUpCaller(BaseModel):
+    """A definition the pull request changed, with its call sites."""
+
+    # Its qualified name.
+    symbol: str
+    # Its file.
+    path: str
+    # How many call sites it has across the repository.
+    fan_in: int = 0
+
+
+class CatchUpPr(BaseModel):
+    """A merged pull request that changed the area."""
+
+    pr_number: int
+    title: str = ""
+    author: str = ""
+    # When it merged, ISO 8601 UTC.
+    merged_at: str = ""
+    # Its page on GitHub or a Forgejo host; '' on any other server.
+    url: str = ""
+    # The stored review brief's summary of the definitions it changed; '' without a
+    # stored brief (none is built on this read).
+    headline: str = ""
+    # Whether a stored review brief was read for it.
+    brief_stored: bool = False
+    # The changed definitions others call, the most called first, at most 10.
+    callers_changed: list[CatchUpCaller] = Field(default_factory=list)
+    # The runs you can read linked to it, each with its goal, and those you see as
+    # presence (`presence_only`, no goal): at most 5, and 200 over the whole answer.
+    runs: list[LinkedRun] = Field(default_factory=list)
+    # How many more of those runs are linked to it than `runs` lists: past 5 a pull
+    # request, and past 200 in all, those of the highest-numbered pull requests.
+    runs_left_out: int = 0
+    # Up to 5 decisions and constraints: those linked to its files, then those its runs
+    # recorded, each (namespace, key) once.
+    decisions: list[CodeDecisionRef] = Field(default_factory=list)
+    # The checks of its runs.
+    checks: CatchUpChecks = Field(default_factory=CatchUpChecks)
+
+
+class CatchUpGroup(BaseModel):
+    """The pull requests of one module, oldest first."""
+
+    # A folder with a trailing `/`; `/` is the repository's root.
+    module: str
+    prs: list[CatchUpPr]
+
+
+class CodeCatchUpOutput(BaseModel):
+    # Where the list started: `receipt` (your position here), `date` (a date, a time or a
+    # `next_since` token), `commit`, or `default` (the last 30 days: no position of yours
+    # here within the 190 days receipts are kept, or receipts off).
+    since_resolved: Literal["receipt", "date", "commit", "default"] = "default"
+    # The start of the window, ISO 8601 UTC; a pull request merged in that second after
+    # the position's pull request is listed.
+    since_at: str = ""
+    # The end of the window, ISO 8601 UTC; now when it is the indexed head.
+    until_at: str = ""
+    coverage: CatchUpCoverage = Field(default_factory=CatchUpCoverage)
+    # The pull requests by module, the modules by name.
+    groups: list[CatchUpGroup] = Field(default_factory=list)
+    # More pull requests merged in the window than `limit`: the oldest are listed.
+    truncated: bool = False
+    # With `truncated`, the `since` that lists the rest.
+    next_since: str = ""
+    # Whether the newest pull request listed is now your position here.
+    remembered: bool = False
+    # Why it is not: `not_requested` (no `remember`), `receipts_off`, `replicas_behind`
+    # (a replica one release behind cannot erase it yet; run again later),
+    # `nothing_returned` (no pull request listed), `already_past` (your position here is
+    # past it and stays) or `write_failed` (the list is served all the same).
+    remember_cause: Literal[
+        "",
+        "not_requested",
+        "receipts_off",
+        "replicas_behind",
+        "nothing_returned",
+        "already_past",
+        "write_failed",
+    ] = "not_requested"
+    # The parts that could not be read: briefs_unread | runs_unread | checks_unread |
+    # run_decisions_unread | run_decisions_cut | decisions_unread | decision_paths_cut |
+    # symbol_files_cut
+    causes: list[str] = Field(default_factory=list)
+    # The repository's owner/name; '' when it is not indexed.
+    repo: str = ""
+    # The code namespace read; '' when the repository is not indexed.
+    namespace: str = ""
+    # Id of this call's trace row; pass it to `code.outcome`.
+    trace_run_id: str = ""
+
+
 class CodeSymbolHistoryInput(_CodeIdentity):
     """The regression history of one function: the merged PRs that touched it (with
     linked issues, reverts, inline review comments inside its span), and — through the
     tracker namespace bound to this code namespace — which of those diffs name the
     function, their test presence, CI result and first release, the issues traced back
-    to them, and the open issues that name it today. `name` is a qualified symbol or a
-    `path:line`; `symbol_id` wins when given."""
+    to them, and the open issues that name it today. `name` is a qualified symbol, a
+    `path:symbol` or a `path:line`; `symbol_id` wins when given."""
 
-    # A qualified symbol name or `path:line`.
+    # A qualified symbol name, `path:symbol` or `path:line`.
     name: str = Field(default="", max_length=300)
     # An index symbol id; wins over `name`.
     symbol_id: str = Field(default="", max_length=200)
-    # At most this many PR rows (1–60).
-    limit: int = Field(default=15, ge=1, le=60)
+    # At most this many PR rows, newest first (1–120, the PRs the op reads).
+    limit: int = Field(default=15, ge=1, le=PR_WINDOW)
+    # Read the record as it stood at this time (ISO-8601 or `7 days ago`): PRs merged,
+    # review comments left and traced issues opened before it; no open issues. "" = up to
+    # the indexed head.
+    before: str = Field(default="", max_length=40)
     # "name or symbol_id is required" is the handler's check, raised after
     # the namespace gate
 
@@ -589,7 +878,8 @@ class CodeSymbolHistoryInput(_CodeIdentity):
 class CodeSymbolHistoryOutput(BaseModel):
     # history | no_history | unknown
     verdict: str = "unknown"
-    # symbol_unresolved | symbol_ambiguous | tracker_unavailable
+    # symbol_unresolved | symbol_ambiguous | tracker_unavailable | issue_times_unread (with
+    # `before`: the traced issues' opening times were not read, so none is counted)
     causes: list[str] = Field(default_factory=list)
     # Always `lower_bound`: the PRs are those the ledger holds over the definition's file.
     epistemic: str = "lower_bound"
@@ -600,8 +890,9 @@ class CodeSymbolHistoryOutput(BaseModel):
     ambiguous: bool = False
     # With `ambiguous`: up to 20 qualified names to pick from.
     candidates: list[str] = Field(default_factory=list)
-    # newest first: {pr_number, title, author, merged_at, is_revert, is_fix,
-    #  touches_symbol true|named|false|unknown, linked_issues[{number,title,state}],
+    # newest first: {pr_number, title, author, merged_at, merge_sha (when recorded),
+    #  is_revert, is_fix, touches_symbol true|named|false|unknown,
+    #  linked_issues[{number,title,state}],
     #  comments_on_symbol, qa{has_test, ci_result, first_release, caused[], names[]}}
     prs: list[dict[str, Any]] = Field(default_factory=list)
     # inline review comments inside the symbol's span, newest first (≤5)
@@ -611,11 +902,17 @@ class CodeSymbolHistoryOutput(BaseModel):
     # {prs_total, named_prs, fix_prs, named_fix_prs, reverts, caused_issues[],
     #  open_issues_naming, last_touched, oldest_in_window, authors[], note}
     summary: dict[str, Any] = Field(default_factory=dict)
+    # Up to 3 PRs behind named_fix_prs, reverts and caused_issues, strongest first, each
+    # with its title, merge date, kinds and a code.test_gate query for the tests it changed.
+    regression_prs: list[dict[str, Any]] = Field(default_factory=list)
     # The tracker namespace that answered the QA side; "" when none is bound or
     # its read failed.
     tracker_namespace: str = ""
     # True when a tracker is bound but its read failed.
     tracker_unavailable: bool = False
+    # The `before` the record was read under, in UTC (`2024-05-01T12:00:00Z`); "" when it
+    # was read up to the indexed head.
+    before: str = ""
     # Id of this call's trace row; pass it to `code.outcome`. Empty on an unresolved
     # or ambiguous name.
     trace_run_id: str = ""
@@ -628,9 +925,12 @@ class CodeFirstBuildInput(_CodeIdentity):
     sha are exact; otherwise the bases of the runs after the merge are checked on the
     mirror (`git merge-base --is-ancestor`, ≤ 10) for the earliest descendant."""
 
-    # A commit sha, 7–40 hex characters; an abbreviated one is expanded on the mirror.
+    # A commit sha, 7–40 hex characters; an abbreviated one is expanded on the mirror. A
+    # commit outside the indexed head of this namespace, and of every namespace of the
+    # repository the caller may read, answers as a sha the mirror lacks.
     sha: str = Field(default="", max_length=40, pattern=r"^[0-9a-fA-F]{0,40}$")
-    # A merged PR; the ledger supplies its merge commit and time. 0 = use `sha`.
+    # A merged PR; the ledger supplies its merge commit and time. 0 = use `sha`. A PR
+    # merged after the indexed commit answers as one the ledger does not hold.
     pr_number: int = Field(default=0, ge=0)
     # "sha or pr_number" (and the 7-hex floor) is checked by the handler,
     # not a model validator: the namespace gate answers a refused principal
@@ -699,8 +999,17 @@ class CodeHistoryInput(_CodeIdentity):
     # the same reads code.search's history section uses. Takes precedence over name /
     # symbol_id / path.
     numbers: list[int] = Field(default_factory=list, max_length=3)
-    # At most this many PRs (1–20).
-    limit: int = Field(default=5, ge=1, le=20)
+    # At most this many PRs (1–50).
+    limit: int = Field(default=5, ge=1, le=pr_reviews.MAX_PRS)
+    offset: int = Field(
+        default=0,
+        ge=0,
+        le=10_000,
+        description=(
+            "Skip this many of the newest PRs (path / symbol lookups, at most 10,000); a ledger"
+            " change between pages can shift a row."
+        ),
+    )
     # Each PR row carries up to this many human inline review comments on the queried
     # file(s), newest first, plus `review_count` (the PR's total there); 0 omits both.
     # Path / symbol lookups only.
@@ -711,10 +1020,25 @@ class CodeHistoryInput(_CodeIdentity):
         description="review comments per PR row on the queried file (0 = none)",
     )
 
+    @model_validator(mode="after")
+    def _offset_pages_a_path(self) -> CodeHistoryInput:
+        if self.numbers and self.offset:
+            raise ValueError(
+                "offset pages a path or symbol lookup; a numbers lookup answers in one page"
+                " of up to `limit` PRs, so raise limit instead"
+            )
+        return self
+
 
 class CodeHistoryOutput(BaseModel):
     # Merged PRs, newest first: {pr_number, title, author, merged_at, labels, body_excerpt}
     # plus `reviews` / `review_count` when asked; number lookups return the history rows.
+    # Each row has `runs`: up to 5 runs linked to the PR in namespaces the caller reads,
+    # ordered by start, each {run_id, namespace, pr_number, agent, client, started_by,
+    # started_at, outcome, presence_only, link_source, goal (its first 200 characters)},
+    # and those the caller sees as presence (`presence_only`: no agent or goal);
+    # [] for a token narrowed below the namespace, for a namespace with no repository
+    # configured, and on every row when the read failed (`degraded` names `runs_unread`).
     prs: list[dict[str, Any]]
     # The files the PRs were read for; for number lookups, the files the returned PRs touched.
     paths: list[str]

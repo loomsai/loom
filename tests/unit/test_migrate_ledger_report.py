@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from server.core.schema import migrate as _migrate
+from server.core.schema.replicated_mergetree import LEDGER_ENGINE_SQL
 from server.core.schema.vector_codec_ddl import CODEC_SETTINGS_SQL
 
 
@@ -22,12 +23,17 @@ class _Result:
 class _CH:
     """Fake client: a ledger, read-only otherwise."""
 
-    def __init__(self, ledger: dict[str, str]) -> None:
+    def __init__(self, ledger: dict[str, str], engine: str = "ReplacingMergeTree") -> None:
+        self.engine = engine
         self.ledger = ledger
         self.commands: list[str] = []
         self.inserts: list[tuple] = []
 
     def query(self, sql: str, *a, **k):
+        if sql == LEDGER_ENGINE_SQL:
+            return _Result([(self.engine,)])
+        if "system.databases" in sql:
+            return _Result([("loom", "Replicated"), ("loom_telemetry", "Atomic")])
         if "WHERE filename" in sql:  # the _record belt: not recorded yet
             return _Result([])
         if "_migrations" in sql:
@@ -160,6 +166,51 @@ def test_status_prints_the_report_and_honours_strict(monkeypatch, mig_dir: Path,
     out = capsys.readouterr().out
     assert "⚠ ledger-only: 999_gone.sql" in out and "[ ] 020_pending.sql" in out
     assert _main(monkeypatch, ch, mig_dir, "--status", "--strict") == 1
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_apply_reports_engine_conflict_even_without_pending_files(
+    monkeypatch, mig_dir, capsys, pending
+):
+    from server.settings import settings
+
+    files = _files(mig_dir)
+    applied = files[:-1] if pending else files
+    ch = _CH({f.name: _sha(f.read_text()) for f in applied}, engine="ReplicatedReplacingMergeTree")
+    monkeypatch.setattr(settings, "ch_replicated_mergetree", False)
+
+    assert _main(monkeypatch, ch, mig_dir) == 1
+    output = capsys.readouterr()
+    assert "LOOM_CH_REPLICATED_MERGETREE=False" in output.err
+    assert "ReplicatedReplacingMergeTree" in output.err
+    assert "no pending migrations" not in output.out
+    assert ch.commands == [] and ch.inserts == []
+
+
+def test_replicated_ledger_checks_telemetry_without_pending_files(monkeypatch, mig_dir, capsys):
+    from server.settings import settings
+
+    ch = _CH(
+        {f.name: _sha(f.read_text()) for f in _files(mig_dir)},
+        engine="ReplicatedReplacingMergeTree",
+    )
+    monkeypatch.setattr(settings, "ch_replicated_mergetree", None)
+    assert _main(monkeypatch, ch, mig_dir) == 1
+    assert "loom_telemetry to use ENGINE = Replicated" in capsys.readouterr().err
+    assert ch.commands == [] and ch.inserts == []
+
+
+@pytest.mark.parametrize("mode", ["--status", "--dry-run"])
+def test_read_only_modes_allow_inspecting_conflicting_engine(monkeypatch, mig_dir, mode):
+    from server.settings import settings
+
+    ch = _CH(
+        {f.name: _sha(f.read_text()) for f in _files(mig_dir)},
+        engine="ReplicatedReplacingMergeTree",
+    )
+    monkeypatch.setattr(settings, "ch_replicated_mergetree", False)
+    assert _main(monkeypatch, ch, mig_dir, mode) == 0
+    assert ch.commands == [] and ch.inserts == []
 
 
 def test_apply_path_is_unchanged_by_the_report(monkeypatch, mig_dir: Path, capsys) -> None:
@@ -335,6 +386,36 @@ def test_a_baselined_file_is_recorded_without_running(tmp_path, monkeypatch) -> 
         _CH(), [base], dry=False, lease=None, baselined=frozenset({"005_base.sql"})
     )
     assert rc == 0 and recorded == ["005_base.sql"]
+
+
+@pytest.mark.parametrize("kind", ["baselined", "renamed"])
+def test_a_file_recorded_without_running_stops_the_run_when_its_ledger_row_fails(
+    tmp_path, monkeypatch, capsys, kind
+) -> None:
+    """Its ledger row is its whole apply: a failure there stops the run like a failed
+    statement does, exit 1 with the file named, for the boot's refusal too."""
+    files = _write(tmp_path, [("005_base.sql", "SELECT 1;"), ("006_next.sql", "SELECT 1;")])
+    ran: list[str] = []
+
+    def record(ch, name, cs) -> None:
+        raise RuntimeError("Code: 241. MEMORY_LIMIT_EXCEEDED")
+
+    monkeypatch.setattr(_migrate, "FAILED_MIGRATION", "")
+    monkeypatch.setattr(_migrate, "_record", record)
+    monkeypatch.setattr(_migrate, "_run_file", lambda ch, f, **kw: ran.append(f.name))
+    monkeypatch.setattr(_migrate, "_nlp_available", lambda ch: False)
+    monkeypatch.setattr(_migrate, "_codec_settings", lambda ch: _migrate.NO_CODEC)
+    monkeypatch.setattr(_migrate, "_sync_settings_accepted", lambda ch: frozenset())
+    monkeypatch.setattr(_migrate, "_dimensions_setting_known", lambda ch: False)
+    rc = _migrate._apply_pending(
+        object(),  # type: ignore[arg-type]
+        files,
+        dry=False,
+        lease=None,
+        **{kind: frozenset({"005_base.sql"})},
+    )
+    assert rc == 1 and _migrate.FAILED_MIGRATION == "005_base.sql" and ran == []
+    assert "✗ 005_base.sql: RuntimeError: Code: 241" in capsys.readouterr().err
 
 
 def test_schema_status_does_not_call_a_covered_baseline_pending() -> None:

@@ -150,7 +150,7 @@ async def test_remote_branches_names_default_suggested_indexed_and_cap(monkeypat
     monkeypatch.setattr(reg, "remote_branches", _remote)
     monkeypatch.setattr(reg, "refresh_db_repos", _refresh)
     monkeypatch.setattr(reg, "active_count", _count)
-    monkeypatch.setattr("server.auth.authz.row_in_scope", _readable)
+    monkeypatch.setattr("server.auth.authz.row_reach", _readable)
     monkeypatch.setattr(
         repos,
         "configured_repos",

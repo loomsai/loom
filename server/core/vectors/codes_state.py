@@ -202,8 +202,8 @@ async def refuse_width(table: str, dim: int) -> None:
 
 
 def _refresh_ahead() -> None:
-    """Start a background probe once the reading is REFRESH_AHEAD_S old, unless
-    one started since then (in flight, or failed: retried no more often)."""
+    """Start a background probe once the reading is REFRESH_AHEAD_S old, unless one
+    started on this loop since then (in flight, or failed: retried no more often)."""
     probed_at = _state.probed_at
     if _state.ch is not None and probed_at is not None:
         if time.monotonic() - probed_at >= REFRESH_AHEAD_S:
@@ -256,9 +256,9 @@ async def _refuse_if(mismatch: Callable[[], tuple[str, int, int] | None]) -> Non
 async def _reading_since(t: float) -> bool:
     """Wait for a reading whose probe started at or after monotonic time `t`:
     the current one, the probe in flight, or a new one; concurrent writers wait
-    on one probe, and a probe that failed since `t` is not retried. False when
-    no such reading came. A process
-    with no client has only the reading it was given."""
+    on one probe, and a probe that failed on this loop since `t` is not retried.
+    False when no such reading came. A process with no client has only the
+    reading it was given."""
     if _state.ch is None:
         return True
     if _state.probed_at is None or _state.probed_at < t:
@@ -362,21 +362,33 @@ def _maybe_refresh() -> None:
     now = time.monotonic()
     if _state.ch is None or (_state.probed_at is not None and now - _state.probed_at < _ttl()):
         return
-    # a probe started within a TTL: in flight, or failed lately
-    if _state.refresh_started is not None and now - _state.refresh_started < _ttl():
-        return
     try:
-        asyncio.get_running_loop()
+        loop = asyncio.get_running_loop()
     except RuntimeError:
+        return
+    # a probe of this loop started within a TTL: in flight, or failed lately
+    refresh, started = _state.refresh, _state.refresh_started
+    if (
+        refresh is not None
+        and refresh.get_loop() is loop
+        and started is not None
+        and now - started < _ttl()
+    ):
         return
     _start_refresh(since=now)
 
 
 def _start_refresh(*, since: float) -> asyncio.Task[Any]:
-    """The latest probe when it started at or after `since` (in flight, done or
-    failed), else a new one."""
+    """The latest probe when it started at or after `since` on this loop (in flight,
+    done or failed), else a new one. A probe of another loop is never handed out: a
+    loop that closed cancelled it, and awaiting it would cancel the caller."""
     refresh = _state.refresh
-    if refresh is None or _state.refresh_started is None or _state.refresh_started < since:
+    if (
+        refresh is None
+        or refresh.get_loop() is not asyncio.get_running_loop()
+        or _state.refresh_started is None
+        or _state.refresh_started < since
+    ):
         from server.core.background import detached_task, register_deferred_task
 
         _state.refresh_started = time.monotonic()

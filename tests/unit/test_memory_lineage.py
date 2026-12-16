@@ -68,6 +68,7 @@ async def test_auto_promoted_no_candidate_match(
     from server.insights.store import audit as audit_repo
     from server.memory.api.models_graph import MemoryLineageInput
     from server.memory.app.dedup import handle_memory_lineage
+    from server.memory.store import learnings as learnings_repo
     from server.memory.store import shared as shared_repo
 
     promo_event = uuid.uuid4()
@@ -92,7 +93,7 @@ async def test_auto_promoted_no_candidate_match(
         return None
 
     monkeypatch.setattr(shared_repo, "fetch_shared", fake_fetch_shared)
-    monkeypatch.setattr(shared_repo, "find_candidate_for_promotion", fake_find_candidate)
+    monkeypatch.setattr(learnings_repo, "find_candidate_for_promotion", fake_find_candidate)
     monkeypatch.setattr(audit_repo, "list_by_request_id", fake_audit)
 
     out = await handle_memory_lineage(
@@ -167,11 +168,7 @@ async def test_reviewer_promoted_with_exact_candidate_match(
         }
 
     monkeypatch.setattr(shared_repo, "fetch_shared", fake_fetch_shared)
-    monkeypatch.setattr(
-        shared_repo,
-        "find_candidate_for_promotion",
-        fake_find_by_window,
-    )
+    monkeypatch.setattr(learnings_repo, "find_candidate_for_promotion", fake_find_by_window)
     monkeypatch.setattr(learnings_repo, "find_candidate", fake_find_candidate)
     monkeypatch.setattr(audit_repo, "list_by_request_id", fake_audit)
 
@@ -207,6 +204,7 @@ async def test_reviewer_promoted_with_inferred_candidate(
     from server.insights.store import audit as audit_repo
     from server.memory.api.models_graph import MemoryLineageInput
     from server.memory.app.dedup import handle_memory_lineage
+    from server.memory.store import learnings as learnings_repo
     from server.memory.store import shared as shared_repo
 
     promo_event = uuid.uuid4()
@@ -251,7 +249,7 @@ async def test_reviewer_promoted_with_inferred_candidate(
         }
 
     monkeypatch.setattr(shared_repo, "fetch_shared", fake_fetch_shared)
-    monkeypatch.setattr(shared_repo, "find_candidate_for_promotion", fake_find_candidate)
+    monkeypatch.setattr(learnings_repo, "find_candidate_for_promotion", fake_find_candidate)
     monkeypatch.setattr(audit_repo, "list_by_request_id", fake_audit)
 
     out = await handle_memory_lineage(
@@ -333,6 +331,36 @@ async def test_tombstoned_target_returns_found_false(
 
 
 @pytest.mark.asyncio
+async def test_a_moved_row_answers_its_trace_without_the_move_marker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A memory-only row a move wrote serves the trace its writer stored, which a write
+    accepts back."""
+    from server.memory.api.models_graph import MemoryLineageInput
+    from server.memory.app.dedup import handle_memory_lineage
+    from server.memory.domain.delete_marks import caller_trace, move_trace
+    from server.memory.store import shared as shared_repo
+
+    async def fake_fetch_shared(*_a, **_kw):
+        return None
+
+    monkeypatch.setattr(shared_repo, "fetch_shared", fake_fetch_shared)
+    moved = move_trace("observed://runbook", str(uuid.uuid4()), "facts/old")
+    _stub_memory_tag_lookup(
+        monkeypatch,
+        row={"tags": [], "created_at": datetime(2026, 5, 18), "source_trace": moved},
+    )
+
+    out = await handle_memory_lineage(
+        MemoryLineageInput(
+            org="clickhouse", namespace="finance", agent="reviewer", memory_key="facts/new"
+        )
+    )
+    assert out.found is True
+    assert caller_trace(out.source_trace) == "observed://runbook"
+
+
+@pytest.mark.asyncio
 async def test_malformed_supporter_tuples_skipped(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -379,6 +407,7 @@ async def test_review_path_with_no_candidate_match_still_succeeds(
     from server.insights.store import audit as audit_repo
     from server.memory.api.models_graph import MemoryLineageInput
     from server.memory.app.dedup import handle_memory_lineage
+    from server.memory.store import learnings as learnings_repo
     from server.memory.store import shared as shared_repo
 
     promo_event = uuid.uuid4()
@@ -394,7 +423,7 @@ async def test_review_path_with_no_candidate_match_still_succeeds(
         return None
 
     monkeypatch.setattr(shared_repo, "fetch_shared", fake_fetch_shared)
-    monkeypatch.setattr(shared_repo, "find_candidate_for_promotion", fake_find_candidate)
+    monkeypatch.setattr(learnings_repo, "find_candidate_for_promotion", fake_find_candidate)
     monkeypatch.setattr(audit_repo, "list_by_request_id", fake_audit)
 
     out = await handle_memory_lineage(

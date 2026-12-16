@@ -1,8 +1,8 @@
 """LOOM_DEFAULT_NAMESPACE — the auth-disabled default namespace.
 
 The setting feeds three consumers: the dashboard's boot snippet
-(window.__LOOM_DEFAULT_NAMESPACE, which the SPA's auth-off identity
-synthesis reads as the one namespace that mode serves), the auth-off
+(window.__LOOM_DEFAULT_NAMESPACE, the namespace the SPA opens by default
+with auth off), the auth-off
 `loom.namespaces` bootstrap (provisioned like a real account: row + admin
 grant for the single-user subject), and the MCP/SDK caller-default
 resolver (`_caller_defaults`), which must land agent writes in the same
@@ -87,6 +87,22 @@ def test_invalid_name_warns_but_boots_when_auth_on(  # type: ignore[no-untyped-d
         s = Settings(_env_file=None)
     assert s.default_namespace == "Team_Alpha"  # kept verbatim, mode ignores it
     assert any("LOOM_DEFAULT_NAMESPACE" in r.getMessage() for r in caplog.records)
+
+
+def test_a_live_check_does_not_warn_again(monkeypatch, caplog) -> None:  # type: ignore[no-untyped-def]
+    """The load warned: a live setting check, every refresh of every process, says nothing."""
+    import logging
+
+    from server.settings import Settings
+
+    monkeypatch.setenv("LOOM_AUTH_REQUIRED", "true")
+    monkeypatch.setenv("LOOM_DEFAULT_NAMESPACE", "Team_Alpha")
+    with caplog.at_level(logging.WARNING, logger="server.settings"):
+        loaded = Settings(_env_file=None)
+        assert len(caplog.records) == 1
+        caplog.clear()
+        checked = Settings.validated(loaded.model_dump())
+    assert checked.default_namespace == "Team_Alpha" and not caplog.records
 
 
 @pytest.mark.parametrize(
@@ -352,8 +368,8 @@ async def test_warning_scan_failure_does_not_unset_cache(  # type: ignore[no-unt
 async def test_bootstrap_warns_about_stranded_namespaces_on_insert(  # type: ignore[no-untyped-def]
     bootstrap, monkeypatch, caplog
 ) -> None:
-    """Renaming the default strands the old namespace's data: reachable by
-    SDK/MCP, invisible in the dashboard. Say so on the boot that (re)provisions the row —
+    """Renaming the default moves where calls that name no namespace land, away from the
+    old namespace's data. Say so on the boot that (re)provisions the row —
     exactly when the operator who changed the setting is watching."""
     import logging
 
@@ -410,15 +426,21 @@ async def test_mcp_defaults_use_default_namespace_in_single_user(  # type: ignor
 ) -> None:
     """The blocking gap: an auth-off MCP/SDK caller must land in the SAME
     namespace the dashboard serves — not `personal-you`, and not a stale
-    `loom.user_state` row left by an old click in the namespace picker (no DB lookup at
-    all: get_client raising proves the resolution is static)."""
+    `loom.user_state` row left by an old click in the namespace picker. The one read
+    the resolution makes is the directory's soft-deleted namespaces, stubbed here with
+    none deleted; get_client raising proves it makes no other."""
+    import server.identity.app.namespace_kinds as nk
     from server.settings import settings
     from server.transport.mcp_identity import _caller_defaults
 
     def _boom() -> None:
-        raise AssertionError("single-user resolution must not touch ClickHouse")
+        raise AssertionError("single-user resolution reads nothing but the directory")
+
+    async def _none_deleted(org: str) -> frozenset[str]:
+        return frozenset()
 
     monkeypatch.setattr("server.core.ch.get_client", _boom)
+    monkeypatch.setattr(nk, "deleted", _none_deleted)
     with (
         patch.object(settings, "auth_required", False),
         patch.object(settings, "identity_provider", ""),

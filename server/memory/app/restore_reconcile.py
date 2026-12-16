@@ -17,6 +17,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
+from server.core import org_registry
 from server.memory.store import pg_memory
 from server.memory.store import redaction as redaction_store
 
@@ -76,16 +77,21 @@ async def publish_held(*, batch: int = 200, passes: int = 1000) -> int:
     """Release what the holds held and publish every memory delivery due, as the delivery
     worker would (none runs during a reconcile); returns the revisions published. Stops
     when a pass claims nothing, or after `passes`: a delivery ClickHouse keeps refusing
-    parks after its attempts and is reported by health."""
+    parks after its attempts and is reported by health. An org that is not active keeps
+    its deliveries owed: the delivery worker publishes them once it is, and a registry
+    that cannot be read ends the command (503) before a claim."""
     from server.memory.app.pg_delivery import publish_claims
 
     await pg_memory.release_held()
     published = 0
     for _ in range(passes):
-        claims = await pg_memory.claim_due(batch)
+        refused = await org_registry.work_refused()
+        if refused is None:  # a shut cell gate: nothing may be taken
+            return published
+        claims = await pg_memory.claim_due(batch, refused=refused)
         if not claims:
             return published
-        published += (await publish_claims(claims, worker=False))[0]
+        published += (await publish_claims(claims, refused=refused, worker=False))[0]
     log.warning("loom reconcile: memory deliveries still due after %d passes", passes)
     return published
 

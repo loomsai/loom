@@ -3,7 +3,7 @@ committed one, and every shape passes the ClickHouse analyzer.
 
 Run from the repo root with LOOM_CH_* pointing at a migrated ClickHouse
 (the CI integration job's service; locally a throwaway CI-image container
-with `python -m server.core.schema.migrate` applied — see tests/analyzer/README.md):
+with `python -m server.cli migrate` applied — see tests/analyzer/README.md):
 
     pytest tests/analyzer -q
 
@@ -98,7 +98,7 @@ def _require_migrated(ch_client) -> None:
     msg = (
         f"ClickHouse at {corpus.target_label()} lacks {len(pending)} of the repo's migrations "
         f"({pending[0]} … {pending[-1]}); the corpus checks against a migrated database — "
-        "point LOOM_CH_* at one or run `python -m server.core.schema.migrate` (tests/analyzer/README.md)"
+        "point LOOM_CH_* at one or run `python -m server.cli migrate` (tests/analyzer/README.md)"
     )
     if os.environ.get("CI"):
         pytest.fail(msg)

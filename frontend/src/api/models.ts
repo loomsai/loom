@@ -1,9 +1,13 @@
 import { getJson, post } from "../api";
 
 export type LlmProvider = "openai" | "anthropic" | "bedrock";
-export type EmbeddingProvider = "openai" | "gemini" | "compatible" | "bedrock";
+// `local` runs a model on the server's CPU, with no key.
+export const EMBEDDING_PROVIDERS = ["openai", "gemini", "compatible", "bedrock", "local"] as const;
+export type EmbeddingProvider = (typeof EMBEDDING_PROVIDERS)[number];
+export const isEmbeddingProvider = (p: string): p is EmbeddingProvider =>
+  (EMBEDDING_PROVIDERS as readonly string[]).includes(p);
 export type ModelProvider = LlmProvider | EmbeddingProvider;
-export type ModelKeyProvider = Exclude<ModelProvider, "bedrock">;
+export type ModelKeyProvider = Exclude<ModelProvider, "bedrock" | "local">;
 
 export const MODEL_JOBS = {
   llm_fallback_model: "Fallback model (optional)",
@@ -19,6 +23,7 @@ export const MODEL_JOBS = {
   code_search_concept_expand_model: "Concept expansion (optional)",
   code_bisect_llm_rerank_model: "Change-history ranking",
   code_summary_model: "Code summaries",
+  code_draft_doc_model: "Code document purposes",
   tracker_dupcheck_rerank_model: "Duplicate ranking",
   tracker_dupcheck_judge_model: "Duplicate judging",
   retrieval_judge_model: "Retrieval judging",
@@ -85,3 +90,5 @@ export const resetModelConfiguration = (expected_version: string) =>
   post<ModelSaveResult>("/v1/admin/models/reset", { expected_version });
 export const retryModelConfiguration = (config_id: string) =>
   post<ModelSaveResult>("/v1/admin/models/retry", { config_id });
+export const discardModelConfiguration = (config_id: string) =>
+  post<ModelSaveResult>("/v1/admin/models/discard", { config_id });

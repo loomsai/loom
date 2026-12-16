@@ -124,6 +124,10 @@ def test_wire_hit_without_tags_round_trips_through_a_parked_page() -> None:
 # --------------------------------------------------------------------- fill
 
 
+# The writer of the one live row of a key the point read finds.
+_WRITER = {"agent": "a", "user_id": "-", "session_id": "-"}
+
+
 class _FillCH:
     def __init__(self, rows: list[dict[str, Any]]) -> None:
         self.calls: list[tuple[str, dict[str, Any]]] = []
@@ -143,7 +147,7 @@ async def test_fill_is_a_no_op_when_not_asked(monkeypatch: pytest.MonkeyPatch) -
     from server.memory.app import search_tag_filter as tag_belt  # the tag read lives here
     from server.memory.app.search import payload as mod
 
-    ch = _FillCH([{"namespace": "n", "memory_key": "k", "tags": ["x"]}])
+    ch = _FillCH([{**_WRITER, "namespace": "n", "memory_key": "k", "tags": ["x"]}])
     monkeypatch.setattr(tag_belt, "get_client", lambda: ch)
     hits = [_wire("k")]
     assert await mod._fill_hit_tags(hits, _inp()) == 0
@@ -159,7 +163,9 @@ async def test_fill_point_reads_only_the_gaps_and_blanks_the_rest(
     from server.memory.app import search_tag_filter as tag_belt  # the tag read lives here
     from server.memory.app.search import payload as mod
 
-    ch = _FillCH([{"namespace": "n", "memory_key": "lex", "tags": ["kind:lesson", "source:pin"]}])
+    ch = _FillCH(
+        [{**_WRITER, "namespace": "n", "memory_key": "lex", "tags": ["kind:lesson", "source:pin"]}]
+    )
     monkeypatch.setattr(tag_belt, "get_client", lambda: ch)
     dense = _wire("dense", tags=["subsystem:Backups"])  # the leg already carried them
     lex = _wire("lex")  # lexical-leg hit: the leg does not select tags
@@ -179,6 +185,9 @@ async def test_fill_point_reads_only_the_gaps_and_blanks_the_rest(
     assert params["nss"] == ["n"]
     assert dense.tags == ["subsystem:Backups"]
     assert lex.tags == ["kind:lesson", "source:pin"]
+    # The read stamps what it found as the row's tags, and nothing on a key it missed:
+    # a scope check reads `gone` as unread, not as unscoped.
+    assert lex._row_tags == ("kind:lesson", "source:pin") and missed._row_tags is None
     assert chunk.tags == [] and digest.tags == []  # asked → the key is present, empty
     for h in hits:
         assert "tags" in h.model_dump(mode="json")
@@ -198,4 +207,5 @@ async def test_fill_fails_open(monkeypatch: pytest.MonkeyPatch) -> None:
     work: dict[str, int] = {}
     assert await mod._fill_hit_tags(hits, _inp(include_tags=True), work=work) == 0
     assert hits[0].tags == []  # asked, unreadable: present and empty, never a failed search
+    assert hits[0]._row_tags is None  # ... with nothing stamped as the row's tags
     assert work == {"tags_unread": 1}  # ... and counted as not read

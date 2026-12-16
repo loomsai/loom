@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from server.knowledge.domain.live_chunks import LIVE_CHUNK_SQL
+from server.knowledge.domain.live_chunks import live_chunk_sql
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "sdk" / "python"))
@@ -34,7 +34,7 @@ def _live_chunk_count(ch_client, ns: str, source_uri: str) -> int:
         SELECT count() FROM loom.chunks
         WHERE org = {org:String} AND namespace = {ns:String}
           AND source_uri = {su:String} AND """
-        + LIVE_CHUNK_SQL
+        + live_chunk_sql(namespace="ns")
         + """
         """,
         parameters={"org": ORG, "ns": ns, "su": source_uri},
@@ -141,6 +141,41 @@ async def test_delete_isolates_other_source_uris(
 
     assert _live_chunk_count(ch_client, ns, src_a) == 0
     assert _live_chunk_count(ch_client, ns, src_b) == 1
+
+
+@pytest.mark.asyncio
+async def test_delete_in_one_namespace_leaves_the_same_address_in_another(
+    control_plane_url: str,
+    ch_client,
+) -> None:
+    """One address holds a document in two namespaces and is deleted in one. Fails when
+    the other namespace's search, list or get loses the document (a retired ingestion
+    read across namespaces), or when the deleted one still serves it."""
+    from loom import Agent
+
+    tail = uuid.uuid4().hex[:6]
+    kept, deleted = f"kd-kept-{tail}", f"kd-gone-{tail}"
+    src = f"doc://shared-address-{tail}"
+
+    async with (
+        Agent(org=ORG, namespace=kept, agent="w", base_url=control_plane_url) as a,
+        Agent(org=ORG, namespace=deleted, agent="w", base_url=control_plane_url) as b,
+    ):
+        await a.knowledge.add(content="teal walruses are unusual", source_uri=src, title="t")
+        await b.knowledge.add(content="teal walruses are unusual", source_uri=src, title="t")
+        await b.knowledge.delete(src)
+
+        assert {h.source_uri for h in await a.knowledge.search("teal walruses", top_k=10)} == {src}
+        assert await b.knowledge.search("teal walruses", top_k=10) == []
+        listed = await a.knowledge.list()
+        assert [(d["source_uri"], d["chunk_count"]) for d in listed["rows"]] == [(src, 1)]
+        assert (await b.knowledge.list())["rows"] == []
+        got = await a.knowledge.get(src)
+        assert got is not None and got["content"] == "teal walruses are unusual"
+        assert await b.knowledge.get(src) is None
+
+    assert _live_chunk_count(ch_client, kept, src) == 1
+    assert _live_chunk_count(ch_client, deleted, src) == 0
 
 
 @pytest.mark.asyncio

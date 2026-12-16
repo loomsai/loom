@@ -1,0 +1,6 @@
+-- No statement: this file raises the build's schema version past the first build whose
+-- processes run the org registry gate on a cell (`server.core.org_registry`, Postgres
+-- migration 022). A writer of loom.orgs, and the switch that makes the registry required,
+-- wait until every live replica reports this version or later
+-- (`instances.every_live_replica_at(org_registry.GATE_MIGRATION)`), so no process that
+-- ignores an org's state or registration still serves.

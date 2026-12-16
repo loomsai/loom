@@ -240,7 +240,7 @@ describe("TopLevelPlaces, below the documents", () => {
     expect(within(shared).getByRole("link", { name: "Research" }).parentElement?.textContent).toBe("ResearchViewer");
     expect(within(shared).getByText("in Library")).toBeInTheDocument();
     expect(within(shared).getByText("inside a collection you can't open")).toBeInTheDocument();
-    expect(within(shared).getByText("in … › Mid")).toBeInTheDocument();
+    expect(within(shared).getByRole("link", { name: "Deep" }).parentElement?.textContent).toBe("DeepViewerin … / Mid");
     expect(within(shared).queryByRole("link", { name: "Ops" })).toBeNull();
     const own = screen.getByRole("region", { name: /^Collections/ });
     // Shared as admin under a parent the caller cannot read: its place is said too.

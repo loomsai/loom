@@ -1,11 +1,11 @@
 {
  "setup": {
   "host": "one shared host, 32 cores, 61 GB RAM; other workloads ran beside it (1-minute load 13 to 224, recorded per op)",
-  "clickhouse": "26.10, max_server_memory_usage 12 GiB",
+  "clickhouse": "26.10, max_server_memory_usage 12 GiB (the publication runs: as their setup says)",
   "postgres": "16, no standby, shared_buffers 2 GB",
   "embedder": "fake-ngram-3072 (two 3072-dimension BFloat16 vectors per embedding row)",
-  "server": "one uvicorn process from source, background workers off",
-  "load": "bench/scale_load.py load-ch / load-pg; 2.4 versions per key; created_at over 360 days, 13 monthly partitions",
+  "server": "one uvicorn process from source, background workers off (the publication runs: as their setup says)",
+  "load": "bench/scale_load.py load-ch / load-pg; 2.4 versions per key; created_at over 360 days, 13 monthly partitions (the publication runs: as their setup says)",
   "shapes": {
    "single": "one org, one namespace, one agent, user '-'",
    "zipf": "10,000 namespaces over 1,000 orgs, Zipf exponent 1, 4 agents and 100 users per namespace"
@@ -2291,6 +2291,1928 @@
    },
    "host_load_1m": 99.0,
    "setup": "2 servers x 2 web workers, Postgres authority, ClickHouse capped at 4 GiB, empty org scale-fleet; open loop, at most 512 writes in flight",
+   "build": "not recorded"
+  },
+  "publication_fleet_1_processes": {
+   "servers": 1,
+   "rate": 8.0,
+   "max_in_flight": 512,
+   "seconds": 120.4,
+   "offered_rate": 8.0,
+   "not_sent_at_cap": 0,
+   "served_rate": 8.0,
+   "writes": {
+    "n": 960,
+    "p50_ms": 124.9,
+    "p99_ms": 501.1,
+    "mean_ms": 157.2,
+    "errors": {}
+   },
+   "part_rates": {
+    "entity_edge_rows": {
+     "new_parts_per_s": 7.94,
+     "merges_per_s": 1.64,
+     "parts_merged_per_s": 9.57
+    },
+    "memory_doc_stats": {
+     "new_parts_per_s": 0.91,
+     "merges_per_s": 0.73,
+     "parts_merged_per_s": 1.66
+    },
+    "subject_last_seen": {
+     "new_parts_per_s": 0.02,
+     "merges_per_s": 0.01,
+     "parts_merged_per_s": 0.04
+    },
+    "memory_code_link_queue": {
+     "new_parts_per_s": 4.84,
+     "merges_per_s": 4.37,
+     "parts_merged_per_s": 9.2
+    },
+    "code_index_state": {
+     "new_parts_per_s": 0.02,
+     "merges_per_s": 0.01,
+     "parts_merged_per_s": 0.04
+    },
+    "audit_log": {
+     "new_parts_per_s": 12.39,
+     "merges_per_s": 2.52,
+     "parts_merged_per_s": 14.93
+    },
+    "memory_term_freq": {
+     "new_parts_per_s": 0.91,
+     "merges_per_s": 0.18,
+     "parts_merged_per_s": 1.1
+    },
+    "namespace_write_marks": {
+     "new_parts_per_s": 0.25,
+     "merges_per_s": 0.05,
+     "parts_merged_per_s": 0.3
+    },
+    "carry_acks": {
+     "new_parts_per_s": 0.27,
+     "merges_per_s": 0.05,
+     "parts_merged_per_s": 0.3
+    },
+    "_provider_participants": {
+     "new_parts_per_s": 0.2,
+     "merges_per_s": 0.04,
+     "parts_merged_per_s": 0.25
+    },
+    "entity_canonical_map": {
+     "new_parts_per_s": 7.94,
+     "merges_per_s": 1.48,
+     "parts_merged_per_s": 9.39
+    },
+    "worker_status": {
+     "new_parts_per_s": 0.07,
+     "merges_per_s": 0.02,
+     "parts_merged_per_s": 0.1
+    },
+    "memory": {
+     "new_parts_per_s": 4.84,
+     "merges_per_s": 0.98,
+     "parts_merged_per_s": 5.85
+    },
+    "agent_events": {
+     "new_parts_per_s": 7.62,
+     "merges_per_s": 5.17,
+     "parts_merged_per_s": 12.76
+    },
+    "memory_drops": {
+     "new_parts_per_s": 0.02,
+     "merges_per_s": 0.01,
+     "parts_merged_per_s": 0.04
+    },
+    "entity_edges": {
+     "new_parts_per_s": 5.9,
+     "merges_per_s": 2.54,
+     "parts_merged_per_s": 8.43
+    },
+    "entity_degree": {
+     "new_parts_per_s": 5.9,
+     "merges_per_s": 1.18,
+     "parts_merged_per_s": 7.08
+    },
+    "agent_cost_rollup_daily": {
+     "new_parts_per_s": 0.02,
+     "merges_per_s": 0.0,
+     "parts_merged_per_s": 0.0
+    },
+    "memory_versions": {
+     "new_parts_per_s": 4.83,
+     "merges_per_s": 0.97,
+     "parts_merged_per_s": 5.8
+    },
+    "entity_edge_memories": {
+     "new_parts_per_s": 5.85,
+     "merges_per_s": 2.66,
+     "parts_merged_per_s": 8.54
+    },
+    "memory_embeddings": {
+     "new_parts_per_s": 4.83,
+     "merges_per_s": 1.0,
+     "parts_merged_per_s": 5.82
+    }
+   },
+   "backlog": {
+    "_migrations": {
+     "active_before": 2,
+     "active_after": 2,
+     "max_in_partition": 2,
+     "max_merges": 0
+    },
+    "_provider_participants": {
+     "active_before": 4,
+     "active_after": 4,
+     "max_in_partition": 5,
+     "max_merges": 0
+    },
+    "acl_versions": {
+     "active_before": 1,
+     "active_after": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "agent_cost_rollup_daily": {
+     "active_before": 3,
+     "active_after": 5,
+     "max_in_partition": 5,
+     "max_merges": 0
+    },
+    "agent_events": {
+     "active_before": 3,
+     "active_after": 6,
+     "max_in_partition": 7,
+     "max_merges": 1
+    },
+    "analysis_canary": {
+     "active_before": 1,
+     "active_after": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "analysis_secrets": {
+     "active_before": 1,
+     "active_after": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "audit_checkpoints": {
+     "active_before": 1,
+     "active_after": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "audit_log": {
+     "active_before": 7,
+     "active_after": 5,
+     "max_in_partition": 8,
+     "max_merges": 1
+    },
+    "carry_acks": {
+     "active_before": 1,
+     "active_after": 1,
+     "max_in_partition": 5,
+     "max_merges": 0
+    },
+    "code_index_state": {
+     "active_before": 4,
+     "active_after": 2,
+     "max_in_partition": 5,
+     "max_merges": 0
+    },
+    "code_term_df": {
+     "active_before": 1,
+     "active_after": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "entity_canonical_map": {
+     "active_before": 13,
+     "active_after": 15,
+     "max_in_partition": 6,
+     "max_merges": 1
+    },
+    "entity_degree": {
+     "active_before": 1,
+     "active_after": 5,
+     "max_in_partition": 7,
+     "max_merges": 1
+    },
+    "entity_edge_memories": {
+     "active_before": 6,
+     "active_after": 5,
+     "max_in_partition": 8,
+     "max_merges": 1
+    },
+    "entity_edge_rows": {
+     "active_before": 3,
+     "active_after": 4,
+     "max_in_partition": 9,
+     "max_merges": 1
+    },
+    "entity_edges": {
+     "active_before": 4,
+     "active_after": 6,
+     "max_in_partition": 7,
+     "max_merges": 1
+    },
+    "events": {
+     "active_before": 4,
+     "active_after": 4,
+     "max_in_partition": 4,
+     "max_merges": 0
+    },
+    "keyring_readers": {
+     "active_before": 5,
+     "active_after": 1,
+     "max_in_partition": 5,
+     "max_merges": 0
+    },
+    "memory": {
+     "active_before": 6,
+     "active_after": 4,
+     "max_in_partition": 7,
+     "max_merges": 1
+    },
+    "memory_code_link_queue": {
+     "active_before": 5,
+     "active_after": 5,
+     "max_in_partition": 6,
+     "max_merges": 1
+    },
+    "memory_doc_stats": {
+     "active_before": 5,
+     "active_after": 2,
+     "max_in_partition": 5,
+     "max_merges": 0
+    },
+    "memory_drops": {
+     "active_before": 4,
+     "active_after": 3,
+     "max_in_partition": 5,
+     "max_merges": 0
+    },
+    "memory_embeddings": {
+     "active_before": 7,
+     "active_after": 11,
+     "max_in_partition": 14,
+     "max_merges": 1
+    },
+    "memory_projection_failures": {
+     "active_before": 1,
+     "active_after": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "memory_term_freq": {
+     "active_before": 5,
+     "active_after": 4,
+     "max_in_partition": 6,
+     "max_merges": 0
+    },
+    "memory_versions": {
+     "active_before": 3,
+     "active_after": 6,
+     "max_in_partition": 7,
+     "max_merges": 1
+    },
+    "namespace_grants": {
+     "active_before": 1,
+     "active_after": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "namespace_write_marks": {
+     "active_before": 4,
+     "active_after": 1,
+     "max_in_partition": 5,
+     "max_merges": 0
+    },
+    "namespaces": {
+     "active_before": 1,
+     "active_after": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "storage_authority": {
+     "active_before": 1,
+     "active_after": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "subject_last_seen": {
+     "active_before": 3,
+     "active_after": 1,
+     "max_in_partition": 4,
+     "max_merges": 0
+    },
+    "worker_status": {
+     "active_before": 3,
+     "active_after": 3,
+     "max_in_partition": 5,
+     "max_merges": 0
+    }
+   },
+   "settle_s": 30.0,
+   "published": 960,
+   "samples": 149,
+   "samples_failed": 0,
+   "limits": {
+    "parts_to_delay_insert": 1000,
+    "parts_to_throw_insert": 3000
+   },
+   "host_load_1m": 24.2,
+   "org": "not recorded",
+   "setup": "1 single-worker serving process plus one workers process, Postgres authority, ClickHouse 26.11 on one node (memory limit at its default, which the server reports as 11.5 GiB); open loop at 8 writes a second, at most 512 in flight, 120 s and a 30 s settle, in a fresh org on the stores earlier runs left, each write a new key of small synthetic text; loom_memory_inserts_by_log_comment is system.query_log's finished inserts into loom.memory, of any org, and the rows they wrote (the table's and its views'), from the second of the first write to the second after the last, both included (inserts_window_s seconds); writes_queued_by_org is memory_code_link_queue's rows (one a published write) queued in that window, by org; an uncommitted revision of the harness, which read published after the part-log flush, reported neither org nor backlog's before_in_partition and after_in_partition nor after_sample, read the insert limits after the run, counted running mutations among the merges (none started in the window) and may have counted failed part-log events among the new parts (system.part_log holds none in the window), stood the last sample in for a failed one after the settle, counted in samples_failed (none failed), ran no new-org guard (each run's org was named fresh), took offered_rate as the writes sent over the time spent sending them (the recorded 8.0 is the same either way), neither checked --timeout's range nor refused a --rate and --seconds that send no write, did not close the sampler's client after the run and did not report window_s",
+   "build": "not recorded",
+   "loom_memory_inserts_by_log_comment": {
+    "pg_batch.flush": {
+     "inserts": 477,
+     "rows_written": 2880
+    },
+    "worker.pg_delivery": {
+     "inserts": 109,
+     "rows_written": 2763
+    }
+   },
+   "inserts_window_s": 122,
+   "writes_queued_by_org": {
+    "this run's org": 960,
+    "earlier runs' orgs": 921
+   }
+  },
+  "publication_fleet_4_processes": {
+   "servers": 4,
+   "rate": 8.0,
+   "max_in_flight": 512,
+   "seconds": 120.5,
+   "offered_rate": 8.0,
+   "not_sent_at_cap": 0,
+   "served_rate": 8.0,
+   "writes": {
+    "n": 960,
+    "p50_ms": 531.5,
+    "p99_ms": 1723.0,
+    "mean_ms": 512.2,
+    "errors": {}
+   },
+   "part_rates": {
+    "entity_edge_rows": {
+     "new_parts_per_s": 7.87,
+     "merges_per_s": 3.97,
+     "parts_merged_per_s": 11.85
+    },
+    "memory_doc_stats": {
+     "new_parts_per_s": 0.02,
+     "merges_per_s": 0.0,
+     "parts_merged_per_s": 0.0
+    },
+    "subject_last_seen": {
+     "new_parts_per_s": 0.02,
+     "merges_per_s": 0.0,
+     "parts_merged_per_s": 0.0
+    },
+    "memory_code_link_queue": {
+     "new_parts_per_s": 6.4,
+     "merges_per_s": 3.29,
+     "parts_merged_per_s": 9.67
+    },
+    "code_index_state": {
+     "new_parts_per_s": 0.02,
+     "merges_per_s": 0.01,
+     "parts_merged_per_s": 0.04
+    },
+    "audit_log": {
+     "new_parts_per_s": 14.11,
+     "merges_per_s": 2.8,
+     "parts_merged_per_s": 16.89
+    },
+    "memory_term_freq": {
+     "new_parts_per_s": 0.02,
+     "merges_per_s": 0.01,
+     "parts_merged_per_s": 0.06
+    },
+    "namespace_write_marks": {
+     "new_parts_per_s": 0.7,
+     "merges_per_s": 0.13,
+     "parts_merged_per_s": 0.8
+    },
+    "carry_acks": {
+     "new_parts_per_s": 0.49,
+     "merges_per_s": 0.1,
+     "parts_merged_per_s": 0.6
+    },
+    "_provider_participants": {
+     "new_parts_per_s": 0.49,
+     "merges_per_s": 0.1,
+     "parts_merged_per_s": 0.6
+    },
+    "entity_canonical_map": {
+     "new_parts_per_s": 7.87,
+     "merges_per_s": 1.54,
+     "parts_merged_per_s": 9.39
+    },
+    "worker_status": {
+     "new_parts_per_s": 0.07,
+     "merges_per_s": 0.02,
+     "parts_merged_per_s": 0.1
+    },
+    "memory": {
+     "new_parts_per_s": 6.4,
+     "merges_per_s": 1.27,
+     "parts_merged_per_s": 7.64
+    },
+    "agent_events": {
+     "new_parts_per_s": 7.75,
+     "merges_per_s": 2.75,
+     "parts_merged_per_s": 10.49
+    },
+    "memory_drops": {
+     "new_parts_per_s": 0.02,
+     "merges_per_s": 0.01,
+     "parts_merged_per_s": 0.04
+    },
+    "entity_edges": {
+     "new_parts_per_s": 6.82,
+     "merges_per_s": 3.94,
+     "parts_merged_per_s": 10.75
+    },
+    "entity_degree": {
+     "new_parts_per_s": 6.81,
+     "merges_per_s": 1.35,
+     "parts_merged_per_s": 8.13
+    },
+    "agent_cost_rollup_daily": {
+     "new_parts_per_s": 0.02,
+     "merges_per_s": 0.0,
+     "parts_merged_per_s": 0.0
+    },
+    "memory_versions": {
+     "new_parts_per_s": 6.38,
+     "merges_per_s": 1.27,
+     "parts_merged_per_s": 7.65
+    },
+    "entity_edge_memories": {
+     "new_parts_per_s": 6.79,
+     "merges_per_s": 3.31,
+     "parts_merged_per_s": 10.07
+    },
+    "memory_embeddings": {
+     "new_parts_per_s": 6.37,
+     "merges_per_s": 1.37,
+     "parts_merged_per_s": 7.8
+    }
+   },
+   "backlog": {
+    "_migrations": {
+     "active_before": 2,
+     "active_after": 2,
+     "max_in_partition": 2,
+     "max_merges": 0
+    },
+    "_provider_participants": {
+     "active_before": 3,
+     "active_after": 1,
+     "max_in_partition": 5,
+     "max_merges": 0
+    },
+    "acl_versions": {
+     "active_before": 1,
+     "active_after": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "agent_cost_rollup_daily": {
+     "active_before": 1,
+     "active_after": 4,
+     "max_in_partition": 4,
+     "max_merges": 0
+    },
+    "agent_events": {
+     "active_before": 6,
+     "active_after": 3,
+     "max_in_partition": 8,
+     "max_merges": 1
+    },
+    "analysis_canary": {
+     "active_before": 1,
+     "active_after": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "analysis_secrets": {
+     "active_before": 1,
+     "active_after": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "audit_checkpoints": {
+     "active_before": 1,
+     "active_after": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "audit_log": {
+     "active_before": 5,
+     "active_after": 6,
+     "max_in_partition": 8,
+     "max_merges": 1
+    },
+    "carry_acks": {
+     "active_before": 2,
+     "active_after": 2,
+     "max_in_partition": 5,
+     "max_merges": 0
+    },
+    "code_index_state": {
+     "active_before": 3,
+     "active_after": 1,
+     "max_in_partition": 4,
+     "max_merges": 0
+    },
+    "code_term_df": {
+     "active_before": 1,
+     "active_after": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "entity_canonical_map": {
+     "active_before": 15,
+     "active_after": 17,
+     "max_in_partition": 7,
+     "max_merges": 1
+    },
+    "entity_degree": {
+     "active_before": 1,
+     "active_after": 5,
+     "max_in_partition": 6,
+     "max_merges": 1
+    },
+    "entity_edge_memories": {
+     "active_before": 5,
+     "active_after": 5,
+     "max_in_partition": 8,
+     "max_merges": 1
+    },
+    "entity_edge_rows": {
+     "active_before": 4,
+     "active_after": 4,
+     "max_in_partition": 9,
+     "max_merges": 2
+    },
+    "entity_edges": {
+     "active_before": 6,
+     "active_after": 6,
+     "max_in_partition": 8,
+     "max_merges": 1
+    },
+    "events": {
+     "active_before": 4,
+     "active_after": 4,
+     "max_in_partition": 4,
+     "max_merges": 0
+    },
+    "keyring_readers": {
+     "active_before": 5,
+     "active_after": 1,
+     "max_in_partition": 5,
+     "max_merges": 0
+    },
+    "memory": {
+     "active_before": 4,
+     "active_after": 6,
+     "max_in_partition": 7,
+     "max_merges": 1
+    },
+    "memory_code_link_queue": {
+     "active_before": 5,
+     "active_after": 5,
+     "max_in_partition": 7,
+     "max_merges": 1
+    },
+    "memory_doc_stats": {
+     "active_before": 3,
+     "active_after": 1,
+     "max_in_partition": 5,
+     "max_merges": 0
+    },
+    "memory_drops": {
+     "active_before": 3,
+     "active_after": 2,
+     "max_in_partition": 5,
+     "max_merges": 0
+    },
+    "memory_embeddings": {
+     "active_before": 11,
+     "active_after": 5,
+     "max_in_partition": 14,
+     "max_merges": 1
+    },
+    "memory_projection_failures": {
+     "active_before": 1,
+     "active_after": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "memory_term_freq": {
+     "active_before": 5,
+     "active_after": 2,
+     "max_in_partition": 6,
+     "max_merges": 0
+    },
+    "memory_versions": {
+     "active_before": 6,
+     "active_after": 6,
+     "max_in_partition": 9,
+     "max_merges": 1
+    },
+    "namespace_grants": {
+     "active_before": 1,
+     "active_after": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "namespace_write_marks": {
+     "active_before": 1,
+     "active_after": 4,
+     "max_in_partition": 5,
+     "max_merges": 0
+    },
+    "namespaces": {
+     "active_before": 1,
+     "active_after": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "storage_authority": {
+     "active_before": 1,
+     "active_after": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "subject_last_seen": {
+     "active_before": 2,
+     "active_after": 1,
+     "max_in_partition": 4,
+     "max_merges": 0
+    },
+    "worker_status": {
+     "active_before": 5,
+     "active_after": 5,
+     "max_in_partition": 5,
+     "max_merges": 0
+    }
+   },
+   "settle_s": 30.0,
+   "published": 960,
+   "samples": 145,
+   "samples_failed": 0,
+   "limits": {
+    "parts_to_delay_insert": 1000,
+    "parts_to_throw_insert": 3000
+   },
+   "host_load_1m": 33.7,
+   "org": "not recorded",
+   "setup": "4 single-worker serving processes plus one workers process, Postgres authority, ClickHouse 26.11 on one node (memory limit at its default, which the server reports as 11.5 GiB); open loop at 8 writes a second, at most 512 in flight, 120 s and a 30 s settle, in a fresh org on the stores earlier runs left, each write a new key of small synthetic text; loom_memory_inserts_by_log_comment is system.query_log's finished inserts into loom.memory, of any org, and the rows they wrote (the table's and its views'), from the second of the first write to the second after the last, both included (inserts_window_s seconds); writes_queued_by_org is memory_code_link_queue's rows (one a published write) queued in that window, by org; an uncommitted revision of the harness, which read published after the part-log flush, reported neither org nor backlog's before_in_partition and after_in_partition nor after_sample, read the insert limits after the run, counted running mutations among the merges (none started in the window) and may have counted failed part-log events among the new parts (system.part_log holds none in the window), stood the last sample in for a failed one after the settle, counted in samples_failed (none failed), ran no new-org guard (each run's org was named fresh), took offered_rate as the writes sent over the time spent sending them (the recorded 8.0 is the same either way), neither checked --timeout's range nor refused a --rate and --seconds that send no write, did not close the sampler's client after the run and did not report window_s",
+   "build": "not recorded",
+   "loom_memory_inserts_by_log_comment": {
+    "pg_batch.flush": {
+     "inserts": 775,
+     "rows_written": 2880
+    }
+   },
+   "inserts_window_s": 122,
+   "writes_queued_by_org": {
+    "this run's org": 960
+   }
+  },
+  "publication_fleet_16_processes": {
+   "servers": 16,
+   "rate": 8.0,
+   "max_in_flight": 512,
+   "seconds": 120.7,
+   "offered_rate": 8.0,
+   "not_sent_at_cap": 0,
+   "served_rate": 8.0,
+   "writes": {
+    "n": 960,
+    "p50_ms": 439.9,
+    "p99_ms": 2670.0,
+    "mean_ms": 581.4,
+    "errors": {}
+   },
+   "part_rates": {
+    "entity_edge_rows": {
+     "new_parts_per_s": 7.91,
+     "merges_per_s": 2.04,
+     "parts_merged_per_s": 9.93
+    },
+    "memory_doc_stats": {
+     "new_parts_per_s": 0.02,
+     "merges_per_s": 0.0,
+     "parts_merged_per_s": 0.0
+    },
+    "subject_last_seen": {
+     "new_parts_per_s": 0.02,
+     "merges_per_s": 0.0,
+     "parts_merged_per_s": 0.0
+    },
+    "memory_code_link_queue": {
+     "new_parts_per_s": 7.89,
+     "merges_per_s": 3.72,
+     "parts_merged_per_s": 11.61
+    },
+    "code_index_state": {
+     "new_parts_per_s": 0.02,
+     "merges_per_s": 0.0,
+     "parts_merged_per_s": 0.0
+    },
+    "audit_log": {
+     "new_parts_per_s": 15.44,
+     "merges_per_s": 5.54,
+     "parts_merged_per_s": 20.98
+    },
+    "memory_term_freq": {
+     "new_parts_per_s": 0.02,
+     "merges_per_s": 0.0,
+     "parts_merged_per_s": 0.0
+    },
+    "namespace_write_marks": {
+     "new_parts_per_s": 2.43,
+     "merges_per_s": 0.48,
+     "parts_merged_per_s": 2.89
+    },
+    "carry_acks": {
+     "new_parts_per_s": 1.97,
+     "merges_per_s": 0.4,
+     "parts_merged_per_s": 2.39
+    },
+    "_provider_participants": {
+     "new_parts_per_s": 0.42,
+     "merges_per_s": 0.08,
+     "parts_merged_per_s": 0.5
+    },
+    "entity_canonical_map": {
+     "new_parts_per_s": 7.91,
+     "merges_per_s": 1.57,
+     "parts_merged_per_s": 9.47
+    },
+    "worker_status": {
+     "new_parts_per_s": 0.07,
+     "merges_per_s": 0.01,
+     "parts_merged_per_s": 0.05
+    },
+    "memory": {
+     "new_parts_per_s": 7.9,
+     "merges_per_s": 1.56,
+     "parts_merged_per_s": 9.47
+    },
+    "agent_events": {
+     "new_parts_per_s": 7.61,
+     "merges_per_s": 1.52,
+     "parts_merged_per_s": 9.09
+    },
+    "memory_drops": {
+     "new_parts_per_s": 0.02,
+     "merges_per_s": 0.0,
+     "parts_merged_per_s": 0.0
+    },
+    "entity_edges": {
+     "new_parts_per_s": 7.44,
+     "merges_per_s": 1.65,
+     "parts_merged_per_s": 9.05
+    },
+    "entity_degree": {
+     "new_parts_per_s": 7.44,
+     "merges_per_s": 1.48,
+     "parts_merged_per_s": 8.91
+    },
+    "agent_cost_rollup_daily": {
+     "new_parts_per_s": 0.02,
+     "merges_per_s": 0.01,
+     "parts_merged_per_s": 0.05
+    },
+    "memory_versions": {
+     "new_parts_per_s": 7.89,
+     "merges_per_s": 1.57,
+     "parts_merged_per_s": 9.48
+    },
+    "entity_edge_memories": {
+     "new_parts_per_s": 7.45,
+     "merges_per_s": 5.51,
+     "parts_merged_per_s": 12.94
+    },
+    "memory_embeddings": {
+     "new_parts_per_s": 7.88,
+     "merges_per_s": 1.5,
+     "parts_merged_per_s": 9.36
+    }
+   },
+   "backlog": {
+    "_migrations": {
+     "active_before": 2,
+     "active_after": 2,
+     "max_in_partition": 2,
+     "max_merges": 0
+    },
+    "_provider_participants": {
+     "active_before": 2,
+     "active_after": 3,
+     "max_in_partition": 5,
+     "max_merges": 0
+    },
+    "acl_versions": {
+     "active_before": 1,
+     "active_after": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "agent_cost_rollup_daily": {
+     "active_before": 4,
+     "active_after": 1,
+     "max_in_partition": 5,
+     "max_merges": 0
+    },
+    "agent_events": {
+     "active_before": 3,
+     "active_after": 4,
+     "max_in_partition": 8,
+     "max_merges": 1
+    },
+    "analysis_canary": {
+     "active_before": 1,
+     "active_after": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "analysis_secrets": {
+     "active_before": 1,
+     "active_after": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "audit_checkpoints": {
+     "active_before": 1,
+     "active_after": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "audit_log": {
+     "active_before": 6,
+     "active_after": 6,
+     "max_in_partition": 11,
+     "max_merges": 1
+    },
+    "carry_acks": {
+     "active_before": 4,
+     "active_after": 5,
+     "max_in_partition": 6,
+     "max_merges": 1
+    },
+    "code_index_state": {
+     "active_before": 2,
+     "active_after": 4,
+     "max_in_partition": 4,
+     "max_merges": 0
+    },
+    "code_term_df": {
+     "active_before": 1,
+     "active_after": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "entity_canonical_map": {
+     "active_before": 17,
+     "active_after": 22,
+     "max_in_partition": 6,
+     "max_merges": 1
+    },
+    "entity_degree": {
+     "active_before": 1,
+     "active_after": 2,
+     "max_in_partition": 7,
+     "max_merges": 1
+    },
+    "entity_edge_memories": {
+     "active_before": 5,
+     "active_after": 6,
+     "max_in_partition": 8,
+     "max_merges": 1
+    },
+    "entity_edge_rows": {
+     "active_before": 4,
+     "active_after": 6,
+     "max_in_partition": 9,
+     "max_merges": 1
+    },
+    "entity_edges": {
+     "active_before": 2,
+     "active_after": 6,
+     "max_in_partition": 7,
+     "max_merges": 1
+    },
+    "events": {
+     "active_before": 4,
+     "active_after": 4,
+     "max_in_partition": 4,
+     "max_merges": 0
+    },
+    "keyring_readers": {
+     "active_before": 5,
+     "active_after": 1,
+     "max_in_partition": 5,
+     "max_merges": 0
+    },
+    "memory": {
+     "active_before": 6,
+     "active_after": 5,
+     "max_in_partition": 9,
+     "max_merges": 1
+    },
+    "memory_code_link_queue": {
+     "active_before": 5,
+     "active_after": 3,
+     "max_in_partition": 7,
+     "max_merges": 1
+    },
+    "memory_doc_stats": {
+     "active_before": 1,
+     "active_after": 3,
+     "max_in_partition": 3,
+     "max_merges": 0
+    },
+    "memory_drops": {
+     "active_before": 2,
+     "active_after": 1,
+     "max_in_partition": 5,
+     "max_merges": 0
+    },
+    "memory_embeddings": {
+     "active_before": 5,
+     "active_after": 6,
+     "max_in_partition": 11,
+     "max_merges": 1
+    },
+    "memory_projection_failures": {
+     "active_before": 1,
+     "active_after": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "memory_term_freq": {
+     "active_before": 2,
+     "active_after": 4,
+     "max_in_partition": 4,
+     "max_merges": 0
+    },
+    "memory_versions": {
+     "active_before": 6,
+     "active_after": 6,
+     "max_in_partition": 8,
+     "max_merges": 1
+    },
+    "namespace_grants": {
+     "active_before": 1,
+     "active_after": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "namespace_write_marks": {
+     "active_before": 1,
+     "active_after": 3,
+     "max_in_partition": 5,
+     "max_merges": 0
+    },
+    "namespaces": {
+     "active_before": 1,
+     "active_after": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "storage_authority": {
+     "active_before": 1,
+     "active_after": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "subject_last_seen": {
+     "active_before": 1,
+     "active_after": 3,
+     "max_in_partition": 3,
+     "max_merges": 0
+    },
+    "worker_status": {
+     "active_before": 2,
+     "active_after": 2,
+     "max_in_partition": 6,
+     "max_merges": 1
+    }
+   },
+   "settle_s": 30.0,
+   "published": 960,
+   "samples": 145,
+   "samples_failed": 0,
+   "limits": {
+    "parts_to_delay_insert": 1000,
+    "parts_to_throw_insert": 3000
+   },
+   "host_load_1m": 45.5,
+   "org": "not recorded",
+   "setup": "16 single-worker serving processes plus one workers process, Postgres authority, ClickHouse 26.11 on one node (memory limit at its default, which the server reports as 11.5 GiB); open loop at 8 writes a second, at most 512 in flight, 120 s and a 30 s settle, in a fresh org on the stores earlier runs left, each write a new key of small synthetic text; loom_memory_inserts_by_log_comment is system.query_log's finished inserts into loom.memory, of any org, and the rows they wrote (the table's and its views'), from the second of the first write to the second after the last, both included (inserts_window_s seconds); writes_queued_by_org is memory_code_link_queue's rows (one a published write) queued in that window, by org; an uncommitted revision of the harness, which read published after the part-log flush, reported neither org nor backlog's before_in_partition and after_in_partition nor after_sample, read the insert limits after the run, counted running mutations among the merges (none started in the window) and may have counted failed part-log events among the new parts (system.part_log holds none in the window), stood the last sample in for a failed one after the settle, counted in samples_failed (none failed), ran no new-org guard (each run's org was named fresh), took offered_rate as the writes sent over the time spent sending them (the recorded 8.0 is the same either way), neither checked --timeout's range nor refused a --rate and --seconds that send no write, did not close the sampler's client after the run and did not report window_s",
+   "build": "not recorded",
+   "loom_memory_inserts_by_log_comment": {
+    "pg_batch.flush": {
+     "inserts": 954,
+     "rows_written": 2880
+    }
+   },
+   "inserts_window_s": 122,
+   "writes_queued_by_org": {
+    "this run's org": 960
+   }
+  },
+  "publication_parts_2_publishers": {
+   "org": "scale-parts-2b63fc7f",
+   "publishers": 2,
+   "interval_ms": 250,
+   "keys_per_insert": 4,
+   "offered_inserts_per_s": 8.0,
+   "seconds": 120.5,
+   "sent": {
+    "inserts": 933
+   },
+   "sent_inserts_per_s": 7.7,
+   "part_rates": {
+    "memory_doc_stats": {
+     "new_parts_per_s": 0.02,
+     "merges_per_s": 0.0,
+     "parts_merged_per_s": 0.0
+    },
+    "memory_code_link_queue": {
+     "new_parts_per_s": 7.74,
+     "merges_per_s": 4.58,
+     "parts_merged_per_s": 12.3
+    },
+    "memory_term_freq": {
+     "new_parts_per_s": 0.02,
+     "merges_per_s": 0.0,
+     "parts_merged_per_s": 0.0
+    },
+    "memory": {
+     "new_parts_per_s": 7.74,
+     "merges_per_s": 1.54,
+     "parts_merged_per_s": 9.26
+    },
+    "memory_versions": {
+     "new_parts_per_s": 7.74,
+     "merges_per_s": 1.54,
+     "parts_merged_per_s": 9.26
+    },
+    "memory_embeddings": {
+     "new_parts_per_s": 7.74,
+     "merges_per_s": 1.56,
+     "parts_merged_per_s": 9.3
+    }
+   },
+   "backlog": {
+    "_migrations": {
+     "active_before": 2,
+     "active_after": 2,
+     "after_in_partition": 2,
+     "max_in_partition": 2,
+     "max_merges": 0
+    },
+    "_provider_participants": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "acl_versions": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "agent_cost_rollup_daily": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "agent_events": {
+     "active_before": 3,
+     "active_after": 3,
+     "after_in_partition": 3,
+     "max_in_partition": 3,
+     "max_merges": 0
+    },
+    "analysis_canary": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "analysis_secrets": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "audit_checkpoints": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "audit_log": {
+     "active_before": 3,
+     "active_after": 3,
+     "after_in_partition": 3,
+     "max_in_partition": 3,
+     "max_merges": 0
+    },
+    "carry_acks": {
+     "active_before": 2,
+     "active_after": 2,
+     "after_in_partition": 2,
+     "max_in_partition": 2,
+     "max_merges": 0
+    },
+    "code_index_state": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "code_term_df": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "entity_canonical_map": {
+     "active_before": 22,
+     "active_after": 22,
+     "after_in_partition": 2,
+     "max_in_partition": 2,
+     "max_merges": 0
+    },
+    "entity_degree": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "entity_edge_memories": {
+     "active_before": 3,
+     "active_after": 3,
+     "after_in_partition": 3,
+     "max_in_partition": 3,
+     "max_merges": 0
+    },
+    "entity_edge_rows": {
+     "active_before": 4,
+     "active_after": 4,
+     "after_in_partition": 4,
+     "max_in_partition": 4,
+     "max_merges": 0
+    },
+    "entity_edges": {
+     "active_before": 3,
+     "active_after": 3,
+     "after_in_partition": 3,
+     "max_in_partition": 3,
+     "max_merges": 0
+    },
+    "events": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "keyring_readers": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "memory": {
+     "active_before": 7,
+     "active_after": 9,
+     "after_in_partition": 5,
+     "max_in_partition": 10,
+     "max_merges": 1
+    },
+    "memory_code_link_queue": {
+     "active_before": 3,
+     "active_after": 6,
+     "after_in_partition": 6,
+     "max_in_partition": 8,
+     "max_merges": 1
+    },
+    "memory_doc_stats": {
+     "active_before": 2,
+     "active_after": 5,
+     "after_in_partition": 5,
+     "max_in_partition": 5,
+     "max_merges": 0
+    },
+    "memory_drops": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "memory_embeddings": {
+     "active_before": 21,
+     "active_after": 22,
+     "after_in_partition": 9,
+     "max_in_partition": 15,
+     "max_merges": 1
+    },
+    "memory_projection_failures": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "memory_term_freq": {
+     "active_before": 2,
+     "active_after": 5,
+     "after_in_partition": 5,
+     "max_in_partition": 5,
+     "max_merges": 0
+    },
+    "memory_versions": {
+     "active_before": 8,
+     "active_after": 11,
+     "after_in_partition": 6,
+     "max_in_partition": 13,
+     "max_merges": 1
+    },
+    "namespace_grants": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "namespace_write_marks": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "namespaces": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "storage_authority": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "subject_last_seen": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "worker_status": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    }
+   },
+   "settle_s": 30.0,
+   "samples": 137,
+   "samples_failed": 0,
+   "limits": {
+    "parts_to_delay_insert": 1000,
+    "parts_to_throw_insert": 3000
+   },
+   "host_load_1m": 33.4,
+   "insert_latency_ms": {
+    "inserts": 1866,
+    "p50_ms": 59,
+    "p90_ms": 188,
+    "max_ms": 4894,
+    "avg_ms": 100
+   },
+   "setup": "bench/scale_load.py parts, no serving process, ClickHouse 26.11 on one node (memory limit at its default, which the server reports as 11.5 GiB); insert_latency_ms is system.query_log's finished inserts naming the org; an uncommitted revision of the harness that created the keys now and, unlike the committed one, read `now()` once in each of a batch's two inserts (so a key's vector could be stamped a second after the key), named a batch an insert, did not report backlog's before_in_partition nor the run's after_sample, read the insert limits after the run, counted running mutations among the merges (none started in the window), took each memory id from the key number alone, checked only ClickHouse for the org's keys, refused neither an `--org` outside `scale-[a-z0-9-]+` nor a 0 `--interval-ms`, `--keys` or `--publishers`, did not count a publisher that failed to connect (the runs' logs show none failed), started the window before the publishers connected, ran its sampler and publishers as non-daemon threads, did not close their clients after the run and did not report window_s; by the run log's times, the run fell inside one day and one month",
+   "build": "not recorded"
+  },
+  "publication_parts_5_publishers": {
+   "org": "scale-parts-b736edd6",
+   "publishers": 5,
+   "interval_ms": 250,
+   "keys_per_insert": 4,
+   "offered_inserts_per_s": 20.0,
+   "seconds": 120.7,
+   "sent": {
+    "inserts": 1856
+   },
+   "sent_inserts_per_s": 15.4,
+   "part_rates": {
+    "memory_doc_stats": {
+     "new_parts_per_s": 0.02,
+     "merges_per_s": 0.01,
+     "parts_merged_per_s": 0.05
+    },
+    "memory_code_link_queue": {
+     "new_parts_per_s": 15.37,
+     "merges_per_s": 5.95,
+     "parts_merged_per_s": 21.33
+    },
+    "memory_term_freq": {
+     "new_parts_per_s": 0.02,
+     "merges_per_s": 0.01,
+     "parts_merged_per_s": 0.05
+    },
+    "memory": {
+     "new_parts_per_s": 15.37,
+     "merges_per_s": 2.93,
+     "parts_merged_per_s": 18.27
+    },
+    "memory_versions": {
+     "new_parts_per_s": 15.37,
+     "merges_per_s": 2.96,
+     "parts_merged_per_s": 18.34
+    },
+    "memory_embeddings": {
+     "new_parts_per_s": 15.37,
+     "merges_per_s": 3.12,
+     "parts_merged_per_s": 18.47
+    }
+   },
+   "backlog": {
+    "_migrations": {
+     "active_before": 2,
+     "active_after": 2,
+     "after_in_partition": 2,
+     "max_in_partition": 2,
+     "max_merges": 0
+    },
+    "_provider_participants": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "acl_versions": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "agent_cost_rollup_daily": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "agent_events": {
+     "active_before": 3,
+     "active_after": 3,
+     "after_in_partition": 3,
+     "max_in_partition": 3,
+     "max_merges": 0
+    },
+    "analysis_canary": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "analysis_secrets": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "audit_checkpoints": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "audit_log": {
+     "active_before": 3,
+     "active_after": 3,
+     "after_in_partition": 3,
+     "max_in_partition": 3,
+     "max_merges": 0
+    },
+    "carry_acks": {
+     "active_before": 2,
+     "active_after": 2,
+     "after_in_partition": 2,
+     "max_in_partition": 2,
+     "max_merges": 0
+    },
+    "code_index_state": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "code_term_df": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "entity_canonical_map": {
+     "active_before": 22,
+     "active_after": 22,
+     "after_in_partition": 2,
+     "max_in_partition": 2,
+     "max_merges": 0
+    },
+    "entity_degree": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "entity_edge_memories": {
+     "active_before": 3,
+     "active_after": 3,
+     "after_in_partition": 3,
+     "max_in_partition": 3,
+     "max_merges": 0
+    },
+    "entity_edge_rows": {
+     "active_before": 4,
+     "active_after": 4,
+     "after_in_partition": 4,
+     "max_in_partition": 4,
+     "max_merges": 0
+    },
+    "entity_edges": {
+     "active_before": 3,
+     "active_after": 3,
+     "after_in_partition": 3,
+     "max_in_partition": 3,
+     "max_merges": 0
+    },
+    "events": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "keyring_readers": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "memory": {
+     "active_before": 9,
+     "active_after": 7,
+     "after_in_partition": 3,
+     "max_in_partition": 16,
+     "max_merges": 2
+    },
+    "memory_code_link_queue": {
+     "active_before": 6,
+     "active_after": 6,
+     "after_in_partition": 6,
+     "max_in_partition": 11,
+     "max_merges": 2
+    },
+    "memory_doc_stats": {
+     "active_before": 5,
+     "active_after": 3,
+     "after_in_partition": 3,
+     "max_in_partition": 5,
+     "max_merges": 0
+    },
+    "memory_drops": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "memory_embeddings": {
+     "active_before": 22,
+     "active_after": 25,
+     "after_in_partition": 12,
+     "max_in_partition": 19,
+     "max_merges": 2
+    },
+    "memory_projection_failures": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "memory_term_freq": {
+     "active_before": 5,
+     "active_after": 3,
+     "after_in_partition": 3,
+     "max_in_partition": 7,
+     "max_merges": 1
+    },
+    "memory_versions": {
+     "active_before": 11,
+     "active_after": 11,
+     "after_in_partition": 6,
+     "max_in_partition": 15,
+     "max_merges": 2
+    },
+    "namespace_grants": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "namespace_write_marks": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "namespaces": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "storage_authority": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "subject_last_seen": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "worker_status": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    }
+   },
+   "settle_s": 30.0,
+   "samples": 126,
+   "samples_failed": 0,
+   "limits": {
+    "parts_to_delay_insert": 1000,
+    "parts_to_throw_insert": 3000
+   },
+   "host_load_1m": 58.4,
+   "insert_latency_ms": {
+    "inserts": 3712,
+    "p50_ms": 84,
+    "p90_ms": 347,
+    "max_ms": 3192,
+    "avg_ms": 151
+   },
+   "setup": "bench/scale_load.py parts, no serving process, ClickHouse 26.11 on one node (memory limit at its default, which the server reports as 11.5 GiB); insert_latency_ms is system.query_log's finished inserts naming the org; an uncommitted revision of the harness that created the keys now and, unlike the committed one, read `now()` once in each of a batch's two inserts (so a key's vector could be stamped a second after the key), named a batch an insert, did not report backlog's before_in_partition nor the run's after_sample, read the insert limits after the run, counted running mutations among the merges (none started in the window), took each memory id from the key number alone, checked only ClickHouse for the org's keys, refused neither an `--org` outside `scale-[a-z0-9-]+` nor a 0 `--interval-ms`, `--keys` or `--publishers`, did not count a publisher that failed to connect (the runs' logs show none failed), started the window before the publishers connected, ran its sampler and publishers as non-daemon threads, did not close their clients after the run and did not report window_s; by the run log's times, the run fell inside one day and one month",
+   "build": "not recorded"
+  },
+  "publication_parts_17_publishers": {
+   "org": "scale-parts-c8071189",
+   "publishers": 17,
+   "interval_ms": 250,
+   "keys_per_insert": 4,
+   "offered_inserts_per_s": 68.0,
+   "seconds": 122.1,
+   "sent": {
+    "inserts": 2607
+   },
+   "sent_inserts_per_s": 21.4,
+   "part_rates": {
+    "memory_doc_stats": {
+     "new_parts_per_s": 0.02,
+     "merges_per_s": 0.0,
+     "parts_merged_per_s": 0.0
+    },
+    "memory_code_link_queue": {
+     "new_parts_per_s": 21.36,
+     "merges_per_s": 4.34,
+     "parts_merged_per_s": 25.73
+    },
+    "memory_term_freq": {
+     "new_parts_per_s": 0.02,
+     "merges_per_s": 0.0,
+     "parts_merged_per_s": 0.0
+    },
+    "memory": {
+     "new_parts_per_s": 21.36,
+     "merges_per_s": 3.73,
+     "parts_merged_per_s": 25.07
+    },
+    "memory_versions": {
+     "new_parts_per_s": 21.36,
+     "merges_per_s": 3.75,
+     "parts_merged_per_s": 25.1
+    },
+    "memory_embeddings": {
+     "new_parts_per_s": 21.36,
+     "merges_per_s": 3.88,
+     "parts_merged_per_s": 25.16
+    }
+   },
+   "backlog": {
+    "_migrations": {
+     "active_before": 2,
+     "active_after": 2,
+     "after_in_partition": 2,
+     "max_in_partition": 2,
+     "max_merges": 0
+    },
+    "_provider_participants": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "acl_versions": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "agent_cost_rollup_daily": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "agent_events": {
+     "active_before": 3,
+     "active_after": 3,
+     "after_in_partition": 3,
+     "max_in_partition": 3,
+     "max_merges": 0
+    },
+    "analysis_canary": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "analysis_secrets": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "audit_checkpoints": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "audit_log": {
+     "active_before": 3,
+     "active_after": 3,
+     "after_in_partition": 3,
+     "max_in_partition": 3,
+     "max_merges": 0
+    },
+    "carry_acks": {
+     "active_before": 2,
+     "active_after": 2,
+     "after_in_partition": 2,
+     "max_in_partition": 2,
+     "max_merges": 0
+    },
+    "code_index_state": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "code_term_df": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "entity_canonical_map": {
+     "active_before": 22,
+     "active_after": 22,
+     "after_in_partition": 2,
+     "max_in_partition": 2,
+     "max_merges": 0
+    },
+    "entity_degree": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "entity_edge_memories": {
+     "active_before": 3,
+     "active_after": 3,
+     "after_in_partition": 3,
+     "max_in_partition": 3,
+     "max_merges": 0
+    },
+    "entity_edge_rows": {
+     "active_before": 4,
+     "active_after": 4,
+     "after_in_partition": 4,
+     "max_in_partition": 4,
+     "max_merges": 0
+    },
+    "entity_edges": {
+     "active_before": 3,
+     "active_after": 3,
+     "after_in_partition": 3,
+     "max_in_partition": 3,
+     "max_merges": 0
+    },
+    "events": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "keyring_readers": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "memory": {
+     "active_before": 7,
+     "active_after": 9,
+     "after_in_partition": 5,
+     "max_in_partition": 27,
+     "max_merges": 3
+    },
+    "memory_code_link_queue": {
+     "active_before": 6,
+     "active_after": 3,
+     "after_in_partition": 3,
+     "max_in_partition": 18,
+     "max_merges": 2
+    },
+    "memory_doc_stats": {
+     "active_before": 3,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 5,
+     "max_merges": 0
+    },
+    "memory_drops": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "memory_embeddings": {
+     "active_before": 25,
+     "active_after": 22,
+     "after_in_partition": 9,
+     "max_in_partition": 58,
+     "max_merges": 7
+    },
+    "memory_projection_failures": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "memory_term_freq": {
+     "active_before": 3,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 6,
+     "max_merges": 1
+    },
+    "memory_versions": {
+     "active_before": 11,
+     "active_after": 12,
+     "after_in_partition": 7,
+     "max_in_partition": 27,
+     "max_merges": 3
+    },
+    "namespace_grants": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "namespace_write_marks": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "namespaces": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "storage_authority": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "subject_last_seen": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    },
+    "worker_status": {
+     "active_before": 1,
+     "active_after": 1,
+     "after_in_partition": 1,
+     "max_in_partition": 1,
+     "max_merges": 0
+    }
+   },
+   "settle_s": 30.0,
+   "samples": 115,
+   "samples_failed": 0,
+   "limits": {
+    "parts_to_delay_insert": 1000,
+    "parts_to_throw_insert": 3000
+   },
+   "host_load_1m": 62.2,
+   "insert_latency_ms": {
+    "inserts": 5214,
+    "p50_ms": 140,
+    "p90_ms": 983,
+    "max_ms": 5273,
+    "avg_ms": 383
+   },
+   "setup": "bench/scale_load.py parts, no serving process, ClickHouse 26.11 on one node (memory limit at its default, which the server reports as 11.5 GiB); insert_latency_ms is system.query_log's finished inserts naming the org; an uncommitted revision of the harness that created the keys now and, unlike the committed one, read `now()` once in each of a batch's two inserts (so a key's vector could be stamped a second after the key), named a batch an insert, did not report backlog's before_in_partition nor the run's after_sample, read the insert limits after the run, counted running mutations among the merges (none started in the window), took each memory id from the key number alone, checked only ClickHouse for the org's keys, refused neither an `--org` outside `scale-[a-z0-9-]+` nor a 0 `--interval-ms`, `--keys` or `--publishers`, did not count a publisher that failed to connect (the runs' logs show none failed), started the window before the publishers connected, ran its sampler and publishers as non-daemon threads, did not close their clients after the run and did not report window_s; by the run log's times, the run fell inside one day and one month",
    "build": "not recorded"
   }
  }

@@ -8,6 +8,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from server.observability import degradations
+
 # An inference question asks what is likely, not what was said
 # — "Would Dana go on another roadtrip soon?", "Would Priya be
 # considered religious?", "What job might Lena pursue?". Most
@@ -216,7 +218,8 @@ def _parse_options_safe(question: str) -> dict[str, str]:
         from server.memory.domain.ask_option_guard import parse_options
 
         return parse_options(question or "")
-    except Exception:  # noqa: BLE001 — a parser error is not an abstain reason
+    except Exception as exc:  # noqa: BLE001 — a parser error is not an abstain reason
+        degradations.partial("memory.ask", "options_unparsed", exc)
         return {}
 
 

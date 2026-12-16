@@ -29,6 +29,7 @@ async def test_redaction_reaches_exact_text_and_tag_but_not_other_drafts(
         namespace="n",
         content_sha256=served_content_sha256(VALUE),
         tags=("candidate-id:b",),
+        source_trace="",
     )
 
     async def page(org: str, ns: str, after: str) -> Any:

@@ -7,9 +7,10 @@
  * server's (`collection.list` gives each collection's parent); in the path, a parent the
  * caller cannot read is a dots button, never a link, and gives its address when tapped.
  */
-import { type ComponentProps, type ComponentPropsWithoutRef, useMemo, useState } from "react";
+import { type ComponentProps, type ComponentPropsWithoutRef, type ReactNode, useMemo, useState } from "react";
 import { Button } from "@clickhouse/click-ui/Button";
 import { Icon } from "@clickhouse/click-ui/Icon";
+import { PathSteps } from "../components/ui/PathSteps";
 import { PlaceLink } from "../components/ui/PlaceLink";
 import { Popover } from "@clickhouse/click-ui/Popover";
 import type { CollectionEntry } from "../api";
@@ -18,7 +19,8 @@ import { IconButton } from "../components/IconButton";
 import { PopoverTrigger } from "../components/ui/Menu";
 import { CHIP_OUTLINE_CLASS } from "../components/ui/Chip";
 import { SectionHeading } from "../components/ui/SectionHeading";
-import { TextClamp, useClamped } from "../components/ui/TextClamp";
+import { TextClamp } from "../components/ui/TextClamp";
+import { useClamped } from "../components/ui/useClamped";
 import { Tip } from "../components/ui/Tooltip";
 import { COLLECTIONS_LISTED, collectionOrder, collectionTitle, distinctTitle, roleLabel } from "../lib/collections";
 import { fmtInt } from "../lib/format";
@@ -91,19 +93,24 @@ export function sharedWithMe(rows: CollectionEntry[]): CollectionEntry[] {
   return rows.filter((c) => shared.has(c.namespace) && !shared.has(c.parent)).sort(collectionOrder);
 }
 
-/** Where a collection sits, by its parents from the top ("in Team › Research"); a parent the
- *  caller cannot read is "…", and alone is said in words, as the path's dots button says it.
- *  Empty for a top-level one. */
+/** Where a collection sits, by its parents from the top ("in Team", a chevron, "Research");
+ *  a parent the caller cannot read is "…", and alone is said in words, as the path's dots
+ *  button says it. Null for a top-level one. */
 function pathText(
   c: CollectionEntry,
   byName: Map<string, CollectionEntry>,
   repeated: Set<string>,
   truncated: boolean,
-): string {
+): ReactNode {
   const parents = collectionPath(c, byName).slice(0, -1);
-  if (parents.length === 0) return "";
+  if (parents.length === 0) return null;
   if (parents.length === 1 && "hidden" in parents[0]) return `inside ${hiddenWhat(truncated)}`;
-  return `in ${parents.map((p) => ("hidden" in p ? "…" : distinctTitle(p, repeated))).join(" › ")}`;
+  return (
+    <>
+      {"in "}
+      <PathSteps steps={parents.map((p) => ("hidden" in p ? "…" : distinctTitle(p, repeated)))} />
+    </>
+  );
 }
 
 /** The place above the top: its label, the collection it is (null for the header's
@@ -138,7 +145,8 @@ export function PlaceTitleLink({
   const [el, setEl] = useState<HTMLSpanElement | null>(null);
   const cut = useClamped(el, title);
   return (
-    <Tip content={title} disabled={!cut}>
+    // The cut title in full: the link's name already reads all of it.
+    <Tip content={title} disabled={!cut} describes={false}>
       <PlaceLink {...rest} collection={collection} onOpen={onOpen} plain={plain}>
         {icon && <Icon name={icon} size="sm" aria-hidden />}
         <span ref={setEl} className={titleClassName}>

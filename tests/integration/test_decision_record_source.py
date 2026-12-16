@@ -247,7 +247,14 @@ async def test_a_proposed_decision_is_tagged_worded_and_served_as_proposed(
             "query": "how the hash join spills",
         },
     )
-    assert "→ proposed: spill the build side by hash partitions" in pack["sections"]["decisions"]
+    # The pack serves a proposed decision as undecided: the label before its text and the
+    # outcome after an arrow, never the word "proposed".
+    decisions = pack["sections"]["decisions"]
+    assert (
+        "(undecided) how the hash join spills when the right side outgrows memory"
+        " → spill the build side by hash partitions"
+    ) in decisions
+    assert "→ proposed" not in decisions
 
     # Recorded again as decided: tag and wording go.
     await agent.decision.record(**body)

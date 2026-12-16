@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+from typing import ClassVar
 
 from server.embedding.normalize import query_text
 from server.llm import customer
@@ -21,6 +22,10 @@ def fake_model_name(dim: int) -> str:
 
 
 class FakeNGramEmbedder:
+    # The module that reports this client's usage (usage meter); "": it sends no provider
+    # request.
+    usage_reporter: ClassVar[str] = ""
+
     def __init__(self, *, dim: int = 1024) -> None:
         self.dim = dim
         self.model_name = fake_model_name(dim)

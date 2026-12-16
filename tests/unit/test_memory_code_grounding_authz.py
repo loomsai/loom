@@ -81,7 +81,7 @@ async def test_unauthorized_principal_makes_every_leg_a_noop(legs, monkeypatch) 
     async def _deny(*a, **k):
         return False
 
-    monkeypatch.setattr(authz, "row_in_scope", _deny)
+    monkeypatch.setattr(authz, "row_reach", _deny)
     set_current_auth(
         AuthInfo(
             subject="b@x",
@@ -98,11 +98,29 @@ async def test_unauthorized_principal_makes_every_leg_a_noop(legs, monkeypatch) 
 
 
 @pytest.mark.asyncio
+async def test_an_unverified_grant_makes_every_leg_a_noop_and_says_so(legs, monkeypatch) -> None:
+    """The grant read failed: the code target may be readable, so the ask that answers
+    without its grounding names that, and names no namespace."""
+    from server.observability import degradations
+
+    async def _unverified(*a, **k):
+        return None
+
+    monkeypatch.setattr(authz, "row_reach", _unverified)
+    degradations.begin()
+    pool = [_mem("see PR #12345 and FooBar")]
+    out = await g.apply_code_grounding("FooBar?", _input(), pool, _settings())
+    assert out == pool
+    assert legs == {"search": 0, "symbol": 0, "prs": 0}
+    assert degradations.current() == ["identity: code_grounding_unverified"]
+
+
+@pytest.mark.asyncio
 async def test_authorized_principal_runs_the_legs_once_resolved(legs, monkeypatch) -> None:
     async def _allow(*a, **k):
         return True
 
-    monkeypatch.setattr(authz, "row_in_scope", _allow)
+    monkeypatch.setattr(authz, "row_reach", _allow)
     set_current_auth(
         AuthInfo(
             subject="a@x",
@@ -122,7 +140,7 @@ async def test_restricted_target_leaves_one_audit_row(legs, monkeypatch) -> None
     async def _allow(*a, **k):
         return True
 
-    monkeypatch.setattr(authz, "row_in_scope", _allow)
+    monkeypatch.setattr(authz, "row_reach", _allow)
     nc._cache[ORG] = (1e12, frozenset({CODE_NS}))
     rows: list[Any] = []
 
@@ -156,7 +174,7 @@ async def test_each_leg_authorizes_when_called_alone(legs, monkeypatch) -> None:
     async def _deny(*a, **k):
         return False
 
-    monkeypatch.setattr(authz, "row_in_scope", _deny)
+    monkeypatch.setattr(authz, "row_reach", _deny)
     set_current_auth(
         AuthInfo(
             subject="b@x",

@@ -1,18 +1,24 @@
 """History-policy evaluation: each compiled leaf of a rule runs as one point
 query against the caller's slice of the trace, and the verdicts combine into
-the call's decision. The rule grammar and compiler are
-`server/identity/domain/policy_rules.py`; the rules of a namespace are cached
-here per process, with a TTL and explicit invalidation.
+the call's decision. A `breadth_within` `fraction` leaf also divides by the
+namespace's live-row count. The rule grammar and compiler are
+`server/identity/domain/policy_rules.py`; the rules and the live-row count are
+cached here per process, per (org, namespace).
 """
 
 from __future__ import annotations
 
+import asyncio
+import functools
 import logging
+import math
 import time
 from datetime import datetime
 from typing import Any
 
+from server.core.background import detached_task
 from server.core.errors import caller_text
+from server.core.ttl_cache import TtlCache
 from server.identity.domain.policy_rules import (
     All,
     AnyOf,
@@ -31,6 +37,7 @@ from server.identity.domain.policy_rules import (
     compile_breadth,
     compile_leaf,
 )
+from server.settings import settings
 
 log = logging.getLogger(__name__)
 
@@ -70,6 +77,21 @@ def _iso(v: Any) -> Any:
     return v.isoformat() if isinstance(v, datetime) else v
 
 
+def _leaf_failure(leaf: Any, e: Exception, started: float, out: list[LeafResult]) -> _LeafError:
+    """Reports a failed leaf on the decision and returns the error for the caller to raise."""
+    log.warning("history policy leaf %s failed: %s", leaf.op, e)
+    msg = f"{leaf.op}: {caller_text(e)}"[:400]  # the text stays in the log
+    out.append(
+        LeafResult(
+            op=leaf.op,
+            holds=False,
+            error=msg,
+            latency_ms=int((time.perf_counter() - started) * 1000),
+        )
+    )
+    return _LeafError(msg)
+
+
 async def _eval_leaf(leaf: Any, ctx: CallContext, ch: Any, out: list[LeafResult]) -> bool:
     started = time.perf_counter()
     if isinstance(leaf, BreadthWithin):
@@ -82,17 +104,7 @@ async def _eval_leaf(leaf: Any, ctx: CallContext, ch: Any, out: list[LeafResult]
     try:
         rows = await ch.query_all(compiled.sql, compiled.params)
     except Exception as e:  # a failed leaf is reported on the decision, then raised
-        log.warning("history policy leaf %s failed: %s", leaf.op, e)
-        msg = f"{leaf.op}: {caller_text(e)}"[:400]  # the text stays in the log
-        out.append(
-            LeafResult(
-                op=leaf.op,
-                holds=False,
-                error=msg,
-                latency_ms=int((time.perf_counter() - started) * 1000),
-            )
-        )
-        raise _LeafError(msg) from e
+        raise _leaf_failure(leaf, e, started, out) from e
     row = rows[0] if len(rows) == 1 and isinstance(rows[0], dict) else {}
     marker = row.get("protected_history")
     if not isinstance(marker, (bool, int)) or marker != 0:
@@ -108,12 +120,20 @@ async def _eval_leaf(leaf: Any, ctx: CallContext, ch: Any, out: list[LeafResult]
         value: Any = {"anchor_ts": _iso(anchor_ts), "left_ts": _iso(left_ts)}
     elif compiled.kind == "breadth_within":
         n = int(row.get("n", 0) or 0)
-        total = int(row.get("total", 0) or 0)
-        value = {"distinct_keys": n, "namespace_rows": total}
+        value = {"distinct_keys": n}
         if leaf.value is not None:
             holds = _compare(n, leaf.cmp, leaf.value)
         else:
-            frac = (n / total) if total else 0.0
+            frac = 0.0  # with no key shown, the count cannot change the verdict
+            if n:
+                try:
+                    total = await _cached_namespace_rows(ctx.org, ctx.namespace, ch)
+                except Exception as e:  # reported on the decision, then raised
+                    raise _leaf_failure(leaf, e, started, out) from e
+                value["namespace_rows"] = total
+                # A cached 0 can predate the rows the actor was shown: treat them as the
+                # whole namespace.
+                frac = n / total if total else 1.0
             value["fraction"] = round(frac, 4)
             holds = _compare_float(frac, leaf.cmp, float(leaf.fraction or 0.0))
     else:
@@ -206,27 +226,88 @@ async def evaluate(
 
 
 # --------------------------------------------------------------------------
+# Live-row count cache
+# --------------------------------------------------------------------------
+
+
+# The last count of each namespace as (counted_at, rows), kept the two TTLs it may be
+# served for (the setting is live, so a reader checks its age too), and the count
+# running now.
+_row_counts: TtlCache[tuple[str, str], tuple[float, int]] = TtlCache(
+    lambda: 2 * settings.policy_namespace_rows_ttl_seconds,
+    name="identity.namespace_rows",
+    maxsize=50_000,
+)
+_count_tasks: dict[tuple[str, str], asyncio.Task[int]] = {}
+
+
+async def _cached_namespace_rows(org: str, namespace: str, ch: Any) -> int:
+    """How many live rows the namespace holds, recounted once the count is a TTL old;
+    while one recount runs, a count under two TTLs old is served and an older one waits."""
+    key = (org, namespace)
+    ttl = settings.policy_namespace_rows_ttl_seconds
+    now = time.monotonic()
+    counted_at, rows = _row_counts.get(key, (-math.inf, 0))
+    age = now - counted_at
+    if age < ttl:
+        return rows
+    task = _count_tasks.get(key)
+    if task is None:
+        # Shared by every caller in the namespace: no caller's context, charged to the org.
+        task = detached_task(_count_rows(org, namespace, ch), name="policy-namespace-rows")
+        _count_tasks[key] = task
+        task.add_done_callback(functools.partial(_count_done, key, now))
+    if age < 2 * ttl:
+        return rows
+    return await asyncio.shield(task)
+
+
+async def _count_rows(org: str, namespace: str, ch: Any) -> int:
+    from server.auth.context import org_quota_key
+    from server.core.ch import set_query_tag, set_quota_key
+    from server.memory.app.query import live_row_count
+
+    set_query_tag("policy.namespace_rows")
+    set_quota_key(org_quota_key(org))
+    return await live_row_count(org, namespace, ch=ch)
+
+
+def _count_done(key: tuple[str, str], started: float, task: asyncio.Task[int]) -> None:
+    _count_tasks.pop(key, None)
+    if task.cancelled():  # only at shutdown
+        return
+    e = task.exception()  # retrieved here even when no caller waited for it
+    if e is not None:
+        log.warning("policy live-row count of %s/%s failed: %s", key[0], key[1], e)
+        return
+    _row_counts.put(key, (started, task.result()), started=started)
+
+
+# --------------------------------------------------------------------------
 # Rule cache — per (org, namespace), TTL + explicit invalidation
 # --------------------------------------------------------------------------
 
-_cache: dict[tuple[str, str], tuple[float, list[PolicyRule]]] = {}
+
+# Kept policy_cache_ttl_seconds from the read's start.
+_cache: TtlCache[tuple[str, str], list[PolicyRule]] = TtlCache(
+    lambda: settings.policy_cache_ttl_seconds, name="identity.history_rules", maxsize=50_000
+)
 
 
 def invalidate(org: str | None = None, namespace: str | None = None) -> None:
     if org is None:
         _cache.clear()
         return
-    _cache.pop((org, namespace or ""), None)
+    _cache.pop((org, namespace or ""))
 
 
 async def rules_for(org: str, namespace: str, ch: Any | None = None) -> list[PolicyRule]:
     from server.identity.store import policy as policy_repo
-    from server.settings import settings
 
-    now = time.monotonic()
     hit = _cache.get((org, namespace))
-    if hit and (now - hit[0]) < float(settings.policy_cache_ttl_seconds):
-        return hit[1]
+    if hit is not None:
+        return hit
+    started = time.monotonic()
     from server.core.ch import sequential_reads
 
     with sequential_reads():  # a rule another replica just stored
@@ -244,7 +325,7 @@ async def rules_for(org: str, namespace: str, ch: Any | None = None) -> list[Pol
                 str(e)[:200],
             )
             continue
-    _cache[(org, namespace)] = (now, rules)
+    _cache.put((org, namespace), rules, started=started)
     return rules
 
 

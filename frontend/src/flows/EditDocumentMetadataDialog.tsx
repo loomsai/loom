@@ -5,7 +5,12 @@ import { TextAreaField } from "@clickhouse/click-ui/TextAreaField";
 import { TextField } from "@clickhouse/click-ui/TextField";
 import { updateKnowledgeMetadata, type Identity, type KnowledgeEntry } from "../api";
 import { toast } from "../components/Toast";
-import { committedAnyway } from "../lib/errorWords";
+import { WriteConflictNotice } from "../components/WriteConflictNotice";
+import { Alert } from "../components/ui/Alert";
+import { committedAnyway, humanizeError } from "../lib/errorWords";
+import { ApiError } from "../lib/errors";
+import { type WriteConflict, conflictOf, overRevision, useOpenedRevision } from "../lib/guardedWrite";
+import { holdErrorCopy, openHoldAction } from "../lib/legalHolds";
 import { Modal, ModalFooter } from "../components/ui/Modal";
 
 interface Props {
@@ -14,6 +19,9 @@ interface Props {
   identity: Pick<Identity, "org" | "namespace">;
   entry: KnowledgeEntry | null;
   onSaved: () => void;
+  /** A conflict's Reload: the page shows the document as it is now (`live` false: none is
+   *  live). */
+  onReload: (live: boolean) => void;
 }
 
 /**
@@ -27,13 +35,20 @@ interface Props {
  * (embedded and lexically scored) keeps the OLD title + description. The
  * doc row updates immediately; chunks stay as-is until a reindex or a full
  * content re-upload. Note surfaced inline so the user understands.
+ *
+ * The edit is guarded by the revision read as the dialog opens, which must be the one whose
+ * text, title and tags the list row showed: one written since stores nothing, and the dialog
+ * keeps what was typed beside what is live now.
  */
-export function EditDocumentMetadataDialog({ open, onOpenChange, identity, entry, onSaved }: Props) {
+export function EditDocumentMetadataDialog({ open, onOpenChange, identity, entry, onSaved, onReload }: Props) {
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [tagsInput, setTagsInput] = useState("");
   const [reindex, setReindex] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [conflict, setConflict] = useState<WriteConflict | null>(null);
+  const opened = useOpenedRevision(identity, open ? entry : null);
+  const shownConflict = conflict ?? opened.conflict;
 
   useEffect(() => {
     if (open && entry) {
@@ -41,13 +56,16 @@ export function EditDocumentMetadataDialog({ open, onOpenChange, identity, entry
       setDescription(entry.description || "");
       setTagsInput((entry.tags || []).join(", "));
       setReindex(false);
+      setConflict(null);
     }
   }, [open, entry]);
 
   if (!entry) return null;
 
   const onSave = async () => {
+    if (opened.revision === null) return;
     setBusy(true);
+    setConflict(null);
     try {
       const tags = tagsInput
         .split(",")
@@ -58,7 +76,13 @@ export function EditDocumentMetadataDialog({ open, onOpenChange, identity, entry
         description: description.trim(),
         tags,
         reindex,
+        ...overRevision(opened.revision),
       });
+      const conflicted = conflictOf(entry.source_uri, r);
+      if (conflicted) {
+        setConflict(conflicted);
+        return;
+      }
       if (reindex && r.chunks_reindexed > 0) {
         toast(`Saved · re-embedded ${r.chunks_reindexed} chunks`, "ok");
       } else {
@@ -67,6 +91,18 @@ export function EditDocumentMetadataDialog({ open, onOpenChange, identity, entry
       onSaved();
       onOpenChange(false);
     } catch (e) {
+      // Deleted since the dialog opened: there is nothing to save over.
+      if (e instanceof ApiError && e.code === "NOT_FOUND") {
+        setConflict({ sourceUri: entry.source_uri, current: null, note: "" });
+        return;
+      }
+      // Tags that drop a held document's source tag, or holds that could not be read:
+      // nothing was saved, and the dialog keeps the edit.
+      const held = holdErrorCopy(e, "edit");
+      if (held) {
+        toast(held.text, "error", { action: openHoldAction(held, identity.namespace) });
+        return;
+      }
       if (committedAnyway("Save failed", e)) {
         onSaved();
         onOpenChange(false);
@@ -130,12 +166,21 @@ export function EditDocumentMetadataDialog({ open, onOpenChange, identity, entry
               every chunk of the document on each save.
             </p>
           </div>
+          {!!opened.error && <Alert role="alert" state="danger" text={humanizeError(opened.error, { read: true })} />}
+          {shownConflict && (
+            <WriteConflictNotice
+              act="edit"
+              conflict={shownConflict}
+              atOpen={!conflict}
+              onReload={() => onReload(!!shownConflict.current)}
+            />
+          )}
         </div>
         <ModalFooter>
           <Button type="secondary" htmlType="button" disabled={busy} onClick={() => close(false)}>
             Cancel
           </Button>
-          <Button type="primary" htmlType="submit" loading={busy} disabled={busy}>
+          <Button type="primary" htmlType="submit" loading={busy} disabled={busy || opened.revision === null}>
             Save
           </Button>
         </ModalFooter>

@@ -1,8 +1,8 @@
 """The doctor names a double Loom registration and a checkout
 whose code index no credential on the machine can read.
 
-The case pinned: Claude Code carries the plugin's mount AND a user-scope `loom`
-entry (every Loom tool listed twice per session), and neither the plugin's
+The case pinned: Claude Code carries the plugin's mount AND a user-scope entry
+for the same server (every Loom tool listed twice per session), and neither the plugin's
 self-signup token nor the user-scope bearer can read the restricted code
 namespace, so every loom_code_* call is refused on both connections.
 """
@@ -13,7 +13,10 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 import server.cli.doctor_client as dc
+from tests.unit.git_repo import git
 
 
 def _grades(checks: list[tuple[str, str, str]]) -> dict[str, str]:
@@ -27,7 +30,7 @@ def _detail(checks: list[tuple[str, str, str]], name: str) -> str:
 def _plugin_and_entry(home: Path, url: str = "https://loom.test/mcp") -> None:
     (home / ".claude" / "plugins" / "data" / "loom").mkdir(parents=True)
     (home / ".claude.json").write_text(
-        json.dumps({"mcpServers": {"loom": {"type": "http", "url": url}}})
+        json.dumps({"mcpServers": {"loom-team": {"type": "http", "url": url}}})
     )
 
 
@@ -36,7 +39,7 @@ def test_plugin_plus_user_scope_entry_warns_registered_twice(tmp_path: Path) -> 
     checks = dc.claude_code_checks(tmp_path, "https://loom.test")
     assert _grades(checks)["client:claude-code:mcp-duplicate"] == "WARN"
     d = _detail(checks, "client:claude-code:mcp-duplicate")
-    assert "registered twice" in d and "claude mcp remove loom -s user" in d
+    assert "registered twice" in d and "`claude mcp remove loom-team -s user`" in d
     assert "toolset=core: a second roster" in d
 
 
@@ -93,3 +96,64 @@ def test_code_access_is_silent_outside_a_checkout_or_offline() -> None:
     creds = [("plugin/hooks", "t")]
     assert dc.code_access_check("", "https://loom.test", creds, _repos(set())) == []
     assert dc.code_access_check("ClickHouse/loom", "https://loom.test", creds, None) == []
+
+
+def _checkout(tmp_path: Path, url: str) -> Path:
+    """A checkout with no commit whose origin is `url`; nothing is fetched."""
+    work = tmp_path / "work"
+    git(tmp_path, "init", "-b", "main", str(work))
+    git(work, "remote", "add", "origin", url)
+    return work
+
+
+@pytest.mark.parametrize(
+    ("url", "slug"),
+    [
+        ("https://ci:made-up@git.example/api.git", "git.example/api"),
+        ("https://made-up@git.example/api.git", "git.example/api"),
+        ("https://ci@corp.example:made-up@git.example/api.git", "git.example/api"),
+        ("helper::https://ci:made-up@git.example/api", "git.example/api"),
+        ("HTTPS://ci:made-up@Git.Example/Api.git", "Git.Example/Api"),
+        ("ssh://git@git.example/api.git", "git.example/api"),
+    ],
+)
+def test_an_origin_with_user_info_before_a_path_of_one_part_is_named_by_its_host_and_name(
+    tmp_path: Path, url: str, slug: str
+) -> None:
+    """Fails when the slug read from the checkout's origin, the `repo` sent to
+    `code.repos` or the line of `client:code-access` holds a part of the URL's user info,
+    or when an origin whose path has one part is not named by its host and its name, as
+    the server lists it."""
+    read = dc._checkout_slug(_checkout(tmp_path, url))
+    assert read == slug
+    sent: list[dict[str, Any]] = []
+
+    def post(base: str, op: str, body: dict[str, Any], token: str, timeout: float):
+        sent.append(body)
+        return 200, {"repos": []}
+
+    checks = dc.code_access_check(read, "https://loom.test", [("plugin/hooks", "tok")], post)
+    assert sent == [{"org": "", "repo": slug}]
+    assert checks[0][:2] == ("client:code-access", "WARN") and checks[0][2].startswith(f"{slug}:")
+    shown = json.dumps([read, sent, checks])
+    assert [mark for mark in ("ci:", "ci@", "made-up", "git@") if mark in shown] == []
+
+
+def test_an_origin_with_a_path_of_two_parts_or_no_scheme_keeps_its_slug(tmp_path: Path) -> None:
+    """Fails when the slug of an origin with an owner and a name changes with what its URL
+    holds before the host, when the SSH login name of `user@host:path` is cut (a path of
+    one part there names no repository), or when a checkout with no origin reads one."""
+    work = _checkout(tmp_path, "https://git.example/acme/api.git")
+    for url, slug in (
+        ("https://git.example/acme/api.git", "acme/api"),
+        ("https://ci:made-up@git.example/acme/api.git", "acme/api"),
+        ("https://ci@corp.example:made-up@git.example/acme/api.git", "acme/api"),
+        ("ssh://git@git.example:2222/acme/api.git", "acme/api"),
+        ("helper::https://ci:made-up@git.example/acme/api", "acme/api"),
+        ("git@git.example:acme/api.git", "acme/api"),
+        ("git@git.example:api.git", ""),
+    ):
+        git(work, "remote", "set-url", "origin", url)
+        assert dc._checkout_slug(work) == slug, url
+    git(work, "remote", "remove", "origin")
+    assert dc._checkout_slug(work) == ""

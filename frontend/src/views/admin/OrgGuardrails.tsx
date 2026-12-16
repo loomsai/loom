@@ -31,7 +31,8 @@ const MAX_REASON_CHARS = 500;
 /**
  * The org admin's guardrails: the rules every extraction follows (the org's, and what this
  * namespace adds), and the switch that stops every model call for the org's content.
- * Both ops are ORG_ADMIN, so the page shows these panels to an org admin claim only.
+ * Both ops are ORG_ADMIN, so the page shows these panels to an org admin claim only. The
+ * namespace's rules need a picked namespace; the org's panels do not.
  */
 export function OrgGuardrails() {
   const identity = useIdentity();
@@ -41,7 +42,7 @@ export function OrgGuardrails() {
     <div className="mt-8 space-y-6">
       <ModelCallsPanel key={`calls/${identity.org}`} />
       <ExtractionRules key={`org/${identity.org}`} scope="org" />
-      <ExtractionRules key={`ns/${identity.org}/${identity.namespace}`} scope="namespace" />
+      {identity.namespace && <ExtractionRules key={`ns/${identity.org}/${identity.namespace}`} scope="namespace" />}
     </div>
   );
 }

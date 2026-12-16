@@ -1,0 +1,491 @@
+"""Which turns of a meeting or chat are one person's, and the facts a speaker preview
+answers about them. Pure: no I/O.
+
+The clear form (a preview's identifiers) and the hashed form (stored keys) run through
+one matcher, so the preview and every later reader agree on what matched. A name matches
+only where the participant list ties it to no other person's email (R-G11): two people of
+one name are never merged by name.
+"""
+
+from __future__ import annotations
+
+import difflib
+from collections.abc import Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Protocol
+
+from server.core.hashing import sha256_value
+from server.erasure.domain.person_hash import (
+    local_part_tokens,
+    name_tokens,
+    normalize_identifier,
+    normalize_name,
+    person_hash,
+    text_names_person,
+)
+from server.knowledge.domain.discussion import Turn, TurnMap, speaker_key
+from server.memory.domain import refusals
+
+QUOTE_RUN = refusals.ANCHOR  # consecutive words that make a decision a quote
+SAMPLE_CHARS = 120  # not a setting: a suggestion's sample turn
+MAX_SUGGESTIONS = 20  # not a setting: per namespace
+SIMILAR_RATIO = 0.85  # not a setting: difflib ratio of a similar spelling
+_MIN_SIMILAR_CHARS = 5  # not a setting: a shorter name is never "similar"
+_TURN_HASH_VERSION = "loom-turn:v1"
+
+
+class PersonKeys(Protocol):
+    """One person's keys, clear or hashed."""
+
+    def has_email(self, email: str) -> bool: ...
+
+    def has_slack(self, slack_id: str) -> bool: ...
+
+    def has_name(self, label: str) -> bool: ...
+
+    def selection_key(self, label: str) -> str:
+        """The key a selection names `label` by; '' for a blank label."""
+        ...
+
+
+def _normalized(kind: str, values: Iterable[str]) -> frozenset[str]:
+    out = {normalize_identifier(kind, v) for v in values}  # type: ignore[arg-type]
+    out.discard("")
+    return frozenset(out)
+
+
+@dataclass(frozen=True, slots=True)
+class ClearPerson:
+    """A person's identifiers as a request names them, normalized."""
+
+    emails: frozenset[str]
+    slack_ids: frozenset[str]
+    names: frozenset[str]
+
+    @classmethod
+    def of(
+        cls, emails: Iterable[str], slack_ids: Iterable[str], names: Iterable[str]
+    ) -> ClearPerson:
+        return cls(
+            _normalized("email", emails),
+            _normalized("slack_id", slack_ids),
+            _normalized("name", names),
+        )
+
+    def with_slack(self, slack_ids: Iterable[str]) -> ClearPerson:
+        """The person with more Slack member ids (found from an email)."""
+        return ClearPerson(
+            self.emails, self.slack_ids | _normalized("slack_id", slack_ids), self.names
+        )
+
+    def has_email(self, email: str) -> bool:
+        return normalize_identifier("email", email) in self.emails
+
+    def has_slack(self, slack_id: str) -> bool:
+        return normalize_identifier("slack_id", slack_id) in self.slack_ids
+
+    def has_name(self, label: str) -> bool:
+        return normalize_name(label) in self.names
+
+    def selection_key(self, label: str) -> str:
+        return normalize_name(label)
+
+    def speaker_keys(self) -> list[str]:
+        """The speaker keys a turn map holds for this person, sorted: what S1 binds."""
+        keys = {speaker_key("email", v) for v in self.emails}
+        keys |= {speaker_key("slack_id", v) for v in self.slack_ids}
+        keys |= {speaker_key("name", v) for v in self.names}
+        keys.discard("")
+        return sorted(keys)
+
+
+@dataclass(frozen=True, slots=True)
+class HashedPerson:
+    """A person's identifiers as stored: `person_hash` of each."""
+
+    org: str
+    emails: frozenset[str]
+    slack_ids: frozenset[str]
+    names: frozenset[str]
+
+    def has_email(self, email: str) -> bool:
+        return _hashed(self.org, "email", email) in self.emails
+
+    def has_slack(self, slack_id: str) -> bool:
+        return _hashed(self.org, "slack_id", slack_id) in self.slack_ids
+
+    def has_name(self, label: str) -> bool:
+        return _hashed(self.org, "name", label) in self.names
+
+    def selection_key(self, label: str) -> str:
+        return _hashed(self.org, "name", label)
+
+
+def _hashed(org: str, kind: str, value: str) -> str:
+    """`person_hash`, '' for a blank value (which no stored hash equals)."""
+    try:
+        return person_hash(org, kind, value)  # type: ignore[arg-type]
+    except ValueError:
+        return ""
+
+
+@dataclass(frozen=True, slots=True)
+class DocMatch:
+    turn_ids: tuple[int, ...]  # matched turns, after the selection narrowed them
+    # Matched labels before the selection: turn labels, then the names of matched
+    # participants not among them, each in its first spelling.
+    labels: tuple[str, ...]
+    basis: str  # "email" | "slack_id" | "name_only" | ""
+    participants: tuple[int, ...]  # participant indexes to remove, after the selection
+    turn_hashes: tuple[str, ...]  # turn_sha256 of turn_ids, sorted, distinct
+
+
+def _basis(found: Collection[str]) -> str:
+    if "email" in found:
+        return "email"
+    if "slack_id" in found:
+        return "slack_id"
+    return "name_only" if "name" in found else ""
+
+
+def _ties(turn_map: TurnMap) -> dict[str, set[str]]:
+    """normalized name -> the emails of every participant of that name."""
+    out: dict[str, set[str]] = {}
+    for q in turn_map.participants:
+        if q.email and (name := normalize_name(q.name)):
+            out.setdefault(name, set()).add(q.email)
+    return out
+
+
+def _participant_basis(
+    person: PersonKeys, turn_map: TurnMap, ties: Mapping[str, set[str]]
+) -> list[str]:
+    """Per participant: how it matches the person ('email', 'slack_id', 'name') or ''."""
+    chat = turn_map.kind == "chat"
+    out: list[str] = []
+    for q in turn_map.participants:
+        if q.email and person.has_email(q.email):
+            out.append("email")
+        elif chat and q.store_id and person.has_slack(q.store_id):
+            out.append("slack_id")
+        elif (
+            not q.email
+            and person.has_name(q.name)
+            and not _foreign(person, ties, normalize_name(q.name))
+        ):
+            out.append("name")
+        else:
+            out.append("")
+    return out
+
+
+def _foreign(person: PersonKeys, ties: Mapping[str, set[str]], name: str) -> bool:
+    """Whether the list ties `name` to an email that is not the person's."""
+    return any(not person.has_email(e) for e in ties.get(name, ()))
+
+
+def _turn_basis(
+    person: PersonKeys, turn_map: TurnMap, turn: Turn, ties: Mapping[str, set[str]]
+) -> str:
+    parts = turn_map.participants
+    p = parts[turn.speaker_ref] if 0 <= turn.speaker_ref < len(parts) else None
+    if p is not None and p.email and person.has_email(p.email):
+        return "email"
+    if turn_map.kind == "chat" and p is not None and p.store_id and person.has_slack(p.store_id):
+        return "slack_id"
+    tied_elsewhere = (p is not None and bool(p.email)) or _foreign(
+        person, ties, normalize_name(turn.speaker)
+    )
+    return "name" if person.has_name(turn.speaker) and not tied_elsewhere else ""
+
+
+def match_turn_map(
+    person: PersonKeys, turn_map: TurnMap, text: str, *, selected: frozenset[str] | None
+) -> DocMatch:
+    """The person's turns and participants in one document. `selected`: the selection
+    keys of the labels to erase, None when the selection does not name the document (every
+    matched turn and participant); an empty set removes nothing."""
+    ties = _ties(turn_map)
+    found: set[str] = set()
+    labels: dict[str, str] = {}
+    kept: list[Turn] = []
+    for turn in turn_map.turns:
+        basis = _turn_basis(person, turn_map, turn, ties)
+        if not basis:
+            continue
+        found.add(basis)
+        labels.setdefault(normalize_name(turn.speaker), turn.speaker)
+        if selected is None or person.selection_key(turn.speaker) in selected:
+            kept.append(turn)
+    kept_refs = {t.speaker_ref for t in kept}
+    removed: list[int] = []
+    for i, basis in enumerate(_participant_basis(person, turn_map, ties)):
+        if not basis:
+            continue
+        q = turn_map.participants[i]
+        found.add(basis)
+        if (key := normalize_name(q.name)) and key not in labels:
+            labels[key] = q.name
+        if selected is None or person.selection_key(q.name) in selected or i in kept_refs:
+            removed.append(i)
+    hashes = {turn_sha256(t.speaker, turn_body(text, t)) for t in kept}
+    return DocMatch(
+        turn_ids=tuple(t.turn_id for t in kept),
+        labels=tuple(v for v in labels.values() if v.strip()),
+        basis=_basis(found),
+        participants=tuple(removed),
+        turn_hashes=tuple(sorted(hashes)),
+    )
+
+
+def key_basis(person: PersonKeys, keys: Iterable[str]) -> str:
+    """How a map's speaker keys name the person, as S1 and S6 judge it in SQL: "email",
+    "slack_id", "name_only" or ''. The kind is read from the key's prefix."""
+    found: set[str] = set()
+    for key in keys:
+        kind, _, value = key.partition(":")
+        if kind == "email" and person.has_email(value):
+            found.add("email")
+        elif kind == "slack_id" and person.has_slack(value):
+            found.add("slack_id")
+        elif kind == "name" and person.has_name(value):
+            found.add("name")
+    return _basis(found)
+
+
+def turn_body(text: str, turn: Turn) -> str:
+    """The words of a turn: its paragraph without a leading `<speaker>: `."""
+    body = text[turn.char_start : turn.char_end]
+    head = f"{turn.speaker}: "
+    return body[len(head) :] if turn.speaker and body.startswith(head) else body
+
+
+def turn_sha256(label: str, body: str) -> str:
+    """A turn's hash: its speaker and its words, spacing and case ignored."""
+    return sha256_value([_TURN_HASH_VERSION, normalize_name(label), refusals.tokens(body)])
+
+
+def preview_sha256(
+    selection: Mapping[str, Mapping[str, Sequence[str]]],
+    turns: Mapping[str, Mapping[str, Sequence[str]]],
+) -> str:
+    """The hash an erasure request is checked against: per namespace and document, the
+    selected labels and the selected turns' hashes. Order free; an empty turn list
+    counts as none."""
+    return sha256_value(
+        {
+            "v": 1,
+            "selection": {
+                ns: {
+                    uri: sorted({normalize_name(lb) for lb in labels}) for uri, labels in d.items()
+                }
+                for ns, d in selection.items()
+            },
+            "turns": {
+                ns: {uri: sorted(set(hashes)) for uri, hashes in d.items() if hashes}
+                for ns, d in turns.items()
+            },
+        }
+    )
+
+
+def _windows(words: Sequence[str]) -> Iterable[tuple[str, ...]]:
+    return (tuple(words[i : i + QUOTE_RUN]) for i in range(len(words) - QUOTE_RUN + 1))
+
+
+def quote_runs(bodies: Sequence[str]) -> set[tuple[str, ...]]:
+    """Every run of QUOTE_RUN consecutive words of the bodies."""
+    runs: set[tuple[str, ...]] = set()
+    for body in bodies:
+        runs.update(_windows(refusals.tokens(body)))
+    return runs
+
+
+def quotes_person(texts: Sequence[str], runs: Collection[tuple[str, ...]]) -> bool:
+    """Whether a text holds one of the person's runs of QUOTE_RUN words."""
+    if not runs:
+        return False
+    return any(w in runs for t in texts for w in _windows(refusals.tokens(t)))
+
+
+def names_person(texts: Sequence[str], needles: frozenset[tuple[str, ...]]) -> bool:
+    """Whether a text names the person (`text_names_person`)."""
+    return any(text_names_person(t, needles) is not None for t in texts)
+
+
+def mention_count(
+    turn_map: TurnMap,
+    text: str,
+    matched: Collection[int],
+    needles: frozenset[tuple[str, ...]],
+) -> int:
+    """How many turns of other speakers name the person: what an erasure keeps."""
+    return sum(
+        1
+        for t in turn_map.turns
+        if t.turn_id not in matched and text_names_person(turn_body(text, t), needles) is not None
+    )
+
+
+def resembles(label: str, given: Sequence[tuple[str, ...]]) -> bool:
+    """Whether a speaker label may be the person under another spelling: the same first
+    word and one name of one word or second words with one first letter ("Ana R." and
+    "Ana Ruiz"), the words of an email's local part, or a spelling at least SIMILAR_RATIO
+    alike ("Ana Ruíz" and "Ana Ruiz")."""
+    words = name_tokens(label)
+    if not words:
+        return False
+    flat = normalize_name(label)
+    for g in given:
+        if not g:
+            continue
+        if words == g:
+            return True
+        if words[0] == g[0] and (len(words) == 1 or len(g) == 1 or words[1][:1] == g[1][:1]):
+            return True
+        joined = " ".join(g)
+        if (
+            len(joined) >= _MIN_SIMILAR_CHARS
+            and difflib.SequenceMatcher(None, flat, joined).ratio() >= SIMILAR_RATIO
+        ):
+            return True
+    return False
+
+
+def given_tokens(names: Iterable[str], emails: Iterable[str]) -> list[tuple[str, ...]]:
+    """What `resembles` compares a label with: the words of each name and local part."""
+    found = [name_tokens(n) for n in names] + [local_part_tokens(e) for e in emails]
+    return [t for t in found if t]
+
+
+@dataclass(frozen=True, slots=True)
+class ChangeDoc:
+    """A document the preview lists now, as `change_lines` compares it."""
+
+    title: str
+    kind: str  # meeting | chat
+    revision: int
+    # every matched turn's hash, before the selection -> its speaker's normalized label
+    labels: Mapping[str, str]
+    selected: frozenset[str]  # the selected turns' hashes
+
+
+@dataclass(frozen=True, slots=True)
+class GoneDoc:
+    """The newest row of a document an earlier preview listed that the preview lists no
+    more."""
+
+    title: str
+    revision: int
+    item_time: datetime | None
+    deleted: bool
+
+
+def _plural(n: int, one: str, many: str) -> str:
+    return f"{n} {one if n == 1 else many}"
+
+
+def change_lines(
+    earlier: Mapping[str, Sequence[str]],
+    earlier_revisions: Mapping[str, int],
+    now: Mapping[str, ChangeDoc],
+    gone: Mapping[str, GoneDoc | None],
+) -> list[str]:
+    """What changed in one namespace's sources since an earlier preview, as sentences.
+    `gone` holds each address of `earlier` that `now` lacks, None for one with no row
+    left. A live document at the revision the earlier preview read did not change: a turn
+    matched or selected only now, or the document left off the list, comes from the
+    request (its identifiers, its selection, the list's cap). In one that moved, a turn
+    selected only now is new when the earlier preview selected turns of its label that
+    are still there; else a name added
+    since may select it, and the line says only that it is selected. The turns the
+    selection leaves out are never compared, so a moved document that holds some is never
+    said to have new turns by others only."""
+    if not earlier and not earlier_revisions:
+        return []
+    lines: list[str] = []
+    replied = {"meeting": 0, "chat": 0}
+    for uri in sorted(set(earlier) | set(earlier_revisions)):
+        before = frozenset(earlier.get(uri, ()))
+        doc = now.get(uri)
+        if doc is None:
+            lines.extend(_gone_line(uri, gone.get(uri), len(before), earlier_revisions.get(uri)))
+            continue
+        if earlier_revisions.get(uri) == doc.revision:
+            continue
+        if not before and doc.labels:
+            # Left out or participant only then: no earlier turn to compare with.
+            lines.append(f"{doc.title} changed since the preview")
+            continue
+        kept = before & doc.labels.keys()
+        changed = len(before) - len(kept)
+        spoke = {doc.labels[h] for h in kept}
+        selected_now = doc.selected - before
+        added = sum(doc.labels.get(h) in spoke for h in selected_now)
+        more = len(selected_now) - added
+        if changed:
+            lines.append(f"{doc.title}: {changed} of this person's turns changed since the preview")
+        if added:
+            lines.append(f"{doc.title}: {_plural(added, 'new turn', 'new turns')} by this person")
+        if more:
+            turns = _plural(more, "more turn of this person is", "more turns of this person are")
+            lines.append(f"{doc.title}: {turns} selected")
+        if uri in earlier_revisions and not (changed or added or more):
+            if doc.labels.keys() - doc.selected:
+                # A new turn of a label left out would be unseen: "none by this person"
+                # could be false.
+                lines.append(f"{doc.title} changed since the preview")
+            else:
+                replied["chat" if doc.kind == "chat" else "meeting"] += 1
+    if replied["chat"]:
+        n = replied["chat"]
+        lines.append(f"{_plural(n, 'thread has', 'threads have')} new replies, none by this person")
+    if replied["meeting"]:
+        n = replied["meeting"]
+        lines.append(
+            f"{_plural(n, 'transcript has', 'transcripts have')} new turns, none by this person"
+        )
+    fresh = len(set(now) - set(earlier) - set(earlier_revisions))
+    if fresh:
+        lines.append(_plural(fresh, "new document matches", "new documents match"))
+    return lines
+
+
+def _gone_line(uri: str, doc: GoneDoc | None, turns: int, revision: int | None) -> list[str]:
+    if doc is None:
+        return [f"The document at {uri} was deleted"]
+    if doc.deleted:
+        day = doc.item_time.strftime("%Y-%m-%d") if doc.item_time else "no date"
+        return [f"{doc.title} · {day} was deleted"]
+    if doc.revision == revision:
+        return []
+    if not turns:
+        return [f"{doc.title} changed since the preview"]
+    return [f"{doc.title}: {turns} of this person's turns changed since the preview"]
+
+
+__all__ = [
+    "MAX_SUGGESTIONS",
+    "QUOTE_RUN",
+    "SAMPLE_CHARS",
+    "SIMILAR_RATIO",
+    "ChangeDoc",
+    "ClearPerson",
+    "DocMatch",
+    "GoneDoc",
+    "HashedPerson",
+    "PersonKeys",
+    "change_lines",
+    "given_tokens",
+    "key_basis",
+    "match_turn_map",
+    "mention_count",
+    "names_person",
+    "preview_sha256",
+    "quote_runs",
+    "quotes_person",
+    "resembles",
+    "turn_body",
+    "turn_sha256",
+]

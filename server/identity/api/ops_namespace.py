@@ -13,6 +13,8 @@ from server.identity.api.models import (
     NamespaceDeleteOutput,
     NamespaceGetInput,
     NamespaceGetOutput,
+    NamespaceHistoryCoverageInput,
+    NamespaceHistoryCoverageOutput,
     NamespaceJoinInput,
     NamespaceJoinOutput,
     NamespaceLeaveInput,
@@ -31,6 +33,10 @@ from server.identity.api.models import (
     NamespaceRollbackOutput,
     NamespaceSnapshotInput,
     NamespaceSnapshotOutput,
+)
+from server.identity.api.models_findings_history import (
+    NamespaceFindingsHistoryInput,
+    NamespaceFindingsHistoryOutput,
 )
 from server.identity.api.models_inventory import (
     NamespaceInventoryInput,
@@ -64,7 +70,13 @@ from server.identity.api.models_namespace_guide import (
     NamespaceGuideSetInput,
     NamespaceGuideSetOutput,
 )
-from server.identity.api.models_namespace_tune import NamespaceTuneInput, NamespaceTuneOutput
+from server.identity.api.models_namespace_tune import (
+    NamespaceTuneApplyInput,
+    NamespaceTuneApplyOutput,
+    NamespaceTuneInput,
+    NamespaceTuneOutput,
+)
+from server.identity.api.models_worklist import NamespaceWorklistInput, NamespaceWorklistOutput
 from server.identity.app.namespace import (
     handle_namespace_browse,
     handle_namespace_delete,
@@ -79,11 +91,15 @@ from server.identity.app.namespace_catalog import (
     handle_namespace_search_categories,
     handle_namespace_taxonomy,
 )
+from server.identity.app.namespace_findings_history import handle_namespace_findings_history
 from server.identity.app.namespace_guide import (
     guide_audit_subject,
     handle_namespace_guide_get,
     handle_namespace_guide_history,
     handle_namespace_guide_set,
+)
+from server.identity.app.namespace_history_coverage import (
+    handle_namespace_history_coverage,
 )
 from server.identity.app.namespace_inventory import handle_namespace_inventory
 from server.identity.app.namespace_membership import (
@@ -104,7 +120,12 @@ from server.identity.app.namespace_snapshot import (
 )
 from server.identity.app.namespace_summary import handle_namespace_summary
 from server.identity.app.namespace_tune import handle_namespace_tune
+from server.identity.app.namespace_tune_apply import (
+    audit_subject as tune_apply_audit_subject,
+)
+from server.identity.app.namespace_tune_apply import handle_namespace_tune_apply
 from server.identity.app.namespace_validate import handle_namespace_validate
+from server.identity.app.namespace_worklist import handle_namespace_worklist
 from server.operations.base import Operation, Role
 
 namespace_register = Operation(
@@ -180,7 +201,7 @@ namespace_join = Operation(
     idempotent=True,
     required_role=Role.VIEWER,
     audit=True,
-    # Handler enforces visibility=public + writes the grants row.
+    # The handler applies the namespace's join rule and writes the grants row.
     skip_namespace_authz=True,
 )
 
@@ -280,6 +301,18 @@ namespace_rollback = Operation(
     idempotent=False,
     required_role=Role.ADMIN,
     audit=True,
+)
+
+
+namespace_history_coverage = Operation(
+    name="namespace.history_coverage",
+    maturity="experimental",
+    input_model=NamespaceHistoryCoverageInput,
+    output_model=NamespaceHistoryCoverageOutput,
+    handler=handle_namespace_history_coverage,
+    idempotent=True,
+    required_role=Role.VIEWER,
+    audit=False,
 )
 
 
@@ -388,6 +421,20 @@ namespace_tune = Operation(
 )
 
 
+namespace_tune_apply = Operation(
+    name="namespace.tune_apply",
+    maturity="experimental",
+    input_model=NamespaceTuneApplyInput,
+    output_model=NamespaceTuneApplyOutput,
+    handler=handle_namespace_tune_apply,
+    # A repeat finds each applied draft no longer proposed, or refused by its guard.
+    idempotent=True,
+    required_role=Role.WRITER,
+    audit=True,
+    audit_subject=tune_apply_audit_subject,
+)
+
+
 namespace_register_ontology = Operation(
     name="namespace.register_ontology",
     input_model=NamespaceRegisterOntologyInput,
@@ -449,6 +496,30 @@ namespace_guide_history = Operation(
 )
 
 
+namespace_worklist = Operation(
+    name="namespace.worklist",
+    maturity="experimental",
+    input_model=NamespaceWorklistInput,
+    output_model=NamespaceWorklistOutput,
+    handler=handle_namespace_worklist,
+    idempotent=True,
+    required_role=Role.VIEWER,
+    audit=False,
+)
+
+
+namespace_findings_history = Operation(
+    name="namespace.findings_history",
+    maturity="experimental",
+    input_model=NamespaceFindingsHistoryInput,
+    output_model=NamespaceFindingsHistoryOutput,
+    handler=handle_namespace_findings_history,
+    idempotent=True,
+    required_role=Role.VIEWER,
+    audit=False,
+)
+
+
 OPERATIONS: list[Operation] = [
     namespace_register,
     namespace_list,
@@ -463,6 +534,7 @@ OPERATIONS: list[Operation] = [
     namespace_snapshot,
     namespace_restore,
     namespace_rollback,
+    namespace_history_coverage,
     namespace_taxonomy,
     namespace_register_category,
     namespace_list_categories,
@@ -472,9 +544,12 @@ OPERATIONS: list[Operation] = [
     namespace_validate,
     namespace_audit,
     namespace_tune,
+    namespace_tune_apply,
     namespace_register_ontology,
     namespace_list_ontology,
     namespace_guide_get,
     namespace_guide_set,
     namespace_guide_history,
+    namespace_worklist,
+    namespace_findings_history,
 ]

@@ -6,6 +6,7 @@ import time
 import uuid
 from typing import Any
 
+from server.core import org_registry
 from server.knowledge.app.gaps import erasure_since
 from server.knowledge.store import query_history as repo
 from server.knowledge.store.query_history_remote import read_groups
@@ -20,6 +21,25 @@ from server.workers.cost_event import emit_worker_cost_event_for
 from server.workers.status import record_pass
 
 _START_CURSOR = str(uuid.UUID(int=0))
+_LOG_NOTE = (
+    "The SQL, tables and columns come from the source's query log, "
+    "for the latest run of this query."
+)
+_CUT_NOTE = " A list is cut at its limit: the source read more than it names."
+
+
+def _log_record(group: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    """What a draft rests on, as the source's log recorded it, and the row's note on it."""
+    tables_capped, columns_capped = bool(group["tables_capped"]), bool(group["columns_capped"])
+    rests_on = {
+        "sql": group["sql"],
+        "lists_from": "query_log",
+        "tables_capped": tables_capped,
+        "columns_capped": columns_capped,
+        "tables": list(group["read_tables"]),
+        "columns": list(group["read_columns"]),
+    }
+    return rests_on, _LOG_NOTE + (_CUT_NOTE if tables_capped or columns_capped else "")
 
 
 def _cursor() -> str:
@@ -36,13 +56,20 @@ async def run_pass() -> dict[str, int]:
         return result
     await require_draft_fleet()
     deadline = time.monotonic() + settings.knowledge_query_history_max_pass_seconds / 2
-    sources = await repo.active_after(_cursor(), settings.knowledge_query_history_max_sources)
+    refused = await org_registry.work_refused()
+    if refused is None:  # a shut cell gate: nothing may be taken
+        return result
+    sources = await repo.active_after(
+        _cursor(), settings.knowledge_query_history_max_sources, refused=refused
+    )
     with record_pass("query_history") as rec:
         for source in sources:
             pass_context.check_stop()
             if time.monotonic() >= deadline:
                 break
             pass_context.set_cursor(str(source["source_id"]))
+            if not org_registry.takes_work(str(source["org"]), refused):
+                continue  # its org is not active on this cell: the rotation comes back
             pass_context.set_namespace(f"{source['org']}/{source['namespace']}")
             try:
                 result["attempted"] += await _source(source, deadline)
@@ -102,14 +129,17 @@ async def _source(source: dict[str, Any], deadline: float) -> int:
         started = time.monotonic()
         cost_accumulator.begin_op()
         try:
+            rests_on, note = _log_record(group)
             await draft(
                 org,
                 namespace,
                 kind="query_history",
                 resource_id=resource,
                 evidence={"sql": group["sql"]},
+                rests_on=rests_on,
                 supporters=int(group["users"]),
                 still_valid=group_valid,
+                note=note,
             )
         except customer.HOLDS:
             raise

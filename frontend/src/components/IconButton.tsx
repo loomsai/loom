@@ -35,9 +35,6 @@ export const IconButton = forwardRef<HTMLButtonElement, IconButtonProps>(functio
         aria-label={label}
         className={minTarget ? `pointer-fine:min-h-6 pointer-fine:min-w-6 ${className ?? ""}`.trim() : className}
         {...rest}
-        // A tooltip that only repeats the name would be read again as its description;
-        // a longer one keeps the description Radix ties to it, and a caller's own stays.
-        {...(tooltip ? {} : { "aria-describedby": rest["aria-describedby"] })}
       />
     </Tip>
   );

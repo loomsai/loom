@@ -35,6 +35,7 @@ _ONE_AT_A_TIME: list[tuple[str, Any]] = [
     ("alpha", 0.0),
     ("auto_touch", False),
     ("namespace_scope", "all_mine"),
+    ("namespace_scope", "taken_up"),
     ("namespace_scope", ""),
     ("bodies", "unit"),
     ("bodies", ""),

@@ -5,8 +5,11 @@ import { useRowSelection } from "./useRowSelection";
 
 const NAMES = ["one", "two", "three", "four", "five"];
 
-function List({ names = NAMES }: { names?: string[] }) {
-  const sel = useRowSelection(names);
+/** "two" and "three" are one group; every other row is its own. */
+const paired = (name: string) => (name === "three" ? "two" : name);
+
+function List({ names = NAMES, groupOf }: { names?: string[]; groupOf?: (name: string) => string }) {
+  const sel = useRowSelection(names, { groupOf });
   return (
     <>
       <input type="checkbox" aria-label="Select all on this page" checked={sel.allSelected} onChange={sel.toggleAll} />
@@ -87,5 +90,39 @@ describe("useRowSelection", () => {
     // "two" comes back (the page before, a cleared search, another namespace's row): unticked.
     rerender(<List />);
     expect(picked()).toBe("four");
+  });
+
+  it("keeps one selected row of a group on a tick and on select-all", async () => {
+    // Fails when a tick or the select-all checkbox selects two rows of one group, or when
+    // select-all drops the row of a group that was selected before it.
+    render(<List groupOf={paired} />);
+    const user = userEvent.setup();
+    const all = screen.getByLabelText("Select all on this page");
+    await user.click(screen.getByLabelText("Select three"));
+    await user.click(screen.getByLabelText("Select two"));
+    expect(picked()).toBe("three");
+    await user.click(all);
+    expect(new Set(picked()?.split(","))).toEqual(new Set(["one", "three", "four", "five"]));
+    // One row of every group is selected, so the next click clears them.
+    expect(all).toBeChecked();
+    await user.click(all);
+    expect(picked()).toBe("");
+    // With none selected, each group gives its first row on the page.
+    await user.click(all);
+    expect(picked()).toBe("one,two,four,five");
+  });
+
+  it("a range passes over the other row of a group, and takes the row clicked", async () => {
+    // Fails when a Shift-click selects two rows of one group, or leaves the clicked row out
+    // for an unselected row of its group earlier in the range.
+    render(<List groupOf={paired} />);
+    const user = userEvent.setup();
+    await user.click(screen.getByLabelText("Select one"));
+    await user.keyboard("{Shift>}");
+    await user.click(screen.getByLabelText("Select three"));
+    expect(picked()).toBe("one,three");
+    await user.click(screen.getByLabelText("Select five"));
+    await user.keyboard("{/Shift}");
+    expect(new Set(picked()?.split(","))).toEqual(new Set(["one", "three", "four", "five"]));
   });
 });

@@ -36,7 +36,7 @@ const hit = (key: string, rank_score: number): SearchHit => ({
 
 async function score(text = "deploy") {
   fireEvent.change(screen.getByLabelText("Recall query"), { target: { value: text } });
-  return screen.findByRole("table", { name: "Recall scores" }, { timeout: 3000 });
+  return screen.findByRole("table", { name: "Recall scores" });
 }
 
 describe("Ask about this on a Recall lab result", () => {
@@ -83,13 +83,16 @@ describe("Ask about this on a Recall lab result", () => {
       </>,
     );
     const table = await score("deploy  steps");
+    // The newer query's search stays out, so the rows cannot change under the click.
+    searchMemory.mockReturnValue(new Promise(() => {}));
     // A newer query typed while these rows show: the line names the one they answer.
     fireEvent.change(screen.getByLabelText("Recall query"), { target: { value: "rollback" } });
     const second = within(table).getAllByRole("row")[2];
     const ask = within(second).getByRole("button", { name: "Ask AI about this result" });
     expect(ask).toHaveTextContent("Ask");
     await userEvent.setup().click(ask);
-    await waitFor(() => expect(screen.getByLabelText("Question")).toHaveFocus(), { timeout: 3000 });
+    // The field is in the panel's body, which the first Ask loads.
+    await waitFor(() => expect(screen.getByLabelText("Question")).toHaveFocus(), { timeout: 10_000 });
     expect(useStore.getState().inspectedMemoryKey).toBeNull();
     expect(useDock.getState().item).toMatchObject({
       view: "recall",
@@ -97,7 +100,8 @@ describe("Ask about this on a Recall lab result", () => {
       line: 'result 2, memory "rollback_runbook", for the query "deploy steps"',
     });
     expect(screen.getByTestId("assistant-page-chip")).toHaveTextContent("Includes: Recall · result rollback_runbook");
-  });
+    // The first Ask loads the assistant panel's body, a lazy import.
+  }, 15_000);
 
   it("quotes a key or query that holds quotes, as one JSON string each", async () => {
     searchMemory.mockResolvedValue({ results: [hit('say "hi"', 0.9)] });
@@ -120,13 +124,13 @@ describe("Ask about this on a Recall lab result", () => {
   });
 
   it("an unavailable Ask opens nothing either", async () => {
-    useDock.setState({ reason: { kind: "starting" }, reasonShort: "setting up" });
+    useDock.setState({ reason: { kind: "failing" }, reasonShort: "configuration failed" });
     render(<RecallLab />);
     const table = await score();
     const ask = within(within(table).getAllByRole("row")[1]).getByRole("button", {
       name: "Ask AI about this result",
     });
-    expect(ask).toHaveAccessibleDescription("Ask AI can't answer now: setting up.");
+    expect(ask).toHaveAccessibleDescription("Ask AI can't answer now: configuration failed.");
     await userEvent.setup().click(ask);
     expect(useStore.getState().inspectedMemoryKey).toBeNull();
     expect(useDock.getState().open).toBe(false);

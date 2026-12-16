@@ -10,7 +10,7 @@ import type {
 import { NameBadge } from "../../components/AgentBadge";
 import { Stat, Unavailable } from "../../components/ui";
 import { ListTime } from "../../components/ui/ListTime";
-import { useClamped } from "../../components/ui/TextClamp";
+import { useClamped } from "../../components/ui/useClamped";
 import { fmtInt, sentenceCase } from "../../lib/format";
 import { INSPECTED_AS, shownName } from "./subjects";
 

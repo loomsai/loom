@@ -1,5 +1,8 @@
 """The unit conftest finds a source module first imported while a test patched a name
-it binds at import, and drops it after that test, so no later test sees the double."""
+it binds at import, and drops it after that test, so no later test sees the double.
+
+The cases that need a fresh process for another conftest guard are here too.
+"""
 
 from __future__ import annotations
 
@@ -180,3 +183,29 @@ def test_a_function_left_in_the_llm_cache_fails_the_test(
     result = pytester.runpytest_subprocess("-p", "no:randomly", "-p", "no:cacheprovider")
     result.assert_outcomes(passed=1, errors=1)
     result.stdout.fnmatch_lines(["*test double in a provider cache: server.llm.client._cached*"])
+
+
+_PROVIDER_KEY_TESTS = """
+from server.core.provider_keys import install_provider_keys, saved_key_presence
+
+
+def test_a_key_left_installed():
+    install_provider_keys({"openai": "k"})
+    assert saved_key_presence() == {"openai": True}
+
+
+def test_the_next_test_finds_no_key():
+    assert saved_key_presence() == {}
+"""
+
+
+def test_a_provider_key_left_installed_is_gone_before_the_next_test(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PYTHONPATH", str(_REPO))
+    pytester.makeconftest(
+        "from tests.unit.conftest import _provider_keys_left_empty  # noqa: F401\n"
+    )
+    pytester.makepyfile(test_inner=_PROVIDER_KEY_TESTS)
+    result = pytester.runpytest_subprocess("-p", "no:randomly", "-p", "no:cacheprovider")
+    result.assert_outcomes(passed=2)

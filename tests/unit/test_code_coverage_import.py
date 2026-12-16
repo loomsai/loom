@@ -266,7 +266,8 @@ class StubRepo:
     async def live_file_hashes(self, org: str, ns: str) -> dict[str, str]:
         return {p: "h" for p in self.live}
 
-    async def live_coverage_pairs(self, org: str, ns: str) -> set[tuple[str, str]]:
+    async def live_test_pairs(self, org: str, ns: str, method: str) -> set[tuple[str, str]]:
+        assert method == "coverage"
         return set(self.pairs)
 
     async def live_coverage_files(self, org: str, ns: str) -> set[str]:

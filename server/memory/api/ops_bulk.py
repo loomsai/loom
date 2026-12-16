@@ -28,6 +28,7 @@ from server.memory.app.extract.handler import (
     handle_memory_set_from_messages,
 )
 from server.memory.app.query import handle_memory_bulk_get
+from server.memory.app.read_receipts import records_receipts
 from server.operations.base import Operation, Role
 
 # ============================================================
@@ -110,7 +111,7 @@ memory_bulk_get = Operation(
     name="memory.bulk_get",
     input_model=MemoryBulkGetInput,
     output_model=MemoryBulkGetOutput,
-    handler=handle_memory_bulk_get,
+    handler=records_receipts()(handle_memory_bulk_get),
     idempotent=True,
     required_role=Role.VIEWER,
     audit=False,

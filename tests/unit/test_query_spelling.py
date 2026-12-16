@@ -1,4 +1,5 @@
-"""A lowercased word in a short query embeds in the spelling the corpus uses."""
+"""A lowercased word in a short query embeds in the spelling the corpus uses: a
+whole-namespace caller's from the roll-up, a narrowed caller's from its own rows."""
 
 from __future__ import annotations
 
@@ -10,15 +11,23 @@ from typing import Any
 
 import pytest
 
+from server.core.tenant_pool import TenantPool
 from server.memory.api.models_search import MemorySearchInput
 from server.memory.app.search import query_spelling as app
 from server.memory.domain.query_spelling import apply_spellings, pick_spellings, spelling_candidates
 from server.settings import settings
 
 
-def _input(query: str = "datalakecatalog") -> MemorySearchInput:
+def _input(query: str = "datalakecatalog", read_scope: str = "own_user") -> MemorySearchInput:
+    """A search's input as the transport pins it; narrowed unless `read_scope` says not."""
     return MemorySearchInput(
-        org="o", namespace="ns", agent="*", query=query, user_id="u1", session_id="s1"
+        org="o",
+        namespace="ns",
+        agent="*",
+        query=query,
+        user_id="u1",
+        session_id="s1",
+        read_scope=read_scope,
     )
 
 
@@ -37,13 +46,21 @@ def _empty_caches():
     app._failed.clear()
 
 
+def _streak() -> tuple[int, float]:
+    """The failure streak of namespace `ns`: (failures in a row, retry_at)."""
+    streak = app._failed.get(("o", "ns"))
+    assert streak is not None
+    return streak
+
+
 def _lookup_returns(monkeypatch, rows):
-    async def spelling_rows(_ch, q, tokens):
+    async def spelling_rows(*_a):
         if isinstance(rows, BaseException):
             raise rows
         return rows
 
     monkeypatch.setattr(app, "spelling_rows", spelling_rows)
+    monkeypatch.setattr(app, "namespace_spelling_rows", spelling_rows)
     monkeypatch.setattr(app, "get_client", lambda: None)
 
 
@@ -142,7 +159,7 @@ def test_a_failing_namespace_backs_off_longer_each_time_and_warns_once(monkeypat
             assert asyncio.run(_spellings(_input())) is None
             # Once backing off, another query in the namespace waits it out too.
             asyncio.run(_spellings(_input("iceberg")))
-            clock[0] = app._failed[("o", "ns")][1] + 1  # wait out any back-off
+            clock[0] = _streak()[1] + 1  # wait out any back-off
     # Below the threshold every query reads (and fails); from the third, a minute, doubling.
     gaps = [round(b - a) for a, b in zip(calls, calls[1:], strict=False)]
     assert gaps == [0, 1, 61, 121, 241, 481]
@@ -153,7 +170,7 @@ def test_a_failing_namespace_backs_off_longer_each_time_and_warns_once(monkeypat
 def test_a_success_ends_the_back_off(monkeypatch):
     _lookup_returns(monkeypatch, TimeoutError())
     asyncio.run(_spellings(_input()))
-    app._failed[("o", "ns")] = (3, 0.0)  # its back-off has run out
+    app._failed.put(("o", "ns"), (3, 0.0))  # its back-off has run out
     _lookup_returns(monkeypatch, {"DataLakeCatalog": 7})
     assert asyncio.run(_spellings(_input())) == {"datalakecatalog": "DataLakeCatalog"}
     assert ("o", "ns") not in app._failed
@@ -251,8 +268,8 @@ async def test_a_busy_pool_does_not_hold_back_the_embed(monkeypatch):
     monkeypatch.setattr(settings, "ch_pool_wait_ms", 5000)
     client = _ch_client(_no_rows)
     client._ensure_state()
-    client._slots = asyncio.Semaphore(1)
-    await client._slots.acquire()  # every connection is busy
+    client._slots = TenantPool(lambda: 1)
+    assert client._slots.take()  # every connection is busy
     vec, spellings, took = await _embed_beside(monkeypatch, client)
     assert (vec, spellings) == ([1.0], None)
     assert took < settings.memory_search_spelling_lookup_timeout_s + 0.2
@@ -296,8 +313,8 @@ async def test_lookups_failing_together_count_as_one_failure(monkeypatch, caplog
         got = await asyncio.gather(*(_spellings(_input(q)) for q in queries))
     assert got == [None] * 20
     # One slow moment, twenty lookups caught in it: one failure, no back-off, no warning.
-    assert app._failed[("o", "ns")][0] == 1
-    assert app._failed[("o", "ns")][1] <= time.monotonic()
+    assert _streak()[0] == 1
+    assert _streak()[1] <= time.monotonic()
     assert not [r for r in caplog.records if r.levelno == logging.WARNING]
 
 
@@ -322,11 +339,12 @@ class _FakeEmbedder:
 async def test_memory_search_reports_the_spelling_in_retrieval_work(monkeypatch, spellings, work):
     from server.memory.app.search.embed import _embed_search_query
 
-    async def lookup(_q, _tokens, _key):
+    async def lookup(*_a):
         await asyncio.sleep(0)  # a real lookup waits on ClickHouse, so the as-typed embed starts
         return spellings
 
-    monkeypatch.setattr(app, "_lookup", lookup)
+    monkeypatch.setattr(app, "_read_rollup", lookup)
+    monkeypatch.setattr(app, "_scan_own_rows", lookup)
     actual_work: dict[str, Any] = {"embedding_calls": 0}
     clock = SimpleNamespace(mark=lambda _stage: None)
     no_hyde = _input().model_copy(update={"hyde": False})
@@ -350,13 +368,14 @@ async def test_memory_search_trace_reports_the_spelling(monkeypatch, spellings, 
     from server.memory.api.models_search import MemorySearchTraceInput
     from server.memory.app.search import trace
 
-    async def lookup(_q, _tokens, _key):
+    async def lookup(*_a):
         return spellings
 
     async def no_hits(_q):
         return []
 
-    monkeypatch.setattr(app, "_lookup", lookup)
+    monkeypatch.setattr(app, "_read_rollup", lookup)
+    monkeypatch.setattr(app, "_scan_own_rows", lookup)
     monkeypatch.setattr(trace, "get_embedder", lambda: _FakeEmbedder())
     monkeypatch.setattr(retrieval, "vector_search_trace", no_hits)
     out = await trace.handle_memory_search_trace(
@@ -369,15 +388,15 @@ def test_the_back_off_map_stays_bounded_and_forgets_ended_streaks(monkeypatch):
     clock = [1000.0]
     monkeypatch.setattr(app.time, "monotonic", lambda: clock[0])
     _lookup_returns(monkeypatch, TimeoutError())
-    monkeypatch.setattr(app, "_FAILED_SIZE", 16)
-    for i in range(app._FAILED_SIZE + 4):
+    monkeypatch.setattr(app._failed, "_maxsize", 16)
+    for i in range(20):
         asyncio.run(_spellings(_input().model_copy(update={"namespace": f"ns{i}"})))
-    assert len(app._failed) == app._FAILED_SIZE
-    assert ("o", "ns0") not in app._failed  # the oldest went first
-    # An hour after their back-offs end, the next failure clears them all.
+    assert len(app._failed) == 16
+    assert ("o", "ns0") not in app._failed  # the least recently read went first
+    # An hour after their back-offs end, they expire, and the next failure's put drops them.
     clock[0] += app._CACHE_TTL_S + app._MAX_BACKOFF_S + 1
     asyncio.run(_spellings(_input().model_copy(update={"namespace": "late"})))
-    assert list(app._failed) == [("o", "late")]
+    assert len(app._failed) == 1 and ("o", "late") in app._failed
 
 
 async def test_an_embed_that_raises_before_awaiting_leaves_no_task_running(monkeypatch):
@@ -422,12 +441,20 @@ async def test_a_failed_rewrite_embed_still_counts_both_calls(monkeypatch):
 
 
 def test_a_cache_hit_keeps_the_answer_from_being_evicted_first(monkeypatch):
-    _lookup_returns(monkeypatch, {"DataLakeCatalog": 7})
-    monkeypatch.setattr(app, "_CACHE_SIZE", 2)
+    looked = []
+
+    async def spelling_rows(_ch, _q, tokens):
+        looked.append(tuple(tokens))
+        return {"DataLakeCatalog": 7}
+
+    monkeypatch.setattr(app, "spelling_rows", spelling_rows)
+    monkeypatch.setattr(app, "get_client", lambda: None)
+    monkeypatch.setattr(app._cache, "_maxsize", 2)
     first, second, third = (_input(q) for q in ("datalakecatalog", "iceberg", "parquet"))
-    for inp in (first, second, first, third):
+    for inp in (first, second, first, third, first, second):
         asyncio.run(_spellings(inp))
-    assert [k[1] for k in app._cache] == [("datalakecatalog",), ("parquet",)]
+    # `first` was read again before `third` came, so `second` left and is looked up again.
+    assert looked == [("datalakecatalog",), ("iceberg",), ("parquet",), ("iceberg",)]
 
 
 async def test_a_dead_embedder_fails_the_search_without_claiming_a_fallback(monkeypatch, caplog):
@@ -557,10 +584,10 @@ def short_bound(monkeypatch):
 async def _embed_with(
     provider: _Hung, work: dict[str, Any] | None = None
 ) -> tuple[list[float], dict[str, str] | None]:
-    from server.memory.app.search.embed import _bounded_query_embed
+    from server.embedding.bound import bounded_embed
 
     return await app.embed_query(
-        lambda text: _bounded_query_embed(provider, text, work), "datalakecatalog", _input(), "m"
+        lambda text: bounded_embed(provider, text, work), "datalakecatalog", _input(), "m"
     )
 
 
@@ -598,8 +625,8 @@ def test_a_namespace_failing_for_weeks_stays_at_the_hour_and_never_fails_the_sea
     for _ in range(1100):  # past 2**1024, where an uncapped exponent overflows a float
         failed_at = clock[0]
         assert asyncio.run(_spellings(_input())) is None
-        clock[0] = app._failed[("o", "ns")][1] + 1
-    failures, retry_at = app._failed[("o", "ns")]
+        clock[0] = _streak()[1] + 1
+    failures, retry_at = _streak()
     assert failures == 1100 and retry_at - failed_at == app._MAX_BACKOFF_S
 
 
@@ -607,10 +634,12 @@ def test_a_namespace_whose_streak_ended_long_ago_starts_a_new_one(monkeypatch):
     clock = [1000.0]
     monkeypatch.setattr(app.time, "monotonic", lambda: clock[0])
     _lookup_returns(monkeypatch, TimeoutError())
-    app._failed[("o", "ns")] = (4, clock[0] - app._MAX_BACKOFF_S - 1)  # ended over an hour ago
+    for _ in range(app._BACKOFF_AFTER):
+        assert asyncio.run(_spellings(_input())) is None
+    clock[0] = _streak()[1] + app._MAX_BACKOFF_S  # an hour after its back-off ended
     assert asyncio.run(_spellings(_input())) is None
     # The count restarts: one failure, no back-off yet.
-    assert app._failed[("o", "ns")] == (1, clock[0])
+    assert _streak() == (1, clock[0])
 
 
 def test_one_slow_lookup_skips_only_its_own_query(monkeypatch):
@@ -663,5 +692,84 @@ async def test_a_stall_that_outlasts_several_deadlines_backs_off_under_load(monk
         await asyncio.sleep(0.005)
     await asyncio.gather(*lookups)
     # Overlapping failures count once per deadline, so the streak still reaches the back-off.
-    failures, retry_at = app._failed[("o", "ns")]
+    failures, retry_at = _streak()
     assert failures == app._BACKOFF_AFTER and retry_at > time.monotonic()
+
+
+class _RecordingCH:
+    """Records every statement the lookup sends; answers the roll-up's rows."""
+
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self.rows = rows
+        self.statements: list[str] = []
+
+    async def query_all(self, sql: str, params: Any = None) -> list[dict[str, Any]]:
+        self.statements.append(sql)
+        return self.rows
+
+
+def test_a_whole_namespace_lookup_is_one_statement_on_the_rollup(monkeypatch):
+    ch = _RecordingCH([{"spelling": "DataLakeCatalog", "n": 40}, {"spelling": "datalake", "n": 3}])
+    monkeypatch.setattr(app, "get_client", lambda: ch)
+    got = asyncio.run(_spellings(_input("datalakecatalog datalake", read_scope="namespace")))
+    assert got == {"datalakecatalog": "DataLakeCatalog"}
+    (sql,) = ch.statements
+    assert "loom.memory_spelling_freq" in sql and "memory_embeddings" not in sql
+
+
+def test_a_narrowed_lookup_never_reads_the_rollup(monkeypatch):
+    seen = {}
+
+    async def scan(_ch, q, _tokens):
+        seen.update(user_id=q.user_id, session_id=q.session_id)
+        return {}
+
+    async def rollup(*_a):
+        raise AssertionError("the roll-up counts other users' rows")
+
+    monkeypatch.setattr(app, "spelling_rows", scan)
+    monkeypatch.setattr(app, "namespace_spelling_rows", rollup)
+    monkeypatch.setattr(app, "get_client", lambda: None)
+    for scope in ("own_user", "own_session"):
+        app._cache.clear()
+        assert asyncio.run(_spellings(_input(read_scope=scope))) == {}
+        assert seen == {"user_id": "u1", "session_id": "s1"}
+    # A token bound below the namespace scans, whatever the input says.
+    app._cache.clear()
+    seen.clear()
+    monkeypatch.setattr(app, "request_narrowed", lambda: True)
+    assert asyncio.run(_spellings(_input(read_scope="namespace"))) == {}
+    assert seen == {"user_id": "u1", "session_id": "s1"}
+
+
+def test_a_whole_namespace_answer_serves_every_body_filter(monkeypatch):
+    calls = []
+
+    async def rollup(_ch, org, namespace, tokens):
+        calls.append((org, namespace, tokens))
+        return {"DataLakeCatalog": 7}
+
+    monkeypatch.setattr(app, "namespace_spelling_rows", rollup)
+    monkeypatch.setattr(app, "get_client", lambda: None)
+    first = _input(read_scope="namespace")
+    other_user = first.model_copy(update={"user_id": "u2", "agent": "a"})
+    for inp in (first, other_user, first):
+        assert asyncio.run(_spellings(inp)) == {"datalakecatalog": "DataLakeCatalog"}
+    assert calls == [("o", "ns", ["datalakecatalog"])]
+
+
+def test_a_failing_whole_namespace_lookup_never_backs_off(monkeypatch):
+    calls = []
+
+    async def rollup(*_a):
+        calls.append(1)
+        raise TimeoutError()
+
+    monkeypatch.setattr(app, "namespace_spelling_rows", rollup)
+    monkeypatch.setattr(app, "get_client", lambda: None)
+    # A narrowed caller's slow scans have the namespace backing off.
+    app._failed.put(("o", "ns"), (app._BACKOFF_AFTER, time.monotonic() + 3600))
+    for _ in range(app._BACKOFF_AFTER + 2):
+        assert asyncio.run(_spellings(_input(read_scope="namespace"))) is None
+    assert len(calls) == app._BACKOFF_AFTER + 2  # each one read
+    assert app._failed.get(("o", "ns"), (0, 0.0))[0] == app._BACKOFF_AFTER  # and none counted

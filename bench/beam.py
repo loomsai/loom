@@ -33,11 +33,20 @@ the question to memory.ask instead, so server-side reader configurations
 Evidence recall rides along where an item names `source_chat_ids`: the
 share of those turn ids whose extracted memories appear in the top-k.
 
+`--answerer agent` runs the raw-sessions-versus-extracted study on the same
+chats (bench/raw_sessions.py): one item per chat, its turn groups extracted in
+order and its turns imported as one thread per time-anchored batch; a bounded
+Claude agent answers each probing question with Loom's tools and BEAM's rubric
+judge scores the answer. `--dry` writes the plan; a paid run follows it. A
+100K run counts the 500K run's spend with `--spent-before <500K record>`.
+
     python bench/beam.py --fetch 100K:1,2,3 --data-dir /tmp/beam
     python bench/beam.py --data-dir /tmp/beam --scale 100K --limit 3 \\
         --abilities knowledge_update,event_ordering,contradiction_resolution \\
         --base-url http://localhost:7777 --token $TOK --out bench/beam.json
     python bench/beam.py --data-dir /tmp/beam --dry
+    python bench/beam.py --answerer agent --data-dir /tmp/beam --dry --stage beam \\
+        --scale 500K --model $MODEL --plan-out /tmp/beam-500k.json
 """
 
 # ruff: noqa: E501 — BEAM's judge prompt is reproduced verbatim (line lengths included)
@@ -46,36 +55,46 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import math
 import os
 import re
+import shlex
 import sys
 import time
 import uuid
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-try:
-    from bench._gate import measurement_fields
-    from bench._http import apost_json
-    from bench.bench_namespaces import (
-        erase_on_exit,
-        register_bench_namespace,
-        remember_bench_namespace,
-    )
-except ModuleNotFoundError:  # `python bench/beam.py` puts bench/ itself on sys.path
-    from _gate import measurement_fields  # type: ignore[no-redef]
-    from _http import apost_json  # type: ignore[no-redef]
-    from bench_namespaces import (  # type: ignore[no-redef]
-        erase_on_exit,
-        register_bench_namespace,
-        remember_bench_namespace,
-    )
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from bench._gate import DEFAULT_FAILURE_LIMIT, measurement_fields
+from bench._http import apost_json
+from bench.bench_namespaces import (
+    erase_on_exit,
+    register_bench_namespace,
+    remember_bench_namespace,
+)
+from bench.judges import achat, is_claude
+
+# The agent study's question type; BEAM's own `Question` below is the probing question.
+from bench.raw_sessions import (
+    DatasetItem,
+    JudgeOut,
+    Thread,
+    Turn,
+    add_agent_arguments,
+    agent_flag_refusals,
+    dry_run,
+    run_stage,
+    schedule_line,
+)
+from bench.raw_sessions import Question as AgentQuestion
 
 ABILITIES = (
     "abstention",
@@ -91,9 +110,9 @@ ABILITIES = (
 )
 
 _RAW = "https://raw.githubusercontent.com/mohammadtavakoli78/BEAM/main/chats"
-_OPENAI_CHAT_URL = os.environ.get("OPENAI_CHAT_URL", "https://api.openai.com/v1/chat/completions")
 _DEFAULT_READER = os.environ.get("BENCH_READER_MODEL") or "gpt-4o-mini"
 _DEFAULT_JUDGE = os.environ.get("BENCH_JUDGE_MODEL") or "gpt-4o-2024-08-06"
+_JUDGE_ATTEMPTS = 4  # per judge request, with backoff between them
 
 # BEAM's generator stamps every user turn with its plan coordinates.
 _MARKER_RE = re.compile(r"\s*->->\s*[\d,\s]+$")
@@ -205,7 +224,13 @@ class Session:
     sid: str  # BEAM turn id of the first user message
     date: str  # ISO date or ""
     messages: list[dict[str, str]]
-    turn_ids: list[int] = field(default_factory=list)
+    batch: int = 0  # index of the time-anchored batch the group belongs to
+    message_ids: list[int | None] = field(default_factory=list)  # BEAM turn id per message
+
+    @property
+    def turn_ids(self) -> list[int]:
+        """The BEAM turn ids of the group's messages that carry one."""
+        return [i for i in self.message_ids if i is not None]
 
 
 @dataclass
@@ -254,11 +279,11 @@ def sessions_of(chat: list[dict[str, Any]]) -> list[Session]:
     batch's time anchor dates every group in it; a user turn's own anchor
     wins when present. Order is the conversation's order."""
     out: list[Session] = []
-    for batch in chat:
+    for b, batch in enumerate(chat):
         batch_date = parse_anchor(str(batch.get("time_anchor") or ""))
         for group in batch.get("turns") or []:
             msgs: list[dict[str, str]] = []
-            ids: list[int] = []
+            message_ids: list[int | None] = []
             date = batch_date
             for t in group:
                 role = str(t.get("role") or "")
@@ -270,12 +295,13 @@ def sessions_of(chat: list[dict[str, Any]]) -> list[Session]:
                 if role == "user" and t.get("time_anchor"):
                     date = parse_anchor(str(t["time_anchor"])) or date
                 msgs.append({"role": role, "content": content})
-                if isinstance(t.get("id"), int):
-                    ids.append(int(t["id"]))
+                turn_id = t.get("id")
+                message_ids.append(turn_id if isinstance(turn_id, int) else None)
             if not msgs:
                 continue
+            ids = [i for i in message_ids if i is not None]
             sid = str(ids[0]) if ids else f"g{len(out)}"
-            out.append(Session(sid=sid, date=date, messages=msgs, turn_ids=ids))
+            out.append(Session(sid=sid, date=date, messages=msgs, batch=b, message_ids=message_ids))
     return out
 
 
@@ -497,34 +523,93 @@ async def _post(
 async def _chat(
     client: httpx.AsyncClient,
     model: str,
-    api_key: str,
-    messages: list[dict[str, str]],
+    prompt: str,
     *,
     json_mode: bool = False,
     max_tokens: int = 900,
     usage: dict[str, int] | None = None,
 ) -> str:
-    body: dict[str, Any] = {
-        "model": model,
-        "temperature": 0.0,
-        "messages": messages,
-        "max_tokens": max_tokens,
-    }
-    if json_mode:
-        body["response_format"] = {"type": "json_object"}
-    r = await client.post(
-        _OPENAI_CHAT_URL,
-        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-        json=body,
-        timeout=120.0,
-    )
-    r.raise_for_status()
-    payload = r.json()
-    if usage is not None and isinstance(payload.get("usage"), dict):
-        usage["tin"] += int(payload["usage"].get("prompt_tokens") or 0)
-        usage["tout"] += int(payload["usage"].get("completion_tokens") or 0)
+    """One user-turn completion through `achat`: a claude-* model on the Messages API,
+    any other on the OpenAI-compatible endpoint."""
+    text, used = await achat(client, model, prompt, max_tokens=max_tokens, json_object=json_mode)
+    if usage is not None:
+        usage["tin"] += used["prompt_tokens"]
+        usage["tout"] += used["completion_tokens"]
         usage["calls"] += 1
-    return str(payload["choices"][0]["message"]["content"] or "").strip()
+    return text
+
+
+async def _judge_chat(
+    client: httpx.AsyncClient, model: str, prompt: str, max_tokens: int, usage: dict[str, int]
+) -> str:
+    """One judge request. A 429, a 5xx, a transport error or an unreadable reply is the
+    provider, not the answer: it waits and retries, and the last attempt's error raises."""
+    for attempt in range(_JUDGE_ATTEMPTS - 1):
+        try:
+            return await _chat(
+                client, model, prompt, json_mode=True, max_tokens=max_tokens, usage=usage
+            )
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code != 429 and e.response.status_code < 500:
+                raise
+        except (httpx.TransportError, ValueError):
+            pass
+        await asyncio.sleep(2**attempt)
+    return await _chat(client, model, prompt, json_mode=True, max_tokens=max_tokens, usage=usage)
+
+
+async def score_answer(
+    client: httpx.AsyncClient,
+    q: Question,
+    answer: str,
+    judge_model: str,
+    *,
+    usage: dict[str, int] | None = None,
+    order_alignment: bool = True,
+) -> tuple[float, dict[str, Any]]:
+    """BEAM's grade of one answer: the mean rubric score, one UNIFIED_JUDGE_PROMPT call
+    per rubric item, and for event ordering (unless `order_alignment` is off) the
+    Kendall-τ_b × F1 through ORDER_ALIGN_PROMPT. Each call retries a provider failure;
+    one that keeps failing raises, and `usage` (the caller's) still counts the calls
+    that answered. Returns (rubric score, {"rubric_n", "event_ordering", "usage"})."""
+    usage = {"tin": 0, "tout": 0, "calls": 0} if usage is None else usage
+    verdicts: list[dict[str, Any] | None] = []
+    for item in q.rubric:
+        prompt = UNIFIED_JUDGE_PROMPT.replace("<rubric_item>", item).replace(
+            "<llm_response>", answer
+        )
+        text = await _judge_chat(client, judge_model, prompt, 300, usage)
+        verdicts.append(parse_json_object(text))
+    eo: dict[str, float] | None = None
+    if order_alignment and q.ability == "event_ordering" and q.rubric:
+        ref = "\n".join(f"{i + 1}. {r}" for i, r in enumerate(q.rubric))
+        prompt = ORDER_ALIGN_PROMPT.format(reference=ref, response=answer)
+        text = await _judge_chat(client, judge_model, prompt, 200, usage)
+        obj = parse_json_object(text) or {}
+        order = [int(x) for x in (obj.get("order") or []) if str(x).lstrip("-").isdigit()]
+        try:
+            extra = int(obj.get("extra") or 0)
+        except (TypeError, ValueError):
+            extra = 0
+        eo = event_ordering_score(len(q.rubric), order, extra)
+    return rubric_score(verdicts), {
+        "rubric_n": len(verdicts),
+        "event_ordering": eo,
+        "usage": usage,
+    }
+
+
+def group_write_body(identity: dict[str, Any], s: Session, session_id: str) -> dict[str, Any]:
+    """One turn group's memory.set_from_messages body. The key order is the wire order."""
+    body: dict[str, Any] = {
+        **identity,
+        "messages": s.messages[:400],
+        "session_id": session_id,
+        "max_tokens": 4096,
+    }
+    if s.date:
+        body["observation_date"] = s.date
+    return body
 
 
 def render_memories(hits: list[dict[str, Any]]) -> str:
@@ -564,7 +649,6 @@ async def run_chat(
     client: httpx.AsyncClient,
     a: argparse.Namespace,
     chat: Chat,
-    api_key: str,
     sem: asyncio.Semaphore,
 ) -> tuple[list[QResult], dict[str, Any]]:
     ns = f"beam-{uuid.uuid4().hex[:10]}"
@@ -583,14 +667,7 @@ async def run_chat(
     async with sem:
         t0 = time.perf_counter()
         for s in chat.sessions:
-            body: dict[str, Any] = {
-                **ident,
-                "messages": s.messages[:400],
-                "session_id": s.sid,
-                "max_tokens": 4096,
-            }
-            if s.date:
-                body["observation_date"] = s.date
+            body = group_write_body(ident, s, s.sid)
             resp = await _post(client, a.base_url + "/v1/memory.set_from_messages", body, a.token)
             build["calls"] += 1
             build["tin"] += int(resp.get("tokens_in") or 0)
@@ -651,56 +728,9 @@ async def run_chat(
                 prompt = READER_PROMPT.format(
                     date=last_date or "unknown", memories=render_memories(hits), question=q.question
                 )
-                answer = await _chat(
-                    client,
-                    a.reader_model,
-                    api_key,
-                    [{"role": "user", "content": prompt}],
-                    usage=usage,
-                )
-            verdicts: list[dict[str, Any] | None] = []
-            for item in q.rubric:
-                text = await _chat(
-                    client,
-                    a.judge_model,
-                    api_key,
-                    [
-                        {
-                            "role": "user",
-                            "content": UNIFIED_JUDGE_PROMPT.replace("<rubric_item>", item).replace(
-                                "<llm_response>", answer
-                            ),
-                        }
-                    ],
-                    json_mode=True,
-                    max_tokens=300,
-                    usage=usage,
-                )
-                verdicts.append(parse_json_object(text))
-            eo: dict[str, float] | None = None
-            if q.ability == "event_ordering" and q.rubric:
-                ref = "\n".join(f"{i + 1}. {r}" for i, r in enumerate(q.rubric))
-                text = await _chat(
-                    client,
-                    a.judge_model,
-                    api_key,
-                    [
-                        {
-                            "role": "user",
-                            "content": ORDER_ALIGN_PROMPT.format(reference=ref, response=answer),
-                        }
-                    ],
-                    json_mode=True,
-                    max_tokens=200,
-                    usage=usage,
-                )
-                obj = parse_json_object(text) or {}
-                order = [int(x) for x in (obj.get("order") or []) if str(x).lstrip("-").isdigit()]
-                try:
-                    extra = int(obj.get("extra") or 0)
-                except (TypeError, ValueError):
-                    extra = 0
-                eo = event_ordering_score(len(q.rubric), order, extra)
+                answer = await _chat(client, a.reader_model, prompt, usage=usage)
+            score, graded = await score_answer(client, q, answer, a.judge_model, usage=usage)
+            eo = graded["event_ordering"]
             results.append(
                 QResult(
                     chat=chat.name,
@@ -709,8 +739,8 @@ async def run_chat(
                     difficulty=q.difficulty,
                     question=q.question,
                     answer=answer,
-                    rubric_score=rubric_score(verdicts),
-                    rubric_n=len(verdicts),
+                    rubric_score=score,
+                    rubric_n=graded["rubric_n"],
                     event_ordering=eo,
                     evidence_recall=evidence_recall(q.source_turn_ids, hit_keys, key_to_turns),
                     hits=n_hits,
@@ -774,19 +804,254 @@ def print_summary(s: dict[str, Any]) -> None:
         print(f"\nOVERALL rubric mean: {s['rubric_mean']:.3f} over {s['questions']} questions")
 
 
+# ---------------------------------------------------------------------------
+# agent answerer (--answerer agent): raw sessions vs extracted memory
+#
+# A bounded Claude agent answers each probing question with Loom's tools over the chat's
+# extracted memories, its raw turns, or both (bench/raw_sessions.py); BEAM's rubric judge
+# scores every answer. One item is one chat: its turn groups are extracted in order,
+# because a later group revises what an earlier one wrote.
+
+BEAM_WRITER = "beam"
+# Per ability: which arm the study expects to do at least as well.
+BEAM_EXPECTATIONS = {
+    "abstention": "extracted>=raw",
+    "contradiction_resolution": "extracted>=raw",
+    "knowledge_update": "extracted>=raw",
+    "event_ordering": "extracted>=raw",
+    "information_extraction": "raw>=extracted",
+    "multi_session_reasoning": "raw>=extracted",
+}
+# The scales that gate, and their margin; any other scale prints its interval as
+# descriptive.
+BEAM_MARGIN_PP = {"500K": -5.0}
+AGENT_CONCURRENCY = 8  # chats at once: only the order inside a chat matters
+READER_CONCURRENCY = 2
+_UNDATED_DAY = "2024-01-01"  # a chat with no time anchor before its first group
+
+
+def item_id_of(chat: Chat) -> str:
+    """`500K/3` → `500K-3`: item ids name files, so they hold no slash."""
+    return chat.name.replace("/", "-")
+
+
+def beam_agent_item(chat: Chat, *, org: str, writer: str) -> DatasetItem:
+    """One BEAM chat as the agent study ingests it: one thread per time-anchored batch
+    (`b<batch>-<first turn id>`), its turns in conversation order a second apart from
+    their group's date; one write body per turn group, in order, whose session_id is its
+    batch's thread id, so an extracted fact maps back to the batch it came from."""
+    identity = {"org": org, "namespace": "", "agent": writer, "user_id": "-"}
+    batches: dict[int, list[Session]] = {}
+    for s in chat.sessions:
+        batches.setdefault(s.batch, []).append(s)
+    threads, bodies, thread_of_turn = [], [], {}
+    day = _UNDATED_DAY
+    for b, groups in batches.items():
+        thread_id = f"b{b}-{groups[0].sid}"
+        turns: list[Turn] = []
+        for s in groups:
+            day = s.date or day
+            start = datetime.fromisoformat(day).replace(tzinfo=UTC)
+            for m, turn_id in zip(s.messages, s.message_ids, strict=True):
+                ref = f"turn:{turn_id}" if turn_id is not None else f"{thread_id}:{len(turns)}"
+                ts = start + timedelta(seconds=len(turns))
+                turns.append(Turn(m["role"], m["content"], ts, ref))
+            thread_of_turn.update(dict.fromkeys(s.turn_ids, thread_id))
+            bodies.append(group_write_body(identity, s, thread_id))
+        threads.append(Thread(thread_id, f"Batch {b + 1}", tuple(turns)))
+    item_id = item_id_of(chat)
+    last_date = next((s.date for s in reversed(chat.sessions) if s.date), "")
+    questions = tuple(
+        AgentQuestion(
+            qid=f"{item_id}-{q.ability}-{q.idx}",
+            text=q.question,
+            date=last_date,
+            date_iso=last_date,
+            qtype=q.ability,
+            # A fact maps to its batch only, so a gold batch is as close as the extracted
+            # side can point; the raw side reads the turns themselves.
+            gold_sessions=frozenset(
+                thread_of_turn[t] for t in q.source_turn_ids if t in thread_of_turn
+            ),
+            gold_refs=frozenset(f"turn:{t}" for t in q.source_turn_ids),
+            abstention=q.ability == "abstention",
+            payload={"question": q},
+            judge_calls=len(q.rubric),  # the agent judge sends no order alignment
+        )
+        for q in chat.questions
+    )
+    return DatasetItem(item_id, item_id, tuple(bodies), tuple(threads), questions)
+
+
+def _extraction_body_sha256() -> str:
+    """The agent-mode body with its per-group parts blank: what the plan pins."""
+    identity = {"org": "", "namespace": "", "agent": BEAM_WRITER, "user_id": "-"}
+    template = group_write_body(identity, Session(sid="", date="", messages=[]), "")
+    return hashlib.sha256(json.dumps(template, sort_keys=True).encode()).hexdigest()
+
+
+@dataclass
+class BeamAdapter:
+    """BEAM's side of the agent study: one item per chat, each answer scored by BEAM's
+    rubric judge. No judge calibration (its correction is defined for labels) and no
+    full-history reference row."""
+
+    chats: dict[str, Chat]  # item id -> chat
+    scale: str
+    command_args: str = ""
+    harness: str = "beam"
+    prefix: str = "beam"
+    writer_agent: str = BEAM_WRITER
+    ingest_sequential: bool = True
+    gate_kind: str = "score"
+    expectations: Mapping[str, str] = field(default_factory=lambda: dict(BEAM_EXPECTATIONS))
+    title: str = field(init=False)
+    margin_pp: float | None = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.title = f"BEAM {self.scale}"
+        self.margin_pp = BEAM_MARGIN_PP.get(self.scale)
+
+    def items(self, ids: Iterable[str], org: str) -> dict[str, DatasetItem]:
+        return {
+            i: beam_agent_item(self.chats[i], org=org, writer=self.writer_agent)
+            for i in ids
+            if i in self.chats
+        }
+
+    def extraction_body_sha256(self) -> str:
+        return _extraction_body_sha256()
+
+    async def judge(
+        self, client: httpx.AsyncClient, q: AgentQuestion, answer: str, model: str
+    ) -> JudgeOut:
+        """The rubric score. The order alignment is not sent: no row or report reads it.
+        A judge that kept failing scores nothing, and its answered calls still count."""
+        used = {"tin": 0, "tout": 0, "calls": 0}
+        score: float | None = None
+        error = ""
+        try:
+            score, _ = await score_answer(
+                client, q.payload["question"], answer, model, usage=used, order_alignment=False
+            )
+        except (httpx.HTTPError, ValueError) as e:
+            error = f"judge: {e}"
+        usage = {"prompt_tokens": used["tin"], "completion_tokens": used["tout"]}
+        return JudgeOut(None, score, error, usage)
+
+    async def calibrate(
+        self, client: httpx.AsyncClient, model: str, item_ids: Sequence[str]
+    ) -> tuple[dict[str, Any] | None, float]:
+        return None, 0.0  # never called: a score gate takes no calibration
+
+    async def full_context_row(
+        self, client: httpx.AsyncClient, item_id: str, model: str, sem: asyncio.Semaphore
+    ) -> tuple[dict[str, Any], float]:
+        raise NotImplementedError("BEAM has no full-history reference row")  # flag refused
+
+
+def missing_keys(*models: str) -> list[str]:
+    """The API keys the reader and judge models need that the environment lacks."""
+    need = {"ANTHROPIC_API_KEY" if is_claude(m) else "OPENAI_API_KEY" for m in models}
+    return sorted(k for k in need if not os.environ.get(k))
+
+
+def _agent_refusals(a: argparse.Namespace) -> list[str]:
+    lines = agent_flag_refusals(
+        a, {"--reader-model": a.reader_model, "--judge-model": a.judge_model}
+    )
+    if a.full_context:
+        lines.append("--full-context: BEAM has no full-history reference row; drop it")
+    if a.ask_json:
+        lines.append("--ask-json applies to --answerer loom-ask; drop it")
+    if a.credit:
+        lines.append(
+            "--credit applies to --answerer reader and loom-ask; agent arms always send "
+            "evaluation reads; drop it"
+        )
+    if a.dry and not a.scale:
+        lines.append("--dry needs --scale (500K gates; 100K prints its interval as descriptive)")
+    if a.dry and a.scale and a.scale not in BEAM_MARGIN_PP and a.gate_min_delta is not None:
+        lines.append(f"--gate-min-delta: BEAM {a.scale} is descriptive, with no gate; drop it")
+    return lines
+
+
+def _planned_scale(a: argparse.Namespace) -> str:
+    """The scale of the plan a paid run or a resume follows ("" when it cannot be read:
+    the run then refuses with the plan's own reason)."""
+    path = Path(a.resume) / "plan.json" if a.resume else Path(a.plan)
+    try:
+        return str(json.loads(path.read_text())["scale"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return a.scale or ""
+
+
+async def _run_agent(
+    a: argparse.Namespace, *, transport: httpx.AsyncBaseTransport | None = None
+) -> int:
+    """`--answerer agent`: a dry run writes the plan; a paid run or a resume follows one."""
+    lines = _agent_refusals(a)
+    if lines:
+        for line in lines:
+            print(line)
+        return 2
+    a.concurrency = a.concurrency or AGENT_CONCURRENCY
+    a.base_url = a.base_url or "http://localhost:7777"
+    if a.dry and a.latency_tail is None:
+        a.latency_tail = 0  # a tail chat ingests alone; a paid run takes the plan's
+    a.ingest_concurrency = 1  # a chat's groups go in order
+    scale = a.scale if a.dry else _planned_scale(a)
+    if not a.out:
+        a.out = f"/tmp/loom_beam_{scale}_{time.strftime('%Y%m%d_%H%M%S')}"
+    data = f"--data-dir {shlex.quote(a.data_dir)}"
+    if a.dry:
+        chats = load_chats(Path(a.data_dir), scale, a.limit, _abilities(a))
+        if not chats:
+            print(
+                f"no chats under {Path(a.data_dir) / scale} — use --fetch {scale}:1,2 or clone "
+                "the BEAM repo"
+            )
+            return 2
+        adapter = BeamAdapter({item_id_of(c): c for c in chats}, scale, command_args=data)
+        items = list(adapter.items(list(adapter.chats), a.org or "dev").values())
+        for it in items:
+            print(
+                f"{it.item_id}: {len(it.threads)} batches, {len(it.write_bodies):,} groups, "
+                f"{it.chars:,} chars, {len(it.questions)} questions"
+            )
+        sizes = [len(it.write_bodies) for it in items]
+        print(schedule_line("beam", adapter.title, sizes, a.concurrency))
+        return dry_run(adapter, items, a, Path(a.out))
+    chats = load_chats(Path(a.data_dir), scale, 0, ABILITIES) if scale else []
+    adapter = BeamAdapter({item_id_of(c): c for c in chats}, scale, command_args=data)
+    return await run_stage(adapter, a, adapter.items, transport=transport)
+
+
+def _abilities(a: argparse.Namespace) -> tuple[str, ...]:
+    if not a.abilities:
+        return ABILITIES
+    return tuple(x.strip() for x in a.abilities.split(",") if x.strip())
+
+
 async def main_async(a: argparse.Namespace) -> int:
     data_dir = Path(a.data_dir)
-    abilities = (
-        tuple(x.strip() for x in a.abilities.split(",") if x.strip()) if a.abilities else ABILITIES
-    )
+    abilities = _abilities(a)
     unknown = [x for x in abilities if x not in ABILITIES]
     if unknown:
         print(f"unknown abilities: {unknown}; known: {', '.join(ABILITIES)}", file=sys.stderr)
         return 2
-    async with httpx.AsyncClient() as client:
-        if a.fetch:
+    if a.fetch:
+        async with httpx.AsyncClient() as client:
             n = await fetch_chats(client, data_dir, a.fetch)
-            print(f"fetched {n} files into {data_dir}")
+        print(f"fetched {n} files into {data_dir}")
+    if a.answerer == "agent":
+        return await _run_agent(a)
+    a.scale = a.scale or "100K"
+    a.org = a.org or "dev"
+    a.reader_model = a.reader_model or _DEFAULT_READER
+    a.judge_model = a.judge_model or _DEFAULT_JUDGE
+    a.concurrency = a.concurrency or READER_CONCURRENCY
+    async with httpx.AsyncClient() as client:
         chats = load_chats(data_dir, a.scale, a.limit, abilities)
         if not chats:
             print(
@@ -800,9 +1065,13 @@ async def main_async(a: argparse.Namespace) -> int:
             )
         if a.dry:
             return 0
-        api_key = os.environ.get("OPENAI_API_KEY", "")
-        if not api_key:
-            print("OPENAI_API_KEY is required for the reader and judge", file=sys.stderr)
+        missing = missing_keys(a.reader_model, a.judge_model)
+        if missing:
+            print(
+                f"{' and '.join(missing)} required for the reader {a.reader_model} and the "
+                f"judge {a.judge_model}",
+                file=sys.stderr,
+            )
             return 2
         if not a.base_url:
             print("--base-url is required (or --dry)", file=sys.stderr)
@@ -813,7 +1082,7 @@ async def main_async(a: argparse.Namespace) -> int:
             return await _post(client, a.base_url + path, body, a.token)
 
         async with erase_on_exit(post, org=a.org, keep=a.keep_namespaces):
-            outs = await asyncio.gather(*(run_chat(client, a, c, api_key, sem) for c in chats))
+            outs = await asyncio.gather(*(run_chat(client, a, c, sem) for c in chats))
     results = [r for rs, _ in outs for r in rs]
     builds = [b for _, b in outs]
     summary = summarize(results)
@@ -856,25 +1125,44 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--fetch", default="", help="pull chats first, e.g. '100K:1,2,3' or '100K:1;500K:2'"
     )
-    ap.add_argument("--scale", default="100K", help="100K | 500K | 1M | 10M")
+    ap.add_argument(
+        "--scale",
+        default=None,
+        help="100K | 500K | 1M | 10M (default 100K; --answerer agent --dry needs it, a paid "
+        "agent run reads it from the plan)",
+    )
     ap.add_argument("--limit", type=int, default=0, help="chats to run (0 = all present)")
     ap.add_argument("--abilities", default="", help="comma list; default all ten")
-    ap.add_argument("--top-k", type=int, default=15)
-    ap.add_argument("--search-mode", default="rrf")
-    ap.add_argument("--rerank", default="builtin:openai")
-    ap.add_argument("--answerer", choices=["reader", "loom-ask"], default="reader")
+    # The retrieval flags of --answerer reader and loom-ask; the agent arms set their own.
+    ap.add_argument("--top-k", type=int, default=15, help="reader and loom-ask: top_k")
+    ap.add_argument("--search-mode", default="rrf", help="reader and loom-ask: search_mode")
+    ap.add_argument("--rerank", default="builtin:openai", help="reader: memory.search rerank")
+    ap.add_argument("--answerer", choices=["reader", "loom-ask", "agent"], default="reader")
     ap.add_argument(
         "--ask-json",
         default="",
         help='memory.ask overrides for --answerer loom-ask, e.g. \'{"depth": "raw"}\'',
     )
-    ap.add_argument("--reader-model", default=_DEFAULT_READER)
-    ap.add_argument("--judge-model", default=_DEFAULT_JUDGE)
-    ap.add_argument("--base-url", default=os.environ.get("LOOM_BASE_URL", ""))
+    ap.add_argument("--reader-model", default="", help=f"default {_DEFAULT_READER}")
+    ap.add_argument("--judge-model", default="", help=f"default {_DEFAULT_JUDGE}")
+    ap.add_argument(
+        "--base-url",
+        default=os.environ.get("LOOM_BASE_URL", ""),
+        help="--answerer agent defaults to http://localhost:7777",
+    )
     ap.add_argument("--token", default=os.environ.get("LOOM_API_KEY", ""))
-    ap.add_argument("--org", default="dev")
-    ap.add_argument("--concurrency", type=int, default=2)
-    ap.add_argument("--out", default="")
+    ap.add_argument(
+        "--concurrency",
+        type=int,
+        default=None,
+        help=f"chats at once (default {READER_CONCURRENCY}; --answerer agent {AGENT_CONCURRENCY})",
+    )
+    ap.add_argument(
+        "--out",
+        default="",
+        help="the reader's JSON file; --answerer agent's run folder "
+        "(default /tmp/loom_beam_<scale>_<time>)",
+    )
     ap.add_argument(
         "--keep-namespaces",
         action="store_true",
@@ -886,10 +1174,27 @@ def main(argv: list[str] | None = None) -> int:
         help="send the server's crediting defaults (search auto_touch, ask reinforce) "
         "instead of the evaluation-read fields",
     )
+    # The agent answerer's plan holds --repeats and --gate-min-delta; None = not given.
+    ap.add_argument("--seed", type=int, default=42, help="--answerer agent: the plan's item order")
+    ap.add_argument("--repeats", type=int, default=None, help="--answerer agent (default 3)")
     ap.add_argument(
-        "--dry", action="store_true", help="load and count; no network to loom or OpenAI"
+        "--gate-min-delta",
+        type=float,
+        default=None,
+        help="--answerer agent: the gate margin in pp (default -5 at 500K; other scales "
+        "are descriptive)",
     )
+    ap.add_argument(
+        "--gate-failure-limit",
+        type=float,
+        default=DEFAULT_FAILURE_LIMIT,
+        help="--answerer agent: the share of broken questions (a broken chat breaks every "
+        "question it holds) that withholds the comparison",
+    )
+    # --dry here also serves the reader: load and count, no network.
+    add_agent_arguments(ap, stages=("beam",))
     a = ap.parse_args(argv)
+    a.out_given = bool(a.out)
     return asyncio.run(main_async(a))
 
 

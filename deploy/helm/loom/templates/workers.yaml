@@ -1,22 +1,53 @@
 {{- if .Values.workers.enabled }}
+{{- $pgFigures := include "loom.pgFigures" . | fromYaml }}
+{{- $pgHost := (include "loom.postgres" . | fromYaml).host }}
+{{- $name := include "loom.suffixed" (dict "root" . "suffix" "workers" "max" 52) }}
+{{- $claim := .Values.workers.claim | default dict }}
+{{- $cache := fromYaml (include "loom.cacheFor" (dict "root" . "workers" true)) }}
 {{- /* Background workers apart from the web pods: no application traffic routes here, the
-pods elect one leader among themselves and run its passes inline. */}}
-apiVersion: apps/v1
-kind: Deployment
+pods elect one leader among themselves and run its passes inline. Each pod keeps its git
+mirrors and checkouts on a claim of its own, which outlives rollouts. */}}
+# The StatefulSet's governing Service; it routes no traffic.
+apiVersion: v1
+kind: Service
 metadata:
-  name: {{ include "loom.fullname" . }}-workers
+  name: {{ $name }}
   labels:
     {{- include "loom.labels" . | nindent 4 }}
     app.kubernetes.io/component: workers
 spec:
+  clusterIP: None
+  selector:
+    {{- include "loom.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: workers
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "loom.labels" . | nindent 4 }}
+    app.kubernetes.io/component: workers
+  {{- if $pgHost }}
+  annotations:
+    loom.clickhouse.com/pg-connections: {{ $pgFigures.workers | int | quote }}
+  {{- end }}
+spec:
+  serviceName: {{ $name }}
   replicas: {{ .Values.workers.replicaCount }}
   revisionHistoryLimit: 5
-  progressDeadlineSeconds: {{ add (mul .Values.probes.startup.periodSeconds .Values.probes.startup.failureThreshold) 300 }}
-  strategy:
+  # OrderedReady waits for every pod to be ready, and after a publish no old pod is.
+  podManagementPolicy: Parallel
+  # Highest ordinal first, each new pod ready before the next goes: a claim is never on two
+  # nodes, which is what lets the one pod mount a ReadWriteOnce claim you created
+  # (`workers.claim.existingClaim`) without a second strategy.
+  updateStrategy:
     type: RollingUpdate
-    rollingUpdate:
-      maxUnavailable: 0
-      maxSurge: {{ ternary "100%" 1 (eq (include "loom.publishing" .) "true") }}
+  # A scale-down or the StatefulSet's deletion (workers off, uninstall) deletes the claims:
+  # they hold org repositories and transfer scratch that nothing else sweeps.
+  persistentVolumeClaimRetentionPolicy:
+    whenScaled: Delete
+    whenDeleted: Delete
   selector:
     matchLabels:
       {{- include "loom.selectorLabels" . | nindent 6 }}
@@ -34,10 +65,13 @@ spec:
         {{- end }}
       annotations:
         kubectl.kubernetes.io/default-container: loom
+        {{- if $pgHost }}
+        loom.clickhouse.com/pg-connections: {{ $pgFigures.workersPod | int | quote }}
+        {{- end }}
         {{- with include "loom.publishedToken" . }}
         loom.clickhouse.com/published: {{ . | quote }}
         {{- end }}
-        {{- if not .Values.secrets.existingSecret }}
+        {{- if not (include "loom.existingSecret" .) }}
         checksum/secret: {{ include "loom.secretChecksum" . }}
         {{- end }}
         checksum/settings-file: {{ include "loom.settingsFileChecksum" . }}
@@ -47,16 +81,24 @@ spec:
     spec:
       {{- include "loom.podCommon" (dict "root" .) | nindent 6 }}
       {{- if .Values.topologySpread.enabled }}
-      # Leader and standby on different nodes.
+      # Leader and standby in different zones, then on different nodes. A zonal claim fixes
+      # its pod's zone once bound, and the spread does not count that, so the zone stays a
+      # preference: a strict one could leave a pod Pending.
       topologySpreadConstraints:
-        - maxSkew: 1
+        - maxSkew: {{ .Values.topologySpread.zoneSkew }}
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "loom.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: workers
+        - maxSkew: {{ .Values.topologySpread.nodeSkew }}
           topologyKey: kubernetes.io/hostname
           whenUnsatisfiable: ScheduleAnyway
           labelSelector:
             matchLabels:
               {{- include "loom.selectorLabels" . | nindent 14 }}
               app.kubernetes.io/component: workers
-          matchLabelKeys: [pod-template-hash]
       {{- end }}
       {{- with .Values.affinity }}
       affinity:
@@ -67,4 +109,21 @@ spec:
         {{- include "loom.container" (dict "root" . "serves" false "resources" .Values.workers.resources "resourcesPath" "workers.resources") | nindent 8 }}
       volumes:
         {{- include "loom.volumes" (dict "root" . "workers" true) | nindent 8 }}
+  {{- if eq $cache.volume "claimTemplate" }}
+  # Immutable: the labels name no chart version, or every later upgrade would fail.
+  volumeClaimTemplates:
+    - metadata:
+        name: cache
+        labels:
+          {{- include "loom.selectorLabels" . | nindent 10 }}
+          app.kubernetes.io/component: workers
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with $claim.storageClassName }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ required "workers.claim.size is unset: a --reuse-values upgrade from a chart without it keeps none, so upgrade with --reset-then-reuse-values" $claim.size }}
+  {{- end }}
 {{- end }}

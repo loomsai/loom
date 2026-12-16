@@ -1,10 +1,11 @@
 """Per-operation and per-consumer latency-budget overrides.
 
-Every Operation has a `budget_p99_ms` — the p99 latency target, from the
-`OP_BUDGETS_P99_MS` table in `server/settings/catalog.py`.
-When a handler exceeds it, the transport emits a `budget.violated` event
-on `loom.events` (kind `budget_violation`) so ops can alert
-on SLO breaches through `memory.budget_violations`.
+Every Operation has a `budget_p99_ms` — the p99 latency target, from the `OP_BUDGETS_P99_MS`
+table in `server/settings/catalog.py`, in Loom time: the request's time less its waits on
+model providers (`loom_ms`). When a request's Loom time exceeds it, the transport emits a
+`budget.violated` event on `loom.events` (kind `budget_violation`), a sampled per-namespace
+drill-down that `/v1/admin/budget.violations` reads; the latency objective's alerts read
+`loom.over_budget` on `loom.requests`.
 
 This module lets you tighten or loosen a budget without a redeploy.
 Production use: a new handler's first day in prod gets a loose budget
@@ -257,20 +258,56 @@ def effective_budget_ms(op_name: str, declared_ms: int, *, consumer: str | None 
     by the deployment's `latency_budget_multiplier`. Both transports call
     this so a consumer's budget is the same over HTTP and MCP."""
     from server.observability.consumer import current_consumer
-    from server.settings import settings
 
     if consumer is None:
         consumer = current_consumer()
     # A handler-declared shape prices the request first.
-    base = get_overrides().effective(
-        op_name, declared_budget_ms(op_name, declared_ms), consumer=consumer
-    )
+    return held_budget_ms(op_name, declared_budget_ms(op_name, declared_ms), consumer=consumer)
+
+
+def judged_budget_ms(op_name: str, declared_ms: int) -> int:
+    """The budget a request's Loom time (`loom_ms`) is judged by: its effective budget plus
+    the gates' waits its op's budget does not price (`request_work.gate_wait_ms`), which
+    count in its `latency_ms` but not against its op. A budget of 0 is left at 0, so an
+    override that forces violations still does."""
+    from server.core import request_work
+
+    budget = effective_budget_ms(op_name, declared_ms)
+    return budget + request_work.gate_wait_ms() if budget > 0 else budget
+
+
+def loom_ms(elapsed_ms: int) -> int:
+    """A request's Loom time, which its budget judges: `elapsed_ms` less its waits on model
+    providers (`request_work.provider_wait_ms`)."""
+    from server.core import request_work
+
+    return max(0, elapsed_ms - request_work.provider_wait_ms())
+
+
+def ledger_budget_ms(op_name: str, declared_ms: int) -> int:
+    """The `budget_ms` of a request's ledger row, which `sli_minute` compares with its
+    end-to-end `latency_ms`: the judged budget plus its provider waits, so the row is slow
+    exactly when its Loom time is over the budget. A budget of 0 is left at 0."""
+    from server.core import request_work
+
+    budget = judged_budget_ms(op_name, declared_ms)
+    return budget + request_work.provider_wait_ms() if budget > 0 else budget
+
+
+def held_budget_ms(op_name: str, priced_ms: int, *, consumer: str) -> int:
+    """The budget a request of `consumer` priced at `priced_ms` (the op's budget, or its
+    shape's) is held to: the override registry's resolution scaled by the deployment's
+    `latency_budget_multiplier`. `ops.capabilities` publishes it per shape."""
+    from server.settings import settings
+
+    base = get_overrides().effective(op_name, priced_ms, consumer=consumer)
     return int(base * settings.latency_budget_multiplier)
 
 
 def request_time_left_s(op_name: str) -> float:
-    """Seconds left of the bound request's latency budget for `op_name`: 0 once spent,
-    `inf` with no request bound (a worker pass, a test) or no budget for the op."""
+    """Seconds left of the bound request's latency budget for `op_name`, its provider waits
+    left out as the budget leaves them out: 0 once spent, `inf` with no request bound (a
+    worker pass, a test) or no budget for the op."""
     import time
 
     from server.core import request_work
@@ -285,7 +322,8 @@ def request_time_left_s(op_name: str) -> float:
         budget_ms = 0
     if bag is None or budget_ms <= 0:
         return float("inf")
-    return max(0.0, budget_ms / 1000.0 - (time.perf_counter() - bag.began))
+    loom_s = time.perf_counter() - bag.began - request_work.provider_wait_ms() / 1000.0
+    return max(0.0, budget_ms / 1000.0 - loom_s)
 
 
 __all__ = [
@@ -294,5 +332,9 @@ __all__ = [
     "declared_budget_ms",
     "effective_budget_ms",
     "get_overrides",
+    "held_budget_ms",
+    "judged_budget_ms",
+    "ledger_budget_ms",
+    "loom_ms",
     "request_time_left_s",
 ]

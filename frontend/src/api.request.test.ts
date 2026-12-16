@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   clearToken,
   getMySharingSummary,
+  listCodeRepos,
   listTokens,
   onSignInRejected,
   post,
@@ -10,6 +11,7 @@ import {
   signOut,
   signedOut,
   subscribeInflight,
+  whoami,
 } from "./api";
 import { ApiError } from "./lib/errors";
 
@@ -37,6 +39,14 @@ afterEach(() => {
 });
 
 const failure = '{"detail":{"code":"INTERNAL","message":"sharing rollup failed"}}';
+
+it("requests mirror freshness in the projected repository list", async () => {
+  const fetchMock = stubFetch(200, '{"repos":[]}');
+  await listCodeRepos("acme");
+  const [url, init] = fetchMock.mock.calls[0];
+  expect(url).toBe("/v1/code.repos");
+  expect(JSON.parse(String(init?.body)).fields).toContain("fetch_overdue");
+});
 
 describe("getMySharingSummary", () => {
   it("rejects a 500 with an ApiError carrying the code and request id", async () => {
@@ -101,6 +111,18 @@ describe("an ok answer that is not JSON", () => {
   });
 });
 
+describe("a call's idempotency key", () => {
+  it("goes as the Idempotency-Key header, and a call without one sends none", async () => {
+    const fetchMock = stubFetch(200, "{}");
+    await post("/v1/namespace.tune_apply", { org: "o" }, undefined, { idempotencyKey: "k-1" });
+    await post("/v1/namespace.tune_apply", { org: "o" });
+    const keys = fetchMock.mock.calls.map(([, init]) => new Headers(init?.headers).get("Idempotency-Key"));
+    expect(keys).toEqual(["k-1", null]);
+    // The body is the op's own: the key is not a field of it.
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({ consumer: "loom-ui", org: "o" });
+  });
+});
+
 /** A token whose claims name `sub` in org o (boot.ts reads them; the signature is not). */
 function jwtFor(sub: string, iat = 1): string {
   const part = (o: object) => btoa(JSON.stringify(o)).replace(/=+$/, "");
@@ -108,6 +130,30 @@ function jwtFor(sub: string, iat = 1): string {
 }
 const ALICE_1 = jwtFor("alice", 1);
 const ALICE_2 = jwtFor("alice", 2);
+
+it("whoami leaves authorization to the proxy even with an explicit token", async () => {
+  vi.stubGlobal("__LOOM_PROXY_AUTH", true);
+  vi.resetModules();
+  const api = await import("./api");
+  const fetchMock = stubFetch(403, "");
+  await expect(api.whoami(ALICE_1)).resolves.toEqual({ authenticated: false });
+  expect(new Headers(fetchMock.mock.calls[0][1]?.headers).has("Authorization")).toBe(false);
+});
+
+it("whoami uses the stored token only when the caller omits the token", async () => {
+  const fetchMock = stubFetch(200, '{"authenticated":false}');
+  setToken(ALICE_1);
+  try {
+    await whoami("");
+    await whoami(null);
+    await whoami(ALICE_2);
+    await whoami();
+    const sent = fetchMock.mock.calls.map(([, init]) => new Headers(init?.headers).get("Authorization"));
+    expect(sent).toEqual([null, null, `Bearer ${ALICE_2}`, `Bearer ${ALICE_1}`]);
+  } finally {
+    clearToken();
+  }
+});
 
 describe("a refused sign-in token", () => {
   afterEach(() => {
@@ -255,7 +301,7 @@ describe("with auth off", () => {
     const api = await import("./api"); // reads the flag as it loads
     api.onSignInRejected(() => api.clearToken());
     // As App does: auth-off boot's stand-in identity is the page's person.
-    api.setPageOwner({ authenticated: true, subject: "local", org: "dev" });
+    api.setPageOwner({ authenticated: true, subject: "you", org: "dev" });
     api.setToken(jwtFor("alice"));
     const sentWith: string[] = [];
     vi.stubGlobal(

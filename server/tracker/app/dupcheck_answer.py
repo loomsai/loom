@@ -12,6 +12,7 @@ from typing import Any
 
 from server.core.datetimes import to_naive_utc
 from server.core.llm_free import reads_llm_free
+from server.observability import degradations
 from server.settings import settings
 from server.tracker.api.models import (
     TrackerDuplicateCheckOutput,
@@ -92,6 +93,7 @@ async def with_canonical(src: Any, input: Any, out: Any) -> Any:
     try:
         gold = await src.duplicate_gold(input.org, input.namespace, limit=2000)
     except Exception as e:  # noqa: BLE001 — a pointer beside the answer, never the answer
+        degradations.partial("tracker", "duplicate_map_unread", e)
         logger.info("duplicate_check: duplicate map unavailable (%s)", e)
         return out
     targets_of = {int(g["number"]): [int(t) for t in g.get("targets") or []] for g in gold}
@@ -107,6 +109,7 @@ async def with_canonical(src: Any, input: Any, out: Any) -> Any:
     try:
         found = await src.items_by_number(input.org, input.namespace, [t for t, _ in wanted])
     except Exception as e:  # noqa: BLE001 — canonicals are extra rows
+        degradations.partial("tracker", "canonical_rows_unread", e)
         logger.info("duplicate_check: canonical rows unavailable (%s)", e)
         found = {}
     wall = parse_as_of(input.as_of)
@@ -232,6 +235,7 @@ async def judge_uncertain(src: Any, input: Any, run: dict[str, Any], out: Any, f
             body_chars=chars,
         )
     except Exception as e:  # noqa: BLE001 — no text, no judge
+        degradations.partial("tracker", "judge_text_unread", e)
         logger.info("dupcheck judge: candidate text unavailable (%s)", e)
         return out
     text_by = {int(r["number"]): r for r in rows}

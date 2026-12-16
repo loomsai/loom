@@ -23,7 +23,10 @@ from server.memory.domain.decision_schema import SCHEMA_FIELDS, SCHEMA_NAME, Sta
 from server.memory.domain.decision_statement import alternatives, collapse_ws
 from server.memory.domain.files import detect_value_files
 
-CHAIN_RELATIONS: tuple[str, ...] = ("caused", "influenced", "derived_from")
+CHAIN_RELATIONS: tuple[str, ...] = ("caused", "influenced", "derived_from", "depends_on")
+# The chain relations whose upstream is the edge's to_key: the from_key rests on it. A
+# causal edge points from the cause to what it caused, so its from_key is upstream.
+UPSTREAM_IS_TO: frozenset[str] = frozenset({"derived_from", "depends_on"})
 MAX_ALTERNATIVES = 10
 ALTERNATIVE_CHARS = 300
 # What a cut alternative ends in, so a reader and a re-extraction know it was cut.
@@ -175,13 +178,21 @@ class ChainNode:
     memory_key: str
     hop: int
     relation: str
-    direction: str  # "upstream" (this caused the seed) | "downstream" (the seed caused this)
+    # "upstream" (this caused the seed, or the seed rests on it) | "downstream" (the seed
+    # caused this, or this rests on the seed)
+    direction: str
     via: str  # the node this one was reached from
 
 
 EdgeFetcher = Callable[[list[str], str], Awaitable[list[tuple[str, str, str]]]]
-"""(frontier keys, direction) -> [(from_key, to_key, relation)] for edges
-touching the frontier on the side the direction asks for."""
+"""(frontier keys, direction) -> [(from_key, to_key, relation)] for edges whose
+downstream end (direction "upstream") or upstream end ("downstream") is in the
+frontier (`chain_ends`)."""
+
+
+def chain_ends(from_key: str, to_key: str, relation: str) -> tuple[str, str]:
+    """The (upstream, downstream) ends of a chain edge."""
+    return (to_key, from_key) if relation in UPSTREAM_IS_TO else (from_key, to_key)
 
 
 async def walk_chain(
@@ -192,9 +203,10 @@ async def walk_chain(
     max_hops: int = 3,
     max_nodes: int = MAX_CHAIN_NODES,
 ) -> list[ChainNode]:
-    """BFS over causal edges. upstream follows edges INTO the frontier
-    (what caused it); downstream follows edges OUT of it (what it caused).
-    Each key appears once, at its shortest hop; bounded by max_nodes."""
+    """BFS over chain edges. upstream follows each edge from its downstream end in the
+    frontier to its upstream end (what caused it, what it rests on); downstream the
+    other way (what it caused, what rests on it). Each key appears once, at its
+    shortest hop; bounded by max_nodes."""
     dirs = ["upstream", "downstream"] if direction == "both" else [direction]
     out: list[ChainNode] = []
     for d in dirs:
@@ -206,7 +218,8 @@ async def walk_chain(
             edges = await fetch(frontier, d)
             nxt: list[str] = []
             for from_key, to_key, rel in edges:
-                via, node = (to_key, from_key) if d == "upstream" else (from_key, to_key)
+                up, down = chain_ends(from_key, to_key, rel)
+                via, node = (down, up) if d == "upstream" else (up, down)
                 if node in seen or via not in seen:
                     continue
                 seen.add(node)

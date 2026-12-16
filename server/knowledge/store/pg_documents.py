@@ -11,15 +11,14 @@ documents", describes the tables and the order.
 
 from __future__ import annotations
 
-import base64
 import time
 from collections.abc import Mapping, Sequence, Set
 from datetime import datetime
 from typing import Any, Literal, NamedTuple
 
-from server.core import pg, pg_lease
-from server.core.datetimes import to_naive_utc_second
-from server.core.errors import NotFoundError, PreconditionFailedError, ValidationError
+from server.core import election_fence, org_quota, org_registry, pg, pg_lease, usage_counts
+from server.core.datetimes import as_aware_utc, to_naive_utc_second
+from server.core.errors import NotFoundError, PreconditionFailedError
 from server.knowledge.domain.owed_originals import NEEDS_ORIGINAL, OPEN_JOB, OWED_SHAS
 from server.knowledge.domain.serving import Serving
 from server.observability import pg_pipeline
@@ -31,7 +30,9 @@ RETIRE_OLDER = 2  # the source's chunk versions older than this one, superseded
 COMMIT_TOKEN = 1  # the lease token a commit's own publication holds
 
 # loom.documents' DateTime columns, kept as ISO text: what ClickHouse stores and reads.
-_DATETIME_COLS = frozenset({"superseded_at", "ingested_at", "blob_erased_at"})
+_DATETIME_COLS = frozenset(
+    {"superseded_at", "ingested_at", "blob_erased_at", "hidden_visible_at", "protected_at"}
+)
 # The order every locker of heads takes them in.
 _KEY_ORDER = "ORDER BY org, namespace, source_uri"
 
@@ -69,23 +70,16 @@ class Delivery(NamedTuple):
 # The columns the heads and deliveries also keep as Postgres text (the keys a lock, an
 # erasure and the census read): one holding text Postgres cannot store is refused.
 _KEY_COLUMNS = ("org", "namespace", "source_uri", "user_id")
-# A value the jsonb row holds in place of text Postgres cannot store (a NUL character, a
-# lone surrogate): the text's UTF-8 bytes, surrogates kept, in base64.
-_ENCODED = "$loom_base64"
 
 
 def refuse_unstorable_keys(row: Mapping[str, Any]) -> None:
     """ValidationError (422) when a key column of `row` holds text Postgres cannot store."""
-    for col in _KEY_COLUMNS:
-        if pg.unstorable(row.get(col)):
-            raise ValidationError(
-                f"{col} holds a NUL character or a lone surrogate, which Postgres cannot store"
-            )
+    pg.refuse_unstorable({col: row.get(col) for col in _KEY_COLUMNS})
 
 
 def encode_row(row: Mapping[str, Any]) -> dict[str, Any]:
     """A loom.documents row as JSON values (the pool's jsonb codec encodes them), every
-    value kept exactly: text Postgres cannot store goes in base64 (`_ENCODED`), so any row
+    value kept exactly: text Postgres cannot store goes in base64 (`pg.ENCODED`), so any row
     ClickHouse holds can be written again. A key column holding such text is refused."""
     refuse_unstorable_keys(row)
     out: dict[str, Any] = {}
@@ -93,40 +87,22 @@ def encode_row(row: Mapping[str, Any]) -> dict[str, Any]:
         # Whole seconds, as ClickHouse's DateTime keeps them: the head serves what a read
         # of the published row would.
         out[col] = (
-            to_naive_utc_second(val).isoformat() if isinstance(val, datetime) else keep_text(val)
+            to_naive_utc_second(val).isoformat() if isinstance(val, datetime) else pg.keep_text(val)
         )
     return out
 
 
 def decode_row(stored: Mapping[str, Any]) -> dict[str, Any]:
     """The insertable loom.documents row back from its JSON."""
-    out = {col: restore_text(val) for col, val in stored.items()}
+    out = {col: pg.restore_text(val) for col, val in stored.items()}
     for col in _DATETIME_COLS:
         if isinstance(out.get(col), str):
             out[col] = datetime.fromisoformat(out[col])
     return out
 
 
-def keep_text(val: Any) -> Any:
-    """`val` as JSON Postgres can store: text it cannot goes in base64 (`_ENCODED`)."""
-    if isinstance(val, str) and pg.unstorable(val):
-        return {_ENCODED: base64.b64encode(val.encode("utf-8", "surrogatepass")).decode()}
-    if isinstance(val, list):
-        return [keep_text(v) for v in val]
-    return val
-
-
-def restore_text(val: Any) -> Any:
-    """`keep_text`'s value back."""
-    if isinstance(val, dict) and set(val) == {_ENCODED}:
-        return base64.b64decode(val[_ENCODED]).decode("utf-8", "surrogatepass")
-    if isinstance(val, list):
-        return [restore_text(v) for v in val]
-    return val
-
-
 _LOCK_HEADS = (
-    "SELECT source_uri, version FROM loom.knowledge_heads "
+    "SELECT source_uri, version, deleted FROM loom.knowledge_heads "
     "WHERE org = $1 AND namespace = $2 AND source_uri = ANY($3::text[]) "
     f"{_KEY_ORDER} FOR UPDATE"
 )
@@ -195,15 +171,14 @@ async def commit(
     lease_s = float(settings.pg_request_lease_seconds)
     started = time.monotonic()  # before the commit: the lease runs from its start
     async with pg.transaction() as conn:
-        await conn.execute(f"SET LOCAL lock_timeout = {int(settings.pg_commit_lock_timeout_ms)}")
+        await pg.bound_lock_waits(conn)
         # Shared with every commit of the namespace; an erasure of it holds it alone.
         await conn.execute(
             f"SELECT pg_advisory_xact_lock_shared({pg.KNOWLEDGE_LOCK_KEY})", org, namespace
         )
-        held = {
-            r["source_uri"]: int(r["version"])
-            for r in await conn.fetch(_LOCK_HEADS, org, namespace, uris)
-        }
+        locked = await conn.fetch(_LOCK_HEADS, org, namespace, uris)
+        held = {r["source_uri"]: int(r["version"]) for r in locked}
+        was_live = {r["source_uri"] for r in locked if not r["deleted"]}
         # Read after the heads' locks, which an erasure holds until it commits.
         if await conn.fetchval(
             ERASED,
@@ -252,6 +227,10 @@ async def commit(
                 int(targets[uri]),
                 lease_s,
             )
+        # Last, so the counter row is the last lock taken and held only to the commit.
+        live = {u for u in uris if by_uri[u].get("superseded_at") is None}
+        delta = len(live - was_live) - len(was_live - live)
+        await usage_counts.apply(conn, org, org_quota.DOCUMENTS, delta, key=uris[0])
     return pg_lease.lease_deadline(lease_s, started)
 
 
@@ -297,21 +276,46 @@ class Head(NamedTuple):
     owed: bool
 
 
-async def heads(org: str, namespace: str, uris: Sequence[str]) -> dict[str, Head]:
+# The columns of loom.knowledge_heads that are also keys of the row it stores.
+_HEAD_KEYS = frozenset({"source_uri", "version"})
+
+
+async def heads(
+    org: str, namespace: str, uris: Sequence[str], *, columns: tuple[str, ...] = ()
+) -> dict[str, Head]:
     """The heads of these sources (deleted ones included). A key Postgres cannot store
-    holds no head (`encode_row` refuses one), and is not sent."""
+    holds no head (`encode_row` refuses one), and is not sent. With `columns` each head's
+    row holds those columns alone. `source_uri` and `version` alone come from the head's
+    own columns: the stored row, and with it the document's text, is not read."""
     uris = [u for u in uris if not pg.unstorable(u)]
     if not uris or pg.unstorable([org, namespace]):
         return {}
+    args: list[Any] = [org, namespace, sorted(set(uris))]
+    if not columns:
+        projection = "h.row"
+    elif _HEAD_KEYS.issuperset(columns):
+        projection = "jsonb_build_object(" + ", ".join(f"'{c}', h.{c}" for c in columns) + ")"
+    else:
+        projection = (
+            "(SELECT jsonb_object_agg(k, h.row->k) FROM unnest($4::text[]) AS f(k) WHERE h.row ? k)"
+        )
+        args.append(list(columns))
+    # The delivery of a head's version is one row by its primary key, and `settled` is
+    # read from it, never a condition of its scan: the owed queue's partial index cannot
+    # serve it. The organization is bound through a scalar subquery (`_owed_heads`), which
+    # prices it as the average organization. Each address is looked up on its own, so the
+    # length of the list never enters that price: read as one scan, a list longer than
+    # the average organization costs less through `knowledge_heads_by_user`, which reads
+    # every head of the caller's organization.
     got = await pg.fetch(
-        "SELECT h.source_uri, h.row, EXISTS (SELECT 1 FROM loom.knowledge_deliveries d "
+        f"SELECT h.source_uri, {projection} AS row, "
+        "COALESCE((SELECT NOT d.settled FROM loom.knowledge_deliveries d "
         "WHERE (d.org, d.namespace, d.source_uri, d.version) = "
-        "(h.org, h.namespace, h.source_uri, h.version) AND NOT d.settled) AS owed "
-        "FROM loom.knowledge_heads h "
-        "WHERE h.org = $1 AND h.namespace = $2 AND h.source_uri = ANY($3::text[])",
-        org,
-        namespace,
-        sorted(set(uris)),
+        "(h.org, h.namespace, h.source_uri, h.version)), false) AS owed "
+        "FROM unnest($3::text[]) AS a(source_uri) CROSS JOIN LATERAL "
+        "(SELECT * FROM loom.knowledge_heads h WHERE h.org = (SELECT $1::text) "
+        "AND h.namespace = $2 AND h.source_uri = a.source_uri LIMIT 1) h",
+        *args,
     )
     return {str(r["source_uri"]): Head(decode_row(r["row"]), bool(r["owed"])) for r in got}
 
@@ -330,7 +334,89 @@ async def head_lists(org: str, namespace: str, uris: Sequence[str]) -> dict[str,
         namespace,
         sorted(set(uris)),
     )
-    return {str(r["source_uri"]): str(restore_text(r["access_json"]) or "") for r in got}
+    return {str(r["source_uri"]): str(pg.restore_text(r["access_json"]) or "") for r in got}
+
+
+class HeadRevision(NamedTuple):
+    """A head's identifiers, and the bytes of its text when it was measured."""
+
+    version: int
+    revision: int
+    deleted: bool
+    text_bytes: int
+
+
+async def head_revisions(
+    org: str, namespace: str, held: Mapping[str, int]
+) -> dict[str, HeadRevision]:
+    """The identifiers of each head among the sources of `held` (deleted ones included),
+    read without the rest of the row. `held` gives the version ClickHouse holds of each
+    source (0 for none): the text is measured, in UTF-8 bytes as Postgres stores it,
+    only for a head newer than that, and is 0 otherwise. Text kept in base64
+    (`pg.keep_text`) is measured in that form, so larger than it is."""
+    uris = sorted(u for u in held if not pg.unstorable(u))
+    if not uris or pg.unstorable([org, namespace]):
+        return {}
+    got = await pg.fetch(
+        "SELECT h.source_uri, h.version, h.revision, h.deleted, "
+        "CASE WHEN h.version > s.version THEN octet_length(h.row->>'content') ELSE 0 END "
+        "AS text_bytes FROM loom.knowledge_heads h "
+        "JOIN unnest($3::text[], $4::bigint[]) AS s(source_uri, version) "
+        "ON h.source_uri = s.source_uri WHERE h.org = $1 AND h.namespace = $2",
+        org,
+        namespace,
+        uris,
+        [int(held[u]) for u in uris],
+    )
+    return {
+        str(r["source_uri"]): HeadRevision(
+            int(r["version"]), int(r["revision"]), bool(r["deleted"]), int(r["text_bytes"] or 0)
+        )
+        for r in got
+    }
+
+
+class HeadHash(NamedTuple):
+    """A head's version, the user it belongs to, the revision its text was last
+    written as and, when it was read, the `content_sha256` its row stores."""
+
+    version: int
+    deleted: bool
+    content_sha256: str
+    user_id: str
+    revision: int
+
+
+async def head_hashes(org: str, namespace: str, held: Mapping[str, int]) -> dict[str, HeadHash]:
+    """The version, the user and the revision of each head among the sources of `held`
+    (deleted ones included). `held` gives the version ClickHouse holds of each source (0
+    for none):
+    the stored content hash is read only for a head newer than that, and is '' otherwise.
+    Postgres reads a head's whole row, title and text included, to answer one key of it."""
+    uris = sorted(u for u in held if not pg.unstorable(u))
+    if not uris or pg.unstorable([org, namespace]):
+        return {}
+    got = await pg.fetch(
+        "SELECT h.source_uri, h.version, h.deleted, h.user_id, h.revision, "
+        "CASE WHEN h.version > s.version THEN h.row->>'content_sha256' END "
+        "AS content_sha256 FROM loom.knowledge_heads h "
+        "JOIN unnest($3::text[], $4::bigint[]) AS s(source_uri, version) "
+        "ON h.source_uri = s.source_uri WHERE h.org = $1 AND h.namespace = $2",
+        org,
+        namespace,
+        uris,
+        [int(held[u]) for u in uris],
+    )
+    return {
+        str(r["source_uri"]): HeadHash(
+            int(r["version"]),
+            bool(r["deleted"]),
+            str(r["content_sha256"] or ""),
+            str(r["user_id"]),
+            int(r["revision"]),
+        )
+        for r in got
+    }
 
 
 async def serving(org: str, sources: Sequence[tuple[str, str]]) -> dict[tuple[str, str], Serving]:
@@ -363,16 +449,22 @@ async def drop_unbacked(org: str, namespace: str, source_uri: str, version: int)
     """Delete the source's head at `version` when it owes ClickHouse nothing: a head
     whose published row ClickHouse no longer holds was erased by a build that keeps no
     heads, and must neither serve nor hold back the source's next write."""
-    await pg.execute(
-        "DELETE FROM loom.knowledge_heads h WHERE h.org = $1 AND h.namespace = $2 "
-        "AND h.source_uri = $3 AND h.version = $4 AND NOT EXISTS "
-        "(SELECT 1 FROM loom.knowledge_deliveries d WHERE (d.org, d.namespace, d.source_uri) "
-        "= (h.org, h.namespace, h.source_uri) AND NOT d.settled)",
-        org,
-        namespace,
-        source_uri,
-        version,
-    )
+    async with pg.transaction() as conn:
+        # `settled` is read from the source's deliveries, never a condition of their scan,
+        # and the organization is bound through a scalar subquery, as in `heads`.
+        live = await conn.fetchval(
+            "DELETE FROM loom.knowledge_heads h WHERE h.org = (SELECT $1::text) "
+            "AND h.namespace = $2 AND h.source_uri = $3 AND h.version = $4 AND NOT COALESCE("
+            "(SELECT bool_or(NOT d.settled) FROM loom.knowledge_deliveries d "
+            "WHERE (d.org, d.namespace, d.source_uri) = (h.org, h.namespace, h.source_uri)), "
+            "false) RETURNING NOT h.deleted",
+            org,
+            namespace,
+            source_uri,
+            version,
+        )
+        if live:
+            await usage_counts.apply(conn, org, org_quota.DOCUMENTS, -1, key=source_uri)
 
 
 async def committed_revision(
@@ -397,25 +489,28 @@ async def committed_revision(
     return None if got is None else int(got)
 
 
-async def claim_due(limit: int) -> tuple[list[Delivery], float]:
+async def claim_due(limit: int, *, refused: Sequence[str]) -> tuple[list[Delivery], float]:
     """Deliveries whose lease ran out, taken under the next token for another lease:
     publications a request did not finish, and the `time.monotonic()` past which their
     publication must send nothing more (`pg_lease.leased`). `attempts` counts the
-    publishes ClickHouse refused before (`failed`)."""
+    publishes ClickHouse refused before (`failed`). Those of the `refused` orgs and of
+    deleted ones are left out (`org_registry.work_refused`)."""
     lease_s = float(settings.pg_delivery_lease_seconds)  # the worker's, as memory's
     started = time.monotonic()  # before the claim: the lease runs from its start
     got = await pg.fetch(
         "UPDATE loom.knowledge_deliveries d SET lease_token = d.lease_token + 1, "
         "lease_until = now() + make_interval(secs => $2) "
         "FROM (SELECT org, namespace, source_uri, version FROM loom.knowledge_deliveries "
-        "WHERE lease_until < now() AND NOT settled ORDER BY lease_until LIMIT $1 "
-        "FOR UPDATE SKIP LOCKED) due "
+        "WHERE lease_until < now() AND NOT settled "
+        f"AND {org_registry.pg_refused_sql('knowledge_deliveries.org', 3)} "
+        "ORDER BY lease_until LIMIT $1 FOR UPDATE SKIP LOCKED) due "
         "WHERE (d.org, d.namespace, d.source_uri, d.version) = "
         "(due.org, due.namespace, due.source_uri, due.version) "
         "RETURNING d.org, d.namespace, d.source_uri, d.version, d.row, d.targets, "
         "d.lease_token, d.attempts",
         limit,
         lease_s,
+        list(refused),
     )
     claims = [
         Delivery(
@@ -526,6 +621,110 @@ async def owed_ending(org: str, namespace: str, suffix: str) -> Literal["parked"
     return "parked" if row["parked"] else "owed" if row["owed"] else ""
 
 
+# The newest commits `actor` ($3) wrote whose own delivery is owed or parked. The head
+# decides, so an older delivery under a newer head is not named. Each match reads its
+# head's whole row for the actor, so a caller's bound also bounds the text read.
+#
+# The statement's shape, not the planner's row estimates, sets the order of the read and
+# keeps it off the owed queue's index: the deliveries of one range of addresses (`span`),
+# then the head at each one's address. Which index that leads with `org` serves each scan
+# is still priced.
+# - The head is a LATERAL subquery that its LIMIT keeps apart from the join, so no plan
+#   walks the namespace's heads and looks for a delivery of each.
+# - `settled` is tested in that subquery and never on the delivery scan, so the owed
+#   queue's partial index cannot serve the scan: it holds every tenant's owed deliveries,
+#   and statistics taken while nothing was owed price it as empty.
+# - The organization is bound through a scalar subquery, so the planner prices it as the
+#   average organization. Priced as one its statistics never saw, every index of the
+#   table costs one row, and `knowledge_deliveries_by_user` reads the organization's
+#   deliveries.
+def _owed_heads(span: str, *, tombstones: bool) -> str:
+    live = "" if tombstones else "AND NOT h.deleted "
+    return (
+        "SELECT d.source_uri FROM loom.knowledge_deliveries d CROSS JOIN LATERAL "
+        f"(SELECT FROM loom.knowledge_heads h WHERE NOT d.settled {live}"
+        "AND h.org = d.org AND h.namespace = d.namespace AND h.source_uri = d.source_uri "
+        "AND h.version = d.version AND h.row->>'actor' = $3 LIMIT 1) h "
+        f"WHERE d.org = (SELECT $1::text) AND d.namespace = $2 AND {span} ORDER BY d.source_uri"
+    )
+
+
+async def owed_heads(
+    org: str,
+    namespace: str,
+    prefix: str,
+    actor: str,
+    after: str,
+    limit: int,
+    *,
+    tombstones: bool,
+) -> list[str]:
+    """The addresses under `prefix` and past `after`, in order and at most `limit`, whose
+    head `actor` wrote and whose head's own delivery is owed or parked: live heads only,
+    or tombstones too. Reads the deliveries of that range of addresses, in order until
+    the limit, and for each the head at its address (`_owed_heads`)."""
+    if pg.unstorable([org, namespace, prefix, after]):
+        return []  # no delivery holds what Postgres cannot store
+    # The columns compare bytewise (COLLATE "C"), so the prefix's range ends where its
+    # last character, always ':', is raised by one.
+    end = prefix[:-1] + chr(ord(prefix[-1]) + 1)
+    span = "d.source_uri >= $4 AND d.source_uri < $5 AND d.source_uri > $6"
+    rows = await pg.fetch(
+        f"{_owed_heads(span, tombstones=tombstones)} LIMIT $7",
+        org,
+        namespace,
+        actor,
+        prefix,
+        end,
+        after,
+        limit,
+    )
+    return [str(r["source_uri"]) for r in rows]
+
+
+async def owed_heads_in(org: str, namespace: str, *, limit: int) -> list[tuple[str, int, bool]]:
+    """(address, revision, deleted) of the namespace's heads, live and tombstone, any
+    writer, whose own delivery is owed or parked, in address order and at most `limit`:
+    the deliveries in primary-key order, and for each the head at its address."""
+    if pg.unstorable([org, namespace]):
+        return []
+    rows = await pg.fetch(
+        "SELECT d.source_uri, h.revision, h.deleted FROM loom.knowledge_deliveries d "
+        "CROSS JOIN LATERAL (SELECT h.revision, h.deleted FROM loom.knowledge_heads h "
+        "WHERE NOT d.settled AND h.org = d.org AND h.namespace = d.namespace "
+        "AND h.source_uri = d.source_uri AND h.version = d.version LIMIT 1) h "
+        "WHERE d.org = (SELECT $1::text) AND d.namespace = $2 ORDER BY d.source_uri LIMIT $3",
+        org,
+        namespace,
+        limit,
+    )
+    return [(str(r["source_uri"]), int(r["revision"]), bool(r["deleted"])) for r in rows]
+
+
+async def owed_heads_at(org: str, namespace: str, uris: list[str], actor: str) -> list[str]:
+    """Which of `uris`, in address order, have a live head `actor` wrote whose own
+    delivery is owed or parked (`owed_heads`). Reads deliveries from the first of the
+    addresses to the last at most, and for each the head at its address."""
+    if pg.unstorable([org, namespace]):
+        return []
+    # No delivery holds an address Postgres cannot store. Python orders text by code
+    # point, which is the columns' bytewise order, so the list's ends bound the scan.
+    uris = sorted({uri for uri in uris if not pg.unstorable(uri)})
+    if not uris:
+        return []
+    span = "d.source_uri = ANY($4::text[]) AND d.source_uri >= $5 AND d.source_uri <= $6"
+    rows = await pg.fetch(
+        _owed_heads(span, tombstones=False),
+        org,
+        namespace,
+        actor,
+        uris,
+        uris[0],
+        uris[-1],
+    )
+    return [str(r["source_uri"]) for r in rows]
+
+
 async def backlog(cap: int) -> pg_pipeline.Backlog:
     """The knowledge deliveries owed, for the pipeline gauges: not parked (up to `cap`),
     parked, and the age of the oldest owed one by its head's commit."""
@@ -554,33 +753,77 @@ async def parked_count() -> int:
     )
 
 
-async def sweep_erasure_evidence(limit: int) -> int:
-    """Delete up to `limit` erased documents' ids older than LOOM_PG_ERASURE_EVIDENCE_HOURS."""
-    n = await pg.fetchval(
+async def sweep_erasure_evidence(
+    limit: int, after: datetime | None = None
+) -> tuple[int, datetime | None]:
+    """Delete up to `limit` erased documents' ids older than LOOM_PG_ERASURE_EVIDENCE_HOURS,
+    oldest first from `after` (the retention worker's cursor). Returns how many, and the
+    latest erasure time deleted. Leader-only: fenced by the workers election's term."""
+    row = await pg.fetchrow(
         "WITH gone AS (DELETE FROM loom.erased_documents WHERE ctid IN ("
         "  SELECT ctid FROM loom.erased_documents "
         "  WHERE erased_at < now() - make_interval(hours => $1) "
-        "  ORDER BY erased_at LIMIT $2 FOR UPDATE SKIP LOCKED) RETURNING 1) "
-        "SELECT count(*) FROM gone",
+        "  AND erased_at >= coalesce($3::timestamptz, '-infinity') "
+        f"  AND {election_fence.fence(4, 5)} "
+        "  ORDER BY erased_at LIMIT $2 FOR UPDATE SKIP LOCKED) RETURNING erased_at) "
+        "SELECT count(*), max(erased_at) FROM gone",
         settings.pg_erasure_evidence_hours,
         limit,
+        after,
+        *election_fence.fence_args(),
     )
-    return int(n)
+    return int(row[0]), row[1]
 
 
-async def sweep_settled(limit: int) -> int:
-    """Delete up to `limit` settled deliveries (`complete`) whose lease is older than the
-    insert bound: no request they replaced can still land a row."""
-    n = await pg.fetchval(
+async def erasure_evidence_age(after: datetime | None = None) -> float:
+    """Seconds since the first id `sweep_erasure_evidence` would delete from `after`
+    passed its hours; 0 for none."""
+    age = await pg.fetchval(
+        "SELECT extract(epoch FROM now() - erased_at - make_interval(hours => $1)) "
+        "FROM loom.erased_documents WHERE erased_at < now() - make_interval(hours => $1) "
+        "AND erased_at >= coalesce($2::timestamptz, '-infinity') ORDER BY erased_at LIMIT 1",
+        settings.pg_erasure_evidence_hours,
+        after,
+    )
+    return float(age or 0)
+
+
+# A settled delivery whose lease is older than the insert bound ($1): no request it
+# replaced can still land a row. From the cursor ($2) on.
+_SETTLED = (
+    "settled AND lease_until < now() - make_interval(secs => $1) "
+    "AND lease_until >= coalesce($2::timestamptz, '-infinity')"
+)
+
+
+async def sweep_settled(limit: int, after: datetime | None = None) -> tuple[int, datetime | None]:
+    """Delete up to `limit` settled deliveries (`complete`) past the insert bound, oldest
+    lease first from `after` (the retention worker's cursor). Returns how many, and the
+    latest lease deleted. Leader-only: fenced by the workers election's term."""
+    row = await pg.fetchrow(
         "WITH gone AS (DELETE FROM loom.knowledge_deliveries WHERE ctid IN ("
-        "  SELECT ctid FROM loom.knowledge_deliveries "
-        "  WHERE settled AND lease_until < now() - make_interval(secs => $1) "
-        "  ORDER BY lease_until LIMIT $2 FOR UPDATE SKIP LOCKED) RETURNING 1) "
-        "SELECT count(*) FROM gone",
+        f"  SELECT ctid FROM loom.knowledge_deliveries WHERE {_SETTLED} "
+        f"  AND {election_fence.fence(4, 5)} "
+        "  ORDER BY lease_until LIMIT $3 FOR UPDATE SKIP LOCKED) RETURNING lease_until) "
+        "SELECT count(*), max(lease_until) FROM gone",
         pg.insert_bound_s(),
+        after,
         limit,
+        *election_fence.fence_args(),
     )
-    return int(n)
+    return int(row[0]), row[1]
+
+
+async def settled_age(after: datetime | None = None) -> float:
+    """Seconds since the first delivery `sweep_settled` would delete from `after` passed
+    the insert bound; 0 for none."""
+    age = await pg.fetchval(
+        "SELECT extract(epoch FROM now() - lease_until - make_interval(secs => $1)) "
+        f"FROM loom.knowledge_deliveries WHERE {_SETTLED} ORDER BY lease_until LIMIT 1",
+        pg.insert_bound_s(),
+        after,
+    )
+    return float(age or 0)
 
 
 async def drop_version(org: str, namespace: str, source_uri: str, version: int) -> list[float]:
@@ -589,9 +832,9 @@ async def drop_version(org: str, namespace: str, source_uri: str, version: int) 
     lease (`pg.LEASE_LEFT_S`), which the writer waits out before it cleans ClickHouse:
     a holder of it may still land the row."""
     async with pg.transaction() as conn:
-        await conn.execute(
+        live = await conn.fetchval(
             "DELETE FROM loom.knowledge_heads WHERE org = $1 AND namespace = $2 "
-            "AND source_uri = $3 AND version = $4",
+            "AND source_uri = $3 AND version = $4 RETURNING NOT deleted",
             org,
             namespace,
             source_uri,
@@ -605,6 +848,8 @@ async def drop_version(org: str, namespace: str, source_uri: str, version: int) 
             source_uri,
             version,
         )
+        if live:
+            await usage_counts.apply(conn, org, org_quota.DOCUMENTS, -1, key=source_uri)
     return [float(r["left_s"]) for r in left]
 
 
@@ -705,3 +950,196 @@ async def release_held() -> int:
         pg_lease.HELD_BY_RECONCILE,
     )
     return int(done.split()[-1])
+
+
+# A purge's addresses with their floors: every revision below `floor` goes, every
+# dataset catalog row below `vfloor` (`loom.documents` versions), and with `whole` the
+# finished jobs created before `removed_at`.
+_FLOORS = (
+    "unnest($3::text[], $4::bigint[], $5::bigint[], $6::bool[], $7::timestamptz[])"
+    " AS f(source_uri, floor, vfloor, whole, removed_at)"
+)
+# The floor of a whole purge of an address step 0 found nothing of (`document_purge.FULL`).
+WHOLE = 2**63 - 1
+_PURGE_STEPS = (
+    # deliveries below the floor, with what their publishers may still send
+    "DELETE FROM loom.knowledge_deliveries d USING "
+    + _FLOORS
+    + " WHERE d.org = $1 AND d.namespace = $2 AND d.source_uri = f.source_uri"
+    " AND COALESCE((d.row->>'revision')::bigint, 0) < f.floor"
+    f" RETURNING d.row->>'doc_id' AS doc_id, {pg.LEASE_LEFT_S} AS left_s",
+    # deleted heads below the floor; a live head never goes
+    "DELETE FROM loom.knowledge_heads h USING "
+    + _FLOORS
+    + " WHERE h.org = $1 AND h.namespace = $2 AND h.source_uri = f.source_uri AND h.deleted"
+    " AND h.revision < f.floor RETURNING h.row->>'doc_id' AS doc_id, NULL::float8 AS left_s",
+    # finished ingestion jobs of whole purges, created before the removal; an open one
+    # stays until a later pass, and one created since is a new write's
+    "DELETE FROM loom.knowledge_jobs j USING "
+    + _FLOORS
+    + " WHERE j.org = $1 AND j.namespace = $2 AND j.source_uri = f.source_uri"
+    " AND f.whole AND j.created_at < f.removed_at AND j.state NOT IN ('pending', 'processing')"
+    " RETURNING NULL AS doc_id, NULL::float8 AS left_s",
+    "DELETE FROM loom.knowledge_datasets k USING "
+    + _FLOORS
+    + " WHERE k.org = $1 AND k.namespace = $2 AND k.source_uri = f.source_uri"
+    " AND k.doc_version < f.vfloor RETURNING NULL AS doc_id, NULL::float8 AS left_s",
+)
+
+
+async def delete_pg_knowledge_by_uris(
+    org: str,
+    namespace: str,
+    uris: Sequence[str],
+    *,
+    doc_ids: Sequence[str],
+    floors: Sequence[int],
+    floor_versions: Sequence[int],
+    whole: Sequence[bool],
+    removed_at: Sequence[datetime | None],
+) -> set[str]:
+    """Below each address's floor (`floors`, `floor_versions`, `whole` and `removed_at`
+    aligned with `uris`), in one transaction under the namespace's document lock: deleted
+    heads (never a live one), deliveries, finished jobs created before the removal (whole
+    purges only) and dataset catalog rows; every removed `doc_id` and each of `doc_ids`
+    kept as deletion evidence, a live head's aside, so no write built from a purged
+    revision commits. A head the lock finds that the floors did not account for
+    (`locked_floors`) keeps its revision and what is newer. Then the wait for the removed
+    deliveries' publishers. Answers the addresses of a whole purge such a head ended: a
+    write since step 0, maybe not yet in ClickHouse. A deadlock with a concurrent erasure
+    runs the transaction again, three times in all."""
+    import asyncpg
+
+    if not uris:
+        return set()
+    flags = list(whole)
+    for attempt in range(3):
+        try:
+            leases, kept = await _purge_by_uris(
+                org,
+                namespace,
+                list(uris),
+                list(doc_ids),
+                (list(floors), list(floor_versions), flags),
+                [as_aware_utc(t) for t in removed_at],
+            )
+            break
+        except asyncpg.exceptions.DeadlockDetectedError:
+            if attempt == 2:
+                raise
+    await pg.wait_out(leases)
+    return {u for u, was, now in zip(uris, flags, kept, strict=True) if was and not now}
+
+
+def locked_floors(
+    uris: Sequence[str],
+    floors: tuple[list[int], list[int], list[bool]],
+    heads: Sequence[Mapping[str, Any]],
+) -> tuple[list[int], list[int], list[bool]]:
+    """The floors as the heads locked now leave them. A live head keeps its revision and
+    its version's dataset rows (a restore or a write since step 0); a deleted head at or
+    above the floor was written since and keeps its own; a head where step 0 found none
+    (`WHOLE`) keeps everything. Each ends a whole purge of its address."""
+    revs, vers, whole = list(floors[0]), list(floors[1]), list(floors[2])
+    at = {u: i for i, u in enumerate(uris)}
+    for h in heads:
+        i, rev = at[str(h["source_uri"])], int(h["revision"])
+        if revs[i] == WHOLE:
+            revs[i] = vers[i] = 0
+        elif not h["deleted"] or rev >= revs[i]:
+            revs[i], vers[i] = min(revs[i], rev), min(vers[i], int(h["version"]))
+        else:
+            continue
+        whole[i] = False
+    return revs, vers, whole
+
+
+async def _purge_by_uris(
+    org: str,
+    namespace: str,
+    uris: list[str],
+    doc_ids: list[str],
+    floors: tuple[list[int], list[int], list[bool]],
+    removed_at: list[datetime | None],
+) -> tuple[list[float], list[bool]]:
+    """The purge's transaction: the leases of the deliveries it removed, and each
+    address's `whole` as the locked heads left it."""
+    async with pg.dedicated(session_class="long") as conn, conn.transaction():
+        await conn.execute(
+            f"SET LOCAL idle_in_transaction_session_timeout = {pg.idle_across_ch_read_ms()}"
+        )
+        await conn.execute(f"SELECT pg_advisory_xact_lock({pg.KNOWLEDGE_LOCK_KEY})", org, namespace)
+        heads = await conn.fetch(
+            "SELECT source_uri, revision, version, deleted, row->>'doc_id' AS doc_id "
+            "FROM loom.knowledge_heads "
+            "WHERE org = $1 AND namespace = $2 AND source_uri = ANY($3::text[]) "
+            f"{_KEY_ORDER} FOR UPDATE",
+            org,
+            namespace,
+            uris,
+        )
+        revs, vers, whole = locked_floors(uris, floors, heads)
+        args = (org, namespace, uris, revs, vers, whole, removed_at)
+        removed = [r for sql in _PURGE_STEPS for r in await conn.fetch(sql, *args)]
+        left = [float(r["left_s"]) for r in removed if r["left_s"] is not None]
+        live = {r["doc_id"] for r in heads if not r["deleted"]}
+        fenced = sorted({*doc_ids, *(r["doc_id"] for r in removed if r["doc_id"])} - live)
+        if fenced:
+            await conn.execute(
+                "INSERT INTO loom.erased_documents AS e (org, namespace, doc_id, quiet_at) "
+                "SELECT $1, $2, id, now() + make_interval(secs => $3) "
+                "FROM unnest($4::text[]) AS g(id) "
+                "ON CONFLICT (org, namespace, doc_id) DO UPDATE SET erased_at = now(), "
+                "quiet_at = GREATEST(e.quiet_at, EXCLUDED.quiet_at)",
+                org,
+                namespace,
+                max(left) + pg.insert_bound_s() if left else 0.0,
+                fenced,
+            )
+    return left, whole
+
+
+_RESIDUE_FLOORS = (
+    "unnest($3::text[], $4::bigint[], $5::bool[], $6::timestamptz[])"
+    " AS f(source_uri, floor, whole, removed_at)"
+)
+_RESIDUE = (
+    "SELECT h.source_uri, 'pg:loom.knowledge_heads' AS tbl, count(*) AS n"
+    f" FROM loom.knowledge_heads h JOIN {_RESIDUE_FLOORS} ON h.source_uri = f.source_uri"
+    " WHERE h.org = $1 AND h.namespace = $2 AND h.deleted AND h.revision < f.floor"
+    " GROUP BY h.source_uri"
+    " UNION ALL SELECT d.source_uri, 'pg:loom.knowledge_deliveries', count(*)"
+    f" FROM loom.knowledge_deliveries d JOIN {_RESIDUE_FLOORS} ON d.source_uri = f.source_uri"
+    " WHERE d.org = $1 AND d.namespace = $2"
+    " AND COALESCE((d.row->>'revision')::bigint, 0) < f.floor GROUP BY d.source_uri"
+    " UNION ALL SELECT j.source_uri, 'pg:loom.knowledge_jobs', count(*)"
+    f" FROM loom.knowledge_jobs j JOIN {_RESIDUE_FLOORS} ON j.source_uri = f.source_uri"
+    " WHERE j.org = $1 AND j.namespace = $2 AND f.whole AND j.created_at < f.removed_at"
+    " GROUP BY j.source_uri"
+)
+
+
+async def purge_residue(
+    org: str,
+    namespace: str,
+    uris: Sequence[str],
+    floors: Sequence[int],
+    whole: Sequence[bool],
+    removed_at: Sequence[datetime | None],
+) -> list[tuple[str, str, int]]:
+    """What a purge by `delete_pg_knowledge_by_uris` leaves of these addresses: deleted
+    heads and deliveries below each floor, and every job of a whole purge created before
+    the removal, open ones included. (source_uri, table, rows) for each table with a row
+    left."""
+    if not uris:
+        return []
+    rows = await pg.fetch(
+        _RESIDUE,
+        org,
+        namespace,
+        list(uris),
+        [int(f) for f in floors],
+        list(whole),
+        [as_aware_utc(t) for t in removed_at],
+    )
+    return [(str(r["source_uri"]), str(r["tbl"]), int(r["n"])) for r in rows]

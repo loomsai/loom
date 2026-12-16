@@ -120,8 +120,8 @@ async def people(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[People]:
     monkeypatch.setattr(settings, "scim_token", "unit-native-person-policy")
     monkeypatch.setattr(cell, "mode", lambda: "enforced")
     monkeypatch.setattr(cell, "deployment_id", lambda: "unit-native-person-deployment")
-    monkeypatch.setattr(authz, "_ENDED", {})
-    monkeypatch.setattr(service_accounts, "_creators", {})
+    authz._ENDED.clear()
+    service_accounts._creators.clear()
     query_all, query_one = client.query_all, client.query_one
 
     async def all_rows(sql: str, params: dict[str, Any] | None = None, **kwargs: Any) -> Any:
@@ -266,7 +266,7 @@ async def test_native_fresh_reader_does_not_reuse_the_inheritance_cache(people: 
     creator = people.email("creator")
     await people.provision(creator)
     await people.personal("sa:personal:one", creator)
-    cached = await service_accounts.sa_creator(people.org, "sa:personal:one")
+    cached = await service_accounts.read_sa_creator(people.org, "sa:personal:one")
     assert cached is not None and cached.subject == creator
     await people.personal("sa:personal:one", creator, revoked_at=datetime.now(UTC))
     assert await people.refused("sa:personal:one")
@@ -283,7 +283,7 @@ async def test_native_fresh_reader_projects_an_oversized_creator_to_metadata(
     assert current is not None and current["created_by"] == ""
     assert current["subject_bytes"] == 65537
     assert current["lineage"] == []
-    assert await service_accounts.sa_creator(people.org, "sa:personal:one") is None
+    assert await service_accounts.read_sa_creator(people.org, "sa:personal:one") is None
 
 
 @pytest.mark.parametrize("expired", [False, True])
@@ -322,7 +322,7 @@ async def test_real_person_queries_report_their_physical_work(
     before = await people.client.query_one("SELECT now64(6) AS started")
     assert before is not None
     assert not await people.refused("owner")
-    await people.client.execute("SYSTEM FLUSH LOGS")
+    await people.client.execute("SYSTEM FLUSH LOGS query_log")
     rows = await people.client.query_all(
         "SELECT query_duration_ms, read_rows, read_bytes, memory_usage FROM system.query_log "
         "WHERE type = 'QueryFinish' AND log_comment = 'auth.scim_people' "

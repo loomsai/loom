@@ -52,43 +52,52 @@ require_base() {
   fi
 }
 
-# git_paths <git args...>: `git <args>` printing one path per line exactly as
-# the tree names it (core.quotePath off, so a non-ASCII name is not C-quoted).
-# A name git must still quote (a tab, newline, quote or backslash in it) cannot
-# be carried by a line-per-path list; it is dropped with a warning instead of
-# being passed on as a path that names nothing.
+# git_paths <git args...>: `git <args>` printing each path NUL-separated exactly as
+# the tree names it (core.quotePath off, so a non-ASCII name is not C-quoted). NUL
+# ends every name, so one holding a tab, a newline, a quote or a backslash is carried
+# whole: a list never drops one of those, and a deletion always names the row the store
+# holds. Callers pass -z. A name that is not UTF-8 is dropped with a warning
+# (utf8_paths.py -z): no index holds a row under it, and a step that reads the list as
+# text (a Python `open`, a locale-aware grep) would fail on it.
 git_paths() {
-  git -c core.quotePath=false "$@" | while IFS= read -r p; do
-    if [[ "$p" == \"* ]]; then
-      echo "scip harness: skipping a path git cannot print unquoted: $p" >&2
-    else
-      printf '%s\n' "$p"
-    fi
-  done
-  return "${PIPESTATUS[0]}"
+  local -a status
+  git -c core.quotePath=false "$@" | "$PYTHON" "$HARNESS_DIR/utf8_paths.py" -z
+  status=("${PIPESTATUS[@]}")
+  ((status[1] == 0)) || return "${status[1]}"
+  return "${status[0]}"
+}
+
+# path_count <file>: the number of NUL-terminated names a git_paths list holds.
+path_count() {
+  grep -zc '' "$1" 2>/dev/null || true
 }
 
 # window_files <out_dir> <base> <head> [pathspec...]: the window's files in the
 # current directory's repository, as <out_dir>/changed.txt (everything but
 # deletions: what the index is read for) and <out_dir>/deleted.txt (deletions
-# and a rename's old path: what the delta tombstones). Renames are split, so
-# no old path hides inside a rename. Fails when git cannot diff the window.
+# and a rename's old path: what the delta tombstones). Both are NUL-separated and
+# hold every path git reported. Renames are split, so no old path hides inside a
+# rename. Fails when git cannot diff the window.
 window_files() {
   local out=$1 base=$2 head=$3
   shift 3
   : >"$out/changed.txt"
   : >"$out/deleted.txt"
-  git_paths diff --name-only --no-renames --diff-filter=d --end-of-options "$base" "$head" -- "$@" \
+  git_paths diff --name-only -z --no-renames --diff-filter=d --end-of-options "$base" "$head" -- "$@" \
     >"$out/changed.txt" \
-    && git_paths diff --name-only --no-renames --diff-filter=D --end-of-options "$base" "$head" -- "$@" \
+    && git_paths diff --name-only -z --no-renames --diff-filter=D --end-of-options "$base" "$head" -- "$@" \
       >"$out/deleted.txt"
 }
 
 # convert_delta <scip_to_delta.py args...>: with DELTA_OUT set, write the
 # JSON delta there (the in-server workers' mode); otherwise upload it to
 # LOOM_BASE_URL with the writer token LOOM_API_KEY, addressed to ORG / NS
-# when they are set.
+# when they are set. A document that fails to parse or convert is skipped with
+# a warning on stderr; SCIP_STOP_ON_FAILED_DOCUMENT=1 fails the run on it instead.
 convert_delta() {
+  if [[ "${SCIP_STOP_ON_FAILED_DOCUMENT:-0}" == "1" ]]; then
+    set -- "$@" --stop-on-failed-document
+  fi
   if [[ -n "${DELTA_OUT:-}" ]]; then
     "$PYTHON" "$HARNESS_DIR/scip_to_delta.py" "$@" --dry-run "$DELTA_OUT"
     return

@@ -13,7 +13,11 @@
     "toolInput/input and tool_result/output (see HOOKS.md).",
     "",
     "Replace ${LOOM_PLUGIN_DIR} with this directory's absolute path. Auth and",
-    "scoping are environment-driven (see HOOKS.md / README)."
+    "scoping are environment-driven (see HOOKS.md / README).",
+    "",
+    "LOOM_MODE=memory or LOOM_MODE=code runs one plane's scripts: a script whose",
+    "plane is off exits with no request, so the wiring below stays as it is",
+    "(HOOKS.md, Modes)."
   ],
   "events": {
     "on_tool_success": {
@@ -41,8 +45,13 @@
       "command": "sh ${LOOM_PLUGIN_DIR}/bin/loom-node ${LOOM_PLUGIN_DIR}/hooks/loom-capture.mjs SessionEnd",
       "stdin": "json hook payload"
     },
+    "on_user_prompt_switch": {
+      "description": "Each user prompt, before on_user_prompt: applies a loom: switch (off-record, on-record, no-recall, save, work, help) and tells the agent the answer, also when it refuses a near miss. This wiring has no session-memory hand-off, so loom: save alone answers that it is not available; loom: save \"<sentence>\" keeps that sentence; loom: work names the workstream the session's brief is saved to. Wire it first on the same event.",
+      "command": "sh ${LOOM_PLUGIN_DIR}/bin/loom-node ${LOOM_PLUGIN_DIR}/hooks/loom-session-switch.mjs UserPromptSubmit generic",
+      "stdin": "json hook payload (prompt, session_id, cwd)"
+    },
     "on_user_prompt": {
-      "description": "Each user prompt. The first one of a session opens a loom run (run ledger); later ones are no-ops.",
+      "description": "Each user prompt. The first one of a session opens a loom run (run.begin) with the checkout's repository, branch, HEAD and merge base; every prompt then reports the run's live state (run.progress).",
       "command": "sh ${LOOM_PLUGIN_DIR}/bin/loom-node ${LOOM_PLUGIN_DIR}/hooks/loom-run.mjs UserPromptSubmit",
       "stdin": "json hook payload (prompt, session_id, cwd)"
     },
@@ -52,13 +61,18 @@
       "stdin": "json hook payload (session_id, reason, transcript_path)"
     },
     "on_pre_compact_working_memory": {
-      "description": "Before compaction — write the session's working-memory note (goal, tree, edited files, last text) so the primer after the drop starts from it. Wire alongside on_pre_compact.",
+      "description": "Before compaction — write the session's working-memory note (goal, tree, edited files, last check, last text) so the primer after the drop starts from it. Wire alongside on_pre_compact.",
       "command": "sh ${LOOM_PLUGIN_DIR}/bin/loom-node ${LOOM_PLUGIN_DIR}/hooks/loom-working-memory.mjs PreCompact",
       "stdin": "json hook payload (session_id, transcript_path, cwd)"
     },
     "on_stop_working_memory": {
       "description": "After each assistant turn — refresh the working-memory note when it changed.",
       "command": "sh ${LOOM_PLUGIN_DIR}/bin/loom-node ${LOOM_PLUGIN_DIR}/hooks/loom-working-memory.mjs Stop",
+      "stdin": "json hook payload (session_id, transcript_path, cwd)"
+    },
+    "on_session_end_working_memory": {
+      "description": "Session end — write the note when the session ended inside a turn just then, which on_stop_working_memory never saw: the transcript, in Claude Code's row shape, has a tool call, its result or a prompt as its last prompt, tool result or reply row, written within the last 15 minutes. Nothing for a finished turn, an open turn left longer ago, or another transcript shape. Wire alongside on_session_end.",
+      "command": "sh ${LOOM_PLUGIN_DIR}/bin/loom-node ${LOOM_PLUGIN_DIR}/hooks/loom-working-memory.mjs SessionEnd",
       "stdin": "json hook payload (session_id, transcript_path, cwd)"
     },
     "on_pre_compact_session_brief": {

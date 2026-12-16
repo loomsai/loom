@@ -56,6 +56,8 @@ class _FakeCH:
         return {"c": 1}
 
     async def query_all(self, sql: str, params: Any = None) -> list[dict[str, Any]]:
+        if "SELECT namespace, kind, active" in sql:  # the kind directory, after the release
+            return [{"namespace": "vault", "kind": "code", "active": False}]
         if "sso_links" in sql or "machine_identities" in sql:
             return []  # no SSO links or bots to drop
         return [{"subject": "alice@acme.test", "role": "admin", "granted_by": "alice@acme.test"}]
@@ -70,6 +72,12 @@ def test_release_keeps_classification_and_every_other_column(
     monkeypatch.setattr(settings, "auth_required", False)
     fake = _FakeCH()
     monkeypatch.setattr(cr, "get_client", lambda: fake)
+    monkeypatch.setattr("server.core.ch.get_client", lambda: fake)
+    from server.identity.app import namespace_kinds
+
+    # this process last read the directory while `vault` was live
+    live = namespace_kinds.Directory({"vault": "code"})
+    monkeypatch.setitem(namespace_kinds._cache, "acme", (float("inf"), live))
 
     request = Request({"type": "http", "method": "POST", "path": "/", "headers": []})
     out = asyncio.run(
@@ -106,3 +114,5 @@ def test_release_keeps_classification_and_every_other_column(
         k: v for k, v in _ROW.items() if k not in changed
     }
     assert written["classification"] == "restricted"
+    # this process's fan-outs stop reading it at once: the next directory read sees the release
+    assert asyncio.run(namespace_kinds.deleted("acme")) == {"vault"}

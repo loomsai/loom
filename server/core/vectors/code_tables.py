@@ -60,12 +60,13 @@ def code_vector_table(label: str) -> str:
     return _mapping().get(label, (DEFAULT_TABLE, 0))[0]
 
 
-def vector_dim_for_table(table: str) -> int:
+def vector_dim_for_table(table: str, *, raw: str | None = None) -> int:
     """The vector width a mapped table's codec demands, 0 when unmapped (the
     served model's `embedding_dim` applies)."""
     if "." not in table:
         table = f"loom.{table}"
-    for t, dim in _mapping().values():
+    labels = _mapping() if raw is None else _parse(raw)
+    for t, dim in labels.values():
         if t == table:
             return dim
     return 0

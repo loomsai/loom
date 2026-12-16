@@ -45,9 +45,11 @@ def no_git(monkeypatch: pytest.MonkeyPatch) -> list[tuple]:
         lambda: gitrepo.commit_time("/g", EVIL),
         lambda: gitrepo.ls_tree("/g", EVIL),
         lambda: gitrepo.ls_tree_blobs("/g", EVIL),
+        lambda: gitrepo.ls_tree_modes("/g", EVIL),
         lambda: gitrepo.branches_containing("/g", EVIL),
         lambda: gitrepo.release_containing("/g", EVIL),
         lambda: gitrepo.grep_paths("/g", EVIL, "x", ()),
+        lambda: gitrepo.holds_commit("/g", EVIL),
     ],
 )
 def test_a_non_revision_is_refused_before_git_runs(no_git, call) -> None:
@@ -89,3 +91,25 @@ def test_object_ids_still_count_against_a_real_repository(tmp_path: Path) -> Non
     with pytest.raises(gitrepo.GitError):
         asyncio.run(gitrepo.commits_between(git_dir, f"--output={probe}", shas[2], 10))
     assert not probe.exists()
+
+
+def test_holds_commit_tells_a_missing_commit_from_a_mirror_git_cannot_read(tmp_path: Path) -> None:
+    """Exit 1 (git read the mirror, no such commit) is a miss; exit 128 (no repository)
+    raises, as a failed read."""
+    repo = tmp_path / "r"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    (repo / "f").write_text("x")
+    _git(repo, "add", "f")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "x")
+    head = _git(repo, "rev-parse", "HEAD")
+    git_dir = str(repo / ".git")
+    assert asyncio.run(gitrepo.holds_commit(git_dir, head))
+    assert asyncio.run(gitrepo.holds_commit(git_dir, head[:7]))
+    for absent in ("0123456789abcdef0123456789abcdef01234567", "abc1234"):
+        assert asyncio.run(gitrepo.holds_commit(git_dir, absent)) is False
+    not_a_repo = tmp_path / "not-a-repo"
+    not_a_repo.mkdir()
+    with pytest.raises(gitrepo.GitError) as caught:
+        asyncio.run(gitrepo.holds_commit(str(not_a_repo), head))
+    assert caught.value.returncode == 128

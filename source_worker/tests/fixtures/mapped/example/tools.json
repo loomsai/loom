@@ -1,0 +1,43 @@
+[
+  {
+    "name": "query-collection",
+    "description": "Lists the pages of one collection, a page of results at a time.",
+    "inputSchema": {
+      "$defs": {
+        "Query": {
+          "additionalProperties": false,
+          "properties": {
+            "collection_id": { "description": "The collection to list.", "type": "string" },
+            "edited_on_or_after": {
+              "anyOf": [{ "format": "date-time", "type": "string" }, { "type": "null" }],
+              "description": "Only pages edited at or after this time."
+            },
+            "page_size": { "maximum": 100, "minimum": 1, "type": "integer" },
+            "start_cursor": {
+              "anyOf": [{ "type": "string" }, { "type": "null" }],
+              "description": "The next_cursor of the page before."
+            }
+          },
+          "required": ["collection_id"],
+          "type": "object"
+        }
+      },
+      "additionalProperties": false,
+      "properties": { "data": { "$ref": "#/$defs/Query" } },
+      "required": ["data"],
+      "type": "object"
+    },
+    "annotations": { "readOnlyHint": true }
+  },
+  {
+    "name": "fetch-page",
+    "description": "Returns one page as text.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": { "id": { "description": "The page id.", "type": "string" } },
+      "required": ["id"],
+      "type": "object"
+    },
+    "annotations": { "readOnlyHint": true }
+  }
+]

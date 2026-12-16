@@ -14,15 +14,17 @@ already revoked under each grant's claim, are deleted
 
 from __future__ import annotations
 
+from typing import Any
+
 from server.core.repo_base import _CHClient, _default_client
 
 # Newer than the row it replaces whatever the server's clock says: the writers
 # version from the app's clock, which may run ahead.
-_NEW_VERSION = "greatest(version + 1, toUInt64(toUnixTimestamp64Nano(now64(9))))"
+NEW_VERSION = "greatest(version + 1, toUInt64(toUnixTimestamp64Nano(now64(9))))"
 
 
-async def _rewrite(
-    table: str, where: str, replace: str, params: dict[str, str], ch: _CHClient
+async def rewrite_live_rows(
+    table: str, where: str, replace: str, params: dict[str, Any], ch: _CHClient
 ) -> int:
     """Rewrite the live rows of `table` matching `where` with `replace`, which
     makes them stop matching; returns how many there were. A rewrite whose
@@ -62,11 +64,11 @@ async def remove_from_group(
     org: str, group_id: str, user_id: str, *, ch: _CHClient | None = None
 ) -> int:
     """Take the user out of one group."""
-    return await _rewrite(
+    return await rewrite_live_rows(
         "loom.principal_groups",
         "org = {org:String} AND group_id = {g:String} AND has(members, {p:String}) AND NOT deleted",
         "arrayFilter(m -> m != {p:String}, members) AS members, "
-        f"now64(3) AS updated_at, {_NEW_VERSION} AS version",
+        f"now64(3) AS updated_at, {NEW_VERSION} AS version",
         {"org": org, "g": group_id, "p": "user:" + user_id},
         ch or _default_client(),
     )
@@ -81,7 +83,7 @@ async def retire_personal_collection_by_user(
     from server.core.principals import personal_name
 
     ch = ch or _default_client()
-    return await _rewrite(
+    return await rewrite_live_rows(
         "loom.namespaces",
         "org = {org:String} AND namespace = {ns:String} AND active",
         # `updated_at` is the directory's version: newer than the row's own.
@@ -118,14 +120,14 @@ async def forget_collection_owner_by_user(
     Returns the rows rewritten in both."""
     ch = ch or _default_client()
     params = {"org": org, "p": "user:" + user_id}
-    tree = await _rewrite(
+    tree = await rewrite_live_rows(
         "loom.collections",
         "org = {org:String} AND owner = {p:String}",
-        f"'' AS owner, {_NEW_VERSION} AS version",
+        f"'' AS owner, {NEW_VERSION} AS version",
         params,
         ch,
     )
-    directory = await _rewrite(
+    directory = await rewrite_live_rows(
         "loom.namespaces",
         "org = {org:String} AND kind = 'collection' AND owner_email = {p:String}",
         "'' AS owner_email, greatest(updated_at + 1, toDateTime(now())) AS updated_at",

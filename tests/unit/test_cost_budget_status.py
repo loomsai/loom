@@ -9,27 +9,29 @@ from typing import Any
 
 import pytest
 
+from server.core.ttl_cache import clear_all
 from server.insights.api.models_cost import BudgetStatusInput
 from server.insights.app import cost
+from tests.unit.budget_fake import spend_rows
 
 
 class _CH:
     def __init__(self, cap: float | None, spent: float) -> None:
         self.cap, self.spent = cap, spent
 
-    async def query_one(self, sql: str, params: dict[str, Any]) -> dict[str, Any] | None:
-        if "daily_cost_cap_usd" in sql:
-            assert params == {"org": "o", "ns": "n"}
-            return None if self.cap is None else {"daily_cost_cap_usd": self.cap}
-        assert params == {"org": "o", "ns": "n", "op": "", "uid": ""}
-        return {"spent": self.spent}
+    async def query_all(self, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        assert params["pairs"] == [("o", "n")]
+        policy = None if self.cap is None else {"daily_cost_cap_usd": self.cap}
+        return spend_rows(("o", "n"), params, policy=policy, ops={"": self.spent})
 
 
 def _status(monkeypatch: pytest.MonkeyPatch, ch: _CH, default_cap: float) -> Any:
     from server.settings import settings
 
     monkeypatch.setattr(cost, "get_client", lambda: ch)
+    monkeypatch.setattr("server.core.ch.get_client", lambda: ch)
     monkeypatch.setattr(settings, "default_daily_cost_cap_usd", default_cap)
+    clear_all()  # each status reads as a new process does
     return asyncio.run(cost.handle_budget_status(BudgetStatusInput(org="o", namespace="n")))
 
 

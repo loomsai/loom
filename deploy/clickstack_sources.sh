@@ -253,7 +253,8 @@ for s in json.load(sys.stdin):
 cat <<'EOF'
 
 Next: open Search, set the time range to the last 15 minutes and try
-  ServiceName:loom
+  ServiceName:<service>   (a Helm release's <fullname>.<namespace> or its
+                          otelServiceName; loom outside the chart)
   SpanAttributes['loom.namespace']:<a-real-namespace>
 then click a `POST /v1/<op>` span — the waterfall shows its ch.insert.* /
 embed.compute children, and the Logs tab resolves via the correlation set

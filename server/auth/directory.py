@@ -16,6 +16,9 @@ on an unreadable directory denies on it too.
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Protocol
 
 from server.core.repo_base import _CHClient
@@ -55,12 +58,25 @@ class NamespaceDirectory(Protocol):
         I/O, False with no snapshot. For writers that run after the gate."""
         ...
 
+    def may_be_closed(self, org: str, namespace: str) -> bool:
+        """Whether the directory row's rule may be `closed`: the org's cached snapshot says
+        so, or it holds none. No I/O."""
+        ...
+
     def config_classification(self, org: str, namespace: str) -> str:
         """The repo config's classification, `standard` off the code plane. No I/O."""
         ...
 
     def code_entry(self, org: str, namespace: str) -> CodeEntry | None:
         """The configured code-plane entry for (org, namespace). No I/O."""
+        ...
+
+    async def is_repository(self, org: str, namespace: str) -> bool:
+        """Whether (org, namespace) is a repository: a configured code-plane entry, or an
+        active registry row that is not a maintainer's access row, read at the call (one
+        this process's snapshot may not hold yet), or inside `repositories_read_once` at
+        the org's first call. Raises `ClassificationUnavailable` when the registry cannot
+        be read."""
         ...
 
     def restricted_code_namespaces(self, org: str) -> set[str]:
@@ -70,8 +86,8 @@ class NamespaceDirectory(Protocol):
     async def fanout_namespaces(
         self, org: str, namespaces: list[str], kinds: str | None = None
     ) -> list[str]:
-        """`namespaces` in order, narrowed to `kinds` (a comma list; the
-        memory fan-out's by default)."""
+        """`namespaces` in order, without the soft-deleted ones, narrowed to `kinds` (a
+        comma list; the memory fan-out's by default)."""
         ...
 
     async def public_namespaces(self, org: str, namespaces: list[str]) -> set[str]:
@@ -95,6 +111,11 @@ class NamespaceDirectory(Protocol):
         it cannot be read."""
         ...
 
+    async def org_in_use(self, org: str) -> bool:
+        """Whether `org` holds any row, live or not, in a table with an `org` column but
+        the log tables the first cell attach leaves out. Raises when it cannot be read."""
+        ...
+
 
 _directory: NamespaceDirectory | None = None
 
@@ -111,11 +132,43 @@ def directory() -> NamespaceDirectory:
     return _directory
 
 
+_repositories: ContextVar[dict[str, frozenset[str]] | None] = ContextVar(
+    "loom_repositories_read_once", default=None
+)
+
+
+@contextmanager
+def repositories_read_once(namespaces: Sequence[str]) -> Iterator[None]:
+    """For a caller about to ask the gate at writer or above about `namespaces` of an org
+    (`learnings.quality` with no namespace, `skills.reach`). With two or more,
+    `is_repository` inside it reads an org's repositories in one statement at the org's
+    first call and answers the org's later calls from that read, instead of one read per
+    check. With fewer than two it does nothing: each check keeps its `LIMIT 1` key read,
+    where the org read reads every registry row of the org. Wrap reads only: a
+    repository registered inside it is not seen."""
+    if len(namespaces) < 2:
+        yield
+        return
+    token = _repositories.set({})
+    try:
+        yield
+    finally:
+        _repositories.reset(token)
+
+
+def repositories_read() -> dict[str, frozenset[str]] | None:
+    """The repositories read inside `repositories_read_once`, by org, for the directory
+    to fill and answer from; None outside it."""
+    return _repositories.get()
+
+
 __all__ = [
     "ClassificationUnavailable",
     "CodeEntry",
     "DirectoryNotWired",
     "NamespaceDirectory",
     "directory",
+    "repositories_read",
+    "repositories_read_once",
     "use_directory",
 ]

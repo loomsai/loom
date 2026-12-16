@@ -1,12 +1,17 @@
 """The relay inside a repository-job sandbox (run as `python -I`, stdlib only).
 
 The sandbox has no network. Its one way out is the egress proxy's unix socket,
-mounted in; this script bridges to it so ordinary clients can use it:
+mounted in (on macOS, the one socket its profile lets it reach); this script bridges
+to it so ordinary clients can use it:
 
   serve PORT SOCKET IDLE -- ARGV...
                                 listen on 127.0.0.1:PORT (git, go and npm use
                                 it as their https proxy), then exec ARGV; a write
                                 to a client waits at most IDLE seconds
+  serve-fd FD SOCKET IDLE -- ARGV...
+                                the same on the listening socket FD, which the
+                                server bound and handed over (macOS: the job shares
+                                the host's network stack, so no port is fixed)
   connect HOST PORT SOCKET      ssh's ProxyCommand: ask the proxy for HOST:PORT
                                 and pipe stdin/stdout through the tunnel
 
@@ -126,10 +131,15 @@ def serve(port: int, path: str, idle_s: float, argv: list[str]) -> NoReturn:
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listener.bind(("127.0.0.1", port))
     listener.listen(4096)  # the kernel caps it at net.core.somaxconn
+    _serve(listener, path, idle_s, argv)
+
+
+def _serve(listener: socket.socket, path: str, idle_s: float, argv: list[str]) -> NoReturn:
     child = os.fork()
     if child == 0:
         # The relay is a grandchild handed to the sandbox's init, so ARGV has no
-        # stray child; it dies with the sandbox's pid namespace.
+        # stray child; it dies with the sandbox's pid namespace (on macOS
+        # seatbelt_exec.py kills it with the rest of the job's process group).
         if os.fork() == 0:
             accept_loop(listener, path, threading.BoundedSemaphore(MAX_BRIDGES), idle_s)
         os._exit(0)
@@ -175,10 +185,13 @@ def _copy_stdin(dst: socket.socket) -> None:
 def main(args: list[str]) -> int:
     if len(args) >= 6 and args[0] == "serve" and args[4] == "--":
         serve(int(args[1]), args[2], float(args[3]), args[5:])
+    if len(args) >= 6 and args[0] == "serve-fd" and args[4] == "--":
+        _serve(socket.socket(fileno=int(args[1])), args[2], float(args[3]), args[5:])
     if len(args) == 4 and args[0] == "connect":
         return connect(args[1], args[2], args[3])
     sys.stderr.write(
-        "usage: egress_relay.py serve PORT SOCKET IDLE -- ARGV | connect HOST PORT SOCK\n"
+        "usage: egress_relay.py serve PORT SOCKET IDLE -- ARGV | "
+        "serve-fd FD SOCKET IDLE -- ARGV | connect HOST PORT SOCK\n"
     )
     return 2
 

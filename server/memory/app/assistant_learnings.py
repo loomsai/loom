@@ -15,6 +15,7 @@ import json
 import logging
 from typing import Any
 
+from server.core import pg
 from server.core.datetimes import naive_utc_now
 from server.memory.app import blacklist_guard
 from server.memory.app.drops import record_drop
@@ -24,6 +25,7 @@ from server.memory.domain import assistant_rules
 from server.memory.domain.extracted_facts import judge_verdict, judged_confidence
 from server.memory.domain.sensitivity import reads_high
 from server.memory.store import learnings as learnings_repo
+from server.memory.store import pg_learnings
 
 log = logging.getLogger(__name__)
 
@@ -74,77 +76,132 @@ async def _file_one(state: WorkflowState, key: str, fact: dict[str, Any]) -> boo
     if await _blacklisted(state, key, value, "rule not filed"):
         return False
     cid = assistant_rules.candidate_id(state.org, state.namespace, agent, key, value)
+    actor = writer_actor()  # the request's token, or in a replay the enqueuer stamped on it
+    # A name Postgres cannot store (a NUL, a lone surrogate) drops the rule there.
+    if pg.enabled() and pg.unstorable(
+        (state.org, state.namespace, key, agent, state.user_id, state.session_id, actor)
+    ):
+        record_drop(state.org, state.namespace, "learnings.file", "unstorable", item=key)
+        return False
     row = await learnings_repo.find_candidate(state.org, state.namespace, cid)
     if row is not None and row["status"] != "pending":
         # Decided: support no longer changes anything.
         record_drop(state.org, state.namespace, "learnings.file", "decided", item=key)
         return False
-    # A promoted rule comes back restated in new words; do not file it again.
+    # A promoted rule comes back restated in new words; do not file it again. Read before
+    # the Postgres filing's transaction: for a rule whose document has no head it reads
+    # ClickHouse, and a transaction holding the org's lock must not wait on ClickHouse.
     if row is None and await learnings_repo.rule_promoted(state.org, state.namespace, agent, key):
         record_drop(state.org, state.namespace, "learnings.file", "already_promoted", item=key)
         return False
     new_supporter = not await learnings_repo.supporter_exists(
         state.org, state.namespace, cid, state.user_id, state.session_id
     )
+    if row is not None and not new_supporter:
+        return False  # a session restating a rule it already backs writes nothing
+    asked, said = (
+        await _quotes(state, key, fact, context, context_cited) if new_supporter else ("", "")
+    )
+    supporter = {
+        "org": state.org,
+        "namespace": state.namespace,
+        "agent": agent,
+        "candidate_id": cid,
+        "user_id": state.user_id,
+        "session_id": state.session_id,
+        "actor": actor,
+        "confidence": judged_confidence(judge_verdict(fact)),
+        "asked": asked,
+        "said": said,
+        "created_at": naive_utc_now(),
+    }
+    if pg.enabled():
+        return await _file_postgres(state, key, value, cid, supporter)
     if new_supporter:
-        asked, said = assistant_rules.cited_texts(fact, context, context_cited)
-        # A quote that matches a blacklist pattern is left blank, as one that reads
-        # as high is. Checked whole: the cut and the folded spacing could
-        # split a pattern or change its spacing.
-        if asked and await _blacklisted(state, key, asked, "quote stored blank"):
-            asked = ""
-        if said and await _blacklisted(state, key, said, "quote stored blank"):
-            said = ""
-        asked, said = assistant_rules.bounded_quotes(asked, said)
-        await learnings_repo.insert_supporter(
-            {
-                "org": state.org,
-                "namespace": state.namespace,
-                "agent": agent,
-                "candidate_id": cid,
-                "user_id": state.user_id,
-                "session_id": state.session_id,
-                # The request's token, or in a replay the enqueuer stamped on it.
-                "actor": writer_actor(),
-                "confidence": judged_confidence(judge_verdict(fact)),
-                "asked": asked,
-                "said": said,
-                "created_at": naive_utc_now(),
-            }
-        )
-    wrote = row is None or new_supporter
-    if wrote:
-        # Rewritten at version 1 so an erasure racing this filing cannot orphan the
-        # supporter; any review's newer version outranks it.
-        await learnings_repo.insert_row(
-            {
-                "candidate_id": cid,
-                "org": state.org,
-                "namespace": state.namespace,
-                "agent": agent,
-                "memory_key": key,
-                "memory_type": "semantic",
-                # A restatement after the first filing never changes the text the
-                # reviewer reads and promotes. Two racing first filings may leave
-                # either wording; they differ only in case or a trailing period.
-                "proposed_value": row["proposed_value"] if row else json.dumps(value),
-                "supporter_count": 0,
-                # Not judged here: learnings.list and promotion read the supporters' mean.
-                "confidence_avg": 0.0,
-                "supporters": [],
-                "rationale": "",
-                "source_kind": assistant_rules.SOURCE_KIND,
-                "seeded_from_thread_id": None,
-                "seeded_from_msg_id": None,
-                "status": "pending",
-                # The first proposal time keeps every version in one partition
-                # (toYYYYMM(proposed_at)); two first filings across a month boundary
-                # land in two, which FINAL still collapses.
-                "proposed_at": row["proposed_at"] if row else naive_utc_now(),
-                "version": _FILED_VERSION,
-            }
-        )
-    return wrote
+        await learnings_repo.insert_supporter(supporter)
+    # Rewritten at version 1 so an erasure racing this filing cannot orphan the
+    # supporter; any review's newer version outranks it.
+    await learnings_repo.insert_row(_candidate(state, key, value, cid, row))
+    return True
+
+
+def _candidate(
+    state: WorkflowState, key: str, value: str, cid: str, row: dict[str, Any] | None
+) -> dict[str, Any]:
+    """The rule's candidate row at the filing's version, over `row`, the one found."""
+    return {
+        "candidate_id": cid,
+        "org": state.org,
+        "namespace": state.namespace,
+        "agent": state.rule_agent,
+        "memory_key": key,
+        "memory_type": "semantic",
+        # A restatement after the first filing never changes the text the
+        # reviewer reads and promotes. Two racing first filings may leave
+        # either wording; they differ only in case or a trailing period.
+        "proposed_value": row["proposed_value"] if row else json.dumps(value),
+        "supporter_count": 0,
+        # Not judged here: learnings.list and promotion read the supporters' mean.
+        "confidence_avg": 0.0,
+        "supporters": [],
+        "rationale": "",
+        "source_kind": assistant_rules.SOURCE_KIND,
+        "seeded_from_thread_id": None,
+        "seeded_from_msg_id": None,
+        "status": "pending",
+        # The first proposal time keeps every version in one partition
+        # (toYYYYMM(proposed_at)); two first filings across a month boundary
+        # land in two, which FINAL still collapses.
+        "proposed_at": row["proposed_at"] if row else naive_utc_now(),
+        "version": _FILED_VERSION,
+    }
+
+
+async def _file_postgres(
+    state: WorkflowState, key: str, value: str, cid: str, supporter: dict[str, Any]
+) -> bool:
+    """`_file_one`'s write under the Postgres authority. A quote Postgres cannot store is
+    stored blank. One transaction under the org's definition lock reads the candidate
+    again and writes it, the supporter row and the candidate's support counters, tried
+    again after a wait for the lock (an erasure's batch) or the candidate's row (another
+    filing of it)."""
+    for quote in ("asked", "said"):
+        if pg.unstorable(supporter[quote]):
+            supporter[quote] = ""
+
+    async def attempt() -> str:
+        async with pg_learnings.locked(state.org) as conn:
+            row = await pg_learnings.find_candidate(state.org, state.namespace, cid, conn=conn)
+            if row is not None and row["status"] != "pending":
+                return "decided"
+            candidate = _candidate(state, key, value, cid, row)
+            new = await pg_learnings.file_rule(conn, candidate, supporter, found=row is not None)
+            return "filed" if row is None or new else ""
+
+    outcome = await pg.retry_lock_waits(
+        "an assistant rule's filing", attempt, busy=(pg_learnings.LearningsBusy,)
+    )
+    if outcome == "decided":
+        record_drop(state.org, state.namespace, "learnings.file", outcome, item=key)
+    return outcome == "filed"
+
+
+async def _quotes(
+    state: WorkflowState,
+    key: str,
+    fact: dict[str, Any],
+    context: list[dict[str, Any]],
+    cited: list[int],
+) -> tuple[str, str]:
+    """A supporter's quotes, bounded. A quote that matches a blacklist pattern is left
+    blank, as one that reads as high is. Checked whole: the cut and the folded spacing
+    could split a pattern or change its spacing."""
+    asked, said = assistant_rules.cited_texts(fact, context, cited)
+    if asked and await _blacklisted(state, key, asked, "quote stored blank"):
+        asked = ""
+    if said and await _blacklisted(state, key, said, "quote stored blank"):
+        said = ""
+    return assistant_rules.bounded_quotes(asked, said)
 
 
 async def _blacklisted(state: WorkflowState, key: str, text: str, outcome: str) -> bool:

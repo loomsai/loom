@@ -9,25 +9,33 @@ subject, the returned keys and a query digest — never the query text, which is
 the trace log off — so it can stay on by default, and a materialized view keeps that
 metric (distinct keys per actor per hour) current.
 
-Fire-and-forget: observability only, never read by retrieval; a failed
-write is logged and swallowed. Gated by
+The row joins the process's read batch (`read_batch`), which sends the rows of half a
+second in one insert, never waited by the read: observability only, never read by
+retrieval; a lost row is counted and logged. A read that a breadth rule counts writes its
+row before the answer instead (`policy_witness.hold_exposure`). Gated by
 `LOOM_MEMORY_EXPOSURE_LEDGER_ENABLED` (default on).
 """
 
 from __future__ import annotations
 
 import hashlib
-import logging
 from typing import Any
 
+from server.core.ch_writes import encodable_row
 from server.core.datetimes import naive_utc_now
+from server.memory.app import read_batch
+from server.memory.store import exposure_ledger as store
 
-log = logging.getLogger(__name__)
-
-TABLE = "loom.memory_exposures"
 BREADTH_TABLE = "loom.memory_exposure_breadth_hourly"
 
 _SENTINEL = "-"
+
+# The largest UInt16, the type of top_k, returned_count and below_floor_count: a larger
+# count fails the batch's insert and every row in it.
+_COUNT_MAX = 65_535  # not a setting: the columns' type
+
+# The table's rows in the process's read batch, which counts and logs those it loses.
+EXPOSURES = read_batch.register(store.TABLE, store.insert)
 
 
 def query_digest(text: str | None) -> str:
@@ -42,6 +50,10 @@ def query_digest(text: str | None) -> str:
 def _ident(value: Any) -> str:
     v = str(value or "").strip()
     return v if v else _SENTINEL
+
+
+def _capped(value: Any) -> int:
+    return min(int(value or 0), _COUNT_MAX)
 
 
 def build_row(
@@ -62,25 +74,27 @@ def build_row(
     request_id: str | None = None,
 ) -> dict[str, Any]:
     """Pure builder for one ledger row; unit-tested without ClickHouse."""
-    return {
-        "ts": naive_utc_now(),
-        "org": org,
-        "namespace": namespace,
-        "actor": str(getattr(auth, "subject", "") or "") if auth is not None else "",
-        "token_id": str(getattr(auth, "token_id", "") or "") if auth is not None else "",
-        "agent": str(agent or ""),
-        "user_id": _ident(user_id),
-        "session_id": _ident(session_id),
-        "run_id": _ident(run_id),
-        "operation": operation,
-        "request_id": str(request_id or ""),
-        "read_scope": str(read_scope or "namespace"),
-        "query_digest": query_digest(query),
-        "top_k": int(top_k or 0),
-        "returned_keys": [str(k) for k in keys],
-        "returned_count": len(keys),
-        "below_floor_count": int(below_floor or 0),
-    }
+    return encodable_row(
+        {
+            "ts": naive_utc_now(),
+            "org": org,
+            "namespace": namespace,
+            "actor": str(getattr(auth, "subject", "") or "") if auth is not None else "",
+            "token_id": str(getattr(auth, "token_id", "") or "") if auth is not None else "",
+            "agent": str(agent or ""),
+            "user_id": _ident(user_id),
+            "session_id": _ident(session_id),
+            "run_id": _ident(run_id),
+            "operation": operation,
+            "request_id": str(request_id or ""),
+            "read_scope": str(read_scope or "namespace"),
+            "query_digest": query_digest(query),
+            "top_k": _capped(top_k),
+            "returned_keys": [str(k) for k in keys],
+            "returned_count": _capped(len(keys)),
+            "below_floor_count": _capped(below_floor),
+        }
+    )
 
 
 def enabled() -> bool:
@@ -105,7 +119,7 @@ def record_exposure(
     below_floor: int = 0,
 ) -> dict[str, Any] | None:
     """Append one row for a read that returned `keys`. Returns the row it
-    scheduled (or None when the ledger is off or nothing was returned) so a
+    built (or None when the ledger is off or nothing was returned) so a
     caller can assert on it without a database."""
     if not enabled() or not keys:
         return None
@@ -132,28 +146,14 @@ def record_exposure(
         request_id=request_id_var.get() or "",
     )
 
-    async def _bg() -> None:
-        try:
-            from server.core.ch import get_client
-
-            await get_client().insert(
-                TABLE,
-                [row],
-                settings={"async_insert": 1, "wait_for_async_insert": 0},
-            )
-        except Exception as e:  # noqa: BLE001 — telemetry never fails a read
-            log.warning("exposure-ledger write failed (non-fatal): %s", e)
-
     from server.identity.app.policy_witness import hold_exposure
-    from server.memory.app import after_write
 
-    def _schedule() -> None:
-        # No running loop (sync caller / unit test): built, not written.
-        after_write.schedule(_bg(), name="memory.exposure_ledger")
+    def _queue() -> None:
+        EXPOSURES.enqueue([row])
 
     # A breadth rule counts this row: written (a waited insert) before the answer instead.
-    if not hold_exposure(row, _schedule):
-        _schedule()
+    if not hold_exposure(row, _queue):
+        _queue()
     return row
 
 
@@ -191,11 +191,6 @@ ORDER BY distinct_keys DESC
 LIMIT {{lim:UInt32}}
 """
 
-NAMESPACE_ROWS_SQL = """
-SELECT count() AS n FROM loom.memory FINAL
-WHERE org = {org:String} AND namespace = {ns:String} AND tombstoned_at IS NULL
-"""
-
 
 async def summarize(
     org: str, namespace: str, *, since_hours: int = 24, limit: int = 50
@@ -203,6 +198,7 @@ async def summarize(
     """Per-(actor, agent) distinct keys and calls over the window, plus the
     namespace's live row count so the caller can report the fraction —
     distinct keys extracted over memory size."""
+    import server.memory.store as memory_repo
     from server.core.ch import get_client
 
     ch = get_client()
@@ -210,5 +206,4 @@ async def summarize(
         SUMMARY_SQL,
         params={"org": org, "ns": namespace, "hours": int(since_hours), "lim": int(limit)},
     )
-    total = await ch.query_one(NAMESPACE_ROWS_SQL, params={"org": org, "ns": namespace})
-    return rows, int((total or {}).get("n") or 0)
+    return rows, await memory_repo.live_row_count(org, namespace, ch=ch)

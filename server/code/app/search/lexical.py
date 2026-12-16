@@ -12,6 +12,7 @@ from server.code.domain.index import query_trim
 from server.code.domain.search_scope import SearchScope
 from server.code.store.index import CodeRepo
 from server.core import bm25
+from server.observability import degradations
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +67,7 @@ async def _lexical_leg(
                 span_attrs(sp, results=len(rows))
     except Exception as e:  # noqa: BLE001 — vector-only degrade
         logger.warning("code.search lexical leg failed: %s", e)
+        degradations.partial("code_index", "lexical_leg_dropped", e)
         work["lexical_leg_failed"] = 1
         return [], tokens, []
     return rows, lex_tokens, idfs

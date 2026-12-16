@@ -8,10 +8,13 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from server.core.errors import caller_text
+from server.core.ttl_cache import TtlCache
 from server.core.vectors.search_settings import vector_search_settings
 from server.memory.domain.search_parsing import _iso_date
 from server.memory.domain.search_types import SearchHit
 from server.memory.domain.sensitivity import without_high
+from server.observability import degradations
 from server.settings import settings
 
 log = logging.getLogger("server.memory.app.retrieval")
@@ -56,38 +59,6 @@ def dedup_summary_rows(rows: list[dict[str, Any]], *, n: int) -> list[dict[str, 
 _ENTITY_SUMMARY_TOP_N = 5
 
 
-def _as_of_clause(
-    as_of: Any,
-    as_of_basis: str,
-    *,
-    valid_col: str,
-    created_col: str,
-    params: dict[str, Any],
-    anchor_col: str | None = None,
-    invalid_col: str | None = None,
-    tomb_col: str | None = None,
-) -> str | None:
-    """WHERE fragment that replays a summary/observation leg to `as_of`, so it
-    honours the same temporal cutoff the vector leg gets from search_sql.
-    Returns None (and touches nothing) when `as_of` is unset. Built by
-    server/temporal_sql so every leg shares one definition of both axes;
-    pass `anchor_col` when the table carries an event date, and
-    `invalid_col`/`tomb_col` so knowledge_time keeps rows retired after T."""
-    if as_of is None:
-        return None
-    params["as_of"] = as_of
-    from server.memory.domain.temporal_sql import as_of_predicate
-
-    return as_of_predicate(
-        as_of_basis,
-        valid_col=valid_col,
-        created_col=created_col,
-        anchor_col=anchor_col,
-        invalid_col=invalid_col,
-        tomb_col=tomb_col,
-    )
-
-
 async def fetch_session_summaries(
     ch: Any,
     *,
@@ -98,8 +69,6 @@ async def fetch_session_summaries(
     query_vec: list[float],
     embedding_model: str,
     n: int = _SESSION_SUMMARY_TOP_N,
-    as_of: Any = None,
-    as_of_basis: str = "valid_time",
     run_id: str | None = None,
     session_id: str | None = None,
     session_ids: list[str] | None = None,
@@ -150,24 +119,22 @@ async def fetch_session_summaries(
     if session_ids:
         where.append("session_id IN {session_ids:Array(String)}")
         params["session_ids"] = [str(x) for x in session_ids]
-    _aoc = _as_of_clause(
-        as_of, as_of_basis, valid_col="valid_at", created_col="created_at", params=params
-    )
-    if _aoc:
-        where.append(_aoc)
     where_sql = " AND ".join(where)
+    # Leave room for source-state exclusions and, across agents, duplicate sessions.
+    # The shortlist stays bounded; source checks precede deduplication and top-n.
+    lim = int(n) * _SESSION_SUMMARY_OVERFETCH
+    params["lim"] = lim
+    codes = vector_search_settings(
+        limit=lim, table="loom.session_summaries", column="summary_embedding"
+    )
     sql = f"""
         SELECT agent, user_id, session_id, version,
                summary_text,
                cosineDistance(summary_embedding, {{q:Array(Float32)}}) AS distance,
-               -- NB: alias must NOT be `valid_at` — under the analyzer a
-               -- SELECT alias shadows the base column, so the as_of WHERE clause
-               -- (`valid_at <= {{as_of:DateTime}}`) would bind to this String
-               -- expression instead of the DateTime column and raise "no
-               -- supertype for String, DateTime" — silently swallowed by the
-               -- except below, killing the whole leg under any as_of.
+               -- The alias is not `valid_at`: under the analyzer a SELECT alias
+               -- shadows the base column in every other clause.
                toString(coalesce(valid_at, toDateTime(0))) AS valid_at_iso,
-               derived_from
+               derived_from, key_facts
         FROM loom.session_summaries FINAL
         WHERE {where_sql}
         -- No `LIMIT 1 BY` and no `session_id` tiebreak here:
@@ -181,19 +148,15 @@ async def fetch_session_summaries(
         -- shortlist.
         ORDER BY distance ASC
         LIMIT {{lim:UInt32}}
-        {vector_search_settings(table="loom.session_summaries", column="summary_embedding")}
+        {codes}
     """
-    # Leave room for source-state exclusions and, across agents, duplicate sessions.
-    # The shortlist stays bounded; source checks precede deduplication and top-n.
-    params["lim"] = int(n) * _SESSION_SUMMARY_OVERFETCH
     try:
         rows = await ch.query_all(sql, params=params)
         from server.memory.store.summary_sources import current_summary_sources
 
-        rows = await current_summary_sources(
-            ch, rows, org=org, namespace=namespace, as_of=as_of, as_of_basis=as_of_basis
-        )
+        rows = await current_summary_sources(ch, rows, org=org, namespace=namespace)
     except Exception as e:  # noqa: BLE001 — the session-summary leg is additive; fail open
+        degradations.partial("memory.search", "session_summary_leg_dropped", e)
         log.warning("fetch_session_summaries failed (fail-open): %s", e)
         return []
     # A stored vector does not establish that the digest passes the sensitivity check.
@@ -230,7 +193,13 @@ async def fetch_session_summaries(
 # not only @handles) without an LLM enrichment call or a
 # per-query round trip. Keyed by (org, sorted namespaces); values are lowercased
 # entity strings. Populated only while the read leg is enabled.
-_SUMMARY_ENTITY_CACHE: dict[tuple[str, tuple[str, ...]], tuple[float, frozenset[str]]] = {}
+# (org, namespaces) -> (read's start, entities, failed read's text or ""); the reader checks
+# the start against the live TTL too.
+_SUMMARY_ENTITY_CACHE: TtlCache[tuple[str, tuple[str, ...]], tuple[float, frozenset[str], str]] = (
+    TtlCache(
+        lambda: settings.memory_summary_entity_ttl_s, name="memory.summary_entities", maxsize=4096
+    )
+)
 
 
 async def summary_entities_present(ch: Any, org: str, namespaces: list[str]) -> frozenset[str]:
@@ -246,7 +215,10 @@ async def summary_entities_present(ch: Any, org: str, namespaces: list[str]) -> 
     now = time.monotonic()
     cached = _SUMMARY_ENTITY_CACHE.get(key)
     if cached is not None and (now - cached[0]) < settings.memory_summary_entity_ttl_s:
+        if cached[2]:  # each search served from a failed read names it
+            degradations.partial("memory.search", "summary_entities_unread", cached[2])
         return cached[1]
+    failure = ""
     try:
         rows = await ch.query_all(
             """
@@ -261,9 +233,10 @@ async def summary_entities_present(ch: Any, org: str, namespaces: list[str]) -> 
         )
         ents = frozenset(str(r.get("e") or "") for r in rows if r.get("e"))
     except Exception as e:  # noqa: BLE001 — a failed vocabulary read disables the summary gate
+        degradations.partial("memory.search", "summary_entities_unread", e)
         log.warning("summary_entities_present failed (fail-open): %s", e)
-        ents = frozenset()
-    _SUMMARY_ENTITY_CACHE[key] = (now, ents)
+        ents, failure = frozenset(), caller_text(e)
+    _SUMMARY_ENTITY_CACHE.put(key, (now, ents, failure), started=now)
     return ents
 
 
@@ -278,8 +251,6 @@ async def fetch_entity_summaries(
     embedding_model: str,
     entity_filter: list[str],
     n: int = _ENTITY_SUMMARY_TOP_N,
-    as_of: Any = None,
-    as_of_basis: str = "valid_time",
 ) -> list[SearchHit]:
     """Top-N pre-built per-entity summaries for the query's entities, by cosine.
 
@@ -321,20 +292,13 @@ async def fetch_entity_summaries(
         # summaries are the only writer of that marker).
         where.append("agent IN ({agent:String}, '*')")
         params["agent"] = agent
-    _aoc = _as_of_clause(
-        as_of, as_of_basis, valid_col="valid_from", created_col="created_at", params=params
-    )
-    if _aoc:
-        where.append(_aoc)
     where_sql = " AND ".join(where)
     sql = f"""
         SELECT entity,
                substring(summary_text, 1, 1200) AS content_excerpt,
                cosineDistance(summary_embedding, {{q:Array(Float32)}}) AS distance,
-               -- alias must NOT be `valid_from`: it would shadow the base column
-               -- in the as_of WHERE clause and raise a String/DateTime supertype
-               -- error that the except below swallows, silently killing the leg
-               -- whenever as_of is set. See fetch_session_summaries.
+               -- The alias is not `valid_from`: it would shadow the base column.
+               -- See fetch_session_summaries.
                toString(coalesce(valid_from, toDateTime(0))) AS valid_from_iso
         FROM loom.entity_summaries FINAL
         WHERE {where_sql}
@@ -343,11 +307,12 @@ async def fetch_entity_summaries(
         ORDER BY distance ASC, entity ASC
         LIMIT 1 BY entity
         LIMIT {{n:UInt32}}
-        {vector_search_settings(table="loom.entity_summaries", column="summary_embedding")}
+        {vector_search_settings(limit=n, table="loom.entity_summaries", column="summary_embedding")}
     """
     try:
         rows = await ch.query_all(sql, params=params)
     except Exception as e:  # noqa: BLE001 — the entity-summary leg is additive; fail open
+        degradations.partial("memory.search", "entity_summary_leg_dropped", e)
         log.warning("fetch_entity_summaries failed (fail-open): %s", e)
         return []
     out: list[SearchHit] = []

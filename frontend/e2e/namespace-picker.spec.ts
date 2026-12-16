@@ -134,21 +134,29 @@ test("a row reached with Down is scrolled clear of the list's fade", async ({ pa
 
 // Click UI's popover panel is a column flex aligned to the start: the list and the footer
 // are stretched across it, so a row's hover and current fills and the separator span the
-// popover, not the width of the longest name.
+// popover, not the width of the longest name. A row spans the list less its scrollbar,
+// which it has when the namespaces outgrow the panel.
 for (const width of [1400, 375]) {
   test(`the list rows and the footer separator span the popover at ${width} px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });
     const dialog = await openPicker(page);
-    const panel = await dialog.boundingBox();
-    const current = await dialog.locator(".ns-row[data-current]").boundingBox();
-    const footer = await dialog.locator(".border-t").boundingBox();
-    if (!panel || !current || !footer) throw new Error("picker not drawn");
+    const g = await dialog.evaluate((d) => {
+      const list = d.querySelector(".scroll-fade") as HTMLElement | null;
+      const current = d.querySelector(".ns-row[data-current]");
+      const footer = d.querySelector(".border-t");
+      if (!list || !current || !footer) return null;
+      const box = (e: Element) => e.getBoundingClientRect().toJSON() as DOMRect;
+      return { panel: box(d), list: box(list), inner: list.clientWidth, current: box(current), footer: box(footer) };
+    });
+    if (!g) throw new Error("picker not drawn");
     // The same inset either side: the panel's padding, less the 8 px the list bleeds into it.
-    const left = current.x - panel.x;
-    const right = panel.x + panel.width - (current.x + current.width);
+    const left = g.list.x - g.panel.x;
+    const right = g.panel.right - g.list.right;
     expect(Math.abs(left - right)).toBeLessThanOrEqual(1);
     expect(left).toBeLessThan(24);
-    expect(footer.width).toBeCloseTo(current.width, 0);
+    expect(g.current.x).toBeCloseTo(g.list.x, 0);
+    expect(g.current.width).toBeCloseTo(g.inner, 0);
+    expect(g.footer.width).toBeCloseTo(g.list.width, 0);
   });
 }
 

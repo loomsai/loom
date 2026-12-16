@@ -1,0 +1,23 @@
+enabled: false
+sync:
+  enabled: true
+  image: registry.example/loom/source-worker@sha256:0000000000000000000000000000000000000000000000000000000000000000
+  inputs:
+    configMap: source-sync-settings-v1
+    profilesConfigMap: source-sync-profiles-v1
+    tokenSecret: source-sync-loom-token
+  network:
+    dns:
+      nameservers: [192.0.2.53]
+      pods:
+        - namespace: kube-system
+          matchLabels:
+            k8s-app: kube-dns
+    httpsPods:
+      - namespace: loom
+        matchLabels:
+          app.kubernetes.io/name: loom
+        port: 8443
+    httpsCidrs:
+      - cidr: 192.0.2.44/32
+        port: 443

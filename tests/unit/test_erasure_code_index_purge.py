@@ -1,9 +1,9 @@
 """A namespace-scope erasure of a code namespace purges the
 repository index. The step reads the code tables from the live schema and
 runs them through the saga's count-then-mutate (DELETE in every mode,
-lightweight on the two content tables, awaited by tag); the two content
-tables are census rows the step owns, the rest are its step-only tables, and
-the static tuple is held to the schema. CH-free."""
+lightweight on the two content tables, awaited by tag); every table it purges
+is a census row the step owns, bar the one a refreshable view rebuilds, and the
+static tuple is held to the schema. CH-free."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from server.code.app.index import retire
 from server.erasure.app import saga_steps
 from server.erasure.store import census as erasure_census
 from server.erasure.store import mutations as erasure_mutations
+from server.erasure.store import steps_graph as graph_steps
 from server.erasure.store import steps_memory as memory_steps
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -110,7 +111,7 @@ def test_the_step_is_in_the_namespace_saga_and_owns_the_content_tables() -> None
     assert names[-1] == "code_index.purge"
     assert "code_index.purge" not in {name for name, _ in saga_steps._LATE_STEPS_USER}
     owners = erasure_census.step_owners("namespace")
-    assert set(owners["code_index.purge"]) == {"loom.code_chunks", "loom.code_summaries"}
+    assert set(owners["code_index.purge"]) == set(erasure_census.CODE_INDEX_TABLES)
     assert "code_index.purge" not in erasure_census.step_owners(
         "user_id"
     )  # no user axis on the index
@@ -137,10 +138,20 @@ def test_the_static_table_set_matches_the_schema() -> None:
     assert "loom.code_repos" in erasure_census.NO_MEMORY_CONTENT
     answers = {s.table: s for s in erasure_census._CENSUS}["loom.code_answers"]
     assert answers.ns_step == answers.user_step == "code_answers.delete"
-    for kept in ("loom.code_search_trace", "loom.code_search_outcome"):
-        assert kept in {s.table for s in erasure_census._CENSUS}
-    # the content tables are the lightweight-delete ones; none of the rest is
-    assert censused <= erasure_mutations.LIGHTWEIGHT_PURGE_TABLES
+    # the code telemetry, the hook events included, is the telemetry step's in both scopes
+    census = {s.table: s for s in erasure_census._CENSUS}
+    for kept in ("loom.code_search_trace", "loom.code_search_outcome", "loom.code_hook_events"):
+        assert kept in retire.KEEP_TABLES
+        assert census[kept].ns_step == census[kept].user_step == "code_search_trace.delete"
+    # run links carry the run's namespace and are the run ledger's step in every scope
+    links = census["loom.code_run_links"]
+    assert "loom.code_run_links" in retire.KEEP_TABLES
+    assert links.ns_step == links.user_step == links.session_step == "run_ledger.delete"
+    # Census coverage is independent of which delete form the table supports.
+    assert censused & erasure_mutations.LIGHTWEIGHT_PURGE_TABLES == {
+        "loom.code_chunks",
+        "loom.code_summaries",
+    }
     assert (
         not set(erasure_census.STEP_ONLY_TABLES["code_index.purge"])
         & erasure_mutations.LIGHTWEIGHT_PURGE_TABLES
@@ -181,3 +192,40 @@ def test_the_saga_step_reads_the_code_tables_through_retire(monkeypatch) -> None
         "code_tables": retire.code_tables_keyed_by_namespace,
         "refresh_views": retire.refresh_code_views,
     }
+
+
+def _asked_in(sql: str) -> bool:
+    """The predicate reaches a row by the namespace it was asked in: `namespace` itself,
+    not only `memory_namespace`, the memory an answer quoted."""
+    return bool(re.search(r"(?<![\w])namespace (=|IN) \{ns:", sql))
+
+
+def test_the_answer_cache_of_an_erased_code_namespace_is_deleted_with_it() -> None:
+    """An answer asked in the erased code namespace carries the repository's code in its
+    text, so the step deletes it with the namespace."""
+    ch = _StubCH([], count=2)
+    n = asyncio.run(graph_steps.delete_code_answers_by_namespace("o", "code-repo", ch=ch))
+    assert n == 2
+    ((count_sql, count_params),) = ch.counts
+    assert "loom.code_answers" in count_sql and _asked_in(count_sql)
+    ((delete_sql, delete_params),) = ch.commands
+    assert delete_sql.lstrip().startswith("DELETE FROM loom.code_answers")  # lightweight
+    assert _asked_in(delete_sql)
+    assert count_params["ns"] == delete_params["ns"] == "code-repo"
+
+
+def test_a_namespace_list_reaches_the_answers_asked_in_any_of_them() -> None:
+    ch = _StubCH([], count=1)
+    asyncio.run(graph_steps.delete_code_answers_by_namespace("o", ["a", "b"], ch=ch))
+    ((delete_sql, delete_params),) = ch.commands
+    assert _asked_in(delete_sql) and "namespace = {ns:String}" not in delete_sql
+    assert delete_params["ns"] == ["a", "b"]
+
+
+def test_the_census_counts_the_answers_asked_in_the_erased_namespace() -> None:
+    """The residue census reads the same predicate the step deletes by, so an answer left
+    asked in the erased namespace fails the erasure instead of passing it."""
+    sub = {s.table: s for s in erasure_census._CENSUS}["loom.code_answers"]
+    assert sub.ns_pred is not None and _asked_in(sub.ns_pred)
+    assert "memory_namespace" in sub.ns_pred  # the memory-quoting answers stay counted
+    assert "answer != ''" in sub.ns_pred  # a tombstone holding no text is not residue

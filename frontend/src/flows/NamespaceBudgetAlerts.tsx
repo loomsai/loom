@@ -77,8 +77,8 @@ export const NamespaceBudgetAlerts = forwardRef<BudgetAlertsHandle, Props>(funct
           onKeyDown={(event) => keyDown(event, userCap !== null, () => setUserCap(null))}
         />
         <p id="ns-user-cost-cap-help" className="mt-1.5 text-xs leading-relaxed text-text-muted">
-          Each named user has a separate cap within this namespace. Spend is counted over the last 24 hours. 0 inherits
-          the server's per-user default. The namespace cap still applies.
+          Each named user has a separate cap within this namespace. Spend is counted over the current hour and the 24
+          before it. 0 inherits the server's per-user default. The namespace cap still applies.
         </p>
       </div>
       <div>

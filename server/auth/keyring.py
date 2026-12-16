@@ -699,6 +699,36 @@ async def slowest_refresh_s(*, ch: _CHClient) -> float | None:
     return float(row["s"]) if row and row["s"] else None
 
 
+# The start of the last day `loom.signing_keys.activate_at` (DateTime64) holds: a day's
+# slack for the host clock this check reads against the ClickHouse clock `rotate` adds to.
+_LATEST_ACTIVATION = datetime(2299, 12, 31, tzinfo=UTC)
+
+
+async def too_soon(activate_in_s: float, *, ch: _CHClient) -> str | None:
+    """Why a key activating in `activate_in_s` could sign before every process
+    loaded it, or None: it must wait twice the slowest refresh interval a serving
+    process recorded, else twice this host's. The recorded intervals are
+    advisory: when they cannot be read, this host's interval stands in. An activation
+    on or after `_LATEST_ACTIVATION` is refused too."""
+    try:
+        refresh_s, whose = await slowest_refresh_s(ch=ch), "the servers' slowest"
+    except Exception:  # noqa: BLE001 — the table is advisory; this host's interval stands in
+        refresh_s = None
+    if refresh_s is None:
+        refresh_s, whose = float(settings.jwt_keyring_refresh_seconds), "this host's"
+    if math.isnan(activate_in_s) or activate_in_s < 2 * refresh_s:
+        return (
+            f"--activate-in must be at least {2 * refresh_s:g} s (twice {whose} "
+            "LOOM_JWT_KEYRING_REFRESH_SECONDS)"
+        )
+    if activate_in_s >= (_LATEST_ACTIVATION - datetime.now(UTC)).total_seconds():
+        return (
+            f"--activate-in reaches {_LATEST_ACTIVATION:%Y-%m-%d} or later, past what a key's "
+            "activation can hold"
+        )
+    return None
+
+
 def start_refresh_loop() -> asyncio.Task[None]:
     async def _run() -> None:
         from server.core.ch import set_query_tag
@@ -795,6 +825,48 @@ async def retire(kid: str, *, ch: _CHClient) -> bool:
         raise ValueError(_LOST) from None
 
 
+def _signers_left(kid: str, view: _View, now: datetime) -> str | None:
+    """Why retiring `kid` would leave the deployment unable to sign, or None."""
+    signers = {k.kid for k in _keys(view).values() if k.activate_at <= now}
+    if _root_signs(view.retired):
+        signers.add(ROOT_KID)
+    if signers <= {kid}:
+        return f"retiring {kid!r} would leave no key to sign with; rotate first"
+    rsa = {k.kid for k in _active_rs256(view, now)}
+    if settings.inference_token_audience and rsa == {kid}:
+        # The inference gateway verifies only RS256: model calls would stop.
+        return (
+            f"retiring {kid!r} would leave no RS256 key to sign the inference gateway's "
+            "identity tokens (LOOM_INFERENCE_TOKEN_AUDIENCE is set here); rotate one with "
+            "--algorithm RS256 first"
+        )
+    return None
+
+
+async def _other_root(ch: _CHClient) -> tuple[_View | None, str | None]:
+    """A fresh read, and `_same_root`'s refusal of it without its root record: the
+    keyring was recorded under another root secret. No refusal when the read failed:
+    the change itself then decides."""
+    view = await _read(ch=ch)
+    return view, _OTHER_ROOT if view is not None and view.root_row == "other" else None
+
+
+async def rotate_refusal(activate_in_s: float, *, ch: _CHClient) -> str | None:
+    """Why `rotate` would refuse, without any write: a keyring recorded under another
+    root secret, or an activation outside what `too_soon` allows."""
+    _, refusal = await _other_root(ch)
+    return refusal or await too_soon(activate_in_s, ch=ch)
+
+
+async def retire_refusal(kid: str, *, ch: _CHClient) -> str | None:
+    """Why `retire` would refuse `kid`, without its claim or any write: a keyring
+    recorded under another root secret, or no key left to sign with."""
+    view, refusal = await _other_root(ch)
+    if view is None or refusal:
+        return refusal
+    return _signers_left(kid, view, await _ch_now(ch))
+
+
 async def _retire(kid: str, *, ch: _CHClient, held: Callable[[], bool]) -> bool:
     view = await _same_root(ch)
     row = await ch.query_one(
@@ -804,19 +876,8 @@ async def _retire(kid: str, *, ch: _CHClient, held: Callable[[], bool]) -> bool:
     if row is None and kid != ROOT_KID:
         return False
     now = await _ch_now(ch)
-    signers = {k.kid for k in _keys(view).values() if k.activate_at <= now}
-    if _root_signs(view.retired):
-        signers.add(ROOT_KID)
-    if signers <= {kid}:
-        raise ValueError(f"retiring {kid!r} would leave no key to sign with; rotate first")
-    rsa = {k.kid for k in _active_rs256(view, now)}
-    if settings.inference_token_audience and rsa == {kid}:
-        # The inference gateway verifies only RS256: model calls would stop.
-        raise ValueError(
-            f"retiring {kid!r} would leave no RS256 key to sign the inference gateway's "
-            "identity tokens (LOOM_INFERENCE_TOKEN_AUDIENCE is set here); rotate one with "
-            "--algorithm RS256 first"
-        )
+    if refusal := _signers_left(kid, view, now):
+        raise ValueError(refusal)
     if not held():
         raise ValueError(_LAPSED)
     row = row or {**_root_row_values(), "sealed_key": _root_record()}

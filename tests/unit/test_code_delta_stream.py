@@ -172,6 +172,9 @@ class _Repo:
     async def set_state(self, org: str, ns: str, key: str, value: str, **_: Any) -> None:
         self.state[key] = value
 
+    async def scip_stale_marks(self, org: str, ns: str, tier: str) -> set[str]:
+        return set()
+
 
 @pytest.mark.asyncio
 async def test_the_apply_takes_the_file_a_round_at_a_time(
@@ -181,26 +184,34 @@ async def test_the_apply_takes_the_file_a_round_at_a_time(
     path = tmp_path / "delta.json"
     _write(path, 30)
     repo = _Repo()
-    stats = await apply_delta(repo, "o", "code-x", open_delta(path))  # type: ignore[arg-type]
+    stats = await apply_delta(repo, "o", "code-x", open_delta(path), tier="clang")  # type: ignore[arg-type]
     assert stats.files == 31  # 30 entries and the deleted path
     assert [len(r) for r in repo.rounds] == [14, 14, 3]
     assert repo.rounds[-1][-1] == "src/gone.cpp" and stats.ctor_calls_recorded
 
 
-def _fds() -> int:
-    return len(os.listdir("/proc/self/fd"))
+def _delta_is_open(path: Path) -> bool:
+    target = path.stat()
+    for fd in Path("/proc/self/fd").iterdir():
+        try:
+            opened = fd.stat()
+        except FileNotFoundError:
+            continue  # The descriptor may close after the directory was listed.
+        if (opened.st_dev, opened.st_ino) == (target.st_dev, target.st_ino):
+            return True
+    return False
 
 
 def test_no_read_keeps_the_file_open(tmp_path: Path, caps: None) -> None:
     path = tmp_path / "delta.json"
     _write(path, 30)
-    before = _fds()
     delta = open_delta(path)
-    assert _fds() == before
+    assert not _delta_is_open(path)
     rounds = delta.rounds(100, lambda p: True)
     next(rounds)
+    assert _delta_is_open(path)
     rounds.close()  # a pass cancelled mid-apply drops its rounds
-    assert _fds() == before
+    assert not _delta_is_open(path)
 
 
 def test_the_round_budget_is_the_one_the_delta_was_opened_with(
@@ -354,14 +365,13 @@ async def test_a_failed_apply_releases_the_file(
     _write(path, 30)
     delta = open_delta(path)
 
-    async def failing(*a: Any) -> None:
+    async def failing(*a: Any, **_: Any) -> None:
         raise RuntimeError("clickhouse down")
 
     monkeypatch.setattr(scip_delta, "_apply_files", failing)
-    before = _fds()
     with pytest.raises(RuntimeError):
-        await apply_delta(_Repo(), "o", "code-x", delta)  # type: ignore[arg-type]
-    assert _fds() == before
+        await apply_delta(_Repo(), "o", "code-x", delta, tier="clang")  # type: ignore[arg-type]
+    assert not _delta_is_open(path)
 
 
 @pytest.mark.asyncio
@@ -369,7 +379,6 @@ async def test_an_apply_cancelled_mid_read_releases_the_file_once_the_read_ends(
     tmp_path: Path, caps: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import asyncio
-    import gc
     import threading
 
     from server.code.app.index import delta_file
@@ -388,10 +397,7 @@ async def test_an_apply_cancelled_mid_read_releases_the_file_once_the_read_ends(
         return real(text, index)
 
     monkeypatch.setattr(delta_file, "_entry", slow)
-    # Unrelated cyclic garbage must close its descriptors before the baseline.
-    gc.collect()
-    before = _fds()
-    task = asyncio.create_task(apply_delta(_Repo(), "o", "code-x", delta))  # type: ignore[arg-type]
+    task = asyncio.create_task(apply_delta(_Repo(), "o", "code-x", delta, tier="clang"))  # type: ignore[arg-type]
     assert await asyncio.to_thread(in_read.wait, 10)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -399,11 +405,10 @@ async def test_an_apply_cancelled_mid_read_releases_the_file_once_the_read_ends(
     cancelled.set()
     assert await asyncio.to_thread(done.wait, 10)
     for _ in range(50):
-        gc.collect()
-        if _fds() == before:
+        if not _delta_is_open(path):
             break
         await asyncio.sleep(0.02)
-    assert _fds() == before
+    assert not _delta_is_open(path)
 
 
 def test_deleted_paths_past_the_last_rounds_room_get_rounds_of_their_own(
@@ -675,3 +680,49 @@ def test_a_header_past_its_caps_is_refused_before_the_entries_are_parsed(
     with pytest.raises(ValueError, match=r"^delta invalid: 'features'$"):
         open_delta(path)
     assert parsed == []
+
+
+@pytest.mark.parametrize(("version", "opens"), [(1, True), (2, True), (3, False), (0, False)])
+def test_a_delta_version_the_build_does_not_apply_is_refused(
+    tmp_path: Path, caps: None, version: int, opens: bool
+) -> None:
+    """A kept delta file is read by `scip-full --apply-delta` as an upload is read by the
+    worker: a version this build does not apply is not read as one it does."""
+    path = tmp_path / "delta.json"
+    _write(path, 1, delta_version=version, skipped_files=["src/bad.cpp"])
+    if opens:
+        assert open_delta(path).skipped_files == ["src/bad.cpp"]
+        return
+    with pytest.raises(ValueError, match=rf"unsupported delta_version {version}"):
+        open_delta(path)
+
+
+def test_a_reader_applies_only_the_delta_versions_it_names(tmp_path: Path, caps: None) -> None:
+    """The one reader that names version 3 (the JVM worker's) opens a version-3 file,
+    which every reader at the default refuses, and refuses the versions they read."""
+    jvm, cpp = tmp_path / "jvm.json", tmp_path / "cpp.json"
+    _write(jvm, 1, delta_version=3)
+    _write(cpp, 1, delta_version=2)
+    assert open_delta(jvm, versions=(3,)).paths == ["src/Storages/S0.cpp"]
+    with pytest.raises(ValueError, match="unsupported delta_version 3"):
+        open_delta(jvm)
+    with pytest.raises(ValueError, match="unsupported delta_version 2"):
+        open_delta(cpp, versions=(3,))
+
+
+async def test_a_tier_s_delta_opens_at_the_versions_it_names(tmp_path: Path, caps: None) -> None:
+    """`open_tier_delta` passes its tier's versions to `open_delta`: an invalid delta
+    holds nothing, so no state is read or written."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from server.code.app.index.compiler_tier import open_tier_delta
+
+    path = tmp_path / "delta.json"
+    _write(path, 1, delta_version=3)
+    repo, cfg = AsyncMock(), SimpleNamespace(org="o", namespace="code-x")
+    args = (repo, cfg, "scip_commit_jvm", "", "c" * 40, path, {})
+    assert (await open_tier_delta(*args, versions=(3,))).commit == "c" * 40  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="unsupported delta_version 3"):
+        await open_tier_delta(*args)  # type: ignore[arg-type]
+    assert repo.mock_calls == []

@@ -37,8 +37,9 @@ def _capture(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
 
 
 def _http_rows(op: Any, payload: Any, identity: dict[str, str]) -> None:
-    """The rows `http._finish_success` writes for an admitted call whose
-    `call.identity` is `identity` (what `_authorize` leaves)."""
+    """The rows `http._finish_success` writes for an admitted call: `identity`
+    holds the org and namespace `_authorize` leaves in `call.identity`, and the
+    agent of the call's ledger row."""
     from server.transport import post_rows
 
     asyncio.run(

@@ -42,6 +42,15 @@ class _StubRepo:
     async def insert_rows(self, table: str, rows: list[dict[str, Any]]) -> None:
         self.inserts.append((table, rows))
 
+    async def set_state(self, *_: Any, **__: Any) -> None:
+        return None
+
+    async def repair_clock(self) -> int:
+        return 1
+
+    async def set_repair_done(self, *_: Any, **__: Any) -> None:
+        return None
+
     def file_rows(self) -> list[dict[str, Any]]:
         return [r for t, rows in self.inserts if t == "code_files" for r in rows]
 
@@ -216,6 +225,7 @@ async def test_embedding_input_is_clipped(monkeypatch: pytest.MonkeyPatch) -> No
                     "end_line": 2,
                     "lexemes": [],
                     "symbol_ids": (),
+                    "doc_lines": (),
                     "chunk_id": lambda self, ns: "0" * 32,
                 },
             )()
@@ -248,7 +258,7 @@ def test_clip_for_embedding_uses_the_token_counter() -> None:
 
 @pytest.mark.asyncio
 async def test_embed_shrinking_halves_on_provider_length_rejection() -> None:
-    from server.code.app.index.embed_text import embed_shrinking
+    from server.embedding.documents import embed_shrinking
 
     calls: list[int] = []
 
@@ -268,8 +278,33 @@ async def test_embed_shrinking_halves_on_provider_length_rejection() -> None:
 
 
 @pytest.mark.asyncio
+async def test_embed_shrinking_raises_a_rate_limit_that_names_tokens_without_shrinking() -> None:
+    import httpx
+
+    from server.embedding.documents import embed_shrinking
+
+    calls: list[int] = []
+    request = httpx.Request("POST", "https://api.openai.com/v1/embeddings")
+    response = httpx.Response(429, request=request)
+
+    class _E:
+        async def embed_many(self, texts: list[str]) -> list[list[float]]:
+            calls.append(len(texts[0]))
+            # the first line raise_for_status_with_detail gives OpenAI's TPM limit
+            raise httpx.HTTPStatusError(
+                "429 Too Many Requests from openai: type=tokens code=rate_limit_exceeded",
+                request=request,
+                response=response,
+            )
+
+    with pytest.raises(httpx.HTTPStatusError):
+        await embed_shrinking(_E(), "z" * 20_000)
+    assert calls == [20_000]
+
+
+@pytest.mark.asyncio
 async def test_embed_shrinking_propagates_other_errors() -> None:
-    from server.code.app.index.embed_text import embed_shrinking
+    from server.embedding.documents import embed_shrinking
 
     class _E:
         async def embed_many(self, texts: list[str]) -> list[list[float]]:

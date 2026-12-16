@@ -1,5 +1,6 @@
 """Feed publication timestamps keep late comments in incremental tracker reads."""
 
+import asyncio
 import json
 import uuid
 from contextlib import asynccontextmanager
@@ -10,6 +11,7 @@ import pytest
 
 from server.tracker.app import github_feed as app
 from server.tracker.domain import github_feed as domain
+from server.tracker.domain import linear_feed as linear_domain
 from server.tracker.store import github_feed as store
 from server.tracker.store.source.base import SourceBase
 from server.tracker.store.source.embed import EmbedReads
@@ -198,13 +200,13 @@ async def test_contract_reader_keeps_publication_privacy_when_repository_metadat
     )
     assert await app._publish(
         ch,
+        app._PROVIDERS["github"],
         current,
         owner,
         "00000000-0000-0000-0000-000000000002",
         stream,
-        now,
-        {table: [item if publication == "item" else comment]},
-        app._Observation(7, bool(published_private), now),
+        domain.Scan(1, {table: [item if publication == "item" else comment]}, [], now.isoformat()),
+        app._Observation(7, bool(published_private), now, ""),
     )
     # One replica has learned the raw publication but still holds the previous
     # unexpired repository part. Keep actual writer rows and omit its metadata writes.
@@ -292,3 +294,197 @@ async def test_repository_controls_replace_future_versions_in_the_record(change)
     assert int(rows[0]["visible_ms"]) == expected_visible_ms
     assert int(rows[0]["version_ms"]) == prior_ms + 1
     assert int(rows[0]["visible_items"]) == (0 if change == "hide" else 1)
+
+
+def test_linear_rows_read_through_the_issue_view_as_private_issues():
+    team = "6f1d3c1e-2b9a-4c47-9a2e-0d6f2f1b8a11"
+    issue = linear_domain.item_row(
+        "acme/ENG",
+        dict(
+            number=7.0,
+            title="Retention decision",
+            description="Issue body",
+            priority=1,
+            createdAt="2025-01-02T00:00:00.000Z",
+            updatedAt="2025-01-02T00:00:05.000Z",
+            completedAt="2025-01-02T00:00:04.000Z",
+            state={"type": "completed"},
+            labels={"nodes": [{"name": "bug"}]},
+            team={"id": team},
+        ),
+        team,
+    )
+    comment = linear_domain.comment_row(
+        dict(
+            id="3a2b1c0d-1111-4222-8333-444455556666",
+            body="Linear reply",
+            createdAt="2025-01-02T00:00:06.000Z",
+            updatedAt="2025-01-02T00:00:06.000Z",
+            issue={"number": 7, "team": {"id": team}},
+        ),
+        team,
+    )
+    identity = app.identity("team", "process:tracker-linear-feed") | {"repository": "acme/ENG"}
+    setup = [
+        *_record()[:-1],
+        "INSERT INTO feed_repositories "
+        "(org, repository, owner_uuid, is_private, available, visible_until) "
+        "VALUES ('team', 'acme/ENG', '00000000-0000-0000-0000-000000000001', "
+        "1, 1, '2100-01-01 00:00:00')",
+        _insert_recorded("feed_providers", identity | {"provider": "linear"}),
+        _insert_recorded("feed_issues", issue | identity | {"is_private": 1}),
+        _insert_recorded("feed_comments", comment | identity | {"is_private": 1}),
+    ]
+    select = (
+        "SELECT body, is_private, toString(id) AS id, url, severity_level, state_reason, "
+        "labels, toString(closed_at) AS closed FROM github_issues FINAL "
+    )
+    rows = run(setup, select + "WHERE splitByChar('#', source_id)[1] IN ('acme/ENG')")
+    assert rows == [
+        {
+            "body": "Issue body\nLinear reply",
+            "is_private": 1,
+            "id": str(uuid.uuid5(uuid.NAMESPACE_DNS, "github_issue_private:acme/ENG#7")),
+            "url": "https://linear.app/acme/issue/ENG-7",
+            "severity_level": "critical",
+            "state_reason": "completed",
+            "labels": ["bug"],
+            "closed": "2025-01-02 00:00:04.000",
+        }
+    ]
+    ordinary = object.__new__(SourceBase)
+    ordinary.cfg = SimpleNamespace(restricted=False)
+    assert run(setup, select + f"WHERE {ordinary._privacy()}1") == []
+
+    class Restricted(EmbedReads):
+        def __init__(self):
+            self.db = "loom"
+
+        def repos(self):
+            return ["acme/ENG"]
+
+        def _privacy(self):
+            return ""
+
+        async def _rows(self, name, sql, params, **kwargs):
+            return _read(setup, sql, params)
+
+    # A duplicate check's candidate carries the record's own link.
+    (found,) = asyncio.run(
+        Restricted().embed_items_by_number("team", "eng", kind="issue", numbers=[7], body_chars=600)
+    )
+    assert found["url"] == "https://linear.app/acme/issue/ENG-7"
+
+
+def test_a_trashed_linear_issue_and_its_comments_stop_serving_their_text():
+    team = "6f1d3c1e-2b9a-4c47-9a2e-0d6f2f1b8a11"
+    said = dict(
+        number=7.0,
+        title="Retention decision",
+        description="Issue body",
+        createdAt="2025-01-02T00:00:00.000Z",
+        updatedAt="2025-01-02T00:00:05.000Z",
+        state={"type": "started"},
+        team={"id": team},
+    )
+    comment = dict(
+        id="3a2b1c0d-1111-4222-8333-444455556666",
+        body="Linear reply",
+        createdAt="2025-01-02T00:00:06.000Z",
+        updatedAt="2025-01-02T00:00:06.000Z",
+        issue={"number": 7, "team": {"id": team}},
+    )
+    identity = app.identity("team", "process:tracker-linear-feed") | {"repository": "acme/ENG"}
+    later = {"version": "2100-01-01 00:00:00.000"}
+    copied = linear_domain.comment_row(comment, team)
+    setup = [
+        *_record()[:-1],
+        "INSERT INTO feed_repositories "
+        "(org, repository, owner_uuid, is_private, available, visible_until) "
+        "VALUES ('team', 'acme/ENG', '00000000-0000-0000-0000-000000000001', "
+        "1, 1, '2100-01-01 00:00:00')",
+        _insert_recorded("feed_providers", identity | {"provider": "linear"}),
+        _insert_recorded(
+            "feed_issues",
+            linear_domain.item_row("acme/ENG", said, team) | identity | {"is_private": 1},
+        ),
+        _insert_recorded("feed_comments", copied | identity | {"is_private": 1}),
+        # The trash: the issue's row and its stored comment again, without their text.
+        _insert_recorded(
+            "feed_issues",
+            linear_domain.item_row("acme/ENG", said | {"trashed": True}, team)
+            | identity
+            | {"is_private": 1}
+            | later,
+        ),
+        _insert_recorded(
+            "feed_comments",
+            copied | {"body": "", "author": ""} | identity | {"is_private": 1} | later,
+        ),
+    ]
+    rows = run(setup, "SELECT title, body, number FROM github_issues FINAL")
+    assert rows == [{"title": "", "body": "\n", "number": 7}]
+
+
+def test_a_rewritten_comment_is_not_read_again_for_rewriting(monkeypatch):
+    team = "6f1d3c1e-2b9a-4c47-9a2e-0d6f2f1b8a11"
+    identity = app.identity("team", "process:tracker-linear-feed") | {"repository": "acme/ENG"}
+    copied = linear_domain.comment_row(
+        dict(
+            id="3a2b1c0d-1111-4222-8333-444455556666",
+            body="Linear reply",
+            user={"displayName": "Ada"},
+            createdAt="2025-01-02T00:00:06.000Z",
+            updatedAt="2025-01-02T00:00:06.000Z",
+            issue={"number": 7, "team": {"id": team}},
+        ),
+        team,
+    )
+    base = [*_record()[:-1], _insert_recorded("feed_comments", copied | identity)]
+
+    class Reads:
+        def __init__(self, setup):
+            self.setup = setup
+
+        async def query_all(self, sql, params=None, **kwargs):
+            return _read(self.setup, sql, params)
+
+    found, more = asyncio.run(store.item_comments(Reads(base), "team", "acme/ENG", [7]))
+    assert [row["comment_id"] for row in found] == [copied["comment_id"]] and not more
+    blank = copied | {"body": "", "author": ""} | {"version": "2100-01-01 00:00:00.000"}
+    rewritten = [*base, _insert_recorded("feed_comments", blank | identity)]
+    assert asyncio.run(store.item_comments(Reads(rewritten), "team", "acme/ENG", [7])) == (
+        [],
+        False,
+    )
+    # Past the bound, one part is read and more are said to be left.
+    second = copied | {"comment_id": copied["comment_id"] + 1}
+    monkeypatch.setattr(store, "MAX_RETRACTED_COMMENTS", 1)
+    two = [*base, _insert_recorded("feed_comments", second | identity)]
+    part, more = asyncio.run(store.item_comments(Reads(two), "team", "acme/ENG", [7]))
+    # The part is the issue view's first: the higher id on a tie of stamps,
+    assert [row["comment_id"] for row in part] == [second["comment_id"]] and more
+    # and the newest first, whatever its id.
+    newest = copied | {"comment_id": 1, "updated_at": "2025-01-03 00:00:00.000"}
+    three = [*two, _insert_recorded("feed_comments", newest | identity)]
+    part, more = asyncio.run(store.item_comments(Reads(three), "team", "acme/ENG", [7]))
+    assert [row["comment_id"] for row in part] == [1] and more
+
+
+def test_a_provider_marker_is_read_back_ignoring_case():
+    identity = app.identity("team", "process:tracker-linear-feed")
+    setup = [*_record()[:-1]]
+
+    class Record:
+        async def insert(self, table, rows):
+            setup.extend(_insert_recorded(table, row) for row in rows)
+
+        async def query_one(self, sql, params=None, **kwargs):
+            rows = _read(setup, sql, params)
+            return rows[0] if rows else None
+
+    record = Record()
+    marker = identity | {"repository": "acme/ENG", "provider": "linear"}
+    asyncio.run(store.put_provider(record, marker))
+    assert asyncio.run(store.provider(record, "team", "ACME/eng")) == "linear"
+    assert asyncio.run(store.provider(record, "team", "acme/OPS")) is None

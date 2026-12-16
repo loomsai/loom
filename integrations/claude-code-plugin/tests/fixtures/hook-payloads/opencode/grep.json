@@ -1,0 +1,20 @@
+{
+  "tool": "grep",
+  "info": {
+    "name": "grep",
+    "id": "grep",
+    "options": {
+      "codemode": false
+    }
+  },
+  "codemode": false,
+  "sessionID": "ses_d90a9a54effepypU1Q6nku9Pm2",
+  "agent": "build",
+  "messageID": "msg_26f56604d001GnfwXVAA12dnj7",
+  "id": "call_03grep",
+  "input": {
+    "pattern": "renameTempPartAndAdd",
+    "path": "src",
+    "include": "*.cpp"
+  }
+}

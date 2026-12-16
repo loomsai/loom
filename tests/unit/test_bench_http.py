@@ -111,6 +111,30 @@ def test_async_post_follows_the_same_policy(slept: list[float]) -> None:
     assert all(r.headers["authorization"] == "Bearer t" for r in seen)
 
 
+def test_an_extra_header_is_sent_and_cannot_replace_the_authorization_header(
+    slept: list[float],
+) -> None:
+    seen, handler = _script(httpx.Response(200, json={}), httpx.Response(200, json={}))
+    label = {"X-Loom-Run-Id": "run-1"}
+    url = "http://loom/v1/x"
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as c:
+        _http.post_json(c, url, {}, token="t", headers=label)
+        with pytest.raises(ValueError, match="Authorization"):
+            _http.post(c, url, {}, token="t", headers={"AUTHORIZATION": "Bearer other"})
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+            await _http.apost_json(c, url, {}, token="t", headers=label)
+            with pytest.raises(ValueError, match="Authorization"):
+                await _http.apost(c, url, {}, token="t", headers={"authorization": "Bearer o"})
+
+    asyncio.run(run())
+    # A refused call sends nothing: the two requests seen are the two labelled ones.
+    assert [r.headers["x-loom-run-id"] for r in seen] == ["run-1", "run-1"]
+    assert [r.headers["authorization"] for r in seen] == ["Bearer t", "Bearer t"]
+
+
 def test_transport_errors_propagate(slept: list[float]) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("refused", request=request)

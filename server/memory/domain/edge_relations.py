@@ -11,6 +11,15 @@ not a gate; `related_to` is the honest fallback when nothing sharper fits.
 `contradicts` is special: asserting it opens a conflict between the two
 memories (memory/app/conflicts.mark_peers_conflicted), so an agent-noticed
 contradiction reaches conflicts.list next to the ones loom detects itself.
+`refutes` is evidence against the memory at `to_key` and, unlike `contradicts`,
+opens no conflict: one claim attacks the other, and both stay live. `tests` says
+the memory at `from_key` puts the one at `to_key` to a test, planned or run, and
+states no outcome.
+
+`depends_on` and `derived_from` are watched (`server.memory.domain.upstream`): a
+change of the memory at `to_key` flags the one at `from_key`. So only verbs that
+say "rests on" fold onto them; the bare `from` is too vague for a verb that raises
+notes and passes through as its own verb.
 """
 
 from __future__ import annotations
@@ -20,6 +29,8 @@ from typing import NamedTuple
 # Preferred verbs, in the order the MCP description lists them.
 CANONICAL_RELATIONS: tuple[str, ...] = (
     "supports",
+    "refutes",
+    "tests",
     "depends_on",
     "caused",
     "influenced",
@@ -42,6 +53,12 @@ _SYNONYMS: dict[str, str] = {
     "confirms_that": "supports",
     "corroborates": "supports",
     "backs": "supports",
+    # refutes
+    "refute": "refutes",
+    "refuted_by": "refutes",
+    # tests
+    "test": "tests",
+    "tested_by": "tests",
     # depends_on
     "depend_on": "depends_on",
     "requires": "depends_on",
@@ -67,7 +84,6 @@ _SYNONYMS: dict[str, str] = {
     "conflicts_with": "contradicts",
     "conflicts": "contradicts",
     "disagrees_with": "contradicts",
-    "refutes": "contradicts",
     "contradicted_by": "contradicts",
     # refines
     "refine": "refines",
@@ -112,7 +128,6 @@ _SYNONYMS: dict[str, str] = {
     "based_on": "derived_from",
     "driven_by": "derived_from",
     "informed_by": "derived_from",
-    "from": "derived_from",
     # precedes (temporal order; the digest chain). "A follows B"
     # and "A after B" say B precedes A, so they flip.
     "precede": "precedes",
@@ -138,6 +153,8 @@ _REVERSED: frozenset[str] = frozenset(
     {
         "blocked_by",
         "contradicted_by",
+        "refuted_by",
+        "tested_by",
         "verified_by",
         "influenced_by",
         "preceded_by",

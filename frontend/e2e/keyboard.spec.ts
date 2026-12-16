@@ -2,9 +2,10 @@ import { expect, test, type Page } from "@playwright/test";
 import { installApi } from "./fixtures";
 
 // Keys that close and keys that pass: Escape closes the profile editor and hands the focus
-// back to its opener, and Escape on the memory list is left to the page when nothing is
-// selected. The dashboard has no keyboard shortcuts: no chord or one-letter key does
-// anything, and nothing shows a key.
+// back to its opener, a confirm opened from a row's menu hands it back to the menu's
+// button, and Escape on the memory list is left to the page when nothing is selected. The
+// dashboard has no keyboard shortcuts: no chord or one-letter key does anything, and
+// nothing shows a key.
 
 async function open(page: Page, path: string) {
   await installApi(page, { memoryRows: 8, knowledgeRows: 4, runRows: 6, profileRows: 3 });
@@ -64,6 +65,39 @@ test("a profile editor takes the focus, Escape and Cancel close it, and the open
   await page.keyboard.press("Escape");
   await expect(page.getByRole("textbox", { name: "Section label" })).toHaveCount(0);
   expect(await focused(page)).toBe("New section");
+});
+
+// A menu's item leaves with its menu, so the dialog it opens has the menu's button for its
+// opener. The focus the dialog gives back opens no tooltip: it would cover the control
+// beside the button.
+test("a confirm opened from a row's menu hands the focus back to the menu's button", async ({ page }) => {
+  await open(page, "/profile");
+  const first = page.getByRole("button", { name: /^Actions for / }).first();
+  const name = (await first.getAttribute("aria-label")) ?? "";
+  const button = page.getByRole("button", { name, exact: true });
+  const tooltip = page.getByRole("tooltip", { name: "More actions" });
+  const confirm = page.getByRole("dialog", { name: /^Delete section / });
+
+  // A focus of the person's own opens the tooltip.
+  await button.focus();
+  await expect(tooltip).toHaveCount(1);
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("menuitem", { name: "Copy text" })).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(page.getByRole("menuitem", { name: "Delete" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(confirm.getByRole("button", { name: "Cancel" })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(confirm).toHaveCount(0);
+  await expect(button).toBeFocused();
+  await expect(tooltip).toHaveCount(0);
+
+  await button.click();
+  await page.getByRole("menuitem", { name: "Delete" }).click();
+  await confirm.getByRole("button", { name: "Cancel" }).click();
+  await expect(confirm).toHaveCount(0);
+  await expect(button).toBeFocused();
+  await expect(tooltip).toHaveCount(0);
 });
 
 test("Escape on the memory list is left alone while nothing is selected", async ({ page }) => {

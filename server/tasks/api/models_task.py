@@ -17,7 +17,7 @@ id exists).
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -26,6 +26,7 @@ from server.core.webhook_secrets import (
     webhook_secret_org_prefix,
     webhook_secret_ref_ok,
 )
+from server.knowledge.api.models_knowledge import NamedNamespaces
 from server.tasks.domain.states import BlockedOn, Disclosure, PolicyMode, TaskStatus
 
 # The long-poll ceiling: a pull or an updates read may hold this long.
@@ -154,7 +155,7 @@ class InboxRegisterInput(_Caller):
     posters: list[str] = Field(default_factory=list, max_length=200)
     # The `disclosure` levels a task may carry to land here; a create or reassign
     # with any other level is refused (422).
-    accept_disclosure: list[Disclosure] = Field(default_factory=_all_disclosures)
+    accept_disclosure: list[Disclosure] = Field(default_factory=_all_disclosures, fail_fast=True)
     # Seconds a claim or heartbeat holds the lease when the call names no
     # `lease_seconds`.
     default_lease_seconds: int = Field(default=1800, ge=30, le=86_400)
@@ -569,7 +570,7 @@ class TaskListInput(_Caller):
     # the track record shown beside a triage decision.
     posted_by: str | None = Field(default=None, max_length=256)
     # Only these statuses; empty lists every status.
-    statuses: list[TaskStatus] = Field(default_factory=list)
+    statuses: list[TaskStatus] = Field(default_factory=list, fail_fast=True)
     # Only these kinds; empty lists every kind.
     kinds: list[str] = Field(default_factory=list, max_length=64)
     # Only tasks currently claimed by this agent.
@@ -581,6 +582,9 @@ class TaskListInput(_Caller):
     fields: list[str] = Field(default_factory=list, max_length=40)
     # Newest first instead of the work-queue order.
     newest_first: bool = False
+    # Only tasks for you: questions addressed to you or to nobody, and every task of
+    # another kind.
+    for_me: bool = False
 
 
 class TaskListOutput(BaseModel):
@@ -593,6 +597,11 @@ class TaskListOutput(BaseModel):
 class TaskCountsInput(_Caller):
     # Count one inbox; None counts every inbox owned by `namespace`.
     inbox: str | None = None
+    # Also count the open questions of these namespaces, at most 20, in one read; a
+    # namespace you cannot read is left out.
+    question_namespaces: Annotated[NamedNamespaces, Field(max_length=20)] = Field(
+        default_factory=list
+    )
 
 
 class InboxCount(BaseModel):
@@ -601,13 +610,34 @@ class InboxCount(BaseModel):
     # Set on blocked rows: sender | human | external — the bell counts the
     # human ones.
     blocked_on: str = ""
+    # False on the rows of questions addressed to another person; a client that sums `n`
+    # per inbox is unchanged.
+    for_me: bool = True
     n: int
     oldest: datetime | None = None
 
 
+class QuestionCount(BaseModel):
+    # The namespace the question inbox belongs to.
+    namespace: str
+    # The question inbox the questions wait in.
+    inbox: str
+    # True for questions addressed to you or to anyone; false for another person's.
+    for_me: bool
+    # Open questions.
+    n: int
+    # The oldest open question's `created_at`.
+    oldest: datetime | None = None
+
+
 class TaskCountsOutput(BaseModel):
-    # One row per (inbox, status, blocked_on) with its count and oldest `created_at`.
+    # One row per (inbox, status, blocked_on, for_me) with its count and oldest
+    # `created_at`.
     counts: list[InboxCount]
+    # With `question_namespaces`: open questions per namespace, inbox and `for_me`.
+    questions: list[QuestionCount] = Field(default_factory=list)
+    # The `question_namespaces` read; one you cannot read is missing.
+    question_namespaces_read: list[str] = Field(default_factory=list)
 
 
 class TaskHistoryInput(_Caller):

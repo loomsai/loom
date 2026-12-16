@@ -48,7 +48,7 @@ async def test_a_row_links_its_stated_triples_and_no_facet() -> None:
     )
     ch = _CH()
     result = _BulkSetResult(memory_key="user_city", version=1, memory_id="m1")
-    await write_entity_triples(write, [result], ch=ch, entity_map={})
+    await write_entity_triples(write, [result], ch=ch)
     triples = {(t["subject"], t["object"]) for t in ch.inserts["loom.entity_triples"]}
     assert ("bot", "travel") in triples  # the facet edge is written
     links = ch.inserts["loom.entity_triple_rows"]
@@ -64,9 +64,7 @@ async def test_an_entry_that_wrote_no_row_links_nothing() -> None:
         entries=[{"memory_key": "k", "value": "v", "relations": [("user", "likes", "tea")]}],
     )
     ch = _CH()
-    await write_entity_triples(
-        write, [_BulkSetResult(memory_key="k", version=0)], ch=ch, entity_map={}
-    )
+    await write_entity_triples(write, [_BulkSetResult(memory_key="k", version=0)], ch=ch)
     assert "loom.entity_triple_rows" not in ch.inserts
 
 
@@ -106,7 +104,7 @@ async def test_a_row_link_lands_before_its_triple() -> None:
     )
     ch = _OrderedCH()
     result = _BulkSetResult(memory_key="k", version=1, memory_id="m1")
-    await write_entity_triples(write, [result], ch=ch, entity_map={})
+    await write_entity_triples(write, [result], ch=ch)
     events = ch.events
     assert events.index(("end", "loom.entity_triple_rows")) < events.index(
         ("start", "loom.entity_triples")
@@ -327,7 +325,7 @@ async def test_a_bulk_write_reconciles_only_the_rows_it_revised(monkeypatch) -> 
         _BulkSetResult(memory_key="old", version=2, memory_id="id-old"),
         _BulkSetResult(memory_key="new", version=1, memory_id="id-new"),
     ]
-    await bulk_set._bulk_run_projections(None, write, state, None, None, {}, {})
+    await bulk_set._bulk_run_projections(None, write, state, None, None, {})
     assert reconciled == [["id-old"]]
     # Only a revised row can have been revised again while its edges were written.
     assert asked == ["id-old"] and closed == ["id-old"]
@@ -390,12 +388,14 @@ async def test_an_undo_weighs_what_is_open_with_pending_closes_applied(
 
     repaired: list = []
 
-    async def repair(input: Any, triples: list, *, ch: Any, at: datetime, on_fly: bool) -> list:
+    async def repair(
+        input: Any, triples: list, *, ch: Any, at: datetime, on_fly: bool, unheld: frozenset
+    ) -> list:
         repaired.append((triples, at))
         return []
 
     monkeypatch.setattr(graph_undo, "linked_triples", held)
-    monkeypatch.setattr(graph_holders, "stated_by_live_rows", _as_set(held))
+    monkeypatch.setattr(graph_holders, "live_holders", _as_holders(held))
     monkeypatch.setattr(graph_holders, "held_by_unlinked_rows", _none_held)
     monkeypatch.setattr(graph_undo, "repair_intervals", repair)
     ch = _WeighingCH()
@@ -455,6 +455,108 @@ async def test_a_follow_plans_successors_are_waited_inserts_on_the_batched_bound
         "loom.entity_triple_rows": expected,
         "loom.entity_triples": expected,
     }
+
+
+async def test_a_follow_plans_links_go_in_with_its_successors() -> None:
+    # Fails when the link of a kept triple is dropped, or written by an insert of its own.
+    from types import SimpleNamespace
+
+    from server.memory.app.triple_projections import write_follow_plan
+    from server.memory.domain import triples_follow_rows as tfr
+
+    london = ("user", "work_in", "london")
+    successor = tfr.Successor(
+        "user", "live_in", "rome", "home", None, 1.0, "extracted", "w", "h", "u", "bot", "s"
+    )
+    row = tfr.SortKey("bot", "u", "s", "home")
+    plan = tfr.FollowPlan(
+        closes=[], inserts=[successor], links=[tfr.RowLink("w", "h", row, london, True)]
+    )
+
+    class _Counting(_CH):
+        calls: list[str] = []
+
+        async def insert(
+            self, table: str, rows: list[dict[str, Any]], settings: Any = None
+        ) -> None:
+            self.calls.append(table)
+            await super().insert(table, rows, settings)
+
+    ch = _Counting()
+    await write_follow_plan(SimpleNamespace(org="o", namespace="ns"), plan, ch=ch)
+    assert ch.calls.count("loom.entity_triple_rows") == 1
+    assert ch.inserts["loom.entity_triple_rows"] == [
+        {
+            "org": "o",
+            "namespace": "ns",
+            "memory_id": "w",
+            "user_id": "u",
+            "content_sha256": "h",
+            "subject": s,
+            "relation": r,
+            "object": o,
+            "inferred": True,
+            "agent": "bot",
+            "session_id": "s",
+            "memory_key": "home",
+        }
+        for s, r, o in [("user", "live_in", "rome"), london]
+    ]
+
+
+async def test_a_plan_that_keeps_nothing_and_writes_no_successor_inserts_no_link() -> None:
+    # Fails when a follow with nothing to link issues an insert.
+    from types import SimpleNamespace
+
+    from server.memory.app.triple_projections import write_follow_plan
+    from server.memory.domain import triples_follow_rows as tfr
+
+    ch = _CH()
+    plan = tfr.FollowPlan(closes=[], inserts=[])
+    await write_follow_plan(SimpleNamespace(org="o", namespace="ns"), plan, ch=ch)
+    assert ch.inserts == {}
+
+
+def test_a_carried_link_copies_the_link_it_carries_at_the_rows_current_value() -> None:
+    # Fails when a carried link takes another kind than the link it carries or another
+    # key than its row's, when a triple the value does not carry is linked, or when a
+    # triple the row links at its current value already is linked again.
+    from server.memory.app.graph_holders import _carried_links
+    from server.memory.domain import triples_follow_rows as tfr
+
+    london, acme, rome = (
+        ("user", "live_in", "london"),
+        ("user", "work_at", "acme"),
+        ("user", "saw", "rome"),
+    )
+
+    def link(triple: tuple, sha: str, inferred: bool = False) -> dict[str, Any]:
+        s, r, o = triple
+        return {
+            "id": "m1",
+            "current": "new",
+            "sha": sha,
+            "agent": "bot",
+            "user_id": "u1",
+            "session_id": "s1",
+            "memory_key": "home",
+            "inferred": inferred,
+            "subject": s,
+            "relation": r,
+            "object": o,
+        }
+
+    found = [
+        link(london, "old", inferred=True),
+        link(london, "older", inferred=True),
+        link(acme, "old"),
+        link(acme, "new"),
+        link(rome, "old"),
+    ]
+    holds = {"m1": frozenset({london, acme})}
+    row = tfr.SortKey("bot", "u1", "s1", "home")
+    assert _carried_links(found, holds) == [tfr.RowLink("m1", "new", row, london, True)]
+    assert _carried_links(found, {}) == []
 
 
 async def test_an_undo_refused_on_the_fly_writes_nothing_and_is_recorded(monkeypatch) -> None:
@@ -519,7 +621,7 @@ async def test_an_undo_refused_on_the_fly_writes_nothing_and_is_recorded(monkeyp
 
     restored = datetime(2026, 10, 15, 9, 0, 0, 5)
     monkeypatch.setattr(graph_undo, "linked_triples", held)
-    monkeypatch.setattr(graph_holders, "stated_by_live_rows", _as_set(held))
+    monkeypatch.setattr(graph_holders, "live_holders", _as_holders(held))
     monkeypatch.setattr(graph_holders, "held_by_unlinked_rows", _none_held)
     monkeypatch.setattr(edge_links, "record_input_projection_failure", record)
     monkeypatch.setattr(triple_projections, "record_input_projection_failure", record)
@@ -599,12 +701,14 @@ async def _undo_of_rome_and(
 
     repaired: list = []
 
-    async def repair(input: Any, triples: list, *, ch: Any, at: datetime, on_fly: bool) -> list:
+    async def repair(
+        input: Any, triples: list, *, ch: Any, at: datetime, on_fly: bool, unheld: frozenset
+    ) -> list:
         repaired.extend(triples)
         return []
 
     monkeypatch.setattr(graph_undo, "linked_triples", linked)
-    monkeypatch.setattr(graph_holders, "stated_by_live_rows", _as_set(stated))
+    monkeypatch.setattr(graph_holders, "live_holders", _as_holders(stated))
     monkeypatch.setattr(graph_holders, "held_by_unlinked_rows", _none_held)
     monkeypatch.setattr(graph_undo, "repair_intervals", repair)
     monkeypatch.setattr(onto, "load_relation_cardinality", declared)
@@ -800,11 +904,12 @@ def test_the_row_links_migrations_the_legacy_checks_name_exist() -> None:
     assert (MIGRATIONS_DIR / EDGE_ROW_LINKS_MIGRATION).exists()
 
 
-def _as_set(stub: Any) -> Any:
-    """A stub of `stated_by_live_rows`, which answers a frozenset."""
+def _as_holders(stub: Any) -> Any:
+    """A stub of `live_holders` that holds the triples `stub` answers and owes no link."""
+    from server.memory.app.graph_holders import LiveHolders
 
-    async def answer(*a: Any, **k: Any) -> frozenset:
-        return frozenset(await stub(*a, **k))
+    async def answer(*a: Any, **k: Any) -> LiveHolders:
+        return LiveHolders({t: set() for t in await stub(*a, **k)}, [])
 
     return answer
 
@@ -832,7 +937,7 @@ async def test_an_undo_reads_legacy_rows_whatever_links_its_rows_have(monkeypatc
         return frozenset()
 
     monkeypatch.setattr(graph_undo, "linked_triples", linked)
-    monkeypatch.setattr(graph_holders, "stated_by_live_rows", _none_held)
+    monkeypatch.setattr(graph_holders, "live_holders", _as_holders(_none_held))
     monkeypatch.setattr(graph_holders, "held_by_unlinked_rows", legacy)
     scope = SimpleNamespace(org="o", namespace="ns")
     await graph_undo.reopen_held_facts(
@@ -868,3 +973,78 @@ async def test_a_failed_undo_reopen_records_no_high_rows_hash(monkeypatch, sensi
     assert payload["memory_ids"] == ["m1"] and payload["reopen"] is True
     want = {} if sensitivity == "high" else {"m1": "f" * 64}
     assert payload["content_sha256"] == want
+
+
+_LINK_TABLES = {
+    "entity_edge_rows": ("entity_a", "entity_b"),
+    "entity_triple_rows": ("subject", "relation", "object"),
+}
+
+
+@pytest.mark.parametrize("table", sorted(_LINK_TABLES))
+def test_a_link_builders_keys_are_its_tables_columns(table: str) -> None:
+    # `loom.entity_edge_rows` and `loom.entity_triple_rows` are ReplacingMergeTree with
+    # the row's key outside the sort key: a link inserted without a column lands that
+    # column's default over the stored copy at the merge. Fails when a builder, or the
+    # relink pass's raw insert, names another set of columns than the table has.
+    from server.memory.app import projections
+    from server.memory.domain import triples_follow_rows as tfr
+    from server.memory.store import graph_relink as relink_store
+    from tests.unit.schema_ddl import columns
+
+    row = tfr.SortKey("bot", "u", "s", "home")
+    if table == "entity_edge_rows":
+        built = projections.edge_row_link("o", "n", "m", "h", ("a", "b"), key=row)
+        tables = relink_store.PAIRS
+    else:
+        built = projections.triple_row_link("o", "n", "m", "h", ("s", "r", "o"), key=row)
+        tables = relink_store.TRIPLES
+    assert set(built) == set(columns(table))
+    assert (built["agent"], built["user_id"], built["session_id"], built["memory_key"]) == row
+    assert set(relink_store.link_columns(tables)) == set(columns(table))
+    statement = relink_store._key_links_sql(tables, "")
+    listed = statement.split("(", 1)[1].split(")", 1)[0]
+    assert [c.strip() for c in listed.split(",")] == list(relink_store.link_columns(tables))
+
+
+def test_a_link_built_without_its_rows_key_is_refused() -> None:
+    # Fails when the key becomes optional: a site could then write a link no read by
+    # key finds a row for.
+    from server.memory.app import projections
+
+    with pytest.raises(TypeError):
+        projections.edge_row_link("o", "n", "m", "h", ("a", "b"))  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        projections.triple_row_link("o", "n", "m", "h", ("s", "r", "o"))  # type: ignore[call-arg]
+
+
+async def test_a_point_write_maps_the_ends_of_the_relations_it_states(monkeypatch) -> None:
+    # The triples keep the names as written; the alias map learns the ones it never saw.
+    from server.memory.app import triple_projections
+
+    mapped: list = []
+
+    async def resolve(org, namespace, names, *, ch):
+        mapped.append((org, namespace, list(names)))
+
+    async def write(*_args, **_kwargs):
+        pass
+
+    monkeypatch.setattr(triple_projections.entity_resolution, "resolve_entities_for_write", resolve)
+    monkeypatch.setattr(triple_projections, "write_entity_triples", write)
+    row = {
+        "org": "o",
+        "namespace": "n",
+        "agent": "a",
+        "user_id": "u",
+        "session_id": "s",
+        "memory_key": "home",
+        "memory_id": "m1",
+        "version": 1,
+        "confidence": 1.0,
+    }
+    relations = [("user", "live_in", "rome"), ("rome", "capital_of", "italy")]
+    await triple_projections._write_stated_relations(
+        row, "I live in Rome", relations, op="memory.set", ch=None
+    )
+    assert mapped == [("o", "n", ["user", "rome", "rome", "italy"])]

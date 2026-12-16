@@ -8,10 +8,17 @@ import re
 from dataclasses import dataclass
 from urllib.parse import unquote, urlsplit, urlunsplit
 
+_REPO_ID = re.compile(r"[0-9a-f]{10}")
 _SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _SCP_RE = re.compile(r"^(?P<user>[A-Za-z0-9_.-]+)@(?P<host>[A-Za-z0-9.-]+):(?P<path>[^\s]+)$")
+# The user info of a URL with a scheme: its authority up to the last `@`, after any
+# remote-helper prefixes (`<helper>::`) too. `user@host:path` has no scheme and holds an
+# SSH login name alone.
+_USER_INFO = re.compile(r"^((?:[a-z0-9+.-]+::)*[a-z][a-z0-9+.-]*://)[^/?#]*@", re.IGNORECASE)
+# The one host a fork lookup asks (`code.repos`), as `repo_key` spells it.
+PUBLIC_HOST = "github.com"
 _KNOWN_HOSTS = {
-    "github.com": "github",
+    PUBLIC_HOST: "github",
     "gitlab.com": "gitlab",
     "bitbucket.org": "bitbucket",
 }
@@ -87,7 +94,7 @@ def parse_remote(value: str) -> RemoteSpec:
 
 
 # Hosts that serve one host's repositories under another name, and the hosts that take
-# any port for their own. Used by `repo_key` alone.
+# any port for their own. Used by `repo_key` and `public_provider`.
 _HOST_ALIASES = {
     "www.github.com": "github.com",
     "www.gitlab.com": "gitlab.com",
@@ -157,6 +164,18 @@ def repo_key(repo: str, git_remote: str) -> str:
     return f"{host}/{path}" if host else path
 
 
+def stated_repo_key(value: str) -> str:
+    """`repo_key` of a value that names its host: a URL, a `user@host:path` remote or
+    `host/owner/name` (a dotted first segment). '' for a bare `owner/name`: `repo_key`
+    reads that as GitHub's, which the caller did not say."""
+    raw = (value or "").strip()
+    if _remote_parts(raw) is None:
+        first, _, rest = raw.partition("/")
+        if "." not in first or not rest:
+            return ""
+    return repo_key(raw, "")
+
+
 def provider_for(remote: str) -> str:
     try:
         return parse_remote(remote).provider
@@ -164,15 +183,97 @@ def provider_for(remote: str) -> str:
         return "git"
 
 
-def repo_tag(remote: str) -> str:
-    """The `repo:<id>` tag the coding plugins stamp on session memories for this remote:
-    10 hex of sha256 over `host/owner/name`, lower-cased, with the scheme, user, port and
-    `.git` dropped (the plugins' `repoIdentity`). '' when the remote has no owner/name."""
+def _forgejo_repo_url(remote: str) -> tuple[str, str, str]:
+    """(`https://<host>[:port]`, owner, name) of a Forgejo remote, HTTPS or SSH: the
+    host serves its API and web pages over HTTPS, on the port of an HTTPS remote.
+    ValueError for a remote that names no `<owner>/<name>`."""
+    spec = parse_remote(remote)
+    owner, _, name = spec.repo.removeprefix(f"{spec.host}/").partition("/")
+    if not owner or not name or "/" in name:
+        raise ValueError("a Forgejo remote names <owner>/<repository>")
+    port = urlsplit(spec.url).port if spec.url.startswith("https:") else None
+    return f"https://{spec.host}{f':{port}' if port else ''}", owner, name
+
+
+def forgejo_api_repo(remote: str) -> str:
+    """`https://<host>[:port]/api/v1/repos/<owner>/<name>` for a Forgejo remote, HTTPS or
+    SSH: the API is served over HTTPS on the remote's host. ValueError for a remote that
+    names no `<owner>/<name>`."""
+    origin, owner, name = _forgejo_repo_url(remote)
+    return f"{origin}/api/v1/repos/{owner}/{name}"
+
+
+def public_provider(remote: str) -> str:
+    """`github`, `gitlab` or `bitbucket` for a remote on one of their hosts, under any of
+    its aliases (`altssh.gitlab.com`); '' for any other host and for no URL."""
+    parts = _remote_parts((remote or "").strip())
+    return _KNOWN_HOSTS.get(_host_key(parts[0]), "") if parts else ""
+
+
+def pr_web_url(repo: str, number: int, *, git_remote: str, pr_source: str) -> str:
+    """The web page of pull request `number`, by where the entry's PR history is read
+    (`RepoConfig.pr_source`): Forgejo's `/pulls/N` on the host and port of its
+    `git_remote`, the API's own; GitHub's `/pull/N` for an `owner/name` GitHub entry.
+    '' for any other source, whose server's link form is not known, and without a
+    repository or number."""
+    if not number:
+        return ""
+    if pr_source == "forgejo" and git_remote:
+        try:
+            origin, owner, name = _forgejo_repo_url(git_remote)
+        except ValueError:
+            return ""
+        return f"{origin}/{owner}/{name}/pulls/{number}"
+    if pr_source != "github" or not repo or "." in repo.split("/", 1)[0]:
+        return ""
+    return f"https://github.com/{repo}/pull/{number}"
+
+
+def without_user_info(remote: str) -> str:
+    """A checkout's git remote, stripped, without the user info of a URL with a scheme,
+    which can be a credential; nothing else of the value changes. The plugins
+    (`withoutUserInfo` in lib/code-shunt.mjs) read a remote by the same rule, and the
+    Python SDK (`without_user_info` in loom/_checkout.py) reads a remote and a repository
+    reference a person typed by it."""
+    return _USER_INFO.sub(r"\1", remote.strip())
+
+
+def remote_parts(remote: str) -> list[str]:
+    """The path parts of a remote or a `host/owner/name` reference, lower-cased, with the
+    scheme, user, port and `.git` dropped (the plugins' `repoIdentity`)."""
     u = re.sub(r"^[a-z+]+://", "", (remote or "").strip(), flags=re.I)
     u = re.sub(r"^[^@/]+@", "", u)
     u = re.sub(r":(\d+)?/", "/", u, count=1).replace(":", "/", 1)
     u = re.sub(r"\.git$", "", u.rstrip("/"), flags=re.I).rstrip("/").lower()
-    parts = [p for p in u.split("/") if p]
-    if len(parts) < 3:
-        return ""
-    return "repo:" + hashlib.sha256("/".join(parts[:3]).encode()).hexdigest()[:10]
+    return [p for p in u.split("/") if p]
+
+
+def host_owner_name(remote: str) -> str:
+    """`host/owner/name` of a remote (`remote_parts`; the plugins' `repoIdentity`); ''
+    when it has no owner/name."""
+    parts = remote_parts(remote)
+    return "/".join(parts[:3]) if len(parts) >= 3 else ""
+
+
+def repo_tag(remote: str) -> str:
+    """The `repo:<id>` tag the coding plugins stamp on session memories for this remote:
+    10 hex of sha256 over its `host/owner/name`. '' when the remote has no owner/name."""
+    path = host_owner_name(remote)
+    return "repo:" + hashlib.sha256(path.encode()).hexdigest()[:10] if path else ""
+
+
+def written_ref(ref: str) -> str:
+    """A repository reference as it may be shown back: stripped, and a git remote, or
+    any reference with user info, reduced to `host/owner/name` or to as much of it as it
+    names, so no scheme, user info, port or `.git` is kept."""
+    ref = ref.strip()
+    if "://" not in ref and "@" not in ref:
+        return ref
+    return "/".join(remote_parts(ref)[:3])
+
+
+def repo_id_of(ref: str) -> str:
+    """The 10-hex id a repository reference names without the registry: `repo:<id>`,
+    `<id>`, a git remote URL or `host/owner/name` (`repo_tag`); '' for anything else."""
+    bare = ref.strip().removeprefix("repo:")
+    return bare if _REPO_ID.fullmatch(bare) else repo_tag(ref).removeprefix("repo:")

@@ -21,16 +21,14 @@ registered costs one read per TTL, not one per request.
 from __future__ import annotations
 
 import logging
-import time
 from typing import Any, Final
 
+from server.core.ttl_cache import TtlCache
 from server.observability.traffic_class import BENCH, class_from_registry_row
 from server.settings import settings
 
 log = logging.getLogger("loom.traffic_class")
 
-_cache: Final[dict[tuple[str, str], tuple[str, float]]] = {}
-_MAX_CACHE = 200_000
 _MISSING = ("", "-", "*")
 
 REGISTRY_CLASS_SQL = """
@@ -45,25 +43,21 @@ def _ttl() -> float:
     return max(1.0, float(settings.traffic_class_registry_ttl_seconds))
 
 
-def _remember(org: str, namespace: str, cls: str, *, now: float | None = None) -> None:
-    if len(_cache) >= _MAX_CACHE:
-        _cache.clear()
-    _cache[(org, namespace)] = (cls, (time.monotonic() if now is None else now) + _ttl())
+_cache: Final[TtlCache[tuple[str, str], str]] = TtlCache(
+    _ttl, name="identity.traffic_class", maxsize=200_000
+)
 
 
-def cached_class(org: str | None, namespace: str | None, *, now: float | None = None) -> str | None:
+def _remember(org: str, namespace: str, cls: str) -> None:
+    _cache.put((org, namespace), cls)
+
+
+def cached_class(org: str | None, namespace: str | None) -> str | None:
     """The cached class ('' = a row was looked up and there is none); None
     when the cache holds nothing fresh for the pair."""
     if not org or not namespace:
         return None
-    hit = _cache.get((org, namespace))
-    if hit is None:
-        return None
-    cls, expires = hit
-    if (time.monotonic() if now is None else now) >= expires:
-        _cache.pop((org, namespace), None)
-        return None
-    return cls
+    return _cache.get((org, namespace))
 
 
 def forget_all() -> None:

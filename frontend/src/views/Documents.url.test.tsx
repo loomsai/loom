@@ -239,20 +239,22 @@ describe("Find a passage in the Library", () => {
 
   it("a passage found inside the documents opens its document, cited by revision and place", async () => {
     history.replaceState(null, "", "/library");
-    api.searchKnowledge.mockResolvedValue([
-      {
-        source_uri: "docs/handbook.md",
-        chunk_idx: 2,
-        content: "Escalate to the on-call lead.",
-        section: "On call",
-        score: 1,
-        revision: 2,
-        format: "markdown",
-        block_type: "paragraph",
-        locator: { line_start: 12, line_end: 18 },
-        keys_matched: [],
-      },
-    ]);
+    api.searchKnowledge.mockResolvedValue({
+      results: [
+        {
+          source_uri: "docs/handbook.md",
+          chunk_idx: 2,
+          content: "Escalate to the on-call lead.",
+          section: "On call",
+          score: 1,
+          revision: 2,
+          format: "markdown",
+          block_type: "paragraph",
+          locator: { line_start: 12, line_end: 18 },
+          keys_matched: [],
+        },
+      ],
+    });
     render(<Documents />);
     await settle();
     // Folded until its toggle opens it, which then names the panel it controls.
@@ -273,23 +275,26 @@ describe("Find a passage in the Library", () => {
     ]);
     const list = screen.getByRole("list", { name: "Passages found" });
     expect(list).toHaveTextContent("revision 2, lines 12–18");
-    fireEvent.click(within(list).getByRole("button"));
+    fireEvent.click(within(list).getByRole("button", { name: /^Open / }));
     await settle();
     expect(new URLSearchParams(location.search).get("doc")).toBe("docs/handbook.md");
     expect(api.getKnowledge).toHaveBeenCalled();
   });
 
   async function findPassageIn(uri: string) {
-    api.searchKnowledge.mockResolvedValue([
-      { source_uri: uri, chunk_idx: 0, content: "A passage.", section: "", score: 1 },
-    ]);
+    api.searchKnowledge.mockResolvedValue({
+      results: [{ source_uri: uri, chunk_idx: 0, content: "A passage.", section: "", score: 1 }],
+    });
     render(<Documents />);
     await settle();
     fireEvent.click(screen.getAllByRole("button", { name: "Find a passage" })[0]);
     fireEvent.change(screen.getByLabelText("Passage to find"), { target: { value: "passage" } });
     fireEvent.click(screen.getByRole("button", { name: "Find" }));
     await settle();
-    fireEvent.click(within(screen.getByRole("list", { name: "Passages found" })).getByRole("button"));
+    // The hit's open button: the row holds "Report a problem…" beside it.
+    fireEvent.click(
+      within(screen.getByRole("list", { name: "Passages found" })).getByRole("button", { name: /^Open / }),
+    );
     await settle();
   }
 
@@ -297,17 +302,21 @@ describe("Find a passage in the Library", () => {
     history.replaceState(null, "", "/library");
     const second = { ...ROWS[0], source_uri: "docs/runbook.md", title: "Runbook" };
     api.listKnowledge.mockResolvedValue({ rows: [...ROWS, second], next_cursor: null });
-    api.searchKnowledge.mockResolvedValue([
-      { source_uri: "docs/handbook.md", chunk_idx: 0, content: "One.", section: "", score: 1 },
-      { source_uri: "docs/runbook.md", chunk_idx: 0, content: "Two.", section: "", score: 1 },
-    ]);
+    api.searchKnowledge.mockResolvedValue({
+      results: [
+        { source_uri: "docs/handbook.md", chunk_idx: 0, content: "One.", section: "", score: 1 },
+        { source_uri: "docs/runbook.md", chunk_idx: 0, content: "Two.", section: "", score: 1 },
+      ],
+    });
     render(<Documents />);
     await settle();
     fireEvent.click(screen.getAllByRole("button", { name: "Find a passage" })[0]);
     fireEvent.change(screen.getByLabelText("Passage to find"), { target: { value: "passage" } });
     fireEvent.click(screen.getByRole("button", { name: "Find" }));
     await settle();
-    const [hitOne, hitTwo] = within(screen.getByRole("list", { name: "Passages found" })).getAllByRole("button");
+    const [hitOne, hitTwo] = within(screen.getByRole("list", { name: "Passages found" })).getAllByRole("button", {
+      name: /^Open /,
+    });
     act(() => hitOne.focus());
     fireEvent.keyDown(hitOne, { key: "ArrowDown" });
     expect(document.activeElement).toBe(hitTwo);
@@ -319,7 +328,7 @@ describe("Find a passage in the Library", () => {
 
   it("another namespace folds the passages, and a list that failed to load shows none", async () => {
     history.replaceState(null, "", "/library");
-    api.searchKnowledge.mockResolvedValue([]);
+    api.searchKnowledge.mockResolvedValue({ results: [] });
     render(<Documents />);
     await settle();
     fireEvent.click(screen.getAllByRole("button", { name: "Find a passage" })[0]);
@@ -329,9 +338,9 @@ describe("Find a passage in the Library", () => {
     expect(screen.getAllByRole("button", { name: "Find a passage" })[0]).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByLabelText("Passage to find")).toBeNull();
     // A later read of the list that fails keeps the passages and what they found.
-    api.searchKnowledge.mockResolvedValue([
-      { source_uri: "docs/handbook.md", chunk_idx: 0, content: "One.", section: "", score: 1 },
-    ]);
+    api.searchKnowledge.mockResolvedValue({
+      results: [{ source_uri: "docs/handbook.md", chunk_idx: 0, content: "One.", section: "", score: 1 }],
+    });
     fireEvent.click(screen.getAllByRole("button", { name: "Find a passage" })[0]);
     fireEvent.change(screen.getByLabelText("Passage to find"), { target: { value: "passage" } });
     fireEvent.click(screen.getByRole("button", { name: "Find" }));
@@ -352,7 +361,7 @@ describe("Find a passage in the Library", () => {
 
   it("a library that became empty takes the panel away", async () => {
     history.replaceState(null, "", "/library");
-    api.searchKnowledge.mockResolvedValue([]);
+    api.searchKnowledge.mockResolvedValue({ results: [] });
     render(<Documents />);
     await settle();
     fireEvent.click(screen.getAllByRole("button", { name: "Find a passage" })[0]);

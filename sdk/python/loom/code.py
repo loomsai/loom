@@ -18,7 +18,10 @@ you did with the results via `outcome(...)` — it feeds ranking quality.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any, Literal
+
+from loom.pointers import DEFAULT_POINTERS, block_for, search_request
 
 if TYPE_CHECKING:
     from loom.agent import Agent
@@ -36,7 +39,13 @@ class CodeClient:
     memories about the answer's top files, and `lessons_left_out`, how many
     more rows about those files `memory.for_file` holds (left out by the cap, a cut, or
     because a newer row read for the answer supersedes them). `include_lessons=False`
-    skips that read."""
+    skips that read.
+
+    `search`, `grep`, `symbol`, `callers` and `impact` take `repo_group`, a repository
+    group `code.repo_group.list` names, sent only when given: the call reads the
+    group's indexed members. The server refuses it when the caller cannot read one of
+    them, and beside `namespaces`. This client names no namespace, so `callers` and
+    `impact` read from the deployment's code namespace, which must be a member."""
 
     def __init__(self, agent: Agent) -> None:
         self._agent = agent
@@ -57,6 +66,7 @@ class CodeClient:
         exclude_globs: list[str] | None = None,
         langs: list[str] | None = None,
         namespaces: list[str] | None = None,
+        repo_group: str | None = None,
         include_lessons: bool = True,
     ) -> dict[str, Any]:
         """Hybrid code search (symbol-shaped queries answer exactly from
@@ -66,8 +76,8 @@ class CodeClient:
         `retrieval_risk`, and `as_of.stale` (index trails master by more
         than the configured commits — treat spans as approximate). Keep
         `trace_run_id` and call `outcome(...)`. `token_budget` / `bodies`
-        unset take the server's defaults (a route-aware budget, the
-        deployment's bodies setting); `bodies="none"` returns
+        unset take the deployment's budget and bodies settings;
+        `bodies="none"` returns
         spans and signatures only (cheapest); `annotate=False` drops the
         churn/amp/tested risk annotations. `pattern` (literal, or RE2 with
         `regex=True`) constrains BOTH legs to chunks containing it — one call
@@ -77,7 +87,9 @@ class CodeClient:
         `namespaces=[...]` (up to 8) searches several indexed repositories
         at once — ranks interleaved in that order under one budget, each
         hit tagged `namespace`, `fanout` disclosing per-namespace timing;
-        no `next_cursor` under fan-out. `lessons` as in the class docstring."""
+        no `next_cursor` under fan-out. `repo_group` searches the group's
+        members, up to 16, the same way. `repo_group` and `lessons` as in the
+        class docstring."""
         body: dict[str, Any] = {
             "query": query,
             "top_k": top_k,
@@ -98,9 +110,47 @@ class CodeClient:
             body["langs"] = list(langs)
         if namespaces:
             body["namespaces"] = list(namespaces)
+        if repo_group:
+            body["repo_group"] = repo_group
         if not include_lessons:
             body["include_lessons"] = False
         return await self._agent.transport.post("/v1/code.search", body)
+
+    async def pointer_block(
+        self,
+        prompt: str,
+        *,
+        namespace: str,
+        top_k: int = DEFAULT_POINTERS,
+        checkout_prefix: str = "",
+        org: str = "",
+        server_defaults: bool = False,
+    ) -> str:
+        """The code pointer block for a task prompt, to put above it before a
+        coding agent starts, built by the rule of the coding-agent plugins'
+        prompt hook: the same query, and the same gate and text for the same
+        answer. "" when the index does not stand behind its answer (it
+        abstains, or does not label the answer low risk), the answer holds no
+        place to edit, or the prompt is one the hook sends no pointer search
+        for (`loom.pointers`). A plugin also sends a request of several lines
+        with its lines, so its answer for such a prompt can differ.
+
+        One `code.search` on the code namespace `namespace` (`org` empty = this
+        Agent's) with no source, no reranker and no model-backed leg: the query
+        embedding is its one model call. With `server_defaults` the search runs
+        the reranker and the model-backed legs the deployment configures, a
+        model call each for every block. It sends at most 2,000 characters of
+        the request inside the prompt, with credentials replaced;
+        `loom.pointers.search_request(prompt)` is the body. `top_k` is the most
+        pointers listed (1 to 5); `checkout_prefix` is written before each path
+        (`repo/`) for an agent whose working directory is above the checkout.
+        A failed request raises: start the agent with no block."""
+        request = search_request(prompt, top_k=top_k, server_defaults=server_defaults)
+        if request is None:
+            return ""
+        body = {"org": org or self._agent.org, "namespace": namespace, **request}
+        reply = await self._agent.transport.post("/v1/code.search", body)
+        return block_for(prompt, request, reply, checkout_prefix=checkout_prefix)
 
     async def grep(
         self,
@@ -109,22 +159,43 @@ class CodeClient:
         regex: bool = False,
         path_prefix: str = "",
         limit: int | None = None,
+        context_lines: int | None = None,
+        include_body: bool | None = None,
+        related_on_miss: bool = False,
+        related_on_prefix: bool = False,
+        include_dependencies: bool = False,
         mode: str = "matches",
         path_globs: list[str] | None = None,
         exclude_globs: list[str] | None = None,
         langs: list[str] | None = None,
         namespaces: list[str] | None = None,
+        repo_group: str | None = None,
+        lead: bool = True,
+        at_commit: str = "",
     ) -> dict[str, Any]:
         """Exact literal (or RE2 regex) match over indexed chunks; every hit
         carries its enclosing symbol (`scope`) and that unit's span
         (`scope_start_line` / `scope_end_line`, 0 outside any unit), so a
         caller can skip `enclosing()` for a hit inside a function it has
-        already shown. `mode="files"` answers "which files
+        already shown. Matches include distinct enclosing bodies by default.
+        Pass `include_body=False` to omit enclosing bodies.
+        `context_lines` adds nearby retained source in matches mode.
+        Pass `related_on_miss=True` to find the qualified argument of a missing
+        call expression under `related`. Those hits include excerpts when
+        bodies are disabled and `context_lines` is omitted. Set it to 0 for
+        matching lines only.
+        Pass `related_on_prefix=True` to see excerpts for other uses of a
+        literal call prefix's qualified argument alongside exact matches.
+        With `related_on_miss` or `related_on_prefix`, `include_dependencies=True`
+        returns retained definitions for a uniquely bound argument and its direct helper.
+        `mode="files"` answers "which files
         mention X" (no line text) — use it for coverage questions. `limit`
         defaults per mode: 20 lines, or the 500-file ceiling, so a files
         answer is complete unless `truncated` says otherwise. `not_covered:
         true` means the path_prefix lies outside the indexed prefixes.
-        `mode="presence"` with `namespaces=[...]` (up to 8)
+        `mode="presence"` with `namespaces=[...]` (up to 8), or with
+        `repo_group` (its members, up to 16, as in the class docstring;
+        refused in any other mode),
         answers "which of these indexes contain the pattern" in one call:
         `presence` has one row per namespace — verdict present / absent /
         unknown, `files_total`, the first matching file — and `summary`
@@ -132,7 +203,13 @@ class CodeClient:
         `mode="message"` takes a RENDERED error/log message and returns the
         statement whose template printed it (`verdict` raised_at |
         no_template_match, `template`, `error_code`). A regex-shaped literal
-        that matches nothing is run once as a regex; `note` says so."""
+        that matches nothing is run once as a regex; `note` says so.
+        A first page with bodies starts with a `lead` block: the callers through
+        overrides, test coverage and changing PRs of the enclosing definition the
+        pattern names, read within the op's latency budget; `lead=False` leaves it
+        out (sent only then). `at_commit` (a commit the indexed head contains, such as
+        a reviewed PR's merge commit) makes the block answer as of it: the PRs merged by
+        it, and the tests and callers in files it holds (sent only when set)."""
         body: dict[str, Any] = {
             "pattern": pattern,
             "regex": regex,
@@ -141,14 +218,30 @@ class CodeClient:
         }
         if namespaces:
             body["namespaces"] = list(namespaces)
+        if repo_group:
+            body["repo_group"] = repo_group
         if limit is not None:
             body["limit"] = limit
+        if context_lines is not None:
+            body["context_lines"] = context_lines
+        if include_body is not None:
+            body["include_body"] = include_body
+        if related_on_miss:
+            body["related_on_miss"] = True
+        if related_on_prefix:
+            body["related_on_prefix"] = True
+        if include_dependencies:
+            body["include_dependencies"] = True
         if path_globs:
             body["path_globs"] = list(path_globs)
         if exclude_globs:
             body["exclude_globs"] = list(exclude_globs)
         if langs:
             body["langs"] = list(langs)
+        if not lead:
+            body["lead"] = False
+        if at_commit:
+            body["at_commit"] = at_commit
         return await self._agent.transport.post("/v1/code.grep", body)
 
     async def files(
@@ -180,7 +273,7 @@ class CodeClient:
         locations: list[str],
         *,
         include_body: bool = False,
-        token_budget: int = 4000,
+        token_budget: int = 0,
         neighbours: bool | None = None,
         neighbour_k: int = 5,
     ) -> dict[str, Any]:
@@ -211,7 +304,7 @@ class CodeClient:
         path: str,
         *,
         kinds: list[str] | None = None,
-        token_budget: int = 1500,
+        token_budget: int = 0,
         include_lessons: bool = True,
     ) -> dict[str, Any]:
         """One file's declarations with line spans, in source order
@@ -236,20 +329,34 @@ class CodeClient:
         include_body: bool = True,
         include_history: bool = True,
         include_examples: bool = True,
+        example_context_lines: int = 0,
         include_lessons: bool = True,
-        token_budget: int = 2500,
+        token_budget: int = 0,
         uses: bool | None = None,
         uses_limit: int = 50,
         uses_brief: bool = False,
         near_paths: list[str] | None = None,
         pr_number: int = 0,
         namespaces: list[str] | None = None,
+        repo_group: str | None = None,
         presence: bool = False,
+        lead: bool = True,
+        at_commit: str = "",
     ) -> dict[str, Any]:
         """Exact definition lookup by (qualified) name — or by `path:line`
         ("src/Foo.cpp:123"), which returns the innermost function containing
         that line — compiler-grade where available, enriched with recent
         PRs, tested usage examples, and lessons from the memory plane.
+
+        Set `example_context_lines` to include retained source around usage examples.
+
+        The answer starts with a `lead` block for the first function, method, class
+        or type definition outside test files and documents: its callers through
+        overrides, test coverage and the PRs that changed it, read within the op's
+        latency budget. `lead=False` leaves it out (sent only then). `at_commit` (a
+        commit the indexed head contains, such as a reviewed PR's merge commit) makes
+        the block answer as of it: the PRs merged by it, and the tests and callers in
+        files it holds (sent only when set).
 
         `uses_brief=True` makes a lookup that resolves to
         one definition carry a compact `uses` block: `count`, `files`, the
@@ -261,7 +368,9 @@ class CodeClient:
         enclosing scope — what a code.grep on the name would return — minus
         the definition itself, capped at `uses_limit` (`uses_truncated`
         says when the cap held). `uses=False` drops a deployment-default
-        block.
+        block. The reply carries `uses` only when a read answered: an
+        empty list means no line was found, and `uses_skipped` names why
+        a requested read gave none.
 
         `near_paths` (up to 20 files you are looking at) or `pr_number` (a
         merged PR in the ledger) ranks several matching definitions by the
@@ -270,12 +379,14 @@ class CodeClient:
         `picked_by` names the key that decided (`none` when nothing did).
         Sent only when given.
 
-        `presence=True` with `namespaces=[...]` (up to 8)
+        `presence=True` with `namespaces=[...]` (up to 8), or with
+        `repo_group` (its members, up to 16, as in the class docstring),
         answers "on which of these indexes does the symbol exist" in one
         call: `presence` has one row per namespace — verdict present /
         absent / unknown with the definition's path, span and tier — and
-        `summary` groups the verdicts; `definitions` is empty. Unknown
-        (deadline, error, no index) is never folded into absent."""
+        `summary` groups the verdicts; `definitions` is empty. Either one
+        asks for presence on its own: the server refuses each without it.
+        Unknown (deadline, error, no index) is never folded into absent."""
         body: dict[str, Any] = {
             "name": name,
             "symbol_id": symbol_id,
@@ -291,13 +402,21 @@ class CodeClient:
                 body["uses_limit"] = uses_limit
         if uses_brief:
             body["uses_brief"] = True
+        if example_context_lines:
+            body["example_context_lines"] = example_context_lines
         if near_paths:
             body["near_paths"] = list(near_paths)
         if pr_number:
             body["pr_number"] = int(pr_number)
-        if presence or namespaces:
+        if presence or namespaces or repo_group:
             body["presence"] = True
             body["namespaces"] = list(namespaces or [])
+        if repo_group:
+            body["repo_group"] = repo_group
+        if not lead:
+            body["lead"] = False
+        if at_commit:
+            body["at_commit"] = at_commit
         return await self._agent.transport.post("/v1/code.symbol", body)
 
     async def callers(
@@ -311,6 +430,7 @@ class CodeClient:
         include_ambiguous: bool | None = None,
         candidate_min_confidence: float | None = None,
         pr_number: int = 0,
+        repo_group: str | None = None,
         include_lessons: bool = True,
     ) -> dict[str, Any]:
         """Confidence, `include_ambiguous` and `lessons` as in the class docstring;
@@ -324,7 +444,9 @@ class CodeClient:
         an extra namespace) bound tolerantly. `pr_number` merges an OPEN
         PR's post-image over the index: a function the PR adds resolves as
         the seed and its call sites inside the PR are edges of tier
-        `overlay`."""
+        `overlay`. `repo_group` adds `cross_repo`: the call sites in the
+        group's other members that reach the seed through an HTTP route, an
+        IDL type or a package export; `repo_group` as in the class docstring."""
         body: dict[str, Any] = {
             "name": name,
             "symbol_id": symbol_id,
@@ -338,9 +460,43 @@ class CodeClient:
             body["candidate_min_confidence"] = float(candidate_min_confidence)
         if pr_number:
             body["pr_number"] = int(pr_number)
+        if repo_group:
+            body["repo_group"] = repo_group
         if not include_lessons:
             body["include_lessons"] = False
         return await self._agent.transport.post("/v1/code.callers", body)
+
+    async def rename_plan(
+        self,
+        name: str = "",
+        *,
+        new_name: str,
+        symbol_id: str = "",
+        changed_paths: Sequence[str] = (),
+        include_mentions: bool = False,
+        offset: int = 0,
+        format: Literal["json", "patch"] = "json",
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        """A rename of the definition `name` (or `symbol_id`) to `new_name` as a diff
+        `git apply` takes, at the index's `as_of`, with the sites it could not bind in
+        `unresolved` and one step per cause in `next_steps`. `changed_paths` are the
+        checkout's files that differ from `as_of`: never edited, their sites listed.
+        Pages by file: pass the reply's `next_offset` as `offset`. `format="patch"`
+        answers every page's diff joined in `diff`. Nothing is written: apply `diff` with
+        the reply's `apply` line, then run its `local_check`."""
+        body: dict[str, Any] = {"name": name, "symbol_id": symbol_id, "new_name": new_name}
+        if changed_paths:
+            body["changed_paths"] = list(changed_paths)
+        if include_mentions:
+            body["include_mentions"] = True
+        if offset:
+            body["offset"] = int(offset)
+        if format != "json":
+            body["format"] = format
+        if namespace is not None:
+            body["namespace"] = namespace
+        return await self._agent.transport.post("/v1/code.rename_plan", body)
 
     async def callees(
         self,
@@ -380,6 +536,7 @@ class CodeClient:
         diff: str = "",
         exclude_authors: list[str] | None = None,
         pr_number: int = 0,
+        repo_group: str | None = None,
         include_lessons: bool = True,
     ) -> dict[str, Any]:
         """Blast radius, in either shape.
@@ -401,7 +558,9 @@ class CodeClient:
         With no `files` / `diff` its own range is the diff; its post-image is
         merged over the index so the functions it adds are seeds (`via:
         "added"`) and its own call sites count. `overlay: true` on the answer.
-        `lessons` as in the class docstring."""
+        `repo_group` adds `cross_repo`: the sites in the group's other members
+        that consume the seeds through contracts. `repo_group` and `lessons`
+        as in the class docstring."""
         body: dict[str, Any] = {
             "name": name,
             "symbol_id": symbol_id,
@@ -415,6 +574,8 @@ class CodeClient:
             body["exclude_authors"] = list(exclude_authors)
         if pr_number:
             body["pr_number"] = int(pr_number)
+        if repo_group:
+            body["repo_group"] = repo_group
         if not include_lessons:
             body["include_lessons"] = False
         return await self._agent.transport.post("/v1/code.impact", body)
@@ -426,17 +587,24 @@ class CodeClient:
         diff: str = "",
         depth: int = 2,
         limit: int = 30,
+        at_commit: str = "",
     ) -> dict[str, Any]:
         """Pre-PR obligations for a change: `tests` to run in evidence order
         (each with `why`, and `run` or `run_unknown`), `untested` touched
-        symbols no test reaches, and `obligations` — true while either list
-        is non-empty. Pass the unified diff for hunk-level touched symbols;
-        files alone means every function in them."""
+        definitions a coverage run measured unexecuted, `unlinked` ones the
+        index links no test to, and `obligations` — true while `tests` or
+        `untested` is non-empty. Pass the unified diff against the indexed
+        revision to touch only the definitions its changed lines sit in;
+        files alone means every function in them. `at_commit` (a commit the indexed
+        head contains) answers as of that commit: the test files it does not
+        hold are left out."""
         body: dict[str, Any] = {"depth": depth, "limit": limit}
         if files:
             body["files"] = files
         if diff:
             body["diff"] = diff
+        if at_commit:
+            body["at_commit"] = at_commit
         return await self._agent.transport.post("/v1/code.test_gate", body)
 
     async def trace(
@@ -444,7 +612,7 @@ class CodeClient:
         trace: str,
         *,
         max_frames: int = 15,
-        token_budget: int = 3000,
+        token_budget: int = 0,
     ) -> dict[str, Any]:
         """Stack trace → each frame resolved to its definition, order kept."""
         return await self._agent.transport.post(
@@ -505,7 +673,7 @@ class CodeClient:
         self,
         *,
         pr_number: int = 0,
-        token_budget: int = 2500,
+        token_budget: int = 0,
         sections: list[str] | None = None,
     ) -> dict[str, Any]:
         """Precomputed briefing for a merged PR (or a repo orientation map
@@ -532,6 +700,7 @@ class CodeClient:
         token_budget: int = 0,
         store: bool = True,
         open: bool = False,
+        order: Literal["stored", "reading"] = "stored",
     ) -> dict[str, Any]:
         """A merged PR's review brief: the point read of the
         sectioned facts the ingest built at merge — paths, symbols, tests,
@@ -547,7 +716,15 @@ class CodeClient:
         caches).
         `open=True` briefs an OPEN PR's head on the mirror
         against its merge-base, the functions it adds seeded through the
-        post-image overlay; `overlay` / `overlay_head_sha` on the answer."""
+        post-image overlay; `overlay` / `overlay_head_sha` on the answer.
+        `order="reading"` adds `sections.symbols.steps`: the served symbol rows in call
+        order (entry points, their callees depth first, then the PR's test files), the
+        first step on each file with the decisions and conventions on it; the answer's
+        `order` says which order was served. Raises `NotAppliedError` when the server
+        names `order` in `ignored_args` (a server that does not serve it).
+        `runs` lists the runs linked to the PR that the caller reads, with their summary,
+        requirement coverage, checks and decisions, and `sections.rationale.run_rows`
+        cites those decisions; a server that predates them answers neither key."""
         body: dict[str, Any] = {"pr_number": pr_number, "tier": tier, "sections": sections or []}
         for key, value in (
             ("merge_sha", merge_sha),
@@ -559,6 +736,8 @@ class CodeClient:
             body["store"] = False
         if open:
             body["open"] = True
+        if order != "stored":  # sent only when asked: an older server names it ignored
+            body["order"] = order
         return await self._agent.transport.post("/v1/code.review_brief", body)
 
     async def examples(
@@ -576,12 +755,17 @@ class CodeClient:
         symbol_id: str = "",
         path: str = "",
         limit: int = 5,
+        offset: int = 0,
         reviews_per_pr: int | None = None,
     ) -> dict[str, Any]:
-        """The merged PRs that last touched a symbol or path; each row carries
-        up to `reviews_per_pr` (server default 3, max 10, 0 = none) human
-        review comments on that file and `review_count`."""
+        """The merged PRs that last touched a symbol or path, newest first: `limit`
+        (at most 50) of them after skipping `offset`; each row carries up to
+        `reviews_per_pr` (server default 3, max 10, 0 = none) human review comments
+        on that file and `review_count`, and `runs`, up to 5 runs linked to the PR that
+        the caller reads, each with its goal (absent from a server that predates it)."""
         body: dict[str, Any] = {"name": name, "symbol_id": symbol_id, "path": path, "limit": limit}
+        if offset:
+            body["offset"] = offset
         if reviews_per_pr is not None:
             body["reviews_per_pr"] = reviews_per_pr
         return await self._agent.transport.post("/v1/code.history", body)
@@ -663,6 +847,73 @@ class CodeClient:
             if value:
                 body[key] = value
         return await self._agent.transport.post("/v1/code.blame_range", body)
+
+    async def why(
+        self,
+        path: str,
+        start_line: int,
+        end_line: int | None = None,
+        *,
+        repo: str = "",
+        at_commit: str = "",
+        limit_prs: int = 3,
+        namespace: str = "",
+    ) -> dict[str, Any]:
+        """Why lines `start_line`-`end_line` of `path` exist (`end_line` defaults to
+        `start_line`): the merged PRs that last changed them; the runs linked to each
+        that you read, with their goal, summary, decisions and checks, and those whose
+        presence you see (`presence_only`: checks and requirement coverage alone); and
+        the decisions linked to the file. `repo` names the repository (owner/name, a
+        remote URL or a code namespace; '' = `namespace`, else the deployment's code
+        namespace); `at_commit` the commit the line numbers were read at. `verdict` is
+        `found`, `no_readable_run` or `unknown` with `causes`; PR history must be on."""
+        body: dict[str, Any] = {
+            "path": path,
+            "start_line": start_line,
+            "end_line": start_line if end_line is None else end_line,
+            "limit_prs": limit_prs,
+        }
+        for key, value in (("repo", repo), ("at_commit", at_commit), ("namespace", namespace)):
+            if value:
+                body[key] = value
+        return await self._agent.transport.post("/v1/code.why", body)
+
+    async def catch_up(
+        self,
+        *,
+        path: str = "",
+        prefix: str = "",
+        symbol: str = "",
+        repo: str = "",
+        since: str = "last",
+        until: str = "",
+        remember: bool = False,
+        limit: int = 100,
+        namespace: str = "",
+    ) -> dict[str, Any]:
+        """What merged in an area since you last caught up there: the merged PRs that
+        touched a file (`path`), a folder (`prefix`, `/` for the whole repository) or a
+        `symbol`'s definition files, oldest first and grouped by module, each with its
+        stored brief's headline, the runs linked to it that you read or whose presence you
+        see (`presence_only`), its decisions and a checks summary. Name exactly one scope
+        (ValueError otherwise). `since` is `last` (after your position here, else the last
+        30 days), a date, a date and time, an answer's `next_since` or a commit; `until`
+        '' is the indexed head. `remember` keeps the newest PR listed as your position:
+        pass it only when the person asks to mark the area as read. `repo` and
+        `namespace` are sent only when given."""
+        scopes = {"path": path, "prefix": prefix, "symbol": symbol}
+        named = {key: value for key, value in scopes.items() if value}
+        if len(named) != 1:
+            raise ValueError("name exactly one of path, prefix or symbol")
+        body: dict[str, Any] = {**named, "limit": limit}
+        for key, value in (("repo", repo), ("until", until), ("namespace", namespace)):
+            if value:
+                body[key] = value
+        if since != "last":
+            body["since"] = since
+        if remember:
+            body["remember"] = True
+        return await self._agent.transport.post("/v1/code.catch_up", body)
 
     async def first_build(
         self,
@@ -772,7 +1023,7 @@ class CodeClient:
                 body[key] = value
         return await self._agent.transport.post("/v1/code.conventions", body)
 
-    async def map(self, *, token_budget: int = 1000, module_prefix: str = "") -> dict[str, Any]:
+    async def map(self, *, token_budget: int = 0, module_prefix: str = "") -> dict[str, Any]:
         return await self._agent.transport.post(
             "/v1/code.map",
             {"token_budget": token_budget, "module_prefix": module_prefix},
@@ -868,7 +1119,10 @@ class CodeClient:
 
     async def repos(self, *, org: str = "") -> list[dict[str, Any]]:
         """Every configured repo@branch entry the token can read (one code
-        namespace each). Unreadable entries are omitted, not 403'd."""
+        namespace each), and a request-only row (`readable: false`) for each the
+        server lets the caller ask to join or adopt, and for each with an active
+        directory row where the caller holds a grant or request; the others are
+        omitted, not 403'd."""
         r = await self._agent.transport.post("/v1/code.repos", {"org": org})
         return list(r.get("repos") or [])
 

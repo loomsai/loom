@@ -1,0 +1,7 @@
+{
+  "sessionId": "5d1c2a90-cp01",
+  "timestamp": 1765600002500,
+  "cwd": "{cwd}",
+  "toolName": "bash",
+  "toolArgs": { "command": "cat a.cpp", "description": "Show a.cpp", "shellId": "3" }
+}

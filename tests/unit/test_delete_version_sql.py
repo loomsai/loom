@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 
 import server.memory.app.handlers as hm
+from server.core.hashing import sha256_value
 from server.identity.domain.read_scope import WHOLE_NAMESPACE
 from server.memory import store as memory_repo
 from server.memory.api.models_crud import (
@@ -27,6 +28,7 @@ from server.memory.api.models_crud import (
 )
 from server.memory.app import set_commit
 from server.memory.store import key_write_lock
+from server.memory.store.refusals import check_clickhouse as check_consent
 from server.memory.store.rows import build_first_version_row
 from tests.unit.clickhouse_local import CLICKHOUSE, KeptCH, ddl, view
 
@@ -54,7 +56,7 @@ def _row(value: str, version: int) -> dict[str, Any]:
             "memory_type": "procedural",  # not embedded: memory.set's plain insert
             "value": json.dumps(value),
             "value_json": "{}",
-            "content_sha256": "",
+            "content_sha256": sha256_value(value),
             "actor": "process:okf-sync",
             "source_class": "imported",
             "confidence": 1.0,
@@ -67,7 +69,7 @@ def _row(value: str, version: int) -> dict[str, Any]:
 async def _recorded_checks(ch: KeptCH) -> list[dict[str, Any]]:
     """Every check delete_version recorded, done or not, oldest tombstone first."""
     return await ch.query_all(
-        "SELECT checked, tombstone, done FROM loom.delete_version_checks FINAL ORDER BY tombstone"
+        "SELECT checked, tombstone, checked_state_sha256, done FROM loom.delete_version_checks FINAL ORDER BY tombstone"
     )
 
 
@@ -77,6 +79,7 @@ async def _times_out(*_a: Any, **_k: Any) -> Any:
 
 @pytest.fixture
 def ch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> KeptCH:
+    monkeypatch.setattr("server.memory.store.refusals.check_clickhouse", check_consent)
     ch = KeptCH(
         tmp_path,
         ddl("memory"),
@@ -111,6 +114,7 @@ def _in_flight_set(version: int) -> set_commit._SetWrite:
         expires_at=None,
     )
     w.memory_row = _row("Thursdays", version)
+    w.new_sha = sha256_value("Thursdays")
     w.memory_id = _MID
     return w
 
@@ -253,7 +257,7 @@ async def test_two_writes_lifted_over_one_delete_differ_under_clock_skew(
     # The deleting replica's clock runs ahead. Both writes read the fence before either
     # lands: each sits just above the tombstone, offset by a hash of its row. The versions
     # are fixed, so the offsets are too.
-    from server.memory.app.write_fence import lift_above_deletes
+    from server.memory.app.write_fence import lift_before_insert
 
     head = _FIXED_HEAD
     tombstone = {
@@ -262,8 +266,8 @@ async def test_two_writes_lifted_over_one_delete_differ_under_clock_skew(
     }
     await ch.insert("loom.memory", [tombstone])
     first, second = _row("one", head - 2), _row("two", head - 1)
-    await lift_above_deletes("o", "n", [first], [], ch=ch)
-    await lift_above_deletes("o", "n", [second], [], ch=ch)
+    await lift_before_insert("o", "n", [first], [], ch=ch)
+    await lift_before_insert("o", "n", [second], [], ch=ch)
     assert first["version"] != second["version"]
     assert min(first["version"], second["version"]) > head
     assert max(first["version"], second["version"]) <= head + 1_000
@@ -275,7 +279,7 @@ async def test_writes_drawn_on_a_microsecond_clock_lifted_together_differ(
 ) -> None:
     # A clock that reports microseconds draws versions 1,000 ns apart: their offsets come
     # from a hash of the row, not from the clock's last digits.
-    from server.memory.app.write_fence import lift_above_deletes
+    from server.memory.app.write_fence import lift_before_insert
 
     head = _FIXED_HEAD
     tombstone = {
@@ -285,7 +289,7 @@ async def test_writes_drawn_on_a_microsecond_clock_lifted_together_differ(
     await ch.insert("loom.memory", [tombstone])
     rows = [_row(str(i), head - 1_000 * (i + 1)) for i in range(4)]
     for row in rows:
-        await lift_above_deletes("o", "n", [row], [], ch=ch)
+        await lift_before_insert("o", "n", [row], [], ch=ch)
     assert len({r["version"] for r in rows}) == len(rows)
 
 
@@ -318,7 +322,7 @@ async def test_a_write_drawn_after_the_delete_stays_above_a_lifted_one(ch: KeptC
 
 @pytest.mark.asyncio
 async def test_a_fence_that_cannot_read_keeps_the_drawn_version() -> None:
-    from server.memory.app.write_fence import lift_above_deletes
+    from server.memory.app.write_fence import lift_before_insert
 
     class _Down:
         async def query_all(self, *_a: Any, **_k: Any) -> list[Any]:
@@ -328,7 +332,7 @@ async def test_a_fence_that_cannot_read_keeps_the_drawn_version() -> None:
 
     degradations.begin()
     row = _row("one", 7)
-    assert await lift_above_deletes("o", "n", [row], [], ch=_Down()) == {}
+    assert await lift_before_insert("o", "n", [row], [], ch=_Down()) == {}
     assert row["version"] == 7
     assert any("write_fence" in d for d in degradations.current())
 
@@ -363,6 +367,7 @@ async def test_a_bulk_write_in_flight_during_a_delete_lands_with_its_vectors(
                 memory_key=_KEY,
                 memory_type="semantic",
                 content_excerpt=value,
+                content_sha256=sha256_value(value),
                 version=v,
                 embedding=[0.0] * 3072,
                 embedding_dim=3072,
@@ -650,7 +655,7 @@ async def test_a_batch_keeps_a_row_already_above_the_tombstone_where_it_is(
     # Two entries of one key straddle a delete: the earlier moves just above the
     # tombstone, the later keeps its version, so a delayed write drawn between them
     # stays under the batch's newest value.
-    from server.memory.app.write_fence import lift_above_deletes
+    from server.memory.app.write_fence import lift_before_insert
 
     delete_at = _FIXED_HEAD
     await ch.insert(
@@ -667,7 +672,7 @@ async def test_a_batch_keeps_a_row_already_above_the_tombstone_where_it_is(
         _row("Fridays", delete_at + 1_000_000),
     )
     vectors = [{**_ID, "memory_key": _KEY, "version": int(r["version"])} for r in (earlier, later)]
-    lifted = await lift_above_deletes("o", "n", [earlier, later], vectors, ch=ch)
+    lifted = await lift_before_insert("o", "n", [earlier, later], vectors, ch=ch)
     assert delete_at < earlier["version"] < delete_at + 1_000 + 1
     assert later["version"] == delete_at + 1_000_000 and list(lifted) == [
         (_KEY, delete_at - 1_000_000)
@@ -740,7 +745,13 @@ async def test_a_plain_delete_below_the_tombstone_answers_not_found_and_restores
     # Run again (its done mark lost), the check answers the same and copies nothing twice.
     rows_before = await ch.query_all("SELECT version FROM loom.memory_versions ORDER BY version")
     (done,) = await _recorded_checks(ch)
-    check = {**_ID, "memory_key": _KEY, "checked": done["checked"], "tombstone": done["tombstone"]}
+    check = {
+        **_ID,
+        "memory_key": _KEY,
+        "checked": done["checked"],
+        "tombstone": done["tombstone"],
+        "checked_state_sha256": done["checked_state_sha256"],
+    }
     again = await hm.rerun_delete_check(check)
     assert again is not None and (again.tombstoned, again.found) == (False, False)
     assert (
@@ -754,9 +765,18 @@ async def test_a_plain_delete_below_the_tombstone_answers_not_found_and_restores
 
     monkeypatch.setattr(restore_mod, "get_client", lambda: ch)
     monkeypatch.setattr(memory_repo, "get_by_key", get_by_key)
-    restored = await restore_mod.handle_memory_restore(MemoryRestoreInput(**_ID, memory_key=_KEY))
-    assert restored.restored is True
-    got = await _read_back(ch)
+    from server.core.errors import ValidationError
+
+    with pytest.raises(ValidationError, match="refused by a previous deletion"):
+        await restore_mod.handle_memory_restore(MemoryRestoreInput(**_ID, memory_key=_KEY))
+    got = await memory_repo.get_by_key(
+        memory_repo.Identity(**_ID),
+        _KEY,
+        strong=True,
+        scope=WHOLE_NAMESPACE,
+        include_tombstoned=True,
+        ch=ch,
+    )
     assert got is not None and got.value == "Thursdays"
 
 
@@ -795,19 +815,27 @@ async def test_a_plain_delete_of_a_same_value_write_is_copied_with_its_metadata(
     assert out.tombstoned is False and out.found is False
     monkeypatch.setattr(restore_mod, "get_client", lambda: ch)
     monkeypatch.setattr(memory_repo, "get_by_key", get_by_key)
-    restored = await restore_mod.handle_memory_restore(MemoryRestoreInput(**_ID, memory_key=_KEY))
-    assert restored.restored is True
-    got = await _read_back(ch)
+    from server.core.errors import ValidationError
+
+    with pytest.raises(ValidationError, match="refused by a previous deletion"):
+        await restore_mod.handle_memory_restore(MemoryRestoreInput(**_ID, memory_key=_KEY))
+    got = await memory_repo.get_by_key(
+        memory_repo.Identity(**_ID),
+        _KEY,
+        strong=True,
+        scope=WHOLE_NAMESPACE,
+        include_tombstoned=True,
+        ch=ch,
+    )
     assert got is not None and got.value == "Tuesdays"
     assert (list(got.tags) if column == "tags" else got.expire_reason) == changed
 
 
 @pytest.mark.asyncio
-async def test_a_restored_key_does_not_carry_the_delete_version_marker(
+async def test_a_deleted_version_refuses_restore_and_retains_its_marker(
     ch: KeptCH, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The marker stays on delete_version's tombstone; the row memory.restore brings back,
-    # and every version after it, drops it.
+    # Refused restoration preserves the deletion marker.
     from server.memory.api.models_crud import MemoryRestoreInput
     from server.memory.app import restore as restore_mod
 
@@ -817,10 +845,19 @@ async def test_a_restored_key_does_not_carry_the_delete_version_marker(
     await hm.handle_memory_delete_version(
         MemoryDeleteVersionInput(**_ID, memory_key=_KEY, version=head)
     )
-    out = await restore_mod.handle_memory_restore(MemoryRestoreInput(**_ID, memory_key=_KEY))
-    assert out.restored is True
-    got = await _read_back(ch)
-    assert got is not None and not got.source_trace.startswith("memory.delete_version:")
+    from server.core.errors import ValidationError
+
+    with pytest.raises(ValidationError, match="refused by a previous deletion"):
+        await restore_mod.handle_memory_restore(MemoryRestoreInput(**_ID, memory_key=_KEY))
+    got = await memory_repo.get_by_key(
+        memory_repo.Identity(**_ID),
+        _KEY,
+        strong=True,
+        scope=WHOLE_NAMESPACE,
+        include_tombstoned=True,
+        ch=ch,
+    )
+    assert got is not None and got.source_trace == f"memory.delete_version:{head}"
 
 
 @pytest.mark.asyncio
@@ -835,11 +872,11 @@ async def test_a_later_write_listed_but_not_read_leaves_the_check_owed(
     head = time.time_ns() - 10_000_000_000
     await ch.insert("loom.memory", [_row("Tuesdays", head)])
     w = _in_flight_set(time.time_ns() - 1_000_000)
-    write_row = hm._write_tombstone_row
+    key_moved_on = hm._key_moved_on
 
-    async def set_lands_first(existing: Any, **kw: Any) -> None:
-        await set_commit._set_plain_insert(w, ch)
-        await write_row(existing, **kw)
+    async def set_lands_first(existing: Any, **kw: Any) -> Any:
+        await ch.insert("loom.memory", [w.memory_row])
+        return await key_moved_on(existing, **kw)
 
     async def nothing(*_a: Any, **_k: Any) -> list[Any]:
         return []
@@ -847,7 +884,7 @@ async def test_a_later_write_listed_but_not_read_leaves_the_check_owed(
     async def no_retire(*_a: Any, **_k: Any) -> None:
         raise AssertionError("nothing retires before the check runs")
 
-    monkeypatch.setattr(hm, "_write_tombstone_row", set_lands_first)
+    monkeypatch.setattr(hm, "_key_moved_on", set_lands_first)
     monkeypatch.setattr(hm, "_retire_derived", no_retire)
     monkeypatch.setattr(memory_repo, "fetch_version_rows", nothing)
     with pytest.raises(BackendUnavailableError):
@@ -887,6 +924,7 @@ async def test_a_batch_whose_fence_read_missed_a_conditional_delete_lands_with_i
                 memory_key=_KEY,
                 memory_type="semantic",
                 content_excerpt=value,
+                content_sha256=sha256_value(value),
                 version=v,
                 embedding=[0.0] * 3072,
                 embedding_dim=3072,
@@ -1105,7 +1143,7 @@ async def test_a_write_the_sweep_caught_stays_under_it(
     # A sweep removes the key after delete_version's check; a write drawn before the sweep's
     # tombstone (one the sweep caught) lands after the delete's tombstone. The sweep's own
     # tombstone still sits above it, so neither fence lifts it.
-    from server.memory.app.write_fence import lift_above_deletes, lift_after_insert
+    from server.memory.app.write_fence import lift_after_insert, lift_before_insert
 
     head = time.time_ns() - 10_000_000_000
     checked_row = _row("Tuesdays", head)
@@ -1144,7 +1182,7 @@ async def test_a_write_the_sweep_caught_stays_under_it(
     assert above_sweep == [expected]
     monkeypatch.setattr(memory_repo, "get_by_key", get_by_key)
     drawn = caught["version"]
-    assert await lift_above_deletes("o", "n", [caught], [], ch=ch) == {}
+    assert await lift_before_insert("o", "n", [caught], [], ch=ch) == {}
     await ch.insert("loom.memory", [caught])
     assert await lift_after_insert("o", "n", [caught], [], ch=ch) == {}
     assert caught["version"] == drawn and await _read_back(ch) is None
@@ -1165,12 +1203,12 @@ async def test_a_check_that_fails_after_the_tombstone_is_finished_by_the_worker(
     head = time.time_ns() - 10_000_000_000
     await ch.insert("loom.memory", [_row("Tuesdays", head)])
     w = _in_flight_set(time.time_ns() - 1_000_000)
-    write_row = hm._write_tombstone_row
+    key_moved_on = hm._key_moved_on
     retired: list[Any] = []
 
     async def set_lands_first(existing: Any, **kw: Any) -> None:
-        await set_commit._set_plain_insert(w, ch)
-        await write_row(existing, **kw)
+        await ch.insert("loom.memory", [w.memory_row])
+        raise RuntimeError("timeout")
 
     retire = hm._retire_derived
 
@@ -1178,10 +1216,8 @@ async def test_a_check_that_fails_after_the_tombstone_is_finished_by_the_worker(
         retired.append(True)
         return await retire(*a, **k)
 
-    monkeypatch.setattr(hm, "_write_tombstone_row", set_lands_first)
+    monkeypatch.setattr(hm, "_key_moved_on", set_lands_first)
     monkeypatch.setattr(hm, "_retire_derived", count_retire)
-    key_moved_on = hm._key_moved_on
-    monkeypatch.setattr(hm, "_key_moved_on", _times_out)
     with pytest.raises(BackendUnavailableError):
         await hm.handle_memory_delete_version(
             MemoryDeleteVersionInput(**_ID, memory_key=_KEY, version=head)
@@ -1333,12 +1369,11 @@ async def _live_chunk_contents(ch: KeptCH) -> list[str]:
 
 
 @pytest.mark.asyncio
-async def test_a_short_versions_passage_shared_with_the_head_stays_live(
+async def test_a_deleted_passage_is_not_restored_through_a_newer_heads_chunks(
     ch: KeptCH, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The removed version is too short to chunk, but its one passage is chunk 0 of the head
-    # that lands after the delete's check: the delete retires that row with the version's
-    # passages and puts it back for the head.
+    # A delayed row shares the deleted passage as its first chunk. Refusal keeps
+    # that passage retired even when the newer row still carries it.
     from server.memory.app import set_chunks
     from server.memory.app.chunk_projection import chunk_text
 
@@ -1363,7 +1398,8 @@ async def test_a_short_versions_passage_shared_with_the_head_stays_live(
         MemoryDeleteVersionInput(**_ID, memory_key=_KEY, version=old)
     )
     assert out.tombstoned is True
-    assert await _live_chunk_contents(ch) == sorted(r["content"] for r in rows)
+    assert await _live_chunk_contents(ch) == sorted(r["content"] for r in rows[1:])
+    assert rows[0]["content"] not in await _live_chunk_contents(ch)
 
 
 _PAST = datetime(2020, 1, 1)
@@ -1581,15 +1617,15 @@ async def _owed_after_a_failed_check(
     head = time.time_ns() - 10_000_000_000
     await ch.insert("loom.memory", [_row("Tuesdays", head)])
     w = _in_flight_set(time.time_ns() - 1_000_000)
-    write_row = hm._write_tombstone_row
 
-    async def set_lands_first(existing: Any, **kw: Any) -> None:
-        await set_commit._set_plain_insert(w, ch)
-        await write_row(existing, **kw)
+    async def late_set_then_timeout(existing: Any, **kw: Any) -> None:
+        # A previously admitted insert lands after the tombstone; its head check
+        # times out before it can lift the live write above the delete.
+        await ch.insert("loom.memory", [w.memory_row])
+        raise RuntimeError("timeout")
 
     with monkeypatch.context() as m:
-        m.setattr(hm, "_write_tombstone_row", set_lands_first)
-        m.setattr(hm, "_key_moved_on", _times_out)
+        m.setattr(hm, "_key_moved_on", late_set_then_timeout)
         m.setattr(hm, "next_version", lambda: time.time_ns() + clock_ahead_ns)
         with pytest.raises(BackendUnavailableError):
             await hm.handle_memory_delete_version(
@@ -1664,25 +1700,31 @@ async def _tombstone_held_back(ch: KeptCH, monkeypatch: pytest.MonkeyPatch) -> t
     queued: the version it named, and the call that commits the insert late."""
     head = time.time_ns() - 10_000_000_000
     await ch.insert("loom.memory", [_row("Tuesdays", head)])
-    write_row = hm._write_tombstone_row
-    queued: list[tuple[Any, dict[str, Any]]] = []
+    insert = ch.insert
+    queued: list[tuple[str, list[dict[str, Any]], Any]] = []
 
-    async def times_out_queued(existing: Any, **kw: Any) -> None:
-        queued.append((existing, kw))
-        raise RuntimeError("timeout")
+    async def times_out_queued(table: str, rows: list[dict[str, Any]], settings=None) -> None:
+        if table == "loom.memory" and rows[0]["source_trace"].startswith("memory.delete_version:"):
+            queued.append((table, rows, settings))
+            raise RuntimeError("timeout")
+        await insert(table, rows, settings=settings)
 
     async def commit_late() -> None:
-        ((existing, kw),) = queued
-        await write_row(existing, **kw)
+        ((table, rows, settings),) = queued
+        await insert(table, rows, settings=settings)
 
     from server.core.errors import BackendUnavailableError
 
     with monkeypatch.context() as m:
-        m.setattr(hm, "_write_tombstone_row", times_out_queued)
+        m.setattr(ch, "insert", times_out_queued)
         with pytest.raises(BackendUnavailableError):
             await hm.handle_memory_delete_version(
                 MemoryDeleteVersionInput(**_ID, memory_key=_KEY, version=head)
             )
+    from server.memory.store import write_fence
+
+    keeper = write_fence._lease_client(ch)
+    keeper.advance(max((row["ttl"] for row in keeper.keys.values()), default=0) + 1)
     return head, commit_late
 
 
@@ -1765,10 +1807,7 @@ async def test_a_503_writes_its_audit_row_and_the_worker_none(
     finally:
         request_id_var.reset(rid)
     setup_receipts = [row for event, row in emitted if event == "memory.set"]
-    assert len(setup_receipts) == int(failure in {"the check after it", "a retry"})
-    if setup_receipts:
-        assert setup_receipts[0]["subject"]["memory_key"] == _KEY
-    emitted[:] = [(event, row) for event, row in emitted if event != "memory.set"]
+    assert setup_receipts == []
     calls = 2 if failure == "a retry" else 1
     assert len(emitted) == calls
     expected = MemoryDeleteVersionInput(**_ID, memory_key=_KEY, version=head).model_dump(
@@ -1909,9 +1948,18 @@ async def test_a_plain_delete_above_a_late_tombstone_of_the_same_delete_is_copie
     assert out.tombstoned is False and out.found is False
     monkeypatch.setattr(memory_repo, "get_by_key", get_by_key)
     monkeypatch.setattr(restore_mod, "get_client", lambda: ch)
-    restored = await restore_mod.handle_memory_restore(MemoryRestoreInput(**_ID, memory_key=_KEY))
-    assert restored.restored is True
-    got = await _read_back(ch)
+    from server.core.errors import ValidationError
+
+    with pytest.raises(ValidationError, match="refused by a previous deletion"):
+        await restore_mod.handle_memory_restore(MemoryRestoreInput(**_ID, memory_key=_KEY))
+    got = await memory_repo.get_by_key(
+        memory_repo.Identity(**_ID),
+        _KEY,
+        strong=True,
+        scope=WHOLE_NAMESPACE,
+        include_tombstoned=True,
+        ch=ch,
+    )
     assert got is not None and got.value == "Thursdays"
 
 
@@ -1923,7 +1971,13 @@ async def test_a_recovered_check_run_again_stands_on_the_tombstone_it_wrote(
     # stands on that tombstone, answers the same and writes nothing.
     head, _commit_late = await _tombstone_held_back(ch, monkeypatch)
     (owed,) = await _recorded_checks(ch)
-    check = {**_ID, "memory_key": _KEY, "checked": head, "tombstone": owed["tombstone"]}
+    check = {
+        **_ID,
+        "memory_key": _KEY,
+        "checked": head,
+        "tombstone": owed["tombstone"],
+        "checked_state_sha256": owed["checked_state_sha256"],
+    }
     first = await hm.rerun_delete_check(check)
     assert first is not None and first.tombstoned is True
     assert first.version is not None and first.version > int(owed["tombstone"])
@@ -2120,3 +2174,211 @@ async def test_a_worker_pass_runs_at_most_its_batch(
     assert sorted(c["done"] for c in await _recorded_checks(ch)) == [0, 1]
     assert await delete_version_check.run_pass() == 1
     assert [c["done"] for c in await _recorded_checks(ch)] == [1, 1]
+
+
+async def _label(ch: KeptCH, version: int, **change: Any) -> dict[str, Any]:
+    """memory.apply's label and demotion of the key's head, built as apply builds them (the
+    head read back, every column carried forward) at a later version, and stored with the
+    retention stamps `ch.insert` gives a row after its namespace's retention changed;
+    `change` makes it another change in place."""
+    head = await _read_back(ch)
+    row = memory_repo.build_memory_version_row(
+        head,
+        version=version,
+        tags=["reviewed"],
+        confidence=0.5,
+        updated_at=memory_repo.written_now(),
+        **change,
+    )
+    await ch.insert("loom.memory", [{**row, "retention_days": 30, "warm_days": 7}])
+    return row
+
+
+async def _replacing(ch: KeptCH, head_row: dict[str, Any], *, sha: str = "") -> Any:
+    """A set of a new value that read `head_row` live and drew its version 5 ms after it,
+    with `if_match_sha256` when `sha` is set."""
+    await ch.insert("loom.memory", [head_row])
+    w = _in_flight_set(int(head_row["version"]) + 5_000_000)
+    w.existing = await _read_back(ch)
+    if sha:
+        w.input = w.input.model_copy(update={"if_match_sha256": sha})
+    return w
+
+
+_CONDITIONAL = pytest.mark.parametrize("sha", ["", sha256_value("Tuesdays")])
+
+
+@pytest.mark.parametrize(
+    "copy", [{}, {"entities": ["alice"]}], ids=["label", "with_the_entity_workers_entities"]
+)
+@_CONDITIONAL
+@pytest.mark.asyncio
+async def test_a_set_lands_above_a_label_of_the_row_it_replaces(
+    ch: KeptCH, sha: str, copy: dict[str, Any]
+) -> None:
+    # memory.apply labels the head while a set of a new value embeds: the label, drawn
+    # after the set, keeps the value the set replaces and would hide the set's answered
+    # write. The set's fence moves it above the label, a conditional set too: no delete
+    # removed the row its precondition read. So for the entity worker's entities, which a
+    # set of new text replaces with its own.
+    head_row = _row("Tuesdays", _FIXED_HEAD)
+    w = await _replacing(ch, head_row, sha=sha)
+    label = await _label(ch, w.version + 5_000_000, **copy)
+    await set_commit._lift_before_insert(w, ch)
+    assert label["version"] < w.version == w.memory_row["version"]
+    assert w.version <= label["version"] + 1_000
+
+
+@_CONDITIONAL
+@pytest.mark.asyncio
+async def test_a_set_is_written_again_above_a_label_that_landed_after_its_fence_read(
+    ch: KeptCH, sha: str
+) -> None:
+    # The label lands between the set's fence read and its insert: right after the insert
+    # the set's row is written again above it, and the key serves the set's value.
+    head_row = _row("Tuesdays", _FIXED_HEAD)
+    w = await _replacing(ch, head_row, sha=sha)
+    drawn = w.version
+    label = await _label(ch, w.version + 5_000_000)
+    await ch.insert("loom.memory", [w.memory_row])
+    assert await set_commit._lift_after_insert(w, ch) == w.memory_row["version"]
+    got = await _read_back(ch)
+    assert got is not None and drawn < label["version"] < got.version == w.version
+    # The set's row, not the label's: its value, its tags and confidence, its retention.
+    row = w.memory_row
+    served = (got.value, got.tags, got.confidence, got.memory_id)
+    assert served == ("Thursdays", row["tags"], row["confidence"], row["memory_id"])
+    stamps = await ch.query_all(
+        "SELECT retention_days FROM loom.memory_versions WHERE version = {v:UInt64}",
+        {"v": got.version},
+    )
+    assert stamps == [{"retention_days": 0}]
+
+
+# Changes in place that keep the value: a pin, a lock, a touch's expiry. A set carries
+# each forward from the row it read, or must not overwrite it unseen.
+_IN_PLACE = pytest.mark.parametrize(
+    "change",
+    [
+        {"pinned": 1},
+        {"lock_mode": "read_only", "lock_reason": "audited"},
+        {"expires_at": datetime(2100, 1, 1)},
+    ],
+    ids=["pin", "lock", "expiry"],
+)
+
+
+@_IN_PLACE
+@pytest.mark.asyncio
+async def test_a_set_under_a_change_in_place_of_the_row_it_replaces_is_sent_back(
+    ch: KeptCH, change: dict[str, Any]
+) -> None:
+    # Lifting the set over the change would drop it. Before the insert the set is refused
+    # with a retryable 503 that stores nothing, and the retry reads the change; a set that
+    # already landed stays under it.
+    from server.memory.store.pg_memory import ContendedBeforeCommitError
+
+    head_row = _row("Tuesdays", _FIXED_HEAD)
+    w = await _replacing(ch, head_row)
+    drawn = w.version
+    changed = await _label(ch, drawn + 5_000_000, **change)
+    with pytest.raises(ContendedBeforeCommitError):
+        await set_commit._lift_before_insert(w, ch)
+    await ch.insert("loom.memory", [w.memory_row])
+    assert await set_commit._lift_after_insert(w, ch) == drawn
+    got = await _read_back(ch)
+    assert got is not None and got.value == "Tuesdays" and got.version == changed["version"]
+
+
+@pytest.mark.asyncio
+async def test_a_set_stays_under_a_later_drawn_write_or_a_sweep(ch: KeptCH) -> None:
+    # A concurrent write of another value is no copy of the row the set replaces: the
+    # later-drawn one wins, as before. A sweep's tombstone keeps the row's hash and is no
+    # copy either: a write it caught stays under it.
+    head_row = _row("Tuesdays", _FIXED_HEAD)
+    w = await _replacing(ch, head_row)
+    drawn = w.version
+    swept = {
+        **_row("Tuesdays", drawn + 1_000_000),
+        "tombstoned_at": datetime.now(UTC).replace(tzinfo=None, microsecond=0),
+        "expire_reason": "blacklist.sweep:p1",
+        "status": "tombstoned",  # as the sweep writes it
+    }
+    for above in (swept, _row("Fridays", drawn + 5_000_000)):
+        await ch.insert("loom.memory", [above])
+        await set_commit._lift_before_insert(w, ch)
+        assert w.version == drawn == w.memory_row["version"]
+
+
+@pytest.mark.parametrize("landed", ["before_the_fence_read", "after_it"])
+@pytest.mark.asyncio
+async def test_a_bulk_write_lands_above_a_label_of_the_row_it_replaces(
+    ch: KeptCH, monkeypatch: pytest.MonkeyPatch, landed: str
+) -> None:
+    # Two entries of the key: the first restates the value read, the last replaces it, so
+    # the label keeps the value the batch replaces whichever lands first.
+    from server.memory.api.models_bulk import _BulkSetResult
+    from server.memory.app import bulk_set
+    from server.memory.app.bulk_rows import _BulkWriteState
+
+    async def _noop(*_a: Any, **_k: Any) -> int:
+        return 0
+
+    ch.create("SET enable_quantized_codec = 1", ddl("memory_embeddings"))
+    for name in ("index_late_rows", "retire_vectors_for_keys"):
+        monkeypatch.setattr(memory_repo, name, _noop)
+    monkeypatch.setattr("server.memory.app.high_fence.fence_high", _noop)
+    head_row = _row("Tuesdays", _FIXED_HEAD)
+    await ch.insert("loom.memory", [head_row])
+    state = _BulkWriteState()
+    state.existing_rows = {_KEY: await _read_back(ch)}
+    drawn = _FIXED_HEAD + 5_000_000
+    for i, value in enumerate(("Tuesdays", "Thursdays")):
+        state.memory_rows.append(_row(value, drawn + i))
+        state.results.append(_BulkSetResult(memory_key=_KEY, version=drawn + i))
+    labels = []
+    if landed == "before_the_fence_read":
+        labels.append(await _label(ch, drawn + 5_000_000))
+    else:
+        insert = bulk_set._insert_batch
+
+        async def _label_first(*a: Any, **k: Any) -> None:
+            labels.append(await _label(ch, drawn + 5_000_000))
+            await insert(*a, **k)
+
+        monkeypatch.setattr(bulk_set, "_insert_batch", _label_first)
+    await bulk_set._bulk_insert(ch, state)
+    (label,) = labels
+    got = await _read_back(ch)
+    assert got is not None and got.value == "Thursdays"
+    assert label["version"] < got.version == state.results[1].version
+    # Lifted before its insert, the batch is written once.
+    stored = await ch.query_all("SELECT count() AS n FROM loom.memory_versions")
+    assert stored[0]["n"] == (4 if landed == "before_the_fence_read" else 6)
+
+
+@pytest.mark.asyncio
+async def test_a_bulk_write_under_a_pin_of_a_row_it_replaces_stores_nothing(
+    ch: KeptCH, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # One key's refusal refuses the batch before any of it is inserted.
+    from server.memory.api.models_bulk import _BulkSetResult
+    from server.memory.app import bulk_set
+    from server.memory.app.bulk_rows import _BulkWriteState
+    from server.memory.store.pg_memory import ContendedBeforeCommitError
+
+    head_row = _row("Tuesdays", _FIXED_HEAD)
+    await ch.insert("loom.memory", [head_row])
+    state = _BulkWriteState()
+    state.existing_rows = {_KEY: await _read_back(ch)}
+    drawn = _FIXED_HEAD + 5_000_000
+    other = {**_row("Fridays", drawn), "memory_key": "release_day"}
+    state.memory_rows += [_row("Thursdays", drawn), other]
+    state.results += [
+        _BulkSetResult(memory_key=r["memory_key"], version=drawn) for r in state.memory_rows
+    ]
+    await _label(ch, drawn + 5_000_000, pinned=1)
+    with pytest.raises(ContendedBeforeCommitError):
+        await bulk_set._bulk_insert(ch, state)
+    stored = await ch.query_all("SELECT count() AS n FROM loom.memory_versions")
+    assert stored[0]["n"] == 2

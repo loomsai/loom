@@ -8,7 +8,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from server.core.ch_names import SCHEMA, physical
-from server.core.naming import MIRROR_REFUSED, mirror_name_sql
+from server.core.naming import MIRROR_REFUSED, STORE_REFUSED, mirror_name_sql, store_name_sql
 
 if TYPE_CHECKING:
     from clickhouse_connect.driver.client import Client
@@ -32,7 +32,20 @@ _LIVE_ROWS = {
 def no_mirror_names(ch: Client) -> None:
     """Once the gate reserves `acl-<24 hex>` for mirrors, a namespace already of that form
     would be cut off from every token: refuse while one is registered or holds live rows
-    in ClickHouse. A scan of the namespace column finds the names; only their rows are
+    in ClickHouse."""
+    _refuse_while_held(ch, mirror_name_sql(), MIRROR_REFUSED)
+
+
+def no_store_names(ch: Client) -> None:
+    """Once the gate reserves `crs-<24 hex>` for code stores, a namespace already of that
+    form would be cut off from every token: refuse while one is registered or holds live
+    rows in ClickHouse."""
+    _refuse_while_held(ch, store_name_sql(), STORE_REFUSED)
+
+
+def _refuse_while_held(ch: Client, name_term: str, refused: str) -> None:
+    """Refuse the run while a namespace whose name `name_term` matches is registered or
+    holds live rows. A scan of the namespace column finds the names; only their rows are
     read whole, by key, to tell whether any is live."""
     db = physical(SCHEMA)
     # A dry run against a new server has not made the tables yet: nothing to find there.
@@ -49,14 +62,14 @@ def no_mirror_names(ch: Client) -> None:
         read = f"loom.{table}" + (" FINAL" if final else "")
         rows = ch.query(
             f"SELECT DISTINCT org, namespace FROM {read} WHERE (org, namespace) IN "
-            f"(SELECT org, namespace FROM loom.{table} WHERE {mirror_name_sql()}) "
+            f"(SELECT org, namespace FROM loom.{table} WHERE {name_term}) "
             f"AND {live}"
         ).result_rows
         for org, namespace in rows:
             found.setdefault(f"{org}/{namespace}", []).append(table)
     if found:
         raise RuntimeError(
-            f"{MIRROR_REFUSED}, and these exist: {_listed(found)}. With the "
+            f"{refused}, and these exist: {_listed(found)}. With the "
             "build before this one, erase what each holds (erasure.request), remove its code "
             "repository (code.repo.remove) and delete it (namespace.delete), then migrate again"
         )
@@ -69,6 +82,56 @@ def _listed(found: dict[str, list[str]]) -> str:
     return shown if len(names) <= 10 else f"{shown} and {len(names) - 10} more"
 
 
+# The `corpus` of loom.session_term_freq's progress markers: (org, namespace, BACKFILLED)
+# once `loom lexical-stats-rebuild` filled a namespace, ('', '', BACKFILLED) once
+# `--backfill` filled every one. No statistics read names it.
+BACKFILLED = "backfilled"
+# The most rows the session_term_backfill migration takes on at boot, in both tables
+# together: below what it aggregated in 120 s, half its statements' max_execution_time,
+# on a busy two-CPU, 3 GiB server with turns of about 900 characters, one word in ten
+# unique to its turn (1.5 million).
+SESSION_BACKFILL_MAX_ROWS = 1_000_000  # not a setting: a measured bound
+# Minutes `loom lexical-stats-rebuild --backfill` takes per 100M turns: that server took
+# 150, and a turn with more unique words (paths, hashes, ids) takes longer.
+SESSION_BACKFILL_MIN_PER_100M = 180  # not a setting: a measured rate
+
+
+def session_backfill_fits(ch: Client) -> None:
+    """Refuse the session_term_backfill migration where its two statements, which cannot
+    resume, could outlast their max_execution_time: more rows in loom.conversations and
+    loom.memory_evidence than SESSION_BACKFILL_MAX_ROWS, and no marker from
+    `loom lexical-stats-rebuild --backfill`. Part metadata counts every row, deleted and
+    tool turns included, so the check errs toward refusing."""
+    db = physical(SCHEMA)
+    # A dry run against a new server has not made the table yet.
+    present = ch.query(
+        "SELECT name FROM system.tables WHERE database = {db:String} AND name = {t:String}",
+        parameters={"db": db, "t": "session_term_freq"},
+    ).result_rows
+    if present:
+        marked = ch.query(
+            "SELECT count() FROM loom.session_term_freq "
+            "WHERE org = '' AND namespace = '' AND corpus = {c:String}",
+            parameters={"c": BACKFILLED},
+        ).result_rows[0][0]
+        if marked:
+            return
+    rows = ch.query(
+        "SELECT sum(rows) FROM system.parts WHERE active AND database = {db:String} "
+        "AND table IN ('conversations', 'memory_evidence')",
+        parameters={"db": db},
+    ).result_rows[0][0]
+    if int(rows or 0) > SESSION_BACKFILL_MAX_ROWS:
+        raise RuntimeError(
+            f"session word statistics: {int(rows):,} turns are too many to backfill at boot. "
+            "The previous build keeps serving. With this build's CLI against this database, "
+            "run loom lexical-stats-rebuild --backfill (resumable; about "
+            f"{SESSION_BACKFILL_MIN_PER_100M} min per 100M turns), then migrate again."
+        )
+
+
 PRECHECKS: dict[str, Callable[[Client], None]] = {
     "mirror_names_reserved.sql": no_mirror_names,
+    "store_names_reserved.sql": no_store_names,
+    "session_term_backfill.sql": session_backfill_fits,
 }

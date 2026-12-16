@@ -624,7 +624,7 @@ def test_a_hash_read_begun_before_a_change_is_not_kept(monkeypatch) -> None:
     async def _credentials() -> dict[str, tuple[str, ...]]:
         reads.append(1)
         if len(reads) == 1:
-            router._forget_credentials()  # a rotation lands while this read runs
+            router.forget_credentials()  # a rotation lands while this read runs
         return {"eu-1": ("b" * 64,)}
 
     monkeypatch.setattr(directory, "credentials", _credentials)

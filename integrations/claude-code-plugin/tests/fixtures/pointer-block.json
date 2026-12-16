@@ -1,0 +1,1820 @@
+{
+  "about": "The pointer block for a prompt: what is sent to code.search and what is put above the prompt for its answer. One rule, three implementations: the plugins' prompt hook (lib/prompt-pack.mjs), the Python SDK (loom.pointers) and the TypeScript SDK (src/pointers.ts). Each one's tests run every case. A case's text is `prompt`, then `pad` (a unit and how many times it repeats), then `tail`. `query` is the text sent as the search's query, null when no request is sent; `request` holds the other fields of every request, with `top_k` the case's own (3 when it names none); its `rerank` and `llm_legs` keep a deployment's reranker and model-backed legs out of the search; the hook alone sends its `consumer`, beside a query that is not the whole request the request with its lines (`report`), and for a query that reads as a bug report the listwise pick as its `rerank`. `reply` is the search's answer, null for a request that failed; a `results` that is a name is that list of `results` below. `block` is the text to put above the prompt, empty for none.",
+  "request": {
+    "top_k": 3,
+    "token_budget": 600,
+    "bodies": "none",
+    "annotate": false,
+    "include_lessons": false,
+    "rerank": "none",
+    "llm_legs": "none"
+  },
+  "results": {
+    "uploads": [
+      {
+        "path": "src/uploads/retry.py",
+        "start_line": 1,
+        "end_line": 3,
+        "kind": "file_header",
+        "symbol": ""
+      },
+      {
+        "path": "src/uploads/retry.py",
+        "start_line": 6,
+        "end_line": 15,
+        "kind": "function",
+        "symbol": "uploads.retry::retry_upload"
+      },
+      {
+        "path": "src/uploads/retry.py",
+        "start_line": 18,
+        "end_line": 22,
+        "kind": "class_skeleton",
+        "symbol": "uploads.retry::BackoffPolicy"
+      },
+      {
+        "path": "src/uploads/client.py",
+        "start_line": 20,
+        "end_line": 23,
+        "kind": "function",
+        "symbol": "uploads.client::Client::put"
+      },
+      {
+        "path": "tests/test_retry.py",
+        "start_line": 8,
+        "end_line": 11,
+        "kind": "function",
+        "symbol": "tests.test_retry::test_retry_upload_backs_off"
+      },
+      {
+        "path": "docs/uploads.md",
+        "start_line": 1,
+        "end_line": 3,
+        "kind": "other",
+        "symbol": ""
+      }
+    ],
+    "store": [
+      {
+        "path": "src/store.py",
+        "start_line": 10,
+        "end_line": 300,
+        "kind": "class_skeleton",
+        "symbol": "store::Store"
+      },
+      {
+        "path": "src/store.py",
+        "start_line": 20,
+        "end_line": 40,
+        "kind": "function",
+        "symbol": "store::Store::fetch"
+      },
+      {
+        "path": "src/store.py",
+        "start_line": 50,
+        "end_line": 90,
+        "kind": "function",
+        "symbol": "store::Store::put_object"
+      },
+      {
+        "path": "src/cache.py",
+        "start_line": 5,
+        "end_line": 30,
+        "kind": "class_skeleton",
+        "symbol": "cache::Cache"
+      },
+      {
+        "path": "src/cache.py",
+        "start_line": 12,
+        "end_line": 20,
+        "kind": "function",
+        "symbol": "cache::Cache::evict"
+      }
+    ],
+    "paths": [
+      {
+        "path": "lib/codec/external/zlib/inflate.h",
+        "start_line": 20,
+        "end_line": 40,
+        "kind": "function",
+        "symbol": "inflate_init"
+      },
+      {
+        "path": "external/zlib/inflate.c",
+        "start_line": 100,
+        "end_line": 180,
+        "kind": "function",
+        "symbol": "inflate"
+      },
+      {
+        "path": "pyproject.toml",
+        "start_line": 1,
+        "end_line": 20,
+        "kind": "other",
+        "symbol": ""
+      },
+      {
+        "path": "test-data/unit/check-timeout.test",
+        "start_line": 1,
+        "end_line": 40,
+        "kind": "other",
+        "symbol": ""
+      },
+      {
+        "path": "test-data/unit/fixtures/builtins.pyi",
+        "start_line": 30,
+        "end_line": 60,
+        "kind": "class_skeleton",
+        "symbol": "dict"
+      },
+      {
+        "path": "pkg/test_data/timeout_case.py",
+        "start_line": 4,
+        "end_line": 12,
+        "kind": "function",
+        "symbol": "timeout_case"
+      },
+      {
+        "path": "internal/store/testdata/timeout_golden.go",
+        "start_line": 8,
+        "end_line": 20,
+        "kind": "function",
+        "symbol": "store.goldenTimeout"
+      },
+      {
+        "path": "src/external/billing/client.go",
+        "start_line": 12,
+        "end_line": 40,
+        "kind": "function",
+        "symbol": "billing.Connect"
+      },
+      {
+        "path": "services/vendor/views.py",
+        "start_line": 10,
+        "end_line": 48,
+        "kind": "class_skeleton",
+        "symbol": "views::InvoiceView"
+      },
+      {
+        "path": "src/pkg/external.py",
+        "start_line": 14,
+        "end_line": 30,
+        "kind": "function",
+        "symbol": "external::connect_external"
+      },
+      {
+        "path": "packages/core/pyproject.toml",
+        "start_line": 1,
+        "end_line": 20,
+        "kind": "other",
+        "symbol": ""
+      },
+      {
+        "path": "src/testdata.py",
+        "start_line": 5,
+        "end_line": 19,
+        "kind": "function",
+        "symbol": "testdata::load_rows"
+      }
+    ]
+  },
+  "cases": [
+    {
+      "name": "a short prompt sends nothing",
+      "prompt": "continue",
+      "query": null,
+      "block": ""
+    },
+    {
+      "name": "a short prompt inside whitespace sends nothing",
+      "prompt": "   fix it   \n",
+      "query": null,
+      "block": ""
+    },
+    {
+      "name": "a slash command sends nothing",
+      "prompt": "/compact the conversation now",
+      "query": null,
+      "block": ""
+    },
+    {
+      "name": "a host's notice that a background task ended sends nothing",
+      "prompt": "<task-notification>\n<task-id>b7</task-id>\n<status>completed</status>\n<summary>Background command \"Run the upload retry checks\" completed (exit code 0)</summary>\n</task-notification>",
+      "query": null,
+      "block": ""
+    },
+    {
+      "name": "thanks send nothing",
+      "prompt": "Thanks, that's all!",
+      "query": null,
+      "block": ""
+    },
+    {
+      "name": "a task over supplied source sends nothing",
+      "prompt": "Use only the provided source to say what retry_upload returns.",
+      "query": null,
+      "block": ""
+    },
+    {
+      "name": "a literal search sends nothing",
+      "prompt": "Find the exact error text 'upload failed permanently' in the repository",
+      "query": null,
+      "block": ""
+    },
+    {
+      "name": "a task about uncommitted work sends nothing",
+      "prompt": "Review my uncommitted changes to the retry module",
+      "query": null,
+      "block": ""
+    },
+    {
+      "name": "a question about history sends nothing",
+      "prompt": "Which commit introduced the backoff in retry_upload?",
+      "query": null,
+      "block": ""
+    },
+    {
+      "name": "a question about history inside a wrapper sends nothing",
+      "prompt": "<question>When did uploads start to retry three times?</question>\nReply with one line.",
+      "query": null,
+      "block": ""
+    },
+    {
+      "name": "where a named definition is: the plugin answers with the definition, not a block",
+      "prompt": "Where is retry_upload defined?",
+      "query": null,
+      "block": ""
+    },
+    {
+      "name": "who calls a named definition: the plugin answers with its callers",
+      "prompt": "Who calls uploads.retry::retry_upload?",
+      "query": null,
+      "block": ""
+    },
+    {
+      "name": "what changing a named definition affects: the plugin answers with its impact",
+      "prompt": "What would changing BackoffPolicy affect?",
+      "query": null,
+      "block": ""
+    },
+    {
+      "name": "what an unnamed change affects sends nothing",
+      "prompt": "What would this change affect in the upload path?",
+      "query": null,
+      "block": ""
+    },
+    {
+      "name": "a question about saved memory sends nothing",
+      "prompt": "Did we decide to cap the upload retries at three?",
+      "query": null,
+      "block": ""
+    },
+    {
+      "name": "a named lookup whose name is a credential sends nothing",
+      "prompt": "Where is ghp_0123456789abcdefghijABCDEFGHIJ defined?",
+      "query": null,
+      "block": ""
+    },
+    {
+      "name": "an issue is searched whole and gets its places to edit",
+      "prompt": "Uploads fail permanently after one bucket timeout\n\nWhen the bucket times out once, the upload is not retried: retry_upload gives up after the first TransientError instead of backing off. Expected: three attempts with exponential backoff between them.",
+      "query": "Uploads fail permanently after one bucket timeout When the bucket times out once, the upload is not retried: retry_upload gives up after the first TransientError instead of backing off. Expected: three attempts with exponential backoff between them.",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": "uploads"
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/uploads/retry.py:6-15 uploads.retry::retry_upload\n- src/uploads/retry.py:18-22 uploads.retry::BackoffPolicy\n- src/uploads/client.py:20-23 uploads.client::Client::put"
+    },
+    {
+      "name": "a sentence about the cause is printed only beside a pick that said high: an answer with no word gets the block alone",
+      "prompt": "Uploads fail permanently after one bucket timeout\n\nWhen the bucket times out once, the upload is not retried: retry_upload gives up after the first TransientError instead of backing off. Expected: three attempts with exponential backoff between them.",
+      "query": "Uploads fail permanently after one bucket timeout When the bucket times out once, the upload is not retried: retry_upload gives up after the first TransientError instead of backing off. Expected: three attempts with exponential backoff between them.",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": "uploads",
+        "pick_cause": "retry_upload returns after the first TransientError, so an upload is never tried again."
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/uploads/retry.py:6-15 uploads.retry::retry_upload\n- src/uploads/retry.py:18-22 uploads.retry::BackoffPolicy\n- src/uploads/client.py:20-23 uploads.client::Client::put"
+    },
+    {
+      "name": "a named lookup whose name is an article is a search",
+      "prompt": "Where is the defined retry policy for uploads kept?",
+      "query": "Where is the defined retry policy for uploads kept?",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": "uploads"
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/uploads/retry.py:6-15 uploads.retry::retry_upload\n- src/uploads/retry.py:18-22 uploads.retry::BackoffPolicy\n- src/uploads/client.py:20-23 uploads.client::Client::put"
+    },
+    {
+      "name": "the request inside a wrapper is searched, without the sentences that instruct the agent",
+      "prompt": "You are a coding agent working in a checkout.\n<issue>\nUploads fail permanently after one bucket timeout\n\nWhen the bucket times out once, the upload is not retried: retry_upload gives up after the first TransientError instead of backing off. Expected: three attempts with exponential backoff between them.\n</issue>\nDo not edit the tests. Reply with a JSON list of the files you changed.",
+      "query": "Uploads fail permanently after one bucket timeout When the bucket times out once, the upload is not retried: retry_upload gives up after the first TransientError instead of backing off. Expected: three attempts with exponential backoff between them.",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": "uploads"
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/uploads/retry.py:6-15 uploads.retry::retry_upload\n- src/uploads/retry.py:18-22 uploads.retry::BackoffPolicy\n- src/uploads/client.py:20-23 uploads.client::Client::put"
+    },
+    {
+      "name": "a card's request field is searched, and a test its other text names is a place",
+      "prompt": "repo: acme/uploads\nid: 4821\ntask: Uploads fail permanently after one bucket timeout. Do not modify tests/test_retry.py. The retry gives up after the first TransientError.",
+      "top_k": 5,
+      "query": "Uploads fail permanently after one bucket timeout. The retry gives up after the first TransientError.",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": "uploads"
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/uploads/retry.py:6-15 uploads.retry::retry_upload\n- src/uploads/retry.py:18-22 uploads.retry::BackoffPolicy\n- src/uploads/client.py:20-23 uploads.client::Client::put\n- tests/test_retry.py:8-11 tests.test_retry::test_retry_upload_backs_off"
+    },
+    {
+      "name": "a card's quoted value is searched without its quotes",
+      "prompt": "component: uploads\nissue: \"Retry gives up after the first TransientError, with no backoff\"",
+      "query": "Retry gives up after the first TransientError, with no backoff",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": "uploads"
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/uploads/retry.py:6-15 uploads.retry::retry_upload\n- src/uploads/retry.py:18-22 uploads.retry::BackoffPolicy\n- src/uploads/client.py:20-23 uploads.client::Client::put"
+    },
+    {
+      "name": "a card's block value is searched",
+      "prompt": "src/uploads/retry.py:\npriority: high\nproblem_statement: |\n  The retry gives up after the first TransientError.\n  Expected three attempts.",
+      "query": "The retry gives up after the first TransientError. Expected three attempts.",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": "uploads"
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/uploads/retry.py:6-15 uploads.retry::retry_upload\n- src/uploads/retry.py:18-22 uploads.retry::BackoffPolicy\n- src/uploads/client.py:20-23 uploads.client::Client::put"
+    },
+    {
+      "name": "instruction sentences are not searched, in any letter case",
+      "prompt": "The upload retry gives up too early. NEVER RUN the integration suite. End your reply with DONE. It should back off three times.",
+      "query": "The upload retry gives up too early. It should back off three times.",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": "uploads"
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/uploads/retry.py:6-15 uploads.retry::retry_upload\n- src/uploads/retry.py:18-22 uploads.retry::BackoffPolicy\n- src/uploads/client.py:20-23 uploads.client::Client::put"
+    },
+    {
+      "name": "a no-break space separates words and sentences as a space does",
+      "prompt": "The upload retry gives up too early. Do not edit the tests.  It should back off three times. ",
+      "query": "The upload retry gives up too early. It should back off three times.",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": "uploads"
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/uploads/retry.py:6-15 uploads.retry::retry_upload\n- src/uploads/retry.py:18-22 uploads.retry::BackoffPolicy\n- src/uploads/client.py:20-23 uploads.client::Client::put"
+    },
+    {
+      "name": "a line separator is white space",
+      "prompt": "The upload retry gives up too early. Do not edit the tests. It should back off three times.",
+      "query": "The upload retry gives up too early. It should back off three times.",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": "uploads"
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/uploads/retry.py:6-15 uploads.retry::retry_upload\n- src/uploads/retry.py:18-22 uploads.retry::BackoffPolicy\n- src/uploads/client.py:20-23 uploads.client::Client::put"
+    },
+    {
+      "name": "an unclosed wrapper tag is part of the text",
+      "prompt": "<task>The upload retry gives up after the first TransientError",
+      "query": "<task>The upload retry gives up after the first TransientError",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": "uploads"
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/uploads/retry.py:6-15 uploads.retry::retry_upload\n- src/uploads/retry.py:18-22 uploads.retry::BackoffPolicy\n- src/uploads/client.py:20-23 uploads.client::Client::put"
+    },
+    {
+      "name": "a wrapper too short to be a request is not one",
+      "prompt": "<task>fix it</task> in the upload retry, which gives up too early",
+      "query": "<task>fix it</task> in the upload retry, which gives up too early",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": "uploads"
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/uploads/retry.py:6-15 uploads.retry::retry_upload\n- src/uploads/retry.py:18-22 uploads.retry::BackoffPolicy\n- src/uploads/client.py:20-23 uploads.client::Client::put"
+    },
+    {
+      "name": "the headings of a filled-in form and its empty fields are not searched",
+      "prompt": "Uploads fail permanently after one bucket timeout\n\n### What happened\n\n```python\n# the second attempt never starts\nretry_upload(bucket, attempts=3)\n```\n\n### Settings file\n\n_No response_\n\n### Command used\n\n```shell\nuploader --retries 3 archive.tar\n```\n\n### Expected outcome\n\nThree attempts with exponential backoff between them",
+      "query": "Uploads fail permanently after one bucket timeout ```python # the second attempt never starts retry_upload(bucket, attempts=3) ``` ```shell uploader --retries 3 archive.tar ``` Three attempts with exponential backoff between them",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": "uploads"
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/uploads/retry.py:6-15 uploads.retry::retry_upload\n- src/uploads/retry.py:18-22 uploads.retry::BackoffPolicy\n- src/uploads/client.py:20-23 uploads.client::Client::put"
+    },
+    {
+      "name": "two headings do not make a form",
+      "prompt": "## Problem\nThe upload retry gives up after the first TransientError\n## Expected\nThree attempts with backoff between them",
+      "query": "## Problem The upload retry gives up after the first TransientError ## Expected Three attempts with backoff between them",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": "uploads"
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/uploads/retry.py:6-15 uploads.retry::retry_upload\n- src/uploads/retry.py:18-22 uploads.retry::BackoffPolicy\n- src/uploads/client.py:20-23 uploads.client::Client::put"
+    },
+    {
+      "name": "a form that leaves under 12 characters is searched as written",
+      "prompt": "### Summary\n\nretry fails\n\n### Steps taken\n\n_No response_\n\n### Component\n\n_No response_",
+      "query": "### Summary retry fails ### Steps taken _No response_ ### Component _No response_",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": "uploads"
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/uploads/retry.py:6-15 uploads.retry::retry_upload\n- src/uploads/retry.py:18-22 uploads.retry::BackoffPolicy\n- src/uploads/client.py:20-23 uploads.client::Client::put"
+    },
+    {
+      "name": "a form that leaves one word is searched as written",
+      "prompt": "### Summary\n\nsrc/uploads/retry.py\n\n### Steps taken\n\n_No response_\n\n### Component\n\n_No response_",
+      "query": "### Summary src/uploads/retry.py ### Steps taken _No response_ ### Component _No response_",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": "uploads"
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/uploads/retry.py:6-15 uploads.retry::retry_upload\n- src/uploads/retry.py:18-22 uploads.retry::BackoffPolicy\n- src/uploads/client.py:20-23 uploads.client::Client::put"
+    },
+    {
+      "name": "credentials are replaced before the text is sent",
+      "prompt": "Login to https://deploy:s3cr3t@git.example.com/acme/uploads fails in retry_upload. The client sends Authorization: Bearer abc.def-123 and \"api_key\": \"sk-live-123\", AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG and password = 'hunter2'; the token ghp_0123456789abcdefghijABCDEFGHIJ and the key ASIAIOSFODNN7EXAMPLE leak into the logs.",
+      "query": "Login to https://[redacted]@git.example.com/acme/uploads fails in retry_upload. The client sends Authorization: Bearer [redacted] and \"api_key\": \"[redacted]\", AWS_SECRET_ACCESS_KEY=[redacted] and password = '[redacted]'; the token [redacted] and the key [redacted] leak into the logs.",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": "uploads"
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/uploads/retry.py:6-15 uploads.retry::retry_upload\n- src/uploads/retry.py:18-22 uploads.retry::BackoffPolicy\n- src/uploads/client.py:20-23 uploads.client::Client::put"
+    },
+    {
+      "name": "a signed token and basic credentials are replaced",
+      "prompt": "retry_upload logs eyJhbGciOiJIUzI1NiIsImtpZCI6ImsxIn0.eyJzdWIiOiJib3QiLCJvcmciOiJhY21lIn0.c2lnbmF0dXJlLWJ5dGVz-_x and the header Authorization: Basic ZGVwbG95OnMzY3IzdA== on every retry; xoxb-123456789012-abcdefghij is the chat token.",
+      "query": "retry_upload logs [redacted] and the header Authorization: Basic [redacted] on every retry; [redacted] is the chat token.",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": "uploads"
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/uploads/retry.py:6-15 uploads.retry::retry_upload\n- src/uploads/retry.py:18-22 uploads.retry::BackoffPolicy\n- src/uploads/client.py:20-23 uploads.client::Client::put"
+    },
+    {
+      "name": "a private key is replaced to its end marker",
+      "prompt": "The upload signer fails with this key:\n-----BEGIN TEST PRIVATE KEY-----\nMIIEowIBAAKCAQEAxyz\nabc123\n-----END TEST PRIVATE KEY-----\nretry_upload then gives up.",
+      "query": "The upload signer fails with this key: [redacted private key] retry_upload then gives up.",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": "uploads"
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/uploads/retry.py:6-15 uploads.retry::retry_upload\n- src/uploads/retry.py:18-22 uploads.retry::BackoffPolicy\n- src/uploads/client.py:20-23 uploads.client::Client::put"
+    },
+    {
+      "name": "an unfinished private key is replaced to the end of the text",
+      "prompt": "The upload signer fails in retry_upload with this key:\n-----BEGIN EXAMPLE PRIVATE KEY-----\nMIIEowIBAAKCAQEAxyz",
+      "query": "The upload signer fails in retry_upload with this key: [redacted private key]",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": "uploads"
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/uploads/retry.py:6-15 uploads.retry::retry_upload\n- src/uploads/retry.py:18-22 uploads.retry::BackoffPolicy\n- src/uploads/client.py:20-23 uploads.client::Client::put"
+    },
+    {
+      "name": "a long text is cut at 2,000 characters",
+      "prompt": "retry_upload gives up after the first TransientError.",
+      "pad": [" The bucket timed out again", 120],
+      "query": "retry_upload gives up after the first TransientError. The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again Th",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": "uploads"
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/uploads/retry.py:6-15 uploads.retry::retry_upload\n- src/uploads/retry.py:18-22 uploads.retry::BackoffPolicy\n- src/uploads/client.py:20-23 uploads.client::Client::put"
+    },
+    {
+      "name": "a credential across the cut is replaced whole",
+      "prompt": "retry_upload gives up after the first TransientError.",
+      "pad": [" The bucket timed out again", 71],
+      "tail": " and password=correct-horse-battery-staple-correct-horse-battery-staple was logged.",
+      "query": "retry_upload gives up after the first TransientError. The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again and password=[redacted] was l",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": "uploads"
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/uploads/retry.py:6-15 uploads.retry::retry_upload\n- src/uploads/retry.py:18-22 uploads.retry::BackoffPolicy\n- src/uploads/client.py:20-23 uploads.client::Client::put"
+    },
+    {
+      "name": "a text past the scanned head with no credential is cut the same",
+      "prompt": "retry_upload gives up after the first TransientError.",
+      "pad": [" The bucket timed out again", 800],
+      "query": "retry_upload gives up after the first TransientError. The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again Th",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": "uploads"
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/uploads/retry.py:6-15 uploads.retry::retry_upload\n- src/uploads/retry.py:18-22 uploads.retry::BackoffPolicy\n- src/uploads/client.py:20-23 uploads.client::Client::put"
+    },
+    {
+      "name": "a text past the scanned head with a credential in it is scanned further",
+      "prompt": "retry_upload gives up after the first TransientError with secret=abcdefghijklmnopqrstuvwxyz0123456789.",
+      "pad": [" The bucket timed out again", 800],
+      "tail": " token=abcdefghijklmnopqrstuvwxyz",
+      "query": "retry_upload gives up after the first TransientError with secret=[redacted] The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The bucket timed out again The buc",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": "uploads"
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/uploads/retry.py:6-15 uploads.retry::retry_upload\n- src/uploads/retry.py:18-22 uploads.retry::BackoffPolicy\n- src/uploads/client.py:20-23 uploads.client::Client::put"
+    },
+    {
+      "name": "a text with a credential in each scanned window is cut at 2,000 characters",
+      "prompt": "retry_upload gives up after the first TransientError.",
+      "pad": [" The bucket timed out again with secret=abcdefghijklmnopqrstuvwxyz0123456789", 1500],
+      "query": "retry_upload gives up after the first TransientError. The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redacted] The bucket timed out again with secret=[redact",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": "uploads"
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/uploads/retry.py:6-15 uploads.retry::retry_upload\n- src/uploads/retry.py:18-22 uploads.retry::BackoffPolicy\n- src/uploads/client.py:20-23 uploads.client::Client::put"
+    },
+    {
+      "name": "an abstaining answer sends nothing",
+      "prompt": "Uploads fail permanently after one bucket timeout\n\nWhen the bucket times out once, the upload is not retried: retry_upload gives up after the first TransientError instead of backing off. Expected: three attempts with exponential backoff between them.",
+      "query": "Uploads fail permanently after one bucket timeout When the bucket times out once, the upload is not retried: retry_upload gives up after the first TransientError instead of backing off. Expected: three attempts with exponential backoff between them.",
+      "reply": {
+        "abstain": true,
+        "retrieval_risk": "abstain",
+        "retrieval_confidence": 0.82,
+        "results": "uploads"
+      },
+      "block": ""
+    },
+    {
+      "name": "a medium-risk answer sends nothing",
+      "prompt": "Uploads fail permanently after one bucket timeout\n\nWhen the bucket times out once, the upload is not retried: retry_upload gives up after the first TransientError instead of backing off. Expected: three attempts with exponential backoff between them.",
+      "query": "Uploads fail permanently after one bucket timeout When the bucket times out once, the upload is not retried: retry_upload gives up after the first TransientError instead of backing off. Expected: three attempts with exponential backoff between them.",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "medium",
+        "retrieval_confidence": 0.5,
+        "results": "uploads"
+      },
+      "block": ""
+    },
+    {
+      "name": "a high-risk answer sends nothing",
+      "prompt": "Uploads fail permanently after one bucket timeout\n\nWhen the bucket times out once, the upload is not retried: retry_upload gives up after the first TransientError instead of backing off. Expected: three attempts with exponential backoff between them.",
+      "query": "Uploads fail permanently after one bucket timeout When the bucket times out once, the upload is not retried: retry_upload gives up after the first TransientError instead of backing off. Expected: three attempts with exponential backoff between them.",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "high",
+        "retrieval_confidence": 0.2,
+        "results": "uploads"
+      },
+      "block": ""
+    },
+    {
+      "name": "an answer with no results sends nothing",
+      "prompt": "Uploads fail permanently after one bucket timeout\n\nWhen the bucket times out once, the upload is not retried: retry_upload gives up after the first TransientError instead of backing off. Expected: three attempts with exponential backoff between them.",
+      "query": "Uploads fail permanently after one bucket timeout When the bucket times out once, the upload is not retried: retry_upload gives up after the first TransientError instead of backing off. Expected: three attempts with exponential backoff between them.",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": []
+      },
+      "block": ""
+    },
+    {
+      "name": "an answer with no risk label sends nothing",
+      "prompt": "Uploads fail permanently after one bucket timeout\n\nWhen the bucket times out once, the upload is not retried: retry_upload gives up after the first TransientError instead of backing off. Expected: three attempts with exponential backoff between them.",
+      "query": "Uploads fail permanently after one bucket timeout When the bucket times out once, the upload is not retried: retry_upload gives up after the first TransientError instead of backing off. Expected: three attempts with exponential backoff between them.",
+      "reply": {
+        "abstain": false,
+        "results": "uploads"
+      },
+      "block": ""
+    },
+    {
+      "name": "a failed request sends nothing",
+      "prompt": "Uploads fail permanently after one bucket timeout\n\nWhen the bucket times out once, the upload is not retried: retry_upload gives up after the first TransientError instead of backing off. Expected: three attempts with exponential backoff between them.",
+      "query": "Uploads fail permanently after one bucket timeout When the bucket times out once, the upload is not retried: retry_upload gives up after the first TransientError instead of backing off. Expected: three attempts with exponential backoff between them.",
+      "reply": null,
+      "block": ""
+    },
+    {
+      "name": "a prompt that asks for tests keeps the tests and module-level code",
+      "prompt": "Add a regression test for retry_upload giving up after the first TransientError",
+      "top_k": 5,
+      "query": "Add a regression test for retry_upload giving up after the first TransientError",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": [
+          {
+            "path": "src/uploads/retry.py",
+            "start_line": 1,
+            "end_line": 3,
+            "kind": "file_header",
+            "symbol": ""
+          },
+          {
+            "path": "src/uploads/retry.py",
+            "start_line": 6,
+            "end_line": 15,
+            "kind": "function",
+            "symbol": "uploads.retry::retry_upload"
+          },
+          {
+            "path": "src/uploads/retry.py",
+            "start_line": 18,
+            "end_line": 22,
+            "kind": "class_skeleton",
+            "symbol": "uploads.retry::BackoffPolicy"
+          },
+          {
+            "path": "src/uploads/client.py",
+            "start_line": 20,
+            "end_line": 23,
+            "kind": "function",
+            "symbol": "uploads.client::Client::put"
+          },
+          {
+            "path": "tests/test_retry.py",
+            "start_line": 8,
+            "end_line": 11,
+            "kind": "function",
+            "symbol": "tests.test_retry::test_retry_upload_backs_off"
+          },
+          {
+            "path": "docs/uploads.md",
+            "start_line": 1,
+            "end_line": 3,
+            "kind": "other",
+            "symbol": ""
+          },
+          {
+            "path": "tests/conftest.py",
+            "start_line": 1,
+            "end_line": 9,
+            "kind": "other",
+            "symbol": ""
+          },
+          {
+            "path": "src/uploads/settings.py",
+            "start_line": 1,
+            "end_line": 4,
+            "kind": "other",
+            "symbol": ""
+          }
+        ]
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/uploads/retry.py:6-15 uploads.retry::retry_upload\n- src/uploads/retry.py:18-22 uploads.retry::BackoffPolicy\n- src/uploads/client.py:20-23 uploads.client::Client::put\n- tests/test_retry.py:8-11 tests.test_retry::test_retry_upload_backs_off\n- tests/conftest.py:1-9"
+    },
+    {
+      "name": "a prompt that asks for documentation keeps the documents",
+      "prompt": "Update the documentation for the upload retry default",
+      "query": "Update the documentation for the upload retry default",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": [
+          {
+            "path": "docs/uploads.md",
+            "start_line": 1,
+            "end_line": 3,
+            "kind": "other",
+            "symbol": ""
+          },
+          {
+            "path": "src/uploads/retry.py",
+            "start_line": 1,
+            "end_line": 3,
+            "kind": "file_header",
+            "symbol": ""
+          },
+          {
+            "path": "src/uploads/retry.py",
+            "start_line": 6,
+            "end_line": 15,
+            "kind": "function",
+            "symbol": "uploads.retry::retry_upload"
+          },
+          {
+            "path": "src/uploads/retry.py",
+            "start_line": 18,
+            "end_line": 22,
+            "kind": "class_skeleton",
+            "symbol": "uploads.retry::BackoffPolicy"
+          },
+          {
+            "path": "README.md",
+            "start_line": 10,
+            "end_line": 30,
+            "kind": "other",
+            "symbol": ""
+          }
+        ]
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- docs/uploads.md:1-3\n- src/uploads/retry.py:6-15 uploads.retry::retry_upload\n- src/uploads/retry.py:18-22 uploads.retry::BackoffPolicy"
+    },
+    {
+      "name": "a document the prompt names by a tail of its path is a place",
+      "prompt": "The page other/howto/retry.rst says uploads retry five times, but retry_upload stops at three",
+      "query": "The page other/howto/retry.rst says uploads retry five times, but retry_upload stops at three",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": [
+          {
+            "path": "docs/howto/retry.rst",
+            "start_line": 40,
+            "end_line": 52,
+            "kind": "other",
+            "symbol": ""
+          },
+          {
+            "path": "docs/howto/index.rst",
+            "start_line": 1,
+            "end_line": 9,
+            "kind": "other",
+            "symbol": ""
+          },
+          {
+            "path": "src/uploads/retry.py",
+            "start_line": 6,
+            "end_line": 15,
+            "kind": "function",
+            "symbol": "uploads.retry::retry_upload"
+          },
+          {
+            "path": "src/uploads/retry.py",
+            "start_line": 18,
+            "end_line": 22,
+            "kind": "class_skeleton",
+            "symbol": "uploads.retry::BackoffPolicy"
+          }
+        ]
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- docs/howto/retry.rst:40-52\n- src/uploads/retry.py:6-15 uploads.retry::retry_upload\n- src/uploads/retry.py:18-22 uploads.retry::BackoffPolicy"
+    },
+    {
+      "name": "a camel-case name that holds a test word asks for tests",
+      "prompt": "What does TestClient send first in the upload handshake?",
+      "query": "What does TestClient send first in the upload handshake?",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": [
+          {
+            "path": "tests/client.py",
+            "start_line": 4,
+            "end_line": 30,
+            "kind": "class_skeleton",
+            "symbol": "tests.client::TestClient"
+          },
+          {
+            "path": "src/uploads/retry.py",
+            "start_line": 6,
+            "end_line": 15,
+            "kind": "function",
+            "symbol": "uploads.retry::retry_upload"
+          },
+          {
+            "path": "src/uploads/retry.py",
+            "start_line": 18,
+            "end_line": 22,
+            "kind": "class_skeleton",
+            "symbol": "uploads.retry::BackoffPolicy"
+          }
+        ]
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- tests/client.py:4-30 tests.client::TestClient\n- src/uploads/retry.py:6-15 uploads.retry::retry_upload\n- src/uploads/retry.py:18-22 uploads.retry::BackoffPolicy"
+    },
+    {
+      "name": "an upper-case run gives its last letter to the word that follows it",
+      "prompt": "Why does HTTPTestServer2 drop the first request of a keep-alive connection?",
+      "query": "Why does HTTPTestServer2 drop the first request of a keep-alive connection?",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": [
+          {
+            "path": "tests/http_server.py",
+            "start_line": 4,
+            "end_line": 30,
+            "kind": "class_skeleton",
+            "symbol": "tests.http_server::HTTPTestServer2"
+          },
+          {
+            "path": "src/uploads/retry.py",
+            "start_line": 6,
+            "end_line": 15,
+            "kind": "function",
+            "symbol": "uploads.retry::retry_upload"
+          },
+          {
+            "path": "src/uploads/retry.py",
+            "start_line": 18,
+            "end_line": 22,
+            "kind": "class_skeleton",
+            "symbol": "uploads.retry::BackoffPolicy"
+          }
+        ]
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- tests/http_server.py:4-30 tests.http_server::HTTPTestServer2\n- src/uploads/retry.py:6-15 uploads.retry::retry_upload\n- src/uploads/retry.py:18-22 uploads.retry::BackoffPolicy"
+    },
+    {
+      "name": "a word that only starts like a test word asks for nothing",
+      "prompt": "Why does the TESTIFY2x handler and the CIrcuit breaker drop the first request?",
+      "query": "Why does the TESTIFY2x handler and the CIrcuit breaker drop the first request?",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": [
+          {
+            "path": "tests/http_server.py",
+            "start_line": 4,
+            "end_line": 30,
+            "kind": "class_skeleton",
+            "symbol": "tests.http_server::Handler"
+          },
+          {
+            "path": "src/uploads/retry.py",
+            "start_line": 6,
+            "end_line": 15,
+            "kind": "function",
+            "symbol": "uploads.retry::retry_upload"
+          },
+          {
+            "path": "src/uploads/retry.py",
+            "start_line": 18,
+            "end_line": 22,
+            "kind": "class_skeleton",
+            "symbol": "uploads.retry::BackoffPolicy"
+          }
+        ]
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/uploads/retry.py:6-15 uploads.retry::retry_upload\n- src/uploads/retry.py:18-22 uploads.retry::BackoffPolicy"
+    },
+    {
+      "name": "only the opening of a long text can ask for tests",
+      "prompt": "The upload path drops objects when the bucket answers slowly and the caller cancels. Steps: create a bucket, start a multipart upload, pause the network, resume it, cancel the caller, inspect the object listing, compare checksums, read the server log, count the parts, list the pending uploads, abort them, retry the whole transfer, measure the elapsed time, note the memory use, restart the worker, watch the queue drain, and finally run the regression test for the retry.",
+      "top_k": 5,
+      "query": "The upload path drops objects when the bucket answers slowly and the caller cancels. Steps: create a bucket, start a multipart upload, pause the network, resume it, cancel the caller, inspect the object listing, compare checksums, read the server log, count the parts, list the pending uploads, abort them, retry the whole transfer, measure the elapsed time, note the memory use, restart the worker, watch the queue drain, and finally run the regression test for the retry.",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": "uploads"
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/uploads/retry.py:6-15 uploads.retry::retry_upload\n- src/uploads/retry.py:18-22 uploads.retry::BackoffPolicy\n- src/uploads/client.py:20-23 uploads.client::Client::put"
+    },
+    {
+      "name": "files a fix is not made in are places only when named",
+      "prompt": "The index on uploads is missing; migrations/0002_add_index.py should have added it",
+      "top_k": 5,
+      "query": "The index on uploads is missing; migrations/0002_add_index.py should have added it",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": [
+          {
+            "path": "app/migrations/0001_initial.py",
+            "start_line": 1,
+            "end_line": 20,
+            "kind": "class_skeleton",
+            "symbol": "Migration"
+          },
+          {
+            "path": "app/migrations/0002_add_index.py",
+            "start_line": 1,
+            "end_line": 20,
+            "kind": "class_skeleton",
+            "symbol": "Migration"
+          },
+          {
+            "path": "setup.py",
+            "start_line": 1,
+            "end_line": 30,
+            "kind": "function",
+            "symbol": "setup"
+          },
+          {
+            "path": "extern/zlib/inflate.c",
+            "start_line": 100,
+            "end_line": 180,
+            "kind": "function",
+            "symbol": "inflate"
+          },
+          {
+            "path": "release/notes.py",
+            "start_line": 1,
+            "end_line": 5,
+            "kind": "function",
+            "symbol": "notes"
+          },
+          {
+            "path": "CHANGES",
+            "start_line": 1,
+            "end_line": 12,
+            "kind": "other",
+            "symbol": ""
+          },
+          {
+            "path": "app/migrations/state.py",
+            "start_line": 30,
+            "end_line": 60,
+            "kind": "function",
+            "symbol": "state::apply"
+          }
+        ]
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- app/migrations/0002_add_index.py:1-20 Migration\n- app/migrations/state.py:30-60 state::apply"
+    },
+    {
+      "name": "test data, a C or C++ file of a library under an external directory and the top-level pyproject.toml are not places, and other code under an external or vendor directory is",
+      "prompt": "load_rows reads the upload timeout from the wrong place",
+      "top_k": 5,
+      "query": "load_rows reads the upload timeout from the wrong place",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": "paths"
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/external/billing/client.go:12-40 billing.Connect\n- services/vendor/views.py:10-48 views::InvoiceView\n- src/pkg/external.py:14-30 external::connect_external\n- packages/core/pyproject.toml:1-20\n- src/testdata.py:5-19 testdata::load_rows"
+    },
+    {
+      "name": "a prompt that asks for tests keeps test data, and no C or C++ library file under an external directory that is not a test, nor the top-level pyproject.toml",
+      "prompt": "Add a regression test for load_rows reading the upload timeout",
+      "top_k": 5,
+      "query": "Add a regression test for load_rows reading the upload timeout",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": "paths"
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- test-data/unit/check-timeout.test:1-40\n- test-data/unit/fixtures/builtins.pyi:30-60 dict\n- pkg/test_data/timeout_case.py:4-12 timeout_case\n- internal/store/testdata/timeout_golden.go:8-20 store.goldenTimeout\n- src/external/billing/client.go:12-40 billing.Connect"
+    },
+    {
+      "name": "a file the index reads as text is a place whatever its kind, and source is held to definitions",
+      "prompt": "The deploy sets the wrong upload timeout for the worker",
+      "top_k": 5,
+      "query": "The deploy sets the wrong upload timeout for the worker",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": [
+          {
+            "path": "deploy/values.yaml",
+            "start_line": 12,
+            "end_line": 40,
+            "kind": "other",
+            "symbol": ""
+          },
+          {
+            "path": "src/uploads/settings.py",
+            "start_line": 1,
+            "end_line": 6,
+            "kind": "other",
+            "symbol": ""
+          },
+          {
+            "path": "src/uploads/settings.py",
+            "start_line": 1,
+            "end_line": 2,
+            "kind": "file_header",
+            "symbol": ""
+          },
+          {
+            "path": "docs/requirements.txt",
+            "start_line": 1,
+            "end_line": 4,
+            "kind": "other",
+            "symbol": ""
+          },
+          {
+            "path": "docs/notes.txt",
+            "start_line": 1,
+            "end_line": 4,
+            "kind": "other",
+            "symbol": ""
+          },
+          {
+            "path": "web/Upload.vue",
+            "start_line": 20,
+            "end_line": 60,
+            "kind": "other",
+            "symbol": ""
+          },
+          {
+            "path": "src/uploads/worker.ts",
+            "start_line": 8,
+            "end_line": 30,
+            "kind": "function",
+            "symbol": "startWorker"
+          }
+        ]
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- deploy/values.yaml:12-40\n- docs/requirements.txt:1-4\n- web/Upload.vue:20-60\n- src/uploads/worker.ts:8-30 startWorker"
+    },
+    {
+      "name": "in C#, PHP, Kotlin, Swift and Scala source every unit is a place but the file's leading comments and imports, a class's head and fields included",
+      "prompt": "The upload client sends the wrong storage class",
+      "top_k": 5,
+      "query": "The upload client sends the wrong storage class",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": [
+          {
+            "path": "src/Upload/S3Uploader.cs",
+            "start_line": 1,
+            "end_line": 4,
+            "kind": "file_header",
+            "symbol": ""
+          },
+          {
+            "path": "src/Upload/S3Uploader.cs",
+            "start_line": 5,
+            "end_line": 7,
+            "kind": "other",
+            "symbol": ""
+          },
+          {
+            "path": "src/Upload/S3Uploader.cs",
+            "start_line": 9,
+            "end_line": 12,
+            "kind": "function",
+            "symbol": "Upload.S3Uploader.Put"
+          },
+          {
+            "path": "src/Upload/S3Uploader.php",
+            "start_line": 1,
+            "end_line": 4,
+            "kind": "file_header",
+            "symbol": ""
+          },
+          {
+            "path": "app/src/main/kotlin/S3Uploader.kt",
+            "start_line": 1,
+            "end_line": 4,
+            "kind": "file_header",
+            "symbol": ""
+          },
+          {
+            "path": "scripts/upload.main.kts",
+            "start_line": 1,
+            "end_line": 4,
+            "kind": "file_header",
+            "symbol": ""
+          },
+          {
+            "path": "Sources/Upload/S3Uploader.swift",
+            "start_line": 1,
+            "end_line": 2,
+            "kind": "file_header",
+            "symbol": ""
+          },
+          {
+            "path": "app/src/main/scala/S3Uploader.scala",
+            "start_line": 1,
+            "end_line": 4,
+            "kind": "file_header",
+            "symbol": ""
+          },
+          {
+            "path": "scripts/upload.sc",
+            "start_line": 1,
+            "end_line": 2,
+            "kind": "file_header",
+            "symbol": ""
+          },
+          {
+            "path": "src/Upload/S3Uploader.php",
+            "start_line": 5,
+            "end_line": 7,
+            "kind": "other",
+            "symbol": ""
+          },
+          {
+            "path": "app/src/main/kotlin/S3Uploader.kt",
+            "start_line": 5,
+            "end_line": 6,
+            "kind": "other",
+            "symbol": ""
+          },
+          {
+            "path": "app/src/main/scala/S3Uploader.scala",
+            "start_line": 5,
+            "end_line": 7,
+            "kind": "other",
+            "symbol": ""
+          },
+          {
+            "path": "Sources/Upload/StorageClass.swift",
+            "start_line": 1,
+            "end_line": 40,
+            "kind": "other",
+            "symbol": ""
+          }
+        ]
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/Upload/S3Uploader.cs:5-7\n- src/Upload/S3Uploader.cs:9-12 Upload.S3Uploader.Put\n- src/Upload/S3Uploader.php:5-7\n- app/src/main/kotlin/S3Uploader.kt:5-6\n- app/src/main/scala/S3Uploader.scala:5-7"
+    },
+    {
+      "name": "an accepted answer with no place sends nothing",
+      "prompt": "Uploads fail permanently after one bucket timeout\n\nWhen the bucket times out once, the upload is not retried: retry_upload gives up after the first TransientError instead of backing off. Expected: three attempts with exponential backoff between them.",
+      "query": "Uploads fail permanently after one bucket timeout When the bucket times out once, the upload is not retried: retry_upload gives up after the first TransientError instead of backing off. Expected: three attempts with exponential backoff between them.",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": [
+          {
+            "path": "src/uploads/retry.py",
+            "start_line": 1,
+            "end_line": 3,
+            "kind": "file_header",
+            "symbol": ""
+          },
+          {
+            "path": "tests/test_retry.py",
+            "start_line": 8,
+            "end_line": 11,
+            "kind": "function",
+            "symbol": "tests.test_retry::test_retry_upload_backs_off"
+          },
+          {
+            "path": "docs/uploads.md",
+            "start_line": 1,
+            "end_line": 3,
+            "kind": "other",
+            "symbol": ""
+          },
+          {
+            "path": "",
+            "start_line": 1,
+            "end_line": 2,
+            "kind": "function",
+            "symbol": "nowhere"
+          }
+        ]
+      },
+      "block": ""
+    },
+    {
+      "name": "a class and its methods send the method the prompt names",
+      "prompt": "Store.put_object writes the object twice when the cache evicts during the call",
+      "query": "Store.put_object writes the object twice when the cache evicts during the call",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": "store"
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/store.py:50-90 store::Store::put_object\n- src/cache.py:5-30 cache::Cache"
+    },
+    {
+      "name": "a long class the prompt names gives way to the first method inside it",
+      "prompt": "The Store keeps stale objects after a failed write",
+      "query": "The Store keeps stale objects after a failed write",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": "store"
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/store.py:20-40 store::Store::fetch\n- src/cache.py:5-30 cache::Cache"
+    },
+    {
+      "name": "a short class the prompt names is sent itself",
+      "prompt": "The Cache grows without bound under load",
+      "query": "The Cache grows without bound under load",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": "store"
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/store.py:20-40 store::Store::fetch\n- src/cache.py:5-30 cache::Cache"
+    },
+    {
+      "name": "with no name in the prompt the first ranked of a class and its methods is sent",
+      "prompt": "objects are written twice when memory runs low",
+      "query": "objects are written twice when memory runs low",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": [
+          {
+            "path": "src/cache.py",
+            "start_line": 12,
+            "end_line": 20,
+            "kind": "function",
+            "symbol": "cache::Cache::evict"
+          },
+          {
+            "path": "src/cache.py",
+            "start_line": 5,
+            "end_line": 30,
+            "kind": "class_skeleton",
+            "symbol": "cache::Cache"
+          },
+          {
+            "path": "src/store.py",
+            "start_line": 20,
+            "end_line": 40,
+            "kind": "function",
+            "symbol": "store::Store::fetch"
+          },
+          {
+            "path": "src/store.py",
+            "start_line": 10,
+            "end_line": 300,
+            "kind": "class_skeleton",
+            "symbol": "store::Store"
+          },
+          {
+            "path": "src/store.py",
+            "start_line": 50,
+            "end_line": 90,
+            "kind": "function",
+            "symbol": "store::Store::put_object"
+          }
+        ]
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/cache.py:12-20 cache::Cache::evict\n- src/store.py:20-40 store::Store::fetch"
+    },
+    {
+      "name": "two named methods of one class are both sent, and a range inside one of them is not",
+      "prompt": "fetch and put_object disagree about the key: Store.fetch strips the prefix and put_object does not",
+      "query": "fetch and put_object disagree about the key: Store.fetch strips the prefix and put_object does not",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": [
+          {
+            "path": "src/store.py",
+            "start_line": 10,
+            "end_line": 300,
+            "kind": "class_skeleton",
+            "symbol": "store::Store"
+          },
+          {
+            "path": "src/store.py",
+            "start_line": 20,
+            "end_line": 40,
+            "kind": "function",
+            "symbol": "store::Store::fetch"
+          },
+          {
+            "path": "src/store.py",
+            "start_line": 50,
+            "end_line": 90,
+            "kind": "function",
+            "symbol": "store::Store::put_object"
+          },
+          {
+            "path": "src/cache.py",
+            "start_line": 5,
+            "end_line": 30,
+            "kind": "class_skeleton",
+            "symbol": "cache::Cache"
+          },
+          {
+            "path": "src/cache.py",
+            "start_line": 12,
+            "end_line": 20,
+            "kind": "function",
+            "symbol": "cache::Cache::evict"
+          },
+          {
+            "path": "src/store.py",
+            "start_line": 25,
+            "end_line": 30,
+            "kind": "function",
+            "symbol": "store::Store::fetch::normalize"
+          }
+        ]
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/store.py:20-40 store::Store::fetch\n- src/store.py:50-90 store::Store::put_object\n- src/cache.py:5-30 cache::Cache"
+    },
+    {
+      "name": "a name under four characters names no definition",
+      "prompt": "Repo.put loses the prefix that get keeps for the same key",
+      "query": "Repo.put loses the prefix that get keeps for the same key",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": [
+          {
+            "path": "src/repo.py",
+            "start_line": 10,
+            "end_line": 300,
+            "kind": "class_skeleton",
+            "symbol": "repo::Repo"
+          },
+          {
+            "path": "src/repo.py",
+            "start_line": 50,
+            "end_line": 90,
+            "kind": "function",
+            "symbol": "repo::Repo::put"
+          },
+          {
+            "path": "src/repo.py",
+            "start_line": 20,
+            "end_line": 40,
+            "kind": "function",
+            "symbol": "repo::Repo::get"
+          }
+        ]
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/repo.py:50-90 repo::Repo::put"
+    },
+    {
+      "name": "ranges that overlap without one holding the other are each sent",
+      "prompt": "the parser reads past the end of the buffer on a short record",
+      "query": "the parser reads past the end of the buffer on a short record",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": [
+          {
+            "path": "src/parser.c",
+            "start_line": 10,
+            "end_line": 60,
+            "kind": "function",
+            "symbol": "parse_record"
+          },
+          {
+            "path": "src/parser.c",
+            "start_line": 40,
+            "end_line": 90,
+            "kind": "function",
+            "symbol": "parse_tail"
+          },
+          {
+            "path": "src/parser.c",
+            "start_line": 45,
+            "end_line": 55,
+            "kind": "function",
+            "symbol": "read_len"
+          }
+        ]
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/parser.c:10-60 parse_record\n- src/parser.c:40-90 parse_tail"
+    },
+    {
+      "name": "the first place is one of the first-ranked file, also when its class is sent as a method ranked below another file",
+      "prompt": "objects are written twice when memory runs low",
+      "query": "objects are written twice when memory runs low",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": [
+          {
+            "path": "src/store.py",
+            "start_line": 10,
+            "end_line": 300,
+            "kind": "class_skeleton",
+            "symbol": "store::Store"
+          },
+          {
+            "path": "src/cache.py",
+            "start_line": 12,
+            "end_line": 20,
+            "kind": "function",
+            "symbol": "cache::Cache::evict"
+          },
+          {
+            "path": "src/store.py",
+            "start_line": 50,
+            "end_line": 90,
+            "kind": "function",
+            "symbol": "store::Store::put_object"
+          }
+        ]
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/store.py:50-90 store::Store::put_object\n- src/cache.py:12-20 cache::Cache::evict"
+    },
+    {
+      "name": "a first-ranked unit that is no place gives the first slot to a place of its file",
+      "prompt": "the transfer is never tried again after the bucket answers slowly once",
+      "query": "the transfer is never tried again after the bucket answers slowly once",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": [
+          {
+            "path": "src/uploads/retry.py",
+            "start_line": 1,
+            "end_line": 3,
+            "kind": "file_header",
+            "symbol": ""
+          },
+          {
+            "path": "src/uploads/client.py",
+            "start_line": 20,
+            "end_line": 23,
+            "kind": "function",
+            "symbol": "uploads.client::Client::put"
+          },
+          {
+            "path": "src/uploads/retry.py",
+            "start_line": 6,
+            "end_line": 15,
+            "kind": "function",
+            "symbol": "uploads.retry::retry_upload"
+          }
+        ]
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/uploads/retry.py:6-15 uploads.retry::retry_upload\n- src/uploads/client.py:20-23 uploads.client::Client::put"
+    },
+    {
+      "name": "a first-ranked file with no place leaves the places in rank order",
+      "prompt": "objects are written twice when memory runs low",
+      "query": "objects are written twice when memory runs low",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": [
+          {
+            "path": "src/uploads/settings.py",
+            "start_line": 1,
+            "end_line": 2,
+            "kind": "file_header",
+            "symbol": ""
+          },
+          {
+            "path": "src/store.py",
+            "start_line": 10,
+            "end_line": 300,
+            "kind": "class_skeleton",
+            "symbol": "store::Store"
+          },
+          {
+            "path": "src/cache.py",
+            "start_line": 12,
+            "end_line": 20,
+            "kind": "function",
+            "symbol": "cache::Cache::evict"
+          },
+          {
+            "path": "src/store.py",
+            "start_line": 50,
+            "end_line": 90,
+            "kind": "function",
+            "symbol": "store::Store::put_object"
+          }
+        ]
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/cache.py:12-20 cache::Cache::evict\n- src/store.py:50-90 store::Store::put_object"
+    },
+    {
+      "name": "a place of the first-ranked file ranked below the count is listed first, and the last of the others is not listed",
+      "prompt": "objects are written twice when memory runs low",
+      "query": "objects are written twice when memory runs low",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": [
+          {
+            "path": "src/store.py",
+            "start_line": 10,
+            "end_line": 300,
+            "kind": "class_skeleton",
+            "symbol": "store::Store"
+          },
+          {
+            "path": "src/cache.py",
+            "start_line": 12,
+            "end_line": 20,
+            "kind": "function",
+            "symbol": "cache::Cache::evict"
+          },
+          {
+            "path": "src/uploads/client.py",
+            "start_line": 20,
+            "end_line": 23,
+            "kind": "function",
+            "symbol": "uploads.client::Client::put"
+          },
+          {
+            "path": "src/uploads/retry.py",
+            "start_line": 6,
+            "end_line": 15,
+            "kind": "function",
+            "symbol": "uploads.retry::retry_upload"
+          },
+          {
+            "path": "src/store.py",
+            "start_line": 50,
+            "end_line": 90,
+            "kind": "function",
+            "symbol": "store::Store::put_object"
+          }
+        ]
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/store.py:50-90 store::Store::put_object\n- src/cache.py:12-20 cache::Cache::evict\n- src/uploads/client.py:20-23 uploads.client::Client::put"
+    },
+    {
+      "name": "of two places in the first-ranked file the higher-ranked is listed first, not the one on the earlier line",
+      "prompt": "the transfer is never tried again after the bucket answers slowly once",
+      "query": "the transfer is never tried again after the bucket answers slowly once",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": [
+          {
+            "path": "src/uploads/retry.py",
+            "start_line": 1,
+            "end_line": 3,
+            "kind": "file_header",
+            "symbol": ""
+          },
+          {
+            "path": "src/uploads/client.py",
+            "start_line": 20,
+            "end_line": 23,
+            "kind": "function",
+            "symbol": "uploads.client::Client::put"
+          },
+          {
+            "path": "src/uploads/retry.py",
+            "start_line": 40,
+            "end_line": 52,
+            "kind": "function",
+            "symbol": "uploads.retry::backoff_delay"
+          },
+          {
+            "path": "src/uploads/retry.py",
+            "start_line": 6,
+            "end_line": 15,
+            "kind": "function",
+            "symbol": "uploads.retry::retry_upload"
+          }
+        ]
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/uploads/retry.py:40-52 uploads.retry::backoff_delay\n- src/uploads/client.py:20-23 uploads.client::Client::put\n- src/uploads/retry.py:6-15 uploads.retry::retry_upload"
+    },
+    {
+      "name": "a line carries the name and the signature cut at 80 characters; a span is listed once",
+      "prompt": "the handler ignores the strict flag for uploads",
+      "top_k": 5,
+      "query": "the handler ignores the strict flag for uploads",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": [
+          {
+            "path": "src/pkg/handler.py",
+            "start_line": 10,
+            "end_line": 15,
+            "kind": "function",
+            "symbol": "pkg.handler::handle",
+            "signature": "def handle(request, *, strict=False)"
+          },
+          {
+            "path": "src/pkg/handler.py",
+            "start_line": 10,
+            "end_line": 15,
+            "kind": "function",
+            "symbol": "pkg.handler::handle",
+            "signature": "a repeated span is listed once"
+          },
+          {
+            "path": "src/pkg/base.py",
+            "start_line": 7,
+            "end_line": 7,
+            "kind": "symbol",
+            "symbol": ""
+          },
+          {
+            "path": "src/pkg/wide.py",
+            "start_line": 30,
+            "end_line": 35,
+            "kind": "class_skeleton",
+            "symbol": "pkg.wide::Wide",
+            "signature": "class Wide(Base, Base, Base, Base, Base, Base, Base, Base, Base, Base, Base, Base, Base, Base, Base, Base, Base, Base, Base, Base, )"
+          }
+        ]
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/pkg/handler.py:10-15 pkg.handler::handle — def handle(request, *, strict=False)\n- src/pkg/base.py:7\n- src/pkg/wide.py:30-35 pkg.wide::Wide — class Wide(Base, Base, Base, Base, Base, Base, Base, Base, Base, Base, Base, Bas"
+    },
+    {
+      "name": "a range over 200 lines is sent as its first line and its length",
+      "prompt": "the scheduler starves low-priority jobs",
+      "query": "the scheduler starves low-priority jobs",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": [
+          {
+            "path": "src/scheduler.go",
+            "start_line": 100,
+            "end_line": 620,
+            "kind": "function",
+            "symbol": "Scheduler.run"
+          },
+          {
+            "path": "src/queue.go",
+            "start_line": 5,
+            "end_line": 205,
+            "kind": "function",
+            "symbol": "Queue.pop"
+          },
+          {
+            "path": "src/queue.go",
+            "start_line": 300,
+            "end_line": 500,
+            "kind": "function",
+            "symbol": "Queue.push",
+            "signature": "func (q *Queue) push(job Job) error"
+          }
+        ]
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/scheduler.go:100 Scheduler.run (521 lines)\n- src/queue.go:5 Queue.pop (201 lines)\n- src/queue.go:300 Queue.push (201 lines) — func (q *Queue) push(job Job) error"
+    },
+    {
+      "name": "a unit with missing fields is listed by what it has",
+      "prompt": "the settings loader ignores the environment",
+      "query": "the settings loader ignores the environment",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": [
+          {
+            "path": "config/settings.toml",
+            "start_line": 3
+          },
+          {
+            "path": "config/defaults.ini"
+          },
+          {
+            "path": "src/settings.rs",
+            "start_line": 9,
+            "end_line": 4,
+            "kind": "function",
+            "symbol": "load"
+          }
+        ]
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- config/settings.toml:3\n- config/defaults.ini:0\n- src/settings.rs:9 load"
+    },
+    {
+      "name": "the caller's count caps the pointers at one",
+      "prompt": "Uploads fail permanently after one bucket timeout\n\nWhen the bucket times out once, the upload is not retried: retry_upload gives up after the first TransientError instead of backing off. Expected: three attempts with exponential backoff between them.",
+      "top_k": 1,
+      "query": "Uploads fail permanently after one bucket timeout When the bucket times out once, the upload is not retried: retry_upload gives up after the first TransientError instead of backing off. Expected: three attempts with exponential backoff between them.",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": "uploads"
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/uploads/retry.py:6-15 uploads.retry::retry_upload"
+    },
+    {
+      "name": "the caller's count lists up to five",
+      "prompt": "Uploads fail permanently after one bucket timeout\n\nWhen the bucket times out once, the upload is not retried: retry_upload gives up after the first TransientError instead of backing off. Expected: three attempts with exponential backoff between them.",
+      "top_k": 5,
+      "query": "Uploads fail permanently after one bucket timeout When the bucket times out once, the upload is not retried: retry_upload gives up after the first TransientError instead of backing off. Expected: three attempts with exponential backoff between them.",
+      "reply": {
+        "abstain": false,
+        "retrieval_risk": "low",
+        "retrieval_confidence": 0.82,
+        "results": [
+          {
+            "path": "src/uploads/retry.py",
+            "start_line": 1,
+            "end_line": 3,
+            "kind": "file_header",
+            "symbol": ""
+          },
+          {
+            "path": "src/uploads/retry.py",
+            "start_line": 6,
+            "end_line": 15,
+            "kind": "function",
+            "symbol": "uploads.retry::retry_upload"
+          },
+          {
+            "path": "src/uploads/retry.py",
+            "start_line": 18,
+            "end_line": 22,
+            "kind": "class_skeleton",
+            "symbol": "uploads.retry::BackoffPolicy"
+          },
+          {
+            "path": "src/uploads/client.py",
+            "start_line": 20,
+            "end_line": 23,
+            "kind": "function",
+            "symbol": "uploads.client::Client::put"
+          },
+          {
+            "path": "tests/test_retry.py",
+            "start_line": 8,
+            "end_line": 11,
+            "kind": "function",
+            "symbol": "tests.test_retry::test_retry_upload_backs_off"
+          },
+          {
+            "path": "docs/uploads.md",
+            "start_line": 1,
+            "end_line": 3,
+            "kind": "other",
+            "symbol": ""
+          },
+          {
+            "path": "src/uploads/errors.py",
+            "start_line": 3,
+            "end_line": 9,
+            "kind": "class_skeleton",
+            "symbol": "uploads.errors::TransientError"
+          },
+          {
+            "path": "src/uploads/session.py",
+            "start_line": 40,
+            "end_line": 80,
+            "kind": "function",
+            "symbol": "uploads.session::open"
+          }
+        ]
+      },
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/uploads/retry.py:6-15 uploads.retry::retry_upload\n- src/uploads/retry.py:18-22 uploads.retry::BackoffPolicy\n- src/uploads/client.py:20-23 uploads.client::Client::put\n- src/uploads/errors.py:3-9 uploads.errors::TransientError\n- src/uploads/session.py:40-80 uploads.session::open"
+    }
+  ]
+}

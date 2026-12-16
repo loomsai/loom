@@ -4,15 +4,22 @@ import { Dialog } from "@clickhouse/click-ui/Dialog";
 import { Icon } from "@clickhouse/click-ui/Icon";
 import { keepOpenOnToasts } from "../Toast";
 import { lastPressed } from "../../lib/clickUiFixes";
-import { focusViewHeading, openerUsable } from "../../lib/place";
+import { focusViewHeading, giveFocusBack, openerUsable } from "../../lib/place";
 
 /**
  * Modal — the one dialog: Click UI's Dialog (title, description, padding, focus trap,
- * Escape) with a close button, a layered overlay and focus returned to the opener. Click
- * UI's own `showClose` button is named after its icon ("cross"), so Modal draws the same
- * button named "Close"; Click UI's overlay has no z-index, and Radix returns focus only
- * to a `Dialog.Trigger`, which a dialog opened from state has none of. Actions go in a
- * `ModalFooter`: secondary first, the primary last.
+ * Escape) with a close button, a layered overlay and a place for the focus when it closes.
+ * Click UI's own `showClose` button is named after its icon ("cross"), so Modal draws the
+ * same button named "Close"; Click UI's overlay has no z-index, and Radix returns focus
+ * only to a `Dialog.Trigger`, which a dialog opened from state has none of. Actions go in
+ * a `ModalFooter`: secondary first, the primary last.
+ *
+ * Closing gives the focus to one of three places, unless the caller's `onCloseAutoFocus`
+ * prevents the default and decides alone. The opener: the control that held the focus or
+ * was pressed as the dialog opened, and for a menu's item the button that opened the menu.
+ * With the opener gone (no control opened the dialog, it has left the page, or it sits in
+ * a closed assistant panel): the dialog still open under this one, else the page's
+ * heading. A focus the page or another dialog has already placed stays where it is.
  */
 type ContentProps = ComponentPropsWithoutRef<typeof Dialog.Content>;
 
@@ -55,6 +62,25 @@ function keepFocusInView(e: FocusEvent<HTMLDivElement>) {
   if (e.target !== e.currentTarget) e.target.scrollIntoView?.({ block: "nearest" });
 }
 
+const DIALOG = '[role="dialog"]';
+
+/** A menu's item leaves with its menu: the button that opened the menu stands for it. */
+function menuButton(el: HTMLElement): HTMLElement | null {
+  const menu = el.closest('[role="menu"]');
+  return menu?.id ? document.querySelector<HTMLElement>(`[aria-controls="${CSS.escape(menu.id)}"]`) : null;
+}
+
+/** Where the focus goes when the opener cannot take it: nowhere when something already
+ *  holds it, else the last dialog still open (never the page behind it; a closed assistant
+ *  panel stays in the document, hidden), else the page's heading. */
+function focusWithoutOpener(): void {
+  const held = document.activeElement;
+  if (held instanceof HTMLElement && held !== document.body) return;
+  const still = [...document.querySelectorAll<HTMLElement>(`${DIALOG}:not([hidden])`)].at(-1);
+  if (still) still.focus();
+  else focusViewHeading();
+}
+
 function focusBodyOrDialog(e: Event) {
   const content = e.currentTarget;
   if (!(content instanceof HTMLElement)) return;
@@ -80,22 +106,33 @@ export function Modal({
 }: ModalProps) {
   // Taken before Radix moves focus into the dialog (its focus effect is a passive one).
   const opener = useRef<HTMLElement | null>(null);
+  // The dialog the opener sits in, if any.
+  const under = useRef<Element | null>(null);
   useLayoutEffect(() => {
     if (!open) return;
     const active = document.activeElement;
     // On the body (a loading button lost it, or Safari never focused it): the control pressed.
-    opener.current = active instanceof HTMLElement && active !== document.body ? active : lastPressed();
+    const pressed = active instanceof HTMLElement && active !== document.body ? active : lastPressed();
+    // A pressed control that is not in the document belongs to a dialog that closed earlier:
+    // it opened nothing here.
+    const from = pressed?.isConnected ? pressed : null;
+    opener.current = (from && menuButton(from)) ?? from;
+    under.current = opener.current?.closest(DIALOG) ?? null;
   }, [open]);
   const pointerDownOutside: ContentProps["onPointerDownOutside"] = (e) => {
     if (!keepOpenOnToasts(e)) onPointerDownOutside?.(e);
   };
   const returnFocus = (e: Event) => {
     onCloseAutoFocus?.(e);
-    if (e.defaultPrevented || !opener.current?.isConnected) return;
+    if (e.defaultPrevented) return;
     e.preventDefault();
-    // An opener in the assistant panel that a navigation closed is hidden: the page's h1.
-    if (!openerUsable(opener.current)) return focusViewHeading();
-    opener.current.focus();
+    const to = opener.current;
+    if (to && openerUsable(to)) return giveFocusBack(to);
+    // The opener is gone. When the dialog that held it has left too, that dialog may be
+    // closing with this one: its own close is queued and places the focus, so look again
+    // after it.
+    if (under.current && !under.current.isConnected) setTimeout(focusWithoutOpener, 0);
+    else focusWithoutOpener();
   };
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>

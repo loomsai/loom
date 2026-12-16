@@ -31,7 +31,7 @@ from server.cli import cell as cell_cli
 from server.cli import cell_attach, cell_attach_pg, cell_prepare
 from server.core import cell, cell_probe, cell_sync, cell_triggers, instances, pg
 from server.core import ch as ch_core
-from server.core.cell_ch import Refused
+from server.core.cell_ch import Refusal, Refused
 from server.core.schema import pg_migrate
 from server.router import app as router_app
 from server.router import directory
@@ -74,12 +74,25 @@ async def _admin(sql: str, *args: Any) -> Any:
         await conn.close()
 
 
+@contextlib.asynccontextmanager
+async def _other_client() -> AsyncIterator[Any]:
+    """Another client's session on the cell's database: it takes no place under this
+    process's dedicated-session cap, which the Postgres CI job sets to one."""
+    import asyncpg
+
+    conn = await asyncpg.connect(settings.pg_dsn)
+    try:
+        yield conn
+    finally:
+        await conn.close()
+
+
 @pytest.fixture(scope="module")
 def cell_clickhouse_databases() -> Iterator[tuple[str, str]]:
     """Migrate one owned pair; no authority write can replace the suite server's row."""
     from server.core.schema import migrate
 
-    for name in ("LOOM_PG_DSN", "LOOM_ROUTER_PG_DSN", "LOOM_CH_HOST"):
+    for name in ("LOOM_PG_DSN", "LOOM_CH_HOST"):
         os.environ.get(name) or pytest.skip(f"{name} not set")
     suffix = uuid.uuid4().hex
     names = (f"loom_it_attach_{suffix}", f"loom_it_attacht_{suffix}")
@@ -137,15 +150,20 @@ def genuine_cell_processes() -> bool:
     return False
 
 
+@pytest.fixture(scope="module")
+def router_dsn() -> str:
+    """The router DSN; `cell_stores` requests it ahead of the ClickHouse pair so it skips first."""
+    return os.environ.get("LOOM_ROUTER_PG_DSN") or pytest.skip("LOOM_ROUTER_PG_DSN not set")
+
+
 @pytest.fixture
 async def cell_stores(
     monkeypatch: pytest.MonkeyPatch,
+    router_dsn: str,
     cell_clickhouse_databases: tuple[str, str],
     genuine_cell_processes: bool,
 ) -> AsyncIterator[dict[str, Any]]:
-    cell_dsn = os.environ.get("LOOM_PG_DSN") or pytest.skip("LOOM_PG_DSN not set")
-    router_dsn = os.environ.get("LOOM_ROUTER_PG_DSN") or pytest.skip("LOOM_ROUTER_PG_DSN not set")
-    os.environ.get("LOOM_CH_HOST") or pytest.skip("LOOM_CH_HOST not set")
+    cell_dsn = os.environ["LOOM_PG_DSN"]  # cell_clickhouse_databases skipped without it
     cell_db, own_cell = await create_database(cell_dsn)
     try:
         router_db, own_router = await create_database(router_dsn)
@@ -193,10 +211,21 @@ async def cell_stores(
         rows = await real_recent(ch, window_s=window_s, since=since)
         return [r for r in rows if r["instance_id"] in ids]
 
+    stores = {"ch": ch, "ids": ids, "tag": tag, "deployment": deployment, "db": cell_db}
     # These assertions inspect only the heartbeat identities created by this fixture.
     if not genuine_cell_processes:
         monkeypatch.setattr(instances, "read_live", read_live)
         monkeypatch.setattr(instances, "read_recent", read_recent)
+        real_durable = cell_attach.Run.durable
+
+        async def durable(self: Any) -> int:
+            # The prepared process rereads the mode, as a live one does, once attach's mode
+            # commit lands.
+            xmax = await real_durable(self)
+            await _beat(stores, stores["pid"], mode="enforced")
+            return xmax
+
+        monkeypatch.setattr(cell_attach.Run, "durable", durable)
     try:
         await pg.close_pool()
         await ch.connect()
@@ -218,7 +247,7 @@ async def cell_stores(
             ],
         )
         cell.set_deployment_id(deployment)
-        yield {"ch": ch, "ids": ids, "tag": tag, "deployment": deployment, "db": cell_db}
+        yield stores
     finally:
         cell.set_deployment_id("")
         await _close_cell_stores(
@@ -242,12 +271,10 @@ async def _close_cell_stores(
             "SETTINGS mutations_sync = 2",
             {"d": deployment},
         ),
-        *(
-            ch.execute(
-                f"ALTER TABLE {table} DELETE WHERE has({{ids:Array(String)}}, instance_id)",
-                {"ids": ids},
-            )
-            for table in (instances.TABLE, instances.CELL_TABLE)
+        # The cell rows go with the cell's database.
+        ch.execute(
+            f"ALTER TABLE {instances.TABLE} DELETE WHERE has({{ids:Array(String)}}, instance_id)",
+            {"ids": ids},
         ),
         ch.execute("DELETE FROM loom.namespaces WHERE startsWith(org, {p:String})", {"p": tag}),
         ch.disconnect(),
@@ -297,17 +324,7 @@ async def _beat(
         instances.TABLE, [{**instances.row(stopped=stopped), "instance_id": instance_id}]
     )
     if cell_name is not None:
-        await ch.insert(
-            instances.CELL_TABLE,
-            [
-                {
-                    "instance_id": instance_id,
-                    "cell": cell_name,
-                    "tenancy_mode": mode,
-                    "fingerprint": _value(**keys),
-                }
-            ],
-        )
+        await pg.execute(instances._UPSERT_CELL, instance_id, cell_name, mode, _value(**keys))
 
 
 async def _prepare(stores: dict[str, Any], network: _Network) -> None:
@@ -318,6 +335,7 @@ async def _prepare(stores: dict[str, Any], network: _Network) -> None:
         host=HOST,
         credential_sha256=CREDENTIAL_SHA,
         probe_url="",
+        upstream_url=None,
         wait=0,
         router=ROUTER,
     )
@@ -415,10 +433,10 @@ async def test_a_refusal_after_step_3_leaves_enforced_and_a_rerun_resumes(
     org = stores["tag"] + "a"
     await pg.execute("INSERT INTO loom.scope_generations (org, scope) VALUES ($1, '*')", org)
     # A process with LOOM_CELL unset appears once the mode is committed: refused at once.
-    real = cell_attach.Run.durable
+    fixture_durable = cell_attach.Run.durable
 
     async def durable_then_unset(self: Any) -> int:
-        xmax = await real(self)
+        xmax = await fixture_durable(self)
         await _beat(stores, f"it-unset-{uuid.uuid4().hex[:6]}", cell_name="")
         return xmax
 
@@ -429,11 +447,10 @@ async def test_a_refusal_after_step_3_leaves_enforced_and_a_rerun_resumes(
     row = await _row()
     assert (row.state, row.mode) == ("attaching", "enforced")
     # Placed live once enforced; the rerun resumes from the durable read.
-    monkeypatch.setattr(cell_attach.Run, "durable", real)
+    monkeypatch.setattr(cell_attach.Run, "durable", fixture_durable)
     for i in list(stores["ids"]):
         if i.startswith("it-unset-"):
             await _beat(stores, i, cell_name="first", mode="enforced")
-    await _beat(stores, stores["pid"], mode="enforced")
     assert await _attach(stores, network) == 0
     assert org in await _placed()
     assert (await _row()).state == "serving"
@@ -585,7 +602,7 @@ async def test_a_disabled_subscription_refuses(cell_stores) -> None:
 @pytest.mark.asyncio
 async def test_step_4_waits_for_a_transaction_that_may_have_read_recording(cell_stores) -> None:
     await _prepare(cell_stores, _Network())
-    async with pg.dedicated() as writer, pg.dedicated() as poller:
+    async with _other_client() as writer, pg.dedicated() as poller:
         tx = writer.transaction()
         await tx.start()
         await writer.execute("INSERT INTO loom.scope_generations (org, scope) VALUES ('w', '*')")
@@ -634,10 +651,10 @@ async def test_the_mode_commit_waits_out_a_for_share_holder(cell_stores) -> None
     await _prepare(cell_stores, _Network())
     logged: list[str] = []
 
-    async def ok() -> list[str]:
+    async def ok() -> list[Refusal]:
         return []
 
-    async with pg.dedicated() as holder, pg.dedicated() as conn:
+    async with _other_client() as holder, pg.dedicated() as conn:
         tx = holder.transaction()
         await tx.start()
         await holder.execute("SELECT mode FROM loom.tenancy_mode FOR SHARE")
@@ -793,7 +810,7 @@ async def test_a_function_owner_counts_though_it_owns_no_table(cell_stores) -> N
 @pytest.mark.asyncio
 async def test_a_repeatable_read_snapshot_from_before_x_holds_step_4(cell_stores) -> None:
     await _prepare(cell_stores, _Network())
-    async with pg.dedicated() as reader, pg.dedicated() as poller:
+    async with _other_client() as reader, pg.dedicated() as poller:
         tx = reader.transaction(isolation="repeatable_read")
         await tx.start()
         await reader.fetchval("SELECT mode FROM loom.tenancy_mode")  # its snapshot, no xid
@@ -812,6 +829,7 @@ async def test_prepare_is_refused_while_attach_holds_the_lock(cell_stores) -> No
         host=HOST,
         credential_sha256=CREDENTIAL_SHA,
         probe_url="",
+        upstream_url=None,
         wait=0,
         router=ROUTER,
     )
@@ -848,6 +866,31 @@ async def test_doctor_names_the_same_holders_settings_and_subscriptions(cell_sto
 
 
 @pytest.mark.asyncio
+async def test_doctor_grades_the_postgres_payload_clearing_runs_on(
+    cell_stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server.cli import doctor_cell
+    from server.core import settings_overrides
+
+    # The cell tests call doctor_cell in-process on the loaded settings.
+    monkeypatch.setattr(settings, "pg_payload_clear_enabled", True)
+    try:
+        grade, detail = await doctor_cell._clearing_reads(cell_stores["ch"])
+    finally:
+        settings_overrides.adopt({})  # restores what the refresh applied
+    version = int(await pg.fetchval("SHOW server_version_num"))
+    vacuum = await pg.fetchval(
+        "SELECT setting::bigint FROM pg_settings WHERE name = 'autovacuum_work_mem'"
+    )
+    ready = version >= 170000 and vacuum >= 1024 * 1024
+    assert grade == ("PASS" if ready else "WARN"), detail
+    if version < 170000:
+        assert detail.startswith(f"Postgres {version // 10000}: below 17"), detail
+    if vacuum < 1024 * 1024:
+        assert "autovacuum_work_mem is " in detail, detail
+
+
+@pytest.mark.asyncio
 async def test_doctor_names_stray_orgs_smallest_tables_first(cell_stores) -> None:
     from server.cli import doctor_cell
 
@@ -864,6 +907,40 @@ async def test_doctor_names_stray_orgs_smallest_tables_first(cell_stores) -> Non
     lines = {n: (g, d) for n, g, d in await doctor_cell._stray_reads(stores["ch"], 300)}
     grade, detail = lines["cell_stray_orgs"]
     assert grade == "WARN" and tag + "stray" in detail and tag + "held" not in detail
+
+
+@pytest.mark.asyncio
+async def test_a_mistyped_orgs_meter_rows_place_nothing_and_doctor_names_them(
+    cell_stores, capsys
+) -> None:
+    from server.cli import dispatch, doctor_cell
+    from server.observability import cost_accumulator, usage_meter
+
+    stores, network = cell_stores, _Network()
+    tag = stores["tag"]
+    await _prepare(stores, network)
+    await pg.execute("INSERT INTO loom.tenancy (org) VALUES ($1)", tag + "held")
+
+    def command(args: argparse.Namespace) -> int:
+        cost_accumulator.report_charge("fake-echo-1", 0.01)
+        return 0
+
+    # `loom ... --org <typo>` that makes a model call: dispatch's final flush lands its
+    # spend in the cell's meter, on a client of its own outside this test's loop.
+    args = argparse.Namespace(cmd="demo-cmd", org=tag + "typo", func=command)
+    assert await asyncio.to_thread(dispatch._dispatch, args) == 0
+    metered = await stores["ch"].query_all(
+        "SELECT meter FROM loom.usage_meter WHERE org = {org:String}", {"org": tag + "typo"}
+    )
+    assert [r["meter"] for r in metered] == [usage_meter.COST]
+    capsys.readouterr()
+    assert await _attach(stores, network) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "serving"
+    assert tag + "typo" not in await _placed()
+    lines = {n: (g, d) for n, g, d in await doctor_cell._stray_reads(stores["ch"], 300)}
+    grade, detail = lines["cell_stray_orgs"]
+    assert grade == "WARN" and tag + "typo" in detail, detail
+    assert "loom.usage_meter (a log table: never placed)" in detail
 
 
 @pytest.mark.asyncio
@@ -931,12 +1008,12 @@ async def test_signaling_another_role_requires_an_effective_signal_grant(cell_st
         victim = await asyncpg.connect(settings.pg_dsn, user=target, password=password)
         try:
             pid = await victim.fetchval("SELECT pg_backend_pid()")
-            async with pg.dedicated() as admin, pg.dedicated() as signal:
-                await admin.execute(f"GRANT pg_signal_backend TO {caller} WITH INHERIT FALSE")
+            async with pg.dedicated() as signal:
+                await _admin(f"GRANT pg_signal_backend TO {caller} WITH INHERIT FALSE")
                 await signal.execute(f"SET SESSION AUTHORIZATION {caller}")
                 with pytest.raises(asyncpg.InsufficientPrivilegeError):
                     await signal.fetchval("SELECT pg_terminate_backend($1)", pid)
-                await admin.execute(f"GRANT pg_signal_backend TO {caller} WITH INHERIT TRUE")
+                await _admin(f"GRANT pg_signal_backend TO {caller} WITH INHERIT TRUE")
                 assert await signal.fetchval("SELECT pg_terminate_backend($1)", pid)
         finally:
             await victim.close()
@@ -955,7 +1032,7 @@ async def test_attach_needs_its_predefined_capabilities_without_set_role(
     role = f"it_caps_{uuid.uuid4().hex[:6]}"
     await _admin(f"CREATE ROLE {role} LOGIN")
     real_dedicated = pg.dedicated
-    real_connect = pg._connect_dedicated
+    real_connect = pg.connect_dedicated
 
     async def as_attacher(**kwargs: Any) -> Any:
         conn = await real_connect(**kwargs)
@@ -972,7 +1049,7 @@ async def test_attach_needs_its_predefined_capabilities_without_set_role(
             assert not await conn.fetchval("SELECT pg_has_role($1, $2, 'USAGE')", role, capability)
         before = await _row()
         with monkeypatch.context() as own:
-            own.setattr(pg, "_connect_dedicated", as_attacher)
+            own.setattr(pg, "connect_dedicated", as_attacher)
             assert await _attach(stores, network) == 1
         assert (
             f"attach's role lacks effective privileges of {capability}" in capsys.readouterr().err
@@ -984,7 +1061,7 @@ async def test_attach_needs_its_predefined_capabilities_without_set_role(
         async with real_dedicated() as conn:
             await conn.execute(f"GRANT {capability} TO {role} WITH INHERIT TRUE")
         with monkeypatch.context() as own:
-            own.setattr(pg, "_connect_dedicated", as_attacher)
+            own.setattr(pg, "connect_dedicated", as_attacher)
             assert await _attach(stores, network) == 0, capsys.readouterr().err
         assert (await _row()).state == "serving"
     finally:

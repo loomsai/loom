@@ -2,8 +2,10 @@
 // first view's largest contentful paint, the view's long tasks, its DOM size, its /v1
 // calls and the build — posted when the viewer leaves the view (a navigation or the page
 // hiding), never inside the view's own measured window. Every observer is optional: a
-// browser without one reports what it has.
+// browser without one reports what it has. A browser that has shown text of a private
+// source posts none (lib/sessionProtection.ts): this is the dashboard's one unasked sender.
 import { authHeader, ownsToken, storedToken, UI_CONSUMER } from "../api";
+import { DECLARATION, marked } from "./sessionProtection";
 import { readCalls, resetCalls } from "./vitalsCounter";
 
 type Identity = { org: string; namespace: string };
@@ -83,13 +85,15 @@ export function flushView(identity: Identity | null, build: string): void {
   };
   firstView = false;
   route = "";
+  // The declaration's promise: a marked browser sends nothing unasked, in any tab.
+  if (marked()) return;
   // Nothing of this page goes out under another person's token (another tab's sign-in).
   if (!ownsToken(storedToken())) return;
   try {
     void fetch("/v1/ui.vitals", {
       method: "POST",
       keepalive: true,
-      headers: { "Content-Type": "application/json", ...authHeader() },
+      headers: { "Content-Type": "application/json", ...DECLARATION, ...authHeader() },
       body: JSON.stringify(body),
     }).catch(() => {
       /* telemetry never surfaces */

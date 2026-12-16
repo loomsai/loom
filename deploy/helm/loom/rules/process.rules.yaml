@@ -1,0 +1,32 @@
+# Each process's own telemetry and descriptors. Every process exports
+# loom_process_open_fds_ratio each period whatever its traffic, so its absence means no
+# process of this release exports.
+groups:
+  - name: loom-process
+    rules:
+      # A series never seen is absent as soon as the rule loads, so the hold covers a new
+      # release's scheduling, image pull and first export, which lands before its startup
+      # probe passes.
+      - alert: LoomTelemetryAbsent
+        expr: absent_over_time(loom_process_open_fds_ratio{job="__JOB__"}[10m])
+        for: 15m
+        labels:
+          severity: high
+          job: __JOB__
+        annotations:
+          summary: "No process of this release exports metrics"
+          description: "Prometheus received no loom.process.open_fds point under this release's job: the pods are down, their OTLP export fails, or they export under another service name."
+          runbook_url: __RUNBOOK_URL__#loomtelemetryabsent
+      - alert: LoomFileDescriptorsHigh
+        expr: |
+          max by (instance) (loom_process_open_fds_ratio{job="__JOB__"})
+            / max by (instance) (loom_process_fd_limit_ratio{job="__JOB__"})
+            > 0.5
+        for: 10m
+        labels:
+          severity: warning
+          job: __JOB__
+        annotations:
+          summary: "{{ $labels.instance }} holds more than half its file-descriptor limit"
+          description: "A rising count is a leak; at the limit every new connection and file open fails with EMFILE."
+          runbook_url: __RUNBOOK_URL__#loomfiledescriptorshigh

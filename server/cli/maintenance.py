@@ -11,7 +11,7 @@ from typing import Any
 
 from server.cli._apply import add_apply_flags
 from server.cli._ch import dry_run_orgs, reads, run_connected
-from server.cli._client import refused_for_agent, resolve_token
+from server.cli._client import count_notes, refused_for_agent, resolve_token, run_notes
 
 
 def _cmd_period_digest(args: argparse.Namespace) -> int:
@@ -171,7 +171,8 @@ def _add_reextract_parser(sub: Any) -> None:
         "reextract",
         help="Replay a namespace's raw evidence (memory.set_from_messages turns) through a "
         "running server's write path into ANOTHER namespace — the current extractor over "
-        "the stored transcripts; the source is never written.",
+        "the stored transcripts; the source is never written. To check documents for "
+        "hidden text, see `loom docs recheck-hidden`.",
     )
     p_rx.add_argument("--org", required=True)
     p_rx.add_argument("--namespace", required=True, help="Source namespace (read only)")
@@ -201,6 +202,7 @@ def _add_reextract_parser(sub: Any) -> None:
     p_rx.set_defaults(func=_cmd_reextract)
 
 
+@run_notes()
 def _cmd_reextract(args: argparse.Namespace) -> int:
     """Replay a namespace's raw evidence through a running
     server's write path into another namespace — the current extractor over
@@ -250,6 +252,7 @@ def _cmd_reextract(args: argparse.Namespace) -> int:
                     dates=args.dates,
                     concurrency=args.concurrency,
                     dry_run=args.dry_run,
+                    answered=count_notes,
                 )
                 print(
                     render_report(rep, source=args.namespace, into=args.into, dry_run=args.dry_run)
@@ -318,7 +321,9 @@ def _add_reembed_parser(sub: Any) -> None:
     )
     p_reembed.add_argument("--org", default="", help="Limit to one org")
     p_reembed.add_argument("--namespace", default="", help="Limit to one namespace")
-    p_reembed.add_argument("--batch-size", type=int, default=200)
+    p_reembed.add_argument(
+        "--batch-size", type=int, default=200, help="Rows read per page (default: 200)"
+    )
     p_reembed.add_argument(
         "--in-database",
         default="",

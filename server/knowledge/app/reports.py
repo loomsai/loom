@@ -1,0 +1,997 @@
+"""`knowledge.reports.*`: problem reports about memory claims and document passages.
+
+A reporter says a memory claim or a document is incorrect or outdated, or that knowledge
+is missing. Maintainers (namespace admins) take a report, ask for evidence, resolve it
+with the revision that corrected the target, or dismiss it with a reason. A report with
+no target is resolved by naming the memory or document that holds the knowledge, and can
+name the search that found nothing usable, which is stored as its caller's account. A report
+never edits its target. The reporter is the person the token stands for (`token_person`),
+never a body field, so a user erasure finds their reports. Every get checks that the
+caller can read the target now; a report whose target the caller cannot read hides the
+words written about it. Rules live in `server.knowledge.domain.reports`, statements in
+`server.knowledge.store.reports` (docs/architecture/knowledge-reports.md).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import time
+from typing import TYPE_CHECKING, Any, NamedTuple
+
+from server.auth import machines
+from server.core import ch
+from server.core.datetimes import naive_utc_now
+from server.core.errors import (
+    AuthInsufficientError,
+    BackendUnavailableError,
+    NotFoundError,
+    OverloadedError,
+    PreconditionFailedError,
+    ValidationError,
+)
+from server.core.repo_base import _CHClient
+from server.knowledge.api.models_reports import (
+    KnowledgeReport,
+    KnowledgeReportDetail,
+    KnowledgeReportSearchServed,
+    KnowledgeReportsEvidenceInput,
+    KnowledgeReportsEvidenceOutput,
+    KnowledgeReportsGetInput,
+    KnowledgeReportsGetOutput,
+    KnowledgeReportsListInput,
+    KnowledgeReportsListOutput,
+    KnowledgeReportsSubmitInput,
+    KnowledgeReportsSubmitOutput,
+    KnowledgeReportsUpdateInput,
+    KnowledgeReportsUpdateOutput,
+    KnowledgeReportTarget,
+)
+from server.knowledge.app import record_writes, report_refs
+from server.knowledge.domain import reports as rules
+from server.knowledge.store import reports as reports_store
+from server.observability import degradations
+
+if TYPE_CHECKING:
+    from server.memory.app.handlers import ReadableRow
+
+log = logging.getLogger(__name__)
+
+# The migration that adds loom.knowledge_reports; an older replica's erasure saga has no
+# step for it, so no report is written while one serves in any deployment kind.
+REPORTS_MIGRATION = 137  # tests/unit/test_knowledge_reports.py ties it to the file
+# The migration that adds a reference's columns. An older replica writes a report's next
+# version without them, so no reference is written while one serves.
+REFERENCE_MIGRATION = 149  # tests/unit/test_knowledge_reports.py ties it to the file
+# The migration that adds the search column. An older replica writes a report's next
+# version without it, so no search reference is stored while one serves.
+SEARCH_MIGRATION = 192  # tests/unit/test_knowledge_reports.py ties it to the file
+
+# The most correction requests a dispute read lists on one claim.
+CLAIM_REPORTS = 20  # not a setting: the bound the claim's wire field states
+# The columns of a resolution: the revision, and for a report with no target the reference.
+_RESOLUTION = ("resolution_revision", "resolution_kind", "resolution_key", "resolution_agent")
+
+
+async def every_replica_stores_reports() -> bool:
+    """Whether every live replica of every deployment kind runs a build whose erasure
+    knows loom.knowledge_reports. An unread fleet counts as no."""
+    return await machines.fleet_at(ch.get_client(), REPORTS_MIGRATION)
+
+
+async def _require_fleet(migration: int) -> None:
+    """Refuse a write of columns that `migration` adds while a live replica of any
+    deployment kind is below it: that replica replaces the whole row without them. An
+    unread fleet refuses."""
+    if not await machines.fleet_at(ch.get_client(), migration):
+        raise OverloadedError(
+            f"not every replica runs migration {migration} yet; retry once the rollout is done",
+            retry_after_s=30,
+        )
+
+
+def _refusal(e: rules.ReportRefused) -> ValidationError:
+    """The 422 of a broken report rule; a refused resolution's code is the detail's
+    `reason`, and a refusal about anything else has no such key."""
+    return ValidationError(str(e), reason=e.reason) if e.reason else ValidationError(str(e))
+
+
+def _cited(evidence: list[str], run_id: str) -> list[str]:
+    return [*evidence, f"run:{run_id}"] if run_id else list(evidence)
+
+
+def _cites_gaps(refs: list[str]) -> bool:
+    return any(ref.startswith("gap:") for ref in refs)
+
+
+async def _check_cited(row: dict[str, Any], refs: list[str]) -> None:
+    """Refuse a reference the caller cannot read, answered as not found whether it is
+    missing or only unreadable."""
+    admin = _cites_gaps(refs) and await record_writes.maintainer(row["org"], row["namespace"])
+    readable = set(await report_refs.readable(row, refs, admin=admin))
+    unread = [ref for ref in refs if ref not in readable]
+    if unread:
+        raise ValidationError(f"evidence {unread[0][:80]!r} was not found")
+
+
+async def _administers(org: str, namespace: str) -> bool:
+    """Whether the caller administers the namespace now, where the answer decides whose
+    reports are listed: the queue and the requests on a dispute's claims. A role that
+    could not be verified fails the call: read as admin it would list other people's
+    reports, and read as less it would answer a maintainer a short list.
+    `record_writes.maintainer` hides instead, for a read addressed by an id."""
+    from server.auth.authz import row_reach
+    from server.operations.base import Role
+
+    verdict = await row_reach(org, namespace, Role.ADMIN)
+    if verdict is None:
+        raise BackendUnavailableError("the caller's role could not be verified; retry")
+    return verdict
+
+
+class _Target(NamedTuple):
+    """A target as the caller reads it: its version or revision and `content_sha256`, a
+    memory target's row identity, a document's copy (`document_copy`) and doc_id, and
+    the memory row as `readable_version` found it."""
+
+    version: int
+    sha256: str
+    identity: tuple[str, str, str] | None = None
+    copy: str = ""
+    doc_id: str = ""
+    row: ReadableRow | None = None
+
+
+async def _target_now(
+    row: dict[str, Any], *, exact: bool = True, publish: bool = False
+) -> _Target | None:
+    """The target as the caller can read it now, `_Target(0, '')` for a report with no
+    target, None when the caller cannot read it or it is gone. A memory target is read
+    under the report's identity tuple: `exact` reads only the row stored under it, the one
+    the report is about; otherwise as `memory.get` reads it, which may find another agent's
+    or session's row of the same user, never another user's. A document target is read in
+    the report's copy alone, so another document at its address never stands in for it;
+    otherwise as `knowledge.get` reads it. `publish` keeps a mirrored copy's proof for a
+    response that serves words about it; a write's answer serves none."""
+    if not row["target_kind"]:
+        return _Target(0, "")
+    if row["target_kind"] == "memory":
+        from server.memory.api.models_crud import MemoryGetInput
+        from server.memory.app.handlers import readable_version
+
+        found = await readable_version(
+            MemoryGetInput(
+                org=row["org"],
+                namespace=row["namespace"],
+                agent=row["agent"],
+                user_id=row["user_id"],
+                session_id=row["session_id"],
+                memory_key=row["target_key"],
+            ),
+            exact=exact,
+        )
+        # Agent "*" reads the key across users: a report keeps its user, as `same_user` does.
+        if found is None or found.user_id != row["user_id"]:
+            return None
+        return _Target(
+            found.version,
+            found.content_sha256,
+            (found.agent, found.user_id, found.session_id),
+            row=found,
+        )
+    from server.knowledge.app.document_reads import document_copy
+
+    read = await document_copy(
+        row["org"],
+        row["namespace"],
+        row["target_key"],
+        row["target_copy"] if exact else None,
+        publish=publish,
+    )
+    if read is None:
+        return None
+    doc, copy = read
+    return _Target(doc.revision, doc.content_sha256, copy=copy, doc_id=doc.doc_id)
+
+
+def _changed(row: dict[str, Any], now: _Target | None) -> bool:
+    if not row["target_kind"]:
+        return False
+    if now is None:
+        return True
+    # A legacy document is at revision 0 with no hash until its first numbered revision.
+    return int(row["target_version"]) != now.version or bool(
+        row["target_sha256"] and row["target_sha256"] != now.sha256
+    )
+
+
+async def _known_documents(
+    org: str, namespace: str, rows: list[dict[str, Any]]
+) -> set[tuple[str, str]]:
+    """The documents `rows` are about, as (address, copy) pairs, that the caller may know
+    of: a mirrored copy's address belongs to its readers alone. Their proofs are kept for
+    the response that serves these rows."""
+    from server.knowledge.app.document_reads import known_documents
+
+    targets = [(r["target_key"], r["target_copy"]) for r in rows if r["target_kind"] == "document"]
+    return await known_documents(org, namespace, targets, publish=True) if targets else set()
+
+
+async def _known_copies(org: str, namespace: str, address: str, copies: list[str]) -> list[str]:
+    """The copies of one address among `copies` the caller may know of now. No proof is
+    kept: only the rows a page serves are checked for the response (`_known_documents`)."""
+    from server.knowledge.app.document_reads import known_documents
+
+    if not copies:
+        return []
+    pairs = [(address, c) for c in copies]
+    return sorted(c for _, c in await known_documents(org, namespace, pairs, publish=False))
+
+
+def _addressed(row: dict[str, Any], known: set[tuple[str, str]]) -> bool:
+    """Whether the caller may read the report's target address: any memory key (the
+    namespace's readers read every one) or a document whose copy is in `known`."""
+    return row["target_kind"] != "document" or (row["target_key"], row["target_copy"]) in known
+
+
+def _is_reporter(row: dict[str, Any], person: str) -> bool:
+    """Whether the caller filed the report. With auth off no token names a caller, so every
+    caller is its reporter, as every caller is a maintainer."""
+    return not person or row["reporter"] == person
+
+
+def _summary(row: dict[str, Any], *, known: bool = True) -> KnowledgeReport:
+    """A report's row; `known` False leaves out its document's address and revision, which
+    a caller who may not know of the document does not read (`known_documents`)."""
+    return KnowledgeReport(
+        report_id=row["report_id"],
+        version=int(row["version"]),
+        kind=row["kind"],
+        state=row["state"],
+        target_kind=row["target_kind"],
+        target_key=row["target_key"] if known else "",
+        target_version=int(row["target_version"]) if known else 0,
+        reporter=row["reporter"],
+        assignee=row["assignee"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def _folded(row: dict[str, Any], *, known: bool = True) -> KnowledgeReportTarget:
+    """One reported revision of the fold (`reports_store.fold_by_target`); `known` False
+    leaves out its document's address and revision, as `_summary` does. A memory's row
+    identity is the one its reports store: the fold reads no target, and every caller of
+    the list reads every memory row of the namespace."""
+    return KnowledgeReportTarget(
+        target_kind=row["target_kind"],
+        target_key=row["target_key"] if known else "",
+        target_version=int(row["target_version"]) if known else 0,
+        target_agent=row["at_agent"],
+        target_user_id=row["at_user"],
+        target_session_id=row["at_session"],
+        report_count=int(row["report_count"]),
+        reporter_count=int(row["reporter_count"]),
+        run_count=int(row["run_count"]),
+        last_reported_at=row["last_reported_at"],
+    )
+
+
+def _report_id(row: dict[str, Any]) -> str:
+    """The same reporter filing the same problem about the same target gets the same id, so
+    a retry without an Idempotency-Key still files one report. A memory target is the row
+    its key was read in, named by that row's identity tuple: two reads that find one row
+    file one report, and the same key in two users' rows is two targets. A document target
+    is its address: the copies visible at it change between a filing and its retry, so the
+    copy is bound in the row and never names the report."""
+    basis = [
+        row["org"],
+        row["namespace"],
+        row["reporter"],
+        row["kind"],
+        row["target_kind"],
+        row["target_key"],
+        " ".join(row["problem"].split()),
+    ]
+    if row["target_kind"] == "memory":
+        basis += [row["agent"], row["user_id"], row["session_id"]]
+    return hashlib.sha256(json.dumps(basis).encode()).hexdigest()[:32]
+
+
+async def _readable_reports(
+    org: str, namespace: str, ids: list[str], person: str | None, *, admin: bool | None = None
+) -> set[str]:
+    """The ids in `ids` of reports the caller reads as `get` decides it: their own, or any
+    that exists for a maintainer. `person` None matches no reporter; `admin` None asks."""
+    rows = await reports_store.latest_many(org, namespace, ids)
+    found = {r["report_id"] for r in rows if person is not None and _is_reporter(r, person)}
+    # The admin check reads grants: it is asked only where the answer depends on it.
+    if len(found) < len(rows) and (
+        admin if admin is not None else await record_writes.maintainer(org, namespace)
+    ):
+        found = {r["report_id"] for r in rows}
+    return found
+
+
+async def readable_by_caller(org: str, pairs: set[tuple[str, str]]) -> set[tuple[str, str]]:
+    """The `(namespace, report id)` pairs of `pairs` that `get` would answer this caller,
+    for a record that names reports of several namespaces: one statement for all of
+    them. A person the directory cannot resolve matches no reporter, so only a maintainer
+    of the report's namespace is served; a report that does not exist is in no answer."""
+    person: str | None
+    try:
+        person = await record_writes.person(org)
+    except (AuthInsufficientError, BackendUnavailableError):
+        person = None
+    reporters = await reports_store.reporters(org, sorted(pairs))
+    found = {
+        pair
+        for pair, reporter in reporters.items()
+        if person is not None and _is_reporter({"reporter": reporter}, person)
+    }
+    # The admin check reads grants: it is asked only where the answer depends on it.
+    for namespace in sorted({namespace for namespace, _ in reporters.keys() - found}):
+        if await record_writes.maintainer(org, namespace):
+            found |= {pair for pair in reporters if pair[0] == namespace}
+    return found
+
+
+async def _linked(
+    org: str, namespace: str, own: str, linked: list[str], adding: list[str], person: str
+) -> list[str]:
+    """`linked` followed by the ids in `adding` it lacks, each a report the caller reads
+    (`_readable_reports`); a missing and an unreadable one get the same refusal. A link
+    already held stays even if its report was erased."""
+    new = [i for i in dict.fromkeys(adding) if i and i not in linked]
+    if own in new:
+        raise ValidationError("a report cannot be related to itself")
+    if len(linked) + len(new) > rules.MAX_RELATED:
+        raise ValidationError(f"at most {rules.MAX_RELATED} related reports")
+    found = await _readable_reports(org, namespace, new, person)
+    missing = [i for i in new if i not in found]
+    if missing:
+        raise ValidationError(f"related report {missing[0][:64]!r} was not found")
+    return [*linked, *new]
+
+
+def _named(row: dict[str, Any]) -> set[str]:
+    """The people a stored version names, whose erasure a write carrying it forward must
+    wait for: the reporter, the row's user, the assignee and the reason's author."""
+    return {row["reporter"], row["user_id"], row["assignee"], row["reason_by"]}
+
+
+def _claim_name(org: str, namespace: str, report_id: str) -> str:
+    """The claim one writer of a report holds at a time, across replicas."""
+    return f"knowledge-report:{org}:{namespace}:{report_id}"
+
+
+async def _write(row: dict[str, Any], writer: str, started_s: int, people: set[str]) -> None:
+    """Insert a report version stamped with its writer inside the write fence both report
+    erasers take. `people`: everyone the version names (`_named`) and its writer."""
+    await record_writes.fenced_insert(
+        record_writes.stamped(row, writer),
+        started_s,
+        people,
+        lease=rules.writer_lease_name(row["org"]),
+        insert=reports_store.insert_version,
+    )
+
+
+def _first_version(
+    input: KnowledgeReportsSubmitInput, reporter: str, problem: str, evidence: list[str]
+) -> dict[str, Any]:
+    """Version 1 of a report under the body's identity tuple, before its id, its links
+    and the target it read are known."""
+    now = naive_utc_now()
+    return {
+        "org": input.org,
+        "namespace": input.namespace,
+        "agent": input.agent,
+        "user_id": input.user_id,
+        "session_id": input.session_id,
+        "report_id": "",
+        "version": 1,
+        "kind": input.kind,
+        "state": "open",
+        "target_kind": input.target_kind,
+        "target_key": input.target_key,
+        "target_version": int(input.target_version),  # the validator made it an int
+        "target_sha256": input.target_sha256,
+        "target_copy": "",
+        "problem": problem,
+        "suggested_correction": input.suggested_correction.strip(),
+        "run_id": input.run_id,
+        "evidence": evidence,
+        "related": [],
+        "reporter": reporter,
+        "assignee": "",
+        "reason": "",
+        "reason_by": "",
+        "resolution_revision": "",
+        "resolution_kind": "",
+        "resolution_key": "",
+        "resolution_agent": "",
+        "search": "",
+        "written_by": "",
+        "created_at": now,
+        "updated_at": now,
+    }
+
+
+def _check_read(input: KnowledgeReportsSubmitInput, target: _Target) -> None:
+    """Refuse a report whose version, hash or doc_id the target found now does not hold: it
+    was read in another memory row or document copy at the key, or an older version, and
+    its words would bind to this one. Copies can share a revision and text, never a doc_id."""
+    version, sha = int(input.target_version), input.target_sha256
+    if input.target_kind and (
+        (input.target_kind == "document" and input.target_doc_id != target.doc_id)
+        or (version and version != target.version)
+        or (sha and sha != target.sha256)
+    ):
+        raise PreconditionFailedError(
+            f"{input.target_kind} {input.target_key[:200]!r} is not the version you read;"
+            " read it again"
+        )
+
+
+def _busy() -> OverloadedError:
+    return OverloadedError("another change to this report is running; retry", retry_after_s=1)
+
+
+async def _recorded_hits(
+    row: dict[str, Any], search: dict[str, Any] | None
+) -> set[tuple[str, str]]:
+    """The hits of a new report's search reference that the read record holds as the
+    report is filed, under the reference's request id and the filing token's subject
+    (`read_receipts.recorded`). The mark is a hint the report does not depend on: a read
+    that fails marks no hit, and the answer says so in `degraded`. A reference with no hit
+    reads nothing."""
+    if search is None or not search["hits"]:
+        return set()
+    from server.memory.app import read_receipts
+
+    items = [(hit["kind"], hit["key"]) for hit in search["hits"]]
+    try:
+        return await read_receipts.recorded(
+            row["org"], row["namespace"], search["request_id"], items
+        )
+    except Exception as e:  # noqa: BLE001 — a failed read-record read must not block the filing
+        log.warning(
+            "report %s is filed with no hit marked: the read record was not read: %s",
+            row["report_id"],
+            e,
+        )
+        degradations.partial("knowledge", "search_hits_unmarked", e)
+        return set()
+
+
+async def _served_search(row: dict[str, Any], mine: bool) -> KnowledgeReportSearchServed | None:
+    """The search reference a report holds, as this reader is served it; None when it
+    holds none. The reporter reads every hit they sent. Anyone else reads a memory hit
+    only while the report's namespace holds a row at its key that is not deleted
+    (`keys_held`), and a document hit only when it is the namespace's own document
+    (`known_documents`): a hit of another namespace, one on a mirrored copy and one whose
+    key the namespace no longer holds are left out, with no count. Both checks are made on
+    every such read of a report with hits; one that fails fails the read."""
+    search = rules.parse_search(row["search"])
+    if search is None:
+        return None
+    hits = search["hits"]
+    if hits and not mine:
+        from server.knowledge.app.document_reads import known_documents
+        from server.memory.app.key_holders import keys_held
+
+        org, namespace = row["org"], row["namespace"]
+        held = await keys_held(org, namespace, [h["key"] for h in hits if h["kind"] == "memory"])
+        own = [(h["key"], "") for h in hits if h["kind"] == "document"]
+        documents = await known_documents(org, namespace, own, publish=False) if own else set()
+        hits = [
+            h
+            for h in hits
+            if (h["kind"] == "memory" and h["key"] in held)
+            or (h["kind"] == "document" and (h["key"], "") in documents)
+        ]
+    return KnowledgeReportSearchServed(**{**search, "hits": hits})
+
+
+async def _reference_now(row: dict[str, Any], kind: str, key: str, agent: str) -> int:
+    """The revision of the item a reference names, read in the report's namespace where
+    every reader of the namespace is served it: a memory row stored under `agent` and no
+    user or session, whose head is served as accepted (`accepted_revision.refusal`), the
+    live shared copy at the key (`accepted_revision.shared_revision`), or the namespace's
+    own document, never a mirrored copy.
+    Anything else is refused as an absent key is. A read that fails is not caught: it
+    never counts as found."""
+    org, namespace = row["org"], row["namespace"]
+    if kind == "memory":
+        from server.memory.api.models_crud import MemoryGetInput
+        from server.memory.app import accepted_revision
+        from server.memory.app.handlers import readable_version
+
+        head = await readable_version(
+            MemoryGetInput(
+                org=org,
+                namespace=namespace,
+                agent=agent,
+                user_id="-",
+                session_id="-",
+                memory_key=key,
+            ),
+            exact=True,
+        )
+        # Compared with the tuple asked for, whatever the read's scope answered under.
+        if head is None or (head.agent, head.user_id, head.session_id) != (agent, "-", "-"):
+            raise rules.reference_gone()
+        rules.check_accepted(await accepted_revision.refusal(org, namespace, head, key))
+        return head.version
+    if kind == "shared":
+        from server.memory.app import accepted_revision
+
+        version = await accepted_revision.shared_revision(org, namespace, key)
+        if version is None:
+            raise rules.reference_gone()
+        return version
+    from server.knowledge.app.document_reads import document_copy
+
+    read = await document_copy(org, namespace, key, "", publish=False)
+    if read is None:
+        raise rules.reference_gone()
+    return read[0].revision
+
+
+async def _resolve_columns(
+    row: dict[str, Any], input: KnowledgeReportsUpdateInput
+) -> dict[str, Any]:
+    """The four columns a resolve writes, once the resolution passed its checks. A report
+    about a target names the revision readers are served now, newer than the reported one;
+    a memory's is also served as accepted (`accepted_revision.refusal`). A target the
+    caller cannot read is refused as a deleted one is, before anything is said about its
+    head. A report with no target names a reference, written only once every replica
+    stores its columns, with the revision this read found (`_reference_now`)."""
+    revision = input.resolution_revision.strip()
+    kind, key, agent = "", "", ""
+    if row["target_kind"]:
+        served = await _target_now(row)
+        rules.check_resolution(
+            revision, int(row["target_version"]), None if served is None else served.version
+        )
+        if served is not None and served.row is not None:
+            from server.memory.app import accepted_revision
+
+            rules.check_accepted(
+                await accepted_revision.refusal(
+                    row["org"], row["namespace"], served.row, row["target_key"]
+                )
+            )
+    else:
+        kind, key = input.resolution_kind, input.resolution_key
+        agent = input.resolution_agent if kind == "memory" else ""
+        await _require_fleet(REFERENCE_MIGRATION)
+        revision = str(await _reference_now(row, kind, key, agent))
+    return {
+        "resolution_revision": revision,
+        "resolution_kind": kind,
+        "resolution_key": key,
+        "resolution_agent": agent,
+    }
+
+
+async def handle_knowledge_reports_submit(
+    input: KnowledgeReportsSubmitInput,
+) -> KnowledgeReportsSubmitOutput:
+    """File a report, or return the one the same reporter already filed about the same
+    problem, in the state it is in now. The caller must be able to read the target; one
+    they cannot read answers as not found. A report with no target may name the search
+    that found nothing usable (`search`): it is stored with the first filing alone, as the
+    caller reported it, and only when every replica stores its column; each hit is marked
+    with whether the read record held it then (`_recorded_hits`). No query text is taken,
+    and no miss is recorded."""
+    await record_writes.require_rollout(every_replica_stores_reports, "knowledge reports")
+    started_s = int(time.time())
+    try:
+        rules.check_target(input.kind, input.target_kind, input.target_key, input.target_doc_id)
+        problem = rules.check_problem(input.problem)
+        evidence = rules.check_evidence(input.evidence)
+        search = rules.check_search(
+            input.target_kind, None if input.search is None else input.search.model_dump()
+        )
+    except rules.ReportRefused as e:
+        raise _refusal(e) from e
+    person = await record_writes.person(input.org)
+    row = _first_version(input, person or input.agent, problem, evidence)
+    # Read before the id: a memory key binds the report to the row memory.get finds it in,
+    # which may be another agent's or session's row of the same user. A document's copy is
+    # bound too, but only a first filing stores it: a repeat returns the stored report.
+    target = await _target_now(row, exact=False)
+    if target is not None:
+        row["target_copy"] = target.copy
+        if target.identity is not None:
+            row["agent"], row["user_id"], row["session_id"] = target.identity
+    report_id = row["report_id"] = _report_id(row)
+    # A repeat is answered before the checks that could have changed since the first filing,
+    # and before the search reference's gate and read: it never changes the stored one.
+    existing = await reports_store.latest(input.org, input.namespace, report_id)
+    if existing is not None:
+        return KnowledgeReportsSubmitOutput(
+            report_id=report_id, state=existing["state"], version=int(existing["version"])
+        )
+    if search is not None:
+        await _require_fleet(SEARCH_MIGRATION)
+    if target is None:
+        raise NotFoundError(f"{input.target_kind} {input.target_key[:200]!r} was not found")
+    _check_read(input, target)
+    row["related"] = await _linked(input.org, input.namespace, report_id, [], input.related, person)
+    # What the reporter read, else what is there now.
+    row["target_version"] = int(input.target_version) or target.version
+    row["target_sha256"] = input.target_sha256 or target.sha256
+    await _check_cited(row, _cited(evidence, input.run_id))
+    row["search"] = rules.search_text(search, await _recorded_hits(row, search))
+    async with record_writes.claim(_claim_name(input.org, input.namespace, report_id)) as held:
+        if not held:
+            raise _busy()
+        existing = await reports_store.latest(input.org, input.namespace, report_id)
+        if existing is not None:
+            return KnowledgeReportsSubmitOutput(
+                report_id=report_id, state=existing["state"], version=int(existing["version"])
+            )
+        people = {row["reporter"], row["user_id"]}
+        await _write(row, row["reporter"], started_s, people)
+    return KnowledgeReportsSubmitOutput(report_id=report_id, state="open", version=1)
+
+
+class ReportRead(NamedTuple):
+    """One report as its reader reads it now: the stored `row`, the caller's `person`
+    (None when the directory could not resolve it), whether the caller filed it (`mine`),
+    whether the caller administers the namespace (`admin`; None when it was not asked),
+    the `target` as the caller reads it (None when unreadable or gone) and whether the
+    caller may read the target's address (`known`)."""
+
+    row: dict[str, Any]
+    person: str | None
+    mine: bool
+    admin: bool | None
+    target: _Target | None
+    known: bool
+
+
+async def report_for_reader(org: str, namespace: str, report_id: str) -> ReportRead | None:
+    """The report for its reporter or a maintainer, None when it does not exist or the
+    caller is neither: the one rule every read addressed by a report's id answers under.
+    A mirrored copy's proof is kept for the response."""
+    # Resolved before the read, so a refusal never says whether the report exists.
+    person: str | None
+    try:
+        person = await record_writes.person(org)
+    except (AuthInsufficientError, BackendUnavailableError):
+        # A maintainer reads any report, so only the reporter match is lost.
+        if not await record_writes.maintainer(org, namespace):
+            raise
+        person = None
+    row = await reports_store.latest(org, namespace, report_id)
+    if row is None:
+        return None
+    mine = person is not None and _is_reporter(row, person)
+    # The admin check reads grants: it is asked only where the answer depends on it.
+    admin: bool | None = None
+    if not mine or _cites_gaps(row["evidence"]):
+        admin = await record_writes.maintainer(org, namespace)
+    if not mine and not admin:
+        return None
+    target = await _target_now(row, publish=True)
+    # The reporter wrote the address; anyone else reads it only if they may know of it.
+    known = (
+        mine or target is not None or _addressed(row, await _known_documents(org, namespace, [row]))
+    )
+    return ReportRead(row, person, mine, admin, target, known)
+
+
+async def reports_on_item(
+    org: str, namespace: str, kind: str, key: str, *, limit: int, ch: _CHClient | None = None
+) -> list[dict[str, Any]] | None:
+    """Up to `limit` of the reports about the namespace's own memory key or document at
+    `key`, newest filed first, for a maintainer: each report's id, state, named version
+    and hash, and resolving revision (`reports_store.item_report_refs`). None for anyone
+    else, and for a kind no report can name. A report on a mirrored copy at the address
+    is in no answer."""
+    if kind not in ("memory", "document") or not await record_writes.maintainer(org, namespace):
+        return None
+    return await reports_store.item_report_refs(org, namespace, kind, key, limit=limit, ch=ch)
+
+
+class ClaimRequests(NamedTuple):
+    """The open correction requests the caller reads on one claim: up to
+    `CLAIM_REPORTS` rows (`report_id`, `kind`, `state`, `updated_at`), newest change
+    first, and whether the caller may read more."""
+
+    rows: list[dict[str, Any]]
+    more: bool
+
+
+async def open_requests_on_claims(
+    org: str, namespace: str, claims: list[tuple[str, str]]
+) -> dict[str, ClaimRequests]:
+    """The open correction requests on each of `claims`, a namespace-wide memory row's
+    `(memory_key, content_sha256)`, by key, as a report is read: every one for a
+    maintainer, and for anyone else the ones they filed. A caller who is no maintainer
+    and whose token names no person reads none. A key with none is in no answer. A
+    role that cannot be verified, or a person that cannot be resolved, raises."""
+    if not claims:
+        return {}
+    reporter: str | None = None
+    if not await _administers(org, namespace):
+        reporter = await record_writes.person(org)
+        # An empty person is every report's reporter (`_is_reporter`).
+        if not reporter:
+            return {}
+    rows = await reports_store.open_on_memory_claims(
+        org, namespace, claims, reporter=reporter, per_claim=CLAIM_REPORTS + 1
+    )
+    by_key: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        # The statement's reporter filter, held again on what it returned.
+        if reporter is None or _is_reporter(row, reporter):
+            by_key.setdefault(row["target_key"], []).append(
+                {k: row[k] for k in ("report_id", "kind", "state", "updated_at")}
+            )
+    return {
+        key: ClaimRequests(found[:CLAIM_REPORTS], len(found) > CLAIM_REPORTS)
+        for key, found in by_key.items()
+    }
+
+
+async def handle_knowledge_reports_get(
+    input: KnowledgeReportsGetInput,
+) -> KnowledgeReportsGetOutput:
+    """One report for its reporter or a maintainer; anyone else is answered not found. A
+    maintainer who cannot read the target now sees the report without its words, and
+    reads only the hits of its search reference the namespace holds (`_served_search`)."""
+    read = await report_for_reader(input.org, input.namespace, input.report_id)
+    if read is None:
+        return KnowledgeReportsGetOutput(found=False)
+    row, person, mine, admin, target, known = read
+    readable = target is not None
+    # The memory row's identity as this read found it, never the stored one unread.
+    agent, user_id, session_id = (target.identity if target else None) or ("", "", "")
+    changed = _changed(row, target)
+    # A mirrored copy's access list can change with each revision: reading it now proves
+    # access to the reported revision only while the copy still holds that revision.
+    quotable = readable and not (row["target_copy"] and changed)
+    # Each reference and related report is served only while this caller reads it.
+    cited = set(
+        await report_refs.readable(row, _cited(row["evidence"], row["run_id"]), admin=bool(admin))
+    )
+    related = await _readable_reports(
+        input.org, input.namespace, list(row["related"]), person, admin=admin
+    )
+    # Words about the target may quote it: the reporter reads their own, and anyone reads
+    # the rest only while they read what was reported.
+    detail = KnowledgeReportDetail(
+        **_summary(row, known=known).model_dump(),
+        target_changed=changed,
+        problem=row["problem"] if mine or quotable else "",
+        suggested_correction=row["suggested_correction"] if mine or quotable else "",
+        run_id=row["run_id"] if f"run:{row['run_id']}" in cited else "",
+        evidence=[ref for ref in row["evidence"] if ref in cited],
+        related=[i for i in row["related"] if i in related],
+        reason=row["reason"] if quotable else "",
+        resolution_revision=row["resolution_revision"] if known else "",
+        resolution_kind=row["resolution_kind"] if known else "",
+        resolution_key=row["resolution_key"] if known else "",
+        resolution_agent=row["resolution_agent"] if known else "",
+        target_readable=readable,
+        filed_by_me=mine,
+        target_agent=agent,
+        target_user_id=user_id,
+        target_session_id=session_id,
+        search=await _served_search(row, mine),
+    )
+    return KnowledgeReportsGetOutput(found=True, report=detail)
+
+
+async def _listed_people(input: KnowledgeReportsListInput) -> tuple[str, str] | None:
+    """The (reporter, assignee) the queue filters on for this caller, None when no report
+    is theirs to list. A caller below admin lists only the reports they filed, so naming
+    another reporter answers nothing, as for a person who filed none. The person is
+    resolved only where the answer depends on it: a directory outage does not close the
+    queue to an admin who sent no person filter. With auth off the person is empty and
+    filters nothing."""
+    admin = await _administers(input.org, input.namespace)
+    reporter, assignee = input.reporter, input.assignee
+    if admin and not (input.assigned_to_me or input.filed_by_me):
+        return reporter, assignee
+    person = await record_writes.person(input.org)
+    if not admin:
+        # The store reads an empty reporter as no filter.
+        if not person:
+            raise AuthInsufficientError(
+                "the token names no person; only an admin lists every report"
+            )
+        if reporter and reporter != person:
+            return None
+        reporter = person
+    elif input.filed_by_me:
+        reporter = person
+    if input.assigned_to_me:
+        assignee = person
+    return reporter, assignee
+
+
+async def handle_knowledge_reports_list(
+    input: KnowledgeReportsListInput,
+) -> KnowledgeReportsListOutput:
+    """The namespace's queue for an admin and the caller's own reports for anyone else,
+    newest change first, without anyone's words; with `group_by` target, the revisions
+    those reports are about, each with its counts, the one reported last first. A row
+    about a document the caller may not know of carries no address, also when the caller
+    filed it. Every refusal is decided before a report is read, so none says whether one
+    exists."""
+    people = await _listed_people(input)
+    if people is None:
+        return KnowledgeReportsListOutput()
+    reporter, assignee = people
+    copies: list[str] | None = None
+    if input.target_key and input.target_kind != "memory":
+        # The address's copies the caller may know of, applied before the limit: a report on
+        # a hidden copy is never found and never takes a place on the page.
+        filed = await reports_store.copies_at(input.org, input.namespace, input.target_key)
+        copies = await _known_copies(input.org, input.namespace, input.target_key, filed)
+    read = reports_store.fold_by_target if input.group_by else reports_store.list_reports
+    rows = await read(
+        input.org,
+        input.namespace,
+        states=list(input.states),
+        kinds=list(input.kinds),
+        target_kind=input.target_kind,
+        target_key=input.target_key,
+        # The validator made it an int.
+        target_version=None if input.target_version is None else int(input.target_version),
+        assignee=assignee,
+        reporter=reporter,
+        limit=input.limit + 1,
+        copies=copies,
+    )
+    # One row more than the page says whether more match. It leaves before the copies are
+    # checked, so it keeps no proof with the response.
+    truncated = len(rows) > input.limit
+    rows = rows[: input.limit]
+    # Checked again for the page's own copies, with proofs: a copy the page leaves out never
+    # holds the response, and a filtered page drops a copy the caller stopped knowing.
+    known = await _known_documents(input.org, input.namespace, rows)
+    if copies is not None:
+        rows = [r for r in rows if _addressed(r, known)]
+    if input.group_by:
+        return KnowledgeReportsListOutput(
+            targets=[_folded(r, known=_addressed(r, known)) for r in rows], truncated=truncated
+        )
+    return KnowledgeReportsListOutput(
+        reports=[_summary(r, known=_addressed(r, known)) for r in rows], truncated=truncated
+    )
+
+
+async def handle_knowledge_reports_update(
+    input: KnowledgeReportsUpdateInput,
+) -> KnowledgeReportsUpdateOutput:
+    """A maintainer's action on a report, and links to related reports. A report about a
+    target that changed can still be resolved; one that is gone can be dismissed. The
+    rules that depend on the report (`check_reference`) run under its claim once it is
+    read, so a missing report is not found whatever the request names."""
+    await record_writes.require_rollout(every_replica_stores_reports, "knowledge reports")
+    started_s = int(time.time())
+    if input.action is None and not input.related:
+        raise ValidationError("name an action or related reports to link")
+    try:
+        if input.action is not None:
+            rules.check_action(
+                input.action,
+                reason=input.reason,
+                resolution_revision=input.resolution_revision,
+            )
+        elif input.reason or input.resolution_revision:
+            raise rules.ReportRefused("reason and resolution_revision go with an action")
+    except rules.ReportRefused as e:
+        raise _refusal(e) from e
+    person = await record_writes.person(input.org)
+    maintainer = person or "-"
+    async with record_writes.claim(
+        _claim_name(input.org, input.namespace, input.report_id)
+    ) as held:
+        if not held:
+            raise _busy()
+        row = await reports_store.latest(input.org, input.namespace, input.report_id)
+        if row is None:
+            raise NotFoundError(f"report {input.report_id!r} was not found")
+        if input.expected_version is not None and int(row["version"]) != input.expected_version:
+            raise PreconditionFailedError(
+                f"report {input.report_id!r} is at version {row['version']},"
+                f" not {input.expected_version}"
+            )
+        next_row = dict(row)
+        try:
+            rules.check_reference(
+                input.action,
+                bool(row["target_kind"]),
+                input.resolution_kind,
+                input.resolution_key,
+                input.resolution_agent,
+                input.resolution_revision,
+            )
+        except rules.ReportRefused as e:
+            raise _refusal(e) from e
+        if input.action is not None:
+            try:
+                next_row["state"] = rules.next_state(row["state"], input.action)
+                if input.action == "resolve":
+                    next_row.update(await _resolve_columns(row, input))
+            except rules.ReportRefused as e:
+                raise _refusal(e) from e
+            if input.action == "take":
+                next_row["assignee"] = maintainer
+            elif input.action in ("release", "reopen"):
+                next_row["assignee"] = ""
+            reason = input.reason.strip()
+            if input.action == "reopen":  # reopen clears the resolution
+                next_row.update(dict.fromkeys(_RESOLUTION, ""))
+            # A reason is words `reason_by` wrote: an action with words replaces them, one
+            # without carries them forward. A resolution is a checked address, no one's words.
+            if reason:
+                next_row["reason"], next_row["reason_by"] = reason, maintainer
+        if input.related:
+            next_row["related"] = await _linked(
+                input.org,
+                input.namespace,
+                row["report_id"],
+                list(row["related"]),
+                input.related,
+                person,
+            )
+        next_row["version"] = int(row["version"]) + 1
+        next_row["updated_at"] = naive_utc_now()
+        await _write(next_row, maintainer, started_s, {*_named(row), maintainer})
+    return KnowledgeReportsUpdateOutput(
+        report_id=row["report_id"], state=next_row["state"], version=next_row["version"]
+    )
+
+
+async def _own_report(input: KnowledgeReportsEvidenceInput, person: str) -> dict[str, Any]:
+    """The caller's own report, else not found whether it is missing or another's."""
+    row = await reports_store.latest(input.org, input.namespace, input.report_id)
+    if row is None or not _is_reporter(row, person):
+        raise NotFoundError(f"report {input.report_id!r} was not found")
+    return row
+
+
+async def handle_knowledge_reports_evidence(
+    input: KnowledgeReportsEvidenceInput,
+) -> KnowledgeReportsEvidenceOutput:
+    """The reporter adds evidence to their own report; another caller is answered not
+    found. A report waiting for evidence goes back to its maintainer, or to the queue."""
+    await record_writes.require_rollout(every_replica_stores_reports, "knowledge reports")
+    started_s = int(time.time())
+    # Resolved before the read, so a refusal never says whether the report exists.
+    person = await record_writes.person(input.org)
+    # Checked before the claim as well: a busy report answers another caller 404, not 503.
+    await _own_report(input, person)
+    async with record_writes.claim(
+        _claim_name(input.org, input.namespace, input.report_id)
+    ) as held:
+        if not held:
+            raise _busy()
+        row = await _own_report(input, person)
+        try:
+            evidence = rules.check_evidence(list(row["evidence"]) + input.evidence)
+            state = rules.after_evidence(row["state"], row["assignee"])
+        except rules.ReportRefused as e:
+            raise _refusal(e) from e
+        await _check_cited(row, [ref for ref in evidence if ref not in row["evidence"]])
+        next_row = {
+            **row,
+            "evidence": evidence,
+            "state": state,
+            "version": int(row["version"]) + 1,
+            "updated_at": naive_utc_now(),
+        }
+        await _write(next_row, row["reporter"], started_s, _named(row))
+    return KnowledgeReportsEvidenceOutput(
+        report_id=row["report_id"], state=state, version=next_row["version"]
+    )

@@ -60,6 +60,19 @@ def test_knowledge_hit_keeps_namespace_and_section() -> None:
     assert (_hit(base).namespace, _hit(base).section_path) == ("", ())
 
 
+def test_knowledge_hit_keeps_its_documents_title_link_and_date() -> None:
+    """Fails when the SDK's hit drops the document fields the server sends, or reads a
+    hit of a server that sends none (or nulls) as anything but no title, link or date."""
+    base = {"source_uri": "u", "chunk_idx": 0, "content": "c", "tags": []}
+    base |= {"distance": 0.2, "similarity": 0.8}
+    link, date = "https://pages.example.com/rota", "2031-02-03T04:05:06+00:00"
+    hit = _hit(base | {"title": "Rota", "source_link": link, "source_modified_at": date})
+    assert (hit.title, hit.source_link, hit.source_modified_at) == ("Rota", link, date)
+    for sent in (base, base | {"title": "", "source_link": None, "source_modified_at": None}):
+        bare = _hit(sent)
+        assert (bare.title, bare.source_link, bare.source_modified_at) == ("", None, None)
+
+
 async def test_decision_record_sends_files_and_refuses_a_bare_string(agent: Agent) -> None:
     cap: Any = agent.transport._post_once
     kw: dict[str, Any] = dict(category="c", scenario="s", reasoning="r", outcome="o")

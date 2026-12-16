@@ -1,8 +1,11 @@
+import { useId } from "react";
 import { Button } from "@clickhouse/click-ui/Button";
 import { Dropdown } from "@clickhouse/click-ui/Dropdown";
 import { MenuChoice, MenuChoiceGroup } from "../../components/MenuChoice";
+import { GatedItem, menuReasons } from "../../components/ui/GatedItem";
 import { MenuTrigger } from "../../components/ui/Menu";
 import { ATTENTIONS, ATTENTION_META, type Attention, type Filters, type PosterFilter } from "../../lib/tasks";
+import { NO_QUESTIONS } from "./QuestionsTile";
 
 /** Every kind or poster: "" or null is not a value a Select can hold. */
 export const ANY = "*";
@@ -17,20 +20,26 @@ export const POSTED_BY: ReadonlyArray<readonly [PosterFilter | typeof ANY, strin
  * A phone's filters: the four "Needs you" tiles (each with its count), the kind and the
  * poster as one Filters menu beside the inbox, since a row of 44 px tiles under a touch
  * pointer pushes the first task past the chrome budget. The trigger counts the filters on.
+ * `questions` is the questions tile's item ("Questions for you · N"), which goes to an inbox;
+ * with no open question in the viewer's namespaces it stays listed, unavailable, as the tile does.
  */
 export function FiltersMenu({
   filters,
   counts,
   kinds,
   onChange,
+  questions,
 }: {
   filters: Filters;
   /** Null while the rows load or could not be read. */
   counts: Record<Attention, number> | null;
   kinds: string[];
   onChange: (next: Partial<Filters>) => void;
+  questions?: { forMe: number; none: boolean; onPress: () => void };
 }) {
   const on = [filters.attention, filters.kind, filters.poster].filter((v) => v !== null).length;
+  const none = questions?.none ? NO_QUESTIONS : null;
+  const why = menuReasons([none], useId());
   return (
     <Dropdown modal={false}>
       <MenuTrigger>
@@ -39,6 +48,14 @@ export function FiltersMenu({
         </Button>
       </MenuTrigger>
       <Dropdown.Content align="end" aria-label="Filters" aria-labelledby={undefined}>
+        {questions && (
+          <Dropdown.Group aria-label="Questions">
+            <GatedItem reason={none} describedBy={none ? why.idOf(none) : undefined} onSelect={questions.onPress}>
+              Questions for you · {questions.forMe}
+            </GatedItem>
+            {why.lines}
+          </Dropdown.Group>
+        )}
         <MenuChoiceGroup label="Needs you">
           <MenuChoice radio checked={filters.attention === null} onSelect={() => onChange({ attention: null })}>
             Everything

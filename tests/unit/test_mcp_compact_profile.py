@@ -59,6 +59,22 @@ def test_long_first_paragraph_is_cut_at_a_sentence_boundary():
     assert len(d) <= 281 and d.endswith(".")
 
 
+def test_a_cut_inside_a_code_span_ends_before_the_span():
+    """Fails when a compact description keeps half a code span, which names half an
+    identifier: at the cut by length, and at a cut on a comma the span holds."""
+
+    def field(text: str) -> str:
+        return compact_input_schema({"description": text})["description"]
+
+    lead = "Whether " + "word " * 15 + "is refused with 403"
+    assert field(lead + " `AUTH_INSUFFICIENT_FOR_A_REVIEW` and the reason") == lead + "…"
+    lead = "Takes " + "word " * 15 + "as the pair"
+    assert field(lead + " `first_value, second_value` of the row it reads") == lead + "…"
+    # Backticks that do not pair in the whole text are cut as any other text.
+    unpaired = "Whether " + "word " * 15 + "is refused with 403 `AUTH_INSUFFICIENT and the reason"
+    assert field(unpaired) == unpaired[:120] + "…"
+
+
 def test_input_schema_keeps_the_argument_tree_and_constraints_only():
     c = compact_input_schema(FULL["inputSchema"])
     assert c["required"] == ["memory_key", "value"]

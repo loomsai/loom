@@ -18,7 +18,8 @@ import {
 } from "../api";
 import { useStore, useIdentity } from "../lib/state";
 import { RowSkeleton } from "../components/Skeleton";
-import { fmtInt, parseChTime, relativeTime } from "../lib/format";
+import { fmtInt, relativeTime } from "../lib/format";
+import { parseChTime } from "../lib/chTime";
 import { useVisiblePoll } from "../lib/hooks";
 import { toast, toastError } from "../components/Toast";
 import { committedAnyway } from "../lib/errorWords";
@@ -26,9 +27,20 @@ import { confirmAction } from "../components/ConfirmDialog";
 import { IconButton } from "../components/IconButton";
 import { PageContainer } from "../layout/PageContainer";
 import { ScopeBadge } from "../components/ScopeBadge";
-import { pluginInstallLines } from "../lib/clients";
+import { claudePluginEndpoint, pluginInstallLines } from "../lib/clients";
 import { PopoverTrigger } from "../components/ui/Menu";
-import { fieldError, ListRow, LoadingSkeleton, PageHeader, TipTarget, Unavailable } from "../components/ui";
+import {
+  Alert,
+  fieldError,
+  ListRow,
+  LoadingSkeleton,
+  PageHeader,
+  Summary,
+  TipTarget,
+  Unavailable,
+} from "../components/ui";
+import { deleteAdds, editAlert, restingNow } from "../lib/upstream";
+import { useRestingOn } from "../lib/useRestingOn";
 import { GatedIconButton } from "../components/ui/GatedIconButton";
 import { useOpReason } from "../lib/useOpReason";
 import { callReason } from "../lib/callReason";
@@ -93,6 +105,11 @@ export function Profile() {
   // which holds only Delete, waits for a role that can.
   const roleRead = useNamespaceRoleRead(identity.namespace);
   const whoami = useStore((s) => s.whoami);
+  // Read when the sections show, so a section's Delete can say what rests on it.
+  useRestingOn(
+    identity,
+    (entries ?? []).map((e) => e.label),
+  );
   const setReason = callReason("profile.set", roleRead, whoami, identity.namespace);
   const deleteReason = callReason("memory.delete", roleRead, whoami, identity.namespace);
   // A reason that appears while the editor is open closes it, so nothing is sent below the gate.
@@ -382,6 +399,7 @@ function Header({
     <>
       <PageHeader
         title="Your AI profile"
+        description="Manage the context your connected AI clients load at the start of a session."
         actions={
           <Unavailable reason={newReason}>
             <Button type="primary" htmlType="button" iconLeft="plus" onClick={onNew} data-opener="new">
@@ -395,11 +413,6 @@ function Header({
           <ScopeBadge kind="namespace" value={namespace} />
         </span>
       </PageHeader>
-      {/* Left to the title on a phone, where the sections need the room. */}
-      <p className="hidden text-sm text-text-muted sm:block">
-        One profile. Every AI you use reads it before responding.
-      </p>
-
       <div className="flex items-center gap-4 mt-4 text-xs">
         <ActivityChip empty={empty} />
         {entries.length > 0 && (
@@ -618,7 +631,8 @@ async def turn(user_msg, history):
     return "".join(b.text for b in resp.content if b.type == "text")`;
 
 function ReachSection() {
-  const plugin = pluginInstallLines("claude-code") ?? "";
+  // The plugin's hooks and tools follow its complete `server_url`, this server's endpoint.
+  const plugin = `${pluginInstallLines("claude-code")} --config "server_url=${claudePluginEndpoint(`${window.location.origin}/mcp`)}"`;
   return (
     <section className="mt-8 rounded-lg border border-border bg-surface">
       <div className="px-4 py-3 border-b border-border">
@@ -632,7 +646,7 @@ function ReachSection() {
           <div className="font-medium text-xs text-text-muted mb-1">Claude Code · Codex — with the Loom plugin</div>
           <div className="mb-2">Delivered when a session starts, with your relevant memories. Nothing to type.</div>
           <details className="text-xs text-text-muted">
-            <summary className="cursor-pointer hover:text-text">Not installed yet? Two commands.</summary>
+            <Summary className="hover:text-text">Not installed yet? Run these.</Summary>
             <pre className="mt-1.5 text-xs font-mono whitespace-pre-wrap break-words p-2 rounded bg-surface-2">
               {plugin}
             </pre>
@@ -646,8 +660,8 @@ function ReachSection() {
             start of the conversation; it re-delivers the same text.
           </div>
         </div>
-        <details className="group">
-          <summary className="cursor-pointer font-medium text-xs text-text-muted hover:text-text">Your own bot</summary>
+        <details>
+          <Summary className="font-medium text-xs text-text-muted hover:text-text">Your own bot</Summary>
           <div className="mt-2 space-y-3">
             <div>
               Cache the profile once per conversation, pass it as <code>system=</code> on every LLM call:
@@ -850,6 +864,8 @@ function SectionEditor({
     (isNew ? labelRef : textRef).current?.focus();
   }, [isNew]);
 
+  // How many memories rest on the section, said before new wording is saved.
+  const resting = useRestingOn(identity, isNew ? [] : [initialLabel]);
   const measuredLen = JSON.stringify(value).length;
   const over = measuredLen > DEFAULT_CHAR_LIMIT;
   const pct = Math.min(100, (measuredLen / DEFAULT_CHAR_LIMIT) * 100);
@@ -918,6 +934,7 @@ function SectionEditor({
         disabled={!isNew}
         {...fieldError("section-label-error", labelError)}
       />
+      {resting && <Alert state="warning" size="small" text={editAlert(resting.n)} />}
       <TextAreaField
         ref={textRef}
         aria-label="Section text"
@@ -952,9 +969,12 @@ function SectionEditor({
 }
 
 async function onDelete(identity: Identity, label: string, refresh: () => void) {
+  const resting = restingNow(identity, [label]);
   const ok = await confirmAction({
     title: `Delete section "${label}"?`,
-    message: "Soft-deleted with a 14-day grace window — restorable from the Memories view.",
+    message: `Soft-deleted with a 14-day grace window — restorable from the Memories view.${
+      resting ? ` ${deleteAdds(resting.n)}` : ""
+    }`,
     confirmLabel: "Delete",
     danger: true,
   });

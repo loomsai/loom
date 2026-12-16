@@ -5,6 +5,7 @@
 import { postStreaming } from "../api";
 import { ApiError } from "../lib/errors";
 import { isRecord } from "../lib/guards";
+import { observe } from "../lib/sessionProtection";
 
 export const CHAT_PATH = "/v1/assistant/chat/completions";
 
@@ -110,6 +111,8 @@ function readEvent(data: string, on: ChatHandlers, requestId: string): boolean {
   } catch {
     return false; // not a chunk: nothing to show
   }
+  // A marked answer's first event is the server's privacy flag, read before its text.
+  observe(chunk);
   if (!isRecord(chunk)) return false;
   if (chunk.error) throw streamError(chunk.error, requestId);
   if (chunk.object === "loom.citations") {

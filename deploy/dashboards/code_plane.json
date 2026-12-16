@@ -1,115 +1,89 @@
 {
-  "_about": "Source of truth for the HyperDX dashboard 'Loom — Code Plane'. Provision with the ClickStack MCP (clickstack_save_dashboard, then clickstack_save_alert per tile that carries an `alert`). Each tile lists the source it queries and the exact SQL; run it through clickstack_query_tile before saving. Metric and attribute names are those emitted by server/observability/metrics.py, server/code/app/common.py and server/workers/status.py; grep for the name before renaming anything here. Agent dimension: `loom.code.consumer` (the caller's self-declared consumer tag), `loom.agent` (SDK Agent name, '-' when unset), `enduser.id` (token principal, also Langfuse userId); outcomes carry `source`.",
+  "_about": "Source of truth for the HyperDX dashboard 'Loom — Code Plane'. Provision with the ClickStack MCP (clickstack_save_dashboard, then clickstack_save_alert per tile that carries an `alert`). Each tile lists the source it queries and the exact SQL; run it through clickstack_query_tile before saving. Metric and attribute names are those emitted by server/observability/metrics.py, server/code/app/common.py and server/workers/status.py; grep for the name before renaming anything here. Agent dimension: `loom.code.consumer` (the caller's self-declared consumer tag), `loom.agent` (SDK Agent name, '-' when unset), `enduser.id` (token principal, also Langfuse userId); outcomes carry `source`. Before saving the alerts, delete the alerts 'code index stale', 'compiler tier stale', 'code tier lag', 'code tier failing' and 'code index content drift' by name: a saved alert outlives its tile. The code-tier tiles are fleet counts, never one entry: each computes its PrometheusRule's condition at the chart's default floors, so its alert compares one value with a fixed threshold.",
   "name": "Loom — Code Plane",
   "tiles": [
     {
-      "id": "index_age",
-      "title": "Fast-tier watermark age by namespace (s) — informational, see lag",
+      "id": "tiers_behind",
+      "title": "Entries behind: share of the entries with a known lag that trail their branch by more than LOOM_CODE_STALE_AFTER_COMMITS, by tier (0 under the floors)",
       "chart": "line",
       "source": "metrics",
-      "sql": "SELECT toStartOfInterval(TimeUnix, INTERVAL 5 MINUTE) AS t, Attributes['loom.namespace'] AS ns, max(Value) AS age_s FROM default.otel_metrics_gauge WHERE MetricName = 'loom.code.index_age_seconds' AND TimeUnix > now() - INTERVAL 24 HOUR GROUP BY t, ns ORDER BY t"
-    },
-    {
-      "id": "compiler_age",
-      "title": "Compiler-tier watermark age by namespace (s) — informational, see lag",
-      "chart": "line",
-      "source": "metrics",
-      "sql": "SELECT toStartOfInterval(TimeUnix, INTERVAL 15 MINUTE) AS t, concat(Attributes['loom.namespace'], ' ', MetricName) AS series, max(Value) AS age_s FROM default.otel_metrics_gauge WHERE MetricName IN ('loom.code.scip_age_seconds', 'loom.code.scip_py_age_seconds') AND TimeUnix > now() - INTERVAL 3 DAY GROUP BY t, series ORDER BY t"
-    },
-    {
-      "id": "index_lag",
-      "title": "Fast-tier lag: commits between branch tip and index, by namespace",
-      "chart": "line",
-      "source": "metrics",
-      "sql": "SELECT toStartOfInterval(TimeUnix, INTERVAL 5 MINUTE) AS t, Attributes['loom.namespace'] AS ns, max(Value) AS lag_commits FROM default.otel_metrics_gauge WHERE MetricName = 'loom.code.index_lag_commits' AND TimeUnix > now() - INTERVAL 24 HOUR GROUP BY t, ns ORDER BY t",
+      "sql": "SELECT t, tier, if(behind >= 5 AND behind_orgs >= least(orgs, 3), round(behind / greatest(measured, 1), 4), 0) AS behind_share FROM (SELECT t, tier, maxIf(v, MetricName = 'loom.code.tiers_behind') AS behind, maxIf(v, MetricName = 'loom.code.tiers_measured') AS measured, maxIf(v, MetricName = 'loom.code.tiers_behind_orgs') AS behind_orgs, maxIf(v, MetricName = 'loom.code.tier_orgs') AS orgs FROM (SELECT t, tier, MetricName, max(v) AS v FROM (SELECT t, tier, MetricName, inst, sum(last) AS v FROM (SELECT toStartOfInterval(TimeUnix, INTERVAL 5 MINUTE) AS t, Attributes['tier'] AS tier, MetricName, ResourceAttributes['service.instance.id'] AS inst, argMax(Value, TimeUnix) AS last FROM default.otel_metrics_gauge WHERE MetricName IN ('loom.code.tiers_behind', 'loom.code.tiers_measured', 'loom.code.tiers_behind_orgs', 'loom.code.tier_orgs') AND TimeUnix > now() - INTERVAL 24 HOUR GROUP BY t, tier, MetricName, inst, Attributes) GROUP BY t, tier, MetricName, inst) GROUP BY t, tier, MetricName) GROUP BY t, tier) ORDER BY t",
       "alert": {
-        "name": "code index stale",
-        "condition": "max(Value) > 20 for 15m",
-        "why": "The ingest poller indexes up to 20 commits per 120 s pass; more than 20 behind for 15 min means the poller or the fetch is wedged. Age-based alerting would be wrong here: a release branch with no new commits is current however old its last one."
+        "name": "code tiers behind",
+        "condition": "max(behind_share) > 0.05 for 30m",
+        "why": "LoomCodeTiersBehind at the chart's defaults: at least 5 entries (codeTierMinEntries) in at least 3 orgs, or every org running the tier when fewer do (codeTierFailingMinOrgs), and more than 5% of the entries whose lag is known (codeTierBehindRatio). The ingest pass counts each lag against the tip it just fetched, so a tier that falls behind on many entries with no failure recorded is a worker that stopped or cannot keep up. code.status gives one entry's lag."
       }
     },
     {
-      "id": "scip_lag",
-      "title": "Compiler-tier lag: commits between fast tier and each compiler tier, by namespace and tier",
+      "id": "tier_lags_unmeasured",
+      "title": "Entries with no known lag: share of the entries running each tier (0 under the floors)",
       "chart": "line",
       "source": "metrics",
-      "sql": "SELECT toStartOfInterval(TimeUnix, INTERVAL 15 MINUTE) AS t, concat(Attributes['loom.namespace'], ' ', Attributes['tier']) AS series, max(Value) AS lag_commits FROM default.otel_metrics_gauge WHERE MetricName = 'loom.code.scip_lag_commits' AND TimeUnix > now() - INTERVAL 3 DAY GROUP BY t, series ORDER BY t",
+      "sql": "SELECT t, tier, if(unmeasured >= 5 AND unmeasured_orgs >= least(orgs, 3), round(unmeasured / greatest(entries, 1), 4), 0) AS unmeasured_share FROM (SELECT t, tier, maxIf(v, MetricName = 'loom.code.tiers_unmeasured') AS unmeasured, maxIf(v, MetricName = 'loom.code.tier_entries') AS entries, maxIf(v, MetricName = 'loom.code.tiers_unmeasured_orgs') AS unmeasured_orgs, maxIf(v, MetricName = 'loom.code.tier_orgs') AS orgs FROM (SELECT t, tier, MetricName, max(v) AS v FROM (SELECT t, tier, MetricName, inst, sum(last) AS v FROM (SELECT toStartOfInterval(TimeUnix, INTERVAL 5 MINUTE) AS t, Attributes['tier'] AS tier, MetricName, ResourceAttributes['service.instance.id'] AS inst, argMax(Value, TimeUnix) AS last FROM default.otel_metrics_gauge WHERE MetricName IN ('loom.code.tiers_unmeasured', 'loom.code.tier_entries', 'loom.code.tiers_unmeasured_orgs', 'loom.code.tier_orgs') AND TimeUnix > now() - INTERVAL 24 HOUR GROUP BY t, tier, MetricName, inst, Attributes) GROUP BY t, tier, MetricName, inst) GROUP BY t, tier, MetricName) GROUP BY t, tier) ORDER BY t",
       "alert": {
-        "name": "compiler tier stale",
-        "condition": "max(Value) > 200 for 2h",
-        "why": "A compiler-tier producer runs about every 30 min and indexes up to 200 translation units per pass; more than 200 commits behind for 2 h means the worker, the fetch or the tier's producer is wedged (a stalled submodule fetch, for example). Override and caller answers silently degrade to the parser tier meanwhile."
+        "name": "code tier lags unmeasured",
+        "condition": "max(unmeasured_share) > 0.05 for 30m",
+        "why": "LoomCodeTierLagsUnmeasured at the chart's defaults: at least 5 entries in at least 3 orgs and more than 5% of the tier's entries (codeTierUnmeasuredRatio) have no lag counted against a fetch within two ingest passes, so the behind tile cannot see them: the ingest pass falls behind its entries, their fetches fail, or nothing runs it. Check the code_ingest worker in /v1/admin/workers.status."
       }
     },
     {
-      "id": "tier_lag_seconds",
-      "title": "Tier lag (s): age of the oldest commit each tier has not reached, by namespace and tier",
+      "id": "tiers_failing",
+      "title": "Failing entries, operator-side or shared causes: share of the entries running each tier (0 under the floors)",
       "chart": "line",
       "source": "metrics",
-      "sql": "SELECT toStartOfInterval(TimeUnix, INTERVAL 5 MINUTE) AS t, concat(Attributes['loom.namespace'], ' ', Attributes['tier']) AS series, max(Value) AS lag_s FROM default.otel_metrics_gauge WHERE MetricName = 'loom.code.tier_lag_seconds' AND TimeUnix > now() - INTERVAL 24 HOUR GROUP BY t, series ORDER BY t",
+      "sql": "SELECT t, tier, if(failing >= 5 AND failing_orgs >= least(orgs, 3), round(failing / greatest(entries, 1), 4), 0) AS failing_share FROM (SELECT t, tier, maxIf(v, MetricName = 'loom.code.tiers_failing') AS failing, maxIf(v, MetricName = 'loom.code.tier_entries') AS entries, maxIf(v, MetricName = 'loom.code.tiers_failing_orgs') AS failing_orgs, maxIf(v, MetricName = 'loom.code.tier_orgs') AS orgs FROM (SELECT t, tier, MetricName, max(v) AS v FROM (SELECT t, tier, MetricName, inst, sum(last) AS v FROM (SELECT toStartOfInterval(TimeUnix, INTERVAL 5 MINUTE) AS t, Attributes['tier'] AS tier, MetricName, ResourceAttributes['service.instance.id'] AS inst, argMax(Value, TimeUnix) AS last FROM default.otel_metrics_gauge WHERE MetricName IN ('loom.code.tiers_failing', 'loom.code.tier_entries', 'loom.code.tiers_failing_orgs', 'loom.code.tier_orgs') AND (MetricName != 'loom.code.tiers_failing' OR Attributes['owner'] IN ('operator', 'shared')) AND TimeUnix > now() - INTERVAL 24 HOUR GROUP BY t, tier, MetricName, inst, Attributes) GROUP BY t, tier, MetricName, inst) GROUP BY t, tier, MetricName) GROUP BY t, tier) ORDER BY t",
       "alert": {
-        "name": "code tier lag",
-        "condition": "min(Value) > 1800 for 10m",
-        "why": "A consumer that waits for commit_coverage.ready on a new merge waits on the slowest tier. This gauge is the age of the oldest commit a tier has not reached, measured from the watermark rows and the mirror, never from a producer's log: a watermark that stops while git_head moves grows it without bound, while the producer can keep logging that it is current. min over the window keeps a normal cycle (commit lands just after a pass) from paging; 30 min is the default. Tier `fast` is the ingest poller against the fetched tip; the others are compiler tiers against git_head. Keep the threshold above the slowest tier's normal cycle (producer interval plus run time)."
+        "name": "code tiers failing",
+        "condition": "max(failing_share) > 0.05 for 15m",
+        "why": "LoomCodeTiersFailing at the chart's defaults: at least 5 failing entries in at least 3 orgs and more than 5% of the tier's entries (codeTierFailingRatio) fail, past the LOOM_CODE_TIER_FAILING_* thresholds, for a kind the operator owns (disk, egress, git_lock, permission) or may own (credential; jvm_dependency: a registry the sandbox cannot reach, or a host that did not answer; network, timeout, harness, unknown). A kind the tenant owns (its own build, pins or submodules) is the tenant's to fix and alerts no operator. The failing-by-kind tile splits them; /v1/health (code_tier_failing) and code.repos tier_health give each entry's fix."
       }
     },
     {
-      "id": "tier_failing",
-      "title": "Failing tiers: failed passes in a row, by namespace and tier",
-      "chart": "line",
+      "id": "tiers_failing_by_kind",
+      "title": "Failing entries by tier, owner and kind, over the tier's entries and orgs",
+      "chart": "table",
       "source": "metrics",
-      "sql": "SELECT toStartOfInterval(TimeUnix, INTERVAL 5 MINUTE) AS t, concat(Attributes['loom.namespace'], ' ', Attributes['tier']) AS series, max(Value) AS failed_passes FROM default.otel_metrics_gauge WHERE MetricName = 'loom.code.tier_failing' AND TimeUnix > now() - INTERVAL 24 HOUR GROUP BY t, series ORDER BY t",
-      "alert": {
-        "name": "code tier failing",
-        "condition": "max(Value) > 0 for 15m",
-        "why": "A tier that fails on every pass falls behind, and the lag gauges only say how far behind it is, not why. The series is the run of failed passes per namespace and tier (not per error kind or severity, which can change during a run and would restart the alert's wait); the points carry both, and the gauge reports exactly the tiers /v1/health's code_tier_failing problem reports, so its thresholds are the LOOM_CODE_TIER_FAILING_* settings; that problem and code.repos tier_health carry the fix. A tier stops reporting on its next successful pass."
-      }
+      "sql": "SELECT tier, owner, kind, max(v) AS failing, any(entries) AS entries, any(failing_orgs) AS failing_orgs, any(orgs) AS orgs FROM (SELECT f.tier AS tier, f.owner AS owner, f.kind AS kind, f.inst AS inst, sum(f.last) AS v, maxIf(g.last, g.MetricName = 'loom.code.tier_entries') AS entries, maxIf(g.last, g.MetricName = 'loom.code.tiers_failing_orgs') AS failing_orgs, maxIf(g.last, g.MetricName = 'loom.code.tier_orgs') AS orgs FROM (SELECT Attributes['tier'] AS tier, Attributes['owner'] AS owner, Attributes['kind'] AS kind, ResourceAttributes['service.instance.id'] AS inst, argMax(Value, TimeUnix) AS last FROM default.otel_metrics_gauge WHERE MetricName = 'loom.code.tiers_failing' AND TimeUnix > now() - INTERVAL 15 MINUTE GROUP BY tier, owner, kind, inst, Attributes) AS f LEFT JOIN (SELECT Attributes['tier'] AS tier, MetricName, ResourceAttributes['service.instance.id'] AS inst, argMax(Value, TimeUnix) AS last FROM default.otel_metrics_gauge WHERE MetricName IN ('loom.code.tier_entries', 'loom.code.tiers_failing_orgs', 'loom.code.tier_orgs') AND TimeUnix > now() - INTERVAL 15 MINUTE GROUP BY tier, MetricName, inst) AS g ON g.tier = f.tier AND g.inst = f.inst GROUP BY tier, owner, kind, inst) GROUP BY tier, owner, kind HAVING failing > 0 ORDER BY failing DESC"
     },
     {
-      "id": "stale_files",
-      "title": "Stale files: indexed paths whose chunks predate their last change, by namespace",
+      "id": "entries_with_stale_files",
+      "title": "Entries whose stale paths outnumber one reconcile pass's heal: share of the indexed entries (0 under the floor)",
       "chart": "line",
       "source": "metrics",
-      "sql": "SELECT toStartOfInterval(TimeUnix, INTERVAL 5 MINUTE) AS t, Attributes['loom.namespace'] AS ns, max(Value) AS stale_files FROM default.otel_metrics_gauge WHERE MetricName = 'loom.code.stale_files' AND TimeUnix > now() - INTERVAL 24 HOUR GROUP BY t, ns ORDER BY t",
+      "sql": "SELECT t, if(stale >= 5, round(stale / greatest(entries, 1), 4), 0) AS stale_share FROM (SELECT t, maxIf(v, MetricName = 'loom.code.entries_with_stale_files') AS stale, maxIf(v, MetricName = 'loom.code.tier_entries' AND tier = 'ingest') AS entries FROM (SELECT t, tier, MetricName, max(v) AS v FROM (SELECT t, tier, MetricName, inst, sum(last) AS v FROM (SELECT toStartOfInterval(TimeUnix, INTERVAL 5 MINUTE) AS t, Attributes['tier'] AS tier, MetricName, ResourceAttributes['service.instance.id'] AS inst, argMax(Value, TimeUnix) AS last FROM default.otel_metrics_gauge WHERE MetricName IN ('loom.code.entries_with_stale_files', 'loom.code.tier_entries') AND TimeUnix > now() - INTERVAL 24 HOUR GROUP BY t, tier, MetricName, inst, Attributes) GROUP BY t, tier, MetricName, inst) GROUP BY t, tier, MetricName) GROUP BY t) ORDER BY t",
       "alert": {
         "name": "code index content drift",
-        "condition": "max(Value) > 200 for 3h",
-        "why": "Watermarks count commits walked, not rows refreshed: every lag gauge can read 0 while a large share of function rows carry stale line numbers. The ingest worker reconciles hourly and heals up to 200 paths per pass, so a count above 200 for 3 h means drift is outpacing repair (or the heal is failing) and positional answers (code.symbol lines, code.enclosing, grep shim) are wrong for those files."
+        "condition": "max(stale_share) > 0.05 for 3h",
+        "why": "Watermarks count commits walked, not rows refreshed: every lag can read 0 while function rows carry stale line numbers. The ingest worker reconciles hourly and heals up to LOOM_CODE_RECONCILE_HEAL_PER_PASS paths per pass, so an entry above that count for 3 h is drifting faster than repair (or the heal is failing), and positional answers (code.symbol lines, code.enclosing, grep shim) are wrong for those files. LoomCodeContentDrift fires at the chart's codeTierMinEntries entries and codeTierBehindRatio of the indexed entries."
       }
     },
     {
-      "id": "pr_cursor_age",
-      "title": "PR-history cursor age (s)",
+      "id": "code_link_repos_behind",
+      "title": "Repositories whose memory links trail their indexed head, and the repositories the link pass follows",
       "chart": "line",
       "source": "metrics",
-      "sql": "SELECT toStartOfInterval(TimeUnix, INTERVAL 15 MINUTE) AS t, Attributes['loom.namespace'] AS ns, max(Value) AS age_s FROM default.otel_metrics_gauge WHERE MetricName = 'loom.code.pr_cursor_age_seconds' AND TimeUnix > now() - INTERVAL 7 DAY GROUP BY t, ns ORDER BY t"
-    },
-    {
-      "id": "files_errored",
-      "title": "Files the indexer could not process",
-      "chart": "number",
-      "source": "metrics",
-      "sql": "SELECT Attributes['loom.namespace'] AS ns, argMax(Value, TimeUnix) AS files_errored FROM default.otel_metrics_gauge WHERE MetricName = 'loom.code.files_errored' AND TimeUnix > now() - INTERVAL 1 HOUR GROUP BY ns"
+      "sql": "SELECT t, MetricName AS series, max(v) AS repositories FROM (SELECT toStartOfInterval(TimeUnix, INTERVAL 5 MINUTE) AS t, MetricName, ResourceAttributes['service.instance.id'] AS inst, argMax(Value, TimeUnix) AS v FROM default.otel_metrics_gauge WHERE MetricName IN ('loom.memory.code_link_repos_behind', 'loom.memory.code_link_repos') AND TimeUnix > now() - INTERVAL 24 HOUR GROUP BY t, MetricName, inst) GROUP BY t, series ORDER BY t"
     },
     {
       "id": "ops_rate",
       "title": "Code ops per 5 min, by operation",
       "chart": "line",
       "source": "traces",
-      "sql": "SELECT toStartOfInterval(Timestamp, INTERVAL 5 MINUTE) AS t, SpanAttributes['loom.operation'] AS op, count() AS calls FROM default.otel_traces WHERE ParentSpanId = '' AND SpanAttributes['loom.operation'] LIKE 'code.%' AND Timestamp > now() - INTERVAL 24 HOUR GROUP BY t, op ORDER BY t"
+      "sql": "SELECT toStartOfInterval(Timestamp, INTERVAL 5 MINUTE) AS t, SpanAttributes['loom.operation'] AS op, count() AS calls FROM default.otel_traces WHERE SpanAttributes['loom.call.root'] = 'true' AND SpanAttributes['loom.operation'] LIKE 'code.%' AND Timestamp > now() - INTERVAL 24 HOUR GROUP BY t, op ORDER BY t"
     },
     {
       "id": "agents",
       "title": "Who is calling: per consumer/agent calls, p95 and abstain rate",
       "chart": "table",
       "source": "traces",
-      "sql": "SELECT coalesce(nullIf(SpanAttributes['loom.code.consumer'], ''), nullIf(SpanAttributes['loom.agent'], '-'), SpanAttributes['enduser.id']) AS who, SpanAttributes['loom.operation'] AS op, count() AS calls, round(quantile(0.95)(Duration / 1e6)) AS p95_ms, round(countIf(SpanAttributes['loom.code.abstain'] = 'true') / count(), 3) AS abstain_rate FROM default.otel_traces WHERE ParentSpanId = '' AND SpanAttributes['loom.operation'] LIKE 'code.%' AND Timestamp > now() - INTERVAL 24 HOUR GROUP BY who, op ORDER BY calls DESC LIMIT 40"
+      "sql": "SELECT coalesce(nullIf(SpanAttributes['loom.code.consumer'], ''), nullIf(SpanAttributes['loom.agent'], '-'), SpanAttributes['enduser.id']) AS who, SpanAttributes['loom.operation'] AS op, count() AS calls, round(quantile(0.95)(Duration / 1e6)) AS p95_ms, round(countIf(SpanAttributes['loom.code.abstain'] = 'true') / count(), 3) AS abstain_rate FROM default.otel_traces WHERE SpanAttributes['loom.call.root'] = 'true' AND SpanAttributes['loom.operation'] LIKE 'code.%' AND Timestamp > now() - INTERVAL 24 HOUR GROUP BY who, op ORDER BY calls DESC LIMIT 40"
     },
     {
       "id": "ops_latency",
-      "title": "p50 / p95 per code op (ms) — compare with budget_p99_ms in server/code/api/ops.py",
+      "title": "p50 / p95 per code op (ms, call span: gates, handler and post-handler rows) — compare with budget_p99_ms in server/code/api/ops.py",
       "chart": "table",
       "source": "traces",
-      "sql": "SELECT SpanAttributes['loom.operation'] AS op, count() AS calls, round(quantile(0.5)(Duration / 1e6)) AS p50_ms, round(quantile(0.95)(Duration / 1e6)) AS p95_ms, round(quantile(0.99)(Duration / 1e6)) AS p99_ms FROM default.otel_traces WHERE ParentSpanId = '' AND SpanAttributes['loom.operation'] LIKE 'code.%' AND Timestamp > now() - INTERVAL 24 HOUR GROUP BY op ORDER BY calls DESC"
+      "sql": "SELECT SpanAttributes['loom.operation'] AS op, count() AS calls, round(quantile(0.5)(Duration / 1e6)) AS p50_ms, round(quantile(0.95)(Duration / 1e6)) AS p95_ms, round(quantile(0.99)(Duration / 1e6)) AS p99_ms FROM default.otel_traces WHERE SpanAttributes['loom.call.root'] = 'true' AND SpanAttributes['loom.operation'] LIKE 'code.%' AND Timestamp > now() - INTERVAL 24 HOUR GROUP BY op ORDER BY calls DESC"
     },
     {
       "id": "ops_waterfall",
@@ -120,17 +94,17 @@
     },
     {
       "id": "errors",
-      "title": "Failed code requests by op and status",
+      "title": "Failed code calls by operation and outcome",
       "chart": "line",
       "source": "traces",
-      "sql": "SELECT toStartOfInterval(Timestamp, INTERVAL 15 MINUTE) AS t, SpanAttributes['loom.operation'] AS op, SpanAttributes['http.status_code'] AS status, count() AS n FROM default.otel_traces WHERE ParentSpanId = '' AND SpanAttributes['loom.operation'] LIKE 'code.%' AND toUInt16OrZero(SpanAttributes['http.status_code']) >= 400 AND Timestamp > now() - INTERVAL 24 HOUR GROUP BY t, op, status ORDER BY t"
+      "sql": "SELECT toStartOfInterval(Timestamp, INTERVAL 15 MINUTE) AS t, SpanAttributes['loom.operation'] AS op, SpanAttributes['loom.call.outcome'] AS outcome, count() AS n FROM default.otel_traces WHERE SpanAttributes['loom.call.root'] = 'true' AND SpanAttributes['loom.operation'] LIKE 'code.%' AND outcome IN ('error', 'refusal', 'timeout') AND Timestamp > now() - INTERVAL 24 HOUR GROUP BY t, op, outcome ORDER BY t"
     },
     {
       "id": "stale_share",
       "title": "Share of code answers served from a stale index",
       "chart": "line",
       "source": "traces",
-      "sql": "SELECT toStartOfInterval(Timestamp, INTERVAL 30 MINUTE) AS t, round(countIf(SpanAttributes['loom.code.stale'] = 'true') / count(), 3) AS stale_share, count() AS answers FROM default.otel_traces WHERE ParentSpanId = '' AND SpanAttributes['loom.operation'] LIKE 'code.%' AND mapContains(SpanAttributes, 'loom.code.stale') AND Timestamp > now() - INTERVAL 24 HOUR GROUP BY t ORDER BY t"
+      "sql": "SELECT toStartOfInterval(Timestamp, INTERVAL 30 MINUTE) AS t, round(countIf(SpanAttributes['loom.code.stale'] = 'true') / count(), 3) AS stale_share, count() AS answers FROM default.otel_traces WHERE SpanAttributes['loom.call.root'] = 'true' AND SpanAttributes['loom.operation'] LIKE 'code.%' AND mapContains(SpanAttributes, 'loom.code.stale') AND Timestamp > now() - INTERVAL 24 HOUR GROUP BY t ORDER BY t"
     },
     {
       "id": "abstain_rate",
@@ -167,7 +141,7 @@
       "alert": {
         "name": "code worker failing",
         "condition": "max(Value) >= 3 for 10m",
-        "why": "The supervisor only logs a DEGRADED line at three failures; this is the same signal as a page. Covers ingest, pr_history, scip apply/delta, summary, embed recovery."
+        "why": "The supervisor only logs a DEGRADED line at three failures; LoomWorkerFailing reads the same streak, with no 10 minute hold. Covers ingest, pr_history, scip apply/delta, summary, embed recovery."
       }
     },
     {
@@ -176,6 +150,27 @@
       "chart": "bar",
       "source": "sql",
       "sql": "SELECT toDate(ts) AS d, countIf(action = 'shunt_hit') AS hits, countIf(action = 'shunt_pass') AS passes, sum(tokens_saved) AS tokens_saved FROM loom.code_search_outcome WHERE action IN ('shunt_hit', 'shunt_pass') AND ts > now() - INTERVAL 30 DAY GROUP BY d ORDER BY d"
+    },
+    {
+      "id": "hook_decisions",
+      "title": "Code hook decisions per day, by client",
+      "chart": "bar",
+      "source": "sql",
+      "sql": "SELECT toStartOfDay(ts) AS t, client, toString(decision) AS decision_name, count() AS events FROM loom.code_hook_events FINAL WHERE ts > now() - INTERVAL 14 DAY GROUP BY t, client, decision_name ORDER BY t SETTINGS do_not_merge_across_partitions_select_final = 1, use_skip_indexes_if_final_exact_mode = 0, optimize_move_to_prewhere_if_final = 1"
+    },
+    {
+      "id": "hook_answered_share",
+      "title": "Answered share of eligible calls per week, by client",
+      "chart": "line",
+      "source": "sql",
+      "sql": "SELECT toMonday(ts, 'UTC') AS t, client, countIf(decision = 'answered') AS answered, countIf(decision IN ('answered', 'no_full_answer')) AS eligible, round(answered / greatest(eligible, 1), 3) AS answered_share FROM loom.code_hook_events FINAL WHERE ts > now() - INTERVAL 56 DAY GROUP BY t, client ORDER BY t SETTINGS do_not_merge_across_partitions_select_final = 1, use_skip_indexes_if_final_exact_mode = 0, optimize_move_to_prewhere_if_final = 1"
+    },
+    {
+      "id": "trace_session_share",
+      "title": "Direct code calls with a session, by client",
+      "chart": "line",
+      "source": "sql",
+      "sql": "SELECT toStartOfDay(ts) AS t, client, round(countIf(session_id != '-') / count(), 3) AS attributed_share, count() AS calls FROM loom.code_search_trace WHERE ts > now() - INTERVAL 14 DAY AND origin NOT IN ('hook', 'worker') AND client NOT IN ('', 'dashboard') AND positionCaseInsensitive(consumer, 'bench') = 0 GROUP BY t, client ORDER BY t"
     },
     {
       "id": "outcome_loop",

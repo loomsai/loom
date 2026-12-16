@@ -140,11 +140,14 @@ def test_a_narrower_window_is_derived_and_a_newer_tip_reads_only_its_commits(
 
 def test_only_the_most_recently_used_bases_are_held(git_calls: list[tuple[str, ...]]) -> None:
     async def run() -> None:
-        for i in range(cb._WIDE_MAX + 2):
+        for i in range(cb._WIDE.maxsize + 2):
             w = _window("m3")
             w.base_sha = f"base{i}"
             await cb._graph("m.git", w)
 
     asyncio.run(run())
-    assert len(cb._WIDE) == cb._WIDE_MAX
-    assert ("m.git", "base0") not in cb._WIDE and ("m.git", f"base{cb._WIDE_MAX + 1}") in cb._WIDE
+    assert len(cb._WIDE) == cb._WIDE.maxsize
+    assert ("m.git", "base0") not in cb._WIDE and (
+        "m.git",
+        f"base{cb._WIDE.maxsize + 1}",
+    ) in cb._WIDE

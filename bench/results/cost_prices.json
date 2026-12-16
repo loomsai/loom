@@ -1,0 +1,42 @@
+{
+  "prices": {
+    "source": "list prices, AWS us-east-1: ClickHouse Cloud Scale tier and Managed Postgres (https://clickhouse.com/pricing); AWS on-demand rates for Loom's nodes and gp3 volumes",
+    "clickhouse_unit_hour_usd": 0.29846,
+    "clickhouse_tb_month_usd": 25.3,
+    "postgres_i8g_8gib_hour_usd": 0.14586,
+    "web_vcpu_hour_usd": 0.0408,
+    "worker_vcpu_hour_usd": [0.0408, 0.05355],
+    "volume_gb_month_usd": 0.08
+  },
+  "cell": {
+    "memories": 250000000,
+    "fill": [1.0, 0.8],
+    "hours_a_month": 730,
+    "peak_over_average": 3,
+    "clickhouse_busy_share": 0.5,
+    "sets_a_memory_a_month": 1.2,
+    "searches_a_memory_a_month": 2.4,
+    "gets_a_memory_a_month": 2.4,
+    "search_cpu_ms": [394, 536],
+    "publication_cpu_ms_a_set": 3.19,
+    "entity_re_emit_cpu_ms_a_set": 2.08,
+    "clickhouse_backups": 2,
+    "postgres_instances": 3,
+    "postgres_instance_gib": 128,
+    "embedding_tokens_a_set": 88.3,
+    "embedding_tokens_a_query": 18.2,
+    "embeds_a_search": 2,
+    "entity_input_tokens_a_set": 99.2,
+    "entity_output_tokens_a_set": 10.6,
+    "web_processes": [354, 421],
+    "web_vcpu_a_process": 0.5,
+    "worker_vcpu": 32,
+    "volume_gib": 2048,
+    "publication_passes_a_second": 16,
+    "publication_pass_vcpu": 0.074,
+    "compaction_backup_tb": 30,
+    "compaction_vcpu": [1.7, 1.9],
+    "scan_threads_above_peak": 120,
+    "scan_busy_share": 0.54
+  }
+}

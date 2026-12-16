@@ -133,6 +133,26 @@ def test_the_wider_of_two_rows_for_one_declaration_wins_and_either_scip_row_mark
     assert (got["end_line"], got["tier"], got["signature"]) == (40, "scip", "void f()")
 
 
+def test_compiler_confirmation_preserves_parsers_real_zero_argument_signature() -> None:
+    from server.code.app.symbol.outline import outline_entry
+    from server.code.store.index import collapse_outline_rows
+
+    parser = {
+        "path": "src/cli.py",
+        "qualified_name": "src.cli::validate",
+        "kind": "function",
+        "start_line": 10,
+        "end_line": 12,
+        "tier": "treesitter",
+        "signature": "()",
+    }
+    compiler = {**parser, "tier": "scip", "end_line": 10}
+    for rows in ([parser, compiler], [compiler, parser]):
+        (row,) = collapse_outline_rows(rows)
+        assert row["tier"] == "scip"
+        assert outline_entry(row)["signature"] == "()"
+
+
 class _FakeRepo:
     def __init__(self) -> None:
         self.outline_calls: list[tuple[str, tuple[str, ...] | None]] = []
@@ -382,18 +402,29 @@ def test_outline_keeps_a_dot_directory_path(monkeypatch):
 
 
 def test_large_lane_containers_take_the_outline_path_not_only_the_member_fold_set():
-    """Rust trait / impl, a vitest suite, a TypeScript const object and a Prisma model are
-    outlined like a C++ class once they span the threshold; the member fold's narrower
-    set (callers of a class fold its methods' callers) is a separate constant."""
+    """Rust trait / impl, a Swift extension, a vitest suite, a TypeScript const object and a
+    Prisma model are outlined like a C++ class once they span the threshold; the member
+    fold's narrower set (callers of a class fold its methods' callers) is a separate
+    constant."""
     from server.code.app.symbol.dispatch import _MEMBER_FOLD_KINDS
     from server.code.app.symbol.outline import AUTO_OUTLINE_MIN_LINES, _is_large_container
 
     def row(kind: str, lines: int) -> dict[str, Any]:
         return {"kind": kind, "start_line": 10, "end_line": 10 + lines - 1}
 
-    for kind in ("trait", "impl", "suite", "const", "model", "class", "struct", "interface"):
+    for kind in (
+        "trait",
+        "impl",
+        "type_extension",
+        "suite",
+        "const",
+        "model",
+        "class",
+        "struct",
+        "interface",
+    ):
         assert _is_large_container(row(kind, AUTO_OUTLINE_MIN_LINES)), kind
         assert not _is_large_container(row(kind, AUTO_OUTLINE_MIN_LINES - 1)), kind
     assert not _is_large_container(row("function", 5000)), "a long function keeps its body"
     assert not _is_large_container(row("namespace", 5000)), "a namespace has no skeleton"
-    assert "trait" not in _MEMBER_FOLD_KINDS and "namespace" in _MEMBER_FOLD_KINDS
+    assert "impl" not in _MEMBER_FOLD_KINDS and "namespace" in _MEMBER_FOLD_KINDS

@@ -1,0 +1,19 @@
+flowchart TB
+%% code.diagram module at 1a2b3c4
+subgraph g1 ["server/code/"]
+  n3["app/"]
+  n4["domain/"]
+  n5["store/"]
+end
+n1["clickhouse_connect"]
+n2["pydantic"]
+n6["core/"]
+n7["memory/"]
+n3 -.->|"6 calls"| n2
+n3 -->|"41 calls"| n4
+n3 -->|"27 calls"| n5
+n5 -.->|"14 calls"| n1
+n5 -->|"9 calls"| n6
+n7 -.->|"3 calls"| n6
+classDef external fill:#e7f5ff,stroke:#1c7ed6,color:#212529
+class n1,n2 external

@@ -1,4 +1,9 @@
-"""memory.recall handler — the raw turns, by text and by time."""
+"""memory.recall handler — the raw turns, by text and by time.
+
+The turns are session search's evidence leg (`server.knowledge.app.evidence_recall`): BM25
+over the kept turns with the evidence corpus's word statistics, inside the caller's session
+reach and the namespace's retention window, each turn once however many extraction windows
+kept it."""
 
 from __future__ import annotations
 
@@ -7,12 +12,16 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from server.core.ch import get_client, sequential_reads
+from server.core import bm25
+from server.core.ch import sequential_reads
 from server.core.cursors import decode_cursor, encode_cursor
 from server.core.errors import AuthInsufficientError
 from server.core.naming import named
+from server.knowledge.app.evidence_recall import recall_page
+from server.knowledge.app.session_reach import session_reach
 from server.memory.api.models_temporal import MemoryRecallInput, MemoryRecallOutput, _RecallTurn
 from server.memory.domain import recall as svc
+from server.observability import degradations
 
 
 def _session_read(thread: str, scoped: MemoryRecallInput) -> str | None:
@@ -30,15 +39,16 @@ async def handle_memory_recall(input: MemoryRecallInput) -> MemoryRecallOutput:
     from server.identity.domain.read_scope import pin_read_filters
     from server.memory.store import read_your_writes_enabled
 
-    tokens = svc.query_tokens(input.query)
+    # The words the evidence index holds: 3 bytes or more.
+    tokens = bm25.floor_tokens(svc.query_tokens(input.query))
     if not tokens and input.since is None and input.until is None and not input.thread:
         raise HTTPException(
             status_code=400,
             detail={
                 "code": "RECALL_REQUIRES_FILTER",
                 "message": (
-                    "Provide a query with at least one non-stop-word token, "
-                    "a since/until window, or a thread (session) to scope the read"
+                    "Provide a query with at least one non-stop-word token of 3 or more "
+                    "characters, a since/until window, or a thread (session) to scope the read"
                 ),
             },
         )
@@ -46,8 +56,6 @@ async def handle_memory_recall(input: MemoryRecallInput) -> MemoryRecallOutput:
     # Read scope: the token's ceiling narrows the request; a pinned token never reads another
     # user's turns.
     scoped, _ = pin_read_filters(input, current_auth())
-    uid = named(scoped.user_id)
-    sid = _session_read(input.thread, scoped)
     order = svc.resolve_order(input.order, tokens)
 
     cursor: tuple[Any, str] | None = None
@@ -60,31 +68,29 @@ async def handle_memory_recall(input: MemoryRecallInput) -> MemoryRecallOutput:
                 detail={"code": "BAD_CURSOR", "message": "cursor is not one this op issued"},
             ) from None
 
-    ch = get_client()
-    flt = svc.RecallFilter(
-        tokens=tokens,
-        match=input.match,
-        since=input.since,
-        until=input.until,
-        role=input.role,
-        agent=input.agent,
-        user_id=uid,
-        session_id=sid,
-    )
-    page_sql, page_params = svc.build_recall_sql(
-        flt, order=order, cursor=cursor, offset=input.offset, limit=input.top_k
-    )
-    count_sql, count_params = svc.build_count_sql(flt)
-    ident = {"org": input.org, "ns": input.namespace}
-    page_params.update(ident)
-    count_params.update(ident)
-
+    # The token's session bound refuses before anything is read.
+    session_id = _session_read(input.thread, scoped)
+    reach = await session_reach(input.org, [input.namespace])
     scope = sequential_reads() if read_your_writes_enabled() else nullcontext()
     with scope:
-        rows = await ch.query_all(page_sql, params=page_params)
-        total_row = await ch.query_one(count_sql, params=count_params)
+        rows, total = await recall_page(
+            org=input.org,
+            namespace=input.namespace,
+            reach=reach,
+            tokens=tokens,
+            match=input.match,
+            since=input.since,
+            until=input.until,
+            agent=None if input.agent in ("*", "-") else input.agent,
+            session_id=session_id,
+            role=input.role or None,
+            user_id=named(scoped.user_id),
+            order=order,
+            limit=input.top_k + 1,
+            offset=input.offset,
+            cursor=cursor,
+        )
     page, more = svc.page_rows(list(rows or []), input.top_k)
-    total = int((total_row or {}).get("n") or 0)
 
     turns: list[_RecallTurn] = []
     chars = 0
@@ -97,7 +103,7 @@ async def handle_memory_recall(input: MemoryRecallInput) -> MemoryRecallOutput:
             _RecallTurn(
                 evidence_id=str(r.get("eid") or ""),
                 session_id=str(r.get("session_id") or ""),
-                role=str(r.get("role") or ""),
+                role=str(r.get("said") or ""),
                 actor=str(r.get("actor") or ""),
                 observed_at=str(r.get("observed") or "")[:19],
                 content=shown,
@@ -116,7 +122,8 @@ async def handle_memory_recall(input: MemoryRecallInput) -> MemoryRecallOutput:
 
                 ts = datetime.fromisoformat(str(last.get("observed"))[:19])
                 next_cursor = encode_cursor(ts, str(last.get("eid") or ""))
-            except Exception:  # noqa: BLE001 — the last page has no cursor
+            except Exception as exc:  # noqa: BLE001 — the last page has no cursor
+                degradations.partial("memory.recall", "next_cursor_dropped", exc)
                 next_cursor = ""
         else:
             next_offset = int(input.offset) + len(page)
@@ -128,7 +135,7 @@ async def handle_memory_recall(input: MemoryRecallInput) -> MemoryRecallOutput:
         has_more=more,
         next_cursor=next_cursor,
         next_offset=next_offset,
-        order=order,  # type: ignore[arg-type]
+        order=order,
         query_tokens=tokens,
         tokens_returned=chars // 4,
     )

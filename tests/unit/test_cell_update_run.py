@@ -13,7 +13,8 @@ import httpx
 import pytest
 
 from server.cli import cell_control, cell_update_participants, cell_update_pg, cell_update_run
-from server.core import cell
+from server.core import cell, deployment_config
+from server.settings import settings
 
 
 def value(issuer="old", *, scim=False, orgs=()):
@@ -229,3 +230,173 @@ async def test_revert_repairs_tenancy_for_pending_placements_before_dropping_fin
     before = run.row.copy()
     await run.configuration()
     held.assert_awaited_once_with(before["current_fp"], before["next_fp"])
+
+
+@pytest.mark.asyncio
+async def test_a_later_cell_row_with_a_recorded_pair_takes_the_directory_path(
+    coordinator, monkeypatch
+):
+    """The row's pair sends update to the directory, naming the `keys_fp` that prepare's
+    settings give (the value registration recorded)."""
+    run, events = coordinator
+    registered = deployment_config.fingerprints(settings)["keys_fp"]
+    run.row = row(value()) | {"is_first": False, "state": "attaching", "keys_fp": registered}
+    run.state = replace(run.state, is_first=False, current=value(), pending=None)
+    run.args.config, run.target = Path("target"), value("new")
+    monkeypatch.delattr(run, "publish")
+    monkeypatch.delattr(run, "held_orgs")
+    sent = []
+
+    async def post(_run, path, body):
+        sent.append((path, body["keys_fp"]))
+        current, pending = cell_update_run.fingerprints.configuration_pair(
+            run.row["current_fp"], run.row["next_fp"], body["target_fp"], body["action"]
+        )
+        return run.row | {"current_fp": current, "next_fp": pending}
+
+    async def mutate(_conn, _call, _row, path, body):
+        sent.append((path, body["keys_fp"]))
+        return {"orgs": []}
+
+    async def write(owner, expected, registered, current, pending, placed):
+        events.append("local-write")
+        run.state = replace(expected, current=current, pending=pending)
+        return run.state
+
+    monkeypatch.setattr(cell_update_run.probe, "post", post)
+    monkeypatch.setattr(cell_control, "mutate", mutate)
+    monkeypatch.setattr(cell_update_pg, "write", write)
+    result = await run.configuration()
+    assert sent == [("/configuration", registered), ("/configuration/placements", registered)]
+    assert result["directory_reserved"] is True
+    assert events == ["local-write", "durable"]
+
+
+@pytest.mark.asyncio
+async def test_a_later_attaching_cell_updates_with_its_configured_orgs_unplaced(
+    coordinator, monkeypatch
+):
+    """A later cell's configured orgs are reserved, never placed while it is attaching:
+    the directory's empty placement proof is accepted, not refused as missing."""
+    run, events = coordinator
+    registered = deployment_config.fingerprints(settings)["keys_fp"]
+    held = value(orgs=("acme",))
+    run.row = row(held) | {"is_first": False, "state": "attaching", "keys_fp": registered}
+    run.state = replace(run.state, is_first=False, current=held, pending=None)
+    run.args.config, run.target = Path("target"), value("new", orgs=("acme",))
+    monkeypatch.delattr(run, "publish")
+    monkeypatch.delattr(run, "held_orgs")
+    asked = []
+
+    async def post(_run, path, body):
+        current, pending = cell_update_run.fingerprints.configuration_pair(
+            run.row["current_fp"], run.row["next_fp"], body["target_fp"], body["action"]
+        )
+        return run.row | {"current_fp": current, "next_fp": pending}
+
+    async def mutate(_conn, _call, _row, path, body):
+        asked.append(body["orgs"])
+        return {"orgs": []}
+
+    async def write(owner, expected, registered, current, pending, placed):
+        events.append(("local-write", placed))
+        run.state = replace(expected, current=current, pending=pending)
+        return run.state
+
+    monkeypatch.setattr(cell_update_run.probe, "post", post)
+    monkeypatch.setattr(cell_control, "mutate", mutate)
+    monkeypatch.setattr(cell_update_pg, "write", write)
+    result = await run.configuration()
+    assert asked == [["acme"]]
+    assert result["directory_reserved"] is True
+    assert events == [("local-write", []), "durable"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("orgs", [("acme",), ("acme", "beta", "gamma")])
+async def test_a_later_attaching_cell_refuses_other_configured_orgs_before_any_write(
+    coordinator, monkeypatch, orgs
+):
+    """A later cell keeps the configured orgs it registered: a target naming others
+    refuses before the directory publish and before the local write, so no finish is
+    left to be refused after the cell's Postgres moved."""
+    run, _events = coordinator
+    held = value(orgs=("acme", "beta"))
+    run.row = row(held) | {"is_first": False, "state": "attaching"}
+    run.state = replace(run.state, is_first=False, current=held, pending=None)
+    run.args.config, run.target = Path("target"), value("new", orgs=orgs)
+    monkeypatch.delattr(run, "publish")
+    monkeypatch.delattr(run, "held_orgs")
+
+    async def forbidden(*_args, **_kwargs):
+        raise AssertionError("refused before any publish or write")
+
+    monkeypatch.setattr(cell_update_run.probe, "post", forbidden)
+    monkeypatch.setattr(cell_update_pg, "write", forbidden)
+    with pytest.raises(cell_control.Refused, match="configured orgs are fixed at registration"):
+        await run.configuration()
+
+
+@pytest.mark.asyncio
+async def test_a_later_attaching_cell_refuses_other_configured_orgs_before_scim_or_claim(
+    coordinator, monkeypatch
+):
+    """The refusal comes from start's own selection, ahead of the SCIM precondition
+    (which can revoke) and the claim (which rotates the generation)."""
+    run, _events = coordinator
+    held = value(orgs=("acme", "beta"))
+    run.row = row(held) | {"is_first": False, "state": "attaching"}
+    run.state = replace(run.state, is_first=False, current=held, pending=None)
+    run.args.config = "target.yaml"
+
+    async def forbidden(*_args, **_kwargs):
+        raise AssertionError("refused before the SCIM check and the claim")
+
+    monkeypatch.setattr(cell_update_pg, "paired", lambda *_args: None)
+    monkeypatch.setattr(cell_update_run.cell_update_config, "read_target", lambda *_a: None)
+    monkeypatch.setattr(
+        cell_update_run.cell_update_config,
+        "target_fingerprint",
+        lambda *_args: value("new", orgs=("acme",)),
+    )
+    monkeypatch.setattr(cell_update_run.cell_scim, "check", forbidden)
+    monkeypatch.setattr(cell_control, "claim", forbidden)
+    with pytest.raises(cell_control.Refused, match="configured orgs are fixed at registration"):
+        await run.start(SimpleNamespace(conn=object()))
+
+
+def suffixed(suffix: str) -> dict:
+    taken = value()
+    return {**taken, "fields": {**taken["fields"], "org_host_suffix": suffix}}
+
+
+@pytest.mark.parametrize("backfilled", [False, True])
+def test_taking_org_hosts_needs_the_org_backfill_closed(monkeypatch, backfilled) -> None:
+    """A cell takes org hosts only once every org placed on it has its directory row: an
+    org placed before the directory and not backfilled would answer 421 on its host."""
+    run = cell_update_run.Run(None, Namespace(cell="first"), httpx.URL("http://r"), None)
+    run.state = cell_update_pg.State("dep-first", True, "first", "enforced", value(), None)
+    reads = []
+
+    async def transaction(work):
+        return await work()
+
+    async def done(conn):
+        reads.append(conn)
+        return backfilled
+
+    run.owner = SimpleNamespace(conn="conn", transaction=transaction)
+    monkeypatch.setattr(cell_update_pg, "backfilled", done)
+    import asyncio
+
+    if backfilled:
+        asyncio.run(run.org_host_precondition(suffixed("orgs.example.test")))
+    else:
+        with pytest.raises(cell_control.Refused):
+            asyncio.run(run.org_host_precondition(suffixed("orgs.example.test")))
+    assert reads == ["conn"]
+    # Another field's update, or the suffix the cell already takes, reads nothing more.
+    asyncio.run(run.org_host_precondition(value("new")))
+    run.state = replace(run.state, current=suffixed("orgs.example.test"))
+    asyncio.run(run.org_host_precondition(suffixed("orgs.example.test")))
+    assert reads == ["conn"]

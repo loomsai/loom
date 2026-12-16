@@ -82,32 +82,40 @@ def test_a_query_names_its_identifier_shaped_terms_as_written_and_lowercased() -
 
 @pytest.mark.asyncio
 async def test_the_keys_leg_matches_the_chunks_keys_and_reads_their_structure() -> None:
-    ch = StubCH(
-        rows=[
-            {
-                "namespace": "ns",
-                "source_uri": "repo://retention.sql",
-                "chunk_idx": 0,
-                "doc_version": 3,
-                "content": "CREATE TABLE events (...)",
-                "context": "",
-                "tags": [],
-                "chunk_metadata": (
-                    '{"block_type": "sql_statement", "section_path": [], "revision": 2,'
-                    ' "format": "sql", "locator": {"line_start": 1, "line_end": 3}}'
-                ),
-                "distance": 0.4,
-                "matched": ["events"],
-            }
-        ]
-    )
+    key = {"namespace": "ns", "source_uri": "repo://retention.sql", "chunk_idx": 0}
+    row = {
+        **key,
+        "doc_version": 3,
+        "content": "CREATE TABLE events (...)",
+        "context": "",
+        "tags": [],
+        "chunk_metadata": (
+            '{"block_type": "sql_statement", "section_path": [], "revision": 2,'
+            ' "format": "sql", "locator": {"line_start": 1, "line_end": 3}}'
+        ),
+        "distance": 0.4,
+        "matched": ["events"],
+    }
+
+    class Ranked(StubCH):
+        """The ranking's one key, then that key's row."""
+
+        async def query_all(
+            self, sql: str, params: dict[str, Any] | None = None
+        ) -> list[dict[str, Any]]:
+            await super().query_all(sql, params)
+            return [row] if len(self.calls) > 1 else [{**key, "doc_version": 3, "matched_n": 1}]
+
+    ch = Ranked()
     (hit,) = await keys_search(_q(keys=["events", "Events"]), ch=ch)
-    sql, params = ch.calls[0]
-    assert "hasAny(keys, {keys:Array(String)})" in sql
-    assert "ORDER BY length(matched) DESC, distance ASC" in sql
-    assert params["keys"] == ["events", "Events"] and params["org"] == "o"
+    (ranking, ranked), (rows, read) = ch.calls
+    assert "hasAny(keys, {query_keys:Array(String)})" in ranking
+    assert "ORDER BY matched_n DESC, namespace, source_uri, chunk_idx, doc_version" in ranking
+    assert ranked["query_keys"] == ["events", "Events"] and ranked["org"] == "o"
+    assert "arrayIntersect(keys, {query_keys:Array(String)}) AS matched" in rows
+    assert [tuple(k) for k in read["keys"]] == [("ns", "repo://retention.sql", 0, 3)]
     assert (hit.keys_matched, hit.block_type) == (("events",), "sql_statement")
-    assert (hit.revision, hit.format) == (2, "sql")
+    assert (hit.revision, hit.format, hit.doc_version) == (2, "sql", 3)
     assert hit.locator == {"line_start": 1, "line_end": 3}
     assert await keys_search(_q(keys=[]), ch=StubCH()) == []
 
@@ -267,8 +275,8 @@ def test_synthesize_names_each_cited_chunks_revision_and_locator(
         ),
     ]
 
-    async def _corpus(input: Any) -> tuple[list[CorpusChunk], int]:
-        return chunks, 1
+    async def _corpus(input: Any) -> tuple[list[CorpusChunk], int, int]:
+        return chunks, 1, 0
 
     async def _not_over(*a: Any, **k: Any) -> bool:
         return False

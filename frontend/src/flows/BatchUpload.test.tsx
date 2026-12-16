@@ -305,6 +305,50 @@ describe("BatchUpload", () => {
     expect(toast).toHaveBeenCalledWith("1 added, 1 failed", "info");
   });
 
+  it("a batch upload lists the refused files", async () => {
+    const onAdded = vi.fn();
+    const sha = "51".repeat(32);
+    const sentence =
+      "'b.md' is held by required regression suite 'finance' (revision 3): an administrator of the namespace " +
+      `records passing results for content hash ${sha} with knowledge.suites.submit_results (source_uri), then ` +
+      "send the same write again.";
+    vi.mocked(knowledgeIngestStatus).mockImplementation(async (_id, job) => {
+      const base = { found: true, ingestion_id: job, source_uri: job };
+      // A required suite holds b's text; a and c are stored.
+      if (job === "b.md")
+        return { ...base, state: "failed", error_code: "checks_required", error_message: sentence } as never;
+      return { ...base, state: "ready", revision: 1 } as never;
+    });
+    const entries = ["a.md", "b.md", "c.md"].map((n) => ({ file: new File(["x"], n), path: "" }));
+    render(
+      <BatchUpload
+        formatsRead
+        identity={{ org: "o", namespace: "n" }}
+        place="n"
+        entries={entries}
+        formats={FORMATS}
+        onAdded={onAdded}
+        onClose={() => {}}
+      />,
+    );
+    const user = userEvent.setup();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Upload 3 files to n" })).not.toHaveAttribute("aria-disabled"),
+    );
+    await user.click(screen.getByRole("button", { name: "Upload 3 files to n" }));
+    await waitFor(() => expect(toast).toHaveBeenCalledWith("2 added, 1 held by a suite", "info"));
+    const files = within(screen.getByRole("list", { name: "Files" })).getAllByRole("listitem");
+    expect(files.map((li) => li.textContent?.includes("Revision 1"))).toEqual([true, false, true]);
+    // The held file's row names the suite and the hash, beside the rows of the stored ones.
+    expect(files[1]).toHaveTextContent("Held by a suite");
+    expect(files[1]).toHaveTextContent(`Held by a required regression suite: ${sentence}`);
+    expect(files[1]).not.toHaveTextContent("Failed");
+    // Counted apart from a failure: nothing to send again, and Done closes without asking.
+    expect(screen.getByRole("status")).toHaveTextContent("2 of 3 sent · 1 held by a suite");
+    expect(screen.queryByRole("button", { name: /Retry/ })).toBeNull();
+    expect(onAdded).toHaveBeenCalled();
+  });
+
   it("a Stop confirmed after the run ended leaves the next run stoppable", async () => {
     let finish: (v: unknown) => void = () => {};
     vi.mocked(knowledgeIngestStatus).mockImplementation(
@@ -590,8 +634,12 @@ describe("BatchUpload", () => {
       );
       const made = await screen.findByRole("list", { name: "Collections the folders go to" });
       expect(screen.getByText("Creates 1 collection in Team:")).toBeInTheDocument();
-      expect(within(made).getByText("Q3 · 1 file · exists — files added to it")).toBeInTheDocument();
-      expect(within(made).getByText("Q3 › Drafts · 1 file")).toBeInTheDocument();
+      // The path's steps split by a chevron, heard as a slash.
+      expect(
+        within(made)
+          .getAllByRole("listitem")
+          .map((li) => li.textContent),
+      ).toEqual(["Q3 · 1 file · exists — files added to it", "Q3 / Drafts · 1 file"]);
       expect(screen.queryByRole("radiogroup")).toBeNull();
     });
 

@@ -163,12 +163,15 @@ async def test_native_commit_checks_decoded_review_state_before_publishing(monke
 
     class Conn:
         async def fetch(self, sql, *args):
-            if "loom.memory_current c" in sql:
-                return [{**head, "row": head}]
-            return [{"org": source.org, "scope": source.namespace, "generation": 5}]
+            if "loom.memory_refusals" in sql:
+                return []
+            if sql == pg_memory._JUDGE:
+                return [{**head, "row": head, "seq": 5, "generations": [5]}]
+            wrote.append((sql, args))
+            return [{"written": True, "idempotency_held": False, "org": None}]
 
-        async def fetchval(self, *args):
-            return False
+        async def fetchval(self, sql, *args):
+            return "pg_try_advisory" in sql
 
         async def execute(self, sql, *args):
             wrote.append((sql, args))
@@ -183,13 +186,12 @@ async def test_native_commit_checks_decoded_review_state_before_publishing(monke
     )
     if legacy:
         with pytest.raises(PermissionError):
-            await pg_memory.commit_versions([replacement], [{}])
-        assert not any(
-            sql in (pg_memory._UPSERT_HEADS, pg_memory._INSERT_REVISIONS) for sql, _ in wrote
-        )
+            await pg_memory.commit_versions([replacement], [{}], writer="human:test", rules={})
+        assert not any(sql == pg_memory._WRITE for sql, _ in wrote)
     else:
-        await pg_memory.commit_versions([replacement], [{}])
-        heads = next(args[-1] for sql, args in wrote if sql == pg_memory._UPSERT_HEADS)
+        await pg_memory.commit_versions([replacement], [{}], writer="human:test", rules={})
+        args = next(args for sql, args in wrote if sql == pg_memory._WRITE)
+        heads = pg_memory._WriteArgs(*args[: len(pg_memory._WriteArgs._fields)]).head_rows
         assert heads[0]["requires_review"] == 0
 
 

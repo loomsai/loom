@@ -18,6 +18,7 @@ from server.code.app.common import (
 from server.code.app.search.shared import _not_covered_output
 from server.code.app.spans import code_span, set_code_span_attributes, span_attrs
 from server.code.store.index import CodeRepo
+from server.observability import degradations
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +44,7 @@ async def attach_reference_siblings(
     try:
         present = await repo.live_paths_present(org, ns, [p for c in cands.values() for p in c])
     except Exception as e:  # noqa: BLE001 — the sibling is decoration, never the answer
+        degradations.partial("code_index", "reference_siblings_unread", e)
         logger.debug("code.files: reference sibling read skipped: %s", e)
         present = set()
     for i in cands:

@@ -90,11 +90,12 @@ async def test_a_user_bounded_scope_never_reaches_another_users_saved_message(
 
 
 @pytest.mark.asyncio
-async def test_the_substring_fallback_carries_the_same_scope(
+async def test_the_words_ranking_alone_carries_the_same_scope(
     ch: Any, namespace: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """With the embedder down the words ranking answers alone, under the same scope."""
     from server.identity.domain.read_scope import ReadFilters, read_filters_bound
-    from server.knowledge.app import conversations
+    from server.knowledge.app import session_search
 
     await _save(namespace, "u-1", "m-u1")
     await _save(namespace, "u-2", "m-u2")
@@ -106,7 +107,7 @@ async def test_the_substring_fallback_carries_the_same_scope(
         async def embed(self, _text: str) -> list[float]:
             raise RuntimeError("embedder unavailable")
 
-    monkeypatch.setattr(conversations, "get_embedder", lambda: _DownEmbedder())
+    monkeypatch.setattr(session_search, "get_embedder", lambda: _DownEmbedder())
     u2 = ReadFilters(scope="own_user", user_id="u-2", session_id=None)
     with read_filters_bound(None, u2):
         assert await _search(namespace, "u-2") == ["m-u2"]

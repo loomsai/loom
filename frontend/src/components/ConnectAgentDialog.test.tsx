@@ -70,7 +70,7 @@ describe("ConnectAgentButton", () => {
     const { dialog } = await open();
     const lead = within(dialog).getByText(/no token is needed/);
     await waitFor(() => expect(lead).toHaveFocus());
-    expect(within(dialog).getByText(/claude plugin install loom@loom/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/claude plugin install clickhouse-loom@loom/)).toBeInTheDocument();
     expect(within(dialog).getByRole("button", { name: "Copy commands" })).toBeInTheDocument();
     expect(within(dialog).queryByText(/Token form/)).toBeNull();
   });

@@ -10,7 +10,7 @@ from server.code.app.search.routes import _scoped_route
 from server.code.app.search.state import _model_name, _SearchState
 from server.code.app.search.track import _track
 from server.code.app.spans import code_span
-from server.code.domain.units import CodeUnit, budget_units
+from server.code.domain.units import CodeUnit, budget_units, remaining_token_budget
 from server.code.store.index import CodeRepo
 from server.memory.domain.retrieval_calibration import RetrievalCalibration, finalize_abstain
 
@@ -22,6 +22,7 @@ async def _abstain_no_hits(
     st: _SearchState,
     *,
     abstain_threshold: float,
+    token_budget: int,
     track_path: str,
     embedder: Any,
 ) -> None:
@@ -35,7 +36,8 @@ async def _abstain_no_hits(
     if intent is not None and history_section:
         # nothing ranked, but the question was about a change: say what
         # the ledger knows even while abstaining on the code
-        history_section["tokens"] = code_history.section_tokens(history_section)
+        history_section = code_history.fit_section_budget(history_section, token_budget)
+        result.tokens_returned = int(history_section.get("tokens", 0))
         result.history = history_section
         if history_section.get("prs") or history_section.get("items"):
             result.route = f"history_{intent.kind}"
@@ -100,12 +102,12 @@ async def _serve_page(
         if history_section.get("prs") or history_section.get("items"):
             suffix = result.route[len("hybrid") :] if result.route.startswith("hybrid") else ""
             result.route = f"history_{intent.kind}" + suffix
-        section_tokens = code_history.section_tokens(history_section)
-        history_section["tokens"] = section_tokens
+        history_section = code_history.fit_section_budget(history_section, token_budget)
+        section_tokens = int(history_section.get("tokens", 0))
         result.history = history_section
     with code_span("search.bodies", route=result.route):
         result.units, result.tokens_returned = budget_units(
-            ranked[:top_k], max(200, token_budget - section_tokens), bodies=bodies
+            ranked[:top_k], remaining_token_budget(token_budget, section_tokens), bodies=bodies
         )
         result.tokens_returned += section_tokens
     if constrained and scope is not None:
@@ -147,7 +149,9 @@ def _explain_score(
     use_history, history_stats, history_cap = st.use_history, st.history_stats, st.history_cap
     intent, history_section, fuzzy_hit = st.intent, st.history_section, st.fuzzy_hit
     fan_in_explain, fusion_signals = st.fan_in_explain, st.fusion_signals
-    kind_explain, tiebreak_applied = st.kind_explain, st.tiebreak_applied
+    kind_explain = st.kind_explain
+    # a reranker's order stands for the units it read, whatever the tie-break swapped
+    tiebreak = ("before_rerank" if st.reranked else "applied") if st.tiebreak_applied else ""
     saturation_explain = st.saturation_explain
     if use_history:
         history_explain = (
@@ -188,15 +192,25 @@ def _explain_score(
         + (", " + fan_in_explain if fan_in_explain else "")
         + (", " + kind_explain if kind_explain else "")
         + (", " + history_explain if history_explain else "")
-        + (", user_tiebreak=applied" if tiebreak_applied else "")
+        + (", user_tiebreak=" + tiebreak if tiebreak else "")
         + (", " + saturation_explain if saturation_explain else "")
         + (", " + result.score_explanation_extra if result.score_explanation_extra else "")
     )
 
 
 def _work_explain(work: dict[str, int]) -> str:
-    """score_explanation fragments read off the work counters: the long-question trim."""
+    """score_explanation fragments read off the work counters: the definition leg, a
+    long report read by its prose and the long-question trim, whose `tokens_in` then
+    counts the prose."""
     out = ""
+    if "frame_definitions" in work:
+        out += f", frame_definitions={work['frame_definitions']}"
+    if "named_definitions" in work:
+        out += f", named_definitions={work['named_definitions']}"
+    if "literal_definitions" in work:
+        out += f", literal_definitions={work['literal_definitions']}"
+    if "query_as_sent_tokens_in" in work:
+        out += f", query_prose(tokens_as_sent={work['query_as_sent_tokens_in']})"
     if "query_trimmed_tokens_in" in work:
         out += (
             f", query_trimmed(tokens_in={work['query_trimmed_tokens_in']}, "

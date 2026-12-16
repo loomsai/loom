@@ -103,6 +103,13 @@ _BAD_AUTHORIZATION: dict[str, Callable[[], str | None]] = {
     "no iat": lambda: "Bearer " + _hs(_claims(iat=None)),
     "no sub": lambda: "Bearer " + _hs(_claims(sub=None)),
     "namespaces as a string": lambda: "Bearer " + _hs(_claims(namespaces=NS)),
+    # Correctly signed, with a subject or a role map of a refused shape: no name or
+    # whitespace around it as the subject, no entry in the map.
+    "empty sub": lambda: "Bearer " + _hs(_claims(sub="")),
+    "blank sub": lambda: "Bearer " + _hs(_claims(sub="  ")),
+    "padded sub": lambda: "Bearer " + _hs(_claims(sub=" boundary ")),
+    "empty ns_roles": lambda: "Bearer " + _hs(_claims(ns_roles={})),
+    "ns_roles an empty list": lambda: "Bearer " + _hs(_claims(ns_roles=[])),
 }
 
 
@@ -132,7 +139,19 @@ def test_http_refuses_the_credential_and_does_not_echo_it(auth_server: str, case
         assert token not in r.text, f"{case}: the refusal echoes the credential"
 
 
-@pytest.mark.parametrize("case", ["missing", "not a jwt", "alg none", "expired", "wrong issuer"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing",
+        "not a jwt",
+        "alg none",
+        "expired",
+        "wrong issuer",
+        "empty sub",
+        "padded sub",
+        "empty ns_roles",
+    ],
+)
 def test_mcp_refuses_the_credential(auth_server: str, case: str) -> None:
     authorization = _BAD_AUTHORIZATION[case]()
     r = httpx.post(

@@ -13,6 +13,7 @@ from pydantic import BaseModel, ValidationError
 from server.core.provider_keys import KEY_NAMES, environment_provider_key
 from server.insights.api.models_provider_setup import (
     ProviderChangeStatus,
+    ProviderDiscardInput,
     ProviderResetInput,
     ProviderRetryInput,
     ProviderSaveResult,
@@ -23,6 +24,7 @@ from server.insights.api.models_provider_setup import (
 from server.insights.app.admin_routes import refuse_browser_reach, require_admin
 from server.insights.app.provider_activation import embedding_change_refusal, save_configuration
 from server.insights.app.provider_credentials import open_configuration
+from server.insights.app.provider_discard import discard_configuration
 from server.insights.app.provider_reset import reset_configuration
 from server.insights.app.provider_retry import retry_configuration
 from server.insights.app.provider_runtime import environment_embedding, environment_settings
@@ -104,11 +106,14 @@ def _status_values(saved: ProviderSetupInput | None) -> dict[str, Any]:
         if saved
         else {},
         "verification_models": saved.llm.verification_models if saved else None,
-        # `local` (a model server the operator runs, or the bundled embedder) needs no key.
+        # Local models, Bedrock and Vertex do not use provider keys.
         "requires_setup": (
-            llm_provider not in ("openai", "anthropic", "local", "bedrock")
+            llm_provider not in ("openai", "anthropic", "local", "bedrock", "vertex")
             or embedding_provider not in ("openai", "gemini", "compatible", "local", "bedrock")
-            or (llm_provider not in ("local", "bedrock") and not keys.get(llm_provider, False))
+            or (
+                llm_provider not in ("local", "bedrock", "vertex")
+                and not keys.get(llm_provider, False)
+            )
             or (
                 embedding_provider not in ("local", "bedrock")
                 and not keys.get(embedding_provider, False)
@@ -176,3 +181,10 @@ async def reset_model_configuration(request: Request) -> ProviderSaveResult:
 async def retry_model_configuration(request: Request) -> ProviderSaveResult:
     """Run a failed model transition again."""
     return await retry_configuration(await _input(request, ProviderRetryInput))
+
+
+@provider_router.post("/discard", response_model=ProviderSaveResult)
+async def discard_model_configuration(request: Request) -> ProviderSaveResult:
+    """Give up a failed model transition that never replaced a live table, keeping the
+    settings in force."""
+    return await discard_configuration(await _input(request, ProviderDiscardInput))

@@ -14,21 +14,29 @@ the published `clickhouse-loom` distribution is the SDK only.
 
 The console entrypoint is `loom = server.cli:main`; `python -m server.cli`
 runs the same `main` through `__main__`. `app` builds the parser tree and
-dispatches; each command family lives in its own module and registers its
-own subcommands:
+hands the parsed command to `dispatch`; each command family lives in its own
+module and registers its own subcommands:
 
   access         mint-token, revoke-token, claim-release
   ch_setup       ch-setup
   code           the `loom code …` tree (code-intelligence ingest and upkeep)
   code_*         its subcommand bodies: run, backfill, prs, scip, maintenance
   demo           demo
+  dispatch       run_parsed: a parsed command in its own context, for `app` and
+                 a process that runs a share of a command
   deployment     deployment
   doctor         doctor, report
   doctor_client  the `doctor --client` checks of this machine as a client
+  native_memory  the native memory beside Loom that `doctor --client` reports
   hygiene        drops, namespaces-gc, namespaces-adopt, erasure-re-verify
-  import_*       import-clickgap, import-recall, import-brain (one module each)
+  import_*       import-clickgap, import-recall, import-brain, import-native-memory
+                 (one module each)
+  native_entries the notes `import-native-memory` reads, one entry each
   init           init
   install        install
+  instance*      instance export, instance import; its bodies: instance_bundle,
+                 instance_export, instance_plan, instance_import; instance_jobs, the
+                 instance_transfers worker that runs them for `instance.*`
   maintenance    reconcile-status, period-digest, demote-activity-narration,
                  reextract, reembed
   okf            export-okf, import-okf, okf-lint
@@ -45,11 +53,12 @@ own subcommands:
   tracker        tracker-probe, tracker-contract-check, tracker-dupcheck-fit,
                  tracker-embed-reset
   up             up
+  workers_cmd    workers
 
 Imports run one way: `app` imports the family modules; a family module never
-imports `app`.
+imports `app`. `dispatch` imports neither, and both may import it.
 """
 
-from server.cli.app import main
+from server.cli._entrypoint import main
 
 __all__ = ["main"]

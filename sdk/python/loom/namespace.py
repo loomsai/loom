@@ -9,10 +9,20 @@ await agent.namespaces.register(
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
+
+from loom.errors import LoomError
 
 if TYPE_CHECKING:
     from loom.agent import Agent
+
+
+class NamespaceRows(list[dict[str, Any]]):
+    """One page of `NamespaceClient.list`: the registry rows in namespace-name order
+    (it IS a ``list`` of rows), plus ``next_cursor``, which reads the next page and
+    is None when this page is the last."""
+
+    next_cursor: str | None = None
 
 
 class NamespaceClient:
@@ -38,6 +48,14 @@ class NamespaceClient:
         default_conflict_policy: str | None = None,
         tag_registry: list[dict[str, Any]] | None = None,
         retrieval_defaults: dict[str, Any] | None = None,
+        review_policy: str | None = None,
+        curator_mode: str | None = None,
+        reminder_inbox: str | None = None,
+        proposal_policy: dict[str, Any] | None = None,
+        user_corrections: bool | None = None,
+        link_suggestions: bool | None = None,
+        coverage_sweep: bool | None = None,
+        document_review: Literal["off", "agent_drafts"] | None = None,
     ) -> dict[str, Any]:
         """Register this Agent's namespace, or rewrite its row.
 
@@ -59,6 +77,23 @@ class NamespaceClient:
         bodies, reinforcement_weight}); {} clears them. `tag_registry` —
         {memory_type, retention_days, dedup_threshold, hot_quota,
         conflict_policy} dicts.
+
+        Review settings: `review_policy` is `off` or `independent`;
+        `curator_mode` is `off`, `findings` or `assist`; `reminder_inbox` names
+        a task inbox of the namespace, and "" turns the reminder off;
+        `proposal_policy` is {mode, min_passes, max_fails, reject_after_fails},
+        and {"mode": "manual"} clears it; `user_corrections=False` records no
+        user correction from session captures; `link_suggestions=False` makes
+        no link or kind suggestion from coding captures (`NotAppliedError`
+        when the server that answered does not keep the switch);
+        `coverage_sweep` turns the extraction coverage sweep on or off.
+
+        `document_review` — `agent_drafts` holds an agent's text edit of a
+        published document as a draft a person publishes or rejects, and
+        refuses its other changes to one; `off` publishes them. Only a
+        person's call changes it, and the answer's `document_rules` holds
+        the rules as stored. Raises `NotAppliedError` when the server that
+        answered stored the row without it.
         """
         payload: dict[str, Any] = {
             "org": self._agent.org,
@@ -80,6 +115,14 @@ class NamespaceClient:
             "classify_prompt_template": classify_prompt_template,
             "default_conflict_policy": default_conflict_policy,
             "retrieval_defaults": retrieval_defaults,
+            "review_policy": review_policy,
+            "curator_mode": curator_mode,
+            "reminder_inbox": reminder_inbox,
+            "proposal_policy": proposal_policy,
+            "user_corrections": user_corrections,
+            "link_suggestions": link_suggestions,
+            "coverage_sweep": coverage_sweep,
+            "document_review": document_review,
         }
         payload.update({k: v for k, v in optional.items() if v is not None})
         return await self._agent.transport.post("/v1/namespace.register", payload)
@@ -126,17 +169,25 @@ class NamespaceClient:
         active_only: bool = True,
         tags: list[str] | None = None,
         limit: int = 200,
-    ) -> list[dict[str, Any]]:
-        result = await self._agent.transport.post(
-            "/v1/namespace.list",
-            {
-                "org": self._agent.org,
-                "active_only": active_only,
-                "tags": tags or [],
-                "limit": limit,
-            },
-        )
-        rows: list[dict[str, Any]] = result["rows"]
+        cursor: str | None = None,
+    ) -> NamespaceRows:
+        """One page of the org's registry rows, `limit` at most. While the answer's
+        `next_cursor` is set, call again with the same filters and
+        `cursor=rows.next_cursor`. Raises `LoomError` when the server names `cursor`
+        in `ignored_args`: it answered the first page."""
+        payload: dict[str, Any] = {
+            "org": self._agent.org,
+            "active_only": active_only,
+            "tags": tags or [],
+            "limit": limit,
+        }
+        if cursor is not None:
+            payload["cursor"] = cursor
+        result = await self._agent.transport.post("/v1/namespace.list", payload)
+        if "cursor" in (result.get("ignored_args") or ()):
+            raise LoomError("namespace.list: this server does not page; it answered the first page")
+        rows = NamespaceRows(result["rows"])
+        rows.next_cursor = result.get("next_cursor")
         return rows
 
     async def delete(self, *, namespace: str | None = None) -> dict[str, Any]:
@@ -163,6 +214,7 @@ class NamespaceClient:
         description: str = "",
         summary: str = "",
         namespace: str | None = None,
+        if_match_sha256: str = "",
     ) -> dict[str, Any]:
         """Register a category in the namespace's taxonomy.
 
@@ -172,18 +224,24 @@ class NamespaceClient:
         relevant category before drilling into items via
         `agent.memory.search(category=...)`.
 
-        Re-registering the same name updates description/summary.
+        Re-registering the same name replaces description/summary. Pass
+        `if_match_sha256` to refuse that (`PreconditionFailed`, 409) unless what
+        you read still holds: `"absent"` for no live category of the name, or the
+        SHA-256 of the description you read; the result's `written` is false when
+        the category already held this description and summary. A result with no
+        `written` key comes from a server that does not check `if_match_sha256`:
+        it replaced the category and names the field in `ignored_args`.
         """
-        return await self._agent.transport.post(
-            "/v1/namespace.register_category",
-            {
-                "org": self._agent.org,
-                "namespace": namespace or self._agent.namespace,
-                "name": name,
-                "description": description,
-                "summary": summary,
-            },
-        )
+        payload = {
+            "org": self._agent.org,
+            "namespace": namespace or self._agent.namespace,
+            "name": name,
+            "description": description,
+            "summary": summary,
+        }
+        if if_match_sha256:
+            payload["if_match_sha256"] = if_match_sha256
+        return await self._agent.transport.post("/v1/namespace.register_category", payload)
 
     async def list_categories(
         self,

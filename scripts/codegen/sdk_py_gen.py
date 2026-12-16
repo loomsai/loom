@@ -4,11 +4,12 @@ response TypedDicts of the Python SDK — from the server's registry
 
 The Python SDK stays dict-in / dict-out. What this adds is
 the *names*: `OpName` (a Literal of every served op), `OPS` (idempotency,
-role, maturity, latency budget per op) and one TypedDict per input and
-output model, so an editor completes `agent.call("memory.search", …)` and a
-type checker sees the field names without the SDK growing a typed model
-layer it would have to keep in step by hand. The dicts are `total=False`
-with `Required[...]` on the fields the server requires.
+role, maturity, latency budget, audit, read-only and client timeout per op)
+and one TypedDict per input and output model, so an editor completes
+`agent.call("memory.search", …)` and a type checker sees the field names
+without the SDK growing a typed model layer it would have to keep in step by
+hand. The dicts are `total=False` with `Required[...]` on the fields the server
+requires.
 
     python scripts/codegen/sdk_py_gen.py           # write the file
     python scripts/codegen/sdk_py_gen.py --check   # exit 1 when the file is stale (CI)
@@ -31,9 +32,11 @@ if str(ROOT) not in sys.path:  # run as a file
 from scripts.codegen.common import (  # noqa: E402
     GeneratedFile,
     OpFacts,
+    applied_fields,
     generator_main,
     ident,
     pascal,
+    past_time_ops,
     ruff_format,
 )
 
@@ -113,8 +116,10 @@ class Emitter:
     ) -> str:
         props = schema.get("properties") or {}
         required = set(schema.get("required") or []) - optional
-        if not props:
-            addl = schema.get("additionalProperties")
+        addl = schema.get("additionalProperties")
+        # An explicit unconstrained extra-key schema is a dictionary. Python's
+        # supported TypedDict cannot allow unlisted keys in typed access.
+        if not props or addl == {}:
             inner = self.render(addl) if isinstance(addl, dict) else "Any"
             return f"{name} = dict[str, {inner}]"
         if any(not k.isidentifier() or keyword.iskeyword(k) for k in props):
@@ -238,8 +243,10 @@ def build() -> str:
         "from typing import Any, Literal, NotRequired, Optional, Required, TypedDict, Union",
         "",
         "__all__ = [",
+        '    "APPLIED_FIELDS",',
         '    "OPS",',
         '    "OP_NAMES",',
+        '    "PAST_TIME_OPS",',
         '    "OpName",',
         '    "OpSpec",',
         '    "spec",',
@@ -260,6 +267,9 @@ def build() -> str:
         "    budget_p99_ms: int",
         "    audit: bool",
         "    read_only: bool",
+        "    # How long, in seconds, a client waits for the op's answer while the caller",
+        "    # set no timeout (`Operation.client_timeout_s`); 0 keeps the transport's default.",
+        "    client_timeout_s: int = 0",
         "",
         "",
         "OpName = Literal[",
@@ -280,9 +290,34 @@ def build() -> str:
             f"    {json.dumps(f.name)}: OpSpec({json.dumps(f.name)}, "
             f"{json.dumps(in_name)}, {json.dumps(body_name)}, "
             f"{json.dumps(out_name)}, {f.idempotent}, {json.dumps(f.role)}, "
-            f"{json.dumps(f.maturity)}, {f.budget_p99_ms}, {f.audit}, {f.read_only}),"
+            f"{json.dumps(f.maturity)}, {f.budget_p99_ms}, {f.audit}, {f.read_only}"
+            + (f", client_timeout_s={f.client_timeout_s}" if f.client_timeout_s else "")
+            + "),"
         )
     out += [
+        "}",
+        "",
+        "",
+        "# Each op whose answer carries the coverage block: the request fields that ask it",
+        "# for another time, and the answer field that holds the block. A request that",
+        "# sent one of the fields and got no block was not answered for that time.",
+        "PAST_TIME_OPS: dict[str, tuple[tuple[str, ...], str]] = {",
+        *[
+            f"    {json.dumps(name)}: (({', '.join(json.dumps(f) for f in fields)},), "
+            f"{json.dumps(block)}),"
+            for name, (fields, block) in past_time_ops().items()
+        ],
+        "}",
+        "",
+        "",
+        "# Each op whose request fields a client checks were applied: per field, the answer",
+        "# field only a server that applied it sends ('': only `ignored_args` tells). A field",
+        "# of each `entries` item is written `entries[].<name>`.",
+        "APPLIED_FIELDS: dict[str, dict[str, str]] = {",
+        *[
+            f"    {json.dumps(name)}: {json.dumps(fields)},"
+            for name, fields in applied_fields().items()
+        ],
         "}",
         "",
         "",

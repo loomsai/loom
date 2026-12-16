@@ -66,7 +66,7 @@ class CodeVerifyOutput(BaseModel):
     #                                      every callee the index holds before its bounds
     #   ctor_edges_absent                  not_established: the subject (unused) or object
     #                                      (calls) is a constructor and the tier answering
-    #                                      for it predates constructor calls through
+    #                                      for it may lack constructor calls through
     #                                      factories; `floors.epistemic`
     #                                      is "lower_bound" with `floors.causes`
     #   ambiguous / unused_* / defines_* / contains_*  other kinds, see handler
@@ -131,7 +131,8 @@ class CodeVerifyCitationsInput(_CodeIdentity, _PrPostImage):
     # The draft to check: a review comment, PR body or answer, as plain text or Markdown.
     text: str = Field(min_length=1, max_length=200_000)
     # The commit the draft was written against; '' = check against the index head only
-    # (or the PR's merge commit with `pr_number`).
+    # (or the PR's merge commit with `pr_number`). A commit the index head does not
+    # contain answers `unknown_commit`.
     at_commit: str = Field(default="", max_length=64)
     # The reviewed PR; 0 = no PR-diff leg
     pr_number: int = Field(default=0, ge=0, le=100_000_000)

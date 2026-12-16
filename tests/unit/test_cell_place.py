@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 from starlette.testclient import TestClient
 
-from server.core import cell
+from server.core import cell, org_registry
 from server.router import app, directory
 from server.settings import settings
 from tests.unit.test_router import _row
@@ -175,12 +175,20 @@ def local(monkeypatch):
     monkeypatch.setattr(settings, "pg_dsn", "postgres://not-connected")
     monkeypatch.setattr(pg, "_expected", None)
     conn = LocalConnection()
-    state = {"first": "eu-1", "state": "enforced", "deployment": "dep-eu-1", "row": None}
+    state = {
+        "first": "eu-1",
+        "state": "enforced",
+        "deployment": "dep-eu-1",
+        "row": None,
+        "required": False,
+    }
 
     async def read_state(c):
         return state["state"], state["first"]
 
     async def fetchval(sql):
+        if sql == org_registry._REQUIRED:
+            return state["required"]
         return state["deployment"]
 
     async def fetchrow(sql):
@@ -242,7 +250,7 @@ async def test_local_noop_insert_still_commits_durability_message(local):
     assert await invoke_place() == {"org": "acme", "cell": "eu-1", "deployment_id": "dep-eu-1"}
     assert conn.committed and conn.closed and not conn.terminated
     assert conn.calls[0:2] == ["lock", "directory"]
-    assert conn.calls[-2:] == [pg._DURABLE_MESSAGE, "close"]
+    assert conn.calls[-2:] == [pg.DURABLE_MESSAGE, "close"]
 
 
 @pytest.mark.parametrize(
@@ -272,8 +280,13 @@ async def test_local_invalid_identity_refuses_before_directory(local, monkeypatc
 
 @pytest.mark.parametrize("change", [{"state": "recording"}, {"first": "us-1"}, {"row": None}])
 async def test_local_identity_is_read_again_before_insert(local, monkeypatch, change):
-    from server.cli import cell_place
+    from server.cli import cell_control, cell_place
+    from server.core import pg
+    from tests.unit.clock_fake import ManualClock
 
+    phase_clock = ManualClock()
+    monkeypatch.setattr(cell_control, "time", phase_clock)
+    monkeypatch.setattr(pg, "time", phase_clock)
     conn, state = local
 
     async def changed(*a):

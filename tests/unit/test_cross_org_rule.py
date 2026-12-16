@@ -43,6 +43,16 @@ TOKENS = {
     "admin-p": AuthInfo(
         subject="pat", org="p", namespaces=("*",), roles=(Role.ADMIN,), is_service_account=True
     ),
+    # A platform admin's sign-in session held by a third-party client: the role counts as
+    # writer (`AuthorizationClaims.wielded_roles`).
+    "third-party-session": AuthInfo(
+        subject="ops@example.com",
+        org="plat",
+        namespaces=("personal",),
+        roles=(Role.PLATFORM_ADMIN,),
+        is_service_account=False,
+        session_id="family-1",
+    ),
 }
 
 
@@ -88,7 +98,7 @@ def clients(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     async def _no_defaults(auth: Any, client_name: str | None = None) -> None:
         return None
 
-    monkeypatch.setattr("server.transport.gates._admitted", _noop)
+    monkeypatch.setattr("server.transport.gates.admitted", _noop)
     monkeypatch.setattr("server.auth.personal_namespace.ensure_personal_namespace_cached", _noop)
     monkeypatch.setattr(settings, "auth_required", True)
     monkeypatch.setattr(type(settings), "auth_actually_required", lambda self: True)
@@ -149,6 +159,24 @@ def test_another_orgs_admin_is_refused_on_both_and_learns_nothing(
     out = _mcp(clients, "admin-p", "o")
     assert out["isError"] is True and out["structuredContent"]["code"] == "ORG_MISMATCH"
     assert clients["ran"] == []
+
+
+def test_a_platform_admin_it_does_not_wield_is_refused_on_both_saying_why(
+    clients: dict[str, Any],
+) -> None:
+    """`/v1/whoami` lists the role as minted, so each transport's refusal of another org
+    says the role counts as writer on this token."""
+    from server.auth.authz import UNWIELDED_NOTE
+
+    r = _http(clients, "third-party-session", "o")
+    assert r.status_code == 403 and r.json()["detail"]["code"] == "AUTH_INSUFFICIENT"
+    assert r.json()["detail"]["message"].endswith(UNWIELDED_NOTE), r.text
+    out = _mcp(clients, "third-party-session", "o")
+    assert out["isError"] is True and out["structuredContent"]["code"] == "ORG_MISMATCH"
+    assert out["structuredContent"]["error"].endswith(UNWIELDED_NOTE), out
+    assert clients["ran"] == []
+    # Another org's flat admin holds no platform_admin, so its refusal carries no note.
+    assert UNWIELDED_NOTE not in _mcp(clients, "admin-p", "o")["structuredContent"]["error"]
 
 
 def test_the_handlers_same_org_checks_ask_the_same_rule(monkeypatch: pytest.MonkeyPatch) -> None:

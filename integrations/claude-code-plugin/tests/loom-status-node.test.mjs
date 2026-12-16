@@ -33,8 +33,16 @@ function fixture() {
     fs.writeFileSync(p, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
   };
   // Only what the test builds: no fixed directories.
-  const env = { HOME: dir, PATH: bin, LOOM_NODE_SYSTEM_DIRS: "", TEST_BIN: bin, TMPDIR: dir };
-  const runAt = (script, ...args) => spawnSync("/bin/sh", [script, ...args], { encoding: "utf8", env });
+  const env = {
+    HOME: dir,
+    PATH: bin,
+    LOOM_NODE_SYSTEM_DIRS: "",
+    LOOM_CLAUDE_MANAGED_DIR: path.join(dir, "managed"),
+    LOOM_CLAUDE_MDM_DIR: path.join(dir, "mdm"),
+    TEST_BIN: bin,
+    TMPDIR: dir,
+  };
+  const runAt = (script, ...args) => spawnSync("/bin/sh", [script, ...args], { encoding: "utf8", env, cwd: dir });
   const run = (...args) => runAt(helper, ...args);
   // The helper and the launcher it calls run under these.
   for (const command of ["sh", "dirname", "env"]) fs.symlinkSync(whichSync(command), path.join(bin, command));
@@ -175,6 +183,133 @@ test("loom-status Node check warns when only this shell's environment finds Node
   }
 });
 
+test("loom-status Node check applies the settings of the directory Claude Code started in", NEEDS_NO_GUI_NODE, () => {
+  const f = fixture();
+  try {
+    f.put("uname", "echo Darwin");
+    f.put("node", `if [ "$1" = --version ]; then echo v22.0.0; else exec "${process.execPath}" "$@"; fi`);
+    const write = (dir, name, env) => {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, name), JSON.stringify({ env }));
+    };
+    write(path.join(f.dir, ".claude"), "settings.json", { LOOM_NODE_SYSTEM_DIRS: "" });
+    f.env.CLAUDE_PLUGIN_ROOT = path.join(f.dir, "plugin");
+    // Non-ASCII: Claude Code names its transcript folder per UTF-16 unit.
+    const project = path.join(f.dir, "répo");
+    const elsewhere = path.join(f.dir, "other");
+    fs.mkdirSync(elsewhere);
+    // A PATH in the project's settings.local.json reaches the hooks there only.
+    write(path.join(project, ".claude"), "settings.local.json", { PATH: f.bin });
+    const at = (cwd) => spawnSync("/bin/sh", [helper, "--check"], { encoding: "utf8", env: f.env, cwd }).stdout;
+    assert.doesNotMatch(at(project), /Found only/);
+    assert.match(at(elsewhere), /Found only/);
+    // A later file wins: the project's settings.json under its settings.local.json.
+    write(path.join(project, ".claude"), "settings.json", { PATH: "/nowhere" });
+    assert.doesNotMatch(at(project), /Found only/);
+    // Started in the home directory, the fix names the user's own settings.json.
+    write(path.join(f.dir, ".claude"), "settings.json", { LOOM_NODE_SYSTEM_DIRS: "", PATH: "/nowhere" });
+    const home = at(f.dir);
+    assert.ok(home.includes(`env block of ${path.join(f.dir, ".claude", "settings.json")} to`), home);
+    // Started there, its settings.local.json applies.
+    write(path.join(f.dir, ".claude"), "settings.local.json", { PATH: f.bin });
+    assert.doesNotMatch(at(f.dir), /Found only/);
+    // A project's settings.json wins over the user's settings.json.
+    write(path.join(f.dir, ".claude"), "settings.json", { LOOM_NODE_SYSTEM_DIRS: "", PATH: f.bin });
+    write(path.join(elsewhere, ".claude"), "settings.json", { PATH: "/nowhere" });
+    assert.match(at(elsewhere), /Found only/);
+    // The Bash tool moved into a subdirectory: the start directory is the one
+    // that holds this session's transcript.
+    const sub = path.join(project, "server");
+    write(path.join(sub, ".claude"), "settings.json", { PATH: "/nowhere" });
+    const found = at(sub);
+    assert.match(found, /Found only/);
+    assert.ok(found.includes(`env block of ${fs.realpathSync(sub)}/.claude/settings.local.json to`), found);
+    f.env.CLAUDE_CODE_SESSION_ID = "s-1";
+    const slug = fs.realpathSync(project).replace(/[^A-Za-z0-9]/g, "-");
+    fs.mkdirSync(path.join(f.dir, ".claude", "projects", slug), { recursive: true });
+    fs.writeFileSync(path.join(f.dir, ".claude", "projects", slug, "s-1.jsonl"), "");
+    assert.doesNotMatch(at(sub), /Found only/);
+    // The managed settings win over every file, and only an administrator
+    // changes them.
+    write(path.join(f.dir, "managed", "managed-settings.d"), "10-path.json", { PATH: "/nowhere" });
+    assert.match(at(sub), /Found only.*managed-settings\.d\/10-path\.json.*ask whoever sets them/);
+    // A later drop-in wins; a hidden one is skipped.
+    const dropIns = path.join(f.dir, "managed", "managed-settings.d");
+    write(dropIns, "20-path.json", { PATH: f.bin });
+    write(dropIns, ".30-path.json", { PATH: "/nowhere" });
+    assert.doesNotMatch(at(sub), /Found only/);
+    fs.rmSync(path.join(dropIns, "20-path.json"));
+    if (process.platform === "darwin") {
+      // An MDM profile setting a key outranks the managed files.
+      fs.mkdirSync(path.join(f.dir, "mdm"));
+      const plist = path.join(f.dir, "mdm", "com.anthropic.claudecode.plist");
+      fs.writeFileSync(plist, JSON.stringify({ env: { PATH: f.bin } }));
+      spawnSync("/usr/bin/plutil", ["-convert", "xml1", plist]);
+      assert.doesNotMatch(at(sub), /Found only/);
+    }
+    // A session started in the root directory is found there too. With the
+    // managed settings gone, the start directory decides: found, the root has
+    // no settings, so the PATH in the user's settings.json applies; missed,
+    // the subdirectory's /nowhere applies.
+    fs.rmSync(path.join(f.dir, "managed"), { recursive: true, force: true });
+    fs.rmSync(path.join(f.dir, "mdm"), { recursive: true, force: true });
+    fs.rmSync(path.join(f.dir, ".claude", "projects", slug), { recursive: true });
+    fs.mkdirSync(path.join(f.dir, ".claude", "projects", "-"));
+    fs.writeFileSync(path.join(f.dir, ".claude", "projects", "-", "s-1.jsonl"), "");
+    assert.doesNotMatch(at(sub), /Found only/);
+    // Moved outside the start directory's tree: the directory the transcript
+    // records decides, here the project, whose settings.local.json PATH has Node.
+    fs.rmSync(path.join(f.dir, ".claude", "projects", "-"), { recursive: true });
+    const transcript = path.join(f.dir, ".claude", "projects", slug, "s-1.jsonl");
+    fs.mkdirSync(path.dirname(transcript));
+    fs.writeFileSync(transcript, "");
+    assert.match(at(elsewhere), /Found only/);
+    fs.writeFileSync(transcript, `${JSON.stringify({ type: "user", cwd: fs.realpathSync(project) })}\n`);
+    assert.doesNotMatch(at(elsewhere), /Found only/);
+    // The server-managed settings outrank every other file.
+    const remote = path.join(f.dir, ".claude", "remote-settings.json");
+    fs.writeFileSync(remote, JSON.stringify({ env: { PATH: "/nowhere" } }));
+    assert.match(at(project), /Found only.*remote-settings\.json.*ask whoever sets them/);
+    // The top admin source decides whether the others apply.
+    write(path.join(f.dir, "managed", "managed-settings.d"), "10-path.json", { PATH: "/nowhere" });
+    fs.writeFileSync(remote, JSON.stringify({ managedSourcesBehavior: "first-wins", env: { OTHER: "x" } }));
+    assert.doesNotMatch(at(project), /Found only/);
+    fs.writeFileSync(remote, JSON.stringify({ env: { OTHER: "x" } }));
+    assert.doesNotMatch(at(project), /Found only/); // without managedSourcesBehavior, first-wins
+    fs.writeFileSync(remote, JSON.stringify({ managedSourcesBehavior: "merge", env: { OTHER: "x" } }));
+    assert.match(at(project), /Found only.*managed-settings\.d\/10-path\.json/);
+    // Merged, a higher source wins per key.
+    fs.writeFileSync(remote, JSON.stringify({ managedSourcesBehavior: "merge", env: { PATH: f.bin } }));
+    assert.doesNotMatch(at(project), /Found only/);
+    fs.rmSync(remote);
+    fs.rmSync(path.join(f.dir, "managed"), { recursive: true });
+    if (process.platform === "darwin") {
+      // The user's configuration profile wins over the machine's.
+      const profile = (...dirs) => {
+        const file = path.join(f.dir, "mdm", ...dirs, "com.anthropic.claudecode.plist");
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        return file;
+      };
+      const plist = (file, env) => {
+        fs.writeFileSync(file, JSON.stringify({ env }));
+        spawnSync("/usr/bin/plutil", ["-convert", "xml1", file]);
+      };
+      plist(profile(), { PATH: "/nowhere" });
+      assert.match(at(project), /Found only/);
+      plist(profile(os.userInfo().username), { PATH: f.bin });
+      assert.doesNotMatch(at(project), /Found only/);
+      // A top source of control keys still decides: merged, the drop-in's PATH applies.
+      fs.writeFileSync(remote, JSON.stringify({ managedSourcesBehavior: "merge" }));
+      plist(profile(), { OTHER: "x" });
+      plist(profile(os.userInfo().username), { OTHER: "x" });
+      write(path.join(f.dir, "managed", "managed-settings.d"), "10-path.json", { PATH: "/nowhere" });
+      assert.match(at(project), /Found only.*managed-settings\.d\/10-path\.json/);
+    }
+  } finally {
+    fs.rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
 test("loom-status Node check under Claude Code judges the node on PATH, not the launcher's pick", () => {
   const f = fixture();
   try {
@@ -278,6 +413,11 @@ test("loom-status Node check knows Claude Code by where it is installed", NEEDS_
     );
     settings(f.env.CLAUDE_CONFIG_DIR, { LOOM_NODE_SYSTEM_DIRS: "", PATH: f.bin });
     assert.doesNotMatch(f.runAt(custom, "--check").stdout, /Found only/);
+    // The server-managed settings are cached there too.
+    const remote = path.join(f.env.CLAUDE_CONFIG_DIR, "remote-settings.json");
+    fs.writeFileSync(remote, JSON.stringify({ env: { PATH: "/nowhere" } }));
+    assert.match(f.runAt(custom, "--check").stdout, /Found only.*remote-settings\.json/);
+    fs.rmSync(remote);
     // A Linux desktop session's PATH is not the bare system one: no warning.
     settings(f.env.CLAUDE_CONFIG_DIR, { LOOM_NODE_SYSTEM_DIRS: "" });
     f.put("uname", "echo Linux");

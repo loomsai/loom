@@ -22,6 +22,8 @@ Reason = Literal[
     "pinned",
     "locked",
     "pinned_peer",
+    "checks_required",
+    "review_required",
     "merge",
     "identity_duplicate",
     "unchanged",

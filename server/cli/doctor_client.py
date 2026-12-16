@@ -10,35 +10,68 @@ client's point of view, with the client's own resolution order for the
 server URL and the token, and each line says what to do.
 
 Pure functions take their I/O as arguments (`get_json`, `post_json`, `home`,
-`tmp`, `now`) so the unit tests run them offline. `node_checks` is the
-exception: it runs the `node` on Claude Code's PATH, and the installed Codex
-plugin's own launcher, the Node each client's hooks get.
+`tmp`, `now`) so the unit tests run them offline. `node_checks` and
+`code_hook_checks` are the exceptions: the first runs the `node` on Claude
+Code's PATH, and the installed Codex plugin's own launcher, the Node each
+client's hooks get; the second runs the code hook's own check of the current
+checkout (`bin/loom-code-check.mjs`) with the Node and one copy of the hook,
+which its `checkout` line names (`code_hook_checks` says which).
 """
 
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import os
+import plistlib
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import time
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from server.cli._client import (
     AGENT_SOURCE,
     CONFIG_SOURCE,
+    DEFAULT_BASE_URL,
+    REASON_NOT_SHOWN,
+    TOKEN_PLACEHOLDER,
     agent_mode,
+    found_token,
     jwt_claims,
     loom_config,
+    option,
+    printed_command,
     resolve_server_url,
-    resolve_token,
+    server_shown,
+    server_stored,
+    token_refusal,
 )
+from server.cli.install import printed_server, printed_token
+from server.cli.install_hooks import (
+    HOOK_PLATFORM_NOTE,
+    HookInstallError,
+    HookState,
+    bundle_version,
+    checked_clause,
+    hook_state,
+    install_line,
+    node_version,
+    supported_node,
+    tilde,
+    written_entries,
+)
+from server.code.domain.clients import HOOK_CLIENTS, HOOK_INSTALL_CLIENTS
+from server.code.domain.index.remote import without_user_info
+from server.code.domain.units import LARGE_REPLY_TOOLS
+from server.identity.app.token_clients import CODEX_OUTPUT_TOKEN_LIMIT
 
 PASS, WARN, FAIL = "PASS", "WARN", "FAIL"
 Check = tuple[str, str, str]
@@ -47,7 +80,46 @@ PostJson = Callable[[str, str, dict[str, Any], str, float], tuple[int, dict[str,
 
 STALE_FLUSH_S = 600
 EXPIRING_SOON_S = 7 * 86400
-_FLUSH_RE = re.compile(r"^loom-flush-(\d{13})-\d+\.json$")
+_FLUSH_RE = re.compile(r"^loom-(?:flush|record-[A-Za-z]+)-(\d{13})-\d+\.json$")
+
+
+# ---- the commands a line names -----------------------------------------------------
+# A `loom` command a line names for the person to run goes through the printer of
+# `server.cli._client`, and the address the doctor checked is shown as that printer shows
+# it: no line holds a `user:password@`, a query or a fragment of it.
+
+
+@dataclass(frozen=True)
+class Carried:
+    """What a `loom install` a fix names carries so that, run as printed, it wires the
+    server and the token the doctor checked: `install.printed_server` and
+    `install.printed_token` for them. Neither for a check called on its own."""
+
+    server: tuple[str, ...] = ()
+    token: tuple[str, ...] = ()
+
+    def install(self, client: str, name: str = "loom", *, new_token: bool = False) -> str:
+        """The `loom install` that wires `client`, for the entry `name`; with
+        `new_token`, it ends in the token placeholder whatever a later run resolves:
+        the fix replaces a token the server refused."""
+        named = [] if name == "loom" else option("--name", name)
+        token = option("--token", TOKEN_PLACEHOLDER) if new_token else self.token
+        return install_line(["--client", client], [*self.server, *named, *token])
+
+
+# What a check called on its own carries: its fixes name no option.
+_NOTHING = Carried()
+
+
+def _exchange_call(base_url: str) -> str:
+    """The call that exchanges an agent's workload token at the server the doctor checked."""
+    server = option("--server", server_shown(base_url))
+    return printed_command(["loom", "call"], server, ["namespace.list_mine"])
+
+
+def _init_agent(server: Sequence[str]) -> str:
+    """The `loom init` that signs an agent up at the server the doctor checked."""
+    return printed_command(["loom", "init", "--agent", "NAME"], server)
 
 
 # ---- what the hooks would resolve ------------------------------------------------
@@ -88,15 +160,21 @@ def probe_body(claims: dict[str, Any]) -> dict[str, Any]:
 
 
 def server_check(base_url: str, source: str, get_json: GetJson) -> tuple[Check, dict[str, Any]]:
-    status, body = get_json(f"{base_url}/v1/health", "", 5.0)
+    shown = server_shown(base_url)
+    try:
+        status, body = get_json(f"{base_url}/v1/health", "", 5.0)
+    except ValueError:
+        status, body = 0, {"detail": "no request can be sent to this address"}
     name = "client:server"
     if status == 0:
         detail = body.get("detail") if isinstance(body, dict) else ""
+        if shown != base_url:
+            detail = REASON_NOT_SHOWN
         return (
             (
                 name,
                 FAIL,
-                f"cannot reach {base_url} (from {source}): {detail}. Fix: start it (`loom up`) or "
+                f"cannot reach {shown} (from {source}): {detail}. Fix: start it (`loom up`) or "
                 "point the client at it (LOOM_BASE_URL, or `url` in ~/.loom/config.json).",
             ),
             {},
@@ -123,34 +201,161 @@ def server_check(base_url: str, source: str, get_json: GetJson) -> tuple[Check, 
             (
                 name,
                 WARN,
-                f"{base_url} answers (build {build}) but reports {health}: "
+                f"{shown} answers (build {build}) but reports {health}: "
                 f"{', '.join(map(str, errors)) or status}. "
                 "Fix: `loom doctor` on the server, or the dashboard's Health page.",
             ),
             body if isinstance(body, dict) else {},
         )
-    return (name, PASS, f"{base_url} (from {source}) — build {build}, status {health}"), body
+    return (name, PASS, f"{shown} (from {source}) — build {build}, status {health}"), body
+
+
+def session_gap_checks(health: dict[str, Any]) -> list[Check]:
+    """The gaps in past-session search the server's `/v1/health` body shows, one WARN line
+    each, the fix the operator's: the extraction worker off (`extraction_queue_enabled`
+    false; a server that does not answer the field shows none) and no embedder
+    (`fake_embedding`)."""
+    # Read when the doctor runs: the module is heavier than the rest of this one needs.
+    from server.knowledge.domain.session_refs import GAP_EXTRACTION_OFF, GAP_NO_EMBEDDER
+
+    gaps = []
+    if health.get("extraction_queue_enabled") is False:
+        gaps.append(GAP_EXTRACTION_OFF)
+    if health.get("fake_embedding") is True:
+        gaps.append(GAP_NO_EMBEDDER)
+    return [("client:session_search", WARN, gap) for gap in gaps]
+
+
+def server_warning_checks(health: dict[str, Any]) -> list[Check]:
+    """The problems of the server's `/v1/health` body that the `client:server` line does
+    not name, one `client:server:<code>` WARN line each, in the body's order, with the
+    server's own fix: every `warn`, and an `error` that does not degrade `status`
+    (`NOT_DEPLOYMENT_FAULTS`), which the host doctor grades WARN too. An entry without a
+    `code` and a `message`, both text, gives no line."""
+    from server.observability.problems import NOT_DEPLOYMENT_FAULTS
+
+    problems = health.get("problems")
+    checks: list[Check] = []
+    for p in problems if isinstance(problems, list) else []:
+        if not isinstance(p, dict):
+            continue
+        code, message, fix = p.get("code"), p.get("message"), p.get("fix")
+        if not (isinstance(code, str) and code and isinstance(message, str) and message):
+            continue
+        severity = p.get("severity")
+        if severity == "warn" or (severity == "error" and code in NOT_DEPLOYMENT_FAULTS):
+            detail = f"{message} Fix: {fix}" if isinstance(fix, str) and fix else message
+            checks.append((f"client:server:{code}", WARN, detail))
+    return checks
+
+
+_ON_WORDS = frozenset({"on", "true", "1", "yes"})
+_OFF_WORDS = frozenset({"off", "false", "0", "no"})
+
+
+def capture_review_switch(home: Path, env: Mapping[str, str]) -> bool | None:
+    """Capture review's switch as the plugin's hooks read it, None when nothing sets it:
+    LOOM_CAPTURE_REVIEW, then `capture_review` in ~/.loom/config.json. The plugin option
+    reaches the plugin's hooks alone."""
+    word = env.get("LOOM_CAPTURE_REVIEW", "").strip().lower()
+    if word in _ON_WORDS:
+        return True
+    if word in _OFF_WORDS:
+        return False
+    value = loom_config(home, dict(env)).get("capture_review")
+    return value if isinstance(value, bool) else None
+
+
+def capture_review_checks(
+    switch: bool | None,
+    own: bool | None,
+    counts: dict[str, Any] | None,
+    namespace: str,
+    *,
+    shaped: bool = False,
+) -> list[Check]:
+    """The capture review gap a client with the switch on meets, one WARN line, else none:
+    the namespace is not the token's own (`own` false from `namespace.get`; `shaped`, its
+    `own_with_personal_token`, names the token as the cause), or the server's count lacks
+    `expiring_3d`, so the server does not serve capture review yet."""
+    name = "client:capture_review"
+    gap = "unavailable: capture review — "
+    if not switch:
+        return []
+    if own is False and shaped:
+        cause = f'this token does not act as {namespace}\'s owner; use a "My coding agent" token'
+        return [(name, WARN, gap + cause)]
+    if own is False:
+        used = "memories from your sessions there are saved and used as before"
+        return [(name, WARN, f"{gap}{namespace} is shared; {used}")]
+    if counts is not None and "expiring_3d" not in counts:
+        return [(name, WARN, gap + "the server does not support it yet; upgrade the server")]
+    return []
+
+
+def capture_review_probe(
+    base_url: str,
+    token: str,
+    org: str,
+    namespace: str,
+    post_json: PostJson,
+    switch: bool | None,
+) -> list[Check]:
+    """Ask the server what `capture_review_checks` needs, only with the switch on: one
+    `namespace.get` and, unless that answer says the namespace is not own, one
+    `memory.proposals` count of the caller's waiting memories."""
+    if not switch:
+        return []
+    where = {"org": org, "namespace": namespace}
+    status, ns = post_json(base_url, "namespace.get", where, token, 10.0)
+    found = status == 200 and isinstance(ns, dict) and ns.get("found") is True
+    own = ns.get("own") if found and isinstance(ns.get("own"), bool) else None
+    shaped = found and ns.get("own_with_personal_token") is True
+    if own is False:
+        return capture_review_checks(switch, own, None, namespace, shaped=shaped)
+    count_body = {**where, "count_only": True, "mine": True}
+    status, counts = post_json(base_url, "memory.proposals", count_body, token, 10.0)
+    answered = counts if status == 200 and isinstance(counts, dict) else None
+    return capture_review_checks(switch, own, answered, namespace, shaped=shaped)
 
 
 def _agent_token_fix(base_url: str) -> str:
     # An agent's token came from --token or LOOM_API_KEY, and `loom init` refuses in agent mode.
     return (
         "drop --token and LOOM_API_KEY; the hooks and "
-        f"`loom call --server {base_url} namespace.list_mine` exchange the workload token"
+        f"`{_exchange_call(base_url)}` exchange the workload token"
     )
 
 
 def token_check(
-    token: str, source: str, claims: dict[str, Any], now: float, base_url: str, *, agent: bool
+    token: str,
+    source: str,
+    claims: dict[str, Any],
+    now: float,
+    base_url: str,
+    *,
+    agent: bool,
+    server: Sequence[str] = (),
+    refused: str = "",
 ) -> Check:
+    """The line of the token the doctor resolved. `server` is how a `loom init` a line
+    names carries the server the doctor checked (`install.printed_server`). `refused` is
+    the line of `token_refusal` for a token a header cannot carry, which the checks
+    present to no request."""
     name = "client:token"
+    if refused:
+        return (
+            name,
+            FAIL,
+            f"{refused}. Fix: {_agent_token_fix(base_url) if agent else 're-copy it'}.",
+        )
     if not token and source == AGENT_SOURCE:
         return (
             name,
             WARN,
             "agent mode (LOOM_CLIENT_ID with a workload token): these checks act for no one. "
             "The hooks exchange the workload token themselves; "
-            f"`loom call --server {base_url} namespace.list_mine` runs that exchange against "
+            f"`{_exchange_call(base_url)}` runs that exchange against "
             "this server and lists what the agent reaches, or says why it was refused.",
         )
     if not token:
@@ -159,7 +364,7 @@ def token_check(
             WARN,
             "no token: LOOM_API_KEY unset, no ~/.loom/config.json `token`, no ~/.loom/token. "
             "Fine for a single-user stack; otherwise `loom mint-token --save`, "
-            "`loom init --agent NAME`, or mint one in the dashboard (Settings → Tokens).",
+            f"`{_init_agent(server)}`, or mint one in the dashboard (Settings → Tokens).",
         )
     if not claims:
         return (
@@ -197,7 +402,7 @@ def token_shadow_check(token: str, source: str, home: Path, env: dict[str, str])
     """A second token that differs from the one the doctor
     resolved. `LOOM_API_KEY` in the environment wins over `~/.loom/config.json`
     for the hooks and for the plugin's MCP headers helper alike, so a stale
-    export (a shell profile, or `env` in ~/.claude/settings.json, which Claude
+    export (a shell profile, or `env` in Claude Code's settings.json, which Claude
     Code applies to its hooks and MCP servers) keeps a dead token in play
     after the config file was refreshed — and the doctor, run from a shell
     without that export, would report the fresh one and pass."""
@@ -210,33 +415,48 @@ def token_shadow_check(token: str, source: str, home: Path, env: dict[str, str])
     env_tok = env.get("LOOM_API_KEY", "").strip()
     if env_tok and source != "LOOM_API_KEY":
         others.append(("LOOM_API_KEY", env_tok))
-    try:
-        settings_env = json.loads(_read(home / ".claude" / "settings.json") or "{}").get("env")
-        claude_tok = str((settings_env or {}).get("LOOM_API_KEY") or "").strip()
-    except (ValueError, AttributeError):
-        claude_tok = ""
+    settings, settings_label = _claude_config_file(home, env, "settings.json")
+    claude_tok = str(_settings_object(settings, "env").get("LOOM_API_KEY") or "").strip()
     if claude_tok:
-        others.append(("~/.claude/settings.json env.LOOM_API_KEY", claude_tok))
+        others.append((f"{settings_label} env.LOOM_API_KEY", claude_tok))
     differing = [where for where, t in others if t != token]
     if not differing:
         return []
+    differ = f"{', '.join(differing)} hold(s) a different token from the one {source} gave this run"
+    if token_refusal(token, source):
+        # No request carries this run's token, and it is not one to copy anywhere.
+        return [
+            (
+                "client:token-shadow",
+                WARN,
+                f"{differ}, which the `client:token` line refuses: that line has the fix.",
+            )
+        ]
     return [
         (
             "client:token-shadow",
             WARN,
-            f"{', '.join(differing)} hold(s) a different token from the one {source} gave "
-            "this run. LOOM_API_KEY beats ~/.loom/config.json for the hooks and the plugin's "
+            f"{differ}. LOOM_API_KEY beats ~/.loom/config.json for the hooks and the plugin's "
             "MCP headers, and Claude Code applies settings.json `env` to both — so a "
             "process started with the stale one is rejected while this run passes. Fix: "
             "remove the stale copy (`grep -l LOOM_API_KEY ~/.zshenv ~/.zshrc ~/.bashrc "
-            "~/.claude/settings.json`), or paste the current token there too.",
+            f"{shlex.quote(settings_label) if env.get('CLAUDE_CONFIG_DIR') else settings_label}`), "
+            "or paste the current token there too.",
         )
     ]
 
 
 def auth_check(
-    base_url: str, token: str, claims: dict[str, Any], post_json: PostJson, *, agent: bool
+    base_url: str,
+    token: str,
+    claims: dict[str, Any],
+    post_json: PostJson,
+    *,
+    agent: bool,
+    server: Sequence[str] = (),
 ) -> tuple[Check, list[dict[str, Any]]]:
+    """Whether the server accepts the token. `server` is how a `loom init` a fix names
+    carries the server the doctor checked (`install.printed_server`)."""
     name = "client:auth"
     if not token:
         return (name, WARN, "skipped: no token to present"), []
@@ -255,7 +475,7 @@ def auth_check(
         else:
             fix = (
                 "mint a new token (`loom mint-token --save`, Settings → Tokens in the "
-                "dashboard, or `loom init --agent`)"
+                f"dashboard, or `{_init_agent(server)}`)"
             )
             why = "the hooks fail open, so this is why captures vanish"
         return (
@@ -393,8 +613,9 @@ def recording_check(
             name,
             WARN,
             f"conversation recording is off for {namespace!r} (the owner's Record conversations "
-            "switch on the dashboard's Conversations page): the hooks stop sending turns and none "
-            "are kept. Turn it on there if you want transcripts.",
+            "switch on the dashboard's Conversations page): the hooks send no full transcripts; "
+            "turns kept for memories are still searched. Turn it on there if you want full "
+            "transcripts.",
         )
     return (name, PASS, f"conversation recording is on for {namespace!r}")
 
@@ -405,13 +626,18 @@ def claude_code_checks(
     *,
     post_json: PostJson | None = None,
     now: float | None = None,
+    project: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    carried: Carried = _NOTHING,
 ) -> list[Check]:
-    if not (home / ".claude").is_dir():
+    if not claude_dir(home, env).is_dir():
         return []
+    shown, endpoint = server_shown(base_url), plugin_endpoint(server_stored(base_url))
     out: list[Check] = []
     servers: dict[str, Any] = {}
+    claude_json, claude_json_label = _claude_config_file(home, env, ".claude.json")
     try:
-        servers = json.loads((home / ".claude.json").read_text()).get("mcpServers") or {}
+        servers = json.loads(claude_json.read_text()).get("mcpServers") or {}
     except (OSError, ValueError, AttributeError):
         servers = {}
     hit = [
@@ -419,13 +645,14 @@ def claude_code_checks(
         for n, s in servers.items()
         if isinstance(s, dict) and _same_server(str(s.get("url") or ""), base_url)
     ]
-    plugin = claude_plugin_installed(home)
+    plugin = claude_plugin_installed(home, project, env)
+    recorded = _claude_plugin_ids(home, env)
     if hit:
         out.append(
             (
                 "client:claude-code:mcp",
                 PASS,
-                f"user-scope MCP server {hit[0]!r} points at {base_url}",
+                f"user-scope MCP server {hit[0]!r} points at {shown}",
             )
         )
         # The token Claude Code itself sends: a static
@@ -436,7 +663,7 @@ def claude_code_checks(
             registration_token_check(
                 "client:claude-code:mcp-token",
                 _bearer_from_headers(entry.get("headers")),
-                f"~/.claude.json mcpServers.{hit[0]}",
+                f"{claude_json_label} mcpServers.{hit[0]}",
                 base_url,
                 post_json,
                 now,
@@ -445,8 +672,8 @@ def claude_code_checks(
                     if entry.get("headersHelper") or not entry.get("headers")
                     else "no Authorization header in the entry"
                 ),
-                fix="`claude mcp remove <name>` then "
-                "`loom install --client claude-code --token <new>`, "
+                fix=f"`claude mcp remove {shlex.quote(hit[0])} -s user` then "
+                f"`{carried.install('claude-code', hit[0], new_token=True)}`, "
                 "or Settings → Claude Code in the dashboard",
             )
         )
@@ -454,7 +681,7 @@ def claude_code_checks(
             out.append(duplicate_registration_check(hit[0], servers[hit[0]]))
     elif plugin:
         # The plugin mounts the server from its own `.mcp.json`
-        # (`${user_config.server_url}/mcp`, token via the headers helper, same
+        # (`${user_config.server_url}`, token via the headers helper, same
         # resolution order as `client:token`). A user-scope entry on top would
         # register the same server twice, so this is the wired state, not a gap.
         out.append(
@@ -462,9 +689,20 @@ def claude_code_checks(
                 "client:claude-code:mcp",
                 PASS,
                 "mounted by the loom plugin (its .mcp.json; the token is the one "
-                "`client:token` resolved). No user-scope entry in ~/.claude.json — "
-                "do not add one with `loom install --client claude-code`, it would "
+                f"`client:token` resolved). No user-scope entry in {claude_json_label} — "
+                f"do not add one with `{_NOTHING.install('claude-code')}`, it would "
                 "register the server twice.",
+            )
+        )
+    elif "clickhouse-loom@loom" in recorded:
+        # Recorded but every id disabled (`plugin` is False): its mount is off too.
+        out.append(
+            (
+                "client:claude-code:mcp",
+                WARN,
+                f"no user-scope MCP server in {claude_json_label} points at {shown} "
+                "and the loom plugin, which would mount it, is disabled "
+                "(see `client:claude-code:plugin`).",
             )
         )
     else:
@@ -472,34 +710,84 @@ def claude_code_checks(
             (
                 "client:claude-code:mcp",
                 WARN,
-                f"no user-scope MCP server in ~/.claude.json points at {base_url} "
-                "and the plugin is not installed. Fix: `claude plugin marketplace add "
-                "ClickHouse/loom && claude plugin install loom@loom`, or "
-                "`loom install --client claude-code`.",
+                f"no user-scope MCP server in {claude_json_label} points at {shown} "
+                "and the plugin is not installed. Fix: "
+                f"{_claude_install(endpoint)},"
+                f" or `{carried.install('claude-code')}`.",
             )
         )
-    out.append(
-        ("client:claude-code:plugin", PASS, "the loom plugin (hooks + skills) is present")
-        if plugin
-        else (
-            "client:claude-code:plugin",
-            WARN,
-            "the loom plugin is not installed: no hooks, no primer, no capture. Fix: "
-            "`claude plugin marketplace add ClickHouse/loom && claude plugin install loom@loom`.",
+    name = "client:claude-code:plugin"
+    enabled = _claude_enabled(home, project, env)
+    if "loom@loom" in recorded and enabled.get("loom@loom") is not False:
+        move = _claude_move(home, project, env, "loom@loom", endpoint)
+        out.append(
+            (
+                name,
+                WARN,
+                "`loom@loom` is installed: the marketplace lists the plugin as "
+                "clickhouse-loom, so this install gets no updates and fails to load "
+                f"once the marketplace is refreshed. {move}",
+            )
         )
-    )
+    elif not plugin and "clickhouse-loom@loom" in recorded:
+        # Recorded, and every enabledPlugins entry for it is false.
+        managed_off = _claude_managed_off(home, project, env, "clickhouse-loom@loom")
+        fix = (
+            f"It is turned off in the managed settings in {managed_off}, which override "
+            "every other settings file. Fix: ask whoever sets them to turn it on."
+            if managed_off
+            else "Fix: `claude plugin enable clickhouse-loom@loom`; "
+            "`claude plugin install clickhouse-loom@loom --config "
+            f'"server_url={endpoint}"` points it here.'
+        )
+        out.append(
+            (
+                name,
+                WARN,
+                "the loom plugin is installed but disabled: no hooks, no primer, no "
+                f"capture. {fix}",
+            )
+        )
+    elif plugin:
+        out.append((name, PASS, "the loom plugin (hooks + skills) is present"))
+    else:
+        out.append(
+            (
+                name,
+                WARN,
+                "the loom plugin is not installed: no hooks, no primer, no capture. Fix: "
+                f"{_claude_install(endpoint)}.",
+            )
+        )
     return out
 
 
-def claude_plugin_installed(home: Path) -> bool:
-    """Whether Claude Code has the loom plugin (hooks, skills and its own MCP
-    mount from `.mcp.json`) — the same three signals the doctor always read."""
+# Claude Code records the plugin as <name>@<marketplace>, in the `loom`
+# marketplace. The marketplace lists the plugin as clickhouse-loom; a
+# `loom@loom` install gets no updates and is told to reinstall.
+_CLAUDE_PLUGIN_IDS = ("clickhouse-loom@loom", "loom@loom")
+
+
+def claude_plugin_installed(
+    home: Path, project: Path | None = None, env: Mapping[str, str] | None = None
+) -> bool:
+    """Whether Claude Code has the loom plugin loaded (hooks, skills and its
+    own MCP mount from `.mcp.json`). An id whose `enabledPlugins` value is
+    false does not load, so that record is not this signal."""
+    enabled = _claude_enabled(home, project, env)
+    recorded = _claude_plugin_ids(home, env)
+    if any(enabled.get(plugin_id) is not False for plugin_id in recorded):
+        return True
+    # Every recorded id is disabled. The marketplace entry and the
+    # "loom@loom" text of that setting do not mean the plugin loads.
+    if recorded:
+        return False
+    claude = claude_dir(home, env)
     return (
-        (home / ".claude" / "plugins" / "data" / "loom").is_dir()
-        or _mentions(
-            home / ".claude" / "plugins" / "known_marketplaces.json", "ClickHouse/loom", "loom"
-        )
-        or _mentions(home / ".claude" / "settings.json", "loom@loom")
+        (claude / "plugins" / "data" / "loom").is_dir()
+        or _mentions(claude / "plugins" / "known_marketplaces.json", "ClickHouse/loom", "loom")
+        # A substring match: "loom@loom" is also in "clickhouse-loom@loom".
+        or _mentions(claude / "settings.json", "loom@loom")
     )
 
 
@@ -524,7 +812,8 @@ def duplicate_registration_check(name: str, entry: dict[str, Any]) -> Check:
 
 
 def _checkout_slug(cwd: Path) -> str:
-    """owner/name of the checkout's origin remote, "" outside a git repo."""
+    """owner/name of the checkout's origin remote, read without the user info of its
+    URL; "" outside a git repo."""
     try:
         url = subprocess.run(
             ["git", "-C", str(cwd), "config", "--get", "remote.origin.url"],
@@ -535,7 +824,7 @@ def _checkout_slug(cwd: Path) -> str:
         ).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return ""
-    m = re.search(r"[:/]([^/:]+)/([^/]+?)(?:\.git)?/?$", url)
+    m = re.search(r"[:/]([^/:]+)/([^/]+?)(?:\.git)?/?$", without_user_info(url))
     return f"{m.group(1)}/{m.group(2)}" if m else ""
 
 
@@ -555,8 +844,8 @@ def code_access_check(
         return []
     seen: dict[str, list[str]] = {}
     for label, token in credentials:
-        if not token:
-            continue
+        if not token or token_refusal(token, label):
+            continue  # nothing to send, or a bearer a header cannot carry
         claims = jwt_claims(token)
         status, body = post_json(
             base_url, "code.repos", {"org": claims.get("org") or "", "repo": slug}, token, 10.0
@@ -614,28 +903,61 @@ def codex_checks(
     env: dict[str, str] | None = None,
     post_json: PostJson | None = None,
     now: float | None = None,
+    carried: Carried = _NOTHING,
 ) -> list[Check]:
     cfg = home / ".codex" / "config.toml"
     if not (home / ".codex").is_dir():
         return []
+    shown = server_shown(base_url)
     out: list[Check] = []
-    text = _read(cfg)
+    try:
+        config = tomllib.loads(_read(cfg))
+    except tomllib.TOMLDecodeError as e:
+        # tomllib reads TOML 1.0 and Codex reads 1.1 too, so a file only this parser
+        # refuses can still work: the checks are skipped, not failed.
+        return [
+            (
+                "client:codex:config",
+                WARN,
+                f"~/.codex/config.toml does not parse as TOML 1.0 ({e}), so the Codex "
+                "checks are skipped. Fix: if `codex mcp list` fails on it too, correct "
+                "that line.",
+            )
+        ]
+    # With the `loom` marketplace added (a deployment's own included), the
+    # plugin add alone installs or turns on the plugin; a cached copy outlives
+    # `codex plugin marketplace remove`, so it is no sign of one.
+    marketplace = _codex_has_loom(config, "marketplaces")
+    marketplace_step = "" if marketplace else "codex plugin marketplace add ClickHouse/loom && "
+    plugin = codex_plugin_enabled(config) and any(
+        p.is_dir() for p in _codex_plugin_cache(home).glob("*")
+    )
     env = dict(os.environ if env is None else env)
-    plugin_url = codex_plugin_mcp_url(home, text)
-    if re.search(r"^\[mcp_servers\.[^\]]+\]", text, re.M) and _same_server(
-        _toml_url(text), base_url
-    ):
+    plugin_url = codex_plugin_mcp_url(home, config)
+    # Codex starts each [mcp_servers.*] entry not marked `enabled = false` on its own,
+    # so any of them that reaches this server serves it, with its own bearer variable.
+    here = [
+        (name, e)
+        for name, e in _object(config, "mcp_servers").items()
+        if isinstance(e, dict) and _same_server(str(e.get("url") or ""), base_url)
+    ]
+    started = [(n, e) for n, e in here if e.get("enabled") is not False]
+    name, entry = next(iter(started), ("", None))
+    # A disabled `loom` first: it is the one that replaces the plugin's entry.
+    offs = [n for n, e in here if e.get("enabled") is False]
+    off = "loom" if "loom" in offs else next(iter(offs), "")
+    if entry is not None:
         out.append(
             (
                 "client:codex:mcp",
                 PASS,
-                f"[mcp_servers] in ~/.codex/config.toml points at {base_url}",
+                f"[mcp_servers.{name}] in ~/.codex/config.toml points at {shown}",
             )
         )
         # Codex reads the bearer from the variable the entry NAMES, in the
         # shell Codex starts from.
-        var = _toml_str(text, "bearer_token_env_var")
-        if var:
+        var = entry.get("bearer_token_env_var")
+        if isinstance(var, str) and var:
             value = env.get(var, "").strip()
             if not value:
                 out.append(
@@ -644,8 +966,8 @@ def codex_checks(
                         FAIL,
                         f"~/.codex/config.toml reads the bearer from ${var}, which is not set in "
                         f"this shell — a Codex started here connects without a token. Fix: "
-                        f"`export {var}=…` in the shell profile (`loom install --client codex` "
-                        "prints the line).",
+                        f"`export {var}=…` in the shell profile "
+                        f"(`{carried.install('codex', name)}` prints the line).",
                     )
                 )
             else:
@@ -662,6 +984,7 @@ def codex_checks(
                         "(`loom mint-token --save` prints one)",
                     )
                 )
+        out.extend(codex_limits_check(started, carried))
     elif plugin_url and _same_server(plugin_url, base_url):
         out.append(
             (
@@ -671,19 +994,38 @@ def codex_checks(
                 "resolved by its header helper from `client:token`).",
             )
         )
+    elif off and (off == "loom" or not plugin):
+        # Checked after the plugin: beside a plugin that serves this server, an entry
+        # turned off is harmless. Beside an enabled plugin, only `loom` replaces the
+        # plugin's entry, so turning on another name would list every tool twice: that
+        # case takes the override fix below.
+        out.append(
+            (
+                "client:codex:mcp",
+                WARN,
+                f"[mcp_servers.{off}] in ~/.codex/config.toml points at {shown} but is "
+                "marked `enabled = false`, so Codex does not start it. Fix: set "
+                "`enabled = true` or delete the `enabled` key.",
+            )
+        )
     else:
+        # The plugin add helps only where the plugin it turns on reaches base_url: an
+        # enabled one's URL is the one found wrong, an [mcp_servers.loom] entry
+        # replaces the plugin's, and the plugin from ClickHouse/loom (the one the add
+        # brings when no other `loom` marketplace is added) uses DEFAULT_BASE_URL.
+        # Another marketplace's URL is unknown, so the add is offered there.
+        ours = not marketplace or _codex_marketplace_is_ours(config)
+        reaches = not ours or _same_server(DEFAULT_BASE_URL, base_url)
+        offer = not plugin and not _codex_has_loom(config, "mcp_servers") and reaches
+        add = f"`{marketplace_step}codex plugin add loom@loom`, or " if offer else ""
         out.append(
             (
                 "client:codex:mcp",
                 WARN,
                 f"neither an enabled loom plugin MCP entry nor a [mcp_servers.*] entry "
-                f"points at {base_url}. Fix: enable `loom@loom`, or configure "
-                "[mcp_servers.loom] for a different server.",
+                f"points at {shown}. Fix: {add}configure [mcp_servers.loom] for {shown}.",
             )
         )
-    plugin = codex_plugin_enabled(text) and any(
-        p.is_dir() for p in _codex_plugin_cache(home).glob("*")
-    )
     out.append(
         ("client:codex:plugin", PASS, "the loom plugin (hooks + skills) is present")
         if plugin
@@ -691,30 +1033,64 @@ def codex_checks(
             "client:codex:plugin",
             WARN,
             "the loom plugin is not installed or enabled: no hooks, no primer, no capture. "
-            "Fix: `codex plugin marketplace add ClickHouse/loom && codex plugin add loom@loom`.",
+            f"Fix: `{marketplace_step}codex plugin add loom@loom`.",
         )
     )
     return out
 
 
-def codex_plugin_enabled(config_text: str) -> bool:
-    try:
-        config = tomllib.loads(config_text)
-        plugins = config.get("plugins", {})
-        entry = plugins.get("loom@loom", {}) if isinstance(plugins, dict) else {}
-        return isinstance(entry, dict) and entry.get("enabled") is True
-    except tomllib.TOMLDecodeError:
+def codex_limits_check(
+    entries: list[tuple[str, dict[str, Any]]], carried: Carried = _NOTHING
+) -> list[Check]:
+    """Codex cuts an MCP tool's reply to the model's default budget unless the tool's
+    table under its server sets `output_token_limit`: one WARN for each of `entries`, the
+    [mcp_servers.*] entries Codex starts for this Loom, that lacks the table of a tool
+    whose replies run long, as `loom install --client codex` adds them (a table already
+    there is the user's). The fix names the entry, as install's `--name` writes it."""
+    out: list[Check] = []
+    for name, server in entries:
+        missing = [t for t in LARGE_REPLY_TOOLS if t not in _object(server, "tools")]
+        if missing:
+            cmd = carried.install("codex", name)
+            out.append(
+                (
+                    "client:codex:mcp-limits",
+                    WARN,
+                    f"[mcp_servers.{name}] in ~/.codex/config.toml sets no output_token_limit "
+                    f"for {', '.join(missing)}, so Codex cuts their long replies. Fix: "
+                    f"`{cmd}` again, or add a [mcp_servers.{name}.tools.<tool>] table with "
+                    f"output_token_limit = {CODEX_OUTPUT_TOKEN_LIMIT} for each.",
+                )
+            )
+    return out
+
+
+def _codex_has_loom(config: dict[str, Any], table: str) -> bool:
+    """Whether `table` (`marketplaces`, `mcp_servers`) has a `loom` entry."""
+    return "loom" in _object(config, table)
+
+
+def _codex_marketplace_is_ours(config: dict[str, Any]) -> bool:
+    """Whether the added `loom` marketplace comes from ClickHouse/loom: the
+    `owner/name` given, or the git URL Codex records for it."""
+    source = _object(_object(config, "marketplaces"), "loom").get("source")
+    if not isinstance(source, str):
         return False
+    name = source.strip().lower().removesuffix("/").removesuffix(".git")
+    return name.removeprefix("https://github.com/") == "clickhouse/loom"
 
 
-def codex_plugin_mcp_url(home: Path, config_text: str) -> str:
+def codex_plugin_enabled(config: dict[str, Any]) -> bool:
+    return _object(_object(config, "plugins"), "loom@loom").get("enabled") is True
+
+
+def codex_plugin_mcp_url(home: Path, config: dict[str, Any]) -> str:
     """Codex mounts a plugin's .mcp.json only while that plugin is enabled."""
-    if not codex_plugin_enabled(config_text):
+    if not codex_plugin_enabled(config):
         return ""
-    config = tomllib.loads(config_text)
     # An explicit entry replaces the bundled entry, including when it points
     # at another server. The caller checks that entry separately.
-    if "loom" in config.get("mcp_servers", {}):
+    if _codex_has_loom(config, "mcp_servers"):
         return ""
     cache = _codex_plugin_cache(home)
     versions = sorted(
@@ -745,12 +1121,16 @@ def registration_token_check(
     fix: str,
 ) -> Check:
     """One line for the token a client's MCP registration carries: absent
-    (a note, never a failure — OAuth and header helpers exist), expired or
+    (a note, never a failure — OAuth and header helpers exist), not printable
+    ASCII (FAIL with the line of `token_refusal`, and no request), expired or
     not a JWT (FAIL), rejected by the server (FAIL, with the fix), accepted
     (PASS naming the subject). No `post_json` = shape checks only."""
 
     if not token:
         return (name, PASS, absent_note or "no static bearer")
+    refused = token_refusal(token, source)
+    if refused:
+        return (name, FAIL, f"{refused}. Fix: {fix}.")
     claims = jwt_claims(token)
     if not claims:
         return (name, FAIL, f"the bearer in {source} is not a JWT. Fix: {fix}.")
@@ -779,10 +1159,13 @@ def registration_token_check(
     return (name, PASS, f"the bearer in {source} is accepted ({claims.get('sub', '?')})")
 
 
-def _user_scope_bearers(home: Path, base_url: str) -> list[tuple[str, str]]:
+def _user_scope_bearers(
+    home: Path, base_url: str, env: Mapping[str, str] | None = None
+) -> list[tuple[str, str]]:
     """The static bearers of ~/.claude.json entries pointing at this server."""
     try:
-        servers = json.loads((home / ".claude.json").read_text()).get("mcpServers") or {}
+        claude_json, _ = _claude_config_file(home, env, ".claude.json")
+        servers = json.loads(claude_json.read_text()).get("mcpServers") or {}
     except (OSError, ValueError, AttributeError):
         return []
     return [
@@ -802,25 +1185,23 @@ def _bearer_from_headers(headers: Any) -> str:
     return ""
 
 
-def _toml_str(text: str, key: str) -> str:
-    m = re.search(rf'^\s*{re.escape(key)}\s*=\s*"([^"]*)"', text, re.M)
-    return m.group(1) if m else ""
-
-
 # The hook bounds derive from a measured round trip; these env values
 # override them.
 _HOOK_BOUND_DEFAULT_MS = 3000
 _HOOK_OVERRIDES = ("LOOM_HOOK_TIMEOUT_MS", "LOOM_HOOK_EXIT_MS", "LOOM_SHUNT_READ_CAP")
 
 
-def hook_override_check(home: Path, env: dict[str, str]) -> list[Check]:
-    """One WARN per hook override found in the environment or in
-    ~/.claude/settings.json `env` (which Claude Code applies to its hooks),
-    saying what each one does."""
-    settings_env = _claude_settings_env(home)
+def hook_override_check(home: Path, env: dict[str, str], project: Path | None) -> list[Check]:
+    """One WARN per hook override found in the environment or in a settings
+    file's `env` (which Claude Code applies to its hooks), saying what each
+    one does."""
+    sources: list[tuple[Mapping[str, Any], str]] = [(env, "the environment")]
+    docs = _claude_settings_docs(home, project, env)
+    for label, doc, _ in docs:
+        sources.append((_object(doc, "env"), f"{label} env"))
+    managed = {f"{label} env" for label, _, is_managed in docs if is_managed}
     found: list[tuple[str, str, str]] = []
     for name in _HOOK_OVERRIDES:
-        sources = ((env, "the environment"), (settings_env, "~/.claude/settings.json env"))
         for where, source in sources:
             raw = str((where or {}).get(name) or "").strip()
             if raw:
@@ -853,23 +1234,255 @@ def hook_override_check(home: Path, env: dict[str, str]) -> list[Check]:
                 f"{name}={raw} in {source} is below the built-in floor; captures over a slow link "
                 "will be dropped — remove it and let the measured round trip set the bound."
             )
+        if source in managed:
+            why += " It is in the managed settings: ask whoever sets them."
         out.append(("client:hook-override", WARN, why))
     return out
 
 
-def _claude_settings(home: Path, key: str) -> dict[str, Any]:
-    """One object of ~/.claude/settings.json (`env`, `enabledPlugins`); {}
-    when the file or the key is missing or not an object."""
+def _settings_document(path: Path) -> dict[str, Any]:
+    """A Claude Code settings file, JSON or an MDM plist; {} when it is missing
+    or not an object."""
     try:
-        value = json.loads(_read(home / ".claude" / "settings.json") or "{}").get(key)
-    except (ValueError, AttributeError):
+        if path.suffix == ".plist":
+            doc = plistlib.loads(path.read_bytes())
+        else:
+            doc = json.loads(_read(path) or "{}")
+    except Exception:  # noqa: BLE001 — a malformed managed profile must not stop the doctor
         return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def _settings_object(path: Path, key: str) -> dict[str, Any]:
+    """One object of a Claude Code settings file; {} when the file or the key
+    is missing or not an object."""
+    return _object(_settings_document(path), key)
+
+
+def _object(doc: Mapping[str, Any], key: str) -> dict[str, Any]:
+    value = doc.get(key)
     return value if isinstance(value, dict) else {}
 
 
-def _claude_settings_env(home: Path) -> dict[str, str]:
-    """~/.claude/settings.json `env`, which Claude Code applies to its hooks."""
-    return {k: v for k, v in _claude_settings(home, "env").items() if isinstance(v, str)}
+# Where Claude Code reads the managed settings files.
+_CLAUDE_MANAGED_DIRS = {
+    "darwin": Path("/Library/Application Support/ClaudeCode"),
+    "linux": Path("/etc/claude-code"),
+    "win32": Path("C:/Program Files/ClaudeCode"),
+}
+# Where macOS keeps configuration profiles: the machine's, and one per user.
+_CLAUDE_MDM_DIRS = {"darwin": Path("/Library/Managed Preferences")}
+_CLAUDE_MDM_PROFILE = "com.anthropic.claudecode.plist"
+_CLAUDE_CONTROL_KEYS = {"managedSourcesBehavior", "wslInheritsWindowsSettings"}
+
+AdminSource = list[tuple[str, dict[str, Any]]]
+
+
+def claude_dir(home: Path, env: Mapping[str, str] | None = None) -> Path:
+    """Claude Code's config directory: CLAUDE_CONFIG_DIR, else ~/.claude."""
+    configured = (env or {}).get("CLAUDE_CONFIG_DIR")
+    return Path(configured) if configured else home / ".claude"
+
+
+def _claude_config_file(home: Path, env: Mapping[str, str] | None, name: str) -> tuple[Path, str]:
+    """A file of Claude Code's config directory, or `.claude.json`, which sits
+    beside ~/.claude and inside CLAUDE_CONFIG_DIR; with its label."""
+    configured = (env or {}).get("CLAUDE_CONFIG_DIR")
+    if configured:
+        path = Path(configured) / name
+        return path, str(path)
+    if name == ".claude.json":
+        return home / name, "~/.claude.json"
+    return home / ".claude" / name, f"~/.claude/{name}"
+
+
+def _claude_project_folder(path: Path) -> str:
+    """The folder Claude Code keeps a session's transcript in for `path`. Its
+    JavaScript reads the path as UTF-8 with one U+FFFD per stray byte or
+    cut-off sequence, as `decode("utf-8", "replace")` does, then writes `-` for
+    each UTF-16 unit other than a letter or digit."""
+    name = os.fsencode(path).decode("utf-8", "replace")
+    return re.sub(r"[^A-Za-z0-9]", lambda m: "--" if ord(m[0]) > 0xFFFF else "-", name)
+
+
+def _claude_start_dir(home: Path, env: Mapping[str, str]) -> Path:
+    """The directory Claude Code started in, whose project settings it applies:
+    the one this session's transcript folder (CLAUDE_CODE_SESSION_ID) is named
+    for by `_claude_project_folder`. Its Bash tool keeps a `cd` between calls,
+    so that is PWD or one above it, or else a working directory the transcript
+    records. Otherwise PWD."""
+    here = Path(env.get("PWD") or os.getcwd()).resolve()
+    session = env.get("CLAUDE_CODE_SESSION_ID", "")
+    if re.fullmatch(r"[\w-]+", session):
+        transcript = next((claude_dir(home, env) / "projects").glob(f"*/{session}.jsonl"), None)
+        if transcript is not None:
+            candidates = itertools.chain((here, *here.parents), _transcript_cwds(transcript))
+            folder = transcript.parent.name
+            return next((d for d in candidates if _claude_project_folder(d) == folder), here)
+    return here
+
+
+def _transcript_cwds(transcript: Path) -> Iterator[Path]:
+    """The working directories a transcript's first megabyte records."""
+    try:
+        with transcript.open("rb") as f:
+            head = f.read(1 << 20)
+    except OSError:
+        return
+    for line in head.splitlines():
+        try:
+            cwd = json.loads(line).get("cwd")
+        except (ValueError, AttributeError):
+            continue
+        if isinstance(cwd, str) and cwd:
+            yield Path(cwd)
+
+
+def _claude_settings_docs(
+    home: Path, project: Path | None, env: Mapping[str, str] | None = None
+) -> list[tuple[str, dict[str, Any], bool]]:
+    """The settings Claude Code applies in `project`, each with its label and
+    whether it is managed, a later one winning for a key: the user's
+    settings.json, then the project's `.claude/settings.json` and
+    `.claude/settings.local.json`, then the managed settings
+    (`_claude_managed_docs`). The project is the directory Claude Code starts
+    in, not its git root."""
+    user, user_label = _claude_config_file(home, env, "settings.json")
+    docs = [(user_label, _settings_document(user), False)]
+    if project is not None:
+        for name in ("settings.json", "settings.local.json"):
+            path = project / ".claude" / name
+            # Run from the home directory, the project's settings.json is the
+            # user's own; its settings.local.json still applies.
+            if path.resolve() != user.resolve():
+                docs.append((str(path), _settings_document(path), False))
+    managed = _claude_managed_docs(claude_dir(home, env))
+    return docs + [(label, doc, True) for label, doc in managed]
+
+
+def _claude_admin_sources(claude: Path) -> list[AdminSource]:
+    """Claude Code's admin sources, highest first, each its documents in the
+    order they apply: the server-managed settings it caches in
+    remote-settings.json; the machine's then the user's configuration profile
+    (macOS), or the HKLM policy (Windows); then managed-settings.json and the
+    managed-settings.d/*.json after it, hidden files skipped. The order of the
+    two profiles is not documented; the user's wins here, as in macOS
+    managed preferences."""
+    remote = claude / "remote-settings.json"
+    profiles: list[Path] = []
+    mdm = _CLAUDE_MDM_DIRS.get(sys.platform)
+    if mdm is not None:
+        import pwd  # only where configuration profiles exist: macOS
+
+        user = pwd.getpwuid(os.getuid()).pw_name
+        profiles = [mdm / _CLAUDE_MDM_PROFILE, mdm / user / _CLAUDE_MDM_PROFILE]
+    hklm = _windows_policy("HKLM")
+    files: list[Path] = []
+    managed = _CLAUDE_MANAGED_DIRS.get(sys.platform)
+    if managed is not None:
+        found = (managed / "managed-settings.d").glob("*.json")
+        drop_ins = sorted(p for p in found if not p.name.startswith("."))
+        files = [managed / "managed-settings.json", *drop_ins]
+    return [
+        [(str(remote), _settings_document(remote))],
+        [(str(p), _settings_document(p)) for p in profiles] + ([hklm] if hklm else []),
+        [(str(p), _settings_document(p)) for p in files],
+    ]
+
+
+def _claude_managed_docs(claude: Path) -> AdminSource:
+    """The managed settings Claude Code applies, lowest first, which override
+    every other file and only an administrator can change. The
+    highest admin source that sets any key decides how they combine: by
+    default only the highest one that sets a policy key applies; with
+    `managedSourcesBehavior: "merge"` every admin source does, a higher one
+    winning per key. The HKCU policy applies only when no admin source sets
+    a policy key."""
+    sources = [docs for docs in _claude_admin_sources(claude) if any(d for _, d in docs)]
+    with_policy = [docs for docs in sources if any(set(d) - _CLAUDE_CONTROL_KEYS for _, d in docs)]
+    if not with_policy:
+        hkcu = _windows_policy("HKCU")
+        return [hkcu] if hkcu else []
+    behavior = [b for _, d in sources[0] if (b := d.get("managedSourcesBehavior")) is not None]
+    if behavior and behavior[-1] == "merge":
+        return [doc for docs in reversed(with_policy) for doc in docs]
+    return with_policy[0]
+
+
+def _windows_policy(hive: str) -> tuple[str, dict[str, Any]] | None:
+    """The `Settings` JSON of Claude Code's policy key in `hive` (HKLM or
+    HKCU) on Windows; None elsewhere or when it is missing or not an object."""
+    if sys.platform != "win32":
+        return None
+    import winreg
+
+    root = winreg.HKEY_LOCAL_MACHINE if hive == "HKLM" else winreg.HKEY_CURRENT_USER
+    try:
+        with winreg.OpenKey(root, r"SOFTWARE\Policies\ClaudeCode") as key:
+            value, _ = winreg.QueryValueEx(key, "Settings")
+        doc = json.loads(value)
+    except (OSError, ValueError, TypeError):
+        return None
+    return (rf"{hive}\SOFTWARE\Policies\ClaudeCode", doc) if isinstance(doc, dict) else None
+
+
+def _claude_merged(
+    home: Path, project: Path | None, key: str, env: Mapping[str, str] | None = None
+) -> dict[str, Any]:
+    merged: dict[str, Any] = {}
+    for _, doc, _ in _claude_settings_docs(home, project, env):
+        merged.update(_object(doc, key))
+    return merged
+
+
+def _claude_enabled(
+    home: Path, project: Path | None, env: Mapping[str, str] | None = None
+) -> dict[str, Any]:
+    """`enabledPlugins` as Claude Code applies it in `project`."""
+    return _claude_merged(home, project, "enabledPlugins", env)
+
+
+def _claude_managed_off(
+    home: Path, project: Path | None, env: Mapping[str, str] | None, plugin_id: str
+) -> str | None:
+    """The managed settings source that turns `plugin_id` off, or None when
+    a user or project file decides it or it is on. `claude plugin enable`
+    writes only those files, and refuses an id the managed settings turn off."""
+    off_in = None
+    for label, doc, managed in _claude_settings_docs(home, project, env):
+        plugins = _object(doc, "enabledPlugins")
+        if plugin_id in plugins:
+            off_in = label if managed and plugins[plugin_id] is False else None
+    return off_in
+
+
+def _claude_move(
+    home: Path,
+    project: Path | None,
+    env: Mapping[str, str] | None,
+    plugin_id: str,
+    endpoint: str = "<endpoint>",
+) -> str:
+    """The fix that replaces `plugin_id` with clickhouse-loom@loom. When the
+    managed settings turn that id off, moving first would leave no plugin, so
+    whoever sets them comes first."""
+    reinstall = _claude_reinstall(plugin_id, endpoint)
+    off_in = _claude_managed_off(home, project, env, "clickhouse-loom@loom")
+    if off_in is None:
+        return f"Fix: {reinstall}."
+    return (
+        f"The managed settings in {off_in}, which override every other settings file, "
+        "turn clickhouse-loom@loom off. Fix: ask whoever sets them to turn it on, "
+        f"then {reinstall}."
+    )
+
+
+def _claude_settings_env(
+    home: Path, project: Path | None, env: Mapping[str, str] | None = None
+) -> dict[str, str]:
+    """The settings `env` Claude Code applies to its hooks in `project`."""
+    merged = _claude_merged(home, project, "env", env)
+    return {k: v for k, v in merged.items() if isinstance(v, str)}
 
 
 # The PATH an app started from the Dock or a desktop launcher gets: no shell
@@ -889,19 +1502,72 @@ def _plugin_version(name: str) -> tuple[int, ...]:
     return tuple(int(n) for n in re.findall(r"\d+", name))
 
 
-def claude_plugin_install(home: Path) -> Path | None:
-    """The user-scope loom plugin directory from Claude Code's own records;
-    None when it is not installed there or user settings disable it. A
-    project-scope install is enabled per project and is not checked."""
-    if _claude_settings(home, "enabledPlugins").get("loom@loom") is False:
-        return None
+def _claude_installs(home: Path, env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """installed_plugins.json's `plugins` map; empty when it is unreadable."""
     try:
-        installed = json.loads(_read(home / ".claude" / "plugins" / "installed_plugins.json"))
-        installs = installed["plugins"]["loom@loom"]
-        user = next(i for i in installs if i.get("scope") == "user")
-        return Path(user["installPath"])
-    except (ValueError, KeyError, TypeError, AttributeError, StopIteration):
-        return None
+        record = claude_dir(home, env) / "plugins" / "installed_plugins.json"
+        installed = json.loads(_read(record))
+        plugins = installed["plugins"]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return {}
+    return plugins if isinstance(plugins, dict) else {}
+
+
+def _claude_plugin_ids(home: Path, env: Mapping[str, str] | None = None) -> set[str]:
+    """The loom plugin ids Claude Code records, in any scope."""
+    return set(_CLAUDE_PLUGIN_IDS) & set(_claude_installs(home, env))
+
+
+def _claude_plugin_record(
+    home: Path, project: Path | None = None, env: Mapping[str, str] | None = None
+) -> tuple[str, Path] | None:
+    """The enabled user-scope install and its id (`clickhouse-loom@loom` or
+    `loom@loom`). None when it is not installed there or the settings that
+    apply in `project` disable it. A project-scope install is not checked.
+    `clickhouse-loom@loom` wins when both names are installed."""
+    enabled = _claude_enabled(home, project, env)
+    plugins = _claude_installs(home, env)
+    for plugin_id in _CLAUDE_PLUGIN_IDS:
+        if enabled.get(plugin_id) is False:
+            continue
+        installs = plugins.get(plugin_id)
+        if not isinstance(installs, list):
+            continue
+        user = next((i for i in installs if isinstance(i, dict) and i.get("scope") == "user"), None)
+        path = user.get("installPath") if user else None
+        if path:
+            return plugin_id, Path(path)
+    return None
+
+
+def plugin_endpoint(base_url: str) -> str:
+    """The MCP endpoint the Claude Code plugin's `server_url` names."""
+    return f"{base_url.rstrip('/')}/mcp?toolset=coding&schema_profile=plugin"
+
+
+def _claude_install(endpoint: str) -> str:
+    """The command that installs the plugin. A marketplace added before is not
+    refreshed by the add, and may not list clickhouse-loom yet."""
+    return (
+        "`claude plugin marketplace add ClickHouse/loom && claude plugin marketplace "
+        "update loom && claude plugin install clickhouse-loom@loom "
+        f'--config "server_url={endpoint}"`'
+    )
+
+
+def _claude_reinstall(plugin_id: str, endpoint: str = "<endpoint>") -> str:
+    """The fix text that replaces `plugin_id`: the command, then the options to
+    give again. Installing `clickhouse-loom@loom` beside a `loom@loom` that
+    still loads runs both, so the old id is removed first, and a marketplace
+    cloned before it listed `clickhouse-loom` is refreshed. The uninstall
+    deletes the plugin's options, its token included, so `server_url` is given
+    again and so is each other option that was set."""
+    return (
+        "`claude plugin marketplace update loom && claude plugin uninstall "
+        f"{plugin_id} && claude plugin install clickhouse-loom@loom "
+        f'--config "server_url={endpoint}"`, with a `--config` for each other option '
+        "that was set, `token=…` too if one was set"
+    )
 
 
 def _launcher_check(sh: str, launcher: Path, env: dict[str, str]) -> tuple[int, str]:
@@ -922,24 +1588,34 @@ _NO_NODE = 'No hook runs, and the MCP entry gets no token ("needs authentication
 _NO_SH = "no POSIX sh: the hooks and the MCP header helper run `sh`."
 
 
-def node_checks(home: Path, env: dict[str, str]) -> list[Check]:
+def node_checks(home: Path, env: dict[str, str], project: Path | None = None) -> list[Check]:
     """The Node each installed plugin's hooks and MCP header helper run
     under in that client's environment: for Claude Code the `node` on its
     PATH, for Codex what the plugin's own launcher finds."""
     out: list[Check] = []
-    install = claude_plugin_install(home)
-    if install is not None:
-        out.append(_claude_node_check(home, env, install))
-    # Like the header helper, take the newest copy with a launcher; with none,
-    # the newest copy, so a pre-launcher plugin is named.
-    cached = [p for p in _codex_plugin_cache(home).glob("*") if p.is_dir()]
-    launched = [p for p in cached if (p / "bin" / "loom-node").is_file()]
-    codex = max(launched or cached, key=lambda p: _plugin_version(p.name), default=None)
-    enabled = codex_plugin_enabled(_read(home / ".codex" / "config.toml"))
+    found = _claude_plugin_record(home, project, env)
+    if found is not None:
+        out.append(_claude_node_check(home, env, found[1], found[0], project))
+    codex = _codex_plugin_copy(home)
     # On Windows, Codex runs hooks and the helper through cmd.exe, not the launcher.
-    if codex is not None and enabled and not WINDOWS:
+    if codex is not None and not WINDOWS:
         out.append(_codex_node_check(env, codex))
     return out
+
+
+def _codex_plugin_copy(home: Path) -> Path | None:
+    """The copy of the enabled Codex plugin the doctor checks: like the header helper,
+    the newest copy with a launcher; with none, the newest copy, so a pre-launcher plugin
+    is named. None when the plugin is not enabled, ~/.codex/config.toml does not parse
+    (codex_checks reports it) or no copy is cached."""
+    try:
+        if not codex_plugin_enabled(tomllib.loads(_read(home / ".codex" / "config.toml"))):
+            return None
+    except tomllib.TOMLDecodeError:
+        return None
+    cached = [p for p in _codex_plugin_cache(home).glob("*") if p.is_dir()]
+    launched = [p for p in cached if (p / "bin" / "loom-node").is_file()]
+    return max(launched or cached, key=lambda p: _plugin_version(p.name), default=None)
 
 
 def _path_node(env: dict[str, str]) -> tuple[int, str]:
@@ -980,35 +1656,40 @@ def _hooks_run_node(install: Path) -> bool:
         return True
 
 
-def _claude_node_check(home: Path, env: dict[str, str], install: Path) -> Check:
+def _claude_node_check(
+    home: Path, env: dict[str, str], install: Path, plugin_id: str, project: Path | None
+) -> Check:
     """Claude Code runs hooks and the helper with the `node` on its own PATH,
     its settings `env` applied: this shell's, or a GUI launch's with no
-    profile."""
+    profile. The fix names `plugin_id`: an update or status command for the
+    other id does not reach this install."""
     name = "client:claude-code:node"
     if not install.is_dir():
         return (
             name,
             WARN,
-            f"the installed plugin at {install} is not on disk. Fix: "
-            "`claude plugin uninstall loom@loom && claude plugin install loom@loom`.",
+            f"the installed plugin at {install} is not on disk. "
+            f"{_claude_move(home, project, env, plugin_id)}",
         )
     if not _hooks_run_node(install):
         return (
             name,
             WARN,
             f"the installed plugin at {install} starts its hooks through an older wiring "
-            "this check does not judge. Fix: `claude plugin update loom@loom`.",
+            f"this check does not judge. {_claude_update(home, project, env, plugin_id)}",
         )
-    settings = _claude_settings_env(home)
+    settings = _claude_settings_env(home, project, env)
     code, line = _path_node({**env, **settings})
     if code == 2:
         return (name, WARN, line)
     if code != 0:
-        return (name, FAIL, f"{line} {_NO_NODE} Fix: /loom:loom-status.")
+        return (name, FAIL, f"{line} {_NO_NODE} Fix: /{plugin_id.split('@')[0]}:loom-status.")
     # Only a macOS Dock launch has the bare system PATH: a Windows GUI app
     # gets the user's PATH, a Linux desktop session its profile's.
     if not DARWIN:
         return (name, PASS, line)
+    # A PATH in the settings reaches both runs, so this branch nearly always
+    # means none set it: the user's settings.json is the place.
     gui_code, _ = _path_node({"HOME": str(home), "PATH": GUI_PATH, **settings})
     if gui_code != 0:
         return (
@@ -1016,10 +1697,24 @@ def _claude_node_check(home: Path, env: dict[str, str], install: Path) -> Check:
             WARN,
             f"{line}, but only with this shell's environment: Claude Code started from "
             "the Dock or a desktop launcher finds no Node.js 18+ as `node`. Fix: set PATH "
-            "in the `env` block of ~/.claude/settings.json to the whole search path with "
-            'that directory first, such as "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin".',
+            f"in the `env` block of {_claude_config_file(home, env, 'settings.json')[1]} to "
+            "the whole search path with that directory first, such as "
+            '"/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin".',
         )
     return (name, PASS, line)
+
+
+def _claude_update(
+    home: Path, project: Path | None, env: Mapping[str, str] | None, plugin_id: str
+) -> str:
+    """The fix that updates the installed `plugin_id`: `loom@loom` gets no updates, so it
+    is replaced."""
+    if plugin_id == "loom@loom":
+        return _claude_move(home, project, env, plugin_id)
+    return "Fix: `claude plugin update clickhouse-loom@loom`."
+
+
+_CODEX_UPDATE = "Fix: `codex plugin marketplace upgrade loom`."
 
 
 def _codex_node_check(env: dict[str, str], install: Path) -> Check:
@@ -1032,7 +1727,7 @@ def _codex_node_check(env: dict[str, str], install: Path) -> Check:
             name,
             WARN,
             f"the installed plugin at {install} predates the Node launcher: its hooks need "
-            "`node` on Codex's PATH. Fix: `codex plugin marketplace upgrade loom`.",
+            f"`node` on Codex's PATH. {_CODEX_UPDATE}",
         )
     sh = shutil.which("sh")
     if sh is None:
@@ -1057,8 +1752,9 @@ def _codex_node_check(env: dict[str, str], install: Path) -> Check:
 
 
 def flush_check(tmp: Path, now: float) -> Check:
-    """Captures the hooks handed to a detached flusher that never finished:
-    `loom-flush-<ms>-<pid>.json` files older than STALE_FLUSH_S."""
+    """Captures the hooks handed to a detached process that never finished:
+    `loom-flush-<ms>-<pid>.json` (the flusher's) and `loom-record-<Event>-<ms>-<pid>.json`
+    (the recording launcher's) files older than STALE_FLUSH_S."""
     name = "client:flush"
     stale = 0
     total = 0
@@ -1079,7 +1775,7 @@ def flush_check(tmp: Path, now: float) -> Check:
             WARN,
             f"{stale} capture job(s) in {tmp} older than {STALE_FLUSH_S // 60} min never reached "
             "the server (the hooks fail open). Fix: the auth and namespace checks above; "
-            "then delete loom-flush-*.json.",
+            "then delete loom-flush-*.json and loom-record-*.json.",
         )
     return (
         name,
@@ -1088,7 +1784,209 @@ def flush_check(tmp: Path, now: float) -> Check:
     )
 
 
+# ---- the code hook ---------------------------------------------------------------------
+
+# not a setting: above bin/loom-code-check.mjs's own 6 s bound, so its lines arrive
+CODE_CHECK_TIMEOUT_S = 8
+_CODE_CHECK = Path("bin") / "loom-code-check.mjs"
+_CODE_HOOK = "client:code-hook"
+
+
+def _no_code_check(carried: Carried) -> str:
+    """Why the checkout is skipped, with the command that installs a client's code hook:
+    `<client>` stands for the client, and `loom install` takes no such name."""
+    return (
+        f"skipped: needs Node 18+ and the code hook (`{carried.install('<client>')}`) or the "
+        "Loom plugin"
+    )
+
+
+def code_hook_checks(
+    home: Path,
+    env: dict[str, str],
+    cwd: Path,
+    project: Path | None = None,
+    carried: Carried = _NOTHING,
+    unstarted: str = "",
+) -> list[Check]:
+    """One `client:code-hook:<client>` line for each client whose code hook `loom install`
+    installed, or whose MCP entry it wrote without one; then what the code hook does in
+    the checkout at `cwd`: `bin/loom-code-check.mjs --json` run with the Node and one copy
+    of the hook (the copy of the first installed hook whose line does not fail, run with the
+    Node that hook runs or, for one that runs in its client's process, the Node 18+ on PATH;
+    else the Claude Code plugin's, else the Codex plugin's), its lines named
+    `client:code-hook:<line>`. A client's files are found as `loom install` finds them,
+    through HOME and the client's own variables. `unstarted` is why that script is not
+    started (`_unstarted_check`): the `checkout` line then says it, and nothing is run."""
+    try:
+        shipped = bundle_version()
+    except HookInstallError:
+        shipped = ""
+    out: list[Check] = []
+    runner: tuple[str, Path] | None = None
+    for client in HOOK_INSTALL_CLIENTS:
+        state = hook_state(client)
+        line = _hook_client_line(state, shipped, carried)
+        if line is None:
+            continue
+        out.append(line)
+        if runner is None and line[1] != FAIL:
+            runner = _hook_code_check(state, env)
+    found = runner or _plugin_code_check(home, env, project, carried)
+    if isinstance(found, str) or unstarted:
+        out.append((f"{_CODE_HOOK}:checkout", WARN, found if isinstance(found, str) else unstarted))
+        return out
+    return out + _code_check_lines(*found, cwd, env)
+
+
+def _hook_client_line(state: HookState, shipped: str, carried: Carried = _NOTHING) -> Check | None:
+    """The line of one client's code hook; None for a client with neither the hook nor an
+    MCP entry `loom install` wrote."""
+    client = state.client
+    name = f"{_CODE_HOOK}:{client}"
+    hook = HOOK_CLIENTS[client]
+    label = hook.label
+    entries = written_entries(client)
+    # The fix rewrites the entry `loom install` wrote, when the file holds one such.
+    fix = f"Fix: `{carried.install(client, entries[0] if len(entries) == 1 else 'loom')}`"
+    if state.bundle is None:
+        if not entries:
+            return None
+        missing = f"not installed; {label} agents are not steered to the index"
+        # Where `loom install` puts no hook, the person has nothing to fix: it passes.
+        if not hook.allow_verified:
+            return (name, PASS, f"{missing} ({hook.install_hint}).")
+        if WINDOWS:
+            return (name, PASS, f"{missing} ({HOOK_PLATFORM_NOTE}).")
+        return (name, WARN, f"{missing}. {fix}.")
+    if state.problems:
+        return (name, FAIL, f"{'; '.join(state.problems)}, so {label} runs no code hook. {fix}.")
+    runs = f"in {label}'s process"
+    if state.node:
+        version = node_version(state.node)
+        if not supported_node(version):
+            return (
+                name,
+                FAIL,
+                f"the Node it runs, {state.node}, is {version or 'not runnable'}, and the hook "
+                f"needs Node 18+. {fix} with Node 18+ on PATH.",
+            )
+        runs = f"node {version} at {state.node}"
+    detail = f"{tilde(state.config)} → {tilde(state.bundle)} ({runs}; {checked_clause(client)})"
+    if shipped and _plugin_version(state.version) < _plugin_version(shipped):
+        return (
+            name,
+            WARN,
+            f"{detail}; its bundle {state.version} is older than this loom's {shipped}. "
+            f"{fix} again.",
+        )
+    return (name, PASS, detail)
+
+
+def _hook_code_check(state: HookState, env: dict[str, str]) -> tuple[str, Path] | None:
+    """(the Node, the check script) of an installed hook's bundle: the Node the hook runs,
+    or for a hook that runs in its client's process (OpenCode) the Node 18+ on PATH; None
+    when the bundle has no check script or there is no such Node."""
+    script = state.bundle / _CODE_CHECK if state.bundle else None
+    if script is None or not script.is_file():
+        return None
+    node = state.node or _node_on_path(env)
+    return (node, script) if node else None
+
+
+def _plugin_code_check(
+    home: Path, env: dict[str, str], project: Path | None, carried: Carried = _NOTHING
+) -> tuple[str, Path] | str:
+    """(the Node 18+ on PATH, the check script) of the enabled Claude Code plugin, else of
+    the Codex plugin copy `_codex_plugin_copy` picks; else why the checkout is skipped,
+    naming the update of a plugin on disk that predates the script."""
+    claude = _claude_plugin_record(home, project, env)
+    copies = (claude[1] if claude else None, _codex_plugin_copy(home))
+    roots = [r for r in copies if r is not None and r.is_dir()]
+    for root in roots:
+        if (root / _CODE_CHECK).is_file():
+            node = _node_on_path(env)
+            return (node, root / _CODE_CHECK) if node else _no_code_check(carried)
+    if not roots:
+        return _no_code_check(carried)
+    fix = (
+        _claude_update(home, project, env, claude[0])
+        if claude and roots[0] == claude[1]
+        else _CODEX_UPDATE
+    )
+    return f"skipped: the Loom plugin at {tilde(roots[0])} is older than this check. {fix}"
+
+
+def _node_on_path(env: dict[str, str]) -> str | None:
+    """The `node` on env's PATH when it is Node 18 or newer."""
+    node = shutil.which("node", path=env.get("PATH", ""))
+    return node if node and supported_node(node_version(node)) else None
+
+
+def _code_check_lines(node: str, script: Path, cwd: Path, env: dict[str, str]) -> list[Check]:
+    """The check script's lines for the checkout at `cwd`, or one WARN saying why there
+    are none: the last line the script wrote to stderr where it printed no JSON. The lines
+    are the view of the hook copy that holds `script`, whose settings and saved state may
+    differ from another copy's: the `checkout` line names it."""
+    copy = f" (checked with {tilde(script.parents[1])})"
+    try:
+        run = subprocess.run(
+            [node, str(script), "--json", "--cwd", str(cwd)],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=CODE_CHECK_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        return [(f"{_CODE_HOOK}:checkout", WARN, f"could not run {script}: {e}{copy}")]
+    try:
+        lines = json.loads(run.stdout)["checks"]
+        return [
+            (
+                f"{_CODE_HOOK}:{c['name']}",
+                str(c["grade"]),
+                str(c["detail"]) + (copy if c["name"] == "checkout" else ""),
+            )
+            for c in lines
+        ]
+    except (ValueError, KeyError, TypeError) as e:
+        said = next((ln.strip() for ln in reversed(run.stderr.splitlines()) if ln.strip()), "")
+        return [(f"{_CODE_HOOK}:checkout", WARN, f"could not run {script}: {said or e}{copy}")]
+
+
 # ---- the driver ----------------------------------------------------------------------
+
+
+def _checked_token(
+    args: argparse.Namespace, home: Path, env: dict[str, str]
+) -> tuple[str, str, str, str, str]:
+    """The token as found, the token the checks present, its source, the line of
+    `token_refusal`, and why the code hook's check script is not started
+    (`_unstarted_check`). A token a header cannot carry goes on no request of these
+    checks ('' in its place), is reported by that line, and is still what its other
+    copies are compared with."""
+    found, source = found_token(getattr(args, "token", None), home, env)
+    refusal = token_refusal(found, source)
+    # The script is started with `env` and no flag, so the token judged for it is the
+    # one a run without `--token` finds.
+    unflagged = token_refusal(*found_token(None, home, env)) if source == "--token" else refusal
+    return found, "" if refusal else found, source, refusal, _unstarted_check(unflagged, refusal)
+
+
+def _unstarted_check(unflagged: str, refusal: str) -> str:
+    """Why the code hook's check script is not started; '' when it may be. `unflagged` is
+    the line of `token_refusal` for the token a run with this environment and no
+    `--token` finds: the script is started with that environment and no flag. `refusal`
+    is the line the `client:token` check prints: where it names another token, the line
+    of the refused one is given here, since no other check names it."""
+    if not unflagged:
+        return ""
+    words = "skipped: no check script is started while the token"
+    if unflagged == refusal:
+        return f"{words} is refused; the `client:token` line has the fix"
+    return f"{words} a run without --token finds is refused: {unflagged}"
 
 
 def client_checks(
@@ -1101,25 +1999,37 @@ def client_checks(
     tmp: Path | None = None,
     now: float | None = None,
 ) -> list[Check]:
-    """Every client-side line, in reading order: server, token, auth,
-    namespace, the two clients' wiring, the hooks' Node, stranded captures."""
+    """Every client-side line, in reading order: server and the warnings it
+    reports, token, auth, namespace, the two clients' wiring, the hooks' Node,
+    each client's code hook and what it does in the current checkout, stranded
+    captures, the native memory beside Loom."""
     home = home or Path.home()
     env = dict(os.environ if env is None else env)
     tmp = tmp or Path(env.get("TMPDIR") or "/tmp")
     now = time.time() if now is None else now
     base_url, url_src = resolve_server_url(getattr(args, "server_url", None), home, env)
-    token, tok_src = resolve_token(getattr(args, "token", None), home, env)
+    found, token, tok_src, refusal, unstarted = _checked_token(args, home, env)
     claims = jwt_claims(token) if token else {}
+    # What a fix carries so that, run as printed, it acts where these checks looked.
+    named = tuple(printed_server(base_url, home, env))
+    carried = Carried(named, tuple(printed_token(token, home, env)))
 
     checks: list[Check] = []
-    server, _ = server_check(base_url, url_src, get_json)
+    server, health = server_check(base_url, url_src, get_json)
     checks.append(server)
+    checks.extend(server_warning_checks(health))
+    checks.extend(session_gap_checks(health))
     agent = agent_mode(env)
-    checks.append(token_check(token, tok_src, claims, now, base_url, agent=agent))
-    checks.extend(token_shadow_check(token, tok_src, home, env))
-    checks.extend(hook_override_check(home, env))
+    checks.append(
+        token_check(
+            token, tok_src, claims, now, base_url, agent=agent, server=named, refused=refusal
+        )
+    )
+    checks.extend(token_shadow_check(found, tok_src, home, env))
+    project = _claude_start_dir(home, env)
+    checks.extend(hook_override_check(home, env, project))
     auth, rows = (
-        auth_check(base_url, token, claims, post_json, agent=agent)
+        auth_check(base_url, token, claims, post_json, agent=agent, server=named)
         if server[1] != FAIL
         else (
             ("client:auth", WARN, "skipped: the server was not reachable"),
@@ -1144,20 +2054,34 @@ def client_checks(
         checks.append(namespace_check(target, rows, token, auth[1] == PASS))
         checks.append(recording_check(base_url, token, claims, target, post_json, auth[1] == PASS))
         checks.append(reads_check(base_url, token, claims, rows, post_json, auth[1] == PASS))
+        if auth[1] == PASS:
+            org = str(claims.get("org") or "dev")
+            switch = capture_review_switch(home, env)
+            checks.extend(capture_review_probe(base_url, token, org, target, post_json, switch))
     probe = post_json if server[1] != FAIL else None
-    checks.extend(claude_code_checks(home, base_url, post_json=probe, now=now))
-    if (home / ".claude").is_dir():  # A Claude Code machine
+    checks.extend(
+        claude_code_checks(
+            home, base_url, post_json=probe, now=now, project=project, env=env, carried=carried
+        )
+    )
+    if claude_dir(home, env).is_dir():  # A Claude Code machine
         checks.extend(
             code_access_check(
+                # The code shunt resolves the checkout from each tool call's cwd.
                 _checkout_slug(Path(env.get("PWD") or os.getcwd())),
                 base_url,
-                [("plugin/hooks", token), *_user_scope_bearers(home, base_url)],
+                [("plugin/hooks", token), *_user_scope_bearers(home, base_url, env)],
                 probe,
             )
         )
-    checks.extend(codex_checks(home, base_url, env=env, post_json=probe, now=now))
-    checks.extend(node_checks(home, env))
+    checks.extend(codex_checks(home, base_url, env=env, post_json=probe, now=now, carried=carried))
+    checks.extend(node_checks(home, env, project))
+    cwd = Path(env.get("PWD") or os.getcwd())
+    checks.extend(code_hook_checks(home, env, cwd, project, carried, unstarted))
     checks.append(flush_check(tmp, now))
+    from server.cli.native_memory import native_memory_checks  # it imports this module
+
+    checks.extend(native_memory_checks(home, env, project))
     return checks
 
 
@@ -1181,11 +2105,6 @@ def _read(p: Path) -> str:
 def _mentions(p: Path, *needles: str) -> bool:
     text = _read(p)
     return any(n in text for n in needles)
-
-
-def _toml_url(text: str) -> str:
-    m = re.search(r'^\s*url\s*=\s*"([^"]+)"', text, re.M)
-    return m.group(1) if m else ""
 
 
 def _same_server(url: str, base_url: str) -> bool:

@@ -9,6 +9,7 @@ record names a culprit."""
 from __future__ import annotations
 
 from datetime import datetime
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -557,6 +558,19 @@ def test_repro_names_template_sections_and_hashes_never_become_patterns() -> Non
     assert bi.report_text(blocks).split() == ["keep"]
 
 
+def test_a_report_keeps_the_text_after_a_comment_where_html_ends_it() -> None:
+    """`<!-->` ends at once and `--!>` ends a comment: GitHub shows the text after them."""
+    report = "Crash in <!-->getExtremes<!-- note --!> when reading -->\n"
+    assert bi.report_text(report).split() == [
+        "Crash",
+        "in",
+        "getExtremes",
+        "when",
+        "reading",
+        "-->",
+    ]
+
+
 def test_a_pr_merged_after_the_report_is_not_a_candidate() -> None:
     cands = bi.rank_candidates(
         [
@@ -612,6 +626,13 @@ async def test_handler_drops_post_report_prs_and_runs_no_diff_on_a_frameless_poo
         calls.append((sha, paths))
         return "", None, True
 
+    async def _served(cfg, **_k):
+        return cfg.git_dir, ""
+
+    # the namespace's entry has a mirror: only the frameless pool keeps the diffs from running
+    cfg = SimpleNamespace(git_dir="/mirror.git", git_branch="")
+    monkeypatch.setattr(h.cb, "repo_siblings", lambda org, ns: (cfg, [cfg]))
+    monkeypatch.setattr(h, "history_dir", _served)
     monkeypatch.setattr(h.cb, "diff_kind", _diff)
     out = await h.handle_code_bisect_candidates(_inp(marks=True, wideners=["patterns"]))
     assert [c["pr_number"] for c in out.candidates] == [700, 701]

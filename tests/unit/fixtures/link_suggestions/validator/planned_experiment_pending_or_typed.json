@@ -1,0 +1,30 @@
+{
+  "case": "A planned experiment has no outcome when its kind is pending or a new row already has it: it cannot support or refute, and its tests links are kept.",
+  "new_rows": [
+    {"label": "N1", "key": "warm_cache_claim", "value": "Warming the cache at boot may cut the first query time.", "tags": ["source_role:user"]},
+    {"label": "N2", "key": "exp:parallel-import", "value": "Planned: run the import on four workers and time it.", "tags": ["source_role:assistant"], "kind": "experiment", "status": "planned"}
+  ],
+  "candidates": [
+    {"label": "S1", "key": "plan_warm_cache", "value": "Plan: warm the cache at boot and time the first query.", "pending_kind": "experiment", "pending_status": "planned"},
+    {"label": "S2", "key": "hyp:import-cpu-bound", "value": "The import is bound by one CPU core.", "kind": "hypothesis", "status": "open"}
+  ],
+  "reply": {
+    "kinds": [
+      {"row": "N1", "kind": "hypothesis", "status": "open", "reason": "It is an unsettled claim."}
+    ],
+    "links": [
+      {"from": "S1", "to": "N1", "quote": "may cut the first query time", "reason": "The plan would show the gain.", "relation": "supports"},
+      {"from": "S1", "to": "N1", "quote": "Warming the cache at boot", "reason": "The plan times the claim.", "relation": "tests"},
+      {"from": "N2", "to": "S2", "quote": "run the import on four workers", "reason": "Four workers would show it is not one core.", "relation": "refutes"},
+      {"from": "N2", "to": "S2", "quote": "run the import on four workers and time it", "reason": "The run checks the claim.", "relation": "tests"}
+    ]
+  },
+  "expect": {
+    "kept": [
+      {"type": "kind", "memory": "N1", "target": null, "from": "N1", "to": null, "relation": "", "kind": "hypothesis", "status": "open", "said_by": "user"},
+      {"type": "link", "memory": "N1", "target": "S1", "from": "S1", "to": "N1", "relation": "tests", "kind": "", "status": "", "said_by": "user"},
+      {"type": "link", "memory": "N2", "target": "S2", "from": "N2", "to": "S2", "relation": "tests", "kind": "", "status": "", "said_by": "assistant"}
+    ],
+    "drops": {"planned_outcome": 2}
+  }
+}

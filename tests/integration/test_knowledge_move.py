@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from server.knowledge.domain.live_chunks import LIVE_CHUNK_SQL
+from server.knowledge.domain.live_chunks import live_chunk_sql
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "sdk" / "python"))
@@ -29,7 +29,7 @@ def _live(ch_client: Any, ns: str, uri: str) -> list[tuple[int, str, str]]:
     rows = ch_client.query(
         "SELECT chunk_idx, content, user_id FROM loom.chunks WHERE org = {org:String}"
         " AND namespace = {ns:String} AND source_uri = {uri:String} AND "
-        + LIVE_CHUNK_SQL
+        + live_chunk_sql(namespace="ns")
         + " ORDER BY chunk_idx",
         parameters={"org": ORG, "ns": ns, "uri": uri},
     ).result_rows
@@ -502,6 +502,7 @@ async def test_a_copy_that_lands_after_its_take_back_does_not_serve(
                 to_namespace=copy.dst,
                 to_version=copy.version,
                 to_revision=1,
+                stamp=(0, 0, 0),
             )
         )
 
@@ -540,12 +541,21 @@ async def test_a_table_that_did_not_copy_whole_leaves_nothing_where_it_goes(
         {"source_uri": uri, "moved": False, "reason": "busy"}
     ]
     assert _live(ch_client, dst, uri) == [] and _live_rows(ch_client, dst, uri) == 0
+    from tests.integration._eventually import eventually
+
     for table in ("loom.datasets", "loom.dataset_rows"):
-        [[n]] = ch_client.query(
-            f"SELECT count() FROM {table} WHERE org = {{org:String}} AND namespace = {{ns:String}}",
-            parameters={"org": ORG, "ns": dst},
-        ).result_rows
-        assert n == 0, table
+
+        async def gone(table: str = table) -> bool:
+            [[n]] = ch_client.query(
+                f"SELECT count() FROM {table} WHERE org = {{org:String}} "
+                "AND namespace = {ns:String}",
+                parameters={"org": ORG, "ns": dst},
+            ).result_rows
+            return n == 0
+
+        # The take-back deletes a copied snapshot's rows without waiting for the delete
+        # (datasets._NO_WAIT): they leave the table once the delete applies.
+        await eventually(gone, description=f"nothing of the copy in {table}")
     assert _live_rows(ch_client, src, uri) == 1
 
 

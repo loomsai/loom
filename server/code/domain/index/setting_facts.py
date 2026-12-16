@@ -117,11 +117,17 @@ def _first_sentence(text: str, *, limit: int = 240) -> str:
     t = " ".join((text or "").split())
     if not t:
         return ""
+    kept = (t[:limit].rstrip() + ("…" if len(t) > limit else "")).strip()
     for stop in (". ", "\n"):
         i = t.find(stop)
         if 0 < i < limit:
-            return t[: i + 1].strip()
-    return (t[:limit].rstrip() + ("…" if len(t) > limit else "")).strip()
+            kept = t[: i + 1].strip()
+            break
+    if kept.count("`") % 2 and not t.count("`") % 2:
+        # The cut falls inside a code span, and half a span names half an identifier:
+        # end before the span and the bracket around it.
+        kept = kept[: kept.rfind("`")].rstrip(",;:—-/([ ") + "…"
+    return kept
 
 
 def tier_of(flags: str) -> str:
@@ -334,15 +340,15 @@ def _sampler_end(text: str) -> int:
 
 
 def verdict_of(facts: Facts, *, control_ok: bool) -> tuple[str, list[str]]:
-    """`known` when the tree declares the setting; `not_a_setting` when the
-    positive control found its own declaration and this name has none;
-    `unknown` when the control failed (the declaration files are not in the
-    index or the read fell over)."""
+    """`known` when the tree declares the setting, whatever the control says; for a name
+    with no declaration, `not_a_setting` when the positive control found its own
+    declaration and `unknown` when it did not (no control configured, or the declaration
+    files are not in the index): the control gates only the negative."""
+    if facts.declaration is not None:
+        return "known", []
     if not control_ok:
         return "unknown", ["control_failed"]
-    if facts.declaration is None:
-        return "not_a_setting", ["no_declaration"]
-    return "known", []
+    return "not_a_setting", ["no_declaration"]
 
 
 __all__ = [

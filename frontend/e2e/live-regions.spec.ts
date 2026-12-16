@@ -43,10 +43,10 @@ test("the Namespaces in your org count is said from one live region that stays m
   page,
 }) => {
   await open(page, "/spaces");
-  const live = page.locator("main [role='status'], main [aria-live]").filter({ hasText: /^\d+ namespaces?$/ });
+  const live = page.locator("main [role='status'], main [aria-live]").filter({ hasText: /^\d+ public namespaces?$/ });
   await expect(live).toHaveCount(1);
   const handle = await live.elementHandle();
   await page.getByRole("textbox", { name: "Search namespaces" }).fill("zzzz-no-such");
-  await expect(live).toHaveText("0 namespaces");
+  await expect(live).toHaveText("0 public namespaces");
   expect(await handle?.evaluate((el) => el.isConnected)).toBe(true);
 });

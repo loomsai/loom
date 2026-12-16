@@ -1,9 +1,9 @@
 import { expect, test, type Page } from "@playwright/test";
 import { violations } from "./axe";
-import { installApi, LOADED_ROW, MIN_TARGET_PX } from "./fixtures";
+import { installApi, LOADED_ROW, MIN_TARGET_PX, NAMESPACE } from "./fixtures";
 
-// The Runs ledger: grouped by session every table keeps its column header, and a run's
-// replay opens clean.
+// The Runs ledger: grouped by session every table keeps its column header, a run's
+// replay opens clean, and the open run is the page's address.
 
 async function open(page: Page, path: string) {
   await installApi(page, { memoryRows: 8, knowledgeRows: 4, runRows: 6, profileRows: 3 });
@@ -13,7 +13,7 @@ async function open(page: Page, path: string) {
 }
 
 test("grouped runs label every column and draw the header over the first session only", async ({ page }) => {
-  await open(page, "/runs");
+  await open(page, "/runs?runs_tab=history");
   await page.getByRole("checkbox", { name: "Group by session" }).click();
   const tables = page.locator("main table");
   await expect(tables.nth(1)).toBeVisible();
@@ -30,18 +30,70 @@ test("grouped runs label every column and draw the header over the first session
 test("a run's replay opens and has no WCAG A/AA violations", async ({ page }) => {
   const errors: string[] = [];
   page.on("pageerror", (e) => errors.push(e.message));
-  await open(page, "/runs");
+  await open(page, "/runs?runs_tab=history");
   await page.locator("main table tbody button").first().click();
   const dialog = page.getByRole("dialog");
   await expect(dialog).toBeVisible();
   await expect(dialog.getByText("recalled keys")).toBeVisible();
+  await expect(dialog.getByRole("table", { name: "What this run read" })).toBeVisible();
   expect(errors).toEqual([]);
   expect(await violations(page)).toEqual([]);
 });
 
+// What one request served is the page's address: the request's panel stands over the list,
+// and removing its chip drops the key.
+test("Runs on a request lists what it served; removing the chip returns focus to the search", async ({ page }) => {
+  await open(page, "/runs?request=req-0123456789");
+  const name = "Served by request req-0123…";
+  await expect(page.getByRole("heading", { name, exact: true })).toBeVisible();
+  await expect(page.getByRole("table", { name, exact: true })).toBeVisible();
+  // The list of runs stays under the panel.
+  await expect(page.getByRole("table", { name: "Runs", exact: true })).toBeVisible();
+  expect(await violations(page)).toEqual([]);
+
+  await page.getByRole("button", { name: "Remove Request req-0123…", exact: true }).click();
+  await expect(page.getByRole("heading", { name, exact: true })).toHaveCount(0);
+  expect(new URL(page.url()).searchParams.has("request")).toBe(false);
+  await expect(page.getByRole("textbox", { name: "Search runs" })).toBeFocused();
+});
+
+// The open run is written into the entry being left, so Back from a document the run read
+// lands on the run, and a reload of that address opens it again.
+test("Back from a document opened from a run restores the run, and so does a reload", async ({ page }) => {
+  await open(page, "/runs?runs_tab=history");
+  await page.locator("main table tbody button").first().click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toBeVisible();
+  const run = new URL(page.url()).searchParams.get("run") ?? "";
+  expect(run).toMatch(/^run-\d{4}$/);
+  // The run, on History, in the namespace: the keys' order is not part of the address.
+  const address = (url: URL) =>
+    url.pathname === "/runs" &&
+    [...url.searchParams]
+      .map(([k, v]) => `${k}=${v}`)
+      .sort()
+      .join("&") === `namespace=${NAMESPACE}&run=${run}&runs_tab=history`;
+  await expect(page).toHaveURL(address);
+
+  // By its whole name: the row's "Report a problem…" button is named with the address too.
+  await dialog.getByRole("button", { name: "https://docs.example.com/runbooks/ingest-lag.md", exact: true }).click();
+  await expect(page).toHaveURL(new RegExp(`/library\\?namespace=${NAMESPACE}`));
+  await expect(page.getByRole("heading", { level: 1, name: "Library" })).toBeVisible();
+
+  await page.goBack();
+  await expect(page).toHaveURL(address);
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByText(run, { exact: true })).toBeVisible();
+
+  await page.reload();
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByText(run, { exact: true })).toBeVisible();
+  await expect(page).toHaveURL(address);
+});
+
 test("on a phone the status and agent filters sit under the 48 px toolbar, nothing clipped", async ({ page }) => {
   await page.setViewportSize({ width: 375, height: 800 });
-  await open(page, "/runs");
+  await open(page, "/runs?runs_tab=history");
   const toolbar = page.getByRole("search", { name: "Search and filters" });
   expect((await toolbar.boundingBox())?.height).toBe(48);
   const statuses = page.getByLabel("Filter runs by status");
@@ -62,7 +114,7 @@ test("on a phone the status and agent filters sit under the 48 px toolbar, nothi
 });
 
 test("the runs intro keeps its info icon on the sentence's first line", async ({ page }) => {
-  await open(page, "/runs");
+  await open(page, "/runs?runs_tab=history");
   const intro = page.getByText(/^One row per agent execution/);
   const icon = page.getByRole("button", { name: "About runs" });
   const [text, info] = [await intro.boundingBox(), await icon.boundingBox()];
@@ -78,7 +130,7 @@ test.describe("1400 px", () => {
 
   test("a column header sorts the runs on the server, from the keyboard, and says how", async ({ page }) => {
     await installApi(page, { runRows: 120 });
-    await page.goto("/runs");
+    await page.goto("/runs?runs_tab=history");
     const table = page.getByRole("table", { name: "Runs", exact: true });
     await expect(table.locator("tbody tr")).toHaveCount(50);
     const took = table.getByRole("columnheader", { name: "Took" });
@@ -91,12 +143,21 @@ test.describe("1400 px", () => {
     await expect(took).toHaveAttribute("aria-sort", "descending");
     // Longest first: the fixture's durations grow with the run's index.
     await expect(table.locator("tbody tr").first()).toContainText("run-0119");
+    // A numeric header's label ends where its column's numbers end.
+    const textRight = (el: Element) => {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      return range.getBoundingClientRect().right;
+    };
+    const label = await took.getByRole("button", { name: "Took" }).evaluate(textRight);
+    const number = await table.locator("tbody tr").first().locator("td").nth(5).evaluate(textRight);
+    expect(Math.abs(label - number)).toBeLessThanOrEqual(2);
     expect(await violations(page)).toEqual([]);
   });
 
   test("the search reaches the server and the toolbar counts the matches", async ({ page }) => {
     await installApi(page, { runRows: 120 });
-    await page.goto("/runs");
+    await page.goto("/runs?runs_tab=history");
     const table = page.getByRole("table", { name: "Runs", exact: true });
     await expect(table.locator("tbody tr")).toHaveCount(50);
     const asked = runList(page, (b) => b.q === "RUN-001");
@@ -109,7 +170,7 @@ test.describe("1400 px", () => {
   });
 
   test("grouped by session, each session is a heading", async ({ page }) => {
-    await open(page, "/runs");
+    await open(page, "/runs?runs_tab=history");
     await page.getByRole("checkbox", { name: "Group by session" }).click();
     await expect(page.getByRole("heading", { level: 2, name: "s-0" })).toBeVisible();
     expect(await violations(page)).toEqual([]);
@@ -120,7 +181,7 @@ test.describe("375 px", () => {
   test.use({ viewport: { width: 375, height: 812 } });
 
   test("runs are two-line list rows, not stacked table cards", async ({ page }) => {
-    await open(page, "/runs");
+    await open(page, "/runs?runs_tab=history");
     await expect(page.locator("main table")).toHaveCount(0);
     const rows = page.getByRole("list", { name: "Runs" }).getByRole("listitem");
     await expect(rows).toHaveCount(6);
@@ -150,7 +211,7 @@ test.describe("375 px", () => {
   });
 
   test("grouped by session on a phone, the headings hold their rows", async ({ page }) => {
-    await open(page, "/runs");
+    await open(page, "/runs?runs_tab=history");
     // A phone has no toggle row: the grouping is in the View menu, beside the filters.
     await page.getByRole("button", { name: "View" }).click();
     await expect(page.getByRole("menu", { name: "View" })).toBeVisible();
@@ -168,25 +229,28 @@ test.describe("375 px", () => {
 test.describe("a phone with a touch pointer", () => {
   test.use({ viewport: { width: 375, height: 812 }, hasTouch: true, isMobile: true });
 
-  test("at 375 px the first run starts within the chrome budget", async ({ page }) => {
-    await installApi(page, { runRows: 60 });
-    await page.goto("/runs");
-    const first = page.locator(LOADED_ROW).first();
-    await expect(first).toBeVisible();
-    expect(await first.evaluate((el) => el.getBoundingClientRect().top)).toBeLessThanOrEqual(360);
-    // Every control on the filters' row is a 44 px target, and fits the width.
-    for (const name of ["Filter runs by status", "Agent", "View"]) {
-      const control = page.getByRole("button", { name, exact: true });
-      const box = await control.boundingBox();
-      expect(box, name).not.toBeNull();
-      expect(box?.height ?? 0, name).toBeGreaterThanOrEqual(MIN_TARGET_PX);
-      expect(box?.x, name).toBeGreaterThanOrEqual(0);
-      expect((box?.x ?? 0) + (box?.width ?? 0), name).toBeLessThanOrEqual(375);
-      // Its value is whole ("Every status"), never cut to "Every s…".
-      const cut = await control.evaluate((el) =>
-        [el, ...el.querySelectorAll<HTMLElement>("*")].some((n) => n.scrollWidth > n.clientWidth + 1),
-      );
-      expect(cut, name).toBe(false);
-    }
-  });
+  for (const width of [375, 320]) {
+    test(`at ${width} px the first run starts within the chrome budget`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 812 });
+      await installApi(page, { runRows: 60 });
+      await page.goto("/runs?runs_tab=history");
+      const first = page.locator(LOADED_ROW).first();
+      await expect(first).toBeVisible();
+      expect(await first.evaluate((el) => el.getBoundingClientRect().top)).toBeLessThanOrEqual(360);
+      // Every control on the filters' row is a 44 px target, and fits the width.
+      for (const name of ["Filter runs by status", "Agent", "View"]) {
+        const control = page.getByRole("button", { name, exact: true });
+        const box = await control.boundingBox();
+        expect(box, name).not.toBeNull();
+        expect(box?.height ?? 0, name).toBeGreaterThanOrEqual(MIN_TARGET_PX);
+        expect(box?.x, name).toBeGreaterThanOrEqual(0);
+        expect((box?.x ?? 0) + (box?.width ?? 0), name).toBeLessThanOrEqual(width);
+        // The selected status or agent label is visible in the compact filter.
+        const cut = await control.evaluate((el) =>
+          [el, ...el.querySelectorAll<HTMLElement>("*")].some((n) => n.scrollWidth > n.clientWidth + 1),
+        );
+        expect(cut, name).toBe(false);
+      }
+    });
+  }
 });

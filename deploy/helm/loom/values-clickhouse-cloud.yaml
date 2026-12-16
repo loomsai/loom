@@ -24,10 +24,15 @@ postgres:
     key: ca.crt
   # The service runs two HA standbys, so commits wait for one.
   durability: synchronous
-  # 5 × (2 web processes × 3 pods + 1 workers process) × 2 during a rollout = 70
-  # connections, plus booting processes, erasures and CLI runs: fits a service whose
-  # max_connections leaves 100 for Loom.
-  poolMaxSize: 5
+  # At these sizes the pods open at most 3 pods × 2 web processes × 13 + the EKS overlay's
+  # 2 workers pods × 13 = 104 connections. A rollout adds 2 web pods, 52 (the new one and an
+  # old one still exiting), and no workers pod, since each workers pod is stopped before its
+  # replacement starts: 156. Add 9 for a hook Job, 1 for the workers election's session and
+  # 16 for operator commands: 182. The upgrade that replaces a workers Deployment with the
+  # StatefulSet counts every new web pod beside the old ones and that Deployment's 13: 221.
+  # Set connectionBudget to what the service's max_connections leaves for Loom, and the
+  # chart refuses values that do not fit (docs/operations/postgres.md#connection-budget).
+  connectionBudget: ""
 
 # What the image picks for the chart's 2-CPU limit, set so the count above is stated;
 # raise it together with resources.limits.cpu and memory (1 GiB per process).

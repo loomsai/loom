@@ -74,3 +74,18 @@ async def publish_prepared_table(
     )
     if await _state(names, original_uuid, prepared_uuid, database, client) != "after":
         raise ValueError("Publication did not reach its expected final identities")
+
+
+async def publication_started(
+    names: StagingNames,
+    original_uuid: UUID,
+    prepared_uuid: UUID,
+    *,
+    database: str = SCHEMA,
+    ch: _CHClient | None = None,
+) -> bool:
+    """Whether this table was already renamed for publication; ValueError when its
+    identities match no step of the plan."""
+    client = ch or _default_client()
+    state = await _state(names, original_uuid, prepared_uuid, physical(database), client)
+    return state != "before"

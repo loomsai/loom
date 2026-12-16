@@ -54,12 +54,23 @@ write without placing an org twice.
 
 New configured placements obey the cell's closed flag and quota. Existing winners
 in that cell remain valid while closed or full. An org held elsewhere refuses the
-whole reservation. A later cell still attaching refuses configured-org changes;
-a first cell attaching after begin accepts them through the normal placement gate.
+whole reservation. A later cell refuses configured-org changes: its configured orgs
+are fixed at registration and placed by its attach, after which every update finds them
+held. A first cell attaching after begin accepts them through the normal placement gate.
 
-Before attach/begin has recorded the directory fingerprint, update claims the
-registration's generation and changes only the local pair. It places no org and
-reserves no issuer or pattern. Attach checks and reserves both local values later.
+A first cell's pair stays local until attach/begin records it in the directory:
+before then, update claims the registration's generation and changes only the local
+pair. It places no org and reserves no issuer or pattern; attach checks and reserves
+both local values later. A later cell's registration records its pair and root-secret
+fingerprint, so its updates take the directory path from prepare on. Update and a
+prepare rerun both refuse a cell that runs with another root secret; restore the one it
+was prepared with.
+
+A later cell whose directory row holds no pair, no root-secret fingerprint and a blank
+origin cannot go forward: update changes only its local pair, and a prepare rerun and
+attach refuse it. To bring it forward, clear its local state with the
+[fenced state cleanup](cell-control.md#clear-a-registered-unattached-cells-state), run
+`loom cell remove --cell <cell>`, then prepare it again.
 
 ## Finish or revert
 

@@ -10,6 +10,10 @@ path comes from /proc/self/cgroup, so a container in the host's cgroup
 namespace still finds its limit. Memory: the tightest of `memory.max` /
 `memory.limit_in_bytes` along the same path and MemTotal, at
 `WORKER_MEMORY_BYTES` per process. Never below one.
+
+`loom code backfill` sizes its worker processes with the same count, on the
+memory still free (`free=True`): it starts beside a running server or
+ClickHouse, so what they hold is not its to use.
 """
 
 from __future__ import annotations
@@ -98,9 +102,32 @@ def _v1_mem(d: Path) -> float | None:
     return None if limit is None or limit >= _UNLIMITED else limit
 
 
-def _mem_total(meminfo: str) -> float:
+def _working_set(d: Path, usage: str, inactive: str) -> float:
+    """What the cgroup holds that the kernel cannot drop: its usage less the file
+    cache on the inactive list."""
+    used = _number(_read(d / usage)) or 0.0
+    for line in (_read(d / "memory.stat") or "").splitlines():
+        name, _, value = line.partition(" ")
+        if name == inactive:
+            return max(0.0, used - (_number(value) or 0.0))
+    return used
+
+
+def _v2_mem_free(d: Path) -> float | None:
+    limit = _v2_mem(d)
+    return None if limit is None else limit - _working_set(d, "memory.current", "inactive_file")
+
+
+def _v1_mem_free(d: Path) -> float | None:
+    limit = _v1_mem(d)
+    if limit is None:
+        return None
+    return limit - _working_set(d, "memory.usage_in_bytes", "total_inactive_file")
+
+
+def _meminfo_bytes(meminfo: str, field: str) -> float:
     for line in meminfo.splitlines():
-        if line.startswith("MemTotal:"):
+        if line.startswith(field + ":"):
             kib = _number(line.split()[1])
             if kib is not None:
                 return kib * 1024
@@ -130,25 +157,50 @@ def cpu_limit(
     return max(1, cpus if quota == math.inf else min(cpus, math.floor(quota)))
 
 
+def memory_limit(
+    *, proc_cgroup: str | None = None, meminfo: str | None = None, root: Path = CGROUP_ROOT
+) -> float:
+    """Bytes this process may use: the tightest cgroup memory limit, else MemTotal
+    (infinite where neither can be read)."""
+    if proc_cgroup is None:
+        proc_cgroup = _read(Path("/proc/self/cgroup")) or ""
+    if meminfo is None:
+        meminfo = _read(Path("/proc/meminfo")) or ""
+    return min(
+        _min_limit(_cgroup_dirs(proc_cgroup, root, ""), _v2_mem),
+        _min_limit(_cgroup_dirs(proc_cgroup, root, "memory"), _v1_mem),
+        _meminfo_bytes(meminfo, "MemTotal"),
+    )
+
+
 def default_workers(
     *,
     cpus: int | None = None,
     proc_cgroup: str | None = None,
     meminfo: str | None = None,
     root: Path = CGROUP_ROOT,
+    free: bool = False,
 ) -> int:
+    """`free` counts the memory still free instead of the limits: MemAvailable, and
+    each cgroup limit less the cgroup's working set. Where none of them can be read
+    (no /proc/meminfo and no cgroup limit, as off Linux) the free count is one:
+    nothing says a second process fits."""
     if proc_cgroup is None:
         proc_cgroup = _read(Path("/proc/self/cgroup")) or ""
     if meminfo is None:
         meminfo = _read(Path("/proc/meminfo")) or ""
-    mem = min(
-        _min_limit(_cgroup_dirs(proc_cgroup, root, ""), _v2_mem),
-        _min_limit(_cgroup_dirs(proc_cgroup, root, "memory"), _v1_mem),
-        _mem_total(meminfo),
-    )
+    if free:
+        mem = min(
+            _min_limit(_cgroup_dirs(proc_cgroup, root, ""), _v2_mem_free),
+            _min_limit(_cgroup_dirs(proc_cgroup, root, "memory"), _v1_mem_free),
+            _meminfo_bytes(meminfo, "MemAvailable"),
+        )
+    else:
+        mem = memory_limit(proc_cgroup=proc_cgroup, meminfo=meminfo, root=root)
     n = float(min(cpu_limit(cpus=cpus, proc_cgroup=proc_cgroup, root=root), MAX_WORKERS))
-    if mem != math.inf:
-        n = min(n, mem // WORKER_MEMORY_BYTES)
+    if mem == math.inf:
+        return 1 if free else int(n)
+    n = min(n, mem // WORKER_MEMORY_BYTES)
     return max(1, int(n))
 
 

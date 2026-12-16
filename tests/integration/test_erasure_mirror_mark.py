@@ -72,7 +72,7 @@ async def test_promoting_privacy_changes_no_receipt_or_restore_fence(ch: Any) ->
     assert not await ledger.mirror_mark(org + "-other", erasure_id, ch=ch)
 
 
-async def test_postgres_promotions_never_clear_privacy_or_replace_a_terminal_state() -> None:
+async def test_postgres_promotions_never_clear_privacy_or_abandon_an_ended_row() -> None:
     os.environ.get("LOOM_PG_DSN") or pytest.skip("LOOM_PG_DSN not set")
     from server.core import pg
     from server.erasure.store import pg_ledger
@@ -108,7 +108,8 @@ async def test_postgres_promotions_never_clear_privacy_or_replace_a_terminal_sta
         )
         after = dict(await pg.fetchrow(sql, org, erasure_id))
         assert after == {**before, "mirror_marked": True}
-        # A copy from ClickHouse also promotes a row already terminal in Postgres.
+        # A copy from ClickHouse also promotes a row already terminal in Postgres, and keeps
+        # its end (only a completion replaces an abandonment).
         second = {**row, "id": uuid.uuid4()}
         await pg_ledger.record(second)
         await pg_ledger.abandon(org, str(second["id"]), now)
@@ -117,8 +118,8 @@ async def test_postgres_promotions_never_clear_privacy_or_replace_a_terminal_sta
                 {
                     **second,
                     "mirror_marked": True,
-                    "completed_at": now + timedelta(seconds=1),
-                    "abandoned_at": None,
+                    "completed_at": None,
+                    "abandoned_at": now + timedelta(seconds=1),
                 }
             ]
         )

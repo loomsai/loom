@@ -13,6 +13,7 @@ import pytest_asyncio
 
 from server.auth import context
 from server.auth.jwt import AuthInfo
+from server.core import ch as ch_module
 from server.core.ch import CHClient
 from server.core.ch_writes import async_insert_settings
 from server.insights.api.models_cost import CostSummaryInput
@@ -118,9 +119,13 @@ class CostWorld:
             "WHERE database = 'loom' AND name = 'agent_cost_rollup_refresh'"
         )
         assert row and "mirror_marked" in row["as_select"], "marked refresh schema prerequisite"
+        # Fold every row taken so far, without the 70 s margin the refresh leaves.
+        margin = "now64(3) - toIntervalSecond(70)"
+        assert margin in row["as_select"]
+        query = row["as_select"].replace(margin, "now64(3)")
         await self.client.execute(
             f"INSERT INTO {self.database}.agent_cost_rollup_daily "
-            f"({cost.ROLLUP_DIMS}, {cost.ROLLUP_STATES}, ts_hwm) " + self.sql(row["as_select"])
+            f"({cost.ROLLUP_DIMS}, {cost.ROLLUP_STATES}, ts_hwm, ingested_hwm) " + self.sql(query)
         )
 
     async def summary(self, monkeypatch: pytest.MonkeyPatch, **kwargs: Any) -> Any:
@@ -280,6 +285,7 @@ async def test_marked_only_totals_have_no_latency_or_cache_samples(
     assert out.total_cost_usd == 5 and out.total_ops == 1 and out.total_errors == 0
     assert out.cache_hits == 0 and out.cache_saved_usd == 0
     assert out.rows[0].latency_p50_ms == out.rows[0].latency_p99_ms == 0
-    snapshot = await budget_snapshot(world.org, "notes", read_uncapped=True, ch=world.reader)
+    monkeypatch.setattr(ch_module, "get_client", lambda: world.reader)
+    snapshot = await budget_snapshot(world.org, "notes", for_status=True)
     assert snapshot.spent == 5.25
     assert await cost.org_spend_24h(world.org, "", {}, ch=world.reader) == (10.25, 2)

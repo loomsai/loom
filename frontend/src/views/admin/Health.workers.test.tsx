@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "../../test/rtl";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useStore } from "../../lib/state";
+import { axeViolations } from "../../test/axe";
 import { Health, OpMixPanel, WorkersPanel, colourOf, parseOpMix } from "./Health";
 
 // The Workers tab shows the freshest report per worker from either this process's
@@ -16,8 +17,11 @@ function respond(body: unknown) {
 
 const recent = new Date(Date.now() - 20_000).toISOString();
 
+const NEEDS_PLATFORM_ADMIN =
+  "Needs platform admin: the workers serve every org on this Loom. An operator of it can grant that.";
+
 describe("WorkersPanel", () => {
-  // workers.status is claim-gated: auth off is the operator, so the panel reads it.
+  // workers.status admits a platform admin alone: auth off is the operator, so the panel reads it.
   beforeEach(() => {
     useStore.setState({ whoami: { authenticated: false } });
   });
@@ -26,12 +30,14 @@ describe("WorkersPanel", () => {
     useStore.setState({ whoami: null });
   });
 
-  it("makes no request without an admin claim and reads 'no workers reporting'", async () => {
+  it("makes no request without a platform admin claim and says what it needs", async () => {
     useStore.setState({ whoami: { authenticated: true, subject: "v@example.com", org: "dev", roles: ["VIEWER"] } });
     respond({ workers: {} });
     render(<WorkersPanel />);
-    await waitFor(() => expect(screen.getByText("No workers reporting")).toBeInTheDocument());
+    expect(await screen.findByText(NEEDS_PLATFORM_ADMIN)).toBeInTheDocument();
+    await new Promise((r) => setTimeout(r, 20));
     expect(fetch).not.toHaveBeenCalled();
+    expect(screen.queryByText("No workers reporting")).toBeNull();
   });
 
   it("renders registry and store rows with their pass verdict, duration and colour", async () => {
@@ -48,6 +54,7 @@ describe("WorkersPanel", () => {
           last_pass_status: "ok",
           reporting_from: "this process",
           source: "registry",
+          state: "healthy",
         },
         audit_verifier: {
           enabled: true,
@@ -59,6 +66,7 @@ describe("WorkersPanel", () => {
           last_pass_status: "idle",
           reporting_from: "deploy:workers:green",
           source: "store",
+          state: "healthy",
         },
         code_graph_stats: {
           enabled: true,
@@ -73,6 +81,7 @@ describe("WorkersPanel", () => {
           source: "store",
           namespace: "clickhouse-main",
           trigger: "interval",
+          state: "degraded",
         },
         code_ingest: {
           enabled: true,
@@ -86,6 +95,7 @@ describe("WorkersPanel", () => {
           source: "store",
           namespace: "col-research",
           trigger: "manual",
+          state: "healthy",
         },
         erasure_recovery: {
           enabled: true,
@@ -98,6 +108,7 @@ describe("WorkersPanel", () => {
           last_pass_status: "failed",
           reporting_from: "deploy:workers:green",
           source: "store",
+          state: "degraded",
         },
       },
       store: {
@@ -109,11 +120,11 @@ describe("WorkersPanel", () => {
       },
     });
     render(<WorkersPanel />);
-    await waitFor(() => expect(screen.getByText("Memory indexing")).toBeInTheDocument());
-    expect(screen.getByText("Audit integrity")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByText("embedding_worker")).toBeInTheDocument());
+    expect(screen.getByText("audit_verifier")).toBeInTheDocument();
     expect(screen.getByText(/Idle — ran, nothing to do/)).toBeInTheDocument();
     expect(screen.getByText(/Last pass failed/)).toBeInTheDocument();
-    expect(screen.getByText("3 consecutive failures, degraded")).toBeInTheDocument();
+    expect(screen.getByText("3 consecutive failures")).toBeInTheDocument();
     expect(screen.getByText(/ConnectionError: refused/)).toBeInTheDocument();
     expect(screen.getByText(/took 12\.3 s/)).toBeInTheDocument();
     expect(screen.getByText(/took 420 ms/)).toBeInTheDocument();
@@ -137,12 +148,12 @@ describe("WorkersPanel", () => {
   it("says all systems running only when a report exists somewhere", async () => {
     respond({
       workers: {
-        embedding_worker: { enabled: true, effective: true, interval_seconds: 30, source: null },
+        embedding_worker: { enabled: true, effective: true, interval_seconds: 30, source: null, state: "waiting" },
       },
       store: { table: "loom.worker_status", rows: 0, reporters: [], in_process: 0, from_store: 0 },
     });
     render(<WorkersPanel />);
-    await waitFor(() => expect(screen.getByText("Memory indexing")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText("embedding_worker")).toBeInTheDocument());
     expect(screen.getByText("No workers reporting")).toBeInTheDocument();
     expect(screen.queryByText("All systems running")).not.toBeInTheDocument();
     // Configured on, no pass yet: the line says what was read, and names no cause.
@@ -163,10 +174,11 @@ describe("WorkersPanel", () => {
       consecutive_failures: 0,
       last_pass_status: "ok",
       source: "registry",
+      state: "healthy",
     };
     respond({ workers: { embedding_worker: worker } });
     render(<WorkersPanel />);
-    await waitFor(() => expect(screen.getByText("Memory indexing")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText("embedding_worker")).toBeInTheDocument());
     let answer: (v: unknown) => void = () => undefined;
     vi.stubGlobal(
       "fetch",
@@ -174,14 +186,14 @@ describe("WorkersPanel", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: /Refresh/ }));
     await waitFor(() => expect(fetch).toHaveBeenCalled());
-    expect(screen.getByText("Memory indexing")).toBeInTheDocument();
+    expect(screen.getByText("embedding_worker")).toBeInTheDocument();
     expect(screen.getByTestId("workers-list")).toHaveAttribute("aria-busy", "true");
     await act(async () => answer({ ok: true, json: async () => ({ workers: { embedding_worker: worker } }) }));
     await waitFor(() => expect(screen.getByTestId("workers-list")).not.toHaveAttribute("aria-busy"));
     cleanup();
   });
 
-  it("with every worker disabled in config, its empty state offers Show all, which shows them", async () => {
+  it("with every worker disabled, its empty state offers Show all, which shows them", async () => {
     const worker = {
       enabled: false,
       effective: false,
@@ -192,12 +204,15 @@ describe("WorkersPanel", () => {
       consecutive_failures: 0,
       last_pass_status: "",
       source: "registry",
+      state: "disabled",
     };
     respond({ workers: { embedding_worker: worker } });
     render(<WorkersPanel />);
     expect(await screen.findByText("Nothing to show")).toBeInTheDocument();
+    expect(screen.getByText("Every worker is disabled.")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Show all" }));
-    expect(await screen.findByText("Memory indexing")).toBeInTheDocument();
+    expect(await screen.findByText("embedding_worker")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Hide disabled workers" })).toBeInTheDocument();
     cleanup();
   });
 
@@ -210,43 +225,55 @@ describe("WorkersPanel", () => {
       last_duration_ms: 420,
       consecutive_failures: 0,
       last_pass_status: "ok",
+      state: "healthy",
     };
-    respond({ workers: { embedding_worker: worker, dedup_worker: { ...worker, consecutive_failures: 1 } } });
+    respond({
+      workers: {
+        embedding_worker: worker,
+        erasure_recovery: { ...worker, consecutive_failures: 1, state: "degraded" },
+        knowledge_ingest: { ...worker, interval_seconds: 0, idle_interval_seconds: 15 },
+      },
+    });
     render(<WorkersPanel />);
-    await waitFor(() => expect(screen.getByText("Memory indexing")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText("embedding_worker")).toBeInTheDocument());
     const table = screen.getByRole("table", { name: "Workers" });
     expect(
       within(table)
         .getAllByRole("columnheader")
         .map((h) => h.textContent),
     ).toEqual(["Worker", "Status", "Last pass", "Every"]);
-    const [, indexing, dedup] = within(table).getAllByRole("row");
+    const [, indexing, erasure, ingest] = within(table).getAllByRole("row");
     expect(within(indexing).getAllByRole("cell")[1]).toHaveTextContent("Healthy");
     expect(within(indexing).getAllByRole("cell")[3]).toHaveTextContent("30s");
-    expect(within(dedup).getAllByRole("cell")[1]).toHaveTextContent("1 consecutive failure");
-    expect(within(dedup).getAllByRole("cell")[1]).not.toHaveTextContent("Healthy");
+    expect(within(erasure).getAllByRole("cell")[1]).toHaveTextContent(/^Status1 consecutive failure$/);
+    // A worker with no interval runs back to back.
+    expect(within(ingest).getAllByRole("cell")[3]).toHaveTextContent("back to back");
   });
 
-  it("judges a worker that runs back to back by its idle interval, not as never stalling", async () => {
-    const ago = (s: number) => new Date(Date.now() - s * 1000).toISOString();
-    const worker = {
-      enabled: true,
-      effective: true,
-      interval_seconds: 0,
-      idle_interval_seconds: 15,
-      last_run_at: ago(30),
-      last_duration_ms: 420,
-      consecutive_failures: 0,
-      last_pass_status: "ok",
-    };
-    respond({ workers: { embedding_worker: worker, dedup_worker: { ...worker, last_run_at: ago(60) } } });
+  it("draws the server's description under the name, and the name alone without one", async () => {
+    const worker = { effective: true, interval_seconds: 900, last_run_at: recent, state: "healthy" };
+    const sentence = "Runs each scheduled copy rule when it is due, as `copy_rule.run` does.";
+    respond({
+      workers: {
+        copy_rule_runs: { ...worker, description: sentence },
+        // No description, a null and an empty one: the name alone.
+        knowledge_ingest: worker,
+        embedding_worker: { ...worker, description: null },
+        audit_verifier: { ...worker, description: "" },
+      },
+    });
     render(<WorkersPanel />);
-    await waitFor(() => expect(screen.getByText("Memory indexing")).toBeInTheDocument());
-    const [, indexing, dedup] = within(screen.getByRole("table", { name: "Workers" })).getAllByRole("row");
-    // 30 s since its last tick is within 3 × 15 s; 60 s is past it.
-    expect(within(indexing).getAllByRole("cell")[1]).toHaveTextContent("Healthy");
-    expect(within(dedup).getAllByRole("cell")[1]).toHaveTextContent("Stalled");
-    expect(within(indexing).getAllByRole("cell")[3]).toHaveTextContent("back to back");
+    const name = await screen.findByText("copy_rule_runs");
+    expect(name).toHaveClass("font-mono");
+    // As sent: a backtick is drawn, not rendered.
+    expect(name.parentElement).toHaveTextContent(`copy_rule_runs${sentence}`);
+    for (const bare of ["knowledge_ingest", "embedding_worker", "audit_verifier"]) {
+      expect(screen.getByText(bare).parentElement).toHaveTextContent(new RegExp(`^${bare}$`));
+    }
+    // The name is the registry's, never reworded, and no row gets a sentence of the page's own.
+    expect(screen.queryByText("knowledge ingest")).toBeNull();
+    expect(screen.queryByText("Copy rule schedules")).toBeNull();
+    expect(screen.queryByText("Background worker.")).toBeNull();
   });
 
   it("draws the first read as the table's header over a skeleton, marked busy", async () => {
@@ -298,15 +325,78 @@ describe("WorkersPanel", () => {
           rows_written: "12",
           last_pass_status: "exploded",
           consecutive_failures: "3",
+          state: "healthy",
         },
       },
     });
     render(<WorkersPanel />);
-    await waitFor(() => expect(screen.getByText("Memory indexing")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText("embedding_worker")).toBeInTheDocument());
     expect(screen.getByText("All systems running")).toBeInTheDocument();
     expect(screen.queryByText(/Error:/)).not.toBeInTheDocument();
     expect(screen.queryByText(/rows written/)).not.toBeInTheDocument();
     expect(screen.queryByText(/consecutive failure/)).not.toBeInTheDocument();
+  });
+
+  it("the retirement worker's row shows its counts and the 28-day reading", async () => {
+    const worker = {
+      effective: true,
+      interval_seconds: 900,
+      last_run_at: recent,
+      last_pass_status: "ok",
+      state: "healthy",
+    };
+    const counts = { expired_silent: 2, expired_waiting: 1, silent_over_day: 4 };
+    respond({
+      workers: {
+        knowledge_source_retire: {
+          ...worker,
+          source: "store",
+          items_done: 3,
+          detail: JSON.stringify(counts),
+          counts,
+          counts_28d: {
+            silent_over_day_max: 6,
+            expired_silent: 9,
+            expired_waiting: 3,
+            passes: 2688,
+            days: 28,
+            first_pass_at: new Date(Date.now() - 27 * 86_400_000).toISOString(),
+          },
+        },
+      },
+    });
+    render(<WorkersPanel />);
+    const row = (await screen.findByText("knowledge_source_retire")).closest("tr")!;
+    expect(row).toHaveTextContent(
+      "Last pass: 2 expired (worker stopped), 1 expired (waiting for a person), 4 not verified for over a day",
+    );
+    expect(row).toHaveTextContent(
+      /Last 28 days: at most 6 not verified for over a day in one pass; 9 and 3 expired; 2,688 passes since /,
+    );
+    expect(row).not.toHaveTextContent("No counts recorded");
+    // The two lines stay in the row: its panel repeats no count of theirs.
+    fireEvent.click(within(row).getByRole("button", { name: "Details" }));
+    expect(within(row).getByLabelText("Last pass")).toHaveTextContent(/^Items3$/);
+    expect(row).not.toHaveTextContent("expired_silent");
+  });
+
+  it("a row without counts says none were recorded", async () => {
+    const worker = {
+      effective: true,
+      interval_seconds: 900,
+      last_run_at: recent,
+      last_pass_status: "ok",
+      state: "healthy",
+    };
+    // Neither key, and keys of the wrong type, which read as absent.
+    for (const extra of [{}, { counts: "2", counts_28d: [1] }]) {
+      respond({ workers: { knowledge_source_retire: { ...worker, ...extra } } });
+      render(<WorkersPanel />);
+      const row = (await screen.findByText("knowledge_source_retire")).closest("tr")!;
+      expect(row).toHaveTextContent("No counts recorded");
+      expect(row).not.toHaveTextContent("Last pass:");
+      cleanup();
+    }
   });
 
   it("reads the colour off a deployment label", () => {
@@ -319,9 +409,394 @@ describe("WorkersPanel", () => {
   });
 });
 
+describe("WorkersPanel state, mode and details", () => {
+  beforeEach(() => useStore.setState({ whoami: { authenticated: false } }));
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    useStore.setState({ whoami: null });
+  });
+
+  const SETTING_OFF = "A setting turned this worker off, or the plane it needs.";
+  const MODE_OFF =
+    "Runs only under the Postgres memory authority; this deployment runs under the ClickHouse memory authority.";
+  const on = { enabled: true, effective: true, interval_seconds: 30, last_run_at: recent, last_pass_status: "ok" };
+  const off = { enabled: false, effective: false, state: "disabled", disabled_reason: "disabled_by_setting" };
+  const stored = { ...on, state: "healthy", source: "store" };
+
+  const rowOf = (name: string) => screen.getByText(name).closest("tr") as HTMLElement;
+  // A cell's text begins with its column's name, which the table prints for a narrow screen.
+  const cells = (name: string) => within(rowOf(name)).getAllByRole("cell");
+  const toolbar = () => document.querySelector<HTMLElement>('[role="group"][aria-label="Workers status"]')!;
+  const details = (name: string) => within(rowOf(name)).queryByRole("button", { name: "Details" });
+  /** The panel a row's Details open. */
+  function open(name: string): HTMLElement {
+    const button = details(name)!;
+    fireEvent.click(button);
+    return button.nextElementSibling as HTMLElement;
+  }
+  /** The label and the value of each row of a panel's list. */
+  const listed = (panel: HTMLElement) =>
+    Array.from(panel.querySelectorAll("dt")).map((dt) => [dt.textContent, dt.nextElementSibling?.textContent]);
+  async function show(workers: Record<string, unknown>) {
+    respond({ workers });
+    const view = render(<WorkersPanel />);
+    await screen.findByRole("table", { name: "Workers" });
+    await waitFor(() => expect(screen.getByTestId("workers-list")).toBeInTheDocument());
+    return view;
+  }
+
+  it("the state is the route's, never derived", async () => {
+    // Twenty seconds after its pass, inside its interval: stalled, because the server says so.
+    await show({ embedding_worker: { ...on, state: "stalled" } });
+    expect(cells("embedding_worker")[1]).toHaveTextContent(/^StatusStalled — overdue for a tick$/);
+    expect(within(toolbar()).getByText("1 issue")).toBeInTheDocument();
+    cleanup();
+    // Ten days after it: healthy, because the server says so.
+    const old = new Date(Date.now() - 10 * 86_400_000).toISOString();
+    await show({ embedding_worker: { ...on, last_run_at: old, state: "healthy" } });
+    expect(cells("embedding_worker")[1]).toHaveTextContent(/^StatusHealthy$/);
+    expect(within(toolbar()).getByText("All systems running")).toBeInTheDocument();
+  });
+
+  it("a row with no state says so, and the toolbar claims nothing", async () => {
+    // Absent, of the wrong type and empty.
+    for (const extra of [{}, { state: 5 }, { state: "" }]) {
+      await show({ embedding_worker: { ...on, ...extra } });
+      expect(cells("embedding_worker")[1]).toHaveTextContent(/^StatusState unknown$/);
+      expect(within(toolbar()).getByText("State unknown for 1 worker")).toBeInTheDocument();
+      expect(screen.queryByText("All systems running")).toBeNull();
+      expect(screen.queryByText("No workers reporting")).toBeNull();
+      cleanup();
+    }
+    await show({ embedding_worker: on, erasure_recovery: { ...on, state: "degraded" }, audit_verifier: on });
+    expect(within(toolbar()).getByText("1 issue")).toBeInTheDocument();
+    expect(within(toolbar()).getByText("State unknown for 2 workers")).toBeInTheDocument();
+    // The badge is a tab stop, and its tip says what is missing.
+    act(() => within(rowOf("embedding_worker")).getByRole("note").focus());
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
+      "The server answered no state for this worker. A server one release behind answers none.",
+    );
+  });
+
+  it("against a server one release behind an off row still says why, and is not counted as unknown", async () => {
+    await show({
+      embedding_worker: {
+        ...on,
+        source: "store",
+        items_done: 4,
+        rows_written: 4,
+        detail: JSON.stringify({ items_planned: 6, items_done: 4, rows_written: 4, embedded: 4 }),
+      },
+      profile_consolidation: {
+        enabled: false,
+        effective: false,
+        disabled_reason: "disabled_by_setting",
+        disabled_detail: SETTING_OFF,
+      },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Show 1 disabled worker" }));
+    const [, status, lastPass] = cells("profile_consolidation");
+    expect(status).toHaveTextContent(/^StatusOff in config$/);
+    expect(lastPass).toHaveTextContent(/^Last pass—$/);
+    expect(within(toolbar()).getByText("State unknown for 1 worker")).toBeInTheDocument();
+    expect(cells("embedding_worker")[1]).toHaveTextContent(/^StatusState unknown$/);
+    // The planned count that server answers only inside the detail is a raw key.
+    expect(listed(open("embedding_worker"))).toEqual([
+      ["Items", "4"],
+      ["Rows written", "4"],
+      ["embedded", "4"],
+      ["items_planned", "6"],
+    ]);
+    act(() => within(status).getByRole("note").focus());
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(SETTING_OFF);
+  });
+
+  it("a state this build does not know is shown as sent", async () => {
+    await show({ embedding_worker: { ...on, state: "paused" } });
+    expect(cells("embedding_worker")[1]).toHaveTextContent(/^Statuspaused$/);
+    expect(within(toolbar()).getByText("State unknown for 1 worker")).toBeInTheDocument();
+    expect(screen.queryByText("All systems running")).toBeNull();
+  });
+
+  it("a degraded row with no streak and no failing pass reads Degraded", async () => {
+    await show({ embedding_worker: { ...on, consecutive_failures: 0, state: "degraded" } });
+    expect(cells("embedding_worker")[1]).toHaveTextContent(/^StatusDegraded$/);
+    expect(within(toolbar()).getByText("1 issue")).toBeInTheDocument();
+    cleanup();
+    // A failing pass says it already: the word is not drawn beside the pill.
+    await show({ embedding_worker: { ...on, last_pass_status: "timeout", state: "degraded" } });
+    expect(cells("embedding_worker")[1]).toHaveTextContent(/^StatusTimed out at its deadline$/);
+  });
+
+  it("a worker outside its mode reads Not run in this mode, with the server's sentence as its tip", async () => {
+    await show({
+      embedding_worker: { ...on, state: "healthy" },
+      pg_delivery: { ...off, disabled_detail: MODE_OFF, outside_mode: "postgres" },
+      profile_consolidation: { ...off, disabled_detail: SETTING_OFF, outside_mode: null },
+      entity_extractor: { ...off, disabled_detail: null },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Show 3 disabled workers" }));
+    const status = (name: string) => cells(name)[1];
+    expect(status("pg_delivery")).toHaveTextContent(/^StatusNot run in this mode$/);
+    expect(status("profile_consolidation")).toHaveTextContent(/^StatusOff in config$/);
+    expect(status("entity_extractor")).toHaveTextContent(/^StatusOff in config$/);
+    // With no sentence there is no tip, and so no tab stop.
+    expect(within(status("entity_extractor")).queryByRole("note")).toBeNull();
+    act(() => within(status("pg_delivery")).getByRole("note").focus());
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(MODE_OFF);
+    act(() => within(status("profile_consolidation")).getByRole("note").focus());
+    await waitFor(() => expect(screen.getByRole("tooltip")).toHaveTextContent(SETTING_OFF));
+  });
+
+  it("a disabled row is not dimmed and shows its pass", async () => {
+    await show({
+      embedding_worker: { ...on, state: "healthy" },
+      profile_consolidation: {
+        ...off,
+        disabled_detail: SETTING_OFF,
+        last_run_at: recent,
+        last_pass_status: "idle",
+        source: "store",
+        items_done: 2,
+        rows_written: 1,
+        detail: "",
+      },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Show 1 disabled worker" }));
+    expect(rowOf("profile_consolidation").className).not.toMatch(/row_disabled/);
+    const [, status, lastPass] = cells("profile_consolidation");
+    // The badge says the row is off; the pass's own pill is not drawn beside it.
+    expect(status).toHaveTextContent(/^StatusOff in config$/);
+    expect(lastPass).toHaveTextContent(/^Last passLast ran /);
+    expect(open("profile_consolidation")).toHaveTextContent(new RegExp(`^${SETTING_OFF}Items2Rows written1$`));
+  });
+
+  it("Details list what a stored pass counted", async () => {
+    const outcome = {
+      items_planned: 40,
+      items_done: 40,
+      rows_written: 0,
+      batch_ms: 12,
+      read: 1240,
+      purged: 35,
+      kept: 5,
+      postings_kept: 1,
+      deletes: 3,
+      stopped: "budget",
+      swept: false,
+      tombstones: 2,
+    };
+    await show({
+      knowledge_retired_purge: {
+        ...stored,
+        items_planned: 40,
+        items_done: 40,
+        rows_written: 0,
+        llm_calls: 0,
+        spent_usd: 0.0,
+        partial_failures: 0,
+        detail: JSON.stringify(outcome),
+      },
+    });
+    const panel = open("knowledge_retired_purge");
+    expect(panel.querySelector("dl")).toHaveAccessibleName("Last pass");
+    expect(listed(panel)).toEqual([
+      ["Items", "40 of 40"],
+      ["Rows written", "0"],
+      ["Versions read", "1,240"],
+      ["Versions purged", "35"],
+      ["Versions kept", "5"],
+      ["Postings left for later", "1"],
+      ["Delete lists sent", "3"],
+      ["Stopped early at", "its time budget"],
+      ["Reached the end", "No"],
+      ["Old tombstones purged", "2"],
+      ["batch_ms", "12"],
+    ]);
+    // A key the page has no words for is drawn as the key, in mono.
+    expect(within(panel).getByText("batch_ms")).toHaveClass("font-mono");
+    expect(within(panel).getByText("Versions read")).not.toHaveClass("font-mono");
+  });
+
+  it("model calls, spend and partial failures show only above zero, the last in the warning tone", async () => {
+    await show({
+      profile_consolidation: {
+        ...stored,
+        items_done: 5,
+        items_planned: 0,
+        rows_written: 2,
+        llm_calls: 3,
+        spent_usd: 0.0021,
+        partial_failures: 1,
+        detail: "",
+      },
+    });
+    const panel = open("profile_consolidation");
+    expect(listed(panel)).toEqual([
+      // A pass that stated no plan reads 0 there: the done count alone.
+      ["Items", "5"],
+      ["Rows written", "2"],
+      ["Model calls", "3"],
+      ["Spend", "$0.0021"],
+      ["Partial failures", "1"],
+    ]);
+    expect(within(panel).getByText("Partial failures")).toHaveClass("text-warn");
+    expect(within(panel).getByText("Partial failures").nextElementSibling).toHaveClass("text-warn");
+    expect(within(panel).getByText("Model calls")).not.toHaveClass("text-warn");
+  });
+
+  it("a detail that is not a JSON object is shown as text", async () => {
+    // Cut by the server, a list and a bare value.
+    for (const detail of ['{"read": 40, "purg', "[1, 2]", "7"]) {
+      await show({ knowledge_retired_purge: { ...stored, detail } });
+      const panel = open("knowledge_retired_purge");
+      expect(listed(panel)).toEqual([["Detail", detail]]);
+      expect(within(panel).getByText(detail)).toHaveClass("font-mono", "whitespace-pre-wrap");
+      cleanup();
+    }
+  });
+
+  it("a pass this process ran lists its outcome, and a stored pass never an older one", async () => {
+    await show({
+      embedding_worker: {
+        ...on,
+        state: "healthy",
+        source: "registry",
+        last_outcome: { embedded: 12, skipped: 0 },
+        // A stored pass's detail is not this pass's.
+        detail: JSON.stringify({ stale: 1 }),
+      },
+      erasure_recovery: {
+        ...stored,
+        items_done: 0,
+        rows_written: 0,
+        detail: "",
+        last_outcome: { old: 1 },
+      },
+      // A row that names no source has no outcome to list.
+      audit_verifier: { ...on, state: "healthy", last_outcome: { old: 1 }, detail: JSON.stringify({ old: 1 }) },
+      // After a failed pass the registry still holds the outcome of the last one that succeeded.
+      entity_extractor: {
+        ...on,
+        state: "degraded",
+        source: "registry",
+        last_pass_status: "failed",
+        consecutive_failures: 1,
+        last_error: "RuntimeError: down",
+        last_outcome: { old: 1 },
+      },
+    });
+    expect(listed(open("embedding_worker"))).toEqual([
+      ["embedded", "12"],
+      ["skipped", "0"],
+    ]);
+    expect(listed(open("erasure_recovery"))).toEqual([
+      ["Items", "0"],
+      ["Rows written", "0"],
+    ]);
+    expect(details("audit_verifier")).toBeNull();
+    expect(details("entity_extractor")).toBeNull();
+    expect(screen.queryByText("old")).toBeNull();
+    expect(screen.queryByText("stale")).toBeNull();
+  });
+
+  it("counts read as sentences for a worker the page knows and as pairs for any other, once", async () => {
+    const counts = { lag_seconds: 7200, pending_windows: 2, windows_closed: 3 };
+    await show({
+      audit_verifier: { ...stored, counts, detail: JSON.stringify({ ...counts, checked: 9 }) },
+      embedding_worker: { ...stored, counts: { queue_depth: 7 } },
+    });
+    const audit = open("audit_verifier");
+    // A count a sentence says is not an outcome row as well.
+    expect(listed(audit)).toEqual([["checked", "9"]]);
+    expect(audit).toHaveTextContent(
+      /^checked9The tamper check trails by 2 hr; 2 windows wait\.3 windows closed in the last pass\.$/,
+    );
+    const embedding = open("embedding_worker");
+    expect(embedding).toHaveTextContent(/^queue_depth: 7$/);
+    expect(within(embedding).getByText("queue_depth")).toHaveClass("font-mono");
+  });
+
+  it("a pass this process ran lists its outcome whole, and the stored counts under their own name", async () => {
+    // `counts` are the newest stored pass's. On a row whose pass this process ran, that
+    // stored pass is the row's pass once it is written and the one before it until then.
+    const counts = { lag_seconds: 7200, pending_windows: 2, windows_closed: 3 };
+    const ran = { ...on, state: "healthy", source: "registry" };
+    await show({
+      audit_verifier: { ...ran, last_outcome: { rows_checked: 10, windows_closed: 5 }, counts },
+      // Nothing of its own pass to list: the stored counts open the panel.
+      embedding_worker: { ...ran, last_outcome: {}, counts: { queue_depth: 7 } },
+    });
+    const panel = open("audit_verifier");
+    // A key the counts hold too stays an outcome row: the two can be of different passes.
+    expect(listed(panel)).toEqual([
+      ["rows_checked", "10"],
+      ["windows_closed", "5"],
+    ]);
+    expect(panel).toHaveTextContent(
+      /^rows_checked10windows_closed5The newest stored pass:The tamper check trails by 2 hr; 2 windows wait\.3 windows closed in the last pass\.$/,
+    );
+    expect(open("embedding_worker")).toHaveTextContent(/^The newest stored pass:queue_depth: 7$/);
+  });
+
+  it("Details open and close, and say so", async () => {
+    await show({ embedding_worker: { ...stored, items_done: 3 } });
+    const button = details("embedding_worker")!;
+    expect(button).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("Items")).toBeNull();
+    fireEvent.click(button);
+    expect(button).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("Items")).toBeInTheDocument();
+    fireEvent.click(button);
+    expect(button).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("Items")).toBeNull();
+  });
+
+  it("no pass, or nothing to list, draws no Details button", async () => {
+    await show({
+      embedding_worker: { enabled: true, effective: true, interval_seconds: 30, state: "waiting", source: null },
+      audit_verifier: { ...on, state: "healthy", source: "registry", last_outcome: {} },
+      // An outcome whose values all give no row lists nothing either.
+      erasure_recovery: { ...on, state: "healthy", source: "registry", last_outcome: { note: "", last: null } },
+    });
+    expect(cells("embedding_worker")[2]).toHaveTextContent(/^Last passNo pass reported yet$/);
+    expect(cells("audit_verifier")[2]).toHaveTextContent(/^Last passLast ran /);
+    expect(screen.queryByRole("button", { name: "Details" })).toBeNull();
+  });
+
+  it("the open panel and the mode badge are axe-clean", async () => {
+    const { container } = await show({
+      knowledge_retired_purge: {
+        ...stored,
+        description: "Purges the versions of documents that were replaced or removed.",
+        items_done: 40,
+        items_planned: 40,
+        rows_written: 0,
+        partial_failures: 1,
+        detail: JSON.stringify({ read: 40, purged: 35, batch_ms: 12 }),
+      },
+      audit_verifier: { ...stored, counts: { lag_seconds: 7200, pending_windows: 2, windows_closed: 3, checked: 9 } },
+      pg_delivery: {
+        ...off,
+        disabled_detail: MODE_OFF,
+        outside_mode: "postgres",
+        last_run_at: recent,
+        source: "store",
+        items_done: 1,
+      },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Show 1 disabled worker" }));
+    for (const name of ["knowledge_retired_purge", "audit_verifier", "pg_delivery"]) open(name);
+    expect(cells("pg_delivery")[1]).toHaveTextContent(/^StatusNot run in this mode$/);
+    expect(await axeViolations(container)).toEqual([]);
+  });
+});
+
 describe("Health tabs", () => {
   // Each operator tab follows its endpoint's gate: Workers reads /v1/admin/workers.status
-  // (an ADMIN claim), Operation mix reads ops.health (ORG_ADMIN).
+  // (PLATFORM_ADMIN), Operation mix reads ops.health (ORG_ADMIN). A tab for the org or the
+  // platform is hidden from a role that cannot read it.
   const as = (roles: string[]) =>
     useStore.setState({
       identity: { org: "dev", namespace: "team-a", agent: "loom-ui" },
@@ -358,18 +833,52 @@ describe("Health tabs", () => {
     useStore.setState({ myNamespaces: null });
   });
 
-  it("an ADMIN claim sees Workers but not Operation mix", () => {
+  it("an ADMIN claim sees neither Workers nor Operation mix", () => {
     as(["ADMIN"]);
     render(<Health />);
-    expect(screen.getByRole("tab", { name: /Workers/ })).toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: /Workers/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("tab", { name: /Operation mix/ })).not.toBeInTheDocument();
   });
 
-  it("an ORG_ADMIN claim sees both", () => {
+  it("an ORG_ADMIN claim sees Operation mix but not Workers", () => {
     as(["ORG_ADMIN"]);
     render(<Health />);
-    expect(screen.getByRole("tab", { name: /Workers/ })).toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: /Workers/ })).not.toBeInTheDocument();
     expect(screen.getByRole("tab", { name: /Operation mix/ })).toBeInTheDocument();
+  });
+
+  it.each([
+    ["an org admin", "ORG_ADMIN"],
+    ["a flat admin token", "ADMIN"],
+  ])("%s opens on Extraction quality and never reads workers.status", async (_, role) => {
+    as([role]);
+    render(<Health />);
+    expect(screen.getByRole("tab", { name: /Extraction quality/ })).toHaveAttribute("aria-selected", "true");
+    await new Promise((r) => setTimeout(r, 20));
+    const paths = vi.mocked(fetch).mock.calls.map((c) => String(c[0]));
+    expect(paths.some((u) => u.includes("workers.status"))).toBe(false);
+  });
+
+  it("a platform admin opens on Workers and reads them", async () => {
+    as(["PLATFORM_ADMIN"]);
+    respond({
+      rows: [],
+      workers: {
+        embedding_worker: {
+          enabled: true,
+          effective: true,
+          interval_seconds: 30,
+          last_run_at: recent,
+          state: "healthy",
+        },
+      },
+    });
+    render(<Health />);
+    expect(screen.getByRole("tab", { name: /Workers/ })).toHaveAttribute("aria-selected", "true");
+    expect(await screen.findByText("embedding_worker")).toBeInTheDocument();
+    const paths = vi.mocked(fetch).mock.calls.map((c) => String(c[0]));
+    expect(paths.some((u) => u.endsWith("/v1/admin/workers.status"))).toBe(true);
+    expect(screen.queryByText(NEEDS_PLATFORM_ADMIN)).toBeNull();
   });
 
   it("keeps the open Repairs tab across a switch to a namespace the role cannot repair, each repair unavailable", async () => {
@@ -411,6 +920,39 @@ describe("Health tabs", () => {
         ),
       ),
     ).toBe(false);
+    useStore.setState({ myNamespaces: null });
+  });
+
+  it("the keys a rollback of one namespace holds leave the Repairs tab when the namespace is switched", async () => {
+    as(["VIEWER"]);
+    useStore.setState({
+      myNamespaces: [
+        { namespace: "team-a", role: "admin", visibility: "private", description: "", joined_at: "", is_new: false },
+        { namespace: "team-b", role: "admin", visibility: "private", description: "", joined_at: "", is_new: false },
+      ],
+    });
+    const plan = {
+      reinstate: 1,
+      remove: 0,
+      truncated: false,
+      held: [{ memory_key: "metric/net_revenue/definition", suite: "finance", revision: 3 }],
+      held_total: 1,
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: unknown) => ({
+        ok: true,
+        json: async () => (String(url).includes("namespace.rollback") ? plan : { rows: [], workers: {} }),
+      })),
+    );
+    render(<Health />);
+    fireEvent.mouseDown(screen.getByRole("tab", { name: /Repairs/ }));
+    fireEvent.change(screen.getByLabelText("As of"), { target: { value: "2000-01-02T03:04" } });
+    fireEvent.click(screen.getByRole("button", { name: "Roll back" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("holds 1 of these memories");
+    act(() => useStore.setState({ identity: { org: "dev", namespace: "team-b", agent: "loom-ui" } }));
+    expect(screen.getByRole("tab", { name: /Repairs/ })).toHaveAttribute("aria-selected", "true");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     useStore.setState({ myNamespaces: null });
   });
 });
@@ -614,12 +1156,13 @@ describe("WorkersPanel count, times and failure", () => {
     last_duration_ms: 420,
     consecutive_failures: 0,
     last_pass_status: "ok",
+    state: "healthy",
   };
 
   it("counts the workers shown at the end of the toolbar, and shows the last pass as a list time", async () => {
-    respond({ workers: { embedding_worker: worker, dedup_worker: worker } });
+    respond({ workers: { embedding_worker: worker, erasure_recovery: worker } });
     render(<WorkersPanel />);
-    await waitFor(() => expect(screen.getByText("Memory indexing")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText("embedding_worker")).toBeInTheDocument());
     const bar = document.querySelector<HTMLElement>('[role="group"][aria-label="Workers status"]');
     expect(bar).toHaveTextContent("2 workers");
     expect(within(bar!).getByRole("button", { name: /Refresh/ })).toBeInTheDocument();
@@ -637,7 +1180,7 @@ describe("WorkersPanel count, times and failure", () => {
     expect(document.querySelector('[role="group"][aria-label="Workers status"]')).not.toHaveTextContent(/worker/);
     respond({ workers: { embedding_worker: worker } });
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-    await waitFor(() => expect(screen.getByText("Memory indexing")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText("embedding_worker")).toBeInTheDocument());
   });
 });
 

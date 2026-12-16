@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Collection
-from typing import Any, Literal
+from typing import Any, Final, Literal
+
+from server.memory.domain.record_identity import KEY_HEX
 
 SCHEMA_NAME = "decision"
 
@@ -22,8 +25,17 @@ SOURCE_CHANGED_TAG = "source-changed"
 # The tag on a decision recorded as proposed (put forward, not yet chosen or built); its
 # statement reads "Proposed ..." instead of "Decided ...".
 PROPOSED_TAG = "decision:proposed"
+# The tag on a decision read back from a merged pull request's description.
+PR_SOURCE_TAG: Final = "source-kind:pr_description"
 # A decision's stage: chosen, or put forward and not yet chosen or built.
 Stage = Literal["decided", "proposed"]
+# A decision's memory key: `record_identity.canonical_record_key` over category and scenario.
+DECISION_KEY: Final = re.compile(rf"{SCHEMA_NAME}:[0-9a-f]{{{KEY_HEX}}}")
+
+
+def is_decision_key(text: str) -> bool:
+    """Whether `text` is a decision key exactly, lower-case hex."""
+    return DECISION_KEY.fullmatch(text) is not None
 
 
 def is_decision(memory_type: str, tags: Collection[str]) -> bool:
@@ -93,5 +105,22 @@ SCHEMA_FIELDS: list[dict[str, Any]] = [
         "name": "success",
         "type": "boolean",
         "description": "Whether the realized outcome matched the intent.",
+    },
+    # Optional only from here on: `kind_records.ensure_kind_schema` adds these to a
+    # namespace's active schema, and a build that predates them writes records without them.
+    {
+        "name": "answered_via",
+        "type": "string",
+        "description": "How the answer came: dashboard, cli, in_session, mcp, agent_http or http.",
+    },
+    {
+        "name": "addressed_to",
+        "type": "string",
+        "description": "The person the question was for, human:…; empty when for anyone.",
+    },
+    {
+        "name": "question_id",
+        "type": "string",
+        "description": "The question task this decision answers.",
     },
 ]

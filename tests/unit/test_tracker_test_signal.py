@@ -443,7 +443,7 @@ def wired(monkeypatch):
 
     import server.auth.authz as authz
 
-    monkeypatch.setattr(authz, "row_in_scope", _ok)
+    monkeypatch.setattr(authz, "row_reach", _ok)
     return repo
 
 
@@ -740,3 +740,27 @@ def test_a_failed_baseline_read_leaves_a_storm_only_verdict_undecided() -> None:
     # no storm counted: the floor K changed nothing
     calm = {**infra, "storm_hours": 0, "baseline_unavailable": "breaker open"}
     assert tsig._storm_unread(feat, calm, th, ts.verdict(feat, 0, th)[0]) == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("named", [True, False])
+async def test_a_churn_namespace_whose_grant_could_not_be_read(
+    monkeypatch, wired, named: bool
+) -> None:
+    """Named, the namespace holds part of the answer: the request is the server's. The
+    deployment's default only enriches it: the leg is unavailable and noted, unnamed."""
+    import server.auth.authz as authz
+    from server.auth import fail_closed
+    from server.core import request_work
+    from server.observability import degradations
+
+    async def _unverified(org, ns, role=None):
+        return None
+
+    monkeypatch.setattr(authz, "row_reach", _unverified)
+    request_work.begin()
+    degradations.begin()
+    out = await tsig._code_namespace_authorized(ORG, "code-clickhouse" if named else "")
+    assert out == (ORG, "code-clickhouse", "unauthorized")
+    assert fail_closed.answered_unverified() is named
+    assert degradations.current() == ([] if named else ["identity: churn_unverified"])

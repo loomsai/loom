@@ -285,7 +285,9 @@ async def import_namespace(
     complete = await _read_shards(src, run, plan, live, shards=shards, cap=cap, result=result)
     if complete:
         cr.retirements(
-            plan, await repo.live_coverage_pairs(org, ns), await repo.live_coverage_files(org, ns)
+            plan,
+            await repo.live_test_pairs(org, ns, "coverage"),
+            await repo.live_coverage_files(org, ns),
         )
     _count(result, plan)
     if dry_run or not plan.pairs and not plan.files:

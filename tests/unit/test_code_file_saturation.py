@@ -7,7 +7,9 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+from server.code.app.search.state import CodeSearchResult, _SearchState
 from server.code.app.search.window import (
+    _order_window,
     _same_path_in_window,
     _saturate_files,
     _saturation_skip_reason,
@@ -61,6 +63,18 @@ def test_top_slot_never_moves_and_order_is_stable_on_ties() -> None:
     assert [u.unit_id for u in out[1:]] == [a2.unit_id, b.unit_id], "stable sort keeps fusion order"
 
 
+def test_the_first_units_keep_their_place_and_their_files_count_for_the_rest() -> None:
+    a1 = _u("src/A.cpp", 0.040, 10, "A::f")
+    a2 = _u("src/A.cpp", 0.038, 80, "A::g")
+    a3 = _u("src/A.cpp", 0.036, 200, "A::h")
+    b = _u("src/B.cpp", 0.030, 5, "B::x")
+    # a reranker put a2 ahead of a1: neither moves nor decays, though a1 scores higher
+    out, moved = _saturate_files([a2, a1, a3, b], 0.5, 4, 2)
+    assert [u.unit_id for u in out] == [a2.unit_id, a1.unit_id, b.unit_id, a3.unit_id]
+    assert [u.score for u in out] == [0.038, 0.040, 0.030, 0.009], "a3 is A's third unit"
+    assert moved == 2
+
+
 def test_window_counter_and_skip_reasons() -> None:
     ranked = [
         _u("src/A.cpp", 0.04),
@@ -85,6 +99,45 @@ def test_window_counter_and_skip_reasons() -> None:
     )
     assert (
         _saturation_skip_reason(route="hybrid", path_prefix="", query="how are parts merged") == ""
+    )
+    # a long report that mentions a test past its opening does not ask for tests
+    report = (
+        "Merges stop being scheduled after a part is moved to another disk. The selector "
+        "skips every part whose disk is not the default one, the queue stays empty and "
+        "the number of parts grows until inserts are throttled. Restarting the server "
+        "brings the merges back for a while. Seen with two disks in one volume and with "
+        "a tiered policy alike; the flaky integration test for moves shows it as well."
+    )
+    assert _saturation_skip_reason(route="hybrid", path_prefix="", query=report) == ""
+
+
+def test_inline_identifier_in_relevance_window_skips_saturation() -> None:
+    head = [_u("src/router.py", 0.04, symbol="pkg.router::RouterState::register_route")]
+    for query in (
+        "how does RouterState register a route",
+        "register_route name option duplicate route",
+        "what calls RouterState::register_route",
+    ):
+        assert (
+            _saturation_skip_reason(route="hybrid", path_prefix="", query=query, head=head)
+            == "named_symbol"
+        )
+
+
+def test_unmatched_identifier_or_plain_word_keeps_saturation() -> None:
+    head = [_u("src/router.py", 0.04, symbol="pkg.router::RouterState::register_route")]
+    for query in (
+        "how does MissingState register a route",
+        "how does RouterStateExtra register a route",
+        "how is router state registered",
+        "how is register routed",
+    ):
+        assert _saturation_skip_reason(route="hybrid", path_prefix="", query=query, head=head) == ""
+    assert (
+        _saturation_skip_reason(
+            route="hybrid", path_prefix="", query="how does RouterState register", head=[]
+        )
+        == ""
     )
 
 
@@ -187,3 +240,166 @@ def test_setting_turns_it_on_and_path_prefix_skips(monkeypatch: Any) -> None:
     assert [u.path for u in scoped.units] == ["src/A.cpp"] * 3
     monkeypatch.setattr(settings, "code_search_file_saturation", 0.0)
     assert "saturation" not in _run().score_explanation, "0 = off"
+
+
+def test_cursor_pool_keeps_the_served_order_after_file_saturation(monkeypatch: Any) -> None:
+    monkeypatch.setattr(settings, "code_search_file_saturation", 0.5)
+    monkeypatch.setattr(settings, "code_fusion_signals", False)
+    result = _run()
+    served = [unit.unit_id for unit in result.units]
+    continuation = [unit.unit_id for unit in result.pool[len(served) :]]
+
+    assert served == ["a1", "b1", "a2"]
+    assert continuation == ["a3"]
+    assert set(served).isdisjoint(continuation)
+    assert set(served + continuation) == {"a1", "a2", "a3", "b1"}
+
+
+def test_named_symbol_query_preserves_relevance_and_cursor_order(monkeypatch: Any) -> None:
+    from server.code.app.search import search
+
+    monkeypatch.setattr(settings, "code_search_file_saturation", 0.5)
+    monkeypatch.setattr(settings, "code_fusion_signals", False)
+    repo = _Repo()
+    repo.rows[0]["scope"] = "RouterState::register_route"
+    result = asyncio.run(
+        search(
+            repo,
+            "o",
+            "n",
+            query="how does register_route handle duplicate names",
+            top_k=3,
+            bodies="none",
+        )
+    )
+    assert [u.unit_id for u in result.units] == ["a1", "a2", "a3"]
+    assert [u.unit_id for u in result.pool] == ["a1", "a2", "a3", "b1"]
+    assert "saturation=skipped(named_symbol)" in result.score_explanation
+    assert "saturation_moved" not in result.retrieval_work
+
+
+def _reranked(monkeypatch: Any, order: str, **kw: Any) -> Any:
+    """The four units searched with a reranker that returns the units it reads in
+    `order`, each digit a position in what it was given."""
+    from server.code.app.search import search
+
+    async def model_order(
+        endpoint: str, query: str, units: list[Any], *, top: int, **k: Any
+    ) -> Any:
+        head = units[:top]
+        return [head[int(i)] for i in order] + units[top:], True
+
+    monkeypatch.setattr("server.code.app.search.rerank._rerank_units", model_order)
+    monkeypatch.setattr(settings, "code_search_file_saturation", 0.5)
+    monkeypatch.setattr(settings, "code_fusion_signals", False)
+    return asyncio.run(
+        search(_Repo(), "o", "n", query="how are parts merged", top_k=4, bodies="none", **kw)
+    )
+
+
+def test_a_reranked_page_is_served_in_the_rerankers_order(monkeypatch: Any) -> None:
+    # the reranker keeps A's three units ahead of B's, its second first, and changes no score
+    result = _reranked(monkeypatch, "1023", rerank_endpoint="builtin:x")
+    assert [u.unit_id for u in result.units] == ["a2", "a1", "a3", "b1"]
+    assert [u.unit_id for u in result.pool] == ["a2", "a1", "a3", "b1"]
+    assert result.units[0].score < result.units[1].score, "the scores are the fused ones"
+    # no unit is after the ones the reranker ordered: saturation has nothing to spread
+    assert "saturation_moved" not in result.retrieval_work
+    assert "saturation=skipped(reranked)" in result.score_explanation
+
+
+def test_units_after_the_reranked_ones_are_still_spread_across_files(monkeypatch: Any) -> None:
+    # the deployment's default reads two units and swaps them; a3, A's third unit, decays
+    # below b1 as it does without a reranker
+    monkeypatch.setattr(settings, "code_search_rerank_default", "builtin:x")
+    monkeypatch.setattr(settings, "code_search_rerank_kinds", "any")
+    monkeypatch.setattr(settings, "code_search_rerank_top", 2)
+    result = _reranked(monkeypatch, "10")
+    assert [u.unit_id for u in result.units] == ["a2", "a1", "b1", "a3"]
+    assert result.retrieval_work["saturation_moved"] == 2
+    assert "saturation=0.5(below_reranked)" in result.score_explanation
+
+
+def _n(name: str, score: float, *, fan_in: int = 0, symbol: str = "") -> CodeUnit:
+    path = f"src/{name[0].upper()}.cpp"
+    return CodeUnit(unit_id=name, path=path, score=score, symbol=symbol or name, fan_in=fan_in)
+
+
+def _window(
+    monkeypatch: Any, ranked: list[CodeUnit], reranked: str, *, top_k: int, **kw: Any
+) -> tuple[list[str], _SearchState]:
+    """`ranked` through the stages after the ranking, for a reranker that ordered the
+    units named in `reranked`."""
+    monkeypatch.setattr(settings, "code_search_file_saturation", 0.5)
+    st = _SearchState(
+        result=CodeSearchResult(route="hybrid"),
+        work={},
+        model="m",
+        scope=None,
+        constrained=False,
+        shape="hybrid",
+        legs_mode="hybrid",
+        run_lexical=True,
+        run_vector=True,
+        reranked=frozenset(reranked.split()),
+        history_units=kw.pop("history", []),
+    )
+    window = asyncio.run(
+        _order_window(
+            _Repo(),
+            "o",
+            "n",
+            st,
+            ranked,
+            query="how are parts merged",
+            top_k=top_k,
+            path_prefix="",
+            sort_by=kw.pop("sort_by", "score"),
+            min_fan_in=0,
+            exclude_unit_ids=None,
+        )
+    )
+    return [u.unit_id for u in window], st
+
+
+def test_the_fan_in_order_stands_up_to_the_last_reranked_unit(monkeypatch: Any) -> None:
+    # the reranker read a1, a2 and b1, and the caller's fan-in order scatters them
+    page = [
+        _n("a1", 0.9, fan_in=1),
+        _n("a2", 0.8, fan_in=5),
+        _n("b1", 0.7, fan_in=3),
+        _n("c1", 0.6, fan_in=9),
+        _n("a3", 0.5),
+        _n("d1", 0.4),
+    ]
+    ids, st = _window(monkeypatch, page, "a1 a2 b1", top_k=6, sort_by="fan_in")
+    # a1 is the last unit the reranker ordered; after it a3, A's third unit, decays below d1
+    assert ids == ["c1", "a2", "b1", "a1", "d1", "a3"]
+    assert st.fan_in_explain == "fan_in=0, sort_by=fan_in"
+    assert st.saturation_explain == "saturation=0.5(below_reranked)"
+
+
+def test_a_lifted_history_anchor_is_served_ahead_of_the_rerankers_order(monkeypatch: Any) -> None:
+    # the reranker put a2 ahead of a1; H is a file of the history section the page lacks
+    page = [_n("a2", 0.8), _n("a1", 0.9), _n("a3", 0.5), _n("b1", 0.4)]
+    ids, st = _window(monkeypatch, page, "a1 a2", top_k=4, history=[_n("h1", 0.0)])
+    assert ids == ["h1", "a2", "a1", "b1", "a3"]
+    assert st.history_section["anchored"] == [{"path": "src/H.cpp", "placed": "lifted"}]
+    assert st.saturation_explain == "saturation=0.5(below_reranked)"
+
+
+def test_a_page_with_no_unit_after_the_reranked_ones_skips_saturation(monkeypatch: Any) -> None:
+    # the reranker read five of six units, two of them chunks of one symbol: the
+    # diversity pass moves the second chunk behind b3, the unit the reranker never read
+    page = [
+        _n("a1", 0.9, symbol="A::f"),
+        _n("a2", 0.85, symbol="A::f"),
+        _n("b1", 0.8),
+        _n("b2", 0.7),
+        _n("c1", 0.6),
+        _n("b3", 0.5),
+    ]
+    ids, st = _window(monkeypatch, page, "a1 a2 b1 b2 c1", top_k=10)
+    assert ids == ["a1", "b1", "b2", "c1", "b3", "a2"]
+    assert st.saturation_explain == "saturation=skipped(reranked)"
+    assert "saturation_moved" not in st.work

@@ -10,7 +10,14 @@ from typing import Any
 
 from server.core.tag_sql import tag_predicate
 from server.memory.domain.search_types import SearchQuery
-from server.memory.domain.temporal_sql import as_of_predicate, status_predicate, tombstone_predicate
+from server.memory.domain.temporal_sql import served_status_sql
+
+
+def attested_copy_sql(alias: str = "e") -> str:
+    """A leg's narrowing under `reviewed_only`: the search copy's flag, which any live
+    attestation sets, a process's included. The review check decides; this only keeps
+    rows it would drop out of the scan. `alias=""` renders the bare column."""
+    return f"{alias}.verified = 1" if alias else "verified = 1"
 
 
 def _plane_enabled(q: SearchQuery, plane: str) -> bool:
@@ -47,42 +54,67 @@ def agent_or_shared_predicate(alias: str = "e") -> str:
     return f"({agent_col} = {{agent:String}} OR {scope_col} = 'shared')"
 
 
+def reads_whole_namespace(q: Any) -> bool:
+    """Whether a search reads every row of its namespace's scope: none of `_build_where`'s
+    sort-key predicates (agent, user_id, session_id, session_ids) applies. `q` is a
+    memory.search or memory.search_trace input after `pin_read_filters`, which drops a `-`
+    or empty user or session. A blank agent counts as whole, as memory.search reads every
+    agent for it. A new sort-key predicate in `_build_where` is added here too."""
+    if q.scope != "private" or agent_filter(q.agent):
+        return False
+    return q.user_id is None and q.session_id is None and not q.session_ids
+
+
 def _build_where(q: SearchQuery, *, ranked: bool = True) -> tuple[list[str], dict[str, Any]]:
     """The fact leg's WHERE over `loom.memory_embeddings AS e` and its params. `ranked`
     False leaves out what only ranking a vector needs (its model and dimension, the query
-    vector): the rows the leg would serve, whatever their vectors."""
-    replaying = q.as_of is not None
+    vector): the rows the leg would serve, whatever their vectors. With `q.as_of_set` the
+    WHERE is the identity, the vector's model and the semi-join on that set."""
     vector = ("e.embedding_model = {model:String}", "e.embedding_dim > 0") if ranked else ()
+    identity = ["e.org = {org:String}", "e.namespace = {ns:String}", "e.scope = {scope:String}"]
+    params: dict[str, Any] = {"org": q.org, "ns": q.namespace, "scope": q.scope}
+    if ranked:
+        params.update(model=q.embedding_model, q=q.query_vec, top_k=int(q.top_k))
+    if q.as_of_set is not None:
+        # A search at another time: the set names each head then by its content hash, so
+        # a stored vector ranks only while it is the vector of that text. The set has
+        # applied the request's filters and the state of then; no test of today's row
+        # stands beside it. A row with no hash matches nothing.
+        heads, set_params = q.as_of_set
+        semi_join = (
+            "e.content_sha256 != '' AND (e.agent, e.user_id, e.session_id, e.memory_key,"
+            f" e.content_sha256) IN ({heads})"
+        )
+        return [*identity, *vector, semi_join], {**set_params, **params}
     where = [
-        "e.org = {org:String}",
-        "e.namespace = {ns:String}",
-        "e.scope = {scope:String}",
+        *identity,
         *vector,
-        # Deleted rows are gone — except under knowledge_time replay, where a
-        # row deleted AFTER the anchor was still known at the anchor.
-        tombstone_predicate(q.as_of_basis, alias="e", replaying=replaying),
+        "e.tombstoned_at IS NULL",
         # TTL drop; NULL = no expiry.
         "(e.expires_at IS NULL OR e.expires_at > now())",
         # Stated validity window: a fact whose own end date has
         # passed ("on antibiotics until the 14th", "worked at Acme until 2024")
-        # is not current. Under as_of the valid_time predicate below owns the
-        # window instead, so a closed interval stays readable at a date inside
-        # it. NULL = open interval.
-        *(() if replaying else ("(e.valid_to IS NULL OR e.valid_to > now())",)),
-        # Exclude superseded / rejected by default; knowledge_time replay
-        # re-admits a row superseded after the anchor (server/temporal_sql).
-        status_predicate(
-            q.as_of_basis,
+        # is not current. NULL = open interval.
+        "(e.valid_to IS NULL OR e.valid_to > now())",
+        # Exclude superseded / rejected by default.
+        served_status_sql(
             alias="e",
-            replaying=replaying,
             include_duplicates=bool(getattr(q, "include_duplicates", False)),
             include_superseded=bool(getattr(q, "include_superseded", False)),
             include_proposed=bool(getattr(q, "include_proposed", False)),
         ),
     ]
-    params: dict[str, Any] = {"org": q.org, "ns": q.namespace, "scope": q.scope}
-    if ranked:
-        params.update(model=q.embedding_model, q=q.query_vec, top_k=int(q.top_k))
+    if q.reviewed_only:
+        where.append(attested_copy_sql("e"))
+    # A copy's created_at is its embed time, never earlier than the head's first write:
+    # it may narrow `since`, but under `until` an undated row revised or re-embedded after
+    # the bound would fall out. `date_window` dates that row by its head.
+    if q.since is not None:
+        where.append("ifNull(e.valid_at, e.created_at) >= {since:DateTime}")
+        params["since"] = q.since
+    if q.until is not None:
+        where.append("(e.valid_at IS NULL OR e.valid_at <= {until:DateTime})")
+        params["until"] = q.until
     # Private is per-agent; shared rows carry sentinel agent='_shared', so the
     # scope filter alone is right for shared reads. Wildcard `*` AND the `-`
     # identity sentinel (the default when no agent is set) both drop the
@@ -127,20 +159,6 @@ def _build_where(q: SearchQuery, *, ranked: bool = True) -> tuple[list[str], dic
     if q.run_id is not None:
         where.append("e.run_id = {run_id:String}")
         params["run_id"] = q.run_id
-    if q.as_of is not None:
-        # Both axes come from server/temporal_sql so every leg agrees:
-        # knowledge_time = written by T and not retired/deleted by T;
-        # valid_time = valid_at, else the event date (temporal_anchor), else
-        # the ingest clock — OR-form so the created_at prune stays fast.
-        where.append(
-            as_of_predicate(
-                q.as_of_basis,
-                alias="e",
-                invalid_col="invalid_at",
-                tomb_col="tombstoned_at",
-            )
-        )
-        params["as_of"] = q.as_of
     if q.category and not q.category_soft:
         # Hard-filter to memory_keys linked to a category with this name;
         # subquery resolves name → id then joins through memory_categories.

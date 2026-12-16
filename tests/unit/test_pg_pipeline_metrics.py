@@ -43,7 +43,7 @@ def _fake_completion(
 ) -> list[tuple[float, dict[str, str]]]:
     from contextlib import asynccontextmanager
 
-    from server.core import pg
+    from server.core import pg, write_stamps
     from server.memory.store import pg_memory
 
     lag = _Instrument()
@@ -59,13 +59,15 @@ def _fake_completion(
 
     @asynccontextmanager
     async def transaction() -> Any:
-        yield _Conn()
+        with write_stamps.collecting():  # a clear notes its namespaces' stamps
+            yield _Conn()
         if not commits:
             raise pg.PostgresUnavailableError("the commit failed")
 
     monkeypatch.setattr(pg, "transaction", transaction)
+    locked = [{"org": "o", "namespace": "n", **r} for r in locked]
     try:
-        asyncio.run(pg_memory.complete([("o", "n", 1)], pg_memory.SEARCH_DOC))
+        asyncio.run(pg_memory.complete([("o", "n", 1)], pg_memory.SEARCH_DOC, tokens=[2]))
     except pg.PostgresUnavailableError:
         assert not commits
     return lag.points
@@ -121,14 +123,14 @@ def test_the_barrier_records_a_wait_only_when_something_was_behind(
     monkeypatch.setattr(pg_pipeline, "_search_wait", waits)
     monkeypatch.setattr(pg, "enabled", lambda: True)
 
-    async def unsearchable(org: str, namespaces: Any, owed: int) -> dict[str, int]:
-        return behind
+    async def unsearchable(org: str, namespaces: Any, owed: int, **_: Any) -> Any:
+        return pg_memory.Barrier(behind)
 
     async def wait(*a: Any, **k: Any) -> None:
         if raises:
             raise ProjectionBehindError("behind")
 
-    monkeypatch.setattr(pg_memory, "unsearchable_through", unsearchable)
+    monkeypatch.setattr(pg_memory, "barrier", unsearchable)
     monkeypatch.setattr(pg_validation, "wait_searchable", wait)
     from server.observability import genai
 
@@ -146,20 +148,24 @@ def test_the_barrier_records_a_wait_only_when_something_was_behind(
     assert all(p[1]["loom.operation"] == "memory.search" for p in waits.points)
 
 
-def test_the_error_code_goes_on_the_request_counter_only(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_error_code_goes_on_the_error_counter_only(monkeypatch: pytest.MonkeyPatch) -> None:
     from server.observability import otel
 
-    counter, duration = _Instrument(), _Instrument()
+    counter, duration, errors = _Instrument(), _Instrument(), _Instrument()
     monkeypatch.setattr(otel, "_request_counter", counter)
     monkeypatch.setattr(otel, "_request_duration", duration)
+    monkeypatch.setattr(otel, "_request_errors", errors)
     otel.record_op(
         "memory.search",
-        namespace="n",
-        success=False,
+        transport="http",
+        slo_class="search",
+        status_class="server",
         duration_ms=3.0,
+        budget_ms=200,
         error_code="PROJECTION_BEHIND",
     )
-    assert counter.points[0][1]["loom.error_code"] == "PROJECTION_BEHIND"
+    assert errors.points[0][1]["loom.error_code"] == "PROJECTION_BEHIND"
+    assert "loom.error_code" not in counter.points[0][1]
     assert "loom.error_code" not in duration.points[0][1]
 
 
@@ -223,7 +229,14 @@ def test_the_backlog_gauges_export_this_process_s_fresh_readings_only(
             gauges[name] = callbacks[0]
 
     # `register` sets the module's instruments: put them back after.
-    for name in ("_search_wait", "_projection_lag", "_inserts", "_insert_rows"):
+    for name in (
+        "_search_wait",
+        "_projection_lag",
+        "_inserts",
+        "_insert_rows",
+        "_confirm",
+        "_confirm_budget",
+    ):
         monkeypatch.setattr(pg_pipeline, name, None)
     clock = ManualClock(t=1000.0)
     monkeypatch.setattr(pg_pipeline, "time", clock)
@@ -236,6 +249,70 @@ def test_the_backlog_gauges_export_this_process_s_fresh_readings_only(
     assert [len(gauges[n](None)) for n in names] == [2, 1, 1]
     clock.advance(121)
     assert [len(gauges[n](None)) for n in names] == [0, 0, 0]
+    # Each lane's last sweep of the unconfirmed markers, under the same rule: the markers
+    # its shares held, and the oldest of them.
+    monkeypatch.setattr(pg_pipeline, "_unconfirmed", {})
+    markers = ("loom.pg.unconfirmed_markers", "loom.pg.unconfirmed_oldest_age_s")
+    assert [len(gauges[n](None)) for n in markers] == [0, 0]
+    pg_pipeline.set_unconfirmed(0, 0, None)
+    assert [[o.value for o in gauges[n](None)] for n in markers] == [[0], []]
+    pg_pipeline.set_unconfirmed(1, 3, 2.5)
+    pg_pipeline.set_unconfirmed(2, 4, 7.0)
+    assert [[o.value for o in gauges[n](None)] for n in markers] == [[7], [7.0]]
+    clock.advance(121)
+    assert [len(gauges[n](None)) for n in markers] == [0, 0]
+
+
+def test_the_publication_alert_gauges_export_fresh_readings_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The memory backlog's isolated count, each lane check and the journal worker's
+    reading, under the same two-export-period rule."""
+    gauges: dict[str, Any] = {}
+
+    class _Meter:
+        def create_histogram(self, **kw: Any) -> Any:
+            return _Instrument()
+
+        create_counter = create_histogram
+
+        def create_observable_gauge(self, *, name: str, callbacks: list[Any], **kw: Any) -> None:
+            gauges[name] = callbacks[0]
+
+    for name in (
+        "_search_wait",
+        "_projection_lag",
+        "_inserts",
+        "_insert_rows",
+        "_confirm",
+        "_confirm_budget",
+    ):
+        monkeypatch.setattr(pg_pipeline, name, None)
+    clock = ManualClock(t=1000.0)
+    monkeypatch.setattr(pg_pipeline, "time", clock)
+    monkeypatch.setattr(settings, "otel_metrics_export_interval_s", 60)
+    for store in ("_readings", "_lane_checks", "_journal"):
+        monkeypatch.setattr(pg_pipeline, store, {})
+    pg_pipeline.register(_Meter())
+    names = (
+        "loom.pg.isolated_deliveries",
+        "loom.pg.publish_lane_unheld_s",
+        "loom.pg.sync_standbys_dropped",
+        "loom.pg.journal_ahead_s",
+        "loom.pg.journal_past_horizon_s",
+    )
+
+    def values() -> list[list[float]]:
+        return [[o.value for o in gauges[n](None)] for n in names]
+
+    assert values() == [[]] * 5
+    pg_pipeline.set_backlog("audit_outbox", pg_pipeline.Backlog(1, 0, 2.0))
+    pg_pipeline.set_backlog("memory", pg_pipeline.Backlog(9, 0, 1.0, isolated=4))
+    pg_pipeline.set_lane_check(pg_pipeline.LaneCheck(21.0, True))
+    pg_pipeline.set_journal(pg_pipeline.Journal(90_000.0, None))
+    assert values() == [[4], [21.0], [1.0], [90_000.0], []]
+    clock.advance(121)
+    assert values() == [[]] * 5
 
 
 def test_a_backlog_read_that_fails_is_logged_and_not_raised(
@@ -267,23 +344,37 @@ def test_a_backlog_read_that_fails_is_logged_and_not_raised(
 def test_an_mcp_failure_counts_under_the_code_it_answers(
     monkeypatch: pytest.MonkeyPatch, error: Exception, code: str
 ) -> None:
-    """The code its answer carries: a refusal's, a named 5xx's, or INTERNAL_ERROR."""
-    from server.observability import otel
+    """The code its answer carries: a refusal's, a named 5xx's, or INTERNAL_ERROR. The
+    row's code is the one the request metrics count."""
     from server.transport import mcp_outcome
 
     seen: list[dict[str, Any]] = []
-    monkeypatch.setattr(otel, "record_op", lambda *a, **k: seen.append(k))
-    monkeypatch.setattr(mcp_outcome, "_emit_mcp_event", lambda *a, **k: None)
+    monkeypatch.setattr(mcp_outcome, "_emit_mcp_event", lambda *a, **k: seen.append(k))
 
     class _Op:
         name = "memory.delete"
         idempotent = True
+        read_only = False
 
     mcp_outcome._handler_failed(
         error, 9, "loom_memory_delete", _Op(), {}, None, None, "rid", None, rl_ns="n", elapsed_ms=3
     )
-    (call,) = [k for k in seen if k.get("success") is False]
-    assert call["transport"] == "mcp" and call["error_code"] == code
+    (call,) = seen
+    assert call["success"] is False and call["error_code"] == code
+
+
+def test_the_memory_backlog_counts_the_owed_deliveries_sent_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server.core import pg
+    from server.memory.store import pg_memory
+
+    async def fetchrow(sql: str, *args: Any) -> dict[str, Any]:
+        assert "WHERE NOT settled AND lease_until < 'infinity' AND isolate LIMIT $1" in sql
+        return {"pending": 9, "parked": 1, "oldest": 3.0, "isolated": 6}
+
+    monkeypatch.setattr(pg, "fetchrow", fetchrow)
+    assert asyncio.run(pg_memory.backlog(5)) == pg_pipeline.Backlog(5, 1, 3.0, True, 5)
 
 
 @pytest.mark.parametrize("counted, reported, capped", [(3, 3, False), (4, 4, False), (5, 4, True)])

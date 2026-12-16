@@ -19,6 +19,14 @@ row was never written. A failed re-read serves the old entry while it is
 younger than `jwt_revocation_max_stale_seconds`, the bound a token check
 already lives with, and refuses (503) past it; an entry a watermark move has
 since superseded is never served so, whoever that write was for.
+
+Under the Postgres authority the watermark is `loom.cache_generations`
+(`server/core/pg_generations.py`), which each web process hears on its listen
+session (`server/core/pg_listen.py`). A write whose rows are Postgres heads
+records its changes in its own transaction (`writing`); one whose rows are in
+ClickHouse calls `changed` after its write. Either way this process drops the
+change's entries once the commit has returned, so a read in between cannot keep
+the rows from before it.
 """
 
 from __future__ import annotations
@@ -28,8 +36,8 @@ import functools
 import itertools
 import logging
 import time
-from collections import OrderedDict, defaultdict
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+from collections import defaultdict
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Hashable, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -38,15 +46,20 @@ from typing import Any
 from server.core import readiness
 from server.core.errors import BackendUnavailableError
 from server.core.grant_sql import GRANT_RANK_SQL, LIVE_GRANT, VERIFIED_EMAIL_SQL
+from server.core.logging_config import log_value
 from server.core.principals import has_aliases
+from server.core.ttl_cache import TtlCache
 from server.settings import settings
 
 log = logging.getLogger(__name__)
 
-_MAX_ENTRIES = 10_000
-
 # The kinds of change the watermark counts apart: what each one drops.
 GRANTS, GROUPS, COLLECTIONS = "grants", "groups", "collections"
+# The registry's kind (Postgres only): its notices name a namespace, which goes to the
+# registry caches' hooks (`on_namespace`) instead of moving the org's mark.
+NAMESPACES = "namespaces"
+# The kinds whose change also moves the org's policy, as `changed` does on every call.
+_POLICY_KINDS = frozenset({GRANTS, GROUPS, COLLECTIONS})
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,11 +81,22 @@ class GrantMap:
 _Key = tuple[str, str]
 # (when stored, monotonic; the mark when its read began; the value)
 _Entry = tuple[float, int | None, Any]
+
+
+def _kept_s() -> float:
+    """How long an entry is held: served for grant_cache_ttl_seconds, and until
+    jwt_revocation_max_stale_seconds it may stand in for a failed re-read."""
+    return max(settings.grant_cache_ttl_seconds, settings.jwt_revocation_max_stale_seconds)
+
+
 # Each subject's grants, keyed (org, lowered subject).
-_entries: OrderedDict[_Key, _Entry] = OrderedDict()
+_entries: TtlCache[_Key, _Entry] = TtlCache(_kept_s, name="auth.grants", maxsize=10_000)
 # The org values the watermark tracks (`org_value`): the collection tree
 # (COLLECTIONS) and the group members (GROUPS), keyed (org, kind) as the marks are.
-_org_values: OrderedDict[_Key, _Entry] = OrderedDict()
+# Served for grant_cache_ttl_seconds and never in place of a failed read, so kept as long.
+_org_values: TtlCache[_Key, _Entry] = TtlCache(
+    lambda: settings.grant_cache_ttl_seconds, name="auth.org_values", maxsize=10_000
+)
 # The read in flight per key of each, and the mark when it began.
 _Loading = dict[_Key, tuple[asyncio.Task[Any], int | None]]
 _loading: _Loading = {}
@@ -90,16 +114,13 @@ async def grant_map(org: str, subject: str) -> GrantMap:
     writes = _writes(org, GRANTS)
     hit = _entries.get(key)
     if hit is not None and _served(hit, writes):
-        _entries.move_to_end(key)
         served: GrantMap = hit[2]
         return served
     # Only an entry the TTL aged may stand in for a failed read, not one a
     # watermark move superseded; while the watermark is stale, one read at the
     # last mark seen still may (no move since was seen).
     current = hit if hit is not None and _may_stand_in(hit, (org, GRANTS), writes) else None
-    loaded: GrantMap = await _shared_load(
-        _loading, key, writes, lambda: _load(key, current, writes)
-    )
+    loaded: GrantMap = await shared_load(_loading, key, writes, lambda: _load(key, current, writes))
     return loaded
 
 
@@ -111,10 +132,9 @@ async def org_value[T](kind: str, org: str, load: Callable[[str], Awaitable[T]])
     writes = _writes(org, kind)
     hit = _org_values.get(key)
     if hit is not None and _served(hit, writes):
-        _org_values.move_to_end(key)
         served: T = hit[2]
         return served
-    loaded: T = await _shared_load(
+    loaded: T = await shared_load(
         _org_loading, key, writes, lambda: _load_org_value(key, load, writes)
     )
     return loaded
@@ -125,8 +145,11 @@ def _served(hit: _Entry, writes: int | None) -> bool:
     return hit[1] == writes and time.monotonic() - hit[0] < settings.grant_cache_ttl_seconds
 
 
-async def _shared_load(
-    loading: _Loading, key: _Key, writes: int | None, start: Callable[[], Awaitable[Any]]
+async def shared_load[K: Hashable](
+    loading: dict[K, tuple[asyncio.Task[Any], int | None]],
+    key: K,
+    writes: int | None,
+    start: Callable[[], Coroutine[Any, Any, Any]],
 ) -> Any:
     """One read per key at a time. A request joins the read in flight when it
     began at the mark the request reads at; a stale watermark (a negative mark)
@@ -137,14 +160,19 @@ async def _shared_load(
     if pending is not None and (pending[1] == writes or (_unread(writes) and _unread(pending[1]))):
         task = pending[0]
     else:
-        task = asyncio.ensure_future(start())
+        from server.core.ch import shared_context
+
+        # shared: the read runs outside the starter's best-effort block
+        task = asyncio.get_running_loop().create_task(start(), context=shared_context())
         loading[key] = (task, writes)
         _running.add(task)
         task.add_done_callback(functools.partial(_loaded, loading, key))
     return await asyncio.shield(task)
 
 
-def _loaded(loading: _Loading, key: _Key, task: asyncio.Task[Any]) -> None:
+def _loaded[K: Hashable](
+    loading: dict[K, tuple[asyncio.Task[Any], int | None]], key: K, task: asyncio.Task[Any]
+) -> None:
     _running.discard(task)
     if loading.get(key, (None, None))[0] is task:
         del loading[key]
@@ -152,11 +180,8 @@ def _loaded(loading: _Loading, key: _Key, task: asyncio.Task[Any]) -> None:
         task.exception()  # read here, so a failure nobody awaited is not logged as lost
 
 
-def _keep(entries: OrderedDict[_Key, _Entry], key: _Key, writes: int | None, value: Any) -> None:
-    entries[key] = (time.monotonic(), writes, value)
-    entries.move_to_end(key)
-    while len(entries) > _MAX_ENTRIES:
-        entries.popitem(last=False)
+def _keep(entries: TtlCache[_Key, _Entry], key: _Key, writes: int | None, value: Any) -> None:
+    entries.put(key, (time.monotonic(), writes, value), fresh_s=settings.grant_cache_ttl_seconds)
 
 
 def _may_stand_in(hit: _Entry, mark: _Key, writes: int | None) -> bool:
@@ -185,13 +210,15 @@ def invalidate(org: str, subjects: Iterable[str] | None = None, *, kind: str = G
     `changed` also tells every other process."""
     _generation[(org, kind)] += 1
     if kind != GRANTS:
-        _org_values.pop((org, kind), None)
+        _org_values.pop((org, kind))
         _org_loading.pop((org, kind), None)
         return
     lowered = None if subjects is None else {s.lower() for s in subjects}
-    for key, entry in list(_entries.items()):
-        if key[0] == org and (lowered is None or lowered & (entry[2].spellings | {key[1]})):
-            del _entries[key]
+    _entries.pop_where(
+        lambda key, entry: (
+            key[0] == org and (lowered is None or bool(lowered & (entry[2].spellings | {key[1]})))
+        )
+    )
     for key in [k for k in _loading if k[0] == org]:
         del _loading[key]
 
@@ -209,10 +236,16 @@ async def announced(
 
 
 async def changed(org: str, subjects: Iterable[str] | None = None, *, kind: str = GRANTS) -> None:
-    """A change of `kind` in `org` was written (a grant, a group, the tree):
-    drop it here at once, and move the org's watermark of `kind` so every other
-    process drops it at its next poll. A watermark row that is never written
-    leaves the change to the TTL."""
+    """A change of `kind` in `org` was written (a grant, a group, the tree): drop it here
+    (under Postgres, once its bump transaction ends), and move the org's watermark of `kind`
+    so every other process drops it: an `acl_versions` row each process polls, or under
+    Postgres a generation bump it hears. A watermark that is never written leaves the change
+    to the TTL."""
+    from server.core import pg
+
+    if pg.enabled():
+        await _changed_in_postgres(org, subjects, kind)
+        return
     invalidate(org, subjects, kind=kind)
     from server.core.ch import get_client
 
@@ -224,11 +257,107 @@ async def changed(org: str, subjects: Iterable[str] | None = None, *, kind: str 
             settings={"async_insert": 0, "wait_for_async_insert": 1, "insert_deduplicate": 0},
         )
     except Exception as e:  # noqa: BLE001 — the grant write landed; the TTL bounds it elsewhere
-        log.warning("grant cache: watermark for org %s not written: %s", org, e)
-    from server.core import pg
+        log.warning(
+            "grant cache: watermark for org %s not written: %s", log_value(org), log_value(e)
+        )
 
-    # Who may read which peer changed: a write admitted before it starts over.
-    await pg.bump_policy(org)
+
+async def _changed_in_postgres(org: str, subjects: Iterable[str] | None, kind: str) -> None:
+    """Bump the org's generation of `kind` and the org's policy in one transaction, so a
+    memory write admitted under the old grants starts over. Drop the change here once the
+    transaction ends, even when it fails (the write it follows may have landed), and notify
+    after a commit."""
+    from server.core import pg, pg_generations
+
+    try:
+        async with pg.transaction() as conn:
+            notices = await pg_generations.bump(conn, org, [kind])
+            await pg.bump_policy_in(conn, org)
+    finally:
+        invalidate(org, subjects, kind=kind)
+    await pg_generations.notify(notices)
+
+
+@dataclass(frozen=True, slots=True)
+class _Change:
+    org: str
+    subjects: frozenset[str] | None
+    kind: str
+    namespace: str
+
+
+@dataclass(slots=True)
+class Writing:
+    """One `writing` transaction: its connection, and the changes its block records."""
+
+    conn: Any
+    changes: list[_Change]
+
+    def changing(
+        self,
+        org: str,
+        subjects: Iterable[str] | None = None,
+        *,
+        kind: str = GRANTS,
+        namespace: str = "",
+    ) -> None:
+        """Record a change of `kind` in `org`: for GRANTS the spellings it wrote (every one
+        with None), for NAMESPACES the namespace it wrote ('' for none)."""
+        spellings = None if subjects is None else frozenset(subjects)
+        self.changes.append(_Change(org, spellings, kind, namespace))
+
+
+@asynccontextmanager
+async def writing() -> AsyncIterator[Writing]:
+    """A Postgres transaction whose block writes head rows these caches read and records
+    each change (`Writing.changing`). Its tail bumps the generations, then the policy last,
+    since every memory commit of the org waits on that lock. Once the commit returns, or
+    fails with an unknown outcome, this process drops the changes; only a commit sends the
+    notices."""
+    from server.core import pg, pg_generations
+
+    changes: list[_Change] = []
+    notices: list[str] = []
+    try:
+        async with pg.transaction() as conn:
+            yield Writing(conn, changes)
+            notices = await _bump(conn, changes)
+    except BaseException as e:
+        if pg.may_have_committed(e):
+            _drop(changes)
+        raise
+    _drop(changes)
+    await pg_generations.notify(notices)
+
+
+async def _bump(conn: Any, changes: list[_Change]) -> list[str]:
+    """Bump every org's generations, sorted by org, then the policy of each org with a
+    grant, group or tree change: one lock order for every such transaction."""
+    from server.core import pg, pg_generations
+
+    notices = []
+    policies = []
+    for org in sorted({c.org for c in changes}):
+        mine = [c for c in changes if c.org == org]
+        kinds = {c.kind for c in mine}
+        # A notice names one namespace; a change of several names none, which drops the
+        # org's registry snapshots whole in every process.
+        names = {c.namespace for c in mine if c.kind == NAMESPACES}
+        namespace = names.pop() if len(names) == 1 else ""
+        notices += await pg_generations.bump(conn, org, kinds, namespace)
+        if kinds & _POLICY_KINDS:
+            policies.append(org)
+    for org in policies:
+        await pg.bump_policy_in(conn, org)
+    return notices
+
+
+def _drop(changes: list[_Change]) -> None:
+    for c in changes:
+        if c.kind == NAMESPACES:
+            _namespace_changed(c.org, c.namespace or None)
+        else:
+            invalidate(c.org, c.subjects, kind=c.kind)
 
 
 def watermark_row(org: str, kind: str = GRANTS) -> dict[str, Any]:
@@ -314,6 +443,72 @@ async def poll() -> None:
         return
     _warned.discard("poll")
     _polled_at = time.monotonic()
+
+
+# Under Postgres the listener (`server/core/pg_listen.py`) keeps the marks, and `_seen`
+# holds each (org, kind)'s generation.
+_namespace_hooks: list[Callable[[str, str | None], None]] = []
+
+
+def on_namespace(hook: Callable[[str, str | None], None]) -> None:
+    """Call `hook(org, namespace)` when a change of that registry row is heard, and
+    `hook(org, None)` when the org's registry moved in a way that names no row (a whole
+    read found its generation moved, or a notice was missed): a cache of the org's rows
+    drops that row, or the whole org."""
+    _namespace_hooks.append(hook)
+
+
+def _namespace_changed(org: str, namespace: str | None) -> None:
+    for hook in _namespace_hooks:
+        try:
+            hook(org, namespace)
+        except Exception as e:  # noqa: BLE001 — one cache's hook must not stop the others
+            log.warning("grant cache: a registry hook failed: %s", log_value(e))
+
+
+def watch() -> None:
+    """Keep marks from now on (`_writes`), before the first read has landed."""
+    global _watching
+    _watching = True
+
+
+def heard() -> None:
+    """The listener heard from Postgres: a notice, a ping's answer or a whole read."""
+    global _polled_at
+    watch()
+    _polled_at = time.monotonic()
+
+
+def generations_read(rows: Iterable[tuple[str, str, int]]) -> None:
+    """Every generation, read at once: move the mark of each (org, kind) whose
+    generation is not the one last seen."""
+    for org, kind, generation in rows:
+        if _seen.get((org, kind)) != generation:
+            _move((org, kind), generation)
+
+
+def generation_heard(org: str, kind: str, generation: int, namespace: str = "") -> None:
+    """A notice: a generation above the one last seen moves the mark, and a late one
+    moves nothing. A registry notice that names a namespace goes to the hooks instead
+    and only raises the generation seen, unless it skips one (a notice missed, or two
+    out of order), which moves the mark. Generation 0 names a row and counts nothing."""
+    mark = (org, kind)
+    seen = _seen.get(mark, 0)
+    if kind == NAMESPACES and namespace:
+        if generation > seen + 1:
+            _move(mark, generation)
+        elif generation > seen:
+            _seen[mark] = generation
+        _namespace_changed(org, namespace)
+    elif generation > seen:
+        _move(mark, generation)
+
+
+def _move(mark: tuple[str, str], generation: int) -> None:
+    _seen[mark] = generation
+    _marks[mark] = _marks.get(mark, 0) + 1
+    if mark[1] == NAMESPACES:
+        _namespace_changed(mark[0], None)
 
 
 def readiness_check() -> readiness.CheckResult:

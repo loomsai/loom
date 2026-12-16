@@ -70,6 +70,10 @@ def test_contextvar_round_trip() -> None:
 
 def test_transport_reads_the_header_and_applies_it_after_the_defaults() -> None:
     assert 'request.headers.get("x-loom-code-scope")' in inspect.getsource(mcp_auth)
+    # the same per-request path publishes a plugin connection's tool loading
+    assert 'set_tool_loading(request.headers.get("x-loom-tool-loading"))' in inspect.getsource(
+        mcp_auth
+    )
     src = inspect.getsource(mcp_call)
     body = src.split("async def _call_tool(", 1)[1]
     defaults_at = body.index("defaults = await _caller_defaults(auth, client_name)")

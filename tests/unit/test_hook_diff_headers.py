@@ -1,6 +1,7 @@
 """The code-plane hooks send `diffHeaders(diff)` in place of the whole diff; the
-server must read the same ranges and function names from it as from the whole
-diff (`_parse_unified_diff_full`), with no changed line in what is sent."""
+server must read the same ranges, function names and old-side changed lines from it
+as from the whole zero-context diff (`_parse_unified_diff_full`), with no changed
+line in what is sent."""
 
 from __future__ import annotations
 
@@ -31,7 +32,7 @@ HEADS = [
     "template <typename T, typename = std::enable_if_t<std::is_integral_v<T>>> void f(T x)",
     "const handler = function handler(req)",
     "public: void g(int)",
-    # the server's splitlines ends the line at \x85, so neither side names `h`
+    # a hunk header's context ends at \x85 on both sides, so neither names `h`
     "void\x85h(int)",
     "    if (ready) {",
     "public:",
@@ -80,8 +81,16 @@ def _headers(diff: str, home: Path) -> str:
 def test_the_server_reads_the_same_ranges_and_names(tmp_path: Path) -> None:
     diff = _diff()
     sent = _headers(diff, tmp_path)
-    assert _parse_unified_diff_full(sent) == _parse_unified_diff_full(diff)
-    ranges, names = _parse_unified_diff_full(sent)
+    ranges, names, changes = _parse_unified_diff_full(sent)
+    # the same ranges, names and changes; only the whole diff's hunks carry their lines
+    whole = _parse_unified_diff_full(diff)
+    assert (ranges, names) == whole[:2]
+    assert changes == {
+        p: [h._replace(blocks=(), old_lines=()) for h in hs] for p, hs in whole[2].items()
+    }
+    # the first hunk replaces old line 10, the new file's hunk inserts at its top
+    assert changes["src/a.cpp"][0].removed == ((10, 10),)
+    assert [ins.after for ins in changes["n.py"][0].inserted] == [0]
     assert {
         "PrivateKey::verify",
         "Foo::bar",

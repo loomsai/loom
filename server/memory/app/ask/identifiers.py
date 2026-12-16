@@ -7,6 +7,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from typing import Any
 
 from server.memory.api.models_search import _MemorySearchHit
@@ -18,6 +19,7 @@ from server.memory.app.ask.question_shapes import (
 from server.memory.app.ask.result import _is_chunk_hit
 from server.memory.domain.search_types import row_identity
 from server.memory.domain.sensitivity import HELD_MARGIN, without_high
+from server.observability import degradations
 
 logger = logging.getLogger(__name__)
 
@@ -135,21 +137,29 @@ async def _mention_window_chunks(search_input: Any, question: str, ranked: list[
             from server.embedding import get_embedder
 
             qvec = list(await get_embedder().embed(question))
-        except Exception:  # noqa: BLE001 — length order is the fallback
+        except Exception as exc:  # noqa: BLE001 — length order is the fallback
+            degradations.partial("memory.ask", "mention_ranking_dropped", exc)
             qvec = []
-        rows = await _plain_chunks(
-            memory_repo.find_chunks_by_session_date,
-            org=getattr(search_input, "org", ""),
-            namespace=getattr(search_input, "namespace", ""),
-            start_date=lo.isoformat(),
-            end_date=hi.isoformat(),
-            limit=_n,
-            query_embedding=qvec or None,
-            scope=getattr(search_input, "scope", "private"),
-            agent=getattr(search_input, "agent", "*"),
-            user_id=getattr(search_input, "user_id", None),
-        )
+        from server.core import tenant_slots
+
+        # A read of chunk vectors in distance order, on the request's scan slot; with no
+        # question vector it reads in length order and scans none.
+        org = getattr(search_input, "org", "")
+        with tenant_slots.vector_scan(org) if qvec else nullcontext():
+            rows = await _plain_chunks(
+                memory_repo.find_chunks_by_session_date,
+                org=org,
+                namespace=getattr(search_input, "namespace", ""),
+                start_date=lo.isoformat(),
+                end_date=hi.isoformat(),
+                limit=_n,
+                query_embedding=qvec or None,
+                scope=getattr(search_input, "scope", "private"),
+                agent=getattr(search_input, "agent", "*"),
+                user_id=getattr(search_input, "user_id", None),
+            )
     except Exception as e:  # noqa: BLE001 — additive, never fatal
+        degradations.partial("memory.ask", "mention_window_dropped", e)
         logger.debug("mention-window chunks skipped: %s", e)
         return []
 
@@ -173,7 +183,8 @@ async def _mention_window_chunks(search_input: Any, question: str, ranked: list[
                     valid_at=str(r.get("valid_at") or "")[:19],
                 )
             )
-        except Exception:  # noqa: BLE001 — skip a row that won't validate
+        except Exception as exc:  # noqa: BLE001 — skip a row that won't validate
+            degradations.partial("memory.ask", "mention_chunk_dropped", exc)
             continue
     return out
 
@@ -276,8 +287,8 @@ def _injectable_identifiers(query_text: str) -> list[str]:
             if len(t) >= 5 and t.lower() not in seen:
                 seen.add(t.lower())
                 out.append(t)
-    except Exception:  # noqa: BLE001 — injection is additive; the shapes above still apply
-        pass
+    except Exception as exc:  # noqa: BLE001 — injection is additive; the shapes above still apply
+        degradations.partial("memory.ask", "identifiers_dropped", exc)
     # Symbols, file names and quoted phrases.
     for t in _technical_identifiers(query_text or ""):
         if t.lower() not in seen:
@@ -349,6 +360,7 @@ async def _chase_identifiers(
         try:
             rows = await _inject_identifier_memories(search_input, idents, have + added)
         except Exception as e:  # noqa: BLE001 — additive, never fatal
+            degradations.partial("memory.ask", "identifier_chase_cut", e)
             logger.debug("identifier chase stopped: %s", e)
             break
         walked += 1
@@ -472,6 +484,7 @@ async def _read_decisive_chunks(
             markers=list(_DECISIVE_MARKERS),
         )
     except Exception as e:  # noqa: BLE001 — additive
+        degradations.partial("memory.ask", "decisive_chunks_dropped", e)
         logger.debug("decisive chunk injection failed: %s", e)
         return []
 
@@ -519,8 +532,44 @@ async def _read_latest_word(
             order="recency",
         )
     except Exception as e:  # noqa: BLE001 — additive
+        degradations.partial("memory.ask", "latest_word_dropped", e)
         logger.debug("recent identifier injection failed: %s", e)
     return rows
+
+
+def _injected_hits(rows: list[Any], ranked: list[Any]) -> list[Any]:
+    """The rows `ranked` does not hold yet as hits, deduped by key: a fact at rank 1.0 and a
+    chunk just under it."""
+    have = {getattr(h, "memory_key", "") for h in ranked}
+    out: list[Any] = []
+    for r in rows:
+        k = str(r.get("memory_key") or "")
+        if not k or k in have:
+            continue
+        have.add(k)
+        try:
+            hit = _MemorySearchHit(
+                memory_key=k,
+                memory_type=str(r.get("memory_type") or "semantic"),
+                content_excerpt=str(r.get("content_excerpt") or ""),
+                distance=0.0 if not k.startswith("chunk:") else 0.05,
+                similarity=1.0 if not k.startswith("chunk:") else 0.95,
+                # Injected chunks rank just under the injected facts.
+                rank_score=1.0 if not k.startswith("chunk:") else 0.95,
+                source="chunk" if k.startswith("chunk:") else "fact",
+                # The fact's own clock (valid_at), not the ingest wall-clock:
+                # the latest-statement verifier compares this against the
+                # `[user @ ...]` turn stamps in chunks, and created_at is
+                # always later than every turn.
+                valid_at=str(r.get("valid_at") or r.get("created_at") or "")[:19],
+                version=int(r.get("version") or 0),
+            )
+        except Exception as exc:  # noqa: BLE001 — skip a row that won't validate
+            degradations.partial("memory.ask", "identifier_rows_dropped", exc)
+            continue
+        hit._row_identity = row_identity(r)  # the row read (none for a chunk), for the authority
+        out.append(hit)
+    return out
 
 
 async def _inject_identifier_memories(
@@ -550,110 +599,92 @@ async def _inject_identifier_memories(
             q = getattr(search_input, "query", "") or ""
             if q:
                 qvec = list(await get_embedder().embed(q))
-        except Exception:  # noqa: BLE001 — relevance ranking is best-effort
+        except Exception as err:  # noqa: BLE001 — relevance ranking is best-effort
+            degradations.partial("embedder", "identifier_ranking_dropped", err)
             qvec = []
-        # A fresh namespace's rows may sit on a replica this query has not seen
-        # yet (SharedMergeTree): the main leg read with sequential
-        # consistency, and this exact-substring read feeds the same answer — a
-        # miss here is 'the option was never stated'.
-        from contextlib import nullcontext
-
+        from server.core import tenant_slots
         from server.core.ch import sequential_reads
         from server.observability.otel import traced as _traced
 
-        # The injection reads are the ask path's largest read (about 45% of
-        # ask bytes on a production workload), so they get a span and a counter.
+        # The injection reads are the ask path's largest read (about 45% of ask bytes on a
+        # production workload), so they get a span and a counter. Ordered by a question
+        # vector they scan memory vectors, so those run on the request's scan slot: admitted
+        # by the ask's search, they are not refused. The latest-word read goes by recency.
         with (
             _traced("ch.query.identifier_injection", identifiers=len(idents)),
+            # A fresh namespace's rows may sit on a replica this query has not seen yet
+            # (SharedMergeTree): the main leg read with sequential consistency, and this
+            # exact-substring read feeds the same answer — a miss here is 'the option was
+            # never stated'.
             sequential_reads() if memory_repo.read_your_writes_enabled() else nullcontext(),
         ):
-            # An exact identifier gets its own read. The fetch
-            # OR-s its identifiers, orders by cosine and takes eight, so one
-            # broad co-identifier ("GitHub") fills the eight with rows that
-            # never name the number. Salient identifiers (numbers, @handles)
-            # and the other shapes are fetched as separate groups.
-            from server.settings import settings as _lim_settings
+            with (
+                tenant_slots.vector_scan(getattr(search_input, "org", ""))
+                if qvec
+                else nullcontext()
+            ):
+                # An exact identifier gets its own read. The fetch OR-s its identifiers,
+                # orders by cosine and takes eight, so one broad co-identifier ("GitHub")
+                # fills the eight with rows that never name the number. Salient identifiers
+                # (numbers, @handles) and the other shapes are fetched as separate groups.
+                from server.settings import settings as _lim_settings
 
-            _fact_limit, _chunk_limit = _injection_limits(
-                getattr(search_input, "query", "") or "",
-                8,
-                int(_lim_settings.memory_ask_identifier_inject_chunks),
-                int(_lim_settings.memory_ask_identifier_inject_set_facts),
-            )
-            rows: list[Any] = []
-            for _group in _identifier_groups(idents):
-                _got = await memory_repo.find_by_identifier(
-                    org=getattr(search_input, "org", ""),
-                    namespace=getattr(search_input, "namespace", ""),
-                    identifiers=_group,
-                    limit=_fact_limit,
-                    query_embedding=qvec or None,
-                    case_insensitive=case_insensitive,
-                    # Identity eligibility must match the main retrieval leg — else the
-                    # injected rows (prepended to synthesis at rank 1.0) can carry another
-                    # agent's/user's private or expired memories on a shared namespace.
-                    scope=getattr(search_input, "scope", "private"),
-                    agent=getattr(search_input, "agent", "*"),
-                    user_id=getattr(search_input, "user_id", None),
+                _fact_limit, _chunk_limit = _injection_limits(
+                    getattr(search_input, "query", "") or "",
+                    8,
+                    int(_lim_settings.memory_ask_identifier_inject_chunks),
+                    int(_lim_settings.memory_ask_identifier_inject_set_facts),
                 )
-                rows = list(rows) + list(_got or [])
-            # The same exact-substring read over verbatim chunks.
-
-            _n_chunks = _chunk_limit
-            if _n_chunks > 0:
-                try:
-                    rows = list(rows) + await _plain_chunks(
-                        memory_repo.find_chunks_by_identifier,
+                rows: list[Any] = []
+                for _group in _identifier_groups(idents):
+                    _got = await memory_repo.find_by_identifier(
                         org=getattr(search_input, "org", ""),
                         namespace=getattr(search_input, "namespace", ""),
-                        identifiers=idents,
-                        limit=_n_chunks,
+                        identifiers=_group,
+                        limit=_fact_limit,
                         query_embedding=qvec or None,
                         case_insensitive=case_insensitive,
+                        # Identity eligibility must match the main retrieval leg — else the
+                        # injected rows (prepended to synthesis at rank 1.0) can carry
+                        # another agent's/user's private or expired memories on a shared
+                        # namespace.
                         scope=getattr(search_input, "scope", "private"),
                         agent=getattr(search_input, "agent", "*"),
                         user_id=getattr(search_input, "user_id", None),
                     )
-                except Exception as e:  # noqa: BLE001 — chunks are additive too
-                    logger.debug("identifier chunk injection failed: %s", e)
-            rows = list(rows) + await _read_decisive_chunks(
-                search_input, idents, qvec, case_insensitive, _lim_settings
-            )
+                    rows = list(rows) + list(_got or [])
+                # The same exact-substring read over verbatim chunks.
+
+                _n_chunks = _chunk_limit
+                if _n_chunks > 0:
+                    try:
+                        rows = list(rows) + await _plain_chunks(
+                            memory_repo.find_chunks_by_identifier,
+                            org=getattr(search_input, "org", ""),
+                            namespace=getattr(search_input, "namespace", ""),
+                            identifiers=idents,
+                            limit=_n_chunks,
+                            query_embedding=qvec or None,
+                            case_insensitive=case_insensitive,
+                            scope=getattr(search_input, "scope", "private"),
+                            agent=getattr(search_input, "agent", "*"),
+                            user_id=getattr(search_input, "user_id", None),
+                        )
+                    except Exception as e:  # noqa: BLE001 — chunks are additive too
+                        degradations.partial("memory.ask", "identifier_chunks_dropped", e)
+                        logger.debug("identifier chunk injection failed: %s", e)
+                rows = list(rows) + await _read_decisive_chunks(
+                    search_input, idents, qvec, case_insensitive, _lim_settings
+                )
             rows = list(rows) + await _read_latest_word(
                 search_input, idents, case_insensitive, _lim_settings
             )
     except Exception as e:  # noqa: BLE001 — additive, never fatal
+        degradations.partial("memory.ask", "identifier_rows_dropped", e)
         logger.debug("identifier injection failed: %s", e)
         return []
 
-    have = {getattr(h, "memory_key", "") for h in ranked}
-    out: list[Any] = []
-    for r in rows:
-        k = str(r.get("memory_key") or "")
-        if not k or k in have:
-            continue
-        have.add(k)
-        try:
-            hit = _MemorySearchHit(
-                memory_key=k,
-                memory_type=str(r.get("memory_type") or "semantic"),
-                content_excerpt=str(r.get("content_excerpt") or ""),
-                distance=0.0 if not k.startswith("chunk:") else 0.05,
-                similarity=1.0 if not k.startswith("chunk:") else 0.95,
-                # Injected chunks rank just under the injected facts.
-                rank_score=1.0 if not k.startswith("chunk:") else 0.95,
-                source="chunk" if k.startswith("chunk:") else "fact",
-                # The fact's own clock (valid_at), not the ingest wall-clock:
-                # the latest-statement verifier compares this against the
-                # `[user @ ...]` turn stamps in chunks, and created_at is
-                # always later than every turn.
-                valid_at=str(r.get("valid_at") or r.get("created_at") or "")[:19],
-                version=int(r.get("version") or 0),
-            )
-        except Exception:  # noqa: BLE001 — skip a row that won't validate
-            continue
-        hit._row_identity = row_identity(r)  # the row read (none for a chunk), for the authority
-        out.append(hit)
+    out = _injected_hits(rows, ranked)
     try:
         from server.core import request_work as _rw
 

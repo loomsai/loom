@@ -12,21 +12,11 @@ from typing import Any
 from server.code.store.index.base import CodeRepoBase
 from server.code.store.index.sql import _batched
 
+# `coverage_rows_for` reads coverage rows for at most this many paths.
+COVERAGE_ROW_PATHS = 50
+
 
 class CoverageMixin(CodeRepoBase):
-    async def live_coverage_pairs(self, org: str, ns: str) -> set[tuple[str, str]]:
-        """Every live (src_path, test_path) `coverage` row of the namespace —
-        what the next import tombstones when its run no longer has the pair."""
-        rows = await self._ch.query_all(
-            """
-            SELECT src_path, test_path FROM loom.code_test_map FINAL
-            WHERE org = {org:String} AND namespace = {ns:String}
-              AND method = 'coverage' AND tombstoned_at IS NULL
-            """,
-            {"org": org, "ns": ns},
-        )
-        return {(str(r["src_path"]), str(r["test_path"])) for r in rows}
-
     async def live_coverage_files(self, org: str, ns: str) -> set[str]:
         """Every live `code_coverage_files` path of the namespace."""
         rows = await self._ch.query_all(
@@ -40,13 +30,15 @@ class CoverageMixin(CodeRepoBase):
 
     async def coverage_rows_for(
         self, org: str, ns: str, paths: list[str], *, limit: int = 2000
-    ) -> list[dict[str, Any]]:
-        """The `coverage` test-map rows of the first 50 `paths`, most specific
-        first (the order total): the claim filters them by the subject's span,
-        so it reads them all rather than the flat strongest page."""
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Return the most specific coverage rows first and whether a read bound was reached.
+
+        The result can be incomplete when there are more than `COVERAGE_ROW_PATHS` paths
+        or when the query returns `limit` rows.
+        """
         if not paths:
-            return []
-        return await self._ch.query_all(
+            return [], False
+        rows = await self._ch.query_all(
             """
             SELECT src_path, test_path, confidence, evidence
             FROM loom.code_test_map FINAL
@@ -56,8 +48,9 @@ class CoverageMixin(CodeRepoBase):
             ORDER BY confidence DESC, src_path, test_path
             LIMIT {limit:UInt32}
             """,
-            {"org": org, "ns": ns, "paths": paths[:50], "limit": limit},
+            {"org": org, "ns": ns, "paths": paths[:COVERAGE_ROW_PATHS], "limit": limit},
         )
+        return rows, len(paths) > COVERAGE_ROW_PATHS or len(rows) >= limit
 
     async def coverage_files_for(
         self, org: str, ns: str, paths: list[str]

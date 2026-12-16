@@ -256,3 +256,20 @@ async def test_mentor_brief_is_off_by_default(monkeypatch: pytest.MonkeyPatch) -
     await a.call("memory.search", query="q")
     await a.close()
     assert [p for p, _ in seen] == ["/v1/memory.search"]
+
+
+async def test_a_category_register_answer_without_written_is_not_a_checked_write() -> None:
+    """A server that does not check `if_match_sha256` answers without `written`: the
+    helper and the generated client hand that answer on with no `written` key."""
+    unchecked = {"category_id": "c", "embedded": True, "ignored_args": ["if_match_sha256"]}
+    a, t = _agent(unchecked)
+    helped = await a.namespaces.register_category("billing", if_match_sha256="absent")
+    typed = await a.client.namespace.register_category(
+        {"name": "billing", "if_match_sha256": "absent"}
+    )
+    assert [body["if_match_sha256"] for _, body, _ in t.calls] == ["absent", "absent"]
+    assert helped == unchecked and typed == unchecked
+    assert "written" not in helped and "written" not in typed
+    a, _ = _agent({"category_id": "c", "embedded": True, "written": True})
+    checked = await a.client.namespace.register_category({"name": "billing"})
+    assert checked["written"] is True

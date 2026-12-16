@@ -176,3 +176,44 @@ async def test_a_read_of_every_copy_flags_which_are_searchable() -> None:
     )
     rows = await store.every_copy("o", "ns", source_tag("drive"), ch=ch)
     assert {r["file_id"]: r["searchable"] for r in rows} == {"cut": "", "relisted": "1"}
+
+
+def _slack_row(name: str, metadata: dict[str, object]) -> str:
+    meta = json.dumps({"ingested_from": name, "source_revision": "r1", **metadata})
+    return (
+        "INSERT INTO loom.documents (org, namespace, source_uri, content, tags,"
+        " metadata, version, actor) VALUES ('o', 'ns',"
+        f" 'slack://T1/C1/{name}', 'x', ['{source_tag('drive')}'], '{meta}', 1,"
+        f" '{SYNC_WORKER_ACTOR}')"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_slack_copy_reads_back_its_counts_and_keys() -> None:
+    slack = {
+        "source_message_count": 3,
+        "source_reply_count": 2,
+        "source_last_message_ts": "1733234600.000200",
+        "source_first_message_at": "2026-12-03T14:02:00+00:00",
+        "source_listing_sha256": "ab" * 32,
+    }
+    ch = LocalCH(
+        ddl("documents"),
+        "SET enable_quantized_codec = 1",
+        ddl("chunks"),
+        ddl("chunk_supersessions"),
+        _slack_row("thread", slack),
+        _row("angle", DOCS["angle"]),
+    )
+    for rows in (
+        await store.source_revisions("o", "ns", source_tag("drive"), searchable_only=False, ch=ch),
+        await store.every_copy("o", "ns", source_tag("drive"), ch=ch),
+    ):
+        by_id = {r["file_id"]: r for r in rows}
+        thread, doc = by_id["thread"], by_id["angle"]
+        assert (thread["message_count"], thread["reply_count"]) == ("3", "2")
+        assert thread["last_message_ts"] == "1733234600.000200"
+        assert thread["first_message_at"] == slack["source_first_message_at"]
+        assert thread["listing_sha256"] == "ab" * 32
+        keys = ("message_count", "reply_count", "last_message_ts", "first_message_at")
+        assert [doc[k] for k in (*keys, "listing_sha256")] == ["0", "0", "", "", ""]

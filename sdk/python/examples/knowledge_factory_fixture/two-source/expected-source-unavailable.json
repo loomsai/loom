@@ -1,0 +1,1158 @@
+{
+  "metrics-glossary": {
+    "mode": "deterministic",
+    "status": "passed",
+    "qualified": null,
+    "case": "two-source",
+    "transport": "http",
+    "stages_selected": [],
+    "run": {
+      "id": "<id>",
+      "marker": "<marker>",
+      "base_url": "<base_url>",
+      "org": "<org>",
+      "team_namespace": "<team_namespace>",
+      "reporter_namespace": "<reporter_namespace>",
+      "subjects": {
+        "reviewer": "kf-reviewer",
+        "curator": "sa:kf-curator",
+        "reporter": "sa:kf-reporter"
+      },
+      "collections": ["<collections>", "<collections>", "<collections>"]
+    },
+    "stages": [
+      {
+        "stage": "preflight",
+        "status": "passed",
+        "misses": []
+      },
+      {
+        "stage": "setup",
+        "status": "passed",
+        "sources": [
+          {
+            "name": "metrics-glossary",
+            "namespace": "<namespace>",
+            "delivered": false,
+            "doc_id": null,
+            "revision": null
+          },
+          {
+            "name": "reporting-procedures",
+            "namespace": "<namespace>",
+            "delivered": true,
+            "doc_id": "<doc_id>",
+            "revision": "<revision>"
+          },
+          {
+            "name": "hr-private",
+            "namespace": "<namespace>",
+            "delivered": true,
+            "doc_id": "<doc_id>",
+            "revision": "<revision>"
+          }
+        ],
+        "source_unavailable": "metrics-glossary"
+      },
+      {
+        "stage": "report_run",
+        "status": "passed",
+        "run_id": "<run_id>",
+        "question": "weekly-report",
+        "searched": ["metrics-glossary", "reporting-procedures"],
+        "parts": [
+          {
+            "part": "definition",
+            "state": "no_evidence"
+          },
+          {
+            "part": "threshold",
+            "state": "cited",
+            "collection": "reporting-procedures",
+            "document": "weekly-report-rule",
+            "revision": "<revision>"
+          }
+        ],
+        "receipts": [
+          {
+            "collection": "reporting-procedures",
+            "document": "weekly-report-rule",
+            "revision": "<revision>",
+            "read": "run.reliance"
+          }
+        ],
+        "outside_audience": {
+          "collection": "hr-private",
+          "hits": 0,
+          "receipts": 0
+        }
+      },
+      {
+        "stage": "wider_reply",
+        "status": "passed",
+        "run_id": "<run_id>",
+        "question": "weekly-report-wider",
+        "searched": ["metrics-glossary", "reporting-procedures", "hr-private"],
+        "parts": [
+          {
+            "part": "definition",
+            "state": "no_evidence"
+          },
+          {
+            "part": "threshold",
+            "state": "cited",
+            "collection": "reporting-procedures",
+            "document": "weekly-report-rule",
+            "revision": "<revision>"
+          },
+          {
+            "part": "staffing",
+            "state": "cited",
+            "collection": "hr-private",
+            "document": "staffing-note",
+            "revision": "<revision>"
+          }
+        ],
+        "receipts": [
+          {
+            "collection": "reporting-procedures",
+            "document": "weekly-report-rule",
+            "revision": "<revision>",
+            "read": "run.reliance"
+          },
+          {
+            "collection": "hr-private",
+            "document": "staffing-note",
+            "revision": "<revision>",
+            "read": "run.reliance"
+          }
+        ],
+        "third_collection": {
+          "citations": 1,
+          "receipts": 1
+        },
+        "first_reply_unchanged": true
+      }
+    ],
+    "runs": {
+      "report_run": {
+        "run_id": "<run_id>"
+      },
+      "wider_reply": {
+        "run_id": "<run_id>"
+      }
+    },
+    "reach": { "role": "reporter" },
+    "links": [],
+    "observations": {},
+    "coverage": {
+      "run_1": {
+        "kind": "stage",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "report": {
+        "kind": "stage",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "investigation": {
+        "kind": "stage",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "review": {
+        "kind": "stage",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "publication": {
+        "kind": "stage",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "run_2": {
+        "kind": "stage",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "evidence": {
+        "kind": "stage",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "control_question": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "curation_pass": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "revision_receipts": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "repeated_report": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "interrupted_pass_retry": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "stale_source_refusal": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "duplicate_publication_guard": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "real_agent_run": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "--case correction"
+      },
+      "mcp_path": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "--case correction"
+      },
+      "two_source_report": {
+        "kind": "criterion",
+        "exercised": true,
+        "gates_qualified": false
+      },
+      "review_policy": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "--case correction"
+      },
+      "revoked_access": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "--case two-source --stage revoked-access"
+      },
+      "revision_outcomes": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "--case correction"
+      },
+      "recurrence": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "--case correction"
+      },
+      "skills": {
+        "kind": "extension",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "--case correction"
+      },
+      "stewardship": {
+        "kind": "extension",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "--case correction"
+      },
+      "source_schema_check": {
+        "kind": "extension",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "registered_database_source"
+      },
+      "required_suite": {
+        "kind": "extension",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "--case correction"
+      },
+      "audience": {
+        "kind": "extension",
+        "exercised": true,
+        "gates_qualified": false
+      },
+      "disputes": {
+        "kind": "extension",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "--case dispute"
+      },
+      "use_guidance": {
+        "kind": "extension",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "--case correction"
+      }
+    },
+    "checks": [
+      {
+        "name": "curator_definitions_list_refused",
+        "stage": "preflight",
+        "passed": true,
+        "detail": "403 AUTH_INSUFFICIENT",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "reporter_definitions_list_refused",
+        "stage": "preflight",
+        "passed": true,
+        "detail": "403 AUTH_INSUFFICIENT",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "preflight_found_no_miss",
+        "stage": "preflight",
+        "passed": true,
+        "detail": "0 miss(es)",
+        "request_id": ""
+      },
+      {
+        "name": "reporter_namespace_registered_with_the_marker",
+        "stage": "setup",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "reporter_holds_the_only_grant_on_its_namespace",
+        "stage": "setup",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "curator_reporter_namespace_refused",
+        "stage": "setup",
+        "passed": true,
+        "detail": "403 AUTH_INSUFFICIENT",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "reviewer_namespace_registered_with_the_marker",
+        "stage": "setup",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "metrics_glossary_collection_created_with_the_marker",
+        "stage": "setup",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "metrics_glossary_reader_granted_viewer",
+        "stage": "setup",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "reporting_procedures_collection_created_with_the_marker",
+        "stage": "setup",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "reporting_procedures_document_loaded",
+        "stage": "setup",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "reporting_procedures_reader_granted_viewer",
+        "stage": "setup",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "hr_private_collection_created_with_the_marker",
+        "stage": "setup",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "hr_private_document_loaded",
+        "stage": "setup",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "hr_private_reader_granted_viewer",
+        "stage": "setup",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "reader_lists_the_three_collections",
+        "stage": "setup",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "reader_reads_each_document",
+        "stage": "setup",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "run_opened_in_the_team_namespace",
+        "stage": "report_run",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "audience_collections_listed",
+        "stage": "report_run",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "no_hit_outside_the_audience",
+        "stage": "report_run",
+        "passed": true,
+        "detail": "0 hit(s)",
+        "request_id": ""
+      },
+      {
+        "name": "part_definition_no_evidence",
+        "stage": "report_run",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "part_threshold_cited",
+        "stage": "report_run",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "report_names_nothing_of_the_third_collection",
+        "stage": "report_run",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "run_completed_with_the_report",
+        "stage": "report_run",
+        "passed": true,
+        "detail": "",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "each_cited_revision_is_listed_under_its_collection",
+        "stage": "report_run",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "no_receipt_outside_the_audience",
+        "stage": "report_run",
+        "passed": true,
+        "detail": "0 receipts",
+        "request_id": ""
+      },
+      {
+        "name": "wider_run_opened_in_the_team_namespace",
+        "stage": "wider_reply",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "wider_audience_collections_listed",
+        "stage": "wider_reply",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "wider_no_hit_outside_the_audience",
+        "stage": "wider_reply",
+        "passed": true,
+        "detail": "0 hit(s)",
+        "request_id": ""
+      },
+      {
+        "name": "wider_part_definition_no_evidence",
+        "stage": "wider_reply",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "wider_part_threshold_cited",
+        "stage": "wider_reply",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "wider_part_staffing_cited",
+        "stage": "wider_reply",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "wider_run_completed_with_the_report",
+        "stage": "wider_reply",
+        "passed": true,
+        "detail": "",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "wider_each_cited_revision_is_listed_under_its_collection",
+        "stage": "wider_reply",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "wider_reply_cites_the_third_collection_once",
+        "stage": "wider_reply",
+        "passed": true,
+        "detail": "1 citation, 1 receipt",
+        "request_id": ""
+      },
+      {
+        "name": "first_reply_unchanged_by_the_wider_one",
+        "stage": "wider_reply",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "first_run_receipts_unchanged_by_the_wider_one",
+        "stage": "wider_reply",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      }
+    ],
+    "ids": {},
+    "cleanup": "not_run"
+  },
+  "reporting-procedures": {
+    "mode": "deterministic",
+    "status": "passed",
+    "qualified": null,
+    "case": "two-source",
+    "transport": "http",
+    "stages_selected": [],
+    "run": {
+      "id": "<id>",
+      "marker": "<marker>",
+      "base_url": "<base_url>",
+      "org": "<org>",
+      "team_namespace": "<team_namespace>",
+      "reporter_namespace": "<reporter_namespace>",
+      "subjects": {
+        "reviewer": "kf-reviewer",
+        "curator": "sa:kf-curator",
+        "reporter": "sa:kf-reporter"
+      },
+      "collections": ["<collections>", "<collections>", "<collections>"]
+    },
+    "stages": [
+      {
+        "stage": "preflight",
+        "status": "passed",
+        "misses": []
+      },
+      {
+        "stage": "setup",
+        "status": "passed",
+        "sources": [
+          {
+            "name": "metrics-glossary",
+            "namespace": "<namespace>",
+            "delivered": true,
+            "doc_id": "<doc_id>",
+            "revision": "<revision>"
+          },
+          {
+            "name": "reporting-procedures",
+            "namespace": "<namespace>",
+            "delivered": false,
+            "doc_id": null,
+            "revision": null
+          },
+          {
+            "name": "hr-private",
+            "namespace": "<namespace>",
+            "delivered": true,
+            "doc_id": "<doc_id>",
+            "revision": "<revision>"
+          }
+        ],
+        "source_unavailable": "reporting-procedures"
+      },
+      {
+        "stage": "report_run",
+        "status": "passed",
+        "run_id": "<run_id>",
+        "question": "weekly-report",
+        "searched": ["metrics-glossary", "reporting-procedures"],
+        "parts": [
+          {
+            "part": "definition",
+            "state": "cited",
+            "collection": "metrics-glossary",
+            "document": "active-account-definition",
+            "revision": "<revision>"
+          },
+          {
+            "part": "threshold",
+            "state": "no_evidence"
+          }
+        ],
+        "receipts": [
+          {
+            "collection": "metrics-glossary",
+            "document": "active-account-definition",
+            "revision": "<revision>",
+            "read": "run.reliance"
+          }
+        ],
+        "outside_audience": {
+          "collection": "hr-private",
+          "hits": 0,
+          "receipts": 0
+        }
+      },
+      {
+        "stage": "wider_reply",
+        "status": "passed",
+        "run_id": "<run_id>",
+        "question": "weekly-report-wider",
+        "searched": ["metrics-glossary", "reporting-procedures", "hr-private"],
+        "parts": [
+          {
+            "part": "definition",
+            "state": "cited",
+            "collection": "metrics-glossary",
+            "document": "active-account-definition",
+            "revision": "<revision>"
+          },
+          {
+            "part": "threshold",
+            "state": "no_evidence"
+          },
+          {
+            "part": "staffing",
+            "state": "cited",
+            "collection": "hr-private",
+            "document": "staffing-note",
+            "revision": "<revision>"
+          }
+        ],
+        "receipts": [
+          {
+            "collection": "metrics-glossary",
+            "document": "active-account-definition",
+            "revision": "<revision>",
+            "read": "run.reliance"
+          },
+          {
+            "collection": "hr-private",
+            "document": "staffing-note",
+            "revision": "<revision>",
+            "read": "run.reliance"
+          }
+        ],
+        "third_collection": {
+          "citations": 1,
+          "receipts": 1
+        },
+        "first_reply_unchanged": true
+      }
+    ],
+    "runs": {
+      "report_run": {
+        "run_id": "<run_id>"
+      },
+      "wider_reply": {
+        "run_id": "<run_id>"
+      }
+    },
+    "reach": { "role": "reporter" },
+    "links": [],
+    "observations": {},
+    "coverage": {
+      "run_1": {
+        "kind": "stage",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "report": {
+        "kind": "stage",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "investigation": {
+        "kind": "stage",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "review": {
+        "kind": "stage",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "publication": {
+        "kind": "stage",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "run_2": {
+        "kind": "stage",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "evidence": {
+        "kind": "stage",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "control_question": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "curation_pass": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "revision_receipts": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "repeated_report": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "interrupted_pass_retry": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "stale_source_refusal": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "duplicate_publication_guard": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": true,
+        "needs": "--case correction"
+      },
+      "real_agent_run": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "--case correction"
+      },
+      "mcp_path": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "--case correction"
+      },
+      "two_source_report": {
+        "kind": "criterion",
+        "exercised": true,
+        "gates_qualified": false
+      },
+      "review_policy": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "--case correction"
+      },
+      "revoked_access": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "--case two-source --stage revoked-access"
+      },
+      "revision_outcomes": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "--case correction"
+      },
+      "recurrence": {
+        "kind": "criterion",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "--case correction"
+      },
+      "skills": {
+        "kind": "extension",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "--case correction"
+      },
+      "stewardship": {
+        "kind": "extension",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "--case correction"
+      },
+      "source_schema_check": {
+        "kind": "extension",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "registered_database_source"
+      },
+      "required_suite": {
+        "kind": "extension",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "--case correction"
+      },
+      "audience": {
+        "kind": "extension",
+        "exercised": true,
+        "gates_qualified": false
+      },
+      "disputes": {
+        "kind": "extension",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "--case dispute"
+      },
+      "use_guidance": {
+        "kind": "extension",
+        "exercised": false,
+        "gates_qualified": false,
+        "needs": "--case correction"
+      }
+    },
+    "checks": [
+      {
+        "name": "curator_definitions_list_refused",
+        "stage": "preflight",
+        "passed": true,
+        "detail": "403 AUTH_INSUFFICIENT",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "reporter_definitions_list_refused",
+        "stage": "preflight",
+        "passed": true,
+        "detail": "403 AUTH_INSUFFICIENT",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "preflight_found_no_miss",
+        "stage": "preflight",
+        "passed": true,
+        "detail": "0 miss(es)",
+        "request_id": ""
+      },
+      {
+        "name": "reporter_namespace_registered_with_the_marker",
+        "stage": "setup",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "reporter_holds_the_only_grant_on_its_namespace",
+        "stage": "setup",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "curator_reporter_namespace_refused",
+        "stage": "setup",
+        "passed": true,
+        "detail": "403 AUTH_INSUFFICIENT",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "reviewer_namespace_registered_with_the_marker",
+        "stage": "setup",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "metrics_glossary_collection_created_with_the_marker",
+        "stage": "setup",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "metrics_glossary_document_loaded",
+        "stage": "setup",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "metrics_glossary_reader_granted_viewer",
+        "stage": "setup",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "reporting_procedures_collection_created_with_the_marker",
+        "stage": "setup",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "reporting_procedures_reader_granted_viewer",
+        "stage": "setup",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "hr_private_collection_created_with_the_marker",
+        "stage": "setup",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "hr_private_document_loaded",
+        "stage": "setup",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "hr_private_reader_granted_viewer",
+        "stage": "setup",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "reader_lists_the_three_collections",
+        "stage": "setup",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "reader_reads_each_document",
+        "stage": "setup",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "run_opened_in_the_team_namespace",
+        "stage": "report_run",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "audience_collections_listed",
+        "stage": "report_run",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "no_hit_outside_the_audience",
+        "stage": "report_run",
+        "passed": true,
+        "detail": "0 hit(s)",
+        "request_id": ""
+      },
+      {
+        "name": "part_definition_cited",
+        "stage": "report_run",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "part_threshold_no_evidence",
+        "stage": "report_run",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "report_names_nothing_of_the_third_collection",
+        "stage": "report_run",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "run_completed_with_the_report",
+        "stage": "report_run",
+        "passed": true,
+        "detail": "",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "each_cited_revision_is_listed_under_its_collection",
+        "stage": "report_run",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "no_receipt_outside_the_audience",
+        "stage": "report_run",
+        "passed": true,
+        "detail": "0 receipts",
+        "request_id": ""
+      },
+      {
+        "name": "wider_run_opened_in_the_team_namespace",
+        "stage": "wider_reply",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "wider_audience_collections_listed",
+        "stage": "wider_reply",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "wider_no_hit_outside_the_audience",
+        "stage": "wider_reply",
+        "passed": true,
+        "detail": "0 hit(s)",
+        "request_id": ""
+      },
+      {
+        "name": "wider_part_definition_cited",
+        "stage": "wider_reply",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "wider_part_threshold_no_evidence",
+        "stage": "wider_reply",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "wider_part_staffing_cited",
+        "stage": "wider_reply",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "wider_run_completed_with_the_report",
+        "stage": "wider_reply",
+        "passed": true,
+        "detail": "",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "wider_each_cited_revision_is_listed_under_its_collection",
+        "stage": "wider_reply",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "wider_reply_cites_the_third_collection_once",
+        "stage": "wider_reply",
+        "passed": true,
+        "detail": "1 citation, 1 receipt",
+        "request_id": ""
+      },
+      {
+        "name": "first_reply_unchanged_by_the_wider_one",
+        "stage": "wider_reply",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "first_run_receipts_unchanged_by_the_wider_one",
+        "stage": "wider_reply",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      }
+    ],
+    "ids": {},
+    "cleanup": "not_run"
+  }
+}

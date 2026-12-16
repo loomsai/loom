@@ -1,4 +1,5 @@
 {{- $fullname := include "loom.fullname" . }}
+{{- $cache := fromYaml (include "loom.cacheFor" (dict "root" .)) }}
 {{- $mustMatch := include "loom.mustMatch" . }}
 {{- $live := lookup "apps/v1" "Deployment" .Release.Namespace $fullname }}
 {{- /* The embedding space and the root secret cannot roll: pods on the old
@@ -7,11 +8,14 @@ unless this upgrade publishes (mustMatchChange.publish). The root
 secret is checked against the chart's own Secret; one the chart does not
 manage is the operator's to publish. */}}
 {{- $publishing := include "loom.publishing" . }}
+{{- include "loom.pgBudget" . }}
+{{- $pgFigures := include "loom.pgFigures" . | fromYaml }}
+{{- $pgHost := (include "loom.postgres" . | fromYaml).host }}
 {{- if not $publishing }}
 {{- $was := dig "metadata" "annotations" "loom.clickhouse.com/must-match" "" ($live | default dict) }}
 {{- $secret := lookup "v1" "Secret" .Release.Namespace $fullname }}
 {{- $root := dig "data" "LOOM_JWT_SECRET" "" ($secret | default dict) | b64dec }}
-{{- if or (and $was (ne $was $mustMatch)) (and $root (not .Values.secrets.existingSecret) (ne $root .Values.secrets.jwtSecret)) }}
+{{- if or (and $was (ne $was $mustMatch)) (and $root (not (include "loom.existingSecret" .)) (ne $root .Values.secrets.jwtSecret)) }}
 {{- fail "this upgrade changes the embedding settings or LOOM_JWT_SECRET, which every pod must share and cannot roll. Set mustMatchChange.publish to a new token to publish the new configuration (pods on the old one stop serving): docs/operations/kubernetes.md" }}
 {{- end }}
 {{- end }}
@@ -24,6 +28,12 @@ metadata:
     app.kubernetes.io/component: web
   annotations:
     loom.clickhouse.com/must-match: {{ $mustMatch | quote }}
+    {{- if $pgHost }}
+    # The Postgres connections these pods can open, which the next upgrade's budget
+    # check counts while they drain (loom.pgLive), and the pods that figure counts.
+    loom.clickhouse.com/pg-connections: {{ $pgFigures.web | int | quote }}
+    loom.clickhouse.com/pg-pods: {{ $pgFigures.pods | int | quote }}
+    {{- end }}
 spec:
   {{- if .Values.autoscaling.enabled }}
   {{- /* The HPA owns the count. Every revision records one (the live count, at
@@ -35,9 +45,20 @@ spec:
   replicas: {{ .Values.replicaCount }}
   {{- end }}
   revisionHistoryLimit: 5
-  # Past the startup probe's budget: a pod may wait on the migration lease.
-  progressDeadlineSeconds: {{ add (mul .Values.probes.startup.periodSeconds .Values.probes.startup.failureThreshold) 300 }}
+  {{- $minReady := 0 }}
+  {{- if (.Values.postgres | default dict).connectionBudget }}
+  {{- $minReady = include "loom.terminationGrace" . | int }}
+  # The old pods a step stops can exit before the next step stops more (loom.pgRolloutPods).
+  minReadySeconds: {{ $minReady }}
+  {{- end }}
+  # Past the startup probe's budget and minReadySeconds: a pod may wait on the migration
+  # lease, and the API refuses a deadline that is not above minReadySeconds.
+  progressDeadlineSeconds: {{ add (mul .Values.probes.startup.periodSeconds .Values.probes.startup.failureThreshold) 300 $minReady }}
   strategy:
+    {{- if eq $cache.volume "existingClaim" }}
+    # The cache claim is ReadWriteOnce: the old pod must release it before the new one starts.
+    type: Recreate
+    {{- else }}
     type: RollingUpdate
     rollingUpdate:
       {{- if $publishing }}
@@ -47,6 +68,7 @@ spec:
       {{- else }}
       {{- toYaml .Values.strategy.rollingUpdate | nindent 6 }}
       {{- end }}
+    {{- end }}
   selector:
     matchLabels:
       {{- include "loom.selectorLabels" . | nindent 6 }}
@@ -64,11 +86,14 @@ spec:
         {{- end }}
       annotations:
         kubectl.kubernetes.io/default-container: loom
+        {{- if $pgHost }}
+        loom.clickhouse.com/pg-connections: {{ $pgFigures.webPod | int | quote }}
+        {{- end }}
         {{- with include "loom.publishedToken" . }}
         # A new token rolls the pods, an existingSecret change included.
         loom.clickhouse.com/published: {{ . | quote }}
         {{- end }}
-        {{- if not .Values.secrets.existingSecret }}
+        {{- if not (include "loom.existingSecret" .) }}
         checksum/secret: {{ include "loom.secretChecksum" . }}
         {{- end }}
         checksum/settings-file: {{ include "loom.settingsFileChecksum" . }}

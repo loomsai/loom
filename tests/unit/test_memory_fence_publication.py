@@ -45,6 +45,8 @@ async def test_contended_value_write_publishes_no_embedding(
 
     class CH:
         async def query_all(self, *args, **kwargs):
+            if "FROM loom.memory_refusals" in args[0]:
+                return []
             return [_row().model_dump()]
 
         async def insert(self, table, rows, **kw):
@@ -58,7 +60,9 @@ async def test_contended_value_write_publishes_no_embedding(
                 SimpleNamespace(memory_row=memory, embedder=SimpleNamespace(dim=4)), ch, embedding
             )
         elif operation == "set_high":
-            await set_commit._land_plain_row(SimpleNamespace(memory_row=memory), ch, high=True)
+            await set_commit._land_plain_row(
+                SimpleNamespace(memory_row=memory, inserted=False), ch, high=True
+            )
         elif operation == "bulk_high":
             await bulk_set._land_batch(
                 ch, SimpleNamespace(memory_rows=[memory], embedding_rows=[]), None, {}
@@ -100,7 +104,8 @@ async def test_cancelled_admission_leaves_search_data_live(monkeypatch):
         entered.set()
         await asyncio.Event().wait()
 
-    monkeypatch.setattr(leases, "take", taking)
+    # A value write takes its key fences and refusal stripes in one take.
+    monkeypatch.setattr(leases, "take_one_of_each", taking)
     source = _row()
     task = asyncio.create_task(
         update._land_inserted(
@@ -129,7 +134,9 @@ async def test_unanswered_high_memory_send_still_fences_search(monkeypatch):
 
     class LostAnswer:
         async def query_all(self, *args, **kwargs):
-            return []
+            if "FROM loom.memory_refusals" in args[0]:
+                return []
+            return [source.model_dump()]  # the head the revision was built from
 
         async def insert(self, *args, **kw):
             raise TimeoutError("the memory insert may have committed")
@@ -167,6 +174,8 @@ async def test_high_write_cancelled_during_holder_release_still_fences_search(
 
     class CH:
         async def query_all(self, *args, **kwargs):
+            if "FROM loom.memory_refusals" in args[0]:
+                return []
             return [_row().model_dump()]
 
         async def insert(self, table, batch, **kw):
@@ -214,6 +223,8 @@ async def test_cancelled_high_send_fences_and_preserves_the_cancellation(monkeyp
 
     class CH:
         async def query_all(self, *args, **kwargs):
+            if "FROM loom.memory_refusals" in args[0]:
+                return []
             return []
 
         async def insert(self, *args, **kw):
@@ -222,7 +233,9 @@ async def test_cancelled_high_send_fences_and_preserves_the_cancellation(monkeyp
     ch = CH()
     with pytest.raises(asyncio.CancelledError) as caught:
         if operation == "set":
-            await set_commit._land_plain_row(SimpleNamespace(memory_row=memory), ch, high=True)
+            await set_commit._land_plain_row(
+                SimpleNamespace(memory_row=memory, inserted=False), ch, high=True
+            )
         else:
             await bulk_set._land_batch(
                 ch, SimpleNamespace(memory_rows=[memory], embedding_rows=[]), None, {}
@@ -245,6 +258,8 @@ async def test_copy_commit_mark_and_followups_survive_holder_release_cancellatio
 
     class CH:
         async def query_all(self, *args, **kwargs):
+            if "FROM loom.memory_refusals" in args[0]:
+                return []
             return [_row().model_dump()]
 
         async def insert(self, *args, **kw):
@@ -324,7 +339,7 @@ async def test_acknowledged_point_write_records_after_release_cancellation(
     revision = AsyncMock(side_effect=functools.partial(follow, "revision"))
     monkeypatch.setattr(set_commit, "_audit_set_receipt", receipt)
     monkeypatch.setattr(set_commit, "_announce_set", announce)
-    monkeypatch.setattr(set_commit, "_lift_above_deletes", AsyncMock())
+    monkeypatch.setattr(set_commit, "_lift_before_insert", AsyncMock())
     monkeypatch.setattr(set_commit, "_lift_after_insert", AsyncMock(return_value=source.version))
     monkeypatch.setattr(store, "tombstone_vectors_of", AsyncMock())
     monkeypatch.setattr(store, "search_document_row", lambda *a, **k: {})
@@ -334,6 +349,8 @@ async def test_acknowledged_point_write_records_after_release_cancellation(
 
     class CH:
         async def query_all(self, *args, **kwargs):
+            if "FROM loom.memory_refusals" in args[0]:
+                return []
             return [_row().model_dump()]
 
         async def insert(self, table, batch, **kw):
@@ -462,6 +479,8 @@ async def test_acknowledged_copy_finishes_followups_under_repeated_cancellation(
 
     class CH:
         async def query_all(self, *args, **kwargs):
+            if "FROM loom.memory_refusals" in args[0]:
+                return []
             return [_row().model_dump()]
 
         async def insert(self, *args, **kw):
@@ -518,6 +537,8 @@ async def test_bulk_embedding_failure_still_announces_acknowledged_memory(monkey
 
     class CH:
         async def query_all(self, *args, **kwargs):
+            if "FROM loom.memory_refusals" in args[0]:
+                return []
             return [_row().model_dump()]
 
         async def insert(self, table, rows, **kw):
@@ -547,6 +568,8 @@ async def test_bulk_followup_finishes_under_repeated_cancellation(monkeypatch, c
 
     class CH:
         async def query_all(self, *args, **kwargs):
+            if "FROM loom.memory_refusals" in args[0]:
+                return []
             return [_row().model_dump()]
 
         async def insert(self, *args, **kw):
@@ -628,3 +651,85 @@ async def test_high_fence_finishes_all_stores_under_repeated_cancellation(
         await task
     assert caught.value is original
     assert completed == ["vectors", "chunks", "recheck"]
+
+
+def _publishing(monkeypatch, *, refused: BaseException | None = None) -> list[str]:
+    """A publication's Postgres side that answers, or refuses at its policy check; the
+    names of the leases left to expire."""
+    from contextlib import asynccontextmanager
+
+    from server.core import leases, pg
+    from server.memory.store import refusals
+
+    @asynccontextmanager
+    async def transaction():
+        yield object()
+
+    async def check(*_args, **_kw):
+        if refused is not None:
+            raise refused
+
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    monkeypatch.setattr(pg, "transaction", transaction)
+    monkeypatch.setattr(refusals, "lock_postgres", AsyncMock())
+    monkeypatch.setattr(refusals, "check_postgres", check)
+    expired: list[str] = []
+    let_expire = leases.Lease.let_expire
+
+    def record(lease):
+        expired.append(lease.name)
+        let_expire(lease)
+
+    monkeypatch.setattr(leases.Lease, "let_expire", record)
+    return expired
+
+
+def _pre_send_refusal() -> BaseException:
+    from server.core.errors import BackendUnavailableError
+
+    return BackendUnavailableError("rmt carry: loom.memory changed under this write; retry")
+
+
+def _late_send() -> BaseException:
+    from server.core.ch import LateSendError
+
+    return LateSendError("rmt carry: a write to loom.memory reached the server too late; retry")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure", [_late_send, _pre_send_refusal, lambda: TimeoutError("outcome unknown")]
+)
+async def test_an_insert_that_fails_inside_the_publication_leaves_its_fences_to_expire(
+    lease_row_table, monkeypatch, failure
+):
+    """Whatever the insert raised, its send may have started: its stripe of each scope
+    stays held, as a row of `loom.leases`, until its TTL, and none is released."""
+    from server.memory.store import refusals
+
+    expired = _publishing(monkeypatch)
+    rows = [store.build_memory_version_row(_row())]
+    error = failure()
+    with pytest.raises(type(error)):
+        async with refusals.publication(object(), rows):
+            raise error
+    assert sorted(expired) == sorted(lease_row_table.rows)
+    assert [len(set(expired) & set(g.slots)) for g in refusals.fence_slots(rows)] == [1, 1, 1]
+    assert len(expired) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_policy_refusal_before_the_send_releases_its_fences(
+    lease_row_table, memory_insert_keeper, monkeypatch
+):
+    from server.core.errors import ValidationError
+    from server.memory.store import refusals
+
+    expired = _publishing(monkeypatch, refused=ValidationError("refused"))
+    rows = [store.build_memory_version_row(_row())]
+    with pytest.raises(ValidationError):
+        async with refusals.publication(object(), rows):
+            pytest.fail("a refused publication reached its insert")
+    assert expired == [] and lease_row_table.rows == {}
+    assert "held" in lease_row_table.sent  # they were taken
+    assert memory_insert_keeper.sql == []

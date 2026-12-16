@@ -110,6 +110,29 @@ describe("ListState", () => {
     expect(screen.getByRole("searchbox", { name: "Search library" })).toHaveFocus();
   });
 
+  // Fails when the second button is not drawn, is drawn before Clear filters, or the state
+  // moves the focus for it: the caller knows where its action lands.
+  it("a filtered state draws its action after Clear filters and calls it", () => {
+    const onAction = vi.fn();
+    render(
+      <main>
+        <h1>Runs</h1>
+        <ListState
+          kind="filtered"
+          things="runs"
+          filter="req-1"
+          onClear={() => {}}
+          action={{ label: "Look for a request with this id", onClick: onAction }}
+        />
+      </main>,
+    );
+    const buttons = screen.getAllByRole("button").map((b) => b.textContent);
+    expect(buttons).toEqual(["Clear filters", "Look for a request with this id"]);
+    fireEvent.click(screen.getByRole("button", { name: "Look for a request with this id" }));
+    expect(onAction).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("heading", { name: "Runs" })).not.toHaveFocus();
+  });
+
   it("puts focus on the page heading when a list without a search clears its filters", () => {
     render(
       <main>

@@ -15,7 +15,6 @@
 // it: SessionStart sweeps journals untouched for a day (sweepStaleStateFiles).
 // Pure helpers take rows so they are unit-testable without I/O.
 
-import fs from "node:fs";
 import os from "node:os";
 import { redactHead } from "./loom-client.mjs";
 import { readCursor, readPrivateFile, sessionStatePath, writePrivateFile } from "./tmp-state.mjs";
@@ -89,9 +88,15 @@ export function rowsSince(rows, cursor) {
   return (rows || []).filter((r) => r.i >= (cursor || 0));
 }
 
-/** {role, content, timestamp} turns in the shape the transcript readers produce. */
-export function journalTurns(rows) {
-  return (rows || []).map((r) => ({ role: r.role, content: r.content, timestamp: r.at }));
+/** {role, content, timestamp} turns in the shape the transcript readers produce. With
+ *  `sessionId`, each also carries the msg_id loom-conversation.mjs records the row under. */
+export function journalTurns(rows, sessionId = "") {
+  return (rows || []).map((r) => ({
+    role: r.role,
+    content: r.content,
+    timestamp: r.at,
+    ...(sessionId ? { msg_id: `${sessionId}-j${r.i}` } : {}),
+  }));
 }
 
 export function firstUser(rows) {

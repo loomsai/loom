@@ -27,7 +27,7 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 
-from server.core import webhooks
+from server.core import org_registry, webhooks
 from server.core.datetimes import to_naive_utc as _naive
 from server.core.webhook_secrets import webhook_secret_org_prefix
 from server.identity.domain.read_scope import WHOLE_NAMESPACE
@@ -239,7 +239,14 @@ async def deliver_once(
     """One pass over every inbox with a webhook_url. `transport` replaces the
     network (tests); each delivery gets a fresh client on it."""
     now = now or datetime.now(UTC)
-    inboxes = await repo.list_webhook_inboxes()
+    # An inbox of an org that is not active on this cell is not notified: its events wait
+    # past its cursor. A shut cell gate takes none.
+    refused = await org_registry.work_refused()
+    inboxes = [
+        row
+        for row in await repo.list_webhook_inboxes()
+        if org_registry.takes_work(str(row["org"]), refused)
+    ]
     if not inboxes:
         return DeliverResult()
     cursors = {(str(c["org"]), str(c["inbox"])): c for c in await repo.fetch_webhook_cursors()}

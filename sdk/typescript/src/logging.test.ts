@@ -16,8 +16,58 @@ function capture(): { logger: Logger; lines: Array<[string, string]> } {
   return { logger: { debug: push("debug"), info: push("info"), warn: push("warn"), error: push("error") }, lines };
 }
 
+/**
+ * A header, its value and the text a log line shows for it. The Python and Ruby clients'
+ * suites hold the same rows (`tests/unit/test_sdk_retry_logging.py`,
+ * `sdk/ruby/test/logging_test.rb`).
+ */
+const SHOWN: Array<[string, string, string]> = [
+  ["Authorization", "Bearer made-up-token-0001", "Bearer …0001"],
+  ["Authorization", "Basic bWFkZTp1cC1wYXNzd29yZA==", "Basic …"],
+  ["Proxy-Authorization", "Basic bWFkZTp1cC1wYXNzd29yZA==", "Basic …"],
+  ["Proxy-Authorization", "basic bWFkZTp1cC1wYXNzd29yZA==", "basic …"],
+  ["AUTHORIZATION", "Bearer made-up-token-0001", "Bearer …0001"],
+  ["Authorization", "bearer made-up-token-0001", "bearer …0001"],
+  ["Authorization", "Token made-up-token-0001", "Token …0001"],
+  ["Authorization", "Digest made-up-digest-0001", "…0001"],
+  ["Authorization", "Bearer made up token", "Bearer …"],
+  ["Authorization", "Bearer made up tok", "Bearer …"],
+  ["Authorization", "Bearer\tmade-up-token-0001", "Bearer …0001"],
+  ["Authorization", "Bearer  made-up-token-0001", "Bearer …0001"],
+  ["Authorization", "Bearer made-up\ntoken-0001", "Bearer …0001"],
+  ["Authorization", "made-up-token-0001", "…0001"],
+  ["Authorization", "Bearer", "…"],
+  ["Proxy-Authorization", "made-up-token-0001", "…0001"],
+  ["Proxy-Authorization", "made-up-secret-0001 x", "…"],
+  ["Proxy-Authorization", "made-up-first made-up-second made-up-third", "…hird"],
+  ["X-Api-Key", "made-up-key-0001", "…0001"],
+  ["X-Api-Key ", "made-up-key-0001", "…0001"],
+  ["X-Api-Key", "  made-up-key-0001\n", "…0001"],
+  ["X-Api-Key", "12345678 ", "…"],
+  ["X-Api-Key", "", "…"],
+  ["X-Api-Key", "made-up-first made-up-second", "…cond"],
+  ["X-Api-Key", "made-up-first\nmade-up-second", "…cond"],
+  ["X-Api-Key", "made-up-first\tmade-up-second", "…cond"],
+  ["X-Api-Key", "made-up-first made-up-second made-up-third", "…hird"],
+  ["x-api-key", "made-up-first made-up-second", "…cond"],
+  ["X-API-KEY", "made-up-first made-up-second", "…cond"],
+  ["X-Api-Key", "a b", "…"],
+  ["X-Api-Key", "k1 abcd5678", "…"],
+  ["Cookie", "sid=made-up-1", "…up-1"],
+  ["Cookie", "sid=ab=cd=made-up-0001", "…0001"],
+  ["Cookie", "sid=made-up-1; t=made-up-2", "…up-2"],
+  ["Cookie", "sid=made-up-1; t=made-up-2; u=made-up-3", "…up-3"],
+  ["COOKIE", "sid=made-up-1; t=made-up-2", "…up-2"],
+  ["Cookie", "theme=dark; sid=wxyz", "…"],
+  ["Cookie", "sid=made-up-1; t=1", "…"],
+  ["Set-Cookie", "sid=made-up-1; HttpOnly", "…"],
+  ["Set-Cookie", "sid=made-up-1; Path=/; HttpOnly", "…"],
+  ["X-Loom-On-Behalf-Of", "made-up-subject", "made-up-subject"],
+  ["Idempotency-Key", "made-up-idem-0001", "made-up-idem-0001"],
+];
+
 describe("redaction", () => {
-  it("keeps the scheme and the last four characters of a credential header only", () => {
+  it("shows a credential header by the last four characters of its secret, with the scheme word of an Authorization header, and any other header as it is", () => {
     expect(redactHeaderValue("Authorization", `Bearer ${KEY}`)).toBe("Bearer …1234");
     expect(redactHeaderValue("authorization", "Bearer short")).toBe("Bearer …");
     expect(redactHeaderValue("X-Api-Key", KEY)).toBe("…1234");
@@ -28,6 +78,10 @@ describe("redaction", () => {
       Accept: "application/json",
     });
     expect(redactHeaders(new Headers({ Authorization: `Bearer ${KEY}` }))).toEqual({ authorization: "Bearer …1234" });
+  });
+
+  it.each(SHOWN)("shows the header %s with the value %j as %j", (name, value, shown) => {
+    expect(redactHeaderValue(name, value)).toBe(shown);
   });
 
   it("parses a level and names the source of a bad one", () => {
@@ -95,6 +149,36 @@ describe("Transport logging", () => {
     const debug = lines.filter(([l]) => l === "debug").map(([, t]) => t);
     expect(debug[0]).toContain("Bearer …1234");
     expect(debug[0]).toMatch(/→ POST http:\/\/x\/v1\/memory\.get attempt 1 waits \d+ of 60000 ms bytes \d+/);
+  });
+
+  it("shows a key or cookie header of the headers option by its last four characters at debug, and a scheme word for the authorization headers alone", async () => {
+    const { logger, lines } = capture();
+    const t = new Transport({
+      baseUrl: "http://x",
+      apiKey: "made-up-token-0001",
+      headers: {
+        "X-Api-Key": "made-up-first made-up-second",
+        Cookie: "sid=made-up-1; t=made-up-2",
+        "Proxy-Authorization": "Basic bWFkZTp1cC1wYXNzd29yZA==",
+      },
+      fetch: async (): Promise<Response> => new Response("{}", { status: 200 }),
+      logger,
+      logLevel: "debug",
+    });
+    await t.post("memory.get", {});
+    const debug = lines.filter(([l]) => l === "debug").map(([, text]) => text);
+    expect(debug).toHaveLength(1);
+    for (const shown of [
+      '"X-Api-Key":"…cond"',
+      '"Cookie":"…up-2"',
+      '"Proxy-Authorization":"Basic …"',
+      '"Authorization":"Bearer …0001"',
+    ]) {
+      expect(debug[0]).toContain(shown);
+    }
+    for (const [, text] of lines) {
+      for (const part of ["made-up-first", "sid=made-up-1", "made-up-token"]) expect(text).not.toContain(part);
+    }
   });
 
   it("logLevel off writes nothing; the default level is warn", async () => {

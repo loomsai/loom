@@ -11,10 +11,12 @@ from server.core.datetimes import to_naive_utc_second
 from server.core.diagnostics import private_work
 from server.knowledge.app import source_search
 from server.knowledge.app.source_access import Admitted, ReadPlan
-from server.knowledge.app.source_search import Hydrated, _chunk_key
+from server.knowledge.app.source_search import Hydrated
 from server.knowledge.store import source_access as evidence
 from server.knowledge.store import source_documents as store
 from server.knowledge.store.documents import DocumentRow
+from server.knowledge.store.source_candidates import chunk_key
+from server.observability import degradations
 
 
 @dataclass(frozen=True)
@@ -42,8 +44,9 @@ async def _discover(plan: ReadPlan, pairs: list[tuple[str, str]]) -> list[dict[s
                 wanted.remove(key)
                 out.append({"namespace": key[0], "source_uri": key[1]})
         except Exception:  # noqa: BLE001 — every selected discovery read must fail closed uniformly
+            degradations.partial("knowledge", "mirror_unread")
             plan.failed = plan.unread = True
-            request_work.mark_mirrored(unread=True)
+            request_work.mark_mirrored()
     return out
 
 
@@ -74,13 +77,19 @@ async def refresh(plan: ReadPlan, document: CheckedDocument) -> CheckedDocument 
     return None
 
 
-async def get(plan: ReadPlan, namespace: str, source_uri: str) -> CheckedDocument | None:
-    """Admit metadata before text, then retain only an unchanged, freshly admitted copy."""
+async def get(
+    plan: ReadPlan, namespace: str, source_uri: str, *, copy: tuple[str, str] | None = None
+) -> CheckedDocument | None:
+    """Admit metadata before text, then retain only an unchanged, freshly admitted copy.
+    `copy`, a (mirror, source URI) pair, reads that copy alone."""
+    # served: hidden_text.served
     pairs = sorted(
         (mirror, source_uri + "#" + source)
         for (mirror, source), original in plan.discovery_sources.items()
         if original == namespace
     )
+    if copy is not None:
+        pairs = [pair for pair in pairs if pair == copy]
     set_query_tag("knowledge.mirror.document")
     with private_work(), sequential_reads():
         candidates = await _discover(plan, pairs)
@@ -122,6 +131,30 @@ async def get(plan: ReadPlan, namespace: str, source_uri: str) -> CheckedDocumen
     return None
 
 
+async def admitted_copies(
+    plan: ReadPlan, namespace: str, copies: list[tuple[str, str]]
+) -> list[Admitted]:
+    """The copies among `copies`, (mirror, source URI) pairs of this namespace's mirrors,
+    that the reader's access list admits now, decided from metadata in bounded batches: no
+    text is read. A failed read admits none, as every mirror leg fails closed."""
+    pairs = sorted(
+        {
+            (mirror, uri)
+            for mirror, uri in copies
+            if plan.discovery_sources.get((mirror, uri.rpartition("#")[2])) == namespace
+        }
+    )
+    set_query_tag("knowledge.mirror.document_admission")
+    with private_work(), sequential_reads():
+        candidates = await _discover(plan, pairs)
+        admitted: list[Admitted] = []
+        for start in range(0, len(candidates), 64):
+            admitted.extend(await plan.check(candidates[start : start + 64]))
+    if plan.failed or plan.unread:
+        return []
+    return [item for item in admitted if plan.current(item)]
+
+
 async def _chunk_batch(plan: ReadPlan, batch: list[dict[str, Any]], model: str) -> list[Hydrated]:
     admitted = await plan.check(batch, chunks=True)
     hydrated = await source_search.hydrate(
@@ -160,14 +193,14 @@ async def chunks(plan: ReadPlan, document: CheckedDocument, *, model: str) -> li
             refreshed = await source_search.recheck(
                 plan, {"semantic": [item.admitted for item in retained.values()]}
             )
-            proof = {_chunk_key(item.candidate): item for item in refreshed.get("semantic", [])}
+            proof = {chunk_key(item.candidate): item for item in refreshed.get("semantic", [])}
             if await refresh(plan, document) is None:
                 return None
             return [
-                Hydrated(proof[_chunk_key(item.admitted.candidate)], item.row)
+                Hydrated(proof[chunk_key(item.admitted.candidate)], item.row)
                 for _idx, item in sorted(retained.items())
-                if _chunk_key(item.admitted.candidate) in proof
-                and plan.current(proof[_chunk_key(item.admitted.candidate)])
+                if chunk_key(item.admitted.candidate) in proof
+                and plan.current(proof[chunk_key(item.admitted.candidate)])
             ]
     except Exception:  # noqa: BLE001 — conditional chunk failure invalidates the entire document
         plan.failed = True

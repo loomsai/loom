@@ -1,580 +1,162 @@
 #!/usr/bin/env node
-// loom-code-shunt — PreToolUse (Read | Grep | Bash): redirect the bulk-read
-// reflex (whole-file Read, tree-wide Grep, `cat`/`rg`/`sed -n` in Bash)
-// inside a loom-indexed repository to the code ops, and answer a GitHub
-// issue search from the tracker record. Policy: lib/code-shunt.mjs.
+// loom-code-shunt — PreToolUse: the code hook's entry. Inside a loom-indexed
+// repository it refuses a whole-file read of a file over LOOM_SHUNT_MAX_LINES
+// with the file's declarations, a one-file grep for a symbol with its
+// definition and, with LOOM_SHUNT_READ_CAP set, a ranged read longer than the
+// cap with the declarations in its span; under Claude Code and Codex it
+// answers a GitHub issue search from the tracker record.
 //
-// Input: the host's PreToolUse JSON on stdin (tool_name, tool_input, cwd,
-// session_id). Output: nothing (the call proceeds) or one `deny` whose
-// reason names the op to call instead. Nothing else ever blocks.
+// One policy for every client (lib/code-policy.mjs, whose rules are
+// lib/code-shunt.mjs, and lib/tracker-shunt.mjs for the issue search), and one
+// thin adapter per client (lib/adapters/<client>.mjs) that turns the client's
+// payload into a call and the verdict into the client's output. The client is
+// the one hookClient() (lib/hook-client.mjs) names: the script's second
+// argument, after the event (`PreToolUse codex`), else LOOM_CLIENT. With none
+// named, or one with no adapter, it is Claude Code.
 //
-// Fail-open: no token, no repository or an unindexed one, an unanswered
-// lookup, a modified or untracked file, a targeted read → the call proceeds.
-// Bounds: the repository lookup (cached 10 min, 1 min when unanswered) has
-// LOOM_SHUNT_RESOLVE_TIMEOUT_MS (8 s); a symbol answer 2.5 s; a tracker
-// answer LOOM_TRACKER_SHUNT_TIMEOUT_MS (3 s); the whole process exits by
-// DEADLINE_MS.
+// Claude Code starts it before a Read or a Grep, and before a shell command
+// one of whose subcommands runs a program hooks.json lists, one handler per
+// program: `cat`, `bat`, `less`, `more`, `nl`, `tac`, `head`, `tail`, `sed`,
+// `grep`, `rg` and `gh`. Any other shell command starts no process. Codex
+// reads files through its shell and starts it before every shell command.
+// Cursor (Grok Build) and Copilot CLI start it as `PreToolUse cursor` /
+// `PreToolUse copilot` before the tools their hook config matches, and Gemini
+// CLI as `PreToolUse gemini` before a read_file, a grep_search, a
+// run_shell_command and a call of the Loom tool an answer named. The three
+// start it as `SessionEnd <client>` when a session ends, which posts the
+// session's events now rather than at the next idle sweep, unless the session
+// is off the record. OpenCode runs the policy in its own process
+// (opencode/plugin.mjs), not through this entry. A shell command with no read
+// or search in it, and under Claude Code and Codex no issue search, is not
+// judged: under every client but Codex it ends here, before the policy loads.
 //
-// Side effects, all in $TMPDIR: the shared repository cache
-// (lib/repo-scope.mjs); per-session denial budgets for the read-window cap,
-// symbol greps and tracker searches (sessionStatePath "shunt-cap"); the
-// user's decision log (tmpStatePath "shunt-log") and its unflushed copy, one
-// batch per reporting scope and session (repo.pending, named by batchKind in
-// lib/shunt-ledger.mjs), all through lib/tmp-state.mjs's private-file helpers,
-// flushed as code.outcome rows (fire-and-forget, 300 ms) on a deny or every
-// SHUNT_FLUSH_EVERY lines (lib/shunt-ledger.mjs).
+// One call may start several processes: a command that runs two listed
+// programs, or one Claude Code cannot split into subcommands, starts each
+// handler. The first to claim the call (claimCall) judges it; the others
+// print the allow output, so the call is judged and recorded once.
+//
+// The code rules run while planeEnabled("code") and LOOM_CODE_SHUNT are on;
+// the issue search asks the tracker, which also needs planeEnabled("memory")
+// (lib/tracker-shunt.mjs). Neither runs off the record or for a tool call of
+// a `loom: no-recall` prompt (lib/session-switches.mjs): the native tool runs.
+//
+// Every read or search it judges in an indexed repository is recorded in the
+// session's event spool (lib/code-events.mjs), which a detached flusher posts
+// to code.hook_events; LOOM_SHUNT_REPORT=off records nothing. Under a client
+// whose MCP calls carry no session (Codex, Cursor, Copilot CLI, Gemini CLI) it
+// also sees a call of a Loom tool an answer named, which it records and never
+// refuses. Under Claude Code and Codex it sees a call of the Loom rename-plan
+// tool, which runs allowed with the checkout's changed files added to its
+// input, files the plan never edits (lib/code-policy.mjs fillRenamePlan).
+//
+// Output: the client's allow output (nothing for Claude Code and Codex, `{}`
+// for Cursor, Copilot CLI and Gemini CLI), one `deny` whose reason carries the
+// index's answer, or the tool input replaced.
+// Whatever fails or hangs (the adapter's import, the payload, the policy), the
+// hook prints the allow output and exits 0 by HOOK_DEADLINE_MS. This file and
+// the modules it imports statically import nothing that could fail or hang.
 import fs from "node:fs";
-import path from "node:path";
-import crypto from "node:crypto";
-import {
-  git,
-  gitToplevel,
-  pathUnder,
-  postBounded,
-  postFireAndForget,
-  readStdinJson,
-  resolveServerUrl,
-  resolveToken,
-  redactSecrets,
-  scheduleExit,
-  commandText,
-  normalizeToolName,
-  envSwitch,
-} from "../lib/loom-client.mjs";
-import {
-  DEFAULT_MAX_LINES,
-  DEFAULT_READ_CAP,
-  SYMBOL_GREP_DENIALS_PER_SYMBOL,
-  TRACKER_SEARCH_DENIALS_PER_QUERY,
-  capBudgetSpent,
-  classifyGrep,
-  wantsLines,
-  classifyRead,
-  denyGhSearchWithAnswer,
-  denySymbolGrepWithAnswer,
-  localFirstOn,
-  localGrepText,
-  otherSearchRepo,
-  readSpan,
-  runLocalGrep,
-  spendCapBudget,
-  symbolAnswerText,
-  symbolInPattern,
-  trackerAnswerText,
-} from "../lib/code-shunt.mjs";
+import { ALLOW_BY_CLIENT } from "../lib/allow-output.mjs";
+import { HOOK_DEADLINE_MS } from "../lib/code-contract.mjs";
+import { hookClient } from "../lib/hook-client.mjs";
+import { readStdinObject } from "../lib/hook-stdin.mjs";
 import { ghIssueSearchInCommand, parseBashBulkSegments } from "../lib/shell-command.mjs";
-import {
-  aggregateShuntLog,
-  batchKind,
-  estimateTokensRead,
-  estimateTokensSaved,
-  formatShuntLine,
-  shouldFlushShunt,
-} from "../lib/shunt-ledger.mjs";
-import { repoLookupOutcome, resolveIndexedRepo, resolveTimeoutMs } from "../lib/repo-scope.mjs";
-import {
-  readPrivateFile,
-  readSessionState,
-  removeFile,
-  sessionStatePath,
-  tmpStatePath,
-  writePrivateFile,
-  writeSessionState,
-} from "../lib/tmp-state.mjs";
 
-const ENABLED = envSwitch("LOOM_CODE_SHUNT", true);
-const MAX_LINES = Number(process.env.LOOM_SHUNT_MAX_LINES || DEFAULT_MAX_LINES);
-const READ_CAP = Math.max(0, Number(process.env.LOOM_SHUNT_READ_CAP || DEFAULT_READ_CAP) || 0);
-// The deny text stops naming its own bypass unless asked to.
-const SHUNT_GREP = envSwitch("LOOM_SHUNT_GREP", true);
-const SHUNT_BASH = envSwitch("LOOM_SHUNT_BASH", true);
-// `gh issue list --search` / `gh search issues` inside an
-// indexed checkout is answered by the tracker record first. `LOOM_TRACKER_SHUNT=off`.
-const SHUNT_TRACKER = envSwitch("LOOM_TRACKER_SHUNT", true);
-const TRACKER_SEARCH_TIMEOUT_MS = Math.max(500, Number(process.env.LOOM_TRACKER_SHUNT_TIMEOUT_MS || 3000) || 3000);
-const LOG_ON = envSwitch("LOOM_SHUNT_LOG", true);
-const REPORT_ON = envSwitch("LOOM_SHUNT_REPORT", true);
-const FLUSH_TIMEOUT_MS = 300;
-const UID = typeof process.getuid === "function" ? process.getuid() : "";
-// One decision log per user.
-const LOG_PATH = tmpStatePath("shunt-log", UID, { ext: ".log" });
+const ADAPTERS = Object.freeze({
+  "claude-code": "../lib/adapters/claude-code.mjs",
+  codex: "../lib/adapters/codex.mjs",
+  cursor: "../lib/adapters/cursor.mjs",
+  copilot: "../lib/adapters/copilot.mjs",
+  gemini: "../lib/adapters/gemini.mjs",
+});
+// The clients whose Loom plugin answers a GitHub issue search from the tracker
+// (lib/tracker-shunt.mjs); in another client the command is judged as any other.
+const TRACKER_CLIENTS = new Set(["claude-code", "codex"]);
+const START = Date.now();
+const named = hookClient();
+const client = Object.hasOwn(ADAPTERS, named) ? named : "claude-code";
+const allow = ALLOW_BY_CLIENT[client] ?? "";
 
-/** The unflushed batch, set on `repo` in main: `kind` names the reporting scope
- *  (server, token, repository) every batch of it shares, `path` this session's
- *  batch, a name nobody can create ahead of the session. Batches and claimed
- *  batches are swept with the other state files. A flush also claims the
- *  scope's other batches: those ended or crashed sessions left, and those of
- *  sessions still running. */
-function pendingFor(repo, sessionId) {
-  const kind = batchKind({
-    serverUrl: resolveServerUrl(),
-    token: resolveToken(),
-    org: repo.org || "",
-    namespace: repo.namespace || "",
-  });
-  return { kind, path: sessionStatePath(kind, sessionId, { ext: ".log" }) };
-}
-
-function countLines(abs) {
+let printed = false;
+/** Print the reply at most once, then exit 0 once stdout has drained. */
+function finish(text) {
+  if (printed) return;
+  printed = true;
   try {
-    const st = fs.statSync(abs);
-    if (!st.isFile()) return 0;
-    if (st.size > 4 * 1024 * 1024) return Number.MAX_SAFE_INTEGER; // huge: certainly bulk
-    const buf = fs.readFileSync(abs);
-    let n = 0;
-    for (let i = 0; i < buf.length; i++) if (buf[i] === 10) n++;
-    return n + (buf.length && buf[buf.length - 1] !== 10 ? 1 : 0);
+    process.stdout.write(text ? `${text}\n` : "", () => process.exit(0));
   } catch {
-    return 0;
+    process.exit(0);
   }
 }
+// A closed stdout must not turn into a crash: every client reads exit 0 as allow.
+process.stdout.on("error", () => process.exit(0));
+// Held, not unref'd: a module that stalls with nothing pending still ends in
+// the allow output rather than an exit with none.
+setTimeout(() => finish(allow), HOOK_DEADLINE_MS);
 
-/** "" when the file matches HEAD, "untracked" when git does not know it,
- *  "modified" otherwise — either way the index cannot describe it, but the
- *  two are different addressable volumes for a working-tree overlay. */
-function gitStatusClass(root, rel) {
-  const status = git(["status", "--porcelain", "--", rel], root);
-  if (status === "") return "";
-  return status.startsWith("??") ? "untracked" : "modified";
-}
-
-/** The call's input replaced (Claude Code runs the tool with these
- *  arguments; the permission flow is the tool's own). */
-function rewrite(updatedInput) {
-  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput } }) + "\n");
-}
-
-function deny(reason) {
-  process.stdout.write(
-    JSON.stringify({
-      hookSpecificOutput: {
-        hookEventName: "PreToolUse",
-        permissionDecision: "deny",
-        permissionDecisionReason: reason,
-      },
-    }) + "\n",
-  );
-}
-
-/** Per-session denial counts, {key: n}, for three budgets: over-cap reads (the
- *  file's path), symbol greps (`sym:`) and answered tracker searches (`qa:`).
- *  {} when the file is missing or refused. A denial is given only when its
- *  spend was written: when the file cannot be kept (tmp not writable, or a file
- *  planted there) the call passes as if its budget were spent, so a planted
- *  file cannot lock the agent out. */
-function readCapCounts(sessionId) {
-  return readSessionState("shunt-cap", sessionId);
-}
-
-// The pass reason for a call whose budget spend could not be written: it passes.
-const BUDGET_UNRECORDED = "budget_unrecorded";
-
-/** True when the spend was kept. */
-function writeCapCounts(sessionId, counts) {
-  return writeSessionState("shunt-cap", sessionId, counts);
-}
-
-function fileBytes(abs) {
+/** Whether this process judges the call: the first of the processes started
+ *  for it creates its claim file, keyed by session and tool call, and the
+ *  others find it there. A call with no id, or a claim file that cannot be
+ *  created for any other reason, is judged: judging twice is safe. tmp-state
+ *  loads node:crypto, so it is imported only for a call there is to judge. */
+async function claimCall(call) {
+  if (!call.tool_use_id) return true;
   try {
-    const st = fs.statSync(abs);
-    return st.isFile() ? st.size : 0;
-  } catch {
-    return 0;
+    const { tmpStatePath } = await import("../lib/tmp-state.mjs");
+    const file = tmpStatePath("code-call", `${call.session_id}|${call.tool_use_id}`, { ext: ".claim" });
+    fs.closeSync(fs.openSync(file, "wx", 0o600));
+    return true;
+  } catch (e) {
+    return e?.code !== "EEXIST";
   }
 }
-
-/** Append one decision locally; returns the number of unflushed lines. Sync
- *  appends of one short line — microseconds, and never on the network. */
-function logDecision(pending, { decision, tool, tokensSaved, reason, passReason, path, startLine, endLine }) {
-  if (!LOG_ON) return 0;
-  const line = formatShuntLine({
-    decision,
-    tool,
-    tokensSaved,
-    reason,
-    passReason,
-    path,
-    startLine,
-    endLine,
-  });
-  try {
-    writePrivateFile(LOG_PATH, line, { append: true });
-  } catch {
-    /* tmp not writable, or a file we do not own: fine */
-  }
-  try {
-    writePrivateFile(pending.path, line, { append: true });
-    const text = readPrivateFile(pending.path);
-    return text.split("\n").length - 1;
-  } catch {
-    return 0;
-  }
-}
-
-/** The batch files of this reporting scope that this user owns: this
- *  session's and any other session's. Another user's file, a link or a hard
- *  link is left alone. */
-function scopeBatches(pending) {
-  const dir = path.dirname(pending.path);
-  const prefix = `loom-${pending.kind}-`;
-  let names = [];
-  try {
-    names = fs.readdirSync(dir);
-  } catch {
-    return [];
-  }
-  return names
-    .filter((n) => n.startsWith(prefix) && n.endsWith(".log"))
-    .map((n) => path.join(dir, n))
-    .filter((file) => {
-      try {
-        const st = fs.lstatSync(file);
-        return st.isFile() && st.nlink === 1 && (UID === "" || st.uid === UID);
-      } catch {
-        return false;
-      }
-    });
-}
-
-/** Claim one batch by renaming it to a name of this process, read it with the
- *  private-file checks, and remove it: of two hooks flushing at once only one
- *  gets each batch. "" when another hook claimed it first, or it is not ours. */
-function claimBatch(file) {
-  const claimed = tmpStatePath("shunt-claim", `${file}:${process.pid}:${crypto.randomBytes(8).toString("hex")}`, {
-    ext: ".log",
-  });
-  try {
-    fs.renameSync(file, claimed);
-  } catch {
-    return "";
-  }
-  let text = "";
-  try {
-    text = readPrivateFile(claimed);
-  } catch {
-    /* replaced between the check and the rename: not ours to post */
-  }
-  removeFile(claimed);
-  return text;
-}
-
-/** Ship the scope's pending batches as code.outcome rows. Fire-and-forget with
- *  a 300 ms ceiling; a lost batch costs a few counter ticks. Each batch is
- *  claimed before it is read, so it is posted at most once. */
-function flushPending(repo) {
-  if (!REPORT_ON) return;
-  const text = scopeBatches(repo.pending).map(claimBatch).join("");
-  if (!text) return;
-  const agg = aggregateShuntLog(text);
-  const opts = { timeoutMs: FLUSH_TIMEOUT_MS };
-  const scope = { org: repo.org || "", namespace: repo.namespace || "", consumer: "claude-code-shunt" };
-  if (agg.hit) postFireAndForget("code.outcome", { ...scope, ...agg.hit }, opts);
-  for (const body of agg.passes) postFireAndForget("code.outcome", { ...scope, ...body }, opts);
-}
-
-/** Every decision funnels through here: deny + log + maybe flush.
- *  `verdict` is classifyRead/classifyGrep's {deny, reason}; `tokens` is the
- *  estimate kept out (hit) or let in (pass); `span` the lines covered. */
-function settle(repo, { tool, verdict, tokens, path = "", span = { start: 0, end: 0 } }) {
-  const denied = Boolean(verdict.deny);
-  if (denied) deny(verdict.deny);
-  const unflushed = logDecision(repo.pending, {
-    decision: denied ? "hit" : "pass",
-    tool,
-    tokensSaved: tokens,
-    reason: verdict.deny || "",
-    passReason: denied ? "" : verdict.reason,
-    path,
-    startLine: span.start,
-    endLine: span.end,
-  });
-  if (shouldFlushShunt({ denied, pending: unflushed })) flushPending(repo);
-  return denied;
-}
-
-/** Read-shaped decision (Read tool or `cat`): classify, price, span. A
- *  ranged read consults the session's cap budget first; a cap denial spends
- *  one of the file's denials. */
-function settleRead(repo, { tool, rel, abs, offset, limit, sessionId, ctxBase, denyRewrite }) {
-  const lineCount = countLines(abs);
-  const bytes = fileBytes(abs);
-  const ranged = offset != null || limit != null;
-  const capCounts = READ_CAP > 0 && ranged ? readCapCounts(sessionId) : {};
-  const readCtx = {
-    ...ctxBase,
-    rel,
-    offset,
-    limit,
-    lineCount,
-    modified: gitStatusClass(repo.root, rel),
-    readCap: READ_CAP,
-    capCounts,
-  };
-  let verdict = classifyRead(readCtx, MAX_LINES);
-  if (verdict.capped && !writeCapCounts(sessionId, spendCapBudget(capCounts, rel)))
-    verdict = { deny: null, reason: BUDGET_UNRECORDED };
-  if (verdict.deny && denyRewrite) verdict.deny = denyRewrite(verdict.deny);
-  // A whole-file hit kept the whole file out; a cap hit kept the SPAN out
-  // (what the ranged read would have let in); a pass let its span in.
-  const tokens =
-    verdict.deny && !verdict.capped
-      ? estimateTokensSaved(bytes)
-      : estimateTokensRead({ bytes, lineCount, offset, limit });
-  return settle(repo, { tool, verdict, tokens, path: rel, span: readSpan({ lineCount, offset, limit }) });
-}
-
-/** classifyGrep with the symbol rule's once-per-symbol budget:
- *  the budget shares the read-cap counts file under a `sym:` key. */
-function classifySymbolGrep(ctx, sessionId) {
-  const symbol = ctx.isFile ? symbolInPattern(ctx.pattern) : "";
-  if (!symbol) return classifyGrep(ctx);
-  const key = `sym:${symbol}`;
-  const counts = readCapCounts(sessionId);
-  const verdict = classifyGrep({
-    ...ctx,
-    symbol,
-    symbolBudgetSpent: capBudgetSpent(counts, key, SYMBOL_GREP_DENIALS_PER_SYMBOL),
-  });
-  if (verdict.symbol && !writeCapCounts(sessionId, spendCapBudget(counts, key)))
-    return { deny: null, reason: BUDGET_UNRECORDED };
-  return verdict;
-}
-
-/** A symbol-grep denial fetches the definition itself (one bounded code.symbol
- *  call, 2.5 s) — otherwise the turn costs three model rounds (denied grep,
- *  loom_code_symbol, confirming grep) and tens of seconds when the index and
- *  the checkout disagree. The index answer is the answer, whatever commit the
- *  checkout is on; only named files the caller modified get their local grep
- *  inlined. */
-async function answerSymbolDeny(verdict, repo, ctx, { cwd = repo.root, files = [] } = {}) {
-  if (!verdict.deny || !verdict.symbol || !repo.namespace) return verdict;
-  try {
-    const res = await postBounded(
-      "code.symbol",
-      {
-        org: repo.org || "",
-        namespace: repo.namespace,
-        name: verdict.symbol,
-        include_body: false,
-        include_history: false,
-        include_examples: false,
-        include_lessons: false,
-      },
-      { timeoutMs: 2500 },
-    );
-    const dirtyFiles = files.filter((f) => {
-      const rel = pathUnder(repo.root, path.resolve(cwd, f));
-      return rel != null && gitStatusClass(repo.root, rel) !== "";
-    });
-    const localGrep = dirtyFiles.length
-      ? localGrepText(runLocalGrep(cwd, ctx.pattern, dirtyFiles), { pattern: ctx.pattern, files: dirtyFiles })
-      : "";
-    const answer = symbolAnswerText(res, { asOf: repo.asOf, namespace: repo.namespace, localGrep, dirtyFiles });
-    if (answer) verdict.deny = denySymbolGrepWithAnswer({ ...ctx, symbol: verdict.symbol }, answer);
-  } catch {
-    /* the plain redirect stands */
-  }
-  return verdict;
-}
-
-/** A GitHub issue search is a question the tracker record
- *  answers — one bounded tracker.duplicate_check on this checkout's namespace
- *  (the server binds it to the tracker namespace it may read).
- *  Denied once per query with the verdict and the closest items; the same
- *  command passes on the next try, and anything the record cannot answer
- *  (unbound, unauthorized, timeout) passes at once. */
-async function settleTrackerSearch(repo, { search, sessionId, ctxBase }) {
-  const key = `qa:${crypto.createHash("sha1").update(String(search.query)).digest("hex").slice(0, 16)}`;
-  const counts = readCapCounts(sessionId);
-  const verdict = { deny: null, reason: "tracker_search_repeat" };
-  if (!capBudgetSpent(counts, key, TRACKER_SEARCH_DENIALS_PER_QUERY)) {
-    verdict.reason = "tracker_unanswered";
-    try {
-      // `gh … --repo ClickHouse/ClickHouse` from a loom
-      // checkout asks ClickHouse's tracker; the check and the hint name the
-      // namespace of the repository the command names. One it cannot read or
-      // that is not indexed is not this record's question: gh runs.
-      let target = repo;
-      const other = otherSearchRepo(search, repo.repo);
-      if (other) {
-        const repos = await postBounded(
-          "code.repos",
-          { consumer: "claude-code-shunt", repo: other },
-          { timeoutMs: TRACKER_SEARCH_TIMEOUT_MS },
-        );
-        const hit = repoLookupOutcome(repos, other).hit;
-        target = hit ? { ...repo, org: hit.org, namespace: hit.namespace } : null;
-      }
-      const res =
-        target &&
-        (await postBounded(
-          "tracker.duplicate_check",
-          {
-            org: target.org || "",
-            namespace: target.namespace,
-            title: redactSecrets(search.query),
-            frames: search.frames || [],
-            top_k: 5,
-          },
-          { timeoutMs: TRACKER_SEARCH_TIMEOUT_MS },
-        ));
-      const answer = target ? trackerAnswerText(res, { query: search.query, namespace: target.namespace }) : "";
-      if (answer) {
-        if (writeCapCounts(sessionId, spendCapBudget(counts, key))) {
-          verdict.deny = denyGhSearchWithAnswer({ ...ctxBase, namespace: target.namespace }, answer);
-        } else {
-          verdict.reason = BUDGET_UNRECORDED;
-        }
-      }
-    } catch {
-      /* the search runs */
-    }
-  }
-  settle(repo, { tool: "Bash:gh", verdict, tokens: 0, path: "" });
-}
-
-// The whole hook, network included, ends within the repository lookup's
-// bound plus room for one answer; past it the tool call proceeds unjudged.
-const DEADLINE_MS = resolveTimeoutMs() + 4000;
 
 async function main() {
-  if (!ENABLED) return;
-  setTimeout(() => process.exit(0), DEADLINE_MS).unref();
-  const payload = await readStdinJson();
-  const tool = normalizeToolName(payload.tool_name || "");
-  const input = payload.tool_input || {};
-  const cwd = payload.cwd || process.cwd();
-  const sessionId = payload.session_id || "nosession";
-  if (!["Read", "Grep", "Bash"].includes(tool)) return;
-  // The one opt-out is the developer's own — local-first
-  // (LOOM_CODE_LOCAL_FIRST=on / the `local_first` option, off by default)
-  // stands the guard down entirely, whatever the commits.
-  if (localFirstOn()) return;
-
-  const root = gitToplevel(cwd);
-  if (!root) return;
-  const repo = { ...(await resolveIndexedRepo(root)), root };
-  // No freshness stand-down — neither commit distance nor an
-  // overdue mirror fetch turns the shunt off; `asOf` rides
-  // the deny text as information.
-  if (!repo.indexed) return;
-  repo.pending = pendingFor(repo, sessionId);
-  // The deny text names this checkout's org/namespace.
-  const ctxBase = {
-    prefixes: repo.prefixes,
-    asOf: repo.asOf,
-    org: repo.org || "",
-    namespace: repo.namespace || "",
-  };
-
-  if (tool === "Read") {
-    const abs = path.resolve(cwd, String(input.file_path || ""));
-    const rel = pathUnder(root, abs);
-    if (rel == null) return;
-    settleRead(repo, { tool, rel, abs, offset: input.offset, limit: input.limit, sessionId, ctxBase });
-    return;
-  }
-
-  if (tool === "Grep" && SHUNT_GREP) {
-    const abs = path.resolve(cwd, String(input.path || "."));
-    const rel = pathUnder(root, abs);
-    let isFile = false;
-    try {
-      isFile = fs.statSync(abs).isFile();
-    } catch {
-      /* missing path: let grep fail itself */ return;
-    }
-    // Claude Code's Grep lists matching files unless asked for the lines. A
-    // one-file grep that asks for line numbers or context wants the lines:
-    // as a file list it answers with the file's own name and costs a turn.
-    if (isFile && rel != null && wantsLines(input)) {
-      rewrite({ ...input, output_mode: "content" });
-      settle(repo, { tool, verdict: { deny: null, reason: "file_grep_lines" }, tokens: 0, path: rel });
-      return;
-    }
-    const outputMode = String(input.output_mode || "files_with_matches");
-    const ctx = {
-      ...ctxBase,
-      rel,
-      isFile,
-      pattern: input.pattern,
-      outputMode,
-      modified: isFile && rel != null ? gitStatusClass(root, rel) : "",
-    };
-    const verdict = await answerSymbolDeny(classifySymbolGrep(ctx, sessionId), repo, ctx, {
-      cwd,
-      files: isFile ? [String(input.path)] : [],
-    });
-    // Grep output size is unknowable up front: tokens 0 either way.
-    settle(repo, { tool, verdict, tokens: 0, path: rel || "" });
-    return;
-  }
-
-  if (tool === "Bash" && SHUNT_TRACKER && repo.namespace) {
-    const search = ghIssueSearchInCommand(commandText(input));
-    if (search) {
-      await settleTrackerSearch(repo, { search, sessionId, ctxBase });
-      return;
-    }
-  }
-
-  if (tool === "Bash" && SHUNT_BASH) {
-    // Each bulk segment of a `;` / `&&` / `|` chain is judged in order; the
-    // first deny ends the call (one deny per hook), passes are all counted.
-    for (const bulk of parseBashBulkSegments(commandText(input))) {
-      if (await settleBashBulk(repo, { bulk, cwd: path.resolve(cwd, bulk.cwd || "."), sessionId, ctxBase })) return;
-    }
-  }
-}
-
-/** One bulk-shaped Bash segment; true when it was denied. */
-async function settleBashBulk(repo, { bulk, cwd, sessionId, ctxBase }) {
-  const root = repo.root;
-  if (bulk.kind === "read") {
-    const abs = path.resolve(cwd, bulk.file);
-    const rel = pathUnder(root, abs);
-    if (rel == null) return false;
-    // A `sed -n 'A,Bp'` / `head -n N` / `tail -n +A` /
-    // `awk 'NR>=A && NR<=B'` slice carries its span, so the read-window
-    // cap judges it exactly as Read(offset, limit); a whole-file `cat`,
-    // `nl`, `tac`, `sed -n p` keeps the whole-file rule.
-    const cmdName = bulk.cmd || "cat";
-    return settleRead(repo, {
-      tool: `Bash:${cmdName}`,
-      rel,
-      abs,
-      sessionId,
-      ctxBase,
-      offset: bulk.offset,
-      limit: bulk.limit,
-      denyRewrite: (t) =>
-        t
-          .replace("Whole-file reads are", `\`${cmdName}\` of a whole file is`)
-          .replace(/^loom-code-shunt: Read of /, `loom-code-shunt: \`${cmdName}\` of `),
-    });
-  }
-  const abs = path.resolve(cwd, bulk.dir);
-  const rel = pathUnder(root, abs);
-  let isFile = false;
-  try {
-    isFile = fs.statSync(abs).isFile();
-  } catch {
-    return false;
-  }
+  const payload = await readStdinObject();
+  if (process.argv[2] === "SessionEnd") return finish(await endSession(payload));
+  const adapter = await import(ADAPTERS[client]);
+  const call = adapter.parse(payload);
+  if (!call) return finish(adapter.ALLOW_OUTPUT);
   const ctx = {
-    ...ctxBase,
-    rel,
-    isFile,
-    pattern: bulk.pattern,
-    modified: isFile && rel != null ? gitStatusClass(root, rel) : "",
+    deadline: START + HOOK_DEADLINE_MS,
+    segments: [],
+    mcpTool: adapter.mcpTool,
+    readCaps: adapter.READ_CAPS,
+    shellPrefix: adapter.SHELL_PREFIX,
   };
-  const verdict = await answerSymbolDeny(classifySymbolGrep(ctx, sessionId), repo, ctx, {
-    cwd,
-    files: bulk.files || [bulk.dir],
-  });
-  return settle(repo, { tool: "Bash:grep", verdict, tokens: 0, path: rel || "" });
+  const search = call.kind === "shell" && TRACKER_CLIENTS.has(client) && ghIssueSearchInCommand(call.shell.command);
+  if (call.kind === "shell") ctx.segments = parseBashBulkSegments(call.shell.command);
+  const judged = call.kind !== "shell" || Boolean(search) || ctx.segments.length > 0;
+  // Nothing to judge. Codex goes on while the checkout's repository entry has
+  // lapsed: it starts this before every shell command, and the judge renews
+  // the entry. While the entry is fresh, the policy is not loaded.
+  if (!judged && (client !== "codex" || !(await import("../lib/repo-due.mjs")).lookupDue(call.cwd)))
+    return finish(adapter.ALLOW_OUTPUT);
+  const { noRecallNow, offView } = await import("../lib/session-switches.mjs");
+  // The session is the adapter's: Cursor names it conversation_id, Copilot CLI sessionId.
+  const view = offView({ ...payload, session_id: call.session_id });
+  if (view.off || noRecallNow(payload, view, "PreToolUse")) return finish(adapter.ALLOW_OUTPUT);
+  if (judged && !(await claimCall(call))) return finish(adapter.ALLOW_OUTPUT);
+  if (search) {
+    const { judgeTracker } = await import("../lib/tracker-shunt.mjs");
+    const verdict = await judgeTracker(call, search, ctx);
+    if (verdict) return finish(adapter.reply(verdict).stdout);
+  }
+  const { judge } = await import("../lib/code-policy.mjs");
+  return finish(adapter.reply(await judge(call, ctx)).stdout);
 }
 
-main()
-  .catch(() => {})
-  .finally(() => scheduleExit(0));
+/** The end of a session: flush its event spools while the code plane runs
+ *  (the flusher posts only then), and give the client's allow output. Off the
+ *  record the spools wait for the idle sweep, as the capture hook leaves them. */
+async function endSession(payload) {
+  const adapter = await import(ADAPTERS[client]);
+  const { planeEnabled } = await import("../lib/loom-client.mjs");
+  if (!planeEnabled("code")) return adapter.ALLOW_OUTPUT;
+  const session = adapter.sessionOf(payload);
+  const { offView } = await import("../lib/session-switches.mjs");
+  if (!offView({ ...payload, session_id: session }).off) (await import("../lib/code-events.mjs")).flushSession(session);
+  return adapter.ALLOW_OUTPUT;
+}
+
+main().catch(() => finish(allow));

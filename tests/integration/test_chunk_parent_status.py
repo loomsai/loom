@@ -17,7 +17,7 @@ _BASE = {"active", "conflicted", "session-only", "point-write"}
 _VECTOR = [1.0] + [0.0] * 3071
 
 
-def _parent(ch, ns, key, status, *, user="reader", session="session", invalid_at=None):
+def _parent(ch, ns, key, status, *, user="reader", session="session"):
     columns = [
         "org",
         "namespace",
@@ -29,7 +29,6 @@ def _parent(ch, ns, key, status, *, user="reader", session="session", invalid_at
         "value",
         "status",
         "created_at",
-        "invalid_at",
     ]
     ch.insert(
         "loom.memory",
@@ -45,7 +44,6 @@ def _parent(ch, ns, key, status, *, user="reader", session="session", invalid_at
                 '"parent text"',
                 status,
                 datetime(2020, 1, 1),
-                invalid_at,
             ]
         ],
         column_names=columns,
@@ -92,16 +90,23 @@ def _chunk(ch, ns, key, index, *, user="reader", session="session", content=None
 
 def _read(ch, ns, **options):
     q = _q(org=ORG, namespace=ns, agent="*", **options)
-    params = {"org": ORG, "ns": ns}
-    pred = _chunk_parent_pred(q, params)
-    return {
-        r[0]
-        for r in ch.query(
-            "SELECT c.content FROM loom.memory_chunks AS c FINAL "
-            "WHERE c.org = {org:String} AND c.namespace = {ns:String} " + pred,
-            parameters=params,
-        ).result_rows
-    }
+
+    def contents(chunks: str = "") -> set[str]:
+        params = {"org": ORG, "ns": ns}
+        pred = _chunk_parent_pred(q, params, chunks)
+        return {
+            r[0]
+            for r in ch.query(
+                "SELECT c.content FROM loom.memory_chunks AS c FINAL "
+                "WHERE c.org = {org:String} AND c.namespace = {ns:String} " + pred,
+                parameters=params,
+            ).result_rows
+        }
+
+    whole = contents()
+    # A statement that names its chunks reads their parents by key and excludes the same text.
+    assert contents("chunk_index < 100") == whole
+    return whole
 
 
 @pytest.fixture
@@ -182,29 +187,18 @@ def test_hard_tags_require_a_matching_parent_and_still_exclude_retired_text(ch_c
     assert _read(ch_client, parents, tags=["topic"]) == {"active", "conflicted"}
 
 
-def test_knowledge_time_keeps_only_parents_that_were_served_at_the_anchor(ch_client):
-    ns = "history-" + uuid.uuid4().hex
-    for index, (key, retirement) in enumerate(
-        [
-            ("retired-after", datetime(2020, 1, 3)),
-            ("retired-before", datetime(2020, 1, 1, 12)),
-        ]
-    ):
-        _parent(ch_client, ns, key, "superseded", invalid_at=retirement)
-        _chunk(ch_client, ns, key, index)
-    _parent(ch_client, ns, "active", "active")
-    _chunk(ch_client, ns, "active", 2)
-    assert _read(ch_client, ns) == {"active"}
-    assert _read(ch_client, ns, as_of=datetime(2020, 1, 2), as_of_basis="knowledge_time") == {
-        "active",
-        "retired-after",
-    }
-
-
 @pytest.mark.parametrize("user,session", [("", "session"), ("reader", ""), ("", "")])
 def test_explicit_blank_parent_identity_still_excludes_rejected_text(ch_client, user, session):
     ns = "blank-parent-" + uuid.uuid4().hex
     for index, status in enumerate(["active", "rejected"]):
         _parent(ch_client, ns, status, status, user=user, session=session)
         _chunk(ch_client, ns, status, index, user=user or "-", session=session or "-")
+    assert _read(ch_client, ns) == {"active"}
+
+
+def test_a_blank_chunk_identity_matches_its_dash_parent(ch_client):
+    ns = "blank-chunk-" + uuid.uuid4().hex
+    for index, status in enumerate(["active", "rejected"]):
+        _parent(ch_client, ns, status, status, user="-", session="-")
+        _chunk(ch_client, ns, status, index, user="", session="")
     assert _read(ch_client, ns) == {"active"}

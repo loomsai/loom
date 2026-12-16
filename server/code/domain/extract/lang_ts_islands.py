@@ -315,20 +315,21 @@ def islands_by_statement(statements: list[Statement], islands: list[Island]) -> 
 def narrow_by_dialect(
     name_table: dict[str, list[tuple[str, str, str]]],
     dialect: str,
-    scope_dialects: dict[str, str] | None,
+    symbol_dialects: dict[str, set[str]] | None,
 ) -> dict[str, list[tuple[str, str, str]]]:
-    """A name with several table definitions keeps the ones whose defining file speaks
-    the island's dialect (the file-level `dialect` facet, keyed by module scope).
+    """A name with several table definitions keeps the ones that speak the island's
+    dialect (`symbol_dialects`, keyed by symbol id, as one file's SQL can create tables
+    in several databases).
     langfuse's Postgres half has `observations`, `traces`, `scores` beside the
     ClickHouse tables of the same names; a ClickHouse query must bind to the ClickHouse
     `CREATE TABLE`, and a name that stays ambiguous after the narrowing stays unbound,
     as the resolver's ladder leaves it."""
-    if not dialect or not scope_dialects:
+    if not dialect or not symbol_dialects:
         return name_table
     out: dict[str, list[tuple[str, str, str]]] = {}
     for name, cands in name_table.items():
         if len(cands) > 1:
-            kept = [c for c in cands if scope_dialects.get(c[1].split("::", 1)[0]) == dialect]
+            kept = [c for c in cands if dialect in symbol_dialects.get(c[0], ())]
             cands = kept or cands
         out[name] = cands
     return out
@@ -341,7 +342,7 @@ def island_edges(
     name_table: dict[str, list[tuple[str, str, str]]],
     *,
     rw_kinds: bool = False,
-    scope_dialects: dict[str, str] | None = None,
+    symbol_dialects: dict[str, set[str]] | None = None,
 ) -> list[Edge]:
     """Statement → table / function edges (`sql_edges` over the SQL-gated table,
     narrowed to the island's dialect when a table name is defined in several stores)
@@ -357,7 +358,7 @@ def island_edges(
     seen: set[tuple[str, str, str, int]] = set()
     for st, scope in zip(statements, scopes, strict=True):
         fn = by_qname.get(scope)
-        table = narrow_by_dialect(name_table, dialect_of.get(st.ordinal, ""), scope_dialects)
+        table = narrow_by_dialect(name_table, dialect_of.get(st.ordinal, ""), symbol_dialects)
         for e in sql_edges(pf.path, scope, [st], [], table, rw_kinds=rw_kinds):
             edges.append(e)
             if fn is None or fn.kind != "function":

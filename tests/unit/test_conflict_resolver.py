@@ -17,8 +17,10 @@ import pytest
 from server.memory.app import conflict_resolver as resolver
 from server.memory.app import intent_marks
 from server.memory.domain import conflict_resolution as cr
+from server.memory.domain.fact_scope import EVERYWHERE_KEY
 from server.memory.store import conflict_resolver as queue
 from server.settings import Settings, settings
+from tests.unit import clickhouse_local
 
 # What decided a retirement, as `_act_on_verdicts` passes it.
 _WHY = {
@@ -418,6 +420,63 @@ async def test_a_key_held_in_many_sessions_leaves_room_for_flags_and_near_peers(
     assert "LIMIT {same_lim:UInt32}" in anchored_sql and params["same_lim"] == 4
 
 
+async def test_undecided_peer_never_judged() -> None:
+    # An idea nobody decided is no rule to contradict: an unflagged one never joins a
+    # cluster, a flagged one does (its flag was set before and still owes a judgement).
+    near = [_near("s2", "k2", 0.10), _near("s3", "k3", 0.20)]
+    rows = [_peer_row("m2", "s2", "k2", "v"), _peer_row("m3", "s3", "k3", "v") | {"undecided": 1}]
+    peers = (await queue.cluster_peers(_q(), floor=0.6, limit=8, ch=_ClusterCH(near, rows))).peers
+    assert [p["memory_id"] for p in peers] == ["m2"]
+    flagged = await queue.cluster_peers(
+        _q(), floor=0.6, limit=8, prefer=frozenset({"m3"}), ch=_ClusterCH(near, rows)
+    )
+    assert [p["memory_id"] for p in flagged.peers] == ["m2", "m3"]
+
+
+async def test_an_undecided_row_is_clustered_with_its_flags_alone() -> None:
+    near = [_near("s2", "k2", 0.10), _near("s3", "office_city", 0.20)]
+    rows = [_peer_row("m2", "s2", "k2", "v"), _peer_row("m3", "s3", "office_city", "v")]
+    rows.append(_peer_row("m4", "s4", "k4", "v"))
+    ch = _ClusterCH(near, rows, flagged=[_near("s4", "k4", 0.5)])
+    cluster = await queue.cluster_peers(
+        _q(), floor=0.6, limit=8, prefer=frozenset({"m4"}), only_flagged=True, ch=ch
+    )
+    assert [p["memory_id"] for p in cluster.peers] == ["m4"] and cluster.flags_left == set()
+
+
+@pytest.mark.skipif(clickhouse_local.CLICKHOUSE is None, reason="clickhouse binary not installed")
+def test_the_peer_rows_statement_reads_the_stage_from_the_table_columns() -> None:
+    # The stage's hash term reads `memory.content_sha256`, the column, beside the item
+    # aliased `content_sha256`: a person's attestation of the stored text still decides
+    # the row, and one of another text does not.
+    h, idea = "a" * 64, ["source:claude-code", "source_role:assistant"]
+    values = ", ".join(
+        f"('o', 'ns', 'a', 'u', 's{i}', 'k{i}', 'preference', 'v', {idea}, '{by}', '{sha}', '{h}',"
+        f" '{i}{i}{i}{i}{i}{i}{i}{i}-1111-1111-1111-111111111111')"
+        for i, by, sha in ((1, "", ""), (2, "human:alice", h), (3, "human:alice", "b" * 64))
+    )
+    insert = (
+        "INSERT INTO loom.memory (org, namespace, agent, user_id, session_id, memory_key,"
+        " memory_type, value, tags, verified_by, verified_sha256, content_sha256, memory_id)"
+        f" VALUES {values}"
+    )
+    rows = clickhouse_local.run(
+        [clickhouse_local.ddl("memory"), insert],
+        queue._PEER_ROWS_SQL,
+        {
+            "org": "o",
+            "ns": "ns",
+            "mt": "preference",
+            "users": ["u"],
+            "anon": 0,
+            "a": "a",
+            "ids": [("a", "u", f"s{i}", f"k{i}") for i in (1, 2, 3)],
+        },
+    )
+    got = {r["memory_key"]: bool(r["undecided"]) for r in rows}
+    assert got == {"k1": True, "k2": False, "k3": True}
+
+
 # --- one row --------------------------------------------------------------------------------
 
 
@@ -447,6 +506,7 @@ def _mem(mid: str = "m1", **kw: Any) -> Any:
         valid_to=None,
         sensitivity="",
         version=0,
+        tags=[],
     )
     return NS(**(base | kw))
 
@@ -469,6 +529,10 @@ def row_env(monkeypatch: pytest.MonkeyPatch) -> NS:
         acted=[],
         audits=[],
         llm_calls=0,
+        captured_settings={
+            "captured_conflict_policy": "manual_review",
+            "captured_conflict_confidence": 0.98,
+        },
     )
     # The peer was stated a day before the judged row.
     day_before = datetime(2026, 1, 1)
@@ -537,6 +601,11 @@ def row_env(monkeypatch: pytest.MonkeyPatch) -> NS:
         e.audit_model = model
 
     monkeypatch.setattr(resolver, "_current", current)
+
+    async def namespace_write_row(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return e.captured_settings
+
+    monkeypatch.setattr("server.memory.store.conflicts.namespace_write_row", namespace_write_row)
     monkeypatch.setattr(queue, "cluster_peers", cluster)
     monkeypatch.setattr(resolver, "judge", judge)
     monkeypatch.setattr(queue, "stamp_judged", stamp)
@@ -580,10 +649,45 @@ def row_env(monkeypatch: pytest.MonkeyPatch) -> NS:
     return e
 
 
-async def _resolve(policy: str = "newest_wins") -> resolver.Counts:
+async def _resolve(
+    policy: str = "newest_wins",
+    *,
+    captured_policy: str = "manual_review",
+    captured_confidence: float = 0.98,
+) -> resolver.Counts:
     counts = resolver.Counts()
-    await resolver.resolve_row(_q(), policy=policy, counts=counts)
+    await resolver.resolve_row(
+        _q(),
+        policy=policy,
+        counts=counts,
+        captured_policy=captured_policy,
+        captured_confidence=captured_confidence,
+    )
     return counts
+
+
+_IDEA_TAGS = ["source:claude-code", "source_role:assistant"]
+
+
+async def test_undecided_row_stamped_unjudged(row_env: NS) -> None:
+    # Owed with no flag (an older build marked it): an undecided row disputes nothing, so
+    # it is stamped judged with no cluster read and no model call.
+    row_env.mem = _mem(memory_type="preference", tags=_IDEA_TAGS)
+    await _resolve()
+    assert row_env.stamped == ["office_city"] and row_env.llm_calls == 0
+    assert not hasattr(row_env, "cluster_kw") and row_env.acted == []
+
+
+async def test_flagged_undecided_pair_still_judged(row_env: NS) -> None:
+    # A flag set before is judged, against the row's flagged peers alone.
+    row_env.mem = _mem(memory_type="preference", tags=_IDEA_TAGS, conflict_with=["m2"])
+    await _resolve()
+    assert row_env.cluster_kw["only_flagged"] is True and row_env.llm_calls == 1
+    assert row_env.stamped == ["office_city"]
+    # A decided row's cluster reads every peer.
+    row_env.mem, row_env.llm_calls = _mem(), 0
+    await _resolve()
+    assert row_env.cluster_kw["only_flagged"] is False and row_env.llm_calls == 1
 
 
 async def test_a_confident_update_under_newest_wins_retires_and_stamps(row_env: NS) -> None:
@@ -593,6 +697,113 @@ async def test_a_confident_update_under_newest_wins_retires_and_stamps(row_env: 
     assert row_env.audits[0][0]["action"] == cr.RETIRE
     assert row_env.notes[0].value == "Office is in Paris", "the prompt shows text, not JSON"
     assert row_env.audit_model == "gpt-6.1-sol-2026-09-01"
+
+
+@pytest.mark.parametrize(
+    ("winner", "peer", "policy", "expected"),
+    [
+        ("", "", "resolver_update", []),
+        ("codex", "", "resolver_update", []),
+        ("codex", "claude-code", "manual_review", []),
+        ("codex", "claude-code", "resolver_update", [(cr.RETIRE, "m1", "m2")]),
+    ],
+)
+async def test_below_general_floor_only_eligible_captured_heads_change(
+    row_env: NS, winner: str, peer: str, policy: str, expected: list
+) -> None:
+    row_env.answer = _answer(_entry("p1", "update", 0.8))
+    row_env.mem.capture_origin = winner
+    row_env.heads["m2"].capture_origin = peer
+    row_env.captured_settings = {
+        "captured_conflict_policy": policy,
+        "captured_conflict_confidence": 0.75,
+    }
+    await _resolve(captured_policy="resolver_update", captured_confidence=0.75)
+    assert row_env.acted == expected
+    assert bool(row_env.audits) == bool(expected)
+
+
+@pytest.mark.parametrize(
+    ("policy", "confidence", "captured", "peer_newer", "expected"),
+    [
+        # The general policy retires captured rows as it retires any other.
+        ("newest_wins", 0.99, "manual_review", False, [(cr.RETIRE, "m1", "m2")]),
+        # The captured policy retires below the general floor;
+        ("manual_review", 0.8, "resolver_update", False, [(cr.RETIRE, "m1", "m2")]),
+        # one the order refuses leaves the general action: none here,
+        ("manual_review", 0.8, "resolver_update", True, []),
+        # and a flag here.
+        ("manual_review", 0.97, "resolver_update", True, [(cr.FLAG, "m1", "m2")]),
+    ],
+)
+async def test_the_captured_policy_only_adds_retirements(
+    row_env: NS, policy: str, confidence: float, captured: str, peer_newer: bool, expected: list
+) -> None:
+    row_env.answer = _answer(_entry("p1", "update", confidence))
+    row_env.mem.capture_origin = "codex"
+    row_env.heads["m2"].capture_origin = "claude-code"
+    row_env.mem.session_id = row_env.heads["m2"].session_id = "s1"
+    row_env.peers[0]["session_id"] = "s1"
+    if peer_newer:
+        row_env.asserted = {"m1": _PEER_AT, "m2": _ROW_AT}
+    row_env.captured_settings = {
+        "captured_conflict_policy": captured,
+        "captured_conflict_confidence": 0.75,
+    }
+    await _resolve(policy, captured_policy=captured, captured_confidence=0.75)
+    assert row_env.acted == expected
+
+
+async def test_setting_changed_during_judge_is_rechecked_before_retirement(
+    row_env: NS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    row_env.mem.capture_origin = "codex"
+    row_env.heads["m2"].capture_origin = "claude-code"
+    row_env.mem.session_id = row_env.heads["m2"].session_id = "s1"
+    row_env.peers[0]["session_id"] = "s1"
+    row_env.captured_settings = {
+        "captured_conflict_policy": "resolver_update",
+        "captured_conflict_confidence": 0.9,
+    }
+    original_judge = resolver.judge
+
+    async def judge_then_owner_changes_settings(new: Any, notes: list[Any]) -> Any:
+        result = await original_judge(new, notes)
+        row_env.captured_settings = {
+            "captured_conflict_policy": "manual_review",
+            "captured_conflict_confidence": 0.98,
+        }
+        return result
+
+    monkeypatch.setattr(resolver, "judge", judge_then_owner_changes_settings)
+    await _resolve("manual_review", captured_policy="resolver_update", captured_confidence=0.9)
+    assert row_env.acted == [(cr.FLAG, "m1", "m2")]
+
+
+async def test_higher_confidence_floor_during_judge_blocks_retirement(
+    row_env: NS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    row_env.mem.capture_origin = "codex"
+    row_env.heads["m2"].capture_origin = "claude-code"
+    row_env.mem.session_id = row_env.heads["m2"].session_id = "s1"
+    row_env.peers[0]["session_id"] = "s1"
+    row_env.captured_settings = {
+        "captured_conflict_policy": "resolver_update",
+        "captured_conflict_confidence": 0.99,
+    }
+    original_judge = resolver.judge
+
+    async def judge_then_owner_raises_floor(new: Any, notes: list[Any]) -> Any:
+        result = await original_judge(new, notes)
+        row_env.captured_settings = {
+            "captured_conflict_policy": "resolver_update",
+            "captured_conflict_confidence": 1.0,
+        }
+        return result
+
+    monkeypatch.setattr(resolver, "judge", judge_then_owner_raises_floor)
+    await _resolve("manual_review", captured_policy="resolver_update", captured_confidence=0.9)
+    assert row_env.acted == [(cr.FLAG, "m1", "m2")]
 
 
 async def test_the_record_and_follow_run_after_the_keys_locks_are_released(
@@ -765,6 +976,56 @@ async def test_an_update_whose_peer_was_not_asserted_first_is_flagged(
     assert row_env.audits[0][0]["action"] == cr.FLAG
 
 
+@pytest.mark.parametrize("policy", ["auto_reinforce", "newest_wins"])
+async def test_a_sure_update_from_a_lower_standing_source_is_flagged_not_retired(
+    row_env: NS, monkeypatch: pytest.MonkeyPatch, policy: str
+) -> None:
+    # The judged row came from a tool result; the row it would retire was asserted.
+    recorded: list[tuple[str, dict[str, Any]]] = []
+
+    async def emit(event_type: str, **kw: Any) -> str:
+        recorded.append((event_type, kw["subject"]))
+        return "h"
+
+    monkeypatch.setattr("server.observability.audit.emit", emit)
+    row_env.mem.source_class = "external"
+    row_env.heads["m2"].source_class = "asserted"
+    counts = await _resolve(policy)
+    assert row_env.acted == [(cr.FLAG, "m1", "m2")]
+    assert (counts.retired, counts.flagged) == (0, 1)
+    (pair,) = row_env.audits[0]
+    assert (pair["peer_id"], pair["action"], pair["verdict"]) == ("m2", cr.FLAG, "update")
+    assert pair["reason"] == "lower_standing_successor"
+    ((event, subject),) = recorded
+    assert event == "memory.auto_supersede_refused"
+    assert (subject["reason"], subject["path"]) == ("lower_standing_successor", "conflict_resolver")
+    assert subject["kept"] == [
+        {
+            "memory_id": "m2",
+            "memory_key": "office_city",
+            "agent": "a",
+            "user_id": "u",
+            "session_id": "s2",
+            "successor": "m1",
+            "successor_key": "office_city",
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    ("judged", "peer"), [("asserted", "external"), ("extracted", "extracted"), ("external", "")]
+)
+async def test_a_sure_update_of_equal_or_higher_standing_retires_as_before(
+    row_env: NS, judged: str, peer: str
+) -> None:
+    row_env.mem.source_class = judged
+    row_env.heads["m2"].source_class = peer
+    counts = await _resolve()
+    assert row_env.acted == [(cr.RETIRE, "m1", "m2")] and counts.retired == 1
+    (pair,) = row_env.audits[0]
+    assert pair["action"] == cr.RETIRE and "reason" not in pair
+
+
 @pytest.mark.parametrize(
     ("answer", "policy", "want"),
     [
@@ -891,6 +1152,16 @@ async def test_a_definition_is_stamped_without_a_call_however_it_was_queued(row_
     row_env.dead = {"m9"}
     await _resolve()
     assert row_env.unlinked == [("m1", ("m9",))]
+    assert row_env.llm_calls == 0 and row_env.acted == [] and row_env.stamped == ["office_city"]
+
+
+@pytest.mark.parametrize("kind", ["requirement", "hypothesis", "experiment"])
+async def test_a_queued_kind_row_is_stamped_without_a_model_call(row_env: NS, kind: str) -> None:
+    # Judged against no row under another key, as a definition is: the resolver neither
+    # flags nor retires one, and an LLM update never changes a hypothesis's evidence.
+    row_env.mem.memory_type = kind
+    row_env.mem.status, row_env.mem.conflict_with = "conflicted", ["m2"]
+    await _resolve()
     assert row_env.llm_calls == 0 and row_env.acted == [] and row_env.stamped == ["office_city"]
 
 
@@ -1190,8 +1461,9 @@ async def test_a_flag_already_raised_is_not_written_again(monkeypatch) -> None:
     monkeypatch.setattr(queue, "stamp_judged", stamp)
     a = _mem("m1", status="conflicted", conflict_with=["m2"])
     b = _mem("m2", org="o", status="conflicted", conflict_with=["m1"], session_id="s3")
-    assert await resolver._flag("o", a, b) is False and called == []
-    assert stamped == [], "confirmed, not written: the peer keeps its own mark"
+    # Confirmed, not written: the peer keeps its own mark; the pair goes in the audit row.
+    assert await resolver._flag("o", a, b) is True and called == []
+    assert stamped == []
     peer = _mem("m2", org="o", session_id="s2", content_sha256="sha-m2", version=7)
     assert await resolver._flag("o", _mem("m1"), peer) is True
     assert called[0]["expected_sha256"] == "sha-new", "only the judged write is flagged"
@@ -1433,7 +1705,17 @@ def pass_env(monkeypatch: pytest.MonkeyPatch) -> NS:
     from server.memory.workers import conflict_resolver as worker
     from server.observability import budget
 
-    e = NS(owed=[], recheck=[], resolved=[], over=set(), raise_for={}, slow=0.0, stamped=[])
+    e = NS(
+        owed=[],
+        recheck=[],
+        resolved=[],
+        over=set(),
+        raise_for={},
+        slow=0.0,
+        stamped=[],
+        policy_rows={},
+        captured_options=[],
+    )
     e.left_owed = set()
     monkeypatch.setattr(worker, "_state", worker._State())
     e.in_flight = e.most_in_flight = 0
@@ -1471,7 +1753,15 @@ def pass_env(monkeypatch: pytest.MonkeyPatch) -> NS:
         e.cap_reads.append(kw)
         return (org, namespace) in e.over
 
-    async def resolve(q, *, policy, counts, shown=frozenset()):
+    async def resolve(
+        q,
+        *,
+        policy,
+        counts,
+        shown=frozenset(),
+        captured_policy="manual_review",
+        captured_confidence=0.98,
+    ):
         e.in_flight += 1
         e.most_in_flight = max(e.most_in_flight, e.in_flight)
         await asyncio.sleep(e.slow)
@@ -1479,6 +1769,7 @@ def pass_env(monkeypatch: pytest.MonkeyPatch) -> NS:
         if q["memory_key"] in e.raise_for:
             raise e.raise_for[q["memory_key"]]
         e.resolved.append((q["org"], q["namespace"], q["memory_key"], policy))
+        e.captured_options.append((captured_policy, captured_confidence))
         counts.judged += 1
         return frozenset({"m2"}) if q["memory_key"] in e.left_owed else None
 
@@ -1488,6 +1779,14 @@ def pass_env(monkeypatch: pytest.MonkeyPatch) -> NS:
     async def policy(org, namespace, ch=None):
         return "newest_wins"
 
+    async def namespace_row(org, namespace, *, ch=None):
+        return {
+            "default_conflict_policy": "newest_wins",
+            "captured_conflict_policy": "manual_review",
+            "captured_conflict_confidence": 0.98,
+            **e.policy_rows.get((org, namespace), {}),
+        }
+
     monkeypatch.setattr(queue, "owed_rows", owed)
     monkeypatch.setattr(queue, "unjudged_conflicted_rows", recheck)
     monkeypatch.setattr(queue, "queued_namespaces", namespaces)
@@ -1496,9 +1795,24 @@ def pass_env(monkeypatch: pytest.MonkeyPatch) -> NS:
     monkeypatch.setattr(budget, "namespace_over_cap", over)
     monkeypatch.setattr(resolver, "resolve_row", resolve)
     monkeypatch.setattr("server.memory.app.conflicts.namespace_conflict_policy", policy)
+    monkeypatch.setattr("server.memory.store.conflicts.namespace_write_row", namespace_row)
     monkeypatch.setattr("server.core.ch.get_client", lambda: object())
     e.run = worker.run_pass
     return e
+
+
+async def test_a_pass_reads_the_captured_conflict_policy_for_each_namespace(
+    pass_env: NS,
+) -> None:
+    pass_env.owed = [_q(memory_key="captured")]
+    pass_env.policy_rows[("o", "ns")] = {
+        "captured_conflict_policy": "resolver_update",
+        "captured_conflict_confidence": 0.93,
+    }
+
+    await pass_env.run()
+
+    assert pass_env.captured_options == [("resolver_update", 0.93)]
 
 
 async def test_a_pass_handles_each_tenant_on_its_own_and_each_row_once(pass_env: NS) -> None:
@@ -1561,7 +1875,9 @@ async def test_an_answer_whose_action_failed_breaks_a_refusal_streak(
 
     monkeypatch.setattr(settings, "memory_conflict_resolver_concurrency", 1)
 
-    async def resolve(q: Any, *, policy: str, counts: Any, shown: Any = frozenset()) -> None:
+    async def resolve(
+        q: Any, *, policy: str, counts: Any, shown: Any = frozenset(), **_capture: Any
+    ) -> None:
         if q["memory_key"] == "answered":
             counts.judged += 1
             raise resolver.JudgedThenFailed("RuntimeError: insert failed")
@@ -1583,7 +1899,9 @@ async def test_another_namespaces_answer_breaks_no_refusal_streak(
     whose rows stay owed instead of being stamped."""
     order = {k: asyncio.Event() for k in ("answered", "quiet")}
 
-    async def resolve(q: Any, *, policy: str, counts: Any, shown: Any = frozenset()) -> None:
+    async def resolve(
+        q: Any, *, policy: str, counts: Any, shown: Any = frozenset(), **_capture: Any
+    ) -> None:
         key = q["memory_key"]
         if key == "b-answered":
             counts.judged += 1
@@ -1779,7 +2097,7 @@ async def test_a_failure_that_escapes_a_row_ends_the_pass_with_no_row_running(
 
     running: set[str] = set()
 
-    async def resolve(q, *, policy, counts, shown=frozenset()):
+    async def resolve(q, *, policy, counts, shown=frozenset(), **_capture):
         running.add(q["memory_key"])
         try:
             await asyncio.sleep(0 if q["memory_key"] == "k1" else 0.2)
@@ -1904,9 +2222,8 @@ async def test_the_judge_maps_a_404_to_model_unavailable(monkeypatch) -> None:
         (403, resolver.ModelUnavailable),
         (400, resolver.Unjudgeable),
         (422, resolver.Unjudgeable),
-        (408, "transient"),
-        (429, "transient"),
-        (503, "transient"),
+        (501, "transient"),
+        (503, "down"),
     ],
 )
 async def test_the_judge_tells_a_refusal_from_a_transient_failure(
@@ -1915,16 +2232,21 @@ async def test_the_judge_tells_a_refusal_from_a_transient_failure(
     import httpx
 
     import server.llm.client as llm_client
+    from server.clients._retry import unavailable_after_retries
+    from server.core.errors import ProviderUnavailableError
 
     class Failing:
         async def complete(self, *a: Any, **k: Any) -> Any:
             req = httpx.Request("POST", "https://llm.example/v1")
-            raise httpx.HTTPStatusError(
-                f"{status} error", request=req, response=httpx.Response(status, request=req)
-            )
+            # As a provider client raises it: a retried status once its tries are spent.
+            with unavailable_after_retries("openai", "gpt-6.1-sol"):
+                raise httpx.HTTPStatusError(
+                    f"{status} error", request=req, response=httpx.Response(status, request=req)
+                )
 
     monkeypatch.setattr(llm_client, "get_llm_client_without_fallback", lambda m, **kw: Failing())
-    want = httpx.HTTPStatusError if raised == "transient" else raised
+    outcomes = {"transient": httpx.HTTPStatusError, "down": ProviderUnavailableError}
+    want = outcomes.get(raised, raised)
     with pytest.raises(want) as caught:
         await resolver.judge(cr.Note("n", "k", "v"), _PEERS)
     assert type(caught.value) is want
@@ -2098,6 +2420,7 @@ async def test_a_peer_below_the_threshold_marks_the_write_but_never_flags_it(mon
     monkeypatch.setattr(cf, "get_client", lambda: ch)
     monkeypatch.setattr(settings, "memory_conflict_resolver_enabled", True)
     res = await cf.check_on_commit(
+        write_scope=EVERYWHERE_KEY,
         new_user_id="-",
         org="o",
         namespace="n",
@@ -2110,7 +2433,7 @@ async def test_a_peer_below_the_threshold_marks_the_write_but_never_flags_it(mon
         resolved_threshold=0.85,
         resolved_duplicate_threshold=0.97,
         resolved_policy="auto_reinforce",
-        allowlisted_keys=set(),
+        allowlisted_keys={},
     )
     assert res.verdict == "clear" and res.peers == [] and res.review is True
     monkeypatch.setattr(settings, "memory_conflict_resolver_min_similarity", 0.60)

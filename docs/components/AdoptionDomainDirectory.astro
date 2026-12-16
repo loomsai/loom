@@ -1,0 +1,328 @@
+---
+import { Button } from "@clickhouse/click-ui/Button";
+import { InputElement, InputWrapper } from "@clickhouse/click-ui/InputWrapper";
+import { Panel } from "@clickhouse/click-ui/Panel";
+import { Table } from "@clickhouse/click-ui/Table";
+import { Text } from "@clickhouse/click-ui/Text";
+import { Title } from "@clickhouse/click-ui/Title";
+import { createElement } from "react";
+import AdoptionState from "./AdoptionState.astro";
+
+type DatabaseVersion = [string, string];
+
+interface InstallationActivity {
+  active_accounts: number | null;
+  successful_requests: number;
+  loom_version: string;
+  clickhouse: DatabaseVersion;
+  postgres: DatabaseVersion;
+  first_seen: string;
+  last_seen: string;
+}
+
+interface DomainActivity {
+  active_accounts: number | null;
+  account_reporting_installations: number;
+  successful_requests: number;
+  active_installations: number;
+  loom_version: string | null;
+  clickhouse_versions?: DatabaseVersion[];
+  postgres_versions?: DatabaseVersion[];
+  installations?: InstallationActivity[];
+  first_seen: string | null;
+  last_seen: string | null;
+}
+
+interface Props {
+  names: string[] | null;
+  ranked: boolean;
+  metrics?: Record<string, DomainActivity>;
+  days: number;
+  path: string;
+  state: Record<string, string | number>;
+}
+
+const { names, ranked, metrics = {}, days, path, state } = Astro.props;
+const pageSize = 12;
+const query = String(state.domain_q ?? "");
+const byName = state.domain_sort === "name";
+const searched = query.toLowerCase();
+const unassignedLabel = "No domain assigned";
+const matching = (names ?? []).filter(
+  (domain) =>
+    domain.toLowerCase().includes(searched) || (domain === "-" && unassignedLabel.toLowerCase().includes(searched)),
+);
+if (byName)
+  matching.sort((left, right) => Number(left === "-") - Number(right === "-") || left.localeCompare(right, "en"));
+const lastPage = Math.max(1, Math.ceil(matching.length / pageSize));
+const page = Math.min(lastPage, Math.max(1, Number(state.domain_page) || 1));
+const offset = (page - 1) * pageSize;
+const displayed = matching.slice(offset, offset + pageSize);
+const number = new Intl.NumberFormat("en-US");
+const date = new Intl.DateTimeFormat("en", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
+const total = names?.length ?? 0;
+const formatted = (value?: number | null) => (value == null ? "—" : number.format(value));
+const day = (value?: string | null) => (value ? date.format(Date.parse(value)) : "—");
+const databaseVersion = ([hosting, version]: DatabaseVersion) => {
+  const label = { cloud: "Cloud", oss: "OSS", chdb: "chDB" }[hosting] ?? "";
+  return [label, version].filter(Boolean).join(" ") || "—";
+};
+const databaseVersions = (pairs?: DatabaseVersion[]) => pairs?.map(databaseVersion).join(", ") || "—";
+const anchor = "#reported-contact-domains";
+const action = path + anchor;
+const refreshParams = new URLSearchParams(Object.entries(state).map(([key, value]) => [key, String(value)]));
+const headers = [
+  {
+    label: "Domain",
+    scope: "col" as const,
+    overflowMode: "wrap" as const,
+    width: "18%",
+    "aria-sort": byName || !ranked ? ("ascending" as const) : undefined,
+  },
+  { label: "Successful requests", scope: "col" as const, overflowMode: "wrap" as const },
+  { label: "Users", scope: "col" as const },
+  { label: "Active installations", scope: "col" as const, overflowMode: "wrap" as const },
+  { label: "Loom version", scope: "col" as const, overflowMode: "wrap" as const },
+  { label: "ClickHouse", scope: "col" as const, overflowMode: "wrap" as const },
+  { label: "Postgres", scope: "col" as const, overflowMode: "wrap" as const },
+  { label: "First seen", scope: "col" as const },
+  { label: "Last active", scope: "col" as const },
+];
+const rows = displayed.flatMap((domain) => {
+  const row = Object.hasOwn(metrics, domain) ? metrics[domain] : undefined;
+  const installations = row?.installations ?? [];
+  const partial = row?.active_accounts != null && row.account_reporting_installations < row.active_installations;
+  const name = domain === "-" ? unassignedLabel : domain;
+  // One installation would repeat the domain's own row.
+  const breakdown = installations.length > 1 ? installations : [];
+  const label =
+    breakdown.length > 0
+      ? createElement(
+          "span",
+          { className: "directory-domain-name" },
+          createElement(
+            "button",
+            {
+              type: "button",
+              className: "directory-toggle",
+              "data-domain-toggle": domain,
+              "aria-expanded": false,
+              "aria-label": `Installations for ${domain}`,
+            },
+            "+",
+          ),
+          name,
+        )
+      : name;
+  const loomVersions = [...new Set(installations.map((installation) => installation.loom_version))].sort();
+  const summary = {
+    id: domain,
+    items: [
+      { label, dir: "ltr" },
+      { label: formatted(row?.successful_requests), title: formatted(row?.successful_requests) },
+      {
+        label: formatted(row?.active_accounts) + (partial ? "*" : ""),
+        ...(partial && {
+          title: `${formatted(row.account_reporting_installations)} of ${formatted(row.active_installations)} installations`,
+        }),
+      },
+      { label: formatted(row?.active_installations) },
+      { label: loomVersions.join(", ") || row?.loom_version || "—" },
+      { label: databaseVersions(row?.clickhouse_versions) },
+      { label: databaseVersions(row?.postgres_versions) },
+      { label: day(row?.first_seen) },
+      { label: day(row?.last_seen) },
+    ],
+  };
+  return [
+    summary,
+    ...breakdown.map((installation, index) => ({
+      id: `${domain}:${index}`,
+      hidden: true,
+      "data-installation-row": "",
+      items: [
+        {
+          label: `Installation ${index + 1}`,
+          "aria-label": `${domain} installation ${index + 1}`,
+          className: "directory-installation-name",
+        },
+        { label: formatted(installation.successful_requests) },
+        { label: formatted(installation.active_accounts) },
+        { label: "1" },
+        { label: installation.loom_version },
+        { label: databaseVersion(installation.clickhouse) },
+        { label: databaseVersion(installation.postgres) },
+        { label: day(installation.first_seen) },
+        { label: day(installation.last_seen) },
+      ],
+    })),
+  ];
+});
+---
+
+<section class="directory" id="reported-contact-domains" aria-labelledby="domains-title"
+  data-refresh-url={path} data-refresh-params={refreshParams.toString()} data-directory-available={String(names !== null)}>
+  <div class="directory-heading">
+    <Title type="h2" size="lg" id="domains-title">Domains using Loom</Title>
+    {names !== null && <Text size="sm" color="muted">{days}-day directory</Text>}
+  </div>
+  {names === null ? (
+    <Text size="sm" color="muted">Domain reporting is unavailable for this period.</Text>
+  ) : total === 0 ? (
+    <Text size="sm" color="muted">No installations reported activity in this period.</Text>
+  ) : (
+    <Panel className="directory-panel" orientation="vertical" alignItems="start" padding="md" gap="md" hasBorder fillWidth>
+      <Text size="sm" color="muted">Each installation counts under one reported domain, including personal email domains. Installations with one company domain alongside personal addresses count under the company domain. Use + on a named domain with more than one installation to list each one. Activity covers the selected window through the last complete UTC day. Users are each installation's signed-up users. Until an installation reports them, its users are the distinct contact addresses at domains with requests on its latest complete day. An asterisk marks user counts from some of the active installations. Versions use each installation’s latest active day.</Text>
+      <div class="directory-controls">
+        <form class="directory-search" method="post" action={action} role="search" aria-label="Reported domains">
+          <AdoptionState state={state} omit={["domain_q", "domain_page"]} />
+          <InputWrapper id="adoption-domain-search" label="Find a domain" orientation="vertical">
+            <InputElement id="adoption-domain-search" name="domain_q" type="search" defaultValue={query} maxLength={253} spellCheck={false} autoComplete="off" autoCapitalize="off" enterKeyHint="search" />
+          </InputWrapper>
+          <Button type="secondary" htmlType="submit" label="Search" />
+        </form>
+        {ranked && total > 1 && <form method="post" action={action} class="directory-order" aria-label="Domain sort order">
+          <AdoptionState state={state} omit={["domain_sort", "domain_page"]} />
+          <Button {...{ name: "domain_sort", value: "usage" }} type={byName ? "empty" : "secondary"} htmlType="submit" aria-pressed={!byName} label="By activity" />
+          <Button {...{ name: "domain_sort", value: "name" }} type={byName ? "secondary" : "empty"} htmlType="submit" aria-pressed={byName} label="A–Z" />
+        </form>}
+      </div>
+      {displayed.length > 0 ? (
+        <Table
+          aria-label="Domain usage"
+          mobileLayout="scroll"
+          size="sm"
+          headers={headers}
+          rows={rows}
+        />
+      ) : <Text size="sm" color="muted">No domains match your search.</Text>}
+      {displayed.includes("-") && <Text size="sm" color="muted">Installations under {unassignedLabel} reported usage and count toward the totals.</Text>}
+      <div class="directory-pagination">
+        {displayed.length > 0 && <Text size="sm" color="muted">{number.format(offset + 1)}–{number.format(offset + displayed.length)} of {number.format(matching.length)} rows</Text>}
+        {lastPage > 1 && <form method="post" action={action} aria-label="Domain pages" class="page-links">
+          <AdoptionState state={state} omit={["domain_page"]} />
+          {page > 1 && <Button {...{ name: "domain_page", value: String(page - 1) }} htmlType="submit" type="secondary" iconLeft="chevron-left" label="Previous" />}
+          {page < lastPage && <Button {...{ name: "domain_page", value: String(page + 1) }} htmlType="submit" type="secondary" iconRight="chevron-right" label="Next" />}
+        </form>}
+      </div>
+    </Panel>
+  )}
+</section>
+
+<script>
+  function setExpanded(button: HTMLButtonElement, expanded: boolean) {
+    button.setAttribute("aria-expanded", String(expanded));
+    button.textContent = expanded ? "−" : "+";
+    let row = button.closest("tr")?.nextElementSibling;
+    while (row instanceof HTMLTableRowElement && row.hasAttribute("data-installation-row")) {
+      row.hidden = !expanded;
+      row = row.nextElementSibling;
+    }
+  }
+
+  document.addEventListener("click", (event) => {
+    const button = event.target instanceof Element && event.target.closest<HTMLButtonElement>("[data-domain-toggle]");
+    if (button) setExpanded(button, button.getAttribute("aria-expanded") !== "true");
+  });
+
+  function canRefresh(section: HTMLElement) {
+    const search = section.querySelector<HTMLInputElement>('input[name="domain_q"]');
+    return !section.contains(document.activeElement) && (!search || search.value === search.defaultValue);
+  }
+
+  let refreshing = false;
+  window.setInterval(async () => {
+    const section = document.getElementById("reported-contact-domains");
+    if (!section?.dataset.refreshUrl || document.hidden || refreshing || !canRefresh(section)) return;
+    const overview = document.getElementById("adoption-domain-overview");
+    if (!overview) return;
+    const visible = (element: HTMLElement) => {
+      const { top, bottom } = element.getBoundingClientRect();
+      return top < window.innerHeight && bottom > 0;
+    };
+    if (!visible(section) && !visible(overview)) return;
+
+    refreshing = true;
+    try {
+      const response = await fetch(section.dataset.refreshUrl, {
+        method: "POST",
+        headers: { "X-Loom-Adoption-Fragment": "domains" },
+        body: new URLSearchParams(section.dataset.refreshParams),
+        signal: AbortSignal.timeout(40_000),
+      });
+      if (!response.ok) return;
+      const page = new DOMParser().parseFromString(await response.text(), "text/html");
+      const fresh = page.getElementById(section.id);
+      const freshOverview = page.getElementById(overview.id);
+      if (!freshOverview || fresh?.dataset.directoryAvailable !== "true" ||
+          !section.isConnected || !overview.isConnected || !canRefresh(section)) return;
+
+      const expandedDomains = new Set(
+        Array.from(section.querySelectorAll<HTMLButtonElement>('[data-domain-toggle][aria-expanded="true"]'),
+          (button) => button.dataset.domainToggle),
+      );
+      for (const button of fresh.querySelectorAll<HTMLButtonElement>("[data-domain-toggle]")) {
+        if (expandedDomains.has(button.dataset.domainToggle)) setExpanded(button, true);
+      }
+      if (overview.innerHTML !== freshOverview.innerHTML) overview.replaceWith(freshOverview);
+      if (fresh.innerHTML !== section.innerHTML) {
+        const scrollLeft = section.querySelector("table")?.parentElement?.scrollLeft ?? 0;
+        section.replaceWith(fresh);
+        const tableContainer = fresh.querySelector("table")?.parentElement;
+        if (tableContainer) tableContainer.scrollLeft = scrollLeft;
+      }
+    } catch {
+      // The next refresh retries the request.
+    } finally {
+      refreshing = false;
+    }
+  }, 60_000);
+</script>
+
+<style>
+  .directory { min-inline-size: 0; }
+  .directory-heading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0.5rem; margin-block-end: 0.85rem; }
+  .directory :global(.directory-panel) { min-inline-size: 0; }
+  .directory-controls, .directory-search, .directory-order, .directory-pagination, .page-links {
+    display: flex; flex-wrap: wrap; align-items: end; gap: 0.5rem 0.75rem;
+  }
+  .directory-controls, .directory-pagination { inline-size: 100%; justify-content: space-between; }
+  .directory-search { flex: 0 1 28rem; min-inline-size: 0; flex-wrap: nowrap; }
+  .directory-search > :first-child { min-inline-size: 0; flex: 1; }
+  .directory-search :global(input) { min-inline-size: 0; }
+  .directory-order { gap: 0.25rem; }
+  .directory-pagination { align-items: center; }
+  .directory :global(table) { min-inline-size: 66rem; }
+  .directory :global(th:first-child), .directory :global(td:first-child) {
+    position: sticky;
+    inset-inline-start: 0;
+    z-index: 1;
+    min-inline-size: 9.5rem;
+    background: var(--surface);
+    overflow-wrap: anywhere;
+    box-shadow: 1px 0 var(--line);
+  }
+  .directory :global(td) { font-variant-numeric: tabular-nums; }
+  .directory :global(.directory-domain-name) {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+  }
+  .directory :global(.directory-toggle) {
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    block-size: 1.5rem;
+    inline-size: 1.5rem;
+    padding: 0;
+    border: 1px solid var(--line);
+    border-radius: 0.25rem;
+    background: var(--surface);
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+  }
+  .directory :global(.directory-toggle:hover) { border-color: currentColor; }
+  .directory :global(.directory-installation-name) { padding-inline-start: 1.875rem; }
+  .directory :global(tr[data-installation-row][hidden]) { display: none; }
+</style>

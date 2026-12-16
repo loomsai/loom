@@ -66,12 +66,16 @@ class ExtractionPolicyOutput(BaseModel):
     scope: Scope
     # The namespace for scope `namespace`; "" for scope `org`.
     namespace: str = ""
-    # This scope's policy; "" when none is set.
+    # This scope's policy: the org's for scope `org`, what was added for the namespace
+    # for scope `namespace`; "" when none is set.
     policy: str = ""
     # Who set it; "" when none is set.
     updated_by: str = ""
     # When it was set (UTC); None when none is set.
     updated_at: datetime | None = None
+    # The org's own policy, which every namespace follows; "" when none is set. For
+    # scope `org` it equals `policy`.
+    org_policy: str = ""
     # What extractions in this scope run under: the org's policy, then the
     # namespace's; "" when neither is set.
     effective: str = ""

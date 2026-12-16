@@ -26,7 +26,7 @@ _TODAY = (
     + "\n"
     + " " * 14
     + """
-            ORDER BY lex_score DESC
+            ORDER BY lex_score DESC, path, start_line, chunk_id
             LIMIT {pool:UInt32}
             """
 )
@@ -128,17 +128,29 @@ def test_code_corpus_stats_falls_back_when_the_snapshot_lacks_the_namespace() ->
     assert len(ch.one_calls) == 1 and "code_doc_stats FINAL" in ch.one_calls[0][0]
 
 
-def test_code_term_df_refresh_replaces_the_snapshot_hourly() -> None:
-    """The snapshot is rebuilt whole: an APPEND refresh would add a second copy of
-    every row each hour, and the reader takes whichever row it meets first."""
+def test_code_term_df_refresh_rebuilds_only_after_a_change() -> None:
+    """The snapshot is replaced whole: an APPEND refresh would add a second copy of
+    every row each hour, and the reader takes whichever row it meets first. A refresh
+    that finds the source tables' parts as the snapshot recorded them writes the
+    snapshot back and merges no state; the hour counts from the end of a refresh."""
     from tests.unit.schema_ddl import ddl
 
     view = ddl("code_term_df_refresh")
-    assert "REFRESH EVERY 1 HOUR TO loom.code_term_df" in view
+    assert "REFRESH AFTER 1 HOUR TO loom.code_term_df\n" in view
     assert "APPEND" not in view
     assert "FROM loom.code_term_freq" in view and "FROM loom.code_doc_stats" in view
     # the namespace row the reader keys its trust on
     assert "'' AS term" in view
+    # one branch copies and three rebuild, and exactly one side runs
+    assert view.count("FROM loom.code_term_df\nWHERE parts_now = parts_then\n") == 1
+    assert view.count("parts_now != parts_then") == 3
+    # the copying branch takes the hash, so it precedes the branches that read the sources
+    assert view.index("WHERE parts_now = parts_then\n") < view.index("uniqExactMerge(df_state)")
+    # the hash is over part names, which every write to either table changes, and
+    # is kept in a row no reader asks for
+    assert "_part AS part" in view and "GROUP BY _part" in view
+    assert "toLowCardinality('') AS org" in view and "parts_now AS term" in view
+    assert "WHERE (org = '') AND (namespace = '')" in view
 
 
 def test_search_gates_on_every_query_token_and_times_the_leg() -> None:

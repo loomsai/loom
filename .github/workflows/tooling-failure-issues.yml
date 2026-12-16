@@ -1,0 +1,56 @@
+name: Report tooling failures
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/scripts/tooling_failure_issues.py"
+      - ".github/scripts/test_tooling_failure_issues.py"
+      - ".github/workflows/tooling-failure-issues.yml"
+  schedule:
+    - cron: "19 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify tooling failure reporting
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Verify the main-only policy and issue reconciliation
+        run: python3 -m unittest discover -s .github/scripts -p test_tooling_failure_issues.py
+
+  issues:
+    name: Report tooling failures on main
+    if: >-
+      github.repository == 'ClickHouse/loom' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      actions: read # List the latest main runs and their job results.
+      contents: read
+      issues: write # Open one maintenance issue per failed tool.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Report failed checks without copying their logs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/tooling_failure_issues.py

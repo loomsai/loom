@@ -19,7 +19,7 @@ import pytest
 import yaml
 
 from scripts.gates import installer_rehearsal as rehearsal
-from scripts.release import build_stack_bundle
+from scripts.release import build_stack_bundle, prepare
 from tests.unit import git_repo
 from tests.unit.install_versions import GUARD_CASES
 
@@ -156,6 +156,16 @@ def test_a_released_version_built_on_another_commit_upgrades_from_its_own_tag(
     repo = _repo_with_releases(tmp_path, ["v1.0.0", "v1.1.0"])
     _commit(repo, "after the release")
     assert rehearsal.previous_release("1.1.0", repo) == "1.1.0"
+
+
+def test_a_tag_that_published_nothing_is_no_previous_release(tmp_path: Path) -> None:
+    """v1.4.0's run published nothing: main still naming it, and the release after
+    it, both upgrade from the release before it."""
+    repo = _repo_with_releases(tmp_path, ["v1.3.0", "v1.4.0"])
+    _commit(repo, "after the tag")
+    assert "v1.4.0" in prepare.UNRELEASED
+    assert rehearsal.previous_release("1.4.0", repo) == "1.3.0"
+    assert rehearsal.previous_release("1.4.1", repo) == "1.3.0"
 
 
 def test_a_checkout_without_tags_fails_rather_than_skip_the_upgrade(tmp_path: Path) -> None:

@@ -227,6 +227,50 @@ def test_workers_status_marks_disabled_by_setting(
     assert fold["enabled"] is False
     assert fold["effective"] is False
     assert fold["disabled_reason"] == "disabled_by_setting"
+    assert fold["disabled_detail"] == "A setting turned this worker off, or the plane it needs."
+    # Off by its setting, in its mode: the row names no mode.
+    assert fold["outside_mode"] is None
+
+
+def test_workers_status_names_the_mode_a_worker_runs_under(
+    admin_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Switched on, a Postgres-only worker still does not run under the ClickHouse
+    authority, and the status names the mode rather than a setting to change."""
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "storage_authority", "clickhouse")
+    monkeypatch.setattr(settings, "pg_delivery_enabled", True)
+
+    r = admin_client.get("/v1/admin/workers.status")
+    delivery = r.json()["workers"]["pg_delivery"]
+    assert delivery["enabled"] is False
+    assert delivery["disabled_reason"] == "disabled_by_setting"
+    assert delivery["disabled_detail"] == (
+        "Runs only under the Postgres memory authority; "
+        "this deployment runs under the ClickHouse memory authority."
+    )
+    assert delivery["outside_mode"] == "postgres"
+
+
+def test_workers_status_says_a_cell_worker_needs_a_cell(
+    admin_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Off a cell, the status names the missing cell rather than the authority."""
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "storage_authority", "postgres")
+    monkeypatch.setattr(settings, "cell", "")
+
+    r = admin_client.get("/v1/admin/workers.status")
+    sync = r.json()["workers"]["org_directory_sync"]
+    assert sync["enabled"] is False
+    assert sync["disabled_detail"] == (
+        "Runs only with LOOM_CELL set; this process is not on a cell."
+    )
+    assert sync["outside_mode"] == "cell"
 
 
 def test_workers_status_includes_keepers(

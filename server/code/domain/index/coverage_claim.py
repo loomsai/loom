@@ -353,6 +353,31 @@ def epistemic_of(rows: list[dict[str, Any]]) -> str:
     return "lower_bound"
 
 
+def claim_verdict(rows: list[dict[str, Any]], *, control_ok: bool, measured: dict[str, Any]) -> str:
+    """code.coverage_claim's verdict over its merged `rows` and its coverage run's
+    `measured` state: `coverage_verdict`, and `unknown` for a `weak_evidence` or
+    `uncovered` that a run not verified at the head, an executed run, or a historical
+    run's association (`coverage_history`) leaves open."""
+    verdict = coverage_verdict(
+        rows,
+        control_ok=control_ok,
+        measured_unexecuted=measured.get("freshness") == "verified"
+        and bool(measured.get("run_current"))
+        and bool(measured.get("measured"))
+        and not measured.get("executed"),
+    )
+    if verdict in {UNCOVERED, WEAK_EVIDENCE} and (
+        (
+            bool(measured)
+            and (measured.get("freshness") != "verified" or not measured.get("run_current"))
+        )
+        or (verdict == UNCOVERED and measured.get("executed"))
+        or any("coverage_history" in (r.get("methods") or []) for r in rows)
+    ):
+        return UNKNOWN
+    return verdict
+
+
 __all__ = [
     "ADD_CASE_TO",
     "COVERED_BY",
@@ -375,6 +400,7 @@ __all__ = [
     "UNKNOWN",
     "WEAK_EVIDENCE",
     "PART_WEIGHT",
+    "claim_verdict",
     "coverage_verdict",
     "measured_execution",
     "epistemic_of",

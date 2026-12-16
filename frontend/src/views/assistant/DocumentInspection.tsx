@@ -1,6 +1,7 @@
 import { Badge } from "@clickhouse/click-ui/Badge";
 import { Table } from "@clickhouse/click-ui/Table";
 import type {
+  AnchorTotals,
   DecisionStage,
   DocumentCount,
   DocumentFinding,
@@ -8,11 +9,16 @@ import type {
   IngestFinding,
   InspectDocument,
   KnowledgeInspection,
+  PostingsState,
   SourceJobs,
 } from "../../api";
+import { DOCUMENT_CHECK_CODES } from "../../api";
 import { SectionHeading } from "../../components/ui";
+import { checkLabel } from "../../lib/documentChecks";
 import { ListTime } from "../../components/ui/ListTime";
 import { fmtInt } from "../../lib/format";
+import { cascadeLine } from "../../lib/deletedDocuments";
+import { lastCheckSentence } from "../../lib/indexStateWords";
 import { ExactNames } from "./ExactNames";
 import { useCardSection } from "./cards/section";
 
@@ -33,20 +39,33 @@ const MEMORY_CHECK_LABEL: Record<string, string> = {
   episodic_blobs: "Episodic blobs",
 };
 
-// server/knowledge/app/inspect.py _CHECKS and _INGEST_CHECKS. A code the page does not know
+// server/knowledge/app/inspect.py _CHECKS, TEXT_RANKING and _INGEST_CHECKS, and the document
+// check's codes (server/knowledge/domain/check_rules.py CODES). A code the page does not know
 // yet (a newer server) is shown by its code.
 const FINDING_LABEL: Record<string, string> = {
   documents_without_chunks: "Documents with no chunk",
   unembedded_chunks: "Chunks with no vector",
   chunks_under_other_model: "Chunks under another embedding model",
   mixed_live_versions: "Two live versions",
+  lexical_ranks_from_text: "Lexical search ranks from chunk text",
   ingest_backlog: "Backlog",
   extractor_unavailable: "Extractor unavailable",
   ingest_missing_access: "Missing access",
   ingest_content_rejected: "Content rejected",
   ingest_failed_on_server: "Failed on the server's side",
   extraction_incomplete: "Extraction incomplete",
+  ...Object.fromEntries(DOCUMENT_CHECK_CODES.map((code) => [code, checkLabel(code)])),
 };
+
+// What a check counts when it is not its section's noun. The ranking check counts chunks and
+// samples no document, so nothing of it is "not listed".
+const TEXT_RANKING = "lexical_ranks_from_text";
+const FINDING_NOUN: Record<string, string> = {
+  extraction_incomplete: "document",
+  [TEXT_RANKING]: "chunk",
+  anchor_precision_low: "repository",
+};
+const NOUN_PLURAL: Record<string, string> = { repository: "repositories" };
 
 // The kinds the findings contract names: the deployment's state, a file that breaks the
 // extractor's contract, a pattern in what was written or kept. One group each, so a
@@ -124,6 +143,8 @@ export function DocumentInspection({ result }: { result: KnowledgeInspection }) 
 
       {!empty && <ChunkSection result={result} />}
 
+      {!empty && <DocumentCheckSection result={result} />}
+
       <IngestionSection result={result} notes={notes} />
 
       {!empty && (
@@ -141,6 +162,11 @@ export function DocumentInspection({ result }: { result: KnowledgeInspection }) 
             </>
           ) : (
             <p className="text-text-muted">The decisions could not be read.</p>
+          )}
+          {cascadeLine(result.cascade) && (
+            <p className="text-text-muted" data-testid="docs-decisions-cascade">
+              {cascadeLine(result.cascade)}
+            </p>
           )}
         </section>
       )}
@@ -225,6 +251,15 @@ const CHUNK_CHECKS = [
   "chunks_under_other_model",
   "mixed_live_versions",
 ];
+// server/knowledge/domain/check_rules.py CODES: the document check's rules, on anchors, links
+// and built-from sources.
+const DOCUMENT_CHECKS = [
+  "anchor_broken",
+  "anchor_invalid",
+  "document_link_broken",
+  "derived_from_gone",
+  "anchor_precision_low",
+];
 // store.INGEST_CHECKS, skipped together when the job read fails; extraction_incomplete reads
 // the coverage and is skipped on its own.
 const JOB_CHECKS = [
@@ -261,12 +296,99 @@ function ChunkSection({ result }: { result: KnowledgeInspection }) {
           )}
         </>
       )}
+      {/* Read apart from the chunk counts, under the same embedding model. */}
+      {c.embedder_model !== "" && <LexicalIndexLine postings={result.postings} />}
       <FindingGroups
-        findings={result.findings}
+        findings={result.findings.filter((f) => !DOCUMENT_CHECKS.includes(f.code))}
         noun="document"
         notRun={checksSkipped(result, CHUNK_CHECKS) ? ["The chunk checks did not run."] : []}
       />
     </section>
+  );
+}
+
+/** The anchors the documents declare, and the document check's findings on anchors, links
+ *  and built-from sources, each naming its documents and sections. */
+function DocumentCheckSection({ result }: { result: KnowledgeInspection }) {
+  const { prefix, level } = useCardSection();
+  return (
+    <section aria-labelledby={`${prefix}-docs-checks`} className="space-y-2 text-sm">
+      <SectionHeading id={`${prefix}-docs-checks`} level={level} label="Anchors and links" />
+      <AnchorLine anchors={result.anchors} />
+      <FindingGroups
+        findings={result.findings.filter((f) => DOCUMENT_CHECKS.includes(f.code))}
+        noun="document"
+        notRun={checksSkipped(result, DOCUMENT_CHECKS) ? ["Some document checks did not run."] : []}
+      />
+    </section>
+  );
+}
+
+/** The namespace's live anchors in its documents and its open marks; a failed read is said.
+ *  Nothing for an answer without the block. */
+function AnchorLine({ anchors: a }: { anchors: AnchorTotals | undefined }) {
+  if (a === undefined) return null;
+  if (a.anchored_documents === null) return <p className="text-text-muted">The anchors could not be counted.</p>;
+  const byState = new Map<string, number>();
+  for (const c of a.anchors) byState.set(c.state, (byState.get(c.state) ?? 0) + c.anchors);
+  const total = [...byState.values()].reduce((sum, k) => sum + k, 0);
+  return (
+    <>
+      <p className="text-text tabular" data-testid="docs-anchors">
+        {plural(total, "anchor")} in {plural(a.anchored_documents, "document")} · open marks: {n(a.open_marks)}
+      </p>
+      {byState.size > 0 && (
+        <p className="text-xs text-text-muted">
+          By state: {[...byState].map(([state, k]) => `${state} ${fmtInt(k)}`).join(", ")}
+        </p>
+      )}
+    </>
+  );
+}
+
+/** How far the namespace's postings are, on one line: the state the worker that fills them
+ *  recorded, with its last check or the share of the chunks search ranks that hold postings.
+ *  It ends with the last check's two counts when either is above zero: the chunks whose
+ *  postings that check had to write, and the document versions it found with postings and
+ *  no chunk (at most 500). Nothing for an answer without the block; a failed read (null)
+ *  is said. */
+function LexicalIndexLine({ postings: p }: { postings: PostingsState | null | undefined }) {
+  if (p === undefined) return null;
+  const chunks = p ? plural(p.rankable_chunks, "chunk") : "";
+  // Not while a reset is pending: it deletes the postings these counts are of.
+  const lastCheck =
+    p && !p.reset_requested_at ? lastCheckSentence(p.filled_by_last_check, p.orphans_found_by_last_check) : "";
+  return (
+    <p className="text-text tabular" data-testid="docs-lexical-index">
+      Lexical index:{" "}
+      {p === null ? (
+        "not read"
+      ) : p.reset_requested_at ? (
+        // The counts are of postings the reset deletes.
+        <>
+          reset requested <ListTime time={p.reset_requested_at} />, its postings are deleted and written again
+        </>
+      ) : p.state === "complete" ? (
+        <>
+          complete
+          {p.checked_at && (
+            <>
+              , checked <ListTime time={p.checked_at} />
+            </>
+          )}
+        </>
+      ) : p.state === "filling" ? (
+        // Postings of chunks search no longer ranks stay counted: never past the whole.
+        `filling, ${
+          p.rankable_chunks
+            ? `${percent(p.chunk_rows, Math.min(1, p.chunk_rows / p.rankable_chunks))} of ${chunks}`
+            : chunks
+        }`
+      ) : (
+        `not started, ${chunks}`
+      )}
+      {lastCheck && `. ${lastCheck}`}
+    </p>
   );
 }
 
@@ -382,7 +504,7 @@ function FindingGroups({
             {hits.length > 0 && (
               <ul className="space-y-2" aria-label={label}>
                 {hits.map((f) => (
-                  <FindingCard key={f.code} finding={f} noun={f.code === "extraction_incomplete" ? "document" : noun} />
+                  <FindingCard key={f.code} finding={f} noun={FINDING_NOUN[f.code] ?? noun} />
                 ))}
               </ul>
             )}
@@ -428,20 +550,37 @@ function FindingCard({ finding: f, noun }: { finding: DocumentFinding | IngestFi
         <span className="text-xs text-text-muted font-mono">{f.code}</span>
       </div>
       <p className="text-text tabular">
-        {plural(f.count, noun)}
+        {plural(f.count, noun, NOUN_PLURAL[noun])}
         {f.population !== null && ` of ${fmtInt(f.population)}`} ({percent(f.count, f.share)})
         {"without_document" in f && f.without_document > 0 && ` · ${fmtInt(f.without_document)} with no live document`}
         {/* The remedy differs: a text document is written again, an ingested one ingested again. */}
         {"ingested" in f && f.ingested > 0 && ` · ${fmtInt(f.ingested)} ingested from a file`}
       </p>
       <p className="text-xs text-text-muted">{f.detail}</p>
-      {f.samples.length > 0 && (
-        <ul className="space-y-0.5" aria-label={`Samples of ${FINDING_LABEL[f.code] ?? f.code}`}>
-          {f.samples.map((uri, k) => (
-            <li key={uri} className="text-xs">
-              <span className="font-mono break-all">{uri}</span>
-              {ids[k] && <span className="text-text-muted"> · job {ids[k]}</span>}
-              {ingested.has(uri) && <span className="text-text-muted"> · ingested from a file</span>}
+      {"sections" in f && f.sections && f.sections.length > 0 ? (
+        <Places finding={f} />
+      ) : (
+        f.samples.length > 0 && (
+          <ul className="space-y-0.5" aria-label={`Samples of ${FINDING_LABEL[f.code] ?? f.code}`}>
+            {f.samples.map((uri, k) => (
+              <li key={uri} className="text-xs">
+                <span className="font-mono break-all">{uri}</span>
+                {ids[k] && <span className="text-text-muted"> · job {ids[k]}</span>}
+                {ingested.has(uri) && <span className="text-text-muted"> · ingested from a file</span>}
+              </li>
+            ))}
+          </ul>
+        )
+      )}
+      {"repositories" in f && f.repositories && f.repositories.length > 0 && (
+        <ul className="space-y-1" aria-label={`Repositories of ${FINDING_LABEL[f.code] ?? f.code}`}>
+          {f.repositories.map((r) => (
+            <li key={`${r.repo}-${r.dimension}-${r.value}`} className="text-xs">
+              <span className="font-mono break-all">{r.repo}</span>: {r.value}{" "}
+              <span className="tabular">
+                {Math.round(r.precision * 100)}% of {fmtInt(r.closed)}
+              </span>
+              <span className="text-text-muted"> · {r.remedy}</span>
             </li>
           ))}
         </ul>
@@ -451,7 +590,9 @@ function FindingCard({ finding: f, noun }: { finding: DocumentFinding | IngestFi
           Also ingested from a file: <span className="font-mono break-all">{ingestedOnly.join(", ")}</span>
         </p>
       )}
-      {!f.samples_complete && more > 0 && <p className="text-xs text-text-muted">and {fmtInt(more)} more not listed</p>}
+      {!f.samples_complete && more > 0 && f.code !== TEXT_RANKING && (
+        <p className="text-xs text-text-muted">and {fmtInt(more)} more not listed</p>
+      )}
       <p className="text-xs text-text">What to do: {f.remedy}</p>
       <ExactNames refs={f.refs} />
       {f.uncertainty && <p className="text-xs text-text-muted">{f.uncertainty}</p>}
@@ -459,9 +600,28 @@ function FindingCard({ finding: f, noun }: { finding: DocumentFinding | IngestFi
   );
 }
 
+/** Each place of a document-check finding: the document, its section and what is wrong there. */
+function Places({ finding: f }: { finding: DocumentFinding }) {
+  return (
+    <ul className="space-y-0.5" aria-label={`Places of ${FINDING_LABEL[f.code] ?? f.code}`}>
+      {(f.sections ?? []).map((p, k) => (
+        // Two places may read alike: the server's order tells them apart.
+        <li key={k} className="text-xs">
+          <span className="font-mono break-all">{p.source_uri}</span>
+          {p.section && <> › {p.section}</>}
+          {p.line > 0 && <span className="tabular">:{p.line}</span>}
+          {p.detail && <span className="text-text-muted"> · {p.detail}</span>}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 function stageText(label: string, s: DecisionStage): string {
   if (s.total === 0) return `${label}: none`;
-  return `${label}: ${fmtInt(s.total)} (${fmtInt(s.confirmed)} confirmed, ${fmtInt(s.unconfirmed)} unconfirmed, ${fmtInt(
+  return `${label}: ${fmtInt(s.total)} (${fmtInt(s.confirmed)} confirmed, ${fmtInt(s.pinned ?? 0)} pinned, ${fmtInt(
+    s.unconfirmed,
+  )} unconfirmed, ${fmtInt(s.process_checked ?? 0)} checked by a process, ${fmtInt(
     s.source_changed,
   )} source changed, ${fmtInt(s.outcome_known)} with an outcome)`;
 }

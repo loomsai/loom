@@ -70,7 +70,7 @@ def test_a_second_schema_beside_loom_keeps_to_itself(ch_client) -> None:
     assert loom_ledger, "the CI job did not migrate loom"
     try:
         # A name with no database is refused while a schema is in `loom`.
-        refused = _run(env, "-m", "server.core.schema.migrate")
+        refused = _run(env, "-m", "server.cli", "migrate")
         assert refused.returncode != 0, refused.stdout + refused.stderr
         assert "LOOM_CH_DATABASE=loom" in refused.stdout + refused.stderr
         assert not _scalar(
@@ -79,7 +79,7 @@ def test_a_second_schema_beside_loom_keeps_to_itself(ch_client) -> None:
 
         # Created empty, it takes a schema of its own.
         ch_client.command(f"CREATE DATABASE `{schema}`")
-        done = _run(env, "-m", "server.core.schema.migrate")
+        done = _run(env, "-m", "server.cli", "migrate")
         assert done.returncode == 0, done.stdout + done.stderr
 
         files = len(list(MIGRATIONS_DIR.glob("*.sql")))

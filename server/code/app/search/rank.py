@@ -1,5 +1,5 @@
 """Fused rows to ranked units: provenance, then every relevance prior in order,
-the rerank and the personal tie-break."""
+the personal tie-break and the rerank."""
 
 from __future__ import annotations
 
@@ -7,22 +7,26 @@ import logging
 from typing import Any
 
 from server.code.app import fan_in as code_fan_in
+from server.code.app.search.definitions import _held_definitions, _place_definitions
 from server.code.app.search.fusion import _extra_via_labels, leg_provenance
 from server.code.app.search.priors import (
     _apply_fusion_signals,
     _apply_kind_prior,
     _apply_outcome_boost,
     _catalogue_penalty,
+    _generated_penalty,
     _kind_prior_table,
     _prose_penalty,
     _user_tiebreak,
 )
-from server.code.app.search.rerank import _rerank_stage
+from server.code.app.search.rerank import _rerank_plan, _rerank_stage
 from server.code.app.search.state import _SearchState
 from server.code.app.search.window import _diversify
 from server.code.app.spans import code_span, span_attrs
 from server.code.domain.units import CodeUnit, unit_from_chunk
 from server.code.store.index import CodeRepo
+from server.memory.domain.rerank_names import BUILTIN_PICK
+from server.observability import degradations
 from server.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -36,6 +40,7 @@ async def _rank_units(
     fused: list[tuple[dict[str, Any], float]],
     *,
     query: str,
+    rerank_query: str,
     top_k: int,
     min_fan_in: int,
     sort_by: str,
@@ -45,12 +50,16 @@ async def _rank_units(
     user_recent_dirs: list[str] | None,
 ) -> list[CodeUnit]:
     """Turn the fused rows into units and apply the relevance priors in
-    order: provenance, fan-in, fusion signals, kind prior, outcome boost,
-    rerank, the personal tie-break. Their explanation parts land on `st`."""
-    result, work, constrained, shape = st.result, st.work, st.constrained, st.shape
+    order: provenance, fan-in, fusion signals, kind prior, outcome boost, the personal
+    tie-break, rerank, and last the named definitions' place (before the rerank when it
+    is the listwise pick). The priors read `query`, the text the legs searched with; a
+    reranker reads `rerank_query`, the query as sent, pasted code included. Their
+    explanation parts land on `st`."""
+    work, constrained, shape = st.work, st.constrained, st.shape
     lexical_rows, vector_rows, history_rows = st.lexical_rows, st.vector_rows, st.history_rows
     card_rows, concept_rows, hyde_rows = st.card_rows, st.concept_rows, st.hyde_rows
     history_units = st.history_units
+    prose = not constrained and shape != "symbol"
     # Provenance BEFORE anchoring and the fusion priors reorder anything:
     # which leg found each chunk and where that leg ranked it.
     prov = leg_provenance(lexical_rows, vector_rows)
@@ -60,11 +69,13 @@ async def _rank_units(
         u = unit_from_chunk(row, score=score)
         u.via, u.lexical_rank, u.vector_rank = prov.get(u.unit_id, (only.get(u.unit_id, ""), 0, 0))
         ranked.append(u)
+    # the named definitions no other leg found: annotated with the pool, placed last
+    held = _held_definitions(st.definition_rows, ranked)
     # chunk -> the symbols it defines (a function chunk carries one); the fan-in
     # annotation below maps through it
     symbol_ids_of = {
         str(row.get("chunk_id") or ""): [str(s) for s in (row.get("symbol_ids") or [])]
-        for row, _ in fused
+        for row in (*(row for row, _ in fused), *st.definition_rows)
     }
 
     # ---- symbol fan-in: the field on every unit, and the inputs to the optional capped
@@ -74,7 +85,7 @@ async def _rank_units(
     fan_in_explain = ""
     if ranked:
         with code_span("search.fan_in") as sp:
-            n_fan_in = await code_fan_in.annotate_units(repo, org, ns, ranked, symbol_ids_of)
+            n_fan_in = await code_fan_in.annotate_units(repo, org, ns, ranked + held, symbol_ids_of)
             span_attrs(sp, results=n_fan_in)
         if n_fan_in:
             fan_in_explain = f"fan_in={n_fan_in}"
@@ -91,21 +102,28 @@ async def _rank_units(
             ranked,
             query,
             prior_cap=prior_cap,
-            catalogue_penalty=_catalogue_penalty(work, prose=not constrained and shape != "symbol"),
-            prose_penalty=_prose_penalty(eligible=not constrained and shape != "symbol"),
+            catalogue_penalty=_catalogue_penalty(work, prose=prose),
+            prose_penalty=_prose_penalty(eligible=prose),
+            generated_penalty=_generated_penalty(eligible=prose),
         )
         fusion_signals = True
 
     # ---- chunk-kind prior (default `flat`): the implementing
     # unit outranks the header that mentions it. Multiplicative, bounded to [0.6, 1.15],
     # skipped when the query names a file or asks about tests; structural phrasing ("the
-    # class that ...") prefers the named kind.
+    # class that ...") prefers the named kind. Under `functions_first` a long question is
+    # ranked functions first, unless the rerank seam below has a reranker to call.
+    rerank_plan = _rerank_plan(rerank_endpoint, ranked, work, prose=prose, issue=shape == "issue")
     kind_table = _kind_prior_table(kind_prior)
     kind_explain = ""
     if kind_table is not None:
-        ranked, kind_explain = _apply_kind_prior(ranked, query, kind_table)
+        ranked, kind_explain = _apply_kind_prior(
+            ranked, query, kind_table, reranked=bool(rerank_plan[0])
+        )
     if risk_prefetch is not None:  # The path reads run beside what follows
-        risk_prefetch.start(_diversify(list(ranked), top_k) + history_units)
+        # with the definitions where they are served, whatever the stages below reorder
+        head = _place_definitions(ranked, held, st.definition_rows)
+        risk_prefetch.start(_diversify(head, top_k) + history_units)
 
     # ---- outcome-driven boost (automatic): units that
     # agents actually opened/used rank above units they grep past. Capped
@@ -117,27 +135,44 @@ async def _rank_units(
         if signals:
             ranked = _apply_outcome_boost(ranked, signals)
     except Exception as e:  # noqa: BLE001 — ranking signal is best-effort
+        degradations.partial("code_index", "outcome_boost_dropped", e)
         logger.debug("outcome boost skipped: %s", e)
+
+    # ---- personalization tie-break: before the rerank, whose order says nothing
+    # about the score gap the tie-break reads
+    tiebreak_applied = False
+    if user_recent_dirs:
+        ranked, tiebreak_applied = _user_tiebreak(ranked, user_recent_dirs)
 
     # ---- rerank seam: optional cross-encoder pass over the fused head (the
     # request's endpoint: the top 50; the deployment's kind-gated default: its
     # own top) via the rerank service (builtin:openai / builtin:cohere /
     # operator endpoint). Fail-open: any error keeps the fused order. Under a
-    # request budget it is skipped or cut at what is left (rerank.py).
-    ranked = await _rerank_stage(
-        rerank_endpoint,
-        query,
-        ranked,
-        work,
-        result,
-        prose=not constrained and shape != "symbol",
-    )
-
-    # ---- personalization tie-break ----------------------------------------
-    tiebreak_applied = False
-    if user_recent_dirs:
-        ranked, tiebreak_applied = _user_tiebreak(ranked, user_recent_dirs)
+    # request budget it is skipped or cut at what is left (rerank.py). The named
+    # definitions take their place with it.
+    ranked = await _rerank_and_place(rerank_plan, rerank_query, ranked, held, st)
 
     st.fan_in_explain, st.fusion_signals = fan_in_explain, fusion_signals
     st.kind_explain, st.tiebreak_applied = kind_explain, tiebreak_applied
     return ranked
+
+
+async def _rerank_and_place(
+    plan: tuple[str, int, int, Any],
+    query: str,
+    ranked: list[CodeUnit],
+    held: list[CodeUnit],
+    st: _SearchState,
+) -> list[CodeUnit]:
+    """The rerank stage and the named definitions' place. The definitions go in after
+    every stage that orders the ranking: the priors and the tie-break decide on a score
+    gap, and a definition level with the first unit has none; one a reranker read is
+    served after the reranker's first unit too. The listwise pick is the one stage that
+    reads them: they are placed before it, as candidates, and its picks are served ahead
+    of them."""
+    pick = plan[0] == BUILTIN_PICK
+    if pick:
+        ranked = _place_definitions(ranked, held, st.definition_rows)
+    ranked, st.reranked = await _rerank_stage(plan, query, ranked, st.work, st.result)
+    st.picker = plan[3]
+    return ranked if pick else _place_definitions(ranked, held, st.definition_rows)

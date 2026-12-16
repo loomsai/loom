@@ -35,17 +35,25 @@ class _Sampled(Protocol):
 
 
 class RuleLog:
-    """The rules a report ran, and those it skipped with the reason, in order."""
+    """The rules a report ran, those it skipped with the reason, and those that do not
+    apply here with the cause, in order. Only a skipped rule makes the report
+    incomplete."""
 
     def __init__(self) -> None:
         self._ran: list[str] = []
         self._skipped: dict[str, str] = {}
+        # A rule left out because nothing it reads can exist here (no repository is
+        # indexed, PR history is off): it did not fail, so the report is still complete.
+        self._inapplicable: dict[str, str] = {}
 
     def ran(self, name: str) -> None:
         self._ran.append(name)
 
     def skip(self, name: str, reason: str) -> None:
         self._skipped[name] = reason
+
+    def not_applicable(self, name: str, reason: str) -> None:
+        self._inapplicable[name] = reason
 
     def has_run(self, name: str) -> bool:
         return name in self._ran
@@ -55,8 +63,13 @@ class RuleLog:
 
     @property
     def skipped(self) -> list[str]:
-        """The report's readable `skipped` lines, "name: reason"."""
-        return [f"{name}: {reason}" for name, reason in self._skipped.items()]
+        """The report's readable `skipped` lines, "name: reason": the skipped rules, then
+        those that do not apply here."""
+        return [
+            f"{name}: {reason}"
+            for lines in (self._skipped, self._inapplicable)
+            for name, reason in lines.items()
+        ]
 
     @property
     def coverage(self) -> ReportCoverage:

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -551,6 +552,98 @@ def test_loom_down_is_registered_on_the_cli(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(up, "_cmd_down", lambda args: seen.append(args) or 0)
     assert cli.main(["down", "--delete-data", "--yes"]) == 0
     assert seen[0].delete_data is True and seen[0].yes is True
+
+
+REST = " (Claude Desktop, Cursor, VS Code, …)."
+
+
+def _other_clients(base_url: str, capsys: pytest.CaptureFixture[str], token: str = "") -> str:
+    """The command in the last line of the connect block of a stack that answers on
+    `base_url`: in single-user mode, or with auth on and `token` minted."""
+    up.print_connect(
+        base_url=base_url,
+        mode="auth" if token else "single-user",
+        org="dev",
+        namespace="local",
+        token=token,
+        build_commit="a",
+    )
+    line = capsys.readouterr().out.splitlines()[-1]
+    assert line.startswith("  Other clients: `") and line.endswith(f"`{REST}")
+    return line.removeprefix("  Other clients: `").removesuffix(f"`{REST}")
+
+
+def test_the_install_command_of_the_connect_block_names_the_stack_it_wires(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fails when a stack that answers on another address than a `loom install` given
+    no `--server-url` resolves prints `loom install` alone, which wires that other
+    server, or when a stack on the resolved address prints an option."""
+    _empty_home(tmp_path, monkeypatch)
+    (tmp_path / ".loom").mkdir()
+    (tmp_path / ".loom" / "token").write_text("minted\n")
+    assert _other_clients("http://localhost:7777", capsys, "minted") == "loom install"
+    assert _other_clients("http://localhost:8888", capsys, "minted") == (
+        "loom install --server-url http://localhost:8888"
+    )
+    monkeypatch.setenv("LOOM_BASE_URL", "http://localhost:8888")
+    assert _other_clients("http://localhost:8888", capsys, "minted") == "loom install"
+    for address in (
+        "http://robot:s3cret@localhost:9999",
+        "http://localhost:9999/?robot=s3cret",
+        "http://localhost:9999/#robot-s3cret",
+    ):
+        command = _other_clients(address, capsys, "minted")
+        assert shlex.split(command) == ["loom", "install", "--server-url", "<server-url>"]
+
+
+def _empty_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    for name in ("LOOM_BASE_URL", "LOOM_CONFIG_FILE", "LOOM_API_KEY", "LOOM_API_KEY_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("LOOM_CLIENT_ID", raising=False)
+
+
+def test_the_install_command_of_the_connect_block_stores_no_other_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fails when the `loom install` of the connect block, run as printed, would store
+    another token than the stack's for the stack's address: one the config file holds
+    for another server, or a saved one beside a stack that mints none. Fails too when
+    the line holds a placeholder although the pasted command resolves the stack's
+    token."""
+    _empty_home(tmp_path, monkeypatch)
+    placeholder = ["--token", "<token>"]
+    install = ["loom", "install", "--server-url", "http://localhost:8888"]
+    # Auth on, nothing saved yet: the pasted command would stop for want of a token.
+    assert shlex.split(_other_clients("http://localhost:8888", capsys, "minted")) == [
+        *install,
+        *placeholder,
+    ]
+    # Auth on, and the config file holds the token of another server.
+    (tmp_path / ".loom").mkdir()
+    config = tmp_path / ".loom" / "config.json"
+    config.write_text(json.dumps({"url": "https://loom.test", "token": "another"}))
+    command = _other_clients("http://localhost:8888", capsys, "minted")
+    assert shlex.split(command) == [*install, *placeholder]
+    assert "another" not in command and "minted" not in command
+    # Auth on, and a run given no `--token` resolves the minted one.
+    config.write_text(json.dumps({"url": "https://loom.test", "token": "minted"}))
+    assert shlex.split(_other_clients("http://localhost:8888", capsys, "minted")) == install
+    # Single-user mode mints no token and `loom install` stores one: the reader supplies it.
+    config.unlink()
+    assert shlex.split(_other_clients("http://localhost:7777", capsys)) == [
+        "loom",
+        "install",
+        *placeholder,
+    ]
+    (tmp_path / ".loom" / "token").write_text("another\n")
+    assert shlex.split(_other_clients("http://localhost:7777", capsys)) == [
+        "loom",
+        "install",
+        *placeholder,
+    ]
 
 
 def test_snippets_carry_the_identity_tuple() -> None:

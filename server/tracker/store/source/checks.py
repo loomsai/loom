@@ -95,7 +95,10 @@ class CheckReads(SourceBase):
                            AS rerun_flips,
                        groupUniqArrayIf(toStartOfHour(check_start_time), f) AS fail_hours,
                        arrayFirstIndex(x -> NOT x.2, arrayReverse(seq)) AS first_pass_from_end,
-                       toUInt32(if(first_pass_from_end = 0, runs, first_pass_from_end - 1)) AS tail,
+                       -- one type on both branches: a server without Variant supertypes
+                       -- refuses UInt64 beside Int64
+                       if(first_pass_from_end = 0, toUInt32(runs),
+                          toUInt32(first_pass_from_end - 1)) AS tail,
                        toUInt8(seq[-1].2) AS last_failed
                 FROM {self._checks_from()}
                 WHERE test_name = {{t:String}} AND check_start_time >= {{since:DateTime}}
@@ -277,7 +280,10 @@ class CheckReads(SourceBase):
                            AS rerun_flips,
                        groupUniqArrayIf(toStartOfHour(check_start_time), f) AS fail_hours,
                        arrayFirstIndex(x -> NOT x.2, arrayReverse(seq)) AS first_pass_from_end,
-                       toUInt32(if(first_pass_from_end = 0, runs, first_pass_from_end - 1)) AS tail,
+                       -- one type on both branches: a server without Variant supertypes
+                       -- refuses UInt64 beside Int64
+                       if(first_pass_from_end = 0, toUInt32(runs),
+                          toUInt32(first_pass_from_end - 1)) AS tail,
                        toUInt8(seq[-1].2) AS last_failed
                 FROM __CHECKS__
                 WHERE check_start_time >= {d0:DateTime} AND check_start_time < {d1:DateTime}

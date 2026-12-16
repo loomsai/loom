@@ -1,6 +1,8 @@
 """The link store's statements against a recording client: an insert drops its rows
 again for memories an erasure removed meanwhile, writes that follow a read take the
-version after it, and each read is scoped as its callers rely on."""
+version after it, and each read is scoped as its callers rely on. Which memories the
+drop counts as holding no links, and what a backfill page returns, are real SQL on
+clickhouse-local."""
 
 from __future__ import annotations
 
@@ -10,6 +12,9 @@ from typing import Any
 import pytest
 
 from server.memory.store import code_links as store
+from server.settings import settings
+from tests.unit import clickhouse_local
+from tests.unit.clock_fake import ManualClock
 
 
 class _CH:
@@ -18,7 +23,7 @@ class _CH:
         self.sql: list[tuple[str, dict[str, Any]]] = []
         self.inserted: list[dict[str, Any]] = []
 
-    async def query_all(self, sql: str, params: Any = None) -> list[dict[str, Any]]:
+    async def query_all(self, sql: str, params: Any = None, **_: Any) -> list[dict[str, Any]]:
         self.sql.append((sql, dict(params or {})))
         for key, queue in self.answers.items():
             if key in sql and queue:
@@ -66,6 +71,50 @@ async def test_an_insert_reads_no_memory_where_nothing_is_being_erased() -> None
 
 def test_a_link_row_types_every_column_the_store_writes() -> None:
     assert store.LinkRow.__required_keys__ == set(store.LINK_COLS)
+
+
+def test_link_columns_are_unchanged() -> None:
+    # the follow columns come from the engine's FollowRow, the rest from LinkRow: a row
+    # written by either build carries the same columns and defaults
+    assert store.LINK_COLS == {
+        "org": "",
+        "code_namespace": "",
+        "path": "",
+        "qualified_name": "",
+        "namespace": "",
+        "memory_id": "",
+        "memory_key": "",
+        "agent": "",
+        "user_id": "-",
+        "session_id": "-",
+        "inputs_hash": "",
+        "complete": 1,
+        "body_hash": "",
+        "checked_hash": "",
+        "start_line": 0,
+        "end_line": 0,
+        "state": "fresh",
+        "checked_commit": "",
+        "checked_path": "",
+        "anchored_commit": "",
+        "anchored_path": "",
+        "anchored_hash": "",
+        "anchored_name": "",
+        "baseline_commit": "",
+        "baseline_path": "",
+        "baseline_name": "",
+        "changed_since": "",
+        "former": [],
+        "policy_due": 0,
+        "suggestion": "",
+        "judged_hash": "",
+        "carried": 0,
+        "fingerprint_version": "",
+        "checked_at": None,
+        "tombstoned_at": None,
+        "version": 0,
+        "covered": 0,
+    }
 
 
 @pytest.mark.asyncio
@@ -120,8 +169,16 @@ async def test_reads_are_scoped_as_their_callers_rely_on() -> None:
             ["n"],
             ["changed"],
         )
-    await store.pending("o", "c", days=14, ch=ch)
-    assert ch.sql[-1][1]["days"] == 14
+    after = (42, "A" * 32)
+    assert await store.pending("o", "c", days=14, after=after, before=100, limit=2, ch=ch) == (
+        [],
+        None,
+    )
+    sql, params = ch.sql[-1]
+    assert "version < {before:UInt64}" in sql
+    assert "ORDER BY version, scan_digest" in sql
+    assert params["days"] == 14 and params["lim"] == 2 and params["before"] == 100
+    assert (params["after_version"], params["after_digest"]) == after
     assert await store.policy_due("o", "c", "v", limit=50, ch=ch) == ["m"]
     assert ch.sql[-1][1]["lim"] == 50
     assert await store.code_namespaces(ch=ch) == [("o", "c")]
@@ -135,6 +192,22 @@ async def test_reads_are_scoped_as_their_callers_rely_on() -> None:
     assert len(ch.sql[-1][1]["ids"]) == 1
     assert await store.memory_heads("o", [], ch=ch) == []
     assert await store.code_change_policies("o", [], ch=ch) == {}
+
+
+@pytest.mark.asyncio
+async def test_a_path_hint_read_returns_no_metadata_above_the_configured_row_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rows = [{"mid": str(i)} for i in range(3)]
+    ch = _CH({"FROM loom.memory_code_links": [rows[:2], rows]})
+    monkeypatch.setattr(store, "_default_client", lambda: ch)
+    monkeypatch.setattr(store, "time", ManualClock(t=10))
+    monkeypatch.setattr(settings, "code_result_path_hint_rows", 2)
+
+    revisions = [("a.py", "c1")]
+    assert await store.path_hint_links("o", ["n"], "c", revisions, until=11) == rows[:2]
+    assert await store.path_hint_links("o", ["n"], "c", revisions, until=11) == []
+    assert [params["lim"] for _, params in ch.sql] == [3, 3]
 
 
 @pytest.mark.asyncio
@@ -161,11 +234,13 @@ async def test_the_queue_is_read_after_the_cursor_up_to_the_cutoff() -> None:
     assert (positions, cutoff[0], heads[0]["pos"]) == ([pos], 100, pos)
     sql, params = ch.sql[1]
     assert "> {after:" in sql and params["cut"] == 100
-    # only the heads of memories that may name code: a repo: tag, a code namespace, a link
+    # only the heads of memories that may name code: a repo: tag, a code namespace, a link,
+    # or a PR or issue ref, which a memory of no repository any more must lose
     read, params = ch.sql[2]
     assert "startsWith(t, 'repo:')" in read and params["cns"] == ["code-a"]
-    # a link is looked for only under the page's identities, not the org's every link
-    assert read.count("memory_key) IN {ident:") == 2
+    assert "FROM loom.memory_event_refs WHERE" in read
+    # a link or a ref is looked for only under the page's identities, not the org's every one
+    assert read.count("memory_key) IN {ident:") == 3
 
 
 @pytest.mark.asyncio
@@ -174,18 +249,39 @@ async def test_a_backfill_page_reads_after_its_last_identity() -> None:
         "org": "o",
         "namespace": "n",
         "agent": "a",
-        "user_id": "-",
-        "session_id": "-",
+        "user_id": "u",
+        "session_id": "s",
         "memory_key": "k",
     }
     ch = _CH({"UNION DISTINCT": [[key]], "FROM loom.memory FINAL": [[key]]})
-    idents, heads = await store.backfill_page(("o", "n", "a", "-", "-", "j"), 50, ["code-a"], ch=ch)
-    assert idents == [("o", "n", "a", "-", "-", "k")] and heads == [key]
+    cursor = ("o", "n", "a", "u", "s", "j")
+    idents, heads = await store.backfill_page(cursor, 50, ["code-a"], ch=ch)
+    assert idents == [("o", "n", "a", "u", "s", "k")] and heads == [key]
     sql, params = ch.sql[0]
     assert (params["cns"], params["lim"]) == (["code-a"], 50)
-    # the cursor bound column by column, which loom.memory's primary index can use
-    assert "org >= {a0:String} AND (org > {a0:String} OR (namespace >= {a1:String}" in sql
-    assert "memory_key > {a5:String}" in sql and params["a5"] == "j"
+    # Each leg must apply the sort-key bound before it takes its page.
+    predicate = (
+        "(org > {a0:String} OR (org = {a0:String} AND "
+        "(namespace > {a1:String} OR (namespace = {a1:String} AND "
+        "(agent > {a2:String} OR (agent = {a2:String} AND "
+        "(user_id > {a3:String} OR (user_id = {a3:String} AND "
+        "(session_id > {a4:String} OR (session_id = {a4:String} AND "
+        "memory_key > {a5:String}))))))))))"
+    )
+    page = "ORDER BY org, namespace, agent, user_id, session_id, memory_key LIMIT {lim:UInt32}"
+    flat = " ".join(sql.split())
+    bound = f"{predicate} {page}"
+    assert flat.endswith(f") {page}")  # the union's own page, which `backfill` counts
+    # DISTINCT in each leg: a leg's LIMIT counts memories; one that counts a key's links or
+    # unmerged versions returns fewer, and the page's cursor passes the ones it left out.
+    leg = "SELECT DISTINCT org, namespace, agent, user_id, session_id, memory_key FROM"
+    assert (
+        f"{leg} loom.memory WHERE tombstoned_at IS NULL AND (arrayExists(t -> startsWith(t, "
+        f"'repo:'), tags) OR namespace IN {{cns:Array(String)}}) AND {bound}"
+    ) in flat
+    assert f"{leg} loom.memory_code_links FINAL WHERE tombstoned_at IS NULL AND {bound}" in flat
+    assert tuple(params[f"a{i}"] for i in range(len(cursor))) == cursor
+    assert ch.sql[1][1] == {"ident": idents}  # heads of the page's identities alone
     ch = _CH(
         {"namespace, code_change_policy": [[{"namespace": "n", "code_change_policy": "flag"}]]}
     )
@@ -328,9 +424,69 @@ async def test_lesson_excerpts_are_read_only_from_the_lesson_namespaces() -> Non
     from server.memory.store import code_plane_reads
 
     ch = _CH()
-    mid = str(uuid.uuid4())
-    await code_plane_reads.served_excerpts("o", ["team", "me"], [mid], ch=ch)
+    memory = ("me", "a", "-", "-", "k", str(uuid.uuid4()))
+    await code_plane_reads.served_excerpts("o", ["team", "me"], [memory], limit=3, ch=ch)
     ((sql, params),) = ch.sql
     assert "namespace IN {nss:Array(String)}" in sql and params["nss"] == ["me", "team"]
-    assert await code_plane_reads.served_excerpts("o", [], [mid], ch=ch) == []
+    assert await code_plane_reads.served_excerpts("o", [], [memory], limit=3, ch=ch) == []
     assert len(ch.sql) == 1
+
+
+@pytest.mark.skipif(clickhouse_local.CLICKHOUSE is None, reason="clickhouse binary not installed")
+@pytest.mark.asyncio
+async def test_the_drop_takes_the_links_of_a_raw_tool_observation_and_of_a_memory_gone(
+    tmp_path,
+) -> None:
+    keys = {
+        "lesson": "flask/json/default-serializer",
+        "observed": "obs:s1:0a1b2c3d",
+        "deleted": "flask/json/removed",
+        "erased": "flask/json/erased",
+    }
+    ids = {name: f"00000000-0000-0000-0000-00000000000{n}" for n, name in enumerate(keys, 1)}
+    ch = clickhouse_local.KeptCH(
+        tmp_path, clickhouse_local.ddl("memory"), clickhouse_local.ddl("memory_code_links")
+    )
+    for name in ("lesson", "observed", "deleted"):  # "erased" has no row left
+        await ch.execute(
+            "INSERT INTO loom.memory (org, namespace, agent, user_id, session_id, memory_key, "
+            "memory_id, value, status, tombstoned_at, version) VALUES "
+            f"('o', 'n', 'a', '-', '-', '{keys[name]}', '{ids[name]}', '\"`_default` text\"', "
+            f"'active', {'now()' if name == 'deleted' else 'NULL'}, 1)"
+        )
+    for name in keys:
+        await ch.execute(
+            "INSERT INTO loom.memory_code_links (org, code_namespace, path, qualified_name, "
+            "namespace, memory_id, memory_key, agent, state, version) VALUES ('o', 'c', "
+            f"'src/flask/app.py', 'f', 'n', '{ids[name]}', '{keys[name]}', 'a', 'fresh', 1)"
+        )
+    assert await store._drop_unlinkable(ch, {"o": set(ids.values())}) == 3
+    left = await ch.query_all(f"SELECT memory_key {store._LIVE} ORDER BY memory_key")
+    assert [r["memory_key"] for r in left] == [keys["lesson"]]
+
+
+@pytest.mark.skipif(clickhouse_local.CLICKHOUSE is None, reason="clickhouse binary not installed")
+@pytest.mark.asyncio
+async def test_a_backfill_page_counts_memories_not_their_links_or_versions(tmp_path) -> None:
+    ch = clickhouse_local.KeptCH(
+        tmp_path, clickhouse_local.ddl("memory"), clickhouse_local.ddl("memory_code_links")
+    )
+    # "m1" twice, as two unmerged versions; "l1" with three links: each counts once.
+    for key, version in (("m1", 1), ("m1", 2), ("m2", 1)):
+        await ch.execute(
+            "INSERT INTO loom.memory (org, namespace, agent, user_id, session_id, memory_key, "
+            "memory_id, value, status, tags, version) VALUES "
+            f"('o', 'n', 'a', '-', '-', '{key}', '{uuid.uuid4()}', '\"v\"', 'active', "
+            f"['repo:r'], {version})"
+        )
+    ids = {"l1": uuid.uuid4(), "l2": uuid.uuid4()}
+    for key, name in (("l1", "f"), ("l1", "g"), ("l1", "h"), ("l2", "f")):
+        await ch.execute(
+            "INSERT INTO loom.memory_code_links (org, code_namespace, path, qualified_name, "
+            "namespace, memory_id, memory_key, agent, state, version) VALUES ('o', 'c', "
+            f"'p.py', '{name}', 'n', '{ids[key]}', '{key}', 'a', 'fresh', 1)"
+        )
+    links, _ = await store.backfill_page(None, 2, [], ch=ch)
+    assert [i[-1] for i in links] == ["l1", "l2"]
+    memories, _ = await store.backfill_page(links[-1], 2, [], ch=ch)
+    assert [i[-1] for i in memories] == ["m1", "m2"]

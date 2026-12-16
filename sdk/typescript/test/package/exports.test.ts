@@ -18,80 +18,11 @@ const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as {
   sideEffects: boolean;
 };
 
-/** Every runtime export of `@clickhouse/loom`. Adding one is a deliberate API change: update this list. */
-const ROOT_EXPORTS = [
-  "ASSISTANT_ROUTE",
-  "Agent",
-  "AgentTools",
-  "AuthError",
-  "AutomaticCaptureSuppressed",
-  "BackendUnavailable",
-  "Capabilities",
-  "DEFAULT_LOG_LEVEL",
-  "DEFAULT_RETRY_AFTER_S",
-  "DEFAULT_RETRY_POLICY",
-  "Datapack",
-  "GENERATED_OP_COUNT",
-  "INGEST_DONE",
-  "INVALID_RESPONSE_CODE",
-  "IdempotentConflict",
-  "IdempotentInProgress",
-  "LOG_LEVELS",
-  "LOOM_TOOL_SPECS",
-  "LoomClient",
-  "LoomError",
-  "MAX_RETRY_AFTER_S",
-  "MachineLogin",
-  "NETWORK_ERROR_CODE",
-  "NOOP_LOGGER",
-  "NotFound",
-  "OPS",
-  "OP_BY_NAME",
-  "PreconditionFailed",
-  "ROLE_RANK",
-  "RateLimited",
-  "SDK_IDENT",
-  "SDK_NAME",
-  "SDK_VERSION",
-  "SENTINEL",
-  "Session",
-  "SessionCapture",
-  "SessionProtection",
-  "SessionProtectionUnavailable",
-  "StoredLogin",
-  "TimeoutError",
-  "Transport",
-  "ValidationError",
-  "WrongCell",
-  "accessToken",
-  "backoffDelayMs",
-  "capabilities",
-  "collect",
-  "consoleLogger",
-  "decodeTokenClaims",
-  "defaultProfile",
-  "errorFromResponse",
-  "login",
-  "logout",
-  "machineLogin",
-  "paginate",
-  "parseLogLevel",
-  "parseRetryAfter",
-  "probe",
-  "randomId",
-  "readEnv",
-  "redactHeaderValue",
-  "redactHeaders",
-  "resolveRetryPolicy",
-  "retryAfterFrom",
-  "roleOn",
-  "roleSatisfies",
-  "runtimeIdent",
-  "sameServer",
-  "toolDefinitions",
-  "whoami",
-  "withLevel",
-];
+/**
+ * Every runtime export of `@clickhouse/loom`. Adding one is a deliberate API change: update the
+ * list. It is a JSON file so the coverage ledger does not count a name on it as a test of that export.
+ */
+const ROOT_EXPORTS = JSON.parse(readFileSync(join(__dirname, "root-exports.json"), "utf8")) as string[];
 
 function names(mod: object): string[] {
   return Object.keys(mod)
@@ -142,6 +73,20 @@ describe("dist", () => {
       /from "@langchain\/core\/retrievers"/,
     );
   }, 30_000); // loading @langchain/core in both module formats takes seconds
+
+  it("the langgraph subpath loads in both formats and leaves @langchain/langgraph-checkpoint to the app", async () => {
+    const esm = (await import(join(dist, "integrations/langgraph.mjs"))) as object;
+    const cjs = require(join(dist, "integrations/langgraph.cjs")) as object;
+    expect(names(esm)).toEqual(names(cjs));
+    expect(names(esm)).toEqual(["LoomStore"]);
+    expect(readFileSync(join(dist, "integrations/langgraph.mjs"), "utf8")).toMatch(
+      /from "@langchain\/langgraph-checkpoint"/,
+    );
+    // The root entry never reaches the optional peer, so it loads without it installed.
+    for (const f of ["index.mjs", "index.cjs"]) {
+      expect(readFileSync(join(dist, f), "utf8"), f).not.toContain("@langchain/langgraph-checkpoint");
+    }
+  }, 30_000); // loading @langchain/langgraph-checkpoint in both module formats takes seconds
 
   it("the google-adk subpath loads in both formats without loading the framework", async () => {
     const esm = (await import(join(dist, "integrations/google-adk.mjs"))) as object;

@@ -22,6 +22,7 @@ from server.code.app import citations as citations_app
 from server.code.app import symbol_context
 from server.code.app.common import repo_relative
 from server.code.app.index import review_brief, sql_names
+from server.code.app.search import definitions
 from server.code.domain import facets
 from server.code.domain.index import citations, query_trim
 from server.identity.app import scim_groups
@@ -51,6 +52,7 @@ from server.tracker.api.models import (
     within_item_bound,
 )
 from server.tracker.domain import bisect, defect_answer, similar
+from tests.unit.code_fixtures import assert_linear
 
 # A run this long takes a quadratic pattern well past the 8x bound, and the
 # whole file stays within a few seconds.
@@ -106,6 +108,17 @@ def _pytest_ids(s: str) -> object:
     return list(retrieval_calibration._PYTEST_ID_RE.finditer(s))
 
 
+def _nested_lists(s: str) -> object:
+    return definitions._untemplated(s + ">" * s.count("<"))
+
+
+def _constructor(s: str) -> object:
+    rows = [("class", s + "Quota"), ("function", s + "Quota::Quota")]
+    return definitions._nouns(
+        [{"path": "q.h", "name": "Quota", "qualified_name": q, "kind": k} for k, q in rows]
+    )
+
+
 def _test_identifiers(s: str) -> object:
     return [list(p.finditer(s)) for p in retrieval_calibration._TEST_IDENTIFIER_PATTERNS]
 
@@ -121,6 +134,16 @@ CASES: list[tuple[str, Callable[[str], object], str, str]] = [
     ("citations diff prefixes", _then(citations.extract, "x.py"), "", "a/"),
     ("citations fenced citations", citations.extract, "", "```a``` a/b.py "),
     ("query_trim._QUALIFIED_RE", _finditer(query_trim, "_QUALIFIED_RE"), "", "_"),
+    ("query_trim.prose unclosed fences", query_trim.prose, "````\n", "```\n"),
+    ("query_trim.prose inline code runs", query_trim.prose, "", "```a`\n"),
+    ("query_trim.prose unclosed details", query_trim.prose, "", "<details>\n"),
+    ("query_trim.prose unclosed wiki blocks", query_trim.prose, "", "{{{\n"),
+    ("query_trim.prose unclosed comments", query_trim.prose, "", "<!--\n"),
+    ("query_trim.prose indented fence runs", query_trim.prose, "  ````\n", "      ```\n"),
+    ("query_trim.prose indented prompt lines", query_trim.prose, "", "  >>> a\n  ... a\n"),
+    ("query_trim.prose shallow fence runs", query_trim.prose, "        ````\n", "    ```\n"),
+    ("query_trim.prose blanks after a closer", query_trim.prose, "```\n```", " "),
+    ("query_trim.prose blank runs", query_trim.prose, "", " "),
     ("similar.TRACE_SYMBOL_RE", _finditer(similar, "TRACE_SYMBOL_RE"), "", "a_"),
     ("similar.TRACE_FILELINE_RE", _finditer(similar, "TRACE_FILELINE_RE"), "", "a/"),
     ("similar._TRACE_LINE_RE words", _match(similar, "_TRACE_LINE_RE"), "", "a::a"),
@@ -232,9 +255,13 @@ CASES: list[tuple[str, Callable[[str], object], str, str]] = [
     ("facets.extract_code_facets hex runs", facets.extract_code_facets, "", "deadbee "),
     ("prompts.amount_candidates", _amounts, "", "Ab 1 km "),
     ("bisect.report_text unclosed comments", bisect.report_text, "", "<!--"),
+    ("bisect.report_text empty comments", bisect.report_text, "", "<!-->"),
+    ("bisect.report_text bang closes", bisect.report_text, "", "<!-- a --!>"),
     ("bisect.report_text unpaired markers", bisect.report_text, "", "<!-- a -->"),
     ("bisect.report_text unpaired start markers", bisect.report_text, "", "<!-- a:start -->"),
     ("forget_requests.forget_sentences", _forget, "", "forget that I like jazz. "),
+    ("definitions._untemplated nested lists", _nested_lists, "", "Q<"),
+    ("definitions._nouns namespaces", _constructor, "", "a::"),
 ]
 
 
@@ -247,21 +274,23 @@ def _timed_out(signum: int, frame: object) -> None:
     raise TimeoutError(f"one read took over {_CAP_S}s")
 
 
-def _fastest_seconds(read: Callable[[str], object], text: str) -> float:
-    """The fastest of three reads in CPU time: another process holding the CPU does not count."""
-    times = []
-    previous = signal.signal(signal.SIGALRM, _timed_out)
-    try:
-        for _ in range(3):
+def _cost(read: Callable[[str], object]) -> Callable[[str], float]:
+    """One read of a text in CPU time, stopped past `_CAP_S`, for `assert_linear`: it times
+    each read untraced and judges back-to-back pairs, two of three, so neither a test
+    running beside it nor one fast or slow read decides."""
+
+    def cost(text: str) -> float:
+        previous = signal.signal(signal.SIGALRM, _timed_out)
+        try:
             signal.setitimer(signal.ITIMER_REAL, _CAP_S)
             started = time.process_time()
             read(text)
-            times.append(time.process_time() - started)
+            return time.process_time() - started
+        finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
-    return min(times)
+            signal.signal(signal.SIGALRM, previous)
+
+    return cost
 
 
 @pytest.mark.parametrize(
@@ -272,7 +301,7 @@ def test_a_long_run_is_read_in_linear_time(
 ) -> None:
     short = head + unit * (N // len(unit))
     long = head + unit * (4 * N // len(unit))
-    assert _fastest_seconds(read, long) < 8 * _fastest_seconds(read, short) + _FLOOR_S
+    assert_linear(_cost(read), short, long, floor=_FLOOR_S)
 
 
 @pytest.mark.parametrize(
@@ -285,7 +314,7 @@ def test_a_long_run_of_dot_slashes_is_stepped_past(read: Callable[[str], object]
     # that grows about 64 times, a single pass about 8
     short = "./" * 12_000 + "x.py"
     long = "./" * 96_000 + "x.py"  # under the 200 KB citations cap
-    assert _fastest_seconds(read, long) < 24 * _fastest_seconds(read, short) + _FLOOR_S
+    assert_linear(_cost(read), short, long, ratio=24, floor=_FLOOR_S)
 
 
 def test_an_asset_name_longer_than_a_file_name_is_not_hashed() -> None:
@@ -306,7 +335,7 @@ def test_a_forget_sentence_is_read_in_time_linear_in_its_blank_runs() -> None:
         msgs = [{"role": "user", "content": text}]
         return forget_requests.forget_requests_from_messages(msgs), _forget(text)
 
-    assert _fastest_seconds(read, message(380)) < 8 * _fastest_seconds(read, message(95)) + _FLOOR_S
+    assert_linear(_cost(read), message(95), message(380), floor=_FLOOR_S)
 
 
 def test_a_window_states_at_most_a_bounded_number_of_premises() -> None:
@@ -326,7 +355,7 @@ def test_forget_targets_reads_the_batch_once_not_once_per_request() -> None:
         facts = [{"key": "", "value": f"jazz{i}", "forget": True} for i in range(n)]
         return lambda _: forget_requests.forget_targets(facts, [], set())
 
-    assert _fastest_seconds(read(8_000), "") < 8 * _fastest_seconds(read(2_000), "") + _FLOOR_S
+    assert_linear(lambda n: _cost(read(n))(""), 2_000, 8_000, floor=_FLOOR_S)
 
 
 def test_a_deeply_qualified_name_is_retried_under_its_last_qualifiers_only() -> None:

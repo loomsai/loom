@@ -12,6 +12,7 @@ from server.core import pg
 from server.memory.api.models_search import _MemorySearchHit
 from server.memory.app.ask import completion, identifiers, pool
 from server.memory.store import pg_memory
+from server.settings import settings
 
 
 def _row(key: str, version: int) -> dict[str, Any]:
@@ -92,12 +93,9 @@ async def test_the_pool_keeps_only_what_the_authority_serves(monkeypatch) -> Non
     monkeypatch.setattr(pg_memory, "live_versions", _live)
     monkeypatch.setattr(pg_memory, "chunk_heads", _chunk_heads)
     chunk = _chunk()
-    si = SimpleNamespace(org="o", namespace="n", as_of=None)
+    si = SimpleNamespace(org="o", namespace="n")
     assert await pool._served_pool([served, deleted, chunk], si) == [served, chunk]
-    assert sorted(asked) == [("n", "a", "-", "-", k, "semantic", 5) for k in ("k1", "k2")]
-    # An as_of replay reads the past: nothing is checked against the present.
-    replay = SimpleNamespace(org="o", namespace="n", as_of="2026-01-01")
-    assert await pool._served_pool([served, deleted], replay) == [served, deleted]
+    assert sorted(asked) == [("n", "a", "-", "-", k, "semantic", 5, "") for k in ("k1", "k2")]
 
 
 @pytest.mark.asyncio
@@ -160,6 +158,8 @@ async def test_the_pool_is_checked_after_the_last_leg_that_adds_a_row(monkeypatc
         target_k=5,
         window=5,
         search_input=SimpleNamespace(org="o", namespace="n", as_of=None),
+        # The pool's marks read the ask's settings, as a real run carries them.
+        settings=settings,
     )
     await pipeline._fill_pool(run, llm=None, llm_cheap=None, decompose=None)
     assert run.results == [served] and run.synth_pool == [served]

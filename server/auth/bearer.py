@@ -39,10 +39,10 @@ def bearer_token(authorization: str | None) -> str | None:
     return token
 
 
-def missing_bearer() -> HTTPException:
+def missing_bearer(*, surface: str = "other") -> HTTPException:
     """The 401 for a request that carries no bearer where one is required,
     counted in `loom.auth.refusals` as `missing`."""
-    record_auth_refusal(None, transport="http")
+    record_auth_refusal(None, transport="http", surface=surface)
     return HTTPException(
         status_code=401,
         detail={"code": "AUTH_INVALID", "message": "missing bearer token"},
@@ -50,16 +50,21 @@ def missing_bearer() -> HTTPException:
 
 
 async def verify_bearer_header(
-    authorization: str | None, *, acts_for_end_users: bool = False, fallback_org: str | None = None
+    authorization: str | None,
+    *,
+    acts_for_end_users: bool = False,
+    fallback_org: str | None = None,
+    surface: str = "other",
 ) -> AuthInfo | None:
     """The principal an `Authorization` header names, None when it carries
     no credential; HTTPException 401 / 503 as `verify_bearer`, and 403 for an
     end-user token unless the route serves end users (`acts_for_end_users`:
-    the op endpoint and downloads, which gate every read by grant)."""
+    the op endpoint and downloads, which gate every read by grant). `surface`
+    labels the refusals: `op` on a route whose calls write a counted ledger row."""
     try:
         token = bearer_token(authorization)
     except TokenError as e:
-        record_auth_refusal(e, transport="http")
+        record_auth_refusal(e, transport="http", surface=surface)
         raise HTTPException(
             status_code=401,
             detail={"code": "AUTH_INVALID", "message": str(e)},
@@ -67,9 +72,9 @@ async def verify_bearer_header(
     info = None
     if token is not None:
         info = (
-            await verify_bearer(token, fallback_org=fallback_org)
+            await verify_bearer(token, fallback_org=fallback_org, surface=surface)
             if fallback_org is not None
-            else await verify_bearer(token)
+            else await verify_bearer(token, surface=surface)
         )
     if info is not None and not acts_for_end_users and is_end_user(info):
         raise gateway_refused()
@@ -99,7 +104,9 @@ def auth_unavailable(e: AuthUnavailable) -> HTTPException:
     )
 
 
-async def verify_bearer(token: str, *, fallback_org: str | None = None) -> AuthInfo:
+async def verify_bearer(
+    token: str, *, fallback_org: str | None = None, surface: str = "other"
+) -> AuthInfo:
     """The principal `token` names; HTTPException 401 / 503 otherwise. The
     rest of the request's ClickHouse queries carry its quota key, so routes
     outside the op registry draw the caller's bucket too."""
@@ -110,7 +117,7 @@ async def verify_bearer(token: str, *, fallback_org: str | None = None) -> AuthI
             else await authenticate_token(token)
         )
     except TokenError as e:
-        record_auth_refusal(e, transport="http")
+        record_auth_refusal(e, transport="http", surface=surface)
         if isinstance(e, AuthUnavailable):
             raise auth_unavailable(e) from e
         raise HTTPException(

@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 import time
 from typing import Any
 
@@ -26,6 +25,7 @@ from server.code.domain.extract.lang_reference import REFERENCE_LANG
 from server.code.domain.index.verdicts import is_abstain, outline_verdict
 from server.code.store.index import CodeRepo
 from server.core.errors import ValidationError
+from server.observability import degradations
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +37,7 @@ AUTO_OUTLINE_MIN_LINES = 200
 
 # The container kinds that get that treatment: C++ class / struct plus the lane languages'
 # containers (TypeScript interface / enum / const object / vitest suite / module, Rust
-# trait / impl, Prisma model). Distinct from the callers' member fold set
+# trait / impl, Swift extension, Prisma model). Distinct from the callers' member fold set
 # (`dispatch._MEMBER_FOLD_KINDS`), which answers a different question.
 _OUTLINE_CONTAINER_KINDS = frozenset(
     {
@@ -50,6 +50,7 @@ _OUTLINE_CONTAINER_KINDS = frozenset(
         "module",
         "trait",
         "impl",
+        "type_extension",
         "model",
     }
 )
@@ -62,21 +63,14 @@ def _is_large_container(row: dict[str, Any]) -> bool:
     return hi - lo + 1 >= AUTO_OUTLINE_MIN_LINES
 
 
-_SCIP_PLACEHOLDER_SIG = re.compile(r"^\(scip:[0-9a-f]+\)$")
-
-
 def outline_entry(row: dict[str, Any]) -> dict[str, Any]:
-    """The wire shape of one outline row: what a reader needs to choose a
-    span, nothing that needs the body. The compiler tier stores an overload
-    hash as its signature (`(scip:49f6e7a0…)`); that is an identity, not a
-    signature, and blanking it saves ~10 tokens on every such row."""
-    sig = str(row.get("signature") or "")[:300]
-    if _SCIP_PLACEHOLDER_SIG.match(sig):
-        sig = ""
+    """A declaration's source location and readable metadata."""
+    from server.code.domain.units import symbol_signature
+
     return {
         "kind": str(row.get("kind") or "function"),
         "qualified_name": str(row.get("qualified_name") or ""),
-        "signature": sig,
+        "signature": symbol_signature(row),
         "start_line": int(row.get("start_line") or 0),
         "end_line": int(row.get("end_line") or 0),
         "tier": str(row.get("tier") or ""),
@@ -96,7 +90,7 @@ def budget_outline(
     for r in rows:
         e = outline_entry(r)
         cost = estimate_json_tokens(e)
-        if used + cost > token_budget:
+        if token_budget and used + cost > token_budget:
             return out, used, f"code.symbol name={e['qualified_name']}"
         out.append(e)
         used += cost
@@ -112,7 +106,11 @@ async def _container_skeleton(
     members did not fit. Fail-soft to the joined body when the skeleton
     chunk or the outline read is unavailable, so a repo without the readers
     (tests) or a chunker version that emitted no skeleton still answers."""
-    from server.code.domain.units import estimate_unit_tokens, unit_from_symbol
+    from server.code.domain.units import (
+        estimate_unit_tokens,
+        remaining_token_budget,
+        unit_from_symbol,
+    )
 
     path, qn = str(sym["path"]), str(sym["qualified_name"])
     lo, hi = int(sym.get("start_line") or 0), int(sym.get("end_line") or 0)
@@ -121,7 +119,8 @@ async def _container_skeleton(
             repo.class_skeleton_chunk(org, ns, path, qn),
             repo.outline_for_path(org, ns, path),
         )
-    except Exception:  # noqa: BLE001 — additive: the joined body still ships
+    except Exception as exc:  # noqa: BLE001 — additive: the joined body still ships
+        degradations.partial("code_index", "class_outline_dropped", exc)
         logger.warning("code.symbol skeleton read failed for %s", qn)
         return await symbol_body(repo, org, ns, sym), [], ""
     body = str(skel["content"]) if skel else await symbol_body(repo, org, ns, sym)
@@ -131,7 +130,9 @@ async def _container_skeleton(
         if lo <= int(r.get("start_line") or 0) <= hi and str(r.get("qualified_name") or "") != qn
     ]
     spent = estimate_unit_tokens(unit_from_symbol(sym, body=body))
-    entries, _tokens, nxt = budget_outline(members, max(0, token_budget - spent - 40))
+    entries, _tokens, nxt = budget_outline(
+        members, remaining_token_budget(token_budget, spent + 40)
+    )
     if nxt or (members and not entries):
         nxt = f"code.outline path={path}"
     return body, entries, nxt
@@ -232,7 +233,8 @@ async def _reference_head(repo: CodeRepo, org: str, ns: str, path: str) -> tuple
     fails or the row is not there, and the verdict then stands."""
     try:
         rows = await repo.chunks_of_path(org, ns, path, limit=1)
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001 — the verdict stands without the head
+        degradations.partial("code_index", "reference_head_unread", e)
         logger.debug("reference head read skipped: %s", e)
         return "", False
     if not rows:

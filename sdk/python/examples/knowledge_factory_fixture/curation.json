@@ -1,0 +1,29 @@
+{
+  "observation": "The definition names a column the numbers source does not have.",
+  "problem_turn": "The weekly report came without the active account rate. The definition of an active account is wrong: it counts from a column the numbers source does not have.",
+  "supporting_sentence": "The column `active_users` is retired and `active_accounts` replaces it.",
+  "source_addition": "The source is refreshed after each reporting week closes.",
+  "candidate": {
+    "term": "active account",
+    "aliases": ["active accounts"],
+    "body": "An account that signed in at least once in the reporting week. Count it from the active_accounts column.",
+    "source_column": "active_accounts"
+  },
+  "amended": {
+    "term": "active account",
+    "aliases": ["active accounts"],
+    "body": "An account that signed in at least once in the reporting week. Count it from the active_accounts column of the weekly numbers source.",
+    "source_column": "active_accounts"
+  },
+  "personal_request": {
+    "request": "Show percentages with one decimal.",
+    "percent_decimals": 1
+  },
+  "team_note": {
+    "note": "Column names come from the data dictionary."
+  },
+  "reviewer_note": {
+    "note": "The report covers one calendar week."
+  },
+  "recurrence_turn": "The rate in the weekly report still looks wrong to me after the correction."
+}

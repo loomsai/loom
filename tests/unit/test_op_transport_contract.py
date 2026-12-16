@@ -48,6 +48,7 @@ from pydantic import BaseModel
 import server.transport.mcp_call as mcp_call
 import server.transport.mcp_outcome as mcp_outcome
 from server.auth.jwt import AuthInfo, TokenError
+from server.core import ratelimit
 from server.operations.base import Operation, Role
 from server.operations.registry import ALL_OPERATIONS
 from server.operations.toolsets import _MCP_HIDDEN_OPS
@@ -63,12 +64,142 @@ _HEX = "abcdef0123456789"  # a commit sha, a batch id and a plain string at once
 _BODIES: dict[str, dict[str, Any]] = {
     "memory.touch": {"memory_key": "k", "clear_expiry": True},
     "memory.apply": {"target": {"keys": ["k"]}},
+    # A cluster hash is 64 lower-case hex characters, and a cluster holds two members.
+    "memory.consolidate_apply": {
+        "clusters": [
+            {
+                "cluster_hash": "a" * 64,
+                "canonical_key": "k",
+                "canonical_value": "v",
+                "members": [
+                    {"memory_key": key, "memory_id": key, "content_sha256": "a" * 64}
+                    for key in ("k1", "k2")
+                ],
+            }
+        ]
+    },
+    # An offer's id is `uc_` and 16 lower-case hex characters.
+    "memory.user_corrections.accept": {"offer_id": "uc_" + _HEX},
+    "memory.user_corrections.decline": {"offer_id": "uc_" + _HEX},
+    # A dismiss names an event or a memory key: one of the two.
+    "memory.user_corrections.dismiss": {"event_id": "e"},
     "run.grade": {"run_id": "r", "grade": "pass"},
+    "run.reliance": {"run_id": "r"},
+    # The item is named by its key, or a report by its id: one of the two.
+    "run.revision_runs": {"key": "k"},
+    # A version is decimal text, and the two name different versions.
+    "run.compare_revisions": {"key": "k", "baseline": "1", "compared": "2"},
+    # A search names something to search by: words, a phrase, a time window or a thread.
+    "conversation.search": {"query": "q"},
+    # A get names a thread or a search hit's ref: one of the two.
+    "conversation.get": {"thread_id": "t"},
+    # A delete names a session by its id or a ref, and confirms the id.
+    "conversation.delete": {"thread_id": "t", "confirm_thread_id": "t"},
     "code.outcome": {"action": "opened_file", "trace_run_id": "r"},
+    # A commit is 40 lower-case hex characters.
+    "code.changed_paths": {"base_commit": "a" * 40},
     "code.scip_ingest": {"batch_id": "00000000-0000-4000-8000-000000000001"},
+    # A timeline names a session or a run: one of the two.
+    "code.session_timeline": {"session_id": "s"},
     "knowledge.synthesize": {"source_uris": ["doc://a"]},
+    # A speaker preview names one identifier of the person at least.
+    "erasure.speaker_preview": {"namespaces": ["n"], "identifiers": {"emails": ["a@b.c"]}},
+    # A hold is addressed as `H-<number>`.
+    "knowledge.legal_hold.update": {"hold_id": "H-1"},
+    "knowledge.legal_hold.release": {"hold_id": "H-1"},
+    "knowledge.legal_hold.get": {"hold_id": "H-1"},
+    # A content hash is 64 lower-case hex characters, and a result names one target.
+    "knowledge.suites.submit_results": {"memory_key": "k", "content_sha256": "a" * 64},
+    "knowledge.suites.results": {"memory_key": "k", "content_sha256": "a" * 64},
+    # A draft's id is `draft-` and 12 hex characters, as the server issues it.
+    "knowledge.suites.dismiss_drafts": {"case_ids": ["draft-0123456789ab"]},
+    "stewardship.review": {"if_match_sha256": "a" * 64},
+    # A correction's id is `cor-`, 20 hex characters, a dash and the attempt in two digits.
+    "knowledge.corrections.get": {"correction_id": "cor-0123456789abcdef0123-01"},
+    "knowledge.corrections.cancel": {"correction_id": "cor-0123456789abcdef0123-01"},
+    "knowledge.corrections.apply": {
+        "correction_id": "cor-0123456789abcdef0123-01",
+        "approved_sha256": "a" * 64,
+    },
+    "knowledge.corrections.checkpoint": {
+        "correction_id": "cor-0123456789abcdef0123-01",
+        "stage": "read-the-report",
+        "outcome": "completed",
+    },
+    "knowledge.corrections.close": {
+        "correction_id": "cor-0123456789abcdef0123-01",
+        "result": "no_correction_needed",
+    },
+    # A rule's conditions state at least one selecting predicate.
+    "memory.copy_rule.set": {"conditions": {"pinned": True}},
+    # An import batch id is the one `loom ingest-transcript` prints.
+    "conversation.undo_import": {"batch_id": "imp_0123456789abcdef"},
     # A snapshot id is a UUID, as the snapshot mints it.
     "namespace.restore": {"payload": {"snapshot_id": "00000000-0000-4000-8000-000000000002"}},
+    "conflicts.bulk_accept": {
+        "items": [
+            {
+                "memory_id": "a",
+                "peer_id": "b",
+                "memory_sha256": "a" * 64,
+                "peer_sha256": "b" * 64,
+            }
+        ]
+    },
+    # A worker profile is named by its opaque id and digest; a generation is decimal text.
+    "knowledge.source.worker_approve": {
+        "worker_id": "00000000-0000-4000-8000-000000000003",
+        "profile_digest": "a" * 64,
+        "expected_generation": "0",
+    },
+    "knowledge.source.worker_enroll": {
+        "worker_id": "00000000-0000-4000-8000-000000000003",
+        "profile_digest": "a" * 64,
+        "connection_id": "00000000-0000-4000-8000-000000000004",
+        "connection_generation": "1",
+    },
+    # A capability read and a listing name the caller's own account on a profile.
+    "knowledge.source.worker_capabilities": {
+        "worker_id": "00000000-0000-4000-8000-000000000003",
+        "profile_digest": "a" * 64,
+        "connection_id": "00000000-0000-4000-8000-000000000004",
+    },
+    "knowledge.source.worker_resources": {
+        "worker_id": "00000000-0000-4000-8000-000000000003",
+        "profile_digest": "a" * 64,
+        "connection_id": "00000000-0000-4000-8000-000000000004",
+    },
+    # A worker source has a registry name and names its exact resources.
+    "knowledge.source.worker_preview": {
+        "name": "probe",
+        "worker_id": "00000000-0000-4000-8000-000000000003",
+        "profile_digest": "a" * 64,
+        "connection_id": "00000000-0000-4000-8000-000000000004",
+        "selection": [{"type": "resource", "id": "probe"}],
+    },
+    "knowledge.source.worker_register": {
+        "name": "probe",
+        "worker_id": "00000000-0000-4000-8000-000000000003",
+        "profile_digest": "a" * 64,
+        "connection_id": "00000000-0000-4000-8000-000000000004",
+        "selection": [{"type": "resource", "id": "probe"}],
+        "fingerprint": "a" * 64,
+        "evidence": "probe",
+    },
+    # A team reader links their own enrolled account to a source by name.
+    "knowledge.source.worker_link": {
+        "name": "probe",
+        "connection_id": "00000000-0000-4000-8000-000000000004",
+    },
+    # A disconnect names the worker and the profile of the caller's own accounts.
+    "knowledge.source.worker_disconnect": {
+        "worker_id": "00000000-0000-4000-8000-000000000003",
+        "profile_digest": "a" * 64,
+    },
+    # An upload names the hash of its text and what the text is.
+    "knowledge.source.worker.put": {"text_sha256": "a" * 64, "mime_type": "text/plain"},
+    # A document draft's id is a UUID.
+    "knowledge.draft_decide": {"draft_id": "00000000-0000-4000-8000-000000000005"},
 }
 
 
@@ -214,11 +345,15 @@ def _patched_app(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Env]:
     monkeypatch.setattr(authz, "may_be_restricted", _no)
     monkeypatch.setattr(authz, "is_org_readable_code_namespace", _no)
     monkeypatch.setattr(authz, "_lookup_grant", _none)
-    monkeypatch.setattr(member_writes, "code_member_may_write", _no)
-    monkeypatch.setattr("server.transport.gates._admitted", _none)
+    monkeypatch.setattr(member_writes, "is_member", _no)
+    monkeypatch.setattr("server.transport.gates.admitted", _none)
     monkeypatch.setattr("server.auth.personal_namespace.ensure_personal_namespace_cached", _none)
     monkeypatch.setattr(access_refusal, "is_plane_op", lambda name: False)
     monkeypatch.setattr(gates, "rate_limit", lambda *a, **k: None)
+    monkeypatch.setattr(
+        "server.transport.gates.charge_call",
+        lambda op_name, *a: ratelimit.CallerCharge(None, None, op_name, "", None),
+    )
     monkeypatch.setattr(settings, "auth_required", True)
     monkeypatch.setattr(settings, "code_org", ORG)
     monkeypatch.setattr(settings, "code_namespace", NAMESPACE)

@@ -38,7 +38,9 @@ def _run(mems, as_of, opened, items=None):
                 if n in opened
             }
 
-        async def items_by_number(self, org, ns, numbers):
+        async def items_by_number(self, org, ns, numbers, *, within_head):
+            # when a number was opened is the forge's fact, whatever commit is indexed
+            assert within_head is False
             return {n: {"opened_at": items.get(n), "is_pr": False} for n in numbers if n in items}
 
     import server.code.store.index as cr

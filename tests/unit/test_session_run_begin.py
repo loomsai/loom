@@ -51,7 +51,12 @@ async def _begin(
 @pytest.mark.asyncio
 async def test_a_reopen_past_the_metadata_limit_keeps_the_session_keys(monkeypatch) -> None:
     recalled = [f"project/fact/{i:04d}-{'x' * 40}" for i in range(500)]
-    closed = {**SESSION_META, "recalled_keys": recalled, "closed_by": "mcp_idle"}
+    closed = {
+        **SESSION_META,
+        "recalled_keys": recalled,
+        "closed_by": "mcp_idle",
+        "retain": "keep",
+    }
     existing = {"status": "completed", "metadata": json.dumps(closed), "started_at": None}
     row = await _begin(monkeypatch, existing, datetime(2026, 10, 1))
     meta = json.loads(row["metadata"])
@@ -59,7 +64,8 @@ async def test_a_reopen_past_the_metadata_limit_keeps_the_session_keys(monkeypat
     assert {k: meta[k] for k in SESSION_META} == SESSION_META
     assert 0 < len(meta["recalled_keys"]) < len(recalled)
     assert meta["recalled_keys"] == recalled[: len(meta["recalled_keys"])]
-    assert "closed_by" not in meta
+    # What the close said of itself goes with the close the reopen undoes.
+    assert "closed_by" not in meta and "retain" not in meta
 
 
 @pytest.mark.asyncio

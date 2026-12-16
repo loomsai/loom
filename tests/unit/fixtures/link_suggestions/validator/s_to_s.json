@@ -1,0 +1,20 @@
+{
+  "case": "A link between two stored rows names no new row and is left out.",
+  "new_rows": [
+    {"label": "N1", "key": "ledger_row_ids", "value": "The ledger keeps row ids so a replay can skip rows it already wrote.", "tags": ["source_role:user"]}
+  ],
+  "candidates": [
+    {"label": "S1", "key": "dec:ledger-final", "value": "The ledger is the final record of every write.", "kind": "decision", "status": "decided"},
+    {"label": "S2", "key": "hyp:replay-finds-rows", "value": "A replay can find the rows it already wrote.", "kind": "hypothesis", "status": "open"}
+  ],
+  "reply": {
+    "kinds": [],
+    "links": [
+      {"from": "S1", "to": "S2", "quote": "final record", "reason": "The decision rests on the claim.", "relation": "depends_on"}
+    ]
+  },
+  "expect": {
+    "kept": [],
+    "drops": {"no_new_end": 1}
+  }
+}

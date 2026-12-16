@@ -17,6 +17,7 @@ class MutationRow(TypedDict):
     is_done: int
     parts_to_do: int
     latest_fail_reason: str
+    create_time: datetime
 
 
 class RequestRow(TypedDict):
@@ -93,6 +94,7 @@ class RequestStatusRow(TypedDict):
     census: str
     purge: bool
     mirror_marked: bool
+    storage_clear_at: datetime | None
 
 
 class OrphanGraphRow(TypedDict):

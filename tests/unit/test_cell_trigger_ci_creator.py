@@ -125,8 +125,11 @@ def test_dependency_metadata_accepts_only_the_actual_python_version(tmp_path):
         path = environment / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("fixture codec bytes")
-    (environment / fixture.CODEC_FILES[1]).write_text('version = "1.9.0"\n')
-    (environment / fixture.CODEC_FILES[4]).write_text('__version__ = "0.32.0"\n')
+    versions = fixture.CODEC_VERSIONS
+    (environment / fixture.CODEC_FILES[1]).write_text(
+        f'version = "{versions["clickhouse-connect"]}"\n'
+    )
+    (environment / fixture.CODEC_FILES[4]).write_text(f'__version__ = "{versions["asyncpg"]}"\n')
     spec = {
         "root": str(tmp_path),
         "python": str(environment / "bin/python"),
@@ -987,22 +990,6 @@ def test_independent_workload_reader_consumes_one_bounded_api_cost_sample(
             yield sample, b""
         if change == "duplicate":
             yield sample, b""
-        for index in range(5):
-            yield (
-                dict(
-                    kind="worker",
-                    arm=0,
-                    index=index,
-                    claimed=500,
-                    published=500,
-                    failed=0,
-                    expired_keys=0,
-                    expired_evidence=0,
-                    swept_settled=0,
-                    published_audits=0,
-                ),
-                b"",
-            )
         yield dict(kind="delivery_block", arm=0, elapsed_seconds=1.0, rows=2500, rps=2500.0), b""
         yield (
             dict(
@@ -1083,6 +1070,51 @@ def request_cost_api_case(keeper_config_case, tmp_path, monkeypatch):
     def invoke(mode):
         state["mode"] = mode
         pending = []
+
+        def begin(op, request, response):
+            return "request-id"
+
+        async def extract(request):
+            return marker
+
+        async def parse_body(op, request, request_id):
+            return marker
+
+        async def authorize(op, response, call, payload):
+            return marker
+
+        async def policy(op, request, call, target, payload):
+            return marker
+
+        async def replay(op, request, response, call, target, payload):
+            return marker
+
+        def stamp(op, call):
+            return marker
+
+        async def grant(op, call):
+            return marker
+
+        async def handler(op, payload, call):
+            return marker
+
+        async def finish(op, call, payload, result, elapsed_ms, idem):
+            return marker
+
+        originals = dict(
+            _begin_request=begin,
+            _extract_auth=extract,
+            _parse_body=parse_body,
+            _authorize=authorize,
+            _bind_context_and_policy=policy,
+            _stamp_admitted_tenant=stamp,
+            _idempotency_gate=replay,
+            _grant_capture_level=grant,
+            _run_handler=handler,
+            _finish_success=finish,
+        )
+        http = SimpleNamespace(**originals)
+        monkeypatch.setitem(sys.modules, "server.transport.http", http)
         receive_message = {"type": "http.request", "body": b"private-request-value"}
 
         async def receive():
@@ -1108,6 +1140,26 @@ def request_cost_api_case(keeper_config_case, tmp_path, monkeypatch):
             index = state["calls"]
             ch.set_query_tag(f"memory.set request-{index}")
             selected = index in samples
+            if selected and mode == "phases":
+                assert http._begin_request(marker, marker, marker) == "request-id"
+                assert await http._extract_auth(marker) is marker
+                assert await http._parse_body(marker, marker, marker) is marker
+                assert await http._authorize(marker, marker, marker, marker) is marker
+                assert (
+                    await http._bind_context_and_policy(marker, marker, marker, marker, marker)
+                    is marker
+                )
+                assert http._stamp_admitted_tenant(marker, marker) is marker
+                assert (
+                    await http._idempotency_gate(marker, marker, marker, marker, marker, marker)
+                    is marker
+                )
+                assert await http._grant_capture_level(marker, marker) is marker
+                assert await http._run_handler(marker, marker, marker) is marker
+                assert (
+                    await http._finish_success(marker, marker, marker, marker, marker, marker)
+                    is marker
+                )
             count = 225 if mode == "cap" and index == samples[0] else 1
             for _ in range(count):
                 with otel.traced(
@@ -1143,6 +1195,10 @@ def request_cost_api_case(keeper_config_case, tmp_path, monkeypatch):
 
         async def exercise(factory):
             app = factory()
+            installed = {name: getattr(http, name) for name in originals}
+            assert all(installed[name] is not original for name, original in originals.items())
+            factory()
+            assert all(getattr(http, name) is installed[name] for name in originals)
             state["release"] = asyncio.Event()
             try:
                 for scope in (
@@ -1169,6 +1225,9 @@ def request_cost_api_case(keeper_config_case, tmp_path, monkeypatch):
                 "workers": 1,
                 "reload": False,
             }
+            if mode == "startup-error":
+                application_factory()
+                raise error
             asyncio.run(exercise(application_factory))
 
         monkeypatch.setattr(uvicorn, "run", run)
@@ -1202,6 +1261,7 @@ def request_cost_api_case(keeper_config_case, tmp_path, monkeypatch):
         except BaseException as caught:  # noqa: BLE001 — compare the exact fake delegate's failure, including cancellation
             state["error"] = caught
         assert otel.traced is delegate
+        assert vars(http) == originals
         path = folder / "request-costs.jsonl"
         state["raw"] = path.read_text() if path.exists() else ""
         state["rows"] = [json.loads(line) for line in state["raw"].splitlines()]
@@ -1312,3 +1372,14 @@ def test_request_cost_publication_is_numeric_bounded_and_fail_open(tmp_path, mon
         assert diagnostic == (
             {"schema": 1, "rows": rows} if mode == "valid" else {"schema": 1, "invalid": 1}
         )
+
+
+def test_the_codec_pins_match_the_lockfile():
+    """A lock bump of a pinned codec fails here, in its own PR, not in the nightly run."""
+    import tomllib
+
+    from scripts.gates.testsupport.cell_trigger import fixture
+
+    lock = tomllib.loads((Path(__file__).parents[2] / "uv.lock").read_text())
+    locked = {p["name"]: p["version"] for p in lock["package"]}
+    assert {name: locked[name] for name in fixture.CODEC_VERSIONS} == fixture.CODEC_VERSIONS

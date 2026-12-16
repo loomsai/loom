@@ -7,7 +7,7 @@
     "name": "ClickHouse, Inc.",
     "email": "security@clickhouse.com"
   },
-  "homepage": "https://clickhouse.github.io/loom/features/integrations/frameworks/",
+  "homepage": "https://loom.clickhouse.com/docs/features/integrations/frameworks/",
   "repository": {
     "type": "git",
     "url": "https://github.com/ClickHouse/loom.git",
@@ -64,12 +64,15 @@
   "packageManager": "pnpm@10.34.9",
   "pnpm": {
     "overrides": {
-      "minimatch@>=7 <11.0.1": "11.0.8",
+      "glob@>=9 <14.0.6": "14.0.6",
+      "minimatch@>=7 <11.0.10": "11.0.10",
       "qs@>=6.7.0 <6.16.1": "6.16.1",
+      "stream-json@<3.9.0": "3.9.0",
       "uuid@10.0.0": "11.1.1"
     },
     "patchedDependencies": {
-      "stream-json@1.9.1": "patches/stream-json@1.9.1.patch"
+      "zod@3.25.76": "patches/zod@3.25.76.patch",
+      "@n8n/backend-common@1.47.4": "patches/@n8n__backend-common@1.47.4.patch"
     }
   }
 }

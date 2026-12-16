@@ -5,6 +5,7 @@ of a widely called function that the PR leaves untested."""
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -609,3 +610,75 @@ def rule_wide_callers_untested(
         else f"{len(wide)} widely-called function(s), each named by at least one test"
     )
     return r
+
+
+# The rules whose verdict can be `violated` or `unusual`, the ones `break_lines` can show
+# a row of: `setting_docs` and `test_only_change` answer only `unknown`, `not_applicable`
+# or `satisfied`.
+BREAK_RULES = (
+    "setting_history",
+    "error_code_declared",
+    "bugfix_has_test",
+    "stateless_test_number",
+    "reference_missing",
+    "changelog_category",
+    "wide_callers_untested",
+)
+
+# A `violated` rule's evidence lists the rows the PR complied on beside the rows that
+# break it: a history entry the diff adds or the index holds, a declaration the diff adds
+# or the file holds (each with a `where`), a reference beside its test, a test name the
+# PR's own conversion or a revert freed, a widely called function a test names. By rule,
+# whether a row shows the break; every row of a rule not named here does.
+_SHOWS_BREAK: dict[str, Callable[[dict[str, Any]], bool]] = {
+    "setting_history": lambda row: "where" not in row,
+    "error_code_declared": lambda row: "where" not in row,
+    "reference_missing": lambda row: "expected" in row,
+    "stateless_test_number": lambda row: (
+        not row.get("deleted_in_diff") and "in_pre_image" not in row
+    ),
+    "wide_callers_untested": lambda row: row.get("coverage") == "uncovered",
+}
+
+
+def break_lines(rule: dict[str, Any]) -> list[tuple[str, str]]:
+    """`(path, line)` for each evidence row of one `code.conventions` rule that shows where
+    the PR breaks it (`violated`), or for the dominant prefix's row a lead says it bends
+    (`unusual`); none for another verdict. `path` is the PR's file the row shows the break
+    on, or the prefix a lead names; a row on no file (a bug fix's title) is left out."""
+    rows: list[dict[str, Any]] = rule.get("evidence") or []
+    name = str(rule.get("rule") or "")
+    if rule.get("verdict") == UNUSUAL:
+        # `changelog_category`: its verdict reads the first prefix's history alone
+        rows = rows[:1]
+    elif rule.get("verdict") == VIOLATED:
+        shows = _SHOWS_BREAK.get(name)
+        rows = [row for row in rows if shows is None or shows(row)]
+    else:
+        return []
+    return [(path, line) for path, line in (_break_line(name, row) for row in rows) if path]
+
+
+def _break_line(rule: str, row: dict[str, Any]) -> tuple[str, str]:
+    """Where one break row sits and what shows it: the row's own line and text, or what
+    its other fields say for the rules whose rows carry neither."""
+    path = str(row.get("path") or "")
+    if rule == "stateless_test_number":
+        # `path` is the earlier PR's file that holds the name; the PR's new test breaks it
+        owner = row.get("owner_pr")
+        by = f"added by #{owner}" if owner else "older than the PR ledger"
+        return str(row.get("new_path") or ""), f"name held by {path}, {by}"
+    if rule == "reference_missing":
+        return path, f"no {row.get('expected')} in the diff"
+    if rule == "bugfix_has_test":
+        return path, "in a bug fix that adds no test"
+    if rule == "changelog_category":
+        # the lead fires below `UNUSUAL_SHARE`, which the share's rounding to 3 decimals
+        # can reach
+        share = min(float(row.get("share") or 0), UNUSUAL_SHARE - 0.001)
+        return path, (
+            f"{row.get('category')} is {share:.1%} of the {row.get('prs')} merged PRs under "
+            f"{path}, most {row.get('mode')}"
+        )
+    n, text = int(row.get("line") or 0), str(row.get("text") or "")
+    return path, f"{n}: {text}" if n else text

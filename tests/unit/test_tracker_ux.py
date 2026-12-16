@@ -125,7 +125,7 @@ async def test_reads_count_agent_opens_not_the_dashboards(monkeypatch) -> None:
     assert "operation = 'knowledge.get'" in sql
     assert "consumer NOT IN {skip:Array(String)}" in sql
     assert "traffic_class != 'bench'" in sql
-    assert params["skip"] == ["loom-ui", "loom-assistant"]
+    assert params["skip"] == ["loom-ui", "loom-assistant", "loom-cli-inspect"]
     assert params == {**params, "org": "acme", "ns": "code-kj", "days": 7, "uris": []}
     # the ledger's sort key leads with (org, namespace): the read is a key range
     where = sql.rsplit("WHERE", 1)[1]

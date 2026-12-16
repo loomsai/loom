@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { violations } from "./axe";
 import { boxOf, installApi, MIN_TARGET_PX } from "./fixtures";
 
 // The Library's cards and rows: a phone-width card keeps its parts inside it, and the row's
@@ -68,6 +69,144 @@ test("a sort over a partly loaded library says it covers the loaded documents", 
   await page.getByLabel("Sort documents").first().click();
   await page.getByRole("dialog", { name: "Options" }).getByText("Title (A–Z)").click();
   await expect(bar).toContainText("The first 3, sorted");
+});
+
+// The passage panel's two answers that are not only a list of hits: a search that found
+// nothing offers a report of what is missing, and an answer that left something out says
+// what, under its count, and does not read as matching nothing.
+test("a passage search that found nothing offers a report, and a partial answer says what is missing", async ({
+  page,
+}) => {
+  await installApi(page, { knowledgeRows: 4 });
+  const note = "knowledge: lexical_leg_dropped (TimeoutError)";
+  const hit = {
+    source_uri: "docs/retention.md",
+    chunk_idx: 0,
+    content: "Raw events are kept for 30 days and then dropped.",
+    section: "Events",
+    score: 0.8,
+    revision: 2,
+  };
+  await page.route("**/v1/knowledge.search", (route) =>
+    route.fulfill({
+      headers: { "X-Request-Id": "req-e2e-passages" },
+      json:
+        route.request().postDataJSON().query === "retention period"
+          ? { results: [hit], degraded: [note] }
+          : { results: [] },
+    }),
+  );
+  await page.goto("/library");
+  await expect(page.locator("main [data-doc-row]").first()).toBeVisible();
+  await page.getByRole("button", { name: "Find a passage" }).click();
+  const panel = page.getByRole("region", { name: "Find a passage" });
+  const field = panel.getByRole("textbox", { name: "Passage to find" });
+  await field.fill("archive tier");
+  await field.press("Enter");
+  await expect(panel.getByText("No passage matches.")).toBeVisible();
+  const entry = panel.getByRole("button", { name: "Report missing knowledge…" });
+  await expect(entry).toBeVisible();
+  await expect(entry).toBeEnabled();
+  await expect(entry).not.toHaveAttribute("aria-disabled", "true");
+  expect(await violations(page)).toEqual([]);
+
+  await field.fill("retention period");
+  await field.press("Enter");
+  const notes = panel.getByRole("status").filter({ hasText: "Part of this answer is missing:" });
+  await expect(notes).toContainText(note);
+  await expect(panel.getByRole("list", { name: "Passages found" }).getByRole("listitem")).toHaveCount(1);
+  await expect(panel.getByText("No passage matches.")).toHaveCount(0);
+  await expect(entry).toBeVisible();
+  expect(await violations(page)).toEqual([]);
+});
+
+// A document's preview: its report control, and in its Schema check section the columns
+// the check declares, who attached it and the report of a drift's newest result.
+test("an opened document offers a report, and its schema check shows what it declares and who attached it", async ({
+  page,
+}) => {
+  await installApi(page, { knowledgeRows: 4 });
+  const uri = "docs/runbooks/handbook-000.md";
+  const title = "Runbook 0: lane 0 recovery";
+  const resultId = "7d0e1c7a-3b52-4f0e-9a6d-2c8f4b1e5a90";
+  await page.route("**/v1/knowledge.get", (route) =>
+    route.fulfill({
+      json: {
+        found: true,
+        source_uri: uri,
+        title,
+        doc_id: "doc-handbook-000",
+        revision: 3,
+        content: "Drain the lane, re-point the consumer group, replay from the last committed offset.",
+        content_sha256: "c".repeat(64),
+      },
+    }),
+  );
+  await page.route("**/v1/knowledge.schema_checks.get", (route) =>
+    route.fulfill({
+      json: {
+        found: true,
+        item: {
+          target_kind: "document",
+          target_key: uri,
+          agent: "-",
+          source: "warehouse",
+          objects: [
+            { database: "ops", table: "lanes", column: "lag_seconds", type: "UInt32" },
+            { database: "ops", table: "lanes", column: "id", type: "" },
+          ],
+          definition_id: "def-1",
+          defined_by: "human:ana@example.com",
+          defined_at: "2026-03-01T10:00:00Z",
+          of_current_content: true,
+          state: "drift",
+          last_result: { result_id: resultId },
+        },
+        results: [
+          {
+            result_id: resultId,
+            outcome: "drift",
+            reason: null,
+            checked_at: "2026-03-02T10:00:00Z",
+            checked_by: "human:ana@example.com",
+            of_current_content: true,
+            of_current_definition: true,
+            ok_count: 1,
+            findings: [
+              { database: "ops", table: "lanes", column: "lag_seconds", finding: "column_missing", expected: "UInt32" },
+            ],
+          },
+        ],
+        next_before: null,
+      },
+    }),
+  );
+  await page.goto(`/library?doc=${encodeURIComponent(uri)}`);
+  const preview = page.getByRole("dialog", { name: title });
+  const report = preview.getByRole("button", { name: /^Report a problem…/ });
+  await expect(report).toBeVisible();
+  await expect(report).toBeEnabled();
+  await expect(report).not.toHaveAttribute("aria-disabled", "true");
+
+  await preview.getByRole("button", { name: "Schema check" }).click();
+  await preview.getByRole("button", { name: "2 columns" }).click();
+  await expect(preview.getByRole("list", { name: "Declared columns" }).getByRole("listitem")).toHaveText([
+    "ops.lanes.lag_seconds: UInt32",
+    "ops.lanes.id",
+  ]);
+  await expect(preview.locator("dt", { hasText: /^Attached by$/ }).locator("+ dd")).toHaveText("ana@example.com");
+  await expect(preview.getByRole("button", { name: /^Report this result…/ })).toBeVisible();
+  expect(await violations(page)).toEqual([]);
+
+  await report.click();
+  const dialog = page.getByRole("dialog", { name: `Report a problem · ${title}` });
+  await expect(dialog).toBeVisible();
+  expect(await violations(page)).toEqual([]);
+  // The case files no report: Escape closes the dialog and the focus is back on the button.
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(preview).toBeVisible();
+  await expect(report).toBeFocused();
 });
 
 // A collection deep in the tree, with collections inside it: on a phone the path is one

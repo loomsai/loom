@@ -37,7 +37,9 @@ class MentorHint(BaseModel):
     severity: str
     text: str
     ops: list[str] = Field(default_factory=list)
-    # The counts the rule fired on — checkable, never a value.
+    # The counts the rule fired on — checkable, never a value. For a hint about one key or
+    # one key prefix, also the name `mentor.brief` read from the request ledger for this
+    # brief.
     evidence: dict[str, Any] = Field(default_factory=dict)
     # The plane of the first of the hint's ops that has one (a `planes` name), null when none
     # does.
@@ -51,8 +53,8 @@ class MentorPlane(BaseModel):
     # documents, records…) — None when the mentor could not tell.
     available: bool | None = None
     when: str = ""
-    # The mentor has a rule for this plane; the transcript, the profile, the
-    # namespace ops and erasure are listed for completeness, never as "unused".
+    # The mentor has a rule for this plane; skills, the task inbox, the transcript, the
+    # profile, the namespace ops and erasure have none and are listed, never as "unused".
     mentored: bool = True
 
 
@@ -103,10 +105,16 @@ class MentorBriefOutput(BaseModel):
     computed_at: datetime
     # Distinct client-named sessions of this agent in the window (`-` and `*` not counted).
     sessions: int
-    # Calls per operation by this agent in the window.
+    # Calls per operation by this agent in the window, leaving out a coding-agent plugin's
+    # reads of a repository's rows (`repo:<id>/test-cost/pytest`,
+    # `repo:<id>/command-flags/shell`, `repo:<id>/command-cost/shell`).
     usage: dict[str, int] = Field(default_factory=dict)
-    # Every plane the mentor knows, with this agent's calls to it and whether it is available.
+    # Every plane the mentor knows, with this agent's calls to it (the sum of its ops' `usage`
+    # counts) and whether it is available.
     planes: list[MentorPlane] = Field(default_factory=list)
+    # Conflicted memory rows in this namespace, grouped by resolver state and
+    # trustworthy provenance. These are rows, not distinct conflict pairs.
+    conflict_backlog: dict[str, dict[str, int]] = Field(default_factory=dict)
     # The rules that fired for this agent, each with the counts that fired it; empty when none.
     hints: list[MentorHint] = Field(default_factory=list)
     # Per hint code, sessions it was shown in and followed in, most shown first; empty when

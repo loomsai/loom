@@ -6,6 +6,7 @@ the collection its first attempt made."""
 from __future__ import annotations
 
 import hashlib
+import re
 import unicodedata
 from collections.abc import Iterator
 
@@ -52,6 +53,9 @@ _IGNORABLE = (
     (0x1D173, 0x1D17A),
     (0xE0000, 0xE0FFF),
 )
+# The same code points as one character class, for a reader that removes every one of
+# them. `title_key` tests a character at a time: it keeps the `SHAPING` ones.
+IGNORABLE = re.compile("[" + "".join(f"{chr(lo)}-{chr(hi)}" for lo, hi in _IGNORABLE) + "]")
 
 
 # Ignorable characters that shape what is drawn: the zero-width joiner and non-joiner,

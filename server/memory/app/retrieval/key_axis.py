@@ -5,11 +5,20 @@ per-namespace probe of key reuse cached per process here.
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
+import functools
 import logging
+import math
+import time
 from typing import Any
 
+from server.core.errors import caller_text
+from server.core.single_flight import SingleFlight
+from server.core.ttl_cache import TtlCache
 from server.memory.domain.import_keys import IMPORT_KEY_MATCH
 from server.memory.domain.search_types import SearchQuery
+from server.observability import degradations
 
 log = logging.getLogger("server.memory.app.retrieval")
 
@@ -21,9 +30,16 @@ def key_axis_from_reuse(reused_share: float, threshold: float) -> bool:
     return float(reused_share) >= float(threshold)
 
 
-# (org, namespace) -> (probed_at_monotonic, reused_share; None when the probe failed).
-# The share is cached, not the decision, so a changed threshold applies at once.
-_KEY_AXIS_AUTO: dict[tuple[str, str], tuple[float, float | None]] = {}
+# (probed_at_monotonic, reused_share; None when the probe failed and there was no share
+# yet, the failed probe's text or "")
+_Entry = tuple[float, float | None, str]
+# (org, namespace) -> its entry. The share is cached, not the decision, so a changed
+# threshold applies at once. An entry past its TTL stays: it decides searches until the
+# probe that replaces it lands, and the handler's ledger reads it.
+_KEY_AXIS_AUTO: TtlCache[tuple[str, str], _Entry] = TtlCache(
+    math.inf, name="memory.key_axis_shares", maxsize=50_000
+)
+_PROBES: SingleFlight[tuple[str, str], _Entry] = SingleFlight()
 
 
 def _decide(share: float | None, settings_obj: Any) -> bool:
@@ -48,21 +64,43 @@ def key_axis_auto_cached(
 async def key_axis_auto(
     org: str, namespace: str, *, ch: Any, settings_obj: Any | None = None
 ) -> bool:
-    """Decide the key axis for one namespace from its key reuse, cached for
-    memory_search_key_axis_auto_ttl_seconds. One GROUP BY over the
-    namespace's keys, import keys left out; a failed probe reads as off (the cheaper side)."""
-    import time as _time
-
+    """Decide the key axis for one namespace from its key reuse. A share older than
+    memory_search_key_axis_auto_ttl_seconds still decides while one probe refreshes it in
+    the background; only a namespace with no share yet waits, on that same probe."""
     from server.settings import settings as _default_settings
 
     _s = _default_settings if settings_obj is None else settings_obj
     ttl = float(_s.memory_search_key_axis_auto_ttl_seconds)
-    now = _time.monotonic()
     key = (str(org), str(namespace))
     hit = _KEY_AXIS_AUTO.get(key)
-    if hit is not None and now - hit[0] < ttl:
-        return _decide(hit[1], _s)
-    share = 0.0
+    if hit is None or time.monotonic() - hit[0] >= ttl:
+        # Every search of the namespace reads its answer: no caller's context.
+        probe = _PROBES.start(
+            key,
+            functools.partial(_probe_key_reuse, key, hit, ch, ttl),
+            context=contextvars.Context(),
+        )
+        if hit is None:
+            hit = await asyncio.shield(probe)
+    if hit[2]:  # each search served from a failed probe names it
+        degradations.partial("memory.search", "key_axis_dropped", hit[2])
+    return _decide(hit[1], _s)
+
+
+async def _probe_key_reuse(
+    key: tuple[str, str], stale: _Entry | None, ch: Any, ttl: float
+) -> _Entry:
+    """One GROUP BY over the namespace's keys, import keys left out, cached. A failed
+    probe keeps the `stale` share it was to replace for another TTL; with none, it is
+    cached as None (off, the cheaper side) with its text."""
+    from server.auth.context import org_quota_key
+    from server.core.ch import set_query_tag, set_quota_key
+
+    org, namespace = key
+    set_query_tag("memory.key_axis_probe")
+    set_quota_key(org_quota_key(org))
+    now = time.monotonic()
+    entry: _Entry
     try:
         rows = await ch.query_all(
             """
@@ -78,16 +116,17 @@ async def key_axis_auto(
             """,
             # An import key is a digest with no key vector: it says nothing about how
             # the namespace reuses its own keys.
-            {"org": str(org), "ns": str(namespace), "import_key": IMPORT_KEY_MATCH},
+            {"org": org, "ns": namespace, "import_key": IMPORT_KEY_MATCH},
         )
-        if rows:
-            share = float((rows[0] or {}).get("reused_share") or 0.0)
+        entry = (now, float((rows[0] if rows else {}).get("reused_share") or 0.0), "")
     except Exception as e:  # noqa: BLE001 — a probe, never a failure; off is the cheaper side
         log.warning("memory.search: key-axis auto probe failed for %s/%s: %s", org, namespace, e)
-        _KEY_AXIS_AUTO[key] = (now, None)
-        return False
-    _KEY_AXIS_AUTO[key] = (now, share)
-    return _decide(share, _s)
+        if stale is not None and stale[1] is not None:
+            entry = (now, stale[1], "")
+        else:
+            entry = (now, None, caller_text(e))
+    _KEY_AXIS_AUTO.put(key, entry, fresh_s=ttl)
+    return entry
 
 
 async def resolve_key_axis(q: SearchQuery, *, ch: Any, settings_obj: Any | None = None) -> bool:

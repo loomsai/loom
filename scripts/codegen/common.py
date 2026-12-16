@@ -13,9 +13,11 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, get_args
 
 if TYPE_CHECKING:
+    from pydantic import BaseModel
+
     from server.operations.base import Operation
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -48,6 +50,9 @@ class OpFacts:
     # Changes nothing a reader could observe (`Operation.read_only`): the SDKs
     # send it no Idempotency-Key, and the server keeps no replay for it.
     read_only: bool
+    # `Operation.client_timeout_s`: the attempt timeout the TypeScript and Python SDKs give
+    # the op while its caller set none, 0 for their default.
+    client_timeout_s: int
 
     @classmethod
     def of(cls, op: Operation) -> OpFacts:
@@ -59,7 +64,112 @@ class OpFacts:
             budget_p99_ms=int(op.budget_p99_ms),
             audit=bool(op.audit),
             read_only=op.read_only,
+            client_timeout_s=int(op.client_timeout_s),
         )
+
+
+# The request fields that ask an op to answer for another time.
+_TIME_FIELDS = ("known_as_of", "as_of")
+# A further request field that asks one op for a state other than today's: the answer
+# to it carries the block too.
+_OTHER_STATE_FIELDS = {"knowledge.get": ("revision",)}
+
+
+def _sent_when_set(annotation: Any) -> bool:
+    """Whether a client can tell a time field that was sent from one that was not by
+    testing it for null. A string field whose empty value means now (the `as_of` of
+    `tracker.duplicate_check`) cannot be told so: `""` is sent and asks for today."""
+    return annotation is not str
+
+
+def _is_coverage(annotation: Any) -> bool:
+    from server.core.past_time import Coverage
+
+    return annotation is Coverage or Coverage in get_args(annotation)
+
+
+def past_time_ops() -> dict[str, tuple[tuple[str, ...], str]]:
+    """Each served op whose answer carries the shared `Coverage` block, by name: the
+    request fields that ask it for another time (`known_as_of`, `as_of`, `version`
+    where the input also has `known_as_of`, and `revision` on `knowledge.get`) and the
+    output field that holds the block.
+    The block is found by its type, since other outputs use the name `coverage` for
+    something else. Every client raises when a request sent one of the fields and the
+    answer has no block: a server that did not read the time fields served today's
+    state. An op whose output has no block is absent and keeps its `as_of` unchecked,
+    and so is one whose only time field is a string that is empty for now."""
+    from server.operations.registry import ALL_OPERATIONS
+
+    out: dict[str, tuple[tuple[str, ...], str]] = {}
+    for op in sorted(ALL_OPERATIONS, key=lambda o: o.name):
+        asked = op.input_model.model_fields
+        fields = [
+            name
+            for name in _TIME_FIELDS
+            if name in asked and _sent_when_set(asked[name].annotation)
+        ]
+        block = next(
+            (n for n, f in op.output_model.model_fields.items() if _is_coverage(f.annotation)),
+            None,
+        )
+        if block is None or not fields:
+            continue
+        if "known_as_of" in fields and "version" in asked:
+            fields.append("version")
+        fields += [name for name in _OTHER_STATE_FIELDS.get(op.name, ()) if name in asked]
+        out[op.name] = (tuple(fields), block)
+    return out
+
+
+def session_content_ops() -> list[str]:
+    """The names of the served ops the registry marks `session_content`, sorted: the
+    ops a client that holds a session protection store refuses to send on its own once
+    the store reads protected."""
+    from server.operations.registry import ALL_OPERATIONS
+
+    return sorted(op.name for op in ALL_OPERATIONS if op.session_content)
+
+
+# How `APPLIED_FIELDS` writes a field of each item of a request's `entries` list.
+_EACH_ENTRY = "entries[]."
+
+
+def _entry_model(op: Operation) -> type[BaseModel]:
+    """The model of each item of the op's `entries` request field."""
+    from pydantic import BaseModel
+
+    entries = op.input_model.model_fields.get("entries")
+    if entries is not None:
+        for arg in get_args(entries.annotation):
+            if isinstance(arg, type) and issubclass(arg, BaseModel):
+                return arg
+    raise ValueError(f"APPLIED_FIELDS: {op.name} has no `entries` list of models")
+
+
+def applied_fields() -> dict[str, dict[str, str]]:
+    """`server.operations.applied_fields.APPLIED_FIELDS`, checked against the registry:
+    each op is served, each field is one of its input's (`entries[].f` one of each
+    entry's), each proof is one of its output's, and a field of each entry names a proof,
+    since a server that does not know it drops it without naming it. ValueError names the
+    first entry that is not so."""
+    from server.operations.applied_fields import APPLIED_FIELDS
+    from server.operations.registry import OPERATIONS_BY_NAME
+
+    for name, fields in APPLIED_FIELDS.items():
+        op = OPERATIONS_BY_NAME.get(name)
+        if op is None:
+            raise ValueError(f"APPLIED_FIELDS: no op is named {name}")
+        for field, proof in fields.items():
+            model, key = op.input_model, field
+            if field.startswith(_EACH_ENTRY):
+                if not proof:
+                    raise ValueError(f"APPLIED_FIELDS: {name} {field} names no proof field")
+                model, key = _entry_model(op), field.removeprefix(_EACH_ENTRY)
+            if key not in model.model_fields:
+                raise ValueError(f"APPLIED_FIELDS: {name} takes no request field {field}")
+            if proof and proof not in op.output_model.model_fields:
+                raise ValueError(f"APPLIED_FIELDS: {name} answers no field {proof}")
+    return APPLIED_FIELDS
 
 
 def running_checkout() -> Path | None:

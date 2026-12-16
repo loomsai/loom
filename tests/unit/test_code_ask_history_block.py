@@ -86,7 +86,7 @@ def _ask(
 
     monkeypatch.setattr(ca, "_propose_identifiers", _propose)
 
-    async def _mem(q):
+    async def _mem(q, org):
         return ca.MemoryContext()
 
     monkeypatch.setattr(ca, "_inject_memory_context", _mem)

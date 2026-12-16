@@ -7,6 +7,10 @@
 
 set -euo pipefail
 
+# What `run` reads is set case by case: a value the caller's shell exports under
+# one of these names must not reach a case.
+unset URL KEY NS BIN EXTRA_ENV FAKE_EXIT NOKEY
+
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
 SCRIPT="$HERE/ingest.sh"
@@ -26,20 +30,23 @@ cat >"$WORK/loom" <<'SH'
 #!/usr/bin/env bash
 printf '%s\n' "$@" >"$FAKE_DIR/argv"
 [[ -n "${LOOM_API_KEY:-}" ]] && echo yes >"$FAKE_DIR/token_in_env"
+[[ -n "${LOOM_BASE_URL:-}" ]] && echo yes >"$FAKE_DIR/url_in_env"
 exit "${FAKE_EXIT:-0}"
 SH
 chmod +x "$WORK/loom"
 mkdir -p "$WORK/home"
 printf '[{"role":"user","content":"hi %s"},{"role":"assistant","content":"hello"}]' "$MARKER" >"$WORK/t.json"
 
-# run [args...]: sets OUT, ERR, CODE. BIN, NS, KEY override the defaults.
+# run [args...]: sets OUT, ERR, CODE. BIN, NS, KEY override the defaults; `NOKEY=`
+# (set, empty) leaves LOOM_API_KEY out of the environment; URL sets LOOM_BASE_URL,
+# white space kept.
 run() {
   rm -rf "$WORK/fake"
   mkdir "$WORK/fake"
   set +e
   env -i PATH="$PATH" HOME="$WORK/home" FAKE_DIR="$WORK/fake" FAKE_EXIT="${FAKE_EXIT:-0}" \
-    LOOM_BIN="${BIN:-$WORK/loom}" LOOM_NAMESPACE="${NS-ns1}" LOOM_API_KEY="${KEY-$TOKEN}" \
-    ${EXTRA_ENV:+$EXTRA_ENV} \
+    LOOM_BIN="${BIN:-$WORK/loom}" LOOM_NAMESPACE="${NS-ns1}" ${NOKEY-"LOOM_API_KEY=${KEY-$TOKEN}"} \
+    ${URL+"LOOM_BASE_URL=$URL"} ${EXTRA_ENV:+$EXTRA_ENV} \
     bash "$SCRIPT" "$@" >"$WORK/out" 2>"$WORK/err"
   CODE=$?
   set -e
@@ -84,19 +91,16 @@ NS="" run "$WORK/t.json"
 not_called
 pass
 
-CASE="no token anywhere is refused before sending"
-KEY="" run "$WORK/t.json"
-[[ $CODE -eq 2 ]] || fail "exit $CODE, want 2"
-not_called
-pass
-
-CASE="a saved token is enough"
-mkdir -p "$WORK/home/.loom"
-printf '%s' "$TOKEN" >"$WORK/home/.loom/token"
+CASE="a run with no token in the environment or the home is handed to the CLI"
 KEY="" run "$WORK/t.json"
 [[ $CODE -eq 0 ]] || fail "exit $CODE"
-no_leak
-rm -f "$WORK/home/.loom/token"
+grep -qx "$WORK/t.json" "$WORK/fake/argv" 2>/dev/null || fail "CLI was not called"
+pass
+
+CASE="the CLI's refusal of a run without a token is the script's exit"
+FAKE_EXIT=2 KEY="" run "$WORK/t.json"
+[[ $CODE -eq 2 ]] || fail "exit $CODE, want 2"
+[[ -f "$WORK/fake/argv" ]] || fail "CLI was not called"
 pass
 
 CASE="a missing file is refused"
@@ -121,6 +125,62 @@ pass
 CASE="the CLI's exit code is the script's"
 FAKE_EXIT=6 run "$WORK/t.json"
 [[ $CODE -eq 6 ]] || fail "exit $CODE, want 6"
+pass
+
+CHOSEN="chosen by loom ingest-transcript"
+
+CASE="a dry run names the variable that gives the server and the one that gives the token"
+URL="https://loom.example.test" run --dry-run "$WORK/t.json"
+[[ $CODE -eq 0 ]] || fail "exit $CODE"
+grep -qx 'server:    https://loom.example.test (LOOM_BASE_URL)' "$WORK/out" || fail "server line: $OUT"
+grep -qx 'token:     LOOM_API_KEY' "$WORK/out" || fail "token line: $OUT"
+no_leak
+pass
+
+CASE="a dry run with neither variable names no server and no token file"
+mkdir -p "$WORK/home/.loom"
+printf '%s' "$TOKEN" >"$WORK/home/.loom/token"
+KEY="" run --dry-run "$WORK/t.json"
+[[ $CODE -eq 0 ]] || fail "exit $CODE"
+[[ "$OUT" != *localhost* && "$OUT" != *.loom/token* ]] || fail "names a source the script does not hand over: $OUT"
+grep -qx "server:    $CHOSEN" "$WORK/out" || fail "server line: $OUT"
+grep -qx "token:     $CHOSEN" "$WORK/out" || fail "token line: $OUT"
+no_leak
+rm -f "$WORK/home/.loom/token"
+pass
+
+CASE="a dry run does not check that a token exists"
+KEY="" run --dry-run "$WORK/t.json"
+[[ $CODE -eq 0 ]] || fail "exit $CODE"
+grep -qx -- "--dry-run" "$WORK/fake/argv" 2>/dev/null || fail "CLI's dry run was not called"
+pass
+
+CASE="a dry run names LOOM_BASE_URL in place of an address that holds @, ? or #"
+for url in "https://someone:$TOKEN@loom.example.test" "https://loom.example.test?key=$TOKEN" "https://loom.example.test#$TOKEN"; do
+  URL="$url" run --dry-run "$WORK/t.json"
+  [[ $CODE -eq 0 ]] || fail "exit $CODE"
+  [[ "$OUT" == *"server:    LOOM_BASE_URL ("* ]] || fail "variable not named: $OUT"
+  [[ "$OUT" != *example.test* ]] || fail "address shown: $OUT"
+  no_leak
+done
+pass
+
+CASE="a dry run with LOOM_API_KEY unset says the command chooses the token"
+NOKEY= run --dry-run "$WORK/t.json"
+[[ $CODE -eq 0 ]] || fail "exit $CODE: $ERR"
+grep -qx "token:     $CHOSEN" "$WORK/out" || fail "token line: $OUT"
+pass
+
+CASE="a dry run does not name a LOOM_API_KEY of a space, a tab and a line feed"
+KEY=$' \t\n' run --dry-run "$WORK/t.json"
+[[ -f "$WORK/fake/token_in_env" ]] || fail "the white space did not reach the CLI's environment"
+grep -qx "token:     $CHOSEN" "$WORK/out" || fail "token line: $OUT"
+pass
+
+CASE="a dry run does not name a LOOM_BASE_URL of white space"
+URL="  " run --dry-run "$WORK/t.json"
+[[ -f "$WORK/fake/url_in_env" ]] || fail "the white space did not reach the CLI's environment"
+grep -qx "server:    $CHOSEN" "$WORK/out" || fail "server line: $OUT"
 pass
 
 PYTHON="${PYTHON:-python3}"

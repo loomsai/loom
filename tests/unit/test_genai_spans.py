@@ -8,6 +8,7 @@ The contract these spans rely on in Langfuse: a span carrying
 
 from __future__ import annotations
 
+import asyncio
 import re
 from pathlib import Path
 from typing import Any
@@ -105,12 +106,31 @@ def test_usage_and_cost_land_on_the_span(monkeypatch: pytest.MonkeyPatch) -> Non
     assert span.attrs["gen_ai.usage.cost"] == pytest.approx(llm_cost_usd("gpt-4o-mini", 1000, 500))
 
 
+def test_the_span_prices_a_call_as_its_ledger_row_does() -> None:
+    """A free local server's call is booked under the `local` price; its span names the
+    served model (here one the table prices) but costs what the ledger row does."""
+    from types import SimpleNamespace
+
+    from server.llm.openai import _report
+    from server.observability.cost_accumulator import LOCAL_MODEL_PRICE
+
+    span = _FakeSpan()
+    gen = genai._Generation(span, "gpt-4o-mini")
+    reply = SimpleNamespace(tokens_in=1000, tokens_out=500, cached_in=0, text="")
+    _report(gen, LOCAL_MODEL_PRICE, SimpleNamespace(system="", user=""), reply)
+    assert span.attrs["gen_ai.usage.cost"] == 0.0
+
+
 @pytest.mark.parametrize(
     ("module", "ok_body"),
     [
         (
             "server.llm.openai",
-            {"choices": [{"message": {"content": "ok"}}], "usage": {"prompt_tokens": 3}},
+            {
+                "status": "completed",
+                "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
+                "usage": {"input_tokens": 3},
+            },
         ),
         (
             "server.llm.anthropic",
@@ -420,6 +440,41 @@ def _recording_tracer(monkeypatch: pytest.MonkeyPatch) -> Any:
     return exporter
 
 
+def test_generation_records_labels_without_prompt_capture(monkeypatch: pytest.MonkeyPatch) -> None:
+    exporter = _recording_tracer(monkeypatch)
+    with (
+        genai.generation_attrs(assistant_run_id="answer", assistant_turn="1"),
+        genai.generation_span(provider="openai", model="gpt-4o-mini"),
+    ):
+        pass
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes["loom.assistant_run_id"] == "answer"
+    assert span.attributes["loom.assistant_turn"] == "1"
+    assert "langfuse.observation.input" not in span.attributes
+
+
+@pytest.mark.asyncio
+async def test_detached_generation_can_close_on_another_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from opentelemetry import trace
+
+    exporter = _recording_tracer(monkeypatch)
+    with trace.get_tracer("test").start_as_current_span("request") as parent:
+        span = genai.generation_span(provider="openai", model="gpt-4o-mini", attach=False)
+        span.__enter__()
+
+        async def close() -> None:
+            span.__exit__(None, None, None)
+
+        try:
+            assert trace.get_current_span() is parent
+        finally:
+            await asyncio.create_task(close())
+    generation, request = exporter.get_finished_spans()
+    assert generation.parent == request.context
+
+
 @pytest.mark.parametrize("which", ["generation", "embedding"])
 def test_a_failed_provider_call_is_an_error_span_without_its_message(
     monkeypatch: pytest.MonkeyPatch, which: str
@@ -443,6 +498,34 @@ def test_a_failed_provider_call_is_an_error_span_without_its_message(
     assert "secret" not in (span.status.description or "")
     assert not span.events
     assert "gen_ai.latency_ms" in span.attributes
+
+
+@pytest.mark.parametrize("which", ["generation", "embedding"])
+def test_a_call_its_client_gave_up_on_names_the_last_failure(
+    monkeypatch: pytest.MonkeyPatch, which: str
+) -> None:
+    """A provider call its client's retries could not clear is raised as
+    ProviderUnavailableError; the span keeps the type the last try failed with."""
+    import httpx
+
+    from server.clients._retry import unavailable_after_retries
+    from server.core.errors import ProviderUnavailableError
+
+    exporter = _recording_tracer(monkeypatch)
+    cm = (
+        genai.generation_span(provider="openai", model="gpt-4o-mini")
+        if which == "generation"
+        else genai.embedding_span(provider="openai", model="text-embedding-3-small")
+    )
+    with (
+        pytest.raises(ProviderUnavailableError),
+        cm,
+        unavailable_after_retries("openai", "gpt-4o-mini"),
+    ):
+        raise httpx.ReadTimeout("read timed out")
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes["error.type"] == "ReadTimeout"
+    assert span.status.description == "ReadTimeout"
 
 
 def test_a_cancelled_provider_call_is_not_an_error_span(monkeypatch: pytest.MonkeyPatch) -> None:

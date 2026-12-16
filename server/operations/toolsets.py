@@ -9,7 +9,7 @@ roster names op names only; the transport owns how a listing is rendered.
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from server.operations.base import Operation
@@ -34,6 +34,24 @@ _MCP_HIDDEN_OPS: frozenset[str] = frozenset(
         # The repository card's "opened by agents" counts — a dashboard view
         # over the event ledger, nothing an agent asks.
         "knowledge.reads",
+        # A person accepts a correction plan over HTTP or an SDK: a session that read a
+        # plan must not publish it.
+        "knowledge.corrections.apply",
+        # A person undoes their own import from the CLI; an agent never removes imported history.
+        "conversation.undo_import",
+        # A decision on a document draft is a person's, made outside the chat.
+        "knowledge.draft_decide",
+        # A collection's document rules hold agents' writes: a person sets them.
+        "collection.document_rules_set",
+        # A person lets held documents go: a release runs deferred deletions.
+        "knowledge.legal_hold.update",
+        "knowledge.legal_hold.release",
+        # A person confirms a decision or withdraws their confirmation: an agent on their
+        # token is them, and a confirm says the person read it.
+        "decision.review",
+        # A person decides a deletion of stored documents; an agent reads the state with
+        # knowledge.source.inspect.
+        "knowledge.source.set_retention",
         # ---- Operator / admin surface ----
         # Memory housekeeping.
         "memory.dedup_list",
@@ -41,6 +59,8 @@ _MCP_HIDDEN_OPS: frozenset[str] = frozenset(
         "memory.dedup_collapse",
         "memory.outcome",
         "memory.touch",
+        # Bulk conflict decisions are an administrator UI workflow and stay HTTP-only.
+        "conflicts.bulk_accept",
         # Admin-only lifecycle ops: loosening a lock and forcing an expiry
         # pass are operator actions, not agent ones.
         "memory.unlock",
@@ -65,17 +85,33 @@ _MCP_HIDDEN_OPS: frozenset[str] = frozenset(
         # Learnings / curation triage queue.
         "learnings.list",
         "learnings.review",
-        # Conflict review queue (conversational conflict already surfaces in
-        # search results).
-        "conflicts.list",
+        # The Review queue's own views: the suggestions it renders and the allowlist.
+        # conflicts.list and conflicts.resolve stay callable, so an agent with nobody
+        # at a dashboard settles the namespace it administers or owns.
         "conflicts.propose_revision",
-        "conflicts.resolve",
         "conflicts.allowlist_list",
         "conflicts.allowlist_remove",
         # Privacy filter config. blacklist.add stays visible (the in-band
         # Refuse verb — a mid-conversation consent request must be honorable
         # without sending the user to the dashboard).
         "blacklist.list",
+        # A platform admin's instance transfers: whole orgs moved between deployments,
+        # from the dashboard, the CLI or the SDK, never by an agent.
+        "instance.export",
+        "instance.import",
+        "instance.transfer.get",
+        "instance.transfer.list",
+        "instance.transfer.delete",
+        "instance.bundle.put_part",
+        "instance.bundle.get_part",
+        # A platform admin's org administration, from the API or an SDK, never an agent's.
+        "org.create",
+        "org.delete",
+        "org.get",
+        "org.list",
+        "org.update",
+        # A platform admin's billing read of every org's meters, from the API or an SDK.
+        "usage.month",
         # History policy: rules are an operator surface; the dry run
         # `policy.check` stays callable so an agent can ask first.
         "policy.set",
@@ -94,15 +130,27 @@ _MCP_HIDDEN_OPS: frozenset[str] = frozenset(
         "audit.list",
         "cost.summary",
         "ops.health",
-        # Individual search collapsed behind loom_search — one parallel
-        # round-trip across all stores. Both surfaces visible caused agent
-        # indecision. SDK + HTTP keep the per-store endpoints reachable.
+        # The memory search is collapsed behind loom_search, one parallel
+        # round-trip across all stores: both surfaces visible caused agent
+        # indecision. SDK + HTTP keep the per-store endpoint reachable. The
+        # document search is not here: no curated listing carries it beside
+        # loom_search, and knowledge.search is callable by name because it
+        # takes filters loom_search does not pass.
         "memory.search",
-        "knowledge.search",
-        "conversation.search",
+        # Raw turns: loom_search's conversation section and conversation.search read them.
+        "memory.recall",
         # ---- Code plane ----
         # Feedback telemetry (plugin hooks/bots call it; chat never should).
         "code.outcome",
+        # The code hook's post of what it checked.
+        "code.hook_events",
+        # The code hook's check of which files changed since the indexed commit.
+        "code.changed_paths",
+        # A person's adoption report, its session list and a session's timeline, not an
+        # agent's tools.
+        "code.agent_use",
+        "code.agent_sessions",
+        "code.session_timeline",
         # Ingest + admin surface: CI/operator only.
         "code.refresh",
         # Coverage watches: a consumer's bot subscribes its inbox.
@@ -112,6 +160,46 @@ _MCP_HIDDEN_OPS: frozenset[str] = frozenset(
         "code.scip_status",
         "code.reindex",
         "code.calibrate",
+        # Adding a repository or a branch clones it, stores and embeds its files and
+        # may run its build code; the remote read before it names a repository to
+        # its host. No MCP tool starts that; HTTP serves the ops by their roles.
+        "code.repo.remote_branches",
+        "code.repo.add",
+        "code.repo.add_branch",
+        # Nor does an MCP tool change who may read an index.
+        "code.repo.set_access",
+        # Nor retire a whole repository in one call: a person does that in the dashboard.
+        "code.repo.remove_all",
+        # Group edits are a maintainer's action with loom repo-group; code.repo_group.list
+        # stays callable by name.
+        "code.repo_group.set",
+        "code.repo_group.delete",
+        # A copy rule feeds a namespace from another one under a person's name: a
+        # person saves and deletes it. memory.copy_rule.list stays callable.
+        "memory.copy_rule.set",
+        "memory.copy_rule.delete",
+        # A session must not remove a team's reviewed text: an administrator deletes a
+        # skill or a revision outside the chat.
+        "skill.delete",
+        # A session that read a draft must not publish it: a decision on a skill is an
+        # administrator's, made outside the chat.
+        "skill.decide",
+        # A person decides which names are one entity, from where a wrong join shows; an
+        # agent reads the decisions with entity.history and tells the user.
+        "entity.decide",
+        # Only a person closes or reopens a workstream, by typing a loom: work switch.
+        "session.brief_close",
+        # A regression suite holds the answers an agent is graded against: an agent on
+        # its developer's admin token must not pull them into its context.
+        "knowledge.suites.publish",
+        "knowledge.suites.get",
+        "knowledge.suites.list",
+        # Nor does it record how it did on them, or read which cases it failed.
+        "knowledge.suites.submit_results",
+        "knowledge.suites.results",
+        # It files a draft case (knowledge.suites.add_draft, called by name); whether
+        # a draft joins the suite is a maintainer's call, made outside the chat.
+        "knowledge.suites.dismiss_drafts",
     }
 )
 
@@ -148,25 +236,18 @@ _MCP_CODE_CORE_OPS: frozenset[str] = frozenset(
 # runs through loom_op, since each listed tool is read on every turn.
 _MCP_CORE_OPS: frozenset[str] = frozenset(
     {
-        # Save, revise, forget, keep: the belief-revision verbs.
+        # Save, revise, forget, keep: the belief-revision verbs. Keep is
+        # memory.set with `pinned=true`; memory.pin and memory.lock run through
+        # loom_op: agents seldom call them.
         "memory.set",
-        # The standing-memory verb: a pinned fact is never evicted by a later
-        # conflicting write. Its description names memory.set as the default
-        # save and pin as the exception, or a model routes every 'remember X'
-        # to it.
-        "memory.pin",
         "memory.update",
         "memory.delete",
         # Refuse: the in-band "never remember X" consent verb.
         "blacklist.add",
-        # Read by exact key, and every version of a key; recall by meaning is
-        # loom_search.
+        # Read by exact key; recall by meaning is loom_search. A key's versions
+        # (memory.history) and a write over many rows (memory.apply) run through
+        # loom_op: their schemas are large and agents seldom call them.
         "memory.get",
-        "memory.history",
-        # The two write shapes an agent reaches for after set/delete: a wide,
-        # previewed write over a scope and a per-row lock.
-        "memory.apply",
-        "memory.lock",
         # One-call task-context loader.
         "context.pack",
     }
@@ -174,16 +255,16 @@ _MCP_CORE_OPS: frozenset[str] = frozenset(
 
 
 # The "coding" MCP toolset: the coding-agent archetype's listing. A coding
-# client saves, revises, reads, deletes memory, keeps a scratchpad, loads each
-# task's context, and reaches the code plane; it does not open conversation
-# threads, edit a profile, manage knowledge documents or namespaces, or file
-# erasures. The listing is the memory-side ops below plus _MCP_CODE_CORE_OPS
-# (the code tools ride the coding tier regardless of LOOM_MCP_CODE_TOOLS —
-# they are its point) plus the three synthetic tools. It carries what coding
-# clients actually call; everything on `core` (memory.pin, blacklist.add,
-# memory.lock, …) stays callable by name, since the transport reads
-# the registry, not the roster. memory.update stays: it is the revision verb
-# the descriptions and the planning bench's revision tasks name.
+# client saves, revises, reads, deletes memory, records its decisions, keeps a
+# scratchpad, loads each task's context, and reaches the code plane; it does
+# not open conversation threads, edit a profile, manage knowledge documents or
+# namespaces, or file erasures. The listing is the memory-side ops below plus
+# _MCP_CODE_CORE_OPS (the code tools ride the coding tier regardless of
+# LOOM_MCP_CODE_TOOLS — they are its point) plus the three synthetic tools. It
+# carries what coding clients actually call; everything else (memory.pin,
+# blacklist.add, memory.lock, …) stays callable by name, since the transport
+# reads the registry, not the roster. memory.update stays: it is the revision
+# verb the descriptions and the planning bench's revision tasks name.
 _MCP_CODING_OPS: frozenset[str] = frozenset(
     {
         "memory.set",
@@ -192,18 +273,30 @@ _MCP_CODING_OPS: frozenset[str] = frozenset(
         "memory.delete",
         "working_memory.set",
         "context.pack",
-        # "Is this already reported?" is a coding session's question — the
-        # calibrated answer is listed where the session works, not behind a
-        # second MCP entry.
-        "tracker.duplicate_check",
-        # So are "what introduced this crash", "is someone already doing this
-        # PR" and "what does my diff break" (~1.5k listing tokens); the rest
-        # of the tracker plane stays on `tracker`.
+        # A choice between options, with each rejected option and why: a coding session
+        # records it so its run, and the runs linked to the PR that ships the change,
+        # list it (run.get, the linked-run views).
+        "decision.record",
+        # "What introduced this crash", "is someone already doing this PR" and "what
+        # does my diff break" are a coding session's questions (~1.5k listing tokens);
+        # the rest of the tracker plane stays on `tracker`.
         "code.bisect_candidates",
         "code.pr_check",
         "code.impact",
+        "code.read",
+        "code.edit_context",
+        "code.rename_plan",
     }
 )
+
+
+# What a coding-agent plugin's connection leaves out of the `coding` roster: the ops
+# its hooks run for the session. The session-start and prompt hooks load the context
+# pack, and the Stop, PreCompact and SessionEnd hooks write the working-memory note. A client that
+# defers schemas still sends every listed tool's name with a session's first request,
+# so the listing carries no call a hook has made. Each stays callable through
+# `loom_op`, and a roster joined to `coding` that names one still lists it.
+PLUGIN_HOOK_OPS: frozenset[str] = frozenset({"context.pack", "working_memory.set"})
 
 
 # The "tasks" toolset (wake-up layer): the task inbox plane
@@ -227,6 +320,10 @@ _MCP_TASK_OPS: frozenset[str] = frozenset(
         "task.list",
         "task.get",
         "inbox.list",
+        # An orchestrator polls the state of the runs it started.
+        "run.active",
+        # A headless run asks a person and waits for the answer.
+        "question.ask",
     }
 )
 
@@ -305,8 +402,9 @@ SYNTHETIC_TOOL_OPS: frozenset[str] = frozenset({"search.query"})
 # behalf: a small fixed set of reads, and nothing else is callable on it (`loom_op` and
 # `loom_search` included), whatever the token would allow. It is not a curated roster:
 # it never joins a `+` union, since a union would add another roster's writes. It carries
-# `memory.search` and `knowledge.search`, which the other listings hide in favour of
-# `loom_search`: an investigation needs one plane's results at a time. On it every call
+# the plane searches: `memory.search`, which the other listings hide in favour of
+# `loom_search`, and `knowledge.search`, which the curated listings leave to `loom_op`.
+# An investigation needs one plane's results at a time. On it every call
 # names consumer `loom-assistant` (a token whose `consumer` claim names another keeps its
 # claim), so usage reports leave the assistant's own reads out, and the reads that record
 # usage as a side effect are told not to (`ASSISTANT_FORCED_ARGS`).
@@ -317,6 +415,8 @@ MCP_ASSISTANT_OPS: frozenset[str] = frozenset(
         "namespace.get",
         "namespace.summary",
         "namespace.inventory",
+        # What waits for a person's decision, by kind.
+        "namespace.worklist",
         "memory.inspect",
         "knowledge.inspect",
         "namespace.tune",
@@ -346,6 +446,7 @@ MCP_ASSISTANT_OPS: frozenset[str] = frozenset(
         "knowledge.search",
         "knowledge.get",
         "knowledge.list",
+        "knowledge.grep",
         "code.search",
         "code.symbol",
         # Read-only SQL over the analysis allowlist, held to the namespace by ClickHouse.
@@ -361,7 +462,50 @@ ASSISTANT_FORCED_ARGS: dict[str, dict[str, object]] = {
     "memory.search": {"auto_touch": False, "explain": False},
     # `precedents: false` also keeps an answer from being stored for reuse.
     "memory.ask": {"reinforce": False, "precedents": False},
+    # Five rows of one kind (`ASSISTANT_LIST_CAPS`) with every kind's `total` stay under
+    # the built-in chat's default bound on one tool result
+    # (`assistant_max_tool_result_chars`, 20,000) and still say how many wait.
+    "namespace.worklist": {"limit": 5},
+    # No ontology drafts: five of them citing five rows each nearly fill that bound, and a
+    # person accepts or rejects them on the tune card, which calls namespace.tune itself.
+    # No chat turn waits on the entity-type model call either.
+    "namespace.tune": {"max_ontology_proposals": 0, "draft_entity_types": False},
 }
+
+# Per op, the list arguments an assistant call bounds, with the most values each takes:
+# a worklist call lists one kind, so its answer stays under the tool result bound however
+# many kinds the table holds.
+ASSISTANT_LIST_CAPS: dict[str, dict[str, int]] = {"namespace.worklist": {"kinds": 1}}
+
+
+def cap_assistant_lists(op_name: str, arguments: dict[str, object]) -> str | None:
+    """Set each capped list an assistant call does not carry to an empty list, in place,
+    and return the name of a list that holds more values than its cap, None when none
+    does. A null is a list the call does not carry: the op would read it as every value.
+    Any other value that is not a list is left for the op's validation."""
+    over: str | None = None
+    for name, cap in ASSISTANT_LIST_CAPS.get(op_name, {}).items():
+        if arguments.get(name) is None:
+            arguments[name] = []
+        value = arguments[name]
+        if isinstance(value, list) and len(value) > cap:
+            over = over or name
+    return over
+
+
+def capped_list_properties(op_name: str, properties: dict[str, Any]) -> dict[str, Any]:
+    """The `properties` of an assistant tool's input schema with each capped list shown
+    as an array of at most its cap and no null alternative: the connection sets a list
+    the call does not carry to an empty one."""
+    out = dict(properties)
+    for name, cap in ASSISTANT_LIST_CAPS.get(op_name, {}).items():
+        shown = out.get(name)
+        if not isinstance(shown, dict):
+            continue
+        arrays = [c for c in shown.get("anyOf", [shown]) if c.get("type") == "array"]
+        if arrays:
+            out[name] = {**arrays[0], "maxItems": cap}
+    return out
 
 
 # Arguments no assistant call keeps: a call's own `run_id` would file its ledger and
@@ -384,7 +528,7 @@ def is_assistant(toolset: str | None) -> bool:
 
 # How an assistant answer's tool calls bear on its label (server/assistant/domain/support.py):
 # a call to a CITABLE op returns rows the answer can cite and the citation check verifies; an
-# UNCITABLE op's output (counts, findings, history) has no citation form; a NO_NAMESPACE_DATA
+# UNCITABLE op's output (counts, findings) has no citation form; a NO_NAMESPACE_DATA
 # op returns Loom's own guide, documentation or catalog, never the namespace's data. Every
 # assistant op is in exactly one (tests/unit/test_assistant_support.py).
 ASSISTANT_CITABLE_OPS: frozenset[str] = frozenset(
@@ -394,9 +538,11 @@ ASSISTANT_CITABLE_OPS: frozenset[str] = frozenset(
         "memory.get",
         "memory.list",
         "memory.inspect",
+        "memory.history",
         "knowledge.search",
         "knowledge.get",
         "knowledge.list",
+        "knowledge.grep",
         "code.search",
         "code.symbol",
         "insights.query",
@@ -423,7 +569,9 @@ ASSISTANT_FOUND_FIELD: dict[str, tuple[str, ...]] = {
     "memory.aggregate": ("rows",),
     "facts.traverse": ("nodes",),
     "knowledge.search": ("results",),
-    "knowledge.list": ("rows",),
+    # A folder's subfolders are finds too.
+    "knowledge.list": ("rows", "prefixes"),
+    "knowledge.grep": ("lines",),
     "knowledge.inspect": ("listed",),
     "code.search": ("results",),
     # A fuzzy candidate is no find; a presence answer is.
@@ -438,6 +586,9 @@ ASSISTANT_FOUND_FIELD: dict[str, tuple[str, ...]] = {
     "namespace.list_categories": ("categories",),
     "namespace.taxonomy": ("tags",),
     "namespace.summary": ("type_counts",),
+    # A call that names no kind answers the totals alone: a kind is a find when
+    # something of it waits (`event_args._found_rows`).
+    "namespace.worklist": ("kinds",),
 }
 
 
@@ -493,16 +644,19 @@ def is_curated(toolset: str) -> bool:
     return bool(parts) and all(p in CURATED_TOOLSETS for p in parts)
 
 
-def curated_roster(toolset: str, *, code_tools: bool) -> frozenset[str] | None:
+def curated_roster(
+    toolset: str, *, code_tools: bool, hook_ops: frozenset[str] = frozenset()
+) -> frozenset[str] | None:
     """The op names a curated toolset lists, or ``None`` for ``all``.
 
     ``core`` gains the code tools with the deployment flag; ``coding`` always
     carries them; ``atomic`` never does. A `+` union lists the union of its
-    parts' rosters.
+    parts' rosters. ``hook_ops`` are the ops a coding-agent plugin's hooks run
+    (`PLUGIN_HOOK_OPS`), which its connection's ``coding`` roster leaves out.
     """
     parts = toolset_parts(toolset)
     if len(parts) > 1:
-        rosters = [curated_roster(p, code_tools=code_tools) for p in parts]
+        rosters = [curated_roster(p, code_tools=code_tools, hook_ops=hook_ops) for p in parts]
         if any(r is None for r in rosters):
             return None
         return frozenset().union(*[r for r in rosters if r is not None])
@@ -514,7 +668,7 @@ def curated_roster(toolset: str, *, code_tools: bool) -> frozenset[str] | None:
     if toolset == "tracker":
         return _MCP_TRACKER_OPS
     if toolset == "coding":
-        return _MCP_CODING_OPS | _MCP_CODE_CORE_OPS
+        return (_MCP_CODING_OPS - hook_ops) | _MCP_CODE_CORE_OPS
     if toolset == "core":
         return _MCP_CORE_OPS | _MCP_CODE_CORE_OPS if code_tools else _MCP_CORE_OPS
     return None

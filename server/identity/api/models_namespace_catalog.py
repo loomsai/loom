@@ -63,7 +63,8 @@ class NamespaceTaxonomyOutput(BaseModel):
 class NamespaceRegisterCategoryInput(BaseModel):
     """Register a category in a namespace. Its description + summary are
     embedded at registration so agents can cosine-search the registry via
-    `namespace.search_categories`. Re-registering by name updates in place."""
+    `namespace.search_categories`. Re-registering by name replaces the category, unless
+    `if_match_sha256` names what the caller read and it no longer holds."""
 
     org: str
     namespace: str
@@ -73,14 +74,23 @@ class NamespaceRegisterCategoryInput(BaseModel):
     description: str = ""
     # Longer text embedded with the name; search hits show its first 280 characters.
     summary: str = ""
+    # Refuse the write (409) unless what the caller read still holds: 'absent' for no live
+    # category of this name, or the SHA-256 of the description read; the summary is not
+    # compared, and empty checks nothing.
+    if_match_sha256: str = Field(default="", pattern=r"^(absent|[0-9a-f]{64})?$")
 
 
 class NamespaceRegisterCategoryOutput(BaseModel):
-    # Stable 32-hex id derived from org, namespace and name.
+    # Stable 32-hex id derived from org, namespace and name; the live category's when
+    # nothing was written.
     category_id: str
     # False when the embedder failed: the category is stored but `search_categories`
     # never returns it.
     embedded: bool
+    # True when the call wrote a row; false when the live category already holds a guarded
+    # call's description and summary; absent when the server that answered does not check
+    # `if_match_sha256`.
+    written: bool | None = None
 
 
 class NamespaceListCategoriesInput(BaseModel):
@@ -163,6 +173,11 @@ class NamespaceSummaryOutput(BaseModel):
     distinct_agents: int
     # Time of the newest ledger row in the activity window, the same calls left out.
     last_activity_at: datetime | None
+    # Memories this namespace served to agents in the last seven days: one for each
+    # memory an agent's read returned, context packs included. The dashboard's and the
+    # assistant's reads are not counted. Not bound by `activity_seconds`. None when the
+    # read failed or passed its time limit.
+    served_7d: int | None = None
 
 
 # `attribute`: a memory-key attribute (`pet`, `employer`, `pet_name`); with
@@ -189,7 +204,8 @@ class NamespaceRegisterOntologyInput(BaseModel):
     kind: _OntologyKind
     # The name the extractor should prefer; registering it again replaces the entry.
     name: str = Field(min_length=1, max_length=200)
-    # Free text on what the name means.
+    # Free text on what the name means; the extraction prompt shows an accepted entity
+    # type's first 160 characters.
     description: str = ""
     # `accepted` names are read by the extractor; `pending` ones are on file only;
     # `tombstoned` retires a name.
@@ -284,6 +300,9 @@ class _NamespaceValidateFinding(FindingContract):
     samples: list[dict[str, Any]] = Field(default_factory=list)
     # One sentence: what the check means and what to do about a hit.
     detail: str
+    # `count` by the check's own classes, for a check that names them in its `detail`
+    # (`code_rename_edits`: `edits`, or the reason no edit is offered); empty otherwise.
+    totals: dict[str, int] = Field(default_factory=dict)
 
 
 class NamespaceValidateOutput(BaseModel):
@@ -299,7 +318,9 @@ class NamespaceValidateOutput(BaseModel):
     infos: int
     # One entry per check that ran, including checks whose count is 0.
     findings: list[_NamespaceValidateFinding]
-    # Rules that could not run (checks, the evidence read), as "name: reason".
+    # Rules that could not run (checks, the evidence read), then rules that do not apply
+    # here (`event_stale` where no reference can mark), as "name: reason". Only those that
+    # could not run are in `coverage.rules_skipped` and make the report incomplete.
     skipped: list[str] = Field(default_factory=list)
     # How many keys the report was scoped to (0 = whole
     # namespace), so a caller can tell a per-task report from a full one.
@@ -344,7 +365,11 @@ class NamespaceAuditSummary(BaseModel):
     # Searchable-type embedding rows the worker gave up on with an error of their own (a
     # row still being retried, or whose model call was held or unbilled, is index_backlog).
     unembedded_rows: int = 0
-    # Ledger counts over `window_seconds`.
+    # Ledger counts over `window_seconds`. `gets` leaves out the reads of a repository's test
+    # cost row (key `repo:<id>/test-cost/pytest`), command conventions row (key
+    # `repo:<id>/command-flags/shell`) and command cost row (key
+    # `repo:<id>/command-cost/shell`), which a coding-agent plugin's prompt hook sends in a
+    # session whatever its agent does.
     gets: int = 0
     searches: int = 0
     sets: int = 0

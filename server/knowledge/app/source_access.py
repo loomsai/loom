@@ -17,13 +17,14 @@ from server.auth.reader_identity import ReaderIdentity, reader_subject, resolve_
 from server.core import pg, request_work
 from server.core.ch import sequential_reads, set_query_tag
 from server.core.diagnostics import private_work
-from server.core.naming import is_mirror_name
+from server.core.naming import is_mirror_name, is_reserved_name
 from server.knowledge.domain.access_list import UNREAD, AccessList, allows, from_json
 from server.knowledge.domain.document_access import fresh, source_id
 from server.knowledge.domain.serving import Serving
 from server.knowledge.domain.sources import KnowledgeSource
 from server.knowledge.store import mirrors as mirrors_repo
 from server.knowledge.store import source_access as store
+from server.observability import degradations
 from server.operations.base import Role
 from server.settings import settings
 
@@ -85,10 +86,24 @@ class ReadPlan:
         default_factory=dict, repr=False
     )
 
+    _crawl_pins: dict[tuple[str, str], KnowledgeSource] = field(default_factory=dict, repr=False)
+    _worker_pins: dict[tuple[str, str], KnowledgeSource] = field(default_factory=dict, repr=False)
+    # The reader's own sign-in subject for its worker rows, read once by `prepare` and once
+    # by each `check` batch's plan; "" when the reader has none, so it owns no worker source.
+    _own_subject: str | None = field(default=None, repr=False)
+
     @property
     def discovery_sources(self) -> dict[tuple[str, str], str]:
         """The request's fixed discovery scope, unaffected by conditional checks."""
         return {(mirror, source): original for mirror, source, original in self._bindings}
+
+    def serves(self, namespace: str, source: str) -> bool:
+        """Whether the plan holds a current listing for the source registered on
+        `namespace`: the namespace a caller names, never its mirror."""
+        return any(
+            held == source and original == namespace
+            for (_mirror, held), original in self.sources.items()
+        )
 
     def listing_current(self, namespace: str, source: str, *, at: datetime | None = None) -> bool:
         return fresh(
@@ -141,11 +156,15 @@ class ReadPlan:
     async def _refresh_scope(self) -> None:
         """Refresh conditional evidence without adding a discovery leg to this request."""
         initial = self.discovery_sources
-        sources = await store.active_sources(self.org, sorted(set(initial.values())))
+        sources = await store.active_sources(
+            self.org, sorted(set(initial.values())), workers=_worker_copies()
+        )
         snapshot = ReadPlan(self.org)
         snapshot._auth = self._auth
         snapshot._scope_frozen = True
         snapshot._connected_pins = self._connected_pins
+        snapshot._crawl_pins = self._crawl_pins
+        snapshot._worker_pins = self._worker_pins
         await _prepare(snapshot, sources, self._reader_subject)
         self.sources = {
             key: original
@@ -258,9 +277,14 @@ def _head_serves(head: store.ReadHead, candidate: dict[str, Any], chunks: bool) 
     )
 
 
+def _worker_copies() -> bool:
+    """Whether worker rows join the mirror's registrations: only while copies are on."""
+    return settings.knowledge_source_worker_copies_enabled
+
+
 async def has_active_mirrored_sources(org: str, namespace: str) -> bool:
     """Read public registration presence after the caller authorizes the namespace."""
-    return bool(await store.active_sources(org, [namespace]))
+    return bool(await store.active_sources(org, [namespace], workers=_worker_copies()))
 
 
 async def prepare(org: str, namespaces: list[str]) -> ReadPlan:
@@ -271,16 +295,17 @@ async def prepare(org: str, namespaces: list[str]) -> ReadPlan:
     if (
         auth is None
         or not settings.auth_actually_required()
-        or any(is_mirror_name(ns) for ns in namespaces)
+        or any(is_reserved_name(ns) for ns in namespaces)
         or (is_answer_token(auth) and not (auth.session_protection and auth.answer_mirrors))
     ):
         return plan
-    set_query_tag("knowledge.mirror.prepare")
+    # The request's query tag stays: a tag set here would outlive this step and take the
+    # request id off every later read of the request.
     try:
         with sequential_reads():
             for namespace in sorted(set(namespaces)):
                 await check_authorized(auth, Role.VIEWER, org, namespace)
-            sources = await store.active_sources(org, namespaces)
+            sources = await store.active_sources(org, namespaces, workers=_worker_copies())
             if not sources:
                 return plan
             if not request_work.mark_mirrored():
@@ -298,22 +323,65 @@ async def prepare(org: str, namespaces: list[str]) -> ReadPlan:
                     )
                 )
     except Exception:  # noqa: BLE001 — unreadable unconditional evidence must fail closed uniformly
+        degradations.partial("knowledge", "mirror_unread")
         plan.marked = plan.unread = True
-        request_work.mark_mirrored(unread=True)
+        request_work.mark_mirrored()
     return plan
 
 
-async def _prepare(plan: ReadPlan, sources: list[dict[str, Any]], subject: str) -> None:
+async def _eligible_sources(
+    plan: ReadPlan,
+    sources: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[tuple[str, str], str]]:
+    from server.knowledge.app import crawl_authority
     from server.knowledge.app.connected_accounts import validate_indexed
     from server.knowledge.store import sources as source_store
 
     eligible = []
+    crawl_generations: dict[tuple[str, str], str] = {}
     for row in sources:
         key = row["namespace"], row["source_id"]
         mode = row.get("credential_mode", "shared")
         if mode == "shared":
-            if key not in plan._connected_pins:
+            if (
+                key not in plan._connected_pins
+                and key not in plan._crawl_pins
+                and key not in plan._worker_pins
+            ):
                 eligible.append(row)
+            continue
+        if mode == "worker":
+            if await _worker_copy_eligible(plan, row):
+                eligible.append(row)
+            continue
+        if mode == "crawl":
+            if plan._scope_frozen and key not in plan._crawl_pins:
+                continue
+            try:
+                source = await source_store.latest_source(plan.org, row["namespace"], row["name"])
+                if (
+                    source is None
+                    or source.source_id != row["source_id"]
+                    or plan._auth is None
+                    or current_auth() is not plan._auth
+                ):
+                    continue
+                pinned = plan._crawl_pins.get(key)
+                if pinned is not None and (
+                    crawl_authority.scope(source) != crawl_authority.scope(pinned)
+                    or source.approval_enc != pinned.approval_enc
+                    or source.registrant_subject != pinned.registrant_subject
+                    or source.secret_enc != pinned.secret_enc
+                ):
+                    continue
+                await check_authorized(plan._auth, Role.VIEWER, plan.org, row["namespace"])
+                await crawl_authority.validate_indexed(source)
+                crawl_generations[key] = source.crawl_generation
+                eligible.append(row)
+                if not plan._scope_frozen:
+                    plan._crawl_pins[key] = copy.deepcopy(source)
+            except Exception:  # noqa: BLE001 — unverifiable crawl authority admits no mirror leg
+                continue
             continue
         if mode != "connected" or (plan._scope_frozen and key not in plan._connected_pins):
             continue
@@ -336,7 +404,70 @@ async def _prepare(plan: ReadPlan, sources: list[dict[str, Any]], subject: str) 
                 plan._connected_pins[key] = copy.deepcopy(source)
         except Exception:  # noqa: BLE001 — one unverifiable connection admits no private leg
             continue
-    sources = eligible
+    return eligible, crawl_generations
+
+
+async def _reader_own_subject(plan: ReadPlan, auth: AuthInfo) -> str:
+    """The reader's own sign-in subject in the plan's org, read once for this plan."""
+    from server.knowledge.app import connected_accounts
+
+    if plan._own_subject is None:
+        try:
+            owner_org, subject = await connected_accounts.own_subject(auth)
+        except Exception:  # noqa: BLE001 — a reader without standing owns no worker source
+            owner_org, subject = "", ""
+        plan._own_subject = subject if owner_org == plan.org else ""
+    return plan._own_subject
+
+
+async def _worker_copy_eligible(plan: ReadPlan, row: dict[str, Any]) -> bool:
+    """A worker row's copies are read only by their owner, while the registration this
+    request first read stays the latest, keeps copies, and its approval and the owner's
+    worker account are current."""
+    from server.knowledge.app import source_sync_worker
+    from server.knowledge.app.mcp_worker_runtime import current_directory
+    from server.knowledge.domain.mcp_worker_source import worker_copied
+    from server.knowledge.store import sources as source_store
+
+    key = row["namespace"], row["source_id"]
+    if plan._scope_frozen and key not in plan._worker_pins:
+        return False
+    try:
+        auth, directory = plan._auth, current_directory()
+        if auth is None or current_auth() is not auth or directory is None:
+            return False
+        # A row the reader does not own costs no registry read.
+        subject = await _reader_own_subject(plan, auth)
+        if not subject or row.get("owner_subject") != subject:
+            return False
+        source = await source_store.latest_source(plan.org, row["namespace"], row["name"])
+        if source is None or source.source_id != row["source_id"] or not worker_copied(source):
+            return False
+        pinned = plan._worker_pins.get(key)
+        if pinned is not None and (
+            source.connection_id != pinned.connection_id
+            or source.owner_subject != pinned.owner_subject
+            or source.worker_history != pinned.worker_history
+        ):
+            return False
+        await check_authorized(auth, Role.VIEWER, plan.org, row["namespace"])
+        # The pre-filter read the listed row; the registration read since must name the
+        # same owner, so a listed row that disagrees with it admits nothing.
+        if (plan.org, subject) != (source.org, source.owner_subject):
+            return False
+        if not await source_sync_worker.account_current(source, directory):
+            return False
+        if current_auth() is not auth:
+            return False
+        if not plan._scope_frozen:
+            plan._worker_pins[key] = copy.deepcopy(source)
+        return True
+    except Exception:  # noqa: BLE001 — unverifiable worker authority admits no mirror leg
+        return False
+
+
+async def _prepare(plan: ReadPlan, sources: list[dict[str, Any]], subject: str) -> None:
+    sources, crawl_generations = await _eligible_sources(plan, sources)
     names = sorted({s["namespace"] for s in sources})
     mirrors = await mirrors_repo.mirrors_of(plan.org, names, live_only=True)
     by_original: dict[str, list[str]] = {}
@@ -350,10 +481,18 @@ async def _prepare(plan: ReadPlan, sources: list[dict[str, Any]], subject: str) 
     }
     rows = await store.listings(plan.org, list(pairs))
     plan.reader = await resolve_reader(plan.org, subject) if subject else None
+
+    def admits_listing(r: dict[str, Any]) -> bool:
+        # A fresh listing of a paired source; a crawl's must be of its current generation.
+        key = (r["namespace"], r["source_id"])
+        if key not in pairs or not fresh(
+            r["started_at"], now(), settings.knowledge_source_acl_stale_seconds
+        ):
+            return False
+        generation = crawl_generations.get((pairs[key], r["source_id"]))
+        return generation is None or r.get("crawl_generation") == generation
+
     plan.listing_starts = {
-        (r["namespace"], r["source_id"]): r["started_at"]
-        for r in rows
-        if (r["namespace"], r["source_id"]) in pairs
-        and fresh(r["started_at"], now(), settings.knowledge_source_acl_stale_seconds)
+        (r["namespace"], r["source_id"]): r["started_at"] for r in rows if admits_listing(r)
     }
     plan.sources = {key: pairs[key] for key in plan.listing_starts}

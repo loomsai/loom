@@ -145,10 +145,12 @@ def test_inputs_default_to_three_and_cap_at_ten() -> None:
 class _HistoryRepo:
     def __init__(self) -> None:
         self.review_calls: list[tuple[list[int], list[str], dict[str, Any]]] = []
+        self.pages: list[tuple[int, int]] = []
 
     async def pr_history_for(
-        self, org: str, ns: str, *, paths: list[str], limit: int
+        self, org: str, ns: str, *, paths: list[str], limit: int, offset: int = 0
     ) -> list[dict[str, Any]]:
+        self.pages.append((limit, offset))
         return [
             {"pr_number": n, "title": f"PR {n}", "author": "x", "merged_at": T, "labels": []}
             for n in (30, 20, 10)
@@ -180,6 +182,17 @@ async def test_history_rows_carry_reviews_from_one_read(history: _HistoryRepo) -
     by = {r["pr_number"]: r for r in out.prs}
     assert by[20]["review_count"] == 4 and [r["reviewer"] for r in by[20]["reviews"]] == ["alice"]
     assert by[30]["reviews"] == [] and by[30]["review_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_history_reads_and_traces_the_page_it_is_asked_for(
+    history: _HistoryRepo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    traced: list[dict[str, Any]] = []
+    monkeypatch.setattr(hs, "schedule_code_trace", lambda **kw: traced.append(kw))
+    await hs.handle_code_history(CodeHistoryInput(path=PATH, limit=20, offset=40))
+    assert history.pages == [(20, 40)]
+    assert traced[0]["top_k"] == 20 and traced[0]["args"] == {"offset": 40}
 
 
 @pytest.mark.asyncio

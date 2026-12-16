@@ -397,6 +397,40 @@ def test_search_fills_remaining_slots_with_shared_app_knowledge() -> None:
     assert docs.calls == [("travel", {"top_k": 1, "namespace_scope": "this"})]
 
 
+def test_a_knowledge_entry_carries_the_stale_signal_its_hit_carries() -> None:
+    guidance: Any = {"next_step": "recheck_source", "reasons": ["code_recheck_needed"]}
+    stale = SearchHit(
+        "guide",
+        0,
+        "Refunds go through refund_amount.",
+        [],
+        0.1,
+        0.9,
+        code_state="changed",
+        stale_note=" (code_state=changed) (the body of refund_amount changed in 4f1c2a9b0d3e)",
+        use_guidance=guidance,
+    )
+    fresh = SearchHit("faq", 1, "Annual plans refund pro rata.", [], 0.2, 0.8, code_state="fresh")
+    agent: Any = _Agent(_FakeMemory(), _Knowledge([stale, fresh]))
+    service = LoomMemoryService(agent, app_name="travel")
+    found = asyncio.run(service.search_memory(app_name="travel", user_id="alice", query="refunds"))
+    assert found.memories[0].custom_metadata == {
+        "source": "knowledge",
+        "source_uri": "guide",
+        "chunk_idx": 0,
+        "code_state": "changed",
+        "stale_note": stale.stale_note,
+        "use_guidance": guidance,
+    }
+    # Only what the hit carries: this one has a state and no note or guidance.
+    assert found.memories[1].custom_metadata == {
+        "source": "knowledge",
+        "source_uri": "faq",
+        "chunk_idx": 1,
+        "code_state": "fresh",
+    }
+
+
 def test_memory_abstention_does_not_hide_app_knowledge() -> None:
     docs = _Knowledge([SearchHit("guide", 0, "App policy", [], 0.1, 0.9)])
     service = LoomMemoryService(_Agent(_FakeMemory(abstain=True), docs), app_name="travel")  # type: ignore[arg-type]

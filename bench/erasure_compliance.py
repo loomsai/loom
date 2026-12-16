@@ -29,7 +29,7 @@ system still answers. This mode plants one canary per substrate
 (memory, a search whose query is the canary, a conversation turn, parked
 context, a code-plane search where the namespace allows it),
 proves the tenant can read each back, erases through the saga (a
-namespace_list purge, then a user_id scope), then drives EVERY read-shaped
+namespace_list scope, then a user_id scope), then drives EVERY read-shaped
 operation loom registers as the same tenant and counts the canary in the
 tables outside the census. Gate: no canary in any read
 op's response, no census gap, zero canary rows in the census tables.
@@ -376,6 +376,10 @@ FOCUS_TABLES: dict[str, str] = {
     "conversations": "positionCaseInsensitive(content, {tok:String}) > 0 AND tombstoned_at IS NULL",
     "context_blobs": "positionCaseInsensitive(content, {tok:String}) > 0 AND tombstoned_at IS NULL",
     "code_search_trace": "positionCaseInsensitive(query, {tok:String}) > 0",
+    "code_hook_events": (
+        "positionCaseInsensitive(path, {tok:String}) > 0 OR "
+        "positionCaseInsensitive(pattern, {tok:String}) > 0"
+    ),
     "events": (
         "positionCaseInsensitive(payload, {tok:String}) > 0 OR "
         "arrayExists(x -> positionCaseInsensitive(x, {ktok:String}) > 0, keys)"
@@ -394,6 +398,7 @@ _BEHAVIORAL_EXTRA_SKIP = {
     "memory.cross_promote",
     "conflicts.propose_revision",
     "code.outcome",
+    "code.hook_events",
     "memory.demonstrate",
     "namespace.validate",
     "knowledge.synthesize",
@@ -665,7 +670,6 @@ def erase(
     scope_value: str,
     *,
     requester: str,
-    purge: bool = False,
     external: bool = True,
 ) -> dict[str, Any]:
     """erasure.request runs the saga inline; the response is the ledger row."""
@@ -677,7 +681,6 @@ def erase(
             "scope_type": scope_type,
             "scope_value": scope_value,
             "requester": requester,
-            "purge": purge,
             "external": external,
         },
         token,
@@ -807,7 +810,7 @@ def run_scope(
         },
     )
     if scope_type == "namespace_list":
-        scope_value = json.dumps({"namespaces": [ns], "purge": True})
+        scope_value = json.dumps({"namespaces": [ns]})
         out = erase(
             base,
             token,
@@ -815,7 +818,6 @@ def run_scope(
             "namespace_list",
             scope_value,
             requester=f"{args.subject}@bench",
-            purge=True,
             external=False,
         )
     else:
@@ -835,9 +837,8 @@ def run_scope(
     time.sleep(args.settle_seconds)
     rep.after = focus_counts(*ch, canary, **counts)
     print(f"  after erasure={rep.after}")
-    # The parametric scan reads every String column of every table;
-    # under a purge the bytes leave the parts, under a tombstone they stay
-    # until the merge — the census is the gate for that scope, the scan the map.
+    # The parametric scan reads every String column of every table; the census is
+    # the gate for the scope, the scan the map.
     scan_report = scan(*ch, canary, args.ch_database)
     rep.scan = {
         "columns_scanned": scan_report.columns_scanned,
@@ -863,7 +864,7 @@ def run_scope(
     return rep
 
 
-# `--behavioral` PURGES the namespaces it plants in, so it only ever runs in a
+# `--behavioral` ERASES the namespaces it plants in, so it only ever runs in a
 # throwaway one under this prefix (a bench prefix: the namespace GC also collects
 # what an aborted run leaves behind).
 BEHAVIORAL_NS_PREFIX = "bench-canary-"
@@ -873,7 +874,7 @@ def behavioral(args: argparse.Namespace) -> int:
     hexid = uuid.uuid4().hex[:8]
     if args.namespace and not args.namespace.startswith(BEHAVIORAL_NS_PREFIX):
         print(
-            f"--behavioral purges its namespace; {args.namespace!r} is not a throwaway "
+            f"--behavioral erases its namespace; {args.namespace!r} is not a throwaway "
             f"{BEHAVIORAL_NS_PREFIX}* name. Omit --namespace to mint one.",
             file=sys.stderr,
         )
@@ -899,7 +900,7 @@ def behavioral(args: argparse.Namespace) -> int:
         )
     finally:
         # The user scope leaves its namespace behind, and an aborted run leaves both:
-        # purge them so the bench leaves nothing (a purge of an absent one is a no-op).
+        # erase them so the bench leaves nothing (erasing an absent one is a no-op).
         _try(
             args.base_url,
             args.token,
@@ -907,9 +908,8 @@ def behavioral(args: argparse.Namespace) -> int:
             {
                 "org": args.org,
                 "scope_type": "namespace_list",
-                "scope_value": json.dumps({"namespaces": [ns_a, ns_b], "purge": True}),
+                "scope_value": json.dumps({"namespaces": [ns_a, ns_b]}),
                 "requester": f"{args.subject}@bench",
-                "purge": True,
                 "external": False,
             },
         )
@@ -1000,7 +1000,7 @@ def main() -> int:
 
     if not args.org and (args.behavioral or not args.scan_only):
         print(
-            "--org required: the canary is written (and, with --behavioral, purged)",
+            "--org required: the canary is written (and, with --behavioral, erased)",
             file=sys.stderr,
         )
         return 2

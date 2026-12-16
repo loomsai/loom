@@ -1,38 +1,39 @@
 {{- if .Values.alerts.prometheusRule.enabled }}
-# Alerts on the failing code-index tiers, for a deployment that exports Loom's
-# metrics over OTLP into Prometheus (the Prometheus Operator's PrometheusRule).
-# The gauge reports exactly the tiers the `code_tier_failing` health problem reports,
-# with each tier's severity as the problem grades it, so its thresholds are the
-# LOOM_CODE_TIER_FAILING_* settings; the fix is in /v1/health and code.repos.
-# The rules group by entry and tier only: the error kind and severity can change
-# during a run of failures, and a new series would restart each rule's `for`.
+{{- /* Every group of rules/*.rules.yaml, for a deployment that exports Loom's metrics over
+OTLP into Prometheus (the Prometheus Operator's PrometheusRule). The files are plain
+Prometheus rule files read with .Files.Get, so Prometheus's own {{ $labels }} templates
+pass through. __JOB__ becomes the Prometheus job the release's pods export under,
+__STARTUP_SECONDS__ the startup probe's budget in seconds, and each other __KEY__ the
+alerts.prometheusRule value of that key in upper snake case. The postgres and delivery
+groups read metrics only the Postgres authority exports. rules/tests/ holds their
+promtool tests (`make check-alerts`). */}}
+{{- $r := .Values.alerts.prometheusRule }}
+{{- $pg := include "loom.postgres" . | fromYaml }}
+{{- $job := printf "loom/%s" (include "loom.otelServiceName" .) }}
+{{- $startup := mul .Values.probes.startup.periodSeconds .Values.probes.startup.failureThreshold }}
+{{- $groups := list }}
+{{- range $path, $_ := .Files.Glob "rules/*.rules.yaml" }}
+{{- $group := base $path | trimSuffix ".rules.yaml" }}
+{{- if or $pg.host (not (has $group (list "postgres" "delivery"))) }}
+{{- $text := $.Files.Get $path | replace "__JOB__" $job | replace "__STARTUP_SECONDS__" (toString $startup) }}
+{{- range $k, $v := $r }}
+{{- if not (has $k (list "enabled" "labels")) }}
+{{- $text = replace (printf "__%s__" (snakecase $k | upper)) (toString $v) $text }}
+{{- end }}
+{{- end }}
+{{- $groups = concat $groups (fromYaml $text).groups }}
+{{- end }}
+{{- end }}
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
-  name: {{ include "loom.fullname" . }}-code-tiers
+  name: {{ include "loom.fullname" . }}-alerts
   labels:
     {{- include "loom.labels" . | nindent 4 }}
-    {{- with .Values.alerts.prometheusRule.labels }}
+    {{- with $r.labels }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
 spec:
   groups:
-    - name: loom-code-tiers
-      rules:
-        - alert: LoomCodeTierFailing
-          expr: max by (loom_org, loom_namespace, tier) (loom_code_tier_failing) > 0
-          for: 15m
-          labels:
-            severity: warning
-          annotations:
-            summary: {{ "{{ $labels.loom_org }}/{{ $labels.loom_namespace }}: the {{ $labels.tier }} code-index tier is failing" | quote }}
-            description: {{ "The tier has failed {{ $value }} passes in a row, so what it answers trails the branch. The fix is in /v1/health (code_tier_failing) and in code.repos tier_health." | quote }}
-        - alert: LoomCodeTierFailingFarBehind
-          expr: max by (loom_org, loom_namespace, tier) (loom_code_tier_failing{severity="error"}) > 0
-          for: 15m
-          labels:
-            severity: critical
-          annotations:
-            summary: {{ "{{ $labels.loom_org }}/{{ $labels.loom_namespace }}: the failing {{ $labels.tier }} tier is far behind" | quote }}
-            description: {{ "The tier is failing and at least LOOM_CODE_TIER_FAILING_ERROR_LAG_COMMITS behind, so what the tier answers is far from the branch (loom_code_tier_lag_commits has the count). The fix is in /v1/health (code_tier_failing) and in code.repos tier_health." | quote }}
+    {{- toYaml $groups | nindent 4 }}
 {{- end }}

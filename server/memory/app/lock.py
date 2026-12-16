@@ -29,6 +29,7 @@ from server.memory.api.models_lock import (
 )
 from server.memory.domain import lock as _lock
 from server.memory.domain import trust as _trust
+from server.memory.domain.resolved_head import assert_head_at
 from server.memory.store.rows import version_over
 
 if TYPE_CHECKING:
@@ -60,10 +61,16 @@ async def _head(input: MemoryLockInput | MemoryUnlockInput) -> MemoryRow | None:
     )
 
 
-async def handle_memory_lock(input: MemoryLockInput) -> MemoryLockOutput:
+async def handle_memory_lock(
+    input: MemoryLockInput, *, expected_version: int | None = None
+) -> MemoryLockOutput:
+    """`expected_version` is the head the caller resolved: the lock is written only over
+    that version, and a key whose live head is another or gone answers 409."""
     import server.memory.store as memory_repo
 
     existing = await _head(input)
+    if expected_version is not None:
+        assert_head_at(existing, expected_version)
     if existing is None:
         return MemoryLockOutput(locked=False, reason="not_found")
     now = naive_utc_now()

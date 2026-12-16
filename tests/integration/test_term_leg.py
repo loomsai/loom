@@ -15,11 +15,23 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "sdk" / "python"))
 sys.path.insert(0, str(ROOT))
 
+from tests.integration._eventually import eventually, term_leg_joined  # noqa: E402
+
 ARR = {
     "term": "ARR",
     "aliases": ["annual recurring revenue"],
     "body": "Yearly subscription revenue.",
 }
+
+
+async def _search(agent: Any, query: str, **more: Any) -> Any:
+    """A search of `agent` whose answer waited for its term leg."""
+    return await term_leg_joined(lambda: agent.memory.search(query, **more))
+
+
+async def _call(agent: Any, op: str, body: dict[str, Any]) -> dict[str, Any]:
+    """An op of `agent` whose search waited for its term leg."""
+    return await term_leg_joined(lambda: agent.call(op, body))
 
 
 @pytest.mark.asyncio
@@ -36,7 +48,7 @@ async def test_a_named_term_is_served_its_governed_definition_first(
         org=org, namespace=ns, agent="bot", base_url=control_plane_url, api_key=tok
     ) as a:
         await a.memory.set("revenue-note", "Revenue grew in the third quarter.", "semantic")
-        empty = await a.memory.search("what is ARR", top_k=5)
+        empty = await _search(a, "what is ARR", top_k=5)
         assert empty.term_leg == "empty"
 
         await a.memory.set("definition/arr", ARR, "definition", agent_id="-")
@@ -45,35 +57,35 @@ async def test_a_named_term_is_served_its_governed_definition_first(
             "definition/arr", agent_id="-", approved_sha256=got["content_sha256"]
         )
 
-        hits = await a.memory.search("what is our ARR this year", top_k=5)
+        hits = await _search(a, "what is our ARR this year", top_k=5)
         assert hits.term_leg == "complete"
         assert hits[0].memory_key == "definition/arr" and hits[0].governed
         assert [h.memory_key for h in hits].count("definition/arr") == 1
         assert not hits.abstain
 
         # a query naming no term adds nothing
-        after = await a.memory.search("how did revenue grow", top_k=5)
+        after = await _search(a, "how did revenue grow", top_k=5)
         assert after.term_leg == "complete"
         assert not any(h.governed for h in after)
 
         # case per word: `ARR` is matched only as written
-        lower = await a.memory.search("what is our arr", top_k=5)
+        lower = await _search(a, "what is our arr", top_k=5)
         assert not any(h.governed for h in lower)
 
         # the ops that run memory.search serve it first too
-        found = await a.call("search.query", {"query": "what is our ARR this year"})
+        found = await _call(a, "search.query", {"query": "what is our ARR this year"})
         memory = found["memory"]["results"]
         assert memory[0]["memory_key"] == "definition/arr" and memory[0]["governed"]
-        pack = await a.call("context.pack", {"query": "what is our ARR this year"})
+        pack = await _call(a, "context.pack", {"query": "what is our ARR this year"})
         assert "Yearly subscription revenue." in pack["sections"]["memories"]
-        asked = await a.call(
-            "memory.ask", {"query": "what is our ARR this year", "allow_synthesis": False}
+        asked = await _call(
+            a, "memory.ask", {"query": "what is our ARR this year", "allow_synthesis": False}
         )
         assert asked["results"][0]["memory_key"] == "definition/arr"
 
         # an edit of the source ends governance
         await a.memory.set("definition/arr", {**ARR, "body": "Edited."}, "definition", agent_id="-")
-        edited = await a.memory.search("what is our ARR", top_k=5)
+        edited = await _search(a, "what is our ARR", top_k=5)
         assert not any(h.governed for h in edited)
 
 
@@ -106,7 +118,7 @@ async def test_a_user_bounded_reader_gets_the_governed_definition_and_nothing_el
     async with Agent(
         org=org, namespace=ns, agent="bot", base_url=control_plane_url, api_key=reader
     ) as r:
-        hits = await r.memory.search("what is our ARR", top_k=5, user_id="alice")
+        hits = await _search(r, "what is our ARR", top_k=5, user_id="alice")
         assert [h.memory_key for h in hits if h.governed] == ["definition/arr"]
         assert {h.memory_key for h in hits} == {"definition/arr"}
 
@@ -130,7 +142,7 @@ async def test_a_definition_in_another_script_is_served_as_written(
         await a.memory.promote(
             "definition/sales", agent_id="-", approved_sha256=got["content_sha256"]
         )
-        hits = await a.memory.search("今月の売上は", top_k=5)
+        hits = await _search(a, "今月の売上は", top_k=5)
         assert hits[0].memory_key == "definition/sales" and hits[0].governed
         assert "月次の売上の合計。" in hits[0].content_excerpt
 
@@ -143,7 +155,7 @@ async def test_a_definition_in_another_script_is_served_as_written(
         await a.memory.promote(
             "definition/sales", agent_id="-", approved_sha256=got["content_sha256"]
         )
-        whole = await a.memory.search("今月の売上は", top_k=5, bodies="unit")
+        whole = await _search(a, "今月の売上は", top_k=5, bodies="unit")
         assert whole[0].governed and long_body in whole[0].content_excerpt
         assert not whole[0].body_truncated
 
@@ -153,9 +165,6 @@ async def test_a_definition_in_another_script_is_served_as_written(
 async def test_a_parked_governed_definition_is_withheld_when_its_approval_lapses(
     control_plane_url: str, mint_test_token: Any, change: str
 ) -> None:
-    import asyncio
-    import time
-
     from loom import Agent
 
     from tests.integration._resources import unique_org
@@ -177,7 +186,8 @@ async def test_a_parked_governed_definition_is_withheld_when_its_approval_lapses
             )
             source = await a.memory.get(key, agent_id="-")
             await a.memory.promote(key, agent_id="-", approved_sha256=source["content_sha256"])
-        first = await r.call(
+        first = await _call(
+            r,
             "memory.search",
             {"query": "what is ARR and MRR", "top_k": 1, "paging": True, "user_id": "alice"},
         )
@@ -189,23 +199,31 @@ async def test_a_parked_governed_definition_is_withheld_when_its_approval_lapses
             "bodies": "unit",
             "body_budget_tokens": 200,
         }
-        deadline = time.monotonic() + 15
-        while True:
-            page = await r.call("memory.search", page_args)
-            # A bounded approval refresh can withhold a hit before either mutation.
-            if (
-                page.get("results")
-                or page.get("abstain_code") not in ("page_expired", "no_match")
-                or time.monotonic() >= deadline
-            ):
-                break
-            await asyncio.sleep(0.1)
-        assert page["results"] and (
-            page["results"][0]["memory_key"] == "definition/mrr" and page["results"][0]["governed"]
-        )
+
+        async def served_page(args: dict[str, Any]) -> dict[str, Any]:
+            async def read() -> dict[str, Any] | None:
+                response = await r.call("memory.search", args)
+                # Each request can miss the parked blob or time out refreshing its approval.
+                if not response["results"] and response.get("abstain_code") in (
+                    "page_expired",
+                    "no_match",
+                ):
+                    return None
+                return response
+
+            response = await eventually(
+                read, description=f"governed page with {args['body_budget_tokens']} body tokens"
+            )
+            assert response["results"] and (
+                response["results"][0]["memory_key"] == "definition/mrr"
+                and response["results"][0]["governed"]
+            )
+            return response
+
+        page = await served_page(page_args)
         assert page["results"][0]["body_truncated"] and page["bodies_elided"] == 1
         assert page["tokens_returned"] <= 200
-        expanded = await r.call("memory.search", {**page_args, "body_budget_tokens": 4000})
+        expanded = await served_page({**page_args, "body_budget_tokens": 4000})
         assert "Revenue definition. " * 400 in expanded["results"][0]["content_excerpt"]
         assert not expanded["results"][0]["body_truncated"]
         if change == "edit":
@@ -217,5 +235,5 @@ async def test_a_parked_governed_definition_is_withheld_when_its_approval_lapses
             )
         else:
             await a.call("memory.demote", {"memory_key": "definition/mrr", "agent": "-"})
-        after = await r.call("memory.search", page_args)
+        after = await _call(r, "memory.search", page_args)
         assert after["results"] == []

@@ -1,4 +1,5 @@
 import {
+  lazy,
   useEffect,
   useId,
   useLayoutEffect,
@@ -13,15 +14,66 @@ import { Badge } from "@clickhouse/click-ui/Badge";
 import { Button } from "@clickhouse/click-ui/Button";
 import { Icon, type IconName } from "@clickhouse/click-ui/Icon";
 import { SearchField } from "@clickhouse/click-ui/SearchField";
-import { listMine, cancelNamespaceRequest, type MyNamespaceEntry } from "../api";
+import { listMine, isAuthDisabled, type MyNamespaceEntry, type WhoAmI } from "../api";
 import { invalidateShared, sharedMine } from "../lib/sharedReads";
 import { useStore } from "../lib/state";
-import { WILDCARD_NAMESPACE, isCollectionName } from "../lib/namespace";
+import { withdrawRequest } from "../lib/membership";
+import { WILDCARD_NAMESPACE, isCollectionName, roleWord, withdrawWords, withReached } from "../lib/namespace";
 import { nameFamilies } from "../lib/nameFamilies";
-import { isSystemKind, parseChTime } from "../lib/format";
+import { isSystemKind } from "../lib/format";
+import { parseChTime } from "../lib/chTime";
+import { isNamespaceAdmin } from "../lib/role";
+import { holdsDirectRow, manageLine, ROLE_LOADING, unreadLine } from "../lib/callReason";
 import { toast, toastError } from "./Toast";
 import { confirmAction } from "./ConfirmDialog";
-import { Loading, Tip } from "./ui";
+import { Loading, Tip, Unavailable } from "./ui";
+
+// Each loads when first opened.
+const CreateNamespaceDialog = lazy(() =>
+  import("../flows/CreateNamespaceDialog").then((m) => ({ default: m.CreateNamespaceDialog })),
+);
+const MembersDialog = lazy(() => import("../flows/MembersDialog").then((m) => ({ default: m.MembersDialog })));
+
+/** What the panel's footer opens once the panel has closed: the create dialog, or the
+ *  members dialog on a namespace's add field (with its kind from the panel's read, else from
+ *  the stored rows). */
+export type PickerDialogOpen = { create: true } | { invite: string; kind?: MyNamespaceEntry["kind"] };
+
+/** The footer's dialog, drawn by the picker: the panel unmounts as it closes. */
+export function PickerDialog({
+  dialog,
+  onClose,
+  triggerRef,
+}: {
+  dialog: PickerDialogOpen;
+  onClose: () => void;
+  /** The picker's trigger: the focus returns there, the panel's button being gone. */
+  triggerRef: RefObject<HTMLButtonElement>;
+}) {
+  const identity = useStore((s) => s.identity);
+  if (!identity) return null;
+  const onOpenChange = (v: boolean) => {
+    if (!v) onClose();
+  };
+  const toTrigger = (e: Event) => {
+    e.preventDefault();
+    triggerRef.current?.focus();
+  };
+  // The picker's Suspense holds these too.
+  return "invite" in dialog ? (
+    <MembersDialog
+      open={true}
+      onOpenChange={onOpenChange}
+      org={identity.org}
+      namespace={dialog.invite}
+      kind={dialog.kind}
+      startAdding
+      onCloseAutoFocus={toTrigger}
+    />
+  ) : (
+    <CreateNamespaceDialog open={true} onOpenChange={onOpenChange} onCloseAutoFocus={toTrigger} />
+  );
+}
 
 /**
  * The namespace picker's open panel: the search, the list and its footer
@@ -39,6 +91,7 @@ export function NamespacePickerList({
   onPick,
   onClose,
   onCreate,
+  onInvite,
 }: {
   /** The search field, which the popover focuses as it opens. */
   inputRef: RefObject<HTMLInputElement>;
@@ -49,6 +102,8 @@ export function NamespacePickerList({
   onClose: () => void;
   /** Close the popover and open the create dialog. */
   onCreate: () => void;
+  /** Close the popover and open the members dialog on `namespace`'s add field. */
+  onInvite: (namespace: string, kind?: MyNamespaceEntry["kind"]) => void;
 }) {
   const whoami = useStore((s) => s.whoami);
   const identity = useStore((s) => s.identity);
@@ -57,9 +112,12 @@ export function NamespacePickerList({
   // own read lands, so a token whose access is grants only (no claim) has a picker at all
   // — and its code/QA rows carry their kind tag from the first paint.
   const stored = useStore((s) => s.myNamespaces);
+  const reached = useStore((s) => s.reachedNamespaces);
   const [query, setQuery] = useState("");
   const [showSystem, setShowSystem] = useState(false);
   const [rows, setRows] = useState<MyNamespaceEntry[] | null>(null);
+  // list_mine failed: the panel lists the stored rows, and Invite judges by them.
+  const [unread, setUnread] = useState(false);
   // Keyed by group: "code", "tracker" or a name prefix ("team-").
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({});
   const [showAll, setShowAll] = useState<Record<string, boolean>>({});
@@ -71,19 +129,44 @@ export function NamespacePickerList({
   // The option that holds the list's one tab stop (the last one focused).
   const [active, setActive] = useState<string | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
+  // The panel's list_mine reads, numbered as they start: an answer older than the one drawn
+  // is dropped, so a slow first read cannot undo a withdraw's newer one.
+  const reads = useRef({ started: 0, drawn: 0 });
+  const answer = (n: number, draw: () => void) => {
+    if (n < reads.current.drawn) return;
+    reads.current.drawn = n;
+    draw();
+  };
 
   // Read on each open, again when identity.org changes (rare, but happens when a
   // multi-tenant user switches orgs upstream). The shared read: the header, the banner and
   // the search palette ask the same question on the same page.
   useEffect(() => {
     if (!identity) return;
+    const n = ++reads.current.started;
     sharedMine(identity.org)
-      .then(setRows)
-      .catch(() => setRows([]));
+      .then((r) =>
+        answer(n, () => {
+          setRows(r);
+          setUnread(false);
+        }),
+      )
+      .catch(() =>
+        answer(n, () => {
+          setRows([]);
+          setUnread(true);
+        }),
+      );
   }, [identity?.org]);
 
   const current = identity?.namespace || "—";
-  const known = rows ?? stored;
+  // The stored rows until the panel's read lands, and again if it fails; the panel's read
+  // keeps the namespaces a platform admin reached by link or saved pick, as the stored rows do.
+  const known = useMemo(
+    () => (unread ? (stored ?? []) : rows ? withReached(rows, reached) : stored),
+    [unread, stored, rows, reached],
+  );
+  const currentRow = known?.find((r) => r.namespace === current);
 
   // The search field takes the focus: the popover finds none to focus while this panel
   // still loads. Only from where the open left it (the trigger, or nothing): someone who
@@ -93,22 +176,20 @@ export function NamespacePickerList({
     if (!focused || focused === document.body || focused === triggerRef.current) inputRef.current?.focus();
   }, []);
 
-  // `*` is an access wildcard, never a namespace to switch into.
-  const allowed = (whoami?.namespaces || []).filter((ns) => ns !== WILDCARD_NAMESPACE);
-
-  // Fallback: when list_mine returns nothing (single-user with no
-  // memberships, just JWT access), synthesize entries from the
-  // whoami.namespaces list so the picker has SOMETHING to show.
-  const synthFromJwt: MyNamespaceEntry[] = allowed.map((ns) => ({
-    namespace: ns,
-    role: "jwt" as const,
-    visibility: "private" as const,
-    description: "",
-    joined_at: null,
-    is_new: false,
-  }));
-
-  const allRows = known && known.length > 0 ? known : known === null ? null : synthFromJwt;
+  // list_mine lists every claim the token still reaches; one it leaves out (a soft-deleted
+  // namespace a sign-in names for its take-back, one a revoked grant caps) is not offered.
+  // Only when no list could be read do the token's claims stand in for it.
+  const fromClaims: MyNamespaceEntry[] = (whoami?.namespaces || [])
+    .filter((ns) => ns !== WILDCARD_NAMESPACE) // an access wildcard, never a namespace to switch into
+    .map((ns) => ({
+      namespace: ns,
+      role: "jwt",
+      visibility: "private",
+      description: "",
+      joined_at: null,
+      is_new: false,
+    }));
+  const allRows = unread && stored === null ? fromClaims : known;
 
   // A system / bench namespace: the server's `kind` when it sends one
   // (qa, bench — kept on the namespaces row); the name-shape heuristic only for rows
@@ -169,6 +250,8 @@ export function NamespacePickerList({
   const transient = byRole(["jwt"]);
   // Joined anything, grouped or not: the link to public namespaces moves from the list to the footer.
   const hasJoined = listed.some((r) => !kindGroup(r) && r.role !== "admin");
+  // With auth off one person uses the server: there is no one to invite and nothing to join.
+  const shared = !isAuthDisabled();
 
   // Sort each group: current selection first, then most-recently-joined.
   const sort = (arr: MyNamespaceEntry[]) =>
@@ -230,22 +313,31 @@ export function NamespacePickerList({
     ? (allRows || []).filter((r) => isSystemShaped(r) && r.namespace !== current).length
     : 0;
 
-  const onCancelPending = async (ns: string, role: string) => {
+  const onCancelPending = async (ns: string, word: string, kind?: string) => {
     if (!identity) return;
     if (
       !(await confirmAction({
-        title: `Withdraw your ${role} request on ${ns}?`,
-        message: "Keeps any current access; the request just leaves the admin queue.",
+        title: `Withdraw your ${word} request on ${ns}?`,
+        // Only a member's request carries a pending role: it waits beside their grant.
+        message: withdrawWords({ held: true, kind }),
         confirmLabel: "Withdraw",
       }))
     )
       return;
     try {
-      await cancelNamespaceRequest(identity.org, ns);
-      toast(`Withdrew ${role} request`, "ok");
+      await withdrawRequest(identity.org, ns);
+      toast(`Withdrew ${word} request`, "ok");
       invalidateShared("mine:");
+      // A read that lands ends a failed one's fallback to the stored rows; one that fails
+      // leaves the list as it is.
+      const n = ++reads.current.started;
       listMine(identity.org)
-        .then(setRows)
+        .then((r) =>
+          answer(n, () => {
+            setRows(r);
+            setUnread(false);
+          }),
+        )
         .catch(() => undefined);
     } catch (err) {
       toastError("Cancel failed", err);
@@ -326,7 +418,7 @@ export function NamespacePickerList({
             ))}
           </Section>
         ))}
-        {known != null && !hasJoined && !query && (
+        {shared && known != null && !hasJoined && !query && (
           // 4 px of room on each side: the list clips its overflow, and the button's ring is
           // drawn outside it.
           <div className="p-1">
@@ -399,7 +491,7 @@ export function NamespacePickerList({
         {/* Finding a public namespace to join is part of picking one, so Namespaces in your
           org is reached from here, not from the rail. One call to action: the empty list
           above already carries it. */}
-        {known != null && (hasJoined || !!query) && (
+        {shared && known != null && (hasJoined || !!query) && (
           <Button
             type="empty"
             htmlType="button"
@@ -412,6 +504,21 @@ export function NamespacePickerList({
           >
             Find public namespaces to join
           </Button>
+        )}
+        {/* Inviting is offered where the namespace is picked, for the one in use; the name is
+          in the trigger above, so the label stays one line whatever its length. */}
+        {shared && known != null && current !== "—" && (
+          <Unavailable reason={inviteReason(whoami, known, current, { loading: rows === null, unread })}>
+            <Button
+              type="empty"
+              htmlType="button"
+              iconLeft="users"
+              align="left"
+              onClick={() => onInvite(current, currentRow?.kind)}
+            >
+              Invite people to this namespace
+            </Button>
+          </Unavailable>
         )}
         <Button type="empty" htmlType="button" iconLeft="plus" align="left" onClick={onCreate}>
           Create namespace
@@ -444,6 +551,21 @@ const GROUP_META: Record<string, { title: string; icon: IconName }> = {
 };
 // An open group shows this many rows, then "Show all N".
 const GROUP_CAP = 8;
+
+/** Why Invite is unavailable on `namespace`, as its members dialog says it (`manageLine`); null for an admin of
+ *  it. Without a row in `known`, its role waits on the panel's read, or that read failed. */
+function inviteReason(
+  whoami: WhoAmI | null,
+  known: MyNamespaceEntry[],
+  namespace: string,
+  read: { loading: boolean; unread: boolean },
+): string | null {
+  if (isNamespaceAdmin(whoami, known, namespace)) return null;
+  const row = known.find((r) => r.namespace === namespace);
+  if (!row && read.loading) return ROLE_LOADING;
+  if (!row && read.unread) return unreadLine(false, namespace);
+  return manageLine(whoami, holdsDirectRow(known, namespace), row?.kind === "code", namespace);
+}
 
 /** The folded group a row belongs in, from the server's `kind`; a collection is set apart
  *  before this by its reserved `col-` prefix. */
@@ -563,14 +685,15 @@ function NamespaceRow({
   r: MyNamespaceEntry;
   current: string;
   onPick: (ns: string) => void;
-  onCancelPending: (ns: string, role: string) => void;
+  onCancelPending: (ns: string, word: string, kind?: string) => void;
   tabIndexOf: (key: string) => number;
   /** A grouped row (a code index, a tracker record, a member of a name family): its name is
    *  an identifier, in code, on the second line under its description when it has one. */
   kindRow?: boolean;
 }) {
   const active = r.namespace === current;
-  const pendingRole = r.pending_role;
+  // The role asked for, in the namespace's words: a label, not a role value.
+  const pendingWord = r.pending_role && roleWord(r.kind, r.pending_role);
   const name = kindRow ? <code className="font-mono">{r.namespace}</code> : r.namespace;
   const [first, second] = kindRow && r.description ? [r.description, name] : [name, r.description];
   return (
@@ -583,30 +706,30 @@ function NamespaceRow({
         aria-current={active ? "true" : undefined}
         className="flex-1 min-w-0 text-left flex items-center gap-2 px-2 py-1.5 rounded-sm text-text"
       >
-        <RoleIcon role={r.role} />
+        <RoleIcon role={r.role} kind={r.kind} status={r.status} />
         <span className="flex-1 min-w-0">
           <span className="text-sm truncate block">{first}</span>
           {second && <span className="text-xs text-text-muted truncate block">{second}</span>}
         </span>
-        {r.is_new && <Badge text="New" state="info" size="sm" />}
+        {r.in_sessions === false && <Badge text="Not in your sessions" state="info" size="sm" />}
         <VisibilityBadge v={r.visibility} />
       </button>
-      {pendingRole && (
+      {pendingWord && (
         <Tip
           content={
             r.pending_admins && r.pending_admins.length > 0
-              ? `${r.pending_role} request awaiting approval from: ${r.pending_admins.join(", ")} — click to withdraw`
-              : `${r.pending_role} request awaiting admin approval — click to withdraw`
+              ? `${pendingWord} request awaiting approval from: ${r.pending_admins.join(", ")} — click to withdraw`
+              : `${pendingWord} request awaiting ${roleWord(r.kind, "admin")} approval — click to withdraw`
           }
         >
           <Button
             type="secondary"
             htmlType="button"
-            onClick={() => onCancelPending(r.namespace, pendingRole)}
+            onClick={() => onCancelPending(r.namespace, pendingWord, r.kind)}
             // 4 px of room on its right for its focus ring: the list clips its overflow.
             className="shrink-0 mr-1"
           >
-            {`pending ${r.pending_role}`}
+            {`pending ${pendingWord}`}
           </Button>
         </Tip>
       )}
@@ -614,11 +737,26 @@ function NamespaceRow({
   );
 }
 
-function RoleIcon({ role }: { role: MyNamespaceEntry["role"] }) {
-  if (role === "admin") {
-    return <Icon name="star" size="xs" color="var(--color-text-muted)" aria-label="You're admin" />;
+function RoleIcon({
+  role,
+  kind,
+  status,
+}: {
+  role: MyNamespaceEntry["role"];
+  kind?: MyNamespaceEntry["kind"];
+  status?: MyNamespaceEntry["status"];
+}) {
+  // A request with no grant beside it gives no access until it is approved.
+  if (status === "pending") {
+    return (
+      <Icon name="user" size="xs" color="var(--color-text-muted)" aria-label={`Your ${roleWord(kind, role)} request`} />
+    );
   }
-  return <Icon name="user" size="xs" color="var(--color-text-muted)" aria-label={role} />;
+  const word = roleWord(kind, role);
+  const label = role === "jwt" ? "Your token's access" : `You're ${word === "admin" ? "an" : "a"} ${word}`;
+  return (
+    <Icon name={role === "admin" ? "star" : "user"} size="xs" color="var(--color-text-muted)" aria-label={label} />
+  );
 }
 
 function VisibilityBadge({ v }: { v: MyNamespaceEntry["visibility"] }) {

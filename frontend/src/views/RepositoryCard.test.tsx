@@ -1,14 +1,27 @@
-import { cleanup, render, screen, within } from "../test/rtl";
+import { cleanup, render, screen, waitFor, within } from "../test/rtl";
 import userEvent from "@testing-library/user-event";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { isAuthDisabled, storedToken, type CodeRepoSummary, type WhoAmI } from "../api";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import {
+  isAuthDisabled,
+  listCodeRepos,
+  listKnowledge,
+  setCodePrDecisions,
+  setCodeRepoDocuments,
+  storedToken,
+  type CodeRepoDocuments,
+  type CodeRepoSummary,
+  type WhoAmI,
+} from "../api";
 import { listKnowledgeSources } from "../api/knowledgeSources";
+import { confirmAction } from "../components/ConfirmDialog";
 import { ApiError } from "../lib/errors";
 import { buildCards } from "../lib/repositoryCard";
 import { useStore } from "../lib/state";
-import type { TrackerSource, TrackerSourceNamespace } from "../lib/trackerSources";
+import { UNFILLED_NOTE, type TrackerSource, type TrackerSourceNamespace } from "../lib/trackerSources";
 import { axeViolations, unlabeledControls } from "../test/axe";
+import { stubCodeFetch } from "../test/codeRepos";
 import {
+  BranchChip,
   branchHealth,
   RepositoryCard,
   RESTRICTED_SENTENCE,
@@ -25,19 +38,33 @@ vi.mock("../api", async (importOriginal) => {
     isAuthDisabled: vi.fn(() => false),
     storedToken: vi.fn(() => null),
     listKnowledge: vi.fn(async () => ({ rows: [], next_cursor: null })),
+    setCodeRepoDocuments: vi.fn(),
+    setCodePrDecisions: vi.fn(),
   };
 });
+// The Documents panel's read of what was checked of the repository: none here.
+vi.mock("../api/livingDocs", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../api/livingDocs")>()),
+  repositoryChecks: vi.fn(async () => []),
+}));
+vi.mock("../components/ConfirmDialog", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../components/ConfirmDialog")>()),
+  confirmAction: vi.fn(async () => true),
+}));
 vi.mock("../api/knowledgeSources", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api/knowledgeSources")>();
   return { ...actual, listKnowledgeSources: vi.fn(async () => ({ sources: SOURCES, enabled: false })) };
 });
 
-// One synced document source, for the Sources facet (hoisted: the module mock reads it).
+// One synced shared-credential source (hoisted: the module mock reads it).
 const SOURCES = vi.hoisted(() => [
   {
     name: "design-docs",
     kind: "gdrive",
+    credential_mode: "shared",
+    access: "namespace",
     config: { folder_ids: ["1AbCdEfGhIjKlMnOp"], include: ["docs"] },
+    items: [{ type: "folder", id: "1AbCdEfGhIjKlMnOp" }],
     created_by: "maintainer@example.com",
     created_at: "2026-10-01T00:00:00Z",
     sync: {
@@ -134,6 +161,7 @@ function actions() {
     onAddBranch: vi.fn(),
     onRefresh: vi.fn(),
     onRemove: vi.fn(),
+    onDocumentsChanged: vi.fn(),
   };
   const record: RecordActionProps = {
     onOpen: vi.fn(),
@@ -145,15 +173,22 @@ function actions() {
   return { code, record };
 }
 
+const FEED_RUN = { provider: "github", last_run_at: "2026-09-16T17:27:00+00:00", ok: true, error: "" };
+
 /** Mounts the card opened (the page folds it by default; `open: false` mounts it as the page does). */
 function mount(
   repos: CodeRepoSummary[],
   sources: TrackerSource[],
   busy: string | null = null,
-  { open = true, trackerNote }: { open?: boolean; trackerNote?: string } = {},
+  {
+    open = true,
+    trackerNote,
+    delegated = false,
+    claim,
+  }: { open?: boolean; trackerNote?: string; delegated?: boolean; claim?: string[] } = {},
 ) {
   const a = actions();
-  const [card] = buildCards(repos, sources);
+  const [card] = buildCards(repos, sources, delegated, claim);
   const utils = render(
     <RepositoryCard
       card={card}
@@ -229,6 +264,7 @@ describe("branchHealth: one vocabulary for an index's health", () => {
     });
     // An old index whose remote has not moved is up to date.
     expect(branchHealth(branch({ indexed_at: hoursAgo(30) })).text).toBe("Up to date");
+    expect(branchHealth(branch({ fetch_overdue: true })).text).toBe("Mirror fetch overdue");
     expect(branchHealth(branch({ git_head: "", indexed_at: "", stage: "indexing" }))).toMatchObject({
       text: "Indexing",
       state: "info",
@@ -383,13 +419,42 @@ describe("RepositoryCard: the row", () => {
     expect(code.onRequest).toHaveBeenCalledWith(b257, "viewer");
     menu = await openActionMenu(user);
     await user.click(within(menu).getByRole("menuitem", { name: "Join all 3 branches" }));
-    expect(code.onJoinAll).toHaveBeenCalledWith(must(card.code, "code").branches);
+    expect(code.onJoinAll).toHaveBeenCalledWith(must(card.code, "code").joinable);
     menu = await openActionMenu(user);
     await user.click(within(menu).getByRole("menuitem", { name: "Choose branches…" }));
     expect(code.onManage).toHaveBeenCalledWith(card.code);
     menu = await openActionMenu(user);
     await user.click(within(menu).getByRole("menuitem", { name: "Request maintainer access" }));
     expect(code.onRequest).toHaveBeenLastCalledWith(master, "admin");
+  });
+
+  it("a delegated token is offered a maintainer request only on a restricted repository and within an admin claim", async () => {
+    const user = userEvent.setup();
+    onTestFinished(() => useStore.setState({ whoami: null }));
+    const asks = async (rows: CodeRepoSummary[], whoami: WhoAmI) => {
+      useStore.setState({ whoami });
+      mount(rows, []);
+      const menu = await openActionMenu(user);
+      const found = within(menu).queryByRole("menuitem", { name: "Request maintainer access" }) !== null;
+      cleanup();
+      return found;
+    };
+    const delegated: WhoAmI = { authenticated: true, subject: "sa:t", org: "dev", delegated: true };
+    // The creator's admin, capped at a writer claim.
+    const capped = branch({ my_role: "writer", classification: "standard" });
+    expect(await asks([capped], delegated)).toBe(false);
+    const restricted = { ...capped, classification: "restricted" as const };
+    expect(await asks([restricted], { ...delegated, roles: ["admin"] })).toBe(true);
+    expect(await asks([restricted], { ...delegated, roles: ["writer"] })).toBe(false);
+    // A held trunk: its own grant is there already, and what refuses it is not its role.
+    const held = { ...restricted, my_role: "" as const, my_status: "member" as const, readable: false };
+    expect(
+      await asks([held, branch({ namespace: "b", branch: "25.8", join_policy: "approval" })], {
+        ...delegated,
+        roles: ["admin"],
+      }),
+    ).toBe(false);
+    expect(await asks([capped], { ...delegated, delegated: false })).toBe(true);
   });
 
   it("the split button's menu half is a named, focusable button that opens from the keyboard", async () => {
@@ -408,8 +473,8 @@ describe("RepositoryCard: the row", () => {
     const user = userEvent.setup();
     const { code, card } = mount(
       [
-        branch({ my_status: "member" }),
-        branch({ namespace: "b", branch: "25.8", my_status: "member" }),
+        branch({ my_status: "member", my_role: "viewer" }),
+        branch({ namespace: "b", branch: "25.8", my_status: "member", my_role: "viewer" }),
         branch({ namespace: "c", branch: "25.7" }),
       ],
       [],
@@ -475,6 +540,10 @@ describe("RepositoryCard: the row", () => {
     await user.click(screen.getByRole("button", { name: "Join" }));
     expect(record.onJoin).toHaveBeenCalledWith(must(card.record, "record").namespaces[0], false);
     cleanup();
+    const held = ns({ namespace: "tracker-widgets", repos: ["Acme/widgets"], member_role: "viewer", held_role: "" });
+    mount([], [source({ namespaces: [held] })], null, { open: false });
+    expect(screen.getByText("22,583 issues · 65,334 PRs · joined, not readable")).toBeInTheDocument();
+    cleanup();
     const dry = source({
       configured: false,
       breaker: { state: "unconfigured", consecutive_failures: 0 },
@@ -501,7 +570,7 @@ describe("RepositoryCard: the branch table", () => {
   it("one row per branch: health, lag, last indexed, files, symbols and your access — and passes axe", async () => {
     const { container } = mount(
       [
-        branch({ my_status: "member" }),
+        branch({ my_status: "member", my_role: "viewer" }),
         branch({ namespace: "b", branch: "25.8", fast_tier_lag: 412, counts: { code_files: 30000, code_symbols: 1 } }),
         branch({ namespace: "c", branch: "25.7", my_status: "pending", join_policy: "approval" }),
         branch({ namespace: "d", branch: "click-ui", git_head: "", indexed_at: "", counts: undefined }),
@@ -536,7 +605,7 @@ describe("RepositoryCard: the branch table", () => {
     const user = userEvent.setup();
     const { code, card } = mount(
       [
-        branch({ my_status: "member" }),
+        branch({ my_status: "member", my_role: "viewer" }),
         branch({ namespace: "b", branch: "25.8" }),
         branch({ namespace: "c", branch: "25.7", my_status: "pending", join_policy: "approval" }),
       ],
@@ -562,6 +631,258 @@ describe("RepositoryCard: the branch table", () => {
     expect(code.onCancel).toHaveBeenCalledWith(b257);
   });
 
+  it("a branch read through an inheriting account's creator: Open, Refresh, Re-index and Remove for a maintainer's role; no Join, no Leave", async () => {
+    const user = userEvent.setup();
+    const a = actions();
+    const onReindex = vi.fn();
+    const [card] = buildCards(
+      [branch({ my_role: "admin" }), branch({ namespace: "b", branch: "25.8", my_role: "admin" })],
+      [],
+    );
+    render(<RepositoryCard card={card} busy={null} code={{ ...a.code, onReindex }} record={a.record} defaultOpen />);
+    const menu = await openBranchMenu(user, "master");
+    expect(
+      within(menu)
+        .getAllByRole("menuitem")
+        .map((m) => m.textContent),
+    ).toEqual(["Open", "Refresh", "Re-index after a commit…", "Remove branch"]);
+    await user.click(within(menu).getByRole("menuitem", { name: "Re-index after a commit…" }));
+    expect(onReindex).toHaveBeenCalledWith(must(card.code, "code").branches[0]);
+    const all = await openActionMenu(user);
+    const items = within(all)
+      .getAllByRole("menuitem")
+      .map((m) => m.textContent);
+    expect(items).toEqual(["Open master", "Open 25.8", "Choose branches…"]);
+  });
+
+  it("a delegated token's own grant its gate ignores: no Open, and Leave ends it", async () => {
+    const user = userEvent.setup();
+    const { code, card } = mount(
+      [branch({ my_status: "member", my_role: "", join_policy: "open", readable: false })],
+      [],
+    );
+    const menu = await openBranchMenu(user, "master");
+    expect(
+      within(menu)
+        .getAllByRole("menuitem")
+        .map((m) => m.textContent),
+    ).toEqual(["Leave"]);
+    await user.click(within(menu).getByRole("menuitem", { name: "Leave" }));
+    expect(code.onLeave).toHaveBeenCalledWith(must(card.code, "code").branches[0]);
+  });
+
+  it("a branch read through an inheriting account's creator, with a request of its own: Open and Withdraw, read in the count, no second request", async () => {
+    const user = userEvent.setup();
+    const { code, card } = mount([branch({ my_status: "pending", my_role: "viewer", join_policy: "approval" })], []);
+    const master = must(card.code, "code").branches[0];
+    expect(must(card.code, "code")).toMatchObject({ joinedCount: 1, pendingCount: 0 });
+    const menu = await openBranchMenu(user, "master");
+    expect(
+      within(menu)
+        .getAllByRole("menuitem")
+        .map((m) => m.textContent),
+    ).toEqual(["Open", "Refresh", "Withdraw request"]);
+    await user.click(within(menu).getByRole("menuitem", { name: "Withdraw request" }));
+    expect(code.onCancel).toHaveBeenCalledWith(master);
+    const all = await openActionMenu(user);
+    expect(within(all).queryByRole("menuitem", { name: "Request maintainer access" })).toBeNull();
+  });
+
+  it("a delegated token is offered no Join or Request off a restricted namespace, and told who joins", async () => {
+    const user = userEvent.setup();
+    onTestFinished(() => useStore.setState({ whoami: null }));
+    useStore.setState({ whoami: { authenticated: true, subject: "sa:t", org: "dev", delegated: true } });
+    const standard = { readable: false, classification: "standard" as const };
+    mount(
+      [branch(standard), branch({ ...standard, namespace: "b", branch: "25.8", join_policy: "approval" })],
+      [source({ namespaces: [ns({ repos: ["ClickHouse/ClickHouse"] })] })],
+      null,
+      { delegated: true },
+    );
+    expect(screen.queryByRole("button", { name: /^Join|^Request/ })).toBeNull();
+    // A branch row's menu would hold Join or Request alone: it has nothing to offer.
+    expect(screen.queryByRole("button", { name: "Actions for ClickHouse/ClickHouse @ master" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Actions for ClickHouse/ClickHouse @ 25.8" })).toBeNull();
+    await user.hover(screen.getByText("Public: closed"));
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
+      "Not joinable with this token — the account that created it joins",
+    );
+  });
+
+  const UNREAD = { readable: false, classification: "standard" as const };
+  const CREATOR = "not joined — the account that created this token joins";
+  it.each<[string, Partial<CodeRepoSummary>[], boolean, string]>([
+    ["a delegated token", [UNREAD], true, `1 branch · 31,539 files · indexed 2h ago · ${CREATOR}`],
+    ["any other caller", [UNREAD], false, "1 branch · 31,539 files · indexed 2h ago · not joined"],
+    [
+      "a delegated token on a closed rule",
+      [{ ...UNREAD, join_policy: "closed" }],
+      true,
+      "1 branch · 31,539 files · indexed 2h ago · not joined",
+    ],
+    [
+      "a delegated token a restricted branch does not name",
+      [{ readable: false, classification: "restricted", join_policy: "approval", unreadable_reason: "token_scope" }],
+      true,
+      "1 branch · 31,539 files · indexed 2h ago · not joined",
+    ],
+    [
+      "a delegated token holding a grant its gate ignores",
+      [
+        { ...UNREAD, my_status: "member" },
+        { ...UNREAD, namespace: "b", branch: "25.8" },
+      ],
+      true,
+      "2 branches · 31,539 files · indexed 2h ago · joined, not readable",
+    ],
+    [
+      "a delegated token whose request waits",
+      [{ ...UNREAD, my_status: "pending" }],
+      true,
+      "1 branch · 31,539 files · indexed 2h ago · 1 branch requested",
+    ],
+  ])("the collapsed summary's standing for %s on a repository it cannot read", (_who, overs, delegated, text) => {
+    mount(overs.map(branch), [], null, { open: false, delegated });
+    expect(screen.getByText(text)).toBeInTheDocument();
+  });
+
+  it("the collapsed summary says not joined beside a tracker scope a delegated token can request", () => {
+    // The public scope is the creator's to join; the private one takes the token's own request.
+    mount([branch(UNREAD)], [source()], null, { open: false, delegated: true });
+    expect(screen.getByText("1 branch · 31,539 files · indexed 2h ago · not joined")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Request access" })).toBeInTheDocument();
+    cleanup();
+    mount([], [source()], null, { open: false, delegated: true });
+    expect(screen.getByText("22,583 issues · 65,334 PRs · not joined")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Request access" })).toBeInTheDocument();
+    cleanup();
+    // A grant of the token's own on a branch keeps its word beside the tracker's Request.
+    mount([branch({ ...UNREAD, my_status: "member" })], [source()], null, { open: false, delegated: true });
+    expect(screen.getByText("1 branch · 31,539 files · indexed 2h ago · joined, not readable")).toBeInTheDocument();
+  });
+
+  it("the collapsed summary tells a delegated token who joins a tracker scope it cannot read", () => {
+    mount([], [source({ namespaces: [ns()] })], null, { open: false, delegated: true });
+    expect(screen.getByText(`22,583 issues · 65,334 PRs · ${CREATOR}`)).toBeInTheDocument();
+    cleanup();
+    mount([], [source({ namespaces: [ns()] })], null, { open: false });
+    expect(screen.getByText("22,583 issues · 65,334 PRs · not joined")).toBeInTheDocument();
+    cleanup();
+    // Outside the token's claim no grant reaches a tracker scope: the creator's join admits nothing.
+    mount([], [source({ namespaces: [ns()] })], null, { open: false, delegated: true, claim: ["tracker-other"] });
+    expect(screen.getByText("22,583 issues · 65,334 PRs · not joined")).toBeInTheDocument();
+    cleanup();
+    mount([], [source({ namespaces: [ns()] })], null, { open: false, delegated: true, claim: ["*"] });
+    expect(screen.getByText(`22,583 issues · 65,334 PRs · ${CREATOR}`)).toBeInTheDocument();
+  });
+
+  it("Join all sends the branches a join reaches, not every branch", async () => {
+    const user = userEvent.setup();
+    const { code } = mount(
+      [
+        branch({ my_role: "viewer", my_status: "member" }),
+        branch({ namespace: "b", branch: "25.8" }),
+        branch({ namespace: "c", branch: "25.7" }),
+      ],
+      [],
+      null,
+      { open: false },
+    );
+    const menu = await openActionMenu(user);
+    await user.click(within(menu).getByRole("menuitem", { name: "Join all 2 branches" }));
+    expect(code.onJoinAll).toHaveBeenCalledWith([
+      expect.objectContaining({ branch: "25.8" }),
+      expect.objectContaining({ branch: "25.7" }),
+    ]);
+  });
+
+  it("a branch chip tells a delegated token the account that created it joins", async () => {
+    const user = userEvent.setup();
+    onTestFinished(() => useStore.setState({ whoami: null }));
+    useStore.setState({ whoami: { authenticated: true, subject: "sa:t", org: "dev", delegated: true } });
+    render(
+      <BranchChip
+        b={branch({ branch: "25.8", readable: false, classification: "standard" })}
+        busy={false}
+        onOpen={vi.fn()}
+        onRequest={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    );
+    await user.hover(screen.getByText("25.8: closed"));
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
+      "Not joinable with this token — the account that created it joins",
+    );
+  });
+
+  it("a delegated token is told the rule where the rule itself admits no join", async () => {
+    const user = userEvent.setup();
+    onTestFinished(() => useStore.setState({ whoami: null }));
+    useStore.setState({ whoami: { authenticated: true, subject: "sa:t", org: "dev", delegated: true } });
+    mount([], [source({ namespaces: [ns({ join_policy: "closed" })] })], null, { delegated: true });
+    await user.hover(screen.getByText("Public: closed"));
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("Not joinable — a maintainer adds readers directly");
+  });
+
+  it("a restricted branch a delegated token does not name offers no request to its maintainers", () => {
+    const unnamed = {
+      join_policy: "approval" as const,
+      classification: "restricted" as const,
+      readable: false,
+      unreadable_reason: "token_scope" as const,
+    };
+    mount([branch(unnamed), branch({ ...unnamed, namespace: "b", branch: "25.8" })], []);
+    // Nor a card menu: every branch of Choose branches… would be disabled; nor the sentence
+    // that explains a Request.
+    expect(screen.queryByRole("button", { name: "Actions for ClickHouse/ClickHouse" })).toBeNull();
+    expect(screen.queryByText(RESTRICTED_SENTENCE)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Actions for ClickHouse/ClickHouse @ master" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^More actions|^Join|^Request/ })).toBeNull();
+  });
+
+  it("Leave all counts every branch held by a grant of the caller's own, read or not", async () => {
+    const user = userEvent.setup();
+    const { code, card } = mount(
+      [
+        branch({ my_status: "member", my_role: "viewer" }),
+        branch({ namespace: "b", branch: "25.8", my_status: "member", my_role: "", readable: false }),
+      ],
+      [],
+    );
+    await openActionMenu(user);
+    await user.click(screen.getByRole("menuitem", { name: "Leave all 2 branches" }));
+    expect(code.onLeaveAll).toHaveBeenCalledWith(must(card.code, "code").branches);
+  });
+
+  it("a card whose branches are all held has no verb, and still offers Leave all", async () => {
+    const user = userEvent.setup();
+    const held = { my_status: "member" as const, my_role: "" as const, readable: false };
+    // Beside a branch to join, the line says what the Join does.
+    mount([branch(held), branch({ namespace: "b", branch: "25.8" })], []);
+    expect(screen.getByText(/^2 branches · .* · not joined$/)).toBeInTheDocument();
+    cleanup();
+    const { code, card } = mount([branch(held), branch({ ...held, namespace: "b", branch: "25.8" })], []);
+    expect(screen.getByText(/^2 branches · .* · joined, not readable$/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Actions for ClickHouse/ClickHouse" }));
+    await user.click(screen.getByRole("menuitem", { name: "Leave all 2 branches" }));
+    expect(code.onLeaveAll).toHaveBeenCalledWith(must(card.code, "code").branches);
+  });
+
+  it("Leave all counts the branches held, not one read through an inheriting account's creator", async () => {
+    const user = userEvent.setup();
+    const { code, card } = mount(
+      [
+        branch({ my_status: "member", my_role: "viewer" }),
+        branch({ namespace: "b", branch: "25.8", my_status: "member", my_role: "viewer" }),
+        branch({ namespace: "c", branch: "25.7", my_role: "admin" }),
+      ],
+      [],
+    );
+    await openActionMenu(user);
+    await user.click(screen.getByRole("menuitem", { name: "Leave all 2 branches" }));
+    expect(code.onLeaveAll).toHaveBeenCalledWith(must(card.code, "code").branches);
+  });
+
   it("a maintainer removes a branch added from the dashboard, and adds one from the table's foot", async () => {
     const user = userEvent.setup();
     const { code, card } = mount([branch({ my_status: "member", my_role: "admin", source: "registry" })], []);
@@ -575,13 +896,70 @@ describe("RepositoryCard: the branch table", () => {
     expect(code.onAddBranch).toHaveBeenCalledWith(card.code);
   });
 
-  it("no Remove branch for a configured branch, no Add branch for a reader or where the page cannot add", async () => {
+  it("a maintainer removes a configured branch too; a reader has no Remove branch", async () => {
     const user = userEvent.setup();
-    mount([branch({ my_status: "member", my_role: "admin" })], []);
+    const { code, card } = mount([branch({ my_status: "member", my_role: "admin", source: "config" })], []);
+    let menu = await openBranchMenu(user, "master");
+    await user.click(within(menu).getByRole("menuitem", { name: "Remove branch" }));
+    expect(code.onRemove).toHaveBeenCalledWith(must(card.code, "code").branches[0]);
+    cleanup();
+    mount([branch({ my_status: "member", my_role: "viewer", source: "config" })], []);
+    menu = await openBranchMenu(user, "master");
+    expect(within(menu).queryByRole("menuitem", { name: "Remove branch" })).toBeNull();
+  });
+
+  it("offers no Remove branch on a branch this token does not name, which the server refuses", async () => {
+    const user = userEvent.setup();
+    mount([branch({ my_status: "member", my_role: "admin", unreadable_reason: "token_scope" })], []);
     const menu = await openBranchMenu(user, "master");
     expect(within(menu).queryByRole("menuitem", { name: "Remove branch" })).toBeNull();
+  });
+
+  it("a maintainer of any branch removes the whole repository from the card's menu", async () => {
+    const user = userEvent.setup();
+    const a = actions();
+    const onRemoveAll = vi.fn();
+    const [card] = buildCards(
+      [
+        branch({ my_status: "member", my_role: "admin", source: "config" }),
+        branch({ namespace: "code-clickhouse-25-8", branch: "25.8", my_status: "member" }),
+      ],
+      [],
+    );
+    render(<RepositoryCard card={card} busy={null} code={{ ...a.code, onRemoveAll }} record={a.record} defaultOpen />);
+    await openActionMenu(user);
+    await user.click(screen.getByRole("menuitem", { name: "Remove repository…" }));
+    expect(onRemoveAll).toHaveBeenCalledWith(card.code);
     cleanup();
-    mount([branch({ my_status: "member" })], []);
+    const [read] = buildCards([branch({ my_status: "member", my_role: "viewer" })], []);
+    render(<RepositoryCard card={read} busy={null} code={{ ...a.code, onRemoveAll }} record={a.record} defaultOpen />);
+    const menu = await openActionMenu(user);
+    expect(within(menu).queryByRole("menuitem", { name: "Remove repository…" })).toBeNull();
+  });
+
+  it("offers no retirement of a configured branch where the page manages no repository", async () => {
+    const user = userEvent.setup();
+    const a = actions();
+    const onRemoveAll = vi.fn();
+    const [card] = buildCards([branch({ my_status: "member", my_role: "admin", source: "config" })], []);
+    render(
+      <RepositoryCard
+        card={card}
+        busy={null}
+        code={{ ...a.code, onRemoveAll, selfService: false }}
+        record={a.record}
+        defaultOpen
+      />,
+    );
+    const menu = await openBranchMenu(user, "master");
+    expect(within(menu).queryByRole("menuitem", { name: "Remove branch" })).toBeNull();
+    await user.keyboard("{Escape}");
+    const all = await openActionMenu(user);
+    expect(within(all).queryByRole("menuitem", { name: "Remove repository…" })).toBeNull();
+  });
+
+  it("no Add branch for a reader or where the page cannot add", async () => {
+    mount([branch({ my_status: "member", my_role: "viewer" })], []);
     expect(screen.queryByRole("button", { name: "Add branch" })).toBeNull();
     cleanup();
     const a = actions();
@@ -619,7 +997,7 @@ describe("RepositoryCard: the tracker line", () => {
   it("a read scope opens and leaves from the line", async () => {
     const user = userEvent.setup();
     const { record, card } = mount(
-      [branch({ my_status: "member" })],
+      [branch({ my_status: "member", my_role: "viewer" })],
       [source({ namespaces: [ns({ member_role: "viewer" }), PRIVATE] })],
     );
     const tracker = must(card.record, "record").namespaces[0];
@@ -628,6 +1006,46 @@ describe("RepositoryCard: the tracker line", () => {
     expect(record.onOpen).toHaveBeenCalledWith(tracker);
     await user.click(within(rec).getByRole("button", { name: "Leave · tracker" }));
     expect(record.onLeave).toHaveBeenCalledWith(tracker);
+  });
+
+  it("a scope read through an inheriting account's creator opens, offers no join, and has no grant to leave", async () => {
+    const user = userEvent.setup();
+    const { record, card } = mount([branch()], [source({ namespaces: [ns({ held_role: "admin" }), PRIVATE] })]);
+    const facet = must(card.record, "record");
+    expect(facet).toMatchObject({ maintained: true });
+    expect(facet.joined.map((n) => n.ns.namespace)).toEqual([facet.namespaces[0].ns.namespace]);
+    const rec = screen.getByRole("group", { name: "Tracker" });
+    await user.click(within(rec).getByRole("button", { name: "Public: reading" }));
+    expect(record.onOpen).toHaveBeenCalledWith(facet.namespaces[0]);
+    expect(within(rec).queryByRole("button", { name: /^Leave/ })).toBeNull();
+  });
+
+  it("a delegated token's own grant its gate ignores is not read, and is left from the line by its scope", async () => {
+    const user = userEvent.setup();
+    const { record, card } = mount(
+      [branch()],
+      [source({ namespaces: [ns({ member_role: "viewer", held_role: "" }), PRIVATE] })],
+    );
+    const scope = must(card.record, "record").namespaces[0];
+    const rec = screen.getByRole("group", { name: "Tracker" });
+    // No join, which would change nothing: the creator's join is what admits the token.
+    expect(within(rec).getByText("Public: joined, not readable")).toBeInTheDocument();
+    expect(within(rec).queryByRole("button", { name: /^Public:/ })).toBeNull();
+    await user.click(within(rec).getByRole("button", { name: "Leave · Public" }));
+    expect(record.onLeave).toHaveBeenCalledWith(scope);
+  });
+
+  it("a request of the account's own beside a role read through its creator is withdrawn from the line", async () => {
+    const user = userEvent.setup();
+    const { record, card } = mount(
+      [branch()],
+      [source({ namespaces: [ns({ held_role: "viewer", pending_role: "admin" }), PRIVATE] })],
+    );
+    const scope = must(card.record, "record").namespaces[0];
+    const rec = screen.getByRole("group", { name: "Tracker" });
+    expect(within(rec).getByRole("button", { name: "Public: reading" })).toBeInTheDocument();
+    await user.click(within(rec).getByRole("button", { name: "Withdraw request · tracker" }));
+    expect(record.onCancel).toHaveBeenCalledWith(scope);
   });
 
   it("says Not linked when no tracker covers the repository, and says when trackers are not available here", () => {
@@ -653,6 +1071,32 @@ describe("RepositoryCard: the tracker line", () => {
     expect(screen.getByText("No credential")).toBeInTheDocument();
     expect(screen.getByText("Public · registering…")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Public/ })).toBeNull();
+  });
+
+  it("a tracker nothing fills says so", async () => {
+    const { container } = mount(
+      [branch()],
+      [source({ feed: null, freshness: { issues: 0, prs: 0, last_refresh_at: "" } })],
+    );
+    const rec = screen.getByRole("group", { name: "Tracker" });
+    expect(within(rec).getByText("Nothing fills it yet")).toBeInTheDocument();
+    expect(within(rec).getByText(UNFILLED_NOTE)).toBeInTheDocument();
+    expect(within(rec).getByText(/0 issues · 0 PRs/)).toBeInTheDocument();
+    // The sentence sits between the counts line and the scopes.
+    const scopes = within(rec).getByRole("list", { name: "Tracker scopes" });
+    expect(scopes.previousElementSibling).toHaveTextContent(UNFILLED_NOTE);
+    expect(await axeViolations(container)).toEqual([]);
+  });
+
+  it.each([
+    ["a reported run", { feed: FEED_RUN, freshness: { issues: 0, prs: 0, last_refresh_at: "" } }],
+    ["rows", { feed: null }],
+    ["no report from the server", { freshness: { issues: 0, prs: 0, last_refresh_at: "" } }],
+  ] as const)("a tracker with %s shows no warning", (_, over) => {
+    mount([branch()], [source(over)]);
+    const rec = screen.getByRole("group", { name: "Tracker" });
+    expect(within(rec).queryByText("Nothing fills it yet")).toBeNull();
+    expect(within(rec).queryByText(UNFILLED_NOTE)).toBeNull();
   });
 });
 
@@ -684,9 +1128,100 @@ describe("RepositoryCard: Settings, for maintainers", () => {
   });
 
   it("a reader never sees Settings or the source's host", () => {
-    mount([branch({ my_status: "member" })], [source()]);
+    mount([branch({ my_status: "member", my_role: "viewer" })], [source()]);
     expect(screen.queryByText("Settings")).toBeNull();
     expect(screen.queryByText(/8443/)).toBeNull();
+  });
+
+  const switches = {
+    namespace: "code-clickhouse",
+    offers: true,
+    effects: { offers: "loom pr decisions prints a decisions block to paste into PR descriptions." },
+    undecided: 2,
+    set_at: "2026-09-16T17:00:00.000Z",
+  };
+  // When the save in `mountSwitches` stored the switch.
+  const SAVED_AT = "2026-09-16T17:27:00.000Z";
+
+  it("settings shows decisions group only with pr_decisions", async () => {
+    const user = userEvent.setup();
+    // The server sends `pr_decisions` only on the rows of a trunk the caller maintains.
+    const { code, rerender, record } = mount([branch({ my_status: "member", my_role: "admin" })], []);
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    expect(screen.queryByRole("group", { name: "Decisions and pull requests" })).toBeNull();
+
+    const [card] = buildCards([branch({ my_status: "member", my_role: "admin", pr_decisions: switches })], []);
+    rerender(<RepositoryCard card={card} busy={null} code={code} record={record} defaultOpen />);
+    const group = screen.getByRole("group", { name: "Decisions and pull requests" });
+    expect(within(group).getByRole("switch", { name: "Decisions blocks in PR descriptions" })).toBeChecked();
+    expect(within(group).getByRole("link", { name: "Review" })).toBeInTheDocument();
+  });
+
+  it("pr_decisions alone opens Settings: an admin by its token's claim holds no grant", async () => {
+    const user = userEvent.setup();
+    mount([branch({ my_role: "", pr_decisions: switches })], []);
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    const group = screen.getByRole("group", { name: "Decisions and pull requests" });
+    expect(within(group).getByRole("switch", { name: "Decisions blocks in PR descriptions" })).toBeChecked();
+    expect(screen.queryByRole("button", { name: "Access" })).toBeNull();
+  });
+
+  /** A maintainer's card after a save turned the switch off at `SAVED_AT`, with the row still
+   *  saying on, and `reread`, the page's next read of the repositories. */
+  async function mountSwitches(user: ReturnType<typeof userEvent.setup>) {
+    const rows = (offers: boolean, set_at: string) => [
+      branch({ my_status: "member", my_role: "admin", pr_decisions: { ...switches, offers, set_at } }),
+    ];
+    const out = mount(rows(true, switches.set_at), []);
+    const reread = (offers: boolean, set_at: string) => {
+      const [card] = buildCards(rows(offers, set_at), []);
+      out.rerender(<RepositoryCard card={card} busy={null} code={out.code} record={out.record} defaultOpen />);
+    };
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    const toggle = () =>
+      within(screen.getByRole("group", { name: "Decisions and pull requests" })).getByRole("switch", {
+        name: "Decisions blocks in PR descriptions",
+      });
+    vi.mocked(setCodePrDecisions).mockResolvedValueOnce({
+      org: "dev",
+      namespace: "code-clickhouse",
+      offers: false,
+      previous_offers: true,
+      effects: switches.effects,
+      set_at: SAVED_AT,
+    });
+    await user.click(toggle());
+    await waitFor(() => expect(out.code.onDocumentsChanged).toHaveBeenCalledOnce());
+    return { ...out, reread, toggle };
+  }
+
+  it("a folded card opens again on the switch a save stored", async () => {
+    const user = userEvent.setup();
+    // The row keeps saying on: the listing serves the switch from a cached status.
+    const { toggle } = await mountSwitches(user);
+    const fold = screen.getByRole("button", { name: "ClickHouse/ClickHouse" });
+    await user.click(fold);
+    expect(screen.queryByRole("switch", { name: "Decisions blocks in PR descriptions" })).toBeNull();
+    await user.click(fold);
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    expect(toggle()).not.toBeChecked();
+  });
+
+  it("a row older than a switch save does not undo it", async () => {
+    const user = userEvent.setup();
+    const { reread, toggle } = await mountSwitches(user);
+    // One process answers with the saved switch; another still serves the status it cached.
+    reread(false, SAVED_AT);
+    reread(true, switches.set_at);
+    expect(toggle()).not.toBeChecked();
+  });
+
+  it("a row set after a switch save shows another writer's switch", async () => {
+    const user = userEvent.setup();
+    const { reread, toggle } = await mountSwitches(user);
+    // Another maintainer turned the switch back on after this save.
+    reread(true, "2026-09-16T17:30:00.000Z");
+    expect(toggle()).toBeChecked();
   });
 
   it("a failing schema reads as such, and its admin gets a link to the Trackers list", async () => {
@@ -866,7 +1401,7 @@ describe("RepositoryCard — the tracker links", () => {
 describe("RepositoryCard — docs", () => {
   it("shows the Docs facet for the trunk's docs namespace; Add only for a writer there", async () => {
     const rows = [
-      branch({ my_status: "member", my_role: "", docs_namespace: "code-clickhouse" }),
+      branch({ my_status: "member", my_role: "viewer", docs_namespace: "code-clickhouse" }),
       branch({
         namespace: "code-ch-25-8",
         branch: "25.8",
@@ -885,9 +1420,536 @@ describe("RepositoryCard — docs", () => {
     mount([branch({ my_status: "member", my_role: "admin", docs_namespace: "code-clickhouse" })], []);
     expect(await screen.findByRole("button", { name: "Add a document" })).toBeInTheDocument();
     cleanup();
-    mount([branch({ my_status: "member" })], []); // no docs namespace: no Docs facet
+    mount([branch({ my_status: "member", my_role: "viewer" })], []); // no docs namespace: no Docs facet
     expect(screen.queryByRole("group", { name: "Docs" })).toBeNull();
     cleanup();
+  });
+});
+
+// Under the attached documents: the repository's Markdown files as documents. A maintainer
+// of the trunk sets the option; everyone who reads the card sees its state.
+describe("RepositoryCard — Markdown files as documents", () => {
+  const OFF: CodeRepoDocuments = {
+    enabled: false,
+    paths: ["**/*.md"],
+    link_template: "",
+    namespace: "code-clickhouse",
+    count: 0,
+    head: "",
+    left_out: 0,
+  };
+  const ON: CodeRepoDocuments = {
+    ...OFF,
+    enabled: true,
+    paths: ["docs/**/*.md"],
+    link_template: "https://example.com/blob/{commit}/{path}",
+    count: 1234,
+    head: "0123456789abcdef0123456789abcdef01234567",
+    left_out: 2,
+  };
+  const TEMPLATE = "https://github.com/acme/widgets/blob/{commit}/{path}";
+  const EFFECTS = "Turning it on puts clickhouse's Markdown in loom_search for everyone who reads it.";
+  // What the server sends on every row besides the option, also while the documents are on.
+  const SERVED = { repo_id: "r-1", can_enable: true, enable_effects: EFFECTS };
+
+  afterEach(() => {
+    vi.mocked(setCodeRepoDocuments).mockReset();
+    vi.mocked(confirmAction).mockReset().mockResolvedValue(true);
+  });
+
+  function mountWith(documents: CodeRepoDocuments | undefined, my_role: "viewer" | "admin" = "admin") {
+    const rows = (entry: CodeRepoDocuments | undefined) => [
+      branch({ my_status: "member", my_role, docs_namespace: "code-clickhouse", documents: entry }),
+    ];
+    const out = mount(rows(documents), []);
+    // The page read the repositories again: the mounted card is given the row that read brought.
+    const reread = (entry: CodeRepoDocuments) => {
+      const [card] = buildCards(rows(entry), []);
+      out.rerender(<RepositoryCard card={card} busy={null} code={out.code} record={out.record} defaultOpen />);
+    };
+    return { ...out, reread, section: () => screen.getByRole("region", { name: "Markdown files as documents" }) };
+  }
+  const stored = (over: Partial<CodeRepoDocuments>) => ({ org: "dev", ...ON, ...over });
+
+  it("the section is drawn from the row the page's own read brings", async () => {
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+    });
+    stubCodeFetch(() => [
+      branch({ my_status: "member", my_role: "admin", docs_namespace: "code-clickhouse", documents: ON }),
+    ]);
+    const rows = await listCodeRepos("dev");
+    // The answer is projected to the page's field list: a key the list does not name is
+    // gone, and `documents` is there because the server sends it on every row.
+    expect(rows[0]).not.toHaveProperty("scip_py_lag");
+    expect(rows[0].documents).toEqual(ON);
+
+    mount(rows, []);
+    const section = screen.getByRole("region", { name: "Markdown files as documents" });
+    expect(within(section).getByRole("switch", { name: "Markdown files as documents" })).toBeChecked();
+    expect(within(section).getByText(/1,234 files are documents, at commit 0123456789ab/)).toBeInTheDocument();
+  });
+
+  it("saving sends enabled, paths and the link template", async () => {
+    const user = userEvent.setup();
+    vi.mocked(setCodeRepoDocuments).mockResolvedValue(
+      stored({ paths: ["docs/**/*.md", "README.md"], link_template: TEMPLATE }),
+    );
+    const { section, code } = mountWith(OFF);
+    const toggle = within(section()).getByRole("switch", { name: "Markdown files as documents" });
+    // Off: the switch, and neither a count nor the fields.
+    expect(toggle).not.toBeChecked();
+    expect(within(section()).queryByText(/are documents|is a document|left out/)).toBeNull();
+    expect(within(section()).queryByLabelText("Paths")).toBeNull();
+    const save = within(section()).getByRole("button", { name: "Save" });
+    expect(save).toBeDisabled();
+
+    await user.click(toggle);
+    const paths = within(section()).getByLabelText("Paths");
+    expect(paths).toHaveValue("**/*.md");
+    // The three placeholders are named under the link field.
+    const link = within(section()).getByLabelText("Link template");
+    const help = must(document.getElementById(must(link.getAttribute("aria-describedby"), "the link's help")), "help");
+    for (const name of ["{branch}", "{path}", "{commit}"]) expect(help).toHaveTextContent(name);
+    await user.clear(paths);
+    await user.click(paths);
+    await user.paste("docs/**/*.md\n\n  README.md  \n");
+    await user.click(link);
+    await user.paste(`  ${TEMPLATE} `);
+    await user.click(save);
+
+    expect(setCodeRepoDocuments).toHaveBeenCalledExactlyOnceWith("dev", "code-clickhouse", {
+      enabled: true,
+      paths: ["docs/**/*.md", "README.md"],
+      link_template: TEMPLATE,
+    });
+    // The form holds the option as stored, the page reads the repositories again, and the
+    // attached-documents list says where the files went.
+    expect(await within(section()).findByLabelText("Paths")).toHaveValue("docs/**/*.md\nREADME.md");
+    expect(within(section()).getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(code.onDocumentsChanged).toHaveBeenCalledOnce();
+    expect(within(section()).getByText("The next ingest pass brings the files over.")).toBeInTheDocument();
+    expect(await screen.findByRole("region", { name: "Documents" })).toBeInTheDocument();
+  });
+
+  // A server that serves the anchor options takes them with the save; one that ignores a
+  // field it was sent says so rather than reading as saved.
+  it("saves the anchor options a server serves and says which one it ignored", async () => {
+    const user = userEvent.setup();
+    const anchored = { ...ON, auto_anchors: true, auto_anchor_exclude: [], body_marks: "demote" as const };
+    vi.mocked(setCodeRepoDocuments).mockResolvedValue({
+      ...stored({ auto_anchors: false, auto_anchor_exclude: ["docs/archive/**"], body_marks: "demote" }),
+      ignored_args: ["auto_anchor_exclude"],
+    });
+    const { section } = mountWith(anchored);
+    const auto = within(section()).getByRole("switch", { name: "Automatic anchors" });
+    expect(auto).toBeChecked();
+    await user.click(auto);
+    await user.click(within(section()).getByLabelText("Excluded paths"));
+    await user.paste(" docs/archive/** \n");
+    await user.click(within(section()).getByRole("button", { name: "Save" }));
+    expect(setCodeRepoDocuments).toHaveBeenCalledExactlyOnceWith("dev", "code-clickhouse", {
+      enabled: true,
+      paths: ON.paths,
+      link_template: ON.link_template,
+      auto_anchors: false,
+      auto_anchor_exclude: ["docs/archive/**"],
+      body_marks: "demote",
+    });
+    expect(await within(section()).findByRole("alert")).toHaveTextContent(
+      "auto_anchor_exclude was not saved: this server does not support it.",
+    );
+  });
+
+  it("sends no anchor option to a server that serves none", async () => {
+    const user = userEvent.setup();
+    vi.mocked(setCodeRepoDocuments).mockResolvedValue(stored({ link_template: TEMPLATE }));
+    const { section } = mountWith(ON);
+    expect(within(section()).queryByRole("switch", { name: "Automatic anchors" })).toBeNull();
+    await user.click(within(section()).getByLabelText("Link template"));
+    await user.clear(within(section()).getByLabelText("Link template"));
+    await user.paste(TEMPLATE);
+    await user.click(within(section()).getByRole("button", { name: "Save" }));
+    expect(setCodeRepoDocuments).toHaveBeenCalledExactlyOnceWith("dev", "code-clickhouse", {
+      enabled: true,
+      paths: ON.paths,
+      link_template: TEMPLATE,
+    });
+  });
+
+  // With the documents off, the server's words on what turning them on does stand above the
+  // button for a maintainer, and anyone else is told who can.
+  it("turns repository documents on after saying what that does", async () => {
+    const user = userEvent.setup();
+    vi.mocked(setCodeRepoDocuments).mockResolvedValue(stored({}));
+    const { section } = mountWith({ ...OFF, ...SERVED });
+    expect(within(section()).getByText(EFFECTS)).toBeInTheDocument();
+    await user.click(within(section()).getByRole("button", { name: "Turn on repository documents" }));
+    expect(confirmAction).toHaveBeenCalledWith(expect.objectContaining({ message: EFFECTS }));
+    expect(setCodeRepoDocuments).toHaveBeenCalledExactlyOnceWith("dev", "code-clickhouse", {
+      enabled: true,
+      paths: OFF.paths,
+      link_template: OFF.link_template,
+    });
+    cleanup();
+    const viewer = mountWith({ ...OFF, ...SERVED, can_enable: false }, "viewer");
+    expect(within(viewer.section()).queryByRole("button", { name: "Turn on repository documents" })).toBeNull();
+    expect(
+      within(viewer.section()).getByText(/^Ask an admin of .+ to turn on repository documents\.$/),
+    ).toBeInTheDocument();
+  });
+
+  // `code.repo.set_documents` refuses a repository whose remote names no host, owner and name.
+  it("offers no turn-on for a repository whose files would have no address", () => {
+    const { section } = mountWith({ ...OFF, ...SERVED, repo_id: "" });
+    expect(within(section()).queryByText(EFFECTS)).toBeNull();
+    expect(within(section()).queryByRole("button", { name: "Turn on repository documents" })).toBeNull();
+  });
+
+  it("shows neither what turning the documents on does nor Turn on while they are on", () => {
+    const { section } = mountWith({ ...ON, ...SERVED });
+    expect(within(section()).getByRole("switch", { name: "Markdown files as documents" })).toBeChecked();
+    expect(within(section()).queryByText(EFFECTS)).toBeNull();
+    expect(within(section()).queryByRole("button", { name: "Turn on repository documents" })).toBeNull();
+  });
+
+  it("more than twenty paths are refused before a call", async () => {
+    const user = userEvent.setup();
+    const { section } = mountWith(ON);
+    const paths = within(section()).getByLabelText("Paths");
+    await user.clear(paths);
+    await user.click(paths);
+    await user.paste(Array.from({ length: 21 }, (_, i) => `docs/${i}/*.md`).join("\n"));
+    expect(within(section()).getByText("At most 20 paths; this is 21.")).toBeInTheDocument();
+    expect(paths).toHaveAttribute("aria-invalid", "true");
+    expect(within(section()).getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(setCodeRepoDocuments).not.toHaveBeenCalled();
+  });
+
+  it("turning it off saves with the hidden fields left as stored", async () => {
+    const user = userEvent.setup();
+    vi.mocked(setCodeRepoDocuments).mockResolvedValue(stored({ enabled: false }));
+    const { section } = mountWith(ON);
+    const paths = within(section()).getByLabelText("Paths");
+    await user.clear(paths);
+    await user.click(paths);
+    await user.paste(Array.from({ length: 21 }, (_, i) => `docs/${i}/*.md`).join("\n"));
+    await user.click(within(section()).getByRole("switch", { name: "Markdown files as documents" }));
+    // Off hides the fields: what they held neither blocks the save nor is sent.
+    expect(within(section()).queryByLabelText("Paths")).toBeNull();
+    const save = within(section()).getByRole("button", { name: "Save" });
+    expect(save).toBeEnabled();
+    await user.click(save);
+    expect(setCodeRepoDocuments).toHaveBeenCalledExactlyOnceWith("dev", "code-clickhouse", {
+      enabled: false,
+      paths: ["docs/**/*.md"],
+      link_template: "https://example.com/blob/{commit}/{path}",
+    });
+  });
+
+  it("a folded card opens again on the option a save stored", async () => {
+    const user = userEvent.setup();
+    vi.mocked(setCodeRepoDocuments).mockResolvedValue(stored({}));
+    // The row keeps saying off: the listing serves the option from a cached status.
+    const { section } = mountWith(OFF);
+    await user.click(within(section()).getByRole("switch", { name: "Markdown files as documents" }));
+    await user.click(within(section()).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(within(section()).getByRole("button", { name: "Save" })).toBeDisabled());
+    const fold = screen.getByRole("button", { name: "ClickHouse/ClickHouse" });
+    await user.click(fold);
+    expect(screen.queryByRole("region", { name: "Markdown files as documents" })).toBeNull();
+    await user.click(fold);
+    expect(within(section()).getByRole("switch", { name: "Markdown files as documents" })).toBeChecked();
+    expect(within(section()).getByLabelText("Paths")).toHaveValue("docs/**/*.md");
+    expect(await screen.findByRole("region", { name: "Documents" })).toBeInTheDocument();
+  });
+
+  it("an untouched section follows the row when the repositories are read again", async () => {
+    // A reader: the option was turned on elsewhere, and the listing's cached status caught up.
+    const reader = mountWith(OFF, "viewer");
+    expect(screen.getByRole("switch", { name: "Markdown files as documents" })).not.toBeChecked();
+    reader.reread(ON);
+    expect(screen.getByRole("switch", { name: "Markdown files as documents" })).toBeChecked();
+    expect(screen.getByText(/1,234 files are documents/)).toBeInTheDocument();
+    cleanup();
+    // A maintainer: the form holds the row's paths and template, so a save sends those.
+    const user = userEvent.setup();
+    vi.mocked(setCodeRepoDocuments).mockResolvedValue(stored({ enabled: false }));
+    const { section, reread } = mountWith(OFF);
+    reread(ON);
+    const toggle = within(section()).getByRole("switch", { name: "Markdown files as documents" });
+    expect(toggle).toBeChecked();
+    expect(within(section()).getByLabelText("Paths")).toHaveValue("docs/**/*.md");
+    expect(within(section()).getByRole("button", { name: "Save" })).toBeDisabled();
+    await user.click(toggle);
+    await user.click(within(section()).getByRole("button", { name: "Save" }));
+    expect(setCodeRepoDocuments).toHaveBeenCalledExactlyOnceWith("dev", "code-clickhouse", {
+      enabled: false,
+      paths: ["docs/**/*.md"],
+      link_template: "https://example.com/blob/{commit}/{path}",
+    });
+  });
+
+  it("a form somebody is editing keeps what was typed when the repositories are read again", async () => {
+    const user = userEvent.setup();
+    const { section, reread } = mountWith(ON);
+    const link = within(section()).getByLabelText("Link template");
+    await user.clear(link);
+    await user.click(link);
+    await user.paste(TEMPLATE);
+    reread({ ...ON, paths: ["README.md"] });
+    expect(within(section()).getByLabelText("Link template")).toHaveValue(TEMPLATE);
+    expect(within(section()).getByLabelText("Paths")).toHaveValue("docs/**/*.md");
+    expect(within(section()).getByRole("button", { name: "Save" })).toBeEnabled();
+  });
+
+  it("the card shows the row again once it says what a save stored", async () => {
+    const user = userEvent.setup();
+    vi.mocked(setCodeRepoDocuments).mockResolvedValue(stored({}));
+    const { section, reread, code } = mountWith(OFF);
+    await user.click(within(section()).getByRole("switch", { name: "Markdown files as documents" }));
+    await user.click(within(section()).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(code.onDocumentsChanged).toHaveBeenCalledOnce());
+    // The row says what was saved; then the option is turned off elsewhere.
+    reread(ON);
+    reread({ ...ON, enabled: false });
+    const fold = screen.getByRole("button", { name: "ClickHouse/ClickHouse" });
+    await user.click(fold);
+    await user.click(fold);
+    expect(within(section()).getByRole("switch", { name: "Markdown files as documents" })).not.toBeChecked();
+    expect(screen.queryByRole("region", { name: "Documents" })).toBeNull();
+  });
+
+  it("a row older than a save does not undo it", async () => {
+    const user = userEvent.setup();
+    vi.mocked(setCodeRepoDocuments).mockResolvedValue(stored({}));
+    const { section, reread, code } = mountWith(OFF);
+    await user.click(within(section()).getByRole("switch", { name: "Markdown files as documents" }));
+    await user.click(within(section()).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(code.onDocumentsChanged).toHaveBeenCalledOnce());
+    // One process answers with the saved option; another still serves the status it cached before.
+    reread(ON);
+    reread(OFF);
+    expect(within(section()).getByRole("switch", { name: "Markdown files as documents" })).toBeChecked();
+    expect(within(section()).getByLabelText("Paths")).toHaveValue("docs/**/*.md");
+
+    // A second save: a row from before either save does not undo it.
+    vi.mocked(setCodeRepoDocuments).mockResolvedValue(stored({ link_template: TEMPLATE }));
+    reread(ON);
+    await user.clear(within(section()).getByLabelText("Link template"));
+    await user.click(within(section()).getByLabelText("Link template"));
+    await user.paste(TEMPLATE);
+    await user.click(within(section()).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(code.onDocumentsChanged).toHaveBeenCalledTimes(2));
+    reread(OFF);
+    expect(within(section()).getByRole("switch", { name: "Markdown files as documents" })).toBeChecked();
+    expect(within(section()).getByLabelText("Link template")).toHaveValue(TEMPLATE);
+    reread(ON);
+    expect(within(section()).getByLabelText("Link template")).toHaveValue(TEMPLATE);
+
+    // A third save over an old row: the option the card showed over that row was replaced too.
+    vi.mocked(setCodeRepoDocuments).mockResolvedValue(stored({ paths: ["README.md"], link_template: TEMPLATE }));
+    await user.clear(within(section()).getByLabelText("Paths"));
+    await user.click(within(section()).getByLabelText("Paths"));
+    await user.paste("README.md");
+    await user.click(within(section()).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(code.onDocumentsChanged).toHaveBeenCalledTimes(3));
+    reread({ ...ON, link_template: TEMPLATE });
+    expect(within(section()).getByLabelText("Paths")).toHaveValue("README.md");
+  });
+
+  it("turning it off asks for confirmation", async () => {
+    const user = userEvent.setup();
+    vi.mocked(setCodeRepoDocuments).mockResolvedValue(stored({ enabled: false }));
+    vi.mocked(confirmAction).mockResolvedValueOnce(false);
+    const { section } = mountWith(ON);
+    const toggle = within(section()).getByRole("switch", { name: "Markdown files as documents" });
+    expect(toggle).toBeChecked();
+    await user.click(toggle);
+    await user.click(within(section()).getByRole("button", { name: "Save" }));
+    expect(confirmAction).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        message: "The documents made from this repository's files are removed from search.",
+        danger: true,
+      }),
+    );
+    // Declined: nothing is sent and the switch stays as the person left it.
+    expect(setCodeRepoDocuments).not.toHaveBeenCalled();
+    expect(toggle).not.toBeChecked();
+
+    await user.click(within(section()).getByRole("button", { name: "Save" }));
+    expect(setCodeRepoDocuments).toHaveBeenCalledExactlyOnceWith("dev", "code-clickhouse", {
+      enabled: false,
+      paths: ["docs/**/*.md"],
+      link_template: "https://example.com/blob/{commit}/{path}",
+    });
+    // Off again: no count, and the list drops its note.
+    await waitFor(() => expect(within(section()).queryByText(/are documents/)).toBeNull());
+    expect(screen.queryByRole("region", { name: "Documents" })).toBeNull();
+    // Turning it on asks nothing.
+    vi.mocked(setCodeRepoDocuments).mockResolvedValue(stored({}));
+    await user.click(toggle);
+    await user.click(within(section()).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(setCodeRepoDocuments).toHaveBeenCalledTimes(2));
+    expect(confirmAction).toHaveBeenCalledTimes(2);
+  });
+
+  it("the count, the head and the left-out count are shown when on", async () => {
+    const { section, container } = mountWith(ON);
+    expect(within(section()).getByText(/1,234 files are documents, at commit 0123456789ab/)).toBeInTheDocument();
+    expect(within(section()).getByText(/2 left out/)).toBeInTheDocument();
+    expect(await screen.findByRole("region", { name: "Documents" })).toBeInTheDocument();
+    // The attached-documents list asks for the documents that are not files, and the
+    // Documents panel for the files.
+    expect(listKnowledge).toHaveBeenCalledWith(
+      { org: "dev", namespace: "code-clickhouse" },
+      expect.objectContaining({ tagsNone: ["source-kind:repo_file"] }),
+    );
+    await waitFor(() =>
+      expect(listKnowledge).toHaveBeenCalledWith(
+        { org: "dev", namespace: "code-clickhouse" },
+        expect.objectContaining({ tags: ["source-kind:repo_file"] }),
+      ),
+    );
+    expect(await axeViolations(container)).toEqual([]);
+    expect(unlabeledControls(container)).toEqual([]);
+    cleanup();
+    // One file, none left out; then on before any pass brought the files over.
+    mountWith({ ...ON, count: 1, left_out: 0 });
+    expect(screen.getByText(/1 file is a document, at commit 0123456789ab/)).toBeInTheDocument();
+    expect(screen.queryByText(/left out/)).toBeNull();
+    cleanup();
+    mountWith({ ...ON, count: 0, head: "" });
+    expect(screen.getByText("The next ingest pass brings the files over.")).toBeInTheDocument();
+    expect(screen.queryByText(/at commit/)).toBeNull();
+  });
+
+  it("a caller without the role sees the section read-only", async () => {
+    const { section, container } = mountWith(ON, "viewer");
+    const toggle = within(section()).getByRole("switch", { name: "Markdown files as documents" });
+    expect(toggle).toBeChecked();
+    expect(toggle).toBeDisabled();
+    expect(toggle).toHaveAccessibleDescription(/Needs maintainer on ClickHouse\/ClickHouse/);
+    expect(within(section()).getByText("docs/**/*.md")).toBeInTheDocument();
+    expect(within(section()).getByText("https://example.com/blob/{commit}/{path}")).toBeInTheDocument();
+    expect(within(section()).getByText(/1,234 files are documents/)).toBeInTheDocument();
+    expect(within(section()).queryByRole("textbox")).toBeNull();
+    expect(within(section()).queryByRole("button", { name: "Save" })).toBeNull();
+    expect(await axeViolations(container)).toEqual([]);
+    cleanup();
+    // Off, for a reader: the switch off and nothing else.
+    mountWith(OFF, "viewer");
+    expect(screen.getByRole("switch", { name: "Markdown files as documents" })).not.toBeChecked();
+    expect(screen.queryByText(/are documents|left out|at commit/)).toBeNull();
+  });
+
+  it("a refused save keeps the form and shows the server's message", async () => {
+    const user = userEvent.setup();
+    const refusal = "link_template is an https URL: a document stores no other link";
+    vi.mocked(setCodeRepoDocuments).mockRejectedValue(
+      new ApiError({ status: 400, code: "VALIDATION_ERROR", message: refusal }),
+    );
+    const { section, code } = mountWith(OFF);
+    await user.click(within(section()).getByRole("switch", { name: "Markdown files as documents" }));
+    await user.click(within(section()).getByLabelText("Link template"));
+    await user.paste("http://example.com/{path}");
+    await user.click(within(section()).getByRole("button", { name: "Save" }));
+
+    expect(await within(section()).findByRole("alert")).toHaveTextContent(refusal);
+    // What the person typed is still there, and Save can be pressed again.
+    expect(within(section()).getByRole("switch", { name: "Markdown files as documents" })).toBeChecked();
+    expect(within(section()).getByLabelText("Link template")).toHaveValue("http://example.com/{path}");
+    expect(within(section()).getByRole("button", { name: "Save" })).toBeEnabled();
+    expect(code.onDocumentsChanged).not.toHaveBeenCalled();
+    expect(screen.queryByRole("region", { name: "Documents" })).toBeNull();
+    // The next save clears the message while it runs.
+    vi.mocked(setCodeRepoDocuments).mockResolvedValue(stored({ link_template: "" }));
+    await user.clear(within(section()).getByLabelText("Link template"));
+    await user.click(within(section()).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(within(section()).queryByRole("alert")).toBeNull());
+  });
+
+  it("every control is off while a call runs", async () => {
+    const user = userEvent.setup();
+    let settle: (out: ReturnType<typeof stored>) => void = () => {};
+    vi.mocked(setCodeRepoDocuments).mockReturnValue(
+      new Promise((resolve) => {
+        settle = resolve;
+      }),
+    );
+    const { section } = mountWith(ON);
+    await user.clear(within(section()).getByLabelText("Link template"));
+    await user.click(within(section()).getByRole("button", { name: "Save" }));
+    expect(section()).toHaveAttribute("aria-busy", "true");
+    for (const control of [
+      within(section()).getByRole("switch"),
+      within(section()).getByLabelText("Paths"),
+      within(section()).getByLabelText("Link template"),
+      within(section()).getByRole("button", { name: "Save" }),
+    ])
+      expect(control).toBeDisabled();
+    settle(stored({ link_template: "" }));
+    await waitFor(() => expect(section()).not.toHaveAttribute("aria-busy"));
+    expect(within(section()).getByRole("switch")).toBeEnabled();
+    cleanup();
+    // Another write of the card is out: the same.
+    mount(
+      [branch({ my_status: "member", my_role: "admin", docs_namespace: "code-clickhouse", documents: ON })],
+      [],
+      "x",
+    );
+    expect(screen.getByRole("switch", { name: "Markdown files as documents" })).toBeDisabled();
+    expect(screen.getByLabelText("Paths")).toBeDisabled();
+  });
+
+  it("a stored save puts the focus on the switch", async () => {
+    const user = userEvent.setup();
+    vi.mocked(setCodeRepoDocuments).mockResolvedValue(stored({}));
+    const { section, code } = mountWith(OFF);
+    const toggle = within(section()).getByRole("switch", { name: "Markdown files as documents" });
+    await user.click(toggle);
+    await user.click(within(section()).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(code.onDocumentsChanged).toHaveBeenCalledOnce());
+    // Save is disabled on the clean form and cannot hold the focus it had.
+    expect(within(section()).getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(toggle).toHaveFocus();
+  });
+
+  it("a focus moved while the save runs stays where it is", async () => {
+    const user = userEvent.setup();
+    let settle: (out: ReturnType<typeof stored>) => void = () => {};
+    vi.mocked(setCodeRepoDocuments).mockReturnValue(
+      new Promise((resolve) => {
+        settle = resolve;
+      }),
+    );
+    const { section, code } = mountWith(OFF);
+    await user.click(within(section()).getByRole("switch", { name: "Markdown files as documents" }));
+    await user.click(within(section()).getByRole("button", { name: "Save" }));
+    expect(section()).toHaveAttribute("aria-busy", "true");
+    // Enabled while only the section saves.
+    const more = screen.getByRole("button", { name: "More actions for ClickHouse/ClickHouse" });
+    more.focus();
+    settle(stored({}));
+    await waitFor(() => expect(code.onDocumentsChanged).toHaveBeenCalledOnce());
+    await waitFor(() => expect(section()).not.toHaveAttribute("aria-busy"));
+    expect(more).toHaveFocus();
+  });
+
+  it("a server that does not serve the option shows no section", async () => {
+    const user = userEvent.setup();
+    // Its repository rows carry no `documents`.
+    mountWith(undefined);
+    await screen.findByText(/No documents yet/);
+    expect(screen.queryByRole("region", { name: "Markdown files as documents" })).toBeNull();
+    cleanup();
+    // The op answers as absent: the section leaves, with no error.
+    vi.mocked(setCodeRepoDocuments).mockRejectedValue(new ApiError({ status: 404, code: "NOT_FOUND" }));
+    const { section } = mountWith(OFF);
+    await user.click(within(section()).getByRole("switch", { name: "Markdown files as documents" }));
+    await user.click(within(section()).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Markdown files as documents" })).toBeNull());
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });
 
@@ -906,7 +1968,7 @@ describe("RepositoryCard — sources", () => {
     // A reader opens the source's details from its name.
     expect(within(group).getByRole("button", { name: "design-docs" })).toBeInTheDocument();
     cleanup();
-    mount([branch({ my_status: "member" })], []); // no docs namespace: no Sources facet
+    mount([branch({ my_status: "member", my_role: "viewer" })], []); // no docs namespace: no Sources facet
     expect(screen.queryByRole("group", { name: "Sources" })).toBeNull();
   });
 
@@ -952,12 +2014,21 @@ describe("RepositoryCard — sources", () => {
       within(menu)
         .getAllByRole("menuitem")
         .map((m) => m.textContent),
-    ).toEqual(["Check", "Sync now", "Push notifications", "Rotate credential", "Retire"]);
+    ).toEqual([
+      "Check",
+      "Edit items",
+      "Sync now",
+      "Push notifications",
+      "Rotate credential",
+      "Privacy and retention…",
+      "Retire",
+    ]);
   });
 });
 
 // Both facets offer their verbs on the rule the server gates the ops on (`canCallOn`):
-// Add a document and Remove need writer, every source verb needs admin.
+// readers check the documents, writers add documents and their own connected sources;
+// shared-source actions need admin.
 describe("RepositoryCard — who gets the Docs and Sources verbs", () => {
   afterEach(() => {
     useStore.setState({ whoami: null });
@@ -983,6 +2054,7 @@ describe("RepositoryCard — who gets the Docs and Sources verbs", () => {
     const docs = screen.getByRole("group", { name: "Docs" });
     await within(docs).findByText(/No documents yet/);
     const out = {
+      checkDocuments: within(docs).queryByRole("button", { name: "Check documents" }) !== null,
       addDocument: within(docs).queryByRole("button", { name: "Add a document" }) !== null,
       addSource: within(sources).queryByRole("button", { name: "Add a source" }) !== null,
       sourceMenu: within(sources).queryByRole("button", { name: "Actions for design-docs" }) !== null,
@@ -990,9 +2062,10 @@ describe("RepositoryCard — who gets the Docs and Sources verbs", () => {
     cleanup();
     return out;
   }
-  const none = { addDocument: false, addSource: false, sourceMenu: false };
-  const writer = { addDocument: true, addSource: false, sourceMenu: false };
-  const all = { addDocument: true, addSource: true, sourceMenu: true };
+  const none = { checkDocuments: false, addDocument: false, addSource: false, sourceMenu: false };
+  const reader = { ...none, checkDocuments: true };
+  const writer = { checkDocuments: true, addDocument: true, addSource: true, sourceMenu: false };
+  const all = { checkDocuments: true, addDocument: true, addSource: true, sourceMenu: true };
 
   it("auth off and an admin claim get every verb without a grant", async () => {
     expect(await verbs({ my_role: "" }, token(["PLATFORM_ADMIN"], ["local"]), true)).toEqual(all);
@@ -1005,13 +2078,14 @@ describe("RepositoryCard — who gets the Docs and Sources verbs", () => {
     vi.mocked(storedToken).mockReturnValue("a.b.c");
     const local = token(["PLATFORM_ADMIN"], ["local"]);
     expect(await verbs({ my_role: "" }, local, true)).toEqual(none);
-    expect(await verbs({ my_role: "writer" }, local, true)).toEqual(writer);
+    // A writer's own Add a source is a connected source, which needs a person signed in.
+    expect(await verbs({ my_role: "writer" }, local, true)).toEqual({ ...writer, addSource: false });
     expect(await verbs({ my_role: "admin" }, local, true)).toEqual(all);
   });
 
   it("an admin claim on a token that does not cover the namespace, or is held to a lower grant, gets none", async () => {
     expect(await verbs({ my_role: "" }, token(["ADMIN"], ["team-x"]))).toEqual(none);
-    expect(await verbs({ my_role: "viewer" }, token(["ADMIN"], ["code-clickhouse"]))).toEqual(none);
+    expect(await verbs({ my_role: "viewer" }, token(["ADMIN"], ["code-clickhouse"]))).toEqual(reader);
     expect(await verbs({ my_role: "writer" }, token(["ADMIN"], ["code-clickhouse"]))).toEqual(writer);
   });
 
@@ -1019,11 +2093,24 @@ describe("RepositoryCard — who gets the Docs and Sources verbs", () => {
     const flat = token(["WRITER"], ["team-x"]);
     expect(await verbs({ my_role: "admin" }, flat)).toEqual(all);
     expect(await verbs({ my_role: "writer" }, flat)).toEqual(writer);
-    expect(await verbs({ my_role: "viewer" }, flat)).toEqual(none);
+    expect(await verbs({ my_role: "viewer" }, flat)).toEqual(reader);
     expect(await verbs({ my_role: "" }, flat)).toEqual(none);
-    expect(await verbs({ my_role: "" }, token(["VIEWER"]))).toEqual(none);
+    expect(await verbs({ my_role: "" }, token(["VIEWER"]))).toEqual(reader);
     expect(await verbs({ my_role: "" }, null)).toEqual(none);
   });
+
+  it.each([{ is_service_account: true }, { org: "another-org" }])(
+    "does not offer connected-source Add to an ineligible principal (%j)",
+    async (over) => {
+      const principal = { ...token(["WRITER"]), ...over };
+      expect(await verbs({ my_role: "writer" }, principal)).toEqual({
+        checkDocuments: true,
+        addDocument: true,
+        addSource: false,
+        sourceMenu: false,
+      });
+    },
+  );
 
   it("a restricted namespace needs the grant and a token naming it, never a claim alone", async () => {
     const restricted = { classification: "restricted" as const };
@@ -1105,12 +2192,13 @@ describe("RepositoryCard: a failing tier", () => {
     expect(screen.queryByTestId("repo-tier-failures")).toBeNull();
   });
 
-  it("lists a dependency the tier cannot fetch with its fix, without making the branch failing", () => {
+  it("lists a dependency the tier cannot fetch with its modules and fix, without making the branch failing", () => {
     const note = {
       ...failing,
       tier: "go",
       state: "unavailable" as const,
       kind: "dependency_unavailable",
+      error: "svc: go mod download failed: terminal prompts disabled",
       fix: "Go modules the error names require a module this host cannot fetch.",
       failed_passes: 0,
       lag_commits: -1,
@@ -1119,7 +2207,75 @@ describe("RepositoryCard: a failing tier", () => {
     expect(branchHealth(b).state).not.toBe("warning");
     mount([b], []);
     const list = screen.getByTestId("repo-tier-failures");
-    expect(list).toHaveTextContent("master: dependency unavailable, since 5h ago");
+    expect(list).toHaveTextContent(
+      "master: dependency unavailable: svc: go mod download failed: terminal prompts disabled, since 5h ago",
+    );
     expect(list).toHaveTextContent("Fix: Go modules the error names require a module this host cannot fetch.");
+  });
+
+  const notBuilt = {
+    ...failing,
+    tier: "jvm",
+    state: "unavailable" as const,
+    kind: "jvm_not_built",
+    error: "./ (gradle: not built by this Loom version)",
+    fix: "No build root of this repository built, so its Java and Scala files get no compiler rows.",
+    failed_passes: 0,
+    lag_commits: -1,
+  };
+
+  it("names a JVM tree no build root built with the roots and reasons the note gives", async () => {
+    const b = branch({ tier_health: [notBuilt] });
+    expect(branchHealth(b).state).not.toBe("warning");
+    const { container } = mount([b], []);
+    const list = screen.getByTestId("repo-tier-failures");
+    expect(within(list).getByText("JVM compiler tier")).toBeInTheDocument();
+    expect(list).toHaveTextContent(
+      "master: no build root built: ./ (gradle: not built by this Loom version), since 5h ago",
+    );
+    expect(list).toHaveTextContent("Fix: No build root of this repository built");
+    expect(await axeViolations(container)).toEqual([]);
+  });
+
+  it("reads a note without text as the kind alone", () => {
+    mount([branch({ tier_health: [{ ...notBuilt, error: "" }] })], []);
+    expect(screen.getByTestId("repo-tier-failures")).toHaveTextContent("master: no build root built, since 5h ago");
+  });
+
+  const buildFailed = {
+    ...failing,
+    tier: "jvm",
+    kind: "jvm_build",
+    error: "jvm harness: a build failed — nothing written, the window retries",
+    error_line: "app: [ERROR] app/src/main/java/com/acme/App.java:[12,9] cannot find symbol",
+    fix: "The repository's build failed: the error names the root and the line of its build log that says why.",
+    failed_passes: 3,
+    lag_commits: -1,
+  };
+
+  it("names a failed JVM build's root and cause after the kind word", async () => {
+    const { container } = mount([branch({ tier_health: [buildFailed] })], []);
+    const list = screen.getByTestId("repo-tier-failures");
+    expect(list).toHaveTextContent(
+      "master: 3 failed passes (JVM build failed): app: [ERROR] app/src/main/java/com/acme/App.java:[12,9] cannot find symbol, first failed 5h ago",
+    );
+    expect(list).toHaveTextContent("Fix: The repository's build failed");
+    expect(await axeViolations(container)).toEqual([]);
+  });
+
+  it("reads a failure without an error line as the kind alone", () => {
+    const { error_line: _, ...older } = buildFailed;
+    mount([branch({ tier_health: [older, { ...buildFailed, tier: "go", kind: "module", error_line: "" }] })], []);
+    const list = screen.getByTestId("repo-tier-failures");
+    expect(list).toHaveTextContent("master: 3 failed passes (JVM build failed), first failed 5h ago");
+    expect(list).toHaveTextContent("master: 3 failed passes (module failed to build), first failed 5h ago");
+  });
+
+  it("names a partly built JVM tree with the roots the note gives", () => {
+    const note = { ...notBuilt, kind: "jvm_partly_built", error: "svc (maven: no Java or Scala in its default build)" };
+    mount([branch({ tier_health: [note] })], []);
+    expect(screen.getByTestId("repo-tier-failures")).toHaveTextContent(
+      "master: some sources not built: svc (maven: no Java or Scala in its default build), since 5h ago",
+    );
   });
 });

@@ -12,6 +12,7 @@ from server.core.errors import VectorInputTooLargeError
 from server.memory.api.models_search import MemorySearchInput, MemorySearchOutput, _MemorySearchHit
 from server.memory.app.ask import pool, retrieval_legs
 from server.memory.app.loom_search import fanout, repo_decisions
+from server.memory.app.loom_search.answer_first import Lead
 from server.memory.app.search import consistency, fallbacks
 
 
@@ -216,7 +217,7 @@ async def test_section_gather_preserves_typed_refusal(
     monkeypatch.setattr(fanout, "search_profile", _nothing)
     monkeypatch.setattr(fanout, "_conversation_leg", unavailable)
     monkeypatch.setattr(fanout, "tracker_leg", _nothing)
-    monkeypatch.setattr(fanout, "answer_first", lambda payload, *_a, **_k: payload)
+    monkeypatch.setattr(fanout, "answer_first", lambda *_a, **_k: Lead())
     kwargs = dict(
         org="org",
         namespace="home",
@@ -224,6 +225,7 @@ async def test_section_gather_preserves_typed_refusal(
         query="question",
         top_k=3,
         tags=[],
+        kinds_first=[],
         namespace_scope="this",
         recipe="",
         bodies="excerpt",

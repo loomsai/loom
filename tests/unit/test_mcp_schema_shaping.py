@@ -91,7 +91,7 @@ def test_shape_schema_strips_titles_and_identity_props() -> None:
         "required": ["query", "org", "namespace"],
         "title": "CodeSearchInput",
     }
-    out = _strip_org_from_input_schema(_shape_schema(schema))
+    out = _strip_org_from_input_schema(_shape_schema(schema), "code.search")
     # titles are per-turn listing noise (694 across the roster) — gone
     assert "title" not in str(out)
     # server-resolved attribution never reaches the LLM's surface...
@@ -100,3 +100,6 @@ def test_shape_schema_strips_titles_and_identity_props() -> None:
     # ...but namespace stays as the power-user override, just not required
     assert "namespace" in out["properties"]
     assert out["required"] == ["query"]
+    # a tracker op's namespace names a tracker index, which no default fills
+    tracker = _strip_org_from_input_schema(_shape_schema(schema), "tracker.item")
+    assert tracker["required"] == ["query", "namespace"]

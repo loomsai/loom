@@ -10,8 +10,8 @@ from typing import Any
 from server.core.ch import sequential_reads, set_query_tag
 from server.core.datetimes import to_naive_utc_second
 from server.core.diagnostics import private_work
+from server.knowledge.app import copy_freshness
 from server.knowledge.app.source_access import AccessEvidence, Admitted, ReadPlan
-from server.knowledge.domain.chunk_metadata import read_structure
 from server.memory.domain.corpus_synthesis import CorpusChunk
 from server.observability.genai import current_stage, llm_stage
 
@@ -121,6 +121,8 @@ class Corpus:
     chunks: list[CorpusChunk]
     documents: int
     proofs: Proofs
+    # Chunks the original hid, left out.
+    hidden_omitted: int = 0
 
 
 @dataclass(frozen=True)
@@ -141,10 +143,14 @@ class CheckedLLM:
 class _Document:
     chunks: list[CorpusChunk]
     mirrored: Admitted | None = None
+    hidden_omitted: int = 0
 
 
-async def _mirror(plan: ReadPlan, namespace: str, uri: str, model: str) -> _Document:
+async def _mirror(
+    plan: ReadPlan, namespace: str, uri: str, model: str, *, include_hidden: bool
+) -> _Document:
     from server.knowledge.app import source_documents
+    from server.knowledge.app.document_reads import corpus_chunk
 
     checked = await source_documents.get(plan, namespace, uri)
     if checked is None:
@@ -154,27 +160,31 @@ async def _mirror(plan: ReadPlan, namespace: str, uri: str, model: str) -> _Docu
         raise LostCorpus()
     if not chunks:
         return _Document([])
+    stored = (checked.row.namespace, checked.row.source_uri)
     out = []
+    omitted = 0
     for chunk in chunks:
         if (
             checked.row.org != plan.org
-            or _key(chunk.admitted) != (checked.row.namespace, checked.row.source_uri)
+            or _key(chunk.admitted) != stored
             or _identity(chunk.admitted) != _identity(checked.admitted)
         ):
             raise LostCorpus()
         row = chunk.row
-        meta = read_structure(row.get("chunk_metadata"))
+        if row["hidden"] and not include_hidden:  # a passage the original hid
+            omitted += 1
+            continue
         out.append(
-            CorpusChunk(
-                source_uri=uri,
-                idx=int(row["chunk_idx"]),
-                text=str(row.get("content") or ""),
-                section_path=meta.section_path,
-                revision=meta.revision,
-                locator=meta.locator,
+            corpus_chunk(
+                uri,
+                row["chunk_idx"],
+                row.get("content"),
+                row.get("chunk_metadata"),
+                str(row["hidden_reason"] or ""),
+                stored_at=stored,
             )
         )
-    return _Document(out, checked.admitted)
+    return _Document(out, checked.admitted, omitted)
 
 
 async def load(
@@ -182,10 +192,14 @@ async def load(
     namespace: str,
     source_uris: list[str],
     *,
-    ordinary_chunks: Callable[[str, str, str], Awaitable[list[CorpusChunk]]],
+    ordinary_chunks: Callable[[str, str, str], Awaitable[tuple[list[CorpusChunk], int]]],
     model: str,
+    include_hidden: bool = False,
 ) -> Corpus:
-    """Assemble whole copies for synthesis while keeping generic readers ordinary-only."""
+    """Assemble whole copies for synthesis while keeping generic readers ordinary-only.
+    `ordinary_chunks` answers a document's chunks and how many the original hid were
+    left out; a copy's hidden chunks are read only with `include_hidden`."""
+    # served: hidden_text.served
     from server.knowledge.store import documents
 
     set_query_tag("knowledge.mirror.synthesis_corpus")
@@ -196,15 +210,21 @@ async def load(
             if uri in by_uri:
                 selected.append(by_uri[uri])
                 continue
-            ordinary = await ordinary_chunks(plan.org, namespace, uri)
+            ordinary, omitted = await ordinary_chunks(plan.org, namespace, uri)
             if ordinary:
-                document = _Document(ordinary)
+                document = _Document(ordinary, hidden_omitted=omitted)
             # The existing resolver arbitrates heads, older builds and pending publications.
-            elif await documents.get_one(plan.org, namespace, uri) is not None:
-                document = _Document([])
+            # A withheld copy is not read: it goes to the mirrored leg as a missing one.
+            elif (
+                not await copy_freshness.hidden(plan.org, namespace, uri)
+                and await documents.get_one(plan.org, namespace, uri) is not None
+            ):
+                document = _Document([], hidden_omitted=omitted)
             else:
                 try:
-                    document = await _mirror(plan, namespace, uri, model)
+                    document = await _mirror(
+                        plan, namespace, uri, model, include_hidden=include_hidden
+                    )
                 except Exception:  # noqa: BLE001 — a conditional mirror failure cannot publish a partial corpus
                     plan.failed = True
                     document = _Document([])
@@ -222,4 +242,5 @@ async def load(
             [chunk for item in selected for chunk in item.chunks],
             sum(bool(item.chunks) for item in selected),
             proofs,
+            sum(item.hidden_omitted for item in selected),
         )

@@ -42,7 +42,7 @@ from typing import Any
 import httpx
 
 from server.clients import _http
-from server.core import webhooks
+from server.core import request_work, webhooks
 from server.llm import customer
 from server.memory.app.log_once import LogOnce
 from server.memory.domain.classify_endpoints import classify_refusal, classify_route
@@ -88,21 +88,24 @@ async def classify(
     # Outside the fail-open: a refused call is an error, not a kept type.
     who = await customer.require()
     try:
-        if via_gateway:
-            # The model client, never redirected (the URL is a namespace's): its hook refuses
-            # a host off the gateway, sends the identity headers only to the gateway's hosts,
-            # and reads a gateway's refusal of the call's identity (server/clients/_http.py).
-            resp = await _http.get_model_client().post(
-                endpoint,
-                json=body,
-                headers=customer.headers(who),
-                timeout=_timeout(),
-                follow_redirects=False,
-            )
-            resp.raise_for_status()
-            payload = resp.json()
-        else:
-            payload = await _post_vetted(endpoint, body, scope=(org, namespace))
+        # The classifier is a model call: its time is the request's provider wait.
+        with request_work.provider_wait():
+            if via_gateway:
+                # The model client, never redirected (the URL is a namespace's): its hook
+                # refuses a host off the gateway, sends the identity headers only to the
+                # gateway's hosts, and reads a gateway's refusal of the call's identity
+                # (server/clients/_http.py).
+                resp = await _http.get_model_client().post(
+                    endpoint,
+                    json=body,
+                    headers=customer.headers(who),
+                    timeout=_timeout(),
+                    follow_redirects=False,
+                )
+                resp.raise_for_status()
+                payload = resp.json()
+            else:
+                payload = await _post_vetted(endpoint, body, scope=(org, namespace))
     except _NotCalled:
         return ""  # noted and logged where it was refused
     except customer.HOLDS:
@@ -210,6 +213,7 @@ async def get_namespace_classify_config(
             params={"org": org, "ns": namespace},
         )
     except Exception as e:  # noqa: BLE001 — a failed config read means no classifier
+        _degradations.partial("classify", "caller_type_kept", e)
         log.warning("classify config lookup failed: %s", e)
         return "", ""
     if not row:

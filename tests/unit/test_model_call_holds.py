@@ -7,7 +7,7 @@ held alone: the other groups' vectors are kept."""
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -21,6 +21,11 @@ from server.settings import settings
 from server.workers import holds
 from tests.unit.clock_fake import ManualClock
 from tests.unit.switch_state import switch_off
+from tests.unit.test_code_embed_credentials import (
+    _gemini_bad_key,
+    _gemini_compatible_bad_key,
+    _status,
+)
 
 _REFUSED = {"gateway_status": 429, "gateway_code": "budget_exceeded"}
 
@@ -82,12 +87,13 @@ class _Stubs:
         candidates = sorted(live, key=lambda r: -r["version"])[: batch_size * 4]
         return [dict(r) for r in sorted(candidates, key=lambda r: r["created_at"])[:batch_size]]
 
-    async def insert(self, rows: list[dict[str, Any]], **_: Any) -> None:
+    async def insert(self, rows: list[dict[str, Any]], **_: Any) -> list[dict[str, Any]]:
         self.embedded.update(r["memory_key"] for r in rows if r["embedding_dim"] > 0)
         for row in rows:
             self.rows = [
                 dict(row) if old["memory_key"] == row["memory_key"] else old for old in self.rows
             ]
+        return rows
 
     async def writers(self, org: str, keys: Any, **_: Any) -> dict[Any, Any]:
         # a* were written by agent-a, b* by agent-b, into the shared namespace
@@ -213,7 +219,7 @@ class _Identities:
         live = [
             r
             for r in self.rows
-            if r["org"] not in set(params["off"])
+            if r["org"] not in set(params.get("off", []))
             and (r["org"], r["namespace"], r["user_id"]) not in held
         ]
         return sorted(live, key=lambda r: -r["n"])[: params["lim"]]
@@ -291,6 +297,70 @@ async def test_the_embedding_worker_holds_only_the_group_it_cannot_name(by_org) 
     assert "embed_retry_at" not in rows[1]
 
 
+class _RefusesAcme:
+    """An embedder the provider answers `refusal()` for acme's calls."""
+
+    model_name, dim = "text-embedding-3-small", 2
+
+    def __init__(self, refusal: Callable[[], Exception]) -> None:
+        self.refusal, self.acme_calls = refusal, 0
+
+    async def embed_many(self, texts: list[str]) -> list[list[float]]:
+        if customer.current() == "acme":
+            self.acme_calls += 1
+            raise self.refusal()
+        return [[0.5, 0.5] for _ in texts]
+
+
+def _two_orgs() -> list[dict[str, Any]]:
+    rows = [("acme", "k1"), ("acme", "k2"), ("acme", "k3"), ("beta", "k4")]
+    return [
+        {
+            "org": o,
+            "namespace": "n",
+            "memory_key": k,
+            "content_excerpt": k,
+            "agent": "a",
+            "user_id": "-",
+        }
+        for o, k in rows
+    ]
+
+
+@pytest.mark.parametrize(
+    ("refusal", "noted"),
+    [
+        (lambda: _status(401), "HTTP 401 invalid_api_key"),
+        (_gemini_bad_key, "HTTP 400 API_KEY_INVALID"),
+        (_gemini_compatible_bad_key, "HTTP 400 API_KEY_INVALID"),
+    ],
+)
+async def test_a_refused_key_holds_its_rows_with_one_call_and_no_attempt(
+    by_org, refusal, noted
+) -> None:
+    from server.memory.workers import embedding as w
+    from server.workers import pass_context
+
+    embedder, rows = _RefusesAcme(refusal), _two_orgs()
+    with pass_context.ensure_pass("embedding_worker") as ctx:
+        out = await w._embed_rows(embedder, rows)
+    assert out == [(None, w.HELD)] * 3 + [([0.5, 0.5], "")]  # beta's vector is kept
+    assert embedder.acme_calls == 1  # no per-row call after the batch's refusal
+    assert ctx.first() == ("embed:acme", "CredentialsRefused", noted)  # never the message
+    wait = timedelta(seconds=settings.inference_refusal_cooldown_seconds)
+    assert rows[0]["embed_retry_at"] > w.utc_now() + wait - timedelta(minutes=1)
+
+
+async def test_a_403_is_each_rows_failure_stored_without_the_message(by_org) -> None:
+    from server.memory.workers import embedding as w
+
+    embedder, rows = _RefusesAcme(lambda: _status(403)), _two_orgs()
+    out = await w._embed_rows(embedder, rows)
+    assert out == [(None, "HTTP 403 invalid_api_key")] * 3 + [([0.5, 0.5], "")]
+    assert embedder.acme_calls == 4  # the batch, then each row
+    assert "embed_retry_at" not in rows[0]
+
+
 def test_code_recovery_holds_only_the_group_it_cannot_name(by_org) -> None:
     from server.code.workers import embed_recovery as w
 
@@ -318,6 +388,7 @@ def test_code_recovery_holds_only_the_group_it_cannot_name(by_org) -> None:
             text_of=lambda r: r["text"],
             max_attempts=5,
             result=result,
+            refused=[],
         )
     )
     assert embedded == 1 and result.failed == 0 and result.switched_off == 1

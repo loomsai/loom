@@ -21,6 +21,7 @@ import pytest
 from server.code.domain.index import grep_sql
 from server.code.domain.index.grep_plan import GREP_FINAL_SETTINGS, content_predicate
 from server.code.domain.search_scope import build_scope
+from server.code.store.index.grep import _scan_predicate
 from tests.integration._resources import ch_client_from_env, unique_org
 
 CORPUS = [
@@ -125,6 +126,37 @@ def test_needles_return_exactly_what_the_exact_matcher_returns(
     assert matched >= 20
 
 
+@pytest.mark.parametrize("case_sensitive", [True, False])
+def test_literal_alternatives_match_the_union_of_exact_searches(
+    reader: Any, corpus: tuple[str, str], case_sensitive: bool
+) -> None:
+    org, ns = corpus
+    needles = ["gettOtals(", "setTotals(", "50% of", "a_b\\c", "CAFÉ", "café"]
+    cond, params = _scan_predicate(needles, regex=False, case_sensitive=case_sensitive)
+    params.update(org=org, ns=ns, limit=100, expected_patterns=needles)
+    position = "position" if case_sensitive else "positionCaseInsensitive"
+    expected = (
+        f"arrayExists(term -> {position}(content, term) > 0, {{expected_patterns:Array(String)}})"
+    )
+    for build in (grep_sql.grep_chunks_sql, grep_sql.grep_files_sql):
+        observed = _rows(reader, build(cond, "", ""), params)
+        assert observed
+        assert observed == _rows(reader, build(expected, "", ""), params)
+
+
+def test_large_literal_list_respects_scope_in_one_scan(
+    reader: Any, corpus: tuple[str, str]
+) -> None:
+    org, ns = corpus
+    needles = ["TODO"] + [f"{n:03d}" + "界" * 997 for n in range(253)] + ["setTotals("]
+    cond, params = _scan_predicate(needles, regex=False, case_sensitive=True)
+    assert len(params) > 1
+    params.update(org=org, ns=ns, limit=100, prefix="src/f1.cpp")
+    assert _rows(
+        reader, grep_sql.grep_files_sql(cond, "AND startsWith(path, {prefix:String})", ""), params
+    ) == [("src/f1.cpp", 1, 2, 1)]
+
+
 def test_search_like_guard_returns_exactly_what_the_exact_matcher_returns(
     reader: Any, corpus: tuple[str, str]
 ) -> None:
@@ -209,7 +241,11 @@ def test_a_case_insensitive_search_regex_still_prunes_on_the_text_index(
             "version",
         ],
     )
-    for pattern in ("checkStackSize", r"getTotals\(\)|checkStackSize"):
+    # The other alternative is in no row of the table. The primary key also keeps a
+    # granule of another part that spans this org's name, and the text index would keep
+    # that granule too if a row in it held the identifier, as the needles corpus of this
+    # file holds `getTotals()`.
+    for pattern in ("checkStackSize", r"dropStackGuard\(\)|checkStackSize"):
         cond, params = build_scope(pattern=pattern, regex=True).content_condition()
         params.update(org=org, ns=ns)
         sql = (
@@ -218,7 +254,9 @@ def test_a_case_insensitive_search_regex_still_prunes_on_the_text_index(
             f"{GREP_FINAL_SETTINGS}"
         )
         granules = _granules(reader, sql, params)
-        _, total = granules["pk"]
-        assert total >= 3, granules  # the match and the near misses sit apart
-        assert granules["text"] == (1, total), (pattern, cond, granules)
+        # The text index is asked about the granules the primary key kept, in every part
+        # read: the key leaves out other tenants' granules but the ones that span this org.
+        scoped, _ = granules["pk"]
+        assert scoped >= 3, granules  # the match and the near misses sit apart
+        assert granules["text"] == (1, scoped), (pattern, cond, granules)
         assert _rows(reader, sql, params) == [(f"src/f{match:05d}.cpp",)], pattern

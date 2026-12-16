@@ -6,18 +6,18 @@ retention policy and no kind.
 
 The first write a principal makes into an unregistered namespace inserts the registry row
 `namespace.register` would have written for it, with that op's defaults: owner = the token
-subject, or none when the name is already in use (`IdentityDirectory.in_use`), `kind =
-'bench'` when the name is under one of `namespace_bench_prefixes` (else `memory`),
-`retention_days = 0`. The row is the only write: no TTL clause is touched (a per-namespace
-retention is a clause in eight tables' TTL expressions, and setting one re-issues `MODIFY
-TTL` on all of them), no ALTER is issued, and no grant is written. An owner row is not
-elevation: the register op's admin grant for its caller would have made a writer an admin
-of every namespace it touched (`memory.unlock` open to writers; `grants.revoke` refusing
-to remove "the only admin"), and `resolve_my_namespaces` unions a wildcard token's grants,
-so a subject's searches fanned out across every namespace it had ever written to. The
-owner named on an auto-registered row may complete its registration with
-`namespace.register` while nobody else holds a live grant on it; nothing else changes for
-the writer.
+subject, or none when the name is already in use (`IdentityDirectory.in_use`) or the token
+is of another org (a platform admin's); `kind = 'bench'` when the name is under one of
+`namespace_bench_prefixes` (else `memory`); `retention_days = 0`. The row is the only
+write: no TTL clause is touched (a per-namespace retention is a clause in eight tables' TTL
+expressions, and setting one re-issues `MODIFY TTL` on all of them), no ALTER is issued,
+and no grant is written. An owner row is not elevation: the register op's admin grant for
+its caller would have made a writer an admin of every namespace it touched (`memory.unlock`
+open to writers; `grants.revoke` refusing to remove "the only admin"), and
+`resolve_my_namespaces` unions a wildcard token's grants, so a subject's searches fanned
+out across every namespace it had ever written to. The owner named on an auto-registered
+row may complete its registration with `namespace.register` while nobody else holds a live
+grant on it; nothing else changes for the writer.
 
 The row also opts into nothing an absent row did not: every column reader
 treats "no row" and the register defaults alike.
@@ -33,10 +33,13 @@ Postgres read under the Postgres authority); the hot path is a set lookup.
 from __future__ import annotations
 
 import logging
+import math
 from datetime import UTC, datetime
 from typing import Any, Final
 
+from server.core.logging_config import log_value
 from server.core.naming import reserved_for_sso
+from server.core.ttl_cache import TtlCache
 from server.identity.api.models import NamespaceRegisterInput
 from server.identity.app.directory import IdentityDirectory
 from server.identity.store.namespace_census import REQUEST_TRACES
@@ -45,8 +48,9 @@ from server.settings import settings
 
 log = logging.getLogger("loom.namespace_autoregister")
 
-_known: Final[set[tuple[str, str]]] = set()
-_MAX_CACHE = 200_000
+_known: Final[TtlCache[tuple[str, str], bool]] = TtlCache(
+    math.inf, name="identity.autoregistered", maxsize=200_000
+)
 
 AUTO_REGISTER_TAG = "auto-registered"
 # `updated_at`, the table's version column, of an auto-registered row. Aware: the
@@ -98,9 +102,7 @@ def should_autoregister(op: Operation, org: str | None, namespace: str | None) -
 
 
 def _remember(org: str, namespace: str) -> None:
-    if len(_known) >= _MAX_CACHE:
-        _known.clear()
-    _known.add((org, namespace))
+    _known.put((org, namespace), True)
 
 
 def forget_all() -> None:
@@ -115,9 +117,11 @@ async def ensure_registered(
     subject: str,
     op_name: str,
     ch: Any | None = None,
+    ownerless: bool = False,
 ) -> bool:
     """Insert the registry row for (org, namespace) if none exists. Returns
-    True when a row was inserted. Never raises."""
+    True when a row was inserted. Never raises. `ownerless`: the writer is not of
+    `org` (a platform admin of another org), so the row names no owner."""
     from server.auth.authz import identity_write
 
     if (org, namespace) in _known or reserved_for_sso(namespace):
@@ -148,14 +152,16 @@ async def ensure_registered(
         # A name that already holds state (data written with auth off, a grant) is not its
         # first writer's to own: the row names no owner, so only an admin completes it.
         # Identity's own directory: the gate's seam takes no `skip`.
-        in_use = await IdentityDirectory().in_use(org, namespace, ch=ch, skip=READ_TRACES)
+        ownerless = ownerless or await IdentityDirectory().in_use(
+            org, namespace, ch=ch, skip=READ_TRACES
+        )
         kind = classify_kind(namespace)
         now = datetime.now(UTC).replace(tzinfo=None, microsecond=0)
         row = registry_row(
             NamespaceRegisterInput(
                 org=org,
                 namespace=namespace,
-                owner_email="" if in_use else subject,
+                owner_email="" if ownerless else subject,
                 description=f"Auto-registered on first write ({op_name}) by {subject}.",
                 kind=None,  # classified by name (`classify_kind`), as `kind` above
                 tags=[AUTO_REGISTER_TAG] + (["bench"] if kind == "bench" else []),
@@ -166,8 +172,8 @@ async def ensure_registered(
         )
         # Both versions sit below any explicit row's (a register, a restriction), so an
         # explicit row wins under FINAL, even one another replica wrote a moment ago.
-        row["updated_at"] = OWNERLESS_ROW_VERSION if in_use else AUTO_ROW_VERSION
-        with identity_write():
+        row["updated_at"] = OWNERLESS_ROW_VERSION if ownerless else AUTO_ROW_VERSION
+        with identity_write(org):
             await ch.insert("loom.namespaces", [row])
         _remember(org, namespace)
         from server.identity.app.traffic_class_registry import note_registered
@@ -175,15 +181,20 @@ async def ensure_registered(
         note_registered(org, namespace, row)
         log.info(
             "namespace auto-registered: %s/%s kind=%s owner=%s via %s",
-            org,
-            namespace,
-            kind,
-            row["owner_email"] or "-",
-            op_name,
+            log_value(org),
+            log_value(namespace),
+            log_value(kind),
+            log_value(row["owner_email"] or "-"),
+            log_value(op_name),
         )
         return True
     except Exception as e:  # noqa: BLE001 — never fail the write it rides on
-        log.warning("namespace auto-register failed for %s/%s: %s", org, namespace, e)
+        log.warning(
+            "namespace auto-register failed for %s/%s: %s",
+            log_value(org),
+            log_value(namespace),
+            log_value(e),
+        )
         return False
 
 
@@ -200,4 +211,11 @@ async def maybe_autoregister(
     if not should_autoregister(op, org, namespace):
         return False
     assert org is not None and namespace is not None
-    return await ensure_registered(org, namespace, subject=str(auth.subject), op_name=op.name)
+    # A name in another org is that org's to own, not an outside writer's.
+    return await ensure_registered(
+        org,
+        namespace,
+        subject=str(auth.subject),
+        op_name=op.name,
+        ownerless=auth.org not in ("*", org),
+    )

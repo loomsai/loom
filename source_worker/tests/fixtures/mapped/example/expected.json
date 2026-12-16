@@ -1,0 +1,36 @@
+{
+  "documents": [
+    {
+      "id": "doc-0001",
+      "title": "Deploy runbook",
+      "text_sha256": "59e09232970059aaf531adf6871823a3556b086111fa33d1e61e0623d6136822",
+      "link": "https://docs.example.test/doc-0001",
+      "revision": "2026-03-01T10:00:00.000Z",
+      "modified_at": "2026-03-01T10:00:00.000Z"
+    },
+    {
+      "id": "doc-0002",
+      "title": "Paging policy",
+      "text_sha256": "",
+      "link": "https://docs.example.test/doc-0002",
+      "revision": "2026-03-02T11:30:00.000Z",
+      "modified_at": "2026-03-02T11:30:00.000Z"
+    },
+    {
+      "id": "doc-0003",
+      "title": "Capacity review",
+      "text_sha256": "",
+      "link": "https://docs.example.test/doc-0003",
+      "revision": "2026-03-03T09:15:00.000Z",
+      "modified_at": "2026-03-03T09:15:00.000Z"
+    },
+    {
+      "id": "doc-0004",
+      "title": "Release checklist",
+      "text_sha256": "",
+      "link": "https://docs.example.test/doc-0004",
+      "revision": "2026-03-04T09:00:00.000Z",
+      "modified_at": "2026-03-04T09:00:00.000Z"
+    }
+  ]
+}

@@ -241,7 +241,7 @@ async def _linked(monkeypatch: pytest.MonkeyPatch, tags: list[str], value: str) 
     cns = code_link_reads.code_namespace_for("acme", "personal-ann", tags)
     if not cns:
         return cns, []
-    files = code_link_pass.RepoReads("acme", cns)
+    files = code_link_pass.repo_reads("acme", cns)
 
     async def at(commit: str, path: str) -> Any:
         from server.code.app.memory_links import FileAt, file_definitions

@@ -13,9 +13,18 @@ spec:
   {{- with .Values.ingress.className }}
   ingressClassName: {{ . }}
   {{- end }}
-  {{- with .Values.ingress.tls }}
+  {{- $orgHost := .Values.orgHost | default dict }}
+  {{- $suffix := dig "suffix" "" $orgHost }}
+  {{- $orgTls := and $suffix (dig "tlsSecret" "" $orgHost) }}
+  {{- if or .Values.ingress.tls $orgTls }}
   tls:
+    {{- with .Values.ingress.tls }}
     {{- toYaml . | nindent 4 }}
+    {{- end }}
+    {{- if $orgTls }}
+    - hosts: [{{ printf "*.%s" $suffix | quote }}]
+      secretName: {{ $orgTls | quote }}
+    {{- end }}
   {{- end }}
   rules:
     {{- range .Values.ingress.hosts }}
@@ -33,5 +42,17 @@ spec:
                 port:
                   name: http
           {{- end }}
+    {{- end }}
+    {{- if $suffix }}
+    - host: {{ printf "*.%s" $suffix | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "loom.fullname" $ }}
+                port:
+                  name: http
     {{- end }}
 {{- end }}

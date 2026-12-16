@@ -7,6 +7,8 @@ from server.memory.api.models_lifecycle import (
     MemoryCopyToOutput,
     MemoryCrossPromoteInput,
     MemoryCrossPromoteOutput,
+    MemoryDefinitionsDisputesInput,
+    MemoryDefinitionsDisputesOutput,
     MemoryDefinitionsListInput,
     MemoryDefinitionsListOutput,
     MemoryDemoteInput,
@@ -23,10 +25,12 @@ from server.memory.api.models_lifecycle import (
     MemoryStackOutput,
 )
 from server.memory.app.copy_ops import handle_memory_copy_to, handle_memory_cross_promote
+from server.memory.app.definition_disputes import handle_memory_definitions_disputes
 from server.memory.app.definitions import handle_memory_definitions_list
 from server.memory.app.evidence_reads import handle_memory_evidence, handle_memory_provenance
 from server.memory.app.ops import handle_memory_reject
 from server.memory.app.promote import handle_memory_demote, handle_memory_promote
+from server.memory.app.read_receipts import records_receipts, stack_items
 from server.memory.app.served_reads import records_served, stack_keys
 from server.memory.app.stack import handle_memory_stack
 from server.operations.base import Operation, Role
@@ -65,6 +69,18 @@ memory_definitions_list = Operation(
     handler=handle_memory_definitions_list,
     idempotent=True,
     required_role=Role.ADMIN,
+    audit=False,
+)
+
+# A listing of current rows: it records no served read and writes nothing.
+memory_definitions_disputes = Operation(
+    name="memory.definitions.disputes",
+    maturity="experimental",
+    input_model=MemoryDefinitionsDisputesInput,
+    output_model=MemoryDefinitionsDisputesOutput,
+    handler=handle_memory_definitions_disputes,
+    idempotent=True,
+    required_role=Role.VIEWER,
     audit=False,
 )
 
@@ -132,7 +148,7 @@ memory_stack = Operation(
     maturity="experimental",
     input_model=MemoryStackInput,
     output_model=MemoryStackOutput,
-    handler=records_served(stack_keys)(handle_memory_stack),
+    handler=records_served(stack_keys)(records_receipts(stack_items)(handle_memory_stack)),
     idempotent=True,
     required_role=Role.VIEWER,
     audit=False,

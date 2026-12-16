@@ -465,8 +465,6 @@ def compile_breadth(leaf: BreadthWithin, ctx: CallContext) -> CompiledLeaf | Non
     where = " AND ".join([*common, pin])
     sql = (
         "SELECT uniqExact(k) AS n, "
-        "(SELECT count() FROM loom.memory FINAL WHERE org = {p_org:String} "
-        "AND namespace = {p_ns:String} AND tombstoned_at IS NULL) AS total, "
         f"(SELECT max(mirror_marked) FROM {ALL_EVENTS} WHERE "
         f"{history}) AS protected_history "
         f"FROM {EXPOSURES_TABLE} ARRAY JOIN returned_keys AS k WHERE {where}"

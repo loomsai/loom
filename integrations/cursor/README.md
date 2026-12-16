@@ -10,6 +10,22 @@ the hook is independent of both.
 
 ## Install
 
+`loom install --client cursor --record-sessions` (or a yes to its "Keep full session
+transcripts?" question on a terminal) registers this hook for you: it keeps the token in
+`~/.loom/config.json`, writes a wrapper,
+`~/.loom/code-hook/<version>/cursor/loom-session-hook.sh`, that sets `LOOM_BASE_URL`,
+`LOOM_NAMESPACE` (the token's one namespace) and the `loom` CLI's directory on `PATH`,
+then runs this hook from the bundle `loom` ships, and adds the wrapper to
+`~/.cursor/hooks.json` as a `sessionEnd` entry. It installs the capture with the code hook,
+so it needs Node 18 or newer on `PATH` and a passing hook self-test; when the code hook
+fails, it adds no capture. The steps by hand below need neither. Step 5 is still yours.
+`loom install --client cursor --no-record-sessions` takes the entry and the wrapper out,
+even when the code hook fails, and leaves the rest of `~/.cursor/hooks.json` as it is.
+`loom install --remove --client cursor` takes them out too, and also removes the MCP entry
+`loom install` wrote.
+
+For a custom setup, follow the steps by hand:
+
 1. Install the `loom` CLI from a Loom checkout (`pip install -e .`) or from
    git (`pip install "git+https://github.com/ClickHouse/loom@<release tag>"`),
    and make sure `python3` is on `PATH`.
@@ -30,9 +46,14 @@ the hook is independent of both.
 
 4. Give the hook its environment. Cursor passes its own environment to the
    hook, and an app started from the dock does not see your shell profile, so
-   keep the token in `~/.loom/token` (`loom init` and `loom mint-token --save`
-   write it there) and set the rest in a wrapper that `hooks.json` points at
-   instead:
+   sign in with `loom login`, or keep a token in `~/.loom/token` (`loom init`
+   and `loom mint-token --save` write it there), and set the rest in a wrapper
+   that `hooks.json` points at instead. `loom login`, and a run signed by its
+   session, need the Python SDK beside the CLI, which step 1 does not install:
+   `pip install clickhouse-loom` of the same release as the server package
+   (from a clone, `pip install ./sdk/python`). A stored sign-in signs a run
+   only for the server it signed in to, so the wrapper leaves `LOOM_BASE_URL`
+   out or sets it to that address:
 
    ```bash
    #!/usr/bin/env bash
@@ -44,16 +65,22 @@ the hook is independent of both.
    on the dashboard's Conversations page, or `conversation.set_logging`). Until then the
    server accepts the turns and stores none.
 
-| Variable                     | Default                 | Meaning                                                                                         |
-| ---------------------------- | ----------------------- | ----------------------------------------------------------------------------------------------- |
-| `LOOM_NAMESPACE`             | required                | namespace the thread is written to                                                              |
-| `LOOM_API_KEY`               | `~/.loom/token`         | the token; read by the CLI from the environment, never passed on the command line               |
-| `LOOM_BASE_URL`              | `http://localhost:7777` | Loom server                                                                                     |
-| `LOOM_AGENT`                 | `cursor`                | `agent` on the conversation rows                                                                |
-| `LOOM_BIN`                   | `loom`                  | the CLI to run                                                                                  |
-| `LOOM_CAPTURE_CONVERSATIONS` | `true`                  | `false` turns the hook into a no-op                                                             |
-| `LOOM_INGEST_MAX_BYTES`      | `16777216`              | a larger transcript is skipped, not truncated                                                   |
-| `LOOM_INGEST_TIMEOUT`        | `120`                   | seconds the CLI may run (needs `timeout` or `gtimeout`); keep it under the `hooks.json` timeout |
+| Variable                     | Default                 | Meaning                                                                                                                                                                                |
+| ---------------------------- | ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `LOOM_NAMESPACE`             | required                | namespace the thread is written to                                                                                                                                                     |
+| `LOOM_API_KEY`               | resolved by the command | the token, which `loom ingest-transcript` reads from this variable first, never from argv; unset, the command resolves it ([where it runs](../../docs/reference/cli.md#where-it-runs)) |
+| `LOOM_BASE_URL`              | resolved by the command | the Loom server, which `loom ingest-transcript` reads from this variable first; unset, the command resolves it (the same section)                                                      |
+| `LOOM_AGENT`                 | `cursor`                | `agent` on the conversation rows                                                                                                                                                       |
+| `LOOM_BIN`                   | `loom`                  | the CLI to run                                                                                                                                                                         |
+| `LOOM_CAPTURE_CONVERSATIONS` | `true`                  | `false` turns the hook into a no-op                                                                                                                                                    |
+| `LOOM_INGEST_MAX_BYTES`      | `16777216`              | a larger transcript is skipped, not truncated                                                                                                                                          |
+| `LOOM_INGEST_TIMEOUT`        | `120`                   | seconds the CLI may run (needs `timeout` or `gtimeout`); keep it under the `hooks.json` timeout                                                                                        |
+
+For every run, `loom` first loads the `.env` of the directory the hook is
+started in (or the file `LOOM_ENV_FILE` names; empty for none) into its
+environment, without replacing a variable already set, so a `LOOM_BASE_URL`,
+`LOOM_API_KEY` or `LOOM_API_KEY_FILE` in that file counts as set for the
+command, ahead of a stored `loom login` session.
 
 ## What Cursor sends, and what the hook reads
 
@@ -106,12 +133,19 @@ skipped with a message on stderr.
 - Diagnostics are one line on stderr prefixed `loom-cursor-hook:` and name no
   transcript text and no token.
 - Manual mode: `cursor-session-hook.sh <transcript>` ingests one file and
-  exits with the CLI's code (`2` configuration, `3` the transcript was
-  skipped, otherwise the CLI's).
+  exits with the CLI's code. `2` is a missing namespace, CLI or `python3`, a
+  `LOOM_INGEST_MAX_BYTES` or `LOOM_INGEST_TIMEOUT` that is not a whole
+  number, or the command's refusal of a run it finds no token for: the hook
+  takes no `--token`, so sign in with `loom login` or set `LOOM_API_KEY`.
+  `3` is a transcript that was skipped. `1` is a transcript the hook could
+  not read, a server that stopped answering part-way, a token that holds a
+  character outside printable ASCII, or a stored `loom login` session that
+  could not give a token. Any other code is the CLI's.
 
 ## Test
 
 `integrations/cursor/test.sh` runs the hook against a fake `loom` CLI and
 checks the reply, exit codes, thread ids, the turns handed over, the off
-switch, the size limit, the timeout, and that neither the token nor
-transcript text reaches argv or stderr.
+switch, the size limit, the timeout, that a run is handed to the CLI whatever
+token source the home holds, and that neither the token nor transcript text
+reaches argv or stderr.

@@ -10,7 +10,6 @@ embedder; each test stubs the rest it reaches.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import time
 from datetime import UTC, datetime
 from typing import Any
@@ -19,6 +18,8 @@ import pytest
 
 from server.core import pg
 from server.core.pg import PostgresUnavailableError
+from server.knowledge.domain.document_gate import DocumentAdmission
+from tests.unit.source_claims_fake import claims as claims  # the fixture
 
 
 def _content_sha256(text: str, title: str = "") -> str:
@@ -49,7 +50,14 @@ def stub_writes(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     from server.knowledge.store import documents as documents_repo
 
     async def fake_doc_insert(
-        row, *, over=0, retire_older=False, built_from="", chunked=False, ch=None
+        row,
+        *,
+        admission,
+        over=0,
+        retire_older=False,
+        built_from="",
+        chunked=False,
+        ch=None,
     ):
         captured["doc"], captured["chunked"] = row, chunked
 
@@ -447,10 +455,8 @@ async def test_a_refused_metadata_edit_forgets_the_datasets_it_carried(
     monkeypatch: pytest.MonkeyPatch, refusal: str
 ) -> None:
     """The edit carries the source's datasets to its new version under the source's
-    claim, which a text write does not take: refused at the commit, the carried copies
-    serve no committed version and go."""
-    from server.knowledge.api.models_knowledge import KnowledgeUpdateMetadataInput
-    from server.knowledge.app import datasets, ingest_run, writes
+    claim: refused at the commit, the carried copies serve no committed version and go."""
+    from server.knowledge.app import datasets, writes
     from server.knowledge.store import datasets as datasets_repo
     from server.knowledge.store import documents as documents_repo
     from server.knowledge.store.pg_documents import HeadMoved
@@ -468,13 +474,6 @@ async def test_a_refused_metadata_edit_forgets_the_datasets_it_carried(
     carried: list[int] = []
     forgotten: list[dict[str, Any]] = []
 
-    @contextlib.asynccontextmanager
-    async def claim(*a: Any) -> Any:
-        yield True
-
-    async def get_live(*a: Any, **kw: Any) -> Any:
-        return live
-
     async def carry(org: str, ns: str, uri: str, old: int, new: int) -> None:
         carried.append(new)
 
@@ -488,12 +487,9 @@ async def test_a_refused_metadata_edit_forgets_the_datasets_it_carried(
     async def forget(org: str, ns: str, uris: list[str], **kw: Any) -> None:
         forgotten.append(kw)
 
-    monkeypatch.setattr(ingest_run, "claim_source", claim)
-    monkeypatch.setattr(documents_repo, "get_one", get_live)
     monkeypatch.setattr(datasets, "carry", carry)
     monkeypatch.setattr(documents_repo, "insert_one", moved)
     monkeypatch.setattr(datasets_repo, "forget", forget)
-    edit = KnowledgeUpdateMetadataInput(org="o", namespace="n", source_uri="a.csv", title="T")
 
     expected = {
         "moved": HeadMoved,
@@ -501,8 +497,9 @@ async def test_a_refused_metadata_edit_forgets_the_datasets_it_carried(
         "cancel": asyncio.CancelledError,
     }[refusal]
     with pytest.raises(expected):
-        await writes._edit_ingested(edit, live, {"title": "T"})
-    assert len(carried) == 1 and carried[0] > live.version
+        edited = documents_repo.build_document_row(live, version=8, title="T")
+        await writes._carry_and_edit(live, edited, DocumentAdmission("o", "n"), rechunked=False)
+    assert carried == [8]
     assert forgotten == [{"only": carried[0]}]
 
 
@@ -636,8 +633,7 @@ async def test_a_metadata_edit_postgres_cannot_store_carries_no_dataset(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from server.core.errors import ValidationError
-    from server.knowledge.api.models_knowledge import KnowledgeUpdateMetadataInput
-    from server.knowledge.app import datasets, ingest_run, writes
+    from server.knowledge.app import datasets, writes
     from server.knowledge.store import documents as documents_repo
 
     live = documents_repo.DocumentRow(
@@ -652,23 +648,14 @@ async def test_a_metadata_edit_postgres_cannot_store_carries_no_dataset(
     )
     carried: list[int] = []
 
-    @contextlib.asynccontextmanager
-    async def claim(*a: Any) -> Any:
-        yield True
-
-    async def get_live(*a: Any, **kw: Any) -> Any:
-        return live
-
     async def carry(*a: Any) -> None:
         carried.append(1)
 
     monkeypatch.setattr(pg, "enabled", lambda: True)
-    monkeypatch.setattr(ingest_run, "claim_source", claim)
-    monkeypatch.setattr(documents_repo, "get_one", get_live)
     monkeypatch.setattr(datasets, "carry", carry)
-    edit = KnowledgeUpdateMetadataInput(org="o", namespace="n", source_uri="a\x00.csv", title="T")
     with pytest.raises(ValidationError):
-        await writes._edit_ingested(edit, live, {"title": "T"})
+        edited = documents_repo.build_document_row(live, version=8, title="T")
+        await writes._carry_and_edit(live, edited, DocumentAdmission("o", "n"), rechunked=False)
     assert carried == []
 
 
@@ -977,23 +964,23 @@ async def test_an_erased_writes_chunks_are_deleted_even_when_their_retirement_fa
     assert deleted == [[("docs/a.md", stub_writes["doc"]["version"])]]
 
 
-@pytest.mark.parametrize(("read_version", "over"), [(None, 5), (3, 3)])
+@pytest.mark.parametrize("read_version", [None, 5, 3])
 @pytest.mark.asyncio
-async def test_a_rewrite_commits_over_the_version_its_caller_read(
+async def test_a_rewrite_of_a_version_written_over_since_is_refused(
     monkeypatch: pytest.MonkeyPatch,
     stub_writes: dict[str, Any],
     read_version: int | None,
-    over: int,
 ) -> None:
-    """A reindex or a rechunk rewrites the content it read: its document row commits
-    over that version, not over the newer one the upsert's own read found, so under
-    the Postgres authority a write of the source since refuses it (`HeadMoved`) rather
-    than being replaced. Without one, the row commits over the version the upsert read."""
+    """A reindex or a rechunk rewrites the content it read: a write of the source since
+    (the head is 5, the caller read 3) refuses it under the source's claim, under either
+    authority, before anything is stored (`HeadMoved`), rather than being replaced.
+    Otherwise the row commits over the head read under the claim."""
     from server.knowledge.api.models_knowledge import KnowledgeUpsertInput
     from server.knowledge.app import writes as h
     from server.knowledge.store import chunks as knowledge_repo
     from server.knowledge.store import documents as documents_repo
     from server.knowledge.store.documents import DocumentRow
+    from server.knowledge.store.pg_documents import HeadMoved
 
     async def none(*a, **kw):
         return None
@@ -1027,8 +1014,13 @@ async def test_a_rewrite_commits_over_the_version_its_caller_read(
     rewrite = KnowledgeUpsertInput(
         org="o", namespace="ns", source_uri="kb://a", title="A", content="old text", tags=[]
     )
-    await h.handle_knowledge_upsert(rewrite, read_version=read_version)
-    assert seen["over"] == over
+    if read_version == 3:
+        with pytest.raises(HeadMoved):
+            await h.handle_knowledge_upsert(rewrite, read_version=read_version)
+        assert seen == {}
+    else:
+        await h.handle_knowledge_upsert(rewrite, read_version=read_version)
+        assert seen["over"] == 5
 
 
 @pytest.mark.asyncio
@@ -1066,7 +1058,7 @@ async def test_an_upsert_retires_older_chunks_even_when_its_count_saw_none(
 
     seen: dict[str, Any] = {}
 
-    async def insert_one(row, *, over=0, retire_older=False, built_from="", chunked=False, ch=None):
+    async def insert_one(row, *, over=0, retire_older=False, chunked=False, **_kw):
         seen["retire_older"], seen["chunked"] = retire_older, chunked
 
     monkeypatch.setattr(knowledge_repo, "find_doc_by_content_sha256", none)
@@ -1086,10 +1078,9 @@ async def test_an_upsert_retires_older_chunks_even_when_its_count_saw_none(
 async def test_an_add_and_a_bulk_add_commit_the_chunks_their_head_serves(
     monkeypatch: pytest.MonkeyPatch, stub_writes: dict[str, Any], postgres: bool, again: bool
 ) -> None:
-    """Both insert chunks at their row's version, which the head serves from then on.
-    Under the Postgres authority they retire the older versions, which search no longer
-    serves (a first write's too: a failed write may have left chunks); under the
-    ClickHouse one an add again keeps them, both served."""
+    """Both insert chunks at their row's version, which the head serves from then on,
+    and retire the older versions under either authority, so an address serves one
+    document (a first write's too: a failed write may have left chunks)."""
     from server.core import pg
     from server.knowledge.api.models_knowledge import KnowledgeAddInput, KnowledgeBulkAddInput
     from server.knowledge.app import writes
@@ -1133,5 +1124,4 @@ async def test_an_add_and_a_bulk_add_commit_the_chunks_their_head_serves(
             org="o", namespace="n", entries=[{"source_uri": "a.md", "content": "New."}]
         )
     )
-    retired = {"a.md"} if postgres else set()
-    assert [(s["chunked"], s["retire_older"]) for s in seen] == [(True, retired)] * 2
+    assert [(s["chunked"], s["retire_older"]) for s in seen] == [(True, {"a.md"})] * 2

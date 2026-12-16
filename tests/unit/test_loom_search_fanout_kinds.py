@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import re
+from types import SimpleNamespace
 
 import pytest
 
@@ -133,6 +134,61 @@ def test_a_failed_read_with_no_snapshot_narrows_nothing(monkeypatch: pytest.Monk
     assert asyncio.run(nk.kind_map(ORG)) == {}
 
 
+@pytest.mark.parametrize("warm", [False, True], ids=["cold", "warm"])
+def test_a_delete_counts_here_even_when_the_next_read_fails(
+    monkeypatch: pytest.MonkeyPatch, warm: bool
+) -> None:
+    import server.core.ch as ch
+
+    directory = _Directory()
+    directory.fail = True
+    monkeypatch.setattr(ch, "get_client", lambda: directory)
+    monkeypatch.setattr(nk, "_cache", {ORG: (float("inf"), nk.Directory(KINDS))} if warm else {})
+    nk.forget(ORG, "alice")
+    assert asyncio.run(nk.deleted(ORG)) == {"alice"}
+
+
+@pytest.mark.parametrize("warm", [False, True], ids=["cold", "after-the-ttl"])
+def test_a_read_under_way_when_a_namespace_is_deleted_caches_nothing(
+    monkeypatch: pytest.MonkeyPatch, warm: bool
+) -> None:
+    """`namespace.delete` forgets the snapshot while a read that started before its write
+    runs: that read's rows may predate the delete, so the next call reads again."""
+    import server.core.ch as ch
+
+    class _Racing(_Directory):
+        async def query_all(self, sql: str, params: dict[str, str]) -> list[dict[str, str]]:
+            rows = await super().query_all(sql, params)
+            nk.forget(ORG)
+            return rows
+
+    directory = _Racing()
+    clock = ManualClock(t=1000.0)
+    monkeypatch.setattr(ch, "get_client", lambda: directory)
+    monkeypatch.setattr(nk, "_cache", {ORG: (999.0, nk.Directory({}))} if warm else {})
+    monkeypatch.setattr(nk.time, "monotonic", clock.monotonic)
+    assert asyncio.run(nk.kind_map(ORG)) == KINDS
+    assert asyncio.run(nk.kind_map(ORG)) == KINDS
+    assert directory.reads == 2
+
+
+def test_the_directory_read_sees_a_delete_on_every_replica(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The read after `forget` may land on a replica that has not seen the delete yet."""
+    import server.core.ch as ch
+
+    seen: list[bool] = []
+
+    class _Replicas(_Directory):
+        async def query_all(self, sql: str, params: dict[str, str]) -> list[dict[str, str]]:
+            seen.append(ch.sequential_reads_active())
+            return await super().query_all(sql, params)
+
+    monkeypatch.setattr(ch, "get_client", _Replicas)
+    monkeypatch.setattr(nk, "_cache", {})
+    asyncio.run(nk.kind_map(ORG))
+    assert seen == [True]
+
+
 def test_every_all_mine_leg_and_the_tool_call_the_fanout_resolver() -> None:
     from server.knowledge.app import conversations
     from server.knowledge.app import knowledge_search as knowledge
@@ -228,8 +284,18 @@ def test_lean_drops_the_per_hit_bookkeeping() -> None:
 
 
 def test_conversations_section_carries_one_list() -> None:
-    src = inspect.getsource(loom_search_fanout.search_sections)
-    assert 'conv_dump.pop("hits", None)' in src
+    """The thread hits ride under `results` alone, whichever name the search's dump gives
+    them, and a failed leg answers its error with no hits."""
+    hit = {"conversation_id": "c", "content": "x"}
+    for name in ("results", "hits"):
+        dump = {name: [hit], "total": 1}
+        search = SimpleNamespace(model_dump=lambda dump=dump: dict(dump))
+        assert loom_search_fanout._conversations_section(search) == {
+            "results": [hit],
+            "total": 1,
+        }
+    failed = loom_search_fanout._conversations_section(RuntimeError("down"))
+    assert failed["results"] == [] and failed["error"]
 
 
 def test_a_fail_closed_kind_read_refuses_without_a_connection(

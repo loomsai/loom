@@ -1,9 +1,12 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Button } from "@clickhouse/click-ui/Button";
 import { TextField } from "@clickhouse/click-ui/TextField";
-import { LONG_CALL_MS, clearAgentMemories } from "../api";
+import { LONG_CALL_MS, clearAgentMemories, listMemories } from "../api";
 import { useIdentity } from "../lib/state";
 import { humanizeError } from "../lib/errorWords";
+import { knownUpstreamEdges } from "../lib/sharedReads";
+import { COUNT_KEYS, forgetAdds } from "../lib/upstream";
+import { useRestingOn } from "../lib/useRestingOn";
 import { toast } from "../components/Toast";
 import { Modal, ModalFooter } from "../components/ui/Modal";
 import { Alert } from "../components/ui";
@@ -16,6 +19,24 @@ export function ForgetMemoriesDialog({ agent, onClose }: { agent: string; onClos
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const ready = typed === agent && !busy;
+  // What rests on the rows this retires, counted over the agent's first keys: one more than
+  // are counted is read, so the count says "at least" when there are more.
+  const [keys, setKeys] = useState<string[]>([]);
+  useEffect(() => {
+    if (knownUpstreamEdges(identity) === false) return;
+    let live = true;
+    listMemories(identity, COUNT_KEYS + 1, { agent, fields: ["memory_key"] })
+      .then((r) => {
+        if (live) setKeys(r.entries.map((e) => e.memory_key));
+      })
+      .catch(() => {
+        /* nothing is said */
+      });
+    return () => {
+      live = false;
+    };
+  }, [identity, agent]);
+  const resting = useRestingOn(identity, keys);
 
   const submit = async () => {
     if (!ready) return;
@@ -47,6 +68,7 @@ export function ForgetMemoriesDialog({ agent, onClose }: { agent: string; onClos
             <span className="font-mono text-text">{identity.namespace}</span>. Locked memories stay. Deleted memories
             can be restored for 14 days from Memories → Recently deleted.
           </p>
+          {resting && <p className="text-sm">{forgetAdds(resting.n, resting.atLeast)}</p>}
           <TextField id="forget-confirm" label={`Type ${agent} to confirm`} value={typed} onChange={setTyped} />
           {error && <Alert role="alert" state="danger" text={error} />}
         </div>

@@ -3,7 +3,6 @@ whole-table readings ride along from a slow one."""
 
 from __future__ import annotations
 
-import inspect
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +30,7 @@ class _Client:
 
 
 def test_fast_probe_merges_the_cached_invariants(monkeypatch: pytest.MonkeyPatch) -> None:
-    fast = _Client([(643122, 5, 0, 139644, 1764375, 0.0)])
+    fast = _Client([(643122, 5, 0, 1_700_000_000, 139644, 1764375, 0.0)])
     monkeypatch.setattr(otel_probes, "_probe_client", lambda: fast)
     monkeypatch.setattr(
         otel_probes,
@@ -46,12 +45,18 @@ def test_fast_probe_merges_the_cached_invariants(monkeypatch: pytest.MonkeyPatch
     out = otel_probes._probe_state()
     # The mutation level rides the census clock too.
     assert out["mutations_pending"] == 2
-    assert out["vectors_total"] == 643122 and out["usearch_adds_total"] == 1764375
+    assert out["vectors_stored_rows"] == 643122 and out["usearch_adds_total"] == 1764375
     # The vector table's patch-part count rides the fast probe.
     assert out["memory_embeddings_patch_parts"] == 5
+    # The audit verifier's oldest open window rides the one statement.
+    assert out["audit_verify_open_since"] == 1_700_000_000
+    assert "event_type = 'audit.verify_progress'" in fast.queries[0]
     assert "startsWith(name, 'patch')" in fast.queries[0]
     assert out["embed_pending"] == 3 and out["orphan_vectors"] == 1
     sql = fast.queries[0]
+    # Every process runs it twice a minute: it counts no table, and reads the vector
+    # table's rows from its parts' metadata.
+    assert "FROM loom.memory_embeddings" not in sql and "sumIf(rows," in sql
     # The fast statement carries none of the whole-table readings…
     for whole_table in (
         "AS embed_pending",
@@ -65,76 +70,55 @@ def test_fast_probe_merges_the_cached_invariants(monkeypatch: pytest.MonkeyPatch
     assert "position(query" not in sql
 
 
-def test_invariants_refresh_once_per_ttl(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_census_levels_refresh_once_per_ttl(monkeypatch: pytest.MonkeyPatch) -> None:
+    from server.observability import integrity_census
     from server.settings import settings
+    from server.workers import leader
 
     calls: list[int] = []
 
-    def _probe() -> dict[str, Any]:
+    def _levels() -> dict[str, Any]:
         calls.append(1)
-        return {"embed_pending": len(calls), "divergent_entities": 0, "orphan_vectors": 0}
+        return {"mutations_pending": len(calls)}
 
-    monkeypatch.setattr(otel_probes, "_probe_invariants", _probe)
+    monkeypatch.setattr(otel_probes, "_probe_levels", _levels)
+    monkeypatch.setattr(otel_probes, "_probe_client", lambda: None)
+    monkeypatch.setattr(integrity_census, "step_when_due", lambda _client: None)
     monkeypatch.setattr(settings, "otel_invariants_probe_s", 900)
-    monkeypatch.setattr(otel_probes, "_INVARIANTS_CACHE", {"at": 0.0, "value": None})
+    monkeypatch.setattr(otel_probes, "_LEVELS_CACHE", {"at": 0.0, "value": None})
     # The census is read where the supervisor lease is held.
-    from server.workers import leader
-
     monkeypatch.setattr(leader, "_CURRENT", _lease(True))
     clock = {"t": 1000.0}
     monkeypatch.setattr(otel_probes.time, "monotonic", lambda: clock["t"])
 
-    assert otel_probes._probe_invariants_cached()["embed_pending"] == 1
+    assert otel_probes._probe_invariants_cached()["mutations_pending"] == 1
     clock["t"] += 100
-    assert otel_probes._probe_invariants_cached()["embed_pending"] == 1  # within the TTL: cached
+    assert otel_probes._probe_invariants_cached()["mutations_pending"] == 1  # cached
     clock["t"] += 900
-    assert otel_probes._probe_invariants_cached()["embed_pending"] == 2  # TTL lapsed: refreshed
+    assert otel_probes._probe_invariants_cached()["mutations_pending"] == 2  # TTL lapsed
     assert len(calls) == 2
 
 
-def test_invariants_statement_is_the_whole_table_half() -> None:
-    src = otel_probes._invariants_sql()
-    for key in (
-        "AS mutations_pending",
-        "AS embed_pending",
-        "AS divergent_entities",
-        "AS orphan_vectors",
-        "AS orphan_entity_vectors",
-        "AS orphan_graph_namespaces",
-        "AS live_ns_unregistered",
-        "AS live_rows_unregistered",
-        "AS dim0_with_vector",
-        "AS tombstone_status_drift",
-        "AS active_past_valid_to",
-        "AS high_with_embedding",
-    ):
-        assert key in src
-    assert "_probe_client()" in inspect.getsource(otel_probes._probe_invariants)
-    # One FINAL pass per table, each read once (no layer re-reads).
-    for table in ("memory", "memory_embeddings", "entity_vectors"):
-        assert src.count(f"FROM loom.{table} FINAL") == 1, table
-    assert "split_intersecting_parts_ranges_into_layers_final = 0" in src
-    assert "split_intersecting_parts_ranges_into_layers_final = 0" in otel_probes._CODE_COUNTS_SQL
+def test_the_levels_statement_reads_no_data_table() -> None:
+    sql = otel_probes._LEVELS_SQL
+    assert "AS mutations_pending" in sql and "AS graph_facts_unlinked" in sql
+    assert "FROM system.mutations" in sql and "worker = 'graph_relink'" in sql
+    assert "FROM loom.memory" not in sql
 
 
 def test_census_clocks_default_to_an_hour() -> None:
+    from server.observability import integrity_census
     from server.settings.catalog import ObservabilitySettings
 
     fields = ObservabilitySettings.model_fields
     assert fields["otel_invariants_probe_s"].default == 3600
-    assert fields["otel_code_counts_cache_s"].default == 3600
-    assert fields["otel_retention_census_s"].default == 3600
+    assert fields["otel_invariants_step_s"].default == 30
     # Under FINAL the length() -> size-subcolumn rewrite does not happen: the
-    # censuses name the subcolumn, or they read every vector and every value.
-    assert "embedding.size0" in otel_probes._invariants_sql()
-    assert "length(embedding) >" not in otel_probes._invariants_sql()
-    assert "value.size < 25" in otel_probes._RETENTION_SQL
-    assert "split_intersecting_parts_ranges_into_layers_final = 0" in otel_probes._RETENTION_SQL
+    # census names the subcolumn, or it reads every vector and every value.
+    sql = integrity_census.slice_sql("", bounded_below=False, bounded_above=False)
+    assert "embedding.size0" in sql and "length(embedding) >" not in sql
+    assert "split_intersecting_parts_ranges_into_layers_final = 0" in sql
     assert fields["otel_census_scope"].default == "leader"
-    # The invariant SQL still sits after the fast statement's last level so the
-    # integrity tests' source slices keep covering both joins.
-    text = OTEL.read_text()
-    assert text.index("AS mutations_pending") < text.index("AS divergent_entities")
 
 
 # A whole-table census is read by the process that holds the
@@ -148,15 +132,18 @@ def _lease(held: bool) -> Any:
 
 
 def test_census_probes_skip_where_the_lease_is_not_held(monkeypatch: pytest.MonkeyPatch) -> None:
+    from server.observability import integrity_census
     from server.settings import settings
     from server.workers import leader
 
     monkeypatch.setattr(settings, "otel_census_scope", "leader")
     calls: list[str] = []
     monkeypatch.setattr(
-        otel_probes, "_probe_invariants", lambda: calls.append("inv") or {"orphan_vectors": 0}
+        otel_probes, "_probe_levels", lambda: calls.append("inv") or {"mutations_pending": 0}
     )
-    monkeypatch.setattr(otel_probes, "_INVARIANTS_CACHE", {"at": 0.0, "value": None})
+    monkeypatch.setattr(otel_probes, "_probe_client", lambda: None)
+    monkeypatch.setattr(integrity_census, "step_when_due", lambda _client: None)
+    monkeypatch.setattr(otel_probes, "_LEVELS_CACHE", {"at": 0.0, "value": None})
 
     def _code() -> dict[str, Any]:
         calls.append("code")
@@ -174,9 +161,16 @@ def test_census_probes_skip_where_the_lease_is_not_held(monkeypatch: pytest.Monk
     assert calls == []
     # The lease holder reads the census.
     monkeypatch.setattr(leader, "_CURRENT", _lease(True))
-    assert otel_probes._probe_invariants_cached() == {"orphan_vectors": 0}
+    assert otel_probes._probe_invariants_cached() == {"mutations_pending": 0}
     assert wrapped() == {"symbols": []}
     assert calls == ["inv", "code"]
+    # Losing the lease drops the cached levels and what the process held of the walk,
+    # so a later lease reads the walk from its stored row.
+    integrity_census._HELD.text = "held"
+    monkeypatch.setattr(leader, "_CURRENT", _lease(False))
+    assert otel_probes._probe_invariants_cached() == {}
+    assert otel_probes._LEVELS_CACHE["value"] is None
+    assert integrity_census._HELD == integrity_census._Held()
 
 
 def test_census_scope_process_keeps_every_process_reading(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -192,13 +186,7 @@ def test_census_scope_process_keeps_every_process_reading(monkeypatch: pytest.Mo
 def test_state_gauge_probes_wrap_the_censuses_and_not_the_fast_probe() -> None:
     probes = otel_probes._state_gauge_probes()
     assert probes["ch_probe"] is otel_probes._probe_state  # per-replica counters: every process
-    for name in (
-        "code_probe",
-        "retention_probe",
-        "agent_labels_probe",
-        "storage_probe",
-        "agent_trusts_probe",
-    ):
+    for name in ("code_probe", "storage_probe", "agent_trusts_probe"):
         assert getattr(probes[name], "__wrapped__", None) is not None, name
 
 
@@ -343,3 +331,33 @@ def test_a_failed_census_keeps_its_last_reading(monkeypatch: pytest.MonkeyPatch)
     cache._refresh()
     cache._refresh()  # the probe fails: the holder's last reading stands
     assert _observed(cache, "agent_trust_agents") == [3.0]
+
+
+def test_the_audit_verify_lag_reads_the_durable_progress(monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    from server.observability import metrics_gauges
+    from server.settings import settings
+
+    class _Cache:
+        def __init__(self, data: object) -> None:
+            self.data = data
+
+        def get(self) -> object:
+            return self.data
+
+    monkeypatch.setattr(settings, "audit_verifier_enabled", True)
+    since = time.time() - 5000
+    (lag,) = metrics_gauges._audit_verify_lag_reading(_Cache({"audit_verify_open_since": since}))(
+        None
+    )
+    assert 5000 <= lag.value < 5100
+    # No progress row: the seconds since this process started.
+    (lag,) = metrics_gauges._audit_verify_lag_reading(_Cache({"audit_verify_open_since": 0}))(None)
+    assert abs(lag.value - (time.time() - metrics_gauges._PROCESS_STARTED)) < 5
+    assert metrics_gauges._audit_verify_lag_reading(_Cache(None))(None) == []
+    monkeypatch.setattr(settings, "audit_verifier_enabled", False)
+    assert (
+        metrics_gauges._audit_verify_lag_reading(_Cache({"audit_verify_open_since": since}))(None)
+        == []
+    )

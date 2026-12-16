@@ -88,11 +88,10 @@ async def _warn_on_stranded_namespaces(ch: Any, org: str, namespace: str) -> Non
         shown += f", … (+{n - len(sample)} more)"
     log.warning(
         "auth is disabled and LOOM_DEFAULT_NAMESPACE=%s, but org %r has %d "
-        "other namespace(s): %s. The dashboard can only reach %s — data in the "
-        "others stays queryable via SDK/MCP but is invisible in the dashboard, and a "
-        "later auth-enabled migration sees it as ownerless. Point "
-        "LOOM_DEFAULT_NAMESPACE at the one you meant, or enable auth to reach "
-        "them all.",
+        "other namespace(s): %s. A call that names no namespace lands in %s, and the "
+        "dashboard lists only the others the single user holds a grant on — data in "
+        "the rest stays queryable via SDK/MCP, and a later auth-enabled migration "
+        "sees it as ownerless. Point LOOM_DEFAULT_NAMESPACE at the one you meant.",
         namespace,
         org,
         n,

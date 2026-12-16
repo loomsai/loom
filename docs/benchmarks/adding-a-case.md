@@ -86,7 +86,9 @@ A brief under `bench/skill_eval/tasks/` has front matter (`task`, `namespace`, `
 will be audited. The same body is a `claude plugin eval` case at
 `integrations/claude-code-plugin/evals/loom-memory/<task>/prompt.md`, byte-identical after
 the front matter. `tests/unit/test_skill_eval.py` checks all three rules and pins the task
-list, so a new task also updates that test. See [skill eval](./skill-eval.md).
+list, so a new task also updates that test. A brief with `grade: calls` is graded by a
+Codex session's calls and reply instead: it names its session and rules in its front
+matter, says nothing of an audit and has no plugin eval case. See [skill eval](./skill-eval.md).
 
 ## Wire in a new dataset
 
@@ -118,6 +120,7 @@ Every harness follows this shape:
 | Throwaway, registered namespaces  | `register_bench_namespace` + `remember_bench_namespace` before the first write, the work inside `erase_on_exit`, and a `--keep-namespaces` flag (`bench/bench_namespaces.py`)                                                                                                   |
 | Pinned scope                      | Send `namespace_scope: "this"` on reads                                                                                                                                                                                                                                         |
 | Judged? Use the shared gate       | `add_gate_arguments(parser)` for `--repeats`, `--gate*`, `--credit`, `--judge-calibration`; `gate_from_args` for the verdict; pin reader and judge models and warn on overrides. `tests/unit/test_bench_gate_help_renders.py` shows why a bare `%` in help text breaks `--help` |
+| Paired? Pass the gate its inputs  | Pass `gate_from_args` the planned items as `expected` and a failure receipt for each broken item (`broken_a`, `broken_b`); print `printed_lines`; report over the result's `keys`; print no accuracy in a withheld comparison ([run health](./methodology.md#run-health))       |
 | Record the instrument             | Embedder, LLM, provider and `build_commit` from `/v1/health` beside the numbers (see `quality.py` `run_metadata`)                                                                                                                                                               |
 | Report failures apart from misses | Count and print request errors; do not score them as misses                                                                                                                                                                                                                     |
 | Paired comparisons                | Per-item deltas through `paired_bootstrap` with a cluster key; ship on the lower bound                                                                                                                                                                                          |

@@ -6,8 +6,10 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from server import boot
+from server.core.ch import sequential_reads_active
 from server.insights.app import provider_barrier
 from server.insights.store import provider_configuration, provider_lock
+from tests.unit.lifespan_calls import lifespan_calls
 
 
 @pytest.fixture
@@ -20,8 +22,9 @@ def setup(monkeypatch):
     events = []
 
     @asynccontextmanager
-    async def lock(*, wait_s=5):
+    async def lock(*, wait_s=5, on_wait=None):
         assert wait_s == boot.settings.boot_migrate_lease_wait_s
+        assert on_wait is boot._boot_waits_on
         events.append("lock")
         owned.append(True)
         try:
@@ -37,7 +40,12 @@ def setup(monkeypatch):
     )
     client.events = events
     rows = AsyncMock(return_value=[])
-    monkeypatch.setattr(provider_configuration, "configurations", rows)
+
+    async def configurations(*, ch):
+        assert sequential_reads_active()
+        return await rows(ch=ch)
+
+    monkeypatch.setattr(provider_configuration, "configurations", configurations)
     execute = Mock(return_value=0)
     monkeypatch.setattr(boot, "run_boot_migrations_if_enabled", execute)
     return client, migration, pending, rows, execute, owned
@@ -45,7 +53,8 @@ def setup(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_migrations_run_under_the_migrate_lease_alone_after_enrolling(setup):
-    """A replica killed mid-migration must not leave the provider lock held."""
+    """A replica killed mid-migration must not leave the provider lock held. It enrolls
+    before the lock, so a boot killed while holding it leaves a provably stopped holder."""
     client, migrate, pending, _, execute, owned = setup
 
     def run(*args, **kwargs):
@@ -66,8 +75,10 @@ async def test_pending_rebuild_never_runs_boot_ddl(setup, missing):
     rows.return_value = [{"state": "rebuilding"}]
     pending.return_value = missing
     if missing:
-        with pytest.raises(RuntimeError, match="Finish the provider rebuild"):
+        with pytest.raises(RuntimeError, match="A model change is pending"):
             await boot.run_fenced_boot_migrations(client, migrate, enabled=True, pending=pending)
+        # Refused before enrolling: no participant blocks the drain the refusal asks for.
+        assert client.events == []
     else:
         assert (
             await boot.run_fenced_boot_migrations(client, migrate, enabled=True, pending=pending)
@@ -174,3 +185,62 @@ async def test_a_lock_still_missed_after_the_wait_fails_the_start(setup, monkeyp
         await boot.run_fenced_boot_migrations(client, migrate, enabled=True, pending=pending)
     pending.assert_called_once()
     execute.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_change_saved_between_the_checks_still_refuses_under_the_lock(setup):
+    client, migrate, pending, rows, execute, _ = setup
+    rows.side_effect = [[], [{"state": "queued"}]]
+    with pytest.raises(RuntimeError, match="A model change is pending"):
+        await boot.run_fenced_boot_migrations(client, migrate, enabled=True, pending=pending)
+    assert client.events == ["enrolled", "lock"]
+    execute.assert_not_called()
+
+
+def test_the_lifespan_applies_the_postgres_files_before_the_fenced_ones() -> None:
+    """Under Postgres the fence is a row of `loom.leases`, which a Postgres file creates;
+    the storage authority's check reads what both stores' files set up."""
+    wanted = [
+        "boot.start_postgres",
+        "boot.run_fenced_boot_migrations",
+        "boot.require_storage_authority",
+    ]
+    assert [c for c in lifespan_calls() if c in wanted] == wanted
+
+
+@pytest.mark.asyncio
+async def test_under_postgres_the_boot_checks_the_deployment_before_its_files(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Postgres that is not the deployment ClickHouse records is refused before its
+    files apply and before the provider configuration lock, a row in it, is taken."""
+    from server.core import pg, pg_profile
+
+    calls: list[object] = []
+    ch = object()
+
+    async def check(client: object) -> None:
+        calls.append(("checked", client))
+
+    async def start() -> list[str]:
+        calls.append("started")
+        return []
+
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    monkeypatch.setattr(pg_profile, "check_recorded_deployment", check)
+    monkeypatch.setattr(pg_profile, "start", start)
+    monkeypatch.setattr(boot, "SKIPPED_PG_MIGRATIONS", ())
+    await boot.start_postgres(ch)
+    assert calls == [("checked", ch), "started"]
+
+    async def refuse(client: object) -> None:
+        raise pg.AuthorityMismatch("another deployment")
+
+    calls.clear()
+    monkeypatch.setattr(pg_profile, "check_recorded_deployment", refuse)
+    with pytest.raises(pg.AuthorityMismatch):
+        await boot.start_postgres(ch)
+    assert calls == []
+    monkeypatch.setattr(pg, "enabled", lambda: False)
+    await boot.start_postgres(ch)  # ClickHouse-only: neither step
+    assert calls == []

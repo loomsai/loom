@@ -2,8 +2,9 @@ import { type DragEvent, type ReactNode, useState } from "react";
 import { DRAG_TYPE } from "../../lib/useDragHold";
 
 /**
- * DropZone — a dashed area files can be dropped on, around the control that picks them
- * (Click UI has no drop target). The zone is no button: the picker inside is how a keyboard
+ * DropZone — a dashed area files can be dropped on, around the control that picks them.
+ * Not Click UI's FileUpload, which brings its own picker; `.drop-zone` draws FileUpload's
+ * area around this one. The zone is no button: the picker inside is how a keyboard
  * or a touch screen picks files. While `busy` (a file on its way) it shows no target and the
  * cursor says no drop, so the browser fires no drop, and one that comes anyway is not handed on.
  * A document or a collection the page moves by dragging (`DRAG_TYPE`) is no file: the zone
@@ -41,7 +42,8 @@ export function DropZone({
         setOver(false);
         if (!busy) onDrop(e);
       }}
-      className={`rounded-md border border-dashed ${over ? "border-accent bg-accent-soft" : "border-border-strong"} ${className}`}
+      data-over={over || undefined}
+      className={`drop-zone ${className}`}
     >
       {children}
     </div>

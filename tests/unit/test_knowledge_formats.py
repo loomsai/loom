@@ -21,7 +21,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from loom_extractor import service
-from server.core.document_formats import format_of
+from server.core.document_formats import SERVER_FORMATS, format_of
 from server.knowledge.api.models_knowledge import KnowledgeFormatsInput
 from server.knowledge.app import extractors
 from server.knowledge.app.ingest import handle_knowledge_formats
@@ -103,12 +103,14 @@ async def test_each_format_says_its_names_and_whether_an_extractor_serves_it(
     )
 
 
-async def test_with_no_extractor_configured_nothing_is_available(
+async def test_with_no_extractor_configured_only_the_servers_own_formats_are_available(
     hosts: _Hosts, settings_override: Any
 ) -> None:
     settings_override(document_extractor_url="")
     out = await handle_knowledge_formats(_input())
-    assert out.formats and all(f.available is False for f in out.formats)
+    own = {f.format: f.available for f in out.formats if f.format in SERVER_FORMATS}
+    assert own == dict.fromkeys(SERVER_FORMATS, True)
+    assert all(f.available is False for f in out.formats if f.format not in SERVER_FORMATS)
 
 
 async def test_a_slow_service_costs_the_listing_its_bound_and_declares_nothing(

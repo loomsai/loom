@@ -1,0 +1,123 @@
+[
+  {
+    "name": "get-page",
+    "inputSchema": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "title": {
+          "type": "string",
+          "description": "Wiki page title"
+        },
+        "content": {
+          "default": "source",
+          "description": "Type of content to return",
+          "type": "string",
+          "enum": ["source", "html", "none"]
+        },
+        "metadata": {
+          "default": false,
+          "description": "Whether to include metadata (page ID, revision info, size, section outline) in the response",
+          "type": "boolean"
+        },
+        "section": {
+          "description": "Section number (0 = lead; 1..N = heading sections). Narrows content to one section.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "wiki": {
+          "description": "Wiki to target, as a key from the mcp://wikis/ resources (e.g. en.wikipedia.org), or the full mcp://wikis/ URI. Omit to use the default wiki.",
+          "type": "string"
+        }
+      },
+      "required": ["title"]
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "get-recent-changes",
+    "inputSchema": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "since": {
+          "description": "ISO 8601 timestamp — only return changes at or after this time",
+          "type": "string"
+        },
+        "until": {
+          "description": "ISO 8601 timestamp — only return changes at or before this time",
+          "type": "string"
+        },
+        "namespace": {
+          "description": "Namespace IDs to restrict the feed to — e.g. [0, 1] for main and talk",
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "types": {
+          "description": "Event types to include. Defaults to edit and new (content changes only).",
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["edit", "new", "log", "categorize", "external"]
+          }
+        },
+        "user": {
+          "description": "Username — return only changes by this user. Mutually exclusive with excludeUser.",
+          "type": "string"
+        },
+        "excludeUser": {
+          "description": "Username — exclude changes by this user. Mutually exclusive with user.",
+          "type": "string"
+        },
+        "tag": {
+          "description": "Change tag — return only changes carrying this tag",
+          "type": "string"
+        },
+        "hideBots": {
+          "description": "Omit bot-flagged edits",
+          "type": "boolean"
+        },
+        "hideMinor": {
+          "description": "Omit minor-flagged edits",
+          "type": "boolean"
+        },
+        "hideAnon": {
+          "description": "Omit edits by anonymous users",
+          "type": "boolean"
+        },
+        "hideRedirects": {
+          "description": "Omit changes whose target is a redirect",
+          "type": "boolean"
+        },
+        "hidePatrolled": {
+          "description": "Omit patrolled edits. Requires patrol rights.",
+          "type": "boolean"
+        },
+        "showPatrolStatus": {
+          "description": "Include per-row patrol status; adds an \"Unpatrolled: yes\" line to unpatrolled rows. Requires patrol rights.",
+          "type": "boolean"
+        },
+        "continue": {
+          "description": "Continuation token from a prior call's truncation marker",
+          "type": "string"
+        },
+        "wiki": {
+          "description": "Wiki to target, as a key from the mcp://wikis/ resources (e.g. en.wikipedia.org), or the full mcp://wikis/ URI. Omit to use the default wiki.",
+          "type": "string"
+        }
+      }
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  }
+]

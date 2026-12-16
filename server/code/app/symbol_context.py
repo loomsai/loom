@@ -17,6 +17,13 @@ ranked, never filtered, by
 Ties keep the default order. `picked_by` names the first key on which rank
 1 beat rank 2 — the context that decided — or `none` when nothing separated
 them (or when there was only one definition to begin with).
+
+A named `code.edit_context` batch has its own context: the files of the
+definitions its other names resolve to, for a name that spells a path or has
+one definition. There a bare name's definitions are cut to the one that
+`same_file` or `same_dir` places (`placed_definition`), and the rest are
+listed without their bodies. A test helper, a stub or a generated file has no
+place while a source file defines the name.
 """
 
 from __future__ import annotations
@@ -25,7 +32,9 @@ import logging
 import posixpath
 from typing import Any
 
+from server.code.store.index import is_generated_path, is_noise_path
 from server.core.relative_paths import without_dot_slashes
+from server.observability import degradations
 
 logger = logging.getLogger("loom.code_symbol_context")
 
@@ -93,6 +102,38 @@ def rank_definitions(
     return [t[2] for t in keyed], picked_by
 
 
+def _demoted(row: dict[str, Any]) -> bool:
+    """The row's path is one the default order puts after hand-written source."""
+    path = str(row.get("path") or "")
+    return is_noise_path(path) or is_generated_path(path)
+
+
+def placed_definition(
+    rows: list[dict[str, Any]], near_paths: list[str]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
+    """(the rows of the one definition the near paths place, the other rows in context
+    order, picked_by). A definition is the rows that share a qualified name: its
+    compiler and parser rows, or its overloads. Every row, no others and "" unless a
+    file or a directory separates the best definition from the next: that reads no
+    history, and path distance alone names no place. A row in a path the default order
+    demotes has no place while a source path defines the name: a test or a mock beside
+    the batch's other names is not kept, and does not tie with the source beside it."""
+    near = [normalize_path(p) for p in near_paths if normalize_path(p)][:MAX_NEAR_PATHS]
+    ranked, _ = rank_definitions([r for r in rows if not _demoted(r)] or rows, near)
+    if not ranked:
+        return rows, [], ""
+    name = ranked[0].get("qualified_name")
+    others = [r for r in rank_definitions(rows, near)[0] if r.get("qualified_name") != name]
+    best = _keys(ranked[0], near, None)[:2]
+    rivals = (_keys(r, near, None)[:2] for r in ranked if r.get("qualified_name") != name)
+    # With no other source definition, the best is placed by its own file or directory.
+    rival = min(rivals, default=(1, 1))
+    if not others or best == rival:
+        return rows, [], ""
+    kept = [r for r in rows if r.get("qualified_name") == name]
+    return kept, others, PICKED_BY[0] if best[0] != rival[0] else PICKED_BY[1]
+
+
 async def context_paths(
     repo: Any, org: str, ns: str, *, near_paths: list[str], pr_number: int
 ) -> list[str]:
@@ -107,6 +148,7 @@ async def context_paths(
     try:
         facts = await repo.prs_by_number(org, ns, [int(pr_number)])
     except Exception as e:  # noqa: BLE001 — context is a ranking aid, never fatal
+        degradations.partial("code_index", "pr_context_unread", e)
         logger.debug("code.symbol pr_number context read failed: %s", e)
         return []
     row = facts.get(int(pr_number)) or {}
@@ -139,6 +181,7 @@ async def rank_by_context(
                 near_paths=near,
             )
         except Exception as e:  # noqa: BLE001 — falls back to path distance
+            degradations.partial("code_index", "co_change_unread", e)
             logger.debug("code.symbol co-change read failed: %s", e)
             co_change = {}
     return rank_definitions(rows, near, co_change)

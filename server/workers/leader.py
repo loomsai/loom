@@ -1,11 +1,13 @@
-"""One workers supervisor per deployment, elected through ClickHouse.
+"""One workers supervisor per deployment, elected through the deployment's store.
 
 Every process of the deployment (LOOM_DEPLOYMENT=1) on `auto` contends for one
-lease, `workers_supervisor`: a key of the Keeper lock table
-(`loom._migration_lock`, strict KeeperMap, so of two contenders one write
-lands), its expiry judged on the ClickHouse server's clock. Outside the deployment (an
-iso or branch server on the same ClickHouse) `auto` runs no workers, and only
-the deployment's holder runs the leader's duties (`leads_deployment`).
+lease, `workers_supervisor`. Under ClickHouse-only it is a key of the Keeper lock
+table (`loom._migration_lock`, strict KeeperMap, so of two contenders one write
+lands), its expiry judged on the ClickHouse server's clock; under the Postgres
+authority a row of `loom.leases` (`RowElection`), judged on the Postgres clock.
+Outside the deployment (an iso or branch server on the same store) `auto` runs no
+workers, and only the deployment's holder runs the leader's duties
+(`leads_deployment`).
 
 The timings, all from the TTL T (`supervisor_lease_ttl_s`, `lease_config`):
 
@@ -19,8 +21,23 @@ The timings, all from the TTL T (`supervisor_lease_ttl_s`, `lease_config`):
 
 A holder that counted the lease lost while its key still names it takes it
 back at once. A holder that dies stops renewing and the next contender takes
-the lease after T. There are no fencing tokens: a statement a stopped worker
-already sent still lands; its pass stops at its next `pass_context.check_stop()`.
+the lease after T. Under ClickHouse-only there are no fencing tokens: a statement
+a stopped worker already sent still lands; its pass stops at its next
+`pass_context.check_stop()`.
+
+Under the Postgres authority each take draws a token from `loom.lease_tokens`, larger for
+every later term (`SupervisorLease.term()`; a workers child gets the token beside its
+deadline). A pass captures the term it starts in and a leader duty the term of the beat that
+ran it (`leading_term`). Each leader-only Postgres write (`LEADER_WRITES` in
+`server/workers/registry.py`) carries that token under a key-share lock on the row
+(`server.core.election_fence`): it matches nothing once a later term took the row, and a
+take waits for those still running. The round whose renewal finds no row ends the term and
+takes none, so the workers stop before a later round takes a larger token. A term's renewals
+and release run on a session of its own (`pg.open_election`), takes and the holder read on
+the pool. Every call runs on the serving loop and is cut at T/12 (`row_call_timeout_s`), its
+wait for that loop included. One holder at a time, and a token of its own per term, need
+`LOOM_PG_DURABILITY=synchronous`; the rest is in docs/architecture/failure-and-recovery.md
+("Background workers").
 
 A process stands aside (a holder stops its workers, then gives the key up; a
 contender does not ask) while it drains after SIGTERM, while its configuration
@@ -37,6 +54,13 @@ given-up process never makes an older build yield.
 A process whose workers cannot start gives the lease up (`give_up`) and
 contends again GIVE_UP_COOLDOWN_S later.
 
+In Postgres mode a workers pod (`runs_shards`, set by its lifespan) also runs the sharded
+workers (`WorkerSpec.sharded`), the code workers whose work is per entry and reads the
+entry's mirror, whether or not it holds the lease: each runs over the code entries the pod
+owns (`server.code.app.index.shards`), under each entry's or repository's lease or with
+writes a second run repeats harmlessly, not under this one, and stops only while the pod
+stands aside (`stand_aside_reason`). Every other worker stays with the holder.
+
 Modes (`LOOM_BACKGROUND_WORKERS`, as `settings.workers_mode()` resolves it):
   auto  — contend for the lease (default); `off` outside the deployment
   on    — always run (one process, or an operator who wants N copies); under the
@@ -51,11 +75,13 @@ import logging
 import math
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from typing import Any, Protocol
 
-from server.core import cell, deployment_config, instances, readiness
-from server.core.leases import has_live_holder
+from server.core import cell, deployment_config, election_fence, instances, pg, readiness
+from server.core.election_fence import Term
+from server.core.errors import error_kind
+from server.core.leases import RowLease, default_holder, has_live_holder
 from server.core.schema.migrate_lease import (
     KeeperLock,
     LeaseConfig,
@@ -66,7 +92,7 @@ from server.settings import settings
 
 log = logging.getLogger("loom.workers.leader")
 
-LEASE_NAME = "workers_supervisor"
+LEASE_NAME = election_fence.ELECTION
 # A process that gave the lease up contends again this long later.
 GIVE_UP_COOLDOWN_S = 300.0
 
@@ -83,6 +109,35 @@ class WorkersLease(Protocol):
     def remaining_s(self) -> float: ...
 
     def fresh(self) -> bool: ...
+
+    def term(self) -> Term: ...
+
+
+class _ElectionLock(Protocol):
+    """What `SupervisorLease` reads of the election, stepped from a thread: a `KeeperLock`
+    under ClickHouse-only, a `RowElection` under Postgres."""
+
+    kind: str
+    held: bool
+    holder: str
+    error: str
+    cfg: LeaseConfig
+    clock: Callable[[], float]
+
+    @property
+    def last_renew(self) -> float: ...
+
+    @property
+    def token(self) -> int | None: ...
+
+    def acquire(self) -> object: ...
+
+    def renew_if_due(self) -> bool | None:
+        """True when the renewal ended the term (a `RowElection`'s): no take this round."""
+
+    def release(self) -> None: ...
+
+    def close(self) -> None: ...
 
 
 def newer_build(name: str) -> int:
@@ -106,14 +161,17 @@ def _mode_reason(mode: str) -> str:
 
 class SupervisorLease:
     """Whether this process runs the supervisor (`held`) and why (`reason`),
-    for /v1/health. In `auto` mode it contends for the ClickHouse lease.
+    for /v1/health. In `auto` mode it contends for the election (`_ElectionLock`).
     `error`: why the last round could not ask ('' when it could).
-    `given_up`: why this process stopped contending ('' while it contends)."""
+    `given_up`: why this process stopped contending ('' while it contends).
+    `loop`: the serving loop, where a `RowElection` runs its calls (`decide_supervisor`
+    records it)."""
 
     def __init__(self, mode: str) -> None:
         self.mode = mode
         self.name = LEASE_NAME
-        self._lock: KeeperLock | None = None
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self._lock: _ElectionLock | None = None
         # A step still running in its thread when shutdown releases.
         self._mutex = threading.Lock()
         # Decided by the first step (`decide_supervisor`): the lease in `auto`, the cell
@@ -143,18 +201,26 @@ class SupervisorLease:
             try:
                 self._step()
             except Exception as e:
-                self.error = describe_error(e)
+                if pg.enabled():
+                    self.error = _describe_row_error(e)
+                    store = "Postgres"
+                else:
+                    self.error, store = describe_error(e), "ClickHouse"
                 if not self.held:
-                    self.reason = f"{self.name}: ClickHouse unreachable ({self.error})"
+                    self.reason = f"{self.name}: {store} unreachable ({self.error})"
                 raise
 
     def _step(self) -> None:
         if self._lock is None:
-            self._lock = _lock(self.name)
+            self._lock = _election(self.name, self.loop)
         lock = self._lock
-        if lock.held:
-            lock.renew_if_due()
-        aside = _stand_aside_reason()
+        if lock.held and lock.renew_if_due():
+            # The term ended: return before anything else can raise, so the workers stop
+            # before a later round takes a new one.
+            self.held, self.error = False, ""
+            self.reason = f"{self.name}: its row is gone; a later round takes a new term"
+            return
+        aside = stand_aside_reason()
         if not aside and (newer := newer_build(self.name)):
             aside = f"left to a newer build (schema {newer})"
         if aside and lock.held:
@@ -175,7 +241,7 @@ class SupervisorLease:
         else:
             self.reason = f"{self.name} held by another process ({lock.kind})"
 
-    def _hand_over(self, lock: KeeperLock, why: str) -> None:
+    def _hand_over(self, lock: _ElectionLock, why: str) -> None:
         """A holder that stands aside: this round stops the workers (`held`
         False, the lease loop drains them); the next, once they stopped, gives
         the key up."""
@@ -188,7 +254,7 @@ class SupervisorLease:
 
     def advertised(self) -> str:
         """The lease this process's instance row names: '' unless it contends."""
-        if self.mode != "auto" or self.given_up or _stand_aside_reason():
+        if self.mode != "auto" or self.given_up or stand_aside_reason():
             return ""
         return self.name
 
@@ -204,8 +270,20 @@ class SupervisorLease:
         return float(lock.cfg.lose_after - (lock.clock() - lock.last_renew))
 
     def fresh(self) -> bool:
-        """Held, and renewed recently enough to start a pass. No ClickHouse call."""
+        """Held, and renewed recently enough to start a pass. No store call."""
         return self.remaining_s() > 0
+
+    @property
+    def token(self) -> int | None:
+        """The held term's token (a `RowElection`'s); None while not held, and always
+        under ClickHouse-only."""
+        lock = self._lock
+        return lock.token if self.held and lock is not None else None
+
+    def term(self) -> Term:
+        """The term a pass or duty starting now runs in: the held term's token, fenced in
+        every mode but `on`, which has no election, so its writes are unfenced."""
+        return Term(self.token, fenced=self.mode != "on")
 
     def release(self) -> None:
         with self._mutex:
@@ -224,12 +302,12 @@ class SupervisorLease:
     def _release(self) -> None:
         if self._lock is not None:
             self._lock.release()
-            self._lock.ch.close()
+            self._lock.close()
             self._lock = None
         self.held = False
 
 
-def _stand_aside_reason() -> str:
+def stand_aside_reason() -> str:
     """Why this process must not run the deployment's workers now ('' when it may)."""
     if readiness.draining():
         return "this process is draining"
@@ -240,17 +318,61 @@ def _stand_aside_reason() -> str:
     return ""
 
 
+# Set by the serving process's lifespan (`serve_shards`): an operator command run in a
+# workers pod inherits the pod's environment and still runs every entry it is asked to.
+_SHARDS = False
+
+
+def serve_shards() -> None:
+    """Called once by the serving process's lifespan: from then on `runs_shards` holds
+    when this process is a workers pod in Postgres mode, one that serves no traffic,
+    contends for the lease and runs its workers in process."""
+    global _SHARDS
+    _SHARDS = (
+        pg.enabled()
+        and not settings.serves_traffic
+        and settings.workers_mode() == "auto"
+        and settings.workers_process == "inline"
+    )
+
+
+def runs_shards() -> bool:
+    """Whether this process runs the sharded workers (`WorkerSpec.sharded`) over the code
+    entries it owns whether or not it leads: a workers pod in Postgres mode whose lifespan
+    called `serve_shards`. Never ClickHouse-only, where the leader runs every entry, and
+    never in a CLI process."""
+    return _SHARDS
+
+
 def lease_config(ttl_s: int) -> LeaseConfig:
     """The supervisor lease's timings (the table in the module docstring)."""
     return LeaseConfig(ttl_s=ttl_s, wait_s=0, renew_after_s=ttl_s / 6, lose_after_s=ttl_s / 2)
 
 
 def call_timeout_s(ttl_s: int) -> int:
-    """Connect and read timeout of one lease statement. A renewal is two (the
-    UPDATE and the read-back): one that hangs on both still leaves a retry
-    before `lose_after` (from a TTL of 24 up). Liveness only: `keep_lease`'s
+    """Connect and read timeout of one statement of the `KeeperLock` (ClickHouse-only). A
+    renewal is two (the UPDATE and the read-back): one that hangs on both still leaves a
+    retry before `lose_after` (from a TTL of 24 up). Liveness only: `keep_lease`'s
     deadline stops the workers whatever a call does."""
     return max(1, ttl_s // 24)
+
+
+def row_call_timeout_s(ttl_s: int) -> float:
+    """The bound of one call of a `RowElection` (Postgres): T/12, the attempt a row lease
+    gives each renewal. It covers a synchronously replicated commit, after a cut renewal a
+    new session's connect, and the call's wait for the serving loop, so a loop that stalls
+    past it at two renewals in a row costs the holder its lease. A holder steps every T/12,
+    so a renewal due at T/6 and cut still leaves a retry before `lose_after`."""
+    return ttl_s / 12
+
+
+def _election(name: str, loop: asyncio.AbstractEventLoop | None) -> _ElectionLock:
+    """The election's lock: a row of `loom.leases` under Postgres, else the Keeper key."""
+    if not pg.enabled():
+        return _lock(name)
+    if loop is None:
+        raise RuntimeError("a Postgres election steps on the serving loop: none recorded")
+    return RowElection(name, loop, ttl_s=int(settings.supervisor_lease_ttl_s))
 
 
 def _lock(name: str) -> KeeperLock:
@@ -267,10 +389,178 @@ def _lock(name: str) -> KeeperLock:
         raise
 
 
+def _describe_row_error(e: BaseException) -> str:
+    """A `RowElection`'s error as `error` keeps it, which `/v1/health` shows without a
+    token: the absent table, or `error_kind(e)`."""
+    if any(getattr(x, "sqlstate", None) == "42P01" for x in (e, e.__cause__)):
+        return "table loom.leases absent"
+    return error_kind(e)
+
+
+def _cut(e: BaseException) -> bool:
+    """A call cut at its bound: by the client (TimeoutError) or by the session's
+    statement timeout (SQLSTATE 57014)."""
+    return any(
+        isinstance(x, TimeoutError) or getattr(x, "sqlstate", None) == "57014"
+        for x in (e, e.__cause__)
+    )
+
+
+class RowElection:
+    """The election as a row of `loom.leases` (Postgres), with the surface of `KeeperLock`
+    that `SupervisorLease` reads. Its methods block: each runs its call on `loop`, where
+    the process's pool lives, and cuts it at `row_call_timeout_s`. `_term` is the lease of
+    the last take that landed, while held or lapsed (counted lost by time, its nonce
+    perhaps still owning the row); a term's renewals and release go on its session
+    (`RowLease.conn`), opened by its first renewal and ended with the term or with a
+    failed renewal."""
+
+    kind = "row"
+
+    def __init__(self, name: str, loop: asyncio.AbstractEventLoop, *, ttl_s: int) -> None:
+        self.name = name
+        self.loop = loop
+        self.cfg = lease_config(ttl_s)
+        self.bound_s = row_call_timeout_s(ttl_s)
+        self.holder = default_holder()
+        self.clock: Callable[[], float] = time.monotonic
+        self.held = False
+        self.error = ""
+        self.last_renew = 0.0
+        self._term: RowLease | None = None
+
+    @property
+    def token(self) -> int | None:
+        term = self._term
+        return term.token if self.held and term is not None else None
+
+    def acquire(self) -> str:
+        """Take the row when it is absent or expired, or take a lapsed term back while its
+        nonce owns the row."""
+        if self._term is not None:
+            self._retake(self._term)
+        else:
+            self._take()
+        return "held" if self.held else "timeout"
+
+    def _take(self) -> None:
+        term = RowLease(self.name, ttl_s=self.cfg.ttl_s, holder=self.holder)
+        sent = self.clock()
+        try:
+            won = self._call(term.attempt())
+        except Exception as e:  # noqa: BLE001 — the next round retries; a landed take is released
+            self.error = self._describe(e)
+            # It may have landed with its answer lost: release it by nonce now.
+            self._give_back(term)
+            return
+        self.error = ""
+        if won:
+            self._term, self.held, self.last_renew = term, True, sent
+
+    def _retake(self, term: RowLease) -> None:
+        sent = self.clock()
+        try:
+            ours = self._call(term.renew())  # pooled: the session ended with the lapse
+        except Exception as e:  # noqa: BLE001 — the nonce may still own the row: retried next round
+            self.error = self._describe(e)
+            return
+        self.error = ""
+        if ours:
+            self.held, self.last_renew = True, sent
+            log.info("supervisor lease: renewed again after missed renewals")
+        else:
+            self._term = None  # taken over, or a restore emptied the table
+
+    def renew_if_due(self) -> bool:
+        """Re-stamp the row once `renew_after` has passed, on the term's session. True when
+        the renewal found no row: the term ended, and the round takes no new one, so the
+        workers stop before a later round takes a larger token. Failed renewals count the
+        lease lost at `lose_after`, the term kept for a retake."""
+        term = self._term
+        if not self.held or term is None or self.clock() - self.last_renew < self.cfg.renew_after:
+            return False
+        sent = self.clock()
+        try:
+            ours = self._call(self._renew(term))
+        except Exception as e:  # noqa: BLE001 — a missed renewal is a WARNING until lose_after
+            log.warning("supervisor lease: renewal failed (%s)", self._describe(e))
+            if self.clock() - self.last_renew >= self.cfg.lose_after:
+                self.held = False
+                log.warning("supervisor lease: lost (no renewal in time)")
+            return False
+        if ours:
+            self.last_renew = sent
+            return False
+        self.held, self._term = False, None
+        log.warning("supervisor lease: lost (its row is gone: taken over, or a restore)")
+        return True
+
+    async def _renew(self, term: RowLease) -> bool:
+        try:
+            if term.conn is None:
+                term.conn = await pg.open_election(statement_timeout_ms=int(self.bound_s * 1000))
+            ours = await term.renew()
+        except BaseException:
+            await _end_session(term, abort=True)
+            raise
+        if not ours:
+            await _end_session(term)
+        return ours
+
+    def release(self) -> None:
+        """Give the row up by nonce, on the term's session while one is open, else on the
+        pool, and end the term; a call cut at the bound leaves the row to expire at T."""
+        term, self._term = self._term, None
+        self.held = False
+        if term is not None:
+            self._give_back(term)
+
+    def _give_back(self, term: RowLease) -> None:
+        try:
+            self._call(_release_term(term))
+        except Exception as e:  # noqa: BLE001 — the row expires by its TTL
+            log.warning("supervisor lease: release failed (%s); the row expires", self._describe(e))
+
+    def close(self) -> None:
+        """Nothing stays open: a term's session ends with the term (`release`)."""
+
+    def _call[T](self, coro: Coroutine[Any, Any, T]) -> T:
+        """`coro` run on the serving loop, cut at the bound (TimeoutError), its wait for
+        that loop included."""
+        future = asyncio.run_coroutine_threadsafe(coro, self.loop)
+        try:
+            return future.result(timeout=self.bound_s)
+        except TimeoutError:
+            future.cancel()
+            raise
+
+    def _describe(self, e: BaseException) -> str:
+        if _cut(e):
+            return f"call cut at its {self.bound_s:g} s bound"
+        return _describe_row_error(e)
+
+
+async def _release_term(term: RowLease) -> None:
+    """The term's release (it never raises), then the end of its session."""
+    try:
+        await term.release()
+    except BaseException:
+        await _end_session(term, abort=True)
+        raise
+    await _end_session(term)
+
+
+async def _end_session(term: RowLease, *, abort: bool = False) -> None:
+    conn, term.conn = term.conn, None
+    if conn is not None:
+        await pg.close_election(conn, abort=abort)
+
+
 async def decide_supervisor(mode: str) -> SupervisorLease:
     """The lease the lifespan starts from: `held` says whether to start the
     supervisor now. In `auto` mode the first attempt has been made."""
     lease = SupervisorLease(mode)
+    lease.loop = asyncio.get_running_loop()
     try:
         await asyncio.to_thread(lease.step)
     except Exception as e:  # noqa: BLE001 — the lease loop retries; boot goes on
@@ -334,6 +624,9 @@ async def _until_done(
             done, _ = await asyncio.wait({fut}, timeout=timeout)
             if done:
                 return running
+            # A renewal can land while the previous deadline's wait resumes.
+            if lease.fresh():
+                continue
             log.warning(
                 "supervisor lease: no renewal within %.0f s; stopping the workers",
                 float(settings.supervisor_lease_ttl_s) / 2,
@@ -413,6 +706,18 @@ def leads_deployment() -> bool:
     return bool(settings.deployment) and lease is not None and lease.held
 
 
+def leading_term() -> Term | None:
+    """The term a leader duty starting now runs in: this process's lease's while it leads
+    the deployment (`leads_deployment`) and, under the Postgres authority, the lease is
+    fresh; else None. Under ClickHouse-only it follows `leads_deployment` alone."""
+    lease = current()
+    if lease is None or not leads_deployment():
+        return None
+    if pg.enabled() and not lease.fresh():
+        return None
+    return lease.term()
+
+
 def advertised_lease() -> str:
     """The lease this process's instance row names ('' when it does not contend)."""
     lease = current()
@@ -422,6 +727,7 @@ def advertised_lease() -> str:
 __all__ = [
     "GIVE_UP_COOLDOWN_S",
     "LEASE_NAME",
+    "RowElection",
     "SupervisorLease",
     "WorkersLease",
     "advertised_lease",
@@ -432,9 +738,14 @@ __all__ = [
     "holder_live",
     "keep_lease",
     "lease_config",
+    "leading_term",
     "leads_deployment",
     "newer_build",
     "read_holder",
+    "row_call_timeout_s",
+    "runs_shards",
+    "serve_shards",
     "set_current",
     "shutdown",
+    "stand_aside_reason",
 ]

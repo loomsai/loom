@@ -21,6 +21,7 @@ function at(url: string, state: unknown = null): void {
   history.replaceState(state, "", url);
 }
 const address = () => location.pathname + location.search;
+const patchState = (state: unknown) => history.replaceState(state, "", location.href);
 
 /** Back one entry, then what App's popstate handler does for a view change. */
 async function back(view: Parameters<ReturnType<typeof useStore.getState>["arriveFromHistory"]>[0]) {
@@ -90,13 +91,13 @@ describe("writing the address", () => {
     expect(history.length).toBe(before + 1);
   });
 
-  it("names none without a namespace, or in auth-off mode", () => {
+  it("names none without a namespace, and the page's namespace with auth off too", () => {
     useStore.setState({ identity: { ...team, namespace: "" } });
     expect(navigationHref("recall")).toBe("/recall");
     useStore.setState({ identity: team });
     authOff.value = true;
     at("/memories?namespace=other");
-    expect(navigationHref("recall")).toBe("/recall");
+    expect(navigationHref("recall")).toBe("/recall?namespace=team");
   });
 
   it("boot rewrites the address it arrived at in place, keeping the entry's state", () => {
@@ -108,12 +109,81 @@ describe("writing the address", () => {
     expect(useStore.getState()).toMatchObject({ view: "memories", inspectedMemoryKey: "k", inspectedAgent: "bot" });
   });
 
+  it("Forward restores an exact inspection from the address entry without a saved place", async () => {
+    at("/recall?namespace=team", { loomNamespace: "team" });
+    useStore.setState({ view: "recall" });
+    useStore.getState().navigate("memories");
+    useStore.getState().inspect("k", { agent: "bot", userId: "ada", sessionId: "two", namespace: "team", exact: true });
+    expect(readPlace(history.state)).toBeNull();
+
+    await back("recall");
+    expect(useStore.getState().inspectedMemoryKey).toBeNull();
+    await new Promise((resolve) => {
+      window.addEventListener("popstate", resolve, { once: true });
+      history.forward();
+    });
+    useStore.getState().arriveFromHistory("memories", readPlace(history.state));
+    expect(useStore.getState()).toMatchObject({
+      inspectedMemoryKey: "k",
+      inspectedAgent: "bot",
+      inspectedOwner: { user_id: "ada", session_id: "two" },
+      inspectedScope: { namespace: "team", exact: true },
+    });
+  });
+
   it("a switch names the new namespace in place and drops what belonged to the old one", () => {
     at("/memories?namespace=team&memory=k");
     const before = history.length;
     useStore.getState().setIdentity({ ...team, namespace: "other" });
     expect(address()).toBe("/memories?namespace=other");
     expect(history.length).toBe(before);
+  });
+
+  it("a switch drops a proposal's key", () => {
+    at("/admin/review_queue?namespace=team&tab=proposals&key=deploy_window");
+    useStore.getState().setIdentity({ ...team, namespace: "other" });
+    expect(address()).toBe("/admin/review_queue?namespace=other&tab=proposals");
+  });
+
+  // Fails if a correction opened in one namespace is read by id in the next one.
+  it("a switch drops the open correction", () => {
+    at("/admin/review_queue?namespace=team&tab=corrections&correction=cor-1");
+    useStore.getState().setIdentity({ ...team, namespace: "other" });
+    expect(address()).toBe("/admin/review_queue?namespace=other&tab=corrections");
+  });
+
+  // Fails if the Meetings and chat tab stays filtered to another namespace's meeting or
+  // decision.
+  it("a switch drops the meeting and the decision the Meetings and chat tab shows", () => {
+    at("/admin/review_queue?namespace=team&tab=meetings_chat&source_uri=zoom%3A%2F%2Fm1");
+    useStore.getState().setIdentity({ ...team, namespace: "other" });
+    expect(address()).toBe("/admin/review_queue?namespace=other&tab=meetings_chat");
+    at("/admin/review_queue?namespace=other&tab=meetings_chat&key=decision%3A1");
+    useStore.getState().setIdentity(team);
+    expect(address()).toBe("/admin/review_queue?namespace=team&tab=meetings_chat");
+  });
+
+  // Fails if a list of corrections stays filtered to another namespace's report.
+  it("a switch drops the report filter", () => {
+    at("/admin/review_queue?namespace=team&tab=corrections&for_report=0123456789abcdef0123456789abcdef");
+    useStore.getState().setIdentity({ ...team, namespace: "other" });
+    expect(address()).toBe("/admin/review_queue?namespace=other&tab=corrections");
+  });
+
+  // Fails if a suite opened in one namespace is read by name in the next one, or one
+  // namespace's revision number is read in the next.
+  it("a switch drops the open regression suite", () => {
+    at("/admin/suites?namespace=team&suite=finance&revision=2");
+    useStore.getState().setIdentity({ ...team, namespace: "other" });
+    expect(address()).toBe("/admin/suites?namespace=other");
+  });
+
+  // Fails if a switch of namespace keeps the page on a collection's suites: the header
+  // would name one namespace and the page read another place.
+  it("a switch leaves a collection's suites", () => {
+    at("/admin/suites?namespace=team&suites_of=col-handbook&suite=finance");
+    useStore.getState().setIdentity({ ...team, namespace: "other" });
+    expect(address()).toBe("/admin/suites?namespace=other");
   });
 
   it.each([
@@ -204,6 +274,32 @@ describe("an entry Back reaches from another namespace", () => {
     useStore.getState().bootIdentity(team);
     useStore.getState().bootView("memories");
     expect(useStore.getState()).toMatchObject({ inspectedMemoryKey: "team-key", inspectedAgent: "bot" });
+  });
+
+  it("a row opened as one session's reopens as that row after a reload; a bare link opens its key", async () => {
+    useStore.getState().navigate("recall");
+    useStore.getState().setIdentity(team);
+    await back("memories");
+    useStore
+      .getState()
+      .inspect("team-key", { agent: "bot", userId: "ada", sessionId: "two", namespace: "team", exact: true });
+    const reload = () => {
+      useStore.setState({ identity: null, inspectedMemoryKey: null, inspectedAgent: "", inspectedOwner: null });
+      useStore.getState().bootIdentity(team);
+      useStore.getState().bootView("memories");
+      return useStore.getState();
+    };
+    expect(reload()).toMatchObject({
+      inspectedMemoryKey: "team-key",
+      inspectedAgent: "bot",
+      inspectedOwner: { user_id: "ada", session_id: "two" },
+      inspectedScope: { namespace: "team", exact: true },
+    });
+    // An entry stamped before the owner was kept, and a link with no state at all.
+    patchState({ loomNamespace: "team", loomInspect: { key: "team-key", agent: "bot" } });
+    expect(reload()).toMatchObject({ inspectedAgent: "bot", inspectedOwner: null, inspectedScope: null });
+    history.replaceState(null, "", "/memories?namespace=team&memory=team-key");
+    expect(reload()).toMatchObject({ inspectedAgent: "*", inspectedOwner: null, inspectedScope: null });
   });
 
   it("after the account loses that namespace, a reload opens nothing under the no-access page", async () => {

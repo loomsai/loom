@@ -1,6 +1,6 @@
 ---
 name: loom-release
-description: Cuts and checks a Loom release — the version bump and notes (prepare.py), the release PR, a release candidate and its soak, the final tag and the registry dispatch, then the release checked from outside (one-line installer on amd64 and arm64, SDK installs, anonymous pulls, signatures), rollback and patch releases. Use when asked to release, tag, publish or verify a release.
+description: Cuts or verifies a Loom release from one request, including urgent releases, tags, container images, SDKs, release notes and the announcement. Use when asked to release, tag, publish, verify or announce a version, or to roll back a release.
 argument-hint: "[X.Y.Z]"
 metadata:
   internal: true
@@ -8,127 +8,53 @@ metadata:
 
 # Releasing Loom
 
-A release publishes what nobody can take back: images anyone pulls, a PyPI version that can never be reused, an npm version, an MCP Registry listing, and the GitHub Release the one-line installer reads. The procedure and the workflow are in [release process](../../../docs/development/release-process.md); this skill orders the steps and adds the checks that prove each one. Supported lines and deprecations: [supported versions](../../../docs/operations/supported-versions.md).
+"Release X.Y.Z" is the entry point. Publish the final as soon as its gating image scan passes. Use a candidate soak only when the owner asks for one. The owner's release request authorizes routine publication and verification for that version: the release's tag and `release/X.Y` pushes, its `release.yml` dispatches (a dry run, a recovery) and the registry jobs. Ask separately before a rollback, a public announcement or a deployment. Run each `git push` as its own command, never inside a script, so the command rules see it; print a push they refuse for the owner to run.
 
-Every step others see is the owner's to start, as AGENTS.md has it: opening or merging a pull request (the release pull request, and a fix's against `release/X.Y`) and posting on it, pushing a tag or `release/X.Y`, re-running a `release.yml` run, the registry dispatch and approving or declining its `pypi`, `npm` and `mcp-registry` environments, editing a GitHub Release, a PyPI yank, `npm deprecate` and `npm dist-tag`, moving `:latest`. Print the command, get the go-ahead, then run it. Everything else here (the dry run, `prepare.py`, the checks) you run yourself.
+## Prepare the release
 
-## 0. Is it time
+- Read [release process](../../../docs/development/release-process.md) and [supported versions](../../../docs/operations/supported-versions.md). Check remote tags and open PRs for this version. Resume existing work when its target and version match.
+- Start a major or minor from `origin/main`. Start a patch from `origin/release/X.Y`; backport any selected fixes to that line through PRs first. A backport carries no migration: a fix that needs a schema change ships only in the next minor release ([numbering](../../../docs/development/migrations.md#numbering)). Use `prep/release-X.Y.Z` for the release PR unless the owner specifies a name. A repository rule that refuses a branch or tag update needs a resolution under that rule.
+- Check the latest CI on the target and a passing container scan: on `main`, a weekly or dispatched docker-smoke run from the past week; for a patch, the release PR's own docker-smoke run, which gates as a pull request into `release/X.Y`. Start the dry build (`gh workflow run release.yml -R ClickHouse/loom --ref <target> -f dry_run=true`) in parallel with preparing the PR, and read its prerequisite warnings when it runs; it is not a gate.
+- Run the [web CPU check](../../../docs/benchmarks/running.md#web-cpu-a-call) on the target's build, on stores you started, with the fake providers: once on ClickHouse alone, then under the Postgres authority (`LOOM_PG_DURABILITY=local` on a single Postgres). Exit 1, a main-thread CPU p99 over its budget or a CPU exponent under 0.95, is a regression to fix on the target before the release; exit 2 is no verdict: run it again once the cause it prints is gone. A patch on a release line without `bench/web_cpu_per_op.py` skips it: the harness measures its own checkout.
+- Use `.venv/bin/python scripts/release/prepare.py bump X.Y.Z` in the release worktree. The tool bumps the server, images, dashboard, Python SDK, npm SDK, Helm chart, root skills and the install commands in the docs, and writes `release-notes.md`. If the Rust SDK has changes since its last published version, bump its independent SemVer in `sdk/rust/Cargo.toml` and check it with `scripts/release/rust_sdk.py check-version`. A final release publishes that crate version if it is absent from crates.io.
+- Check the release notes with [loom-writing](../loom-writing/SKILL.md#release-notes-and-announcements). Resolve uncategorized entries and remove items that name no operator action. Surface upgrade steps and client breaks before details. Check whether any shipped plugin changes require raising `MIN_SERVER_VERSION` and bumping the plugin versions.
+- Open `Release X.Y.Z` using [loom-ship-pr](../loom-ship-pr/SKILL.md). Include the reviewed notes in the PR body, from the `## Release notes for vX.Y.Z` heading to the `<!-- end release notes -->` line `prepare.py` writes; a final's run fails without them. Other PRs enter the release by merging into its target branch before the release PR. Refresh the notes if the base moves. Merge on green when the required reviews and threads are settled, with `gh pr merge <n> --squash --subject "Release X.Y.Z (#<n>)"`: a one-commit pull request's squash title is otherwise its commit's subject, and on `main` only a title `Release X.Y.Z`, with or without ` (#<n>)`, makes the merge commit's docker-smoke run gate (every push to `release/X.Y` gates).
 
-- A minor release every two weeks from `main`; a patch when a fix must reach a supported line before the next minor (which fixes: §7). Nothing is released from a private repository: the `preflight` job refuses it.
-- Nothing open blocks it: no open `Release X.Y.Z` pull request (`gh pr list -R ClickHouse/loom --state open --search '"Release X.Y.Z" in:title'`), and `main` is green.
-- The image scan is clean: a scheduled `docker-smoke` run on `main` from the past week passed (release process, "Cutting the release", step 1).
-- A dry run of `main` is green; it publishes nothing:
+## Tag and monitor
 
-  ```bash
-  gh workflow run release.yml -R ClickHouse/loom --ref main -f dry_run=true
-  gh run list -R ClickHouse/loom --workflow release.yml --branch main -L 1
-  ```
+A pushed `vX.Y.Z` tag is never moved or deleted, so a final goes only on a commit a gating docker-smoke run (`scripts/gates/docker_smoke_gate.sh`) passed on, created within the six hours before the tag (`createdAt`, which a re-run keeps): the tag run's scan reads a newer vulnerability database. A gating run is a push titled `Release X.Y.Z`, with or without ` (#N)`, a push to `release/X.Y`, a weekly run or a dispatch; any other push run only warns on a scan finding.
 
-  Its `preflight` warnings name every owner prerequisite still missing ("Before the first release"); a release with any of them fails in its first minute, before a build.
-- For a patch, run the scan and the dry run on the line instead: `gh workflow run docker-smoke.yml -R ClickHouse/loom --ref release/X.Y` and the dry run with `--ref release/X.Y`, and read both with `--branch release/X.Y` (the scan with `--event workflow_dispatch`).
+- **Default**. Wait for the push run on the release PR's merge commit (`gh run list -R ClickHouse/loom --workflow docker-smoke.yml --commit <commit> --json status,conclusion,event,displayTitle,createdAt`), which builds and scans the exact commit as the tag run does. Once it passed, `git tag vX.Y.Z <commit>`, then `git push origin vX.Y.Z`; for a run too old, dispatch as below. After any failure other than a scan finding (a CVE the log names), `gh run rerun <run> -R ClickHouse/loom --failed`: a re-run reads the same event and title, so the run still gates.
+  - After a scan finding, for a merge commit with another title, or for a run too old:
+    - Merge any fix to the target. Name its commit (`git fetch origin <target>`, then `git rev-parse origin/<target>`) and the time (`date -u +%Y-%m-%dT%H:%M:%SZ`), then run `gh workflow run docker-smoke.yml -R ClickHouse/loom --ref <target>`.
+    - Tag that commit once `gh run list -R ClickHouse/loom --workflow docker-smoke.yml --event workflow_dispatch --commit <sha> --created ">=<time>" --json status,conclusion`, with the printed time written in (each command runs in a new shell), shows a completed, successful run. `gh workflow run` returns before the run exists, so a listing without both filters can show an older dispatch.
+    - When no run appears after a minute, the target moved: name its new head and dispatch again. After any failure other than a scan finding, a scan that could not run included, dispatch again.
+    - When that commit is past the release PR, run `prepare.py notes X.Y.Z` there and update the release PR's notes before the tag.
+  - If a candidate tag already exists, the final must use the highest candidate's commit, after a fresh gating run there (below).
+- **Release with a soak**. Push `vX.Y.Z-rc.1` on the release PR's merge commit with no gating run first: a candidate whose scan fails publishes nothing and costs only its number. During a Kubernetes soak, set both `image.tag` and `extractor.image.tag` to the candidate.
+  - Watch its run and soak it for at least two days. Tag any fix as the next candidate on its merge commit on the release target, and the soak restarts.
+  - The final goes on the highest candidate's commit once a dispatch there passed: the final's images are built again, uncached, and a CVE fixed during the soak can fail the final's scan. Run `git fetch origin --tags` and print the time (`date -u +%Y-%m-%dT%H:%M:%SZ`), then `gh workflow run docker-smoke.yml -R ClickHouse/loom --ref vX.Y.Z-rc.N`, then `gh run list -R ClickHouse/loom --workflow docker-smoke.yml --event workflow_dispatch --commit "$(git rev-parse 'vX.Y.Z-rc.N^{commit}')" --created ">=<time>" --json status,conclusion`, with the printed time written in, until the run is completed (an earlier dispatch on that commit is older than that time).
+  - A successful run: tag that commit. A scan finding (a CVE the log names): tag its fix as the next candidate, and the soak restarts. Any other failure, a scan that could not run included: dispatch again.
+  - When the highest candidate's commit is past the release PR, run `prepare.py notes X.Y.Z` there and update the release PR's notes before the tag.
+- Watch the exact tag's release run through the [registry and external checks](../../../docs/development/release-process.md#what-the-release-workflow-does). The tag starts publication to GHCR, GitHub Releases, PyPI, npm, crates.io and the MCP Registry. Candidates publish to PyPI and npm, and leave moving image tags and the MCP Registry listing alone. Never create the version's GitHub Release by hand (`gh release create`) before the tag run's `github-release` job: that job keeps an existing release's notes and only uploads its files.
+- The `pypi`, `npm`, `mcp-registry` and `crates-io` environments deploy only from a `v*` tag, and `npm-n8n` only from a `v*` or `n8n-v*` tag; none needs approval, so a run waiting on one means someone added a protection rule, which goes to the owner. Use `gh run view` to track every job and [loom-investigate-ci](../loom-investigate-ci/SKILL.md) for failures. Rerun failed jobs where the [recovery rules](../../../docs/development/release-process.md#a-failed-tag-or-signature) allow it.
+- When the line's maintenance branch `release/X.Y` does not exist, its first published final creates it with `git push origin "vX.Y.Z^{commit}:refs/heads/release/X.Y"`; after a final that published nothing, push the same way from the tag of the commit that should ship: the dead final's after a failed scan or build, the highest candidate's (`"vX.Y.Z-rc.N^{commit}:refs/heads/release/X.Y"`) for a misplaced final. Honor its branch rules. Keep tags fixed once pushed.
+- A final's tag run that fails before `docker-tag` publishes nothing, and its tag stays: create `release/X.Y` from the commit that should ship if the line has none, and release the fix as the next patch there, adding the tag to `UNRELEASED` in that patch's release PR before `prepare.py bump`, so its notes and upgrade rehearsal skip it; the entry also reaches `main`. When `main` still names that version, merge a branch at `release/X.Y`'s head into `main` with a merge commit (the one exception to squash-merging); otherwise add the entry in a one-line PR. Never delete `release/X.Y`. All as the [release process](../../../docs/development/release-process.md#what-the-release-workflow-does) says.
 
-## 1. The version
+## Verify the release
 
-- One version for the server, both images, the web app, both SDKs, the root skills and the chart's `appVersion`; `prepare.py` moves all of them and the chart's own `version`.
-- The coding-agent plugins keep their own version, bumped in the pull request that changes them. Raise their `MIN_SERVER_VERSION` as the [release process](../../../docs/development/release-process.md#cutting-the-release) step 2 says.
-- A minor for features, a patch for fixes only (on a release branch, §7), a major for a break beyond the N−1 rule. A field or op to be removed is announced one minor ahead, by hand under the notes' "What changed for clients" (the generated wire diff lists only what has changed), and served until the removal; after it, a removed field is named in `ignored_args` and a removed op answers `NotFound` ([unknown and removed fields](../../../docs/reference/http-api.md#unknown-and-removed-fields)).
-
-## 2. The release pull request
-
-Use `prep/release-X.Y.Z` for the release pull request, following the [branch and tag standard](../../../docs/development/release-process.md#branches-and-tags). For a major or minor, create its worktree from `origin/main` (`loom-dev-setup` §1) and target `main`; for a patch, start from and target `release/X.Y` (§7). Reserve `release/` for maintained `release/X.Y` lines. Read the existing branch rules before creating the preparation branch; resolve a refused update under those rules without renaming or retargeting it.
-
-With the tags fetched (`git fetch --tags`) and `gh` signed in:
-
-```bash
-.venv/bin/python scripts/release/prepare.py bump X.Y.Z
-```
-
-It refuses a prerelease, an older or an already tagged version before the notes, writes `release-notes.md`, then bumps every file. Read the notes: place every entry under "Unclassified", prune the operator-steps items that name no step and check the rest against their pull requests, and rewrite an entry a user could not act on. Open the pull request (`loom-ship-pr`) titled `Release X.Y.Z`, changelog category "Not for changelog", with the notes as its "Release notes" section. Just before it merges, rebase it and run `prepare.py notes X.Y.Z` again, so the notes name every pull request the tag ships.
-
-## 3. Release candidate and soak
-
-```bash
-git fetch origin main release/X.Y   # release/X.Y for a patch
-git tag vX.Y.Z-rc.1 <the release pull request's merge commit>
-git push origin vX.Y.Z-rc.1          # the owner's go-ahead first
-# The tag's run may take a few seconds to appear: re-run these two lines until the watch starts.
-run=$(gh run list -R ClickHouse/loom --workflow release.yml --branch vX.Y.Z-rc.1 -L 1 --json databaseId --jq '.[0].databaseId // empty')
-gh run watch -R ClickHouse/loom "${run:?no run for the tag yet}" --exit-status
-```
-
-A tag run whose image build failed on a download from outside GitHub (`curl: (7) Failed to connect` from an apt or key server), for a candidate or a final, is re-run with `gh run rerun "$run" -R ClickHouse/loom --failed`, which re-runs only the failed jobs and the jobs after them (the owner's go-ahead first). Never re-run it once another run has tagged the version ([a failed tag or signature](../../../docs/development/release-process.md#a-failed-tag-or-signature)).
-
-A prerelease takes neither Latest nor `:latest` and is not listed in the MCP Registry. Deploy it to a deployment you run (`loom-deploy`; on Kubernetes set `image.tag` and `extractor.image.tag` to `X.Y.Z-rc.N`) and use it for at least two days. A regression is fixed on `main`, whose files already name `X.Y.Z`; tag `rc.2` on the fix's merge commit (for a patch, on its merge commit on `release/X.Y`, as in §7) and soak again. Never move a tag: once its images are published, the workflow refuses a tag that points elsewhere. Once the final is tagged, a candidate's run is refused (`prepare.py check-tag`), and the message says whether to run the final, do nothing, or delete a stray tag.
-
-A candidate's registry dispatch (`gh workflow run release.yml -R ClickHouse/loom --ref vX.Y.Z-rc.N`, after the tag run passes, `release-check` included, and with the owner's go-ahead first) publishes PyPI's `X.Y.ZrcN`, the PEP 440 form the workflow writes into the SDK, and npm's `X.Y.Z-rc.N` under the `next` dist-tag, once its `pypi` and `npm` environments are approved (§4). `releases/latest/download/install.sh` serves the Latest release, which a candidate never becomes, so a candidate installs from its own URL: `https://github.com/ClickHouse/loom/releases/download/vX.Y.Z-rc.N/install.sh`.
-
-## 4. The final release
-
-On the same commit as the last release candidate, after `prepare.py notes X.Y.Z` there:
-
-```bash
-git tag vX.Y.Z <that commit>
-git push origin vX.Y.Z                                        # the owner's go-ahead first
-# watch it as in §3; after it passes, release-check included, the registry dispatch (it reuses the tag run's images):
-gh workflow run release.yml -R ClickHouse/loom --ref vX.Y.Z   # the owner's go-ahead first
-git push origin "vX.Y.Z^{commit}:refs/heads/release/X.Y"      # X.Y.0 only: the line's patch branch; the owner's go-ahead first
-```
-
-The registry dispatch's `pypi`, `npm` and `mcp-registry` jobs (only `pypi` and `npm` for a candidate) wait for a required reviewer of their environments once `github-release` passes. The owner approves them on the run's page, or with `gh`:
-
-```bash
-tag=vX.Y.Z   # vX.Y.Z-rc.N for a candidate
-# Once the run shows waiting (after github-release): the GET then lists pypi and npm, and mcp-registry for a final.
-dispatch=$(gh run list -R ClickHouse/loom --workflow release.yml --branch "$tag" --event workflow_dispatch --status waiting -L 1 --json databaseId --jq '.[0].databaseId // empty')
-gh api "repos/ClickHouse/loom/actions/runs/${dispatch:?no dispatch run for the tag is waiting yet}/pending_deployments" --jq '.[] | [.environment.id, .environment.name, .current_user_can_approve] | @tsv'   # true: this gh account can approve
-ids=(); for id in $(gh api "repos/ClickHouse/loom/actions/runs/${dispatch:?no dispatch run for the tag is waiting yet}/pending_deployments" --jq '.[].environment.id'); do ids+=(-F "environment_ids[]=$id"); done
-gh api -X POST "repos/ClickHouse/loom/actions/runs/${dispatch:?no dispatch run for the tag is waiting yet}/pending_deployments" "${ids[@]}" -f state=approved -f comment="Release $tag"   # the owner's go-ahead first
-```
-
-To publish only the images and the GitHub Release, as for a `clickhouse_image` or `allow_clickhouse_downgrade` dispatch that stands in for a stopped tag run ([when the clickhouse job stops](../../../docs/development/release-process.md#when-the-clickhouse-job-stops)), send the POST with `-f state=rejected -f comment="Registries not published for $tag"`. The run then fails on those jobs, while the images and the GitHub Release stay published.
-
-The final's bundle keeps the ClickHouse release its candidate soaked with. GitHub generates the Release's notes from the previous final (`prepare.py previous`); paste the release pull request's notes above them (release process, step 6). The tag run ends with `release-check` on the published installer. A failed job: `loom-investigate-ci`; the workflow's own recovery paths (a package first pushed private, a refused ClickHouse downgrade, a failed file signing, and [a failed tag or signature](../../../docs/development/release-process.md#a-failed-tag-or-signature)) are in the release process. A failed file signing is recovered with "Re-run failed jobs" on the run that failed, and when that is the tag run, before any dispatch.
-
-## 5. Check it from outside
-
-After the registry dispatch, check the release as a user meets it:
-
-```bash
-gh workflow run release-check.yml -R ClickHouse/loom -f version=X.Y.Z -f previous_version=<the release before>
-```
-
-Signed in to nothing, it runs the one-line installer (`curl -fsSL https://github.com/ClickHouse/loom/releases/latest/download/install.sh -o loom-install.sh && sh loom-install.sh && rm loom-install.sh`, checking that `latest` serves this version, or the version's own URL when it is not Latest) in clean Debian, Ubuntu and Alpine containers on amd64 and arm64: install, a `memory.set`/`memory.search` round trip, a re-run, and an upgrade from the previous release. It verifies both images' signatures (`scripts/release/verify_signatures.sh`) and every release file's (`scripts/release/verify_release_files.sh`) and, unless `-f sdks=false`, installs `clickhouse-loom==X.Y.Z` from PyPI and `@clickhouse/loom@X.Y.Z` from npm, verifying the npm package's registry signatures and attestations (`npm audit signatures`). Then by hand, the MCP Registry listing, npm's dist-tags and PyPI's provenance:
+Read the published GitHub Release and confirm the reviewed opening, then the package and image versions from the tagged run and the registries. Check both image version tags and their moving tags, PyPI provenance, the npm dist-tag and signatures, the Rust version, for a final the n8n nodes package (`n8n-publish.yml` on the tag, which fails until an npm administrator's first publish of the package, as [its README](../../../integrations/n8n/README.md#publishing) says), and the MCP Registry listing:
 
 ```bash
 curl -fsS "https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.ClickHouse/loom" | jq '.servers[].server.version'   # lists X.Y.Z
-npm view @clickhouse/loom dist-tags   # latest names the highest final
-curl -fsS -o /dev/null https://pypi.org/integrity/clickhouse-loom/X.Y.Z/clickhouse_loom-X.Y.Z-py3-none-any.whl/provenance   # exits 0: PyPI holds the wheel's provenance
+npm view @clickhouse/loom dist-tags   # latest names the highest final; next a candidate
+curl -fsS -o /dev/null https://pypi.org/integrity/clickhouse-loom/X.Y.Z/clickhouse_loom-X.Y.Z-py3-none-any.whl/provenance   # X.Y.ZrcN for a candidate
 ```
 
-For a candidate, the MCP Registry does not list it, `next` names `X.Y.Z-rc.N`, and the PyPI path takes `X.Y.ZrcN` in both places.
+The plugins, in a throwaway `HOME`: `claude plugin marketplace add ClickHouse/loom && claude plugin install clickhouse-loom@loom`, and `codex plugin marketplace add ClickHouse/loom` then install `loom` from it; each lists the plugin version on `main`, and its SessionStart against this server prints no `loom:` line about the server's version. The autonomous release run includes installer, signature, upgrade and package-install checks. Report any skipped, blocked or failed check and provide the release and run links.
 
-npm can take several minutes to list a version it has just accepted ("Your package is being processed"), so re-run a failed `sdks` job of `release-check` and read `dist-tags` again before calling the publish missing. Both SDKs publish through trusted publishing, with no token in the workflow, which is why PyPI holds the wheel's provenance and `npm audit signatures` finds an attestation.
+Draft an announcement only when requested. A public post needs authorization. Use the ongoing release-announcements discussion and check for the same version before posting.
 
-The plugins, in a throwaway `HOME`: `claude plugin marketplace add ClickHouse/loom && claude plugin install loom@loom`, and `codex plugin marketplace add ClickHouse/loom` then install `loom` from it; each lists the plugin version on `main`, and its SessionStart against this server prints no `loom:` line about the server's version. Post what you checked, with the run links, on the release pull request (the owner's go-ahead first).
+## Recover a release
 
-## 6. Something is wrong
-
-- **The installer or an image is bad**: move back only the tags the bad release took, checking the previous release's signature before moving each ([a failed tag or signature](../../../docs/development/release-process.md#a-failed-tag-or-signature) has the commands), then ship a patch.
-  - A final took `:X.Y`: point it at the previous patch of that line. An `X.Y.0` has none, so `:X.Y` stays until `X.Y.1`.
-  - When the bad release is also Latest (`GITHUB_REPOSITORY=ClickHouse/loom python3 scripts/release/make_latest.py X.Y.Z` prints `true`, with `gh` signed in), point Latest at the release that held it before, the highest final below it (`gh release edit v<that release> -R ClickHouse/loom --latest`), and both images' `:latest` there. After that, never dispatch or re-run the bad tag: its `github-release` job makes it Latest again until a higher final is tagged.
-  - A candidate took neither.
-
-  Never delete a release's assets or tag: an installed version reruns its installer from them. A host already on the bad release keeps it until the patch: the older installer refuses to run over a newer install; going back is [downgrading an installer install](../../../docs/operations/upgrades.md#downgrading-an-installer-install), ClickHouse pinned first.
-- **An SDK is bad**: yank it on PyPI (the project's settings: the release, Yank, with the reason), which keeps pinned installs working; `npm deprecate @clickhouse/loom@X.Y.Z "<reason>; use <fixed version>"` and move the dist-tag it took back, as for the images: `latest` to the version that held it before, `release-X.Y` to the previous patch of that line (`npm dist-tag add @clickhouse/loom@<that version> <tag>`). A version number is never reused: the fix is a new patch.
-- **The MCP Registry listing**: publish the patch; the registry lists the newest version.
-
-## 7. A patch release
-
-For a supported line only: any fix for N, and for N−1 only what [supported versions](../../../docs/operations/supported-versions.md#release-lines) lists. The fix merges to `main` first, then reaches the line in its own pull request against `release/X.Y`, where CI runs as on `main`:
-
-```bash
-git switch -c fix/X.Y-<what> origin/release/X.Y
-git cherry-pick -x -s <the merge commit on main>
-```
-
-Once it merges, the release pull request follows as in §2, from `origin/release/X.Y` and against it, with `prepare.py bump X.Y.<Z+1>`: in one pull request with the fix, the notes would leave the fix out, as they skip the commit that bumps the version. Tag the release pull request's merge commit as in §3 and §4. Latest, `:latest` and npm's `latest` go only to the highest final version, so a patch to N−1 leaves them on N; its npm package goes to the `release-X.Y` dist-tag.
+Use [a failed tag or signature](../../../docs/development/release-process.md#a-failed-tag-or-signature) and [downgrading an installer install](../../../docs/operations/upgrades.md#downgrading-an-installer-install). The owner's rollback authorization names the moving tags, release labels or registry labels to restore. Keep versioned tags and assets available to installations pinned to that version. Fix the fault in a higher version. Check the former image's signature before moving an image tag back. Once Latest is moved back, never dispatch or re-run the bad tag: its `github-release` job makes it Latest again. A bad SDK follows [a bad SDK](../../../docs/development/release-process.md#a-bad-sdk): a PyPI yank, `npm deprecate` with its dist-tags moved back and a `cargo yank` keep pinned versions installable.

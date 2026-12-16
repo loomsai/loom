@@ -17,6 +17,7 @@ import time
 from typing import Any, Protocol
 
 from server.core.errors import caller_text
+from server.core.ttl_cache import TtlCache
 from server.settings import settings
 from server.tracker.domain.contract import ContractFailed
 from server.tracker.domain.errors import TrackerUnavailable
@@ -25,8 +26,10 @@ from server.tracker.store.source.sql import KIND_TABLES, RESTRICTED_TABLES
 
 log = logging.getLogger(__name__)
 
-_MAX_CACHE = 4096
-_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+# A read's rows by source, read and arguments, kept the TTL from its read's start.
+_cache: TtlCache[str, list[dict[str, Any]]] = TtlCache(
+    lambda: settings.tracker_live_cache_ttl_s, name="tracker.source_rows", maxsize=4096
+)
 
 
 def reset_cache_for_tests() -> None:
@@ -222,10 +225,10 @@ class SourceBase:
             sql = report.rewrite(sql, self.db)
         args = json.dumps(cache_key, sort_keys=True, default=str)
         key = f"{self.org}|{self.namespace}|{tag}|{args}"
-        now = time.monotonic()
         hit = _cache.get(key)
-        if hit is not None and hit[0] > now:
-            return hit[1]
+        if hit is not None:
+            return hit
+        started = time.monotonic()
         gate = _the_gate()
         ms = budget_ms if budget_ms else int(settings.tracker_live_budget_ms)
         budget_s = max(0.05, ms / 1000.0)
@@ -252,9 +255,7 @@ class SourceBase:
         ttl = float(ttl_s) if ttl_s else float(settings.tracker_live_cache_ttl_s)
         if not rows:
             ttl = min(ttl, 60.0)  # an unknown number may land within minutes
-        if len(_cache) >= _MAX_CACHE:
-            _cache.clear()
-        _cache[key] = (now + ttl, rows)
+        _cache.put(key, rows, ttl_s=ttl, started=started)
         return rows
 
     async def _resolve_ids(

@@ -10,6 +10,7 @@ from server.core.grant_sql import LIVE_GRANT
 from server.core.repo_base import _CHClient, _default_client
 from server.core.versions import next_version
 from server.knowledge.domain.connected_accounts import ConnectedAccount
+from server.knowledge.domain.restore import RestoreRefused
 from server.settings import settings
 
 TABLE = "loom.connected_accounts"
@@ -176,7 +177,7 @@ async def restore_keys(
         params={"owner": owner or ("", "", ""), "limit": maximum + 1},
     )
     if len(rows) > maximum:
-        raise RuntimeError("connected_restore_inventory_bound")
+        raise RestoreRefused("connected_restore_inventory_bound")
     return [(row["org"], row["subject"], row["kind"], row["connection_id"]) for row in rows]
 
 

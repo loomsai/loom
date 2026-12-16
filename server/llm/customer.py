@@ -55,11 +55,12 @@ _attribution: contextvars.ContextVar[Attribution | None] = contextvars.ContextVa
 _system: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "loom_model_call_system", default=False
 )
-# Inside a `loom` command (server/cli/app.py), which names its namespace or none.
+# Inside a `loom` command (server/cli/dispatch.py), which names its namespace or none.
 _cli: contextvars.ContextVar[bool] = contextvars.ContextVar("loom_model_call_cli", default=False)
 
-# Not an org: the identity tuple's "none", and an org-wide token's wildcard.
-_NO_ORG = ("", "-", "*")
+# Not an org: the identity tuple's "none", a cell's blanked org and an org-wide token's
+# wildcard.
+NOT_AN_ORG = ("", "-", "*")
 
 log = logging.getLogger(__name__)
 # A missed call path is logged once a minute per feature, not on every call.
@@ -93,6 +94,8 @@ class SwitchUnread(BackendUnavailableError):
 # provider fault, so a fail-open caller (a reranker, classify) lets these
 # through, and a job leaves its rows as they are to try again later; a queued
 # extraction request naming no customer still fails, since it never clears.
+# The code search's pick and the cause call after it keep the ranking and the
+# picks when the gateway refuses their call, and let require()'s holds through.
 HOLDS: tuple[type[LoomServerError], ...] = (
     Unattributed,
     ModelCallsDisabled,
@@ -153,11 +156,24 @@ def for_org(
 
 @contextlib.contextmanager
 def attributed(a: Attribution) -> Iterator[None]:
-    """Model calls made inside this block are for `a` (a group `groups` made)."""
+    """Model calls made inside this block are for `a` (a group `groups` made). Under the
+    Postgres authority its ClickHouse statements carry the org's quota key, `<org>:`,
+    unless a request's own key is set: query_log then names the org of a job's work,
+    which usage_cost_rollup reads. ClickHouse-only runs no rollup and sets none: a key
+    splits the async inserts of different orgs into parts of their own."""
+    from server.auth.context import org_quota_key
+    from server.core import pg
+    from server.core.ch import quota_key_var
+
     token = _attribution.set(a)
+    key = None
+    if a.org not in NOT_AN_ORG and not quota_key_var.get() and pg.enabled():
+        key = quota_key_var.set(org_quota_key(a.org))
     try:
         yield
     finally:
+        if key is not None:
+            quota_key_var.reset(key)
         _attribution.reset(token)
 
 
@@ -194,7 +210,7 @@ def attribution() -> Attribution:
     """Whom the current model call is for: what `for_org` names, else the
     request's identity and its token's subject; empty when neither names an org."""
     named = _attribution.get()
-    if named is not None and named.org not in _NO_ORG:
+    if named is not None and named.org not in NOT_AN_ORG:
         return named
     org = genai.request_org()
     if not org:
@@ -208,6 +224,18 @@ def attribution() -> Attribution:
         subject=(auth.subject or "") if auth is not None else "",
         user_id=ident.get("user_id", ""),
     )
+
+
+def named_org() -> str:
+    """The org `for_org` or `attributed` names for the current model call; "" when none
+    does (a request's org is its admission's, not read here)."""
+    named = _attribution.get()
+    return named.org if named is not None and named.org not in NOT_AN_ORG else ""
+
+
+def is_system() -> bool:
+    """Whether the current model call is the deployment's own (`system`)."""
+    return _system.get()
 
 
 def job_call() -> bool:
@@ -322,19 +350,10 @@ def feature() -> str:
 async def groups(rows: Iterable[Attribution]) -> dict[Attribution, list[int]]:
     """The positions of `rows` grouped by whom a call for them is, in first-seen
     order: one model call per group (`attributed`), since a call names a single
-    customer and identity. With no customer or identity header nothing reads
-    whom a call is for, so every position is one group, unless an org among
-    them is switched off: then each org is its own group, so the switch refuses
-    that org's call and the others go on."""
+    org and identity. Each org is its own group even when no header reads it: the
+    usage meter bills a call's spend to the org it names, and the switch refuses
+    one org's call while the others go on."""
     rows = list(rows)
-    if not rows:
-        return {}
-    if (
-        not settings.inference_customer_header
-        and not splits()
-        and {r.org for r in rows}.isdisjoint(await switched_off_orgs())
-    ):
-        return {Attribution(): list(range(len(rows)))}
     # One group per rendered identity: rows of two namespaces one agent owns share a
     # call. An identity that cannot be read is its own group, held where it is called.
     keys: dict[Attribution, tuple[str, object]] = {}

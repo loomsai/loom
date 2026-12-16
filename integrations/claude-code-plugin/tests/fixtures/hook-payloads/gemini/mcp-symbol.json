@@ -1,0 +1,17 @@
+{
+  "session_id": "590ba6ac-8ac8-450b-b33a-5a9171cfd566",
+  "transcript_path": "{home}/.gemini/tmp/loom-code-hook-repo-5jmmca/chats/session-2026-12-13T12-17-590ba6ac.jsonl",
+  "cwd": "{cwd}",
+  "hook_event_name": "BeforeTool",
+  "timestamp": "2026-12-13T12:17:47.697Z",
+  "tool_name": "mcp_loom_loom_code_symbol",
+  "tool_input": {
+    "name": "f0",
+    "namespace": "code-x"
+  },
+  "mcp_context": {
+    "server_name": "loom",
+    "tool_name": "loom_code_symbol",
+    "url": "http://127.0.0.1:7813/mcp?toolset=coding"
+  }
+}

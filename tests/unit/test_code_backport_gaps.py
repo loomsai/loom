@@ -26,6 +26,7 @@ import server.tracker.app.binding as binding
 from server.code.api.models_history import CodeBackportGapInput, CodeBackportGapsInput
 from server.code.store import backport_gaps as gr
 from server.core.errors import AuthInsufficientError
+from server.observability import degradations
 from server.operations.base import Role
 from server.operations.registry import OPERATIONS_BY_NAME
 from server.settings import settings
@@ -397,6 +398,32 @@ async def test_tip_presence_and_line_history_read_the_real_mirror(mirror) -> Non
 
 
 @pytest.mark.asyncio
+async def test_the_history_stage_of_a_namespace_no_entry_indexes_names_the_missing_entry(
+    mirror, mirror_here, monkeypatch
+) -> None:
+    """Each branch row of a namespace no repository entry indexes names the missing
+    entry, not a ref the mirror lacks. The entry's own namespace reads its branch."""
+    from server.code.app.index import mirrors
+    from server.code.domain.index import repos
+    from tests.unit.code_fixtures import repo_config
+
+    git_dir, branch = mirror
+    entries = [
+        repo_config(namespace="code-a", repo="o/a", git_dir=git_dir, git_branch="main"),
+        repo_config(namespace="code-a-rel", repo="o/a", git_dir=git_dir, git_branch=branch),
+    ]
+    monkeypatch.setattr(repos, "configured_repos", lambda: entries)
+    groups = _mirror_groups(
+        ["    return x;", "int keep_me(int x)"],
+        ["    return x + fixed(x);", "int keep_me(int x, bool fixed)"],
+    )
+    out = await h._history_stage("o", "code-b", ["code-a-rel"], groups, wall_ms=10_000)
+    assert out["code-a-rel"].reason == mirrors.NO_ENTRY_MIRROR
+    out = await h._history_stage("o", "code-a", ["code-a-rel"], groups, wall_ms=10_000)
+    assert (out["code-a-rel"].reason, out["code-a-rel"].verdict) == ("", "gap")
+
+
+@pytest.mark.asyncio
 async def test_branch_history_decides_from_the_tip_then_the_history(mirror) -> None:
     git_dir, branch = mirror
     gate = asyncio.Semaphore(2)
@@ -526,14 +553,50 @@ async def test_branch_history_decides_from_the_tip_then_the_history(mirror) -> N
 
 
 @pytest.mark.asyncio
-async def test_a_ref_or_mirror_that_is_not_there_is_never_path_absent(mirror) -> None:
-    """A branch the mirror has not fetched, or no mirror at all, reads nothing: no
-    verdict, never `not_affected` for paths nobody looked at."""
+async def test_a_ref_or_mirror_that_is_not_there_is_never_path_absent(mirror, tmp_path) -> None:
+    """A branch the mirror has not fetched reads nothing: no verdict, never
+    `not_affected` for paths nobody looked at. A mirror git cannot read (none there,
+    or an empty directory) is a failed read, not a missing ref."""
     git_dir, branch = mirror
     groups = _mirror_groups(["    return x;", "int keep_me(int x)"], ["a b c d"])
-    for gd, br in [(git_dir, "no-such-branch"), ("/nonexistent/mirror.git", branch)]:
-        hp = await ph.branch_history(gd, br, groups)
-        assert (hp.verdict, hp.reason, hp.paths_absent) == ("", "no_branch_ref", 0), (gd, br)
+    hp = await ph.branch_history(git_dir, "no-such-branch", groups)
+    assert (hp.verdict, hp.reason, hp.paths_absent) == ("", "no_branch_ref", 0)
+    (tmp_path / "empty").mkdir()
+    for gd in ("", "/nonexistent/mirror.git", str(tmp_path / "empty")):
+        with pytest.raises(ph.MirrorReadError):
+            await ph.branch_history(gd, branch, groups)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_line_probe_is_named(mirror, monkeypatch) -> None:
+    """`git log -S` exits 0 when no commit matches; any other exit is git refusing the
+    read, which the leg names and does not decide on."""
+    git_dir, branch = mirror
+    real = ph._git_rc
+
+    async def _log_refused(gd, *args, timeout_s):
+        if args and args[0] == "log":
+            return 128, ""
+        return await real(gd, *args, timeout_s=timeout_s)
+
+    monkeypatch.setattr(ph, "_git_rc", _log_refused)
+    with pytest.raises(ph.MirrorReadError):
+        await ph.line_history(git_dir, branch, "a.cpp", "return x;")
+    with pytest.raises(ph.MirrorReadError):
+        await ph.line_origin(git_dir, branch, "a.cpp", "return x;", pr_number=99, merge_sha="")
+    degradations.begin()
+    removed_leg = _mirror_groups(
+        ["    auto never_a = 1;", "    auto never_b = 2;"],
+        ["    auto also_absent = 3;", "    auto and_this = 4;"],
+    )
+    added_leg = _mirror_groups(
+        ["    auto never_a = 1;"], ["    int picked_line = 7;", "    return x;"]
+    )
+    for groups in (removed_leg, added_leg):
+        hp = await ph.branch_history(git_dir, branch, groups, pr_number=99)
+        assert hp.verdict == "" and hp.reason == "error:MirrorReadError"
+        assert hp.lines and {x.state for x in hp.lines} == {"error:MirrorReadError"}
+    assert degradations.current() == ["git_mirror: patch_history_line_unread (MirrorReadError)"]
 
 
 @pytest.mark.asyncio
@@ -773,6 +836,7 @@ async def test_history_deadline_and_error_leave_the_floor(wired, monkeypatch) ->
 
     monkeypatch.setattr(ph, "branch_history", _hang)
     monkeypatch.setattr(settings, "code_backport_history_budget_ms", 50)
+    degradations.begin()
     out = await h.handle_code_backport_gap(
         CodeBackportGapInput(
             org=ORG, namespace=NS, pr_number=115670, history=True, branches=["26.6", "26.5"]
@@ -782,6 +846,296 @@ async def test_history_deadline_and_error_leave_the_floor(wired, monkeypatch) ->
     assert by["26.6"]["presence"]["history"]["reason"] == "error:RuntimeError"
     assert by["26.5"]["presence"]["history"]["reason"] == "deadline"
     assert all(b["basis"] == "symbol" and b["epistemic"] == "lower_bound" for b in out.branches)
+    # the stage's wall is a fixed setting, so a cut is a slow read and is named
+    assert {
+        "git_mirror: branch_history_unread (RuntimeError)",
+        "git_mirror: branch_history_timed_out",
+    } <= set(degradations.current())
+
+
+_CUT_NS, _CUT = "code-clickhouse-26-5", "26.5"
+_BRANCH_HISTORY = ph.branch_history  # the real read, which `wired` replaces
+
+
+async def _slow(*_a: Any, **_k: Any) -> Any:
+    await asyncio.sleep(5)
+
+
+async def _raises(*_a: Any, **_k: Any) -> Any:
+    raise RuntimeError("boom")
+
+
+def _on_cut_branch(monkeypatch, repo, name, then) -> None:
+    """`repo.<name>` answers as before on every branch but the cut one, where `then` runs."""
+    original = getattr(repo, name)
+
+    async def read(org, ns, *a, **k):
+        return await (then() if ns == _CUT_NS else original(org, ns, *a, **k))
+
+    monkeypatch.setattr(repo, name, read)
+
+
+def _history_on_cut_branch(monkeypatch, then) -> None:
+    answered = ph.branch_history
+
+    async def read(git_dir, branch, groups, **kw):
+        fn = then if branch == _CUT else answered
+        return await fn(git_dir, branch, groups, **kw)
+
+    monkeypatch.setattr(ph, "branch_history", read)
+
+
+async def _git_timed_out(*_a: Any, **_k: Any) -> Any:
+    # what `_git_rc` notes for a git command past its bound; the leg reads it as `deadline`
+    degradations.partial("git_mirror", "patch_history_timed_out", TimeoutError())
+    return ph.HistoryPresence(reason="deadline")
+
+
+async def _tip_unread(*_a: Any, **_k: Any) -> Any:
+    hp = ph.HistoryPresence()
+    hp.reason = ph._unread(OSError("tip"))
+    return hp
+
+
+def _line_unread(monkeypatch, wired) -> None:
+    answered = ph.branch_history
+
+    async def read(git_dir, branch, groups, **kw):
+        hp = await answered(git_dir, branch, groups, **kw)
+        hp.lines.append(ph._unread_line(SRC, "return x;", OSError("line")))
+        return hp
+
+    _history_on_cut_branch(monkeypatch, read)
+
+
+def _lag_unknown(monkeypatch, wired) -> None:
+    as_of = h.index_as_of
+
+    async def read(repo, org, ns):
+        if ns != _CUT_NS:
+            return await as_of(repo, org, ns)
+        degradations.partial("git_mirror", "lag_unknown", "git rev-list failed")
+        return {**(await as_of(repo, org, ns)), "lag_commits": -1, "status": "unknown"}
+
+    monkeypatch.setattr(h, "index_as_of", read)
+
+
+def _budget(monkeypatch, name) -> None:
+    monkeypatch.setattr(settings, name, 50)
+
+
+# How one branch's read produces each per-branch note, through the real stage where cheap.
+_BRANCH_CASES = {
+    "code_index: symbol_presence_timed_out": lambda mp, w: (
+        _budget(mp, "code_backport_presence_budget_ms"),
+        _on_cut_branch(mp, w["repo"], "symbol_names_present", _slow),
+    ),
+    "code_index: symbol_presence_unread": lambda mp, w: _on_cut_branch(
+        mp, w["repo"], "symbol_names_present", _raises
+    ),
+    "code_index: patch_presence_timed_out": lambda mp, w: (
+        _budget(mp, "code_backport_patch_budget_ms"),
+        _on_cut_branch(mp, w["repo"], "chunks_for_patch", _slow),
+    ),
+    "code_index: patch_presence_unread": lambda mp, w: _on_cut_branch(
+        mp, w["repo"], "chunks_for_patch", _raises
+    ),
+    "git_mirror: branch_history_timed_out": lambda mp, w: (
+        _budget(mp, "code_backport_history_budget_ms"),
+        _history_on_cut_branch(mp, _slow),
+    ),
+    "git_mirror: branch_history_unread": lambda mp, w: _history_on_cut_branch(mp, _raises),
+    "git_mirror: patch_history_timed_out": lambda mp, w: _history_on_cut_branch(mp, _git_timed_out),
+    "git_mirror: patch_history_unread": lambda mp, w: _history_on_cut_branch(mp, _tip_unread),
+    "git_mirror: patch_history_line_unread": _line_unread,
+    "git_mirror: lag_unknown": _lag_unknown,
+}
+
+
+def test_every_per_branch_note_has_a_worker_case() -> None:
+    assert set(_BRANCH_CASES) == h.BRANCH_NOTES
+
+
+async def _worker_pass(monkeypatch) -> tuple[list[Any], Any, Any, list[str]]:
+    """One nightly `compute_fix` over three branches through the composed read: its rows,
+    result, pass context, and the notes the read made."""
+    from types import SimpleNamespace
+
+    import server.code.domain.index.repos as repos
+    from server.workers import pass_context
+
+    three = {"code-clickhouse-26-4": "26.4", _CUT_NS: _CUT, "code-clickhouse-26-6": "26.6"}
+    monkeypatch.setattr(
+        repos,
+        "configured_repos",
+        lambda: [_Cfg(NS, "master"), *(_Cfg(n, v) for n, v in three.items())],
+    )
+    seen: list[str] = []
+
+    async def runner(req):
+        out = await h.run_backport_gap(req)
+        seen.extend(degradations.current())
+        return out
+
+    ctx = pass_context.begin("code_backport_gaps")
+    degradations.begin()
+    result = wk.BackportGapsResult()
+    try:
+        rows = await wk.compute_fix(
+            SimpleNamespace(org=ORG, namespace=NS),
+            115670,
+            {},
+            runner=runner,
+            result=result,
+            stamp=NOW,
+            version=1,
+        )
+    finally:
+        pass_context.clear()
+    return rows, result, ctx, seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("note", sorted(_BRANCH_CASES))
+async def test_one_branchs_note_still_writes_every_branch_row(wired, monkeypatch, note) -> None:
+    """One branch's read makes a note `BRANCH_NOTES` lists: that branch's row claims only
+    what the reads that answered show, so the fix is written whole and the pass notes no
+    failure."""
+    _BRANCH_CASES[note](monkeypatch, wired)
+    rows, result, ctx, seen = await _worker_pass(monkeypatch)
+    assert note in {n.split(" (", 1)[0] for n in seen}
+    assert sorted(r["branch"] for r in rows) == ["26.4", "26.5", "26.6"]
+    assert result.fixes_computed == 1 and result.fixes_unavailable == 0
+    assert ctx.count == 0
+
+
+@pytest.mark.asyncio
+async def test_a_branch_history_cut_writes_that_branch_at_its_floor(wired, monkeypatch) -> None:
+    _BRANCH_CASES["git_mirror: branch_history_timed_out"](monkeypatch, wired)
+    rows, _, _, _ = await _worker_pass(monkeypatch)
+    by = {r["branch"]: r for r in rows}
+    assert (by["26.6"]["verdict"], by["26.6"]["epistemic"], by["26.6"]["basis"]) == (
+        "gap",
+        "exact",
+        "history",
+    )
+    assert (by["26.5"]["basis"], by["26.5"]["epistemic"], by["26.5"]["settled"]) == (
+        "symbol",
+        "lower_bound",
+        0,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_branch_file_presence_read_that_failed_leaves_the_fix_unwritten(
+    wired, monkeypatch
+) -> None:
+    """A fix with files and no symbols reads each branch's file presence. One that fails
+    would read as `no_index`, not `error:*`, so the fix keeps last night's rows."""
+
+    class _FilesOnly(_Source):
+        async def pr_change(self, org, ns, n):
+            return {**(await super().pr_change(org, ns, n)), "hunk_contexts": []}
+
+    wired["src"] = _FilesOnly()
+    _on_cut_branch(monkeypatch, wired["repo"], "live_paths_present", _raises)
+    rows, result, ctx, seen = await _worker_pass(monkeypatch)
+    assert "code_index: file_presence_unread (RuntimeError)" in seen
+    assert rows == [] and result.fixes_unavailable == 1
+    assert [f[:2] for f in ctx.failures] == [("code_backport_gaps:#115670", "FellBack")]
+
+
+@pytest.mark.asyncio
+async def test_a_branch_ledger_read_that_failed_leaves_the_fix_unwritten(
+    wired, monkeypatch
+) -> None:
+    """Without the ledger's backport PRs a branch could read `gap` where it holds the
+    backport, so the fix keeps last night's rows."""
+    _on_cut_branch(monkeypatch, wired["repo"], "backport_prs_titled", _raises)
+    rows, result, ctx, seen = await _worker_pass(monkeypatch)
+    assert "code_index: backport_ledger_dropped (RuntimeError)" in seen
+    assert rows == [] and result.fixes_unavailable == 1
+    assert [f[:2] for f in ctx.failures] == [("code_backport_gaps:#115670", "FellBack")]
+
+
+@pytest.mark.asyncio
+async def test_a_branch_index_watermark_read_that_failed_leaves_the_fix_unwritten(
+    wired, monkeypatch
+) -> None:
+    """Without the index watermark a branch can read `unknown(no_index)` where it would read
+    `not_affected`, so the fix keeps last night's rows."""
+    as_of = h.index_as_of
+
+    async def read(repo, org, ns):
+        if ns != _CUT_NS:
+            return await as_of(repo, org, ns)
+        degradations.partial("code_index", "as_of_unread", RuntimeError("boom"))
+        return {}
+
+    monkeypatch.setattr(h, "index_as_of", read)
+    rows, result, ctx, seen = await _worker_pass(monkeypatch)
+    assert "code_index: as_of_unread (RuntimeError)" in seen
+    assert rows == [] and result.fixes_unavailable == 1
+    assert [f[:2] for f in ctx.failures] == [("code_backport_gaps:#115670", "FellBack")]
+
+
+@pytest.mark.asyncio
+async def test_a_mirror_git_cannot_read_is_named_and_every_row_written(
+    wired, monkeypatch, tmp_path
+) -> None:
+    """An empty directory as the mirror: `rev-parse` exits 128, not the ref's miss (1),
+    so the branch's history read is named, and the fix is still written whole."""
+
+    async def read(git_dir, branch, groups, **kw):
+        return await _BRANCH_HISTORY(str(tmp_path), branch, groups, **kw)
+
+    _history_on_cut_branch(monkeypatch, read)
+    rows, result, ctx, seen = await _worker_pass(monkeypatch)
+    assert "git_mirror: branch_history_unread (MirrorReadError)" in seen
+    assert sorted(r["branch"] for r in rows) == ["26.4", "26.5", "26.6"]
+    assert result.fixes_unavailable == 0 and ctx.count == 0
+
+
+@pytest.mark.asyncio
+async def test_a_branch_whose_lag_is_unknown_writes_the_rows_it_would_without(
+    wired, monkeypatch
+) -> None:
+    """No row stores a branch's lag, so an unknown one changes no row."""
+    without, _, _, _ = await _worker_pass(monkeypatch)
+    _lag_unknown(monkeypatch, wired)
+    rows, _, _, seen = await _worker_pass(monkeypatch)
+    assert "git_mirror: lag_unknown (git rev-list failed)" in seen
+    assert rows == without  # 26.5's row as well
+
+
+@pytest.mark.asyncio
+async def test_a_symbol_presence_read_cut_or_failed_is_named(monkeypatch) -> None:
+    import server.code.app.search_fanout as fanout
+
+    class _Repo:
+        async def symbol_names_present(self, org, ns, names):
+            if ns == "failed":
+                raise RuntimeError("boom")
+            await asyncio.sleep(5)
+            return {}
+
+    async def _authorize(org, namespaces, *, op="code.search"):
+        return None
+
+    async def _as_of(repo, org, ns):
+        return {"commit": "head"}
+
+    monkeypatch.setattr(fanout, "authorize", _authorize)
+    monkeypatch.setattr(h, "index_as_of", _as_of)
+    degradations.begin()
+    out = await h._symbol_presence("o", _Repo(), ["failed", "slow"], ["f"], 50)
+    assert out == {
+        "f": {"failed": ("unknown", "error:RuntimeError"), "slow": ("unknown", "deadline")}
+    }
+    assert degradations.current() == [
+        "code_index: symbol_presence_unread (RuntimeError)",
+        "code_index: symbol_presence_timed_out",
+    ]
 
 
 def test_branch_refs_come_from_the_configuration(monkeypatch) -> None:
@@ -1017,6 +1371,39 @@ async def test_pass_computes_labelled_fixes_writes_rows_in_batches_and_counts(wo
         "wall_ms",
         "resume",
     }
+
+
+@pytest.mark.asyncio
+async def test_a_workers_pod_reports_only_the_trunks_its_shard_owns(
+    worker_cfg, monkeypatch
+) -> None:
+    """In Postgres mode another workers pod holds the trunk's mirror: it reports."""
+    from server.code.app.index import shards
+
+    placed: list[str] = []
+
+    async def theirs(entries, key=shards.mirror_key):
+        placed.extend(key(e) for e in entries)
+        return []
+
+    calls: list[Any] = []
+
+    async def _runner(req):
+        calls.append(req)
+        return _out(req.pr_number)
+
+    monkeypatch.setattr(shards, "owned", theirs)
+    result = wk.BackportGapsResult()
+    await wk._run(
+        result,
+        now=NOW,
+        repo=_GapsRepo(stamps={}),
+        code_repo=_CodeRepo([101]),
+        source_factory=lambda org, ns: _WantedSource([105]),
+        runner=_runner,
+    )
+    assert placed == [_Cfg(NS, "master").git_dir]
+    assert calls == [] and result.namespaces == 0
 
 
 @pytest.mark.asyncio
@@ -1376,3 +1763,122 @@ async def test_a_failed_path_listing_is_not_a_missing_path(mirror, monkeypatch) 
     monkeypatch.setattr(ph, "_git_rc", _ls_fails)
     hp = await ph.branch_history(git_dir, branch, _mirror_groups(["    return x;"], []))
     assert hp.verdict == "" and hp.reason == "error:MirrorReadError" and hp.paths_absent == 0
+
+
+@pytest.mark.asyncio
+async def test_a_fix_whose_read_fell_back_writes_nothing(caplog) -> None:
+    """A branch's ledger read that failed can flip its verdict: the fix is read once
+    more, and when that falls back too it keeps last night's rows, as for a tracker
+    miss, the log names the notes and the pass's own notes hold none of them."""
+    import logging
+    from types import SimpleNamespace
+
+    from server.observability import degradations
+
+    calls: list[int] = []
+
+    async def _runner(req):
+        calls.append(req.pr_number)
+        degradations.partial("code_index", "backport_ledger_dropped", ConnectionError("x"))
+        return _out(req.pr_number)
+
+    degradations.begin()
+    result = wk.BackportGapsResult()
+    with caplog.at_level(logging.INFO, logger=wk.logger.name):
+        rows = await wk.compute_fix(
+            SimpleNamespace(org="acme", namespace=NS),
+            7,
+            {},
+            runner=_runner,
+            result=result,
+            stamp=NOW,
+            version=1,
+        )
+    assert rows == [] and result.fixes_unavailable == 1 and result.fixes_computed == 0
+    assert calls == [7, 7]
+    assert "backport_ledger_dropped (ConnectionError)" in caplog.text
+    assert degradations.current() == []
+
+
+@pytest.mark.asyncio
+async def test_a_fix_that_falls_back_every_night_fails_each_pass() -> None:
+    """A fix that is never written must not go unseen: each pass in which its read falls
+    back twice notes a failure, so the worker's streak builds and alerts; a fix whose
+    second read answers whole is no failure."""
+    from types import SimpleNamespace
+
+    from server.observability import degradations
+    from server.workers import pass_context
+
+    async def _always(req):
+        degradations.partial("code_index", "backport_ledger_dropped", ConnectionError("x"))
+        return _out(req.pr_number)
+
+    reads: list[int] = []
+
+    async def _once(req):
+        reads.append(req.pr_number)
+        if len(reads) % 2:
+            degradations.partial("code_index", "backport_ledger_dropped", ConnectionError("x"))
+        return _out(req.pr_number)
+
+    async def _pass(runner) -> pass_context.PassContext:
+        ctx = pass_context.begin("code_backport_gaps")
+        degradations.begin()
+        try:
+            await wk.compute_fix(
+                SimpleNamespace(org="acme", namespace=NS),
+                7,
+                {},
+                runner=runner,
+                result=wk.BackportGapsResult(),
+                stamp=NOW,
+                version=1,
+            )
+        finally:
+            pass_context.clear()
+        return ctx
+
+    nights = [await _pass(_always) for _ in range(2)]
+    assert [(c.count, c.failures[0][:2]) for c in nights] == [
+        (1, ("code_backport_gaps:#7", "FellBack"))
+    ] * 2
+    assert "backport_ledger_dropped" in nights[0].failures[0][2]
+    assert (await _pass(_once)).count == 0
+
+
+async def test_a_fix_that_fell_back_is_read_again_only_within_the_pass_budget() -> None:
+    """A fallback is often a timed-out leg: the second read that answers whole writes
+    the fix's rows; a pass already past its budget does not read it again."""
+    import time
+    from types import SimpleNamespace
+
+    from server.observability import degradations
+
+    calls: list[int] = []
+
+    async def _once(req):
+        calls.append(req.pr_number)
+        if len(calls) == 1:
+            degradations.partial("code_index", "backport_ledger_dropped", ConnectionError("x"))
+        return _out(req.pr_number)
+
+    async def _fix(deadline):
+        result = wk.BackportGapsResult()
+        rows = await wk.compute_fix(
+            SimpleNamespace(org="acme", namespace=NS),
+            7,
+            {},
+            runner=_once,
+            result=result,
+            stamp=NOW,
+            version=1,
+            deadline=deadline,
+        )
+        return rows, result
+
+    rows, result = await _fix(time.monotonic() + 60)
+    assert calls == [7, 7] and rows and result.fixes_computed == 1
+    calls.clear()
+    rows, result = await _fix(time.monotonic() - 1)
+    assert calls == [7] and rows == [] and result.fixes_unavailable == 1

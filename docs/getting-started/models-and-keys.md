@@ -26,13 +26,13 @@ though a hosted embedder retrieves better on paraphrase-heavy questions. The fak
 does not produce meaningful extracted facts, summaries or generated answers. A
 checkout's `.env` selects `fake-ngram-3072` embeddings, which match on character
 overlap. An upgraded installation keeps the embedder its `~/.loom/.env` names; switching
-it to `local` is a model change like any other, and re-embeds what is stored.
+it to `local` requires [rebuilding stored embeddings](#apply-changes-and-check-the-result).
 
-For stronger retrieval over paraphrase-heavy content, configure a hosted embedding
-provider. For automatic fact extraction, summaries and generated answers, configure an
-LLM too. An LLM alone does not replace an embedding model; an embedding model alone does
-not generate answers. With no embedding configured, a checkout's server uses its fake
-embedder; it does not skip embedding.
+To choose another embedding model, configure a supported local or hosted provider and
+[evaluate retrieval on your content](evaluate.md). For automatic fact extraction,
+summaries and generated answers, configure an LLM too. An LLM alone does not replace an
+embedding model; an embedding model alone does not generate answers. With no embedding
+configured, a checkout's server uses its fake embedder; it does not skip embedding.
 
 Some hosted providers also fall back to fakes when their key is missing. Check
 `fake_embedding`, `fake_llm`, `providers_degraded` and `problems` in `/v1/health`, then
@@ -43,26 +43,34 @@ keyless providers a degraded-health condition.
 
 ## Choose a setup
 
-| What your organization has                     | Loom LLM                  | Embeddings                                             |
-| ---------------------------------------------- | ------------------------- | ------------------------------------------------------ |
-| OpenAI API access                              | An available OpenAI model | OpenAI; one API key can serve both roles.              |
-| Anthropic plus an approved embedding provider  | An available Claude model | OpenAI, Gemini or a compatible endpoint, with its key. |
-| Anthropic API access only                      | An available Claude model | Add an embedding provider and its API key.             |
-| No provider key; a model server on the machine | A local model (`local`)   | The `local` embedder the image carries.                |
+| What your organization has                     | Loom LLM                                       | Embeddings                                                       |
+| ---------------------------------------------- | ---------------------------------------------- | ---------------------------------------------------------------- |
+| OpenAI API access                              | An available OpenAI model                      | OpenAI; one API key can serve both roles.                        |
+| Anthropic plus an approved embedding provider  | An available Claude model                      | OpenAI, Gemini or a compatible endpoint, with its key.           |
+| Anthropic API access only                      | An available Claude model                      | The bundled `local` embedder needs no additional API key.        |
+| AWS role with Bedrock model access             | A permitted Bedrock model or inference profile | Cohere Embed v4 through Bedrock, or another configured embedder. |
+| Google Cloud identity with Vertex AI access    | A permitted Gemini publisher model             | A separately configured embedder.                                |
+| No provider key; a model server on the machine | A local model (`local`)                        | The `local` embedder the image carries.                          |
 
 **One OpenAI API key is enough for both roles; an Anthropic key is not required.**
-In Models & keys, choose one main LLM and leave per-job overrides blank. All enabled
-LLM jobs use that model, including verification and judging. Advanced overrides are
-optional and require another provider's key only when you explicitly select one.
+In Models & keys, choose one main LLM and leave the displayed per-job overrides blank
+to use it for those jobs, including capture verification and retrieval judging.
+Background settings such as the conflict resolver are configured separately; use the
+[per-job recipe](#keep-every-llm-job-on-your-chosen-provider) to route them explicitly.
 
-Choose OpenAI, Google Gemini or an **OpenAI-compatible embedding endpoint**. OpenAI embeddings use
-an embedding model such as `text-embedding-3-large`, not a GPT chat model.
-Claude can handle Loom's LLM jobs, but requires a separate embedding provider and key.
-Anthropic does not provide its own embedding model; Voyage is not a built-in Loom provider.
-[Anthropic's embedding guidance](https://platform.claude.com/docs/en/build-with-claude/embeddings)
+Choose the bundled `local` embedder, OpenAI, Google Gemini, [Bedrock](#amazon-bedrock)
+or an **OpenAI-compatible embedding endpoint**. OpenAI embeddings use an embedding model
+such as `text-embedding-3-large`, not a GPT chat model. Claude can handle Loom's LLM
+jobs with a separately configured embedder. Hosted embedders use their supported
+API-key, workload-token or AWS authentication. Anthropic does not provide its own
+embedding model; Voyage is not a built-in Loom provider. See [Anthropic's embedding
+guidance](https://platform.claude.com/docs/en/build-with-claude/embeddings).
 
-Loom's internal model jobs use provider API keys, not coding-agent CLI logins or
-subscription credentials. Your external agent's choice of provider is independent.
+Loom's internal model jobs can authenticate with provider API keys, gateway workload
+tokens, deployment AWS credentials, or Google Application Default Credentials. Local
+models can run without provider credentials.
+Coding-agent CLI logins and subscriptions do not configure Loom's internal providers;
+your external agent's choice of provider is independent.
 
 ## Set the server configuration
 
@@ -70,22 +78,31 @@ subscription credentials. Your external agent's choice of provider is independen
 
 As a platform administrator, open **Settings → Models & keys** (also available during Setup).
 Choose your LLM and embedding provider, enter their model IDs and API keys, then click
-**Test & apply**. Leave per-job overrides blank to use one LLM for every enabled job.
+**Test & apply**. Blank per-job overrides apply the main LLM to the displayed jobs;
+the [conflict resolver](#keep-every-llm-job-on-your-chosen-provider) keeps its separate setting.
 Saved dashboard settings override the environment and are encrypted in ClickHouse.
 **No Docker restart or Compose command is needed.** Key and LLM updates apply live;
 embedding changes start the rebuild described below. **Use environment
 configuration** removes those overrides and restores this server's startup settings;
 it does not reload an edited `.env` file. Changing the embedding space requires a rebuild.
 
-The dashboard's embedding choices are hosted providers. To keep the released stack's
-`local` embedder and add a real LLM, set only the LLM lines in `~/.loom/.env`
-([Claude for the LLM](#claude-for-the-llm) shows them) and recreate the container: the
-embedding space is unchanged, so nothing is re-embedded.
+The dashboard's embedding choices are the hosted providers and the local models
+(`local`, `local:bge-base`, `local:minilm`), which run on the server with no key. The
+image carries `local`; the first check of another local model downloads its files into
+`LOOM_LOCAL_EMBEDDING_MODEL_DIR`, which must be writable. Under the Helm chart's
+read-only root filesystem that is a directory under `/app/var`, which then holds every
+local model, `local` included: each new cache volume downloads them on first use (with
+the chart's default `emptyDir`, every new pod) and needs egress to Hugging Face. To keep
+the released stack's `local` embedder and add a real LLM, change only the LLM: the
+embedding space is unchanged, so nothing is re-embedded. Before running an earlier image
+after saving a local embedder here, reset the model settings to the environment
+([rollback](../operations/upgrades.md#rollback)).
 
 For dashboard embedding changes, Loom queues that rebuild automatically and keeps
 data-plane requests paused until verification, publication and cleanup finish.
 Models & keys shows the phase and progress; a failed job stays paused and offers
-retry from its saved cursor. Keep the ClickHouse volume and the original
+retry from its saved cursor, or, until it switched stored vectors to the new model,
+discard, which keeps the models in force and resumes requests. Keep the ClickHouse volume and the original
 `LOOM_JWT_SECRET`, which seals the stored provider keys, when recreating containers. Rebuilds make provider calls and may
 take time and incur fees proportional to the indexed content. The rebuild publishes
 to local MergeTree tables only. The first embedding choice on an install with no
@@ -94,7 +111,7 @@ directly with no rebuild. Once vectors exist on replicated or shared storage, su
 as ClickHouse Cloud, Models & keys locks
 the embedding fields and the server refuses an embedding change before pausing
 anything: change the embedding model in the environment instead and re-embed each
-index as described above. Lost remote-process recovery remains a documented limitation in
+index as described [below](#apply-changes-and-check-the-result). Lost remote-process recovery remains a documented limitation in
 [provider reconfiguration](../architecture/provider-reconfiguration.md).
 
 The token settings are separate: they configure agent access to Loom, not model-provider credentials.
@@ -104,8 +121,10 @@ The token settings are separate: they configure agent access to Loom, not model-
 For automated deployments, edit `~/.loom/.env` (or the directory selected with
 `LOOM_INSTALL_DIR`). For a source checkout, edit the repository's `.env`.
 Replace existing entries instead of appending duplicate keys. These settings are the
-startup baseline; saved dashboard overrides take precedence. Environment edits require
-container recreation or a native server restart, as described below.
+startup baseline. Saved dashboard overrides take precedence. After editing the file,
+[apply the changes](#apply-changes-and-check-the-result). For an existing stack, keep
+its vector width when the model supports it. For example, `text-embedding-3-large`
+accepts `LOOM_EMBEDDING_DIM=384` on the released stack as well as the 3072 below.
 
 ### OpenAI for both roles
 
@@ -127,7 +146,7 @@ names its providers explicitly (the local embedder and the fake LLM).
 
 ```dotenv
 LOOM_LLM_PROVIDER=anthropic
-LOOM_LLM_MODEL=claude-haiku-4-5
+LOOM_LLM_MODEL=claude-sonnet-5-5
 ANTHROPIC_API_KEY=<your Anthropic API key>
 LOOM_REQUIRE_REAL_PROVIDERS=true
 ```
@@ -150,6 +169,17 @@ LOOM_EMBEDDING_DIM=3072
 GEMINI_API_KEY=<your Gemini API key>
 ```
 
+```dotenv
+# Or the bundled local embedder, with no embedding key
+LOOM_EMBEDDING_PROVIDER=local
+LOOM_EMBEDDING_MODEL=local
+# Delete any LOOM_EMBEDDING_DIM line: a local model sets its own width (384 here).
+```
+
+The server image carries the local model; a source install needs the `local-embedder`
+extra and downloads missing model files on first use. On the released stack it is
+already the embedder ([keep it](#recommended-use-the-dashboard)).
+
 For another service that implements the OpenAI embeddings API, configure its API
 root, model ID and native output width:
 
@@ -163,14 +193,142 @@ LOOM_EMBEDDING_API_KEY=<your embedding provider API key>
 LOOM_EMBEDDING_SEND_DIMENSIONS=false
 ```
 
-The base URL is the API root; Loom appends `/embeddings`. Use HTTPS for remote
-services. HTTP is supported for private self-hosted endpoints, but transmits the
-key and content unencrypted. Compatibility requires indexed float-array responses
-with the configured width; a provider using a different API needs its own adapter.
-Changing the endpoint, model or width requires rebuilding existing embeddings.
+The base URL is the API root; Loom appends `/embeddings`. Use HTTPS for remote services.
+HTTP is supported for private self-hosted endpoints, but transmits the key and content
+unencrypted. Compatibility requires indexed float-array responses with the configured
+width; a provider using a different API needs its own adapter. [Rebuild existing
+embeddings](../architecture/llm-architecture.md#changing-the-embedder) when changing the
+embedding space. If a replacement endpoint serves different weights under the same model
+ID, configure it to expose a distinct model ID and use that ID for the rebuild. The
+re-embed command skips rows already labeled with the configured model ID; changing only
+the endpoint does not rewrite those rows, even if the vectors differ at the same width.
 
-If your organization currently has only Anthropic API access, obtain access to an
-embedding provider before enabling semantic search.
+### Amazon Bedrock
+
+Native Amazon Bedrock uses the server's AWS SDK credential chain, including deployment
+roles, and needs permission to invoke the selected models or inference profiles. The
+server image includes the AWS SDK; a source install needs its `aws` extra. Activate the
+provider only after every server and worker supports it. AWS credentials stay in the
+deployment; they are not entered as model-provider API keys in Models & keys.
+
+```dotenv
+LOOM_LLM_PROVIDER=bedrock
+LOOM_LLM_MODEL=<model-or-inference-profile-id>
+LOOM_BEDROCK_REGION=us-east-1
+LOOM_REQUIRE_REAL_PROVIDERS=true
+```
+
+Replace the model ID and region with ones your deployment can invoke; there is no
+implicit Bedrock model. Keep the current embedder, or configure Cohere Embed v4
+separately, using an available model or inference profile, for example:
+
+```dotenv
+LOOM_EMBEDDING_PROVIDER=bedrock
+LOOM_EMBEDDING_MODEL=us.cohere.embed-v4:0
+LOOM_EMBEDDING_DIM=1536
+```
+
+Changing the embedding provider requires rebuilding existing vectors. Missing or expired
+AWS credentials fail rather than selecting a fake provider. Native Bedrock cannot be
+used when an inference gateway is required. See [native Bedrock](../architecture/llm-architecture.md#native-bedrock)
+for IAM resources, regional availability, supported dimensions and request limits, and
+[per-job settings](#keep-every-llm-job-on-your-chosen-provider) for model overrides.
+
+Bedrock model and inference-profile IDs are not in Loom's price table
+([unpriced models](../features/observability/cost-and-usage.md#limits-and-failure-modes)),
+so check their spend in AWS billing.
+
+### Vertex AI
+
+Use Vertex AI for Loom's text model calls, including memory extraction and synthesis.
+Enable the Vertex AI API, then give the deployment identity
+`aiplatform.endpoints.predict` on the target project. On GKE, use
+[Workload Identity Federation](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/workload-identity).
+On Cloud Run, assign the service account to the service. For a local source install,
+`gcloud auth application-default login` supplies development credentials. The Loom
+process must be able to discover those credentials through
+[Application Default Credentials](https://docs.cloud.google.com/docs/authentication/provide-credentials-adc).
+
+```dotenv
+LOOM_LLM_PROVIDER=vertex
+LOOM_LLM_MODEL=gemini-3.5-flash-lite
+LOOM_VERTEX_PROJECT=<google-cloud-project-id>
+LOOM_VERTEX_LOCATION=global
+```
+
+Select a region, `eu`, `us`, or `global` where the model is available. Choose an
+endpoint that meets your data residency requirements. Activate Vertex AI or change
+its location after all server and worker replicas support the selected configuration.
+Before rolling back to a build that rejects that location, restore a location and
+model the target build supports. If Models & keys has saved settings, use **Use
+environment configuration** to restore the deployment settings. If the reset changes
+the embedder, Loom rebuilds the vectors.
+
+Vertex AI uses deployment credentials and requires no provider API key. Run
+`loom doctor` to check the configuration, then try a Loom operation that makes a
+model call to verify the identity can invoke the model. A per-job override can use
+`vertex:gemini-3.5-flash-lite`. Configure embeddings separately.
+See [Vertex AI architecture](../architecture/llm-architecture.md#vertex-ai)
+and [GKE setup](../operations/kubernetes.md#vertex-ai-on-gke).
+
+#### Use local credentials with Docker Compose
+
+For local development on Linux, run `gcloud auth application-default login` on the
+Docker host. The ADC file is owned by your host user and has mode `0600`. With
+standard Docker Engine UID mapping, grant the Loom container's UID (`999`) read
+access with `setfacl`.
+
+```bash
+setfacl -m u:999:r-- "${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}/application_default_credentials.json"
+```
+
+If the filesystem lacks ACLs, mount a separate credential file owned by the mapped
+container UID with mode `0600`. Keep access limited to the identities that need it.
+With rootless Docker, user namespace remapping or Docker Desktop, check how the
+container's UID maps to the host before granting access.
+
+Add this to `compose.override.yaml` next to the stack's `compose.yaml`. If you use
+explicit `-f` flags, include the override last. If you mount a separate
+credential file, set `source` to its absolute path.
+
+```yaml
+services:
+  loom:
+    environment:
+      GOOGLE_APPLICATION_CREDENTIALS: /run/gcloud/application_default_credentials.json
+    volumes:
+      - type: bind
+        source: ${CLOUDSDK_CONFIG:-${HOME}/.config/gcloud}/application_default_credentials.json
+        target: /run/gcloud/application_default_credentials.json
+        read_only: true
+        bind:
+          create_host_path: false
+```
+
+From the Compose directory, recreate Loom and check that the container user can
+read the file. If you regenerate the credentials, check the file permissions
+again before recreating Loom.
+
+```bash
+docker compose up -d --force-recreate loom
+docker compose exec -T loom sh -c 'test -r "$GOOGLE_APPLICATION_CREDENTIALS"'
+```
+
+#### Use Vertex AI for Ask AI
+
+After all server replicas support Vertex AI for the assistant, add these settings
+alongside `LOOM_VERTEX_PROJECT` and `LOOM_VERTEX_LOCATION`. The assistant uses the
+deployment's Application Default Credentials. Restore the previous assistant settings
+before rolling back to a build without this provider.
+
+```dotenv
+LOOM_ASSISTANT_ENABLED=true
+LOOM_ASSISTANT_PROVIDER=vertex
+LOOM_ASSISTANT_MODEL=gemini-3.5-flash-lite
+```
+
+See [native assistant setup](../operations/assistant.md#configuration) for the model
+pricing and budget settings.
 
 ### Keep every LLM job on your chosen provider
 
@@ -180,6 +338,7 @@ normally provider-specific jobs use your selected model:
 
 ```dotenv
 LOOM_MEMORY_EXTRACT_VERIFY_MODELS=${LOOM_LLM_MODEL}
+LOOM_CONFLICT_RESOLVER_MODEL=${LOOM_LLM_MODEL}
 LOOM_SESSION_BRIEF_LLM_MODEL=
 LOOM_CODE_BISECT_LLM_RERANK_MODEL=
 LOOM_TRACKER_DUPCHECK_RERANK_MODEL=
@@ -190,6 +349,10 @@ Compose and Loom's dotenv loader expand the verifier's model from the earlier en
 The empty values above inherit the main LLM. This keeps the capture verifier enabled;
 an empty verifier list would disable it. Remove any other cross-provider model overrides
 you added previously, including fallback, synthesis and reranking models.
+
+The conflict resolver can retire superseded memories. Validate a replacement judge
+against your own conflicts before automatic resolution; set
+`LOOM_MEMORY_CONFLICT_RESOLVER_ENABLED=false` while evaluating it.
 
 These settings matter: some shipped advanced defaults name Claude or OpenAI models
 explicitly, and an override with no provider key can fall back to the fake client.
@@ -212,9 +375,6 @@ new install or an existing one, and `LOOM_LOCAL_MODELS=off` never offers it. It 
 LOOM_LLM_PROVIDER=local
 LOOM_LLM_MODEL=qwen2.5:3b
 LOOM_LOCAL_LLM_BASE_URL=http://host.docker.internal:11434/v1
-LOOM_ASSISTANT_PROVIDER=local
-LOOM_ASSISTANT_MODEL=qwen2.5:3b
-LOOM_ASSISTANT_ANSWER_CEILING_USD=0
 LOOM_MEMORY_EXTRACT_VERIFY_MODELS=
 LOOM_MEMORY_CONFLICT_RESOLVER_ENABLED=false
 LOOM_LLM_REQUEST_TIMEOUT_S=900
@@ -269,10 +429,9 @@ conversation titles and structured profiles, which run once conversation logging
 profile schema is set up.
 
 For llama.cpp, point `LOOM_LOCAL_LLM_BASE_URL` at its `/v1` root
-(`http://host.docker.internal:8080/v1`) and set `LOOM_LLM_MODEL` to the name it serves;
-for a local assistant, also set `LIBRECHAT_LOCAL_LLM_BASE_URL` to that root and
-`LOOM_ASSISTANT_MODEL` to that name. A server run from a checkout reaches the model at
-`localhost`, the setting's default (`http://localhost:11434/v1`).
+(`http://host.docker.internal:8080/v1`) and set `LOOM_LLM_MODEL` to the name it serves.
+A server run from a checkout reaches the model at `localhost`, the setting's default
+(`http://localhost:11434/v1`).
 
 A per-job model whose name starts with `gpt`, `o1`, `o3`, `o4`, `chatgpt` or `claude` goes
 to that hosted provider whatever `LOOM_LLM_PROVIDER` says; a local model named that way
@@ -284,41 +443,53 @@ setting names the same model.
   listen beyond loopback (`OLLAMA_HOST=0.0.0.0`, with port 11434 closed to the network).
   Under the Helm chart with `networkPolicy.enabled`, add the server's port to
   `networkPolicy.extraEgress`.
-- **The assistant.** `LOOM_ASSISTANT_PROVIDER=local` moves the assistant's agent to
-  LibreChat's `local` endpoint, which calls `LIBRECHAT_LOCAL_LLM_BASE_URL` (default
-  `http://host.docker.internal:11434/v1`), and needs `LOOM_ASSISTANT_MODEL`. The assistant
-  answers by calling Loom's tools, so pick a model the server runs with tool calls (Ollama
-  marks them). A local model has no price, so each answer counts
-  `LOOM_ASSISTANT_ANSWER_CEILING_USD` ($0.10 by default) against the assistant's share of
-  the namespace's daily model cost cap, as any unpriced model does: at the default cap
-  and share, five answers a day. The preset sets the ceiling to `0`, so local answers
-  cost nothing; it is also what an answer cut before its usage arrived costs, so keep it
-  at its default when a hosted model serves the assistant. Under the Helm chart, add
-  `LOCAL_LLM_BASE_URL` to the assistant's Secret; the chart's policy lets LibreChat reach
-  only DNS, its database, Loom and TCP 443, so the model server needs a NetworkPolicy of
-  your own that selects the LibreChat pod.
+- **The assistant.** Configure its native provider separately; see [assistant
+  setup](../operations/assistant.md). With `LOOM_ASSISTANT_PROVIDER=local` on a server
+  you run, its answers cost nothing and need no price reference. Behind an inference
+  gateway (a workload token, userinfo in the base URL, a customer header, or a host
+  `LOOM_INFERENCE_GATEWAY_HOSTS` lists) the server may bill, so the assistant needs a
+  verified price reference in `LOOM_ASSISTANT_PRICE_MODEL`; a missing price refuses model
+  calls rather than recording an unknown cost as zero.
 - **Quality and speed.** Loom's prompts and thresholds are tuned on hosted models, and no
   published benchmark covers a local one, so treat a small model as a way to try Loom
   with no key or to keep everything on the machine, not as an equal: expect extraction,
   `memory.ask` answers and the assistant's tool use to be weaker, by an amount nobody
   has measured. A small model on a CPU is slow on long prompts such as extraction, so a
   busy capture queue backs up; a GPU, or a larger model on a machine with the memory for
-  it, helps. For a team server, a hosted model answers better.
+  it, helps. For a team server, a hosted model answers better. Use the
+  [evaluation procedure](evaluate.md) to compare named local and hosted candidates on
+  your workload.
 
 For a complete walkthrough of connecting Ollama to Loom and a coding agent, see [Connect Loom to a local model and a coding agent](../guides/local-model-coding-agent.md).
 
 ### Through an inference gateway
 
-A gateway that speaks the OpenAI or Anthropic API in front of the providers
-(for budgets, cost attribution or one key for many services) takes Loom's
-calls once its API roots point there; the model names stay what the gateway
-serves:
+Loom can use an inference gateway that serves the OpenAI Responses API (`openai`), the
+Anthropic Messages API (`anthropic`) or Chat Completions (`local`). Select the provider
+and a model the gateway serves, then configure its API root and key; a key alone does
+not change an explicitly configured fake provider. For general LLM calls, the `openai`
+provider uses the Responses API at `<root>/responses`. Use the [`local`
+provider](#a-model-server-on-your-machine-no-api-key) for general LLM calls to a gateway
+that only serves Chat Completions. It sends no static API key; it authenticates only
+with a configured workload token. The [native
+assistant](../operations/assistant.md#configuration) has its own provider and model
+settings. Its `openai` route uses Chat Completions.
 
-```bash
-LOOM_OPENAI_BASE_URL=https://gateway.example/v1   # chat and embeddings
+```dotenv
+LOOM_LLM_PROVIDER=openai
+LOOM_LLM_MODEL=<gateway-model-id>
+LOOM_OPENAI_BASE_URL=https://gateway.example/v1   # <root>/responses and <root>/embeddings
 LOOM_ANTHROPIC_BASE_URL=https://gateway.example   # Messages: <root>/v1/messages
 OPENAI_API_KEY=<the key the gateway issued for Loom>
 ```
+
+For an Anthropic-format gateway, select `LOOM_LLM_PROVIDER=anthropic`, its model ID
+and `ANTHROPIC_API_KEY` instead. Configure embeddings separately using a supported
+provider and its model; a chat endpoint does not imply embedding support. A gateway
+model ID the price table does not list is
+[unpriced](../features/observability/cost-and-usage.md#limits-and-failure-modes). Check
+[per-job overrides](#keep-every-llm-job-on-your-chosen-provider) too. Both API roots
+above must use an allowed host when the gateway is required, even for an unused provider.
 
 Off its default, the Anthropic key is also sent as `Authorization: Bearer`, the
 scheme gateways take. With a gateway key, require the gateway, so a wrong root can
@@ -454,9 +625,10 @@ LOOM_INFERENCE_FEATURE_MAP_JSON='{"hyde": "search", "*": "memory"}'  # Loom's fe
   forgot its org, and the gateway would bill it to no one.
 - An org id is sent percent-encoded where it needs to be.
 
-Cached answers make no call: an embedding or a model answer served from Loom's
-cache is not metered again. The customer is still checked before the cache, so a
-path that names none is refused even on a hit.
+An embedding or completion served from Loom's embedding or completion cache
+avoids that provider call and is not metered again by the gateway. Serving a
+cached `code.ask` answer can still require a query-embedding call. The customer
+is checked before these caches, so a path that names none is refused even on a hit.
 
 #### Naming the agent on every call
 
@@ -520,7 +692,11 @@ LOOM_INFERENCE_TENANT_CLAIM=tenant_id   # the workload trust claim {tenant} name
   `/v1/health` does not read them as a provider failure, and background jobs hold that
   identity's calls to the same model, for `LOOM_INFERENCE_REFUSAL_COOLDOWN_SECONDS` (10
   minutes by default) after a refusal and the `Retry-After` after a wait, while other work
-  goes on. Any answer the table does not list is the provider's, as always.
+  goes on. When the call so answered is the model pick of a `code.search`, the search
+  returns its ranking and sets `retrieval_work.pick_failed`; when it is the call that
+  writes the cause sentence after a confident pick, the search returns its picks and
+  sets `retrieval_work.cause_failed`; a query embedding so answered still fails it. Any
+  answer the table does not list is the provider's, as always.
 - How each value is found: [identity headers](../architecture/llm-architecture.md#identity-headers).
 
 #### Switching an org's model calls off
@@ -623,33 +799,164 @@ the gateway's audience.
 ## Apply changes and check the result
 
 **Dashboard changes:** wait for Models & keys to report the active configuration. If a
-rebuild is running, follow its progress there; retry a failed job from the same page.
+rebuild is running, follow its progress there; retry or discard a failed job from the
+same page.
 Do not recreate containers to apply a dashboard change.
 
-**Environment changes only:** for the released stack, recreate the server container:
+### Environment changes on one server
+
+Use this procedure when the environment controls the models. If you saved a setup
+in **Models & keys**, change the embedder there. A saved setup overrides the
+environment. Selecting **Use environment configuration** records the embedding
+settings at the time of the reset. If a later edit prevents startup because those
+settings differ, restore the environment used for the reset, recreate the server
+and change the model in **Models & keys**.
+
+Both Compose stacks compare the server's environment with a snapshot in ClickHouse.
+When the embedding settings differ, `config_drift` makes the server fail its readiness
+check and prevents it from taking the workers lease. Extraction waits. If you run
+multiple servers, follow [the replica procedure](../operations/replicas.md#configuration-drift).
+
+1. **Recreate the server** to load the edited `.env`. A plain restart reuses the
+   container's environment. Keep the volumes and the original `LOOM_JWT_SECRET`.
+   For a native server, restart it with the edited environment.
+
+   ```bash
+   # Released stack
+   docker compose --project-directory "$HOME/.loom" up -d --no-deps --force-recreate loom
+
+   # Or, from the checkout
+   docker compose --env-file .env -f compose.yaml -f dev/docker-compose.dev.yml --profile bundled up -d --no-deps --force-recreate loom
+   ```
+
+2. **Check what differs.** Start here if the container already reports `config_drift`
+   or `workers_lease_absent`. Use your installation directory and port if different.
+
+   ```bash
+   curl -sS http://localhost:7777/v1/health | jq '{deployment_config, fake_embedding, fake_llm, providers_degraded, problems}'
+   ```
+
+   If you only changed the LLM or rotated a working API key, skip publication and
+   re-embedding. Adding a missing embedding key can switch the server from the fake
+   embedder to the configured model without drift. If `fake_embedding` changed from
+   true to false and there is no drift, skip publication and rebuild the stored
+   vectors in step 4.
+   If an unexpected setting differs, especially `LOOM_JWT_SECRET`, restore it and
+   recreate the container.
+
+   For `coded_width_mismatch`, check which [coded columns](../operations/maintenance.md#re-embed-and-re-extract)
+   the report names. Each needs a model that can emit its stored width.
+
+   - For a routed code table, correct its label's `dim` in `LOOM_CODE_VECTOR_TABLES`
+     and check the model for that label. The main embedding model can stay as configured.
+   - For a column the main model writes, restore the original embedding settings.
+     **Settings → Models & keys** can rebuild at another width only when local
+     MergeTree tables already hold vectors. An empty installation skips the rebuild,
+     and shared or replicated tables with vectors refuse it.
+
+   Recreate the container and check the widths again before publishing.
+
+3. **Publish an intentional embedding change** from inside the recreated server.
+   Skip this step if there is no drift. Publish only if the differences match your
+   edit. Publication replaces the entire snapshot. The server checks it again on its next
+   heartbeat and can then take the workers lease.
+
+   ```bash
+   # Released stack
+   docker compose --project-directory "$HOME/.loom" exec loom loom deployment publish --yes
+
+   # Or, from the checkout
+   docker compose --env-file .env -f compose.yaml -f dev/docker-compose.dev.yml exec loom loom deployment publish --yes
+   ```
+
+4. **Check readiness and rebuild stored vectors.** Wait for the readiness probe
+   to return HTTP 200 and check that `config_drift` clears. Verify that
+   `fake_embedding` is false when you selected a real embedder. Publishing alone
+   leaves existing vectors unchanged, even when the model width stays the same.
+
+   ```bash
+   curl -fsS http://localhost:7777/v1/health/ready
+
+   # Released stack
+   docker compose --project-directory "$HOME/.loom" exec loom loom reembed
+
+   # Or, from the checkout
+   docker compose --env-file .env -f compose.yaml -f dev/docker-compose.dev.yml exec loom loom reembed
+   ```
+
+   `loom reembed` calls the provider for memory, entity and conversation vectors
+   labeled with a different model ID. It can incur charges. Use a distinct model ID
+   for a different embedding space. The [tracker worker](../architecture/llm-architecture.md#changing-the-embedder)
+   re-embeds tracker items separately. [Rechunk documents](../operations/maintenance.md#re-embed-and-re-extract)
+   and [rebuild the code index](../operations/code-index-operations.md) if you use them.
+
+Check health again, save and retrieve a test fact and try an answer to confirm that
+your account can call the chosen models.
+
+### Diagnose silent model or provider failures
+
+Read the response body, not just the HTTP status:
 
 ```bash
-docker compose --project-directory "$HOME/.loom" up -d --force-recreate loom
-docker compose --project-directory "$HOME/.loom" exec loom loom doctor
-curl -fsS http://localhost:7777/v1/health
+curl -sS "$LOOM_BASE_URL/v1/health" | jq '{status, fake_llm, fake_embedding, providers_degraded, providers, problems}'
 ```
 
-Use your installation directory and port if different. Recreate the container: a plain
-`docker compose restart` does not reload its environment from `.env`. Native servers
-must restart with the updated environment. For the checkout stack, run
-`docker compose --env-file .env -f compose.yaml -f dev/docker-compose.dev.yml --profile bundled up -d --build --force-recreate loom`.
+The HTTP status checks ClickHouse availability; it does not prove model access.
+`fake_llm` and `fake_embedding` expose configured fakes or missing-key fallbacks.
+They can both be false while a real provider fails: inspect `providers_degraded`, each
+provider's `failing` and `last_error`, and the fixes in `problems`.
 
-Health reports `fake_llm`, `fake_embedding`, `providers_degraded` and actionable
-`problems`. With both real providers configured, the fake flags should be false. This
-checks configuration and health; also save and retrieve a test fact and try an answer to
-confirm that your account can call the chosen models.
+Provider outcomes are passive, process-local observations of actual calls; polling
+health makes no model request. No recorded outcome is not proof of working inference.
+A later recorded success clears that provider's failure. The `compatible` embedding
+provider does not populate `providers`, so `providers_degraded: false` does not validate
+that endpoint. Check its request errors and exercise retrieval.
 
-Changing the LLM or rotating an API key does not require rebuilding embeddings.
-Changing the embedding model does, even when its dimensions stay the same. For
-environment changes (rather than the dashboard workflow), existing
-memory, document, tracker and code indexes need their corresponding re-embedding or
-re-ingest procedures; `loom reembed` alone is not a universal rebuild of every index.
-If dimensions change, check the existing schema's vector constraints before applying
-the new configuration. Preserve your data and follow
-[maintenance](../operations/maintenance.md#re-embed-and-re-extract) and
-[code-index operations](../operations/code-index-operations.md).
+After checking configuration, use the [end-to-end
+smoke](../operations/monitoring.md#smoke-test) with fresh authorized input. For the
+search request, use `curl --include` and omit the `jq` pipe so you can read
+`X-Trace-Id`. For providers that emit embedding spans, find a successful
+[`embed.provider` span](../features/observability/telemetry.md#traces-and-logs) on that
+trace for the intended provider and model. A search hit or a successful span alone does
+not prove a provider call: Loom may have served the embedding from its cache. Look for a
+call indicator such as `langfuse.observation.type=embedding` (an Embedding observation
+in Langfuse). For this single-query probe, `loom.embed.cache_misses=1` indicates a miss
+in the instrumented embedding cache. If the trace lacks evidence of a provider call,
+leave the call unverified.
+
+The `compatible` adapter does not emit `embed.provider`. Instead, check the endpoint's
+request logs for a successful embedding request for the configured model during the
+fresh probe. Use an isolated probe window so you can distinguish its request from
+other traffic without logging the input. If you cannot attribute an endpoint request
+to the probe, leave the call unverified.
+
+The `local` embedder makes no provider call and emits no `embed.provider` span. Check
+that `/v1/health` reports `fake_embedding: false` and that a search for a known test
+memory returns it.
+
+To check the LLM, use [repository Q&A](../guides/repository-questions.md) on a readable
+indexed namespace with `synthesize: true` and `no_cache: true`. When
+`LOOM_READS_LLM_FREE=true`, this request returns HTTP 409 `READS_LLM_FREE` without
+synthesis. A spend cap can skip synthesis while retrieval still returns results. An
+abstention can also skip synthesis. The probe bypasses answer cache reads, but Loom can
+still store an eligible answer. Use a separate indexed test namespace if the probe must
+not affect shared cache entries. Use the response's `X-Trace-Id` to find a successful
+[generation span](../features/observability/telemetry.md#traces-and-logs) for the
+intended provider and model with `loom.llm.stage=code_answer`. A request span alone does
+not prove the model ran, and a successful call before synthesis verifies provider access
+only. Without a successful synthesis span, leave answer synthesis unverified.
+
+For a memory-only installation, call
+[`memory.ask`](../reference/operations/memory.md#memoryask) with a fresh question about
+a known test memory in an authorized namespace. Set `namespace_scope: "this"`,
+`allow_synthesis: true`, `reinforce: false`, `knowledge: false`, `precedents: false` and
+`llm_cache: false`. On the response's `X-Trace-Id`, look for a successful non-fake
+generation span for the intended provider and model with `loom.llm.stage` set to
+`ask_synthesize`, `ask_synthesize_cheap`, `ask_synthesize_mid`, `ask_synthesize_strong`
+or `ask_synthesize_deep`. `LOOM_READS_LLM_FREE=true` refuses the request with HTTP 409.
+A spend cap can return `source: retrieval_only` with `abstain_reason: budget_capped`,
+and insufficient evidence can skip synthesis. A retrieval hit or a helper model call
+does not verify synthesis. Without the matching span, leave the call unverified.
+
+These probes make model calls and can incur charges. For a stored memory missing from
+search, also check the embedding backlog described in the smoke guide.

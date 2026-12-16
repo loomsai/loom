@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from server.code.app.index.repo_modes import REPO_UMASK, repo_umask
+from server.code.app.index.repo_modes import REPO_UMASK, lock_file_mode, repo_umask
 from tests.unit.code_fixtures import repo_config
 
 
@@ -75,6 +75,21 @@ def _not_shared(root: Path) -> list[str]:
         if (mode >> 3) & 0o7 != (mode >> 6) & 0o7 or mode & 0o007:
             bad.append(f"{path.relative_to(root)} {stat.filemode(mode)}")
     return bad
+
+
+@pytest.mark.parametrize(
+    ("mode", "matching_group", "expected"),
+    [(0o700, False, 0o600), (0o700, True, 0o660), (0o2700, False, 0o660)],
+)
+def test_lock_mode_shares_only_when_the_lock_inherits_the_configured_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: int, matching_group: bool, expected: int
+) -> None:
+    tmp_path.chmod(mode)
+    directory_group = tmp_path.stat().st_gid
+    _shared_gid(monkeypatch, directory_group)
+    effective_group = directory_group if matching_group else directory_group + 1
+    monkeypatch.setattr(os, "getegid", lambda: effective_group)
+    assert lock_file_mode(str(tmp_path / "job.lock")) == expected
 
 
 def test_a_new_checkout_and_what_git_writes_in_it_are_group_writable(

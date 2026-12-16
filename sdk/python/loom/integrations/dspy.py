@@ -43,6 +43,7 @@ except ImportError as e:  # the framework is an optional extra
     ) from e
 
 from loom.integrations._session_protection import _CallbackProtection
+from loom.integrations._stale_signal import stale_signal
 from loom.session_protection import automatic_roots
 from loom.sync import SyncAgent
 
@@ -143,7 +144,8 @@ class LoomKnowledgeRetriever(_LoomRetriever):
 
     A passage is the chunk text; its source is ``<namespace>/<source_uri>#<chunk_idx>``,
     its score the similarity, and its metadata carries ``source_uri``, ``chunk_idx``,
-    ``similarity``, ``section``, ``namespace`` and ``tags``.
+    ``similarity``, ``section``, ``namespace``, ``tags`` and, when the hit carries them,
+    ``code_state``, ``stale_note`` and ``use_guidance``.
     """
 
     client_name = "knowledge"
@@ -193,6 +195,7 @@ class LoomKnowledgeRetriever(_LoomRetriever):
                 "section": hit.section,
                 "namespace": namespace,
                 "tags": list(hit.tags),
+                **stale_signal(hit),
             }
             source = f"{namespace}/{hit.source_uri}#{hit.chunk_idx}"
             rows.append((hit.content, source, score, metadata))

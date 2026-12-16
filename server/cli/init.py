@@ -1,12 +1,13 @@
 """`loom init --agent NAME` — an agent signs itself up.
 
-One command, no human, no operator: POST `/v1/auth/agent-signup` on a
-server that has `LOOM_SELF_SIGNUP=open`, write the returned token where the
-hooks, the SDK and every `loom` subcommand look for one (`~/.loom/token`,
-0600) and the server URL + namespace + org where the coding-agent plugins
-look (`~/.loom/config.json`, 0600), then print the two facts the operator of
-the bot needs: how the bot connects, and the claim code a person enters once
-at the claim page, with a password of their own, to take ownership of the namespace.
+One command, no human, no operator: POST `/v1/auth/agent-signup` on a server
+that has `LOOM_SELF_SIGNUP=open`, write the returned token where the hooks,
+the SDK and every `loom` subcommand look for one (`~/.loom/token`, 0600) and
+the server URL + namespace + org where the CLI and the plugin hooks look
+(`~/.loom/config.json`, 0600; Claude Code's plugin takes its server from its
+endpoint), then print the two facts the operator of the bot needs: how the bot
+connects, and the claim code a person enters once at the claim page, with a
+password of their own, to take ownership of the namespace.
 
 Every HTTP call goes through `_post_json` so the unit tests swap it
 (`tests/unit/test_agent_signup.py`).
@@ -16,11 +17,22 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sys
 from pathlib import Path
 from typing import Any
 
-from server.cli._client import TOKEN_FILE, agent_mode, default_base_url, post_json
+from server.cli._client import (
+    DEFAULT_BASE_URL,
+    REASON_NOT_SHOWN,
+    TOKEN_FILE,
+    agent_mode,
+    default_base_url,
+    placeholder_left,
+    post_json,
+    server_shown,
+    server_stored,
+)
 from server.cli._paths import write_private
 from server.identity.app.token_clients import CODING_TOOLSET
 
@@ -34,20 +46,23 @@ def _post_json(url: str, body: dict[str, Any], timeout: float = 15.0) -> tuple[i
 
 def explain_failure(status: int, body: dict[str, Any], base_url: str) -> str:
     """One line a person can act on, per status: say what happened and how to
-    get in."""
+    get in. The server is named as `server_shown` shows it, and a transport's reason
+    for no answer is given only beside an address shown as given."""
+    shown = server_shown(base_url)
     raw = body.get("detail") if isinstance(body, dict) else None
     detail = raw if isinstance(raw, dict) else {}
     code = str(detail.get("code") or "")
     msg = str(detail.get("message") or body.get("message") or (raw if isinstance(raw, str) else ""))
     if status == 0:
-        return f"could not reach {base_url}: {msg}. Is the server up? (`loom up`, or --server-url)"
+        reason = msg if shown == base_url else REASON_NOT_SHOWN
+        return f"could not reach {shown}: {reason}. Is the server up? (`loom up`, or --server-url)"
     if status == 404 and code in {"SELF_SIGNUP_DISABLED", "SELF_SIGNUP_SSO"}:
         return (
-            f"{base_url} does not accept agent sign-ups ({code}): {msg}. Ask the operator "
+            f"{shown} does not accept agent sign-ups ({code}): {msg}. Ask the operator "
             "for a token (`loom mint-token --save`) or to set LOOM_SELF_SIGNUP=open."
         )
     if status == 404:
-        return f"{base_url} has no agent-signup route (check --server-url): {msg}"
+        return f"{shown} has no agent-signup route (check --server-url): {msg}"
     if status == 409:
         return f"name taken: {msg}"
     if status == 422:
@@ -78,22 +93,30 @@ def write_config(path: Path, *, url: str, namespace: str, org: str) -> Path:
 
 
 def connect_lines(out: dict[str, Any], *, base_url: str, token_path: str, config_path: str) -> str:
+    """What a sign-up prints: where its files went, how the agent connects and how a
+    person claims the namespace. The `export` line and the two commands of another
+    program hand the address on to be stored, so they hold it whole, or the placeholder
+    for one that cannot be shown whole, as one word quoted for a shell; the claim page
+    is the one the server answered, else the server's address as `server_shown` shows
+    it."""
     ns, org = out["namespace"], out["org"]
     agent = ns[len("agent-") :] or ns
-    mcp_url = f"{base_url}/mcp?toolset={CODING_TOOLSET}"
-    claim_url = out.get("claim_url") or f"{base_url}/"
+    stored = server_stored(base_url)
+    mcp_url = shlex.quote(f"{stored}/mcp?toolset={CODING_TOOLSET}")
+    claim_url = out.get("claim_url") or f"{server_shown(base_url)}/"
     lines = [
         f"✓ signed up: {org}/{ns} (subject {out['subject']})",
         f"  token   → {token_path} (0600); url, namespace, org → {config_path}",
         "",
         "  Connect:",
         f'    export LOOM_API_KEY="$(cat {token_path})"',
-        f"    export LOOM_BASE_URL={base_url}",
+        f"    export LOOM_BASE_URL={shlex.quote(stored)}",
         "    # Python:  pip install clickhouse-loom (from a clone: pip install ./sdk/python)  →  "
         f"Datapack(org={org!r}, namespace={ns!r}).agent({agent!r})",
-        f'    # Claude Code:  claude mcp add --transport http loom "{mcp_url}" '
+        # The header word stays in double quotes: the shell expands the variable in it.
+        f"    # Claude Code:  claude mcp add --transport http loom {mcp_url} "
         '-H "Authorization: Bearer $LOOM_API_KEY" -s user',
-        f'    # Codex:        codex mcp add loom --url "{mcp_url}" '
+        f"    # Codex:        codex mcp add loom --url {mcp_url} "
         "--bearer-token-env-var LOOM_API_KEY",
         "",
         "  Hand the namespace to a person (the code works once; keep it out of logs):",
@@ -109,6 +132,8 @@ def connect_lines(out: dict[str, Any], *, base_url: str, token_path: str, config
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
+    if placeholder_left(args):
+        return 2
     if agent_mode():
         # An agent signs in as its workload trust or not at all: a signed-up
         # identity would be a second one, and its files would replace the saved config.
@@ -171,7 +196,12 @@ def _add_init_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--agent", metavar="NAME", default="", help="Sign this agent up (becomes agent-<slug>)."
     )
-    p.add_argument("--server-url", default=default_base_url())
+    p.add_argument(
+        "--server-url",
+        default=default_base_url(),
+        help=f"Loom server URL (default: LOOM_BASE_URL, then ~/.loom/config.json url, else "
+        f"{DEFAULT_BASE_URL}).",
+    )
     p.add_argument("--org", default=None, help="Org (default: the server's self-signup org).")
     p.add_argument("--purpose", default="", help="One line stored as the namespace description.")
     p.add_argument("--ttl-days", type=int, default=None, help="Token lifetime (default 365).")

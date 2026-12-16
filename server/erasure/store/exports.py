@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Any, cast
 
 from server.core import pg
-from server.core.naming import NOT_MIRROR_PG, not_mirror_sql
+from server.core.naming import NOT_RESERVED_PG, not_reserved_sql
 from server.core.principals import COLLECTION_PREFIX
 from server.core.repo_base import _CHClient, _default_client
 from server.erasure.store.rows import (
@@ -19,6 +19,7 @@ from server.erasure.store.rows import (
     ConversationThreadExportRow,
     MemoryExportRow,
 )
+from server.memory.domain.content_keys import key_sql, open_row
 from server.observability.store.event_reads import MASKED_EVENTS
 
 # Export-side reads (data subject access request).
@@ -35,7 +36,7 @@ class Shown:
     collections: tuple[str, ...] | None = None
 
     def clause(self) -> tuple[str, dict[str, Any]]:
-        sql = f" AND namespace NOT IN {{shown_hidden:Array(String)}} AND {not_mirror_sql()}"
+        sql = f" AND namespace NOT IN {{shown_hidden:Array(String)}} AND {not_reserved_sql()}"
         params: dict[str, Any] = {"shown_hidden": list(self.hidden)}
         if self.collections is not None:
             sql += (
@@ -114,7 +115,9 @@ async def export_memory_heads(
     column = "user_id" if scope_type == "user_id" else "namespace"
     hidden = [n for n in shown.hidden if not pg.unstorable(n)]
     args: list[Any] = [org, scope_value, int(limit), hidden]
-    where = f"org = $1 AND {column} = $2 AND NOT (namespace = ANY($4::text[])) AND {NOT_MIRROR_PG}"
+    where = (
+        f"org = $1 AND {column} = $2 AND NOT (namespace = ANY($4::text[])) AND {NOT_RESERVED_PG}"
+    )
     if not include_tombstoned:
         where += " AND row->>'tombstoned_at' IS NULL"
     if shown.collections is not None:
@@ -122,13 +125,13 @@ async def export_memory_heads(
         where += " AND (NOT starts_with(namespace, $5) OR namespace = ANY($6::text[]))"
     rows = await pg.fetch(
         "SELECT org, namespace, agent, user_id, session_id, memory_id::text AS memory_id, "
-        "memory_key, version, row FROM loom.memory_current "
+        f"memory_key, version, row, {key_sql('c')} AS content_key FROM loom.memory_current c "
         f"WHERE {where} ORDER BY namespace, agent, memory_key LIMIT $3",
         *args,
     )
     out: list[MemoryExportRow] = []
     for r in rows:
-        head = r["row"]
+        head = open_row(r["row"], r["content_key"])
         times = {
             col: datetime.fromisoformat(head[col]) if head.get(col) else None for col in _PG_TIMES
         }

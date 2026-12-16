@@ -9,10 +9,9 @@ afterEach(() => {
 });
 
 function answer(body: unknown) {
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async () => new Response(JSON.stringify(body), { status: 200 })),
-  );
+  const fetch = vi.fn(async (_url: string, _init?: RequestInit) => new Response(JSON.stringify(body), { status: 200 }));
+  vi.stubGlobal("fetch", fetch);
+  return fetch;
 }
 
 describe("createToken", () => {
@@ -47,5 +46,27 @@ describe("createToken", () => {
     });
     const out = await createToken({ namespaces: ["me", "*"], ttl_days: 90 });
     expect(out).toMatchObject({ reads_everything: true, saves_to: "me", mcp_url: "https://loom.example/mcp" });
+  });
+
+  it("posts a personal token to the personal route and marks the result", async () => {
+    const fetch = answer({ token: "tok", name: "laptop", namespaces: ["me", "*"] });
+    const out = await createToken({ namespaces: ["me", "*"], ttl_days: 90, personal: true });
+    const [url, init] = fetch.mock.calls[0];
+    expect(url).toBe("/v1/me/personal_tokens.create");
+    expect(JSON.parse(String(init?.body))).toEqual({ namespaces: ["me", "*"], ttl_days: 90 });
+    expect(out.personal).toBe(true);
+  });
+
+  it("capture token posts to service_accounts.create with capture_origin", async () => {
+    const fetch = answer({ token: "tok", name: "cc", namespaces: ["team"] });
+    const out = await createToken({
+      namespaces: [{ namespace: "team", role: "writer" }],
+      ttl_days: 90,
+      capture_origin: "claude-code",
+    });
+    const [url, init] = fetch.mock.calls[0];
+    expect(url).toBe("/v1/me/service_accounts.create");
+    expect(JSON.parse(String(init?.body))).toMatchObject({ capture_origin: "claude-code" });
+    expect(out).not.toHaveProperty("personal");
   });
 });

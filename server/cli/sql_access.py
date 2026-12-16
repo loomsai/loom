@@ -25,6 +25,13 @@ def _scope(args: argparse.Namespace) -> Any:
     return Scope(org, namespaces)
 
 
+def _views(args: argparse.Namespace) -> tuple[str, ...] | None:
+    """The short view names of `--views`, or None when the flag is absent."""
+    if args.views is None:
+        return None
+    return tuple(name.strip() for name in args.views.split(",") if name.strip())
+
+
 def _login_check(user: str, password: str) -> str:
     """Why a login of `user` is unsafe, or '': it must not read the system
     tables that show every user's statements, which ClickHouse refuses only with
@@ -94,11 +101,17 @@ def _connected(
 
 def _cmd_grant(args: argparse.Namespace) -> int:
     from server.insights.app.sql_access import AccessRefused, grant
+    from server.insights.domain.sql_surface import short_names
 
     try:
         done = _connected(
             lambda ch: grant(
-                args.user, _scope(args), login_check=_login_check, rotate=args.rotate, ch=ch
+                args.user,
+                _scope(args),
+                login_check=_login_check,
+                rotate=args.rotate,
+                views=_views(args),
+                ch=ch,
             ),
             orgs=None if args.all else (args.org,),
             org_free=writes("a grant of every org's views") if args.all else None,
@@ -111,7 +124,7 @@ def _cmd_grant(args: argparse.Namespace) -> int:
         return REFUSED
     verb = "created" if done.created else "updated"
     reads = ", ".join(f"{org}/{ns}" for org, ns in sorted(done.rows))
-    print(f"  ✓ {done.user} {verb}; it reads {reads}")
+    print(f"  ✓ {done.user} {verb}; it reads {reads} through {short_names(done.views)}")
     if done.password:
         # Shown once: Loom keeps no copy.
         print(f"  password: {done.password}")
@@ -137,15 +150,17 @@ def _cmd_revoke(args: argparse.Namespace) -> int:
 
 
 def _cmd_list(args: argparse.Namespace) -> int:
-    from server.insights.app.sql_access import config_restricted
-    from server.insights.domain.sql_surface import ALL, Scope, restricted_reach
-    from server.insights.store.sql_access import grants
+    from server.insights.app.sql_access import config_restricted, listed
+    from server.insights.domain.sql_surface import ALL, Scope, restricted_reach, short_names
 
     by_config = config_restricted()
     status = 0
-    for row in _connected(lambda ch: grants(ch=ch), org_free=reads("lists the SQL users")):
+    rows, views = _connected(lambda ch: listed(ch=ch), org_free=reads("lists the SQL users"))
+    for row in rows:
         org, ns = str(row["org"]), str(row["namespace"])
-        print(f"  {row['user_name']}\t{org}/{ns}\t{row['updated_at']}")
+        # An empty column is a user whose views were read and that holds none.
+        held = "views not read" if views is None else short_names(views[str(row["user_name"])])
+        print(f"  {row['user_name']}\t{org}/{ns}\t{row['updated_at']}\t{held}")
         # The views cannot read the code repo configuration: a grant made before a
         # namespace was restricted there now reaches it.
         if reached := restricted_reach(Scope(org, (ns,) if org != ALL else ()), by_config, set()):
@@ -163,13 +178,13 @@ def register_sql_access_cli(sub: Any) -> None:
     p = sub.add_parser(
         "sql-access",
         help="Make, rescope or drop a ClickHouse user that reads a tenant's memory, "
-        "conversations and request ledger through the sql_v1_* views.",
+        "conversations, request ledger and runs through the sql_v1_* views.",
     )
     cmds = p.add_subparsers(dest="sql_access_cmd", required=True)
     g = cmds.add_parser(
         "grant",
-        help="Make the user read exactly this scope, creating it (and printing its password "
-        "once) when there is none.",
+        help="Make the user read exactly this scope through the views named, creating it "
+        "(and printing its password once) when there is none.",
     )
     g.add_argument("--user", required=True, help="The ClickHouse user name")
     which = g.add_mutually_exclusive_group(required=True)
@@ -185,11 +200,18 @@ def register_sql_access_cli(sub: Any) -> None:
         help="Every org and namespace: for a deployment whose data belongs to one org",
     )
     g.add_argument(
+        "--views",
+        default=None,
+        help="Comma-separated views the user reads: memories, memory_history, conversations, "
+        "agent_events, usage_daily, runs. Without it a new user reads the first five and an "
+        "existing user keeps its views",
+    )
+    g.add_argument(
         "--rotate", action="store_true", help="Give an existing user a new password, printed once"
     )
     g.set_defaults(func=_cmd_grant)
     r = cmds.add_parser("revoke", help="Take the user's scope away, then drop the user.")
     r.add_argument("--user", required=True, help="The ClickHouse user name")
     r.set_defaults(func=_cmd_revoke)
-    ls = cmds.add_parser("list", help="Every granted scope row, by SQL user.")
+    ls = cmds.add_parser("list", help="Every granted scope row, by SQL user, with its views.")
     ls.set_defaults(func=_cmd_list)

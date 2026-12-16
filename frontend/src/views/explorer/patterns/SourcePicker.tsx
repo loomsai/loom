@@ -5,8 +5,8 @@ import { useAbortableEffect } from "../../../lib/hooks";
 import { humanizeError } from "../../../lib/errorWords";
 import { useStore } from "../../../lib/state";
 import { resetNamespaceRoleCache } from "../../../lib/namespaceRole";
+import { isOpAbsent } from "../../../lib/opAbsent";
 import {
-  isOpAbsent,
   namespaceLabel,
   namespaceState,
   sortSources,

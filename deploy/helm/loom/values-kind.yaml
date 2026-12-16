@@ -38,3 +38,5 @@ workers:
       cpu: "1"
       memory: 2Gi
   scipClangJobs: 1
+  claim:
+    size: 10Gi

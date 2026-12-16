@@ -6,14 +6,23 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import re
+import shutil
+import subprocess
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
 from fastapi import HTTPException
 
-from server.core.errors import BackendUnavailableError
+from server.core.errors import BackendUnavailableError, NotFoundError, OverloadedError
 from server.llm import customer
 from server.memory.api.models_session_brief import (
+    SessionBriefCloseInput,
     SessionBriefDeleteInput,
     SessionBriefGetInput,
     SessionBriefListInput,
@@ -30,6 +39,20 @@ from tests.unit.schema_ddl import column_names, ddl
 from tests.unit.switch_state import policies_read_now, policies_unread, switch_off, switch_unread
 
 IDENT = {"org": "o", "namespace": "ns", "agent": "claude-code", "session_id": "s1"}
+
+
+@pytest.fixture
+def held_brief_claim(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every save takes its brief's claim at once, with no lease store behind it."""
+
+    @asynccontextmanager
+    async def held(org: str, namespace: str, stored_key: str) -> AsyncIterator[bool]:
+        yield True
+
+    monkeypatch.setattr(h, "_save_claim", held)
+
+
+pytestmark = pytest.mark.usefixtures("held_brief_claim")
 
 
 def _session() -> list[E]:
@@ -303,6 +326,51 @@ def test_brief_keys() -> None:
     assert not sb.brief_key_ok("")
 
 
+# Inputs whose stripping, substitution and cut could make the two differ: runs of other
+# characters, edge dashes, non-ASCII letters, a surrogate pair, and lengths past both cuts.
+_KEY_CASES = [
+    ("loom", "feat/session-briefs"),
+    ("", ""),
+    ("my repo", "user/a b"),
+    ("  --a--  ", "Feat/X"),
+    ("\ufeffnaïve café\t", "fix/ünïcode//x"),
+    ("🚀rocket", "HEAD"),
+    ("x" * 59 + " y" * 3, "b/" * 50 + "end"),
+    ("p." * 40, "-" * 90 + "z"),
+    ("a+b_c.d", "release/1.2+build_7"),
+]
+
+
+def test_auto_brief_key_matches_the_plugin(tmp_path: Path) -> None:
+    """Fails when the plugin's `autoBriefKey` and `auto_brief_key` differ: the plugin sends
+    the key it derives, so a difference would move a branch's brief to another key."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    lib = (
+        Path(__file__).resolve().parents[2]
+        / "integrations/claude-code-plugin/lib/session-brief.mjs"
+    )
+    script = (
+        f"import {{ autoBriefKey }} from {json.dumps(lib.as_uri())};"
+        "import { readFileSync } from 'node:fs';"
+        "const cases = JSON.parse(readFileSync(0, 'utf8'));"
+        "console.log(JSON.stringify(cases.map(([p, b]) => autoBriefKey(p, b))));"
+    )
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("LOOM_", "CLAUDE_"))}
+    env["HOME"] = str(tmp_path)
+    out = subprocess.run(
+        [node, "--input-type=module", "-e", script],
+        input=json.dumps(_KEY_CASES),
+        capture_output=True,
+        encoding="utf-8",
+        check=True,
+        env=env,
+        timeout=60,
+    ).stdout
+    assert json.loads(out) == [sb.auto_brief_key(p, b) for p, b in _KEY_CASES]
+
+
 # -- the repository's column contract ---------------------------------------
 
 
@@ -338,15 +406,28 @@ def test_builder_carries_every_column_forward_and_refuses_unknown_ones() -> None
 # -- handlers over an in-memory ClickHouse ------------------------------------
 
 
+def _as_read(row: dict[str, Any]) -> dict[str, Any]:
+    """`row` as ClickHouse serves it: its DateTime64(3) columns keep whole milliseconds."""
+    return {
+        k: v.replace(microsecond=v.microsecond // 1000 * 1000) if isinstance(v, datetime) else v
+        for k, v in row.items()
+    }
+
+
 class _MemCH:
-    """Just enough of loom.session_briefs + its revisions mirror: the MV is
+    """Just enough of loom.session_briefs + its revisions mirror and its marks: the MV is
     emulated on insert, FINAL is the max version per key."""
 
     def __init__(self) -> None:
         self.rows: list[dict[str, Any]] = []
         self.revisions: list[dict[str, Any]] = []
+        self.marks: list[dict[str, Any]] = []
 
     async def insert(self, table: str, rows: list[dict[str, Any]], settings=None) -> None:
+        if table == repo.MARKS:
+            assert sorted(rows[0]) == sorted(_ddl_columns("session_brief_marks")), "every column"
+            self.marks.extend(dict(r) for r in rows)
+            return
         assert table == "loom.session_briefs"
         cols = set(_ddl_columns("session_brief_revisions"))
         for r in rows:
@@ -358,7 +439,7 @@ class _MemCH:
         out: dict[str, dict[str, Any]] = {}
         for r in self.rows:
             k = r["brief_key"]
-            if k not in out or r["version"] > out[k]["version"]:
+            if k not in out or r["version"] >= out[k]["version"]:
                 out[k] = r
         return out
 
@@ -372,35 +453,120 @@ class _MemCH:
         if "uniqExact(revision)" in sql:
             return {"n": len({r["revision"] for r in self.revisions if r["brief_key"] == p["key"]})}
         if "FROM loom.session_brief_revisions" in sql:
-            hits = [
+            assert "version > (" in sql
+            history = [
                 r
                 for r in self.revisions
-                if r["brief_key"] == p["key"] and r["revision"] == p["rev"]
+                if (r["org"], r["namespace"], r["brief_key"]) == (p["org"], p["ns"], p["key"])
+            ]
+            last_delete = max(
+                (r["version"] for r in history if r["tombstoned_at"] is not None), default=0
+            )
+            hits = [
+                r
+                for r in history
+                if r["revision"] == p["rev"]
+                and r["version"] > last_delete
+                and (
+                    "snapshot" not in p
+                    or (
+                        r["version"] == p["snapshot"]
+                        and repo.snapshot_id(r).split(".", 1)[1] == p["digest"]
+                    )
+                )
             ]
             return max(hits, key=lambda r: r["version"]) if hits else None
         raise AssertionError(sql)
 
     async def query_all(self, sql: str, params: dict[str, Any] | None = None):
         p = params or {}
-        assert "LIMIT 1 BY brief_key" in sql
-        rows = [r for r in self._newest().values() if r["tombstoned_at"] is None]
-        if "project" in p:
-            rows = [r for r in rows if r["project"] == p["project"]]
-        if "agent" in p:
-            rows = [r for r in rows if r["agent"] == p["agent"]]
-        if "sid" in p:
-            rows = [r for r in rows if p["sid"] in r["source_sessions"]]
-        if "scope_uid" in p:
-            rows = [r for r in rows if r["user_id"] == p["scope_uid"]]
-        if "key_prefix" in p:
-            px = p["key_prefix"]
-            rows = [
-                r
-                for r in rows
-                if r["brief_key"].startswith(px) and "~" not in r["brief_key"][len(px) :]
-            ]
-        rows.sort(key=lambda r: r["updated_at"], reverse=True)
-        return rows[: p.get("lim", 1)]
+        if "FROM loom.session_brief_marks FINAL" in sql:
+            newest: dict[str, dict[str, Any]] = {}
+            for m in self.marks:
+                k = m["brief_key"]
+                if k in p["keys"] and (k not in newest or m["version"] >= newest[k]["version"]):
+                    newest[k] = m
+            return list(newest.values())
+        if "GROUP BY brief_key, repo, branch" in sql:
+            since = dict(zip(p["keys"], p["since"], strict=True))
+            groups: dict[tuple[str, str, str], dict[str, Any]] = {}
+            for r in self.revisions:
+                k, at = r["brief_key"], r["updated_at"]
+                if (
+                    k not in since
+                    or at < since[k]
+                    or r["tombstoned_at"] is not None
+                    or r["branch"] in ("", "HEAD")
+                ):
+                    continue
+                g = groups.setdefault(
+                    (k, r["repo"], r["branch"]),
+                    {"brief_key": k, "repo": r["repo"], "branch": r["branch"], "first_at": at},
+                )
+                g["first_at"] = min(g["first_at"], at)
+            return sorted(groups.values(), key=lambda g: (g["brief_key"], g["first_at"]))
+        if "/* session_brief_list:2 */" in sql:
+            newest = self._newest()
+            return [{"brief_key": k, "sections": newest[k]["sections"]} for k in p["keys"]]
+        assert "/* session_brief_list:1 */" in sql and "LIMIT 1 BY brief_key" in sql
+        return self._listing(sql, p)
+
+    def _closed(self, head: dict[str, Any]) -> bool:
+        marks = [m for m in self.marks if m["brief_key"] == head["brief_key"]]
+        last = max(marks, key=lambda m: m["version"], default=None)
+        return sb.closed_mark(last, head)[0] is not None
+
+    def _branch_at(self, head: dict[str, Any], p: dict[str, Any]) -> datetime | None:
+        """The newest live revision of `head`'s key from the requested branch (and repo)."""
+        return max(
+            (
+                _as_read(r)["updated_at"]
+                for r in self.revisions
+                if r["brief_key"] == head["brief_key"]
+                and r["branch"] == p["branch"]
+                and r["repo"] == p.get("repo", r["repo"])
+                and r["tombstoned_at"] is None
+            ),
+            default=None,
+        )
+
+    def _listing(self, sql: str, p: dict[str, Any]) -> list[dict[str, Any]]:
+        """Phase 1: each brief's newest version, filtered, narrow columns only."""
+        since = repo.now() - timedelta(days=p.get("days", 0))
+        prefixes = [v for k, v in p.items() if k[0] == "p" and k[1:].isdigit()]
+        rows = []
+        # Newest first, before the times are cut to milliseconds: the fake keeps save order.
+        for r in sorted(self._newest().values(), key=lambda r: r["updated_at"], reverse=True):
+            r, key = _as_read(r), r["brief_key"]
+            if (
+                r["tombstoned_at"] is not None
+                or (prefixes and not any(key.startswith(x) for x in prefixes))
+                or ("own_len" in p and "~" in key[p["own_len"] :])
+                or any(r[c] != p[n] for c, n in self._EQUALS if n in p)
+                or ("sid" in p and p["sid"] not in r["source_sessions"])
+                or ("closed" in p and self._closed(r) != bool(p["closed"]))
+            ):
+                continue
+            if "branch" in p:
+                at = self._branch_at(r, p)
+                if at is None or at < r["created_at"] or ("days" in p and at < since):
+                    continue
+                r = {**r, "branch_saved_at": at}
+            elif ("repo" in p and r["repo"] != p["repo"]) or (
+                "days" in p and r["updated_at"] < since
+            ):
+                continue
+            rows.append(r)
+        served = re.findall(r"\bAS (\w+)", sql.split("FROM (", 1)[0])
+        return [{c: r[c] for c in served} for r in rows[: p["lim"]]]
+
+    # Phase 1's equality filters: (column, parameter).
+    _EQUALS = (
+        ("project", "project"),
+        ("agent", "agent"),
+        ("user_id", "scope_uid"),
+        ("session_id", "scope_sid"),
+    )
 
 
 class _LLM:
@@ -908,13 +1074,376 @@ def test_registration() -> None:
         "session.brief_get",
         "session.brief_list",
         "session.brief_delete",
+        "session.brief_close",
     ]
     save = OPERATIONS[0]
     assert save.audit and save.required_role.name == "WRITER"
     assert OPERATIONS[1].required_role.name == "VIEWER"
+    close = OPERATIONS[4]
+    assert close.audit and close.idempotent and close.required_role.name == "WRITER"
     from server.operations.registry import OPERATIONS_BY_NAME
+    from server.transport.mcp_op import hidden_refusal
 
     assert all(n in OPERATIONS_BY_NAME for n in names)
+    # Only a person closes a workstream: MCP refuses the op and names the switch.
+    refusal = hidden_refusal("session.brief_close", None)
+    assert refusal is not None and refusal["code"] == "OP_NOT_ON_MCP"
+    assert "loom: work close" in refusal["instead"] and "loom: work close" in close.refused_instead
+
+
+# -- workstreams: close, reopen and branch history -----------------------------
+
+
+def test_work_name_reads_plain_and_owner_prefixed_work_keys_only() -> None:
+    assert sb.work_name("work/ledger-move") == "ledger-move"
+    assert sb.work_name("work/" + "a" * 60) == "a" * 60
+    assert sb.work_name(sb.owner_key_prefix("u 1") + "work/a.b_c") == "a.b_c"
+    assert sb.work_name(sb.owner_key_prefix("u1", "s1") + "work/x") == "x"
+    for key in (
+        "auto/loom/main",
+        "work/",
+        "work/Ledger",
+        "work/-x",
+        "work/x.",
+        "work/a/b",
+        "my/work/x",
+        "work/x\n",
+        "work/" + "a" * 61,
+    ):
+        assert sb.work_name(key) is None, key
+
+
+def test_a_mark_older_than_the_heads_created_at_reads_open() -> None:
+    created = datetime(2026, 3, 1, 12, 0, 0)
+    head = {"created_at": created}
+    closed = {"state": "closed", "actor": "human:alice", "at": created}
+    assert sb.closed_mark(closed, head) == (created, "human:alice")
+    older = {**closed, "at": created - timedelta(milliseconds=1)}
+    assert sb.closed_mark(older, head) == (None, "")
+    assert sb.closed_mark({**closed, "state": "open"}, head) == (None, "")
+    assert sb.closed_mark(None, head) == (None, "")
+
+
+@pytest.fixture()
+def fleet(monkeypatch) -> list[int]:
+    """The fleet gate, open; the migrations it was asked about."""
+    asked: list[int] = []
+
+    async def at(ch: Any, migration: int) -> bool:
+        asked.append(migration)
+        return True
+
+    monkeypatch.setattr(h.machines, "fleet_at", at)
+    return asked
+
+
+def _close(key: str = "work/x", state: str = "closed", **kw: Any):
+    body = {**IDENT, "brief_key": key, "state": state, **kw}
+    return asyncio.run(h.handle_session_brief_close(SessionBriefCloseInput(**body)))
+
+
+def _get(key: str):
+    return asyncio.run(h.handle_session_brief_get(SessionBriefGetInput(**IDENT, brief_key=key)))
+
+
+def test_close_refuses_a_key_that_is_not_a_workstream_with_422(mem, fleet) -> None:
+    _save(brief_key="auto/loom/main", sections={"goal": "g"})
+    with pytest.raises(HTTPException) as e:
+        _close("auto/loom/main")
+    assert e.value.status_code == 422 and e.value.detail["code"] == "NOT_A_WORKSTREAM"
+    assert mem.marks == [] and fleet == []
+
+
+def test_close_of_a_missing_or_deleted_brief_answers_404(mem, fleet) -> None:
+    from tests.unit.principals import acting_as, principal
+
+    with pytest.raises(NotFoundError):
+        _close("work/never")
+    _save(brief_key="work/gone", sections={"goal": "g"})
+    asyncio.run(
+        h.handle_session_brief_delete(SessionBriefDeleteInput(**IDENT, brief_key="work/gone"))
+    )
+    with pytest.raises(NotFoundError):
+        _close("work/gone")
+    # Another user's brief, under a token bound to its own user, reads as missing.
+    with acting_as(principal("writer", org="o", namespaces=("ns",), read_user_id="alice")):
+        _save(brief_key="work/x", user_id="alice", sections={"goal": "g"})
+    with acting_as(principal("writer", org="o", namespaces=("ns",), read_user_id="bob")):
+        with pytest.raises(NotFoundError):
+            _close("work/x", user_id="bob")
+    assert mem.marks == [] and fleet == []
+
+
+def test_close_answers_503_while_the_fleet_runs_an_older_build(mem, monkeypatch) -> None:
+    asked: list[int] = []
+
+    async def behind(ch: Any, migration: int) -> bool:
+        asked.append(migration)
+        return False
+
+    monkeypatch.setattr(h.machines, "fleet_at", behind)
+    _save(brief_key="work/x", sections={"goal": "g"})
+    with pytest.raises(OverloadedError) as e:
+        _close()
+    assert e.value.to_detail()["retry_after_s"] == 30
+    assert asked == [sb.BRIEF_MARKS_MIGRATION] and mem.marks == []
+
+
+def test_close_writes_a_mark_with_the_brief_owners_user_and_session(mem, fleet) -> None:
+    from tests.unit.principals import acting_as, principal
+
+    with acting_as(principal("writer", org="o", namespaces=("ns",), read_user_id="alice")):
+        _save(brief_key="work/x", user_id="alice", sections={"goal": "g"})
+    # A namespace-wide writer names alice's brief by its stored key.
+    out = _close("~alice~work/x", agent="codex", user_id="-", session_id="-")
+    [mark] = mem.marks
+    assert mark == {
+        "org": "o",
+        "namespace": "ns",
+        "brief_key": "~alice~work/x",
+        "state": "closed",
+        "actor": "process:session_brief",
+        "agent": "codex",
+        "user_id": "alice",
+        "session_id": "s1",
+        "at": out.at,
+        "version": mark["version"],
+    }
+    assert (out.brief_key, out.state, out.by) == ("~alice~work/x", "closed", mark["actor"])
+    assert out.at.microsecond % 1000 == 0  # whole milliseconds, as DateTime64(3) keeps
+    assert fleet == [sb.BRIEF_MARKS_MIGRATION]
+
+
+def test_get_serves_branches_and_repositories_first_reached_first_and_the_header(
+    mem, fleet
+) -> None:
+    key = "work/ledger-move"
+    for repo_, branch in (
+        ("org/loom", "release/1.4"),
+        ("org/loom", "main"),
+        ("org/docs", "main"),
+        ("org/loom", "release/1.4"),
+        ("org/loom", "HEAD"),
+    ):
+        _save(brief_key=key, repo=repo_, branch=branch, sections={"status": branch})
+    got = _get(key)
+    assert (got.branches, got.repos) == (["release/1.4", "main"], ["org/loom", "org/docs"])
+    assert (got.closed_at, got.closed_by) == (None, "")
+    head = "Workstream ledger-move; branches: release/1.4, main; repositories: org/loom, org/docs."
+    assert got.rendered.startswith(head + '\n# Session brief "work/ledger-move"')
+
+    closed = _close(key)
+    _save(brief_key=key, repo="org/loom", branch="main", sections={"status": "later"})
+    got = _get(key)  # a later save leaves it closed
+    assert (got.closed_at, got.closed_by) == (closed.at, closed.by)
+    assert got.rendered.startswith("Workstream ledger-move (closed); branches: release/1.4")
+    _close(key, state="open")
+    assert _get(key).closed_at is None
+
+    # One repository is not named; a revision saved before the columns existed names
+    # no branch, so the head's own is served.
+    _save(brief_key="work/solo", repo="org/loom", branch="feat/x", sections={"goal": "g"})
+    for r in mem.revisions:
+        r["repo"] = r["branch"] = ""
+    solo = _get("work/solo")
+    assert (solo.branches, solo.repos) == (["feat/x"], ["org/loom"])
+    assert solo.rendered.startswith("Workstream solo; branches: feat/x.\n")
+    # Another brief serves its branches with no header.
+    _save(project="loom", branch="main", repo="org/loom", sections={"goal": "g"})
+    auto = _get("auto/loom/main")
+    assert (auto.branches, auto.closed_at) == (["main"], None)
+    assert auto.rendered.startswith('# Session brief "auto/loom/main"')
+
+
+def test_a_deleted_and_recreated_workstream_reads_open_and_starts_fresh(mem, fleet) -> None:
+    _save(brief_key="work/x", branch="old", sections={"goal": "first"})
+    _close()
+    asyncio.run(h.handle_session_brief_delete(SessionBriefDeleteInput(**IDENT, brief_key="work/x")))
+    _save(brief_key="work/x", branch="new", sections={"goal": "second"})
+    got = _get("work/x")
+    assert (got.closed_at, got.branches) == (None, ["new"])
+
+
+def test_a_recreated_workstream_orders_its_branches_by_its_new_life(mem, monkeypatch) -> None:
+    """A branch reached before the delete and again after it counts from its return."""
+    start = h.naive_utc_now()
+    ticks = (start + timedelta(seconds=n) for n in range(1, 1000))
+    monkeypatch.setattr(h, "naive_utc_now", lambda: next(ticks))
+    _save(brief_key="work/x", branch="a", sections={"goal": "first"})
+    asyncio.run(h.handle_session_brief_delete(SessionBriefDeleteInput(**IDENT, brief_key="work/x")))
+    _save(brief_key="work/x", branch="b", sections={"goal": "second"})
+    _save(brief_key="work/x", branch="a", sections={"status": "back on a"})
+    assert _get("work/x").branches == ["b", "a"]
+
+
+# -- the list: filters, phases and summary fields -------------------------------
+
+
+def _list(**kw: Any) -> list[Any]:
+    body = {**IDENT, **kw}
+    return asyncio.run(h.handle_session_brief_list(SessionBriefListInput(**body))).briefs
+
+
+def _keys(**kw: Any) -> set[str]:
+    return {b.brief_key for b in _list(**kw)}
+
+
+def _age_last_save(mem: _MemCH, days: int) -> None:
+    """Move the newest save, and the creation of its brief with it, `days` back."""
+    then = repo.now() - timedelta(days=days)
+    mem.rows[-1]["updated_at"] = mem.rows[-1]["created_at"] = then
+    mem.revisions[-1]["updated_at"] = then
+
+
+def test_prefixes_state_repo_branch_and_age_each_filter_the_list(mem, fleet) -> None:
+    _save(brief_key="work/a", repo="org/app", branch="feat/x", sections={"goal": "a"})
+    _age_last_save(mem, 40)
+    _save(brief_key="work/a", repo="org/app", branch="main", sections={"status": "on main"})
+    _save(brief_key="work/b", repo="org/docs", branch="feat/x", sections={"goal": "b"})
+    _close("work/b")
+    _save(brief_key="auto/app/main", repo="org/app", branch="main", sections={"goal": "auto"})
+    _save(brief_key="work/old", repo="org/app", branch="main", sections={"goal": "old"})
+    _age_last_save(mem, 40)
+
+    every = {"work/a", "work/b", "auto/app/main", "work/old"}
+    assert _keys() == every
+    assert _keys(key_prefixes=["work/"]) == every - {"auto/app/main"}
+    assert _keys(key_prefixes=["auto/", "work/o"]) == {"auto/app/main", "work/old"}
+    assert _keys(state="open") == every - {"work/b"}
+    assert _keys(state="closed") == {"work/b"}
+    # Alone, `repo` and the age read the newest save.
+    assert _keys(repo="org/app") == every - {"work/b"}
+    assert _keys(saved_within_days=30) == every - {"work/old"}
+    # With `branch`, a revision from that branch (and repository) since the brief was made.
+    assert _keys(branch="feat/x") == {"work/a", "work/b"}
+    assert _keys(branch="feat/x", repo="org/docs") == {"work/b"}
+    assert _keys(branch="feat/x", saved_within_days=30) == {"work/b"}
+    assert _keys(branch="main", repo="org/docs") == set()
+    picked = _keys(
+        key_prefixes=["work/"], state="open", repo="org/app", branch="main", saved_within_days=30
+    )
+    assert picked == {"work/a"}
+    [a] = _list(key_prefixes=["work/a"])
+    assert (a.goal, a.status, a.repo, a.branch) == ("a", "on main", "org/app", "main")
+    assert (a.branches, a.branches_count, a.repos) == (["feat/x", "main"], 2, ["org/app"])
+
+
+@pytest.mark.parametrize("prefixes", [["work/", "auto/", "a", "b", "c"], ["~u~work/"], [""]])
+def test_a_bad_prefix_or_more_than_four_is_refused(prefixes: list[str]) -> None:
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        SessionBriefListInput(**IDENT, key_prefixes=prefixes)
+
+
+def test_a_closed_workstream_leaves_the_open_list_and_an_older_mark_does_not(mem, fleet) -> None:
+    _save(brief_key="work/x", branch="main", sections={"goal": "first"})
+    closed = _close("work/x")
+    _save(brief_key="work/x", branch="main", sections={"status": "a later save"})
+    assert (_keys(state="open"), _keys(state="closed")) == (set(), {"work/x"})
+    [item] = _list()
+    assert (item.closed_at, item.closed_by) == (closed.at, closed.by)
+
+    asyncio.run(h.handle_session_brief_delete(SessionBriefDeleteInput(**IDENT, brief_key="work/x")))
+    _save(brief_key="work/x", branch="main", sections={"goal": "second"})
+    assert (_keys(state="open"), _keys(state="closed")) == ({"work/x"}, set())
+    [item] = _list()
+    assert (item.closed_at, item.closed_by, item.goal) == (None, "", "second")
+
+
+def test_branch_saved_at_is_the_newest_revision_from_the_requested_branch(mem, monkeypatch) -> None:
+    start = h.naive_utc_now()
+    ticks = (start + timedelta(seconds=n) for n in range(1, 1000))
+    monkeypatch.setattr(h, "naive_utc_now", lambda: next(ticks))
+    for repo_, branch in (
+        ("org/app", "feat/a"),
+        ("org/app", "feat/a"),
+        ("org/docs", "feat/a"),
+        ("org/app", "main"),
+    ):
+        _save(brief_key="work/x", repo=repo_, branch=branch, sections={"status": branch})
+    saved = [_as_read(r)["updated_at"] for r in mem.rows]
+    [item] = _list(branch="feat/a")
+    assert (item.branch_saved_at, item.updated_at) == (saved[2], saved[3])
+    assert _list(branch="feat/a", repo="org/app")[0].branch_saved_at == saved[1]
+    assert _list()[0].branch_saved_at is None
+
+
+def test_a_summary_names_ten_branches_and_five_repositories_and_counts_every_branch(mem) -> None:
+    for n in range(12):
+        _save(brief_key="work/x", repo=f"org/r{n % 6}", branch=f"b{n}", sections={"status": "s"})
+    [item] = _list()
+    assert item.branches == [f"b{n}" for n in range(10)] and item.branches_count == 12
+    assert item.repos == [f"org/r{n}" for n in range(5)]
+
+
+def test_mine_is_true_only_for_the_callers_saves(mem, monkeypatch) -> None:
+    from server.settings import settings
+    from tests.unit.principals import acting_as, principal
+
+    def person(name: str) -> Any:
+        return principal("writer", org="o", namespaces=("ns",), subject=f"{name}@example.com")
+
+    def auth(on: bool) -> None:
+        monkeypatch.setattr(type(settings), "auth_actually_required", lambda _s: on)
+
+    alice, bob = person("alice"), person("bob")
+    with acting_as(alice):
+        _save(brief_key="work/a", sections={"goal": "a"})
+    with acting_as(bob):
+        _save(brief_key="work/b", sections={"goal": "b"})
+    # What a save on a server without sign-in records: the process actor.
+    _save(brief_key="work/c", sections={"goal": "c"})
+    auth(True)
+    with acting_as(alice):
+        mine = {b.brief_key: b.mine for b in _list()}
+        assert mine == {"work/a": True, "work/b": False, "work/c": False}
+    # Without sign-in every brief is the one user's, as `others_writer` reads it.
+    auth(False)
+    assert {b.brief_key: b.mine for b in _list()} == dict.fromkeys(mine, True)
+
+
+def test_an_owner_prefix_is_applied_to_every_key_prefix(mem) -> None:
+    from tests.unit.principals import acting_as, principal
+
+    def bound(uid: str) -> Any:
+        return acting_as(principal("writer", org="o", namespaces=("ns",), read_user_id=uid))
+
+    for uid in ("alice", "bob"):
+        with bound(uid):
+            _save(brief_key="work/x", user_id=uid, sections={"goal": uid})
+            _save(brief_key="auto/app/main", user_id=uid, sections={"goal": uid})
+    _save(brief_key="work/team", sections={"goal": "team"})
+    with bound("alice"):
+        listed = _list(key_prefixes=["work/"], user_id="alice")
+        assert [(b.brief_key, b.goal) for b in listed] == [("work/x", "alice")]
+        assert _keys(key_prefixes=["work/", "auto/"], user_id="alice") == {
+            "work/x",
+            "auto/app/main",
+        }
+    # A namespace-wide token's prefix is the key as stored.
+    assert _keys(key_prefixes=["work/"]) == {"work/team"}
+
+
+def test_get_by_project_still_serves_the_full_row(mem) -> None:
+    _save(
+        project="loom",
+        branch="main",
+        repo="org/loom",
+        head_sha="abc123",
+        session_id="s9",
+        sections={"goal": "ship it", "status": "tests green"},
+    )
+    for selector in ({"project": "loom"}, {"from_session": "s9"}):
+        got = asyncio.run(
+            h.handle_session_brief_get(
+                SessionBriefGetInput(**IDENT, **selector, include_sections=True)
+            )
+        )
+        assert got.found and got.brief_key == "auto/loom/main" and got.head_sha == "abc123"
+        assert got.sections is not None and got.sections.status == "tests green"
+        assert got.source_sessions == ["s9"] and got.branches == ["main"]
+        assert got.rendered.startswith('# Session brief "auto/loom/main"')
 
 
 def test_a_revision_cut_off_by_the_output_cap_keeps_its_finished_keys() -> None:
@@ -1182,6 +1711,205 @@ def test_under_a_policy_a_save_held_by_an_unread_switch_is_refused(mem, monkeypa
     with pytest.raises(BackendUnavailableError):
         _save(brief_key="k", events=[E(kind="user", text=_CARD)], event_cursor="c2")
     assert len(mem.rows) == rows
+
+
+def test_handoff_pins_a_write_even_if_two_saves_share_its_revision(mem) -> None:
+    first = _save(
+        brief_key="handoff/x",
+        head_sha="a" * 40,
+        checkout={"dirty": True, "head_in_remote_refs": False},
+        sections={"goal": "Track the revision", "verification": "pytest passed"},
+    )
+    assert first.revision == 1
+    snapshot = mem.rows[-1]
+    competing = repo.build_brief_row(snapshot, rendered="Competing save")
+    asyncio.run(mem.insert(repo.TABLE, [competing]))
+
+    def read(snapshot_id: str):
+        return asyncio.run(
+            h.handle_session_brief_get(
+                SessionBriefGetInput(
+                    **IDENT, brief_key="handoff/x", revision=1, snapshot_id=snapshot_id
+                )
+            )
+        )
+
+    assert read("").rendered == "Competing save"
+    pinned = read(repo.snapshot_id(snapshot))
+    assert pinned.found and pinned.snapshot_id == repo.snapshot_id(snapshot)
+    assert pinned.rendered == first.rendered
+    assert "pytest passed" in pinned.rendered
+    assert "uncommitted changes" in pinned.rendered
+    assert "absent from the sender" in pinned.rendered
+    assert not read(f"1.{'0' * 64}").found
+    assert not read(f"{2**64}.{'0' * 64}").found
+
+
+def test_handoff_pins_content_when_saves_share_a_version(mem):
+    key = "handoff/same-version"
+
+    def get(**options):
+        return asyncio.run(
+            h.handle_session_brief_get(SessionBriefGetInput(**IDENT, brief_key=key, **options))
+        )
+
+    _save(brief_key=key, head_sha="a" * 40, sections={"goal": "Original content"})
+    original = get()
+    competing = {**mem.rows[-1], "rendered": "Another save with the same version"}
+    asyncio.run(mem.insert(repo.TABLE, [competing]))
+
+    latest = get()
+    assert latest.rendered == competing["rendered"]
+    assert latest.snapshot_id != original.snapshot_id
+    pinned = get(revision=original.revision, snapshot_id=original.snapshot_id)
+    assert pinned.rendered == original.rendered
+
+
+def test_deleted_handoff_stays_unavailable_after_same_millisecond_recreation(mem, monkeypatch):
+    stamp = h.naive_utc_now().replace(microsecond=123_000)
+    monkeypatch.setattr(h, "naive_utc_now", lambda: stamp)
+    key = "handoff/reuse"
+    first = _save(brief_key=key, sections={"goal": "Deleted goal"})
+    snapshot = repo.snapshot_id(mem.rows[-1])
+
+    def read(revision: int, snapshot_id: str):
+        return asyncio.run(
+            h.handle_session_brief_get(
+                SessionBriefGetInput(
+                    **IDENT, brief_key=key, revision=revision, snapshot_id=snapshot_id
+                )
+            )
+        )
+
+    assert read(first.revision, snapshot).found
+    deleted = asyncio.run(
+        h.handle_session_brief_delete(SessionBriefDeleteInput(**IDENT, brief_key=key))
+    )
+    assert deleted.deleted
+    assert not read(first.revision, snapshot).found
+    replacement = _save(brief_key=key, sections={"goal": "Replacement"})
+    assert replacement.revision > first.revision
+    assert read(replacement.revision, repo.snapshot_id(mem.rows[-1])).found
+    assert not read(first.revision, snapshot).found
+    assert not read(first.revision, "").found
+
+
+def test_a_late_save_with_a_lower_revision_cannot_restore_deleted_content(mem):
+    key = "handoff/late"
+    _save(brief_key=key, sections={"goal": "First"})
+    _save(brief_key=key, sections={"goal": "Second"})
+    before = _save(brief_key=key, sections={"goal": "Before deletion"})
+    old_snapshot = repo.snapshot_id(mem.rows[-1])
+
+    # A slower save read revision 1 and wrote its revision 2 after revision 3.
+    late = repo.build_brief_row(mem.rows[1])
+    asyncio.run(mem.insert(repo.TABLE, [late]))
+    deleted = asyncio.run(
+        h.handle_session_brief_delete(SessionBriefDeleteInput(**IDENT, brief_key=key))
+    )
+    assert deleted.revision == 2
+    replacement = _save(brief_key=key, sections={"goal": "After deletion"})
+    assert before.revision == replacement.revision == 3
+
+    pinned = asyncio.run(
+        h.handle_session_brief_get(
+            SessionBriefGetInput(**IDENT, brief_key=key, revision=3, snapshot_id=old_snapshot)
+        )
+    )
+
+    assert not pinned.found
+
+
+def test_snapshot_delete_and_recreation_outrank_the_observed_head_under_clock_skew(
+    mem, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from server.memory.store import rows
+
+    stamp = 3000
+    monkeypatch.setattr(rows, "time", SimpleNamespace(time_ns=lambda: stamp))
+    key = "handoff/skew"
+
+    def get(**options):
+        return asyncio.run(
+            h.handle_session_brief_get(SessionBriefGetInput(**IDENT, brief_key=key, **options))
+        )
+
+    _save(brief_key=key, sections={"goal": "Before deletion"})
+    source = get()
+    pinned = {"revision": source.revision, "snapshot_id": source.snapshot_id}
+
+    stamp = 2500
+    deleted = asyncio.run(
+        h.handle_session_brief_delete(SessionBriefDeleteInput(**IDENT, brief_key=key))
+    )
+    assert deleted.deleted and not get(**pinned).found
+    tombstone = mem.rows[-1]["version"]
+    assert tombstone > 3000
+
+    stamp = 2000
+    _save(brief_key=key, sections={"goal": "After deletion"})
+    assert mem.rows[-1]["version"] > tombstone
+    assert "After deletion" in get().rendered
+    assert not get(**pinned).found
+
+
+def test_scoped_handoff_has_the_same_locator_for_its_owner_and_namespace_viewers(mem):
+    from server.identity.domain.read_scope import ReadFilters, bind_request_read_filters
+    from tests.unit.principals import acting_as, principal
+
+    key = "handoff/owner"
+
+    def get(**options):
+        return asyncio.run(h.handle_session_brief_get(SessionBriefGetInput(**{**IDENT, **options})))
+
+    alice = principal("writer", org="o", namespaces=("ns",), read_user_id="alice")
+    with acting_as(alice):
+        _save(brief_key=key, user_id="alice", sections={"goal": "Owner's handoff"})
+        source = get(brief_key=key)
+        assert source.brief_key == key
+        assert source.snapshot_key == "~alice~handoff/owner"
+        link = {
+            "brief_key": source.snapshot_key,
+            "revision": source.revision,
+            "snapshot_id": source.snapshot_id,
+        }
+        assert get(**link).rendered == source.rendered
+
+    assert get(**link).rendered == source.rendered
+    bob = principal("viewer", org="o", namespaces=("ns",), read_user_id="bob")
+    with acting_as(bob):
+        assert not get(**link).found
+
+    session_token = principal("writer", org="o", namespaces=("ns",), read_scope="own_session")
+    with acting_as(session_token) as auth:
+        bind_request_read_filters(auth, ReadFilters("own_session", "alice", "s1"))
+        _save(brief_key=key, user_id="alice", sections={"goal": "Session's handoff"})
+        session = get(brief_key=key)
+        session_link = {
+            "brief_key": session.snapshot_key,
+            "revision": session.revision,
+            "snapshot_id": session.snapshot_id,
+        }
+        assert get(**session_link).found
+
+    with acting_as(alice):
+        assert not get(**session_link).found
+    assert get(**session_link).found
+
+
+def test_deterministic_revision_uses_the_latest_recorded_verification():
+    events = [
+        E(kind="note", text="verification: pytest -q — 1 failed"),
+        E(kind="command", text="$ pytest -q"),
+        E(kind="note", text="verification: pytest -q — 9 passed"),
+        E(kind="note", text="output: commit 0123456789"),
+    ]
+
+    state = sb.deterministic_revision(events).state
+
+    assert state.verification == "pytest -q — 9 passed"
 
 
 def test_under_a_policy_a_revised_brief_takes_no_summary_from_the_events(mem, monkeypatch) -> None:

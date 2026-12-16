@@ -47,7 +47,7 @@ def env(monkeypatch: pytest.MonkeyPatch) -> Iterator[_CH]:
     monkeypatch.setattr(ch_mod, "get_client", lambda: ch)
     monkeypatch.setattr(settings, "embedding_cache_shared", True)
     monkeypatch.setattr(settings, "embedding_cache_shared_max_chars", 2000)
-    ec._cache._store.clear()
+    ec._cache.clear()
     # A request of one org: the cache is scoped by it.
     from server.observability import genai
 
@@ -124,7 +124,7 @@ async def test_long_texts_and_the_switch_skip_the_shared_tier(env: _CH, monkeypa
     env.rows[("m", ec._key("m", "x" * 3000, "acme"))] = [7.0]
     vec, hit = await ec.cached_embed("m", "x" * 3000, fetch, dim=1)
     assert vec == [1.0] and hit is False  # over the cap: never consulted
-    ec._cache._store.clear()
+    ec._cache.clear()
     monkeypatch.setattr(settings, "embedding_cache_shared", False)
     env.rows[("m", ec._key("m", "short", "acme"))] = [7.0]
     vec, hit = await ec.cached_embed("m", "short", fetch, dim=1)
@@ -146,9 +146,9 @@ async def test_a_shared_row_of_another_width_is_a_miss(env: _CH) -> None:
     assert vec == [0.6, 0.8] and hit is False and ec.last_tier() == "miss"
 
 
-def test_a_zero_size_process_cache_holds_nothing() -> None:
+def test_a_zero_size_process_cache_holds_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     """LOOM_EMBEDDING_CACHE_SIZE=0 is valid (ge=0) and caches nothing."""
-    lru = ec._LRU(max_size=0, ttl_s=60.0)
-    lru.put("k", [1.0])
-    lru.put("k", [2.0])
-    assert len(lru._store) == 0 and lru.get("k") is None
+    monkeypatch.setattr(ec.settings, "embedding_cache_size", 0)
+    ec.keep("k", [1.0])
+    ec.keep("k", [2.0])
+    assert len(ec._cache) == 0 and ec.lookup("k") is None

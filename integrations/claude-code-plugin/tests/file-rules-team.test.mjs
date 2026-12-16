@@ -10,10 +10,12 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { forFileBody, lookupFileContext, teamRulesLine, teamRulesNamespace } from "../lib/file-context.mjs";
-import { cachePathFor, primaryNamespaceOf, readCache, resolveIndexedRepo } from "../lib/repo-scope.mjs";
+import { CACHE_TTL_MS, readCache } from "../lib/repo-due.mjs";
+import { cachePathFor, primaryNamespaceOf, resolveIndexedRepo } from "../lib/repo-scope.mjs";
 import { hostEnv } from "./host-env.mjs";
 
 const scope = { org: "clickhouse", namespace: "jdoe-ns", tags: ["project:ClickHouse", "repo:gh-1"] };
+const repoIds = ["gh-1"];
 const entry = {
   indexed: true,
   org: "clickhouse",
@@ -48,6 +50,7 @@ test("the hook asks for the team namespace when the cached repo entry has one", 
     rel: "src/Interpreters/GraceHashJoin.cpp",
     tokenBudget: 300,
     entry,
+    repoIds,
     post,
     bound: { token: "t" },
   });
@@ -57,13 +60,37 @@ test("the hook asks for the team namespace when the cached repo entry has one", 
     org: "clickhouse",
     namespace: "jdoe-ns",
     path: "src/Interpreters/GraceHashJoin.cpp",
-    tags: scope.tags,
+    tags: ["repo:gh-1"],
     token_budget: 300,
+    include_taken_up: true,
     extra_namespaces: ["code-clickhouse"],
   });
-  assert.deepEqual(calls[0].bound, { token: "t" });
-  assert.match(out, /^- Team rule \(by alice, 3 days ago\) \[constraint\]: .* \[id: rules\/join\/bucket_count\]$/m);
-  assert.match(out, /^- my\/grace_notes:/m);
+  // The scope names no repository, so the request names none either.
+  assert.deepEqual(calls[0].bound, { token: "t", headers: {} });
+  assert.match(
+    out.rendered,
+    /^- Team rule \(by alice, 3 days ago\) \[constraint\]: .* \[id: rules\/join\/bucket_count\]$/m,
+  );
+  assert.match(out.rendered, /^- my\/grace_notes:/m);
+  assert.deepEqual(out.rows, [], "this answer names no rows");
+});
+
+test("each lookup names its own scope's repository: nothing is left over from another directory", async () => {
+  const sent = [];
+  const post = async (_op, _body, opts) => {
+    sent.push(opts.headers);
+    return null;
+  };
+  const ask = (repo) =>
+    lookupFileContext({ scope: { ...scope, repo }, rel: "a.cpp", tokenBudget: 300, entry: null, repoIds, post });
+  await ask({ id: "0123456789", slug: "o/a" });
+  await ask(null);
+  await ask({ id: "abcdefabcd", slug: "o/b" });
+  assert.deepEqual(sent, [
+    { "X-Loom-Repo": "repo:0123456789", "X-Loom-Client": "claude-code" },
+    {},
+    { "X-Loom-Repo": "repo:abcdefabcd", "X-Loom-Client": "claude-code" },
+  ]);
 });
 
 test("no team namespace: the body names only the caller's namespace; no answer injects nothing", async () => {
@@ -72,24 +99,26 @@ test("no team namespace: the body names only the caller's namespace; no answer i
     bodies.push(body);
     return null;
   };
-  const out = await lookupFileContext({ scope, rel: "a.cpp", tokenBudget: 300, entry: null, post });
-  assert.equal(out, "");
+  const out = await lookupFileContext({ scope, rel: "a.cpp", tokenBudget: 300, entry: null, repoIds, post });
+  assert.equal(out, null, "no answer is told apart from an answer with nothing in it");
   assert.equal("extra_namespaces" in bodies[0], false);
-  assert.deepEqual(forFileBody(scope, "a.cpp", 300, null), {
+  assert.deepEqual(forFileBody(scope, "a.cpp", 300, null, repoIds), {
     org: "clickhouse",
     namespace: "jdoe-ns",
     path: "a.cpp",
-    tags: scope.tags,
+    tags: ["repo:gh-1"],
     token_budget: 300,
+    include_taken_up: true,
   });
   const empty = await lookupFileContext({
     scope,
     rel: "a.cpp",
     tokenBudget: 300,
     entry,
+    repoIds,
     post: async () => ({ total: 0, rendered: "" }),
   });
-  assert.equal(empty, "");
+  assert.deepEqual({ rendered: empty.rendered, rows: empty.rows }, { rendered: "", rows: [] });
 });
 
 test("resolveIndexedRepo caches the repository's primary namespace", async () => {
@@ -119,22 +148,27 @@ test("resolveIndexedRepo caches the repository's primary namespace", async () =>
     token: "t",
   });
   assert.equal(out.primaryNamespace, "code-clickhouse");
-  assert.equal(readCache(root, Date.now(), tmp).primaryNamespace, "code-clickhouse");
+  assert.equal(readCache(root, Date.now(), tmp, { token: "t" }).primaryNamespace, "code-clickhouse");
   assert.equal(primaryNamespaceOf({}), "");
 });
 
-test("teamRulesLine: one primer line naming the namespace, empty when none", () => {
-  const line = teamRulesLine({ primary_namespace: "code-example-private" });
-  assert.match(line, /"code-example-private"/);
+test("teamRulesLine: one primer line naming the trunk for team rules and decisions, empty when none", () => {
+  const line = teamRulesLine("code-example-private");
+  assert.match(line, /"code-example-private", its trunk code namespace/);
+  assert.match(line, /memory\.set with files \+ tag constraint/);
+  // A member's viewer grant writes rules there, not decisions: a refused decision goes in the own namespace.
+  assert.match(line, /a maintainer records a choice settled for the team there \(decision\.record\)/);
+  assert.match(line, /refused for your role the choice goes in your own namespace/);
   assert.equal(line.includes("\n"), false);
-  assert.equal(teamRulesLine({}), "");
-  assert.equal(teamRulesLine(null), "");
+  assert.equal(teamRulesLine(""), "");
 });
 
 /** Run loom-file-context on an Edit of src/a.cpp in a checkout whose cached repo
  *  entry names the team namespace code-x, against a server answering `rendered`.
- *  Returns the for_file request and the text after the recalled-data block. */
-async function runFileContextHook(rendered) {
+ *  Returns the for_file request and the text after the recalled-data block.
+ *  `event` and `call` make it another tool call, `cached` another cache entry,
+ *  `env` more of the hook's environment; `seen` is every request. */
+async function runFileContextHook(rendered, { event, call, cached = {}, env = {} } = {}) {
   const hook = fileURLToPath(new URL("../hooks/loom-file-context.mjs", import.meta.url));
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "loom-fc-hook-")));
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "loom-fc-tmp-")));
@@ -144,10 +178,6 @@ async function runFileContextHook(rendered) {
   g("init", "-q");
   g("add", ".");
   g("commit", "-qm", "c");
-  fs.writeFileSync(
-    cachePathFor(dir, tmp),
-    JSON.stringify({ ts: Date.now(), indexed: true, org: "o", namespace: "code-x-1", primaryNamespace: "code-x" }),
-  );
   const seen = [];
   const srv = http.createServer((req, res) => {
     let raw = "";
@@ -155,13 +185,26 @@ async function runFileContextHook(rendered) {
     req.on("end", () => {
       seen.push({ url: req.url, body: raw ? JSON.parse(raw) : {} });
       res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify({ total: 2, rendered }));
+      const row = { org: "o", namespace: "code-x-1", repo: "o/x", branch: "main", primary_namespace: "code-x" };
+      res.end(JSON.stringify(req.url === "/v1/code.repos" ? { repos: [row] } : { total: 2, rendered }));
     });
   });
   await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  // The entry a lookup of this server left for the session's token.
+  fs.writeFileSync(
+    cachePathFor(dir, tmp, { serverUrl: `http://127.0.0.1:${srv.address().port}`, token: "t" }),
+    JSON.stringify({
+      ts: Date.now(),
+      indexed: true,
+      org: "o",
+      namespace: "code-x-1",
+      primaryNamespace: "code-x",
+      ...cached,
+    }),
+  );
   try {
     const out = await new Promise((resolve) => {
-      const child = spawn(process.execPath, [hook], {
+      const child = spawn(process.execPath, event ? [hook, event] : [hook], {
         cwd: dir,
         env: hostEnv({
           PATH: process.env.PATH,
@@ -171,6 +214,7 @@ async function runFileContextHook(rendered) {
           LOOM_API_KEY: "t",
           LOOM_ORG: "o",
           LOOM_NAMESPACE: "me",
+          ...env,
         }),
       });
       let stdout = "";
@@ -182,6 +226,7 @@ async function runFileContextHook(rendered) {
           tool_input: { file_path: path.join(dir, "src/a.cpp") },
           cwd: dir,
           session_id: "s",
+          ...call,
         }),
       );
     });
@@ -190,6 +235,7 @@ async function runFileContextHook(rendered) {
     return {
       asked: seen.find((x) => x.url === "/v1/memory.for_file"),
       after: ctx.slice(ctx.indexOf(">", close) + 1),
+      seen,
     };
   } finally {
     srv.close();
@@ -223,6 +269,36 @@ test("the hook passes the file's path and the team namespace through to the guid
         'Rows left out of the block: memory.for_file(path="src/a.cpp", extra_namespaces=["code-x"]) returns every row in its hits.',
       ].join("\n"),
   );
+});
+
+test("a shell read or an edit renews a lapsed repository entry, so its file's team rules are still asked for", async () => {
+  // No hook runs before a shell command, so nothing else renews the entry of a
+  // session that reads through the shell.
+  const read = { tool_name: "Bash", tool_input: { command: "cat src/a.cpp" } };
+  const lapsed = { ts: Date.now() - CACHE_TTL_MS - 1000 };
+  const env = { LOOM_CODE_REPO: "o/x" };
+  const rendered = [HEAD, TEAM_ROW].join("\n");
+  const urls = (r) => r.seen.map((x) => x.url);
+  const renewed = await runFileContextHook(rendered, { event: "PostToolUse", call: read, cached: lapsed, env });
+  assert.deepEqual(urls(renewed), ["/v1/code.repos", "/v1/code.index_status", "/v1/memory.for_file"]);
+  assert.deepEqual(renewed.asked.body.extra_namespaces, ["code-x"]);
+  // Nor does anything renew it before an edit of a file the session was not shown.
+  const edited = await runFileContextHook(rendered, { cached: lapsed, env });
+  assert.deepEqual(urls(edited), ["/v1/code.repos", "/v1/code.index_status", "/v1/memory.for_file"]);
+  assert.deepEqual(edited.asked.body.extra_namespaces, ["code-x"]);
+  // A fresh entry is read, not asked for again.
+  const fresh = await runFileContextHook(rendered, { event: "PostToolUse", call: read, env });
+  assert.deepEqual(urls(fresh), ["/v1/memory.for_file"]);
+  assert.deepEqual(fresh.asked.body.extra_namespaces, ["code-x"]);
+  // The entry is the code index's: a mode without it looks nothing up.
+  const memory = await runFileContextHook(rendered, {
+    event: "PostToolUse",
+    call: read,
+    cached: lapsed,
+    env: { ...env, LOOM_MODE: "memory" },
+  });
+  assert.deepEqual(urls(memory), ["/v1/memory.for_file"]);
+  assert.equal("extra_namespaces" in memory.asked.body, false);
 });
 
 test("the hook restates a left-out team decision line and a more line of ceiling-hidden rows", async () => {

@@ -3,23 +3,34 @@
 `decision.record` writes a typed `decision` record (built-in schema), a
 searchable memory row under the same key, and causal edges to what led to it.
 `decision.precedents` is semantic search over past decisions, optionally
-within a category. `decision.chain` walks caused / influenced / derived_from
-edges upstream (what led here) and downstream (what this led to).
+within a category. `decision.chain` walks caused / influenced / derived_from /
+depends_on edges upstream (what led here or what it rests on) and downstream (what
+this led to or what rests on it).
 `decision.outcome` records what actually happened and credits the memories
-the deciding run relied on. Handlers: server/memory/app/decision.py.
+the deciding run relied on. `decision.review` is a person's confirmation, correction or
+mark of a decision, or its withdrawal; `decision.review_queue` lists the meeting and chat
+decisions that wait for one, and the decisions marked wrong. Handlers:
+server/memory/app/decision.py, server/memory/app/decision_review.py for decision.review
+and server/memory/app/review_queue.py for decision.review_queue.
 """
 
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
 from server.core.naming import SENTINEL
-from server.memory.api.models_common import FileRefs
+from server.knowledge.api.models_discussion import LowConfidenceSpan
+from server.knowledge.api.models_knowledge import NamedNamespaces
+from server.memory.api.models_common import FileRefs, IdentityName
+from server.memory.api.models_trust import Confirmation, DecisionTrustOut, QuoteOut
+from server.memory.api.models_upstream import NotLive, SettledNote
 from server.memory.domain.decision_schema import Stage
 from server.memory.domain.provenance import DeclaredSourceClass
+from server.memory.domain.review_state import MAX_NOTE_CHARS, MAX_REASON_CHARS, CallerReview
+from server.memory.domain.use_guidance import UseGuidance
 from server.operations.base import MCP_HIDDEN
 
 
@@ -27,8 +38,8 @@ class DecisionRecordInput(BaseModel):
     org: str
     namespace: str
     agent: str
-    user_id: str = Field(default=SENTINEL)
-    session_id: str = Field(default=SENTINEL)
+    user_id: IdentityName = Field(default=SENTINEL)
+    session_id: IdentityName = Field(default=SENTINEL)
     # The run this decision was made in (run.begin). Joins the decision to the
     # ledger and lets decision.outcome credit the memories the run relied on.
     run_id: str = Field(default=SENTINEL)
@@ -58,13 +69,17 @@ class DecisionRecordInput(BaseModel):
     stage: Stage = "decided"
     # Who decided, a person or an agent; "" records the calling `agent`.
     decision_maker: str = Field(default="", max_length=200)
-    # memory_keys (decisions, facts, procedures) that CAUSED or INFLUENCED this
-    # decision; each becomes an authored edge (memory.link) with this call as
-    # its evidence. Direction: cause → this decision.
+    # What prompted the decision; never flagged. Each key becomes a `caused` edge
+    # (memory.link) with this call as its evidence. Direction: cause → this decision.
     caused_by: list[str] = Field(default_factory=list, max_length=20)
-    # Keys that shaped the decision without causing it; each becomes an `influenced`
-    # edge.
+    # What shaped the decision without causing it; never flagged. Each key becomes an
+    # `influenced` edge.
     influenced_by: list[str] = Field(default_factory=list, max_length=20)
+    # Memory keys of facts that must stay true for this decision to hold: when one
+    # changes, the decision is flagged. Each becomes a `depends_on` edge from the
+    # decision's key, written again (settling its note) when named again; an edge an
+    # earlier call wrote stays until memory.link removes it.
+    depends_on: list[str] = Field(default_factory=list, max_length=20)
     # Extra tags on the memory row, beside `decision` and `decision:category:<category>`;
     # a `decision:proposed` tag here is dropped (set it with `stage`).
     tags: list[str] = Field(default_factory=list, max_length=16)
@@ -80,6 +95,9 @@ class DecisionRecordInput(BaseModel):
     source_class: DeclaredSourceClass | None = Field(default=None, json_schema_extra=MCP_HIDDEN)
     # The file path, document id or URL this decision was taken from, cited on its hits.
     source_resource_id: str = ""
+    # How the person answered, `in_session` for a question your person answered in this
+    # session (needs your own run in `run_id`); any other value is not stored as given.
+    answered_via: str = Field(default="", max_length=32, json_schema_extra=MCP_HIDDEN)
 
 
 class DecisionRecordOutput(BaseModel):
@@ -93,12 +111,47 @@ class DecisionRecordOutput(BaseModel):
     superseded_prior: bool = False
     # How many `caused` / `influenced` edges were written; a failed link is skipped.
     edges_written: int = 0
+    # The depends_on keys now linked.
+    depends_on_linked: list[str] = Field(default_factory=list)
+    # depends_on keys no memory has ever been written at, still linked: check them for a
+    # typo. Such a key raises nothing until it is written, and its first write raises
+    # nothing.
+    depends_on_unknown: list[str] = Field(default_factory=list)
+    # depends_on keys with memory history and no live row, still linked: rest on the
+    # successor_key instead, where there is one.
+    upstream_not_live: list[NotLive] = Field(default_factory=list)
+    # A depends_on edge written raises a note when its upstream changes.
+    watches_upstream: bool = False
+    # Each upstream change this call cleared, with every row it cleared it on: a
+    # depends_on edge written again clears its note on every row at the decision's key,
+    # and new decision text clears every note on the decision's own row. A read in the
+    # next few seconds may still show a note listed here.
+    notes_settled: list[SettledNote] = Field(default_factory=list)
+    # How the answer came, as stored: `in_session` when the call's run is the caller's own,
+    # `mcp` over MCP, `agent_http` for a call whose consumer is `loom-cli-agent`; ''
+    # otherwise.
+    answered_via: str = ""
+    # The person the decision is for, set by the server (the run's person for an
+    # `in_session` decision); '' for anyone.
+    addressed_to: str = ""
+    # Request fields not applied: `answered_via` when it was not stored as sent.
+    ignored_args: list[str] = Field(default_factory=list)
     # Plain-text hint naming the follow-up operations.
     next: str = ""
 
 
-class DecisionRow(BaseModel):
+class DecisionRow(DecisionTrustOut):
     memory_key: str
+    # The namespace the decision is recorded in.
+    namespace: str = ""
+    # The live row's id, content hash and version: feed memory.get_by_id without another
+    # read. '' and 0 when the row was not read.
+    memory_id: str = ""
+    content_sha256: str = ""
+    version: int = 0
+    # The outcome quote and its turn; null when the decision has none (recorded, or its
+    # edge holds no quote).
+    quote: QuoteOut | None = None
     category: str = ""
     scenario: str = ""
     reasoning: str = ""
@@ -109,12 +162,24 @@ class DecisionRow(BaseModel):
     run_id: str = ""
     realized_outcome: str = ""
     success: bool | None = None
+    # When the decision was made, ISO 8601: its valid_at (for a decision mined from a
+    # meeting or a chat, when its outcome was said), else when it was recorded.
     made_at: str = ""
     # "proposed" when the decision was recorded as put forward, not yet chosen or built, and
     # no outcome is recorded.
     stage: Stage = "decided"
     # Precedent search only: cosine similarity of the decision's statement to the query.
     similarity: float = 0.0
+    # How the answer came: `dashboard`, `cli` or `in_session` (a person answered), `mcp`,
+    # `agent_http` or `http`; '' when not known.
+    answered_via: str = ""
+    # The person the decision was for (`human:…`); '' for anyone.
+    addressed_to: str = ""
+    # The question task this decision answers; '' for none.
+    question_id: str = ""
+    # The id of the record version this row reads; a later decision on the same key
+    # supersedes it, and the version stays readable by this id.
+    record_id: str = ""
 
 
 class DecisionPrecedentsInput(BaseModel):
@@ -129,10 +194,13 @@ class DecisionPrecedentsInput(BaseModel):
     top_k: int = Field(default=5, ge=1, le=25)
     # Only decisions whose realized outcome is known (decision.outcome called).
     with_outcome_only: bool = False
+    # Other namespaces to search besides `namespace`, each one you can read; up to 10.
+    namespaces: Annotated[NamedNamespaces, Field(max_length=10)] = Field(default_factory=list)
 
 
 class DecisionPrecedentsOutput(BaseModel):
-    # Active past decisions, the most similar decision statement first.
+    # Active past decisions of every namespace searched, the most similar decision
+    # statement first, `top_k` in all.
     precedents: list[DecisionRow]
     # The embedder the underlying memory search used.
     embedding_model: str = ""
@@ -143,7 +211,8 @@ class DecisionChainInput(BaseModel):
     namespace: str
     # The key to start the walk from, usually a decision's.
     memory_key: str = Field(min_length=1)
-    # `upstream` follows what led here, `downstream` what it led to, `both` walks each.
+    # `upstream` follows what led here and what it rests on, `downstream` what it led to
+    # and what rests on it, `both` walks each.
     direction: Literal["upstream", "downstream", "both"] = "both"
     # How many edges away to walk, 1-4.
     max_hops: int = Field(default=3, ge=1, le=4)
@@ -164,8 +233,9 @@ class DecisionChainOutput(BaseModel):
     seed: str
     # The seed's decision record; null when the seed is not an active decision.
     seed_decision: DecisionRow | None = None
-    # Every key reached over `caused`, `influenced` or `derived_from` edges, each once,
-    # nearest hop first.
+    # Every key reached over `caused`, `influenced`, `derived_from` or `depends_on` edges,
+    # each once, nearest hop first. Upstream of a `derived_from` or `depends_on` edge is
+    # its to_key: the memory the from_key rests on.
     nodes: list[ChainNodeRow]
 
 
@@ -190,3 +260,212 @@ class DecisionOutcomeOutput(BaseModel):
     updated: bool
     # memories credited through the run ledger (run.complete memories_used).
     memories_credited: int = 0
+
+
+class CorrectFields(BaseModel):
+    # The decision's new outcome (1-1000 characters); unset keeps it.
+    outcome: str | None = Field(default=None, min_length=1, max_length=1000)
+    # The new reasoning (1-4000 characters); unset keeps it.
+    reasoning: str | None = Field(default=None, min_length=1, max_length=4000)
+    # The new rejected alternatives (at most 10, each kept to 300 characters); unset keeps
+    # them.
+    alternatives: list[str] | None = Field(default=None, max_length=10)
+    # Must equal the current category: a correction keeps the decision's key. To change it,
+    # record a new decision with decision.record (refused: key_change).
+    category: str | None = Field(default=None, max_length=120)
+    # Must equal the current scenario, as `category` (refused: key_change).
+    scenario: str | None = Field(default=None, max_length=2000)
+
+
+class DecisionReviewInput(BaseModel):
+    org: str
+    # The namespace the caller works in; the decision's own namespace is found from its id.
+    namespace: str
+    # The decision row's memory_id (memory.get_by_id, decision.precedents).
+    memory_id: str = Field(min_length=1, max_length=64)
+    # confirm: you confirm the decision as written (for a meeting or Slack decision: that
+    # the conversation decided it, not that you agree); correct: edit the outcome,
+    # reasoning or alternatives and confirm; reject: mark it wrong (it leaves search and is
+    # not mined again from this quote); withdraw: undo your own confirmation or mark (a
+    # namespace admin also reopens a decision another person marked wrong).
+    action: Literal["confirm", "correct", "reject", "withdraw"]
+    # The content_sha256 you read (64 hex); required for confirm, correct and reject,
+    # ignored for withdraw.
+    if_match_sha256: str = ""
+    # correct only (refused with another action: fields): the fields you changed.
+    fields: CorrectFields | None = None
+    # reject only (refused with another action: reason): why it is wrong (at most 500
+    # characters), shown to writers of the namespace.
+    reason: str = Field(default="", max_length=MAX_REASON_CHARS)
+    # A note kept with the review (at most 500 characters), shown to writers of the
+    # namespace.
+    note: str = Field(default="", max_length=MAX_NOTE_CHARS)
+
+
+class DecisionReviewOutput(BaseModel):
+    # False when no review record was written: a repeat of the same action by the same
+    # caller (a confirm at the same content, the rejecter's or the withdrawer's retry),
+    # which still finishes any write an earlier attempt left undone.
+    changed: bool
+    memory_id: str
+    # The decision's namespace (the audit row is filed under it).
+    namespace: str
+    # The row's version and content hash after the action.
+    version: int
+    content_sha256: str
+    # The decision's status: active, or rejected after a reject.
+    status: str
+    # The decision's confirmation after the action.
+    confirmation: Confirmation
+    # The review record written, or for a repeat the record that stands; '' when none.
+    review_id: str = ""
+    # Who that record names: `human:<subject>` for a person, `process:<subject>` for a
+    # service account, whose confirm is recorded as a process's check.
+    actor: str = ""
+    # How many open check flags this confirm or correction marked as checked.
+    check_flags_reviewed: int = 0
+    # The content_sha256 the action was taken on (the hash you sent; for withdraw, the
+    # row's hash when it was read).
+    sha256_before: str = ""
+    # True when one of your verified emails is among the recorded emails of the meeting's
+    # attendees or of the people in the Slack conversation.
+    participant: bool = False
+    # True when this withdraw reopened a decision marked wrong.
+    reopened: bool = False
+    # True when a namespace admin's withdraw undid another person's mark.
+    as_admin: bool = False
+
+
+class DecisionReviewQueueInput(BaseModel):
+    org: str
+    namespace: str
+    # meeting or chat; unset lists both (with marked_wrong, every origin).
+    origin: Literal["meeting", "chat"] | None = None
+    # Only decisions mined from this source's documents (its name); '' lists every source.
+    source: str = Field(default="", max_length=200)
+    # true: only decisions with check flags not yet checked; false: only those with none.
+    has_check_flags: bool | None = None
+    # true: only decisions a steward asked evidence for; false: only those without.
+    needs_evidence: bool | None = None
+    # Only decisions from meetings and Slack conversations whose recorded emails of the
+    # people in them include one of your verified emails.
+    participant_mine: bool = False
+    # Days back from now by the meeting's or conversation's time (0 lists every one;
+    # default 30).
+    window_days: int = Field(default=30, ge=0, le=3650)
+    # Only decisions mined from the document at this address (a meeting's or a Slack
+    # conversation's source_uri); '' lists every one.
+    source_uri: str = Field(default="", max_length=2048)
+    # Only the decision under this memory_key (its one row; send window_days 0 to find it
+    # at any date); '' lists every one.
+    memory_key: str = Field(default="", max_length=512)
+    # true: the decisions marked wrong whose mark stands, newest mark first, from every
+    # origin (meetings, Slack, documents, recorded decisions), instead of those waiting for
+    # review; only `origin`, `memory_key`, `include_quotes`, `limit` and `cursor` apply,
+    # and no date window.
+    marked_wrong: bool = False
+    # Also answer up to 5 other supporting quotes of each decision.
+    include_quotes: bool = False
+    # Decisions per page (1-100, default 20).
+    limit: int = Field(default=20, ge=1, le=100)
+    # The `next_cursor` of the page before; '' reads the first page.
+    cursor: str = Field(default="", max_length=512)
+
+
+class QueueItem(BaseModel):
+    # The meeting's or conversation's title; '' when its document cannot be read.
+    title: str
+    # The meeting's topic as its store names it; '' when unknown.
+    topic: str = ""
+    # When the meeting started or the conversation was held, UTC; null when unknown.
+    item_time: datetime | None = None
+    # The document's address; '' for a recorded decision.
+    source_uri: str
+    # The name of the source the document came from; '' when unknown.
+    source_name: str = ""
+    # The recording's share link, else the document's own link; '' when none is known.
+    link: str = ""
+
+
+class QueueQuote(QuoteOut):
+    # Check-flag spans inside `text` ([start, end) character offsets).
+    check_spans: list[tuple[int, int]] = Field(default_factory=list)
+    # Low-confidence spans inside `text`, with the vendor's score and the offset from the
+    # start of the quote's recording file (recording_file; -1 when unknown).
+    low_confidence_spans: list[LowConfidenceSpan] = Field(default_factory=list)
+    # The turn before and after the quote's turn, "<speaker>: <text>" cut to 300
+    # characters; '' when unknown.
+    turn_before: str = ""
+    turn_after: str = ""
+
+
+class QueueRow(DecisionTrustOut):
+    # The decision row's id, which decision.review takes.
+    memory_id: str
+    # The decision's namespace, the one the queue lists.
+    namespace: str
+    # The decision's key; sent as memory_key, it lists this decision alone.
+    memory_key: str
+    # '' | low | medium | high. A high decision's content_sha256, outcome and scenario
+    # are '', its check_flags and more_quotes are empty, its quote keeps who said it, when
+    # and its link with text '' and no turns or spans, and the reviews naming the hash are
+    # refused with reason `sensitive`: its read by id (memory.get_by_id, audited) serves
+    # them.
+    sensitivity: str = ""
+    # The hash of the text read, which a review naming the hash sends back; '' for a
+    # decision whose sensitivity is high.
+    content_sha256: str
+    # The decision row's version.
+    version: int
+    # What was decided; '' for a decision whose sensitivity is high.
+    outcome: str
+    # The decision record's category; '' when no record stands.
+    category: str
+    # The situation the decision applies to; '' when no record stands or for a decision
+    # whose sensitivity is high.
+    scenario: str
+    # The meeting or conversation the decision was mined from.
+    item: QueueItem
+    # The outcome quote with its turn, check-flag spans and the turns around it; null for
+    # a recorded decision.
+    quote: QueueQuote | None = None
+    # How many other supporting quotes the decision has (0-5), served with or without
+    # include_quotes.
+    more_quotes_count: int = 0
+    # Those quotes, with include_quotes; empty for a decision whose sensitivity is high.
+    more_quotes: list[QuoteOut] = Field(default_factory=list)
+    # The review actions you may take on the decision (decision.review), in order.
+    review_actions: list[str] = Field(default_factory=list)
+    # For each action shown refused: why (writer_required, not_participant, sensitive, ...).
+    review_refusals: dict[str, str] = Field(default_factory=dict)
+    # For each action in review_refusals: the sentence to show beside it, written for you
+    # and for where the decision came from. Names your own verified email when the refusal
+    # is that you are not on the attendee list; never anyone else's.
+    review_refusal_text: dict[str, str] = Field(default_factory=dict)
+    # True when one of your verified emails is among the recorded emails of the meeting's
+    # attendees or of the people in the Slack conversation.
+    caller_participant: bool = False
+    # Your own standing review of this decision: confirm, correct (your edit, which you
+    # confirmed) or reject (your mark); '' when none of yours stands.
+    caller_review: CallerReview = ""
+    # How to use the decision: follow, validate as a lead or recheck its source, with the
+    # reasons. Set on every row; absent from an earlier server.
+    use_guidance: UseGuidance | None = None
+
+
+class DecisionReviewQueueOutput(BaseModel):
+    # Newest meeting or conversation first; with marked_wrong, newest mark first.
+    rows: list[QueueRow]
+    # About how many decisions the filters select, all pages: an upper bound, since a
+    # page drops the rows it finds confirmed or changed since the count was read.
+    total: int
+    # Of `total`, those from meetings and Slack conversations you took part in (matched by
+    # your verified emails); 0 with marked_wrong.
+    participant_items: int
+    # When a window is set and the first page holds nothing: about how many decisions the
+    # same filters select outside the window (window_days 0 lists them); 0 otherwise.
+    older_total: int = 0
+    # Pass as `cursor` for the next page; '' on the last.
+    next_cursor: str = ""
+    # Reads that failed and what they left out, as "<plane>: <effect>" notes.
+    degraded: list[str] = Field(default_factory=list)

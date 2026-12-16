@@ -9,16 +9,10 @@ on:
       - "README.md"
       - "docs/**"
       - "scripts/i18n/**"
-      - "scripts/docs_site/messages.py"
-      - "scripts/docs_site/indexnow.py"
-      - "scripts/docs_site/paths.py"
       - ".github/workflows/i18n.yml"
-  workflow_run:
-    workflows: [ci]
-    types: [completed]
-    branches: [i18n/update]
   schedule:
     - cron: "37 */6 * * *"
+    - cron: "11,26,41,56 * * * *" # Finalize batches after hosted CI passes.
   workflow_dispatch:
     inputs:
       all:
@@ -36,30 +30,41 @@ permissions:
 concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   update:
     name: update
-    if: github.ref == 'refs/heads/main' && contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && vars.LOOM_I18N_RUNNER != ''
+    needs: finalize
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' && vars.LOOM_I18N_RUNNER != '' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'schedule' && github.event.schedule == '37 */6 * * *'))
     runs-on: ${{ fromJSON(vars.LOOM_I18N_RUNNER) }}
     timeout-minutes: 45
     # Environment and runner-group restrictions admit this main-only workflow.
     environment: i18n
     permissions:
-      actions: write
-      contents: write
-      pull-requests: write
+      actions: write # Dispatch CI for the generated commit.
+      contents: write # Write budget and generated branch commits.
+      pull-requests: write # Open or update the generated pull request.
     env:
       LOOM_I18N_LANGUAGES: ${{ vars.LOOM_I18N_LANGUAGES }}
       LOOM_I18N_BATCH_LANGUAGES: ${{ inputs.languages }}
+      GIT_CONFIG_COUNT: "2"
+      GIT_CONFIG_KEY_0: credential.https://github.com.helper
+      GIT_CONFIG_VALUE_0: ""
+      GIT_CONFIG_KEY_1: credential.https://github.com.helper
+      GIT_CONFIG_VALUE_1: "!gh auth git-credential"
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          ref: main
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
@@ -69,48 +74,64 @@ jobs:
           python -m venv "$RUNNER_TEMP/i18n"
           "$RUNNER_TEMP/i18n/bin/python" -m pip install --quiet --require-hashes --no-deps \
             --only-binary=:all: -r scripts/i18n/requirements.txt
-          echo "$RUNNER_TEMP/i18n/bin" >> "$GITHUB_PATH"
       - name: Preserve verified pending pages
         id: prepare
-        run: python -m scripts.i18n.automation prepare
+        run: |
+          "$RUNNER_TEMP/i18n/bin/python" -m scripts.i18n.automation prepare
       - name: Translate a bounded batch
         id: translate
         env:
+          GH_TOKEN: ${{ github.token }} # Write the budget ledger before calling the provider.
           LOOM_I18N_TOTAL_USD: ${{ vars.LOOM_I18N_TOTAL_USD || '0' }}
           ALL: ${{ inputs.all }}
         run: |
           export AWS_REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-us-east-1}}"
           args=()
           if [ "$ALL" = "true" ]; then args+=(--all); fi
-          python -m scripts.i18n.automation update "${args[@]}" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+          "$RUNNER_TEMP/i18n/bin/python" -m scripts.i18n.automation update "${args[@]}" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Validate and publish for hosted CI
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' && steps.translate.outcome != 'skipped' }}
         env:
           GH_TOKEN: ${{ github.token }}
           LOOM_I18N_PENDING_SHA: ${{ steps.prepare.outputs.pending_sha }}
-        run: python -m scripts.i18n.automation publish
+        run: |
+          "$RUNNER_TEMP/i18n/bin/python" -m scripts.i18n.automation publish
 
   finalize:
     name: merge validated translations
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'workflow_dispatch'))
+    # Gated like update: with translations off, every run skips all its jobs and leaves the queue at once.
+    if: github.ref == 'refs/heads/main' && github.event_name == 'schedule' && vars.LOOM_I18N_RUNNER != ''
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     permissions:
-      actions: write
-      contents: write
-      pull-requests: write
+      actions: write # Read validating CI and dispatch IndexNow after the translation merge.
+      contents: write # Write the validated squash merge to main.
+      pull-requests: write # Squash-merge the validated translation pull request.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Install the site builder
+      - name: Install the translation parser
         run: |
           python -m pip install --require-hashes --no-deps --only-binary=:all: -r scripts/docs_site/requirements.txt
-      - name: Merge the successful exact head and publish the site
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22.23.4"
+      - name: Install the documentation builder
+        # npm 10, bundled with Node 22, misses the css-what override on svgo's and node-html-parser's copies.
+        run: |
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+            --retry 2 --retry-all-errors --retry-max-time 85 --connect-timeout 10 --max-time 40 \
+            https://registry.npmjs.org/npm/-/npm-11.21.3.tgz --output "$RUNNER_TEMP/npm.tgz"
+          echo "e427fe8c4f9772d6e11ffce338ea970be8adcbb79e73f4e4938425dfcb5feb0fb586da76c183c7984e1cd51d44b370d8db6ec0735e3e48bae5609c2406271b4e  $RUNNER_TEMP/npm.tgz" | sha512sum --check --strict
+          tar -xzf "$RUNNER_TEMP/npm.tgz" -C "$RUNNER_TEMP"
+          node "$RUNNER_TEMP/package/bin/npm-cli.js" ci --prefix docs
+      - name: Merge the successful exact head
         env:
           GH_TOKEN: ${{ github.token }}
           LOOM_I18N_LANGUAGES: ${{ vars.LOOM_I18N_LANGUAGES }}

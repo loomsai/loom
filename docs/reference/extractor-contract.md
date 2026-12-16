@@ -38,6 +38,7 @@ this again after a minute.
   "contract_version": 1,
   "extractor": { "name": "loom-reference", "version": "1" },
   "max_bytes": 67108864,
+  "hidden_text": true,
   "formats": [
     { "format": "markdown", "options": ["encoding"] },
     { "format": "sql", "options": ["encoding", "sql_dialect"] }
@@ -45,11 +46,12 @@ this again after a minute.
 }
 ```
 
-| Field              | Meaning                                                                       |
-| ------------------ | ----------------------------------------------------------------------------- |
-| `contract_version` | `1`; the server treats a service of another version as unavailable            |
-| `max_bytes`        | the largest original the service takes; the server does not send a larger one |
-| `formats`          | each format the service extracts and the options it takes                     |
+| Field              | Meaning                                                                                                                                                                                                                                     |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `contract_version` | `1`; the server treats a service of another version as unavailable                                                                                                                                                                          |
+| `max_bytes`        | the largest original the service takes; the server does not send a larger one                                                                                                                                                               |
+| `hidden_text`      | optional: `true` when every DOCX, HTML and PDF artifact the service writes marks the text the file hides from its reader and says in `attrs.hidden_checked` whether it checked the whole file; absent or anything but `true` reads as false |
+| `formats`          | each format the service extracts and the options it takes                                                                                                                                                                                   |
 
 ### `POST /v1/extract`
 
@@ -153,7 +155,7 @@ rules below is refused as `invalid_artifact`.
 | `blocks[].depth`                       | integer, optional        | `0` or more; a heading's level                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `blocks[].section_path`                | list of strings          | the headings above the block; at most 64, each at most 500 characters                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `blocks[].keys`                        | list of strings          | exact names the block can be looked up by; at most 10,000, each at most 1,024 characters                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| `blocks[].attrs`                       | object                   | format facts (`table_id` on a row block: the id of the table its rows are from; `table` on a DOCX, PPTX or HTML table block: its `rows` and `columns`; `orientation` on a PDF block of text that runs in another direction than its page's; `ocr` on a block read from an image)                                                                                                                                                                                                                                                        |
+| `blocks[].attrs`                       | object                   | format facts (`table_id` on a row block: the id of the table its rows are from; `table` on a DOCX, PPTX or HTML table block: its `rows` and `columns`; `orientation` on a PDF block of text that runs in another direction than its page's; `ocr` on a block read from an image; `hidden` on every block of a PPTX hidden slide and of an XLSX hidden sheet, which are read and labelled, not hidden text)                                                                                                                              |
 | `blocks[].locator`                     | object                   | `line_start`/`line_end` (1-based, both `0` or `1 <= start <= end`), `char_start`/`char_end` (offsets into the decoded text, both `-1` or `0 <= start <= end`), `key_path`, `page_start`/`page_end` (a PDF's pages or a deck's slides, 1-based, both `0` or `1 <= start <= end`), `sheet` (a workbook's sheet name, at most 500 characters), `row_start`/`row_end` (a sheet's or a CSV file's rows, the header counted, a Parquet file's rows from 1, or a PDF table's rows, its header row 1; 1-based, both `0` or `1 <= start <= end`) |
 
 A tabular source (a CSV file, a workbook's sheets, a Parquet file) and a PDF that holds tables also carry `tables`, beside the row blocks they are searched by:
@@ -182,3 +184,25 @@ so it does not report itself complete. A character, here and in `char_start`/`ch
 decoded text (not a UTF-16 unit or a byte). A line or character range lies within the original: the server refuses an
 artifact with a `char_end` past the original's size in bytes or a `line_end` past that size plus one, bounds that hold
 in any encoding.
+
+### Hidden text
+
+A service that declares `hidden_text` marks the text a DOCX, HTML or PDF file hides from its reader with these attrs.
+The server refuses an artifact that breaks one of these rules as it refuses any other (`invalid_artifact`, naming the
+field and the rule), whatever the service declares: a mark it could not read would serve hidden text as visible text.
+
+| Field                               | Type    | Rule                                                                                                                                                                                                                                                                                                                         |
+| ----------------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `attrs.hidden_checked`              | boolean | optional; `true` when the parser checked every unit of the file for hidden text, `false` when part of it could not be checked (and a warning names it); set on every DOCX, HTML and PDF artifact. Any other value is refused; an artifact without it reads as not checked                                                    |
+| `blocks[].attrs.hidden_text`        | object  | optional; exactly `reason` and `place`, on a block that is not a `heading` (its text would title the sections under it)                                                                                                                                                                                                      |
+| `blocks[].attrs.hidden_text.reason` | string  | why the original hides the block's text from its reader: one of `vanish`, `spec_vanish`, `web_hidden`, `low_contrast`, `tiny_font` (DOCX), `hidden_attribute`, `display_none`, `visibility_hidden`, `font_size_zero`, `opacity_zero`, `color_matches_background` (HTML), `render_mode_invisible` (PDF); any other is refused |
+| `blocks[].attrs.hidden_text.place`  | string  | where a person finds the text in the original (`paragraph 12`, `table 2`, `footnote 3`, `line 40`, `page 3`), at most 200 characters                                                                                                                                                                                         |
+
+The server leaves a marked block's text out of agent reads and serves it to a person who asks
+([hidden text](../features/knowledge.md#hidden-text)). A block with the boolean `hidden` of a hidden slide or sheet is
+served, labelled.
+
+The reference extractor lifts hidden text out of the block it was in into a `paragraph` block of its own right after
+it, so the block before it holds what the file shows, and gives it an `attrs.hidden_text` of its `reason` and `place`.
+It never writes such a block as a `heading`, whose title would reach the section path of every block under it. How it
+decides is in [document extraction](../architecture/document-extraction.md#hidden-text).

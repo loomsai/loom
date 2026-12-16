@@ -30,15 +30,18 @@ from typing import TYPE_CHECKING
 from server.code.app.index.compiler_tier import (
     checkout_fetch_args,
     compiler_target,
+    fetch_timeout_s,
     git,
     gone_documents,
     harness_failure,
+    open_tier_delta,
+    passthrough_env,
+    refusal_held,
     resolve_binary,
     resolve_checkout,
     run_harness,
     run_tier,
 )
-from server.code.app.index.delta_file import open_delta
 from server.code.app.index.gitrepo import git_config_env
 from server.code.app.index.sandbox import tool_mounts
 from server.core.paths import SCIP_HARNESS_DIR
@@ -91,19 +94,33 @@ async def _run_repo(repo: CodeRepo, cfg: RepoConfig, result: CodeScipPyDeltaResu
         result.skipped.append(f"{cfg.namespace}: git_head not seeded")
         return
     scip_commit = await repo.get_state(cfg.org, cfg.namespace, WATERMARK) or ""
-    if target == scip_commit:
-        return  # compiler tier is current
+    if target == scip_commit or await refusal_held(
+        repo, cfg, WATERMARK, scip_commit, target, result, {}
+    ):
+        return  # compiler tier is current, or its delta at target was refused
     checkout, bare, missing = await asyncio.to_thread(_resolve_paths, cfg)
     if missing:
         result.skipped.append(f"{cfg.namespace}: {missing}")
         return
-    await git(checkout, *checkout_fetch_args(bare, target), local_remote=bare)
-    await git(checkout, "checkout", "--force", target)
+    fetch_s = fetch_timeout_s()  # one read for both steps
+    await git(
+        checkout,
+        *checkout_fetch_args(bare, target),
+        local_remote=bare,
+        timeout_s=fetch_s,
+    )
+    await git(
+        checkout,
+        "checkout",
+        "--force",
+        target,
+        timeout_s=fetch_s,
+    )
     with tempfile.TemporaryDirectory(prefix="scip_py_delta_") as tmp:
         delta_path = Path(tmp) / "delta.json"
-        await _run_harness(checkout, scip_commit or "--full", target, delta_path)
+        await _run_harness(checkout, scip_commit or "--full", target, delta_path, cfg=cfg)
         try:
-            delta = await asyncio.to_thread(open_delta, delta_path)
+            delta = await open_tier_delta(repo, cfg, WATERMARK, scip_commit, target, delta_path, {})
         except FileNotFoundError:
             # the harness exits 0 with no delta when no Python file changed
             logger.info("code_scip_py_delta: %s no Python changes in window", cfg.namespace)
@@ -119,7 +136,7 @@ async def _run_repo(repo: CodeRepo, cfg: RepoConfig, result: CodeScipPyDeltaResu
                 delta,
                 PRODUCER,
             )
-        stats = await apply_delta(repo, cfg.org, cfg.namespace, delta)
+        stats = await apply_delta(repo, cfg.org, cfg.namespace, delta, tier=PRODUCER)
     await repo.set_state(cfg.org, cfg.namespace, WATERMARK, target)
     result.deltas_applied += 1
     logger.info(
@@ -131,12 +148,13 @@ async def _run_repo(repo: CodeRepo, cfg: RepoConfig, result: CodeScipPyDeltaResu
     )
 
 
-def _harness_env(delta_path: Path) -> dict[str, str]:
+def _harness_env(delta_path: Path, cfg: RepoConfig) -> dict[str, str]:
     """The harness's environment (sync: resolves the binary's path). The
     binary's directory leads PATH so an npm-installed scip-python finds the
     node it was installed beside."""
     binary = resolve_binary(settings.code_scip_python_path)
     env = {
+        **passthrough_env(cfg),
         **git_config_env(),
         "PATH": f"{binary.parent}:/usr/local/bin:/usr/bin:/bin",
         "PYTHON": sys.executable,  # converter needs the server's venv (protobuf runtime)
@@ -151,15 +169,17 @@ def _harness_env(delta_path: Path) -> dict[str, str]:
     return env
 
 
-async def _run_harness(checkout: Path, base: str, head: str, delta_path: Path) -> None:
+async def _run_harness(
+    checkout: Path, base: str, head: str, delta_path: Path, *, cfg: RepoConfig
+) -> None:
     """`run_python_delta.sh` in DELTA_OUT mode: index, convert, write the
     JSON delta — no upload, no watermark read (the worker owns both)."""
-    env = await asyncio.to_thread(_harness_env, delta_path)
+    env = await asyncio.to_thread(_harness_env, delta_path, cfg)
     binary = await asyncio.to_thread(resolve_binary, settings.code_scip_python_path)
     readonly = tool_mounts(binary.parent)
     if "SCIP_ENV_JSON" in env:
         readonly.append(Path(env["SCIP_ENV_JSON"]))
-    returncode, out = await run_harness(
+    returncode, out, printed = await run_harness(
         _HARNESS,
         checkout,
         [base, head],
@@ -169,7 +189,7 @@ async def _run_harness(checkout: Path, base: str, head: str, delta_path: Path) -
         readonly=readonly,
     )
     if returncode != 0:
-        raise harness_failure(returncode, out[-2000:])
+        raise harness_failure(returncode, out, printed)
 
 
 __all__ = ["PRODUCER", "WATERMARK", "CodeScipPyDeltaResult", "run_pass"]

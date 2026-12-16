@@ -99,6 +99,78 @@ async def test_bad_sha_resolves_to_the_commit_time_on_the_mirror(wired, monkeypa
 
 
 @pytest.mark.asyncio
+async def test_a_bad_sha_in_a_namespace_no_entry_indexes_reads_no_mirror(
+    wired, monkeypatch
+) -> None:
+    import server.code.app.index.gitrepo as gitrepo
+    import server.code.domain.index.repos as repos
+    from server.code.app.index import mirrors
+
+    _repo, use = wired
+    src = use(_Source(prs=[PR]))
+    monkeypatch.setattr(repos, "repo_for_namespace", lambda org, ns: None)
+
+    async def _commit_time(git_dir: str, sha: str) -> int:
+        raise AssertionError(f"git ran on {git_dir!r}")
+
+    monkeypatch.setattr(gitrepo, "commit_time", _commit_time)
+    with pytest.raises(ValidationError) as ei:
+        await h.handle_code_bisect_candidates(_inp(bad_sha="abc1234"))
+    detail = ei.value.to_detail()
+    assert detail["code"] == "BAD_SHA" and src.pr_calls == []
+    assert detail["message"] == f"{mirrors.NO_ENTRY_MIRROR}; pass `before` as a time instead"
+
+
+@pytest.mark.asyncio
+async def test_a_bad_sha_past_the_indexed_head_is_not_on_the_mirror(wired, monkeypatch) -> None:
+    """The mirror holds a commit the namespace's index has not reached. As `bad_sha` it is
+    refused in the words of a commit the mirror lacks, and its time bounds nothing."""
+    from types import SimpleNamespace
+
+    import server.code.app.index.gitrepo as gitrepo
+    import server.code.domain.index.repos as repos
+    from server.code.app.index import commit_coverage
+
+    repo, use = wired
+    src = use(_Source(prs=[PR]))
+    monkeypatch.setattr(
+        repos, "repo_for_namespace", lambda org, ns: SimpleNamespace(git_dir="/m.git")
+    )
+    head, inside, later = "a" * 40, "abc1234", "def5678"
+
+    async def _state(org: str, ns: str) -> dict[str, dict[str, str]]:
+        return {"git_head": {"value": head}}
+
+    async def _commit_time(git_dir: str, sha: str) -> int:
+        return int(datetime(2026, 9, 15, 14, 7, tzinfo=UTC).timestamp())
+
+    async def _is_ancestor(git_dir: str, ancestor: str, descendant: str, **_kw: Any) -> bool:
+        return (ancestor, descendant) == (inside, head)
+
+    monkeypatch.setattr(repo, "all_state", _state, raising=False)
+    monkeypatch.setattr(gitrepo, "commit_time", _commit_time)
+    monkeypatch.setattr(gitrepo, "is_ancestor", _is_ancestor)
+    commit_coverage.reset()
+    out = await h.handle_code_bisect_candidates(_inp(bad_sha=inside))
+    assert out.before == "2026-09-15T14:07:00Z"
+    calls = len(src.pr_calls)
+    with pytest.raises(ValidationError) as ei:
+        await h.handle_code_bisect_candidates(_inp(bad_sha=later))
+    detail = ei.value.to_detail()
+    assert detail["code"] == "BAD_SHA" and "is not on the" in detail["message"]
+    assert len(src.pr_calls) == calls, "no scan ran"
+
+    async def _unread(org: str, ns: str) -> dict[str, dict[str, str]]:
+        raise RuntimeError("state read failed")
+
+    # A head that cannot be read is not "nothing indexed": the commit is refused.
+    monkeypatch.setattr(repo, "all_state", _unread, raising=False)
+    with pytest.raises(ValidationError) as ei:
+        await h.handle_code_bisect_candidates(_inp(bad_sha=inside))
+    assert ei.value.to_detail()["code"] == "BAD_SHA"
+
+
+@pytest.mark.asyncio
 async def test_release_versions_still_win_over_a_time_window(wired) -> None:
     _repo, use = wired
     src = use(_Source(prs=[PR]))
@@ -120,9 +192,9 @@ async def test_no_window_at_all_still_says_no_failing_version(wired) -> None:
 
 def test_bad_time_is_a_sentence() -> None:
     with pytest.raises(ValidationError) as ei:
-        time_window._parse_when("yesterday-ish")
+        time_window.parse_when("yesterday-ish")
     assert ei.value.to_detail()["code"] == "BAD_TIME"
-    assert time_window._parse_when("2026-09-15T14:07:00+02:00") == datetime(2026, 9, 15, 12, 7)
+    assert time_window.parse_when("2026-09-15T14:07:00+02:00") == datetime(2026, 9, 15, 12, 7)
 
 
 def test_helpers_know_the_time_window() -> None:

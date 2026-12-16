@@ -6,9 +6,9 @@ import { useStore } from "../../lib/state";
 import { Users } from "./Users";
 import { ApiError } from "../../lib/errors";
 
-// admin.users has no offset: the page reads up to 1,000 accounts once and pages them in
-// Click UI's Table, 50 at a time. A filter starts again from the first page; the first
-// read is the Table's header over a skeleton.
+// The page reads up to 1,000 accounts at a time, adds the next ones on "Load more
+// accounts", and pages them in Click UI's Table, 50 at a time. A filter starts again from
+// the first page; the first read is the Table's header over a skeleton.
 
 const adminListUsers = vi.fn();
 vi.mock("../../api", async (importOriginal) => {
@@ -64,6 +64,19 @@ afterEach(() => {
   cleanup();
   useStore.setState({ identity: null, whoami: null, myNamespaces: null });
   invalidateShared();
+});
+
+describe("Users gate", () => {
+  // admin.users requires ORG_ADMIN: the page opened by URL without it reads nothing.
+  it.each(["ADMIN", "WRITER"])("opened by URL with only %s, it sends no admin.users read", async (role) => {
+    useStore.setState({
+      whoami: { authenticated: true, subject: "op@example.com", org: "acme", roles: [role], namespaces: [] },
+    });
+    render(<Users />);
+    expect(screen.getByText("Operators only")).toBeInTheDocument();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(adminListUsers).not.toHaveBeenCalled();
+  });
 });
 
 describe("Users table", () => {
@@ -129,6 +142,34 @@ describe("Users count, times and failure", () => {
     await screen.findByText("user-1@example.com");
     expect(toolbar()).toHaveTextContent("the first 1,000 of 3,421 accounts");
     expect(screen.getByRole("button", { name: /All/ })).toHaveTextContent("All1,000");
+  });
+
+  it("adds the next accounts after its cursor on Load more", async () => {
+    adminListUsers
+      .mockResolvedValueOnce({ ...result([user(1), user(2)]), total: 3, next_cursor: "c1" })
+      .mockResolvedValueOnce({ ...result([user(3)]), total: 3, next_cursor: null });
+    render(<Users />);
+    await screen.findByText("user-1@example.com");
+    expect(toolbar()).toHaveTextContent("the first 2 of 3 accounts");
+    fireEvent.click(screen.getByRole("button", { name: "Load more accounts" }));
+    expect(await screen.findByText("user-3@example.com")).toBeInTheDocument();
+    expect(adminListUsers.mock.calls[1][0]).toMatchObject({ cursor: "c1", limit: 1000 });
+    expect(bodyRows()).toHaveLength(3);
+    expect(toolbar()).toHaveTextContent("1–3 of 3");
+    expect(toolbar()).not.toHaveTextContent("the first");
+    expect(screen.queryByRole("button", { name: "Load more accounts" })).toBeNull();
+  });
+
+  it("adds nothing from a server that does not page", async () => {
+    adminListUsers
+      .mockResolvedValueOnce({ ...result([user(1), user(2)]), total: 3, next_cursor: "c1" })
+      .mockResolvedValueOnce({ ...result([user(1), user(2)]), total: 3, ignored_args: ["cursor"] });
+    render(<Users />);
+    await screen.findByText("user-1@example.com");
+    fireEvent.click(screen.getByRole("button", { name: "Load more accounts" }));
+    await waitFor(() => expect(adminListUsers).toHaveBeenCalledTimes(2));
+    await act(async () => {});
+    expect(bodyRows()).toHaveLength(2);
   });
 
   it("counts the page in the toolbar, once", async () => {

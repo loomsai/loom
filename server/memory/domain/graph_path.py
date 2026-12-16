@@ -13,7 +13,7 @@ chain, and this module answers the question itself.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -44,26 +44,33 @@ class PathEdge:
 
 @dataclass
 class Side:
-    """One end of the search: what it has reached and how."""
+    """One end of the search: what it has reached and how. `spellings` are the other
+    spellings a stored node can have for `root` (`repo` for `repos`); the side starts
+    from all of them at depth 0, and a chain ends at whichever one it reached."""
 
     root: str
     depth: int = 0
     frontier: list[str] = field(default_factory=list)
     # entity -> (parent entity, edge parent->entity as fetched: src=parent, dst=entity)
     parents: dict[str, tuple[str, PathEdge]] = field(default_factory=dict)
+    spellings: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.frontier:
-            self.frontier = [self.root]
+            self.frontier = list(self.roots)
+
+    @property
+    def roots(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys((self.root, *self.spellings)))
 
     @property
     def visited(self) -> set[str]:
-        return {self.root, *self.parents}
+        return {*self.roots, *self.parents}
 
     def depth_of(self, entity: str) -> int:
         d = 0
         cur = entity
-        while cur != self.root:
+        while cur not in self.roots:
             cur = self.parents[cur][0]
             d += 1
         return d
@@ -104,14 +111,30 @@ def absorb(side: Side, rows: Iterable[Mapping[str, Any]]) -> list[str]:
     return new
 
 
+def join(side: Side, clusters: Mapping[str, Sequence[str]]) -> list[str]:
+    """Record the other names of each entity the last `absorb` reached as reached the
+    same way, by its parent and edge: a cluster is one node, and the side leaves from
+    all its names at once. Returns the frontier: the newly reached entities and those
+    names."""
+    seen = side.visited
+    for entity in list(side.frontier):
+        for name in clusters.get(entity, ()):
+            if name not in seen:
+                side.parents[name] = side.parents[entity]
+                seen.add(name)
+                side.frontier.append(name)
+    return list(side.frontier)
+
+
 def chain_to_root(side: Side, entity: str) -> tuple[list[str], list[PathEdge]]:
-    """Entities and edges from `entity` back to the side's root, root FIRST.
+    """Entities and edges from `entity` back to the side's root (the spelling of it the
+    chain reached), root FIRST.
 
     Edges are oriented root-wards -> outwards (src nearer the root)."""
     nodes = [entity]
     edges: list[PathEdge] = []
     cur = entity
-    while cur != side.root:
+    while cur not in side.roots:
         parent, edge = side.parents[cur]
         edges.append(edge)
         nodes.append(parent)

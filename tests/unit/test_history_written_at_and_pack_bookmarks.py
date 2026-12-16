@@ -26,8 +26,8 @@ def test_history_rows_carry_written_at() -> None:
     from server.memory.api.models_temporal import _MemoryHistoryRow
 
     assert "written_at" in _MemoryHistoryRow.model_fields
-    src = inspect.getsource(cur.handle_memory_history)
-    assert "written_at=_version_time(" in src
+    src = inspect.getsource(cur.history_row)
+    assert "written_at = _version_time(r.version)" in src and "written_at=written_at" in src
 
 
 def test_history_rows_carry_their_version_exactly_as_text() -> None:

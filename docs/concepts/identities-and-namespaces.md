@@ -1,3 +1,7 @@
+---
+description: Loom records who wrote each memory row and uses namespace roles to control what callers can read and write.
+---
+
 # Identities and namespaces
 
 Loom answers two questions on every call: whose row is this (the identity tuple, plus
@@ -110,18 +114,28 @@ rows.
 | `requires_approval` | `true`, `false`                                 | Read only under `inherit`: every join then waits for an admin (`grants.approve`).                                                         |
 | `classification`    | `standard` (default), `restricted`              | Switches every widening default off (below).                                                                                              |
 
-On an `open` namespace a `viewer` join is active at once and a `writer` or `admin` join
-is pending until an admin approves it; on `approval` every join is pending; `closed`
-refuses joins.
+On an `open` namespace a `viewer` join is active at once and a `writer` or `admin` join is
+pending until an admin approves it; on `approval` every join is pending; `closed` refuses
+joins. A restricted namespace (by its directory row or, for a repository, its config)
+admits nobody at once: unless its rule is `closed`, a join for more than a caller holds
+there is pending, as on `approval`, and to a caller with no grant or request there
+`namespace.join` answers as for an absent name, except on a repository (a `code` directory
+row) whose rule resolves to `approval`, where their join is pending too.
 
 A **restricted** namespace (`classification=restricted` on its directory row, or on its
 entry in `LOOM_CODE_REPOS_JSON`) admits a call only when the token belongs to the
 namespace's org, names the namespace literally (not through `*`), holds a role there that
-reaches the operation's role, and the token's own subject holds a live direct grant. No
-org-readable rule, public visibility, wildcard, inherited service-account grant,
-`org_admin` or `platform_admin` bypasses it, and a refusal does not reveal whether the
-namespace exists. Fan-outs, context packs and rollups skip restricted namespaces the
-caller cannot read, and each admitted request is audited. The step-by-step setup is in
+reaches the operation's role, and the token's own subject holds a live direct grant.
+A token that wields `platform_admin`
+([who wields platform_admin](../architecture/security.md#who-wields-platform_admin)) can
+also read registered repositories, including restricted ones, subject to deployment
+tenancy and the restricted serving kill switch. This does not extend to writes or
+restricted namespaces that are not repositories
+([repository read authority](../architecture/security.md#restricted-namespaces)). No
+org-readable rule, public visibility, wildcard, inherited service-account grant or
+`org_admin` bypasses restriction, and a refusal does not reveal whether the namespace
+exists. Fan-outs, context packs and rollups skip restricted namespaces the caller cannot
+read, and each admitted request is audited. The step-by-step setup is in
 [Tokens and grants](../guides/tokens-and-grants.md#restricted-namespaces-classificationrestricted).
 
 ## Roles
@@ -129,24 +143,33 @@ caller cannot read, and each admitted request is audited. The step-by-step setup
 Roles are ordered, and a higher role satisfies every check for a lower one. Each
 operation declares the minimum role it needs (`GET /v1/operations` lists it).
 
-| Role             | Grants                                                                                            | How it is held                                                                                                                                                                                |
-| ---------------- | ------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `viewer`         | Read.                                                                                             | Token claim or namespace grant.                                                                                                                                                               |
-| `writer`         | Read, and write memory, knowledge and the other data planes.                                      | Token claim or namespace grant.                                                                                                                                                               |
-| `admin`          | Administer one namespace: grants, configuration, policy, restores, promotion to the shared layer. | Token claim or namespace grant; registering a namespace makes you its admin.                                                                                                                  |
-| `org_admin`      | Org-wide views (for example cost without a namespace).                                            | A recognised gate with no in-product assignment path.                                                                                                                                         |
-| `platform_admin` | Cross-org operator views.                                                                         | Conferred at login to the handles and verified emails in `LOOM_PLATFORM_ADMINS`, and to the tokens of a bot registered `--platform-admin`; minted only for a service account, with an expiry. |
+| Role             | Grants                                                                                                                | How it is held                                                                                                                                                                                                                                                       |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `viewer`         | Read.                                                                                                                 | Token claim or namespace grant.                                                                                                                                                                                                                                      |
+| `writer`         | Read, and write memory, knowledge and the other data planes.                                                          | Token claim or namespace grant.                                                                                                                                                                                                                                      |
+| `admin`          | Administer one namespace: grants, configuration, policy, restores, promotion to the shared layer.                     | Token claim or namespace grant; registering a namespace makes you its admin.                                                                                                                                                                                         |
+| `org_admin`      | Org-wide views (for example cost without a namespace).                                                                | A recognised gate with no in-product assignment path.                                                                                                                                                                                                                |
+| `platform_admin` | Every namespace of every org but restricted ones and repositories (which it reads), and the cross-org operator views. | Conferred at login to the handles and verified emails in `LOOM_PLATFORM_ADMINS` and to members of the IdP group `LOOM_OIDC_PLATFORM_ADMIN_GROUP` names, and to the tokens of a bot registered `--platform-admin`; minted only for a service account, with an expiry. |
 
 Grants carry only `viewer`, `writer` or `admin`, and so do the tokens Loom mints, but for a
-`platform_admin` one: org-wide power is an operator decision in configuration or at bot
-registration, not something a token can carry away. Code namespaces have readers
-(`viewer`) and maintainers (`admin`) and no `writer`.
+`platform_admin` one: org-wide power is an operator decision in configuration, in the
+identity provider's platform-admin group or at bot registration, not something a token can
+carry away. Code namespaces have readers (`viewer`) and maintainers (`admin`) and no
+`writer`.
 
 ## Who may call what
 
 A call on `(org, namespace)` is allowed when the namespace is not restricted (or passes
 the restricted checks) and either the token's own role for that namespace reaches the
-operation's role, or a live grant does.
+operation's role, or a live grant does. A token that wields `platform_admin` reaches
+every namespace of every org but a restricted one or a repository,
+whatever its token names, though an `ns_write` claim still bounds its checks at writer
+or above ([the gate](../architecture/security.md#the-gate), step 8). Only Loom's own
+sign-in (the dashboard, `loom login`) and an operator's or a platform-admin bot's token
+wield the role. A third-party client's sign-in session, a scoped or delegated token and
+a subject a trusted caller acts for count it as `writer` at every check: they keep their
+claim and grants and nothing more
+([who wields the role](../architecture/security.md#who-wields-platform_admin)).
 
 - **The token** (`sub`, `org`, `namespaces`, `roles`, optional `ns_roles` and `ns_write`)
   says which namespaces the caller reads, in priority order, and with what role. A
@@ -167,7 +190,8 @@ operation's role, or a live grant does.
     a revoked or lowered grant (`grants.revoke`, `grants.create` with `replace=true`,
     `namespace.leave`, a released claim, a restore) ends every older token's claim there,
     and a pending or rejected request caps it at no access. A scoped token keeps its own
-    role there, capped at the live grant.
+    role there, capped at the live grant. No grant caps a `*` claim or a platform
+    administrator's own authority.
   - **What is not touched.** A namespace the subject never held a grant on keeps its
     claim; revoke the token to take that away.
   - **When it applies.** The process that changed the grant applies it at once, every other
@@ -188,8 +212,31 @@ within the revocation cache interval.
 ## Reading several namespaces
 
 A search can read several namespaces at once: `namespace_scope` is `this` (the addressed
-namespace, the default) or `all_mine` (the addressed namespace plus the caller's own).
-The `loom_search` MCP tool and `context.pack` use the same fan-out. Memory search lists the
+namespace) or `all_mine` (the addressed namespace plus the caller's own). `memory.search`
+takes a third value, `taken_up`: the addressed namespace as `this` reads it, and up to
+three hits of the namespaces the caller took up in a separate list, `taken_up_results`
+([filters and scope](../features/memory/search-and-ask.md#filters-and-scope)). Where the
+deployment's default is `all_mine`, `taken_up` reads as `all_mine`. What a call that
+names no scope reads depends on the reader:
+
+| Reader                         | With no `namespace_scope`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `memory.search`, `memory.ask`  | `this`, or `all_mine` where that is the deployment's default (`LOOM_MEMORY_SEARCH_DEFAULT_NAMESPACE_SCOPE`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `loom_search` (`search.query`) | `all_mine`; pass `this` to read the addressed namespace alone                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `context.pack`                 | It takes no `namespace_scope`. With a `query`, its `memories` section is a search that follows the deployment's default, so on a stock server it reads the addressed namespace alone. With none, a `startup` pack lists the addressed namespace's pinned and newest rows whatever the default, and a pack in another mode has no `memories` section. Its `knowledge` and `conversations` sections read `all_mine`, and its `other_namespaces` section the guide and pinned rows of up to three other namespaces the caller has taken up ([what a session is given from other namespaces](../features/namespaces-and-sharing.md#what-a-session-is-given-from-other-namespaces)) |
+
+`memory.for_file` takes no `namespace_scope` either: it reads the addressed namespace and
+the ones the call names. Where
+the deployment's default is `all_mine` (`LOOM_MEMORY_SEARCH_DEFAULT_NAMESPACE_SCOPE`) and
+the call names its repository with a `repo:` tag, it also serves the rows the caller wrote
+in their other namespaces (under any spelling of their principal; every row for a call
+with no token where auth is off), so a lesson of theirs that a prompt is served is also
+served for the file it is about. A row a background worker or another principal wrote there is not the caller's by
+this rule, and is not read. Those rows take the places `top_k` and the token budget leave after the others,
+each on one capped line that names its namespace; when they are the only rows and the budget has room for none,
+`rendered` is empty. Another person's row in a shared
+namespace is not read this way: a team's rows come from the namespaces the call names.
+Memory search lists the
 namespaces in scope in `namespaces_searched` (a tiered search can stop before the last of
 them) and the ones the cap left out in `namespaces_skipped`.
 
@@ -211,6 +258,9 @@ Then the list is narrowed:
   repository's trunk code namespace, for its documents and decisions, when the caller may
   read it ([unified search](../features/unified-search.md#which-namespaces-it-reads)).
 - **Restricted namespaces** stay only when the caller passes the restricted check.
+- **Soft-deleted namespaces** (`namespace.delete`) are dropped, standard or restricted:
+  their memories reach only a call that addresses them, which their admin makes to review
+  them before bringing them back. A call that names no namespace never lands in one.
 - **The cap.** Besides the addressed namespace, at most
   `LOOM_MEMORY_SEARCH_FANOUT_MAX_NAMESPACES` (default 32) are read, in the caller's list
   order: a scoped token's order, or a delegated token's named list; otherwise by name. A
@@ -221,7 +271,9 @@ Then the list is narrowed:
 
 The addressed namespace is always searched, and first: the fan-out only widens a search.
 Memory search then reads in tiers. For a scoped token the other namespaces follow in its
-order, and the search stops at the first with a confident match. For anyone else the
+order, and the search stops at the first namespace, the addressed one included, whose best
+match reaches `LOOM_MEMORY_SEARCH_TIER_STOP_SIMILARITY` (0.40): a namespace later in the
+order is not searched, so a better match there is not returned. For anyone else the
 addressed namespace and the private ones are read first, and the public ones only when
 that first pass comes up short.
 
@@ -261,8 +313,10 @@ than `namespace`:
 - `user_id="*"` is refused with `AUTH_INSUFFICIENT`, and so is `session_id="*"` under
   `own_session`.
 - A token pinned with `read_user_id` acts only as that user, on writes too: a body naming
-  another `user_id` is refused with `AUTH_INSUFFICIENT` on every op, and a body that names
-  none (or `-`) runs as the pinned user.
+  another `user_id` is refused with `AUTH_INSUFFICIENT` on every op whose input has a
+  `user_id`, and a body that names none (or `-`) runs as the pinned user. An op whose
+  input has no `user_id` ignores the name: the call runs and is recorded as the pinned
+  user.
 - A write's answer names no row outside the scope: a merge into, a duplicate of or a
   pinned conflict with another user's row reports the verdict without that row's id,
   hash or key, and `conflicts.list` drops such peers from `conflict_with`. A pinned row
@@ -275,12 +329,14 @@ than `namespace`:
   request's scope with it and replays under that scope. `run.begin` with
   another user's `run_id` starts a new run under a fresh id, and `run.complete` on it
   answers `NOT_FOUND`. A begin with a caller-supplied id claims it in ClickHouse Keeper
-  (`loom.agent_run_claims`) and releases the claim once its run row is written, so of
-  two users' concurrent begins on one id exactly one keeps it. A begin that fails before
-  its row keeps the claim, so no other user's begin can take the id. While Keeper fails
-  a begin only checks the run row; then a narrowed token keeps a supplied id only to re-open
-  its own existing run, and a new one gets a server-made id, so a client that makes
-  the id itself must use the returned `run_id`.
+  (`loom.agent_run_claims`), or in Postgres (`loom.run_claims`) under the Postgres
+  authority, and releases the claim once its run row is written, so of two users' concurrent
+  begins on one id exactly one keeps it. A begin that fails before its row keeps the claim,
+  so no other user's begin can take the id. While Keeper fails a begin only checks the run
+  row; then a narrowed token keeps a supplied id only to re-open its own existing run, and a
+  new one gets a server-made id, so a client that makes the id itself must use the returned
+  `run_id`. While Postgres fails, a begin with a supplied id answers 503
+  `POSTGRES_UNAVAILABLE`.
 - Session briefs are kept per user (per session under `own_session`): two users saving
   the same `brief_key` get two briefs, each sees only its own, and a namespace-wide
   token lists them under keys prefixed `~<user>~` (or `~<user>~<session>~`).
@@ -289,8 +345,15 @@ than `namespace`:
 - `memory.search`'s term leg serves a governed definition under any read scope: an admin
   published it for every reader of the namespace ([governed definitions in
   search](#governed-definitions-in-search)).
-- A `context.pack` leg the scope cannot bound (conversations, which carry no user, and
-  the runs manifest, which reads every session of a user) answers nothing.
+- Among the `context.pack` legs the scope cannot bound, conversations, which carry no
+  user, the runs manifest, which reads every session of a user, and the mentor's section,
+  whose profile counts every user's calls under the agent, answer nothing. A response's
+  mentor hint comes from the call's own arguments and result, and its session's earlier
+  calls for the same user.
+- `context.pack` keeps its memories, decisions and procedures sections to the request's
+  `session_id` under `own_session` only. Under `own_user`, as under `namespace`, the
+  session names the reader (its working memory and the pack's ledger rows), and those
+  sections read the rows of every session.
 - `namespace.inventory` counts memories and runs, and the agents, authors and subjects on
   its memory rows, inside the scope; documents and members namespace-wide (as `knowledge.*`
   and `grants.list` read them), and lists records (one per key, whoever wrote it last)
@@ -305,7 +368,8 @@ than `namespace`:
 - An op that cannot bound its answer to one user (the entity graph `facts.*`,
   `conversation.*`, namespace exports, admin and curation ops,
   `ops.projection_failures.*`, `erasure.*`, `audit.list`, `cost.agent_summary`,
-  `agents.connected`) is refused with
+  `agents.connected`, and `namespace.worklist`, whose served counts carry no user or
+  session) is refused with
   `AUTH_INSUFFICIENT`, and so is a write to a table keyed without a user, where it
   would overwrite another user's row: `memory.record.write`, `decision.record`,
   `procedure.record_run` and `context.offload`. `memory.set_from_messages` skips its
@@ -316,7 +380,11 @@ than `namespace`:
   rather than run as user `-`. Under `own_session`, ops with no session field
   (`cost.summary`, `memory.outcome`) are therefore always refused. The code-index ops
   (`code.*`) carry a user for attribution only and are admitted; a memory read inside
-  them is refused. Namespace-wide rules (`policy.set`, `policy.delete`,
+  them is refused. The agent-use ops (`code.agent_use`, `code.agent_sessions`,
+  `code.session_timeline` and the hook's `code.hook_events`) are refused: their rows
+  belong to a principal, not to one user. So are `code.repo.remove` and
+  `code.repo.remove_all`: retiring an index erases every user's rows in its namespace.
+  Namespace-wide rules (`policy.set`, `policy.delete`,
   `memory_schema.register` / `propose` / `approve`, `blacklist.*`) need a
   namespace-scoped token, and so does `policy.check`, which evaluates the caller's
   rules over every user's calls. The list is
@@ -350,7 +418,9 @@ A `definition` is promoted only:
   without it (422 `VALIDATION_FAILED`), and with 409 `PRECONDITION_FAILED` when the text
   no longer has it.
 - With a value that is a JSON object holding a non-empty string `term` and, optionally,
-  a list of string `aliases`; else 422 `VALIDATION_FAILED`.
+  a list of string `aliases`; else 422 `VALIDATION_FAILED`. Its `applies_to` (the team,
+  product or period it is for, and the reason) is part of the approved text and no
+  condition: declaring or changing it is an edit, which needs a new promotion.
 - Not labelled `medium` and not reading as `medium` or `high` (422
   `SENSITIVE_DEFINITION_REFUSED`; a `high` label answers
   `HIGH_SENSITIVITY_PROMOTION_REFUSED` first, as for any row).
@@ -358,7 +428,9 @@ A `definition` is promoted only:
   while the namespace is past it, is refused (409 `DEFINITION_CEILING`).
 - Under a name no other live shared definition holds as its term or an alias (409
   `DEFINITION_NAME_TAKEN`, naming the keys and the names), names compared folded: format
-  characters dropped, NFKC, whitespace collapsed, case-folded, then NFKC again.
+  characters dropped, NFKC, whitespace collapsed, case-folded, then NFKC again. A
+  declared `applies_to` changes none of this: one definition of a name is shared, and a
+  second for another team, product or period stays an unshared row.
 
 One namespace's definition promotions, with their ceiling and name checks, and its
 definition demotes run one at a time, the last to run deciding whether the definition is
@@ -390,13 +462,195 @@ carries its term and aliases, its `verdict` (`governed` or `lapsed`), the `lapse
 `sensitive`) and, for a governed one, `lost`: each name it loses to another governed
 definition that holds it, as `name` and the `winner`'s key (the latest promotion wins, a
 tie settled by its promotion event). One past the ceiling is `capped`, and its source is
-not read.
+not read. The dashboard's Review queue shows this list on its **Definitions** tab
+([the Review queue](../features/dashboard.md#the-review-queue)).
+
+### Definitions that differ
+
+`memory.definitions.disputes` (viewer, experimental) lists the names that two or more of a
+namespace's definitions hold while their texts differ. It compares the live definitions
+saved for the whole namespace (agent, user and session `-`) under a `definition/` key. A
+row an agent saved under its own name, a deleted, expired, ended or superseded row and a
+row labelled `high` are not compared. Over MCP a write lands under the client's agent, so
+a definition that is compared is saved by a call that names `agent: "-"`. A definition's
+names are its term and aliases, folded as the name checks fold them. Its text is its `body`
+with case and spacing folded, or the served hash of its whole value when it has no `body`
+string, so two definitions that say the same in another case or spacing do not differ.
+
+Each dispute carries its `names` (names held by the same definitions are one dispute), its
+`state` and its `claims` in key order: each definition's key, id, version, content hash,
+term, aliases, `body` and `applies_to`, then where it came from (`actor`, `source_class`
+and `source_resource_id`, as its current version stores them) and the open reports that
+ask for its correction (`reports`, at most twenty, and `reports_incomplete` when more
+exist). An administrator of the namespace reads every open report on a claim's current
+text and anyone else the ones they filed; `reports_unread` on the answer is true when
+the reports could not be read, and every `reports` is then empty
+([disputes on reads](../features/memory/conflicts-and-refusal.md#disputes-on-reads)).
+None is preferred: the read marks no row, writes
+nothing and changes no search ranking, so a caller shows both or asks which applies. The
+claim an admin approved is the one whose key a `governed: true` search hit carries. `term`
+narrows the answer to the dispute that holds one name. A name whose dispute is neither
+`alternatives` nor `allowed` is listed on the namespace's
+[worklist](../features/namespaces-and-sharing.md#disputed-definitions-in-the-worklist)
+until a definition is revised or both are recorded as applying.
+
+One definition per name is governed in a namespace. A promotion under a name another
+shared definition holds is refused (409 `DEFINITION_NAME_TAKEN`) whatever scope it
+declares, so a second team's definition stays a row saved for the whole namespace with
+its declared `applies_to`. A search that serves the governed one carries the other with
+it ([using retrieved guidance](../features/memory/history-and-provenance.md#using-retrieved-guidance)).
+
+A definition says what it is for in its value's `applies_to`, an object of up to five
+keys, each a string:
+
+| Key                              | Holds                                                                                                                                                                | Longest        |
+| -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------- |
+| `team`, `product`                | A name.                                                                                                                                                              | 64 characters  |
+| `effective_from`, `effective_to` | The first and the last day of the period the definition applies in, each written `YYYY-MM-DD`. Both days are in the period, and a key left out leaves that end open. | 64 characters  |
+| `note`                           | The reviewer's reason. It is served and tells no two definitions apart.                                                                                              | 500 characters |
+
+A claim's `applies_to` carries the declared keys in that order with their values as
+written, trimmed. A blank value declares nothing for its key only, and the other keys
+still count; an empty object declares nothing.
+
+Two claims are separated when both declare `team`, or both declare `product`, with values
+that differ once folded as names are (case and spacing make no difference), or when both
+declare a period and the two periods share no day: one claim's `effective_to` is before
+the other's `effective_from`. A period that ends on the day another starts shares that
+day with it. An open end reaches every day on its side, so a period with only an
+`effective_to` and one with only a later `effective_from` are apart. A scope or a period
+on one side only, and `team` on one side with `product` on the other, separate nothing.
+
+A declared scope is not valid when `applies_to` is not an object, or holds another key, a
+value that is no string, a value longer than its bound, a date that is not a calendar day
+written `YYYY-MM-DD`, or an `effective_to` before its `effective_from`. A write stores
+such a scope as any value, and the read reports it: the claim's `applies_to_invalid` is
+true and its `applies_to` is empty. The whole object then declares nothing, its team and
+product included, so a misspelled key separates no definitions and the dispute stays
+open. The read judges the value `memory.get` serves, whose strings are the ones written:
+`2025-1-1` and `2025-02-30` are stored and served as they are, and neither is a valid
+date.
+
+A dispute's `state` is `alternatives` when every two of its claims whose texts differ are
+separated: the definitions are for different teams, products or periods, and a caller
+asks which applies. It is `allowed` when every such pair is separated or covered by a decision that
+both apply, at least one of them by a decision: an admin recorded that the definitions
+differ on purpose, and a caller shows both. It is `confirmed` when every such pair is
+separated, covered by a decision that both apply or covered by a confirmation that the
+two disagree, at least one of them by a confirmation: an admin looked and recorded that
+the definitions disagree, and nothing is settled. Otherwise it is `suspected`: the
+definitions may contradict each other, and no current record covers every pair that
+differs. Each pair check counts as 16 characters against the 256 KiB a call reads, and a
+dispute whose pairs that bound does not pay for stays `suspected`.
+
+A decision that two definitions both apply is bound to both texts. It is recorded with
+the content hash of each definition, and it covers the pair only while both definitions
+still have those hashes: an edit to either one ends it, and the dispute reads `suspected`
+again until an admin decides on the new text. It covers its two definitions and no other,
+so a third definition under the name whose text differs leaves the dispute `suspected`. A
+dispute's `exceptions` lists the decisions recorded for pairs of its claims: the two keys
+(`memory_key_a`, `memory_key_b`), `allowed_at`, `allowed_by`, the `reason`, and `current`,
+which is false once either text changed.
+
+A confirmation that two definitions disagree is bound to both texts the same way: it
+holds the content hash of each definition and counts only while both still have those
+hashes, so an edit to either returns the dispute to `suspected`. A dispute's
+`confirmations` lists them, apart from `exceptions`: the two keys, `confirmed_at`,
+`confirmed_by` (the actor of the token that recorded it), the `reason`, and `current`. A
+confirmation settles nothing. It prefers neither definition and exempts no write, and a
+`confirmed` dispute stays unresolved wherever a dispute is read: a search hit that is
+one of its definitions still says so, and `namespace.worklist` still lists the name.
+
+A name leaves the answer when its definitions say the same, and reads as `alternatives`
+or `allowed` when they are meant to differ. A dispute is settled with one of four calls:
+
+- **A declared scope** on each definition that is meant to differ: `memory.set` on its key
+  with `applies_to` added to its value and the claim's `content_sha256` as
+  `if_match_sha256`, so a definition edited since the read is refused (409
+  `PRECONDITION_FAILED`). `memory.set` writes a whole new version, so read the definition
+  and send the fields it should keep back with the value: its type, tags, entities,
+  confidence, sensitivity label, validity, source trace, source resource and character
+  limit, and its `source_class` when that is `derived`, `external` or `imported`. Leave
+  out any other `source_class`, which the server decides, and a `source_trace` that starts
+  with `copy_rule:` or `correction:`: `memory.set` refuses both from a caller (422). This is an edit: a
+  governed definition lapses (`changed`) until an admin promotes the edited text with its
+  hash. The name keeps one shared definition, and promoting a second is refused (409
+  `DEFINITION_NAME_TAKEN`). A person's attestation of the definition reads `stale`, and
+  a decision recorded on the text before the edit (that both apply, or that the two
+  disagree) counts no longer. From the command line it is two calls:
+
+  ```console
+  $ loom call memory.get agent=- memory_key=definition/active-user
+  $ loom call memory.set --data @definition.json
+  ```
+
+  The first prints the value, the fields to keep and `content_sha256`. The file of the
+  second holds `agent: "-"`, the key, the whole value with its new `applies_to`, those
+  fields, and that hash as `if_match_sha256`.
+
+- **An edit** of one definition to say what the other says: `memory.set` on its key, or
+  `memory.update_by_id`. An edited definition that was governed lapses (`changed`) until
+  an admin promotes the edited text with its hash, or the edit is reverted.
+- **A delete** of one definition: `memory.delete`. A deleted definition that was governed
+  lapses (`gone`) and search leaves it out; its shared copy stays until `memory.demote`
+  retires it.
+- **A decision that both apply**, by an admin of the namespace: `conflicts.resolve` with
+  `decision: "allow"`, the two claims' ids as `memory_id` and `peer_id`, their
+  `content_sha256` as `approved_sha256` and `peer_approved_sha256`, and a `reason`. A
+  definition edited since the read is refused (409 `PRECONDITION_FAILED`, which carries
+  the two live hashes as `current_sha256` and `peer_current_sha256`): read the dispute
+  again and decide on that text. Two rows that are not both compared definitions, that
+  share no name or that say the same, and an empty `reason`, are refused (422
+  `VALIDATION_FAILED`). The call changes neither definition and is recorded under the
+  caller's token as `allowed_by`. It answers `resolved: false` when either id names no
+  memory of the namespace, and when the token itself holds no `admin` role there: an
+  agent of a workload trust settles the conflicts of its own namespace and records no
+  such decision. Two definitions a conflict joined, where the first lists the second in
+  `conflict_with`, are that conflict's to resolve: its `allow` records the pair without
+  hashes, the dispute stays `suspected`, and one of the other three calls settles it.
+  `conflicts.allowlist_remove` with the two keys ends the decision.
+
+An admin who looked and found a real disagreement records it without settling it:
+`conflicts.resolve` with `decision: "confirm"` and the fields of the decision that both
+apply
+([a confirmed disagreement](../features/memory/conflicts-and-refusal.md#a-confirmed-disagreement)).
+The dispute then reads `confirmed` until either definition is edited, one of the four
+calls above settles it, or `conflicts.allowlist_remove` with the two keys withdraws the
+confirmation.
+
+The read compares at most `memory_shared_definitions_max` definitions, in key order, and
+sets `capped` when it left some out. Raising `memory_shared_definitions_max` compares
+more; it also raises the promotion ceiling and the number of definitions the term leg
+reads. `compared` counts the definitions it compared and `skipped` those it did not: no
+term, aliases that are not a list of names, names too long to compare, a `high` label, of
+which nothing is served, or a definition that changed before it was read. It reads at most
+256 KiB of definition text a call. `unread_names` lists the names past that bound, which
+belong to no dispute of the answer; passing one as `term` reads that name alone. A name
+whose definitions alone pass the bound stays in `unread_names`, and each of its definitions
+is then read by its key with `memory.get`. A `term` longer than 16,384 characters, the
+most a compared definition's names hold, is refused (422 `VALIDATION_FAILED`). A token
+narrowed to a user or a session is refused, since these definitions belong to the whole
+namespace. The dashboard's Review queue shows the answer above the shared definitions on
+its **Definitions** tab: the names that need review first, each definition with what it
+applies to and the reason given, or **Scope not valid** for a scope the read does not
+accept, a dialog in which a writer declares the team, the product, the period and the
+reason, and, for an admin, **Allow both** on a name whose two definitions disagree.
 
 ### Governed definitions in search
 
 `memory.search` serves a governed definition first when the query names its term or one of
 its aliases, marked `governed: true`. This term leg runs wherever `memory.search` runs:
 inside `memory.ask` and `context.pack`, and in `loom_search`'s memory section.
+`knowledge.search` with `glossary: true` matches a query by the same rules and under the
+same wait ([matching the namespace's glossary](../features/knowledge.md#matching-the-namespaces-glossary)).
+
+A governed hit says whether another live definition of the namespace holds one of its
+names with different text, and carries those definitions in
+`use_guidance.definition_dispute`
+([using retrieved guidance](../features/memory/history-and-provenance.md#using-retrieved-guidance)).
+The copy is compared through the row it was promoted from, at the text it holds. Where
+two governed copies share a name, both of their source rows are definitions of that
+name, so the copy the search serves, the latest promotion, carries the other.
 
 - **What it reads.** The names of the live shared definitions of the addressed namespace
   only, whatever `namespace_scope` fans out over, at most `memory_shared_definitions_max` of
@@ -435,7 +689,8 @@ inside `memory.ask` and `context.pack`, and in `loom_search`'s memory section.
   `below_threshold` is never set. A response that serves one has `abstain` false;
   `retrieval_confidence` and `retrieval_risk` describe the other hits.
 - **When it is off.** A page handle, and a field that asks for other rows: `memory_type`,
-  `tags` or `category` (not with `tags_soft` or `category_soft`), `as_of`, `min_body_chars`,
+  `tags` or `category` (not with `tags_soft` or `category_soft`), `since` or `until` (a
+  definition's shared copy has no date the window can check), `min_body_chars`,
   `recent_first` or `anchor_first` above 0, or `legs` without `memory`. An invalid Unicode
   query turns it off when the bounded Unicode check reads it; a query beyond that check's
   work bound reports `timed_out` before validation. A field that says whose rows to read
@@ -494,7 +749,8 @@ A namespace named `acl-` and 24 hex digits is a mirror: it holds the documents o
 document source that follows its store's permissions, each shown only to a reader the
 store admits ([document sources](../architecture/document-sources.md#the-mirror)). No
 token reaches one (only a platform admin's erasure names one), so `namespace.register`
-and `namespace.restore` refuse the form.
+and `namespace.restore` refuse the form. A namespace named `crs-` and 24 hex digits is
+reserved the same way, for code stores.
 
 When `LOOM_IDENTITY_PROVIDER` is empty the server infers the mode: auth off gives
 `single-user`, auth on with `LOOM_SELF_SIGNUP=open` gives `trust-network`, auth on

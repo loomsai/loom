@@ -10,11 +10,15 @@ import functools
 from collections.abc import Mapping, Sequence
 from typing import Any, NamedTuple
 
+from server.core import org_registry
 from server.core.hashing import hash_text
 from server.core.repo_base import _CHClient, _default_client
+from server.identity.domain.read_scope import ReadFilters, scope_and
 from server.memory.domain.redaction_lineage import is_content_hash
+from server.memory.domain.repair_walk import KeySlice
 from server.memory.store.embeddings import retire_copies_under_unembedded_heads
 from server.memory.store.inserts import insert_embedding_rows
+from server.memory.store.key_slices import slice_where
 from server.memory.store.lifecycle import insert_versions_over_heads
 from server.memory.store.pg_memory import AdmissionContendedError, MemoryErased
 from server.memory.store.reads import memory_rows_by_identity_keys
@@ -39,17 +43,16 @@ async def find_unentitied_keys(
     org_filter: str | None = None,
     namespace_filter: str | None = None,
     since_seconds: int | None = None,
-    per_namespace: int | None = None,
-    exclude_orgs: frozenset[str] = frozenset(),
+    key_slice: KeySlice | None = None,
+    exclude_orgs: frozenset[str],
     ch: _CHClient | None = None,
 ) -> list[dict[str, Any]]:
-    """Phase one of the entity extractor's candidate read:
-    the identity keys of live memories whose entities[] is still empty,
-    newest first — the same argMax aggregate the worker runs, without
-    the `value` column (70% of a whole-table read that returned keys).
-    `since_seconds` narrows it to memories created in that window (the
-    worker's every pass); `None` is the whole table (its slow clock, which
-    fills the backlog queue)."""
+    """Phase one of the entity extractor's candidate read: the identity keys of live
+    memories whose entities[] is still empty, by the same argMax aggregate the worker
+    runs, without the `value` column (70% of a whole-table read that returned keys).
+    `since_seconds` narrows it to memories created in that window, newest first (the
+    worker's every pass). `key_slice` narrows it to one slice of an org's keys, in key
+    order (a step of the worker's walk over the older memories)."""
     ch = ch or _default_client()
     extra_where = ""
     params: dict[str, Any] = {"lim": int(batch_size)}
@@ -59,23 +62,17 @@ async def find_unentitied_keys(
     if namespace_filter is not None:
         extra_where += " AND namespace = {ns_filter:String}"
         params["ns_filter"] = namespace_filter
-    if exclude_orgs:  # orgs whose model calls are switched off keep their rows for later
-        extra_where += " AND org NOT IN {exclude_orgs:Array(String)}"
-        params["exclude_orgs"] = sorted(exclude_orgs)
+    # Orgs whose model calls are switched off, or that are not active, keep their rows.
+    extra_where += org_registry.ch_refused_sql("org", sorted(exclude_orgs), params, "exclude_orgs")
     if since_seconds is not None and since_seconds > 0:
         extra_where += " AND m.created_at > now() - toIntervalSecond({since_s:UInt32})"
         params["since_s"] = int(since_seconds)
-    # The whole-table backlog read is fair across namespaces and oldest
-    # first. The windowed read (since_seconds) already takes every pass's new
-    # rows, so newest-first here would only re-read the recent end and leave a
-    # small namespace's old rows behind a large one's indefinitely.
-    # `per_namespace` caps each namespace's share of one refill.
-    order = "DESC"
-    per_ns_sql = ""
-    if per_namespace is not None and per_namespace > 0:
-        order = "ASC"
-        per_ns_sql = "LIMIT {per_ns:UInt32} BY org, namespace"
-        params["per_ns"] = int(per_namespace)
+    # A slice is read whole, in key order, with no share per namespace: the walk moves
+    # past every key of the slice once the queue has drained, so a cap would drop keys.
+    order = "argMax(m.created_at, version) DESC"
+    if key_slice is not None:
+        extra_where += slice_where(key_slice, params, alias="m.")
+        order = "org, namespace, agent, user_id, session_id, memory_key"
     # No FINAL: argMax(..., version) gives the latest-version state without a
     # pre-merge; the worker is idempotent on races. WHERE columns are
     # alias-qualified (m.memory_type) so CH doesn't bind them to the SELECT
@@ -92,8 +89,7 @@ async def find_unentitied_keys(
            AND argMax(m.redacted_at IS NULL, version) = 1
            -- a high value is never sent to the extractor's model
            AND argMax(m.sensitivity, version) != 'high'
-        ORDER BY argMax(m.created_at, version) {order}
-        {per_ns_sql}
+        ORDER BY {order}
         LIMIT {{lim:UInt32}}
         """,
         params=params,
@@ -138,7 +134,7 @@ async def find_unentitied_memories(
     org_filter: str | None = None,
     namespace_filter: str | None = None,
     since_seconds: int | None = None,
-    exclude_orgs: frozenset[str] = frozenset(),
+    exclude_orgs: frozenset[str],
     ch: _CHClient | None = None,
 ) -> list[dict[str, Any]]:
     """Memories whose entities[] array is still empty: phase one then phase
@@ -304,9 +300,9 @@ async def _copy_mirrors(
         )
         for r in emb_rows
     ]
-    await insert_embedding_rows(copies, ch=ch)
-    await retire_copies_under_unembedded_heads(copies, ch=ch)
-    return len(emb_rows)
+    acknowledged = await insert_embedding_rows(copies, ch=ch)
+    await retire_copies_under_unembedded_heads(acknowledged, ch=ch)
+    return len(acknowledged)
 
 
 def _shows(mirror: Mapping[str, Any], head_sha256: str) -> bool:
@@ -375,6 +371,70 @@ async def heal_divergent_entities(*, limit: int = 200, ch: _CHClient | None = No
         )
         for r in emb_rows
     ]
-    await insert_embedding_rows(copies, ch=ch)
-    await retire_copies_under_unembedded_heads(copies, ch=ch)
-    return len(emb_rows)
+    acknowledged = await insert_embedding_rows(copies, ch=ch)
+    await retire_copies_under_unembedded_heads(acknowledged, ch=ch)
+    return len(acknowledged)
+
+
+async def held_entity_spellings(
+    ch: _CHClient, *, org: str, namespaces: Sequence[str], spellings: Sequence[str]
+) -> set[str]:
+    """Which of `spellings` a searchable row of the namespaces names in `entities`.
+
+    Reads every version, not only the latest: a spelling only a replaced version holds
+    joins the entity filter and matches no row, which costs a share of the entity boost
+    and never a result, and the read stays on the `entities` skip index without a merge."""
+    if not spellings:
+        return set()
+    rows = await ch.query_all(
+        """
+        SELECT DISTINCT arrayJoin(arrayIntersect(entities, {spellings:Array(String)})) AS entity
+        FROM loom.memory_embeddings
+        WHERE org = {org:String}
+          AND namespace IN {namespaces:Array(String)}
+          AND hasAny(entities, {spellings:Array(String)})
+        LIMIT {n:UInt32}
+        """,
+        params={
+            "org": org,
+            "namespaces": sorted(set(namespaces)),
+            "spellings": list(spellings),
+            "n": len(spellings),
+        },
+    )
+    return {str(r["entity"]) for r in rows}
+
+
+# The entities of each live row of a key, by namespace and key, then by writer
+# (agent, user_id, session_id).
+RowEntities = dict[tuple[str, str], dict[tuple[str, str, str], list[str]]]
+
+
+async def row_entities(
+    ch: _CHClient,
+    *,
+    org: str,
+    namespaces: Sequence[str],
+    keys: Sequence[str],
+    scope: ReadFilters,
+) -> RowEntities:
+    """The entities of each live row of `keys` in the namespaces that `scope` reaches, by
+    writer, in one keyed statement, so a narrowed token never reads another user's row."""
+    params: dict[str, Any] = {"org": org, "nss": list(namespaces), "keys": sorted(set(keys))}
+    scoped = scope_and(scope, params)
+    rows = await ch.query_all(
+        f"""
+        SELECT namespace, agent, user_id, session_id, memory_key, any(entities) AS entities
+        FROM loom.memory_embeddings FINAL
+        WHERE org = {{org:String}} AND namespace IN {{nss:Array(String)}}
+          AND memory_key IN {{keys:Array(String)}} AND tombstoned_at IS NULL{scoped}
+        GROUP BY namespace, agent, user_id, session_id, memory_key
+        """,
+        params,
+    )
+    found: RowEntities = {}
+    for r in rows:
+        writers = found.setdefault((str(r["namespace"]), str(r["memory_key"])), {})
+        writer = (str(r["agent"]), str(r["user_id"]), str(r["session_id"]))
+        writers[writer] = [str(e) for e in r["entities"] or [] if e]
+    return found

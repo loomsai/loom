@@ -1,0 +1,385 @@
+# Copy to .github/workflows/loom-instructions.yml in the repository whose
+# AGENTS.md or CLAUDE.md should carry the rules people stated in Loom
+# sessions. README.md next to this file has the setup; set LOOM_REF first.
+# No job runs until the repository variable LOOM_INSTRUCTIONS_ENABLED is true.
+#
+#   sync         a push to the default branch: Loom records which rules it holds
+#   plan         weekly, or by hand: keep one rules PR open on loom/instructions
+#   closed       a rules PR closed: record what a person declined, delete the branch
+#   synchronize  a push to loom/instructions: record what a person dropped
+#
+# The workflow never force-pushes over a person's commit: once one is on the
+# branch, it comments once and leaves the PR to people.
+name: loom-instructions
+
+on:
+  push:
+    branches: [main] # set to your default branch
+    # A push that touches no instruction file changes no rule; this file
+    # itself is listed so a push that changes the workflow syncs.
+    paths:
+      - "**/AGENTS.md"
+      - "**/CLAUDE.md"
+      - "**/AGENTS.override.md"
+      - ".claude/rules/**/*.md"
+      - ".github/workflows/loom-instructions.yml"
+  schedule:
+    - cron: "17 6 * * 1" # weekly
+  workflow_dispatch:
+  pull_request:
+    types: [closed, synchronize]
+    # The files Claude Code and Codex load (PATHSPECS in the plugin's lib/instructions.mjs).
+    paths:
+      - "**/AGENTS.md"
+      - "**/CLAUDE.md"
+      - "**/AGENTS.override.md"
+      - ".claude/rules/**/*.md"
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  LOOM_REF: "" # a 40-character commit SHA of LOOM_REPO
+  LOOM_REPO: ClickHouse/loom
+  # The plugin's client reads LOOM_BASE_URL and LOOM_API_KEY.
+  LOOM_BASE_URL: ${{ vars.LOOM_BASE_URL }}
+  LOOM_ORG: ${{ vars.LOOM_ORG }}
+  LOOM_NAMESPACES: ${{ vars.LOOM_NAMESPACES }}
+  # Optional; by default the file your agents load (AGENTS.md when there is none).
+  LOOM_TARGET: ${{ vars.LOOM_TARGET }}
+  LOOM_API_KEY: ${{ secrets.LOOM_API_KEY }}
+  BRANCH: loom/instructions
+  LI: .loom/integrations/claude-code-plugin/bin/loom-instructions.mjs
+  REVIEWED_NOTE: |-
+    Loom recorded this close: it will not offer these rules or removals again unless a memory changes. To offer one again, someone with writer access to its Loom namespace tells their agent "undecline <marker>".
+    <!-- loom-instructions:reviewed -->
+  BOT_CLOSED_NOTE: |-
+    Closed by an app, not a person; Loom recorded no decline and will open a fresh PR next week.
+    <!-- loom-instructions:bot-closed -->
+  NOTHING_NOTE: |-
+    Loom has nothing to change; closing.
+    <!-- loom-instructions:bot-closed -->
+  HANDS_OFF_NOTE: |-
+    Edited by a person; Loom will not rewrite this branch. Merge or close it.
+    <!-- loom-instructions:hands-off -->
+  # The type of whoever closed PR $n last ("User", "Bot", ...); gh fills {owner} and {repo}.
+  CLOSER_QUERY: >-
+    query($owner:String!,$repo:String!,$n:Int!){repository(owner:$owner,name:$repo){pullRequest(number:$n){
+    timelineItems(itemTypes:[CLOSED_EVENT],last:1){nodes{... on ClosedEvent{actor{__typename}}}}}}}
+  # A hidden marker counts only in a comment this workflow's identity wrote: the
+  # token in GH_TOKEN (viewerDidAuthor), the GitHub App's bot when the App is
+  # set (LOOM_APP_SLUG), or the repository's github-actions bot. gh runs these
+  # filters itself, so a failed read stops the step instead of reading as "no".
+  CLOSE_SEEN: >-
+    any(.comments[]; ((.author.login // "") as $by | .viewerDidAuthor or $by == "github-actions"
+    or ($by != "" and $by == env.LOOM_APP_SLUG)) and (.body | contains("<!-- loom-instructions:reviewed -->")
+    or contains("<!-- loom-instructions:bot-closed -->")))
+  HANDS_OFF_SEEN: >-
+    any(.comments[]; ((.author.login // "") as $by | .viewerDidAuthor or $by == "github-actions"
+    or ($by != "" and $by == env.LOOM_APP_SLUG)) and (.body | contains("<!-- loom-instructions:hands-off -->")))
+
+jobs:
+  sync:
+    if: vars.LOOM_INSTRUCTIONS_ENABLED == 'true' && (github.event_name == 'push')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: require-pin
+        run: |
+          if ! [[ "$LOOM_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::LOOM_REF must be a 40-character Loom commit SHA (got '$LOOM_REF')"
+            exit 2
+          fi
+      - name: checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: checkout-loom
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ env.LOOM_REPO }}
+          ref: ${{ env.LOOM_REF }}
+          path: .loom
+          sparse-checkout: integrations/claude-code-plugin
+          persist-credentials: false
+      - name: sync
+        run: node "$LI" sync --ci --ref HEAD
+
+  plan:
+    # The default branch only: the plan starts the rules branch at the checkout, so a run
+    # dispatched on another branch would carry that branch's commits into the rules PR.
+    if: >-
+      vars.LOOM_INSTRUCTIONS_ENABLED == 'true' &&
+      (github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && github.ref_name == github.event.repository.default_branch))
+    concurrency:
+      group: loom-instructions-plan
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: require-pin
+        run: |
+          if ! [[ "$LOOM_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::LOOM_REF must be a 40-character Loom commit SHA (got '$LOOM_REF')"
+            exit 2
+          fi
+      # A GitHub App instead of a stored token; skipped when the App is not set.
+      # Its token is minted each run, lasts at most an hour and is revoked when
+      # the job ends. It comes before the checkout, which pushes with it.
+      - name: app-token
+        id: app
+        if: vars.LOOM_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.LOOM_APP_CLIENT_ID }}
+          private-key: ${{ secrets.LOOM_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          token: ${{ steps.app.outputs.token || secrets.LOOM_PR_TOKEN || github.token }}
+      - name: checkout-loom
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ env.LOOM_REPO }}
+          ref: ${{ env.LOOM_REF }}
+          path: .loom
+          sparse-checkout: integrations/claude-code-plugin
+          persist-credentials: false
+      - name: guarded-plan
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || secrets.LOOM_PR_TOKEN || github.token }}
+          LOOM_APP_SLUG: ${{ steps.app.outputs.app-slug }}
+        run: |
+          set -euo pipefail
+          default=$(git rev-parse HEAD)                      # the checkout is the default branch
+          same='map(select(.isCrossRepository == false))'    # --head matches a fork's branch name too
+          body="$RUNNER_TEMP/loom-instructions-body.md"
+          pr=$(gh pr list --head "$BRANCH" --state open --json number,isCrossRepository \
+            --jq "$same | .[0].number // empty")
+
+          # The newest closed Loom PR is reviewed once, whether or not its branch is left:
+          # GitHub runs no closed job for a PR with a merge conflict, a closed job may
+          # fail, and a reviewer may delete the branch. A failed review stops here.
+          last=$(gh pr list --head "$BRANCH" --state closed --limit 20 \
+            --json number,headRefOid,mergedAt,isCrossRepository \
+            --jq "$same | .[0] | select(. != null and .mergedAt == null) | \"\(.number) \(.headRefOid)\"")
+          if [ -n "$last" ]; then
+            read -r num tip <<< "$last"
+            seen=$(gh pr view "$num" --json comments --jq "$CLOSE_SEEN")
+            if [ "$seen" != true ]; then
+              closer=$(gh api graphql -F owner='{owner}' -F repo='{repo}' -F n="$num" -f query="$CLOSER_QUERY" \
+                --jq '.data.repository.pullRequest.timelineItems.nodes[0].actor.__typename // ""')
+              if [ "$closer" = User ]; then                  # a person closed it: record the close
+                git fetch --quiet origin "refs/pull/$num/head"
+                node "$LI" review --ci "$default" "$tip" "$default"
+                gh pr comment "$num" --body "$REVIEWED_NOTE"
+              else                                           # an app, or no actor: no decline
+                gh pr comment "$num" --body "$BOT_CLOSED_NOTE"
+              fi
+            fi
+          fi
+
+          # checked: the branch tip this run read; every push below is leased on it, so
+          # a person's push in between makes the push fail. "" means "no branch".
+          checked=""
+          if git ls-remote --exit-code origin "refs/heads/$BRANCH" > /dev/null; then
+            git fetch --quiet origin "$BRANCH"
+            checked=$(git rev-parse "origin/$BRANCH")
+            if [ -z "$pr" ]; then                            # merged, closed or abandoned: start again
+              git push --quiet --force-with-lease="$BRANCH:$checked" origin ":refs/heads/$BRANCH"
+              checked=""
+            else
+              foreign=$(node "$LI" foreign-commits "$default" "$checked")
+              if [ -n "$foreign" ]; then                     # a person's commit: hands off
+                # Reviewed once, with the comment; the synchronize job records later pushes.
+                # Each review would decline again what the person dropped, undoing an undecline.
+                seen=$(gh pr view "$pr" --json comments --jq "$HANDS_OFF_SEEN")
+                if [ "$seen" != true ]; then
+                  node "$LI" review --ci "$default" "$checked" "$checked"
+                  gh pr comment "$pr" --body "$HANDS_OFF_NOTE"
+                fi
+                exit 0
+              fi
+            fi
+          fi
+
+          # The plan's commit goes on a branch started at the default branch. The branch
+          # never points at the default branch itself: GitHub would mark the PR merged.
+          target=$(node "$LI" target --ci)
+          git switch --quiet -C "$BRANCH" "$default"
+          code=0
+          node "$LI" plan --ci --target "$target" --format pr-body > "$body" || code=$?
+          if [ "$code" != 0 ]; then                          # 2: configuration; 3: the file cannot be edited
+            echo "::error::$(head -n 1 "$body")"
+            cat "$body"
+            exit "$code"
+          fi
+          git add -- "$target"                               # also a file the plan just created
+          if git diff --cached --quiet; then                 # nothing to change
+            if [ -n "$pr" ]; then
+              gh pr close "$pr" --comment "$NOTHING_NOTE"
+              git push --quiet --force-with-lease="$BRANCH:$checked" origin ":refs/heads/$BRANCH" || true
+            fi
+            exit 0
+          fi
+          git -c user.name="loom-instructions" -c user.email="loom-instructions@users.noreply.github.com" \
+            commit --quiet -m "Rules from Loom for $target" -m "Loom-Instructions: plan $default"
+
+          # The open PR already holds this plan, on a base whose target is unchanged: no
+          # push, so no notification, no dismissed approval and no new check run.
+          if [ -n "$checked" ]; then
+            base=$(git merge-base "$default" "$checked")
+            if git diff --quiet "$checked" HEAD -- "$target" && git diff --quiet "$base" "$default" -- "$target"; then
+              old_body=$(gh pr view "$pr" --json body --jq .body)
+              if [ "$old_body" != "$(cat "$body")" ]; then
+                gh pr edit "$pr" --body-file "$body"         # served days move weekly; an edit is quiet
+              fi
+              exit 0
+            fi
+          fi
+          git push --quiet --force-with-lease="$BRANCH:$checked" origin "HEAD:refs/heads/$BRANCH"
+          if [ -n "$pr" ]; then
+            gh pr edit "$pr" --body-file "$body"
+          else
+            gh pr create --head "$BRANCH" --title "Rules from Loom for $target" --body-file "$body"
+          fi
+
+  closed:
+    # Every close of a rules PR. Another branch's PR only when a person closed it unmerged
+    # and it targets the default branch: any other close of it records nothing.
+    if: >-
+      vars.LOOM_INSTRUCTIONS_ENABLED == 'true' &&
+      (github.event_name == 'pull_request' && github.event.action == 'closed' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.pull_request.head.ref == 'loom/instructions' ||
+      (github.event.pull_request.merged == false && github.event.sender.type == 'User' &&
+      github.event.pull_request.base.ref == github.event.repository.default_branch)))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # delete the branch
+      pull-requests: write # the reviewed comment
+    env:
+      PR: ${{ github.event.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      HEAD_REF: ${{ github.event.pull_request.head.ref }}
+      BASE_REF: ${{ github.event.pull_request.base.ref }}
+      MERGED: ${{ github.event.pull_request.merged }}
+      SENDER_TYPE: ${{ github.event.sender.type }} # "User" for a person, "Bot" for an app
+    steps:
+      - name: require-pin
+        run: |
+          if ! [[ "$LOOM_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::LOOM_REF must be a 40-character Loom commit SHA (got '$LOOM_REF')"
+            exit 2
+          fi
+      - name: app-token
+        id: app
+        if: vars.LOOM_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.LOOM_APP_CLIENT_ID }}
+          private-key: ${{ secrets.LOOM_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      # The base branch, not the PR's merge ref, which a closed PR may no longer have.
+      - name: checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+          fetch-depth: 0
+          filter: blob:none
+          token: ${{ steps.app.outputs.token || secrets.LOOM_PR_TOKEN || github.token }}
+      - name: checkout-loom
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ env.LOOM_REPO }}
+          ref: ${{ env.LOOM_REF }}
+          path: .loom
+          sparse-checkout: integrations/claude-code-plugin
+          persist-credentials: false
+      - name: closed
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || secrets.LOOM_PR_TOKEN || github.token }}
+          LOOM_APP_SLUG: ${{ steps.app.outputs.app-slug }}
+        run: |
+          set -euo pipefail
+          if [ "$HEAD_REF" != "$BRANCH" ]; then
+            # Another branch's PR, such as a person's own rules PR, closed unmerged by a
+            # person (the job's if): decline, best effort, the rules it added that resolve
+            # in LOOM_NAMESPACES (the loom-promote skill records the rest). Never touch that branch.
+            git fetch --quiet origin "refs/pull/$PR/head"    # the branch may be deleted
+            node "$LI" review --ci "origin/$BASE_REF" "$HEAD_SHA" "origin/$BASE_REF" --all-commits --declines-only
+            exit 0
+          fi
+          if [ "$MERGED" != true ]; then
+            seen=$(gh pr view "$PR" --json comments --jq "$CLOSE_SEEN")
+            if [ "$seen" != true ] && [ "$SENDER_TYPE" = User ]; then   # a person closed it
+              git fetch --quiet origin "refs/pull/$PR/head"
+              node "$LI" review --ci "origin/$BASE_REF" "$HEAD_SHA" "origin/$BASE_REF"
+              gh pr comment "$PR" --body "$REVIEWED_NOTE"
+            elif [ "$seen" != true ]; then                   # an app closed it: no decline
+              gh pr comment "$PR" --body "$BOT_CLOSED_NOTE"
+            fi
+          fi
+          # After the review: the branch goes only while it holds this head (gone, or newer: kept).
+          git push --quiet --force-with-lease="$BRANCH:$HEAD_SHA" origin ":refs/heads/$BRANCH" || true
+
+  synchronize:
+    if: >-
+      vars.LOOM_INSTRUCTIONS_ENABLED == 'true' &&
+      (github.event_name == 'pull_request' && github.event.action == 'synchronize' &&
+      github.event.pull_request.head.ref == 'loom/instructions' &&
+      github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      BEFORE: ${{ github.event.before }}
+      AFTER: ${{ github.event.after }}
+      BASE_REF: ${{ github.event.pull_request.base.ref }}
+    steps:
+      - name: require-pin
+        run: |
+          if ! [[ "$LOOM_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::LOOM_REF must be a 40-character Loom commit SHA (got '$LOOM_REF')"
+            exit 2
+          fi
+      # Credentials stay: the step fetches the old tip, and the partial clone fetches
+      # the few files the review reads, in a private repository too.
+      - name: checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - name: checkout-loom
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ env.LOOM_REPO }}
+          ref: ${{ env.LOOM_REF }}
+          path: .loom
+          sparse-checkout: integrations/claude-code-plugin
+          persist-credentials: false
+      - name: synchronize
+        run: |
+          set -euo pipefail
+          git fetch --quiet origin "$BEFORE" || exit 0       # a force push may leave it unreachable
+          # The workflow's own force push has no person's commit: nothing to record.
+          foreign=$(node "$LI" foreign-commits "origin/$BASE_REF" "$AFTER")
+          if [ -n "$foreign" ]; then
+            node "$LI" review --ci "origin/$BASE_REF" "$BEFORE" "$AFTER"
+          fi

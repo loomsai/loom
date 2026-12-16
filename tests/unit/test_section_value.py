@@ -769,7 +769,7 @@ def _only_knowledge(monkeypatch: pytest.MonkeyPatch) -> None:
         "server.memory.app.profile.handle_profile_render",
         "server.memory.app.search.handle_memory_search",
         "server.memory.app.procedure.handle_procedure_match",
-        "server.knowledge.app.conversations.handle_conversation_search",
+        "server.knowledge.app.session_search.search",
     ):
         install_pack_target(monkeypatch, target, _dead)
 
@@ -950,3 +950,105 @@ def test_a_long_line_is_judged_in_linear_time() -> None:
     is_noise(_RECORDED, ("Notes",), "[a](b)" + "[](" * 20_000)
     is_noise(_RECORDED, ("Notes",), "Invited " + "[a](b) " * 20_000 + "x")
     assert time.perf_counter() - started < 5.0
+
+
+# A Zoom transcript is judged by its sections alone, whatever title Loom wrote for it.
+
+_ZOOM_META = json.dumps({"source_kind": "recording", "ingested_format": "transcript"})
+_LEGACY_TITLE = "Meeting 812345678 2026-11-03 14:00 UTC"
+_TOPIC_TITLES = (
+    "Weekly sync · 2026-11-03 14:00 UTC",
+    "Sprint planning · 2026-11-03 14:00 UTC",
+    "Team standup · 2026-11-03 14:00 UTC",
+    "Design review · 2026-11-03 14:00 UTC",
+    "Meeting · 2026-11-03 14:00 UTC",
+)
+
+
+def _zoom_sections() -> list[tuple[tuple[str, ...], str]]:
+    """The sections of a Zoom transcript's text: a decision, a plan, a question, chatter."""
+    from server.knowledge.domain.transcripts import Entry, transcript_markdown
+
+    entries = [
+        Entry(1.0, 4.0, "Ana", "We looked at the join numbers."),
+        Entry(5.0, 9.0, "Ben", "Agreed: drop the cache."),
+        Entry(310.0, 315.0, "Ana", "Will we ship on Friday?"),
+        Entry(320.0, 325.0, "Ben", "Is the migration ready?"),
+        Entry(700.0, 705.0, "Ana", "I will write the migration plan by Monday."),
+        Entry(1000.0, 1005.0, "Ben", "Thanks all, see you next week."),
+    ]
+    parts = transcript_markdown(entries).split("\n\n")
+    sections: list[tuple[tuple[str, ...], str]] = []
+    for part in parts:
+        if part.startswith("# "):
+            sections.append(((part[2:],), ""))
+        else:
+            path, body = sections[-1]
+            sections[-1] = (path, f"{body}\n\n{part}".strip())
+    return sections
+
+
+def test_a_topic_title_reads_as_notes_unless_loom_wrote_it() -> None:
+    path, body = _zoom_sections()[-1]
+    assert is_noise("Weekly sync · 2026-11-03 14:00 UTC", path, body)
+    assert not is_noise("Weekly sync · 2026-11-03 14:00 UTC", path, body, loom_titled=True)
+
+
+@pytest.mark.parametrize("title", _TOPIC_TITLES)
+def test_every_zoom_section_gets_the_verdict_its_listing_title_gave(title: str) -> None:
+    for path, body in _zoom_sections():
+        assert is_noise(title, path, body, loom_titled=True) == is_noise(_LEGACY_TITLE, path, body)
+
+
+def test_loom_titled_keeps_a_section_of_questions_alone_noise() -> None:
+    body = "- Will we ship on Friday?\n- Who owns the cutover?"
+    assert is_noise(
+        "Weekly sync · 2026-11-03 14:00 UTC", ("Open questions",), body, loom_titled=True
+    )
+
+
+def _titled_rows(title: str, metadata: str) -> list[dict[str, Any]]:
+    chunks = [
+        Chunk(idx=i, text=body, section_path=path, section_depth=1)
+        for i, (path, body) in enumerate(_zoom_sections())
+    ]
+    rows = build_chunk_rows(
+        org="o",
+        namespace="ns",
+        source_uri="https://api.zoom.us/v2/meetings/rec1/recordings",
+        title=title,
+        chunks=chunks,
+        contexts=[""] * len(chunks),
+        embeddings=[[0.0]] * len(chunks),
+        tags=[],
+        metadata=metadata,
+        doc_version=1,
+        revision=1,
+        doc_format="markdown",
+        embedding_model="m",
+        embedding_dim=1,
+        now=datetime(2026, 1, 1),
+        author={"agent": "-", "user_id": "-", "session_id": "-", "source_class": "imported"},
+    )
+    return [json.loads(r["chunk_metadata"]) for r in rows]
+
+
+def test_a_zoom_transcript_s_chunks_are_labelled_by_their_sections_not_its_topic_title() -> None:
+    topic = _titled_rows("Weekly sync · 2026-11-03 14:00 UTC", _ZOOM_META)
+    legacy = _titled_rows(_LEGACY_TITLE, _ZOOM_META)
+    assert [m.get("noise") for m in topic] == [m.get("noise") for m in legacy]
+    assert "noise" not in topic[-1]
+    # Any other document is judged by its title as before: the same sections under a
+    # Drive document titled as meeting notes read as notes.
+    drive = json.dumps({"source_kind": "gdrive", "ingested_format": "transcript"})
+    assert _titled_rows("Weekly sync · 2026-11-03 14:00 UTC", drive)[-1]["noise"] is True
+
+
+def test_loom_titled_is_a_recording_source_s_transcript_alone() -> None:
+    from server.knowledge.domain.discussion import loom_titled
+
+    assert loom_titled({"source_kind": "recording", "ingested_format": "transcript"})
+    assert not loom_titled({"source_kind": "gdrive", "ingested_format": "transcript"})
+    assert not loom_titled({"source_kind": "slack", "ingested_format": "slack"})
+    assert not loom_titled({"source_kind": "recording"})
+    assert not loom_titled({})

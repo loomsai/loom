@@ -14,8 +14,9 @@ no attempt: the row waits the same backoff. On a deployment whose
 replay cancelled mid-way (the pass deadline, a shutdown), spend one: the
 machine is too slow for that row, and a long capture would otherwise be
 claimed again forever. A held call (the org switched off, the enqueuer's
-identity refused, asked to wait or unread) marks the row `held` until the
-hold ends, no attempt spent.
+identity refused, asked to wait or unread) or an org found with no room for a
+memory before the model call marks the row `held` until the hold ends, no
+attempt spent.
 
 On by default: `defer` is opt-in per call, so an enabled worker with an
 empty queue costs one indexed SELECT per interval and no LLM call. Turning
@@ -27,14 +28,22 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
 
-from server.core.errors import caller_text
+from server.clients._retry import last_failure
+from server.core import org_quota, org_registry
+from server.core.errors import QuotaExceededError, caller_text
+from server.llm.anthropic import CacheTtl, cache_ttl
 from server.llm.gateway import GatewayUnavailable
 from server.memory.app import extraction_queue as q
+from server.observability import cost_accumulator
+from server.workers.cost_event import emit_worker_cost_event_for
 from server.workers.holds import hold_seconds
 from server.workers.status import record_pass
 
@@ -59,6 +68,8 @@ class ExtractionQueueConfig:
     # four-way concurrent ingest of the same sessions). Across namespaces
     # nothing links, so they run in parallel for throughput.
     namespace_concurrency: int = 4
+    # Cache lifetime the `anthropic` provider is asked for on a replay's system prompt.
+    prompt_cache_ttl: CacheTtl = "1h"
 
 
 @dataclass
@@ -66,8 +77,9 @@ class ExtractionQueueResult:
     done: list[dict[str, Any]] = field(default_factory=list)
     written_memories: int = 0
     failures: list[str] = field(default_factory=list)
-    # Claimed rows marked `held`, no attempt spent: their org's model calls were
-    # switched off, or the enqueuer's identity was refused, asked to wait or unread.
+    # Claimed rows marked `held`, no attempt spent: their org's model calls were switched
+    # off, the enqueuer's identity was refused, asked to wait or unread, or the org was
+    # found with no room for a memory before the model call.
     skipped: int = 0
     # Claimed rows put back with no attempt spent: the model provider or gateway
     # could not be reached.
@@ -147,12 +159,35 @@ def unreachable(e: BaseException) -> bool:
     (`_UNREACHABLE`, or a 502, 503 or 504): the row is not at fault, so it spends
     no attempt. A request it cannot make at all (a bad scheme) is not this, and
     neither is a model server on the operator's machine that ran out its read
-    timeout: it answered too slowly for this row, which a retry does not change."""
+    timeout: it answered too slowly for this row, which a retry does not change. A
+    ProviderUnavailableError is judged by the failure the client's retries ended on."""
+    e = last_failure(e)
     if _local_server_timeout(e):
         return False
     if isinstance(e, _UNREACHABLE):
         return True
     return isinstance(e, httpx.HTTPStatusError) and e.response.status_code in (502, 503, 504)
+
+
+@contextmanager
+def _billed_to(row: dict[str, Any]) -> Iterator[None]:
+    """Write what one replay spent as a ledger row under its request's identity,
+    however the replay ends. The accumulator is the row's own: namespaces replay at
+    once, and one they shared would bill a tenant for another's calls."""
+    started = time.monotonic()
+    cost_accumulator.begin_op()
+    try:
+        yield
+    finally:
+        emit_worker_cost_event_for(
+            org=str(row.get("org") or "-"),
+            namespace=str(row.get("namespace") or "-"),
+            agent=str(row.get("agent") or "-"),
+            user_id=str(row.get("user_id") or "-"),
+            session_id=str(row.get("session_id") or "-"),
+            operation="worker.extraction_queue",
+            started=started,
+        )
 
 
 def _config_from_settings() -> ExtractionQueueConfig:
@@ -167,7 +202,41 @@ def _config_from_settings() -> ExtractionQueueConfig:
         lease_seconds=max(settings.extraction_queue_lease_seconds, int(deadline) + 60),
         max_attempts=settings.extraction_queue_max_attempts,
         namespace_concurrency=settings.extraction_queue_namespace_concurrency,
+        prompt_cache_ttl=settings.extraction_queue_prompt_cache_ttl,
     )
+
+
+class _NoRoom(QuotaExceededError):
+    """QUOTA_EXCEEDED before the model call: the row is held with no attempt spent. A
+    refusal after it (the extraction found more facts than the org has room for) spends
+    an attempt like any other failure."""
+
+
+async def _replay(row: dict[str, Any]) -> int:
+    try:
+        await org_quota.refuse(str(row.get("org") or ""), org_quota.MEMORIES, 1)
+    except QuotaExceededError as e:
+        raise _NoRoom(**e.extra) from e
+    return await q.replay_row(row)
+
+
+async def _claim(
+    cfg: ExtractionQueueConfig, ch: Any, off: frozenset[str]
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """The pass's rows, none of the switched-off orgs in `off` or of the orgs
+    `org_registry.work_refused` lists, and that list; nothing while the cell gate is shut."""
+    refused = await org_registry.work_refused()
+    if refused is None:
+        return [], []
+    rows = await q.claim_batch(
+        limit=cfg.max_batches_per_pass,
+        lease_seconds=cfg.lease_seconds,
+        ch=ch,
+        org_filter=cfg.org_filter,
+        namespace_filter=cfg.namespace_filter,
+        exclude_orgs=off | set(refused),
+    )
+    return rows, refused
 
 
 async def run_pass(cfg: ExtractionQueueConfig | None = None) -> ExtractionQueueResult:
@@ -180,13 +249,14 @@ async def run_pass(cfg: ExtractionQueueConfig | None = None) -> ExtractionQueueR
     result = ExtractionQueueResult()
     ch = get_client()
     # What holds a replay with no attempt spent: switched off after the claim, the
-    # switch unread, or the enqueuer's identity refused, asked to wait or unread. Not
-    # `HOLDS`: a request naming no customer never will, so it spends its attempts.
-    held: tuple[type[Exception], ...] = (customer.SwitchUnread, *customer.GROUP_HOLDS)
+    # switch unread, the enqueuer's identity refused, asked to wait or unread, or its org
+    # with no room for a memory. Not `HOLDS`: a request naming no customer never will,
+    # so it spends its attempts.
+    held: tuple[type[Exception], ...] = (customer.SwitchUnread, *customer.GROUP_HOLDS, _NoRoom)
 
     async def _replay_one(row: dict[str, Any]) -> None:
         try:
-            written = await q.replay_row(row)
+            written = await _replay(row)
         except asyncio.CancelledError:
             # A replay cancelled mid-way (the pass deadline, a shutdown) on a local model
             # server spends an attempt, so a capture too long for the machine ends
@@ -197,8 +267,9 @@ async def run_pass(cfg: ExtractionQueueConfig | None = None) -> ExtractionQueueR
                 )
             raise
         except held as e:
-            # Held until the org is back on, the switch or identity is read, or the
-            # gateway's hold is over; the other rows, and other identities', go on.
+            # Held until the org is back on, the switch or identity is read, the
+            # gateway's hold is over or a count shows room; the other rows, and other
+            # identities', go on.
             await q.mark_held(row, reason=caller_text(e), seconds=hold_seconds(e), ch=ch)
             result.skipped += 1
             return
@@ -243,11 +314,16 @@ async def run_pass(cfg: ExtractionQueueConfig | None = None) -> ExtractionQueueR
 
     sem = asyncio.Semaphore(max(1, int(cfg.namespace_concurrency)))
 
-    async def _replay_group(group: list[dict[str, Any]]) -> None:
+    async def _replay_group(group: list[dict[str, Any]], refused: list[str]) -> None:
         # Serial inside the namespace: the linking dependency runs this way.
         async with sem:
-            for row in group:
-                await _replay_one(row)
+            # A refused row stays running under its claim's lease: due again once the
+            # org is active.
+            for row in org_registry.taken(group, refused, lambda r: str(r.get("org") or "")):
+                # The next replay with the same system prompts can start more than
+                # five minutes later.
+                with _billed_to(row), cache_ttl(cfg.prompt_cache_ttl):
+                    await _replay_one(row)
 
     with record_pass("extraction_queue") as rec:
         # A switched-off org's requests stay pending until it is switched back
@@ -263,21 +339,14 @@ async def run_pass(cfg: ExtractionQueueConfig | None = None) -> ExtractionQueueR
             org_filter=cfg.org_filter,
             namespace_filter=cfg.namespace_filter,
         )
-        rows = await q.claim_batch(
-            limit=cfg.max_batches_per_pass,
-            lease_seconds=cfg.lease_seconds,
-            ch=ch,
-            org_filter=cfg.org_filter,
-            namespace_filter=cfg.namespace_filter,
-            exclude_orgs=off,
-        )
+        rows, refused = await _claim(cfg, ch, off)
         groups = order_within_namespace(rows)
         # A group can still raise (its mark_done / mark_error insert failing).
         # Wait for every group before failing the pass: a bare gather raises on
         # the first error and leaves the other namespaces replaying outside
         # the pass, into the next one, with their errors never retrieved.
         outcomes = await asyncio.gather(
-            *(_replay_group(g) for g in groups.values()), return_exceptions=True
+            *(_replay_group(g, refused) for g in groups.values()), return_exceptions=True
         )
         errors = [o for o in outcomes if isinstance(o, BaseException)]
         for (org, ns), o in zip(groups, outcomes, strict=True):

@@ -32,7 +32,9 @@ memory_proposal_decide = Operation(
     output_model=MemoryProposalDecideOutput,
     handler=handle_memory_proposal_decide,
     idempotent=True,
-    required_role=Role.ADMIN,
+    # The handler decides who may decide which row (`proposals.decider_for`): an
+    # administrator any row, a writer the session memories it wrote in its own namespace.
+    required_role=Role.WRITER,
     audit=True,
 )
 

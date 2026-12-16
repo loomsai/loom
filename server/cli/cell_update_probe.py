@@ -14,14 +14,14 @@ ANSWER_S = REGISTER_ANSWER_MAX_S + 10.0
 
 async def post(run: Any, path: str, body: dict[str, Any]) -> dict[str, Any]:
     await cell_control.check_lock(run.owner.conn)
-    nonces = cell_prepare._new_nonces()
+    nonces = cell_prepare.new_nonces()
 
     async def clean() -> None:
-        await cell_prepare._delete_nonces(run.ch, nonces)
+        await cell_prepare.delete_nonces(run.ch, nonces)
 
     try:
         await run.owner.call(
-            lambda: cell_prepare._write_nonces(run.ch, nonces), total_s=cell_control.TRANSACTION_S
+            lambda: cell_prepare.write_nonces(run.ch, nonces), total_s=cell_control.TRANSACTION_S
         )
         async with asyncio.timeout(run.args.wait + ANSWER_S):
             answer = await cell_prepare._register(

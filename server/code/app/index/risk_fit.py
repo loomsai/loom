@@ -46,13 +46,9 @@ def parse_fit(text: str) -> dict[str, Any] | None:
 
 
 async def stored_fit(repo: Any, org: str, ns: str) -> dict[str, Any] | None:
-    """The namespace's stored fit, or None (no row, unparsable, or the
-    state read failed — the brief section fails open to `no_fit`)."""
-    try:
-        return parse_fit(str(await repo.get_state(org, ns, STATE_KEY) or ""))
-    except Exception as e:  # noqa: BLE001 — a missing fit is an empty section
-        logger.info("risk_fit: state read failed for %s/%s: %s", org, ns, e)
-        return None
+    """The namespace's stored fit, or None (no row, or unparsable). A failed state read
+    raises: the brief's risk section reports it failed."""
+    return parse_fit(str(await repo.get_state(org, ns, STATE_KEY) or ""))
 
 
 def refit_due(fit: dict[str, Any] | None, *, now: datetime | None = None) -> bool:

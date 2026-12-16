@@ -1,0 +1,150 @@
+{
+  "result": {
+    "stages_selected": ["skill"],
+    "stages": [
+      {
+        "stage": "skill",
+        "status": "passed",
+        "skill": {
+          "namespace": "<namespace>",
+          "name": "weekly-report-checks"
+        },
+        "receipts": [
+          {
+            "run_id": "<run_id>",
+            "kind": "skill",
+            "key": "weekly-report-checks",
+            "revision": "1",
+            "read": "run.reliance"
+          },
+          {
+            "run_id": "<run_id>",
+            "kind": "skill",
+            "key": "weekly-report-checks",
+            "revision": "2",
+            "read": "run.reliance"
+          }
+        ],
+        "usage": [
+          {
+            "revision": 1,
+            "subjects": "<subjects>",
+            "last_at": "<last_at>"
+          },
+          {
+            "revision": 2,
+            "subjects": "<subjects>",
+            "last_at": "<last_at>"
+          }
+        ]
+      }
+    ],
+    "coverage": {
+      "skills": {
+        "kind": "extension",
+        "exercised": true,
+        "gates_qualified": false
+      }
+    },
+    "checks": [
+      {
+        "name": "skill_draft_saved",
+        "stage": "skill",
+        "passed": true,
+        "detail": "",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "skill_draft_not_served",
+        "stage": "skill",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "skill_not_listed_before_publication",
+        "stage": "skill",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "curator_skill_publish_refused",
+        "stage": "skill",
+        "passed": true,
+        "detail": "403 AUTH_INSUFFICIENT",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "skill_revision_1_published",
+        "stage": "skill",
+        "passed": true,
+        "detail": "200",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "skill_listed_after_publication",
+        "stage": "skill",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "skill_run_1_served_revision_1",
+        "stage": "skill",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "skill_run_1_receipt_names_revision_1",
+        "stage": "skill",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "skill_draft_2_saved",
+        "stage": "skill",
+        "passed": true,
+        "detail": "",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "skill_revision_2_not_served_before_publication",
+        "stage": "skill",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "skill_revision_2_published",
+        "stage": "skill",
+        "passed": true,
+        "detail": "200",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "skill_run_2_served_revision_2",
+        "stage": "skill",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "skill_run_2_receipt_names_revision_2",
+        "stage": "skill",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "skill_usage_lists_both_fetched_revisions",
+        "stage": "skill",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      }
+    ]
+  }
+}

@@ -26,8 +26,8 @@ class _Cfg:
 @pytest.fixture(autouse=True)
 def _no_clones(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(bootstrap, "_MIRROR_JOBS", {})
-    monkeypatch.setattr(bootstrap, "_HAVE", set())
-    monkeypatch.setattr(bootstrap, "_FOREIGN", {})
+    bootstrap._HAVE.clear()
+    bootstrap._FOREIGN.clear()
 
 
 def _clones(monkeypatch: pytest.MonkeyPatch, *, reason: str = "", delay_s: float = 0.0):
@@ -367,14 +367,14 @@ async def test_a_history_reads_clone_wait_is_capped_by_the_ops_budget(
     import time
 
     import server.operations.registry  # noqa: F401 — imported once, as a server has it
-    from server.code.app import blame
+    from server.code.app.index import mirrors
     from server.core import request_work
 
     calls = _clones(monkeypatch, delay_s=0.5)
     cfg = _Cfg(str(tmp_path / "r.git"))
     request_work.begin().began = time.perf_counter() - 1.4  # 0.1 s of the budget left
     t0 = time.monotonic()
-    assert await blame.history_git_dir(cfg, "code.bisect_candidates") == (
+    assert await mirrors.history_dir(cfg, op="code.bisect_candidates") == (
         "",
         "no_git_mirror: cloning o/code-r",
     )
@@ -383,11 +383,14 @@ async def test_a_history_reads_clone_wait_is_capped_by_the_ops_budget(
 
 @pytest.mark.asyncio
 async def test_a_blame_read_fetches_toward_the_head_it_read(monkeypatch, tmp_path) -> None:
-    from server.code.app import blame
+    from server.code.app.index import mirrors
 
     fetched = _git_with(monkeypatch, {"old"})
     cfg = _Cfg(str(tmp_path))
-    assert await blame.history_git_dir(cfg, "code.blame_range", head="new") == (str(tmp_path), "")
+    assert await mirrors.history_dir(cfg, op="code.blame_range", head="new") == (
+        str(tmp_path),
+        "",
+    )
     await asyncio.sleep(0.01)
     assert fetched == [cfg.git_dir]
 
@@ -456,7 +459,7 @@ async def test_a_head_no_fetch_brings_backs_off_instead_of_fetching_every_read(
     for _ in range(3):
         assert await bootstrap.mirror_ready(cfg, want="gone") is False
     assert fetched == [cfg.git_dir]
-    until, tries = bootstrap._FOREIGN[cfg.git_dir, "gone"]
+    until, tries = bootstrap._FOREIGN.get((cfg.git_dir, "gone"), (0.0, 0))
     assert tries == 1 and until > 0
 
 
@@ -493,3 +496,34 @@ async def test_the_leaders_clone_runs_in_the_background(monkeypatch, tmp_path) -
     assert (present, failed) == (False, "")
     await asyncio.sleep(0.3)
     assert await bootstrap.clone_in_background(cfg, _StateRepo("a" * 40)) == (True, "")
+
+
+def test_a_clone_from_a_local_path_keeps_its_objects_in_a_pack(monkeypatch, tmp_path) -> None:
+    """A checkout shares only the mirror's packs; a local clone would copy loose objects."""
+    import subprocess
+
+    from server.code.app.index import sandbox
+
+    source = tmp_path / "source"
+    source.mkdir()
+    argv = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-C", str(source)]
+    subprocess.run([*argv, "init", "-q"], check=True)
+    (source / "a.txt").write_text("a\n")
+    subprocess.run([*argv, "add", "a.txt"], check=True)
+    subprocess.run([*argv, "commit", "-qm", "a"], check=True)
+
+    async def _pin(_c: Any) -> None:
+        return None
+
+    monkeypatch.setattr(sandbox, "sandbox_available", lambda: False)
+    monkeypatch.setattr(bootstrap, "_pin_ledger_merges", _pin)
+    cfg = _Cfg(str(tmp_path / "r.git"), git_remote=str(source))
+    assert asyncio.run(bootstrap.clone_and_pin(cfg)) == ""
+
+    count = subprocess.run(
+        ["git", "--git-dir", cfg.git_dir, "count-objects", "-v"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert "count: 0\n" in count and "packs: 1\n" in count

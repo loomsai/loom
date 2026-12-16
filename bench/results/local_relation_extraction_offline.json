@@ -1,0 +1,215 @@
+{
+  "dataset": "bench/fixtures/service_notes.jsonl",
+  "hardware": {
+    "machine": "x86_64",
+    "system": "Linux-6.18.33.2-microsoft-standard-WSL2-x86_64-with-glibc2.36",
+    "cpus": 22,
+    "python": "3.12.16"
+  },
+  "arms": [
+    {
+      "arm": "writer",
+      "available": true,
+      "version": "labels",
+      "notes": 240,
+      "coverage": 1.0,
+      "entity_precision": 1.0,
+      "entity_recall": 1.0,
+      "span_accuracy": 1.0,
+      "relation_precision": 1.0,
+      "relation_recall": 1.0,
+      "relation_false_positives": 0,
+      "wrong_direction": 0,
+      "corrections_per_note": 0.0,
+      "by_category": {
+        "plain": {
+          "notes": 80,
+          "coverage": 1.0,
+          "entity_precision": 1.0,
+          "entity_recall": 1.0,
+          "span_accuracy": 1.0,
+          "relation_precision": 1.0,
+          "relation_recall": 1.0,
+          "relation_false_positives": 0,
+          "wrong_direction": 0,
+          "corrections_per_note": 0.0
+        },
+        "inverted": {
+          "notes": 40,
+          "coverage": 1.0,
+          "entity_precision": 1.0,
+          "entity_recall": 1.0,
+          "span_accuracy": 1.0,
+          "relation_precision": 1.0,
+          "relation_recall": 1.0,
+          "relation_false_positives": 0,
+          "wrong_direction": 0,
+          "corrections_per_note": 0.0
+        },
+        "multi": {
+          "notes": 30,
+          "coverage": 1.0,
+          "entity_precision": 1.0,
+          "entity_recall": 1.0,
+          "span_accuracy": 1.0,
+          "relation_precision": 1.0,
+          "relation_recall": 1.0,
+          "relation_false_positives": 0,
+          "wrong_direction": 0,
+          "corrections_per_note": 0.0
+        },
+        "negated": {
+          "notes": 40,
+          "coverage": 1.0,
+          "entity_precision": 1.0,
+          "entity_recall": 1.0,
+          "span_accuracy": 1.0,
+          "relation_precision": 1.0,
+          "relation_recall": 1.0,
+          "relation_false_positives": 0,
+          "wrong_direction": 0,
+          "corrections_per_note": 0.0
+        },
+        "ambiguous": {
+          "notes": 25,
+          "coverage": 1.0,
+          "entity_precision": 1.0,
+          "entity_recall": 1.0,
+          "span_accuracy": 1.0,
+          "relation_precision": 1.0,
+          "relation_recall": 1.0,
+          "relation_false_positives": 0,
+          "wrong_direction": 0,
+          "corrections_per_note": 0.0
+        },
+        "undeclared": {
+          "notes": 25,
+          "coverage": 1.0,
+          "entity_precision": 1.0,
+          "entity_recall": 1.0,
+          "span_accuracy": 1.0,
+          "relation_precision": null,
+          "relation_recall": null,
+          "relation_false_positives": 0,
+          "wrong_direction": 0,
+          "corrections_per_note": 0.0
+        }
+      },
+      "denied_relations_extracted": {
+        "no longer depends": 0,
+        "does not depend": 0,
+        "is not the owner": 0,
+        "stopped reading": 0,
+        "moved away": 0,
+        "owned by X, not Y": 0
+      },
+      "skipped": [],
+      "notes_per_s": 2455872.846,
+      "cold_start_s": 0.0,
+      "cpu_s_per_note": 1e-05,
+      "peak_rss_mb": 24.2
+    },
+    {
+      "arm": "rules",
+      "available": true,
+      "version": "rules",
+      "notes": 240,
+      "coverage": 1.0,
+      "entity_precision": 0.994,
+      "entity_recall": 0.94,
+      "span_accuracy": 1.0,
+      "relation_precision": 0.9412,
+      "relation_recall": 0.6867,
+      "relation_false_positives": 10,
+      "wrong_direction": 0,
+      "corrections_per_note": 0.4917,
+      "by_category": {
+        "plain": {
+          "notes": 80,
+          "coverage": 1.0,
+          "entity_precision": 1.0,
+          "entity_recall": 1.0,
+          "span_accuracy": 1.0,
+          "relation_precision": 1.0,
+          "relation_recall": 1.0,
+          "relation_false_positives": 0,
+          "wrong_direction": 0,
+          "corrections_per_note": 0.0
+        },
+        "inverted": {
+          "notes": 40,
+          "coverage": 1.0,
+          "entity_precision": 1.0,
+          "entity_recall": 1.0,
+          "span_accuracy": 1.0,
+          "relation_precision": 1.0,
+          "relation_recall": 1.0,
+          "relation_false_positives": 0,
+          "wrong_direction": 0,
+          "corrections_per_note": 0.0
+        },
+        "multi": {
+          "notes": 30,
+          "coverage": 1.0,
+          "entity_precision": 1.0,
+          "entity_recall": 1.0,
+          "span_accuracy": 1.0,
+          "relation_precision": 0.8,
+          "relation_recall": 0.5,
+          "relation_false_positives": 10,
+          "wrong_direction": 0,
+          "corrections_per_note": 1.6667
+        },
+        "negated": {
+          "notes": 40,
+          "coverage": 1.0,
+          "entity_precision": 1.0,
+          "entity_recall": 1.0,
+          "span_accuracy": 1.0,
+          "relation_precision": null,
+          "relation_recall": 0.0,
+          "relation_false_positives": 0,
+          "wrong_direction": 0,
+          "corrections_per_note": 0.2
+        },
+        "ambiguous": {
+          "notes": 25,
+          "coverage": 1.0,
+          "entity_precision": 1.0,
+          "entity_recall": 0.4386,
+          "span_accuracy": 1.0,
+          "relation_precision": null,
+          "relation_recall": 0.0,
+          "relation_false_positives": 0,
+          "wrong_direction": 0,
+          "corrections_per_note": 2.28
+        },
+        "undeclared": {
+          "notes": 25,
+          "coverage": 1.0,
+          "entity_precision": 0.9268,
+          "entity_recall": 1.0,
+          "span_accuracy": 1.0,
+          "relation_precision": null,
+          "relation_recall": null,
+          "relation_false_positives": 0,
+          "wrong_direction": 0,
+          "corrections_per_note": 0.12
+        }
+      },
+      "denied_relations_extracted": {
+        "no longer depends": 0,
+        "does not depend": 0,
+        "is not the owner": 0,
+        "stopped reading": 0,
+        "moved away": 0,
+        "owned by X, not Y": 0
+      },
+      "skipped": [],
+      "notes_per_s": 113022.757,
+      "cold_start_s": 0.0,
+      "cpu_s_per_note": 2e-05,
+      "peak_rss_mb": 24.2
+    }
+  ]
+}

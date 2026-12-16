@@ -1,0 +1,22 @@
+{
+  "tool": "loom_loom_code_symbol",
+  "info": {
+    "name": "loom_code_symbol",
+    "id": "loom_loom_code_symbol",
+    "options": {
+      "namespace": "loom",
+      "codemode": {
+        "idempotent": true
+      }
+    }
+  },
+  "codemode": true,
+  "sessionID": "ses_d90a9a54effepypU1Q6nku9Pm2",
+  "agent": "build",
+  "messageID": "msg_26f5661bc001DOQA1qMBON0eFm",
+  "id": "call_26f5661d7002pW2R2LApsk99pw",
+  "input": {
+    "name": "f0",
+    "namespace": "code-x"
+  }
+}

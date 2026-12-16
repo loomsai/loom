@@ -3,8 +3,9 @@
 Three surfaces are pinned:
   * `memory_repo.tombstone_cascade_by_ids` writes a status='tombstoned'
     version per row AND mirrors it onto memory_embeddings for the row's
-    identity; `tombstone_by_id` (dedup) and `conflicts_repo.tombstone_ids`
-    (conflict resolution) both go through it.
+    identity; `tombstone_by_id` (dedup) and `conflicts_repo.settle`
+    (a `contract`) both go through it. A `revise` supersedes its losers behind
+    the winner in the same one insert, mirrored the same way.
   * the orphan_vector_reconcile worker's scan mirrors the probe (ANTI JOIN
     against live memory rows, grace window, bound) and heals what it finds.
   * the erasure canary's pure helpers build a predicate per column type and
@@ -20,6 +21,7 @@ import pytest
 
 from server.memory import store as memory_repo
 from server.memory.store import lifecycle
+from tests.unit.memory_store import heads_from
 
 
 def _row(mid: str, key: str, ns: str = "ns") -> memory_repo.MemoryRow:
@@ -59,10 +61,11 @@ def cascade_spy(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         scope: Any = None,
         strong: bool = False,
     ):
-        row = rows.get(mid)
+        row = rows.get(mid.lower())  # a UUID is found whatever its letters' case
         return row if row is not None and row.namespace == namespace else None
 
     async def fake_insert(built: list[dict[str, Any]], *, ch: Any = None, **callbacks: Any) -> None:
+        spy["expected_heads"] = callbacks.get("expected_heads")
         for r in built:
             spy["versions"].append(str(r["memory_id"]))
             spy["overrides"].append(r)
@@ -88,7 +91,7 @@ def cascade_spy(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
             spy["mirror_versions"].append(r["version"])
         return 2 * len(built)
 
-    monkeypatch.setattr(lifecycle, "get_by_id", fake_get_by_id)
+    monkeypatch.setattr(lifecycle, "heads_by_ids", heads_from(fake_get_by_id))
     monkeypatch.setattr(lifecycle, "insert_memory_versions", fake_insert)
     monkeypatch.setattr(lifecycle, "mirror_status_to_embeddings", fake_mirror)
     return spy
@@ -137,17 +140,20 @@ async def test_a_cascade_draws_one_tombstone_version_and_goes_above_a_newer_head
         row = _row(mid, f"k-{mid}")
         if mid == "newer":
             return row.model_copy(update={"version": 500})
-        return row.model_copy(update={"memory_type": "decision"}) if mid == "m2" else row
+        kind = {"m1": "hypothesis", "m2": "decision"}.get(mid, row.memory_type)
+        return row.model_copy(update={"memory_type": kind})
 
     records: list[Any] = []
 
-    async def retire_records(org: str, ns: str, keys: Any, *, version: int, ch: Any) -> int:
-        records.append((sorted(keys), version))
+    async def retire_records(
+        org: str, ns: str, keys: Any, *, schema: str, version: int, ch: Any
+    ) -> int:
+        records.append((schema, sorted(keys), version))
         return len(keys)
 
     monkeypatch.setattr(lifecycle, "next_version", draw)
-    monkeypatch.setattr(lifecycle, "get_by_id", read)
-    monkeypatch.setattr(lifecycle, "tombstone_decision_records", retire_records)
+    monkeypatch.setattr(lifecycle, "heads_by_ids", heads_from(read))
+    monkeypatch.setattr(lifecycle, "tombstone_kind_records", retire_records)
     tombstoned = await memory_repo.tombstone_cascade_by_ids(
         "o", ["m1", "newer", "m2"], when=datetime(2026, 9, 12), ch=object(), namespace="ns"
     )
@@ -158,7 +164,8 @@ async def test_a_cascade_draws_one_tombstone_version_and_goes_above_a_newer_head
         ("m2", 100),
     ]
     assert cascade_spy["versions"] == ["m1", "newer", "m2"]
-    assert records == [(["k-m2"], 100)]  # the decision's records retire at the rows' version
+    # Each kind's records retire under its schema, at the rows' version.
+    assert records == [("decision", ["k-m2"], 100), ("hypothesis", ["k-m1"], 100)]
 
 
 @pytest.mark.asyncio
@@ -206,29 +213,135 @@ async def test_tombstone_by_id_goes_through_the_cascade(cascade_spy: dict[str, A
 
 
 @pytest.mark.asyncio
-async def test_conflicts_tombstone_ids_cascades_with_audit_note(
+async def test_a_contract_tombstones_and_activates_in_one_exact_insert(
     cascade_spy: dict[str, Any],
 ) -> None:
     from server.memory.store import conflicts as conflicts_repo
 
     when = datetime(2026, 9, 12, 9)
-    await conflicts_repo.tombstone_ids(
-        "o", ["m1", "m2"], "conflicts.resolve:revise by bob", when, namespace="ns", ch=object()
+    tombstoned = await conflicts_repo.settle(
+        "o",
+        namespace="ns",
+        retire=["m1"],
+        activate=["m2"],
+        audit_note="conflicts.resolve:contract by bob",
+        when=when,
+        ch=object(),
     )
-    assert cascade_spy["versions"] == ["m1", "m2"]
-    assert len(cascade_spy["mirrored"]) == 2
-    assert cascade_spy["overrides"][0]["source_trace"].endswith("| conflicts.resolve:revise by bob")
-    assert cascade_spy["overrides"][0]["status"] == "tombstoned"
+    assert [t["memory_id"] for t in tombstoned or []] == ["m1"]
+    assert cascade_spy["versions"] == ["m1", "m2"]  # one insert, both sides
+    lost, kept = cascade_spy["overrides"]
+    assert lost["source_trace"].endswith("| conflicts.resolve:contract by bob")
+    assert (lost["status"], kept["status"], kept["tombstoned_at"]) == ("tombstoned", "active", None)
+    assert len(cascade_spy["mirrored"]) == 1  # the tombstone; an active flip is not mirrored
+    # Committed only over the two heads it read.
+    assert sorted(k[-1] for k in cascade_spy["expected_heads"]) == ["k1", "k2"]
 
 
 @pytest.mark.asyncio
-async def test_conflicts_tombstone_ids_empty_is_a_noop(cascade_spy: dict[str, Any]) -> None:
+async def test_a_revise_supersedes_the_loser_behind_the_winner_in_one_exact_insert(
+    cascade_spy: dict[str, Any],
+) -> None:
+    """The losing row is retired as the conflict resolver retires one: superseded behind
+    the row that wins, which `superseded_by` names, never tombstoned."""
     from server.memory.store import conflicts as conflicts_repo
 
-    await conflicts_repo.tombstone_ids(
-        "o", [], "note", datetime(2026, 9, 12), namespace="ns", ch=object()
+    when = datetime(2026, 9, 12, 9)
+    retired = await conflicts_repo.settle(
+        "o",
+        namespace="ns",
+        retire=["m1"],
+        activate=["m2"],
+        audit_note="resolve:revise:reason:bob",
+        when=when,
+        superseded_by="m2",
+        ch=object(),
     )
+    assert cascade_spy["versions"] == ["m1", "m2"]  # one insert, both sides
+    lost, kept = cascade_spy["overrides"]
+    # The change the webhook event names carries the version that retired the row.
+    assert [(r["memory_id"], r["version"]) for r in retired or []] == [("m1", lost["version"])]
+    assert (lost["status"], lost["superseded_by"], lost["invalid_at"]) == ("superseded", "m2", when)
+    assert lost["tombstoned_at"] is None
+    assert lost["source_trace"] == "clickgap://x | resolve:revise:reason:bob"
+    assert (kept["status"], kept["superseded_by"], kept["invalid_at"]) == ("active", "", None)
+    # The superseded status reaches the search mirror at its version, which takes the
+    # row out of search; an active flip is not mirrored.
+    assert cascade_spy["mirrored"] == [("o", "ns", "a", "-", "s1", "k1", None)]
+    assert cascade_spy["mirror_versions"] == [lost["version"]]
+    assert sorted(k[-1] for k in cascade_spy["expected_heads"]) == ["k1", "k2"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("superseded_by", ["", "m9"], ids=["contract", "revise"])
+@pytest.mark.parametrize(
+    ("retire", "activate"),
+    [(["m1", "missing"], []), (["m1"], ["m3"]), ([], ["m2", "missing"]), ([], [])],
+)
+async def test_conflicts_settle_is_whole_or_not_made(
+    cascade_spy: dict[str, Any], retire: list[str], activate: list[str], superseded_by: str
+) -> None:
+    from server.memory.store import conflicts as conflicts_repo
+
+    # A row that is gone, or lives in another namespace, leaves the write unmade.
+    wrote = await conflicts_repo.settle(
+        "o",
+        namespace="ns",
+        retire=retire,
+        activate=activate,
+        audit_note="note",
+        when=datetime(2026, 9, 12),
+        superseded_by=superseded_by,
+        ch=object(),
+    )
+    assert wrote is None and cascade_spy["versions"] == [] and cascade_spy["mirrored"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("superseded_by", ["", "m2"], ids=["contract", "revise"])
+@pytest.mark.parametrize(
+    ("retire", "activate"), [(["m1"], ["M2"]), (["M1"], ["m2"]), (["m1"], ["m1"])]
+)
+async def test_conflicts_settle_refuses_a_row_whose_side_it_cannot_tell(
+    cascade_spy: dict[str, Any], retire: list[str], activate: list[str], superseded_by: str
+) -> None:
+    from server.memory.store import conflicts as conflicts_repo
+
+    # An id spelled another way than the row's own, or given on both sides: the row to
+    # keep must not be retired, so nothing is written.
+    with pytest.raises(ValueError, match="side"):
+        await conflicts_repo.settle(
+            "o",
+            namespace="ns",
+            retire=retire,
+            activate=activate,
+            audit_note="note",
+            when=datetime(2026, 9, 12),
+            superseded_by=superseded_by,
+            ch=object(),
+        )
     assert cascade_spy["versions"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("superseded_by", ["", "m2"], ids=["contract", "revise"])
+async def test_conflicts_settle_leaves_the_write_unmade_when_a_head_is_skipped(
+    cascade_spy: dict[str, Any], superseded_by: str
+) -> None:
+    from server.memory.store import conflicts as conflicts_repo
+
+    wrote = await conflicts_repo.settle(
+        "o",
+        namespace="ns",
+        retire=["m1"],
+        activate=["m2"],
+        audit_note="note",
+        when=datetime(2026, 9, 12),
+        superseded_by=superseded_by,
+        skip=lambda head: head.memory_key == "k2",
+        ch=object(),
+    )
+    assert wrote is None and cascade_spy["versions"] == []
 
 
 # ---------------------------------------------------------------------------
@@ -302,6 +415,26 @@ class _FakeCH:
 
     async def insert(self, table: str, rows: list[dict[str, Any]], *, settings: Any = None) -> None:
         self.inserted.append((table, rows))
+
+
+@pytest.mark.asyncio
+async def test_the_entity_vectors_of_long_keys_are_read_a_form_field_at_a_time() -> None:
+    """500 long keys of one namespace exceed one form field (ClickHouse refuses it:
+    "Field value too long"): the entity_vectors read sends them in statements whose key
+    list fits one field, and every key's row is re-emitted."""
+    from server.core.ch_params import FIELD_BYTES, format_bind_value
+
+    fake = _FakeCH([])
+    keys = [("o", "n", "a", "-", "-", "project/" + "x" * 400 + f"/{i}") for i in range(500)]
+    n = await memory_repo.tombstone_entity_vectors_for_keys(
+        keys,
+        ts=datetime(2026, 9, 1),
+        ch=fake,  # type: ignore[arg-type]
+    )
+    sent = [p["keys"] for p in fake.entity_reads]
+    assert len(sent) > 1 and [k for part in sent for k in part] == sorted(k[5] for k in keys)
+    assert all(len(format_bind_value(part).encode()) <= FIELD_BYTES for part in sent)
+    assert n == 500
 
 
 @pytest.mark.asyncio
@@ -548,7 +681,7 @@ async def test_a_reject_goes_above_a_head_written_since_its_draw(
 
     monkeypatch.setattr("server.core.pg.enabled", lambda: False)
     monkeypatch.setattr(lifecycle, "next_version", lambda: 100)
-    monkeypatch.setattr(lifecycle, "get_by_id", _get_by_id)
+    monkeypatch.setattr(lifecycle, "heads_by_ids", heads_from(_get_by_id))
     monkeypatch.setattr(lifecycle, "insert_memory_versions", _insert)
     monkeypatch.setattr(lifecycle, "mirror_status_to_embeddings", _mirror)
     assert len(await lifecycle.reject_by_identity("o", "ns", "a", "-", "k", "wrong", ch=_CH())) == 2

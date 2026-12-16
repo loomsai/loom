@@ -1,6 +1,10 @@
 """``GET /v1/knowledge.download``: a document's original file, or its stored
 text, as raw bytes (not a JSON envelope), so the browser's ``<a download>``
-has a plain URL."""
+has a plain URL.
+
+Only a person reads the passages the original hid: anyone else downloads the text
+without them (`hidden_text.served`, the count in ``X-Loom-Hidden-Omitted``) and is
+refused an original that holds them."""
 
 from __future__ import annotations
 
@@ -15,10 +19,16 @@ from server.auth.authz import check_acted_for, check_authorized
 from server.auth.bearer import missing_bearer, verify_bearer_header
 from server.auth.context import set_current_auth
 from server.auth.gateway import effective_auth, personal_namespace
+from server.auth.single_user import bind_http_peer
+from server.core import ratelimit, tenant_slots
 from server.core.ch import sequential_reads
+from server.core.errors import AuthInsufficientError
 from server.identity.app.restricted_access import note_restricted_access
+from server.knowledge.app import copy_freshness, document_rules, hidden_reads
+from server.knowledge.domain import hidden_text, mark_notes
 from server.knowledge.domain.documents import text_download_filename
 from server.knowledge.store import documents as documents_repo
+from server.memory.domain import review_policy
 from server.operations.base import Role
 from server.settings import settings
 
@@ -44,32 +54,56 @@ async def knowledge_download(
     `knowledge.add`/`upsert` with `content` only) downloads as Markdown built
     from `loom.documents.content` — the same column `knowledge.get` serves.
     `X-Loom-Download-Source: blob|text` says which path answered.
+
+    A caller that is not a person gets that text without the passages the
+    original hid (`X-Loom-Hidden-Omitted: <n>` when any were left out) and a 403
+    `include_hidden_person_only` for an original that holds hidden text.
     """
     # The HTTP transport's rule: a present bearer is verified whether or not
     # the deployment requires one; a missing one is a 401 only when auth is on.
     auth = await verify_bearer_header(request.headers.get("Authorization"), acts_for_end_users=True)
     if auth is None and settings.auth_actually_required():
         raise missing_bearer()
-    try:
-        if auth is not None:
-            auth = effective_auth(auth, request.headers.get("X-Loom-On-Behalf-Of") or "")
-        set_current_auth(auth)  # the reader, as an op's transport binds it (the audit row's token)
-        namespace = personal_namespace(auth, org, namespace)
-        await check_acted_for(auth, org)  # what the op gate checks before it authorizes
-        await check_authorized(auth, Role.VIEWER, org=org, namespace=namespace)
-    except ValueError as e:
-        raise HTTPException(
-            status_code=400,
-            detail={"code": "VALIDATION_FAILED", "message": str(e)},
-        ) from e
-    except PermissionError as e:
-        raise HTTPException(
-            status_code=403,
-            detail={"code": "AUTH_INSUFFICIENT", "message": str(e)},
-        ) from e
-    await note_restricted_access(
-        auth, op="knowledge.download", org=org, namespace=namespace, transport="http"
-    )
+    # knowledge.get's org and credential buckets, once per download, before anything is
+    # read; the org's held slot until the stream ends.
+    cls = str(getattr(auth, "traffic_class", "") or "") if auth is not None else ""
+    with ratelimit.charged(ratelimit.charge_route("knowledge.get", auth, traffic_class=cls)):
+        token_org = ratelimit.caller_org(auth)
+        tenant_slots.hold_until_answered(token_org)
+        try:
+            if auth is not None:
+                auth = effective_auth(auth, request.headers.get("X-Loom-On-Behalf-Of") or "")
+            set_current_auth(auth)  # the reader (the audit row's token), as an op binds it
+            # The peer, as the HTTP op transport binds it: whether the single user reads.
+            bind_http_peer(request.client.host if request.client else "")
+            namespace = personal_namespace(auth, org, namespace)
+            await check_acted_for(auth, org)  # what the op gate checks before it authorizes
+            await check_authorized(auth, Role.VIEWER, org=org, namespace=namespace)
+        except ValueError as e:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "VALIDATION_FAILED", "message": str(e)},
+            ) from e
+        except PermissionError as e:
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "AUTH_INSUFFICIENT", "message": str(e)},
+            ) from e
+        if not token_org:
+            tenant_slots.hold_until_answered(org)  # a wildcard-org token's, once authorized
+        ratelimit.admit_route(
+            "knowledge.get",
+            namespace,
+            org=token_org or org,
+            actor=getattr(auth, "subject", None),
+            label="knowledge.download",
+            traffic_class=cls,
+            org_tier=not ratelimit.org_charged(),
+        )
+        await note_restricted_access(
+            auth, op="knowledge.download", org=org, namespace=namespace, transport="http"
+        )
+        ratelimit.keep_charge()
 
     from server.knowledge.app import source_downloads
 
@@ -78,14 +112,24 @@ async def knowledge_download(
 
 
 async def _download(org: str, namespace: str, source_uri: str, *, inline: bool) -> Response:
+    # served: hidden_text.served
     from server.knowledge.app import source_access, source_documents, source_downloads
 
     plan = await source_access.prepare(org, [namespace])
-    doc = await documents_repo.get_one(org, namespace, source_uri)
+    person = review_policy.is_person(document_rules.review_actor())
+    # A withheld copy is not read: the download answers as for an address that holds
+    # nothing.
+    doc = (
+        None
+        if await copy_freshness.hidden(org, namespace, source_uri)
+        else await documents_repo.get_one(org, namespace, source_uri)
+    )
     if doc is None and plan.marked:
         checked = await source_documents.get(plan, namespace, source_uri)
         if checked is not None:
-            return source_downloads.CheckedDownload(plan, checked, source_uri, inline=inline)
+            return source_downloads.CheckedDownload(
+                plan, checked, source_uri, inline=inline, person=person
+            )
     if doc is None:
         raise HTTPException(
             status_code=404,
@@ -96,12 +140,26 @@ async def _download(org: str, namespace: str, source_uri: str, *, inline: bool) 
         )
     if not doc.blob_path:
         # Text-only document: the stored text is the document, so serve it.
-        return _download_response(
-            doc.content.encode("utf-8"),
+        text, omitted = doc.content, 0
+        if not person:
+            served = hidden_reads.served(
+                doc.content, doc.hidden_json, doc.hidden_visible, op="knowledge.download"
+            )
+            text, omitted = served.text, served.omitted
+        answer = _download_response(
+            text.encode("utf-8"),
             filename=text_download_filename(doc.title, doc.source_uri),
             content_type="text/markdown",
             inline=inline,
             source="text",
+        )
+        if omitted:
+            answer.headers["X-Loom-Hidden-Omitted"] = str(omitted)
+        return answer
+    if not person and hidden_text.holds_hidden_text(doc.hidden_json, doc.hidden_visible):
+        # The original's bytes hold the hidden passages; its text leaves them out.
+        raise AuthInsufficientError(
+            mark_notes.refusal_text("download_hidden"), reason="include_hidden_person_only"
         )
     response = await _original_response(org, namespace, doc, inline=inline)
     if response is None:

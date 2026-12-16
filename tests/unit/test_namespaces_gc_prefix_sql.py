@@ -22,7 +22,12 @@ def _row(namespace: str) -> str:
 
 
 def _local_ch(*namespaces: str) -> LocalCH:
-    return LocalCH(ddl("memory"), ddl("namespaces"), *(_row(n) for n in namespaces))
+    return LocalCH(
+        ddl("memory"),
+        ddl("namespaces"),
+        ddl("memory_usage_totals"),
+        *(_row(n) for n in namespaces),
+    )
 
 
 async def _names(ch: LocalCH, prefixes: tuple[str, ...], exclude: tuple[str, ...] = ()) -> set[str]:

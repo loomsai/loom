@@ -22,10 +22,13 @@ and 18 (`tests/integration/test_pg_clickhouse_live_ch.py`).
 On the Loom side, as an operator ([access](../reference/sql-surface.md#access)):
 
 ```bash
-loom sql-access grant --user acme_bi --org acme --namespaces support,research
+loom sql-access grant --user acme_bi --org acme --namespaces support,research \
+  --views memories,memory_history,conversations,agent_events,usage_daily,runs
 ```
 
-It prints the user's password once.
+It prints the user's password once. The import in step 4 lists six views, so the user is
+granted all six; without `--views` a new user gets the first five, and the import then
+names only those.
 
 ## 2. Install the extension
 
@@ -95,7 +98,7 @@ profile refuses it ([access](../reference/sql-surface.md#access)), whatever the 
 CREATE SCHEMA loom;
 IMPORT FOREIGN SCHEMA loom
   LIMIT TO (sql_v1_memories, sql_v1_memory_history, sql_v1_conversations,
-            sql_v1_agent_events, sql_v1_usage_daily)
+            sql_v1_agent_events, sql_v1_usage_daily, sql_v1_runs)
   FROM SERVER loom_ch INTO loom;
 ```
 

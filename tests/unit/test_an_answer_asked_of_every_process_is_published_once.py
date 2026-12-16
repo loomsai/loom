@@ -102,11 +102,14 @@ def test_the_published_snapshot_is_slim_and_never_embeds_itself() -> None:
     )
 
 
-def test_taxonomy_state_key_names_the_version_and_the_request_shape() -> None:
+def test_taxonomy_state_key_names_the_versions_and_the_request_shape() -> None:
+    """`v3` and the map and decision versions beside the memory one: an identity change
+    moves the key, and no answer published under `v2`, which counted stored names apart,
+    is read."""
     inp = NamespaceTaxonomyInput(
         org="acme", namespace="team", top_n_tags=10, top_n_entities=20, top_n_communities=5
     )
-    assert namespace.taxonomy_state_key(inp, 1234) == "taxonomy.v2@1234:10:20:5"
+    assert namespace.taxonomy_state_key(inp, (1234, 56, 7)) == "taxonomy.v3@1234:56:7:10:20:5"
 
 
 @pytest.mark.asyncio

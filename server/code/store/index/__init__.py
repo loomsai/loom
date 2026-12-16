@@ -53,6 +53,7 @@ from server.code.store.index.sql import (
 )
 from server.code.store.index.status import (
     counts_fingerprint,
+    counts_kept_s,
     parse_shared_coverage,
     state_fingerprint,
 )
@@ -80,6 +81,7 @@ __all__ = [
     "closest_scores",
     "collapse_outline_rows",
     "counts_fingerprint",
+    "counts_kept_s",
     "demote_generated_paths",
     "demote_member_rows",
     "demote_noise_paths",

@@ -31,12 +31,17 @@ Refuse (`blacklist.add`). See [how a write is judged](concepts/memory.md#how-a-w
 **Blacklist** — registered substrings or regexes that refuse matching writes
 (`422 BLACKLISTED`); `sweep=true` also tombstones existing matches.
 
+**Check** — one test or lint command a run reported with its result (`pass`, `fail`,
+`error` or `skipped`), stored in `loom.run_checks` under its `check_id`, so a resent
+report stores one row. A check may name the run requirement it covers. See
+[checks](features/runs.md#checks).
+
 **Chunk** — a piece of a knowledge document or a source file, stored and embedded
 separately so retrieval can return the passage rather than the whole document.
 
 **Code link** — a memory's link to a definition or file it names, followed through
 renames and edits. Its state is `fresh`, `moved`, `changed`, `unresolved` or `missing`.
-A code name not yet on trunk waits up to `memory_code_links_pending_days` (14 days).
+Names that have yet to reach trunk stay pending for the worker to retry.
 See [memories linked to code](concepts/memory.md#memories-linked-to-code).
 
 **Code namespace** — a namespace of kind `code` holding one indexed git repository:
@@ -107,6 +112,10 @@ See [identities and namespaces](concepts/identities-and-namespaces.md).
 **Inbox** — a named queue of tasks owned by a namespace (`task.*`, `inbox.*`).
 See [tasks and decisions](features/tasks-and-decisions.md).
 
+**Intent** — what an active run reports it is changing, recorded by `run.intent` in
+`loom.run_intents`: the files, the symbols, and the files that call a changed symbol,
+each `edited` or `declared`. See [intents and overlaps](features/runs.md#intents-and-overlaps).
+
 **Knowledge document** — a document added with `knowledge.add`, chunked and embedded for
 retrieval. Distinct from a memory: it is reference material, not a belief.
 See [knowledge documents](features/knowledge.md).
@@ -115,6 +124,12 @@ See [knowledge documents](features/knowledge.md).
 (`learnings.list`, `learnings.review`): a fact several writers back, promoted to the shared
 layer; a conversation-seeded fact, promoted to a namespace memory row; or a rule a bot stated
 about itself, promoted to the namespace's knowledge.
+
+**Line of work** — the session line, repository branch and person a request works for,
+named by its `X-Loom-Lineage`, `X-Loom-Branch` and `X-Loom-Repo` headers and its session
+owner. The automatic surfaces serve a scoped memory only on its line. See
+[scoped memories](architecture/memory-architecture.md#scoped-memories). Work a person names
+across branches and sessions is a **workstream**.
 
 **`log_comment`** — the ClickHouse query setting Loom fills with the calling op, worker
 or CLI command, so `system.query_log` attributes every statement.
@@ -150,11 +165,22 @@ See [operations reference](reference/operations.md).
 
 **Org** — the top-level tenant; the first element of the identity tuple.
 
-**Pinned** — a memory marked by `memory.pin`. A conflicting write against a pinned memory
+**Overlap** — another active run whose intents meet a run's on the same code: the same
+file (`same_path`), the same symbol (`same_symbol`), or a file that calls a symbol the
+other changes (`radius`). Advisory: Loom never locks a file. See
+[intents and overlaps](features/runs.md#intents-and-overlaps).
+
+**Pinned** — a memory written with `pinned: true` (`memory.set`, or `memory.pin`). A conflicting write against a pinned memory
 is rejected with `409 PINNED_CONFLICT`.
 
 **Plane** — a product area with its own ops and tables: memory, knowledge, conversation,
 graph, code, tracker, runs and tasks, audit.
+
+**Presence** — what people outside a run's namespace see of it when its person chose
+`presence: on`: its person, agent, client, namespace, repository, branch, files and
+symbols, state and check results, never its goal or replies. Shown to the repository's
+maintainers by default (`LOOM_RUN_PRESENCE_SCOPE`), and never for a run of a restricted
+namespace. See [who sees a run](features/runs.md#who-sees-a-run).
 
 **Procedure** — a reusable how-to (`procedure.add` / `match`), stored as a memory of type
 `procedural`. See [procedures and learnings](features/memory/procedures-and-learnings.md).
@@ -164,6 +190,11 @@ graph, code, tracker, runs and tasks, audit.
 
 **Projection** — a row derived from a write (an embedding, a graph edge, a summary).
 A projection that fails is recorded and retried (`ops.projection_failures.*`).
+
+**Question** — what an agent asks a person during a run (`question.ask`): a task of kind
+`question` with two to six options and a recommended one. A person's answer
+(`question.answer`) is recorded as a decision, and the agent reads it by waiting on the
+question. See [questions](features/tasks-and-decisions.md#questions).
 
 **Read scope** — `read_scope`, which bounds a read inside one namespace: `namespace`
 (every row, the default), `own_user` or `own_session`. A token's claim is a ceiling a
@@ -177,14 +208,37 @@ See [identities and namespaces](concepts/identities-and-namespaces.md#read-scope
 version row replaces the old one at merge or `FINAL` read time, so every write path must
 carry every column forward. See [ClickHouse](architecture/clickhouse.md).
 
-**Residue census** — the last step of an erasure saga: a count of live rows in scope over
-every table the read paths touch. Any residue fails the saga.
+**Repository group** — a named set of 2 to 16 code namespaces of one org
+(`code.repo_group.*`, `loom repo-group`), edited by a maintainer of every member.
+See [repository groups](features/code-index/repository-groups.md).
+
+**Residue census** — the last step of an erasure saga: a count of the rows in scope,
+tombstoned ones too, over every table the read paths touch. Any residue fails the saga.
 
 **Role** — `viewer`, `writer`, `admin`, `org_admin`, `platform_admin`, in increasing
 privilege. Each op declares the minimum it needs.
 
 **Run** — one agent execution, bracketed by `run.begin` and `run.complete`, recording what
-it recalled and wrote. See [runs](features/runs.md).
+it recalled and wrote and, while it is active, its live state. See [runs](features/runs.md).
+
+**Run link** — a row of `loom.code_run_links` that ties a commit a run made to the pull
+request it landed in, or to the trunk for a direct push. A commit stays pending until
+the run names its pull request or the PR history resolves it. See
+[commits and pull requests](features/runs.md#commits-and-pull-requests).
+
+**Run state** — what a run's client reports while it works, one row a run in
+`loom.run_state`: its repository, branch and head, whether a turn is open, a prompt
+waiting on the person, what it is doing and when it last did anything. The state label
+(`working`, `waiting_on_person`, `stuck`, `unknown` or the closed status) and its reason
+are computed from it at read time. See [live state](features/runs.md#live-state).
+
+**Scope** — where a memory applies: everywhere, or one session (`scope:session`), one
+branch of one repository (`scope:branch`) or one person (`scope:person`), from its tags.
+A coding-session capture stores an instruction the user limits to this session or branch
+with that scope, and a write is compared only with rows of its own scope. A session
+memory ends once its session lineage idles, a branch memory once its branch merges.
+`memory.apply_everywhere` makes a scoped memory apply everywhere. Scope decides relevance;
+read scope decides what a read can reach.
 
 **Session** — a conversation or working period, the fifth element of the identity tuple;
 a **session brief** (`session.brief_*`) is its saved summary for resuming later.
@@ -196,11 +250,22 @@ the rows agents write (`memory.promote` / `memory.demote`, table `loom.shared`).
 **Source class** — the server-stamped provenance of a row: `asserted`, `extracted`,
 `observed`, `derived`, `imported` or `external`. A request may only downgrade it.
 
+**Steward** — the account or group a namespace admin names to answer for a shared memory
+or a document (`stewardship.assign`). The namespace's fallback steward answers for every
+item whose own steward cannot act. See
+[stewardship](features/memory/history-and-provenance.md#stewardship).
+
+**Stewardship state** — whether the review of a memory or a document is current
+(`missing`, `never_reviewed`, `out_of_date`, `correction_requested`, `needs_evidence`,
+`overdue`, `due`, `current`), derived on every read and never stored. It changes nothing
+about how the memory or the document is served or ranked.
+
 **Tier** — which extractor produced a code-index fact (parser or compiler); answers say
 which tier backs them.
 
-**Tombstone** — a higher-version row marking a memory deleted. `memory.restore` can undo
-it within the grace window; nothing is physically deleted by `memory.delete`.
+**Tombstone** — a higher-version row marking a memory deleted. Automatic tombstones can
+be reversed within the grace window when no refusal exists. Explicit deletion also records
+permanent refusal; its historical rows remain until physical erasure.
 
 **Toolset** — the MCP listing a client asks for (`core`, `coding`, `atomic`, `tasks`,
 `tracker`, `readonly`, `all`); it changes what is listed, not what the token may call.
@@ -224,3 +289,8 @@ highest of; every write of a memory (including a delete) is a new version.
 **Working memory** — scratchpad blocks (`working_memory.*`) for the current task: not
 embedded, not ranked, loaded ahead of durable memory by `context.pack`.
 See [working memory and profiles](features/memory/working-memory-and-profiles.md).
+
+**Workstream** — named work that spans sessions, branches and clients: one session brief at
+`work/<name>`, which every session bound to it saves to. Only the person binds a session to
+one, with `loom: work <name>`; `loom: work new <name>` starts one, `loom: work close`
+closes it and `loom: work` lists the open ones. See [workstreams](features/plans-and-handoffs.md#workstreams).

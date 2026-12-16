@@ -27,7 +27,9 @@ def register_bot_cli(sub: Any) -> None:
         help="Register a bot: its namespaces, and a key (--generate-key or --public-key) "
         "and/or a CI trust (--issuer, --audience, --claim). Its tokens are for sa:<name>; "
         "with --agent-claim, each agent the trust's tokens name gets sa:<name>:<agent> and "
-        "its own namespace <name>-<agent>.",
+        "its own namespace <name>-<agent>. Exits 2 when it is refused, with nothing saved, "
+        "and 3 when it failed once the save may have begun: the key file stays, and the "
+        "message names the run that finishes it.",
     )
     p_create.add_argument(
         "--name", required=True, help="Its client_id: lower-case letters, digits, '-'"
@@ -113,9 +115,9 @@ def register_bot_cli(sub: Any) -> None:
     p_disable.set_defaults(func=_cmd_disable)
 
 
-def _fail(message: str) -> int:
+def _fail(message: str, code: int = 2) -> int:
     print(f"  ✗ {message}", file=sys.stderr)
-    return 2
+    return code
 
 
 def _cmd_create(args: argparse.Namespace) -> int:
@@ -157,10 +159,20 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 f.write(private)
         try:
             await account_admin.create_bot(bot, by=f"cli:{getpass.getuser()}", replace=args.replace)
-        except (ValueError, GrantBusyError, NotClaimed) as e:  # nothing was saved
-            if args.generate_key:
-                os.remove(args.generate_key)
+        except account_admin.SaveUnfinished as e:  # it may stand on the key: keep it
+            # A run with the same --generate-key path would refuse the file it keeps.
+            again = (
+                "--replace and another --generate-key path" if args.generate_key else "--replace"
+            )
+            kept = f"; its key stays in {args.generate_key}" if args.generate_key else ""
+            return _fail(f"{e}{kept}: run this again with {again}", 3)  # not a refusal's 2
+        # Anything else came before the save: the key is worth nothing.
+        except (ValueError, GrantBusyError, NotClaimed) as e:
+            _drop(args.generate_key)
             return _fail(str(e))
+        except Exception:
+            _drop(args.generate_key)
+            raise
         print(f"bot {args.name}: tokens for {machines.subject(args.name)} in {args.org}")
         if bot.get("platform_admin", False):
             print("  ! platform_admin: its tokens act in every org")
@@ -172,6 +184,11 @@ def _cmd_create(args: argparse.Namespace) -> int:
         return 0
 
     return run_connected(_run, orgs=(args.org,))
+
+
+def _drop(key_file: str | None) -> None:
+    if key_file:
+        os.remove(key_file)
 
 
 def _cmd_list(args: argparse.Namespace) -> int:

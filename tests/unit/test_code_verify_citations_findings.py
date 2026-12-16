@@ -10,8 +10,10 @@ import asyncio
 from typing import Any
 from unittest.mock import patch
 
+import pytest
+
 from server.code.domain.index import citations as cit
-from tests.unit.test_code_verify_citations_resolve import _as_of, _Repo
+from tests.unit.test_code_verify_citations_resolve import _as_of, _entry, _Repo, _served
 
 SSH = "src/Server/SSH/SSHPtyHandler.cpp"
 NPY = "src/Processors/Formats/Impl/NpyRowInputFormat.cpp"
@@ -274,14 +276,19 @@ def _run(
     text: str,
     *,
     git: _Git | None = None,
-    cfg: Any = None,
     merge_facts: dict[str, Any] | None = None,
+    history_dir: Any = _served,
     **kw: Any,
 ) -> Any:
     from server.code.api.models_verify import CodeVerifyCitationsInput
     from server.code.app import citations as h
+    from server.code.app.index import commit_coverage
 
     git = git or _Git()
+    commit_coverage.reset()  # the ancestry answers are remembered per (mirror, commit, head)
+
+    async def _inside_head(git_dir: str, ancestor: str, descendant: str, **_k: Any) -> bool:
+        return True  # the PR's merge commit is one the index head contains
 
     async def facts(org: str, ns: str, **k: Any) -> dict[str, Any] | None:
         return merge_facts
@@ -293,10 +300,11 @@ def _run(
             patch.object(h, "CodeRepo", return_value=repo),
             patch.object(h, "index_as_of", new=_as_of),
             patch.object(h, "schedule_code_trace", new=lambda **k: None),
-            patch("server.code.domain.index.repos.repo_for_namespace", return_value=cfg),
+            patch("server.code.domain.index.repos.repo_for_namespace", return_value=_entry()),
             patch("server.code.domain.index.repos.configured_repos", return_value=[]),
-            patch.object(h, "default_git_dir", return_value="/nonexistent/mirror.git"),
+            patch.object(h, "history_dir", new=history_dir),
             patch.object(h.gitrepo, "resolve_commit", new=git.resolve),
+            patch.object(h.gitrepo, "is_ancestor", new=_inside_head),
             patch.object(h.gitrepo, "run", new=git.run),
             patch.object(h.gitrepo, "show_file", new=git.show),
             patch.object(h.gitrepo, "grep_paths", new=git.grep),
@@ -372,6 +380,38 @@ def test_bare_names_resolve_by_symbol_then_registration_class_then_string() -> N
         "only the names every table missed reach the mirror"
     )
     assert out.verdict == "has_unresolved" and out.counts["kind_name"] == 5
+
+
+@pytest.mark.parametrize("history", ["local", "none"])
+def test_a_bare_name_not_looked_for_in_the_mirror_says_why(
+    monkeypatch: pytest.MonkeyPatch, history: str
+) -> None:
+    """A bare name no table knows is looked for as a registration string in the mirror.
+    A host without the mirror starts no git for it and names the leg it did not run, so
+    the name's `unresolved` is not read as a search that found nothing."""
+    from server.code.app.index import mirrors
+    from server.observability import degradations
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "git_history", history)
+    gap = (
+        mirrors.NO_GIT_HISTORY
+        if history == "none"
+        else "no_git_mirror: o/n names no remote to clone"
+    )
+    git = _Git()
+    degradations.begin()
+    out = _run(
+        _repo(), "`dictGetOrNull` and `getClientExitCode`", git=git, history_dir=mirrors.history_dir
+    )
+    by = {c["text"]: c for c in out.citations}
+    assert by["getClientExitCode"]["verdict"] == "resolved"
+    assert by["dictGetOrNull"]["verdict"] == "unresolved" and git.calls == []
+    assert degradations.current() == [f"git_mirror: registration_unread ({gap})"]
+    # with every name resolved in the index the leg has nothing to look for
+    degradations.begin()
+    _run(_repo(), "`getClientExitCode`", git=git, history_dir=mirrors.history_dir)
+    assert degradations.current() == [] and git.calls == []
 
 
 def test_shorthands_fold_into_the_full_citation() -> None:

@@ -1,0 +1,38 @@
+---
+import { BigStat } from "@clickhouse/click-ui/BigStat";
+import { Panel } from "@clickhouse/click-ui/Panel";
+import { Text } from "@clickhouse/click-ui/Text";
+import { domainOverviewStats } from "../lib/adoption-view.mjs";
+
+interface Props {
+  names: Parameters<typeof domainOverviewStats>[0];
+  metrics?: Parameters<typeof domainOverviewStats>[1];
+  days: number;
+}
+
+const { names, metrics, days } = Astro.props;
+const stats = domainOverviewStats(names, metrics);
+const number = new Intl.NumberFormat("en-US");
+---
+
+<div id="adoption-domain-overview" class="domain-overview">
+  {names !== null && <Text size="sm" color="muted">Totals across the {days}-day domain directory</Text>}
+  <div class="metrics">
+    {stats.map(({ label, value, note }) => (
+      <Panel className="adoption-stat" orientation="vertical" alignItems="start" padding="md" gap="xs" hasBorder fillWidth>
+        <BigStat className="metric-value" height="auto" order="titleBottom" size="lg" {label} title={value === null ? "—" : number.format(value)} />
+        <Text size="sm" color="muted">{note}</Text>
+      </Panel>
+    ))}
+  </div>
+</div>
+
+<style>
+  .domain-overview, .metrics { display: grid; gap: 0.75rem; }
+  .metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  @media (max-width: 60rem) { .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 26rem) {
+    .metrics :global(.adoption-stat) { padding: 0.75rem; }
+    .metrics :global(.metric-value > :last-child) { font-size: clamp(1.125rem, 6vw, 1.5rem); }
+  }
+</style>

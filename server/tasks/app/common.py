@@ -25,13 +25,15 @@ from __future__ import annotations
 import json
 import logging
 from datetime import UTC, datetime
-from typing import Any, cast, overload
+from typing import Any, Final, cast, overload
 
 from fastapi import HTTPException
 
 from server.core.datetimes import UNIX_EPOCH
 from server.core.datetimes import utc_now as _now
+from server.identity.app.request_scope import request_narrowed
 from server.identity.domain.read_scope import ReadFilters
+from server.operations.base import Role
 from server.tasks.api.models_task import (
     InboxPayload,
     PolicyPayload,
@@ -39,6 +41,8 @@ from server.tasks.api.models_task import (
     TaskPayload,
 )
 from server.tasks.app import wakeups as task_wakeups
+from server.tasks.domain.questions import QUESTION_KIND
+from server.tasks.domain.reminders import REMINDER_KIND, REMINDER_SUBJECT, is_reminder
 from server.tasks.store import repo as repo
 from server.tasks.store.rows import InboxRow, PolicyRow, TaskEventRow, TaskRow
 
@@ -57,6 +61,14 @@ def _err(status: int, code: str, message: str, **extra: Any) -> HTTPException:
     detail: dict[str, Any] = {"code": code, "message": message}
     detail.update(extra)
     return HTTPException(status_code=status, detail=detail)
+
+
+async def _role_refused(message: str, role: Role, org: str, namespace: str) -> HTTPException:
+    """`authz.scope_refusal` as the tasks plane answers: an HTTPException."""
+    from server.auth.authz import scope_refusal
+
+    refused = await scope_refusal(message, role, org, namespace)
+    return _err(403, "AUTH_INSUFFICIENT", refused.message)
 
 
 def _not_found() -> HTTPException:
@@ -204,7 +216,6 @@ def _owner_refusal(unverified: bool) -> None:
 async def _in_scope(org: str, namespace: str, *, write: bool, hides_answer: bool = True) -> bool:
     """`row_in_scope` at the role a side needs (`hides_answer`: see there)."""
     from server.auth.authz import row_in_scope
-    from server.operations.base import Role
 
     return await row_in_scope(
         org, namespace, Role.WRITER if write else Role.VIEWER, hides_answer=hides_answer
@@ -213,19 +224,36 @@ async def _in_scope(org: str, namespace: str, *, write: bool, hides_answer: bool
 
 async def _require_owner_side(org: str, namespace: str) -> None:
     if not await _in_scope(org, namespace, write=True):
-        raise _err(403, "AUTH_INSUFFICIENT", "not a writer on the inbox's owner namespace")
+        message = "not a writer on the inbox's owner namespace"
+        raise await _role_refused(message, Role.WRITER, org, namespace)
 
 
 async def _require_admin_side(org: str, namespace: str) -> None:
     from server.auth.authz import row_in_scope
-    from server.operations.base import Role
 
     if not await row_in_scope(org, namespace, Role.ADMIN):
-        raise _err(403, "AUTH_INSUFFICIENT", "not an admin of the inbox's owner namespace")
+        message = "not an admin of the inbox's owner namespace"
+        raise await _role_refused(message, Role.ADMIN, org, namespace)
 
 
 def _is_poster(task: TaskRow, subject: str) -> bool:
+    # A reminder has no poster side: a token whose subject is spelled as the process
+    # that posts it reads and cancels nothing through the poster's way in.
+    if is_reminder(task):
+        return False
     return bool(subject) and task.get("from_subject") == subject
+
+
+def _poster_cursor_subject(fallback: str = "") -> str:
+    """The subject whose posted tasks a poster cursor follows. The cursor is keyed by the
+    subject alone and an event names no kind, so the reminder process's subject has none:
+    it would hold the events of every reminder in the org."""
+    subject = _caller_subject(fallback)
+    if not subject:
+        raise _invalid("no caller subject; name from_subject in dev mode")
+    if subject == REMINDER_SUBJECT:
+        raise _invalid(f"the subject {REMINDER_SUBJECT!r} has no poster cursor")
+    return subject
 
 
 # ============================================================
@@ -363,6 +391,7 @@ async def _record(
     reason: str = "",
     note: str = "",
     patch: dict[str, Any] | None = None,
+    source_class: str = "",
     **changes: Any,
 ) -> tuple[TaskRow, int]:
     """Apply ``changes`` as a new version row and log the transition. Returns
@@ -380,6 +409,7 @@ async def _record(
         reason=reason,
         note=note,
         patch=patch,
+        source_class=source_class,
     )
     return row, seq
 
@@ -414,32 +444,37 @@ async def _log_transition(
     reason: str = "",
     note: str = "",
     patch: dict[str, Any] | None = None,
+    source_class: str = "",
 ) -> None:
-    """The event for the move from ``task`` to the inserted ``row``, and the wakeups."""
-    await repo.insert_event(
-        {
-            "org": row["org"],
-            "inbox": row["inbox"],
-            "namespace": row["namespace"],
-            "task_id": row["task_id"],
-            "seq": seq,
-            "event": event,
-            "from_status": str(task.get("status") or ""),
-            "to_status": str(row["status"]),
-            "actor": actor,
-            "agent": agent,
-            "from_subject": row.get("from_subject") or "",
-            "fence": int(row.get("fence") or 0),
-            "version": seq,
-            "reason": reason,
-            "patch": json.dumps(patch or {}, sort_keys=True, default=str),
-            "note": note,
-            "ts": datetime.fromtimestamp(seq / 1_000_000, UTC).replace(tzinfo=None),
-        }
-    )
+    """The event for the move from ``task`` to the inserted ``row``, and the wakeups.
+    ``source_class`` is set by a write Loom itself makes; a caller's transition leaves
+    the column at its default."""
+    event_row: TaskEventRow = {
+        "org": row["org"],
+        "inbox": row["inbox"],
+        "namespace": row["namespace"],
+        "task_id": row["task_id"],
+        "seq": seq,
+        "event": event,
+        "from_status": str(task.get("status") or ""),
+        "to_status": str(row["status"]),
+        "actor": actor,
+        "agent": agent,
+        "from_subject": row.get("from_subject") or "",
+        "fence": int(row.get("fence") or 0),
+        "version": seq,
+        "reason": reason,
+        "patch": json.dumps(patch or {}, sort_keys=True, default=str),
+        "note": note,
+        "ts": datetime.fromtimestamp(seq / 1_000_000, UTC).replace(tzinfo=None),
+    }
+    if source_class:
+        event_row["source_class"] = source_class
+    await repo.insert_event(event_row)
     task_wakeups.notify(
         task_wakeups.inbox_key(row["org"], row["inbox"]),
         task_wakeups.poster_key(row["org"], row.get("from_subject") or ""),
+        task_wakeups.task_key(row["org"], str(row["task_id"])),
     )
 
 
@@ -470,7 +505,7 @@ async def _load_inbox_or_none(org: str, inbox: str) -> InboxRow | None:
 def owner_subject(inbox: InboxRow) -> str:
     """The subject that registered the inbox, read from ``created_by``
     (``human:<subject>`` / ``process:<subject>``, stamped from the token).
-    "" for an unattributed row (an unauthenticated stack)."""
+    "" for a row of neither kind: an unattributed one, or a default question inbox."""
     from server.memory.domain.trust import HUMAN_PREFIX, PROCESS_PREFIX
 
     created_by = str(inbox.get("created_by") or "")
@@ -480,10 +515,34 @@ def owner_subject(inbox: InboxRow) -> str:
     return ""
 
 
-async def _load_task_owner_side(org: str, task_id: str) -> TaskRow:
+# Kinds whose brief names a person: a reminder names the accounts that should act, a
+# question the person it is for, beside the asking agent's text.
+_PERSON_KINDS: Final = (REMINDER_KIND, QUESTION_KIND)
+
+
+def _hidden_by_scope(task: TaskRow) -> bool:
+    """A reminder or a question: a request whose read scope is one user or one session
+    reads none, from a read or from the answer of a write."""
+    return task.get("kind") in _PERSON_KINDS and request_narrowed()
+
+
+def _hidden_kinds() -> list[str] | None:
+    """The kinds an inbox list or pull leaves out: those `_hidden_by_scope` hides from the
+    request, so they are neither listed nor leased."""
+    return list(_PERSON_KINDS) if request_narrowed() else None
+
+
+async def _load_task(org: str, task_id: str) -> TaskRow:
+    """The row a write starts from, or the missing-task answer: for an unknown id, and for
+    a reminder or question the request may not read (`_hidden_by_scope`)."""
     task = await repo.fetch_task(org, task_id)
-    if task is None:
+    if task is None or _hidden_by_scope(task):
         raise _not_found()
+    return task
+
+
+async def _load_task_owner_side(org: str, task_id: str) -> TaskRow:
+    task = await _load_task(org, task_id)
     if not await _in_scope(org, task["namespace"], write=True):
         # A refusal must not confirm the id exists.
         raise _not_found()
@@ -523,6 +582,8 @@ async def _drop_lease(task: TaskRow) -> None:
 
 
 async def _readable(task: TaskRow) -> bool:
+    if _hidden_by_scope(task):
+        return False
     # The poster's way in needs no read, so the owner check, last, decides alone.
     if _is_poster(task, _caller_subject()):
         return True

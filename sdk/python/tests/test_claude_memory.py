@@ -24,11 +24,18 @@ class _Docs:
     def __init__(self) -> None:
         self.docs: dict[str, tuple[str, list[str]]] = {}
         self.calls: list[str] = []
+        # Deleted addresses a live document replaces: `knowledge.get` answers found: false
+        # with `replaced_by` while no live document holds the address.
+        self.replaced: set[str] = set()
 
     async def get(self, source_uri: str) -> dict[str, Any] | None:
         self.calls.append("get")
         doc = self.docs.get(source_uri)
-        return None if doc is None else {"found": True, "content": doc[0], "source_uri": source_uri}
+        if doc is not None:
+            return {"found": True, "content": doc[0], "source_uri": source_uri}
+        if source_uri in self.replaced:
+            return {"found": False, "source_uri": source_uri, "replaced_by": {"readable": False}}
+        return None
 
     async def upsert(self, content: str, *, source_uri: str, tags: list[str]) -> dict[str, Any]:
         self.calls.append("upsert")
@@ -213,6 +220,36 @@ def test_edits_refuse_the_empty_root_as_a_directory(run: Runner) -> None:
         ):
             with pytest.raises(ToolError, match="is not a file"):
                 run(_Docs(), {**command, "path": path})
+
+
+def test_a_replaced_address_holds_no_file(run: Runner) -> None:
+    docs = _Docs()
+    docs.replaced.add("loom-memory://default/memories/old.md")
+    with pytest.raises(ToolError, match="does not exist"):
+        run(docs, {"command": "view", "path": "/memories/old.md"})
+    with pytest.raises(ToolError, match="does not exist"):
+        run(docs, {"command": "delete", "path": "/memories/old.md"})
+    insert = {"command": "insert", "path": "/memories/old.md", "insert_line": 0, "insert_text": "a"}
+    replace = {"command": "str_replace", "path": "/memories/old.md", "old_str": "a", "new_str": "b"}
+    rename = {"command": "rename", "old_path": "/memories/old.md", "new_path": "/memories/n.md"}
+    for command in (insert, replace, rename):
+        with pytest.raises(ToolError, match="does not exist"):
+            run(docs, command)
+    assert docs.calls.count("upsert") == docs.calls.count("bulk_delete") == 0
+    assert run(docs, {"command": "create", "path": "/memories/old.md", "file_text": "x"}) == (
+        "File created successfully at: /memories/old.md"
+    )
+    assert run(docs, {"command": "view", "path": "/memories/old.md"}).endswith("     1\tx")
+    # A file renamed onto a replaced address takes it.
+    docs.replaced.add("loom-memory://default/memories/gone.md")
+    assert run(
+        docs, {"command": "rename", "old_path": "/memories/old.md", "new_path": "/memories/gone.md"}
+    ) == ("Successfully renamed /memories/old.md to /memories/gone.md")
+    assert run(docs, {"command": "view", "path": "/memories/gone.md"}).endswith("     1\tx")
+    # A replaced address is no file above a new path.
+    assert run(docs, {"command": "create", "path": "/memories/old.md/a.md", "file_text": "y"}) == (
+        "File created successfully at: /memories/old.md/a.md"
+    )
 
 
 def test_delete_a_file_or_a_directory(run: Runner) -> None:

@@ -3,12 +3,15 @@ how each entered memory."""
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 from datetime import datetime
 from typing import Any
 
 from server.identity.app.request_scope import request_scope
 from server.identity.domain.read_scope import ReadFilters, scope_and
+from server.knowledge.app.conversations import readable_threads
 from server.memory.api.models_lifecycle import (
     MemoryEvidenceInput,
     MemoryEvidenceItem,
@@ -17,32 +20,39 @@ from server.memory.api.models_lifecycle import (
     MemoryProvenanceLink,
     MemoryProvenanceOutput,
 )
+from server.memory.app import evidence_turns
+from server.memory.app.decision_trust import apply_page_trust
 from server.memory.app.provenance import writer_actor
+from server.memory.domain.delete_marks import trace_body
+from server.memory.domain.provenance import classify_trace
 from server.observability import audit as _audit
+from server.observability import degradations
 from server.observability.budget_shape import note_budget_shape
 
+log = logging.getLogger(__name__)
 
-def _classify_source(source_trace: str) -> tuple[str, str, str]:
-    """Map a raw source_trace to (kind, thread_id, human_label).
+# What `memory.provenance` calls each kind of source; an `app` trace and one of no
+# convention are labelled from their own text.
+_SOURCE_LABELS = {
+    "manual": "Added manually",
+    "conversation": "From a conversation",
+    "learning": "From a reviewed learning",
+    "run": "From a run",
+    "contrast": "From two sessions compared",
+    "document": "From an imported document",
+    "extracted": "Extracted from messages",
+    "observed": "Captured from tool activity",
+    "consolidated": "Consolidated from other memories",
+}
 
-    kind ∈ {conversation, extracted, observed, consolidated, app, manual, other}.
-    thread_id is set only for the `conversation:<id>` convention.
-    """
-    s = (source_trace or "").strip()
-    if not s:
-        return ("manual", "", "Added manually")
-    if s.startswith("conversation:"):
-        return ("conversation", s[len("conversation:") :], "From a conversation")
-    if "://" in s:  # app-defined URI, e.g. myapp://finding/detected
-        scheme, _, rest = s.partition("://")
-        return ("app", "", f"{scheme} · {rest}" if rest else scheme)
-    if s.startswith("extract:"):
-        return ("extracted", "", "Extracted from messages")
-    if s.startswith("observe"):
-        return ("observed", "", "Captured from tool activity")
-    if s.startswith("consolidate") or s == "memory.consolidate":
-        return ("consolidated", "", "Consolidated from other memories")
-    return ("other", "", s)
+
+def _source_label(kind: str, source_trace: str) -> str:
+    """The words for a source of `kind` stated by `source_trace`."""
+    trace = source_trace.strip()
+    if kind == "app":
+        scheme, _, rest = trace.partition("://")
+        return f"{scheme} · {rest}" if rest else scheme
+    return _SOURCE_LABELS.get(kind, trace)
 
 
 _EVIDENCE_SCOPE_BY_SUPPORT = {
@@ -91,7 +101,7 @@ async def _belief_links(
     return links
 
 
-# Its own function: handle_memory_evidence is at the function-length gate's 50 statements.
+# Its own function, so handle_memory_evidence stays under the function-length gate.
 async def _audit_sensitive_read(input: MemoryEvidenceInput, memory_id: str) -> None:
     """The `memory.sensitive_read` audit row, noted as the "audited" budget shape."""
     note_budget_shape("audited")
@@ -104,12 +114,40 @@ async def _audit_sensitive_read(input: MemoryEvidenceInput, memory_id: str) -> N
     )
 
 
+async def _key_head(
+    ch: Any, input: MemoryEvidenceInput, scope: ReadFilters
+) -> dict[str, Any] | None:
+    """The live row of the key under a wildcard identity, as memory.list accepts: a key is
+    unique within a namespace, so the row is resolved by key alone. Extracted memories
+    carry the extraction's session_id, which a caller auditing a namespace does not know.
+    Still inside the read scope."""
+    params: dict[str, Any] = {"o": input.org, "n": input.namespace, "k": input.memory_key}
+    hit = await ch.query_all(
+        "SELECT toString(memory_id) AS mid, value, sensitivity, memory_type, agent, user_id, "
+        "session_id, source_resource_id FROM loom.memory FINAL "
+        "WHERE org = {o:String} AND namespace = {n:String} AND memory_key = {k:String} "
+        "AND tombstoned_at IS NULL"
+        + scope_and(scope, params)
+        + " ORDER BY status = 'active' DESC, version DESC LIMIT 1",
+        params,
+    )
+    if not hit:
+        return None
+    return {
+        **hit[0],
+        "memory_id": str(hit[0].get("mid") or ""),
+        "namespace": input.namespace,
+        "memory_key": input.memory_key,
+    }
+
+
 async def handle_memory_evidence(input: MemoryEvidenceInput) -> MemoryEvidenceOutput:
     """The turns a memory was extracted from, with spans and link scope.
 
-    Two reads, no join under FINAL: the belief-source links for the key, then
-    the evidence rows they point at. Identity-scoped like `memory.provenance`;
-    a key outside the caller's namespace is `found=False`."""
+    No join under FINAL: the belief-source links for the key, the evidence rows
+    they point at, then the live recorded turns of those rows' sessions.
+    Identity-scoped like `memory.provenance`; a key outside the caller's
+    namespace is `found=False`."""
     import server.memory.store as memory_repo
     from server.core.ch import get_client as _get_client
 
@@ -124,26 +162,15 @@ async def handle_memory_evidence(input: MemoryEvidenceInput) -> MemoryEvidenceOu
     row = await memory_repo.get_by_key(identity, input.memory_key, fresh=True, scope=scope)
     ch = _get_client()
     memory_id = str(getattr(row, "memory_id", "") or "") if row is not None else ""
+    # The row a decision's trust fields are read from: the key's head, or its wildcard hit.
+    trust_row: Any = row
     value: Any = row.value if row is not None else None
     sensitivity = row.sensitivity if row is not None else ""
     if row is None and (input.agent == "*" or input.session_id == "*" or input.user_id == "*"):
-        # Wildcard identity, as memory.list accepts: a key is unique within a
-        # namespace, so resolve the live row by key alone. Extracted memories
-        # carry the extraction's session_id, which a caller auditing a
-        # namespace does not know. Still inside the read scope.
-        params: dict[str, Any] = {"o": input.org, "n": input.namespace, "k": input.memory_key}
-        hit = await ch.query_all(
-            "SELECT toString(memory_id) AS mid, value, sensitivity FROM loom.memory FINAL "
-            "WHERE org = {o:String} AND namespace = {n:String} AND memory_key = {k:String} "
-            "AND tombstoned_at IS NULL"
-            + scope_and(scope, params)
-            + " ORDER BY status = 'active' DESC, version DESC LIMIT 1",
-            params,
-        )
-        if hit:
-            memory_id = str(hit[0].get("mid") or "")
-            value = hit[0].get("value")
-            sensitivity = str(hit[0].get("sensitivity") or "")
+        hit = await _key_head(ch, input, scope)
+        if hit is not None:
+            memory_id, value, trust_row = hit["memory_id"], hit.get("value"), hit
+            sensitivity = str(hit.get("sensitivity") or "")
     if row is None and not memory_id:
         return MemoryEvidenceOutput(found=False)
     links = await _belief_links(ch, input, memory_id, scope)
@@ -163,23 +190,7 @@ async def handle_memory_evidence(input: MemoryEvidenceInput) -> MemoryEvidenceOu
     page = scoped[: int(input.limit)]
     ids = [str(link["eid"]) for link, sc in page if sc != "derived"]
     src_ids = [str(link["eid"]) for link, sc in page if sc == "derived"]
-    ev_by_id: dict[str, dict[str, Any]] = {}
-    if ids:
-        # Versioned, not FINAL: latest row per id.
-        ev_params: dict[str, Any] = {"o": input.org, "n": input.namespace, "ids": ids}
-        ev_rows = await ch.query_all(
-            "SELECT toString(evidence_id) AS eid, argMax(role, created_at) AS role, "
-            "argMax(observed_at, created_at) AS observed_at, "
-            "argMax(content, created_at) AS content, "
-            "argMax(tombstoned_at, created_at) AS tomb_latest "
-            "FROM loom.memory_evidence "
-            "WHERE org = {o:String} AND namespace = {n:String} "
-            "AND evidence_id IN {ids:Array(UUID)}"
-            + scope_and(scope, ev_params)
-            + " GROUP BY evidence_id HAVING tomb_latest IS NULL",
-            ev_params,
-        )
-        ev_by_id = {str(r.get("eid")): r for r in ev_rows}
+    ev_by_id = await evidence_turns.evidence_rows(ch, input, ids, scope)
     if src_ids:
         # A derived row (consolidation) cites the memories it compressed; the "evidence" is
         # their text, which is what a drift audit of the derived row compares against.
@@ -218,6 +229,7 @@ async def handle_memory_evidence(input: MemoryEvidenceInput) -> MemoryEvidenceOu
                 char_start=cs,
                 char_end=ce,
                 span=span,
+                **evidence_turns.item_fields(ev),
             )
         )
     items.sort(
@@ -228,7 +240,7 @@ async def handle_memory_evidence(input: MemoryEvidenceInput) -> MemoryEvidenceOu
         # A key read of a 'high' row is audited, as memory.get audits it,
         # once the answer is built.
         await _audit_sensitive_read(input, memory_id)
-    return MemoryEvidenceOutput(
+    out = MemoryEvidenceOutput(
         found=True,
         memory_key=input.memory_key,
         memory_id=memory_id,
@@ -240,6 +252,37 @@ async def handle_memory_evidence(input: MemoryEvidenceInput) -> MemoryEvidenceOu
         window=counts["window"],
         derived=counts["derived"],
     )
+    if trust_row is not None:
+        await apply_page_trust(input.org, [(out, trust_row)])
+    return out
+
+
+async def _live_thread(
+    input: MemoryProvenanceInput, thread_id: str, scope: ReadFilters
+) -> tuple[bool, str]:
+    """Whether the source conversation is live for the caller, and its title. A deleted or
+    erased conversation is not retained, and one outside the caller's read scope or session
+    reach is not the caller's to open: neither makes the link live nor hands back the
+    title. A failed directory or thread read makes no link live either, and `degraded`
+    names it."""
+    from server.core.ch import get_client as _get_client
+
+    if not thread_id:
+        return False, ""
+    try:
+        if not await readable_threads(input.org, input.namespace, [thread_id], scope):
+            return False, ""
+        tt = await _get_client().query_one(
+            "SELECT title FROM loom.conversation_threads FINAL "
+            "WHERE org = {o:String} AND namespace = {n:String} "
+            "AND thread_id = {t:String} AND tombstoned_at IS NULL LIMIT 1",
+            {"o": input.org, "n": input.namespace, "t": thread_id},
+        )
+    except Exception as e:  # noqa: BLE001 — a thread link is a hint; the rest of the answer is served
+        log.warning("memory.provenance: thread unread: %s: %s", type(e).__name__, e)
+        degradations.partial("memory.provenance", "thread_unread", e)
+        return False, ""
+    return True, (tt or {}).get("title", "") or ""
 
 
 async def handle_memory_provenance(
@@ -263,48 +306,38 @@ async def handle_memory_provenance(
         user_id=input.user_id,
         session_id=input.session_id,
     )
-    row = await memory_repo.get_by_key(
-        identity, input.memory_key, fresh=True, scope=request_scope()
-    )
+    scope = request_scope()
+    row = await memory_repo.get_by_key(identity, input.memory_key, fresh=True, scope=scope)
     if row is None:
         return MemoryProvenanceOutput(found=False)
 
-    source_trace = getattr(row, "source_trace", "") or ""
-    kind, thread_id, label = _classify_source(source_trace)
+    source_trace = trace_body(getattr(row, "source_trace", ""))
+    source = classify_trace(source_trace)
+    thread_id = source.refs[0] if source.kind == "conversation" and source.refs else ""
 
-    thread_exists = False
-    thread_title = ""
-    if kind == "conversation" and thread_id:
-        ch = _get_client()
-        params = {"o": input.org, "n": input.namespace, "t": thread_id}
-        # A deleted or erased conversation is not retained: its tombstoned messages and
-        # thread row neither make the link live nor hand back the title.
-        conv = await ch.query_one(
-            "SELECT count() AS n FROM loom.conversations "
-            "WHERE org = {o:String} AND namespace = {n:String} "
-            "AND thread_id = {t:String} AND tombstoned_at IS NULL",
-            params,
-        )
-        thread_exists = bool(conv and int(conv.get("n") or 0) > 0)
-        if thread_exists:
-            tt = await ch.query_one(
-                "SELECT title FROM loom.conversation_threads FINAL "
-                "WHERE org = {o:String} AND namespace = {n:String} "
-                "AND thread_id = {t:String} AND tombstoned_at IS NULL LIMIT 1",
-                params,
-            )
-            thread_title = (tt or {}).get("title", "") or ""
-
-    # Authored derivation edges (memory.link → loom.operator_edges), both ways.
+    # The thread check and the two key reads are independent: read side by side.
     ch2 = _get_client()
-    edge_rows = await ch2.query_all(
-        "SELECT from_key, to_key, relation, label, explanation, evidence, "
-        "confidence, author, run_id FROM loom.operator_edges FINAL "
-        "WHERE org = {o:String} AND namespace = {n:String} "
-        "AND (from_key = {k:String} OR to_key = {k:String}) "
-        "AND tombstoned_at IS NULL "
-        "ORDER BY created_at DESC LIMIT 50",
-        {"o": input.org, "n": input.namespace, "k": input.memory_key},
+    (thread_exists, thread_title), edge_rows, emb = await asyncio.gather(
+        _live_thread(input, thread_id, scope),
+        # Authored derivation edges (memory.link → loom.operator_edges), both ways.
+        ch2.query_all(
+            "SELECT from_key, to_key, relation, label, explanation, evidence, "
+            "confidence, author, run_id FROM loom.operator_edges FINAL "
+            "WHERE org = {o:String} AND namespace = {n:String} "
+            "AND (from_key = {k:String} OR to_key = {k:String}) "
+            "AND tombstoned_at IS NULL "
+            "ORDER BY created_at DESC LIMIT 50",
+            {"o": input.org, "n": input.namespace, "k": input.memory_key},
+        ),
+        # source_resource_id lives on the embedding row (bloom-indexed), not on
+        # loom.memory — read the latest non-empty one for the key.
+        ch2.query_one(
+            "SELECT source_resource_id FROM loom.memory_embeddings FINAL "
+            "WHERE org = {o:String} AND namespace = {n:String} "
+            "AND memory_key = {k:String} AND source_resource_id != '' "
+            "AND tombstoned_at IS NULL ORDER BY version DESC LIMIT 1",
+            {"o": input.org, "n": input.namespace, "k": input.memory_key},
+        ),
     )
     links = [
         MemoryProvenanceLink(
@@ -327,15 +360,6 @@ async def handle_memory_provenance(
         for r in edge_rows
     ]
 
-    # source_resource_id lives on the embedding row (bloom-indexed), not on
-    # loom.memory — read the latest non-empty one for the key.
-    emb = await ch2.query_one(
-        "SELECT source_resource_id FROM loom.memory_embeddings FINAL "
-        "WHERE org = {o:String} AND namespace = {n:String} "
-        "AND memory_key = {k:String} AND source_resource_id != '' "
-        "AND tombstoned_at IS NULL ORDER BY version DESC LIMIT 1",
-        {"o": input.org, "n": input.namespace, "k": input.memory_key},
-    )
     source_resource_id = (emb or {}).get("source_resource_id", "") or ""
 
     return MemoryProvenanceOutput(
@@ -343,8 +367,8 @@ async def handle_memory_provenance(
         source_resource_id=source_resource_id,
         links=links,
         source_trace=source_trace,
-        source_kind=kind,
-        source_label=label,
+        source_kind=source.kind,
+        source_label=_source_label(source.kind, source_trace),
         thread_id=thread_id,
         thread_exists=thread_exists,
         thread_title=thread_title,

@@ -40,6 +40,10 @@ ARM_BYTES = 32 * 1024 * 1024
 TOTAL_BYTES = 320 * 1024 * 1024
 ORDER = (True, False, False, True, True, False, False, True, True, False)
 SUBJECT = "process:benchmark"
+STATISTICS = (
+    "kind on off p99_delta_ms p99_delta_bounds_ms throughput_loss latency_verdict "
+    "throughput_within_limit paired_p99_differences_ms"
+)
 
 
 def protocol() -> dict:
@@ -131,8 +135,8 @@ class Codec:
     def __init__(self, specification):
         self.p = specification
         need(
-            len(self.p["memory_fields"]) == 62
-            and len(set(self.p["memory_fields"])) == 62
+            len(self.p["memory_fields"]) == 64
+            and len(set(self.p["memory_fields"])) == 64
             and set(self.p["memory_types"]) == set(self.p["memory_fields"])
             and len(self.p["sparse_defaults"]) == 44
             and len(self.p["audit_fields"]) == 13,
@@ -256,8 +260,10 @@ class Codec:
             "workload semantic/active",
         )
         need(row["confidence"] == 1.0, "workload confidence")
-        for field, default in self.p["sparse_defaults"].items():
-            equal(row[field], default)
+        equal(
+            {field: row[field] for field in self.p["sparse_defaults"]},
+            self.p["sparse_defaults"],
+        )
         need(
             row["value"] == json.dumps(payload(key)) and row["content_sha256"] == content_hash(key),
             "exact stored payload/hash",
@@ -426,6 +432,24 @@ class Capture:
         return build
 
 
+def expected_mint_summary(org, namespace, token_path):
+    """The `mint-token --json` summary but its `jti`; a unit test holds the CLI to it."""
+    return dict(
+        subject="benchmark",
+        org=org,
+        namespaces=[namespace],
+        roles=["writer"],
+        ttl_days=1,
+        is_service_account=True,
+        read_scope="namespace",
+        read_user_id="",
+        traffic_class="",
+        consumer="",
+        saves_to="",
+        token_path=str(token_path),
+    )
+
+
 def mint_metadata(context, minted):
     w = Path(context["workdir"])
     with private_stream(w / "mint-summary.stdout") as stream:
@@ -436,19 +460,7 @@ def mint_metadata(context, minted):
     need(type(summary["jti"]) is str and re.fullmatch(r"[a-f0-9]{32}", summary["jti"]), "mint jti")
     equal(
         {k: v for k, v in summary.items() if k != "jti"},
-        dict(
-            subject="benchmark",
-            org=context["org"],
-            namespaces=[context["namespace"]],
-            roles=["writer"],
-            ttl_days=1,
-            is_service_account=True,
-            read_scope="namespace",
-            read_user_id="",
-            traffic_class="",
-            consumer="",
-            token_path=str(w / "writer.jwt"),
-        ),
+        expected_mint_summary(context["org"], context["namespace"], w / "writer.jwt"),
     )
     with private_stream(w / "writer.jwt") as stream:
         token = stream.read(16385)
@@ -932,25 +944,6 @@ class Workload:
                         )
                     )
                 observation = api_cost_sample(take("api_costs"), arm)
-                for index in range(5):
-                    value = take(
-                        "worker",
-                        (
-                            "kind arm index claimed published failed expired_keys "
-                            "expired_evidence swept_settled published_audits"
-                        ),
-                    )
-                    equal(
-                        [value[k] for k in ("arm", "index", "claimed", "published", "failed")],
-                        [arm, index, 500, 500, 0],
-                    )
-                    for key in (
-                        "expired_keys",
-                        "expired_evidence",
-                        "swept_settled",
-                        "published_audits",
-                    ):
-                        integer(value[key])
                 value = take("delivery_block", "kind arm elapsed_seconds rows rps")
                 equal([value["arm"], value["rows"]], [arm, 2500])
                 need(
@@ -960,7 +953,7 @@ class Workload:
                     and type(value["rps"]) in {int, float}
                     and math.isfinite(value["rps"])
                     and value["rps"] > 0,
-                    "finite worker record",
+                    "finite delivery block record",
                 )
                 value = take("settled", "kind arm api_rows delivery_rows physical")
                 equal([value["arm"], value["api_rows"], value["delivery_rows"]], [arm, 2050, 2500])
@@ -969,14 +962,7 @@ class Workload:
                 value = take("arm", "kind arm on p50_ms p99_ms delivery_rps")
                 equal([value["arm"], value["on"]], [arm, ORDER[arm]])
                 yield from self.delivery(arm)
-            take(
-                "provisional_statistics",
-                (
-                    "kind on off p99_delta_ms throughput_loss "
-                    "latency_within_limit throughput_within_limit "
-                    "paired_p99_differences_ms"
-                ),
-            )
+            take("provisional_statistics", STATISTICS)
             equal(
                 take("triggers_restored", "kind verified"),
                 dict(kind="triggers_restored", verified=True),

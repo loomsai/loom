@@ -55,7 +55,7 @@ test("only the function name the server reads is kept from a hunk's context", ()
     ['TOKEN="ghp_abcdefghijklmnopqrstuvwx" + f(x)', "f"],
     ["Password: S3cretValue (staging)", ""],
     ["Deploy with token ghp_0123456789abcdefghijABCDEFGHIJ0123 (rotate monthly)", ""],
-    ["key AKIA" + "IOSFODNN7EXAMPLE (prod)", ""],
+    [["key AKIA", "IOSFODNN7EXAMPLE (prod)"].join(""), ""],
     ["const handler = function handler(req)", "handler"],
     ["public: Foo(int x)", "Foo"],
     ["  private: static Bar* make(int)", "make"],

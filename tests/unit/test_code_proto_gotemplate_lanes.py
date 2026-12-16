@@ -303,6 +303,22 @@ def test_span_chunks_units_header_leftovers_and_oversize() -> None:
     assert pieces[0].start_line == 16 and pieces[-1].end_line == 32
 
 
+def test_span_chunks_cuts_on_the_unit_kinds_only() -> None:
+    pf = _proto()
+    # the rpcs are functions inside the service: they become the units, and the service
+    # block's other lines are a leftover
+    chunks = span_chunks(pf, 6000, unit_kinds=frozenset({"function"}))
+    functions = [c for c in chunks if c.kind == "function"]
+    assert [c.scope.rsplit("::", 1)[-1] for c in functions] == [
+        "InstanceService.GetInstance",
+        "InstanceService.Watch",
+    ]
+    assert all(len(c.symbol_ids) == 1 for c in functions)
+    assert not any(c.scope.endswith(("::Instance", "::InstanceService")) for c in chunks)
+    # no kinds named: every symbol that no other encloses is a unit, as before
+    assert span_chunks(pf, 6000) == span_chunks(pf, 6000, unit_kinds=None)
+
+
 def test_span_chunks_template_comment_block_rides_the_define() -> None:
     pf = gt.parse_gotemplate("charts/c/templates/_helpers.tpl", HELPERS)
     chunks = span_chunks(pf, 6000, **gt.CHUNK_OPTIONS)

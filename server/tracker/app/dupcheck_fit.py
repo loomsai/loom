@@ -24,6 +24,7 @@ from typing import Any
 
 from server.code.app.reads import CodeIndexReads
 from server.llm import customer
+from server.observability import degradations
 from server.settings import settings
 from server.tracker.api.models import TrackerDuplicateCheckInput
 from server.tracker.domain import dupcheck as dc
@@ -114,6 +115,7 @@ async def stored_fit(repo: Any, org: str, ns: str) -> dict[str, Any] | None:
                 return fit
         return None
     except Exception as e:  # noqa: BLE001 — a missing fit is an uncalibrated answer
+        degradations.partial("tracker", "dupcheck_fit_unread", e)
         logger.info("dupcheck_fit: state read failed for %s/%s: %s", org, ns, e)
         return None
 

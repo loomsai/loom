@@ -13,7 +13,15 @@ import type { PathResponse, TaxonomyEntry } from "../../api";
 import { EmptyState } from "../../components/EmptyState";
 import { Chip, LoadingSkeleton } from "../../components/ui";
 import { Skeleton } from "../../components/Skeleton";
-import { relationLabel, shorten, type Selection, type VisibleTree, type WalkModel, type XNode } from "./model";
+import {
+  edgeSource,
+  relationLabel,
+  shorten,
+  type Selection,
+  type VisibleTree,
+  type WalkModel,
+  type XNode,
+} from "./model";
 import { DirectionIcon, directionWord } from "./Direction";
 
 /**
@@ -314,7 +322,7 @@ const GraphNode = memo(function GraphNode({
       {/* the hit target: never smaller than 12 px, whatever the node's size */}
       <circle r={Math.max(12, n.r + 4)} fill="transparent" />
       {pinned && (
-        <circle r={n.r + 4} fill="none" stroke="var(--color-accent)" strokeWidth={1.5} strokeDasharray="3 2" />
+        <circle r={n.r + 4} fill="none" stroke="var(--color-text-muted)" strokeWidth={1.5} strokeDasharray="3 2" />
       )}
       <circle
         className="graph-dot"
@@ -495,7 +503,8 @@ export function Canvas({
     const target = selectedEntity ?? selectedEdge?.child ?? null;
     if (!target) return null;
     const n = byEntity.get(target);
-    return n && n.id !== "s" ? new Set<string>(n.path) : null;
+    // The root stands for every spelling of the seed a path can start at.
+    return n && n.id !== "s" ? new Set<string>([placed.seed.entity, ...n.path.slice(1)]) : null;
   }, [selectedEntity, selectedEdge, placed, byEntity]);
 
   // ---- Hover: attributes on the DOM, never state.
@@ -521,7 +530,7 @@ export function Canvas({
         const py = (box.height - H * scale) / 2 + (isEdge ? (n.y + parent.y) / 2 : n.y) * scale;
         const above = py > 48;
         readout.textContent = isEdge
-          ? `${shorten(parent.entity, 24)} — ${shorten(n.entity, 24)} · ${edgeText(n, typed)}${window_(n) ? ` · ${window_(n)}` : ""}`
+          ? `${shorten(edgeSource(n) ?? parent.entity, 24)} — ${shorten(n.entity, 24)} · ${edgeText(n, typed)}${window_(n) ? ` · ${window_(n)}` : ""}`
           : `${n.entity} · hop ${n.hop} · ${edgeText(n, typed)}${hasCommunities ? ` · ${communityLabel(n.community_id)}` : ""}`;
         readout.style.left = `${Math.round(px)}px`;
         readout.style.top = `${Math.round(above ? py - (isEdge ? 0 : n.r * scale) - 8 : py + (isEdge ? 0 : n.r * scale) + 8)}px`;
@@ -529,7 +538,7 @@ export function Canvas({
         readout.hidden = false;
       }
       const ids: string[] = ['[data-id="s"]'];
-      for (const e of n.path) {
+      for (const e of n.path.slice(1)) {
         const m = byEntity.get(e);
         if (m && m.id !== "s") ids.push(`[data-id="${m.id}"]`, `[data-id="e${m.id}"]`);
       }
@@ -785,7 +794,7 @@ export function Canvas({
               <circle
                 r={placed.seed.r + 4}
                 fill="none"
-                stroke="var(--color-accent)"
+                stroke="var(--color-text-muted)"
                 strokeWidth={1.5}
                 strokeDasharray="3 2"
               />

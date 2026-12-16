@@ -2,7 +2,9 @@ package loom
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -25,8 +27,11 @@ const (
 // CodeInvalidResponse is the Code of an Error for a 2xx answer whose body is not JSON.
 const CodeInvalidResponse = "INVALID_RESPONSE"
 
-// Error is a non-2xx answer from the server, or a 2xx answer that is not JSON.
+// Error is a server refusal, an invalid response, or a network failure (Status 0).
 // Match on Code, never on Message: the code is the contract.
+// For a request that got no answer, Message and the *url.Error under the Error name
+// the request address by scheme, host, port and path, without user information,
+// query or fragment.
 type Error struct {
 	// Op is the operation called, like "memory.get".
 	Op     string
@@ -34,13 +39,86 @@ type Error struct {
 	// Code is the server's detail.code, like "RESOURCE_NOT_FOUND" or "RATE_LIMITED".
 	Code    string
 	Message string
-	// Category and Retryable come from the server's detail, else from the HTTP status.
-	Category  Category
+	// Category comes from detail, else from a known permanent code or HTTP status.
+	Category Category
+	// Retryable is false for uncertain writes whose automatic key cannot be reused by the caller.
 	Retryable bool
 	// RetryAfter is how long to wait before resending; zero when the server named no wait.
 	RetryAfter time.Duration
 	// RequestID is the server's X-Request-Id; quote it in a bug report.
-	RequestID string
+	RequestID      string
+	cause          error
+	retryHint      *time.Duration
+	retryableNamed bool
+	redirected     bool
+	authTerminal   bool
+	authFailure    bool
+	authForget     bool
+	authUnspent    bool
+}
+
+// Unwrap returns the transport or response-read error when available.
+// A suppressed transport replay can replace the original peer failure.
+// The *url.Error under a network failure names the request address by scheme, host,
+// port and path.
+func (e *Error) Unwrap() error { return e.cause }
+
+// serverURLPlaceholder stands in an error for an address that cannot be shown by
+// scheme, host, port and path.
+const serverURLPlaceholder = "<server-url>"
+
+// errBaseURL is returned by a call on a client whose address is no http(s) URL with a
+// host. It names the option and holds no part of the address.
+var errBaseURL = errors.New("loom: Config.BaseURL (or LOOM_BASE_URL) must be an http(s) URL with a host")
+
+// shownAddress returns raw as scheme, host, port and path: without user information,
+// query or fragment, and with the path escaped as given. It returns
+// serverURLPlaceholder for an address that does not parse, that has no host, or that
+// holds an "@" once its user information is cut, where what stands before the "@"
+// cannot be told from a path.
+func shownAddress(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return serverURLPlaceholder
+	}
+	u.User = nil
+	if strings.Contains(u.String(), "@") {
+		return serverURLPlaceholder
+	}
+	u.RawQuery, u.ForceQuery, u.Fragment, u.RawFragment = "", false, "", ""
+	return u.String()
+}
+
+// locationHeaderReason is how the HTTP client's reason starts for a redirect whose
+// Location header it cannot parse.
+const locationHeaderReason = "failed to parse Location header "
+
+// errLocationHeader is the reason shown for such a redirect. It holds no part of the
+// header.
+var errLocationHeader = errors.New("failed to parse Location header of a redirect")
+
+// shownRequestError returns a copy of a *url.Error whose URL is shown by shownAddress,
+// and any other error as given. The copy keeps Op and Err, so Unwrap, Timeout,
+// errors.Is and errors.As answer as on the original, which belongs to the HTTP client.
+// The one reason it does not keep is the HTTP client's for a Location header it cannot
+// parse: errLocationHeader stands for it, and no error is under either.
+func shownRequestError(err error) error {
+	failure, ok := err.(*url.Error)
+	if !ok {
+		return err
+	}
+	shown := *failure
+	shown.URL = shownAddress(failure.URL)
+	if strings.HasPrefix(failure.Err.Error(), locationHeaderReason) {
+		shown.Err = errLocationHeader
+	}
+	return &shown
+}
+
+func networkError(op, requestID string, cause error) *Error {
+	return &Error{Op: op, Code: "NETWORK", Message: cause.Error(),
+		Category: CategoryDependency, Retryable: failedDial(cause),
+		RequestID: requestID, cause: cause}
 }
 
 func (e *Error) Error() string {
@@ -84,21 +162,41 @@ func errorFromResponse(op string, status int, body []byte, requestID, retryAfter
 		e.Message = fmt.Sprintf("HTTP %d", status)
 	}
 	e.Category, e.Retryable = classByStatus(status)
+	if category, permanent := permanentErrorCategory(e.Code); permanent {
+		e.Category, e.Retryable = category, false
+	}
 	if c := Category(detail.Category); isCategory(c) {
 		e.Category = c
 	}
 	if detail.Retryable != nil {
 		e.Retryable = *detail.Retryable
+		e.retryableNamed = true
 	}
-	switch {
-	case detail.RetryAfterS != nil:
-		e.RetryAfter = seconds(*detail.RetryAfterS)
-	case retryAfter != "":
-		if s, err := strconv.ParseFloat(strings.TrimSpace(retryAfter), 64); err == nil {
-			e.RetryAfter = seconds(s)
-		}
+	raw := retryAfter
+	if raw == "" && detail.RetryAfterS != nil {
+		raw = strconv.FormatFloat(*detail.RetryAfterS, 'g', -1, 64)
+	}
+	if delay, ok := parseRetryAfter(raw, time.Now()); ok {
+		e.RetryAfter = delay
+		e.retryHint = &delay
 	}
 	return e
+}
+
+func permanentErrorCategory(code string) (Category, bool) {
+	switch code {
+	case "ANALYSIS_UNAVAILABLE", "ASSISTANT_UNAVAILABLE", "CODED_WIDTH_MISMATCH",
+		"GATEWAY_REQUIRED", "TENANCY_REFUSED", "SCHEMA_PENDING", "SESSION_PROTECTION_REQUIRED",
+		"OVERRIDE_NOT_STORED", "INTEGRATION_NOT_CONFIGURED", "MODEL_CALLS_DISABLED",
+		"NO_SIGNING_KEY", "NO_CELL", "NO_OPERATOR_CREDENTIAL", "ADMINISTRATION_UNPROVISIONED",
+		"CELL_NOT_READY":
+		return CategoryConfiguration, true
+	case "MODEL_CALL_UNATTRIBUTED":
+		return CategoryInternal, true
+	case "PUBLICATION_PENDING":
+		return CategoryDependency, true
+	}
+	return "", false
 }
 
 // classByStatus is the server's own rule for an error whose body names no category,
@@ -124,13 +222,6 @@ func isCategory(c Category) bool {
 		return true
 	}
 	return false
-}
-
-func seconds(s float64) time.Duration {
-	if s <= 0 {
-		return 0
-	}
-	return time.Duration(s * float64(time.Second))
 }
 
 // snippet returns at most n bytes of b as text, cut on a rune boundary.

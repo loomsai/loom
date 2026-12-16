@@ -18,10 +18,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import math
 import mimetypes
 import re
-import time
-from collections import OrderedDict
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -29,6 +28,7 @@ from typing import Any
 from starlette.responses import Response
 
 from server.core.datetimes import naive_utc_now
+from server.core.ttl_cache import TtlCache
 from server.settings import settings
 
 log = logging.getLogger(__name__)
@@ -44,15 +44,19 @@ _REPUBLISH_S = 12 * 3600.0
 # Vite's `[name]-[hash].[ext]`: the hash makes the name a version.
 _HASHED = re.compile(r"-[A-Za-z0-9_-]{8,}\.[A-Za-z0-9]+$")
 _MAX_NAME_CHARS = 255  # not a setting: a file system's longest file name
-# Fetched bodies, by path (content-addressed, so never stale).
-_CACHE: OrderedDict[str, tuple[str, bytes]] = OrderedDict()
+# Fetched bodies, by path (content-addressed, so never stale), up to _CACHE_MAX_BYTES.
 _CACHE_MAX_BYTES = 32 * 1024 * 1024
-_cache_bytes = 0
-# Paths the table did not have, with when to ask again: a probe of random names
+_CACHE: TtlCache[str, tuple[str, bytes]] = TtlCache(
+    math.inf,
+    name="storage.frontend_assets",
+    maxsize=100_000,
+    weigh=lambda entry: len(entry[1]),
+    maxweight=_CACHE_MAX_BYTES,
+)
+# Paths the table did not have, asked again after _MISS_TTL_S: a probe of random names
 # costs one read per name a minute, not one per request.
-_MISSES: OrderedDict[str, float] = OrderedDict()
 _MISS_TTL_S = 60.0
-_MISSES_MAX = 1024
+_MISSES: TtlCache[str, bool] = TtlCache(_MISS_TTL_S, name="storage.frontend_misses", maxsize=1024)
 _table_missing_warned = False
 
 
@@ -174,39 +178,13 @@ async def publish_loop(
         await asyncio.sleep(_REPUBLISH_S)
 
 
-def _remember(path: str, entry: tuple[str, bytes]) -> None:
-    global _cache_bytes
-    _CACHE[path] = entry
-    _cache_bytes += len(entry[1])
-    while _cache_bytes > _CACHE_MAX_BYTES and _CACHE:
-        _, (_, old) = _CACHE.popitem(last=False)
-        _cache_bytes -= len(old)
-
-
-def _missed_recently(path: str) -> bool:
-    until = _MISSES.get(path)
-    if until is None:
-        return False
-    if time.monotonic() < until:
-        return True
-    del _MISSES[path]
-    return False
-
-
-def _remember_miss(path: str) -> None:
-    _MISSES[path] = time.monotonic() + _MISS_TTL_S
-    _MISSES.move_to_end(path)
-    while len(_MISSES) > _MISSES_MAX:
-        _MISSES.popitem(last=False)
-
-
 async def fetch(path: str, *, ch: Any = None) -> tuple[str, bytes] | None:
     """`(content_type, body)` of a bundle file another build published, or None.
     Only a content-hashed name is looked up: no other name is another build's."""
-    if path in _CACHE:
-        _CACHE.move_to_end(path)
-        return _CACHE[path]
-    if not is_hashed_asset(path) or ".." in path.split("/") or _missed_recently(path):
+    cached = _CACHE.get(path)
+    if cached is not None:
+        return cached
+    if not is_hashed_asset(path) or ".." in path.split("/") or path in _MISSES:
         return None
     from server.core.ch import get_client, set_query_tag
 
@@ -222,10 +200,10 @@ async def fetch(path: str, *, ch: Any = None) -> tuple[str, bytes] | None:
         _warn_table_missing(e)
         body = b""
     if not body:
-        _remember_miss(path)
+        _MISSES.put(path, True)
         return None
     entry = (content_type_for(path), body)
-    _remember(path, entry)
+    _CACHE.put(path, entry)
     return entry
 
 
@@ -250,8 +228,7 @@ def cache_control_for(path: str) -> str:
 
 def cache_clear() -> None:
     """Test hook."""
-    global _cache_bytes, _table_missing_warned
+    global _table_missing_warned
     _CACHE.clear()
     _MISSES.clear()
-    _cache_bytes = 0
     _table_missing_warned = False

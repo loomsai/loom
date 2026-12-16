@@ -9,8 +9,8 @@ import { heat, pct, trendGlyph, type Board as BoardModel, type BoardRow } from "
  * Board — the component × severity heat table. One `grid` with roving focus: the arrow
  * keys move between cells, Home/End along a row, PageUp/PageDown between rows' first
  * cells, ↵ or Space selects the focused cell (or clears it when it is selected). A cell
- * shows its open count and, smaller, the untested share; its heat is one hue mixed into
- * the surface by `color-mix` so the tail of ones and twos stays legible against a 236.
+ * shows its open count and, smaller, the untested share; its heat is one hue at an alpha
+ * over the surface so the tail of ones and twos stays legible against a 236.
  * The row header carries the component, its open total, and — when the `test_gaps`
  * snapshot names it — the gap ratio and a trend arrow, with a tooltip that spells the
  * numbers out.
@@ -40,14 +40,12 @@ export interface BoardProps {
   daysLabel: string;
 }
 
-const HEAT_STYLE = (share: number): CSSProperties => ({
-  // One hue, one token: the cell's ground is `--color-warn` mixed into the
-  // surface by the cell's share of the largest count (8–72 %).
-  background:
-    share > 0
-      ? `color-mix(in oklab, var(--color-warn) ${Math.round(8 + share * 64)}%, var(--color-surface))`
-      : "var(--color-surface)",
-});
+const HEAT_STYLE = (share: number): CSSProperties => {
+  if (share <= 0) return {};
+  // One hue, one token: `--color-warn` at an alpha of the cell's share of the largest count
+  // (8–72 %), over the board's surface.
+  return { background: `color-mix(in oklab, var(--color-warn) ${Math.round(8 + share * 64)}%, transparent)` };
+};
 
 /** The cell's DOM id: component and severity joined by a separator no
  *  component name carries (attribute values cannot hold a NUL). */

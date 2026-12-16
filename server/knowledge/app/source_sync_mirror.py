@@ -25,21 +25,27 @@ calls are attributed to the mirror."""
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import dataclasses
 import functools
 import time
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from server.clients import gdrive
 from server.clients._checked_access import Credential
 from server.code.app.index.pass_budget import PassBudget
 from server.core.ch import sequential_reads
 from server.core.pg_lease import PublicationPending
-from server.knowledge.app import mirrors, private_sync
+from server.knowledge.app import (
+    document_effects,
+    document_gate,
+    mirrors,
+    private_sync,
+    source_claims,
+)
 from server.knowledge.app import source_gdrive_items as gdrive_items
 from server.knowledge.app import source_sync as sync
+from server.knowledge.app.document_effects import WriteContext
 from server.knowledge.domain import access_list
 from server.knowledge.domain.sources import (
     KnowledgeSource,
@@ -64,6 +70,18 @@ _HELD_BACK = {
 }
 # List rewrites read and written in one round trip each.
 _REWRITE_BATCH = 100  # not a setting: a bound on one statement's size
+_ROUTE = "knowledge.source.sync"
+# Why a changed list was left as it was for the next turn to write.
+_Unwritten = Literal["not_ours", "busy"]
+_UNWRITTEN: dict[_Unwritten, str] = {
+    "not_ours": "permissions: a stored copy is not this source's to write",
+    "busy": "permissions: another write held a stored copy; its list is written next turn",
+}
+
+
+def unwritten_note(unwritten: set[_Unwritten]) -> str:
+    """What a turn records for the lists `_write_lists` left as they were."""
+    return "; ".join(_UNWRITTEN[reason] for reason in sorted(unwritten))
 
 
 async def turn(src: KnowledgeSource, state: dict[str, str], run: sync.Pass) -> sync.TurnResult:
@@ -242,9 +260,9 @@ async def _refresh_lists(
 ) -> tuple[bool, str | None]:
     """Rewrite each stored copy's list to the store's, in the order given, compared
     with the one the storage authority holds and written a batch at a time. Whether
-    every changed list was written (a copy not this source's keeps its own), and the
-    first copy whose list the lists' half of the share left unread, None when there was
-    none."""
+    every changed list was written (a copy not this source's keeps its own, and one
+    another write held keeps its old one for the next turn), and the first copy whose
+    list the lists' half of the share left unread, None when there was none."""
     all_written = True
     stopped_at: str | None = None
     # Half of what is left of the leg, so the new and changed files still get time.
@@ -281,9 +299,9 @@ async def _refresh_lists(
         except _Refused:
             await _write_lists(src, changed)  # what was read is written all the same
             raise
-        if not await _write_lists(src, changed):
+        if unwritten := await _write_lists(src, changed):
             # A listing must not vouch for a list it could not write; later batches go on.
-            _note(result, "permissions: a stored copy is not this source's to write")
+            _note(result, unwritten_note(unwritten))
             all_written = False
     if stopped_at is not None:
         _note(result, "permissions: the lists go on from a cursor next turn")
@@ -327,39 +345,69 @@ async def _file_access(
     return access_list.from_drive_permissions(f.get("permissions"))
 
 
-async def _write_lists(src: KnowledgeSource, lists: dict[str, access_list.AccessList]) -> bool:
+async def _write_lists(
+    src: KnowledgeSource, lists: dict[str, access_list.AccessList]
+) -> set[_Unwritten]:
     """Write each stored document's new list as a new row with everything else as it
-    was: its chunks are kept, so nothing is embedded again. False when a document is
-    no longer this source's (a guard: this turn is its addresses' only writer), so its
-    list stays as it was."""
+    was: its chunks are kept, so nothing is embedded again. The rows are read and
+    written under the documents' claims, held together. Answers why some lists stay
+    as they were for the next turn to write, none when every one was written:
+    `not_ours` when a document is no longer this source's (a guard: this turn is its
+    addresses' only writer), `busy` when another write held a document's claim."""
+    # not served: a write's prior row; the write serves no text
     if not lists:
-        return True
+        return set()
     if len(lists) > _REWRITE_BATCH:
         items = list(lists.items())
-        complete = True
+        unwritten: set[_Unwritten] = set()
         for start in range(0, len(items), _REWRITE_BATCH):
-            complete = (
-                await _write_lists(src, dict(items[start : start + _REWRITE_BATCH])) and complete
-            )
-        return complete
+            unwritten |= await _write_lists(src, dict(items[start : start + _REWRITE_BATCH]))
+        return unwritten
     pass_context.check_stop()
-    with sequential_reads():  # a replica behind the last write would carry old content
-        found = await documents.get_many_by_uris(src.org, src.mirror, list(lists))
-    docs = [d for d in found if sync.ours(src, d)]
-    if docs:
-        await sync.require_current(src)
-        rows = [
-            documents.build_document_row(
-                d,
-                version=documents.version_past(d.version),
-                access_json=access_list.to_json(lists[d.source_uri]),
+    async with source_claims.claim_sources(src.org, src.mirror, list(lists)) as held:
+        if not held:
+            return {"busy"}
+        with sequential_reads():  # a replica behind the last write would carry old content
+            found = await documents.get_many_by_uris(src.org, src.mirror, list(lists))
+        docs = [d for d in found if sync.ours(src, d)]
+        if docs:
+            await _rewrite_lists(src, docs, lists)
+    return set() if len(docs) == len(found) else {"not_ours"}
+
+
+async def _rewrite_lists(
+    src: KnowledgeSource,
+    docs: list[documents.DocumentRow],
+    lists: dict[str, access_list.AccessList],
+) -> None:
+    """Each of `docs` again with its new list, over itself, in one commit, and their
+    effects once the rows are in."""
+    await sync.require_current(src)
+    rows = [
+        documents.build_document_row(
+            d,
+            version=documents.version_past(d.version),
+            access_json=access_list.to_json(lists[d.source_uri]),
+        )
+        for d in docs
+    ]
+    # Each row holds its head's title and text, so the read admits every one.
+    admission = await document_gate.admit(
+        src.org, src.mirror, [(str(r["source_uri"]), str(r["content_sha256"])) for r in rows]
+    )
+    async with sync.publication_guard(src):
+        try:
+            await documents.insert_many(
+                rows, admission=admission, over={d.source_uri: d.version for d in docs}
             )
-            for d in docs
+        except PublicationPending:  # committed; the worker publishes it
+            return
+    await document_effects.after_publish_many(
+        [
+            WriteContext.stored(r, route=_ROUTE, actor=str(r["actor"]), prior=d)
+            for r, d in zip(rows, docs, strict=True)
         ]
-        async with sync.publication_guard(src):
-            with contextlib.suppress(PublicationPending):  # committed; the worker publishes it
-                await documents.insert_many(rows, over={d.source_uri: d.version for d in docs})
-    return len(docs) == len(found)
+    )
 
 
-__all__ = ["PERMISSIONS_PACE_S", "turn"]
+__all__ = ["PERMISSIONS_PACE_S", "turn", "unwritten_note"]

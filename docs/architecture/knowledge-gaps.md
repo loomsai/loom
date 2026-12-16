@@ -38,6 +38,14 @@ No miss is recorded:
   `single-user`), or for a request without a token, since a gap needs several askers;
 - by a search another op runs on a caller's behalf: only the op the caller invoked records
   one;
+- by a request marked as touching a mirror, or by a call made inside one
+  (`request_work.mirror_marked()` and `public_diagnostics()`, read first in `record_miss`):
+  nothing such a request writes outside the mirror depends on what the mirror holds
+  ([document sources: the mirror](document-sources.md#the-mirror)), and a miss is judged
+  on the answer. With auth on, a `knowledge.search` or `loom_search` over a namespace with
+  an active `mirrored` source, a `loom_search` whose live leg ran, and a search the
+  assistant runs for an answer in such a namespace record none, so gaps there form from
+  the `memory.search` calls a caller invokes. A mark that cannot be read records none;
 - for an agent sign-up's service account (registry `kind = 'agent'`), which stands for no
   person;
 - for a later page (a call with a `page` handle);
@@ -53,8 +61,8 @@ No miss is recorded:
 
 A miss is one of these, with no field set that narrows the search to part of the namespace
 (`_HARD_FILTERS` beside the `memory.search` and `knowledge.search` handlers; for
-`loom_search`, its `tags`; a value a namespace's retrieval defaults filled, and soft tags
-such as a `role`'s, do not count):
+`loom_search`, its `tags`, `since` and `until`; a value a namespace's retrieval defaults
+filled, and soft tags such as a `role`'s, do not count):
 
 - `memory.search` that abstained or answered with `retrieval_risk` `high` or `abstain`,
   under a token that reads the whole namespace, and not degraded, not with writes waiting
@@ -69,8 +77,8 @@ such as a `role`'s, do not count):
   scope's repository namespace) and whose other sections (knowledge, profile,
   conversations) came back empty, with no memory, knowledge or conversations leg failed (a
   failed profile or tracker leg reads as empty), no tracker verdict, no namespace skipped,
-  no `tags` and nothing withheld because an answer led (`withheld` reason
-  `home_fact_leads` or `tracker_verdict_leads`), no section degraded, waiting on
+  no `tags`, `since` or `until` and nothing withheld because an answer led (`withheld`
+  reason `home_fact_leads` or `tracker_verdict_leads`), no section degraded, waiting on
   extraction or with hits dropped, under a token that reads the whole namespace. Its own
   memory and knowledge searches record nothing, so a question knowledge answers is not a
   gap because memory abstained.
@@ -98,6 +106,14 @@ another user's row or document would outlive that user's erasure in someone else
 The recordings in flight per process are bounded by `knowledge_gaps_max_in_flight`; past
 it a miss is dropped and counted.
 
+**The rule mark.** Every row is written with `recorded_rule` 1 (`RECORDED_RULE_MIRROR` in
+`server/knowledge/domain/gaps.py`): its build records no miss for a request that read a
+mirror, so the row does not depend on what a mirror held for its asker. A row written
+without the column reads 0. The gap build, `knowledge.gaps.list` and
+`knowledge.gaps.draft` do not read the mark. The curator's question walk does: in a
+namespace with a mirrored source it counts a person only through a marked row
+([questions in a mirrored namespace](curator.md#questions-in-a-mirrored-namespace)).
+
 **The erasure fence.** A miss is inserted after the response, so a user erasure could run
 between the search and the insert. The recording reads `ledger_reads.unfinished_reaching`
 before the insert and records nothing when an erasure that reaches the miss (the
@@ -117,6 +133,27 @@ for up to `knowledge_gaps_max_namespaces` namespaces with misses in the window o
 build that still holds a gap; a namespace left with neither gets one empty build and then
 drops out. A restart runs a pass at once only when no build is newer than
 `knowledge_gaps_interval_seconds`.
+
+**Order.** A namespace qualifies when it has something to build: at least
+`knowledge_gaps_min_askers` distinct askers in the window, or a live build that holds a gap.
+The others can only build empty, so they take the slots the qualifying namespaces leave.
+Within each of the two, the namespaces of an org with model calls off come after the other
+orgs': until its first hold, each with groups to embed would take a front slot. Within each
+of those, the pass takes the namespaces that never had a turn first, the most asked of them
+first, then the ones whose latest turn is oldest, so a namespace built today waits behind
+every one built before it and, when more than the cap qualify, each still gets a turn.
+Under the cap the pass still reaches an org with model calls off, for the consent step and
+the empty builds, which call no model.
+
+**Turns.** A turn is a finished build or a model-call hold that outlasts a wait: model calls
+off for the org, or the inference gateway refusing the embed for the call's identity (an
+agent over its budget, an agent not allowed). A hold keeps the namespace's last build and
+records a `held` row, which no reader serves.
+
+**The front slot.** A namespace that keeps its last build for another reason writes no
+marker and no `held` row, so it takes a slot at the front again on the next pass: over its
+cost cap, its consent or the call's identity unreadable, the gateway asking the call to
+wait, its build failed, or an erasure raced it.
 
 **Consent first.** It re-reads the namespace's capture level uncached
 (`capture_consent.level_uncached`). A level that cannot be read skips the namespace, with
@@ -151,18 +188,30 @@ its groups'. It writes the result as a new build in `loom.knowledge_gaps`:
 | `org`, `namespace`  | The namespace the misses were recorded under (no user: a gap is counts).    |
 | `build`, `built_at` | The pass that wrote it; a row with an empty `gap_id` is the build's marker. |
 | `gap_id`            | A hash of the org, the namespace and the gap's most asked query.            |
+| `gap_id` = `held`   | A turn a model-call hold kept from building: no query, asker or count.      |
 | `head`, `samples`   | The most asked normalised query, and others merged into it.                 |
 | `askers`, `asks`    | How many distinct askers, and how many times.                               |
 | `last_at`           | The day it was last asked.                                                  |
 
 **Builds.** Every build writes its gaps, then a marker row, and readers take the latest
 build that has its marker, so a build with no gap left still replaces the last one. Builds
-expire after 7 days, and `knowledge.gaps.list` ignores a build whose marker is older, so
-an old one is never served when passes stop. The interval (at most 3 days) and the pass
-deadline (at most 6 hours) are capped so that two of each, the wait a restart can add,
-fit in a build's life. A namespace whose build fails (past the ClickHouse client's and the
-embedder's own retries), or that a pass cut short never reached, keeps its last build
-until a later pass, and its list is empty if that build expires first; the pass does not
+expire after 7 days, and `knowledge.gaps.list` ignores a build whose marker is older, so an
+old one is never served when passes stop. The interval (at most 3 days) and the pass
+deadline (at most 6 hours) are capped so that two of each, the wait a restart can add, fit
+in a build's life. That holds while one pass reaches every namespace that qualifies. When
+more qualify than `knowledge_gaps_max_namespaces`, a qualifying namespace is rebuilt once
+every ceil(qualifying / cap) passes, and each pass starts an interval after the last one
+ended, so its build is sure to outlive the wait while ceil(qualifying / cap) + 1 of each fit
+in 7 days. At the defaults (a cap of 500, a daily interval and a one-hour deadline) that is
+2,500 qualifying namespaces, and at the 3-day interval no more than the cap. Past that count
+a build can expire before its next turn (a restart adds an interval), and once
+ceil(qualifying / cap) intervals alone reach 7 days (past 3,000 at the defaults), every
+namespace lists no gaps for part of each round. The pass's outcome (on its
+`loom.worker_status` row and at `GET /v1/admin/workers.status`) counts in `waiting` the
+qualifying namespaces past the cap that it left for a later pass. A namespace whose build
+fails (past the ClickHouse client's and the embedder's own retries), or that a pass cut
+short never reached, keeps its last build until a later pass, which takes it before the
+namespaces built since, and its list is empty if that build expires first; the pass does not
 try it again, since a retry would embed every head again.
 
 **The pass's erasure fence.** A pass whose read raced an erasure's delete could write
@@ -175,7 +224,9 @@ fails, and its resume clears them; a user erasure's census does not count this t
 user's counts because a group holds at most `knowledge_gaps_max_askers_per_group` of its
 askers, so the pass cannot tell whether the erased user was among the rest. An admin who
 sees a namespace's gaps go when a user's erasure deletes its builds learns that the user
-asked there in the last 7 days; the threshold does not hide that.
+asked there in the last 7 days; the threshold does not hide that. A `held` row holds no
+query, asker or count, so it is written without the fence; a namespace erasure's census that
+counts it fails the same way, and its resume clears it.
 
 ## The list and the dashboard
 
@@ -188,6 +239,18 @@ off. It lists what users asked, so it does not honour a read-narrowed token
 (`honours_read_scope` in `server/identity/domain/read_scope.py` refuses the
 `knowledge.gaps.` prefix). The Library page shows a gaps tile for a namespace the viewer
 administers, on a deployment that records misses.
+
+`knowledge.gaps.draft` and the curator's [question walk](curator.md#the-question-walk)
+decide whether a gap may still be drafted from through one function (`eligibility` in
+`server/knowledge/app/gap_drafts.py`), so a rule added there holds for both: knowledge
+gaps are on, the asker floor is the one the caller read, the namespace's capture level
+is not `off`, no erasure that may have deleted a question was open at the caller's
+time or has finished since, the gap is in the latest build, and enough distinct people
+still asked one of its questions, counted again from the stored misses. One statement
+counts the askers of each question and, beside them, those with a marked miss.
+`knowledge.gaps.draft` counts every asker. The walk counts the marked ones alone in a
+namespace with a mirrored source (`marked_only`), and answers `older_misses` for a gap
+that reaches the floor only with its other misses.
 
 ## Cost
 
@@ -229,18 +292,31 @@ administers, on a deployment that records misses.
 
 ## Rolling upgrades
 
-An older build's erasure saga does not know `loom.search_misses` or `loom.knowledge_gaps`,
-so neither may gain rows while such a replica serves. While any live replica's schema is
-below the migration that adds them, or no heartbeat in `loom.instances` can be read, no
-miss is recorded, the worker writes nothing and `knowledge.gaps.list` answers 503
+An older build's erasure saga does not know `loom.search_misses` or `loom.knowledge_gaps`.
+While any live replica's schema is below the migration that adds them, or no heartbeat in
+`loom.instances` can be read, no miss is recorded, a `knowledge_gaps` pass that starts
+meanwhile writes nothing and `knowledge.gaps.list` answers 503
 (`every_replica_erases_gaps` in `server/knowledge/app/gaps.py`), as `namespace.guide_set`
 does ([rolling upgrades](rolling-upgrades.md)). The operator turns
 `knowledge_gaps_enabled` on only once every replica runs this build.
 
+A miss recorded by a build without `recorded_rule` reads 0 there, as a row inserted
+without the column does. The curator does not count it in a namespace with a mirrored
+source, so a draft there waits for enough marked misses, and the unmarked ones leave the
+count 7 days after they were recorded. No other reader of the table changes.
+
 Before a rollback to an older build, the operator turns `knowledge_gaps_enabled` off and
 deletes the rows of `loom.search_misses` and `loom.knowledge_gaps`, and runs the same
-delete once more after the first older replica serves, for what this build wrote in
-between.
+delete again for what this build wrote in between. Both writers check the gate once and
+insert later: a miss passes it when it is recorded and is inserted after the answer, as
+late as the shutdown drain, and the worker checks it when a pass starts and inserts each
+namespace's build as it goes. The second delete waits until every process of this build
+has exited and the send bound has passed since the last one exited (`send_bound_s` in
+`server/core/rmt_carry.py`, 80 s by default). Neither insert is guarded, and a miss is a
+waited async insert whose rows stay queued when its query ends early, so elapsed time
+alone does not settle them: the operator also confirms that on every ClickHouse replica
+neither `system.processes` nor `system.asynchronous_inserts` shows an insert into either
+table ([rollback](../operations/upgrades.md#rollback)).
 
 ## Invariants
 
@@ -248,6 +324,10 @@ between.
   form.
 - A miss is recorded only when the operator opted in and the request's capture level is
   not `off`; its asker comes from the token, never the body.
+- A request marked as touching a mirror records no miss, and neither does a call made
+  inside one.
+- A recorded miss carries the mark of that rule. The gap build and the gap list do not
+  read it.
 
 ## Source entry points
 
@@ -255,9 +335,11 @@ between.
 - `server/knowledge/domain/gaps.py` (`normalize_query`, `merge_groups`)
 - `server/knowledge/store/gaps.py`
 - `server/knowledge/workers/knowledge_gaps.py`
+- `server/knowledge/app/gap_drafts.py` (`eligibility`, `handle_gap_draft`)
 
 ## Related
 
 - [Curation loop design](../development/curation-loop-design.md)
+- [Document sources: the mirror](document-sources.md#the-mirror)
 - [Rolling upgrades](rolling-upgrades.md)
 - [Memory architecture: erasure saga](memory-architecture.md#erasure-saga)

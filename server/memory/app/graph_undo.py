@@ -16,7 +16,8 @@ from server.memory.app.projections import (
     finish_interval_repair,
     repair_intervals,
 )
-from server.memory.app.triple_projections import close_dropped_facts, linked_triples
+from server.memory.app.triple_projections import close_dropped_facts, link_rows, linked_triples
+from server.memory.domain import triples_follow_rows as tfr
 from server.memory.domain.graph_quality import (
     canonical_edge_pair,
     is_single_valued_relation,
@@ -33,19 +34,21 @@ async def rows_still_holding(
     return sorted(await graph_holders.rows_holding(org, namespace, list(hashes.items()), ch=ch))
 
 
-async def _held_now(input: Any, ids: list[str], *, ch: Any) -> frozenset[Any]:
-    """What the rows `ids` hold now. Only their own values: another row's claim keeps a
+async def _held_now(
+    input: Any, ids: list[str], *, ch: Any
+) -> tuple[frozenset[Any], list[tfr.RowLink]]:
+    """What the rows `ids` hold now, and the links those values lack for what they
+    carry (`LiveHolders.owed`). Only their own values: another row's claim keeps a
     fact from closing, but never reopens one."""
     linked = await linked_triples(input, ids, ch=ch)
-    held = await graph_holders.stated_by_live_rows(
-        input.org, input.namespace, linked, ch=ch, rows=ids
-    )
+    found = await graph_holders.live_holders(input.org, input.namespace, linked, ch=ch, rows=ids)
+    held = frozenset(found.holders)
     # A row with no links of its value's own (written before row links, or by a build
     # without them): read what its value names of its key's facts.
     held |= await graph_holders.held_by_unlinked_rows(
         input.org, input.namespace, None, ch=ch, rows=ids
     )
-    return held
+    return held, found.owed
 
 
 async def reopen_held_facts(
@@ -58,16 +61,21 @@ async def reopen_held_facts(
     hashes: Mapping[str, str] | None = None,
     facts: frozenset[Any] | None = None,
     adapter_name: str = "row-restore",
+    unheld: frozenset[Any] = frozenset(),
 ) -> None:
     """Open again the facts the rows `ids` hold now, as an assertion made at the restore:
     `restore_id` and `restored_at` name its markers, so a replay restates the same ones.
-    `hashes`: only rows still holding that value; `facts`: only those (a fallback)."""
+    `hashes`: only rows still holding that value; `facts`: only those (a fallback).
+    A fact restated for a row that carries it from a value it was revised from is
+    linked to the value the row holds, before its marker. `unheld`: stored values the
+    markers' interval repair leaves out (`repair_intervals`)."""
     if hashes:
         ids = sorted(i for i in ids if i in hashes)
     asked = ids
     held: frozenset[Any] = frozenset()
+    carried: list[tfr.RowLink] = []
     while ids:
-        held = await _held_now(input, ids, ch=ch)
+        held, carried = await _held_now(input, ids, ch=ch)
         if facts is not None:
             held &= facts
         if not hashes:
@@ -81,6 +89,8 @@ async def reopen_held_facts(
             break
         ids = still
     if ids and held:
+        owed = [c for c in carried if c.memory_id in ids and c.triple in held]
+        await link_rows(input, owed, ch=ch)
         await restate_facts(
             input,
             held,
@@ -88,6 +98,7 @@ async def reopen_held_facts(
             restore_id=restore_id,
             restored_at=restored_at,
             adapter_name=adapter_name,
+            unheld=unheld,
         )
     if hashes and asked:
         # A row revised or retired after the check above ran its own close before these
@@ -101,6 +112,17 @@ async def reopen_held_facts(
             await close_dropped_facts(input, changed, ch=ch)
 
 
+async def _still_unheld(input: Any, unheld: frozenset[Any], *, ch: Any) -> frozenset[Any]:
+    """The values of `unheld` no live row holds now, read after the markers are written.
+    A row retired when the caller read them may hold its value again since (a restore
+    that ran meanwhile, and looked before the markers landed): its value then takes
+    part in the repair, and ends what is restated here."""
+    if not unheld:
+        return unheld
+    found = await graph_holders.live_holders(input.org, input.namespace, sorted(unheld), ch=ch)
+    return unheld - frozenset(found.holders)
+
+
 async def restate_facts(
     input: Any,
     held: frozenset[Any],
@@ -109,6 +131,7 @@ async def restate_facts(
     restore_id: str,
     restored_at: datetime,
     adapter_name: str = "row-restore",
+    unheld: frozenset[Any] = frozenset(),
 ) -> None:
     """Write the markers for the facts `held`, stated again at `restored_at`, and repair
     them, for `reopen_held_facts`."""
@@ -219,7 +242,15 @@ async def restate_facts(
     ]
     try:
         # The closes this restates against may still be pending mutations.
-        await repair_intervals(input, restated, ch=ch, at=restored_at, on_fly=True)
+        # An Undo names no value to leave out; a fallback names the open ones no row holds.
+        await repair_intervals(
+            input,
+            restated,
+            ch=ch,
+            at=restored_at,
+            on_fly=True,
+            unheld=await _still_unheld(input, unheld, ch=ch),
+        )
     except TriplesRepairFailed as e:
         # Recorded by the caller with this id, for `finish_restated_repair` to finish.
         e.restore_id = restore_id

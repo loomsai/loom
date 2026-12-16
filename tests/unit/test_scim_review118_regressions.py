@@ -85,7 +85,7 @@ def callback(people, monkeypatch):
 
     monkeypatch.setattr(people, "query_all", query_all)
     monkeypatch.setattr(login, "get_client", lambda: people)
-    monkeypatch.setattr(aliases, "_CACHE", {})
+    aliases._CACHE.clear()
     monkeypatch.setattr(aliases, "_GENERATION", {})
     monkeypatch.setattr(settings, "platform_admins", "")
     finish = AsyncMock(return_value=None)

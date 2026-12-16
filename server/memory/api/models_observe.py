@@ -15,14 +15,15 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from server.core.naming import SENTINEL
+from server.memory.api.models_common import IdentityName
 
 
 class ObserveRecordInput(BaseModel):
     org: str
     namespace: str
     agent: str
-    user_id: str = Field(default=SENTINEL)
-    session_id: str = Field(default=SENTINEL)
+    user_id: IdentityName = Field(default=SENTINEL)
+    session_id: IdentityName = Field(default=SENTINEL)
     run_id: str = Field(default=SENTINEL)
 
     # Name of the tool that ran; it picks the observation `kind` by substring match.
@@ -43,7 +44,12 @@ class ObserveRecordInput(BaseModel):
     # The client's own action class (file_read, command_run, …), added as an
     # `action:<type>` tag.
     action_type: str = Field(default="", max_length=64)
-    # Client context (project, repo, event); accepted, not stored.
+    # Client context (project, repo, event); only the call's `duration_ms`, `tool_use_id`,
+    # `agent_id` and `agent_type` are stored, in the row's value. `duration_ms` is whole
+    # milliseconds from 0 to a week; the three ids are strings of 1 to 200 characters.
+    # A key of the wrong kind or size is left out, and every other key is not stored.
+    # A string a blacklist pattern of the namespace matches is refused as the narrative
+    # is: the row keeps the step, with none of the call fields.
     metadata: dict[str, Any] = Field(default_factory=dict)
     # The moment the tool ran, so a capture posted later is dated when it
     # happened. Read only when `observation_date` is absent.
@@ -83,8 +89,8 @@ class ObserveCrystallizeInput(BaseModel):
     org: str
     namespace: str
     agent: str
-    user_id: str = Field(default=SENTINEL)
-    session_id: str = Field(default=SENTINEL)
+    user_id: IdentityName = Field(default=SENTINEL)
+    session_id: IdentityName = Field(default=SENTINEL)
 
     # At most this many pending observations of the session are marked ready, oldest first.
     max_observations: int = Field(default=500, ge=1, le=2000)

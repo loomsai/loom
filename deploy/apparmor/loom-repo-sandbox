@@ -37,7 +37,8 @@ profile loom-repo-sandbox flags=(attach_disconnected,mediate_deleted) {
   umount,
   deny mount,
 
-  # bubblewrap, whoever execs it (the server runs it under prlimit).
+  # bubblewrap, whoever execs it (the server runs it under prlimit, and choom where
+  # it is on PATH).
   /usr/bin/bwrap Cx -> bwrap,
 
   # Host (privileged) processes may send signals to container processes.

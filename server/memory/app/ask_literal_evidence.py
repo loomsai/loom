@@ -26,6 +26,7 @@ from server.identity.domain.read_scope import scope_and
 from server.memory.api.models_search import _MemorySearchHit
 from server.memory.domain.question_literals import question_literals
 from server.memory.domain.sensitivity import without_high
+from server.observability import degradations
 
 log = logging.getLogger(__name__)
 
@@ -104,7 +105,8 @@ def turn_hits(rows: list[dict[str, Any]], ranked: list[Any], *, max_hits: int) -
                     explanation="literal completion",
                 )
             )
-        except Exception:  # noqa: BLE001 — skip a row that won't validate
+        except Exception as exc:  # noqa: BLE001 — skip a row that won't validate
+            degradations.partial("memory.ask", "literal_turns_dropped", exc)
             continue
         if len(out) >= max_hits:
             break
@@ -129,6 +131,7 @@ async def literal_complete(
                 org=org, namespace=ns, literal=lit, limit=max_hits * 2
             )
         except Exception as e:  # noqa: BLE001 — additive, never fatal
+            degradations.partial("memory.ask", "literal_turns_dropped", e)
             log.warning("literal completion failed for %r (fail-open): %s", lit, e)
     # A turn that reads as high still counts as a statement, but its text never
     # becomes a hit or reaches the synthesis prompt.

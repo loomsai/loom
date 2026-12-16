@@ -154,7 +154,7 @@ async def test_invalidate_makes_a_ui_toggle_take_effect(
 async def test_cache_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     """An unbounded map keyed on caller-supplied namespace is a memory leak."""
     monkeypatch.setattr(capture_consent, "_load", _returning(False))
-    monkeypatch.setattr(capture_consent, "_MAX_ENTRIES", 10)
+    monkeypatch.setattr(capture_consent._cache, "_maxsize", 10)
     for i in range(40):
         await capture_consent.resolve("o", f"ns{i}")
     assert len(capture_consent._cache) <= 10
@@ -445,7 +445,7 @@ async def _loom_search_capture_levels_seen(
             seen.append(genai.current_capture_level())
             return type("Out", (), {"text": "{}"})()
 
-    async def _search_leg(inp: Any) -> Any:
+    async def _search_leg(inp: Any, **_: Any) -> Any:
         # HyDE / rewrite / rerank inside the real handler go through this client.
         await llm_client.get_llm_client().complete(system="S", user=inp.query)
         raise RuntimeError("stub leg")  # the tool reports a failed leg and carries on
@@ -464,6 +464,7 @@ async def _loom_search_capture_levels_seen(
 
     monkeypatch.setattr(llm_client, "get_llm_client", lambda: _Client())
     monkeypatch.setattr(mcp_call, "_caller_defaults", _defaults)
+    monkeypatch.setattr("server.transport.mcp_identity.caller_org", lambda auth: "o")
     monkeypatch.setattr("server.auth.fanout.resolve_fanout", _fanout)
     monkeypatch.setattr("server.memory.app.search.handle_memory_search", _search_leg)
     monkeypatch.setattr(

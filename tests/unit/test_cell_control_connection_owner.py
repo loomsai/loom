@@ -204,7 +204,7 @@ async def test_throwing_bind_keeps_raw_cleanup_with_connector(opening):
         raise failure
 
     with pytest.raises(ValueError) as error:
-        await pg._connect_dedicated(bind=bind)
+        await pg.connect_dedicated(bind=bind)
     assert error.value is failure
     assert owner.conn is None
     assert conn.io == [] and conn.closes == 0 and conn.terminations == 1

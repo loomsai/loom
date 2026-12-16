@@ -22,6 +22,7 @@ from server.memory.app import handlers as mem_handlers
 from server.memory.app import restore as _restore_mod
 from server.memory.app import stack as _stack_mod
 from server.memory.app import update as update_mod
+from server.memory.domain.expire_reasons import ANONYMIZED_SHA
 from server.memory.store import MemoryRow, build_memory_version_row, identity_key
 from tests.unit.memory_store import one_holder
 
@@ -83,6 +84,8 @@ class _CH:
 
     async def query_all(self, sql: str, params: Any = None) -> list[dict[str, Any]]:
         assert sequential_reads_active() or "select_sequential_consistency = 1" in sql
+        if "FROM loom.memory_refusals" in sql:
+            return []
         return [self.heads[tuple(k)] for k in params["keys"] if tuple(k) in self.heads]
 
     async def insert(self, table: str, rows: list[dict[str, Any]], **_: Any) -> None:
@@ -216,8 +219,9 @@ async def test_update_by_id_refuses_an_expired_row_unless_revived(
         async def insert(self, table: str, rows: list[dict[str, Any]], **_: Any) -> None:
             self.inserts.append((table, rows))
 
-        async def query_all(self, *_: Any, **__: Any) -> list[dict[str, Any]]:
-            return []
+        async def query_all(self, sql: str, *_: Any, **__: Any) -> list[dict[str, Any]]:
+            # The revision goes in over the head it read: the key's head is that row.
+            return [row.model_dump()] if "PREWHERE (org, namespace" in sql else []
 
         async def execute(self, *_: Any, **__: Any) -> None:
             return None
@@ -336,7 +340,7 @@ def test_the_gate_holds_a_sweep_to_the_namespace_the_admin_token_covers(
     monkeypatch.setattr(authz, "grant_role_for", no_grant)
     # What an admitted call leaves (the restricted-access audit, first-write
     # registration) writes to ClickHouse; the gate's decision is what is tested.
-    monkeypatch.setattr(gates, "_admitted", admitted)
+    monkeypatch.setattr(gates, "admitted", admitted)
     op = next(o for o in ALL_OPERATIONS if o.name == "memory.sweep_expired")
     token = AuthInfo(
         subject="sa:ops",
@@ -372,28 +376,36 @@ def test_there_is_no_age_based_sweep() -> None:
 
 
 @pytest.mark.asyncio
-async def test_expired_candidates_leave_ttl_managed_namespaces_to_their_ttl() -> None:
-    """A version row written in a namespace with `retention_days` is past that
-    namespace's table TTL at birth and the next merge drops it — the live row
-    stays, and a pass that read it would rewrite it in a loop. Both reads skip them."""
+@pytest.mark.parametrize("postgres", [False, True])
+async def test_expired_candidates_leave_ttl_managed_namespaces_to_their_ttl(
+    monkeypatch: pytest.MonkeyPatch, postgres: bool
+) -> None:
+    """Under the ClickHouse authority a version row written in a namespace with
+    `retention_days` is past that namespace's table TTL at birth and the next merge
+    drops it: the live row stays, and a pass that read it would rewrite it in a loop.
+    Both reads skip them. Under the Postgres authority loom.memory has no retention TTL,
+    so every expired row is the sweep's."""
+    from server.core import pg
     from server.memory import store as memory_repo
 
+    monkeypatch.setattr(pg, "enabled", lambda: postgres)
     seen: list[str] = []
 
     class _CH:
         async def query_all(
-            self, sql: str, params: dict[str, Any] | None = None
+            self, sql: str, params: dict[str, Any] | None = None, **_: Any
         ) -> list[dict[str, Any]]:
             seen.append(sql)
             return [{"1": 1}] if "SELECT 1" in sql else []
 
-    await memory_repo.find_expired_candidates(batch_size=5, ch=_CH())
+    await memory_repo.find_expired_candidates(batch_size=5, ch=_CH(), refused=())
     assert len(seen) == 2
+    ttl_managed = (
+        "NOT IN (SELECT org, namespace FROM loom.namespaces FINAL WHERE retention_days > 0)"
+    )
     for sql in seen:
-        assert (
-            "NOT IN (SELECT org, namespace FROM loom.namespaces FINAL WHERE retention_days > 0)"
-            in sql
-        )
+        assert (ttl_managed in sql) is not postgres
+        assert "lock_mode" in sql
 
 
 @pytest.mark.asyncio
@@ -408,7 +420,7 @@ async def test_expired_candidates_probe_before_the_final_read() -> None:
             self.sqls: list[str] = []
 
         async def query_all(
-            self, sql: str, params: dict[str, Any] | None = None
+            self, sql: str, params: dict[str, Any] | None = None, **_: Any
         ) -> list[dict[str, Any]]:
             self.sqls.append(sql)
             if "SELECT 1" in sql:
@@ -418,14 +430,89 @@ async def test_expired_candidates_probe_before_the_final_read() -> None:
             return []
 
     quiet = _ECH(hit=False)
-    assert await memory_repo.find_expired_candidates(batch_size=5, ch=quiet) == []
+    assert await memory_repo.find_expired_candidates(batch_size=5, ch=quiet, refused=()) == []
     assert len(quiet.sqls) == 1 and "SELECT 1" in quiet.sqls[0]
 
     due = _ECH(hit=True)
-    await memory_repo.find_expired_candidates(batch_size=5, ch=due, org_filter="o")
+    await memory_repo.find_expired_candidates(batch_size=5, ch=due, org_filter="o", refused=())
     assert len(due.sqls) == 2
     assert "FINAL" in due.sqls[1] and "expires_at <= now()" in due.sqls[1]
     assert "org = {org_filter:String}" in due.sqls[0]  # the probe keeps the scope
+
+
+@pytest.mark.asyncio
+async def test_the_batch_statement_reads_the_projection_of_its_own_keys() -> None:
+    """The batch statement names its keys before it reads the sixty columns: the keys
+    that hold a qualifying physical row (no FINAL), of their heads the ones still due,
+    oldest first and at most the batch (FINAL), then the projection of those (FINAL).
+    Each level is restricted by the full sort key of the one inside it and repeats the
+    probe's whole predicate, the scope and the refused orgs included."""
+    from server.memory import store as memory_repo
+
+    seen: list[tuple[str, dict[str, Any]]] = []
+
+    class _CH:
+        async def query_all(
+            self, sql: str, params: dict[str, Any] | None = None, **_: Any
+        ) -> list[dict[str, Any]]:
+            seen.append((" ".join(sql.split()), dict(params or {})))
+            return [{"1": 1}] if "SELECT 1" in sql else []
+
+    await memory_repo.find_expired_candidates(
+        batch_size=7, ch=_CH(), org_filter="o", namespace_filter="n", refused=("held",)
+    )
+    (probe, _), (batch, params) = seen
+    due = probe[probe.index("WHERE ") + len("WHERE ") : probe.index(" LIMIT 1")]
+    for term in (
+        "expires_at <= now()",
+        "AND NOT (lock_mode",
+        "org = {org_filter:String}",
+        "namespace = {ns_filter:String}",
+        "org NOT IN {refused:Array(String)}",
+    ):
+        assert due.count(term) == 1, term
+    key = "org, namespace, agent, user_id, session_id, memory_key"
+    holders = f"({key}) IN ( SELECT {key} FROM loom.memory WHERE {due} )"
+    heads = (
+        f"({key}) IN ( SELECT {key} FROM loom.memory FINAL WHERE {holders} AND {due} "
+        "ORDER BY expires_at ASC LIMIT {lim:UInt32} )"
+    )
+    assert batch.endswith(
+        f"FROM loom.memory FINAL WHERE {heads} AND {due} ORDER BY expires_at ASC "
+        "LIMIT {lim:UInt32} SETTINGS select_sequential_consistency = 1"
+    ), batch
+    assert params == {"lim": 7, "org_filter": "o", "ns_filter": "n", "refused": ["held"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("batch_size", "bound"), [(7, 10_000), (10_000, 10_000), (25_000, 25_000)])
+async def test_the_batch_statement_bounds_the_keys_it_hands_the_primary_index(
+    batch_size: int, bound: int
+) -> None:
+    """ClickHouse prepares a subquery's keys for the primary index at a cost that grows
+    faster than their number, so the batch statement lets it do that for at most
+    `_INDEX_SET_MAX_KEYS` of them: past it the keys that hold a qualifying row filter
+    the read of their heads unpruned. The bound never falls below the batch, whose own
+    keys must prune the read of its rows. The probe carries no setting."""
+    from server.memory import store as memory_repo
+    from server.memory.store.sweeps import _INDEX_SET_MAX_KEYS
+
+    assert _INDEX_SET_MAX_KEYS == 10_000
+    sent: list[dict[str, Any] | None] = []
+
+    class _CH:
+        async def query_all(
+            self,
+            sql: str,
+            params: dict[str, Any] | None = None,
+            *,
+            settings: dict[str, Any] | None = None,
+        ) -> list[dict[str, Any]]:
+            sent.append(settings)
+            return [{"1": 1}] if "SELECT 1" in sql else []
+
+    await memory_repo.find_expired_candidates(batch_size=batch_size, ch=_CH(), refused=())
+    assert sent == [None, {"use_index_for_in_with_subqueries_max_values": bound}]
 
 
 class _BatchCH:
@@ -477,6 +564,7 @@ async def test_batched_reemit_reads_and_inserts_once_per_batch(
 
     async def _insert(rows, *, ch=None):
         ch_.inserts.append(rows)
+        return list(rows)
 
     ch_ = ch
     monkeypatch.setattr(embeddings, "insert_embedding_rows", _insert)
@@ -507,15 +595,21 @@ async def test_rows_whose_lock_refuses_their_expiry_are_left_out_before_the_limi
     seen: list[str] = []
 
     class _CH:
-        async def query_all(self, sql: str, params: Any = None) -> list[dict[str, Any]]:
+        async def query_all(self, sql: str, params: Any = None, **_: Any) -> list[dict[str, Any]]:
             seen.append(" ".join(sql.split()))
             return [{"1": 1}] if "SELECT 1" in sql else []
 
-    await memory_repo.find_expired_candidates(batch_size=5, ch=_CH())
+    await memory_repo.find_expired_candidates(batch_size=5, ch=_CH(), refused=())
     assert len(seen) == 2, seen
+    probe, batch = seen
+    assert probe.index("AND NOT (lock_mode") < probe.index("LIMIT")
+    # The batch statement takes its LIMIT twice, on the batch's keys and on their rows:
+    # each read applies the lock rule before its own.
+    *reads, _ = batch.split("LIMIT")
+    assert len(reads) == 2
+    for read in reads:
+        assert "AND NOT (lock_mode" in read
     for sql in seen:
-        cut = sql.index("AND NOT (lock_mode")
-        assert cut < sql.index("LIMIT")
         assert "(lock_until IS NULL OR lock_until > now())" in sql
     # the SQL's refusal table is memory_lock's: read_only refuses every action,
     # no_delete only the tombstone (the default action)
@@ -605,15 +699,16 @@ async def test_expiry_rechecks_every_authoritative_head_before_planning(
         return {identity_key(source): stored}
 
     async def insert(
-        rows: Any, reads: list[MemoryRow], *, ch: Any, exact: bool, on_commit: Any
+        rows: Any, reads: list[MemoryRow], *, ch: Any, exact: bool, on_commit: Any, landed: Any
     ) -> None:
         assert exact
-        check = pg_memory.heads_unchanged({identity_key(r): r for r in reads}, exact=exact)
+        check = pg_memory.heads_unchanged({identity_key(r): r for r in reads})
         for row in rows:
             check(identity_key(row), stored)
         admitted.extend(reads)
         await ch.insert("loom.memory", rows)
         on_commit()
+        await landed()
 
     monkeypatch.setattr(pg, "enabled", lambda: True)
     monkeypatch.setattr(pg_memory, "heads_by_keys", heads)
@@ -771,8 +866,10 @@ def _real_embeddings(
 
     inserted: list[dict[str, Any]] = []
 
-    async def _insert(rows, *, ch=None) -> None:
+    async def _insert(rows, *, ch=None, delivered=False):
+        assert not delivered  # a sweep's retirement keeps its fence
         inserted.extend(rows)
+        return list(rows)
 
     async def _none(*_a: Any, **_k: Any) -> int:
         return 0
@@ -928,11 +1025,11 @@ async def test_a_replay_mirrors_the_heads_as_they_are_now(
         locked: head(310),
         relabelled: head(320, sensitivity="high"),
         # Still the anonymized shell, its head moved by a supersede at 350.
-        shell: head(350, sha=X._ANONYMIZED_SHA, redaction_reason="expired:anonymize|gdpr"),
+        shell: head(350, sha=ANONYMIZED_SHA, redaction_reason="expired:anonymize|gdpr"),
         # Rewritten by a memory.set since: its vectors hold the new text.
         rewritten: head(360),
         # A memory.set of the marker text itself is not the sweep's shell.
-        marker: head(370, sha=X._ANONYMIZED_SHA),
+        marker: head(370, sha=ANONYMIZED_SHA),
     }
 
     async def _heads(keys, *, ch=None) -> dict[Any, Any]:
@@ -991,7 +1088,7 @@ async def test_a_replay_retires_bare_and_copies_the_head_unpinned(
     heads = {
         _key("shell"): SimpleNamespace(
             version=350,
-            content_sha256=X._ANONYMIZED_SHA,
+            content_sha256=ANONYMIZED_SHA,
             redaction_reason="expired:anonymize",
             sensitivity="",
         ),

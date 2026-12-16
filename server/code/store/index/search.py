@@ -6,14 +6,44 @@ scorer reads, and the outcome signals that feed ranking back.
 from __future__ import annotations
 
 import asyncio
+import math
 from datetime import datetime
 from typing import Any
 
-from server.code.domain.index.grep_plan import GREP_FINAL_SETTINGS
+from server.code.domain.extract.chunker import continuation_prefixes
+from server.code.domain.idents import whole_literal_pattern
+from server.code.domain.index.grep_plan import GREP_FINAL_SETTINGS, any_literal_guard
+from server.code.domain.index.test_gate import TEST_PATH_PATTERN
 from server.code.domain.search_scope import SearchScope
 from server.code.store.index.base import CodeRepoBase
-from server.code.store.index.sql import _scope_sql, skip_tests_sql
+from server.code.store.index.sql import _gather_batched, _scope_sql, skip_tests_sql
+from server.code.store.index.symbol_rank import SYMBOL_NOISE_PATH_RE
 from server.core.datetimes import naive_utc_now as _now
+from server.core.repo_base import query_all_sliced
+
+
+def _nearest_first(rows: list[dict[str, Any]], *keys: str) -> list[dict[str, Any]]:
+    """`rows` nearest first, rows at one distance in `keys` order: the statement that
+    read them may sort on the distance alone. A distance that is not a number (to an
+    all-zero stored vector) comes last, as ClickHouse sorts it."""
+
+    def order(r: dict[str, Any]) -> tuple[Any, ...]:
+        unknown = math.isnan(r["distance"])
+        return (unknown, 0.0 if unknown else r["distance"], *(r[k] for k in keys))
+
+    return sorted(rows, key=order)
+
+
+def _function_chunks(model: str) -> str:
+    """FROM and WHERE of the live, embedded function chunks `code.calibrate` reads."""
+    from server.core.vectors.code_tables import code_vector_table
+
+    return f"""
+        FROM {code_vector_table(model)} FINAL
+        WHERE org = {{org:String}} AND namespace = {{ns:String}}
+          AND embedding_model = {{model:String}} AND embedding_dim > 0
+          AND tombstoned_at IS NULL AND kind = 'function' AND context_text != ''
+    """
 
 
 class SearchMixin(CodeRepoBase):
@@ -37,6 +67,13 @@ class SearchMixin(CodeRepoBase):
         chunk wins by covering more query subtokens and pays nothing for its
         length. idfs are app-computed from the corpus-stat MVs and bound
         positionally (memory-plane convention).
+
+        Rows with one score come in file order, the earlier lines first
+        (`path, start_line, chunk_id`). A short query's rows tie by the
+        thousand, ClickHouse returns equal rows in the order it read them,
+        which changes with the parts that hold them, and the rank decides
+        the pool and the vote. `(path, chunk_id)` is the table's key under
+        the identity columns, so no two rows are left equal.
 
         `scope` adds the pattern / path predicates to the plain WHERE after
         the identity keys; unset, the statement is unchanged byte for byte.
@@ -64,7 +101,7 @@ class SearchMixin(CodeRepoBase):
             "{tokens:Array(String)}, {idfs:Array(Float32)}))"
         )
         scope_sql, scope_params = _scope_sql(scope)
-        rows = await self._ch.query_all(
+        return await self._ch.query_all(
             f"""
             SELECT chunk_id, path, scope, kind, start_line, end_line,
                    content, symbol_ids, context_description,
@@ -76,7 +113,7 @@ class SearchMixin(CodeRepoBase):
               AND {score} > 0
               {where_prefix}
               {scope_sql}
-            ORDER BY lex_score DESC
+            ORDER BY lex_score DESC, path, start_line, chunk_id
             LIMIT {{pool:UInt32}}
             """,
             {
@@ -87,6 +124,167 @@ class SearchMixin(CodeRepoBase):
                 "idfs": idfs,
                 "pool": pool,
                 **({"gate_query": " ".join(tokens)} if gate else {}),
+                **({"prefix": path_prefix} if path_prefix else {}),
+                **scope_params,
+            },
+        )
+
+    async def definition_chunks(
+        self,
+        org: str,
+        ns: str,
+        model: str,
+        definitions: list[tuple[str, str]],
+        *,
+        scope: SearchScope | None = None,
+    ) -> list[dict[str, Any]]:
+        """The chunk each `(path, qualified name)` definition starts in, in the shape
+        `unit_from_chunk` reads. A chunk's `scope` is the qualified name of the function
+        or class it holds, the key the symbol table shares with it. A keyed read of the
+        definitions' files; `scope` adds a constrained search's predicates, so a
+        definition outside them is not returned. The path list and the name list are
+        matched apart, so a name defined in another listed file comes back too; the
+        caller keeps the pairs it asked for."""
+        if not definitions:
+            return []
+        scope_sql, scope_params = _scope_sql(scope)
+        rows: list[dict[str, Any]] = await self._ch.query_all(
+            f"""
+            SELECT chunk_id, path, scope, kind, start_line, end_line,
+                   content, symbol_ids, context_description
+            FROM loom.code_chunks FINAL
+            WHERE org = {{org:String}} AND namespace = {{ns:String}}
+              AND embedding_model = {{model:String}} AND tombstoned_at IS NULL
+              AND path IN {{paths:Array(String)}}
+              AND scope IN {{names:Array(String)}}
+              AND kind IN ('function', 'class_skeleton')
+              {scope_sql}
+            ORDER BY path, scope, start_line, chunk_id
+            LIMIT 1 BY path, scope
+            """,
+            {
+                "org": org,
+                "ns": ns,
+                "model": model,
+                "paths": sorted({path for path, _ in definitions}),
+                "names": sorted({name for _, name in definitions}),
+                **scope_params,
+            },
+        )
+        return rows
+
+    async def function_chunks_in_files(
+        self,
+        org: str,
+        ns: str,
+        model: str,
+        paths: list[str],
+        names: list[str],
+        *,
+        limit: int,
+        scope: SearchScope | None = None,
+    ) -> list[dict[str, Any]]:
+        """At most `limit` chunks of the functions in `paths` whose own name is one of `names`, in
+        the shape `unit_from_chunk` reads, a function's chunks in line order. A stack
+        frame prints a file and a bare function name, so the name is matched on the
+        last part of a chunk's `scope` and the caller picks the file and the class. A
+        keyed read of the listed files, as many at a time as one parameter carries, the
+        rows in path order as one statement returns them; `scope` adds a constrained
+        search's predicates."""
+        if not paths or not names:
+            return []
+        scope_sql, scope_params = _scope_sql(scope)
+        wanted = sorted(set(paths))
+
+        async def read(batch: list[str]) -> list[dict[str, Any]]:
+            return await self._ch.query_all(
+                f"""
+                SELECT chunk_id, path, scope, kind, start_line, end_line,
+                       content, symbol_ids, context_description
+                FROM loom.code_chunks FINAL
+                WHERE org = {{org:String}} AND namespace = {{ns:String}}
+                  AND embedding_model = {{model:String}} AND tombstoned_at IS NULL
+                  AND path IN {{paths:Array(String)}}
+                  AND kind = 'function'
+                  AND arrayElement(splitByString('::', scope), -1) IN {{names:Array(String)}}
+                  {scope_sql}
+                ORDER BY path, scope, start_line, chunk_id
+                LIMIT {{limit:UInt32}}
+                """,
+                {
+                    "org": org,
+                    "ns": ns,
+                    "model": model,
+                    "paths": batch,
+                    "names": sorted(set(names)),
+                    "limit": limit,
+                    **scope_params,
+                },
+            )
+
+        # cut by bytes alone: the caller bounds how many paths it lists
+        reads = await _gather_batched(wanted, len(wanted), read)
+        return [row for rows in reads for row in rows][:limit]
+
+    async def literal_function_chunks(
+        self,
+        org: str,
+        ns: str,
+        model: str,
+        literals: list[str],
+        *,
+        per_literal: int,
+        path_prefix: str = "",
+        scope: SearchScope | None = None,
+    ) -> list[dict[str, Any]]:
+        """The function chunks whose content holds one of `literals` as a whole token
+        (`whole_literal_pattern`), at most `per_literal` for each, in the shape
+        `unit_from_chunk` reads with the `literal` a row holds: one row for each
+        literal of a chunk that holds several. A literal's rows come in path order, a
+        function's chunks in line order. Test and vendored paths (`SYMBOL_NOISE_PATH_RE`)
+        are left out, so they take none of a literal's rows: a test that asserts on a
+        message id is not where it is emitted.
+
+        One read through the n-gram index: the guard is the OR of the literals' plans
+        and the pattern decides, as for a grep. A literal the index has no n-gram for
+        (under three bytes), or more literals than one guard carries, would scan the
+        namespace, so the read answers nothing. No key selects the chunks: the read
+        costs what the chunks that hold a literal's n-grams cost, and its caller
+        bounds its time."""
+        guard, guard_params = any_literal_guard(literals, prefix="lit")
+        if not guard:
+            return []
+        where_prefix = "AND startsWith(path, {prefix:String})" if path_prefix else ""
+        scope_sql, scope_params = _scope_sql(scope)
+        rows: list[dict[str, Any]] = await self._ch.query_all(
+            f"""
+            SELECT {{literals:Array(String)}}[held] AS literal, chunk_id, path, scope, kind,
+                   start_line, end_line, content, symbol_ids, context_description
+            FROM loom.code_chunks FINAL
+            ARRAY JOIN arrayFilter(
+                i -> match(content, {{patterns:Array(String)}}[i]),
+                arrayEnumerate({{patterns:Array(String)}})
+            ) AS held
+            WHERE org = {{org:String}} AND namespace = {{ns:String}}
+              AND embedding_model = {{model:String}} AND tombstoned_at IS NULL
+              AND kind = 'function'
+              AND {guard}
+              AND NOT match(path, {{noise:String}})
+              {where_prefix}
+              {scope_sql}
+            ORDER BY held, path, scope, start_line, chunk_id
+            LIMIT {{per_literal:UInt32}} BY held
+            {GREP_FINAL_SETTINGS}
+            """,
+            {
+                "org": org,
+                "ns": ns,
+                "model": model,
+                "literals": literals,
+                "patterns": [whole_literal_pattern(literal) for literal in literals],
+                "noise": SYMBOL_NOISE_PATH_RE,
+                "per_literal": per_literal,
+                **guard_params,
                 **({"prefix": path_prefix} if path_prefix else {}),
                 **scope_params,
             },
@@ -120,6 +318,7 @@ class SearchMixin(CodeRepoBase):
         # recall@15 0.994 (188/202 identical), x10 1.000.
         # Inert until loom.code_summaries carries the codec.
         cards_settings = vector_search_settings(
+            limit=pool,
             table="loom.code_summaries",
             fetch_multiplier=float(settings.code_search_cards_fetch_multiplier),
         )
@@ -128,7 +327,7 @@ class SearchMixin(CodeRepoBase):
             # Source files only — two thirds of the ClickHouse
             # cards are tests, and for a behaviour question they are the nearest
             where_prefix += skip_tests_sql("scope_path")
-        return await self._ch.query_all(
+        rows = await self._ch.query_all(
             f"""
             SELECT scope_path AS path, summary, pagerank,
                    cosineDistance(embedding, {{q:Array(Float32)}}) AS distance
@@ -150,6 +349,78 @@ class SearchMixin(CodeRepoBase):
                 **({"prefix": path_prefix} if path_prefix else {}),
             },
         )
+        return _nearest_first(rows, "path")
+
+    async def calibration_units(
+        self, org: str, ns: str, model: str, *, limit: int
+    ) -> list[dict[str, Any]]:
+        """`code.calibrate`'s documented units: the live opening chunk of up to `limit` source
+        functions that have a doc comment, each with that comment and the function's name,
+        in a hash order of their ids, so a rerun on an unchanged index reads the same
+        rows. The chunks are read in slices of ids that each fit one HTTP form field."""
+        # Test files are dropped before the limit, so they cannot use up the budget.
+        docs = await self._ch.query_all(
+            """
+            SELECT symbol_id, name, doc_comment AS doc
+            FROM loom.code_symbols FINAL
+            WHERE org = {org:String} AND namespace = {ns:String}
+              AND kind = 'function' AND doc_comment != '' AND tombstoned_at IS NULL
+              AND tier = 'treesitter' AND NOT match(path, {test_path_pattern:String})
+            ORDER BY cityHash64(symbol_id)
+            LIMIT {limit:UInt32}
+            """,
+            {"org": org, "ns": ns, "limit": limit, "test_path_pattern": TEST_PATH_PATTERN},
+        )
+        doc_of = {str(r["symbol_id"]): (str(r["doc"]), str(r["name"])) for r in docs}
+        # At the 1,000-probe ceiling the ids fill ~180 KB, over the server's 128 KiB form
+        # field: read them a slice at a time and merge on the one draw order.
+        rows = await query_all_sliced(
+            self._ch,
+            f"""
+            SELECT path, context_text, doc_lines,
+                   symbol_ids[1] AS symbol_id, cityHash64(chunk_id) AS draw
+            {_function_chunks(model)}
+              AND symbol_ids[1] IN {{ids:Array(String)}}
+              AND NOT arrayExists(prefix -> startsWith(content, prefix),
+                                  {{continuation_prefixes:Array(String)}})
+            ORDER BY symbol_id, start_line, chunk_id
+            LIMIT 1 BY symbol_id
+            """,
+            {
+                "org": org,
+                "ns": ns,
+                "model": model,
+                "ids": list(doc_of),
+                "continuation_prefixes": list(continuation_prefixes()),
+            },
+            "ids",
+        )
+        rows.sort(key=lambda r: (int(r["draw"]), str(r["symbol_id"])))
+        return [
+            {
+                "path": r["path"],
+                "context_text": r["context_text"],
+                "doc": doc_of[str(r["symbol_id"])][0],
+                "name": doc_of[str(r["symbol_id"])][1],
+                "doc_lines": tuple(int(n) for n in (r.get("doc_lines") or ())),
+            }
+            for r in rows
+        ]
+
+    async def calibration_pool(
+        self, org: str, ns: str, model: str, *, limit: int
+    ) -> list[dict[str, Any]]:
+        """`code.calibrate`'s distractor pool: up to `limit` live function chunks,
+        documented or not, in a hash order of their ids."""
+        rows = await self._ch.query_all(
+            f"""
+            SELECT path, context_text {_function_chunks(model)}
+            ORDER BY cityHash64(chunk_id)
+            LIMIT {{limit:UInt32}}
+            """,
+            {"org": org, "ns": ns, "model": model, "limit": limit},
+        )
+        return [{"path": r["path"], "context_text": r["context_text"]} for r in rows]
 
     async def vector_search_chunks(
         self,
@@ -197,7 +468,7 @@ class SearchMixin(CodeRepoBase):
               {scope_sql}
             ORDER BY distance ASC
             LIMIT {{pool:UInt32}}
-            {vector_search_settings(table=table)}
+            {vector_search_settings(limit=pool, table=table)}
             """,
             {
                 "org": org,
@@ -209,7 +480,7 @@ class SearchMixin(CodeRepoBase):
                 **scope_params,
             },
         )
-        return rows
+        return _nearest_first(rows, "path", "start_line", "chunk_id")
 
     async def vector_shortlist_ids(
         self,
@@ -244,7 +515,7 @@ class SearchMixin(CodeRepoBase):
               {scope_sql}
             ORDER BY distance ASC
             LIMIT {{n:UInt32}}
-            {vector_search_settings(table=table)}
+            {vector_search_settings(limit=n, table=table)}
             """,
             {
                 "org": org,
@@ -281,7 +552,8 @@ class SearchMixin(CodeRepoBase):
         the served one until a merge collapsed them.
         The client keeps one row per key, drops the tombstoned ones and the
         rows the two IN lists admit beyond the asked keys, and returns the
-        vector leg's unit columns in distance order, `pool` rows at most."""
+        vector leg's unit columns in distance order, chunks at one distance in
+        file order, `pool` rows at most."""
         if not keys:
             return []
         uniq = sorted({(str(p), str(c)) for p, c in keys})
@@ -312,7 +584,7 @@ class SearchMixin(CodeRepoBase):
                     ORDER BY version DESC
                     LIMIT 1 BY path, chunk_id
                 )
-                ORDER BY distance ASC
+                ORDER BY distance ASC, path, start_line, chunk_id
                 LIMIT {{lim:UInt32}}
                 """,
                 params,

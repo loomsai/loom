@@ -26,7 +26,6 @@ class _Out(BaseModel):
 
 def _raise(monkeypatch: pytest.MonkeyPatch, exc: Exception) -> HTTPException:
     monkeypatch.setattr(http, "_emit_event", lambda *a, **k: None)
-    monkeypatch.setattr(http, "_record_failure", lambda *a, **k: None)
 
     async def _handler(inp: Any) -> _Out:
         raise exc

@@ -19,6 +19,14 @@ ROOT = Path(__file__).resolve().parents[2]
 
 _ENGINE_ARGS = re.compile(r"^ENGINE = ReplacingMergeTree\((\w+)", re.M)
 _MS_VERSION = re.compile(r"\.timestamp\(\)\s*\*\s*1_?000\)")
+# Millisecond times that are no row version, with the count of their lines.
+_NOT_A_VERSION = {
+    # `turn_ms`: a transcript turn's time, compared with the plugin's off-record spans,
+    # which are milliseconds (`turnMs`); no table stores it.
+    "server/cli/client_state.py": 1,
+    # `_ms`: a decision's time in entity.history's page cursor; no table stores it.
+    "server/memory/app/entity_history.py": 1,
+}
 
 
 def _unit(expr: str) -> str:
@@ -60,7 +68,7 @@ def test_no_writer_builds_a_millisecond_version() -> None:
         hits = [line for line in path.read_text().splitlines() if _MS_VERSION.search(line)]
         if hits:
             found[path.relative_to(ROOT).as_posix()] = len(hits)
-    assert not found, found
+    assert found == _NOT_A_VERSION, found
 
 
 def test_the_unit_classifier() -> None:

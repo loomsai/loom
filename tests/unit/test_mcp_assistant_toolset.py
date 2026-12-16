@@ -22,11 +22,15 @@ from server.operations.toolsets import (
     ASSISTANT_NAMED_AGENT_OPS,
     MCP_ASSISTANT_OPS,
     MCP_TOOLSETS,
+    assistant_ops,
     is_assistant,
     is_toolset,
+    op_toolsets,
 )
 from server.settings import settings
 from server.transport import mcp_call, mcp_op, mcp_primer
+from server.transport.mcp_schemas import PLUGIN_SCHEMA_PROFILE
+from tests.unit._mcp_request import handle_request
 from tests.unit.clickhouse_local import CLICKHOUSE, ddl, run
 
 
@@ -130,6 +134,63 @@ def test_forced_arguments_and_the_consumer_override_the_model(
     )
 
 
+def test_the_worklist_limit_is_forced_and_hidden(bound: list[dict[str, Any]]) -> None:
+    listed = {d["name"]: d for d in asyncio.run(mcp._tools_descriptor(toolset="assistant"))}
+    props = listed["loom_namespace_worklist"]["inputSchema"]["properties"]
+    # The window stays for a host; the limit is the connection's, so it is not offered.
+    assert "limit" not in props and "window_days" in props
+    with pytest.raises(_Stop):
+        _call("loom_namespace_worklist", {"limit": 100, "window_days": 7})
+    assert bound[0]["limit"] == 5 and bound[0]["window_days"] == 7
+    # Another listing serves the op's own limit.
+    with pytest.raises(_Stop):
+        _call("loom_namespace_worklist", {"limit": 100}, toolset="readonly")
+    assert bound[1]["limit"] == 100
+
+
+def test_the_worklist_tool_offers_kinds_with_at_most_one_value(
+    bound: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(
+        mcp_call,
+        "emit_token_refusal",
+        lambda name, auth, **k: rows.append((name, k["error_code"], k.get("consumer", ""))),
+    )
+    listed = {d["name"]: d for d in asyncio.run(mcp._tools_descriptor(toolset="assistant"))}
+    kinds = listed["loom_namespace_worklist"]["inputSchema"]["properties"]["kinds"]
+    # An array of names and nothing else: no null alternative, since an absent list is
+    # sent as an empty one.
+    assert kinds == {"type": "array", "items": {"type": "string", "maxLength": 64}, "maxItems": 1}
+    # A call that names no kind lists none; one name is kept.
+    with pytest.raises(_Stop):
+        _call("loom_namespace_worklist", {})
+    with pytest.raises(_Stop):
+        _call("loom_namespace_worklist", {"kinds": ["conflict"]})
+    assert [b["kinds"] for b in bound] == [[], ["conflict"]]
+    assert rows == []
+    # A null would list every kind in the op: here it names none, as an absent list does.
+    with pytest.raises(_Stop):
+        _call("loom_namespace_worklist", {"kinds": None})
+    assert bound.pop()["kinds"] == []
+    # Two names are refused before the handler, and the refusal is the assistant's.
+    out = _call("loom_namespace_worklist", {"kinds": ["conflict", "proposal"]})["result"]
+    assert out["isError"] is True
+    assert out["structuredContent"]["code"] == "VALIDATION_FAILED"
+    assert out["content"][0]["text"] == (
+        "`kinds` takes at most one value on this connection; name one kind a call."
+    )
+    assert len(bound) == 2
+    assert rows == [("namespace.worklist", "VALIDATION_FAILED", "loom-assistant")]
+    # Another toolset keeps the caller's list and offers the op's own bound.
+    with pytest.raises(_Stop):
+        _call("loom_namespace_worklist", {"kinds": ["conflict", "proposal"]}, toolset="readonly")
+    assert bound[2]["kinds"] == ["conflict", "proposal"]
+    with pytest.raises(_Stop):
+        _call("loom_namespace_worklist", {}, toolset="readonly")
+    assert "kinds" not in bound[3]
+
+
 def test_other_toolsets_keep_the_model_arguments(bound: list[dict[str, Any]]) -> None:
     ask = OPERATIONS_BY_NAME["memory.ask"].mcp_tool_name
     with pytest.raises(_Stop):
@@ -147,6 +208,38 @@ def test_the_hidden_plane_searches_open_on_the_assistant_toolset_only(
     with pytest.raises(_Stop):
         _call(search, {"query": "q"})
     assert len(bound) == 1
+
+
+def test_tune_apply_is_on_no_assistant_roster() -> None:
+    """Fails when the op that applies drafts joins the assistant's roster or a curated
+    one: the assistant drafts and a person approves, so the write is reached only by
+    name, and never on the read-only listing."""
+    op = OPERATIONS_BY_NAME["namespace.tune_apply"]
+    assert op.name not in MCP_ASSISTANT_OPS
+    assert op.name not in {o.name for o in assistant_ops()}
+    assert op_toolsets(op.name) == []
+    assert mcp_op.reachable(op, "core") and not mcp_op.reachable(op, "readonly")
+
+
+def test_findings_history_is_on_no_assistant_roster() -> None:
+    """Fails when the stored counts join the assistant's roster or a curated one, or
+    stop being callable by name: the assistant reads the live reports, and a table of 90
+    days is not a tool result it can cite."""
+    op = OPERATIONS_BY_NAME["namespace.findings_history"]
+    assert op.name not in MCP_ASSISTANT_OPS
+    assert op.name not in {o.name for o in assistant_ops()}
+    assert op_toolsets(op.name) == []
+    for toolset in ("core", "all", "readonly"):
+        assert mcp_op.reachable(op, toolset), toolset
+    req = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "loom_op", "arguments": {"op": op.name, "arguments": {"days": 7}}},
+    }
+    routed, answered = mcp_op.route(req, toolset="core", auth=None)
+    assert answered is None
+    assert routed["params"] == {"name": op.mcp_tool_name, "arguments": {"days": 7}}
 
 
 def test_loom_op_is_not_routed_on_the_assistant_toolset() -> None:
@@ -334,11 +427,11 @@ def test_initialize_and_the_prompt_write_no_profile_read_row(
     monkeypatch.setattr(mcp_primer, "_caller_defaults", _defaults)
     params = {"name": "loom"} if method == "prompts/get" else {}
     req = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
-    out = asyncio.run(mcp._handle_request(req, auth=object(), toolset="assistant"))
+    out = asyncio.run(handle_request(req, auth=object(), toolset="assistant"))
     assert out is not None and "result" in out
     assert emitted == []
     # Elsewhere the prompt is a profile read and leaves its row.
-    asyncio.run(mcp._handle_request(req, auth=object(), toolset="core"))
+    asyncio.run(handle_request(req, auth=object(), toolset="core"))
     assert emitted
 
 
@@ -524,6 +617,7 @@ def test_an_assistant_read_naming_no_agent_keeps_the_ops_default(
         return {"org": "o", "namespace": "ns", "agent": "claude-code", "user_id": "-"}
 
     monkeypatch.setattr(mcp_call, "_caller_defaults", _defaults)
+    monkeypatch.setattr("server.transport.mcp_identity.caller_org", lambda auth: "o")
     arguments: dict[str, Any] = {"query": "when is the deploy window?"}
     set_assistant_call(on_assistant)
     try:
@@ -555,6 +649,7 @@ def test_an_assistant_read_of_one_writers_rows_needs_the_writer_named(
         return {"org": "o", "namespace": "ns", "agent": "claude-code", "user_id": "-"}
 
     monkeypatch.setattr(mcp_call, "_caller_defaults", _defaults)
+    monkeypatch.setattr("server.transport.mcp_identity.caller_org", lambda auth: "o")
     op = OPERATIONS_BY_NAME[op_name]
     arguments: dict[str, Any] = {"memory_key": "k", "agg_func": "count"}
     set_assistant_call(True)
@@ -614,6 +709,23 @@ def test_every_roster_read_of_one_writer_is_named() -> None:
         assert (exact and not exempt) == (name in ASSISTANT_NAMED_AGENT_OPS), name
 
 
+def _home_pick(monkeypatch: pytest.MonkeyPatch, admits: Any) -> None:
+    """The default an unaddressed call lands in is `personal-alice`, a namespace the token
+    may write; the gate admits a claim where `admits(namespace)` says."""
+    from server.auth import authz
+    from server.identity.app import caller_home
+
+    async def _pick(*_: Any) -> str:
+        return "personal-alice"
+
+    async def _admits(self: Any, namespace: str, role: Any) -> bool:
+        return bool(admits(namespace))
+
+    monkeypatch.setattr(settings, "identity_provider", "trust-network")
+    monkeypatch.setattr(caller_home, "_pick_default", _pick)
+    monkeypatch.setattr(authz.CachedGate, "admits", _admits)
+
+
 @pytest.mark.parametrize(
     ("assistant", "claimed", "namespace"),
     [
@@ -629,16 +741,13 @@ def test_an_assistant_call_reads_the_namespace_its_token_names(
     # never where a viewer token minted for one namespace reads.
     from server.transport import mcp_identity
 
-    async def _home(*_: Any) -> tuple[str, list[str]]:
-        return "personal-alice", []
-
-    async def _claims(*_: Any) -> list[str]:
-        return claimed
-
     monkeypatch.setattr(mcp_identity, "caller_org", lambda _: "acme")
-    monkeypatch.setattr(mcp_identity, "default_and_readable", _home)
-    monkeypatch.setattr(mcp_identity, "readable_named_claims", _claims)
-    defaults = asyncio.run(mcp_identity._caller_defaults(object(), assistant=assistant))
+    _home_pick(monkeypatch, lambda ns: True)
+    from server.operations.base import Role
+    from tests.unit.principals import principal
+
+    token = principal(Role.VIEWER, org="acme", namespaces=tuple(claimed))
+    defaults = asyncio.run(mcp_identity._caller_defaults(token, assistant=assistant))
     assert defaults is not None and defaults["namespace"] == namespace
 
 
@@ -647,20 +756,12 @@ def test_an_assistant_call_reads_its_first_claim_the_gate_admits(
 ) -> None:
     # Through the call's own connection (no `assistant=`), with the real claim filter: a
     # claim the gate refuses is skipped, and a token never reads past what it names.
-    from server.auth import authz
     from server.auth.jwt import AuthInfo
     from server.operations.base import Role
     from server.transport import mcp_identity
     from server.transport.assistant_call import set_assistant_call
 
-    async def _home(*_: Any) -> tuple[str, list[str]]:
-        return "personal-alice", []
-
-    async def _admits(self: Any, namespace: str, role: Role) -> bool:
-        return namespace != "revoked-ns"
-
-    monkeypatch.setattr(mcp_identity, "default_and_readable", _home)
-    monkeypatch.setattr(authz.CachedGate, "admits", _admits)
+    _home_pick(monkeypatch, lambda ns: ns != "revoked-ns")
     auth = AuthInfo(
         subject="alice",
         org="acme",
@@ -681,20 +782,11 @@ def test_an_assistant_tool_call_naming_no_namespace_is_filled_with_the_tokens(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # The whole fill of a tools/call's arguments, as the assistant's agent sends them.
-    from server.auth import authz
     from server.auth.jwt import AuthInfo
     from server.operations.base import Role
-    from server.transport import mcp_identity
     from server.transport.assistant_call import set_assistant_call
 
-    async def _home(*_: Any) -> tuple[str, list[str]]:
-        return "personal-alice", []
-
-    async def _admits(self: Any, namespace: str, role: Role) -> bool:
-        return True
-
-    monkeypatch.setattr(mcp_identity, "default_and_readable", _home)
-    monkeypatch.setattr(authz.CachedGate, "admits", _admits)
+    _home_pick(monkeypatch, lambda ns: True)
     auth = AuthInfo(
         subject="alice",
         org="acme",
@@ -712,6 +804,281 @@ def test_an_assistant_tool_call_naming_no_namespace_is_filled_with_the_tokens(
 
     asyncio.run(_run())
     assert arguments["org"] == "acme" and arguments["namespace"] == "acme-handbook"
+
+
+# Per op: a call acting in an org this cell holds, one in the token's own org, the output.
+_HELD_ORG_CALLS: dict[str, tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = {
+    "memory.search": (
+        {"org": "acme", "namespace": "team", "query": "q"},
+        {"namespace": "team", "query": "q"},
+        {"results": [], "embedding_model": "fake"},
+    ),
+    # Naming no org, a code read acts in the code plane's org.
+    "code.search": (
+        {"namespace": "code-repo", "query": "q"},
+        {"org": "o", "namespace": "code-repo", "query": "q"},
+        {"results": [], "route": "hybrid"},
+    ),
+}
+
+
+def _admin_of_unheld_org(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """A platform admin of org `o` on cell `eu-1`, which does not hold `o` and holds `acme`
+    (the code plane's org too)."""
+    from server.auth import tenancy
+    from server.operations.base import Role
+    from tests.unit.ch_fake import RecordingCH
+    from tests.unit.principals import principal
+
+    monkeypatch.setattr(settings, "cell", "eu-1")
+    monkeypatch.setattr(settings, "code_org", "acme")
+    monkeypatch.setattr(settings, "auth_required", True)
+    monkeypatch.setattr(type(settings), "auth_actually_required", lambda self: True)
+    monkeypatch.setattr(tenancy, "_held", {"acme"})
+    tenancy._not_held.clear()
+    tenancy._elsewhere.clear()
+    RecordingCH(strict=False).install(monkeypatch)
+    return principal(Role.PLATFORM_ADMIN, org="o", namespaces=("alice",), service_account=False)
+
+
+@pytest.fixture
+def admin_of_org_elsewhere(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """`_admin_of_unheld_org`, with `o` placed in cell `us-1`."""
+    from server.auth import tenancy
+
+    admin = _admin_of_unheld_org(monkeypatch)
+    tenancy._elsewhere.put("o", "us-1")
+    return admin
+
+
+def _fake_handler(monkeypatch: pytest.MonkeyPatch, op_name: str) -> list[tuple[str, str]]:
+    """Install a handler for `op_name` that answers `_HELD_ORG_CALLS`' output; the
+    (org, namespace) of each call it ran."""
+    import dataclasses
+
+    ran: list[tuple[str, str]] = []
+    base = OPERATIONS_BY_NAME[op_name]
+
+    async def _handler(inp: Any) -> Any:
+        ran.append((inp.org, inp.namespace))
+        return base.output_model(**_HELD_ORG_CALLS[op_name][2])
+
+    monkeypatch.setitem(
+        mcp_call.TOOLS_BY_NAME, base.mcp_tool_name, dataclasses.replace(base, handler=_handler)
+    )
+    return ran
+
+
+def _call_as(auth: Any, op_name: str, args: dict[str, Any], toolset: str) -> dict[str, Any]:
+    params = {"name": OPERATIONS_BY_NAME[op_name].mcp_tool_name, "arguments": dict(args)}
+    return asyncio.run(mcp_call._call_tool(1, params, auth, None, "", toolset))["result"]
+
+
+@pytest.mark.parametrize("op_name", sorted(_HELD_ORG_CALLS))
+def test_an_assistant_call_in_a_held_org_runs_when_the_tokens_own_org_is_elsewhere(
+    monkeypatch: pytest.MonkeyPatch, admin_of_org_elsewhere: Any, op_name: str
+) -> None:
+    # The defaults read finds no claim the token may read here, as every other toolset's
+    # does, and the gate authorizes the call where it acts. A call in the token's own org
+    # still answers WRONG_CELL.
+    held_call, own_call, _output = _HELD_ORG_CALLS[op_name]
+    ran = _fake_handler(monkeypatch, op_name)
+    result = _call_as(admin_of_org_elsewhere, op_name, held_call, "assistant")
+    assert result["isError"] is False, result
+    assert ran == [("acme", held_call["namespace"])]
+    refused = _call_as(admin_of_org_elsewhere, op_name, own_call, "assistant")
+    assert refused["isError"] is True and len(ran) == 1
+    assert refused["structuredContent"]["code"] == "WRONG_CELL"
+    assert "'o'" in refused["content"][0]["text"]
+
+
+@pytest.mark.parametrize("toolset", ["assistant", "coding"])
+def test_a_call_in_a_held_org_runs_while_a_first_cells_directory_answers_attaching(
+    monkeypatch: pytest.MonkeyPatch, toolset: str
+) -> None:
+    # There the cell check answers 503 for an org it does not hold and a principal that
+    # places none. The token's own org is not held, so its defaults are not read, and the
+    # gate authorizes the org the call acts in.
+    from unittest.mock import AsyncMock
+
+    from server.auth import tenancy
+    from server.core import cell, cell_router, pg
+
+    admin = _admin_of_unheld_org(monkeypatch)
+    monkeypatch.setattr(settings, "cell_router_url", "https://router.test")
+    monkeypatch.setattr(settings, "cell_router_token", "lcr_" + "0" * 128)
+    monkeypatch.setattr(cell, "is_first", lambda: True)
+    monkeypatch.setattr(cell, "mode", lambda: "enforced")
+    monkeypatch.setattr(cell_router, "directory_answer", AsyncMock(return_value="attaching"))
+
+    async def _holds(sql: str, org: str) -> None:
+        assert (sql, org) == (tenancy._HOLDS, "o")
+
+    monkeypatch.setattr(pg, "fetchval", _holds)
+    ran = _fake_handler(monkeypatch, "code.search")
+    result = _call_as(admin, "code.search", {"namespace": "code-repo", "query": "q"}, toolset)
+    assert result["isError"] is False, result
+    assert ran == [("acme", "code-repo")]
+
+
+def test_the_assistant_primer_renders_when_the_tokens_own_org_is_elsewhere(
+    admin_of_org_elsewhere: Any,
+) -> None:
+    # The `initialize` instructions and the `loom` prompt read the same defaults.
+    primer = asyncio.run(mcp_primer._loom_primer_text(admin_of_org_elsewhere, toolset="assistant"))
+    assert "can read no namespace of its own org `o` here" in primer
+    assert "name the org and the namespace on each call" in primer
+
+
+def test_an_org_scoped_token_whose_org_is_elsewhere_gets_a_primer_and_the_gates_refusal(
+    monkeypatch: pytest.MonkeyPatch, admin_of_org_elsewhere: Any
+) -> None:
+    # Its claims are its own org's, which reads none here: the assistant primer renders,
+    # and a code read in the code plane's org is the gate's to refuse.
+    from server.operations.base import Role
+    from tests.unit.principals import principal
+
+    member = principal(Role.VIEWER, org="o", namespaces=("team",), service_account=False)
+    primer = asyncio.run(mcp_primer._loom_primer_text(member, toolset="assistant"))
+    assert "This token has no default namespace and can read no namespace." in primer
+    ran = _fake_handler(monkeypatch, "code.search")
+    result = _call_as(member, "code.search", {"namespace": "code-repo", "query": "q"}, "assistant")
+    assert result["isError"] is True and ran == []
+    assert result["structuredContent"]["code"] == "AUTH_INSUFFICIENT"
+    assert "acme/code-repo" in result["content"][0]["text"] and "us-1" not in str(result)
+
+
+def _recording_cell(monkeypatch: pytest.MonkeyPatch) -> set[str]:
+    """`_admin_of_unheld_org`'s cell, recording new orgs: the orgs its Postgres holds."""
+    from unittest.mock import AsyncMock
+
+    from server.auth import tenancy
+    from server.core import cell, cell_router, pg
+
+    recorded = {"acme"}
+
+    async def _fetchval(sql: str, org: str) -> bool:
+        if sql == tenancy._RECORD:
+            recorded.add(org)
+            return True
+        assert sql == tenancy._HOLDS
+        return org in recorded
+
+    monkeypatch.setattr(cell, "mode", lambda: "recording")
+    monkeypatch.setattr(cell_router, "directory_answer", AsyncMock(return_value="attaching"))
+    monkeypatch.setattr(pg, "fetchval", _fetchval)
+    return recorded
+
+
+@pytest.mark.parametrize("org_wide", [False, True])
+def test_on_a_recording_cell_a_cross_org_callers_own_org_is_recorded_with_its_default(
+    monkeypatch: pytest.MonkeyPatch, org_wide: bool
+) -> None:
+    # A platform admin, or an org-wide token whose sign-up org is `o`: its defaults read
+    # records `o`, as its first call there would, so `initialize` names its default and a
+    # call naming no org runs in it.
+    import dataclasses
+
+    from server.operations.base import Role
+
+    admin = _admin_of_unheld_org(monkeypatch)
+    if org_wide:
+        monkeypatch.setattr(settings, "self_signup_org", "o")
+        admin = dataclasses.replace(admin, org="*", roles=(Role.WRITER,))
+    recorded = _recording_cell(monkeypatch)
+    text = asyncio.run(mcp_primer._initialize_instructions(admin, toolset="assistant"))
+    assert "reads `alice`, the person's default" in text, text
+    assert "o" in recorded
+    ran = _fake_handler(monkeypatch, "memory.search")
+    result = _call_as(admin, "memory.search", {"query": "q"}, "assistant")
+    assert result["isError"] is False, result
+    assert ran == [("o", "alice")]
+
+
+@pytest.mark.parametrize("answer", ["unknown", "serving"])
+def test_on_a_recording_cell_not_attaching_a_call_in_a_held_org_runs(
+    monkeypatch: pytest.MonkeyPatch, answer: str
+) -> None:
+    # The cell records no new org while its directory does not answer `attaching`, so a
+    # platform admin's own org gets no default here and the call goes on to the gate.
+    from unittest.mock import AsyncMock
+
+    from server.core import cell_router
+
+    admin = _admin_of_unheld_org(monkeypatch)
+    recorded = _recording_cell(monkeypatch)
+    monkeypatch.setattr(cell_router, "directory_answer", AsyncMock(return_value=answer))
+    primer = asyncio.run(mcp_primer._loom_primer_text(admin, toolset="assistant"))
+    assert "can read no namespace of its own org `o` here" in primer
+    ran = _fake_handler(monkeypatch, "code.search")
+    result = _call_as(admin, "code.search", {"namespace": "code-repo", "query": "q"}, "assistant")
+    assert result["isError"] is False, result
+    assert ran == [("acme", "code-repo")] and recorded == {"acme"}
+
+
+def test_a_tokens_own_org_placed_elsewhere_is_not_read_again(
+    monkeypatch: pytest.MonkeyPatch, admin_of_org_elsewhere: Any
+) -> None:
+    # A placement never changes: with Postgres unreadable, the defaults read still knows
+    # the org is elsewhere, so the primer renders and a call in `acme` runs.
+    from server.core import pg
+
+    async def _down(sql: str, org: str) -> None:
+        raise ConnectionError("postgres is down")
+
+    monkeypatch.setattr(pg, "fetchval", _down)
+    primer = asyncio.run(mcp_primer._loom_primer_text(admin_of_org_elsewhere, toolset="assistant"))
+    assert "can read no namespace of its own org `o` here" in primer
+    ran = _fake_handler(monkeypatch, "code.search")
+    held_call = {"namespace": "code-repo", "query": "q"}
+    result = _call_as(admin_of_org_elsewhere, "code.search", held_call, "assistant")
+    assert result["isError"] is False, result
+    assert ran == [("acme", "code-repo")]
+
+
+def test_an_unread_tenancy_row_of_the_tokens_own_org_is_a_503(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The cell cannot tell whether it holds `o`, so the defaults read answers a 503, as
+    # the gate would: never that the token has no default there.
+    from server.core import errors, pg
+
+    admin = _admin_of_unheld_org(monkeypatch)
+
+    async def _down(sql: str, org: str) -> None:
+        raise ConnectionError("postgres is down")
+
+    monkeypatch.setattr(pg, "fetchval", _down)
+    with pytest.raises(errors.BackendUnavailableError):
+        asyncio.run(mcp_primer._loom_primer_text(admin, toolset="assistant"))
+    ran = _fake_handler(monkeypatch, "code.search")
+    with pytest.raises(errors.BackendUnavailableError):
+        _call_as(admin, "code.search", {"namespace": "code-repo", "query": "q"}, "assistant")
+    assert ran == []
+
+
+@pytest.mark.parametrize(
+    ("toolset", "schema_profile"),
+    [*((t, None) for t in MCP_TOOLSETS), ("coding", PLUGIN_SCHEMA_PROFILE)],
+)
+def test_every_toolset_tells_a_token_whose_own_org_is_elsewhere_to_name_the_org(
+    monkeypatch: pytest.MonkeyPatch,
+    admin_of_org_elsewhere: Any,
+    toolset: str,
+    schema_profile: str | None,
+) -> None:
+    # It reads no namespace of its own org here, and may read one in an org this cell
+    # holds: never that it can read no namespace at all.
+    from server.transport import mcp_identity
+
+    monkeypatch.setattr(mcp_primer, "_caller_default_context", mcp_identity._caller_default_context)
+    text = asyncio.run(
+        mcp_primer._initialize_instructions(
+            admin_of_org_elsewhere, toolset=toolset, schema_profile=schema_profile
+        )
+    )
+    assert "can read no namespace of its own org `o` here" in text, text
+    assert "can read no namespace." not in text
 
 
 @pytest.mark.parametrize(("on_assistant", "run"), [(True, "chatcmpl-1"), (False, "")])
@@ -832,20 +1199,21 @@ def test_an_assistant_memory_read_is_recorded_under_its_answer(
 def test_the_agent_is_told_to_cite_only_what_the_citation_check_can_verify(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The instructions and the assistant's tool descriptions name the citation forms
-    # server/assistant/app/citations.py checks, so the model is not steered to a form
-    # that always comes back unverified.
-    from server.assistant.app import citations, service
+    # Native receipts, rather than a second runtime's exposure polling, decide
+    # which returned sources a completed answer may cite.
+    from server.assistant.app import service
 
-    instructions = service.current_definition().agent_body()["instructions"]
-    # The citation bullet alone (the loaded instructions carry no indent).
-    bullet = instructions.split("cite it:", 1)[1].split("\n- ", 1)[0]
-    # The list of reads, exactly as the check counts them.
-    names = [op_name.replace(".", "_") for op_name in citations.RECORDING_READS]
-    listed = ", ".join(names[:-1]) + " or " + names[-1]
-    assert listed in " ".join(bullet.split()), listed
-    # Memory reads that record no exposure are not offered as citation sources.
-    assert "memory_history" not in bullet and "memory_provenance" not in bullet
+    instructions = service.current_definition().instructions
+    for form in (
+        "[memory:<key>@v<version>]",
+        "[doc:<source_uri>]",
+        "[doc:<source_uri> § <section>]",
+        "[code:<path>:<line>]",
+        "[help:<path> § <section>]",
+    ):
+        assert form in instructions
+    assert "Copy identifiers" in instructions and "during this answer" in instructions
+    assert "not evidence for this answer" in instructions
     monkeypatch.setattr(settings, "mcp_code_tools", False)
     by_name = {d["name"]: d for d in asyncio.run(mcp._tools_descriptor(toolset="assistant"))}
     query = by_name[OPERATIONS_BY_NAME["insights.query"].mcp_tool_name]["description"]

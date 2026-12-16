@@ -12,6 +12,9 @@ class ProposalPolicy(BaseModel):
     """The namespace owner's rule for proposals (stored as JSON on
     `loom.namespaces.proposal_policy`; '' = the defaults, manual)."""
 
+    # `auto`: `run.grade` rejects a proposal once its failed graded runs reach
+    # `reject_after_fails`. No mode accepts one: a human administrator who is not
+    # its proposer does, with `memory.proposal_decide`.
     mode: Literal["manual", "auto"] = "manual"
     # Mark ready for human approval once this many graded runs passed ...
     min_passes: int = Field(default=2, ge=1, le=1000)

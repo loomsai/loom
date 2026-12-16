@@ -1,0 +1,285 @@
+{
+  "test_words": [
+    "ci",
+    "fixture",
+    "fixtures",
+    "flaky",
+    "harness",
+    "integration",
+    "pipeline",
+    "praktika",
+    "pytest",
+    "regression",
+    "runner",
+    "stateless",
+    "suite",
+    "test",
+    "testing",
+    "tests",
+    "workflow",
+    "workflows"
+  ],
+  "doc_words": [
+    "changelog",
+    "doc",
+    "docs",
+    "documentation",
+    "documented",
+    "guide",
+    "manual",
+    "readme",
+    "release",
+    "releases",
+    "tutorial"
+  ],
+  "long_query_lexemes": 48,
+  "intent_head_lexemes": 16,
+  "intent": [
+    {
+      "query": "where do we retry s3 uploads",
+      "tests": false,
+      "docs": false
+    },
+    {
+      "query": "why is the stateless suite flaky for the s3 retry",
+      "tests": true,
+      "docs": false
+    },
+    {
+      "query": "which CI workflow runs the integration suite",
+      "tests": true,
+      "docs": false
+    },
+    {
+      "query": "where is the changelog entry for the retry change",
+      "tests": false,
+      "docs": true
+    },
+    {
+      "query": "update the documentation for the retry default",
+      "tests": false,
+      "docs": true
+    },
+    {
+      "query": "Update the README and the pytest fixtures for the retry",
+      "tests": true,
+      "docs": true
+    },
+    {
+      "query": "why does test_empty_bucket fail",
+      "tests": true,
+      "docs": false
+    },
+    {
+      "query": "what does TestClient send first",
+      "tests": true,
+      "docs": false
+    },
+    {
+      "query": "is the latest contest attestation documentary",
+      "tests": false,
+      "docs": false
+    },
+    {
+      "query": "The upload retries an empty bucket name until the deadline. It should raise a ValueError before the first request. Which tests cover that path?",
+      "tests": true,
+      "docs": false
+    },
+    {
+      "query": "Reject an empty bucket name on upload. An upload with an empty bucket name is retried until the deadline and then fails with a timeout. It should raise a ValueError before the first request goes out, and the caller should see which argument was wrong. Seen on version 2.4 with the default settings, three workers and a local object store. Run the relevant tests and read the changelog before submitting.",
+      "tests": false,
+      "docs": false
+    },
+    {
+      "query": "Reject an empty bucket name on upload. An upload with an empty bucket name is retried until the deadline and then fails with a timeout. It should raise a ValueError before the first request goes out, and the caller should see which argument was wrong. Seen on version 2.4 with the default settings, three workers and an object store. Run the relevant tests and read the changelog before submitting.",
+      "tests": true,
+      "docs": true
+    },
+    {
+      "query": "Fix the regression described in the release notes. An upload with an empty bucket name is retried until the deadline and then fails with a timeout. It should raise a ValueError before the first request goes out, and the caller should see which argument was wrong. Seen on version 2.4 with the default settings, three workers and a local object store, after the upgrade.",
+      "tests": true,
+      "docs": true
+    },
+    {
+      "query": "parseQuotaKey in quota_key_parser and HTTPServerConnection drops sha256sum headers when the test client reconnects. An upload with an empty bucket name is retried until the deadline and then fails with a timeout. It should raise a ValueError before the first request goes out, and the caller should see which argument was wrong.",
+      "tests": false,
+      "docs": false
+    }
+  ],
+  "issue_min_words": 12,
+  "issue_word_prefixes": [
+    "error",
+    "exception",
+    "stack",
+    "trace",
+    "backtrace",
+    "segfault",
+    "sigsegv",
+    "crash",
+    "abort",
+    "assert",
+    "fail",
+    "bug",
+    "wrong",
+    "incorrect",
+    "unexpected",
+    "regression",
+    "hang",
+    "leak",
+    "timeout",
+    "corrupt",
+    "logical_error",
+    "cannot",
+    "panic",
+    "broken"
+  ],
+  "issue": [
+    {
+      "query": "where do we retry s3 uploads",
+      "issue": false
+    },
+    {
+      "query": "why does the upload crash on an empty bucket name",
+      "issue": true
+    },
+    {
+      "query": "the upload returns None when the bucket name has a trailing slash and the key is empty",
+      "issue": true
+    },
+    {
+      "query": "uploads_timeout_error",
+      "issue": false
+    },
+    {
+      "query": "stacked bar chart colors",
+      "issue": true
+    },
+    {
+      "query": "which settings does the retry policy read",
+      "issue": false
+    }
+  ],
+  "deadline_min_ms": 200,
+  "deadline_max_ms": 60000,
+  "pick_start_floor_ms": 2600,
+  "cause_max_chars": 600,
+  "definition_kinds": ["class_skeleton", "function", "symbol"],
+  "test_intent_kinds": ["other"],
+  "definition_source_paths": [
+    "a.py",
+    "a.pyi",
+    "a.pyw",
+    "a.c",
+    "a.cc",
+    "a.cpp",
+    "a.cxx",
+    "a.h",
+    "a.hpp",
+    "a.hxx",
+    "a.ipp",
+    "a.inl",
+    "a.ts",
+    "a.tsx",
+    "a.mts",
+    "a.cts",
+    "a.js",
+    "a.jsx",
+    "a.mjs",
+    "a.cjs",
+    "a.go",
+    "a.rs",
+    "A.java"
+  ],
+  "lane_source_paths": [
+    "src/Upload/S3Uploader.cs",
+    "src/Upload/S3Uploader.php",
+    "app/src/main/kotlin/S3Uploader.kt",
+    "scripts/upload.main.kts",
+    "Sources/Upload/S3Uploader.swift",
+    "app/src/main/scala/S3Uploader.scala",
+    "scripts/upload.sc"
+  ],
+  "document_paths": [
+    "README.md",
+    "Readme",
+    "HISTORY.md",
+    "Docs/Guide.MD",
+    "docs/guide/install.mdx",
+    "docs/howto/retry.rst",
+    "docs/howto/retry.adoc",
+    "docs/howto/writing-migrations.txt",
+    "doc/whatsnew/v0.12.0.rst",
+    "notes/design.markdown"
+  ],
+  "change_log_paths": [
+    "CHANGES",
+    "ChangeLog",
+    "Changelog.txt",
+    "debian/changelog",
+    "HISTORY",
+    "NEWS",
+    "RELEASE_NOTES",
+    "docs/release-notes"
+  ],
+  "not_source_paths": [
+    "pkg/contrib/admin/migrations/0001_initial.py",
+    "release/fabfile.py",
+    "setup.py",
+    "noxfile.py",
+    "extern/raster/include/line_interpolator.h",
+    "lib/codec/external/zlib/inflate.h",
+    "pyproject.toml"
+  ],
+  "source_paths": [
+    "pkg/db/migrations/operations/models.py",
+    "pkg/db/migrations/state.py",
+    "src/migrations.py",
+    "src/news_feed.py",
+    "src/history.py",
+    "src/readme_parser.py",
+    "src/changes.py",
+    "src/release_notes.py",
+    "src/builder/build.py",
+    "src/autodoc/directive.py",
+    "pkg/setup_tools.py",
+    "src/vendors/billing.py",
+    "scripts/release/prepare.py",
+    "pkg/release/release.py",
+    "docs/_ext/retry_directive.py",
+    "tools/build/rules.py",
+    "pkg/extern/client.py",
+    "src/generated_names.py",
+    "app/setup.py",
+    "src/lib/fixtures/loader.py",
+    "bin/history.py",
+    "src/pkg/external.py",
+    "src/external/billing/client.py",
+    "pkg/external/codec.h",
+    "services/vendor/views.py",
+    "src/testdata.py"
+  ],
+  "other_paths": [
+    ".cursor/rules/style.mdc",
+    "requirements.txt",
+    "notebooks/churn.ipynb",
+    "web/src/Upload.vue",
+    "web/src/Upload.svelte",
+    "web/src/pages/upload.astro",
+    "proto/upload.proto",
+    "scripts/upload.sh",
+    "models/staging/stg_uploads.sql",
+    "deploy/helm/values.yaml",
+    ".github/workflows/ci.yml",
+    "Dockerfile",
+    "web/site.css",
+    "app/services/s3_uploader.rb",
+    "db/migrate/20240101120000_add_uploads.rb",
+    "schemas/migrations/042_uploads.sql"
+  ],
+  "report": {
+    "prompt": "Crash when a message is disabled on a line\n\nParsing a file with a disable comment crashes.\n\nTraceback (most recent call last):\n  File \"/venv/lib/python3.12/site-packages/pylint/lint/pylinter.py\", line 937, in _lint_file\n    check_astroid_module(module)\n  File \"/venv/lib/python3.12/site-packages/pylint/lint/pylinter.py\", line 1172, in check_astroid_module\n    retval = self._check_astroid_module(\n  File \"/venv/lib/python3.12/site-packages/pylint/lint/pylinter.py\", line 1405, in _add_one_message\n    self._get_message_state_scope(\n  File \"/venv/lib/python3.12/site-packages/pylint/lint/message_state_handler.py\", line 268, in _get_message_state_scope\n    return confidence.name\nAttributeError: 'NoneType' object has no attribute 'name'",
+    "query": "Crash when a message is disabled on a line Parsing a file with a disable comment crashes. Traceback (most recent call last): File \"/venv/lib/python3.12/site-packages/pylint/lint/pylinter.py\", line 937, in _lint_file check_astroid_module(module) File \"/venv/lib/python3.12/site-packages/pylint/lint/pylinter.py\", line 1172, in check_astroid_module retval = self._check_astroid_module( File \"/venv/lib/python3.12/site-packages/pylint/lint/pylinter.py\", line 1405, in _add_one_message self._get_message_state_scope( File \"/venv/lib/python3.12/site-packages/pylint/lint/message_state_handler.py\", line 268, in _get_message_state_scope return confidence.name AttributeError: 'NoneType' object has no attribute 'name'",
+    "frames": ["_get_message_state_scope", "_add_one_message", "check_astroid_module", "_lint_file"],
+    "max_chars": 20000
+  }
+}

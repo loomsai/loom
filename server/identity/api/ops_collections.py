@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 from server.identity.api.models_collections import (
+    CollectionBudgetSetInput,
+    CollectionBudgetSetOutput,
     CollectionCreateInput,
     CollectionCreateOutput,
     CollectionDeleteInput,
     CollectionDeleteOutput,
+    CollectionDocumentRulesSetInput,
+    CollectionDocumentRulesSetOutput,
     CollectionListInput,
     CollectionListOutput,
     CollectionMoveInput,
     CollectionMoveOutput,
 )
+from server.identity.app.collection_budgets import handle_collection_budget_set
+from server.identity.app.collection_document_rules import handle_collection_document_rules_set
 from server.identity.app.collections import (
     create_audit_namespace,
     create_audit_subject,
@@ -20,7 +26,7 @@ from server.identity.app.collections import (
     handle_collection_list,
     handle_collection_move,
 )
-from server.operations.base import Operation, Role
+from server.operations.base import PUBLISHER_WAIT_TIMEOUT_S, Operation, Role
 
 collection_create = Operation(
     name="collection.create",
@@ -53,6 +59,29 @@ collection_move = Operation(
     audit=True,
 )
 
+collection_budget_set = Operation(
+    name="collection.budget_set",
+    maturity="experimental",
+    input_model=CollectionBudgetSetInput,
+    output_model=CollectionBudgetSetOutput,
+    handler=handle_collection_budget_set,
+    idempotent=True,
+    required_role=Role.ADMIN,
+    audit=True,
+)
+
+collection_document_rules_set = Operation(
+    name="collection.document_rules_set",
+    maturity="experimental",
+    input_model=CollectionDocumentRulesSetInput,
+    output_model=CollectionDocumentRulesSetOutput,
+    handler=handle_collection_document_rules_set,
+    idempotent=True,
+    # Admin on the collection; the handler refuses an agent and any call not over HTTP.
+    required_role=Role.ADMIN,
+    audit=True,
+)
+
 collection_list = Operation(
     name="collection.list",
     maturity="experimental",
@@ -77,10 +106,13 @@ collection_delete = Operation(
     idempotent=True,
     required_role=Role.ADMIN,
     audit=True,
+    client_timeout_s=PUBLISHER_WAIT_TIMEOUT_S,  # the erasure runs inline
 )
 
 OPERATIONS: list[Operation] = [
+    collection_budget_set,
     collection_create,
+    collection_document_rules_set,
     collection_move,
     collection_list,
     collection_delete,

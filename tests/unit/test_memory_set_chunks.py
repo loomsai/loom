@@ -11,6 +11,7 @@ never fails the write.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from datetime import datetime, timedelta
@@ -30,6 +31,7 @@ from server.memory.app import write as write_mod
 from server.memory.domain.conflicts import ConflictResult
 from server.memory.domain.excerpt import EXCERPT_LIMIT
 from server.memory.store import MemoryRow
+from server.memory.store.rows import build_memory_version_row, identity_key
 from server.settings import settings
 
 
@@ -69,17 +71,24 @@ class _CH:
         self.query_all_sqls: list[str] = []
         self.routes = routes or []
         self.fail_inserts_into: tuple[str, ...] = ()
+        self.heads = {}
 
     async def insert(self, table: str, rows: list[dict[str, Any]], settings: Any = None) -> None:
         if table in self.fail_inserts_into:
             raise RuntimeError(f"insert into {table} unavailable")
         self.inserts.append((table, rows, settings or {}))
+        if table == "loom.memory":
+            self.heads.update({identity_key(row): dict(row) for row in rows})
 
     async def query_one(self, *_: Any, **__: Any) -> dict[str, Any] | None:
         return None
 
     async def query_all(self, sql: str, params: Any = None, **_: Any) -> list[dict[str, Any]]:
         self.query_all_sqls.append(sql)
+        if "FROM loom.memory_refusals" in sql:
+            return []
+        if "FROM loom.memory FINAL" in sql and "keys" in (params or {}):
+            return [self.heads[key] for key in params["keys"] if key in self.heads]
         for needle, result in self.routes:
             if needle in sql:
                 return result
@@ -463,6 +472,7 @@ async def test_memory_delete_tombstones_the_keys_chunks(monkeypatch: pytest.Monk
     async def _get_by_key(*_: Any, **__: Any) -> MemoryRow:
         return existing
 
+    ch.heads[identity_key(existing)] = build_memory_version_row(existing)
     monkeypatch.setattr("server.memory.store.get_by_key", _get_by_key)
     out = await mem_handlers.handle_memory_delete(
         MemoryDeleteInput(org="test", namespace="ops-alerts", agent="sre", memory_key=_KEY)
@@ -507,6 +517,7 @@ async def test_memory_delete_of_an_episodic_row_reads_no_chunks(
     async def _get_by_key(*_: Any, **__: Any) -> MemoryRow:
         return existing
 
+    ch.heads[identity_key(existing)] = build_memory_version_row(existing)
     monkeypatch.setattr("server.memory.store.get_by_key", _get_by_key)
     await mem_handlers.handle_memory_delete(
         MemoryDeleteInput(org="test", namespace="ops-alerts", agent="sre", memory_key=_KEY)
@@ -662,6 +673,7 @@ async def test_memory_delete_announces_its_tombstone_when_retiring_derived_rows_
     async def _retire(*_: Any, **__: Any) -> tuple[int, int]:
         raise RuntimeError("summary downgrade failed")
 
+    ch.heads[identity_key(existing)] = build_memory_version_row(existing)
     monkeypatch.setattr("server.memory.store.get_by_key", _get_by_key)
     monkeypatch.setattr("server.memory.app.webhooks.announce", _announce)
     monkeypatch.setattr(mem_handlers, "_retire_derived", _retire)
@@ -752,7 +764,12 @@ async def test_a_writer_retires_only_its_own_and_legacy_chunks() -> None:
         ch=ch,
         embedder=_BatchEmbedder(),
     )
-    assert [p["uid"] for p in ch.params if "uid" in p] == ["u-7"]
+    chunk_params = [
+        params
+        for sql, params in zip(ch.query_all_sqls, ch.params, strict=True)
+        if "FROM loom.memory_chunks FINAL" in sql
+    ]
+    assert [params["uid"] for params in chunk_params] == ["u-7"]
 
 
 @pytest.mark.asyncio
@@ -785,6 +802,7 @@ async def test_memory_delete_retires_the_deleted_rows_users_chunks(
     async def _get_by_key(*_: Any, **__: Any) -> MemoryRow:
         return existing
 
+    ch.heads[identity_key(existing)] = build_memory_version_row(existing)
     monkeypatch.setattr("server.memory.store.get_by_key", _get_by_key)
     await mem_handlers.handle_memory_delete(
         MemoryDeleteInput(
@@ -811,6 +829,9 @@ async def test_chunks_that_land_after_the_key_turned_high_are_tombstoned(
         return 1
 
     class _CH:
+        async def query_all(self, *args, **kwargs):
+            return []
+
         async def insert(self, *_a: Any, **_k: Any) -> None:
             return None
 
@@ -847,6 +868,9 @@ async def test_a_failed_head_read_retires_the_chunks_it_just_wrote(
         return 1
 
     class _CH:
+        async def query_all(self, *args, **kwargs):
+            return []
+
         async def insert(self, *_a: Any, **_k: Any) -> None:
             return None
 
@@ -881,15 +905,22 @@ def stubbed_after_write(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(set_commit, "peer_id_in_read_scope", lambda *_: "")
 
 
-async def _after_write(duplicate_of: str) -> list[dict[str, Any]]:
-    # one memory.set's after-write step over a key that holds a long value's chunks
+def _served_chunks() -> _CH:
+    # a key that holds a long value's chunks
     served = [_live_row(0, "the served long value's first passage")]
-    ch = _CH(routes=[("FROM loom.memory_chunks FINAL", served)])
+    return _CH(routes=[("FROM loom.memory_chunks FINAL", served)])
+
+
+async def _after_write(
+    duplicate_of: str, *, ch: _CH | None = None, embedder: Any = None
+) -> list[dict[str, Any]]:
+    # one memory.set's after-write step over a key that holds a long value's chunks
+    ch = ch or _served_chunks()
     w = set_commit._SetWrite(
         input=_input(_NOTE_5KB), version=1, retyped_from="", existing=None, expires_at=None
     )
     w.memory_row = {"status": "duplicate" if duplicate_of else "active"}
-    w.embedder = _BatchEmbedder()
+    w.embedder = embedder or _BatchEmbedder()
     await set_commit._set_after_write(
         w, ch, None, SimpleNamespace(verdict="clear"), duplicate_of, []
     )
@@ -910,3 +941,59 @@ async def test_an_active_write_replaces_the_keys_chunks_with_its_own(
     written = await _after_write("")
     assert any(r["tombstoned_at"] is not None for r in written)
     assert any(r["tombstoned_at"] is None for r in written)
+
+
+class _SignallingEmbedder(_BatchEmbedder):
+    """Sets `started` once the chunks begin to embed."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.started = asyncio.Event()
+
+    async def embed_many(self, texts: list[str]) -> list[list[float]]:
+        self.started.set()
+        return await super().embed_many(texts)
+
+
+@pytest.mark.asyncio
+async def test_the_chunks_embed_while_the_projections_run(
+    stubbed_after_write: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The post-insert projections wait for nothing the chunks write, so the chunks embed
+    while they run; the stated relations still follow them, and the follow comes last."""
+    embedder = _SignallingEmbedder()
+    steps: list[str] = []
+
+    async def post_insert(*_: Any, **__: Any) -> None:
+        await asyncio.wait_for(embedder.started.wait(), timeout=1)
+        steps.append("post_insert")
+
+    async def relations(*_: Any, **__: Any) -> None:
+        steps.append("relations")
+
+    monkeypatch.setattr(set_commit, "_set_post_insert", post_insert)
+    monkeypatch.setattr(set_commit, "project_stated_relations", relations)
+    monkeypatch.setattr(set_commit, "follow_beside_response", lambda **_: steps.append("follow"))
+    written = await _after_write("", embedder=embedder)
+    assert steps == ["post_insert", "relations", "follow"]
+    assert any(r["tombstoned_at"] is None for r in written)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_relations_step_is_raised_once_the_chunks_are_in(
+    stubbed_after_write: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The row is committed when its stated relations fail: its chunks still land, the
+    follow after them does not run, and the failure is raised."""
+    follows: list[str] = []
+
+    async def relations(*_: Any, **__: Any) -> None:
+        raise RuntimeError("relations unavailable")
+
+    monkeypatch.setattr(set_commit, "project_stated_relations", relations)
+    monkeypatch.setattr(set_commit, "follow_beside_response", lambda **_: follows.append("follow"))
+    ch = _served_chunks()
+    with pytest.raises(RuntimeError, match="relations unavailable"):
+        await _after_write("", ch=ch)
+    assert follows == []
+    assert any(r["tombstoned_at"] is None for r in ch.rows_for("loom.memory_chunks"))

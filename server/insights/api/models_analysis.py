@@ -40,7 +40,8 @@ class AnalysisColumn(BaseModel):
 class InsightsQueryOutput(BaseModel):
     # The statement's result columns, each with its ClickHouse type.
     columns: list[AnalysisColumn] = Field(default_factory=list)
-    # One list per row, in `columns` order; dates, UUIDs and decimals as strings.
+    # One list per row, in `columns` order, read from ClickHouse's copy, which can trail
+    # a commit under the Postgres memory authority; dates, UUIDs and decimals as strings.
     rows: list[list[Any]] = Field(default_factory=list)
     # How many rows `rows` holds, at most `limit`.
     row_count: int = 0
@@ -71,7 +72,9 @@ class CatalogTable(BaseModel):
 
 
 class InsightsCatalogOutput(BaseModel):
-    # The tables insights.query reads, with their columns and how to read them.
+    # The tables insights.query reads, with their columns and how to read them;
+    # `documents` lists a document's `tags`, `source_link` and `dated_at` to count by,
+    # and no column of its text.
     tables: list[CatalogTable]
     # The most rows one statement returns; past it the answer is truncated.
     max_result_rows: int

@@ -14,6 +14,9 @@ from server.core import request_work
 from server.knowledge.app import source_access as app
 from server.knowledge.domain.access_list import AccessList, to_json
 from server.knowledge.domain.serving import Serving
+from server.knowledge.domain.source_bindings import WORKER_HISTORY
+from server.knowledge.store.source_access import active_sources
+from server.observability import degradations
 from server.operations.base import Role
 
 SID = "11111111-1111-4111-8111-111111111111"
@@ -84,6 +87,45 @@ def candidate(**changes):
     return {"namespace": MIRROR, "source_uri": URI, "doc_version": 10, "revision": 0, **changes}
 
 
+def _registry(marked: dict[str, bool]) -> AsyncMock:
+    """A registry whose one shared source carries a worker marker once `marked["now"]`."""
+
+    async def answer(statement, *, params):
+        assert params == {"org": "acme", "names": ["docs"]}
+        if marked["now"] and f"NOT {WORKER_HISTORY}" in statement:
+            return []
+        return [
+            {"namespace": "docs", "name": "source", "credential_mode": "shared", "source_id": SID}
+        ]
+
+    ch = AsyncMock()
+    ch.query_all.side_effect = answer
+    return ch
+
+
+async def test_a_source_marked_before_discovery_is_never_admitted(world, monkeypatch):
+    ch = _registry({"now": True})
+    monkeypatch.setattr(
+        app.store, "active_sources", lambda org, ns, **kw: active_sources(org, ns, ch=ch, **kw)
+    )
+    plan = await app.prepare("acme", ["docs"])
+    assert await plan.check([candidate()], chunks=True) == []
+    assert not plan.marked
+
+
+async def test_a_source_marked_after_discovery_is_refused_at_the_next_check(world, monkeypatch):
+    marked = {"now": False}
+    ch = _registry(marked)
+    monkeypatch.setattr(
+        app.store, "active_sources", lambda org, ns, **kw: active_sources(org, ns, ch=ch, **kw)
+    )
+    plan = await app.prepare("acme", ["docs"])
+    assert len(await plan.check([candidate()], chunks=True)) == 1
+    marked["now"] = True
+    assert await plan.check([candidate()], chunks=True) == []
+    assert plan.marked
+
+
 async def test_owner_resolution_is_shared_within_one_batch_and_fresh_in_the_next(world):
     world["doc"]["access_json"] = to_json(AccessList(owner="owner@example.com"))
     plan = await app.prepare("acme", ["docs"])
@@ -112,10 +154,46 @@ async def test_checked_document_retains_its_scope_and_metadata(world):
 
 @pytest.mark.parametrize("stage", ["sources", "mirrors", "listings", "reader"])
 async def test_unconditional_read_failure_has_one_public_marker(world, stage):
+    """The marker is the request's, read before any candidate: a query that matches a
+    hidden document and one that matches nothing name it alike."""
     world[stage].side_effect = RuntimeError("private row or backend cause")
-    plan = await app.prepare("acme", ["docs"])
-    assert await plan.check([candidate()], chunks=True) == []
-    assert plan.marked and plan.unread and world["bag"].mirror_unread
+    world["doc"]["access_json"] = to_json(AccessList(emails=("other@example.com",)))
+    answers = []
+    for candidates in ([candidate()], []):
+        degradations.begin()
+        plan = await app.prepare("acme", ["docs"])
+        assert await plan.check(candidates, chunks=True) == []
+        assert plan.marked and plan.unread and world["bag"].mirror_marked
+        answers.append(degradations.current())
+    assert answers == [["knowledge: mirror_unread"]] * 2
+
+
+@pytest.mark.parametrize("stage", ["metadata", "heads", "groups", "owner"])
+async def test_a_failed_candidate_read_names_nothing_a_query_with_no_candidate_would_not(
+    world, monkeypatch, stage
+):
+    """A list, members, heads or owner read runs only for a candidate, and candidates
+    include documents the reader may not see: its failure leaves `degraded` as a query
+    that matched nothing leaves it."""
+    if stage == "heads":
+        monkeypatch.setattr(app.pg, "enabled", lambda: True)
+    world["doc"]["access_json"] = to_json(
+        AccessList(groups=("team@example.com",))
+        if stage == "groups"
+        else AccessList(owner="alias@example.com")
+        if stage == "owner"
+        else AccessList(emails=("other@example.com",))
+    )
+    world[stage].side_effect = RuntimeError("private candidate error")
+    answers = []
+    for candidates in ([candidate()], []):
+        degradations.begin()
+        plan = await app.prepare("acme", ["docs"])
+        assert await plan.check(candidates, chunks=True) == []
+        assert not plan.unread
+        answers.append(degradations.current())
+    assert answers == [[], []]
+    assert world[stage].await_count == 1  # the hidden candidate's read did fail
 
 
 async def test_no_active_mirrored_source_runs_no_leg(world):
@@ -166,7 +244,7 @@ async def test_candidate_failure_discards_prior_results_without_read_marker(
         world["doc"]["access_json"] = to_json(AccessList(owner="alias@example.com"))
     world[stage].side_effect = RuntimeError("private candidate error")
     assert await plan.check([candidate()], chunks=True) == []
-    assert plan.failed and not plan.unread and not world["bag"].mirror_unread
+    assert plan.failed and not plan.unread
     assert await plan.check([candidate()], chunks=True) == []
 
 
@@ -390,7 +468,7 @@ async def test_content_is_discarded_if_access_changes_during_hydration(world, mo
     assert await source_search.hydrate(plan, {"semantic": [retained]}, model="fake") == {
         "semantic": []
     }
-    assert not plan.failed and not plan.unread and not world["bag"].mirror_unread
+    assert not plan.failed and not plan.unread
 
 
 @pytest.mark.parametrize(
@@ -410,7 +488,7 @@ async def test_each_batch_refreshes_current_source_and_reader_evidence(world, ch
     else:
         world["reader"].return_value = ReaderIdentity("lee", frozenset(), frozenset())
     assert await plan.check([candidate()], chunks=True) == []
-    assert not plan.failed and not plan.unread and not world["bag"].mirror_unread
+    assert not plan.failed and not plan.unread
 
 
 @pytest.mark.parametrize("stage", ["sources", "mirrors", "listings", "reader"])
@@ -419,7 +497,7 @@ async def test_scope_refresh_failures_are_conditional_without_unread(world, stag
     assert await plan.check([candidate()], chunks=True)
     world[stage].side_effect = RuntimeError("private refresh failure")
     assert await plan.check([candidate()], chunks=True) == []
-    assert plan.failed and not plan.unread and not world["bag"].mirror_unread
+    assert plan.failed and not plan.unread
 
 
 async def test_refresh_never_adds_new_source_legs_or_rebinds_initial_sources(world):
@@ -489,7 +567,7 @@ async def test_overlapping_checks_cannot_restore_a_source_after_observing_its_re
     started, release = asyncio.Event(), asyncio.Event()
     calls = 0
 
-    async def active_sources(*_args):
+    async def active_sources(*_args, **_kwargs):
         nonlocal calls
         calls += 1
         if calls == 1:
@@ -544,3 +622,16 @@ async def test_conditional_refresh_preserves_discovery_sources_and_reader(world)
     assert initial_reader.emails == frozenset({"lee@example.com"})
     plan.discovery_sources.clear()
     assert plan.discovery_sources == {(MIRROR, SID): "docs"}
+
+
+async def test_serves_matches_a_source_by_its_own_namespace_and_id(world):
+    plan = await app.prepare("acme", ["docs"])
+    assert plan.serves("docs", SID)
+    # The same id under another namespace is another registration.
+    assert not plan.serves("notes", SID)
+    # The plan's keys carry the mirror's name, which no caller names a source by.
+    assert not plan.serves(MIRROR, SID)
+    assert not plan.serves("docs", "22222222-2222-4222-8222-222222222222")
+    # A source whose listing aged out of the bound is dropped, so it is not served.
+    world["listings"].return_value[0]["started_at"] = NOW - timedelta(seconds=3601)
+    assert not (await app.prepare("acme", ["docs"])).serves("docs", SID)

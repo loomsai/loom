@@ -10,6 +10,8 @@ from typing import Any
 
 from server.code.app.repo_scope import repo_namespace_in_scope
 from server.core.diagnostics import private_work
+from server.core.errors import ValidationError
+from server.core.past_time import Instants, Kind
 from server.core.request_work import mirror_marked
 from server.knowledge.app import live_search
 from server.memory.api.models_loom_search import (
@@ -18,10 +20,52 @@ from server.memory.api.models_loom_search import (
     SearchInput,
     SearchOutput,
 )
-from server.memory.app.loom_search.fanout import search_sections
+from server.memory.api.models_search import MemorySearchInput
+from server.memory.app import past_time
+from server.memory.app.loom_search.fanout import SERVED_MEMORY_HITS, search_sections
 from server.memory.app.loom_search.tracker_leg import prepare_tracker_search
+from server.memory.app.search import date_window
+from server.observability import degradations
 
 log = logging.getLogger(__name__)
+
+# The kinds the search returns with no time field and not with one.
+_LEFT_OUT_AT_A_PAST_TIME: tuple[Kind, ...] = ("documents", "conversations", "tracker")
+
+
+async def _search_at(input: SearchInput, instants: Instants) -> SearchOutput:
+    """The search at another time: the memory section alone, over the addressed
+    namespace and every agent, as `memory.search` answers there with the same time
+    fields, the namespace's shared copies at that time among its hits. No other section
+    is run; each comes back empty, and `coverage` names the kinds left out."""
+    from server.memory.app.search.past_time import search_at
+
+    with degradations.unit():
+        found = await search_at(
+            MemorySearchInput(
+                org=input.org,
+                namespace=input.namespace,
+                agent="*",
+                query=input.query,
+                top_k=input.top_k,
+                tags=[t for t in input.tags if t],
+                bodies=input.bodies,
+            ),
+            instants,
+            searched=_LEFT_OUT_AT_A_PAST_TIME,
+        )
+    memory = found.model_dump(mode="json")
+    memory.pop("coverage", None)
+    empty: dict[str, Any] = {"results": []}
+    out = SearchOutput(
+        coverage=found.coverage,
+        memory=memory,  # type: ignore[arg-type]
+        knowledge=dict(empty),  # type: ignore[arg-type]
+        profile=dict(empty),
+        conversations=dict(empty),
+    )
+    out._memory_hits = list(found.results)
+    return out
 
 
 async def handle_search(input: SearchInput) -> SearchOutput:
@@ -34,10 +78,34 @@ async def handle_search(input: SearchInput) -> SearchOutput:
     from server.auth.fanout import namespaces_to_search
     from server.observability.capture_consent import narrow_to
 
-    namespace_scope = input.namespace_scope
+    if input.reviewed_only and input.bodies == "unit":
+        # Refused before any read: a unit body is document text, which no review covers.
+        raise ValidationError("reviewed_only cannot be combined with bodies")
+    # Refused before any leg runs, so no section answers it as its own error.
+    date_window.window(input)  # refuses `until` earlier than `since`
+    # A time field reads the version history of the addressed namespace by its own
+    # short path: nothing below serves a request that carries one.
+    instants = past_time.instants_of(
+        "search.query",
+        known_as_of=input.known_as_of,
+        as_of=input.as_of,
+        todays={
+            "namespace_scope": input.namespace_scope == "all_mine",
+            "live": input.live,
+            "page": input.page.strip(),
+            "bodies": input.bodies == "unit",
+            "reviewed_only": input.reviewed_only,
+            "since": input.since is not None,
+            "until": input.until is not None,
+        },
+    )
+    if instants is not None:
+        return await _search_at(input, instants)
+    namespace_scope = input.namespace_scope or "all_mine"
     try:
         read, _ = await namespaces_to_search(input.org, input.namespace, namespace_scope)
     except Exception as e:  # noqa: BLE001 — no fan-out namespaces narrows the search, never widens
+        degradations.partial("loom_search", "namespaces_unresolved", e)
         log.warning("search namespace resolution failed (non-fatal): %s", e)
         # Consent is narrowed below over the addressed namespace (plus the code
         # scope's repository namespace), so no leg reads wider than its consent.
@@ -45,7 +113,13 @@ async def handle_search(input: SearchInput) -> SearchOutput:
     # Under a code scope the repository's documents and decisions are read too (on a later
     # page, its documents only).
     repo_namespace = await repo_namespace_in_scope(input.org)
-    tracker_plan = await prepare_tracker_search(input.query, org=input.org, top_k=input.top_k)
+    # Under `reviewed_only` only the memory section answers: no tracker plan is made and
+    # the live sources are not asked, so the answer holds no row the review does not cover.
+    tracker_plan = (
+        None
+        if input.reviewed_only
+        else await prepare_tracker_search(input.query, org=input.org, top_k=input.top_k)
+    )
     consent_namespaces = [*read, repo_namespace] if repo_namespace else list(read)
     if tracker_plan and tracker_plan.org == input.org:
         consent_namespaces.extend(
@@ -55,7 +129,10 @@ async def handle_search(input: SearchInput) -> SearchOutput:
     if tracker_plan and tracker_plan.org != input.org:
         await narrow_to(tracker_plan.org, list(tracker_plan.namespaces))
     live_task = None
-    if input.live and not input.page.strip() and not input.tags:
+    # A live hit is undated: under a window the live sources are not asked either.
+    if input.live and not (
+        input.reviewed_only or date_window.asked(input) or input.page.strip() or input.tags
+    ):
         live_task = asyncio.create_task(
             live_search.search(
                 input.org,
@@ -71,8 +148,10 @@ async def handle_search(input: SearchInput) -> SearchOutput:
             namespace=input.namespace,
             agent=input.agent,
             query=input.query,
+            phrase=input.phrase,
             top_k=input.top_k,
             tags=[t for t in input.tags if t],
+            kinds_first=input.kinds_first,
             namespace_scope=namespace_scope,
             recipe=input.recipe,
             bodies=input.bodies,
@@ -80,6 +159,11 @@ async def handle_search(input: SearchInput) -> SearchOutput:
             explain=input.explain,
             repo_namespace=repo_namespace,
             tracker_plan=tracker_plan,
+            reviewed_only=input.reviewed_only,
+            include_scoped=input.include_scoped,
+            include_turns=input.include_turns,
+            since=input.since,
+            until=input.until,
         )
         result = await live_task if live_task is not None else None
         with private_work() if mirror_marked() else nullcontext():
@@ -98,7 +182,10 @@ async def handle_search(input: SearchInput) -> SearchOutput:
                     ]
                 )
             _record_gap_miss(input, payload, repo_namespace or "")
-            return SearchOutput.model_validate(payload)
+            served = payload.pop(SERVED_MEMORY_HITS, [])  # none from a stand-in fan-out
+            out = SearchOutput.model_validate(payload)
+            out._memory_hits = served
+            return out
     finally:
         if live_task is not None and not live_task.done():
             live_task.cancel()
@@ -120,6 +207,8 @@ def _record_gap_miss(input: SearchInput, payload: dict[str, Any], repo_namespace
 
     if not settings.knowledge_gaps_enabled:
         return
+    if input.reviewed_only or date_window.asked(input):
+        return  # a filtered search that finds nothing is no gap in the namespace
     if payload.get("live"):
         return  # a live answer must not become a persisted unanswered-query contribution
     if input.page.strip() or input.tags:

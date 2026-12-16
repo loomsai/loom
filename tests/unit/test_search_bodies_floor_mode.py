@@ -5,6 +5,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from server.memory.api.models_search import _MemorySearchHit
 from server.memory.app.search.evidence import _apply_min_similarity_floor
 from server.memory.app.search.knobs import _floor_mode
@@ -202,7 +204,7 @@ def test_unit_bodies_fill_by_rank_then_escalate(monkeypatch):
     returned, elided, tokens = asyncio.run(ms._expand_unit_bodies(hits, inp))
     assert hits[0].content_excerpt == long_a and hits[0].body_truncated is False
     assert hits[1].content_excerpt == "clip b" and hits[1].body_truncated is True
-    assert hits[1].next == 'memory.get(memory_key="b")', (
+    assert hits[1].next == 'memory.get(namespace="n", memory_key="b")', (
         "over budget: clip stays, one-call escalation"
     )
     assert hits[2].content_excerpt == '{"x": 1}' and hits[2].body_truncated is False, (
@@ -215,6 +217,34 @@ def test_unit_bodies_fill_by_rank_then_escalate(monkeypatch):
     # _apply_bodies must not clip unit bodies afterwards
     _apply_bodies(hits, inp)
     assert hits[0].content_excerpt == long_a
+
+
+@pytest.mark.parametrize("body_version", [43, 44])
+async def test_unit_body_guidance_matches_its_evidence_head(monkeypatch, body_version):
+    from server.core.hashing import served_content_sha256
+    from server.memory import store as memory_repo
+    from server.memory.app.search.payload import _expand_unit_bodies
+    from server.memory.domain.use_guidance import guidance_for_row
+
+    async def fetch(identity, keys, **kw):
+        return [
+            SimpleNamespace(memory_key="a", value="full body", version=body_version, sensitivity="")
+        ]
+
+    monkeypatch.setattr(memory_repo, "get_many_by_keys", fetch)
+    hit = _hit("a", distance=0.1, excerpt="clip")
+    hit.version = 42  # The vector predates the head that supplied guidance.
+    hit.use_guidance = guidance_for_row({"status": "active"})
+    hit._guidance_content_sha256 = served_content_sha256("full body")
+    hit._guidance_head_version = 43
+    inp = SimpleNamespace(
+        bodies="unit", org="o", namespace="n", agent="a", user_id=None, session_id=None
+    )
+
+    await _expand_unit_bodies([hit], inp)
+
+    assert hit.content_excerpt == "full body"
+    assert (hit.use_guidance is not None) == (body_version == 43)
 
 
 def test_unit_bodies_is_a_no_op_for_other_modes_and_fails_open(monkeypatch):
@@ -295,13 +325,14 @@ def test_recent_first_places_the_runs_latest_memories_ahead_of_similarity(monkey
         user_id=None,
         session_id=None,
     )
-    out, _ = asyncio.run(ms._prepend_recent(hits, inp, {}))
+    out, _ = asyncio.run(ms._prepend_recent(hits, inp, {}, work={}))
     assert [h.memory_key for h in out] == ["s3", "s2", "a"], (
         "run's latest first, dedup, other run skipped, k kept"
     )
     assert out[0].score_components == {"recent_first": 1.0} and out[0].rank_score == 0.0
     assert out[1].score_components == {}, "an existing similarity hit keeps its own scores"
-    assert asyncio.run(ms._prepend_recent(hits, SimpleNamespace(recent_first=0), {}))[0] is hits
+    quiet = SimpleNamespace(recent_first=0)
+    assert asyncio.run(ms._prepend_recent(hits, quiet, {}, work={}))[0] is hits
 
 
 def test_min_body_chars_drops_near_empty_bodies_and_is_off_by_default():
@@ -349,6 +380,6 @@ def test_a_tier_hit_carries_its_row_tags_so_a_constraint_keeps_its_excerpt(monke
         session_id=None,
         bodies="excerpt",
     )
-    (hit,), _stale = asyncio.run(ms._prepend_recent([], inp, {}))
+    (hit,), _stale = asyncio.run(ms._prepend_recent([], inp, {}, work={}))
     _apply_bodies([hit], inp)
     assert hit.content_excerpt == rows[0].value

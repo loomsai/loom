@@ -35,19 +35,18 @@ repeated run can be retried as it is. To export a day again, delete its objects 
 
 `kind` in `usage` is `request` for a request, `worker` for a worker pass, `verdict` for a
 deferred `memory.ask` consistency check and `settle` for a deferred conflict settle. Every
-`/v1/me/*` route is one `operation`, `me`: the ledger names those rows after the request
-path, which can carry any string a caller sent. `users` and `sessions` are distinct counts
+`/v1/me/*` route is one `operation`, `me`. `users` and `sessions` are distinct counts
 within the row that leave out the `-` of a call that named none; a sum over rows counts a
 user once per row. `slow` and the latency quantiles are the SLI rollup's: they count the
-`ok` requests that rollup reads (an operation with an SLO class), `slow` those past their
-latency budget (a budget of 0 makes every one slow), and a row with none has latencies of 0.
-A `/v1/me/*` route, a deferred judgement or a worker pass counts in neither. The
-`namespaces` file is the state at `snapshot_at`, whatever `--day` says: a backfill of an
-old day gets that day's usage and today's namespaces. An unregistered namespace has
-`registered = false` and NULL registry columns. `created_on` and `last_memory_on` are days,
-not times: an exact time beside a hashed personal namespace could be matched to the person
-who signed up or wrote then. Rows are sorted by the hashed names, never by the names
-themselves.
+`ok` requests that rollup reads (an operation with an SLO class), `slow` those whose Loom
+time, their latency less their waits on model providers, passed their budget (a budget of 0
+makes every one slow), and a row with none has latencies of 0. A `/v1/me/*` route, a
+deferred judgement or a worker pass counts in neither. The `namespaces` file is the state at
+`snapshot_at`, whatever `--day` says: a backfill of an old day gets that day's usage and
+today's namespaces. An unregistered namespace has `registered = false` and NULL registry
+columns. `created_on` and `last_memory_on` are days, not times: an exact time beside a
+hashed personal namespace could be matched to the person who signed up or wrote then. Rows
+are sorted by the hashed names, never by the names themselves.
 
 ## What never leaves Loom
 
@@ -168,7 +167,8 @@ empty.
 
 The job reads ClickHouse with the release's Secret, settings, `extraEnv` and
 `extraVolumes`, as the web pods do, and writes nothing to it. A failed run shows as a
-failed Job; alert on the CronJob's last successful run being more than a day old.
+failed Job; alert on the CronJob's last successful run being more than a day old
+([watch](monitoring.md#watch)).
 
 A day whose run fails every attempt, or that misses its start window
 (`startingDeadlineSeconds`, one hour), is not exported later on its own: the next run

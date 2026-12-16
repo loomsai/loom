@@ -18,7 +18,7 @@ from typing import Any
 
 import numpy as np
 
-from server.memory.domain.memory_types import DEFINITION
+from server.memory.domain.memory_types import JUDGED_ALONE_TYPES
 
 UPDATE = "update"
 CONTRADICTION = "contradiction"
@@ -321,14 +321,50 @@ def action_for(
     return CLEAR
 
 
+def captured_update_eligible(
+    *,
+    policy: str,
+    verdict: str,
+    confidence: float,
+    threshold: float,
+    same_entity: bool,
+    same_attribute: bool,
+    winner_origin: str,
+    retired_origin: str,
+    winner_agent: str,
+    retired_agent: str,
+    winner_user_id: str,
+    retired_user_id: str,
+    cross_session: bool,
+) -> bool:
+    """Whether an owner-approved resolver update may settle captured rows.
+
+    All provenance arguments come from the signed capture claim persisted on each
+    row; caller supplied actor, source_class and source_trace are not evidence.
+    """
+    return (
+        policy == "resolver_update"
+        and verdict == UPDATE
+        and same_entity
+        and same_attribute
+        and confidence >= threshold
+        and winner_origin in {"claude-code", "codex"}
+        and retired_origin in {"claude-code", "codex"}
+        and winner_agent == retired_agent
+        and winner_user_id == retired_user_id
+        and not cross_session
+    )
+
+
 def later_close_siblings(vectors: list[list[float]], types: list[str], floor: float) -> set[int]:
     """The indexes of a batch's rows that have an EARLIER row of the same type at
     cosine >= `floor`. The verdicts compare each row with the store only, so an
     update inside one batch is marked here; the later row is the newer statement
-    (the batch keeps reading order). Rows without a vector, and definitions, never pair."""
+    (the batch keeps reading order). Rows without a vector, and rows judged alone
+    (`memory_types.JUDGED_ALONE_TYPES`), never pair."""
     groups: dict[tuple[str, int], list[int]] = {}
     for i, (vec, kind) in enumerate(zip(vectors, types, strict=True)):
-        if vec and kind != DEFINITION:
+        if vec and kind not in JUDGED_ALONE_TYPES:
             groups.setdefault((kind, len(vec)), []).append(i)
     out: set[int] = set()
     for idx in groups.values():

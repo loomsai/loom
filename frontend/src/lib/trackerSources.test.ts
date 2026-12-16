@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { ApiError } from "./errors";
 import { joinState } from "./joinActions";
 import {
   canAdminister,
+  FEED_ERROR_TEXT,
+  feedErrorText,
+  feedProviderLabel,
+  feedUnfilled,
   trackerVerbs,
   freshnessOf,
-  isOpAbsent,
   mappingProblems,
   namespaceLabel,
   namespaceState,
@@ -73,6 +75,22 @@ describe("namespaceState: member / pending / open / approval / closed × classif
       expect(namespaceState(ns({ classification: c, join_policy: "closed" }))).toBe("closed");
     });
   }
+  it("a delegated token joins through its creator off a restricted namespace: closed there, the rule elsewhere", () => {
+    for (const p of ["open", "approval", "closed"] as const) {
+      expect(namespaceState(ns({ classification: "standard", join_policy: p }), true)).toBe("closed");
+    }
+    expect(namespaceState(ns({ classification: "restricted", join_policy: "approval" }), true)).toBe("approval");
+    expect(namespaceState(ns({ classification: "standard", held_role: "viewer" }), true)).toBe("member");
+    expect(namespaceState(ns({ classification: "standard", pending_role: "viewer" }), true)).toBe("pending");
+  });
+  it("the held role decides membership, an own grant included; a server without the field reads member_role", () => {
+    expect(namespaceState(ns({ held_role: "viewer", join_policy: "open" }))).toBe("member");
+    // A delegated token's own grant its gate never reads: held, which no join changes.
+    expect(namespaceState(ns({ member_role: "viewer", held_role: "", join_policy: "open" }))).toBe("held");
+    expect(namespaceState(ns({ member_role: "viewer", held_role: "", pending_role: "admin" }))).toBe("pending");
+    expect(namespaceState(ns({ member_role: "viewer", join_policy: "open" }))).toBe("member");
+    expect(namespaceState(ns({ join_policy: "open" }))).toBe("open");
+  });
   it("an unregistered namespace is registering, even with a rule that would be open", () => {
     expect(namespaceState(ns({ registered: false, join_policy: "open" }))).toBe("registering");
   });
@@ -122,6 +140,54 @@ describe("sortSources, freshnessOf, namespaceLabel, canAdminister", () => {
   });
 });
 
+describe("what fills a source", () => {
+  const empty = { issues: 0, prs: 0, last_refresh_at: "" };
+  const run = { provider: "github", last_run_at: "2026-09-16T17:27:00+00:00", ok: true, error: "" };
+
+  it("is unfilled only with no reported run, zero issues and zero pull requests, read through Loom's views", () => {
+    expect(feedUnfilled(source({ feed: null, freshness: empty }))).toBe(true);
+    expect(feedUnfilled(source({ feed: null, freshness: empty, mode: "views" }))).toBe(true);
+    // A release behind, or an unread report: not known, so no warning.
+    expect(feedUnfilled(source({ freshness: empty }))).toBe(false);
+    // A run was reported, whether it succeeded or failed.
+    expect(feedUnfilled(source({ feed: run, freshness: empty }))).toBe(false);
+    expect(feedUnfilled(source({ feed: { ...run, ok: false, error: "provider" }, freshness: empty }))).toBe(false);
+    // The team's own job filled it.
+    expect(feedUnfilled(source({ feed: null, freshness: { ...empty, issues: 1 } }))).toBe(false);
+    expect(feedUnfilled(source({ feed: null, freshness: { ...empty, prs: 1 } }))).toBe(false);
+    // The counts were not read.
+    expect(feedUnfilled(source({ feed: null, freshness: {} }))).toBe(false);
+    // A feed cannot write a mapped source.
+    expect(feedUnfilled(source({ feed: null, freshness: empty, mode: "mapping" }))).toBe(false);
+  });
+
+  it("names the provider as a person writes it", () => {
+    expect(feedProviderLabel("github")).toBe("GitHub");
+    expect(feedProviderLabel("linear")).toBe("Linear");
+    expect(feedProviderLabel("")).toBe("Not reported");
+    expect(feedProviderLabel("gitlab")).toBe("gitlab");
+    // A name of an Object member is a provider this build does not know, shown as sent.
+    expect(feedProviderLabel("constructor")).toBe("constructor");
+  });
+
+  it("has a sentence for each code, and falls back for one it does not hold", () => {
+    const codes = ["credential", "provider", "capacity", "refused", "timeout", "internal"];
+    expect(Object.keys(FEED_ERROR_TEXT).sort()).toEqual([...codes].sort());
+    for (const code of codes) {
+      expect(feedErrorText(code)).toBe(FEED_ERROR_TEXT[code]);
+      expect(feedErrorText(code)).toMatch(/\.$/);
+    }
+    // "token or key" holds for a GitHub token, a GitHub application key and a Linear API key.
+    expect(feedErrorText("credential")).toBe(
+      "The provider refused the feed's credential. Give the feed a valid token or key.",
+    );
+    expect(feedErrorText("quota")).toBe("The feed failed (quota).");
+    expect(feedErrorText("")).toBe("The feed failed.");
+    // A code named like an Object member is still an unknown code.
+    expect(feedErrorText("toString")).toBe("The feed failed (toString).");
+  });
+});
+
 describe("trackerVerbs", () => {
   const pub = ns({ namespace: "tracker-pub", member_role: "admin" });
   const priv = ns({ namespace: "tracker-priv", classification: "restricted", member_role: "admin" });
@@ -139,6 +205,12 @@ describe("trackerVerbs", () => {
     expect(trackerVerbs(mixed, "dev", admin)).toEqual({ manage: true, reason: "" });
     expect(trackerVerbs(mixed, "dev", { org: "other", roles: ["admin"] }).manage).toBe(false);
     expect(trackerVerbs(mixed, "dev", null).manage).toBe(false);
+  });
+  it("an admin role read through the creator manages a public tracker, as the server's gate admits it", () => {
+    const inherited = ns({ namespace: "tracker-pub", held_role: "admin" });
+    expect(trackerVerbs(source({ namespaces: [inherited] }), "clickhouse", null).manage).toBe(true);
+    expect(canAdminister(source({ origin: "registry", namespaces: [inherited] }), true)).toBe(true);
+    expect(canAdminister(source({ origin: "registry", namespaces: [ns({ held_role: "viewer" })] }), true)).toBe(false);
   });
   it("managing needs every namespace, public ones too", () => {
     const notPub = ns({ namespace: "tracker-pub2", member_role: "viewer" });
@@ -165,18 +237,5 @@ describe("mappingProblems", () => {
   it("asks for the items table first when it is absent, and nothing for no mapping", () => {
     expect(mappingProblems(null)).toEqual([]);
     expect(mappingProblems({ version: 1, tables: {} })).toEqual(["Pick the table that holds your items."]);
-  });
-});
-
-describe("isOpAbsent: a server without the tracker-source ops is a stated result", () => {
-  it("404 and 405 are absent; an unknown-op code is absent", () => {
-    expect(isOpAbsent(new ApiError({ status: 404 }))).toBe(true);
-    expect(isOpAbsent(new ApiError({ status: 405 }))).toBe(true);
-    expect(isOpAbsent(new ApiError({ status: 400, code: "UNKNOWN_OP" }))).toBe(true);
-  });
-  it("a refusal, a server error or a network error is not", () => {
-    expect(isOpAbsent(new ApiError({ status: 403, code: "AUTH_INSUFFICIENT" }))).toBe(false);
-    expect(isOpAbsent(new ApiError({ status: 500 }))).toBe(false);
-    expect(isOpAbsent(new Error("Failed to fetch"))).toBe(false);
   });
 });

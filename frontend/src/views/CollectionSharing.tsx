@@ -172,6 +172,194 @@ function wayUp(collection: CollectionEntry, byName: Map<string, CollectionEntry>
 
 type SharingAnswer = { key: string; grants: ReadAt[] } | { key: string; error: unknown };
 
+/** The grants on a collection and on each parent above it, the collection's own first. Its
+ *  own failure rejects; a parent's is named in its place (`failed`), not fatal. */
+function readWayUp(org: string, [own = "", ...parents]: string[], signal?: AbortSignal): Promise<ReadAt[]> {
+  return Promise.all([
+    allGrants({ org, namespace: own }, signal),
+    ...parents.map((namespace) =>
+      allGrants({ org, namespace }, signal).catch(
+        (e): ReadAt => ({
+          namespace,
+          rows: [],
+          failed: true,
+          refused: e instanceof ApiError && e.status === 403,
+        }),
+      ),
+    ),
+  ]);
+}
+
+/** Who can see anything on a deployment with sign-in off. */
+export const SIGN_IN_OFF = { who: "Everyone who can reach this server", how: "sign-in is off" };
+
+/**
+ * Who can see a collection, read over its own grants and each parent's: the one read the
+ * Library's header and the add-source dialog's destination both show. `line` words it with
+ * the read's states (loading, could not be read with Retry, not shown to you, sign-in off);
+ * a namespace, null here, has no line. The person's own collection and a deployment with
+ * sign-in off read no grants.
+ */
+export function useAudience({
+  org,
+  collection,
+  byName,
+  repeated,
+  truncated = false,
+  empty = false,
+  retryFocus = focusViewHeading,
+}: {
+  org: string;
+  /** The collection, or null for a namespace. */
+  collection: CollectionEntry | null;
+  /** Every collection the person can read, by name: the parents whose grants reach it. */
+  byName: Map<string, CollectionEntry>;
+  /** Titles two collections share (`repeatedTitles`): those name their address too, as the
+   *  path does. */
+  repeated: Set<string>;
+  /** The list of collections was cut short: a parent missing from it may be past its end. */
+  truncated?: boolean;
+  /** It holds no documents yet. */
+  empty?: boolean;
+  /** Where Retry sends the focus: the page's heading, as a list's Retry does. */
+  retryFocus?: () => void;
+}) {
+  const whoami = useStore((s) => s.whoami);
+  const [version, setVersion] = useState(0);
+  const { chain, above } = useMemo(
+    () => (collection ? wayUp(collection, byName) : { chain: [], above: null }),
+    [collection, byName],
+  );
+  // The places read, by name: the list of collections is read again (and `chain` rebuilt)
+  // on every write elsewhere, which must not read the grants again.
+  const names = chain.map((c) => c.namespace);
+  const chainKey = names.join("/");
+  const key = `${org} ${chainKey}`;
+  const currentKey = useRef(key);
+  currentKey.current = key;
+  // The last answer, by the places it was read for: one for another collection reads as
+  // loading, so its words never show under this one; a read again of these places keeps it.
+  const [state, setState] = useState<SharingAnswer | null>(null);
+  const [reading, setReading] = useState(false);
+  // With sign-in off every request is served, so the grants say nothing of who can see it.
+  const signInOff = isAuthDisabled();
+  const readsNoGrants = !collection || collection.personal || signInOff;
+  useAbortableEffect(
+    (signal, live) => {
+      if (readsNoGrants) return;
+      setReading(true);
+      // The collection's own grants decide the line; a parent's failure is named, not fatal.
+      readWayUp(org, names, signal)
+        .then((grants) => {
+          if (live()) setState({ key, grants });
+        })
+        .catch((error) => {
+          if (live()) setState({ key, error });
+        })
+        .finally(() => {
+          if (live()) setReading(false);
+        });
+    },
+    // `chainKey` stands in for `chain` and its `names`, rebuilt on every read of the list,
+    // and `key` is `org` with it.
+    [org, chainKey, readsNoGrants, version],
+  );
+  // Reads the grants once more and answers them to the caller; the line shows that answer
+  // too, unless another collection is read by then.
+  const again = async (): Promise<ReadAt[]> => {
+    try {
+      const grants = await readWayUp(org, names);
+      if (currentKey.current === key) setState({ key, grants });
+      return grants;
+    } catch (error) {
+      if (currentKey.current === key) setState({ key, error });
+      throw error;
+    }
+  };
+
+  const titleOf = (ns: string) => {
+    const c = byName.get(ns);
+    return c ? distinctTitle(c, repeated) : ns;
+  };
+  const answer = state?.key === key ? state : null;
+  const read = answer && "grants" in answer ? answer.grants : null;
+  // The collection's own read was refused (403), not failed: said as "isn't shown to you".
+  const refusedOwn = !!answer && "error" in answer && answer.error instanceof ApiError && answer.error.status === 403;
+  const hiddenWords = above ? hiddenWhat(truncated) : null;
+  const words =
+    collection && !readsNoGrants && read
+      ? whoCanSee({ grants: read, me: whoami?.subject ?? "", org, titleOf, above: hiddenWords, empty })
+      : null;
+
+  let line: ReactNode = null;
+  if (collection && signInOff) {
+    line = <Words icon="users" who={SIGN_IN_OFF.who} how={SIGN_IN_OFF.how} />;
+  } else if (collection?.personal) {
+    line = <Words icon="lock" who="Only you" how="Your own files: they can't be shared" />;
+  } else if (collection && answer === null) {
+    line = (
+      <Line>
+        <LoadingSkeleton label="Loading who can see it">
+          <Skeleton className="h-3.5 w-72 max-w-full" />
+        </LoadingSkeleton>
+      </Line>
+    );
+  } else if (collection && answer && "error" in answer) {
+    line = (
+      <Line busy={reading}>
+        <Icon name="warning" size="sm" aria-hidden="true" className="shrink-0" />
+        <span role="alert" className="min-w-0 break-words">
+          {refusedOwn
+            ? `Who can see it isn't shown to you: ${errorLine(answer.error, { read: true })}`
+            : `Couldn't read who can see it: ${errorLine(answer.error, { read: true })}`}
+        </span>
+        {!refusedOwn && (
+          <Link
+            component="button"
+            type="button"
+            size="sm"
+            // Retry swaps the error for the placeholder until the read answers, so a second
+            // failure mounts a fresh alert, which is announced; focus goes to the page's
+            // heading, as a list's Retry sends it.
+            onClick={() => {
+              retryFocus();
+              setState(null);
+              setVersion((n) => n + 1);
+            }}
+          >
+            Retry
+          </Link>
+        )}
+      </Line>
+    );
+  } else if (words) {
+    line = <Words icon={words.onlyYou ? "lock" : "users"} who={words.who} how={words.how} busy={reading} />;
+  }
+
+  return {
+    line,
+    /** The grants read, the collection's own first; null while unread and when its own read failed. */
+    grants: read,
+    /** `whoCanSee` over them; null with no grants read. */
+    words,
+    /** The read answered for this collection, with grants or with a failure. */
+    answered: answer !== null,
+    /** Its own read failed, with `error`; `refused`: with a 403. */
+    failed: !!answer && "error" in answer,
+    error: answer && "error" in answer ? answer.error : null,
+    refused: refusedOwn,
+    reading,
+    signInOff,
+    chain,
+    /** A parent missing from the list, in words, whose grants reach it unseen. */
+    above: hiddenWords,
+    titleOf,
+    /** Read again, keeping the words shown meanwhile. */
+    refresh: () => setVersion((n) => n + 1),
+    again,
+  };
+}
+
 /**
  * A collection's sharing in the Library's header, read once for both places that show it:
  * `line`, who can see it in words (the people, groups and agents its grants and its parents'
@@ -211,7 +399,6 @@ export function useCollectionSharing({
   /** Show a parent in the Library, from the dialog. */
   onOpenPlace: (collection: string) => void;
 }) {
-  const whoami = useStore((s) => s.whoami);
   const [openFor, setOpenFor] = useState<string | null>(null);
   // The dialog closed because one of its parent links opened another place: the focus goes
   // to that page's heading, not back to Share, which the arrival could not do while the
@@ -219,123 +406,13 @@ export function useCollectionSharing({
   const leftFor = useRef(false);
   // The dialog wrote a grant since it opened: its close reads the grants again.
   const changed = useRef(false);
-  const [version, setVersion] = useState(0);
   useEffect(() => {
     // A move closes the dialog: what it changed is read on the next place anyway.
     setOpenFor(null);
     changed.current = false;
   }, [place]);
-  const { chain, above } = useMemo(
-    () => (collection ? wayUp(collection, byName) : { chain: [], above: null }),
-    [collection, byName],
-  );
-  // The places read, by name: the list of collections is read again (and `chain` rebuilt)
-  // on every write elsewhere, which must not read the grants again.
-  const chainKey = chain.map((c) => c.namespace).join("/");
-  const key = `${org} ${chainKey}`;
-  // The last answer, by the places it was read for: one for another collection reads as
-  // loading, so its words never show under this one; a read again of these places keeps it.
-  const [state, setState] = useState<SharingAnswer | null>(null);
-  const [reading, setReading] = useState(false);
-  // With sign-in off every request is served, so the grants say nothing of who can see it.
-  const signInOff = isAuthDisabled();
-  const readsNoGrants = !collection || collection.personal || signInOff;
-  useAbortableEffect(
-    (signal, live) => {
-      if (readsNoGrants) return;
-      setReading(true);
-      // The collection's own grants decide the line; a parent's failure is named, not fatal.
-      const [own, ...parents] = chain.map((c) => c.namespace);
-      Promise.all([
-        allGrants({ org, namespace: own }, signal),
-        ...parents.map((namespace) =>
-          allGrants({ org, namespace }, signal).catch(
-            (e): ReadAt => ({
-              namespace,
-              rows: [],
-              failed: true,
-              refused: e instanceof ApiError && e.status === 403,
-            }),
-          ),
-        ),
-      ])
-        .then((grants) => {
-          if (live()) setState({ key, grants });
-        })
-        .catch((error) => {
-          if (live()) setState({ key, error });
-        })
-        .finally(() => {
-          if (live()) setReading(false);
-        });
-    },
-    // `chainKey` stands in for `chain`, rebuilt on every read of the list, and `key` is
-    // `org` with it.
-    [org, chainKey, readsNoGrants, version],
-  );
-
-  const titleOf = (ns: string) => {
-    const c = byName.get(ns);
-    return c ? distinctTitle(c, repeated) : ns;
-  };
-  const answer = state?.key === key ? state : null;
-  const read = answer && "grants" in answer ? answer.grants : null;
-  // The collection's own read was refused (403), not failed: said as "isn't shown to you".
-  const refusedOwn = !!answer && "error" in answer && answer.error instanceof ApiError && answer.error.status === 403;
-  const hiddenWords = above ? hiddenWhat(truncated) : null;
-
-  let line: ReactNode = null;
-  if (collection && signInOff) {
-    line = <Words icon="users" who="Everyone who can reach this server" how="sign-in is off" />;
-  } else if (collection?.personal) {
-    line = <Words icon="lock" who="Only you" how="Your own files: they can't be shared" />;
-  } else if (collection && answer === null) {
-    line = (
-      <Line>
-        <LoadingSkeleton label="Loading who can see it">
-          <Skeleton className="h-3.5 w-72 max-w-full" />
-        </LoadingSkeleton>
-      </Line>
-    );
-  } else if (collection && answer && "error" in answer) {
-    line = (
-      <Line busy={reading}>
-        <Icon name="warning" size="sm" aria-hidden="true" className="shrink-0" />
-        <span role="alert" className="min-w-0 break-words">
-          {refusedOwn
-            ? `Who can see it isn't shown to you: ${errorLine(answer.error, { read: true })}`
-            : `Couldn't read who can see it: ${errorLine(answer.error, { read: true })}`}
-        </span>
-        {!refusedOwn && (
-          <Link
-            component="button"
-            type="button"
-            size="sm"
-            // Retry swaps the error for the placeholder until the read answers, so a second
-            // failure mounts a fresh alert, which is announced; focus goes to the page's
-            // heading, as a list's Retry sends it.
-            onClick={() => {
-              focusViewHeading();
-              setState(null);
-              setVersion((n) => n + 1);
-            }}
-          >
-            Retry
-          </Link>
-        )}
-      </Line>
-    );
-  } else if (collection && read) {
-    const words = whoCanSee({
-      grants: read,
-      me: whoami?.subject ?? "",
-      org,
-      titleOf,
-      above: hiddenWords,
-      empty,
-    });
-    line = <Words icon={words.onlyYou ? "lock" : "users"} who={words.who} how={words.how} busy={reading} />;
-  }
+  const audience = useAudience({ org, collection, byName, repeated, truncated, empty });
+  const { line, grants: read, refused: refusedOwn, signInOff, chain, above: hiddenWords, titleOf } = audience;
 
   const button =
     collection && !collection.personal ? (
@@ -368,7 +445,7 @@ export function useCollectionSharing({
           : "Who can see that collection isn't shown to you.",
       });
     }
-  } else if (answer && "error" in answer && (chain.length > 1 || hiddenWords)) {
+  } else if (audience.failed && (chain.length > 1 || hiddenWords)) {
     // The header's read failed: the parents are there, but who they let in is unknown, in
     // the header's words (a refusal is not a failure).
     inherited.push({
@@ -385,7 +462,7 @@ export function useCollectionSharing({
       onOpenChange={(v) => {
         if (v) return;
         setOpenFor(null);
-        if (changed.current) setVersion((n) => n + 1);
+        if (changed.current) audience.refresh();
         changed.current = false;
       }}
       onChanged={() => {
@@ -397,7 +474,7 @@ export function useCollectionSharing({
       label={shown.title?.trim() || undefined}
       // The collection's role decides, not a token claim: none reaches a collection.
       manage={shown.role === "admin"}
-      inherited={signInOff || (chain.length === 1 && !hiddenWords) ? [] : answer === null ? null : inherited}
+      inherited={signInOff || (chain.length === 1 && !hiddenWords) ? [] : !audience.answered ? null : inherited}
       onCloseAutoFocus={(e) => {
         if (!leftFor.current) return;
         leftFor.current = false;

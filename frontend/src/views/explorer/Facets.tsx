@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { Badge } from "@clickhouse/click-ui/Badge";
 import { Button } from "@clickhouse/click-ui/Button";
 import { Checkbox } from "@clickhouse/click-ui/Checkbox";
 import { Select } from "@clickhouse/click-ui/Select";
@@ -6,7 +7,7 @@ import type { TaxonomyResponse } from "../../api";
 import { Chip, SectionHeading, TipTarget } from "../../components/ui";
 import { COMMUNITY_PALETTE, HOP_COLORS, HOP_EMPHASIS, type LabelMode } from "./Canvas";
 import { PROVENANCE_TIERS, relationLabel, today, type EdgeFilters, type Provenance } from "./model";
-import { communitiesCopy } from "./notices";
+import { communitiesCopy, type GraphDateNotice } from "./notices";
 import { oneOf } from "../../lib/oneOf";
 
 /**
@@ -42,6 +43,8 @@ export interface FacetsProps {
   onTags: (s: Set<string>) => void;
   asOf: string;
   onAsOf: (d: string) => void;
+  /** What the answer shown covers at the chosen date; null while no date is chosen. */
+  dateNotice?: GraphDateNotice | null;
   hops: number;
   onHops: (n: number) => void;
   perHop: number;
@@ -107,6 +110,7 @@ export function Facets({
   onTags,
   asOf,
   onAsOf,
+  dateNotice,
   hops,
   onHops,
   perHop,
@@ -197,6 +201,19 @@ export function Facets({
         <span id="graph-as-of-hint" className="sr-only">
           Replay the graph as it stood at the end of this day
         </span>
+        {dateNotice && (
+          <div className="mt-1.5 space-y-1" data-testid="graph-date-coverage">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Badge
+                size="sm"
+                state={dateNotice.complete ? "success" : "warning"}
+                text={dateNotice.complete ? "complete" : "incomplete"}
+              />
+              <span className="caption">{dateNotice.head}</span>
+            </div>
+            {dateNotice.sentence && <p className="caption break-words">{dateNotice.sentence}</p>}
+          </div>
+        )}
       </Section>
 
       {communities.length > 0 && (

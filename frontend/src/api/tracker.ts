@@ -182,12 +182,27 @@ export async function rotateTrackerSource(
   return post("/v1/tracker.source.rotate", { org, name, user, password });
 }
 
-export async function removeTrackerSource(
-  org: string,
-  name: string,
-  confirm: string,
-): Promise<{ name: string; deactivated: boolean; namespaces_retired: string[] }> {
+export async function removeTrackerSource(org: string, name: string, confirm: string): Promise<TrackerSourceRemoved> {
   return post("/v1/tracker.source.remove", { org, name, confirm });
+}
+
+export interface TrackerSourceRemoved {
+  name: string;
+  deactivated: boolean;
+  namespaces_retired: string[];
+  /** Namespaces kept, with their documents, while a legal hold is active on them. Absent
+   *  from a server a release behind. */
+  namespaces_under_legal_hold?: string[];
+}
+
+/** The notice of a removal that kept namespaces under legal hold, with what finishes it;
+ *  "" when none was kept. */
+export function heldNamespacesNotice(held: readonly string[]): string {
+  if (!held.length) return "";
+  const one = held.length === 1;
+  return one
+    ? `1 namespace stays under legal hold: ${held[0]}. Release the hold, then delete it.`
+    : `${held.length} namespaces stay under legal hold: ${held.join(", ")}. Release the holds, then delete them.`;
 }
 
 /** The contract before a connection — every table and column Loom reads, what each holds, and a blank view per table (no I/O). */

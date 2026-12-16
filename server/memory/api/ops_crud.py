@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from server.memory.api.models_apply import MemoryApplyInput, MemoryApplyOutput
 from server.memory.api.models_crud import (
+    MemoryAmendInput,
+    MemoryAmendOutput,
+    MemoryApplyEverywhereInput,
+    MemoryApplyEverywhereOutput,
     MemoryAutoRetirementsInput,
     MemoryAutoRetirementsOutput,
     MemoryClearInput,
@@ -41,7 +45,10 @@ from server.memory.api.models_crud import (
     MemoryVerifyInput,
     MemoryVerifyOutput,
 )
+from server.memory.app.amend import amend_audit_subject, handle_memory_amend
+from server.memory.app.apply_everywhere import handle_memory_apply_everywhere
 from server.memory.app.apply_ops import (
+    apply_audit_subject,
     handle_memory_apply,
     handle_memory_sweep_expired,
 )
@@ -57,12 +64,17 @@ from server.memory.app.handlers import (
     handle_memory_touch,
     handle_memory_unpin,
 )
-from server.memory.app.query import handle_memory_keys, handle_memory_list, handle_memory_statuses
+from server.memory.app.query import (
+    handle_memory_keys,
+    handle_memory_list_op,
+    handle_memory_statuses,
+)
+from server.memory.app.read_receipts import records_receipts
 from server.memory.app.restore import handle_memory_restore
 from server.memory.app.update import handle_memory_update, handle_memory_update_by_id
 from server.memory.app.verify import handle_memory_verify
 from server.memory.app.write import handle_memory_set
-from server.operations.base import Operation, Role
+from server.operations.base import PUBLISHER_WAIT_TIMEOUT_S, Operation, Role
 
 # ============================================================
 # Operation declarations
@@ -72,7 +84,7 @@ memory_get = Operation(
     name="memory.get",
     input_model=MemoryGetInput,
     output_model=MemoryGetOutput,
-    handler=handle_memory_get,
+    handler=records_receipts()(handle_memory_get),
     idempotent=True,
     required_role=Role.VIEWER,
     audit=False,
@@ -158,7 +170,7 @@ memory_list = Operation(
     name="memory.list",
     input_model=MemoryListInput,
     output_model=MemoryListOutput,
-    handler=handle_memory_list,
+    handler=handle_memory_list_op,
     idempotent=True,
     required_role=Role.VIEWER,
     audit=False,
@@ -193,11 +205,15 @@ memory_apply = Operation(
     input_model=MemoryApplyInput,
     output_model=MemoryApplyOutput,
     handler=handle_memory_apply,
-    idempotent=False,
+    # An enforcing call names each row at the version its preview showed, so a repeat
+    # finds every row moved, gone or already as asked and writes nothing; with the same
+    # idempotency key it answers the stored result.
+    idempotent=True,
     required_role=Role.WRITER,
-    # A wide write is exactly what an audit wants to see: the keys it named and its
-    # reason's hash.
+    # A wide write is exactly what an audit wants to see: the keys or rows it named
+    # and its reason's hash.
     audit=True,
+    audit_subject=apply_audit_subject,
 )
 
 
@@ -216,7 +232,7 @@ memory_get_by_id = Operation(
     name="memory.get_by_id",
     input_model=MemoryGetByIdInput,
     output_model=MemoryGetByIdOutput,
-    handler=handle_memory_get_by_id,
+    handler=records_receipts()(handle_memory_get_by_id),
     idempotent=True,
     required_role=Role.VIEWER,
     audit=False,
@@ -234,6 +250,18 @@ memory_update_by_id = Operation(
     row_scoped=True,  # The handler authorizes the row's namespace
 )
 
+memory_apply_everywhere = Operation(
+    name="memory.apply_everywhere",
+    maturity="experimental",
+    input_model=MemoryApplyEverywhereInput,
+    output_model=MemoryApplyEverywhereOutput,
+    handler=handle_memory_apply_everywhere,
+    idempotent=True,  # a repeat answers not_scoped or nothing_to_undo
+    required_role=Role.WRITER,
+    audit=False,  # The revision writes the hash-only row, in the row's namespace
+    row_scoped=True,  # The handler authorizes the row's namespace
+)
+
 memory_update = Operation(
     name="memory.update",
     input_model=MemoryUpdateInput,
@@ -242,6 +270,20 @@ memory_update = Operation(
     idempotent=False,
     required_role=Role.WRITER,
     audit=False,  # The handler writes the hash-only row
+)
+
+memory_amend = Operation(
+    name="memory.amend",
+    maturity="experimental",
+    input_model=MemoryAmendInput,
+    output_model=MemoryAmendOutput,
+    handler=handle_memory_amend,
+    # A repeat writes a second pair of versions.
+    idempotent=False,
+    required_role=Role.WRITER,
+    audit=True,
+    # The key, the span, the reason, both versions and the hash: never the text.
+    audit_subject=amend_audit_subject,
 )
 
 memory_redact = Operation(
@@ -254,6 +296,7 @@ memory_redact = Operation(
     required_role=Role.ADMIN,
     audit=True,
     row_scoped=True,  # The handler authorizes the row's namespace
+    client_timeout_s=PUBLISHER_WAIT_TIMEOUT_S,
 )
 
 
@@ -267,9 +310,12 @@ memory_verify = Operation(
     # An attestation is a statement about truth made by a named actor —
     # the audit row is the record of who said so.
     audit=True,
-    # memory_id addressing carries no namespace for the transport to check;
-    # the handler re-checks access against the resolved row's namespace.
+    # A transport may fill `namespace` on a call by memory_id, so the transport
+    # authorizes none; the handler authorizes the named namespace for a key and the
+    # id's own namespace for an id. `row_scoped` admits a token scoped to namespaces
+    # on its best namespace role, which has no namespace to show the transport.
     skip_namespace_authz=True,
+    row_scoped=True,
 )
 
 

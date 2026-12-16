@@ -82,7 +82,7 @@ async def main():
         if not recorded or recorded["authority"] != "postgres":
             raise RuntimeError("the configured stores do not record Postgres authority")
         pg.expect_deployment((str(recorded["deployment_id"]), int(recorded["epoch"])))
-        url = cell_cli._cell_router(argparse.Namespace(router=None, cell=settings.cell))
+        url = cell_cli.cell_router(argparse.Namespace(router=None, cell=settings.cell))
         if not isinstance(url, httpx.URL):
             raise RuntimeError("the router URL or operator credential was refused")
 
@@ -144,3 +144,18 @@ permit APIs to resume: establish the restored writer's actual completion, retry 
 rotation while still offline and obtain a known durable commit. Rotate every restored
 row before restarting capable router/control binaries. Never copy generations from a
 cell backup or rely on an audit retention window to fence restored requests.
+
+Once the routers serve again, each cell's org directory sync worker reads its feed again
+from the start and posts back the org changes the restore rewound
+([reconciling](../architecture/cells.md#reconciling-after-a-restore-or-a-claim)). Until a
+cell has, `org.update` for its orgs answers 409 `DIRECTORY_RECONCILING`. List the cells not
+reconciled yet:
+
+```sql
+SELECT cell FROM loom_router.cells
+WHERE reconciled_generation IS DISTINCT FROM mutation_generation;
+```
+
+A cell that stays listed for more than a minute is not reading its feed: its workers'
+`org_directory_sync` status names the error. `loom doctor` on a cell names a registered org
+the restored directory does not place there.

@@ -38,6 +38,9 @@ async def handle_calibration_get(input: CalibrationGetInput) -> CalibrationGetOu
             distractor_p90=cal.distractor_p90,
             similar_pairs_n=cal.similar_pairs_n,
             distractor_pairs_n=cal.distractor_pairs_n,
+            instruction_close_threshold=cal.instruction_close_threshold,
+            rule_paraphrase_p10=cal.rule_paraphrase_p10,
+            rule_distractor_p90=cal.rule_distractor_p90,
         )
 
     # Scalar fallback: neither probe produced a result (fake embedder, or

@@ -6,7 +6,11 @@ import httpx
 import pytest
 
 from server.settings import settings
-from tests.integration._resources import unique_org
+from tests.integration._resources import (
+    decided_nothing_for_a_writer,
+    decides_as_single_user,
+    unique_org,
+)
 
 
 @pytest.mark.asyncio
@@ -50,11 +54,17 @@ async def test_proposal_acceptance_requires_an_independent_human_administrator(
             "decision": "accept",
             "approved_sha256": {"candidate": wrote.json()["content_sha256"]},
         }
-        anonymous = await post("memory.proposal_decide", decision, None)
-        assert anonymous.status_code == (401 if settings.auth_required else 403), anonymous.text
+        # A call with no token is no person, except on a single-user server only this
+        # machine reaches, where it is the one user accepting (tests/unit/test_proposal_decide.py).
+        if not decides_as_single_user(control_plane_url):
+            anonymous = await post("memory.proposal_decide", decision, None)
+            assert anonymous.status_code == (401 if settings.auth_required else 403), anonymous.text
+        # A service account and a writer accept nothing: refused whole where the namespace
+        # is not their own, and answered `not_writer` where it is, as every namespace of a
+        # server without sign-in is.
         for bearer in (author, token("reviewer", human=True, role="writer")):
             refused = await post("memory.proposal_decide", decision, bearer)
-            assert refused.status_code == 403, refused.text
+            assert decided_nothing_for_a_writer(refused), refused.text
         self_approval = await post(
             "memory.proposal_decide", decision, token("proposer", human=True)
         )

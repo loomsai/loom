@@ -52,3 +52,12 @@ def test_every_linked_code_has_a_catalogue_heading() -> None:
     page = (gen.REFERENCE / "errors.md").read_text(encoding="utf-8")
     for code in ("PRECONDITION_FAILED", "BLACKLISTED", "PINNED_CONFLICT", "RATE_LIMITED"):
         assert f"#### `{code}`" in page, code
+
+
+def test_no_catalogue_line_holds_half_a_code_span() -> None:
+    """Fails when an entry's shortened description ends inside a code span: the backtick
+    left alone pairs with the next one, and the page after it reads as code."""
+    from scripts.codegen import docs_reference as gen
+
+    odd = [line for line in gen.render_errors().splitlines() if line.count("`") % 2]
+    assert odd == []

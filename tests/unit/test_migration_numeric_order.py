@@ -1,14 +1,34 @@
-"""Migration files run in numeric-prefix order, not lexicographic order:
-`1030_x.sql` follows `950_y.sql`."""
+"""Migration files run in numeric-prefix order, not lexicographic order (`1030_x.sql`
+follows `950_y.sql`), and no journal leaves a free number below its last except the
+old ones pinned here."""
 
 from __future__ import annotations
 
 import re
-from collections import defaultdict
+from collections import Counter
 from pathlib import Path
 
-from server.core.paths import MIGRATIONS_DIR
+import pytest
+
+from server.core.paths import MIGRATIONS_DIR, PG_MIGRATIONS_DIR, ROUTER_MIGRATIONS_DIR
 from server.core.schema.journal import migration_order, sorted_migrations, through_target
+
+# The free numbers in the ClickHouse journal's older files. Nothing takes them; a baseline
+# squash that removes files adds their numbers here.
+CLICKHOUSE_OLD_GAPS = {
+    1,
+    *range(3, 16),
+    *range(46, 54),
+    74,
+    75,
+    116,
+    *range(125, 128),
+    129,
+    131,
+    136,
+    143,
+    *range(145, 148),
+}
 
 
 def test_four_digit_prefix_sorts_after_three_digit() -> None:
@@ -50,16 +70,31 @@ def test_target_compares_numbers_not_names() -> None:
     assert through_target([Path("zzz.sql")], 10**6) == []
 
 
-def test_migration_numbers_are_unique() -> None:
-    """Numbers are claimed, not shared: two files with one number apply in the
-    lexical order of their suffix, which is not the order anyone intended."""
-    by_number: dict[str, set[str]] = defaultdict(set)
-    for p in (Path(__file__).resolve().parents[2] / "schemas" / "migrations").glob("*.sql"):
-        m = re.match(r"^(\d{3,4})_", p.name)
-        assert m, f"migration without a 3- or 4-digit prefix: {p.name}"
-        by_number[m.group(1)].add(p.name)
-    dups = {n: sorted(fs) for n, fs in by_number.items() if len(fs) > 1}
-    assert not dups, (
-        f"duplicate migration numbers: {dups} — take the next free number "
-        "(check origin/main AND open PRs) and keep it"
+@pytest.mark.parametrize(
+    "directory, old_gaps",
+    [(PG_MIGRATIONS_DIR, {0}), (ROUTER_MIGRATIONS_DIR, {0}), (MIGRATIONS_DIR, CLICKHOUSE_OLD_GAPS)],
+    ids=["postgres", "router", "clickhouse"],
+)
+def test_journals_leave_no_new_gap(directory: Path, old_gaps: set[int]) -> None:
+    """No number repeats, and no number below a journal's last is free except the pinned
+    old ones (docs/development/migrations.md#numbering)."""
+    numbers = []
+    for p in directory.glob("*.sql"):
+        # 3 digits, or 4 from 1000 up: 0163_x.sql is refused.
+        m = re.fullmatch(r"(\d{3}|[1-9]\d{3})_\w+\.sql", p.name)
+        assert m, f"misnamed: {p.name}"
+        numbers.append(int(m.group(1)))
+    renumber = (
+        "take the number one above the highest on current origin/main; of two open pull "
+        "requests with one number, the one that merges second renumbers; a backport to "
+        "release/X.Y carries no migration (docs/development/migrations.md#numbering)"
     )
+    repeated = sorted(n for n, count in Counter(numbers).items() if count > 1)
+    assert not repeated, f"{directory.name} repeats {repeated}: {renumber}"
+    new_gaps = sorted(set(range(max(numbers))) - set(numbers) - old_gaps)
+    taken = sorted(old_gaps & set(numbers))
+    assert not new_gaps, (
+        f"{directory.name} leaves free {new_gaps}: {renumber}; a baseline squash adds the "
+        "numbers it frees to the pinned set"
+    )
+    assert not taken, f"{directory.name} takes the old free numbers {taken}: {renumber}"

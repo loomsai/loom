@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import sys
-import time
 import weakref
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -19,7 +18,8 @@ from server.insights.app import provider_command as command
 from server.insights.store import provider_participants as store
 from server.settings import settings
 
-pytestmark = pytest.mark.asyncio
+# Every test here runs cleanup under a sub-second budget: a 40 ms drain, a 0.2 s opening.
+pytestmark = [pytest.mark.asyncio(loop_scope="function"), pytest.mark.usefixtures("pg_clock")]
 DEPLOYMENT = "00000000-0000-0000-0000-000000000019"
 
 
@@ -275,7 +275,7 @@ async def test_successful_operation_still_requires_known_owned_close(world, ackn
         assert not world.rows, "required close failure leaves remote work unproved"
 
 
-async def test_later_positive_backend_absence_can_resolve_an_unknown_close(world):
+async def test_later_positive_backend_absence_can_resolve_an_unknown_close(world, pg_clock):
     world.application_close_ack = False
     first = world.operation_error = ValueError("unknown operation")
     with pytest.raises(ValueError) as found:
@@ -284,11 +284,11 @@ async def test_later_positive_backend_absence_can_resolve_an_unknown_close(world
     assert found.value is first
     assert not world.rows, "the first unknown attempt must remain uncertified"
     world.sessions.clear()  # The authority now positively reports backend absence.
-    assert await barrier._retire_until(world, time.monotonic() + 0.2)
+    assert await barrier._retire_until(world, pg_clock() + 0.2)
     assert_certificate(world)
 
 
-async def test_owner_application_child_stays_owned_after_bounded_cancellation(world):
+async def test_owner_application_child_stays_owned_after_bounded_cancellation(world, pg_clock):
     gate = retirement.get_gate()
     gate.install("command")
     gate.enrolled = True
@@ -306,12 +306,12 @@ async def test_owner_application_child_stays_owned_after_bounded_cancellation(wo
     task = owner._start(work)
     try:
         await entered.wait()
-        owner.close_end = time.monotonic()
+        owner.close_end = pg_clock()
         await owner._stop({task})
         assert not task.done()
         gate.stopped()
         with pytest.raises(TimeoutError):
-            await barrier._retire_until(world, time.monotonic() + 0.02)
+            await barrier._retire_until(world, pg_clock() + 0.02)
         assert not world.rows, "a pending application child can still issue work"
     finally:
         finish.set()
@@ -321,7 +321,9 @@ async def test_owner_application_child_stays_owned_after_bounded_cancellation(wo
 @pytest.mark.parametrize(
     "invalid", ["missing-record", "wrong-mode", "bad-epoch", "wrong-pair", "standby", "bad-count"]
 )
-async def test_retirement_requires_fresh_valid_authority_and_backend_evidence(world, invalid):
+async def test_retirement_requires_fresh_valid_authority_and_backend_evidence(
+    world, invalid, pg_clock
+):
     if invalid == "missing-record":
         world.ch_record = None
     elif invalid == "wrong-mode":
@@ -340,7 +342,7 @@ async def test_retirement_requires_fresh_valid_authority_and_backend_evidence(wo
     gate.stopped()
     result = False
     try:
-        result = await barrier._retire_until(world, time.monotonic() + 0.02)
+        result = await barrier._retire_until(world, pg_clock() + 0.02)
     except (TimeoutError, pg.AuthorityMismatch, OSError, pg.PostgresUnavailableError):
         pass
     assert not world.rows, "unknown or contradictory authority evidence cannot certify"

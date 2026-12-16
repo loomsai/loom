@@ -98,6 +98,10 @@ class _MemoryImportResult(BaseModel):
     reason: Reason = ""
     # The key holding the text, for an identity_duplicate entry; '' otherwise.
     held_by: str = ""
+    # For an entry refused as `checks_required`: the hash an administrator of the
+    # namespace records passing results under with knowledge.suites.submit_results,
+    # after which the same entry is written; '' otherwise.
+    content_sha256: str = ""
     # Why the entry's category is not linked to its key, listed in the same section;
     # '' when it is linked.
     note: Note = ""

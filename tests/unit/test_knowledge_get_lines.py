@@ -1,0 +1,116 @@
+"""knowledge.get with `lines`: the range and the text's line count, of a namespace's own
+document and of a mirrored copy, every other field the whole document's, and the requests
+refused before any read."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock
+
+import pytest
+
+from server.core.errors import PastTimeUnsupportedError, ValidationError
+from server.knowledge.api.models_knowledge import KnowledgeGetInput, LineRange
+from server.knowledge.app import document_reads, past_time, source_access, source_documents
+from server.knowledge.app.source_access import Admitted
+from server.knowledge.store import documents
+
+SID = "11111111-1111-4111-8111-111111111111"
+TEXT = "# Runbook\r\nstep one\nstep two\n\nstep four\n"
+URI = "docs/runbook.md"
+
+
+def _row(**fields: Any) -> documents.DocumentRow:
+    own = {
+        "org": "acme",
+        "namespace": "team",
+        "source_uri": URI,
+        "doc_id": "22222222-2222-4222-8222-222222222222",
+        "content": TEXT,
+        "title": "Runbook",
+        "version": 10,
+        "revision": 3,
+        "content_sha256": "a" * 64,
+        "ingested_at": datetime(2025, 1, 1, tzinfo=UTC),
+    }
+    return documents.DocumentRow(**{**own, **fields})
+
+
+@pytest.fixture
+def reads(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """The namespace's own document at URI, a mirrored copy at any other address, and a
+    plan that reads mirrors."""
+    world: dict[str, Any] = {"own": _row(), "plan": SimpleNamespace(marked=True)}
+
+    async def own(org: str, namespace: str, uri: str, **_: Any) -> Any:
+        return world["own"] if uri == URI else None
+
+    copy = _row(namespace="acl-" + "1" * 24, source_uri=f"gdrive:file#{SID}", revision=0)
+    monkeypatch.setattr(source_access, "prepare", AsyncMock(return_value=world["plan"]))
+    monkeypatch.setattr(documents, "get_one", AsyncMock(side_effect=own))
+    monkeypatch.setattr(
+        source_documents,
+        "get",
+        AsyncMock(return_value=source_documents.CheckedDocument(Admitted("team", {}, {}), copy)),
+    )
+    return world
+
+
+def _get(uri: str = URI, **fields: Any) -> KnowledgeGetInput:
+    return KnowledgeGetInput(org="acme", namespace="team", source_uri=uri, **fields)
+
+
+@pytest.mark.parametrize("uri", [URI, "gdrive:file"])
+async def test_get_lines_returns_those_lines_and_the_count(reads: dict[str, Any], uri: str) -> None:
+    out = await document_reads.handle_knowledge_get(_get(uri, lines=LineRange(start=1, end=2)))
+    assert (out.found, out.content, out.line_count) == (True, "# Runbook\nstep one", 5)
+    past_end = await document_reads.handle_knowledge_get(_get(uri, lines=LineRange(start=4, end=9)))
+    assert (past_end.content, past_end.line_count) == ("\nstep four", 5)
+    beyond = await document_reads.handle_knowledge_get(_get(uri, lines=LineRange(start=6, end=7)))
+    assert (beyond.found, beyond.content, beyond.line_count) == (True, "", 5)
+    whole = await document_reads.handle_knowledge_get(_get(uri))
+    assert (whole.content, whole.line_count) == (TEXT, None)
+
+
+async def test_get_lines_of_a_missing_document_answers_found_false(reads: dict[str, Any]) -> None:
+    reads["plan"].marked = False
+    out = await document_reads.handle_knowledge_get(
+        _get("docs/none.md", lines=LineRange(start=1, end=1))
+    )
+    assert (out.found, out.content, out.line_count) == (False, None, None)
+
+
+@pytest.mark.parametrize(
+    "past", [{"revision": 2}, {"known_as_of": datetime(2025, 1, 1, tzinfo=UTC)}]
+)
+async def test_lines_with_revision_or_known_as_of_is_past_time_unsupported(
+    reads: dict[str, Any], monkeypatch: pytest.MonkeyPatch, past: dict[str, Any]
+) -> None:
+    monkeypatch.setattr(past_time, "get_past", AsyncMock(side_effect=AssertionError("read")))
+    with pytest.raises(PastTimeUnsupportedError, match="as it is now"):
+        await document_reads.handle_knowledge_get(_get(lines=LineRange(start=1, end=2), **past))
+    source_access.prepare.assert_not_awaited()  # type: ignore[attr-defined]
+    documents.get_one.assert_not_awaited()  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(("start", "end"), [(3, 2), (1, 2001)])
+async def test_bad_ranges_are_refused_before_any_read(
+    reads: dict[str, Any], start: int, end: int
+) -> None:
+    with pytest.raises(ValidationError) as raised:
+        await document_reads.handle_knowledge_get(_get(lines=LineRange(start=start, end=end)))
+    assert raised.value.extra == {"reason": "bad_lines"}
+    source_access.prepare.assert_not_awaited()  # type: ignore[attr-defined]
+    documents.get_one.assert_not_awaited()  # type: ignore[attr-defined]
+
+
+async def test_content_sha256_and_revision_stay_the_whole_documents(
+    reads: dict[str, Any],
+) -> None:
+    whole = await document_reads.handle_knowledge_get(_get())
+    ranged = await document_reads.handle_knowledge_get(_get(lines=LineRange(start=2, end=2)))
+    differ = {"content", "line_count"}
+    assert ranged.model_dump(exclude=differ) == whole.model_dump(exclude=differ)
+    assert (ranged.revision, ranged.content_sha256) == (3, "a" * 64)

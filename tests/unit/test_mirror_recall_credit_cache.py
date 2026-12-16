@@ -31,8 +31,9 @@ def privacy(kind: str):
 @pytest.mark.parametrize("cached", [False, True])
 def test_only_ordinary_closers_change_cached_recall_evidence(monkeypatch, kind, cached) -> None:
     key = ("org", "client")
-    before = {key: (False, float("inf"))} if cached else {}
-    monkeypatch.setattr(recall_credit, "_CLOSER_CACHE", dict(before))
+    if cached:
+        recall_credit._CLOSER_CACHE.put(key, False)
+    before = recall_credit._CLOSER_CACHE.get(key)
 
     if kind == "unavailable":
 
@@ -45,8 +46,9 @@ def test_only_ordinary_closers_change_cached_recall_evidence(monkeypatch, kind, 
         with privacy(kind):
             recall_credit.note_closer(*key)
         if kind == "ordinary":
-            assert recall_credit._CLOSER_CACHE[key][0] is True
+            assert recall_credit._CLOSER_CACHE.get(key) is True
         else:
-            assert recall_credit._CLOSER_CACHE == before
+            assert recall_credit._CLOSER_CACHE.get(key) == before
+            assert len(recall_credit._CLOSER_CACHE) == int(cached)
 
     contextvars.copy_context().run(exercise)

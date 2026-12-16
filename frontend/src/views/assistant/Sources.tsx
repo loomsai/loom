@@ -9,6 +9,7 @@ import { PopoverTrigger } from "../../components/ui/Menu";
 import { TipTarget } from "../../components/ui/TipTarget";
 import { Tip } from "../../components/ui/Tooltip";
 import { Unavailable } from "../../components/ui/Unavailable";
+import { docsUrl } from "../../lib/docsLinks";
 import { useStore } from "../../lib/state";
 import { CITATION, citationKey } from "./AnswerText";
 
@@ -96,8 +97,8 @@ export function supportLabel(support: Support, citations: Citation[], unknownNam
  * One finished answer's label and citations, as the server checked them against Loom with
  * the answer's token. The label follows the answer's `support` (server/assistant/domain/
  * support.py): an answer that makes no claim, such as a greeting or an abstention, has none.
- * A memory, document or help page found in Loom opens where the dashboard shows it; a
- * citation not found says why.
+ * A memory or document found in Loom opens where the dashboard shows it, a docs page on the
+ * docs site; a citation not found says why.
  */
 export function Sources({
   citations,
@@ -109,6 +110,7 @@ export function Sources({
   checkLost = false,
   numbers,
   idPrefix,
+  namespace,
 }: {
   citations: Citation[];
   /** Absent: none came (a server that sends none, or a check that never came back). */
@@ -125,21 +127,25 @@ export function Sources({
    *  leads with it, at the id `${idPrefix}-${n}`. */
   numbers?: ReadonlyMap<string, number>;
   idPrefix?: string;
+  /** The namespace the answer's conversation is about. */
+  namespace?: string | null;
 }) {
   const inspect = useStore((s) => s.inspect);
   const openDocument = useStore((s) => s.openDocument);
-  const openDocsPage = useStore((s) => s.openDocsPage);
   const labelId = useId();
   const listId = useId();
   const label = support ? supportLabel(support, citations, unknownNames) : checkLost ? NOT_CHECKED : null;
+  // The drawer and the Library read the header's namespace: a source of a conversation about
+  // another opens nothing, as its cards' keys do (cards/linked.tsx).
+  const header = useStore((s) => s.identity?.namespace);
+  const linked = !namespace || !header || namespace === header;
   // Where a citation found in Loom opens: a memory in the drawer (any writer's: the wildcard
   // reads it whichever agent, user or session it is filed under), a document in its
-  // preview, a docs page on the Help view at its section.
+  // preview. A docs page is a link to its section on the docs site.
   const opener = (c: Citation): (() => void) | undefined => {
-    if (!c.verified || !c.ref) return undefined;
+    if (!c.verified || !c.ref || !linked) return undefined;
     if (c.kind === "memory") return () => inspect(c.ref, { agent: "*" });
     if (c.kind === "doc") return () => openDocument(c.ref);
-    if (c.kind === "help") return () => openDocsPage(c.ref, c.anchor);
     return undefined;
   };
   // The rows: in the order their numbers run, each named as the reader knows it; two memory
@@ -190,11 +196,22 @@ export function Sources({
           <ul className="space-y-1 text-xs" aria-labelledby={listId}>
             {rows.map(({ c, name, detail }) => {
               const open = opener(c);
+              const docs = c.kind === "help" && c.verified && c.ref ? docsUrl(c.ref, c.anchor) : null;
               const n = numberOf(c);
               return (
                 <li key={c.text} id={n && idPrefix ? `${idPrefix}-${n}` : undefined} className="source-row break-words">
                   {n !== undefined && <span className="text-text-muted">{`${n}. `}</span>}
-                  {open ? (
+                  {docs ? (
+                    // ExternalLink's markup, not the component: Tip passes its trigger a ref
+                    // and handlers, which ExternalLink does not forward, and an ExternalLink
+                    // that forwards them puts the boot bundle over its budget.
+                    <Tip content={detail} disabled={!detail}>
+                      <Link href={docs} target="_blank" rel="noopener noreferrer" size="sm" className="inline">
+                        {name} <span className="sr-only">(opens in a new tab)</span>
+                        <Icon name="popout" size="xs" aria-hidden="true" className="inline-block align-middle ml-1" />
+                      </Link>
+                    </Tip>
+                  ) : open ? (
                     <Tip content={detail} disabled={!detail}>
                       <Link component="button" type="button" size="sm" onClick={open}>
                         {name}
@@ -223,12 +240,12 @@ export function Sources({
 const KINDS: Record<string, string> = {
   memory: "Memory",
   doc: "Document",
-  help: "Help page",
+  help: "Docs page",
   code: "Code",
 };
 
 /** A citation as the reader knows it: a memory's key, a document's address and section, a
- *  help page, a code path, a SQL query by its first line. `detail` (its tooltip) adds the
+ *  docs page, a code path, a SQL query by its first line. `detail` (its tooltip) adds the
  *  kind and a memory's version, null where it would add nothing; `versioned`, a memory's
  *  key with its version, tells two rows of one memory apart. */
 export function sourceName(c: Citation): { name: string; detail: string | null; versioned?: string } {

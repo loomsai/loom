@@ -149,7 +149,7 @@ async def test_a_namespace_erasure_retires_the_namespace_s_document_sources(
     tok = mint_test_token(org=org, namespaces=["*"], roles=["org_admin", "admin", "writer"])
     seed_source(ch_client, org, ns)
     async with Agent(
-        org=org, namespace=ns, agent="a", base_url=control_plane_url, api_key=tok, timeout_s=60.0
+        org=org, namespace=ns, agent="a", base_url=control_plane_url, api_key=tok
     ) as a:
         result = await a.erasure.request(
             scope_type="namespace", scope_value=ns, requester="ops@example.com"

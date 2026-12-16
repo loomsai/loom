@@ -48,10 +48,10 @@ describe("Patterns", () => {
         onUrlState={() => {}}
       />,
     );
-    expect((await screen.findAllByText("MergeTree", {}, { timeout: 2000 })).length).toBeGreaterThan(0);
+    expect((await screen.findAllByText("MergeTree")).length).toBeGreaterThan(0);
     await userEvent.click(
       within(screen.getByRole("group", { name: "Window" })).getByRole("button", { name: "90 days" }),
     );
-    await waitFor(() => expect(screen.queryAllByText("MergeTree")).toHaveLength(0), { timeout: 2000 });
+    await waitFor(() => expect(screen.queryAllByText("MergeTree")).toHaveLength(0));
   });
 });

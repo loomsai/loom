@@ -10,7 +10,9 @@ read for the command: recorded while the cell is `recording` and the directory a
 it is `attaching`, refused once it is `enforced` (or the directory does not say
 `attaching`), never placed. With `LOOM_CELL` unset, under the Postgres authority, a command
 that declares an org is refused once its deployment is a cell past `recording`
-(`check_unset_cell`): its rows would land unchecked in a cell.
+(`check_unset_cell`): its rows would land unchecked in a cell. A command that runs an
+erasure saga waits, under the Postgres authority, for the first boot's one-time steps
+(`check_mode_steps`).
 `tests/unit/test_cell_cli_orgs.py` fails on a connect that declares neither, on an
 org-free one that does not say which kind it is, and on a connect under `server/cli/`
 outside this module.
@@ -21,13 +23,17 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import signal
 import sys
 from collections.abc import Awaitable, Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
+from server.cli._proc import run_interruptible
+
 if TYPE_CHECKING:
+    from server.boot import Fenced
     from server.core.ch import CHClient, ExternalCHClient
 
 
@@ -155,19 +161,28 @@ def _outage(e: BaseException) -> bool:
     return isinstance(e, pg.PostgresUnavailableError) or pg.is_outage(e)
 
 
-async def check_org_free(free: OrgFree) -> None:
+async def check_org_free(
+    free: OrgFree,
+    *,
+    state_reader: Callable[[], Awaitable[tuple[str, str]]] | None = None,
+) -> None:
     """With `LOOM_CELL` set, refuse an org-free `write` or `revocation` command whose
     stores belong to another cell: their `first` row names it. A CLI pointed at another
     cell's stores always finds one there; an absent row, or state tables not migrated
     yet, passes, so a later cell runs these before it is prepared. A failed read refuses,
-    but a revocation runs through an outage (docs/architecture/cells.md, "Invariants")."""
+    but a revocation runs through an outage (docs/architecture/cells.md, "Invariants").
+    An owned reader keeps its session and total deadline; its timeout escapes to its
+    owner with a fixed diagnostic rather than the generic ten-second read refusal.
+    """
     from server.core import pg
     from server.settings import settings
 
     if free.kind == "read" or not settings.cell or not pg.enabled():
         return
     try:
-        _found, name = await asyncio.wait_for(_read_state(), timeout=_STATE_READ_S)
+        _found, name = await asyncio.wait_for(
+            (state_reader or _read_state)(), timeout=_STATE_READ_S
+        )
     except pg.AuthorityMismatch:
         raise  # another deployment's Postgres: refused as `check_configured` refuses it
     except Exception as e:  # noqa: BLE001 — an unread cell state refuses a write
@@ -178,6 +193,9 @@ async def check_org_free(free: OrgFree) -> None:
                 file=sys.stderr,
             )
             return
+        if state_reader is not None and isinstance(e, TimeoutError):
+            # The owner's shorter deadline may have expired; never expose driver text.
+            raise TimeoutError("cell state read reached its deadline") from None
         raise OrgNotHeld(
             f"refusing: this cell's state could not be read "
             f"({type(e).__name__}: {_read_failure(e)})"
@@ -241,7 +259,12 @@ async def check_orgs(orgs: Iterable[str]) -> None:
     from server.auth import tenancy
     from server.code.domain.index import repos
     from server.core import cell, pg_profile
-    from server.core.errors import BackendUnavailableError, ValidationError, WrongCellError
+    from server.core.errors import (
+        ORG_REFUSED,
+        BackendUnavailableError,
+        ValidationError,
+        WrongCellError,
+    )
     from server.settings import settings
 
     orgs = tuple(orgs)
@@ -272,7 +295,12 @@ async def check_orgs(orgs: Iterable[str]) -> None:
     for org in orgs:
         try:
             await tenancy.ensure_held(org, None)
-        except (WrongCellError, BackendUnavailableError, ValidationError) as e:
+        except (
+            WrongCellError,
+            BackendUnavailableError,
+            ValidationError,
+            *ORG_REFUSED,
+        ) as e:
             raise OrgNotHeld(f"refusing: {e.message}") from None
 
 
@@ -330,6 +358,37 @@ async def check_acceptance(
         await check_org_free(org_free)
     else:
         await check_orgs(named)
+
+
+class ModeStepsOpen(SystemExit):
+    """A command would run an erasure saga before the first boot under the Postgres
+    authority passed its one-time steps: it exits with the message."""
+
+
+async def check_mode_steps() -> None:
+    """Under the Postgres authority, refuse an erasure saga while a one-time step of the
+    first boot (`boot.MODE_STEPS`) has not passed or its record cannot be read; a command
+    calls this before its first saga (docs/architecture/storage-layout.md, "How a table
+    moves")."""
+    from server import boot
+    from server.core import mode_steps, pg
+
+    if not pg.enabled() or not boot.MODE_STEPS:
+        return
+    try:
+        pending = await asyncio.wait_for(
+            mode_steps.open_steps(list(boot.MODE_STEPS)), timeout=_STATE_READ_S
+        )
+    except Exception as e:  # noqa: BLE001 — an unread record refuses the saga
+        raise ModeStepsOpen(
+            f"refusing: the first Postgres-mode boot's step records could not be read "
+            f"({type(e).__name__}: {_read_failure(e)})"
+        ) from None
+    if pending:
+        raise ModeStepsOpen(
+            f"refusing: the first Postgres-mode boot has not finished its one-time step "
+            f"{pending[0]}; start a server and run this again once it serves"
+        )
 
 
 async def connect_verified(ch: CHClient) -> None:
@@ -399,7 +458,7 @@ def run_connected[T](
 ) -> T:
     """`asyncio.run(run(ch))` on a connected client (`connect_checked`, with the orgs the
     command writes), disconnected on every path — an open client at loop close leaks its
-    HTTP session."""
+    HTTP session. Ctrl-C reaches it at once (`run_interruptible`)."""
     from server import boot
     from server.auth.account_lifecycle import bind
     from server.core.background import register_buffer_drainer
@@ -426,7 +485,209 @@ def run_connected[T](
             await disconnect(ch)
             return result
 
-    return asyncio.run(_go())
+    return run_interruptible(_go())
+
+
+def run_postgres_migrations() -> int:
+    """Under Postgres, `loom migrate`'s step after the ClickHouse preflight, as at boot:
+    Postgres's pending files, once `LOOM_PG_DSN` is checked against the deployment
+    ClickHouse records (`pg_profile.check_recorded_deployment`). They take no lease; the
+    provider configuration lock that fences ClickHouse's files is a row of a table they
+    create, in the database this step checked."""
+    from server.core import pg, pg_profile
+    from server.core.ch import get_client
+    from server.core.schema import pg_migrate
+
+    async def _go() -> int:
+        ch = get_client()
+        try:
+            await ch.connect()
+        except Exception as e:  # noqa: BLE001 — any connect failure exits with a message
+            print(f"  ✗ could not connect to ClickHouse: {e}", file=sys.stderr)
+            return 1
+        try:
+            await pg_profile.check_recorded_deployment(ch)
+            applied = await pg_migrate.migrate()
+        except pg.AuthorityMismatch as e:
+            print(f"  ✗ {e}", file=sys.stderr)
+            return 1
+        except Exception as e:  # noqa: BLE001 — any failure exits with a message
+            print(f"  ✗ the Postgres migrations failed: {e}", file=sys.stderr)
+            return 1
+        finally:
+            await disconnect(ch)
+        print(f"  ✓ Postgres: {len(applied)} migration(s) applied")
+        return 0
+
+    return run_interruptible(_go())
+
+
+def run_source_states_copy() -> int:
+    """In Postgres mode, `loom migrate`'s last step: the copy of the document sources' sync
+    rows into Postgres that a booting server runs (`source_states_boot`), here with no
+    startup probe to outlast and before any server starts."""
+    from server.core import pg_profile
+    from server.core.ch import get_client
+    from server.knowledge.app import source_states_boot
+
+    async def _go() -> int:
+        ch = get_client()
+        try:
+            await ch.connect()
+        except Exception as e:  # noqa: BLE001 — any connect failure exits with a message
+            print(f"  ✗ could not connect to ClickHouse: {e}", file=sys.stderr)
+            return 1
+        try:
+            await pg_profile.check_recorded_deployment(ch)
+            copied = await source_states_boot.copy_at_boot(ch)
+        except Exception as e:  # noqa: BLE001 — any failure exits with a message
+            print(f"  ✗ the copy of the document source sync states failed: {e}", file=sys.stderr)
+            return 1
+        finally:
+            await disconnect(ch)
+        print(f"  ✓ Postgres: {copied} document source sync state(s) copied")
+        return 0
+
+    return run_interruptible(_go())
+
+
+def run_fenced_migrations(
+    apply: Callable[[], int], *, wait_s: float, discard_failed: bool = False
+) -> int:
+    """`apply` (the migration files) on a thread, under `boot.migrations_fence` on a
+    client of its own: no model change is pending, and none can start or advance until
+    the files end. With `discard_failed`, a change that failed before publication is
+    discarded once the files applied, under the same lock. Not a participant: a run
+    killed midway leaves only the lock, which `loom provider-lock clear` frees from any
+    host. Ctrl-C waits for the files to end, with the lock held: a thread cannot be
+    stopped between two statements. Under Postgres the lock is a `loom.leases` row, in
+    the database `run_postgres_migrations` checked first."""
+    from fastapi import HTTPException
+
+    from server import boot
+    from server.core import pg, pg_profile
+    from server.core.ch import get_client
+    from server.core.leases import LeaseLost
+    from server.insights.store.provider_lock import ConfigurationLockUnavailable
+
+    holders: list[str] = []
+
+    def _waiting(holder: str) -> None:
+        holders.append(holder)
+        print(
+            f"  · the provider configuration lock is held by {holder} (one whose process "
+            f"ended: `loom provider-lock clear --holder {holder}`)",
+            file=sys.stderr,
+        )
+
+    async def _go() -> int:
+        ch = get_client()
+        try:
+            await ch.connect()
+        except Exception as e:  # noqa: BLE001 — any connect failure exits with a message
+            print(f"  ✗ could not connect to ClickHouse: {e}", file=sys.stderr)
+            return 1
+        try:
+            if discard_failed:
+                # A discard commits settings and drops tables: refused, before the lock,
+                # on stores that are not this deployment's or this cell's. The files alone
+                # are not gated.
+                await pg_profile.check_configured(ch)
+                await check_org_free(writes("a failed model change's settings and copies"))
+            async with boot.migrations_fence(
+                ch, wait_s=wait_s, discard_failed=discard_failed, on_wait=_waiting
+            ) as fenced:
+                run = asyncio.ensure_future(asyncio.to_thread(apply))
+                if fenced is None:
+                    return await _to_the_end(run, lost=lambda: False)
+                if fenced.discard is None:
+                    return await _to_the_end(run, lost=lambda: fenced.lock.lost)
+                return await _then_discard(run, fenced)
+        finally:
+            await disconnect(ch)
+
+    try:
+        return run_interruptible(_go())
+    except ConfigurationLockUnavailable as e:
+        if e.__cause__ is not None:  # the lock store did not answer
+            print(f"  ✗ provider configuration lock unavailable: {e.__cause__}", file=sys.stderr)
+            return 1
+        if e.args[:1] == ("provider_configuration_lock_lost",):  # after the files
+            print("  ✗ the provider configuration lock was lost", file=sys.stderr)
+            return 1
+        holder = holders[-1] if holders else "<holder>"
+        print(
+            "  ✗ the provider configuration lock is held by a model change step or another "
+            "migration; run again once it is free (a holder that died: "
+            f"`loom provider-lock clear --holder {holder}`)",
+            file=sys.stderr,
+        )
+    except LeaseLost:
+        print(
+            "  ✗ the provider configuration lock was lost; check `loom migrate --status`",
+            file=sys.stderr,
+        )
+    except HTTPException as e:
+        print(f"  ✗ the failed model change was not discarded: {e.detail}", file=sys.stderr)
+    except (RuntimeError, pg.PostgresUnavailableError) as e:
+        print(f"  ✗ {e}", file=sys.stderr)
+    return 1
+
+
+async def _then_discard(run: asyncio.Future[int], fenced: Fenced) -> int:
+    """`run` (the files), then Discard's body for the failed change the fence let
+    through, under the same lock. However that ends short of the discard, the change
+    is still pending and its copies predate the files: say so."""
+    from server.insights.app.provider_discard import discard_held
+
+    assert fenced.discard is not None
+    config_id = str(fenced.discard["config_id"])
+    discarded = False
+    try:
+        rc = await _to_the_end(run, lost=lambda: fenced.lock.lost)
+        if rc == 0:
+            await discard_held(config_id, fenced.lock)
+            discarded = True
+            print(f"  ✓ discarded the failed model change {config_id}")
+        return rc
+    finally:
+        if not discarded:
+            print(
+                f"  ! the failed model change {config_id} is still pending: run "
+                "`loom migrate --discard-failed-model-change` again, or discard it in "
+                "Admin > Models on a build that has Discard; never retry it (its copies "
+                "predate the files)",
+                file=sys.stderr,
+            )
+
+
+async def _to_the_end(run: asyncio.Future[int], *, lost: Callable[[], bool]) -> int:
+    """`run`'s result, awaited through every cancellation, which is raised once it ends.
+    A cancellation is a lost lock or a Ctrl-C, maybe both at once. A lost lock is reported;
+    the key still names this command, which no takeover can prove stopped, until it
+    releases it after the files. From the first cancellation Ctrl-C is ignored, since a
+    second would stop the loop, and with it the lock's renewal, while a file runs."""
+    cancelled = told_lost = False
+    while not run.done():
+        try:
+            await asyncio.shield(run)
+        except asyncio.CancelledError:
+            if not cancelled:
+                with suppress(ValueError):  # not the main thread: no handler to replace
+                    signal.signal(signal.SIGINT, signal.SIG_IGN)
+            if lost() and not told_lost:
+                print(
+                    "  ! the provider configuration lock was lost; waiting for the running "
+                    "migration files to end",
+                    file=sys.stderr,
+                )
+                told_lost = True
+            elif not cancelled:
+                print("  … waiting for the running migration files to end", file=sys.stderr)
+            cancelled = True
+    if cancelled:
+        raise asyncio.CancelledError
+    return run.result()
 
 
 def run_control_connected[T](run: Callable[[CHClient], Awaitable[T]], *, org_free: OrgFree) -> T:
@@ -453,4 +714,4 @@ def run_control_connected[T](run: Callable[[CHClient], Awaitable[T]], *, org_fre
             await disconnect(ch)
             return result
 
-    return asyncio.run(go())
+    return run_interruptible(go())

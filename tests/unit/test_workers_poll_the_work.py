@@ -7,8 +7,7 @@
   exact, reads the full rows by exact key only for what the scan returned,
   writes one insert per table per round, and scans from 0 on its slow clock;
 - entity_extractor reads the cost cap once per pass for every namespace of
-  its rows and writes the pass's rows in one batch (six statements, not
-  six per row); the batch write emits the same rows as N single writes;
+  its rows and writes the pass's rows in batches with bounded source checks; the batch write emits the same rows as N single writes;
 - the cost-cap verdict for N namespaces is one statement, fail-open;
 - embedding_worker marks itself idle only when all three legs found nothing;
 - every pass records its counts as outcome scalars.
@@ -23,10 +22,12 @@ from typing import Any
 import pytest
 
 from server.code.store.index import CodeRepo as _RealCodeRepo
+from server.core.hashing import sha256_value
 from server.settings import settings
 from server.workers import pass_context
 from server.workers import supervisor as sup
-from server.workers.registry import WorkerSpec, enabled_workers
+from server.workers.registry import WorkerSpec, enabled_workers, worker_spec
+from tests.unit.budget_fake import spend_rows
 
 # ---------------------------------------------------------------- supervisor
 
@@ -50,6 +51,51 @@ def test_next_interval_is_the_idle_interval_only_for_a_clean_idle_pass_on_a_spec
     assert sup.next_interval_seconds(with_idle, None) == 5.0
 
 
+def test_a_clean_pass_left_behind_waits_the_behind_interval() -> None:
+    async def _noop() -> None:
+        pass
+
+    hourly = WorkerSpec("w", 3600, _noop, behind_interval_seconds=60)
+    behind = pass_context.PassContext(worker="w", behind=True)
+    done = pass_context.PassContext(worker="w")
+    assert sup.next_interval_seconds(hourly, behind) == 60.0
+    assert sup.next_interval_seconds(hourly, done) == 3600.0
+    # A partial pass keeps the partial-retry wait.
+    assert sup.next_interval_seconds(hourly, behind, partial=True) == min(
+        3600.0, settings.worker_partial_retry_s
+    )
+    assert sup.next_interval_seconds(WorkerSpec("w", 3600, _noop), behind) == 3600.0
+
+
+def test_a_behind_pass_with_a_failed_leg_waits_the_behind_interval_when_it_moved_work() -> None:
+    async def _noop() -> None:
+        pass
+
+    moved = pass_context.PassContext(worker="w", behind=True, behind_despite_failures=True)
+    behind = pass_context.PassContext(worker="w", behind=True)
+    spec = WorkerSpec("w", 900, _noop, behind_interval_seconds=60)
+    assert sup.next_interval_seconds(spec, moved, partial=True) == 60.0
+    assert sup.next_interval_seconds(spec, moved) == 60.0
+    # The mark never lengthens the wait a partial pass gets.
+    weekly = WorkerSpec("w", 7 * 24 * 3600, _noop, behind_interval_seconds=7200)
+    assert sup.next_interval_seconds(weekly, moved, partial=True) == min(
+        7200.0, settings.worker_partial_retry_s
+    )
+    # A plain mark on a partial pass keeps the partial-retry wait.
+    assert (
+        sup.next_interval_seconds(weekly, behind, partial=True) == settings.worker_partial_retry_s
+    )
+
+
+def test_mark_behind_says_whether_failed_legs_stopped_the_progress() -> None:
+    with pass_context.ensure_pass("w") as ctx:
+        pass_context.mark_behind()
+        assert (ctx.behind, ctx.behind_despite_failures) == (True, False)
+    with pass_context.ensure_pass("w") as ctx:
+        pass_context.mark_behind(despite_failures=True)
+        assert (ctx.behind, ctx.behind_despite_failures) == (True, True)
+
+
 def test_a_failed_leg_on_a_long_interval_worker_retries_within_the_hour_then_backs_off() -> None:
     async def _noop() -> None:
         pass
@@ -60,6 +106,19 @@ def test_a_failed_leg_on_a_long_interval_worker_retries_within_the_hour_then_bac
     assert sup.next_interval_seconds(weekly, ctx, partial=True, streak=3) == 4 * 3600.0
     assert sup.next_interval_seconds(weekly, ctx, partial=True, streak=20) == 7 * 24 * 3600.0
     assert sup.next_interval_seconds(weekly, ctx) == 7 * 24 * 3600.0  # a clean pass waits the week
+
+
+def test_a_partial_pass_whose_worker_retries_its_failed_legs_itself_waits_the_interval() -> None:
+    async def _noop() -> None:
+        pass
+
+    weekly = WorkerSpec("w", 7 * 24 * 3600, _noop, behind_interval_seconds=60)
+    with pass_context.ensure_pass("w") as ctx:
+        pass_context.skip_partial_retry()
+    assert sup.next_interval_seconds(weekly, ctx, partial=True) == 7 * 24 * 3600.0
+    # It never lengthens the behind interval of a pass that moved work.
+    ctx.behind = ctx.behind_despite_failures = True
+    assert sup.next_interval_seconds(weekly, ctx, partial=True) == 60.0
 
 
 async def test_the_supervisor_sleeps_the_idle_interval_after_an_idle_pass_and_the_interval_after_work(
@@ -119,6 +178,7 @@ def test_the_three_workers_carry_their_idle_interval_in_the_registry(
     monkeypatch.setattr(settings, "embedding_worker_enabled", True)
     monkeypatch.setattr(settings, "entity_extract_enabled", True)
     monkeypatch.setattr(settings, "code_embed_recovery_enabled", True)
+    monkeypatch.setattr(settings, "audit_verifier_enabled", True)
     by_name = {s.name: s for s in enabled_workers()}
     assert (
         by_name["embedding_worker"].idle_interval_seconds
@@ -136,7 +196,34 @@ def test_the_three_workers_carry_their_idle_interval_in_the_registry(
     for name in ("embedding_worker", "entity_extractor", "code_embed_recovery"):
         assert by_name[name].idle_interval_seconds > by_name[name].interval_seconds
     # a worker without an idle interval keeps the interval
-    assert by_name.get("audit_verifier", WorkerSpec("x", 1, None)).idle_interval_seconds is None  # type: ignore[arg-type]
+    assert by_name["audit_verifier"].idle_interval_seconds is None
+    # the audit verifier catches up at its behind interval
+    assert (
+        by_name["audit_verifier"].behind_interval_seconds
+        == settings.audit_verifier_behind_interval_seconds
+    )
+    # the copy rule schedule worker comes back soon while due rules are left
+    copy_rules = by_name["copy_rule_runs"]
+    assert copy_rules.behind_interval_seconds == settings.copy_rule_runs_behind_interval_seconds
+    assert copy_rules.behind_interval_seconds < copy_rules.interval_seconds
+    # the community pass comes back soon while it is behind
+    communities = worker_spec("entity_communities")
+    assert (
+        communities.behind_interval_seconds == settings.entity_communities_behind_interval_seconds
+    )
+    assert communities.behind_interval_seconds < communities.interval_seconds
+    # each compiler tier resumes at its cursor soon while entries are left
+    for name in (
+        "code_scip_delta",
+        "code_scip_ts_delta",
+        "code_scip_py_delta",
+        "code_scip_go_delta",
+        "code_scip_jvm_delta",
+        "code_scip_full",
+    ):
+        tier = worker_spec(name)
+        assert tier.behind_interval_seconds == settings.code_tier_behind_interval_seconds, name
+        assert tier.behind_interval_seconds < tier.interval_seconds, name
 
 
 # ------------------------------------------------------- code_embed_recovery
@@ -193,6 +280,16 @@ class _FakeCodeRepo:
     def tombstone_of(table, live_row):
         return _RealCodeRepo.tombstone_of(table, live_row)
 
+    async def refresh_coverage(self, org, ns, *, must_land=False):
+        self.calls.append(("coverage", ns))
+
+    async def refresh_table_counts(self, org, ns, *, must_land=False):
+        self.calls.append(("table_counts", ns))
+
+    async def published_chunks_behind(self, org, ns):
+        self.calls.append(("published_chunks_behind", ns))
+        return False
+
 
 class _Embedder:
     model_name = "fake-ngram-8"
@@ -241,6 +338,7 @@ def cer(monkeypatch: pytest.MonkeyPatch):
     class _Cfg:
         def __init__(self, ns: str) -> None:
             self.org, self.namespace = "o", ns
+            self.embed_reuse_from = ""
 
     monkeypatch.setattr(repos_mod, "configured_repos", lambda: [_Cfg("n1"), _Cfg("n2"), _Cfg("n3")])
     from server.embedding import embedder as emb_mod
@@ -249,6 +347,7 @@ def cer(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(settings, "code_embed_recovery_full_scan_seconds", 1800)
     monkeypatch.setattr(w, "_watermark", {})
     monkeypatch.setattr(w, "_full_scan_at", 0.0)
+    monkeypatch.setattr(w, "_unpublished", set())
     return w
 
 
@@ -265,9 +364,12 @@ async def test_an_idle_pass_is_one_scan_per_table_over_every_repo_and_marks_idle
         assert pass_context.current().idle is True
     finally:
         pass_context.clear()
-    assert [c[0] for c in repo.calls] == ["keys", "keys"], repo.calls
-    assert {c[1] for c in repo.calls} == {"code_chunks", "code_summaries"}
+    assert [c[0] for c in repo.calls[:2]] == ["keys", "keys"], repo.calls
+    assert {c[1] for c in repo.calls[:2]} == {"code_chunks", "code_summaries"}
     assert result.idle and result.rows_written == 0 and result.scans == 2 and result.full_scan
+    # A full-scan pass checks each namespace's published rows once; they match, so
+    # nothing is republished.
+    assert repo.calls[2:] == [("published_chunks_behind", ns) for ns in ("n1", "n2", "n3")]
 
 
 async def test_a_pass_that_only_met_stale_stub_versions_is_not_idle(
@@ -394,11 +496,11 @@ async def test_a_failed_embed_bumps_attempts_and_poisons_at_the_cap(
     async def _shrink(embedder, text):
         raise RuntimeError("provider down")
 
-    from server.code.app.index import embed_text
+    from server.embedding import documents
     from server.embedding import embedder as emb_mod
 
     monkeypatch.setattr(emb_mod, "get_embedder", lambda: _Down())
-    monkeypatch.setattr(embed_text, "embed_shrinking", _shrink)
+    monkeypatch.setattr(documents, "embed_shrinking", _shrink)
     monkeypatch.setattr(settings, "code_embed_max_attempts", 2)
     stub = _chunk_stub("n1", 1, 5)
     stub["embed_attempts"] = 1
@@ -502,7 +604,6 @@ def ee_env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(ee, "_extract", _extract)
     monkeypatch.setattr(ee, "emit_worker_cost_event_for", lambda **kw: None)
     monkeypatch.setattr(ee, "_heal_due", lambda now=None: False)
-    monkeypatch.setattr(settings, "entity_extract_full_scan_seconds", 0)
     ee._parse_fail_streaks.clear()
     return env
 
@@ -512,7 +613,7 @@ async def test_the_cap_is_read_once_per_pass_for_every_namespace_and_the_rows_ar
 ) -> None:
     from server.memory.workers import entity_extractor as ee
 
-    r = await ee.run_pass(ee.EntityExtractorConfig(batch_size=25))
+    r = await ee.run_pass()
     assert ee_env["cap_calls"] == [[("o", "ns0"), ("o", "ns1")]]
     assert len(ee_env["batches"]) == 1 and len(ee_env["batches"][0]) == 6
     assert ee_env["batches"][0][0]["entities"] == ["alice"]
@@ -523,7 +624,7 @@ async def test_rows_of_a_namespace_over_its_cap_are_skipped_without_a_call_per_r
     from server.memory.workers import entity_extractor as ee
 
     ee_env["over"] = {("o", "ns1")}
-    r = await ee.run_pass(ee.EntityExtractorConfig(batch_size=25))
+    r = await ee.run_pass()
     assert r.skipped_over_budget == 3 and len(r.extracted) == 3
     assert {i["namespace"] for i in ee_env["batches"][0]} == {"ns0"}
     assert len(ee_env["cap_calls"]) == 1
@@ -564,6 +665,32 @@ class _CH:
         self.queries: list[str] = []
         self.inserts: list[tuple[str, list[dict[str, Any]]]] = []
         self.heads: dict[Any, Any] = {}
+
+        for batch in answers:
+            for row in batch:
+                if "entities" in row and "embedding_model" not in row:
+                    from server.memory.store.rows import identity_key
+
+                    head = {**_mem_row(row["memory_key"]), **row}
+                    self.heads[identity_key(head)] = head
+
+    async def query_one(self, sql, params=None):
+        import json
+
+        from server.core.hashing import served_row_value
+        from server.memory.domain.promotion_source import promotion_source
+
+        self.queries.append(" ".join(sql.split()))
+        assert "FROM loom.shared FINAL" in sql
+        key = (params["org"], params["ns"], "a", "-", "-", params["memory_key"])
+        source = self.heads.get(key)
+        if source is None:
+            return None
+        return {
+            "value": json.dumps(served_row_value(source)),
+            "tombstoned_at": None,
+            "promoted_from": [promotion_source(*key)],
+        }
 
     async def query_all(self, sql, params=None):
         from server.memory.store.rows import identity_key
@@ -606,6 +733,7 @@ def _mem_row(key: str) -> dict[str, Any]:
         "memory_type": "semantic",
         "value": '{"a": 1}',
         "value_json": "{}",
+        "content_sha256": sha256_value({"a": 1}),
         "confidence": 1.0,
         "version": 1,
         "pinned": 0,
@@ -619,7 +747,10 @@ def _mem_row(key: str) -> dict[str, Any]:
 
 
 def _emb_row(key: str, scope: str = "private") -> dict[str, Any]:
+    import json
+
     from server.memory import store as mr
+    from server.memory.domain.excerpt import build_excerpt
 
     return {
         **mr.EMBEDDING_PERSISTED_COLS,
@@ -631,7 +762,10 @@ def _emb_row(key: str, scope: str = "private") -> dict[str, Any]:
         "memory_key": key,
         "memory_type": "semantic",
         "scope": scope,
-        "content_excerpt": "x",
+        "content_excerpt": build_excerpt(json.dumps({"a": 1}), memory_key=key)
+        if scope == "shared"
+        else "x",
+        "content_sha256": sha256_value({"a": 1}),
         "embedding_model": "m",
         "embedding_dim": 3,
         "embedding": [0.1, 0.2, 0.3],
@@ -656,9 +790,7 @@ def _item(
     }
 
 
-def test_apply_entities_batch_is_six_statements_for_n_rows_and_emits_the_same_rows_as_n_single_writes() -> (
-    None
-):
+def test_apply_entities_batch_bounds_reads_and_preserves_every_mirror() -> None:
     from server.memory import store as mr
 
     ch = _CH(
@@ -703,27 +835,34 @@ def test_apply_entities_batch_is_six_statements_for_n_rows_and_emits_the_same_ro
         mr.apply_entities_batch([_item("k1", ["alice"]), _item("k2", ["bob", "eve"])], ch=ch)
     )
     assert written == {"memory": 2, "memory_embeddings": 3}
-    assert len(ch.queries) == 4 and [t for t, _ in ch.inserts] == [
+    assert len(ch.queries) == 17 and [t for t, _ in ch.inserts] == [
         "loom.memory",
         "loom.memory_embeddings",
+        "loom.memory_embeddings",
     ]
+    mirrors = [q for q in ch.queries if "FROM loom.memory_embeddings" in q]
+    heads = [q for q in ch.queries if "FROM loom.memory FINAL" in q]
+    assert len(mirrors) == 2 and len(heads) == 5
+    assert len([q for q in ch.queries if "FROM loom.shared FINAL" in q]) == 2
+    assert len([q for q in ch.queries if "memory_refusals" in q]) == 8
     assert (
         ch.queries[0].startswith("SELECT")
         and "FROM loom.memory FINAL PREWHERE (org, namespace, agent, user_id, session_id, memory_key) IN"
         in ch.queries[0]
     )
-    assert (
-        "PREWHERE (org, namespace" in ch.queries[1]
-    )  # Review state is checked under the write fence.
-    assert ch.queries[2].startswith(
+    assert "PREWHERE (org, namespace" in heads[1]  # Review state is checked under the write fence.
+    assert mirrors[0].startswith(
         "SELECT DISTINCT org, namespace, agent, user_id, session_id, memory_key, scope, embedding_model FROM loom.memory_embeddings"
     )
-    assert ch.queries[3].startswith(
+    assert mirrors[1].startswith(
         "SELECT * FROM loom.memory_embeddings FINAL PREWHERE (org, namespace, agent, user_id, session_id, scope, embedding_model, memory_key) IN"
     )
     mem = {r["memory_key"]: r for r in ch.inserts[0][1]}
     assert mem["k1"]["entities"] == ["alice"] and mem["k2"]["entities"] == ["bob", "eve"]
-    emb = ch.inserts[1][1]
+    emb = sorted(
+        (r for table, rows in ch.inserts if table == "loom.memory_embeddings" for r in rows),
+        key=lambda r: (r["memory_key"], r["scope"]),
+    )
     assert [(r["memory_key"], r["scope"], r["entities"]) for r in emb] == [
         ("k1", "private", ["alice"]),
         ("k2", "private", ["bob", "eve"]),
@@ -736,7 +875,11 @@ def test_apply_entities_batch_is_six_statements_for_n_rows_and_emits_the_same_ro
     assert all(set(mr.EMBEDDING_PERSISTED_COLS) <= set(r) for r in emb), (
         "every persisted column mirrored"
     )
-    assert all(r["embedding"] == [0.1, 0.2, 0.3] and r["content_excerpt"] == "x" for r in emb)
+    assert all(
+        r["embedding"] == [0.1, 0.2, 0.3]
+        and r["content_excerpt"] == _emb_row(r["memory_key"], r["scope"])["content_excerpt"]
+        for r in emb
+    )
 
 
 def test_apply_entities_batch_writes_only_onto_the_head_the_entities_came_from() -> None:
@@ -771,12 +914,12 @@ def test_apply_entities_batch_keeps_its_work_over_a_copy_of_the_same_text() -> N
     takes the entities; one whose text changed does not."""
     from server.memory import store as mr
 
-    read = "a" * 64
+    read = sha256_value({"a": 1})
     ch = _CH(
         answers=[
             [
                 _mem_row("k1") | {"version": 3, "content_sha256": read},
-                _mem_row("k2") | {"version": 3, "content_sha256": "b" * 64},
+                _mem_row("k2") | {"version": 3, "content_sha256": sha256_value({"a": 2})},
             ]
         ]
     )
@@ -796,7 +939,7 @@ def test_a_copy_of_the_same_text_redacted_or_made_high_since_keeps_no_entities(
 ) -> None:
     from server.memory import store as mr
 
-    read = "a" * 64
+    read = sha256_value({"a": 1})
     ch = _CH(answers=[[_mem_row("k1") | {"version": 3, "content_sha256": read} | since]])
     written = asyncio.run(
         mr.apply_entities_batch([_item("k1", ["alice"], content_sha256=read)], ch=ch)
@@ -818,7 +961,8 @@ def test_apply_entities_batch_copies_every_search_document_of_a_head_written() -
     )
     written = asyncio.run(mr.apply_entities_batch([_item("k1", ["alice"])], ch=ch))
     assert written == {"memory": 1, "memory_embeddings": 2}
-    assert [(r["scope"], r["version"]) for r in ch.inserts[1][1]] == [("private", 2), ("shared", 3)]
+    vectors = [r for table, rows in ch.inserts if table == "loom.memory_embeddings" for r in rows]
+    assert sorted((r["scope"], r["version"]) for r in vectors) == [("private", 2), ("shared", 3)]
 
 
 def test_apply_entities_batch_leaves_a_newer_writes_search_document(
@@ -835,7 +979,7 @@ def test_apply_entities_batch_leaves_a_newer_writes_search_document(
         slept.append(s)
 
     monkeypatch.setattr(entities.asyncio, "sleep", sleep)
-    head, newer = "a" * 64, "b" * 64
+    head, newer = sha256_value({"a": 1}), sha256_value({"a": 2})
     ch = _CH(
         answers=[
             [_mem_row("k1") | {"content_sha256": head}],
@@ -875,7 +1019,7 @@ def test_a_restatement_with_its_own_entities_keeps_them() -> None:
     pass's to tag."""
     from server.memory import store as mr
 
-    read = "a" * 64
+    read = sha256_value({"a": 1})
     restated = _mem_row("k1") | {"version": 3, "content_sha256": read, "entities": ["acme"]}
     ch = _CH(answers=[[restated]])
     written = asyncio.run(
@@ -890,7 +1034,7 @@ def test_apply_entities_batch_writes_above_a_copy_newer_than_its_draw() -> None:
     from server.memory import store as mr
     from server.memory.store.rows import next_version
 
-    read = "a" * 64
+    read = sha256_value({"a": 1})
     far = next_version() + 10**9  # a lock from a replica whose clock is a second ahead
     ch = _CH(answers=[[_mem_row("k1") | {"version": far, "content_sha256": read}]])
     asyncio.run(mr.apply_entities_batch([_item("k1", ["alice"], content_sha256=read)], ch=ch))
@@ -976,7 +1120,7 @@ def test_a_redacted_head_is_no_entity_candidate() -> None:
     from server.memory import store as mr
 
     ch = _CH(answers=[[{**_item("k1", []), "memory_type": "semantic", "value": "x"}]])
-    asyncio.run(mr.find_unentitied_memories(batch_size=5, ch=ch))
+    asyncio.run(mr.find_unentitied_memories(batch_size=5, ch=ch, exclude_orgs=frozenset()))
     keys, rows = ch.queries
     assert "argMax(m.redacted_at IS NULL, version) = 1" in keys
     assert "AND redacted_at IS NULL" in rows
@@ -1053,7 +1197,10 @@ def test_apply_entities_batch_retries_the_mirror_once_for_the_keys_whose_memory_
     written = asyncio.run(mr.apply_entities_batch([_item("k1", ["a"]), _item("k2", ["b"])], ch=ch))
     assert slept == [mr.ENTITY_MIRROR_RETRY_DELAY_S], "exactly one bounded retry for the batch"
     assert written == {"memory": 2, "memory_embeddings": 2}
-    assert len(ch.queries) == 6 and len(ch.inserts) == 2
+    assert len(ch.queries) == 11 and len(ch.inserts) == 2
+    assert len([q for q in ch.queries if "FROM loom.memory_embeddings" in q]) == 4
+    assert len([q for q in ch.queries if "FROM loom.memory FINAL" in q]) == 3
+    assert len([q for q in ch.queries if "memory_refusals" in q]) == 4
     assert [r["memory_key"] for r in ch.inserts[1][1]] == ["k1", "k2"]
 
 
@@ -1075,7 +1222,7 @@ def test_apply_entities_batch_with_no_live_memory_rows_writes_nothing_and_does_n
     assert asyncio.run(mr.apply_entities_batch([], ch=ch)) == {"memory": 0, "memory_embeddings": 0}
 
 
-def test_heal_reads_every_pair_in_one_keyed_final_read_and_one_insert() -> None:
+def test_heal_batches_mirror_reads_and_checks_shared_sources() -> None:
     from server.memory import store as mr
 
     pairs = [
@@ -1100,9 +1247,12 @@ def test_heal_reads_every_pair_in_one_keyed_final_read_and_one_insert() -> None:
     ]
     ch = _CH(answers=[pairs, [_emb_row("k1"), _emb_row("k2"), _emb_row("k2", "shared")]])
     healed = asyncio.run(mr.heal_divergent_entities(limit=50, ch=ch))
-    assert healed == 3 and len(ch.queries) == 2 and len(ch.inserts) == 1
+    assert healed == 3 and len(ch.queries) == 13 and len(ch.inserts) == 2
+    assert len([q for q in ch.queries if "FROM loom.shared FINAL" in q]) == 2
+    assert len([q for q in ch.queries if "memory_refusals" in q]) == 6
     assert "IN {keys:Array(Tuple(String, String, String, String, String, String))}" in ch.queries[1]
-    assert [(r["memory_key"], r["entities"]) for r in ch.inserts[0][1]] == [
+    vectors = [r for table, rows in ch.inserts if table == "loom.memory_embeddings" for r in rows]
+    assert sorted((r["memory_key"], r["entities"]) for r in vectors) == [
         ("k1", ["x"]),
         ("k2", ["y"]),
         ("k2", ["y"]),
@@ -1118,12 +1268,16 @@ def test_namespaces_over_cap_is_one_statement_with_the_default_cap_fallback_and_
     from server.observability import budget
 
     monkeypatch.setattr(settings, "default_daily_cost_cap_usd", 10.0)
+    params = {"pairs": []}
     ch = _CH(
         answers=[
             [
-                {"org": "o", "namespace": "a", "spent": 12.0, "cap": 0.0},  # default cap 10 → over
-                {"org": "o", "namespace": "b", "spent": 12.0, "cap": 50.0},  # own cap 50 → under
-                {"org": "o", "namespace": "c", "spent": 5.0, "cap": 0.0},  # default cap → under
+                # default cap 10 → over
+                *spend_rows(("o", "a"), params, policy={"daily_cost_cap_usd": 0.0}, ops={"": 12}),
+                # own cap 50 → under
+                *spend_rows(("o", "b"), params, policy={"daily_cost_cap_usd": 50}, ops={"": 12}),
+                # default cap → under
+                *spend_rows(("o", "c"), params, ops={"": 2.0, "code.ask": 3.0}),
             ]
         ]
     )
@@ -1132,12 +1286,8 @@ def test_namespaces_over_cap_is_one_statement_with_the_default_cap_fallback_and_
     )
     assert out == {("o", "a"): True, ("o", "b"): False, ("o", "c"): False, ("o", "d"): False}
     assert len(ch.queries) == 1
-    assert (
-        "sum(upstream_cost_usd) AS spent" in ch.queries[0]
-        and "FROM loom.namespaces FINAL" in ch.queries[0]
-    )
-    assert "(org, namespace) IN {pairs:Array(Tuple(String, String))}" in ch.queries[0]
-    assert "ts > now() - INTERVAL 1 DAY" in ch.queries[0]
+    assert " ".join(budget.spend_sql(with_users=False).split()) in ch.queries[0]
+    assert "FROM loom.namespaces FINAL" in ch.queries[0]
 
 
 def test_namespaces_over_cap_is_uncapped_when_both_tiers_are_zero_and_fail_open(
@@ -1146,7 +1296,7 @@ def test_namespaces_over_cap_is_uncapped_when_both_tiers_are_zero_and_fail_open(
     from server.observability import budget
 
     monkeypatch.setattr(settings, "default_daily_cost_cap_usd", 0.0)
-    ch = _CH(answers=[[{"org": "o", "namespace": "a", "spent": 1e9, "cap": 0.0}]])
+    ch = _CH(answers=[spend_rows(("o", "a"), {}, policy={}, ops={"": 1e9})])
     assert asyncio.run(budget.namespaces_over_cap([("o", "a")], ch=ch)) == {("o", "a"): False}
 
     class _Boom:
@@ -1172,6 +1322,7 @@ def emb_env(monkeypatch: pytest.MonkeyPatch):
 
     async def insert_rows(rows, *a, **kw):
         env["inserted"].append(list(rows))
+        return [] if env.get("withheld") else rows
 
     async def orphans(**kw):
         return [dict(o) for o in env["orphans"]]
@@ -1361,3 +1512,42 @@ def test_the_liveness_filter_is_one_keyed_aggregate_over_the_page() -> None:
     )
     assert params["keys"] == [("o", "n1", "m", "p", "c")]
     assert out == [{"org": "o", "namespace": "n1", "path": "p", "chunk_id": "c", "version": 7}]
+
+
+async def test_embedding_worker_counts_only_acknowledged_fills(emb_env):
+    from server.memory.workers import embedding as worker
+    from server.workers import status
+
+    emb_env.update(stubs=[_stub_row()], withheld=True)
+    result = await worker.run_pass(worker.EmbeddingWorkerConfig(batch_size=10))
+    assert result.embedded_count == 0 and result.reconciled == []
+    assert status.get_registry().snapshot()["embedding_worker"]["last_outcome"]["rows_written"] == 0
+
+
+@pytest.mark.copy_head_check
+async def test_embedding_worker_withholds_an_unbacked_shared_stub_before_embedding(
+    emb_env, monkeypatch
+):
+    from server.memory.store import shared
+    from server.memory.workers import embedding as worker
+
+    seen = []
+
+    async def missing(row, **kwargs):
+        seen.append(row)
+        return None
+
+    class Provider:
+        model_name, dim = "fake-ngram-3", 3
+
+        async def embed_many(self, texts):
+            pytest.fail("An unbacked shared stub reached the provider")
+
+        async def embed(self, text):
+            pytest.fail("An unbacked shared stub reached the provider")
+
+    emb_env["stubs"] = [_stub_row() | {"scope": "shared"}]
+    monkeypatch.setattr(shared, "shared_embedding_source", missing)
+    monkeypatch.setattr(worker, "get_embedder", lambda: Provider())
+    result = await worker.run_pass(worker.EmbeddingWorkerConfig(batch_size=10))
+    assert len(seen) == 1 and result.embedded_count == 0 and not emb_env["inserted"]

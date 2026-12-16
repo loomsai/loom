@@ -1,10 +1,12 @@
 """Verified forgetting: the derived substrates get saga
-steps, and the saga's last step is a census that fails on any live row.
+steps, and the saga's last step is a census that fails on any row left in scope.
 CH-free — a stub client records the SQL and feeds back counts."""
 
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from typing import Any
 
 import pytest
@@ -52,25 +54,26 @@ class _StubCH:
 
 
 def _tables(ch: _StubCH) -> list[str]:
-    return [sql.split("ALTER TABLE")[1].split()[0] for sql, _ in ch.execute_calls]
+    """The table of each mutation: `ALTER TABLE t …`, or a lightweight `DELETE FROM t`."""
+    return [sql.split()[2] for sql, _ in ch.execute_calls]
 
 
-def test_source_links_tombstone_both_tables_in_namespace_scope() -> None:
+def test_source_links_delete_both_tables_in_namespace_scope() -> None:
     ch = _StubCH([2, 3])
-    n = asyncio.run(graph_steps.tombstone_source_links_by_namespace("o", "ns", ch=ch))
+    n = asyncio.run(graph_steps.delete_source_links_by_namespace("o", "ns", ch=ch))
     assert n == 5
     assert _tables(ch) == [
         "loom.memory_belief_sources",
         "loom.memory_chunk_sources",
     ]
     for sql, params in ch.execute_calls:
-        assert "UPDATE tombstoned_at" in sql and "namespace = {ns:String}" in sql
-        assert "tombstoned_at IS NULL" in sql and params["ns"] == "ns"
+        assert "DELETE" in sql and "namespace = {ns:String}" in sql
+        assert "tombstoned_at" not in sql and params["ns"] == "ns"
 
 
 def test_user_scope_reaches_link_tables_through_parent_keys() -> None:
     ch = _StubCH([1, 1], rows=[{"namespace": "ns", "memory_key": "k"}])
-    asyncio.run(graph_steps.tombstone_source_links_by_user("o", "alice", ch=ch))
+    asyncio.run(graph_steps.delete_source_links_by_user("o", "alice", ch=ch))
     ((read_sql, read_params),) = ch.read_calls
     assert "FROM (SELECT namespace, memory_key FROM loom.memory" in read_sql
     assert "user_id = {uid:String}" in read_sql and read_params["uid"] == "alice"
@@ -93,7 +96,7 @@ def test_graph_links_are_hard_deleted() -> None:
 def test_records_user_scope_reaches_fields_and_conflicts_before_the_parent() -> None:
     record = "00000000-0000-0000-0000-0000000000d1"
     ch = _StubCH([1, 1, 1, 1], rows=[{"id": record}])
-    asyncio.run(graph_steps.tombstone_records_by_user("o", "alice", ch=ch))
+    asyncio.run(graph_steps.delete_records_by_user("o", "alice", ch=ch))
     assert _tables(ch) == [
         "loom.memory_record_fields",
         "loom.memory_record_conflicts",
@@ -118,54 +121,52 @@ def test_records_user_scope_reaches_fields_and_conflicts_before_the_parent() -> 
 
 def test_records_namespace_scope_deletes_the_version_history() -> None:
     ch = _StubCH([1, 1, 1, 1])
-    asyncio.run(graph_steps.tombstone_records_by_namespace("o", "ns", ch=ch))
+    asyncio.run(graph_steps.delete_records_by_namespace("o", "ns", ch=ch))
     assert _tables(ch)[-1] == "loom.memory_record_versions"
     assert "DELETE" in ch.execute_calls[3][0] and "UPDATE" not in ch.execute_calls[3][0]
 
 
 def test_summaries_and_communities() -> None:
     ch = _StubCH([1, 1])
-    asyncio.run(graph_steps.tombstone_summaries_by_user("o", "alice", ch=ch))
+    asyncio.run(graph_steps.delete_summaries_by_user("o", "alice", ch=ch))
     assert _tables(ch) == ["loom.session_summaries", "loom.entity_summaries"]
     ch = _StubCH([7])
     n = asyncio.run(graph_steps.delete_entity_communities_by_namespace("o", "ns", ch=ch))
     assert n == 7 and _tables(ch) == ["loom.entity_communities"]
 
 
-def test_census_covers_every_substrate_and_uses_final_on_soft_deleted_tables() -> None:
-    ch = _StubCH([0] * 65)
+def test_census_covers_every_substrate_and_counts_every_row() -> None:
+    ch = _StubCH([0] * 66)
     out = asyncio.run(erasure_census.residue_census("o", "namespace", "ns", ch=ch))
     assert set(out) == set(erasure_census.census_tables("namespace"))
-    # every namespace-scoped substrate, entity, cache, chunk-link and code table
-    assert len(out) == 74 and sum(out.values()) == 0
-    by_table = {sql.split("FROM ")[1].split()[0]: sql for sql, _ in ch.query_one_calls}
-    assert (
-        " FINAL" in by_table["loom.memory"] and "tombstoned_at IS NULL" in by_table["loom.memory"]
-    )
-    assert " FINAL" not in by_table["loom.memory_versions"]
-    assert " FINAL" not in by_table["loom.memory_record_versions"]
-    # A plain MergeTree with a live predicate never reads FINAL (code 181)
-    assert (
-        " FINAL" not in by_table["loom.conversations"]
-        and "tombstoned_at IS NULL" in by_table["loom.conversations"]
-    )
-    # Historical sealed versions must be gone too, not only the current version.
-    assert " FINAL" not in by_table["loom.knowledge_source_push"]
-    assert " FINAL" in by_table["loom.conversation_threads"]
-    assert " FINAL" not in by_table["loom.search_trace_log"]
-    # The knowledge plane: chunks by the readers' live predicate (plain
-    # MergeTree, no FINAL); documents live or still holding an original.
-    assert (
-        " FINAL" not in by_table["loom.chunks"]
-        and "doc_superseded_at IS NULL" in (by_table["loom.chunks"])
-    )
-    assert " FINAL" in by_table["loom.documents"]
-    assert "blob_erased_at IS NULL" in by_table["loom.documents"]
+    # every namespace-scoped substrate, entity, identity, cache, chunk-link and code table,
+    # the spelling counts, the org's instance transfers, the lineage edges of mined
+    # decisions, their review records, the turn maps of meeting and chat documents, the
+    # close marks of workstream briefs, and the suggestion jobs, suggestions and rejections
+    assert len(out) == 146 and sum(out.values()) == 0
+    # A tombstoned row is residue too: no count reads FINAL or a live predicate.
+    for sql, _ in ch.query_one_calls:
+        assert " FINAL" not in sql and "tombstoned_at" not in sql, sql
+        assert "superseded_at IS NULL" not in sql, sql
     for sql, params in ch.query_one_calls:
-        if "FROM loom.idempotency" in sql:  # no namespace column: counted org-wide
+        # no namespace column: counted org-wide
+        if "FROM loom.idempotency" in sql or "FROM loom.instance_transfer_orgs" in sql:
             assert "namespace" not in sql
             continue
         assert "namespace = {ns:String}" in sql and params["ns"] == "ns"
+
+
+def test_the_census_counts_every_row_of_the_scope_without_final() -> None:
+    """A deleted row is gone and a tombstone is no deletion, so every table counts
+    every row of the scope, and no count pays for FINAL."""
+    ch = _StubCH([0] * 200)
+    out = asyncio.run(erasure_census.table_residue("o", "namespace", "ns", ch=ch))
+    assert sum(out.values()) == 0
+    by_table = {sql.split("FROM ")[1].split()[0]: sql for sql, _ in ch.query_one_calls}
+    assert {"loom.memory", "loom.conversations", "loom.chunks", "loom.documents"} <= set(by_table)
+    for table, sql in by_table.items():
+        assert " FINAL" not in sql, table
+        assert "tombstoned_at" not in sql and "superseded_at" not in sql, table
 
 
 def _outbox_row(event_type: str) -> str:
@@ -201,7 +202,7 @@ def test_census_does_not_count_the_sagas_own_erasure_announcements() -> None:
 
 
 def test_census_user_scope_skips_namespace_only_tables() -> None:
-    ch = _StubCH([0] * 40)
+    ch = _StubCH([0] * 41)
     out = asyncio.run(
         erasure_census.residue_census("o", "user_id", "alice", ch=ch, spellings=["alice"])
     )
@@ -216,9 +217,54 @@ def test_census_user_scope_skips_namespace_only_tables() -> None:
         "loom.llm_response_cache",
         "loom.code_answers",
         "loom.task_events",
+        "loom.instance_transfer_orgs",
+        # the reminder tasks whose brief names the user
+        "loom.tasks",
+        # the code calls made with the user's token, which name no user id
+        "loom.code_search_trace",
+        "loom.code_search_outcome",
+        "loom.code_hook_events",
+        # the user's correction events and examined turns
+        "loom.memory_user_corrections",
+        # suggested links of a user's rows
+        "loom.memory_suggestion_jobs",
+        "loom.memory_suggestions",
+        "loom.memory_suggestion_rejections",
+        # the parse records, anchors and marks of documents the user wrote, by whole key
+        "loom.document_parses",
+        "loom.document_anchors",
+        "loom.document_open_marks",
+        "loom.document_marks",
+        "loom.document_mark_events",
+        # the links of the user's documents and those naming them
+        "loom.document_links",
+        "loom.document_link_targets",
+        # the drafts the user wrote, decided or authorized
+        "loom.document_drafts",
+        # the lineage edges quoting the user's documents
+        "loom.decision_sources",
+        # the turn maps of the documents the user wrote, by whole key
+        "loom.discussion_turns",
     } <= set(out)
     assert "loom.memory_answers" not in out
-    assert len(out) == 55
+    # the spelling counts of the namespaces that still hold a live search row of the user
+    assert "loom.memory_spelling_freq" in out
+    # the identity decisions the user made or revoked; the alias map is the prune's to check
+    assert "loom.entity_decisions" in out and "loom.entity_canonical_map" not in out
+    # the live state of the runs the user began, the checks those runs or the user reported,
+    # what those runs reported changing, and the commits and pull requests they produced
+    assert {
+        "loom.run_state",
+        "loom.run_checks",
+        "loom.run_intents",
+        "loom.code_run_links",
+    } <= set(out)
+    # the review records that name the user as a decision's reviewer
+    assert "loom.decision_reviews" in out
+    # the close and reopen marks on the user's workstream briefs
+    assert "loom.session_brief_marks" in out
+    assert len(out) == 95
+    assert "loom.shared" in out  # the copies promoted from the user or a summary of them
     assert "loom.blob_uploads" in out  # who uploaded what: the user's go
     # the user's supporter rows, and any bot-rule candidate left with no supporter
     assert {"loom.learnings_queue", "loom.learnings_supporters"} <= set(out)
@@ -232,6 +278,74 @@ def test_census_propagates_a_read_error() -> None:
 
     with pytest.raises(RuntimeError):
         asyncio.run(erasure_census.residue_census("o", "namespace", "ns", ch=_BrokenCH([])))
+
+
+def test_the_report_counts_read_every_acknowledged_report(monkeypatch) -> None:
+    # A replica behind an acknowledged report counts zero: the step would send no
+    # mutation and the census would record no residue. The user census's count of the
+    # review queue reads the reports too, for the drafts that answer one: behind an
+    # acknowledged report it would count that report's draft as residue.
+    from server.core import lease_writes
+    from server.core.ch import sequential_reads_active
+    from server.erasure.store import steps_ledgers
+
+    @asynccontextmanager
+    async def fenced(name: str, **_: Any) -> AsyncIterator[Callable[[bool], None]]:
+        yield lambda _uncertain: None
+
+    monkeypatch.setattr(lease_writes, "fenced", fenced)
+    sequential: list[bool] = []
+
+    class _CH(_StubCH):
+        async def query_one(self, sql, params=None):
+            if "loom.knowledge_reports" in sql or "loom.corrections" in sql:
+                sequential.append(sequential_reads_active())
+            return await super().query_one(sql, params)
+
+        async def query_all(self, sql, params=None):
+            # The read of the corrections that rest on the user decides what is deleted,
+            # and so does the read of the drafts whose report is gone.
+            if "FROM loom.corrections" in sql or "loom.knowledge_reports" in sql:
+                sequential.append(sequential_reads_active())
+            return await super().query_all(sql, params)
+
+    ch = _CH([])
+    asyncio.run(steps_ledgers.delete_knowledge_reports_by_namespace("o", "ns", ch=ch))
+    asyncio.run(steps_ledgers.delete_knowledge_reports_by_user("o", ["alice"], ch=ch))
+    asyncio.run(steps_ledgers.delete_corrections_by_namespace("o", "ns", ch=ch))
+    asyncio.run(steps_ledgers.delete_corrections_by_user("o", ["alice"], ch=ch))
+    asyncio.run(steps_ledgers.delete_learnings_queue_by_user("o", "alice", ch=ch))
+    asyncio.run(erasure_census.residue_census("o", "namespace", "ns", ch=ch))
+    asyncio.run(erasure_census.residue_census("o", "user_id", "alice", ch=ch, spellings=["alice"]))
+    assert sequential == [True] * 12
+
+
+def test_the_schema_check_counts_read_every_acknowledged_row(monkeypatch) -> None:
+    # A replica behind an acknowledged definition counts zero: the step would send no
+    # mutation and the census would record no residue.
+    from server.core import lease_writes
+    from server.core.ch import sequential_reads_active
+    from server.erasure.store import steps_ledgers
+
+    @asynccontextmanager
+    async def fenced(name: str, **_: Any) -> AsyncIterator[Callable[[bool], None]]:
+        yield lambda _uncertain: None
+
+    monkeypatch.setattr(lease_writes, "fenced", fenced)
+    sequential: list[bool] = []
+
+    class _CH(_StubCH):
+        async def query_one(self, sql, params=None):
+            if "loom.knowledge_schema_checks" in sql:
+                sequential.append(sequential_reads_active())
+            return await super().query_one(sql, params)
+
+    ch = _CH([])
+    asyncio.run(steps_ledgers.delete_schema_checks_by_namespace("o", "ns", ch=ch))
+    asyncio.run(steps_ledgers.scrub_schema_checks_by_user("o", ["alice"], ch=ch))
+    asyncio.run(erasure_census.residue_census("o", "namespace", "ns", ch=ch))
+    asyncio.run(erasure_census.residue_census("o", "user_id", "alice", ch=ch, spellings=["alice"]))
+    assert sequential == [True] * 4
 
 
 def test_verify_step_fails_closed_on_residue_and_fills_the_holder(monkeypatch) -> None:
@@ -317,9 +431,9 @@ def test_every_predicate_column_exists_on_its_table() -> None:
         return "".join(out)
 
     for sub in erasure_census._CENSUS:
-        table, live, user_pred = sub.table, sub.live, sub.user_pred
+        table, user_pred = sub.table, sub.user_pred
         cols = columns(table)
-        for pred in (live, sub.ns_pred or "namespace = {ns:String}", user_pred or ""):
+        for pred in (sub.ns_pred or "namespace = {ns:String}", user_pred or ""):
             outer = strip_subqueries(pred)
             for ident in re.findall(r"\b([a-z_]+)\s*(?:=|IS|IN)", outer):
                 assert ident in cols, (

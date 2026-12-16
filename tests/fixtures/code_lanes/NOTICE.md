@@ -26,11 +26,17 @@ bats test, a Jinja template, a platform-suffixed Go file), so don't reformat or
 | graphql/ | synthetic GraphQL schemas | — |
 | python/ | synthetic: layouts (src, legacy, namespace, vendored, notebooks, stubs, plugins), imports, members, a Django-style site, a ClickHouse-style integration test | — |
 | go/app/, go/constructs/, go/mono/ | synthetic: a module, build-constrained files and a two-module monorepo | — |
-| java/ | synthetic: a Spring / JDBC repository, a generic interface and a generic class implementing it | — |
+| java/ | synthetic: a Spring / JDBC repository, a generic interface and a generic class implementing it, a class extending it, two interfaces extending a library type, by name and by a `*` import, Spring, JAX-RS and Micronaut controllers, and a Spring functional router | — |
 | js/, ts/constructs/, ts/synthetic/ | synthetic: CommonJS, IIFE, class expressions, overloads, React components, SQL in template literals | — |
 | vue/ | synthetic single-file components and a composable | — |
 | proto/, thrift/, helm/ | synthetic | — |
 | lua/ | synthetic: a vector module and a menu scene that requires it | — |
+| kotlin/ | synthetic: an inventory module with a data class, a sealed class, extension functions, a Java ledger, a test and a Gradle script | — |
+| csharp/ | synthetic: a ledger with an abstract base, an interface, a record, an ASP.NET Core controller and top-level statements | — |
+| swift/ | synthetic: a notes package with a protocol, a struct and its conforming extension, a store subclass, a `main.swift` and an XCTest case | — |
+| php/ | synthetic: a shop with a base model, a trait, a controller, routes, helpers a bootstrap script requires and a template | — |
+| scala/ | synthetic: a billing module with case classes, a companion, a trait, an enum, an opaque type, a package object, an extension, a Java daybook, a spec and a script | — |
+| ruby/ | synthetic: a ledger gem with a mixin, a subclass, singleton methods, requires, a rake task and ActiveRecord SQL | — |
 | rust/synthetic/ | synthetic: a trait and its impl, a declarative macro, an async function | — |
 | sql/views/ | synthetic: a ClickHouse table, a materialized view into its rollup, a view and a CTE | — |
 | tla/, fbs/, cmake/, md/ | synthetic: one toy ledger described in TLA+, FlatBuffers, CMake and Markdown (with fenced code) | — |

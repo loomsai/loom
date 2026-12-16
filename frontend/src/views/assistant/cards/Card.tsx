@@ -1,4 +1,4 @@
-import { Component, useEffect, useId, type ReactNode } from "react";
+import { Component, useEffect, useId, useLayoutEffect, useRef, type ReactNode } from "react";
 import { Button } from "@clickhouse/click-ui/Button";
 import { Link } from "@clickhouse/click-ui/Link";
 import { Select } from "@clickhouse/click-ui/Select";
@@ -10,7 +10,9 @@ import type {
   NamespaceAuditResult,
   NamespaceInventory,
   NamespaceTune,
+  NamespaceWorklist,
 } from "../../../api";
+import { FINDINGS_HISTORY_DEFAULT_DAYS, FINDINGS_HISTORY_WINDOWS } from "../../../api";
 import { Loading, SectionHeading, Unavailable } from "../../../components/ui";
 import { ListTime } from "../../../components/ui/ListTime";
 import { openGraphAt } from "../../../lib/graphLink";
@@ -26,13 +28,17 @@ import { CardSection } from "./section";
 import { InventoryPopulations, InventoryScopeNote, InventorySections } from "../Inventory";
 import { INSPECTED_AS } from "../subjects";
 import { AuditBody } from "./AuditBody";
-import { ROLE_LOADING } from "../../../lib/callReason";
-import { isFresh, readCard, startStarter, useCardGate } from "./cardStore";
+import { roleReason, ROLE_LOADING } from "../../../lib/callReason";
+import { useNamespaceRoleRead } from "../../../lib/namespaceRole";
+import { daysLabel, OVER_TIME, OVER_TIME_WINDOW } from "../../../lib/worklistWords";
+import { isFresh, overTimeDaysOf, readCard, startStarter, useCardGate } from "./cardStore";
 import { MentorBody } from "./MentorBody";
+import type { OverTimeRead } from "./overTime";
 import { askNow, asks, useStarterPrefs } from "./prefs";
-import { AUDIT_WINDOWS, MENTOR_WINDOWS, DEFAULT_WINDOW, starterOf } from "./starters";
+import { AUDIT_WINDOWS, MENTOR_WINDOWS, DEFAULT_WINDOW, starterOf } from "./starterCatalog";
 import { TuneBody } from "./TuneBody";
 import type { CardArgs, CardOp, TurnCard } from "./types";
+import { WorklistBody } from "./WorklistBody";
 
 // A card's sections sit one level under its level-3 heading.
 const SECTION_LEVEL = 4;
@@ -88,22 +94,54 @@ function footer(card: TurnCard): ReactNode {
   }
 }
 
-/** The selects a card re-reads with, with no model call: the audit's window, the mentor's
- *  agent and window. */
-function Controls({ card, reread }: { card: TurnCard; reread: (args: CardArgs) => void }) {
-  if (card.op === "namespace.audit")
+/** The controls a card re-reads with: the audit's window and its Over time window, and the
+ *  mentor's agent and window, selects with no model call; and the tune card's entity type
+ *  toggle, the one that takes a model call. They sit outside the body, which every read
+ *  replaces, so a select keeps the focus through its own read. `blocked` is the card's own
+ *  gate, which its Read again shows. */
+function Controls({
+  card,
+  reread,
+  blocked,
+}: {
+  card: TurnCard;
+  reread: (args: CardArgs) => void;
+  blocked: string | null;
+}) {
+  if (card.op === "namespace.tune") return <TuneControls card={card} reread={reread} blocked={blocked} />;
+  if (card.op === "namespace.audit") {
+    const read = card.data as OverTimeRead | undefined;
+    // The Over time window is offered where the section shows a read that ran: not before
+    // the first answer, to a narrowed token, where the server does not serve the stored
+    // counts, or on a card stored without them.
+    const counted = read?.over_time !== undefined || read?.over_time_unread === "failed";
     return (
-      <div className="w-40">
-        <Select
-          label="Window"
-          triggerProps={{ "aria-label": "Audit window" }}
-          value={String(card.args.windowSeconds ?? DEFAULT_WINDOW)}
-          onSelect={(v) => reread({ windowSeconds: Number(v) })}
-          disabled={card.busy}
-          options={AUDIT_WINDOWS.map((w) => ({ value: String(w.seconds), label: w.label }))}
-        />
+      <div className="flex flex-wrap items-end gap-3">
+        <div className="w-40">
+          <Select
+            label="Window"
+            triggerProps={{ "aria-label": "Audit window" }}
+            value={String(card.args.windowSeconds ?? DEFAULT_WINDOW)}
+            onSelect={(v) => reread({ windowSeconds: Number(v) })}
+            disabled={card.busy}
+            options={AUDIT_WINDOWS.map((w) => ({ value: String(w.seconds), label: w.label }))}
+          />
+        </div>
+        {counted && (
+          <div className="w-40">
+            <Select
+              label={OVER_TIME}
+              triggerProps={{ "aria-label": OVER_TIME_WINDOW }}
+              value={String(overTimeDaysOf(card.args) ?? FINDINGS_HISTORY_DEFAULT_DAYS)}
+              onSelect={(v) => reread({ overTimeDays: Number(v) })}
+              disabled={card.busy}
+              options={FINDINGS_HISTORY_WINDOWS.map((days) => ({ value: String(days), label: daysLabel(days) }))}
+            />
+          </div>
+        )}
       </div>
     );
+  }
   if (card.op === "mentor.brief") {
     const r = card.data as MentorBriefResult | undefined;
     return (
@@ -135,15 +173,74 @@ function Controls({ card, reread }: { card: TurnCard; reread: (args: CardArgs) =
   return null;
 }
 
+/** The tune card's "Draft entity types", a toggle the card reads again with. Off by
+ *  default: the drafts take a model call over the entities the namespace's facts are most
+ *  about, and the server drafts them only for an admin of the namespace, so turning them on
+ *  is an admin's; turning them off is anyone's. Either way it reads, so the card's own gate
+ *  comes first. Never disabled while it reads: a read again replaces the one in flight. */
+function TuneControls({
+  card,
+  reread,
+  blocked,
+}: {
+  card: TurnCard;
+  reread: (args: CardArgs) => void;
+  blocked: string | null;
+}) {
+  const namespace = useChat((s) => s.namespace) ?? "";
+  const whoami = useStore((s) => s.whoami);
+  const roleRead = useNamespaceRoleRead(namespace);
+  const on = card.args.draftEntityTypes === true;
+  const reason = blocked ?? (on ? null : roleReason("admin", roleRead, whoami, namespace));
+  return (
+    <Unavailable reason={reason} tip="One model call drafts the types of the entities the facts are most about.">
+      <Button
+        type="secondary"
+        htmlType="button"
+        className="tune-toggle"
+        aria-pressed={on}
+        onClick={() => reread({ draftEntityTypes: !on })}
+      >
+        Draft entity types
+      </Button>
+    </Unavailable>
+  );
+}
+
+/** The frame's "Read again". A read that finds the op not served removes it: leaving with
+ *  the focus on it, it hands the focus to the card's heading (`heading` is the heading's id). */
+function ReadAgain({ reason, heading, onRead }: { reason: string | null; heading: string; onRead: () => void }) {
+  const button = useRef<HTMLButtonElement>(null);
+  // Cleaned up before the button leaves the page, while it still holds the focus.
+  useLayoutEffect(
+    () => () => {
+      if (button.current === document.activeElement) document.getElementById(heading)?.focus();
+    },
+    [heading],
+  );
+  return (
+    <Unavailable reason={reason}>
+      {/* Never disabled while it reads: a read again replaces the one in flight, and the
+          focus stays on the button. */}
+      <Button ref={button} type="secondary" htmlType="button" onClick={onRead}>
+        Read again
+      </Button>
+    </Unavailable>
+  );
+}
+
 function Body({
   turn,
   card,
   gate,
   head,
+  onReadAgain,
 }: {
   turn: Turn;
   card: TurnCard;
   gate: (op: CardOp) => string | null;
+  /** The card's own "Read again" after the heading takes the focus; the tune card's "Refresh drafts" runs it. */
+  onReadAgain: () => void;
   /** The card heading's id, which its sections' ids start with. */
   head: string;
 }) {
@@ -152,28 +249,29 @@ function Body({
   // With the chat off a stored conversation opens read-only (cardStore's startStarter).
   const readOnly = useChat((s) => chatOff() && s.id !== null);
   const asking = useStarterPrefs(asks);
+  // A starter run from a card is off as the starter itself is: while an answer comes in,
+  // and when its read is refused and nothing would be asked (asking, the card shows the
+  // refusal).
+  const blockedFor = (op: CardOp) =>
+    answering
+      ? "An answer is still coming in."
+      : readOnly
+        ? "A conversation stored before opens read-only."
+        : asking
+          ? null
+          : gate(op);
+  // The starter for `op`, asked as the checkbox says; with the box on and nothing to ask
+  // now, its card says why, as a starter's does.
+  const start = (op: CardOp, args: CardArgs) => {
+    const now = askNow();
+    startStarter(op, args, { alsoAsk: now.asks, gate: gate(op), namespace, unanswered: now.unanswered });
+  };
   switch (card.op) {
     case "namespace.inventory": {
       const inv = card.data as NamespaceInventory;
-      // A pick is the subject starter for that id, asked as the checkbox says; with the box on
-      // and nothing to ask now, its card says why, as a starter's does.
-      const pick = (subject: InspectSubject, id: string) => {
-        const now = askNow();
-        startStarter(
-          "memory.inspect",
-          { subject, id },
-          { alsoAsk: now.asks, gate: gate("memory.inspect"), namespace, unanswered: now.unanswered },
-        );
-      };
-      // A pick is off as the subject starter is: while an answer comes in, and when its read
-      // is refused and nothing would be asked (asking, the card shows the refusal).
-      const blocked = answering
-        ? "An answer is still coming in."
-        : readOnly
-          ? "A conversation stored before opens read-only."
-          : asking
-            ? null
-            : gate("memory.inspect");
+      // A pick is the subject starter for that id.
+      const pick = (subject: InspectSubject, id: string) => start("memory.inspect", { subject, id });
+      const blocked = blockedFor("memory.inspect");
       // Only users and agents are picked; authors and members are listed, not inspected.
       const pickable = inv.populations.some((p) => INSPECTED_AS[p.population] && p.top.length > 0);
       return (
@@ -196,7 +294,12 @@ function Body({
       );
     }
     case "namespace.audit":
-      return <AuditBody result={card.data as NamespaceAuditResult} />;
+      return (
+        <AuditBody
+          result={card.data as NamespaceAuditResult & OverTimeRead}
+          worklist={{ open: () => start("namespace.worklist", {}), blocked: blockedFor("namespace.worklist") }}
+        />
+      );
     case "mentor.brief":
       return <MentorBody result={card.data as MentorBriefResult} namespace={namespace} />;
     case "memory.inspect":
@@ -204,7 +307,22 @@ function Body({
     case "knowledge.inspect":
       return <DocumentInspection result={card.data as KnowledgeInspection} />;
     case "namespace.tune":
-      return <TuneBody tune={card.data as NamespaceTune} fresh={isFresh(turn.id)} readAt={card.readAt} />;
+      return (
+        <TuneBody
+          tune={card.data as NamespaceTune}
+          fresh={isFresh(turn.id)}
+          readAt={card.readAt}
+          onReadAgain={onReadAgain}
+        />
+      );
+    case "namespace.worklist":
+      return (
+        <WorklistBody
+          result={card.data as NamespaceWorklist}
+          namespace={namespace}
+          blocked={gate("namespace.worklist")}
+        />
+      );
     case "graph":
       return null;
   }
@@ -214,7 +332,9 @@ function Body({
  * One card in the conversation: Loom's own read for a starter, with the person's token. It
  * says what it is ("Loom's own read · <time>", or "Read <time>" once restored from History),
  * reads again on request, and links to the page that owns it. Its heading (level 3) sits one
- * level under the panel's title. Landing, it never moves the focus.
+ * level under the panel's title. Landing, it never moves the focus; its heading takes the
+ * focus from a "Read again" that leaves while focused and from the tune card's "Refresh
+ * drafts".
  */
 export function Card({ turn }: { turn: Turn }) {
   const card = turn.card as TurnCard;
@@ -244,8 +364,8 @@ export function Card({ turn }: { turn: Turn }) {
       data-testid="assistant-card"
       data-card={card.op}
     >
-      <SectionHeading id={head} level={3} label={starter.title} />
-      <Controls card={card} reread={reread} />
+      <SectionHeading id={head} level={3} label={starter.title} focusable />
+      <Controls card={card} reread={reread} blocked={blockedNow} />
       {card.unanswered && (
         <p className="text-xs text-text-muted">{`Ask AI can't answer: ${card.unanswered}. This is Loom's own read.`}</p>
       )}
@@ -278,7 +398,18 @@ export function Card({ turn }: { turn: Turn }) {
         <CardBoundary key={card.readAt}>
           <CardLinked.Provider value={linked}>
             <CardSection.Provider value={{ prefix: head, level: SECTION_LEVEL }}>
-              <Body turn={turn} card={card} gate={gate} head={head} />
+              <Body
+                turn={turn}
+                card={card}
+                gate={gate}
+                head={head}
+                // The read replaces the body, and with it the button pressed: the heading,
+                // which stays, takes the focus first.
+                onReadAgain={() => {
+                  document.getElementById(head)?.focus();
+                  reread();
+                }}
+              />
             </CardSection.Provider>
           </CardLinked.Provider>
         </CardBoundary>
@@ -293,13 +424,9 @@ export function Card({ turn }: { turn: Turn }) {
               <ListTime time={new Date(card.readAt).toISOString()} />
             </span>
           )}
-          <Unavailable reason={gate(card.op)}>
-            {/* Never disabled while it reads: a read again replaces the one in flight, and the
-                focus stays on the button. */}
-            <Button type="secondary" htmlType="button" onClick={() => reread()}>
-              Read again
-            </Button>
-          </Unavailable>
+          {/* No second read in this visit; the stored copy drops the flag, so opening the
+              conversation again offers it. */}
+          {!card.absent && <ReadAgain reason={gate(card.op)} heading={head} onRead={() => reread()} />}
           {linked && footer(card)}
         </div>
       )}

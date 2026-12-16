@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import time
 from typing import Any
 
 import pytest
@@ -17,14 +18,17 @@ from server.core import runtime_overrides as ro
 from server.core import settings_overrides as so
 from server.core.errors import ValidationError, register_exception_handler
 from server.settings import settings
+from tests.unit.code_fixtures import assert_linear
 
 LIVE = "memory_ask_recency_weight"
+LIVE_TEXT = "memory_search_fanout_kinds"
 
 
 @pytest.fixture(autouse=True)
 def _fresh(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(so, "_applied", {})
     monkeypatch.setattr(so, "_started_with", {})
+    monkeypatch.setattr(so, "_derived", set())
     monkeypatch.setattr(so, "_warned", set())
     monkeypatch.setattr(so, "_assigned", {})
     monkeypatch.setattr(settings, LIVE, settings.__class__.model_fields[LIVE].default)
@@ -101,6 +105,14 @@ async def test_reset_removes_the_override_of_a_setting_this_build_lacks(stored: 
     assert stored == {}
 
 
+async def test_reset_removes_a_stored_row_of_a_setting_read_at_startup(stored: dict) -> None:
+    host = settings.ch_host
+    stored[("ch_host",)] = "elsewhere"  # left by a build that read it live
+    before, after = await so.change("ch_host", clear=True, expected=host)
+    assert stored == {} and settings.ch_host == host
+    assert before is not None and after is not None and before["value"] == after["value"]
+
+
 def test_adopt_lays_the_table_over_this_process_and_restores_what_left_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -131,6 +143,431 @@ def test_adopt_skips_a_row_this_build_cannot_use(caplog: pytest.LogCaptureFixtur
     assert len([r for r in caplog.records if "ignored" in r.message]) == 3
     so.adopt({so.KIND: {("ch_host",): "elsewhere", (LIVE,): 0.4}})
     assert len([r for r in caplog.records if "ignored" in r.message]) == 3  # said once
+
+
+@pytest.fixture
+def no_assistant(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("assistant_provider", "assistant_model", "local_llm_base_url"):
+        monkeypatch.setattr(settings, name, settings.__class__.model_fields[name].default)
+
+
+async def test_the_assistant_changes_live_under_its_startup_rules(
+    stored: dict, no_assistant: None
+) -> None:
+    with pytest.raises(ValidationError, match="needs LOOM_ASSISTANT_MODEL"):
+        await so.change("assistant_provider", "local")
+    assert stored == {} and settings.assistant_provider == ""
+    await so.change("assistant_model", "qwen3:4b")
+    await so.change("assistant_provider", "local")
+    await so.change("local_llm_base_url", "http://127.0.0.1:8080/v1")
+    assert (settings.assistant_provider, settings.assistant_model) == ("local", "qwen3:4b")
+    assert settings.local_llm_base_url == "http://127.0.0.1:8080/v1"
+    with pytest.raises(ValidationError, match="needs LOOM_ASSISTANT_MODEL"):
+        await so.change("assistant_model", "")
+    # A reset puts back the started-with value, which is judged the same way.
+    with pytest.raises(ValidationError, match="needs LOOM_ASSISTANT_MODEL"):
+        await so.change("assistant_model", clear=True)
+    assert ("assistant_model",) in stored and settings.assistant_model == "qwen3:4b"
+    await so.change("assistant_provider", clear=True)
+    await so.change("assistant_model", clear=True)
+    assert stored.keys() == {("local_llm_base_url",)} and settings.assistant_model == ""
+
+
+def test_adopt_judges_the_assistant_with_the_overrides_stored_beside_it(
+    no_assistant: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A restart reads the provider before the model it needs: both are taken."""
+    so.adopt({so.KIND: {("assistant_provider",): "local", ("assistant_model",): "qwen3:4b"}})
+    assert (settings.assistant_provider, settings.assistant_model) == ("local", "qwen3:4b")
+    assert not [r for r in caplog.records if "ignored" in r.message]
+    so.adopt({so.KIND: {("assistant_provider",): "local"}})  # the model's row cleared
+    assert settings.assistant_provider == "" and settings.assistant_model == ""
+    assert [r for r in caplog.records if "assistant_provider ignored" in r.message]
+
+
+def test_adopt_takes_an_override_once_those_it_needs_are_taken(
+    no_assistant: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The set refuses as a whole (the URL never holds), and the provider, read before the
+    model it needs, holds only once the model is taken: it is taken on a later round."""
+    so.adopt(
+        {
+            so.KIND: {
+                ("assistant_provider",): "local",
+                ("assistant_model",): "qwen3:4b",
+                ("local_llm_base_url",): "ftp://x",  # a str, refused by the gateway check
+            }
+        }
+    )
+    assert (settings.assistant_provider, settings.assistant_model) == ("local", "qwen3:4b")
+    assert settings.local_llm_base_url == "http://localhost:11434/v1"
+    ignored = [r.message for r in caplog.records if "ignored" in r.message]
+    assert len(ignored) == 1 and "local_llm_base_url ignored" in ignored[0]
+    assert "must be an http(s) URL" in ignored[0]
+
+
+@pytest.mark.parametrize("first", ["assistant_provider", "assistant_model"])
+def test_adopt_settles_overrides_that_conflict_by_name_not_by_read_order(
+    first: str,
+    no_assistant: None,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Each override holds alone over the started-with values, not both together: the same
+    one wins however the table's rows come back."""
+    monkeypatch.setattr(settings, "assistant_model", "qwen3:4b")  # as the environment set it
+    rows = {("assistant_provider",): "local", ("assistant_model",): ""}
+    read = dict(sorted(rows.items(), key=lambda item: item[0][0] != first))
+    so.adopt({so.KIND: read})
+    assert (settings.assistant_provider, settings.assistant_model) == ("", "")
+    (ignored,) = [r.message for r in caplog.records if "ignored" in r.message]
+    assert "assistant_provider ignored" in ignored
+
+
+@pytest.fixture
+def vertex(no_assistant: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A Vertex route, and a bare Gemini id as the environment's assistant model."""
+    monkeypatch.setattr(settings, "vertex_project", "test-project")
+    monkeypatch.setattr(settings, "vertex_location", "global")
+    monkeypatch.setattr(settings, "assistant_model", "gemini-3.1-flash-lite")
+
+
+async def test_a_live_provider_applies_the_model_its_validator_settles_on(
+    stored: dict, vertex: None
+) -> None:
+    """Startup rewrites a Vertex assistant's model to its routed name, which is what Ask AI
+    prices: a live provider change applies that name, and a reset puts both back."""
+    await so.change("assistant_provider", "vertex")
+    assert stored == {("assistant_provider",): "vertex"}
+    assert (settings.assistant_provider, settings.assistant_model) == (
+        "vertex",
+        "vertex:gemini-3.1-flash-lite",
+    )
+    assert so.row("assistant_model")["source"] == "inferred"
+    with pytest.raises(ValidationError, match="no override to reset"):
+        await so.change("assistant_model", clear=True)
+    # A model set live and reset again goes back to the name the provider settles on.
+    await so.change("assistant_model", "gemini-3.5-flash-lite")
+    assert settings.assistant_model == "vertex:gemini-3.5-flash-lite"
+    await so.change("assistant_model", clear=True)
+    assert settings.assistant_model == "vertex:gemini-3.1-flash-lite"
+    await so.change("assistant_provider", clear=True)
+    assert (settings.assistant_provider, settings.assistant_model) == (
+        "",
+        "gemini-3.1-flash-lite",
+    )
+    assert so._applied == {} and so._started_with == {} and stored == {}
+
+
+async def test_a_live_model_is_stored_as_written_and_routed_only_while_vertex_serves(
+    stored: dict, vertex: None
+) -> None:
+    """The override holds what the operator wrote: the routed name is the provider's, so a
+    model set under Vertex and kept after the provider's reset is the bare id again."""
+    await so.change("assistant_provider", "vertex")
+    await so.change("assistant_model", "gemini-3.5-flash-lite")
+    assert stored[("assistant_model",)] == "gemini-3.5-flash-lite"
+    assert settings.assistant_model == "vertex:gemini-3.5-flash-lite"
+    await so.change("assistant_provider", clear=True)
+    assert (settings.assistant_provider, settings.assistant_model) == (
+        "",
+        "gemini-3.5-flash-lite",
+    )
+
+
+def test_adopt_applies_the_model_a_stored_provider_settles_on(vertex: None) -> None:
+    for _ in range(2):  # a second adopt finds the routed name in force and keeps it
+        so.adopt({so.KIND: {("assistant_provider",): "vertex"}})
+        assert (settings.assistant_provider, settings.assistant_model) == (
+            "vertex",
+            "vertex:gemini-3.1-flash-lite",
+        )
+    # Taken a round at a time when the set refuses as a whole (the URL never holds).
+    so.adopt({so.KIND: {("assistant_provider",): "vertex", ("local_llm_base_url",): "ftp://x"}})
+    assert settings.assistant_model == "vertex:gemini-3.1-flash-lite"
+    so.adopt({})
+    assert (settings.assistant_provider, settings.assistant_model) == (
+        "",
+        "gemini-3.1-flash-lite",
+    )
+    assert so._applied == {} and so._started_with == {}
+
+
+@pytest.fixture
+def settings_file(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """LOOM_SETTINGS_FILE pointed at a file after `settings` loaded."""
+    path = tmp_path / "loom.yaml"
+    path.write_text("version: 1\nsettings: {}\n")
+    monkeypatch.setenv("LOOM_SETTINGS_FILE", str(path))
+    return path
+
+
+async def test_a_check_reads_no_source_again(
+    stored: dict, no_assistant: None, settings_file: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A change and adopt judge the values in force, not the settings file as it is now."""
+    settings_file.unlink()
+    await so.change(LIVE, 0.5)
+    assert settings.memory_ask_recency_weight == 0.5
+    with pytest.raises(ValidationError, match="needs LOOM_ASSISTANT_MODEL"):
+        so.check("assistant_provider", "local")
+    so.adopt({so.KIND: {("assistant_provider",): "local", ("assistant_model",): "qwen3:4b"}})
+    assert (settings.assistant_provider, settings.assistant_model) == ("local", "qwen3:4b")
+    assert not [r for r in caplog.records if "ignored" in r.message]
+
+
+def test_a_check_logs_nothing_about_the_settings_file(
+    settings_file: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    settings_file.write_text("version: 1\nsettings:\n  no_such_setting: 1\n")
+    so.check(LIVE, 0.3)
+    so.adopt({so.KIND: {(LIVE,): 0.4}})
+    assert settings.memory_ask_recency_weight == 0.4
+    assert not caplog.records
+
+
+def test_adopt_of_no_override_builds_no_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    def build(values: Any) -> Any:
+        raise AssertionError("a settings object was built")
+
+    monkeypatch.setattr(settings.__class__, "validated", build)
+    so.adopt({})
+    so.adopt({so.KIND: {}})
+
+
+async def test_a_base_that_does_not_hold_is_named_not_the_change(
+    stored: dict, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Settings in force that the startup rules refuse, whatever made them so, refuse every
+    change and every stored override, and the refusal names them, not the setting changed."""
+    monkeypatch.setattr(settings, "assistant_provider", "local")
+    monkeypatch.setattr(settings, "assistant_model", "")
+    with pytest.raises(ValidationError, match="the settings in force do not hold") as refused:
+        await so.change(LIVE, 0.5)
+    assert "needs LOOM_ASSISTANT_MODEL" in refused.value.message
+    assert stored == {} and settings.memory_ask_recency_weight == 0.2
+
+
+def test_a_base_that_does_not_hold_keeps_each_override_its_field_takes(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Settings that refuse with no override at all cannot judge the stored set: adopt takes
+    each override its field takes, as an override may restrict, says so once, and a change
+    stays refused."""
+    monkeypatch.setattr(settings, "assistant_provider", "local")
+    monkeypatch.setattr(settings, "assistant_model", "")
+    for _ in range(2):
+        so.adopt({so.KIND: {(LIVE,): 0.4, ("memory_ask_synth_max_tokens_ceiling",): -1}})
+    assert settings.memory_ask_recency_weight == 0.4
+    held = [r.message for r in caplog.records if "do not hold" in r.message]
+    assert len(held) == 1 and "needs LOOM_ASSISTANT_MODEL" in held[0]
+    assert len([r for r in caplog.records if "ignored" in r.message]) == 1  # the -1, once
+    with pytest.raises(ValidationError, match="the settings in force do not hold"):
+        so.check(LIVE, 0.5)
+
+
+async def test_a_live_url_carries_no_credential(stored: dict, no_assistant: None) -> None:
+    """A live value is stored, audited and named in refusals: a credential stays in the
+    environment."""
+    long_token = "s3cret" + "x" * 2000
+    for url in (
+        "http://user:s3cret@127.0.0.1:8080/v1",
+        "https://:s3cret@models.example",
+        # A listed value sent back edited: its masked userinfo would go out as user ***.
+        "http://***@models.example/v2",
+        # A token past any bound on the userinfo's length.
+        f"https://x:{long_token}@models.example/v1",
+        # Unencoded in the password: a client may not parse the URL, but the text is a
+        # secret the operator wrote, and the audit would keep it.
+        "http://u:pa s3cret@models.example/v1",
+        "http://user:p#s3cret@models.example/v1",
+        "https://user:ab/cd+ef==@models.example/v1",
+        "http://user:p?s3cret@models.example/v1",
+        # A later URL whose scheme the span of an earlier one took.
+        "a://b http://u:s3cret@models.example/v1",
+        "x://ahttp://u:s3cret@models.example/v1",
+    ):
+        with pytest.raises(ValidationError, match="in the environment") as refused:
+            await so.change("local_llm_base_url", url)
+        assert "s3cret" not in refused.value.message
+    # Not only a leading one: a value that holds such a URL anywhere is refused too.
+    with pytest.raises(ValidationError, match="in the environment") as refused:
+        await so.change(LIVE_TEXT, "memory, see https://u:s3cret@models.example/v1")
+    assert "s3cret" not in refused.value.message
+    # A value of another type is checked as its JSON text.
+    with pytest.raises(ValidationError, match="in the environment"):
+        so.check_field("extraction_defer_agents", ["http://u:s3cret@models.example"])
+    assert stored == {} and settings.local_llm_base_url == "http://localhost:11434/v1"
+    await so.change("local_llm_base_url", "http://127.0.0.1:8080/v1?user=a")
+    assert settings.local_llm_base_url == "http://127.0.0.1:8080/v1?user=a"
+
+
+@pytest.mark.parametrize(
+    ("value", "shown"),
+    [
+        ("http://user:s3cret@[::1]:8080/v1", "http://***@[::1]:8080/v1"),
+        ("http://us%40er:s3%2Fcret@host/v1", "http://***@host/v1"),
+        ("http://user:p@ss@host/v1", "http://***@host/v1"),
+        ("https://x:" + "t" * 2000 + "@gw.example/v1", "https://***@gw.example/v1"),
+        ("http://u:pa ss@h/v1", "http://***@h/v1"),
+        # Unencoded in the password: the refusal counts them, so the display hides them too.
+        ("http://user:p#s3cret@h/v1", "http://***@h/v1"),
+        ("http://user:p?s3cret@h/v1", "http://***@h/v1"),
+        (
+            "http://u:p?s3cret@h/v1, see https://docs.example/a",
+            "http://***@h/v1, see https://docs.example/a",
+        ),
+        ("a://b http://u:s3cret@h/v1", "a://b http://***@h/v1"),
+        ("not 'https://a:b@h/x', nor ftp://c@d", "not 'https://***@h/x', nor ftp://***@d"),
+        ("https://user:ab/cd+ef==@h/v1", "https://***@h/v1"),
+        # An `@` later in the URL is masked too: it hides more, never less.
+        ("http://host/v1?user=a@b", "http://***@b"),
+        # The second span reads what the first left, so the mask runs past the `b@` a
+        # refusal counts.
+        ("//a/b@c d@e/f", "//***@e/f"),
+        ("see http://host/v1 or bob@example.org", "see http://host/v1 or bob@example.org"),
+        ("user@host, mailto:a@b", "user@host, mailto:a@b"),
+    ],
+)
+def test_a_url_is_starred_at_least_up_to_an_at_after_its_slashes(value: str, shown: str) -> None:
+    assert so._redacted(value) == shown
+
+
+@pytest.mark.parametrize(
+    ("unit", "shown"),
+    [
+        *((u, u) for u in ["a", "a://", "a://b:", "+", "a:/", "a://?", "a:// ", "a@"]),
+        ("//@ ", "//***@ "),
+        ("a://b@c ", "a://***@c "),
+    ],
+)
+def test_redaction_takes_linear_time(unit: str, shown: str) -> None:
+    """Text a caller sends is redacted: no shape of it costs more than linear time."""
+
+    def cost(size: int) -> float:
+        count = size // len(unit)
+        started = time.process_time()
+        assert so._redacted(unit * count) == shown * count
+        assert so._has_url_at(unit * count) == (shown != unit)
+        return time.process_time() - started
+
+    assert_linear(cost, 25_000, 100_000, floor=0.05)
+
+
+async def test_a_change_may_expect_the_value_it_was_shown(
+    stored: dict, no_assistant: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The dashboard and the CLI send back as `expected` the value a listing showed, with
+    a URL's userinfo as ***: it matches the value in force it was shown for, and no other."""
+    name = "local_llm_base_url"
+    monkeypatch.setattr(settings, name, "http://user:s3cret@models.example/v1")
+    shown = so.row(name)["value"]
+    with pytest.raises(so.SettingMovedError):
+        await so.change(name, "http://127.0.0.1:8080/v1", expected="http://***@other.example/v1")
+    await so.change(name, "http://127.0.0.1:8080/v1", expected=shown)
+    assert settings.local_llm_base_url == "http://127.0.0.1:8080/v1"
+    # Shown again once an override set the same host without userinfo, the masked value is
+    # stale: it was the environment's.
+    await so.change(name, "http://models.example/v1")
+    with pytest.raises(so.SettingMovedError):
+        await so.change(name, "http://127.0.0.1:8080/v1", expected=shown)
+    assert settings.local_llm_base_url == "http://models.example/v1"
+
+
+@pytest.mark.parametrize(
+    ("environment", "shown"),
+    [
+        # Masked through the unencoded `/` in its password.
+        ("https://user:ab/cd+ef==@models.example/v1", "https://***@models.example/v1"),
+        # Masked past a URL with no userinfo, to the `@` in its query.
+        ("http://host/v1?user=a@b", "http://***@b"),
+    ],
+)
+async def test_a_change_may_expect_a_value_masked_past_its_userinfo(
+    stored: dict,
+    no_assistant: None,
+    monkeypatch: pytest.MonkeyPatch,
+    environment: str,
+    shown: str,
+) -> None:
+    """A listing may mask more of an environment's URL than its userinfo: the value shown
+    still matches as `expected`."""
+    name = "local_llm_base_url"
+    monkeypatch.setattr(settings, name, environment)
+    assert so.row(name)["value"] == shown
+    await so.change(name, "http://127.0.0.1:8080/v1", expected=shown)
+    assert settings.local_llm_base_url == "http://127.0.0.1:8080/v1"
+
+
+async def test_a_url_credential_from_the_environment_is_never_shown(
+    stored: dict, no_assistant: None, audits: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The environment may give a live URL its userinfo: listings, the audit (so the history
+    too) and refusals show it as ***."""
+    from server.insights.api.models_cell_admin import CellSettingsListInput
+    from server.insights.app import cell_admin_actions, settings_changes
+
+    name = "local_llm_base_url"
+    monkeypatch.setattr(settings, name, "http://user:s3cret@models.example/v1")
+    await settings_changes.change(name, "http://127.0.0.1:8080/v1", actor="cli:ops")
+    await settings_changes.change(name, clear=True, actor="cli:ops")
+    shown = "http://***@models.example/v1"
+    set_, reset = [kw["subject"] for _, kw in audits]
+    assert (set_["previous"], reset["value"]) == (shown, shown)
+    assert so.row(name)["value"] == shown
+    context = {
+        "version": 1,
+        "expected_cell": "alpha",
+        "expected_deployment_id": "deploy-alpha",
+        "expected_bot": "automation-alpha",
+        "run_id": "a046002d-c888-4b54-852b-167f1cb8a443",
+        "attempt": 1,
+        "command_digest": "1" * 64,
+    }
+    listed = await cell_admin_actions.settings_list(
+        CellSettingsListInput(context=context, prefix=name)
+    )
+    assert [s["value"] for s in listed["settings"] if s["name"] == name] == [shown]
+    assert "s3cret" not in repr((audits, so.rows(), listed))
+    # A reset refused names the started-with value it would put back, never its userinfo.
+    gateway = {
+        "inference_gateway_required": True,
+        "inference_gateway_hosts": "gw.example",
+        "openai_base_url": "https://gw.example/v1",
+        "anthropic_base_url": "https://gw.example",
+        "llm_provider": "local",
+    }
+    await so.change(name, "https://gw.example/v1")
+    for field, value in gateway.items():
+        monkeypatch.setattr(settings, field, value)
+    with pytest.raises(ValidationError, match="LOOM_INFERENCE_GATEWAY_HOSTS") as refused:
+        await so.change(name, clear=True)
+    assert shown in refused.value.message and "s3cret" not in refused.value.message
+
+
+def test_adopt_drops_an_override_startup_would_refuse(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A stored override once taken on its field alone is dropped, with a log line, when the
+    settings in force refuse it as startup does."""
+    from pydantic import ValidationError as PydanticValidationError
+
+    gateway = {
+        "inference_gateway_required": True,
+        "inference_gateway_hosts": "gw.example",
+        "openai_base_url": "https://gw.example/v1",
+        "anthropic_base_url": "https://gw.example",
+    }
+    for name, value in gateway.items():
+        monkeypatch.setattr(settings, name, value)
+    name = "knowledge_search_rerank_default"
+    monkeypatch.setattr(settings, name, "")
+    so.adopt({so.KIND: {(name,): "builtin:cohere"}})
+    assert settings.knowledge_search_rerank_default == ""
+    refusal = "LOOM_INFERENCE_GATEWAY_REQUIRED refuses LOOM_KNOWLEDGE_SEARCH_RERANK_DEFAULT"
+    assert [r for r in caplog.records if f"{name} ignored" in r.message and refusal in r.message]
+    with pytest.raises(PydanticValidationError, match=refusal):
+        settings.__class__(_env_file=None, **gateway, **{name: "builtin:cohere"})
 
 
 def test_rows_say_where_each_value_came_from(
@@ -436,7 +873,8 @@ async def test_resetting_a_retired_setting_is_audited_with_no_value_before(
     from server.insights.app import settings_changes
 
     stored[("retired_setting",)] = 3
-    assert await settings_changes.change("retired_setting", clear=True, actor="cli:ops") is None
+    changed = await settings_changes.change("retired_setting", clear=True, actor="cli:ops")
+    assert changed == (None, [])
     ((event, kw),) = audits
     assert event == "setting.changed" and (kw["org"], kw["namespace"]) == ("-", "-")
     assert kw["subject"] == {
@@ -451,7 +889,7 @@ async def test_resetting_a_retired_setting_is_audited_with_no_value_before(
 async def test_a_native_command_chunks_as_the_http_op_does_under_an_override(
     monkeypatch: pytest.MonkeyPatch, stored: dict
 ) -> None:
-    """`loom rechunk` and knowledge.upsert share `_chunk_text`: inside a native command
+    """`loom rechunk` and knowledge.upsert share `chunk_text`: inside a native command
     it reads the stored override, not the startup default."""
     from server.core import retirement
     from server.insights.app import provider_command as pc
@@ -471,9 +909,9 @@ async def test_a_native_command_chunks_as_the_http_op_does_under_an_override(
     stored[("knowledge_chunk_size",)] = 0  # stored deployment-wide: one chunk per document
     text = "words " * 1000
     try:
-        assert len(writes._chunk_text(text)) > 1  # the startup default
+        assert len(writes.chunk_text(text)) > 1  # the startup default
         async with pc.model_command():
-            assert len(writes._chunk_text(text)) == 1
+            assert len(writes.chunk_text(text)) == 1
     finally:
         so.adopt({})
 

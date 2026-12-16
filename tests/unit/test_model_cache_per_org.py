@@ -64,7 +64,7 @@ def ch(monkeypatch: pytest.MonkeyPatch) -> _CH:
     monkeypatch.setattr(ch_mod, "get_client", lambda: fake)
     monkeypatch.setattr(settings, "embedding_cache_shared", True)
     monkeypatch.setattr(settings, "embedding_cache_shared_max_chars", 2000)
-    ec._cache._store.clear()
+    ec._cache.clear()
     yield fake
     genai._identity.set(None)
 
@@ -109,7 +109,7 @@ async def test_a_vector_is_never_served_to_another_org(ch: _CH) -> None:
     _as("beta")
     _, beta_hit = await ec.cached_embed("m", "the same query", fetch, dim=2)
     await _settle()
-    ec._cache._store.clear()  # past the process tier: the shared table
+    ec._cache.clear()  # past the process tier: the shared table
     _, beta_shared = await ec.cached_embed("m", "the same query", fetch, dim=2)
     _as("acme")
     _, acme_again = await ec.cached_embed("m", "the same query", fetch, dim=2)
@@ -154,16 +154,16 @@ async def test_a_call_outside_a_request_shares_nothing(ch: _CH) -> None:
     _as("acme")
     await ec.cached_embed("m", "q", fetch, dim=2)
     await _settle()
-    entries = (len(ec._cache._store), len(ch.rows))
+    entries = (len(ec._cache), len(ch.rows))
     genai._identity.set(None)
     genai.set_worker_identity("embedding", org="acme")  # a worker's stamp is not a scope
     _, hit = await ec.cached_embed("m", "q", fetch, dim=2)
     await _settle()
-    assert hit is False and calls == 2 and (len(ec._cache._store), len(ch.rows)) == entries
+    assert hit is False and calls == 2 and (len(ec._cache), len(ch.rows)) == entries
 
 
 def test_a_batch_vector_is_kept_per_org() -> None:
-    ec._cache._store.clear()
+    ec._cache.clear()
     try:
         _as("acme")
         results, misses, _ = _provider.split_cached("m", ["stored text"])
@@ -174,7 +174,7 @@ def test_a_batch_vector_is_kept_per_org() -> None:
         genai._identity.set(None)
         genai.set_worker_identity("embedding", org="acme")
         _provider.store("m", [None], 0, "worker text", [2.0])
-        assert len(ec._cache._store) == 1  # nothing kept without an org
+        assert len(ec._cache) == 1  # nothing kept without an org
     finally:
         genai._identity.set(None)
 
@@ -325,8 +325,8 @@ async def test_query_triples_and_verb_synonyms_are_cached_per_org(monkeypatch) -
             return LLMResult(text=text, tokens_in=1, tokens_out=1, provider="fake", model="m")
 
     monkeypatch.setattr(llm_client, "get_llm_client", lambda: _LLM())
-    monkeypatch.setattr(search_llm, "_QUERY_ENTITY_CACHE", {})
-    monkeypatch.setattr(search_llm, "_VERB_SYNONYM_CACHE", {})
+    search_llm._QUERY_ENTITY_CACHE.clear()
+    search_llm._VERB_SYNONYM_CACHE.clear()
     try:
         for org in ("acme", "beta", "acme"):
             _as(org)

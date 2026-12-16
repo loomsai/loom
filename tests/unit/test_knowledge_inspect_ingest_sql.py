@@ -7,9 +7,11 @@ retrying for the extractor, for access and on the file itself, a revision confli
 store outage retried, an outage that used up its attempts, a defect, a retried job running
 again, a pending job with a cancel, two failures a later write replaced (a text write, a
 delete), one a metadata edit did not, one a reindex did and one a write in the job's last
-second did not, and an artifact that broke the contract. A job row written twice collapses
-under FINAL. Another namespace's job and cancel are not counted. Two ingested documents
-carry an extraction's coverage, one that lost structure, and a text document carries none.
+second did not, an artifact that broke the contract, and two published transcripts' jobs
+waiting out a store outage to write their turn maps, one with a cancel. A job row written
+twice collapses under FINAL. Another namespace's job and cancel are not counted. Two
+ingested documents carry an extraction's coverage, one that lost structure, and a text
+document carries none.
 """
 
 from __future__ import annotations
@@ -192,8 +194,28 @@ SETUP = [
     f"VALUES ('o', 'ns', '{_id(24)}', 'files/same.md', '{_id(924)}', '{'a' * 64}', 'failed', "
     f"'encoding', now64(3) - 200, toDateTime64('{SAME_SECOND}', 3) + "
     "toIntervalMillisecond(400), now64(3), 1)",
+    # Published transcripts whose jobs wait to write their turn maps after a store outage;
+    # the second has a cancel, which a published job no longer takes.
+    *(
+        stmt
+        for uri, n in (("files/call.vtt", 25), ("files/standup.vtt", 26))
+        for stmt in (
+            _doc(uri, format="transcript", ingestion_id=_id(n)),
+            _job(
+                uri,
+                n,
+                "pending",
+                age_s=71,
+                attempts=1,
+                revision=1,
+                error_code="turn_map_retrying",
+                error_message="insert refused",
+            ),
+        )
+    ),
     "INSERT INTO loom.knowledge_ingest_cancels (org, namespace, ingestion_id, requested_at) "
     f"VALUES ('o', 'ns', '{_id(17)}', now64(3) - toIntervalSecond(30)), "
+    f"('o', 'ns', '{_id(26)}', now64(3)), "
     # Another namespace's cancel of the same id is not this job's.
     f"('o', 'other', '{_id(1)}', now64(3))",
 ]
@@ -218,7 +240,7 @@ def _samples(row: dict[str, Any], code: str) -> dict[str, str]:
 
 def test_the_namespace_jobs_are_counted_by_state_under_final() -> None:
     h = _go(store.ingestion_health("o", "ns", lease_s=LEASE_S, ch=_Local()))
-    assert int(h["sources"]) == 21
+    assert int(h["sources"]) == 23
     # fixed, removed and reindexed: each document row was written or deleted after the job.
     assert int(h["replaced"]) == 3
     # queued, down, retry, token, gone, bad, store, exhausted, defect, rerun, cancelled, and
@@ -227,22 +249,25 @@ def test_the_namespace_jobs_are_counted_by_state_under_final() -> None:
     assert int(h["without_document"]) == 13
     got = {k: int(h[k]) for k in ("pending", "processing", "ready", "failed", "cancelled")}
     # Job 3's pending row is folded away by its processing one; the pending job with a
-    # cancel is cancelled.
-    assert got == {"pending": 4, "processing": 2, "ready": 2, "failed": 13, "cancelled": 2}
+    # cancel is cancelled, but not the published transcript's that waits with one.
+    assert got == {"pending": 6, "processing": 2, "ready": 2, "failed": 13, "cancelled": 2}
     assert int(h["stalled"]) == 1 and int(h["partial"]) == 0
-    assert int(h["open_jobs"]) == 6
+    assert int(h["open_jobs"]) == 8
 
 
 def test_each_state_is_its_own_finding() -> None:
     h = _go(store.ingestion_health("o", "ns", lease_s=LEASE_S, ch=_Local()))
     # The open job is the oldest one: the stalled run, not the job queued behind it.
     # A running job that last failed on the extractor is the backlog's; a cancelled pending
-    # one is not.
+    # one is not. A published transcript's job waiting to write its turn map is, with or
+    # without a cancel, and its file is not rejected.
     assert _samples(h, "ingest_backlog") == {
         "docs/queued.md": _id(1),
         REPORT: _id(3),
         "files/store.md": _id(11),
         "files/rerun.toml": _id(16),
+        "files/call.vtt": _id(25),
+        "files/standup.vtt": _id(26),
     }
     assert int(h["ingest_backlog_without_document"]) == 3
     # A pending job retrying for the extractor is the extractor's, not the backlog's.
@@ -352,6 +377,25 @@ def test_a_pending_job_with_a_cancel_reads_cancelled() -> None:
     # Another namespace's cancel row of an id leaves this namespace's job open.
     (q,) = _go(store.source_jobs("o", "ns", ["docs/queued.md"], lease_s=LEASE_S, ch=_Local()))
     assert (q["latest_state"], int(q["open_jobs"])) == ("pending", 1)
+
+
+def test_a_published_transcript_waiting_for_its_turn_map_is_retrying_and_never_cancelled() -> None:
+    rows = _go(
+        store.source_jobs(
+            "o", "ns", ["files/call.vtt", "files/standup.vtt"], lease_s=LEASE_S, ch=_Local()
+        )
+    )
+    got = {
+        r["source_uri"]: (
+            r["latest_state"],
+            r["latest_error_code"],
+            r["latest_failure_class"],
+            int(r["open_jobs"]),
+        )
+        for r in rows
+    }
+    waiting = ("pending", "turn_map_retrying", "retrying", 1)
+    assert got == {"files/call.vtt": waiting, "files/standup.vtt": waiting}
 
 
 def test_sources_without_a_document_are_listed_newest_first() -> None:

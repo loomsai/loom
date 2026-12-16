@@ -50,9 +50,9 @@ def test_extraction_batch_rows_are_labelled(monkeypatch):
     from server.settings import settings
 
     monkeypatch.setattr(settings, "memory_attribute_tagging", True)
-    out = _with_attribute_tags(["preference"], "User is drawn to strong female protagonists.", "ns")
+    out = _with_attribute_tags(["preference"], "User is drawn to strong female protagonists.")
     assert out == ["preference", "attribute:gender"]
-    assert _with_attribute_tags(None, "likes tea", "ns") == []
+    assert _with_attribute_tags(None, "likes tea") == []
 
 
 def test_unattributed_facts_get_a_provenance_tag():

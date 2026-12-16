@@ -11,6 +11,7 @@ import pytest
 from server.knowledge.app import source_search as app
 from server.knowledge.app.search import HybridSearchQuery
 from server.knowledge.app.source_access import Admitted
+from server.observability import degradations
 
 MIRROR = "acl-" + "1" * 24
 SID = "11111111-1111-4111-8111-111111111111"
@@ -151,8 +152,10 @@ async def test_late_candidate_failure_discards_earlier_batches_without_unread(wo
             yield row(i)
 
     install(rows)
+    degradations.begin()
     assert await app.collect_leg(plan, q, "semantic", limit=100) == []
     assert plan.failed and not plan.unread and closed == ["semantic"]
+    assert degradations.current() == []  # a candidate's read: no marker
 
 
 async def test_late_discovery_failure_discards_earlier_batches_and_marks_unread(world):
@@ -164,8 +167,10 @@ async def test_late_discovery_failure_discards_earlier_batches_and_marks_unread(
         raise RuntimeError("synthetic private backend error")
 
     install(rows)
+    degradations.begin()
     assert await app.collect_leg(plan, q, "semantic", limit=100) == []
     assert plan.failed and plan.unread and closed == ["semantic"]
+    assert degradations.current() == ["knowledge: mirror_unread"]
 
 
 async def test_selected_discovery_streams_open_even_after_another_candidate_failure(world):

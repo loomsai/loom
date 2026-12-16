@@ -1,0 +1,16 @@
+{
+  "name": "get-page",
+  "arguments": {
+    "title": "doc-0055",
+    "metadata": true
+  },
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"category\":\"not_found\",\"message\":\"Page \\\"doc-0055\\\" not found\"}"
+      }
+    ],
+    "isError": true
+  }
+}

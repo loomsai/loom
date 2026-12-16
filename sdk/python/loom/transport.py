@@ -3,9 +3,10 @@
 The transport identifies itself (`User-Agent`, `X-Loom-SDK`,
 `X-Loom-Runtime`, `X-Loom-Retry-Count`), sends an `X-Request-Id` of the form
 the server accepts and echoes (1 to 64 letters, digits, `.`, `_` or `-`),
-never exposes the credential through `repr()`, parses `Retry-After` as
-seconds or an HTTP-date, and hands back the response metadata (`CallResult`)
-when a caller asks for it.
+never exposes the credential through `repr()`, names its server in a `repr()` or
+an error without any `user:password@`, query or fragment
+(`loom._address.server_shown`), parses `Retry-After` as seconds or an HTTP-date,
+and hands back the response metadata (`CallResult`) when a caller asks for it.
 """
 
 from __future__ import annotations
@@ -27,10 +28,12 @@ from typing import Any
 
 import httpx
 
+from loom._address import sendable, server_shown
 from loom._logging import logger, redact_headers, redact_secret
+from loom._not_applied import check_applied
 from loom._protected_stream import protect_event_stream
 from loom._version import __version__
-from loom.credentials import StoredLogin
+from loom.credentials import StoredLogin, _header_text
 from loom.errors import (
     _NEVER_RETRIED,
     DEFAULT_RETRY_AFTER_S,
@@ -38,6 +41,7 @@ from loom.errors import (
     NETWORK_ERROR_CODE,
     BackendUnavailable,
     LoomError,
+    PastTimeNotAnswered,
     RateLimited,
     _set_sdk_class,
     from_response,
@@ -49,6 +53,7 @@ from loom.session_protection import (
     SessionProtectionUnavailable,
     automatic_for,
     automatic_roots,
+    decode_answer,
     has_protection,
     observation_scope,
     observe_response,
@@ -125,11 +130,22 @@ def token_from_file(path: Path | None = None) -> str | None:
     never overrides either."""
     target = (path or TOKEN_FILE).expanduser()
     try:
-        text = target.read_text(encoding="utf-8")
+        # A byte order mark an editor saved at the start of the file is no part of the token.
+        text = target.read_text(encoding="utf-8-sig")
     except (OSError, ValueError):
         return None
     token = text.strip().splitlines()[0].strip() if text.strip() else ""
     return token or None
+
+
+def first_key(*sources: str | None) -> str | None:
+    """The first of `sources` that is not empty once stripped, stripped, or None: a key
+    source that is empty or only whitespace counts as absent, so the next one is read."""
+    for source in sources:
+        key = (source or "").strip()
+        if key:
+            return key
+    return None
 
 
 #: The server bounds the ledger's `consumer` column to this many characters.
@@ -149,20 +165,6 @@ def consumer_label(value: Any) -> str:
     return text[:CONSUMER_MAX_CHARS]
 
 
-def _sendable(url: str) -> bool:
-    """Whether `url` parses as an http(s) URL with a host."""
-    try:
-        parsed = httpx.URL(url)
-    except httpx.InvalidURL:
-        return False
-    return parsed.scheme in ("http", "https") and bool(parsed.host)
-
-
-def _without_userinfo(url: str) -> str:
-    """`url` as a repr or an error message may show it: no `user:password@`."""
-    return str(httpx.URL(url).copy_with(userinfo=b"")) if "@" in url else url
-
-
 @dataclass
 class RateLimit:
     """Last-known X-RateLimit-* values for a path."""
@@ -177,7 +179,7 @@ class CallResult:
     """One successful call with the response metadata the server sends:
     `request_id` finds the call in the server's ledger,
     `schema_version` is the wire schema it answered with, `server_timing_ms`
-    its own measure of the handler, `rate_limit` the `X-RateLimit-*` reading
+    its own measure of the request, `rate_limit` the `X-RateLimit-*` reading
     on this response (None when the endpoint sends none)."""
 
     data: dict[str, Any]
@@ -225,6 +227,9 @@ def _request_id_to_send(op_path: str, request_id: str | None) -> str:
 # four-positional).
 _CALL: contextvars.ContextVar[_Call | None] = contextvars.ContextVar("loom_call", default=None)
 
+# A Transport's timeout while its caller set none.
+_DEFAULT_TIMEOUT_S = 60.0
+
 # The server never saw these: safe to retry under `retry_connection_errors`.
 _CONNECTION_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 # The server answered but the response broke off: it may have acted.
@@ -258,19 +263,24 @@ def unreachable_error(
     base_url: str, exc: BaseException, *, request_id: str = ""
 ) -> BackendUnavailable:
     """`BackendUnavailable` for a request that got no complete response:
-    `cannot reach <base_url>: <reason>`, `response from <base_url> cut off:
-    <reason>`, or `no response from <base_url>: <reason>` for a write that broke
-    off or a call that timed out; `code="NETWORK"`, `status=0`, `request_id` the id
-    this SDK sent. The httpx exception rides along as `__cause__`."""
-    base_url = _without_userinfo(base_url)
-    detail = str(exc).strip()
+    `cannot reach <address>: <reason>`, `response from <address> cut off:
+    <reason>`, or `no response from <address>: <reason>` for a write that broke
+    off or a call that timed out, the address being `base_url` without any
+    `user:password@`, query or fragment; `code="NETWORK"`, `status=0`, `request_id`
+    the id this SDK sent. The reason is the exception type's name and its text; for
+    a request httpx will not build (`httpx.LocalProtocolError`) it is the name alone:
+    that text describes the request, headers included, and no part of a request
+    belongs in a text that names a server. The httpx exception rides along as
+    `__cause__`."""
+    shown = server_shown(base_url)
+    detail = "" if isinstance(exc, httpx.LocalProtocolError) else str(exc).strip()
     reason = type(exc).__name__ + (f": {detail}" if detail else "")
     if isinstance(exc, _CUT_OFF_ERRORS):
-        where = f"response from {base_url} cut off"
+        where = f"response from {shown} cut off"
     elif isinstance(exc, _MAY_HAVE_RUN):
-        where = f"no response from {base_url}"
+        where = f"no response from {shown}"
     else:
-        where = f"cannot reach {base_url}"
+        where = f"cannot reach {shown}"
     err = BackendUnavailable(f"{where}: {reason}")
     err.code = NETWORK_ERROR_CODE
     err.status = 0
@@ -281,6 +291,10 @@ def unreachable_error(
     elif isinstance(exc, httpx.LocalProtocolError):
         _set_sdk_class(err, "input", False)  # a request httpx will not send: the caller's to fix
     return err
+
+
+# The request header that declares session protection; the server reads exactly `v1`.
+SESSION_PROTECTION_HEADER = "X-Loom-Session-Protection"
 
 
 class Transport:
@@ -295,6 +309,11 @@ class Transport:
     `RateLimited`. A client that fires bursts without reading the hint sees
     a large share of its calls rejected. `pacing=False` restores the
     immediate `RateLimited` for callers that schedule retries themselves.
+
+    `declare_session_protection=True` sends `X-Loom-Session-Protection: v1` with every
+    request: the promise that text of a private source reaches nothing this client
+    sends later on its own. It needs the `session_protection` capsule that keeps the
+    promise; a capsule without the option sends no declaration.
     """
 
     # Cap a single pre-flight sleep so a long Reset can't stall a caller forever.
@@ -306,7 +325,7 @@ class Transport:
         self,
         base_url: str,
         api_key: str | None = None,
-        timeout_s: float = 60.0,
+        timeout_s: float | None = None,
         *,
         pacing: bool = True,
         ratelimit_max_wait_s: float | None = None,
@@ -314,11 +333,19 @@ class Transport:
         consumer: str = "",
         auth: StoredLogin | MachineLogin | None = None,
         session_protection: SessionProtection | None = None,
+        declare_session_protection: bool = False,
     ) -> None:
         self._base_url = base_url.rstrip("/")
-        if not _sendable(self._base_url):
+        if not sendable(self._base_url):
             # Refused when built, not on the first call.
             bad = LoomError("Transport: base_url must be an http(s) URL with a host")
+            _set_sdk_class(bad, "input", False)
+            raise bad
+        if declare_session_protection and session_protection is None:
+            # The declaration promises what only a capsule enforces.
+            bad = LoomError(
+                "Transport: declare_session_protection needs a session_protection capsule"
+            )
             _set_sdk_class(bad, "input", False)
             raise bad
         #: The consumer this process speaks for. Stamped into every body that
@@ -329,7 +356,17 @@ class Transport:
         self.retry: RetryPolicy = coerce_policy(retry, DEFAULT_RETRY_POLICY)
         # A blank or whitespace credential is no credential (an exported but
         # empty LOOM_API_KEY must not send `Bearer ` and confuse the 401).
-        api_key = (api_key or "").strip() or None
+        api_key = first_key(api_key)
+        if api_key and not _header_text(api_key):
+            # Refused when built, so no request is built on it; the refusal holds no
+            # part of the key.
+            bad = LoomError(
+                "Transport: api_key (the argument, LOOM_API_KEY or ~/.loom/token) must be "
+                "printable ASCII: it holds a line break or another character outside "
+                "printable ASCII"
+            )
+            _set_sdk_class(bad, "input", False)
+            raise bad
         # `auth` (a `loom login` profile) sends and refreshes its own token.
         self._auth = auth
         self.session_protection = session_protection
@@ -345,16 +382,24 @@ class Transport:
             "X-Loom-SDK": SDK_IDENT,
             "X-Loom-Runtime": runtime_ident(),
         }
+        # None: 60 s, and an op that declares a longer timeout waits that long for its
+        # answer.
+        self._timeout_set = timeout_s is not None
+        self._timeout_s = _DEFAULT_TIMEOUT_S if timeout_s is None else float(timeout_s)
+        defaults = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        if declare_session_protection:
+            # A client default, so operation posts, raw requests, uploads and streams all
+            # carry the declaration.
+            defaults[SESSION_PROTECTION_HEADER] = "v1"
         self._client = httpx.AsyncClient(
             base_url=self._base_url,
-            timeout=timeout_s,
+            timeout=self._timeout_s,
             http2=True,
             limits=httpx.Limits(max_connections=100, max_keepalive_connections=50),
-            headers={"Authorization": f"Bearer {api_key}"} if api_key else {},
+            headers=defaults,
             auth=auth,
             event_hooks={"request": [self._before_dispatch], "response": [self._before_response]},
         )
-        self._timeout_s = float(timeout_s)
         self._pacing = pacing
         self._ratelimit_max_wait_s = float(
             self.DEFAULT_RATELIMIT_MAX_WAIT_S
@@ -364,7 +409,7 @@ class Transport:
         self._rate_state: dict[str, RateLimit] = {}
         # An optional `async (op_path, payload) -> headers`
         # hook run before every POST; the ambient run uses it to stamp writes
-        # and to label reads with `X-Loom-Run-Id`. None = no hook.
+        # and to label calls with `X-Loom-Run-Id`. None = no hook.
         self.before_post: Callable[[str, dict[str, Any]], Awaitable[dict[str, str]]] | None = None
 
     async def _before_dispatch(self, request: httpx.Request) -> None:
@@ -400,10 +445,12 @@ class Transport:
                 decoded = (
                     {}
                     if not response.content and response.status_code in {204, 304}
-                    else response.json()
+                    else decode_answer(response.content)
                 )
             except (ValueError, RecursionError):
-                refuse_response(self.session_protection)
+                # The parser's error holds the body, so the refusal is raised after this
+                # clause and carries no cause.
+                decoded = None
             if not isinstance(decoded, dict):
                 refuse_response(self.session_protection)
             observe_response(decoded, self.session_protection)
@@ -468,7 +515,7 @@ class Transport:
 
     def __repr__(self) -> str:
         return (
-            f"Transport(base_url={_without_userinfo(self._base_url)!r}, api_key={self._key_hint}, "
+            f"Transport(base_url={server_shown(self._base_url)!r}, api_key={self._key_hint}, "
             f"timeout_s={self._timeout_s:g}, pacing={self._pacing}, "
             f"retry={self.retry.max_attempts} attempts, sdk={SDK_IDENT!r})"
         )
@@ -553,7 +600,7 @@ class Transport:
         roots = response_roots(self.session_protection)
         automatic = automatic_roots(self.session_protection)
         if not path.startswith("/") or path.startswith("//"):
-            raise ValueError(f"not a path on {self.base_url}: {path!r}")
+            raise ValueError(f"not a path on {server_shown(self._base_url)}: {path!r}")
         request_id = str(uuid.uuid4())
         headers = {**self._ident_headers, "X-Request-Id": request_id}
         if content is not None:
@@ -617,7 +664,7 @@ class Transport:
         roots = response_roots(self.session_protection)
         automatic = automatic_roots(self.session_protection)
         if not path.startswith("/") or path.startswith("//"):
-            raise ValueError(f"not a path on {self.base_url}: {path!r}")
+            raise ValueError(f"not a path on {server_shown(self._base_url)}: {path!r}")
         request_id = str(uuid.uuid4())
         sent = {
             **self._ident_headers,
@@ -666,8 +713,10 @@ class Transport:
             idempotency_key: Sent as the Idempotency-Key header; when omitted,
                 a UUID is generated for an op the server replays (any but a
                 read-only one).
-            timeout_s: Per-call override of the Transport's default timeout,
-                for ops that legitimately run longer than the default.
+            timeout_s: Per-call override of the Transport's timeout. With
+                neither set, an op that declares a longer timeout
+                (`OpSpec.client_timeout_s`) waits that long for its answer;
+                its connect keeps the default.
             request_id: Sent as `X-Request-Id` when it is 1 to 64 letters,
                 digits, `.`, `_` or `-`, the form the server keeps; a UUID
                 is sent instead when it is omitted or of another form. The
@@ -677,7 +726,7 @@ class Transport:
                 Transport's policy for this call (`{"max_attempts": 1}`
                 disables retries).
             extra_headers: More request headers for this call, for example
-                `X-Loom-Run-Id`, which labels a read with a run.
+                `X-Loom-Run-Id`, which labels the call with a run.
 
         Returns:
             A `CallResult`: the decoded JSON body plus the request id, the
@@ -685,6 +734,8 @@ class Transport:
 
         Raises:
             RateLimited: On a 429 past the pacing budget (see `Transport`).
+            NotAppliedError: On a 2xx answer that shows a field the payload sent
+                was not applied (`OlderReplicaError` for `expected_revision`).
             LoomError: Any other failure, after the policy's retries.
         """
         require_automatic_allowed(self.session_protection)
@@ -700,14 +751,16 @@ class Transport:
         if self.before_post is not None:
             with automatic_for(automatic), observation_scope(roots):
                 extra = await self.before_post(op_path, payload)
-            if extra:
-                headers.update(extra)
-        # A RunScope injects its run_id into every body; on a recall read that is
-        # a filter that empties the result, so move it to the label header
-        # (works with or without an ambient run). Import here to avoid a cycle.
-        from loom.run import scope_read_label
+            # A header the caller passed for this call wins over the hook's.
+            for _k, _v in (extra or {}).items():
+                headers.setdefault(_k, _v)
+        # A RunScope labels every call with its run through the header, and
+        # takes the run_id it injects off a recall read's body, where it would
+        # be a filter that empties the result (works with or without an
+        # ambient run). Import here to avoid a cycle.
+        from loom.run import scope_label
 
-        for _k, _v in scope_read_label(op_path, payload).items():
+        for _k, _v in scope_label(op_path, payload).items():
             headers.setdefault(_k, _v)
 
         if self._pacing:
@@ -755,6 +808,17 @@ class Transport:
             finally:
                 _CALL.reset(token)
 
+    def _timeout_kwargs(self, op_path: str, timeout_s: float | None) -> dict[str, Any]:
+        """The attempt's `timeout` request argument: the caller's, for every phase; else,
+        while the constructor set none, the op's declared one for the read alone (the
+        handler may take that long; a connect still fails at the default); else none,
+        for the client's own."""
+        if timeout_s is not None:
+            return {"timeout": httpx.Timeout(timeout_s)}
+        if not self._timeout_set and (declared := _declared_timeout_s(op_path)):
+            return {"timeout": httpx.Timeout(self._timeout_s, read=declared)}
+        return {}
+
     async def _post_once(
         self,
         op_path: str,
@@ -767,9 +831,7 @@ class Transport:
         `RateLimited` for the pacing loop in `post_with_meta`."""
         call = _CALL.get() or _Call(self.retry)
         policy = call.policy
-        request_kwargs: dict[str, Any] = {}
-        if timeout_s is not None:
-            request_kwargs["timeout"] = httpx.Timeout(timeout_s)
+        request_kwargs = self._timeout_kwargs(op_path, timeout_s)
         request_id = headers.get("X-Request-Id", "")
         idempotent = _op_is_idempotent(op_path)
         deduplicated = idempotent and _replayed(op_path)
@@ -784,7 +846,7 @@ class Transport:
                 op_path,
                 attempt,
                 policy.max_attempts,
-                timeout_s if timeout_s is not None else self._timeout_s,
+                request_kwargs["timeout"].read if request_kwargs else self._timeout_s,
                 redact_headers({**dict(self._client.headers), **sent}),
             )
             t0 = time.monotonic()
@@ -864,7 +926,16 @@ class Transport:
                 why = f"{resp.status_code} {err.code}"
                 slept_s += await self._backoff(op_path, policy, attempt, delay, why, echoed)
                 continue
-            return self._result(op_path, resp, echoed, call.sent, elapsed_ms)
+            result = self._result(op_path, resp, echoed, call.sent, elapsed_ms)
+            _require_coverage(op_path, payload, result.data, echoed)
+            check_applied(
+                op_path.rsplit("/", 1)[-1],
+                payload,
+                result.data,
+                request_id=echoed,
+                status=result.status,
+            )
+            return result
 
     def _result(
         self, op_path: str, resp: httpx.Response, echoed: str, attempt: int, elapsed_ms: float
@@ -1006,6 +1077,28 @@ def _json_object(op_path: str, resp: httpx.Response, request_id: str) -> dict[st
     raise err
 
 
+def _require_coverage(
+    op_path: str, payload: Mapping[str, Any], body: Mapping[str, Any], request_id: str
+) -> None:
+    """Raise `PastTimeNotAnswered` when the request asked the op for another time and
+    the answer has no coverage block: a server that did not read the time field served
+    today's state. An op whose answer never carries the block is not checked."""
+    from loom.ops import PAST_TIME_OPS  # generated; imported lazily to keep import time low
+
+    fields, block = PAST_TIME_OPS.get(op_path.rsplit("/", 1)[-1], ((), ""))
+    sent = tuple(f for f in fields if payload.get(f) is not None)
+    if not sent or body.get(block) is not None:
+        return
+    err = PastTimeNotAnswered(
+        f"{op_path} was sent {', '.join(sent)} and its answer carries no {block}: the "
+        "server that answered did not read the time field and served today's state. "
+        "Send the request again; during a rolling upgrade an older build answers this way.",
+        sent,
+    )
+    err.request_id = request_id
+    raise err
+
+
 def _replayed(op_path: str) -> bool:
     """Whether the server keeps a replay of the op behind `/v1/<op>`: any but
     a read-only one (an op this SDK does not know included)."""
@@ -1013,6 +1106,14 @@ def _replayed(op_path: str) -> bool:
 
     s = spec(op_path.rsplit("/", 1)[-1])
     return s is None or not s.read_only
+
+
+def _declared_timeout_s(op_path: str) -> float:
+    """The attempt timeout the op behind `/v1/<op>` declares, 0 for none."""
+    from loom.ops import spec  # generated; imported lazily to keep import time low
+
+    s = spec(op_path.rsplit("/", 1)[-1])
+    return float(s.client_timeout_s) if s is not None else 0.0
 
 
 def _op_is_idempotent(op_path: str) -> bool:
@@ -1026,7 +1127,7 @@ def _op_is_idempotent(op_path: str) -> bool:
 
 def app_duration_ms(server_timing: str | None) -> float | None:
     """The `dur` of the `app` metric in a `Server-Timing` header (the
-    server's own measure of the handler), or None when absent."""
+    server's own measure of the request), or None when absent."""
     for metric in (server_timing or "").split(","):
         name, *params = (p.strip() for p in metric.split(";"))
         if name != "app":

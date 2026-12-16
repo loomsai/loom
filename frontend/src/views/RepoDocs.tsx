@@ -19,6 +19,7 @@ import { deleteKnowledge, knowledgeReads, listKnowledge, type KnowledgeEntry } f
 import { ApiError } from "../lib/errors";
 import { committedAnyway, humanizeError } from "../lib/errorWords";
 import { useAbortableEffect } from "../lib/hooks";
+import { repoLabel } from "../lib/trunkRepository";
 import { confirmAction } from "../components/ConfirmDialog";
 import { Skeleton } from "../components/Skeleton";
 import { toast } from "../components/Toast";
@@ -26,10 +27,15 @@ import { ListTime, LoadingSkeleton } from "../components/ui";
 
 const RepoDocAddDialog = lazy(() => import("../flows/RepoDocDialogs").then((m) => ({ default: m.RepoDocAddDialog })));
 const RepoDocViewer = lazy(() => import("../flows/RepoDocDialogs").then((m) => ({ default: m.RepoDocViewer })));
+// The repository's Markdown files as documents, under the list while the option is on.
+const RepoDocumentsPanel = lazy(() => import("./RepoDocumentsPanel").then((m) => ({ default: m.RepoDocumentsPanel })));
 
 export const REPO_DOCS_HINT =
   "Your agents working in this repository's checkout find these with Loom search, and the orientation they get for the repository lists them.";
 const FIELDS = ["source_uri", "title", "description", "ingested_at", "has_blob", "original_filename"];
+// What the ingest pass tags a document it made from one of the repository's files: the list
+// leaves those out, since the pass would write a removed one again.
+const FILE_DOCUMENT_TAGS = ["source-kind:repo_file"];
 const LIMIT = 20;
 const READS_DAYS = 7;
 
@@ -51,6 +57,7 @@ export function RepoDocsList({
   repo,
   writable,
   busy,
+  filesAreDocuments = false,
 }: {
   org: string;
   docsNamespace: string;
@@ -58,6 +65,8 @@ export function RepoDocsList({
   /** The caller may write the docs namespace: add and remove. */
   writable: boolean;
   busy: boolean;
+  /** The repository's Markdown files are documents too: listed apart, under this list. */
+  filesAreDocuments?: boolean;
 }) {
   const [state, setState] = useState<State>({ kind: "loading" });
   const [reads, setReads] = useState<Record<string, number> | null>(null);
@@ -71,7 +80,12 @@ export function RepoDocsList({
     async (signal, live) => {
       let rows: KnowledgeEntry[];
       try {
-        const r = await listKnowledge(id, { limit: LIMIT + 1, fields: FIELDS, signal });
+        const r = await listKnowledge(id, {
+          limit: LIMIT + 1,
+          fields: FIELDS,
+          tagsNone: FILE_DOCUMENT_TAGS,
+          signal,
+        });
         if (!live()) return;
         rows = r.rows.slice(0, LIMIT);
         setState({ kind: "ready", rows, more: r.rows.length > LIMIT || !!r.next_cursor });
@@ -195,6 +209,11 @@ export function RepoDocsList({
         </ul>
       )}
       {state.kind === "ready" && state.more && <p className="text-xs text-text-muted">Showing the first {LIMIT}.</p>}
+      {filesAreDocuments && state.kind !== "refused" && (
+        <Suspense fallback={null}>
+          <RepoDocumentsPanel org={org} namespace={docsNamespace} repository={repoLabel(repo)} />
+        </Suspense>
+      )}
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         {writable && state.kind !== "refused" && (
           <Button type="empty" htmlType="button" iconLeft="plus" disabled={busy} onClick={() => setAdding(true)}>

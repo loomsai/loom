@@ -4,8 +4,11 @@ hands back response metadata. Server-free: httpx.MockTransport."""
 
 from __future__ import annotations
 
+import ast
+import asyncio
 import re
 import sys
+import traceback
 import uuid
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
@@ -25,11 +28,13 @@ from loom.errors import (
     Overloaded,
     RateLimited,
 )
+from loom.reference_client import ReferenceClient
 from loom.transport import (
     SDK_IDENT,
     Transport,
     parse_retry_after,
     retry_after_from,
+    unreachable_error,
 )
 
 SDK_ROOT = Path(__file__).resolve().parents[2] / "sdk" / "python"
@@ -115,6 +120,147 @@ async def test_an_unreachable_error_never_shows_url_userinfo() -> None:
     assert "hunter2pass" not in str(info.value)
 
 
+# ---- the server address in a text ----------------------------------------
+
+# A server address with a `user:password@`, a query and a fragment, and what a text
+# shows of it.
+_ADDRESS = "https://ci:made-up@loom.example/base?key=word#frag"
+_SHOWN = "https://loom.example/base"
+
+# The names the SDK reads a server address under.
+_ADDRESS_NAMES = frozenset({"server", "base_url", "_base_url"})
+
+
+def _shows_the_address_alone(text: str) -> bool:
+    """Whether `text` names the server as `_SHOWN` and holds nothing else of `_ADDRESS`."""
+    marks = ("ci:", "made-up", "@", "key=word", "frag")
+    return _SHOWN in text and not any(mark in text for mark in marks)
+
+
+def _reads_an_address(value: ast.expr, names: frozenset[str] = _ADDRESS_NAMES) -> bool:
+    """A bare name, an attribute or a string key that is one of `names`: by default the
+    names the SDK reads a server address under."""
+    if isinstance(value, ast.Name):
+        return value.id in names
+    if isinstance(value, ast.Attribute):
+        return value.attr in names
+    if isinstance(value, ast.Subscript) and isinstance(value.slice, ast.Constant):
+        return value.slice.value in names
+    return False
+
+
+def _builds_an_address(parts: list[ast.expr], at: int) -> bool:
+    """The part at `at` opens the f-string and `/` follows it: the address of a route."""
+    after = parts[1] if len(parts) > 1 else None
+    return at == 0 and isinstance(after, ast.Constant) and str(after.value).startswith("/")
+
+
+def test_every_text_of_the_sdk_shows_a_server_address_through_the_one_rule() -> None:
+    """An f-string of the SDK that formats a value read under the name `server`,
+    `base_url` or `_base_url` builds the address of a route: the value opens the
+    f-string and `/` follows. A text shows the address through `server_shown`.
+
+    Fails when a message, a repr or a printed line formats a server address as given,
+    and names its `module:line`. Not seen here, and held by the cases of each text: an
+    address read under another name, one passed through a call, a text joined without
+    an f-string, and a text that opens with the address and a `/`, whatever follows
+    the route."""
+    texts = []
+    for module in sorted((SDK_ROOT / "loom").rglob("*.py")):
+        for node in ast.walk(ast.parse(module.read_text(encoding="utf-8"))):
+            if not isinstance(node, ast.JoinedStr):
+                continue
+            texts += [
+                f"{module.relative_to(SDK_ROOT / 'loom')}:{part.value.lineno}"
+                for at, part in enumerate(node.values)
+                if isinstance(part, ast.FormattedValue)
+                and _reads_an_address(part.value)
+                and not _builds_an_address(node.values, at)
+            ]
+    assert texts == []
+
+
+def test_a_repr_shows_the_server_address_without_credential_query_or_fragment() -> None:
+    """Fails when the repr holds a part of the address beyond scheme, host, port and path,
+    or when `base_url` is no longer the address as given."""
+    t = Transport(_ADDRESS)
+    assert f"base_url={_SHOWN!r}" in repr(t) and _shows_the_address_alone(repr(t))
+    assert t.base_url == _ADDRESS
+
+
+async def test_a_route_that_is_no_path_is_refused_naming_the_server_address_alone() -> None:
+    """Fails when the refusal of a route that is not a path on the server holds the
+    address's `user:password@`, query or fragment, or when a request is sent."""
+    sent: list[httpx.Request] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        sent.append(req)
+        return httpx.Response(200, json={})
+
+    t = Transport(_ADDRESS)
+    _mock(t, handler)
+    with pytest.raises(ValueError) as asked:
+        await t.request("GET", "//elsewhere.example/x")
+    assert str(asked.value) == f"not a path on {_SHOWN}: '//elsewhere.example/x'"
+    with pytest.raises(ValueError) as streamed:
+        async with t.stream("v1/x", json={}):
+            pass
+    assert str(streamed.value) == f"not a path on {_SHOWN}: 'v1/x'"
+    await t.close()
+    assert sent == []
+
+
+@pytest.mark.parametrize(
+    ("exc", "said"),
+    [
+        (httpx.ConnectError("refused"), f"cannot reach {_SHOWN}: ConnectError: refused"),
+        (httpx.ReadTimeout("slow"), f"no response from {_SHOWN}: ReadTimeout: slow"),
+        (httpx.ReadError("reset"), f"response from {_SHOWN} cut off: ReadError: reset"),
+    ],
+    ids=["never sent", "no response", "cut off"],
+)
+def test_an_unreachable_error_names_the_server_address_alone(
+    exc: httpx.RequestError, said: str
+) -> None:
+    """Fails when a request that got no complete response is reported with the address's
+    `user:password@`, query or fragment."""
+    assert str(unreachable_error(_ADDRESS, exc)) == said
+
+
+def test_an_unreachable_error_names_a_request_that_was_not_built_by_its_type_alone() -> None:
+    """Fails when the error for a request the HTTP library refuses to build holds any of
+    the library's text, which describes the request, headers included: the reason is
+    the exception type's name, and the exception rides along as the cause."""
+    refused = httpx.LocalProtocolError("Illegal header value b'Bearer key-part\\nrest-word'")
+    err = unreachable_error(_ADDRESS, refused)
+    assert str(err) == f"cannot reach {_SHOWN}: LocalProtocolError"
+    assert not any(part in str(err) for part in ("Bearer", "key-part", "rest-word", "Illegal"))
+    assert err.__cause__ is refused
+    assert (err.category, err.retryable) == ("input", False)
+
+
+def test_an_unreachable_error_keeps_the_detail_of_any_other_request_error() -> None:
+    """Fails when the reason of a request error other than one the HTTP library refuses
+    to build loses the library's text, which says why the server was not reached."""
+    said = str(unreachable_error(_ADDRESS, httpx.ProxyError("407 Proxy Authentication Required")))
+    assert said == f"cannot reach {_SHOWN}: ProxyError: 407 Proxy Authentication Required"
+
+
+async def test_a_request_goes_to_the_base_address_as_given() -> None:
+    """Fails when the transport sends to another address than the one it was built on."""
+    sent: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        sent.append(str(req.url))
+        return httpx.Response(200, json={})
+
+    t = Transport("https://ci:made-up@loom.example")
+    _mock(t, handler)
+    await t.post("/v1/memory.get", {})
+    await t.close()
+    assert sent == ["https://ci:made-up@loom.example/v1/memory.get"]
+
+
 def test_retry_after_from_caps_and_defaults() -> None:
     def _resp(**headers: str) -> httpx.Response:
         return httpx.Response(429, headers=headers)
@@ -173,6 +319,7 @@ def test_repr_and_attributes_never_carry_the_key() -> None:
     assert key not in repr(a.transport)
 
 
+@pytest.mark.usefixtures("token_file")  # a home with no other source: the search goes on
 async def test_blank_key_sends_no_authorization_header(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LOOM_API_KEY", "   ")
     seen: list[httpx.Headers] = []
@@ -188,6 +335,140 @@ async def test_blank_key_sends_no_authorization_header(monkeypatch: pytest.Monke
     assert "authorization" not in seen[0]
     assert "none" in repr(a.transport)
     await a.close()
+
+
+#: Made-up keys a header cannot carry; each holds both parts `_holds_a_part_of_the_key` looks for.
+_UNSENDABLE_KEYS = {
+    "a line feed inside": "sk-made\nup-key",
+    "a carriage return inside": "sk-made\rup-key",
+    "a NUL inside": "sk-made\0up-key",
+    "a tab inside": "sk-made\tup-key",
+    "U+0001 inside": "sk-made\x01up-key",
+    "DEL inside": "sk-made\x7fup-key",
+    "U+00E9 inside": "sk-madeéup-key",
+    "U+20AC inside": "sk-made€up-key",
+    "a NUL at the end": "sk-madeup-key\0",
+}
+
+
+def _holds_a_part_of_the_key(text: str) -> bool:
+    return "sk-made" in text or "up-key" in text
+
+
+@pytest.mark.parametrize("key", _UNSENDABLE_KEYS.values(), ids=_UNSENDABLE_KEYS.keys())
+def test_a_key_a_header_cannot_carry_is_refused_when_the_client_is_built_naming_the_option_alone(
+    key: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Fails when a client is built on a key that is not printable ASCII once stripped, or
+    when the refusal, its printed traceback or a log record holds a part of the key."""
+
+    def from_the_environment() -> Agent:
+        monkeypatch.setenv("LOOM_API_KEY", key)
+        return Agent(org="o", namespace="n", agent="a", base_url="http://x")
+
+    builds = [
+        lambda: Transport("http://x", api_key=key),
+        lambda: Agent(org="o", namespace="n", agent="a", base_url="http://x", api_key=key),
+    ]
+    if "\0" not in key:  # an environment value cannot hold a NUL
+        builds.append(from_the_environment)
+    with caplog.at_level("DEBUG"):
+        for build in builds:
+            with pytest.raises(LoomError) as ei:
+                build()
+            err = ei.value
+            assert type(err) is LoomError
+            assert (err.category, err.retryable) == ("input", False)
+            assert str(err) == (
+                "Transport: api_key (the argument, LOOM_API_KEY or ~/.loom/token) must be "
+                "printable ASCII: it holds a line break or another character outside "
+                "printable ASCII"
+            )
+            assert err.__cause__ is None and err.__context__ is None
+            assert not _holds_a_part_of_the_key("".join(traceback.format_exception(err)))
+    assert not any(_holds_a_part_of_the_key(r.getMessage()) for r in caplog.records)
+
+
+async def _authorization_sent(t: Transport) -> str | None:
+    """The `Authorization` header of a request `t` sends, as the server receives it."""
+    seen: list[httpx.Request] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req)
+        return httpx.Response(200, json={})
+
+    # The transport alone is swapped, so the client keeps its default headers.
+    t._client._transport = httpx.MockTransport(handler)
+    await t.post("/v1/memory.get", {})
+    return seen[0].headers.get("Authorization")
+
+
+async def test_a_key_with_whitespace_at_its_ends_is_sent_stripped() -> None:
+    """Fails when a key that only ends in a newline, or has whitespace around it, is
+    refused or sent with it."""
+    t = Transport("http://x", api_key=" sk-madeup-key\n")
+    assert await _authorization_sent(t) == "Bearer sk-madeup-key"
+    await t.close()
+
+
+@pytest.mark.parametrize(
+    "refused",
+    [{"base_url": "not a url"}, {"base_url": "http://x", "api_key": "sk-made\nup-key"}],
+    ids=["base_url", "api_key"],
+)
+def test_a_reference_client_raises_when_built_on_what_the_transport_refuses(
+    refused: dict[str, str],
+) -> None:
+    """Fails when `ReferenceClient(...)`, whose calls are fail-soft, is built on a
+    `base_url` or an `api_key` the transport refuses, or when the refusal holds a part
+    of the key."""
+    with pytest.raises(LoomError) as ei:
+        ReferenceClient("acme", "bot", consumer="bot", **refused)
+    assert (ei.value.category, ei.value.retryable) == ("input", False)
+    assert not _holds_a_part_of_the_key("".join(traceback.format_exception(ei.value)))
+
+
+@pytest.fixture
+def token_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """`~/.loom/token` of an empty home, with no other credential source set."""
+    for var in ("LOOM_API_KEY", "LOOM_BASE_URL", "LOOM_CLIENT_ID", "LOOM_PROFILE"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / ".loom").mkdir()
+    return tmp_path / ".loom" / "token"
+
+
+def test_a_token_file_whose_first_line_a_header_cannot_carry_is_refused_naming_the_file(
+    token_file: Path,
+) -> None:
+    """Fails when a client is built on a `~/.loom/token` whose first line is not printable
+    ASCII, or when the refusal does not name the file or holds a part of its text."""
+    token_file.write_text("sk-made\tup-key\n", encoding="utf-8")
+    with pytest.raises(LoomError) as ei:
+        Agent(org="o", namespace="n", agent="a", base_url="http://x")
+    err = ei.value
+    assert type(err) is LoomError
+    assert (err.category, err.retryable) == ("input", False)
+    assert "~/.loom/token" in str(err)
+    assert err.__cause__ is None and err.__context__ is None
+    assert not _holds_a_part_of_the_key("".join(traceback.format_exception(err)))
+
+
+def test_a_token_file_that_starts_with_a_byte_order_mark_gives_the_key_after_the_mark(
+    token_file: Path,
+) -> None:
+    """Fails when a `~/.loom/token` saved with a byte order mark is refused, or is sent
+    with the mark."""
+    token_file.write_bytes(b"\xef\xbb\xbfsk-madeup-key\n")
+
+    async def sent() -> str | None:
+        a = Agent(org="o", namespace="n", agent="a", base_url="http://x")
+        try:
+            return await _authorization_sent(a.transport)
+        finally:
+            await a.close()
+
+    assert asyncio.run(sent()) == "Bearer sk-madeup-key"
 
 
 # ---- identifying headers and the response envelope ----------------------

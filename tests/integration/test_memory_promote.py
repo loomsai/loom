@@ -10,6 +10,7 @@ Covers the explicit promotion path:
   - audit_log records both events
   - a definition is promoted from its namespace-wide row with the hash memory.get serves
   - a promotion and a demotion move the namespace's memory write mark
+  - memory.definitions.list writes no row
 """
 
 from __future__ import annotations
@@ -137,6 +138,27 @@ async def test_promote_does_not_affect_private(detector) -> None:
 
 
 @pytest.mark.asyncio
+async def test_promote_copies_an_object_whose_rendering_is_not_its_text(
+    detector, ch_client
+) -> None:
+    """Fails when the promotion compares its source's stored text with the rendering a
+    read serves: a whole float, a null member and an empty object member differ between
+    the two, and the promotion answers 503 `ADMISSION_CONTENDED` on every call."""
+    value = {"whole": 1.0, "none": None, "empty": {}, "kept": "x"}
+    await detector.memory.set("odd_object", value, memory_type="semantic")
+    result = await detector.memory.promote("odd_object", rationale="x")
+    assert result["shared_memory_key"] == "odd_object"
+    rows = ch_client.query(
+        """
+        SELECT memory_key FROM loom.shared FINAL
+        WHERE org = 'clickhouse' AND namespace = {ns:String}
+        """,
+        parameters={"ns": detector.namespace},
+    ).result_rows
+    assert rows == [("odd_object",)]
+
+
+@pytest.mark.asyncio
 async def test_promote_nonexistent_source_returns_404(detector) -> None:
     """Promoting a memory that doesn't exist raises NotFound."""
     with pytest.raises(Exception) as ei:
@@ -232,20 +254,24 @@ async def test_demote_then_re_promote_works(detector) -> None:
 @pytest.mark.asyncio
 async def test_promote_and_demote_emit_audit_rows(detector, ch_client) -> None:
     """Both memory.promote and memory.demote are flagged audit=True."""
+    from tests.integration._eventually import eventually
+
     await detector.memory.set("audited", {"v": 1}, memory_type="semantic")
     await detector.memory.promote("audited", rationale="for the audit trail")
     await detector.memory.demote("audited", rationale="rolled back")
 
-    rows = ch_client.query(
-        """
-        SELECT event_type FROM loom.audit_log
-        WHERE namespace = {ns:String} AND event_type IN ('memory.promote', 'memory.demote')
-        """,
-        parameters={"ns": detector.namespace},
-    ).result_rows
-    event_types = {r[0] for r in rows}
-    assert "memory.promote" in event_types
-    assert "memory.demote" in event_types
+    async def both() -> bool:
+        rows = ch_client.query(
+            """
+            SELECT event_type FROM loom.audit_log
+            WHERE namespace = {ns:String} AND event_type IN ('memory.promote', 'memory.demote')
+            """,
+            parameters={"ns": detector.namespace},
+        ).result_rows
+        return {r[0] for r in rows} == {"memory.promote", "memory.demote"}
+
+    # The transport's row lands after the call answers.
+    await eventually(both, description="the promote and demote audit rows")
 
 
 @pytest.mark.asyncio
@@ -451,7 +477,8 @@ async def test_a_promotion_racing_a_demote_leaves_the_row_and_its_vector_agreein
         " AND memory_key = {k:String}",
         parameters=params,
     ).result_rows[0]
-    assert vectors[1] and bool(vectors[0]) == bool(live_row), (live_row, vectors)
+    # Retired mirrors may be physically removed when their source is absent.
+    assert bool(vectors[0]) == bool(live_row), (live_row, vectors)
 
 
 @pytest.mark.asyncio
@@ -491,6 +518,52 @@ async def test_the_definitions_list_says_which_are_governed(
     ) as w:
         with pytest.raises(AuthInsufficient):
             await w.client.memory.definitions_list()
+
+
+@pytest.mark.asyncio
+async def test_the_definitions_list_changes_no_row(
+    control_plane_url: str, mint_test_token, ch_client
+) -> None:
+    """Through the server: listing a namespace's shared definitions writes no version of
+    a memory row or of a shared row."""
+    from loom import Agent
+
+    from tests.integration._eventually import eventually
+    from tests.integration._resources import unique_org
+
+    org, ns = unique_org("definition-list-read"), f"def-{uuid.uuid4().hex[:8]}"
+    tok = mint_test_token(org=org, namespaces=["*"], roles=["admin", "writer"], subject="lead")
+    key, value = "definition/arr", {"term": "ARR", "body": "Annual recurring revenue."}
+
+    def versions() -> list[tuple[int, int]]:
+        # No FINAL: a version written and not merged yet counts.
+        return [
+            ch_client.query(
+                f"SELECT count(), max(version) FROM loom.{table}"
+                " WHERE org = {org:String} AND namespace = {ns:String}",
+                parameters={"org": org, "ns": ns},
+            ).result_rows[0]
+            for table in ("memory", "shared")
+        ]
+
+    async def one_of_each() -> list[tuple[int, int]] | None:
+        # The rows the list would have had to write. Under the Postgres authority a first
+        # write answers before ClickHouse holds its row.
+        found = versions()
+        return found if [count for count, _ in found] == [1, 1] else None
+
+    async with Agent(
+        org=org, namespace=ns, agent="detector", base_url=control_plane_url, api_key=tok
+    ) as a:
+        await a.memory.set(key, value, "definition", agent_id="-")
+        got = await a.memory.get(key, agent_id="-")
+        await a.memory.promote(key, agent_id="-", approved_sha256=got["content_sha256"])
+        before = await eventually(one_of_each, description="the definition's rows in ClickHouse")
+        listed = await a.client.memory.definitions_list()
+        after = versions()
+    (entry,) = listed["definitions"]
+    assert (entry["memory_key"], entry["verdict"]) == (key, "governed")
+    assert after == before
 
 
 @pytest.mark.asyncio

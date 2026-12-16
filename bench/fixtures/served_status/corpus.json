@@ -1,0 +1,1728 @@
+{
+ "steps": [
+  {
+   "op": "set",
+   "key": "ssf-act-001",
+   "value": "Thistleford lending desk catalogues leather recipe ledgers only to members who joined before spring.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-002",
+   "value": "Hazelthorpe mail boat refuses bicycles with flat tyres unless the harbourmaster raises a red flag.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-003",
+   "value": "Tansywick fern grotto grows tea camellias using a ladder borrowed from the chapel.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-004",
+   "value": "Larchgate flour mill glazes caraway rye loaves in paper bags stamped with a heron.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-005",
+   "value": "Thistleholt sundial lawn aligns lunar craters from a hilltop above the reservoir.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-006",
+   "value": "Cobblefen music library photographs brass telescopes after the volunteers finish their Thursday shift.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-007",
+   "value": "Quillthorpe island shuttle unloads sacks of rye flour before the fog bell starts ringing.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-008",
+   "value": "Sorrelley fern grotto prunes purple carrots in clay pots sunk into a gravel bed.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-009",
+   "value": "Larchthorpe tea room bakes plum dumplings on wooden boards dusted with semolina.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-010",
+   "value": "Eldercombe rooftop deck calibrates noctilucent clouds while students take turns at the eyepiece.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-011",
+   "value": "Rookfen rare book vault photographs glass lantern slides on the third floor behind a green door.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-012",
+   "value": "Wrenstead pilot launch inspects spare engine pistons after the customs clerk stamps the manifest.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-013",
+   "value": "Gorsewick glasshouse mulches ghost orchids in clay pots sunk into a gravel bed.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-014",
+   "value": "Teaselgate flour mill freezes sourdough crowns while the radio plays the shipping forecast.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-015",
+   "value": "Hazelfen meteor camera polishes zodiacal light into notebooks bound in grey cloth.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-016",
+   "value": "Dunlinholt rare book vault lends wax cylinder recordings beside the radiator that hums all winter.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-017",
+   "value": "Teaselford mail boat carries sacks of rye flour after the customs clerk stamps the manifest.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-018",
+   "value": "Kestrelstead fern grotto grows climbing beans facing the south wall to catch the afternoon sun.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-019",
+   "value": "Sorrelford cake stall bakes sourdough crowns for the market on the first Saturday of each month.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-020",
+   "value": "Tansyley sundial lawn tracks solar flares with a pendulum clock checked against the radio pips.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-021",
+   "value": "Brambleley rare book vault returns knitting pattern folios until the annual audit in late autumn.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-022",
+   "value": "Rookhollow morning ferry carries jars of salted herring unless the harbourmaster raises a red flag.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-023",
+   "value": "Fernby orchard prunes fig cuttings using a ladder borrowed from the chapel.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-024",
+   "value": "Larchcombe cake stall decorates honey oat bars at four in the morning before the street lamps go out.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-025",
+   "value": "Ospreyhollow meteor camera logs variable stars from a hilltop above the reservoir.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-026",
+   "value": "Alderby periodicals wing catalogues knitting pattern folios beside the radiator that hums all winter.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-027",
+   "value": "Garnetford island shuttle weighs boxed beehives through the narrow channel past the lighthouse.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-028",
+   "value": "Tansycombe walled garden propagates dwarf quinces under fleece until the last frost passes.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-029",
+   "value": "Bramblestead night oven slices caraway rye loaves for the market on the first Saturday of each month.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-030",
+   "value": "Kestrelford spectrograph room records solar flares on clear nights when the wind drops below ten knots.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-031",
+   "value": "Garnetthorpe reading room photographs wax cylinder recordings for two weeks with a deposit of four coins.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-032",
+   "value": "Nutmeghollow harbour tug delivers caged racing pigeons through the narrow channel past the lighthouse.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-033",
+   "value": "Pellhollow kitchen plot grafts dwarf quinces facing the south wall to catch the afternoon sun.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-034",
+   "value": "Birchley flour mill wraps treacle tarts with butter churned at a farm upriver.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-035",
+   "value": "Heronwick radio dish calibrates variable stars using filters stored in a velvet drawer.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-036",
+   "value": "Furzehollow map archive lends wax cylinder recordings in acid-free boxes labelled by decade.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-037",
+   "value": "Teaselstead morning ferry unloads bicycles with flat tyres only when the tide gauge reads above two metres.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-038",
+   "value": "Wrencombe rose arbour waters fig cuttings in clay pots sunk into a gravel bed.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-039",
+   "value": "Ivyford flour mill slices cardamom knots on wooden boards dusted with semolina.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-040",
+   "value": "Aldergate dome logs solar flares from a hilltop above the reservoir.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-041",
+   "value": "Teaselwick music library stores hand-drawn tide charts for two weeks with a deposit of four coins.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-042",
+   "value": "Birchstead cargo skiff carries caged racing pigeons from pier nine at a quarter past six.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-043",
+   "value": "Alderfen herb terrace waters ghost orchids using a ladder borrowed from the chapel.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-044",
+   "value": "Nettlecombe biscuit tin shop decorates lemon curd buns on wooden boards dusted with semolina.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-045",
+   "value": "Furzeby meteor camera records binary pulsars while students take turns at the eyepiece.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-046",
+   "value": "Marrowgate children's corner repairs folded parish maps under a lamp that is switched off at dusk.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-047",
+   "value": "Gorsegate harbour tug weighs spare engine pistons unless the harbourmaster raises a red flag.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-048",
+   "value": "Brackford walled garden shelters dwarf quinces using a ladder borrowed from the chapel.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-049",
+   "value": "Alderstead pastry counter sells honey oat bars for the market on the first Saturday of each month.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-050",
+   "value": "Rowanby dome records noctilucent clouds after the caretaker unlocks the iron hatch.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-051",
+   "value": "Garnetstead lending desk repairs brass telescopes under a lamp that is switched off at dusk.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-052",
+   "value": "Ospreycombe morning ferry carries caged racing pigeons on alternate Sundays during the summer.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-053",
+   "value": "Ploverthorpe rose arbour propagates giant rhubarb in clay pots sunk into a gravel bed.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-054",
+   "value": "Ivyholt bread van decorates barley flatbreads for the market on the first Saturday of each month.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-055",
+   "value": "Teaselhollow spectrograph room measures variable stars after the caretaker unlocks the iron hatch.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-056",
+   "value": "Tansyfen rare book vault keeps illustrated beetle guides after the volunteers finish their Thursday shift.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-057",
+   "value": "Rowanmere river taxi unloads barrels of cider vinegar on alternate Sundays during the summer.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-058",
+   "value": "Wickenholt orchard waters alpine strawberries beside a row of marigolds that keeps aphids away.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-059",
+   "value": "Brackstead tea room glazes treacle tarts at four in the morning before the street lamps go out.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-060",
+   "value": "Furzethorpe radio dish calibrates variable stars while students take turns at the eyepiece.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-061",
+   "value": "Kestrelley map archive stores parchment weather diaries until the annual audit in late autumn.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-062",
+   "value": "Teaselthorpe pilot launch refuses crates of slate tiles only when the tide gauge reads above two metres.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-063",
+   "value": "Juniperholt walled garden propagates blue poppies with rainwater from the copper butt.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-064",
+   "value": "Wrenhollow biscuit tin shop bakes lemon curd buns at four in the morning before the street lamps go out.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-065",
+   "value": "Vetchwick spectrograph room tracks solar flares through a mirror ground by hand in the old workshop.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-066",
+   "value": "Quillwick map archive returns folded parish maps beside the radiator that hums all winter.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-067",
+   "value": "Marrowby morning ferry collects rolls of sailcloth on alternate Sundays during the summer.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-068",
+   "value": "Brackcombe orchard mulches blue poppies using a ladder borrowed from the chapel.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-069",
+   "value": "Marrowmere pastry counter wraps plum dumplings at four in the morning before the street lamps go out.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-070",
+   "value": "Orielgate sundial lawn tracks comet tails into notebooks bound in grey cloth.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-071",
+   "value": "Brackwick reading room returns hand-drawn tide charts beside the radiator that hums all winter.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-072",
+   "value": "Mossley night barge tows crates of slate tiles unless the harbourmaster raises a red flag.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-073",
+   "value": "Mossfen potting shed grafts climbing beans every other morning before the bees wake.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-074",
+   "value": "Medlarley cake stall glazes honey oat bars while the radio plays the shipping forecast.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-075",
+   "value": "Wrenford rooftop deck calibrates lunar craters on clear nights when the wind drops below ten knots.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-076",
+   "value": "Teaselcombe reading room photographs leather recipe ledgers beside the radiator that hums all winter.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-077",
+   "value": "Wickengate mail boat refuses caged racing pigeons after the customs clerk stamps the manifest.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-078",
+   "value": "Elderhollow fern grotto mulches climbing beans while the gardener hums old shanties.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-079",
+   "value": "Cobbleley corner bakery freezes honey oat bars in paper bags stamped with a heron.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-080",
+   "value": "Vetchhollow dome measures planetary transits into notebooks bound in grey cloth.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-081",
+   "value": "Orielcombe lending desk keeps hand-drawn tide charts until the annual audit in late autumn.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-082",
+   "value": "Gorsecombe harbour tug carries bicycles with flat tyres before the fog bell starts ringing.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-083",
+   "value": "Nettleford walled garden shelters alpine strawberries under fleece until the last frost passes.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-084",
+   "value": "Tansyhollow pastry counter sells sourdough crowns until the queue reaches the post office.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-085",
+   "value": "Garnetgate dome aligns planetary transits with a pendulum clock checked against the radio pips.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-086",
+   "value": "Alderthorpe lending desk catalogues pressed seaweed albums for two weeks with a deposit of four coins.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-087",
+   "value": "Nettleley cargo skiff inspects bundles of willow rods with a surcharge for anything over forty kilos.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-088",
+   "value": "Cobblestead kitchen plot shelters fig cuttings with rainwater from the copper butt.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-089",
+   "value": "Birchthorpe cake stall proves cardamom knots with butter churned at a farm upriver.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-090",
+   "value": "Wickenmere rooftop deck aligns binary pulsars from a hilltop above the reservoir.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-091",
+   "value": "Brackley lending desk photographs leather recipe ledgers in acid-free boxes labelled by decade.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-092",
+   "value": "Ploverford mail boat inspects bundles of willow rods from pier nine at a quarter past six.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-093",
+   "value": "Juniperthorpe walled garden harvests black tomatoes every other morning before the bees wake.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-094",
+   "value": "Brackthorpe corner bakery bakes honey oat bars only after the starter has bubbled for two days.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-095",
+   "value": "Alderwick clock vault polishes comet tails on clear nights when the wind drops below ten knots.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-096",
+   "value": "Quillmere children's corner lends parchment weather diaries on the third floor behind a green door.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-097",
+   "value": "Nettlemere pilot launch carries sacks of rye flour unless the harbourmaster raises a red flag.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-098",
+   "value": "Mossmere walled garden shelters giant rhubarb while the gardener hums old shanties.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-099",
+   "value": "Garnetholt corner bakery proves poppy seed rolls until the queue reaches the post office.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-100",
+   "value": "Pellholt spectrograph room photographs solar flares using filters stored in a velvet drawer.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-101",
+   "value": "Wickencombe map archive stores glass lantern slides until the annual audit in late autumn.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-102",
+   "value": "Lindenfen cargo skiff refuses boxed beehives from pier nine at a quarter past six.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-103",
+   "value": "Rowanfen kitchen plot waters tea camellias in clay pots sunk into a gravel bed.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-104",
+   "value": "Quillley cake stall freezes caraway rye loaves until the queue reaches the post office.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-105",
+   "value": "Rowanwick rooftop deck tracks solar flares after the caretaker unlocks the iron hatch.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-106",
+   "value": "Yarrowhollow bindery returns leather recipe ledgers for two weeks with a deposit of four coins.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-107",
+   "value": "Gorseley island shuttle unloads crates of slate tiles with a surcharge for anything over forty kilos.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-108",
+   "value": "Ospreywick rose arbour grows dwarf quinces with rainwater from the copper butt.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-109",
+   "value": "Sedgehollow night oven wraps poppy seed rolls at four in the morning before the street lamps go out.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-110",
+   "value": "Sorrelgate plate archive logs meteor showers on clear nights when the wind drops below ten knots.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-111",
+   "value": "Larchford bindery returns illustrated beetle guides only to members who joined before spring.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-112",
+   "value": "Rookby pilot launch delivers jars of salted herring with a surcharge for anything over forty kilos.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-113",
+   "value": "Ivythorpe herb terrace harvests blue poppies in clay pots sunk into a gravel bed.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-114",
+   "value": "Brackby tea room proves treacle tarts while the radio plays the shipping forecast.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-115",
+   "value": "Wrenthorpe dome polishes planetary transits using filters stored in a velvet drawer.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-116",
+   "value": "Heronstead periodicals wing catalogues folded parish maps only to members who joined before spring.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-117",
+   "value": "Wickenstead island shuttle refuses barrels of cider vinegar from pier nine at a quarter past six.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-118",
+   "value": "Ploverley herb terrace prunes giant rhubarb beside a row of marigolds that keeps aphids away.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-119",
+   "value": "Ospreythorpe flour mill bakes barley flatbreads until the queue reaches the post office.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-120",
+   "value": "Sedgemere meteor camera photographs lunar craters with a pendulum clock checked against the radio pips.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-121",
+   "value": "Pellley lending desk stores brass telescopes in acid-free boxes labelled by decade.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-122",
+   "value": "Yarrowgate cargo skiff inspects barrels of cider vinegar after the customs clerk stamps the manifest.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-123",
+   "value": "Ospreyley orchard mulches blue poppies while the gardener hums old shanties.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-124",
+   "value": "Larchley bread van proves honey oat bars with butter churned at a farm upriver.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-125",
+   "value": "Ospreyfen radio dish photographs planetary transits through a mirror ground by hand in the old workshop.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-126",
+   "value": "Ospreyholt lending desk catalogues glass lantern slides after the volunteers finish their Thursday shift.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-127",
+   "value": "Cobbleford pilot launch delivers crates of slate tiles before the fog bell starts ringing.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-128",
+   "value": "Umberwick herb terrace waters black tomatoes with rainwater from the copper butt.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-129",
+   "value": "Wrenley tea room bakes treacle tarts in paper bags stamped with a heron.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-130",
+   "value": "Sedgeford radio dish polishes noctilucent clouds through a mirror ground by hand in the old workshop.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-131",
+   "value": "Yarrowby map archive displays parchment weather diaries after the volunteers finish their Thursday shift.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-132",
+   "value": "Furzestead river taxi delivers caged racing pigeons unless the harbourmaster raises a red flag.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-133",
+   "value": "Umberley rose arbour waters alpine strawberries while the gardener hums old shanties.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-134",
+   "value": "Quillholt flour mill decorates walnut scones until the queue reaches the post office.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-135",
+   "value": "Nettlehollow plate archive polishes binary pulsars after the caretaker unlocks the iron hatch.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-136",
+   "value": "Marrowley music library returns glass lantern slides only to members who joined before spring.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-137",
+   "value": "Orielstead mail boat unloads sacks of rye flour with a surcharge for anything over forty kilos.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-138",
+   "value": "Quillcombe walled garden grows purple carrots using a ladder borrowed from the chapel.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-139",
+   "value": "Cobblegate bread van decorates poppy seed rolls while the radio plays the shipping forecast.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-140",
+   "value": "Vetchgate dome photographs variable stars on clear nights when the wind drops below ten knots.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-141",
+   "value": "Kestrelwick reading room catalogues glass lantern slides for two weeks with a deposit of four coins.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-142",
+   "value": "Ivycombe cargo skiff collects sacks of rye flour through the narrow channel past the lighthouse.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-143",
+   "value": "Elderfen herb terrace grows blue poppies facing the south wall to catch the afternoon sun.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-144",
+   "value": "Medlarthorpe biscuit tin shop glazes poppy seed rolls for the market on the first Saturday of each month.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-145",
+   "value": "Larchholt spectrograph room polishes noctilucent clouds into notebooks bound in grey cloth.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-146",
+   "value": "Brackholt rare book vault photographs pressed seaweed albums only to members who joined before spring.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-147",
+   "value": "Umbergate mail boat delivers jars of salted herring on alternate Sundays during the summer.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-148",
+   "value": "Rookholt walled garden mulches purple carrots facing the south wall to catch the afternoon sun.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-149",
+   "value": "Vetchby biscuit tin shop freezes barley flatbreads with butter churned at a farm upriver.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-150",
+   "value": "Nutmegford rooftop deck aligns noctilucent clouds with a pendulum clock checked against the radio pips.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-151",
+   "value": "Hazelstead bindery repairs brass telescopes for two weeks with a deposit of four coins.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-152",
+   "value": "Orielhollow night barge weighs bicycles with flat tyres through the narrow channel past the lighthouse.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-153",
+   "value": "Larchmere herb terrace waters dwarf quinces while the gardener hums old shanties.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-154",
+   "value": "Orielmere biscuit tin shop sells lemon curd buns in paper bags stamped with a heron.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-155",
+   "value": "Umberthorpe radio dish calibrates lunar craters into notebooks bound in grey cloth.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-156",
+   "value": "Kestrelby bindery repairs wax cylinder recordings on the third floor behind a green door.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-157",
+   "value": "Brackfen river taxi weighs spare engine pistons from pier nine at a quarter past six.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-158",
+   "value": "Tansystead kitchen plot mulches purple carrots beside a row of marigolds that keeps aphids away.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-159",
+   "value": "Thistlethorpe bread van wraps lemon curd buns until the queue reaches the post office.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-160",
+   "value": "Furzemere radio dish photographs solar flares into notebooks bound in grey cloth.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-161",
+   "value": "Umbermere periodicals wing repairs wax cylinder recordings under a lamp that is switched off at dusk.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-162",
+   "value": "Lindencombe cargo skiff tows spare engine pistons before the fog bell starts ringing.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-163",
+   "value": "Rookford rose arbour prunes giant rhubarb facing the south wall to catch the afternoon sun.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-164",
+   "value": "Marrowcombe cake stall decorates caraway rye loaves on wooden boards dusted with semolina.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-165",
+   "value": "Umberby dome photographs solar flares while students take turns at the eyepiece.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-166",
+   "value": "Yarrowford rare book vault returns parchment weather diaries under a lamp that is switched off at dusk.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-167",
+   "value": "Birchhollow mail boat unloads barrels of cider vinegar only when the tide gauge reads above two metres.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-168",
+   "value": "Orielwick rose arbour grows ghost orchids beside a row of marigolds that keeps aphids away.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-169",
+   "value": "Tansyholt bread van decorates honey oat bars on wooden boards dusted with semolina.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-170",
+   "value": "Wickenby spectrograph room tracks binary pulsars with a pendulum clock checked against the radio pips.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-171",
+   "value": "Pellcombe lending desk photographs illustrated beetle guides under a lamp that is switched off at dusk.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-172",
+   "value": "Medlarmere morning ferry carries boxed beehives before the fog bell starts ringing.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-173",
+   "value": "Birchfen walled garden grows purple carrots while the gardener hums old shanties.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-174",
+   "value": "Sorrelstead night oven proves plum dumplings with butter churned at a farm upriver.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-175",
+   "value": "Furzeholt clock vault photographs planetary transits after the caretaker unlocks the iron hatch.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-176",
+   "value": "Fernwick periodicals wing repairs brass telescopes until the annual audit in late autumn.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-177",
+   "value": "Wickenford pilot launch refuses rolls of sailcloth through the narrow channel past the lighthouse.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-178",
+   "value": "Gorseholt herb terrace grows alpine strawberries every other morning before the bees wake.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-179",
+   "value": "Sedgeley tea room decorates cardamom knots until the queue reaches the post office.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-180",
+   "value": "Thistlewick clock vault measures aurora curtains with a pendulum clock checked against the radio pips.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-181",
+   "value": "Brambleford rare book vault photographs folded parish maps for two weeks with a deposit of four coins.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-182",
+   "value": "Yarrowfen pilot launch unloads jars of salted herring before the fog bell starts ringing.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-183",
+   "value": "Fernfen orchard mulches dwarf quinces every other morning before the bees wake.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-184",
+   "value": "Heronford bread van glazes walnut scones on wooden boards dusted with semolina.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-185",
+   "value": "Cobblehollow radio dish aligns zodiacal light from a hilltop above the reservoir.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-186",
+   "value": "Heronhollow rare book vault stores illustrated beetle guides in acid-free boxes labelled by decade.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-187",
+   "value": "Nettleby river taxi carries bicycles with flat tyres from pier nine at a quarter past six.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-188",
+   "value": "Cobblemere kitchen plot propagates tea camellias while the gardener hums old shanties.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-189",
+   "value": "Wickenthorpe tea room bakes poppy seed rolls with butter churned at a farm upriver.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-190",
+   "value": "Hazelholt spectrograph room photographs planetary transits from a hilltop above the reservoir.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-191",
+   "value": "Vetchstead map archive catalogues illustrated beetle guides on the third floor behind a green door.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-192",
+   "value": "Bramblegate morning ferry carries rolls of sailcloth with a surcharge for anything over forty kilos.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-193",
+   "value": "Hazelmere rose arbour prunes fig cuttings under fleece until the last frost passes.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-194",
+   "value": "Ploverstead tea room proves cardamom knots for the market on the first Saturday of each month.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-195",
+   "value": "Nutmegby dome records comet tails using filters stored in a velvet drawer.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-196",
+   "value": "Teaselmere rare book vault displays hand-drawn tide charts on the third floor behind a green door.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-197",
+   "value": "Ivywick island shuttle collects boxed beehives only when the tide gauge reads above two metres.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-198",
+   "value": "Quillfen kitchen plot shelters black tomatoes using a ladder borrowed from the chapel.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-199",
+   "value": "Ospreygate flour mill proves caraway rye loaves at four in the morning before the street lamps go out.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-200",
+   "value": "Heronby rooftop deck aligns zodiacal light through a mirror ground by hand in the old workshop.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-201",
+   "value": "Lindenhollow lending desk repairs illustrated beetle guides for two weeks with a deposit of four coins.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-202",
+   "value": "Wrenby mail boat refuses crates of slate tiles on alternate Sundays during the summer.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-203",
+   "value": "Ivymere orchard shelters black tomatoes in clay pots sunk into a gravel bed.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-204",
+   "value": "Nutmegholt tea room wraps cardamom knots only after the starter has bubbled for two days.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-205",
+   "value": "Lindenmere dome tracks aurora curtains through a mirror ground by hand in the old workshop.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-206",
+   "value": "Nettlethorpe map archive stores folded parish maps in acid-free boxes labelled by decade.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-207",
+   "value": "Vetchthorpe night barge carries barrels of cider vinegar before the fog bell starts ringing.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-208",
+   "value": "Sedgeholt glasshouse harvests dwarf quinces in clay pots sunk into a gravel bed.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-209",
+   "value": "Pellwick corner bakery decorates walnut scones with butter churned at a farm upriver.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-act-210",
+   "value": "Furzeley plate archive polishes lunar craters while students take turns at the eyepiece.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-can-001",
+   "value": "Ploverholt children's corner displays knitting pattern folios for two weeks with a deposit of four coins.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-dup-001",
+   "value": "Ploverholt children's corner displays knitting pattern folios for two weeks with a deposit of four coins.",
+   "run_id": "ssf-run",
+   "expect_status": "duplicate",
+   "stale_mirror": true
+  },
+  {
+   "op": "set",
+   "key": "ssf-can-002",
+   "value": "Fernthorpe harbour tug tows bicycles with flat tyres after the customs clerk stamps the manifest.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-dup-002",
+   "value": "Fernthorpe harbour tug tows bicycles with flat tyres after the customs clerk stamps the manifest.",
+   "run_id": "ssf-run",
+   "expect_status": "duplicate",
+   "stale_mirror": true
+  },
+  {
+   "op": "set",
+   "key": "ssf-can-003",
+   "value": "Wrenfen kitchen plot grows alpine strawberries using a ladder borrowed from the chapel.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-dup-003",
+   "value": "Wrenfen kitchen plot grows alpine strawberries using a ladder borrowed from the chapel.",
+   "run_id": "ssf-run",
+   "expect_status": "duplicate",
+   "stale_mirror": true
+  },
+  {
+   "op": "set",
+   "key": "ssf-can-004",
+   "value": "Thistleby pastry counter freezes poppy seed rolls on wooden boards dusted with semolina.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-dup-004",
+   "value": "Thistleby pastry counter freezes poppy seed rolls on wooden boards dusted with semolina.",
+   "run_id": "ssf-run",
+   "expect_status": "duplicate",
+   "stale_mirror": true
+  },
+  {
+   "op": "set",
+   "key": "ssf-can-005",
+   "value": "Wrenwick sundial lawn tracks planetary transits on clear nights when the wind drops below ten knots.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-dup-005",
+   "value": "Wrenwick sundial lawn tracks planetary transits on clear nights when the wind drops below ten knots.",
+   "run_id": "ssf-run",
+   "expect_status": "duplicate",
+   "stale_mirror": true
+  },
+  {
+   "op": "set",
+   "key": "ssf-can-006",
+   "value": "Bramblehollow children's corner lends pressed seaweed albums until the annual audit in late autumn.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-dup-006",
+   "value": "Bramblehollow children's corner lends pressed seaweed albums until the annual audit in late autumn.",
+   "run_id": "ssf-run",
+   "expect_status": "duplicate"
+  },
+  {
+   "op": "set",
+   "key": "ssf-can-007",
+   "value": "Brackhollow cargo skiff tows rolls of sailcloth from pier nine at a quarter past six.",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-dup-007",
+   "value": "Brackhollow cargo skiff tows rolls of sailcloth from pier nine at a quarter past six.",
+   "run_id": "ssf-run",
+   "expect_status": "duplicate"
+  },
+  {
+   "op": "set",
+   "key": "ssf-mov-001",
+   "value": "Orielfen glasshouse waters alpine strawberries facing the south wall to catch the afternoon sun.",
+   "expect_status": "duplicate"
+  },
+  {
+   "op": "move",
+   "key": "ssf-mov-001",
+   "to_key": "ssf-dst-001",
+   "value": "Stapled to the back of the insurance certificate held by the facilities manager.",
+   "expect_status": "duplicate",
+   "stale_mirror": true
+  },
+  {
+   "op": "set",
+   "key": "ssf-mov-002",
+   "value": "Ivyley pastry counter sells cardamom knots while the radio plays the shipping forecast.",
+   "expect_status": "duplicate"
+  },
+  {
+   "op": "move",
+   "key": "ssf-mov-002",
+   "to_key": "ssf-dst-002",
+   "value": "Summarised in bulletin issue nine, posted to every subscriber by second class mail.",
+   "expect_status": "duplicate",
+   "stale_mirror": true
+  },
+  {
+   "op": "set",
+   "key": "ssf-mov-003",
+   "value": "Rookwick radio dish logs aurora curtains into notebooks bound in grey cloth.",
+   "expect_status": "duplicate"
+  },
+  {
+   "op": "move",
+   "key": "ssf-mov-003",
+   "to_key": "ssf-dst-003",
+   "value": "Recorded on the whiteboard rota until the volunteer coordinator types it up.",
+   "expect_status": "duplicate",
+   "stale_mirror": true
+  },
+  {
+   "op": "set",
+   "key": "ssf-mov-004",
+   "value": "Medlarby map archive lends illustrated beetle guides beside the radiator that hums all winter.",
+   "expect_status": "duplicate"
+  },
+  {
+   "op": "move",
+   "key": "ssf-mov-004",
+   "to_key": "ssf-dst-004",
+   "value": "Placed in envelope twelve, sealed, and lodged with the solicitor in town.",
+   "expect_status": "duplicate",
+   "stale_mirror": true
+  },
+  {
+   "op": "set",
+   "key": "ssf-mov-005",
+   "value": "Dunlinhollow night barge collects bicycles with flat tyres with a surcharge for anything over forty kilos.",
+   "expect_status": "duplicate"
+  },
+  {
+   "op": "move",
+   "key": "ssf-mov-005",
+   "to_key": "ssf-dst-005",
+   "value": "Noted in the constitution appendix that the trustees amended last year.",
+   "expect_status": "duplicate",
+   "stale_mirror": true
+  },
+  {
+   "op": "set",
+   "key": "ssf-mov-006",
+   "value": "Lindenthorpe rose arbour propagates blue poppies every other morning before the bees wake.",
+   "expect_status": "duplicate"
+  },
+  {
+   "op": "move",
+   "key": "ssf-mov-006",
+   "to_key": "ssf-dst-006",
+   "value": "Copied onto microfilm reel six, viewable on the reader in the basement office.",
+   "expect_status": "duplicate"
+  },
+  {
+   "op": "set",
+   "key": "ssf-mov-007",
+   "value": "Quillgate pastry counter decorates plum dumplings for the market on the first Saturday of each month.",
+   "expect_status": "duplicate"
+  },
+  {
+   "op": "move",
+   "key": "ssf-mov-007",
+   "to_key": "ssf-dst-007",
+   "value": "Moved to the correspondence folder that the auditor reviews each quarter.",
+   "expect_status": "duplicate"
+  },
+  {
+   "op": "set",
+   "key": "ssf-orp-001",
+   "value": "Eldermere herb terrace harvests purple carrots under fleece until the last frost passes.",
+   "expect_status": "duplicate"
+  },
+  {
+   "op": "move",
+   "key": "ssf-orp-001",
+   "to_key": "ssf-gon-001",
+   "value": "Logged in spreadsheet tab Q under the column headed pending approvals.",
+   "expect_status": "duplicate",
+   "expect_to_status": "deleted",
+   "stale_mirror": true
+  },
+  {
+   "op": "delete",
+   "key": "ssf-gon-001"
+  },
+  {
+   "op": "set",
+   "key": "ssf-orp-002",
+   "value": "Rowanholt night oven proves lemon curd buns while the radio plays the shipping forecast.",
+   "expect_status": "duplicate"
+  },
+  {
+   "op": "move",
+   "key": "ssf-orp-002",
+   "to_key": "ssf-gon-002",
+   "value": "Indexed on card 88 of the yellow index; duplicates go to the shredding sack.",
+   "expect_status": "duplicate",
+   "expect_to_status": "deleted",
+   "stale_mirror": true
+  },
+  {
+   "op": "delete",
+   "key": "ssf-gon-002"
+  },
+  {
+   "op": "set",
+   "key": "ssf-orp-003",
+   "value": "Garnethollow clock vault logs meteor showers using filters stored in a velvet drawer.",
+   "expect_status": "duplicate"
+  },
+  {
+   "op": "move",
+   "key": "ssf-orp-003",
+   "to_key": "ssf-gon-003",
+   "value": "Transcribed into the minute book; the chairwoman signed it at the June meeting.",
+   "expect_status": "duplicate",
+   "expect_to_status": "deleted",
+   "stale_mirror": true
+  },
+  {
+   "op": "delete",
+   "key": "ssf-gon-003"
+  },
+  {
+   "op": "set",
+   "key": "ssf-orp-004",
+   "value": "Elderford children's corner photographs wax cylinder recordings only to members who joined before spring.",
+   "expect_status": "duplicate"
+  },
+  {
+   "op": "move",
+   "key": "ssf-orp-004",
+   "to_key": "ssf-gon-004",
+   "value": "Archived as item 311 in the accession book kept by the honorary registrar.",
+   "expect_status": "duplicate",
+   "expect_to_status": "deleted",
+   "stale_mirror": true
+  },
+  {
+   "op": "delete",
+   "key": "ssf-gon-004"
+  },
+  {
+   "op": "set",
+   "key": "ssf-orp-005",
+   "value": "Pellgate mail boat unloads boxed beehives unless the harbourmaster raises a red flag.",
+   "expect_status": "duplicate"
+  },
+  {
+   "op": "move",
+   "key": "ssf-orp-005",
+   "to_key": "ssf-gon-005",
+   "value": "Paperwork lives in the grey filing drawer next to the photocopier on level two.",
+   "expect_status": "duplicate",
+   "expect_to_status": "deleted",
+   "stale_mirror": true
+  },
+  {
+   "op": "delete",
+   "key": "ssf-gon-005"
+  },
+  {
+   "op": "set",
+   "key": "ssf-orp-006",
+   "value": "Teaselfen glasshouse waters ghost orchids under fleece until the last frost passes.",
+   "expect_status": "duplicate"
+  },
+  {
+   "op": "move",
+   "key": "ssf-orp-006",
+   "to_key": "ssf-gon-006",
+   "value": "Entry superseded by form B-7, which the clerk issues on request at the counter.",
+   "expect_status": "duplicate",
+   "expect_to_status": "deleted"
+  },
+  {
+   "op": "delete",
+   "key": "ssf-gon-006"
+  },
+  {
+   "op": "set",
+   "key": "ssf-orp-007",
+   "value": "Gorsethorpe bread van decorates cardamom knots in paper bags stamped with a heron.",
+   "expect_status": "duplicate"
+  },
+  {
+   "op": "move",
+   "key": "ssf-orp-007",
+   "to_key": "ssf-gon-007",
+   "value": "See committee minute nineteen for the replacement wording agreed at the vote.",
+   "expect_status": "duplicate",
+   "expect_to_status": "deleted"
+  },
+  {
+   "op": "delete",
+   "key": "ssf-gon-007"
+  },
+  {
+   "op": "set",
+   "key": "ssf-cfl-001",
+   "value": "Umberholt night barge unloads barrels of cider vinegar with a surcharge for anything over forty kilos.",
+   "expect_status": "conflicted"
+  },
+  {
+   "op": "set",
+   "key": "ssf-cfl-002",
+   "value": "Wickenfen night barge unloads barrels of cider vinegar with a surcharge for anything over forty kilos.",
+   "expect_status": "conflicted"
+  },
+  {
+   "op": "set",
+   "key": "ssf-cfl-003",
+   "value": "Hazelley glasshouse grafts black tomatoes facing the south wall to catch the afternoon sun.",
+   "expect_status": "conflicted"
+  },
+  {
+   "op": "set",
+   "key": "ssf-cfl-004",
+   "value": "Marrowwick glasshouse grafts black tomatoes facing the south wall to catch the afternoon sun.",
+   "expect_status": "conflicted"
+  },
+  {
+   "op": "set",
+   "key": "ssf-cfl-005",
+   "value": "Elderby bread van sells cardamom knots at four in the morning before the street lamps go out.",
+   "expect_status": "conflicted"
+  },
+  {
+   "op": "set",
+   "key": "ssf-cfl-006",
+   "value": "Ospreymere bread van sells cardamom knots at four in the morning before the street lamps go out.",
+   "expect_status": "conflicted"
+  },
+  {
+   "op": "set",
+   "key": "ssf-sup-001",
+   "value": "Kestrelholt biscuit tin shop decorates plum dumplings until the queue reaches the post office.",
+   "session_id": "ssf-s1",
+   "expect_status": "superseded"
+  },
+  {
+   "op": "set",
+   "key": "ssf-sup-001",
+   "value": "Kestrelholt biscuit tin shop decorates plum dumplings while the radio plays the shipping forecast.",
+   "session_id": "ssf-s2",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-sup-002",
+   "value": "Gorsestead plate archive logs aurora curtains while students take turns at the eyepiece.",
+   "session_id": "ssf-s1",
+   "expect_status": "superseded"
+  },
+  {
+   "op": "set",
+   "key": "ssf-sup-002",
+   "value": "Gorsestead plate archive logs aurora curtains from a hilltop above the reservoir.",
+   "session_id": "ssf-s2",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-sup-003",
+   "value": "Nettlegate bindery keeps knitting pattern folios after the volunteers finish their Thursday shift.",
+   "session_id": "ssf-s1",
+   "expect_status": "superseded"
+  },
+  {
+   "op": "set",
+   "key": "ssf-sup-003",
+   "value": "Nettlegate bindery keeps knitting pattern folios in acid-free boxes labelled by decade.",
+   "session_id": "ssf-s2",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-sup-004",
+   "value": "Wrenmere harbour tug carries spare engine pistons through the narrow channel past the lighthouse.",
+   "session_id": "ssf-s1",
+   "expect_status": "superseded"
+  },
+  {
+   "op": "set",
+   "key": "ssf-sup-004",
+   "value": "Wrenmere harbour tug carries spare engine pistons with a surcharge for anything over forty kilos.",
+   "session_id": "ssf-s2",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-sup-005",
+   "value": "Juniperhollow potting shed harvests black tomatoes under fleece until the last frost passes.",
+   "session_id": "ssf-s1",
+   "expect_status": "superseded"
+  },
+  {
+   "op": "set",
+   "key": "ssf-sup-005",
+   "value": "Juniperhollow potting shed harvests black tomatoes beside a row of marigolds that keeps aphids away.",
+   "session_id": "ssf-s2",
+   "expect_status": "active"
+  },
+  {
+   "op": "set",
+   "key": "ssf-pro-001",
+   "value": "Thistlehollow plate archive logs variable stars through a mirror ground by hand in the old workshop.",
+   "proposed": true,
+   "expect_status": "proposed"
+  },
+  {
+   "op": "set",
+   "key": "ssf-pro-002",
+   "value": "Alderley bindery returns glass lantern slides beside the radiator that hums all winter.",
+   "proposed": true,
+   "expect_status": "proposed"
+  },
+  {
+   "op": "set",
+   "key": "ssf-pro-003",
+   "value": "Ospreystead river taxi collects bundles of willow rods through the narrow channel past the lighthouse.",
+   "proposed": true,
+   "expect_status": "proposed"
+  },
+  {
+   "op": "set",
+   "key": "ssf-pro-004",
+   "value": "Elderthorpe kitchen plot grows purple carrots every other morning before the bees wake.",
+   "proposed": true,
+   "expect_status": "proposed"
+  },
+  {
+   "op": "set",
+   "key": "ssf-pro-005",
+   "value": "Birchwick cake stall decorates walnut scones in paper bags stamped with a heron.",
+   "proposed": true,
+   "expect_status": "proposed"
+  }
+ ]
+}

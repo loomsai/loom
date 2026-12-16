@@ -14,6 +14,7 @@ from server.memory.app.ask.prompts import (
     _CHAIN_NOTE,
     _COUNT_SYSTEM,
     _COUNT_SYSTEM_RULES,
+    _DEFINITIONS_NOTE,
     _INFERENCE_NOTE,
     _KNOWLEDGE_NOTE,
     _OPTIONS_SYSTEM,
@@ -57,6 +58,7 @@ from server.memory.app.ask.state import (
     _SYNTH_CALLS,
 )
 from server.memory.domain import ask_attribution as _attr
+from server.memory.domain.ask_definitions import holds_definitions_of_one_name, other_claims
 
 logger = logging.getLogger(__name__)
 
@@ -171,10 +173,14 @@ def _context_notes(
     # The code plane's PR record outranks a memory's state claim.
     if _has_pr_record(memories):
         _notes.append(f" {_PR_RECORD_NOTE}")
-    # The later-dated position is the current one.
+    # The later-dated position is the current one, except between definitions of one
+    # name, where no date decides.
     from server.settings import settings as _sup_settings
 
-    if int(_sup_settings.memory_ask_identifier_inject_recent) > 0 and is_latest_word_question(
+    definitions = holds_definitions_of_one_name(memories)
+    if definitions:
+        _notes.append(f" {_DEFINITIONS_NOTE}")
+    elif int(_sup_settings.memory_ask_identifier_inject_recent) > 0 and is_latest_word_question(
         question
     ):
         _notes.append(f" {_SUPERSESSION_NOTE}")
@@ -222,8 +228,11 @@ def _context_notes(
             "changed' questions, and state dates explicitly."
         )
     elif order_mode == "reverse_chronological":
+        # Between definitions of one name the order is stated and decides nothing.
         _notes.append(
-            " The memories are listed NEWEST FIRST; the first entries are the current state."
+            " The memories are listed NEWEST FIRST."
+            if definitions
+            else " The memories are listed NEWEST FIRST; the first entries are the current state."
         )
     # A relative time expression the grammar resolved ("two months ago" ->
     # 2023-01-10) is told to the reader as an absolute date: the memories are
@@ -725,6 +734,15 @@ def _reconcile_option_letters(text: str, question: str) -> str:
     return rp.text
 
 
+def _rendered_keys(memories: list[Any]) -> list[str]:
+    """The keys of every row whose text a window of `memories` prints: its rows, and
+    the other claims printed under its definitions."""
+    return [
+        *_keys_of(memories),
+        *(other.memory_key for m in memories for other in other_claims(m)),
+    ]
+
+
 def _publish_window_keys(memories: list[Any]) -> list[Any]:
     """Every cached provider call of this ask (judge, selector,
     cheap and strong synthesis) stores the keys of the window it could have
@@ -732,7 +750,7 @@ def _publish_window_keys(memories: list[Any]) -> list[Any]:
     the pool unchanged so the caller's assignment stays one line."""
     from server.llm.cache import set_window_keys
 
-    set_window_keys(_keys_of(memories))
+    set_window_keys(_rendered_keys(memories))
     return memories
 
 
@@ -741,4 +759,4 @@ def _window_keys_scope(memories: list[Any]) -> Any:
     keys it rendered — the block and the memories opened past it."""
     from server.llm.cache import window_keys_scope
 
-    return window_keys_scope(_keys_of(memories))
+    return window_keys_scope(_rendered_keys(memories))

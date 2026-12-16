@@ -75,10 +75,10 @@ def test_actual_attach_owner_preserves_first_error_through_abort(owner, first_ki
             async def operation():
                 try:
                     if owner == 'native':
-                        result = await cell_control._captured(
+                        result = await cell_control.captured(
                             lambda: owned.call(work, total_s=1)
                         )
-                        if isinstance(result, cell_control._Fatal): raise result.error
+                        if isinstance(result, cell_control.Fatal): raise result.error
                     else:
                         await apg.supervise(Conn(), work(), end=end)
                 except BaseException as error:

@@ -36,6 +36,7 @@ from urllib.parse import urlencode
 
 from server.cli._client import (
     DEFAULT_BASE_URL,
+    REASON_NOT_SHOWN,
     default_base_url,
     get_json,
     jwt_claims,
@@ -43,6 +44,7 @@ from server.cli._client import (
     post_op,
     refused_for_agent,
     resolve_token,
+    server_shown,
 )
 from server.core.paths import REPO_ROOT
 
@@ -77,7 +79,10 @@ def _explain_http(op: str, status: int, body: dict[str, Any], base_url: str) -> 
         detail = detail.get("message") or json.dumps(detail)
     detail = str(detail)[:300]
     if status == 0:
-        return f"{op}: cannot reach {base_url} ({detail}) — is the stack up? `loom up` boots it."
+        shown = server_shown(base_url)
+        # A transport's reason is given only beside an address shown as given.
+        reason = detail if shown == base_url else REASON_NOT_SHOWN
+        return f"{op}: cannot reach {shown} ({reason}) — is the stack up? `loom up` boots it."
     if status == 401:
         return (
             f"{op}: HTTP 401 — this server wants a token. Set LOOM_API_KEY or save one to "
@@ -312,7 +317,7 @@ def _cmd_demo(args: argparse.Namespace) -> int:
     path = path.resolve()
 
     print(
-        f"→ {base_url}  org={org} namespace={namespace} token={token_from} "
+        f"→ {server_shown(base_url)}  org={org} namespace={namespace} token={token_from} "
         f"llm={'fake' if fake_llm else str(health.get('llm_model') or 'real')}"
     )
     source_uri, out, err = ingest_file(

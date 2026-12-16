@@ -1,5 +1,7 @@
 """Duplicate and supersession reads over loom.memory — clusters, pairs,
 orphans, canonicals and successors — and the in-place duplicate-tag clear.
+Under Postgres the canonicals, successors and live ids a read names come from the heads
+(`loom.memory_current`), each read filtered as its ClickHouse statement is.
 """
 
 from __future__ import annotations
@@ -9,9 +11,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from server.core import pg
+from server.core.hashing import hash_text
 from server.core.repo_base import _CHClient, _default_client, query_all_sliced
 from server.identity.domain.read_scope import WHOLE_NAMESPACE, ReadFilters, scope_and
 from server.memory.domain.search_types import RowKey
+from server.memory.store import pg_memory
 from server.memory.store.embeddings import mirror_status_to_embeddings
 from server.memory.store.lifecycle import insert_versions_over_heads
 from server.memory.store.reads import get_by_id
@@ -119,6 +124,7 @@ class CanonicalRow:
     valid_at: str
     agent: str = ""
     sensitivity: str = ""
+    content_sha256: str = ""
 
     @classmethod
     def from_row(cls, r: Mapping[str, Any]) -> CanonicalRow:
@@ -137,6 +143,7 @@ class CanonicalRow:
             valid_at=_s(r, "valid_at"),
             agent=_s(r, "agent"),
             sensitivity=_s(r, "sensitivity"),
+            content_sha256=hash_text(r.get("content_sha256")),
         )
 
 
@@ -353,9 +360,9 @@ async def status_by_rows(
     from its own row. The pooled rows only, a slice of them per statement.
 
     Never with sequential consistency, even inside a read-your-writes scope
-    (one opens for a namespace this process wrote moments ago): under it the
-    statement fetches fresh parts from object storage on every call (p50 72 /
-    p90 429 ms against 13 ms without). A row whose duplicate verdict landed a
+    (one opens for a namespace written moments ago): under it the statement
+    fetches fresh parts from object storage on every call (p50 72 / p90 429 ms
+    against 13 ms without). A row whose duplicate verdict landed a
     moment ago is served once more at worst; its own mirror row already
     carries the status.
 
@@ -399,20 +406,24 @@ async def canonical_rows_by_ids(
     the canonical that answers for a hidden duplicate.
     Returns nothing for an id whose row is gone or no longer active, so the
     caller drops the duplicate without a substitute. Malformed ids are
-    skipped rather than bound. A canonical outside `scope` is not returned:
-    to this read it is gone."""
+    skipped rather than bound, and the rest go a form field of ids a statement. A
+    canonical outside `scope` is not returned: to this read it is gone."""
     ids = _uuid_strings(memory_ids)
     nss = sorted({str(n) for n in namespaces if n})
     if not ids or not nss:
         return []
+    if pg.enabled():
+        heads = await pg_memory.active_heads_by_ids(org, nss, ids, scope=scope)
+        return [_canonical_row(h) for h in heads]
     ch = ch or _default_client()
     params: dict[str, Any] = {"org": org, "nss": nss, "ids": ids}
     in_scope = scope_and(scope, params)
-    rows = await ch.query_all(
+    rows = await query_all_sliced(
+        ch,
         f"""
         SELECT namespace, toString(memory_id) AS canonical_id, memory_key, memory_type,
                value, tags, version, agent, session_id, user_id, source_class, sensitivity,
-               toString(created_at) AS created_at,
+               content_sha256, toString(created_at) AS created_at,
                toString(coalesce(valid_at, toDateTime(0))) AS valid_at
         FROM loom.memory FINAL
         WHERE org = {{org:String}}
@@ -424,9 +435,23 @@ async def canonical_rows_by_ids(
         LIMIT 1 BY namespace, memory_id
         SETTINGS select_sequential_consistency = 0
         """,
-        params=params,
+        params,
+        "ids",
     )
     return [CanonicalRow.from_row(r) for r in rows]
+
+
+def _canonical_row(head: Mapping[str, Any]) -> CanonicalRow:
+    """A head as a `CanonicalRow`. A missing `valid_at` stays '': the substitute serves ''
+    for ClickHouse's epoch too (`served_duplicates`)."""
+    return CanonicalRow.from_row(
+        {
+            **head,
+            "canonical_id": str(head["memory_id"]),
+            "created_at": str(head["created_at"]),
+            "valid_at": str(head["valid_at"] or ""),
+        }
+    )
 
 
 async def live_ids_in_scope(
@@ -444,6 +469,8 @@ async def live_ids_in_scope(
     nss = sorted({str(n) for n in namespaces if n})
     if not ids or not nss:
         return set()
+    if pg.enabled():
+        return {mid for _, mid in await pg_memory.keys_by_ids(org, nss, ids, scope=scope)}
     ch = ch or _default_client()
     params: dict[str, Any] = {"org": org, "nss": nss, "ids": ids}
     in_scope = scope_and(scope, params)
@@ -477,6 +504,8 @@ async def superseded_successors(
     wanted = sorted({r for r in rows if r.memory_key})
     if not wanted:
         return []
+    if pg.enabled():
+        return await _successors_from_heads(org, wanted, scope)
     ch = ch or _default_client()
     params: dict[str, Any] = {
         "org": org,
@@ -514,6 +543,31 @@ async def superseded_successors(
         "rows",
     )
     return [SupersededSuccessor.from_row(r) for r in found]
+
+
+async def _successors_from_heads(
+    org: str, rows: list[RowKey], scope: ReadFilters
+) -> list[SupersededSuccessor]:
+    """`superseded_successors` from the heads: the pooled rows' heads by key, then the
+    successors' keys by id, both inside `scope`. `superseded_at` becomes the string
+    ClickHouse's toString writes, as the ClickHouse read returns it."""
+    old = await pg_memory.superseded_heads(org, rows, scope=scope)
+    successors = await pg_memory.keys_by_ids(
+        org,
+        sorted({h["namespace"] for h in old}),
+        _uuid_strings([h["superseded_by"] for h in old]),
+        scope=scope,
+    )
+    return [
+        SupersededSuccessor.from_row(
+            {
+                **h,
+                "superseded_at": str(h["superseded_at"]),
+                "successor_key": successors.get((h["namespace"], h["superseded_by"]), ""),
+            }
+        )
+        for h in old
+    ]
 
 
 async def find_duplicate_pairs(

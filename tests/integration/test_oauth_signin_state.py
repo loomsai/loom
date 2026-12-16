@@ -9,6 +9,7 @@ import re
 import secrets
 import time
 import uuid
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -16,7 +17,15 @@ import pytest
 from fastapi import FastAPI
 
 from server.auth import claims, device, oauth
-from server.auth.oauth_store import ClickHouseStore, CodeReplayed, Device, Grant, token_id
+from server.auth.oauth_store import (
+    ClickHouseStore,
+    CodeReplayed,
+    Device,
+    FamilyEnd,
+    Grant,
+    SessionEnded,
+    token_id,
+)
 from tests.integration._resources import unique_org
 
 pytestmark = pytest.mark.asyncio
@@ -136,6 +145,22 @@ async def test_a_refresh_token_put_back_after_a_failure_works_again(store: Any) 
     grant = await store.take_refresh(token, "loom-cli")
     await store.save_refresh(token, grant)  # Loom failed after spending it
     assert await store.take_refresh(token, "loom-cli") is not None
+
+
+async def test_an_admit_refusal_leaves_the_session_key_unspent(store: Any) -> None:
+    token = secrets.token_urlsafe(32)
+    grant = _grant("loom-cli")
+    await store.save_refresh(token, grant)
+    key = f"family:{grant['family']}"
+    before = await store._get(key)
+
+    async def suspended(g: Grant) -> None:
+        raise oauth.OrgSuspendedGrantError(g["org"])
+
+    with pytest.raises(oauth.OrgSuspendedGrantError):
+        await store.take_refresh(token, "loom-cli", suspended)
+    assert await store._get(key) == before
+    assert await store.take_refresh(token, "loom-cli") is not None  # still the session's
 
 
 async def test_a_code_presented_five_times_at_once_is_spent_once(store: Any) -> None:
@@ -303,6 +328,107 @@ async def test_a_session_another_process_ended_reads_as_ended(
         await _delete("DELETE FROM loom.revoked_tokens WHERE jti = {v:String}", family)
 
 
+async def _end(store: Any, grant: Grant) -> FamilyEnd:
+    return await store.end_family(grant["family"], grant["exp"], grant["exp"] + 60)
+
+
+async def test_enders_at_once_end_the_key_once_and_the_current_token_reads_it(
+    store: Any,
+) -> None:
+    grant, token = _grant("loom-cli"), secrets.token_urlsafe(32)
+    await store.save_refresh(token, grant)
+    ends = await _all(*(_end(store, grant) for _ in range(5)))
+    assert all(isinstance(e, FamilyEnd) for e in ends), ends
+    assert sorted(e.by_this_call for e in ends) == [False] * 4 + [True]
+    assert len({e.at for e in ends}) == 1  # every ender reports the one end
+    with pytest.raises(SessionEnded) as ended:
+        await store.take_refresh(token, "loom-cli")
+    assert ended.value.ended_at == ends[0].at
+
+
+async def test_an_ender_whose_read_was_stale_finds_the_first_end(
+    store: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    grant = _grant("loom-cli")
+    await store.save_refresh(secrets.token_urlsafe(32), grant)
+    key = f"family:{grant['family']}"
+    before = await store._get(key)
+    first = await _end(store, grant)
+    real, reads = store._get, iter([before])
+
+    async def stale_once(k: str) -> str | None:
+        return next(reads, None) or await real(k)
+
+    monkeypatch.setattr(store, "_get", stale_once)  # its update then matches no row
+    assert await _end(store, grant) == FamilyEnd(first.at, by_this_call=False)
+
+
+async def test_a_key_read_as_absent_is_found_by_the_insert_and_ended(
+    store: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    grant, token = _grant("loom-cli"), secrets.token_urlsafe(32)
+    await store.save_refresh(token, grant)
+    real, lagged = store._get, []
+
+    async def lagging_once(k: str) -> str | None:
+        if not lagged:
+            lagged.append(k)
+            return None  # a Keeper replica that has not seen the key yet
+        return await real(k)
+
+    monkeypatch.setattr(store, "_get", lagging_once)  # the strict insert meets "Node exists"
+    assert (await _end(store, grant)).by_this_call
+    value = await real(f"family:{grant['family']}")
+    assert value is not None and value.startswith("1:ended:")  # past generation 0
+    with pytest.raises(SessionEnded):
+        await store.take_refresh(token, "loom-cli")
+
+
+async def test_the_ended_sessions_among_many_keys_are_read_at_once(store: Any) -> None:
+    live, ended = _grant("loom-cli"), _grant("loom-cli")
+    await store.save_refresh(secrets.token_urlsafe(32), live)
+    await store.save_refresh(secrets.token_urlsafe(32), ended)
+    await _end(store, ended)
+    families = [live["family"], ended["family"], uuid.uuid4().hex]
+    assert await store.ended_families(families) == {ended["family"]}
+
+
+async def test_a_first_issue_after_its_key_was_created_ended_saves_nothing(store: Any) -> None:
+    grant = _grant("loom-mcp")
+    assert (await _end(store, grant)).by_this_call  # a replayed code, before the first save
+    with pytest.raises(SessionEnded):
+        await store.save_refresh(secrets.token_urlsafe(32), grant)
+
+
+async def test_a_refresh_whose_key_ended_while_spending_saves_nothing(store: Any) -> None:
+    old, new = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+    await store.save_refresh(old, _grant("loom-cli"))
+    grant = await store.take_refresh(old, "loom-cli")  # the key holds the spend
+    assert (await _end(store, grant)).by_this_call  # a logout meanwhile
+    with pytest.raises(SessionEnded):
+        await store.save_refresh(new, {**grant, "generation": grant["generation"] + 1})
+    with pytest.raises(SessionEnded):  # the spent token is still the current one
+        await store.take_refresh(old, "loom-cli")
+
+
+async def test_past_its_rows_window_an_ended_session_stays_refused(store: Any) -> None:
+    from server.core.ch import get_client
+
+    grant, token = _grant("loom-cli"), secrets.token_urlsafe(32)
+    await store.save_refresh(token, grant)
+    await _end(store, grant)
+    key = f"family:{grant['family']}"
+    held = await store._get(key)
+    generation, _, at, nonce = held.split(":")
+    long_ago = f"{generation}:ended:{int(at) - oauth._session_row_s()}:{nonce}"
+    assert await claims.swap(get_client(), key, held, long_ago, grant["exp"]) == long_ago
+    with pytest.raises(SessionEnded) as ended:
+        await store.take_refresh(token, "loom-cli")
+    refused = await oauth._refuse_ended_session(ended.value)
+    assert refused.error == "invalid_grant"
+    assert not await store.revocation_stored(grant["family"])  # the key answered alone
+
+
 async def test_the_sweep_worker_drops_keys_once_their_credential_expired(store: Any) -> None:
     import importlib
 
@@ -318,6 +444,212 @@ async def test_the_sweep_worker_drops_keys_once_their_credential_expired(store: 
     await sweep()
     assert await claims.get(ch, old) is None
     assert await claims.get(ch, fresh) == "y"
+
+
+class _OwnTable:
+    """The ClickHouse client, with loom.oauth_signin_state replaced by a table of the test's."""
+
+    def __init__(self, ch: Any, table: str) -> None:
+        self._ch, self._table = ch, table
+
+    def _sql(self, sql: str) -> str:
+        return sql.replace("loom.oauth_signin_state", self._table)
+
+    async def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+        return await self._ch.execute(self._sql(sql), *args, **kwargs)
+
+    async def query_one(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+        return await self._ch.query_one(self._sql(sql), *args, **kwargs)
+
+    async def query_all(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+        return await self._ch.query_all(self._sql(sql), *args, **kwargs)
+
+
+async def _sweep_table(ch: Any, name: str, expired: int, fresh: int) -> None:
+    """A sign-in state table of the test's own, at a Keeper path of its own, holding
+    `expired` keys past their expiry (`old:<i>`) and `fresh` ones (`new:<i>`)."""
+    await ch.execute(
+        f"CREATE TABLE loom.{name} (claim_key String, value String, expires_at UInt32) "
+        f"ENGINE = KeeperMap('/loom/tests/{name}', 2000) PRIMARY KEY claim_key"
+    )
+    now = int(time.time())
+    await ch.execute(
+        f"INSERT INTO loom.{name} SELECT concat('old:', toString(number)), 'x', "
+        f"{now - 60} FROM numbers({expired})"
+    )
+    await ch.execute(
+        f"INSERT INTO loom.{name} SELECT concat('new:', toString(number)), 'y', "
+        f"{now + 600} FROM numbers({fresh})"
+    )
+
+
+async def _sweep_statements(ch: Any, name: str, tag: str) -> list[dict[str, Any]]:
+    """The sweep's statements on loom.<name>, oldest first, from system.query_log."""
+    await ch.execute("SYSTEM FLUSH LOGS query_log")
+    return await ch.query_all(
+        "SELECT query_kind, query, ProfileEvents['ZooKeeperList'] AS lists, "
+        "Settings['max_execution_time'] AS max_s FROM system.query_log "
+        "WHERE type = 'QueryFinish' AND startsWith(log_comment, {tag:String}) "
+        "AND position(query, {t:String}) > 0 AND query NOT LIKE 'INSERT%' "
+        "ORDER BY event_time_microseconds",
+        {"tag": tag, "t": f"loom.{name}"},
+    )
+
+
+async def test_the_sweep_deletes_every_expired_key_with_point_deletes(store: Any) -> None:
+    """One round reads the expired keys and deletes them 500 to a statement; each
+    DELETE reaches its keys as point reads, with no list of the table."""
+    from server.core.ch import get_client, query_tag
+
+    ch, name = get_client(), f"signin_sweep_{uuid.uuid4().hex[:12]}"
+    await _sweep_table(ch, name, expired=1201, fresh=3)
+    tag = f"test.signin_sweep.{name}"
+    try:
+        with query_tag(tag):
+            done = await claims.sweep_keys(
+                _OwnTable(ch, f"loom.{name}"), stop_at=time.monotonic() + 450
+            )
+        assert done == claims.Swept(
+            expired_seen=1201, batches_deleted=3, batches_voided=0, reads=1, stopped_short=0
+        )
+        rows = await ch.query_all(f"SELECT claim_key FROM loom.{name} ORDER BY claim_key")
+        assert [r["claim_key"] for r in rows] == ["new:0", "new:1", "new:2"]
+        log = await _sweep_statements(ch, name, tag)
+        assert [r["query_kind"] for r in log] == ["Select", "Alter", "Alter", "Alter"]
+        assert log[0]["max_s"] == "300"
+        assert [int(r["lists"]) for r in log[1:]] == [0, 0, 0]
+    finally:
+        await ch.execute(f"DROP TABLE IF EXISTS loom.{name} SYNC")
+
+
+async def test_the_sweep_rounds_reach_every_expired_key_on_keeper(
+    store: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server.core.ch import get_client, query_tag
+
+    monkeypatch.setattr(claims, "_KEYS_PER_ROUND", 600)
+    ch, name = get_client(), f"signin_rounds_{uuid.uuid4().hex[:12]}"
+    await _sweep_table(ch, name, expired=1201, fresh=3)
+    tag = f"test.signin_sweep.{name}"
+    try:
+        with query_tag(tag):
+            done = await claims.sweep_keys(
+                _OwnTable(ch, f"loom.{name}"), stop_at=time.monotonic() + 450
+            )
+        assert done == claims.Swept(
+            expired_seen=1201, batches_deleted=5, batches_voided=0, reads=3, stopped_short=0
+        )
+        row = await ch.query_one(
+            f"SELECT count() AS n FROM loom.{name} WHERE expires_at < toUInt32(now())"
+        )
+        assert row is not None and int(row["n"]) == 0
+        row = await ch.query_one(f"SELECT count() AS n FROM loom.{name}")
+        assert row is not None and int(row["n"]) == 3
+        log = await _sweep_statements(ch, name, tag)
+        kinds = [r["query_kind"] for r in log]
+        assert kinds == ["Select", "Alter", "Alter", "Select", "Alter", "Alter", "Select", "Alter"]
+        assert [int(r["lists"]) for r in log if r["query_kind"] == "Select"] == [1, 1, 1]
+        assert [int(r["lists"]) for r in log if r["query_kind"] == "Alter"] == [0] * 5
+    finally:
+        await ch.execute(f"DROP TABLE IF EXISTS loom.{name} SYNC")
+
+
+class _RenewsAfterRead(_OwnTable):
+    """Renews a key of the second batch once the sweep's read has returned it, as a
+    sign-in would."""
+
+    renewed = ""
+
+    async def query_all(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+        rows = await super().query_all(sql, *args, **kwargs)
+        self.renewed = str(rows[700]["claim_key"])
+        assert await claims.swap(self, self.renewed, "x", "renewed", int(time.time()) + 600)
+        return rows
+
+
+async def test_a_key_renewed_after_the_sweep_read_it_stays(store: Any) -> None:
+    """Each batch's DELETE checks the expiry again: a key renewed between the round's
+    read and its batch is not deleted."""
+    from server.core.ch import get_client
+
+    ch, name = get_client(), f"signin_renew_{uuid.uuid4().hex[:12]}"
+    await _sweep_table(ch, name, expired=1201, fresh=0)
+    own = _RenewsAfterRead(ch, f"loom.{name}")
+    try:
+        done = await claims.sweep_keys(own, stop_at=time.monotonic() + 450)
+        assert (done.expired_seen, done.batches_voided) == (1201, 0)
+        rows = await ch.query_all(f"SELECT claim_key, value FROM loom.{name}")
+        assert [(r["claim_key"], r["value"]) for r in rows] == [(own.renewed, "renewed")]
+    finally:
+        await ch.execute(f"DROP TABLE IF EXISTS loom.{name} SYNC")
+
+
+async def test_at_the_key_limit_a_new_key_is_refused_and_a_session_key_still_moves(
+    store: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The limit docs/operations/sso.md states: a sign-in that needs a new key
+    fails and health says so, while a refresh moves its session's key in place."""
+    from server.core.ch import get_client
+
+    ch, name = get_client(), f"signin_limit_{uuid.uuid4().hex[:12]}"
+    await ch.execute(
+        f"CREATE TABLE loom.{name} (claim_key String, value String, expires_at UInt32) "
+        f"ENGINE = KeeperMap('/loom/tests/{name}', 3) PRIMARY KEY claim_key"
+    )
+    monkeypatch.setattr(claims, "_full_at", None)
+    own, exp = _OwnTable(ch, f"loom.{name}"), int(time.time()) + 600
+    try:
+        for i in range(3):
+            assert await claims.swap(own, f"family:{i}", None, f"v{i}", exp) == f"v{i}"
+        with pytest.raises(claims.Busy) as refused:
+            await claims.swap(own, "family:3", None, "v3", exp)
+        assert "LIMIT_EXCEEDED" in str(refused.value.__cause__)
+        assert claims.keeper_full()
+        assert await claims.swap(own, "family:0", "v0", "v0-next", exp) == "v0-next"
+    finally:
+        await ch.execute(f"DROP TABLE IF EXISTS loom.{name} SYNC")
+
+
+def _key_limit_migration(name: str) -> str:
+    """Migration 181's statement, on table loom.<name> at a Keeper path of the test's."""
+    path = Path(__file__).resolve().parents[2] / "schemas" / "migrations"
+    sql = (path / "181_oauth_signin_state_key_limit.sql").read_text().split(";")[0]
+    sql = sql.replace("'/loom/oauth_signin_state'", f"'/loom/tests/{name}'")
+    return sql.replace("loom.oauth_signin_state", f"loom.{name}")
+
+
+async def test_the_key_limit_migration_keeps_every_key_and_raises_the_limit(store: Any) -> None:
+    """Migration 181 replaces the table to raise its key limit: run on a full table
+    of the test's own, it keeps the keys and takes new ones."""
+    from server.core.ch import get_client
+
+    ch, name = get_client(), f"signin_raise_{uuid.uuid4().hex[:12]}"
+    own = _OwnTable(ch, f"loom.{name}")
+    await ch.execute(
+        f"CREATE TABLE loom.{name} (claim_key String, value String, expires_at UInt32) "
+        f"ENGINE = KeeperMap('/loom/tests/{name}', 3) PRIMARY KEY claim_key"
+    )
+    exp = int(time.time()) + 600
+    try:
+        for i in range(3):
+            assert await claims.swap(own, f"family:{i}", None, f"v{i}", exp) == f"v{i}"
+        await ch.execute(_key_limit_migration(name))
+        assert await claims.get(own, "family:0") == "v0"
+        assert await claims.swap(own, "family:3", None, "v3", exp) == "v3"
+        row = await ch.query_one(f"SELECT count() AS n FROM loom.{name}")
+        assert row is not None and int(row["n"]) == 4
+    finally:
+        await ch.execute(f"DROP TABLE IF EXISTS loom.{name} SYNC")
+
+
+async def test_the_migrated_table_carries_the_raised_key_limit(store: Any) -> None:
+    from server.core.ch import get_client
+
+    row = await get_client().query_one(
+        "SELECT engine_full FROM system.tables "
+        "WHERE database = currentDatabase() AND name = 'oauth_signin_state'"
+    )
+    assert row is not None and ", 2000000) PRIMARY KEY claim_key" in str(row["engine_full"])
 
 
 async def test_a_grant_put_back_wins_over_one_a_replica_ahead_wrote(store: Any) -> None:
@@ -345,7 +677,7 @@ async def test_a_grant_put_back_wins_over_one_a_replica_ahead_wrote(store: Any) 
     }
     await get_client().insert("loom.oauth_state", [row])
     await store._save_refresh_grant(rid, {**grant, "upstream_refresh": "rotated-upstream"})
-    kept = await store._refresh_grant(rid)
+    kept = await store.refresh_grant(rid)
     assert kept is not None and kept["upstream_refresh"] == "rotated-upstream"
 
 

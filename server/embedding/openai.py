@@ -6,6 +6,7 @@ from typing import Any, ClassVar
 
 from server.clients._http import get_model_client as _http_client
 from server.clients._http_errors import raise_for_status_with_detail as _raise_for_status
+from server.clients._retry import unavailable_after_retries
 from server.core.provider_keys import provider_key
 from server.embedding._cache import cached_embed, last_tier
 from server.embedding._provider import (
@@ -27,7 +28,9 @@ __all__ = ["EmbedderInputTooLarge", "OpenAIEmbedder"]
 
 # OpenAI's documented input cap for text-embedding-3-*. Tokens, not chars.
 _MAX_INPUT_TOKENS = 8191
-_OPENAI_BATCH_LIMIT = 100
+_OPENAI_BATCH_LIMIT = 2000  # not a setting: OpenAI refuses a request of more than 2,048 inputs
+# Counted by `check_size`'s bound, never by the estimate: a request over it is refused whole.
+_MAX_REQUEST_TOKENS = 300_000  # not a setting: OpenAI refuses a request of more tokens
 _HEALTH = "openai:embeddings"
 
 
@@ -45,7 +48,28 @@ def _report_billed(model: str, data: dict[str, Any]) -> int:
         return 0
 
 
+def _requests(misses: list[tuple[int, str]]) -> list[list[tuple[int, str]]]:
+    """`misses` cut into requests of at most `_OPENAI_BATCH_LIMIT` inputs and
+    `_MAX_REQUEST_TOKENS` tokens. Every input is size-checked first, so an oversized
+    one fails the call before any request can leave partial embeddings behind it."""
+    requests: list[list[tuple[int, str]]] = []
+    request: list[tuple[int, str]] = []
+    tokens = 0
+    for miss in misses:
+        n = check_size(miss[1], _MAX_INPUT_TOKENS, "OpenAI text-embedding-3")
+        if request and (len(request) == _OPENAI_BATCH_LIMIT or tokens + n > _MAX_REQUEST_TOKENS):
+            requests.append(request)
+            request, tokens = [], 0
+        request.append(miss)
+        tokens += n
+    if request:
+        requests.append(request)
+    return requests
+
+
 class OpenAIEmbedder:
+    # The module that reports this client's usage (usage meter).
+    usage_reporter: ClassVar[str] = "server.embedding.openai"
     # The most tokens one input may hold; a longer one is refused before the call.
     max_input_tokens: ClassVar[int] = _MAX_INPUT_TOKENS
     DEFAULT_DIMS: ClassVar[dict[str, int]] = {
@@ -110,7 +134,7 @@ class OpenAIEmbedder:
         # is the caller's to fix, not a provider failure for /v1/health to report.
         who = await customer.require()
         check_size(text, _MAX_INPUT_TOKENS, "OpenAI text-embedding-3")
-        with recording(_HEALTH):
+        with unavailable_after_retries("openai", self.model_name), recording(_HEALTH):
             return await self._embed_one_raw_inner(text, who)
 
     async def _embed_one_raw_inner(self, text: str, who: customer.Customer) -> list[float]:
@@ -155,17 +179,12 @@ class OpenAIEmbedder:
 
     async def _embed_many_raw(self, texts: list[str]) -> tuple[list[list[float]], int, list[str]]:
         """`(vectors in input order, billed_tokens, cache_hit_texts)`; misses go
-        to the API `_OPENAI_BATCH_LIMIT` at a time."""
+        to the API in `_requests`, one after another."""
         who = await customer.require()  # before the cache: a hit must not hide a missed path
         results, misses, hits = split_cached(self.model_name, texts)
         billed = 0
-        for start in range(0, len(misses), _OPENAI_BATCH_LIMIT):
-            batch = misses[start : start + _OPENAI_BATCH_LIMIT]
-            # Reject the whole batch before any request, so one oversized
-            # input cannot leave partial embeddings behind a 400.
-            for _, text in batch:
-                check_size(text, _MAX_INPUT_TOKENS, "OpenAI text-embedding-3")
-            with recording(_HEALTH):
+        for batch in _requests(misses):
+            with unavailable_after_retries("openai", self.model_name), recording(_HEALTH):
                 async for attempt in retrying():
                     with attempt:
                         data = await self._post(self._payload([t for _, t in batch]), who)

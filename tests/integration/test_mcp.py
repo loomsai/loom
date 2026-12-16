@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
+import re
 import sys
 import uuid
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
 
 from tests.integration._eventually import eventually
+from tests.integration._resources import past_rate_limit, unique_org
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "sdk" / "python"))
@@ -95,9 +100,8 @@ async def test_tools_list_returns_all_operations(control_plane_url: str) -> None
     assert {"loom_memory_get", "loom_memory_set", "loom_activate", "loom_search"} <= names
     assert "loom_blacklist_add" in names
     assert "loom_knowledge_search" not in names  # use loom_search
-    # Pin is the standing-memory verb an agent controls; it is
-    # in core, with the WHEN NOT pointing at memory.set.
-    assert "loom_memory_pin" in names
+    # A standing fact is memory.set with `pinned`; pin and lock run through loom_op.
+    assert not {"loom_memory_pin", "loom_memory_lock"} & names
 
     for tool in tools:
         assert "inputSchema" in tool
@@ -181,26 +185,39 @@ async def test_tools_call_unknown_tool(control_plane_url: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_tools_call_invalid_arguments(control_plane_url: str) -> None:
-    """Missing required fields → a tool result with isError whose text names
-    the fields, so the model reads them (a -32602 frame's data never
-    reaches it)."""
+@pytest.mark.parametrize(
+    ("arguments", "has_example"),
+    [
+        pytest.param({}, True, id="bearer-scope"),
+        pytest.param({"org": "test"}, False, id="explicit-scope"),
+    ],
+)
+async def test_tools_call_invalid_arguments(
+    control_plane_url: str, arguments: dict[str, str], has_example: bool
+) -> None:
+    """Missing fields yield a tool error. Retry templates rely on bearer scope."""
     resp = await _rpc(
         control_plane_url,
         {
             "jsonrpc": "2.0",
             "id": 31,
             "method": "tools/call",
-            # org matches the bearer so authz passes and Pydantic surfaces the failure.
-            "params": {"name": "loom_memory_set", "arguments": {"org": "test"}},
+            "params": {"name": "loom_memory_set", "arguments": arguments},
         },
     )
     result = resp["result"]
     assert result["isError"] is True
-    assert "errors" in result["structuredContent"]
+    feedback = result["structuredContent"]
+    assert feedback["errors"]
+    assert set(feedback["required"]) == {"memory_key", "value"}
     text = result["content"][0]["text"]
     assert "loom_memory_set" in text or "memory.set" in text
-    assert "required:" in text and "example:" in text
+    assert "required:" in text
+    assert ("example:" in text) is has_example
+    if has_example:
+        assert set(feedback["example"]) == {"memory_key", "value"}
+    else:
+        assert "example" not in feedback
 
 
 @pytest.mark.asyncio
@@ -467,3 +484,196 @@ async def test_loom_activate_emits_agent_events(control_plane_url: str, ch_clien
 
     # The event emitter buffers; poll for the flush instead of guessing its interval.
     await eventually(_activate_rows, description="a loom_activate agent_events row")
+
+
+_REQUEST_ID_LINE = re.compile(r"Request id: ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})")
+
+
+async def _session_call(
+    c: httpx.AsyncClient, token: str, session: str, name: str, arguments: dict[str, Any]
+) -> dict[str, Any]:
+    """One `tools/call` of an MCP session, answered with its result. A call the rate limit
+    refuses waits the time the refusal names and is sent again."""
+    body = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": name, "arguments": arguments},
+    }
+    headers = {"Authorization": f"Bearer {token}", "Mcp-Session-Id": session}
+    for _ in range(20):
+        r = await past_rate_limit(lambda: c.post("/mcp", json=body, headers=headers))
+        assert r.status_code == 200 and "error" not in r.json(), r.text[:400]
+        result: dict[str, Any] = r.json()["result"]
+        refused = result["structuredContent"] if result.get("isError") else {}
+        if refused.get("code") != "RATE_LIMITED":
+            return result
+        await asyncio.sleep(float(refused.get("retry_after_s") or 1))
+    return result
+
+
+async def _op(
+    c: httpx.AsyncClient, token: str, session: str, op: str, **arguments: Any
+) -> dict[str, Any]:
+    """An op run through `loom_op`, answered with its structured result."""
+    result = await _session_call(c, token, session, "loom_op", {"op": op, "arguments": arguments})
+    assert result["isError"] is False, result
+    structured: dict[str, Any] = result["structuredContent"]
+    return structured
+
+
+@pytest.mark.asyncio
+async def test_an_agent_files_a_missing_report_from_an_abstained_search(
+    control_plane_url: str, mint_test_token: Any, ch_client: Any
+) -> None:
+    """The default search abstains and shows the request id of its call; the agent files
+    a missing-knowledge report through `loom_op` with that id and the verdict it read.
+    Fails when the tool result shows no id, when the id is not one a report accepts, or
+    when the report reads back another id or another run than the session's."""
+    org, ns = unique_org("mcp-report"), "handbook"
+    token = mint_test_token(org=org, namespaces=[ns], subject="rita", is_service_account=False)
+    session = uuid.uuid4().hex
+    async with httpx.AsyncClient(base_url=control_plane_url, timeout=30) as c:
+        found = await _session_call(
+            c, token, session, "loom_search", {"query": "zebra migration in Kenya", "namespace": ns}
+        )
+        text, answer = found["content"][0]["text"], found["structuredContent"]
+        memory = answer["memory"]
+        assert memory["abstain"] is True and memory["abstain_code"], memory
+        shown = _REQUEST_ID_LINE.fullmatch(text.splitlines()[-1])
+        assert shown is not None, text
+        request_id = shown.group(1)
+        assert answer["request_id"] == request_id
+        verdict = {
+            "request_id": request_id,
+            "op": "search.query",
+            "abstain_code": memory["abstain_code"],
+            "term_leg": memory["term_leg"],
+            "retrieval_risk": memory["retrieval_risk"],
+        }
+        filed = await _op(
+            c,
+            token,
+            session,
+            "knowledge.reports.submit",
+            namespace=ns,
+            kind="missing",
+            problem="No page on zebra migration.",
+            search=verdict,
+        )
+        got = await _op(
+            c, token, session, "knowledge.reports.get", namespace=ns, report_id=filed["report_id"]
+        )
+    report = got["report"]
+    assert got["found"] is True and report["kind"] == "missing"
+    assert {k: report["search"][k] for k in verdict} == verdict
+    assert report["search"]["client_reported"] is True
+    # The search's own row carries that id: it is the id of the call, not one made for show.
+    assert await _recorded_ops(ch_client, org, request_id) == ["search.query"]
+    runs = ch_client.query(
+        "SELECT run_id FROM loom.agent_runs FINAL WHERE org = {org:String} AND namespace = {ns:String}",
+        parameters={"org": org, "ns": ns},
+    ).result_rows
+    assert runs == [(report["run_id"],)]
+
+
+async def _recorded_ops(ch_client: Any, org: str, request_id: str) -> list[str]:
+    """The operations the event log holds under one request id, once the row has landed."""
+
+    async def rows() -> list[str]:
+        return [
+            row[0]
+            for row in ch_client.query(
+                "SELECT DISTINCT operation FROM loom.agent_events"
+                " WHERE org = {org:String} AND request_id = {rid:String}",
+                parameters={"org": org, "rid": request_id},
+            ).result_rows
+        ]
+
+    return await eventually(rows, description="the search's event row")
+
+
+@pytest.mark.asyncio
+async def test_a_report_filed_from_a_search_of_two_namespaces_shows_an_administrator_one(
+    control_plane_url: str, mint_test_token: Any
+) -> None:
+    """The default search reads two namespaces and answers at a high retrieval risk, so it
+    shows its request id; the report is filed in the first namespace with the hits of
+    both. Fails when an administrator of the first, who holds no grant on the second,
+    reads the second's key in the report."""
+    org, first, second = unique_org("mcp-report-two"), "desk", "vault"
+    own_key, other_key = "refunds/monthly", "refunds/annual"
+
+    def person(subject: str, namespaces: list[str], role: str) -> str:
+        return mint_test_token(
+            org=org, namespaces=namespaces, roles=[role], subject=subject, is_service_account=False
+        )
+
+    reporter, admin = person("rita", [first, second], "writer"), person("adam", [first], "admin")
+    session = uuid.uuid4().hex
+    async with httpx.AsyncClient(base_url=control_plane_url, timeout=30) as c:
+        for namespace, key, days in ((first, own_key, 14), (second, other_key, 30)):
+            value = f"Refunds of the {namespace} plan are paid within {days} days."
+            saved = await _session_call(
+                c,
+                reporter,
+                session,
+                "loom_memory_set",
+                {"namespace": namespace, "memory_key": key, "value": value},
+            )
+            assert saved["isError"] is False, saved
+
+        async def both_served() -> dict[str, Any] | None:
+            found = await _session_call(
+                c, reporter, session, "loom_search", {"query": "refunds", "namespace": first}
+            )
+            served = {hit["memory_key"] for hit in found["structuredContent"]["memory"]["results"]}
+            return found if {own_key, other_key} <= served else None
+
+        found = await eventually(both_served, description="one search to serve both rows")
+        answer = found["structuredContent"]
+        assert answer["memory"]["retrieval_risk"] == "high", answer["memory"]
+        request_id = answer["request_id"]
+        assert found["content"][0]["text"].endswith(f"\nRequest id: {request_id}")
+        hits = [
+            {"kind": "memory", "key": hit["memory_key"]}
+            for hit in answer["memory"]["results"]
+            if hit["memory_key"] in (own_key, other_key)
+        ]
+        search = {
+            "request_id": request_id,
+            "op": "search.query",
+            "retrieval_risk": "high",
+            "hits": hits,
+        }
+        filed = await _op(
+            c,
+            reporter,
+            session,
+            "knowledge.reports.submit",
+            namespace=first,
+            kind="missing",
+            problem="No refund policy for the two-year plan.",
+            search=search,
+        )
+        report_id = filed["report_id"]
+        # Positive control: the reporter reads back both hits they sent.
+        mine = await _op(
+            c, reporter, session, "knowledge.reports.get", namespace=first, report_id=report_id
+        )
+        assert {hit["key"] for hit in mine["report"]["search"]["hits"]} == {own_key, other_key}
+        theirs = await _session_call(
+            c,
+            admin,
+            uuid.uuid4().hex,
+            "loom_op",
+            {
+                "op": "knowledge.reports.get",
+                "arguments": {"namespace": first, "report_id": report_id},
+            },
+        )
+    assert theirs["isError"] is False, theirs
+    served = theirs["structuredContent"]["report"]["search"]
+    assert served["request_id"] == request_id
+    assert [hit["key"] for hit in served["hits"]] == [own_key]
+    assert other_key not in json.dumps(theirs)

@@ -234,7 +234,7 @@ async def test_callback_evidence_failure_revokes_and_never_starts_session(
         assert response.status_code == 503
         assert b"private backend exception" not in response.body
         assert b"again" in response.body.lower()
-        revoke.assert_awaited_once_with("upstream")
+        revoke.assert_awaited_once_with("upstream", provider=oidc.env())
 
 
 @pytest.mark.asyncio

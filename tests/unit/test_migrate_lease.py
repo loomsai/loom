@@ -7,6 +7,8 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from server.core.schema import migrate as mig
 from server.core.schema.migrate_lease import KeeperRequired, LeaseConfig
 
@@ -38,6 +40,7 @@ def _runner(monkeypatch, tmp_path: Path, *, applied_reads: list[dict[str, str]],
     recorded: list[str] = []
     reads = list(applied_reads)
     monkeypatch.setattr(mig, "client", lambda: object())
+    monkeypatch.setattr(mig, "ledger_uses_replicated_mergetree", lambda ch, configured: False)
     monkeypatch.setattr(
         mig, "applied_migrations", lambda ch: reads.pop(0) if len(reads) > 1 else reads[0]
     )
@@ -67,6 +70,96 @@ def test_main_re_reads_the_ledger_under_the_lease_and_applies_nothing_twice(
     out = capsys.readouterr().out
     assert "1 migration(s) to apply" in out
     assert "applied by another process while this one waited 3.2 s" in out
+
+
+@pytest.mark.parametrize("configured", [None, False])
+def test_sibling_bootstraps_replicated_ledger_before_we_get_lease(
+    monkeypatch, tmp_path, capsys, configured
+):
+    from server.core.schema.replicated_mergetree import (
+        LEDGER_ENGINE_SQL,
+        ledger_uses_replicated_mergetree,
+    )
+    from server.settings import settings
+
+    lease = FakeLease("held")
+    directory, _, recorded = _runner(monkeypatch, tmp_path, applied_reads=[{}], lease=lease)
+    (directory / "000_migrations.sql").write_text("-- bootstrap")
+    acquired = False
+    applied = []
+
+    def query(sql, *, parameters=None):
+        if "system.databases" in sql:
+            assert parameters["names"] == ["loom", "loom_telemetry"]
+            return SimpleNamespace(
+                result_rows=[(name, "Replicated") for name in parameters["names"]]
+            )
+        assert sql == LEDGER_ENGINE_SQL
+        rows = [("ReplicatedReplacingMergeTree",)] if acquired else []
+        return SimpleNamespace(result_rows=rows)
+
+    def acquire(ch):
+        nonlocal acquired
+        acquired = True
+        return lease
+
+    def apply_file(ch, path, *, replicated, **kwargs):
+        assert acquired and lease.held
+        applied.append((path.name, replicated))
+
+    monkeypatch.setattr(settings, "ch_replicated_mergetree", configured)
+    monkeypatch.setattr(mig, "client", lambda: SimpleNamespace(query=query))
+    monkeypatch.setattr(mig, "ledger_uses_replicated_mergetree", ledger_uses_replicated_mergetree)
+    monkeypatch.setattr(mig, "_acquire_lease", acquire)
+    monkeypatch.setattr(mig, "_apply_file", apply_file)
+
+    rc = mig.main(["--migrations-dir", str(directory)])
+    assert lease.released
+    if configured is None:
+        assert rc == 0
+        assert applied == [("000_migrations.sql", True), ("1999_itest.sql", True)]
+    else:
+        assert rc == 1
+        assert "conflicts with the existing _migrations engine" in capsys.readouterr().err
+        assert applied == []
+        assert recorded == []
+
+
+@pytest.mark.parametrize(
+    ("invalid", "engine"),
+    [("loom", "Atomic"), ("loom_telemetry", "Atomic"), ("loom_telemetry", None)],
+)
+def test_replicated_mergetree_rejects_invalid_database(
+    monkeypatch, tmp_path, capsys, invalid, engine
+) -> None:
+    from server.core.schema.replicated_mergetree import (
+        LEDGER_ENGINE_SQL,
+        ledger_uses_replicated_mergetree,
+    )
+    from server.settings import settings
+
+    lease = FakeLease("held")
+    directory, applied, recorded = _runner(monkeypatch, tmp_path, applied_reads=[{}], lease=lease)
+
+    def query(sql, *, parameters=None):
+        if sql == LEDGER_ENGINE_SQL:
+            return SimpleNamespace(result_rows=[])
+        assert "system.databases" in sql
+        rows = [(name, "Replicated") for name in parameters["names"] if name != invalid]
+        if engine:
+            rows.append((invalid, engine))
+        return SimpleNamespace(result_rows=rows)
+
+    monkeypatch.setattr(settings, "ch_replicated_mergetree", True)
+    monkeypatch.setattr(mig, "client", lambda: SimpleNamespace(query=query))
+    monkeypatch.setattr(mig, "ledger_uses_replicated_mergetree", ledger_uses_replicated_mergetree)
+
+    assert mig.main(["--migrations-dir", str(directory)]) == 1
+    error = capsys.readouterr().err
+    assert f"{invalid} to use ENGINE = Replicated" in error
+    assert ("found Atomic" if engine else "missing or not visible") in error
+    assert applied == [] and recorded == []
+    assert lease.released
 
 
 def test_main_applies_once_when_it_holds_the_lease_and_renews_between_files(
@@ -177,14 +270,10 @@ def test_record_belt_fails_open_when_the_ledger_read_fails() -> None:
     assert len(ch.inserted) == 1
 
 
-def test_a_pending_lease_migration_is_bootstrapped_before_the_lease_is_taken(
-    monkeypatch, tmp_path, capsys
-) -> None:
-    """The runner creates its own tables before taking the lock (unrecorded),
-    then applies the file in order and records it once."""
+def test_first_migration_runs_once_after_the_lease_is_taken(monkeypatch, tmp_path) -> None:
     lease = FakeLease("held")
     d, applied, recorded = _runner(monkeypatch, tmp_path, applied_reads=[{}], lease=lease)
-    (d / mig.LEASE_MIGRATION).write_text(
+    (d / "000_migrations.sql").write_text(
         "CREATE TABLE IF NOT EXISTS loom._migrations (a UInt8) ENGINE = MergeTree ORDER BY a;\n"
     )
     order: list[str] = []
@@ -197,10 +286,8 @@ def test_a_pending_lease_migration_is_bootstrapped_before_the_lease_is_taken(
     monkeypatch.setattr(mig, "_acquire_lease", acquire)
     assert mig.main(["--migrations-dir", str(d)]) == 0
     assert order == [
-        mig.LEASE_MIGRATION,  # bootstrap, unrecorded
         "<acquire>",
-        mig.LEASE_MIGRATION,  # in numeric order, recorded
+        "000_migrations.sql",  # in numeric order, recorded
         "1999_itest.sql",
     ]
-    assert recorded == [mig.LEASE_MIGRATION, "1999_itest.sql"]
-    assert "creating the migrator's tables first" in capsys.readouterr().out
+    assert recorded == ["000_migrations.sql", "1999_itest.sql"]

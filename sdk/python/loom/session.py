@@ -79,17 +79,18 @@ class Session:
         self.user_id = user_id
         self.run_id = run_id
         #: Turns buffered before `memory.set_from_messages` runs; 0 = only on flush()/close().
-        self.flush_every = max(0, int(flush_every))
+        self.flush_every: int = max(0, int(flush_every))
         #: Also write every turn to the conversation transcript.
-        self.transcript = bool(transcript)
+        self.transcript: bool = bool(transcript)
         #: Turns from the previous flush handed to the extractor as `last_messages`.
-        self.carry_over = max(0, int(carry_over))
+        self.carry_over: int = max(0, int(carry_over))
         self._extraction: dict[str, Any] = dict(extraction or {})
         self._pending: list[dict[str, Any]] = []
         self._last_flushed: list[dict[str, Any]] = []
         self._thread_created = False
         #: None until the first append; False when the namespace has conversation
-        #: logging off (an admin turns it on with `conversation.set_logging`).
+        #: logging off (an admin of the namespace, or a writer in a namespace of
+        #: their own, turns it on with `conversation.set_logging`).
         self.transcript_stored: bool | None = None
 
     def scope(self) -> dict[str, str | None]:
@@ -204,7 +205,8 @@ class Session:
                         self.transcript_stored = False
                         logger.warning(
                             "session %s: conversation logging is off for namespace %s; turns are "
-                            "not stored in the transcript (an admin enables it with "
+                            "not stored in the transcript (an admin of the namespace, or a "
+                            "writer in a namespace of their own, turns it on with "
                             "conversation.set_logging). Extraction still runs.",
                             self.session_id,
                             self.agent.namespace,

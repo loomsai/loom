@@ -1,0 +1,27 @@
+Errata to preregistration.txt, written before any session ran
+
+preregistration.txt is kept byte for byte as it was sealed. The last independent check of the seal found the
+sentences below wrong or incomplete. None of them changes a task, an arm, a setting, the order, a measure, the
+bootstrap or the decision rule, and the run's reader is the sealed one. The same corrections apply to the full
+pre-registration text whose SHA-256 is the last line of preregistration.txt.
+
+1. Lines 154 and 157, two counts of files. "No file of the harness or of the stage names a traffic class (0
+   files)" is true of the harness and not of the stage. Besides the pre-registration's texts and the stage's
+   readme, which describe the check, two of the stage's scripts name it: the dry run's check that reads the
+   class column of the server's ledger, and a comment. None of them gives a request or a credential a class. "(0
+   of its files name a traffic class)", said of the pinned plugin, is wrong: one of its files does, a timing
+   script under the plugin's tests folder that holds the class interactive in a made-up reply. No hook runs that
+   file, and the class is not bench. What the two counts support stands: no request of a session carries the
+   class bench, and the stand-in dry run's ledger held no row of that class.
+
+2. Line 133, the operations the search found. The text says 34 and names 33 by their operation names: 32 in the
+   sentences from line 133, and code.bisect_candidates at line 87. The 34th is search.query, which the text
+   names only by its tool, loom_search.
+
+3. Line 161, "so a stored answer cannot reach it". The reply cache's writes are not awaited, so a write of the
+   last request of one batch of sessions can land after the clearing that precedes the next batch. The full text
+   says so; the sentence of preregistration.txt is stronger than it should be.
+
+4. Line 119, "exact for the group's sums". That holds for the point estimates. The intervals draw tasks, so
+   where several sessions of one repository run at once in its namespace, the approximation between those
+   sessions reaches the intervals too.

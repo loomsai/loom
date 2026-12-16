@@ -1,0 +1,25 @@
+{
+  "case": "A kind this reply suggests counts as the row's kind for the reply's links.",
+  "new_rows": [
+    {"label": "N1", "key": "backoff_claim", "value": "Retrying with backoff may clear most transient errors.", "tags": ["source_role:user"]},
+    {"label": "N2", "key": "backoff_run", "value": "Ran the retry test: with backoff, 95 of 100 transient errors cleared.", "tags": ["source_role:user"]}
+  ],
+  "candidates": [],
+  "reply": {
+    "kinds": [
+      {"row": "N1", "kind": "hypothesis", "status": "open", "reason": "It is an unsettled claim."},
+      {"row": "N2", "kind": "experiment", "status": "done", "reason": "It is a run with a result."}
+    ],
+    "links": [
+      {"from": "N2", "to": "N1", "quote": "95 of 100 transient errors cleared", "reason": "Most errors cleared with backoff.", "relation": "supports"}
+    ]
+  },
+  "expect": {
+    "kept": [
+      {"type": "kind", "memory": "N1", "target": null, "from": "N1", "to": null, "relation": "", "kind": "hypothesis", "status": "open", "said_by": "user"},
+      {"type": "kind", "memory": "N2", "target": null, "from": "N2", "to": null, "relation": "", "kind": "experiment", "status": "done", "said_by": "user"},
+      {"type": "link", "memory": "N2", "target": "N1", "from": "N2", "to": "N1", "relation": "supports", "kind": "", "status": "", "said_by": "user"}
+    ],
+    "drops": {}
+  }
+}

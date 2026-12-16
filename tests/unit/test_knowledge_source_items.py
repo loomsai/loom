@@ -20,7 +20,12 @@ from server.knowledge.api import models_sources
 from server.knowledge.app import source_gdrive_items as items_listing
 from server.knowledge.app import source_probes
 from server.knowledge.domain import sources as domain
-from server.knowledge.domain.source_links import parse_links
+from server.knowledge.domain.source_links import (
+    MAX_DOCUMENT_ADDRESSES,
+    document_addresses,
+    is_slack_message_link,
+    parse_links,
+)
 from server.knowledge.domain.sources import KnowledgeSource
 from server.knowledge.store import sources as store
 from tests.unit.ch_fake import RecordingCH
@@ -540,8 +545,13 @@ def test_a_file_item_is_reached_wherever_it_lives() -> None:
 
 def test_a_probe_checks_the_twenty_items_added_last() -> None:
     items = [{"type": "file", "id": f"{FILE}{n:02d}"} for n in range(25)]
-    assert source_probes.sample(items) == items[5:]
-    assert source_probes.sample(items[:3]) == items[:3]
+    assert source_probes.sample(items, "gdrive") == items[5:]
+    assert source_probes.sample(items[:3], "gdrive") == items[:3]
+
+
+def test_a_slack_probe_checks_every_channel() -> None:
+    channels = [{"type": "channel", "id": f"C{n:08d}"} for n in range(50)]
+    assert source_probes.sample(channels, "slack") == channels
 
 
 def test_a_recursive_folder_that_is_a_shared_drive_s_root_comes_back_as_the_drive(
@@ -770,3 +780,106 @@ def test_every_link_field_takes_links_up_to_the_wire_bound(
     model(org="o", namespace="n", **extra, **{field: [longest]})
     with pytest.raises(pydantic.ValidationError):
         model(org="o", namespace="n", **extra, **{field: [longest + "a"]})
+
+
+@pytest.mark.parametrize(
+    ("metadata", "title", "meeting"),
+    [
+        ({"source_meeting_id": "84512345678"}, "Board sync", "84512345678"),
+        # An id that is no Zoom meeting id reads the listing title instead.
+        ({"source_meeting_id": "12"}, "Meeting 84512345678 2026-11-04 11:15 UTC", "84512345678"),
+        ({}, "Meeting 84512345678 2026-11-04 11:15 UTC", "84512345678"),
+        # A title a speaker erasure rewrote names no meeting.
+        ({}, "Meeting · 2026-11-04 11:15 UTC", ""),
+        ({"source_meeting_id": 84512345678}, "Q3 planning.gdoc", ""),
+    ],
+)
+def test_a_stored_transcript_names_its_meeting(
+    metadata: dict[str, Any], title: str, meeting: str
+) -> None:
+    assert domain.meeting_id_of(metadata, title) == meeting
+
+
+# ---- document_addresses ----------------------------------------------------------
+
+TEAM, TEAM_2, CHANNEL = "T0123ABCD", "T0999WXYZ", "C0123ABCD"
+PERMALINK = f"https://acme.slack.com/archives/{CHANNEL}/p1701234567123456"
+
+
+def test_a_docs_link_names_its_stored_edit_and_view_forms() -> None:
+    """Fails when a pasted sharing link does not reach the address the sync stored
+    (`webViewLink` without its query): the audit rows hold only that one."""
+    link = f"https://docs.google.com/document/d/{FILE}/edit?usp=sharing"
+    base = f"https://docs.google.com/document/d/{FILE}"
+    assert document_addresses(link) == [link, f"{base}/edit", f"{base}/view"]
+    slides = f"https://docs.google.com/a/acme.com/presentation/u/0/d/{FILE}/view#slide=2"
+    assert document_addresses(slides)[-2:] == [
+        f"https://docs.google.com/presentation/d/{FILE}/edit",
+        f"https://docs.google.com/presentation/d/{FILE}/view",
+    ]
+
+
+def test_a_drive_file_link_names_its_view_and_edit_forms() -> None:
+    link = f"https://drive.google.com/file/d/{FILE}/view?usp=drive_link"
+    base = f"https://drive.google.com/file/d/{FILE}"
+    assert document_addresses(link) == [link, f"{base}/view", f"{base}/edit"]
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        f"https://docs.google.com/document/d/{FILE}/edit",
+        "slack://T0123ABCD/C0123ABCD/1701234567.123456",
+        "https://api.zoom.us/v2/meetings/abc==/recordings",
+        "kb://notes/plan.md",
+    ],
+)
+def test_a_stored_address_names_itself_first(address: str) -> None:
+    assert document_addresses(f"  {address}\n")[0] == address
+
+
+def test_a_slack_permalink_names_its_thread_then_its_day_per_workspace() -> None:
+    """Fails when a reply's permalink names the reply instead of its thread, when the
+    thread does not come before its channel-day, or when a workspace is skipped."""
+    reply = f"{PERMALINK}?thread_ts=1701234000.000100&cid={CHANNEL}"
+    one = document_addresses(reply, slack_team_ids=(TEAM,))
+    assert one[-2:] == [
+        f"slack://{TEAM}/{CHANNEL}/1701234000.000100",
+        f"slack://{TEAM}/{CHANNEL}/day/2023-11-29",
+    ]
+    two = document_addresses(PERMALINK, slack_team_ids=(TEAM, TEAM_2))
+    assert two[1:] == [
+        f"slack://{TEAM}/{CHANNEL}/1701234567.123456",
+        f"slack://{TEAM}/{CHANNEL}/day/2023-11-29",
+        f"slack://{TEAM_2}/{CHANNEL}/1701234567.123456",
+        f"slack://{TEAM_2}/{CHANNEL}/day/2023-11-29",
+    ]
+    assert document_addresses(PERMALINK) == [PERMALINK]
+
+
+def test_one_value_names_at_most_the_bound_of_addresses() -> None:
+    teams = tuple(f"T{n:08d}" for n in range(40))
+    found = document_addresses(PERMALINK, slack_team_ids=teams)
+    assert len(found) <= MAX_DOCUMENT_ADDRESSES and len(found) == len(set(found))
+
+
+@pytest.mark.parametrize("address", ["kb://notes/what?.md", "notes/q#1.md"])
+def test_a_stored_address_keeps_its_query_marks(address: str) -> None:
+    """Fails when a `?` or `#` of an address that is no web link is cut: the cut form is
+    another document's address, whose rows would join the check."""
+    assert document_addresses(address) == [address]
+
+
+def test_a_zoom_link_names_only_its_typed_forms() -> None:
+    share = "https://acme.zoom.us/rec/share/abc?pwd=x"
+    assert document_addresses(share, slack_team_ids=(TEAM,)) == [
+        share,
+        "https://acme.zoom.us/rec/share/abc",
+    ]
+
+
+def test_only_a_message_link_needs_a_workspace() -> None:
+    assert is_slack_message_link(PERMALINK)
+    assert not is_slack_message_link(f"https://acme.slack.com/archives/{CHANNEL}")
+    assert not is_slack_message_link("slack://T0123ABCD/C0123ABCD/1701234567.123456")
+    assert not is_slack_message_link(f"https://docs.google.com/document/d/{FILE}/edit")

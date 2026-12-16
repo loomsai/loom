@@ -74,6 +74,12 @@ _CLASS_BY_LANG: dict[str, str] = {
     "jsonnet": SCRIPT,
     "lua": SCRIPT,  # Dotted file scopes
     "graphql": SCRIPT,  # Module-scoped `<path>::Type` like protobuf
+    "ruby": SCRIPT,  # Dotted file scopes (`lane_units.dotted_scope`)
+    "csharp": SCRIPT,  # Dotted file scopes (`lane_units.dotted_scope`)
+    "kotlin": SCRIPT,  # Dotted file scopes (`lane_units.dotted_scope`)
+    "swift": SCRIPT,  # Dotted file scopes (`lane_units.dotted_scope`)
+    "php": SCRIPT,  # Dotted file scopes (`lane_units.dotted_scope`)
+    "scala": SCRIPT,  # Dotted file scopes (`lane_units.dotted_scope`)
 }
 
 # Programs a shell test calls that are not, and can never be, symbols of

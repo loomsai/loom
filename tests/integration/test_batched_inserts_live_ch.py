@@ -7,13 +7,16 @@ another width in a shared flush fails only its own insert."""
 from __future__ import annotations
 
 import asyncio
+import time
 import uuid
 from typing import Any, cast
 
 import pytest
 
+from server.core import rmt_carry
 from server.core.ch import CHClient, set_query_tag
 from server.core.ch_errors import WIDTH_MISMATCH_CODE, error_code
+from server.core.ch_names import qualify
 from server.core.ch_writes import batched_insert_settings
 from server.core.datetimes import naive_utc_now_seconds
 from server.core.vectors import codes_state
@@ -22,7 +25,12 @@ from server.settings import settings
 from tests.integration._eventually import eventually
 from tests.integration._resources import unique_org
 
-pytestmark = pytest.mark.usefixtures("ch_target_required")
+pytestmark = [
+    pytest.mark.usefixtures("ch_target_required"),
+    pytest.mark.lite_differs(
+        "chDB runs no asynchronous insert queue: each batched insert lands as its own part"
+    ),
+]
 
 
 @pytest.fixture
@@ -87,6 +95,51 @@ async def test_batched_inserts_are_read_back_share_parts_and_land_once_per_token
             f"SELECT k, count() AS n FROM {table} WHERE k IN ('retry', 'race') GROUP BY k"
         )
         assert {r["k"]: r["n"] for r in got} == {"retry": 1, "race": 1}
+    finally:
+        await c.execute(f"DROP TABLE IF EXISTS {table}")
+        await c.disconnect()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("one_flush_window")
+async def test_a_batched_insert_sent_under_a_lease_lands_once_per_token() -> None:
+    """A batch given the batched settings inside a lease is sent synchronously through
+    `input()`. Sent twice with one token it lands once where `insert_deduplicate` and
+    `async_insert_deduplicate` decide (`deduplicate_insert` at
+    `backward_compatible_choice`, the value of a profile that sets it or of a
+    `compatibility` level that predates the default of `enable`): the token then needs
+    the synchronous switch, and with only the asynchronous one the table holds two rows."""
+    table = f"loom.leased_insert_{uuid.uuid4().hex[:12]}"
+    c = CHClient()
+    await c.connect()
+    try:
+        await c.execute(
+            f"CREATE TABLE {table} (k String, v String) ENGINE = MergeTree ORDER BY k "
+            "SETTINGS non_replicated_deduplication_window = 1000"
+        )
+        retry_settings = {
+            **batched_insert_settings(),
+            "insert_deduplication_token": uuid.uuid4().hex,
+            "deduplicate_insert": "backward_compatible_choice",
+        }
+        assert retry_settings["async_insert"] == 1
+        with rmt_carry.under_lease(time.monotonic() + 60):
+            await c.insert(table, [{"k": "retry", "v": "x"}], settings=dict(retry_settings))
+            await c.insert(table, [{"k": "retry", "v": "x"}], settings=dict(retry_settings))
+        got = await c.query_one(f"SELECT count() AS n FROM {table}")
+        assert got is not None and got["n"] == 1
+
+        # Every send was the guarded synchronous statement, not a queued insert.
+        await c.execute("SYSTEM FLUSH LOGS query_log")
+        sent = await c.query_all(
+            "SELECT has(tables, '_table_function.input') AS guarded, "
+            "Settings['async_insert'] AS queued FROM system.query_log "
+            "WHERE type = 'QueryFinish' AND query_kind = 'Insert' "
+            "AND has(tables, {table:String})",
+            {"table": qualify(table)},
+        )
+        assert len(sent) >= 2
+        assert all(s["guarded"] and s["queued"] == "0" for s in sent)
     finally:
         await c.execute(f"DROP TABLE IF EXISTS {table}")
         await c.disconnect()

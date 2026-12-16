@@ -1,0 +1,47 @@
+# A cell under the Postgres authority, sized for its design peak of 1,736 requests a second
+# (docs/operations/cell-administration.md#size-a-cells-web-tier), over the cell overlay and
+# the two under it:
+#   helm install loom deploy/helm/loom -f deploy/helm/loom/values-eks.yaml \
+#     -f deploy/helm/loom/values-clickhouse-cloud.yaml \
+#     -f deploy/helm/loom/values-cell.yaml -f deploy/helm/loom/values-cell-postgres.yaml \
+#     --set publicBaseUrl=https://loom.example.com --set clickhouse.host=... \
+#     --set postgres.host=... --set settingsFile.document_s3_bucket=...
+# The cell's Postgres sets max_connections to 5000. A ClickHouse-only deployment that holds
+# many orgs takes values-cell.yaml without this overlay.
+
+# One web Deployment serves every op and /mcp, two processes a pod. The HPA's 30% of the
+# pod's 1-CPU request is 0.15 of each process's CPU, and a process's main thread at most 15%
+# busy keeps a get from waiting long behind a search's loop work. maxReplicas holds the
+# processes the peak needs at that share, CPU a request at the mix (bench/web_cpu_per_op.py)
+# x 1,736 / 0.15 = 421, two to a pod.
+webWorkers: "2"
+autoscaling:
+  enabled: true
+  maxReplicas: 211
+  targetCPUUtilizationPercentage: 30
+
+# A rollout holds its 12% of new pods beside the old ones and as many old ones still
+# exiting, 1.25 times the pods in all (docs/operations/postgres.md#connection-budget).
+strategy:
+  rollingUpdate:
+    maxSurge: 12%
+    maxUnavailable: 0
+
+# A web pod clones no git mirror in a cell (values-cell.yaml), so its cache holds lock
+# files: an emptyDir on the node, rather than a gp3 volume made and attached for each of up
+# to 211 pods.
+cache:
+  volume: emptyDir
+  sizeLimit: 2Gi
+
+postgres:
+  # 9 connections a web process: a pool of 2, the 2 the tenant reserve adds, the latch proof
+  # connection, one short and one long session, the retirement proof and the listen session.
+  # A call that needs the process's one short session while another call holds it waits
+  # LOOM_PG_ACQUIRE_WAIT_MS, then answers 503 OVERLOADED.
+  poolMaxSize: 2
+  dedicatedMax: 1
+  dedicatedLongMax: 1
+  # 1.25 x 422 web processes x 9 + 50 for the workers pods, a hook Job, the workers
+  # election's session and operator commands, under max_connections 5000.
+  connectionBudget: 4798

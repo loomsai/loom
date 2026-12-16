@@ -7,33 +7,46 @@ import hashlib
 import hmac
 import json
 import time
+import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
+from server.core.errors import ErasureRunningError
 from server.knowledge.api.models_source_push import (
     PushConfigureInput,
     PushConfirmInput,
     PushStatusInput,
+    PushStatusOutput,
 )
 from server.knowledge.app import source_push as app
 from server.knowledge.domain.source_push import DeliveryRefused, PushRegistration
 from server.knowledge.domain.sources import KnowledgeSource
+from tests.unit.conftest import RequestMarkers
+
+_REQUIRE_SERVED = app.sources._require_served
+
+
+MARKER = ("org", "docs", "source")
 
 
 @pytest.fixture
-def env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+def env(monkeypatch: pytest.MonkeyPatch, request_markers: RequestMarkers) -> SimpleNamespace:
     state = SimpleNamespace(
+        markers=request_markers,
         src=KnowledgeSource(
             org="org", namespace="docs", name="source", kind="notion", source_id="source-id"
         ),
         reg=None,
         sync={},
+        reads=[],
         writes=[],
         requests=[],
         ready=True,
+        leases=0,
     )
     monkeypatch.setattr(app.settings, "public_base_url", "https://loom.example")
     monkeypatch.setattr(app.settings, "knowledge_source_push_enabled", True)
@@ -42,6 +55,7 @@ def env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
     @asynccontextmanager
     async def lease(*args: object, **kwargs: object):
+        state.leases += 1
         yield
 
     @asynccontextmanager
@@ -70,6 +84,7 @@ def env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         state.writes.append(reg)
 
     async def read_state(src: KnowledgeSource):
+        state.reads.append(src)
         return state.sync
 
     async def update_state(
@@ -89,6 +104,7 @@ def env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     monkeypatch.setattr(app.sources, "_require_no_erasure", AsyncMock())
     monkeypatch.setattr(app.sources, "_read_state", read_state)
     monkeypatch.setattr(app.sources, "_update_state", update_state)
+    monkeypatch.setattr(app.source_store, "inactive_namespaces", AsyncMock(return_value=set()))
     monkeypatch.setattr(app.store, "get", get_reg)
     monkeypatch.setattr(app.store, "put", put)
     monkeypatch.setattr(app.machines, "fleet_at", AsyncMock(side_effect=lambda *args: state.ready))
@@ -123,6 +139,7 @@ async def activate(env: SimpleNamespace) -> None:
             challenge_fingerprint=app.domain.challenge_fingerprint("verification-challenge"),
         )
     )
+    env.reads.clear()  # a setup op's answer reads the state; a delivery's reads follow
 
 
 @pytest.mark.asyncio
@@ -171,30 +188,288 @@ async def test_confirmation_requires_exact_generation_and_fingerprint(env: Simpl
     assert env.reg.status == "pending" and not env.requests
 
 
+def _page_edit() -> tuple[bytes, dict[str, str]]:
+    """A signed delivery about a page's content, for the setup `activate` confirmed."""
+    raw = json.dumps({"workspace_id": "workspace", "type": "page.content_updated"}).encode()
+    signature = "sha256=" + hmac.new(b"verification-challenge", raw, hashlib.sha256).hexdigest()
+    return raw, {"x-notion-signature": signature}
+
+
+async def _deliver(env: SimpleNamespace) -> None:
+    raw, headers = _page_edit()
+    await app.receive("org", "docs", "source-id", env.reg.generation, raw, headers)
+
+
+async def _last_delivery_at(env: SimpleNamespace) -> str:
+    reads = len(env.reads)
+    status = await app.handle_status(PushStatusInput(org="org", namespace="docs", name="source"))
+    del env.reads[reads:]  # the status read is not a delivery's
+    return status.last_delivery_at
+
+
 @pytest.mark.asyncio
 async def test_active_notion_only_records_one_hint_and_preserves_full_request(
     env: SimpleNamespace,
 ) -> None:
     await setup_notion(env)
     await activate(env)
-    raw = json.dumps({"workspace_id": "workspace", "type": "page.content_updated"}).encode()
-    signature = "sha256=" + hmac.new(b"verification-challenge", raw, hashlib.sha256).hexdigest()
+    raw, headers = _page_edit()
     for _ in range(2):
-        await app.receive(
-            "org", "docs", "source-id", env.reg.generation, raw, {"x-notion-signature": signature}
-        )
+        await _deliver(env)
     assert len(env.requests) == 1
+    # The second delivery found the first one's marker: one marker row, one state read.
+    assert env.markers.writes == [(*MARKER, True)] and len(env.reads) == 1
+    # To the microsecond: a hint stamped to the second equals another made in it.
+    stamp = str(env.requests[0][1]["requested_at"])
+    assert datetime.fromisoformat(stamp).isoformat(timespec="microseconds") == stamp
+    # A turn's start cleared the marker, and a full request waits.
+    env.markers.pending[MARKER] = False
     env.sync = {"detail": json.dumps({"requested_at": "earlier", "full": True, "cursor": "keep"})}
-    await app.receive(
-        "org", "docs", "source-id", env.reg.generation, raw, {"x-notion-signature": signature}
-    )
+    await _deliver(env)
     assert json.loads(env.sync["detail"]) == {
         "requested_at": "earlier",
         "full": True,
         "cursor": "keep",
     }
+    assert len(env.requests) == 1 and env.markers.pending[MARKER]
     with pytest.raises(DeliveryRefused):
         await app.receive("org", "docs", "source-id", env.reg.generation, raw, {})
+
+
+@pytest.mark.asyncio
+async def test_a_delivery_while_a_request_waits_writes_no_state_row(env: SimpleNamespace) -> None:
+    # A burst that read or wrote the megabyte state row per delivery would cost the
+    # callback its budget and the table a part per delivery.
+    await setup_notion(env)
+    await activate(env)
+    await _deliver(env)
+    reads, requests, marked = len(env.reads), len(env.requests), list(env.markers.writes)
+    assert (reads, requests, marked) == (1, 1, [(*MARKER, True)])
+    leases = env.leases
+    for _ in range(50):
+        await _deliver(env)
+    assert (len(env.reads), len(env.requests)) == (reads, requests)
+    assert env.markers.writes == marked
+    # Nor is the namespace's sources lease taken: it would queue a burst on one source.
+    assert env.leases == leases
+    with pytest.raises(DeliveryRefused):  # the proof still comes first
+        await app.receive("org", "docs", "source-id", env.reg.generation, _page_edit()[0], {})
+
+
+@pytest.mark.asyncio
+async def test_a_second_delivery_past_the_marker_read_reads_no_state(env: SimpleNamespace) -> None:
+    # Two deliveries can both read no marker before the lease. The second then finds the
+    # first one's marker under the lease, and must not read the megabyte state for it.
+    env.markers.pending[MARKER] = True
+    await app.request_sync(env.src)
+    assert env.reads == [] and env.requests == []
+    assert env.markers.writes == []
+
+
+@pytest.mark.asyncio
+async def test_a_delivery_that_fails_its_proof_costs_the_setup_read_only(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A request with no proof must not be answered from the state of the source, its
+    # namespace or an erasure, nor cost their reads.
+    await setup_notion(env)
+    await activate(env)
+    setups = AsyncMock(side_effect=app.store.get)
+    source = AsyncMock(side_effect=app.source_store.get_source)
+    namespace = AsyncMock()
+    erasure = AsyncMock(side_effect=ErasureRunningError("an erasure will still run"))
+    monkeypatch.setattr(app.store, "get", setups)
+    monkeypatch.setattr(app.source_store, "get_source", source)
+    monkeypatch.setattr(app.sources, "_require_source_namespace", namespace)
+    monkeypatch.setattr(app.sources, "_require_no_erasure", erasure)
+    raw, headers = _page_edit()
+    with pytest.raises(DeliveryRefused):
+        await app.receive("org", "docs", "source-id", env.reg.generation, raw, {})
+    assert (setups.await_count, source.await_count) == (1, 0)
+    assert (namespace.await_count, erasure.await_count) == (0, 0)
+    assert env.markers.reads == []
+    # The same delivery with its proof is refused by what the unproven one never reached.
+    with pytest.raises(ErasureRunningError):
+        await app.receive("org", "docs", "source-id", env.reg.generation, raw, headers)
+    # A burst's delivery reads the setup its proof was checked on once.
+    monkeypatch.setattr(app.sources, "_require_no_erasure", AsyncMock())
+    env.markers.pending[MARKER] = True
+    setups.reset_mock()
+    await app.receive("org", "docs", "source-id", env.reg.generation, raw, headers)
+    assert setups.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a_delivery_that_records_a_request_moves_last_delivery_at(
+    env: SimpleNamespace,
+) -> None:
+    # An admin checking that push works reads this time: it must move with the request.
+    await setup_notion(env)
+    await activate(env)
+    assert await _last_delivery_at(env) == ""
+    await _deliver(env)
+    first = await _last_delivery_at(env)
+    assert datetime.fromisoformat(first).tzinfo is not None
+    detail = json.loads(env.sync["detail"])
+    # One state write carries the request and the time.
+    assert detail["push_delivered_at"] == first and len(env.requests) == 1
+    assert set(env.requests[0][1]) == {"requested_at", "full", "push_delivered_at"}
+
+
+@pytest.mark.asyncio
+async def test_a_delivery_that_joins_a_waiting_request_does_not(env: SimpleNamespace) -> None:
+    # Moving the time for a joined delivery would cost a state write per delivery.
+    await setup_notion(env)
+    await activate(env)
+    stored = {"requested_at": "earlier", "push_delivered_at": "2026-01-01T00:00:00+00:00"}
+    env.sync = {"detail": json.dumps(stored)}
+    for pending in (False, True):  # a turn runs on the request, then its marker waits
+        env.markers.pending[MARKER] = pending
+        await _deliver(env)
+        assert json.loads(env.sync["detail"]) == stored and env.requests == []
+        assert await _last_delivery_at(env) == "2026-01-01T00:00:00+00:00"
+    assert env.markers.writes == [(*MARKER, True)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusal", ["failing", "inactive", "erasure"])
+async def test_a_delivery_start_soon_refuses_records_the_request_without_a_marker(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, refusal: str
+) -> None:
+    # A marker for a failing source would give it more provider requests than polling.
+    await setup_notion(env)
+    await activate(env)
+    if refusal == "failing":
+        env.sync = {"detail": json.dumps({"status": "rate_limited"})}
+    elif refusal == "inactive":
+        inactive = AsyncMock(return_value={("org", "docs")})
+        monkeypatch.setattr(app.source_store, "inactive_namespaces", inactive)
+    else:
+        monkeypatch.setattr(app.sources, "erasure_open", AsyncMock(return_value=True))
+    for _ in range(3):
+        await _deliver(env)
+    assert len(env.requests) == 1 and json.loads(env.sync["detail"])["requested_at"]
+    assert env.markers.writes == [] and not env.markers.pending.get(MARKER)
+
+
+def test_push_status_parses_an_answer_without_the_new_field() -> None:
+    # A build that does not know the field answers without it: that reads as no delivery,
+    # never as a refused answer.
+    answer = {"enabled": True, "status": "active", "provider": "notion", "channels": 0}
+    assert PushStatusOutput.model_validate(answer).last_delivery_at == ""
+
+
+async def _active(env: SimpleNamespace, provider: str) -> None:
+    """An active setup of `provider` for the env's source."""
+    env.src = dataclasses.replace(env.src, kind=provider)
+    if provider == "notion":
+        await setup_notion(env)
+        await activate(env)
+    elif provider == "linear":
+        pending = await app.handle_configure(
+            PushConfigureInput(org="org", namespace="docs", name="source")
+        )
+        await app.handle_confirm(
+            PushConfirmInput(
+                org="org",
+                namespace="docs",
+                name="source",
+                generation=pending.generation,
+                signing_secret="signing-secret",
+            )
+        )
+    else:
+        channel = {
+            "id": "channel",
+            "token": "channel-token",
+            "resource_id": "resource",
+            "expiration": time.time() + 3600,
+        }
+        env.reg = PushRegistration(
+            org="org",
+            namespace="docs",
+            name="source",
+            source_id="source-id",
+            provider="gdrive",
+            generation="generation",
+            fingerprint=app._fingerprint(env.src),
+            status="active",
+            secret_enc=app._sealed({"channels": [channel]}),
+        )
+    env.reads.clear()  # a setup op's answer reads the state; a delivery's reads follow
+
+
+def _proven(provider: str, kind: str) -> tuple[bytes, dict[str, str]]:
+    """A delivery of `kind` with the proof `_active` set up, as the route passes it."""
+    if provider == "linear":
+        raw = json.dumps(
+            {
+                "organizationId": "organization",
+                "webhookTimestamp": int(time.time() * 1000),
+                "type": kind,
+            }
+        ).encode()
+        proof = hmac.new(b"signing-secret", raw, hashlib.sha256).hexdigest()
+        return raw, {"linear-signature": proof}
+    if provider == "notion":
+        raw = json.dumps({"workspace_id": "workspace", "type": kind}).encode()
+        proof = hmac.new(b"verification-challenge", raw, hashlib.sha256).hexdigest()
+        return raw, {"x-notion-signature": "sha256=" + proof}
+    return b"", {
+        "x-goog-channel-id": "channel",
+        "x-goog-channel-token": "channel-token",
+        "x-goog-resource-id": "resource",
+        "x-goog-resource-state": kind,
+    }
+
+
+_IRRELEVANT = [
+    (provider, kind)
+    for provider, kinds in sorted(app.domain.IRRELEVANT_TYPES.items())
+    for kind in sorted(kinds)
+] + [("gdrive", "sync")]
+_RELEVANT = {"linear": "Document", "notion": "page.content_updated", "gdrive": "change"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("provider", "kind"), _IRRELEVANT)
+async def test_an_irrelevant_verified_delivery_reads_and_writes_nothing(
+    env: SimpleNamespace, provider: str, kind: str
+) -> None:
+    await _active(env, provider)
+    writes = len(env.writes)
+
+    async def deliver(raw: bytes, headers: dict[str, str]) -> None:
+        await app.receive("org", "docs", "source-id", env.reg.generation, raw, headers)
+
+    raw, headers = _proven(provider, kind)
+    leases = env.leases
+    await deliver(raw, headers)
+    assert env.reads == [] and env.requests == [] and len(env.writes) == writes
+    assert env.leases == leases
+    # The proof comes before relevance: the same delivery without it is refused.
+    with pytest.raises(DeliveryRefused):
+        await deliver(raw, {})
+    assert env.reads == [] and env.requests == [] and len(env.writes) == writes
+    # The same setup records a request for a type that is not denied.
+    await deliver(*_proven(provider, _RELEVANT[provider]))
+    assert len(env.reads) == 1 and len(env.requests) == 1 and len(env.writes) == writes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("provider", "kind"), _IRRELEVANT)
+async def test_an_irrelevant_verified_delivery_to_a_worker_source_is_refused(
+    env: SimpleNamespace, provider: str, kind: str
+) -> None:
+    await _active(env, provider)
+    # A worker owns the source now: the callback refuses a proven delivery before its
+    # type decides the answer, so a denied type is not answered 200 for a worker source.
+    env.src = dataclasses.replace(env.src, credential_mode="worker")
+    writes = len(env.writes)
+    raw, headers = _proven(provider, kind)
+    with pytest.raises(DeliveryRefused, match="^push setup no longer current$"):
+        await app.receive("org", "docs", "source-id", env.reg.generation, raw, headers)
+    assert env.reads == [] and env.requests == [] and len(env.writes) == writes
 
 
 @pytest.mark.asyncio
@@ -608,3 +883,82 @@ async def test_registry_maintenance_cursor_follows_the_namespace_key(scan: str) 
             return []
 
     assert await getattr(source_push, scan)(after, ch=Ch()) == []
+
+
+@pytest.mark.asyncio
+async def test_confirm_refuses_a_source_a_worker_took_before_the_lease(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await setup_notion(env)
+    await capture(env)
+    reads: list[KnowledgeSource] = []
+
+    async def changing(org: str, namespace: str, name: str) -> KnowledgeSource:
+        # A worker takes the row right after the unleased read; every later read sees it.
+        reads.append(env.src)
+        env.src = dataclasses.replace(env.src, credential_mode="worker")
+        return reads[-1]
+
+    monkeypatch.setattr(app.sources, "_source_or_404", changing)
+    with pytest.raises(app.ValidationError) as refused:
+        await app.handle_confirm(
+            PushConfirmInput(
+                org="org", namespace="docs", name="source", generation=env.reg.generation
+            )
+        )
+    assert refused.value.to_detail()["code"] == "SOURCE_WORKER_OWNED" and len(reads) == 2
+
+
+@pytest.mark.asyncio
+async def test_push_setup_refuses_a_worker_source_for_good(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await setup_notion(env)
+    await capture(env)
+    env.src = dataclasses.replace(env.src, credential_mode="worker")
+    # The real served check, which also refuses a worker row but as a retryable code.
+    monkeypatch.setattr(app.sources, "_require_served", _REQUIRE_SERVED)
+    for call in (
+        lambda: app.handle_configure(
+            PushConfigureInput(org="org", namespace="docs", name="source")
+        ),
+        lambda: app.handle_status(PushStatusInput(org="org", namespace="docs", name="source")),
+        lambda: app.handle_confirm(
+            PushConfirmInput(
+                org="org", namespace="docs", name="source", generation=env.reg.generation
+            )
+        ),
+    ):
+        with pytest.raises(app.ValidationError) as refused:
+            await call()
+        assert refused.value.to_detail()["code"] == "SOURCE_WORKER_OWNED"
+    # Webhook delivery and Drive renewal read the source through `_fresh`, whose refusal
+    # names nothing: the public callback answers it with a bare 403.
+    with pytest.raises(DeliveryRefused, match="^push setup no longer current$"):
+        await app._fresh(env.reg)
+
+
+@pytest.mark.asyncio
+async def test_confirm_refuses_a_source_added_again_before_the_lease(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await setup_notion(env)
+    await capture(env)
+    reads: list[KnowledgeSource] = []
+
+    async def changing(org: str, namespace: str, name: str) -> KnowledgeSource:
+        # Removed and added again under the same name right after the unleased read.
+        reads.append(env.src)
+        env.src = dataclasses.replace(env.src, source_id=str(uuid.uuid4()))
+        return reads[-1]
+
+    monkeypatch.setattr(app.sources, "_source_or_404", changing)
+    writes = len(env.writes)
+    with pytest.raises(app.SourceReplacedError):
+        await app.handle_confirm(
+            PushConfirmInput(
+                org="org", namespace="docs", name="source", generation=env.reg.generation
+            )
+        )
+    # Nothing was confirmed: the pending setup stays as it was.
+    assert len(reads) == 2 and len(env.writes) == writes and env.reg.status == "pending"

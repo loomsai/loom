@@ -1,0 +1,2071 @@
+{
+ "harness": "bench/write_contention.py",
+ "setup": {
+  "host": "32 cores, shared with other workloads (host_load_1m_max, host_memory_stall_pct_max per run); a run that gave no verdict for its host was taken again",
+  "clickhouse": "clickhouse/clickhouse-server:latest (26.11.15.10) in Docker, data on a 6 GiB tmpfs, max_server_memory_usage 3 GiB, container 9 GiB",
+  "postgres": "postgres:16 in Docker, data on tmpfs, fsync, synchronous_commit and full_page_writes off, no standby, max_connections 400, log_lock_waits on, deadlock_timeout 200ms, log_timezone UTC",
+  "providers": "fake embedder and LLM",
+  "profile": "8 closed-loop clients for 90 s, round-robin over the processes, background workers on the first; writes spread over 20 user ids or all at '-'; each delete forgets a key the run set; each insert into loom.memory_embeddings slowed 100 ms",
+  "stores": "fresh and freshly migrated for each run, seeded with 2,000 memories in org00/main and 20 in each other namespace"
+ },
+ "runs": [
+  {
+   "authority": "postgres",
+   "mode": "users",
+   "processes": 2,
+   "requests": 2561,
+   "rps": 28.2,
+   "host_load_1m_max": 17.2,
+   "host_cores": 32,
+   "host_memory_stall_pct_max": 1.01,
+   "clickhouse_memory_refusals": 0,
+   "deletes": {
+    "tombstoned": 108,
+    "missed": 2,
+    "failed": 0
+   },
+   "share_503_pct": {
+    "memory.bulk_set": 5.8,
+    "memory.delete": 0.0,
+    "memory.get": 0.0,
+    "memory.pin": 5.66,
+    "memory.search": 0.0,
+    "memory.set": 0.0,
+    "working_memory.get": 0.0,
+    "working_memory.set": 0.0
+   },
+   "slowest_call_ms": {
+    "memory.bulk_set": 4535.6,
+    "memory.delete": 2903.5,
+    "memory.get": 336.4,
+    "memory.pin": 3507.6,
+    "memory.search": 2240.2,
+    "memory.set": 2162.8,
+    "working_memory.get": 186.8,
+    "working_memory.set": 358.9
+   },
+   "codes_5xx": {
+    "memory.bulk_set": {
+     "ADMISSION_CONTENDED": 4
+    },
+    "memory.pin": {
+     "ADMISSION_CONTENDED": 1,
+     "PROJECTION_BEHIND": 2
+    }
+   },
+   "admission_contended": 5,
+   "pg_log_lines_read": 22,
+   "lock_waits_over_200ms": {
+    "scope_generations": 1
+   },
+   "gated_lock_wait_ms": {
+    "n": 1,
+    "p50": 200.2,
+    "p99": 200.2,
+    "max": 200.2
+   },
+   "commit_hold_ms": {
+    "n": 794,
+    "p50": 8.4,
+    "p99": 382.7,
+    "max": 722.4
+   },
+   "bulk_commit_hold_ms": {
+    "n": 100,
+    "p50": 31.4,
+    "p99": 290.0,
+    "max": 290.0
+   },
+   "send_fence_hold_ms": {
+    "n": 437,
+    "p50": 154.6,
+    "p99": 598.1,
+    "max": 717.8
+   },
+   "send_head_lock_hold_ms": {
+    "n": 437,
+    "p50": 129.4,
+    "p99": 354.5,
+    "max": 449.9
+   },
+   "commits_rolled_back": {
+    "commit": {
+     "of": 794,
+     "by_error": {
+      "AdmissionMoved": 67
+     }
+    },
+    "bulk_commit": {
+     "of": 100,
+     "by_error": {
+      "AdmissionMoved": 35
+     }
+    }
+   },
+   "bulk_returns_to_verdicts": {
+    "0": 62,
+    "1": 7
+   },
+   "gate": {
+    "under_1pct_503": false,
+    "no_other_5xx": true,
+    "no_transport_error": true,
+    "no_admission_contended": false,
+    "clickhouse_unsaturated": true,
+    "host_unsaturated": true,
+    "no_gated_lock_wait": false,
+    "passed": false
+   },
+   "pg_log_settings": {
+    "log_lock_waits": "on",
+    "deadlock_timeout": "200ms",
+    "log_line_prefix": "%m [%p] "
+   },
+   "seed": 188366439,
+   "window": [
+    1796930385.6646838,
+    1796930476.4181862
+   ],
+   "ops": {
+    "memory.bulk_set": {
+     "calls": 69,
+     "p50_ms": 1992.3,
+     "p99_ms": 4535.6,
+     "max_ms": 4535.6,
+     "status": {
+      "200": 65,
+      "503": 4
+     },
+     "codes_5xx": {
+      "ADMISSION_CONTENDED": 4
+     },
+     "messages_5xx": {
+      "ADMISSION_CONTENDED": [
+       "writes to 'main' kept changing this batch's verdicts"
+      ]
+     }
+    },
+    "memory.delete": {
+     "calls": 110,
+     "p50_ms": 727.8,
+     "p99_ms": 2460.7,
+     "max_ms": 2903.5,
+     "status": {
+      "200": 110
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.get": {
+     "calls": 1139,
+     "p50_ms": 11.2,
+     "p99_ms": 254.3,
+     "max_ms": 336.4,
+     "status": {
+      "200": 1139
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.pin": {
+     "calls": 53,
+     "p50_ms": 269.8,
+     "p99_ms": 3507.6,
+     "max_ms": 3507.6,
+     "status": {
+      "200": 50,
+      "503": 3
+     },
+     "codes_5xx": {
+      "ADMISSION_CONTENDED": 1,
+      "PROJECTION_BEHIND": 2
+     },
+     "messages_5xx": {
+      "ADMISSION_CONTENDED": [
+       "commits to 'main' kept changing this write's verdict"
+      ],
+      "PROJECTION_BEHIND": [
+       "earlier writes to 'main' have not reached search yet"
+      ]
+     }
+    },
+    "memory.search": {
+     "calls": 452,
+     "p50_ms": 463.3,
+     "p99_ms": 1752.0,
+     "max_ms": 2240.2,
+     "status": {
+      "200": 452
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.set": {
+     "calls": 569,
+     "p50_ms": 123.4,
+     "p99_ms": 1406.0,
+     "max_ms": 2162.8,
+     "status": {
+      "200": 569
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "working_memory.get": {
+     "calls": 84,
+     "p50_ms": 19.5,
+     "p99_ms": 186.8,
+     "max_ms": 186.8,
+     "status": {
+      "200": 84
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "working_memory.set": {
+     "calls": 85,
+     "p50_ms": 18.3,
+     "p99_ms": 358.9,
+     "max_ms": 358.9,
+     "status": {
+      "200": 85
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    }
+   }
+  },
+  {
+   "authority": "postgres",
+   "mode": "dash",
+   "processes": 2,
+   "requests": 3083,
+   "rps": 33.8,
+   "host_load_1m_max": 16.3,
+   "host_cores": 32,
+   "host_memory_stall_pct_max": 0.14,
+   "clickhouse_memory_refusals": 0,
+   "deletes": {
+    "tombstoned": 139,
+    "missed": 0,
+    "failed": 0
+   },
+   "share_503_pct": {
+    "memory.bulk_set": 0.0,
+    "memory.delete": 0.0,
+    "memory.get": 0.0,
+    "memory.pin": 0.0,
+    "memory.search": 0.0,
+    "memory.set": 0.0,
+    "working_memory.get": 0.0,
+    "working_memory.set": 0.0
+   },
+   "slowest_call_ms": {
+    "memory.bulk_set": 4392.0,
+    "memory.delete": 1530.6,
+    "memory.get": 267.6,
+    "memory.pin": 1446.8,
+    "memory.search": 1510.9,
+    "memory.set": 3398.5,
+    "working_memory.get": 311.6,
+    "working_memory.set": 305.0
+   },
+   "codes_5xx": {},
+   "admission_contended": 0,
+   "pg_log_lines_read": 5,
+   "lock_waits_over_200ms": {},
+   "gated_lock_wait_ms": {
+    "n": 0
+   },
+   "commit_hold_ms": {
+    "n": 1239,
+    "p50": 9.1,
+    "p99": 163.2,
+    "max": 332.1
+   },
+   "bulk_commit_hold_ms": {
+    "n": 103,
+    "p50": 24.8,
+    "p99": 140.2,
+    "max": 155.9
+   },
+   "send_fence_hold_ms": {
+    "n": 574,
+    "p50": 147.8,
+    "p99": 414.1,
+    "max": 557.2
+   },
+   "send_head_lock_hold_ms": {
+    "n": 574,
+    "p50": 127.0,
+    "p99": 335.4,
+    "max": 425.4
+   },
+   "commits_rolled_back": {
+    "commit": {
+     "of": 1239,
+     "by_error": {
+      "AdmissionMoved": 319
+     }
+    },
+    "bulk_commit": {
+     "of": 103,
+     "by_error": {
+      "AdmissionMoved": 45
+     }
+    }
+   },
+   "bulk_returns_to_verdicts": {
+    "0": 50,
+    "1": 7,
+    "2": 1
+   },
+   "gate": {
+    "under_1pct_503": true,
+    "no_other_5xx": true,
+    "no_transport_error": true,
+    "no_admission_contended": true,
+    "clickhouse_unsaturated": true,
+    "host_unsaturated": true,
+    "no_gated_lock_wait": true,
+    "passed": true
+   },
+   "pg_log_settings": {
+    "log_lock_waits": "on",
+    "deadlock_timeout": "200ms",
+    "log_line_prefix": "%m [%p] "
+   },
+   "seed": 823839794,
+   "window": [
+    1796930598.292591,
+    1796930689.4855087
+   ],
+   "ops": {
+    "memory.bulk_set": {
+     "calls": 58,
+     "p50_ms": 1472.2,
+     "p99_ms": 4392.0,
+     "max_ms": 4392.0,
+     "status": {
+      "200": 58
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.delete": {
+     "calls": 139,
+     "p50_ms": 657.0,
+     "p99_ms": 1486.1,
+     "max_ms": 1530.6,
+     "status": {
+      "200": 139
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.get": {
+     "calls": 1372,
+     "p50_ms": 9.9,
+     "p99_ms": 175.4,
+     "max_ms": 267.6,
+     "status": {
+      "200": 1372
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.pin": {
+     "calls": 75,
+     "p50_ms": 136.8,
+     "p99_ms": 1446.8,
+     "max_ms": 1446.8,
+     "status": {
+      "200": 75
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.search": {
+     "calls": 519,
+     "p50_ms": 295.2,
+     "p99_ms": 1112.6,
+     "max_ms": 1510.9,
+     "status": {
+      "200": 519
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.set": {
+     "calls": 706,
+     "p50_ms": 176.9,
+     "p99_ms": 2054.3,
+     "max_ms": 3398.5,
+     "status": {
+      "200": 706
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "working_memory.get": {
+     "calls": 120,
+     "p50_ms": 15.9,
+     "p99_ms": 90.5,
+     "max_ms": 311.6,
+     "status": {
+      "200": 120
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "working_memory.set": {
+     "calls": 94,
+     "p50_ms": 15.4,
+     "p99_ms": 305.0,
+     "max_ms": 305.0,
+     "status": {
+      "200": 94
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    }
+   }
+  },
+  {
+   "authority": "postgres",
+   "mode": "users",
+   "processes": 4,
+   "requests": 3674,
+   "rps": 39.8,
+   "host_load_1m_max": 21.4,
+   "host_cores": 32,
+   "host_memory_stall_pct_max": 0.0,
+   "clickhouse_memory_refusals": 0,
+   "deletes": {
+    "tombstoned": 158,
+    "missed": 0,
+    "failed": 0
+   },
+   "share_503_pct": {
+    "memory.bulk_set": 8.7,
+    "memory.delete": 0.0,
+    "memory.get": 0.0,
+    "memory.pin": 0.0,
+    "memory.search": 0.0,
+    "memory.set": 0.0,
+    "working_memory.get": 0.0,
+    "working_memory.set": 0.0
+   },
+   "slowest_call_ms": {
+    "memory.bulk_set": 4443.1,
+    "memory.delete": 2820.7,
+    "memory.get": 568.9,
+    "memory.pin": 2880.8,
+    "memory.search": 1746.0,
+    "memory.set": 2114.9,
+    "working_memory.get": 349.7,
+    "working_memory.set": 332.4
+   },
+   "codes_5xx": {
+    "memory.bulk_set": {
+     "ADMISSION_CONTENDED": 6
+    }
+   },
+   "admission_contended": 6,
+   "pg_log_lines_read": 5,
+   "lock_waits_over_200ms": {},
+   "gated_lock_wait_ms": {
+    "n": 0
+   },
+   "commit_hold_ms": {
+    "n": 1245,
+    "p50": 4.9,
+    "p99": 265.4,
+    "max": 651.6
+   },
+   "bulk_commit_hold_ms": {
+    "n": 161,
+    "p50": 15.4,
+    "p99": 227.9,
+    "max": 240.7
+   },
+   "send_fence_hold_ms": {
+    "n": 916,
+    "p50": 139.1,
+    "p99": 442.2,
+    "max": 701.7
+   },
+   "send_head_lock_hold_ms": {
+    "n": 916,
+    "p50": 123.2,
+    "p99": 281.9,
+    "max": 405.6
+   },
+   "commits_rolled_back": {
+    "commit": {
+     "of": 1245,
+     "by_error": {
+      "AdmissionMoved": 164
+     }
+    },
+    "bulk_commit": {
+     "of": 161,
+     "by_error": {
+      "AdmissionMoved": 98
+     }
+    }
+   },
+   "bulk_returns_to_verdicts": {
+    "0": 55,
+    "1": 8,
+    "2": 5,
+    "4": 1
+   },
+   "gate": {
+    "under_1pct_503": false,
+    "no_other_5xx": true,
+    "no_transport_error": true,
+    "no_admission_contended": false,
+    "clickhouse_unsaturated": true,
+    "host_unsaturated": true,
+    "no_gated_lock_wait": true,
+    "passed": false
+   },
+   "pg_log_settings": {
+    "log_lock_waits": "on",
+    "deadlock_timeout": "200ms",
+    "log_line_prefix": "%m [%p] "
+   },
+   "seed": 281815711,
+   "window": [
+    1796930790.7542956,
+    1796930882.9652963
+   ],
+   "ops": {
+    "memory.bulk_set": {
+     "calls": 69,
+     "p50_ms": 1870.3,
+     "p99_ms": 4443.1,
+     "max_ms": 4443.1,
+     "status": {
+      "200": 63,
+      "503": 6
+     },
+     "codes_5xx": {
+      "ADMISSION_CONTENDED": 6
+     },
+     "messages_5xx": {
+      "ADMISSION_CONTENDED": [
+       "writes to 'main' kept changing this batch's verdicts"
+      ]
+     }
+    },
+    "memory.delete": {
+     "calls": 158,
+     "p50_ms": 464.5,
+     "p99_ms": 2070.4,
+     "max_ms": 2820.7,
+     "status": {
+      "200": 158
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.get": {
+     "calls": 1632,
+     "p50_ms": 8.4,
+     "p99_ms": 209.3,
+     "max_ms": 568.9,
+     "status": {
+      "200": 1632
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.pin": {
+     "calls": 86,
+     "p50_ms": 177.3,
+     "p99_ms": 2880.8,
+     "max_ms": 2880.8,
+     "status": {
+      "200": 86
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.search": {
+     "calls": 623,
+     "p50_ms": 196.4,
+     "p99_ms": 1383.5,
+     "max_ms": 1746.0,
+     "status": {
+      "200": 623
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.set": {
+     "calls": 837,
+     "p50_ms": 107.3,
+     "p99_ms": 1216.9,
+     "max_ms": 2114.9,
+     "status": {
+      "200": 837
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "working_memory.get": {
+     "calls": 153,
+     "p50_ms": 14.7,
+     "p99_ms": 201.3,
+     "max_ms": 349.7,
+     "status": {
+      "200": 153
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "working_memory.set": {
+     "calls": 116,
+     "p50_ms": 13.5,
+     "p99_ms": 320.6,
+     "max_ms": 332.4,
+     "status": {
+      "200": 116
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    }
+   }
+  },
+  {
+   "authority": "postgres",
+   "mode": "dash",
+   "processes": 4,
+   "requests": 3228,
+   "rps": 35.3,
+   "host_load_1m_max": 23.5,
+   "host_cores": 32,
+   "host_memory_stall_pct_max": 0.0,
+   "clickhouse_memory_refusals": 0,
+   "deletes": {
+    "tombstoned": 160,
+    "missed": 1,
+    "failed": 0
+   },
+   "share_503_pct": {
+    "memory.bulk_set": 3.7,
+    "memory.delete": 0.0,
+    "memory.get": 0.0,
+    "memory.pin": 0.0,
+    "memory.search": 0.0,
+    "memory.set": 0.0,
+    "working_memory.get": 0.0,
+    "working_memory.set": 0.0
+   },
+   "slowest_call_ms": {
+    "memory.bulk_set": 4424.3,
+    "memory.delete": 1981.7,
+    "memory.get": 228.5,
+    "memory.pin": 1612.7,
+    "memory.search": 1492.7,
+    "memory.set": 3043.8,
+    "working_memory.get": 204.1,
+    "working_memory.set": 182.4
+   },
+   "codes_5xx": {
+    "memory.bulk_set": {
+     "ADMISSION_CONTENDED": 3
+    }
+   },
+   "admission_contended": 3,
+   "pg_log_lines_read": 15,
+   "lock_waits_over_200ms": {
+    "ExclusiveLock on the refusal lock of user org03/-": 1,
+    "ExclusiveLock on the refusal lock of user org04/-": 1
+   },
+   "gated_lock_wait_ms": {
+    "n": 0
+   },
+   "commit_hold_ms": {
+    "n": 1399,
+    "p50": 5.2,
+    "p99": 132.2,
+    "max": 253.6
+   },
+   "bulk_commit_hold_ms": {
+    "n": 180,
+    "p50": 16.4,
+    "p99": 125.0,
+    "max": 162.6
+   },
+   "send_fence_hold_ms": {
+    "n": 829,
+    "p50": 139.4,
+    "p99": 340.5,
+    "max": 447.4
+   },
+   "send_head_lock_hold_ms": {
+    "n": 829,
+    "p50": 123.7,
+    "p99": 263.7,
+    "max": 396.0
+   },
+   "commits_rolled_back": {
+    "commit": {
+     "of": 1399,
+     "by_error": {
+      "AdmissionMoved": 491,
+      "HeadMoved": 1
+     }
+    },
+    "bulk_commit": {
+     "of": 180,
+     "by_error": {
+      "AdmissionMoved": 102
+     }
+    }
+   },
+   "bulk_returns_to_verdicts": {
+    "0": 66,
+    "1": 14,
+    "2": 1
+   },
+   "gate": {
+    "under_1pct_503": false,
+    "no_other_5xx": true,
+    "no_transport_error": true,
+    "no_admission_contended": false,
+    "clickhouse_unsaturated": true,
+    "host_unsaturated": true,
+    "no_gated_lock_wait": true,
+    "passed": false
+   },
+   "pg_log_settings": {
+    "log_lock_waits": "on",
+    "deadlock_timeout": "200ms",
+    "log_line_prefix": "%m [%p] "
+   },
+   "seed": 748163806,
+   "window": [
+    1796931332.2341478,
+    1796931423.77191
+   ],
+   "ops": {
+    "memory.bulk_set": {
+     "calls": 81,
+     "p50_ms": 1534.9,
+     "p99_ms": 4424.3,
+     "max_ms": 4424.3,
+     "status": {
+      "200": 78,
+      "503": 3
+     },
+     "codes_5xx": {
+      "ADMISSION_CONTENDED": 3
+     },
+     "messages_5xx": {
+      "ADMISSION_CONTENDED": [
+       "writes to 'main' kept changing this batch's verdicts"
+      ]
+     }
+    },
+    "memory.delete": {
+     "calls": 161,
+     "p50_ms": 449.7,
+     "p99_ms": 1331.3,
+     "max_ms": 1981.7,
+     "status": {
+      "200": 161
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.get": {
+     "calls": 1430,
+     "p50_ms": 8.2,
+     "p99_ms": 127.0,
+     "max_ms": 228.5,
+     "status": {
+      "200": 1430
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.pin": {
+     "calls": 69,
+     "p50_ms": 146.2,
+     "p99_ms": 1612.7,
+     "max_ms": 1612.7,
+     "status": {
+      "200": 69
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.search": {
+     "calls": 590,
+     "p50_ms": 194.0,
+     "p99_ms": 1114.4,
+     "max_ms": 1492.7,
+     "status": {
+      "200": 590
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.set": {
+     "calls": 678,
+     "p50_ms": 180.3,
+     "p99_ms": 2486.2,
+     "max_ms": 3043.8,
+     "status": {
+      "200": 678
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "working_memory.get": {
+     "calls": 104,
+     "p50_ms": 14.8,
+     "p99_ms": 124.3,
+     "max_ms": 204.1,
+     "status": {
+      "200": 104
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "working_memory.set": {
+     "calls": 115,
+     "p50_ms": 12.2,
+     "p99_ms": 169.0,
+     "max_ms": 182.4,
+     "status": {
+      "200": 115
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    }
+   }
+  },
+  {
+   "authority": "clickhouse",
+   "mode": "users",
+   "processes": 2,
+   "requests": 2860,
+   "rps": 31.5,
+   "host_load_1m_max": 19.1,
+   "host_cores": 32,
+   "host_memory_stall_pct_max": 0.0,
+   "clickhouse_memory_refusals": 0,
+   "deletes": {
+    "tombstoned": 127,
+    "missed": 2,
+    "failed": 0
+   },
+   "share_503_pct": {
+    "memory.bulk_set": 0.0,
+    "memory.delete": 0.0,
+    "memory.get": 0.0,
+    "memory.pin": 0.0,
+    "memory.search": 0.0,
+    "memory.set": 0.0,
+    "working_memory.get": 0.0,
+    "working_memory.set": 0.0
+   },
+   "slowest_call_ms": {
+    "memory.bulk_set": 6876.3,
+    "memory.delete": 2435.9,
+    "memory.get": 731.2,
+    "memory.pin": 1047.8,
+    "memory.search": 776.1,
+    "memory.set": 1794.3,
+    "working_memory.get": 340.7,
+    "working_memory.set": 303.0
+   },
+   "codes_5xx": {},
+   "admission_contended": 0,
+   "pg_log_lines_read": null,
+   "lock_waits_over_200ms": {},
+   "gated_lock_wait_ms": {
+    "n": 0
+   },
+   "commit_hold_ms": {
+    "n": 0
+   },
+   "bulk_commit_hold_ms": {
+    "n": 0
+   },
+   "send_fence_hold_ms": {
+    "n": 884,
+    "p50": 179.4,
+    "p99": 500.8,
+    "max": 833.5
+   },
+   "send_head_lock_hold_ms": {
+    "n": 0
+   },
+   "commits_rolled_back": {
+    "commit": {
+     "of": 0,
+     "by_error": {}
+    },
+    "bulk_commit": {
+     "of": 0,
+     "by_error": {}
+    }
+   },
+   "bulk_returns_to_verdicts": null,
+   "gate": {
+    "under_1pct_503": true,
+    "no_other_5xx": true,
+    "no_transport_error": true,
+    "no_admission_contended": true,
+    "clickhouse_unsaturated": true,
+    "host_unsaturated": true,
+    "passed": true
+   },
+   "seed": 887735742,
+   "window": [
+    1796931593.094954,
+    1796931683.796021
+   ],
+   "ops": {
+    "memory.bulk_set": {
+     "calls": 48,
+     "p50_ms": 2066.4,
+     "p99_ms": 6876.3,
+     "max_ms": 6876.3,
+     "status": {
+      "200": 48
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.delete": {
+     "calls": 129,
+     "p50_ms": 488.6,
+     "p99_ms": 2194.9,
+     "max_ms": 2435.9,
+     "status": {
+      "200": 129
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.get": {
+     "calls": 1300,
+     "p50_ms": 32.0,
+     "p99_ms": 348.8,
+     "max_ms": 731.2,
+     "status": {
+      "200": 1300
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.pin": {
+     "calls": 52,
+     "p50_ms": 433.0,
+     "p99_ms": 1047.8,
+     "max_ms": 1047.8,
+     "status": {
+      "200": 52
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.search": {
+     "calls": 471,
+     "p50_ms": 155.1,
+     "p99_ms": 642.2,
+     "max_ms": 776.1,
+     "status": {
+      "200": 471
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.set": {
+     "calls": 657,
+     "p50_ms": 419.2,
+     "p99_ms": 1302.5,
+     "max_ms": 1794.3,
+     "status": {
+      "200": 657
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "working_memory.get": {
+     "calls": 103,
+     "p50_ms": 15.7,
+     "p99_ms": 202.6,
+     "max_ms": 340.7,
+     "status": {
+      "200": 103
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "working_memory.set": {
+     "calls": 100,
+     "p50_ms": 15.4,
+     "p99_ms": 303.0,
+     "max_ms": 303.0,
+     "status": {
+      "200": 100
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    }
+   }
+  },
+  {
+   "authority": "clickhouse",
+   "mode": "dash",
+   "processes": 2,
+   "requests": 2648,
+   "rps": 29.3,
+   "host_load_1m_max": 11.3,
+   "host_cores": 32,
+   "host_memory_stall_pct_max": 0.0,
+   "clickhouse_memory_refusals": 0,
+   "deletes": {
+    "tombstoned": 137,
+    "missed": 1,
+    "failed": 0
+   },
+   "share_503_pct": {
+    "memory.bulk_set": 0.0,
+    "memory.delete": 0.0,
+    "memory.get": 0.0,
+    "memory.pin": 0.0,
+    "memory.search": 0.0,
+    "memory.set": 0.0,
+    "working_memory.get": 0.0,
+    "working_memory.set": 0.0
+   },
+   "slowest_call_ms": {
+    "memory.bulk_set": 7445.4,
+    "memory.delete": 3874.8,
+    "memory.get": 483.0,
+    "memory.pin": 884.6,
+    "memory.search": 652.1,
+    "memory.set": 1976.9,
+    "working_memory.get": 122.3,
+    "working_memory.set": 116.2
+   },
+   "codes_5xx": {},
+   "admission_contended": 0,
+   "pg_log_lines_read": null,
+   "lock_waits_over_200ms": {},
+   "gated_lock_wait_ms": {
+    "n": 0
+   },
+   "commit_hold_ms": {
+    "n": 0
+   },
+   "bulk_commit_hold_ms": {
+    "n": 0
+   },
+   "send_fence_hold_ms": {
+    "n": 869,
+    "p50": 182.8,
+    "p99": 440.0,
+    "max": 554.1
+   },
+   "send_head_lock_hold_ms": {
+    "n": 0
+   },
+   "commits_rolled_back": {
+    "commit": {
+     "of": 0,
+     "by_error": {}
+    },
+    "bulk_commit": {
+     "of": 0,
+     "by_error": {}
+    }
+   },
+   "bulk_returns_to_verdicts": null,
+   "gate": {
+    "under_1pct_503": true,
+    "no_other_5xx": true,
+    "no_transport_error": true,
+    "no_admission_contended": true,
+    "clickhouse_unsaturated": true,
+    "host_unsaturated": true,
+    "passed": true
+   },
+   "seed": 217902198,
+   "window": [
+    1796931817.4204764,
+    1796931907.8155549
+   ],
+   "ops": {
+    "memory.bulk_set": {
+     "calls": 64,
+     "p50_ms": 1794.1,
+     "p99_ms": 7445.4,
+     "max_ms": 7445.4,
+     "status": {
+      "200": 64
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.delete": {
+     "calls": 138,
+     "p50_ms": 554.5,
+     "p99_ms": 2416.6,
+     "max_ms": 3874.8,
+     "status": {
+      "200": 138
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.get": {
+     "calls": 1139,
+     "p50_ms": 45.2,
+     "p99_ms": 190.6,
+     "max_ms": 483.0,
+     "status": {
+      "200": 1139
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.pin": {
+     "calls": 55,
+     "p50_ms": 414.5,
+     "p99_ms": 884.6,
+     "max_ms": 884.6,
+     "status": {
+      "200": 55
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.search": {
+     "calls": 448,
+     "p50_ms": 142.1,
+     "p99_ms": 448.0,
+     "max_ms": 652.1,
+     "status": {
+      "200": 448
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.set": {
+     "calls": 613,
+     "p50_ms": 449.8,
+     "p99_ms": 1365.1,
+     "max_ms": 1976.9,
+     "status": {
+      "200": 613
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "working_memory.get": {
+     "calls": 101,
+     "p50_ms": 15.1,
+     "p99_ms": 112.7,
+     "max_ms": 122.3,
+     "status": {
+      "200": 101
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "working_memory.set": {
+     "calls": 90,
+     "p50_ms": 14.8,
+     "p99_ms": 116.2,
+     "max_ms": 116.2,
+     "status": {
+      "200": 90
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    }
+   }
+  },
+  {
+   "authority": "clickhouse",
+   "mode": "users",
+   "processes": 4,
+   "requests": 3074,
+   "rps": 33.6,
+   "host_load_1m_max": 17.2,
+   "host_cores": 32,
+   "host_memory_stall_pct_max": 0.0,
+   "clickhouse_memory_refusals": 0,
+   "deletes": {
+    "tombstoned": 143,
+    "missed": 0,
+    "failed": 0
+   },
+   "share_503_pct": {
+    "memory.bulk_set": 0.0,
+    "memory.delete": 0.0,
+    "memory.get": 0.0,
+    "memory.pin": 0.0,
+    "memory.search": 0.0,
+    "memory.set": 0.0,
+    "working_memory.get": 0.0,
+    "working_memory.set": 0.0
+   },
+   "slowest_call_ms": {
+    "memory.bulk_set": 5238.3,
+    "memory.delete": 1635.5,
+    "memory.get": 376.3,
+    "memory.pin": 1070.6,
+    "memory.search": 730.6,
+    "memory.set": 1896.1,
+    "working_memory.get": 204.3,
+    "working_memory.set": 169.6
+   },
+   "codes_5xx": {},
+   "admission_contended": 0,
+   "pg_log_lines_read": null,
+   "lock_waits_over_200ms": {},
+   "gated_lock_wait_ms": {
+    "n": 0
+   },
+   "commit_hold_ms": {
+    "n": 0
+   },
+   "bulk_commit_hold_ms": {
+    "n": 0
+   },
+   "send_fence_hold_ms": {
+    "n": 956,
+    "p50": 171.6,
+    "p99": 450.2,
+    "max": 657.2
+   },
+   "send_head_lock_hold_ms": {
+    "n": 0
+   },
+   "commits_rolled_back": {
+    "commit": {
+     "of": 0,
+     "by_error": {}
+    },
+    "bulk_commit": {
+     "of": 0,
+     "by_error": {}
+    }
+   },
+   "bulk_returns_to_verdicts": null,
+   "gate": {
+    "under_1pct_503": true,
+    "no_other_5xx": true,
+    "no_transport_error": true,
+    "no_admission_contended": true,
+    "clickhouse_unsaturated": true,
+    "host_unsaturated": true,
+    "passed": true
+   },
+   "seed": 288203332,
+   "window": [
+    1796932008.4929469,
+    1796932099.905259
+   ],
+   "ops": {
+    "memory.bulk_set": {
+     "calls": 66,
+     "p50_ms": 1732.0,
+     "p99_ms": 5238.3,
+     "max_ms": 5238.3,
+     "status": {
+      "200": 66
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.delete": {
+     "calls": 143,
+     "p50_ms": 474.5,
+     "p99_ms": 1212.0,
+     "max_ms": 1635.5,
+     "status": {
+      "200": 143
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.get": {
+     "calls": 1347,
+     "p50_ms": 25.6,
+     "p99_ms": 231.6,
+     "max_ms": 376.3,
+     "status": {
+      "200": 1347
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.pin": {
+     "calls": 77,
+     "p50_ms": 414.3,
+     "p99_ms": 1070.6,
+     "max_ms": 1070.6,
+     "status": {
+      "200": 77
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.search": {
+     "calls": 559,
+     "p50_ms": 143.6,
+     "p99_ms": 513.6,
+     "max_ms": 730.6,
+     "status": {
+      "200": 559
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.set": {
+     "calls": 670,
+     "p50_ms": 419.7,
+     "p99_ms": 1373.7,
+     "max_ms": 1896.1,
+     "status": {
+      "200": 670
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "working_memory.get": {
+     "calls": 115,
+     "p50_ms": 13.8,
+     "p99_ms": 160.5,
+     "max_ms": 204.3,
+     "status": {
+      "200": 115
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "working_memory.set": {
+     "calls": 97,
+     "p50_ms": 12.5,
+     "p99_ms": 169.6,
+     "max_ms": 169.6,
+     "status": {
+      "200": 97
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    }
+   }
+  },
+  {
+   "authority": "clickhouse",
+   "mode": "dash",
+   "processes": 4,
+   "requests": 3202,
+   "rps": 35.2,
+   "host_load_1m_max": 24.3,
+   "host_cores": 32,
+   "host_memory_stall_pct_max": 0.0,
+   "clickhouse_memory_refusals": 0,
+   "deletes": {
+    "tombstoned": 138,
+    "missed": 3,
+    "failed": 0
+   },
+   "share_503_pct": {
+    "memory.bulk_set": 0.0,
+    "memory.delete": 0.0,
+    "memory.get": 0.0,
+    "memory.pin": 0.0,
+    "memory.search": 0.0,
+    "memory.set": 0.0,
+    "working_memory.get": 0.0,
+    "working_memory.set": 0.0
+   },
+   "slowest_call_ms": {
+    "memory.bulk_set": 3778.3,
+    "memory.delete": 1796.2,
+    "memory.get": 304.9,
+    "memory.pin": 961.7,
+    "memory.search": 408.8,
+    "memory.set": 1696.0,
+    "working_memory.get": 165.0,
+    "working_memory.set": 104.3
+   },
+   "codes_5xx": {},
+   "admission_contended": 0,
+   "pg_log_lines_read": null,
+   "lock_waits_over_200ms": {},
+   "gated_lock_wait_ms": {
+    "n": 0
+   },
+   "commit_hold_ms": {
+    "n": 0
+   },
+   "bulk_commit_hold_ms": {
+    "n": 0
+   },
+   "send_fence_hold_ms": {
+    "n": 979,
+    "p50": 177.9,
+    "p99": 402.2,
+    "max": 502.0
+   },
+   "send_head_lock_hold_ms": {
+    "n": 0
+   },
+   "commits_rolled_back": {
+    "commit": {
+     "of": 0,
+     "by_error": {}
+    },
+    "bulk_commit": {
+     "of": 0,
+     "by_error": {}
+    }
+   },
+   "bulk_returns_to_verdicts": null,
+   "gate": {
+    "under_1pct_503": true,
+    "no_other_5xx": true,
+    "no_transport_error": true,
+    "no_admission_contended": true,
+    "clickhouse_unsaturated": true,
+    "host_unsaturated": true,
+    "passed": true
+   },
+   "seed": 644879071,
+   "window": [
+    1796932221.8522558,
+    1796932312.7859576
+   ],
+   "ops": {
+    "memory.bulk_set": {
+     "calls": 68,
+     "p50_ms": 1424.6,
+     "p99_ms": 3778.3,
+     "max_ms": 3778.3,
+     "status": {
+      "200": 68
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.delete": {
+     "calls": 141,
+     "p50_ms": 532.5,
+     "p99_ms": 1716.9,
+     "max_ms": 1796.2,
+     "status": {
+      "200": 141
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.get": {
+     "calls": 1452,
+     "p50_ms": 43.8,
+     "p99_ms": 150.8,
+     "max_ms": 304.9,
+     "status": {
+      "200": 1452
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.pin": {
+     "calls": 65,
+     "p50_ms": 417.8,
+     "p99_ms": 961.7,
+     "max_ms": 961.7,
+     "status": {
+      "200": 65
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.search": {
+     "calls": 553,
+     "p50_ms": 143.3,
+     "p99_ms": 362.5,
+     "max_ms": 408.8,
+     "status": {
+      "200": 553
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.set": {
+     "calls": 708,
+     "p50_ms": 411.6,
+     "p99_ms": 1217.5,
+     "max_ms": 1696.0,
+     "status": {
+      "200": 708
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "working_memory.get": {
+     "calls": 104,
+     "p50_ms": 14.0,
+     "p99_ms": 100.5,
+     "max_ms": 165.0,
+     "status": {
+      "200": 104
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "working_memory.set": {
+     "calls": 111,
+     "p50_ms": 12.5,
+     "p99_ms": 69.7,
+     "max_ms": 104.3,
+     "status": {
+      "200": 111
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    }
+   }
+  }
+ ],
+ "excluded_runs": [
+  {
+   "excluded_because": "its 1-minute load reached 33.5 on the 32 cores; taken before `run` recorded the host's cores and memory stall, so its gate has no host bar",
+   "authority": "clickhouse",
+   "mode": "users",
+   "processes": 2,
+   "requests": 2024,
+   "rps": 18.0,
+   "host_load_1m_max": 33.5,
+   "clickhouse_memory_refusals": 0,
+   "deletes": {
+    "tombstoned": 87,
+    "missed": 1,
+    "failed": 0
+   },
+   "share_503_pct": {
+    "memory.bulk_set": 0.0,
+    "memory.delete": 0.0,
+    "memory.get": 0.0,
+    "memory.pin": 0.0,
+    "memory.search": 0.32,
+    "memory.set": 0.22,
+    "working_memory.get": 0.0,
+    "working_memory.set": 0.0
+   },
+   "codes_5xx": {
+    "memory.search": {
+     "BACKEND_UNAVAILABLE": 1
+    },
+    "memory.set": {
+     "BACKEND_UNAVAILABLE": 1
+    }
+   },
+   "admission_contended": 0,
+   "pg_log_lines_read": null,
+   "lock_waits_over_200ms": {},
+   "gated_lock_wait_ms": {
+    "n": 0
+   },
+   "commit_hold_ms": {
+    "n": 0
+   },
+   "bulk_commit_hold_ms": {
+    "n": 0
+   },
+   "send_fence_hold_ms": {
+    "n": 639,
+    "p50": 190.3,
+    "p99": 624.5,
+    "max": 21335.2
+   },
+   "send_head_lock_hold_ms": {
+    "n": 0
+   },
+   "commits_rolled_back": {
+    "commit": {
+     "of": 0,
+     "by_error": {}
+    },
+    "bulk_commit": {
+     "of": 0,
+     "by_error": {}
+    }
+   },
+   "bulk_returns_to_verdicts": null,
+   "gate": {
+    "under_1pct_503": true,
+    "no_other_5xx": true,
+    "no_transport_error": true,
+    "no_admission_contended": true,
+    "clickhouse_unsaturated": true,
+    "passed": true
+   },
+   "pg_log_settings": {},
+   "seed": 87887528,
+   "window": [
+    1796897152.2919838,
+    1796897264.9408169
+   ],
+   "ops": {
+    "memory.bulk_set": {
+     "calls": 52,
+     "p50_ms": 2191.3,
+     "p99_ms": 37349.9,
+     "status": {
+      "200": 52
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.delete": {
+     "calls": 88,
+     "p50_ms": 605.3,
+     "p99_ms": 2109.3,
+     "status": {
+      "200": 88
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.get": {
+     "calls": 932,
+     "p50_ms": 40.0,
+     "p99_ms": 410.8,
+     "status": {
+      "200": 932
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.pin": {
+     "calls": 52,
+     "p50_ms": 495.3,
+     "p99_ms": 1491.1,
+     "status": {
+      "200": 52
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.search": {
+     "calls": 313,
+     "p50_ms": 160.5,
+     "p99_ms": 1018.4,
+     "status": {
+      "200": 312,
+      "503": 1
+     },
+     "codes_5xx": {
+      "BACKEND_UNAVAILABLE": 1
+     },
+     "messages_5xx": {
+      "BACKEND_UNAVAILABLE": [
+       "Session protection state could not be confirmed; retry shortly"
+      ]
+     }
+    },
+    "memory.set": {
+     "calls": 449,
+     "p50_ms": 501.7,
+     "p99_ms": 2102.8,
+     "status": {
+      "200": 448,
+      "503": 1
+     },
+     "codes_5xx": {
+      "BACKEND_UNAVAILABLE": 1
+     },
+     "messages_5xx": {
+      "BACKEND_UNAVAILABLE": [
+       "Session protection state could not be confirmed; retry shortly"
+      ]
+     }
+    },
+    "working_memory.get": {
+     "calls": 64,
+     "p50_ms": 16.9,
+     "p99_ms": 242.2,
+     "status": {
+      "200": 64
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "working_memory.set": {
+     "calls": 74,
+     "p50_ms": 16.6,
+     "p99_ms": 146.6,
+     "status": {
+      "200": 74
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    }
+   }
+  },
+  {
+   "excluded_because": "replaced: taken before a forget at user id '-' took every stripe of its namespace's refusal fence instead of its user scope's",
+   "authority": "clickhouse",
+   "mode": "dash",
+   "processes": 2,
+   "requests": 2724,
+   "rps": 30.0,
+   "host_load_1m_max": 24.3,
+   "host_cores": 32,
+   "host_memory_stall_pct_max": 0.08,
+   "clickhouse_memory_refusals": 0,
+   "deletes": {
+    "tombstoned": 114,
+    "missed": 2,
+    "failed": 0
+   },
+   "share_503_pct": {
+    "memory.bulk_set": 0.0,
+    "memory.delete": 0.0,
+    "memory.get": 0.0,
+    "memory.pin": 0.0,
+    "memory.search": 0.0,
+    "memory.set": 0.0,
+    "working_memory.get": 0.0,
+    "working_memory.set": 0.0
+   },
+   "slowest_call_ms": {
+    "memory.bulk_set": 5402.7,
+    "memory.delete": 4801.3,
+    "memory.get": 300.9,
+    "memory.pin": 1329.2,
+    "memory.search": 456.4,
+    "memory.set": 1413.1,
+    "working_memory.get": 243.4,
+    "working_memory.set": 164.7
+   },
+   "codes_5xx": {},
+   "admission_contended": 0,
+   "pg_log_lines_read": null,
+   "lock_waits_over_200ms": {},
+   "gated_lock_wait_ms": {
+    "n": 0
+   },
+   "commit_hold_ms": {
+    "n": 0
+   },
+   "bulk_commit_hold_ms": {
+    "n": 0
+   },
+   "send_fence_hold_ms": {
+    "n": 835,
+    "p50": 187.1,
+    "p99": 425.1,
+    "max": 500.9
+   },
+   "send_head_lock_hold_ms": {
+    "n": 0
+   },
+   "commits_rolled_back": {
+    "commit": {
+     "of": 0,
+     "by_error": {}
+    },
+    "bulk_commit": {
+     "of": 0,
+     "by_error": {}
+    }
+   },
+   "bulk_returns_to_verdicts": null,
+   "gate": {
+    "under_1pct_503": true,
+    "no_other_5xx": true,
+    "no_transport_error": true,
+    "no_admission_contended": true,
+    "clickhouse_unsaturated": true,
+    "host_unsaturated": true,
+    "passed": true
+   },
+   "seed": 211006597,
+   "window": [
+    1796918420.4244022,
+    1796918511.3513258
+   ],
+   "ops": {
+    "memory.bulk_set": {
+     "calls": 61,
+     "p50_ms": 1586.9,
+     "p99_ms": 5402.7,
+     "max_ms": 5402.7,
+     "status": {
+      "200": 61
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.delete": {
+     "calls": 116,
+     "p50_ms": 595.0,
+     "p99_ms": 4190.7,
+     "max_ms": 4801.3,
+     "status": {
+      "200": 116
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.get": {
+     "calls": 1253,
+     "p50_ms": 47.1,
+     "p99_ms": 212.3,
+     "max_ms": 300.9,
+     "status": {
+      "200": 1253
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.pin": {
+     "calls": 49,
+     "p50_ms": 477.2,
+     "p99_ms": 1329.2,
+     "max_ms": 1329.2,
+     "status": {
+      "200": 49
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.search": {
+     "calls": 448,
+     "p50_ms": 150.7,
+     "p99_ms": 347.0,
+     "max_ms": 456.4,
+     "status": {
+      "200": 448
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.set": {
+     "calls": 611,
+     "p50_ms": 456.5,
+     "p99_ms": 1226.8,
+     "max_ms": 1413.1,
+     "status": {
+      "200": 611
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "working_memory.get": {
+     "calls": 86,
+     "p50_ms": 16.3,
+     "p99_ms": 243.4,
+     "max_ms": 243.4,
+     "status": {
+      "200": 86
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "working_memory.set": {
+     "calls": 100,
+     "p50_ms": 14.7,
+     "p99_ms": 164.7,
+     "max_ms": 164.7,
+     "status": {
+      "200": 100
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    }
+   }
+  },
+  {
+   "excluded_because": "replaced: taken before a forget at user id '-' took every stripe of its namespace's refusal fence instead of its user scope's",
+   "authority": "clickhouse",
+   "mode": "dash",
+   "processes": 4,
+   "requests": 3035,
+   "rps": 32.9,
+   "host_load_1m_max": 15.4,
+   "host_cores": 32,
+   "host_memory_stall_pct_max": 0.13,
+   "clickhouse_memory_refusals": 0,
+   "deletes": {
+    "tombstoned": 169,
+    "missed": 1,
+    "failed": 0
+   },
+   "share_503_pct": {
+    "memory.bulk_set": 0.0,
+    "memory.delete": 0.0,
+    "memory.get": 0.0,
+    "memory.pin": 0.0,
+    "memory.search": 0.0,
+    "memory.set": 0.0,
+    "working_memory.get": 0.0,
+    "working_memory.set": 0.0
+   },
+   "slowest_call_ms": {
+    "memory.bulk_set": 7084.4,
+    "memory.delete": 4539.0,
+    "memory.get": 356.1,
+    "memory.pin": 1054.5,
+    "memory.search": 364.6,
+    "memory.set": 1593.4,
+    "working_memory.get": 97.7,
+    "working_memory.set": 144.2
+   },
+   "codes_5xx": {},
+   "admission_contended": 0,
+   "pg_log_lines_read": null,
+   "lock_waits_over_200ms": {},
+   "gated_lock_wait_ms": {
+    "n": 0
+   },
+   "commit_hold_ms": {
+    "n": 0
+   },
+   "bulk_commit_hold_ms": {
+    "n": 0
+   },
+   "send_fence_hold_ms": {
+    "n": 971,
+    "p50": 177.7,
+    "p99": 366.8,
+    "max": 462.0
+   },
+   "send_head_lock_hold_ms": {
+    "n": 0
+   },
+   "commits_rolled_back": {
+    "commit": {
+     "of": 0,
+     "by_error": {}
+    },
+    "bulk_commit": {
+     "of": 0,
+     "by_error": {}
+    }
+   },
+   "bulk_returns_to_verdicts": null,
+   "gate": {
+    "under_1pct_503": true,
+    "no_other_5xx": true,
+    "no_transport_error": true,
+    "no_admission_contended": true,
+    "clickhouse_unsaturated": true,
+    "host_unsaturated": true,
+    "passed": true
+   },
+   "seed": 886709400,
+   "window": [
+    1796919523.0932498,
+    1796919615.3107965
+   ],
+   "ops": {
+    "memory.bulk_set": {
+     "calls": 53,
+     "p50_ms": 1415.3,
+     "p99_ms": 7084.4,
+     "max_ms": 7084.4,
+     "status": {
+      "200": 53
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.delete": {
+     "calls": 170,
+     "p50_ms": 615.6,
+     "p99_ms": 3187.0,
+     "max_ms": 4539.0,
+     "status": {
+      "200": 170
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.get": {
+     "calls": 1354,
+     "p50_ms": 43.7,
+     "p99_ms": 153.0,
+     "max_ms": 356.1,
+     "status": {
+      "200": 1354
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.pin": {
+     "calls": 72,
+     "p50_ms": 395.5,
+     "p99_ms": 1054.5,
+     "max_ms": 1054.5,
+     "status": {
+      "200": 72
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.search": {
+     "calls": 504,
+     "p50_ms": 138.6,
+     "p99_ms": 286.4,
+     "max_ms": 364.6,
+     "status": {
+      "200": 504
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "memory.set": {
+     "calls": 677,
+     "p50_ms": 398.5,
+     "p99_ms": 1047.9,
+     "max_ms": 1593.4,
+     "status": {
+      "200": 677
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "working_memory.get": {
+     "calls": 104,
+     "p50_ms": 13.6,
+     "p99_ms": 61.8,
+     "max_ms": 97.7,
+     "status": {
+      "200": 104
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    },
+    "working_memory.set": {
+     "calls": 101,
+     "p50_ms": 11.3,
+     "p99_ms": 143.3,
+     "max_ms": 144.2,
+     "status": {
+      "200": 101
+     },
+     "codes_5xx": {},
+     "messages_5xx": {}
+    }
+   }
+  }
+ ]
+}

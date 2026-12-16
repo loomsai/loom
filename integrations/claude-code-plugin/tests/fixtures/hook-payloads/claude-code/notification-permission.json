@@ -1,0 +1,9 @@
+{
+  "session_id": "0b9d3c1e-cc01",
+  "transcript_path": "{cwd}/transcript.jsonl",
+  "cwd": "{cwd}",
+  "prompt_id": "5d1f0c2a-p001",
+  "hook_event_name": "Notification",
+  "message": "Claude needs your permission",
+  "notification_type": "permission_prompt"
+}

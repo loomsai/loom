@@ -18,7 +18,7 @@ from server.auth import context as auth_context
 from server.auth.context import resolve_org_scope, set_current_auth
 from server.auth.jwt import AuthInfo
 from server.core.errors import AuthInsufficientError, ValidationError
-from server.core.naming import is_mirror_name, not_mirror_sql
+from server.core.naming import is_mirror_name, not_reserved_sql
 from server.core.paths import MIGRATIONS_DIR
 from server.core.schema import migrate, prechecks
 from server.identity.api.models import NamespaceRestoreInput, NamespaceSnapshotOutput
@@ -73,7 +73,7 @@ async def test_the_sql_term_leaves_out_exactly_the_mirror_names() -> None:
     names = [MIRROR, *NOT_MIRRORS]
     rows = await LocalCH().query_all(
         f"SELECT namespace FROM (SELECT arrayJoin({{names:Array(String)}}) AS namespace) "
-        f"WHERE {not_mirror_sql()}",
+        f"WHERE {not_reserved_sql()}",
         {"names": names},
     )
     assert sorted(r["namespace"] for r in rows) == sorted(NOT_MIRRORS)
@@ -132,7 +132,7 @@ async def test_a_call_naming_a_mirror_is_refused_before_anything_else_with_auth_
 
 async def test_an_org_wide_scope_with_auth_off_leaves_out_the_mirrors() -> None:
     scope = await resolve_org_scope("o")
-    assert scope.accessible and scope.where == f" AND {not_mirror_sql()}"
+    assert scope.accessible and scope.where == f" AND {not_reserved_sql()}"
 
 
 async def test_a_platform_admin_s_org_wide_scope_leaves_out_the_mirrors(
@@ -143,7 +143,7 @@ async def test_a_platform_admin_s_org_wide_scope_leaves_out_the_mirrors(
 
     monkeypatch.setattr(auth_context, "restricted_namespaces_hidden_from", _none)
     set_current_auth(_platform_admin())
-    assert not_mirror_sql() in (await resolve_org_scope("o")).where
+    assert not_reserved_sql() in (await resolve_org_scope("o")).where
 
 
 async def test_the_namespaces_listed_with_auth_off_leave_out_a_mirror(

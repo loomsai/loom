@@ -7,14 +7,18 @@ failed callback never echoes the IdP's response to the browser.
 
 from __future__ import annotations
 
+import asyncio
+import gzip
 import json
+import time
 from typing import Any
 
 import httpx
 import jwt
 import pytest
+from cryptography.hazmat.primitives.asymmetric import ec
 
-from server.auth import login, oauth, oidc, sso_links
+from server.auth import issuer_keys, login, oauth, oidc, sso_links
 from server.settings import settings
 from tests.unit.oauth_store_fake import MemoryOAuthStore
 
@@ -27,12 +31,12 @@ _ISS = "https://idp.example.com"
 def _no_password_accounts(monkeypatch: pytest.MonkeyPatch) -> None:
     """No password account names the signed-in email unless a test says so."""
 
-    async def none(email: str) -> list[dict[str, Any]]:
+    async def none(email: str, **kw: Any) -> list[dict[str, Any]]:
         return []
 
     monkeypatch.setattr(sso_links, "unlinked_accounts", none)
 
-    async def no_links(email: str) -> list[tuple[str, str]]:
+    async def no_links(email: str, **kw: Any) -> list[tuple[str, str]]:
         return []
 
     monkeypatch.setattr(sso_links, "reaching", no_links)
@@ -74,7 +78,7 @@ async def test_discovery_naming_another_issuer_is_refused(monkeypatch: pytest.Mo
     )
     with pytest.raises(ValueError, match="discovery issuer"):
         await oidc._discover()
-    assert oidc._discovery_cache == {}
+    assert len(oidc._discovery_cache) == 0
 
 
 async def test_discovery_tolerates_a_trailing_slash(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -82,22 +86,128 @@ async def test_discovery_tolerates_a_trailing_slash(monkeypatch: pytest.MonkeyPa
     assert (await oidc._discover())["jwks_uri"] == _ISS + "/k"
 
 
-def test_one_jwk_client_per_jwks_uri(monkeypatch: pytest.MonkeyPatch) -> None:
-    built: list[str] = []
+@pytest.mark.parametrize("tenant", [True, False])
+async def test_every_reply_of_an_identity_provider_is_read_up_to_the_bound(
+    monkeypatch: pytest.MonkeyPatch, tenant: bool
+) -> None:
+    """Discovery, the token endpoint and UserInfo: an org admin's IdP can make the shared
+    server read no more of a reply than its key set's bound."""
+    from server.core import webhooks
 
-    class _Client:
-        def __init__(self, uri: str, timeout: int, headers: dict[str, str]) -> None:
-            built.append(uri)
-            assert headers == {}  # no back-channel base set: the issuer's own address
+    huge = b" " * (issuer_keys.MAX_BYTES + 1)
+    issuer = "https://idp.acme.example" if tenant else _ISS
+    doc = {
+        "issuer": issuer,
+        "token_endpoint": f"{issuer}/token",
+        "userinfo_endpoint": f"{issuer}/userinfo",
+        "jwks_uri": f"{issuer}/keys",
+    }
+    oversized = {"/.well-known/openid-configuration"}
 
-        def get_signing_key_from_jwt(self, token: str) -> Any:
-            return type("K", (), {"key": "k"})()
+    def reply(request: httpx.Request) -> httpx.Response:
+        if request.url.path in oversized:
+            return httpx.Response(200, content=huge)
+        return httpx.Response(200, json=doc)
 
-    monkeypatch.setattr(oidc, "PyJWKClient", _Client)
-    oidc._jwk_clients.clear()
+    async def public(url: str, **_: Any) -> tuple[str, str, str, str]:
+        return "", url, "", ""
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(
+        oidc.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(reply), **kw)
+    )
+    monkeypatch.setattr(webhooks, "pinned_target", public)
+    p = oidc.Provider(issuer, "client", "secret", group="admins", tenant=tenant)
+    with pytest.raises(ValueError, match="larger than"):
+        await oidc._discover(p)
+    oversized.clear()
+    await oidc._discover(p)  # cached from here
+    oversized.update({"/token", "/userinfo"})
+    with pytest.raises(ValueError, match="larger than"):
+        await oidc.exchange_code(code="c", redirect_uri="r", code_verifier="v", provider=p)
+    claims = {"sub": "s", "email": "a@x.io", "email_verified": True}
+    with pytest.raises(ValueError, match="larger than"):
+        await oidc.with_userinfo(claims, "access", provider=p)
+
+
+async def test_an_identity_provider_call_ends_at_its_deadline_however_it_drips(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reply that keeps sending a byte, each within httpx's per-read timeout, ends at the
+    deadline on the whole call."""
+
+    async def drip() -> Any:
+        while True:
+            await asyncio.sleep(0.05)
+            yield b" "
+
+    async def reply(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=drip())
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(
+        oidc.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(reply), **kw)
+    )
+    monkeypatch.setattr(settings, "identity_provider_timeout_s", 0.3)
+    url = f"{_ISS}/.well-known/openid-configuration"
+    started = time.monotonic()
+    # The outer bound only keeps a regression from hanging the run (it raises TimeoutError).
+    with pytest.raises(httpx.TimeoutException):
+        async with asyncio.timeout(5):
+            await issuer_keys.request("GET", url, tenant=False)
+    assert time.monotonic() - started < 2
+
+
+@pytest.mark.parametrize("tenant", [True, False])
+async def test_an_org_connections_reply_is_taken_only_uncompressed(
+    monkeypatch: pytest.MonkeyPatch, tenant: bool
+) -> None:
+    """httpx inflates a whole network read before the bound counts it: an org admin's IdP
+    is asked for its reply uncompressed, and a compressed one is refused unread."""
+    from server.core import webhooks
+
+    asked: list[str] = []
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        asked.append(request.headers["accept-encoding"])
+        body = gzip.compress(json.dumps({"issuer": _ISS}).encode())
+        return httpx.Response(200, content=body, headers={"content-encoding": "gzip"})
+
+    async def public(url: str, **_: Any) -> tuple[str, str, str, str]:
+        return "", url, "", ""
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(
+        oidc.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(reply), **kw)
+    )
+    monkeypatch.setattr(webhooks, "pinned_target", public)
+    url = f"{_ISS}/.well-known/openid-configuration"
+    if tenant:
+        with pytest.raises(ValueError, match="compressed"):
+            await issuer_keys.request("GET", url, tenant=True)
+        assert asked == ["identity"]
+    else:  # the deployment's own IdP, the operator's choice, is read as before
+        assert (await issuer_keys.request("GET", url, tenant=False)).json() == {"issuer": _ISS}
+        assert "gzip" in asked[0]
+
+
+async def test_one_fetch_per_jwks_uri(monkeypatch: pytest.MonkeyPatch) -> None:
+    fetched: list[tuple[str, dict[str, str]]] = []
+    key = ec.generate_private_key(ec.SECP256R1())
+    public = {**jwt.algorithms.ECAlgorithm.to_jwk(key.public_key(), as_dict=True), "kid": "k1"}
+
+    async def read(url: str, tenant: bool, headers: dict[str, str]) -> dict[str, Any]:
+        fetched.append((url, headers))
+        return issuer_keys.keys_of({"keys": [public]})
+
+    monkeypatch.setattr(issuer_keys, "_read", read)
+    issuer_keys.clear()
+    token = jwt.encode({"sub": "s"}, key, algorithm="ES256", headers={"kid": "k1"})
     for _ in range(3):
-        assert oidc.signing_key("https://idp/jwks", "t") == "k"
-    assert built == ["https://idp/jwks"]
+        assert await oidc.signing_key(oidc.env(), "https://idp/jwks", token) is not None
+    # No back-channel base set: the issuer's own address.
+    assert fetched == [("https://idp/jwks", {})]
+    issuer_keys.clear()
 
 
 _PENDING = {
@@ -152,9 +262,9 @@ async def test_an_unverified_email_is_refused_at_the_callback(
     monkeypatch.setattr(oauth, "store", store)
 
     async def exchange(**kw: Any) -> dict[str, str]:
-        return {"id_token": "t"}
+        return {"id_token": "t", "access_token": "a", "token_type": "Bearer"}
 
-    async def verify(token: str, *, nonce: str) -> dict[str, Any]:
+    async def verify(token: str, *, nonce: str, **kw: Any) -> dict[str, Any]:
         return {"email": "a@x.io", "email_verified": "false"}
 
     denied: list[str] = []
@@ -184,7 +294,7 @@ async def test_an_unverified_email_is_refused_at_the_callback(
 async def test_only_invalid_grant_ends_a_session_at_refresh(
     monkeypatch: pytest.MonkeyPatch, status: int, body: dict[str, Any], refused: bool
 ) -> None:
-    async def token_request(form: dict[str, str]) -> dict[str, Any]:
+    async def token_request(form: dict[str, str], p: Any = None) -> dict[str, Any]:
         response = httpx.Response(status, json=body, request=httpx.Request("POST", "https://idp"))
         raise httpx.HTTPStatusError("refused", request=response.request, response=response)
 
@@ -198,7 +308,7 @@ async def test_only_invalid_grant_ends_a_session_at_refresh(
 async def test_a_malformed_refresh_answer_is_the_idps_fault_not_a_success(
     monkeypatch: pytest.MonkeyPatch, body: Any
 ) -> None:
-    async def discover() -> dict[str, Any]:
+    async def discover(p: Any = None) -> dict[str, Any]:
         return {"token_endpoint": "https://idp.example/token"}
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -248,15 +358,15 @@ async def test_only_a_callback_the_idp_vouched_for_writes_and_only_once(
     assert store.keeper == {}  # nor does a callback nobody signed in for
 
     async def exchanged(**kw: Any) -> dict[str, str]:
-        return {"id_token": "t"}
+        return {"id_token": "t", "access_token": "a", "token_type": "Bearer"}
 
-    async def verified(token: str, *, nonce: str) -> dict[str, Any]:
+    async def verified(token: str, *, nonce: str, **kw: Any) -> dict[str, Any]:
         return {"email": "nobody@x.io", "email_verified": True}
 
     async def emit(event_type: str, **kw: Any) -> str:
         return ""
 
-    async def no_account(email: str) -> None:
+    async def no_account(email: str, **kw: Any) -> None:
         return None
 
     monkeypatch.setattr(oidc, "exchange_code", exchanged)
@@ -373,9 +483,9 @@ async def test_only_a_callback_refused_before_the_idp_exchange_keeps_its_cookie(
     assert page.status_code == 502 and "set-cookie" not in page.headers  # retry it
 
     async def exchanged(**kw: Any) -> dict[str, str]:
-        return {"id_token": "t"}
+        return {"id_token": "t", "access_token": "a", "token_type": "Bearer"}
 
-    async def verified(token: str, *, nonce: str) -> dict[str, Any]:
+    async def verified(token: str, *, nonce: str, **kw: Any) -> dict[str, Any]:
         return {"email": "a@x.io", "email_verified": True}
 
     async def keeper_away(key: str, expires_at: int) -> bool:
@@ -390,28 +500,40 @@ async def test_only_a_callback_refused_before_the_idp_exchange_keeps_its_cookie(
     assert page.status_code == 503 and "Max-Age=0" in page.headers["set-cookie"]
     assert b'href="/oauth/authorize?' in page.body
 
-    async def keys_away(token: str, *, nonce: str) -> dict[str, Any]:
-        raise jwt.PyJWKClientConnectionError("jwks down")
+    # Past the exchange too: the IdP's discovery or keys being away is no reason to reload,
+    # and no failed sign-in of the person's (one counted would refuse the next with a 429).
+    monkeypatch.setattr(
+        oauth, "_failed_callbacks_by_address", oauth.Attempts("oidc.failed_callback", 1, 900)
+    )
+    for away_error in (
+        issuer_keys.KeysUnavailable("jwks down"),
+        httpx.ConnectError("discovery down"),
+        ConnectionResetError("reading the keys"),
+    ):
 
-    monkeypatch.setattr(oidc, "verify_id_token", keys_away)
-    page = await oauth.oidc_callback(_Req())  # type: ignore[arg-type]
-    # Past the exchange too: the IdP's keys being away is no reason to reload.
-    assert page.status_code == 503 and "Max-Age=0" in page.headers["set-cookie"]
-    assert b'href="/oauth/authorize?' in page.body
+        async def keys_away(
+            token: str, *, nonce: str, error: Exception = away_error, **kw: Any
+        ) -> Any:
+            raise error
+
+        monkeypatch.setattr(oidc, "verify_id_token", keys_away)
+        page = await oauth.oidc_callback(_Req())  # type: ignore[arg-type]
+        assert page.status_code == 503 and "Max-Age=0" in page.headers["set-cookie"]
+        assert b'href="/oauth/authorize?' in page.body
 
 
 def test_a_restart_begins_each_sign_in_where_it_began() -> None:
     from urllib.parse import parse_qs, urlsplit
 
-    assert oauth._restart_url({"kind": "dashboard"}) == "/me?sign_in=sso"
+    assert oauth.restart_url({"kind": "dashboard"}) == "/me?sign_in=sso"
     # A link on the 503 page, not a redirect: the click is a same-origin load of the gate.
-    page = oauth._sign_in_unavailable(oauth._restart_url({"kind": "dashboard"}))
+    page = oauth.sign_in_unavailable(oauth.restart_url({"kind": "dashboard"}))
     assert page.status_code == 503 and "location" not in page.headers
     assert b'href="/me?sign_in=sso"' in page.body
-    assert oauth._restart_url({"kind": "device", "user_code": "BCDFGHJK"}) == (
+    assert oauth.restart_url({"kind": "device", "user_code": "BCDFGHJK"}) == (
         "/oauth/device?user_code=BCDFGHJK"
     )
-    mcp = urlsplit(oauth._restart_url(_PENDING | {"mcp_state": "st"}))
+    mcp = urlsplit(oauth.restart_url(_PENDING | {"mcp_state": "st"}))
     assert mcp.path == "/oauth/authorize"
     assert parse_qs(mcp.query)["client_id"] == ["c"] and parse_qs(mcp.query)["state"] == ["st"]
 

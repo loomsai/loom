@@ -15,7 +15,7 @@ export interface AnchoredPopoverProps extends Omit<ComponentProps<typeof Popover
  * modified click follows the link. `Popover.Trigger` (Click UI's, or ui/Menu's) does not
  * fit: Radix's trigger toggles only on a click the link has not prevented, the reverse of
  * this. The anchor is Radix's inside Click UI's Popover, which relies on that Popover
- * being a Radix Popover root (Click UI 0.13): recheck on every Click UI upgrade.
+ * being a Radix Popover root (Click UI 0.16): recheck on every Click UI upgrade.
  */
 export function AnchoredPopover({ open, onOpenChange, anchor, children, ...content }: AnchoredPopoverProps) {
   return (

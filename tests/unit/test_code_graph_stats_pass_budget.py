@@ -71,6 +71,7 @@ def _edge(frm: str, to: str, path: str, line: int) -> dict[str, Any]:
         "tier": "scip",
         "edge_kind": "calls",
         "confidence": 1.0,
+        "own": 1,  # a callee read marks its rows: the namespace defines every target here
     }
 
 
@@ -168,9 +169,13 @@ class _Repo:
     ) -> list[dict[str, Any]]:
         return []
 
-    async def pr_file_pairs(self, org: str, ns: str) -> list[dict[str, Any]]:
+    async def pr_file_pairs(self, org: str, ns: str, *, limit: int) -> list[dict[str, Any]]:
         self._note("pr_pairs", ns)
         return []
+
+    async def live_test_pairs(self, org: str, ns: str, method: str) -> set[tuple[str, str]]:
+        self._note("test_pairs", ns)
+        return set()
 
     async def symbol_fan_in(self, org: str, ns: str) -> list[dict[str, Any]]:
         self._note("fan_in", ns)
@@ -232,6 +237,7 @@ class _Repo:
         edge_kinds: list[str] | None = None,
         limit: int = 200,
         per_match: int | None = None,
+        own_first: bool = False,
     ) -> list[dict[str, Any]]:
         self._note(direction, ns, sorted(ids))
         if self.gate is not None:
@@ -582,6 +588,8 @@ async def test_the_round_wide_edge_statement_keeps_the_per_target_cap(
             else code_risk.CALLEES_PER_SOURCE_READ
         )
         assert call["per_match"] == cap and call["limit"] == cap * len(call["ids"])
+        # the callee read's cap keeps the callees the repository defines first
+        assert call.get("own_first", False) is (call["direction"] == "callees")
 
 
 # ---- cancellation -----------------------------------------------------------------------

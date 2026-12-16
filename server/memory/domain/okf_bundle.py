@@ -55,6 +55,7 @@ from typing import Any
 
 import yaml  # stubs: types-PyYAML (dev extra)
 
+from server.knowledge.domain.section_split import frontmatter_block
 from server.memory.domain.sensitivity import LEVELS, is_high
 
 OKF_VERSION = "0.2"
@@ -386,14 +387,13 @@ def serialize_concept(c: Concept) -> str:
 
 
 def split_frontmatter(text: str) -> tuple[str, str, bool]:
-    text = text.lstrip("﻿")
-    lines = text.split("\n")
-    if not lines or lines[0].rstrip("\r") != "---":
+    """(the YAML between the `---` lines, the body after them, whether there was a
+    frontmatter); leading U+FEFF is dropped from `text` first."""
+    text = text.lstrip("\ufeff")
+    yaml_start, yaml_end, body_start = frontmatter_block(text)
+    if not body_start:
         return "", text, False
-    for i in range(1, len(lines)):
-        if lines[i].rstrip("\r") == "---":
-            return "\n".join(lines[1:i]), "\n".join(lines[i + 1 :]), True
-    return "", text, False
+    return text[yaml_start:yaml_end], text[body_start:], True
 
 
 def _scalar(v: Any) -> str:

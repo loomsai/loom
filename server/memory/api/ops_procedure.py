@@ -32,6 +32,7 @@ from server.memory.app.procedure_evolve import (
     handle_procedure_fork,
     handle_procedure_revise,
 )
+from server.memory.app.read_receipts import memory_rows, records_receipts
 from server.memory.app.served_reads import procedure_keys, records_served
 from server.operations.base import Operation, Role
 
@@ -49,7 +50,9 @@ procedure_match = Operation(
     name="procedure.match",
     input_model=ProcedureMatchInput,
     output_model=ProcedureMatchOutput,
-    handler=records_served(procedure_keys)(handle_procedure_match),
+    handler=records_served(procedure_keys)(
+        records_receipts(memory_rows(procedure_keys))(handle_procedure_match)
+    ),
     idempotent=True,
     required_role=Role.VIEWER,
     audit=False,

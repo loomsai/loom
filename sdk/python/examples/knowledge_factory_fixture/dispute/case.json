@@ -1,0 +1,59 @@
+{
+  "name": "active customer",
+  "question": "What is an active customer?",
+  "claims": {
+    "published": {
+      "key": "definition/active-customer",
+      "source": "product handbook",
+      "value": {
+        "term": "active customer",
+        "aliases": ["active customers"],
+        "body": "A customer with a paid order in the last 30 days."
+      }
+    },
+    "second": {
+      "key": "definition/active-customer-finance",
+      "source": "finance glossary",
+      "value": {
+        "term": "active customer",
+        "aliases": ["active customers"],
+        "body": "A customer with a paid order in the last 90 days."
+      }
+    },
+    "withheld": {
+      "key": "definition/active-customer-contracts",
+      "source": "contract register",
+      "sensitivity": "high",
+      "value": {
+        "term": "active customer",
+        "body": "A customer under a signed contract in the last 365 days."
+      }
+    }
+  },
+  "later_wordings": [
+    "A customer with a paid order in the last 60 days.",
+    "A customer with a paid order in the last 45 days."
+  ],
+  "alternatives": {
+    "name": "churned customer",
+    "claims": [
+      {
+        "key": "definition/churned-customer-sales",
+        "value": {
+          "term": "churned customer",
+          "body": "A customer with no order for 90 days.",
+          "applies_to": { "team": "Sales" }
+        }
+      },
+      {
+        "key": "definition/churned-customer-support",
+        "value": {
+          "term": "churned customer",
+          "body": "A customer who closed the account.",
+          "applies_to": { "team": "Support" }
+        }
+      }
+    ]
+  },
+  "allow_reason": "Both are in use: the handbook's for product reports, the glossary's for finance reports."
+}

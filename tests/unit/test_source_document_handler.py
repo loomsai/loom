@@ -30,6 +30,7 @@ def world(monkeypatch):
         doc_id="22222222-2222-4222-8222-222222222222",
         content="admitted content",
         title="Checked",
+        description="How the team rolls back a release.",
         tags=["source-id:" + SID, "kind:notes"],
         version=10,
         revision=0,
@@ -60,11 +61,16 @@ async def test_get_prepares_before_any_content_and_projects_only_checked_copy(wo
     input, row, plan, phases = world
     result = await app.handle_knowledge_get(input)
     assert result.found and result.content == row.content and result.title == row.title
+    assert result.description == row.description
     assert result.source_uri == input.source_uri and result.tags == ["kind:notes"]
     assert "access_json" not in result.model_dump()
     assert phases == [
         ("prepare", ("acme", ["team"])),
-        ("ordinary", ("acme", "team", input.source_uri), {"include_superseded": False}),
+        (
+            "ordinary",
+            ("acme", "team", input.source_uri),
+            {"include_superseded": False, "own_write": True},
+        ),
         ("mirrored", (plan, "team", input.source_uri)),
     ]
 
@@ -76,6 +82,7 @@ async def test_existing_ordinary_copy_wins_with_all_its_fields_unchanged(world):
             "namespace": "team",
             "source_uri": input.source_uri,
             "content": "ordinary text",
+            "description": "",
             "tags": ["ordinary"],
         }
     )
@@ -83,6 +90,7 @@ async def test_existing_ordinary_copy_wins_with_all_its_fields_unchanged(world):
     documents.get_one.return_value = ordinary
     result = await app.handle_knowledge_get(input)
     assert result.found and result.content == "ordinary text" and result.tags == ["ordinary"]
+    assert result.description == ""
     source_documents.get.assert_not_awaited()
 
 
@@ -97,6 +105,7 @@ async def test_missing_and_denied_mirror_have_the_complete_missing_reply(world, 
     missing = await app.handle_knowledge_get(input)
     assert hidden.model_dump(mode="json") == missing.model_dump(mode="json")
     assert not hidden.found and hidden.source_uri == input.source_uri
+    assert hidden.description is None
 
 
 async def test_ordinary_helper_cannot_prepare_or_read_mirrors(world):
@@ -106,18 +115,3 @@ async def test_ordinary_helper_cannot_prepare_or_read_mirrors(world):
     source_access.prepare.assert_not_awaited()
     source_documents.get.assert_not_awaited()
     assert len(phases) == 1 and phases[0][0] == "ordinary"
-
-
-async def test_decision_citation_probe_uses_only_ordinary_document_reads(monkeypatch):
-    from server.memory.app.decision_extract import cites_document, source_resource_id
-
-    ordinary = AsyncMock(return_value=SimpleNamespace(found=False))
-    monkeypatch.setattr(app, "ordinary_get", ordinary, raising=False)
-    mirrored = AsyncMock(side_effect=AssertionError("mining cannot read mirrored documents"))
-    monkeypatch.setattr(app, "handle_knowledge_get", mirrored)
-    uri = "gdrive:file"
-    assert await cites_document(
-        "acme", source_resource_id("team", uri, "part#heading"), "team", uri
-    )
-    ordinary.assert_awaited_once()
-    mirrored.assert_not_awaited()

@@ -95,7 +95,7 @@ def review(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setattr(learnings.learnings_repo, "find_candidate", find)
     monkeypatch.setattr(learnings.learnings_repo, "insert_row", decide)
     monkeypatch.setattr(learnings, "private_candidates_visible", yes)
-    monkeypatch.setattr(learnings, "writer_actor", lambda _: "user:reviewer")
+    monkeypatch.setattr(learnings, "deciding_actor", lambda: "user:reviewer")
     monkeypatch.setattr(definition_review, "require_draft_fleet", none)
     monkeypatch.setattr(definition_review, "detect_level", grade)
     monkeypatch.setattr(definition_review.memory_repo, "get_by_key", head)
@@ -285,3 +285,63 @@ async def test_namespace_erasure_cannot_finish_during_private_publication(
     assert result.promoted_to_shared and review["decisions"]
     await steps_ledgers.delete_learnings_queue_by_namespace("o", "n")
     assert deletions == [True] and not review["decisions"]
+
+
+async def test_a_held_definition_write_leaves_the_draft_pending_and_no_uncertain_mark(
+    review: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a required suite's refusal of the draft's write decides the draft, or
+    leaves the org's writer fence held as for a write of unknown outcome: the refusal is
+    raised before any insert, and a held fence refuses every other private write."""
+    from unittest.mock import AsyncMock
+
+    from server.core.errors import ChecksRequiredError
+    from server.memory.domain.suite_gate import Held
+
+    refusal = ChecksRequiredError(
+        [
+            Held(
+                KEY,
+                "glossary",
+                2,
+                "missing",
+                0,
+                0,
+                0,
+                "c" * 64,
+                False,
+                ("o", "n", "-", "-", "-", KEY),
+            )
+        ]
+    )
+    monkeypatch.setattr(write, "handle_memory_set", AsyncMock(side_effect=refusal))
+    with pytest.raises(ChecksRequiredError) as refused:
+        await learnings.handle_learnings_review(request())
+    assert refused.value is refusal
+    assert not review["promotions"] and not review["decisions"]
+    assert review["candidate"]["status"] == "pending"
+    assert not review["fence"].holders
+
+
+async def test_a_held_promotion_leg_clears_the_uncertain_mark_and_leaves_the_draft_pending(
+    review: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a required suite's refusal of the draft's shared row decides the draft,
+    or leaves the org's writer fence held as for a write of unknown outcome: the shared
+    row is refused before its fence and any insert, with the namespace-wide row already
+    written."""
+    from unittest.mock import AsyncMock
+
+    from server.core.errors import ChecksRequiredError
+    from server.memory.domain.suite_gate import Held
+
+    refusal = ChecksRequiredError(
+        [Held(KEY, "glossary", 2, "outdated", 2, 0, 0, "c" * 64, False, ("o", "n", "-") * 2)]
+    )
+    monkeypatch.setattr(promote, "handle_memory_promote", AsyncMock(side_effect=refusal))
+    with pytest.raises(ChecksRequiredError) as refused:
+        await learnings.handle_learnings_review(request())
+    assert refused.value is refusal
+    assert len(review["writes"]) == 1 and not review["decisions"]
+    assert review["candidate"]["status"] == "pending"
+    assert not review["fence"].holders

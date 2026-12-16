@@ -1,29 +1,66 @@
-"""Merged-PR history sync from the GitHub REST API (cursor-resumable).
+"""Merged-PR history sync from the GitHub REST API, a Forgejo host's, or for an entry
+with `forge: git` the mirror's first-parent history (cursor-resumable).
 
 Keeps `loom.code_pr_history` current so code.history / code.examples /
-context packs can rank by ownership and recency. The cursor is the max
-`updated_at` seen (monotone under GitHub's sort=updated&direction=asc);
-re-seeing the tail is absorbed by deterministic RMT upserts. A rate-limit
-or 5xx leaves the cursor unmoved — pass over, never a gap.
+context packs can rank by ownership and recency. Each pass syncs the PRs updated
+since `pr_cursor` (the max `updated_at` seen; re-seeing the tail is absorbed by
+deterministic RMT upserts), or for a git-history entry the commits since `pr_git_head`
+(`sync_git`), then walks GitHub entries back through
+`code_pr_backfill_months` from `pr_backfill_date`, a day at a time. A rate limit
+or 5xx leaves the cursor it hit unmoved.
+
+In Postgres mode every workers pod runs the pass over the entries its shard owns, whose
+mirrors the head fill and the link resolution read after the sync, each entry under its
+lease (`_entry_lease`), and the holder of the workers lease alone walks every GitHub entry
+back (`_walks`).
 """
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 import time
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
-from typing import Any
+from datetime import UTC, date, datetime, timedelta
+from types import ModuleType
+from typing import TYPE_CHECKING, Any
 
+from server.code.app import pr_decision_queue, run_links
+from server.code.app.index.entry_lock import EntryLockHeld, pass_lease
+from server.code.domain.index import git_history
+from server.core import org_registry, pg
 from server.core.datetimes import naive_utc_now
+from server.core.errors import caller_text
+from server.core.ttl_cache import TtlCache
 from server.settings import settings
-from server.workers import pass_context
+from server.workers import leader, pass_context
 from server.workers.status import log_pass_errors, record_pass
+
+if TYPE_CHECKING:
+    from server.clients.github import MergedPR
 
 logger = logging.getLogger("loom.workers.code_pr_history")
 
 _warned_no_token = False
 _BUDGET_FRACTION = 0.75
+# The history walk's state, this process's: the walk runs under the workers lease
+# (`_walks`), so a restart or a lease handover can spend one more hour's share once.
+_walked: list[tuple[float, int]] = []  # (when, PRs read)
+_searched: dict[str, float] = {}  # token -> when its last search request went out
+_HOUR_S = 3600.0  # not a setting: the share and the back-off after a GitHub error are hourly
+# (org, namespace) whose walk GitHub failed within the hour.
+_walk_failed: TtlCache[tuple[str, str], bool] = TtlCache(
+    _HOUR_S, name="code.pr_walk_failed", maxsize=10_000
+)
+# GitHub's search API allows 30 requests a minute; 2.5 s apart leaves room for another reader.
+_SEARCH_GAP_S = 2.5  # not a setting: GitHub's search limit sets it
+# The newest first-parent commits a git-history entry's first pass lists: a year of the
+# busiest repositories. No pass reads the window's older commits.
+_GIT_LIST_MAX = 20_000  # not a setting: a bound on one listing
+# Commits whose files one `git log --numstat` reads, and one insert writes.
+_GIT_BATCH = 100  # not a setting: a bound on one git call and one insert
 
 
 @dataclass
@@ -31,7 +68,19 @@ class CodePrHistoryResult:
     heads_filled: int = 0
     prs_upserted: int = 0
     reviews_upserted: int = 0
+    prs_backfilled: int = 0
     cursor: str = ""
+    # Pending run commits this pass resolved, and those it read and left pending.
+    links_resolved: int = 0
+    links_pending: int = 0
+    # Markers written for the runs a merged PR's `Loom-Run:` trailer names, and the run
+    # ids a trailer named that more than one namespace holds, which link nothing.
+    trailer_markers: int = 0
+    trailers_ambiguous: int = 0
+    # Merged PR descriptions queued for read-back, and those whose body is the one last
+    # queued, which writes nothing.
+    pr_reads_queued: int = 0
+    prs_unchanged: int = 0
     errors: list[str] = field(default_factory=list)
     note: str = ""
 
@@ -44,15 +93,31 @@ async def run_pass() -> CodePrHistoryResult:
         rec.outcome = {
             "prs_upserted": result.prs_upserted,
             "reviews_upserted": result.reviews_upserted,
+            "prs_backfilled": result.prs_backfilled,
             "heads_filled": result.heads_filled,
+            "links_resolved": result.links_resolved,
+            "links_pending": result.links_pending,
+            "trailer_markers": result.trailer_markers,
+            "trailers_ambiguous": result.trailers_ambiguous,
+            "pr_reads_queued": result.pr_reads_queued,
+            "prs_unchanged": result.prs_unchanged,
             "cursor": result.cursor,
             "errors": len(result.errors),
             "note": result.note,
         }
+        pass_context.public_counts(
+            links_resolved=result.links_resolved,
+            links_pending=result.links_pending,
+            trailer_markers=result.trailer_markers,
+            trailers_ambiguous=result.trailers_ambiguous,
+            pr_reads_queued=result.pr_reads_queued,
+            prs_unchanged=result.prs_unchanged,
+        )
     return result
 
 
 async def _run(result: CodePrHistoryResult) -> None:
+    from server.code.app.index import erasing, shards
     from server.code.app.index.bootstrap import awaits_first_index
     from server.code.app.index.pass_budget import rotate_to
     from server.code.domain.index.repos import configured_repos
@@ -63,8 +128,14 @@ async def _run(result: CodePrHistoryResult) -> None:
     # The pass starts at the entry the previous one did not finish, so the
     # entries after a cut are served before the ones already served: a slow
     # entry early in the list cannot keep the later ones from ever syncing.
-    configured = configured_repos()
-    repos = rotate_to(configured, pass_context.resume_cursor())
+    # An org that is not active on this cell waits; a shut cell gate takes no entry.
+    refused = await org_registry.work_refused()
+    configured = [c for c in configured_repos() if org_registry.takes_work(c.org, refused)]
+    # A workers pod in Postgres mode syncs the entries its shard owns: it holds their
+    # mirrors, which the head fill and the link resolution read after the sync.
+    owned = await shards.owned(configured)
+    repos = rotate_to(owned, pass_context.resume_cursor())
+    walkable: list[Any] = []  # the entries whose forge answered this pass's sync
     for i, cfg in enumerate(repos):
         if budget.exhausted():
             pass_context.set_cursor(cfg.namespace)
@@ -80,23 +151,226 @@ async def _run(result: CodePrHistoryResult) -> None:
         # A pass cancelled inside this entry resumes at the next one, so one
         # entry that outlasts the deadline does not stall the rest; a pass that
         # finishes leaves the configured order's first entry.
-        nxt = repos[i + 1] if i + 1 < len(repos) else configured[0]
+        nxt = repos[i + 1] if i + 1 < len(repos) else owned[0]
         pass_context.set_cursor(nxt.namespace)
         pass_context.set_namespace(cfg.namespace)
-        if cfg.provider != "github":
-            result.note = f"PR history is not available for {cfg.provider} remotes"
+        if not cfg.pr_source:
+            result.note = no_source_note(cfg)
             continue
+        if await erasing.being_erased(cfg.org, cfg.namespace):
+            continue  # the purge waits for no pass that starts after it
         try:
             if await awaits_first_index(cfg, repo):
                 result.note = f"{cfg.label}: no git_head watermark yet; run `loom code backfill`"
                 continue
-            await _sync_repo(cfg, repo, result)
-            await _sync_items(cfg, repo, result)
-            await _fill_pr_heads(cfg, repo, result)
+            async with _entry_lease(cfg):
+                if cfg.pr_source == "git":
+                    await sync_git(cfg, repo, result)
+                elif await _sync_repo(cfg, repo, result):
+                    walkable.append(cfg)
+                if cfg.pr_source == "github":  # issues, PR heads and reviews are GitHub's alone
+                    await _sync_items(cfg, repo, result)
+                    await _fill_pr_heads(cfg, repo, result)
+                # After the ledger and the PR heads are current; the trunk entry's alone.
+                await run_links.resolve_pending(cfg, repo, result)
+        except EntryLockHeld:
+            logger.info("code_pr_history: %s runs in another process; skipped", cfg.label)
         except Exception as e:
             result.errors.append(f"{cfg.label}: {type(e).__name__}: {e}")
             logger.exception("code_pr_history: repo %s failed", cfg.label)
             pass_context.note_failure(e, cfg.namespace)
+    if leader.runs_shards():
+        # The walk's hourly share is one process's: the lease holder walks every entry,
+        # synced on this pod or not, and the other pods walk none.
+        walkable = configured if _walks() else []
+    await _backfill_windows(walkable, repo, budget, result)
+
+
+def _entry_lease(cfg: Any) -> contextlib.AbstractAsyncContextManager[object]:
+    """In Postgres mode the entry's `code_pr_history:` lease, taken without waiting: two
+    pods whose reads of the members differ may both reach it; ClickHouse-only, nothing."""
+    if pg.enabled():
+        return pass_lease("code_pr_history", cfg.org, cfg.namespace)
+    return contextlib.nullcontext()
+
+
+def _walks() -> bool:
+    """Whether this process runs the history walk. Its hourly share and search pacing are
+    this process's (`_walked`, `_searched`), so on a workers pod in Postgres mode only the
+    holder of a fresh workers lease walks; elsewhere always."""
+    if not leader.runs_shards():
+        return True
+    lease = leader.current()
+    return lease is not None and lease.fresh()
+
+
+async def _backfill_windows(
+    repos: list[Any], repo: Any, budget: Any, result: CodePrHistoryResult
+) -> None:
+    """A bounded step of each GitHub entry's walk back through `code_pr_backfill_months`,
+    in order, after the syncs, for each entry whose sync answered (on a workers pod, the
+    lease holder's walk takes every entry, whichever pod syncs it). GitHub's sync reads
+    the newest PRs since its cursor, so without the walk a repository's ledger starts on
+    the day of its first pass; Forgejo's sync starts at the window's oldest day and
+    needs none. The walk spends what is left of `code_pr_backfill_prs_per_hour` over the
+    last hour, each PR charged as it is read. A rate limit stops it for every entry on
+    that token until the next pass, and a GitHub error stops that entry's walk for an
+    hour."""
+    from server.clients.github import RateLimited
+
+    def wrote(n: int) -> None:
+        result.prs_backfilled += n
+
+    def stop() -> bool:
+        return budget.exhausted() or not _walks()
+
+    limited: set[str] = set()
+    for cfg in repos:
+        left = _hour_left()
+        if left <= 0 or stop():
+            return
+        if not await _walkable(cfg, repo, limited):
+            continue
+        pass_context.set_namespace(cfg.namespace)
+        try:
+            step = await walk_window(
+                cfg,
+                repo,
+                months=settings.code_pr_backfill_months,
+                max_prs=left,
+                stop=stop,
+                wrote=wrote,
+            )
+        except Exception as e:  # one entry's walk must not stop the others'
+            result.errors.append(f"{cfg.label} backfill: {type(e).__name__}")
+            logger.exception("code_pr_history: backfill of %s failed", cfg.label)
+            pass_context.note_failure(e, cfg.namespace)
+            continue
+        result.trailer_markers += step.trailer_markers
+        result.trailers_ambiguous += step.trailers_ambiguous
+        result.pr_reads_queued += step.pr_reads_queued
+        result.prs_unchanged += step.prs_unchanged
+        if isinstance(step.error, RateLimited):
+            limited.add(cfg.github_token)
+            result.note = f"{cfg.label} backfill: {step.error}"
+        elif step.error is not None:
+            _walk_failed.put((cfg.org, cfg.namespace), True)
+            logger.warning(
+                "code_pr_history: %s backfill stopped at %s: %s",
+                cfg.label,
+                step.resume_day,
+                step.error,
+            )
+            result.errors.append(f"{cfg.label} backfill: {step.error}")
+
+
+def _hour_left() -> int:
+    now = time.monotonic()
+    _walked[:] = [(t, n) for t, n in _walked if now - t < _HOUR_S]
+    return settings.code_pr_backfill_prs_per_hour - sum(n for _, n in _walked)
+
+
+async def _walkable(cfg: Any, repo: Any, limited: set[str]) -> bool:
+    """A GitHub entry with a token this pass has not seen rate limited, whose walk has
+    not failed in the last hour, that no erasure is purging and that has its first index."""
+    from server.code.app.index import erasing
+    from server.code.app.index.bootstrap import awaits_first_index
+
+    if cfg.pr_source != "github" or not cfg.github_token or cfg.github_token in limited:
+        return False  # the anonymous 60 requests an hour belong to the sync
+    if (cfg.org, cfg.namespace) in _walk_failed:
+        return False  # a day GitHub fails is read again an hour later, not every pass
+    if await erasing.being_erased(cfg.org, cfg.namespace):
+        return False
+    # Elsewhere the entry's sync in this pass asked already; a lease holder also walks
+    # entries another pod syncs.
+    return not (leader.runs_shards() and await awaits_first_index(cfg, repo))
+
+
+@dataclass
+class WindowStep:
+    prs: int = 0
+    resume_day: str = ""  # the day the next step reads first
+    error: Exception | None = None  # the GitHub read that stopped the step, cursor kept
+    # What the PRs' `Loom-Run:` trailers wrote, and the run ids several namespaces hold.
+    trailer_markers: int = 0
+    trailers_ambiguous: int = 0
+    # What the read-back queue took, and the PRs whose body it holds already.
+    pr_reads_queued: int = 0
+    prs_unchanged: int = 0
+
+
+async def walk_window(
+    cfg: Any,
+    repo: Any,
+    *,
+    months: int,
+    max_prs: int,
+    stop: Callable[[], bool] = lambda: False,
+    progress: Callable[[str], None] = lambda _line: None,
+    wrote: Callable[[int], None] = lambda _prs: None,
+) -> WindowStep:
+    """GitHub's merged PRs one calendar day at a time, backward from `pr_backfill_date`
+    (today on the first step) to the window's oldest day. merged_at is immutable, so the
+    walk is gapless and resumable, and `loom code backfill-prs` runs the same walk to
+    its end. A day's PRs the ledger already holds are not read again. Each PR read is
+    charged to this process's hour as it is read, whatever its write does; `wrote` hears
+    each write's count. The step reads at most `max_prs` PRs and asks `stop` between
+    them: a day cut by either, or by a GitHub error, writes the PRs it read, and the
+    next step reads the rest. One token's search requests are paced to GitHub's search limit."""
+    from server.clients.github import GitHubError, merged_prs_window
+
+    org, ns, token = cfg.org, cfg.namespace, cfg.github_token
+    oldest = naive_utc_now().date() - timedelta(days=30 * months)
+    cursor = await repo.get_state(org, ns, "pr_backfill_date")
+    day = date.fromisoformat(cursor) if cursor else naive_utc_now().date()
+    out, taken = WindowStep(), 0  # taken: PRs this step read
+
+    async def pace() -> None:
+        last = _searched.get(token, -_SEARCH_GAP_S)
+        if (wait := last + _SEARCH_GAP_S - time.monotonic()) > 0:
+            await asyncio.sleep(wait)
+        _searched[token] = time.monotonic()
+
+    while day >= oldest and taken < max_prs and not stop():
+        held = await repo.pr_numbers_merged_on(org, ns, day)
+        read: list[Any] = []
+        whole = False
+        try:
+            window = merged_prs_window(
+                cfg.repo, token, day.isoformat(), base=cfg.git_branch, skip=held, pace=pace
+            )
+            async with contextlib.aclosing(window):
+                async for pr in window:
+                    read.append(pr)
+                    taken += 1
+                    _walked.append((time.monotonic(), 1))
+                    if taken >= max_prs or stop():
+                        break
+                else:
+                    whole = True
+        except GitHubError as e:
+            out.error = e
+        if read:
+            rows = await pr_rows(repo, org, ns, read)
+            pass_context.check_stop()  # after the reads: a lost lease writes nothing
+            # While the full bodies are in hand: the ledger keeps an excerpt.
+            marks = await run_links.record_trailers(cfg, read)
+            queued = await pr_decision_queue.enqueue_reads(cfg, read)
+            await repo.insert_rows("code_pr_history", rows)
+            out.trailer_markers += marks.written
+            out.trailers_ambiguous += marks.ambiguous
+            out.pr_reads_queued += queued.queued
+            out.prs_unchanged += queued.unchanged
+            out.prs += len(rows)
+            wrote(len(rows))
+        if not whole:
+            break
+        progress(f"  {day}: {len(read)} merged PRs (total {out.prs})")
+        day -= timedelta(days=1)
+        await repo.set_state(org, ns, "pr_backfill_date", day.isoformat())
+    out.resume_day = day.isoformat()
+    return out
 
 
 def _pass_budget() -> Any:
@@ -115,11 +389,14 @@ async def pr_rows(repo: Any, org: str, ns: str, prs: list[Any]) -> list[dict[str
     description with the template stripped + the titles of
     the linked issues the items sync already holds. The title lookup is one
     read; a missing title leaves the numbers in linked_issues regardless.
-    The numbers are parsed out of the full description, not the capped excerpt."""
-    from server.code.domain.pr_lexemes import linked_issues
+    The numbers are parsed out of the full description without its Loom block, not the
+    capped excerpt."""
+    from server.code.domain.pr_lexemes import BODY_EXCERPT_CHARS, linked_issues
     from server.code.store.index.rows import pr_history_row
+    from server.memory.domain.pr_block import strip_block
 
-    linked = {pr.number: linked_issues(pr.body) for pr in prs}
+    bodies = {pr.number: strip_block(pr.body) for pr in prs}
+    linked = {n: linked_issues(body) for n, body in bodies.items()}
     wanted = sorted({n for numbers in linked.values() for n in numbers})
     titles: dict[int, str] = {}
     if wanted:
@@ -133,7 +410,7 @@ async def pr_rows(repo: Any, org: str, ns: str, prs: list[Any]) -> list[dict[str
             namespace=ns,
             pr_number=pr.number,
             title=pr.title,
-            body_excerpt=pr.body_excerpt,
+            body_excerpt=bodies[pr.number][:BODY_EXCERPT_CHARS],
             author=pr.author,
             labels=list(pr.labels),
             files=list(pr.files),
@@ -146,17 +423,247 @@ async def pr_rows(repo: Any, org: str, ns: str, prs: list[Any]) -> list[dict[str
             linked=linked[pr.number],
             issue_titles=[titles[n] for n in linked[pr.number] if titles.get(n)],
             target_branch=str(getattr(pr, "target_branch", "") or ""),
+            head_ref=str(getattr(pr, "head_ref", "") or ""),
         )
         for pr in prs
     ]
 
 
-async def _sync_repo(cfg: Any, repo: Any, result: CodePrHistoryResult) -> None:
+def _forge_repo(cfg: Any) -> tuple[ModuleType, str]:
+    """The client of the entry's PR source and the repository as that client names it.
+    An entry whose PRs no forge API serves (no PR source, or `git`, its mirror's history)
+    raises: its `repo` names no GitHub repository, and the deployment's GitHub token would
+    read another's PRs."""
+    if cfg.pr_source == "forgejo":
+        from server.clients import forgejo
+        from server.code.domain.index.remote import forgejo_api_repo
+
+        return forgejo, forgejo_api_repo(cfg.git_remote)
+    if cfg.pr_source == "github":
+        from server.clients import github
+
+        return github, cfg.repo
+    raise ValueError(f"{cfg.label} has no forge API to read PRs from (GitHub or Forgejo)")
+
+
+async def _merged_prs(cfg: Any, since: datetime) -> list[Any]:
+    """The PRs merged into the entry's branch since `since`, from its PR source."""
+    client, repo = _forge_repo(cfg)
+    prs: list[Any] = await client.merged_prs_since(
+        repo, cfg.github_token, since, max_prs=40, base=cfg.git_branch
+    )
+    return prs
+
+
+async def merged_pr(cfg: Any, number: int) -> MergedPR | None:
+    """PR `number` of the entry from its PR source, or None when it is not merged. Raises
+    the client's `GitHubError`."""
+    client, repo = _forge_repo(cfg)
+    pr: MergedPR | None = await client.merged_pr(repo, cfg.github_token, number)
+    return pr
+
+
+def no_source_note(cfg: Any) -> str:
+    """Why an entry has no PR history, and for a self-hosted server how to read it."""
+    from server.code.domain.index.remote import public_provider
+    from server.code.domain.index.repos import INDEXED_ELSEWHERE, externally_indexed
+
+    if externally_indexed(cfg):
+        return f"{cfg.label}: PR history not read: the entry {INDEXED_ELSEWHERE}"
+    provider = public_provider(cfg.git_remote) or cfg.provider
+    note = f"PR history is not available for {provider} remotes"
+    if provider == "git":
+        note += "; on a server whose #N names a pull request, set the entry's forge to git"
+    return note
+
+
+async def sync_git(
+    cfg: Any, repo: Any, result: CodePrHistoryResult, *, backfill_months: int | None = None
+) -> bool:
+    """The ledger rows of an entry read from its mirror's git history, up to the indexed
+    head (`git_head`), so the ledger never holds a change the index does not: the
+    commits since the head the last pass read (`pr_git_head`), or the window back the
+    setting's months on the first pass. The cursor moves to the head read whether or not
+    a commit named a PR; a pass cut short leaves it, and the next reads the same commits
+    again, skipping the numbers already written. A backfill (`backfill_months`, the CLI)
+    reads the window back that far whatever the cursor says, and leaves the cursor to
+    the worker. False when nothing was read; the note says why."""
+    from server.code.app.index import mirrors
+
+    org, ns = cfg.org, cfg.namespace
+    head = str(await repo.get_state(org, ns, "git_head") or "")
+    backfill = backfill_months is not None
+    last = "" if backfill else str(await repo.get_state(org, ns, "pr_git_head") or "")
+    if not head:
+        result.note = f"{cfg.label}: PR history not read: no indexed head"
+        return False
+    if head == last:
+        result.cursor = last
+        return True
+    git_dir = await mirrors.dir_on_disk(cfg)
+    if not git_dir:
+        result.note = f"{cfg.label}: PR history not read: no mirror on this host"
+        return False
+    on_trunk = await _trunk_chain(cfg, git_dir)
+    if on_trunk is None:
+        result.note = f"{cfg.label}: PR history not read: the mirror has no trunk branch yet"
+        return False
+    months = settings.code_pr_backfill_months if backfill_months is None else backfill_months
+    since = naive_utc_now() - timedelta(days=30 * months)
+    changes = await git_changes(git_dir, head=head, last=last, since=since, on_trunk=on_trunk)
+    async for prs in git_merged_prs(cfg, repo, git_dir, changes):
+        rows = await pr_rows(repo, org, ns, prs)
+        pass_context.check_stop()  # after the git reads: a lost lease writes nothing
+        marks = await run_links.record_trailers(cfg, prs)
+        await repo.insert_rows("code_pr_history", rows)
+        result.trailer_markers += marks.written
+        result.trailers_ambiguous += marks.ambiguous
+        result.prs_upserted += len(rows)
+    if not backfill:
+        await repo.set_state(org, ns, "pr_git_head", head)
+        result.cursor = head
+    return True
+
+
+async def git_changes(
+    git_dir: str, *, head: str, last: str, since: datetime, on_trunk: set[str]
+) -> dict[int, git_history.Landed]:
+    """number -> the commit that lands it, for the PRs that the first-parent history of
+    the mirror `git_dir` names up to `head`: of the newest `_GIT_LIST_MAX` commits, those
+    committed since `since` (naive UTC) and, when `last` is an ancestor of `head`, after
+    `last`. The first commit that names a number wins; commits in `on_trunk` are left
+    out."""
+    from server.code.app.index import gitrepo
+
+    revs = [head]
+    bounded = bool(last) and await gitrepo.is_ancestor(git_dir, last, head)
+    if bounded:
+        revs.append(f"^{last}")
+    listing = await gitrepo.run(
+        git_dir,
+        "log",
+        "-z",
+        "--first-parent",
+        f"-{_GIT_LIST_MAX}",
+        f"--format={git_history.LIST_FORMAT}",
+        "--end-of-options",
+        *revs,
+    )
+    oldest = since.replace(tzinfo=UTC).timestamp()
+    commits = [c for c in git_history.parse_list(listing) if c.at >= oldest]
+    changes: dict[int, git_history.Landed] = {}
+    for c in reversed(commits):
+        change = None if c.sha in on_trunk else git_history.merged_change(c.subject, c.body)
+        if change and change.number not in changes:
+            changes[change.number] = git_history.Landed(c, change)
+    return changes
+
+
+async def git_merged_prs(
+    cfg: Any, repo: Any, git_dir: str, changes: dict[int, git_history.Landed]
+) -> AsyncIterator[list[Any]]:
+    """`changes` (`git_changes`) as batches of `MergedPR`, with the files and line counts
+    of each commit against its first parent, leaving out the numbers the ledger holds
+    and the commits that change no file."""
+    from server.clients.github import MergedPR
+    from server.code.app.index import gitrepo
+
+    numbers = list(changes)
+    for i in range(0, len(numbers), _GIT_BATCH):
+        part = numbers[i : i + _GIT_BATCH]
+        held = await repo.merge_commits_of(cfg.org, cfg.namespace, part)
+        batch = [(n, changes[n]) for n in part if n not in held]
+        if not batch:
+            continue
+        stats = git_history.parse_numstat(
+            await gitrepo.run(
+                git_dir,
+                "log",
+                "--no-walk=unsorted",
+                "-z",
+                "--diff-merges=first-parent",
+                "--numstat",
+                "--no-renames",
+                f"--format={git_history.NUMSTAT_FORMAT}",
+                "--end-of-options",
+                *(landed.commit.sha for _, landed in batch),
+            )
+        )
+        # A merge's author is whoever merged it; the PR's is its second parent's.
+        tips = [landed.commit.parents[1] for _, landed in batch if landed.commit.parents[1:]]
+        authors = await _authors(git_dir, tips)
+        prs = []
+        for number, (c, change) in batch:
+            files, added, deleted = stats.get(c.sha, ([], 0, 0))
+            if not files:
+                continue
+            at = datetime.fromtimestamp(c.at, UTC).replace(tzinfo=None)
+            prs.append(
+                MergedPR(
+                    number=number,
+                    title=change.title[: git_history.TITLE_CHARS],
+                    author=authors.get(c.parents[1], c.author) if c.parents[1:] else c.author,
+                    labels=[],
+                    merge_commit_sha=c.sha,
+                    merged_at=at,
+                    updated_at=at,
+                    additions=added,
+                    deletions=deleted,
+                    files=files[: git_history.FILES_CAP],
+                    body=change.body,
+                    target_branch=cfg.git_branch,
+                )
+            )
+        if prs:
+            yield prs
+
+
+async def _trunk_chain(cfg: Any, git_dir: str) -> set[str] | None:
+    """The commits on the first-parent chain of the trunk branch's tip in the mirror, for
+    a release-branch entry: its history from before the cut. A commit the trunk only
+    reaches, such as a release branch merged back, stays the branch's own. Empty for an
+    entry with no trunk entry, None while the mirror has no trunk branch."""
+    from server.code.app.index import gitrepo
+    from server.code.domain.index.repos import local_repos, trunk_entry
+
+    # A trunk another Loom indexes is never fetched here: the branch reads as a trunk.
+    trunk = trunk_entry(cfg, local_repos())
+    if trunk is None:
+        return set()
+    # ponytail: the newest `_GIT_LIST_MAX`, as many as one listing reads; a trunk with
+    # more first-parent commits since the cut than that leaves its older ones unmatched.
+    ref = f"refs/heads/{trunk.git_branch}"
+    chain = await gitrepo.run(
+        git_dir,
+        "rev-list",
+        "--first-parent",
+        f"-{_GIT_LIST_MAX}",
+        "--ignore-missing",
+        "--end-of-options",
+        ref,
+    )
+    return set(chain.split()) or None
+
+
+async def _authors(git_dir: str, shas: list[str]) -> dict[str, str]:
+    """sha -> author name of each commit in `shas`."""
+    from server.code.app.index import gitrepo
+
+    if not shas:
+        return {}
+    text = await gitrepo.run(
+        git_dir, "log", "--no-walk=unsorted", "-z", "--format=%H%x1f%an", "--end-of-options", *shas
+    )
+    return dict(r.strip().split("\x1f", 1) for r in text.split("\x00") if "\x1f" in r)
+
+
+async def _sync_repo(cfg: Any, repo: Any, result: CodePrHistoryResult) -> bool:
+    """The PRs merged since the cursor; False when the forge did not answer."""
     global _warned_no_token
-    from server.clients.github import GitHubError, RateLimited, merged_prs_since
+    from server.clients.github import GitHubError, RateLimited
 
     token = cfg.github_token
-    if not token:
+    if not token and cfg.pr_source == "github":
         # Public repos read fine anonymously (60 req/h shared per IP; one
         # pass is ~1 request). A private repo 404s and lands in errors —
         # the operator sees it on the Health tab instead of a silent no-op.
@@ -180,32 +687,42 @@ async def _sync_repo(cfg: Any, repo: Any, result: CodePrHistoryResult) -> None:
     try:
         # Only PRs merged INTO this entry's branch: a release-branch namespace
         # is about its backports, not master's firehose.
-        prs = await merged_prs_since(cfg.repo, token, since, max_prs=40, base=cfg.git_branch)
+        prs = await _merged_prs(cfg, since)
     except RateLimited as e:
         result.note = f"rate limited: {e}"
-        return
+        return False
     except GitHubError as e:
         # Logged as well as counted: a private repo 404ing or a revoked token
         # would otherwise show only as a count on the Health tab.
-        logger.warning("code_pr_history: %s github error (cursor kept): %s", cfg.label, e)
+        logger.warning(
+            "code_pr_history: %s %s error (cursor kept): %s", cfg.label, cfg.pr_source, e
+        )
         result.errors.append(f"{cfg.label}: {e}")
-        return
+        return False
 
     if not prs:
         result.cursor = cursor_raw
-        return
+        return True
 
     rows = await pr_rows(repo, org, ns, prs)
     pass_context.check_stop()  # after the GitHub reads: a lost lease writes nothing
+    # While the full bodies are in hand: the ledger keeps an excerpt.
+    marks = await run_links.record_trailers(cfg, prs)
+    queued = await pr_decision_queue.enqueue_reads(cfg, prs)
     await repo.insert_rows("code_pr_history", rows)
-    result.prs_upserted = len(rows)
-    if token and settings.code_pr_reviews_enabled:
+    result.trailer_markers += marks.written
+    result.trailers_ambiguous += marks.ambiguous
+    result.pr_reads_queued += queued.queued
+    result.prs_unchanged += queued.unchanged
+    result.prs_upserted += len(rows)
+    if token and settings.code_pr_reviews_enabled and cfg.pr_source == "github":
         result.reviews_upserted += await _sync_reviews(
             cfg, repo, org, ns, [pr.number for pr in prs]
         )
     new_cursor = max(pr.updated_at for pr in prs).isoformat()
     await repo.set_state(org, ns, "pr_cursor", new_cursor)
     result.cursor = new_cursor
+    return True
 
 
 async def _sync_reviews(cfg: Any, repo: Any, org: str, ns: str, pr_numbers: list[int]) -> int:
@@ -300,12 +817,6 @@ async def _sync_items(cfg: Any, repo: Any, result: CodePrHistoryResult) -> None:
 # ---- an open PR's head, base and files -----------------------------------------
 
 
-def _isdir(path: str) -> bool:
-    import os
-
-    return os.path.isdir(path)
-
-
 def _head_cols(prev: dict[str, Any] | None) -> dict[str, Any]:
     if not prev:
         return {}
@@ -352,15 +863,18 @@ async def _fill_from_mirror(
     git_dir: str,
     rows: list[dict[str, Any]],
     local: dict[int, str],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """(rewritten rows, rows the mirror cannot serve). A row is rewritten
-    only when the mirror's tip differs from its `head_sha`: base = the
-    merge-base with the entry's branch, files = the range's paths."""
+    branch_tip: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+    """(rewritten rows, rows the mirror cannot serve, how many of those its reads
+    failed). A row is rewritten only when the mirror's tip differs from its
+    `head_sha`: base = the merge-base with `branch_tip`, the entry's branch (none
+    when the mirror lacks the branch), files = the range's paths. A row whose
+    read fails is one the mirror cannot serve."""
     from server.code.app.index import gitrepo
 
     out: list[dict[str, Any]] = []
     missing: list[dict[str, Any]] = []
-    branch_ref = f"refs/heads/{cfg.git_branch}"
+    unread = 0
     for it in rows:
         n = int(it["number"])
         tip = local.get(n, "")
@@ -369,12 +883,18 @@ async def _fill_from_mirror(
             continue
         if str(it.get("head_sha") or "") == tip and it.get("files"):
             continue  # filled from this very head already
-        base = await gitrepo.merge_base(git_dir, tip, branch_ref)
-        files = await gitrepo.diff_name_only(git_dir, base, tip) if base else []
+        try:
+            base = await gitrepo.merge_base(git_dir, tip, branch_tip) if branch_tip else ""
+            files = await gitrepo.diff_name_only(git_dir, base, tip) if base else []
+        except gitrepo.GitError as e:
+            logger.info("code_gh_items: PR %d not read from the mirror: %s", n, e)
+            missing.append(it)
+            unread += 1
+            continue
         out.append(
             _row_from_item(cfg.org, cfg.namespace, it, head_sha=tip, base_sha=base, files=files)
         )
-    return out, missing
+    return out, missing, unread
 
 
 async def _fill_from_github(
@@ -415,11 +935,11 @@ async def _fill_from_github(
 async def _fill_pr_heads(cfg: Any, repo: Any, result: CodePrHistoryResult) -> None:
     """head_sha / base_sha / files on open-PR rows: from the mirror's
     `refs/pull/N/head` first — no GitHub call — then one `GET /pulls/N` per
-    row the mirror lacks, bounded and paced. New ReplacingMergeTree versions,
-    never ALTER UPDATE; errors never fail the pass."""
-    import asyncio
-
-    from server.code.app.index import gitrepo
+    row the mirror lacks, bounded and paced. An entry with no mirror on this
+    host's disk (`mirrors.dir_on_disk`: one another Loom instance indexes has
+    none) is filled from GitHub alone. New ReplacingMergeTree versions, never
+    ALTER UPDATE; errors never fail the pass."""
+    from server.code.app.index import gitrepo, mirrors
 
     if not settings.code_gh_items_enabled:
         return
@@ -433,15 +953,22 @@ async def _fill_pr_heads(cfg: Any, repo: Any, result: CodePrHistoryResult) -> No
         return
     if not rows:
         return
-    git_dir = cfg.git_dir
+    git_dir = await mirrors.dir_on_disk(cfg)
     local: dict[int, str] = {}
-    has_mirror: bool = bool(git_dir) and await asyncio.to_thread(_isdir, git_dir)
-    if has_mirror:
+    branch_tip = ""
+    if git_dir:
         try:
             local = await gitrepo.local_pull_heads(git_dir)
+            branch_tip = await gitrepo.branch_tip(git_dir, cfg.git_branch) if local else ""
         except gitrepo.GitError as e:
-            result.errors.append(f"{cfg.label} pr heads: {e}")
-    filled, missing = await _fill_from_mirror(cfg, git_dir, rows, local) if local else ([], rows)
+            logger.info("code_gh_items: %s mirror heads unread: %s", cfg.label, e)
+            result.errors.append(f"{cfg.label} pr heads: {caller_text(e)}")
+            local = {}
+    filled, missing, unread = (
+        await _fill_from_mirror(cfg, git_dir, rows, local, branch_tip) if local else ([], rows, 0)
+    )
+    if unread:
+        result.errors.append(f"{cfg.label} pr heads: {unread} not read from the mirror")
     if cfg.github_token and missing:
         filled.extend(
             await _fill_from_github(cfg, missing, limit=settings.code_gh_items_head_github_batch)
@@ -452,7 +979,7 @@ async def _fill_pr_heads(cfg: Any, repo: Any, result: CodePrHistoryResult) -> No
         result.heads_filled += len(filled)
         logger.info(
             "code_gh_items: %s filled head/base/files on %d open PRs (%d from the mirror, %d open "
-            "rows read, %d without a mirror head)",
+            "rows read, %d the mirror did not serve)",
             cfg.label,
             len(filled),
             sum(1 for r in filled if r.get("files")),

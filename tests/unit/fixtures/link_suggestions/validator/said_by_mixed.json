@@ -1,0 +1,27 @@
+{
+  "case": "A new row both roles stated, or tagged mixed alone, is said by both, and so are its kind and its links.",
+  "new_rows": [
+    {"label": "N1", "key": "ledger_choice", "value": "We chose the ledger as the source of the export.", "tags": ["source_role:user", "source_role:assistant"]},
+    {"label": "N2", "key": "export_rule", "value": "The export must finish within an hour.", "tags": ["source_role:mixed"]}
+  ],
+  "candidates": [
+    {"label": "S1", "key": "dec:ledger-final", "value": "The ledger is the final record of every write.", "kind": "decision", "status": "decided"}
+  ],
+  "reply": {
+    "kinds": [
+      {"row": "N1", "kind": "decision", "status": "", "reason": "It is a choice."},
+      {"row": "N2", "kind": "requirement", "status": "", "reason": "It is a rule."}
+    ],
+    "links": [
+      {"from": "N1", "to": "S1", "quote": "chose the ledger as the source", "reason": "The choice rests on the ledger being final.", "relation": "depends_on"}
+    ]
+  },
+  "expect": {
+    "kept": [
+      {"type": "kind", "memory": "N1", "target": null, "from": "N1", "to": null, "relation": "", "kind": "decision", "status": "", "said_by": "mixed"},
+      {"type": "kind", "memory": "N2", "target": null, "from": "N2", "to": null, "relation": "", "kind": "requirement", "status": "", "said_by": "mixed"},
+      {"type": "link", "memory": "N1", "target": "S1", "from": "N1", "to": "S1", "relation": "depends_on", "kind": "", "status": "", "said_by": "mixed"}
+    ],
+    "drops": {}
+  }
+}

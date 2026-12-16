@@ -6,8 +6,8 @@ import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from server.core import cell, org_patterns
-from server.router.limits import MAX_BODY_BYTES
+from server.core import cell
+from server.router.limits import MAX_BODY_BYTES, MAX_PAIR_BYTES, json_exceeds
 
 
 def readable(value: Any) -> bool:
@@ -49,10 +49,9 @@ def readable(value: Any) -> bool:
             return False
         if isinstance(item, list) and any(not isinstance(part, str) for part in item):
             return False
-    for name in ("configured_orgs", "end_user_orgs"):
-        for org in fields.get(name, []):
-            if cell.named_org(org) is None or cell.org_name_refusal(org):
-                return False
+    for org in fields.get("configured_orgs", []):
+        if cell.named_org(org) is None or cell.org_name_refusal(org):
+            return False
     return True
 
 
@@ -95,6 +94,53 @@ def registration_pair_refusal(
     return ""
 
 
+def suffix_refusal(
+    values: Sequence[dict[str, Any] | None],
+    suffix: str,
+    held: Sequence[dict[str, Any] | None] = (),
+) -> str:
+    """A cell takes org hosts only under the router's own suffix (`suffix`, as
+    `normalise_host` writes it): a value naming another is refused, unless the directory
+    holds it already (`held`), so a cell whose suffix the router no longer has can still
+    update to another value. A value naming none is always accepted."""
+    kept = [json.dumps(value, sort_keys=True) for value in held if value is not None]
+    for value in values:
+        if value is None or json.dumps(value, sort_keys=True) in kept:
+            continue
+        theirs = value["fields"].get("org_host_suffix", "")
+        if theirs and theirs != suffix:
+            return (
+                f"org_host_suffix {theirs!r} is not the router's LOOM_ORG_HOST_SUFFIX ({suffix!r})"
+            )
+    return ""
+
+
+def later_pair_refusal(reg: Mapping[str, Any]) -> str:
+    """A later registration reserves one bounded, readable, store-matching pair."""
+    current, pending = reg.get("current_fp"), reg.get("next_fp")
+    try:
+        if json_exceeds((current, pending), MAX_PAIR_BYTES):
+            return f"the registration fingerprint pair exceeds {MAX_PAIR_BYTES // 1024} KiB"
+    except (ValueError, RecursionError):
+        return "the registration fingerprint pair is unreadable"
+    if current is None or not readable(current) or (pending is not None and not readable(pending)):
+        return "the registration fingerprint pair is unreadable"
+    if org_change_refusal([current, pending]):
+        return "the registration fingerprint pair names two configured-org sets"
+    return registration_pair_refusal(reg, current, pending)
+
+
+def org_change_refusal(values: Sequence[dict[str, Any] | None]) -> str:
+    """A later cell keeps the configured-org set it registered: every value it holds or
+    is sent, each on its own, names the same orgs."""
+    sets = {
+        frozenset(value["fields"].get("configured_orgs", []))
+        for value in values
+        if value is not None
+    }
+    return "a later cell's configured orgs are fixed at registration" if len(sets) > 1 else ""
+
+
 def _pair_refusal(a: dict[str, Any], b: dict[str, Any]) -> str:
     if set(a.get("bearer_issuers", [])) & set(b.get("bearer_issuers", [])):
         return "shared bearer issuer reservation"
@@ -102,15 +148,7 @@ def _pair_refusal(a: dict[str, Any], b: dict[str, Any]) -> str:
     oidc_b = (b.get("oidc_issuer", "").rstrip("/"), b.get("oidc_client_id", ""))
     if all(oidc_a) and oidc_a == oidc_b:
         return "shared OIDC issuer and client reservation"
-    patterns_a, patterns_b = a.get("end_user_orgs", []), b.get("end_user_orgs", [])
-    if any(org_patterns.overlap(x, y) for x in patterns_a for y in patterns_b):
-        return "overlapping end-user org pattern reservation"
-    orgs_a, orgs_b = a.get("configured_orgs", []), b.get("configured_orgs", [])
-    if (
-        set(orgs_a) & set(orgs_b)
-        or any(org_patterns.matches(pattern, org) for pattern in patterns_a for org in orgs_b)
-        or any(org_patterns.matches(pattern, org) for pattern in patterns_b for org in orgs_a)
-    ):
+    if set(a.get("configured_orgs", [])) & set(b.get("configured_orgs", [])):
         return "overlapping configured org reservation"
     return ""
 

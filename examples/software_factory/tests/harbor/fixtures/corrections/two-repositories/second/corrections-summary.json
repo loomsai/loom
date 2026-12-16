@@ -1,0 +1,61 @@
+{
+  "run_id": "5c88d2a1000000000000000000000000",
+  "repository": "second",
+  "solver_model": "claude-sonnet-5-5",
+  "claude_code_version": "2.1.326",
+  "corrections_min_effect": 0.3,
+  "repeats_from": 0,
+  "repeats": 5,
+  "kept_repeats": [0, 1, 2, 3, 4],
+  "next_repeat": 5,
+  "stop_reason": null,
+  "relaunch_of": null,
+  "relaunch_command": null,
+  "observed_spend_usd": 100.0,
+  "withheld": [],
+  "failures": {
+    "no-loom": {
+      "attempts": 40,
+      "failed": 0,
+      "by_kind": {},
+      "verifier_failed": 0,
+      "rate": 0.0,
+      "replayed_in_place": 0,
+      "became_tainted_replay": 0,
+      "projected_series_withheld": 0.0
+    },
+    "session-memory": {
+      "attempts": 40,
+      "failed": 0,
+      "by_kind": {},
+      "verifier_failed": 0,
+      "rate": 0.0,
+      "replayed_in_place": 0,
+      "became_tainted_replay": 0,
+      "projected_series_withheld": 0.0
+    },
+    "recording-only": {
+      "attempts": 40,
+      "failed": 0,
+      "by_kind": {},
+      "verifier_failed": 0,
+      "rate": 0.0,
+      "replayed_in_place": 0,
+      "became_tainted_replay": 0,
+      "projected_series_withheld": 0.0
+    },
+    "both": {
+      "attempts": 40,
+      "failed": 1,
+      "by_kind": {
+        "resume": 1
+      },
+      "verifier_failed": 0,
+      "rate": 0.025,
+      "replayed_in_place": 0,
+      "became_tainted_replay": 0,
+      "projected_series_withheld": 0.0
+    }
+  },
+  "replacement_pairs_qualified": [["ERR-1", "ERR-2"]]
+}

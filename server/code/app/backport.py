@@ -61,6 +61,7 @@ from server.code.domain.index.blame_range import sha_text
 from server.code.store.index import CodeRepo
 from server.code.store.index.pr_history import PrFacts
 from server.core.errors import ValidationError
+from server.observability import degradations
 from server.settings import settings
 from server.tracker.app import links as lk
 from server.tracker.app import patch_history as ph
@@ -72,6 +73,27 @@ logger = logging.getLogger(__name__)
 MAX_BRANCHES = 8
 _MAX_FIXES = 8
 _HISTORY_GIT_PROCS = 4
+
+
+# A note about one branch's read whose row claims only what the reads that answered show,
+# so the nightly worker writes the fix with it. Left out, so the fix keeps its previous
+# rows: `file_presence_unread`, `backport_ledger_dropped` and `as_of_unread`, each of
+# which can leave a row that states what the failed read did not show (`no_index`, or
+# `gap` where the ledger holds the backport).
+BRANCH_NOTES = frozenset(
+    {
+        "code_index: symbol_presence_timed_out",
+        "code_index: symbol_presence_unread",
+        "code_index: patch_presence_timed_out",
+        "code_index: patch_presence_unread",
+        "git_mirror: branch_history_timed_out",
+        "git_mirror: branch_history_unread",
+        "git_mirror: patch_history_timed_out",  # one git command of a branch's history read
+        "git_mirror: patch_history_unread",  # a branch's tip read raised
+        "git_mirror: patch_history_line_unread",  # a line probe of a branch raised
+        "git_mirror: lag_unknown",  # a branch's lag, which no row stores
+    }
+)
 
 
 async def _settle(tasks: Any, wall_ms: int) -> set[asyncio.Future[Any]]:
@@ -95,33 +117,23 @@ async def _settle(tasks: Any, wall_ms: int) -> set[asyncio.Future[Any]]:
 # ---- branches ----------------------------------------------------------------------
 
 
-def release_namespaces(org: str, code_ns: str) -> list[tuple[str, str]]:
-    """[(namespace, version)] of the release-branch namespaces configured
-    for the repository `code_ns` indexes, newest first; the trunk itself
-    never. Operator configuration, not a guess from names."""
-    from server.code.domain.index.repos import configured_repos, repo_for_namespace
-
-    me = repo_for_namespace(org, code_ns)
-    if me is None:
-        return []
-    out: list[tuple[str, str]] = []
-    for r in configured_repos():
-        if r.org != org or r.namespace == code_ns or r.repo != me.repo:
-            continue
-        v = bp.version_key(r.git_branch)
-        if v is None:
-            continue
-        out.append((r.namespace, f"{v[0]}.{v[1]}"))
-    out.sort(key=lambda x: bp.version_key(x[1]) or (0, 0), reverse=True)
-    return out
-
-
 def resolve_branches(org: str, code_ns: str, wanted: list[str]) -> list[tuple[str, str]]:
     """The caller's `branches` — a namespace (`code-clickhouse-26-4`) or a
     release (`26.4`) each — against the configuration; an entry the
     configuration does not know keeps its name and, when it parses as a
-    release, that version. Empty → every configured release branch."""
-    configured = release_namespaces(org, code_ns)
+    release, that version. Empty → every configured release branch, newest
+    first: the other namespaces of the repository `code_ns` indexes whose
+    branch is a release, never the trunk. Operator configuration, not a guess
+    from names."""
+    from server.code.domain.index.repos import repo_for_namespace, repo_members
+
+    me = repo_for_namespace(org, code_ns)
+    configured: list[tuple[str, str]] = []
+    for r in repo_members(org, me.repo) if me else []:
+        v = bp.version_key(r.git_branch)
+        if r.namespace != code_ns and v is not None:
+            configured.append((r.namespace, f"{v[0]}.{v[1]}"))
+    configured.sort(key=lambda x: bp.version_key(x[1]) or (0, 0), reverse=True)
     if not wanted:
         return configured[:MAX_BRANCHES]
     by_ns = dict(configured)
@@ -273,11 +285,14 @@ async def _symbol_presence(
     result: dict[str, dict[str, tuple[str, str]]] = {s: {} for s in symbols}
     for ns, t in tasks.items():
         if t in pending or t.cancelled():
+            # the stage's wall is a fixed setting, not a caller's deadline: a slow read
+            degradations.partial("code_index", "symbol_presence_timed_out")
             for s in symbols:
                 result[s][ns] = ("unknown", "deadline")
             continue
         err = t.exception()
         if err is not None:
+            degradations.partial("code_index", "symbol_presence_unread", err)
             logger.debug("backport_gap: presence read failed on %s: %s", ns, err)
             for s in symbols:
                 result[s][ns] = ("unknown", f"error:{type(err).__name__}")
@@ -306,6 +321,7 @@ async def _file_presence(
             index_as_of(repo, org, ns),
         )
     except Exception as e:  # noqa: BLE001 — one branch's read, disclosed as unknown
+        degradations.partial("code_index", "file_presence_unread", e)
         logger.debug("backport_gap: file presence failed on %s: %s", ns, e)
         return [], [], False
     return (
@@ -319,6 +335,7 @@ async def _ledger_backports(repo: CodeRepo, org: str, ns: str, number: int) -> l
     try:
         rows = await repo.backport_prs_titled(org, ns, number)
     except Exception as e:  # noqa: BLE001 — the ledger leg is a second opinion
+        degradations.partial("code_index", "backport_ledger_dropped", e)
         logger.debug("backport_gap: ledger read failed on %s: %s", ns, e)
         return []
     return [
@@ -382,10 +399,13 @@ async def _patch_stage(
     out: dict[str, pp.PatchPresence] = {}
     for ns, t in tasks.items():
         if t in pending or t.cancelled():
+            degradations.partial("code_index", "patch_presence_timed_out")  # a fixed wall
             out[ns] = pp.PatchPresence(reason="deadline")
         elif t.exception() is not None:
-            logger.debug("backport_gap: patch read failed on %s: %s", ns, t.exception())
-            out[ns] = pp.PatchPresence(reason=f"error:{type(t.exception()).__name__}")
+            err = t.exception()
+            degradations.partial("code_index", "patch_presence_unread", err)
+            logger.debug("backport_gap: patch read failed on %s: %s", ns, err)
+            out[ns] = pp.PatchPresence(reason=f"error:{type(err).__name__}")
         else:
             out[ns] = t.result()
     return groups, out
@@ -508,6 +528,7 @@ async def _fix_stage(
         try:
             return await repo.pr_facts(req.org, req.namespace, number)
         except Exception as e:  # noqa: BLE001 — the ledger miss is disclosed on the fix block
+            degradations.partial("code_index", "fix_ledger_unread", e)
             logger.debug("backport_gap: ledger fix read failed: %s", e)
             return None
 
@@ -535,15 +556,13 @@ async def _fix_stage(
 def branch_refs(org: str, code_ns: str) -> tuple[str, dict[str, str]]:
     """(the repository's bare mirror, branch namespace → its git ref) from the
     configuration: what the history leg reads the release branches with."""
-    from server.code.domain.index.repos import configured_repos, repo_for_namespace
+    from server.code.domain.index.repos import repo_for_namespace, repo_members
 
     me = repo_for_namespace(org, code_ns)
     if me is None:
         return "", {}
     return me.git_dir, {
-        r.namespace: r.git_branch
-        for r in configured_repos()
-        if r.org == org and r.repo == me.repo and r.namespace != code_ns
+        r.namespace: r.git_branch for r in repo_members(org, me.repo) if r.namespace != code_ns
     }
 
 
@@ -568,8 +587,7 @@ async def _history_stage(
     git_dir, refs = branch_refs(org, code_ns)
     if not namespaces or not groups:
         return {}
-    cfg = repo_for_namespace(org, code_ns)
-    if cfg is not None and (gap := (await history_dir(cfg))[1]):
+    if gap := (await history_dir(repo_for_namespace(org, code_ns)))[1]:
         return {ns: ph.HistoryPresence(reason=gap) for ns in namespaces}
     gate = asyncio.Semaphore(_HISTORY_GIT_PROCS)
     tasks = {
@@ -589,10 +607,13 @@ async def _history_stage(
     out: dict[str, ph.HistoryPresence] = {}
     for ns, t in tasks.items():
         if t in pending or t.cancelled():
+            degradations.partial("git_mirror", "branch_history_timed_out")  # a fixed wall
             out[ns] = ph.HistoryPresence(reason="deadline")
         elif t.exception() is not None:
-            logger.debug("backport_gap: history read failed on %s: %s", ns, t.exception())
-            out[ns] = ph.HistoryPresence(reason=f"error:{type(t.exception()).__name__}")
+            err = t.exception()
+            degradations.partial("git_mirror", "branch_history_unread", err)
+            logger.debug("backport_gap: history read failed on %s: %s", ns, err)
+            out[ns] = ph.HistoryPresence(reason=f"error:{type(err).__name__}")
         else:
             out[ns] = t.result()
     return out

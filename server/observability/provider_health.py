@@ -25,6 +25,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 
+from server.core import request_work
 from server.core.errors import ModelCallRefused, error_kind
 
 _lock = threading.Lock()
@@ -85,9 +86,11 @@ def recording(provider: str) -> Iterator[None]:
     provider's failure and records nothing, nor is the gateway's refusal of
     one identity (`ModelCallRefused`), which says nothing of the provider.
     Every provider client wraps its call in this, so a configured provider
-    that keeps failing reads degraded."""
+    that keeps failing reads degraded, and the block's time is the request's
+    provider wait, which its budget leaves out (`request_work.provider_wait`)."""
     try:
-        yield
+        with request_work.provider_wait():
+            yield
     except ModelCallRefused:
         raise
     except Exception as exc:

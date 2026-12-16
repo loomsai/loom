@@ -22,6 +22,7 @@ from server.knowledge.app import tune
 from server.knowledge.app.extractors import Service, endpoint_for
 from server.knowledge.domain.extract.artifact import Artifact, Block, Coverage
 from server.settings import settings
+from tests.unit.withheld_copies import withhold
 
 SECRET = "http://user:token@pdf-extractor:8080"
 DEFAULT = "http://extractor:8790"
@@ -185,6 +186,28 @@ async def test_sections_cut_by_the_size_draft_a_larger_one_with_its_before_and_a
     # No document text leaves the draft.
     assert "word word" not in out.chunking.model_dump_json() + p.model_dump_json()
     assert tune.DECISIONS_SKIPPED in skipped
+
+
+@pytest.mark.asyncio
+async def test_a_withheld_copy_answers_as_a_missing_document(docs: Docs) -> None:
+    """Fails when a draft's evidence names a copy of an assigned source nobody verified
+    within the bound. Its counts are of what is stored, so they count the copy."""
+    copy = withhold("o", "ns")
+    docs.sample[0] = _long_sections(copy)
+    other = "http://pdf-b:8080"
+    docs.services = [
+        Service("LOOM_DOCUMENT_EXTRACTOR_URL", DEFAULT, frozenset({"markdown"})),
+        Service('LOOM_DOCUMENT_EXTRACTORS_JSON["pdf"]', other, frozenset({"pdf"})),
+    ]
+    docs.unavailable = [{**_pdf_job(copy), "filename": "copy.pdf"}, _pdf_job("files/a.pdf")]
+    docs.coverage = [{**_lossy_pdf(), "incomplete_uris": [copy, "files/lost.pdf"]}]
+    out, _ = await _drafts()
+    (chunking,) = _target(out, "settings.knowledge_chunking")
+    assert chunking.evidence.supporting_count == 6
+    assert chunking.evidence.documents == [f"docs/{i}.md" for i in range(1, 6)]
+    (routes,) = _target(out, "settings.document_extractors_json")
+    assert routes.evidence.supporting_count == 5
+    assert sorted(routes.evidence.documents) == ["files/a.pdf", "files/lost.pdf"]
 
 
 @pytest.mark.asyncio
@@ -427,7 +450,7 @@ async def test_the_handler_names_each_document_draft_by_its_value(
     async def policy(org: str, ns: str) -> Any:
         from server.memory.app.extraction_policy import CallerPolicy
 
-        return CallerPolicy(None, "only an org admin reads it", "")
+        return CallerPolicy(None, "the caller reads no extraction rules", "")
 
     monkeypatch.setattr(namespace_tune.extraction_policy, "for_caller", policy)
     inp = NamespaceTuneInput(org="o", namespace="ns")

@@ -415,7 +415,7 @@ main() {
   elif [ -z "${LOOM_LOCAL_MODELS:-}" ] && [ -z "${had_env:-}" ] \
     && [ -t 0 ] && [ -t 1 ] \
     && curl -fsS --noproxy '*' --max-time 3 http://localhost:11434/api/version >/dev/null 2>&1; then
-    printf 'Ollama answers on this machine. Use it for extraction, the assistant and the other model jobs (%s, no API key)? [Y/n] ' "$local_model"
+    printf 'Ollama answers on this machine. Use it for extraction and the other model jobs (%s, no API key)? [Y/n] ' "$local_model"
     read -r answer || answer=n
     case $answer in '' | [Yy]*) use_local=1 ;; esac
   fi
@@ -424,9 +424,6 @@ main() {
     set_env LOOM_LLM_PROVIDER local
     set_env LOOM_LLM_MODEL "$local_model"
     set_env LOOM_LOCAL_LLM_BASE_URL http://host.docker.internal:11434/v1
-    set_env LOOM_ASSISTANT_PROVIDER local
-    set_env LOOM_ASSISTANT_MODEL "$local_model"
-    set_env LOOM_ASSISTANT_ANSWER_CEILING_USD 0
     # The capture verifier drops facts and the conflict resolver retires rows on a
     # hosted model's judgment: both off rather than on the small model.
     set_env LOOM_MEMORY_EXTRACT_VERIFY_MODELS ""
@@ -455,7 +452,7 @@ main() {
       || printf 'A configuration saved in Models & keys wins over .env: choose Use environment configuration there after the restart\n'
     curl -fsS --noproxy '*' --max-time 3 http://localhost:11434/api/tags 2>/dev/null \
       | grep -q "\"$local_model\"" \
-      || printf 'Pull the model before the first extraction: ollama pull %s\n' "$local_model"
+      || printf 'Pull the model before the first extraction: `ollama pull %s`\n' "$local_model"
     printf 'Run Ollama with OLLAMA_CONTEXT_LENGTH=32768: extraction prompts are longer than its default window, which cuts them silently\n'
     [ "$(uname -s)" = Darwin ] \
       || printf 'With Docker Engine on Linux the container reaches Ollama only beyond loopback: run Ollama with OLLAMA_HOST=0.0.0.0 and keep port 11434 closed to the network\n'
@@ -708,6 +705,32 @@ main() {
     [ "$major" -ge 18 ]
   }
 
+  # Whether `claude plugin list` (saved in claude.plugins) lists plugin $1
+  # with a Status of $2: `enabled`, `disabled` or `failed to load`, read under
+  # its name before the next plugin's name. One id is listed once per scope, and
+  # any block counts. A block with no Status line counts as enabled.
+  claude_plugin_is() {
+    awk -v id="$1" -v want="$2" '
+      $NF == id { if (cur && want == "enabled") on = 1; cur = 1; next }
+      cur && /Status:/ { if (index($0, want)) on = 1; cur = 0; next }
+      cur && /@/ && !/:/ { if (want == "enabled") on = 1; cur = 0 }
+      END { if (cur && want == "enabled") on = 1; exit !on }
+    ' "$tmp_dir/claude.plugins"
+  }
+
+  # A listed loom@loom past the branch that keeps a loaded one loads nothing:
+  # disabled, or failed to load once the marketplace no longer lists it.
+  old_plugin_hint() {
+    if grep -Eq '(^|[[:space:]])loom@loom$' "$tmp_dir/claude.plugins"; then
+      printf 'Claude Code: loom@loom, the old plugin, loads nothing; `claude plugin uninstall loom@loom` removes it\n'
+    fi
+  }
+
+  # Codex plugins take no install options: the URL is fixed in the plugin.
+  codex_fixed_url() {
+    printf 'Codex: the Loom plugin from ClickHouse/loom always uses %s; to reach %s, see https://github.com/%s/blob/main/docs/features/integrations/codex.md\n' "$default_url" "$server_url" "$REPOSITORY"
+  }
+
   # Agents on this machine, connected the way the README does it, with no token:
   # only a server without sign-in takes that. LOOM_CONNECT=none looks for none.
   agents=
@@ -722,6 +745,8 @@ main() {
   if [ -z "$skip_agents" ] && [ "${LOOM_CONNECT:-}" != none ]; then
     server_url=http://localhost:$port
     [ "$host" = 127.0.0.1 ] || server_url=http://$host:$port
+    # The complete MCP endpoint Claude Code's plugin takes as its server_url.
+    claude_endpoint="$server_url/mcp?toolset=coding&schema_profile=plugin"
     # The plugins' own server URL, which a plugin installed before keeps.
     default_url=http://localhost:7777
     if considered claude-code && command -v claude >/dev/null 2>&1; then
@@ -731,51 +756,75 @@ main() {
       # Claude Code's config starts nothing.
       if ! bounded 60 claude plugin list >"$tmp_dir/claude.plugins"; then
         printf 'Claude Code: could not list its plugins (above), so it is left as it is\n'
-      elif grep -Eq '(^|[[:space:]])loom@loom$' "$tmp_dir/claude.plugins"; then
-        printf 'Claude Code: the Loom plugin is installed already; `claude mcp list` shows the server it uses, and `claude plugin install loom@loom --config server_url=%s` points it here\n' "$server_url"
+      elif claude_plugin_is loom@loom enabled; then
+        # Checked first: beside clickhouse-loom@loom, this one loads too. One
+        # disabled or failed to load loads nothing and is left to the branches below.
+        printf 'Claude Code: loom@loom is installed already and is left as it is; beside clickhouse-loom@loom, both load. To use this server: `claude plugin marketplace update loom && claude plugin uninstall loom@loom && claude plugin install clickhouse-loom@loom --config "server_url=%s"`, with a `--config` for each other option that was set, `token=…` too if one was set (the uninstall deletes them). If your organization'"'"'s policy keeps clickhouse-loom@loom off, ask whoever sets the managed settings to turn it on first, or the move leaves no plugin.\n' "$claude_endpoint"
+        kept=1
+      elif grep -Eq '(^|[[:space:]])clickhouse-loom@loom$' "$tmp_dir/claude.plugins"; then
+        if claude_plugin_is clickhouse-loom@loom enabled; then
+          printf 'Claude Code: the Loom plugin is installed already; `claude mcp list` shows the server it uses, and `claude plugin install clickhouse-loom@loom --config "server_url=%s"` points it here\n' "$claude_endpoint"
+        elif claude_plugin_is clickhouse-loom@loom disabled; then
+          printf 'Claude Code: the Loom plugin is installed but disabled, so it loads nothing; `claude plugin enable clickhouse-loom@loom` turns it on (unless your organization'"'"'s policy blocks it: then ask whoever sets the managed settings to turn it on), and `claude plugin install clickhouse-loom@loom --config "server_url=%s"` points it here\n' "$claude_endpoint"
+        else
+          # Failed to load: enabling does not repair it, a reinstall does.
+          printf 'Claude Code: the Loom plugin is installed but failed to load (`claude plugin list` says why); to reinstall it for this server: `claude plugin marketplace update loom && claude plugin uninstall clickhouse-loom@loom && claude plugin install clickhouse-loom@loom --config "server_url=%s"`, with a `--config` for each other option that was set, `token=…` too if one was set (the uninstall deletes them)\n' "$claude_endpoint"
+        fi
+        old_plugin_hint
         kept=1
       elif grep -q '"loom"[[:space:]]*:' "$claude_config" 2>/dev/null; then
-        printf 'Claude Code: a loom MCP server is set up already, for every project or for one (%s), and is left as it is; to use the plugin instead: claude mcp remove loom, then claude plugin install loom@loom --config server_url=%s\n' "$claude_config" "$server_url"
+        printf 'Claude Code: a loom MCP server is set up already, for every project or for one (%s), and is left as it is; to use the plugin instead, with Node.js 18 or later on PATH: `claude plugin marketplace add ClickHouse/loom; claude plugin marketplace update loom; claude plugin install clickhouse-loom@loom --config "server_url=%s" && claude mcp remove loom -s user` (an entry set up for one project: `claude mcp remove loom -s local` in its directory)\n' "$claude_config" "$claude_endpoint"
         kept=1
       elif ! node_ok; then
         # Its hooks and MCP header helper run the `node` on PATH, with no search.
-        printf 'Claude Code: the Loom plugin runs the Node.js 18 or later on PATH, which is not there; install it and run this again, or add the MCP server alone: claude mcp add --transport http loom "%s/mcp?toolset=coding" -s user\n' "$server_url"
+        printf 'Claude Code: the Loom plugin runs the Node.js 18 or later on PATH, which is not there; install it and run this again, or add the MCP server alone: `claude mcp add --transport http loom "%s/mcp?toolset=coding" -s user`\n' "$server_url"
       elif wants "Claude Code"; then
         # A marketplace added before is no error: the install below says what fails.
         # It clones the repository: the slowest call, so it gets 5 minutes.
         bounded 300 claude plugin marketplace add ClickHouse/loom >/dev/null || true
+        # One added before is not refreshed by the add, and an older Claude Code
+        # does not refresh it when the install names a plugin it does not list.
+        bounded 300 claude plugin marketplace update loom >/dev/null || true
         # The URL is always given: the plugin's default reads LOOM_BASE_URL.
-        if bounded 60 claude plugin install loom@loom --config "server_url=$server_url" >/dev/null; then
+        if bounded 60 claude plugin install clickhouse-loom@loom --config "server_url=$claude_endpoint" >/dev/null; then
           printf 'Claude Code: connected to %s (the plugin'"'"'s other settings are optional)\n' "$server_url"
           agents="$agents, Claude Code"
+          old_plugin_hint
         else
-          printf 'Claude Code: could not install the plugin (above); to try again: claude plugin marketplace add ClickHouse/loom; claude plugin install loom@loom --config server_url=%s\n' "$server_url"
+          printf 'Claude Code: could not install the plugin (above); to try again: `claude plugin marketplace add ClickHouse/loom; claude plugin marketplace update loom; claude plugin install clickhouse-loom@loom --config "server_url=%s"`\n' "$claude_endpoint"
         fi
       fi
     fi
     if considered codex && command -v codex >/dev/null 2>&1; then
       codex_config="${CODEX_HOME:-${HOME:-}/.codex}/config.toml"
       # The STATUS column of `codex plugin list`: "installed, enabled", "installed,
-      # disabled" or, with only the marketplace added, "not installed".
+      # disabled" or, with only the marketplace added, "not installed". It lists
+      # loom@loom only while its marketplace is there, so for a disabled one the
+      # plugin add alone is enough.
       if ! bounded 60 codex plugin list >"$tmp_dir/codex.plugins"; then
         printf 'Codex: could not list its plugins (above), so it is left as it is\n'
       elif [ "$(awk '$1 == "loom@loom" { print $2; exit }' "$tmp_dir/codex.plugins")" = installed, ]; then
-        printf 'Codex: the Loom plugin is installed already; `codex plugin list` shows whether it is enabled\n'
+        if [ "$(awk '$1 == "loom@loom" { print $3; exit }' "$tmp_dir/codex.plugins")" = disabled ]; then
+          printf 'Codex: the Loom plugin is installed but disabled, so it loads nothing; `codex plugin add loom@loom` turns it on\n'
+        else
+          printf 'Codex: the Loom plugin is installed already\n'
+        fi
+        # An [mcp_servers.loom] entry replaces the plugin's, so it is set up already.
+        [ "$server_url" = "$default_url" ] || grep -Eq '^[[:space:]]*\[mcp_servers\.("loom"|loom)\]' "$codex_config" 2>/dev/null || codex_fixed_url
         kept=1
-      elif grep -q '^\[mcp_servers\.loom\]' "$codex_config" 2>/dev/null; then
+      elif grep -Eq '^[[:space:]]*\[mcp_servers\.("loom"|loom)\]' "$codex_config" 2>/dev/null; then
         printf 'Codex: a loom MCP server is set up already (%s)\n' "$codex_config"
         kept=1
       elif [ "$server_url" != "$default_url" ]; then
-        # Codex plugins take no install options: the URL is fixed in the plugin.
-        printf 'Codex: its Loom plugin always uses %s; to reach %s, see https://github.com/%s/blob/main/docs/features/integrations/codex.md\n' "$default_url" "$server_url" "$REPOSITORY"
+        codex_fixed_url
       elif wants Codex; then
         bounded 300 codex plugin marketplace add ClickHouse/loom >/dev/null || true
         if bounded 60 codex plugin add loom@loom >/dev/null; then
           printf 'Codex: connected; run `codex` once and approve the plugin'"'"'s hooks\n'
           agents="$agents, Codex"
-          node_ok || printf 'Codex: the plugin runs on Node.js 18 or later, which is not on PATH here; without one its launcher finds, use the MCP server alone instead: codex plugin remove loom@loom && codex mcp add loom --url "%s/mcp?toolset=coding"\n' "$server_url"
+          node_ok || printf 'Codex: the plugin runs on Node.js 18 or later, which is not on PATH here; without one its launcher finds, use the MCP server alone instead: `codex plugin remove loom@loom && codex mcp add loom --url "%s/mcp?toolset=coding"`\n' "$server_url"
         else
-          printf 'Codex: could not add the plugin (above); to try again: codex plugin marketplace add ClickHouse/loom; codex plugin add loom@loom\n'
+          printf 'Codex: could not add the plugin (above); to try again: `codex plugin marketplace add ClickHouse/loom; codex plugin add loom@loom`\n'
         fi
       fi
     fi

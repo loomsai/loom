@@ -27,7 +27,8 @@ cap a failed lookup cuts in plain order.
 from __future__ import annotations
 
 import logging
-import time
+
+from server.core.ttl_cache import TtlCache
 
 log = logging.getLogger(__name__)
 
@@ -35,13 +36,9 @@ log = logging.getLogger(__name__)
 # from memory, short enough that an operator flipping visibility sees search
 # ordering follow within a minute.
 _TTL_S = 60.0
-# Bounded so a hostile or buggy caller cannot grow this without limit. On
-# overflow the whole map is dropped rather than evicting one entry: a miss costs
-# one query and repopulates.
-_MAX_ENTRIES = 5000
 
-# (org, namespace) -> (expires_at_monotonic, visibility)
-_cache: dict[tuple[str, str], tuple[float, str]] = {}
+# (org, namespace) -> visibility
+_cache: TtlCache[tuple[str, str], str] = TtlCache(_TTL_S, name="identity.visibility", maxsize=5000)
 
 
 def reset() -> None:
@@ -56,13 +53,12 @@ async def visibility_map(org: str, namespaces: list[str]) -> dict[str, str]:
     partial map on error rather than raising; a namespace absent from the result
     has no row or could not be read, and the caller decides what that means.
     """
-    now = time.monotonic()
     out: dict[str, str] = {}
     missing: list[str] = []
     for ns in namespaces:
         hit = _cache.get((org, ns))
-        if hit is not None and hit[0] > now:
-            out[ns] = hit[1]
+        if hit is not None:
+            out[ns] = hit
         else:
             missing.append(ns)
 
@@ -90,13 +86,9 @@ async def visibility_map(org: str, namespaces: list[str]) -> dict[str, str]:
         log.warning("namespace visibility lookup failed (non-fatal): %s", e)
         return out
 
-    if len(_cache) + len(rows) > _MAX_ENTRIES:
-        _cache.clear()
-
-    expires = time.monotonic() + _TTL_S
     for r in rows:
         ns = str(r["namespace"])
         vis = str(r.get("visibility") or "private")
-        _cache[(org, ns)] = (expires, vis)
+        _cache.put((org, ns), vis)
         out[ns] = vis
     return out

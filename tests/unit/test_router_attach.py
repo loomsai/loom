@@ -23,6 +23,7 @@ from starlette.testclient import TestClient
 from server.cli import cell as cell_cli
 from server.cli import cell_control
 from server.core import cell
+from server.core.cell_identity import IDENTITY_BYTES
 from server.router import app as router_app
 from server.router import directory
 from server.router.limits import ATTACH_BATCH, ATTACH_BEGIN_MAX_BYTES, MAX_BODY_BYTES
@@ -40,7 +41,7 @@ FIELDS = {
 }
 CURRENT = cell.as_value(FIELDS)
 NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
-_COLUMNS = [c.strip() for c in directory._CELL_COLUMNS.split(",")]
+_COLUMNS = [c.strip() for c in directory.CELL_COLUMNS.split(",")]
 
 
 def _cell_row(**over: Any) -> dict[str, Any]:
@@ -78,9 +79,19 @@ class _Store:
         self.cells = {r["cell"]: r for r in rows}
         self.hosts = {r["host"]: r["cell"] for r in rows}
         self.placements: dict[str, str] = {}
+        self.org_directory: dict[str, str] = {}  # org -> origin
+        self.locks: list[Any] = []  # the locks taken, in order
         self.audit: list[tuple[str, str, dict[str, Any]]] = []
         self.statements = 0
         self.down = False
+
+    def saved(self) -> Any:
+        return copy.deepcopy(
+            (self.cells, self.hosts, self.placements, self.org_directory, self.audit)
+        )
+
+    def restore(self, saved: Any) -> None:
+        self.cells, self.hosts, self.placements, self.org_directory, self.audit = saved
 
 
 class _Conn:
@@ -106,7 +117,15 @@ class _Conn:
     async def execute(self, sql: str, *a: Any) -> str:
         self._count()
         cells = self.s.cells
+        if sql.startswith("SELECT pg_advisory_xact_lock($1)"):
+            self.s.locks.append("directory")
+            return ""
         if sql.startswith(("SELECT pg_advisory_xact_lock", "SELECT pg_logical_emit_message")):
+            return ""
+        if "pg_advisory_xact_lock($1, key)" in sql:  # the name locks
+            return ""
+        if "pg_advisory_xact_lock(lock, key)" in sql:  # the name and placement locks
+            self.s.locks.append(sorted(a[2]))
             return ""
         if "SET attach_started_at" in sql:
             row = cells[a[0]]
@@ -153,6 +172,8 @@ class _Conn:
                 else None
             )
         assert sql.startswith("SELECT cell, is_first"), sql
+        if "FOR UPDATE" in sql:
+            self.s.locks.append(f"row {a[0]}")
         return self._row(a[0], sql)
 
     async def fetchval(self, sql: str, *a: Any) -> Any:
@@ -162,6 +183,11 @@ class _Conn:
         if "SET placed = placed + $2" in sql:
             self.s.cells[a[0]]["placed"] += a[1]
             return self.s.cells[a[0]]["placed"]
+        if "WHERE lower(org) = lower($1::text" in sql:  # the case-variant read
+            return next(
+                (o for o in sorted(self.s.placements) if o.lower() == a[0].lower() and o != a[0]),
+                None,
+            )
         if sql.startswith("INSERT INTO loom_router.placements"):
             if a[0] in self.s.placements:
                 return None
@@ -171,6 +197,21 @@ class _Conn:
 
     async def fetch(self, sql: str, *a: Any) -> list[Any]:
         self._count()
+        if sql.startswith("SELECT n.org AS name, p.org, p.cell"):  # the spellings read
+            return [
+                {"name": n, "org": o, "cell": c}
+                for o, c in sorted(self.s.placements.items())
+                for n in a[0]
+                if o.lower() == n.lower()
+            ]
+        if sql.startswith("INSERT INTO loom_router.org_directory"):
+            new = [
+                o
+                for o in a[0]
+                if self.s.placements.get(o) == a[3] and o not in self.s.org_directory
+            ]
+            self.s.org_directory.update(dict.fromkeys(new, a[5]))
+            return [{"org": o} for o in new]
         assert sql.startswith("INSERT INTO loom_router.placements"), sql
         new = [o for o in a[0] if o not in self.s.placements]
         self.s.placements.update(dict.fromkeys(new, a[1]))
@@ -181,7 +222,7 @@ class _Conn:
 
     def terminate(self) -> None:
         if self._tx is not None:
-            self.s.cells, self.s.hosts, self.s.placements, self.s.audit = self._tx.saved
+            self.s.restore(self._tx.saved)
             self._tx = None
 
     def transaction(self) -> Any:
@@ -200,15 +241,13 @@ class _Conn:
             async def __aenter__(self) -> None:
                 conn._tx = self
                 conn._count()
-                self.saved = copy.deepcopy(
-                    (conn.s.cells, conn.s.hosts, conn.s.placements, conn.s.audit)
-                )
+                self.saved = conn.s.saved()
 
             async def __aexit__(self, kind: Any, *_exc: Any) -> None:
                 conn._tx = None
                 conn.s.statements += 1  # the commit, or the rollback
                 if kind is not None:
-                    conn.s.cells, conn.s.hosts, conn.s.placements, conn.s.audit = self.saved
+                    conn.s.restore(self.saved)
 
         return _Tx()
 
@@ -218,7 +257,8 @@ class _Listener:
 
     def __init__(self) -> None:
         self.nonces: dict[str, Any] = dict(NONCES)
-        self.upstream_id = "dep-1"
+        self.deployment_id = self.upstream_id = "dep-1"
+        self.prefix = "eu-1"
         self.asked: list[str] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -226,9 +266,9 @@ class _Listener:
         if request.url.port == 7777:
             return httpx.Response(200, json={"deployment_id": self.upstream_id})
         answer = {
-            "deployment_id": "dep-1",
+            "deployment_id": self.deployment_id,
             "nonces": self.nonces,
-            "bucket": {"name": "docs", "prefix": "eu-1"},
+            "bucket": {"name": "docs", "prefix": self.prefix},
         }
         return httpx.Response(200, json=answer)
 
@@ -262,12 +302,17 @@ def client(store: _Store, listener: _Listener) -> TestClient:
 
 
 def _call(
-    client: TestClient, method: str, path: str = "", body: Any = None, token: str = OPERATOR
+    client: TestClient,
+    method: str,
+    path: str = "",
+    body: Any = None,
+    token: str = OPERATOR,
+    cell_name: str = "eu-1",
 ) -> Any:
-    url = "/cells/v1/operator/cells/eu-1" + (f"/{path}" if path else "")
+    url = f"/cells/v1/operator/cells/{cell_name}" + (f"/{path}" if path else "")
     headers = {"Authorization": f"Bearer {token}"}
     if method != "GET" and (body is None or isinstance(body, dict)):
-        row = client.control_store.cells.get("eu-1", _cell_row())
+        row = client.control_store.cells.get(cell_name, _cell_row())
         observed = {name: row[name] for name in directory.CONTROL_FIELDS}
         observed["mutation_generation"] = str(row["mutation_generation"])
         body = {**(body or {}), "expected": observed}
@@ -326,6 +371,8 @@ def test_the_operator_reads_the_cells_row(client: TestClient, store: _Store) -> 
         "current_fp": None,
         "next_fp": None,
         "other": None,
+        "closed": False,
+        "placements_max": None,
         "mutation_generation": str(UUID(int=1)),
         **{name: store.cells["eu-1"][name] for name in directory._REGISTERED},
     }
@@ -500,7 +547,6 @@ def test_begin_refuses_an_issuer_host_other_than_the_cells(
 @pytest.mark.parametrize(
     "over,why",
     [
-        ({"is_first": False}, "later cell"),
         ({"state": "serving"}, "serving already"),
         ({"deployment_id": "dep-9"}, "deployment id 'dep-9'"),
     ],
@@ -567,6 +613,16 @@ def test_a_malformed_begin_answers_400_and_reads_nothing(
 ) -> None:
     r = _call(client, "POST", "attach/begin", _begin(**over))
     assert r.status_code == 400 and store.statements == 0
+
+
+def test_begin_bounds_the_deployment_id_as_registration_does(
+    client: TestClient, store: _Store
+) -> None:
+    r = _call(client, "POST", "attach/begin", _begin(deployment_id="d" * (IDENTITY_BYTES + 1)))
+    assert r.status_code == 400 and store.statements == 0
+    assert r.json()["error"] == (
+        f"deployment_id is text of 1 to {IDENTITY_BYTES} UTF-8 bytes, with no control character"
+    )
 
 
 def test_a_deeply_nested_fingerprint_is_judged_not_a_server_error(
@@ -813,7 +869,7 @@ def test_serving_writes_nothing_when_the_probe_fails(
 
 
 def test_an_issuer_list_is_read_from_both_fingerprints() -> None:
-    row = directory._cell(
+    row = directory.cell_of(
         {
             k: v
             for k, v in _cell_row(
@@ -905,6 +961,155 @@ def test_remove_refuses_a_serving_or_placed_cell(
     assert "eu-1" in store.cells
 
 
+# A later cell's attach.
+
+LATER_FIELDS = {
+    "public_host": "eu-2.example",
+    "oauth_issuer_host": "eu-2.example",
+    "deployment_id": "dep-2",
+    "bucket": "docs",
+    "bucket_prefix": "eu-2",
+    "bearer_issuers": ["https://eu-2.example"],
+    "configured_orgs": ["jit-org", "code-org"],
+    # What the build before this one listed; this one places none of it.
+    "end_user_orgs": ["partner", "tenant-*"],
+}
+
+
+@pytest.fixture
+def later(store: _Store, listener: _Listener) -> _Store:
+    """The first cell serving, and a later cell registered beside it: `attaching`, its
+    directory mode `enforced` and its pair written by registration."""
+    store.cells["eu-1"].update(state="serving", mode="enforced", attach_started_at=NOW)
+    store.cells["eu-2"] = _cell_row(
+        cell="eu-2",
+        is_first=False,
+        host="eu-2.example",
+        mode="enforced",
+        deployment_id="dep-2",
+        bucket_prefix="eu-2",
+        probe_url="http://eu-2.internal:7790",
+        upstream_url="http://eu-2.internal:7777",
+        current_fp=cell.as_value(LATER_FIELDS),
+        credential_sha256="c" * 64,
+    )
+    store.hosts["eu-2.example"] = "eu-2"
+    listener.deployment_id = listener.upstream_id = "dep-2"
+    listener.prefix = "eu-2"
+    return store
+
+
+def _later(client: TestClient, path: str, body: dict[str, Any]) -> Any:
+    return _call(client, "POST", path, body, cell_name="eu-2")
+
+
+def _later_begun(client: TestClient) -> None:
+    body = _begin(deployment_id="dep-2", current_fp=cell.as_value(LATER_FIELDS))
+    assert _later(client, "attach/begin", body).status_code == 200
+
+
+def test_a_later_cells_attach_places_its_pair_and_serves(client: TestClient, later: _Store) -> None:
+    """With the first cell serving, a later cell's attach calls are accepted: its
+    configured orgs are placed, each with a directory row, and `attach/serving` routes its
+    issuers. A rerun places nothing more."""
+    _later_begun(client)
+    batch = {"deployment_id": "dep-2", "orgs": ["code-org", "jit-org"]}
+    r = _later(client, "attach/place", batch)
+    assert r.status_code == 200 and r.json() == {"cell": "eu-2", "placed": 2, "placed_orgs": 2}
+    assert later.placements == {"code-org": "eu-2", "jit-org": "eu-2"}
+    assert later.org_directory == dict.fromkeys(["code-org", "jit-org"], "config")
+    # The name and placement locks of the batch, before the directory lock and the row's.
+    assert later.locks[-3:] == [["code-org", "jit-org"], "directory", "row eu-2"]
+    again = _later(client, "attach/place", batch)
+    assert again.json() == {"cell": "eu-2", "placed": 0, "placed_orgs": 2}
+    serving = {"deployment_id": "dep-2", "nonces": dict(NONCES)}
+    r = _later(client, "attach/serving", serving)
+    assert r.status_code == 200 and r.json()["state"] == "serving"
+    assert later.cells["eu-2"]["issuers"] == ["https://eu-2.example"]
+    # Served: a rerun answers at once.
+    assert _later(client, "attach/serving", serving).status_code == 200
+    assert later.audit[-1] == (
+        "operator",
+        "attach_serving",
+        {"cell": "eu-2", "serving_already": True},
+    )
+
+
+def test_a_later_cell_places_its_configured_orgs_past_a_closed_mark_and_a_quota(
+    client: TestClient, later: _Store
+) -> None:
+    """`loom cell update` refuses a serving cell that does not hold every configured org,
+    so attach places them whatever the limits."""
+    _later_begun(client)
+    later.cells["eu-2"].update(closed=True, placements_max=1)
+    batch = {"deployment_id": "dep-2", "orgs": ["code-org", "jit-org"]}
+    r = _later(client, "attach/place", batch)
+    assert r.status_code == 200 and r.json()["placed_orgs"] == 2
+    assert later.placements == {"code-org": "eu-2", "jit-org": "eu-2"}
+
+
+@pytest.mark.parametrize(
+    "placed,why",
+    [
+        ({"jit-org": "eu-1"}, "org 'jit-org' is placed in cell 'eu-1'"),
+        ({"JIT-org": "eu-1"}, "configured org 'jit-org' is another spelling of org 'JIT-org'"),
+    ],
+)
+def test_a_later_cell_refuses_an_org_another_cell_holds_and_writes_nothing(
+    client: TestClient, later: _Store, placed: dict[str, str], why: str
+) -> None:
+    later.placements.update(placed)
+    _later_begun(client)
+    audited = len(later.audit)
+    batch = {"deployment_id": "dep-2", "orgs": ["code-org", "jit-org"]}
+    r = _later(client, "attach/place", batch)
+    assert r.status_code == 409 and why in r.json()["error"]
+    assert later.placements == placed and later.org_directory == {}
+    assert later.cells["eu-2"]["placed"] == 0 and len(later.audit) == audited
+
+
+def test_a_later_cells_first_batch_refuses_for_an_org_a_later_batch_names(
+    client: TestClient, later: _Store
+) -> None:
+    """Every batch reads the whole pair's orgs, so a refusal comes before any placement and
+    the cell can still be removed."""
+    later.placements["jit-org"] = "eu-1"
+    _later_begun(client)
+    r = _later(client, "attach/place", {"deployment_id": "dep-2", "orgs": ["code-org"]})
+    assert r.status_code == 409 and "org 'jit-org' is placed in cell 'eu-1'" in r.json()["error"]
+    assert later.placements == {"jit-org": "eu-1"}
+
+
+def test_a_later_cell_places_no_org_its_pair_does_not_reserve(
+    client: TestClient, later: _Store
+) -> None:
+    _later_begun(client)
+    for org in ("acme", "partner", "tenant-1"):  # an end-user org is placed at sign-in
+        r = _later(client, "attach/place", {"deployment_id": "dep-2", "orgs": ["jit-org", org]})
+        assert r.status_code == 409 and f"org {org!r} is not a configured" in r.json()["error"]
+    assert later.placements == {}
+
+
+def test_a_later_cells_place_and_serving_wait_for_begin(client: TestClient, later: _Store) -> None:
+    r = _later(client, "attach/place", {"deployment_id": "dep-2", "orgs": ["jit-org"]})
+    assert r.status_code == 409 and "has not begun" in r.json()["error"]
+    serving = {"deployment_id": "dep-2", "nonces": dict(NONCES)}
+    r = _later(client, "attach/serving", serving)
+    assert r.status_code == 409 and "has not begun" in r.json()["error"]
+    assert later.placements == {} and later.cells["eu-2"]["state"] == "attaching"
+
+
+def test_a_later_batchs_bound_counts_the_statements_it_sends(
+    client: TestClient, later: _Store
+) -> None:
+    _later_begun(client)
+    before = later.statements
+    r = _later(client, "attach/place", {"deployment_id": "dep-2", "orgs": ["jit-org", "code-org"]})
+    assert r.status_code == 200
+    assert later.statements - before == directory.LATER_PLACE_STATEMENTS
+    assert directory.CONTROL_MAX_S == directory._bound_s(directory.LATER_PLACE_STATEMENTS)
+
+
 # Registration's order.
 
 
@@ -917,6 +1122,7 @@ def test_a_later_cell_registers_only_once_the_first_is_serving() -> None:
         bucket="",
         bucket_prefix="",
         probe_url="http://eu-2.internal:7790",
+        upstream_url="http://eu-2.internal:7777",
         is_first=False,
         tenancy_rows=0,
         state_rows=0,
@@ -1017,14 +1223,14 @@ def test_the_attach_lock_is_a_positive_bigint_the_troubleshooting_page_prints() 
     from server.core.schema import pg_migrate
 
     key = cell.ATTACH_LOCK_KEY
-    assert 0 < key < 2**63 and key not in (pg_migrate._LOCK_KEY, directory._LOCK_KEY)
+    assert 0 < key < 2**63 and key not in (pg_migrate.LOCK_KEY, directory._LOCK_KEY)
     page = (
         Path(cell.__file__).resolve().parents[2] / "docs/operations/troubleshooting.md"
     ).read_text()
     section = page[page.index("### A process with LOOM_CELL unset is gated") :]
     state_step = section.index(f"SELECT pg_advisory_xact_lock({key});")
     assert "-- the attach lock: held by a running attach, prepare or update" in section
-    assert state_step < section.index(f"SELECT pg_advisory_xact_lock({pg_migrate._LOCK_KEY})")
+    assert state_step < section.index(f"SELECT pg_advisory_xact_lock({pg_migrate.LOCK_KEY})")
     # The holder query splits the key into its two halves.
     assert f"classid = ({key} >> 32)::oid" in section
     assert f"objid = ({key} & 4294967295)::oid" in section
@@ -1087,8 +1293,8 @@ def cli_router(monkeypatch: pytest.MonkeyPatch) -> _Router:
         response = fake.get(target) if method == "GET" else fake.delete(target)
         if response.status_code != 200:
             if response.status_code == 404 and response.json().get("code") != "NO_SUCH_CELL":
-                raise cell_control._refused("a router replica is not upgraded")
-            raise cell_control._refused(response.json()["error"])
+                raise cell_control.refused("a router replica is not upgraded")
+            raise cell_control.refused(response.json()["error"])
         return response.json()
 
     monkeypatch.setattr(cell_control, "request", request)
@@ -1106,7 +1312,7 @@ def _stores(monkeypatch: pytest.MonkeyPatch, refusal: Any) -> list[str]:
         if isinstance(refusal, Exception):
             raise refusal
         if refusal:
-            raise cell_control._refused(refusal)
+            raise cell_control.refused(refusal)
 
     async def state(_conn: Any) -> tuple[str, str]:
         return "open", ""
@@ -1235,9 +1441,9 @@ def test_the_first_cell_check_needs_an_open_postgres_of_the_rows_deployment(
 ) -> None:
     async def paired(_conn: Any, row: dict[str, Any]) -> None:
         if not recorded:
-            raise cell_control._refused("records no deployment id")
+            raise cell_control.refused("records no deployment id")
         if recorded != row["deployment_id"]:
-            raise cell_control._refused(f"records deployment id {recorded!r}")
+            raise cell_control.refused(f"records deployment id {recorded!r}")
 
     async def read(_conn: Any) -> tuple[str, str]:
         return state, ""
@@ -1310,7 +1516,7 @@ def test_a_rotation_drops_this_replicas_cached_state(
 
     async def _rotate(name: str, step: str, sha: str, **_kw: Any) -> directory.Cell:
         store.cells[name]["credential_next_sha256"] = sha
-        return directory._cell(_Conn(store)._row(name, ""))
+        return directory.cell_of(_Conn(store)._row(name, ""))
 
     monkeypatch.setattr(directory, "rotate_credential", _rotate)
     r = _call(client, "POST", "credential", {"step": "next", "sha256": "d" * 64})
@@ -1351,7 +1557,7 @@ def _blocked_state_read(
 def test_a_state_read_begun_before_a_change_is_not_cached(
     store: _Store, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The read answers what it read, but a change made while it ran (`_forget_credentials`)
+    """The read answers what it read, but a change made while it ran (`forget_credentials`)
     keeps its row out of the cache, so the next read reads again."""
     router = router_app.Router()
     started, go = _blocked_state_read(store, monkeypatch)
@@ -1359,7 +1565,7 @@ def test_a_state_read_begun_before_a_change_is_not_cached(
     async def _run() -> None:
         read = asyncio.create_task(router._state_row("eu-1"))
         await started.wait()
-        router._forget_credentials()
+        router.forget_credentials()
         go.set()
         assert (await read).row is not None
         assert "eu-1" not in router._states

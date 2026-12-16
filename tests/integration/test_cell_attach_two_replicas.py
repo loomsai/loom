@@ -55,6 +55,7 @@ _WAIT_S = 45
 
 cell_clickhouse_databases = attach_fixtures.cell_clickhouse_databases
 cell_stores = attach_fixtures.cell_stores
+router_dsn = attach_fixtures.router_dsn
 
 
 @pytest.fixture
@@ -291,9 +292,8 @@ async def _live(ch: Any, identities: list[dict[str, Any]], mode: str) -> None:
     async with asyncio.timeout(_WAIT_S):
         while True:
             rows = await instances.read_live(ch, all_deployments=True)
-            # KeeperMap PRIMARY KEY instance_id: one current row, no merge ordering.
-            cells = await ch.query_all(f"SELECT * FROM {instances.CELL_TABLE}")
-            by_id = {r["instance_id"]: r for r in cells}
+            # The cell's Postgres keeps one row an instance id.
+            by_id = await instances.read_cell_rows(sorted(expected))
             if {r["instance_id"] for r in rows} == expected and all(
                 i["instance"] in by_id
                 and by_id[i["instance"]]["tenancy_mode"] == mode
@@ -439,6 +439,7 @@ async def test_attach_with_two_live_api_replicas(
                         host=host,
                         credential_sha256=hashlib.sha256(_CREDENTIAL.encode()).hexdigest(),
                         probe_url="",
+                        upstream_url=None,
                         wait=20,
                         router=str(router),
                     )
@@ -463,6 +464,12 @@ async def test_attach_with_two_live_api_replicas(
                         )
                         == 0
                     )
+                    # Attach returns only once both replicas report `enforced`: one read.
+                    reported = await instances.read_cell_rows([i["instance"] for i in identities])
+                    assert [r["tenancy_mode"] for r in reported.values()] == [
+                        "enforced",
+                        "enforced",
+                    ]
                     assert json.loads(capsys.readouterr().out)["state"] == "serving"
                     assert await _mode() == "enforced"
                     row = await _row()

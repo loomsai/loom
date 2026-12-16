@@ -41,6 +41,8 @@ def world(monkeypatch):
             "ingested_at": now + timedelta(seconds=stamp),
             "superseded_at": None,
             "chunk_count": stamp,
+            "version": stamp,
+            "content_sha256": "",
             "content_preview": uri + " preview",
         }
 
@@ -79,8 +81,8 @@ def world(monkeypatch):
         plan.marked = state.marked
         return plan
 
-    async def collect(actual, input, *, namespaces, cursor):
-        assert actual is plan and namespaces == ["team"] and cursor is None
+    async def collect(actual, input, *, namespaces, cursor, covered):
+        assert actual is plan and namespaces == ["team"] and cursor is None and covered is None
         if not state.allowed:
             return source_listing.Listing([], ListProofs(plan, input.include_superseded, ()))
         proofs = ListProofs(plan, input.include_superseded, tuple(items.values()))
@@ -177,8 +179,28 @@ async def test_recipe_snapshots_inputs_and_executes_its_resolved_scope_without_r
     app.readable_namespaces.side_effect = AssertionError("scope already resolved")
     result = await app.run_checked_list(recipe, plan)
     assert recipe.namespaces == ("team",) and recipe.input.fields == ["title"]
-    assert set(result.output.model_dump()["rows"][0]) == {"namespace", "source_uri", "title"}
+    # Where the text is changed rides whatever `fields` names.
+    assert set(result.output.model_dump()["rows"][0]) == {
+        "namespace",
+        "source_uri",
+        "title",
+        "text_owner",
+    }
     source_access.prepare.assert_not_awaited()
+
+
+async def test_a_list_without_living_fields_reads_no_marks(world, monkeypatch):
+    """Fails when an in-process caller that serves no living field (the repository docs
+    section) pays for the marks reads, or its rows carry what they did not read."""
+    from server.knowledge.app import list_living
+
+    _state, plan, _ordinary = world
+    read_living = AsyncMock(side_effect=AssertionError("no marks read"))
+    monkeypatch.setattr(list_living, "read_living", read_living)
+    recipe = await app.resolve_list(request(fields=["title"]))
+    result = await app.run_checked_list(recipe, plan, living=False)
+    assert set(result.output.model_dump()["rows"][0]) == {"namespace", "source_uri", "title"}
+    assert result.output.checked == []
 
 
 async def test_execution_refuses_another_orgs_plan_before_any_document_read(world):

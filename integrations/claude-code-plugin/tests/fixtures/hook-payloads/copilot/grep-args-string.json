@@ -1,0 +1,7 @@
+{
+  "sessionId": "5d1c2a90-cp01",
+  "timestamp": 1765600001000,
+  "cwd": "{cwd}",
+  "toolName": "rg",
+  "toolArgs": "{\"pattern\":\"renameTempPartAndAdd\",\"path\":\"src/a.h\"}"
+}

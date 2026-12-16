@@ -241,14 +241,21 @@ async def distributed_drain(transition: UUID) -> bool:
 async def _authority_settled(
     ch: Any, participant: UUID, proof: str, *, end: float, own: bool = False
 ) -> bool:
-    """Fresh authority selection and positive absence, under one caller-owned end."""
+    """Fresh authority selection and positive absence, under one caller-owned end.
+    `own`: no record under ClickHouse authority, or an empty proof once the authority
+    answered settled, raises `Uncertifiable`."""
     try:
         async with asyncio.timeout_at(end):
             recorded = await pg_profile.recorded_authority(ch)
+            if own and recorded is None and not pg.enabled():
+                raise retirement.Uncertifiable(
+                    "this ClickHouse has not recorded its storage authority yet "
+                    "(a boot with LOOM_BOOT_MIGRATE on records it)"
+                )
             if (
                 recorded is None
                 or recorded.get("authority") not in ("clickhouse", "postgres")
-                or recorded["authority"] != settings.storage_authority
+                or recorded["authority"] != pg.authority()
                 or type(recorded.get("epoch")) is not int
                 or recorded["epoch"] <= 0
                 or UUID(str(recorded.get("deployment_id"))).int == 0
@@ -261,19 +268,28 @@ async def _authority_settled(
                 legacy = False
             elif len(parts) in (6, 7, 8):
                 legacy = True
+            elif own and not proof:
+                legacy = False  # nothing to certify with; the authority is still asked
             else:
                 return False
             if recorded["authority"] == "clickhouse":
-                return not own or not pg.authority_state_present()
-            if not settings.pg_dsn:
-                return False
-            return await pg.retirement_settled(participant, recorded, legacy=legacy, end=end)
+                settled = not own or not pg.authority_state_present()
+            else:
+                settled = bool(settings.pg_dsn) and await pg.retirement_settled(
+                    participant, recorded, legacy=legacy, end=end
+                )
+            if settled and own and not proof:
+                raise retirement.Uncertifiable("this host gives no process identity")
+            return settled
+    except retirement.Uncertifiable:
+        raise
     except Exception:  # noqa: BLE001 — missing or inconsistent authority evidence refuses retirement.
         return False
 
 
 async def retire_process(ch: Any, *, end: float) -> bool:
-    """Certify permanent local ownership and both stores' positive settlement."""
+    """Certify permanent local ownership and both stores' positive settlement.
+    Raises `Uncertifiable` once everything but the certificate's evidence holds."""
     gate = retirement.get_gate()
     gate.close()
     _HEARTBEAT.signal_stop()
@@ -289,20 +305,26 @@ async def retire_process(ch: Any, *, end: float) -> bool:
                 return False
             gate.pg_sealed = True
         # A CH authority must not silently discard contradictory local PG ownership.
-        if settings.storage_authority == "clickhouse" and pg.authority_state_present():
+        if not pg.enabled() and pg.authority_state_present():
             return False
         if not await pg.close_pool_until(end=end) or not gate.quiescent:
             return False
-        if not await _authority_settled(
-            ch, process_identity(), participant_proof(), end=end, own=True
-        ):
-            return False
+        uncertifiable: retirement.Uncertifiable | None = None
+        try:
+            if not await _authority_settled(
+                ch, process_identity(), participant_proof(), end=end, own=True
+            ):
+                return False
+        except retirement.Uncertifiable as e:
+            uncertifiable = e  # raised once this process's writes are known settled
         if not await _server_side_settled(ch=ch):
             return False
         if _HEARTBEAT.running or await running_queries(str(process_identity()), ch=ch) != 0:
             return False
         if not gate.quiescent or get_model_work_gate().active:
             return False
+        if uncertifiable is not None:
+            raise uncertifiable
         _, _, version = _OWN.stamp(UUID(int=0), "retired")
         proof = retirement.guarded_proof(process_identity(), version=version)
         with query_tag(_TAG["log_comment"]):
@@ -312,7 +334,7 @@ async def retire_process(ch: Any, *, end: float) -> bool:
 
 
 # How long shutdown keeps trying to retire beyond what the drains left unused
-# (`boot.SHUTDOWN_DRAIN_BUDGET_S`): the ready delay, uvicorn's graceful timeout, the
+# (`instances.SHUTDOWN_DRAIN_BUDGET_S`): the ready delay, uvicorn's graceful timeout, the
 # drains and this stay inside the 75 s stop grace, with room to withdraw and disconnect.
 SHUTDOWN_RETIRE_S = 7.0
 
@@ -451,11 +473,17 @@ async def retire_dead_here(*, end: float, now: float | None = None) -> int:
     return retired
 
 
-# Participants the last sweep could not retire, for /v1/health; None before
-# it (and off the workers leader, which alone sweeps).
+# Participants the last finished pass could not retire, for /v1/health; None
+# before it (and off the workers leader, which alone sweeps).
 _STALE: tuple[dict[str, str], ...] | None = None
-_last_sweep = 0.0
+# When the last sweep started, finished or not.
+_last_sweep = -float("inf")
 _last_prune: float | None = None
+# A pass over all rows can take several sweeps when the deadline cuts one off:
+# the last row checked and the blockers found so far, each with the (version,
+# heartbeat) its row held when checked.
+_sweep_after: str | None = None
+_sweep_stale: dict[str, tuple[tuple[str, str], dict[str, str]]] = {}
 
 
 def stale_participants() -> tuple[dict[str, str], ...] | None:
@@ -463,10 +491,12 @@ def stale_participants() -> tuple[dict[str, str], ...] | None:
 
 
 async def sweep_stopped(*, end: float, now: float | None = None) -> None:
-    """Remember stale blockers; exact death and both stores authorize retirement."""
-    global _STALE, _last_sweep, _last_prune
+    """Remember stale blockers; exact death and both stores authorize retirement.
+    The interval counts from the start of a sweep, and a sweep the deadline cut off
+    resumes after the last row it checked."""
+    global _STALE, _last_sweep, _last_prune, _sweep_after
     t = monotonic() if now is None else now
-    if _STALE is not None and t - _last_sweep < SWEEP_S:
+    if t - _last_sweep < SWEEP_S:
         return
     _last_sweep = t
     ch = _default_client()
@@ -475,20 +505,35 @@ async def sweep_stopped(*, end: float, now: float | None = None) -> None:
             _last_prune = t
             await prune_retired(ch=ch)
         me = str(process_identity())
-        stale: list[dict[str, str]] = []
-        for row in await participants(ch=ch):
+        rows = sorted(await participants(ch=ch), key=lambda r: str(r["participant_id"]))
+        for row in rows:
             participant = str(row["participant_id"])
-            if participant == me:
+            seen = (str(row.get("version", "")), str(row.get("heartbeat_at", "")))
+            saved = _sweep_stale.get(participant)
+            # A row before the cursor is looked at again only when it expired
+            # after the sweep that passed it, or beat and expired again since
+            # its blocker was saved.
+            behind = _sweep_after is not None and participant <= _sweep_after
+            if behind and (not row.get("expired") or (saved and saved[0] == seen)):
                 continue
-            entry = {
-                "participant_id": participant,
-                "heartbeat_at": str(row.get("heartbeat_at", "")),
-            }
-            if row.get("expired"):
+            if participant != me and row.get("expired"):
                 if await _retire_dead_row(ch, row, end=end):
-                    continue
-                running = await running_queries(participant, ch=ch) != 0
-                stale.append(
-                    {**entry, "reason": "queries_running" if running else "heartbeat_expired"}
-                )
-        _STALE = tuple(stale)
+                    _sweep_stale.pop(participant, None)
+                else:
+                    running = await running_queries(participant, ch=ch) != 0
+                    _sweep_stale[participant] = (
+                        seen,
+                        {
+                            "participant_id": participant,
+                            "heartbeat_at": seen[1],
+                            "reason": "queries_running" if running else "heartbeat_expired",
+                        },
+                    )
+            if not behind:
+                _sweep_after = participant
+        # Blockers saved by earlier sweeps of this pass count only while this
+        # sweep's rows still hold them expired.
+        expired = {str(r["participant_id"]) for r in rows if r.get("expired")}
+        _STALE = tuple(b for p, (_, b) in _sweep_stale.items() if p in expired)
+        _sweep_stale.clear()
+        _sweep_after = None

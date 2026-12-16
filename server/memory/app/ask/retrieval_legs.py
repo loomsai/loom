@@ -13,6 +13,7 @@ from server.memory.app.ask.question_shapes import (
     looks_multihop,
 )
 from server.memory.domain.search_types import hit_row_key, names_row
+from server.observability import degradations
 from server.settings.budgets import llm_max_tokens
 
 logger = logging.getLogger(__name__)
@@ -142,6 +143,7 @@ async def _pending_evidence_stage(
                 ranked = list(_pending) + list(ranked)
                 pending_evidence_n = len(_pending)
     except Exception as e:  # noqa: BLE001 — pending evidence never fails an answer
+        degradations.partial("memory.ask", "pending_evidence_dropped", e)
         logger.debug("memory.ask pending evidence skipped: %s", e)
     return ranked, pending_evidence_n
 
@@ -191,6 +193,7 @@ async def decompose_question(llm: Any, question: str, *, max_parts: int = 4) -> 
         text = str(getattr(res, "text", "") or "")
         return parse_decomposition(text, question, max_parts=max_parts)
     except Exception as e:  # noqa: BLE001 — additive
+        degradations.partial("memory.ask", "decomposition_dropped", e)
         logger.warning("memory.ask decompose failed (fail-open): %s", e)
         return []
 
@@ -254,6 +257,7 @@ async def decomposed_retrieval(
         except VectorInputTooLargeError:
             raise
         except Exception as e:  # noqa: BLE001 — additive
+            degradations.partial("memory.ask", "decomposed_part_dropped", e)
             logger.warning("memory.ask decompose: part retrieval failed (fail-open): %s", e)
             if stats is not None:
                 stats["failed"] = int(stats.get("failed", 0)) + 1
@@ -289,7 +293,8 @@ def _time_cue_first(
     try:
         obs = str(observation_date)[:10] if observation_date else None
         tw = resolve_time_window(question, obs)
-    except Exception:  # noqa: BLE001 — a parser miss leaves the order alone
+    except Exception as exc:  # noqa: BLE001 — a parser miss leaves the order alone
+        degradations.partial("memory.ask", "time_cue_unparsed", exc)
         return ranked
     if tw is None or not tw.bounded or tw.days > _TIME_CUE_MAX_DAYS or tw.kind == "habitual":
         return ranked
@@ -348,7 +353,8 @@ async def _order_window_turns(
             bounds=bounds,
             top_k=int(settings_obj.memory_ask_cue_window_turns_top_k or 24),
         )
-    except Exception:  # noqa: BLE001 — additive, never blocks the answer
+    except Exception as exc:  # noqa: BLE001 — additive, never blocks the answer
+        degradations.partial("memory.ask", "dated_turns_dropped", exc)
         return "", ""
     if not turns:
         return "", ""

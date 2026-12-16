@@ -38,9 +38,9 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from server.code.app.ttl_cache import TtlCache
 from server.core.caller_regex import compile_caller_regex
 from server.core.errors import ValidationError
+from server.core.ttl_cache import TtlCache
 from server.settings import settings
 
 # Chunk-level pre-filter: a raising or logging statement carries one of these.
@@ -445,7 +445,7 @@ def verdict_for(best: Statement | None) -> str:
 # ---------------------------------------------------------------- error codes
 
 _ERROR_CODES_CACHE: TtlCache[tuple[str, str], dict[int, str]] = TtlCache(
-    lambda: settings.code_message_grep_error_codes_ttl_s
+    lambda: settings.code_message_grep_error_codes_ttl_s, name="code.error_codes"
 )
 
 
@@ -508,4 +508,8 @@ def compile_fallback(pattern: str, *, case_sensitive: bool = True) -> Any:
 
 
 REGEX_FALLBACK_NOTE = "pattern read as a regex; pass regex=true to make this explicit"
-REGEX_INVALID_NOTE = "pattern looks like a regex but is not a valid one; it was matched literally"
+REGEX_INVALID_NOTE = (
+    "pattern looks like a regex but is not a valid one; it was matched literally. "
+    "Pass a list of literals for alternatives. Search a shorter literal fragment, "
+    "or escape literal punctuation and pass regex=true"
+)

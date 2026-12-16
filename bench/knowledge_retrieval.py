@@ -28,8 +28,8 @@ fake embedder.
 
 `--param KEY=VALUE` (JSON value, or a plain string) sets one of the ranking
 knobs of `knowledge.search` (`SEARCH_FIELDS`), so two arms differ by one flag;
-the depth, scope and filters the harness fixes (`FIXED_FIELDS`) and any other
-key are refused, and a search over a namespace that does not hold exactly the
+the depth, scope, filters and order the harness fixes (`FIXED_FIELDS`) and any
+other key are refused, and a search over a namespace that does not hold exactly the
 fixture's documents fails the run. An arm that names no reranker runs with
 `rerank="none"`, whatever the deployment default, and an arm whose reranker did
 not run as it says fails (`check_reranked`).
@@ -45,13 +45,21 @@ figures are coarse; a superseded policy ranked above the current one shows in a
 freshness query's R@1, MRR and nDCG@10, not its R@5. Ingesting embeds 21
 documents: a few cents with a hosted embedder, free with a local one.
 
-Two arms are compared per query, not by their means: pair the `queries` rows of
-two `--out` reports by `id`, only when their `instrument` names the same corpus,
-queries and chunk count, and pass the metric deltas to
-`bench.bootstrap.paired_bootstrap` with each row's `cluster` (the fixture's: the
-queries whose results move together, one question asked of each product and the
-queries that share a gold chunk) as `clusters`. Its lower bound is what a
-change ships on.
+Two arms are compared per query, not by their means. `--compare` reads `--out`
+reports and asks no server: the first is the baseline, each other one a pass of
+the treatment.
+
+    PYTHONPATH=$PWD .venv/bin/python bench/knowledge_retrieval.py \\
+        --compare /tmp/kr.json /tmp/kr_rerank_1.json /tmp/kr_rerank_2.json
+
+It prints every report's metrics, overall and per query kind, and with a
+treatment the mean of the treatments minus the baseline per query, with its
+interval from `bench.bootstrap.paired_bootstrap` over each row's `cluster` (the
+fixture's: the queries whose results move together, one question asked of each
+product and the queries that share a gold chunk), and how many treatment scores
+are below the baseline's. The lower bound is what a change ships on. Reports pair
+by query `id`, only when their `instrument` names the same corpus, queries, chunk
+count and embedder (`PAIRED_BY`).
 """
 
 from __future__ import annotations
@@ -77,6 +85,7 @@ from bench.bench_namespaces import (
     register_bench_namespace_sync,
     remember_bench_namespace,
 )
+from bench.bootstrap import paired_bootstrap
 from bench.quality import run_metadata
 from server.knowledge.api.models_knowledge import KnowledgeSearchInput
 
@@ -145,7 +154,15 @@ def mean_by_kind(rows: list[dict]) -> dict[str, dict[str, float]]:
 
 
 # Fields that define the measurement: the depth the metrics are computed at, what is
-# searched, and the filters that would score a subset of the corpus as the whole.
+# searched, the filters that would score a subset of the corpus as the whole, and the
+# order and its cursor: a page ordered by date is not a ranking these metrics score.
+# `known_as_of` is one of those filters and stays unset: a record time reads the passages
+# the namespace held at that instant, not the corpus `check_corpus` counted. `match` and
+# `contains` are two more: the queries ask by meaning, and a search that keeps only the
+# passages holding every word or a literal string is measured by the literal leg of
+# `bench/documents_scale.py`. `include_hidden` stays unset too: it adds the passages an
+# original hid, which no agent's search reads. `include_turns` lists a meeting hit's
+# turns, which changes no ranking.
 FIXED_FIELDS = (
     "top_k",
     "org",
@@ -153,18 +170,32 @@ FIXED_FIELDS = (
     "namespaces",
     "namespace_scope",
     "query",
+    "match",
+    "contains",
     "tags",
+    "tags_every",
     "uri_prefix",
     "since_seconds",
+    "since",
+    "until",
     "session_ids",
     "source_classes",
     "formats",
     "block_types",
+    "known_as_of",
+    "live_sources",
+    # The fixture promotes no definition, so `glossary` would add nothing to measure.
+    "glossary",
+    "glossary_namespaces",
+    "order",
+    "cursor",
+    "include_hidden",
+    "include_turns",
 )
 # The ranking knobs an arm may set. An allow-list: a field added to knowledge.search later
 # is refused until it is named here, and the unit test fails until it is in one list.
 SEARCH_FIELDS = frozenset(
-    ("search_mode", "lexical_weight", "narrow_spans", "collapse_sections", "rerank")
+    ("search_mode", "lexical_weight", "narrow_spans", "collapse_sections", "rerank", "brute_force")
 )
 
 
@@ -177,7 +208,7 @@ def parse_params(pairs: list[str]) -> dict:
         key, _, raw = pair.partition("=")
         if key in FIXED_FIELDS:
             raise SystemExit(
-                f"--param {key} is refused: the harness fixes depth, scope and filters"
+                f"--param {key} is refused: the harness fixes depth, scope, filters and order"
             )
         if key not in SEARCH_FIELDS:
             raise SystemExit(f"--param {key} is refused: not a ranking knob an arm may set")
@@ -342,6 +373,69 @@ def search(post: SyncPost, org: str, namespace: str, queries: list[dict], params
     }
 
 
+# What makes two reports one measurement: the corpus, the query set, the chunking and
+# the embedder.
+PAIRED_BY = ("fixture", "queries", "chunks", "embedding_model", "embedding_dim")
+
+
+def compare(baseline: dict, treatments: list[dict]) -> dict[str, dict]:
+    """Reports the harness wrote, side by side: per query kind its `n` and, per metric,
+    each report's mean (`values`, the baseline first). With a treatment, also `delta`,
+    the paired bootstrap over the fixture's clusters of each query's mean over the
+    treatments minus its baseline score, and `below`, how many treatment scores are
+    under the baseline's (a query that drops in one treatment and gains in another
+    shows there, not in the mean). Reports that differ on a `PAIRED_BY` field are
+    refused; those that agree scored the same queries."""
+    for treatment in treatments:
+        differ = [k for k in PAIRED_BY if treatment["instrument"][k] != baseline["instrument"][k]]
+        if differ:
+            raise SystemExit(f"the reports are not one measurement: they differ on {differ}")
+    # By id: the bootstrap draws clusters by position, so its bounds follow the order of
+    # the rows, and two files of one run must give one interval.
+    rows = [sorted(r["queries"], key=lambda q: q["id"]) for r in (baseline, *treatments)]
+    means = [mean_by_kind(r) for r in rows]
+    out: dict[str, dict] = {}
+    for kind, base_means in means[0].items():
+        base, *others = ([q for q in r if kind in ("all", q["kind"])] for r in rows)
+        metrics: dict[str, dict] = {}
+        for metric in (m for m in base_means if m != "n"):
+            row: dict[str, Any] = {"values": [m[kind][metric] for m in means]}
+            if others:
+                scores = [[q["metrics"][metric] for q in other] for other in others]
+                deltas = [
+                    sum(per_query) / len(others) - b["metrics"][metric]
+                    for b, per_query in zip(base, zip(*scores, strict=True), strict=True)
+                ]
+                row["delta"] = paired_bootstrap(deltas, [q["cluster"] for q in base])
+                row["below"] = sum(
+                    s < b["metrics"][metric]
+                    for one in scores
+                    for b, s in zip(base, one, strict=True)
+                )
+            metrics[metric] = row
+        out[kind] = {"n": base_means["n"], "metrics": metrics}
+    return out
+
+
+def print_comparison(paths: list[Path]) -> None:
+    """What `--compare` prints: each report's instrument, arm and top-hit similarity,
+    then `compare` by query kind, the paired delta in percentage points."""
+    reports = [json.loads(p.read_text()) for p in paths]
+    result = compare(reports[0], reports[1:])
+    for i, (path, report) in enumerate(zip(paths, reports, strict=True)):
+        print(f"{'treatment' if i else 'baseline'} {path}")
+        for field in ("instrument", "params", "top_similarity"):
+            print(f"  {field} {json.dumps(report[field])}")
+    for kind, block in result.items():
+        print(f"{kind} (n={block['n']})")
+        for metric, row in block["metrics"].items():
+            line = f"  {metric:<12}" + "".join(f" {v:.3f}" for v in row["values"])
+            if "delta" in row:
+                line += f"  {row['delta'].line(unit='pp', scale=100)}"
+                line += f"; {row['below']} treatment scores below the baseline"
+            print(line)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--base-url", default=os.environ.get("LOOM_BASE_URL", "http://localhost:7777"))
@@ -355,7 +449,18 @@ def main() -> int:
     ap.add_argument("--phase", choices=("ingest", "search", "both"), default="both")
     ap.add_argument("--param", action="append", default=[], help="ranking knob KEY=VALUE")
     ap.add_argument("--out", type=Path, help="write the full report (per query) as JSON")
+    ap.add_argument(
+        "--compare",
+        nargs="+",
+        type=Path,
+        metavar="REPORT",
+        help="offline: print the metrics of the --out reports named, the first as the "
+        "baseline, and the paired interval of the others against it; no server is asked",
+    )
     args = ap.parse_args()
+    if args.compare:
+        print_comparison(args.compare)
+        return 0
     if args.phase != "both" and not args.namespace:
         ap.error(f"--phase {args.phase} needs a --namespace (one ingest, many searches)")
 

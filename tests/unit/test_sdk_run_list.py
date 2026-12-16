@@ -51,3 +51,19 @@ def test_order_by_offers_the_generated_orders() -> None:
     generated = get_type_hints(RunListInput)["order_by"]
     assert get_origin(hand) is Literal
     assert get_args(hand) == get_args(generated)
+
+
+def test_served_key_reaches_the_request_only_when_named() -> None:
+    assert "served_key" not in _sent() and "served_kind" not in _sent()
+
+
+def test_list_raises_when_the_answer_to_served_key_has_no_coverage() -> None:
+    """A server that does not read `served_key` answers the unfiltered page with no
+    `coverage`. Fails when the client returns that page as the runs that were served
+    the item."""
+    import pytest
+    from loom import PastTimeNotAnswered
+
+    with pytest.raises(PastTimeNotAnswered) as refused:
+        _sent(served_key="deploy_window", served_kind="memory")
+    assert refused.value.fields == ("served_key",)

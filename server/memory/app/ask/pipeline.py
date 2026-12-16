@@ -20,6 +20,7 @@ from server.memory.app.ask.cascade import (
     _route_tier,
 )
 from server.memory.app.ask.context_blocks import (
+    AskBlock,
     AskKnowledge,
     CheckedAskLLM,
     knowledge_passages,
@@ -33,6 +34,7 @@ from server.memory.app.ask.pool import (
     _complete_options,
     _ground_and_cut,
     _inject_named_evidence,
+    _mark_definitions,
     _omitted_rows,
     _order_pool,
     _read_time,
@@ -40,6 +42,7 @@ from server.memory.app.ask.pool import (
     _served_pool,
     _settle_window,
     _tag_belt,
+    _unmarked,
     _widen_by_question,
 )
 from server.memory.app.ask.reader import _answer_chars, _AskReader, _check_premise
@@ -64,7 +67,10 @@ from server.memory.app.ask.state import (
     _synth_telemetry,
 )
 from server.memory.domain import ask_attribution as _attr
+from server.memory.domain.ask_definitions import holds_definitions_of_one_name
+from server.memory.domain.request_repo import without_request_repo
 from server.memory.domain.search_types import governed_after_computed
+from server.observability import degradations
 
 
 def _world_knowledge_allowed(world_knowledge: str | None, settings: Any) -> bool:
@@ -134,8 +140,14 @@ async def _reuse_precedent(
     # Precedent reuse: the window the synthesizer is about to
     # read is final here. If an earlier answer to this question+shape was
     # written from the SAME keys with the SAME content hashes, the model
-    # would read the same bytes — serve that answer and skip the call.
-    if precedent_key:
+    # would read the same bytes — serve that answer and skip the call. Not over
+    # definitions of one name: what the other claims say is no row of the window. Nor
+    # over a row a memory it rests on changed under: the answer was not written knowing.
+    if (
+        precedent_key
+        and not holds_definitions_of_one_name(run.memories)
+        and not any(getattr(m, "upstream_changed", None) for m in run.memories)
+    ):
         from server.memory.app import precedents as _prec
 
         prior = await _prec.reuse(
@@ -177,7 +189,7 @@ def _synthesized_result(
     premise: Any,
     premise_text: str,
     deferred_run: Any,
-    knowledge_hits: int,
+    block: AskBlock,
 ) -> MemoryAskResult:
     """The synthesized answer with every telemetry field the phases left."""
     _pool_facts, _pool_chunks = pool_composition(run.memories)
@@ -225,7 +237,8 @@ def _synthesized_result(
         context_tokens_est=run.context_tokens_est,
         context_trimmed=run.context_trimmed,
         summary_hits=run.summary_hits,
-        knowledge_hits=knowledge_hits,
+        knowledge_hits=block.hits,
+        knowledge_passages=list(block.passages),
         count_recomputed=bool(_LAST_COUNT_RECOMPUTED.get()),
         decomposed=list(run.decomposed),
         superseded_dropped=run.superseded_dropped,
@@ -268,16 +281,19 @@ async def _fill_pool(
     then the hard tag belt after the last of them; sets the run's results and
     synthesis pool. Returns the reader notes the question's shape switched on
     (inference, temporal derive, chain)."""
-    await _retrieve(run)
-    notes = await _widen_by_question(run, llm=llm, llm_cheap=llm_cheap, decompose=decompose)
-    await _order_pool(run)
+    # Loom's model answers from this pool and never read the request's instruction file:
+    # the searches leave out nothing that file carries.
+    with without_request_repo():
+        await _retrieve(run)
+        notes = await _widen_by_question(run, llm=llm, llm_cheap=llm_cheap, decompose=decompose)
+        await _order_pool(run)
 
-    await _inject_named_evidence(run)
-    await _complete_options(run)
+        await _inject_named_evidence(run)
+        await _complete_options(run)
 
-    await _complete_bridges(run)
+        await _complete_bridges(run)
 
-    await _complete_facets(run)
+        await _complete_facets(run)
 
     # The hard tag belt and the authority's check, after the last leg that adds a row.
     run.ranked = await _tag_belt(run.ranked, run.search_input)
@@ -287,12 +303,13 @@ async def _fill_pool(
     run.ranked = governed_after_computed(run.ranked, str(run.search_input.namespace))
     run.results = run.ranked[: run.target_k]
     run.synth_pool = run.ranked[: run.window]
+    # Before any answer is returned: a retrieval-only answer serves these hits.
+    await _mark_definitions(run)
     return notes
 
 
 async def _generate_answer(
-    knowledge_block: str,
-    knowledge_hits: int,
+    block: AskBlock,
     checked: AskKnowledge | None,
     *,
     run: _AskRun,
@@ -311,7 +328,7 @@ async def _generate_answer(
     precedent_key: str,
     precedent_shape: str,
 ) -> MemoryAskResult:
-    reader = replace(reader, knowledge_block=knowledge_block)
+    reader = replace(reader, knowledge_block=block.text)
     if checked is not None:
         client = CheckedAskLLM(client, checked) if client is not None else None
         llm = CheckedAskLLM(llm, checked) if llm is not None else None
@@ -354,33 +371,41 @@ async def _generate_answer(
         premise=premise,
         premise_text=premise_text,
         deferred_run=_deferred_run,
-        knowledge_hits=knowledge_hits,
+        block=block,
     )
 
 
 async def _answer_with_knowledge(
-    generate: Callable[[str, int, AskKnowledge | None], Coroutine[Any, Any, MemoryAskResult]],
+    generate: Callable[[AskBlock, AskKnowledge | None], Coroutine[Any, Any, MemoryAskResult]],
     knowledge: AskKnowledge,
     *,
     marked: bool,
 ) -> MemoryAskResult:
-    block, hits = await knowledge.current()
+    block = await knowledge.current()
     if not marked:
-        return await generate(block, hits, None)
+        return await generate(block, None)
     if knowledge.mirrored:
+        # The mirrored attempt's notes are named unless a lost document discards it: then
+        # the ordinary attempt's are the answer's.
         try:
-            result = await owned_attempt(generate(block, hits, knowledge))
-            if not knowledge.fresh():
-                raise LostCorpus()
+            with degradations.scoped() as noted:
+                result = await owned_attempt(generate(block, knowledge))
+                if not knowledge.fresh():
+                    raise LostCorpus()
+        except LostCorpus:
+            block = await knowledge.ordinary()
+        except BaseException:
+            degradations.restore(noted)
+            raise
+        else:
+            degradations.restore(noted)  # with its held groups and `unkeepable` mark
             from server.knowledge.app import source_publication
 
             if knowledge.passages is not None:
                 for proof in knowledge.passages.publication_proofs():
                     source_publication.retain(proof)
             return result
-        except LostCorpus:
-            block, hits = await knowledge.ordinary()
-    return await owned_attempt(generate(block, hits, None))
+    return await owned_attempt(generate(block, None))
 
 
 async def ask(
@@ -452,7 +477,7 @@ async def ask(
         if prepared_knowledge.plan.marked:
             precedent_key = ""
         recent_block = recent_turns_block(recent_messages or [])
-        search_input, precedent_key = _pin_identity(search_input, precedent_key)
+        search_input, precedent_key = _pin_identity(_unmarked(search_input), precedent_key)
         # An advice request presupposes no recorded event ("would it be a good idea to
         # attend my reunion?"): its answer is the advice, never a note that the
         # memories hold no reunion.
@@ -508,7 +533,7 @@ async def ask(
             prior_result = await _reuse_precedent(run, precedent_key, precedent_shape)
             if prior_result is not None:
                 return prior_result
-            timeline_text, temporal_question, as_of = _read_time(run)
+            timeline_text, temporal_question = _read_time(run)
             omitted = _omitted_rows(run)
 
             answer_chars = _answer_chars(
@@ -525,7 +550,6 @@ async def ask(
                 llm_cheap=llm_cheap,
                 llm_mid=llm_mid,
                 hedge_ident=hedge_ident,
-                as_of=as_of,
                 budget_ratio=budget_ratio,
                 route_prior=route_prior,
                 route_prior_max_cheap=route_prior_max_cheap,
@@ -539,7 +563,6 @@ async def ask(
                 question=question,
                 answer_chars=answer_chars,
                 hedge_ident=hedge_ident,
-                as_of=as_of,
                 stage=stage,
                 recent_block=recent_block,
                 presupposition=presupposition,

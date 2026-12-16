@@ -1,0 +1,165 @@
+---
+import { Button } from "@clickhouse/click-ui/Button";
+import { Container } from "@clickhouse/click-ui/Container";
+import { Icon } from "@clickhouse/click-ui/Icon";
+import { Link } from "@clickhouse/click-ui/Link";
+import { application, publisher, repositoryUrl, software, website } from "../lib/site-identity.mjs";
+import loomLogo from "../public/loom.svg?raw";
+import { documentationLink, documentationOverview } from "./documentation-link";
+import { frameCopy } from "./site-frame-copy";
+import { enterpriseLink, homeAlternates, siteLocales, type LocaleAlternate, type SiteLocale } from "./site-locales";
+import SiteFooter from "./SiteFooter.astro";
+import "./click-ui-dark.css";
+import "./site-frame.css";
+
+interface Props {
+  title: string;
+  description: string;
+  path: string;
+  locale?: SiteLocale;
+  alternates?: LocaleAlternate[];
+  home?: { locale: SiteLocale; start: { href: string; hreflang: string } };
+}
+
+const { title, description, path, home, locale: pageLocale, alternates } = Astro.props;
+const locale = home?.locale ?? pageLocale ?? "en";
+const labels = frameCopy[locale];
+const pageAlternates = home ? homeAlternates : (alternates ?? []);
+const languageMenu = pageAlternates.flatMap(({ language, href }) =>
+  language === "x-default" ? [] : [{ language, href, name: siteLocales[language].name }],
+);
+const brandHome = siteLocales[locale].href;
+const { href: startHref, hreflang: startLanguage } =
+  home?.start ?? documentationLink(locale, "/getting-started/quickstart");
+const canonical = new URL(path, Astro.site);
+const page = {
+  "@type": "WebPage",
+  "@id": new URL("#page", canonical).href,
+  name: title,
+  description,
+  url: canonical.href,
+  inLanguage: locale,
+  isPartOf: { "@id": website["@id"] },
+  publisher: { "@id": publisher["@id"] },
+  about: { "@id": application["@id"] },
+};
+const structuredData = {
+  "@context": "https://schema.org",
+  "@graph": path === "/" ? [website, publisher, application, software, page] : [page],
+};
+// Search engines verify this public site's ownership from its homepage.
+const searchVerification = {
+  "google-site-verification": "zAhVtIsYdw5ZX9BICx7n53DkRaonzhBsK6uOYyk-chQ",
+  "msvalidate.01": "189DA06B0EB7CA657F91BF1A2D63BB67",
+  "yandex-verification": "bc461af94f4cec32",
+};
+const navigation = [
+  { label: labels.product, href: "/platform", hreflang: "en" },
+  { label: "Playground", href: "/playground/source-change", hreflang: "en" },
+  { label: labels.enterprise, ...enterpriseLink(locale) },
+  { label: labels.adoption, href: "/adoption", hreflang: "en" },
+  { label: labels.docs, ...documentationOverview(locale) },
+];
+---
+
+<!doctype html>
+<html lang={locale} dir={locale === "ar" ? "rtl" : undefined} data-cui-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content={description} />
+    <meta property="og:site_name" content={website.name} />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:url" content={canonical} />
+    <link rel="canonical" href={canonical} />
+    <link rel="describedby" type="text/plain" href="/docs/llms.txt" />
+    {pageAlternates.map(({ language, href }) => (
+      <link rel="alternate" hreflang={language} href={new URL(href, Astro.site)} />
+    ))}
+    <link rel="icon" href="/docs/favicon.svg" type="image/svg+xml" />
+    <title>{title}</title>
+    {path === "/" && Object.entries(searchVerification).map(([name, content]) => <meta name={name} content={content} />)}
+    <script type="application/ld+json" set:html={JSON.stringify(structuredData).replace(/</g, "\\u003c")} />
+  </head>
+  <body>
+    <Link className="skip" href="#content">{labels.skip}</Link>
+    <header class="site-header" data-site-header>
+      <Container className="shell header-inner" isResponsive={false}>
+        <Link className="brand" href={brandHome} lang="en" dir="ltr">
+          <span class="brand-mark" aria-hidden="true" set:html={loomLogo} />
+          <span>ClickHouse <strong>Loom</strong></span>
+        </Link>
+        <Button className="site-menu-toggle" type="empty" htmlType="button" aria-controls="site-header-content" aria-expanded="false" aria-label={labels.navigation}>
+          <Icon className="site-menu-open" name="burger-menu" size="md" aria-hidden="true" />
+          <Icon className="site-menu-close" name="cross" size="md" aria-hidden="true" />
+        </Button>
+        <div class="header-content" id="site-header-content">
+          <nav class="site-nav" aria-label={labels.navigation}>
+            {navigation.map(({ label, href, hreflang }) => (
+              <Link href={href} hrefLang={hreflang} aria-current={path === href ? "page" : path.startsWith(href + "/") ? "location" : undefined}>{label}</Link>
+            ))}
+          </nav>
+          <div class="header-actions">
+            {languageMenu.length > 1 && (
+              <details class="site-language">
+                <summary aria-label={`${labels.siteLanguage} · ${siteLocales[locale].name}`} title={labels.siteLanguage}>
+                  <Icon name="globe" size="sm" aria-hidden="true" />
+                  <Icon className="language-chevron" name="chevron-down" size="xs" aria-hidden="true" />
+                </summary>
+                <nav class="site-language-list" aria-label={labels.siteLanguage}>
+                  {languageMenu.map(({ language, name, href }) => (
+                    <Link href={href} lang={language} dir="auto" hrefLang={language} aria-current={language === locale ? "page" : undefined}>
+                      <span>{name}</span>
+                      {language === locale && <Icon name="check" size="xs" aria-hidden="true" />}
+                    </Link>
+                  ))}
+                </nav>
+              </details>
+            )}
+            <Link className="repo-link" href={repositoryUrl} aria-label={labels.github} title={labels.github}>
+              <Icon name="github" theme="dark" size="md" aria-hidden="true" />
+            </Link>
+            <Link className="primary header-action" href={startHref} hrefLang={startLanguage}>{labels.start}<Icon name="arrow-right" size="sm" className="link-arrow" aria-hidden="true" /></Link>
+          </div>
+        </div>
+      </Container>
+    </header>
+    <Container component="main" display="block" id="content" className="shell" tabIndex={-1}><slot /></Container>
+    <SiteFooter locale={locale} path={path} start={{ href: startHref, hreflang: startLanguage }} />
+  </body>
+</html>
+
+<script>
+  const header = document.querySelector<HTMLElement>("[data-site-header]");
+  const menu = header?.querySelector<HTMLButtonElement>(".site-menu-toggle");
+  if (header && menu) {
+    const language = header.querySelector<HTMLDetailsElement>(".site-language");
+    const expanded = () => menu.getAttribute("aria-expanded") === "true";
+    const closeMenu = () => menu.setAttribute("aria-expanded", "false");
+
+    menu.addEventListener("click", () => menu.setAttribute("aria-expanded", String(!expanded())));
+    document.addEventListener("click", ({ target }) => {
+      if (!(target instanceof Node)) return;
+      if (!header.contains(target)) closeMenu();
+      if (language && !language.contains(target)) language.open = false;
+    });
+    header.addEventListener("focusout", ({ relatedTarget }) => {
+      if (!(relatedTarget instanceof Node) || header.contains(relatedTarget)) return;
+      closeMenu();
+      if (language) language.open = false;
+    });
+    header.addEventListener("keydown", ({ key }) => {
+      if (key !== "Escape") return;
+      if (language?.open) {
+        language.open = false;
+        language.querySelector("summary")?.focus();
+      } else if (expanded()) {
+        closeMenu();
+        menu.focus();
+      }
+    });
+
+    header.dataset.menuReady = "";
+  }
+</script>

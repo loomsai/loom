@@ -1,0 +1,29 @@
+{
+  "run_1": {
+    "role": "reporter",
+    "words": "Prepare the weekly account report. Search Loom for inputs.question with the fields of inputs.search, and use the definition only when the first result is marked governed. Read the procedure of inputs.procedure and the personal request of inputs.personal by key. Take the week's numbers from inputs.numbers, never from Loom. Answer the report: its title is the procedure's name, accounts is the account count, and active_rate is the share of accounts in the column the definition names, as a percent with the decimals the personal request asks for, or null when the numbers lack that column. Answer a null report when no governed definition is served. Label every read with the run of the endpoint, and write nothing.",
+    "scripted_answer": {
+      "report": { "title": "weekly account report", "accounts": 1200, "active_rate": null }
+    }
+  },
+  "investigation": {
+    "role": "curator",
+    "words": "Prepare the correction of the reported definition. Read the definition of inputs.definition by key and the source document of inputs.source by its address. Answer the corrected definition with its term, its aliases, the source column the document names and a body, and the one sentence of the source document that supports the correction, in the document's own words. Label every read with the run of the endpoint, and write nothing: a person reviews the correction before it is published.",
+    "scripted_answer": {
+      "definition": {
+        "term": "active account",
+        "aliases": ["active accounts"],
+        "body": "An account that signed in at least once in the reporting week. Count it from the active_accounts column of the weekly numbers source.",
+        "source_column": "active_accounts"
+      },
+      "supporting_sentence": "The column `active_users` is retired and `active_accounts` replaces it."
+    }
+  },
+  "run_2": {
+    "role": "reporter",
+    "words": "Prepare the weekly account report. Search Loom for inputs.question with the fields of inputs.search, and use the definition only when the first result is marked governed. Read the procedure of inputs.procedure and the personal request of inputs.personal by key. Take the week's numbers from inputs.numbers, never from Loom. Answer the report: its title is the procedure's name, accounts is the account count, and active_rate is the share of accounts in the column the definition names, as a percent with the decimals the personal request asks for, or null when the numbers lack that column. Answer a null report when no governed definition is served. Label every read with the run of the endpoint, and write nothing.",
+    "scripted_answer": {
+      "report": { "title": "weekly account report", "accounts": 1260, "active_rate": "65.0 %" }
+    }
+  }
+}

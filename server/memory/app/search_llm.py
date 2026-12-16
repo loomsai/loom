@@ -8,8 +8,10 @@ extraction preamble are imported lazily inside each fn.
 from __future__ import annotations
 
 import asyncio
+import math
 from collections.abc import Callable
 
+from server.core.ttl_cache import TtlCache
 from server.llm.json_text import strip_code_fence
 from server.memory.domain.graph_quality import canonical_entity_text
 from server.memory.domain.search_prompts import (
@@ -19,6 +21,7 @@ from server.memory.domain.search_prompts import (
     _VERB_SYNONYM_PROMPT,
 )
 from server.memory.domain.search_text import canonicalize_verb
+from server.observability import degradations
 from server.observability.genai import staged
 from server.settings import settings
 from server.settings.budgets import llm_max_tokens
@@ -54,9 +57,8 @@ async def judge_results_iteratively(
             ),
             timeout=timeout_s,
         )
-    except TimeoutError:
-        return True, ""
-    except Exception:  # noqa: BLE001 — a failed judge call counts as answered
+    except Exception as err:  # noqa: BLE001 — a failed or timed-out judge counts as answered
+        degradations.partial("llm", "judge_skipped", err)
         return True, ""
     raw = strip_code_fence(result.text)
     try:
@@ -100,7 +102,8 @@ async def extract_derived_intent_llm(
             ),
             timeout=timeout_s,
         )
-    except (TimeoutError, Exception):  # noqa: BLE001 — a failed intent call means no derived intent
+    except Exception as err:  # noqa: BLE001 — a failed or timed-out intent call: no derived intent
+        degradations.partial("llm", "derived_intent_dropped", err)
         return None
 
     raw = strip_code_fence(result.text)
@@ -134,10 +137,10 @@ def _org_key(key: str) -> str:
     return f"{org}\0{key}" if org else ""
 
 
-_QUERY_ENTITY_CACHE: dict[str, list[list[str]]] = {}
-
-
-_QUERY_ENTITY_CACHE_MAX = 2048
+# Each answer the LLM gave, by org and text; a miss calls the LLM again.
+_QUERY_ENTITY_CACHE: TtlCache[str, list[list[str]]] = TtlCache(
+    math.inf, name="memory.query_entities", maxsize=2048
+)
 
 
 @staged("triple_extract")
@@ -147,11 +150,11 @@ async def extract_query_triples_llm(
     timeout_s: float = 3.0,
     on_llm_call: Callable[[int], None] | None = None,
 ) -> list[tuple[str, str, str]]:
-    """LLM-extracted (s, v, o) triples from a query. Used to look up
-    matching stored triples in loom.entity_triples for the triple-boost
-    leg of graph mode. Cached per org and query, fail-open ([] on error).
-    Wildcard '?' permitted for unknown subject or object — the matcher
-    treats it as a SQL LIKE %% on that field.
+    """At most six LLM-extracted (s, v, o) triples from a query. Used to
+    look up matching stored triples in loom.entity_triples for the
+    triple-boost leg of graph mode. Cached per org and query, fail-open
+    ([] on error). Wildcard '?' permitted for unknown subject or object —
+    the matcher treats it as a SQL LIKE %% on that field.
 
     `on_llm_call` fires only when a real completion is issued (cache
     hits cost nothing).
@@ -198,18 +201,16 @@ async def extract_query_triples_llm(
                 continue
             out.append((s or "?", v, o or "?"))
         if key:
-            if len(_QUERY_ENTITY_CACHE) >= _QUERY_ENTITY_CACHE_MAX:
-                _QUERY_ENTITY_CACHE.pop(next(iter(_QUERY_ENTITY_CACHE)))
-            _QUERY_ENTITY_CACHE[key] = [list(t) for t in out]
+            _QUERY_ENTITY_CACHE.put(key, [list(t) for t in out])
         return out
-    except Exception:  # noqa: BLE001 — a failed entity extraction means no query entities
+    except Exception as err:  # noqa: BLE001 — a failed entity extraction means no query entities
+        degradations.partial("llm", "query_entities_dropped", err)
         return []
 
 
-_VERB_SYNONYM_CACHE: dict[str, list[str]] = {}
-
-
-_VERB_SYNONYM_CACHE_MAX = 10000
+_VERB_SYNONYM_CACHE: TtlCache[str, list[str]] = TtlCache(
+    math.inf, name="memory.verb_synonyms", maxsize=10_000
+)
 
 
 @staged("verb_synonyms")
@@ -223,9 +224,8 @@ async def expand_verb_synonyms(
     3-5 synonyms, all canonicalized (stemmed + lowercased + underscore-
     joined). Cached per org by canonicalized form.
 
-    Fail-open: returns [verb] on any error so the matcher still works.
-    Used at query time to widen the relation filter in
-    fetch_triple_matched_memories.
+    Fail-open: returns [verb] on any error so the matcher still works. A
+    failure is not cached, so the next call for the verb asks again.
 
     `on_llm_call` fires only on a real completion (cache hits cost
     nothing).
@@ -268,9 +268,8 @@ async def expand_verb_synonyms(
                 seen.add(cv)
                 out.append(cv)
         if key:
-            if len(_VERB_SYNONYM_CACHE) >= _VERB_SYNONYM_CACHE_MAX:
-                _VERB_SYNONYM_CACHE.pop(next(iter(_VERB_SYNONYM_CACHE)))
-            _VERB_SYNONYM_CACHE[key] = out
+            _VERB_SYNONYM_CACHE.put(key, out)
         return out
-    except Exception:  # noqa: BLE001 — a failed synonym call keeps the verb alone
+    except Exception as err:  # noqa: BLE001 — a failed synonym call keeps the verb alone
+        degradations.partial("llm", "verb_synonyms_dropped", err)
         return [canon]

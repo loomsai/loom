@@ -86,9 +86,9 @@ def test_link_table_reads_keep_final_and_alias_aggregates_to_new_names() -> None
     import inspect
 
     from server.memory.app import chunk_links as cl
-    from server.memory.app import facts
+    from server.memory.store import fact_relations
 
-    facts_src = inspect.getsource(facts)
+    facts_src = inspect.getsource(fact_relations)
     assert facts_src.count("FROM loom.entity_triple_memories FINAL") == 1, (
         "facts.list keeps the merge"
     )

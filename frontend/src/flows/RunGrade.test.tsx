@@ -51,7 +51,7 @@ describe("RunGrade", () => {
     expect(screen.getByLabelText("Why (optional)")).toBeDisabled();
   });
 
-  it("names the person who graded, and says how many proposals the grade decided", async () => {
+  it("names the person who graded, and says how many proposals the grade rejected", async () => {
     useStore.setState({ whoami: { authenticated: true, subject: "alice", org: "acme" } });
     vi.mocked(api.gradeRun).mockResolvedValueOnce({
       graded: 1,
@@ -59,13 +59,13 @@ describe("RunGrade", () => {
       unchanged: 0,
       proposals_decided: [
         { memory_key: "fact_a", decision: "reject", passes: 0, fails: 3 },
-        { memory_key: "fact_b", decision: "accept", passes: 4, fails: 0 },
+        { memory_key: "fact_b", decision: "reject", passes: 1, fails: 4 },
       ],
     });
     render(<RunGrade identity={identity} run={run()} />);
     await userEvent.click(screen.getByRole("button", { name: "Did not hold" }));
     await waitFor(() => expect(api.gradeRun).toHaveBeenCalledWith(identity, "r1", "fail", "", "alice"));
-    expect(toast).toHaveBeenCalledWith("Graded: did not hold, 2 proposals decided", "ok");
+    expect(toast).toHaveBeenCalledWith("Graded: did not hold, 2 proposals rejected", "ok");
     expect(await screen.findByText("Graded as did not hold by alice")).toBeInTheDocument();
   });
 
@@ -89,15 +89,15 @@ describe("RunGrade", () => {
     expect(screen.queryByText(/Graded as/)).toBeNull();
   });
 
-  it("counts the proposals an unchanged grade decided", async () => {
+  it("counts the proposals an unchanged grade rejected", async () => {
     vi.mocked(api.gradeRun).mockResolvedValueOnce({
       graded: 0,
       skipped_active: 0,
       unchanged: 1,
-      proposals_decided: [{ memory_key: "fact_a", decision: "accept", passes: 3, fails: 0 }],
+      proposals_decided: [{ memory_key: "fact_a", decision: "reject", passes: 1, fails: 3 }],
     });
     render(<RunGrade identity={identity} run={run({ grade: "pass", grade_source: "dashboard" })} />);
     await userEvent.click(screen.getByRole("button", { name: "Regrade: held up" }));
-    await waitFor(() => expect(toast).toHaveBeenCalledWith("Already graded as held up, 1 proposal decided", "info"));
+    await waitFor(() => expect(toast).toHaveBeenCalledWith("Already graded as held up, 1 proposal rejected", "info"));
   });
 });

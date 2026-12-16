@@ -12,6 +12,7 @@ import pytest
 
 import server.tracker.store.source as src
 import server.tracker.store.source.qa_intel as qi
+from server.observability import degradations
 from server.tracker.api.models import MAX_FRAME_CHARS
 from server.tracker.app import dupcheck_links as dl
 from server.tracker.domain.errors import TrackerUnavailable
@@ -324,6 +325,38 @@ async def test_a_failed_links_read_or_a_failed_pr_search_leave_the_answer_as_it_
 
 
 @pytest.mark.asyncio
+async def test_an_answer_without_its_links_says_so_and_is_not_remembered(monkeypatch) -> None:
+    """A check `bisect`'s fix stage would reuse through `recent_answer` must be whole: one
+    whose links read failed names it in `degraded` and is not kept; a whole one is."""
+    from server.observability import degradations
+    from server.tracker.app import dupcheck as h
+
+    async def boom(self, org, ns, issues):
+        raise TrackerUnavailable("down")
+
+    async def none(self, org, ns, issues):
+        return {}
+
+    monkeypatch.setattr(src.TrackerSource, "known", property(lambda self: True))
+    monkeypatch.setattr(src.TrackerSource, "repos", lambda self: [REPO])
+    title = "has over JSON dynamic subcolumns got 4x slower"
+    out = _output(verdict="duplicate_of", items=[{"number": 5, "state": "closed"}])
+    h._RECENT.clear()
+    try:
+        monkeypatch.setattr(src.TrackerSource, "fix_prs_of_issues", boom)
+        degradations.begin()
+        await h._with_links(out, ORG, PUB, None, None, "code-a", title)
+        assert degradations.current() == ["tracker: fix_links_unread (TrackerUnavailable)"]
+        assert not h._RECENT
+        monkeypatch.setattr(src.TrackerSource, "fix_prs_of_issues", none)
+        degradations.begin()
+        await h._with_links(out, ORG, PUB, None, None, "code-a", title)
+        assert degradations.current() == [] and len(h._RECENT) == 1
+    finally:
+        h._RECENT.clear()
+
+
+@pytest.mark.asyncio
 async def test_the_search_legs_budget_has_no_room_for_the_pr_search(monkeypatch) -> None:
     from unittest.mock import AsyncMock
 
@@ -499,7 +532,10 @@ async def test_the_mirror_names_the_first_release_and_corrects_the_trackers_esti
     unreleased = {"number": 2, "links": [{"number": 3, "state": "merged"}]}
     broken = {"number": 5, "links": [{"number": 4, "state": "merged"}], "fixed_in": "26.1"}
     bare = {"number": 6}
+    degradations.begin()
     await dl.release_of_merges(ORG, "code-clickhouse", [near_cut, unreleased, broken, bare])
+    # the release a failed read left unread is the tracker's estimate, and says so
+    assert degradations.current() == ["git_mirror: fix_release_unread (GitError)"]
     assert near_cut["fixed_in"] == "26.7" and near_cut["fixed_in_source"] == "release_tag"
     assert "fixed_in" not in unreleased and unreleased["fixed_in_source"] == "not_released"
     assert broken["fixed_in"] == "26.1" and broken["fixed_in_source"] == "tracker"

@@ -25,11 +25,13 @@ class _Repo:
         return {}
 
     # The same pass publishes the coverage row
-    async def refresh_coverage(self, org: str, ns: str, **_: Any) -> tuple[dict[str, Any], None]:
+    async def refresh_coverage(
+        self, org: str, ns: str, **_: Any
+    ) -> tuple[dict[str, Any], None, None]:
         self.calls.append(("coverage", ns))
         if self.fail:
             raise RuntimeError("ch down")
-        return {}, None
+        return {}, None, None
 
 
 def _plan(repo: _Repo, commits: int, **kw: Any) -> ingest_budget.RepoPass:

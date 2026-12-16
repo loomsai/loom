@@ -14,7 +14,7 @@ This pass heals the gauge instead of only reading it:
      row is not live (same ANTI JOIN shape as the probe), older than the
      grace period so an in-flight write is never mistaken for a deletion;
   2. re-emit those identities' embedding rows with `tombstoned_at` set
-     (`memory_repo.reemit_embedding_rows_for_keys`: one keyed read and one
+     (`memory_repo.reemit_embedding_rows_for_keys`: keyed reads and one
      insert per 500 identities; a new RMT version, every column carried, so
      the ReplacingMergeTree collapses onto a tombstone, which a read under
      FINAL sees instead of the vector);
@@ -119,11 +119,11 @@ def verified_drift_sql() -> str:
 
 
 async def _heal_verified_drift(
-    ch: _CHClient, result: OrphanReconcileResult, *, version: int, grace: int, limit: int
+    ch: _CHClient, result: OrphanReconcileResult, *, version: int, limit: int
 ) -> None:
     import server.memory.store as memory_repo
 
-    cutoff = max(0, version - grace * 1_000_000_000)
+    cutoff = memory_repo.in_flight_cutoff(version)
     try:
         rows = await ch.query_all(verified_drift_sql(), params={"cutoff": cutoff, "limit": limit})
         items = [
@@ -172,8 +172,8 @@ async def run_pass(ch: _CHClient | None = None) -> OrphanReconcileResult:
             return result
         result.orphans_seen = len(rows)
 
-        # One keyed FINAL read and one committed insert per 500 identities
-        # (`reemit_embedding_rows_for_keys`), not one of each per identity.
+        # Keyed FINAL reads and one committed insert per 500 identities
+        # (`reemit_embedding_rows_for_keys`), not a read and an insert per identity.
         keys = [memory_repo.identity_key(r) for r in rows]
         by_ns: dict[tuple[str, str], list[memory_repo.IdentityKey]] = defaultdict(list)
         try:
@@ -197,7 +197,7 @@ async def run_pass(ch: _CHClient | None = None) -> OrphanReconcileResult:
             except Exception as e:  # noqa: BLE001 — one namespace's failure never stops the rest
                 result.errors.append(f"entity_vectors {ns}: {e}")
 
-        await _heal_verified_drift(ch, result, version=version, grace=grace, limit=limit)
+        await _heal_verified_drift(ch, result, version=version, limit=limit)
 
         if result.orphans_seen:
             log.info(

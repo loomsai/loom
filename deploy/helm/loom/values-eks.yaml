@@ -80,16 +80,33 @@ cache:
     storageClassName: gp3
     # A gp3 class with volumeBindingMode WaitForFirstConsumer, so each volume is
     # made in its pod's zone. Full bare clones of every indexed repository plus
-    # the Go module cache.
+    # the Go module cache. Past what fits here (the workers claims below hold 1Ti),
+    # set cache.cloneMirrors false so only the workers pods clone
+    # (docs/operations/kubernetes.md#cache-and-git-mirrors).
     size: 50Gi
 
+# Two workers pods, the leader and a warm standby, sized for every compiler tier at once
+# (Python 16 GiB, TypeScript 8, Go and C++ jobs, the workers process): requests equal to
+# limits make them Guaranteed, so the server runs at OOM score -997 and a repository job at
+# 1000 is killed first. Each node needs 13 allocatable CPUs and 64 GiB free per pod.
 workers:
   enabled: true
-  cache:
-    ephemeral:
-      # Mirrors, a checkout and build tree per compiler tier, the Go module
-      # cache: about 30 GiB per ClickHouse-sized C++ entry on top of its mirror.
-      size: 200Gi
+  replicaCount: 2
+  resources:
+    requests:
+      cpu: "13"
+      memory: 64Gi
+    limits:
+      cpu: "13"
+      memory: 64Gi
+  claim:
+    # The mirrors of about 1,000 entries (0.5 TB) plus a checkout and build tree per
+    # compiler tier, about 30 GiB for a ClickHouse-sized C++ entry. The gp3 class binds
+    # WaitForFirstConsumer, so each claim is made in its pod's zone; it needs
+    # allowVolumeExpansion: true, so a claim grows through its PVC, and reclaimPolicy:
+    # Delete, so a deleted claim's disk goes with it.
+    storageClassName: gp3
+    size: 1Ti
 
 networkPolicy:
   enabled: true

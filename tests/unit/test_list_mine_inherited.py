@@ -244,3 +244,28 @@ async def test_an_unreadable_restricted_set_lists_nothing_inherited(wired, monke
     rows = {r.namespace: r for r in out.rows}
     assert set(rows) == {"code-private"}
     assert rows["code-private"].inherited is False
+
+
+@pytest.mark.asyncio
+async def test_a_claim_lists_no_namespace_of_another_org(wired, monkeypatch) -> None:
+    """A claim names namespaces of the token's own org: in another org a platform admin
+    lists only its grants there, never a namespace sharing a claimed name."""
+    from server.identity.api.models import NamespaceListMineInput
+
+    fake = _FakeCH([], None)
+    admin = AuthInfo(
+        subject="jdoe",
+        org=ORG,
+        namespaces=("jdoe",),
+        roles=(Role.PLATFORM_ADMIN,),
+        is_service_account=False,
+    )
+    _install(monkeypatch, fake, admin)
+    mine = await membership.handle_namespace_list_mine(
+        NamespaceListMineInput(org=ORG, subject="jdoe")
+    )
+    assert [(r.namespace, r.role) for r in mine.rows] == [("jdoe", "jwt")]
+    other = await membership.handle_namespace_list_mine(
+        NamespaceListMineInput(org="other", subject="jdoe")
+    )
+    assert other.rows == []

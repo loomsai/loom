@@ -1,0 +1,595 @@
+{
+  "doc": "Native memory beside Loom, read by lib/native-memory.mjs (tests/native-memory.test.mjs) and server/cli/native_memory.py (tests/unit/test_native_memory.py). Each case builds `files` (an object is written as JSON) and `dirs` under a temporary home, starts in `start` (default work/acme, made; \"\" is the home directory) with `env` and the managed settings directory at <home>/managed. `{home}`, `{start}`, `{slug}` (the start's project folder name) and `{slug200}` (its first 200 characters) are filled in. `expect_node` replaces `expect` keys for the plugin. `notice` is the person's notice at a first session start (the plugin only).",
+  "cases": [
+    {
+      "name": "claude_default_two_notes",
+      "doc": "On by default; MEMORY.md and hidden files are not notes.",
+      "files": {
+        ".claude/projects/{slug}/memory/build_flags.md": "x",
+        ".claude/projects/{slug}/memory/deploy.md": "x",
+        ".claude/projects/{slug}/memory/MEMORY.md": "- index",
+        ".claude/projects/{slug}/memory/.draft.md": "x"
+      },
+      "expect": {
+        "known": true,
+        "enabled": true,
+        "decided_kind": "default",
+        "decided_label": "default",
+        "dir": "~/.claude/projects/{slug}/memory",
+        "count": 2,
+        "line": "Claude Code auto memory is on for this project: 2 notes in ~/.claude/projects/{slug}/memory (decided by default); Loom works beside it",
+        "notice": "Loom: Claude Code auto memory keeps 2 notes for this project beside Loom. To switch it off, set \"autoMemoryEnabled\": false in ~/.claude/settings.json. How-to: https://loom.clickhouse.com/docs/guides/use-loom-with-native-memory"
+      }
+    },
+    {
+      "name": "claude_on_no_notes",
+      "dirs": [".claude"],
+      "expect": {
+        "known": true,
+        "enabled": true,
+        "decided_kind": "default",
+        "decided_label": "default",
+        "dir": "~/.claude/projects/{slug}/memory",
+        "count": 0,
+        "line": "Claude Code auto memory is on for this project, with no notes yet (decided by default)",
+        "notice": null
+      }
+    },
+    {
+      "name": "claude_off_in_user_settings",
+      "files": {
+        ".claude/settings.json": {
+          "autoMemoryEnabled": false
+        },
+        ".claude/projects/{slug}/memory/a.md": "x"
+      },
+      "expect": {
+        "known": true,
+        "enabled": false,
+        "decided_kind": "file",
+        "decided_label": "~/.claude/settings.json",
+        "dir": "~/.claude/projects/{slug}/memory",
+        "count": 1,
+        "line": "Claude Code auto memory is off for this project (decided by ~/.claude/settings.json)",
+        "notice": null
+      }
+    },
+    {
+      "name": "claude_local_settings_win",
+      "files": {
+        ".claude/settings.json": {
+          "autoMemoryEnabled": false
+        },
+        "work/acme/.claude/settings.local.json": {
+          "autoMemoryEnabled": true
+        },
+        ".claude/projects/{slug}/memory/a.md": "x"
+      },
+      "expect": {
+        "known": true,
+        "enabled": true,
+        "decided_kind": "file",
+        "decided_label": "~/work/acme/.claude/settings.local.json",
+        "dir": "~/.claude/projects/{slug}/memory",
+        "count": 1,
+        "line": "Claude Code auto memory is on for this project: 1 note in ~/.claude/projects/{slug}/memory (decided by ~/work/acme/.claude/settings.local.json); Loom works beside it",
+        "notice": "Loom: Claude Code auto memory keeps 1 note for this project beside Loom. To switch it off, set \"autoMemoryEnabled\": false in ~/work/acme/.claude/settings.local.json. How-to: https://loom.clickhouse.com/docs/guides/use-loom-with-native-memory"
+      }
+    },
+    {
+      "name": "claude_shared_project_settings_on",
+      "doc": "The project's shared settings.json decides; the notice names its settings.local.json, where a person overrides it without changing the committed file.",
+      "files": {
+        ".claude/settings.json": {
+          "autoMemoryEnabled": false
+        },
+        "work/acme/.claude/settings.json": {
+          "autoMemoryEnabled": true
+        },
+        ".claude/projects/{slug}/memory/a.md": "x"
+      },
+      "expect": {
+        "known": true,
+        "enabled": true,
+        "decided_kind": "file",
+        "decided_label": "~/work/acme/.claude/settings.json",
+        "dir": "~/.claude/projects/{slug}/memory",
+        "count": 1,
+        "line": "Claude Code auto memory is on for this project: 1 note in ~/.claude/projects/{slug}/memory (decided by ~/work/acme/.claude/settings.json); Loom works beside it",
+        "notice": "Loom: Claude Code auto memory keeps 1 note for this project beside Loom. To switch it off, set \"autoMemoryEnabled\": false in ~/work/acme/.claude/settings.local.json. How-to: https://loom.clickhouse.com/docs/guides/use-loom-with-native-memory"
+      }
+    },
+    {
+      "name": "claude_shared_project_env_on",
+      "doc": "An env block in the project's shared settings.json decides; the notice names its settings.local.json, whose env block applies after it.",
+      "files": {
+        ".claude/settings.json": {
+          "autoMemoryEnabled": false
+        },
+        "work/acme/.claude/settings.json": {
+          "env": {
+            "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "0"
+          }
+        },
+        ".claude/projects/{slug}/memory/a.md": "x"
+      },
+      "expect": {
+        "known": true,
+        "enabled": true,
+        "decided_kind": "env",
+        "decided_label": "CLAUDE_CODE_DISABLE_AUTO_MEMORY=0 under env in ~/work/acme/.claude/settings.json",
+        "dir": "~/.claude/projects/{slug}/memory",
+        "count": 1,
+        "line": "Claude Code auto memory is on for this project: 1 note in ~/.claude/projects/{slug}/memory (decided by CLAUDE_CODE_DISABLE_AUTO_MEMORY=0 under env in ~/work/acme/.claude/settings.json); Loom works beside it",
+        "notice": "Loom: Claude Code auto memory keeps 1 note for this project beside Loom. To switch it off, set CLAUDE_CODE_DISABLE_AUTO_MEMORY to \"1\" under env in ~/work/acme/.claude/settings.local.json. How-to: https://loom.clickhouse.com/docs/guides/use-loom-with-native-memory"
+      }
+    },
+    {
+      "name": "claude_managed_on",
+      "files": {
+        ".claude/settings.json": {
+          "autoMemoryEnabled": false
+        },
+        "managed/managed-settings.json": {
+          "autoMemoryEnabled": true
+        },
+        ".claude/projects/{slug}/memory/a.md": "x"
+      },
+      "expect": {
+        "known": true,
+        "enabled": true,
+        "decided_kind": "managed",
+        "decided_label": "managed settings",
+        "dir": "~/.claude/projects/{slug}/memory",
+        "count": 1,
+        "line": "Claude Code auto memory is on for this project: 1 note in ~/.claude/projects/{slug}/memory (decided by managed settings); Loom works beside it",
+        "notice": "Loom: Claude Code auto memory keeps 1 note for this project beside Loom. Managed settings turn it on; whoever manages this machine can switch it off. How-to: https://loom.clickhouse.com/docs/guides/use-loom-with-native-memory"
+      }
+    },
+    {
+      "name": "env_zero_in_shell",
+      "doc": "0 forces auto memory on over every file; the notice says to set 1, never to unset it.",
+      "files": {
+        ".claude/settings.json": {
+          "autoMemoryEnabled": false
+        },
+        ".claude/projects/{slug}/memory/a.md": "x",
+        ".claude/projects/{slug}/memory/b.md": "x"
+      },
+      "env": {
+        "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "0"
+      },
+      "expect": {
+        "known": true,
+        "enabled": true,
+        "decided_kind": "env",
+        "decided_label": "CLAUDE_CODE_DISABLE_AUTO_MEMORY=0",
+        "dir": "~/.claude/projects/{slug}/memory",
+        "count": 2,
+        "line": "Claude Code auto memory is on for this project: 2 notes in ~/.claude/projects/{slug}/memory (decided by CLAUDE_CODE_DISABLE_AUTO_MEMORY=0); Loom works beside it",
+        "notice": "Loom: Claude Code auto memory keeps 2 notes for this project beside Loom. To switch it off, set CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 (now 0). How-to: https://loom.clickhouse.com/docs/guides/use-loom-with-native-memory"
+      }
+    },
+    {
+      "name": "env_false_in_settings_env",
+      "files": {
+        ".claude/settings.json": {
+          "env": {
+            "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "false"
+          }
+        },
+        "work/acme/.claude/settings.local.json": {
+          "autoMemoryEnabled": false
+        },
+        ".claude/projects/{slug}/memory/a.md": "x",
+        ".claude/projects/{slug}/memory/b.md": "x"
+      },
+      "expect": {
+        "known": true,
+        "enabled": true,
+        "decided_kind": "env",
+        "decided_label": "CLAUDE_CODE_DISABLE_AUTO_MEMORY=false under env in ~/.claude/settings.json",
+        "dir": "~/.claude/projects/{slug}/memory",
+        "count": 2,
+        "line": "Claude Code auto memory is on for this project: 2 notes in ~/.claude/projects/{slug}/memory (decided by CLAUDE_CODE_DISABLE_AUTO_MEMORY=false under env in ~/.claude/settings.json); Loom works beside it",
+        "notice": "Loom: Claude Code auto memory keeps 2 notes for this project beside Loom. To switch it off, set CLAUDE_CODE_DISABLE_AUTO_MEMORY to \"1\" under env in ~/.claude/settings.json. How-to: https://loom.clickhouse.com/docs/guides/use-loom-with-native-memory"
+      }
+    },
+    {
+      "name": "env_false_in_env_and_settings_env",
+      "doc": "Claude Code copies a settings env block into its hooks' environment: the block, not the shell, decides.",
+      "files": {
+        ".claude/settings.json": {
+          "env": {
+            "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "false"
+          }
+        },
+        ".claude/projects/{slug}/memory/a.md": "x",
+        ".claude/projects/{slug}/memory/b.md": "x"
+      },
+      "env": {
+        "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "false"
+      },
+      "expect": {
+        "known": true,
+        "enabled": true,
+        "decided_kind": "env",
+        "decided_label": "CLAUDE_CODE_DISABLE_AUTO_MEMORY=false under env in ~/.claude/settings.json",
+        "dir": "~/.claude/projects/{slug}/memory",
+        "count": 2,
+        "line": "Claude Code auto memory is on for this project: 2 notes in ~/.claude/projects/{slug}/memory (decided by CLAUDE_CODE_DISABLE_AUTO_MEMORY=false under env in ~/.claude/settings.json); Loom works beside it",
+        "notice": "Loom: Claude Code auto memory keeps 2 notes for this project beside Loom. To switch it off, set CLAUDE_CODE_DISABLE_AUTO_MEMORY to \"1\" under env in ~/.claude/settings.json. How-to: https://loom.clickhouse.com/docs/guides/use-loom-with-native-memory"
+      }
+    },
+    {
+      "name": "env_one_in_shell_turns_off",
+      "files": {
+        ".claude/projects/{slug}/memory/a.md": "x"
+      },
+      "env": {
+        "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"
+      },
+      "expect": {
+        "known": true,
+        "enabled": false,
+        "decided_kind": "env",
+        "decided_label": "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1",
+        "dir": "~/.claude/projects/{slug}/memory",
+        "count": 1,
+        "line": "Claude Code auto memory is off for this project (decided by CLAUDE_CODE_DISABLE_AUTO_MEMORY=1)",
+        "notice": null
+      }
+    },
+    {
+      "name": "env_yes_in_shell",
+      "doc": "Claude Code reads yes and on as true, so they turn auto memory off.",
+      "files": {
+        ".claude/projects/{slug}/memory/a.md": "x"
+      },
+      "env": {
+        "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "yes"
+      },
+      "expect": {
+        "known": true,
+        "enabled": false,
+        "decided_kind": "env",
+        "decided_label": "CLAUDE_CODE_DISABLE_AUTO_MEMORY=yes",
+        "dir": "~/.claude/projects/{slug}/memory",
+        "count": 1,
+        "line": "Claude Code auto memory is off for this project (decided by CLAUDE_CODE_DISABLE_AUTO_MEMORY=yes)",
+        "notice": null
+      }
+    },
+    {
+      "name": "env_off_in_settings_env",
+      "doc": "Claude Code reads no and off as false, so they force auto memory on.",
+      "files": {
+        ".claude/settings.json": {
+          "autoMemoryEnabled": false,
+          "env": {
+            "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "off"
+          }
+        },
+        ".claude/projects/{slug}/memory/a.md": "x"
+      },
+      "expect": {
+        "known": true,
+        "enabled": true,
+        "decided_kind": "env",
+        "decided_label": "CLAUDE_CODE_DISABLE_AUTO_MEMORY=off under env in ~/.claude/settings.json",
+        "dir": "~/.claude/projects/{slug}/memory",
+        "count": 1,
+        "line": "Claude Code auto memory is on for this project: 1 note in ~/.claude/projects/{slug}/memory (decided by CLAUDE_CODE_DISABLE_AUTO_MEMORY=off under env in ~/.claude/settings.json); Loom works beside it",
+        "notice": "Loom: Claude Code auto memory keeps 1 note for this project beside Loom. To switch it off, set CLAUDE_CODE_DISABLE_AUTO_MEMORY to \"1\" under env in ~/.claude/settings.json. How-to: https://loom.clickhouse.com/docs/guides/use-loom-with-native-memory"
+      }
+    },
+    {
+      "name": "custom_dir_in_user_settings",
+      "files": {
+        ".claude/settings.json": {
+          "autoMemoryDirectory": "~/notes/mem"
+        },
+        "notes/mem/a.md": "x"
+      },
+      "expect": {
+        "known": true,
+        "enabled": true,
+        "decided_kind": "default",
+        "decided_label": "default",
+        "dir": "~/notes/mem",
+        "count": 1,
+        "line": "Claude Code auto memory is on for this project: 1 note in ~/notes/mem (decided by default); Loom works beside it",
+        "notice": "Loom: Claude Code auto memory keeps 1 note for this project beside Loom. To switch it off, set \"autoMemoryEnabled\": false in ~/.claude/settings.json. How-to: https://loom.clickhouse.com/docs/guides/use-loom-with-native-memory"
+      }
+    },
+    {
+      "name": "custom_dir_started_in_home",
+      "doc": "Started in the home directory, the project's settings.json is the user's own, whose autoMemoryDirectory applies.",
+      "start": "",
+      "files": {
+        ".claude/settings.json": {
+          "autoMemoryDirectory": "~/notes/mem"
+        },
+        "notes/mem/a.md": "x"
+      },
+      "expect": {
+        "known": true,
+        "enabled": true,
+        "decided_kind": "default",
+        "decided_label": "default",
+        "dir": "~/notes/mem",
+        "count": 1,
+        "line": "Claude Code auto memory is on for this project: 1 note in ~/notes/mem (decided by default); Loom works beside it",
+        "notice": "Loom: Claude Code auto memory keeps 1 note for this project beside Loom. To switch it off, set \"autoMemoryEnabled\": false in ~/.claude/settings.json. How-to: https://loom.clickhouse.com/docs/guides/use-loom-with-native-memory"
+      }
+    },
+    {
+      "name": "shared_project_dir_ignored",
+      "doc": "Claude Code does not take autoMemoryDirectory from a project's shared settings.json.",
+      "files": {
+        "work/acme/.claude/settings.json": {
+          "autoMemoryDirectory": "~/elsewhere"
+        },
+        "elsewhere/a.md": "x"
+      },
+      "expect": {
+        "known": true,
+        "enabled": true,
+        "decided_kind": "default",
+        "decided_label": "default",
+        "dir": "~/.claude/projects/{slug}/memory",
+        "count": 0,
+        "line": "Claude Code auto memory is on for this project, with no notes yet (decided by default)",
+        "notice": null
+      }
+    },
+    {
+      "name": "config_dir",
+      "files": {
+        "cfg/settings.json": {},
+        "cfg/projects/{slug}/memory/a.md": "x"
+      },
+      "env": {
+        "CLAUDE_CONFIG_DIR": "{home}/cfg"
+      },
+      "expect": {
+        "known": true,
+        "enabled": true,
+        "decided_kind": "default",
+        "decided_label": "default",
+        "dir": "~/cfg/projects/{slug}/memory",
+        "count": 1,
+        "line": "Claude Code auto memory is on for this project: 1 note in ~/cfg/projects/{slug}/memory (decided by default); Loom works beside it",
+        "notice": "Loom: Claude Code auto memory keeps 1 note for this project beside Loom. To switch it off, set \"autoMemoryEnabled\": false in ~/cfg/settings.json. How-to: https://loom.clickhouse.com/docs/guides/use-loom-with-native-memory"
+      }
+    },
+    {
+      "name": "dir_name_env",
+      "files": {
+        "cfg/projects/acme-1/memory/a.md": "x"
+      },
+      "env": {
+        "CLAUDE_CONFIG_DIR": "{home}/cfg",
+        "CLAUDE_CODE_PROJECT_DIR_NAME": "acme-1"
+      },
+      "expect": {
+        "known": true,
+        "enabled": true,
+        "decided_kind": "default",
+        "decided_label": "default",
+        "dir": "~/cfg/projects/acme-1/memory",
+        "count": 1,
+        "line": "Claude Code auto memory is on for this project: 1 note in ~/cfg/projects/acme-1/memory (decided by default); Loom works beside it",
+        "notice": "Loom: Claude Code auto memory keeps 1 note for this project beside Loom. To switch it off, set \"autoMemoryEnabled\": false in ~/cfg/settings.json. How-to: https://loom.clickhouse.com/docs/guides/use-loom-with-native-memory"
+      }
+    },
+    {
+      "name": "long_slug_one_folder",
+      "start": "work/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "files": {
+        ".claude/projects/{slug200}-k3x/memory/a.md": "x"
+      },
+      "expect": {
+        "known": true,
+        "enabled": true,
+        "decided_kind": "default",
+        "decided_label": "default",
+        "dir": "~/.claude/projects/{slug200}-k3x/memory",
+        "count": 1,
+        "line": "Claude Code auto memory is on for this project: 1 note in ~/.claude/projects/{slug200}-k3x/memory (decided by default); Loom works beside it",
+        "notice": "Loom: Claude Code auto memory keeps 1 note for this project beside Loom. To switch it off, set \"autoMemoryEnabled\": false in ~/.claude/settings.json. How-to: https://loom.clickhouse.com/docs/guides/use-loom-with-native-memory"
+      }
+    },
+    {
+      "name": "long_slug_no_folder",
+      "start": "work/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "dirs": [".claude/projects/{slug200}-k3x", ".claude/projects/{slug200}-p9q"],
+      "doc": "Two folders share the cut name: which one is this project's cannot be told.",
+      "expect": {
+        "known": false,
+        "enabled": true,
+        "decided_kind": "default",
+        "decided_label": "default",
+        "dir": "",
+        "count": 0,
+        "line": "Claude Code auto memory is on, but its folder for this project was not found (decided by default)",
+        "notice": null
+      }
+    },
+    {
+      "name": "both_keeps_start_quiet",
+      "files": {
+        ".claude/projects/{slug}/memory/a.md": "x"
+      },
+      "env": {
+        "LOOM_NATIVE_MEMORY": "Both"
+      },
+      "expect": {
+        "known": true,
+        "enabled": true,
+        "decided_kind": "default",
+        "decided_label": "default",
+        "dir": "~/.claude/projects/{slug}/memory",
+        "count": 1,
+        "line": "Claude Code auto memory is on for this project: 1 note in ~/.claude/projects/{slug}/memory (decided by default); Loom works beside it; native_memory=both keeps session start quiet about it",
+        "notice": null
+      }
+    },
+    {
+      "name": "codex_on_v2",
+      "client": "codex",
+      "files": {
+        ".codex/config.toml": "[features]\nmemories = true # on\n",
+        ".codex/memories_v2/rollout_summaries/r1.md": "x",
+        ".codex/memories_v2/rollout_summaries/r2.md": "x",
+        ".codex/memories_v2/memory_summary.md": "v1"
+      },
+      "expect": {
+        "known": true,
+        "enabled": true,
+        "decided_kind": "file",
+        "decided_label": "~/.codex/config.toml",
+        "dir": "~/.codex/memories_v2",
+        "count": 2,
+        "line": "Codex memories are on for all projects: 2 summaries in ~/.codex/memories_v2 (decided by ~/.codex/config.toml); Loom works beside them",
+        "notice": "Loom: Codex memories keep 2 summaries (all projects) beside Loom. To switch it off, set memories = false under [features] in ~/.codex/config.toml. How-to: https://loom.clickhouse.com/docs/guides/use-loom-with-native-memory"
+      }
+    },
+    {
+      "name": "codex_default_off",
+      "client": "codex",
+      "dirs": [".codex"],
+      "expect": {
+        "known": true,
+        "enabled": false,
+        "decided_kind": "default",
+        "decided_label": "default",
+        "dir": "~/.codex/memories_v2",
+        "count": 0,
+        "line": "Codex memories are off (decided by default)",
+        "notice": null
+      }
+    },
+    {
+      "name": "codex_v1_when_its_folder_exists",
+      "client": "codex",
+      "files": {
+        ".codex/config.toml": "features.memories = true\n",
+        ".codex/memories/rollout_summaries/r1.md": "x"
+      },
+      "expect": {
+        "known": true,
+        "enabled": true,
+        "decided_kind": "file",
+        "decided_label": "~/.codex/config.toml",
+        "dir": "~/.codex/memories",
+        "count": 1,
+        "line": "Codex memories are on for all projects: 1 summary in ~/.codex/memories (decided by ~/.codex/config.toml); Loom works beside them",
+        "notice": "Loom: Codex memories keep 1 summary (all projects) beside Loom. To switch it off, set memories = false under [features] in ~/.codex/config.toml. How-to: https://loom.clickhouse.com/docs/guides/use-loom-with-native-memory"
+      }
+    },
+    {
+      "name": "codex_use_memories_false",
+      "client": "codex",
+      "files": {
+        ".codex/config.toml": "[features]\nmemories = true\n\n[memories]\nuse_memories = false\n",
+        ".codex/memories_v2/rollout_summaries/r1.md": "x"
+      },
+      "expect": {
+        "known": true,
+        "enabled": false,
+        "decided_kind": "file",
+        "decided_label": "~/.codex/config.toml",
+        "dir": "~/.codex/memories_v2",
+        "count": 1,
+        "line": "Codex memories are off (decided by ~/.codex/config.toml)",
+        "notice": null
+      }
+    },
+    {
+      "name": "codex_inline_table",
+      "client": "codex",
+      "doc": "The plugin's reader takes no inline table: it says nothing rather than guess.",
+      "files": {
+        ".codex/config.toml": "features = { memories = true }\n",
+        ".codex/memories_v2/rollout_summaries/r1.md": "x"
+      },
+      "expect": {
+        "known": true,
+        "enabled": true,
+        "decided_kind": "file",
+        "decided_label": "~/.codex/config.toml",
+        "dir": "~/.codex/memories_v2",
+        "count": 1,
+        "line": "Codex memories are on for all projects: 1 summary in ~/.codex/memories_v2 (decided by ~/.codex/config.toml); Loom works beside them",
+        "notice": null
+      },
+      "expect_node": {
+        "known": false,
+        "enabled": false,
+        "decided_kind": "default",
+        "decided_label": "default",
+        "dir": "",
+        "count": 0,
+        "line": "",
+        "notice": null
+      }
+    },
+    {
+      "name": "codex_array_across_lines",
+      "client": "codex",
+      "files": {
+        ".codex/config.toml": "notify = [\n  \"say\",\n  \"[features]\",\n]\n\n[features]\nmemories = true\n",
+        ".codex/memories_v2/rollout_summaries/r1.md": "x"
+      },
+      "expect": {
+        "known": true,
+        "enabled": true,
+        "decided_kind": "file",
+        "decided_label": "~/.codex/config.toml",
+        "dir": "~/.codex/memories_v2",
+        "count": 1,
+        "line": "Codex memories are on for all projects: 1 summary in ~/.codex/memories_v2 (decided by ~/.codex/config.toml); Loom works beside them",
+        "notice": "Loom: Codex memories keep 1 summary (all projects) beside Loom. To switch it off, set memories = false under [features] in ~/.codex/config.toml. How-to: https://loom.clickhouse.com/docs/guides/use-loom-with-native-memory"
+      }
+    },
+    {
+      "name": "codex_trusted_project",
+      "client": "codex",
+      "files": {
+        ".codex/config.toml": "[projects.\"{start}\"]\ntrust_level = \"trusted\"\n",
+        "work/acme/.codex/config.toml": "[features]\nmemories = true\n",
+        ".codex/memories_v2/rollout_summaries/r1.md": "x"
+      },
+      "expect": {
+        "known": true,
+        "enabled": true,
+        "decided_kind": "file",
+        "decided_label": "~/work/acme/.codex/config.toml",
+        "dir": "~/.codex/memories_v2",
+        "count": 1,
+        "line": "Codex memories are on for all projects: 1 summary in ~/.codex/memories_v2 (decided by ~/work/acme/.codex/config.toml); Loom works beside them",
+        "notice": "Loom: Codex memories keep 1 summary (all projects) beside Loom. To switch it off, set memories = false under [features] in ~/work/acme/.codex/config.toml. How-to: https://loom.clickhouse.com/docs/guides/use-loom-with-native-memory"
+      }
+    },
+    {
+      "name": "codex_untrusted_project_ignored",
+      "client": "codex",
+      "files": {
+        ".codex/config.toml": "[projects.\"{start}\"]\ntrust_level = \"untrusted\"\n",
+        "work/acme/.codex/config.toml": "[features]\nmemories = true\n",
+        ".codex/memories_v2/rollout_summaries/r1.md": "x"
+      },
+      "expect": {
+        "known": true,
+        "enabled": false,
+        "decided_kind": "default",
+        "decided_label": "default",
+        "dir": "~/.codex/memories_v2",
+        "count": 1,
+        "line": "Codex memories are off (decided by default)",
+        "notice": null
+      }
+    }
+  ]
+}

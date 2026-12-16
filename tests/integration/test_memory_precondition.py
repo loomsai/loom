@@ -22,7 +22,9 @@ import asyncio
 import sys
 import uuid
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -32,7 +34,7 @@ sys.path.insert(0, str(ROOT / "sdk" / "python"))
 sys.path.insert(0, str(ROOT))
 
 
-from tests.integration._resources import unique_org  # noqa: E402
+from tests.integration._resources import past_rate_limit, unique_org  # noqa: E402
 
 ORG = unique_org("precondition")
 
@@ -260,3 +262,91 @@ async def test_absent_set_recreates_a_deleted_or_expired_key(
     assert final["found"] and final["value"] == {"metadata": {"fresh": True}}
     assert final["expires_at"] is None
     assert final["content_sha256"] == created.json()["content_sha256"]
+
+
+async def test_a_stale_hash_over_a_high_row_is_refused_without_its_hash(
+    conditional_client: httpx.AsyncClient,
+) -> None:
+    """Fails when a refused conditional write answers with the content hash of a row
+    graded `high`, or when the hash a read by key returns no longer passes the write."""
+    c = conditional_client
+    ident = {
+        "org": ORG,
+        "namespace": f"high-{uuid.uuid4().hex[:8]}",
+        "agent": "a",
+        "user_id": "u",
+        "session_id": "s",
+    }
+    key = {**ident, "memory_key": "resource"}
+    high = {"memory_type": "semantic", "sensitivity": "high"}
+    stale = "0" * 64
+
+    async def post(op: str, **body: Any) -> httpx.Response:
+        return await past_rate_limit(lambda: c.post(f"/v1/{op}", json=body))
+
+    written = await post("memory.set", **key, **high, value={"note": "first"})
+    assert written.status_code == 200, written.text
+    row = written.json()
+    sha = row["content_sha256"]
+    assert sha
+    scope = {"org": ORG, "namespace": ident["namespace"]}
+    ago = datetime.now(UTC).replace(microsecond=0) - timedelta(days=20)
+    span = {"valid_from": ago.isoformat(), "valid_to": (ago + timedelta(days=10)).isoformat()}
+    refused: dict[str, dict[str, Any]] = {
+        "memory.set": {**key, **high, "value": {"note": "second"}, "if_match_sha256": stale},
+        "memory.set absent": {
+            **key,
+            **high,
+            "value": {"note": "second"},
+            "if_match_sha256": "absent",
+        },
+        "memory.set dry_run": {
+            **key,
+            **high,
+            "value": {"note": "second"},
+            "if_match_sha256": "absent",
+            "dry_run": True,
+        },
+        "memory.update": {
+            **scope,
+            "memory_key": "resource",
+            "value": {"note": "second"},
+            "if_match_sha256": stale,
+        },
+        "memory.update_by_id": {
+            "org": ORG,
+            "memory_id": row["memory_id"],
+            "value": {"note": "second"},
+            "if_match_sha256": stale,
+        },
+        "memory.amend": {
+            **scope,
+            "memory_key": "resource",
+            "value": {"note": "earlier"},
+            **span,
+            "if_match_sha256": stale,
+        },
+        "memory.move": {
+            **ident,
+            "from_key": "resource",
+            "to_key": "renamed",
+            "if_match_sha256": stale,
+            "dry_run": True,
+        },
+    }
+    for case, body in refused.items():
+        r = await post(case.split()[0], **body)
+        assert r.status_code == 409, (case, r.text)
+        detail = r.json()["detail"]
+        assert detail["code"] == "PRECONDITION_FAILED", (case, detail)
+        assert detail["current_sha256"] == "", (case, detail)
+        assert sha not in r.text, case
+        assert "memory.get" in detail["message"], (case, detail)
+
+    read = (await post("memory.get", **key)).json()
+    assert read["found"] and read["value"] == {"note": "first"}
+    assert (read["version"], read["content_sha256"]) == (row["version"], sha)
+    retry = await post("memory.set", **key, **high, value={"note": "second"}, if_match_sha256=sha)
+    assert retry.status_code == 200, retry.text
+    final = (await post("memory.get", **key)).json()
+    assert final["value"] == {"note": "second"} and final["sensitivity"] == "high"

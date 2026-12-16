@@ -55,6 +55,9 @@ async def test_clickhouse_projection_uses_materialized_preview_at_exact_identity
     selected = statement.sql.split(" FROM ")[0]
     assert "content_preview" in selected
     assert "substring(content" not in selected and ", content," not in selected
+    # What `text_owner` reads, as an ordinary list row reads it.
+    assert "actor, toString(format) AS format, ingestion_id" in selected
+    assert "JSONExtractString(metadata, 'source_name') AS source_name" in selected
 
 
 async def test_missing_clickhouse_projection_never_fetches_full_content(world, monkeypatch):

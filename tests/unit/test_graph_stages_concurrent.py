@@ -62,6 +62,8 @@ async def test_identity_bounded_graph_reads_do_not_consult_namespace_evidence(
         input=NS(search_mode="graph", **bounds),
         llm_free=False,
         effective_entity_filter=["topic"],
+        entity_filter_by_ns={},
+        identity_by_ns={},
     )
     await ms._run_graph_stages(ctx)
     assert not hasattr(ctx, "query_triples")

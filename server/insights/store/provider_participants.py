@@ -63,6 +63,30 @@ _INSERTS = (
 CLUSTER_DOESNT_EXIST = 701
 
 
+# On chDB (`LOOM_STORAGE=chdb`) a statement carries no participant tag: the engine runs
+# in this process and no other process can open its directory, so every statement but
+# the engine's own refreshes of refreshable materialized views, which no participant
+# sends, is this process's. An exclusion, so a renamed client counts more, never 0.
+RUNNING_CHDB_SQL = (
+    "SELECT count() AS running FROM system.processes "
+    "WHERE initial_query_id != currentQueryID() "
+    "AND client_name != 'refreshable materialized view'"
+)
+
+
+def _statements(identity: UUID | str, *, inserts: bool = False) -> tuple[list[str], dict[str, str]]:
+    """The statements that count `identity`'s running queries, each tried when the one
+    before names a missing cluster, and their parameters. On chDB another participant's
+    are none: its engine stopped with its process."""
+    if settings.storage == "chdb":
+        if str(identity) != str(process_identity()):
+            return [], {}
+        return [RUNNING_CHDB_SQL + _INSERTS if inserts else RUNNING_CHDB_SQL], {}
+    local = RUNNING_LOCAL_SQL + _INSERTS if inserts else RUNNING_LOCAL_SQL
+    sqls = list(dict.fromkeys((running_sql(inserts=inserts), local)))
+    return sqls, {"tag": participant_tag(identity)}
+
+
 def running_sql(*, inserts: bool = False) -> str:
     cluster = settings.ch_cluster
     sql = (
@@ -138,18 +162,22 @@ async def record_retirement(proof: RetirementProof, *, ch: _CHClient | None = No
     """The sole retired-row writer, passed evidence from the guarded lifecycle."""
     if not isinstance(proof, RetirementProof) or not has_certificate(proof.host_proof):
         raise ValueError("Retirement requires verified process evidence")
+    row = {
+        "participant_id": proof.participant,
+        "transition_id": UUID(int=0),
+        "state": "retired",
+        "version": max(time_ns(), proof.after + 1, proof.version or 0),
+        "stale_after_s": 0,
+        "host_proof": proof.host_proof,
+    }
+    if not proof.evidence:
+        # Every other retirement writes the row it always wrote, so a schema without
+        # migration 218 still takes it.
+        await (ch or _default_client()).insert(TABLE, [row])
+        return
+    # The census is the whole proof of this retirement: never insert the row without it.
     await (ch or _default_client()).insert(
-        TABLE,
-        [
-            {
-                "participant_id": proof.participant,
-                "transition_id": UUID(int=0),
-                "state": "retired",
-                "version": max(time_ns(), proof.after + 1, proof.version or 0),
-                "stale_after_s": 0,
-                "host_proof": proof.host_proof,
-            }
-        ],
+        TABLE, [{**row, "exit_evidence": proof.evidence}], required_columns={"exit_evidence"}
     )
 
 
@@ -189,9 +217,10 @@ async def running_queries(
     """None when the count is unknown: the caller treats that as busy. `inserts`
     counts only its running inserts."""
     client = ch or _default_client()
-    params = {"tag": participant_tag(identity)}
-    local = RUNNING_LOCAL_SQL + _INSERTS if inserts else RUNNING_LOCAL_SQL
-    for sql in dict.fromkeys((running_sql(inserts=inserts), local)):
+    sqls, params = _statements(identity, inserts=inserts)
+    if not sqls:
+        return 0
+    for sql in sqls:
         try:
             row = await client.query_one(sql, params)
         except Exception as e:  # noqa: BLE001 — only a missing cluster asks the local server
@@ -200,29 +229,3 @@ async def running_queries(
             return None
         return int(row["running"]) if row is not None and type(row.get("running")) is int else None
     return None
-
-
-def running_queries_sync(ch: Any, identity: UUID | str) -> int | None:
-    """`running_queries` on a clickhouse-connect sync client (the Keeper lock's)."""
-    params = {"tag": participant_tag(identity)}
-    for sql in dict.fromkeys((running_sql(), RUNNING_LOCAL_SQL)):
-        try:
-            rows = ch.query(sql, parameters=params).result_rows
-        except Exception as e:  # noqa: BLE001 — only a missing cluster asks the local server
-            if error_code(e) == CLUSTER_DOESNT_EXIST:
-                continue
-            return None
-        return int(rows[0][0]) if len(rows) == 1 and type(rows[0][0]) is int else None
-    return None
-
-
-def participant_sync(ch: Any, identity: UUID | str) -> dict[str, Any] | None:
-    rows = ch.query(ONE_SQL, parameters={"id": str(identity)}, settings=SEQUENTIAL).result_rows
-    if not rows:
-        return None
-    state, version, expired = rows[0]
-    return {
-        "state": str(state),
-        "version": int(version),
-        "expired": bool(expired),
-    }

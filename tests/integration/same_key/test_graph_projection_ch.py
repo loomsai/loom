@@ -335,13 +335,11 @@ async def test_a_verdict_on_a_value_the_same_bulk_replaced_settles_nothing(
 ) -> None:
     # One bulk writes alice twice; only the first value is judged against Paris. The
     # row ends holding Rome, so neither it nor Paris may be flagged or retired.
-    from types import SimpleNamespace
-
     from server.memory.api.models_bulk import MemoryBulkSetInput
     from server.memory.api.models_crud import MemorySetInput
     from server.memory.app import after_write, bulk_set
     from server.memory.app.write import handle_memory_set
-    from server.memory.domain.conflicts import ConflictPeer
+    from server.memory.domain.conflicts import ConflictPeer, ConflictResult
 
     ids = {"org": org, "namespace": NS, "agent": "bot", "user_id": USER, "session_id": "s1"}
     paris = await handle_memory_set(
@@ -359,7 +357,7 @@ async def test_a_verdict_on_a_value_the_same_bulk_replaced_settles_nothing(
         session_id="s1",
         value="Bob likes Paris",
     )
-    judged = SimpleNamespace(verdict=verdict, peers=[peer], refined_peers=[peer])
+    judged = ConflictResult(verdict=verdict, peers=[peer], refined_peers=[peer])
 
     async def first_entry_judged(*a: Any, **k: Any) -> dict[int, Any]:
         return {0: judged}
@@ -387,8 +385,6 @@ async def test_a_refine_of_a_row_a_stale_merge_rewrote_retires_nothing(
     # into A, whose Berlin the first entry replaced, so it lands) and elaborates Jupiter
     # under C. C's refine was judged against B's old Jupiter: B now says Berlin, and
     # retiring it would lose the fact.
-    from types import SimpleNamespace
-
     from server.memory.api.models_bulk import MemoryBulkSetInput
     from server.memory.api.models_crud import MemorySetInput
     from server.memory.app import after_write, bulk_set
@@ -411,7 +407,7 @@ async def test_a_refine_of_a_row_a_stale_merge_rewrote_retires_nothing(
         value="Jupiter",
     )
     judged = {
-        1: SimpleNamespace(verdict="merge", existing_memory_id=a.memory_id, peers=[]),
+        1: ConflictResult(verdict="merge", peers=[], existing_memory_id=a.memory_id),
         2: ConflictResult(verdict="refines", peers=[jupiter], refined_peers=[jupiter]),
     }
 
@@ -1153,11 +1149,9 @@ async def test_a_replay_inserting_the_same_graph_rows_again_lands_them_once(ch, 
     assert got["n"] == 1
 
 
-async def test_a_replayed_insert_names_its_triples_as_the_write_resolved_them(
-    ch, org, monkeypatch
-) -> None:
-    # London's triple lands, its key links fail; London then resolves to another name.
-    # The replay must repair the London that landed, so Paris closes.
+async def test_a_replayed_insert_repairs_the_triples_it_landed(ch, org, monkeypatch) -> None:
+    # London's triple lands, its key links fail. The replay must repair the London that
+    # landed, so Paris closes.
     from server.core import ch as ch_mod
     from server.memory.app import projections
     from server.memory.app.projection_errors import (
@@ -1171,11 +1165,6 @@ async def test_a_replayed_insert_names_its_triples_as_the_write_resolved_them(
     _row, write, results = await _row_and_write(
         ch, org, "s2", "I live in London", [(*live, "london")], memory_key="k2"
     )
-    names: dict[str, str] = {}
-
-    async def resolve(input: Any, entity_texts: list[str], *, ch: Any) -> dict[str, str]:
-        return names
-
     client = ch_mod.get_client()
     insert, landed = client.insert, asyncio.Event()
 
@@ -1188,7 +1177,6 @@ async def test_a_replayed_insert_names_its_triples_as_the_write_resolved_them(
             landed.set()
         return out
 
-    monkeypatch.setattr(projections, "resolve_projection_entity_map", resolve)
     monkeypatch.setattr(client, "insert", links_fail)
     with pytest.raises(TriplesInsertFailed) as raised:
         await projections.write_entity_triples(write, results, ch=ch)
@@ -1201,7 +1189,6 @@ async def test_a_replayed_insert_names_its_triples_as_the_write_resolved_them(
         source_operation="memory.bulk_set",
     )
     failure = await _recorded_reconcile(ch, org, "entity_triples")
-    names["london"] = "london city"
     assert (await _retry_one(failure, ch)).resolved
     await _mutations_done(ch, org)
     assert await _open_cities(ch, org, {"london"}) == {"london"}
@@ -1247,7 +1234,7 @@ async def test_a_replay_that_inserted_never_inserts_again_after_a_failed_repair(
 
     monkeypatch.setattr(client, "insert", triples_fail)
     with pytest.raises(TriplesInsertFailed) as raised:
-        await projections.write_entity_triples(write, results, ch=ch, entity_map={})
+        await projections.write_entity_triples(write, results, ch=ch)
     monkeypatch.setattr(client, "insert", insert)
     await record_input_projection_failure(
         write,
@@ -1284,14 +1271,24 @@ async def test_a_replay_that_inserted_never_inserts_again_after_a_failed_repair(
     assert await list_projection_failures(org=org, ch=ch) == []
 
 
-@pytest.mark.parametrize(("copies", "want"), [(1, {"rome"}), (2, {"london", "rome"})])
+@pytest.mark.parametrize(
+    ("copies", "linked", "want"),
+    [(1, False, {"rome"}), (2, False, {"london", "rome"}), (1, True, {"london", "rome"})],
+)
 async def test_a_successor_is_judged_by_an_unredacted_copy_of_its_value(
-    ch, org, copies, want
+    ch, org, copies, linked, want, monkeypatch
 ) -> None:
+    # `linked`: the revision links the successor it carries at its new value, as this
+    # build does, so the row holds it whatever is redacted since. Without the link (a
+    # revision by a build that writes none) the replaced value's text judges the carry.
     from server.memory import store as M
     from server.memory.api.models_crud import MemoryUpdateByIdInput
+    from server.memory.app import triple_projections
     from server.memory.app.update import handle_memory_update_by_id
     from server.memory.store.redaction import redact_versions
+
+    async def no_links(*a: Any, **k: Any) -> None:
+        return None
 
     paris = await _stated(ch, org, "s1", "I currently live in Paris")
     london = await _stated(ch, org, "s2", "I currently live in London", extracted=False)
@@ -1300,9 +1297,12 @@ async def test_a_successor_is_judged_by_an_unredacted_copy_of_its_value(
     versions = [london] + [{**london, "version": M.next_version()} for _ in range(copies - 1)]
     await M.insert_memory_versions(versions[1:], ch=ch)
     value = "I currently live in London."
-    updated = await handle_memory_update_by_id(
-        MemoryUpdateByIdInput(org=org, memory_id=str(london["memory_id"]), value=value)
-    )
+    with monkeypatch.context() as unlinked:
+        if not linked:
+            unlinked.setattr(triple_projections, "link_rows", no_links)
+        updated = await handle_memory_update_by_id(
+            MemoryUpdateByIdInput(org=org, memory_id=str(london["memory_id"]), value=value)
+        )
     # The latest copy of the value the successor was written for is scrubbed; an
     # earlier copy, if any, still says it.
     when = datetime.now(UTC).replace(tzinfo=None)
@@ -1935,6 +1935,8 @@ async def test_a_late_projections_edge_ends_when_a_bulk_retired_its_row(
     monkeypatch.setattr(projections, "write_entity_edges", _london_held)
     monkeypatch.setattr(edge_repair, "_end_edges_of", _fails_once)
     monkeypatch.setattr(conflicts, "namespace_conflict_policy", _newest_wins)
+    # A bulk write reads the policy from the namespace row it reads once.
+    monkeypatch.setattr(conflicts, "policy_from", lambda _ns_row: "newest_wins")
     written = naive_utc_now()
     london = await handle_memory_set(
         MemorySetInput(
@@ -2532,13 +2534,19 @@ async def test_a_fallback_asks_only_the_rows_holding_the_value(ch, org, monkeypa
     from server.memory import store as M
     from server.memory.app import graph_undo
     from server.memory.app.projections import triple_row_link
+    from server.memory.domain.triples_follow_rows import SortKey
 
     london = await _london_undone_over_paris(ch, org, "live_in")
     paris = await _row_saying(ch, org, "I live in Paris")
     jazz = _row(org, "s3", "I like jazz", datetime(2026, 5, 1), memory_key="k3")
     await M.insert_memory_versions([jazz], ch=ch)
     old = triple_row_link(
-        org, NS, str(jazz["memory_id"]), "0" * 64, ("user", "live_in", "paris"), user_id=USER
+        org,
+        NS,
+        str(jazz["memory_id"]),
+        "0" * 64,
+        ("user", "live_in", "paris"),
+        key=SortKey.of(jazz),
     )
     await ch.insert("loom.entity_triple_rows", [old])
     reopen, asked = graph_undo.reopen_held_facts, []
@@ -2947,7 +2955,7 @@ async def test_a_batch_and_a_racing_writer_leave_one_current_value(ch, org, monk
         _BulkSetResult(memory_key=e.memory_key, version=1, memory_id="") for e in batch.entries
     ]
     await asyncio.gather(
-        projections.write_entity_triples(batch, results, ch=ch, entity_map={}),
+        projections.write_entity_triples(batch, results, ch=ch),
         _stated(
             ch,
             org,
@@ -3458,7 +3466,7 @@ async def test_triple_closes_of_long_names_go_a_parameter_at_a_time(ch, org) -> 
         ch, org=org, namespace=NS, closes=[c[:4] for c in closes], closed_at=closed_at
     )
     await projections.end_triples_now(ch, org=org, namespace=NS, triples=triples)
-    assert await graph_holders.live_holders(org, NS, triples, ch=ch) == {}
+    assert (await graph_holders.live_holders(org, NS, triples, ch=ch)).holders == {}
     await _mutations_done(ch, org)
     reopened = await ch.query_all(
         "SELECT count() AS n FROM loom.entity_triples WHERE org = {org:String}"

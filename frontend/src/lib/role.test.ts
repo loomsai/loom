@@ -1,9 +1,17 @@
 import { describe, expect, it } from "vitest";
 import type { MyNamespaceEntry, WhoAmI } from "../api";
-import { hasAdminClaim, hasOrgAdminClaim, hasPlatformAdminClaim, holdsAdminGrant, isNamespaceAdmin } from "./role";
+import {
+  hasAdminClaim,
+  hasOrgAdminClaim,
+  hasPlatformAdminClaim,
+  hasWriterClaim,
+  holdsAdminGrant,
+  isNamespaceAdmin,
+  wieldedRoles,
+} from "./role";
 import { canUpdateNamespace, restrictedMisses } from "./namespaceUpdate";
 
-// Who sees the Admin drawer and who may call /v1/admin/*.
+// Who sees the Admin drawer, and which claim each admin surface and /v1/admin/* route takes.
 
 const viewerJwt: WhoAmI = {
   authenticated: true,
@@ -15,6 +23,9 @@ const viewerJwt: WhoAmI = {
 const writerJwt: WhoAmI = { ...viewerJwt, roles: ["WRITER"] };
 const adminJwt: WhoAmI = { ...viewerJwt, roles: ["ADMIN"] };
 const platform: WhoAmI = { ...viewerJwt, roles: ["PLATFORM_ADMIN"] };
+// A scoped or delegated token, or a third-party client's session: it holds the role, and the
+// server counts it as writer (`wielded_roles`).
+const heldOnly: WhoAmI = { ...viewerJwt, roles: ["PLATFORM_ADMIN"], wielded_roles: ["WRITER"] };
 const authOff: WhoAmI = { authenticated: false };
 
 const row = (namespace: string, role: MyNamespaceEntry["role"], status?: "active" | "pending"): MyNamespaceEntry => ({
@@ -27,7 +38,7 @@ const row = (namespace: string, role: MyNamespaceEntry["role"], status?: "active
   is_new: false,
 });
 
-describe("hasAdminClaim (the /v1/admin/* gate)", () => {
+describe("hasAdminClaim (a flat ADMIN reaching registry ops on every namespace)", () => {
   it("is the JWT roles claim reaching ADMIN, case-insensitively", () => {
     expect(hasAdminClaim(adminJwt)).toBe(true);
     expect(hasAdminClaim(platform)).toBe(true);
@@ -62,7 +73,7 @@ describe("hasOrgAdminClaim (admin.users, ops.health, claim_release, org-wide aud
   });
 });
 
-describe("hasPlatformAdminClaim (Settings → Models & keys)", () => {
+describe("hasPlatformAdminClaim (/v1/admin/workers.status, /v1/admin/settings.*, Settings → Models & keys)", () => {
   it("is the JWT roles claim naming PLATFORM_ADMIN, case-insensitively", () => {
     expect(hasPlatformAdminClaim(platform)).toBe(true);
     expect(hasPlatformAdminClaim({ ...viewerJwt, roles: ["platform_admin"] })).toBe(true);
@@ -76,6 +87,31 @@ describe("hasPlatformAdminClaim (Settings → Models & keys)", () => {
 
   it("treats LOOM_AUTH_REQUIRED=false as the operator", () => {
     expect(hasPlatformAdminClaim(authOff)).toBe(true);
+  });
+});
+
+describe("a platform_admin the token does not wield (whoami's wielded_roles)", () => {
+  it("counts as writer in every claim check, as the server counts it", () => {
+    expect(wieldedRoles(heldOnly)).toEqual(["WRITER"]);
+    expect(hasPlatformAdminClaim(heldOnly)).toBe(false);
+    expect(hasOrgAdminClaim(heldOnly)).toBe(false);
+    expect(hasAdminClaim(heldOnly)).toBe(false);
+    expect(hasWriterClaim(heldOnly)).toBe(true);
+    expect(isNamespaceAdmin(heldOnly, [row("team-a", "writer")], "team-a")).toBe(false);
+    expect(isNamespaceAdmin(heldOnly, [row("team-a", "admin")], "team-a")).toBe(true);
+  });
+
+  it("goes by the field over the minted roles", () => {
+    expect(wieldedRoles({ ...platform, wielded_roles: ["PLATFORM_ADMIN"] })).toEqual(["PLATFORM_ADMIN"]);
+    expect(hasPlatformAdminClaim({ ...viewerJwt, roles: ["WRITER"], wielded_roles: ["PLATFORM_ADMIN"] })).toBe(true);
+  });
+
+  it("reads the roles as minted from an older replica's whoami, which has no field", () => {
+    expect(wieldedRoles(platform)).toEqual(["PLATFORM_ADMIN"]);
+    expect(wieldedRoles({ ...viewerJwt, roles: ["ORG_ADMIN", "VIEWER"] })).toEqual(["ORG_ADMIN", "VIEWER"]);
+    expect(wieldedRoles({})).toEqual([]);
+    expect(hasPlatformAdminClaim(platform)).toBe(true);
+    expect(hasOrgAdminClaim(platform)).toBe(true);
   });
 });
 

@@ -266,7 +266,7 @@ export function Bar({
           <span>walked:</span>
           {trail.map((t, i) => (
             <span key={`${t}-${i}`} className="inline-flex items-center gap-1">
-              {i > 0 && <span className="text-text-muted">›</span>}
+              {i > 0 && <Icon name="chevron-right" size="xs" aria-hidden="true" />}
               <button
                 type="button"
                 onClick={() => onWalk(t)}

@@ -85,6 +85,8 @@ class _CH:
         return [{"state_key": k, "value": v} for k, v in rows.items() if k in keys]
 
     async def query_one(self, sql: str, params: dict[str, Any]) -> dict[str, Any] | None:
+        if "max(version) + 1" in sql:  # `set_state` reads its version first
+            return {"v": 1}
         self.sql.append(sql)
         if "code_index_state" in sql:  # get_state
             v = self.state.get((params["org"], params["ns"]), {}).get(params["key"])
@@ -111,8 +113,11 @@ class _Repo(CodeRepo):
     async def include_edges(self, org: str, ns: str) -> list[tuple[str, str]]:
         return []
 
-    async def pr_file_pairs(self, org: str, ns: str) -> list[dict[str, Any]]:
+    async def pr_file_pairs(self, org: str, ns: str, *, limit: int) -> list[dict[str, Any]]:
         return []
+
+    async def live_test_pairs(self, org: str, ns: str, method: str) -> set[tuple[str, str]]:
+        return set()
 
     async def insert_rows(self, table: str, rows: list[dict[str, Any]]) -> None:
         self.inserted.append(table)
@@ -164,7 +169,7 @@ async def test_a_leg_that_found_no_tests_publishes_it_and_the_next_check_is_not_
     _set(repo, "code-ts", "git_head", HEAD)
     state = await repo.graph_stats_state("o", "code-ts")
     assert _due(state) == "test_map_empty"  # never ran: due
-    await cgs._run_repo("o", "code-ts", cgs.CodeGraphStatsResult())
+    await cgs._run_repo(_Cfg("code-ts"), cgs.CodeGraphStatsResult())
     assert "code_test_map" not in repo.inserted
     published = json.loads(repo.fake.state[("o", "code-ts")]["test_map_summary"])
     assert published == {"n": 0, "at": summary_stamp(NOW), "commit": HEAD}
@@ -199,7 +204,7 @@ async def test_a_restart_after_the_pass_finds_the_empty_by_design_namespace_not_
     _set(repo, "code-ts", "git_head", HEAD)
     _set(repo, "code-ts", "symbol_stats_summary", json.dumps({"n": 10, "at": summary_stamp(NOW)}))
     assert set(await cgs.due_namespaces()) == {"o/code-ts", "o/code-new"}
-    await cgs._run_repo("o", "code-ts", cgs.CodeGraphStatsResult())
+    await cgs._run_repo(_Cfg("code-ts"), cgs.CodeGraphStatsResult())
     # the boot after: only the namespace whose leg never ran is owed it
     assert await cgs.due_namespaces() == {"o/code-new": "test_map_empty"}
 
@@ -250,5 +255,5 @@ async def test_the_cheap_legs_never_recount_the_risk_table(
     repo = _Repo()
     _wire(monkeypatch, repo, ["n"])
     _set(repo, "n", "unit_risk_summary", json.dumps({"n": 5, "at": "x"}))
-    await cgs._run_repo("o", "n", cgs.CodeGraphStatsResult())
+    await cgs._run_repo(_Cfg("n"), cgs.CodeGraphStatsResult())
     assert repo.counts == ["symbol_stats"]

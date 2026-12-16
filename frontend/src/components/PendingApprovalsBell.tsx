@@ -37,6 +37,7 @@ export function PendingApprovalsBell() {
         requested_role: g.requested_role,
         current_role: g.current_role,
         pending_since: g.pending_since,
+        has_admin: g.has_admin,
       }));
       setItems(collected);
     } catch {

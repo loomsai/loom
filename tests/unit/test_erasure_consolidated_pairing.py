@@ -87,13 +87,15 @@ class _Recording:
 @pytest.mark.asyncio
 async def test_the_steps_own_statements_retire_the_users_summary_and_its_links() -> None:
     """The statements `tombstone_consolidated_dependents_by_user` issues, run as they are
-    on clickhouse-local: the user's summary and its code link go, the other namespace's
-    stay."""
+    on clickhouse-local: the user's summary, its code link and its event ref go, the
+    other namespace's stay. The summary's embeddings are deleted, its memory row stamped
+    (`memory.retire` deletes it)."""
     from server.erasure.store.steps_graph import tombstone_consolidated_dependents_by_user
 
     ch = _Recording()
     await tombstone_consolidated_dependents_by_user("o", "u1", ch=ch)  # type: ignore[arg-type]
-    assert len(ch.statements) == 3
+    # the embeddings delete and the memory stamp, then the code links and event refs deletes
+    assert len(ch.statements) == 4
     params: dict[str, object] = {}
     for _, p in ch.statements:
         params.update(p)
@@ -103,21 +105,30 @@ async def test_the_steps_own_statements_retire_the_users_summary_and_its_links()
         "SELECT org, 'code', 'p', 'q', namespace, memory_id, memory_key, 'fresh' "
         "FROM loom.memory WHERE memory_key = 'profile'"
     )
+    refs = (
+        "INSERT INTO loom.memory_event_refs (org, namespace, memory_id, code_namespace, ref, "
+        "memory_key, inputs_hash, written_at, version) "
+        "SELECT org, namespace, memory_id, 'code', '12', memory_key, 'h', now(), 1 "
+        "FROM loom.memory WHERE memory_key = 'profile'"
+    )
     rows = run(
         [
             "SET enable_quantized_codec = 1",
             ddl("memory"),
             ddl("memory_embeddings"),
             ddl("memory_code_links"),
+            ddl("memory_event_refs"),
             _row("mine", "prefs/editor", "u1", []),
             _row("mine", "profile", "-", ["consolidated", "src:prefs/editor"], _SUMMARY),
             _row("theirs", "profile", "-", ["consolidated", "src:prefs/editor"]),
             links,
+            refs,
             *(sql.replace("mutations_sync = 0", "mutations_sync = 2") for sql, _ in ch.statements),
         ],
         "SELECT namespace, (SELECT count() FROM loom.memory_code_links l "
-        "WHERE l.namespace = m.namespace) AS links FROM loom.memory m "
-        "WHERE memory_key = 'profile' AND tombstoned_at IS NULL",
+        "WHERE l.namespace = m.namespace) AS links, (SELECT count() FROM "
+        "loom.memory_event_refs r WHERE r.namespace = m.namespace) AS refs "
+        "FROM loom.memory m WHERE memory_key = 'profile' AND tombstoned_at IS NULL",
         params,
     )
-    assert rows == [{"namespace": "theirs", "links": 1}]
+    assert rows == [{"namespace": "theirs", "links": 1, "refs": 1}]

@@ -12,6 +12,21 @@ from datetime import datetime
 
 import pytest
 
+from tests.unit.session_reach_fakes import every_session
+
+
+@pytest.fixture(autouse=True)
+def _every_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests are not about session reach or delete rights (test_conversation_delete):
+    the caller reads every session and may delete none."""
+    from server.knowledge.app import conversations as app
+
+    async def no_deletes(*_: object) -> set[tuple[str, str]]:
+        return set()
+
+    monkeypatch.setattr(app, "session_reach", every_session)
+    monkeypatch.setattr(app, "deletable_sessions", no_deletes)
+
 
 def _thread(
     *,
@@ -32,7 +47,9 @@ def _thread(
     }
 
 
-def _msg(*, msg_id: str, role: str, content: str, ts: datetime, agent: str = "reviewer"):
+def _msg(
+    *, msg_id: str, role: str, content: str, ts: datetime, agent: str = "reviewer", writer: str = ""
+):
     from server.knowledge.store.conversations import MessageRow
 
     return MessageRow(
@@ -49,6 +66,7 @@ def _msg(*, msg_id: str, role: str, content: str, ts: datetime, agent: str = "re
         metadata="{}",
         tokens=0,
         ts=ts,
+        writer=writer,
     )
 
 
@@ -179,6 +197,79 @@ async def test_thread_found_without_messages(
     assert out.messages == []
     # No message slice → no list_thread call.
     assert list_called["v"] is False
+    assert out.deletable is False
+
+
+@pytest.mark.asyncio
+async def test_a_thread_says_whether_the_caller_may_delete_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server.knowledge.api.models_conversations import ConversationGetInput
+    from server.knowledge.app import conversations as app
+    from server.knowledge.store import conversations as conversation_repo
+
+    asked: list[set[tuple[str, str]]] = []
+
+    async def deletable(org: str, sessions: set[tuple[str, str]], mine: object) -> set:
+        asked.append(sessions)
+        return sessions
+
+    async def fake_fetch_thread(*a, **kw):
+        return _thread()
+
+    async def fake_count(*a, **kw):
+        return 1
+
+    monkeypatch.setattr(conversation_repo, "fetch_thread", fake_fetch_thread)
+    monkeypatch.setattr(conversation_repo, "count_thread_msgs", fake_count)
+    monkeypatch.setattr(app, "deletable_sessions", deletable)
+    out = await app.handle_conversation_get(
+        ConversationGetInput(org="clickhouse", namespace="finance", agent="*", thread_id="t-1")
+    )
+    assert out.deletable is True and asked == [{("finance", "t-1")}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("everyone", [True, False])
+async def test_a_thread_with_no_turn_in_reach(
+    monkeypatch: pytest.MonkeyPatch, everyone: bool
+) -> None:
+    """A thread row records no writer, and the titler writes its title from the opening
+    turns: where the caller reads only their own sessions, a thread with none of their
+    turns answers as missing rather than serve another member's title. Where every
+    session is read, the empty thread opens."""
+    from server.knowledge.api.models_conversations import ConversationGetInput
+    from server.knowledge.app import conversations as app
+    from server.knowledge.domain.session_reach import NamespaceReach, Reach
+    from server.knowledge.store import conversations as conversation_repo
+
+    ben = "human:ben@example.com"
+    finance = NamespaceReach(
+        "finance",
+        everyone=everyone,
+        own=False,
+        recording=everyone,
+        not_before_s=0,
+        owner_email="",
+    )
+
+    async def reach(*a, **kw) -> Reach:
+        return Reach(me=ben, mine=(ben,), by_ns={"finance": finance})
+
+    async def fake_fetch_thread(*a, **kw):
+        return _thread()
+
+    async def no_turns(*a, **kw):
+        return 0
+
+    monkeypatch.setattr(app, "session_reach", reach)
+    monkeypatch.setattr(conversation_repo, "fetch_thread", fake_fetch_thread)
+    monkeypatch.setattr(conversation_repo, "count_thread_msgs", no_turns)
+    out = await app.handle_conversation_get(
+        ConversationGetInput(org="clickhouse", namespace="finance", agent="*", thread_id="t-1")
+    )
+    assert out.found is everyone
+    assert out.title == ("Q1 incident response" if everyone else "")
 
 
 @pytest.mark.asyncio
@@ -208,6 +299,7 @@ async def test_thread_found_with_messages_paginated(
         after=None,
         limit=500,
         order="asc",
+        reach=None,
         ch=None,
     ):
         captured["limit"] = limit
@@ -729,3 +821,103 @@ async def test_threads_passes_its_offset_to_the_store(
     await handle_conversation_threads(ConversationThreadsInput(org="o", namespace="ns"))
     await handle_conversation_threads(ConversationThreadsInput(org="o", namespace="ns", offset=50))
     assert seen == [0, 50]
+
+
+ME = "human:ana@example.com"
+BEN = "human:ben@example.com"
+BEN_BOT = "process:sa:ben-bot"
+
+
+def _shared_namespace_reach(namespace: str):
+    """A team namespace that records conversations: every session is read, and it is not
+    the caller's own."""
+    from server.knowledge.domain.session_reach import NamespaceReach, Reach
+
+    ns = NamespaceReach(
+        namespace, everyone=True, own=False, recording=True, not_before_s=0, owner_email=""
+    )
+    return Reach(me=ME, mine=(ME,), by_ns={namespace: ns})
+
+
+@pytest.fixture
+def teammates_thread(monkeypatch: pytest.MonkeyPatch) -> list[set[str]]:
+    """A thread in a recording team namespace holding the caller's turn, a teammate's, the
+    teammate's token's and one written before writers were recorded. Returns the writer sets
+    the token registry was asked about."""
+    from server.knowledge.app import conversations as app
+    from server.knowledge.store import conversations as conversation_repo
+
+    asked: list[set[str]] = []
+
+    async def reach(_org: str, namespaces: list[str]):
+        return _shared_namespace_reach(namespaces[0])
+
+    async def creators(_org: str, writers: set[str]) -> dict[str, str]:
+        asked.append(set(writers))
+        return {BEN_BOT: "ben@example.com"} if BEN_BOT in writers else {}
+
+    at = datetime(2026, 6, 1, 9, 0)
+
+    async def fake_list_thread(*a, **kw):
+        return [
+            _msg(msg_id="m1", role="user", content="mine", ts=at, writer=ME),
+            _msg(msg_id="m2", role="user", content="ben's", ts=at, writer=BEN),
+            _msg(msg_id="m3", role="assistant", content="ben's answer", ts=at, writer=BEN),
+            _msg(msg_id="m4", role="user", content="ben's bot", ts=at, writer=BEN_BOT),
+            _msg(msg_id="m5", role="user", content="old", ts=at, writer=""),
+        ]
+
+    async def fake_fetch_thread(*a, **kw):
+        return None
+
+    async def fake_count(*a, **kw):
+        return 5
+
+    monkeypatch.setattr(app, "session_reach", reach)
+    monkeypatch.setattr(app, "token_creators", creators)
+    monkeypatch.setattr(conversation_repo, "fetch_thread", fake_fetch_thread)
+    monkeypatch.setattr(conversation_repo, "count_thread_msgs", fake_count)
+    monkeypatch.setattr(conversation_repo, "list_thread", fake_list_thread)
+    return asked
+
+
+# Each turn's writer, as a search hit labels it: the caller's own turn reads "", a teammate's
+# their name, a teammate's token as theirs, and a turn with no writer outside an own
+# namespace "unknown".
+TEAM_LABELS = [
+    ("m1", ""),
+    ("m2", "ben@example.com"),
+    ("m3", "ben@example.com"),
+    ("m4", "ben@example.com(token)"),
+    ("m5", "unknown"),
+]
+
+
+@pytest.mark.asyncio
+async def test_a_thread_read_names_each_turns_writer(teammates_thread: list[set[str]]) -> None:
+    """Fails when a thread read leaves `by` empty on a teammate's turn: the dashboard's
+    replay opened from the thread list or a memory then labels their words "You"."""
+    from server.knowledge.api.models_conversations import ConversationGetInput
+    from server.knowledge.app.conversations import handle_conversation_get
+
+    out = await handle_conversation_get(
+        ConversationGetInput(
+            org="clickhouse", namespace="team", agent="*", thread_id="t-1", include_messages=True
+        )
+    )
+    assert [(m.msg_id, m.by) for m in out.messages] == TEAM_LABELS
+    # One registry read for the page's other writers, not one per turn.
+    assert teammates_thread == [{BEN, BEN_BOT, ""}]
+
+
+@pytest.mark.asyncio
+async def test_a_list_page_names_each_turns_writer(teammates_thread: list[set[str]]) -> None:
+    """conversation.list answers the same entries as a thread read: the replay's Load more
+    pages through it."""
+    from server.knowledge.api.models_conversations import ConversationListInput
+    from server.knowledge.app.conversations import handle_conversation_list
+
+    out = await handle_conversation_list(
+        ConversationListInput(org="clickhouse", namespace="team", agent="*", thread_id="t-1")
+    )
+    assert [(r.msg_id, r.by) for r in out.rows] == TEAM_LABELS

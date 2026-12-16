@@ -40,7 +40,13 @@ def test_memo_key_uses_the_resolved_bodies(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(settings, "code_search_bodies_default", "auto")
     omitted = CodeSearchInput(query="how are aliases resolved")
     explicit = CodeSearchInput(query="how are aliases resolved", bodies="auto")
-    kw = dict(embedding_model="m", rerank="", token_budget=3000, recent_dirs=[])
+    kw = dict(
+        embedding_model="m",
+        rerank="",
+        token_budget=3000,
+        recent_dirs=[],
+        thresholds=(0.3, 0.2, 0.6),
+    )
     resolved = omitted.model_copy(
         update={"bodies": omitted.bodies or settings.code_search_bodies_default}
     )

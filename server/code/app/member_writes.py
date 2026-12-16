@@ -9,7 +9,9 @@ not pin / lock / redact, not any `code.*` op, not namespace admin, not any other
 namespace kind, not a read. Admins keep their full rights through the ordinary gate,
 which runs first. A private repository follows the same rule for its own members: the
 member test is a live grant plus the ordinary read gate, which enforces the
-restricted-namespace rules.
+restricted-namespace rules. On every repository a scoped or delegated token's claim,
+and any token's write claim (`ns_write`), must also reach it, so a join never takes a
+token past the claim it was minted with.
 
 `authorize_op` is the transports' gate; `assert_own_row` is the handlers'
 second check, once the row is known.
@@ -41,31 +43,29 @@ def admitted_as_code_member() -> bool:
     return _member_write.get()
 
 
-async def code_member_may_write(
-    auth: AuthInfo | None, op_name: str, org: str | None, namespace: str | None
-) -> bool:
-    """True when `auth` is a MEMBER of the code namespace `(org, namespace)` and
-    `op_name` is one a member may call there.
+async def is_member(auth: AuthInfo, org: str, namespace: str) -> bool:
+    """Whether `auth` is a MEMBER of the code namespace `(org, namespace)`.
 
-    Member = a live grant on the namespace (the subject's own, or a service
-    account's creator's — a join writes one; an org-readable read alone is not
-    membership) AND the ordinary read gate passes (a restricted namespace also
-    needs a token that names it). Any other namespace kind, op, or a missing
-    identity is False. No widening for reads: this is asked only after the
-    ordinary gate refused a write."""
+    Member = a live grant on the namespace (the subject's own, or a service account's
+    creator's — a join writes one; an org-readable read alone is not membership) AND the
+    ordinary read gate passes (a restricted namespace also needs a token that names it).
+    Any other namespace kind or a missing identity is False. No widening for reads:
+    `authorize_op` asks it only after the ordinary gate refused one of the member's
+    writes, and a member writes only where the token's own write ceiling
+    (`delegation.write_ceiling`) reaches too."""
     from server.auth.authz import _is_code_namespace, _lookup_grant, check_authorized
     from server.core.errors import IdentityIncompleteError
     from server.operations.base import Role
 
-    if auth is None or not org or not namespace or op_name not in CODE_MEMBER_WRITE_OPS:
-        return False
     if not _is_code_namespace(org, namespace):
         return False
-    subject = str(getattr(auth, "subject", "") or "")
-    if not subject or await _lookup_grant(org, namespace, subject) is None:
+    if not auth.subject or await _lookup_grant(org, namespace, auth.subject) is None:
         return False
     try:
-        await check_authorized(auth, Role.VIEWER, org=org, namespace=namespace)
+        # The read is the member's own: a platform admin's repository read is not membership.
+        await check_authorized(
+            auth, Role.VIEWER, org=org, namespace=namespace, allow_repository_read=False
+        )
     except (PermissionError, IdentityIncompleteError):
         return False
     return True
@@ -75,18 +75,45 @@ async def code_member_may_write(
 async def authorize_op(
     auth: AuthInfo | None, op: Any, *, org: str | None, namespace: str | None, **flags: Any
 ) -> None:
-    """The transports' authorization: the ordinary gate at the op's role; when it
-    refuses, the member rule may admit the call, and the request is marked so its
-    handler refuses another principal's row."""
+    """The transports' authorization: the ordinary gate at the op's role. When it
+    refuses, the agent that owns the namespace is admitted to an owner's op
+    (`agents.owns`), or the member rule admits the call and the request is marked so
+    its handler refuses another principal's row. A member whose token's claim leaves the
+    repository out gets `_claim_refusal`, whatever their grant: the claim is what refuses
+    them, where the ordinary refusal offers a grant or a token minted at the op's role."""
+    from server.auth import agents
     from server.auth.authz import check_authorized
+    from server.auth.delegation import write_ceiling
 
     _member_write.set(False)
+    name = str(getattr(op, "name", ""))
     try:
-        await check_authorized(auth, op.required_role, org=org, namespace=namespace, **flags)
+        await check_authorized(
+            auth,
+            op.required_role,
+            org=org,
+            namespace=namespace,
+            member_write=name in CODE_MEMBER_WRITE_OPS,
+            **flags,
+        )
     except PermissionError:
-        if not await code_member_may_write(auth, str(getattr(op, "name", "")), org, namespace):
+        if await agents.owns(auth, name, org, namespace):
+            return
+        if auth is None or not org or not namespace or name not in CODE_MEMBER_WRITE_OPS:
             raise
+        if not await is_member(auth, org, namespace):
+            raise
+        if write_ceiling(auth, org, namespace) is None:
+            raise PermissionError(_claim_refusal(name, f"{org}/{namespace}")) from None
         _member_write.set(True)
+
+
+def _claim_refusal(op_name: str, where: str) -> str:
+    return (
+        f"{op_name} on {where}: this token acts for a member of this repository, but its "
+        "claim does not reach it. A token whose namespaces name the repository (and whose "
+        "write claim, if it has one, holds it) writes a member's own team rows there."
+    )
 
 
 def _author(actor: str) -> str:

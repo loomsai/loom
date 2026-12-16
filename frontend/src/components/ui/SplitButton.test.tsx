@@ -2,7 +2,7 @@ import { render, screen } from "../../test/rtl";
 import { describe, expect, it } from "vitest";
 import { SplitButton } from "./SplitButton";
 
-// Click UI 0.13 draws a SplitButton's menu half as an unnamed div a keyboard cannot reach;
+// Click UI 0.16 draws a SplitButton's menu half as an unnamed div a keyboard cannot reach;
 // Loom's wrapper makes it a named button in the tab order, and quiet while disabled.
 describe("SplitButton", () => {
   it("names its menu half and puts it in the tab order", () => {

@@ -1,0 +1,167 @@
+{
+  "result": {
+    "transport": "mcp",
+    "stages": [
+      {
+        "stage": "mcp_run",
+        "status": "passed",
+        "mcp_session_id": "<mcp_session_id>",
+        "protocol_version": "2025-06-18",
+        "served": {
+          "governed": true,
+          "text_equals_approved": true,
+          "waited_ms": "<waited_ms>"
+        },
+        "not_made": [],
+        "revisions": {
+          "http": {
+            "run": "run_2",
+            "revision": {
+              "kind": "memory",
+              "namespace": "<namespace>",
+              "key": "definition/active-account",
+              "version": "<version>",
+              "read": "run.reliance: the newest version the run was served"
+            },
+            "filed_under": "<filed_under>"
+          },
+          "mcp": {
+            "run": "mcp_run",
+            "revision": {
+              "kind": "memory",
+              "namespace": "<namespace>",
+              "key": "definition/active-account",
+              "version": "<version>",
+              "read": "run.reliance: the newest version the run was served"
+            },
+            "filed_under": "<filed_under>"
+          }
+        },
+        "report_id": "<report_id>"
+      }
+    ],
+    "runs": {
+      "mcp_run": {
+        "run_id": "<run_id>",
+        "numbers": "week-2",
+        "report": {
+          "title": "weekly account report",
+          "accounts": 1260,
+          "active_rate": "65.0 %"
+        }
+      }
+    },
+    "reach": {
+      "mcp": {
+        "stage": "mcp_run",
+        "operations": [
+          {
+            "op": "run.begin",
+            "tool": "loom_op",
+            "answered": true
+          },
+          {
+            "op": "search.query",
+            "tool": "loom_search",
+            "answered": true
+          },
+          {
+            "op": "memory.get",
+            "tool": "loom_op",
+            "answered": true
+          },
+          {
+            "op": "run.complete",
+            "tool": "loom_op",
+            "answered": true
+          },
+          {
+            "op": "run.reliance",
+            "tool": "loom_op",
+            "answered": true
+          },
+          {
+            "op": "run.get",
+            "tool": "loom_op",
+            "answered": true
+          },
+          {
+            "op": "knowledge.reports.submit",
+            "tool": "loom_op",
+            "answered": true
+          },
+          {
+            "op": "knowledge.reports.get",
+            "tool": "loom_op",
+            "answered": true
+          }
+        ]
+      }
+    },
+    "coverage": {
+      "mcp_path": {
+        "kind": "criterion",
+        "exercised": true,
+        "gates_qualified": false
+      }
+    },
+    "checks": [
+      {
+        "name": "mcp_run_first_result_governed",
+        "stage": "mcp_run",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "mcp_run_served_text_equals_approved",
+        "stage": "mcp_run",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "mcp_report_equals_the_fresh_runs",
+        "stage": "mcp_run",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "one_revision_on_both_transports",
+        "stage": "mcp_run",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "mcp_repeated_submit_answers_the_first_report",
+        "stage": "mcp_run",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "mcp_reader_reads_its_report_by_id",
+        "stage": "mcp_run",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "one_report_for_the_definition_after_the_mcp_stage",
+        "stage": "mcp_run",
+        "passed": true,
+        "detail": "1 report(s)",
+        "request_id": ""
+      },
+      {
+        "name": "mcp_every_operation_answered",
+        "stage": "mcp_run",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      }
+    ]
+  }
+}

@@ -82,6 +82,24 @@ async def test_empty_tracker_results_add_no_section(trackers: AsyncMock) -> None
     assert await _run("retention decision", org="o") is None
 
 
+async def test_a_tracker_whose_search_raised_is_dropped_and_named(trackers: AsyncMock) -> None:
+    from server.observability import degradations
+
+    served = trackers.side_effect
+
+    async def search(input: Any) -> TrackerSimilarOutput:
+        if input.namespace == "tracker-one":
+            raise TimeoutError
+        return await served(input)
+
+    trackers.side_effect = search
+    with degradations.unit():
+        result = await _run("what did we decide about retention?", org="o", top_k=2)
+        assert degradations.current() == ["loom_search: tracker_dropped (TimeoutError)"]
+    assert result is not None and result["namespaces"] == ["tracker-two"]
+    assert [r["namespace"] for r in result["results"]] == ["tracker-two"]
+
+
 async def test_timeout_covers_namespace_discovery(
     trackers: AsyncMock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -124,14 +142,13 @@ def test_general_matches_preserve_the_existing_answer_first_sections() -> None:
         "profile": {"results": []},
         "conversations": {"results": [{"content": "earlier discussion"}]},
     }
-    baseline = answer_first(deepcopy(payload), "home")
-    treatment = answer_first(
-        {
-            **deepcopy(payload),
-            "tracker": {"mode": "search", "results": [{"title": "Retention decision"}]},
-        },
-        "home",
-    )
+    baseline = deepcopy(payload)
+    answer_first(baseline, "home")
+    treatment = {
+        **deepcopy(payload),
+        "tracker": {"mode": "search", "results": [{"title": "Retention decision"}]},
+    }
+    answer_first(treatment, "home")
     for section in ("memory", "knowledge", "profile", "conversations", "withheld"):
         assert treatment.get(section) == baseline.get(section)
 
@@ -213,7 +230,11 @@ async def test_preflight_consumes_the_same_execution_budget(trackers: AsyncMock)
     plan = await leg.prepare_tracker_search("retention", org="o")
     assert plan is not None
     expired = replace(plan, deadline=asyncio.get_running_loop().time() - 1)
-    assert await leg.tracker_leg("retention", plan=expired) is None
+    from server.observability import degradations
+
+    with degradations.unit():
+        assert await leg.tracker_leg("retention", plan=expired) is None
+        assert degradations.current() == ["loom_search: tracker_dropped (TimeoutError)"]
     trackers.assert_not_awaited()
 
 
@@ -226,7 +247,8 @@ def test_recorded_sections_are_neutral_with_general_tracker_matches(
     from tests.unit.test_loom_search_mcp_render import _payload
 
     payload = _payload(kind)
-    baseline = answer_first(deepcopy(payload), namespace, explain=explain)
+    baseline = deepcopy(payload)
+    answer_first(baseline, namespace, explain=explain)
     payload["tracker"] = {
         "mode": "search",
         "results": [
@@ -238,6 +260,6 @@ def test_recorded_sections_are_neutral_with_general_tracker_matches(
             }
         ],
     }
-    treatment = answer_first(payload, namespace, explain=explain)
+    answer_first(payload, namespace, explain=explain)
     for section in ("memory", "knowledge", "profile", "conversations", "withheld"):
-        assert treatment.get(section) == baseline.get(section)
+        assert payload.get(section) == baseline.get(section)

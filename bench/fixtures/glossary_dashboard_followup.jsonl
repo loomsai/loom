@@ -1,0 +1,12 @@
+{"kind":"reference","query":"Which chart is named `agents`?","gold":["agents"]}
+{"kind":"reference","query":"Show me the `errors` breakdown.","gold":["errors"]}
+{"kind":"reference","query":"agents","gold":["agents"]}
+{"kind":"reference","query":"errors","gold":["errors"]}
+{"kind":"reference","query":"Where is the panel called agents?","gold":["agents"]}
+{"kind":"reference","query":"Open the panel called errors.","gold":["errors"]}
+{"kind":"incidental","query":"How many tokens did agents save through the shunt today?","gold":["shunt_savings"]}
+{"kind":"incidental","query":"Which report tells me how often agents decline an ambiguous request?","gold":["abstain_rate"]}
+{"kind":"incidental","query":"For agents tracking slow caller lookups, how are child-span durations split?","gold":["ops_waterfall"]}
+{"kind":"incidental","query":"After errors on older source lines, where do I count paths that still need refreshing?","gold":["stale_files"]}
+{"kind":"incidental","query":"Following errors in pull request indexing, how old is the history cursor?","gold":["pr_cursor_age"]}
+{"kind":"incidental","query":"During errors, which chart reports the delay of the oldest commit a tier still needs?","gold":["tier_lag_seconds"]}

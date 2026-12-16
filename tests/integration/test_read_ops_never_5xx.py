@@ -14,6 +14,7 @@ defect, and is reported but not gated.
 
 from __future__ import annotations
 
+import os
 import sys
 import uuid
 from pathlib import Path
@@ -35,6 +36,7 @@ _ROLE10_WRITERS = {
     "memory.cross_promote",
     "conflicts.propose_revision",
     "code.outcome",
+    "code.hook_events",
     "memory.demonstrate",
     "namespace.validate",
     "knowledge.synthesize",
@@ -49,6 +51,10 @@ _FIXED = {
     "procedure.locate": {404},
     "code.scip_status": {422, 409},
 }
+# Under the Lite harness, the ops that answer a documented 5xx there by design, with
+# the status and code each must answer: SQL access runs as the analyst ClickHouse
+# user, which chDB does not have.
+_LITE_REFUSED = {"insights.query": (503, "ANALYSIS_UNAVAILABLE")}
 
 
 def read_shaped_ops() -> list[Any]:
@@ -86,6 +92,7 @@ def test_every_read_shaped_op_answers_below_500_on_a_purged_namespace(
     five_xx: dict[str, tuple[int, str]] = {}
     statuses: dict[str, int] = {}
     unbuildable: list[str] = []
+    lite_refused = _LITE_REFUSED if os.environ.get("LOOM_IT_LITE") == "1" else {}
     for op in read_shaped_ops():
         payload = _synth_payload(op.input_model, seed=seed, namespace=ns)
         if payload is None:
@@ -93,7 +100,10 @@ def test_every_read_shaped_op_answers_below_500_on_a_purged_namespace(
             continue
         r = _post(control_plane_url, token, op.name, payload)
         statuses[op.name] = r.status_code
-        if r.status_code >= 500:
+        if op.name in lite_refused:
+            answer = (r.status_code, r.json().get("detail", {}).get("code"))
+            assert answer == lite_refused[op.name], (op.name, r.text[:200])
+        elif r.status_code >= 500:
             five_xx[op.name] = (r.status_code, r.text[:200])
     assert not five_xx, f"read ops answering 5xx to a well-formed body: {five_xx}"
     wrong = {

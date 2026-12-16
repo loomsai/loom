@@ -1,0 +1,23 @@
+{
+  "client": "copilot",
+  "source": "the client's hook reference (native tool names) and the Loom MCP server's code tools as it lists them",
+  "tools": [
+    "bash",
+    "view",
+    "create",
+    "edit",
+    "glob",
+    "grep",
+    "rg",
+    "web_fetch",
+    "task",
+    "loom_code_ask",
+    "loom_code_callers",
+    "loom_code_context_pack",
+    "loom_code_enclosing",
+    "loom_code_grep",
+    "loom_code_outline",
+    "loom_code_search",
+    "loom_code_symbol"
+  ]
+}

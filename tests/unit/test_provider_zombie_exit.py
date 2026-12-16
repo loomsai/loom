@@ -14,7 +14,8 @@ import pytest
 
 from server.core import provider_process
 
-pytestmark = pytest.mark.skipif(not provider_process.host_proof(), reason="needs /proc")
+# Linux zombie states, read from /proc: a macOS proof proves no zombie stopped.
+pytestmark = pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="needs /proc")
 
 
 def _stat(pid: int) -> tuple[str, int, str, int]:

@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { MyNamespaceEntry, WhoAmI } from "../api";
 import { PAGE_OP_MIN_ROLE, ROLE_LOADING, callReason, codeMember, needsLine, roleGap } from "./callReason";
+import { OP_MIN_ROLE } from "./canCall";
+import { generatedOpsText } from "../test/opNames";
 
 const row = (role: MyNamespaceEntry["role"], status: MyNamespaceEntry["status"] = "active"): MyNamespaceEntry => ({
   namespace: "team",
@@ -78,6 +80,50 @@ describe("callReason", () => {
     expect(callReason("memory.pin", read, token(["VIEWER"], ["*"]), "team")).toMatch(/^Needs writer/);
     expect(callReason("memory.pin", read, token(["WRITER"], ["*", "team"]), "team")).toMatch(/^Needs writer/);
     expect(callReason("memory.unpin", read, token(["WRITER"], ["*"]), "team")).toMatch(/^Needs admin/);
+    // A `platform_admin` the token does not wield counts as `writer`, which the `*` claim carries.
+    const held = { ...token(["PLATFORM_ADMIN"], ["*"]), wielded_roles: ["WRITER"] };
+    expect(callReason("memory.pin", read, held, "team")).toBe(SERVER);
+    expect(needsLine("memory.pin", read, held, "team")).toBeNull();
+    expect(callReason("memory.unpin", read, held, "team")).toMatch(/^Needs admin/);
+  });
+
+  // Fails when the register asks a reader for more than the read needs, or offers a writer
+  // the assignment the server keeps for an admin.
+  it("lets a viewer read stewardship and tells a writer that assigning needs an admin", () => {
+    const who = token(["USER"], []);
+    const viewer = { role: "viewer" as const, loading: false, rows: [row("viewer")] };
+    const writer = { role: "writer" as const, loading: false, rows: [row("writer")] };
+    expect(callReason("stewardship.list", viewer, who, "team")).toBeNull();
+    expect(callReason("stewardship.get", viewer, who, "team")).toBeNull();
+    // A review is a writer's: a viewer is told so, a writer is not held back.
+    expect(callReason("stewardship.review", viewer, who, "team")).toBe(
+      "Needs writer on team. An admin of it can grant that.",
+    );
+    expect(callReason("stewardship.review", writer, who, "team")).toBeNull();
+    expect(callReason("stewardship.assign", writer, who, "team")).toBe(
+      "Needs admin on team. An admin of it can grant that.",
+    );
+    expect(
+      callReason("stewardship.assign", { role: "admin", loading: false, rows: [row("admin")] }, who, "team"),
+    ).toBeNull();
+  });
+
+  // Fails when a viewer is refused the list of what feeds the namespace, or is offered a
+  // save or a delete the server keeps for a writer.
+  it("lets a viewer read copy rules and tells them a save and a delete need a writer", () => {
+    const who = token(["USER"], []);
+    const viewer = { role: "viewer" as const, loading: false, rows: [row("viewer")] };
+    const writer = { role: "writer" as const, loading: false, rows: [row("writer")] };
+    const needs = "Needs writer on team. An admin of it can grant that.";
+    expect(callReason("memory.copy_rule.list", viewer, who, "team")).toBeNull();
+    expect(callReason("memory.copy_rule.set", viewer, who, "team")).toBe(needs);
+    expect(callReason("memory.copy_rule.delete", viewer, who, "team")).toBe(needs);
+    expect(callReason("memory.copy_rule.set", writer, who, "team")).toBeNull();
+    expect(callReason("memory.copy_rule.delete", writer, who, "team")).toBeNull();
+    // A role that is not read yet says so, and offers no write meanwhile.
+    expect(callReason("memory.copy_rule.set", { role: null, loading: true, rows: null }, who, "team")).toBe(
+      ROLE_LOADING,
+    );
   });
 });
 
@@ -105,14 +151,50 @@ describe("needsLine", () => {
 });
 
 describe("PAGE_OP_MIN_ROLE", () => {
-  // The page writes' roles, mirrored from the registry the transport gates on, as canCall.ts's are.
-  const generated = new URL("../../../sdk/typescript/src/generated/ops.ts", import.meta.url).pathname;
+  it("carries every op a view reads when it opens", () => {
+    for (const op of [
+      "memory.get",
+      "memory.bulk_get",
+      "memory.history",
+      "memory.related",
+      "memory.lineage",
+      "memory.provenance",
+      "memory.search_trace_log",
+      "conversation.threads",
+      "conversation.list",
+      "conversation.set_logging",
+      "namespace.get",
+      "namespace.taxonomy",
+      "knowledge.list",
+      "facts.list",
+      "run.list",
+      "run.get",
+      "grants.list",
+      "learnings.list",
+      "policy.decisions",
+      "consolidations.list",
+      "conflicts.allowlist_list",
+    ]) {
+      expect(PAGE_OP_MIN_ROLE, `${op} missing`).toHaveProperty(op);
+    }
+  });
 
+  // Fails when the Served revisions section gates its listing or its Compare button on a
+  // role this table does not hold; the registry check below holds each to the server's.
+  it("carries the Served revisions section's two reads", () => {
+    expect(PAGE_OP_MIN_ROLE["run.revision_runs"]).toBe("viewer");
+    expect(PAGE_OP_MIN_ROLE["run.compare_revisions"]).toBe("viewer");
+  });
+
+  // An op in both maps would have two roles to keep in step, and `callReason` reads this one.
+  it("holds no op that canCall.ts's table holds", () => {
+    expect(Object.keys(PAGE_OP_MIN_ROLE).filter((op) => op in OP_MIN_ROLE)).toEqual([]);
+  });
+
+  // The page ops' roles, mirrored from the registry the transport gates on, as canCall.ts's are.
   it("every entry matches sdk/typescript/src/generated/ops.ts", async () => {
-    type Fs = { existsSync(p: string): boolean; readFileSync(p: string, enc: "utf8"): string };
-    const fs = (await import(/* @vite-ignore */ "node:" + "fs")) as Fs;
-    if (!fs.existsSync(generated)) return; // a frontend-only checkout has no SDK tree
-    const text = fs.readFileSync(generated, "utf8");
+    const text = await generatedOpsText();
+    if (text === null) return; // a frontend-only checkout has no SDK tree
     for (const [op, min] of Object.entries(PAGE_OP_MIN_ROLE)) {
       const m = new RegExp(`\\{ name: "${op.replace(".", "\\.")}",[^\\n]*? role: "([a-z_]+)"`).exec(text);
       expect(m?.[1], `${op} minimum role drifted from the registry`).toBe(min);

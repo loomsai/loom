@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import type { ReactElement, ReactNode } from "react";
 import { Icon } from "@clickhouse/click-ui/Icon";
 import { TipTarget } from "./TipTarget";
 import { Tip } from "./Tooltip";
@@ -100,7 +100,7 @@ export function Chip({
   );
   // A disabled chip takes `.chip-disabled`'s colours (styles.css), which a tone would override.
   const tone = disabled ? "chip-disabled" : selected ? "chip-selected" : outline ? "chip-outline" : "chip-filled";
-  const wrap = (el: ReactNode) => (tip ? <Tip content={tip}>{el}</Tip> : el);
+  const wrap = (el: ReactElement) => (tip ? <Tip content={tip}>{el}</Tip> : el);
   // A span has no role that takes a name, so a static chip's spoken name is sr-only text
   // and the visible text is hidden from assistive technology.
   const spoken = ariaLabel ? (

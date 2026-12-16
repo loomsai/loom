@@ -3,7 +3,7 @@
 Six list operations the dashboard reads gain `fields`, resolved once and
 stamped on rows that extend `ProjectedRow`; unset, a page is byte-identical.
 The ratchet: every list-shaped input that takes `limit` either takes
-`fields` or is named below with a reason — and the list can only shrink."""
+`fields` or is named below with a reason."""
 
 from __future__ import annotations
 
@@ -38,13 +38,29 @@ UNPROJECTED: dict[str, str] = {
     "HelpSearchInput": "at most ten short hits of the shipped docs, read whole",
     "CollectionListInput": "four short fields per collection; a page is read whole",
     "BlacklistListInput": "a short admin list; no page reads it in part",
+    "EntityHistoryInput": (
+        "several lists of short decision and join entries in one answer, read whole; "
+        "`only` narrows it to one list"
+    ),
     "KnowledgeGapsListInput": "a short admin list of at most 200 gaps; the tile reads it whole",
+    "KnowledgeLegalHoldListInput": (
+        "an admin list of at most 200 holds a page, which the Legal holds page and"
+        " `loom holds list` read whole"
+    ),
+    "KnowledgeReportsListInput": "a queue of at most 200 short rows that carry no text",
+    "TransferListInput": "a platform admin's at most 200 short rows, without maps or results",
+    "OrgListInput": (
+        "a platform admin's page of at most 500 orgs of nine short fields,"
+        " the longest a display name of at most 200 bytes"
+    ),
+    "KnowledgeCorrectionsListInput": "a page of at most 100 short records that carry no text",
     "CodeHistoryInput": "a per-file history read whole",
     "CodeSymbolHistoryInput": "a per-symbol history read whole",
     "ConflictsAllowlistListInput": "a short admin list",
     "ConversationListInput": "messages carry content; a caller reads them whole",
     "ErasureListInput": "an admin history list read whole",
     "FactsListInput": "graph rows read whole by the explorer",
+    "GrantsListInvitesInput": "seven short fields per open invitation, none of them text",
     "KnowledgeDedupListInput": "an admin list read whole",
     "LearningsListInput": "SDK-only",
     "MemoryDedupListInput": "an admin list read whole",
@@ -55,6 +71,10 @@ UNPROJECTED: dict[str, str] = {
     "ProcedureListInput": "SDK-only",
     "ProjectionFailureListInput": "an ops list read whole",
     "SearchTraceLogInput": "a diagnostic list read whole",
+    "SkillListInput": "four short fields per skill; a page is read whole",
+    "UserCorrectionsListInput": (
+        "at most 200 events of short fields, the longest an excerpt of at most 400 characters"
+    ),
 }
 
 PROJECTED = {

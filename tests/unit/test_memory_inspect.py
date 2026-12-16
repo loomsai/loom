@@ -3,7 +3,8 @@
 The `own` and `others` views split the namespace on the subject's identity column; the
 column is one of three fixed names and the id is bound; the unset sentinel names no one;
 the activity counts leave out inspector calls and say when the ledger keeps less than
-the window; the extraction policy is read only for an org admin; a failed section is
+the window; the extraction policy is read only for the org's admin or an admin of the
+namespace; a failed section is
 reported in `skipped`, and a view whose counts failed is not complete; the excerpt
 comes from the listed rows' previews; nothing is written.
 """
@@ -223,7 +224,7 @@ async def test_activity_leaves_out_inspectors_and_names_the_retention_gap(
     ]
     assert "kept for 3 days" in out.activity.gap
     s = ch.statements("FROM loom.agent_events")[0]
-    assert s.params["skip"] == ["loom-ui", "loom-assistant"]
+    assert s.params["skip"] == ["loom-ui", "loom-assistant", "loom-cli-inspect"]
 
     monkeypatch.setattr(settings, "retention_agent_events_days", 0)
     assert (await mi.handle_memory_inspect(_inp())).activity.gap == ""
@@ -260,29 +261,60 @@ async def test_an_unread_retention_claims_no_gap(monkeypatch: pytest.MonkeyPatch
 
 
 @pytest.mark.asyncio
-async def test_the_extraction_policy_is_read_only_for_an_org_admin(
+async def test_a_section_skipped_is_in_degraded_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`degraded` is the one field a client checks: the section `skipped` already names
+    is listed there as well."""
+    from server.observability import degradations
+    from server.settings import settings
+
+    fake = _ch(retention=_boom)
+    fake.strict = False
+    fake.install(monkeypatch, "server.identity.app.namespace_catalog")
+    monkeypatch.setattr(settings, "retention_agent_events_days", 3)
+    degradations.begin()
+    out = await mi.handle_memory_inspect(_inp(window_seconds=7 * 86400))
+    assert "activity.retention: RuntimeError" in out.skipped
+    assert (
+        "memory.inspect: section_skipped (activity.retention: RuntimeError)"
+        in degradations.current()
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_extraction_policy_is_read_only_for_the_orgs_admin_or_the_namespaces(
     ch: RecordingCH, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async def policy(org: str, namespace: str) -> str:
         return "Never store card numbers."
 
     monkeypatch.setattr("server.memory.app.extraction_policy.effective", policy)
+    org_admin = {"value": True}
+
+    async def _org_admin(org: str) -> bool:
+        return org_admin["value"]
 
     async def admin(org: str, ns: str, role: Any) -> bool:
-        assert role.name == "ORG_ADMIN"
+        assert role.name == "ADMIN"
         return True
-
-    monkeypatch.setattr("server.memory.app.extraction_policy.row_in_scope", admin)
-    out = await mi.handle_memory_inspect(_inp())
-    assert out.settings.extraction_policy == "Never store card numbers."
 
     async def viewer(*a: Any, **k: Any) -> bool:
         return False
 
+    monkeypatch.setattr("server.memory.app.extraction_policy._org_admin", _org_admin)
+    monkeypatch.setattr("server.memory.app.extraction_policy.row_in_scope", viewer)
+    out = await mi.handle_memory_inspect(_inp())
+    assert out.settings.extraction_policy == "Never store card numbers."
+
+    # Not the org's admin, and an admin of the namespace.
+    org_admin["value"] = False
+    monkeypatch.setattr("server.memory.app.extraction_policy.row_in_scope", admin)
+    out = await mi.handle_memory_inspect(_inp())
+    assert out.settings.extraction_policy == "Never store card numbers."
+
     monkeypatch.setattr("server.memory.app.extraction_policy.row_in_scope", viewer)
     out = await mi.handle_memory_inspect(_inp())
     assert out.settings.extraction_policy is None
-    assert "org admin" in out.settings.extraction_policy_unavailable
+    assert "an admin of the namespace" in out.settings.extraction_policy_unavailable
     assert out.settings.extraction_instructions.startswith(
         "Each request that extracts memories from messages may send extraction instructions;"
     )
@@ -368,7 +400,9 @@ async def test_a_failed_read_noted_earlier_is_not_blamed_on_the_admin_check(
     # An earlier check in the request noted a failed read and still let the caller in.
     fail_closed.note_unreadable()
     out = await mi.handle_memory_inspect(_inp())
-    assert "only an org admin" in out.settings.extraction_policy_unavailable
+    assert out.settings.extraction_policy_unavailable == (
+        "only the org's admin or an admin of the namespace reads the extraction rules"
+    )
     assert not any(s.startswith("settings.extraction_policy") for s in out.skipped)
     assert not fail_closed.answered_unverified()
 
@@ -395,6 +429,38 @@ async def test_a_high_sensitivity_row_lists_no_excerpt_and_no_hash(
     assert row.memory_id == MID and row.excerpt == "" and row.content_sha256 == ""
     # No preview is read for it.
     assert not fake.statements("value_preview")
+
+
+@pytest.mark.asyncio
+async def test_a_row_whose_preview_was_not_read_is_left_out_and_the_view_is_not_complete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The view's three live rows are located: one whose preview is read, one whose
+    located version the preview read does not return (merged away or erased after the
+    locate) and one high row, whose preview is never read. Fails when the unread row is
+    listed with an empty excerpt, which is how a high row reads, when the high row is
+    left out with it, or when the view claims to list every row."""
+    moved_id, high_id = MID[:-1] + "2", MID[:-1] + "3"
+
+    def located(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        (row,) = _newest(sql, params)
+        return [
+            row,
+            {**row, "memory_key": "deploy/freeze", "id": moved_id, "version": 5},
+            {**row, "memory_key": "deploy/key", "id": high_id, "version": 3, "sensitivity": "high"},
+        ]
+
+    fake = _ch(newest=located)
+    fake.strict = False
+    fake.install(monkeypatch, "server.identity.app.namespace_catalog")
+    out = await mi.handle_memory_inspect(_inp(sample_limit=3))
+    assert [(r.memory_key, r.excerpt) for r in out.own.newest] == [
+        ("deploy/window", "Deploys on Tuesdays."),
+        ("deploy/key", ""),
+    ]
+    assert out.own.live_rows == 3 and out.own.complete is False
+    for preview in fake.statements("value_preview"):
+        assert preview.params["pairs"] == [(MID, 7), (moved_id, 5)]
 
 
 @pytest.mark.asyncio

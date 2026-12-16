@@ -248,7 +248,7 @@ async def test_mode_contention_retries_only_after_real_rollback_on_same_owned_ba
     from server.cli import cell_attach_pg as apg
     from tests.unit.cell_control_owner import owner
 
-    conn = await pg._connect_dedicated(statement_timeout_ms=10_000)
+    conn = await pg.connect_dedicated(statement_timeout_ms=10_000)
     await pg.init_connection(conn)
     await apg.take_lock(conn, "real mode contention")
     await conn.execute("INSERT INTO loom.cell_first(is_first,cell) VALUES(true,'first')")

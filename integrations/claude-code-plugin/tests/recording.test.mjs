@@ -6,11 +6,14 @@ import os from "node:os";
 import path from "node:path";
 import {
   RECORDING_TTL_MS,
+  namespaceStateFrom,
+  readNamespaceState,
   readRecording,
   recordingCachePath,
   recordingFromAppends,
   recordingFromNamespace,
   recordingPrimerLine,
+  recordingStopLine,
   writeRecording,
 } from "../lib/recording.mjs";
 
@@ -55,13 +58,50 @@ test("the cache is per server + org + namespace and expires", () => {
   assert.equal(readRecording("https://a", "acme", "ns4", { now, tmp: dir }), null);
 });
 
-test("the primer states the switch instead of claiming automatic logging", () => {
-  const off = recordingPrimerLine(false, "agent-x");
-  assert.match(
-    off,
-    /conversation recording is off for agent-x \(the owner's Record conversations switch on the dashboard's Conversations page\); turns are not kept/,
+test("the namespace state from namespace.get, and its cache only when it holds the ownership", () => {
+  assert.deepEqual(
+    namespaceStateFrom({ found: true, conversation_logging_enabled: true, own: true, own_with_personal_token: false }),
+    {
+      on: true,
+      own: true,
+      ownKnown: true,
+      ownWithPersonalToken: false,
+      setAt: 0,
+      neverSet: false,
+      documentRulesNote: "",
+    },
   );
-  assert.doesNotMatch(off, /automatic/);
+  assert.equal(namespaceStateFrom({ found: false }), null);
+  assert.equal(namespaceStateFrom(null), null);
+  const dir = tmp();
+  const now = 1_000_000;
+  const state = { own: false, ownKnown: true, ownWithPersonalToken: true, now, tmp: dir };
+  writeRecording("https://a", "acme", "ns1", false, state);
+  assert.deepEqual(readNamespaceState("https://a", "acme", "ns1", { now: now + 1000, tmp: dir }), {
+    on: false,
+    own: false,
+    ownKnown: true,
+    ownWithPersonalToken: true,
+    setAt: 0,
+    neverSet: false,
+    documentRulesNote: "",
+  });
+  // The boolean reader is unchanged for the conversation hook.
+  assert.equal(readRecording("https://a", "acme", "ns1", { now: now + 1000, tmp: dir }), false);
+  assert.equal(readNamespaceState("https://a", "acme", "ns1", { now: now + RECORDING_TTL_MS + 1, tmp: dir }), null);
+  // The flusher's entry (the switch alone) and an older server's (no `own`) are asked again.
+  writeRecording("https://a", "acme", "ns2", true, { now, tmp: dir });
+  assert.equal(readNamespaceState("https://a", "acme", "ns2", { now: now + 1000, tmp: dir }), null);
+  assert.equal(readRecording("https://a", "acme", "ns2", { now: now + 1000, tmp: dir }), true);
+});
+
+test("the primer states the switch instead of claiming automatic logging", () => {
+  // Recording off: the turns kept for memories are still searched, so no past session is unreachable.
+  assert.equal(
+    recordingPrimerLine(false, "agent-x"),
+    "# Loom: full transcripts are not recorded for agent-x; turns kept for memories are still searched. " +
+      "Do NOT call loom_conversation_create / loom_conversation_append yourself.",
+  );
   assert.match(recordingPrimerLine(true, "agent-x"), /conversation logging is automatic \(handled by the Stop hook\)/);
   assert.match(
     recordingPrimerLine(null, "agent-x"),
@@ -72,6 +112,16 @@ test("the primer states the switch instead of claiming automatic logging", () =>
       recordingPrimerLine(on, "n"),
       /Do NOT call loom_conversation_create \/ loom_conversation_append yourself/,
     );
+  }
+});
+
+test("the stop line is only for an own namespace that records", () => {
+  assert.equal(
+    recordingStopLine({ on: true, own: true }, "mine"),
+    '# Loom: recording is on for mine. If the user asks to stop, call loom_op {"op": "conversation.set_logging", "arguments": {"enabled": false}}.',
+  );
+  for (const state of [{ on: false, own: true }, { on: null, own: true }, { on: true, own: false }, null]) {
+    assert.equal(recordingStopLine(state, "mine"), "", JSON.stringify(state));
   }
 });
 

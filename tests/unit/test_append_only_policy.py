@@ -14,6 +14,7 @@ import pytest
 
 from server.memory.app import conflicts as cf
 from server.memory.domain import conflicts as conflict_rules
+from server.memory.domain.fact_scope import EVERYWHERE_KEY
 from tests.unit.test_conflict_check import _P1, _row, _RowsCH
 
 
@@ -31,6 +32,7 @@ async def _check(**kw: Any) -> conflict_rules.ConflictResult:
         new_value="DC change impact: cluster-a IMPROVED",
         new_embedding=[0.1, 0.2, 0.3],
         new_user_id="-",
+        write_scope=EVERYWHERE_KEY,
         **kw,
     )
 
@@ -48,7 +50,7 @@ def test_the_policy_is_a_declared_value() -> None:
 async def test_prefetched_append_only_answers_clear_with_no_statement(monkeypatch) -> None:
     ch = _RowsCH(_peer())
     monkeypatch.setattr(cf, "get_client", lambda: ch)
-    cfg = conflict_rules.WriteConfig(0.85, 0.97, "append_only", set(), None, "semantic")
+    cfg = conflict_rules.WriteConfig(0.85, 0.97, "append_only", {}, None, "semantic")
     res = await _check(**cfg.check_kwargs())
     assert res.verdict == "clear" and res.peers == [] and res.duplicate_of_id is None
     assert ch.sql == []  # the peer statement was never issued
@@ -75,7 +77,7 @@ async def test_other_policies_still_reach_a_verdict(monkeypatch) -> None:
     auto_reinforce — the verdict this decision switches off, still there."""
     ch = _RowsCH(_peer())
     monkeypatch.setattr(cf, "get_client", lambda: ch)
-    cfg = conflict_rules.WriteConfig(0.85, 0.97, "auto_reinforce", set(), None, "semantic")
+    cfg = conflict_rules.WriteConfig(0.85, 0.97, "auto_reinforce", {}, None, "semantic")
     res = await _check(**cfg.check_kwargs())
     assert res.verdict != "clear" and len(ch.sql) >= 1
 
@@ -94,5 +96,5 @@ async def test_an_unreadable_policy_keeps_the_gate(monkeypatch) -> None:
         return 0.85
 
     monkeypatch.setattr(cf, "_resolve_threshold", thr)
-    res = await _check(resolved_duplicate_threshold=0.97, allowlisted_keys=set())
+    res = await _check(resolved_duplicate_threshold=0.97, allowlisted_keys={})
     assert res.verdict != "clear"  # the cosine path ran against the peer

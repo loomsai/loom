@@ -25,9 +25,13 @@ _SEND = frozenset(
         "postBoundedResult",
         "postFireAndForget",
         "requestJson",
+        "httpFetch",
         "fetch",
+        "post_op",
     }
 )
+# A send whose op name is not its first argument: the position of that argument.
+_OP_POSITION = {"post_op": 2}
 _OP = re.compile(r"^[a-z_]+(?:\.[a-z_]+){1,2}$")
 _URL = re.compile(r"/v1/([a-z_]+(?:\.[a-z_]+){1,2})(?![a-z_])")
 _TOKEN = re.compile(
@@ -50,8 +54,18 @@ _SINGLE = (
     "sdk/typescript/src/session.ts",
     "sdk/typescript/src/runtime.ts",
     "frontend/src/lib/vitals.ts",
-    "server/cli/shell.py",
+    "server/cli/_ingest_http.py",
+    "server/cli/_ingest_sessions.py",
 )
+# Python modules scanned only inside these functions or classes, the ones that send
+# session content on their own.
+_PY_ENTRIES = {
+    "server/cli/_ingest_http.py": {"post_turn"},
+    # The extraction call a session import queues; its body is built by
+    # server/cli/_ingest_extract.py, which session_content_senders.json pins.
+    "server/cli/_ingest_sessions.py": {"_queue"},
+    "sdk/python/loom/memory.py": {"_SetCoalescer"},
+}
 
 
 @dataclass(frozen=True, order=True)
@@ -154,19 +168,21 @@ def _chain(node: ast.AST) -> list[str]:
 
 
 def python_sites(text: str, path: str, classes, attrs) -> set[Site]:
-    tree = ast.parse(text)
+    tree = ast.parse(text, filename=path)
     nodes = list(ast.walk(tree))
-    if path in {"server/cli/shell.py", "sdk/python/loom/memory.py"}:
-        entry = "_cmd_ingest_transcript" if path.endswith("shell.py") else "_SetCoalescer"
+    if path in _PY_ENTRIES:
+        entry_names = _PY_ENTRIES[path]
         entries = [
             n
             for n in nodes
             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-            and n.name == entry
+            and n.name in entry_names
         ]
-        if len(entries) != 1:
-            raise ValueError("automatic sender entry point changed: " + entry)
-        nodes = list(ast.walk(entries[0]))
+        if not entries:
+            raise ValueError(
+                "automatic sender entry point not found: " + ", ".join(sorted(entry_names))
+            )
+        nodes = [child for entry_node in entries for child in ast.walk(entry_node)]
     parents = {child: parent for parent in nodes for child in ast.iter_child_nodes(parent)}
     sites = set()
     occurrences: Counter[tuple[str, str]] = Counter()
@@ -176,9 +192,10 @@ def python_sites(text: str, path: str, classes, attrs) -> set[Site]:
         if isinstance(node, ast.Call):
             parts = _chain(node.func)
             if parts and (parts[-1] in _SEND or parts == ["urllib", "request", "Request"]):
+                position = _OP_POSITION.get(parts[-1], 0)
                 argument = (
-                    node.args[0]
-                    if node.args
+                    node.args[position]
+                    if len(node.args) > position
                     else next(
                         (k.value for k in node.keywords if k.arg in {"op", "operation"}), None
                     )
@@ -233,18 +250,21 @@ def collect(root: Path) -> set[Site]:
     sites = set()
     for path in sorted(paths):
         rel = path.relative_to(root).as_posix()
-        text = path.read_text(encoding="utf-8")
-        if path.suffix == ".sh":
-            code = "\n".join(
-                line
-                for line in text.splitlines()
-                if line.strip() and not line.lstrip().startswith("#")
-            )
-            sites.add(Site(rel, "<shell-entry>", _digest(code), 1))
-        else:
-            sites.update(
-                python_sites(text, rel, classes, attrs)
-                if path.suffix == ".py"
-                else javascript_sites(text, rel)
-            )
+        try:
+            text = path.read_text(encoding="utf-8")
+            if path.suffix == ".sh":
+                code = "\n".join(
+                    line
+                    for line in text.splitlines()
+                    if line.strip() and not line.lstrip().startswith("#")
+                )
+                sites.add(Site(rel, "<shell-entry>", _digest(code), 1))
+            else:
+                sites.update(
+                    python_sites(text, rel, classes, attrs)
+                    if path.suffix == ".py"
+                    else javascript_sites(text, rel)
+                )
+        except ValueError as e:
+            raise ValueError(f"{rel}: {e}") from e
     return sites

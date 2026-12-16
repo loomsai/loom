@@ -4,7 +4,7 @@ hook ConfigMap for the settings file, the config inline. */}}
 {{- define "loom.hookJob" -}}
 {{- $ := .root -}}
 {{- $name := include "loom.suffixed" (dict "root" $ "suffix" .name) -}}
-{{- if not $.Values.secrets.existingSecret }}
+{{- if not (include "loom.existingSecret" $) }}
 apiVersion: v1
 kind: Secret
 metadata:
@@ -73,7 +73,7 @@ spec:
           command: [sh, -c, {{ .command | quote }}]
           envFrom:
             - secretRef:
-                name: {{ ternary $.Values.secrets.existingSecret $name (ne $.Values.secrets.existingSecret "") }}
+                name: {{ default $name (include "loom.existingSecret" $) | quote }}
             {{- with $.Values.envFrom }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -144,7 +144,7 @@ rollout replaces them with pods that match. */}}
   "command" "{ [ -z \"$LOOM_JWT_SECRET_PREVIOUS\" ] || loom secrets reseal --dry-run; } && loom signing-key record-root && loom deployment publish --yes") }}
 ---
 {{- end }}
-{{- if and .Values.secrets.existingSecret .Values.secrets.jwtSecretPrevious }}
+{{- if and (include "loom.existingSecret" .) .Values.secrets.jwtSecretPrevious }}
 {{- fail "with secrets.existingSecret, put LOOM_JWT_SECRET_PREVIOUS in that Secret, not secrets.jwtSecretPrevious" }}
 {{- end }}
 {{- /* After the rollout, outside the outage: while LOOM_JWT_SECRET_PREVIOUS is

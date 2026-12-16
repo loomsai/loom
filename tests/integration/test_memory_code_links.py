@@ -4,7 +4,10 @@ links them, follows a rename, flags a changed body, leaves a memory whose code i
 out of search (and serves it again when the code comes back), honours the namespace
 policy and the person's holds, resolves a name once it is merged, and serves the links
 on code.symbol, memory.for_file, memory.get and memory.search, branch by branch. Loom
-never writes the memory itself.
+writes a memory's text only to bring it up to a rename its link followed, where the
+memory is held in the repository's code namespace and the repository is indexed on one
+branch. A coding session's fix record is written by its capture, and the definitions it
+changed are linked once trunk has the change.
 
 Handlers run in-process; skips without LOOM_CH_HOST (house rule).
 """
@@ -12,14 +15,18 @@ Handlers run in-process; skips without LOOM_CH_HOST (house rule).
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import os
-import subprocess
+import uuid
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from tests.integration._indexed_repo import Repo as _Repo
+from tests.integration._indexed_repo import index_commit
 from tests.integration._resources import unique_org
 
 pytestmark = pytest.mark.asyncio
@@ -51,62 +58,8 @@ _FUTURE = """class Planner:
 """
 
 
-class _Repo:
-    """A git working tree whose `.git` is the mirror the index reads."""
-
-    def __init__(self, root: Path) -> None:
-        self.root = root
-        root.mkdir(parents=True)
-        self._git("init", "-q", "-b", "main")
-        self._git("config", "user.email", "it@example.com")
-        self._git("config", "user.name", "it")
-
-    def _git(self, *args: str) -> str:
-        return subprocess.run(
-            ["git", *args], cwd=self.root, check=True, capture_output=True, text=True
-        ).stdout.strip()
-
-    def commit(self, files: dict[str, str | None], *, mv: tuple[str, str] | None = None) -> str:
-        if mv:
-            (self.root / mv[1]).parent.mkdir(parents=True, exist_ok=True)
-            self._git("mv", *mv)
-        for path, text in files.items():
-            p = self.root / path
-            if text is None:
-                self._git("rm", "-q", path)
-                continue
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(text)
-            self._git("add", path)
-        self._git("commit", "-q", "-m", "change")
-        return self._git("rev-parse", "HEAD")
-
-
-async def _index(ns: str, repo: _Repo, sha: str, paths: list[str]) -> None:
-    """What the ingest worker does for one commit: re-ingest the changed paths (a path no
-    longer in the tree is tombstoned) and advance the namespace's head."""
-    from server.code.app.index.ingest import ingest_file, tombstone_file
-    from server.code.store.index import CodeRepo
-    from server.embedding.fake import FakeNGramEmbedder
-    from server.settings import settings
-
-    code = CodeRepo()
-    for path in paths:
-        p = repo.root / path
-        if p.exists():
-            await ingest_file(
-                code,
-                ORG,
-                ns,
-                path=path,
-                source=p.read_bytes(),
-                commit_sha=sha,
-                embedding_model="fake-ngram-1024",
-                embedder=FakeNGramEmbedder(dim=settings.embedding_dim),
-            )
-        else:
-            await tombstone_file(code, ORG, ns, path=path, embedding_model="fake-ngram-1024")
-    await code.set_state(ORG, ns, "git_head", sha)
+# Every commit is indexed in the test's org.
+_index = functools.partial(index_commit, ORG)
 
 
 @pytest.fixture
@@ -143,6 +96,9 @@ async def env(ch_client, tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "code_self_service_enabled", True)
     # the writes below land at once; no in-flight write to wait for
     monkeypatch.setattr(settings, "memory_code_links_settle_seconds", 0)
+    # a lessons read is not cut by its wall-clock bound: these tests assert which
+    # lessons are served, and tests/unit/test_code_result_lessons.py covers the bound
+    monkeypatch.setattr(settings, "code_enrich_timeout_s", 30.0)
     set_registry_repos(entries, frozenset())
 
     async def _no_refresh() -> None:
@@ -204,6 +160,36 @@ async def _set_policy(namespace: str, policy: str) -> None:
         set_current_auth(None)
 
 
+async def _set_conflict_policy(namespace: str, policy: str) -> None:
+    """namespace.register as the namespace's owner, setting its conflict policy."""
+    from server.auth.context import set_current_auth
+    from server.auth.jwt import AuthInfo
+    from server.identity.api.models import NamespaceRegisterInput
+    from server.identity.app.namespace import handle_namespace_register
+    from server.operations.base import Role
+
+    set_current_auth(
+        AuthInfo(
+            subject="it@example.com",
+            org=ORG,
+            namespaces=(namespace,),
+            roles=(Role.ADMIN,),
+            is_service_account=False,
+        )
+    )
+    try:
+        await handle_namespace_register(
+            NamespaceRegisterInput(
+                org=ORG,
+                namespace=namespace,
+                owner_email="it@example.com",
+                default_conflict_policy=policy,
+            )
+        )
+    finally:
+        set_current_auth(None)
+
+
 async def _pass() -> Any:
     from server.memory.app import code_link_pass, code_link_recheck, code_links
 
@@ -211,12 +197,25 @@ async def _pass() -> Any:
     cursor = QUEUE_START
     while True:
         read = result.queued
-        cursor = await code_links.link_queued(cursor, 10_000, result)
+        cursor = await code_links.link_queued(cursor, 10_000, result, refused=[])
         if result.queued - read < 10_000:
             break
     await code_link_recheck.recheck_all(result)
     assert not result.errors, result.errors
     return result
+
+
+async def _cursor(name: str) -> str:
+    """The memory link worker's cursor `name` as stored ('' before its first pass)."""
+    from server.code.app import memory_links
+
+    return await memory_links.link_cursor(name, namespace=memory_links.MEMORY_CURSOR_NS)
+
+
+async def _set_cursor(name: str, value: str) -> None:
+    from server.code.app import memory_links
+
+    await memory_links.set_link_cursor(name, value, namespace=memory_links.MEMORY_CURSOR_NS)
 
 
 async def _search(namespace: str, query: str, **kw: Any) -> dict[str, str]:
@@ -269,6 +268,265 @@ async def _lessons(ns: str, name: str) -> list[dict[str, Any]]:
     finally:
         settings.default_namespace = settings_ns
     return list(out.definitions[0].lessons) if out.definitions else []
+
+
+@pytest.mark.parametrize("early_paths", [3, 4])
+async def test_grep_reads_a_later_path_with_a_matched_lesson(env, monkeypatch, early_paths) -> None:
+    from server.code.api.models_grep import CodeGrepInput
+    from server.code.app.grep import handle_code_grep
+    from server.code.app.result_lessons import WithLessons, grep_paths
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "code_intel_enabled", True)
+    monkeypatch.setattr(settings, "code_result_lessons_paths", 3)
+    target = "src/widgets/z_reader.py"
+    sources = {
+        f"src/widgets/helper_{i}.py": f"def helper_{i}():\n    return 'payload_marker'\n"
+        for i in range(early_paths)
+    }
+    sources[target] = (
+        "class EntryReader:\n    def read_entry(self):\n        return 'payload_marker'\n"
+    )
+    sha = env.commit(sources)
+    await _index(TRUNK, env, sha, list(sources))
+    memory_id = await _remember(
+        MEM,
+        "notes/entry-reader",
+        "`EntryReader.read_entry` reuses the active reader.",
+        files=[target],
+    )
+    await _pass()
+    (anchor,) = await _links(memory_id)
+    assert anchor["path"] == target and anchor["state"] == "fresh"
+
+    result = await WithLessons(handle_code_grep, grep_paths)(
+        CodeGrepInput(org=ORG, namespace=TRUNK, pattern="payload_marker", lesson_namespaces=[MEM])
+    )
+    assert list(dict.fromkeys(match["path"] for match in result.matches)) == list(sources)
+    assert [(row["path"], row["memory_key"], row["code_state"]) for row in result.lessons] == [
+        (target, "notes/entry-reader", "fresh"),
+    ]
+
+
+async def test_code_read_focuses_lessons_on_returned_source_windows(env, monkeypatch) -> None:
+    from server.auth.context import set_current_auth
+    from server.auth.jwt import AuthInfo
+    from server.code.api.models_read import CodeReadInput
+    from server.operations.base import Role
+    from server.operations.registry import OPERATIONS_BY_NAME
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "code_intel_enabled", True)
+    monkeypatch.setattr(settings, "code_result_lessons_paths", 1)
+    helper, reader = "src/widgets/helper.py", "src/widgets/reader.py"
+    sha = env.commit({helper: _UTIL, reader: _READER})
+    await _index(TRUNK, env, sha, [helper, reader])
+    await _remember(MEM, "notes/read-rows", "Use `Reader.read_rows` for paging.", files=[reader])
+    await _remember(MEM, "notes/fetch", "Use `fetch_page` to keep URLs intact.", files=[reader])
+    await _pass()
+
+    read = OPERATIONS_BY_NAME["code.read"].handler
+    request = CodeReadInput(
+        org=ORG,
+        namespace=TRUNK,
+        ranges=[f"{helper}:1", f"{reader}:2-3", f"{reader}:99"],
+        lesson_namespaces=[MEM],
+    )
+    result = await read(request)
+    assert [row.status for row in result.results] == ["complete", "complete", "out_of_range"]
+    assert [(row["memory_key"], row["code_state"]) for row in result.lessons] == [
+        ("notes/read-rows", "fresh"),
+    ]
+    assert result.lessons_left_out == 1
+    disabled = await read(request.model_copy(update={"include_lessons": False}))
+    assert disabled.results == result.results
+    assert "lessons" not in disabled.model_dump()
+    unavailable = await read(request.model_copy(update={"ranges": [f"{reader}:99"]}))
+    assert "lessons" not in unavailable.model_dump()
+    set_current_auth(
+        AuthInfo(
+            subject="code-reader@example.com",
+            org=ORG,
+            namespaces=(TRUNK,),
+            roles=(Role.VIEWER,),
+            is_service_account=False,
+        )
+    )
+    try:
+        scoped = await read(request)
+    finally:
+        set_current_auth(None)
+    assert scoped.results == result.results
+    assert "lessons" not in scoped.model_dump()
+
+
+async def test_code_read_requires_a_matching_revision_for_linked_lessons(env, monkeypatch) -> None:
+    from server.code.api.models_read import CodeReadInput
+    from server.operations.registry import OPERATIONS_BY_NAME
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "code_intel_enabled", True)
+    reader = "src/widgets/reader.py"
+    on_branch = _READER.replace("return url", 'return "release_old"')
+    on_trunk = _READER.replace("return url", 'return "trunk_new"')
+    older = env.commit({reader: on_branch})
+    await _index(BRANCH, env, older, [reader])
+    newer = env.commit({reader: on_trunk})
+    await _index(TRUNK, env, newer, [reader])
+    mid = await _remember(MEM, "notes/fetch", '`fetch_page` returns "trunk_new".', files=[reader])
+    await _pass()
+
+    read = OPERATIONS_BY_NAME["code.read"].handler
+    request = CodeReadInput(
+        org=ORG, namespace=TRUNK, ranges=[f"{reader}:6-7"], lesson_namespaces=[MEM]
+    )
+    trunk = await read(request)
+    assert [(row["memory_key"], row["code_state"]) for row in trunk.lessons] == [
+        ("notes/fetch", "fresh"),
+    ]
+    branch = await read(request.model_copy(update={"namespace": BRANCH}))
+    assert branch.results[0].indexed_commit == older
+    assert "release_old" in branch.results[0].windows[0].text
+    assert not branch.lessons
+    await _index(BRANCH, env, newer, [reader])
+    removed = env.commit({reader: on_trunk.split("\ndef fetch_page", 1)[0]})
+    await _index(TRUNK, env, removed, [reader])
+    await _pass()
+    assert (await _links(mid))[0]["state"] in {"missing", "unresolved"}
+    retained = await read(request.model_copy(update={"namespace": BRANCH}))
+    assert retained.results[0].indexed_commit == newer
+    assert "trunk_new" in retained.results[0].windows[0].text
+    assert not retained.lessons
+
+
+async def test_code_read_checks_the_served_memory_against_the_link(env, monkeypatch) -> None:
+    from server.code.api.models_read import CodeReadInput
+    from server.memory.api.models_crud import MemoryUpdateByIdInput
+    from server.memory.api.models_for_file import MemoryForFileInput
+    from server.memory.app import for_file
+    from server.memory.app.update import handle_memory_update_by_id
+    from server.operations.registry import OPERATIONS_BY_NAME
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "code_intel_enabled", True)
+    reader = "src/widgets/reader.py"
+    sha = env.commit({reader: _READER})
+    await _index(TRUNK, env, sha, [reader])
+    mid = await _remember(MEM, "notes/contract", "`fetch_page` returns the URL.", files=[reader])
+    await _pass()
+    listing = MemoryForFileInput(org=ORG, namespace=MEM, path=reader, extra_namespaces=[TRUNK])
+    old_links = await for_file._linked(listing, reader, [MEM, TRUNK])
+    assert old_links and old_links[mid][0]["qualified_name"].endswith("fetch_page")
+    rewritten = await handle_memory_update_by_id(
+        MemoryUpdateByIdInput(org=ORG, memory_id=mid, value="`Reader.read_rows` keeps the limit.")
+    )
+    assert rewritten.updated
+
+    async def read_late_listing(_input, _path, _namespaces):
+        return old_links
+
+    monkeypatch.setattr(for_file, "_linked", read_late_listing)
+    result = await OPERATIONS_BY_NAME["code.read"].handler(
+        CodeReadInput(org=ORG, namespace=TRUNK, ranges=[f"{reader}:6-7"], lesson_namespaces=[MEM])
+    )
+    assert "def fetch_page" in result.results[0].windows[0].text
+    assert not result.lessons
+
+
+async def test_code_read_keeps_restored_copy_links_in_their_namespace(env, monkeypatch) -> None:
+    from server.auth.context import set_current_auth
+    from server.auth.jwt import AuthInfo
+    from server.code.api.models_read import CodeReadInput
+    from server.identity.api.models import NamespaceRestoreInput, NamespaceSnapshotInput
+    from server.identity.app.namespace_snapshot import (
+        handle_namespace_restore,
+        handle_namespace_snapshot,
+    )
+    from server.operations.base import Role
+    from server.operations.registry import OPERATIONS_BY_NAME
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "code_intel_enabled", True)
+    reader = "src/widgets/reader.py"
+    sha = env.commit({reader: _READER})
+    await _index(TRUNK, env, sha, [reader])
+    mid = await _remember(MEM, "notes/fetch", "`fetch_page` returns the URL.", files=[reader])
+    await _pass()
+    assert (await _links(mid))[0]["state"] == "fresh"
+    set_current_auth(
+        AuthInfo(
+            subject="it@example.com",
+            org=ORG,
+            namespaces=("*",),
+            roles=(Role.ADMIN,),
+            is_service_account=False,
+        )
+    )
+    try:
+        snapshot = await handle_namespace_snapshot(
+            NamespaceSnapshotInput(org=ORG, namespace=MEM, include_audit_tail_n=0)
+        )
+        copy = await handle_namespace_restore(
+            NamespaceRestoreInput(org=ORG, target_namespace=FLAGGED, payload=snapshot)
+        )
+    finally:
+        set_current_auth(None)
+    assert copy.restored
+
+    result = await OPERATIONS_BY_NAME["code.read"].handler(
+        CodeReadInput(
+            org=ORG, namespace=TRUNK, ranges=[f"{reader}:6-7"], lesson_namespaces=[MEM, FLAGGED]
+        )
+    )
+    assert {row["namespace"]: row["code_state"] for row in result.lessons} == {
+        MEM: "fresh",
+        FLAGGED: "",
+    }
+
+
+@pytest.mark.parametrize("hidden", ["deleted", "high"])
+async def test_grep_keeps_visible_lessons_ahead_of_ineligible_links(
+    env, monkeypatch, hidden
+) -> None:
+    from server.code.api.models_grep import CodeGrepInput
+    from server.code.app.grep import handle_code_grep
+    from server.code.app.result_lessons import WithLessons, grep_paths
+    from server.memory.api.models_crud import MemoryDeleteInput
+    from server.memory.app.handlers import handle_memory_delete
+    from server.memory.store import code_links
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "code_intel_enabled", True)
+    monkeypatch.setattr(settings, "code_result_lessons_paths", 2)
+    prior, first, last = ("src/a.py", "src/b.py", "src/c.py")
+    sources = {
+        prior: "def file_helper():\n    return 'payload_marker'\n",
+        first: "def first_reader():\n    return 'payload_marker'\n",
+        last: "def last_reader():\n    return 'payload_marker'\n",
+    }
+    sha = env.commit(sources)
+    await _index(TRUNK, env, sha, list(sources))
+    claim = "`first_reader` uses the default buffer."
+    mid = await _remember(MEM, "first", claim, files=[first])
+    await _remember(MEM, "file-rule", "Keep the old interface.", files=[prior])
+    await _remember(MEM, "last", "`last_reader` releases the buffer.", files=[last])
+    await _pass()
+    if hidden == "deleted":
+        await handle_memory_delete(
+            MemoryDeleteInput(org=ORG, namespace=MEM, agent="claude-code", memory_key="first")
+        )
+    else:
+        await _remember(MEM, "first", claim, files=[first], sensitivity="high")
+    assert any(link["state"] == "fresh" for link in await code_links.for_memories(ORG, [mid]))
+
+    result = await WithLessons(handle_code_grep, grep_paths)(
+        CodeGrepInput(org=ORG, namespace=TRUNK, pattern="payload_marker", lesson_namespaces=[MEM])
+    )
+    assert list(dict.fromkeys(match["path"] for match in result.matches)) == list(sources)
+    assert {row["memory_key"]: row["path"] for row in result.lessons} == {
+        "file-rule": prior,
+        "last": last,
+    }
 
 
 async def test_memories_follow_their_code(env, monkeypatch) -> None:
@@ -380,6 +638,23 @@ async def test_memories_follow_their_code(env, monkeypatch) -> None:
     assert [(c.path, c.state) for c in got.code] == [("src/widgets/readers.py", "changed")]
     states = await _search(MEM, "fetch_page retries on code 115")
     assert states.get("fetch-retry") == "changed", states
+    # the hit names the commit, and its reader line says so
+    from server.memory.api.models_search import MemorySearchInput
+    from server.memory.app.search.handler import handle_memory_search
+
+    read = await handle_memory_search(
+        MemorySearchInput(
+            org=ORG,
+            namespace=MEM,
+            agent="*",
+            query="fetch_page retries on code 115",
+            render="reader",
+        )
+    )
+    retried = next(h for h in read.results if h.memory_key == "fetch-retry")
+    assert (retried.code_state, retried.code_changed_since) == ("changed", c2)
+    line = next(p for p in read.reader_block.split("\n\n") if "[fetch-retry]" in p)
+    assert f"(its code changed since it was written, commit {c2[:12]}:" in line
     report = await handle_namespace_validate(NamespaceValidateInput(org=ORG, namespace=MEM))
     stale = next(f for f in report.findings if f.check == "code_links_stale")
     assert {s["memory_key"] for s in stale.samples} == {"fetch-retry", "helper-pinned"}
@@ -448,6 +723,214 @@ async def test_a_rename_alone_moves_the_link(env) -> None:
     await _pass()
     (link,) = await _links(mid)
     assert (link["symbol"].rsplit("::", 1)[-1], link["state"]) == ("load_rows", "moved")
+
+    # Loom wrote no new text, so the reads that serve the link name where the code is now
+    # and what the memory still calls it
+    path, now, was = "src/widgets/io.py", link["symbol"], link["was_symbol"]
+    assert (link["path"], link["start_line"], link["end_line"]) == (path, 1, 3)
+    assert (link["was_path"], was.rsplit("::", 1)[-1]) == (path, "fetch_rows")
+    note = f"(code moved: `{was}` is now `{now}` at {path}:1-3)"
+
+    from server.memory.api.models_for_file import MemoryForFileInput
+    from server.memory.api.models_search import MemorySearchInput
+    from server.memory.app.for_file import handle_memory_for_file
+    from server.memory.app.search.handler import handle_memory_search
+
+    read = await handle_memory_search(
+        MemorySearchInput(
+            org=ORG, namespace=MEM, agent="*", query="fetch_rows drops empty rows", render="reader"
+        )
+    )
+    hit = next(h for h in read.results if h.memory_key == "fetch-rows")
+    assert hit.code_state == "moved"
+    assert [m.model_dump() for m in hit.code_moved] == [link]
+    line = next(p for p in read.reader_block.split("\n\n") if "[fetch-rows]" in p)
+    assert note in line
+    hook = await handle_memory_for_file(
+        MemoryForFileInput(org=ORG, namespace=MEM, path=path, extra_namespaces=[TRUNK])
+    )
+    (row,) = [h for h in hook.hits if h.memory_key == "fetch-rows"]
+    assert [m.model_dump() for m in row.code_moved] == [link]
+    assert note in hook.rendered
+    (lesson,) = await _lessons(TRUNK, "load_rows")
+    assert (lesson["code_state"], lesson["code_moved"][0]["was_symbol"]) == ("moved", was)
+
+    # renamed back: the link is where the memory says it is, and no reader adds a note
+    c3 = repo.commit({"src/widgets/io.py": src})
+    await _index(TRUNK, repo, c3, ["src/widgets/io.py"])
+    await _pass()
+    (link,) = await _links(mid)
+    assert (link["symbol"], link["was_path"], link["was_symbol"]) == (was, "", "")
+    hook = await handle_memory_for_file(
+        MemoryForFileInput(org=ORG, namespace=MEM, path=path, extra_namespaces=[TRUNK])
+    )
+    assert "code moved" not in hook.rendered
+
+
+async def test_a_function_moved_with_an_edit_is_followed_past_a_new_export_list(env) -> None:
+    repo = env
+    keep = "def keep():\n    return 0\n"
+    rows = "def fetch_rows(n):\n    out = []\n    for i in range(n):\n        out.append(i)\n    return out\n"
+    count = "def count_rows(rows):\n    total = 0\n    for _ in rows:\n        total += 1\n    return total\n"
+    c1 = repo.commit({"src/mv/a.py": rows + "\n\n" + keep, "src/mv/c.py": count + "\n\n" + keep})
+    await _index(TRUNK, repo, c1, ["src/mv/a.py", "src/mv/c.py"])
+    moved = await _remember(MEM, "fetch-rows-moved", "`fetch_rows` returns the first n integers")
+    gone = await _remember(MEM, "count-rows-gone", "`count_rows` counts the rows it is given")
+    await _pass()
+    exports = keep + '\n\n__all__ = ["keep"]\n'
+    c2 = repo.commit(
+        {
+            "src/mv/a.py": exports,
+            "src/mv/b.py": rows.replace("append(i)", "append(i * 2)"),
+            "src/mv/c.py": exports,
+        }
+    )
+    await _index(TRUNK, repo, c2, ["src/mv/a.py", "src/mv/b.py", "src/mv/c.py"])
+    await _pass()
+    (link,) = await _links(moved)
+    assert (link["path"], link["symbol"].rsplit("::", 1)[-1], link["state"]) == (
+        "src/mv/b.py",
+        "fetch_rows",
+        "changed",
+    )
+    # deleted beside the same export list, its name nowhere else: not called gone
+    assert [(x["path"], x["state"]) for x in await _links(gone)] == [("src/mv/c.py", "unresolved")]
+
+
+_LONG_ROWS = (
+    "def fetch_rows(conn, n, start=0):\n    rows = []\n    for i in range(start, n):\n"
+    "        row = conn.read(i)\n        if row:\n            rows.append(row)\n"
+    "    return rows\n"
+)
+
+
+async def test_a_definition_renamed_as_it_moves_to_another_file_is_followed(env) -> None:
+    repo = env
+    keep = "def keep():\n    return 0\n"
+    c1 = repo.commit({"src/widgets/io.py": keep + "\n\n" + _LONG_ROWS})
+    await _index(TRUNK, repo, c1, ["src/widgets/io.py"])
+    mid = await _remember(MEM, "fetch-rows", "`fetch_rows` drops empty rows")
+    await _pass()
+    # one commit takes it out of io.py and brings it into a new file under another name
+    moved = {
+        "src/widgets/io.py": keep,
+        "src/widgets/rows.py": _LONG_ROWS.replace("fetch_rows", "warm_up"),
+    }
+    c2 = repo.commit(moved)
+    await _index(TRUNK, repo, c2, list(moved))
+    result = await _pass()
+    assert result.wide_ranges == 0
+    (link,) = await _links(mid)
+    assert (link["path"], link["symbol"], link["state"]) == (
+        "src/widgets/rows.py",
+        "src.widgets.rows::warm_up",
+        "moved",
+    )
+    # served, on the definition it is now, with its text as written
+    assert (await _search(MEM, "fetch_rows drops empty rows")).get("fetch-rows") == "moved"
+    lessons = await _lessons(TRUNK, "warm_up")
+    assert [(x["memory_key"], x["code_state"]) for x in lessons] == [("fetch-rows", "moved")]
+    assert (await _row(mid)).value == "`fetch_rows` drops empty rows"
+    # a later commit that removes it brings nothing in: the code is gone
+    c3 = repo.commit({"src/widgets/rows.py": None})
+    await _index(TRUNK, repo, c3, ["src/widgets/rows.py"])
+    await _pass()
+    assert [x["state"] for x in await _links(mid)] == ["missing"]
+
+
+async def test_a_file_link_follows_its_cited_lines_and_the_definition_its_memory_names(
+    env,
+) -> None:
+    repo = env
+    path = "src/widgets/dates.py"
+    src = "from http import http_date\n\n\ndef dump(o):\n    return http_date(o)\n"
+    c1 = repo.commit({path: src})
+    await _index(TRUNK, repo, c1, [path])
+    claim = "dates go through `http_date`"
+    cited = await _remember(MEM, "dates", claim, files=[path])
+    named = await _remember(MEM, "delta", "`dump_delta` returns seconds", files=[path])
+    # a qualified name waits as pending beside the file link
+    waited = await _remember(MEM, "millis", "`dates.dump_delta` is in seconds", files=[path])
+    rule = await _remember(MEM, "tiny", "keep this module tiny", files=[path])
+    await _pass()
+    # the file holds no definition any of them names
+    for mid in (cited, named, waited, rule):
+        assert [(link["symbol"], link["state"]) for link in await _links(mid)] == [("", "fresh")]
+
+    # c2: the function a memory names merges; the lines another one cites stay
+    merged = src + "\n\ndef dump_delta(o):\n    return o.total_seconds()\n"
+    c2 = repo.commit({path: merged})
+    await _index(TRUNK, repo, c2, [path])
+    await _pass()
+    for mid in (named, waited):  # the definition's link alone: no file link beside it
+        (link,) = await _links(mid)
+        assert (link["symbol"].rsplit("::", 1)[-1], link["state"]) == ("dump_delta", "fresh")
+    for mid in (cited, rule):
+        assert [(link["symbol"], link["state"]) for link in await _links(mid)] == [("", "fresh")]
+
+    # c3: a cited line and the merged function are edited; the rule cites neither
+    edited = merged.replace("return http_date(o)", "return http_date(o).lower()")
+    c3 = repo.commit({path: edited.replace("o.total_seconds()", "o.total_seconds() * 1000")})
+    await _index(TRUNK, repo, c3, [path])
+    await _pass()
+    for mid in (cited, named, waited):
+        assert [(link["state"], link["changed_since"]) for link in await _links(mid)] == [
+            ("changed", c3)
+        ]
+    assert [link["state"] for link in await _links(rule)] == ["fresh"]
+    assert (await _search(MEM, claim)).get("dates") == "changed"
+
+    # c4: the cited line is back
+    c4 = repo.commit({path: merged.replace("o.total_seconds()", "o.total_seconds() * 1000")})
+    await _index(TRUNK, repo, c4, [path])
+    await _pass()
+    assert [link["state"] for link in await _links(cited)] == ["fresh"]
+
+
+async def test_a_refresh_follows_the_links_to_the_head_it_indexed(env, monkeypatch) -> None:
+    """`code.refresh` with `wait`: the links read the pushed commit when it returns, with no
+    link pass in between and nothing judged; while another pass checks the repository the
+    refresh still answers, and the links wait."""
+    import server.code.app.index.ingest_pass as ingest_pass
+    from server.code.api.models_ingest import CodeRefreshInput
+    from server.code.app.index.pass_budget import CodeIngestResult
+    from server.code.app.ingest import handle_code_refresh
+    from server.memory.app import code_link_judge, code_link_pass
+    from server.settings import settings
+
+    repo = env
+    src = "def fetch_rows(conn, n):\n    rows = conn.read(n)\n    return [r for r in rows if r]\n"
+    c1 = repo.commit({"src/widgets/io.py": src})
+    await _index(TRUNK, repo, c1, ["src/widgets/io.py"])
+    await _set_policy(MEM, "revise")
+    mid = await _remember(MEM, "fetch-rows", "`fetch_rows` drops empty rows")
+    await _pass()
+    assert [link["state"] for link in await _links(mid)] == ["fresh"]
+    c2 = repo.commit({"src/widgets/io.py": src.replace("if r]", "if r is not None]")})
+    judged: list[str] = []
+
+    async def ingest(org: str = "", namespace: str = "") -> CodeIngestResult:
+        # the refresh's ingest pass, as `_index` stands in for it everywhere in this file
+        await _index(namespace, repo, c2, ["src/widgets/io.py"])
+        return CodeIngestResult(commits=1, head=c2)
+
+    async def judge(claim: str, before: str, after: str) -> tuple[str, str]:
+        judged.append(claim)
+        return "holds", ""
+
+    monkeypatch.setattr(settings, "code_intel_enabled", True)
+    monkeypatch.setattr(ingest_pass, "run_pass", ingest)
+    monkeypatch.setattr(code_link_judge, "judge_claim", judge)
+    refresh = CodeRefreshInput(org=ORG, namespace=TRUNK, wait=True)
+    async with code_link_pass.repository_locks.lease(code_link_pass.lock_name(ORG, TRUNK)):
+        out = await handle_code_refresh(refresh)
+    assert (out.triggered, out.head_after) == (True, c2)
+    assert [link["state"] for link in await _links(mid)] == ["fresh"]
+    out = await handle_code_refresh(refresh)
+    assert (out.triggered, out.head_after) == (True, c2)
+    (link,) = await _links(mid)
+    assert (link["state"], link["changed_since"]) == ("changed", c2)
+    assert judged == []  # a `revise` claim waits for the link worker's budget
 
 
 async def test_a_file_named_by_its_basename_resolves_to_its_one_live_path(env) -> None:
@@ -518,6 +1001,70 @@ async def test_new_files_relink_and_a_deleted_memory_drops_its_links(env) -> Non
     assert await _links(mid) == []
 
 
+async def test_a_raw_tool_observation_is_never_linked_and_the_sweep_drops_a_link_it_holds(
+    env,
+) -> None:
+    from server.code.domain.index.remote import repo_tag
+    from server.core.ch import get_client
+    from server.memory.api.models_for_file import MemoryForFileInput
+    from server.memory.api.models_observe import ObserveRecordInput
+    from server.memory.app.code_link_reads import inputs_now
+    from server.memory.app.for_file import handle_memory_for_file
+    from server.memory.app.observe import handle_observe_record
+    from server.memory.store import code_links as store
+
+    c1 = env.commit({"src/reader.py": _READER})
+    await _index(TRUNK, env, c1, ["src/reader.py"])
+    await _remember(MEM, "reader-rule", "`Reader.read_rows` takes a limit")
+    # a tool call of a plugin session: the session's `repo:` tag, output that names code
+    seen = await handle_observe_record(
+        ObserveRecordInput(
+            org=ORG,
+            namespace=MEM,
+            agent="claude-code",
+            session_id="s1",
+            tool_name="Read",
+            tool_input={"file_path": "src/reader.py"},
+            tool_output="`Reader.read_rows` returns its limit",
+            tags=[repo_tag(REMOTE)],
+        )
+    )
+    await _pass()
+
+    async def served() -> list[str]:
+        out = await handle_memory_for_file(
+            MemoryForFileInput(
+                org=ORG, namespace=MEM, path="src/reader.py", tags=[repo_tag(REMOTE)]
+            )
+        )
+        return sorted(h.memory_key for h in out.hits)
+
+    assert await served() == ["reader-rule"]
+    # an observation's stored link, written past the store's own drop: served until the
+    # sweep reaches it
+    mid = seen.memory_id
+    (head,) = await store.memory_heads(ORG, [mid])
+    stored = store.link_row(
+        org=ORG,
+        code_namespace=TRUNK,
+        path="src/reader.py",
+        qualified_name="Reader.read_rows",
+        namespace=MEM,
+        memory_id=mid,
+        memory_key=seen.memory_key,
+        agent="claude-code",
+        session_id="s1",
+        inputs_hash=inputs_now(ORG, head),
+        checked_commit=c1,
+    )
+    await get_client().insert(store.TABLE, [dict(stored)])
+    assert await served() == sorted(["reader-rule", seen.memory_key])
+    after: tuple[str, ...] | None = (ORG, TRUNK, "", "", "", "00000000-0000-0000-0000-000000000000")
+    while after is not None and after[:2] == (ORG, TRUNK):
+        after, _ = await store.sweep_page(after, 1000)
+    assert await served() == ["reader-rule"]
+
+
 async def test_revise_skips_what_it_cannot_judge_and_a_holding_claim_re_anchors(
     env, monkeypatch, ch_client
 ) -> None:
@@ -562,14 +1109,14 @@ async def test_a_write_landing_after_later_ones_is_still_linked(env) -> None:
     early_version = memory_repo.next_version()  # a writer takes its version, then embeds
     await _remember(MEM, "later", "an unrelated later write")
     first = code_link_pass.PassResult()
-    cursor = await code_links.link_queued(QUEUE_START, 10_000, first)  # past both
+    cursor = await code_links.link_queued(QUEUE_START, 10_000, first, refused=[])  # past both
     head = await _row(mid)
     row = memory_repo.build_memory_version_row(
         head, value='"`late_value` is nine"', content_sha256="late", version=early_version
     )
     await memory_repo.insert_memory_versions([row])  # lands now, with an older version
     second = code_link_pass.PassResult()
-    await code_links.link_queued(cursor, 10_000, second)
+    await code_links.link_queued(cursor, 10_000, second, refused=[])
     assert [link["symbol"].rsplit("::", 1)[-1] for link in await _links(mid)] == ["late_value"]
 
 
@@ -688,7 +1235,7 @@ async def test_a_bulk_write_larger_than_a_page_is_linked_whole(env) -> None:
     )
     result = code_link_pass.PassResult()
     for _ in range(10):
-        nxt = await code_links.link_queued(cursor, 5, result)
+        nxt = await code_links.link_queued(cursor, 5, result, refused=[])
         if nxt == cursor:
             break
         cursor = nxt
@@ -774,7 +1321,6 @@ async def test_a_key_two_agents_share_carries_each_ones_own_code_state(env) -> N
 
 
 async def test_existing_memories_are_backfilled_on_the_first_pass(env, ch_client) -> None:
-    from server.code.app import memory_links
     from server.memory.workers.code_links import run_pass
 
     repo = env
@@ -782,11 +1328,11 @@ async def test_existing_memories_are_backfilled_on_the_first_pass(env, ch_client
     await _index(TRUNK, repo, c1, ["src/old.py"])
     mid = await _remember(MEM, "legacy", "`legacy_value` is eight")
     ch_client.command("TRUNCATE TABLE loom.memory_code_link_queue")  # written before the queue
-    await memory_links.set_link_cursor("queue", "")
-    await memory_links.set_link_cursor("backfill", "")
+    await _set_cursor("queue", "")
+    await _set_cursor("backfill", "")
     for _ in range(50):
         await run_pass()
-        if await memory_links.link_cursor("backfill") == _BACKFILL_DONE:
+        if await _cursor("backfill") == _BACKFILL_DONE:
             break
     assert [link["symbol"].rsplit("::", 1)[-1] for link in await _links(mid)] == ["legacy_value"]
 
@@ -860,7 +1406,6 @@ async def test_the_fingerprint_is_the_heads_not_an_unpublished_commits(env) -> N
 async def test_a_worker_stopped_past_the_queue_ttl_backfills_an_empty_queue(env, ch_client) -> None:
     import json
 
-    from server.code.app import memory_links
     from server.memory.store import code_links as store
     from server.memory.workers.code_links import run_pass
 
@@ -873,14 +1418,14 @@ async def test_a_worker_stopped_past_the_queue_ttl_backfills_an_empty_queue(env,
     ch_client.command("TRUNCATE TABLE loom.memory_code_link_queue")  # aged out
     horizon = await store.queue_horizon()
     old = [horizon - 10**6, 0, "", "", "", "", "", ""]
-    await memory_links.set_link_cursor("queue", json.dumps(old))
-    await memory_links.set_link_cursor("backfill", _BACKFILL_DONE)
+    await _set_cursor("queue", json.dumps(old))
+    await _set_cursor("backfill", _BACKFILL_DONE)
     for _ in range(50):
         await run_pass()
-        if await memory_links.link_cursor("backfill") == _BACKFILL_DONE:
+        if await _cursor("backfill") == _BACKFILL_DONE:
             break
     assert [link["symbol"].rsplit("::", 1)[-1] for link in await _links(mid)] == ["q_two"]
-    assert json.loads(await memory_links.link_cursor("queue"))[0] > horizon
+    assert json.loads(await _cursor("queue"))[0] > horizon
 
 
 async def test_a_pass_behind_the_queue_ttl_that_fails_still_owes_its_backfill(
@@ -901,11 +1446,11 @@ async def test_a_pass_behind_the_queue_ttl_that_fails_still_owes_its_backfill(
     await _remember(MEM, "q", "`q_two` is two")  # an edit the stopped worker never read
     ch_client.command("TRUNCATE TABLE loom.memory_code_link_queue")  # aged out
     horizon = await store.queue_horizon()
-    await memory_links.set_link_cursor("queue", json.dumps([horizon - 10**6, 0, *[""] * 6]))
-    await memory_links.set_link_cursor("backfill", _BACKFILL_DONE)
+    await _set_cursor("queue", json.dumps([horizon - 10**6, 0, *[""] * 6]))
+    await _set_cursor("backfill", _BACKFILL_DONE)
     # no repository is new: only the queue's TTL owes the backfill
     configured = memory_links.configured_code_namespaces()
-    await memory_links.set_link_cursor("repos", json.dumps(configured))
+    await _set_cursor("repos", json.dumps(configured))
 
     async def down(*args: Any) -> Any:
         raise RuntimeError("backfill read failed")
@@ -914,10 +1459,10 @@ async def test_a_pass_behind_the_queue_ttl_that_fails_still_owes_its_backfill(
         m.setattr(code_links, "backfill", down)
         # the queue cursor moves on, then the backfill fails: an error, the recheck still runs
         assert (await run_pass())["errors"] == 1
-    assert json.loads(await memory_links.link_cursor("queue"))[0] > horizon
+    assert json.loads(await _cursor("queue"))[0] > horizon
     for _ in range(50):
         await run_pass()
-        if await memory_links.link_cursor("backfill") == _BACKFILL_DONE:
+        if await _cursor("backfill") == _BACKFILL_DONE:
             break
     assert [link["symbol"].rsplit("::", 1)[-1] for link in await _links(mid)] == ["q_two"]
 
@@ -941,15 +1486,15 @@ async def test_a_backfill_in_progress_behind_the_queue_ttl_starts_over(env, ch_c
     await _remember(MEM, "q", "`q_two` is two")  # written while the worker was stopped
     ch_client.command("TRUNCATE TABLE loom.memory_code_link_queue")  # aged out
     horizon = await store.queue_horizon()
-    await memory_links.set_link_cursor("queue", json.dumps([horizon - 10**6, 0, *[""] * 6]))
+    await _set_cursor("queue", json.dumps([horizon - 10**6, 0, *[""] * 6]))
     # a scan in progress, already past this memory
     past = {"after": [*ident[:5], ident[5] + "~"]}
-    await memory_links.set_link_cursor("backfill", json.dumps(past))
+    await _set_cursor("backfill", json.dumps(past))
     configured = memory_links.configured_code_namespaces()
-    await memory_links.set_link_cursor("repos", json.dumps(configured))
+    await _set_cursor("repos", json.dumps(configured))
     for _ in range(50):
         await run_pass()
-        if await memory_links.link_cursor("backfill") == _BACKFILL_DONE:
+        if await _cursor("backfill") == _BACKFILL_DONE:
             break
     assert [x["symbol"].rsplit("::", 1)[-1] for x in await _links(mid)] == ["q_two"]
 
@@ -981,7 +1526,7 @@ async def test_the_backfill_drops_links_of_a_memory_that_no_longer_names_a_repos
     ch_client.command("OPTIMIZE TABLE loom.memory FINAL")  # and the tagged version merged away
     cursor: tuple[str, ...] | None = None
     while True:
-        cursor = await code_links.backfill(cursor, 500, code_link_pass.PassResult())
+        cursor = await code_links.backfill(cursor, 500, code_link_pass.PassResult(), refused=[])
         if cursor is None:
             break
     assert await _links(mid) == []
@@ -1023,6 +1568,287 @@ async def test_validate_counts_only_repositories_the_caller_may_read(env) -> Non
     assert (await stale_for((MEM, TRUNK))).count == 1
     memory_only = await stale_for((MEM,))
     assert (memory_only.count, memory_only.samples) == (0, [])
+
+
+async def test_validate_lists_the_edit_a_followed_rename_allows_and_an_update_applies_it(
+    env,
+) -> None:
+    """After a rename the link follows, the memory's text still says the old name. The
+    report lists the edit its spelling allows, or why none is offered, and writes
+    nothing; memory.update with the listed hash applies it, the link pass links the
+    revised memory where the code is, and a caller who may not read the repository is
+    told nothing."""
+    from fastapi import HTTPException
+
+    from server.auth.context import set_current_auth
+    from server.auth.jwt import AuthInfo
+    from server.identity.api.models_namespace_catalog import NamespaceValidateInput
+    from server.identity.app.namespace_validate import handle_namespace_validate
+    from server.memory.api.models_crud import MemoryUpdateInput
+    from server.memory.app.update import handle_memory_update
+    from server.operations.base import Role
+
+    repo = env
+    path = "src/widgets/io.py"
+    src = "def fetch_rows(conn, n):\n    rows = conn.read(n)\n    return [r for r in rows if r]\n"
+    c1 = repo.commit({path: src})
+    await _index(TRUNK, repo, c1, [path])
+    text = "`fetch_rows` drops empty rows"
+    mid = await _remember(MEM, "fetch-rows", text)
+    # a word of the prose links inside the memory's files, and is never edited
+    await _remember(
+        MEM, "fetch-rows-prose", "fetch_rows reads a batch from the connection", files=[path]
+    )
+    await _pass()
+    c2 = repo.commit({path: src.replace("fetch_rows", "load_rows")})
+    await _index(TRUNK, repo, c2, [path])
+    await _pass()
+
+    async def renames_for(namespaces: tuple[str, ...]) -> Any:
+        set_current_auth(
+            AuthInfo(
+                subject="it@example.com",
+                org=ORG,
+                namespaces=namespaces,
+                roles=(Role.VIEWER,),
+                is_service_account=False,
+            )
+        )
+        try:
+            report = await handle_namespace_validate(NamespaceValidateInput(org=ORG, namespace=MEM))
+        finally:
+            set_current_auth(None)
+        return next(f for f in report.findings if f.check == "code_rename_edits")
+
+    listed = await renames_for((MEM, TRUNK))
+    assert listed.count == 2 and listed.totals == {"edits": 1, "prose_occurrence": 1}
+    by_key = {s["memory_key"]: s for s in listed.samples}
+    assert by_key["fetch-rows-prose"]["reason"] == "prose_occurrence"
+    offered = by_key["fetch-rows"]
+    assert offered["memory_id"] == mid
+    assert offered["edits"] == [{"start": 1, "end": 11, "old": "fetch_rows", "new": "load_rows"}]
+    # the listed hash is the one memory.get serves: the report cites the same revision
+    cited = {e.memory_key: e.content_sha256 for e in listed.evidence}
+    assert offered["content_sha256"] == cited["fetch-rows"]
+    # nothing was written
+    assert (await _row(mid)).value == text
+    hidden = await renames_for((MEM,))
+    assert (hidden.count, hidden.samples, hidden.totals) == (0, [], {})
+
+    (edit,) = offered["edits"]
+    revised = text[: edit["start"]] + edit["new"] + text[edit["end"] :]
+    applied = await handle_memory_update(
+        MemoryUpdateInput(
+            org=ORG,
+            namespace=MEM,
+            memory_key="fetch-rows",
+            value=revised,
+            if_match_sha256=offered["content_sha256"],
+        )
+    )
+    assert applied.updated and (await _row(mid)).value == "`load_rows` drops empty rows"
+    # the same edit against the value it was planned from is refused once that is gone
+    with pytest.raises(HTTPException) as refused:
+        await handle_memory_update(
+            MemoryUpdateInput(
+                org=ORG,
+                namespace=MEM,
+                memory_key="fetch-rows",
+                value=revised,
+                if_match_sha256=offered["content_sha256"],
+            )
+        )
+    assert refused.value.status_code == 409
+    await _pass()
+    (link,) = await _links(mid)
+    assert (link["symbol"].rsplit("::", 1)[-1], link["state"]) == ("load_rows", "fresh")
+    after = await renames_for((MEM, TRUNK))
+    assert after.totals == {"prose_occurrence": 1}
+    assert [s["memory_key"] for s in after.samples] == ["fetch-rows-prose"]
+
+
+async def test_the_link_pass_revises_a_memorys_text_after_a_rename_on_a_one_branch_repository(
+    env,
+) -> None:
+    """With the repository indexed on trunk alone, the pass that follows a rename brings
+    the text of a memory of its code namespace that nobody holds up to it: one revision
+    through memory.update_by_id's write, still its writer's row, `derived`, the text it
+    replaced in the history. A pinned memory and one that writes the name as a word of
+    the prose keep their text. So does a memory of another namespace, linked by its
+    `repo:` tag, whose readers may hold no role on the repository: the report lists its
+    edit. The next pass links the revised memory where the code is and revises nothing."""
+    from server.code.domain.index.repos import configured_repos, set_registry_repos
+    from server.identity.api.models_namespace_catalog import NamespaceValidateInput
+    from server.identity.app.namespace_validate import handle_namespace_validate
+    from server.memory.api.models_temporal import MemoryHistoryInput
+    from server.memory.app.curation import handle_memory_history
+
+    repo = env
+    set_registry_repos([c for c in configured_repos() if c.namespace == TRUNK], frozenset())
+    path = "src/widgets/io.py"
+    src = "def fetch_rows(conn, n):\n    rows = conn.read(n)\n    return [r for r in rows if r]\n"
+    c1 = repo.commit({path: src})
+    await _index(TRUNK, repo, c1, [path])
+    text, pinned_text = "`fetch_rows` drops empty rows", "`fetch_rows` needs an open connection"
+    prose_text = "fetch_rows reads a batch from the connection"
+    tagged_text = "`fetch_rows` runs once per page"
+    mid = await _remember(TRUNK, "fetch-rows", text)
+    pinned = await _remember(TRUNK, "fetch-rows-pinned", pinned_text, pinned=True)
+    prose = await _remember(TRUNK, "fetch-rows-prose", prose_text, files=[path])
+    tagged = await _remember(MEM, "fetch-rows-tagged", tagged_text)
+    await _pass()
+    before = await _row(mid)
+    c2 = repo.commit({path: src.replace("fetch_rows", "load_rows")})
+    await _index(TRUNK, repo, c2, [path])
+    result = await _pass()
+    assert result.renamed == 1
+    after = await _row(mid)
+    assert after.value == "`load_rows` drops empty rows" and after.version > before.version
+    assert (after.actor, after.source_class) == (before.actor, "derived")
+    assert (await _row(pinned)).value == pinned_text
+    assert (await _row(prose)).value == prose_text
+    assert (await _row(tagged)).value == tagged_text
+    report = await handle_namespace_validate(NamespaceValidateInput(org=ORG, namespace=MEM))
+    listed = next(f for f in report.findings if f.check == "code_rename_edits")
+    assert listed.totals == {"edits": 1}
+    (sample,) = listed.samples
+    assert (sample["memory_key"], sample["memory_id"]) == ("fetch-rows-tagged", tagged)
+    assert sample["edits"] == [{"start": 1, "end": 11, "old": "fetch_rows", "new": "load_rows"}]
+    history = await handle_memory_history(
+        MemoryHistoryInput(org=ORG, namespace=TRUNK, agent="claude-code", memory_key="fetch-rows")
+    )
+    versions = {str(r.value): r.source_class for r in history.rows}
+    assert history.rows[0].value == after.value
+    assert versions == {after.value: "derived", text: before.source_class}
+
+    again = await _pass()
+    assert again.renamed == 0 and (await _row(mid)).version == after.version
+    assert (await _row(tagged)).value == tagged_text
+    (link,) = await _links(mid)
+    assert (link["symbol"].rsplit("::", 1)[-1], link["state"]) == ("load_rows", "fresh")
+
+
+async def test_validate_counts_unlinked_code_memories_by_cause(env) -> None:
+    """A memory that names code and holds no link reads as one whose code is current;
+    the report counts each under why it has none, from the rows the pass stored and the
+    pass's cursors, and tells a caller nothing of a repository they may not read."""
+    import json
+    import time
+
+    from server.auth.context import set_current_auth
+    from server.auth.jwt import AuthInfo
+    from server.identity.api.models_namespace_catalog import NamespaceValidateInput
+    from server.identity.app.namespace_validate import handle_namespace_validate
+    from server.memory.api.models_crud import MemorySetInput
+    from server.memory.app.write import handle_memory_set
+    from server.operations.base import Role
+
+    repo = env
+    c1 = repo.commit({"src/reader.py": _READER})
+    await _index(TRUNK, repo, c1, ["src/reader.py"])
+    await _remember(MEM, "linked", "`fetch_page` keeps the url")
+    await _remember(MEM, "unresolved", "`no_such_helper_anywhere` is slow")
+    await _remember(MEM, "branch-file", "The exporter lives here.", files=["src/exporter.py"])
+    await _remember(MEM, "unmerged", "`Planner.plan_route` returns the stops")
+    await handle_memory_set(  # no `repo:` tag, and not a code namespace
+        MemorySetInput(
+            org=ORG,
+            namespace=MEM,
+            agent="claude-code",
+            memory_key="untagged",
+            value="`fetch_page` keeps the url",
+        )
+    )
+    await _pass()
+    was = [await _cursor(name) for name in ("queue", "backfill")]
+    # the worker's own cursors, as its pass over those writes leaves them
+    read_to = [time.time_ns() // 1000, 0, "", "", "", "", "", ""]
+    await _set_cursor("queue", json.dumps(read_to))
+    await _set_cursor("backfill", _BACKFILL_DONE)
+    try:
+        await _remember(MEM, "unread", "`fetch_page` retries twice")  # after that pass
+
+        async def unlinked(namespaces: tuple[str, ...]) -> dict[str, Any]:
+            set_current_auth(
+                AuthInfo(
+                    subject="it@example.com",
+                    org=ORG,
+                    namespaces=namespaces,
+                    roles=(Role.VIEWER,),
+                    is_service_account=False,
+                )
+            )
+            try:
+                report = await handle_namespace_validate(
+                    NamespaceValidateInput(org=ORG, namespace=MEM, sample_limit=10)
+                )
+            finally:
+                set_current_auth(None)
+            assert not [line for line in report.skipped if line.startswith("code_unlinked")]
+            return {
+                f.check.removeprefix("code_unlinked_"): f
+                for f in report.findings
+                if f.check.startswith("code_unlinked_")
+            }
+
+        found = await unlinked((MEM, TRUNK))
+        assert {cause: [s["memory_key"] for s in f.samples] for cause, f in found.items()} == {
+            "no_repository": ["untagged"],
+            "file_not_indexed": ["branch-file"],
+            "name_unresolved": ["unresolved"],
+            "pending": ["unread", "unmerged"],  # the last written first
+        }
+        assert [s["waits_for"] for s in found["pending"].samples] == ["link_pass", "trunk"]
+        assert all(f.severity == "info" and f.count == len(f.samples) for f in found.values())
+        # without the repository, every one of them names none, the linked one too
+        memory_only = await unlinked((MEM,))
+        assert {cause: f.count for cause, f in memory_only.items()} == {
+            "no_repository": 6,
+            "file_not_indexed": 0,
+            "name_unresolved": 0,
+            "pending": 0,
+        }
+    finally:
+        for name, value in zip(("queue", "backfill"), was, strict=True):
+            await _set_cursor(name, value)
+
+
+async def test_links_trail_an_indexed_commit_until_the_next_pass(env, monkeypatch) -> None:
+    """With no pass since a commit was indexed, the repository's links are behind its
+    index: the health snapshot counts the repository once that has lasted, and one pass
+    clears it."""
+    from server.memory.app import code_link_lag
+    from server.settings import settings
+
+    repo = env
+    src = "def lagging_value():\n    return 1\n"
+    c1 = repo.commit({"src/lag.py": src})
+    await _index(TRUNK, repo, c1, ["src/lag.py"])
+    mid = await _remember(MEM, "lag", "`lagging_value` returns one")
+    await _pass()
+
+    # a link pass may take this long: past it, a repository still behind is a warning
+    monkeypatch.setattr(settings, "memory_code_links_enabled", True)
+    monkeypatch.setattr(settings, "memory_code_links_interval_seconds", 0)
+    monkeypatch.setattr(settings, "memory_code_links_max_pass_seconds", 0.01)
+    code_link_lag.reset_for_tests()
+    try:
+        await code_link_lag.refresh()
+        assert code_link_lag.behind() == 0
+        assert code_link_lag.followed() >= 1
+
+        c2 = repo.commit({"src/lag.py": src.replace("1", "2")})
+        await _index(TRUNK, repo, c2, ["src/lag.py"])  # indexed, and no pass since
+        await code_link_lag.refresh()
+        await asyncio.sleep(0.05)
+        assert code_link_lag.behind() == 1
+
+        await _pass()
+        await code_link_lag.refresh()
+        assert code_link_lag.behind() == 0
+        assert [link["state"] for link in await _links(mid)] == ["changed"]
+    finally:
+        code_link_lag.reset_for_tests()
 
 
 async def test_stale_links_count_and_sample_each_memory_once(env) -> None:
@@ -1238,7 +2064,9 @@ async def test_an_unreadable_mirror_is_retried_not_read_as_removed_code(env) -> 
     try:
         result = code_link_pass.PassResult()
         await code_link_recheck.recheck_all(result)
-        assert result.errors  # reported, not read as a deletion
+        # the mirror is not on this host: named and left alone, not read as a deletion
+        assert any(s.startswith(f"recheck {ORG}/{TRUNK}: ") for s in result.skipped)
+        assert not result.errors
     finally:
         (repo.root / ".git-away").rename(git_dir)
     assert [link["state"] for link in await _links(mid)] == ["fresh"]
@@ -1382,6 +2210,7 @@ async def test_a_rehash_the_parser_failed_stays_due(env, ch_client, monkeypatch)
 
 
 async def test_a_path_that_did_not_parse_is_owed_before_its_batch_is_done(env, monkeypatch) -> None:
+    from server.code.app import anchor_follow
     from server.code.app import memory_links as code
     from server.memory.app import code_link_pass, code_link_recheck
 
@@ -1392,12 +2221,12 @@ async def test_a_path_that_did_not_parse_is_owed_before_its_batch_is_done(env, m
     await _pass()
     c2 = env.commit({p: t.replace("return 1", "return 2") for p, t in files.items()})
     await _index(TRUNK, env, c2, list(files))
-    monkeypatch.setattr(code_link_recheck, "_PATHS_PER_WRITE", 1)
+    monkeypatch.setattr(anchor_follow, "_PATHS_PER_WRITE", 1)
     restore = _python_parser_fails_for(monkeypatch, "b.py")
     write = code.set_link_cursor
 
-    async def cut_after_b(name: str, value: str) -> None:
-        await write(name, value)
+    async def cut_after_b(name: str, value: str, *, namespace: str) -> None:
+        await write(name, value, namespace=namespace)
         if name.startswith("recheck/") and '"after": "src/b.py"' in value:
             raise RuntimeError("the pass is cut here")
 
@@ -1422,7 +2251,7 @@ async def test_a_memory_whose_file_does_not_parse_holds_back_no_other(env, monke
     for _ in range(2):  # the first link, then the retry of the one left waiting
         result = code_link_pass.PassResult()
         cursor = QUEUE_START
-        cursor = await code_links.link_queued(cursor, 10_000, result)
+        cursor = await code_links.link_queued(cursor, 10_000, result, refused=[])
         await code_link_recheck.recheck_all(result)
     assert [x["state"] for x in await _links(alpha)] == ["fresh"]
     assert await _links(beta) == []
@@ -1445,7 +2274,7 @@ async def test_a_late_link_of_an_older_value_is_relinked_to_the_newest(env) -> N
     assert await _remember(MEM, "late", "`fetch_rows` returns one, always") == mid
     await _pass()
     # a worker that read the older value before the rewrite writes its links last
-    await code_links.link_memories([older], code_link_pass.PassResult())
+    await code_links.link_memories([older], code_link_pass.PassResult(), refused=[])
     got = await handle_memory_get(
         MemoryGetInput(org=ORG, namespace=MEM, agent="claude-code", memory_key="late")
     )
@@ -1665,7 +2494,9 @@ async def test_a_short_qualified_method_is_linked(env) -> None:
 async def test_a_recheck_never_supersedes_a_relink_written_after_its_read(env) -> None:
     from dataclasses import replace
 
-    from server.memory.app import code_link_pass, code_link_recheck
+    from server.code.app.anchor_reads import link_of
+    from server.code.domain.anchor_rows import Move
+    from server.memory.app import code_link_recheck
     from server.memory.store import code_links as store
 
     repo = env
@@ -1679,7 +2510,7 @@ async def test_a_recheck_never_supersedes_a_relink_written_after_its_read(env) -
     # the memory is edited, still about the same function, and the queue relinks it
     await _remember(MEM, "q", "`first_one` returns one, always")
     await _pass()
-    stale = code_link_recheck.Move(read, replace(code_link_pass.link_of(read), state="changed"))
+    stale = Move(read, replace(link_of(read), state="changed"))
     await code_link_recheck._write_moves([stale], c1)  # the recheck resumes
     assert [(x["symbol"].rsplit("::", 1)[-1], x["state"]) for x in await _links(mid)] == [
         ("first_one", "fresh")
@@ -1953,7 +2784,7 @@ class _EraseBeforeInsert:
             from server.erasure.app.namespace_purge import erase_namespaces
 
             self.erased = await erase_namespaces(
-                ORG, [MEM], requester="it@example.com", purge=True, external=False
+                ORG, [MEM], requester="it@example.com", external=False
             )
         return await self.real.insert(table, rows, **kw)
 
@@ -1988,7 +2819,7 @@ async def test_a_link_written_after_an_erasure_is_dropped(env, monkeypatch, ch_c
         await _pass()
     assert queue.erased.status == "completed" and _all_links(ch_client) == []
     # the recheck: moving a link after the erasure
-    await _remember(MEM, "e", "`erased_value` returns one")
+    await _remember(MEM, "e", "`erased_value` yields one")
     await _pass()
     assert _all_links(ch_client)
     with monkeypatch.context() as m:
@@ -2229,11 +3060,10 @@ async def test_a_failed_cleanup_after_an_erasure_is_swept_by_the_next_passes(
         with pytest.raises(RuntimeError):
             await _pass()  # the insert lands, its cleanup fails
     assert hook.erased.status == "completed" and _all_links(ch_client)
-    from server.code.app import memory_links as code
     from server.settings import settings
 
     monkeypatch.setattr(settings, "memory_code_links_batch", 100_000)  # one sweep page
-    await code.set_link_cursor("sweep", "")
+    await _set_cursor("sweep", "")
     await run_pass()
     await run_pass()
     assert _all_links(ch_client) == []
@@ -2242,7 +3072,6 @@ async def test_a_failed_cleanup_after_an_erasure_is_swept_by_the_next_passes(
 async def test_a_repository_configured_later_links_the_memories_read_before_it(
     env, monkeypatch
 ) -> None:
-    from server.code.app import memory_links as code
     from server.code.domain.index.repos import configured_repos, set_registry_repos
     from server.memory.workers.code_links import run_pass
     from server.settings import settings
@@ -2252,7 +3081,7 @@ async def test_a_repository_configured_later_links_the_memories_read_before_it(
     set_registry_repos([], frozenset())
     mid = await _remember(MEM, "early", "`fetch_rows` returns one")
     await run_pass()  # read before its repository is configured: nothing to link it to
-    await code.set_link_cursor("backfill", _BACKFILL_DONE)
+    await _set_cursor("backfill", _BACKFILL_DONE)
     await run_pass()
     assert await _links(mid) == []
     set_registry_repos(entries, frozenset())
@@ -2267,7 +3096,6 @@ async def test_a_repository_configured_later_links_the_memories_read_before_it(
 async def test_a_pass_that_fails_after_a_repository_is_configured_still_backfills(
     env, monkeypatch
 ) -> None:
-    from server.code.app import memory_links as code
     from server.code.domain.index.repos import configured_repos, set_registry_repos
     from server.memory.app import code_links
     from server.memory.workers.code_links import run_pass
@@ -2278,14 +3106,14 @@ async def test_a_pass_that_fails_after_a_repository_is_configured_still_backfill
     set_registry_repos([], frozenset())
     mid = await _remember(MEM, "early", "`fetch_rows` returns one")
     await run_pass()
-    await code.set_link_cursor("backfill", _BACKFILL_DONE)
-    await code.set_link_cursor("repos", "[]")  # none seen: the next configured one is new
+    await _set_cursor("backfill", _BACKFILL_DONE)
+    await _set_cursor("repos", "[]")  # none seen: the next configured one is new
     await run_pass()
     set_registry_repos(entries, frozenset())
     c1 = env.commit({"src/k.py": "def fetch_rows():\n    return 1\n"})
     await _index(TRUNK, env, c1, ["src/k.py"])
 
-    async def down(*args: Any) -> Any:
+    async def down(*args: Any, **kwargs: Any) -> Any:
         raise RuntimeError("queue read failed")
 
     with monkeypatch.context() as m:
@@ -2299,7 +3127,6 @@ async def test_a_pass_that_fails_after_a_repository_is_configured_still_backfill
 async def test_another_org_configuring_the_same_namespace_name_backfills(env, monkeypatch) -> None:
     import dataclasses
 
-    from server.code.app import memory_links as code
     from server.code.domain.index.repos import configured_repos, set_registry_repos
     from server.memory.workers.code_links import run_pass
     from server.settings import settings
@@ -2310,7 +3137,7 @@ async def test_another_org_configuring_the_same_namespace_name_backfills(env, mo
     set_registry_repos([dataclasses.replace(c, org=f"{ORG}-other") for c in entries], frozenset())
     mid = await _remember(MEM, "early", "`fetch_rows` returns one")
     await run_pass()
-    await code.set_link_cursor("backfill", _BACKFILL_DONE)
+    await _set_cursor("backfill", _BACKFILL_DONE)
     await run_pass()
     assert await _links(mid) == []
     set_registry_repos(entries, frozenset())
@@ -2325,7 +3152,6 @@ async def test_a_failed_cleanup_is_swept_on_a_later_cycle_however_late(
 ) -> None:
     """No time window: the sweep cycles through every linked memory, so a link left
     behind days ago is dropped while the queue cursor is still valid."""
-    from server.code.app import memory_links as code
     from server.memory.store import code_links as store
     from server.memory.workers.code_links import run_pass
 
@@ -2341,7 +3167,7 @@ async def test_a_failed_cleanup_is_swept_on_a_later_cycle_however_late(
     from server.settings import settings
 
     monkeypatch.setattr(settings, "memory_code_links_batch", 100_000)  # one sweep page
-    await code.set_link_cursor("sweep", "")
+    await _set_cursor("sweep", "")
     assert await store.for_memories(ORG, [mid])
     for _ in range(2):
         await run_pass()
@@ -2580,15 +3406,15 @@ async def test_imports_and_member_assignments_in_a_rename(env, path, before, aft
 async def test_a_delayed_cleanup_keeps_links_made_after_a_restore(env) -> None:
     from server.core.ch import get_client
     from server.memory.api.models_crud import MemoryDeleteInput, MemoryRestoreInput
-    from server.memory.app.handlers import handle_memory_delete
     from server.memory.app.restore import handle_memory_restore
     from server.memory.store import code_links as store
+    from tests.integration._memory import retire_reversibly
 
     await _drop_fetch_rows(env, TRUNK)
     ident = {"org": ORG, "namespace": MEM, "agent": "claude-code", "memory_key": "back"}
     mid = await _remember(MEM, "back", "`fetch_rows` returns n")
     await _pass()
-    await handle_memory_delete(MemoryDeleteInput(**ident))
+    await retire_reversibly(MemoryDeleteInput(**ident))
 
     class _RestoreBeforeDelete:
         def __init__(self, real: Any) -> None:
@@ -2606,7 +3432,7 @@ async def test_a_delayed_cleanup_keeps_links_made_after_a_restore(env) -> None:
                 await _pass()
             return await self.real.execute(sql, params=params)
 
-    assert await store._drop_gone(_RestoreBeforeDelete(get_client()), {ORG: {mid}}) == 1
+    assert await store._drop_unlinkable(_RestoreBeforeDelete(get_client()), {ORG: {mid}}) == 1
     assert [x["state"] for x in await _links(mid)] == ["fresh"]
     await _remove_fetch_rows(env, TRUNK)
     await _pass()
@@ -2615,6 +3441,7 @@ async def test_a_delayed_cleanup_keeps_links_made_after_a_restore(env) -> None:
 
 async def test_a_stale_rename_never_holds_the_current_links_back(env, monkeypatch) -> None:
     from server.code.domain.anchor import Link
+    from server.code.domain.anchor_rows import Move
     from server.memory.app import code_link_judge, code_link_pass, code_link_recheck
     from server.memory.store import code_links as store
 
@@ -2630,9 +3457,7 @@ async def test_a_stale_rename_never_holds_the_current_links_back(env, monkeypatc
     await _index(TRUNK, repo, c2, ["src/st.py"])
     await _remember(MEM, "st", "`store_rows` returns two")  # rewritten and relinked
     await _pass()
-    stale = code_link_recheck.Move(
-        read, Link("src/st.py", "src.st::load_rows", read["body_hash"], "moved")
-    )
+    stale = Move(read, Link("src/st.py", "src.st::load_rows", read["body_hash"], "moved"))
     assert await code_link_recheck._current_moves(ORG, [stale]) == []  # the recheck drops it
     await code_link_recheck._write_moves([stale], c2)  # and if a race lets it in anyway
     calls: list[str] = []
@@ -2941,6 +3766,33 @@ async def test_a_removed_method_never_moves_to_a_namesake_in_another_class(env) 
         ("src.rw::Reader::read_rows", "missing")
     ]
     assert await _lessons(TRUNK, "Writer.read_rows") == []
+
+
+async def test_a_method_moved_to_another_class_with_its_text_reads_changed(env) -> None:
+    # thirty tokens or more: its text tells it from any other method of that name, and
+    # what surrounds it is no longer what the memory saw
+    method = (
+        "    def read_rows(self, conn, start=0):\n        rows = []\n"
+        "        for i in range(start, self.limit):\n            row = conn.read(i)\n"
+        "            if row:\n                rows.append(row)\n        return rows\n"
+    )
+    other = "    def other(self):\n        return 1\n"
+    c1 = env.commit({"src/rw.py": "class Reader:\n    limit = 3\n\n" + method + "\n" + other})
+    await _index(TRUNK, env, c1, ["src/rw.py"])
+    mid = await _remember(MEM, "rw", "`Reader.read_rows` reads three rows", files=["src/rw.py"])
+    await _pass()
+    moved = (
+        "class Reader:\n    limit = 3\n\n" + other + "\n\nclass Writer:\n    limit = 4\n\n" + method
+    )
+    c2 = await _relink_once(env, "src/rw.py", moved)
+    (link,) = await _links(mid)
+    assert (link["symbol"], link["state"], link["changed_since"]) == (
+        "src.rw::Writer::read_rows",
+        "changed",
+        c2,
+    )
+    lessons = await _lessons(TRUNK, "Writer.read_rows")
+    assert [(x["memory_key"], x["code_state"]) for x in lessons] == [("rw", "changed")]
 
 
 @pytest.mark.parametrize("path", ["io.cpp", "io/reader.cpp"])
@@ -3502,6 +4354,10 @@ async def test_a_change_survives_a_stop_in_unresolved(env) -> None:
 
 
 async def test_the_sweep_reads_page_after_page(env, monkeypatch) -> None:
+    from uuid import uuid4
+
+    from server.core.ch import get_client
+    from server.memory.domain.code_link_keys import LINK_KEY
     from server.memory.store import code_links as store
 
     monkeypatch.setattr(store, "SWEEP_ROWS_PER_WRITE", 1)
@@ -3510,36 +4366,75 @@ async def test_the_sweep_reads_page_after_page(env, monkeypatch) -> None:
     await _index(TRUNK, repo, c1, ["src/widgets/reader.py"])
     mids = [await _remember(MEM, f"swept-{i}", f"`Reader.read_rows` note {i}") for i in range(3)]
     await _pass()
-    # one row a page through this repository's rows, each page after the last (earlier
-    # tests' memories share the remote, so some of them are linked here too)
+    # the table-wide sweep reads on past this namespace: seed an unlinkable row where it
+    # goes next
+    adjacent = store.link_row(
+        org=ORG,
+        code_namespace=f"{TRUNK}--adjacent",
+        namespace=MEM,
+        memory_id=str(uuid4()),
+        path="adjacent.py",
+    )
+    await get_client().insert(store.TABLE, [dict(adjacent)])
+
     after: tuple[str, ...] | None = (ORG, TRUNK, "", "", "", "00000000-0000-0000-0000-000000000000")
-    pages = []
-    while after is not None and after[:2] == (ORG, TRUNK):
-        pages.append(after)
+    pages: set[tuple[str, ...]] = set()
+    while True:
         after, dropped = await store.sweep_page(after, 1)
+        assert after is not None
+        if after[:2] != (ORG, TRUNK):
+            break
         assert dropped == 0
-    # no page twice (ClickHouse orders a UUID by its value, not its text)
-    assert len(pages) == len(set(pages)) and set(mids) <= {page[-1] for page in pages}
+        # no page twice: ClickHouse orders a UUID by its value, not its text
+        assert after not in pages
+        pages.add(after)
+    # earlier tests' memories share the remote, so some of them are linked here too
+    assert set(mids) <= {page[-1] for page in pages}
+    assert after == tuple(str(adjacent[c]) for c in LINK_KEY)
+    assert dropped == 1
+    left = await get_client().query_one(
+        f"SELECT count() AS n FROM {store.TABLE} WHERE org = {{org:String}} "
+        "AND code_namespace = {ns:String}",
+        {"org": ORG, "ns": adjacent["code_namespace"]},
+    )
+    assert left is not None and left["n"] == 0
 
 
 async def test_a_memory_stored_without_a_user_or_session_keeps_its_links_through_backfill(
     env, ch_client, monkeypatch
 ) -> None:
-    from server.code.app import memory_links
+    """A row stored under the empty user and session, which `memory.set` reads as `-`
+    and so writes no more: the row is built from a written head and inserted through
+    the store."""
+    import server.memory.store as memory_repo
     from server.memory.workers.code_links import run_pass
     from server.settings import settings
 
     repo = env
     c1 = repo.commit({"src/old.py": "def legacy_value():\n    return 8\n"})
     await _index(TRUNK, repo, c1, ["src/old.py"])
-    mid = await _remember(MEM, "anon", "`legacy_value` is eight", user_id="", session_id="")
+    written = await _row(await _remember(MEM, "anon-written", "plain words that name no code"))
+    mid = str(uuid.uuid4())
+    row = memory_repo.build_memory_version_row(
+        written,
+        memory_id=mid,
+        memory_key="anon",
+        user_id="",
+        session_id="",
+        value='"`legacy_value` is eight"',
+        content_sha256="anon",
+        version=memory_repo.next_version(),
+    )
+    await memory_repo.insert_memory_versions([row])
+    stored = await _row(mid)
+    assert (stored.user_id, stored.session_id) == ("", "")
     await _pass()
     assert await _links(mid)
     monkeypatch.setattr(settings, "memory_code_links_batch", 1)  # one identity a page
-    await memory_links.set_link_cursor("backfill", "")
+    await _set_cursor("backfill", "")
     for _ in range(50):
         await run_pass()
-        if await memory_links.link_cursor("backfill") == _BACKFILL_DONE:
+        if await _cursor("backfill") == _BACKFILL_DONE:
             break
     assert [link["symbol"].rsplit("::", 1)[-1] for link in await _links(mid)] == ["legacy_value"]
 
@@ -3796,6 +4691,38 @@ async def test_a_reformatted_type_or_constant_stays_fresh(env, path, before, aft
     assert [link["state"] for link in await _links(mid)] == ["fresh"]
 
 
+async def test_pending_link_age_uses_the_start_of_each_scan(env) -> None:
+    from server.memory.store import code_links as store
+
+    now = datetime.now(UTC).replace(microsecond=0)
+    start = now - timedelta(minutes=2)
+    before = int(start.timestamp()) * 10**9
+    mid = await _remember(MEM, "pending-page-age", "Waiting for two functions")
+    links = [
+        store.link_row(
+            org=ORG,
+            code_namespace=TRUNK,
+            namespace=MEM,
+            memory_id=mid,
+            memory_key="pending-page-age",
+            qualified_name=name,
+            state="pending",
+            checked_at=now - timedelta(days=14, minutes=1),
+            follows=before - offset - 1,
+        )
+        for name, offset in (("first", 2), ("second", 1))
+    ]
+    await store.insert(links)
+    (first,), after = await store.pending(ORG, TRUNK, days=14, after=None, before=before, limit=1)
+    (second,), _ = await store.pending(ORG, TRUNK, days=14, after=after, before=before, limit=1)
+    assert (first["qualified_name"], second["qualified_name"]) == ("first", "second")
+    assert not first["expired"] and not second["expired"]
+    next_scan, _ = await store.pending(
+        ORG, TRUNK, days=14, after=None, before=int(now.timestamp()) * 10**9, limit=2
+    )
+    assert len(next_scan) == 2 and all(row["expired"] for row in next_scan)
+
+
 async def test_stale_fingerprints_page_by_key_each_link_once(env) -> None:
     import uuid
 
@@ -3870,17 +4797,17 @@ async def test_a_user_erasure_waits_out_a_pass_about_to_publish_its_cursor(
     c1 = repo.commit({"src/u.py": "def user_value():\n    return 1\n"})
     await _index(TRUNK, repo, c1, ["src/u.py"])
     monkeypatch.setattr(settings, "memory_code_links_batch", 1)  # the one write below
-    await memory_links.set_link_cursor("queue", json.dumps(list(await store.queue_tail() or [])))
+    await _set_cursor("queue", json.dumps(list(await store.queue_tail() or [])))
     await _remember(MEM, "u", "`user_value` is one", user_id=user)
 
     publishing, resume = asyncio.Event(), asyncio.Event()
     write = memory_links.set_link_cursor
 
-    async def paused(name: str, value: str) -> None:
+    async def paused(name: str, value: str, *, namespace: str) -> None:
         if name == "queue" and not resume.is_set():
             publishing.set()
             await resume.wait()  # read the user's write; erased before it is published
-        await write(name, value)
+        await write(name, value, namespace=namespace)
 
     monkeypatch.setattr(memory_links, "set_link_cursor", paused)
     worker = asyncio.create_task(run_pass())
@@ -3902,6 +4829,7 @@ async def test_a_user_erasure_waits_out_a_pass_about_to_publish_its_cursor(
     assert not [v for (v,) in cursors if user in v]
 
 
+@pytest.mark.lite_zero_server_uuid
 @pytest.mark.parametrize(
     ("scoped", "tag_kind"),
     [
@@ -3984,3 +4912,369 @@ async def test_a_manual_mcp_lesson_links_with_a_repo_tag(env, scoped, tag_kind) 
         assert links[0]["qualified_name"].replace("::", ".").endswith("Reader.read_rows")
     else:
         assert links == []
+
+
+_HEADER = """def parse_header(value):
+    if not value:
+        return None
+    return tuple(value.split(":"))
+"""
+_REQUEST = """from http.parse import parse_header
+
+
+class Request:
+    def __init__(self, raw):
+        self.header = parse_header(raw)[0]
+"""
+_HEADER_TEST = """from http.parse import parse_header
+
+
+def test_empty_header():
+    assert parse_header("") == ()
+"""
+_FIXED_IN = "Fixed in `parse_header` in http/parse.py and `test_empty_header`."
+_FIX = (
+    "`Request.__init__` in http/request.py indexed the result of `parse_header` in "
+    "http/parse.py without a None check, so a None from `parse_header` crashed request "
+    f"construction. {_FIXED_IN}"
+)
+_TESTED = "pytest tests/test_parse.py -q"
+
+
+async def _coding_session(
+    monkeypatch,
+    session: str,
+    record: str,
+    *,
+    edited: str = "/work/widgets/http/parse.py",
+    tags: tuple[str, ...] = (),
+) -> str:
+    """A coding session as a plugin sends it under a token that names no user: an edit
+    of `edited` and a passing test run through observe.record, then the capture of its
+    turns (with `tags` beside the plugin's own), which a scripted extractor answers
+    with `record` as the fix record. The id of the row the capture wrote."""
+    from server.auth.context import set_current_auth
+    from server.auth.jwt import AuthInfo
+    from server.code.domain.index.remote import repo_tag
+    from server.memory.api.models_bulk import MemorySetFromMessagesInput
+    from server.memory.api.models_observe import ObserveRecordInput
+    from server.memory.app.extract.handler import handle_memory_set_from_messages
+    from server.memory.app.observe import handle_observe_record
+    from server.operations.base import Role
+    from tests.unit.llm_fake import ScriptedLLM
+
+    who = {"org": ORG, "namespace": MEM, "agent": "claude-code", "session_id": session}
+    calls: list[tuple[str, dict[str, str], dict[str, str]]] = [
+        (
+            "Edit",
+            {"file_path": edited, "old_string": "return None", "new_string": "return ()"},
+            {"filePath": edited},
+        ),
+        ("Bash", {"command": _TESTED}, {"stdout": "..\n2 passed in 0.03s", "stderr": ""}),
+    ]
+    fact = {
+        "key": "request_init_none_header",
+        "value": record,
+        "tags": ["fix-record", "code"],
+        "source_message_indices": [1],
+    }
+    llm = ScriptedLLM([json.dumps({"facts": [fact]})])
+    monkeypatch.setattr("server.memory.app.extract.extract._extractor_client", lambda **_: llm)
+    started = datetime.now(UTC) - timedelta(minutes=5)
+    set_current_auth(
+        AuthInfo(
+            subject="coding-plugin",
+            org=ORG,
+            namespaces=(MEM,),
+            roles=(Role.WRITER,),
+            is_service_account=True,
+        )
+    )
+    try:
+        for second, (tool, asked, shown) in enumerate(calls):
+            await handle_observe_record(
+                ObserveRecordInput(
+                    **who,
+                    tool_name=tool,
+                    tool_input=json.dumps(asked),
+                    tool_output=json.dumps(shown),
+                    file_paths=[asked["file_path"]] if "file_path" in asked else [],
+                    observed_at=(started + timedelta(seconds=second)).isoformat(),
+                )
+            )
+        out = await handle_memory_set_from_messages(
+            MemorySetFromMessagesInput(
+                **who,
+                messages=[
+                    {"role": "user", "content": "Why does the server fail on a blank Host line?"},
+                    {"role": "assistant", "content": f"{record} All tests pass."},
+                ],
+                extra_tags=["source:claude-code", repo_tag(REMOTE), *tags],
+            )
+        )
+    finally:
+        set_current_auth(None)
+    assert "FIX RECORD" in llm.calls[0].system and len(llm.calls) == 1
+    (written,) = out.written
+    return str(written.memory_id)
+
+
+_SCHEMA = """def rename(table, old, new):
+    return f"ALTER TABLE {table} RENAME {old}"
+"""
+_FEATURES = """class Features:
+    supports_json = True
+"""
+_RENAMES = (
+    "`rename` in db/base/schema.py left the new name out of its statement, so no backend "
+    "renamed an index. Fixed in `rename` in db/base/schema.py, `Features` and `can_rename` "
+    "in db/local/features.py, `Features` in db/remote/features.py."
+)
+
+
+async def _fix_links(mid: str) -> list[tuple[str, str, str, str]]:
+    """(path, name, state, the commit it is anchored at) of each link of `mid`, the
+    names it still waits for among them."""
+    from server.memory.store import code_links as store
+
+    return sorted(
+        (a["path"], a["qualified_name"].rsplit("::", 1)[-1], a["state"], a["anchored_commit"])
+        for a in await store.for_memories(ORG, [mid])
+    )
+
+
+async def test_a_fix_record_reads_fresh_once_trunk_shows_its_change_in_every_file_it_names(
+    env, monkeypatch
+) -> None:
+    """The record's change is one event. A file the record names beside a class that
+    two files define, and beside an attribute that is no definition, is read at the head
+    that shows the change, not at the one before it; neither name waits on."""
+    repo = env
+    paths = ["db/base/schema.py", "db/local/features.py", "db/remote/features.py"]
+    c1 = repo.commit(dict(zip(paths, [_SCHEMA, _FEATURES, _FEATURES], strict=True)))
+    await _index(TRUNK, repo, c1, paths)
+    mid = await _coding_session(monkeypatch, "s-1", _RENAMES, edited="/work/widgets/" + paths[0])
+    await _pass()
+    # trunk has the code from before the change: every name of the clause waits
+    assert await _fix_links(mid) == [
+        ("", "Features", "pending", c1),
+        ("", "can_rename", "pending", c1),
+        ("", "rename", "pending", c1),
+        *[(path, "", "fresh", c1) for path in paths],
+    ]
+
+    # The change lands in the three files at once.
+    fixed = _SCHEMA.replace("RENAME {old}", "RENAME {old} TO {new}")
+    after = _FEATURES + "    can_rename = True\n"
+    c2 = repo.commit(dict(zip(paths, [fixed, after, after], strict=True)))
+    await _index(TRUNK, repo, c2, paths)
+    await _pass()
+    assert await _fix_links(mid) == [
+        ("db/base/schema.py", "rename", "fresh", c2),
+        ("db/local/features.py", "", "fresh", c2),
+        ("db/remote/features.py", "", "fresh", c2),
+    ]
+    row = await _row(mid)
+    assert (await _search(MEM, "no backend renamed an index")).get(row.memory_key) == "fresh"
+
+    # A later edit of a line the record cites is a change to the code it is about.
+    c3 = repo.commit({paths[1]: after.replace("can_rename = True", "can_rename = False")})
+    await _index(TRUNK, repo, c3, [paths[1]])
+    await _pass()
+    (changed,) = [link for link in await _links(mid) if link["state"] != "fresh"]
+    assert (changed["path"], changed["state"], changed["changed_since"]) == (
+        paths[1],
+        "changed",
+        c3,
+    )
+
+
+async def test_a_fix_record_whose_commit_the_index_holds_is_linked_as_current(
+    env, monkeypatch
+) -> None:
+    """A record written once trunk already has its session's change: no text of trunk
+    will differ from the one it is first read against, and the commit it names says the
+    head holds the change."""
+    repo = env
+    c1 = repo.commit({"http/parse.py": _HEADER, "http/request.py": _REQUEST})
+    fixed = _HEADER.replace("return None", "return ()")
+    c2 = repo.commit({"http/parse.py": fixed, "tests/test_parse.py": _HEADER_TEST})
+    c3 = repo.commit({"http/request.py": _REQUEST + "\n\nMAX_HEADERS = 64\n"})
+    paths = ["http/parse.py", "http/request.py", "tests/test_parse.py"]
+    await _index(TRUNK, repo, c3, paths)
+
+    # no commit named: the names wait for a text that differs, as before
+    unnamed = await _coding_session(monkeypatch, "s-1", _FIX)
+    # a commit the repository does not have: the change reached trunk as another one
+    colon = (
+        "`parse_header` in http/parse.py split a header value at every colon, so the "
+        f"port of a Host header was read as a second field. {_FIXED_IN}"
+    )
+    elsewhere = await _coding_session(monkeypatch, "s-2", colon, tags=(f"change:{'e' * 40}",))
+    # the commit that holds the change, in the head's history
+    blank = (
+        "`parse_header` in http/parse.py answered None for a blank line, so each caller "
+        f"had to check what it got. {_FIXED_IN}"
+    )
+    held = await _coding_session(monkeypatch, "s-3", blank, tags=(f"change:{c2}",))
+    assert f"change:{c2}" in (await _row(held)).tags
+    await _pass()
+    waiting = [("", "parse_header", "pending", c3), ("", "test_empty_header", "pending", c3)]
+    file = ("http/parse.py", "", "fresh", c3)
+    assert await _fix_links(unnamed) == [
+        *waiting,
+        file,
+        ("http/request.py", "__init__", "fresh", c3),
+    ]
+    assert await _fix_links(elsewhere) == [*waiting, file]
+    assert await _fix_links(held) == [
+        ("http/parse.py", "parse_header", "fresh", c3),
+        ("tests/test_parse.py", "test_empty_header", "fresh", c3),
+    ]
+    assert c1 != c2
+
+
+async def test_a_fix_record_shown_by_its_commit_alone_has_its_file_read_once(
+    env, monkeypatch
+) -> None:
+    """A record whose one name trunk never defines is shown by the commit it names, at
+    every head that has it. Its file is read again at the first of them only: a later
+    edit of a line it cites is a change to the code it is about."""
+    repo = env
+    extra = "from http.parse import parse_header\n\nLIMIT = 8\n"
+    paths = ["http/parse.py", "http/extra.py"]
+    c1 = repo.commit({"http/parse.py": _HEADER, "http/extra.py": extra})
+    c2 = repo.commit({"http/extra.py": extra.replace("parse_header", "parse_header, parse")})
+    await _index(TRUNK, repo, c1, paths)
+    record = (
+        "`parse_header` in http/parse.py answered None for a blank line, so the limit was "
+        "never applied. Fixed in `http.extra.Limiter.parse` in http/extra.py."
+    )
+    mid = await _coding_session(
+        monkeypatch, "s-1", record, edited="/work/widgets/http/extra.py", tags=(f"change:{c2}",)
+    )
+    await _pass()
+    name = ("", "http.extra.Limiter.parse", "pending")
+    cause = ("http/parse.py", "parse_header", "fresh", c1)
+    assert await _fix_links(mid) == [(*name, c1), ("http/extra.py", "", "fresh", c1), cause]
+
+    # The head holds the commit the record names: its file is read there.
+    await _index(TRUNK, repo, c2, ["http/extra.py"])
+    await _pass()
+    assert await _fix_links(mid) == [(*name, c1), ("http/extra.py", "", "fresh", c2), cause]
+
+    # A later head holds it too, and the file is not read again.
+    c3 = repo.commit({"http/extra.py": extra.replace("parse_header", "parse_header as parse")})
+    await _index(TRUNK, repo, c3, ["http/extra.py"])
+    await _pass()
+    (changed,) = [link for link in await _links(mid) if link["state"] != "fresh"]
+    assert (changed["path"], changed["state"], changed["changed_since"]) == (
+        "http/extra.py",
+        "changed",
+        c3,
+    )
+
+
+async def test_a_sessions_fix_record_is_written_whole_and_linked_once_trunk_has_its_change(
+    env, monkeypatch
+) -> None:
+    from server.code.domain.index.remote import repo_tag
+    from server.memory.domain import fix_record
+    from server.memory.store import code_links as store
+
+    repo = env
+    c1 = repo.commit({"http/parse.py": _HEADER, "http/request.py": _REQUEST})
+    await _index(TRUNK, repo, c1, ["http/parse.py", "http/request.py"])
+    mid = await _coding_session(monkeypatch, "s-1", _FIX)
+
+    # The row as the capture's pipeline wrote it.
+    row = await _row(mid)
+    assert (row.namespace, row.agent, row.user_id, row.session_id) == (
+        MEM,
+        "claude-code",
+        "-",
+        "s-1",
+    )
+    assert row.memory_key == fix_record.record_key(_FIX, [repo_tag(REMOTE)], "s-1")
+    assert row.value == f"{_FIX} Tests passed after the change: `{_TESTED}`."
+    assert row.tags == [
+        "fix-record",
+        "code",
+        "session-change",
+        "source:claude-code",
+        repo_tag(REMOTE),
+        "source_role:assistant",
+    ]
+    assert row.files == ["http/request.py", "http/parse.py"]
+    assert (row.actor, row.source_class, row.memory_type, row.status) == (
+        "process:coding-plugin",
+        "extracted",
+        "semantic",
+        "active",
+    )
+
+    async def links() -> list[tuple[str, str, str, str]]:
+        return sorted(
+            (a["path"], a["qualified_name"].rsplit("::", 1)[-1], a["state"], a["anchored_commit"])
+            for a in await store.for_memories(ORG, [mid])
+        )
+
+    # Trunk has the code from before the session's change: the definitions the record
+    # says it changed wait, and the definition its cause names is linked as it is.
+    await _pass()
+    waiting = [("", "parse_header", "pending", c1), ("", "test_empty_header", "pending", c1)]
+    before = [("http/parse.py", "", "fresh", c1), ("http/request.py", "__init__", "fresh", c1)]
+    assert await links() == waiting + before
+    # A commit to the file that leaves the definition as it was is not the change.
+    c2 = repo.commit({"http/parse.py": _HEADER + "\n\ndef header_names():\n    return []\n"})
+    await _index(TRUNK, repo, c2, ["http/parse.py"])
+    await _pass()
+    assert await links() == waiting + before
+
+    # The change lands: each definition is linked at the text the record is about.
+    fixed = _HEADER.replace("return None", "return ()")
+    c3 = repo.commit({"http/parse.py": fixed, "tests/test_parse.py": _HEADER_TEST})
+    await _index(TRUNK, repo, c3, ["http/parse.py", "tests/test_parse.py"])
+    await _pass()
+    assert await links() == [
+        ("http/parse.py", "parse_header", "fresh", c3),
+        ("http/request.py", "__init__", "fresh", c1),
+        ("tests/test_parse.py", "test_empty_header", "fresh", c3),
+    ]
+    assert (await _search(MEM, "a None from parse_header crashed")).get(row.memory_key) == "fresh"
+    lessons = await _lessons(TRUNK, "parse_header")
+    assert [(lesson["memory_key"], lesson["code_state"]) for lesson in lessons] == [
+        (row.memory_key, "fresh")
+    ]
+    # A later edit of the fixed definition is a change to the code the record is about.
+    c4 = repo.commit({"http/parse.py": fixed.replace('split(":")', 'split(":", 1)')})
+    await _index(TRUNK, repo, c4, ["http/parse.py"])
+    await _pass()
+    (changed,) = [link for link in await _links(mid) if link["state"] != "fresh"]
+    assert (changed["path"], changed["state"], changed["changed_since"]) == (
+        "http/parse.py",
+        "changed",
+        c4,
+    )
+
+    # Another session fixes another bug in the same definitions: a second record under
+    # its own key. Under `newest_wins` a shared key would retire the first one; the
+    # write compares the two as it does any two close memories, and both stay served.
+    await _set_conflict_policy(MEM, "newest_wins")
+    other = (
+        "`parse_header` in http/parse.py split a header value at every colon, so the "
+        f"port of a Host header was read as a second field. {_FIXED_IN}"
+    )
+    second = await _coding_session(monkeypatch, "s-2", other)
+    first, later = await _row(mid), await _row(second)
+    assert later.memory_key == fix_record.record_key(other, [repo_tag(REMOTE)], "s-2")
+    assert later.memory_key != first.memory_key and second != mid
+    assert (first.status, later.status, later.session_id) == ("conflicted", "conflicted", "s-2")
+    assert [str(i) for i in first.conflict_with] == [second]
+    assert [str(i) for i in later.conflict_with] == [mid]
+    assert first.value == row.value
+    # A later capture of the same session revises the session's own row.
+    reworded = other.replace("was read as a second field", "became a second field")
+    assert await _coding_session(monkeypatch, "s-2", reworded) == second
+    assert (await _row(second)).value == f"{reworded} Tests passed after the change: `{_TESTED}`."
+    assert (await _row(mid)).value == row.value

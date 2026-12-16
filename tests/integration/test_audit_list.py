@@ -30,8 +30,8 @@ ORG = unique_org("audit-list")
 
 @pytest.fixture
 def admin_tok(mint_test_token):
-    """audit.list requires ADMIN; mint a wildcard-namespace admin token for
-    the read side of every test in this module."""
+    """audit.list needs the viewer role and scopes itself; the tests read with an org
+    admin's token that claims every namespace."""
     return mint_test_token(org=ORG, namespaces=["*"], roles=["admin", "writer"])
 
 
@@ -215,3 +215,65 @@ async def test_rows_include_row_hash(control_plane_url: str, ch_client, admin_to
     row = page["rows"][0]
     assert isinstance(row["row_hash"], str)
     assert len(row["row_hash"]) == 64  # sha-256 hex
+
+
+@pytest.mark.asyncio
+async def test_actor_filter_keeps_only_the_named_actors(
+    control_plane_url: str, ch_client, admin_tok, mint_test_token
+) -> None:
+    """Two service accounts write in one namespace. A page that names one of them, in
+    both spellings, holds its rows alone, on every page of the read; a name no row
+    holds gives an empty page; and the filter widens nothing: with it, a caller reads
+    no row of a namespace its token does not reach."""
+    from loom import Agent
+
+    ns = f"audlist-act-{uuid.uuid4().hex[:6]}"
+    subjects = {name: f"sa:audlist-{name}-{uuid.uuid4().hex[:6]}" for name in ("one", "two")}
+    for name, subject in subjects.items():
+        tok = mint_test_token(org=ORG, namespaces=[ns], roles=["writer"], subject=subject)
+        async with Agent(
+            org=ORG, namespace=ns, agent="w", base_url=control_plane_url, api_key=tok
+        ) as a:
+            for i in range(3):
+                # A value of its own: a deleted value is refused to a later writer.
+                await a.memory.set(f"{name}-{i}", {"v": f"{name} {i}"}, memory_type="semantic")
+                await a.memory.delete(f"{name}-{i}")
+    await _wait_for_audit(ch_client, ns, expected_min=12)
+
+    one = [subjects["one"], f"process:{subjects['one']}"]
+    seen: list[dict] = []
+    cursor = None
+    async with Agent(
+        org=ORG, namespace=ns, agent="reader", base_url=control_plane_url, api_key=admin_tok
+    ) as a:
+        everyone = await a.audit.list(limit=100)
+        for _ in range(10):  # safety bound
+            page = await a.audit.list(limit=2, cursor=cursor, actor=one)
+            seen += page["rows"]
+            cursor = page.get("next_cursor")
+            if not cursor:
+                break
+        nobody = await a.audit.list(limit=100, actor=["sa:audlist-nobody"])
+    assert {r["actor"] for r in everyone["rows"]} >= {f"process:{s}" for s in subjects.values()}
+    mine = [r for r in everyone["rows"] if r["actor"] in one]
+    assert len(mine) >= 6 and {r["actor"] for r in mine} == set(one)
+    # Every row of the named actor, once, and no row of the other.
+    key = lambda r: (r["ts"], r["request_id"], r["row_hash"])  # noqa: E731
+    assert sorted(map(key, seen)) == sorted(map(key, mine))
+    assert nobody == {"rows": [], "next_cursor": None}
+
+    # A token that reaches another namespace only: the filter names an actor of `ns`,
+    # and the page is empty, as it is for the namespace alone.
+    other = f"audlist-oth-{uuid.uuid4().hex[:6]}"
+    outsider = mint_test_token(org=ORG, namespaces=[other], roles=["admin"])
+    async with Agent(
+        org=ORG, namespace=ns, agent="reader", base_url=control_plane_url, api_key=outsider
+    ) as a:
+        refused = await a.audit.list(limit=100, actor=one)
+    async with Agent(
+        org=ORG, namespace=other, agent="reader", base_url=control_plane_url, api_key=outsider
+    ) as a:
+        elsewhere = await a.transport.post(
+            "/v1/audit.list", {"org": ORG, "limit": 100, "actor": one}
+        )
+    assert refused["rows"] == [] and elsewhere["rows"] == []

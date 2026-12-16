@@ -1,0 +1,22 @@
+export default {
+  pages: [
+    "namespaces-and-sharing",
+    "unified-search",
+    "knowledge",
+    "living-documents",
+    "document-vector-search",
+    "conversations-and-sessions",
+    "entity-graph",
+    "runs",
+    "tasks-and-decisions",
+    "plans-and-handoffs",
+    "skills",
+    "regression-suites",
+    "dashboard",
+    "memory",
+    "code-index",
+    "integrations",
+    "observability",
+    "tracker",
+  ],
+};

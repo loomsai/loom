@@ -54,7 +54,7 @@ def env(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
     async def _apply(org: str, ns: str, keys: list[str], *, ch: Any = None) -> list[Any]:
         seen["policy"].append(keys)
-        return [("lesson_a", "accept", proposals.GradedCounts(passes=2))]
+        return [("lesson_a", "reject", proposals.GradedCounts(fails=2))]
 
     monkeypatch.setattr(proposals, "apply_policy", _apply)
     return seen
@@ -81,8 +81,8 @@ def test_session_grade_skips_active_runs_and_carries_every_column(
     )
     assert written["graded_at"] is not None
     assert env["policy"] == [["fact", "lesson_a"]]
-    assert [(d.memory_key, d.decision, d.passes) for d in out.proposals_decided] == [
-        ("lesson_a", "accept", 2)
+    assert [(d.memory_key, d.decision, d.fails) for d in out.proposals_decided] == [
+        ("lesson_a", "reject", 2)
     ]
     sql, params = ch.sql[0]
     assert "session_id = {sid:String}" in sql and params["sid"] == "pr_1"
@@ -105,7 +105,7 @@ def test_the_same_verdict_writes_nothing_but_still_applies_the_policy(
     )
     out = _grade(ch, monkeypatch, run_id="r1", grade="pass", source="ci")
     assert (out.graded, out.unchanged) == (0, 1) and ch.inserts == []
-    assert env["policy"] == [["lesson_a"]]  # an owner who turned auto on gets the decision
+    assert env["policy"] == [["lesson_a"]]  # an owner who turned auto on gets the rejection
 
 
 def test_grade_writes_no_usage_events(env: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:

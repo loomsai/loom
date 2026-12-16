@@ -1,0 +1,52 @@
+name: Go SDK API compatibility
+
+on:
+  pull_request:
+    branches: [main, "release/**"]
+    paths:
+      - "sdk/go/**"
+      - ".github/workflows/go-api.yml"
+  push:
+    branches: [main]
+    paths:
+      - "sdk/go/**"
+      - ".github/workflows/go-api.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  go-api:
+    name: Check Go SDK API compatibility
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The SDK source shipped with Loom v1.3.0.
+          ref: 47b479dcdae4c089aef2690428fa4c9a8f54554c
+          path: release-baseline
+          persist-credentials: false
+          sparse-checkout: sdk/go
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26.x"
+          cache: false
+      - name: Check for incompatible exported API changes
+        run: |
+          GOBIN="$RUNNER_TEMP" go install golang.org/x/exp/cmd/apidiff@e1094eeca1b508317bb24413555d977dea6bb30c
+          module=github.com/ClickHouse/loom/sdk/go
+          (cd release-baseline/sdk/go && "$RUNNER_TEMP/apidiff" -m -w "$RUNNER_TEMP/old.api" "$module")
+          (cd sdk/go && "$RUNNER_TEMP/apidiff" -m -w "$RUNNER_TEMP/new.api" "$module")
+          changes=$("$RUNNER_TEMP/apidiff" -m -incompatible "$RUNNER_TEMP/old.api" "$RUNNER_TEMP/new.api")
+          if [ -n "$changes" ]; then
+            printf '%s\n' "$changes"
+            exit 1
+          fi

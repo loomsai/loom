@@ -267,3 +267,4 @@
 {"op": "memory.search", "body": {"query": "sha256:a5cd61a2eb6ea7a7fa37aa9c4188881f292f37c9a3126d1739a31e39427e6485/1", "top_k": 5}}
 {"op": "memory.search", "body": {"query": "sha256:36c967d936d9986d03061ff273710cdc3f913975bdd78ee421f309a14752db21/2", "top_k": 5}}
 {"op": "memory.search", "body": {"query": "sha256:4aec0f21fa43049e421733169e39af52f61e2c46c1a54d6b93ee28752e0fafbb/3", "top_k": 5}}
+{"task": "shared_fact_report", "op": "memory.set", "body": {"namespace": "skill-eval-shared-fact", "memory_key": "team/release/freeze-window", "value": "Production deploys are frozen from Thursday 16:00 UTC to Monday 08:00 UTC."}}

@@ -12,6 +12,7 @@ from server.code.api.models_outcome import (
     CodeOutcomeInput,
     CodeOutcomeOutput,
 )
+from server.code.app.call_identity import code_call_identity
 from server.code.app.common import (
     record_code_outcome,
     record_code_shunt,
@@ -41,7 +42,7 @@ async def handle_code_outcome(input: CodeOutcomeInput) -> CodeOutcomeOutput:
     if not is_shunt:
         # The table row is the durable counter; the OTel counter puts the
         # same series next to latency, a negative outcome split by its reason.
-        record_code_outcome(action=input.action, reason=input.outcome_reason, namespace=ns)
+        record_code_outcome(action=input.action, reason=input.outcome_reason)
     if is_shunt:
         # The plugin batches decisions: one target per decision. The table
         # row is the durable counter; the OTel counters mirror it, a pass
@@ -50,7 +51,6 @@ async def handle_code_outcome(input: CodeOutcomeInput) -> CodeOutcomeOutput:
             decision="hit" if input.action == "shunt_hit" else "pass",
             count=max(1, len(input.targets)),
             tokens_saved=input.tokens_saved,
-            namespace=ns,
             reason=input.pass_reason,
         )
     if not settings.code_trace_log_enabled:
@@ -58,6 +58,7 @@ async def handle_code_outcome(input: CodeOutcomeInput) -> CodeOutcomeOutput:
 
     targets = input.targets[:50]
     spans = (input.spans + [""] * len(targets))[: len(targets)]  # aligned, padded
+    ident = code_call_identity()
     row: dict[str, Any] = {
         "org": org,
         "namespace": ns,
@@ -69,10 +70,20 @@ async def handle_code_outcome(input: CodeOutcomeInput) -> CodeOutcomeOutput:
         "source": input.stored_source,
         "tokens_saved": input.tokens_saved,
         "spans": spans,
+        # The identity tuple as the request named it, and who made the call, from the
+        # request (`code_call_identity`), as a trace row carries them.
+        "agent": input.agent or "-",
+        "user_id": input.user_id or "-",
+        "session_id": ident.session_id,
+        "client": ident.client,
+        "actor": ident.actor,
     }
+    from server.core import write_deadline
     from server.core.ch import get_client
 
     try:
+        # The driver's insert skips CHClient's deadline check, so it is made here.
+        write_deadline.check("a code outcome insert")
         await get_client().client.insert(
             "loom.code_search_outcome",
             [list(row.values())],
@@ -91,7 +102,7 @@ async def handle_code_outcome(input: CodeOutcomeInput) -> CodeOutcomeOutput:
     # tombstones the entry it was served from.
     try:
         await _fold_outcome_signal(org, ns, input)
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001 — one lost vote, never the op
         logger.debug("code.outcome signal fold failed: %s", e)
     return CodeOutcomeOutput(recorded=True)
 

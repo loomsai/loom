@@ -22,8 +22,9 @@ import logging
 import re
 from typing import Any
 
-from server.code.domain.anchor import local_name
+from server.memory.domain import code_change
 from server.memory.store.code_links import LinkRow
+from server.observability import degradations
 
 logger = logging.getLogger(__name__)
 
@@ -73,16 +74,21 @@ async def _authorized_code_target(search_input: Any, settings: Any) -> tuple[str
     if not code_ns:
         return ("", "")
     try:
-        from server.auth.authz import row_in_scope
+        from server.auth.authz import row_reach
         from server.operations.base import Role
 
-        if not await row_in_scope(code_org, code_ns, Role.VIEWER, hides_answer=False):
+        verdict = await row_reach(code_org, code_ns, Role.VIEWER)
+        if verdict is None:  # the grant read failed: the grounding is dropped, unnamed
+            degradations.partial("identity", "code_grounding_unverified")
+            return ("", "")
+        if not verdict:
             _warn_once(
                 "code grounding skipped (the caller may not read the code target): %s",
                 PermissionError(f"{code_org}/{code_ns}"),
             )
             return ("", "")
     except Exception as e:  # noqa: BLE001 — fail closed: no target
+        degradations.partial("memory.ask", "code_grounding_dropped", e)
         logger.debug("code grounding authorization failed: %s", e)
         return ("", "")
     try:
@@ -162,6 +168,7 @@ async def _inject_code_context(
         from server.code.app.symbol import handle_code_symbol
         from server.memory.api.models_search import _MemorySearchHit
     except Exception as e:  # noqa: BLE001 — code plane absent: skip
+        degradations.partial("memory.ask", "code_grounding_dropped", e)
         logger.debug("code-context imports failed: %s", e)
         return []
 
@@ -199,7 +206,8 @@ async def _inject_code_context(
                 valid_at="",
                 source="code_index",
             )
-        except Exception:  # noqa: BLE001 — grounding is advisory: the hit serves without it
+        except Exception as exc:  # noqa: BLE001 — grounding is advisory: the hit serves without it
+            degradations.partial("memory.ask", "code_grounding_dropped", exc)
             return None
 
     # Op-routing: prefer code.symbol (ONE authoritative definition) for the
@@ -230,11 +238,13 @@ async def _inject_code_context(
                     include_history=False,
                     include_examples=False,
                     include_lessons=False,
+                    lead=False,
                     token_budget=settings.memory_ask_code_symbol_token_budget,
                     consumer=GROUNDING_CONSUMER,
                 )
             )
-        except Exception:  # noqa: BLE001 — additive
+        except Exception as err:  # noqa: BLE001 — the answer is grounded without the symbol
+            degradations.partial("memory.ask", "code_symbol_dropped", err)
             return None
 
     async def _search() -> Any | None:
@@ -251,6 +261,7 @@ async def _inject_code_context(
                 )
             )
         except Exception as e:  # noqa: BLE001 — additive, never fatal
+            degradations.partial("memory.ask", "code_search_dropped", e)
             _warn_once("code-context search fallback failed: %s", e)
             return None
 
@@ -415,6 +426,7 @@ async def _inject_pr_facts(
         repo = code_index()
         facts = await repo.prs_by_number(code_org, code_ns, numbers)
     except Exception as e:  # noqa: BLE001 — additive, never fatal
+        degradations.partial("memory.ask", "pr_facts_dropped", e)
         _warn_once("pr-fact grounding failed: %s", e)
         return []
     as_of = getattr(search_input, "as_of", None)
@@ -430,6 +442,7 @@ async def _inject_pr_facts(
         try:
             items = await repo.items_by_number(code_org, code_ns, rest)
         except Exception as e:  # noqa: BLE001 — no gh-items rows: PR-plane facts only
+            degradations.partial("memory.ask", "gh_items_dropped", e)
             _warn_once("gh-items grounding lookup failed: %s", e)
     for num, row in items.items():
         content = describe_item(num, row, as_of_date)
@@ -448,7 +461,8 @@ async def _inject_pr_facts(
                     source="code_index",
                 )
             )
-        except Exception:  # noqa: BLE001 — one malformed item is skipped
+        except Exception as exc:  # noqa: BLE001 — one malformed item is skipped
+            degradations.partial("memory.ask", "gh_items_dropped", exc)
             continue
     for num, row in facts.items():
         author = str(row.get("author") or "").strip()
@@ -485,7 +499,8 @@ async def _inject_pr_facts(
                     source="code_index",
                 )
             )
-        except Exception:  # noqa: BLE001 — one malformed fact is skipped
+        except Exception as exc:  # noqa: BLE001 — one malformed fact is skipped
+            degradations.partial("memory.ask", "pr_facts_dropped", exc)
             continue
     return hits[:8]
 
@@ -527,6 +542,7 @@ async def _gate_future_prs(
         repo = code_index()
         facts = await repo.prs_by_number(code_org, code_ns, numbers)
     except Exception as e:  # noqa: BLE001 — additive, never fatal
+        degradations.partial("memory.ask", "pr_temporal_gate_skipped", e)
         logger.debug("pr-temporal gate lookup failed: %s", e)
         return memories
     # PRs whose open date is known AND strictly after the anchor = didn't exist.
@@ -541,12 +557,14 @@ async def _gate_future_prs(
                 future.add(int(num))
     # The PR plane knows merged PRs only. Issues and open / abandoned PRs —
     # the numbers agents cite most — live in loom.code_gh_items; resolve the
-    # rest there. Absent table or row: never gated.
+    # rest there. Absent table or row: never gated. The read takes the whole table: the
+    # gate asks when a number was opened, whatever commit the index is at.
     rest = [n for n in numbers if n not in known]
     if rest:
         try:
-            items = await repo.items_by_number(code_org, code_ns, rest)
+            items = await repo.items_by_number(code_org, code_ns, rest, within_head=False)
         except Exception as e:  # noqa: BLE001 — absent table or row: never gated
+            degradations.partial("memory.ask", "pr_temporal_gate_skipped", e)
             logger.debug("gh-items temporal lookup failed: %s", e)
             items = {}
         for num, row in items.items():
@@ -572,10 +590,12 @@ async def _gate_future_prs(
 async def _annotate_stale_code_memories(memories: list[Any], search_input: Any) -> Any | None:
     """One grounding note for the strongest memories whose linked code has moved,
     changed or gone since they were written, read from their code links
-    (`server.memory.app.code_links`); synthesis then prefers the current code. None
-    when no such memory is in the pool. Fail-open."""
+    (`server.memory.app.code_links`); synthesis then prefers the current code. A link
+    now at another path or symbol than its memory was written against is named with the
+    clause the other readers carry (`code_change.moved_note`). None when no such memory
+    is in the pool. Fail-open."""
     from server.memory.api.models_search import _MemorySearchHit
-    from server.memory.app.code_link_reads import hit_memories, readable_namespaces
+    from server.memory.app.code_link_reads import hit_memories, readable_namespaces, relocated
 
     pool = [m for m in memories[:8] if str(getattr(m, "memory_type", "")) != "code"]
     # the search read most hits' links: read only the rest's
@@ -588,6 +608,7 @@ async def _annotate_stale_code_memories(memories: list[Any], search_input: Any) 
             cns = {a["code_namespace"] for v in read for a in v}
             seen = await readable_namespaces(str(search_input.org), cns)
         except Exception as e:  # noqa: BLE001 — grounding is advisory
+            degradations.partial("memory.ask", "code_staleness_unchecked", e)
             _warn_once("code staleness: links unreadable: %s", e)
             return None
         for i, v in zip(unread, read, strict=True):
@@ -596,14 +617,18 @@ async def _annotate_stale_code_memories(memories: list[Any], search_input: Any) 
     notes: list[str] = []
     for a in links:
         what, key = a["qualified_name"] or a["path"], f"memory [{a['memory_key']}]"
+        now = code_change.moved_note(relocated([a]))
         if a["state"] == "missing":
             notes.append(f"{key} is about {what}, which the code index no longer has")
         elif a["state"] == "changed":
-            notes.append(f"{key} is about {what}, which changed after it was written")
+            notes.append(
+                f"{key} is about {what}, which changed after it was written"
+                + (f"; {now}" if now else "")
+            )
         elif a["state"] == "unresolved":
             notes.append(f"{key} is about {what}, which was renamed or removed: find it again")
-        elif a["state"] == "moved" and (moved := _moved_note(a, what)):
-            notes.append(f"{key} {moved}")
+        elif now:
+            notes.append(f"{key}: {now}")
     if not notes:
         return None
     body = (
@@ -620,20 +645,6 @@ async def _annotate_stale_code_memories(memories: list[Any], search_input: Any) 
         valid_at="",
         source="code_index",
     )
-
-
-def _moved_note(a: LinkRow, what: str) -> str:
-    """What a moved link's memory has wrong against where it was written (its anchor):
-    the name (inside its module), the file, or both; '' when it names neither."""
-    old_name, old_path = a["anchored_name"], a["anchored_path"]
-    new_name, new_path = a["qualified_name"], a["path"]
-    renamed = bool(old_name) and local_name(old_name, old_path or new_path) != local_name(
-        new_name, new_path
-    )
-    parts = [f"names {old_name}; it is now {new_name}"] if renamed else []
-    if old_path and old_path != new_path:
-        parts.append(f"places {what} in {old_path}; it now lives in {new_path}")
-    return ", and ".join(parts)
 
 
 _WARNED: set[str] = set()

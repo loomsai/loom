@@ -1,0 +1,81 @@
+{
+  "name": "get-recent-changes",
+  "arguments": {
+    "user": "scope-0001",
+    "continue": "cursor-0001"
+  },
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "Changes:\n- Type: new\n  Title: doc-0051\n  Timestamp: 2026-12-06T10:50:41Z\n  User: scope-0001\n  Userid: 3\n  Revision ID: 6\n  Old revision ID: 0\n  Size delta: 113\n  Comment: Watch note\n  Is new: true\n- Type: new\n  Title: doc-0052\n  Timestamp: 2026-12-06T10:50:40Z\n  User: scope-0001\n  Userid: 3\n  Revision ID: 5\n  Old revision ID: 0\n  Size delta: 113\n  Comment: Watch note\n  Is new: true\n- Type: new\n  Title: doc-0053\n  Timestamp: 2026-12-06T10:50:40Z\n  User: scope-0001\n  Userid: 3\n  Revision ID: 4\n  Old revision ID: 0\n  Size delta: 113\n  Comment: Watch note\n  Is new: true\n- Type: new\n  Title: doc-0054\n  Timestamp: 2026-12-06T10:50:40Z\n  User: scope-0001\n  Userid: 3\n  Revision ID: 3\n  Old revision ID: 0\n  Size delta: 113\n  Comment: Watch note\n  Is new: true\n- Type: new\n  Title: doc-0001\n  Timestamp: 2026-12-06T10:50:39Z\n  User: scope-0001\n  Userid: 3\n  Revision ID: 2\n  Old revision ID: 0\n  Size delta: 113\n  Comment: Watch note\n  Is new: true\nWiki: wiki.example.test"
+      }
+    ],
+    "isError": false,
+    "structuredContent": {
+      "changes": [
+        {
+          "type": "new",
+          "title": "doc-0051",
+          "timestamp": "2026-12-06T10:50:41Z",
+          "user": "scope-0001",
+          "userid": 3,
+          "revisionId": 6,
+          "oldRevisionId": 0,
+          "sizeDelta": 113,
+          "comment": "Watch note",
+          "isNew": true
+        },
+        {
+          "type": "new",
+          "title": "doc-0052",
+          "timestamp": "2026-12-06T10:50:40Z",
+          "user": "scope-0001",
+          "userid": 3,
+          "revisionId": 5,
+          "oldRevisionId": 0,
+          "sizeDelta": 113,
+          "comment": "Watch note",
+          "isNew": true
+        },
+        {
+          "type": "new",
+          "title": "doc-0053",
+          "timestamp": "2026-12-06T10:50:40Z",
+          "user": "scope-0001",
+          "userid": 3,
+          "revisionId": 4,
+          "oldRevisionId": 0,
+          "sizeDelta": 113,
+          "comment": "Watch note",
+          "isNew": true
+        },
+        {
+          "type": "new",
+          "title": "doc-0054",
+          "timestamp": "2026-12-06T10:50:40Z",
+          "user": "scope-0001",
+          "userid": 3,
+          "revisionId": 3,
+          "oldRevisionId": 0,
+          "sizeDelta": 113,
+          "comment": "Watch note",
+          "isNew": true
+        },
+        {
+          "type": "new",
+          "title": "doc-0001",
+          "timestamp": "2026-12-06T10:50:39Z",
+          "user": "scope-0001",
+          "userid": 3,
+          "revisionId": 2,
+          "oldRevisionId": 0,
+          "sizeDelta": 113,
+          "comment": "Watch note",
+          "isNew": true
+        }
+      ],
+      "wiki": "wiki.example.test"
+    }
+  }
+}

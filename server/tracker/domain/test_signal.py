@@ -82,16 +82,25 @@ class Thresholds:
         return max(int(self.cofail_k), scaled)
 
 
-def wilson_lower(k: int, n: int, z: float = 1.96) -> float:
-    """Wilson score interval, lower bound: the least a rate can plausibly be
-    given `k` of `n` — 0 when nothing ran."""
+def wilson_interval(k: int, n: int, z: float = 1.96) -> tuple[float, float] | None:
+    """Wilson score interval of a rate of `k` in `n`: its low and its high bound, each
+    rounded to 4 places. None when nothing ran: no rate, so no interval."""
     if n <= 0:
-        return 0.0
+        return None
     p = k / n
     denom = 1.0 + z * z / n
     centre = p + z * z / (2 * n)
     spread = z * math.sqrt((p * (1 - p) + z * z / (4 * n)) / n)
-    return round(max(0.0, (centre - spread) / denom), 4)
+    low = max(0.0, (centre - spread) / denom)
+    high = min(1.0, (centre + spread) / denom)
+    return round(low, 4), round(high, 4)
+
+
+def wilson_lower(k: int, n: int, z: float = 1.96) -> float:
+    """Wilson score interval, lower bound: the least a rate can plausibly be
+    given `k` of `n` — 0 when nothing ran."""
+    interval = wilson_interval(k, n, z)
+    return interval[0] if interval else 0.0
 
 
 def binary_entropy(p: float) -> float:
@@ -380,5 +389,6 @@ __all__ = [
     "name_candidates",
     "name_needle",
     "verdict",
+    "wilson_interval",
     "wilson_lower",
 ]

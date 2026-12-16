@@ -37,12 +37,12 @@ describe("LoomClient", () => {
     expectTypeOf(loom.memory).toEqualTypeOf<GroupClient<"memory">>();
     expectTypeOf(loom.memory.bulkSet).toBeFunction();
     // @ts-expect-error snake_case names are not the surface; the method is camelCase
-    loom.memory.bulk_set;
+    expectTypeOf<GroupClient<"memory">["bulk_set"]>();
     // A multi-part op name camel-cases across its dots, as the runtime method does.
     expectTypeOf(loom.tracker.sourceAdd).parameter(0).toEqualTypeOf<OpInput<"tracker.source.add">>();
     expectTypeOf(loom.ops.projectionFailuresList).toBeFunction();
     // @ts-expect-error not a group
-    loom.nope;
+    expectTypeOf<LoomClient["nope"]>();
   });
 
   it("the retry policy is set only through retry", () => {

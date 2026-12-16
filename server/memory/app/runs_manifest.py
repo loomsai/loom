@@ -24,6 +24,7 @@ from datetime import datetime
 from typing import Any
 
 from server.memory.domain.context_layout import label_part, one_item
+from server.observability import degradations
 
 log = logging.getLogger(__name__)
 
@@ -204,8 +205,8 @@ async def fetch_manifest_rows(
     if sids:
         digests = await ch.query_all(
             f"""
-            SELECT session_id, substring(summary_text, 1, {_DIGEST_CHARS * 2}) AS summary_text,
-                   length(derived_from) AS derived_n
+            SELECT org, namespace, agent, user_id, session_id, summary_text, key_facts,
+                   derived_from, version, length(derived_from) AS derived_n
             FROM loom.session_summaries FINAL
             WHERE {scope}
               AND session_id IN {{sids:Array(String)}}
@@ -214,6 +215,9 @@ async def fetch_manifest_rows(
             """,
             params={**params, "sids": sids},
         )
+    from server.memory.store.summary_sources import current_summary_sources
+
+    digests = await current_summary_sources(ch, digests, org=org, namespace=namespace)
     return merge_rows(list(observations or []), list(runs or []), list(digests or []), limit=limit)
 
 
@@ -231,6 +235,7 @@ async def runs_manifest(
             ch, org=org, namespace=namespace, agent=agent, user_id=user_id, limit=limit
         )
     except Exception as e:  # noqa: BLE001 — additive section, never fails the pack
+        degradations.partial("context.pack", "runs_manifest_dropped", e)
         log.warning("context.pack runs manifest skipped: %s", e)
         return "", 0
     if not rows:

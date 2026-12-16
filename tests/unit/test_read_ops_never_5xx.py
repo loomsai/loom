@@ -165,7 +165,10 @@ def test_threads_aggregate_alias_does_not_shadow_the_agent_filter(
     differs."""
     from server.knowledge.api.models_conversations import ConversationThreadsInput
     from server.knowledge.app.conversations import handle_conversation_threads
+    from server.knowledge.store import conversations as conversation_repo
+    from tests.unit.session_reach_fakes import no_directory_rows
 
+    monkeypatch.setattr(conversation_repo, "session_reach_rows", no_directory_rows)
     ts = datetime(2026, 9, 15, 6, 0)
     ch = _FakeCH(
         all_returns=[

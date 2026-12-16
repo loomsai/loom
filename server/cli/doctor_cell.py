@@ -4,13 +4,16 @@ sessions and on every session, the defects of the org triggers and the `loom.ten
 guard (`cell_triggers.missing`), and the point-in-time reads attach makes, run again on
 every doctor run: the login roles that can make an org held or lower the mode, and the
 role and database settings and subscriptions that pass an unchecked writer
-(`cell_attach_pg`). `--stray-orgs` also reads the orgs the cell's stores hold without a
+(`cell_attach_pg`), the Postgres version and vacuum memory payload clearing needs and
+the backup interval and horizon it clears with (`_clearing_reads`), and the org registry's
+(`_registry_reads`). `--stray-orgs` also reads the orgs the cell's stores hold without a
 tenancy row (`stray_org_checks`).
 
-A refusal (ClickHouse access denied, no LOOM_PG_DSN, another recorded authority or a
-Postgres of another deployment) fails the doctor's exit and reads no cell state;
-any other error is one "not read" line. Configured SCIM policy needs a readable first
-identity and fails the run when invalid or unread. Marker and trigger defects are WARN."""
+A refusal (LOOM_STORAGE_AUTHORITY not postgres, ClickHouse access denied, no LOOM_PG_DSN,
+another recorded authority or a Postgres of another deployment) fails the doctor's exit and
+reads no cell state; any other error is one "not read" line. Configured SCIM policy needs a
+readable first identity and fails the run when invalid or unread. Marker and trigger
+defects are WARN."""
 
 from __future__ import annotations
 
@@ -34,13 +37,16 @@ class _Refused(Exception):
 
 async def _deployment_check(ch: Any) -> str:
     """'' when the cell checks may read Postgres; 'before the first boot' when no
-    authority is recorded yet. Raises _Refused otherwise."""
-    from server.core import pg, pg_profile
+    authority is recorded yet. Raises _Refused otherwise, the ClickHouse authority
+    included (the boot refuses LOOM_CELL under it)."""
+    from server.core import cell, pg, pg_profile
     from server.core.ch_errors import error_code
     from server.core.pg import AuthorityMismatch
     from server.core.schema.preflight import ACCESS_DENIED
     from server.settings import settings
 
+    if not pg.enabled():
+        raise _Refused(cell.NEEDS_POSTGRES)
     if not settings.pg_dsn:
         raise _Refused(pg.NO_DSN)
     try:
@@ -112,6 +118,89 @@ async def _writer_reads(allowed_roles: tuple[str, ...]) -> list[tuple[str, str, 
             "; ".join(str(r) for r in unchecked) or "no setting or subscription passes one",
         ),
     ]
+
+
+# autovacuum_work_mem is set only server-wide, so this session reads what autovacuum runs
+# with; not maintenance_work_mem, its fallback at -1, which a role or a DSN can change for
+# this session alone.
+_VACUUM_MEMORY = (
+    "SELECT current_setting('server_version_num')::int AS version, "
+    "(SELECT setting::bigint FROM pg_settings WHERE name = 'autovacuum_work_mem') "
+    "AS autovacuum_kb"
+)
+# The vacuum memory a cell sets (docs/operations/clickhouse-cloud.md), in kB.
+_CELL_VACUUM_KB = 1024 * 1024
+
+
+def _clearing_grade(
+    version_num: int,
+    autovacuum_kb: int,
+    *,
+    horizon: int,
+    configured: int,
+    horizon_setting: int,
+    horizon_source: str,
+    interval: int,
+    interval_source: str,
+) -> tuple[str, str]:
+    """Payload clearing on: the Postgres version and the vacuum memory a cell's write
+    rate needs, else the horizon in force and the backups it relies on. WARN, never
+    FAIL: both bound vacuum cost and a restore's fall back, not access."""
+    major = version_num // 10000
+    mb = autovacuum_kb // 1024
+    problems = []
+    if version_num < 170000:
+        problems.append(
+            f"Postgres {major}: below 17 a vacuum holds at most 1 GB (about 179M) of row ids, "
+            "so an anti-wraparound vacuum of a cell's ~200M cleared revisions makes two "
+            "index passes over five btrees, not one; upgrade the service or set "
+            "pg_payload_clear_enabled false"
+        )
+    if autovacuum_kb == -1:
+        problems.append("autovacuum_work_mem is unset (-1): set 1GB on the Postgres service")
+    elif autovacuum_kb < _CELL_VACUUM_KB:
+        problems.append(f"autovacuum_work_mem is {mb} MB: set 1GB on the Postgres service")
+    if problems:
+        return WARN, "; ".join(problems)
+    # With the horizon setting at 0 its own source is `default`, while the value in force
+    # is derived from the interval.
+    how = horizon_source if horizon_setting else "twice the interval plus 60"
+    if horizon > configured:
+        how += f", raised from {configured}"
+    return PASS, (
+        f"on: Postgres {major}, autovacuum_work_mem {mb} MB; horizon {horizon} minutes ({how}) "
+        f"at LOOM_CH_BACKUP_INTERVAL_MINUTES {interval} ({interval_source}): the ClickHouse "
+        f"service must back up every {interval} minutes and keep its last two backups, "
+        "which Loom cannot read"
+    )
+
+
+async def _clearing_reads(ch: Any) -> tuple[str, str]:
+    """The `cell_payload_clearing` grade, read as the workers clear: after the stored
+    overrides, since the interval and the horizon are LIVE and the worker clears only
+    once it adopted them. Run under the Postgres authority only, past `_deployment_check`."""
+    from server.core import pg, settings_overrides
+    from server.memory.store.payload_horizon import (
+        configured_horizon_minutes,
+        effective_horizon_minutes,
+    )
+    from server.settings import settings
+
+    if not settings.pg_payload_clear_enabled:
+        return PASS, "off: the journal keeps every payload"
+    await settings_overrides.refresh(ch=ch)
+    async with pg.dedicated(statement_timeout_ms=_STATEMENT_MS) as conn:
+        found = await conn.fetchrow(_VACUUM_MEMORY)
+    return _clearing_grade(
+        int(found["version"]),
+        int(found["autovacuum_kb"]),
+        horizon=effective_horizon_minutes(),
+        configured=configured_horizon_minutes(),
+        horizon_setting=settings.pg_payload_restore_horizon_minutes,
+        horizon_source=settings_overrides.row("pg_payload_restore_horizon_minutes")["source"],
+        interval=settings.ch_backup_interval_minutes,
+        interval_source=settings_overrides.row("ch_backup_interval_minutes")["source"],
+    )
 
 
 def _grades(
@@ -195,10 +284,138 @@ async def _checks(ch: Any, allowed_roles: tuple[str, ...] = ()) -> list[tuple[st
             (name, WARN, f"not read: {_reason(e)}")
             for name in ("cell_tenancy_privilege", "cell_unchecked_writers")
         ]
+    try:
+        clearing = await _bounded(_clearing_reads(ch))
+    except Exception as e:  # noqa: BLE001 — an unread line is named, not a failed run
+        clearing = (WARN, f"not read: {_reason(e)}")
+    registry = await _registry_reads(ch)
     return (
         _grades(state, marked, marks_all, defects)
         + reads
+        + [("cell_payload_clearing", *clearing)]
+        + registry
         + [_doctor_scim_token_check(settings, first)]
+    )
+
+
+_UNREGISTERED = (
+    "SELECT t.org FROM loom.tenancy t WHERE NOT EXISTS "
+    "(SELECT 1 FROM loom.orgs o WHERE o.org = t.org) ORDER BY t.org LIMIT 6"
+)
+_NAMED = 5  # not a setting: the orgs one doctor line names
+
+
+def _named(orgs: list[str]) -> str:
+    shown = ", ".join(repr(o) for o in orgs[:_NAMED])
+    return shown + (" and more" if len(orgs) > _NAMED else "")
+
+
+async def _registry_reads(ch: Any) -> list[tuple[str, str, str]]:
+    """The org registry's state (docs/architecture/cells.md, "The org directory"): a held
+    org with no registry row, `required_at` with no `backfilled_at`, a live process below
+    the gate once required, and a registry row the router places on no cell's feed here.
+    The cell's own reads and the router's are bounded, and named when unread, apart."""
+    try:
+        out, rows = await _bounded(_local_registry_reads(ch))
+    except Exception as e:  # noqa: BLE001 — an unread registry is named, not a failed run
+        return [("org_registry", WARN, f"not read: {_reason(e)}")]
+    return [*out, await _unplaced(rows)]
+
+
+async def _local_registry_reads(ch: Any) -> tuple[list[tuple[str, str, str]], set[str]]:
+    """The lines read from the cell's own stores, and the orgs loom.orgs holds."""
+    from server.core import instances, org_registry, pg
+    from server.identity.store.org_replica import RegistryState
+
+    async with pg.dedicated(statement_timeout_ms=_STATEMENT_MS) as conn:
+        found = await conn.fetchrow(
+            "SELECT required_at, backfilled_at FROM loom.org_registry_state"
+        )
+        unregistered = [str(r["org"]) for r in await conn.fetch(_UNREGISTERED)]
+        rows = {str(r["org"]) for r in await conn.fetch("SELECT org FROM loom.orgs")}
+    state = (
+        RegistryState(found["required_at"], found["backfilled_at"])
+        if found
+        else RegistryState(None, None)
+    )
+    out: list[tuple[str, str, str]] = []
+    if not unregistered:
+        out.append(("org_registry_rows", PASS, "every held org has a registry row"))
+    else:
+        effect = (
+            "refused with ORG_NOT_FOUND"
+            if state.required_at
+            else "registered by the org_backfill worker"
+        )
+        out.append(
+            (
+                "org_registry_rows",
+                WARN,
+                f"held orgs with no registry row ({effect}): {_named(unregistered)}",
+            )
+        )
+    if state.required_at is None:
+        out.append(("org_registry_switch", PASS, "not required"))
+    elif state.backfilled_at is None:
+        out.append(
+            (
+                "org_registry_switch",
+                WARN,
+                f"required at {state.required_at.isoformat()}, not backfilled yet: run no "
+                "org-writing CLI command until the org_backfill worker sets backfilled_at",
+            )
+        )
+    else:
+        out.append(("org_registry_switch", PASS, "required and backfilled"))
+    if state.required_at is not None:
+        _age, live = await instances.read_below(ch, org_registry.GATE_MIGRATION)
+        if live:
+            out.append(
+                (
+                    "org_registry_gate",
+                    WARN,
+                    f"a live process runs a build below migration {org_registry.GATE_MIGRATION}, "
+                    "which has no org registry gate, after the registry became required: a "
+                    "downgrade past it is not supported",
+                )
+            )
+        else:
+            out.append(("org_registry_gate", PASS, "every live process runs the gate"))
+    return out, rows
+
+
+async def _unplaced(rows: set[str]) -> tuple[str, str, str]:
+    """Registry rows whose org the router's feed of this cell does not list: an org a
+    directory restore lost, whose row the sync worker cannot carry back. A router that
+    cannot be read fails this line alone."""
+    from server.core import cell_router
+    from server.identity.workers.org_directory_sync import ask
+
+    if missing := cell_router.unset():
+        return ("org_registry_placements", PASS, f"nothing to check: {', '.join(missing)} unset")
+
+    async def _feed() -> set[str]:
+        placed: set[str] = set()
+        after = 0
+        while True:
+            answer = await ask("org feed read", "GET", "/changes", params={"after": str(after)})
+            placed.update(c["org"] for c in answer["changes"])
+            if not answer["more"]:
+                return placed
+            after = int(answer["cursor"])
+
+    try:
+        placed = await _bounded(_feed())
+    except Exception as e:  # noqa: BLE001 — an unread router must not hide the local lines
+        return ("org_registry_placements", WARN, f"not read: {_reason(e)}")
+    lost = sorted(rows - placed)
+    if not lost:
+        return ("org_registry_placements", PASS, "the router places every registered org here")
+    return (
+        "org_registry_placements",
+        WARN,
+        f"registered orgs the router does not place on this cell, whose rows the sync "
+        f"worker cannot carry back (a directory restore lost their placement): {_named(lost)}",
     )
 
 
@@ -265,7 +482,7 @@ async def _table_sizes(ch: Any, tables: list[Any]) -> dict[str, int]:
 async def _stray_reads(ch: Any, budget_s: float) -> list[tuple[str, str, str]]:
     from server.cli import cell_scan
     from server.core import pg
-    from server.core.cell_ch import Refused, databases, read_topology
+    from server.core.cell_ch import LOG_TABLES, Refused, databases, read_topology
     from server.core.cell_triggers import ORG_TABLES
 
     topology = await read_topology(ch)
@@ -287,7 +504,11 @@ async def _stray_reads(ch: Any, budget_s: float) -> list[tuple[str, str, str]]:
             + ") t)"
         )
     # Smallest first: a budget that runs out leaves the largest unchecked.
-    work: list[tuple[int, str, Any]] = [(int(r["n"]), "postgres", str(r["name"])) for r in pg_rows]
+    work: list[tuple[int, str, Any]] = [
+        (int(r["n"]), "postgres", str(r["name"]))
+        for r in pg_rows
+        if r["name"] not in cell_scan.NOT_ORG_DATA
+    ]
     work += [(sizes.get(t.canonical, 0), "clickhouse", t) for t in ch_tables]
     work.sort(key=lambda w: (w[0], str(w[2])))
     budget = cell_sync.Budget(budget_s)
@@ -316,7 +537,7 @@ async def _stray_reads(ch: Any, budget_s: float) -> list[tuple[str, str, str]]:
         orgs = sorted(set(found.orgs) - held) + sorted(found.too_long)
         bad = [m for ms in found.malformed.values() for m in ms]
         if orgs or bad:
-            log = " (a log table: never placed)" if name in cell_scan.LOG_TABLES else ""
+            log = " (a log table: never placed)" if name in LOG_TABLES else ""
             stray[f"{store} {name}{log}"] = orgs[:5] + bad[:5]
     out = [
         (

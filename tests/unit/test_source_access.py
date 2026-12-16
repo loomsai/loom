@@ -162,11 +162,11 @@ async def test_child_leg_mark_is_monotonic_and_visible_after_private_scope():
 
     async def child():
         with private_work():
-            request_work.mark_mirrored(unread=True)
+            request_work.mark_mirrored()
             request_work.mark_mirrored()
 
     await asyncio.gather(child(), child())
-    assert request_work.mirror_marked() and bag.mirror_unread
+    assert request_work.mirror_marked() and bag.mirror_marked
 
 
 @pytest.mark.asyncio
@@ -174,10 +174,10 @@ async def test_next_request_has_no_preceding_mirror_mark():
     from server.core import request_work
 
     first = request_work.begin()
-    request_work.mark_mirrored(unread=True)
+    request_work.mark_mirrored()
     second = request_work.begin()
-    assert first.mirror_marked and first.mirror_unread
-    assert not request_work.mirror_marked() and not second.mirror_unread
+    assert first.mirror_marked and not second.mirror_marked
+    assert not request_work.mirror_marked()
 
 
 def test_candidate_keys_are_coarse_and_keep_unknown_readers_to_anyone():

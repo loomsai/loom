@@ -164,10 +164,7 @@ describe("ThreadActions", () => {
     expect(api.createThreadRow).not.toHaveBeenCalled();
   });
 
-  it("says a delete failed after a part of the thread was deleted", async () => {
-    vi.mocked(api.getConversationThread)
-      .mockResolvedValueOnce({ found: true, msg_count: 2, agent: "codex" } as never)
-      .mockRejectedValueOnce(new Error("down"));
+  const clickDelete = async () => {
     render(
       <ThreadActions
         identity={identity}
@@ -179,109 +176,49 @@ describe("ThreadActions", () => {
     );
     await userEvent.click(screen.getByRole("button", { name: "Actions for Deploy plan" }));
     await userEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
-    await waitFor(() =>
-      expect(toastErrorLine).toHaveBeenCalledWith(
-        'Deleted part of "Deploy plan", then failed: down',
-        expect.any(Error),
-      ),
-    );
-  });
+  };
 
-  it("deletes each agent's part of a thread, and says no restore is offered", async () => {
-    vi.mocked(api.getConversationThread)
-      .mockResolvedValueOnce({ found: true, msg_count: 2, agent: "codex" } as never)
-      .mockResolvedValueOnce({ found: false, msg_count: 0, agent: "" } as never);
-    render(
-      <ThreadActions
-        identity={identity}
-        thread={thread}
-        renameReason={WRITER_NEEDED}
-        deleteReason={null}
-        onChanged={vi.fn()}
-      />,
-    );
-    await userEvent.click(screen.getByRole("button", { name: "Actions for Deploy plan" }));
-    await userEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+  it("deletes the whole session with one call, and says it is for good", async () => {
+    await clickDelete();
     await waitFor(() => expect(toast).toHaveBeenCalledWith('Deleted "Deploy plan"', "ok"));
-    expect(vi.mocked(api.deleteThread).mock.calls.map((c) => c[1])).toEqual(["claude-code", "codex"]);
+    // One call: the server's delete spans every agent's turns.
+    expect(api.deleteThread).toHaveBeenCalledTimes(1);
+    expect(api.deleteThread).toHaveBeenCalledWith(identity, "claude-code", "t1");
     expect(confirmAction).toHaveBeenCalledWith(
-      expect.objectContaining({ message: expect.stringContaining("cannot bring them back") }),
+      expect.objectContaining({
+        title: "Delete this session?",
+        message: expect.stringContaining("removed for good. Memories learned from it stay."),
+      }),
     );
   });
 
-  it("says what is left when a delete leaves messages behind", async () => {
-    vi.mocked(api.getConversationThread).mockResolvedValueOnce({
-      found: true,
-      msg_count: 4,
-      agent: "claude-code",
-    } as never);
-    render(
-      <ThreadActions
-        identity={identity}
-        thread={thread}
-        renameReason={WRITER_NEEDED}
-        deleteReason={null}
-        onChanged={vi.fn()}
-      />,
-    );
-    await userEvent.click(screen.getByRole("button", { name: "Actions for Deploy plan" }));
-    await userEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+  it("says a delete that has not finished will be retried", async () => {
+    vi.mocked(api.deleteThread).mockResolvedValueOnce({ total: 0, status: "in_progress", deleted_at: null });
+    await clickDelete();
+    await waitFor(() => expect(toast).toHaveBeenCalledWith("Delete did not finish; Loom retries it.", "info"));
+  });
+
+  it("says a session with none of the caller's turns is not theirs to delete", async () => {
+    vi.mocked(api.deleteThread).mockRejectedValueOnce(new ApiError({ status: 404, code: "NOT_FOUND" }));
+    await clickDelete();
     await waitFor(() =>
-      expect(toast).toHaveBeenCalledWith('Deleted part of "Deploy plan"; 4 messages are left', "info"),
+      expect(toastErrorLine).toHaveBeenCalledWith("This session is not yours to delete.", expect.any(ApiError)),
     );
   });
 
-  it("keeps the count it read when the next agent's delete fails", async () => {
-    vi.mocked(api.getConversationThread).mockResolvedValueOnce({ found: true, msg_count: 2, agent: "codex" } as never);
-    vi.mocked(api.deleteThread).mockResolvedValueOnce({ total: 1 }).mockRejectedValueOnce(new Error("down"));
-    render(
-      <ThreadActions
-        identity={identity}
-        thread={thread}
-        renameReason={WRITER_NEEDED}
-        deleteReason={null}
-        onChanged={vi.fn()}
-      />,
-    );
-    await userEvent.click(screen.getByRole("button", { name: "Actions for Deploy plan" }));
-    await userEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
-    await waitFor(() =>
-      expect(toastErrorLine).toHaveBeenCalledWith(
-        'Deleted part of "Deploy plan" (2 messages are left), then failed: down',
-        expect.any(Error),
-      ),
-    );
+  it.each([
+    [403, "part of session t1 was written by another writer; an admin of team can delete it"],
+    [503, "your earlier session deletes have not finished; retry in a minute"],
+  ])("says a %i refusal in the server's words", async (status, message) => {
+    vi.mocked(api.deleteThread).mockRejectedValueOnce(new ApiError({ status, message }));
+    await clickDelete();
+    await waitFor(() => expect(toastErrorLine).toHaveBeenCalledWith(`${message}.`, expect.any(ApiError)));
   });
 
-  it("ends the partial delete's line with the server's closed sentence", async () => {
-    vi.mocked(api.getConversationThread).mockResolvedValueOnce({ found: true, msg_count: 2, agent: "codex" } as never);
-    vi.mocked(api.deleteThread)
-      .mockResolvedValueOnce({ total: 1 })
-      .mockRejectedValueOnce(
-        new ApiError({
-          status: 503,
-          code: "OVERLOADED",
-          message: "overloaded",
-          detail: { retryable: true, retry_after_s: 3 },
-        }),
-      );
-    render(
-      <ThreadActions
-        identity={identity}
-        thread={thread}
-        renameReason={WRITER_NEEDED}
-        deleteReason={null}
-        onChanged={vi.fn()}
-      />,
-    );
-    await userEvent.click(screen.getByRole("button", { name: "Actions for Deploy plan" }));
-    await userEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
-    await waitFor(() =>
-      expect(toastErrorLine).toHaveBeenCalledWith(
-        'Deleted part of "Deploy plan" (2 messages are left), then failed: Loom is busy right now — overloaded. Try again in 3 s.',
-        expect.any(ApiError),
-      ),
-    );
+  it("says another failure as a failed delete", async () => {
+    vi.mocked(api.deleteThread).mockRejectedValueOnce(new Error("down"));
+    await clickDelete();
+    await waitFor(() => expect(toastErrorLine).toHaveBeenCalledWith("Delete failed: down", expect.any(Error)));
   });
 
   it("writes no row for a conversation deleted while the rename was open, and reads the list again", async () => {

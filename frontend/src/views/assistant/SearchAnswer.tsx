@@ -81,6 +81,7 @@ export function SearchAnswer({
   onGone: () => void;
 }) {
   const turns = useChat((s) => s.turns);
+  const about = useChat((s) => s.namespace);
   const answering = useChat((s) => s.answering);
   const checking = useChat((s) => s.checkingSources);
   const hint = useChat((s) => s.hint);
@@ -131,7 +132,7 @@ export function SearchAnswer({
       <>
         {text && (
           <p className="line-clamp-4 text-sm text-text break-words" data-testid="search-answer-text">
-            {inline(text, undefined, numberedCitations(numbers, rows, rowPrefix))}
+            {inline(text, numberedCitations(numbers, rows, rowPrefix))}
           </p>
         )}
         {/* A finished answer that is only a table or code: the preview has no words for
@@ -153,6 +154,7 @@ export function SearchAnswer({
             answer={at + 1}
             numbers={numbers}
             idPrefix={rowPrefix}
+            namespace={about}
           />
         )}
         {turn.state === "done" && (turn.steps?.length ?? 0) > 0 && (

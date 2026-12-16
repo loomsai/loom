@@ -12,6 +12,7 @@ import sys
 import uuid
 from pathlib import Path
 
+import httpx
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -101,10 +102,12 @@ async def test_a_register_that_names_one_setting_keeps_the_rest(
             rerank_endpoint="builtin:cohere",
             default_conflict_policy="manual_review",
         )
-        await a.namespaces.register(owner_email="t@example.com", warm_days=3)
+        # `namespace.register` refuses `warm_days` where no table has the warm volume, as in
+        # this suite.
+        await a.namespaces.register(owner_email="t@example.com", retention_days=30)
         info = await a.namespaces.get()
         assert info is not None
-        assert info["warm_days"] == 3
+        assert info["retention_days"] == 30
         assert info["description"] == "team facts"
         assert info["visibility"] == "public"
         assert info["conflict_threshold"] == pytest.approx(0.7)
@@ -114,3 +117,35 @@ async def test_a_register_that_names_one_setting_keeps_the_rest(
         await a.call("namespace.register", owner_email="t@example.com", conflict_threshold=None)
         info2 = await a.namespaces.get()
         assert info2 is not None and info2["conflict_threshold"] is None
+
+
+@pytest.mark.asyncio
+async def test_link_suggestions_switch_round_trips(control_plane_url, mint_test_token) -> None:
+    """`link_suggestions` reads None until set, `false` and `true` are stored and served by
+    `namespace.get` and `namespace.list`, and a register that omits it keeps it."""
+    org_admin = mint_test_token(org=ORG, namespaces=["*"], roles=["org_admin", "admin"])
+
+    async def served(a) -> tuple[object, object]:
+        info = await a.namespaces.get()
+        async with httpx.AsyncClient(base_url=control_plane_url, timeout=30) as http:
+            listed = await http.post(
+                "/v1/namespace.list",
+                json={"org": ORG, "limit": 2000},
+                headers={"Authorization": f"Bearer {org_admin}"},
+            )
+        assert listed.status_code == 200, listed.text[:400]
+        [entry] = [n for n in listed.json()["rows"] if n["namespace"] == a.namespace]
+        return info["link_suggestions"], entry["link_suggestions"]
+
+    async with _agent(control_plane_url, mint_test_token, "flag-suggest") as a:
+        await a.namespaces.register(owner_email="t@example.com")
+        assert await served(a) == (None, None)
+        out = await a.call(
+            "namespace.register", owner_email="t@example.com", link_suggestions=False
+        )
+        assert "link_suggestions" not in out.get("ignored_args", [])
+        assert await served(a) == (False, False)
+        await a.namespaces.register(owner_email="t@example.com", description="edited")
+        assert await served(a) == (False, False)
+        await a.call("namespace.register", owner_email="t@example.com", link_suggestions=True)
+        assert await served(a) == (True, True)

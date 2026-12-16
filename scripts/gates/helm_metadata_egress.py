@@ -32,7 +32,7 @@ REQUIRED = (
 # rendering one, or stops rendering its image, would drop it from the check.
 LOOM_PODS = {
     "Deployment/loom",
-    "Deployment/loom-workers",
+    "StatefulSet/loom-workers",
     "Job/loom-publish",
     "Job/loom-reseal",
     "Job/loom-rollback-check",

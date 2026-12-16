@@ -1,6 +1,7 @@
 """Statements over loom.code_repos, the self-service repository registry: the rows the
-snapshot is read from, a namespace's row, the count an org's cap is checked against, a
-new version row, and the deactivation that mirrors a row with `active = false`.
+snapshot is read from, a namespace's row, whether a namespace or which namespaces of an
+org are repositories, the count an org's cap is checked against, a new version row, and
+the deactivation that mirrors a row with `active = false`.
 """
 
 from __future__ import annotations
@@ -16,24 +17,31 @@ class CodeReposMixin(CodeRepoBase):
 
     async def registry_rows(self) -> list[dict[str, Any]]:
         """The rows the registry snapshot is read from, in one statement: every active
-        row, the columns a `RepoConfig` is built from, and the removed branches a member
-        added from the page, which an operator entry is never listed for
-        (`repos._with_registry`)."""
+        row, the columns a `RepoConfig` is built from, and the removed page rows (a branch
+        a member added, or an operator entry a maintainer retired), which an operator
+        entry is never listed for (`repos._with_registry`)."""
         rows: list[dict[str, Any]] = await self._ch.query_all(
             """
-            -- A removed row's repository, remote, branch, paths, token and git proxy
-            -- identity read empty.
+            -- A removed row's repository, remote, branch, paths, token, git proxy
+            -- identity and base namespace read empty.
             SELECT org, namespace, if(active, repo, '') AS repo,
                    if(active, git_remote, '') AS git_remote,
                    if(active, git_branch, '') AS git_branch,
                    if(active, path_prefixes, []) AS path_prefixes,
                    if(active, exclude, []) AS exclude,
+                   if(active, embed_exclude, []) AS embed_exclude,
                    toString(classification) AS classification,
                    toString(join_policy) AS join_policy,
                    if(active, github_token_enc, '') AS github_token_enc,
                    if(active, git_proxy_identity, '') AS git_proxy_identity,
+                   if(active, base_namespace, '') AS base_namespace,
                    exclude_generated, toString(scip_producer) AS scip_producer,
-                   row_kind, active
+                   if(active, toString(forge), '') AS forge,
+                   if(active, depends_on, []) AS depends_on,
+                   if(active, scip_extra_producers, []) AS scip_extra_producers,
+                   if(active, scip_ts_projects, []) AS scip_ts_projects,
+                   include_contrib, if(active, include_contrib_paths, []) AS include_contrib_paths,
+                   ignore_file, row_kind, active
             FROM loom.code_repos FINAL
             WHERE active OR row_kind = 'page'
             ORDER BY org, namespace
@@ -58,6 +66,31 @@ class CodeReposMixin(CodeRepoBase):
             {"org": org, "ns": ns},
         )
         return row
+
+    async def is_registered_repository(self, org: str, ns: str) -> bool:
+        """Whether the namespace holds an active registry row that is not a maintainer's
+        access row, one point read. An access row refines an operator entry and names no
+        repository of its own: once the entry is gone, the configured entries drop it too
+        (`repos._with_registry`), so `code_entry` names none."""
+        row: dict[str, Any] | None = await self._ch.query_one(
+            "SELECT active, row_kind FROM loom.code_repos FINAL "
+            "WHERE org = {org:String} AND namespace = {ns:String} LIMIT 1",
+            {"org": org, "ns": ns},
+        )
+        return bool(row and row.get("active") and row.get("row_kind") != "access")
+
+    async def registered_repository_namespaces(self, org: str) -> frozenset[str]:
+        """The namespaces of `org` that `is_registered_repository` answers True for, in
+        one statement. No LIMIT: a namespace a cut list left out would read as no
+        repository. It reads every registry row of the org, removed repositories and
+        access rows included; the org's repository cap (`code_self_service_max_repos`)
+        bounds only the list it returns."""
+        rows: list[dict[str, Any]] = await self._ch.query_all(
+            "SELECT namespace FROM loom.code_repos FINAL"
+            " WHERE org = {org:String} AND active AND row_kind != 'access'",
+            {"org": org},
+        )
+        return frozenset(str(r["namespace"]) for r in rows)
 
     async def insert_code_repo_row(self, row: dict[str, Any]) -> None:
         await self._ch.insert("loom.code_repos", [row])

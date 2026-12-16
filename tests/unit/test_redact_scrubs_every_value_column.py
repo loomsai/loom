@@ -2,9 +2,11 @@
 
 The version row carries its text in `value`, `value_json` (which the FINAL
 projection renders when it is populated), `evidence`, `entities` and
-`concepts`, on loom.memory and on the memory_versions mirror. The key's
+`concepts`, and a reviewer's `rejection_reason` can quote it, on loom.memory
+and on the memory_versions mirror. The key's
 embedding and chunk rows carry the text once more, per key, and a shared copy's
-`value` is rewritten with the same placeholder. The columns are listed in
+`value` is rewritten with the same placeholder. A decision's typed record holds
+the version's fields in the four record tables. The columns are listed in
 `memory_repo.redaction`. These tests read the statements a redaction issues
 from a stub client, apply their assignments to real rows, and check that no
 copy of the text survives, including the row that namespace.rollback would
@@ -87,10 +89,11 @@ async def _redact() -> list[tuple[str, dict[str, Any]]]:
 
 
 def _stored_text_columns(table: str) -> set[str]:
+    """The stored columns of a version row that hold its text or quote it."""
     return {
         c
         for c in column_names(table, materialized=False)
-        if c in {"value", "value_json", "evidence", "entities", "concepts"}
+        if c in {"value", "value_json", "evidence", "rejection_reason", "entities", "concepts"}
     }
 
 
@@ -110,7 +113,8 @@ async def test_both_version_tables_scrub_every_text_column() -> None:
 
 async def test_a_rollback_to_a_redacted_version_never_revives_the_object() -> None:
     """namespace.rollback reinstates a mirror row through fetch_version_rows
-    (hydrate) and build_memory_version_row: the new head must carry no text."""
+    (hydrate) and build_memory_version_row: the new head must carry no text, and no
+    reason that quotes it. The row stays rejected."""
     stored = projection_row(
         org="acme",
         namespace="shop",
@@ -120,6 +124,8 @@ async def test_a_rollback_to_a_redacted_version_never_revives_the_object() -> No
         value=json.dumps({"note": SECRET}),
         value_json=json.dumps({"note": SECRET}),
         evidence=f"said: {SECRET}",
+        status="rejected",
+        rejection_reason=f"wrong: {SECRET}",
         entities=["078-05-1120"],
         concepts=["ssn"],
     )
@@ -133,7 +139,100 @@ async def test_a_rollback_to_a_redacted_version_never_revives_the_object() -> No
     assert set(reinstated) >= set(MEMORY_PERSISTED_COLS)
     assert reinstated["value_json"] in ("{}", "")
     assert reinstated["value"] == redaction.REDACTED_VALUE
+    assert (reinstated["status"], reinstated["rejection_reason"]) == ("rejected", "")
     assert SECRET not in repr(reinstated)
+
+
+_KEY = ("acme", "shop", "a", "u1", "-", "customer")
+_TEXT_SHA, _OTHER_SHA = "a" * 64, "b" * 64
+_REASON = f"wrong: {SECRET}"
+# The versions of one key, in both version tables: (version, content hash, rejection
+# reason, the reason of an earlier redaction or None).
+_VERSIONS = (
+    (1, _TEXT_SHA, "", None),  # the write a redaction names
+    (2, _TEXT_SHA, _REASON, None),  # its rejection: a copy of the text, with a reason
+    (3, _TEXT_SHA, _REASON, "first|admin"),  # a copy redacted with its reason left
+    (4, _TEXT_SHA, "", "first|admin"),  # a copy redacted whole
+    (5, _OTHER_SHA, "wrong: other text", None),  # other text, rejected for its own reason
+)
+# The user's profile, built from the memory: a version redacted with its reason left.
+_PROFILE_VERSION = 6
+_PROFILE_MID = "44444444-4444-4444-4444-444444444444"
+
+
+def _version_rows(table: str) -> list[str]:
+    """One insert a version of the key: loom.memory folds the rows of one insert into the
+    newest. The profile version is a row of another key and shares the last insert: as a
+    part of its own it starts a merge, which folds the key's versions before the read."""
+    org, namespace, agent, user_id, session_id, key = _KEY
+    insert = (
+        f"INSERT INTO loom.{table} (org, namespace, agent, user_id, session_id, memory_key, "
+        "memory_type, value, memory_id, content_sha256, version, status, rejection_reason, "
+        "redacted_at, redaction_reason, source_trace) VALUES "
+    )
+    rows = [
+        f"('{org}', '{namespace}', '{agent}', '{user_id}', '{session_id}', '{key}', 'semantic', "
+        f"'{redaction.REDACTED_VALUE if first else SECRET}', '{_MID}', '{sha}', {version}, "
+        f"'{'active' if version == 1 else 'rejected'}', '{reason}', "
+        f"{'toDateTime(1700000000)' if first else 'NULL'}, '{first or ''}', '')"
+        for version, sha, reason, first in _VERSIONS
+    ]
+    rows[-1] += (
+        f", ('{org}', '{namespace}', '-', '{user_id}', '-', 'structured_profile', 'profile', "
+        f"'{redaction.REDACTED_VALUE}', '{_PROFILE_MID}', '{_OTHER_SHA}', {_PROFILE_VERSION}, "
+        f"'rejected', '{_REASON}', toDateTime(1700000000), 'first|admin', "
+        f"'profile.fold:structured_profile:{_MID}')"
+    )
+    return [insert + row for row in rows]
+
+
+@pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
+async def test_a_redaction_clears_the_reason_of_each_version_it_reaches() -> None:
+    """A reviewer's reason can quote the value it rejects, so the scrub of a version
+    clears it with the text, on both version tables. The redaction of the first write
+    reaches the rejection that copied its text and leaves a version with other text its
+    reason; every row keeps its status. A copy or a profile version that an earlier
+    redaction left its reason on is scrubbed again and takes this call's reason; a copy
+    redacted whole keeps its first. Fails when a scrub leaves a reason on a version it
+    rewrites, when it clears the reason of a version with other text, or when a repeat
+    skips a redacted copy or profile version that still holds one."""
+    from tests.unit.clickhouse_local import ddl
+    from tests.unit.test_profile_redaction import _StatefulLocalCH
+
+    tables = ("memory", "memory_versions")
+    ch = _StatefulLocalCH(
+        *(ddl(t) for t in tables), *(row for t in tables for row in _version_rows(t))
+    )
+    copies = await redaction.redact_versions(
+        _KEY, _MID, 1, when=datetime(2026, 1, 1), reason_blob="again|admin", head=None, ch=ch
+    )
+    assert copies == [2, 3, 4]
+    for table in tables:
+        rows = await ch.query_all(
+            "SELECT version, status, rejection_reason, redaction_reason, value "
+            f"FROM loom.{table} ORDER BY version"
+        )
+        stored = {int(r["version"]): r for r in rows}
+        assert {v: r["rejection_reason"] for v, r in stored.items()} == {
+            1: "",
+            2: "",
+            3: "",
+            4: "",
+            5: "wrong: other text",
+            _PROFILE_VERSION: "",
+        }, table
+        assert [r["status"] for r in rows] == ["active", *["rejected"] * 5], table
+        assert {v: r["redaction_reason"] for v, r in stored.items()} == {
+            1: "again|admin",
+            2: "again|admin",
+            3: "again|admin",
+            4: "first|admin",
+            5: "",
+            _PROFILE_VERSION: "again|admin",
+        }, table
+        assert stored[5]["value"] == SECRET and SECRET not in str(
+            [r for v, r in stored.items() if v != 5]
+        ), table
 
 
 @pytest.mark.parametrize("head_live", [True, False])
@@ -273,6 +372,22 @@ async def test_the_search_row_purge_judges_by_real_hash_version_bound_and_fence(
     ]
 
 
+def test_the_record_purge_reaches_every_table_that_holds_a_record() -> None:
+    """A table with a record id column holds a kind record's fields or a copy of
+    them. Each one is purged, by a lightweight delete bounded by org and namespace: a
+    record table added without its purge fails here."""
+    from tests.unit.schema_ddl import columns, tables
+
+    holding = {f"loom.{t}" for t in tables() if any("record_id" in c for c in columns(t))}
+    scrubs = redaction.kind_record_scrubs("acme", "shop", "customer", [_MID], ["decision"])
+    assert {s.table for s in scrubs} == holding
+    assert len(scrubs) == len(holding) == 4
+    for s in scrubs:
+        assert s.update == f"DELETE FROM {s.table}"
+        assert s.where.startswith("org = {org:String} AND namespace = {ns:String} ")
+        assert s.update_sql().endswith("SETTINGS lightweight_deletes_sync = 2")
+
+
 def test_every_scrub_writes_the_one_placeholder() -> None:
     """The scrubs spell the placeholder per statement (the mutation inventory reads each
     rewrite whole); they all write the module's constant."""
@@ -298,8 +413,21 @@ def test_the_authoritys_scrub_clears_the_columns_clickhouse_clears() -> None:
         for col, v in _assignments(redaction._MEMORY_SCRUB).items()
     }
     assert pg_memory._SCRUB_VALUES == cleared
+    assert cleared["rejection_reason"] == "''"
     # Last, so no cleared value overwrites them.
     assert pg_memory._SCRUBBED.endswith("'redacted_at', $10::text, 'redaction_reason', $11::text)")
+
+
+def test_the_authority_chooses_the_redacted_rows_clickhouse_chooses() -> None:
+    """A copy or a profile version redacted with its rejection reason left is scrubbed
+    again, in the authority's heads and journal as in ClickHouse; the lease lookup of a
+    retry reads every redacted row. Fails when one store skips a row the other rewrites."""
+    from server.memory.store import pg_memory
+
+    assert redaction._REDACTED_ROWS.count(redaction._UNSCRUBBED) == 2
+    for where in (pg_memory._REDACTED_HEADS, pg_memory._REDACTED):
+        assert where.count(" IS NULL OR row->>'rejection_reason' <> '')") == 2, where
+    assert "rejection_reason" not in pg_memory._REDACTED_EVER
 
 
 def test_a_version_served_from_clickhouse_for_a_cleared_payload_is_scrubbed_alike() -> None:

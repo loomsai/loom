@@ -7,8 +7,10 @@ synthesis marker otherwise.
 
 from __future__ import annotations
 
+import ast
 import json
 import re
+from typing import ClassVar
 
 from server.llm import customer
 from server.llm.client import LLMResult
@@ -19,6 +21,17 @@ _AGENT_RULES_ANCHOR = "THE ASSISTANT'S OWN STANDING RULES"
 # An assistant sentence the fake reads as a standing rule about itself.
 _AGENT_RULE_RE = re.compile(r"^I (?:always|never) ")
 _ASSISTANT_TURN_RE = re.compile(r"^\[(\d+):assistant[^\]]*\]\s*(.*)$", re.M)
+# The user-corrections call's prompt, and the user turn the fake reads as a correction:
+# "no, ...", "wrong, ...", "that's wrong, ..." (every turn it is shown answers an assistant
+# turn), unless the rest is a bare refusal ("no, not now"), which says nothing about what
+# is right.
+_CORRECTIONS_ANCHOR = "USER CORRECTIONS IN A CODING SESSION"
+_USER_TURN_RE = re.compile(r"^\[(\d+):user\]\s*(.*)$", re.M)
+_CORRECTION_RE = re.compile(r"^(?:no|wrong|that's wrong)[,.!]?\s+(?P<i>.+)$", re.I)
+_BARE_REFUSAL_RE = re.compile(r"^(?:not now|maybe later|skip (?:it|that|this)|thanks)\W*$", re.I)
+_SHOWN_RE = re.compile(r"^\s+\[(\d+)\]\s", re.M)
+_FENCE_RE = re.compile(r"<</?memory [^>]*>>")
+_LONG_WORD_RE = re.compile(r"[a-z]{5,}")
 _SCHEMA_ANCHOR = "extract one structured record"
 _STAGE1_ANCHOR = "decide whether the source messages contain"
 _STAGE2_ANCHOR = "decide which schema fields are CLEARLY mentioned"
@@ -45,6 +58,28 @@ _SECTION_RE = re.compile(
     r"^\[section: (?P<name>[^\]]*)\]\n\n(?P<body>.*?)(?=\n\n\[section: |\Z)", re.M | re.S
 )
 _CAMEL_RE = re.compile(r"\b[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*\b")
+# server.memory.app.consolidate's merge prompt, and one entry line of its user text.
+_MERGE_ANCHOR = "You merge several memories about the same subject"
+_MERGE_ENTRY_RE = re.compile(r"^\s*\[\d+\] key=(?P<key>.+?), value=(?P<value>.+)$", re.M)
+
+
+def _merged(user: str) -> dict[str, str]:
+    """The entries of a merge prompt as one memory: the first entry's key behind
+    `merged_`, and every entry's value once, in order, joined by one space, so the
+    merged text keeps each value a source states."""
+    keys: list[str] = []
+    values: list[str] = []
+    for m in _MERGE_ENTRY_RE.finditer(user):
+        try:
+            key, value = ast.literal_eval(m["key"]), ast.literal_eval(m["value"])
+        except (ValueError, SyntaxError):
+            continue  # not an entry line
+        keys.append(str(key))
+        if str(value) not in values:
+            values.append(str(value))
+    if not keys:
+        return {}
+    return {"canonical_key": "merged_" + keys[0], "canonical_value": " ".join(values)}
 
 
 def _decisions_from_sections(user: str) -> dict[str, object]:
@@ -213,7 +248,65 @@ def _extract_facts_from_user_prompt(
     return {"facts": facts}
 
 
+def _shown(user: str) -> list[tuple[int, str]]:
+    """The existing memories in the prompt: each index with its text, lower-cased."""
+    shown = user.partition("user_turns (")[0].partition("existing_memories")[2]
+    parts = _SHOWN_RE.split(shown)
+    return [
+        (int(idx), _FENCE_RE.sub(" ", body).lower())
+        for idx, body in zip(parts[1::2], parts[2::2], strict=True)
+    ]
+
+
+def _stated(user: str, said: str) -> int | None:
+    """The index of the first existing memory in the prompt that holds `said` whole;
+    None when none does."""
+    want = " ".join(said.lower().split())
+    return next((idx for idx, body in _shown(user) if want in " ".join(body.split())), None)
+
+
+def _contradicted(user: str, said: str, stated: int | None) -> int | None:
+    """The index of the first existing memory in the prompt, other than the one stating
+    `said`, that shares a word of five or more letters with it; None when none does."""
+    words = set(_LONG_WORD_RE.findall(said.lower()))
+    for idx, body in _shown(user):
+        if idx != stated and words & set(_LONG_WORD_RE.findall(body)):
+            return idx
+    return None
+
+
+def _user_corrections(user: str) -> list[dict[str, object]]:
+    """One correction per user turn shown that starts "no", "wrong" or "that's wrong" and
+    says more than a bare refusal: its subject the first three words of the rest, the first
+    existing memory that holds the rest whole as the one stating it, and the first other
+    existing memory it shares a long word with as the one it contradicts."""
+    out: list[dict[str, object]] = []
+    for m in _USER_TURN_RE.finditer(user.partition("user_turns (")[2]):
+        said = _CORRECTION_RE.match(m[2].strip())
+        if said is None:
+            continue
+        rest = said["i"].strip()
+        if _BARE_REFUSAL_RE.match(rest):
+            continue
+        words = re.findall(r"[a-z0-9]+", rest.lower())[:3]
+        stated = _stated(user, rest)
+        out.append(
+            {
+                "turn": int(m[1]),
+                "subject": "_".join(words),
+                "claim": None,
+                "instruction": rest,
+                "contradicts": _contradicted(user, rest, stated),
+                "stated_by": stated,
+            }
+        )
+    return out
+
+
 class FakeLLMClient:
+    # The module that reports this client's usage (usage meter); "": it sends no provider
+    # request.
+    usage_reporter: ClassVar[str] = ""
     provider = "fake"
 
     def __init__(self, model: str = "fake-echo-1") -> None:
@@ -245,8 +338,6 @@ class FakeLLMClient:
                     "term": "Example metric",
                     "aliases": [],
                     "body": "Metric described by the supplied evidence.",
-                    "tables": [],
-                    "columns": [],
                 }
             )
         elif _PROFILE_ANCHOR in system:
@@ -255,8 +346,12 @@ class FakeLLMClient:
             synthesized = json.dumps(_decisions_from_sections(user))
         elif _SUPPORT_ANCHOR in system:
             synthesized = json.dumps(_support_verdicts(user))
+        elif _MERGE_ANCHOR in system:
+            synthesized = json.dumps(_merged(user))
         elif _PLAN_ANCHOR in system:
             synthesized = json.dumps({"plan": {"aggregates": [{"fn": "count", "name": "rows"}]}})
+        elif _CORRECTIONS_ANCHOR in system:
+            synthesized = json.dumps({"user_corrections": _user_corrections(user)})
         elif _EXTRACTION_ANCHOR in system:
             payload = _extract_facts_from_user_prompt(
                 user, agent_rules=_AGENT_RULES_ANCHOR in system

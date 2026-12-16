@@ -2,18 +2,14 @@
 
 The verb is one list-scoped, purging erasure saga per batch of throwaway
 namespaces; `loom namespaces-gc` runs it by hand, and this worker runs it so an
-operator need not remember to. Every namespace's first write creates a registry
-row with `kind = 'bench'` when its name is under a bench
-prefix, so the candidate set is not a prefix guess: it is the registry
-rows of kind bench that still hold live memory and have had no write
-(`loom.namespace_write_marks`, falling back to the newest memory row) for
-`namespace_gc_idle_hours`.
+operator need not remember to. The candidates are
+`namespace_census.bench_gc_candidates`.
 
 One pass submits at most `namespace_gc_sagas_per_pass` sagas of
-`namespace_gc_batch` namespaces each, oldest write first, and awaits each
-(the saga polls its mutations by state, so a pass can run for
-the mutation wait budget). A saga that does not complete stops the pass;
-the ledger row says why and the next pass finds the same candidates.
+`namespace_gc_batch` namespaces each, ordered by their newest live memory row,
+oldest first, and awaits each (the saga polls its mutations by state, so a pass
+can run for the mutation wait budget). A saga that does not complete stops the
+pass; the ledger row says why and the next pass finds the same candidates.
 Nothing here reads a `retention_days`: a bench namespace is never on a TTL.
 """
 
@@ -40,7 +36,6 @@ class GcConfig:
     # The worker keeps the saga to loom tables; `loom namespaces-gc --erase`
     # also reaches the external backends.
     external: bool = False
-    purge: bool = True
     # Narrowing for a one-off run from the CLI; the worker leaves both unset.
     org: str | None = None
     namespaces: tuple[str, ...] = ()
@@ -62,6 +57,7 @@ class GcResult:
     candidate_rows: int = 0
     sagas: int = 0
     erased: int = 0
+    held: int = 0  # candidates kept because a legal hold is active on them
     stopped_on: str = ""
     names: list[str] = field(default_factory=list)
 
@@ -89,6 +85,7 @@ async def run_pass(cfg: GcConfig | None = None, *, ch: Any | None = None) -> GcR
             "candidate_rows": result.candidate_rows,
             "sagas": result.sagas,
             "erased": result.erased,
+            "held": result.held,
             "stopped_on": result.stopped_on,
         }
     if result.candidates:
@@ -116,12 +113,30 @@ def _batches(cands: list[BenchGcCandidate], size: int) -> list[tuple[str, list[s
 
 
 async def _erase(cands: list[BenchGcCandidate], cfg: GcConfig, result: GcResult) -> None:
+    from server.core import pg
     from server.erasure.app.namespace_purge import erase_namespaces
+    from server.knowledge.app import legal_holds
+    from server.knowledge.domain.legal_holds import HoldsUnreadable
 
     for org, names in _batches(cands, cfg.batch)[: cfg.sagas_per_pass]:
-        out = await erase_namespaces(
-            org, names, requester=cfg.requester, purge=cfg.purge, external=cfg.external
-        )
+        # A namespace under legal hold is never collected: its documents stay.
+        try:
+            held = await legal_holds.namespaces_with_active_holds(org, names)
+        except HoldsUnreadable:
+            result.stopped_on = "holds_unreadable"
+            log.warning("namespace_gc: legal holds of an org unread; its candidates wait")
+            continue
+        result.held += len(held)
+        names = [n for n in names if n not in held]
+        if not names:
+            continue
+        try:
+            out = await erase_namespaces(org, names, requester=cfg.requester, external=cfg.external)
+        except pg.PgSessionBusyError:
+            # Another saga holds this process's long session; nothing was recorded.
+            result.stopped_on = "long_session_busy"
+            log.info("namespace_gc: no long Postgres session free; next pass")
+            return
         result.sagas += 1
         if str(out.status) != "completed":
             result.stopped_on = f"{out.erasure_id}:{out.status}"

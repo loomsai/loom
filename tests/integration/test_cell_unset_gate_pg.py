@@ -155,12 +155,12 @@ async def test_the_pages_transaction_changes_nothing_while_a_migration_holds_the
         database = await conn.fetchval("SELECT current_database()")
         holder = await asyncpg.connect(with_database(os.environ["LOOM_PG_DSN"], database))
         try:
-            await holder.execute("SELECT pg_advisory_lock($1)", pg_migrate._LOCK_KEY)
+            await holder.execute("SELECT pg_advisory_lock($1)", pg_migrate.LOCK_KEY)
             with pytest.raises(asyncpg.exceptions.LockNotAvailableError):
                 await conn.execute(_statements(transaction))
             await conn.execute("ROLLBACK")
             assert "partial" in await _gate(monkeypatch, conn)
-            await holder.execute("SELECT pg_advisory_unlock($1)", pg_migrate._LOCK_KEY)
+            await holder.execute("SELECT pg_advisory_unlock($1)", pg_migrate.LOCK_KEY)
             await conn.execute(_statements(transaction))  # the rerun
             assert await _gate(monkeypatch, conn) == ""
         finally:

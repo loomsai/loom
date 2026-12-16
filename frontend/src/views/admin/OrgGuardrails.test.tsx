@@ -26,6 +26,7 @@ const policy = (text: string): ExtractionPolicy => ({
   policy: text,
   updated_by: text ? "alice" : "",
   updated_at: null,
+  effective: text,
 });
 const CALLS: OrgModelCalls = {
   enabled: true,

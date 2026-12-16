@@ -5,7 +5,8 @@ namespace with one `code_index_state` read per pass, each checked with the
 `commit_coverage` logic `code.index_status` answers with; a covered commit
 gets one `code.coverage.ready` event on the watcher's inbox and the watch's
 delivered version (`server.code.app.watches`). The supervisor
-runs the pass in the lease-holding process only.
+runs the pass in the lease-holding process, and in Postgres mode on every
+workers pod over the entries it owns (`server.code.app.index.shards`).
 """
 
 from __future__ import annotations

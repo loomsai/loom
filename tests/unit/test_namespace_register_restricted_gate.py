@@ -32,7 +32,7 @@ class _Client:
     async def query_all(self, sql, params=None):
         return []
 
-    async def insert(self, table, rows):
+    async def insert(self, table, rows, settings=None):
         self.inserted.append((table, rows))
 
 

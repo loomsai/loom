@@ -25,7 +25,7 @@ export function useTaskDrag(canWrite: boolean, onDrop: (r: TaskListRow, to: Grou
   });
 
   const target = (g: Group): HTMLAttributes<HTMLElement> & { "data-drop"?: string } => {
-    const move = held ? dropAction(held.status, g) : null;
+    const move = held ? dropAction(held.status, g, held.kind) : null;
     return {
       "data-drop": held ? (move ? (over === g ? "over" : "ok") : "no") : undefined,
       title: held && move ? `${ACTION_LABEL[move]} “${held.title}”` : undefined,

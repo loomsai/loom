@@ -261,7 +261,7 @@ describe("AssistantChat", () => {
     await act(async () => {
       s.text("Ada ");
       // The route's one error inside a stream, and nothing after it.
-      s.error({ code: "ASSISTANT_UPSTREAM_FAILED", message: "LibreChat ended the answer with an error" });
+      s.error({ code: "ASSISTANT_UPSTREAM_FAILED", message: "The native assistant ended the answer with an error" });
       s.close();
     });
     // One sentence that says what happened and that the question is kept.
@@ -415,12 +415,12 @@ describe("AssistantChat", () => {
       refusal(503, {
         code: "ASSISTANT_UNAVAILABLE",
         message: "the assistant is not set up in this web process yet",
-        reason: "starting",
+        reason: "failing",
       }),
     );
     render(<AssistantChat namespace="team" blocked={null} />);
     await ask("Who owns billing?");
-    await waitFor(() => expect(useChat.getState().hint).toEqual({ kind: "starting" }));
+    await waitFor(() => expect(useChat.getState().hint).toEqual({ kind: "failing" }));
     expect(useChat.getState().refused).toEqual({ question: "Who owns billing?" });
     expect(screen.queryByRole("list", { name: "Conversation" })).not.toBeInTheDocument();
     expect(screen.getByLabelText("Question")).toHaveValue("Who owns billing?");
@@ -539,10 +539,44 @@ describe("AssistantChat", () => {
     expect(useStore.getState().pendingDocSourceUri).toBe("spec.pdf");
   });
 
-  it("opens a verified help citation's page on the Help view at its section, from its row", async () => {
+  // The header moved on while the conversation stayed: its sources are the conversation's
+  // namespace's, and the drawer would read the header's row of the same key.
+  it("opens no source of a conversation about another namespace than the header's", async () => {
     const s = sse();
     answers.push(() => s);
-    const { container } = render(<AssistantChat namespace="team" blocked={null} />);
+    useStore.setState({ identity: { org: "dev", namespace: "team", agent: "loom-ui" }, inspectedMemoryKey: null });
+    render(<AssistantChat namespace="team" blocked={null} />);
+    await ask("Cite it");
+    await act(async () => {
+      s.text("Fridays [memory:billing/invoices@v3].");
+      s.raw(
+        citationsEvent(
+          [
+            {
+              kind: "memory",
+              text: "[memory:billing/invoices@v3]",
+              verified: true,
+              reason: "",
+              ref: "billing/invoices",
+            },
+          ],
+          "supported",
+        ),
+      );
+      s.done();
+    });
+    const sources = await screen.findByRole("list", { name: "Sources" });
+    expect(within(sources).getByRole("button", { name: "billing/invoices" })).toBeInTheDocument();
+    act(() => useStore.setState({ identity: { org: "dev", namespace: "other", agent: "loom-ui" } }));
+    expect(within(sources).queryByRole("button")).toBeNull();
+    expect(within(sources).getByRole("listitem")).toHaveTextContent(/^1\. billing\/invoices$/);
+    act(() => useStore.setState({ identity: null }));
+  });
+
+  it("links a verified help citation's row to its section on the docs site", async () => {
+    const s = sse();
+    answers.push(() => s);
+    render(<AssistantChat namespace="team" blocked={null} />);
     await ask("How do I revoke a token?");
     const text = "[help:guides/tokens-and-grants.md § Tokens and grants > Revoke and rotate]";
     const cited = [
@@ -570,14 +604,22 @@ describe("AssistantChat", () => {
     });
     const sources = await screen.findByRole("list", { name: "Sources" });
     // The answer's text draws each as its number, a link to its row, and the Sources entry
-    // opens the page in the dashboard.
+    // links the page's section on the docs site.
     expect(lastAnswer()).toHaveTextContent("Revoke it with loom revoke 1 and see 2.");
-    expect(container.querySelector("a[href^='http']")).toBeNull();
+    // The one link off the page is the Sources row's: the answer's text draws none.
+    expect([...lastAnswer().querySelectorAll("a[href^='http']")].every((a) => sources.contains(a))).toBe(true);
     expect(within(sources).getByText(/no such page in this build/)).toBeInTheDocument();
-    await userEvent.setup().click(within(sources).getByRole("button", { name: text.slice(6, -1) }));
-    expect(useStore.getState().view).toBe("help");
-    expect(window.location.search).toContain("page=guides%2Ftokens-and-grants.md");
-    expect(window.location.hash).toBe("#revoke-and-rotate");
+    expect(within(sources).getAllByRole("link")).toHaveLength(1);
+    const docsLink = within(sources).getByRole("link", { name: `${text.slice(6, -1)} (opens in a new tab)` });
+    expect(docsLink).toHaveAttribute(
+      "href",
+      "https://loom.clickhouse.com/docs/guides/tokens-and-grants#revoke-and-rotate",
+    );
+    expect(docsLink).toHaveAttribute("target", "_blank");
+    expect(docsLink).toHaveAttribute("rel", "noopener noreferrer");
+    // Its number takes the keyboard to the row's link.
+    await userEvent.setup().click(within(lastAnswer()).getByRole("link", { name: "Source 1" }));
+    expect(docsLink).toHaveFocus();
   });
 
   it("names the op an answer may have invented in its label", async () => {
@@ -955,9 +997,9 @@ describe("asking again", () => {
   it("puts a turn asked again back as it was when the route refuses, the question waiting as an edit", async () => {
     render(<AssistantChat namespace="team" blocked={null} />);
     await answered("Who owns billing?", "Ada does.", citationsEvent([], "none"));
-    answers.push(refusal(503, { code: "ASSISTANT_UNAVAILABLE", message: "not yet", reason: "starting" }));
+    answers.push(refusal(503, { code: "ASSISTANT_UNAVAILABLE", message: "not yet", reason: "failing" }));
     await userEvent.click(screen.getByRole("button", { name: "Ask again, answer 1" }));
-    await waitFor(() => expect(useChat.getState().hint).toEqual({ kind: "starting" }));
+    await waitFor(() => expect(useChat.getState().hint).toEqual({ kind: "failing" }));
     expect(useChat.getState().turns.map((t) => t.answer)).toEqual(["Ada does."]);
     expect(lastAnswer()).toHaveTextContent("Ada does.");
     expect(screen.getByLabelText("Question")).toHaveValue("Who owns billing?");

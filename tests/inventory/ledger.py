@@ -237,9 +237,11 @@ def _layer_of(path: str) -> str | None:
 
 
 def source_files() -> list[tuple[str, str]]:
-    """(path, layer) for every tracked file that counts as a test."""
+    """(path, layer) for every tracked file that counts as a test. The TypeScript SDK
+    counts the `src` and `test/package` suites CI runs; `test/integ` needs a live server."""
+    paths = ["tests", "bench", "sdk/typescript/src", "sdk/typescript/test/package"]
     out = subprocess.run(
-        ["git", "ls-files", "-z", "--", "tests", "bench", "sdk/typescript/src"],
+        ["git", "ls-files", "-z", "--", *paths],
         cwd=ROOT,
         check=True,
         capture_output=True,

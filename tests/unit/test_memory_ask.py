@@ -141,6 +141,24 @@ async def test_allow_synthesis_false_returns_retrieval_only(ask_env) -> None:
     assert ask_env.llm.calls == []
 
 
+async def test_a_shared_row_cut_by_the_body_budget_keeps_its_larger_budget_hint(ask_env) -> None:
+    """The ask forwards `bodies` and `body_budget_tokens` to its search and returns the
+    search's hits as served, so a shared row the budget cut keeps its larger-budget `next`,
+    and the call to repeat is the ask with a larger budget."""
+    from server.memory.domain.cut_mark import LARGER_BUDGET_NEXT
+    from server.memory.domain.search_types import SHARED_AGENT, is_shared_row
+
+    cut = _hit("runbook", excerpt="the clip")
+    cut._row_identity = (SHARED_AGENT, "-", "-")  # a shared row, as the search builds one
+    cut.body_truncated, cut.next = True, LARGER_BUDGET_NEXT
+    ask_env.search_output = _search_output([cut])
+    out = await _run(allow_synthesis=False, bodies="unit", body_budget_tokens=500)
+    assert is_shared_row(out.results[0])
+    assert (out.results[0].body_truncated, out.results[0].next) == (True, LARGER_BUDGET_NEXT)
+    searched = ask_env.search_inputs[-1]
+    assert (searched.bodies, searched.body_budget_tokens) == ("unit", 500)
+
+
 async def test_happy_path_synthesizes_with_citations(ask_env) -> None:
     ask_env.search_output = _search_output(
         [_hit("m1", excerpt="favorite color is blue"), _hit("m2", excerpt="favorite food is sushi")]
@@ -1048,3 +1066,22 @@ async def test_bridge_ask_uses_the_read_namespace_for_governed_conflicts(
     assert "Conflicting private" not in str(result.model_dump())
     assert len(ask_env.llm.calls) == int(synthesize)
     assert "Conflicting private" not in str(ask_env.llm.calls)
+
+
+def test_undecided_row_marked_in_window() -> None:
+    from server.memory.app.ask import rendering
+
+    def line(**kw: Any) -> str:
+        hit = SimpleNamespace(
+            memory_key="ci_cache",
+            memory_type="decision",
+            content_excerpt="Move CI caching to a Redis sidecar — floated by the assistant",
+            created_at="2026-12-09",
+            **kw,
+        )
+        return rendering._memory_line(hit, nonce="n")
+
+    undecided = line(stage="undecided")
+    assert "(decision; undecided, not a rule)" in undecided and "floated by" in undecided
+    decided = line(stage="decided")
+    assert "(decision)" in decided and "floated by" not in decided

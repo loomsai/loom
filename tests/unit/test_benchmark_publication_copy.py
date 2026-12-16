@@ -6,6 +6,12 @@ ROOT = Path(__file__).resolve().parents[2]
 README = (ROOT / "README.md").read_text(encoding="utf-8")
 RESULTS = (ROOT / "docs" / "benchmarks" / "results.md").read_text(encoding="utf-8")
 COVERAGE = (ROOT / "docs" / "benchmarks" / "coverage.md").read_text(encoding="utf-8")
+METHODOLOGY = (ROOT / "docs" / "benchmarks" / "methodology.md").read_text(encoding="utf-8")
+
+
+def _coverage_row(surface: str) -> str:
+    """The coverage matrix row for `surface`, or "" when the matrix has none."""
+    return next((line for line in COVERAGE.splitlines() if line.startswith(f"| {surface} ")), "")
 
 
 def test_swebench_claim_is_labelled_as_file_localization() -> None:
@@ -34,3 +40,11 @@ def test_efficiency_claims_disclose_material_caveats() -> None:
     assert "Claude Code (`claude-sonnet-5`) on the ClickHouse codebase" in README
     assert "cost is the whole session's model bill" in README
     assert "Tokens are characters / 4" in RESULTS
+
+
+def test_internal_decision_studies_stay_unpublished() -> None:
+    # these studies pick Loom's defaults with a self-judged instrument, so they make no claim
+    for surface in ("Raw sessions vs extracted", "Repeated corrections"):
+        row = _coverage_row(surface)
+        assert "**Harness only**" in row and "not published" in row, surface
+    assert "an internal decision tool, not a published comparison" in METHODOLOGY

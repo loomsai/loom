@@ -118,7 +118,7 @@ async def _fresh_hooks() -> Registry:
         refresh_s=settings.memory_webhook_refresh_seconds, max_stale_s=float("inf")
     )
     if hooks is None:
-        degradations.note("memory.webhook", "registry_unread")
+        degradations.partial("memory.webhook", "registry_unread")
         return {}
     return hooks
 
@@ -213,7 +213,7 @@ async def announce(
         ]
         await store.insert_outbox(rows)
     except Exception as e:  # noqa: BLE001 — the write is in; its announcement must not fail it
-        degradations.note("memory.webhook", "not_announced", e)
+        degradations.partial("memory.webhook", "not_announced", e)
         log.warning("memory webhooks: %d changes not announced: %s", len(changes), e)
     return bool(rows)
 

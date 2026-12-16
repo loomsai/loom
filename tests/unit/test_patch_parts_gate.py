@@ -101,14 +101,20 @@ async def test_fact_codes_first_follows_the_mode_and_the_probe() -> None:
 
 
 def test_vector_search_settings_quantized_override() -> None:
-    assert "vector_search_use_quantized_codes = 1" in vector_search_settings()
-    assert vector_search_settings(quantized=False, fetch_multiplier=10.0) == ""
-    on = vector_search_settings(quantized=True, fetch_multiplier=1.0)
+    assert "vector_search_use_quantized_codes = 1" in vector_search_settings(limit=60)
+    assert vector_search_settings(limit=60, quantized=False, fetch_multiplier=10.0) == ""
+    on = vector_search_settings(limit=100, quantized=True, fetch_multiplier=1.0)
     assert on == (
         "SETTINGS vector_search_index_fetch_multiplier = 1.0, vector_search_use_quantized_codes = 1"
     )
     set_quantized_codes_supported(False)
-    assert vector_search_settings(quantized=True) == ""
+    assert vector_search_settings(limit=60, quantized=True) == ""
+
+
+def test_quantized_true_still_needs_the_deployment_switch(settings_override) -> None:
+    # A cell that holds codes-first off reads full precision whatever a caller passes.
+    settings_override(vector_search_quantized_codes=False)
+    assert vector_search_settings(limit=60, quantized=True) == ""
 
 
 def _fact_sql(ch: StubCH) -> str:
@@ -149,7 +155,7 @@ async def test_main_leg_carries_the_codes_flag_only_on_a_patch_free_table() -> N
 async def test_exact_scan_opens_its_own_settings_block_before_the_thread_pin(monkeypatch) -> None:
     from server.settings import settings
 
-    monkeypatch.setattr(settings, "memory_search_fact_leg_max_threads", 4)
+    monkeypatch.setattr(settings, "memory_search_scan_max_threads", 4)
     ch = _CH(5)
     await vector_search(_q(execution_planes=["fact"]), ch=ch)
     sql = _fact_sql(ch)

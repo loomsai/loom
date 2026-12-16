@@ -11,8 +11,9 @@ itself.
 from __future__ import annotations
 
 import logging
+from collections import defaultdict
 
-from server.core import ch_errors, pg_lease
+from server.core import ch_errors, org_registry, pg_lease
 from server.core.error_summary import error_summary
 from server.core.pg_lease import PublicationPending
 from server.knowledge.store import documents as documents_repo
@@ -32,10 +33,18 @@ async def publish_due(limit: int) -> tuple[int, int, int]:
     before a publish starts (`pg_lease.leased` refuses on entry, before any send),
     refuses nothing: the pass stops and releases what it did not publish, counting no
     attempt. A send the lease's end cut off is refused by its start guard as a late send
-    while ClickHouse answers, and counts, so one that always outlasts the lease parks."""
-    claims, deadline = await pg_documents.claim_due(limit)
+    while ClickHouse answers, and counts, so one that always outlasts the lease parks.
+    An org that is not active (`org_registry.work_refused`, read once per call) gets
+    nothing: none claimed, or one suspended since the claim left as claimed."""
+    refused = await org_registry.work_refused()
+    if refused is None:
+        return 0, 0, 0
+    claims, deadline = await pg_documents.claim_due(limit, refused=refused)
     published = failed = 0
+    delivered: dict[str, list[tuple[str, str]]] = defaultdict(list)
     for i, d in enumerate(claims):
+        if not org_registry.takes_work(d.org, refused):
+            continue
         try:
             older = {d.source_uri} if d.targets & pg_documents.RETIRE_OLDER else frozenset()
             with pg_lease.leased(deadline):
@@ -46,14 +55,29 @@ async def publish_due(limit: int) -> tuple[int, int, int]:
                 cause, probe=True
             ):
                 log.warning("knowledge_pg_delivery: pass stopped (%s)", error_summary(cause))
-                await pg_documents.release(claims[i:])
+                rest = [c for c in claims[i:] if org_registry.takes_work(c.org, refused)]
+                await pg_documents.release(rest)
                 break
             failed += 1
             await _count_failure(d, cause)
             continue
         await pg_documents.complete(d.org, d.namespace, d.source_uri, d.version, token=d.token)
+        delivered[d.org].append((d.namespace, d.source_uri))
         published += 1
+    await _focus_anchors(delivered)
     return len(claims), published, failed
+
+
+async def _focus_anchors(delivered: dict[str, list[tuple[str, str]]]) -> None:
+    """Ask the anchor reconcile to parse what was delivered: a document a request did not
+    publish ran none of its write's effects, so its anchors and marks are behind it."""
+    from server.knowledge.app import anchor_reconcile
+
+    for org, docs in delivered.items():
+        try:
+            await anchor_reconcile.focus(org, documents=docs)
+        except Exception as e:  # noqa: BLE001 — the reconcile's own paging reaches them later
+            log.warning("knowledge_pg_delivery: anchor focus not written (%s)", error_summary(e))
 
 
 async def _count_failure(d: pg_documents.Delivery, cause: BaseException) -> None:

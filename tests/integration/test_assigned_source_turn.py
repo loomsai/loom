@@ -1,0 +1,396 @@
+"""A worker beside an account host syncs an assigned source, against ClickHouse and a
+running server: the worker package's `run_once` reads the upstream through the host's
+two functions and reaches Loom through the server's generic op tool at `/mcp`.
+
+The upstream is the hand-built server of the mapped reader's proof
+(`source_worker/tests/fixtures/mapped/example`): its tool definitions and the answer of
+each call the fixtures hold. A call they do not hold fails that one document. The test
+imports the worker package, which is installed beside the server:
+`uv pip install --python .venv/bin/python --no-deps -e ./source_worker`."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from loom_source_worker.host import LOOM_REF, HostLimits, RunSummary, run_once
+from loom_source_worker.host_backend import READER
+from loom_source_worker.mapping import digest, load
+from loom_source_worker.sync_types import ReaderError, ToolDefinition, ToolResult
+
+from tests.integration._eventually import within_cache_life
+from tests.integration._resources import unique_org
+from tests.integration.test_assigned_source_ch import _aged
+from tests.integration.test_knowledge_source_expiry import _pass_over
+from tests.integration.test_source_worker_turn_ch import HOME, HOST, WORKER, _post, _shown
+
+_FIXTURES = Path(__file__).resolve().parents[2] / "source_worker/tests/fixtures/mapped/example"
+_MAPPING = (_FIXTURES / "mapping.json").read_bytes()
+NAME = "handbook"
+REF = "docs"
+QUERY = "roll the canary and watch its error rate"
+_NO_COUNTS = dict.fromkeys(
+    ("listed", "uploaded", "unchanged", "too_large", "failed", "over_cap", "over_budget", "absent"),
+    0,
+)
+# The fixtures list four documents: one reads whole, one is cut short and two have no
+# fetch among the fixtures.
+_FIRST = {**_NO_COUNTS, "listed": 4, "uploaded": 1, "too_large": 1, "failed": 2}
+
+
+class _Host:
+    """An account host for one agent. Its gateway holds the agent's Loom token and the
+    upstream connection `docs`; the worker is given two functions and no credential."""
+
+    def __init__(self, base: str, org: str, token: str, mappings: Path) -> None:
+        self._base, self._org, self._token, self._mappings = base, org, token, mappings
+        self.allowed = frozenset({REF})
+        # The Loom ops the worker sent, by name.
+        self.ops: list[str] = []
+        # The calls made on the upstream connection: `list_tools`, and each tool called.
+        self.upstream: list[str] = []
+        entries = json.loads((_FIXTURES / "tools.json").read_text())
+        self._tools = [
+            ToolDefinition(
+                entry["name"],
+                entry["inputSchema"],
+                entry.get("outputSchema"),
+                entry["annotations"]["readOnlyHint"] is True,
+            )
+            for entry in entries
+        ]
+        self._answers = [
+            json.loads(path.read_text())
+            for path in sorted(_FIXTURES.glob("*.json"))
+            if path.name.startswith(("list_", "fetch"))
+        ]
+
+    async def list_tools(self, ref: str) -> list[ToolDefinition]:
+        if ref != REF:
+            raise ReaderError("server_off")
+        self.upstream.append("list_tools")
+        return list(self._tools)
+
+    async def call_tool(self, ref: str, tool: str, arguments: dict[str, Any]) -> ToolResult:
+        if ref == LOOM_REF:
+            return await self._loom(tool, arguments)
+        if ref != REF:
+            raise ReaderError("server_off")
+        self.upstream.append(tool)
+        for call in self._answers:
+            if (call["name"], call["arguments"]) == (tool, arguments):
+                result = call["result"]
+                texts = [block["text"] for block in result["content"]]
+                return ToolResult(result.get("structuredContent"), texts, result["isError"])
+        raise ReaderError("protocol")
+
+    async def _loom(self, tool: str, arguments: dict[str, Any]) -> ToolResult:
+        """One call of the server's op tool with the agent's token. A refusal the server
+        names in a JSON-RPC error is answered as an error result, as the worker's client
+        expects; any other failure is the channel's."""
+        self.ops.append(arguments["op"])
+        call = {
+            "jsonrpc": "2.0",
+            "id": len(self.ops),
+            "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments},
+        }
+        headers = {"Authorization": f"Bearer {self._token}", "Accept": "application/json"}
+        try:
+            answered = await self._client.post("/mcp", json=call, headers=headers)
+        except httpx.HTTPError:
+            raise ReaderError("upstream_unavailable") from None
+        if answered.status_code != 200:
+            raise ReaderError("upstream_unavailable")
+        reply = answered.json()
+        if "error" in reply:
+            data = reply["error"].get("data")
+            if isinstance(data, dict) and "code" in data:
+                return ToolResult(data, [], True)
+            raise ReaderError("upstream_unavailable")
+        result = reply["result"]
+        texts = [block["text"] for block in result["content"] if block["type"] == "text"]
+        return ToolResult(result.get("structuredContent"), texts, result["isError"])
+
+    async def run(self) -> RunSummary:
+        """One run of the host's job."""
+        async with httpx.AsyncClient(base_url=self._base, timeout=60) as self._client:
+            return await run_once(
+                call_tool=self.call_tool,
+                list_tools=self.list_tools,
+                mappings_dir=self._mappings,
+                allowed_refs=self.allowed,
+                org=self._org,
+                home_namespace=HOME,
+                limits=HostLimits(request_bytes=1_000_000),
+            )
+
+    def puts(self) -> int:
+        return self.ops.count("knowledge.source.worker.put")
+
+
+def _assigned(
+    base: str,
+    mint_test_token: Any,
+    ch_client: Any,
+    worker_source_org: Any,
+    tmp_path: Path,
+    label: str,
+) -> tuple[str, str, str, _Host]:
+    """A fresh org whose agent has its home, and one source an administrator assigned to
+    it on the mapping the host holds: the org, the administrator's token, the source's
+    id and the agent's host."""
+    org = worker_source_org(unique_org(label))
+    ch_client.insert(
+        "loom.namespaces",
+        [[org, HOME, WORKER, ["machine:fleet"]]],
+        column_names=["org", "namespace", "owner_email", "tags"],
+    )
+    ch_client.insert(
+        "loom.namespace_grants",
+        [[org, HOME, WORKER, "admin", WORKER, 1]],
+        column_names=["org", "namespace", "subject", "role", "granted_by", "version"],
+    )
+    mappings = tmp_path / "mappings"
+    mappings.mkdir()
+    (mappings / "docs.json").write_bytes(_MAPPING)
+    administrator = mint_test_token(org=org, namespaces=[HOME], roles=["admin"], subject=HOST)
+    made = _post(
+        base,
+        administrator,
+        "knowledge.source.worker_assign",
+        {
+            "org": org,
+            "namespace": HOME,
+            "name": NAME,
+            "worker_subject": WORKER,
+            "reader": READER,
+            "ref": REF,
+            "generation": 1,
+            "profile_digest": digest(load(_MAPPING)),
+            "selection": "listed",
+            "changed_since": True,
+            "items": [{"id": "scope-0001"}],
+        },
+    )
+    assert made.status_code == 200, made.text[:300]
+    agent = mint_test_token(org=org, namespaces=[HOME], roles=["writer"], subject=WORKER)
+    return org, administrator, made.json()["source_id"], _Host(base, org, agent, mappings)
+
+
+def _copy(source_id: str, document_id: str) -> str:
+    """The address of the source's copy of the upstream's `document_id`."""
+    return f"source-doc:{source_id}:{hashlib.sha256(document_id.encode()).hexdigest()}"
+
+
+def _hits(base: str, member: str, org: str) -> dict[str, dict[str, Any]]:
+    """What a member's search finds in the agent's namespace, by address."""
+    found = _post(base, member, "knowledge.search", {"org": org, "namespace": HOME, "query": QUERY})
+    assert found.status_code == 200, found.text[:300]
+    return {hit["source_uri"]: hit for hit in found.json()["results"]}
+
+
+def _sync_now(base: str, mint_test_token: Any, org: str, *, full: bool = False) -> None:
+    """A writer of the namespace asks for a turn, which the next claim then answers;
+    with `full`, for one that lists everything."""
+    writer = mint_test_token(org=org, namespaces=[HOME], roles=["writer"], subject="wes")
+    at = {"org": org, "namespace": HOME, "name": NAME, "full": full}
+    asked = _post(base, writer, "knowledge.source.sync_now", at)
+    assert asked.status_code == 200, asked.text[:300]
+
+
+@pytest.mark.asyncio
+async def test_a_host_worker_imports_an_assigned_source_until_its_registrant_removes_it(
+    control_plane_url: str,
+    mint_test_token: Any,
+    ch_client: Any,
+    worker_source_org: Any,
+    tmp_path: Path,
+) -> None:
+    """Fails when the run does not upload the document the upstream serves, when a
+    member's hit of it does not name its source, when a second turn uploads it again,
+    when a connection the host turned off still reads or loses its copies, or when a
+    hit remains after the registrant removed the source."""
+    base = control_plane_url
+    org, administrator, source_id, host = _assigned(
+        base, mint_test_token, ch_client, worker_source_org, tmp_path, "host-turn"
+    )
+    member = mint_test_token(org=org, namespaces=[HOME], roles=["viewer"], subject="vera")
+    uri = _copy(source_id, "doc-0001")
+
+    # The first run claims the source, lists the container and uploads what reads.
+    first = await host.run()
+    (turn,) = first.turns
+    assert (turn.outcome, turn.listing, turn.error) == ("done", "complete", "")
+    assert turn.counts == _FIRST and host.puts() == 1
+    assert first.served and first.attention == []
+    sync = _shown(base, member, org)
+    assert sync["status"] == "ok" and sync["verified_at"]
+    hit = _hits(base, member, org)[uri]
+    assert hit["source_class"] == "imported"
+    assert (hit["title"], hit["source_link"]) == (
+        "Deploy runbook",
+        "https://docs.example.test/doc-0001",
+    )
+    assert hit["synced_from"] == {
+        "name": NAME,
+        "document_id": "doc-0001",
+        "synced_at": sync["verified_at"],
+        "uploaded_by": WORKER,
+    }
+
+    # Nothing is due: a run sends one claim. A requested turn lists what changed since
+    # the checkpoint the first turn committed; a full one lists everything again. Neither
+    # uploads: the copy has the listed revision.
+    assert (await host.run()).turns == []
+    _sync_now(base, mint_test_token, org)
+    (since,) = (await host.run()).turns
+    assert since.counts == {**_NO_COUNTS, "listed": 1, "failed": 1}
+    _sync_now(base, mint_test_token, org, full=True)
+    (again,) = (await host.run()).turns
+    assert again.counts == {**_FIRST, "uploaded": 0, "unchanged": 1} and host.puts() == 1
+
+    # The host turns the connection off: the next turn reads nothing, the source waits
+    # for a person and its copy is still served.
+    host.allowed = frozenset()
+    _sync_now(base, mint_test_token, org)
+    off = await host.run()
+    assert [(t.error, t.counts, t.retired) for t in off.turns] == [
+        ("tool_not_allowed", _NO_COUNTS, 0)
+    ]
+    waiting = {"namespace": HOME, "name": NAME, "status": "blocked", "reason": "tool_not_allowed"}
+    assert off.attention == [waiting]
+    sync = _shown(base, member, org)
+    assert (sync["status"], sync["reason"]) == ("blocked", "tool_not_allowed")
+    assert uri in _hits(base, member, org)
+
+    # The registrant removes the source: no hit and no read of the copy remains.
+    remove = {"org": org, "namespace": HOME, "name": NAME, "confirm": NAME}
+    removed = _post(base, administrator, "knowledge.source.remove", remove)
+    assert removed.status_code == 200, removed.text[:300]
+    assert removed.json() == {
+        "name": NAME,
+        "documents_pending": 0,
+        "documents_on_hold": 0,
+        "copies": "retiring",
+    }
+    assert uri not in _hits(base, member, org)
+    got = _post(base, member, "knowledge.get", {"org": org, "namespace": HOME, "source_uri": uri})
+    assert got.status_code == 200 and got.json()["found"] is False, got.text[:300]
+    assert (await host.run()) == RunSummary()
+
+
+@pytest.mark.asyncio
+async def test_a_quiet_assigned_turn_sends_the_stated_requests(
+    control_plane_url: str,
+    mint_test_token: Any,
+    ch_client: Any,
+    worker_source_org: Any,
+    tmp_path: Path,
+) -> None:
+    """Fails when a requested turn of an assigned source that uploads nothing makes more
+    or fewer calls on the upstream connection, or sends more or fewer Loom operations,
+    than tests/unit/source_quiet_turns.py and the page state, or when one run of the
+    worker starts another number of turns than they say."""
+    from tests.unit.source_quiet_turns import (
+        ASSIGNED_LOOM_OPS,
+        ASSIGNED_TURNS_A_RUN,
+        ASSIGNED_UPSTREAM_CALLS,
+    )
+
+    base = control_plane_url
+    org, _, _, host = _assigned(
+        base, mint_test_token, ch_client, worker_source_org, tmp_path, "host-quiet"
+    )
+    (first,) = (await host.run()).turns
+    assert (first.outcome, first.counts) == ("done", _FIRST) and host.puts() == 1
+
+    _sync_now(base, mint_test_token, org)
+    host.upstream.clear()
+    sent = len(host.ops)
+    (quiet,) = (await host.run()).turns
+    assert (quiet.outcome, quiet.error, quiet.retired) == ("done", "", 0)
+    assert quiet.counts["uploaded"] == 0 and host.puts() == 1
+    assert len(host.upstream) == ASSIGNED_UPSTREAM_CALLS, host.upstream
+    assert len(host.ops) - sent == ASSIGNED_LOOM_OPS, host.ops[sent:]
+    assert HostLimits().turns == ASSIGNED_TURNS_A_RUN
+
+
+@pytest.mark.asyncio
+async def test_a_parked_host_workers_copies_are_retired_past_the_age_bound_and_imported_again(
+    control_plane_url: str,
+    mint_test_token: Any,
+    ch_client: Any,
+    worker_source_org: Any,
+    tmp_path: Path,
+) -> None:
+    """Fails when the copy of a source whose worker ran no turn within the bound is
+    still found, when a turn starts while its retirement entry waits, or when the
+    worker's next run does not import the document again."""
+    from server.core import pg
+    from server.core.ch import get_client
+    from server.knowledge.app import source_retirements as cleanup
+    from server.knowledge.store import source_retirements as queue
+    from server.settings import settings
+
+    base = control_plane_url
+    org, _, source_id, host = _assigned(
+        base, mint_test_token, ch_client, worker_source_org, tmp_path, "host-parked"
+    )
+    member = mint_test_token(org=org, namespaces=[HOME], roles=["viewer"], subject="vera")
+    uri = _copy(source_id, "doc-0001")
+    assert [turn.counts for turn in (await host.run()).turns] == [_FIRST]
+    assert uri in _hits(base, member, org)
+
+    def parked(ago: timedelta) -> None:
+        """The source's state as a worker leaves it whose last turn ended `ago`."""
+        key = f"knowledge_source:{NAME}"
+        (row,) = ch_client.query(
+            "SELECT state_value, detail FROM loom.code_index_state FINAL "
+            "WHERE org = {org:String} AND namespace = {ns:String} AND state_key = {key:String}",
+            parameters={"org": org, "ns": HOME, "key": key},
+        ).result_rows
+        ended = (datetime.now(UTC) - ago).replace(microsecond=0).isoformat()
+        detail = {**json.loads(row[1]), "verified_at": ended, "turn_ended_at": ended}
+        ch_client.insert(
+            "loom.code_index_state",
+            [[org, HOME, key, row[0], json.dumps(detail)]],
+            column_names=["org", "namespace", "state_key", "state_value", "detail"],
+        )
+
+    entry = queue.Retirement(org, HOME, NAME, source_id, "mcp", HOME, queue.EXPIRED)
+    bound = timedelta(seconds=int(settings.knowledge_source_worker_copy_max_age_seconds))
+    ch = get_client()
+    try:
+        await ch.connect()
+        # The agent's machine was parked past the bound: a pass retires the copy.
+        parked(bound + timedelta(hours=1))
+        with _pass_over(entry):
+            await cleanup.run_once()
+        assert await queue.pending(entry)
+        assert uri not in _hits(base, member, org)
+        assert _shown(base, member, org)["copies_expired_at"]
+
+        # The machine wakes while the entry waits for an upload still in flight: no turn.
+        assert (await host.run()).turns == []
+        assert host.puts() == 1
+
+        # Past the entry's age it is cleared, and the next run imports the source again.
+        await queue.write(_aged(entry), pending=True)
+        with _pass_over(entry):
+            await cleanup.run_once()
+        assert not await queue.pending(entry)
+        assert [turn.counts for turn in (await host.run()).turns] == [_FIRST]
+        assert host.puts() == 2
+        # Each process of the server but the one that took the commit keeps the stamp
+        # it read while the source was past the bound.
+        assert await within_cache_life(lambda: uri in _hits(base, member, org))
+    finally:
+        await ch.disconnect()
+        if pg.enabled():
+            await pg.close_pool()

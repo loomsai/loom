@@ -9,6 +9,7 @@ into the source map under the operator's JSON."""
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -45,6 +46,7 @@ from server.tracker.domain import contract as rc
 from server.tracker.store.source import contract_reports as reports
 from tests.unit._hosts import resolves
 from tests.unit._tracker_config import tracker_credentials_json, tracker_sources_json
+from tests.unit.single_user import serve
 
 REAL_HOST_REFUSAL = ob.host_refusal  # captured before the fixture replaces it
 REAL_RESOLVE = hosts._resolve
@@ -101,7 +103,11 @@ class _Ch:
         if "FROM loom.qa_sources" in sql:
             return self._sources()
         if "classification = 'restricted'" in sql:  # the directory's restricted set
-            return [r for r in self.namespace_rows if r.get("classification") == "restricted"]
+            return [
+                {**r, "restricted": True, "closed": False}
+                for r in self.namespace_rows
+                if r.get("classification") == "restricted"
+            ]
         if "FROM loom.namespaces" in sql:
             return [r for r in self.namespace_rows if r["namespace"] in p.get("names", [])]
         if "FROM loom.namespace_grants" in sql:
@@ -482,6 +488,99 @@ async def test_the_registrants_grants_are_written_before_the_source(_cfg, monkey
     assert order == ["grant", "grant", "source"]
 
 
+def _two_taken_back(_cfg: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The add's two namespaces are soft-deleted tracker rows its caller takes back."""
+    from datetime import datetime
+    from unittest.mock import AsyncMock
+
+    import server.tracker.app.sources as sources_app
+
+    for namespace, classification in [
+        ("tracker-clickstack", "standard"),
+        ("tracker-stack-private", "restricted"),
+    ]:
+        _cfg.namespace_rows.append(
+            {
+                "org": ORG,
+                "namespace": namespace,
+                "kind": "tracker",
+                "active": False,
+                "classification": classification,
+                "join_policy": "approval",
+                "updated_at": datetime(2026, 1, 1),
+            }
+        )
+    monkeypatch.setattr(sources_app, "_namespace_taken", AsyncMock(return_value=False))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", ["", "row", "second row", "source"])
+async def test_a_name_taken_back_is_written_again_before_the_source(
+    _cfg: Any, monkeypatch: pytest.MonkeyPatch, fails: str
+) -> None:
+    """No pass writes a soft-deleted row again, so a take-back's directory row comes
+    before the source: a failed write or source stores no source and puts every name
+    taken back back soft-deleted, so the add can be retried."""
+    _two_taken_back(_cfg, monkeypatch)
+    order: list[Any] = []
+    real_register, real_insert = reg.ensure_tracker_registered, rs.insert_source
+
+    async def _register(org: str, namespace: str, **k: Any) -> bool:
+        order.append((namespace, k["taken_back"]))
+        if fails == "row" or (fails == "second row" and namespace == "tracker-stack-private"):
+            raise RuntimeError("insert failed")
+        return await real_register(org, namespace, **k)
+
+    async def _insert(*a: Any, **k: Any) -> None:
+        order.append("source")
+        if fails == "source":
+            raise RuntimeError("insert failed")
+        await real_insert(*a, **k)
+
+    monkeypatch.setattr(reg, "ensure_tracker_registered", _register)
+    monkeypatch.setattr(rs, "insert_source", _insert)
+    rows = _cfg.inserted.setdefault("loom.namespaces", [])
+    both = [("tracker-clickstack", True), ("tracker-stack-private", True)]
+    if fails:
+        with pytest.raises(RuntimeError):
+            await handle_tracker_source_add(_add_input())
+        assert order == {"row": both[:1], "second row": both, "source": [*both, "source"]}[fails]
+        assert "loom.qa_sources" not in _cfg.inserted
+        landed = {"row": [], "second row": [True], "source": [True, True]}[fails]
+        assert [r["active"] for r in rows] == [*landed, False, False]  # both put back
+        return
+    await handle_tracker_source_add(_add_input())
+    assert order == [*both, "source"]
+
+
+@pytest.mark.asyncio
+async def test_a_tracker_add_cut_short_once_its_writes_began_keeps_the_names(
+    _cfg: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cancellation during the source's insert waits for it within the claims: the
+    source lands, so the names taken back stay live and nothing is put back after it."""
+    import asyncio
+
+    _two_taken_back(_cfg, monkeypatch)
+    writing, release = asyncio.Event(), asyncio.Event()
+    real_insert = rs.insert_source
+
+    async def _insert(*a: Any, **k: Any) -> None:
+        writing.set()
+        await release.wait()
+        await real_insert(*a, **k)
+
+    monkeypatch.setattr(rs, "insert_source", _insert)
+    task = asyncio.create_task(handle_tracker_source_add(_add_input()))
+    await writing.wait()
+    task.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert "loom.qa_sources" in _cfg.inserted
+    assert [r["active"] for r in _cfg.inserted["loom.namespaces"]] == [True, True]
+
+
 @pytest.mark.asyncio
 async def test_add_lets_the_registrant_choose_approval_for_a_public_namespace(_cfg) -> None:
     out = await handle_tracker_source_add(
@@ -583,7 +682,7 @@ async def test_add_refusals_name_what_to_fix(_cfg, monkeypatch) -> None:
             await handle_tracker_source_add(_add_input())
     finally:
         current_auth_var.reset(token)
-    assert tracker_source_add.required_role == Role.VIEWER and tracker_source_add.audit
+    assert tracker_source_add.required_role == Role.WRITER and tracker_source_add.audit
     assert tracker_source_add.skip_namespace_authz and not tracker_source_add.idempotent
 
 
@@ -791,16 +890,28 @@ async def test_rotate_changes_only_the_credential_and_keeps_the_mapping(_cfg, mo
 
 
 @pytest.mark.asyncio
-async def test_remove_retires_the_row_and_the_namespaces(_cfg, monkeypatch) -> None:
+@pytest.mark.parametrize("state_down", [False, True], ids=["report-cleared", "state-down"])
+async def test_remove_retires_the_row_and_the_namespaces(_cfg, monkeypatch, state_down) -> None:
+    """A retired source's feed report is emptied, so a later source of the same name
+    starts without it; a state write that fails leaves the retirement whole."""
     ch = _cfg
     await handle_tracker_source_add(_add_input())
     deleted: list[str] = []
+    cleared: list[tuple[str, ...]] = []
 
     async def _delete(inp: Any) -> Any:
         deleted.append(inp.namespace)
         return type("O", (), {"deleted": True})()
 
+    async def _set_state(org: str, ns: str, key: str, value: str, detail: str = "") -> None:
+        if state_down:
+            raise RuntimeError("store down")
+        cleared.append((org, ns, key, value))
+
     monkeypatch.setattr("server.identity.app.namespace.handle_namespace_delete", _delete)
+    monkeypatch.setattr(
+        "server.code.app.reads.code_index", lambda: SimpleNamespace(set_state=_set_state)
+    )
     with pytest.raises(ValidationError) as ei:
         await handle_tracker_source_remove(
             TrackerSourceRemoveInput(org=ORG, name="clickstack", confirm="no")
@@ -821,6 +932,8 @@ async def test_remove_retires_the_row_and_the_namespaces(_cfg, monkeypatch) -> N
             TrackerSourceRemoveInput(org=ORG, name="clickstack", confirm="clickstack")
         )
     assert ei.value.to_detail()["code"] == "NOT_A_SOURCE"
+    # One empty row, written by the remove that retired the source and by no other call.
+    assert cleared == ([] if state_down else [(ORG, "tracker-source:clickstack", "feed", "")])
     assert tracker_source_remove.audit and tracker_source_remove.idempotent
 
 
@@ -1007,6 +1120,23 @@ async def test_a_delegated_token_needs_its_own_grant_and_its_creators(
     ch.grant_admin("sa:bot", _PRIVATE)  # its own grant alone, the creator's gone
     with pytest.raises(AuthInsufficientError):
         await _rotate_as(child)
+
+
+@pytest.mark.asyncio
+async def test_a_delegated_tokens_inherited_write_claim_does_not_stand_for_its_namespaces(
+    _cfg, _active_creator
+) -> None:
+    """A child's write claim, inherited whole from its parent, names the restricted
+    namespace and its own namespaces leave it out: refused, though it and its creator
+    hold admin there; with the namespace in its own namespaces it is admitted."""
+    ch = _cfg
+    await handle_tracker_source_add(_restricted_only())  # alice holds admin there
+    ch.grant_admin("sa:bot", _PRIVATE)
+    with pytest.raises(AuthInsufficientError):
+        await _rotate_as(
+            _token(creator="alice", namespaces=("team-a",), write_namespaces=(_PRIVATE,))
+        )
+    await _rotate_as(_token(creator="alice", namespaces=(_PRIVATE,), write_namespaces=(_PRIVATE,)))
 
 
 @pytest.mark.asyncio
@@ -1223,7 +1353,9 @@ async def test_a_refusal_is_the_servers_only_when_a_failed_read_decided_it(
 
 @pytest.mark.parametrize("op", ["rotate", "set_mapping", "remove", "inspect"])
 @pytest.mark.asyncio
-async def test_a_source_whose_namespaces_did_not_parse_is_refused(_cfg, monkeypatch, op) -> None:
+async def test_a_source_whose_namespaces_did_not_parse_is_refused(
+    _cfg, monkeypatch, op, caplog
+) -> None:
     """A damaged `namespaces_json` reads as no namespace; "every namespace" of none
     admits nobody, so each op refuses rather than reading `all([])` as admin."""
     from server.auth import fail_closed
@@ -1252,10 +1384,14 @@ async def test_a_source_whose_namespaces_did_not_parse_is_refused(_cfg, monkeypa
             TrackerSourceInspectInput(org=ORG, name="clickstack")
         ),
     }
-    with pytest.raises(AuthInsufficientError):
-        await calls[op]()
+    with caplog.at_level("WARNING", logger="loom.tracker.registry_sources"):
+        with pytest.raises(AuthInsufficientError):
+            await calls[op]()
     found = rs.find(ORG, "clickstack")
     assert found is not None and found.namespaces == {}  # still registered, no namespace
+    # the operator is told which source, and not what the stored map held
+    assert f"tracker source {ORG}/clickstack: stored namespace map did not parse" in caplog.text
+    assert "not json" not in caplog.text
     assert fail_closed.answered_unverified() is False  # the caller's refusal, not the server's
 
 
@@ -1278,3 +1414,30 @@ async def test_the_listing_reports_the_classification_the_checks_use(_cfg) -> No
         row["classification"] = "standard"
     ch.namespace_rows.extend(rows)
     assert await classifications() == ["standard"]
+
+
+@pytest.mark.asyncio
+async def test_the_local_single_user_registers_and_administers_a_source(_cfg, monkeypatch) -> None:
+    """Fails when a source added without a token on a single-user server only this
+    machine reaches names no registrant, grants the user no admin on its namespaces, or
+    lists without the user's role, so the dashboard hides the source's actions."""
+    ch = _cfg
+    serve(monkeypatch)
+    token = current_auth_var.set(None)
+    try:
+        out = await handle_tracker_source_add(_add_input())
+        listed = await handle_tracker_source_list(TrackerSourceListInput(org=ORG))
+    finally:
+        current_auth_var.reset(token)
+    assert out.my_role == "admin"
+    (row,) = ch.inserted["loom.qa_sources"]
+    assert row["created_by"] == "you"
+    grants = {
+        (g["subject"], g["namespace"], g["role"]) for g in ch.inserted["loom.namespace_grants"]
+    }
+    assert grants == {
+        ("you", "tracker-clickstack", "admin"),
+        ("you", "tracker-stack-private", "admin"),
+    }
+    cs = next(s for s in listed.sources if s["name"] == "clickstack")
+    assert {n["member_role"] for n in cs["namespaces"]} == {"admin"}

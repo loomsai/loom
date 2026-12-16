@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from "../test/rtl";
+import { act, cleanup, fireEvent, render, screen, within } from "../test/rtl";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MyNamespaceEntry, RunListOptions, RunListPage, RunRow } from "../api";
 import { useStore } from "../lib/state";
@@ -55,6 +55,7 @@ describe("Runs row renders", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     renders.count = 0;
+    window.history.replaceState(null, "", "/runs?runs_tab=history");
     listRunsPage.mockResolvedValue({ runs: [run(1), run(2), run(3)], total: 3, paged: true });
     useStore.setState({ authed: true, identity: { org: "dev", namespace: "ns", agent: "loom-ui" }, view: "runs" });
   });
@@ -126,5 +127,31 @@ describe("Runs row renders", () => {
     expect(await screen.findByRole("heading", { name: "No runs with memory activity" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Show runs with no memory activity" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Connect an agent" })).toBeNull();
+  });
+
+  it("shows Idle-closed with its reason for a run the sweep closed", async () => {
+    listRunsPage.mockResolvedValue({
+      runs: [{ ...run(1), metadata: { closed_by: "idle" } }, run(2)],
+      total: 2,
+      paged: true,
+    });
+    render(<Runs />);
+    const rowOf = (goal: string) => {
+      const row = screen.getByRole("button", { name: goal }).closest<HTMLElement>("tr, li");
+      if (!row) throw new Error(`no row for ${goal}`);
+      return within(row);
+    };
+    await screen.findByText("Triage lane 1");
+    // The run its agent completed keeps its badge; the one the sweep closed is not green.
+    expect(rowOf("Triage lane 2").getByText("Completed")).toBeInTheDocument();
+    expect(rowOf("Triage lane 1").queryByText("Completed")).toBeNull();
+    const target = rowOf("Triage lane 1").getByText("Idle-closed").closest<HTMLElement>('[role="note"]');
+    if (!target) throw new Error("the badge has no tooltip target");
+    act(() => target.focus());
+    const tip = await screen.findByRole("tooltip");
+    expect(tip).toHaveTextContent(
+      "No request named this run for the idle window, so Loom closed it. The agent reported no outcome.",
+    );
+    expect(tip).not.toHaveTextContent(/inferred this run from a connection/);
   });
 });

@@ -57,7 +57,6 @@ class HistoryRows:
             dict(
                 protected_history=self.protected,
                 n=999 if self.alternative else 1,
-                total=1000 if self.alternative else 2,
                 anchor_ts=None if self.alternative else _NOW,
                 left_ts=_NOW if self.alternative else None,
             )

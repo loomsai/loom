@@ -3,29 +3,25 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 from dataclasses import replace
-from datetime import UTC, datetime
 from uuid import uuid4
+
+from tests.integration import _mirrored_copy
 
 
 class _Scenario:
     def __init__(self, client, ch, org):
-        from server.core.naming import new_mirror_name
-
         self.client, self.ch, self.org = client, ch, org
-        self.namespace, self.mirror, self.source = "team", new_mirror_name(), str(uuid4())
-        self.public_uri = "gdrive:checked-ask"
-        self.uri = self.public_uri + "#" + self.source
+        self.namespace = "team"
         self.ordinary = "ordinaryask" + uuid4().hex
         self.private = "privateask" + uuid4().hex
         self.query = "What is the launch code?"
         self.entered, self.release = asyncio.Event(), asyncio.Event()
         self.armed = self.fired = False
         self.calls = []
-        self.row = {}
-        self.as_of = ""
+        # The mirrored copy, once `seed` installed it.
+        self.copy = None
 
     def token(self, subject, *, service=False):
         from server.auth.jwt import mint_token
@@ -65,61 +61,11 @@ class _Scenario:
                 "personalization": "none",
                 "personalize": False,
                 "world_knowledge": "forbid",
-                "as_of": self.as_of,
             },
         )
 
-    async def document(self, namespace, uri, content, access="", tags=()):
-        from server.core import pg
-        from server.embedding import get_embedder
-        from server.knowledge.store import pg_documents
-
-        embedder = get_embedder()
-        assert embedder.model_name.startswith("fake-")
-        vector = await embedder.embed(self.query)
-        row = {
-            "org": self.org,
-            "namespace": namespace,
-            "source_uri": uri,
-            "doc_id": str(uuid4()),
-            "content": content,
-            "title": "Checked ASK",
-            "metadata": "{}",
-            "content_sha256": hashlib.sha256(content.encode()).hexdigest(),
-            "tags": list(tags),
-            "version": 10,
-            "revision": 0,
-            "superseded_at": None,
-            "ingested_at": datetime.now(UTC).replace(microsecond=0),
-            "access_json": access,
-        }
-        await self.ch.insert("loom.documents", [row])
-        await self.ch.insert(
-            "loom.chunks",
-            [
-                {
-                    "org": self.org,
-                    "namespace": namespace,
-                    "source_uri": uri,
-                    "chunk_idx": 0,
-                    "content": content,
-                    "doc_version": 10,
-                    "chunk_metadata": json.dumps({"revision": 0}),
-                    "embedding_model": embedder.model_name,
-                    "embedding_dim": len(vector),
-                    "embedding": vector,
-                    "tags": list(tags),
-                }
-            ],
-        )
-        if pg.enabled():
-            await pg_documents.commit([row], over={}, targets={uri: 1}, chunked={uri})
-        return row
-
     async def seed(self, writer):
-        from server.knowledge.domain.access_list import AccessList, to_json
-        from server.knowledge.domain.sources import KnowledgeSource
-        from server.knowledge.store import mirrors, sources
+        from server.knowledge.domain.access_list import AccessList
 
         await self.rpc(
             "memory.set",
@@ -132,60 +78,43 @@ class _Scenario:
                 "session_id": "ordinary-session",
             },
         )
-        await sources.insert_source(
-            KnowledgeSource(
-                org=self.org,
-                namespace=self.namespace,
-                name="checked",
-                kind="gdrive",
-                source_id=self.source,
-                created_at=datetime.now(UTC),
-                items=[{"type": "file", "id": "synthetic-file"}],
-                access="mirrored",
-                active=True,
-            )
+        # Both documents are embedded as the question, so the ask finds them.
+        await _mirrored_copy.document(
+            self.org,
+            self.namespace,
+            "ordinary:visible",
+            "The launch code is " + self.ordinary,
+            title="Checked ASK",
+            embed=self.query,
         )
-        await mirrors.add_mirror(self.org, self.namespace, self.mirror)
-        await mirrors.record_listing(
-            self.org, self.mirror, self.source, "checked", datetime.now(UTC)
-        )
-        await self.document(
-            self.namespace, "ordinary:visible", "The launch code is " + self.ordinary
-        )
-        self.row = await self.document(
-            self.mirror,
-            self.uri,
+        self.copy = await _mirrored_copy.install(
+            self.org,
+            self.namespace,
             "The launch code is " + self.private,
-            to_json(AccessList()),
-            ["source-id:" + self.source],
+            AccessList(),
+            embed=self.query,
         )
-        self.as_of = datetime.now(UTC).isoformat()
 
     async def permission(self, access):
         from server.core import pg
-        from server.knowledge.domain.access_list import to_json
         from server.knowledge.store import pg_documents
 
-        before = self.row
-        after = {**before, "version": before["version"] + 1, "access_json": to_json(access)}
+        copy = self.copy
+        await _mirrored_copy.set_access(copy, access)
+        after = copy.row
         if pg.enabled():
-            await pg_documents.commit(
-                [after], over={self.uri: before["version"]}, targets={self.uri: 1}
-            )
-            head = (await pg_documents.heads(self.org, self.mirror, [self.uri]))[self.uri].row
+            head = (await pg_documents.heads(self.org, copy.mirror, [copy.uri]))[copy.uri].row
             assert (
                 head["version"] == after["version"] and head["access_json"] == after["access_json"]
             )
         else:
-            await self.ch.insert("loom.documents", [after])
             head = await self.ch.query_one(
                 "SELECT version, access_json FROM loom.documents FINAL "
                 "WHERE org={org:String} AND namespace={namespace:String} "
                 "AND source_uri={uri:String}",
-                {"org": self.org, "namespace": self.mirror, "uri": self.uri},
+                {"org": self.org, "namespace": copy.mirror, "uri": copy.uri},
             )
             assert head == {"version": after["version"], "access_json": after["access_json"]}
-        self.row = after
 
     def provider(self, original):
         async def complete(client, system, user, **kwargs):

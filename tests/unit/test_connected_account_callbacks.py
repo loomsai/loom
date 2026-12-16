@@ -372,8 +372,8 @@ class _SCIMWorld(_World):
                         if row["email"] in params["witnesses"]:
                             qualified.update(row["work_addresses"] & set(params["missing"]))
                 return {"qualified": sorted(qualified)}
-            row = self.people.get(params["id"])
-            return {"x": 1} if row is not None and not row["active"] else None
+            rows = [self.people.get(uid) for uid in params["ids"]]
+            return {"x": 1} if any(row and not row["active"] for row in rows) else None
         return await super().query_one(query, params)
 
 

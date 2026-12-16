@@ -17,6 +17,7 @@ from server.memory.app.key_supersession import (
 )
 from server.memory.domain.extracted_facts import keep_latest_per_key
 from server.memory.domain.temporal_sql import LIVE_STATUSES
+from tests.unit import clickhouse_local
 
 
 @pytest.fixture(autouse=True)
@@ -35,6 +36,7 @@ def _live(mid: str, key: str, session: str, *, pinned: bool = False) -> dict:
         "user_id": "-",
         "session_id": session,
         "pinned": pinned,
+        "tags": [],
     }
 
 
@@ -72,6 +74,70 @@ def test_a_private_write_of_a_definition_key_keeps_its_namespace_wide_row() -> N
     private = {**_live("p1", "definition/arr", "s1"), "memory_type": "definition"}
     live = [shared, private, _live("n1", "definition/arr", "s2")]
     assert [v["memory_id"] for v in same_key_victims(new, live)] == ["p1"]
+
+
+# An assistant-only rule of a coding session's capture: it reads undecided (`memory_stage`).
+_IDEA = {"memory_type": "preference", "tags": ["source:claude-code", "source_role:assistant"]}
+_RULE = {"memory_type": "preference", "tags": ["source:claude-code", "source_role:user"]}
+
+
+def test_undecided_row_retires_nothing() -> None:
+    live = [_live("o1", "k", "s1"), _live("n1", "k", "s2")]
+    assert same_key_victims([{"memory_id": "n1", "memory_key": "k", **_IDEA}], live) == []
+    pinned = {"memory_id": "n1", "memory_key": "k", **_IDEA, "pinned": True}
+    assert [v["memory_id"] for v in same_key_victims([pinned], live)] == ["o1"]
+    # The newest new row of a key decides: a key sent twice retires behind a decided
+    # newest row only.
+    first, then = {"memory_id": "n1", "memory_key": "k"}, {"memory_id": "n1", "memory_key": "k"}
+    assert same_key_victims([{**first, **_RULE}, {**then, **_IDEA}], live) == []
+    victims = same_key_victims([{**first, **_IDEA}, {**then, **_RULE}], live)
+    assert [(v["memory_id"], v["superseded_by"]) for v in victims] == [("o1", "n1")]
+
+
+def test_undecided_set_batch_retires_nothing() -> None:
+    from server.memory.api.models_crud import MemorySetInput
+    from server.memory.app.set_commit import _same_key_batch
+
+    def batch(**kw: object) -> list[dict]:
+        write = MemorySetInput(org="o", namespace="n", agent="a", memory_key="k", value="v", **kw)
+        return _same_key_batch(write, "n1")
+
+    live = [_live("o1", "k", "s1"), _live("n1", "k", "s2")]
+    assert same_key_victims(batch(**_IDEA), live) == []
+    assert [v["memory_id"] for v in same_key_victims(batch(**_RULE), live)] == ["o1"]
+    assert [v["memory_id"] for v in same_key_victims(batch(**_IDEA, pinned=True), live)] == ["o1"]
+
+
+async def test_undecided_revision_batch_retires_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from server.memory.app import key_supersession
+    from server.memory.app.update import _revision_supersession
+
+    batches: list[list[dict]] = []
+
+    async def supersede(*, new_rows: list[dict], **_: object) -> int:
+        batches.append(new_rows)
+        return 0
+
+    monkeypatch.setattr(key_supersession, "supersede_same_key_rows", supersede)
+    existing = SimpleNamespace(
+        memory_id="n1",
+        memory_key="k",
+        namespace="n",
+        agent="a",
+        user_id="u",
+        session_id="s2",
+        memory_type="preference",
+        pinned=False,
+    )
+    live = [_live("o1", "k", "s1"), _live("n1", "k", "s2")]
+    # The revision's own tags decide, not the row's: an idea revised still reads undecided,
+    # and one whose revision a user said reads decided.
+    await _revision_supersession("o", existing, '"v"', _IDEA["tags"], None, "newest_wins", [])
+    await _revision_supersession("o", existing, '"v"', _RULE["tags"], None, "newest_wins", [])
+    assert same_key_victims(batches[0], live) == []
+    assert [v["memory_id"] for v in same_key_victims(batches[1], live)] == ["o1"]
 
 
 def test_variant_suffixes_fold_back_onto_the_attribute_key() -> None:
@@ -125,6 +191,7 @@ def test_same_key_victims_carries_value() -> None:
             "session_id": "s1",
             "pinned": False,
             "value": "old",
+            "tags": [],
         }
     ]
     victims = same_key_victims(new, live)
@@ -811,9 +878,10 @@ async def test_a_verdict_lands_on_its_rows_result_after_a_skipped_entry(monkeypa
     from server.memory.app import bulk_set
     from server.memory.app.bulk_rows import _BulkWriteState, _keep_row
     from server.memory.app.search.clock import StageClock
+    from server.memory.domain.conflicts import ConflictResult
 
     async def verdicts(*args, **kwargs):
-        return {0: SimpleNamespace(verdict="clear", peers=[])}
+        return {0: ConflictResult(verdict="clear", peers=[])}
 
     monkeypatch.setattr(bulk_set, "_bulk_conflict_verdicts", verdicts)
     state = _BulkWriteState()
@@ -1131,7 +1199,8 @@ async def test_a_fallback_marker_closed_in_the_same_second_gets_a_marker_of_its_
         restated.append((restore_id, adapter_name))
 
     async def all_held_by_one_row(org, namespace, triples, *, ch, rows=None):
-        return {t: {graph_holders.Holder("m1", "sha", closed)} for t in triples}
+        held = {t: {graph_holders.Holder("m1", "sha", closed)} for t in triples}
+        return graph_holders.LiveHolders(held, [])
 
     monkeypatch.setattr(graph_undo, "reopen_held_facts", reopen)
     monkeypatch.setattr(graph_holders, "live_holders", all_held_by_one_row)
@@ -1175,7 +1244,7 @@ async def test_a_fallback_asks_each_value_its_own_newest_holders(monkeypatch) ->
         paris = {graph_holders.Holder(f"p{i}", "sha", datetime(2026, 8, 2, i)) for i in range(9)}
         acme = {graph_holders.Holder("a0", "sha", datetime(2026, 8, 1))}
         found = {("user", "live_in", "paris"): paris, ("user", "work_at", "acme"): acme}
-        return {t: found[t] for t in triples}
+        return graph_holders.LiveHolders({t: found[t] for t in triples}, [])
 
     monkeypatch.setattr(graph_undo, "reopen_held_facts", reopen)
     monkeypatch.setattr(graph_holders, "live_holders", holders)
@@ -1246,6 +1315,62 @@ async def test_under_postgres_a_same_key_read_sees_another_sessions_unpublished_
     assert [r["session_id"] for r in live] == ["s1", "s2", "s4"]
     assert live[0]["memory_id"] == str(uuid.uuid5(uuid.NAMESPACE_OID, "s1"))
     assert live[0]["value"] == "vim"
+
+
+_EDITOR_WRITER = {
+    "agent": "a",
+    "user_id": "u",
+    "session_id": "s2",
+    "memory_key": "user/pref/editor",
+}
+
+
+async def test_an_idea_another_session_holds_owes_no_same_key_judgement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The resolver judges no unflagged idea, so a key only an idea holds elsewhere owes
+    the write no mark: the Postgres heads skip it."""
+    from server.memory.app import key_supersession
+    from server.memory.store import pg_memory
+    from server.settings import settings
+
+    heads = [_head("s1", **_IDEA)]
+
+    async def _live(*_a: object, **_k: object) -> list:
+        return heads
+
+    monkeypatch.setattr(settings, "storage_authority", "postgres")
+    monkeypatch.setattr(pg_memory, "live_key_heads", _live)
+
+    async def held() -> set[str]:
+        return await key_supersession.keys_held_elsewhere(
+            org="o", namespace="n", memory_rows=[_EDITOR_WRITER], ch=None
+        )
+
+    assert await held() == set()
+    heads[0] = _head("s1", **_RULE)
+    assert await held() == {"user/pref/editor"}
+
+
+@pytest.mark.skipif(clickhouse_local.CLICKHOUSE is None, reason="clickhouse binary not installed")
+@pytest.mark.parametrize(("row", "held"), [(_IDEA, set()), (_RULE, {"user/pref/editor"})])
+async def test_the_same_key_read_leaves_out_an_idea(row: dict, held: set[str]) -> None:
+    from server.memory.app import key_supersession
+
+    insert = (
+        "INSERT INTO loom.memory (org, namespace, agent, user_id, session_id, memory_key,"
+        f" memory_type, value, tags) VALUES ('o', 'n', 'a', 'u', 's1', 'user/pref/editor',"
+        f" '{row['memory_type']}', 'vim', {row['tags']})"
+    )
+
+    async def _clickhouse(sql: str, params: dict) -> list:
+        return clickhouse_local.run([clickhouse_local.ddl("memory"), insert], sql, params)
+
+    ch = type("CH", (), {"query_all": staticmethod(_clickhouse)})()
+    found = await key_supersession.keys_held_elsewhere(
+        org="o", namespace="n", memory_rows=[_EDITOR_WRITER], ch=ch
+    )
+    assert found == held
 
 
 async def test_under_postgres_the_proposal_guard_and_the_chunk_check_read_the_heads(

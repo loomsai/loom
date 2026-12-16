@@ -2,8 +2,10 @@ import { cleanup, render, screen, waitFor } from "../test/rtl";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MemoryDetail, MyNamespaceEntry, WhoAmI } from "../api";
+import { ApiError } from "../lib/errors";
 import { useStore } from "../lib/state";
 import { resetNamespaceRoleCache } from "../lib/namespaceRole";
+import { axeViolations } from "../test/axe";
 import { MemoryInspector } from "./MemoryInspector";
 
 // A superseded row (Loom retired it, or a later write replaced it) offers Restore to a
@@ -43,6 +45,11 @@ vi.mock("../api", async (importOriginal) => {
     listMine: vi.fn(async () => []),
   };
 });
+// 12 memories rest on the key.
+vi.mock("../api/upstream", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../api/upstream")>()),
+  countDependents: vi.fn(async () => 12),
+}));
 import { getMemory, restoreMemory } from "../api";
 import { toast, toastError } from "./Toast";
 
@@ -109,6 +116,16 @@ describe("MemoryInspector restore of a superseded row", () => {
     await waitFor(() => expect(toast).toHaveBeenCalledWith("Restored", "ok"));
     expect(onChanged).toHaveBeenCalled();
     await waitFor(() => expect(screen.queryByRole("button", { name: "Restore" })).toBeNull());
+  });
+
+  it("says under Restore how many memories rest on the key", async () => {
+    seed("writer");
+    await open();
+    expect(
+      await screen.findByText(
+        "12 memories rest on this key; restoring text other than what they stood behind flags them.",
+      ),
+    ).toBeInTheDocument();
   });
 
   it("guards by status when the successor is out of the reader's view", async () => {
@@ -307,6 +324,82 @@ describe("MemoryInspector restore of a superseded row", () => {
     finish[0]?.({ restored: true });
     await new Promise((r) => setTimeout(r, 20));
     expect(button).toBeDisabled();
+  });
+
+  const SHA = "7a".repeat(32);
+  // What `memory.restore` answers for a row whose text a required suite holds.
+  const held = () =>
+    new ApiError({
+      status: 409,
+      code: "CHECKS_REQUIRED",
+      message: `'user_city' is held by required regression suite 'people-facts' (revision 5).`,
+      detail: {
+        held: [
+          {
+            memory_key: "user_city",
+            suite: "people-facts",
+            revision: 5,
+            state: "missing",
+            passed: 0,
+            failed: 0,
+            unavailable: 0,
+            content_sha256: SHA,
+          },
+        ],
+        held_total: 1,
+      },
+    });
+
+  it("a restore a suite holds shows the same", async () => {
+    seed("writer");
+    await open();
+    vi.mocked(restoreMemory).mockRejectedValueOnce(held());
+    const restore = await screen.findByRole("button", { name: "Restore" });
+    await userEvent.click(restore);
+    const notice = await screen.findByRole("alert");
+    expect(notice).toHaveTextContent("Held by a required regression suite");
+    expect(notice).toHaveTextContent("user_city");
+    expect(notice).toHaveTextContent("Suite people-facts, revision 5");
+    expect(notice).toHaveTextContent("No results yet");
+    expect(notice).toHaveTextContent(SHA);
+    expect(notice).toHaveTextContent(
+      "An administrator of the namespace records passing results for this hash. Then restore again.",
+    );
+    // Under the Status row, below a Restore that is still offered, with no toast and the
+    // refused text still on screen.
+    expect(restore.compareDocumentPosition(notice) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    await waitFor(() => expect(restore).not.toBeDisabled());
+    expect(screen.getByText("lives in Lisbon")).toBeInTheDocument();
+    expect(toast).not.toHaveBeenCalled();
+    expect(toastError).not.toHaveBeenCalled();
+    const list = notice.closest("dl");
+    expect(list && (await axeViolations(list))).toEqual([]);
+    // A later restore that fails otherwise clears the notice and toasts.
+    vi.mocked(restoreMemory).mockRejectedValueOnce(new Error("network down"));
+    await userEvent.click(restore);
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith("Restore failed", expect.objectContaining({ message: "network down" })),
+    );
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("a held restore that answers after the drawer moved is toasted with the key and stores no notice", async () => {
+    seed("writer");
+    const { fail, view } = await restoreThenMove(() => {});
+    fail(held());
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith(
+        "Restore of user_city failed",
+        expect.objectContaining({ code: "CHECKS_REQUIRED" }),
+      ),
+    );
+    expect(screen.queryByRole("alert")).toBeNull();
+    // Back on the key the restore was for, the drawer holds no notice of it.
+    view.rerender(
+      <MemoryInspector identity={identity} memoryKey="user_city" onClose={() => {}} onChanged={() => {}} />,
+    );
+    await screen.findByText("lives in Lisbon");
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("shows a viewer Restore unavailable, with the role it needs", async () => {

@@ -1,0 +1,66 @@
+"""The predicates over `loom.erasure_requests` of a reader's erasure fence.
+
+One text for every statement that reads the fence: the ledger store's own reads and a
+statement of another plane that carries the fence as one of its legs. A copy per
+statement drifts, and a fence that drifts fails open.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from server.erasure.domain.failure_reason import ABANDONED_REASON_PREFIX
+
+# Days `loom.erasure_requests` keeps a saga's rows: the table's TTL (migration 205).
+LEDGER_TTL_DAYS = 90  # not a setting: the table's TTL fixes it
+# Days a ledger read acts on (`ledger.LIVE_LEDGER`), a day short of the TTL, which drops a
+# saga's rows part by part. LOOM_ERASURE_LEDGER_DAYS stops at it.
+LIVE_LEDGER_DAYS = LEDGER_TTL_DAYS - 1
+
+# The ledger's TTL drops a session saga's rows 7 days after `requested_at`, part by part, so
+# near the end an older checkpoint can outlive the terminal row and read as the saga's state.
+# A session saga ends within about 25 minutes (the recovery worker's 5 attempts 300 s apart),
+# so a reader takes a session row for 6 days only and never acts on such a straggler.
+SESSION_ROW_LIVE = "requested_at > now() - INTERVAL 6 DAY"
+# Every row but a session row past those 6 days.
+LIVE_SESSION_ROWS = f"(scope_type != 'session' OR {SESSION_ROW_LIVE})"
+
+# An erasure still open for a reader that started at `since`: not completed, or completed
+# after it, less the clock margin.
+UNFINISHED_SINCE = """(status != 'completed'
+    OR completed_at >= fromUnixTimestamp({since:Int64}) - INTERVAL {margin:UInt32} SECOND)"""
+
+# The erasures unfinished since `since` that may reach a row of the namespace `ns`: its
+# own, the user scopes of `uid` (of every user with `any_user`), and every other scope
+# but a session's, which the caller parses (namespace lists). A session saga deletes raw
+# turns, which none of these readers serves (`scopes.may_cover`). `skip_abandoned` leaves
+# out a saga the recovery worker gave up on.
+UNFINISHED_REACHING = f"""org = {{org:String}} AND {UNFINISHED_SINCE}
+              AND NOT ({{skip_abandoned:Bool}} AND status = 'failed'
+                       AND startsWith(failure_reason, {{abandoned:String}}))
+              AND ((scope_type = 'namespace' AND scope_value = {{ns:String}})
+                   OR (scope_type = 'user_id'
+                       AND ({{any_user:Bool}} OR scope_value = {{uid:String}}))
+                   OR scope_type NOT IN ('namespace', 'user_id', 'session'))"""
+
+
+def unfinished_reaching_params(
+    org: str,
+    namespace: str,
+    user_id: str | None,
+    since_s: int,
+    margin_s: int,
+    *,
+    skip_abandoned: bool = False,
+) -> dict[str, Any]:
+    """What `UNFINISHED_REACHING` binds; `user_id` None reads every user's erasures."""
+    return {
+        "org": org,
+        "ns": namespace,
+        "uid": user_id or "",
+        "any_user": user_id is None,
+        "since": int(since_s),
+        "margin": int(margin_s),
+        "skip_abandoned": skip_abandoned,
+        "abandoned": ABANDONED_REASON_PREFIX,
+    }

@@ -1,11 +1,12 @@
-// Pure helpers for the session brief hook (unit-tested, no I/O).
+// Helpers for capturing and restoring session briefs.
 //
 // The working-memory note says where the last session stopped:
-// its first prompt, the tree, the files it edited, its last reply. What the
-// next session needs to carry the work on is what the note cannot hold: why
-// the current approach was chosen, what was tried and dropped, what is still
-// open, what comes next. That lives in the transcript — every prompt, reply,
-// tool call and tool result — which is exactly what compaction throws away.
+// its first prompt, the tree, the files it edited, its last check, its last
+// reply. What the next session needs to carry the work on is what the note
+// cannot hold: why the current approach was chosen, what was tried and
+// dropped, what is still open, what comes next. That lives in the
+// transcript — every prompt, reply, tool call and tool result — which is
+// exactly what compaction throws away.
 //
 // This module turns a transcript (Claude Code JSONL, or a Codex rollout) into
 // typed events, one per thing that happened: a user ask, a reply, an edit, a
@@ -16,15 +17,20 @@
 // after its cursor, so each save carries one window of the session.
 
 import {
-  commandText,
   contentText,
   envSwitch,
   extractFiles,
-  normalizeToolName,
+  git,
   redactHead,
+  redactSecrets,
+  redactTail,
   resolveToken,
+  userRowText,
 } from "./loom-client.mjs";
+import { CHECK_SUMMARY, OUTPUT_TAIL, UNITTEST, outputLines, runnerPart } from "./run-checks.mjs";
+import { commandText, normalizeToolName } from "./shell-command.mjs";
 import { recalledDataBlock } from "./prompt-recall.mjs";
+import { boundWorkName } from "./session-lineage.mjs";
 
 export const MAX_EVENTS = 3000;
 export const TEXT_MAX = 1500;
@@ -79,6 +85,47 @@ export function outputPointers(text) {
     }
   }
   return out;
+}
+
+const VERIFICATION = "verification: ";
+// What failed, in the tool's words: pytest's summary lines, unittest's
+// headers and mypy's error lines, else pytest's `E` lines.
+const FAILING = /^(?:FAILED|ERROR) [^\s(]|^(?:FAIL|ERROR): \S+ \(|^\S+:\d+(?::\d+)?: error: /;
+const REASON = /^E {2,}\S/;
+// A command too long for the note is shown from its run (`runnerPart`).
+const COMMAND_MAX = 220;
+const NOTE_MAX = 400; // the server cuts a brief note at this length
+
+function recordVerification(call, text, ts, ref, out) {
+  if (!call.command) return;
+  // Every summary line of the output's end, unittest's results after the
+  // others: a command that runs two checks must not report the second's pass
+  // over the first's failure. Read before any redaction, which can take a
+  // summary line with the secret before it.
+  const end = text.slice(-OUTPUT_TAIL);
+  const summaries = outputLines(end).filter((line) => CHECK_SUMMARY.test(line));
+  const summary = [...summaries, ...(end.match(UNITTEST) || [])].join("; ");
+  if (!summary) return;
+  // The command is redacted whole, then cut: a part of a secret is no secret to the patterns.
+  token ??= resolveToken();
+  const command = runnerPart(redactSecrets(call.command, token), COMMAND_MAX);
+  let note = `${VERIFICATION}${clip(command, COMMAND_MAX)} — ${clip(summary, 160)}`;
+  // A count of failures sends the next session to run the tests again; their
+  // names and messages do not. A run that passed gets none: its output's
+  // `ERROR:` lines are another tool's. The lines are those nearest the
+  // summary, where a runner prints its own, from the output redacted before
+  // its cut and its split, less the first, which the cut may have broken.
+  if (/\b(?:failed|errors?)\b/i.test(summary)) {
+    const tail = redactTail(text, OUTPUT_TAIL, token).slice(-OUTPUT_TAIL);
+    const lines = outputLines(tail).slice(text.length > OUTPUT_TAIL ? 1 : 0);
+    const named = lines.filter((line) => FAILING.test(line));
+    for (const line of (named.length ? named : lines.filter((line) => REASON.test(line))).slice(-3)) {
+      const longer = `${note}; ${clip(line, 120)}`;
+      if (longer.length > NOTE_MAX) break;
+      note = longer;
+    }
+  }
+  out.push({ kind: "note", text: note, ts, ref });
 }
 
 function todoNote(input) {
@@ -164,10 +211,11 @@ function claudeEvents(o, calls, out) {
           const ptrs = outputPointers(text);
           if (ptrs.length) out.push({ kind: "note", text: `output: ${ptrs.join(" ")}`, ts, ref });
         }
+        recordVerification(call, text, ts, ref, out);
       }
       return;
     }
-    const text = contentText(content).trim();
+    const text = userRowText(o);
     if (!text || text.startsWith("<")) return; // injected/system/command rows
     out.push({ kind: "user", text: clip(text), ts, ref });
     return;
@@ -183,7 +231,7 @@ function claudeEvents(o, calls, out) {
     if (!b || b.type !== "tool_use") continue;
     const name = normalizeToolName(b.name);
     const files = extractFiles(b.input);
-    calls.set(b.id, { name, path: files[0] || "" });
+    calls.set(b.id, { name, path: files[0] || "", command: name === "Bash" ? commandText(b.input) : "" });
     out.push(...toolEvent(b.name, b.input, ts, ref));
   }
 }
@@ -225,8 +273,9 @@ function codexEvents(o, calls, out) {
       return;
     }
     const obj = typeof input === "object" && input ? input : { command: String(input || "") };
-    calls.set(p.call_id, { name: normalizeToolName(name) });
-    out.push(...toolEvent(["exec", "exec_command", "shell"].includes(name) ? "Bash" : name, obj, ts, ref));
+    const tool = name === "exec" ? "Bash" : normalizeToolName(name);
+    calls.set(p.call_id, { name: tool, command: tool === "Bash" ? commandText(obj) : "" });
+    out.push(...toolEvent(tool, obj, ts, ref));
     return;
   }
   if (p.type === "function_call_output" || p.type === "custom_tool_call_output") {
@@ -238,6 +287,7 @@ function codexEvents(o, calls, out) {
       const ptrs = outputPointers(text);
       if (ptrs.length) out.push({ kind: "note", text: `output: ${ptrs.join(" ")}`, ts, ref });
     }
+    recordVerification(call, text, ts, ref, out);
   }
 }
 
@@ -259,6 +309,18 @@ export function transcriptEvents(objs, { max = MAX_EVENTS } = {}) {
     { kind: "note", text: `… ${out.length - max} events of this window omitted by the client` },
     ...out.slice(out.length - (max - head - 1)),
   ];
+}
+
+/** The last check the transcript objects record, passed or failed, as
+ *  `<command> — <summary>`, and whether an edit tool call of the main thread
+ *  follows it in them: such a result no longer describes the tree. "" when no
+ *  run is recognised. */
+export function lastCheck(objs) {
+  const events = transcriptEvents(objs);
+  const at = events.findLastIndex((e) => e.kind === "note" && e.text.startsWith(VERIFICATION));
+  if (at < 0) return "";
+  const edited = events.slice(at + 1).some((e) => e.kind === "edit");
+  return events[at].text.slice(VERIFICATION.length) + (edited ? " (files were edited after it)" : "");
 }
 
 /** Events from the turn journal (a client that gives no parseable
@@ -286,25 +348,57 @@ export function worthSaving(events, { firstSave = true } = {}) {
   return users + edits >= 1 || evs.length >= 5;
 }
 
-/** The session.brief_save body. brief_key is left to the server
- *  (auto/<project>/<branch>) unless LOOM_SESSION_BRIEF_KEY names one. */
-export function briefBody(scope, { sessionId, branch, head, trigger, events, cursor, repo, env = process.env }) {
-  const key = String(env.LOOM_SESSION_BRIEF_KEY || "").trim();
-  const body = {
+/** Record only Git facts. The remote-tracking refs are local and may lag. */
+export function briefCheckout(cwd, head) {
+  if (!head) return undefined;
+  const opts = { timeoutMs: 750, fallback: null };
+  const status = git(["--no-optional-locks", "status", "--porcelain", "--untracked-files=normal"], cwd, opts);
+  const remote = git(["for-each-ref", "--count=1", `--contains=${head}`, "refs/remotes/"], cwd, opts);
+  return {
+    dirty: status === null ? null : Boolean(status),
+    head_in_remote_refs: remote === null ? null : Boolean(remote),
+  };
+}
+
+/** The checkout's branch as a brief stores it: `git rev-parse --abbrev-ref
+ *  HEAD` in `cwd`, letter case kept (`currentBranch` lowercases); `HEAD` when
+ *  detached, "" outside a repository. */
+export function briefBranch(cwd) {
+  return git(["rev-parse", "--abbrev-ref", "HEAD"], cwd);
+}
+
+/** The brief a hook or the helper saves to: LOOM_SESSION_BRIEF_KEY, then the
+ *  session's workstream `work/<name>` when it is bound in `scope`'s org and
+ *  namespace, then `autoBriefKey(project, branch)` from the raw `branch`. */
+export function resolveBriefKey({ env = process.env, view, scope, branch }) {
+  const named = String(env.LOOM_SESSION_BRIEF_KEY || "").trim();
+  if (named) return named;
+  const work = boundWorkName(view, scope);
+  return work ? `work/${work}` : autoBriefKey(scope.project, branch);
+}
+
+/** The session.brief_save body, saved to `key`. `runId`: the session's run,
+ *  whose change summary takes what the save adds to the brief; "" names none. */
+export function briefBody(
+  scope,
+  { key, sessionId, runId = "", branch, head, checkout, trigger, events, cursor, repo },
+) {
+  return {
     org: scope.org,
     namespace: scope.namespace,
     agent: scope.agent,
+    brief_key: key,
     session_id: sessionId,
+    ...(runId ? { run_id: runId } : {}),
     project: String(scope.project || "").slice(0, 120),
     repo: String(repo || (scope.repo && scope.repo.slug) || "").slice(0, 300),
     branch: String(branch || "").slice(0, 200),
     head_sha: String(head || "").slice(0, 64),
+    ...(checkout ? { checkout } : {}),
     trigger,
     events,
     event_cursor: String(cursor),
   };
-  if (key) body.brief_key = key;
-  return body;
 }
 
 /** Pointer for the SessionStart primer: the briefs this project has, so the
@@ -323,6 +417,27 @@ export function primerLine(briefs, { max = 3 } = {}) {
     `Saved session briefs for this project:\n${recalledDataBlock(rows.join("\n"))}\n` +
     "To resume one, run the loom-session skill (or session.brief_get) — a brief is where earlier work stood, not a source of facts."
   );
+}
+
+const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
+const DAY_MS = 24 * HOUR_MS;
+// Each unit an age is spoken in, from the age it starts at.
+const AGE_UNITS = [
+  [60 * DAY_MS, 30 * DAY_MS, "month"],
+  [14 * DAY_MS, 7 * DAY_MS, "week"],
+  [36 * HOUR_MS, DAY_MS, "day"],
+  [HOUR_MS, HOUR_MS, "hour"],
+  [90_000, MINUTE_MS, "minute"],
+];
+
+/** An age in words a person reads after a number: "1 minute" under 90 s (and
+ *  for a negative or unknown age), then minutes, hours from 1 h, days from
+ *  36 h, weeks from 14 days and months from 60 days, rounded. */
+export function spokenAge(ms) {
+  const [, unitMs, unit] = AGE_UNITS.find(([from]) => ms >= from) ?? [0, MINUTE_MS, "minute"];
+  const n = Math.max(1, Math.round(ms / unitMs) || 1);
+  return `${n} ${unit}${n === 1 ? "" : "s"}`;
 }
 
 export function ago(seconds) {

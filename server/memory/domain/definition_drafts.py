@@ -12,5 +12,3 @@ class DefinitionDraft(BaseModel):
     term: Name
     aliases: list[Name] = Field(default_factory=list, max_length=20)
     body: str = Field(min_length=1, max_length=4000)
-    tables: list[Name] = Field(default_factory=list, max_length=100)
-    columns: list[Name] = Field(default_factory=list, max_length=200)

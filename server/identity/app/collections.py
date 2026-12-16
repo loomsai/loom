@@ -4,6 +4,7 @@ they keep)."""
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from server.auth import sharing
@@ -39,7 +40,11 @@ from server.identity.domain import collection_names
 from server.identity.store import collections as collections_repo
 from server.identity.store import grants as grants_repo
 from server.identity.store import namespaces as namespaces_repo
+from server.knowledge.api.models_anchors import DocumentRulesOut
+from server.knowledge.app import client_channel, document_rules
 from server.knowledge.app.document_reads import document_counts
+from server.observability import degradations
+from server.observability.budget_shape import note_budget_shape
 from server.operations.base import Role
 
 
@@ -111,14 +116,15 @@ async def _name_state(org: str, namespace: str, parent: str, caller: str) -> str
 
 
 async def _write_new(input: CollectionCreateInput, namespace: str, caller: str) -> None:
-    """The tree row and the creator's grant first, the directory row last: a
-    create cut short is finished by its creator's retry, and the name is never
-    left with no admin."""
+    """The parent's document rules first, then the tree row and the creator's grant, the
+    directory row last: a create cut short is finished by its creator's retry, and the
+    name is never left with no admin."""
     from server.auth.authz import identity_write
 
     org, parent = input.org, input.parent
     if parent:
         check_placement(await sharing.load_tree(org), namespace, parent)
+    await _copy_parent_rules(org, parent, namespace)
     ch = get_client()
     await collections_repo.write(
         collections_repo.collection_row(
@@ -141,8 +147,19 @@ async def _write_new(input: CollectionCreateInput, namespace: str, caller: str) 
     )
     row["kind"] = "collection"
     row["title"] = input.title
-    with identity_write():
+    with identity_write(org):
         await ch.insert("loom.namespaces", [row])
+
+
+async def _copy_parent_rules(org: str, parent: str, namespace: str) -> None:
+    """The new collection takes its parent's document rules ('' at the top level: none)
+    before its tree row, which lists it and lets the parent's grants reach it: nothing
+    admits a write to it before it holds them. A rules row for a name in no tree admits
+    nothing, and the name's next create, a retry or another, writes over it."""
+    actor = document_rules.review_setter()
+    channel = client_channel.resolve(None, actor=actor)
+    if await document_rules.copy_rules(org, parent, namespace, actor=actor, channel=channel):
+        note_budget_shape("document_rules")
 
 
 async def _give_title(org: str, namespace: str, title: str) -> str:
@@ -160,7 +177,7 @@ async def _give_title(org: str, namespace: str, title: str) -> str:
     # Never behind the row it replaces (on a tie the row inserted last wins); a delete a
     # moment later stamps the same way, so it still wins.
     stamp = max(naive_utc_now_seconds(), row["updated_at"])
-    with identity_write():
+    with identity_write(org):
         await get_client().insert("loom.namespaces", [{**row, "title": title, "updated_at": stamp}])
     return title
 
@@ -374,9 +391,12 @@ async def handle_collection_list(input: CollectionListInput) -> CollectionListOu
     else:
         roles = await sharing.roles(auth, input.org, page)
     authorized = [ns for ns in page if roles.get(ns) is not None]
-    with own_write_reads():  # a collection created on another replica a moment ago
-        labels = await namespaces_repo.labels(input.org, authorized)
-    counts = await document_counts(input.org, authorized) if input.include_document_counts else {}
+    labels, counts, in_sessions, rules = await asyncio.gather(
+        _labels(input.org, authorized),
+        document_counts(input.org, authorized) if input.include_document_counts else _none(),
+        _in_sessions(input.org, authorized),
+        _page_rules(input.org, authorized),
+    )
     entries = [
         _CollectionEntry(
             namespace=ns,
@@ -386,12 +406,56 @@ async def handle_collection_list(input: CollectionListInput) -> CollectionListOu
             description=labels.get(ns, {}).get("description", ""),
             title=labels.get(ns, {}).get("title", ""),
             document_count=counts.get(ns),
+            in_sessions=in_sessions.get(ns),
+            document_rules=rules.get(ns),
         )
         for ns in page
         if (role := roles.get(ns)) is not None
     ]
     more = len(names) > input.limit
     return CollectionListOutput(collections=entries, next_cursor=page[-1] if more else None)
+
+
+async def _labels(org: str, names: list[str]) -> dict[str, dict[str, str]]:
+    with own_write_reads():  # a collection created on another replica a moment ago
+        return await namespaces_repo.labels(org, names)
+
+
+async def _none() -> dict[str, int]:
+    return {}
+
+
+async def _in_sessions(org: str, names: list[str]) -> dict[str, bool]:
+    """Whether the caller took up each of `names` whose kind the knowledge fan-out reads,
+    from one `taken_up` read with visits counted (with sign-in off, the single user's
+    grants and visits decide). A name not judged, and every name when the read fails
+    (noted), is absent: its entry answers None."""
+    from server.identity.app.namespace_membership import hook_reads_kind, taken_up
+
+    judged = [
+        ns
+        for ns in names
+        if hook_reads_kind("personal" if sharing.is_personal(ns) else "collection")
+    ]
+    if not judged:
+        return {}
+    try:
+        taken = set(await taken_up(org, judged, visited=judged))
+    except Exception as e:  # noqa: BLE001 — the list answers without the take-up state
+        degradations.partial("collection.list", "in_sessions_unread", e)
+        return {}
+    return {ns: ns in taken for ns in judged}
+
+
+async def _page_rules(org: str, namespaces: list[str]) -> dict[str, DocumentRulesOut]:
+    """The document rules of the page's collections that hold them, in one read; none
+    when the read fails, noted: a list answers without them."""
+    try:
+        with own_write_reads():  # rules set on another replica a moment ago
+            return await document_rules.served_rows(org, namespaces)
+    except Exception as e:  # noqa: BLE001 — the list answers without the rules
+        degradations.partial("collection.list", "document_rules_unread", e)
+        return {}
 
 
 async def handle_collection_delete(input: CollectionDeleteInput) -> CollectionDeleteOutput:
@@ -401,9 +465,13 @@ async def handle_collection_delete(input: CollectionDeleteInput) -> CollectionDe
     leaves the directory and the tree, and its children become top-level. A personal
     collection goes with its user's erasure."""
     from server.erasure.app.handlers import erase_namespace
+    from server.knowledge.app.legal_holds import assert_namespace_not_held
 
     if sharing.is_personal(input.namespace) or not sharing.is_collection(input.namespace):
         raise ValidationError(f"{input.namespace!r} is not a collection that can be deleted")
+    # Before the purge; the binding check is delete_namespace's, under the lock a placement
+    # writes under: a hold placed during the purge keeps its documents and the collection.
+    await assert_namespace_not_held(input.org, input.namespace, removal="delete")
     erasure = await erase_namespace(
         input.org, input.namespace, requester=resolve_subject() or "collection.delete"
     )

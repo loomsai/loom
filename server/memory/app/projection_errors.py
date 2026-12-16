@@ -35,12 +35,11 @@ class ProjectionScope(NamedTuple):
 
 
 # The payload keys saying when a write's triples arrived (every failure), that they
-# landed before their interval repair failed, which closes that repair had made, and
-# what the write resolved its names to.
+# landed before their interval repair failed, and which closes that repair had made.
+# A replay names the triples as the failure's entries write them.
 TRIPLES_ARRIVED_AT = "triples_arrived_at"
 TRIPLES_INSERTED_AT = "triples_inserted_at"
 TRIPLES_REPAIRS = "triples_repairs"
-TRIPLES_ENTITY_MAP = "triples_entity_map"
 # The id of the Undo or fallback whose markers a failed repair was repairing.
 TRIPLES_RESTORE_ID = "triples_restore_id"
 
@@ -55,24 +54,27 @@ TRIPLES_REPAIR = "entity_triples_repair"
 LANDED_ENTRIES = "triples_landed_entries"
 LANDED_RESULTS = "triples_landed_results"
 
+# The pairs an `entity_edges` failure's row linked at its value before the failed write
+# (a revision that kept the value): the replay writes no observation for them. Empty
+# for a new value, and when the write failed before it read them: that replay observes
+# every pair once.
+EDGES_LINKED_PAIRS = "edges_linked_pairs"
+
 
 class TriplesInsertFailed(Exception):
     """A write's triples, dated at `arrived_at`, failed to insert. The replay inserts
-    them dated at that arrival, not at its own clock. Some may have landed, so the
-    replay names them by `entity_map`, as `TriplesRepairFailed` does."""
+    them dated at that arrival, not at its own clock, and their key links seen when it
+    lands them."""
 
     def __init__(self, arrived_at: datetime, cause: BaseException) -> None:
         super().__init__(f"triples insert failed: {type(cause).__name__}: {cause}")
         self.arrived_at = arrived_at
-        self.entity_map: dict[str, str] = {}
 
 
 class TriplesRepairFailed(Exception):
     """A write's triples were inserted at `inserted_at` but their interval repair
     failed. `repairs` are the closes it had made. The replay finishes those, or
-    repairs the triples as of `inserted_at`, without inserting them again.
-    `entity_map` is what the write resolved its relation names to: the replay
-    names the triples as they were inserted, not as names resolve by then."""
+    repairs the triples as of `inserted_at`, without inserting them again."""
 
     def __init__(
         self,
@@ -85,7 +87,6 @@ class TriplesRepairFailed(Exception):
         super().__init__(f"interval repair failed: {type(cause).__name__}: {cause}")
         self.inserted_at = inserted_at
         self.repairs = repairs or []
-        self.entity_map: dict[str, str] = {}
         # Set when the triples were an Undo's or a fallback's markers (`restore_id`).
         self.restore_id = restore_id
 
@@ -178,7 +179,6 @@ def bulk_projection_payload(
     }
     if isinstance(error, TriplesInsertFailed):
         payload[TRIPLES_ARRIVED_AT] = error.arrived_at.isoformat()
-        payload[TRIPLES_ENTITY_MAP] = dict(error.entity_map)
     if isinstance(error, TriplesRepairFailed):
         payload.update(repair_failure_payload(error))
     return payload
@@ -193,7 +193,6 @@ def repair_failure_payload(error: TriplesRepairFailed) -> dict[str, Any]:
             {k: v.isoformat() if isinstance(v, datetime) else v for k, v in asdict(r).items()}
             for r in error.repairs
         ],
-        TRIPLES_ENTITY_MAP: dict(error.entity_map),
     }
 
 

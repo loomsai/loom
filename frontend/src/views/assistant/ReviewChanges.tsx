@@ -14,6 +14,7 @@ const TARGET_LABEL: Record<TuneTarget, string> = {
   "extraction_instructions.request": "Extraction instructions (per request)",
   "namespace.category": "Category",
   "namespace.guide": "Namespace guide",
+  "namespace.ontology": "Ontology (entity type or relation verb)",
   "settings.knowledge_chunking": "Chunk size and stride (deployment setting)",
   "settings.document_extractors_json": "Extractor routes (deployment setting)",
 };
@@ -88,7 +89,8 @@ const roleName = (role: string) => role.replaceAll("_", " ");
 /** Who makes the change and how. */
 function howToApply(p: TuneProposal): string {
   const a = p.apply;
-  const who = `A ${roleName(a.required_role)}`;
+  const role = roleName(a.required_role);
+  const who = `${/^[aeiou]/.test(role) ? "An" : "A"} ${role}`;
   if (a.via === "environment")
     return `${who} sets the variable below in the deployment; it takes effect once each server and worker restarts.`;
   if (a.via === "admin_route") return `${who} sends the admin request below.`;

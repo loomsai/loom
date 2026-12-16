@@ -54,7 +54,7 @@ def memory_section(text: str) -> str:
         return ""
     start = min(starts)
     ends = [
-        i for m in ("\nKnowledge hits:", "\nConversation hits:") if (i := text.find(m, start)) >= 0
+        i for m in ("\nKnowledge hits:", "\nPast-session turns") if (i := text.find(m, start)) >= 0
     ]
     body = text[start : min(ends) if ends else len(text)].strip()
     return text.split("\n", 1)[0] + "\n" + body

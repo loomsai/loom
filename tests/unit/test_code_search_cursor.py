@@ -17,9 +17,11 @@ from server.code.app import grep
 from server.code.app import search_cursor as paging
 from server.code.app.search import handler as h
 from server.code.app.search import shared
+from server.code.domain.search_scope import SearchScope
 from server.code.domain.units import CodeUnit
 from server.core.errors import ValidationError
 from server.settings import settings
+from tests.unit.clock_fake import ManualClock
 
 
 @pytest.fixture(autouse=True)
@@ -258,18 +260,34 @@ def _drive(monkeypatch: pytest.MonkeyPatch, inp: CodeSearchInput, row: dict[str,
     return repo, _get_pool
 
 
+def _fixture_pool_id(inp: CodeSearchInput, run_id: str) -> str:
+    return f"{run_id}.{paging.search_scope_digest(shared._scope_of(inp))}"
+
+
+def _fixture_search_cursor(
+    inp: CodeSearchInput, *, offset: int, run_id: str = "run1", commit: str = ""
+) -> str:
+    return paging.encode(
+        kind="s",
+        run_id=_fixture_pool_id(inp, run_id),
+        offset=offset,
+        params=_ph(inp),
+        indexed_commit=commit,
+    )
+
+
 def test_page_two_is_a_point_read_with_zero_embedding_calls(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     inp = _inp(top_k=2, exclude_unit_ids=["c3"])
     ph = paging.params_hash(inp, rerank="", embedding_model="m")
-    cursor = paging.encode(kind="s", run_id="run1", offset=2, params=ph, indexed_commit="a" * 40)
+    cursor = _fixture_search_cursor(inp, offset=2, commit="a" * 40)
     row = {"payload": _payload(6), "indexed_commit": "a" * 40, "created_at": None}
     repo, get_pool = _drive(monkeypatch, inp.model_copy(update={"cursor": cursor}), row)
 
     out = asyncio.run(h.handle_code_search(inp.model_copy(update={"cursor": cursor})))
 
-    assert get_pool.keys == [("o", "n", "cursor:s:run1")]  # one point read, identity-scoped
+    assert get_pool.keys == [("o", "n", paging.pool_key("s", _fixture_pool_id(inp, "run1")))]
     assert repo.key_reads == [[("src/f2.cpp", "c2"), ("src/f4.cpp", "c4")]]  # by full key
     assert [u.unit_id for u in out.results] == ["c2", "c4"]
     assert out.results[0].body == "body of c2" and out.results[0].score == 0.98
@@ -279,13 +297,28 @@ def test_page_two_is_a_point_read_with_zero_embedding_calls(
     assert out.as_of["page_commit"] == "a" * 40
     assert out.has_more and out.next_cursor
     nxt = paging.decode(out.next_cursor, kind="s", params=ph)
-    assert nxt["o"] == 5 and nxt["r"] == "run1"
+    assert nxt["o"] == 5 and nxt["r"] == _fixture_pool_id(inp, "run1")
+
+
+def test_a_pool_row_without_notes_serves_its_page_whole(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A pool row a previous build parked has no `degraded` key: its page is served and
+    names no note."""
+    from server.observability import degradations
+
+    inp = _inp(top_k=2)
+    cursor = _fixture_search_cursor(inp, offset=2)
+    payload = _payload(6)
+    assert "degraded" not in payload
+    _drive(monkeypatch, inp, {"payload": payload, "indexed_commit": "", "created_at": None})
+    degradations.begin()
+    out = asyncio.run(h.handle_code_search(inp.model_copy(update={"cursor": cursor})))
+    assert [u.unit_id for u in out.results] == ["c2", "c3"]
+    assert degradations.current() == []
 
 
 def test_last_page_has_no_cursor(monkeypatch: pytest.MonkeyPatch) -> None:
     inp = _inp(top_k=5)
-    ph = paging.params_hash(inp, rerank="", embedding_model="m")
-    cursor = paging.encode(kind="s", run_id="run1", offset=4, params=ph, indexed_commit="")
+    cursor = _fixture_search_cursor(inp, offset=4)
     row = {"payload": _payload(6), "indexed_commit": "", "created_at": None}
     _drive(monkeypatch, inp, row)
     out = asyncio.run(h.handle_code_search(inp.model_copy(update={"cursor": cursor})))
@@ -293,23 +326,46 @@ def test_last_page_has_no_cursor(monkeypatch: pytest.MonkeyPatch) -> None:
     assert not out.has_more and out.next_cursor == "" and "page_stale" not in out.as_of
 
 
-def test_page_plan_is_route_aware_and_honours_an_explicit_budget() -> None:
-    assert shared.page_plan(_inp(query="MergeTreeData::loadDataParts")).token_budget == 1200
-    assert shared.page_plan(_inp()).token_budget == 3000
+@pytest.mark.parametrize("budget,top_k", [(300, 5), (500, 10)])
+@pytest.mark.parametrize("use_default", [False, True])
+def test_small_page_budget_keeps_results_before_optional_annotations(
+    monkeypatch: pytest.MonkeyPatch, budget: int, top_k: int, use_default: bool
+) -> None:
+    monkeypatch.setattr(settings, "code_risk_annotations", True)
+    monkeypatch.setattr(settings, "code_search_token_budget", budget if use_default else 0)
+    inp = _inp(top_k=top_k, token_budget=None if use_default else budget)
+    cursor = _fixture_search_cursor(inp, offset=1)
+    row = {"payload": _payload(12), "indexed_commit": "", "created_at": None}
+    _drive(monkeypatch, inp, row)
+    out = asyncio.run(h.handle_code_search(inp.model_copy(update={"cursor": cursor})))
+    assert out.results and not out.abstain
+    assert out.tokens_returned <= budget
+
+
+@pytest.mark.parametrize("default", [0, 2400])
+def test_page_plan_uses_the_deployment_budget_and_honours_the_request(
+    monkeypatch: pytest.MonkeyPatch, default: int
+) -> None:
+    monkeypatch.setattr(settings, "code_search_token_budget", default)
+    assert shared.page_plan(_inp(query="MergeTreeData::loadDataParts")).token_budget == default
+    assert shared.page_plan(_inp()).token_budget == default
     assert shared.page_plan(_inp(query="MergeTreeData::loadDataParts", token_budget=500)) == (
         shared.PagePlan(token_budget=500, bodies="auto", annotate=False, reserve=0)
     )
+    assert shared.page_plan(_inp(token_budget=0)).token_budget == 0
+    assert shared.page_plan(_inp(token_budget=20000)).token_budget == 20000
 
 
+@pytest.mark.parametrize("default", [0, 1400])
 def test_page_two_of_a_symbol_query_is_budgeted_as_page_one(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, default: int
 ) -> None:
-    """A symbol-shaped query that fell through to hybrid was budgeted at 1200 on page 1;
-    its continuation page fills bodies under the same budget."""
+    """A continuation uses the same deployment budget as the first page."""
     from server.code.domain import units as units_mod
 
+    monkeypatch.setattr(settings, "code_search_token_budget", default)
     inp = _inp(query="MergeTreeData::loadDataParts", top_k=2)
-    cursor = paging.encode(kind="s", run_id="run1", offset=2, params=_ph(inp), indexed_commit="")
+    cursor = _fixture_search_cursor(inp, offset=2)
     row = {"payload": _payload(6), "indexed_commit": "", "created_at": None}
     _drive(monkeypatch, inp, row)
     budgets: list[int] = []
@@ -321,7 +377,7 @@ def test_page_two_of_a_symbol_query_is_budgeted_as_page_one(
 
     monkeypatch.setattr(units_mod, "budget_units", spy)
     asyncio.run(h.handle_code_search(inp.model_copy(update={"cursor": cursor})))
-    assert budgets == [shared.page_plan(inp).token_budget] == [1200]
+    assert budgets == [shared.page_plan(inp).token_budget] == [default]
 
 
 def test_cursor_for_another_query_is_a_400(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -339,12 +395,144 @@ def test_cursor_for_another_query_is_a_400(monkeypatch: pytest.MonkeyPatch) -> N
         asyncio.run(h.handle_code_search(inp))
 
 
-def test_missing_pool_row_falls_back_to_a_disclosed_research(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"path_globs": ["other/**"]},
+        {"exclude_globs": ["src/**"]},
+        {"langs": ["go"]},
+        {"pattern": "other"},
+        {"regex": True},
+        {"case_sensitive": True},
+    ],
+)
+@pytest.mark.parametrize("state", ["live", "missing", "expired"])
+def test_search_cursor_rejects_changed_filters_before_pool_or_research(
+    monkeypatch: pytest.MonkeyPatch, changed: dict[str, Any], state: str
 ) -> None:
-    inp = _inp(top_k=2)
-    ph = paging.params_hash(inp, rerank="", embedding_model="m")
-    cursor = paging.encode(kind="s", run_id="gone", offset=2, params=ph, indexed_commit="")
+    clock = ManualClock(100)
+    monkeypatch.setattr(paging, "time", clock)
+    monkeypatch.setattr(settings, "code_search_memo_ttl_s", 60)
+    inp = _inp(path_globs=["src/**"], exclude_globs=["test/**"], langs=["cpp"], pattern="needle")
+    cursor = _issue_fixture_search_cursor(monkeypatch, inp)
+    clock.advance(61 if state == "expired" else 4)
+    row = {"payload": _payload(6), "indexed_commit": "", "created_at": None}
+    repo, get_pool = _drive(monkeypatch, inp, None if state == "missing" else row)
+
+    with pytest.raises(ValidationError, match="different search filters"):
+        asyncio.run(h.handle_code_search(inp.model_copy(update={"cursor": cursor, **changed})))
+    assert get_pool.keys == [] and repo.key_reads == []
+
+
+def _issue_fixture_search_cursor(monkeypatch: pytest.MonkeyPatch, inp: CodeSearchInput) -> str:
+    from server.code.app.search import CodeSearchResult
+
+    units = [CodeUnit(unit_id=f"c{i}", path=f"src/f{i}.cpp", score=1.0) for i in range(6)]
+    result = CodeSearchResult(units=units[:2], pool=units, route="hybrid")
+    monkeypatch.setattr(paging, "put_pool", lambda *args, **kw: None)
+    return h._issue_search_cursor(
+        inp,
+        "o",
+        "n",
+        result,
+        run_id="run1",
+        embedding_model="m",
+        indexed_commit="",
+        scope=shared._scope_of(inp),
+    )
+
+
+def test_search_cursor_continues_with_equivalent_filters(monkeypatch: pytest.MonkeyPatch) -> None:
+    inp = _inp(
+        path_globs=["src/**", "test/**"], exclude_globs=["generated/**"], langs=["python", "cpp"]
+    )
+    cursor = _issue_fixture_search_cursor(monkeypatch, inp)
+    row = {"payload": _payload(6), "indexed_commit": "", "created_at": None}
+    repo, get_pool = _drive(monkeypatch, inp, row)
+    continuation = inp.model_copy(
+        update={
+            "cursor": cursor,
+            "path_globs": ["test/**", " src/** ", "test/**"],
+            "exclude_globs": [" generated/** ", "generated/**"],
+            "langs": [" CPP ", ".PY"],
+            "regex": True,
+            "case_sensitive": True,
+            "top_k": 1,
+            "token_budget": 300,
+            "bodies": "none",
+            "exclude_unit_ids": ["c2"],
+        }
+    )
+    out = asyncio.run(h.handle_code_search(continuation))
+    assert [u.unit_id for u in out.results] == ["c3"]
+    assert out.results[0].elided and out.results[0].body == ""
+    assert out.as_of["page_offset"] == 2 and "page_fallback" not in out.as_of
+    assert get_pool.keys == [("o", "n", paging.pool_key("s", _fixture_pool_id(inp, "run1")))]
+    assert repo.key_reads == [[("src/f3.cpp", "c3")]] and _Embedder.calls == 0
+
+
+@pytest.mark.parametrize("state", ["legacy", "missing", "expired"])
+def test_search_cursor_research_preserves_verified_offset(
+    monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    from server.code.app import search as service
+
+    clock = ManualClock(100)
+    monkeypatch.setattr(paging, "time", clock)
+    monkeypatch.setattr(settings, "code_search_memo_ttl_s", 60)
+    inp = _inp(path_globs=["src/**"], pattern="needle", bodies="none")
+    cursor = (
+        paging.encode(kind="s", run_id="legacy", offset=2, params=_ph(inp), indexed_commit="")
+        if state == "legacy"
+        else _issue_fixture_search_cursor(monkeypatch, inp)
+    )
+    clock.advance(4 if state == "missing" else 61)
+    _, get_pool = _drive(monkeypatch, inp, None)
+    searched: list[SearchScope] = []
+
+    async def search(*args, top_k, scope, **kwargs):
+        searched.append(scope)
+        units = [CodeUnit(unit_id=f"c{i}", path=f"src/f{i}.cpp", score=1.0) for i in range(6)]
+        return service.CodeSearchResult(units=units[:top_k], pool=units, route="hybrid")
+
+    async def thresholds(*args):
+        return (0, 0, 0)
+
+    async def coverage_note(*args):
+        return "Index coverage note."
+
+    monkeypatch.setattr(h, "resolve_code_thresholds", thresholds)
+    monkeypatch.setattr(h, "embedding_coverage_note", coverage_note)
+    monkeypatch.setattr(h, "_search_embedder", lambda inp: (None, "m"))
+    monkeypatch.setattr(paging, "put_pool", lambda *args, **kw: None)
+    monkeypatch.setattr(service, "search", search)
+    out = asyncio.run(h.handle_code_search(inp.model_copy(update={"cursor": cursor})))
+    offset = 0 if state == "legacy" else 2
+    expected_fallback = {
+        "legacy": "search_scope_unrecorded",
+        "missing": "pool_not_found",
+        "expired": "expired",
+    }
+    assert out.as_of["page_offset"] == offset
+    assert out.as_of["page_fallback"] == expected_fallback[state]
+    assert [u.unit_id for u in out.results] == [f"c{offset}", f"c{offset + 1}"]
+    assert searched == [shared._scope_of(inp)]
+    assert len(get_pool.keys) == (1 if state == "missing" else 0)
+    assert out.note.startswith("Index coverage note.")
+    assert ("Pagination restarted" in out.note) is (state == "legacy")
+    assert out.next_cursor
+    reissued = paging.decode(out.next_cursor, kind="s", params=_ph(inp))
+    assert reissued["o"] == offset + 2
+    assert reissued["r"].endswith(f".{paging.search_scope_digest(shared._scope_of(inp))}")
+
+
+@pytest.mark.parametrize("budget", [None, 0, 3000, 20000])
+def test_missing_pool_row_falls_back_to_a_disclosed_research(
+    monkeypatch: pytest.MonkeyPatch, budget: int | None
+) -> None:
+    monkeypatch.setattr(settings, "code_search_token_budget", 0)
+    inp = _inp(top_k=2, token_budget=budget)
+    cursor = _fixture_search_cursor(inp, offset=2, run_id="gone")
     _drive(monkeypatch, inp, None)
     seen: list[CodeSearchInput] = []
 
@@ -352,7 +540,10 @@ def test_missing_pool_row_falls_back_to_a_disclosed_research(
         from server.code.api.models_search import CodeSearchOutput
 
         seen.append(fresh_inp)
-        units = [CodeUnit(unit_id=f"c{i}", path="p", score=1.0, body="b") for i in range(4)]
+        units = [
+            CodeUnit(unit_id=f"c{i}", path="p", score=1.0, body="b" * (10000 if i >= 2 else 1))
+            for i in range(4)
+        ]
         return CodeSearchOutput(
             results=units,
             route="hybrid",
@@ -368,8 +559,12 @@ def test_missing_pool_row_falls_back_to_a_disclosed_research(
         )
     )
     assert seen[0].cursor == "" and seen[0].top_k == 4 and seen[0].fresh is True
-    assert seen[0].token_budget == 6000  # scaled with the depth
+    assert seen[0].token_budget == (budget or 0) * 2  # scaled with the depth
     assert [u.unit_id for u in out.results] == ["c2", "c3"]
+    if budget:
+        assert out.tokens_returned <= budget
+    else:
+        assert all(u.body and not u.elided for u in out.results)
     assert out.route == "hybrid+page_fallback"
     assert out.as_of["page_fallback"] == "pool_not_found" and out.as_of["page_offset"] == 2
     assert out.next_cursor == "n"
@@ -387,10 +582,11 @@ def test_issue_skips_abstain_symbol_routes_and_exhausted_pools(
     units = [CodeUnit(unit_id=f"c{i}", path=f"p{i}", score=1.0, body="b") for i in range(6)]
     res = CodeSearchResult(units=units[:2], pool=units, route="hybrid")
     inp = _inp(top_k=2)
+    scope = shared._scope_of(inp)
     c = h._issue_search_cursor(
-        inp, "o", "n", res, run_id="r", embedding_model="m", indexed_commit="a" * 40
+        inp, "o", "n", res, run_id="r", embedding_model="m", indexed_commit="a" * 40, scope=scope
     )
-    assert c and puts[0][0] == "cursor:s:r"
+    assert c and puts[0][0] == paging.pool_key("s", _fixture_pool_id(inp, "r"))
     assert [e["id"] for e in puts[0][1]["pool"]] == [f"c{i}" for i in range(6)]
     assert all("body" not in e for e in puts[0][1]["pool"])  # ids and headers, never bodies
     f = paging.decode(
@@ -409,6 +605,7 @@ def test_issue_skips_abstain_symbol_routes_and_exhausted_pools(
             run_id="r",
             embedding_model="m",
             indexed_commit="",
+            scope=scope,
         )
         == ""
     )
@@ -421,6 +618,7 @@ def test_issue_skips_abstain_symbol_routes_and_exhausted_pools(
             run_id="r",
             embedding_model="m",
             indexed_commit="",
+            scope=scope,
         )
         == ""
     )
@@ -433,13 +631,14 @@ def test_issue_skips_abstain_symbol_routes_and_exhausted_pools(
             run_id="r",
             embedding_model="m",
             indexed_commit="",
+            scope=scope,
         )
         == ""
     )
     monkeypatch.setattr(settings, "code_search_cursor_enabled", False)
     assert (
         h._issue_search_cursor(
-            inp, "o", "n", res, run_id="r", embedding_model="m", indexed_commit=""
+            inp, "o", "n", res, run_id="r", embedding_model="m", indexed_commit="", scope=scope
         )
         == ""
     )
@@ -533,7 +732,144 @@ def test_grep_cursor_for_another_pattern_is_a_400(monkeypatch: pytest.MonkeyPatc
         asyncio.run(grep.handle_code_grep(CodeGrepInput(pattern="needle", cursor=c)))
 
 
-@pytest.mark.parametrize("line_mapping", [None, 0, 2])
+def test_grep_cursor_validates_saved_path_filters(monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _GrepRepo([_chunk("src/main.py", 3)])
+    monkeypatch.setattr(grep, "CodeRepo", lambda: repo)
+    pools: dict[str, dict[str, Any]] = {}
+    monkeypatch.setattr(
+        paging, "put_pool", lambda org, ns, key, payload, **kw: pools.update({key: payload})
+    )
+
+    async def _get_pool(org, ns, key):
+        return {"payload": pools[key], "indexed_commit": "", "created_at": None}
+
+    async def _as_of(*args):
+        return {}
+
+    monkeypatch.setattr(paging, "get_pool", _get_pool)
+    monkeypatch.setattr(grep, "index_as_of", _as_of)
+    initial = CodeGrepInput(
+        pattern="needle", limit=1, include_body=False, path_globs=["src/*.py", "other/**"]
+    )
+    first = asyncio.run(grep.handle_code_grep(initial))
+    assert first.next_cursor
+    params = grep._grep_params_hash(initial)
+    fields = paging.decode(first.next_cursor, kind="g", params=params)
+    trace_id, _, scope_digest = fields["r"].partition(".")
+    assert trace_id == first.trace_run_id and len(scope_digest) == 64
+    same_scope = initial.model_copy(
+        update={"cursor": first.next_cursor, "path_globs": ["other/**", "src/*.py"], "limit": 2}
+    )
+    page = asyncio.run(grep.handle_code_grep(same_scope))
+    assert [hit["line"] for hit in page.matches] == [2, 3]
+    assert page.as_of["page_offset"] == 1
+    for filters in (
+        {"path_globs": ["other/**"]},
+        {"path_globs": []},
+        {"exclude_globs": ["src/main.py"]},
+        {"langs": ["go"]},
+    ):
+        changed = initial.model_copy(update={"cursor": first.next_cursor, **filters})
+        with pytest.raises(ValidationError, match="different path filters"):
+            asyncio.run(grep.handle_code_grep(changed))
+
+    # An old pool identifier cannot prove the scope that made its offset meaningful.
+    legacy = paging.encode(kind="g", run_id=trace_id, offset=1, params=params, indexed_commit="")
+    for filters in (initial.path_globs, []):
+        request = same_scope.model_copy(update={"cursor": legacy, "path_globs": filters})
+        restarted = asyncio.run(grep.handle_code_grep(request))
+        assert [hit["line"] for hit in restarted.matches] == [1, 2]
+        assert restarted.as_of["page_offset"] == 0
+        assert restarted.as_of["page_fallback"] == "path_scope_unrecorded"
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_grep_cursor_rerun_keeps_the_exact_path(
+    monkeypatch: pytest.MonkeyPatch, expired: bool
+) -> None:
+    path = "src/main.py"
+
+    class _ExactRepo(_GrepRepo):
+        async def grep_chunks(self, org, ns, pattern, **kw):
+            assert kw["scope"].exact_path == path
+            return self._chunks
+
+    async def _as_of(*args):
+        return {}
+
+    async def _no_pool(*args):
+        return None
+
+    repo = _ExactRepo([_chunk(path, 3)])
+    monkeypatch.setattr(grep, "CodeRepo", lambda: repo)
+    monkeypatch.setattr(grep, "index_as_of", _as_of)
+    monkeypatch.setattr(grep, "_read_pool_settling", _no_pool)
+    monkeypatch.setattr(paging, "put_pool", lambda *args, **kw: None)
+    monkeypatch.setattr(paging, "expired", lambda fields: expired)
+    initial = CodeGrepInput(pattern="needle", limit=1, include_body=False, path_prefix=path)
+    first = asyncio.run(grep.handle_code_grep(initial, exact_path=path))
+    assert first.next_cursor
+    followup = initial.model_copy(update={"cursor": first.next_cursor})
+    with pytest.raises(ValidationError, match="different path filters"):
+        asyncio.run(grep.handle_code_grep(followup))
+    second = asyncio.run(grep.handle_code_grep(followup, exact_path=path))
+    assert [(hit["path"], hit["line"]) for hit in second.matches] == [(path, 2)]
+    assert second.as_of["page_fallback"] == ("expired" if expired else "pool_not_found")
+
+
+@pytest.mark.parametrize("related_fails", [False, True])
+def test_grep_cursor_retains_exact_evidence_after_optional_scan(
+    monkeypatch: pytest.MonkeyPatch, related_fails: bool
+) -> None:
+    old_commit = "a" * 40
+    old_text = "label = consume(obj.attr, 1)"
+    exact = [
+        {**_chunk("a.py", 1), "content": "label = 1", "indexed_commit": old_commit},
+        {**_chunk("b.py", 1), "content": old_text, "indexed_commit": old_commit},
+    ]
+
+    class _RelatedRepo(_GrepRepo):
+        async def grep_chunks(self, org, ns, pattern, **kw):
+            if isinstance(pattern, list):
+                return exact
+            if related_fails:
+                raise RuntimeError("related scan unavailable")
+            return [
+                {**exact[1], "content": "label = consume(obj.attr, 2)", "indexed_commit": "b" * 40}
+            ]
+
+    async def _as_of(*args):
+        return {}
+
+    monkeypatch.setattr(grep, "CodeRepo", lambda: _RelatedRepo(exact))
+    monkeypatch.setattr(grep, "index_as_of", _as_of)
+    puts: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        paging, "put_pool", lambda org, ns, key, payload, **kw: puts.append(payload)
+    )
+
+    async def _get_pool(*args):
+        return {"payload": puts[0], "indexed_commit": "", "created_at": None}
+
+    monkeypatch.setattr(paging, "get_pool", _get_pool)
+    request = CodeGrepInput(
+        pattern=["consume(obj.attr", "label"], related_on_prefix=True, include_body=False, limit=1
+    )
+    first = asyncio.run(grep.handle_code_grep(request))
+    assert first.next_cursor and first.partial
+    assert first.related is None or not first.related.matches
+    assert puts[0]["match_commits"] == [old_commit, old_commit]
+    second = asyncio.run(
+        grep.handle_code_grep(request.model_copy(update={"cursor": first.next_cursor}))
+    )
+    assert not second.partial and second.related is None
+    assert [hit["text"] for hit in second.matches] == [old_text]
+
+
+@pytest.mark.parametrize(
+    "line_mapping",
+    [None, 0, grep._GREP_LINE_MAPPING_VERSION - 1, grep._GREP_LINE_MAPPING_VERSION + 1],
+)
 def test_grep_reruns_pools_without_the_current_source_mapping(
     monkeypatch: pytest.MonkeyPatch,
     line_mapping: int | None,
@@ -558,8 +894,17 @@ def test_grep_reruns_pools_without_the_current_source_mapping(
         return {"payload": payload, "indexed_commit": "", "created_at": None}
 
     monkeypatch.setattr(paging, "get_pool", _get_pool)
-    cursor = paging.encode(
-        kind="g", run_id="old", offset=1, params=grep._grep_params_hash(inp), indexed_commit=""
+    cursor = grep._issue_grep_cursor(
+        inp,
+        "o",
+        "n",
+        payload["matches"],
+        served=1,
+        run_id="old",
+        chunks_matched=1,
+        truncated=False,
+        match_commits={},
+        scope=SearchScope(),
     )
     out = asyncio.run(grep.handle_code_grep(inp.model_copy(update={"cursor": cursor})))
     assert [hit["line"] for hit in out.matches] == [11, 12]

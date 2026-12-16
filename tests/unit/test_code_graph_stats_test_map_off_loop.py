@@ -74,6 +74,9 @@ class _Repo:
     async def live_file_hashes(self, org: str, ns: str) -> dict[str, str]:
         return dict(_FILES)
 
+    async def live_test_pairs(self, org: str, ns: str, method: str) -> set[tuple[str, str]]:
+        return set()
+
     async def insert_rows(self, table: str, rows: list[dict[str, Any]]) -> None:
         if table == "code_test_map":
             self.test_map.extend(rows)
@@ -112,6 +115,6 @@ def test_the_leg_pairs_off_the_event_loop(monkeypatch: pytest.MonkeyPatch) -> No
         "server.embedding.embedder.get_embedder", lambda: SimpleNamespace(model_name="m")
     )
     result = w.CodeGraphStatsResult()
-    asyncio.run(w._run_repo("o", "n", result))
+    asyncio.run(w._run_repo(SimpleNamespace(org="o", namespace="n", git_dir=""), result))
     assert on_loop == [], "the stem pairing ran on the event loop"
     assert len(repo.test_map) == len(_reference(set(_FILES))) == result.test_map_rows

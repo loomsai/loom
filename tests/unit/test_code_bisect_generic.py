@@ -31,16 +31,16 @@ NOW = datetime(2026, 9, 25, 12, 0, 0)
     ],
 )
 def test_relative_times_resolve_against_the_request(text: str, back: timedelta) -> None:
-    assert time_window._parse_when(text, now=NOW) == NOW - back
+    assert time_window.parse_when(text, now=NOW) == NOW - back
 
 
 def test_absolute_times_still_read_and_nonsense_names_the_forms() -> None:
-    assert time_window._parse_when("2026-09-15T14:07:00Z", now=NOW) == datetime(2026, 9, 15, 14, 7)
-    assert time_window._parse_when("", now=NOW) is None
+    assert time_window.parse_when("2026-09-15T14:07:00Z", now=NOW) == datetime(2026, 9, 15, 14, 7)
+    assert time_window.parse_when("", now=NOW) is None
     from server.core.errors import ValidationError
 
     with pytest.raises(ValidationError, match="7 days ago"):
-        time_window._parse_when("around lunch", now=NOW)
+        time_window.parse_when("around lunch", now=NOW)
 
 
 def test_any_development_branch_reproduces_on_head() -> None:
@@ -125,7 +125,11 @@ async def test_the_history_read_matches_paths_and_directories(monkeypatch) -> No
     import server.core.ch as ch
 
     monkeypatch.setattr(ch, "get_client", lambda: _Ch())
-    monkeypatch.setattr(repos, "repo_for_namespace", lambda org, ns: SimpleNamespace(repo="Acme/w"))
+    monkeypatch.setattr(
+        repos,
+        "repo_for_namespace",
+        lambda org, ns: SimpleNamespace(repo="Acme/w", git_remote="", pr_source="github"),
+    )
     out = await bisect_scan._code_history_rows("o", "code-x", _plan(dirs=["src/Parsers"]), limit=10)
     assert seen["dirs"] == ["src/Parsers/"] and seen["before"] - seen["after"] == timedelta(days=90)
     assert out[0]["matched_paths"] == ["src/Parsers/a.cpp"]

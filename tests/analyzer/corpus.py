@@ -163,7 +163,11 @@ class RecordingCH:
         return [r if isinstance(r, _Row) else _Row(r) for r in self._rows(sql, params)]
 
     async def query_all(
-        self, sql: str, params: dict[str, Any] | None = None
+        self,
+        sql: str,
+        params: dict[str, Any] | None = None,
+        *,
+        settings: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         p = dict(params or {})
         self.calls.append(("query_all", sql, p))
@@ -292,11 +296,13 @@ def _drop_read_caches() -> None:
     from server.auth import aliases
     from server.identity.app import namespace_classification, namespace_kinds, namespace_visibility
     from server.insights.app import agents
+    from server.knowledge.app import copy_freshness
     from server.memory.app import (
         embedder_calibration,
         facts,
         namespace_health,
         namespace_retrieval_defaults,
+        scan_ceiling,
     )
     from server.memory.app.retrieval import key_axis
 
@@ -310,6 +316,8 @@ def _drop_read_caches() -> None:
     facts.reset_traverse_cache()
     aliases._CACHE.clear()
     key_axis._KEY_AXIS_AUTO.clear()
+    copy_freshness.reset()
+    scan_ceiling.reset()
 
 
 async def run_case(case: Case) -> CaseRun:
@@ -421,9 +429,13 @@ async def render_all(cases: Sequence[Case] | None = None) -> tuple[list[CaseRun]
     # for the render too: a `.env` that turns it off would otherwise move
     # every vector-ranked shape (142 of them) between the CLI and CI. A case
     # that enumerates the flag as an axis still renders both forms.
+    # `auth_required` is pinned off, the value of the CI step that checks
+    # `shapes.txt`: handlers read it at call time and send other statements
+    # with sign-in on, so the file would otherwise depend on the environment.
     set_quantized_codes_supported(True)
     patch_parts.reset()
-    with _flushers_held(), _settings_applied({"vector_search_quantized_codes": True}):
+    pinned = {"vector_search_quantized_codes": True, "auth_required": False}
+    with _flushers_held(), _settings_applied(pinned):
         try:
             runs = [await run_case(c) for c in (cases or all_cases())]
         finally:
@@ -910,7 +922,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(
                 f"WARNING: {target_label()} lacks {len(pending)} migration(s) ({pending[0]} … {pending[-1]}); "
                 "rejections naming their tables or columns are the target, not the statement — "
-                "python -m server.core.schema.migrate"
+                "python -m server.cli migrate"
             )
         verdicts = check(shapes, client)
     if args.write:

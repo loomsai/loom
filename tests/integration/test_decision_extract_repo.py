@@ -130,7 +130,7 @@ async def _extract(person: str, into: str) -> Any:
 
 async def _for_file(namespace: str, tags: list[str], extra: list[str], auth: Any) -> list[Any]:
     """memory.for_file with the plugin hook's body (`forFileBody`): the person's namespace
-    and tags, the repository's trunk as the extra namespace, under `auth`."""
+    and the repository's tag, the repository's trunk as the extra namespace, under `auth`."""
     from server.auth.context import set_current_auth
     from server.memory.api.models_for_file import MemoryForFileInput
     from server.memory.app.for_file import handle_memory_for_file
@@ -181,12 +181,13 @@ async def _assert_written(hit: Any, person: str) -> None:
 async def test_into_source_serves_the_decision_in_the_documents_namespace(env) -> None:
     trunk, person, tag = env
     await _extract(person, "source")
-    hook_tags = ["project:widgets", tag]
+    hook_tags = [tag]
     (hit,) = await _for_file(person, hook_tags, [trunk], _auth(person))
     assert hit.namespace == person and tag in hit.tags
     await _assert_written(hit, person)
-    # A session in another repository (another tag) is not served it.
-    assert await _for_file(person, ["project:other", "repo:0000000000"], [], _auth(person)) == []
+    # A session in another repository is not served it, whatever its checkout's folder is
+    # called: the hook asks by the repository's tag alone.
+    assert await _for_file(person, ["repo:0000000000"], [], _auth(person)) == []
     # Nor is a repository reader working from their own namespace: the row is the person's.
     reader = f"reader-{person}"
     assert await _for_file(reader, hook_tags, [trunk], _auth(reader, trunk)) == []
@@ -196,7 +197,7 @@ async def test_into_repo_serves_the_decision_to_repository_readers_only(env) -> 
     trunk, person, tag = env
     await _extract(person, "repo")
     reader = f"reader-{person}"
-    hook_tags = ["project:widgets", tag]
+    hook_tags = [tag]
     (hit,) = await _for_file(reader, hook_tags, [trunk], _auth(reader, trunk))
     assert hit.namespace == trunk and tag not in hit.tags
     await _assert_written(hit, person)

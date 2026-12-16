@@ -1,3 +1,9 @@
+---
+description: Export saved AI agent memory as readable Markdown. Preview an import into another Loom namespace and verify the copied fact and its provenance.
+seo:
+  title: Export agent memory as Markdown
+---
+
 # OKF bundles
 
 A namespace can be rendered as an OKF (Open Knowledge Format) v0.2 bundle: one Markdown
@@ -16,8 +22,10 @@ loom okf-lint ./knowledge                                 # offline check: exit 
 loom import-okf ./knowledge --namespace <ns> --dry-run    # plan the write-back
 ```
 
-All three take `--server-url`, `--token` (default `$LOOM_API_KEY`, then
-`~/.loom/token`) and `--org` (default: the token's `org` claim); `okf-lint` needs none of
+All three take `--server-url`, `--token` and `--org` (default: the token's `org` claim).
+The server and the token come from the flags, the environment, the session `loom login`
+stored or a saved token, in the
+[client commands' order](../../reference/cli.md#where-it-runs); `okf-lint` needs none of
 them. Every flag is in the [CLI reference](../../reference/cli.md).
 
 ## Export
@@ -92,6 +100,17 @@ recomputes it: take the concept files only, sort them by bundle-relative path, a
 file's SHA-256 hex digest with no separator, and SHA-256 that string. A mismatch is the
 `drift` warning, naming how many concept files the tree holds against what the index says.
 
+### Check a bundle from another tool
+
+Read `okf_version` in the root `index.md`. Loom exports v0.2. To check format
+conformance, follow the rules for the declared version, such as the
+[OKF v0.3 specification](https://github.com/open-knowledge-format/open-knowledge-format/blob/527e81aff55992be21507e97004286789126f88c/SPEC.md).
+
+`loom okf-lint` checks for a version declaration and the fields Loom needs. A
+Markdown concept can conform to its format and still raise `required_keys` if it
+lacks `loom.memory_key` or `loom.memory_type`. Map the concepts you intend to
+import to stable keys and memory types, then [preview the import in an empty test namespace](#test-agent-memory-portability).
+
 ## Import
 
 `loom import-okf DIR --namespace NS` lints first and refuses a bundle with critical
@@ -111,6 +130,10 @@ edge the second time, except a concept with `sources:`, which is written on ever
 because the reads the import makes do not return its source, and a concept the target
 merges into another key, which is sent again on every run and reinforces that row (counted
 as merged). The last line counts the target rows written, unchanged, merged and failed.
+A concept the target refuses because a
+[required regression suite](../../architecture/regression-suites.md#a-batch-write) covers
+its key prints its path, the suite and the content hash to record results under; it is
+counted as failed, and the last line adds how many were "refused by a required suite".
 
 `source_trace` is `okf:<path inside the bundle>`, so where the bundle sits on disk does
 not change it: each run can export to a fresh directory.
@@ -149,6 +172,82 @@ schedule.
 
 `--verify` never forges an attestation. The server decides the actor from the token; the
 bundle's original verifier is recorded in the memory's tags for provenance.
+
+## Test agent memory portability
+
+Use two empty test namespaces to check whether a saved decision can travel to another
+Loom. The namespaces can be on the same deployment for this test. Save a synthetic
+fact under the key `example/review-rule` in the source, using the
+[HTTP write example](../../getting-started/quickstart.md#4-first-memory-over-http).
+Choose a value you can check exactly. Leave the destination empty.
+
+Set `SOURCE_URL` and `TARGET_URL` to the server URLs. Set `SOURCE_NAMESPACE` and
+`TARGET_NAMESPACE` to the respective namespace names. Use a source viewer token
+(`SOURCE_VIEWER`) and a target writer token (`TARGET_WRITER`) with
+[access to their respective namespaces](../../guides/tokens-and-grants.md).
+
+```bash
+bundle=$(mktemp -d)
+LOOM_API_KEY="$SOURCE_VIEWER" loom export-okf --server-url "$SOURCE_URL" \
+  --namespace "$SOURCE_NAMESPACE" --no-evidence --out "$bundle"
+loom okf-lint "$bundle"
+LOOM_API_KEY="$TARGET_WRITER" loom import-okf "$bundle" --server-url "$TARGET_URL" \
+  --namespace "$TARGET_NAMESPACE" --agent portability-check --no-evidence --dry-run
+```
+
+Open the concept Markdown in the bundle and check the key and value without a Loom
+connection. The preview should report one row to write. Check that the key is still
+absent on the destination. Then run the import command again without `--dry-run`.
+
+Use [`memory.get`](../../reference/operations/memory.md#memoryget) on the destination
+with the same key and `agent: portability-check`. Compare the returned value and check
+that its `source_trace` begins with `okf:` and its `actor` identifies the importing
+token's subject. Record the key, value and import result with your evaluation.
+
+The bundle carries the saved concept. This exercise skips raw chunks and session
+digests with `--no-evidence`. A bundle does not carry the source's grants, full version
+history or document originals. Use the [backup and recovery plan](../../operations/backup-and-recovery.md)
+to rehearse recovery of a deployment.
+
+## Review memory in pull requests
+
+Export the namespace into a directory in the repository that should review it. The
+export is read-only. A later export overwrites concept files whose text changed and
+leaves an unchanged file alone, so the pull request diff is the memory that changed.
+It does not remove the file of a key that left the namespace. Delete that file in the
+branch when the review should show the deletion. See [Import](#import).
+
+```console
+$ loom export-okf --namespace local --out memory-bundle
+```
+
+A concept file has YAML frontmatter (`type`, `loom.memory_key`) and the fact as the
+body. Edit or delete files in the branch, then import. A dry run writes nothing.
+`--no-evidence` skips raw chunks and session digests. The first import of one such
+bundle wrote every row; the next dry run wrote none:
+
+```console
+$ loom import-okf memory-bundle --namespace local --no-evidence
+8 rows from the bundle into namespace local: 8 written, 0 unchanged, 0 failed (0 flagged conflicted, 0 awaiting a conflict verdict, 0 re-attested as caller), 0 typed edges linked (0 unchanged)
+$ loom import-okf memory-bundle --namespace local --dry-run --no-evidence
+dry run: 0 of 8 rows (8 unchanged), 0 raw chunks and 0 session digests would be written to namespace local, 0 typed edges would be linked (0 unchanged)
+```
+
+`--prune` deletes rows an earlier import with the same `--agent` wrote whose key has
+left the bundle. It needs `--agent`, and a bundle whose root index is not marked
+complete is written and not pruned. The flag table is in
+[Import](#import). Run the bundle's lint in CI so a pull request fails when a concept
+file breaks the rules. The workflow is in [CI gate](#ci-gate).
+
+A row with `sensitivity` `high`, and a row whose sensitivity the export could not
+read, stays in the database. The export names the count:
+
+```text
+1 row(s) with sensitivity=high, or no known sensitivity, stayed in the database (--include-high exports them)
+```
+
+`--include-high` puts those rows in the bundle. Leave it off for a repository more
+people can read than the namespace's grants.
 
 ## CI gate
 

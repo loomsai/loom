@@ -42,7 +42,6 @@ async def admin_agent(control_plane_url: str, mint_test_token):
         namespace=ns,
         agent="platform-admin",
         base_url=control_plane_url,
-        timeout_s=60.0,
         api_key=tok,
     ) as a:
         yield a

@@ -43,18 +43,36 @@ import asyncio
 import json
 import logging
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 from server.code.domain.extract.edges_treesitter import (
     REPO_WIDE_CONFIDENCE,
     candidates_for_call,
 )
+from server.code.domain.extract.py_member_reads import READ_DEPENDENCY
+from server.code.domain.extract.treesitter import file_symbol_id
 from server.code.store.index import CodeRepo, build_row
+from server.core import leases
+from server.core.ch import own_write_reads
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Callable, Mapping
+
+    from server.code.app.index.denylist import Denylist
 
 logger = logging.getLogger("loom.code_index.dependents")
 
 PENDING_KEY = "dependents_pending"
+# The reconcile's record of the symbols its writers are about to change (path ->
+# `[name, symbol_id]` pairs as they were before the write), kept until the dependents
+# step over them has run. Once a write lands its path is no longer stale, so this record
+# is all that tells the next reconcile the step is still owed. It has its own row: the
+# queue's writers, this build's and the previous one's, rewrite `PENDING_KEY` whole from
+# what they read before they worked.
+OWED_KEY = "dependents_owed"
 
 
 @dataclass
@@ -84,6 +102,12 @@ class CommitDelta:
     def empty(self) -> bool:
         return not (self.names_added or self.names_removed or self.symbols_tombstoned)
 
+    @property
+    def python_binding_files(self) -> list[str]:
+        return [
+            file_symbol_id(p) for p in sorted(self.touched_paths) if p.endswith((".py", ".pyi"))
+        ]
+
 
 @dataclass
 class ClosureRepairResult:
@@ -102,6 +126,7 @@ class DependentsResult:
     reingested: int = 0
     skipped: int = 0  # not at this commit / not indexable
     queued: int = 0  # overflow written to dependents_pending this commit
+    enqueued: bool = False  # the overflow was merged into the queue; pending_total is its size
     pending_total: int = 0  # size of the queue after this commit
     dropped: int = 0  # overflow beyond code_ingest_dependents_pending_max
     edges_new: int = 0
@@ -110,6 +135,7 @@ class DependentsResult:
     misses_tombstoned: int = 0
     misses_refreshed: int = 0  # verdict rewritten under the same site key
     errors: int = 0
+    retry_paths: list[str] = field(default_factory=list)
     by_source: dict[str, int] = field(default_factory=dict)  # a/b/d -> paths
     ms: int = 0
 
@@ -212,6 +238,68 @@ async def write_pending(
     )
 
 
+async def read_owed(repo: Any, org: str, ns: str) -> dict[str, Any]:
+    """The reconcile's record of owed dependents (`OWED_KEY`): path -> the
+    `[name, symbol_id]` pairs it had before the write the step is owed for."""
+    return owed_in(await repo.all_state(org, ns))
+
+
+def owed_in(state: Mapping[str, Any]) -> dict[str, Any]:
+    """The owed-dependents record in a namespace's state rows (`all_state`)."""
+    row = state.get(OWED_KEY) or {}
+    try:
+        detail = json.loads(str(row.get("detail") or "{}"))
+    except ValueError:
+        detail = {}
+    return dict(detail.get("paths") or {})
+
+
+async def owe(repo: Any, org: str, ns: str, owed: Mapping[str, Any]) -> None:
+    """Add `owed` to the reconcile's record (`OWED_KEY`). A path the row already owes
+    keeps the record it has, which is older (a reconcile left it behind, or another one
+    is running past a stale lease)."""
+    await _rewrite_owed(repo, org, ns, lambda record: {**owed, **record})
+
+
+async def settle_owed(repo: Any, org: str, ns: str, resolved: Mapping[str, Any]) -> None:
+    """Drop from the record the paths whose dependents step has run over `resolved`. A
+    path the row owes under another record stays for the reconcile that wrote it."""
+    await _rewrite_owed(
+        repo,
+        org,
+        ns,
+        lambda record: {p: keys for p, keys in record.items() if resolved.get(p) != keys},
+    )
+
+
+@asynccontextmanager
+async def _owed_claim(org: str, ns: str) -> AsyncIterator[None]:
+    """The record's writers, one at a time in every process (the worker's reconcile,
+    `loom code reconcile --heal`): each rewrites the row from what it read, so two that
+    read it together would each drop the other's paths."""
+    name = f"code.dependents_owed/{quote(org, safe='')}/{quote(ns, safe='')}"
+    async with leases.holding(name, ttl_s=30, wait_s=10) as held:
+        if not held:
+            raise leases.LeaseBusy(name)
+        yield
+
+
+async def _rewrite_owed(
+    repo: Any, org: str, ns: str, change: Callable[[dict[str, Any]], dict[str, Any]]
+) -> None:
+    async with _owed_claim(org, ns):
+        with own_write_reads():  # the previous holder's row may sit on another replica
+            current = await read_owed(repo, org, ns)
+        record = change(current)
+        await repo.rewrite_state(
+            org,
+            ns,
+            OWED_KEY,
+            str(len(record)),
+            detail=json.dumps({"at": int(time.time()), "paths": record}),
+        )
+
+
 async def enqueue_pending(
     repo: Any, org: str, ns: str, overflow: list[str], *, head: str, pending_max: int
 ) -> tuple[int, int, int]:
@@ -248,6 +336,8 @@ async def reextract_paths(
     show_file: Any,
     ingest_file: Any,
     embedding_model: str,
+    stop_after: float | None = None,
+    denylist: Denylist | None = None,
 ) -> DependentsResult:
     """ingest_file(edges_only=True) for each path at `commit_sha`. A path
     absent at that commit (deleted later in the same window) is skipped;
@@ -260,6 +350,9 @@ async def reextract_paths(
 
     size = round_size()
     for batch in rounds(list(paths), size):
+        if stop_after is not None and time.monotonic() >= stop_after:
+            out.retry_paths.extend(batch)
+            continue
         # A batch's per-path reads (edges, declined sites, guards, the call names) from
         # one statement each, like a commit's round, and its rows one INSERT per table.
         # Dependents write no symbols, so the prefetched name table holds for the whole
@@ -267,7 +360,7 @@ async def reextract_paths(
         reads = RoundReads(repo, org, ns) if size > 0 else repo
         sources = await _batch_sources(batch, git_dir, commit_sha, show_file, out)
         if size > 0:
-            await reads.prefetch(sources)
+            await reads.prefetch(sources, denylist)
         try:
             await asyncio.gather(
                 *(
@@ -282,6 +375,8 @@ async def reextract_paths(
                         commit_sha=commit_sha,
                         embedding_model=embedding_model,
                         ingest_file=ingest_file,
+                        stop_after=stop_after,
+                        denylist=denylist,
                     )
                     for path in batch
                     if path in sources
@@ -336,10 +431,19 @@ async def _reextract_one(
     commit_sha: str,
     embedding_model: str,
     ingest_file: Any,
+    stop_after: float | None,
+    denylist: Denylist | None,
 ) -> None:
     parsed = getattr(repo, "parsed", None)
-    extra = {"parsed": parsed[path]} if isinstance(parsed, dict) and path in parsed else {}
+    extra: dict[str, Any] = (
+        {"parsed": parsed[path]} if isinstance(parsed, dict) and path in parsed else {}
+    )
+    if denylist is not None:
+        extra["denylist"] = denylist
     async with sem:
+        if stop_after is not None and time.monotonic() >= stop_after:
+            out.retry_paths.append(path)
+            return
         try:
             stats = await ingest_file(
                 repo,
@@ -355,10 +459,15 @@ async def _reextract_one(
             )
         except Exception as e:  # noqa: BLE001 — per path
             out.errors += 1
+            out.retry_paths.append(path)
             logger.warning("dependents: %s failed: %s", path, e)
             return
         if getattr(stats, "skipped", False):
             out.skipped += 1
+            return
+        if getattr(stats, "error", ""):
+            out.errors += 1
+            out.retry_paths.append(path)
             return
         out.reingested += 1
         out.edges_new += int(getattr(stats, "edges_new", 0))
@@ -390,12 +499,15 @@ async def run_for_commit(
     pending_max: int,
     closure_max_names: int,
     closure_max_sites: int,
+    stop_after: float | None = None,
+    denylist: Denylist | None = None,
 ) -> tuple[ClosureRepairResult | None, DependentsResult | None]:
     """Closure repair first (it retires miss rows the dependents set would
     otherwise re-extract), then the bounded dependents re-extraction. Every
     read is a key read: misses by callee_name, edges by to_symbol_id,
     definitions by name."""
-    if delta.empty or not (dependents_enabled or closure_enabled):
+    binding_files = delta.python_binding_files if dependents_enabled else []
+    if (delta.empty and not binding_files) or not (dependents_enabled or closure_enabled):
         return None, None
 
     # the same per-commit cap on each side: a generated file that adds
@@ -473,7 +585,7 @@ async def run_for_commit(
         if (str(m["callee_name"]), str(m["path"]), int(m["line"]), str(m["from_symbol_id"]))
         not in resolved_keys
     ]
-    tomb_ids = sorted(delta.symbols_tombstoned)
+    tomb_ids = sorted(delta.symbols_tombstoned) + binding_files
     tomb_paths = (
         [
             str(r["path"])
@@ -481,7 +593,7 @@ async def run_for_commit(
                 org,
                 ns,
                 tomb_ids,
-                edge_kinds=["calls", "inherits", "fixture_use"],
+                edge_kinds=["calls", "inherits", "fixture_use", "reads", READ_DEPENDENCY],
             )
         ]
         if tomb_ids
@@ -521,10 +633,14 @@ async def run_for_commit(
         show_file=show_file,
         ingest_file=ingest_file,
         embedding_model=embedding_model,
+        stop_after=stop_after,
+        denylist=denylist,
     )
     deps.candidates = len(paths)
     deps.by_source = by_source
+    overflow.extend(deps.retry_paths)
     if overflow:
+        deps.enqueued = True
         deps.queued, deps.pending_total, deps.dropped = await enqueue_pending(
             repo,
             org,
@@ -556,14 +672,17 @@ async def drain_pending(
     show_file: Any,
     ingest_file: Any,
     embedding_model: str,
+    load_rules: Any = None,
+    stop_after: float | None = None,
 ) -> DrainResult:
     """Re-extract up to `budget` queued paths at `head` and write the rest
     back. Called by reconcile ahead of its stale-path heal, inside the
     heal's own per-pass budget."""
     paths, detail = await read_pending(repo, org, ns)
     out = DrainResult(remaining=len(paths))
-    if not paths or budget <= 0:
+    if not paths or budget <= 0 or (stop_after is not None and time.monotonic() >= stop_after):
         return out
+    denylist = await load_rules() if load_rules is not None else None
     now, rest = paths[:budget], paths[budget:]
     res = await reextract_paths(
         repo,
@@ -575,8 +694,11 @@ async def drain_pending(
         show_file=show_file,
         ingest_file=ingest_file,
         embedding_model=embedding_model,
+        stop_after=stop_after,
+        denylist=denylist,
     )
     out.files, out.skipped, out.errors = res.reingested, res.skipped, res.errors
+    rest.extend(sorted(res.retry_paths))
     out.remaining = len(rest)
     await write_pending(
         repo,

@@ -65,11 +65,16 @@ def new_nonce(*parts: str) -> str:
     return hmac.new(_fence_secret(), msg, hashlib.sha256).hexdigest()[:8]
 
 
+def fence_label(label: str) -> str:
+    """`label` reduced to the characters a fence marker keeps."""
+    return re.sub(r"[^\w.:/#@+-]", "_", str(label or "memory"))[:200]
+
+
 def fence(label: str, text: str, nonce: str) -> str:
     """`<<memory LABEL NONCE>>\\nTEXT\\n<</memory NONCE>>`. A body that
     happens to contain a marker is neutralised by the nonce, and the label
     keeps the `[memory_key]` citation the synthesizer is told to use."""
-    safe_label = re.sub(r"[^\w.:/#@+-]", "_", str(label or "memory"))[:200]
+    safe_label = fence_label(label)
     body = (text or "").replace(f"<</memory {nonce}>>", "<</memory _>>")
     return f"<<memory {safe_label} {nonce}>>\n{body}\n<</memory {nonce}>>"
 

@@ -4,6 +4,7 @@ import { TextField } from "@clickhouse/click-ui/TextField";
 import type { Identity } from "../api";
 import { lockMemory, rejectMemory, type LockMode } from "../api/memoryLifecycle";
 import { humanizeError } from "../lib/errorWords";
+import { REDACT_TITLE, redactIntro } from "../lib/pastTimeWords";
 import { toast } from "../components/Toast";
 import { Modal, ModalFooter } from "../components/ui/Modal";
 import { Alert, ChoiceGroup } from "../components/ui";
@@ -92,18 +93,20 @@ export function RedactVersionDialog({
   onClose,
 }: {
   memoryKey: string;
-  /** The version as the history names it (`v3`). */
+  /** The version as a sentence names it ("the version of" and its recorded time). */
   label: string;
   onSubmit: (reason: string) => Promise<void>;
   onClose: () => void;
 }) {
+  const [lead, rest] = redactIntro(label);
   return (
     <ReasonDialog
-      title={`Redact ${label}`}
+      title={REDACT_TITLE}
       intro={
         <>
-          The value of {label} of <span className="font-mono text-text">{memoryKey}</span> is scrubbed for good; the
-          version and its audit row stay.
+          {lead}
+          <span className="font-mono text-text">{memoryKey}</span>
+          {rest}
         </>
       }
       confirm="Redact"

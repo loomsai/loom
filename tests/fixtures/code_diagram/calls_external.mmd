@@ -1,0 +1,13 @@
+flowchart LR
+%% code.diagram calls at 1a2b3c4
+n1["hashlib.sha256"]
+n2["json.dumps"]
+n3["render_map (server/code/app/context.py:264)"]
+n4["put (server/core/ttl_cache.py:120)"]
+n3 -.->|"2 sites"| n1
+n3 -.-> n2
+n3 --> n4
+classDef touched fill:#fff3bf,stroke:#e8590c,stroke-width:2px,color:#212529
+classDef external fill:#e7f5ff,stroke:#1c7ed6,color:#212529
+class n3 touched
+class n1,n2 external

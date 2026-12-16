@@ -14,8 +14,13 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build:
+    name: Build the Langflow distributions
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -26,7 +31,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.12.19"
       - name: Validate package identity and publication tag
@@ -104,6 +109,7 @@ jobs:
           retention-days: 14
 
   install:
+    name: Test the installed Langflow extension (${{ matrix.sdk }})
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -118,7 +124,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.12.19"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -167,6 +173,7 @@ jobs:
           PY
 
   publish:
+    name: Publish the verified Langflow distributions
     if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: [build, install]
     runs-on: ubuntu-latest
@@ -176,7 +183,7 @@ jobs:
       url: https://pypi.org/p/lfx-loom
     permissions:
       contents: read
-      id-token: write
+      id-token: write # Authenticate trusted PyPI publication.
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:

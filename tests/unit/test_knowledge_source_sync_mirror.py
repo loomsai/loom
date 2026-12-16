@@ -17,14 +17,25 @@ import pytest
 from server.clients import gdrive
 from server.code.app.index.pass_budget import PassBudget
 from server.core.secrets_at_rest import seal
-from server.knowledge.app import mirrors, source_sync, source_sync_mirror
+from server.knowledge.app import mirrors, source_claims, source_sync, source_sync_mirror
 from server.knowledge.app import source_gdrive_items as gdrive_items
 from server.knowledge.domain import access_list
 from server.knowledge.domain.sources import MIRRORED_ACCESS, home, mirror_uri
 from server.knowledge.store import documents
 from server.knowledge.store import mirrors as mirror_store
 from server.settings import settings
-from tests.unit.test_knowledge_source_sync import DOCS, FOLDER, KEY, PDF, _detail, _file, _source
+from tests.unit.source_claims_fake import FakeLeases
+from tests.unit.source_claims_fake import claims as claims  # the fixture
+from tests.unit.test_knowledge_source_sync import (
+    DOCS,
+    FOLDER,
+    KEY,
+    MEET_EXPORT,
+    PDF,
+    _detail,
+    _file,
+    _source,
+)
 from tests.unit.test_knowledge_source_sync import world as world  # the fixture
 
 MIRROR = "acl-" + "a" * 24
@@ -101,6 +112,30 @@ def test_a_mirrored_file_lands_in_the_mirror_with_its_list(
     stored = access_list.from_json(world.docs[written.source_uri]["access_json"])
     assert stored.emails == ("ann@example.com",)
     assert mirror["listings"] == [(MIRROR, src.source_id, src.name)]
+
+
+def test_a_mirrored_meet_export_keeps_the_store_s_list_and_its_marker_turns(
+    world: Any, mirror: Any
+) -> None:
+    """Fails when the transcript branch writes a mirrored Meet export with another list
+    than the store gives it (`unread`, say) or without its time markers' turns."""
+    src = _mirrored()
+    world.files = [
+        _file("meet1", DOCS, "2026-01-01T00:00:00.000Z", permissions=READERS),
+        _file("doc1", DOCS, "2026-01-02T00:00:00.000Z", permissions=READERS),
+    ]
+    world.file_answers["meet1"] = httpx.Response(200, text=MEET_EXPORT)
+    _turn(world, src)
+    by_file = {inp.source_uri.split("/")[-2]: inp for inp, _ in world.upserts}
+    meet, doc = by_file["meet1"], by_file["doc1"]
+    assert meet.namespace == MIRROR and meet.metadata["ingested_format"] == "transcript"
+    access = world.docs[meet.source_uri]["access_json"]
+    assert access == world.docs[doc.source_uri]["access_json"]  # as the document branch writes
+    assert access_list.from_json(access).emails == ("ann@example.com",)
+    tm = world.turn_maps[meet.source_uri]
+    assert tm.time_precision == "marker"
+    assert [t.speaker for t in tm.turns] == ["Speaker A", "Speaker B"]
+    assert world.turn_maps[doc.source_uri] is None
 
 
 def test_a_file_listed_without_permissions_is_read_and_unread_when_the_store_will_not_say(
@@ -843,6 +878,24 @@ def test_a_copy_another_writer_holds_keeps_its_list_and_no_listing_row_lands(
     _turn(world, _mirrored())
     assert mirror["rewrites"] == [] and len(mirror["listings"]) == listings
     assert _own(world)["error"] == "permissions: a stored copy is not this source's to write"
+
+
+def test_a_copy_whose_claim_another_write_holds_keeps_its_list_for_the_next_turn(
+    world: Any, mirror: Any, claims: FakeLeases
+) -> None:
+    """Fails when a copy whose claim another write holds is reported as not this
+    source's, or a listing row lands for a list that was not written."""
+    world.files = [_file("doc1", DOCS, "2026-01-01T00:00:00.000Z", permissions=READERS)]
+    _turn(world, _mirrored())
+    [uri] = world.docs
+    claims.busy = {source_claims.claim_name(_mirrored().org, MIRROR, uri)}
+    world.files[0]["permissions"] = []
+    listings = len(mirror["listings"])
+    _turn(world, _mirrored())
+    assert mirror["rewrites"] == [] and len(mirror["listings"]) == listings
+    assert _own(world)["error"] == (
+        "permissions: another write held a stored copy; its list is written next turn"
+    )
 
 
 def test_a_source_removed_since_its_last_write_lands_no_listing_row(

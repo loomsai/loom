@@ -76,6 +76,18 @@ def test_generator_main_check_and_out(tmp_path: Path) -> None:
     assert not default.exists()
 
 
+def _no_code_hook(mod, monkeypatch: pytest.MonkeyPatch, src: Path, bundle: Path) -> None:
+    """A plugin with no code hook: its bundle is the manifest alone, already current."""
+    (src / ".claude-plugin").mkdir(parents=True)
+    (src / ".claude-plugin" / "plugin.json").write_text('{"version": "1.0.0"}')
+    monkeypatch.setattr(mod, "BUNDLE", bundle)
+    monkeypatch.setattr(mod, "BUNDLE_ENTRIES", ())
+    monkeypatch.setattr(mod, "BUNDLE_DIRS", ())
+    monkeypatch.setattr(mod, "BUNDLE_COPIES", {})
+    bundle.mkdir()
+    (bundle / mod.BUNDLE_MANIFEST).write_bytes(mod.bundle_manifest())
+
+
 def test_plugin_sync_copies_changed_files_and_drops_orphans(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -91,6 +103,7 @@ def test_plugin_sync_copies_changed_files_and_drops_orphans(
     monkeypatch.setattr(mod, "ROOT", tmp_path)
     monkeypatch.setattr(mod, "SOURCE", src)
     monkeypatch.setattr(mod, "TARGET", dst)
+    _no_code_hook(mod, monkeypatch, src, tmp_path / "bundle")
 
     assert sorted(mod.check()) == [
         "missing: codex/hooks/b.mjs",
@@ -120,6 +133,7 @@ def test_plugin_sync_mirrors_the_executable_bit(
     monkeypatch.setattr(mod, "ROOT", tmp_path)
     monkeypatch.setattr(mod, "SOURCE", src)
     monkeypatch.setattr(mod, "TARGET", dst)
+    _no_code_hook(mod, monkeypatch, src, tmp_path / "bundle")
 
     assert sorted(mod.check()) == [
         "mode differs (executable bit): codex/hooks/lib.mjs",

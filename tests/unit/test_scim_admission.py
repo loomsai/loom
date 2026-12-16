@@ -337,7 +337,7 @@ def test_registered_mcp_cannot_downgrade_provisioning_failure_to_anonymous(
 async def test_health_admin_detail_requires_full_person_admission(token):
     from server import health
 
-    assert not await health._is_platform_admin(request_for(token()))
+    assert await health._platform_admin(request_for(token())) is None
 
 
 def test_tenancy_middleware_rechecks_a_wildcard_before_placement(people, token, monkeypatch):

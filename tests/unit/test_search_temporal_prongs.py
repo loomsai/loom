@@ -21,6 +21,7 @@ import pytest
 from server.memory.api.models_search import MemorySearchInput
 from server.memory.domain.search_types import SearchHit
 from tests.unit._memory_search_pkg import patch_handler_name
+from tests.unit.memory_search_fakes import pass_names_through
 
 
 class _FakeEmbedder:
@@ -74,7 +75,6 @@ def search_env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     import server.core.ch as ch_mod
     import server.llm.client as llm_client
     import server.memory.app.embedder_calibration as ec
-    import server.memory.app.entity_resolution as er
     import server.memory.app.rerank as rerank_mod
     import server.memory.app.retrieval as msearch
     import server.memory.app.search_llm as sllm
@@ -127,12 +127,7 @@ def search_env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
     monkeypatch.setattr(sllm, "judge_results_iteratively", fake_judge)
 
-    async def fake_lookup(
-        ch: Any, *, org: str, namespaces: list[str], entity_texts: list[str]
-    ) -> list[str]:
-        return list(entity_texts)
-
-    monkeypatch.setattr(er, "lookup_canonical_entities", fake_lookup)
+    pass_names_through(monkeypatch)
     monkeypatch.setattr(llm_client, "get_llm_client", lambda: _FakeLLM())
     monkeypatch.setattr(llm_client, "get_llm_client_for_model", lambda *a, **k: _FakeLLM())
     return env

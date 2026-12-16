@@ -22,13 +22,14 @@ pytestmark = pytest.mark.usefixtures("ch_target_required")
 
 
 @pytest_asyncio.fixture
-async def client(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[CHClient]:
+async def client() -> AsyncIterator[CHClient]:
     connection = CHClient()
-    monkeypatch.setattr(recall_credit, "_CLOSER_CACHE", {})
+    recall_credit._CLOSER_CACHE.clear()
     try:
         await connection.connect()
         yield connection
     finally:
+        recall_credit._CLOSER_CACHE.clear()
         await connection.disconnect()
 
 
@@ -74,7 +75,7 @@ async def test_historical_closer_cache_retains_only_ordinary_positive_evidence(
     assert not await recall_credit.consumer_closed_loop(org, "client", ch=client)
     # The same SQL must produce a positive ordinary result; a caught SQL error is no proof.
     assert await recall_credit.consumer_closed_loop(org, "ordinary", ch=client)
-    assert recall_credit._CLOSER_CACHE[(org, "client")][0] is False
+    assert recall_credit._CLOSER_CACHE.get((org, "client")) is False
     assert not await recall_credit.consumer_closed_loop(org, "client", ch=client)
 
 

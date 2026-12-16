@@ -5,7 +5,10 @@ the code index, to the match line; it needs Node 18 or later, a viewer token and
 repository in the [code index](../code-index/overview.md). It is for agents that only use
 shell grep, or run where hooks do not (`claude --bare` skips the
 [Claude Code plugin's](./claude-code.md) code shunt). The agent, its prompt and its
-harness stay unchanged.
+harness stay unchanged. For Claude Code, Codex, Cursor (Grok Build), GitHub Copilot CLI,
+Gemini CLI and OpenCode, the code hook is the supported path: the plugin or
+`loom install --client <client>` installs it
+([code hook in other clients](../../guides/code-hook-in-other-clients.md)).
 
 ```text
 $ grep -rn "getSettingsRef().max_threads" src/Processors
@@ -88,7 +91,9 @@ is not indexed. Every resolved row carries `symbol_id`.
   entry per distinct enclosing function (at most 20; `anchors_capped` when more resolved)
   with `callers`, `callees` (compiler tier preferred; symbols outside the repository and
   parser guesses below 0.8 confidence dropped), `tests`, `module`, and the `epistemic` /
-  `causes` envelope.
+  `causes` envelope. An entry is `lower_bound` with the cause `truncated` when its
+  `callers` were cut at `neighbour_k`, were not read, or the read returned its row cap for
+  the function (twice `neighbour_k` call sites, which can come from fewer callers).
 
 `code.symbol` also accepts `name: "src/F.cpp:12"` for a single location, and the Python SDK
 exposes `agent.code.enclosing([...], include_body=True)`. See

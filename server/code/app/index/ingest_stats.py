@@ -40,6 +40,8 @@ class FileIngestStats:
     # Caller-guard rows (the guard stage)
     guards_new: int = 0
     guards_tombstoned: int = 0
+    # Contract-fact rows a deleted file took with it
+    contracts_tombstoned: int = 0
     # same site key, different verdict: `disposition` / `candidates` rewritten (an
     # `ambiguous` count goes stale otherwise)
     misses_refreshed: int = 0

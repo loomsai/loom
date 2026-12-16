@@ -47,7 +47,7 @@ def _reader(*, platform: bool = False, scoped: bool = False) -> AuthInfo:
     [
         ("namespace", "team"),
         ("namespace_list", '["team", "other"]'),
-        ("namespace_list", json.dumps({"namespaces": ["team", MIRROR], "purge": True})),
+        ("namespace_list", json.dumps({"namespaces": ["team", MIRROR], "external": True})),
     ],
 )
 @pytest.mark.parametrize("reader", [None, _reader(), _reader(platform=True, scoped=True)])
@@ -221,7 +221,6 @@ async def test_a_failed_mark_stops_the_failure_tail_before_it_counts(
         "namespace",
         "team",
         verify,
-        purge=False,
         row={},
         completed=set(),
     )

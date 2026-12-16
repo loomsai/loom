@@ -204,6 +204,9 @@ code pipes. Each bounded request is checked in its complete English container, w
 sending that surrounding text to the provider. Site-only cells without source maps are
 checked at page assembly. Retries, assembly and stored-page checks share the same rule:
 protected spans must retain their spelling, occurrence order and source label or field.
+The stored-page check applies to a page whose stamp names the current English blob. A page
+stamped with another blob was translated from other English text, so it keeps only its
+stamp, banner, link and anchor checks until a refresh replaces it.
 This is a finite source contract, not a language classifier or a semantic review.
 
 ## Invariants

@@ -303,6 +303,7 @@ class TrackerEmbedRepo:
         # column in the ORDER BY turns it back into a full read); the
         # (kind, number) tie-break moves to the sort below.
         vec_settings = vector_search_settings(
+            limit=params["limit"],
             table=TABLE,
             fetch_multiplier=float(settings.tracker_embed_fetch_multiplier),
         )

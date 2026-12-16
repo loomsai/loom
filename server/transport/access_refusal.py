@@ -13,9 +13,14 @@ is `ACCESS_UNVERIFIED` and `retry` is true. Over MCP the refusal is the same eit
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from server.auth.authz import unwielded_note
 from server.core.errors import AuthInsufficientError, unverified_class
+from server.core.naming import RESERVED_REFUSED, is_reserved_name
+
+if TYPE_CHECKING:
+    from server.auth.jwt import AuthorizationClaims
 
 NO_REPO_ACCESS = "NO_REPO_ACCESS"
 # The check itself could not run (a grant could not be read): the caller may hold access.
@@ -49,18 +54,32 @@ def _ways_in(subject: str, namespace: str) -> str:
     )
 
 
-def refusal(subject: str, org: str, namespace: str) -> dict[str, Any]:
-    """The structured body of a code/tracker access refusal over MCP. It is the same
-    whether or not the check ran: a restricted code namespace is refused before the grant
-    read that fails, so a different answer would tell it from one that does not exist."""
+def refusal(
+    auth: AuthorizationClaims | None, org: str, namespace: str, *, noted: bool
+) -> dict[str, Any]:
+    """The structured body of a code/tracker access refusal over MCP, made in place of the
+    gate's message. It is the same whether or not the check ran: a restricted code
+    namespace is refused before the grant read that fails, so a different answer would tell
+    it from one that does not exist. `noted`: the refusal says why a `platform_admin` the
+    token holds counts as writer (`authz.wielding_admits`, which tells no namespace's kind
+    to a caller that cannot read it). A mirror's or a code store's name, which no grant
+    admits, keeps the gate's reason and gets no way in."""
+    subject = auth.subject if auth is not None else ""
     where = f"{org}/{namespace}" if org else namespace
-    msg = (
-        f"No access: {subject or 'this token'} cannot read the index {where}. Every "
-        f"code/tracker tool on it, on any Loom connection using this credential, will refuse "
-        f"the same way — do not retry; fall back to local grep/Read. To get access: "
-        f"{_ways_in(subject or '', namespace)}."
-    )
-    return {"error": msg, "code": AuthInsufficientError.code, **reason_fields(namespace)}
+    if is_reserved_name(namespace):
+        msg = RESERVED_REFUSED
+    else:
+        msg = (
+            f"No access: {subject or 'this token'} cannot read the index {where}. Every "
+            f"code/tracker tool on it, on any Loom connection using this credential, will "
+            f"refuse the same way — do not retry; fall back to local grep/Read. To get access: "
+            f"{_ways_in(subject, namespace)}."
+        )
+    return {
+        "error": unwielded_note(msg, noted, auth),
+        "code": AuthInsufficientError.code,
+        **reason_fields(namespace),
+    }
 
 
 def reason_fields(namespace: str, *, unverified: bool = False) -> dict[str, Any]:

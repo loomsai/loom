@@ -10,6 +10,9 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="coverlet.collector" Version="6.0.4">
+      <PrivateAssets>all</PrivateAssets>
+    </PackageReference>
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />
     <PackageReference Include="xunit" Version="2.9.3" />
     <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
@@ -17,6 +20,13 @@
 
   <ItemGroup>
     <ProjectReference Include="../../src/ClickHouse.Loom/ClickHouse.Loom.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The vectors every Loom client's session protection is tested against. -->
+    <Content Include="../../../testdata/session_protection_vectors.json" Link="session_protection_vectors.json" CopyToOutputDirectory="PreserveNewest" />
+    <!-- The op names every Loom client that takes one by value is tested against. -->
+    <Content Include="../../../testdata/op_name_vectors.json" Link="op_name_vectors.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

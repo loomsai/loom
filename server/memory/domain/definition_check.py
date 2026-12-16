@@ -39,6 +39,10 @@ class SharedDefinition:
     promoted_from: tuple[str, ...]
     promoted_at: datetime
     promotion_event: str
+    # The stored row `value` was read from: its version and content hash. Unset on a
+    # listed definition, whose value holds only its names.
+    version: int = 0
+    sha256: str = ""
 
 
 @dataclass(frozen=True)

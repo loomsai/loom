@@ -9,6 +9,9 @@ type Call = { op: string; body: Record<string, unknown> };
 
 function harness(replies: Record<string, unknown | ((body: Record<string, unknown>) => unknown)> = {}) {
   const calls: Call[] = [];
+  const warnings: string[] = [];
+  const noop = () => {};
+  const logger = { debug: noop, info: noop, warn: (m: string) => warnings.push(m), error: noop };
   const fetch = async (url: string, init: RequestInit): Promise<Response> => {
     const op = url.split("/v1/")[1];
     const body = JSON.parse(String(init.body)) as Record<string, unknown>;
@@ -22,12 +25,13 @@ function harness(replies: Record<string, unknown | ((body: Record<string, unknow
   const t = new Transport({
     baseUrl: "http://x",
     fetch,
-    logLevel: "off",
+    logger,
+    logLevel: "warn",
     sleep: async () => {},
     retry: { backoffMs: 1 },
   });
   const bot = new Agent("acme", "support", "bot", new LoomClient(t));
-  return { bot, calls, ops: () => calls.map((c) => c.op) };
+  return { bot, calls, warnings, ops: () => calls.map((c) => c.op) };
 }
 
 describe("Session", () => {
@@ -76,7 +80,7 @@ describe("Session", () => {
   });
 
   it("stops writing the transcript, once warned, when the namespace has logging off", async () => {
-    const { bot, ops } = harness({
+    const { bot, ops, warnings } = harness({
       "conversation.append": { msg_id: "m", ts: "t", stored: false, reason: "logging_disabled" },
       "memory.set_from_messages": { written: [] },
     });
@@ -84,6 +88,9 @@ describe("Session", () => {
     expect(s.transcriptStored).toBeUndefined();
     await s.append({ role: "user", content: "a" }, { role: "assistant", content: "b" });
     expect(s.transcriptStored).toBe(false);
+    expect(warnings).toHaveLength(1);
+    // A writer in a namespace of their own turns recording on without an admin.
+    expect(warnings[0]).toContain("or a writer in a namespace of their own");
     expect(ops().filter((o) => o === "conversation.append").length).toBe(1); // stopped after the first refusal
     await s.append({ role: "user", content: "c" });
     expect(ops().filter((o) => o === "conversation.append").length).toBe(1);

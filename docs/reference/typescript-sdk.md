@@ -8,7 +8,7 @@ registry. It behaves like the [Python SDK](./python-sdk.md): identity binding, a
 
 ## Install
 
-Node 20 or later (it uses the platform `fetch`). No runtime dependencies.
+Node 22.13.0 or later (it uses the platform `fetch`). No runtime dependencies.
 
 ```bash
 npm install @clickhouse/loom
@@ -18,7 +18,8 @@ The SDK's version is the server release's
 ([supported versions](../operations/supported-versions.md)). A release not yet on npm
 installs from its assets
 ([installing from a GitHub Release](../development/release-process.md#installing-from-a-github-release)).
-For a clone at `<clone>`, build it with
+The source build requires Node 22.22 or later on the 22.x line, Node 24.11 or later
+on the 24.x line, or Node 26 or later. For a clone at `<clone>`, build it with
 `npm --prefix <clone>/sdk/typescript ci && npm --prefix <clone>/sdk/typescript run build`,
 then run `npm install <clone>/sdk/typescript` in your project.
 
@@ -26,14 +27,13 @@ The package ships ESM and CommonJS builds with their own declaration files and
 imports no Node built-in when it loads; signing in loads `node:fs` and the
 other built-ins it needs on first use. The framework adapters are their own entry
 points: `@clickhouse/loom/integrations/ai-sdk`, `@clickhouse/loom/integrations/langchain`,
-`@clickhouse/loom/integrations/mastra`, `@clickhouse/loom/integrations/openai-agents` and
-`@clickhouse/loom/integrations/strands`.
+`@clickhouse/loom/integrations/langgraph`, `@clickhouse/loom/integrations/mastra`,
+`@clickhouse/loom/integrations/openai-agents` and `@clickhouse/loom/integrations/strands`.
 
 ## Credentials
 
 The client picks its server and credential as the Python SDK does (`readEnv`).
-The `profile` option names a `loom login` session and its server (Node 20.16
-or later, 22.3 or later on Node 22). Otherwise
+The `profile` option names a `loom login` session and its server. Otherwise
 `baseUrl` wins, else `LOOM_BASE_URL`, else `http://localhost:7777`, and the
 credential is `tokenProvider` or `apiKey`, then `LOOM_API_KEY`, then a bot's
 `LOOM_CLIENT_ID` with its key or workload token (`MachineLogin`), then the
@@ -45,7 +45,10 @@ session is used only for the server it signed in to.
 
 `login(server?, { profile })` signs in with the OAuth device flow and stores
 the session in the file the Python SDK and the CLI share; `logout(profile?)`
-revokes it and `whoami(profile?)` asks the server who it says you are. A
+revokes it and `whoami(profile?)` asks the server who it says you are.
+`login()` takes the server's address alone, an `@` in its path written `%40`,
+and refuses any other before it sends a request: one that holds a
+`user:password@`, a query or a fragment. A
 refresh holds the lock directory `~/.loom/.credentials.lock.d`, which the
 Python SDK takes too. A process takes it by renaming a private directory that
 holds an owner file (its pid and host) onto that path, and touches it every
@@ -56,10 +59,14 @@ Breaking a lock and releasing one both rename it away under the claim
 directory `~/.loom/.credentials.lock.d.breaking`, so a break never renames a
 lock taken after a release.
 
-A blank or whitespace key counts as no key, so an exported-but-empty
+A blank or whitespace key counts as no key, so the next source is read and an exported-but-empty
 variable does not become `Authorization: Bearer `. The key is held in an
 ECMAScript private field: `JSON.stringify` shows `apiKey: "…1234"` and
 `util.inspect` shows no key at all.
+
+An error message, `JSON.stringify` and `util.inspect` of a client, its
+transport or a login, a log line, the lines `login()` prints and the `server`
+of `whoami()` name a server without any `user:password@`, query or fragment.
 
 ## Quick example
 
@@ -96,6 +103,13 @@ server; on the stock stack's fake providers it abstains or returns a stub.
   - `callRaw(name, body)` calls an op the generated table does not know (a newer
     server): untyped, and with no `Idempotency-Key` unless you pass
     `idempotencyKey`.
+  - An op name is two or more parts joined by a dot, each an ASCII letter followed
+    by ASCII letters, digits and underscores. `call`, `callWithResponse` and
+    `callRaw` reject any other name with a `LoomError` of category `input` and send
+    nothing; the message repeats the name only when it is 1 to 64 characters of
+    printable ASCII. A route under `/v1/` that is no op goes through
+    `client.transport.get(path)` or `client.transport.post(path, body)`, where
+    `path` is the part after `/v1/`.
   - `capabilities()` pairs `ops.capabilities` with the token's own claims
     (decoded, not verified), cached 60 s; `spec(name)` reads one op's generated
     spec.
@@ -104,18 +118,55 @@ server; on the stock stack's fake providers it abstains or returns a stub.
   `runId` per call. Its verbs: `remember`, `recall`, `ask`, `ingest`,
   `outcome`, `contextPack`, `canCall`, `mentor`, `guide`, `session(sessionId)` and
   `tools(scope)`. An agent named `""`, `"-"` or `"*"` becomes
-  `sdk-ts:<script>` with a warning.
+  `sdk-ts:<script>` with a warning. A call given a `runId` (a verb's scope, a
+  session's options or the tools' scope) carries it in the body and in the
+  `X-Loom-Run-Id` header, so the server records the call under the run also when
+  the op's input has no `run_id`. To report the version a run relied on, send
+  `run.complete`'s `used_versions` as the decimal text `memory.ask` answers in
+  `memory_key_versions`: a memory's version is above 2^53, so the numeric `version` of
+  a hit is rounded once it is parsed
+  ([the version a report names](../features/runs.md#the-version-a-report-names)).
 - **`Datapack(org, namespace, options | client).agent(name)`** spawns agents
   that share one client.
 
 ### Options
 
-`LoomClientOptions`: `baseUrl`, `apiKey`, `timeoutMs`, `retry`,
+`LoomClientOptions`: `baseUrl`, `apiKey`, `timeoutMs` (each attempt's wait,
+60 s by default), `retry`,
 `ratelimitMaxWaitS` (15 s by default; 0 disables 429 waiting), `consumer`,
 `onBehalfOf` (sent as `X-Loom-On-Behalf-Of`; the server honours it only when
 the token's subject is listed in `LOOM_TRUSTED_CALLERS`), `headers`, `logger`, `logLevel`, and injectable
 `fetch`, `sleep` and `now` for tests. Per call (`CallOptions`): `timeoutMs`,
-`idempotencyKey`, `requestId`, `signal` and `retry`.
+`idempotencyKey`, `requestId`, `signal`, `retry` and `runId`, which labels the
+call with a run through `X-Loom-Run-Id` and leaves its body as it is (a body
+`run_id` on a read filters to the run's own rows). An id that is not a header
+value (a character outside printable ASCII) is not sent.
+
+`sessionProtection` binds an application-owned handle that observes every answer and
+stops automatic capture once an answer is marked
+([the package README](../../sdk/typescript/README.md#application-owned-session-protection));
+binding a handle alone sends no declaration. `declareSessionProtection: true` sends
+`X-Loom-Session-Protection: v1` with every request, the promise that text of a private
+source reaches nothing the client sends later on its own. It needs the handle that keeps
+the promise: without `sessionProtection` the constructor throws a `LoomError` of
+category `input`. A deployment with mirrored sources on answers a client that sends no
+declaration with 409 `SESSION_PROTECTION_REQUIRED` on a session-content operation and
+with `status: "denied"` on `knowledge.source.live` and the `knowledge.source.worker_*`
+operations.
+
+While `timeoutMs` is unset, an op the server declares a longer client timeout for
+(`Operation.client_timeout_s`, the `clientTimeoutMs` of its entry in `OPS`) gets that
+per attempt: 300 s for `memory.redact`, `erasure.request`, `collection.delete`,
+`knowledge.move`, `knowledge.restore`, `knowledge.source.worker_preview` and
+`erasure.export`, the time Node's built-in `fetch` waits for response headers. Under the
+Postgres storage authority each of the first five can wait inside the call until no server
+process can still be copying what it removes into ClickHouse
+([publication](../architecture/storage-authority.md#publication)); the preview runs its
+selection proof inline, up to 242 s ([source
+registration](../architecture/mcp-source-worker-boundary.md#source-registration)); and an
+export runs its seven section reads one after another. A client-wide `timeoutMs` applies
+to every op, these included; a per-call `timeoutMs` changes one call alone. On Node, an
+attempt longer than 300 s needs a `fetch` whose dispatcher waits as long for headers.
 
 ## Typed operations
 
@@ -123,7 +174,9 @@ the token's subject is listed in `LOOM_TRUSTED_CALLERS`), `headers`, `logger`, `
 from `server.operations.registry.ALL_OPERATIONS`: one interface per Pydantic input and
 output model, shared definitions hoisted once. `OpMap` binds every op name to
 its input and output; `OPS` is the table of specs (group, method, required
-role, idempotency, maturity, latency budget); `GENERATED_OP_COUNT` is its size.
+role, idempotency, maturity, latency budget, audit, read-only, client timeout,
+and the time and coverage fields of an op that answers for another time);
+`GENERATED_OP_COUNT` is its size.
 Dates ride the wire as ISO-8601 strings; unconstrained fields are `unknown`. CI
 runs the generator with `--check`, so a server change that alters a request or
 response shape cannot merge without regenerating the types.
@@ -135,6 +188,39 @@ const loom = new LoomClient({ baseUrl, apiKey });
 const out = await loom.call("memory.search", { org, namespace, query: "deploy window", top_k: 10 });
 const same = await loom.memory.search({ org, namespace, query: "deploy window" });
 ```
+
+`memory.get`, `memory.get_by_id`, `memory.bulk_get` and `memory.list` take `known_as_of`
+(record time) and `as_of` (world time). The answer then carries `verdict` (on each entry
+of a list) and `coverage`
+([past-time reads](../features/memory/past-time-reads.md)):
+
+```ts
+const then = await loom.memory.get({
+  org,
+  namespace,
+  agent,
+  memory_key: "deploy_window",
+  known_as_of: "2030-01-01T09:00:00Z",
+});
+if (then.verdict === "value") console.log(then.value, then.since);
+if (!then.coverage?.complete) console.log(then.coverage?.summary);
+```
+
+An answer to a request with a time field that carries no `coverage` throws
+`PastTimeNotAnswered` (`fields` names the time fields sent, `code` is
+`PAST_TIME_NOT_ANSWERED`): the server that answered did not read the time field and
+served today's state, as an older build does during a rolling upgrade. The error is
+retryable.
+
+A write that sends `expected_revision` (`knowledge.add`, `knowledge.upsert`,
+`knowledge.delete`, `knowledge.update_metadata`, or a `knowledge.bulk_add` entry) stores
+only over that live revision and answers `outcome`: `conflict` stored nothing
+([concurrent edits](../features/knowledge.md#concurrent-edits)). An answer that shows a
+field the call sent was not applied throws `NotAppliedError` (`fields`, `field` the first,
+`stored`, code `NOT_APPLIED`), and `OlderReplicaError`, its subclass with code
+`GUARD_NOT_APPLIED`, for `expected_revision`: a server a release behind stored the write
+without the check, so read the document back. `notApplied(answer, sent)` returns the sent
+fields an answer names in `ignored_args`.
 
 ### Files
 
@@ -152,7 +238,8 @@ const same = await loom.memory.search({ org, namespace, query: "deploy window" }
   abort through `signal` stops it. It polls on real timers, not a `Transport`'s injected
   `sleep`.
 - `ingestFile(...)` does both around `knowledge.ingest`, titling the document by the file
-  name less its extension unless `title` says otherwise. `waitTimeoutMs` bounds the wait;
+  name less its extension unless `title` says otherwise; a `.transcript.json` file is
+  titled by its own `title`, else its name. `waitTimeoutMs` bounds the wait;
   `call` holds the upload's and the ingest's own request options (`timeoutMs` for a large
   file over a slow link), and `call.signal` also stops the wait.
 
@@ -230,6 +317,16 @@ still uses the Agent's namespace. Code results remain valid JSON under `maxResul
 with explicit omissions. See [code tools](../guides/code-tools.md) for request bounds,
 model guidance and uncertainty.
 
+`bot.pointerBlock(prompt, { namespace: "code-repo" })` returns the code pointer block
+to put above a coding agent's task prompt, or `""`, built by the coding-agent plugins'
+rule: the same query, and the same gate and text for the same answer. `topK` (1 to 5,
+default 3) caps the pointers, `checkoutPrefix` is written before each path and `org`
+names the namespace's org when it is not the Agent's. It sends one `code.search` with no
+reranker and no model-backed leg (`serverDefaults: true` leaves both to the deployment's
+settings), and of the prompt at most 2,000 characters of the
+request inside it, with credentials replaced; `pointerRequest(prompt)` returns that body.
+See [code pointers for a task prompt](../guides/issue-code-pointers.md).
+
 ```ts
 const session = bot.session("thread-42", { userId: "u1", flushEvery: 8 });
 const { system, messages } = await session.resume({ query: "resume the billing migration" });
@@ -257,7 +354,7 @@ const recentAudit = await collect(
 
 `loomTools(agent, scope)` from `@clickhouse/loom/integrations/ai-sdk` returns `AgentTools`
 as an AI SDK `ToolSet`, built with `tool()` and `jsonSchema()` from `ai`, an optional peer
-dependency (`ai` 7.x, which needs Node 22.12 or later). See
+dependency (`ai` 7.x). See
 [Frameworks](../features/integrations/frameworks.md#ai-sdk).
 
 ## LangChain.js adapter
@@ -268,17 +365,30 @@ dependency (`ai` 7.x, which needs Node 22.12 or later). See
 search `knowledge.search` and `memory.search` and return one `Document` per chunk
 or memory. See [Frameworks](../features/integrations/frameworks.md#langchain).
 
+## LangGraph.js adapter
+
+`LoomStore(agent, { tags?, searchTopKCap?, capture? })` from
+`@clickhouse/loom/integrations/langgraph` extends `BaseStore` from
+`@langchain/langgraph-checkpoint`, an optional peer dependency (1.2.3 or later in the 1.x
+line). Pass it to `compile({ store })`. Namespaces and keys become the same memory keys
+and tags as the Python store, so both SDKs read each other's items. A compiled graph's
+store wrapper drops `index` and `ttl`, so graph puts are semantic with no TTL; a direct
+`batch()` put keeps both. `listNamespaces` works on the store but not from graph nodes.
+Writes need a nonempty namespace, and a ranked search asks for at most `searchTopKCap`
+(default 50, 1 to 500) candidates. See
+[Frameworks](../features/integrations/frameworks.md#langgraph).
+
 ## Mastra adapter
 
 `loomTools(agent, scope)` from `@clickhouse/loom/integrations/mastra` returns `AgentTools`
 as Mastra tools keyed by name, built with `createTool` from `@mastra/core`, an optional peer
-dependency (`@mastra/core` 1.83.x, which needs Node 22.13 or later).
+dependency (`@mastra/core` 1.83.x, whose dependencies need Node 22.22 or later).
 `LoomMemoryStorage(agent, { resourceId, storeId? })` from the same entry point implements
 the native `MemoryStorage` domain. Bind one canonical end-user resource to each instance;
 it becomes the actual Loom `user_id` for threads, messages and resource working memory.
 Combine it with `MastraCompositeStore({ id, domains: { memory: storage } })` and
-`@mastra/memory` with semantic recall and observational memory disabled. `storeId`
-defaults to `default` and separates applications under one Loom agent and user.
+a `Memory` from `@mastra/memory@1.41.2` with semantic recall and observational memory disabled.
+`storeId` defaults to `default` and separates applications under one Loom agent and user.
 Lists scan all matching scoped rows; partial updates use hash preconditions. First
 resource updates require server support for `memory.set.if_match_sha256="absent"`;
 older servers safely refuse creation. Deletes use exact observed versions and reject
@@ -323,8 +433,33 @@ the server sent):
   was cut off, or a `TimeoutError` for a call that got no answer in time) is `dependency`
   and retryable only on an idempotent op;
 - a 2xx whose body is not JSON (`INVALID_RESPONSE`) is `internal`;
-- a `baseUrl` fetch cannot send to (not an http(s) URL, or with credentials in it) is
-  refused when the transport is built, with an `input` `LoomError`, not retryable;
+- a 2xx answer that did not apply a field the call sent (`NotAppliedError`) is
+  `dependency`, retryable only when the call stored nothing: another replica may know the
+  field, but a write was already made without it;
+- a `baseUrl` that is not an http(s) URL, or that holds a `user:password@`, a query, a
+  fragment or an `@` in its path (written `%40`), is refused when the transport is built,
+  with an `input` `LoomError`, not retryable, whose message holds no part of it;
+- an `apiKey` (or `LOOM_API_KEY`) that holds a character outside printable ASCII once its
+  ends are trimmed, such as a line break inside it, is refused the same way when the
+  transport is built. A token that holds one, from a `tokenProvider`, a bot
+  (`MachineLogin`), a stored login or the first line of `~/.loom/token`, raises an
+  `AuthError`, not retryable, that names the provider, before the request is built; so
+  does a value a `tokenProvider` hands that is not a string. `whoami()` raises the same
+  `AuthError` for a profile's token that holds one, and sends a stored value that is not
+  a string as its text; a bot's request to its CI runner raises an `AuthError`, not
+  retryable, that names `ACTIONS_ID_TOKEN_REQUEST_TOKEN` when that variable holds one.
+  Each is raised before its request is built, and a blank variable counts as not
+  set. A token and the runner's request token are sent with their ends trimmed, and a
+  provider that hands no value sends no `Authorization` header. No message holds any
+  part of the value. A key's or a token's ends lose what `String.prototype.trim`
+  removes. The Python client strips with `str.strip`, whose set differs: U+FEFF at an
+  end is removed here and kept there, and U+001C to U+001F and U+0085 are kept here and
+  removed there, so a key or a token with one of them at an end is sent by one client
+  and refused by the other;
+- a request one of whose other headers the runtime's `Headers` refuses is not sent and
+  raises an `input` `LoomError`, not retryable, that names the option to fix
+  (`onBehalfOf`, `idempotencyKey`, `namespace`, else the `headers` option) and holds no
+  header name a caller wrote and no header value;
 - an error raised before sending is `dependency` and retryable when a service the SDK
   needed first was down (an identity provider, a secret store), `auth` when the caller is
   not signed in, else `input`. A sign-in the server or identity provider could not
@@ -358,6 +493,7 @@ The subclass follows the HTTP status (`errorFromResponse`):
 | `IdempotentConflict`   | 409 with code `IDEMPOTENT_CONFLICT`; a subclass of `PreconditionFailed`                                                                                                                                                 |
 | `WrongCell`            | 409 with code `WRONG_CELL`: the org lives in another cell and nothing was written; `org` and `cell` (or `""`) name them, and the router's `GET /cells/lookup` gives the cell's host; a subclass of `PreconditionFailed` |
 | `PreconditionFailed`   | any other 409 (including `PINNED_CONFLICT`: check `code`) but `OVERRIDE_NOT_STORED` (a `LoomError`), 412                                                                                                                |
+| `Locked`               | 423 (code `LOCKED`): nothing was stored; `reason`, `repo` and `repoPath` name a mirrored document's file to edit and commit, `refusedAction` a locked memory's act                                                      |
 | `RateLimited`          | 429 past the pacing budget; `retryAfterS` is the server's hint                                                                                                                                                          |
 | `IdempotentInProgress` | 503 with code `IDEMPOTENT_IN_PROGRESS` once the retries are spent: the first request with this `Idempotency-Key` still runs; a subclass of `BackendUnavailable` with `retryAfterS`                                      |
 | `BackendUnavailable`   | 5xx after the retries, or no complete response: the message reads `<op>: cannot reach <baseUrl>: …` (or `no response from <baseUrl>: …`, or `response from <baseUrl> cut off: …`) and `code` is `NETWORK_ERROR_CODE`    |

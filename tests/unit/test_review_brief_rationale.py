@@ -13,6 +13,7 @@ import pytest
 from server.code.app.index import review_brief as rb
 from server.memory.api.models_for_file import MemoryForFileOutput, _MemoryForFileHit
 from server.memory.app import code_plane_reads
+from server.observability import degradations
 
 DECISION = (
     "Decided spill into sorted runs because a set on disk costs a seek per row. "
@@ -208,6 +209,11 @@ def test_section_says_check_for_a_row_whose_rejected_option_the_diff_adds() -> N
     assert spill["names"] == ["DB::SpillingHashSet"] and spill["pinned"] is True
     assert spill["code_state"] == "changed" and spill["line"].startswith("- design/spill")
     assert sec["rows_total"] == 3 and not sec["truncated"] and sec["causes"] == []
+    # a row with a code state: the section says once what that state was compared with
+    assert (
+        sec["note"] == "code_state and rev describe the repository as indexed, not your checkout."
+    )
+    assert "note" not in _section(rows[1:], DIFF)
 
 
 def test_section_without_a_diff_is_unknown_and_without_rows_none() -> None:
@@ -261,10 +267,14 @@ def test_section_keeps_whole_rows_within_its_budget_and_the_verdict_reads_every_
     assert sec["verdict"] == "check" and sec["causes"] == ["diff_cut"]
 
 
-def _listing(for_file_stub: Any, since: dict[tuple[str, str], str] | None = None) -> Any:
+def _listing(
+    for_file_stub: Any,
+    since: dict[tuple[str, str], str] | None = None,
+    rev: dict[tuple[str, str], str] | None = None,
+) -> Any:
     """A `listing_rows` over a stub of the memory.for_file handler: its hits as dicts with
-    a memory_id (the writer and key) and the commit `since` names for (path, key), the
-    code-links read not skipped."""
+    a memory_id (the writer and key), the commit `since` names for (path, key) and the
+    anchor commit `rev` names for it, the code-links read not skipped."""
 
     async def _rows(inp: Any, *, whole_only: bool = False) -> tuple[list[dict[str, Any]], bool]:
         assert whole_only  # decisions and constraints only, typed or tagged
@@ -274,6 +284,7 @@ def _listing(for_file_stub: Any, since: dict[tuple[str, str], str] | None = None
             | {
                 "memory_id": f"{h.agent}/{h.memory_key}",
                 "code_changed_since": (since or {}).get((inp.path, h.memory_key), ""),
+                "code_rev": (rev or {}).get((inp.path, h.memory_key), ""),
             }
             for h in out.hits
         ]
@@ -316,6 +327,39 @@ async def test_decisions_for_paths_keeps_the_first_paths_commit_on_a_tie(
 
 
 @pytest.mark.asyncio
+async def test_decisions_for_paths_names_a_fix_record_by_its_links_on_every_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A constraint that is also a fix record, found on two paths: its line names the
+    definition that the second path's link is at."""
+    from server.memory.app import code_link_reads, for_file
+
+    async def _readable(org: str, nss: set[str]) -> set[str]:
+        return nss
+
+    text = "`load` reads a closed cursor" + ", then the next page" * 12 + ". Fixed in `load`."
+    link = {
+        "path": "src/b.py",
+        "qualified_name": "src.b.load",
+        "start_line": 12,
+        "end_line": 40,
+        "state": "fresh",
+    }
+
+    async def _rows(inp: Any, *, whole_only: bool = False) -> tuple[list[dict[str, Any]], bool]:
+        hit = _hit("rules/load", tags=["constraint", "fix-record"]).model_dump()
+        links = [link] if inp.path == "src/b.py" else []
+        return [hit | {"value": json.dumps(text), "memory_id": "m1", "links": links}], False
+
+    monkeypatch.setattr(code_link_reads, "readable_namespaces", _readable)
+    monkeypatch.setattr(for_file, "listing_rows", _rows)
+    rows, *_ = await code_plane_reads.decisions_for_paths(
+        "acme", "code-widgets", ["src/a.py", "src/b.py"], limit=5
+    )
+    assert ": fixed earlier in load (lines 12-40); before the fix: `load` reads" in rows[0]["line"]
+
+
+@pytest.mark.asyncio
 async def test_decisions_for_paths_merges_paths_worst_state_and_orders_constraints_first(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -339,7 +383,8 @@ async def test_decisions_for_paths_merges_paths_worst_state_and_orders_constrain
 
     monkeypatch.setattr(code_link_reads, "readable_namespaces", _readable)
     since = {("src/b.cpp", "design/a"): "c1"}
-    monkeypatch.setattr(for_file, "listing_rows", _listing(_for_file, since))
+    rev = {("src/a.cpp", "design/a"): "a0", ("src/b.cpp", "design/a"): "b1"}
+    monkeypatch.setattr(for_file, "listing_rows", _listing(_for_file, since, rev))
     rows, left, full, _, _ = await code_plane_reads.decisions_for_paths(
         "acme", "code-widgets", ["src/a.cpp", "src/b.cpp", "src/a.cpp"], limit=5
     )
@@ -347,7 +392,9 @@ async def test_decisions_for_paths_merges_paths_worst_state_and_orders_constrain
     assert [r["memory_key"] for r in rows] == ["design/rule", "design/a"]
     assert rows[1]["code_state"] == "changed"  # worst over both paths
     assert rows[1]["code_changed_since"] == "c1"  # and the commit of that path's state
+    assert rows[1]["code_rev"] == "b1"  # and the anchor of that path's link, not the first's
     assert "commit c1" in rows[1]["line"]  # which the brief's line names
+    assert "(code_state=changed rev=b1)" in rows[1]["line"]
     assert rows[1]["text"] == "Decided design/a."
     assert rows[1]["line"].startswith("- design/a [decision]")
     assert "(its code changed" in rows[1]["line"]
@@ -480,6 +527,38 @@ def test_a_left_out_row_with_something_to_check_keeps_the_section_from_clear() -
 
 
 @pytest.mark.asyncio
+async def test_decisions_for_paths_names_every_path_whose_read_returned_a_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A review brief's reading order attaches each row to the steps of the files it was
+    found on: `found_on` lists each path once, in the order given, served or left out."""
+    from server.memory.app import code_link_reads, for_file
+
+    async def _readable(org: str, nss: set[str]) -> set[str]:
+        return nss
+
+    async def _for_file(inp: Any) -> MemoryForFileOutput:
+        hits = {
+            "src/a.cpp": [_hit("design/both", confidence=0.9)],
+            "src/b.cpp": [_hit("design/b", confidence=0.5), _hit("design/both", confidence=0.9)],
+            "src/c.cpp": [_hit("design/both", confidence=0.9)],
+        }[inp.path]
+        return MemoryForFileOutput(path=inp.path, total=len(hits), hits=hits)
+
+    monkeypatch.setattr(code_link_reads, "readable_namespaces", _readable)
+    monkeypatch.setattr(for_file, "listing_rows", _listing(_for_file))
+    rows, left, *_ = await code_plane_reads.decisions_for_paths(
+        "acme", "code-widgets", ["src/c.cpp", "src/a.cpp", "src/b.cpp", "src/c.cpp"], limit=1
+    )
+    assert [(r["memory_key"], r["found_on"]) for r in rows] == [
+        ("design/both", ["src/c.cpp", "src/a.cpp", "src/b.cpp"])
+    ]
+    assert [(r["memory_key"], r["found_on"]) for r in left] == [("design/b", ["src/b.cpp"])]
+    # the rationale section's rows do not carry it
+    assert "found_on" not in _section(rows, DIFF)["rows"][0]
+
+
+@pytest.mark.asyncio
 async def test_decisions_for_paths_reads_nothing_from_a_trunk_the_caller_cannot_read(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -512,17 +591,16 @@ async def test_pr_diff_reads_the_posted_diff_else_the_mirror(
 
     runs: list[tuple[str, ...]] = []
 
-    async def _dir(cfg: Any) -> str:
-        return "/m.git" if cfg is not None else ""
+    async def _dir(cfg: Any, **kw: Any) -> tuple[str, str]:
+        assert kw == {"clone": False}  # a brief read never starts a clone
+        return ("/m.git", "") if cfg is not None else ("", "no_entry_mirror")
 
     async def _run(git_dir: str, *args: str, max_bytes: int, **kw: Any) -> tuple[str, bool]:
         assert kw.get("check") is True  # a diff git failed part way is not read as whole
         runs.append((git_dir, *args))
         return DIFF, False
 
-    from server.code.app.index import mirrors
-
-    monkeypatch.setattr(mirrors, "present_dir", _dir)
+    monkeypatch.setattr(h, "history_dir", _dir)
     monkeypatch.setattr(gitrepo, "run_bounded", _run)
     import server.code.domain.index.repos as repos_mod
 
@@ -548,10 +626,20 @@ async def test_pr_diff_reads_the_posted_diff_else_the_mirror(
         assert await h._pr_diff("o", "n", opened, pr_number=7, is_open=True) == ("+ab", True)
     finally:
         po._POSTED.reset(token)
+    # posted files without a diff: nothing to read, and the response says so
+    token = po._POSTED.set(po.PostImage(pr_number=7, files={"a.cpp": "x"}, diff=""))
+    try:
+        degradations.begin()
+        assert await h._pr_diff("o", "n", opened, pr_number=7, is_open=True) == (None, False)
+        assert degradations.current() == ["code.review_brief: diff_unread (no pr_diff posted)"]
+    finally:
+        po._POSTED.reset(token)
     assert len(runs) == 2
-    # no repository here: nothing to read
+    # no mirror here: not read, and the response says why
     monkeypatch.setattr(repos_mod, "repo_for_namespace", lambda o, n: None)
+    degradations.begin()
     assert await h._pr_diff("o", "n", merged, pr_number=7, is_open=False) == (None, False)
+    assert degradations.current() == ["git_mirror: diff_unread (no_entry_mirror)"]
 
     # a lookup that fails is a diff that cannot be read
     def _boom(o: str, n: str) -> Any:
@@ -718,15 +806,20 @@ async def test_run_bounded_with_check_refuses_output_from_a_failed_git(
         assert await gitrepo.run_bounded("/m.git", "diff", max_bytes=100) == ("+partial", False)
 
 
-def test_the_impact_seed_count_is_code_impacts_own_file_cap() -> None:
+def test_the_seed_and_gate_caps_are_code_impacts_and_code_test_gates_own() -> None:
+    """The brief cuts what it sends to the reads' own input caps: past one, the read is
+    refused and the brief loses what it would have named."""
     from server.code.api.models_symbol import CodeImpactInput
+    from server.code.api.models_testing import CodeTestGateInput
 
-    caps = [
-        m.max_length
-        for m in CodeImpactInput.model_fields["files"].metadata
-        if hasattr(m, "max_length")
-    ]
-    assert caps == [rb.IMPACT_SEED_FILES]
+    def bound(model: Any, field: str, attr: str) -> list[Any]:
+        return [getattr(m, attr) for m in model.model_fields[field].metadata if hasattr(m, attr)]
+
+    assert bound(CodeImpactInput, "files", "max_length") == [rb.SEED_FILES]
+    assert bound(CodeImpactInput, "diff", "max_length") == [rb.MAX_DIFF_CHARS]
+    assert bound(CodeTestGateInput, "files", "max_length") == [rb.SEED_FILES]
+    assert bound(CodeTestGateInput, "diff", "max_length") == [rb.MAX_DIFF_CHARS]
+    assert bound(CodeTestGateInput, "limit", "le") == [rb.GATE_ROWS]
 
 
 @pytest.mark.asyncio
@@ -777,3 +870,11 @@ async def test_a_typed_untagged_or_conflicted_decision_is_read_and_checked(
     assert [(r["memory_key"], r["status"]) for r in read.served] == [("design/spill", status)]
     sec = _section(read.served, DIFF)
     assert sec["verdict"] == "check" and sec["rows"][0]["names"] == ["DB::SpillingHashSet"]
+
+
+def test_rationale_is_unlimited_by_default_but_honors_a_positive_cap():
+    rows = [_row(f"design/{i}", "Decided Z.", ["decision"], line="x" * 300) for i in range(8)]
+    unlimited = rb.rationale_section(rows, DIFF, budget_tokens=0)
+    assert len(unlimited["rows"]) == len(rows) and not unlimited["truncated"]
+    bounded = rb.rationale_section(rows, DIFF, budget_tokens=1)
+    assert bounded["rows"] == [] and bounded["truncated"]

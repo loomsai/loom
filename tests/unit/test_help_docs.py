@@ -19,6 +19,7 @@ from server.help.domain import index as docs_index
 from server.operations.registry import OPERATIONS_BY_NAME
 from server.operations.toolsets import MCP_ASSISTANT_OPS, listed_under_all, op_toolsets
 from server.transport import gates
+from tests.unit.markdown_links import site_ids
 
 _PAGE = """# Sharing
 
@@ -55,6 +56,30 @@ def test_a_page_splits_at_its_headings_and_skips_fenced_ones() -> None:
     assert "# not a heading" in sections[1].text
     assert sections[0].audience == "user"
     assert docs_index.split_page("operations/x.md", _PAGE)[0].audience == "operator"
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        "seo:\n  title: Metadata only\nmode: center\npagination: false",
+        "description: Metadata only\nseo:\n  title: A search title",
+    ],
+)
+def test_site_frontmatter_stays_out_of_the_title_outline_and_search(metadata: str) -> None:
+    path = "features/sharing.md"
+    ix = docs_index.build([(path, f"---\n{metadata}\n---\n\n{_PAGE}")])
+    page = docs_index.section_text(ix, path, ())
+    assert page is not None and page.title == "Sharing"
+    assert page.text.startswith("# Sharing")
+    assert docs_index.page_sections(ix, path)[0].anchor == "sharing"
+    assert docs_index.search(ix, "Metadata", 1) == []
+
+
+def test_a_leading_rule_is_kept_when_it_does_not_open_yaml_metadata() -> None:
+    text = "---\n\n# Sharing\n\nRead this first.\n\n---\n\n## Collections"
+    sections = docs_index.split_page("features/sharing.md", text)
+    assert [s.heading for s in sections] == ["", "Sharing", "Collections"]
+    assert sections[0].text == "---"
 
 
 def test_anchors_are_the_ones_the_doc_link_check_resolves() -> None:
@@ -174,6 +199,22 @@ def test_a_page_that_cannot_be_read_is_left_out(tmp_path: Path) -> None:
     (tmp_path / "good.md").write_text("# Good\n\nsharing\n")
     (tmp_path / "bad.md").write_bytes(b"# Bad\n\n\xff\xfe sharing\n")
     assert [p for p, _ in docs.pages(tmp_path)] == ["good.md"]
+
+
+def test_only_doc_sources_are_indexed_after_a_site_build(tmp_path: Path) -> None:
+    paths = (
+        "guides/connect.md",
+        ".blume-content/guides/connect.md",
+        ".vercel/output/static/docs/guides/connect.md",
+        "dist/client/guides/connect.md",
+        "node_modules/dependency/README.md",
+        "development/testing.md",
+    )
+    for path in paths:
+        file = tmp_path / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("# Connect\n\nConnect an agent.\n")
+    assert [path for path, _ in docs.pages(tmp_path)] == ["guides/connect.md"]
 
 
 def test_a_section_read_carries_no_outline(shipped_docs) -> None:
@@ -367,3 +408,23 @@ def test_a_page_read_names_each_heading_as_the_page_writes_it(shipped_docs) -> N
         ("See [the roles](roles.md)", "see-the-rolesrolesmd"),
         ("Setext", "setext"),
     ]
+
+
+def _level(section: str) -> int:
+    """The level of the heading a section starts with, ATX or setext."""
+    first, _, rest = section.partition("\n")
+    if first.startswith("#"):
+        return len(first) - len(first.lstrip("#"))
+    return 1 if rest.startswith("=") else 2
+
+
+def test_every_shipped_heading_gets_the_anchor_the_docs_site_gives_it() -> None:
+    # A help citation links its section on the docs site by this index's anchor.
+    mismatched = []
+    for path, text in docs.pages(DOCS_DIR):
+        sections = [s for s in docs_index.split_page(path, text) if s.breadcrumb]
+        headings = [(_level(s.text), s.heading) for s in sections]
+        for section, site in zip(sections, site_ids(headings), strict=True):
+            if site is not None and section.anchor != site:
+                mismatched.append(f"{path}: {section.heading} -> {section.anchor}, site {site}")
+    assert mismatched == []

@@ -149,7 +149,13 @@ async def test_source_evidence_rows_take_the_message_day_then_the_observation_da
     monkeypatch.setattr("server.memory.app.evidence.write_evidence_rows", fake_write)
     monkeypatch.setattr(ev, "messages_source_resource_id", lambda inp: "")
     inp = SimpleNamespace(
-        org="dev", namespace="ns", agent="bot", user_id="-", session_id="s1", run_id="-"
+        org="dev",
+        namespace="ns",
+        agent="bot",
+        user_id="-",
+        session_id="s1",
+        run_id="-",
+        extra_tags=[],
     )
     msgs = [
         {"role": "user", "content": "stamped", "timestamp": "2023-03-13T16:33"},

@@ -25,8 +25,8 @@ consumer's fan-out (it sends the same grep to several namespaces inside 10 s).
         --base-url http://127.0.0.1:7875 --token-file scratch/bench.token \\
         --rounds 3 --concurrency 4 --include-successes --json out.json
 
-House conventions: standalone argparse+httpx, the pure fold shared with the
-gauge in server/observability/grep_replay_probe.py, every statement
+House conventions: standalone argparse+httpx, the recount and the pure fold
+tested in tests/unit/test_grep_wrong_abstain_probe.py, every statement
 analyzer-tested in tests/integration/test_search_statements_pass_analyzer.py.
 """
 
@@ -39,13 +39,13 @@ import os
 import statistics
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from bench._http import apost
-from server.observability import grep_replay_probe as probe
 
 LEDGER_ROWS_SQL = """
 SELECT ts, org, namespace, consumer, query AS pattern, route, top_k, result_count,
@@ -64,6 +64,87 @@ ORDER BY ts
 """
 
 ReplayKey = tuple[str, str, str, str, str, str]  # org, ns, pattern, prefix, mode, limit
+
+# `multiSearchAllPositions` accepts at most this many needles per call.
+MULTISEARCH_MAX_NEEDLES = 255
+
+# One pass over the namespace's live chunks: hits[i] = chunks under
+# prefixes[i] ('' = any path) containing pats[i]. sumForEach over no rows is
+# an empty array — the caller pads.
+RECOUNT_SQL = """
+SELECT sumForEach(arrayMap((hit, pre) -> toUInt32(hit > 0 AND startsWith(path, pre)),
+                           multiSearchAllPositions(content, {pats:Array(String)}),
+                           {prefixes:Array(String)})) AS hits,
+       count() AS chunks
+FROM loom.code_chunks FINAL
+WHERE org = {org:String} AND namespace = {ns:String}
+  AND tombstoned_at IS NULL
+"""
+
+Pair = tuple[str, str]  # (pattern, path_prefix)
+
+
+def batches(pairs: Sequence[Pair], size: int = MULTISEARCH_MAX_NEEDLES) -> list[list[Pair]]:
+    """Distinct (pattern, prefix) pairs, order kept, in slices of at most `size`."""
+    seen: dict[Pair, None] = dict.fromkeys((str(p), str(pre or "")) for p, pre in pairs if p)
+    uniq = list(seen)
+    return [uniq[i : i + size] for i in range(0, len(uniq), size)]
+
+
+def recount(client: Any, org: str, ns: str, pairs: Sequence[Pair]) -> dict[Pair, int]:
+    """{(pattern, prefix): live chunks under prefix containing pattern} for
+    one namespace, one scan per 255 distinct pairs. `client` is a sync
+    clickhouse-connect client: `query(sql, parameters=...)`."""
+    out: dict[Pair, int] = {}
+    for batch in batches(pairs):
+        params = {
+            "org": org,
+            "ns": ns,
+            "pats": [p for p, _ in batch],
+            "prefixes": [pre for _, pre in batch],
+        }
+        rows = [tuple(r) for r in client.query(RECOUNT_SQL, parameters=params).result_rows]
+        hits = list(rows[0][0]) if rows and rows[0] and rows[0][0] else []
+        hits += [0] * (len(batch) - len(hits))
+        out.update(zip(batch, (int(h) for h in hits), strict=False))
+    return out
+
+
+def fold(
+    abstains: Sequence[tuple[str, str, str, str, str, int]],
+    corpus: dict[tuple[str, str], dict[Pair, int]],
+) -> list[dict[str, Any]]:
+    """Pure: per (org, namespace, consumer), abstained calls, wrong calls (pattern
+    present in the corpus under the call's prefix), and the wrong patterns with
+    their counts. A consumer with abstains and no wrong ones reads 0."""
+    by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for org, ns, consumer, pattern, prefix, calls in abstains:
+        row = by_key.setdefault(
+            (org, ns, consumer),
+            {
+                "org": org,
+                "namespace": ns,
+                "consumer": consumer,
+                "abstain_calls": 0,
+                "wrong_calls": 0,
+                "wrong_patterns": [],
+            },
+        )
+        row["abstain_calls"] += int(calls)
+        hits = int(corpus.get((org, ns), {}).get((pattern, prefix or ""), 0))
+        if hits > 0:
+            row["wrong_calls"] += int(calls)
+            row["wrong_patterns"].append(
+                {
+                    "pattern": pattern,
+                    "path_prefix": prefix or "",
+                    "calls": int(calls),
+                    "corpus": hits,
+                }
+            )
+    for row in by_key.values():
+        row["wrong_patterns"].sort(key=lambda d: (-d["corpus"], d["pattern"], d["path_prefix"]))
+    return sorted(by_key.values(), key=lambda r: (r["org"], r["namespace"], r["consumer"]))
 
 
 def _client(env_file: str | None) -> Any:
@@ -111,15 +192,13 @@ def ledger_rows(
     return rows
 
 
-def recount_all(
-    ch: Any, rows: list[dict[str, Any]]
-) -> dict[tuple[str, str], dict[probe.Pair, int]]:
-    by_ns: dict[tuple[str, str], list[probe.Pair]] = {}
+def recount_all(ch: Any, rows: list[dict[str, Any]]) -> dict[tuple[str, str], dict[Pair, int]]:
+    by_ns: dict[tuple[str, str], list[Pair]] = {}
     for r in rows:
         by_ns.setdefault((str(r["org"]), str(r["namespace"])), []).append(
             (str(r["pattern"]), str(r["path_prefix"]))
         )
-    return {key: probe.recount(ch, key[0], key[1], pairs) for key, pairs in by_ns.items()}
+    return {key: recount(ch, key[0], key[1], pairs) for key, pairs in by_ns.items()}
 
 
 def _call_body(r: dict[str, Any]) -> dict[str, Any]:
@@ -202,12 +281,12 @@ async def replay(
 
 def report(
     rows: list[dict[str, Any]],
-    corpus: dict[tuple[str, str], dict[probe.Pair, int]],
+    corpus: dict[tuple[str, str], dict[Pair, int]],
     replayed: dict[ReplayKey, dict[str, Any]] | None,
 ) -> dict[str, Any]:
     """Pure: the per-consumer table and the per-call detail."""
     abstains = [r for r in rows if int(r.get("abstain") or 0) == 1]
-    folded = probe.fold(
+    folded = fold(
         [(*_consumer_key(r), str(r["pattern"]), str(r["path_prefix"]), 1) for r in abstains],
         corpus,
     )

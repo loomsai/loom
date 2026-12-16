@@ -13,7 +13,7 @@ from typing import Any
 
 from fastapi import FastAPI
 
-from server.auth import claims, device, oauth
+from server.auth import claims, device, oauth, platform_signin
 from server.auth.oauth_store import ClickHouseStore, Grant
 from server.identity.app import password_link
 
@@ -24,6 +24,7 @@ def oauth_app() -> FastAPI:
     app.add_exception_handler(oauth.OAuthError, oauth.oauth_error_response)
     app.add_exception_handler(claims.Busy, oauth._busy_response)
     app.include_router(oauth.router)
+    app.include_router(platform_signin.router)
     app.include_router(device.router)
     app.include_router(password_link.router)
     app.include_router(oauth.connect_router)
@@ -36,14 +37,29 @@ class MemoryOAuthStore(ClickHouseStore):
         self.clients: dict[str, dict[str, Any]] = {}
         self.refresh: dict[str, Grant] = {}  # by token id
         self.owed: set[str] = set()
+        self._lagging = False
 
     async def _get(self, key: str) -> str | None:
+        if self._lagging and key.startswith("family:"):
+            self._lagging = False
+            return None  # a Keeper replica that has not seen the key yet
         return self.keeper.get(key)
+
+    def lag_once(self) -> None:
+        """The next read of a session key comes from a Keeper replica a moment
+        behind, which has not seen the key yet."""
+        self._lagging = True
+
+    async def _get_many(self, keys: list[str]) -> dict[str, str]:
+        return {k: self.keeper[k] for k in keys if k in self.keeper}
 
     async def _swap(self, key: str, old: str | None, new: str, expires_at: int) -> str | None:
         if self.keeper.get(key) == old:
             self.keeper[key] = new
         return self.keeper.get(key)
+
+    async def _advance(self, key: str, old: str | None, new: str, expires_at: int) -> str | None:
+        return await self._swap(key, old, new, expires_at)
 
     async def save_client(self, client_id: str, redirect_uris: list[str], name: str) -> None:
         self.clients[client_id] = {"redirect_uris": list(redirect_uris), "client_name": name}
@@ -55,14 +71,14 @@ class MemoryOAuthStore(ClickHouseStore):
         # The columns the real store keeps: neither the spend held nor a takeover mark.
         self.refresh[rid] = {k: v for k, v in g.items() if k not in ("held", "taken_over")}  # type: ignore[assignment]
 
-    async def _refresh_grant(self, rid: str) -> Grant | None:
+    async def refresh_grant(self, rid: str) -> Grant | None:
         g = self.refresh.get(rid)
         return dict(g) if g else None  # type: ignore[return-value]
 
     async def owe_revocation(self, family: str, reason: str) -> None:
         self.owed.add(family)
 
-    async def session_ended(self, family: str) -> bool:
+    async def revocation_stored(self, family: str) -> bool:
         from server.auth import revocation
 
         return revocation.is_revoked(family) or family in self.owed

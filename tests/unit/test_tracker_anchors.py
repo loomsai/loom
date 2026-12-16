@@ -265,7 +265,7 @@ PATH = "src/Storages/MergeTree/MergeTreeData.cpp"
 
 
 class _Repo:
-    async def pr_history_for(self, org, ns, *, paths=None, symbol_names=None, limit=5):
+    async def pr_history_for(self, org, ns, *, paths=None, symbol_names=None, limit=5, before=None):
         return [
             {
                 "pr_number": 900,
@@ -278,7 +278,7 @@ class _Repo:
         ]
 
     async def review_comments_for(
-        self, org, ns, paths, *, exclude_pr=0, limit=30, humans_only=True
+        self, org, ns, paths, *, exclude_pr=0, limit=30, humans_only=True, before=None
     ):
         return []
 

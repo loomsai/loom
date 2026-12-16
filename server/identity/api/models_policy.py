@@ -65,7 +65,8 @@ class PolicyRuleOut(BaseModel):
 class PolicySetOutput(BaseModel):
     # The rule as stored.
     rule: PolicyRuleOut
-    # How many history leaves the condition has; each is one query per evaluation.
+    # How many history leaves the condition has; each is one query per evaluation, and a
+    # breadth fraction also reads the namespace's cached row count.
     leaf_count: int
     # Did this change WIDEN what agents may do (raise a cap, drop a
     # correlation, disable, downgrade mode)? Narrowing is quiet; widening
@@ -126,7 +127,7 @@ class PolicyCheckInput(BaseModel):
     )
     # Evaluate these rules instead of the stored ones — validate a rule before
     # storing it, or replay a stored trace against a candidate rule.
-    rules: list[dict[str, Any]] | None = None
+    rules: list[dict[str, Any]] | None = Field(default=None, fail_fast=True)
 
 
 class PolicyCheckOutput(BaseModel):

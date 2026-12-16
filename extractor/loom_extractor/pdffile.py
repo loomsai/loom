@@ -15,6 +15,14 @@ complete when its text was not read. A page of text with a smaller picture,
 which OCR leaves (but one its own text fills, a scan's text layer), is listed
 in `attrs.images_unread`, with one warning for the file.
 
+Text drawn invisibly (render mode 3) is hidden text, read apart into one
+paragraph block after its page's (`attrs.hidden_text`), unless it lies over a
+scan, whose text layer it is: an image of 50 pixels per inch or more under
+which any visible text (a stamp or a page number added to the scan) holds under
+a tenth of the invisible text's characters. A page whose drawing could not be
+read whole keeps its invisible text over no known scan as text, and the artifact
+says the file was not checked (`attrs.hidden_checked`). Colour is not read.
+
 Pure and I/O-free.
 """
 
@@ -46,16 +54,21 @@ from loom_extractor.artifact import (
     Table,
 )
 from loom_extractor.csvfile import typed_cell
+from loom_extractor.hidden import SCAN_MIN_PPI, mark
 from loom_extractor.tabular import EMPTY, Budget, Cell, Rows, counted
 from loom_extractor.tabular import table as tabular_table
 
-PARSER_VERSION = "4"  # a page of text names the pictures OCR leaves as not read
+PARSER_VERSION = "5"  # invisible text is marked hidden
 # A page's layout is trusted when its elements hold this share of the letters
 # and digits its text layer holds (counted apart from spacing, which the text
 # layer gets wrong where it runs two words together); under it the page is
 # read as its text layer.
 _TRUSTED = 0.998  # not a setting: a guard against a layout reading that drops text
 _MAX_FURNITURE = 200  # not a setting: the furniture lines the artifact names
+_MAX_COVER_TESTS = 2_000_000  # not a setting: the run-in-picture tests one page may take
+# Not a setting: the share of a scan's text layer, in characters, that visible text
+# over the scan (a stamp, a page number, a filing header) stays under.
+_STAMP_SHARE = 0.1
 _NEEDS_OCR = "no text layer: its images need OCR, which is not run"
 
 
@@ -219,6 +232,9 @@ class _Page:
     # OCR's lines in a picture on a page with text (a diagram's labels): read
     # as text, apart from the page's tables and headings
     pictured: list[layout.Line] = field(default_factory=list)
+    hidden: list[str] = field(default_factory=list)  # its invisible text's lines, read apart
+    # invisible text kept as text: its drawing was not read whole, or past _MAX_COVER_TESTS
+    hidden_unchecked: bool = False
 
 
 def _read_layout(
@@ -338,8 +354,54 @@ def _read_layout(
             for p in [*shown, *shown_inline]
         )
     )
+    whole = drew is not None and drew.whole
+    found = _without_hidden(read, found, [*shown, *shown_inline], whole)
     read.lines = layout.lines_of(found, layout.text_words(read.text), read.dropped)
     return rules
+
+
+def _without_hidden(
+    read: _Page, found: list[layout.Span], pictures: list[layout.Picture], whole: bool
+) -> list[layout.Span]:
+    """The page's runs without its hidden text, which goes to `read.hidden`: an
+    invisible run is hidden unless it lies over a scan (`_scan`), whose text layer
+    it is. When the drawing was not read whole (`whole`), or past
+    _MAX_COVER_TESTS, an invisible run over no known scan is kept as text and the
+    page is not checked."""
+    invisible = [s for s in [*found, *read.other] if s.invisible]
+    if not invisible:
+        return found
+    visible = [s for s in [*found, *read.other] if not s.invisible]
+    scans = [p for p in pictures if p.ppi >= SCAN_MIN_PPI]
+    if (len(visible) + len(invisible)) * len(scans) > _MAX_COVER_TESTS:
+        read.hidden_unchecked = True
+        return found
+    scans = [p for p in scans if _scan(p, visible, invisible)]
+    hidden = {id(s) for s in invisible if not any(p.holds(s) for p in scans)}
+    if hidden and not whole:
+        read.hidden_unchecked = True
+        return found
+    read.hidden = [
+        ln.text
+        for ln in layout.lines_of((s for s in found if id(s) in hidden), dropped=read.dropped)
+    ]
+    read.hidden += [s.text for s in read.other if id(s) in hidden]
+    read.other = [s for s in read.other if id(s) not in hidden]
+    return [s for s in found if id(s) not in hidden]
+
+
+def _scan(
+    picture: layout.Picture, visible: list[layout.Span], invisible: list[layout.Span]
+) -> bool:
+    """Whether the invisible runs over `picture`, one of SCAN_MIN_PPI or more, are
+    its text layer: the visible text over it, if any, is what is added to a scan
+    (a stamp, a page number), under _STAMP_SHARE of their characters. A page's own
+    text over a blank image is not."""
+
+    def chars(spans: list[layout.Span]) -> int:
+        return sum(len(s.text) for s in spans if picture.holds(s))
+
+    return chars(visible) < _STAMP_SHARE * chars(invisible)
 
 
 def _filled(found: list[layout.Span], picture: layout.Picture) -> bool:
@@ -449,6 +511,8 @@ def _layout_chars(read: _Page) -> Counter[str]:
         chars.update(layout.text_chars(t))
     for s in [*read.other, *read.dropped]:
         chars.update(layout.text_chars(s.text))
+    for t in read.hidden:
+        chars.update(layout.text_chars(t))
     return chars
 
 
@@ -592,8 +656,22 @@ def _emit(
         else:
             kind: BlockType = "list" if e.kind == "item" else "paragraph"
             acc.add(kind, e.text, loc, **marks)
+    _emit_rotated(acc, read)
+
+
+def _emit_rotated(acc: Blocks, read: _Page) -> None:
+    """The page's visible text in another direction, a paragraph block per run."""
+    loc = Locator(page_start=read.number, page_end=read.number)
     for s in read.other:
         acc.add("paragraph", s.text, loc, orientation="rotated")
+
+
+def _emit_hidden(acc: Blocks, read: _Page) -> None:
+    """The page's hidden text as one paragraph block after its own."""
+    if read.hidden:
+        loc = Locator(page_start=read.number, page_end=read.number)
+        place = mark("render_mode_invisible", f"page {read.number}")
+        acc.add("paragraph", "\n".join(read.hidden), loc, hidden_text=place)
 
 
 def _emit_table(
@@ -690,6 +768,7 @@ def extract_pdf(data: bytes) -> Artifact:
             raise
         except Exception as e:  # noqa: BLE001 — a page whose layout cannot be read is read as its text layer
             read.lines, read.pictured, read.ocr, read.unread = [], [], False, False
+            read.hidden, read.hidden_unchecked = [], True  # its runs are unread
             try:
                 imaged = _has_image(page, reader)
             except MemoryError:
@@ -720,14 +799,26 @@ def extract_pdf(data: bytes) -> Artifact:
             # a scan's layout not trusted: its OCR lines are its text
             text = "\n".join(ln.text for ln in read.lines)
             _page(acc, text, read.number, read.headings, shift, ocr=True)
+        elif read.elements is None and read.hidden:
+            # its visible text, as the layout read it: the text layer holds the hidden too
+            text = "\n".join(ln.text for ln in read.lines)
+            _page(acc, text, read.number, read.headings, shift)
+            _emit_rotated(acc, read)
         elif read.elements is None:
             _page(acc, read.text, read.number, read.headings, shift)
         else:
             _emit(acc, read, budget, tables, failed)
+        _emit_hidden(acc, read)
         loc = Locator(page_start=read.number, page_end=read.number)
         for ln in read.pictured:
             acc.add("paragraph", ln.text, loc, ocr=True)
     attrs: dict[str, Any] = {"pages": len(pages)}
+    unchecked = [r.number for r in reads if r.hidden_unchecked]
+    attrs["hidden_checked"] = not unchecked
+    warnings += [
+        f"page {n}: hidden text was not checked: what it draws could not be read whole"
+        for n in unchecked
+    ]
     ocr_pages = [r.number for r in reads if r.ocr]
     if ocr_pages:
         attrs["ocr_pages"] = ocr_pages

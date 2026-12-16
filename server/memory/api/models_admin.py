@@ -1,12 +1,15 @@
-"""memory.* operator / maintenance ops — reindex, agents_list, consolidate, consolidations.list."""
+"""memory.* operator / maintenance ops — reindex, agents_list, consolidate,
+consolidate_apply, consolidations.list."""
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from server.memory.api.models_common import _Identity
+from server.code.domain.event_coverage import EventCoverage
+from server.memory.api.models_common import IdentityName, _Identity
 
 
 class MemoryConsolidateInput(_Identity):
@@ -20,7 +23,8 @@ class MemoryConsolidateInput(_Identity):
       4. Write the merged memory; tombstone the merged-from keys; audit
       5. Return one entry per merge
 
-    `dry_run=True` skips step 4 (preview only). Cost: one LLM call per cluster.
+    `dry_run=True` skips step 4 (preview only). Cost: one LLM call per cluster, under
+    `dry_run` too; a consolidation run is recorded per cluster outside `dry_run`.
     """
 
     # At most this many of the identity's newest eligible rows are clustered.
@@ -36,9 +40,27 @@ class MemoryConsolidateInput(_Identity):
             "from being consolidated away before retrieval can use them."
         ),
     )
-    # True still runs the merge LLM calls but writes nothing: no canonical row, no
-    # tombstones.
-    dry_run: bool = False
+    dry_run: bool = Field(
+        default=False,
+        description=(
+            "True previews: one model call per cluster, no memory written and no "
+            "consolidation run recorded; a merging call asks the model again, so its "
+            "merges can differ."
+        ),
+    )
+
+
+class ConsolidateMember(BaseModel):
+    """One memory of a previewed cluster, as the merge read it."""
+
+    memory_key: str
+    memory_id: str
+    # The memory's stored content hash: `memory.consolidate_apply` takes it back as sent.
+    content_sha256: str
+    # The first 600 characters of the memory's text.
+    value: str
+    # True when the text is longer than `value` shows.
+    value_truncated: bool = False
 
 
 class MemoryConsolidateResult(BaseModel):
@@ -49,6 +71,11 @@ class MemoryConsolidateResult(BaseModel):
     canonical_value: str
     merged_keys: list[str]
     cluster_size: int
+    # Under `dry_run`, the 64 hex digits `memory.consolidate_apply` takes to write this
+    # cluster as previewed; '' on a merging call, whose result is already written.
+    cluster_hash: str = ""
+    # Under `dry_run`, the cluster's memories, oldest first; empty on a merging call.
+    members: list[ConsolidateMember] = Field(default_factory=list)
 
 
 class MemoryConsolidateOutput(BaseModel):
@@ -63,13 +90,19 @@ class MemoryConsolidateOutput(BaseModel):
     # Clusters not merged: the merge LLM call failed or returned an unparseable or
     # incomplete JSON object, the merge guard refused it, a merged row changed since
     # the read, the summary's keys were taken, or the summary could not be embedded.
-    # Each is logged and recorded in loom.consolidation_runs with status='failed' or
-    # 'refused_lossy' (never silently skipped).
+    # Each is logged and, outside `dry_run`, recorded in loom.consolidation_runs with
+    # status='failed' and its cause in `failure_reason`.
     clusters_failed: int = 0
     # Of the failed clusters, those the merge guard refused because the merged
     # text lost a date, quantity, identifier, name or negation one source
     # carried; the sources stay as they were.
     clusters_refused_lossy: int = 0
+    # Clusters left as they are because a required regression suite covers one of their
+    # keys: left out before the merge model is asked (recorded with status='skipped'), or
+    # refused when the model named such a key for the summary (also counted in
+    # `clusters_failed`). A person revises such a key once the suite holds passing
+    # results for the new text.
+    clusters_checks_required: int = 0
     # Always 0: rows newer than `min_age_seconds` are left out of the read, not
     # counted.
     skipped_in_flight: int = 0
@@ -77,6 +110,79 @@ class MemoryConsolidateOutput(BaseModel):
     tokens_in: int = 0
     # Completion tokens of the merge LLM calls.
     tokens_out: int = 0
+
+
+# ============================================================
+# memory.consolidate_apply — write the clusters a dry run previewed
+# ============================================================
+
+
+class ConsolidateApplyMember(BaseModel):
+    """A member of a previewed cluster, as the preview answered it; `value` is not read."""
+
+    memory_key: str
+    memory_id: str
+    content_sha256: str
+
+
+class ConsolidateApplyCluster(BaseModel):
+    """One `consolidated` entry of a `memory.consolidate` dry run, as it was answered.
+
+    It is sent back whole or cut to these fields; `merged_keys` and `cluster_size` are
+    not read."""
+
+    cluster_hash: str = Field(
+        pattern=r"^[0-9a-f]{64}$",
+        description="The `cluster_hash` the dry run answered for this cluster, unchanged.",
+    )
+    canonical_key: str = Field(
+        min_length=1, description="The previewed `canonical_key`, unchanged."
+    )
+    canonical_value: str = Field(
+        min_length=1,
+        description="The previewed `canonical_value`, unchanged: an edited text is skipped.",
+    )
+    # 1000 is the most rows a preview reads (`MemoryConsolidateInput.limit`).
+    members: list[ConsolidateApplyMember] = Field(
+        min_length=2,
+        max_length=1000,
+        description="The previewed `members`, each with its key, id and content hash.",
+        fail_fast=True,
+    )
+
+
+class MemoryConsolidateApplyInput(_Identity):
+    """Write the clusters a `memory.consolidate` dry run previewed, with no model call.
+
+    Each is written as previewed. `agent` and `user_id` are the preview's."""
+
+    clusters: list[ConsolidateApplyCluster] = Field(
+        min_length=1,
+        max_length=50,
+        description="The previewed clusters to merge, at most 50 a call.",
+    )
+
+
+class ConsolidateApplyResult(BaseModel):
+    cluster_hash: str
+    # `applied`: the summary is stored and the members retired. `already_applied`: an
+    # earlier call did both; nothing written. `skipped`: nothing written; preview again
+    # (`changed`, `unsafe_merge`, `checks_required`) or send it again (`not_reached`).
+    # `failed`: the summary could not be written; `reason` names why.
+    status: str
+    # '' for `applied` with every member retired; `members_left_live` when one changed
+    # while the summary was written and stays beside it.
+    reason: str = ""
+    # The key that holds the summary: the cluster's own key when the previewed one was
+    # taken; '' when no summary exists.
+    canonical_key: str = ""
+    # The member keys this call retired.
+    retired_keys: list[str] = Field(default_factory=list)
+
+
+class MemoryConsolidateApplyOutput(BaseModel):
+    # One entry for each cluster sent, in the order sent.
+    clusters: list[ConsolidateApplyResult] = Field(default_factory=list)
 
 
 # ============================================================
@@ -89,7 +195,7 @@ class ConsolidationsListInput(_Identity):
     optional — runs aggregate across them when omitted."""
 
     agent: str = "-"
-    user_id: str = "-"
+    user_id: IdentityName = "-"
     # At most this many runs returned, newest first.
     limit: int = Field(default=50, ge=1, le=500)
 
@@ -129,7 +235,7 @@ class MemoryAgentsListInput(_Identity):
     which agents exist."""
 
     agent: str = "-"
-    user_id: str = "-"
+    user_id: IdentityName = "-"
 
 
 class MemoryAgentsListOutput(BaseModel):
@@ -143,12 +249,17 @@ class MemoryHealthInput(_Identity):
     sentinels — the report aggregates across them."""
 
     agent: str = "-"
-    user_id: str = "-"
+    user_id: IdentityName = "-"
     # A live row with no recall credit and no agent read in this many days is silent;
     # `silent_older` also needs the row to be older than this.
     silent_after_days: int = Field(default=30, ge=1, le=3650)
     # How many entries `top_recalled` lists.
     top_k: int = Field(default=10, ge=1, le=50)
+    # True skips the scan of the live rows: only `staleness.event_*`,
+    # `staleness.upstream_*` and `conflicted` are filled, and every other count is 0.
+    events_only: bool = False
+    # How many ISO weeks, this one included, `user_corrections` reports (1-12).
+    correction_weeks: int = Field(default=12, ge=1, le=12)
 
 
 class MemoryHealthTypeRow(BaseModel):
@@ -167,6 +278,21 @@ class MemoryHealthTopRow(BaseModel):
     last_recalled_at: datetime | None = None
 
 
+class EventStaleSample(BaseModel):
+    """One out-of-date memory and the event that makes it so."""
+
+    memory_key: str
+    memory_id: str
+    ref: str  # "#4127", or a branch name
+    kind: str  # pr | issue | branch
+    state: str  # merged | closed
+    state_reason: str = ""  # "not_planned" for an issue closed as not planned
+    event_at: datetime  # when the item merged or closed
+    cue: str  # the in-flight wording's class, such as `until`
+    by: str  # the memory's writer, as its actor names it
+    phrase: str  # "PR #4127 merged 2026-12-09"
+
+
 class MemoryHealthStaleness(BaseModel):
     """Staleness distribution of the live rows: how old they are, how many carry a
     validity end or an expiry, how many are pinned, and how long since ranking last saw
@@ -180,6 +306,29 @@ class MemoryHealthStaleness(BaseModel):
     pinned: int = 0
     days_since_reinforced_p50: int = 0
     days_since_reinforced_p90: int = 0
+    # Memories out of date: one names a PR or issue as unfinished that merged or closed
+    # after it was written. Only repositories the caller may read are counted.
+    event_flagged: int = 0
+    # True when `event_flagged` is a lower bound: the namespace holds 10,000 references
+    # or more, or more than 1,000 out-of-date memories.
+    event_flagged_lower_bound: bool = False
+    # The out-of-date memories, newest event first, at most 50.
+    event_flagged_rows: list[EventStaleSample] = Field(default_factory=list)
+    # Whether out-of-date checks run for each repository the namespace's memories name
+    # that the caller may read, and for the request's X-Loom-Repo repository; at most 20.
+    event_coverage: list[EventCoverage] = Field(default_factory=list)
+    # Memories that rest on a memory that changed after they were written or last
+    # confirmed, one count a memory and edge, inside the caller's read scope; null when
+    # the count could not be read.
+    upstream_flagged: int | None = None
+    # True when `upstream_flagged` is a lower bound: the count had no time left to start,
+    # stopped at its time or at 1,000 notes, or found 2,000 changed upstream keys in one
+    # window of links.
+    upstream_flagged_lower_bound: bool = False
+    # Whether the namespace may hold a `depends_on` or `derived_from` edge that raises
+    # these notes: false means it holds none, so no memory of it can be counted; null
+    # when that could not be read.
+    upstream_edges: bool | None = None
 
 
 class MemoryHealthFootprint(BaseModel):
@@ -189,6 +338,75 @@ class MemoryHealthFootprint(BaseModel):
     value_chars: int = 0
     value_tokens_est: int = 0
     tokens_per_row_est: float = 0.0
+
+
+class MemoryHealthStoreWrites(BaseModel):
+    """Agent and harness writes by store over the sessions closed in the report's
+    window, from the coding plugins' per-session counts (`metadata.store_writes` of
+    their runs)."""
+
+    # Sessions closed in the window whose run carries counts.
+    sessions: int = 0
+    # Agent saves to Loom; null when no session measured them.
+    loom: int | None = None
+    # Agent saves to Claude Code auto memory or Codex memories; null when not measured.
+    native: int | None = None
+    # Native memory files new or changed during a session that no edit of its own agent
+    # names; null when not measured. They include another session's edits to the same
+    # folder and the agent's shell writes, and a file counts once for each session open
+    # when it changed.
+    harness: int | None = None
+    # native / (loom + native) over the sessions that measured both, 0..1; null when
+    # that sum is 0.
+    native_share: float | None = None
+
+
+class UserCorrectionWeek(BaseModel):
+    """One ISO week of the namespace's user corrections."""
+
+    # The ISO week, as `2026-W07`.
+    week: str
+    # Its Monday.
+    start: date
+    # The user turns session captures examined, the sessions they came from, and the
+    # corrections found in them that nobody dismissed.
+    turns: int
+    sessions: int
+    corrections: int
+    # Corrections per 100 user turns and per session; null when no turn was examined.
+    per_100_turns: float | None = None
+    per_session: float | None = None
+
+
+class UserCorrectionRate(BaseModel):
+    """How often users corrected their coding agents in the namespace, by ISO week."""
+
+    # Whether captures here count user corrections now (`memory.user_corrections.list`).
+    counting: bool
+    # The requested weeks, oldest first, a week with no examined turn included.
+    weeks: list[UserCorrectionWeek] = Field(default_factory=list)
+
+
+class MemoryHealthIdentity(BaseModel):
+    """Where the one-time identity pass stands in the namespace, and what it changed."""
+
+    # `swept` once the pass has swept the namespace. `pending` until then while it has
+    # repaired the namespace, its walk over every namespace has not ended, or a
+    # catch-up in hand has not passed the namespace's org. `not_needed` otherwise: the
+    # walk has ended and no catch-up in hand can still reach the namespace's org.
+    pass_state: Literal["pending", "swept", "not_needed"]
+    # Joins the identifier gate refuses that the pass cut, each with an entry.
+    healed: int | None = None
+    # Spelling-variant groups joined by this release.
+    variant_groups: int | None = None
+    # Graph rows written under a reversed join that the pass re-derived from their text.
+    repaired_rows: int | None = None
+    # Graph rows of such a join whose text names no single other name of its group.
+    not_rederived: int | None = None
+    # Rows search still serves that hold a joined name their text does not name.
+    residue_rows: int | None = None
+    # When the pass swept the namespace (ISO 8601, UTC).
+    swept_at: str | None = None
 
 
 class MemoryHealthOutput(BaseModel):
@@ -215,6 +433,22 @@ class MemoryHealthOutput(BaseModel):
     staleness: MemoryHealthStaleness = Field(default_factory=MemoryHealthStaleness)
     # Summed value length of the live rows and its chars/4 token estimate.
     footprint: MemoryHealthFootprint = Field(default_factory=MemoryHealthFootprint)
+    # Live conflicted rows in the caller's read scope, restatements of a replaced value
+    # included: the count the session primer's conflicts line and the Review queue badge
+    # read, cached per read scope for `LOOM_MEMORY_CONFLICTS_COUNT_TTL_S`. Null when the
+    # count could not be read, or from a server that does not report it.
+    conflicted: int | None = None
+    # Where the coding agents saved, over the sessions closed in the last
+    # `silent_after_days` days (from 00:00 UTC): null with no counted session, with
+    # `events_only`, or when the totals could not be read.
+    store_writes: MemoryHealthStoreWrites | None = None
+    # The weekly user-correction rate over `correction_weeks`. Null when it could not be
+    # read, before every replica keeps the events, with `events_only`, or from a server
+    # that does not report it.
+    user_corrections: UserCorrectionRate | None = None
+    # The one-time identity pass in this namespace. Null when it could not be read in
+    # time, or from a server that does not report it.
+    identity: MemoryHealthIdentity | None = None
 
 
 # ============================================================
@@ -228,16 +462,23 @@ class MemoryReindexInput(BaseModel):
     org: str
     namespace: str
     # Max rows per call (bounded to avoid spiking the embedder / holding CH locks).
-    # Caller pages by re-running until processed < limit.
     limit: int = Field(default=200, ge=1, le=2000)
     # Also re-embed rows already matching the current model (force a clean rebuild).
     force: bool = False
+    # The previous call's next_cursor, to go on below the last memory it embedded or left
+    # out; omit to start at the newest memory.
+    cursor: str | None = None
 
 
 class MemoryReindexOutput(BaseModel):
-    # Rows re-embedded in this call; call again until it is below `limit`.
+    # Rows re-embedded in this call.
     processed: int
-    # Always 0: rows already on the current model are not read unless `force`.
+    # Rows read but left as they were: the embedding model does not take their text (too
+    # long by Loom's count, or refused by the provider with a 400, 403, 413 or 422).
+    left_out: int = 0
+    # Pass as cursor to go on; null once the namespace was read to its oldest memory.
+    next_cursor: str | None = None
+    # Always 0: rows with a vector of the current model are not read unless `force`.
     skipped_already_current: int
     # The embedding model the rows were re-embedded under (the current one).
     target_model: str

@@ -35,6 +35,8 @@ from collections.abc import Callable
 from typing import Any
 
 from server.identity.domain.read_scope import ReadFilters, scope_and
+from server.memory.domain.temporal_sql import served_status_sql
+from server.observability import degradations
 from server.settings import settings
 
 log = logging.getLogger(__name__)
@@ -53,16 +55,18 @@ LIMIT {lim:UInt32}
 
 # Step 2: the live rows of exactly those keys. The key tuple is the sort key,
 # so PREWHERE is safe under FINAL: every version of a key
-# shares it. memory_type and tombstoned_at are not key columns, so they stay in
-# WHERE, after the merge.
-PROFILE_FETCH_SQL = """
+# shares it. memory_type, tombstoned_at and status are not key columns, so they
+# stay in WHERE, after the merge.
+PROFILE_FETCH_SQL = f"""
 SELECT namespace, agent, user_id, session_id, memory_key, value, created_at,
        cityHash64(concat(memory_key, '\\n', value)) AS text_hash
 FROM loom.memory FINAL
-PREWHERE org = {org:String}
+PREWHERE org = {{org:String}}
   AND (namespace, agent, user_id, session_id, memory_key)
-      IN {keys:Array(Tuple(String, String, String, String, String))}
+      IN {{keys:Array(Tuple(String, String, String, String, String))}}
 WHERE memory_type = 'profile' AND tombstoned_at IS NULL
+  -- a section that is proposed, rejected or retired is no hit and gets no stub
+  AND {served_status_sql()}
   -- a head scrubbed by memory.redact is no section to find
   AND redacted_at IS NULL
   -- a 'high' section is never embedded or ranked: no stub, no vector, no hit
@@ -227,6 +231,7 @@ async def _similarities(
     try:
         qv = await embedder.embed(query)
     except Exception as e:  # noqa: BLE001 — the leg degrades to lexical, never fails the search
+        degradations.partial("embedder", "profile_vector_dropped", e)
         log.debug("profile leg: query embed failed: %s", e)
         return {}
     by_ident = {_ident(r): r for r in rows}
@@ -289,6 +294,7 @@ async def _score_unvectored(
     try:
         vecs = await embedder.embed_many(texts)
     except Exception as e:  # noqa: BLE001 — the word rule still answers
+        degradations.partial("embedder", "profile_vector_dropped", e)
         log.debug("profile leg: on-the-fly embed failed: %s", e)
         return {}
     out: dict[Ident, float] = {}
@@ -354,8 +360,8 @@ async def queue_profile_reembed(
             )
             for r in rows
         ]
-        await memory_repo.insert_embedding_rows(stubs, ch=ch)
-        return len(stubs)
+        admitted = await memory_repo.insert_embedding_rows(stubs, ch=ch)
+        return len(admitted)
     except Exception as e:  # noqa: BLE001 — the read-side check heals it later
         log.warning("profile re-embed stub write failed: %s", e)
         return 0

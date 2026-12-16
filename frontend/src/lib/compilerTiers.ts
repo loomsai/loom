@@ -8,7 +8,7 @@
  */
 import type { CodeIndexStatus } from "../api";
 
-export type TierIcon = "cpp" | "typescript" | "go" | "python" | "none";
+export type TierIcon = "cpp" | "typescript" | "go" | "python" | "jvm" | "none";
 
 export interface TierCard {
   key: string;
@@ -17,11 +17,20 @@ export interface TierCard {
   watermark: string;
   lag: number;
   updatedAt?: string;
+  // What updatedAt is: when the watermark advanced, or for the JVM tier when the fast tier
+  // reached the watermark's commit, which its worker and the harness's upload date it by.
+  updatedLabel: "advanced" | "as of";
   workers: string[];
   note: string;
 }
 
-const ICONS: Record<string, TierIcon> = { clang: "cpp", typescript: "typescript", go: "go", python: "python" };
+const ICONS: Record<string, TierIcon> = {
+  clang: "cpp",
+  typescript: "typescript",
+  go: "go",
+  python: "python",
+  jvm: "jvm",
+};
 
 export function tierCards(st: Pick<CodeIndexStatus, "compiler_tiers">): TierCard[] {
   const tiers = st.compiler_tiers;
@@ -33,8 +42,9 @@ export function tierCards(st: Pick<CodeIndexStatus, "compiler_tiers">): TierCard
         icon: "none",
         watermark: "",
         lag: -1,
+        updatedLabel: "advanced",
         workers: [],
-        note: "No scip_producer on this entry and no compiler watermark yet. The tree's manifests (go.mod, tsconfig.json, CMakeLists.txt, pyproject.toml) decide which compiler worker owns it.",
+        note: "No scip_producer on this entry and no compiler watermark yet. The tree's manifests (go.mod, tsconfig.json, CMakeLists.txt, pyproject.toml, pom.xml) decide which compiler worker owns it.",
       },
     ];
   }
@@ -45,6 +55,7 @@ export function tierCards(st: Pick<CodeIndexStatus, "compiler_tiers">): TierCard
     watermark: t.commit,
     lag: t.lag,
     updatedAt: t.updated_at || undefined,
+    updatedLabel: t.producer === "jvm" ? "as of" : "advanced",
     workers: t.workers,
     note: t.note,
   }));

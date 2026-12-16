@@ -4,16 +4,21 @@ the memory keys it cites."""
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import (
     BaseModel,
     Field,
+    PrivateAttr,
+    SerializerFunctionWrapHandler,
+    model_serializer,
     model_validator,
 )
 
+from server.core.past_time import Coverage
 from server.memory.api.models_common import _Identity
-from server.memory.api.models_search import _MemorySearchHit
+from server.memory.api.models_search import SEARCH_BODY_BUDGET_MAX, _MemorySearchHit
+from server.operations.base import MCP_HIDDEN
 
 # ============================================================
 # memory.ask — grounded synthesis over recalled memories
@@ -70,7 +75,7 @@ class MemoryAskInput(_Identity):
     bodies: Literal["full", "excerpt", "none", "unit", "source"] | None = None
     # Token budget for whole bodies on the retrieval leg; None = the
     # memory.search default. Only matters with `bodies` "unit" or "source".
-    body_budget_tokens: int | None = Field(default=None, ge=200, le=32000)
+    body_budget_tokens: int | None = Field(default=None, ge=200, le=SEARCH_BODY_BUDGET_MAX)
     # bodies="source": 0 serves the whole linked passage, N an N-character
     # window around the extracted span. Forwarded only when > 0.
     source_span_chars: int = Field(default=0, ge=0, le=20000)
@@ -128,21 +133,20 @@ class MemoryAskInput(_Identity):
     # Same semantics as memory.search.personalization; the retrieval leg of an
     # ask runs with it so the answer can be compared with and without priors.
     personalization: Literal["full", "none"] = "full"
-    # As-of temporal anchor. When set, retrieval is replay-filtered to memories
-    # known by then (coalesce(valid_at, created_at) <= as_of, the same filter
-    # memory.search applies) AND synthesis treats `as_of` as "now" — it reports
-    # the state as of that instant and does not assert events dated after it.
-    # This is what a time-anchored question needs ("status of PR X as of the
-    # 3rd", reproducing a past decision) and it stops a corpus that already
-    # holds later facts from leaking them into an answer about an earlier time.
-    # Unset (the default) = answer from everything known.
+    # Record time: answer from the text that was recorded at that instant, searched as
+    # memory.search searches it with the same field, with a `coverage` block. None =
+    # what is held now.
+    known_as_of: datetime | None = Field(default=None, json_schema_extra=MCP_HIDDEN)
+    # World time: among the versions held at `known_as_of` (now when it is not sent),
+    # answer from those whose content held on that date, and synthesis treats that
+    # date as "now". None = no world-time question.
     as_of: datetime | None = None
-    # Which time axis `as_of` replays: "valid_time" (default) = state true as of
-    # the anchor; "knowledge_time" = only what loom had learned by the anchor
-    # (created_at cutoff, incremental-ingest knowledge-cutoff semantics). Use knowledge_time
-    # for "what did we know at T" — it never grounds on a fact recorded later,
-    # even one backdated to an earlier valid_at.
+    # "knowledge_time" makes `as_of` the record time, as `known_as_of` is; not with
+    # `known_as_of` (422 AS_OF_AMBIGUOUS). No effect when `as_of` is unset.
     as_of_basis: Literal["valid_time", "knowledge_time"] = "valid_time"
+    # With a time field: leave out a memory whose world start was not stated by its
+    # writer (the coverage counts it). Refused without a time field.
+    stated_dates_only: bool = Field(default=False, json_schema_extra=MCP_HIDDEN)
     # Forwarded to the retrieval leg; the retired rows then
     # stay in the synthesis window, each line labelled `[superseded <date>;
     # replaced by <key>]`, so the answer can say what a value was before and
@@ -272,8 +276,25 @@ class MemoryAskInput(_Identity):
 
 
 class MemoryAskOutput(BaseModel):
+    @model_serializer(mode="wrap")
+    def _omit_absent_coverage(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        # `coverage` only on an answer to a request that sent a time field.
+        data: dict[str, Any] = handler(self)
+        if self.coverage is None:
+            data.pop("coverage", None)
+        if not self.upstream_changed_keys:
+            data.pop("upstream_changed_keys", None)
+        return data
+
+    # Not on the wire: the hits whose passage the knowledge block given to the model
+    # held, for the read receipts (`knowledge_hits` is a count).
+    _knowledge_passages: list[Any] = PrivateAttr(default_factory=list)
+
     # The synthesized answer; empty when the ask abstained or ran retrieval_only.
     answer: str = ""
+    # What an answer for another time covers and what it may leave out; only on an
+    # answer to a request that sent a time field.
+    coverage: Coverage | None = None
     # "record": answered from an exact record (the GitHub-items index or the
     # tracker) instead of LLM synthesis.
     # "precedent": the earlier synthesized answer to this question+shape,
@@ -289,6 +310,16 @@ class MemoryAskOutput(BaseModel):
     # Citations: the memory_keys the answer drew on (all recalled keys in
     # retrieval_only mode).
     memory_keys: list[str] = Field(default_factory=list)
+    # The version of each key of `memory_keys`, in the same order, as decimal text: the
+    # version this answer's read receipt records for the row, which can differ from the
+    # `version` its hit in `results` prints. "0" when the answer holds no row version
+    # for the key (cited from a passage of the row, or a row of another namespace).
+    # Send it beside the key in run.complete's `used_versions`.
+    memory_key_versions: list[str] = Field(default_factory=list)
+    # The keys of `memory_keys` whose memory rests on another that changed after it was
+    # written or last confirmed (its hit in `results` has `upstream_changed`); the
+    # synthesis read them as such. Left out when there is none.
+    upstream_changed_keys: list[str] = Field(default_factory=list)
     # The raw retrieved memories, so callers still see the sources.
     results: list[_MemorySearchHit] = Field(default_factory=list)
     # The sessions the cited memories were written under: the `session_id` of every hit

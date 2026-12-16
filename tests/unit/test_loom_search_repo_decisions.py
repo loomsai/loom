@@ -25,6 +25,8 @@ from server.memory.api.models_search import (
 from server.memory.app.ask.reader_render import render_reader_block
 from server.memory.app.search.scoring import per_key_fetch
 from server.memory.app.search.telemetry import credit_merged_hits
+from server.memory.app.search_tag_filter import stamp_row_tags
+from server.memory.domain import code_change
 from server.memory.domain.search_types import SearchHit
 from tests.unit.checked_repo_search_fakes import install_repo_search
 from tests.unit.memory_search_fakes import install_search_fakes
@@ -59,14 +61,17 @@ def _repos(monkeypatch):
 def _hit(
     key: str, sim: float, ns: str = "", mtype: str = "semantic", rank: float | None = None
 ) -> _MemorySearchHit:
-    return _MemorySearchHit(
-        memory_key=key,
-        memory_type=mtype,  # type: ignore[arg-type]
-        content_excerpt=f"text of {key}",
-        distance=1 - sim,
-        similarity=sim,
-        rank_score=sim if rank is None else rank,
-        namespace=ns,
+    return stamp_row_tags(
+        _MemorySearchHit(
+            memory_key=key,
+            memory_type=mtype,  # type: ignore[arg-type]
+            content_excerpt=f"text of {key}",
+            distance=1 - sim,
+            similarity=sim,
+            rank_score=sim if rank is None else rank,
+            namespace=ns,
+        ),
+        (),
     )
 
 
@@ -121,6 +126,7 @@ async def _assemble(
     explain: bool = False,
     namespace: str = "me",
     namespace_scope: Literal["this", "all_mine"] = "all_mine",
+    page: str = "",
 ) -> dict[str, Any]:
     """The loom_search payload search_sections assembles around a memory
     leg that answers `out` (no knowledge hits) for a search addressed to
@@ -143,10 +149,11 @@ async def _assemble(
         query=BASE.query,
         top_k=5,
         tags=[],
+        kinds_first=[],
         namespace_scope=namespace_scope,
         recipe="",
         bodies="excerpt",
-        page="",
+        page=page,
         explain=explain,
         repo_namespace=TRUNK,
         tracker_plan=None,
@@ -635,6 +642,72 @@ async def test_the_real_search_serves_only_decision_rows_from_the_repository(
 
 
 @pytest.mark.asyncio
+async def test_merged_repository_decision_keeps_exact_authorized_guidance(
+    search_env,
+    monkeypatch,
+) -> None:
+    from dataclasses import replace
+
+    from server.memory.app.search import guidance, handle_memory_search
+
+    visible = replace(
+        _svc_hit("decision:evict", sim=0.9, mtype="decision"),
+        identity=("a", "alice", "s1"),
+        version=42,
+        content_sha256="a" * 64,
+    )
+    hidden = replace(
+        _svc_hit("decision:private", sim=0.8, mtype="decision"),
+        identity=("a", "bob", "s1"),
+        version=43,
+    )
+    search_env.hits_by_ns[TRUNK] = [visible, hidden]
+    key = (ORG, TRUNK, "a", "alice", "s1", visible.memory_key)
+    seen: list[tuple[str, ...]] = []
+
+    async def heads(keys: list[tuple[str, ...]]) -> dict[tuple[str, ...], dict[str, Any]]:
+        seen.extend(keys)
+        return {
+            key: {
+                "version": 42,
+                "status": "active",
+                "source_class": "asserted",
+                "verified_by": "human:reviewer",
+                "verified_sha256": "a" * 64,
+                "content_sha256": "a" * 64,
+            }
+        }
+
+    monkeypatch.setattr(guidance, "guidance_heads", heads)
+    inp = BASE.model_copy(update={"render": "", "tags": [], "namespace_scope": "this"})
+    set_current_auth(
+        AuthInfo(
+            subject="sa:bot",
+            org=ORG,
+            namespaces=("me", TRUNK),
+            roles=(),
+            is_service_account=True,
+            read_user_id="alice",
+        )
+    )
+    try:
+        direct = await handle_memory_search(
+            inp.model_copy(update={"namespace": TRUNK, "memory_type": "decision"})
+        )
+        merged = await repo_decisions.memory_with_repo_decisions(inp, repo_namespace=TRUNK)
+        payload = await _assemble(monkeypatch, merged, explain=True)
+    finally:
+        set_current_auth(None)
+
+    (direct_hit,) = direct.results
+    assert direct_hit.use_guidance is not None and direct_hit.use_guidance.review == "human"
+    (row,) = payload["memory"]["results"]
+    assert row["memory_key"] == visible.memory_key
+    assert row.get("use_guidance") == direct_hit.use_guidance.model_dump()
+    assert seen == [key, key]
+
+
+@pytest.mark.asyncio
 async def test_an_empty_repository_is_searched_once(search_env, monkeypatch) -> None:
     """The merged pass runs no read-your-writes re-read: an empty trunk is
     not searched again with sequential consistency. The trade-off: a decision
@@ -731,6 +804,213 @@ async def test_a_decision_answer_first_withholds_leaves_the_mcp_text(monkeypatch
     assert "[home_fact]" in text and "decision:evict" not in text
 
 
+_COMMIT = "c0ffee" * 6 + "abcd"
+# what a section says once when a hit it serves holds a link
+_INDEXED = code_change.compared(["changed"])
+_CODE_NOTE = (
+    " (code_state=changed)"
+    " (its code changed since it was written, commit c0ffeec0ffee: check before relying on it)"
+)
+
+
+def _changed(key: str) -> _MemorySearchHit:
+    """A hit as the code annotation leaves one whose code changed."""
+    hit = _hit(key, 0.8, "me")
+    hit.code_state, hit.code_changed_since = "changed", _COMMIT
+    return hit
+
+
+@pytest.mark.asyncio
+async def test_a_hit_whose_code_changed_says_so_in_the_block(monkeypatch) -> None:
+    out = _output([_changed("evict_rule"), _hit("note-a", 0.7, "me")])
+    section = (await _assemble(monkeypatch, out))["memory"]
+    assert section["reader_block"].split("\n\n") == [
+        _INDEXED,
+        f"[undated] [evict_rule] (semantic){_CODE_NOTE} text of evict_rule",
+        "[undated] [note-a] (semantic) text of note-a",
+    ]
+    assert section["code_note"] == _INDEXED
+
+
+@pytest.mark.asyncio
+async def test_the_note_is_of_the_hits_left_after_trimming(monkeypatch) -> None:
+    """A changed repository decision the answer withholds leaves nothing to say."""
+    stale = _hit("decision:evict", 0.5, TRUNK, "decision")
+    stale.code_state = "changed"
+    out = _output([_hit("home_fact", 0.8, "me"), stale])
+    assert out.code_note == out.model_dump()["code_note"] == _INDEXED
+    section = (await _assemble(monkeypatch, out))["memory"]
+    assert [h["memory_key"] for h in section["results"]] == ["home_fact"]
+    assert section["code_note"] == "" and _INDEXED not in section["reader_block"]
+
+
+@pytest.mark.asyncio
+async def test_a_later_page_says_a_hits_code_changed_on_its_plain_line(monkeypatch) -> None:
+    """A parked page carries no reader block: the agent reads the plain hit lines."""
+    from server.memory.app import search_pages
+    from server.memory.app.search import guidance, handle_memory_search
+    from server.transport import mcp_tools
+    from tests.unit._memory_search_pkg import patch_handler_name
+
+    tail = [_changed("evict_rule"), _hit("note-a", 0.7, "me")]
+    for h in tail:  # a parked fact row is served only with a current head to vouch for it
+        h.version, h._row_identity, h._guidance_content_sha256 = 7, ("a", "u", "-"), "a" * 64
+
+    async def heads(keys):
+        return {key: {"version": 7, "status": "active", "content_sha256": "a" * 64} for key in keys}
+
+    async def changed(org, rows):  # the page's current link state, read again on this page
+        return ["changed", "fresh"][: len(rows)]
+
+    monkeypatch.setattr(guidance, "guidance_heads", heads)
+    monkeypatch.setattr(guidance, "guidance_code_states", changed)
+    content = search_pages.encode_page(
+        query=BASE.query,
+        top_k=BASE.top_k,
+        candidates_total=5,
+        tail=tail,
+        namespaces_searched=["me"],
+        namespaces_skipped=[],
+    )
+
+    class _Parked:
+        async def query_one(self, sql: str, params: dict[str, Any]) -> dict[str, str]:
+            return {"content": content}
+
+    patch_handler_name(monkeypatch, "get_client", _Parked)
+    handle = search_pages.make_handle(search_pages.page_blob_key(content), 0)
+    parked = await handle_memory_search(BASE.model_copy(update={"page": handle}))
+    assert parked.reader_block == ""
+    payload = await _assemble(monkeypatch, parked, page=handle)
+    answer = mcp_tools.search_answer(payload, {"query": BASE.query, "page": handle}, "me", "s1")
+    assert (
+        "  - [evict_rule] (ns=me) (code_state=changed)"
+        " (its code changed since it was written: check before relying on it)"
+        " text of evict_rule [use: recheck_source]\n"
+        "  - [note-a] (ns=me) (code_state=fresh) text of note-a [use: validate_lead]"
+    ) in answer["content"][0]["text"]
+    stale = answer["structuredContent"]["memory"]["results"][0]
+    # the commit page one cached is dropped: the state was read again on this page
+    assert (stale["code_state"], stale.get("code_changed_since", "")) == ("changed", "")
+
+
+@pytest.mark.asyncio
+async def test_a_parked_page_of_an_older_build_expires_when_a_tail_hit_is_withheld(
+    monkeypatch,
+) -> None:
+    """An older build parked only the tail hits and the first page's candidate count:
+    with one tail row no longer readable, the total cannot be recovered, so the cursor
+    expires rather than answering a short count."""
+    import json
+
+    from server.memory.app import search_pages
+    from server.memory.app.search import handle_memory_search
+    from tests.unit._memory_search_pkg import patch_handler_name
+
+    tail = [_hit("a", 0.7, "me"), _hit("b", 0.6, "me"), _hit("c", 0.5, "revoked-ns")]
+    for h in tail:
+        h._row_identity = ("a", "u", "-")
+    older = json.loads(
+        search_pages.encode_page(
+            query=BASE.query,
+            top_k=BASE.top_k,
+            candidates_total=5,
+            tail=tail,
+            namespaces_searched=["me", "revoked-ns"],
+            namespaces_skipped=[],
+        )
+    )
+    older.pop("first_page_scope", None)  # the older build never wrote it
+    content = json.dumps(older)
+
+    class _Parked:
+        async def query_one(self, sql: str, params: dict[str, Any]) -> dict[str, str]:
+            return {"content": content}
+
+    patch_handler_name(monkeypatch, "get_client", _Parked)
+    handle = search_pages.make_handle(search_pages.page_blob_key(content), 0)
+    out = await handle_memory_search(BASE.model_copy(update={"page": handle}))
+    assert out.abstain_code == "page_expired" and out.results == []
+
+
+@pytest.mark.asyncio
+async def test_a_parked_page_of_an_older_build_expires_when_a_page_one_namespace_lost_access(
+    monkeypatch,
+) -> None:
+    """The older payload keeps the first page's candidate count but not its rows: with
+    every tail hit still readable and a namespace of page one revoked, the count would
+    overstate what the caller may see, so the cursor expires."""
+    import json
+
+    from server.memory.app import search_pages
+    from server.memory.app.search import handle_memory_search
+    from tests.unit._memory_search_pkg import patch_handler_name
+
+    tail = [_hit("a", 0.7, "me"), _hit("b", 0.6, "me"), _hit("c", 0.5, "me")]
+    for h in tail:
+        h._row_identity = ("a", "u", "-")
+    older = json.loads(
+        search_pages.encode_page(
+            query=BASE.query,
+            top_k=BASE.top_k,
+            candidates_total=5,
+            tail=tail,
+            namespaces_searched=["me", "revoked-ns"],
+            namespaces_skipped=[],
+        )
+    )
+    older.pop("first_page_scope", None)  # the older build never wrote it
+    content = json.dumps(older)
+
+    class _Parked:
+        async def query_one(self, sql: str, params: dict[str, Any]) -> dict[str, str]:
+            return {"content": content}
+
+    patch_handler_name(monkeypatch, "get_client", _Parked)
+    handle = search_pages.make_handle(search_pages.page_blob_key(content), 0)
+    out = await handle_memory_search(BASE.model_copy(update={"page": handle}))
+    assert out.abstain_code == "page_expired" and out.results == []
+
+
+@pytest.mark.asyncio
+async def test_a_parked_page_of_an_older_build_expires_even_when_every_tail_hit_is_readable(
+    monkeypatch,
+) -> None:
+    """A cursor with no `first_page_scope` cannot prove the writer scope or the first
+    page's rows: a caller narrowed to their own rows, with every withheld row on page one,
+    would pass the tail checks and be counted those rows. It expires whatever else holds."""
+    import json
+
+    from server.memory.app import search_pages
+    from server.memory.app.search import handle_memory_search
+    from tests.unit._memory_search_pkg import patch_handler_name
+
+    tail = [_hit("a", 0.7, "me"), _hit("b", 0.6, "me")]
+    for h in tail:
+        h._row_identity = ("a", "u", "-")
+    older = json.loads(
+        search_pages.encode_page(
+            query=BASE.query,
+            top_k=BASE.top_k,
+            candidates_total=5,
+            tail=tail,
+            namespaces_searched=["me"],
+            namespaces_skipped=[],
+        )
+    )
+    older.pop("first_page_scope", None)  # the older build never wrote it
+    content = json.dumps(older)
+
+    class _Parked:
+        async def query_one(self, sql: str, params: dict[str, Any]) -> dict[str, str]:
+            return {"content": content}
+
+    patch_handler_name(monkeypatch, "get_client", _Parked)
+    handle = search_pages.make_handle(search_pages.page_blob_key(content), 0)
+    out = await handle_memory_search(BASE.model_copy(update={"page": handle}))
+    assert out.abstain_code == "page_expired" and out.results == []
+
+
 @pytest.mark.asyncio
 async def test_an_excerpt_quoting_another_rows_head_cannot_carry_that_row(monkeypatch) -> None:
     """The block is rendered from the served rows, never parsed back: a
@@ -806,7 +1086,8 @@ def test_answer_first_keeps_the_row_dicts_it_is_given(monkeypatch) -> None:
     monkeypatch.setattr(af, "precision_floor", lambda: 0.3)
 
     def served_are_given(payload: dict[str, Any], rows: list[dict[str, Any]]) -> list[str]:
-        served = af.answer_first(payload, "me", explain=False)["memory"]["results"]
+        af.answer_first(payload, "me", explain=False)
+        served = payload["memory"]["results"]
         assert served and all(any(h is r for r in rows) for h in served)
         return [h["memory_key"] for h in served]
 

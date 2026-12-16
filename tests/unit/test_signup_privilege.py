@@ -63,6 +63,47 @@ def _refusal(**kw: Any) -> dict[str, Any]:
     return {"status": ei.value.status_code, **detail}
 
 
+@pytest.mark.parametrize(
+    "email",
+    [
+        "@example.com",
+        "me@@example.com",
+        "my name@example.com",
+        "me..tag@example.com",
+        "me@example..com",
+        "me@-example.com",
+        "me@example.com.",
+        "me@example",
+        "me@example.123",
+        "m" * 65 + "@example.com",
+        "é" * 33 + "@example.com",
+        "an　a@example.com",
+        "ana@-bücher.de",
+        "ana@bücher。de",
+        "ana@ｅxample.com",
+    ],
+)
+def test_signup_rejects_a_malformed_email(ch: _CH, email: str) -> None:
+    got = _refusal(email=email)
+    assert (got["status"], got["code"]) == (400, "INVALID_EMAIL")
+    assert ch.inserts == []
+
+
+@pytest.mark.parametrize(
+    "email",
+    [
+        " Me+Loom@Team.Example.COM ",
+        "me@gmail.com",
+        "ana@bücher.de",
+        "ana@xn--bcher-kva.de",
+        "δοκιμή@example.com",
+        "ana@example.中国",
+    ],
+)
+def test_signup_accepts_a_valid_email(ch: _CH, email: str) -> None:
+    assert _signup(email=email).subject == "eve"
+
+
 def test_an_operator_email_typed_at_signup_is_not_platform_admin(ch: _CH) -> None:
     info = verify_token(_signup(email="alice@example.com").token)
     assert info.roles == (Role.WRITER,)
@@ -152,19 +193,20 @@ def test_only_an_unrevoked_grant_reserves_a_name() -> None:
         ddl("task_inboxes"),
         ddl("task_poster_policies"),
         ddl("tasks"),
+        ddl("org_admins"),
     ]
 
-    asyncio.run(ss._refuse_empowered(_Local(setup), "dev", "carol"))
+    asyncio.run(ss.refuse_empowered(_Local(setup), "dev", "carol"))
     with pytest.raises(HTTPException) as ei:
-        asyncio.run(ss._refuse_empowered(_Local(setup), "dev", "dave"))
+        asyncio.run(ss.refuse_empowered(_Local(setup), "dev", "dave"))
     assert ei.value.status_code == 409
     with pytest.raises(HTTPException):
-        asyncio.run(ss._refuse_empowered(_Local(setup), "dev", "erin"))
+        asyncio.run(ss.refuse_empowered(_Local(setup), "dev", "erin"))
     with pytest.raises(HTTPException):  # a namespace's owner may rewrite it
-        asyncio.run(ss._refuse_empowered(_Local(setup), "dev", "frank"))
+        asyncio.run(ss.refuse_empowered(_Local(setup), "dev", "frank"))
     with pytest.raises(HTTPException):
-        asyncio.run(ss._refuse_empowered(_Local(setup), "dev", "gail"))
-    asyncio.run(ss._refuse_empowered(_Local(setup), "dev", "hal"))  # its token was revoked
+        asyncio.run(ss.refuse_empowered(_Local(setup), "dev", "gail"))
+    asyncio.run(ss.refuse_empowered(_Local(setup), "dev", "hal"))  # its token was revoked
 
 
 @pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
@@ -189,15 +231,16 @@ def test_a_task_inbox_row_naming_a_subject_reserves_its_name() -> None:
         "INSERT INTO loom.task_poster_policies (org, inbox, poster, kind, mode, version,"
         " is_deleted) VALUES ('dev', 'ops', 'Ned', '*', 'auto', 1, 1)",
         ddl("tasks"),
+        ddl("org_admins"),
         "INSERT INTO loom.tasks (org, inbox, task_id, from_subject, version, is_deleted)"
         " VALUES ('dev', 'gone', generateUUIDv4(), 'Max', 1, 1)",
     ]
 
     for name in ("ivy", "jo", "pat", "lee", "max"):
         with pytest.raises(HTTPException):
-            asyncio.run(ss._refuse_empowered(_Local(setup), "dev", name))
+            asyncio.run(ss.refuse_empowered(_Local(setup), "dev", name))
     for name in ("kim", "ned"):
-        asyncio.run(ss._refuse_empowered(_Local(setup), "dev", name))
+        asyncio.run(ss.refuse_empowered(_Local(setup), "dev", name))
 
 
 @pytest.mark.parametrize("org", ["eve-org", "clickhouse"])

@@ -23,7 +23,7 @@ async def live_mirror(org: str, namespace: str) -> str:
 
 
 async def ensure_mirror(
-    org: str, namespace: str, *, still_current: Callable[[], Awaitable[None]]
+    org: str, namespace: str, *, still_current: Callable[[], Awaitable[object]]
 ) -> str:
     """The namespace's live mirror, made under its sources lease if it has none.
     `still_current` raises under the lease when an erasure removed the asking source

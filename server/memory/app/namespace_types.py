@@ -10,6 +10,8 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
+from server.observability import degradations
+
 log = logging.getLogger(__name__)
 
 
@@ -90,6 +92,7 @@ async def list_type_configs(
             params={"org": org, "ns": namespace},
         )
     except Exception as e:  # noqa: BLE001 — a failed type list reads as no types
+        degradations.partial("namespace", "type_registry_unread", e)
         log.warning("namespace_types list failed: %s", e)
         return []
     return [

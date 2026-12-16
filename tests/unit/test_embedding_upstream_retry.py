@@ -80,7 +80,7 @@ async def test_a_failed_batch_marks_the_provider_failing_and_a_cancel_does_not(
     from server.observability import provider_health as ph
 
     ph.reset()
-    _cache._cache._store.clear()
+    _cache._cache.clear()
     monkeypatch.setattr(mod, "_http_client", lambda: _Client([_Resp(401, {})]))
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     emb = mod.OpenAIEmbedder(model="text-embedding-3-small", dim=3)

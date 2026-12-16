@@ -39,6 +39,24 @@ def _inp(**kw):
 
 
 @pytest.mark.asyncio
+async def test_the_retry_pass_serves_no_passage_and_its_parent_serves_each_once(monkeypatch):
+    """The iterative retry's pass is merged into its parent, which reads every row it
+    serves: the retry reads and serves no passage, so a passage a parent row and a retry
+    row both link to is served once across the merged list, on the row served first."""
+    links = [
+        {"namespace": "ns", "memory_key": "own", "evidence_id": "e1"},
+        {"namespace": "ns", "memory_key": "retry", "evidence_id": "e1"},
+    ]
+    ch = _FakeCH(links, [{"eid": "e1", "body": "T" * 200}])
+    monkeypatch.setattr(h, "get_client", lambda: ch)
+    own, retry = _hit("own"), _hit("retry")
+    assert await h._expand_source_bodies([retry], _inp(_merged_into_parent=True)) == (0, 0)
+    assert (ch.sql, retry.content_excerpt) == ([], "fact retry")
+    assert await h._expand_source_bodies([own, retry], _inp()) == (1, 0)
+    assert [x.content_excerpt for x in (own, retry)] == ["T" * 200, "fact retry"]
+
+
+@pytest.mark.asyncio
 async def test_one_passage_per_evidence_by_rank_within_budget(monkeypatch):
     links = [
         {"namespace": "ns", "memory_key": "a", "evidence_id": "e1"},
@@ -143,3 +161,17 @@ async def test_a_passage_holding_a_credential_is_not_served(monkeypatch):
     hits = [_hit("a")]
     served, _ = await h._expand_source_bodies(hits, _inp())
     assert served == 0 and hits[0].content_excerpt == "fact a"
+
+
+@pytest.mark.asyncio
+async def test_a_fact_the_unit_step_left_short_and_served_its_passage_names_no_call(monkeypatch):
+    """`unit` runs first: a fact over its budget keeps the clip, with `body_truncated` and
+    the memory.get in `next`. When its passage fits, the passage is served in its place, a
+    whole body, so `next` names nothing to read."""
+    links = [{"namespace": "ns", "memory_key": "a", "evidence_id": "e1"}]
+    monkeypatch.setattr(h, "get_client", lambda: _FakeCH(links, [{"eid": "e1", "body": "T" * 200}]))
+    hit = _hit("a")
+    hit.body_truncated, hit.next = True, 'memory.get(namespace="ns", memory_key="a", agent="w")'
+    served, over = await h._expand_source_bodies([hit], _inp())
+    assert (served, over) == (1, 0)
+    assert (hit.content_excerpt, hit.body_truncated, hit.next) == ("T" * 200, False, "")

@@ -72,6 +72,66 @@ def _branch_predicate(branch: str) -> str:
     return "AND (target_branch = '' OR target_branch = {branch:String})"
 
 
+# The state row that places a namespace's indexed head in the ledger's clock: value = the
+# merge time (unix seconds) of the newest `code_pr_history` change the head contains,
+# detail = the head it was resolved for (`server.code.app.index.history_bound`).
+HISTORY_UNTIL_KEY = "history_until"
+
+
+def _head_until() -> str:
+    """The instant a namespace's ledger is read up to, as a scalar subquery: the
+    `history_until` row while it names the current `git_head`, else the far future (no
+    row, or a row resolved for another head, bounds nothing). It binds the statement's
+    own {org:String} and {ns:String}."""
+    until = f"state_key = '{HISTORY_UNTIL_KEY}'"
+    return f"""(
+                SELECT if(countIf({until}) = 1
+                          AND anyIf(detail, {until}) = anyIf(state_value, state_key = 'git_head'),
+                          toDateTime(toUInt32OrZero(anyIf(state_value, {until}))),
+                          toDateTime('2100-01-01 00:00:00'))
+                FROM loom.code_index_state FINAL
+                WHERE org = {{org:String}} AND namespace = {{ns:String}}
+                  AND state_key IN ('git_head', '{HISTORY_UNTIL_KEY}'))"""
+
+
+def _head_bound(within_head: bool = True) -> str:
+    """The predicate that keeps a `code_pr_history` read inside the namespace's indexed
+    head: a change merged after the newest one the head contains does not contribute,
+    whether the read ranks by history or names the change by its number, its merge
+    commit or a window. It applies while the `history_until` row names the current
+    `git_head`; with no row, or a row resolved for another head, the read is unbounded.
+    `within_head=False` = no predicate, for a read whose purpose is the whole ledger.
+    Rendered into the SQL text; it binds the statement's own {org:String} and
+    {ns:String}."""
+    if not within_head:
+        return ""
+    return f"AND merged_at <= {_head_until()}"
+
+
+def _head_bound_having(within_head: bool = True) -> str:
+    """`_head_bound` for a statement that groups by PR and names an aggregate
+    `merged_at`: a WHERE would read the alias (the analyzer's code 184), so the bound
+    is the HAVING on it."""
+    return f"HAVING {_head_bound().removeprefix('AND ')}" if within_head else ""
+
+
+def _pr_within_head(column: str = "pr_number", *, keyed: str = "") -> str:
+    """`_head_bound` for a table that holds rows about a change and not its merge time
+    (review comments, context packs, review briefs): a row whose PR the ledger records
+    as merged after the indexed head is left out. A PR the ledger does not hold stays;
+    a caller that has its merge commit asks the mirror
+    (`server.code.app.index.history_bound.contains`). `column` is the table's PR-number
+    column and `keyed` the statement's own parameter for one PR (`{pr:UInt32}`), which
+    makes the ledger read a point read on its sort key; both are literals of the calling
+    statement. Without `keyed` the ledger's `merged_at` index prunes the read to the
+    changes after the head: none at the branch tip."""
+    one = f" AND pr_number = {keyed}" if keyed else ""
+    return f"""AND {column} NOT IN (
+                SELECT pr_number FROM loom.code_pr_history FINAL
+                WHERE org = {{org:String}} AND namespace = {{ns:String}}{one}
+                  AND tombstoned_at IS NULL AND merged_at > {_head_until()})"""
+
+
 def is_test_path(path: str) -> bool:
     """The Python twin of `skip_tests_sql` — the same files."""
     p = path or ""

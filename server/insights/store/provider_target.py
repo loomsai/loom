@@ -59,7 +59,11 @@ async def _target(names: StagingNames, client: _CHClient) -> dict[str, Any] | No
 
 
 def _identity(row: dict[str, Any] | None, marker: str) -> UUID:
-    if row is None or row["comment"] != marker or row["engine"] != "ReplacingMergeTree":
+    if (
+        row is None
+        or row["comment"] != marker
+        or row["engine"] not in ("ReplacingMergeTree", "ReplicatedReplacingMergeTree")
+    ):
         raise ValueError("Rebuild target is missing or not owned by this plan")
     identity = UUID(str(row["uuid"]))
     if identity.int == 0:
@@ -74,6 +78,7 @@ async def ensure_target(
     embedding_fingerprint: str,
     *,
     ch: _CHClient | None = None,
+    replicated: bool = False,
 ) -> UUID:
     """Create an empty target or resume the same source/model-specific target."""
     client = ch or _default_client()
@@ -86,10 +91,11 @@ async def ensure_target(
     existing = await _target(names, client)
     if existing is not None:
         return _identity(existing, marker)
+    engine = "ReplicatedReplacingMergeTree" if replicated else "ReplacingMergeTree"
     # AS <table> copies columns but no rows; there is no partial copy to accept.
     await client.execute(
         f"CREATE TABLE loom.{names.target} AS loom.{names.snapshot} "
-        f"ENGINE = ReplacingMergeTree ORDER BY {_ORDINAL} COMMENT '{marker}'"
+        f"ENGINE = {engine} ORDER BY {_ORDINAL} COMMENT '{marker}'"
     )
     return _identity(await _target(names, client), marker)
 

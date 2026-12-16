@@ -2,6 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "../test/rtl";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  discardModelConfiguration,
   getModelStatus,
   resetModelConfiguration,
   retryModelConfiguration,
@@ -14,6 +15,7 @@ import { ApiError } from "../lib/errors";
 
 vi.mock("../api/models", async (original) => ({
   ...(await original<typeof import("../api/models")>()),
+  discardModelConfiguration: vi.fn(),
   getModelStatus: vi.fn(),
   resetModelConfiguration: vi.fn(),
   retryModelConfiguration: vi.fn(),
@@ -40,6 +42,18 @@ beforeEach(() => {
   vi.mocked(getModelStatus).mockResolvedValue(status);
 });
 afterEach(cleanup);
+
+it("shows the environment-managed Vertex AI model without a dashboard save form", async () => {
+  vi.mocked(getModelStatus).mockResolvedValue({
+    ...status,
+    source: "environment",
+    llm_provider: "vertex",
+    llm_model: "gemini-3.5-flash-lite",
+  });
+  render(<ModelsSettings />);
+  expect(await screen.findByText("Vertex AI · gemini-3.5-flash-lite")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Test & apply" })).toBeNull();
+});
 
 describe("Environment configuration reset", () => {
   it("confirms intent and sends the exact displayed revision", async () => {
@@ -81,7 +95,55 @@ describe("Environment configuration reset", () => {
     await screen.findByText(/Step 6 of 7: Removing temporary copies, 33 rows processed\./);
     expect(screen.getByText(/The rebuild stopped at “removing temporary copies”/)).toBeTruthy();
     expect(screen.getByText("error: rebuild_cleanup_failed")).toBeTruthy();
+    // Stored vectors already use the new model: only a retry can finish.
+    expect(screen.getByRole("button", { name: "Retry rebuild" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Discard change" })).toBeNull();
   });
+
+  it("discards a failed change after confirming and shows the settings in force", async () => {
+    const pending = {
+      config_id: "failed-job",
+      state: "failed",
+      error_code: "rebuild_rebuild_failed",
+      progress: { phase: "rebuild" },
+    };
+    vi.mocked(getModelStatus).mockResolvedValue({ ...status, pending });
+    vi.mocked(discardModelConfiguration).mockImplementation(async (config_id) => {
+      vi.mocked(getModelStatus).mockResolvedValue(status);
+      return { config_id, state: "active" };
+    });
+    render(<ModelsSettings />);
+    fireEvent.click(await screen.findByRole("button", { name: "Discard change" }));
+    expect(discardModelConfiguration).not.toHaveBeenCalled();
+    expect(screen.getByText(/Keys entered with this change are not kept/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Confirm discard" }));
+    await waitFor(() => expect(discardModelConfiguration).toHaveBeenCalledWith("failed-job"));
+    await waitFor(() => expect(screen.queryByText(/Embedding configuration: failed/)).toBeNull());
+  });
+
+  it("shows why the server refused a discard", async () => {
+    vi.mocked(getModelStatus).mockResolvedValue({
+      ...status,
+      pending: { config_id: "failed-job", state: "failed", error_code: "", progress: { phase: "publish" } },
+    });
+    vi.mocked(discardModelConfiguration).mockRejectedValue(
+      new ApiError({
+        status: 409,
+        message: "The rebuild already switched stored vectors to the new model (step: publish)",
+      }),
+    );
+    render(<ModelsSettings />);
+    fireEvent.click(await screen.findByRole("button", { name: "Discard change" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm discard" }));
+    expect(await screen.findByText(/Couldn't discard the change: .*step: publish/)).toBeTruthy();
+    // The status poll does not clear the refusal.
+    await waitFor(() => expect(getModelStatus).toHaveBeenCalledTimes(2), { timeout: 4000 });
+    expect(screen.getByText(/Couldn't discard the change: .*step: publish/)).toBeTruthy();
+    // Nor does a failed poll hide it behind its own message.
+    vi.mocked(getModelStatus).mockRejectedValue(new ApiError({ status: 503, message: "ClickHouse did not answer" }));
+    expect(await screen.findByText(/Couldn't load model settings/, {}, { timeout: 4000 })).toBeTruthy();
+    expect(screen.getByText(/Couldn't discard the change: .*step: publish/)).toBeTruthy();
+  }, 10000);
 
   it("retries the displayed failed job and refreshes its checkpoint status", async () => {
     const pending = {

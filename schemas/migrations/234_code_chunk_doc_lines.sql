@@ -1,0 +1,21 @@
+-- loom.code_chunks.doc_lines: the 1-indexed rows of a chunk's `content` that hold the
+-- unit's doc comment -- the copy the chunker writes ahead of the declaration, and the
+-- copy the source keeps inside the chunk, whose rows the parser puts on the symbol (a
+-- Python docstring). `code.calibrate`'s probes take exactly these rows off, so a
+-- positive keeps every source row outside the doc. For rows awaiting re-indexing,
+-- the sampler can also remove the exact doc prefix written ahead of the source.
+--
+-- The column starts empty and the extractor fills it: a chunk row is content-addressed,
+-- and the chunk reconcile re-versions a live row whose reported doc rows differ from
+-- the stored ones, so the first re-ingest of a file after this build writes them, its
+-- vector carried over. This build's parser change moves every extractor stage's stamp,
+-- so `code_ingest` heals every indexed namespace at a paced batch of paths per pass; a
+-- namespace whose recorded stamp is empty, or an index nothing re-ingests, takes the
+-- repair step in docs/operations/code-index-operations.md#repairs.
+--
+-- Apply the same addition to every existing full chunk table mapped by
+-- `LOOM_CODE_VECTOR_TABLES` before starting the upgraded API or workers, since ingest
+-- and calibration use the column on the mapped table. The prefix shortlist filled by
+-- `loom code vector-twin` uses its own narrow layout.
+ALTER TABLE loom.code_chunks
+    ADD COLUMN IF NOT EXISTS `doc_lines` Array(UInt32) DEFAULT [];

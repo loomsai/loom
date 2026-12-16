@@ -38,7 +38,7 @@ async def _embed(org: str, model: str, text: str) -> None:
         return [0.5, 0.25]
 
     genai.set_identity(org=org, namespace="ns", operation="memory.search")
-    ec._cache._store.clear()
+    ec._cache.clear()
     await ec.cached_embed(model, text, fetch, dim=2)
     await asyncio.gather(*list(ec._SHARED_TASKS), return_exceptions=True)
 

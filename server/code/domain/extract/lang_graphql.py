@@ -99,7 +99,7 @@ _NAME_RE = re.compile(r"[_A-Za-z][_0-9A-Za-z]*")
 
 
 @dataclass
-class _Tok:
+class Tok:
     text: str
     line: int
 
@@ -110,8 +110,9 @@ class GraphqlUnits:
     sites: list[tuple[int, str, str]] = field(default_factory=list)
 
 
-def _tokens(text: str) -> list[_Tok]:
-    out: list[_Tok] = []
+def tokens(text: str) -> list[Tok]:
+    """The text's tokens with their 1-based lines, comments and commas dropped."""
+    out: list[Tok] = []
     line = 1
     pos = 0
     for m in _TOKEN_RE.finditer(text):
@@ -119,20 +120,20 @@ def _tokens(text: str) -> list[_Tok]:
         pos = m.start()
         t = m.group(0)
         if not t.startswith("#"):
-            out.append(_Tok(t, line))
+            out.append(Tok(t, line))
     return out
 
 
-def _is_name(t: _Tok | None) -> bool:
+def _is_name(t: Tok | None) -> bool:
     return t is not None and _NAME_RE.fullmatch(t.text) is not None
 
 
-def _is_string(t: _Tok | None) -> bool:
+def _is_string(t: Tok | None) -> bool:
     return t is not None and t.text[:1] == '"'
 
 
 class _Parser:
-    def __init__(self, path: str, toks: list[_Tok]) -> None:
+    def __init__(self, path: str, toks: list[Tok]) -> None:
         self.path = path
         self.mod = module_scope(path)
         self.toks = toks
@@ -148,14 +149,14 @@ class _Parser:
         self._items: list[tuple[Symbol, str]] = []
 
     # ---------------------------------------------------------------- tokens
-    def _peek(self) -> _Tok | None:
+    def _peek(self) -> Tok | None:
         return self.toks[self.i] if self.i < len(self.toks) else None
 
     def _peek_text(self) -> str:
         t = self._peek()
         return t.text if t is not None else ""
 
-    def _next(self) -> _Tok | None:
+    def _next(self) -> Tok | None:
         t = self._peek()
         if t is not None:
             self.i += 1
@@ -406,7 +407,7 @@ class _Parser:
 
 
 def graphql_units(path: str, text: str) -> GraphqlUnits:
-    return _Parser(path, _tokens(text)).parse()
+    return _Parser(path, tokens(text)).parse()
 
 
 def parse_graphql(path: str, source: bytes) -> ParsedFile:
@@ -440,7 +441,9 @@ __all__ = [
     "SITE_IMPLEMENTS",
     "SITE_RULES",
     "GraphqlUnits",
+    "Tok",
     "graphql_units",
     "parse_graphql",
     "reference_sites",
+    "tokens",
 ]

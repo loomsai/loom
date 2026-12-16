@@ -1,15 +1,16 @@
 """Retiring a repository index.
 
-`namespace.delete` alone soft-deletes a directory row and nothing else, and
-the code tables sit outside the memory erasure saga (they are the repository's
-content, not anyone's memory). A retired index must leave no readable rows.
+`namespace.delete` alone soft-deletes a directory row and nothing else; a retired index must
+leave no readable rows.
 
-Retiring does four things in order: registry row `active = false` (the worker stops on its next
-refresh), directory row `active = false` (the page and tokens stop listing it), an erasure saga over
-the namespace (every code_* table keyed by (org, namespace) through the saga's count-then-mutate,
-checkpointed, resumed by erasure_recovery, proven by the residue census —
-`code_tables_keyed_by_namespace` below is the table scan both the saga step and the handler's count
-use), and the bare mirror on disk when no other active entry of the same repository still uses it.
+Retiring, in order: the namespace's tracker links are emptied and its document sources turned
+off; the registry row goes `active = false` (the worker stops on its next refresh), or an operator
+entry gets a removed page row; the directory row goes `active = false` (the page and tokens stop
+listing it); an erasure saga runs over the namespaces retired (the index's code_* rows, which
+`code_tables_keyed_by_namespace` below scans for both the saga step and the handler's count, and
+the memories and documents, through the saga's count-then-mutate, checkpointed, resumed by
+erasure_recovery, proven by the residue census; the registry keeps its inactive row); and then the
+bare mirror on disk goes when no other active entry of the same repository still uses it.
 Reads for the namespace are refused the moment the directory row is inactive; the saga runs in the
 background.
 """
@@ -21,12 +22,21 @@ import os
 import shutil
 from typing import Any
 
+from server.code.domain.index.repos import externally_indexed
+
 logger = logging.getLogger("loom.code_index.retire")
 
-# Telemetry stays: what a caller searched and what was answered is the
-# deployment's audit trail, keyed by namespace but not the repository's content.
+# Not purged here: search and hook telemetry and the answer cache (`code_answers`) are
+# deleted by their own saga steps, and so are run links (`code_run_links`), whose
+# `namespace` is the run's, not a code namespace (`run_ledger.delete`).
 KEEP_TABLES: frozenset[str] = frozenset(
-    {"loom.code_search_trace", "loom.code_search_outcome", "loom.code_answers"}
+    {
+        "loom.code_search_trace",
+        "loom.code_search_outcome",
+        "loom.code_hook_events",
+        "loom.code_answers",
+        "loom.code_run_links",
+    }
 )
 
 
@@ -109,9 +119,13 @@ async def deactivate_registry_row(ch: Any, org: str, namespace: str) -> bool:
 
 
 def mirror_still_used(git_dir: str, org: str, namespace: str, repos: list[Any]) -> bool:
-    """True when another active entry (config or registry) shares the mirror."""
+    """True when another active entry (config or registry) shares the mirror. An entry
+    another Loom instance indexes has no mirror here, so it keeps none."""
     return any(
-        c.git_dir == git_dir and not (c.org == org and c.namespace == namespace) for c in repos
+        c.git_dir == git_dir
+        and not (c.org == org and c.namespace == namespace)
+        and not externally_indexed(c)
+        for c in repos
     )
 
 
@@ -124,9 +138,12 @@ def _under_self_service_root(git_dir: str) -> bool:
 
 async def remove_mirror_if_orphaned(cfg: Any, repos: list[Any]) -> bool:
     """Delete the bare mirror when this was the last entry using it and it
-    lives under the self-service root (an operator's mirror is theirs)."""
+    lives under the self-service root (an operator's mirror is theirs). An entry
+    another Loom instance indexes had no mirror here: nothing is removed for it."""
     import asyncio
 
+    if externally_indexed(cfg):
+        return False
     git_dir = cfg.git_dir
     if not await asyncio.to_thread(_under_self_service_root, git_dir):
         return False

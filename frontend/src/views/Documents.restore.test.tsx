@@ -8,11 +8,18 @@ import { axeViolations } from "../test/axe";
 import { ApiError } from "../lib/errors";
 
 // A delete's notice carries Undo, which calls knowledge.restore for the place the document
-// was deleted from, and says why when nothing came back.
+// was deleted from, and says why when nothing came back. The notices name the document by
+// its title, and by its address only when it has none.
 
 const api = vi.hoisted(() => ({
   listKnowledge: vi.fn(),
-  deleteKnowledge: vi.fn(async () => undefined),
+  deleteKnowledge: vi.fn(async () => ({})),
+  liveRevision: vi.fn(async () => ({
+    revision: 2,
+    ingested_at: "2026-09-28T12:00:00Z",
+    title: "Refund escalation",
+    tags: [],
+  })),
   restoreKnowledge: vi.fn(),
   getKnowledge: vi.fn(async () => ({ found: true, content: "text" })),
   fetchKnowledgePreview: vi.fn(async () => null),
@@ -34,15 +41,15 @@ const ROW = {
   original_filename: "",
 };
 
-async function deleteRow() {
+async function deleteRow(name = "Refund escalation") {
   render(
     <>
       <ToastViewport />
       <Documents />
     </>,
   );
-  await screen.findByText("Refund escalation");
-  await userEvent.click(screen.getByRole("button", { name: "Actions for Refund escalation" }));
+  await screen.findByText(name);
+  await userEvent.click(screen.getByRole("button", { name: `Actions for ${name}` }));
   await userEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
   return screen.findByRole("button", { name: "Undo" });
 }
@@ -77,7 +84,7 @@ describe("Library delete Undo", () => {
     act(() => useStore.setState({ identity: { org: "acme", namespace: "other", agent: "loom-ui" } }));
     await userEvent.click(undo);
     expect(api.restoreKnowledge).toHaveBeenCalledWith({ org: "acme", namespace: "team" }, "docs/refunds.md");
-    expect(await screen.findByText("Restored docs/refunds.md")).toBeInTheDocument();
+    expect(await screen.findByText("Restored Refund escalation")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
     expect(screen.getByLabelText("Search library")).toHaveFocus();
     await waitFor(() => expect(api.listKnowledge.mock.calls.length).toBeGreaterThan(reads));
@@ -104,7 +111,7 @@ describe("Library delete Undo", () => {
       }),
     );
     await userEvent.click(undo);
-    expect(await screen.findByText("docs/refunds.md is not restored yet; try Undo again later")).toBeInTheDocument();
+    expect(await screen.findByText("Refund escalation is not restored yet; try Undo again later")).toBeInTheDocument();
     expect(screen.getByText("request id req-r")).toBeInTheDocument();
     api.restoreKnowledge.mockResolvedValueOnce({
       restored: true,
@@ -115,7 +122,7 @@ describe("Library delete Undo", () => {
       original: "none",
     });
     await userEvent.click(screen.getByRole("button", { name: "Undo" }));
-    expect(await screen.findByText("Restored docs/refunds.md")).toBeInTheDocument();
+    expect(await screen.findByText("Restored Refund escalation")).toBeInTheDocument();
     expect(api.restoreKnowledge).toHaveBeenCalledTimes(2);
   });
 
@@ -130,8 +137,66 @@ describe("Library delete Undo", () => {
     });
     await userEvent.click(await deleteRow());
     expect(
-      await screen.findByText("docs/refunds.md was not restored: an erasure reached it, or no delete retired it"),
+      await screen.findByText("Refund escalation was not restored: an erasure reached it, or no delete retired it"),
     ).toBeInTheDocument();
+  });
+
+  it("says a document deleted for good for privacy can't be restored, what removed it and when", async () => {
+    api.restoreKnowledge.mockResolvedValue({
+      restored: false,
+      reason: "purged",
+      purge_cause: "retention",
+      purged_at: "2026-12-03T09:15:00Z",
+      doc_id: "d1",
+      revision: null,
+      chunks_restored: 0,
+      original: "none",
+    });
+    await userEvent.click(await deleteRow());
+    expect(
+      await screen.findByText(
+        "Refund escalation was deleted for good by the source's retention on Dec 3, 2026, so it can't be restored.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("names an untitled document by its address", async () => {
+    api.listKnowledge.mockResolvedValue({ rows: [{ ...ROW, title: "" }], next_cursor: null });
+    api.liveRevision.mockResolvedValueOnce({
+      revision: 2,
+      ingested_at: "2026-09-28T12:00:00Z",
+      title: "",
+      tags: [],
+    });
+    api.restoreKnowledge.mockResolvedValue({
+      restored: false,
+      reason: "expired",
+      doc_id: "d1",
+      revision: 2,
+      chunks_restored: 0,
+      original: "none",
+    });
+    await userEvent.click(await deleteRow("docs/refunds.md"));
+    expect(
+      await screen.findByText("docs/refunds.md was not restored: the delete is too old to undo"),
+    ).toBeInTheDocument();
+  });
+
+  it.each([
+    ["not_found", "the namespace no longer holds it"],
+    ["live", "a live version is already there"],
+    ["revision_mismatch", "it changed since it was deleted"],
+  ])("says why a restore refused with %s", async (reason, words) => {
+    api.restoreKnowledge.mockResolvedValue({
+      restored: false,
+      reason,
+      doc_id: "d1",
+      revision: 2,
+      chunks_restored: 0,
+      original: "none",
+    });
+    await userEvent.click(await deleteRow());
+    expect(await screen.findByText(`Refund escalation was not restored: ${words}`)).toBeInTheDocument();
   });
 
   it("replaces a document's Undo notice when it is deleted again", async () => {

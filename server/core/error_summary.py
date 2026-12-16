@@ -6,6 +6,7 @@ from __future__ import annotations
 from clickhouse_connect.driver.exceptions import DatabaseError
 
 from server.core.ch_errors import error_code
+from server.core.errors import LoomServerError
 
 
 def error_summary(e: BaseException) -> str:
@@ -25,3 +26,9 @@ def error_summary(e: BaseException) -> str:
         if isinstance(sqlstate, str):
             return f"{name} sqlstate {sqlstate}"
     return name
+
+
+def error_with_code(e: BaseException) -> str:
+    """`error_summary`, followed by Loom's own error code for a Loom error."""
+    code = e.to_detail()["code"] if isinstance(e, LoomServerError) else ""
+    return f"{error_summary(e)} {code}".strip()

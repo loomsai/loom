@@ -11,6 +11,9 @@ const SHOTS = process.env.RECALL_SHOTS;
 const hit = (i: number) => ({
   memory_key: `runbooks/deploy/step-${i}-with-a-rather-long-key-name`,
   memory_type: i % 2 ? "procedural" : "semantic",
+  agent: "alert-bot",
+  user_id: "-",
+  session_id: "-",
   content_excerpt: `Drain lane ${i} before re-pointing the ingest, then replay the backlog from the last checkpoint.`,
   distance: 0.2 + i * 0.05,
   similarity: 0.82 - i * 0.05,

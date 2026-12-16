@@ -18,7 +18,12 @@ from server.auth import machines
 from server.clients import gdrive, gdrive_push, linear, notion
 from server.core import leases
 from server.core.ch import get_client, sequential_reads
-from server.core.errors import BadConfigError, OverloadedError, ValidationError
+from server.core.errors import (
+    BadConfigError,
+    OverloadedError,
+    SourceReplacedError,
+    ValidationError,
+)
 from server.core.lease_writes import fenced
 from server.core.secrets_at_rest import resealed, seal, unseal
 from server.knowledge.api.models_source_push import (
@@ -31,8 +36,9 @@ from server.knowledge.api.models_source_push import (
 from server.knowledge.app import sources
 from server.knowledge.domain import source_push as domain
 from server.knowledge.domain.source_push import DeliveryRefused, PushRegistration
-from server.knowledge.domain.sources import KnowledgeSource, json_object
+from server.knowledge.domain.sources import KnowledgeSource, is_worker_source, json_object
 from server.knowledge.store import source_push as store
+from server.knowledge.store import source_requests as request_markers
 from server.knowledge.store import sources as source_store
 from server.memory.app.provenance import writer_actor
 from server.settings import settings
@@ -98,15 +104,22 @@ def callback_url(reg: PushRegistration) -> str:
 
 async def _source(input: PushSourceInput) -> KnowledgeSource:
     src = await sources._source_or_404(input.org, input.namespace, input.name)
+    sources._require_native(src)
     sources._require_served(src)
     await sources._require_source_namespace(src.org, src.namespace)
     return src
 
 
-async def _fresh(reg: PushRegistration) -> KnowledgeSource:
-    """Called under sources_lease, with current strong reads."""
+async def _fresh(
+    reg: PushRegistration, *, current: PushRegistration | None = None
+) -> KnowledgeSource:
+    """The source the setup `reg` still notifies for; DeliveryRefused once it is not
+    current. Called with current strong reads, and under sources_lease by a caller that
+    writes. A caller that read the setup in this request and writes nothing passes it
+    as `current`, and it is not read again."""
     fresh = await source_store.get_source(reg.org, reg.namespace, reg.name)
-    current = await store.get(reg.org, reg.namespace, reg.source_id)
+    if current is None:
+        current = await store.get(reg.org, reg.namespace, reg.source_id)
     if (
         fresh is None
         or current is None
@@ -114,6 +127,8 @@ async def _fresh(reg: PushRegistration) -> KnowledgeSource:
         or current.status == "retired"
         or fresh.source_id != reg.source_id
         or fresh.kind != reg.provider
+        # A public callback learns nothing of a source a worker now owns.
+        or is_worker_source(fresh)
     ):
         raise DeliveryRefused("push setup no longer current")
     sources._require_served(fresh)
@@ -252,6 +267,9 @@ async def handle_status(input: PushStatusInput) -> PushStatusOutput:
         # A paused deployment may have removed its public origin; admins must
         # still be able to inspect and retire existing setup.
         address = ""
+    delivered = json_object((await sources._read_state(src)).get("detail", "")).get(
+        "push_delivered_at"
+    )
     return PushStatusOutput(
         enabled=bool(settings.knowledge_source_push_enabled),
         status=status,
@@ -263,6 +281,7 @@ async def handle_status(input: PushStatusInput) -> PushStatusOutput:
         verification_token=challenge if input.reveal_challenge else "",
         channels=len(channels),
         expires_at=expiration,
+        last_delivery_at=delivered if isinstance(delivered, str) else "",
     )
 
 
@@ -271,6 +290,13 @@ async def handle_confirm(input: PushConfirmInput) -> PushStatusOutput:
     src = await _source(input)
     async with sources.sources_lease(src.org, src.namespace):
         with sequential_reads():
+            # Reread under the lease: a source a worker took meanwhile refuses as
+            # SOURCE_WORKER_OWNED, not as _fresh's DeliveryRefused.
+            if (await _source(input)).source_id != src.source_id:
+                raise SourceReplacedError(
+                    f"source {src.name!r} was removed and added again; configure push for"
+                    " the current source"
+                )
             reg = await store.get(src.org, src.namespace, src.source_id)
             if (
                 reg is None
@@ -303,12 +329,27 @@ async def handle_confirm(input: PushConfirmInput) -> PushStatusOutput:
 async def receive(
     org: str, namespace: str, source_id: str, generation: str, raw: bytes, headers: dict[str, str]
 ) -> None:
+    """One provider delivery: DeliveryRefused unless its setup is current and its proof
+    holds. The proof of a delivery to an active setup is checked on the setup row alone,
+    before the source, its namespace and the open erasures are read: a request without
+    one costs that read and is answered by nothing else. A proven delivery about nothing
+    a turn writes, and one whose source's request marker already reads pending, are
+    answered before the namespace's sources lease: they write nothing, so a burst on one
+    source is not queued behind that lease. Every other delivery is proven again under
+    the lease, which fences the writes."""
     if not settings.knowledge_source_push_enabled:
         raise DeliveryRefused("push is disabled")
     with sequential_reads():
         reg = await store.get(org, namespace, source_id)
-    if reg is None or reg.generation != generation or reg.status not in {"pending", "active"}:
-        raise DeliveryRefused("unverifiable delivery")
+        if reg is None or reg.generation != generation or reg.status not in {"pending", "active"}:
+            raise DeliveryRefused("unverifiable delivery")
+        if reg.status == "active":
+            relevant = _relevant(reg, _secrets(reg), raw, headers)
+            await _fresh(reg, current=reg)
+            # Proven, but about nothing a turn writes, or a request already waits on the
+            # request worker: the sync state is not read.
+            if not relevant or await request_markers.read(reg.org, reg.namespace, reg.name):
+                return
     async with sources.sources_lease(reg.org, reg.namespace):
         with sequential_reads():
             fresh = await _fresh(reg)
@@ -335,44 +376,70 @@ async def receive(
                         )
                     )
                 return
-            if current.provider == "notion":
-                domain.verify_notion(
-                    raw,
-                    headers.get("x-notion-signature", ""),
-                    str(data.get("challenge") or ""),
-                    current.provider_id,
-                )
-            elif current.provider == "linear":
-                domain.verify_linear(
-                    raw,
-                    headers.get("linear-signature", ""),
-                    str(data.get("signing_secret") or ""),
-                    current.provider_id,
-                    now=time.time(),
-                )
-            elif current.provider == "gdrive":
-                pending = data.get("pending_channels") or []
-                if headers.get("x-goog-resource-state") == "sync" and any(
-                    c["id"] == headers.get("x-goog-channel-id")
-                    and hmac.compare_digest(
-                        str(c["token"]).encode(), headers.get("x-goog-channel-token", "").encode()
-                    )
-                    for c in pending
-                ):
-                    return
-                if not domain.verify_drive(headers, data.get("channels") or [], now=time.time()):
-                    return
-            else:
-                raise DeliveryRefused("unverifiable delivery")
-            state = await sources._read_state(fresh)
-            detail = json_object(state.get("detail", ""))
-            if not detail.get("requested_at"):
-                async with fenced(domain.writer_lease_name(reg.org, reg.namespace)) as uncertain:
-                    uncertain(True)
-                    await sources._update_state(
-                        fresh, state, {"requested_at": sources._now_iso(), "full": False}
-                    )
-                    uncertain(False)
+            if _relevant(current, data, raw, headers):
+                await request_sync(fresh)
+
+
+def _relevant(
+    reg: PushRegistration, data: dict[str, Any], raw: bytes, headers: dict[str, str]
+) -> bool:
+    """Whether a delivery to the setup `reg`, whose opened secrets are `data`, requests a
+    sync; DeliveryRefused when its proof fails. The type is read only after the proof."""
+    if reg.provider == "notion":
+        return domain.verify_notion(
+            raw,
+            headers.get("x-notion-signature", ""),
+            str(data.get("challenge") or ""),
+            reg.provider_id,
+        )
+    if reg.provider == "linear":
+        return domain.verify_linear(
+            raw,
+            headers.get("linear-signature", ""),
+            str(data.get("signing_secret") or ""),
+            reg.provider_id,
+            now=time.time(),
+        )
+    if reg.provider == "gdrive":
+        pending = data.get("pending_channels") or []
+        if headers.get("x-goog-resource-state") == "sync" and any(
+            c["id"] == headers.get("x-goog-channel-id")
+            and hmac.compare_digest(
+                str(c["token"]).encode(), headers.get("x-goog-channel-token", "").encode()
+            )
+            for c in pending
+        ):
+            return False
+        return domain.verify_drive(headers, data.get("channels") or [], now=time.time())
+    raise DeliveryRefused("unverifiable delivery")
+
+
+async def request_sync(src: KnowledgeSource) -> None:
+    """Record a proven delivery about `src`'s documents as a sync request and mark it for
+    the request worker (`sources.start_soon`, whose refusals apply). The caller holds
+    `sources_lease`. While the source's marker reads pending a request already waits on
+    that worker: the sync state, which can be a megabyte, is neither read nor written.
+    A delivery that finds a request no marker waits on (a turn is running on it, or it
+    was left to the sync worker's pass) joins it with no state write, and the marker it
+    writes renews the request when that turn ends (`source_sync._write_state`)."""
+    with sequential_reads():
+        if await request_markers.read(src.org, src.namespace, src.name):
+            return
+        state = await sources._read_state(src)
+    if not json_object(state.get("detail", "")).get("requested_at"):
+        async with fenced(domain.writer_lease_name(src.org, src.namespace)) as uncertain:
+            uncertain(True)
+            await sources._update_state(
+                src,
+                state,
+                {
+                    "requested_at": sources._request_stamp(),
+                    "full": False,
+                    "push_delivered_at": sources._now_iso(),
+                },
+            )
+            uncertain(False)
+    await sources.start_soon(src, state)
 
 
 async def _stop_channels(token: str, channels: list[dict[str, Any]]) -> None:

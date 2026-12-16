@@ -1,0 +1,461 @@
+"""Every statement on `loom.document_removals`, the removal records of documents
+(docs/architecture/decision-lineage.md, "Purge").
+
+Each read is `FINAL` under the `(org, namespace)` prefix, except the purge worker's and
+the hold release's org-wide walks, carries a `LIMIT` and binds every value. A list of
+address hashes or of record keys is bound a slice at a time, each within one form field
+(`ch_params`): a hash renders 68 bytes, so a thousand of them never go whole. A record is
+rewritten by a new version of its key carrying every stored column; finished records go
+by key, every version, once 120 days old (no TTL: a TTL merge could leave an older
+version of a key the `FINAL` winner)."""
+
+from __future__ import annotations
+
+import time
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any, Final
+
+from server.core import ch_params
+from server.core.ch import own_write_reads
+from server.core.ch_writes import committed_insert_settings
+from server.core.datetimes import utc_now
+from server.core.repo_base import _CHClient, _default_client, query_all_sliced
+from server.knowledge.domain.legal_holds import covered_sql
+from server.knowledge.domain.removals import Removal, record_doc_id
+
+TABLE: Final = "loom.document_removals"
+_NS: Final = "org = {org:String} AND namespace = {ns:String}"
+_KEYS: Final = "(address_sha256, removal_id) IN {keys:Array(Tuple(FixedString(64), String))}"
+# The columns a read decodes into a Removal.
+_COLUMNS: Final = (
+    "removal_id, kind, cause, state, source_name, item_type, item_time, hold_ids, pass_id,"
+    " source_uri, toString(address_sha256) AS address_sha256, change_id, rule_id,"
+    " toString(doc_id) AS doc_id, changed_at"
+)
+# Every column a rewrite carries, in DDL order; `version` is the rewrite's own.
+_STORED: Final = (
+    "org",
+    "namespace",
+    "agent",
+    "user_id",
+    "session_id",
+    "address_sha256",
+    "removal_id",
+    "source_uri",
+    "doc_id",
+    "kind",
+    "cause",
+    "state",
+    "source_name",
+    "item_type",
+    "item_time",
+    "hold_ids",
+    "change_id",
+    "rule_id",
+    "pass_id",
+    "deletes_at",
+    "actor",
+    "created_at",
+    "changed_at",
+)
+WHERE_MAX: Final = 10_000  # not a setting: the longest page removals_where answers
+REMOVED_PER_ADDRESS: Final = 16  # not a setting: removed records one address answers
+DEFERRED_URIS_MAX: Final = 1_000_000  # not a setting: a source's held addresses
+DEFERRED_NAMESPACES_MAX: Final = 10_000  # not a setting: namespaces one release pass reads
+# not a setting: past the 89-day document restore window
+FINISHED_KEPT: Final = timedelta(days=120)
+FINISHED_PAGE: Final = 10_000  # not a setting: finished keys one selection answers
+# not a setting: the delete runs about daily, not every pass: only for a page this full,
+# or one holding a key this long past FINISHED_KEPT (127 days after changed_at)
+FINISHED_MIN_KEYS: Final = 1_000
+FINISHED_OVERDUE: Final = timedelta(days=7)
+DELETE_KEYS: Final = 1_000  # not a setting: keys one delete names, before the field cut
+# Finished records: a purge done, a candidate cancelled, a restorable deferral released.
+_FINISHED: Final = (
+    "(state IN ('purged', 'cancelled') OR (kind = 'restorable' AND state = 'removed'))"
+)
+# The optional predicates of removals_where, fixed text: a value is only ever bound.
+_WHERE_FILTERS: Final = {
+    "kind": "kind = {kind:String}",
+    "cause": "cause = {cause:String}",
+    "change_id": "change_id = {change:String}",
+    "source_name": "source_name = {name:String}",
+}
+_WHERE_PARAMS: Final = {
+    "kind": "kind",
+    "cause": "cause",
+    "change_id": "change",
+    "source_name": "name",
+}
+
+Key = tuple[str, str]  # (address_sha256, removal_id)
+
+
+def removal(row: Mapping[str, Any]) -> Removal:
+    """A read row as a Removal; the zero `doc_id` reads ''."""
+    return Removal(
+        removal_id=str(row["removal_id"]),
+        kind=str(row["kind"]),
+        cause=str(row["cause"]),
+        state=str(row["state"]),
+        source_name=str(row["source_name"]),
+        item_type=str(row["item_type"]),
+        item_time=row.get("item_time"),
+        hold_ids=tuple(int(h) for h in row.get("hold_ids") or ()),
+        pass_id=str(row["pass_id"]),
+        source_uri=str(row["source_uri"]),
+        address_sha256=str(row["address_sha256"]),
+        change_id=str(row["change_id"]),
+        rule_id=str(row["rule_id"]),
+        doc_id=record_doc_id(str(row["doc_id"])),
+        changed_at=row.get("changed_at"),
+    )
+
+
+async def insert(rows: Sequence[Mapping[str, Any]], *, ch: _CHClient | None = None) -> None:
+    """New records or new versions of stored ones, committed before it returns; each row
+    names every column but `version`, which is this call's."""
+    if not rows:
+        return
+    version = time.time_ns()
+    await (ch or _default_client()).insert(
+        TABLE, [{**r, "version": version} for r in rows], settings=committed_insert_settings()
+    )
+
+
+async def _by_hashes(
+    org: str,
+    namespace: str,
+    hashes: Sequence[str],
+    where: str,
+    tail: str,
+    params: Mapping[str, Any],
+    ch: _CHClient | None,
+) -> list[Removal]:
+    """The records of these address hashes matching `where`, read a slice of hashes at a
+    time: a hash's records stay in one slice, so a `LIMIT ... BY` holds per slice."""
+    if not hashes:
+        return []
+    with own_write_reads():
+        rows = await query_all_sliced(
+            ch or _default_client(),
+            f"SELECT {_COLUMNS} FROM {TABLE} FINAL WHERE {_NS}"
+            f" AND address_sha256 IN {{h:Array(FixedString(64))}} AND {where} {tail}",
+            {"org": org, "ns": namespace, "h": sorted(set(hashes)), **params},
+            "h",
+        )
+    return [removal(r) for r in rows]
+
+
+async def latest(
+    org: str, namespace: str, hashes: Sequence[str], *, ch: _CHClient | None = None
+) -> dict[str, Removal]:
+    """Each address's newest record that is not `cancelled`."""
+    found = await _by_hashes(
+        org,
+        namespace,
+        hashes,
+        "state != 'cancelled'",
+        "ORDER BY address_sha256, created_at DESC LIMIT 1 BY address_sha256",
+        {},
+        ch,
+    )
+    return {r.address_sha256: r for r in found}
+
+
+async def records_of_cause(
+    org: str, namespace: str, hashes: Sequence[str], cause: str, *, ch: _CHClient | None = None
+) -> dict[str, Removal]:
+    """Each address's newest open or `removed` record of `cause`: the one a privacy
+    removal or a candidate count reuses."""
+    found = await _by_hashes(
+        org,
+        namespace,
+        hashes,
+        "cause = {cause:String} AND state IN ('candidate', 'deferred', 'removed')",
+        "ORDER BY address_sha256, created_at DESC LIMIT 1 BY address_sha256",
+        {"cause": cause},
+        ch,
+    )
+    return {r.address_sha256: r for r in found}
+
+
+async def removed_records(
+    org: str, namespace: str, hashes: Sequence[str], *, ch: _CHClient | None = None
+) -> dict[str, list[Removal]]:
+    """Every `removed` or `purged` record of each address, both kinds, newest first: a
+    newer candidate, deferred or restorable record never hides a privacy removal."""
+    found = await _by_hashes(
+        org,
+        namespace,
+        hashes,
+        "state IN ('removed', 'purged')",
+        f"ORDER BY address_sha256, created_at DESC LIMIT {REMOVED_PER_ADDRESS} BY address_sha256",
+        {},
+        ch,
+    )
+    out: dict[str, list[Removal]] = defaultdict(list)
+    for r in found:
+        out[r.address_sha256].append(r)
+    return dict(out)
+
+
+async def removals_where(
+    org: str,
+    namespace: str,
+    *,
+    state: str,
+    kind: str = "",
+    cause: str = "",
+    change_id: str = "",
+    source_name: str = "",
+    after: Key = ("", ""),
+    limit: int,
+    ch: _CHClient | None = None,
+) -> list[Removal]:
+    """One page of the namespace's records in `state` after the key `after`, in key
+    order; an empty filter applies none. At most `WHERE_MAX` a page."""
+    if not 0 < limit <= WHERE_MAX:
+        raise ValueError(f"removals_where answers 1 to {WHERE_MAX} records a page")
+    given = {"kind": kind, "cause": cause, "change_id": change_id, "source_name": source_name}
+    filters = "".join(f" AND {_WHERE_FILTERS[k]}" for k, v in given.items() if v)
+    params = {_WHERE_PARAMS[k]: v for k, v in given.items() if v}
+    with own_write_reads():
+        rows = await (ch or _default_client()).query_all(
+            f"SELECT {_COLUMNS} FROM {TABLE} FINAL WHERE {_NS}"
+            " AND (address_sha256, removal_id) > ({a_hash:String}, {a_id:String})"
+            f" AND state = {{state:String}}{filters}"
+            " ORDER BY address_sha256, removal_id LIMIT {lim:UInt32}",
+            {
+                "org": org,
+                "ns": namespace,
+                "a_hash": after[0],
+                "a_id": after[1],
+                "state": state,
+                "lim": limit,
+                **params,
+            },
+        )
+    return [removal(r) for r in rows]
+
+
+async def deferred_uris(
+    org: str, namespace: str, *, source_name: str, ch: _CHClient | None = None
+) -> set[str]:
+    """The addresses of the source's records a legal hold deferred."""
+    rows = await (ch or _default_client()).query_all(
+        f"SELECT DISTINCT source_uri FROM {TABLE} FINAL WHERE {_NS}"
+        " AND state = 'deferred' AND source_name = {name:String} LIMIT {lim:UInt32}",
+        {"org": org, "ns": namespace, "name": source_name, "lim": DEFERRED_URIS_MAX},
+    )
+    return {str(r["source_uri"]) for r in rows}
+
+
+async def deferred_namespaces(*, ch: _CHClient | None = None) -> dict[tuple[str, str], int]:
+    """Every namespace holding a deferred record, with its newest version. No FINAL: a
+    stale version only adds a namespace whose page is empty."""
+    rows = await (ch or _default_client()).query_all(
+        f"SELECT org, namespace, max(version) AS v FROM {TABLE} WHERE state = 'deferred'"
+        " GROUP BY org, namespace ORDER BY org, namespace LIMIT {lim:UInt32}",
+        {"lim": DEFERRED_NAMESPACES_MAX},
+    )
+    return {(str(r["org"]), str(r["namespace"])): int(r["v"]) for r in rows}
+
+
+# Deferred records no active hold of their namespace covers: by the address, by any
+# `source:` tag of its head, or by the source the record names. `{held_ns}` is the one
+# namespace; a hold target of a kind this build does not know fails the statement.
+_FREE: Final = f"NOT {covered_sql()}"
+
+
+async def free_deferred(
+    org: str,
+    namespace: str,
+    *,
+    after: Key,
+    upto: str,
+    limit: int,
+    ch: _CHClient | None = None,
+) -> list[Removal]:
+    """One page of the namespace's deferred records no active hold covers, in key order
+    after `after` and below the address hash `upto` ("g" sorts above every hash): what a
+    hold release may run. Read past every cache, as the holds are."""
+    with own_write_reads():
+        rows = await (ch or _default_client()).query_all(
+            f"SELECT {_COLUMNS} FROM {TABLE} FINAL WHERE {_NS} AND state = 'deferred'"
+            " AND (address_sha256, removal_id) > ({a_hash:String}, {a_id:String})"
+            f" AND address_sha256 < {{upto:String}} AND {_FREE}"
+            " ORDER BY address_sha256, removal_id LIMIT {lim:UInt32}",
+            {
+                "org": org,
+                "ns": namespace,
+                "held_ns": [namespace],
+                "a_hash": after[0],
+                "a_id": after[1],
+                "upto": upto,
+                "lim": limit,
+            },
+        )
+    return [removal(r) for r in rows]
+
+
+async def stored(
+    org: str, namespace: str, keys: Sequence[Key], *, ch: _CHClient | None = None
+) -> dict[Key, dict[str, Any]]:
+    """The stored head of each record key, every column a rewrite carries."""
+    if not keys:
+        return {}
+    with own_write_reads():
+        rows = await query_all_sliced(
+            ch or _default_client(),
+            f"SELECT {', '.join(_STORED)} FROM {TABLE} FINAL WHERE {_NS} AND {_KEYS}",
+            {"org": org, "ns": namespace, "keys": sorted(set(keys))},
+            "keys",
+        )
+    return {(_text(r["address_sha256"]), str(r["removal_id"])): r for r in rows}
+
+
+def _text(value: Any) -> str:
+    """A FixedString column as read (bytes) or as bound (str), as text."""
+    return value.decode() if isinstance(value, bytes) else str(value)
+
+
+def rewritten(row: Mapping[str, Any], **changes: Any) -> dict[str, Any]:
+    """A new version of a stored record: every column carried and `changes` replaced.
+    `changed_at` is when the record entered its state: now when `changes` moves the
+    state, kept when it does not (a retried removal keeps its removal time, which the
+    purge lag and the vector window's close count from)."""
+    moved = changes.get("state", row["state"]) != row["state"]
+    return {
+        **{c: row[c] for c in _STORED},
+        **({"changed_at": utc_now()} if moved else {}),
+        **changes,
+    }
+
+
+async def rewrite(
+    org: str,
+    namespace: str,
+    records: Sequence[Removal],
+    *,
+    state: str,
+    hold_ids: Sequence[int] | None,
+    pass_id: str | None,
+    ch: _CHClient | None = None,
+) -> set[Key]:
+    """A new version of each record in `state`, every other column carried; `hold_ids`
+    and `pass_id` replaced unless None. Only a record whose stored row is still in the
+    state it was read in is written: one another writer moved since (a removal over a
+    candidate being cancelled) or with no stored row is left. Answers the keys written."""
+    read = {(r.address_sha256, r.removal_id): r.state for r in records}
+    heads = await stored(org, namespace, list(read), ch=ch)
+    changes: dict[str, Any] = {"state": state}
+    if hold_ids is not None:
+        changes["hold_ids"] = [int(h) for h in hold_ids]
+    if pass_id is not None:
+        changes["pass_id"] = pass_id
+    kept = {key: row for key, row in heads.items() if row["state"] == read.get(key)}
+    await insert([rewritten(row, **changes) for row in kept.values()], ch=ch)
+    return set(kept)
+
+
+async def due_for_purge(
+    after: tuple[str, str, str, str], limit: int, *, ch: _CHClient | None = None
+) -> list[tuple[str, str, Removal]]:
+    """The purge worker's walk, org-wide: privacy records in state `removed` after the
+    key `after` (org, namespace, hash, removal id), in key order, with their scope."""
+    rows = await (ch or _default_client()).query_all(
+        f"SELECT org, namespace, {_COLUMNS} FROM {TABLE} FINAL"
+        " WHERE (org, namespace, address_sha256, removal_id)"
+        " > {after:Tuple(String, String, String, String)}"
+        " AND kind = 'privacy' AND state = 'removed'"
+        " ORDER BY org, namespace, address_sha256, removal_id LIMIT {lim:UInt32}",
+        {"after": tuple(after), "lim": limit},
+    )
+    return [(str(r["org"]), str(r["namespace"]), removal(r)) for r in rows]
+
+
+async def oldest_removed_age_s(*, ch: _CHClient | None = None) -> float:
+    """Seconds since the oldest privacy record still `removed` changed state; 0 with none."""
+    row = await (ch or _default_client()).query_one(
+        "SELECT if(count() = 0, 0, dateDiff('millisecond', min(changed_at), now64(3)))"
+        f" AS age_ms FROM {TABLE} FINAL WHERE kind = 'privacy' AND state = 'removed'"
+    )
+    return max(0.0, int((row or {}).get("age_ms") or 0) / 1000)
+
+
+@dataclass(frozen=True, slots=True)
+class FinishedKey:
+    org: str
+    namespace: str
+    address_sha256: str
+    removal_id: str
+    changed_at: datetime
+
+
+async def expired_finished_keys(
+    *, limit: int = FINISHED_PAGE, ch: _CHClient | None = None
+) -> tuple[datetime, list[FinishedKey]]:
+    """The cutoff, 120 days before now on ClickHouse's clock, and the oldest page of
+    finished records changed before it, org-wide. It reads the sort key, `version`,
+    `state`, `kind` and `changed_at` of every org's records: ordered by the address
+    hash, merged parts' granules span every time, so the minmax index skips little."""
+    client = ch or _default_client()
+    row = await client.query_one(
+        "SELECT now64(3, 'UTC') - toIntervalDay({days:UInt32}) AS cut",
+        {"days": FINISHED_KEPT.days},
+    )
+    assert row is not None  # a SELECT of one expression answers one row
+    cut: datetime = row["cut"]
+    rows = await client.query_all(
+        "SELECT org, namespace, toString(address_sha256) AS address_sha256, removal_id,"
+        f" changed_at FROM {TABLE} FINAL WHERE {_FINISHED}"
+        " AND changed_at < {cut:DateTime64(3, 'UTC')} ORDER BY changed_at LIMIT {lim:UInt32}",
+        {"cut": cut, "lim": limit},
+    )
+    return cut, [
+        FinishedKey(
+            str(r["org"]),
+            str(r["namespace"]),
+            str(r["address_sha256"]),
+            str(r["removal_id"]),
+            r["changed_at"],
+        )
+        for r in rows
+    ]
+
+
+def _key_widths(key: Key) -> tuple[int]:
+    return (ch_params.rendered_width(key),)
+
+
+async def delete_finished(
+    org: str,
+    namespace: str,
+    keys: Sequence[Key],
+    *,
+    cut: datetime,
+    ch: _CHClient | None = None,
+) -> int:
+    """Delete every version of these finished records of one namespace changed before
+    `cut`, the selection's own cutoff: no state predicate, so every older version of a
+    key goes, and a version written since (a re-deferred `hold:<cause>` key) keeps its
+    newer `changed_at` and stays. Not waited for: nothing reads it back, and a key left
+    on disk is selected again. Answers the keys sent."""
+    client = ch or _default_client()
+    sent = 0
+    for start in range(0, len(keys), DELETE_KEYS):
+        for part in ch_params.chunks_multi(
+            list(keys[start : start + DELETE_KEYS]), widths=_key_widths
+        ):
+            await client.execute(
+                f"DELETE FROM {TABLE} WHERE {_NS} AND {_KEYS}"
+                " AND changed_at < {cut:DateTime64(3, 'UTC')}"
+                " SETTINGS lightweight_deletes_sync = 0",
+                {"org": org, "ns": namespace, "keys": part, "cut": cut},
+            )
+            sent += len(part)
+    return sent

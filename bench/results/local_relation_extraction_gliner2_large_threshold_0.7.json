@@ -1,0 +1,113 @@
+{
+  "dataset": "bench/fixtures/service_notes.jsonl",
+  "hardware": {
+    "machine": "x86_64",
+    "system": "Linux-6.18.33.2-microsoft-standard-WSL2-x86_64-with-glibc2.36",
+    "cpus": 22,
+    "python": "3.12.16"
+  },
+  "arms": [
+    {
+      "arm": "spans",
+      "available": true,
+      "version": "fastino/gliner2-large-v1 (gliner2 2.2.0)",
+      "notes": 240,
+      "coverage": 1.0,
+      "entity_precision": 0.9082,
+      "entity_recall": 0.9099,
+      "span_accuracy": 0.9959,
+      "relation_precision": 0.7277,
+      "relation_recall": 0.6309,
+      "relation_false_positives": 55,
+      "wrong_direction": 12,
+      "corrections_per_note": 0.9333,
+      "by_category": {
+        "plain": {
+          "notes": 80,
+          "coverage": 1.0,
+          "entity_precision": 0.9494,
+          "entity_recall": 0.9375,
+          "span_accuracy": 1.0,
+          "relation_precision": 0.9178,
+          "relation_recall": 0.8375,
+          "relation_false_positives": 6,
+          "wrong_direction": 0,
+          "corrections_per_note": 0.4625
+        },
+        "inverted": {
+          "notes": 40,
+          "coverage": 1.0,
+          "entity_precision": 0.9467,
+          "entity_recall": 0.8875,
+          "span_accuracy": 1.0,
+          "relation_precision": 0.5758,
+          "relation_recall": 0.475,
+          "relation_false_positives": 14,
+          "wrong_direction": 12,
+          "corrections_per_note": 0.9
+        },
+        "multi": {
+          "notes": 30,
+          "coverage": 1.0,
+          "entity_precision": 0.9182,
+          "entity_recall": 0.9182,
+          "span_accuracy": 1.0,
+          "relation_precision": 0.7885,
+          "relation_recall": 0.5125,
+          "relation_false_positives": 11,
+          "wrong_direction": 0,
+          "corrections_per_note": 2.2667
+        },
+        "negated": {
+          "notes": 40,
+          "coverage": 1.0,
+          "entity_precision": 0.9884,
+          "entity_recall": 0.9659,
+          "span_accuracy": 1.0,
+          "relation_precision": 0.381,
+          "relation_recall": 1.0,
+          "relation_false_positives": 13,
+          "wrong_direction": 0,
+          "corrections_per_note": 0.425
+        },
+        "ambiguous": {
+          "notes": 25,
+          "coverage": 1.0,
+          "entity_precision": 0.7812,
+          "entity_recall": 0.8772,
+          "span_accuracy": 1.0,
+          "relation_precision": 0.6316,
+          "relation_recall": 0.48,
+          "relation_false_positives": 7,
+          "wrong_direction": 0,
+          "corrections_per_note": 1.64
+        },
+        "undeclared": {
+          "notes": 25,
+          "coverage": 1.0,
+          "entity_precision": 0.6829,
+          "entity_recall": 0.7368,
+          "span_accuracy": 0.9333,
+          "relation_precision": 0.0,
+          "relation_recall": null,
+          "relation_false_positives": 4,
+          "wrong_direction": 0,
+          "corrections_per_note": 1.0
+        }
+      },
+      "denied_relations_extracted": {
+        "no longer depends": 2,
+        "does not depend": 0,
+        "is not the owner": 3,
+        "stopped reading": 8,
+        "moved away": 0,
+        "owned by X, not Y": 0
+      },
+      "skipped": [],
+      "notes_per_s": 0.8,
+      "cold_start_s": 9.909,
+      "cpu_s_per_note": 13.01048,
+      "peak_rss_mb": 4201.1
+    }
+  ]
+}

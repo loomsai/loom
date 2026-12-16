@@ -7,6 +7,8 @@ import re
 import pytest
 
 from server.code.domain.extract import crossref as x
+from server.code.store.index import CodeRepo
+from tests.unit.ch_fake import RecordingCH
 
 
 def test_registration_regex_matches_real_shapes() -> None:
@@ -59,26 +61,25 @@ def test_sql_token_regexes() -> None:
     ]
 
 
-class _FakeCH:
-    """Returns the whitelist rows then the use rows; records inserts."""
+class _FakeStore:
+    """Answers the whitelist read then the use read; records what is written."""
 
     def __init__(self, reg_rows, use_rows):
-        self._responses = [reg_rows, use_rows]
-        self.inserted: list[dict] = []
+        self._reg_rows = reg_rows
+        self._use_rows = use_rows
+        self.reads: list[tuple[str, tuple]] = []
+        self.written: list[x.CrossrefLink] = []
 
-    async def query_all(self, sql, params=None):
-        return self._responses.pop(0)
+    async def crossref_registrations(self, org, ns, **patterns):
+        self.reads.append(("registrations", (org, ns, patterns)))
+        return self._reg_rows
 
-    async def insert(self, table, rows):
-        self.inserted.extend(rows)
+    async def crossref_test_uses(self, org, ns, names, **patterns):
+        self.reads.append(("uses", (org, ns, names, patterns)))
+        return self._use_rows
 
-
-class _FakeRepo:
-    def __init__(self, ch):
-        self._ch = ch
-
-    async def insert_rows(self, table, rows):
-        await self._ch.insert(table, rows)
+    async def write_crossref_links(self, org, ns, links):
+        self.written.extend(links)
 
 
 @pytest.mark.asyncio
@@ -92,20 +93,88 @@ async def test_pass_writes_damped_rows() -> None:
         {"test_path": "tests/queries/0_stateless/a.sql", "names": ["arrayJoin", "toString"]},
         {"test_path": "tests/queries/0_stateless/b.sql", "names": ["toString", "max_threads"]},
     ]
-    ch = _FakeCH(reg, uses)
-    res = await x.run_crossref_pass(_FakeRepo(ch), "o", "n")
+    store = _FakeStore(reg, uses)
+    res = await x.run_crossref_pass(store, "o", "n")
     assert res.registrations == 3 and res.test_files_linked == 2
-    rows = {(r["src_path"], r["test_path"]): r for r in ch.inserted}
+    rows = {(r.src_path, r.test_path): r for r in store.written}
     a = rows[("src/Functions/array/arrayJoin.cpp", "tests/queries/0_stateless/a.sql")]
-    assert a["method"] == "content_reference" and a["evidence"] == "arrayJoin"
+    assert a.evidence == "arrayJoin"
     # df=1 -> 0.9; toString appears in both files (df=2) -> damped below 0.9
-    assert a["confidence"] == 0.9
+    assert a.confidence == 0.9
     t = rows[("src/Functions/toString.cpp", "tests/queries/0_stateless/b.sql")]
-    assert t["confidence"] < 0.9
+    assert t.confidence < 0.9
+    # the use read is asked for exactly the whitelisted names
+    assert store.reads[1][1][2] == ["arrayJoin", "max_threads", "toString"]
 
 
 @pytest.mark.asyncio
 async def test_empty_whitelist_is_a_noop() -> None:
-    ch = _FakeCH([], [])
-    res = await x.run_crossref_pass(_FakeRepo(ch), "o", "n")
-    assert res.rows_written == 0 and not ch.inserted
+    store = _FakeStore([], [])
+    res = await x.run_crossref_pass(store, "o", "n")
+    assert res.rows_written == 0 and not store.written
+    assert [kind for kind, _ in store.reads] == ["registrations"], "no whitelist, no use read"
+
+
+@pytest.mark.asyncio
+async def test_the_store_reads_live_chunks_of_the_namespace_with_the_domain_patterns() -> None:
+    ch = RecordingCH().on(
+        "FROM loom.code_chunks",
+        [{"name": "arrayJoin", "path": "src/Functions/array/arrayJoin.cpp"}],
+        times=1,
+    )
+    ch.on("FROM loom.code_chunks", [])
+    repo = CodeRepo(ch)
+    res = await x.run_crossref_pass(repo, "o", "n")
+    assert res.registrations == 1
+    reg, use = ch.statements("FROM loom.code_chunks")
+    reg_sql, reg_params = reg.sql, reg.params
+    use_sql, use_params = use.sql, use.params
+    for sql in (reg_sql, use_sql):
+        assert "loom.code_chunks FINAL" in sql
+        assert sql.count("tombstoned_at IS NULL") == sql.count("loom.code_chunks FINAL")
+        assert sql.count("org = {org:String} AND namespace = {ns:String}") == sql.count(
+            "loom.code_chunks FINAL"
+        )
+    assert reg_sql.count("loom.code_chunks FINAL") == 4
+    assert use_sql.count("loom.code_chunks FINAL") == 2
+    assert reg_params == {
+        "org": "o",
+        "ns": "n",
+        "min_len": x._MIN_NAME_LEN,
+        "reg_re": x._REGISTRATION_RE,
+        "name_re": x._NAME_CONST_RE,
+        "decl_re": x._SETTINGS_DECL_RE,
+        "alias_re": x._SETTINGS_ALIAS_RE,
+    }
+    assert use_params == {
+        "org": "o",
+        "ns": "n",
+        "names": ["arrayJoin"],
+        "call_re": x._SQL_CALL_RE,
+        "set_re": x._SQL_SETTING_RE,
+    }
+
+
+@pytest.mark.asyncio
+async def test_the_store_writes_content_reference_rows_in_batches() -> None:
+    ch = RecordingCH()
+    repo = CodeRepo(ch)
+    links = [
+        x.CrossrefLink(f"src/f{i}.cpp", f"tests/queries/t{i}.sql", 0.9, "name") for i in range(5001)
+    ]
+    await repo.write_crossref_links("o", "n", links)
+    inserts = [c for c in ch.calls if c.kind == "insert"]
+    assert [(c.table, len(c.rows)) for c in inserts] == [
+        ("loom.code_test_map", 5000),
+        ("loom.code_test_map", 1),
+    ]
+    row = inserts[0].rows[0]
+    assert (row["org"], row["namespace"], row["method"]) == ("o", "n", "content_reference")
+    assert (row["src_path"], row["test_path"], row["confidence"], row["evidence"]) == (
+        "src/f0.cpp",
+        "tests/queries/t0.sql",
+        0.9,
+        "name",
+    )
+    await repo.write_crossref_links("o", "n", [])
+    assert len([c for c in ch.calls if c.kind == "insert"]) == 2, "no links, no insert"

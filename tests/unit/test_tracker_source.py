@@ -7,6 +7,7 @@ restricted; the budget, the breaker and the kill switch are one
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import datetime
 from typing import Any
 
@@ -15,11 +16,12 @@ import pytest
 import server.identity.app.namespace_classification as ncls
 import server.tracker.domain.namespaces as qn
 import server.tracker.store.source as src
-import server.tracker.store.source.base as src_base
 import server.tracker.store.source.qa_intel as qi
+from server.core import ttl_cache
 from server.settings import settings
 from server.tracker.domain.errors import TrackerUnavailable
 from tests.unit._tracker_config import tracker_credentials_json, tracker_sources_json
+from tests.unit.clock_fake import ManualClock
 
 ORG = "clickhouse"
 PUB, PRIV = "tracker-clickhouse", "tracker-example-private"
@@ -194,10 +196,14 @@ async def test_cache_pays_once_and_empty_results_expire_sooner(monkeypatch) -> N
     assert len(up.calls) == 2  # one pass of two key reads, the second call served from cache
     up.rows = []
     await s.items_by_number(ORG, PUB, [101])
-    key = next(k for k in src_base._cache if "|items_issues|" in k and "101" in k)
-    ttl_empty = src_base._cache[key][0]
-    key_full = next(k for k in src_base._cache if "|items_issues|" in k and "100" in k)
-    assert src_base._cache[key_full][0] - ttl_empty > 100  # 300 s vs ≤ 60 s
+    assert len(up.calls) == 4
+    # past an empty answer's TTL (at most 60 s) and inside a full one's (300 s)
+    clock = ManualClock(t=time.monotonic() + 100)
+    monkeypatch.setattr(ttl_cache, "time", clock)
+    await s.items_by_number(ORG, PUB, [100])
+    assert len(up.calls) == 4, "the full answer is still kept"
+    await s.items_by_number(ORG, PUB, [101])
+    assert len(up.calls) == 6, "the empty answer ran out and is read again"
 
 
 @pytest.mark.asyncio

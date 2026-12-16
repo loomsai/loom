@@ -1,0 +1,10 @@
+{
+  "session_id": "019a-cx01",
+  "transcript_path": null,
+  "cwd": "{cwd}",
+  "hook_event_name": "PreToolUse",
+  "turn_id": "turn-7",
+  "tool_name": "exec_command",
+  "tool_input": { "cmd": "grep -n renameTempPartAndAdd src/a.h" },
+  "tool_use_id": "call_02exec"
+}

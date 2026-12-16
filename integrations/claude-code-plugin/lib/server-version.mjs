@@ -7,12 +7,13 @@
 import { readFileSync } from "node:fs";
 
 // The manifests sit beside lib/: Claude Code's in .claude-plugin/, Codex's in
-// .codex-plugin/ (lib/ is synced into both plugins).
-const MANIFESTS = ["../.claude-plugin/plugin.json", "../.codex-plugin/plugin.json"];
+// .codex-plugin/ (lib/ is synced into both plugins), the code hook bundle's
+// in code-hook.json (integrations/code-hook/).
+const MANIFESTS = ["../.claude-plugin/plugin.json", "../.codex-plugin/plugin.json", "../code-hook.json"];
 
 // The oldest Loom server the hooks support. lib/ is synced, so both plugins
 // carry the same minimum; a release raises it (docs/development/release-process.md).
-export const MIN_SERVER_VERSION = "1.3.0";
+export const MIN_SERVER_VERSION = "1.4.0";
 
 const SEMVER = /^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 

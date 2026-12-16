@@ -21,7 +21,6 @@ import pytest
 
 pytest.importorskip("tree_sitter_cpp")
 
-from server.code.app.ttl_cache import clear_all
 from server.code.domain.extract.call_guards import (
     CALLER_GUARDS_MAX,
     EARLY_EXIT_MAX,
@@ -36,6 +35,7 @@ from server.code.domain.extract.call_guards import (
 )
 from server.code.domain.extract.edges_treesitter import Edge, extract_edges
 from server.code.domain.extract.treesitter import parse_cpp
+from server.core.ttl_cache import clear_all
 
 # ---- fixture: nested ifs, else-if, early exits, switch, ternary, loops, a
 # preprocessor conditional, a lambda, and one call under no guard at all.

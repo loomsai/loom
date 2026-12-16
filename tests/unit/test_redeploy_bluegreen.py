@@ -13,6 +13,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "redeploy.sh"
@@ -73,6 +74,18 @@ def test_colour_compose_shares_the_table_and_binds_loopback() -> None:
     assert "stop_grace_period: 75s" in text
     # volumes are named, not project-scoped, so both projects share them
     assert "name: loom-shared" in text and "name: loom-net" in text
+
+
+def test_colour_compose_requires_a_prepared_mirror_bind_source() -> None:
+    config = yaml.safe_load(COLOUR.read_text(encoding="utf-8"))
+    expected = {
+        "type": "bind",
+        "source": "../var/code_repos",
+        "target": "/app/var/code_repos",
+        "bind": {"create_host_path": False},
+    }
+    for service in ("loom", "workers"):
+        assert expected in config["services"][service]["volumes"]
 
 
 def test_proxy_compose_holds_7777_and_mounts_the_upstream_directory() -> None:

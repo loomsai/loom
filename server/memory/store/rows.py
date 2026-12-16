@@ -16,12 +16,13 @@ import time
 import uuid
 from collections.abc import Mapping
 from datetime import datetime, timedelta
-from typing import Any, Protocol
+from typing import Any, NamedTuple, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from server.core.datetimes import naive_utc_now
 from server.core.hashing import hash_text
+from server.core.nesting import nests_past
 from server.core.rmt_carry import register
 from server.memory.domain.delete_marks import carried_trace
 from server.memory.domain.expire_reasons import carried_reason
@@ -33,6 +34,21 @@ KeyInNamespace = tuple[str, str, str, str]
 
 
 IDENTITY_COLUMNS = ("org", "namespace", "agent", "user_id", "session_id", "memory_key")
+
+
+# The most ids one `live_heads` read takes: a caller with more reads in batches.
+# not a setting: the size of one statement's id list, which callers' batches are cut to
+LIVE_HEADS_IDS_MAX = 1000
+
+
+class IdHead(NamedTuple):
+    """The newest row of one key that carries a memory id (`live_heads`)."""
+
+    namespace: str
+    memory_id: str
+    tombstoned_at: datetime | None
+    status: str
+    redacted: bool
 
 
 def row_field(row: Any, name: str) -> Any:
@@ -130,6 +146,11 @@ class MemoryRow(BaseModel):
     # Set by a preview read (list_by_namespace(preview=True)) when the stored
     # value is longer than the 2 KB preview `value` then carries.
     value_truncated: bool = False
+    # Set by a preview read on a located row whose version its fetch did not return
+    # (merged away or erased between the two statements): `value` is None because it
+    # was not read. A row read with an empty stored value, or the JSON null, also has
+    # None and is not marked.
+    value_unread: bool = False
     recall_count: int = 0
     last_recalled_at: datetime | None = None
     value_json: str = "{}"
@@ -165,6 +186,10 @@ class MemoryRow(BaseModel):
     # observed | derived | imported | external).
     actor: str = ""
     source_class: str = ""
+    # The integration a captured-credential write came from ('' = none or unknown), read
+    # only while `capture_sha256` (the content hash it was stamped for) matches the row's.
+    capture_origin: str = ""
+    capture_sha256: str = ""
     # Write-time lock. '' = unlocked; a past lock_until means
     # the lock lapsed. Read through
     # server/memory/domain/lock.effective_mode, never the raw column.
@@ -212,6 +237,8 @@ class MemoryRow(BaseModel):
             data.setdefault(name, "-")
         data.setdefault("memory_id", str(uuid.uuid4()))
         data.setdefault("value", "")
+        # A payload's word is no verified capture (`provenance.capture_origin`).
+        data.update(capture_columns("", ""))
         # A snapshot / history payload carries `value` as the stored text:
         # keep it as the bytes the builder writes.
         if isinstance(data.get("value"), str) and not data.get("value_text"):
@@ -232,7 +259,8 @@ def memory_head_state(row: MemoryRow | None) -> dict[str, Any] | None:
     if row is None:
         return None
     # Usage totals can be overlaid by the read and change without a version insert.
-    # Compare served values, not the projection's JSON encoding or preview metadata.
+    # The value is the object of the stored text (`compared_value`), not the rendering a
+    # read served, the projection's JSON encoding or preview metadata.
     state = row.model_dump(
         exclude={
             "recall_count",
@@ -241,11 +269,38 @@ def memory_head_state(row: MemoryRow | None) -> dict[str, Any] | None:
             "value_text",
             "value_json",
             "value_truncated",
+            # A mark of the read, not of the row. A delete stores the hash of this state
+            # for its recovery, so a field left in changes every row's hash.
+            "value_unread",
         }
     )
-    state["value"] = json.dumps(row.value, sort_keys=True, separators=(",", ":"), default=str)
+    state["value"] = compared_value(row)
     state["updated_at"] = row.updated_at or row.created_at
     return state
+
+
+def compared_value(row: MemoryRow) -> str:
+    """`row`'s value as `memory_head_state` compares it: the object of the stored text,
+    which every full read carries. `row.value` depends on the statement that read the
+    row: the JSON type's rendering from the full projection, the parsed text from a
+    `SELECT *`, a version row or a Postgres head. The rendering is not the text's object
+    where it drops a null or empty-object member, serves a whole float as an integer or
+    nests a dotted key, so one head read both ways would compare as two. A row with no
+    text (a preview page, a row built from a parsed value) is compared by its `value`."""
+    if not row.value_text:
+        return _dumped(row.value)
+    try:
+        return _dumped(parse_memory_value(row.value_text))
+    except RecursionError:
+        # The depth the parser accepts is what the stack leaves at this call: a text
+        # nested past it is compared as the text itself. So is one nested to that depth:
+        # sorting an object's members compares its keys one call deeper than the parser
+        # went.
+        return _dumped(row.value_text)
+
+
+def _dumped(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
 
 
 # Canonical column list for loom.memory — single source of truth for
@@ -315,6 +370,8 @@ MEMORY_PERSISTED_COLS: tuple[str, ...] = (
     "locked_at",
     "on_expire",
     "expire_reason",
+    "capture_origin",
+    "capture_sha256",
 )
 
 
@@ -340,6 +397,8 @@ _NON_NULLABLE_STRING_COLS = frozenset(
         "locked_by",
         "on_expire",
         "expire_reason",
+        "capture_origin",
+        "capture_sha256",
     }
 )
 
@@ -385,6 +444,29 @@ def stored_value_text(row: Any) -> str:
     return serialize_value(getattr(row, "value", None))
 
 
+# The arrays and objects the JSON column parses inside one another, whatever their mix:
+# the store's `input_format_json_max_depth` of 1000 counts the outermost one.
+_JSON_COLUMN_NESTING = 999
+
+
+def _carried_json(row: Any, rendered: str) -> str:
+    """The `value_json` a version row of `row` carries: `rendered`, the column as the read
+    rendered it, which the insert parses again. The column renders a dotted key as one
+    object per part, and parses a text nested `_JSON_COLUMN_NESTING` arrays and objects:
+    a rendering nested deeper is carried as the stored text of the object it renders,
+    which the column read when the row was written."""
+    if rendered.count("{") + rendered.count("[") <= _JSON_COLUMN_NESTING:
+        return rendered  # too few arrays and objects to nest that deep
+    try:
+        deep = nests_past(json.loads(rendered), _JSON_COLUMN_NESTING)
+    except RecursionError:
+        deep = True
+    except ValueError:
+        return rendered
+    text = stored_value_text(row)
+    return text if deep and text.lstrip().startswith("{") else rendered
+
+
 def written_now() -> datetime:
     """`updated_at` for a version a caller meant to write:
     update, lock/unlock, tombstone, restore, apply label/demote. The builder
@@ -421,6 +503,8 @@ def build_memory_version_row(
             # The stored bytes verbatim, never the parsed value written back
             # (see `stored_value_text`).
             val = stored_value_text(existing)
+        elif col == "value_json" and isinstance(val, str):
+            val = _carried_json(existing, val)
         elif col == "pinned":
             val = 1 if val else 0
         elif col == "requires_review":
@@ -481,12 +565,15 @@ _ATTESTATION_RESETS: dict[str, Any] = {
 }
 
 
-def build_revision_row(existing: MemoryRow, new: Mapping[str, Any]) -> dict[str, Any]:
+def build_revision_row(
+    existing: MemoryRow, new: Mapping[str, Any], *, capture_origin: str | None = None
+) -> dict[str, Any]:
     """The version row of a revision: `new` (the columns the write sets) over
     the live row `existing`, through `build_memory_version_row`, with
     REVISION_RESETS applied to every column `new` does not set. The
-    attestation is carried (a changed value reads "stale"). See
-    REVISION_RESETS for the rule, column by column."""
+    attestation is carried (a changed value reads "stale"). `capture_origin` is the
+    writer's (`capture_columns`); None keeps the live row's when the value is unchanged.
+    See REVISION_RESETS for the other columns."""
     # Fresh lists per row: a caller appends to conflict_with after the build.
     overrides: dict[str, Any] = {
         c: (list(v) if isinstance(v, list) else v)
@@ -494,7 +581,16 @@ def build_revision_row(existing: MemoryRow, new: Mapping[str, Any]) -> dict[str,
         if c not in new
     }
     overrides.update(new)
+    content_sha256 = str(overrides.get("content_sha256") or existing.content_sha256 or "")
+    if capture_origin is None and content_sha256 == existing.content_sha256:
+        capture_origin = existing.capture_origin
+    overrides.update(capture_columns(capture_origin or "", content_sha256))
     return build_memory_version_row(existing, **overrides)
+
+
+def capture_columns(origin: str, content_sha256: str) -> dict[str, str]:
+    """A version's provenance columns: the origin and the content hash it holds for."""
+    return {"capture_origin": origin, "capture_sha256": content_sha256 if origin else ""}
 
 
 # The DDL default of every column a first write may leave unset: what
@@ -538,7 +634,9 @@ FIRST_VERSION_DEFAULTS: dict[str, Any] = {
 }
 
 
-def build_first_version_row(new: Mapping[str, Any], *, now: datetime) -> dict[str, Any]:
+def build_first_version_row(
+    new: Mapping[str, Any], *, now: datetime, capture_origin: str = ""
+) -> dict[str, Any]:
     """`new` completed to every persisted column with the DDL defaults of the
     ones it does not set (FIRST_VERSION_DEFAULTS; `updated_at` and
     `last_reinforced_at` = `now`)."""
@@ -551,6 +649,8 @@ def build_first_version_row(new: Mapping[str, Any], *, now: datetime) -> dict[st
     row.setdefault("last_reinforced_at", now)
     row.setdefault("created_at", now)
     row.update(new)
+    # Only the verified token claim reaches here (`provenance.capture_origin`).
+    row.update(capture_columns(capture_origin, str(row.get("content_sha256") or "")))
     row["requires_review"] = int(
         bool(row.get("requires_review")) or row.get("status") in {"proposed"}
     )
@@ -833,17 +933,70 @@ def parse_memory_value(raw: Any) -> Any:
         return raw
 
 
+def read_memory_value(raw: Any) -> Any:
+    """`parse_memory_value` for a read: a text nested deeper than the parser reads at
+    this call is served as the text itself, as a text that is not JSON is. A check that
+    must know the text is that deep calls `parse_memory_value`, which raises."""
+    try:
+        return parse_memory_value(raw)
+    except RecursionError:
+        return raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
+
+
+def serves_unread_text(row: MemoryRow) -> bool:
+    """Whether a read gave `row.value` a string that its stored text does not hold: the
+    text, or the JSON column's rendering of it, nested deeper than the parser read
+    (`read_memory_value`). A write that kept `row.value` would store that string in place
+    of the value. False for a row read without its text."""
+    if not (isinstance(row.value, str) and row.value_text):
+        return False
+    try:
+        return not isinstance(parse_memory_value(row.value_text), str)
+    except RecursionError:
+        return True
+
+
 def created_month(row: Mapping[str, Any]) -> str:
     """The partition of a loom.memory or loom.memory_embeddings row,
     `toYYYYMM(created_at)`, for splitting an insert by partition (`partition_blocks`)."""
     return str(row.get("created_at") or "")[:7]
 
 
+# `_bound_capture` in SQL over loom.memory.
+CAPTURE_ORIGIN_SQL = (
+    "if(capture_sha256 != '' AND capture_sha256 = content_sha256, capture_origin, '')"
+)
+
+
+def _bound_capture(row: Mapping[str, Any]) -> dict[str, str]:
+    """The stored origin while it holds for the row's value, else none: a build that does
+    not know the columns carries both over a changed value (rolling-upgrades rule 2)."""
+    bound = str(row.get("capture_sha256") or "")
+    # `content_sha256` is FixedString(64), read back as bytes (`hash_text`).
+    if bound and bound == hash_text(row.get("content_sha256")):
+        return {"capture_origin": str(row.get("capture_origin") or ""), "capture_sha256": bound}
+    return {"capture_origin": "", "capture_sha256": ""}
+
+
+def _json_column_text(column: Any, text: str = "") -> str:
+    """A `value_json` cell as the JSON text an insert parses. A statement that selects
+    the column as `toString(value_json)` hands the text; the client decodes the bare JSON
+    column into a dict, whose `str()` is no JSON. A dict nested deeper than the encoder
+    writes is given as `text`, the stored text of the object it holds, which the column
+    read when the row was written."""
+    if isinstance(column, dict):
+        try:
+            return json.dumps(column, default=str)
+        except RecursionError:
+            return text if text.lstrip().startswith("{") else "{}"
+    return str(column or "{}")
+
+
 def _hydrate(row: dict[str, Any]) -> MemoryRow:
     """Convert a CH row dict into a typed MemoryRow."""
-    value = parse_memory_value(row.get("value"))
+    value = read_memory_value(row.get("value"))
     # The stored text — `value_text` when the projection
-    # aliases it (the FINAL projection renders `value` from value_json), the
+    # aliases it (the FINAL projection serves an object `value` as the JSON type renders it), the
     # raw `value` column otherwise (`SELECT *`, the versions mirror). A
     # preview page carries a truncated value and no text at all.
     raw_text = row["value_text"] if "value_text" in row else row.get("value")
@@ -865,6 +1018,8 @@ def _hydrate(row: dict[str, Any]) -> MemoryRow:
         value=value,
         value_text=value_text,
         value_truncated=bool(row.get("value_truncated") or False),
+        # No statement selects it: the preview read sets it on the rows it joins.
+        value_unread=bool(row.get("value_unread") or False),
         confidence=float(row["confidence"]),
         version=int(row["version"]),
         pinned=bool(row["pinned"]),
@@ -890,7 +1045,7 @@ def _hydrate(row: dict[str, Any]) -> MemoryRow:
         entities=list(row.get("entities") or []),
         recall_count=int(row.get("recall_count") or 0),
         last_recalled_at=row.get("last_recalled_at"),
-        value_json=str(row.get("value_json") or "{}"),
+        value_json=_json_column_text(row.get("value_json"), value_text),
         redacted_at=row.get("redacted_at"),
         redaction_reason=row.get("redaction_reason", "") or "",
         conflict_with=[str(x) for x in (row.get("conflict_with") or [])],
@@ -914,6 +1069,7 @@ def _hydrate(row: dict[str, Any]) -> MemoryRow:
         grounding=row.get("grounding", "") or "",
         actor=row.get("actor", "") or "",
         source_class=row.get("source_class", "") or "",
+        **_bound_capture(row),
         evidence=row.get("evidence", "") or "",
         sensitivity=str(row.get("sensitivity", "") or ""),
         lock_mode=row.get("lock_mode", "") or "",
@@ -950,6 +1106,17 @@ def version_over(head: Versioned | int, drawn: int | None = None) -> int:
     outranks it."""
     head_version = head if isinstance(head, int) else head.version
     return max(next_version() if drawn is None else drawn, head_version + 2)
+
+
+def amend_versions(head: Versioned) -> tuple[int, int]:
+    """The stamps of memory.amend's two rows over `head`: the correction's, and the
+    head's copy's two above it. Both fall in one microsecond, the unit a record time is
+    asked in, so no record time holds the correction without the copy; the stamp between
+    them stays free for a judged retirement of the correction."""
+    correction = version_over(head)
+    if correction % 1000 > 997:
+        correction = (correction // 1000 + 1) * 1000
+    return correction, correction + 2
 
 
 def version_time(version: int) -> datetime:

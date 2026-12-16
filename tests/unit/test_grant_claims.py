@@ -332,7 +332,7 @@ def test_a_leave_whose_grant_became_admin_meanwhile_counts_the_admins(
 ) -> None:
     from contextlib import asynccontextmanager
 
-    from server.identity.api.models import NamespaceLeaveInput
+    from server.identity.api.models import NamespaceLeaveInput, NamespaceLeaveOutput
     from server.identity.app import namespace_membership
 
     reads = iter(["writer", "admin", "admin"])  # promoted between the read and the claim
@@ -346,9 +346,13 @@ def test_a_leave_whose_grant_became_admin_meanwhile_counts_the_admins(
         claims.append("admins")
         yield
 
-    async def _left(input: Any, caller: str) -> str:
-        return "left"
+    left = NamespaceLeaveOutput(left=True, namespace="team")
 
+    async def _left(*_a: Any, **_k: Any) -> NamespaceLeaveOutput:
+        return left
+
+    # The read before the claim and the one under it, in that order.
+    monkeypatch.setattr(grants_repo, "find_any_grant", _find)
     monkeypatch.setattr(grants_repo, "find_active_grant", _find)
     monkeypatch.setattr(namespace_membership, "admins_change", _admins)
     monkeypatch.setattr(namespace_membership, "_leave", _left)
@@ -357,7 +361,7 @@ def test_a_leave_whose_grant_became_admin_meanwhile_counts_the_admins(
             NamespaceLeaveInput(org="acme", namespace="team", subject="alice")
         )
     )
-    assert out == "left" and claims == ["admins"]
+    assert out is left and claims == ["admins"]
 
 
 @pytest.mark.parametrize(("roles", "admins"), [(["viewer"], 0), (["viewer", "admin"], 1)])
@@ -404,6 +408,42 @@ def test_a_revoke_counts_the_admins_only_for_an_admin(
         )
     )
     assert out.revoked and claims.count("admins") == admins
+
+
+def test_a_revoke_reads_the_rows_and_the_admins_past_a_write_another_replica_just_made(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An admin grant to bob served by one replica, then a revoke of alice's served by
+    another: the rows the revoke takes and the admin count it refuses by, read before any
+    claim, read with sequential consistency, as the reads under the claims do."""
+    from server.core.ch import sequential_reads_var
+    from server.identity.api.models_grants import GrantsRevokeInput
+
+    _two_admins(monkeypatch)
+    sequential: list[bool] = []
+
+    def _seen(real: Any) -> Any:
+        async def _read(*a: Any, **k: Any) -> Any:
+            sequential.append(sequential_reads_var.get())
+            return await real(*a, **k)
+
+        return _read
+
+    for name in ("stored_spellings", "find_any_grant", "count_active_admins"):
+        monkeypatch.setattr(grants_repo, name, _seen(getattr(grants_repo, name)))
+
+    async def _nothing(*_a: Any, **_k: Any) -> None:
+        return None
+
+    monkeypatch.setattr(
+        "server.identity.app.token_grants.cascade_revoke_to_created_tokens", _nothing
+    )
+    out = asyncio.run(
+        grants_app.handle_grants_revoke(
+            GrantsRevokeInput(org="acme", namespace="team", subject="alice")
+        )
+    )
+    assert out.revoked and sequential and all(sequential)
 
 
 def test_several_account_claims_are_taken_sorted_and_all_released(

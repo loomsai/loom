@@ -13,16 +13,18 @@ import asyncio
 import json
 import logging
 from dataclasses import dataclass, field, replace
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 from server.core.background import create_deferred_task
 from server.core.error_summary import error_summary
 from server.core.hashing import query_text, valid_unicode
 from server.memory.api.models_search import MemorySearchInput, TermLegStatus, _MemorySearchHit
 from server.memory.app.definitions import source_reasons
+from server.memory.app.read_receipts import note_memory
+from server.memory.app.search import date_window
 from server.memory.app.search.context import SearchContext
 from server.memory.app.search.evidence import EVIDENCE_LIFT_EPS
-from server.memory.app.sensitivity_level import ON_LOOP_CHARS
+from server.memory.app.sensitivity_level import DEFINITION_WORK_CHARS, ON_LOOP_CHARS
 from server.memory.app.spans import cosine
 from server.memory.domain.definition_check import SharedDefinition, copy_lapse, lost_names
 from server.memory.domain.definitions import (
@@ -34,8 +36,10 @@ from server.memory.domain.definitions import (
 )
 from server.memory.domain.excerpt import build_excerpt
 from server.memory.domain.search_types import SHARED_AGENT, hit_row, is_computed_row
+from server.memory.domain.trust import live_sha256
 from server.memory.store import shared as shared_repo
 from server.memory.store.embeddings import live_vectors
+from server.observability import degradations
 from server.settings import settings
 
 log = logging.getLogger(__name__)
@@ -50,12 +54,15 @@ class TermLeg:
 def leg_on(input: MemorySearchInput) -> bool:
     """Whether the leg runs: not for a page handle or a pass another search merges, nor
     for a field that asks for other content than a definition (a type, a hard tag or
-    category filter, a replay, a body floor, rows placed first)."""
+    category filter, a date window, a body floor, rows placed first). A governed hit is a
+    shared copy, which the date check cannot date."""
     if input._merged_into_parent:
         return False
-    if input.page or input.memory_type is not None or input.as_of is not None:
+    if input.page or input.memory_type is not None:
         return False
     if (input.tags and not input.tags_soft) or (input.category and not input.category_soft):
+        return False
+    if date_window.asked(input):
         return False
     if input.min_body_chars or input.recent_first or input.anchor_first:
         return False
@@ -80,6 +87,7 @@ def launch(
         query_vec,
         model,
         whole=input.bodies in ("unit", "source"),
+        reviewed_only=input.reviewed_only,
     )
     task = create_deferred_task(read)
     # A pass that returns before it joins the leg (a re-read) leaves no unread failure.
@@ -93,15 +101,26 @@ def _retain_task_result(task: asyncio.Task[TermLeg]) -> None:
 
 
 async def refresh_parked(
-    org: str, namespace: str, query: str, hits: list[_MemorySearchHit], *, whole: bool
+    org: str,
+    namespace: str,
+    query: str,
+    hits: list[_MemorySearchHit],
+    *,
+    whole: bool,
+    reviewed_only: bool = False,
 ) -> list[_MemorySearchHit | None]:
     """A parked governed hit is served only while the same text is governed for the
-    original query. Reuse the leg's source, name and promotion checks, with its wait bound."""
+    original query. Reuse the leg's source, name and promotion checks, with its wait bound.
+    Under `reviewed_only` its source must pass the review rule now, and the hit is stamped."""
     if not any(h.governed for h in hits):
         return list(hits)
-    task = create_deferred_task(_read(org, namespace, query, set(), None, "", whole=True))
+    task = create_deferred_task(
+        _read(org, namespace, query, set(), None, "", whole=True, reviewed_only=reviewed_only)
+    )
     current = await outcome(task, settings.memory_term_leg_wait_ms / 1000)
     values = {h.memory_key: h.content_excerpt for h in current.hits}
+    versions = {h.memory_key: h._row_version for h in current.hits}
+    hashes = {h.memory_key: h._claim_sha256 for h in current.hits}
     refreshed: list[_MemorySearchHit | None] = []
     for h in hits:
         if not h.governed:
@@ -120,6 +139,9 @@ async def refresh_parked(
             continue
         text = values[h.memory_key]
         h.content_excerpt = text if whole else build_excerpt(text, memory_key=h.memory_key)
+        h._row_version = versions[h.memory_key]  # the copy this page's check read
+        h._claim_sha256 = hashes[h.memory_key]
+        h._reviewed = reviewed_only
         refreshed.append(h)
     return refreshed
 
@@ -131,9 +153,11 @@ async def outcome(task: asyncio.Task[TermLeg] | None, wait_s: float) -> TermLeg:
         return TermLeg("off")
     try:
         return await asyncio.wait_for(task, wait_s)
-    except TimeoutError:
+    except TimeoutError as e:  # `memory_term_leg_wait_ms`, a fixed bound
+        degradations.partial("memory.search", "term_definitions_withheld", e)
         return TermLeg("timed_out")
     except Exception as e:  # noqa: BLE001 — a failed read withholds the definitions only
+        degradations.partial("memory.search", "term_definitions_withheld", e)
         log.warning("term leg failed, its definitions withheld: %s", error_summary(e))
         return TermLeg("failed")
 
@@ -156,7 +180,7 @@ class _Candidate:
 class _Work:
     """Bound synchronous normalization and matching before calling domain helpers."""
 
-    left: int = 16 * ON_LOOP_CHARS
+    left: int = DEFINITION_WORK_CHARS
 
     def charge(self, units: int) -> None:
         if units > self.left:
@@ -188,6 +212,41 @@ class _Work:
         return _first_name(query, folded, prepared)
 
 
+MatchStatus = Literal["complete", "capped", "empty", "timed_out"]
+
+
+@dataclass
+class NamedDefinitions:
+    """The governed definitions of one namespace that a query names, in query order, each
+    with its full value, `version`, `promotion_event` and content hash; `status` says how
+    much of the namespace was matched."""
+
+    status: MatchStatus
+    definitions: list[SharedDefinition] = field(default_factory=list)
+    # By `memory_key`: the names each definition holds, as written, without those a
+    # definition promoted later took from it.
+    names: dict[str, list[str]] = field(default_factory=dict)
+
+
+async def named_definitions(
+    org: str,
+    namespace: str,
+    query: str,
+    excluded: set[str] | None = None,
+    *,
+    reviewed_only: bool = False,
+) -> NamedDefinitions:
+    """The governed definitions of `namespace` whose term or alias `query` names, keys in
+    `excluded` left out; `timed_out` and none when the work bound is spent. Under
+    `reviewed_only` only those whose source passes the review rule."""
+    try:
+        return await _read_bounded(
+            org, namespace, query, excluded or set(), reviewed_only=reviewed_only
+        )
+    except TimeoutError:  # the work bound (`_Work`), a constant
+        return NamedDefinitions("timed_out")
+
+
 async def _read(
     org: str,
     namespace: str,
@@ -197,30 +256,30 @@ async def _read(
     model: str,
     *,
     whole: bool = False,
+    reviewed_only: bool = False,
 ) -> TermLeg:
-    try:
-        return await _read_bounded(org, namespace, query, excluded, query_vec, model, whole=whole)
-    except TimeoutError:
+    named = await named_definitions(org, namespace, query, excluded, reviewed_only=reviewed_only)
+    if named.status == "timed_out":
+        degradations.partial("memory.search", "term_definitions_withheld", TimeoutError())
         return TermLeg("timed_out")
+    hits = [_hit(d, namespace, whole=whole) for d in named.definitions]
+    for hit in hits:
+        # A governed copy holds its source's text, and that source passed the rule.
+        hit._reviewed = reviewed_only
+    await _score(hits, org, namespace, query_vec, model)
+    return TermLeg(named.status, hits)
 
 
 async def _read_bounded(
-    org: str,
-    namespace: str,
-    query: str,
-    excluded: set[str],
-    query_vec: list[float] | None,
-    model: str,
-    *,
-    whole: bool,
-) -> TermLeg:
+    org: str, namespace: str, query: str, excluded: set[str], *, reviewed_only: bool
+) -> NamedDefinitions:
     work = _Work()
     work.charge(32 * len(query))
     ceiling = settings.memory_shared_definitions_max
     rows = await shared_repo.shared_definitions(org, namespace, ceiling + 1, strong=False)
     if not rows:
-        return TermLeg("empty")
-    status: TermLegStatus = "capped" if len(rows) > ceiling else "complete"
+        return NamedDefinitions("empty")
+    status: MatchStatus = "capped" if len(rows) > ceiling else "complete"
     query_chars = joined_chars(query_text(query))
     folded_query = "".join(query_chars).casefold()
     named: list[_Candidate] = []
@@ -237,7 +296,7 @@ async def _read_bounded(
         if work.first_name(query_chars, folded_query, c.names) is not None:
             named.append(c)
     if not named:
-        return TermLeg(status)
+        return NamedDefinitions(status)
     # A definition that shares a name with a named one may hold that name, whether the
     # query matched it or not (another case, or excluded): it is judged too.
     named_keys = {c.definition.memory_key for c in named}
@@ -245,12 +304,15 @@ async def _read_bounded(
     judged = named + [
         c for c in candidates if c.definition.memory_key not in named_keys and c.folds & named_folds
     ]
-    governed = await _governed(org, namespace, [c.definition for c in judged], work)
+    # Under `reviewed_only`: whether each definition's source passes the review rule.
+    reviewed: dict[str, bool] | None = {} if reviewed_only else None
+    governed = await _governed(org, namespace, [c.definition for c in judged], work, reviewed)
     lost = lost_names(list(governed.values()))
     matches: list[tuple[_Match, SharedDefinition]] = []
+    names: dict[str, list[str]] = {}
     for c in named:
         d = governed.get(c.definition.memory_key)
-        if d is None:
+        if d is None or (reviewed is not None and not reviewed.get(d.memory_key)):
             continue
         lost_folds = {fold_name(n) for n, _ in lost.get(d.memory_key, [])}
         # The names the served value holds, which a re-promotion since the first read may
@@ -258,12 +320,11 @@ async def _read_bounded(
         kept = [n for n in written_names(d.value) if fold_name(n) not in lost_folds]
         if (m := work.first_name(query_chars, folded_query, kept)) is not None:
             matches.append((m, d))
+            names[d.memory_key] = kept
     # Query order; at one start the longer name, then the latest promotion.
     matches.sort(key=lambda md: (md[1].promoted_at, md[1].promotion_event), reverse=True)
     matches.sort(key=lambda md: (md[0].start, -md[0].length))
-    hits = [_hit(d, namespace, whole=whole) for _, d in matches]
-    await _score(hits, org, namespace, query_vec, model)
-    return TermLeg(status, hits)
+    return NamedDefinitions(status, [d for _, d in matches], names)
 
 
 def _candidate(row: dict[str, Any], org: str, namespace: str) -> _Candidate | None:
@@ -283,28 +344,33 @@ def _candidate(row: dict[str, Any], org: str, namespace: str) -> _Candidate | No
 
 
 async def _governed(
-    org: str, namespace: str, definitions: list[SharedDefinition], work: _Work
+    org: str,
+    namespace: str,
+    definitions: list[SharedDefinition],
+    work: _Work,
+    reviewed: dict[str, bool] | None = None,
 ) -> dict[str, SharedDefinition]:
     """The governed ones of `definitions`, by key, with their full values. Read
     without sequential consistency: a promotion another replica just made may miss a
-    search."""
-    values = await shared_repo.definition_values(
-        org, namespace, [d.memory_key for d in definitions]
-    )
+    search. `reviewed`, when given, is filled by `source_reasons`."""
+    values = await shared_repo.shared_values(org, namespace, [d.memory_key for d in definitions])
     full = []
     for d in definitions:
         if d.memory_key not in values:
             continue
         await asyncio.sleep(0)
-        work.charge(len(values[d.memory_key]))
-        value = json.loads(values[d.memory_key])
+        stored, version = values[d.memory_key]
+        work.charge(len(stored))
+        value = json.loads(stored)
         if isinstance(value, dict) and isinstance(value.get("term"), str):
             aliases = value.get("aliases") or []
             if isinstance(aliases, list) and all(isinstance(a, str) for a in aliases):
                 work.names(value["term"], aliases)
-        full.append(replace(d, value=value))
+        full.append(replace(d, value=value, version=version, sha256=live_sha256(None, stored)))
     full = [d for d in full if copy_lapse(d, org=org, namespace=namespace) is None]
-    reasons = await source_reasons(org, namespace, full, strong=False, max_value_chars=work.left)
+    reasons = await source_reasons(
+        org, namespace, full, strong=False, max_value_chars=work.left, reviewed=reviewed
+    )
     return {d.memory_key: d for d in full if reasons[d.memory_key] is None}
 
 
@@ -336,6 +402,11 @@ def _hit(d: SharedDefinition, namespace: str, *, whole: bool = False) -> _Memory
     )
     hit._row_identity = (SHARED_AGENT, "-", "-")
     hit._row_scope = "shared"
+    # The shared copy is the row this hit's text came from, so its receipt names that
+    # row's revision and no other row's under the key.
+    hit._row_version = d.version
+    hit._claim_sha256 = d.sha256
+    note_memory(namespace, d.memory_key, version=d.version, sha256=d.sha256)
     return hit
 
 
@@ -354,6 +425,7 @@ async def _score(
     try:
         vectors = await live_vectors(org, namespace, idents, model=model, sequential=False)
     except Exception as e:  # noqa: BLE001 — a score is not worth failing the search over
+        degradations.partial("memory.search", "term_scores_unread", e)
         log.warning("term leg scores not read: %s", error_summary(e))
         return
     for ident, hit in zip(idents, hits, strict=True):

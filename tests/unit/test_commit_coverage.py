@@ -64,11 +64,42 @@ async def test_ready_only_when_every_tier_reaches_the_commit(repo: tuple[str, li
 
 
 @pytest.mark.asyncio
-async def test_a_commit_ahead_of_the_fast_tier_waits_on_it(repo: tuple[str, list[str]]) -> None:
+async def test_a_commit_ahead_of_the_fast_tier_reads_as_one_the_mirror_lacks(
+    repo: tuple[str, list[str]],
+) -> None:
+    """The namespace says nothing about a commit outside its indexed head: not that the
+    mirror holds it, not which tier is past it. `ready` is false until the index reaches
+    it, then true."""
     git_dir, (a, b, c, d) = repo
-    got = await cc.commit_coverage(git_dir, d, c, _tiers(b, a))
-    assert got["fast"] is False and not got["ready"]
-    assert got["waiting_on"][0] == "fast tier"
+    unknown = await cc.commit_coverage(git_dir, "f" * 40, c, _tiers(d, a))
+    ahead = await cc.commit_coverage(git_dir, d, c, _tiers(d, a))  # the C++ tier ran ahead
+    assert ahead == {**unknown, "commit": d}
+    assert ahead["fast"] is None and not ahead["in_mirror"] and not ahead["ready"]
+    assert [t["covered"] for t in ahead["tiers"]] == [None, None]
+    assert ahead["waiting_on"] == ["commit not in the index's mirror yet"]
+    reached = await cc.commit_coverage(git_dir, d, d, _tiers(d, d))
+    assert reached["fast"] is True and reached["in_mirror"] and reached["ready"]
+
+
+@pytest.mark.asyncio
+async def test_a_tier_at_the_commit_says_nothing_while_the_fast_tier_is_unplaced(
+    repo: tuple[str, list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The mirror did not answer for the fast tier (a timeout, a git error). A compiler
+    tier whose watermark is the commit itself needs no git to say it covers it; it is
+    not asked, since the commit is not known to be inside the indexed head."""
+    from server.code.app.index import gitrepo
+
+    git_dir, (_a, _b, c, d) = repo
+
+    async def _no_answer(git_dir: str, ancestor: str, descendant: str, **_kw: object) -> None:
+        return None
+
+    monkeypatch.setattr(gitrepo, "is_ancestor", _no_answer)
+    got = await cc.commit_coverage(git_dir, d, c, _tiers(d, d))
+    assert got["fast"] is None and not got["in_mirror"] and not got["ready"]
+    assert [t["covered"] for t in got["tiers"]] == [None, None]
+    assert got["waiting_on"] == ["commit not in the index's mirror yet"]
 
 
 @pytest.mark.asyncio

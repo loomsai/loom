@@ -1,0 +1,10 @@
+{
+  "session_id": "019a-cx01",
+  "transcript_path": null,
+  "cwd": "{cwd}",
+  "hook_event_name": "PreToolUse",
+  "turn_id": "turn-7",
+  "tool_name": "shell",
+  "tool_input": { "command": ["bash", "-lc", "cat a.cpp"], "workdir": "src", "timeout_ms": 10000 },
+  "tool_use_id": "call_01shell"
+}

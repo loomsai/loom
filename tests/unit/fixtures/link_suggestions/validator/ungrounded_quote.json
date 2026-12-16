@@ -1,0 +1,20 @@
+{
+  "case": "A quote copied from the stored row, or written by the model, is not the new row's text and is left out.",
+  "new_rows": [
+    {"label": "N1", "key": "worker_retries", "value": "The worker retries a failed job three times.", "tags": ["source_role:user"]}
+  ],
+  "candidates": [
+    {"label": "S1", "key": "hyp:transient-errors", "value": "Transient errors clear within a minute.", "kind": "hypothesis", "status": "open"}
+  ],
+  "reply": {
+    "kinds": [],
+    "links": [
+      {"from": "N1", "to": "S1", "quote": "Transient errors clear within a minute", "reason": "Retries cover transient errors.", "relation": "supports"},
+      {"from": "N1", "to": "S1", "quote": "The worker never retries", "reason": "The worker gives up.", "relation": "refutes"}
+    ]
+  },
+  "expect": {
+    "kept": [],
+    "drops": {"ungrounded": 2}
+  }
+}

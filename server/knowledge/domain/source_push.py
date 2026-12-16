@@ -12,6 +12,15 @@ from typing import Any
 MAX_BODY_BYTES = 65_536  # not a setting: the callback wire limit
 MAX_CHANNELS = 20  # not a setting: bounded provider requests per source
 SECRET_PURPOSE = "knowledge_source_push.secret"
+# Event types that cannot concern a source's documents: a `linear` source's turn requests
+# projects and their documents, a `notion` source's turn pages, blocks, databases and
+# data sources, and neither requests an issue or a comment. A deny-list, because a
+# missing entry costs one sync request that finds nothing, where a wrong value on an
+# allow-list would drop every request of a kind without an error.
+IRRELEVANT_TYPES = {
+    "linear": frozenset({"Issue", "Comment"}),
+    "notion": frozenset({"comment.created", "comment.updated", "comment.deleted"}),
+}
 
 
 def writer_lease_name(org: str, namespace: str) -> str:
@@ -70,9 +79,17 @@ def _signature(raw: bytes, signature: str, secret: str, *, prefix: str = "") -> 
         raise DeliveryRefused("unverifiable delivery")
 
 
+def _requests_sync(provider: str, body: dict[str, Any]) -> bool:
+    """Whether a proven delivery can concern its source's documents: any type that is
+    not on the provider's deny-list, and a delivery that names none."""
+    kind = body.get("type")
+    return not (isinstance(kind, str) and kind in IRRELEVANT_TYPES[provider])
+
+
 def verify_linear(
     raw: bytes, signature: str, secret: str, organization_id: str, *, now: float
-) -> None:
+) -> bool:
+    """Whether a proven delivery requests a sync; a failed proof raises."""
     _signature(raw, signature, secret)
     body = payload(raw)
     stamp = body.get("webhookTimestamp")
@@ -89,13 +106,16 @@ def verify_linear(
         or body.get("organizationId") != organization_id
     ):
         raise DeliveryRefused("unverifiable delivery")
+    return _requests_sync("linear", body)
 
 
-def verify_notion(raw: bytes, signature: str, secret: str, workspace_id: str) -> None:
+def verify_notion(raw: bytes, signature: str, secret: str, workspace_id: str) -> bool:
+    """Whether a proven delivery requests a sync; a failed proof raises."""
     _signature(raw, signature, secret, prefix="sha256=")
     body = payload(raw)
     if not workspace_id or body.get("workspace_id") != workspace_id:
         raise DeliveryRefused("unverifiable delivery")
+    return _requests_sync("notion", body)
 
 
 def verify_drive(headers: dict[str, str], channels: list[dict[str, Any]], *, now: float) -> bool:

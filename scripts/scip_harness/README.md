@@ -9,31 +9,69 @@ applies complete batches idempotently.
 
 Run it per merge or nightly. The C/C++ harness configures CMake (compile
 database only) when `build/compile_commands.json` or `build/CMakeCache.txt` is
-missing, or the cache was made in another directory or names a compiler the
-host no longer has, and reconfigures on the existing `build/` cache before a
-full index and for a window that adds a translation unit or edits a
-`CMakeLists.txt` or `.cmake` file; a configure that fails fails the run. A CI
-job that builds with clang can reuse its build tree only when it configured
-this checkout's own `build/` directory.
+missing, or the cache was made in another directory or names a compiler other
+than the one it picks (`CC` and `CXX`, or else the first of `clang-22`,
+`clang-21`, `clang-18` and `clang` on `PATH`), and reconfigures on the existing
+`build/` cache before a full index and for a window that adds a translation
+unit or edits a `CMakeLists.txt` or `.cmake` file; a configure that fails fails
+the run. A CI job that builds with clang can reuse its build tree only when it
+configured this checkout's own `build/` directory with the compiler the harness
+picks.
 
 ## Contract
 
 Every tier runs the same five steps; only the first is language-specific.
 
-| Step    | What                                                                                                         | Where                                                                                                     |
-| ------- | ------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------- |
-| window  | `<base>..<head>` of the source checkout: changed files, and deleted ones (a rename's old path included)      | `lib.sh` `window_files`                                                                                   |
-| index   | the tier's indexer writes one SCIP file; a window of only deletions skips it (an empty index)                | `run_delta.sh` (scip-clang), `run_python_delta.sh`, `run_typescript_delta.sh`, `run_go_monorepo_delta.sh` |
-| convert | SCIP file to loom's JSON delta, documents sorted by path                                                     | `scip_to_delta.py`                                                                                        |
-| deliver | `DELTA_OUT=<file>` (`DELTA_OUT_DIR` for Go) writes the delta; otherwise it is uploaded to `code.scip_ingest` | `lib.sh` `convert_delta`                                                                                  |
-| apply   | the worker (or `code_scip_apply` for an upload) applies the delta and advances the tier's watermark          | `server/code/workers/scip_*.py`, `server/code/app/index/scip_delta.py`                                    |
+| Step    | What                                                                                                         | Where                                                                                                                         |
+| ------- | ------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------- |
+| window  | `<base>..<head>` of the source checkout: changed files, and deleted ones (a rename's old path included)      | `lib.sh` `window_files`                                                                                                       |
+| index   | the tier's indexer writes one SCIP file; a window of only deletions skips it (an empty index)                | `run_delta.sh` (scip-clang), `run_python_delta.sh`, `run_typescript_delta.sh`, `run_go_monorepo_delta.sh`, `run_jvm_delta.sh` |
+| convert | SCIP file to loom's JSON delta, documents sorted by path                                                     | `scip_to_delta.py`                                                                                                            |
+| deliver | `DELTA_OUT=<file>` (`DELTA_OUT_DIR` for Go) writes the delta; otherwise it is uploaded to `code.scip_ingest` | `lib.sh` `convert_delta`                                                                                                      |
+| apply   | the worker (or `code_scip_apply` for an upload) applies the delta and advances the tier's watermark          | `server/code/workers/scip_*.py`, `server/code/app/index/scip_delta.py`                                                        |
 
 The in-server workers call the scripts by path with
-`<checkout> <base|--full> <head>` and `DELTA_OUT` / `DELTA_OUT_DIR` set. Exit
+`<checkout> <base|--full> <head>` and `DELTA_OUT` (`DELTA_OUT_DIR` for Go) set. Exit
 0 with no delta file means the window has nothing for the tier. Exit 3
 (`EXIT_BASE_NOT_FOUND` in `lib.sh`) means base not found: the caller should
 rerun as a full index; no delta is written. Any other exit is a failed run. The converter prints one `delta: N files, …` summary
 line, then `wrote <file> (sha …)`.
+
+A document the converter cannot parse or convert (a string that is not UTF-8,
+say) is skipped: it is named once on stderr (`scip_to_delta: warning: skipped
+document …`) and counted in the summary line. It is listed in the delta's
+`skipped_files` when it is one of the files the delta converts (a window's
+own, or any in a full run). The rest of the index converts. The constructor
+scan reads every document, so after it skips one, a converted file with a factory
+call (`std::make_shared<T>`) is skipped too: the skipped document may declare
+`T`'s only constructor, and without it the call would have no edge. The ancestor
+scan reads every document too, and the converter keeps only the bases of a symbol that
+no other of its bases reaches. After that scan skips a document, a converted file with
+an edge from a symbol left with several such bases is skipped: the skipped document may
+show that one of them reaches another. A document whose path is not UTF-8 is
+dropped instead, with the warning a window list gives such a name
+(`scip_to_delta: warning: skipping a path that is not UTF-8: …`): no tier holds a
+row under that name, so it is neither listed nor marked stale. A
+document whose records end before its own name can be read fails any run, and in
+a run over every document (no `--changed-files`) so does a failed document with
+no path field, since the server would read its file as gone. The server
+keeps that file's compiler rows and marks them stale until a later delta converts
+it. A delta that lists skipped files is `delta_version` 2, which a server that
+applies version 1 only refuses. With
+`SCIP_STOP_ON_FAILED_DOCUMENT=1` (the server sets it from
+`LOOM_CODE_SCIP_STOP_ON_FAILED_DOCUMENT`) `convert_delta` passes
+`--stop-on-failed-document`, and such a document fails the run. An index whose
+records cannot be read to the end fails the run either way.
+
+`run_typescript_delta.sh` treats a member whose scip-typescript exits with an
+error the same way: the other members' parts are merged, and the files the
+failed member owns go to the converter as `--failed-files`, NUL-separated so a
+name holding a tab or a newline arrives as the one path it is. Those in the
+delta are warned about, counted and listed in `skipped_files`; a converted
+file that refers to a constant defined in one of them is skipped too. The
+pass fails instead with `SCIP_STOP_ON_FAILED_DOCUMENT=1`, when a member is
+killed by a signal (exit above 128: a heap abort, a SIGKILL), or when every
+member failed.
 
 ## Requirements
 
@@ -75,17 +113,27 @@ constructor inside the library template, so scip-clang records only a type
 reference at the template argument. The converter reads the source line
 under that reference (`--source-root`, default: the index's `project_root`,
 i.e. the checkout the harness ran in) and emits a `calls` edge to each known
-constructor overload of `T`. A `--full` run claims the `ctor_calls` feature
-in the delta; the server records it in `code_index_state` and `code.callers`
+constructor overload of `T`. A `--full` run that skipped no document claims the `ctor_calls`
+feature in the delta; the server records it in `code_index_state` and `code.callers`
 stops labelling a constructor's empty answer `ctor_edges_absent` for that
-namespace. Per-merge deltas emit the edges for their files but make no
-namespace-wide claim — run `--full` once to make it.
+namespace. Every full C++ conversion (`--full`, or no `--changed-files`) also carries
+the `full` feature, so a full run that makes no claim, uploaded or applied by a worker,
+withdraws the recorded one, and the label stays until a full run with source skips no
+document: the document its constructor scan skipped may lie outside the files it
+converts, where no stale mark names it. The next answer reads the withdrawal; a new
+claim reaches answers within the hour each server process caches its absence.
+While a C++ (`clang` tier) file is marked stale (a run skipped its document),
+`code.callers` gives the label back, since that file may hold the only factory call;
+once a delta converts the file, the label lifts if the last full run made the claim.
+Per-merge deltas emit the edges for their files but make no namespace-wide claim — run
+`--full` once to make it.
 
 ## Go
 
 `run_go_monorepo_delta.sh` runs [scip-go](https://github.com/scip-code/scip-go)
-once per `go.mod` directory (or the `MODULES` list a merge touched) and converts
-each through the same `scip_to_delta.py`. scip-go's symbols
+once per `go.mod` directory (or the `MODULES_FILE` list a merge touched, NUL-separated
+so a module directory ending in a newline survives) and converts each through the same
+`scip_to_delta.py`. scip-go's symbols
 (`scip-go gomod <module> <version> <pkg>/<Name>#|().`) parse through the
 generic descriptor grammar, no scheme branch: `<module>/<pkg>::<Name>`
 functions, `class` structs, `calls` / `inherits` / `overrides` edges. The
@@ -131,6 +179,11 @@ python3 scripts/scip_harness/scip_to_delta.py \
   after fixing the cause
 - the fast (tree-sitter) tier keeps serving throughout — scip rows only
   ever _upgrade_ answers
+- text that is not UTF-8 in a document (documentation, a display name;
+  scip-typescript can write it, and python-protobuf refuses it) is read with
+  each such byte as `?`, and the converter names the document once on
+  stderr; a symbol that is not UTF-8 skips its document, and a path that is
+  not UTF-8 drops it (above)
 
 ## Getting scip-clang
 
@@ -158,7 +211,7 @@ bazel build //indexer:scip-clang --config=release
 cp bazel-bin/indexer/scip-clang <loom checkout>/var/bin/scip-clang
 ```
 
-ClickHouse checkout prerequisites for a full index: clang >= 21
+ClickHouse checkout prerequisites for a full index: clang 22
 (apt.llvm.org), then a configure-only cmake for compile_commands.json:
 `cmake -DCOMPILER_CACHE=disabled -DENABLE_RUST=0 ...` (no build needed).
 
@@ -189,15 +242,430 @@ What the converter makes of a scip-typescript symbol
   definition (spans only — never the nearest-preceding fallback scip-clang
   needs); a reference to a type is a `uses_type` edge; `is_implementation`
   relationships are `inherits` (types, interfaces included) / `overrides`
-  (methods).
+  (methods);
+- a reference to a `x.` term whose definition the index does not hold (a delta
+  that indexed one member, the term in another) is read as a function only
+  by the store: the converter lists the edge in the file's `held_edges`, apart
+  from `edges`, and the apply moves it into `edges` when the target's stored
+  compiler-tier row is a function and drops it otherwise
+  (`edges_dropped_unresolved`), so a one-member delta writes the `calls` edges a
+  full pass writes into the arrow consts of the members it did not index. A
+  server that does not know `held_edges` ignores the list and writes none of
+  them.
 
 Requirements: node 22 or 24, `npm i -g @sourcegraph/scip-typescript@0.4.0`, the
 checkout `install`ed (`pnpm install --frozen-lockfile --ignore-scripts` is
-enough), `pnpm` on PATH for a pnpm workspace. **An unbuilt monorepo loses
-every cross-package reference**: a package's `exports` table points at its
-`dist/`, which does not exist, so `import { f } from "@langfuse/shared"`
-resolves to nothing. Run `scip_ts_paths.py <checkout>` first — it derives
-`compilerOptions.paths` from the workspace packages' `exports` (dist → src)
-into each consumer's `tsconfig.json` (backups beside them; `--restore`
-puts them back) — or build the packages. Measured on langfuse: 4,603 files,
-~4 min, a 384 MB index.
+enough), and `pnpm` on PATH for a pnpm workspace, `yarn` for any other
+`workspaces` root (`yarn-modern`, from `scripts/install-code-toolchains.sh`,
+instead when its `yarn.lock` is a modern lockfile). The first `yarn-modern` on
+PATH must be found through an absolute PATH entry: the harness runs inside the
+checkout, where a relative entry would find a file the repository committed.
+**An unbuilt monorepo loses every cross-package reference**: a package's
+`exports` table points at its `dist/`, which does not exist, so
+`import { f } from "@langfuse/shared"` resolves to nothing. Run
+`scip_ts_paths.py <checkout>` first — it derives `compilerOptions.paths` from
+the workspace packages' `exports` (dist → src) into each consumer's
+`tsconfig.json` (backups beside them; `--restore` puts them back) — or build the
+packages. Measured on langfuse: 4,603 files, ~4 min, a 384 MB index.
+
+## JVM (Java and Scala)
+
+`run_jvm_delta.sh` builds ONE index over the whole checkout and uploads
+ONE delta under producer `scip-jvm`; the watermark is `scip_commit_jvm`, and
+it advances only when the whole window's batch applied — a partial
+application cannot strand an un-indexed module. The tree's build roots (below)
+decide what builds: a window builds each Maven root that owns a changed source, a
+full run each root that owns a source, each once and whole, on a
+`>> jvm build: <dir> (maven)` line. A root builds its default reactor, the poms its
+own pom reaches through `<modules>` and Maven 4's `<subprojects>`, never through a
+profile, and never one module of it with `-pl`. A root with Java runs scip-java over
+Maven's `package`:
+
+```bash
+scip-java index --build-tool=Maven --targetroot <rw>/tr --output <rw>/idx.scip \
+  --aggregate-allow-empty-index \
+  -- --batch-mode --no-transfer-progress -U package -DskipTests <MAVEN_SKIPS>
+```
+
+Its index documents the Java of every module in the reactor, relative to the root,
+and goes to a part of the pass index of its own through
+`semanticdb_to_scip.py --merge-from --prefix <dir>`, the root's directory prefixed
+onto every document path. A root with Scala and no Java runs `./mvnw` (when it is
+executable) or `mvn` with the arguments after `--`, since scip-java would add no
+document; the SemanticDB payloads that a root's build writes into its modules'
+`target/` are converted after every root has built. A root's languages leave out
+Java under `src/<set>/resources/`, which Maven copies and never compiles, and a root
+whose default reactor holds neither language (Kotlin, Java only in modules a profile
+adds or no `<modules>` lists) is skipped with
+`no Java or Scala source in its default reactor`. One `--merge-from` run over every
+part builds the pass index at the end. `MAVEN_SKIPS` turns off reports, signing,
+checks and the package-phase plugins that need Docker, a Node download or a long
+run, each through its plugin's documented skip property; code generators (antrun,
+exec) run, since they often write sources a compile needs. `package` resolves
+reactor siblings in the reactor, so no build installs an artifact. mvn, scip-java
+and the git checkout never see `LOOM_API_KEY` — the writer credential stays with the
+uploader.
+
+Each root build gets a directory of its own, `<rw>` (`mktemp -d` under the pass's
+temporary directory), which holds its targetroot, its index and, in job mode, its
+JVMs' temporary files, and which is removed when the build ends. In upload and
+`DELTA_OUT` modes, where each build is a sandboxed job of its own, `<rw>` is the
+only directory it writes besides the worktree and the Maven cache, so no build
+reaches the pass's lists, its parts or another root's index. The harness takes the
+index out of `<rw>` only as a regular file, never through a link: a link, or no
+index after scip-java exited 0, fails the root with `(scip-java wrote no index)`. In
+job mode the whole pass is one repository job, and the sandbox around the pass is
+the boundary.
+
+In upload and `DELTA_OUT` modes every build runs in a worktree of the indexed
+commit under the pass's temp directory (`git worktree add --detach`), removed
+when the pass ends. Each
+source compiles from scratch there, so every payload a scan finds is this
+pass's output; a reused checkout's `target/` would keep payloads an earlier
+build wrote, which a build that emits none for a file (the plugin removed, an
+incremental compile that skipped it) would leave to be published. The
+checkout's working tree is neither written nor cleaned: its tracked files, local
+edits and build output stay as they are. Its repository is written: an upload
+fetches the indexed commit into it, and the worktree is registered there (under
+`.git/worktrees/`, left behind if the pass is killed), so a checkout this user
+cannot write fails. Those git commands run with hooks off
+(`core.hooksPath=/dev/null`): a relative `core.hooksPath`, as husky sets it,
+names a tracked file, and a hook would run outside the sandbox with the
+harness's whole environment. A window that needs no build (no JVM change, or deletions
+only) is read from the two commits and adds no worktree. A `DELTA_OUT` run needs `<head>` in the checkout. The worktree
+holds no submodule content, whatever the checkout has initialized: a build that
+reads a submodule fails, and nothing uploads.
+
+The Scala route rides the same build: wherever a pom declares the
+[semanticdb-scalac](https://scalameta.org/docs/semanticdb/guide.html)
+compiler plugin, the build emits `.semanticdb` files under
+`target/*/META-INF/semanticdb`, and `semanticdb_to_scip.py` folds those
+documents into the pass index (scip-java emits the `.java`
+documents, the converter the `.scala` ones; a path never comes from both).
+A pom without the plugin is simply Java-only. Declaring it takes a
+`provided`-scope dependency on `org.scalameta:semanticdb-scalac_<scala>`,
+a copy of the plugin jar into `target` (the maven-dependency-plugin), and
+scalac args
+`-Yrangepos -P:semanticdb:sourceroot:${project.basedir} -Xplugin-require:semanticdb -Xplugin:<the jar>` — the sourceroot is the MODULE's own root, so the emitted document paths are module-relative and merge under the module's directory, which the merge's `--prefix` applies exactly once, while scip-java's documents are relative to the root and merge under the root's;
+`tests/fixtures/scip_jvm/` in this repository wires all of it (its poms are
+named `pom.xml.template` so a test fixture is not mistaken for a build
+manifest by repository-wide scans; copy the tree and name them `pom.xml`
+before a real-tool run).
+
+What the converter makes of a maven symbol — scip-java's
+`scip-java maven maven/<group>/<artifact> <version> example/App#main().`
+(older releases spell the scheme `semanticdb`; the package is `jdk` for a JDK
+symbol and `.` for one outside any artifact) and the Scala converter's
+`scip maven <group>:<artifact> <version>` spelling, one branch for all of them:
+
+- the qualified name is the fast tier's Java lane spelling: the document's
+  path dotted with the extension dropped, then the type/member chain
+  (`java-mod/src/main/java/example/App.java`'s `main` is
+  `java-mod.src.main.java.example.App::App.main`), so the tiers fold by
+  qualified name;
+- a kind comes from the index's own `SymbolInformation` table (an interface
+  stays `interface`; a Scala object is a `class`, the honest neighbour),
+  else the descriptor's shape; `f().` is a function, `Name#` a class, `x.` a
+  field; parameters, type parameters, package chains, locals and JDK
+  targets are skipped;
+- the signature is the descriptor chain on the row and the edge endpoints
+  alike — never the module's coordinate or version, so a pom bump keeps every
+  symbol id and its edges; a definition resolves through an exact
+  symbol-string map (its own module's scope — two modules defining one chain,
+  a split package or a duplicated name, keep their own rows), and a reference
+  whose spelling differs from its target's (a Scala reference to a Java
+  definition) falls back to the chain map's first definer — the split-package
+  ambiguity;
+- a reference to a function is a `calls` edge from the nearest preceding
+  callable by line and column only inside that callable's body as the source
+  bounds it (the Scala converter writes no enclosing range, and scip-java's
+  typed enclosing ranges are not read: spans bind a call by line alone, so two
+  methods on one line would share a call): the body ends at
+  a `;` or `}` after the definition on its line, and at the first later
+  non-blank line indented no deeper than the definition's line (a closing
+  `}`, the next statement of a class or object body, a `static {` block).
+  A definition after a `{`, `}` or `;` on its line, as in
+  `object Main { def helper() = 1`, has the rest of that line as its body:
+  the line's indentation is the enclosing block's. The fallback emits no
+  edge in any of these cases:
+  - another definition lies between the callable and the reference (a
+    field initializer);
+  - the callable shares its position with another definition (an implicit
+    constructor at its class's name);
+  - the converter has no source for the document;
+  - the document carries enclosing ranges and the reference lies outside
+    every span;
+  - the document holds a line end other than LF and CRLF that Python's
+    `splitlines` or a producer honours, so its line numbers can differ from
+    the producer's: a lone CR, which scalameta before 4.9 does not count; FF
+    and SU, which Scala 3 counts; VT, U+001C to U+001E, U+0085, U+2028,
+    U+2029;
+  - the document holds any other C0 control but tab (NUL from a UTF-16 or
+    UTF-32 source, ESC from an ISO-2022-JP one: encodings that do not read
+    an ASCII line one character a byte);
+  - the callable's definition line holds a character other than ASCII. The
+    producer counts that line's columns in UTF-16 units of the text its
+    compiler decoded in the declared encoding (`project.build.sourceEncoding`
+    or a plugin's `-encoding`), which need not be the UTF-8 the converter
+    reads; only an ASCII line reads the same in every ASCII-compatible
+    encoding.
+
+  Every doubt loses the edge rather than guessing one; targets the pass
+  index defines nowhere (the JDK, a dependency) emit no edge. Two common
+  layouts lose every such edge: Allman braces put a method's `{` on its own
+  line at the method's indent, and scalafmt's default dangling `)` puts a
+  multi-line signature's `): T = {` at the def's indent, so in both the next
+  line ends the body before any statement.
+
+scip-java writes each occurrence's range in SCIP's typed form
+(`single_line_range` or `multi_line_range`), which the converter reads as the
+range in a document whose first occurrence has no untyped range.
+
+```bash
+# scip-java: the image's /opt/loom-jvm/bin/scip-java (on a host,
+# scripts/install-jvm-toolchain.sh installs it), or SCIP_JAVA=<command>
+DELTA_OUT=/tmp/delta.json SCIP_JAVA=scip-java MAVEN=mvn \
+  scripts/scip_harness/run_jvm_delta.sh <checkout> --full $(git -C <checkout> rev-parse HEAD)
+LOOM_API_KEY=<writer> scripts/scip_harness/run_jvm_delta.sh <checkout> http://127.0.0.1:7777 <org> <namespace>
+```
+
+An upload applies only when the `code_scip_apply` worker runs — enable it
+(`code_scip_apply_enabled`, off by default), or the harness uploads its
+batches, waits out the status poll and exits nonzero with nothing applied.
+
+The `code_scip_jvm_delta` worker, on by default, runs the JVM harness in job
+mode (below). An upload yields to it: when the worker of the install whose
+settings the harness reads runs the entry (switched on, on Linux, and the worker
+owns the entry: it names `jvm`, or names no producer and has a `pom.xml` at the
+root), the harness prints
+`>> <namespace>: the code_scip_jvm_delta worker owns the jvm tier — skipping` as
+its last line and exits 0 before it fetches or builds anything, and
+`loom code entry-lock --tier jvm` records nothing for that run, so the worker's
+record stands; it does the same for `run_python_delta.sh`'s line. To upload for a
+deployment whose worker is off, run the harness from an install whose settings say
+so (`LOOM_CODE_SCIP_JVM_DELTA_ENABLED=false`). In upload and `DELTA_OUT` modes every build goes through `jvm_build.py` as a repository job, which the harness runs from the
+Loom root so the deployment's settings (its `.env`, `LOOM_SETTINGS_FILE`) apply
+wherever the harness was started, and an operator's
+`LOOM_CODE_SANDBOX_REQUIRED` is honoured. The build sees only an allowlist of the
+harness's environment (`PATH`, `HOME`, `JAVA_HOME`, `MAVEN_OPTS`, `SCIP_JAVA_OPTS`,
+`JVM_TMP`, `JVM_HEAP_MB`, `LANG`, `TMPDIR` and the proxy variables), and the last MiB
+of its output (the job's output tail) is the root's log. Inside the sandbox it may
+write only the worktree, its own temporary directory and the Maven cache, never the
+pass's lists or index, and its one route out is the job's relay, which the command
+reaches behind `jvm_env.sh`. Maven reads no proxy variable, so `jvm_env.sh`
+writes the relay into a `settings.xml` of the job's own `HOME` and points
+`user.home` there; the JVM's own downloads (the Maven wrapper's downloader) read
+the `http(s).proxyHost` and `http(s).proxyPort` properties it adds to
+`MAVEN_OPTS`. It wires only the sandbox relay's form, `http://127.0.0.1:<port>`:
+any other `HTTPS_PROXY` (an operator's proxy, with or without credentials or a
+port) is not wired into Maven, and it prints one line saying so. It writes into
+`HOME` only when `JVM_OWN_HOME=1`, which `jvm_build.py` sets for a sandboxed job
+alone, so a build run without the sandbox never writes into the operator's home.
+Maven there reaches public repositories through
+the relay alone (Maven Central, unless a pom names another) and never reads the
+operator's `~/.m2/settings.xml`, so a build that resolves through a private
+mirror or a repository that needs credentials fails, and nothing uploads. A
+host without the sandbox, where `LOOM_CODE_SANDBOX_REQUIRED` is not set, runs
+the build as a plain child process of the harness's user, which sees only that
+allowlist. `JVM_BUILD_TIMEOUT` is the seconds each Maven or scip-java
+job may run (default 7200); a job past it is stopped, and its root's log is one line
+that names the limit. Every build resolves its dependencies into `JVM_M2` when
+it is set (default: a directory under the pass's temporary directory); the worker sets
+it to the entry's `m2/`, which it keeps across passes. Maven runs with `-U`, so a
+build looks again for a dependency an earlier pass of the entry did not find and
+for a newer snapshot instead of reusing what Maven cached there. With
+`JVM_HEAP_MB` set, an upload or `DELTA_OUT` run gives every JVM that heap and a
+temporary directory inside its root build's own directory, as job mode does (below),
+so a rerun by hand builds within the worker's limits. In these modes each root's log
+is the last MiB of its build's output; `JVM_LOG_DIR` keeps each there as
+`build-<n>-<root, with / as _>.log` when the run ends. Job mode ignores it.
+
+Job mode (`JVM_JOB=1`, which needs `DELTA_OUT`; without it the harness exits 2)
+is the worker's: it runs the whole harness as one repository job, and every build
+runs directly inside that job behind `jvm_env.sh`, with no build-job helper, no
+nested sandbox and no worktree. The
+tree is the tier's own checkout, which the worker moves to `<head>` with a forced
+checkout and `git clean -ffdxq` before the job; the harness exits 2 when the
+checkout is at another commit, and only reads git there, since the job cannot
+write its `.git`. Every JVM gets `-Xmx<JVM_HEAP_MB>m` (default 4096) and a
+`java.io.tmpdir` inside its root build's own directory: JVMs read neither `TMPDIR`
+nor the job's memory limit. Maven gets
+both through `MAVEN_OPTS`, with `-Dmaven.compiler.maxmem` for the javac it
+forks, and scip-java through `SCIP_JAVA_OPTS`; an inherited `MAVEN_OPTS` is
+replaced. A root whose nearest `.mvn/jvm.config` sets `-Xmx` keeps the repository's
+heap: the mvn launcher reads the `jvm.config` of the nearest `.mvn/` at or above the
+directory it builds in and puts it before `MAVEN_OPTS`, where the tier's `-Xmx`, its
+first word, would win, so the harness leaves that word out of the root's build and
+keeps the rest. The harness walks no higher than the tree's top, and reads the file
+only when neither it nor its `.mvn/` is a link. The builds see the job's
+environment, so `JVM_OWN_HOME=1` belongs only in a job whose `HOME` is the pass's
+own.
+
+`scip_to_delta.py` writes `delta_version` 3 for
+any JVM producer (`scip-jvm`, `scip-java`, `jvm`), whoever runs it: a server
+that applies versions 1 and 2 only refuses the batch instead of applying it as
+the C++ tier's. A JVM upload names `--indexed-at`, the Unix second on the
+server's clock when the fast tier reached `--commit` (its `git_head` state
+row's time), which the converter refuses to upload without and the server
+fails a batch without before any row: dated at the apply instead, the
+watermark would read a file the fast tier rewrote while the build ran as
+current against the build's rows. The harness reads it from ClickHouse with
+the watermark. An uploader with only a token, such as a CI job that runs
+`scip_to_delta.py --producer scip-java`, reads it from `code.repos`: the
+entry's `indexed_at` is the `git_head` row's time (`YYYY-MM-DD HH:MM:SS`,
+UTC), converted to Unix seconds. That time dates only the commit `git_head`
+names, so the upload's `--commit` is that commit. The converter reads the
+source of every document to bound its call edges, under `--source-root`, else
+the index's `project_root`: the directory at `--commit` that the index's
+document paths are relative to. For one module's scip-java index converted
+with `--path-prefix`, that is the module directory; for an index
+`semanticdb_to_scip.py --prefix` merged, the repository checkout. A document
+whose source the root does not hold carries no call edges, and the converter
+prints one warning with their count and the root it read.
+The path lists are NUL-separated, as every harness's are (`git_paths`).
+
+A root whose build fails (scip-java or Maven nonzero, or no index) does not stop the
+next root, so a pass names every failed root; the pass then fails BEFORE any payload
+conversion, merge or upload — nothing advances, the next pass retries the whole
+window, and a payload a failed build left is converted by no one. The output ends
+with each failed root's last 40 log lines and its fixed line, which
+`jvm_roots.py failure` writes from the root's exit, its recorded why or its whole
+log: `>> jvm build failed: <dir>[ (<why>)][: <cause>]`, or
+`>> jvm dependencies unavailable: <dir>: <cause>` for a root that could not download
+a dependency or plugin. The why is
+`exit 152: a process used its CPU time limit, LOOM_CODE_SANDBOX_CPU_SECONDS`,
+`exit 137: killed, often out of memory; LOOM_CODE_SCIP_JVM_HEAP_MB, LOOM_CODE_SANDBOX_MEMORY_MB`,
+`scip-java wrote no index`, or the words a log line gives (a thread, the heap, a JVM's
+reserve, a JDK the tier does not have, a killed JVM, semanticdb-scalac with no release,
+an artifact a tracked pom of the commit declares); the cause is the log line that says
+why, by each tool's rule (Maven's summary through `Compilation failure` to the
+compiler's first error, Gradle's first compiler error or the line under
+`What went wrong`, sbt's last error run, else the last line), with the tree's path
+dropped, cut from its start so the line is at most 450 characters. The build lines
+come first and the dependency lines after them, each in build order, so the last line
+has the kind the worker records. Only the closing line,
+`jvm harness: a build failed — nothing written, the window retries`, follows the
+last of them, so it stays inside the output tail the worker classifies, and inside
+the 600 characters its record keeps, however many roots and modules built. A merge
+failure fails the pass too. A module without semanticdb payloads after a successful
+build simply indexes Java-only (the plugin is not declared). A window of deletions
+only emits the tombstones without a rebuild; a window with no JVM change at all
+uploads one empty delta so the watermark still advances. A window that changes or
+deletes a build file carries every source of its root, and a pom every source of every
+Maven root that builds (_Build roots_ below).
+A full backfill emits only the tracked JVM files — scip-java also indexes what javac
+compiles out of untracked derived sources, and those rows would never be re-emitted
+or tombstoned. Each `pom.xml` directory under a Maven root that built, outside a
+directory named `src`, is a module whose payloads the scan reads; a module of `pom`
+packaging (a reactor's root, a parent) compiles nothing, so it claims no source.
+Java that no javac compiles (a `pom`-packaging module, test data, a sample) gets no
+document: scip-java writes an index with fewer documents or none, which
+`--aggregate-allow-empty-index` allows, the root passes, and the retirement rule
+retires that Java. A pass builds only a root the entry keeps a source of: one whose
+sources all lie outside the entry's `path_prefixes` or are refused by its path
+denylist (`exclude` globs, and the built-in `vendor/` and `build/` rules when
+`LOOM_CODE_INGEST_DENYLIST_BUILTIN` is on) gets no build and no line, since the
+apply drops every row of those paths. The rule reads one list of the tracked paths
+the entry keeps, NUL-separated: an upload takes it over every tracked path at the
+head, the worker writes it from its mirror and passes it as `JVM_KEPT`, and an
+offline run reads `JVM_KEPT` when it is set and keeps every source when it is not.
+The harness sorts the list it is given, so a list written by hand need not be in
+byte order; a `JVM_KEPT` that names no readable file exits 2 before any build. The
+list decides which roots a pass builds and what it retires, not what a build
+compiles: a kept root's build reads the whole tree and compiles its whole default
+reactor, refused modules included, so a refused module that fails there (an IT
+fixture's pom Maven cannot resolve) fails the root and the pass. Such a module
+belongs outside the root pom's `<modules>`.
+One rule retires compiler rows: a Java or Scala source of the pass's change list
+(every tracked source in a full run; the suffix in any case) that the pass index
+holds no document for (its pom deleted, a source outside every module, a source
+under a skipped root or under none, compiler excludes, a moved source directory, a
+module without the SemanticDB plugin, Java no javac compiled, a source no source set
+includes, a module the default reactor does not list) is retired: the delta lists it
+as deleted, which tombstones its compiler rows and leaves the fast tier's. With a
+kept list, only a listed source is retired: one the list leaves out is in no change
+list. A source a deleted pom left outside every module is retired by every pass
+whose change list holds it.
+scip-java writes its own Java payloads to `--targetroot` in the root build's own
+directory, so the payload scan of a module's `target/` reads only what the Scala
+plugin (or a declared `semanticdb-javac`) wrote there.
+To rebuild part of a tree offline, list the tracked paths of the part and pass
+the list as `JVM_KEPT`:
+
+```bash
+git -C <checkout> ls-files -z -- <dir> >kept.txt
+JVM_KEPT=kept.txt DELTA_OUT=/tmp/delta.json \
+  scripts/scip_harness/run_jvm_delta.sh <checkout> --full $(git -C <checkout> rev-parse HEAD)
+```
+
+The run builds only a root holding a listed source, whole, and retires nothing
+outside the list.
+
+**Build roots.** `jvm_roots.py` reads the indexed commit through git, before any
+tree exists, and finds the tree's build roots: each directory that holds a
+`pom.xml`, a `settings.gradle(.kts)` or `build.gradle(.kts)`, or a `build.sbt`, with
+no such file in any directory above it. A directory with a path segment named `src`
+is never a root, so a test project or a sample kept as data is never built. A
+directory holding root files of several tools takes the first of Maven, Gradle and
+sbt as its tool, whether that one builds or is skipped, and the other tool's file
+gets a line such as `>> jvm root skipped: ./ (gradle: maven takes this directory)`.
+A Maven root builds unless its default reactor holds no Java or Scala source; a
+Gradle or sbt root is skipped. Each skipped root gets a line of its own,
+`>> jvm root skipped: <dir> (<tool>: <reason>)`, with `./` for the repository root:
+the reason is `no Java or Scala source in its default reactor` for such a Maven root
+and `not built by this Loom version` for a Gradle or sbt root. A source belongs to
+the deepest root above it, or to none, and nothing nested under a root builds on its
+own: a `pom.xml` below a Maven root builds only as a module of the root's default
+reactor, and a build below a skipped Gradle or sbt root, Maven poms included, is
+skipped with it. Only the sources the entry keeps count (`JVM_KEPT`, or an upload's
+list): a source the list lacks belongs to no root, re-reads none and counts in no
+note line, so a root whose sources the entry's prefixes or denylist refuse is not
+built and is named in no note line. Build files count whether kept or not, so a
+refused `pom.xml` still decides which directory is the root.
+
+A window re-reads by root. A changed or deleted build file of a Maven root (a `mvnw`
+or file under a `.mvn/` directory below it: a root builds in its own directory,
+where Maven finds the nearest `.mvn/` and scip-java the root's `mvnw`) puts every
+source of that root in the change list, so each document is re-emitted and the
+retirement rule retires a source no build documents any more. So does a changed or
+deleted root file of any tool in the root's own directory, which can change the
+root's tool (a `pom.xml` deleted beside a `build.gradle`) or make it the root of
+sources another root built (a `settings.gradle` added above a Maven root): the
+sources of a root that is now skipped retire. A deleted root file that no root at
+the head holds took its build away: every source under its directory is re-read, so
+a root below it builds its own sources from the new top, and a source no building
+root owns is retired. A changed or deleted `pom.xml` anywhere puts every source of
+every Maven root that builds in the change list, since a module of any root can name
+it as its parent by `<relativePath>`; so does a `mvnw` or `.mvn/` file outside every
+root, which the launcher finds by walking up from the directory it builds in. Which
+builds read such a file shows only in their poms, and the roots step reads none. A
+changed source under a skipped root or under no root moves to the deletions.
+
+After its skip lines the roots step prints at most one note line, naming what no
+build covers:
+`>> jvm: no build root builds this tree: <entries>` when no root that builds owns a
+source, and `>> jvm: sources left out of the build: <entries>` when one does and
+other sources are left out. The entries are each skipped root that owns a source,
+`<dir> (<tool>: <reason>)` in directory order (the first five, then
+`and <N> more roots`), then the sources under no root as one entry:
+`<N> sources in no build root (no pom.xml, Gradle or sbt build file above them; first: <path>)`.
+Each directory and path keeps its last 60 characters behind `…`, and fewer roots are
+named when the entries would pass 550 characters, so the worker's record, which keeps
+600, holds the whole line.
+Those sources are retired. A directory or path on the roots step's lines, a root's
+directory on its build and failure lines, and a module's directory on its skip and
+fail lines print each character that is not printable as its escape (`\n`), so no
+name breaks its line. A tree with no Java or Scala source prints neither note line,
+and neither does one whose every source a root that builds owns. In the `DELTA_OUT`
+modes a tree no root builds converts its retirements and exits 0, and the worker
+records the nothing-built line as the entry's `jvm_not_built` note. An upload exits
+1 on that line before reading the window, so nothing uploads and the watermark
+holds: an upload has no note to record, and its health record would read ok. The
+worker records the left-out line as the entry's `jvm_partly_built` note.
+
+A 431-file Scala module converts its 293,714 occurrences in about 3 s. The
+pass needs `mvn`, a JDK 17+ (scip-java 0.14's class files), and the protobuf
+runtime the converter already needs. The image carries JDK 21, Maven and
+scip-java at pinned versions under `/opt/loom-jvm`;
+`scripts/install-jvm-toolchain.sh` installs the same into a prefix on a Linux host
+(`docs/operations/code-index-operations.md`, "JVM toolchain").

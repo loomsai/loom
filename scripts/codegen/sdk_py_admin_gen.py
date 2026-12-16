@@ -44,16 +44,22 @@ def _routers() -> list[tuple[Any, str]]:
     from server.identity.app import claim_release
     from server.identity.app.admin_account_routes import router as accounts
     from server.insights.app.admin_routes import admin_router, org_admin_router
+    from server.insights.app.cell_admin_routes import cell_admin_router
     from server.insights.app.provider_routes import provider_router
 
     return [
         (admin_router, "platform_admin"),
+        (cell_admin_router, "platform_admin automation bot"),
         (org_admin_router, "org_admin"),
         (provider_router, "platform_admin"),
         (accounts, "platform_admin"),
         # Gated in the handler (`require_org_admin`), not on the router.
         (claim_release.router, "org_admin"),
     ]
+
+
+# A route whose gate differs from its router's: both cell bots may report themselves.
+_ROUTE_GATES = {"/v1/admin/cell.bot_identity": "platform_admin bot"}
 
 
 def _name(endpoint: Any) -> str:
@@ -79,7 +85,8 @@ def admin_routes() -> list[AdminRoute]:
             if not doc:
                 raise SystemExit(f"{r.path}: its endpoint has no docstring to describe it")
             for method in sorted(r.methods - {"HEAD"}):
-                out.append(AdminRoute(method, r.path, _name(r.endpoint), gate, doc))
+                route_gate = _ROUTE_GATES.get(r.path, gate)
+                out.append(AdminRoute(method, r.path, _name(r.endpoint), route_gate, doc))
     names = [r.name for r in out]
     if len(names) != len(set(names)):
         raise SystemExit(

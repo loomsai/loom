@@ -21,6 +21,7 @@ answer, which tells the gateway's bearer and its identity holds what it said
 
 from __future__ import annotations
 
+import ssl
 import threading
 from typing import Any
 
@@ -33,9 +34,10 @@ from server.settings.catalog import url_host
 _lock = threading.Lock()
 _client: httpx.AsyncClient | None = None
 _model_client: httpx.AsyncClient | None = None
+_ca_clients: dict[str, httpx.AsyncClient] = {}
 
 # Provider credentials that ride a header other than Authorization.
-_KEY_HEADERS = ("x-api-key", "x-goog-api-key", "api-key")
+KEY_HEADERS = ("x-api-key", "x-goog-api-key", "api-key")
 
 
 class _ProviderClient(httpx.AsyncClient):
@@ -69,7 +71,7 @@ class _ProviderClient(httpx.AsyncClient):
         headers = super()._redirect_headers(request, url, method)
         src = request.url
         if (url.scheme, url.host, url.port) != (src.scheme, src.host, src.port):
-            for name in _KEY_HEADERS:
+            for name in KEY_HEADERS:
                 headers.pop(name, None)
         return headers
 
@@ -96,6 +98,9 @@ async def _on_request(request: httpx.Request) -> None:
     from server.llm import gateway
 
     await gateway.sending(request)
+    from server.observability import provider_budget
+
+    provider_budget.sending(request)
 
 
 async def _on_response(response: httpx.Response) -> None:
@@ -130,6 +135,22 @@ def get_client() -> httpx.AsyncClient:
     return _client
 
 
+def get_ca_client(ca_file: str) -> httpx.AsyncClient:
+    """Return the shared client for a server under a private certificate authority:
+    it verifies against the PEM bundle `ca_file` in place of the default roots, the way
+    git does with `http.sslCAInfo`. An empty `ca_file` is `get_client()`. An unreadable
+    bundle raises `OSError` (`ssl.SSLError` for a malformed PEM) and leaves no client behind."""
+    if not ca_file:
+        return get_client()
+    with _lock:
+        client = _ca_clients.get(ca_file)
+        if client is None:
+            client = _ca_clients[ca_file] = _build(
+                verify=ssl.create_default_context(cafile=ca_file)
+            )
+    return client
+
+
 def get_model_client() -> httpx.AsyncClient:
     """Return the shared client for model calls, its gateway hook in place."""
     global _model_client
@@ -144,9 +165,10 @@ def get_model_client() -> httpx.AsyncClient:
 
 
 async def aclose() -> None:
-    """Drain both connection pools. Idempotent; safe at shutdown."""
+    """Drain every connection pool. Idempotent; safe at shutdown."""
     global _client, _model_client
-    clients = [c for c in (_client, _model_client) if c is not None]
+    clients = [c for c in (_client, _model_client, *_ca_clients.values()) if c is not None]
     _client = _model_client = None
+    _ca_clients.clear()
     for c in clients:
         await c.aclose()

@@ -56,6 +56,8 @@ def _ctx(**input_kw: Any) -> SimpleNamespace:
         actual_work={"embedding_calls": 0, "vector_queries": 0},
         namespaces=[f"ns{i}" for i in range(9)],
         effective_entity_filter=["worktree"],
+        entity_filter_by_ns={},
+        identity_by_ns={},
         resolved_dates=[],
         search_plan=SimpleNamespace(planes=["fact"]),
         graph_expanded_by_ns={},
@@ -127,6 +129,34 @@ async def test_main_vector_producer_bounds_namespaces_without_reordering(monkeyp
     assert calls.inputs == ctx.namespaces
     assert [h.namespace for h in ctx.all_hits] == ctx.namespaces
     assert calls.peak <= 4
+
+
+async def test_a_stalled_entity_embed_drops_only_the_boost(monkeypatch) -> None:
+    from server.observability import degradations
+    from server.settings import settings
+
+    class Stalled(_Embedder):
+        async def embed(self, text):
+            await asyncio.Event().wait()
+
+    async def search_one(context, ns):
+        return ns, [_hit(ns)]
+
+    monkeypatch.setattr(settings, "memory_search_embed_bound_s", 0.05)
+    monkeypatch.setattr(settings, "memory_search_embed_bound_retries", 1)
+    monkeypatch.setattr(ann_entity_boosts, "get_client", object)
+    monkeypatch.setattr(vector_legs, "_search_one", search_one)
+    ctx = _ctx()
+    ctx.embedder = Stalled()
+    degradations.begin()
+    async with asyncio.timeout(1):
+        await vector_legs._run_vector_legs(ctx, side_legs._launch_entity_boost(ctx))
+    assert degradations.current()[0].startswith(
+        "memory.search: entity_boost_dropped (EMBED_TIMEOUT"
+    )
+    assert [h.namespace for h in ctx.all_hits] == ctx.namespaces
+    assert all(h.score_components["entity_ann_boost"] == 0.0 for h in ctx.all_hits)
+    assert ctx.actual_work["embed_timeouts"] == 2
 
 
 async def test_entity_boost_bounds_entities_and_preserves_bound_identity(monkeypatch) -> None:

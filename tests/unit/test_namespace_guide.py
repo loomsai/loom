@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -87,6 +87,73 @@ def _get(revision: int = 0) -> Any:
 def test_a_namespace_without_a_guide_reads_revision_zero(guides: _Guides) -> None:
     out = _get()
     assert (out.found, out.revision, out.content) == (False, 0, "")
+
+
+def test_a_revision_landing_between_the_two_reads_at_a_time_is_no_later_revision(
+    guides: _Guides, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read at a time selects the revision, then counts the revisions around the time.
+    A revision stamped by the time asked that lands between the two statements raises
+    the newest number and is no revision after the time: the one read is answered as
+    the guide still, with no time it stopped at. Fails when `since` is decided by the
+    newest number alone, which answers `changed` with no time it changed at."""
+    _set("Deploy on Tuesdays.", 0)
+    [row] = guides.rows
+
+    async def at_time(org: str, namespace: str, k_ms: datetime) -> dict[str, Any]:
+        return row
+
+    async def span(org: str, namespace: str, k_ms: datetime) -> dict[str, Any]:
+        # What the aggregate answers once revision 2 is stored: none is after the time.
+        return {"first": AT, "newest": 2, "next_after": None, "same_ms": 0}
+
+    async def fenced(org: str, namespace: str, oldest: datetime) -> bool:
+        return False
+
+    monkeypatch.setattr(guide_app.repo, "at_time", at_time)
+    monkeypatch.setattr(guide_app.repo, "span", span)
+    monkeypatch.setattr(guide_app.past_reads, "fenced", fenced)
+    asked = AT.replace(tzinfo=UTC) + timedelta(minutes=1)
+    body = NamespaceGuideGetInput(org="o", namespace="ns", known_as_of=asked)
+    out = asyncio.run(guide_app.handle_namespace_guide_get(body))
+    assert (out.found, out.revision, out.since, out.superseded_at) == (True, 1, "current", None)
+
+
+def test_a_guide_erased_between_the_two_reads_at_a_time_is_fenced_on_the_row_read(
+    guides: _Guides, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An erasure of the namespace removes the revisions between the two statements of a
+    read at a time: the first answered a row and the second counts none. The fence is
+    asked from the row that was read, and the answer holds no guide. Fails when the
+    fence is asked only while the count finds a revision, which returns the text of a
+    guide the erasure removed."""
+    _set("Deploy on Tuesdays.", 0)
+    [row] = guides.rows
+    asked_from: list[datetime] = []
+
+    async def at_time(org: str, namespace: str, k_ms: datetime) -> dict[str, Any]:
+        return row
+
+    async def span(org: str, namespace: str, k_ms: datetime) -> dict[str, Any]:
+        # What the aggregate answers over no row.
+        return {"first": None, "newest": 0, "next_after": None, "same_ms": 0}
+
+    async def fenced(org: str, namespace: str, oldest: datetime) -> bool:
+        asked_from.append(oldest)
+        return True
+
+    monkeypatch.setattr(guide_app.repo, "at_time", at_time)
+    monkeypatch.setattr(guide_app.repo, "span", span)
+    monkeypatch.setattr(guide_app.past_reads, "fenced", fenced)
+    asked = AT.replace(tzinfo=UTC) + timedelta(minutes=1)
+    body = NamespaceGuideGetInput(org="o", namespace="ns", known_as_of=asked)
+    out = asyncio.run(guide_app.handle_namespace_guide_get(body))
+    assert (out.found, out.revision, out.content, out.since) == (False, 0, "", "")
+    assert asked_from == [row["updated_at"]]
+    assert out.coverage is not None and out.coverage.kinds[0].retained_from is None
+    assert [(g.kind, g.reason) for g in out.coverage.gaps] == [
+        ("guides", "before_retained_history")
+    ]
 
 
 def test_each_save_from_the_current_revision_writes_the_next(guides: _Guides) -> None:
@@ -318,6 +385,45 @@ def _hidden(monkeypatch: pytest.MonkeyPatch, names: set[str] | None) -> None:
         return names
 
     monkeypatch.setattr("server.identity.app.namespace._restricted_names", _names)
+
+
+def test_browse_shows_no_guide_of_a_repository_its_config_restricts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Browse shows no guide of a repository its config restricts, to its members too, as
+    for a row the directory restricts, and shows none while the directory cannot be read."""
+    import server.auth.directory as directory_mod
+    from server.identity.api.models import NamespaceBrowseInput
+    from server.identity.app import namespace as ns_app
+
+    unread = False
+
+    class _Directory:
+        def restricted_code_namespaces(self, org: str) -> set[str]:
+            return {"code-private"}
+
+        async def restricted_set(self, org: str) -> frozenset[str]:
+            if unread:
+                raise directory_mod.ClassificationUnavailable(org)
+            return frozenset()
+
+    async def _standing(org: str, subject: str) -> dict[str, tuple[str, str]]:
+        return {"code-private": ("member", "viewer")}
+
+    ch = _browse_ch().install(monkeypatch, "server.identity.app.namespace")
+    monkeypatch.setattr(directory_mod, "directory", _Directory)
+    monkeypatch.setattr(ns_app, "resolve_subject", lambda _: "alice")
+    monkeypatch.setattr(ns_app, "_my_standing", _standing)
+
+    def guides() -> dict[str, tuple[int, str]]:
+        out = asyncio.run(ns_app.handle_namespace_browse(NamespaceBrowseInput(org="o")))
+        return {r.namespace: (r.guide_revision, r.guide_summary) for r in out.rows}
+
+    assert guides() == {"billing": (3, "per-account plans"), "code-private": (0, "")}
+    browse = ch.statements("FROM (SELECT * FROM loom.namespaces FINAL)")[0]
+    assert browse.params["config_restricted"] == ["code-private"]
+    unread = True
+    assert guides() == {"billing": (0, ""), "code-private": (0, "")}
 
 
 def test_browse_shows_no_guide_on_a_restricted_row(monkeypatch: pytest.MonkeyPatch) -> None:

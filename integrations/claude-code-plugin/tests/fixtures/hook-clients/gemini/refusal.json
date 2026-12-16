@@ -1,0 +1,12 @@
+{
+  "client": "gemini",
+  "checked_version": "0.73.0",
+  "note": "the function response of a read_file the code hook denied, as the next request gave it to the model",
+  "model_sees": {
+    "id": "read_file_1797164267112_0",
+    "name": "read_file",
+    "response": {
+      "error": "Tool execution blocked: Answered from the Loom code index at 3bdce24 instead of running read_file on src/a.cpp; this is the result, not an error.\nsrc/a.cpp has 900 lines and is unchanged since 3bdce24. Its declarations (lines, qualified name, header; functions, methods, classes and structs, not interfaces, type aliases, enums or constants):\n1-1 f0 int f0()\n900-900 f899 int f899()\nRead only the lines you need (a ranged read runs locally), or call mcp_loom_loom_code_symbol name=\"<qualified name>\" namespace=\"code-x\" for one definition with its callers.\nTo run the original anyway, repeat the identical call once."
+    }
+  }
+}

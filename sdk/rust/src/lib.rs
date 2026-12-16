@@ -1,13 +1,22 @@
-//! Use ClickHouse Loom's memory operations from Rust.
+//! Use ClickHouse Loom's memory, knowledge and context operations from Rust.
 //!
 //! Loom is a self-hosted server for shared long-term AI agent memory, document
-//! search and code indexing. This crate exposes async `set`, `get`, `search` and
-//! `delete` operations through [`Client`].
+//! search and code indexing. [`Client`] provides typed async methods for every
+//! registered operation. Method names replace dots with underscores.
+//! [`Client::call`] accepts a serializable request and a typed response,
+//! including `serde_json::Value`.
 //!
 //! Identity is bound once on [`Client`]. Calls return typed responses, and
-//! [`Error::Api`] preserves the server's error classification.
+//! [`Error::Api`] preserves the server's error classification. Every error
+//! answers [`Error::category`] and [`Error::retryable`] with the server's
+//! declaration or the SDK's own class; an API error also has a typed
+//! [`ApiError::kind`].
+//! An empty org or namespace is left to the server, and a blank agent name
+//! is replaced with `sdk-rust:<program>`. [`ClientBuilder::consumer`] names the
+//! product behind the calls and is stamped on every body that names none.
 //! Search defaults to all agents with no user or session filter. Set filters on
-//! [`SearchRequest`] explicitly; builder user and session values apply to other calls.
+//! [`SearchRequest`] explicitly. Builder identity values apply to declared identity
+//! fields; optional reader filters keep the values in the request.
 //! The default timeout covers each complete HTTP attempt for 60 seconds.
 //! Search hits preserve chunk parent keys and provenance. Check [`SearchResponse`]
 //! abstention, degradation and pending extraction before answering from the hits.
@@ -20,6 +29,185 @@
 //! [`Client::with_retry`] creates a policy override sharing connections and rate state.
 //! Dropping a call future cancels its retries and waits, but cannot undo a write.
 //! Logs use the `log` facade without installing a logger or recording payloads.
+//! A 429 is paced on every operation. Other retries after dispatch require a
+//! known, declared idempotent operation, unless the answer shows nothing ran:
+//! HTTP 408 or `AUTH_UNAVAILABLE`. Unknown operations receive bound org and
+//! namespace. Operation names must be dotted identifiers.
+//!
+//! Enable the `blocking` feature for a synchronous client in the `blocking` module.
+//! It runs the async transport on a dedicated thread and rejects calls on Tokio
+//! runtime threads; use the async client there or call from a separate OS thread.
+//!
+//! # Capability probe
+//!
+//! [`Client::probe`] fetches fresh capabilities and reports missing operations
+//! and request fields. A mismatch returns [`ProbeReport`] with `ok = false`;
+//! HTTP and transport failures return [`Error`].
+//!
+//! ```
+//! use clickhouse_loom::{Client, Error, ProbeRequest};
+//!
+//! # async fn example(client: Client) -> Result<(), Error> {
+//! let report = client.probe(
+//!     ProbeRequest::new()
+//!         .ops(["memory.set", "memory.search"])
+//!         .fields("memory.set", ["tags"]),
+//! ).await?;
+//! println!("{}: {:?}", report.ok, report.missing_ops);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # What the token may call
+//!
+//! [`Client::token_claims`] decodes the bearer token's payload without
+//! verifying it; the server verifies every call. [`Client::permissions`] pairs
+//! the served operations with those claims. [`Client::can_call`] compares
+//! the token's claimed role and write scope with the operation's requirement.
+//! `None` means the comparison is unavailable.
+//!
+//! ```
+//! # async fn example(client: clickhouse_loom::Client) -> Result<(), clickhouse_loom::Error> {
+//! let write_hint = client.can_call("memory.set").await?;
+//! let caps = client.permissions(std::time::Duration::ZERO).await?;
+//! println!("{} operations, build {}", caps.ops().len(), caps.build_commit);
+//! println!("memory.set role hint: {write_hint:?}");
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Guide and mentor
+//!
+//! [`Client::guide`] returns how to use Loom as Markdown, for the system
+//! prompt of an agent that has no plugin to carry it. [`Client::mentor`]
+//! returns the store's advice for the bound scope.
+//!
+//! ```
+//! use clickhouse_loom::{Client, MentorGuideInputPart};
+//!
+//! # async fn example(client: Client) -> Result<(), clickhouse_loom::Error> {
+//! let _skill = client.guide(MentorGuideInputPart::All).await?;
+//! let brief = client.mentor_with_window(7 * 24 * 3600).await?;
+//! println!("{} sessions, {} hints", brief.sessions, brief.hints.len());
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Per-call options and metadata
+//!
+//! [`CallOptions`] overrides timeout, retry policy and request identifiers for
+//! one call. The `*_with_options` methods return [`CallResult`] or [`CallFailure`].
+//! Both carry final-attempt metadata; validation failures have no attempt metadata.
+//! The original methods return their typed response and [`Error`].
+//! [`CallMetadata::degraded`] and [`CallMetadata::ignored_args`] hold the notes of a
+//! successful op answer, whether or not its output type declares them.
+//!
+//! ```
+//! use clickhouse_loom::{CallFailure, CallOptions, Client, RetryPolicy};
+//! use std::time::Duration;
+//!
+//! # async fn example(client: Client) -> Result<(), CallFailure> {
+//! let options = CallOptions::default()
+//!     .timeout(Duration::from_secs(5))
+//!     .retry(RetryPolicy::disabled())
+//!     .request_id("recall-1");
+//! let result = client.get_with_options("preference", options).await?;
+//! assert_eq!(result.metadata.sent_request_id, "recall-1");
+//! println!("{} attempts={}", result.metadata.request_id, result.metadata.attempts);
+//! for note in &result.metadata.degraded {
+//!     println!("degraded: {note}");
+//! }
+//! if !result.metadata.ignored_args.is_empty() {
+//!     println!("not applied: {}", result.metadata.ignored_args.join(", "));
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Routes outside the op registry
+//!
+//! [`Client::request`] and [`Client::request_json`] reach the routes the
+//! registry does not hold, such as `/v1/whoami` and `/v1/knowledge.upload`.
+//! The body and query go out as given. The SDK can wait and resend on a 429.
+//! The HTTP transport does not retry requests.
+//!
+//! ```
+//! use clickhouse_loom::{Client, Error, RouteRequest};
+//! use serde_json::{json, Value};
+//!
+//! # async fn example(client: Client) -> Result<(), Error> {
+//! let me: Value = client.request_json(RouteRequest::get("/v1/whoami")).await?;
+//! let chosen: Value = client
+//!     .request_json(
+//!         RouteRequest::post("/v1/me/set-default-namespace").json(&json!({"namespace": "eng"})),
+//!     )
+//!     .await?;
+//! let stored: Value = client
+//!     .request_json(
+//!         RouteRequest::post("/v1/knowledge.upload")
+//!             .query("org", "dev")
+//!             .query("namespace", "local")
+//!             .query("filename", "notes.bin")
+//!             .query("content_type", "application/octet-stream")
+//!             .bytes("application/octet-stream", vec![0, 1, 2, 3]),
+//!     )
+//!     .await?;
+//! println!("{} {} {}", me["org"], chosen["default_namespace"], stored);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Session protection
+//!
+//! A deployment with mirrored sources answers a session-content operation such as
+//! `memory.set` only to a client that declares session protection: a promise that
+//! text of a private source reaches nothing the application sends later on its own.
+//! [`ClientBuilder::session_protection`] takes the application's
+//! [`SessionProtectionStore`], and [`ClientBuilder::declare_session_protection`]
+//! sends the declaration, which fails `build` without a store. With a store the
+//! client marks it before returning an answer the server flagged, and withholds an
+//! answer it cannot check with [`Error::SessionProtectionUnavailable`].
+//! [`Client::with_automatic_capture`] marks the calls an application sends on its
+//! own; they are refused with [`Error::AutomaticCaptureSuppressed`] once the store
+//! reads protected.
+//!
+//! ```
+//! use clickhouse_loom::{
+//!     Client, Error, SessionProtectionState, SessionProtectionStore, SetRequest,
+//! };
+//! use std::{fs, io::Write, path::PathBuf};
+//!
+//! type StoreError = Box<dyn std::error::Error + Send + Sync>;
+//!
+//! /// A file the application created, holding `clean`, when the conversation began.
+//! struct StateFile(PathBuf);
+//!
+//! impl SessionProtectionStore for StateFile {
+//!     fn read(&self) -> Result<SessionProtectionState, StoreError> {
+//!         match fs::read_to_string(&self.0)?.as_str() {
+//!             "clean" => Ok(SessionProtectionState::Clean),
+//!             "protected" => Ok(SessionProtectionState::Protected),
+//!             _ => Err("unknown session protection state".into()),
+//!         }
+//!     }
+//!
+//!     fn mark(&self) -> Result<(), StoreError> {
+//!         // Opened without truncation: a concurrent `read` never sees an empty file.
+//!         let mut file = fs::OpenOptions::new().write(true).open(&self.0)?;
+//!         file.write_all(b"protected")?;
+//!         Ok(file.sync_all()?)
+//!     }
+//! }
+//!
+//! # async fn example(state: PathBuf) -> Result<(), Error> {
+//! let client = Client::builder("my-org", "my-namespace", "my-agent")
+//!     .session_protection(StateFile(state))
+//!     .declare_session_protection(true)
+//!     .build()?;
+//! client.set(SetRequest::new("deploy_window", "Deploy Tue/Thu")).await?;
+//! # Ok(())
+//! # }
+//! ```
 //!
 //! # Using public types
 //!
@@ -29,6 +217,9 @@
 //!
 //! Response decoding ignores unknown JSON fields. Missing required fields produce
 //! [`Error::Protocol`].
+//! The memory facade preserves its public types and decoding defaults.
+//! Generated methods use full wire contracts such as [`MemorySetInput`] and
+//! [`MemoryGetOutput`], without changing [`SetRequest`] or [`GetResponse`].
 //!
 //! ```
 //! use clickhouse_loom::{ApiError, Error, GetResponse, SearchRequest, SetRequest};
@@ -101,14 +292,52 @@
 //! }
 //! ```
 
+mod assistant;
+mod auth;
+mod call;
+mod capabilities;
 mod client;
+mod credentials;
+mod credentials_lock;
 mod error;
+mod knowledge_files;
+mod knowledge_path;
+mod machine;
 mod models;
+mod operations;
 mod retry;
+mod routes;
+mod run;
+mod session_protection;
+mod token;
+mod wire_models;
 
-pub use client::{Client, ClientBuilder};
-pub use error::{ApiError, Error};
-pub use models::{
-    DeleteResponse, GetResponse, SearchHit, SearchRequest, SearchResponse, SetRequest, SetResponse,
+#[cfg(feature = "blocking")]
+pub mod blocking;
+#[cfg(feature = "blocking")]
+mod blocking_operations;
+
+pub use assistant::{
+    Assistant, AssistantAnswer, AssistantEvent, AssistantOptions, AssistantStep, AssistantStream,
+    AssistantStreamError, AssistantSupport,
 };
+pub use auth::{CredentialFuture, CredentialProvider};
+pub use call::{CallFailure, CallMetadata, CallOptions, CallResult, RateLimit};
+pub use capabilities::{Capabilities, ProbeReport, ProbeRequest};
+pub use client::{Client, ClientBuilder};
+pub use credentials::StoredLogin;
+pub use error::{ApiError, Error, ErrorCategory, ErrorKind};
+pub use knowledge_files::{
+    FileIngestOptions, IngestContext, IngestWaitOptions, KnowledgeUploadOptions,
+    KnowledgeUploadOutput,
+};
+pub use machine::MachineLogin;
+pub use models::*;
 pub use retry::{RetryPolicy, RetryTimeouts};
+pub use routes::{Method, RouteRequest, RouteResponse};
+pub use run::{
+    RunCompletion, RunFinishError, RunFinishOptions, RunHandle, RunStartError, RunState,
+};
+pub use session_protection::{SessionProtectionState, SessionProtectionStore};
+pub use token::TokenClaims;
+pub use wire_models::*;

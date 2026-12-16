@@ -48,8 +48,9 @@ class _RecordingCH:
 
 
 class _Auth:
-    def __init__(self, subject: str = "b5-memo-bench") -> None:
+    def __init__(self, subject: str = "b5-memo-bench", org: str = "o") -> None:
         self.subject = subject
+        self.org = org
 
 
 @pytest.fixture(autouse=True)
@@ -180,6 +181,16 @@ class _InUseCH(_RecordingCH):
 
 
 @pytest.mark.asyncio
+async def test_a_first_write_from_another_org_records_no_owner() -> None:
+    ch = _RecordingCH()
+    assert await ar.ensure_registered(
+        "o", "team", subject="ann", op_name="memory.set", ch=ch, ownerless=True
+    )
+    [(_, [row])] = ch.inserts
+    assert row["owner_email"] == "" and row["updated_at"] == ar.OWNERLESS_ROW_VERSION
+
+
+@pytest.mark.asyncio
 async def test_a_first_write_into_a_name_in_use_records_no_owner() -> None:
     from server.identity.app.namespace import _is_auto_registered_owner
 
@@ -296,10 +307,10 @@ def test_disabled_by_setting(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.asyncio
 async def test_hook_requires_an_authenticated_subject(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[tuple[str, str, str]] = []
+    calls: list[tuple[str, str, str, bool]] = []
 
-    async def _fake(org, ns, *, subject, op_name, ch=None):
-        calls.append((org, ns, subject))
+    async def _fake(org, ns, *, subject, op_name, ch=None, ownerless=False):
+        calls.append((org, ns, subject, ownerless))
         return True
 
     monkeypatch.setattr(ar, "ensure_registered", _fake)
@@ -307,19 +318,29 @@ async def test_hook_requires_an_authenticated_subject(monkeypatch: pytest.Monkey
     assert await ar.maybe_autoregister(op, org="o", namespace="n", auth=None) is False
     assert await ar.maybe_autoregister(op, org="o", namespace="n", auth=_Auth("")) is False
     assert await ar.maybe_autoregister(op, org="o", namespace="n", auth=_Auth("bob")) is True
-    assert calls == [("o", "n", "bob")]
+    # A writer of another org (a platform admin's) owns nothing there; an org-wide one may.
+    assert await ar.maybe_autoregister(op, org="o", namespace="n", auth=_Auth("ann", "a")) is True
+    assert await ar.maybe_autoregister(op, org="o", namespace="n", auth=_Auth("bot", "*")) is True
+    assert calls == [("o", "n", "bob", False), ("o", "n", "ann", True), ("o", "n", "bot", False)]
 
 
 def test_both_transports_call_the_hook_after_authorization() -> None:
-    """Both transports run the shared gate (`gates.authorize`), which calls
-    the post-gate step (`_admitted`) after `authorize_op` (which runs
-    `check_authorized`), and that step is what calls the hook."""
-    for rel in ("server/transport/http.py", "server/transport/mcp_call.py"):
+    """Both transports run the shared gate (`gates.authorize`, which runs
+    `check_authorized` through `authorize_op`), then the namespace rate tier, then the
+    post-gate step (`gates.admitted`), which is what calls the hook: a call the limiter
+    refuses registers nothing."""
+    tiers = {
+        "server/transport/http.py": "_rate_limit(op, response, call, target)",
+        "server/transport/mcp_call.py": "await _namespace_tier_refusal(call, traffic_class)",
+    }
+    for rel, tier in tiers.items():
         src = (ROOT / rel).read_text()
         assert "await gates.authorize(" in src, rel
+        assert src.index(tier) < src.index("await gates.admitted("), rel
     gate = (ROOT / "server/transport/gates.py").read_text()
-    assert gate.index("await authorize_op(") < gate.index("await _admitted(")
-    body = gate.split("async def _admitted(", 1)[1]
+    authorize = gate.split("async def authorize(", 1)[1].split("\nasync def ", 1)[0]
+    assert "await authorize_op(" in authorize and "await admitted(" not in authorize
+    body = gate.split("async def admitted(", 1)[1]
     assert "maybe_autoregister(" in body
     assert body.index("note_restricted_access(") < body.index("maybe_autoregister(")
 
@@ -330,7 +351,7 @@ def test_a_retention_zero_row_changes_no_ttl_clause() -> None:
     fetched."""
     from server.storage import retention_overrides as ro
 
-    src = inspect.getsource(ro._fetch_namespace_overrides)
+    src = inspect.getsource(ro.fetch_namespace_overrides)
     assert "retention_days > 0 OR warm_days > 0" in src
     auto_row = {"org": "o", "namespace": "lme-x", "retention_days": 0, "warm_days": 0}
     with_row = ro._retention_clause(ro.TARGETS[0], global_days=0, namespace_overrides=[auto_row])

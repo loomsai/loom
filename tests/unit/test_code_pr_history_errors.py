@@ -146,6 +146,73 @@ async def test_github_items_since_keeps_progress_when_a_later_page_is_rate_limit
         await gh.github_items_since("o/r", "tok", None, max_pages=3, pace_s=0)
 
 
+def _pr_get(pr: dict[str, Any], urls: list[str]) -> Any:
+    """A `_get` answering the PR object at `/pulls/<n>` and one changed file at its
+    `/files`, recording each URL asked."""
+
+    async def _get(url: str, token: str, params: dict[str, Any] | None = None) -> Any:
+        urls.append(url)
+        return [{"filename": "src/a.py"}] if url.endswith("/files") else pr
+
+    return _get
+
+
+_PR: dict[str, Any] = {
+    "number": 7,
+    "title": "Retry with backoff",
+    "user": {"login": "ana"},
+    "body": "Why: a fixed delay overloaded the store.",
+    "merged_at": "2026-09-22T12:00:00Z",
+    "updated_at": "2026-09-22T12:00:00Z",
+    "base": {"ref": "main"},
+    "author_association": "member",
+}
+
+
+@pytest.mark.asyncio
+async def test_merged_pr_none_when_not_merged() -> None:
+    from server.clients import github as gh
+
+    urls: list[str] = []
+    with patch.object(gh, "_get", _pr_get({**_PR, "merged_at": None}, urls)):
+        assert await gh.merged_pr("o/r", "tok", 7) is None
+    assert urls == ["https://api.github.com/repos/o/r/pulls/7"], "no file read"
+
+
+@pytest.mark.asyncio
+async def test_hydrate_reads_author_association() -> None:
+    from server.clients import github as gh
+
+    urls: list[str] = []
+    with patch.object(gh, "_get", _pr_get(_PR, urls)):
+        pr = await gh.merged_pr("o/r", "tok", 7)
+    assert pr is not None
+    assert (pr.number, pr.author_association, pr.files) == (7, "MEMBER", ["src/a.py"])
+    with patch.object(gh, "_get", _pr_get({**_PR, "author_association": None}, [])):
+        bare = await gh.merged_pr("o/r", "tok", 7)
+    assert bare is not None and bare.author_association == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("remote", "forge"),
+    [("https://gitlab.com/acme/shop.git", ""), ("https://git.example.org/acme/shop.git", "git")],
+)
+async def test_merged_pr_off_github_and_forgejo_reads_no_forge(remote: str, forge: str) -> None:
+    """A GitLab entry's `owner/name` would name another repository on GitHub, and a
+    `forge: git` entry's PRs come from its mirror's history."""
+    from server.clients import github as gh
+
+    cfg = repo_config(repo="acme/shop", git_remote=remote, forge=forge)
+    urls: list[str] = []
+    with (
+        patch.object(gh, "_get", _pr_get(_PR, urls)),
+        pytest.raises(ValueError, match="no forge API to read PRs from"),
+    ):
+        await w.merged_pr(cfg, 7)
+    assert urls == []
+
+
 def test_items_cursor_is_positional_not_the_page_maximum() -> None:
     from datetime import datetime
 
@@ -275,3 +342,195 @@ async def test_pass_cancelled_inside_an_entry_resumes_after_it() -> None:
     assert seen == ["code-a", "code-b"]
     # One entry that outlasts the deadline must not stall the others.
     assert ctx.cursor == "code-c"
+
+
+def _mirror_reads(
+    monkeypatch: pytest.MonkeyPatch, *, tip: Any, failing: str = "", pulls: bool = True
+) -> None:
+    """The mirror's git reads: `tip` the branch tip (an exception when its read fails),
+    `failing` the read that fails for PR 1's head, and `pulls` whether it has pull heads."""
+    from server.code.app.index import gitrepo
+
+    async def heads(git_dir: str) -> dict[int, str]:
+        return {1: "1" * 40, 2: "2" * 40} if pulls else {}
+
+    async def branch_tip(git_dir: str, branch: str) -> str:
+        if isinstance(tip, Exception):
+            raise tip
+        return tip
+
+    async def merge_base(git_dir: str, head: str, base: str) -> str:
+        if failing == "merge_base" and head == "1" * 40:
+            raise gitrepo.GitError("bad pack", 128)
+        return "b" * 40
+
+    async def names(git_dir: str, base: str, head: str) -> list[str]:
+        if failing == "diff_name_only" and head == "1" * 40:
+            raise gitrepo.GitError("bad pack", 128)
+        return ["src/a.cpp"]
+
+    monkeypatch.setattr(gitrepo, "local_pull_heads", heads)
+    monkeypatch.setattr(gitrepo, "branch_tip", branch_tip)
+    monkeypatch.setattr(gitrepo, "merge_base", merge_base)
+    monkeypatch.setattr(gitrepo, "diff_name_only", names)
+    from server.code.app.index import mirrors
+
+    async def on_disk(cfg: Any) -> str:
+        return cfg.git_dir
+
+    monkeypatch.setattr(mirrors, "dir_on_disk", on_disk)
+
+
+async def _fill_heads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[dict[str, Any]], list[int], w.CodePrHistoryResult]:
+    """One head fill of open PRs 1, 2 and 3, the last with no pull head in the mirror: (rows
+    written, PRs left to the GitHub fill, the pass's result)."""
+    from datetime import datetime
+
+    now = datetime.now(UTC).replace(tzinfo=None)
+    rows = [{"number": n, "updated_at": now, "opened_at": now} for n in (1, 2, 3)]
+    written: list[dict[str, Any]] = []
+    to_github: list[int] = []
+
+    class _Repo:
+        async def open_prs_for_head_fill(self, org: str, ns: str, *, limit: int) -> list:
+            return rows
+
+        async def insert_rows(self, table: str, new_rows: list[dict[str, Any]]) -> None:
+            written.extend(new_rows)
+
+    async def github(cfg: Any, left: list[dict[str, Any]], *, limit: int) -> list:
+        to_github.extend(int(r["number"]) for r in left)
+        return []
+
+    monkeypatch.setattr(w, "_fill_from_github", github)
+    monkeypatch.setattr(w.settings, "code_gh_items_enabled", True)
+    result = w.CodePrHistoryResult()
+    cfg = repo_config(org="o", namespace="code-x", git_dir="/g", github_token="tok")
+    await w._fill_pr_heads(cfg, _Repo(), result)
+    return written, to_github, result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing", ["merge_base", "diff_name_only"])
+async def test_a_pr_the_mirror_cannot_read_is_left_out_and_the_others_fill(
+    monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    """One PR's failed read leaves that row to a later pass, or to the GitHub fill when it
+    has no head yet, and fills the rest from the mirror; it never writes a row with no
+    base. Only the failed read is a pass error, not the PR with no pull head."""
+    _mirror_reads(monkeypatch, tip="c" * 40, failing=failing)
+    written, to_github, result = await _fill_heads(monkeypatch)
+    assert [r["number"] for r in written] == [2] and written[0]["base_sha"] == "b" * 40
+    assert to_github == [1, 3] and result.errors == [
+        f"{_Cfg().label} pr heads: 1 not read from the mirror"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_mirror_without_the_branch_fills_heads_with_no_base(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No branch is no failed read: the heads are filled, with no base and no files."""
+    _mirror_reads(monkeypatch, tip="")
+    written, to_github, result = await _fill_heads(monkeypatch)
+    assert [(r["number"], r["base_sha"], r["files"]) for r in written] == [(1, "", []), (2, "", [])]
+    assert to_github == [3] and result.errors == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_branch_tip_read_leaves_every_row_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server.code.app.index import gitrepo
+
+    _mirror_reads(monkeypatch, tip=gitrepo.GitError("bad pack", 128))
+    written, to_github, result = await _fill_heads(monkeypatch)
+    assert written == [] and to_github == [1, 2, 3]
+    assert result.errors == [f"{_Cfg().label} pr heads: GitError"]
+
+
+@pytest.mark.asyncio
+async def test_a_mirror_with_no_pull_heads_reads_no_branch_tip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Nothing to fill from the mirror: its tip is not read, so a tip it cannot read is no
+    error of the pass."""
+    from server.code.app.index import gitrepo
+
+    _mirror_reads(monkeypatch, tip=gitrepo.GitError("bad pack", 128), pulls=False)
+    written, to_github, result = await _fill_heads(monkeypatch)
+    assert written == [] and to_github == [1, 2, 3] and result.errors == []
+
+
+def _synced(order: list[str], *, queue_fails: bool = False) -> tuple[AsyncMock, Any, Any]:
+    """A repository whose PR cursor is set, and the trailer and read-back steps of a sync
+    that records each step in `order`."""
+    repo = AsyncMock()
+    repo.get_state.return_value = "2026-09-01T00:00:00"
+    repo.gh_item_titles.return_value = {}
+    repo.insert_rows.side_effect = lambda table, rows: order.append(table)
+
+    async def trailers(cfg: Any, prs: list[Any]) -> Any:
+        order.append("trailers")
+        return w.run_links.TrailerMarks(written=1)
+
+    async def queue(cfg: Any, prs: list[Any]) -> Any:
+        order.append("queue")
+        if queue_fails:
+            raise RuntimeError("ClickHouse is down")
+        return w.pr_decision_queue.Queued(queued=1, unchanged=1)
+
+    return repo, trailers, queue
+
+
+def _two_merged() -> list[Any]:
+    from datetime import datetime
+
+    from server.clients.github import MergedPR
+
+    at = datetime(2026, 9, 22, 12, 0)
+    return [MergedPR(n, f"PR {n}", "ana", [], "f" * 40, at, at, body="Why.") for n in (7, 8)]
+
+
+@pytest.mark.asyncio
+async def test_sync_repo_enqueues_after_trailers() -> None:
+    order: list[str] = []
+    repo, trailers, queue = _synced(order)
+    result = w.CodePrHistoryResult()
+    with (
+        patch.object(w, "_merged_prs", AsyncMock(return_value=_two_merged())),
+        patch.object(w.run_links, "record_trailers", trailers),
+        patch.object(w.pr_decision_queue, "enqueue_reads", queue),
+        patch.object(w, "_sync_reviews", AsyncMock(return_value=0)),
+    ):
+        assert await w._sync_repo(_Cfg(), repo, result) is True
+    assert order == ["trailers", "queue", "code_pr_history"]
+    assert (result.pr_reads_queued, result.prs_unchanged, result.prs_upserted) == (1, 1, 2)
+    repo.set_state.assert_awaited_once_with("o", "code-x", "pr_cursor", "2026-09-22T12:00:00")
+
+
+@pytest.mark.asyncio
+async def test_enqueue_failure_keeps_the_cursor() -> None:
+    from server.workers.status import get_registry
+
+    get_registry().reset()
+    order: list[str] = []
+    repo, trailers, queue = _synced(order, queue_fails=True)
+    repo.get_state.side_effect = lambda org, ns, key: "a" * 40 if key == "git_head" else ""
+    with (
+        patch("server.code.store.index.CodeRepo", return_value=repo),
+        patch("server.code.domain.index.repos.configured_repos", return_value=[_Cfg()]),
+        patch.object(w, "_merged_prs", AsyncMock(return_value=_two_merged())),
+        patch.object(w.run_links, "record_trailers", trailers),
+        patch.object(w.pr_decision_queue, "enqueue_reads", queue),
+        patch.object(w, "_sync_items", AsyncMock()),
+        patch.object(w, "_fill_pr_heads", AsyncMock()),
+        patch.object(w, "_backfill_windows", AsyncMock()),
+    ):
+        result = await w.run_pass()
+    assert order == ["trailers", "queue"], "no ledger row before the queue holds the PRs"
+    assert result.errors == ["o/code-x: RuntimeError: ClickHouse is down"]
+    repo.set_state.assert_not_called()
+    assert get_registry().snapshot()["code_pr_history"]["last_outcome"]["errors"] == 1

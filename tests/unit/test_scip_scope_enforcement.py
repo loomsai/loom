@@ -37,7 +37,7 @@ async def test_out_of_scope_files_are_skipped():
         return repo_config(path_prefixes=("src/", "base/", "programs/", "tests/queries/"))
 
     with patch("server.code.domain.index.repos.repo_for_namespace", return_value=_Cfg()):
-        stats = await apply_delta(repo, "org", "ns", delta)
+        stats = await apply_delta(repo, "org", "ns", delta, tier="clang")
 
     assert stats.files == 1
     assert stats.files_skipped_out_of_scope == 2
@@ -55,6 +55,12 @@ def test_watermark_key_is_producer_scoped() -> None:
     assert watermark_key_for("") == "scip_commit"
     assert watermark_key_for("scip-python") == "scip_commit_py"
     assert watermark_key_for("SCIP-Python 0.6") == "scip_commit_py"
+    assert watermark_key_for("scip-jvm") == "scip_commit_jvm"
+    assert watermark_key_for("jvm") == "scip_commit_jvm"
+    assert watermark_key_for("scip-java 0.10.4") == "scip_commit_jvm"
+    assert watermark_key_for("scip-java@0.10.4") == "scip_commit_jvm"
+    assert watermark_key_for("scip-javascript") == "scip_commit"
+    assert watermark_key_for("jvmlike") == "scip_commit"
 
 
 @pytest.mark.asyncio
@@ -85,6 +91,10 @@ async def test_a_kind_change_rewrites_an_unmoved_symbol():
             "end_line": 8,
             "kind": "const",
             "path": "src/a.tsx",
+            "name": "BaseButton",
+            "signature": "",
+            "decl_paths": [],
+            "doc_comment": "",
         }
     ]
     repo.live_edges_for_path.return_value = []
@@ -94,12 +104,12 @@ async def test_a_kind_change_rewrites_an_unmoved_symbol():
         return repo_config(path_prefixes=("src/",))
 
     with patch("server.code.domain.index.repos.repo_for_namespace", return_value=_Cfg()):
-        stats = await apply_delta(repo, "org", "ns", delta)
+        stats = await apply_delta(repo, "org", "ns", delta, tier="clang")
     assert stats.symbols_new == 1 and stats.symbols_tombstoned == 0
     # same lines, same kind: the live row is kept
     repo.live_symbols_for_path.return_value[0]["kind"] = "function"
     with patch("server.code.domain.index.repos.repo_for_namespace", return_value=_Cfg()):
-        stats = await apply_delta(repo, "org", "ns", delta)
+        stats = await apply_delta(repo, "org", "ns", delta, tier="clang")
     assert stats.symbols_new == 0
 
 
@@ -131,7 +141,7 @@ async def test_paths_the_entry_excludes_are_skipped_too():
         )
 
     with patch("server.code.domain.index.repos.repo_for_namespace", return_value=_Cfg()):
-        stats = await apply_delta(repo, "org", "ns", delta)
+        stats = await apply_delta(repo, "org", "ns", delta, tier="clang")
 
     assert stats.files == 1
     assert stats.files_skipped_excluded == 2

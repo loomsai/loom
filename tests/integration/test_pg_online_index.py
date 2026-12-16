@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import sys
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -83,17 +84,82 @@ async def test_online_migration_installs_and_retries_from_both_schemas(database,
     assert await conn.fetchval("SELECT to_regclass('loom_router.placements_by_cell') IS NOT NULL")
 
 
+async def test_a_c_collated_column_needs_no_collate_clause(database, tmp_path) -> None:
+    conn, connect = database
+    await _migrate(connect, _prefix(tmp_path))
+    sql = (ROUTER_MIGRATIONS_DIR / "004_placements_by_cell_org.sql").read_text()
+    index = pg_online_index.parse(sql.replace(' COLLATE "C"', ""))
+    assert index is not None
+    await conn.execute(index.sql)
+    assert await pg_online_index.ready(conn, index) is True
+
+
+async def test_a_text_column_of_the_default_collation_needs_the_collate_clause(
+    database,
+) -> None:
+    conn, connect = database
+    await _migrate(connect)
+    await conn.execute("CREATE TABLE loom_router.plain (name text)")
+    index = pg_online_index.parse(
+        "-- loom:online-index loom_router.plain_name ON loom_router.plain (name)\n"
+        "CREATE INDEX CONCURRENTLY plain_name ON loom_router.plain USING btree (name);\n"
+    )
+    assert index is not None
+    await conn.execute(index.sql)
+    with pytest.raises(ValueError, match="different definition.*collations"):
+        await pg_online_index.ready(conn, index)
+
+
+_FIELD_INDEX = (
+    "-- loom:online-index loom_router.docs_live_name ON loom_router.docs (org, (body->>'name')) "
+    "WHERE (body->>'gone') IS NULL\n"
+    "CREATE INDEX CONCURRENTLY docs_live_name ON loom_router.docs\n"
+    "USING btree (org, (body->>'name') COLLATE \"C\")\nWHERE (body->>'gone') IS NULL;\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("built", "refused"),
+    [
+        (None, None),
+        ("(org, (body->>'other') COLLATE \"C\") WHERE (body->>'gone') IS NULL", "printed_columns"),
+        ("(org, (body->>'name')) WHERE (body->>'gone') IS NULL", "collations"),
+        (
+            "(org, lower(body->>'name') COLLATE \"C\") WHERE (body->>'gone') IS NULL",
+            "printed_columns",
+        ),
+        ("(org, (body->>'name') COLLATE \"C\") WHERE (body->>'other') IS NULL", "predicate"),
+    ],
+)
+async def test_a_jsonb_field_key_is_checked_as_the_server_prints_it(
+    database, built: str | None, refused: str | None
+) -> None:
+    conn, connect = database
+    await _migrate(connect)
+    await conn.execute('CREATE TABLE loom_router.docs (org text COLLATE "C", body jsonb)')
+    index = pg_online_index.parse(_FIELD_INDEX)
+    assert index is not None and index.columns == ("org", "(body->>'name')")
+    if built is None:
+        await conn.execute(index.sql)
+        assert await pg_online_index.ready(conn, index) is True
+        return
+    await conn.execute(f"CREATE INDEX docs_live_name ON loom_router.docs {built}")
+    with pytest.raises(ValueError, match=f"different definition.*{refused}"):
+        await pg_online_index.ready(conn, index)
+
+
 async def test_install_from_empty(database) -> None:
     _, connect = database
     assert await _migrate(connect) == _journal()
 
 
-async def _until(conn: Any, sql: str, *args: Any) -> None:
-    async with asyncio.timeout(8):
-        for _ in range(800):
-            if await conn.fetchval(sql, *args):
-                return
-            await asyncio.sleep(0.01)
+async def _until(conn: Any, sql: str, *args: Any, seconds: float = 8) -> None:
+    with contextlib.suppress(TimeoutError):
+        async with asyncio.timeout(seconds):
+            while True:
+                if await conn.fetchval(sql, *args):
+                    return
+                await asyncio.sleep(0.01)
     pytest.fail("Postgres did not reach the expected migration state")
 
 
@@ -203,6 +269,105 @@ async def test_cancelled_build_leaves_a_matching_invalid_index_and_retry_repairs
                 await asyncio.gather(migrating, return_exceptions=True)
     assert await _migrate(connect) == _after_prefix()
     assert await _migrate(connect) == []
+
+
+async def test_a_build_waits_out_an_old_snapshot_past_lock_timeout(database, tmp_path) -> None:
+    conn, connect = database
+    await _migrate(connect, _prefix(tmp_path))
+    async with connect() as snapshot:
+        tx = snapshot.transaction(isolation="repeatable_read")
+        await tx.start()
+        await snapshot.fetchval("SELECT count(*) FROM loom_router.placements")
+        migrating = asyncio.create_task(_migrate(connect))
+        try:
+            await _until(
+                conn,
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_progress_create_index "
+                "WHERE datid = (SELECT oid FROM pg_database WHERE datname = current_database()) "
+                "AND phase = 'waiting for old snapshots')",
+            )
+            # Past the session's 5 s `lock_timeout`, the build is still waiting.
+            await asyncio.sleep(6)
+            assert not migrating.done()
+        finally:
+            await tx.rollback()
+    assert await asyncio.wait_for(migrating, 20) == _after_prefix()
+    index = pg_online_index.parse(
+        (ROUTER_MIGRATIONS_DIR / "004_placements_by_cell_org.sql").read_text()
+    )
+    assert index is not None and await pg_online_index.ready(conn, index) is True
+
+
+async def test_a_killed_router_migrator_ends_its_build_and_the_next_run_rebuilds(
+    database, tmp_path
+) -> None:
+    conn, connect = database
+    await pg_migrate.migrate(
+        _prefix(tmp_path),
+        connect=directory._dedicated,
+        schema="loom_router",
+        lock_key=directory._LOCK_KEY,
+    )
+    async with connect() as snapshot:
+        tx = snapshot.transaction(isolation="repeatable_read")
+        await tx.start()
+        await snapshot.fetchval("SELECT count(*) FROM loom_router.placements")
+        log = tmp_path / "migrate.log"
+        with log.open("wb") as out:
+            migrator = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-m",
+                "server.cli",
+                "router",
+                "migrate",
+                env={**os.environ, "LOOM_ROUTER_PG_DSN": settings.router_pg_dsn},
+                stdout=out,
+                stderr=out,
+            )
+        try:
+            pid = None
+            try:
+                async with asyncio.timeout(30):
+                    while pid is None:
+                        assert migrator.returncode is None, log.read_text()
+                        pid = await conn.fetchval(
+                            "SELECT pid FROM pg_stat_progress_create_index "
+                            "WHERE datname = current_database() "
+                            "AND phase = 'waiting for old snapshots'"
+                        )
+                        await asyncio.sleep(0.05)
+            except TimeoutError:
+                pytest.fail(f"no build waits on the old snapshot after 30 s:\n{log.read_text()}")
+            migrator.kill()
+            await migrator.wait()
+            # The old snapshot is still open: only the dead-client checks end the build.
+            await _until(
+                conn,
+                "SELECT NOT (EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid = $1) "
+                "OR EXISTS(SELECT 1 FROM pg_locks WHERE locktype = 'advisory' "
+                "AND database = (SELECT oid FROM pg_database "
+                "WHERE datname = current_database())))",
+                pid,
+                seconds=25,
+            )
+        finally:
+            if migrator.returncode is None:
+                migrator.kill()
+                await migrator.wait()
+            await tx.rollback()
+    assert await conn.fetchval(
+        "SELECT NOT indisvalid FROM pg_index "
+        "WHERE indexrelid = 'loom_router.placements_by_cell_org'::regclass"
+    )
+    assert not await conn.fetchval(
+        "SELECT EXISTS(SELECT 1 FROM loom_router.pg_migrations "
+        "WHERE filename = '004_placements_by_cell_org.sql')"
+    )
+    assert await directory.migrate() == _after_prefix()
+    index = pg_online_index.parse(
+        (ROUTER_MIGRATIONS_DIR / "004_placements_by_cell_org.sql").read_text()
+    )
+    assert index is not None and await pg_online_index.ready(conn, index) is True
 
 
 @pytest.mark.parametrize(
@@ -400,3 +565,37 @@ async def test_online_validation_is_repeated_after_later_files(database, tmp_pat
     ).write_text("DROP INDEX loom_router.placements_by_cell_org;")
     with pytest.raises(ValueError, match="recorded online-index"):
         await _migrate(connect, tmp_path)
+
+
+_TABLE = "CREATE TABLE loom_router.retired (a bigint);"
+_INDEX = """-- loom:online-index loom_router.retired_by_a ON loom_router.retired (a)
+CREATE INDEX CONCURRENTLY retired_by_a ON loom_router.retired
+USING btree (a);
+"""
+_DROP = """-- loom:drop-online-index loom_router.retired_by_a
+DROP INDEX CONCURRENTLY IF EXISTS loom_router.retired_by_a;
+"""
+
+
+@pytest.mark.parametrize("built_first", [True, False])
+async def test_a_dropped_index_is_dropped_once_and_never_built_again(
+    database, tmp_path, built_first: bool
+) -> None:
+    """A database that built the index drops it; one that never ran its file records
+    that file without a build. Neither builds nor checks it on a later run."""
+    conn, connect = database
+    exists = "SELECT to_regclass('loom_router.retired_by_a') IS NOT NULL"
+    (tmp_path / "001_table.sql").write_text(_TABLE)
+    (tmp_path / "002_index.sql").write_text(_INDEX)
+    if built_first:
+        assert await _migrate(connect, tmp_path) == ["001_table.sql", "002_index.sql"]
+        assert await conn.fetchval(exists)
+    (tmp_path / "003_drop.sql").write_text(_DROP)
+    expected = (
+        ["003_drop.sql"] if built_first else ["001_table.sql", "002_index.sql", "003_drop.sql"]
+    )
+    assert await _migrate(connect, tmp_path) == expected
+    assert not await conn.fetchval(exists)
+    assert await _migrate(connect, tmp_path) == []
+    assert not await conn.fetchval(exists)
+    assert await conn.fetchval("SELECT count(*) FROM loom_router.pg_migrations") == 3

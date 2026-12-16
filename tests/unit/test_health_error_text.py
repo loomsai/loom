@@ -5,6 +5,7 @@ the server's address, goes to the server log. CH-free."""
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import Any
 
 import pytest
@@ -172,7 +173,7 @@ def test_an_extra_analyst_grant_names_no_database(
         if (
             sql.startswith("SELECT count()")
             and "system." not in sql
-            and ".agent_events_private" not in sql
+            and not re.search(r"\.agent_events(?:_private)?(?:\s|$)", sql)
         ):
             return [], [], [(1,)] if boundary.CANARY_TABLE in sql else [(0,)]
         raise RuntimeError("Code: 497. DB::Exception: Not enough privileges")
@@ -183,6 +184,7 @@ def test_an_extra_analyst_grant_names_no_database(
     foreign = ("*", "GRANT SELECT ON otherdb.payroll TO loom_analyst")
     monkeypatch.setattr(analysis, "_ready", None)
     monkeypatch.setattr(analysis, "_problem", "")
+    monkeypatch.setattr(analysis, "_fix", "")
     monkeypatch.setattr(analysis, "_loaded", (bytes(32), "pw"))
     monkeypatch.setattr(analysis, "_setting_names", boundary.SettingNames("SQL_"))
     monkeypatch.setattr(analysis.store, "target_database", lambda: "`loom`")

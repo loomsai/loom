@@ -10,29 +10,38 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
+import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 
+import { durablePath, readDurable, writeDurable } from "../lib/durable-state.mjs";
+import { processIdentity, publishProject } from "../lib/mcp-project.mjs";
 import { writeRecording } from "../lib/recording.mjs";
 import {
   MAX_EVENTS,
   autoBriefKey,
   briefBody,
+  briefBranch,
+  briefCheckout,
   briefEnabled,
   briefPrimerEnabled,
   journalEvents,
+  lastCheck,
   outputPointers,
   primerLine,
+  resolveBriefKey,
+  spokenAge,
   transcriptEvents,
   worthSaving,
 } from "../lib/session-brief.mjs";
-import { hostEnv } from "./host-env.mjs";
+import { briefCursorPath } from "../lib/session-handoff.mjs";
+import { newRecord } from "../lib/session-lineage.mjs";
+import { hostEnv, withEnv } from "./host-env.mjs";
 
 process.env.LOOM_HOOK_NO_MAIN = "1";
 const { formatList, isListNumber, localTranscript, parseArgs, renderTranscript, sinceLines } = await import(
   "../bin/loom-brief.mjs"
 );
-const { cursorPath } = await import("../hooks/loom-session-brief.mjs");
 delete process.env.LOOM_HOOK_NO_MAIN;
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -169,6 +178,28 @@ test("a Claude Code transcript becomes typed events in order", () => {
   assert.ok(!ev.some((e) => /sidechain|\/clear|skill|being continued/.test(e.text)));
 });
 
+test("a prompt typed after an IDE's open-file block is a user event without the block", () => {
+  const ide = "<ide_opened_file>The user opened the file /w/a.py in the IDE.</ide_opened_file>";
+  const ev = transcriptEvents([
+    {
+      type: "user",
+      uuid: "u1",
+      message: {
+        role: "user",
+        content: [
+          { type: "text", text: ide },
+          { type: "text", text: "fix the bug" },
+        ],
+      },
+    },
+    { type: "user", uuid: "u2", message: { role: "user", content: ide } },
+  ]);
+  assert.deepEqual(
+    ev.map((e) => [e.kind, e.text, e.ref]),
+    [["user", "fix the bug", "u1"]],
+  );
+});
+
 test("a Codex rollout becomes the same kinds of events", () => {
   const rollout = [
     {
@@ -216,6 +247,288 @@ test("a Codex rollout becomes the same kinds of events", () => {
   assert.equal(ev[3].path, "server/x.py");
 });
 
+test("both transcripts keep the check summary without copying its raw output", () => {
+  const output = "private diagnostic output\n====== 9 passed in 0.12s ======\n";
+  const claude = [
+    {
+      type: "assistant",
+      message: { content: [{ type: "tool_use", id: "t1", name: "Bash", input: { command: "pytest -q" } }] },
+    },
+    {
+      type: "user",
+      message: { content: [{ type: "tool_result", tool_use_id: "t1", content: output }] },
+    },
+  ];
+  const codex = [
+    {
+      type: "response_item",
+      payload: { type: "function_call", call_id: "t1", name: "exec_command", arguments: '{"cmd":"pytest -q"}' },
+    },
+    {
+      type: "response_item",
+      payload: {
+        type: "function_call_output",
+        call_id: "t1",
+        output: "Process exited with code 0\nOutput:\n" + output,
+      },
+    },
+  ];
+  for (const input of [claude, codex]) {
+    const events = transcriptEvents(input);
+    assert.deepEqual(
+      events.map((event) => event.kind),
+      ["command", "note"],
+    );
+    assert.equal(events[1].text, "verification: pytest -q — 9 passed in 0.12s");
+    assert.doesNotMatch(JSON.stringify(events), /private diagnostic output/);
+  }
+
+  const command = "pytest " + "tests/integration/test_feature.py ".repeat(30);
+  claude[0].message.content[0].input.command = command;
+  codex[0].payload.arguments = JSON.stringify({ cmd: command });
+  for (const input of [claude, codex]) {
+    const note = transcriptEvents(input)[1].text;
+    assert.ok(note.length <= 400);
+    assert.match(note, / — 9 passed in 0\.12s$/);
+  }
+});
+
+/** A Claude Code transcript of shell commands and edits, in order: a
+ *  `[command, output, failed]` row is a run, a string an edited path. */
+function runs(...steps) {
+  return steps.flatMap((step, i) => {
+    const id = `t${i}`;
+    const use = (name, input) => ({ type: "assistant", message: { content: [{ type: "tool_use", id, name, input }] } });
+    if (typeof step === "string") return [use("Edit", { file_path: step })];
+    const [command, content, failed] = step;
+    return [
+      use("Bash", { command }),
+      { type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, content, is_error: !!failed }] } },
+    ];
+  });
+}
+
+test("the last check is the session's last recognised run, passed or failed", () => {
+  assert.equal(lastCheck([]), "");
+  assert.equal(lastCheck(runs(["ls", "a.py\nb.py\n"])), "", "no runner summary, no check");
+  const passed = runs("src/calc.py", ["pytest -q", "..\n2 passed in 0.19s\n"]);
+  assert.equal(lastCheck(passed), "pytest -q — 2 passed in 0.19s");
+  const failed = runs(
+    ...[
+      ["pytest -q", "2 passed in 0.19s\n"],
+      ["pytest tests -q", "F.\n1 failed, 1 passed in 0.24s\n", true],
+    ],
+  );
+  assert.equal(lastCheck(failed), "pytest tests -q — 1 failed, 1 passed in 0.24s");
+  // A run of a minute or more prints its time twice.
+  const slow = runs(["pytest -q", "..\n===== 2 passed in 62.27s (0:01:02) =====\n"]);
+  assert.equal(lastCheck(slow), "pytest -q — 2 passed in 62.27s (0:01:02)");
+  assert.equal(transcriptEvents(slow).at(-1).text, "verification: pytest -q — 2 passed in 62.27s (0:01:02)");
+  // A run that could not start its tests, or ran none, is the last check too.
+  const broken = runs(["pytest -q", "5 passed in 1.20s\n"], ["pytest -q", "E   ImportError\n1 error in 0.52s\n", true]);
+  assert.equal(lastCheck(broken), "pytest -q — 1 error in 0.52s; E ImportError");
+  // A session that edits and tests in one command: the check is the runner's part, not the edit script's head.
+  const patch = `python - <<'E'\np='src/calc.py'\ns=open(p).read()\n${"s=s.replace('alpha','beta')\n".repeat(8)}open(p,'w').write(s)\nE`;
+  const both = runs([
+    `${patch}\npython -m pytest tests -q 2>&1 | tail -3; git status --short`,
+    "2 passed in 0.19s\n M src/calc.py\n",
+  ]);
+  assert.equal(lastCheck(both), "python -m pytest tests -q 2>&1 | tail -3; git status --short — 2 passed in 0.19s");
+  // A failing run names what failed, three tests at most: a count alone sends the next session to run it again.
+  const named = runs([
+    "pytest -q",
+    "FAILED tests/test_a.py::test_one - AssertionError: assert 1 == 2\nFAILED tests/test_a.py::test_two - KeyError: 'x'\n" +
+      "ERROR tests/test_b.py - ImportError: no module\nFAILED tests/test_c.py::test_four - ValueError\n4 failed, 1 passed in 0.30s\n",
+    true,
+  ]);
+  assert.equal(
+    lastCheck(named),
+    "pytest -q — 4 failed, 1 passed in 0.30s; FAILED tests/test_a.py::test_two - KeyError: 'x'; " +
+      "ERROR tests/test_b.py - ImportError: no module; FAILED tests/test_c.py::test_four - ValueError",
+  );
+  // unittest's result is two lines, and a line of one alone is no result.
+  const django = runs([
+    "python tests/runtests.py model_fields -v0 2>&1 | tail -5",
+    "Ran 132 tests in 0.208s\n\nOK (skipped=10)\n",
+  ]);
+  assert.equal(
+    lastCheck(django),
+    "python tests/runtests.py model_fields -v0 2>&1 | tail -5 — Ran 132 tests in 0.208s OK (skipped=10)",
+  );
+  const red = runs([
+    "python -m unittest",
+    "FAIL: test_x (pkg.T.test_x)\nRan 2 tests in 0.010s\n\nFAILED (failures=1)\n",
+    true,
+  ]);
+  assert.equal(
+    lastCheck(red),
+    "python -m unittest — Ran 2 tests in 0.010s FAILED (failures=1); FAIL: test_x (pkg.T.test_x)",
+  );
+  assert.equal(lastCheck(runs(["echo OK", "OK\n"])), "");
+  // The edit and the run on one line, and a checker after an edit script: the check starts at the run.
+  const oneLine = runs([
+    `sed -i ${"-e 's/alpha/beta/' ".repeat(12)}src/calc.py && python -m pytest tests -q | tail -3`,
+    "2 passed in 0.19s\n",
+  ]);
+  assert.equal(lastCheck(oneLine), "python -m pytest tests -q | tail -3 — 2 passed in 0.19s");
+  const typed = runs([
+    `${patch}\npython -m mypy /tmp/t.py`,
+    "/tmp/t.py:3: error: Incompatible return value type  [return-value]\nFound 1 error in 1 file (checked 1 source file)\n",
+    true,
+  ]);
+  assert.equal(
+    lastCheck(typed),
+    "python -m mypy /tmp/t.py — Found 1 error in 1 file (checked 1 source file); /tmp/t.py:3: error: Incompatible return value type [return-value]",
+  );
+  // A run that passed appends no line: another tool's `ERROR:` is not the check's.
+  const noisy = runs([
+    "pip install -e . -q && pytest -q",
+    "ERROR retry 1 of 3 for tests/test_a.py\nE   assert 1 == 2\n12 passed in 3.40s\n",
+  ]);
+  assert.equal(lastCheck(noisy), "pip install -e . -q && pytest -q — 12 passed in 3.40s");
+  const expected = runs([
+    "pip install -e . -q && pytest -q",
+    "ERROR retry 1 of 3 for tests/test_a.py\nE   assert 1 == 2\n12 passed, 1 xfailed in 3.40s\n",
+  ]);
+  assert.equal(lastCheck(expected), "pip install -e . -q && pytest -q — 12 passed, 1 xfailed in 3.40s");
+  // A failing run names its tests, not another tool's `ERROR:` line.
+  const mixed = runs([
+    "pip install -e . -q && pytest -q",
+    "ERROR: pip's dependency resolver does not take this into account\nFAILED tests/test_a.py::test_one - KeyError\n1 failed in 0.30s\n",
+    true,
+  ]);
+  assert.equal(
+    lastCheck(mixed),
+    "pip install -e . -q && pytest -q — 1 failed in 0.30s; FAILED tests/test_a.py::test_one - KeyError",
+  );
+  // A command that fits the note is whole: a checker the plugin does not know may lead it.
+  const unknown = runs(["make lint && make test", "Found 3 errors.\n", true]);
+  assert.equal(lastCheck(unknown), "make lint && make test — Found 3 errors.");
+  // The parts that set the run up stay with it, joined by lines, by `&&` at a line's end, or in a subshell.
+  const joined = runs([
+    `${patch}\ncd services/api && \\\nsource .venv/bin/activate &&\npytest -q`,
+    "2 passed in 0.19s\n",
+  ]);
+  assert.equal(lastCheck(joined), "cd services/api && source .venv/bin/activate && pytest -q — 2 passed in 0.19s");
+  assert.equal(
+    lastCheck(runs([`${patch}\n(cd services/api && pytest -q)`, "2 passed in 0.19s\n"])),
+    "(cd services/api && pytest -q) — 2 passed in 0.19s",
+  );
+  // A checker started through a wrapper or a path is the check: the result is not put under a later runner alone.
+  const wrapped = runs([`${patch}\nuv run ruff check . && uv run pytest -q`, "Found 3 errors.\n", true]);
+  assert.equal(lastCheck(wrapped), "uv run ruff check . && uv run pytest -q — Found 3 errors.");
+  const pathed = runs([
+    `${patch}\n.venv/bin/python -m mypy mypy/build.py`,
+    "Success: no issues found in 1 source file\n",
+  ]);
+  assert.equal(lastCheck(pathed), ".venv/bin/python -m mypy mypy/build.py — Success: no issues found in 1 source file");
+  const setUp = runs([`${patch}\ncd services/api\nsource .venv/bin/activate\npytest -q`, "2 passed in 0.19s\n"]);
+  assert.equal(lastCheck(setUp), "cd services/api source .venv/bin/activate pytest -q — 2 passed in 0.19s");
+  // A run of no tests is a result, in unittest's capitals too.
+  const none = runs(["python -m unittest", "Ran 0 tests in 0.000s\n\nNO TESTS RAN\n"]);
+  assert.equal(lastCheck(none), "python -m unittest — NO TESTS RAN");
+  // A failing line is added only while the note fits the brief's line, and is redacted.
+  const failures = [1, 2, 3].map((n) => `FAILED tests/test_a.py::test_${n} - ${"x".repeat(200)}\n`).join("");
+  const crowded = runs([
+    `pytest ${"tests/integration/test_feature.py ".repeat(30)}`,
+    `${failures}3 failed in 0.30s\n`,
+    true,
+  ]);
+  assert.ok(transcriptEvents(crowded).at(-1).text.length <= 400);
+  assert.equal(lastCheck(crowded).split("; FAILED ").length, 2);
+  const secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
+  const leaked = lastCheck(
+    runs(["pytest -q", `FAILED tests/test_a.py::test_one - AssertionError: ${secret}\n1 failed in 0.30s\n`, true]),
+  );
+  assert.ok(!leaked.includes(secret.slice(4)) && leaked.includes("[redacted]"), leaked);
+  // A secret that spans lines is redacted before the output is split: no line of it is a failing line.
+  // Each marker is joined from parts: the repository's secrets scan reads one written whole as a key.
+  const marker = (edge) => [`-----${edge} RSA`, "PRIVATE KEY-----"].join(" ");
+  const pem = `E   ${marker("BEGIN")}\nE   MIIEowIBAAKCAQEA7x\nE   ${marker("END")}\n1 failed in 0.30s\n`;
+  const keyed = lastCheck(runs(["pytest -q", pem, true]));
+  assert.ok(!keyed.includes("MIIEow") && keyed.includes("[redacted private key]"), keyed);
+  // A key with no end redacts to the output's end: the run is still the last check, and holds none of the key.
+  const open = lastCheck(
+    runs(
+      ["pytest -q", "1 failed in 0.30s\n", true],
+      ["pytest -q", `${marker("BEGIN")}\nMIIEowIBAAKCAQEA7x\n5 passed in 1.20s\n`],
+    ),
+  );
+  assert.equal(open, "pytest -q — 5 passed in 1.20s");
+  // A secret in a long command is redacted before the command is cut at a separator inside it.
+  const split = lastCheck(runs([`${patch}\nPGPASSWORD='ab;cdefgh' pytest -q tests`, "2 passed in 0.19s\n"]));
+  assert.ok(!split.includes("cdefgh") && split.includes("pytest -q tests — 2 passed in 0.19s"), split);
+  // Output longer than the tail: the line the cut broke is no failing line.
+  const real =
+    "server/memory/app/last.py:3: error: Real  [assignment]\nFound 2 errors in 2 files (checked 9 source files)\n";
+  const pad = `${".".repeat(4000 - real.length - 35)}\n`;
+  const torn = `${"x".repeat(500)}\nserver/memory/app/module_0.py:12: error: Broken  [assignment]\n${pad}${real}`;
+  assert.equal(
+    lastCheck(runs(["mypy server", torn, true])),
+    "mypy server — Found 2 errors in 2 files (checked 9 source files); server/memory/app/last.py:3: error: Real [assignment]",
+  );
+  // The lines kept are the three nearest the summary.
+  const many = Array.from(
+    { length: 80 },
+    (_, i) => `server/memory/app/module_${i}.py:12: error: Incompatible types  [assignment]\n`,
+  ).join("");
+  const cut = lastCheck(runs(["mypy server", `${many}Found 80 errors in 80 files (checked 90 source files)\n`, true]));
+  assert.match(cut, /; server\/memory\/app\/module_77\.py:12: error: /);
+  assert.equal(
+    cut
+      .split("; ")
+      .slice(1)
+      .every((line) => line.startsWith("server/memory/app/module_")),
+    true,
+  );
+  // One command that runs two checks names both results, the failure with the pass.
+  const two = runs(["pytest -q; ruff check .", "1 failed, 1 passed in 0.24s\nAll checks passed!\n"]);
+  assert.equal(lastCheck(two), "pytest -q; ruff check . — 1 failed, 1 passed in 0.24s; All checks passed!");
+  // pytest prints warnings before errors: a summary that opens with them is a run too.
+  const warned = runs(["pytest a.py", "5 passed in 1.20s\n"], ["pytest b.py", "1 warning, 1 error in 0.52s\n", true]);
+  assert.equal(lastCheck(warned), "pytest b.py — 1 warning, 1 error in 0.52s");
+  for (const summary of [
+    "no tests ran in 0.01s",
+    "3 deselected in 0.10s",
+    "1 xfailed, 1 xpassed in 0.20s",
+    "2 errors in 1.10s",
+  ]) {
+    assert.equal(
+      lastCheck(runs(["pytest -q", "5 passed in 1.20s\n"], ["pytest -k x", `${summary}\n`])),
+      `pytest -k x — ${summary}`,
+    );
+  }
+  // A check that passed and then failed shows the failure, in each runner's own words.
+  for (const [command, passed, failedLine] of [
+    ["ruff check .", "All checks passed!", "Found 3 errors."],
+    [
+      "mypy server",
+      "Success: no issues found in 12 source files",
+      "Found 2 errors in 1 file (checked 12 source files)",
+    ],
+    ["npx vitest run", " Tests  4 passed (4)", " Tests  1 failed | 3 passed (4)"],
+  ]) {
+    const twice = runs([command, `${passed}\n`], [command, `src/a.ts: wrong\n${failedLine}\n`, true]);
+    // A summary is kept on one line with single spaces.
+    assert.equal(lastCheck(twice), `${command} — ${failedLine.trim().replace(/\s+/g, " ")}`);
+  }
+  assert.equal(
+    lastCheck(runs(["ruff check .", "Found 1 error.\n[*] 1 fixable with the `--fix` option.\n", true])),
+    "ruff check . — Found 1 error.",
+  );
+  // Only a line that is a summary from its first word to its last.
+  assert.equal(lastCheck(runs(["make", "the build hit 1 error in 0.52s of work\nno tests ran here\n"])), "");
+  assert.equal(
+    lastCheck(runs(["make", "Found 3 errors. See the log\nI found 2 errors in 1 file (checked 12 source files)\n"])),
+    "",
+  );
+  // A result older than the last edit does not describe the tree any more.
+  const stale = runs(["pytest -q", "2 passed in 0.19s\n"], "src/calc.py");
+  assert.equal(lastCheck(stale), "pytest -q — 2 passed in 0.19s (files were edited after it)");
+  const long = runs(["pytest " + "tests/integration/test_feature.py ".repeat(30), "9 passed in 0.12s\n"]);
+  assert.ok(lastCheck(long).length <= 390, String(lastCheck(long).length));
+});
+
 test("a window over the cap keeps its head and tail", () => {
   const many = Array.from({ length: MAX_EVENTS + 500 }, (_, i) => ({
     type: "assistant",
@@ -249,7 +562,7 @@ test("the save bar: a first save needs an ask and some work; a later one needs l
   assert.equal(worthSaving(Array(5).fill(cmd), { firstSave: false }), true);
 });
 
-test("briefBody leaves the key to the server unless one is named", () => {
+test("briefBody sends the key it is given and reads no environment", () => {
   const scope = {
     org: "o",
     namespace: "coding",
@@ -257,18 +570,21 @@ test("briefBody leaves the key to the server unless one is named", () => {
     project: "loom",
     repo: { slug: "ClickHouse/loom" },
   };
-  const b = briefBody(scope, {
-    sessionId: "s1",
-    branch: "main",
-    head: "abc",
-    trigger: "precompact",
-    events: [],
-    cursor: 12,
-    env: {},
-  });
+  const b = withEnv({ LOOM_SESSION_BRIEF_KEY: "handoff/x" }, () =>
+    briefBody(scope, {
+      key: "work/ledger-move",
+      sessionId: "s1",
+      branch: "main",
+      head: "abc",
+      trigger: "precompact",
+      events: [],
+      cursor: 12,
+    }),
+  );
   assert.deepEqual(Object.keys(b).sort(), [
     "agent",
     "branch",
+    "brief_key",
     "event_cursor",
     "events",
     "head_sha",
@@ -279,15 +595,44 @@ test("briefBody leaves the key to the server unless one is named", () => {
     "session_id",
     "trigger",
   ]);
+  assert.equal(b.brief_key, "work/ledger-move");
   assert.equal(b.event_cursor, "12");
   assert.equal(b.repo, "ClickHouse/loom");
-  const named = briefBody(scope, {
-    sessionId: "s1",
-    events: [],
-    cursor: 1,
-    env: { LOOM_SESSION_BRIEF_KEY: "handoff/x" },
-  });
-  assert.equal(named.brief_key, "handoff/x");
+  // The session's run, whose change summary takes what the save adds.
+  const run = briefBody(scope, { key: "k", sessionId: "s1", runId: "cc-s1", events: [], cursor: 1 });
+  assert.equal(run.run_id, "cc-s1");
+});
+
+const KEY_SCOPE = { org: "o", namespace: "coding", project: "loom" };
+const bound = (org, namespace) => ({ work: { name: "ledger-move", org, namespace, at_ms: 1 } });
+
+test("the variable wins, then the workstream, then the branch", () => {
+  const view = bound("o", "coding");
+  const key = (env, v) => resolveBriefKey({ env, view: v, scope: KEY_SCOPE, branch: "Feat/Login" });
+  assert.equal(key({ LOOM_SESSION_BRIEF_KEY: " handoff/x " }, view), "handoff/x");
+  assert.equal(key({ LOOM_SESSION_BRIEF_KEY: " " }, view), "work/ledger-move");
+  // The raw branch, letter case kept, as the server derived it from the body's `branch`.
+  assert.equal(key({}, { work: null }), "auto/loom/Feat-Login");
+  assert.equal(key({}, null), "auto/loom/Feat-Login");
+});
+
+test("a binding of another namespace is ignored", () => {
+  for (const view of [bound("o", "other"), bound("other", "coding")]) {
+    assert.equal(resolveBriefKey({ env: {}, view, scope: KEY_SCOPE, branch: "main" }), "auto/loom/main");
+  }
+});
+
+test("briefBranch reads the branch with its letter case, and nothing outside a repository", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "loom-brief-branch-"));
+  const git = (...args) => execFileSync("git", args, { cwd: tmp, stdio: "ignore" });
+  try {
+    git("init", "-q", "-b", "Feat/Login");
+    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q", "--allow-empty", "-m", "a");
+    assert.equal(briefBranch(tmp), "Feat/Login");
+    assert.equal(briefBranch(path.join(tmp, "missing")), "");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test("autoBriefKey matches the server's auto_brief_key", () => {
@@ -367,7 +712,7 @@ function fakeToken() {
   return `${b64({ alg: "none" })}.${b64({ org: "o", namespaces: ["coding"], sub: "t" })}.sig`;
 }
 
-async function withServer(status, fn) {
+async function withServer(status, fn, response = { brief_key: "auto/x/main", revision: 1, changed: true }) {
   const posts = [];
   const server = http.createServer((req, res) => {
     let body = "";
@@ -377,9 +722,7 @@ async function withServer(status, fn) {
     req.on("end", () => {
       posts.push({ url: req.url, body: body ? JSON.parse(body) : null });
       res.writeHead(status, { "content-type": "application/json" });
-      res.end(
-        JSON.stringify(status === 200 ? { brief_key: "auto/x/main", revision: 1, changed: true } : { error: "x" }),
-      );
+      res.end(JSON.stringify(status === 200 ? response : { error: "x" }));
     });
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
@@ -389,6 +732,160 @@ async function withServer(status, fn) {
     server.close();
   }
 }
+
+test("handoff restore uses the link's namespace and pinned snapshot on both plugins", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "loom-handoff-"));
+  const exec = promisify(execFile);
+  const commit = "a".repeat(40);
+  const snapshot = `9007199254740997.${"e".repeat(64)}`;
+  const key = "~alice~handoff/feat+x";
+  try {
+    await withServer(
+      200,
+      async (url, posts) => {
+        const params = new URLSearchParams({
+          org: "o",
+          namespace: "team",
+          brief: key,
+          revision: "1",
+          snapshot,
+          commit,
+        });
+        const link = `${url}/conversations?${params}`;
+        const opts = {
+          cwd: tmp,
+          env: hostEnv({ ...process.env, LOOM_BASE_URL: url, LOOM_API_KEY: fakeToken(), LOOM_NAMESPACE: "coding" }),
+        };
+        for (const plugin of ["claude-code-plugin", "codex-plugin"]) {
+          const bin = path.join(here, "../..", plugin, "bin/loom-brief.mjs");
+          const { stdout } = await exec(process.execPath, [bin, "get", "--handoff", link], opts);
+          assert.match(stdout, /<loom-recalled-data id=/);
+          assert.match(stdout, /Last recorded verification/);
+          assert.match(stdout, /which this checkout does not have/);
+          await assert.rejects(
+            exec(process.execPath, [bin, "get", "--handoff", link.replace("127.0.0.1", "localhost")], opts),
+          );
+        }
+        assert.equal(posts.length, 2);
+        for (const { url: route, body } of posts) {
+          assert.equal(route, "/v1/session.brief_get");
+          assert.deepEqual(
+            {
+              namespace: body.namespace,
+              key: body.brief_key,
+              revision: body.revision,
+              snapshot: body.snapshot_id,
+              full: body.full,
+            },
+            { namespace: "team", key, revision: 1, snapshot, full: false },
+          );
+        }
+      },
+      {
+        found: true,
+        brief_key: "handoff/feat+x",
+        revision: 1,
+        snapshot_id: snapshot,
+        snapshot_key: key,
+        head_sha: commit,
+        rendered: "Last recorded verification: pytest passed",
+      },
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+const HELPER = path.join(here, "..", "bin", "loom-brief.mjs");
+
+/** Run the helper with `args` in `dir` under `env`; resolves once it exits. */
+function runHelper(args, dir, env, stdin = "") {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [HELPER, ...args], { cwd: dir, env, stdio: ["pipe", "ignore", "ignore"] });
+    child.on("exit", resolve);
+    child.stdin.end(stdin);
+  });
+}
+
+/** The brief keys the helper's `get` and `save` sent from a fresh home that `setup(home)` prepares. */
+async function helperKeys(extraEnv, setup = () => {}) {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "loom-brief-helper-")));
+  try {
+    setup(home);
+    return await withServer(200, async (url, posts) => {
+      const env = hostEnv({
+        PATH: process.env.PATH,
+        HOME: home,
+        TMPDIR: home,
+        LOOM_BASE_URL: url,
+        LOOM_API_KEY: fakeToken(),
+        LOOM_NAMESPACE: "coding",
+        LOOM_PROJECT_NAME: "x",
+        LOOM_AUTO_SIGNUP: "off",
+        ...extraEnv,
+      });
+      await runHelper(["get"], home, env);
+      await runHelper(["save"], home, env, "{}");
+      return posts.map((p) => [p.url, p.body.brief_key]);
+    });
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+}
+
+test("the helper honours LOOM_SESSION_BRIEF_KEY", async () => {
+  assert.deepEqual(await helperKeys({ LOOM_SESSION_BRIEF_KEY: "handoff/x" }), [
+    ["/v1/session.brief_get", "handoff/x"],
+    ["/v1/session.brief_save", "handoff/x"],
+  ]);
+  // Without it, outside a repository: the auto key of no branch.
+  assert.deepEqual(await helperKeys({}), [
+    ["/v1/session.brief_get", "auto/x/detached"],
+    ["/v1/session.brief_save", "auto/x/detached"],
+  ]);
+});
+
+test("the helper saves to the session's workstream", async () => {
+  // The helper finds its session through the context file SessionStart
+  // publishes for the client process: here, this test's process.
+  const keys = await helperKeys({}, (home) => {
+    const work = { name: "ledger-move", org: "o", namespace: "coding", at_ms: 1 };
+    writeDurable(durablePath("sessions", "s-work", { env: { HOME: home } }), {
+      ...newRecord({ session_id: "s-work" }, 1, "claude-code"),
+      work,
+    });
+    const client = processIdentity(process.pid);
+    const published = withEnv({ HOME: home, USERPROFILE: home }, () =>
+      publishProject({ cwd: home, session_id: "s-work" }, { client, tmp: home }),
+    );
+    assert.ok(published);
+  });
+  assert.deepEqual(keys, [
+    ["/v1/session.brief_get", "work/ledger-move"],
+    ["/v1/session.brief_save", "work/ledger-move"],
+  ]);
+});
+
+test("checkout observations distinguish local changes from commits known to a remote ref", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "loom-handoff-git-"));
+  const git = (...args) =>
+    execFileSync("git", args, { cwd: tmp, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  try {
+    git("init");
+    fs.writeFileSync(path.join(tmp, "tracked"), "initial");
+    git("add", "tracked");
+    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "initial");
+    const head = git("rev-parse", "HEAD");
+    assert.deepEqual(briefCheckout(tmp, head), { dirty: false, head_in_remote_refs: false });
+    git("update-ref", "refs/remotes/origin/test", head);
+    git("config", "status.showUntrackedFiles", "no");
+    fs.writeFileSync(path.join(tmp, "untracked"), "local");
+    assert.deepEqual(briefCheckout(tmp, head), { dirty: true, head_in_remote_refs: true });
+    assert.deepEqual(briefCheckout(path.join(tmp, "missing"), head), { dirty: null, head_in_remote_refs: null });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
 
 function runHook(env, payload) {
   return new Promise((resolve) => {
@@ -409,7 +906,8 @@ async function until(pred, ms = 8000) {
 
 for (const [label, status] of [
   ["lands and keeps the cursor", 200],
-  ["fails and restores the cursor", 500],
+  ["is refused and restores the cursor", 422],
+  ["gets an answer that may have kept it and keeps the cursor", 502],
 ]) {
   test(`the hook's save ${label}`, async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "loom-brief-test-"));
@@ -436,8 +934,8 @@ for (const [label, status] of [
       const size = String(fs.statSync(transcript).size);
       assert.equal(save.event_cursor, size);
       assert.equal(save.events.length, 13);
-      const cp = cursorPath(sessionId, tmp);
-      const want = status === 200 ? size : "0";
+      const cp = briefCursorPath(sessionId, { tmp });
+      const want = status === 422 ? "0" : size;
       assert.ok(
         await until(() => {
           try {
@@ -478,9 +976,51 @@ test("with recording off the hook sends nothing and moves past the window", asyn
     await runHook(env, { session_id: "s-rec", transcript_path: transcript, cwd: tmp });
     await new Promise((r) => setTimeout(r, 400));
     assert.equal(posts.filter((p) => p.url === "/v1/session.brief_save").length, 0);
-    assert.equal(fs.readFileSync(cursorPath("s-rec", tmp), "utf8").trim(), String(fs.statSync(transcript).size));
+    assert.equal(
+      fs.readFileSync(briefCursorPath("s-rec", { tmp }), "utf8").trim(),
+      String(fs.statSync(transcript).size),
+    );
   });
   fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+/** A brief hook run on `rows` in a fresh home; the posts it made, its cursor and the transcript. */
+async function briefRun(rows) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "loom-brief-off-"));
+  const transcript = path.join(tmp, "t.jsonl");
+  fs.writeFileSync(transcript, rows.map((o) => JSON.stringify(o)).join("\n") + "\n");
+  try {
+    return await withServer(200, async (url, posts) => {
+      const env = hostEnv({ ...process.env, TMPDIR: tmp, LOOM_BASE_URL: url, LOOM_API_KEY: fakeToken(), HOME: tmp });
+      await runHook(env, { session_id: "s-off", transcript_path: transcript, cwd: tmp });
+      await until(() => posts.some((p) => p.url === "/v1/session.brief_save"), 1500);
+      const record = readDurable(durablePath("sessions", "s-off", { env: { HOME: tmp } }));
+      return { posts, cursor: fs.readFileSync(briefCursorPath("s-off", { tmp }), "utf8").trim(), record, transcript };
+    });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+const said = (ms, role, text) =>
+  role === "user"
+    ? { type: "user", timestamp: new Date(ms).toISOString(), message: { role, content: text } }
+    : { type: "assistant", timestamp: new Date(ms).toISOString(), message: { content: [{ type: "text", text }] } };
+
+test("a brief leaves out every switch row, and passes over an off-record line the prompt hook did not see", async () => {
+  const t0 = Date.parse("2026-09-26T09:00:00Z");
+  const kept = await briefRun([...claude, said(t0, "user", "loom: help"), said(t0 + 1000, "user", "Fix the parser.")]);
+  const save = kept.posts.find((p) => p.url === "/v1/session.brief_save").body;
+  assert.ok(save.events.some((e) => e.text === "Fix the parser."));
+  assert.ok(!JSON.stringify(save.events).includes("loom: help"));
+  const off = await briefRun([
+    ...claude,
+    said(t0, "user", "loom: off-record\nOFF-SECRET"),
+    said(t0 + 1000, "assistant", "OFF-SECRET reply"),
+  ]);
+  assert.deepEqual(off.posts, [], "the window touches the line's span: no brief");
+  assert.notEqual(off.cursor, "0", "and the cursor moves past it");
+  assert.deepEqual(off.record.value.spans, [[t0, null]], "the line is kept as a span");
 });
 
 test("the list is numbered so the person can pick; a small number selects from it", () => {
@@ -568,4 +1108,27 @@ test("a brief carries no secret from a prompt, a command or an error", () => {
   const body = JSON.stringify(briefBody({ org: "o", namespace: "n", agent: "a" }, { sessionId: "s", events }));
   assert.ok(events.length >= 3, JSON.stringify(events));
   assert.ok(!body.includes(secret.slice(4)), body);
+});
+
+test("spokenAge says an age in the unit it reads best in, singular at 1", () => {
+  const MIN = 60_000;
+  const HOUR = 60 * MIN;
+  const DAY = 24 * HOUR;
+  for (const [ms, words] of [
+    [Number.NaN, "1 minute"],
+    [-5000, "1 minute"],
+    [89_999, "1 minute"],
+    [90_000, "2 minutes"],
+    [25 * MIN, "25 minutes"],
+    [HOUR, "1 hour"],
+    [35 * HOUR, "35 hours"],
+    [36 * HOUR, "2 days"],
+    [13 * DAY, "13 days"],
+    [14 * DAY, "2 weeks"],
+    [59 * DAY, "8 weeks"],
+    [60 * DAY, "2 months"],
+    [365 * DAY, "12 months"],
+  ]) {
+    assert.equal(spokenAge(ms), words, String(ms));
+  }
 });

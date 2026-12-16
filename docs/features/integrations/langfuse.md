@@ -42,8 +42,10 @@ and, under `scores` and `retrieval_judge`, how many scores were posted, failed o
 ## Traces
 
 Loom attaches a second span processor beside the ClickHouse exporter and forwards the
-OpenTelemetry span tree to Langfuse's OTLP endpoint. The trace carries the real nesting
-(the HTTP span, the handler, each generation), the session id and per-generation cost.
+OpenTelemetry span tree to Langfuse's OTLP endpoint. Each Loom call is its own trace,
+rooted at its call span (`loom.http` or `mcp.tool`), with the handler's spans and each
+generation beneath it, the session id and per-generation cost; see
+[Loom call observations](../../operations/monitoring.md#loom-call-observations).
 A chat call is a `GENERATION` observation and an embedding call that reached the provider
 is an `EMBEDDING`; an embedding served from Loom's own cache is a plain span. Every span
 a request opens once its caller is resolved carries the request's user id, session id,
@@ -52,6 +54,12 @@ observation rather than from the trace root. These keys reach ClickStack's spans
 Each search stage (`search.<stage>`) is a `retriever` observation, one of the types
 Langfuse's agent-graph view is drawn from. With OTel disabled (`LOOM_OTEL_ENABLED=false`)
 no traces reach Langfuse.
+
+Successful code calls add numeric source-body, elision and linked-lesson counts as
+`loom.response.code.*` span attributes. These are the same counts as the ledger's
+`out_*` fields; [telemetry](../observability/telemetry.md#the-ledger) defines them.
+They capture no source or lesson text. They describe the handler's result, not the
+calling agent's model turns, tool decisions or successful use of that context.
 
 | Setting                                                                       | Default                                             | Effect                                                                                                   |
 | ----------------------------------------------------------------------------- | --------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |

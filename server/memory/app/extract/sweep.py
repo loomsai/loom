@@ -24,6 +24,7 @@ from server.memory.app.extract.models import ExtractedFact, ExtractionError
 from server.memory.app.extract.parse import _parse_fact_list
 from server.memory.app.extract.turns import _format_indexed_turns
 from server.memory.domain.extraction_policy import with_policy
+from server.observability import degradations
 from server.observability.genai import generation_attrs, llm_stage
 from server.settings import settings
 
@@ -45,14 +46,16 @@ the same attribute.
 """
 
 
-def slim_sweep_system_prompt(system_prompt: str) -> str:
+def slim_sweep_system_prompt(system_prompt: str, types_block: str) -> str:
     """The sweep's own system prompt. The full
     extraction prompt is ~86k characters, three quarters of it worked
     examples for the FIRST reading; re-sending it would make every sweep call
     ~45k input tokens. The
     second reading needs the role, the output schema (taken verbatim from
-    the live prompt so the two never drift) and the sweep addendum. Falls
-    back to the full prompt when the schema header is not found. Pure."""
+    the live prompt so the two never drift), the sweep addendum and the
+    namespace's entity types block (`entity_types_block`, "" without types).
+    Falls back to the full prompt, which already holds the block, when the
+    schema header is not found. Pure."""
     i = system_prompt.find("OUTPUT SCHEMA")
     if i < 0:
         return system_prompt + _COVERAGE_SWEEP_ADDENDUM
@@ -61,7 +64,7 @@ def slim_sweep_system_prompt(system_prompt: str) -> str:
     start = system_prompt.rfind("\n", 0, start) + 1 if start > 0 else 0
     j = system_prompt.find("EXAMPLE", i)
     schema = system_prompt[start : j if j > 0 else len(system_prompt)].rstrip()
-    return _SLIM_SWEEP_ROLE + schema + _COVERAGE_SWEEP_ADDENDUM
+    return _SLIM_SWEEP_ROLE + schema + _COVERAGE_SWEEP_ADDENDUM + types_block
 
 
 _COVERAGE_SWEEP_ADDENDUM = (
@@ -222,6 +225,7 @@ async def _coverage_sweep(
     *,
     base_prompt: str,
     operator_policy: str,
+    types_block: str,
     observation_date: str | None,
     last_messages: list[dict[str, object]] | None,
     max_tokens: int,
@@ -259,7 +263,7 @@ async def _coverage_sweep(
     batch_items = int(settings.memory_extract_coverage_sweep_batch_items)
     groups = sweep_batches(idxs, sent_map, batch_items)
     client = client if client is not None else get_llm_client()
-    system = with_policy(slim_sweep_system_prompt(base_prompt), operator_policy)
+    system = with_policy(slim_sweep_system_prompt(base_prompt, types_block), operator_policy)
     sem = asyncio.Semaphore(4)
 
     async def _one(g_idxs: list[int], g_sents: dict[int, list[str]]) -> LLMResult | None:
@@ -283,6 +287,7 @@ async def _coverage_sweep(
         except customer.HOLDS:
             raise  # a held call is not a provider failure: the extract waits
         except Exception as e:  # noqa: BLE001 — the first pass's facts stand
+            degradations.partial("memory.set_from_messages", "coverage_sweep_dropped", e)
             log.warning("coverage sweep call failed (non-fatal): %s", e)
             return None
 

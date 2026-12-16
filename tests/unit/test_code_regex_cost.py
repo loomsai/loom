@@ -3,21 +3,23 @@ costs time linear in the text.
 
 Each compiled pattern in `server/code/domain/extract` and `server/code/app/index` is
 searched (`finditer`, `search`, `match`) over adversarial texts a repository can commit:
-blank lines, whitespace runs, every opener the pattern names with no closer, unclosed
-comments and templates, and each keyword the pattern spells repeated. At N and 4N
-characters the 4N search must take under 8 times the N one (a quadratic one takes 16)
-and under an absolute bound. Composite texts, a prefix the pattern spells, a run of spaces
-or of one keyword with an opener, and a closing character, catch the patterns whose
-optional parts split one run every way or that search on from each keyword. A pattern
-only ever used with `fullmatch` is anchored with `\\A`, so the searches here cost what
-its use does. The lanes' own walks over a file (`lane_walks.py`) are judged by their growth
-from N to 4N alone, with the cyclic collector off, each in a child process with a deadline.
-A class guard runs every registered lane parser over generated shapes with the collector
-off, in a child process with a deadline and a memory limit; `KNOWN_SLOW` lists the shapes
-still to fix."""
+blank lines, whitespace runs, every opener the pattern names with no closer, alone and
+repeated one per line, unclosed comments and templates, and each keyword the pattern
+spells repeated. At N and 4N characters the 4N search must take under 8 times the N one
+(a quadratic one takes 16) and under an absolute bound. Composite texts, a prefix the
+pattern spells, a run of spaces or of one keyword with an opener, and a closing
+character, catch the patterns whose optional parts split one run every way or that
+search on from each keyword. A pattern only ever used with `fullmatch` is anchored with
+`\\A`, so the searches here cost what its use does. The lanes' own walks over a file
+(`lane_walks.py`) are judged by their growth from N to 4N alone (those `BOUNDED_WALKS`
+names by their time at 4N too), with the cyclic collector off, each in a child process
+with a deadline. A class guard runs every registered lane parser over generated shapes
+with the collector off, in a child process with a deadline and a memory limit;
+`KNOWN_SLOW` lists the shapes still to fix."""
 
 from __future__ import annotations
 
+import functools
 import importlib
 import itertools
 import json
@@ -32,7 +34,8 @@ from collections.abc import Callable
 
 import pytest
 
-from tests.unit.lane_walks import BOUND_S, LANE_FLOOR_S, RATIO, WALKS
+from tests.unit.code_fixtures import middle
+from tests.unit.lane_walks import BOUND_S, BOUNDED_WALKS, LANE_FLOOR_S, RATIO, WALKS, lane_over
 
 _PACKAGES = ("server.code.domain.extract", "server.code.app.index")
 _N = 50_000
@@ -141,7 +144,7 @@ def _units(p: re.Pattern) -> list[str]:
     for w in words:
         out += [w + " ", w + "\n", w + "(", w + " {", w + "=[", w]
     for o in _openers(p):
-        out += [o, o + "a", o + "a(", o + "a ", o + " ", "a" + o]
+        out += [o, o + "a", o + "a(", o + "a ", o + " ", "a" + o, o + " (\n"]
     return list(dict.fromkeys(out))
 
 
@@ -159,6 +162,12 @@ def _cost(p: re.Pattern, text: str | bytes) -> float:
     return time.process_time() - t0
 
 
+def _over(small: float, big: float, floor: float = _FLOOR_S / 10) -> bool:
+    """Whether `big`, the time at 4 times `small`'s size, grows over linear: over the
+    bound, or over `floor` (10 ms for a composite text) and over 8 times `small`."""
+    return big > BOUND_S or (big > floor and big > RATIO * small)
+
+
 _ALL = _patterns()
 
 
@@ -167,26 +176,58 @@ def test_the_scan_finds_the_patterns() -> None:
     assert len(_ALL) > 300
     assert "server.code.domain.extract.ts_reexports._IMPORT_RE" in names
     assert "server.code.app.index.sql_names._STATED_CLASS_RE" in names
+    # the client bindings are compiled once, a file's names kept after the match
+    assert {
+        f"server.code.domain.extract.idl_keys.{n}"
+        for n in ("_TS_CLIENT_RE", "_PY_STUB_RE", "_PY_THRIFT_CLIENT_RE", "_GO_CLIENT_RE")
+    } <= names
 
 
 @pytest.mark.parametrize("name,pattern", _ALL, ids=[n for n, _ in _ALL])
 def test_a_pattern_costs_linear_time(name: str, pattern: re.Pattern) -> None:
     as_bytes = isinstance(pattern.pattern, bytes)
+    over = functools.partial(_over, floor=_FLOOR_S)
     slow = []
     for unit in _units(pattern):
-        small = _cost(pattern, _text(unit, _N, as_bytes))
+
+        def cost(n: int, unit: str = unit) -> float:
+            return _cost(pattern, _text(unit, n, as_bytes))
+
+        small = cost(_N)
         if small > BOUND_S:
             slow.append((unit, small, None))
             continue
-        big = _cost(pattern, _text(unit, 4 * _N, as_bytes))
-        if big > BOUND_S or (big > _FLOOR_S and big > RATIO * small):
-            # Timers jitter on a loaded host: the best of three runs of each counts.
-            for _ in range(2):
-                small = min(small, _cost(pattern, _text(unit, _N, as_bytes)))
-                big = min(big, _cost(pattern, _text(unit, 4 * _N, as_bytes)))
-            if big > BOUND_S or (big > _FLOOR_S and big > RATIO * small):
+        pairs = [(small, cost(4 * _N))]
+        if over(*pairs[0]):
+            # Timers jitter on a loaded host: two more pairs, and `middle` reads one.
+            pairs += [(cost(_N), cost(4 * _N)) for _ in range(2)]
+            small, big = middle(pairs, over)
+            if over(small, big):
                 slow.append((unit, round(small, 3), round(big, 3)))
     assert not slow, f"{name}: (unit, N s, 4N s) {slow}"
+
+
+def test_the_pattern_judge_reads_pairs_timed_back_to_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def passes(times: list[float]) -> bool:
+        """Whether a pattern passes when its runs, N then 4N in turn, take `times`."""
+        runs = iter(times)
+        monkeypatch.setitem(globals(), "_units", lambda p: ["a"])
+        monkeypatch.setitem(globals(), "_cost", lambda p, text: next(runs))
+        try:
+            test_a_pattern_costs_linear_time("p", re.compile("a"))
+        except AssertionError:
+            return False
+        return next(runs, None) is None  # every run was asked for
+
+    assert passes([0.05, 0.2])  # a pair under 8 times is not timed again
+    assert passes([0.01, 0.09])  # nor one under 0.1 s at 4N
+    # one N run twice as fast as the two after it: its pair reads 9 times, the others 4.5
+    assert passes([0.05, 0.45, 0.1, 0.45, 0.1, 0.45])
+    assert not passes([0.05, 0.8, 0.1, 1.6, 0.05, 0.8])  # 16 times on every pair
+    assert not passes([0.05, 0.8, 0.15, 0.8, 0.05, 0.8])  # and with one N run 3 times as slow
+    assert not passes([2.5])  # over the bound at N: 4N is not timed
 
 
 # A run after a prefix the pattern spells: a pattern that splits a run of spaces k ways
@@ -213,12 +254,6 @@ def _composites(p: re.Pattern) -> list[tuple[str, str, str]]:
     units += [o + "a" for o in openers] + [o + "1(" for o in openers]  # `1` names no call
     keyed = [(o + "{", w + ":'a',", "b") for o in openers for w in words]
     return shapes + keyed + [(" ".join(words) + " a ", unit, "b") for unit in units]
-
-
-def _over(small: float, big: float) -> bool:
-    """Whether `big`, the time at 4 times `small`'s size, grows over linear: over the
-    bound, or over 10 ms and over 8 times `small`."""
-    return big > BOUND_S or (big > _FLOOR_S / 10 and big > RATIO * small)
 
 
 def _slow(cost: Callable[[int], float]) -> tuple[int, float, float] | None:
@@ -286,6 +321,7 @@ def test_a_run_after_a_prefix_costs_linear_time(name: str, pattern: re.Pattern) 
 # growth from N to 4N is judged, since a linear walk at 4N takes seconds on a slow
 # runner: a walk whose quadratic part at N is over half its linear part grows more
 # than 8 times, and a purely quadratic one grows 16 times or runs into the deadline.
+# The exception is a walk `BOUNDED_WALKS` names, held under BOUND_S at 4N too.
 _WALK_DEADLINE_S = 60
 
 
@@ -294,7 +330,8 @@ import faulthandler, json, sys
 faulthandler.dump_traceback_later({_WALK_DEADLINE_S}, exit=True)
 from tests.unit.lane_walks import walk_cost
 samples = []
-print(json.dumps({{"costs": walk_cost(sys.argv[1], diagnostics=samples), "samples": samples}}))
+costs = walk_cost(sys.argv[1], floor={_FLOOR_S}, diagnostics=samples)
+print(json.dumps({{"costs": costs, "samples": samples}}))
 """
 
 
@@ -310,9 +347,14 @@ def test_a_lane_walk_costs_linear_time(name: str) -> None:
     assert done.returncode == 0, done.stderr[-4000:]
     packet = json.loads(done.stdout)
     small, big = packet["costs"]
-    assert big < _FLOOR_S or big < RATIO * small, json.dumps(
-        {"name": name, **packet}, sort_keys=True
-    )
+    report = json.dumps({"name": name, **packet}, sort_keys=True)
+    assert big < _FLOOR_S or big < RATIO * small, report
+    assert name not in BOUNDED_WALKS or big < BOUND_S, report
+
+
+def test_every_bounded_walk_is_a_walk() -> None:
+    # a renamed walk would otherwise drop its absolute bound without a failure
+    assert BOUNDED_WALKS <= {w[0] for w in WALKS}
 
 
 # The class guard: every lane parser in the ingest's registry, over generated shapes (runs
@@ -332,11 +374,6 @@ print(json.dumps({{"timed": timed, "diagnostics": diagnostics}}))
 """
 
 
-def _lane_over(small: float, big: float) -> bool:
-    """Whether a shape grows over linear from `small` to `big`, at 4 times the size."""
-    return big > BOUND_S or (big > LANE_FLOOR_S and big > RATIO * small)
-
-
 def test_judged_step_tells_a_cache_step_from_growth_over_linear() -> None:
     from tests.unit.lane_walks import judged_step
 
@@ -353,7 +390,7 @@ def test_judged_step_tells_a_cache_step_from_growth_over_linear() -> None:
             return t, n, how != "other", how != "stopped"
 
         got = judged_step(cost, 1, listed)
-        return got and (got[0], _lane_over(got[1], got[2]))
+        return got and (got[0], lane_over(got[1], got[2]))
 
     def quadratic(*at_16n: Run) -> dict[int, list[Run]]:
         return {1: [0.01], 4: [0.12], 16: list(at_16n) or [1.9]}  # 12 times, then 16
@@ -363,7 +400,8 @@ def test_judged_step_tells_a_cache_step_from_growth_over_linear() -> None:
     assert judged({1: [(0.01, "stopped")], 4: [0.04]}) == ("N", False)
     assert judged({1: [0.01], 4: [(0.1, "stopped")], 16: [0.4]}) == ("4N", False)
     assert judged({1: [0.01], 4: [0.1], 16: [0.4]}) == ("4N", False)  # 10 times once, then 4
-    assert judged({1: [0.01], 4: [0.1], 16: [0.9, 0.4]}) == ("4N", False)  # 16N best of 3
+    # 9 times once, then 4 on the two pairs after
+    assert judged({1: [0.01], 4: [0.1], 16: [0.9, 0.4]}) == ("4N", False)
     assert judged(quadratic()) == ("4N", True)
     # the bytes parsed come from the two sizes judged (the fake parses n bytes at n)
     got = judged_step(lambda n: ({1: 0.01, 4: 0.12, 16: 1.9}[n], n, True, True), 1, False)
@@ -381,14 +419,44 @@ def test_judged_step_tells_a_cache_step_from_growth_over_linear() -> None:
     assert judged({1: [0.004], 4: [0.045]}) == ("N", False)  # under 50 ms at 4N: not at 16N
     assert judged({1: [1.5]}) == ("N", True)  # over 1 s at N: 4N is not timed
     assert judged({1: [(0.01, "other")]}) is None
+    # One N run about twice as fast as the two after it, as timed on a runner: the first
+    # pair reads 8 to 10 times, the other two under 5.
+    for fast_n in (
+        {1: [0.047, 0.086, 0.087], 4: [0.397, 0.396, 0.398]},
+        {1: [0.058, 0.113, 0.106], 4: [0.498, 0.486, 0.492]},
+        {1: [0.033, 0.065, 0.076], 4: [0.338, 0.319, 0.365]},
+        {1: [0.011, 0.019, 0.019], 4: [0.091, 0.091, 0.100], 16: [(0.001, "stopped")]},
+    ):
+        assert judged(fast_n) == ("N", False)
+    # the step from 4N to 16N likewise: the 4N runs timed next to the later 16N ones count
+    fast_4n = {1: [0.01], 4: [0.1, 0.1, 0.1, 0.2], 16: [0.9, 0.85]}
+    assert judged(fast_4n) == ("4N", False)
+    # quadratic growth is 16 times on every pair, whichever run was fast
+    assert judged({1: [0.01, 0.02, 0.02], 4: [0.32, 0.33, 0.34]}) == ("N", True)
+    assert judged({1: [0.01], 4: [0.12, 0.12, 0.12, 0.24], 16: [1.9, 3.8]}) == ("4N", True)
+    # one pair whose N run was 3 times as slow does not hide a quadratic step; two do
+    assert judged({1: [0.02, 0.06, 0.02], 4: [0.32]}) == ("N", True)
+    assert judged({1: [0.02, 0.06, 0.06], 4: [0.32]}) == ("N", False)
+    # A pair is over by the class guard's whole test, not by its growth alone. One under
+    # 50 ms at 4N is not over, though it grew most: two of the three are not.
+    assert judged({1: [0.007, 0.003, 0.015], 4: [0.060, 0.045, 0.060]}) == ("N", False)
+    # And one over 2 s at 16N is over, though it grew least: two of the three are.
+    spiked = {1: [0.01], 4: [0.12, 0.12, 0.12, 0.12, 0.4], 16: [1.0, 0.95, 2.1]}
+    assert judged(spiked) == ("4N", True)
     sizes: list[int] = []
+    times = {1: 0.01, 4: 0.1, 16: 0.4}
 
     def counted(n: int) -> tuple[float, int, bool, bool]:
         sizes.append(n)
-        return {1: 0.01, 4: 0.1, 16: 0.4}[n], n, True, True
+        return times[n], n, True, True
 
     judged_step(counted, 1, False)
-    assert sizes.count(16) == 1  # a 16N run that looks linear is timed once
+    # each pair back to back; a 16N run that looks linear is timed once
+    assert sizes == [1, 4, 1, 4, 1, 4, 16]
+    sizes.clear()
+    times.update({4: 0.12, 16: 1.9})
+    judged_step(counted, 1, False)
+    assert sizes == [1, 4, 1, 4, 1, 4, 16, 4, 16, 4, 16]
 
 
 def test_a_lane_parse_that_fails_is_not_finished(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -507,7 +575,7 @@ def test_a_registered_lane_costs_linear_time(lang: str) -> None:
     assert len(timed) >= len(SHAPES) // 2 and set(known) <= {t[0] for t in timed}, lang
     slow, linear, reparsed = {}, set(), {}
     for shape, step, small, big, parsed_small, parsed_big in timed:
-        if _lane_over(small, big):
+        if lane_over(small, big):
             slow[shape] = (step, round(small, 3), round(big, 3))
         if big < LANE_FLOOR_S and big < 4 * small:
             linear.add(shape)

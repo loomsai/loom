@@ -12,14 +12,26 @@ import time
 from typing import Any
 
 from server.code.domain.extract.lang_reference import UNEMBEDDED_BY_DESIGN
+from server.code.domain.extract.lang_text import LANE_EXTENSIONS, TEXT_LANG, TEXT_SOURCE_LANGUAGES
 from server.code.domain.index.state import IndexState, StateEntry
 from server.code.store.index.base import CodeRepoBase
+from server.core.ttl_cache import TtlCache
+from server.core.vectors.code_tables import code_vector_table
+from server.settings import settings
 
 logger = logging.getLogger(__name__)
 
 
-# (org, ns) -> (state fingerprint, monotonic time, counts). See CodeRepo.table_counts.
-_COUNTS_CACHE: dict[tuple[str, str], tuple[str, float, dict[str, int]]] = {}
+def counts_kept_s() -> float:
+    """How long a namespace's counts are kept: the longer of the two max ages, since a
+    reader checks the one for the namespace's stage."""
+    return max(settings.code_status_building_counts_ttl_s, settings.code_status_steady_counts_ttl_s)
+
+
+# (org, ns) -> (state fingerprint, read at, counts). See CodeRepo.table_counts.
+_COUNTS_CACHE: TtlCache[tuple[str, str], tuple[str, float, dict[str, int]]] = TtlCache(
+    counts_kept_s, name="code.table_counts", maxsize=256
+)
 
 
 # Every compiler tier's watermark moves the symbol and edge
@@ -30,6 +42,7 @@ _FINGERPRINT_KEYS = (
     "scip_commit_py",
     "scip_commit_ts",
     "scip_commit_go",
+    "scip_commit_jvm",
     "pr_cursor",
 )
 
@@ -37,15 +50,23 @@ _FINGERPRINT_KEYS = (
 # The counts row's own fingerprint leaves pr_cursor out — the
 # PR-history cursor moves every few minutes and only code_pr_history's count
 # follows it, which the max-age ceiling covers; busting seven scans on it
-# would make every code.repos poll rescan the tables.
+# would make every code.repos poll rescan the tables. The JVM watermark joins
+# only once set (`counts_fingerprint`).
 _COUNTS_KEYS = ("git_head", "scip_commit", "scip_commit_py", "scip_commit_ts", "scip_commit_go")
+
+# The extensions whose text rows `coverage` counts: the source languages read as text, and
+# the lanes' own, whose rows from before their lane stay text until re-read.
+_TEXT_SOURCE_EXTS = sorted(set(TEXT_SOURCE_LANGUAGES) | set(LANE_EXTENSIONS))
+_MAX_TEXT_EXTS = 100  # not a setting: more distinct text-language extensions than the table names
+_EXT_RE = r"\.[^./]+$"  # a path's extension, as `lang_text._ext` reads it
 
 
 def parse_shared_coverage(
     row: StateEntry | None, fingerprint: str
-) -> tuple[dict[str, Any], dict[str, int] | None] | None:
-    """The published coverage when the row's
-    fingerprint is the caller's; None otherwise (missing, stale, unparsable)."""
+) -> tuple[dict[str, Any], dict[str, int]] | None:
+    """The published coverage and gap counts when the row's fingerprint is the
+    caller's; None otherwise (missing, stale, unparsable, or without its gap counts or its
+    text extensions, which a build before them did not publish)."""
     if not row or str(row.get("detail") or "") != fingerprint:
         return None
     try:
@@ -54,9 +75,20 @@ def parse_shared_coverage(
         return None
     if not isinstance(parsed, dict) or not isinstance(parsed.get("cov"), dict):
         return None
+    if "text_exts" not in parsed["cov"]:
+        return None
     gaps = parsed.get("gaps")
-    counts = {str(k): int(v) for k, v in gaps.items()} if isinstance(gaps, dict) else None
-    return parsed["cov"], counts
+    if not isinstance(gaps, dict):
+        return None
+    return parsed["cov"], {str(k): int(v) for k, v in gaps.items()}
+
+
+def _coverage_embedded(raw: str | None) -> int | None:
+    """The embedded chunks a published coverage row counts, None without a readable one."""
+    try:
+        return sum(int(c.get("embedded") or 0) for c in json.loads(raw or "")["cov"]["chunks"])
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return None
 
 
 def _json_time(o: Any) -> str:
@@ -67,8 +99,13 @@ def _json_time(o: Any) -> str:
 
 def counts_fingerprint(state: IndexState) -> str:
     """The watermarks whose move changes the code_* row counts (not the PR
-    cursor — see _COUNTS_KEYS)."""
-    return "|".join(str((state.get(k) or {}).get("value") or "") for k in _COUNTS_KEYS)
+    cursor — see _COUNTS_KEYS). `scip_commit_jvm` is appended only when set, so a
+    namespace without a JVM tier keeps the fingerprint of a build that has none,
+    and the builds of a rolling upgrade read each other's shared rows (rule 316)."""
+    parts = [str((state.get(k) or {}).get("value") or "") for k in _COUNTS_KEYS]
+    if jvm := (state.get("scip_commit_jvm") or {}).get("value"):
+        parts.append(str(jvm))
+    return "|".join(parts)
 
 
 def state_fingerprint(state: IndexState) -> str:
@@ -82,8 +119,8 @@ class StatusMixin(CodeRepoBase):
     """Coverage, row counts and index health."""
 
     async def refresh_coverage(
-        self, org: str, ns: str, *, fingerprint: str | None = None
-    ) -> tuple[dict[str, Any], dict[str, int] | None]:
+        self, org: str, ns: str, *, fingerprint: str | None = None, must_land: bool = False
+    ) -> tuple[dict[str, Any], dict[str, int] | None, Exception | None]:
         """Compute `coverage` and `coverage_gaps` once
         and publish them as the shared `coverage` state row (value = JSON,
         detail = counts fingerprint), the way `refresh_table_counts` publishes
@@ -91,15 +128,20 @@ class StatusMixin(CodeRepoBase):
         counts; a reader with no matching row calls it too, so the first cold
         open pays once for every process and colour. A cold computation reads
         about 1.2 GB and takes 4 s on a large repository; the row is a point
-        read."""
+        read. A failed gap read publishes nothing, so every process computes
+        again rather than serving no gaps until the counts move: the gap counts
+        answer None, with the failure third. `must_land`: a failed gap read or
+        write raises, for a caller that writes the counts only once this row has
+        landed."""
         if fingerprint is None:
             fingerprint = counts_fingerprint(await self.all_state(org, ns))
         cov = await self.coverage(org, ns)
-        gaps: dict[str, int] | None
         try:
             gaps = await self.coverage_gaps(org, ns)
-        except Exception:  # noqa: BLE001 — the gap queries are additive
-            gaps = None
+        except Exception as e:  # the gap queries are additive; nothing is published
+            if must_land:
+                raise
+            return cov, None, e
         try:
             await self.set_state(
                 org,
@@ -108,9 +150,10 @@ class StatusMixin(CodeRepoBase):
                 json.dumps({"cov": cov, "gaps": gaps}, default=_json_time),
                 detail=fingerprint,
             )
-        except Exception:  # noqa: BLE001 — the answer stands without the row
-            pass
-        return cov, gaps
+        except Exception:  # the answer stands without the row, unless it must land
+            if must_land:
+                raise
+        return cov, gaps, None
 
     async def coverage_gaps(self, org: str, ns: str) -> dict[str, int]:
         """Counts of what the index does not know (see CodeCoverageGaps).
@@ -202,18 +245,49 @@ class StatusMixin(CodeRepoBase):
             """,
             p,
         )
+        # A text file's extension rides the join (`lang_text._ext` lower-cases), so the
+        # scan that counts each language's symbols also names, on the text row of a tier,
+        # the extensions whose files hold its symbols: Scala's, once a JVM delta applied.
         symbols = await self._ch.query_all(
-            f"""
+            """
             SELECT f.lang AS lang, toString(s.tier) AS tier, count() AS symbols,
-                   max(s.created_at) AS last_at
+                   max(s.created_at) AS last_at, groupUniqArrayIf(f.ext, f.ext != '') AS exts
             FROM (
                 SELECT path, tier, created_at FROM loom.code_symbols FINAL
-                WHERE org = {{org:String}} AND namespace = {{ns:String}} AND tombstoned_at IS NULL
+                WHERE org = {org:String} AND namespace = {ns:String} AND tombstoned_at IS NULL
             ) AS s
-            LEFT JOIN ({live_files}) AS f ON f.path = s.path
+            LEFT JOIN (
+                SELECT path, lang,
+                       if(lang = {text_lang:String}, lower(extract(path, {ext_re:String})), '')
+                           AS ext
+                FROM loom.code_files FINAL
+                WHERE org = {org:String} AND namespace = {ns:String} AND tombstoned_at IS NULL
+            ) AS f ON f.path = s.path
             GROUP BY lang, tier
             """,
-            p,
+            {**p, "ext_re": _EXT_RE, "text_lang": TEXT_LANG},
+        )
+        # The source languages read as text, by extension (`lang_text._ext` lower-cases).
+        # The filter repeats the extension expression: a WHERE that names the `ext` alias
+        # would resolve to it ahead of any column, which `test_sql_alias_shadow` refuses.
+        text_exts = await self._ch.query_all(
+            """
+            SELECT lower(extract(path, {ext_re:String})) AS ext, count() AS files
+            FROM loom.code_files FINAL
+            WHERE org = {org:String} AND namespace = {ns:String} AND tombstoned_at IS NULL
+              AND lang = {text_lang:String}
+              AND lower(extract(path, {ext_re:String})) IN {exts:Array(String)}
+            GROUP BY ext
+            ORDER BY files DESC, ext
+            LIMIT {max_exts:UInt32}
+            """,
+            {
+                **p,
+                "ext_re": _EXT_RE,
+                "text_lang": TEXT_LANG,
+                "exts": _TEXT_SOURCE_EXTS,
+                "max_exts": _MAX_TEXT_EXTS,
+            },
         )
         edges = await self._ch.query_all(
             """
@@ -245,6 +319,7 @@ class StatusMixin(CodeRepoBase):
         )
         return {
             "files": files,
+            "text_exts": text_exts,
             "chunks": chunks,
             "symbols": symbols,
             "edges": edges,
@@ -274,6 +349,24 @@ class StatusMixin(CodeRepoBase):
             p,
         )
         return rows, int((total or {}).get("n") or 0)
+
+    async def published_chunks_behind(self, org: str, ns: str) -> bool:
+        """Whether the chunk figures readers serve trail the chunk table, as they do
+        when an embed backfill's last page landed in a process that died before it
+        republished, or when vectors landed between the coverage write and the
+        counts write. Each published row is compared when it exists, so a coverage
+        row published before its counts write failed still counts. False with no
+        row, or rows that match the table, such as the zeros a read writes for a
+        namespace with no chunks. Two point reads and one chunk aggregate."""
+        published = await self._shared_counts(org, ns)
+        embeddable, embedded = await self.chunk_embed_coverage(org, ns)
+        if published is not None and (
+            published.get("code_chunks_embeddable", 0),
+            published.get("code_chunks_embedded", 0),
+        ) != (embeddable, embedded):
+            return True
+        coverage = _coverage_embedded(await self.get_state_or_none(org, ns, "coverage"))
+        return coverage not in (None, embedded)
 
     async def recent_indexed_commits(
         self, org: str, ns: str, *, limit: int
@@ -345,7 +438,7 @@ class StatusMixin(CodeRepoBase):
             else await self._shared_counts(org, ns)
         )
         if shared is not None:
-            _COUNTS_CACHE[key] = (fingerprint, now, dict(shared))
+            _COUNTS_CACHE.put(key, (fingerprint, now, dict(shared)))
             return dict(shared)
         return await self.refresh_table_counts(org, ns, fingerprint=fingerprint)
 
@@ -374,15 +467,19 @@ class StatusMixin(CodeRepoBase):
             return None
         if not isinstance(parsed, dict) or not parsed:
             return None
-        return {str(k): int(v) for k, v in parsed.items()}
+        counts = {str(k): int(v) for k, v in parsed.items()}
+        # All zeros is a row written before the namespace held anything (a reader of a new
+        # index); nothing republishes it for a namespace no writer moves.
+        return counts if any(counts.values()) else None
 
     async def refresh_table_counts(
-        self, org: str, ns: str, *, fingerprint: str | None = None
+        self, org: str, ns: str, *, fingerprint: str | None = None, must_land: bool = False
     ) -> dict[str, int]:
         """Run the seven FINAL scans once and publish the answer as the shared
         `table_counts` row (value = JSON counts, detail = fingerprint) so
         every other process reads a point. Called by the ingest pass after
-        it advanced a watermark, and by a reader that found no row."""
+        it advanced a watermark, and by a reader that found no row.
+        `must_land` as in `refresh_coverage`."""
         if fingerprint is None:
             fingerprint = counts_fingerprint(await self.all_state(org, ns))
         out: dict[str, int] = {}
@@ -412,11 +509,11 @@ class StatusMixin(CodeRepoBase):
         out["code_chunks_embeddable"] = chunks["embeddable"]
         try:
             await self.set_state(org, ns, "table_counts", json.dumps(out), detail=fingerprint)
-        except Exception:  # noqa: BLE001 — the local answer is still good
+        except Exception:  # the local answer is still good, unless it must land
+            if must_land:
+                raise
             logger.debug("code table_counts: shared row not written for %s/%s", org, ns)
-        if len(_COUNTS_CACHE) > 256:
-            _COUNTS_CACHE.clear()
-        _COUNTS_CACHE[(org, ns)] = (fingerprint, time.monotonic(), dict(out))
+        _COUNTS_CACHE.put((org, ns), (fingerprint, time.monotonic(), dict(out)))
         return out
 
     async def _chunk_embed_row(self, org: str, ns: str) -> dict[str, int]:
@@ -446,3 +543,18 @@ class StatusMixin(CodeRepoBase):
         surfaces read the same numbers through `table_counts`."""
         row = await self._chunk_embed_row(org, ns)
         return row["embeddable"], row["embedded"]
+
+    async def has_embedded_chunk(self, org: str, ns: str, model: str) -> bool:
+        """Whether one live chunk carries a vector under `model`, read in the table that
+        label's rows live in (`code_vector_table`)."""
+        row = await self._ch.query_one(
+            f"""
+            SELECT 1 AS one FROM {code_vector_table(model)} FINAL
+            WHERE org = {{org:String}} AND namespace = {{ns:String}}
+              AND embedding_model = {{model:String}}
+              AND embedding_dim > 0 AND tombstoned_at IS NULL
+            LIMIT 1
+            """,
+            {"org": org, "ns": ns, "model": model},
+        )
+        return row is not None

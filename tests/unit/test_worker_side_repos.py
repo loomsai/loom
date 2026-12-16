@@ -60,6 +60,7 @@ async def test_find_embedding_stubs_filters_and_bounds_by_attempts() -> None:
         batch_size=100,
         max_attempts=5,
         ch=ch,
+        exclude_orgs=frozenset(),
     )
     sql, params = ch.query_all_calls[0]
     assert "embedding_dim = 0" in sql
@@ -78,7 +79,7 @@ async def test_find_unentitied_memories_filters_searchable_types() -> None:
     relies on argMax to read latest-version state per memory_key."""
     ch = StubCH()
     ch.query_all_returns.append([])
-    await memory_repo.find_unentitied_memories(batch_size=25, ch=ch)
+    await memory_repo.find_unentitied_memories(batch_size=25, ch=ch, exclude_orgs=frozenset())
     sql, _ = ch.query_all_calls[0]
     # Column reference is `m.entities` under the JOIN alias; the tombstoned
     # check is a separate HAVING clause — both signals must agree on
@@ -94,19 +95,35 @@ async def test_find_unentitied_memories_filters_searchable_types() -> None:
 
 
 @pytest.mark.asyncio
-async def test_verify_window_partition_alias_for_grouping() -> None:
+async def test_a_span_page_reads_in_sort_key_order_with_a_keyset_on_the_key() -> None:
     """audit_verifier groups break-detection by partition; the SELECT
-    must alias `toYYYYMM(ts) AS partition` so the worker reads it back."""
+    must alias `toYYYYMM(ts) AS partition` so the worker reads it back. A page reads
+    the span's ts range across every org, bounded on the sort key so the primary key
+    prunes, and keeps every row tied with its last."""
     ch = StubCH()
-    ch.query_all_returns.append([])
-    await audit_repo.verify_window(3600, ch=ch)
-    sql, _ = ch.query_all_calls[0]
-    assert "toYYYYMM(ts) AS partition" in sql
-    assert "ORDER BY ts, request_id, row_hash" in sql and "LIMIT {lim:UInt32}" in sql
+    await audit_repo.verify_page((3600, 7200), ch=ch)
+    await audit_repo.verify_page((3600, 7200), after=["o", "n", "e", 3_600_500, "r", "h"], ch=ch)
+    (first, p1), (keyset, p2) = ch.query_all_calls
+    for sql in (first, keyset):
+        assert "toYYYYMM(ts) AS partition" in sql
+        assert "ts >= fromUnixTimestamp64Milli({a:Int64}, 'UTC')" in sql
+        assert "ts < fromUnixTimestamp64Milli({b:Int64}, 'UTC')" in sql
+        assert "ORDER BY org, namespace, event_type, ts, request_id, row_hash" in sql
+        assert "LIMIT {lim:UInt32} WITH TIES" in sql
+        # No org list: every org of the span in one walk.
+        assert "org IN" not in sql and "DISTINCT" not in sql
+    assert "org =" not in first
+    assert (p1["a"], p1["b"]) == (3_600_000, 7_200_000)
+    assert "k_org" not in first
+    # The bound on the sort key, in the OR form the primary key prunes with.
+    assert "AND (org > {k_org:String} OR (org = {k_org:String} AND (namespace >" in keyset
+    assert "event_type = {k_et:String} AND ts >= fromUnixTimestamp64Milli({k_ts:Int64}" in keyset
+    assert "(org, namespace, event_type, ts, request_id, row_hash) > ({k_org:String}" in keyset
+    assert p2["k_ts"] == 3_600_500 and p2["k_hash"] == "h"
 
 
 # ----------------------------------------------------------------------
-# erasure ledger: stuck-saga scan + verify_window guard
+# erasure ledger: stuck-saga scan
 # ----------------------------------------------------------------------
 
 
@@ -140,7 +157,9 @@ async def test_find_embedding_stubs_is_two_phase_and_skips_final_when_empty() ->
     find an empty queue)."""
     ch = StubCH()
     ch.query_all_returns.append([])
-    rows = await memory_repo.find_embedding_stubs(batch_size=100, max_attempts=5, ch=ch)
+    rows = await memory_repo.find_embedding_stubs(
+        batch_size=100, max_attempts=5, ch=ch, exclude_orgs=frozenset()
+    )
     assert rows == []
     assert len(ch.query_all_calls) == 1
     sql, params = ch.query_all_calls[0]
@@ -168,7 +187,7 @@ async def test_find_embedding_stubs_prunes_the_final_read_to_candidate_keys() ->
     ch.query_all_returns.append([cand])  # phase 1b: confirmed on the newest version
     ch.query_all_returns.append([{**cand, "embedding_dim": 0, "version": 7}])  # phase 2
     rows = await memory_repo.find_embedding_stubs(
-        batch_size=50, max_attempts=3, ch=ch, org_filter="o"
+        batch_size=50, max_attempts=3, ch=ch, org_filter="o", exclude_orgs=frozenset()
     )
     assert len(rows) == 1 and rows[0]["version"] == 7
     assert len(ch.query_all_calls) == 3
@@ -204,7 +223,9 @@ async def test_find_embedding_stubs_stops_when_no_candidate_is_a_live_stub() -> 
     }
     ch.query_all_returns.append([cand])
     ch.query_all_returns.append([])  # newest version is not a stub
-    rows = await memory_repo.find_embedding_stubs(batch_size=50, max_attempts=3, ch=ch)
+    rows = await memory_repo.find_embedding_stubs(
+        batch_size=50, max_attempts=3, ch=ch, exclude_orgs=frozenset()
+    )
     assert rows == []
     assert len(ch.query_all_calls) == 2
 
@@ -281,7 +302,9 @@ async def test_a_large_stub_selection_binds_every_list_in_parameters_that_fit() 
         )
 
     ch = _KeyedCH([cell(i) for i in range(1600)])
-    rows = await memory_repo.find_embedding_stubs(batch_size=400, max_attempts=3, ch=ch)
+    rows = await memory_repo.find_embedding_stubs(
+        batch_size=400, max_attempts=3, ch=ch, exclude_orgs=frozenset()
+    )
     for _, params in ch.query_all_calls:
         for value in params.values():
             if isinstance(value, list):

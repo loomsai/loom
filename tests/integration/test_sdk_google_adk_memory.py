@@ -269,6 +269,10 @@ async def test_knowledge_is_shared_by_app_without_a_fact_deletion_id(agent) -> N
         found = await documents(user)
         assert found and found[0].id is None
         assert found[0].custom_metadata["source_uri"] == "guide"
+        # The hit's stale signal as served: guidance, and no code state for a section
+        # that names no code.
+        assert found[0].custom_metadata["use_guidance"]["next_step"]
+        assert "code_state" not in found[0].custom_metadata
 
 
 async def test_deleting_one_writers_search_hit_preserves_another_writer(agent) -> None:

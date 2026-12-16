@@ -46,6 +46,7 @@ from server.knowledge.api.models_knowledge import (
     KnowledgeDatasetGetInput,
     KnowledgeDatasetGetOutput,
 )
+from server.knowledge.app import copy_freshness, document_rules, source_claims
 from server.knowledge.domain import datasets as ds
 from server.knowledge.domain.extract.artifact import Artifact, Table
 from server.knowledge.store import datasets as datasets_repo
@@ -272,9 +273,13 @@ async def _samples(rows: list[dict[str, Any]], n: int) -> dict[str, list[dict[st
 async def handle_knowledge_dataset_get(
     input: KnowledgeDatasetGetInput,
 ) -> KnowledgeDatasetGetOutput:
+    # not served: the revision alone; datasets come from the artifact
     from server.core.ch import own_write_reads
     from server.knowledge.store import documents as documents_repo
 
+    # A withheld copy is not read: its datasets answer as an absent document's.
+    if await copy_freshness.hidden(input.org, input.namespace, input.source_uri):
+        return KnowledgeDatasetGetOutput(found=False)
     with own_write_reads():
         doc = await documents_repo.get_one(input.org, input.namespace, input.source_uri)
         if doc is None:
@@ -308,12 +313,15 @@ async def _table(row: dict[str, Any], fmt: str) -> Table:
 async def handle_knowledge_dataset_approve(
     input: KnowledgeDatasetApproveInput,
 ) -> KnowledgeDatasetApproveOutput:
+    # not served: the revision alone; datasets come from the artifact
     from server.core.ch import own_write_reads
     from server.knowledge.store import documents as documents_repo
     from server.memory.app.provenance import writer_actor
     from server.memory.domain.provenance import source_class_for
 
     org, ns, uri = input.org, input.namespace, input.source_uri
+    if await copy_freshness.hidden(org, ns, uri):  # not read: as an absent document
+        return KnowledgeDatasetApproveOutput(found=False)
     with own_write_reads():
         doc = await documents_repo.get_one(org, ns, uri)
         found = (
@@ -323,6 +331,15 @@ async def handle_knowledge_dataset_approve(
         )
         if doc is None or not found:
             return KnowledgeDatasetApproveOutput(found=False)
+        # An agent's approval on a protected document is refused (423).
+        await document_rules.judge(
+            "knowledge.dataset_approve",
+            org=org,
+            namespace=ns,
+            uri=uri,
+            actor=document_rules.review_actor(),
+            prior=doc,
+        )
         row = found[0]
         if str(row["snapshot_id"]) != input.snapshot_id:
             raise _no_longer_served(input.snapshot_id)
@@ -394,14 +411,14 @@ async def _switch(
     may have committed (sent, its answer lost). Once committed, the replaced snapshot's
     rows go, unless the projection into loom.datasets failed: that table still names
     them."""
-    from server.knowledge.app.ingest_run import claim_source
+    # not served: the revision alone; datasets come from the artifact
     from server.knowledge.store import documents as documents_repo
 
     org, ns, uri = input.org, input.namespace, input.source_uri
     sent = False
     projected = True  # the ClickHouse-alone write raises on failure, before this matters
     try:
-        async with claim_source(org, ns, uri) as held:
+        async with source_claims.claim_source(org, ns, uri) as held:
             if not held:
                 raise BackendUnavailableError(
                     "another write of this source holds it", operation="knowledge.dataset_approve"

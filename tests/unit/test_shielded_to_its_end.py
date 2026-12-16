@@ -1,4 +1,5 @@
-"""`to_its_end`: a write its caller waits for to the end, however often it is cancelled."""
+"""`shielded`, a write that runs to its end however often its caller is cancelled, and
+`to_its_end`, one its caller also waits for to the end."""
 
 from __future__ import annotations
 
@@ -8,7 +9,102 @@ import anyio
 import pytest
 
 from server.core import shielded as shielded_module
-from server.core.shielded import to_its_end
+from server.core.shielded import drain_waits_for, held, shielded, to_its_end
+
+
+async def test_a_shielded_write_ends_after_its_caller_is_cancelled() -> None:
+    # The caller leaves at the cancel; the write runs on, and the drain at shutdown waits
+    # for it.
+    started, gate = asyncio.Event(), asyncio.Event()
+    done: list[int] = []
+
+    async def write() -> int:
+        started.set()
+        await gate.wait()
+        done.append(1)
+        return 1
+
+    async def caller() -> None:
+        await shielded(write(), name="t")
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(caller)
+        await started.wait()
+        tg.cancel_scope.cancel()
+    assert done == []
+    gate.set()
+    assert await shielded_module.drain(timeout_s=1) == []
+    assert done == [1]
+
+
+async def test_the_drain_waits_for_a_write_a_write_starts() -> None:
+    # The first write starts the second as it ends: the drain looks again, its one
+    # deadline counting for both.
+    gate = asyncio.Event()
+    done: list[str] = []
+
+    async def second() -> None:
+        await gate.wait()
+        done.append("second")
+
+    async def first() -> None:
+        asyncio.ensure_future(shielded(second(), name="second"))
+        await asyncio.sleep(0)  # the second is running
+
+    started = asyncio.ensure_future(shielded(first(), name="first"))
+    await asyncio.sleep(0)
+    asyncio.get_running_loop().call_later(0.05, gate.set)
+    assert await shielded_module.drain(timeout_s=1) == []
+    assert done == ["second"]
+    await started
+
+
+async def test_the_drain_waits_for_a_block_whose_write_follows() -> None:
+    # A request whose write starts only once something it awaits first has ended.
+    gate = asyncio.Event()
+
+    async def request() -> None:
+        with drain_waits_for("request"):
+            await gate.wait()
+
+    task = asyncio.ensure_future(request())
+    await asyncio.sleep(0)
+    assert await shielded_module.drain(timeout_s=0.05) == ["request"]
+    gate.set()
+    await task
+    assert await shielded_module.drain(timeout_s=1) == []
+
+
+async def test_the_drain_waits_for_a_held_task_its_caller_gave_up_on() -> None:
+    # The caller bounds its own wait and cancels the task without waiting for it; the
+    # task's unwinding is still the drain's to wait for.
+    started, gate = asyncio.Event(), asyncio.Event()
+    unwound: list[str] = []
+
+    async def write() -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await gate.wait()
+            unwound.append("write")
+
+    task = held(write(), name="held")
+    await started.wait()
+    done, _ = await asyncio.wait({task}, timeout=0.01)
+    assert not done
+    task.cancel()
+    assert await shielded_module.drain(timeout_s=0.05) == ["held"]
+    gate.set()
+    assert await shielded_module.drain(timeout_s=1) == []
+    assert unwound == ["write"] and task.cancelled()
+
+
+async def test_a_shielded_write_answers_what_it_returns() -> None:
+    async def write() -> int:
+        return 7
+
+    assert await shielded(write(), name="t") == 7
 
 
 async def test_it_answers_what_the_write_returns() -> None:

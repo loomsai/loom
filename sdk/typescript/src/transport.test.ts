@@ -1,14 +1,18 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { LoomClient } from "./client.js";
 import {
   BackendUnavailable,
   INVALID_RESPONSE_CODE,
   LoomError,
   NETWORK_ERROR_CODE,
   NotFound,
+  PastTimeNotAnswered,
+  PreconditionFailed,
   RateLimited,
   TimeoutError,
   ValidationError,
 } from "./errors.js";
+import { AutomaticCaptureSuppressed, SessionCapture, SessionProtection } from "./session-protection.js";
 import { Transport } from "./transport.js";
 
 type Scripted = { status: number; body?: unknown; headers?: Record<string, string>; throw?: unknown };
@@ -196,20 +200,37 @@ describe("Transport", () => {
     expect(calls.length).toBe(sent);
   });
 
-  it.each(["localhost:7777", "not a url", "ftp://loom.test", "http://u:p@loom.test", "http://"])(
-    "refuses baseUrl %s when it is built",
-    (baseUrl) => {
-      let err: unknown;
-      try {
-        new Transport({ baseUrl });
-      } catch (e) {
-        err = e;
-      }
-      expect(err).toBeInstanceOf(LoomError);
-      expect([(err as LoomError).category, (err as LoomError).retryable]).toEqual(["input", false]);
-      expect((err as LoomError).message).not.toContain("u:p");
-    },
-  );
+  it.each([
+    ["localhost:7777", ""],
+    ["not a url", ""],
+    ["ftp://loom.test", ""],
+    ["http://u:p@loom.test", ""],
+    ["http://", ""],
+    ["http://loom.test/base?key=word", ""],
+    ["http://loom.test/base#frag", ""],
+    ["http://loom.test/base?", ""],
+    ["http://loom.test/@team", "; an @ in its path is written %40"],
+    ["http://ci/made-up@loom.test", "; an @ in its path is written %40"],
+  ])("refuses baseUrl %s when it is built, with a text that holds no part of it", (baseUrl, advice) => {
+    let err: unknown;
+    try {
+      new Transport({ baseUrl });
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(LoomError);
+    expect([(err as LoomError).category, (err as LoomError).retryable]).toEqual(["input", false]);
+    expect((err as LoomError).message).toBe(
+      `Transport: baseUrl must be an http(s) URL without user:password@, query or fragment${advice}`,
+    );
+  });
+
+  it("builds on a baseUrl whose path writes an @ as %40 and keeps it in every request", async () => {
+    const { t, calls } = transport([{ status: 200, body: {} }], { baseUrl: "http://loom.test/%40team" });
+    await t.post("memory.get", {});
+    expect(t.baseUrl).toBe("http://loom.test/%40team");
+    expect(calls[0].url).toBe("http://loom.test/%40team/v1/memory.get");
+  });
 
   it("surfaces BackendUnavailable after the last 5xx and never retries a 4xx", async () => {
     const { t, calls } = transport([
@@ -316,6 +337,49 @@ describe("Transport", () => {
     expect(err.retryAfterS).toBe(30);
   });
 
+  it("gives an op with a clientTimeoutMs that bound while timeoutMs is unset, and a set timeout wins", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      // A server that never answers: each attempt ends at its own timeout.
+      const hang = (_url: string, init: RequestInit) =>
+        new Promise<Response>((_, reject) =>
+          init.signal?.addEventListener("abort", () =>
+            reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
+          ),
+        );
+      const start = (op: string, timeoutMs?: number, callMs?: number) => {
+        const t = new Transport({ baseUrl: "http://loom.test/", apiKey: "k", fetch: hang, sleep, timeoutMs });
+        const state = { err: undefined as unknown };
+        const done = t.post(op, {}, { timeoutMs: callMs, retry: { retryTimeouts: "never" } }).catch((e: unknown) => {
+          state.err = e;
+        });
+        return { state, done };
+      };
+      const redact = start("memory.redact");
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(redact.state.err).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(240_000);
+      await redact.done;
+      expect(redact.state.err).toBeInstanceOf(TimeoutError);
+      for (const [op, timeoutMs, callMs, bound] of [
+        ["erasure.request", undefined, undefined, 300_000],
+        ["collection.delete", undefined, undefined, 300_000],
+        ["knowledge.move", undefined, undefined, 300_000],
+        ["knowledge.restore", undefined, undefined, 300_000],
+        ["memory.redact", undefined, 5_000, 5_000],
+        ["memory.redact", 60_000, undefined, 60_000],
+        ["memory.get", undefined, undefined, 60_000],
+      ] as const) {
+        const call = start(op, timeoutMs, callMs);
+        await vi.advanceTimersByTimeAsync(300_000);
+        await call.done;
+        expect((call.state.err as Error).message).toBe(`${op}: no response within the call's ${bound} ms timeout`);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("retries a connection failure but not a timeout on a non-idempotent op", async () => {
     const { t, calls } = transport([
       { status: 0, throw: new TypeError("fetch failed", { cause: { code: "ECONNREFUSED" } }) },
@@ -381,6 +445,48 @@ describe("Transport", () => {
     expect(t.rateState("memory.search")).toEqual({ limit: 10, remaining: 0, resetAtMs: 3000 });
     await t.post("memory.search", {});
     expect(s).toEqual([3000]);
+  });
+});
+
+describe("Transport answers for another time", () => {
+  const at = "2030-01-01T00:00:00Z";
+
+  it.each([
+    ["memory.get", "known_as_of", at],
+    ["memory.get", "as_of", at],
+    ["memory.get", "version", 7],
+    ["memory.get_by_id", "known_as_of", at],
+    ["memory.bulk_get", "as_of", at],
+  ])("raises when coverage is missing: %s with %s", async (op, field, value) => {
+    // An older build serves today's row and names the field in `ignored_args`.
+    const today = { found: true, value: "today's text", ignored_args: [field] };
+    const { t } = transport([{ status: 200, body: today, headers: { "X-Request-Id": "rid-1" } }]);
+    const err = await t.post(op, { memory_key: "k", [field]: value }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(PastTimeNotAnswered);
+    const raised = err as PastTimeNotAnswered;
+    expect(raised.fields).toEqual([field]);
+    expect(raised.code).toBe("PAST_TIME_NOT_ANSWERED");
+    expect(raised.requestId).toBe("rid-1");
+    expect(raised.retryable).toBe(true);
+    expect(raised.message).toContain(field);
+  });
+
+  it("returns an answer that carries coverage", async () => {
+    const answer = { found: false, verdict: "no_recorded_assertion", coverage: { complete: true } };
+    const { t } = transport([{ status: 200, body: answer }]);
+    expect(await t.post("memory.get", { memory_key: "k", known_as_of: at })).toEqual(answer);
+  });
+
+  it.each([
+    // no time field: today's read carries no coverage
+    ["memory.get", { memory_key: "k" }],
+    ["memory.get", { memory_key: "k", known_as_of: null, version: undefined }],
+    // an op whose answer has no coverage block keeps its `as_of`
+    ["memory.list", { prefix: "k" }],
+    ["memory.search_trace", { query: "q", as_of: at }],
+  ])("an op without coverage does not raise: %s", async (op, body) => {
+    const { t } = transport([{ status: 200, body: { found: true } }]);
+    expect(await t.post(op, body)).toEqual({ found: true });
   });
 });
 
@@ -478,6 +584,134 @@ describe("Transport cancellation and the whole-call timeout", () => {
       expect(err.message).toMatch(/cut off: terminated/);
       expect(n).toBe(sent);
     }
+  });
+});
+
+describe("Transport session protection declaration", () => {
+  const HEADER = "X-Loom-Session-Protection";
+  const json = (value: unknown, status = 200) =>
+    new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
+
+  function handle() {
+    let state: "clean" | "protected" = "clean";
+    return new SessionProtection({
+      async read() {
+        return state;
+      },
+      async mark() {
+        state = "protected";
+      },
+    });
+  }
+
+  /** A deployment with mirrored sources on, as it answers by the declaration alone. */
+  function deployment(seen: Array<{ url: string; declared: string | undefined }>) {
+    return async (url: string, init: RequestInit): Promise<Response> => {
+      const declared = (init.headers as Record<string, string>)[HEADER];
+      seen.push({ url, declared });
+      if (url.endsWith("/assistant/chat"))
+        return new Response("data: {}\n\n", { headers: { "content-type": "text/event-stream" } });
+      if (url.endsWith("/v1/knowledge.get")) return json({ mirrored: true, answer: "example" });
+      if (url.includes("/v1/knowledge.source.worker_")) return json({ status: declared === "v1" ? "ok" : "denied" });
+      if (declared === "v1") return json({ status: "stored" });
+      return json({ detail: { code: "SESSION_PROTECTION_REQUIRED", message: "not declared" } }, 409);
+    };
+  }
+
+  it("the header is sent only with the explicit option", async () => {
+    const everyRoute = async (extra: Partial<ConstructorParameters<typeof Transport>[0]>) => {
+      const seen: Array<{ url: string; declared: string | undefined }> = [];
+      const t = new Transport({ baseUrl: "http://loom.test", apiKey: "k", fetch: deployment(seen), ...extra });
+      await t.post("knowledge.source.worker_accounts", {});
+      await t.get("knowledge.source.worker_profiles");
+      await t.postBytes("knowledge.source.worker_upload", {}, new Uint8Array([1]));
+      await (await t.stream("/assistant/chat", {})).text();
+      return seen.map((call) => call.declared);
+    };
+    const declared = await everyRoute({ sessionProtection: handle(), declareSessionProtection: true });
+    expect(declared).toEqual(["v1", "v1", "v1", "v1"]);
+    // Binding a handle alone promises nothing to the server.
+    expect(await everyRoute({ sessionProtection: handle() })).toEqual([undefined, undefined, undefined, undefined]);
+    expect(await everyRoute({})).toEqual([undefined, undefined, undefined, undefined]);
+    expect(await everyRoute({ sessionProtection: handle(), declareSessionProtection: false })).toEqual([
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    ]);
+    // A header the app also set by hand in another case would be sent as a repeated value.
+    const names: string[][] = [];
+    const t = new Transport({
+      baseUrl: "http://loom.test",
+      apiKey: "k",
+      headers: { "x-loom-session-protection": "v1" },
+      sessionProtection: handle(),
+      declareSessionProtection: true,
+      fetch: async (_url: string, init: RequestInit) => {
+        const sent = Object.keys(init.headers as Record<string, string>);
+        names.push(sent.filter((name) => name.toLowerCase() === HEADER.toLowerCase()));
+        return json({ status: "ok" });
+      },
+    });
+    await t.post("knowledge.source.worker_accounts", {});
+    expect(names).toEqual([[HEADER]]);
+  });
+
+  it("the option without a handle is refused", () => {
+    for (const build of [
+      () => new Transport({ baseUrl: "http://loom.test", declareSessionProtection: true }),
+      () => new LoomClient({ baseUrl: "http://loom.test", apiKey: "k", declareSessionProtection: true }),
+    ]) {
+      let refused: unknown;
+      try {
+        build();
+      } catch (e) {
+        refused = e;
+      }
+      expect(refused).toBeInstanceOf(LoomError);
+      const err = refused as LoomError;
+      expect(err.message).toBe("Transport: declareSessionProtection needs a sessionProtection handle");
+      expect([err.category, err.retryable]).toEqual(["input", false]);
+    }
+  });
+
+  it("a declared transport still suppresses capture after a marked answer", async () => {
+    const seen: Array<{ url: string; declared: string | undefined }> = [];
+    const root = handle();
+    const t = new Transport({
+      baseUrl: "http://loom.test",
+      apiKey: "k",
+      fetch: deployment(seen),
+      sessionProtection: root,
+      declareSessionProtection: true,
+    });
+    const capture = new SessionCapture([root]);
+    expect(await t.post("knowledge.get", {}, { capture })).toEqual({ mirrored: true, answer: "example" });
+    expect(await root.protected()).toBe(true);
+    await expect(t.post("memory.set", {}, { capture })).rejects.toBeInstanceOf(AutomaticCaptureSuppressed);
+    // An explicit call is still sent, and still declares.
+    expect(await t.post("memory.set", {})).toEqual({ status: "stored" });
+    expect(seen.map((call) => call.url)).toEqual([
+      "http://loom.test/v1/knowledge.get",
+      "http://loom.test/v1/memory.set",
+    ]);
+    expect(seen.every((call) => call.declared === "v1")).toBe(true);
+  });
+
+  it("a transport without the option gets the server's refusal", async () => {
+    const seen: Array<{ url: string; declared: string | undefined }> = [];
+    const t = new Transport({
+      baseUrl: "http://loom.test",
+      apiKey: "k",
+      fetch: deployment(seen),
+      sessionProtection: handle(),
+    });
+    const err = (await t.post("memory.set", {}).catch((e: unknown) => e)) as LoomError;
+    expect(err).toBeInstanceOf(PreconditionFailed);
+    expect([err.code, err.status]).toEqual(["SESSION_PROTECTION_REQUIRED", 409]);
+    // A worker operation's `denied` is an answer, not an error.
+    expect(await t.post("knowledge.source.worker_accounts", {})).toEqual({ status: "denied" });
+    expect(seen.map((call) => call.declared)).toEqual([undefined, undefined]);
   });
 });
 

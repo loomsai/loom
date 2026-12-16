@@ -6,6 +6,7 @@ import json
 from typing import Any, ClassVar
 
 from server.clients import bedrock
+from server.clients._retry import unavailable_after_retries
 from server.embedding._cache import cached_embed, last_tier
 from server.embedding._provider import (
     EmbedderInputTooLarge,
@@ -97,6 +98,8 @@ def _vectors(data: dict[str, Any], count: int, width: int) -> list[list[float]]:
 
 
 class BedrockEmbedder:
+    # The module that reports this client's usage (usage meter).
+    usage_reporter: ClassVar[str] = "server.embedding.bedrock"
     max_input_tokens: ClassVar[int] = 128000
 
     def __init__(self, *, model: str, dim: int) -> None:
@@ -119,7 +122,7 @@ class BedrockEmbedder:
             "contentType": "application/json",
             "body": body,
         }
-        with recording("bedrock:embeddings"):
+        with unavailable_after_retries("bedrock", self.model_name), recording("bedrock:embeddings"):
             data = await bedrock.call(
                 "invoke_model",
                 payload,

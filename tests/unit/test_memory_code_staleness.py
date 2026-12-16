@@ -1,5 +1,7 @@
 """memory.ask staleness note: built from the pool memories' code links — a memory whose
-code moved, changed or is gone is named; a fresh one, or none, gives no note."""
+code moved, changed or is gone is named, with where the code is now when that is another
+path or symbol than it was written against; a link where it was written, or none, gives
+no note."""
 
 from __future__ import annotations
 
@@ -88,7 +90,7 @@ async def test_names_moved_changed_and_removed_code(monkeypatch) -> None:
     note = await ma._annotate_stale_code_memories([_mem("m1"), _mem("m2"), _mem("m3")], _IN)
     assert note is not None and "STALENESS" in note.content_excerpt
     text = note.content_excerpt
-    assert "src/old.cpp" in text and "src/new.cpp" in text
+    assert "[m1]: `DB::Reader::read` is now at src/new.cpp" in text
     assert "[m2]" in text and "changed" in text and "docs/gone.md" in text
     assert "DB::Reader::read, which the code index" not in text
 
@@ -96,12 +98,33 @@ async def test_names_moved_changed_and_removed_code(monkeypatch) -> None:
 @pytest.mark.asyncio
 async def test_a_rename_within_its_file_names_the_old_and_the_new_symbol(monkeypatch) -> None:
     renamed = _link("m1", "moved", qn="reader::load_rows", path="reader.py", prev="reader.py")
-    renamed["anchored_name"] = "reader::fetch_rows"
+    renamed |= {"anchored_name": "reader::fetch_rows", "start_line": 12, "end_line": 40}
     _links(monkeypatch, [_head("m1")], [renamed])
     note = await ma._annotate_stale_code_memories([_mem("m1")], _IN)
     assert note is not None
-    assert "names reader::fetch_rows; it is now reader::load_rows" in note.content_excerpt
-    assert "it now lives in" not in note.content_excerpt
+    assert (
+        "[m1]: `reader::fetch_rows` is now `reader::load_rows` at reader.py:12-40"
+        in note.content_excerpt
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_module_prefix_that_follows_its_file_reads_as_a_rename(monkeypatch) -> None:
+    moved = _link(
+        "m1",
+        "moved",
+        qn="loader::fetch_rows",
+        path="loader.py",
+        prev="reader.py",
+        prev_qn="reader::fetch_rows",
+    )
+    _links(monkeypatch, [_head("m1")], [moved])
+    note = await ma._annotate_stale_code_memories([_mem("m1")], _IN)
+    assert note is not None
+    assert (
+        "[m1]: `reader::fetch_rows` is now `loader::fetch_rows` at loader.py"
+        in note.content_excerpt
+    )
 
 
 @pytest.mark.asyncio
@@ -116,19 +139,26 @@ async def test_two_renames_name_what_the_memory_was_written_against(monkeypatch)
     note = await ma._annotate_stale_code_memories([_mem("m1")], _IN)
     assert note is not None
     text = note.content_excerpt
-    assert "names n::fetch_rows; it is now n::retrieve_rows" in text
-    assert "places n::retrieve_rows in src/m.py; it now lives in src/n.py" in text
+    assert "`n::fetch_rows` is now `n::retrieve_rows` at src/n.py" in text
     assert "load_rows" not in text and "src/l.py" not in text
 
 
 @pytest.mark.asyncio
-async def test_a_file_move_names_the_files_not_a_rename(monkeypatch) -> None:
-    moved = _link("m1", "moved", qn="loader::fetch_rows", path="loader.py", prev="reader.py")
-    moved["anchored_name"] = "reader::fetch_rows"  # the module part follows the file
-    _links(monkeypatch, [_head("m1")], [moved])
-    note = await ma._annotate_stale_code_memories([_mem("m1")], _IN)
-    assert note is not None and "it now lives in loader.py" in note.content_excerpt
-    assert "names reader::fetch_rows" not in note.content_excerpt
+async def test_an_edited_or_re_anchored_rename_names_where_the_code_is(monkeypatch) -> None:
+    edited = _link("m1", "changed", qn="reader::load_rows", path="reader.py")
+    edited["anchored_name"] = "reader::fetch_rows"
+    # the `revise` policy found the claim to hold: anchored where the code is, and fresh
+    held = _link("m2", "fresh", qn="reader::load_rows", path="reader.py")
+    held["former"] = [{"path": "reader.py", "name": "reader::fetch_rows"}]
+    for row in (edited, held):
+        row |= {"start_line": 12, "end_line": 40}
+    _links(monkeypatch, [_head("m1"), _head("m2")], [edited, held])
+    note = await ma._annotate_stale_code_memories([_mem("m1"), _mem("m2")], _IN)
+    assert note is not None
+    now = "`reader::fetch_rows` is now `reader::load_rows` at reader.py:12-40"
+    changed = "[m1] is about reader::load_rows, which changed after it was written"
+    assert f"{changed}; {now}" in note.content_excerpt
+    assert f"[m2]: {now}" in note.content_excerpt
 
 
 @pytest.mark.asyncio

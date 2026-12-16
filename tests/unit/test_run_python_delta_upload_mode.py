@@ -2,7 +2,8 @@
 wherever its checkout was left: it brings the checkout to git_head (from the
 bare clone when readable, else the checkout's origin), stays quiet when the
 watermark is already there, and leaves alone an entry the in-process python
-worker owns and a checkout a go/typescript worker moves. The server-side reads are a stub `python` that answers the identity
+worker owns and a checkout a go/typescript worker moves, and it stops at an entry
+another Loom instance indexes. The server-side reads are a stub `python` that answers the identity
 line; git runs for real."""
 
 from __future__ import annotations
@@ -16,6 +17,10 @@ import pytest
 _SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "scip_harness" / "run_python_delta.sh"
 
 _FAKE_PYTHON = """#!/usr/bin/env bash
+# the path-list filter is real; the converter and the identity query are stubbed
+case "$1" in
+  *utf8_paths.py) exec python3 "$@" ;;
+esac
 if [[ "$1" == "-" ]]; then
   cat >/dev/null
   if [[ -n "${FAKE_IDENT_EXIT:-}" ]]; then echo "identity failed" >&2; exit "$FAKE_IDENT_EXIT"; fi
@@ -290,3 +295,36 @@ def test_an_unreadable_registry_stops_the_identity_read(monkeypatch) -> None:
 
     with pytest.raises(SystemExit, match=r"^run_python_delta: .*could not be read; retry$"):
         exec(_ident_snippet(), {})
+
+
+def test_an_entry_another_instance_indexes_stops_the_identity_read(monkeypatch) -> None:
+    """An entry whose `indexer` is `external` has no mirror and no checkout on this
+    host. The snippet exits non-zero and says so, though the entry's state still names a
+    head and its tree calls for a Python tier, and it reads no state for it. A failed
+    identity read stops the script before it fetches or checks out
+    (`test_a_failed_identity_read_stops_the_script_before_indexing`)."""
+    from unittest.mock import AsyncMock
+
+    from server.code.app.index import repo_registry
+    from server.code.domain.index import repos
+    from server.code.store import index as store_index
+    from server.core import ch
+    from tests.unit.code_fixtures import repo_config
+
+    repo = AsyncMock()
+    repo.get_state.return_value = "a" * 40
+    repo.live_paths_present.return_value = ["pyproject.toml"]
+    monkeypatch.setattr(store_index, "CodeRepo", lambda: repo)
+    monkeypatch.setattr(ch, "get_client", lambda: AsyncMock())
+    cfg = repo_config(org="org", namespace="code-x", indexer="external")
+    monkeypatch.setattr(repos, "configured_repos", lambda: [cfg])
+    monkeypatch.setattr(repo_registry, "read_registry", AsyncMock(return_value=True))
+    monkeypatch.setenv("ORG_ARG", "org")
+    monkeypatch.setenv("NS_ARG", "code-x")
+
+    with pytest.raises(
+        SystemExit,
+        match=r"^run_python_delta: .* is indexed by another Loom instance: run it on that instance$",
+    ):
+        exec(_ident_snippet(), {})
+    repo.get_state.assert_not_called()

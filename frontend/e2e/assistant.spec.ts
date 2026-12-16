@@ -798,3 +798,83 @@ test("an old link to the Memories Insights tab opens the audit card, nothing ask
   await expect(page).not.toHaveURL(/section=/);
   await expect(page.locator("[data-card='namespace.audit']")).toBeVisible();
 });
+
+test("the worklist card says what its answer is missing and lists a kind in full", async ({ page }) => {
+  const conflict = (n: number) => ({
+    kind: "conflict",
+    memory_key: `deploy/window-${n}`,
+    memory_id: `c${n}`,
+    version: 3,
+    agent: "claude-code",
+    user_id: "-",
+    session_id: "-",
+    source_class: "direct",
+    sensitivity: "normal",
+    updated_at: "2026-11-01T10:00:00",
+    served_count: 4,
+    served_agents: 2,
+    last_served_at: "2026-11-01T09:00:00",
+    used_count: 0,
+    harm_count: 0,
+    verified_by: "",
+    verified_at: null,
+  });
+  const rows = (n: number) => Array.from({ length: n }, (_, i) => conflict(i));
+  const NOTE = "namespace.worklist: kind_unavailable (review)";
+  const answer = (listed: number, more: object = {}) => ({
+    org: "dev",
+    namespace: "personal-alice",
+    computed_at: "2026-11-01T10:00:00",
+    window_days: 30,
+    kinds: [
+      {
+        kind: "conflict",
+        total: 12,
+        truncated: listed < 12,
+        reason: "The row contradicts another live row. An admin of the namespace settles the pair.",
+        settle_op: "conflicts.resolve",
+        settle_role: "admin",
+        listing_role: "viewer",
+      },
+    ],
+    items: rows(listed),
+    entries: [],
+    served_recorded: true,
+    served_covers: "The served count holds retrieval reads by a named agent or consumer.",
+    ...more,
+  });
+  await installAssistant(page, { width: 360 });
+  const posted: Array<Record<string, unknown>> = [];
+  // The card's read names its scope alone; List all names the kind and the op's largest limit.
+  await page.route("**/v1/namespace.worklist", (r) => {
+    const body = r.request().postDataJSON();
+    posted.push(body);
+    return r.fulfill({
+      json: body.kinds
+        ? answer(12)
+        : answer(10, {
+            not_listed: [{ kind: "review", cause: "unavailable", listing_role: "viewer", code: "OVERLOADED" }],
+            degraded: [NOTE],
+          }),
+    });
+  });
+  await choose(page, "What waits for a decision here?");
+  const card = page.locator("[data-card='namespace.worklist']");
+  const notes = card.getByRole("status").filter({ hasText: "Part of this answer is missing:" });
+  await expect(notes).toContainText(NOTE);
+  await expect(card.getByText("Reviews: could not be read.")).toBeVisible();
+  const conflicts = card.locator("[data-kind='conflict']");
+  await expect(conflicts.getByRole("status")).toHaveText("Showing 5 of 12");
+  await expect(conflicts.locator("li[data-row]")).toHaveCount(5);
+  await fits(page);
+
+  await conflicts.getByRole("button", { name: "List all: Conflicts" }).click();
+  await expect(conflicts.locator("li[data-row]")).toHaveCount(12);
+  await expect(conflicts.getByRole("button", { name: /^(List all|Retry)/ })).toHaveCount(0);
+  await expect(conflicts.getByRole("status")).toHaveCount(0);
+  expect(posted).toHaveLength(2);
+  expect(posted[0]).not.toHaveProperty("kinds");
+  expect(posted[0]).not.toHaveProperty("limit");
+  expect(posted[1]).toMatchObject({ org: "dev", namespace: "personal-alice", kinds: ["conflict"], limit: 100 });
+  await fits(page);
+});

@@ -364,6 +364,7 @@ async def test_a_profile_is_behind_its_users_memories_until_rebuilt() -> None:
         {"sensitivity": "'high'"},
         {"memory_type": "'episodic'"},
         {"tags": "['about:other']"},
+        {"tags": "['decision:proposed']"},
         {"tombstoned_at": "now()"},
         {"expires_at": "now() - 60"},
         {"valid_to": "now() - 60"},

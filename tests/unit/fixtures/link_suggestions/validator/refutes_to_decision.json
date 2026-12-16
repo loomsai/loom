@@ -1,0 +1,19 @@
+{
+  "case": "refutes points only at a hypothesis: a new row that refutes a decision is left out.",
+  "new_rows": [
+    {"label": "N1", "key": "batch_size_memory", "value": "We stopped batching writes because each batch held too much memory.", "tags": ["source_role:user"]}
+  ],
+  "candidates": [
+    {"label": "S1", "key": "dec:batch-writes", "value": "Batch writes in groups of 500.", "kind": "decision", "status": "decided"}
+  ],
+  "reply": {
+    "kinds": [],
+    "links": [
+      {"from": "N1", "to": "S1", "quote": "We stopped batching writes", "reason": "Batching was stopped.", "relation": "refutes"}
+    ]
+  },
+  "expect": {
+    "kept": [],
+    "drops": {"direction": 1}
+  }
+}

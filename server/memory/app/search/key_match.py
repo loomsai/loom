@@ -4,13 +4,19 @@ change the served window."""
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 import re
 from typing import Any
 
+from server.core import tenant_slots
+from server.core.background import create_deferred_task
+from server.core.hashing import hash_text
 from server.core.vectors.private_first import each
 from server.memory.api.models_search import MemorySearchInput, _MemorySearchHit
 from server.memory.app.search.context import SearchContext
+from server.memory.app.search.scope import _retain_task_result
 from server.memory.app.search.scoring import _anchor_rank_score, rows_per_key
 from server.memory.app.search.sql import (
     _key_match_where,
@@ -20,6 +26,7 @@ from server.memory.app.search.sql import (
 )
 from server.memory.app.search_tag_filter import stamp_row_tags as _stamp_row_tags
 from server.memory.domain.search_types import hit_row_key, row_identity, row_key_of
+from server.observability import degradations
 
 log = logging.getLogger(__package__)
 
@@ -166,6 +173,16 @@ def key_match_key_qualifies(memory_key: str, stems: set[str]) -> bool:
 _KEY_MATCH_BANDED_PLANES = frozenset({"summary", "entity_summary", "chunk"})
 
 
+def _reason_before_pool(search_mode: str, recipe: str, external_rerank: bool) -> str:
+    """The gate's reasons that hold whatever the pool is: a later stage weighs an added row
+    by something other than its score (`key_match_gate`)."""
+    if search_mode == "rrf":
+        return "rrf"
+    if external_rerank or recipe == "quality":
+        return "rerank"
+    return ""
+
+
 def key_match_gate(
     *,
     query: str,
@@ -194,10 +211,8 @@ def key_match_gate(
     chunks are placed by band in the block, not by fused score, so an added fact is served past
     them even when the pool as a whole holds top_k rows (seen at k = 30 on a chat corpus). A
     query with fewer than two stems never runs the arm and is not this function's business."""
-    if search_mode == "rrf":
-        return "rrf"
-    if external_rerank or recipe == "quality":
-        return "rerank"
+    if reason := _reason_before_pool(search_mode, recipe, external_rerank):
+        return reason
 
     def _rows_after_cap(rows: list[tuple[str, str, str]]) -> int:
         per_key: dict[str, int] = {}
@@ -229,7 +244,126 @@ def key_match_gate(
     return ""
 
 
-async def _run_key_match_pool(ctx: SearchContext) -> None:
+# The arm's read: each namespace's rows as (namespace, rows, pre-check skipped).
+_NamespaceRows = list[tuple[str, list[dict[str, Any]], bool]]
+
+
+async def _key_match_rows(
+    ctx: SearchContext, stems: list[str], pool_keys: dict[str, list[str]] | None
+) -> _NamespaceRows:
+    """The arm's read: each namespace's rows as (namespace, rows, pre-check skipped).
+    `pool_keys`, the pooled keys of each namespace, makes it the read that only scores
+    those keys. It reads nothing of the pool otherwise, so it can run beside the legs."""
+    input = ctx.input
+    from server.core.ch import get_client as _get_ch_k
+    from server.settings import settings as _settings_km
+
+    _ch = _get_ch_k()
+    limit = max(20, input.top_k * 2)
+
+    async def _rows_for_ns(ns: str) -> tuple[str, list[dict[str, Any]], bool]:
+        params: dict[str, Any] = {
+            "org": input.org,
+            "ns": ns,
+            "stems": stems,
+            "limit": limit,
+            # a key holds a row per writer and session: as many as the window keeps
+            "per_key": rows_per_key(ctx.query_shape) or limit,
+            "qv": ctx.query_vec,
+            "model": ctx.embedder.model_name,
+            "min_strength": float(_settings_km.memory_search_key_match_min_strength),
+        }
+        where = _key_match_where(input, params)
+        # Key parts are stemmed in ClickHouse with the same Snowball the
+        # query side used, so "worktree_path" meets "worktree path". Each
+        # stem is weighted by its inverse frequency across the namespace's
+        # keys: `user`, `pr`, `ci` sit in thousands of keys and say little;
+        # `worktree` sits in a handful and says which row this is. The
+        # strength is the share of the query's weighted stems the key covers.
+        # Every pass reads under FINAL (a highest-version predicate instead saves bytes but no
+        # latency). The tombstone filter sits in `where`, after the merge. The wide scan drops
+        # keys sharing no stem in PREWHERE, before their vectors are read (`key_match_sql`).
+        if pool_keys is not None:
+            keys = pool_keys.get(ns)
+            if not keys:
+                return ns, [], False
+            params["pool_keys"] = keys
+            params["limit"] = len(keys)
+            params.pop("qv", None)  # no vector column is read: the vector literal stays home
+            sql = key_match_component_sql(" AND ".join(where))
+            scan: contextlib.AbstractContextManager[None] = contextlib.nullcontext()
+        else:
+            # A keys-only pass first (no FINAL; lossless, every version of a row has the
+            # same key); the wide statement runs only when some key can qualify. A failed
+            # pre-check falls through to the full arm.
+            try:
+                probe = await _ch.query_all(
+                    key_match_precheck_sql(),
+                    params={"org": input.org, "ns": ns, "stems": stems},
+                )
+            except Exception as e:  # noqa: BLE001 — additive arm
+                log.warning("key-match pre-check failed for ns=%s (non-fatal): %s", ns, e)
+                probe = [{"any_key": 1}]
+            if not probe:
+                return ns, [], True
+            sql = key_match_sql(" AND ".join(where))
+            # The wide read scans the namespace's vectors, on the request's slot; a
+            # refusal drops the namespace's rows, as any error does.
+            scan = tenant_slots.vector_scan(input.org)
+        try:
+            with scan:
+                return ns, await _ch.query_all(sql, params=params), False
+        except Exception as e:  # noqa: BLE001 — additive arm
+            degradations.partial("memory.search", "key_match_dropped", e)
+            log.warning("key-match arm failed for ns=%s (non-fatal): %s", ns, e)
+            return ns, [], False
+
+    return await each(_rows_for_ns)(ctx.namespaces)
+
+
+def _arm(input: MemorySearchInput) -> tuple[str, list[str]] | None:
+    """The arm's mode and the query's stems; None when the arm does not run (off, the fast
+    recipe, fewer than two stems). The launch and the stage both ask here, so they agree."""
+    mode = key_match_mode(input)
+    if mode == "off" or getattr(input, "recipe", "") == "fast":
+        return None
+    stems = key_match_query_stems(input.query)
+    return (mode, stems) if len(stems) >= 2 else None
+
+
+def launch_key_match(
+    ctx: SearchContext,
+) -> asyncio.Task[_NamespaceRows] | None:
+    """Start the arm's read beside the vector legs when the pool cannot change whether it
+    runs or what it reads: the arm is on outright, or the gate's reason holds before the
+    pool (`_reason_before_pool`). None otherwise; `_run_key_match_pool` then reads after
+    the legs, as the gate's other reasons need the pool."""
+    input = ctx.input
+    if (arm := _arm(input)) is None:
+        return None
+    mode, stems = arm
+    if mode == "gated" and not _reason_before_pool(
+        str(getattr(input, "search_mode", "") or ""),
+        str(getattr(input, "recipe", "") or ""),
+        bool(ctx.endpoint),
+    ):
+        return None
+    from server.observability.otel import traced
+
+    async def _read() -> _NamespaceRows:
+        # Its own span: beside the legs no stage's span is open to carry the read's numbers.
+        with traced("ch.query.memory_embeddings.key_match", namespaces=len(ctx.namespaces)):
+            return await _key_match_rows(ctx, stems, None)
+
+    task = create_deferred_task(_read())
+    task.add_done_callback(_retain_task_result)
+    return task
+
+
+async def _run_key_match_pool(
+    ctx: SearchContext,
+    early: asyncio.Task[_NamespaceRows] | None = None,
+) -> None:
     """The memory key names the attribute the question asks for (`user_task_worktree` ↔ "task
     worktree path"), and outside lexical mode no other leg reads it. This arm matches the
     query's stemmed content tokens against the key's parts (`sql.KEY_PARTS`) in ClickHouse, pulls
@@ -238,12 +372,9 @@ async def _run_key_match_pool(ctx: SearchContext) -> None:
     Rows already in the pool only gain the component. Additive and fail-open; the mode
     (`key_match_mode`: gated by default) decides whether it runs."""
     input = ctx.input
-    mode = key_match_mode(input)
-    if mode == "off" or getattr(input, "recipe", "") == "fast":
+    if (arm := _arm(input)) is None:
         return
-    stems = key_match_query_stems(input.query)
-    if len(stems) < 2:
-        return
+    mode, stems = arm
     ctx.actual_work["key_match_stems"] = len(stems)
     ctx.actual_work["key_match_mode"] = mode
     component_only = False
@@ -283,64 +414,13 @@ async def _run_key_match_pool(ctx: SearchContext) -> None:
         default=0.0,
     )
     try:
-        from server.core.ch import get_client as _get_ch_k
-        from server.settings import settings as _settings_km
-
-        _ch = _get_ch_k()
-        limit = max(20, input.top_k * 2)
-
-        async def _rows_for_ns(ns: str) -> tuple[str, list[dict[str, Any]], bool]:
-            params: dict[str, Any] = {
-                "org": input.org,
-                "ns": ns,
-                "stems": stems,
-                "limit": limit,
-                # a key holds a row per writer and session: as many as the window keeps
-                "per_key": rows_per_key(ctx.query_shape) or limit,
-                "qv": ctx.query_vec,
-                "model": ctx.embedder.model_name,
-                "min_strength": float(_settings_km.memory_search_key_match_min_strength),
-            }
-            where = _key_match_where(input, params)
-            # Key parts are stemmed in ClickHouse with the same Snowball the
-            # query side used, so "worktree_path" meets "worktree path". Each
-            # stem is weighted by its inverse frequency across the namespace's
-            # keys: `user`, `pr`, `ci` sit in thousands of keys and say little;
-            # `worktree` sits in a handful and says which row this is. The
-            # strength is the share of the query's weighted stems the key covers.
-            # Every pass reads under FINAL (a highest-version predicate instead saves bytes but no
-            # latency). The tombstone filter sits in `where`, after the merge. The wide scan drops
-            # keys sharing no stem in PREWHERE, before their vectors are read (`key_match_sql`).
-            if component_only:
-                pool_keys = sorted({mk for (_ns, mk) in seen if _ns == ns and mk})
-                if not pool_keys:
-                    return ns, [], False
-                params["pool_keys"] = pool_keys
-                params["limit"] = len(pool_keys)
-                params.pop("qv", None)  # no vector column is read: the vector literal stays home
-                sql = key_match_component_sql(" AND ".join(where))
-            else:
-                # A keys-only pass first (no FINAL; lossless, every version of a row has the
-                # same key); the wide statement runs only when some key can qualify. A failed
-                # pre-check falls through to the full arm.
-                try:
-                    probe = await _ch.query_all(
-                        key_match_precheck_sql(),
-                        params={"org": input.org, "ns": ns, "stems": stems},
-                    )
-                except Exception as e:  # noqa: BLE001 — additive arm
-                    log.warning("key-match pre-check failed for ns=%s (non-fatal): %s", ns, e)
-                    probe = [{"any_key": 1}]
-                if not probe:
-                    return ns, [], True
-                sql = key_match_sql(" AND ".join(where))
-            try:
-                return ns, await _ch.query_all(sql, params=params), False
-            except Exception as e:  # noqa: BLE001 — additive arm
-                log.warning("key-match arm failed for ns=%s (non-fatal): %s", ns, e)
-                return ns, [], False
-
-        results = await each(_rows_for_ns)(ctx.namespaces)
+        pool_keys: dict[str, list[str]] | None = None
+        if component_only:
+            pool_keys = {}
+            for _ns, mk in sorted(seen):
+                if mk:
+                    pool_keys.setdefault(_ns, []).append(mk)
+        results = await (early if early is not None else _key_match_rows(ctx, stems, pool_keys))
         ctx.actual_work["key_match_precheck_skipped"] = sum(
             1 for (_ns, _rows, skipped) in results if skipped
         )
@@ -367,6 +447,7 @@ async def _run_key_match_pool(ctx: SearchContext) -> None:
                     memory_key=mk,
                     memory_type=str(row.get("memory_type") or "semantic"),
                     version=int(row.get("version") or 0),
+                    status=str(row.get("status") or ""),
                     content_excerpt=str(row.get("content_excerpt") or ""),
                     distance=1.0 - sim,
                     similarity=sim,
@@ -383,6 +464,7 @@ async def _run_key_match_pool(ctx: SearchContext) -> None:
                 )
                 _stamp_row_tags(hit, row.get("tags"))
                 hit._row_identity = row_identity(row)
+                hit._row_content_sha256 = hash_text(row.get("content_sha256"))
                 seen.setdefault((ns, mk), []).append(hit)
                 pooled.add(row_key)
                 ctx.all_hits.append(hit)
@@ -390,5 +472,6 @@ async def _run_key_match_pool(ctx: SearchContext) -> None:
         ctx.actual_work["key_match_added"] = added
         if component_only:
             ctx.actual_work["key_match_component_only"] = True
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001 — the pool answers without the key matches
+        degradations.partial("memory.search", "key_match_dropped", e)
         log.warning("key-match stage failed (non-fatal): %s", e)

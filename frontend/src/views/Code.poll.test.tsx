@@ -26,7 +26,7 @@ describe("Repositories, a failed poll", () => {
   it("keeps the cards and says it could not refresh", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     render(<CodeView />);
-    expect((await screen.findAllByText("acme/app", {}, { timeout: 2000 })).length).toBeGreaterThan(0);
+    expect((await screen.findAllByText("acme/app")).length).toBeGreaterThan(0);
     reposFail = true;
     await act(async () => {
       vi.advanceTimersByTime(120_000);

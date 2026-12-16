@@ -14,39 +14,53 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { hostEnv } from "./host-env.mjs";
 import { removeSandbox } from "./hook-sandbox.mjs";
+import { RECORDERS, WAITED } from "../hooks/loom-record.mjs";
+import { repoIdentity, writePrivateFile } from "../lib/loom-client.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, "..");
 const manifest = JSON.parse(fs.readFileSync(path.join(root, "hooks", "hooks.json"), "utf8"));
 const generic = JSON.parse(fs.readFileSync(path.join(root, "hooks", "hooks.generic.json"), "utf8"));
 
-/** [{event, script}] for every command hooks.json wires. */
+/** [{event, script}] for every command hooks.json wires, once: the code
+ *  hook's handlers differ only in their `if`, which these payloads never reach. */
 function wired() {
-  const out = [];
+  const out = new Map();
   for (const [event, groups] of Object.entries(manifest.hooks)) {
     for (const g of groups) {
       for (const h of g.hooks) {
         const m = (h.args?.[0] ?? "").match(/hooks\/([a-z-]+\.mjs)$/);
         assert.ok(m, `unparsed hook: ${JSON.stringify(h)}`);
         assert.equal(h.args[1], event, `${h.args[0]} names the event it is wired under`);
-        out.push({ event, script: m[1] });
+        out.set(`${event} ${m[1]}`, { event, script: m[1] });
       }
     }
   }
-  return out;
+  return [...out.values()];
 }
 
 /** [{event, script, generic: true}] for every command hooks.generic.json
  *  names: a client that wires these may send the alternate field names. */
 function wiredGeneric() {
   return Object.values(generic.events).map(({ command }) => {
-    const m = command.match(/hooks\/([a-z-]+\.mjs) (\w+)$/);
+    // A command may name its client after the event.
+    const m = command.match(/hooks\/([a-z-]+\.mjs) (\w+)(?: [a-z-]+)?$/);
     assert.ok(m, `unparsed generic command: ${command}`);
     return { event: m[2], script: m[1], generic: true };
   });
 }
 
-const HOOKS = wired();
+/** [{event, script}] for every script the launcher runs, the recording ones
+ *  and those the host waits for: Codex and a hand-wired client start each of
+ *  them as a hook of its own. */
+function recorded() {
+  const waited = Object.entries(WAITED).map(([event, rows]) => [event, rows.map((row) => row.script)]);
+  return [...Object.entries(RECORDERS), ...waited].flatMap(([event, names]) =>
+    names.map((name) => ({ event, script: `${name}.mjs` })),
+  );
+}
+
+const HOOKS = [...wired(), ...recorded()];
 const GENERIC_HOOKS = wiredGeneric();
 /** Every wired (script, event), once per payload spelling it can receive. */
 const ALL_HOOKS = [...HOOKS, ...GENERIC_HOOKS];
@@ -89,6 +103,14 @@ async function fakeLoom(mode) {
   return { url, ops, close };
 }
 
+const ORIGIN = "git@github.com:example/contract.git";
+const REPO_ID = repoIdentity(ORIGIN).id;
+const OFF = { off: true };
+
+/** The sandbox home's rules offer state for the checkout's repository. */
+const offerStateOf = (box) =>
+  JSON.parse(fs.readFileSync(path.join(box.home, ".loom", "config.json"), "utf8")).instructions_offer[REPO_ID];
+
 function sandbox() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "loom-hook-contract-"));
   const home = path.join(dir, "home");
@@ -99,7 +121,10 @@ function sandbox() {
   // A git checkout with a remote, so the hooks that read the repository run
   // their full path.
   execFileSync("git", ["init", "-q"], { cwd });
-  execFileSync("git", ["remote", "add", "origin", "git@github.com:example/contract.git"], { cwd });
+  execFileSync("git", ["remote", "add", "origin", ORIGIN], { cwd });
+  // The rules offer off: a session start then starts no background plan,
+  // whose `git ls-remote` would reach github.com and outlive the sandbox.
+  writePrivateFile(path.join(home, ".loom", "config.json"), JSON.stringify({ instructions_offer: { [REPO_ID]: OFF } }));
   const lines = [
     { type: "user", uuid: "u1", message: { role: "user", content: "fix the flaky parser test please" } },
     {
@@ -202,13 +227,16 @@ function baseEnv(box, serverUrl, extra = {}) {
     LOOM_AUTO_SIGNUP: "off",
     LOOM_CONV_SETTLE_MS: "0",
     LOOM_HOOK_TIMEOUT_MS: "700",
-    // The shunt's repository lookup has its own bound, 8 s by default: 1000,
-    // the floor resolveTimeoutMs allows, keeps a hanging server's cost near
-    // the other hooks'. code-hooks-failopen.test.mjs holds the hook to its
-    // deadline (4 s in all with a 1000 ms lookup bound).
+    // The repository lookup has its own bound, 8 s by default (2 s at most in
+    // the code hook): 1000, the floor resolveTimeoutMs allows, keeps a hanging
+    // server's cost near the other hooks'. code-hooks-failopen.test.mjs holds
+    // the code hook to its 4 s deadline.
     LOOM_SHUNT_RESOLVE_TIMEOUT_MS: "1000",
     // A hook's swallowed error then reaches stderr, which every case checks.
     LOOM_HOOK_DEBUG: "on",
+    // The prompt's code pointers on, so the hook looks the checkout up itself and
+    // their requests are held to the contract.
+    LOOM_PROMPT_PACK: "on",
     ...extra,
   });
   return env;
@@ -324,9 +352,9 @@ test("server unreachable, answering 401, or hanging: every hook stays within its
       cases.push({ ...h, label: "hang", stdin, env: env(hang.url) });
     }
     // A hanging server costs a hook at most a few request bounds (700 ms
-    // here, and the shunt's lookup at its 1000 ms floor) plus node start-up;
-    // far below any host timeout. The shunt's shipped lookup bound (8 s, a
-    // 12 s deadline) is not run here.
+    // here, and the lookup at its 1000 ms floor) plus node start-up; far below
+    // any host timeout. The code hook's shipped bounds (a 2 s lookup, a 4 s
+    // deadline) are held in code-hooks-failopen.test.mjs.
     assertContract(await runAll(cases), 8000);
   } finally {
     await unauthorized.close();
@@ -365,6 +393,10 @@ test("a well-formed session against a healthy server: every hook exits 0 silentl
     }));
     assertContract(await runAll(cases), 8000);
     assert.ok(loom.ops.length > 0, "no hook reached a healthy server");
+    // No session start started the rules offer's background plan: the
+    // provider would have stamped `refreshing_at` before its hook exited.
+    assert.deepEqual(offerStateOf(box), OFF);
+    assert.ok(!loom.ops.includes("/v1/memory.instructions_plan"), loom.ops.join(" "));
   } finally {
     await loom.close();
     await removeSandbox(box);

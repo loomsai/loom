@@ -1,0 +1,14 @@
+flowchart TB
+%% code.diagram module at 1a2b3c4
+n1["lib/ (outside)"]
+n2["cli/ (4 files)"]
+n3["code/ (77 files)"]
+n4["core/ (9 files)"]
+n5["memory/ (30 files)"]
+n6["2 more directories not shown"]
+n3 -->|"5 calls"| n1
+n5 -.->|"7 calls"| n4
+classDef more fill:#f1f3f5,stroke:#868e96,stroke-dasharray:4 3,color:#212529
+classDef external fill:#e7f5ff,stroke:#1c7ed6,color:#212529
+class n6 more
+class n1 external

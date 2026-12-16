@@ -1,0 +1,496 @@
+{
+  "legs": {
+    "semantic": {
+      "rates": [
+        {
+          "rate": 1.0,
+          "sent": 300,
+          "failed": {},
+          "p50_ms": 397.1,
+          "p95_ms": 620.0,
+          "clickhouse": {
+            "statements_per_call": 1.1,
+            "read_mib_per_call": 129.4,
+            "max_statement_memory_mib": 69.1,
+            "failed_statements": 0,
+            "clickhouse_cpu_ms_per_call": 455.83
+          },
+          "statement": {
+            "statements": 300,
+            "max_read_rows": 525086,
+            "mean_read_rows": 525086,
+            "max_read_bytes": 135711241,
+            "mean_read_bytes": 135711241,
+            "p95_ms": 332.2,
+            "columns": [
+              "loom.chunk_supersessions.doc_version",
+              "loom.chunk_supersessions.embedding_model",
+              "loom.chunk_supersessions.namespace",
+              "loom.chunk_supersessions.org",
+              "loom.chunk_supersessions.source_uri",
+              "loom.chunks.`doc_superseded_at.null`",
+              "loom.chunks.agent",
+              "loom.chunks.chunk_idx",
+              "loom.chunks.chunk_metadata",
+              "loom.chunks.content",
+              "loom.chunks.context",
+              "loom.chunks.doc_version",
+              "loom.chunks.embedding",
+              "loom.chunks.embedding_dim",
+              "loom.chunks.embedding_model",
+              "loom.chunks.ingested_at",
+              "loom.chunks.namespace",
+              "loom.chunks.org",
+              "loom.chunks.session_id",
+              "loom.chunks.source_class",
+              "loom.chunks.source_uri",
+              "loom.chunks.tags"
+            ],
+            "condition_cache": [
+              ""
+            ]
+          },
+          "host_load_1m": 9.9
+        },
+        {
+          "rate": 10.0,
+          "sent": 3000,
+          "failed": {
+            "503:BACKEND_UNAVAILABLE": 2500
+          },
+          "p50_ms": 5609.5,
+          "p95_ms": 6226.4,
+          "clickhouse": {
+            "statements_per_call": 0.2,
+            "read_mib_per_call": 21.6,
+            "max_statement_memory_mib": 70.1,
+            "failed_statements": 0,
+            "clickhouse_cpu_ms_per_call": 75.66
+          },
+          "statement": {
+            "statements": 500,
+            "max_read_rows": 525086,
+            "mean_read_rows": 525086,
+            "max_read_bytes": 135713308,
+            "mean_read_bytes": 135711062,
+            "p95_ms": 703.1,
+            "columns": [
+              "loom.chunk_supersessions.doc_version",
+              "loom.chunk_supersessions.embedding_model",
+              "loom.chunk_supersessions.namespace",
+              "loom.chunk_supersessions.org",
+              "loom.chunk_supersessions.source_uri",
+              "loom.chunks.`doc_superseded_at.null`",
+              "loom.chunks.agent",
+              "loom.chunks.chunk_idx",
+              "loom.chunks.chunk_metadata",
+              "loom.chunks.content",
+              "loom.chunks.context",
+              "loom.chunks.doc_version",
+              "loom.chunks.embedding",
+              "loom.chunks.embedding_dim",
+              "loom.chunks.embedding_model",
+              "loom.chunks.ingested_at",
+              "loom.chunks.namespace",
+              "loom.chunks.org",
+              "loom.chunks.session_id",
+              "loom.chunks.source_class",
+              "loom.chunks.source_uri",
+              "loom.chunks.tags"
+            ],
+            "condition_cache": [
+              ""
+            ]
+          },
+          "host_load_1m": 21.4
+        }
+      ],
+      "misses": [
+        "at 1 a second: read_rows 525,086 is over 330,000",
+        "at 10 a second: p95 6226.4 ms is over 1,950 ms",
+        "at 10 a second: requests failed: {'503:BACKEND_UNAVAILABLE': 2500}"
+      ]
+    },
+    "semantic-source": {
+      "rates": [
+        {
+          "rate": 1.0,
+          "sent": 300,
+          "failed": {},
+          "p50_ms": 487.7,
+          "p95_ms": 786.8,
+          "clickhouse": {
+            "statements_per_call": 1.1,
+            "read_mib_per_call": 48.0,
+            "max_statement_memory_mib": 68.1,
+            "failed_statements": 0,
+            "clickhouse_cpu_ms_per_call": 278.97
+          },
+          "statement": {
+            "statements": 300,
+            "max_read_rows": 325086,
+            "mean_read_rows": 325086,
+            "max_read_bytes": 50312528,
+            "mean_read_bytes": 50312521,
+            "p95_ms": 319.1,
+            "columns": [
+              "loom.chunk_supersessions.doc_version",
+              "loom.chunk_supersessions.embedding_model",
+              "loom.chunk_supersessions.namespace",
+              "loom.chunk_supersessions.org",
+              "loom.chunk_supersessions.source_uri",
+              "loom.chunks.`doc_superseded_at.null`",
+              "loom.chunks.agent",
+              "loom.chunks.chunk_idx",
+              "loom.chunks.chunk_metadata",
+              "loom.chunks.content",
+              "loom.chunks.context",
+              "loom.chunks.doc_version",
+              "loom.chunks.embedding",
+              "loom.chunks.embedding_dim",
+              "loom.chunks.embedding_model",
+              "loom.chunks.ingested_at",
+              "loom.chunks.namespace",
+              "loom.chunks.org",
+              "loom.chunks.session_id",
+              "loom.chunks.source_class",
+              "loom.chunks.source_uri",
+              "loom.chunks.tags"
+            ],
+            "condition_cache": [
+              ""
+            ]
+          },
+          "host_load_1m": 15.5
+        },
+        {
+          "rate": 10.0,
+          "sent": 3000,
+          "failed": {
+            "503:BACKEND_UNAVAILABLE": 2626
+          },
+          "p50_ms": 5567.1,
+          "p95_ms": 6139.0,
+          "clickhouse": {
+            "statements_per_call": 0.1,
+            "read_mib_per_call": 6.0,
+            "max_statement_memory_mib": 68.1,
+            "failed_statements": 0,
+            "clickhouse_cpu_ms_per_call": 34.48
+          },
+          "statement": {
+            "statements": 374,
+            "max_read_rows": 325086,
+            "mean_read_rows": 325086,
+            "max_read_bytes": 50313540,
+            "mean_read_bytes": 50312364,
+            "p95_ms": 519.1,
+            "columns": [
+              "loom.chunk_supersessions.doc_version",
+              "loom.chunk_supersessions.embedding_model",
+              "loom.chunk_supersessions.namespace",
+              "loom.chunk_supersessions.org",
+              "loom.chunk_supersessions.source_uri",
+              "loom.chunks.`doc_superseded_at.null`",
+              "loom.chunks.agent",
+              "loom.chunks.chunk_idx",
+              "loom.chunks.chunk_metadata",
+              "loom.chunks.content",
+              "loom.chunks.context",
+              "loom.chunks.doc_version",
+              "loom.chunks.embedding",
+              "loom.chunks.embedding_dim",
+              "loom.chunks.embedding_model",
+              "loom.chunks.ingested_at",
+              "loom.chunks.namespace",
+              "loom.chunks.org",
+              "loom.chunks.session_id",
+              "loom.chunks.source_class",
+              "loom.chunks.source_uri",
+              "loom.chunks.tags"
+            ],
+            "condition_cache": [
+              ""
+            ]
+          },
+          "host_load_1m": 24.1
+        }
+      ],
+      "misses": [
+        "at 1 a second: p95 786.8 ms is over 350 ms",
+        "at 1 a second: read_rows 325,086 is over 110,000",
+        "at 10 a second: p95 6139.0 ms is over 1,050 ms",
+        "at 10 a second: requests failed: {'503:BACKEND_UNAVAILABLE': 2626}"
+      ]
+    },
+    "lexical": {
+      "rates": [
+        {
+          "rate": 1.0,
+          "sent": 300,
+          "failed": {
+            "503:BACKEND_UNAVAILABLE": 164,
+            "504:BACKEND_TIMEOUT": 5,
+            "ReadError": 1
+          },
+          "p50_ms": 16973.1,
+          "p95_ms": 30867.7,
+          "clickhouse": {
+            "statements_per_call": 1.0,
+            "read_mib_per_call": 1218.2,
+            "max_statement_memory_mib": 463.2,
+            "failed_statements": 2,
+            "clickhouse_cpu_ms_per_call": 4101.76
+          },
+          "statement": {
+            "statements": 133,
+            "max_read_rows": 556580,
+            "mean_read_rows": 554903,
+            "max_read_bytes": 2837049182,
+            "mean_read_bytes": 2836652499,
+            "p95_ms": 24556.4,
+            "columns": [
+              "loom.chunk_supersessions.doc_version",
+              "loom.chunk_supersessions.embedding_model",
+              "loom.chunk_supersessions.namespace",
+              "loom.chunk_supersessions.org",
+              "loom.chunk_supersessions.source_uri",
+              "loom.chunks.`doc_superseded_at.null`",
+              "loom.chunks.agent",
+              "loom.chunks.chunk_idx",
+              "loom.chunks.chunk_metadata",
+              "loom.chunks.content",
+              "loom.chunks.content_lc",
+              "loom.chunks.context",
+              "loom.chunks.context_lc",
+              "loom.chunks.doc_version",
+              "loom.chunks.embedding",
+              "loom.chunks.embedding_dim",
+              "loom.chunks.embedding_model",
+              "loom.chunks.ingested_at",
+              "loom.chunks.namespace",
+              "loom.chunks.org",
+              "loom.chunks.session_id",
+              "loom.chunks.source_class",
+              "loom.chunks.source_uri",
+              "loom.chunks.tags"
+            ],
+            "condition_cache": [
+              ""
+            ]
+          },
+          "host_load_1m": 40.4
+        },
+        {
+          "rate": 10.0,
+          "sent": 3000,
+          "failed": {
+            "503:BACKEND_UNAVAILABLE": 2494,
+            "not sent at the in-flight cap": 386
+          },
+          "p50_ms": 17895.1,
+          "p95_ms": 23214.2,
+          "clickhouse": {
+            "statements_per_call": 0.1,
+            "read_mib_per_call": 108.9,
+            "max_statement_memory_mib": 471.4,
+            "failed_statements": 0,
+            "clickhouse_cpu_ms_per_call": 368.52
+          },
+          "statement": {
+            "statements": 120,
+            "max_read_rows": 556580,
+            "mean_read_rows": 554719,
+            "max_read_bytes": 2837085458,
+            "mean_read_bytes": 2836635506,
+            "p95_ms": 12138.0,
+            "columns": [
+              "loom.chunk_supersessions.doc_version",
+              "loom.chunk_supersessions.embedding_model",
+              "loom.chunk_supersessions.namespace",
+              "loom.chunk_supersessions.org",
+              "loom.chunk_supersessions.source_uri",
+              "loom.chunks.`doc_superseded_at.null`",
+              "loom.chunks.agent",
+              "loom.chunks.chunk_idx",
+              "loom.chunks.chunk_metadata",
+              "loom.chunks.content",
+              "loom.chunks.content_lc",
+              "loom.chunks.context",
+              "loom.chunks.context_lc",
+              "loom.chunks.doc_version",
+              "loom.chunks.embedding",
+              "loom.chunks.embedding_dim",
+              "loom.chunks.embedding_model",
+              "loom.chunks.ingested_at",
+              "loom.chunks.namespace",
+              "loom.chunks.org",
+              "loom.chunks.session_id",
+              "loom.chunks.source_class",
+              "loom.chunks.source_uri",
+              "loom.chunks.tags"
+            ],
+            "condition_cache": [
+              ""
+            ]
+          },
+          "host_load_1m": 52.1
+        }
+      ],
+      "misses": [
+        "at 1 a second: p95 30867.7 ms is over 650 ms",
+        "at 1 a second: requests failed: {'503:BACKEND_UNAVAILABLE': 164, '504:BACKEND_TIMEOUT': 5, 'ReadError': 1}",
+        "at 10 a second: p95 23214.2 ms is over 1,950 ms",
+        "at 10 a second: requests failed: {'503:BACKEND_UNAVAILABLE': 2494, 'not sent at the in-flight cap': 386}"
+      ]
+    },
+    "hybrid": {
+      "rates": [
+        {
+          "rate": 1.0,
+          "sent": 300,
+          "failed": {
+            "503:BACKEND_UNAVAILABLE": 167
+          },
+          "p50_ms": 15005.5,
+          "p95_ms": 28185.9,
+          "clickhouse": {
+            "statements_per_call": 1.4,
+            "read_mib_per_call": 1267.4,
+            "max_statement_memory_mib": 502.1,
+            "failed_statements": 0,
+            "clickhouse_cpu_ms_per_call": 4189.07
+          },
+          "statement": {
+            "statements": 133,
+            "max_read_rows": 526172,
+            "mean_read_rows": 526172,
+            "max_read_bytes": 145781904,
+            "mean_read_bytes": 145778219,
+            "p95_ms": 1832.2,
+            "columns": [
+              "loom.chunk_supersessions.doc_version",
+              "loom.chunk_supersessions.embedding_model",
+              "loom.chunk_supersessions.namespace",
+              "loom.chunk_supersessions.org",
+              "loom.chunk_supersessions.source_uri",
+              "loom.chunks.`doc_superseded_at.null`",
+              "loom.chunks.agent",
+              "loom.chunks.chunk_idx",
+              "loom.chunks.chunk_metadata",
+              "loom.chunks.content",
+              "loom.chunks.context",
+              "loom.chunks.doc_version",
+              "loom.chunks.embedding",
+              "loom.chunks.embedding_dim",
+              "loom.chunks.embedding_model",
+              "loom.chunks.ingested_at",
+              "loom.chunks.namespace",
+              "loom.chunks.org",
+              "loom.chunks.session_id",
+              "loom.chunks.source_class",
+              "loom.chunks.source_uri",
+              "loom.chunks.tags"
+            ],
+            "condition_cache": [
+              ""
+            ]
+          },
+          "host_load_1m": 52.6
+        },
+        {
+          "rate": 10.0,
+          "sent": 3000,
+          "failed": {
+            "503:BACKEND_UNAVAILABLE": 2795,
+            "not sent at the in-flight cap": 79
+          },
+          "p50_ms": 15345.8,
+          "p95_ms": 22076.4,
+          "clickhouse": {
+            "statements_per_call": 0.1,
+            "read_mib_per_call": 120.2,
+            "max_statement_memory_mib": 471.1,
+            "failed_statements": 0,
+            "clickhouse_cpu_ms_per_call": 393.44
+          },
+          "statement": {
+            "statements": 126,
+            "max_read_rows": 526172,
+            "mean_read_rows": 526172,
+            "max_read_bytes": 145781904,
+            "mean_read_bytes": 145777722,
+            "p95_ms": 1866.8,
+            "columns": [
+              "loom.chunk_supersessions.doc_version",
+              "loom.chunk_supersessions.embedding_model",
+              "loom.chunk_supersessions.namespace",
+              "loom.chunk_supersessions.org",
+              "loom.chunk_supersessions.source_uri",
+              "loom.chunks.`doc_superseded_at.null`",
+              "loom.chunks.agent",
+              "loom.chunks.chunk_idx",
+              "loom.chunks.chunk_metadata",
+              "loom.chunks.content",
+              "loom.chunks.context",
+              "loom.chunks.doc_version",
+              "loom.chunks.embedding",
+              "loom.chunks.embedding_dim",
+              "loom.chunks.embedding_model",
+              "loom.chunks.ingested_at",
+              "loom.chunks.namespace",
+              "loom.chunks.org",
+              "loom.chunks.session_id",
+              "loom.chunks.source_class",
+              "loom.chunks.source_uri",
+              "loom.chunks.tags"
+            ],
+            "condition_cache": [
+              ""
+            ]
+          },
+          "host_load_1m": 44.4
+        }
+      ],
+      "misses": [
+        "at 1 a second: p95 28185.9 ms is over 950 ms",
+        "at 1 a second: requests failed: {'503:BACKEND_UNAVAILABLE': 167}",
+        "at 10 a second: p95 22076.4 ms is over 2,850 ms",
+        "at 10 a second: requests failed: {'503:BACKEND_UNAVAILABLE': 2795, 'not sent at the in-flight cap': 79}"
+      ]
+    }
+  },
+  "load": {
+    "load_s": 177.0,
+    "as_inserted": {
+      "partitions": [
+        {
+          "partition": "202609",
+          "chunks": 540000,
+          "parts": 10
+        }
+      ],
+      "text_index_bytes": 47472628
+    },
+    "merge_s": 128.1,
+    "merged": {
+      "partitions": [
+        {
+          "partition": "202609",
+          "chunks": 540000,
+          "parts": 1
+        }
+      ],
+      "text_index_bytes": 0
+    }
+  },
+  "size": "fifth",
+  "server": {
+    "build": "4439c887c",
+    "embedding_model": "fake-ngram-3072"
+  },
+  "host": {
+    "cores": 8,
+    "memory_gb": 31
+  }
+}

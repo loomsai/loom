@@ -115,12 +115,17 @@ def test_summary_and_decile_profile() -> None:
 
 
 def test_run_id_reaches_the_event_row() -> None:
-    assert run_id_of({"run_id": "cc-abc"}) == "cc-abc"
-    assert run_id_of({"run_id": 42}) == "42"
-    assert run_id_of({"run_id": "-"}) == "" and run_id_of({"run_id": "  "}) == ""
-    assert run_id_of({"run_id": True}) == "" and run_id_of({"run_id": ["x"]}) == ""
-    assert run_id_of(None) == "" and run_id_of({}) == ""
-    assert len(run_id_of({"run_id": "x" * 500})) == 128
+    declared = {"run_id"}  # an op whose input has the field
+    assert run_id_of({"run_id": "cc-abc"}, declared) == "cc-abc"
+    assert run_id_of({"run_id": 42}, declared) == "42"
+    assert run_id_of({"run_id": "-"}, declared) == ""
+    assert run_id_of({"run_id": "  "}, declared) == ""
+    assert run_id_of({"run_id": True}, declared) == ""
+    assert run_id_of({"run_id": ["x"]}, declared) == ""
+    assert run_id_of(None, declared) == "" and run_id_of({}, declared) == ""
+    assert len(run_id_of({"run_id": "x" * 500}, declared)) == 128
+    # Named on an op whose input has no such field, it is not the row's run.
+    assert run_id_of({"run_id": "cc-abc"}, {"query"}) == ""
     ev = AgentEvent(
         ts=datetime.now(UTC),
         org="o",

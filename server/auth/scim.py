@@ -30,20 +30,21 @@ from typing import TYPE_CHECKING, Any
 from server.auth import login, revocation, service_accounts
 from server.auth.scim_people import refuses_subject as refuses_subject
 from server.auth.scim_people import requires_provisioning as requires_provisioning
-from server.core import leases, scim_tokens, shielded
+from server.core import ch_params, leases, scim_tokens, shielded
 from server.core.ch import get_client, own_write_reads
 from server.core.datetimes import as_aware_utc
 from server.core.grant_sql import LIVE_GRANT
+from server.core.logging_config import log_value
 from server.core.scim_tokens import tokens as tokens
 from server.core.versions import next_version
 from server.observability import audit
 from server.settings import settings
 
 if TYPE_CHECKING:
-    from server.auth.jwt import AuthInfo
+    from server.auth.jwt import AuthorizationClaims
 
 
-async def refuses_auth(auth: AuthInfo, *, org: str | None = None) -> bool:
+async def refuses_auth(auth: AuthorizationClaims, *, org: str | None = None) -> bool:
     """Check the effective person and every bearer, creator and parent behind it."""
     from server.auth.gateway import is_end_user
     from server.auth.scim_people import MAX_ITEMS
@@ -93,6 +94,8 @@ _BY = "scim"
 _ID_NAMESPACE = uuid.UUID("6f1c3e0a-5b7d-4c2e-9a41-2d8f0b6e7c13")
 _LEASE_TTL_S = 60.0
 _LEASE_WAIT_S = 10.0
+# not a setting: a statement's ids stay well inside the HTTP request bounds.
+_IDS_PER_READ = 1000
 
 
 class Exists(Exception):
@@ -183,19 +186,45 @@ async def page(
 
 
 async def deactivated(email: str) -> bool:
-    """Whether SCIM has deactivated `email`, deleted users included, also once
-    SCIM is turned off: a deactivated email with no account has no revocation,
-    only this row, to keep it out. Raises `SignInUnavailable` when it cannot
-    read: a sign-in must not pass unchecked."""
-    try:
-        with own_write_reads():  # a deactivation may have landed a moment ago elsewhere
-            row = await get_client().query_one(
-                f"SELECT 1 AS x FROM {TABLE} FINAL WHERE id = {{id:String}} AND active = 0",
-                params={"id": user_id(email)},
+    """One address's `any_deactivated`: the sign-in check."""
+    return await any_deactivated([email])
+
+
+async def any_deactivated(emails: list[str]) -> bool:
+    """Whether SCIM has deactivated any of `emails`, deleted users included, also once
+    SCIM is turned off: a deactivated email with no account has no revocation, only
+    this row, to keep it out. Reads at most `_IDS_PER_READ` ids per statement and stops
+    at the first hit. Raises `SignInUnavailable` when it cannot read: a sign-in must not
+    pass unchecked."""
+    ids = sorted({user_id(email) for email in emails})
+    for start in range(0, len(ids), _IDS_PER_READ):
+        try:
+            with own_write_reads():  # a deactivation may have landed a moment ago elsewhere
+                row = await get_client().query_one(
+                    f"SELECT 1 AS x FROM {TABLE} FINAL WHERE id IN {{ids:Array(String)}} "
+                    "AND active = 0 LIMIT 1",
+                    params={"ids": ids[start : start + _IDS_PER_READ]},
+                )
+        except Exception as e:  # a read that failed or ran out of time: retryable
+            raise login.SignInUnavailable from e
+        if row is not None:
+            return True
+    return False
+
+
+async def deleted_subjects(subjects: Sequence[str]) -> set[str]:
+    """Those of `subjects` a deleted SCIM user's row names."""
+    named: set[str] = set()
+    with own_write_reads():  # a delete may have landed a moment ago on another replica
+        for part in ch_params.chunks(sorted(set(subjects))):
+            rows = await get_client().query_all(
+                f"SELECT DISTINCT arrayJoin(arrayIntersect(subjects, {{subjects:Array(String)}})) "
+                f"AS subject FROM {TABLE} FINAL "
+                "WHERE deleted AND hasAny(subjects, {subjects:Array(String)})",
+                params={"subjects": part},
             )
-    except Exception as e:  # a read that failed or ran out of time: retryable
-        raise login.SignInUnavailable from e
-    return row is not None
+            named.update(str(row["subject"]) for row in rows)
+    return named
 
 
 async def create(
@@ -301,7 +330,8 @@ def _note_another_name(uid: str, user_name: str, email: str) -> None:
     if normalized(user_name) != normalized(email):
         # Deactivations follow the email: say so where an operator will look.
         log.warning(
-            "scim: user %s has a userName other than its email; Loom keys on the email", uid
+            "scim: user %s has a userName other than its email; Loom keys on the email",
+            log_value(uid),
         )
 
 
@@ -399,12 +429,16 @@ async def _revoke_tokens(row: dict[str, Any], *, previous_subjects: Sequence[str
     # reactivation's or an operator's cutoff stays live.
     from server.auth.account_lifecycle import stop_connections
 
-    await stop_connections(
-        sorted(set(row["subjects"]) | set(previous_subjects)),
-        erase_owner=bool(row["deleted"]),
-        respect_cutoff=True,
-    )
-    await service_accounts.revoke_created_by(row["subjects"], revoked_by=_BY)
+    try:
+        await stop_connections(
+            sorted(set(row["subjects"]) | set(previous_subjects)),
+            erase_owner=bool(row["deleted"]),
+            respect_cutoff=True,
+        )
+    finally:
+        # Service accounts are revoked even when the connection stop or an owner's
+        # erasure fails.
+        await service_accounts.revoke_created_by(row["subjects"], revoked_by=_BY)
 
 
 async def _repair_failed_connections(row: dict[str, Any], *, erase_owner: bool) -> None:
@@ -412,12 +446,11 @@ async def _repair_failed_connections(row: dict[str, Any], *, erase_owner: bool) 
     from server.auth.account_lifecycle import stop_connections
 
     async def repair() -> None:
-        # Directory discovery and every local cleanup write share the same finite bound.
         async with asyncio.timeout(settings.knowledge_connected_stop_timeout_s):
             subjects = sorted(set(row["subjects"]) | set(await _subjects(row["email"])))
-            await stop_connections(
-                subjects, revoke=False, erase_owner=erase_owner, respect_cutoff=True
-            )
+        # stop_subjects bounds the stop and the owner erasure in a window each; an outer
+        # bound here could spend the erasure's time on the stop.
+        await stop_connections(subjects, revoke=False, erase_owner=erase_owner, respect_cutoff=True)
 
     try:
         await shielded.to_its_end(repair(), name="SCIM connection cleanup")

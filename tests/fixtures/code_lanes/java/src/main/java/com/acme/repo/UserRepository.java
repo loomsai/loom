@@ -35,12 +35,11 @@ public class UserRepository {
         return jdbc.update("DELETE FROM sessions WHERE user_id = " + id);
     }
 
-    public void migrate(Connection c) throws Exception {
+    public List<String> migrate(Connection c) throws Exception {
         try (var st = c.createStatement()) {
             st.execute("CREATE TABLE IF NOT EXISTS sessions (id BIGSERIAL PRIMARY KEY, user_id BIGINT, expires TIMESTAMPTZ)");
             st.execute(String.format("INSERT INTO %s (user_id) VALUES (?)", "sessions"));
         }
-        String label = "Update available";
-        String hint = "Select a user first";
+        return List.of("Update available", "Select a user first");
     }
 }

@@ -52,7 +52,7 @@ def stored_links(monkeypatch):
     monkeypatch.setattr(settings, "tracker_code_namespace_bindings_json", "{}")
     monkeypatch.setattr("server.code.app.reads.code_index", Repository)
     monkeypatch.setattr("server.core.ch.get_client", lambda: SimpleNamespace(_client=object()))
-    monkeypatch.setattr("server.auth.authz.row_in_scope", readable)
+    monkeypatch.setattr("server.auth.authz.row_reach", readable)
     monkeypatch.setattr("server.identity.app.namespace_kinds.kind_map", kinds)
     monkeypatch.setattr("server.code.domain.scope.current_code_scope", lambda: None)
     monkeypatch.setattr("server.identity.app.request_scope.request_scope", lambda: WHOLE_NAMESPACE)

@@ -1,7 +1,7 @@
 [project]
 name = "clickhouse-loom"
-version = "1.3.0"
-description = "Python SDK for ClickHouse Loom, a self-hosted server that gives AI agents shared long-term memory, document search and a code index."
+version = "1.4.1"
+description = "Python SDK for ClickHouse Loom, memory for coding agents, linked to your code. The server is self-hosted and stores shared memory, a code index, document search, decision records, and run history."
 requires-python = ">=3.11"
 license = "Apache-2.0"
 # A copy of the repository LICENSE: hatch cannot reach files above this directory.
@@ -21,6 +21,14 @@ keywords = [
   "knowledge-base",
   "llm",
   "sdk",
+  "coding-agents",
+  "claude-code",
+  "codex",
+  "cursor",
+  "code-index",
+  "memory-linked-to-code",
+  "decision-records",
+  "mcp-server",
 ]
 classifiers = [
   "Development Status :: 4 - Beta",
@@ -50,7 +58,11 @@ dependencies = ["httpx[http2]>=0.27"]
 
 [project.optional-dependencies]
 agno = ["agno>=3.2,<3.3"]
-haystack = ["haystack-ai>=3.5,<3.6"]
+# The document-store protocol this adapter implements, through the 3.x line.
+# 4.0 stays out until the adapter has been run against it. The sdk-python-adapters
+# job installs the lower bound (lowest-direct, Python 3.11) and the newest release
+# inside the range (highest, Python 3.12).
+haystack = ["haystack-ai>=3.5,<4"]
 # A bot that proves a key (loom.machine) signs its client assertion with these.
 machine = ["pyjwt[crypto]>=2.8"]
 # The same, with the key read from AWS Secrets Manager (LOOM_CLIENT_KEY_SECRET).
@@ -72,8 +84,11 @@ pydantic-ai = ["pydantic-ai-slim>=2.68,<3"]
 # its agent and tool APIs between minor versions.
 ag2 = ["ag2>=1.3,<1.4"]
 # Agent Framework 1.26 has the ContextProvider before_run/after_run hooks the adapter
-# implements; the framework is semver past 1.0.
-agent-framework = ["agent-framework-core>=1.26,<1.27"]
+# implements; the framework is semver past 1.0. Its import passes a version to
+# opentelemetry._logs.get_logger positionally, a TypeError on opentelemetry-api 1.46,
+# which its own >=1.39,<2 range admits: the opentelemetry-api bound goes when the
+# framework range moves to a release that imports on 1.46.
+agent-framework = ["agent-framework-core>=1.26,<1.27", "opentelemetry-api>=1.39,<1.46"]
 # Anthropic exposes the memory tool as a beta API that can change between SDK minors.
 claude-memory = ["anthropic>=2.11,<2.12"]
 # ADK 2.14 has get_active_events and the memory service's add_memory and delete_memory;
@@ -87,8 +102,8 @@ pipecat = ["pipecat-ai>=1.16,<1.17"]
 dspy = ["dspy>=3.5,<3.6"]
 
 [project.urls]
-Homepage = "https://clickhouse.github.io/loom/"
-Documentation = "https://clickhouse.github.io/loom/reference/python-sdk/"
+Homepage = "https://loom.clickhouse.com/docs/"
+Documentation = "https://loom.clickhouse.com/docs/reference/python-sdk/"
 Repository = "https://github.com/ClickHouse/loom"
 Issues = "https://github.com/ClickHouse/loom/issues"
 

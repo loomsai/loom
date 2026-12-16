@@ -496,12 +496,12 @@ def _convert(tmp_path: Path) -> dict:
     docs = _docs()
     with (
         patch.object(scip_to_delta, "_ensure_scip_pb2", return_value=_PB),
-        patch.object(scip_to_delta, "_stream_documents", lambda data, pb, **_: iter(docs)),
+        patch.object(scip_to_delta, "_indexed_documents", lambda *a: enumerate(docs)),
         patch.object(scip_to_delta, "_top_level_records", lambda data: iter([])),
         patch.object(
             scip_to_delta,
             "_ctor_overloads",
-            lambda records, pb: {
+            lambda data, pb, skips: {
                 "DB::Widget": [
                     "(scip:49f6e7a06ebc5aa8)",
                     "(scip:d4f767463ce0a6b3)",
@@ -555,7 +555,10 @@ def test_converter_binds_the_type_on_the_line_after_the_factory(tmp_path: Path) 
     far = by_fn["DB::useFarType"]
     assert [g[3:] for g in far if g[4] == 0.8] == [(23, 0.8)] * 3
     assert ("DB::useFarType", "DB::Widget::Widget", "(scip:d4f767463ce0a6b3)", 24, 1.0) in far
-    assert delta["stats"]["factory_ctor_edges"] == 13 and delta["features"] == ["ctor_calls"]
+    assert delta["stats"]["factory_ctor_edges"] == 13 and delta["features"] == [
+        "ctor_calls",
+        "full",
+    ]
 
 
 def test_span_rule_shapes() -> None:
@@ -568,8 +571,8 @@ def test_span_rule_shapes() -> None:
         "  DB::Widget>();",
     ]
     ends = [(0, len("auto w = std::make_shared")), (3, len("auto p = make_unique"))]
-    assert f(lines, [1, 4, 10], ends) == 0
-    assert f(lines, [4, 6, 12], ends) == 3  # qualifier and cv across the break
+    assert f(lines, [1, 4, 10], ends) == ends[0]
+    assert f(lines, [4, 6, 12], ends) == ends[1]  # qualifier and cv across the break
     assert f(lines, [2, 0, 1], ends) is None  # nothing factory-shaped between
     assert f(None, [1, 4, 10], ends) is None and f(lines, [1, 4, 10], []) is None
     # a factory whose own line already closed the template list: not this token's

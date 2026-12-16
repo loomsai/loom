@@ -151,6 +151,16 @@ async def test_unmarked_widening_stays_lazy(world, dropped, expected):
     assert not checked.marked
 
 
+@pytest.mark.parametrize("marked", [True, False])
+async def test_no_pass_reads_the_documents_of_its_hits(world, marked):
+    """Fails when a pass of the passages, which are served as text and never as hits,
+    asks its search for each hit's document fields: the first pass or the wide one."""
+    world.first = [hit("first", noise=True)]
+    await collect(world, marked=marked)
+    assert [q.input.top_k for q in world.queries] == [2, 8]
+    assert [q.document_fields for q in world.queries] == [False, False]
+
+
 async def test_loss_reselects_both_complete_saved_ordinary_widths(world):
     world.first = [hit("private")]
     world.first_ordinary = [hit("ordinary-noise", noise=True), hit("ordinary-k")]

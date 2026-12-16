@@ -22,6 +22,7 @@ import server.core.idempotency as idempotency
 import server.transport.mcp_call as mcp_call
 import server.transport.mcp_outcome as mcp_outcome
 from server.auth.jwt import AuthInfo, TokenError
+from server.observability import degradations
 from server.operations.base import Operation, Role
 from server.settings import settings
 from server.settings.catalog import OP_BUDGETS_P99_MS
@@ -50,6 +51,8 @@ def env(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     rows: dict[str, tuple[str, Any]] = {}
 
     async def _handler(inp: Any) -> _Out:
+        if inp.text == "degraded":
+            degradations.partial("rerank", "input_order_kept", "ReadTimeout")
         ran.append(inp.text)
         return _Out(calls=len(ran))
 
@@ -103,7 +106,7 @@ def env(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setattr(idempotency, "check", _check)
     monkeypatch.setattr(idempotency, "store", _store)
     monkeypatch.setattr(member_writes, "authorize_op", _noop)
-    monkeypatch.setattr("server.transport.gates._admitted", _noop)
+    monkeypatch.setattr("server.transport.gates.admitted", _noop)
     monkeypatch.setattr("server.auth.personal_namespace.ensure_personal_namespace_cached", _noop)
     monkeypatch.setattr(settings, "auth_required", True)
     monkeypatch.setattr(type(settings), "auth_actually_required", lambda self: True)
@@ -141,6 +144,19 @@ def _http(env: dict[str, Any], body: dict[str, Any], key: str) -> Any:
 def _mcp(env: dict[str, Any], body: dict[str, Any], key: str) -> dict[str, Any]:
     params = {"name": TOOL, "arguments": {**body, "_idempotency_key": key}}
     return asyncio.run(mcp_call._call_tool(1, params, auth=env["alice"]))["result"]
+
+
+def test_a_replay_carries_the_degraded_its_first_answer_named(env: dict[str, Any]) -> None:
+    """The stored answer names its fallbacks; a retry serves them on both transports,
+    though nothing degraded on the retry itself."""
+    body = {**BODY, "text": "degraded"}
+    first = _mcp(env, body, "k-degraded")["structuredContent"]
+    again = _mcp(env, body, "k-degraded")
+    over_http = _http(env, body, "k-degraded").json()
+    assert again["_meta"]["idempotentReplay"] is True
+    for out in (first, again["structuredContent"], over_http):
+        assert out["degraded"] == ["rerank: input_order_kept (ReadTimeout)"]
+    assert env["ran"] == ["degraded"]
 
 
 def test_an_http_key_replays_over_mcp(env: dict[str, Any]) -> None:
@@ -215,13 +231,26 @@ def test_a_read_only_op_keeps_no_replay(
     assert env["ran"] == ["hi", "hi"]
 
 
-def test_a_replay_is_ledgered_with_the_time_its_lookup_took(
+def test_a_replay_is_ledgered_from_the_requests_start(
     env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Not 0 ms: a replay's latency is among the SLI's successful ones."""
+    """Not 0 ms: a replay is timed from the request's start, its lookup included, and its
+    latency is among the SLI's successful ones."""
     import time
 
+    from server.core import request_work
     from server.transport import http as http_mod
+    from server.transport.request_scope import HTTPApplication
+
+    # Served as in production: the outermost ASGI layer stamps the request's start.
+    app = HTTPApplication()
+    app.include_router(http_mod.build_router())
+    env = {**env, "http": TestClient(app)}
+
+    async def _mcp_in_a_request() -> dict[str, Any]:
+        params = {"name": TOOL, "arguments": {**BODY, "_idempotency_key": "k-latency"}}
+        with request_work.http_owner({}):
+            return (await mcp_call._call_tool(1, params, auth=env["alice"]))["result"]
 
     check = idempotency.check
 
@@ -241,7 +270,7 @@ def test_a_replay_is_ledgered_with_the_time_its_lookup_took(
     assert _http(env, BODY, "k-latency").status_code == 200
     latencies.clear()  # the first call ran its handler
     assert _http(env, BODY, "k-latency").headers.get("X-Idempotent-Replay") == "true"
-    assert _mcp(env, BODY, "k-latency")["_meta"]["idempotentReplay"] is True
+    assert asyncio.run(_mcp_in_a_request())["_meta"]["idempotentReplay"] is True
     assert len(latencies) == 2 and all(
         20 <= ms <= (time.perf_counter() - start) * 1000 for ms in latencies
     )

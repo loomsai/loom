@@ -141,9 +141,10 @@ test.describe("settings tabs", () => {
     await expect(page.getByRole("heading", { name: "Never save" })).toBeVisible();
     await expect(page.getByRole("button", { name: "Import a document" })).toBeVisible();
     await expect.poll(() => blacklistReads).toBe(1);
-    // A suggested pattern fills the form, never the clipboard.
+    // A suggested pattern fills the form, with the type it matches as, never the clipboard.
     await page.getByRole("button", { name: "API keys" }).click();
-    await expect(page.getByLabel("Substring to block")).toHaveValue("sk-[A-Za-z0-9]{20,}");
+    await expect(page.getByLabel("Regular expression to block")).toHaveValue("sk-[A-Za-z0-9]{20,}");
+    await expect(page.getByLabel("Match as")).toContainText("Regular expression");
     await shot(page, "21-settings-memory");
     await page.getByRole("button", { name: "Import a document" }).click();
     await expect(page.getByRole("dialog", { name: "Import a document" })).toBeVisible();
@@ -265,6 +266,8 @@ test("a restricted repository is picked by repository and branch in the token fo
     });
   });
   await page.goto("/settings");
+  // A CI token writes as itself: a Standard token, picked before Create token is enabled.
+  await page.getByRole("radio", { name: "Standard token" }).click();
   await page.getByRole("radio", { name: "Only what you choose" }).click();
   const repo = page.getByRole("checkbox", { name: "Read every branch of acme/private" });
   await expect(repo).toBeVisible();

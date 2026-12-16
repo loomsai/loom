@@ -80,7 +80,13 @@ def _ledger(monkeypatch: pytest.MonkeyPatch, row: dict[str, Any]) -> dict[str, A
     rec: dict[str, Any] = {"unfolded": []}
 
     async def _get(inp: Any) -> Any:
-        return NS(value=row, content_sha256="h")
+        return NS(
+            value=row,
+            content_sha256="h",
+            agent=inp.agent,
+            user_id=inp.user_id,
+            session_id=inp.session_id,
+        )
 
     async def _set(inp: Any) -> Any:
         row.clear()

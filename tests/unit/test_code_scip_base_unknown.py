@@ -16,14 +16,18 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from server.code.app.index import compiler_tier as shared
+from server.code.app.index.output_mask import Unmasked
 from server.code.workers import scip_go_delta as go_w
 from server.code.workers import scip_py_delta as py_w
 from tests.unit.code_fixtures import repo_config
 
 
 def test_exit_3_is_base_unknown_and_other_exits_stay_plain_errors() -> None:
-    assert isinstance(shared.harness_failure(shared.BASE_UNKNOWN_EXIT, "gone"), shared.BaseUnknown)
-    err = shared.harness_failure(1, "boom")
+    assert isinstance(
+        shared.harness_failure(shared.BASE_UNKNOWN_EXIT, "gone", Unmasked(b"gone")),
+        shared.BaseUnknown,
+    )
+    err = shared.harness_failure(1, "boom", Unmasked(b"boom"))
     assert not isinstance(err, shared.BaseUnknown) and "harness exit 1: boom" in str(err)
 
 
@@ -55,7 +59,7 @@ async def test_the_python_worker_clears_its_watermark_on_base_unknown(
         return None
 
     async def gone(*a, **kw):
-        raise shared.harness_failure(shared.BASE_UNKNOWN_EXIT, "base aaaa not found")
+        raise shared.harness_failure(shared.BASE_UNKNOWN_EXIT, "base aaaa not found", Unmasked(b""))
 
     monkeypatch.setattr(py_w, "git", fake_git)
     monkeypatch.setattr(py_w, "_run_harness", gone)

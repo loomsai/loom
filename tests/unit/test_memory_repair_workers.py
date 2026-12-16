@@ -11,6 +11,7 @@ state, and each test swaps in its own copy.
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Iterator
 from datetime import datetime
 from typing import Any
@@ -36,8 +37,6 @@ def _own_registry(monkeypatch: pytest.MonkeyPatch) -> Iterator[worker_status.Wor
 @pytest.fixture(autouse=True)
 def _calibration_left_as_found(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ec, "_calibration", ec.get_calibration())
-    monkeypatch.setattr(ec, "_ns_overrides", {})
-    monkeypatch.setattr(ec, "_ns_negative_at", {})
 
 
 # --- projection_repair -----------------------------------------------------------
@@ -346,10 +345,10 @@ async def test_a_pass_drops_the_cached_per_namespace_thresholds(
 
     ec.set_calibration(_calibration())
     calls = _wire_probe(monkeypatch, [_calibration()])
-    ec._ns_overrides[("acme", "shop")] = None
+    ec._ns_calibrations.put(("acme", "shop"), (time.monotonic(), None, ""))
     result = await recalibration.run_pass()
     assert result.ran is True and calls == [{}]
-    assert ec._ns_overrides == {}
+    assert len(ec._ns_calibrations) == 0
 
 
 # --- reflection_distill ----------------------------------------------------------
@@ -370,6 +369,8 @@ async def test_the_distill_pass_reads_every_setting_and_records_its_counts(
         reflection_distill_min_confidence=0.9,
         reflection_distill_min_pair_similarity=0.6,
         reflection_distill_model="gpt-4o-mini",
+        reflection_distill_active_run_wait_hours=5,
+        reflection_distill_max_pages_per_pass=3,
     )
     seen: list[DistillConfig] = []
 
@@ -378,6 +379,7 @@ async def test_the_distill_pass_reads_every_setting_and_records_its_counts(
         return DistillResult(
             sessions_scanned=5,
             labelled=4,
+            deferred=2,
             by_outcome={"success": 3, "failure": 1},
             contrast_candidates=1,
             reflections_written=1,
@@ -387,10 +389,11 @@ async def test_the_distill_pass_reads_every_setting_and_records_its_counts(
 
     monkeypatch.setattr(reflection_distill, "run_distillation", _distill)
     await reflection_distill.run_pass()
-    assert seen == [DistillConfig(3, 7, 2, 0.9, 0.6, "gpt-4o-mini")]
+    assert seen == [DistillConfig(3, 7, 2, 0.9, 0.6, "gpt-4o-mini", 5, 3)]
     assert _own_registry.snapshot()["reflection_distill"]["last_outcome"] == {
         "sessions_scanned": 5,
         "labelled": 4,
+        "deferred": 2,
         "by_outcome": {"success": 3, "failure": 1},
         "contrast_candidates": 1,
         "reflections_written": 1,

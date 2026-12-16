@@ -318,7 +318,16 @@ async def test_each_write_path_leaves_its_event_and_version(
     await ops("memory.bulk_set", entries=[{"memory_key": "k/two", "value": "bulk new"}], **a)
     by_id = await ops("memory.update_by_id", memory_id=first["memory_id"], value="by id")
     deleted = await ops("memory.delete", memory_key="k/one", **a)
-    restored = await ops("memory.restore", memory_key="k/one", **a)
+    refused = await ops("memory.restore", memory_key="k/one", expect=422, **a)
+    assert refused["detail"]["reason"] == "forgotten"
+    automatic = await ops("memory.set", memory_key="k/auto", value="automatic retirement", **a)
+    from server.memory.api.models_crud import MemoryDeleteInput
+    from tests.integration._memory import retire_reversibly
+
+    await retire_reversibly(
+        MemoryDeleteInput(org=ORG, namespace=ops.ns, agent="assistant", memory_key="k/auto")
+    )
+    restored = await ops("memory.restore", memory_key="k/auto", **a)
     head = await ops("memory.get", memory_key="k/two", **a)
     dv = await ops("memory.delete_version", memory_key="k/two", version=head["version"], **a)
     redacted = await ops(
@@ -338,7 +347,8 @@ async def test_each_write_path_leaves_its_event_and_version(
         ("memory.revised", "k/one", versions["k/one"]),
         ("memory.revised", "k/one", by_id["new_version"]),
         ("memory.tombstoned", "k/one", deleted["version"]),
-        ("memory.restored", "k/one", restored["version"]),
+        ("memory.written", "k/auto", automatic["version"]),
+        ("memory.restored", "k/auto", restored["version"]),
         ("memory.tombstoned", "k/two", dv["version"]),
         ("memory.redacted", "k/one", first["version"]),
         # The restatement copies the redacted text, so the redaction scrubs it too.
@@ -351,14 +361,14 @@ async def test_each_write_path_leaves_its_event_and_version(
     assert sorted(_outbox(ch_client, ops.ns)) == sorted(expected)
 
 
-async def test_clear_and_a_conflict_resolve_announce_what_they_tombstone(
+async def test_clear_and_a_conflict_resolve_announce_what_they_retire(
     ops: Ops, receiver: Receiver, ch_client: Any
 ) -> None:
     a = {"agent": "assistant"}
     # 0.60 admits the fake n-gram embedder's distance for the two style texts below
     # (test_memory_conflicts uses the same pair).
     await ops("namespace.register", owner_email="itest@loom", conflict_threshold=0.60, **a)
-    await ops.register(receiver.url, events=["memory.tombstoned"])
+    await ops.register(receiver.url, events=["memory.tombstoned", "memory.revised"])
 
     # memory.clear: every live row of the user gets a tombstone version.
     await ops("memory.set", memory_key="k/kept", value="another user's value", **a)
@@ -373,7 +383,7 @@ async def test_clear_and_a_conflict_resolve_announce_what_they_tombstone(
     ).result_rows
     assert tombstoned and clear_version > cleared["version"]
 
-    # conflicts.resolve(revise): the peer it tombstones.
+    # conflicts.resolve(revise): the peer it supersedes, a version that is not a tombstone.
     first = "Always use 2-space indentation"
     loser = await ops("memory.set", memory_key="style", value=first, **a)
     for _ in range(60):
@@ -399,7 +409,7 @@ async def test_clear_and_a_conflict_resolve_announce_what_they_tombstone(
         await asyncio.sleep(0.25)
     (clear_event, resolve_event) = sorted(_outbox(ch_client, ops.ns), key=lambda e: e[1])
     assert clear_event == ("memory.tombstoned", "k/cleared", clear_version)
-    assert resolve_event[:2] == ("memory.tombstoned", "style")
+    assert resolve_event[:2] == ("memory.revised", "style")
     assert resolve_event[2] > loser["version"]
 
 

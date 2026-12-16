@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from server.memory.api.models_search import _MemorySearchHit
+from server.observability import degradations
 
 log = logging.getLogger(__name__)
 
@@ -60,7 +61,7 @@ def rank_pending_turns(
     """The pending turns most lexically related to the question. Score is
     the count of shared content words (then the shared fraction of the
     question's words); a turn under `min_overlap` shared words is not
-    evidence. Pure; malformed payloads are skipped."""
+    evidence. A malformed payload is skipped and noted."""
     q_tokens = _tokens(question)
     if not q_tokens:
         return []
@@ -68,10 +69,12 @@ def rank_pending_turns(
     for b in batches:
         try:
             data = json.loads(b.get("payload") or "{}")
-        except Exception:  # noqa: BLE001 — a malformed batch is not evidence
+        except Exception as e:  # noqa: BLE001 — a malformed batch is not evidence
+            degradations.partial("memory.ask", "pending_batch_dropped", e)
             continue
-        msgs = data.get("messages") or []
+        msgs = (data.get("messages") or []) if isinstance(data, dict) else None
         if not isinstance(msgs, list):
+            degradations.partial("memory.ask", "pending_batch_dropped", "messages is not a list")
             continue
         qid = str(b.get("queue_id") or "")
         sid = str(b.get("session_id") or data.get("session_id") or "")
@@ -195,6 +198,7 @@ async def pending_evidence_for(
         turns = rank_pending_turns(question, batches, max_turns=max_turns)
         return pending_hits(turns, namespace=namespace)
     except Exception as e:  # noqa: BLE001 — pending evidence never fails an answer
+        degradations.partial("memory.ask", "pending_evidence_dropped", e)
         log.debug("pending evidence read failed (fail-open): %s", e)
         return []
 

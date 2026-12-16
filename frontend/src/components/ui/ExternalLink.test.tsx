@@ -7,7 +7,7 @@ describe("ExternalLink", () => {
     render(<ExternalLink href="https://example.com/runbook">example.com/runbook</ExternalLink>);
     const link = screen.getByRole("link", { name: "example.com/runbook (opens in a new tab)" });
     expect(link).toHaveAttribute("target", "_blank");
-    expect(link).toHaveAttribute("rel", "noreferrer");
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
     expect(link.querySelector("svg")).not.toBeNull();
   });
 

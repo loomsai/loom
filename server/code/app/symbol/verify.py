@@ -35,6 +35,7 @@ from server.code.domain.index.verdicts import is_abstain, verify_verdict
 from server.code.store.index import CodeRepo
 from server.code.store.index import prefer_scip_edges as _prefer_scip_edges
 from server.core.errors import NotFoundError
+from server.observability import degradations
 
 _TEMPLATE_ARGS = re.compile(r"<[^<>]*>")
 
@@ -75,7 +76,8 @@ async def _body_complete(repo: CodeRepo, org: str, ns: str, seeds: list[dict[str
     path, start, end = max(spans, key=lambda t: t[2] - t[1])
     try:
         span = await repo.chunk_line_span(org, ns, path, start, end)
-    except Exception:  # noqa: BLE001 — an unreadable span proves nothing
+    except Exception as err:  # noqa: BLE001 — an unreadable span proves nothing
+        degradations.partial("code_index", "body_span_unread", err)
         return False
     return span is not None and span[0] <= start and span[1] >= end
 
@@ -302,7 +304,7 @@ async def _ctor_gap_verdict(
     floors: dict[str, Any],
 ) -> CodeVerifyOutput | None:
     """A `calls` claim whose OBJECT is a constructor, in an index whose tier for the
-    subject predates constructor calls through factories: the missing edge has a known
+    subject may lack constructor calls through factories: the missing edge has a known
     cause (`std::make_shared<T>(...)` in the body binds no edge yet), so the verdict names
     it instead of the generic "name mentioned, no edge". None when the gap does not
     apply."""
@@ -316,7 +318,7 @@ async def _ctor_gap_verdict(
         verdict="not_established",
         reason="ctor_edges_absent",
         explanation=f"no call edge from {input.subject} to {input.object}; the object is a "
-        "constructor and this index predates constructor calls through factories "
+        "constructor and this index may lack constructor calls through factories "
         f"(std::make_shared<T>, std::make_unique<T>) — a construction of `{bare}` in the "
         "subject may bind no edge yet.",
         floors={**floors, "epistemic": "lower_bound", "causes": ["ctor_edges_absent"]},
@@ -332,7 +334,7 @@ async def _verify_unused(
     graph_floors: dict[str, str],
 ) -> CodeVerifyOutput:
     """`unused`: any recorded caller edge refutes; none is never a proof. A constructor
-    subject in an index that predates constructor calls through factories says so: the
+    subject in an index that may lack constructor calls through factories says so: the
     class may be constructed where no edge says so."""
     with code_span("verify.edge_lookup", kind=input.kind) as sp:
         rows = _prefer_scip_edges(
@@ -368,7 +370,7 @@ async def _verify_unused(
                 verdict="not_established",
                 reason="ctor_edges_absent",
                 explanation=f"no caller edges recorded for {input.subject}, a constructor, "
-                "in an index that predates constructor calls through factories "
+                "in an index that may lack constructor calls through factories "
                 "(std::make_shared<T>, std::make_unique<T>) — the class may "
                 "be constructed where no edge says so; grep the class name.",
                 floors={
@@ -485,7 +487,8 @@ async def _verify(input: CodeVerifyInput, repo: CodeRepo, org: str, ns: str) -> 
                 bodies, complete = await _subject_bodies(repo, org, ns, seeds[:3])
                 mentioned = any(_name_in_body(b, bare) for b in bodies)
                 span_attrs(sp, results=sum(1 for b in bodies if b), stale=not complete)
-            scip_subject = any(str(s.get("tier")) == "scip" for s in seeds)
+            # a parser row of an overload carries its file's compiler ids in `overload_ids`
+            scip_subject = any(str(s.get("tier")) == "scip" or s.get("overload_ids") for s in seeds)
             # A refutation is about the DIRECT call only: the lexical check reads
             # the subject's own body, which says nothing about intermediates, so
             # the verdict text says "directly" and the transitive absence stays

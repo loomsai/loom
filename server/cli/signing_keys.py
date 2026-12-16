@@ -42,38 +42,10 @@ def _org_free(signing_cmd: str) -> OrgFree:
     return writes("seals a signing key of the cell")
 
 
-async def _servers_refresh_s(keyring: Any, ch: Any) -> float | None:
-    """The slowest keyring refresh interval any serving process recorded; None
-    when none did (no process serves yet, or a read-only user)."""
-    try:
-        slowest = await keyring.slowest_refresh_s(ch=ch)
-    except Exception:  # noqa: BLE001 — the table is advisory; the caller falls back
-        return None
-    return None if slowest is None else float(slowest)
-
-
-def _too_soon(activate_in: float, refresh_s: float, whose: str) -> bool:
-    """Whether a key activating in `activate_in` s could sign before every
-    process loaded it (said on stderr)."""
-    if activate_in >= 2 * refresh_s:
-        return False
-    print(
-        f"✗ --activate-in must be at least {2 * refresh_s:g} s (twice {whose} "
-        "LOOM_JWT_KEYRING_REFRESH_SECONDS)",
-        file=sys.stderr,
-    )
-    return True
-
-
 async def _signing_key_cmd(args: argparse.Namespace, keyring: Any, ch: Any) -> int:
-    from server.settings import settings
-
     if args.signing_cmd == "rotate":
-        servers = await _servers_refresh_s(keyring, ch)
-        if servers is not None:
-            if _too_soon(args.activate_in, servers, "the servers' slowest"):
-                return 1
-        elif _too_soon(args.activate_in, settings.jwt_keyring_refresh_seconds, "this host's"):
+        if problem := await keyring.too_soon(args.activate_in, ch=ch):
+            print(f"✗ {problem}", file=sys.stderr)
             return 1
         key = await keyring.rotate(args.algorithm, activate_in_s=args.activate_in, ch=ch)
         print(f"{key.kid} ({key.algorithm}) signs from {key.activate_at:%Y-%m-%d %H:%M:%S}Z")

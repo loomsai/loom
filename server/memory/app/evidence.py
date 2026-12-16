@@ -30,6 +30,8 @@ class EvidenceInput:
     source_resource_id: str = ""
     observed_at: datetime | None = None
     metadata: dict[str, Any] | None = None
+    # Whom the turn belongs to (`session_owner()`), which session reach compares; '' is nobody's.
+    writer: str = ""
 
 
 @dataclass(frozen=True)
@@ -80,14 +82,13 @@ async def write_evidence_rows(
                 "created_at": now,
                 "metadata": metadata_json,
                 "tombstoned_at": None,
+                "writer": item.writer,
             }
         )
         out.append(EvidenceRow(evidence_id=evidence_id, content_sha256=content_sha))
-    await ch.insert(
-        "loom.memory_evidence",
-        rows,
-        settings=batched_insert_settings(),
-    )
+    from server.memory.store.refusals import insert_content_rows
+
+    await insert_content_rows(ch, "loom.memory_evidence", rows)
     return out
 
 

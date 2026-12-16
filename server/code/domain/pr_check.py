@@ -52,6 +52,7 @@ from typing import Any
 from server.code.domain.extract.tokenize import code_tokens
 from server.code.domain.pr_lexemes import linked_issues, strip_pr_template
 from server.core import bm25
+from server.memory.domain.pr_block import strip_block
 
 W_TEXT = 0.40
 W_BODY = 0.10
@@ -102,12 +103,14 @@ class Draft:
         issues: list[int],
         pr_number: int = 0,
     ) -> Draft:
-        clean_body = strip_pr_template(body or "")
+        # A reference in the Loom decisions block is not one of the draft's issues.
+        own = strip_block(body or "")
+        clean_body = strip_pr_template(own)
         nums = list(
             dict.fromkeys(
                 [int(n) for n in issues if int(n) > 0]
-                + linked_issues(body or "")
-                + [int(m.group(1)) for m in _MENTION_RE.finditer(f"{title}\n{body or ''}")]
+                + linked_issues(own)
+                + [int(m.group(1)) for m in _MENTION_RE.finditer(f"{title}\n{own}")]
             )
         )
         symbol_tokens = code_tokens(" ".join(symbols))

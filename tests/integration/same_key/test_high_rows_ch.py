@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -202,7 +203,7 @@ async def test_a_high_row_re_set_with_fewer_entities_ends_the_dropped_ones(ch, o
     else:
         new = value if how == "same value" else value + "."
         await _high_set(org, "s1", "contact", new, **narrowed)
-    assert await _open_edge_pairs(ch, org) == {("alice smith", "bob jone")}
+    assert await _open_edge_pairs(ch, org) == {("alice smith", "bob jones")}
 
 
 async def test_a_relabel_to_high_closes_mined_facts_and_keeps_declared_edges(ch, org) -> None:
@@ -314,7 +315,9 @@ async def test_a_late_mined_projection_writes_nothing_on_a_row_made_high(
     first = await handle_memory_set(MemorySetInput(**ids, memory_key="contact", value=value))
     monkeypatch.setattr(graph_holders, "rows_holding", real)
     await handle_memory_set(
-        MemorySetInput(**ids, memory_key="contact", value=value, sensitivity="high")
+        MemorySetInput(
+            **ids, memory_key="contact", value=value, sensitivity="high", entities=["Acme Corp"]
+        )
     )
     gate.set()
     await after_write.drain()
@@ -406,7 +409,8 @@ async def test_late_declared_edges_write_nothing_on_a_high_row_without_them(
     ch, org, monkeypatch
 ) -> None:
     """A write's declared entities still projecting when the same value is re-set high
-    with no entities: the row no longer names them, so the late edges do not land."""
+    naming another entity: the row no longer names them, so the late edges do not land.
+    A re-set that sends no entities keeps the row's, and with them its edges."""
     from server.memory.app import graph_holders
 
     value = "Alice Smith met Bob Jones at Acme Corp in Berlin about Project Falcon"
@@ -430,7 +434,9 @@ async def test_late_declared_edges_write_nothing_on_a_high_row_without_them(
     )
     monkeypatch.setattr(graph_holders, "rows_holding", real)
     await handle_memory_set(
-        MemorySetInput(**ids, memory_key="contact", value=value, sensitivity="high")
+        MemorySetInput(
+            **ids, memory_key="contact", value=value, sensitivity="high", entities=["Acme Corp"]
+        )
     )
     gate.set()
     await after_write.drain()
@@ -1040,13 +1046,36 @@ async def test_a_replayed_drop_ends_the_edges_when_the_row_was_made_high(
     )
 
 
-async def test_a_bulk_making_hundreds_of_rows_high_drops_every_mined_link(ch, org) -> None:
+async def _after_writes_done() -> None:
+    """Every task a write scheduled beside its response has ended. One `drain` waits ten
+    seconds and returns with the tasks still running, which a drop of hundreds of rows
+    on a busy ClickHouse outlasts."""
+    from server.memory.app import after_write
+
+    while await after_write.drain():
+        pass
+
+
+async def test_a_bulk_making_hundreds_of_rows_high_drops_every_mined_link(
+    ch, org, monkeypatch
+) -> None:
     """300 rows of ten entities each re-set high in one bulk write: the drop's links
-    exceed what one query parameter carries, so it reads, deletes and ends them in
-    chunks, and resolves its intent."""
+    exceed what one query parameter carries, so it reads and ends them in chunks,
+    deletes them with one statement, and resolves its intent. Fails when the drop
+    sends a delete per batch of links: each is a mutation that rewrites the part."""
     from server.memory.api.models_bulk import MemoryBulkSetInput
-    from server.memory.app import after_write, intent_marks
+    from server.memory.app import intent_marks
     from server.memory.app.bulk_set import handle_memory_bulk_set
+
+    deletes: list[str] = []
+    execute = type(ch).execute
+
+    async def counted(self: Any, sql: str, *args: Any, **kwargs: Any) -> Any:
+        if "ALTER TABLE loom.entity_edge_rows DELETE" in sql:
+            deletes.append(sql)
+        return await execute(self, sql, *args, **kwargs)
+
+    monkeypatch.setattr(type(ch), "execute", counted)
 
     names = [f"{first} Vance" for first in ("Arlo", "Bryn", "Cato", "Dara", "Eris")]
     names += [f"{first} Calder" for first in ("Fenn", "Gale", "Hale", "Ivo", "Juno")]
@@ -1066,18 +1095,78 @@ async def test_a_bulk_making_hundreds_of_rows_high_drops_every_mined_link(ch, or
         )
 
     await handle_memory_bulk_set(write(high=False))
-    await after_write.drain()
+    await _after_writes_done()
     assert await _edge_links(ch, org) == 300 * 45
     await handle_memory_bulk_set(write(high=True))
-    await after_write.drain()
+    await _after_writes_done()
     await intent_marks.drain()
     assert await _edge_links(ch, org) == 0
+    assert len(deletes) == 1, len(deletes)
     assert await _open_edge_pairs(ch, org) == set()
     for _ in range(50):  # the mark is a mutation
         if await _drop_intents(ch, org) == ["resolved"]:
             break
         await asyncio.sleep(0.2)
     assert await _drop_intents(ch, org) == ["resolved"]
+
+
+async def test_the_drops_delete_takes_only_the_links_its_rows_do_not_name(ch, org) -> None:
+    """The delete of a drop names values and the entities their rows keep. Fails when it
+    takes a link of a pair the row named at either read, a link of another value of the
+    row, a link of a row outside the drop, or a link in another namespace or org, and
+    when the entities of one dropped row keep or take a link of another."""
+    from server.memory.store import edge_row_links
+    from tests.integration._resources import unique_org
+
+    dropped, other = str(uuid.uuid4()), str(uuid.uuid4())
+    second = str(uuid.uuid4())
+    sha, later = "a" * 64, "b" * 64
+    in_drop = {"org": org, "namespace": NS, "memory_id": dropped, "content_sha256": sha}
+
+    def link(a: str, b: str, **where: str) -> dict[str, Any]:
+        return {**in_drop, "user_id": USER, "entity_a": a, "entity_b": b, **where}
+
+    kept = [
+        link("alice", "bob"),  # named at the drop's first read
+        link("alice", "erin"),  # named at its second
+        link("carol", "dave", content_sha256=later),  # a value the drop did not read
+        link("carol", "dave", memory_id=other),  # a row outside the drop
+        link("carol", "dave", namespace="elsewhere"),
+        link("carol", "dave", org=unique_org("same-key")),
+        link("carol", "dave", memory_id=second),  # the second dropped row names this pair
+    ]
+    gone = [
+        link("alice", "carol"),
+        link("bob", "erin"),  # each entity named, by a different read
+        link("carol", "dave"),
+        link("alice", "bob", memory_id=second),  # named by the first dropped row only
+    ]
+    await ch.insert("loom.entity_edge_rows", kept + gone)
+    await edge_row_links.delete_links_outside(
+        ch,
+        org=org,
+        namespace=NS,
+        values=[(dropped, sha), (second, sha)],
+        kept={dropped: {"alice", "bob"}, second: {"carol", "dave"}},
+        named={dropped: {"alice", "erin"}, second: {"carol", "dave"}},
+    )
+    left = await ch.query_all(
+        """
+        SELECT toString(org) AS org, toString(namespace) AS namespace,
+               toString(memory_id) AS memory_id, user_id,
+               toString(content_sha256) AS content_sha256,
+               toString(entity_a) AS entity_a, toString(entity_b) AS entity_b
+        FROM loom.entity_edge_rows
+        WHERE org IN {orgs:Array(String)}
+        SETTINGS select_sequential_consistency = 1
+        """,
+        params={"orgs": sorted({row["org"] for row in kept})},
+    )
+
+    def ordered(rows: list[dict[str, Any]]) -> list[list[tuple[str, str]]]:
+        return sorted(sorted(row.items()) for row in rows)
+
+    assert ordered(left) == ordered(kept)
 
 
 @pytest.mark.parametrize(
@@ -1154,6 +1243,7 @@ async def test_a_drop_replayed_after_a_write_that_kept_the_row_high_still_drops(
     from server.memory.app.handlers import handle_memory_unpin
     from server.memory.app.projection_failures import retry_projection_failures
     from server.memory.app.verify import handle_memory_verify
+    from tests.integration._resources import as_person
 
     first = "Alice Smith met Bob Lane and Carol King in Berlin"
     out = await _high_set(org, "s1", "contact", first)
@@ -1173,9 +1263,10 @@ async def test_a_drop_replayed_after_a_write_that_kept_the_row_high_still_drops(
         key = {"org": org, "namespace": NS, "agent": "bot", "user_id": USER, "session_id": "s1"}
         assert (await handle_memory_unpin(MemoryUnpinInput(**key, memory_key="contact"))).unpinned
     if later == "verify":
-        verified = await handle_memory_verify(
-            MemoryVerifyInput(org=org, memory_id=str(out.memory_id), actor="human:itest")
-        )
+        with as_person("itest", org, NS):
+            verified = await handle_memory_verify(
+                MemoryVerifyInput(org=org, memory_id=str(out.memory_id))
+            )
         assert verified.changed
     results = await retry_projection_failures(
         org=org, projection="entity_edges_drop_undeclared", ch=ch
@@ -1675,6 +1766,257 @@ async def test_a_same_value_plain_re_set_before_the_drops_delete_keeps_its_links
     )
     assert ("alice smith", "carol king") in {(r["entity_a"], r["entity_b"]) for r in linked}
     assert ("alice smith", "carol king") in await _open_edge_pairs(ch, org)
+
+
+_MEETING = "Alice Smith met Bob Lane and Carol King in Berlin"
+_WITH_ERIN = {
+    ("alice smith", "bob lane"),
+    ("alice smith", "erin vale"),
+    ("bob lane", "erin vale"),
+}
+
+
+async def _drop_with_a_write_before_its_delete(
+    ch: Any,
+    org: str,
+    monkeypatch: Any,
+    write: Callable[[], Awaitable[Any]],
+    *,
+    entities: Sequence[str] = ("Alice Smith", "Bob Lane"),
+    **patches: Any,
+) -> Any:
+    """The row `contact`, written plain and mined, is made high naming `entities`, and
+    its drop runs here with `write` awaited between the drop's last read of the row and
+    its DELETE. `patches` replace functions of `edge_links` while the drop runs. Returns
+    the scope the drop ran as."""
+    from server.memory.app import edge_links
+    from server.memory.app.projection_errors import ProjectionScope
+
+    await _high_set(org, "s1", "contact", _MEETING)
+
+    async def nothing(*a: Any, **kw: Any) -> None:
+        return None
+
+    with monkeypatch.context() as m:
+        m.setattr(edge_links, "drop_undeclared_links", nothing)  # the drop runs below
+        out = await _high_set(
+            org, "s1", "contact", _MEETING, sensitivity="high", entities=list(entities)
+        )
+    head = await ch.query_one(
+        "SELECT version FROM loom.memory FINAL WHERE org = {org:String}"
+        " SETTINGS select_sequential_consistency = 1",
+        params={"org": org},
+    )
+    real = edge_links._rows_still_high
+    reads = []
+
+    async def write_after_the_last_read(*a: Any, **kw: Any) -> dict[str, set[str]]:
+        high = await real(*a, **kw)
+        reads.append(high)
+        if len(reads) == 2:  # the read right before the DELETE
+            await write()
+        return high
+
+    scope = ProjectionScope(org=org, namespace=NS, agent="bot", user_id=USER)
+    with monkeypatch.context() as patched:
+        patched.setattr(edge_links, "_rows_still_high", write_after_the_last_read)
+        for name, replacement in patches.items():
+            patched.setattr(edge_links, name, replacement)
+        versions = {str(out.memory_id): int(head["version"])}
+        await edge_links.drop_undeclared_edges(scope, versions, ch=ch, op="memory.set")
+    assert len(reads) == 2
+    return scope
+
+
+async def _links_by_value(ch: Any, org: str) -> set[tuple[str, str, str]]:
+    """Every link of the org: (the hash of the value, entity_a, entity_b)."""
+    rows = await ch.query_all(
+        "SELECT DISTINCT toString(content_sha256) AS sha, toString(entity_a) AS a,"
+        " toString(entity_b) AS b FROM loom.entity_edge_rows WHERE org = {org:String}"
+        " SETTINGS select_sequential_consistency = 1",
+        params={"org": org},
+    )
+    return {(str(r["sha"]), str(r["a"]), str(r["b"])) for r in rows}
+
+
+async def test_a_link_written_between_the_drops_last_read_and_its_delete_is_written_back(
+    ch, org, monkeypatch
+) -> None:
+    """A row made high naming Alice and Bob is re-set high with the same value naming
+    Erin Vale too, between the drop's last read of the row and its DELETE. The DELETE
+    names the value and the entities the drop read, so it takes the links to Erin, which
+    no read of the drop saw: the row holds a link for every pair it names once the drop
+    returns, and their edges are open. Fails when the restore writes back only links the
+    drop read: the two links to Erin are missing."""
+    from server.core.hashing import sha256_value
+
+    async def named_more() -> None:
+        await _high_set(
+            org,
+            "s1",
+            "contact",
+            _MEETING,
+            sensitivity="high",
+            entities=["Alice Smith", "Bob Lane", "Erin Vale"],
+        )
+
+    await _drop_with_a_write_before_its_delete(ch, org, monkeypatch, named_more)
+    sha = sha256_value(_MEETING)
+    assert await _links_by_value(ch, org) == {(sha, *pair) for pair in _WITH_ERIN}
+    assert await _open_edge_pairs(ch, org) == _WITH_ERIN
+
+
+async def test_a_replayed_restore_writes_the_links_of_the_rows_entities(
+    ch, org, monkeypatch
+) -> None:
+    """The same order with the restore failing: the DELETE took the links to Erin Vale,
+    and the replay of the owed restore, whose record holds the DELETE's two entity lists
+    for the row, writes the link of every pair the row names inside neither. A second
+    replay of the same record leaves the same links. Fails when the replay writes back
+    only links the drop read."""
+    from server.core.hashing import sha256_value
+    from server.memory.app import edge_links
+    from server.memory.app.projection_failures import retry_projection_failures
+
+    async def named_more() -> None:
+        await _high_set(
+            org,
+            "s1",
+            "contact",
+            _MEETING,
+            sensitivity="high",
+            entities=["Alice Smith", "Bob Lane", "Erin Vale"],
+        )
+
+    owed: list[dict[str, Any]] = []
+
+    async def restore_lost(input: Any, drop: Any, deleted: Any, close_ids: Any, **kw: Any) -> None:
+        owed.append(edge_links.restore_payload(drop, deleted, close_ids, kw["kept"], kw["named"]))
+        raise RuntimeError("restore lost")
+
+    scope = await _drop_with_a_write_before_its_delete(
+        ch, org, monkeypatch, named_more, _restore_kept_links=restore_lost
+    )
+    sha = sha256_value(_MEETING)
+    assert await _links_by_value(ch, org) == {(sha, "alice smith", "bob lane")}
+
+    await retry_projection_failures(org=org, ch=ch)
+    assert await _links_by_value(ch, org) == {(sha, *pair) for pair in _WITH_ERIN}
+    assert await _open_edge_pairs(ch, org) == _WITH_ERIN
+
+    (payload,) = owed
+    await edge_links.restore_kept_links(payload, scope, ch=ch, op="memory.set")
+    assert await _links_by_value(ch, org) == {(sha, *pair) for pair in _WITH_ERIN}
+    assert await _open_edge_pairs(ch, org) == _WITH_ERIN
+
+
+async def test_a_replayed_restore_links_no_pair_the_row_never_linked(ch, org, monkeypatch) -> None:
+    """A row is made high naming Alice Smith, Bob Lane and Xi, a name too short to be a
+    graph node: its write links Alice to Bob and no pair of Xi. No write lands during
+    its drop, whose restore fails and is replayed. The record holds the DELETE's two
+    entity lists for the row, each naming all three, so the replay writes what the
+    restore would have: no link. Fails when the replay links every pair the row names:
+    the row gets two links to Xi that no write made."""
+    from server.core.hashing import sha256_value
+    from server.memory.app.projection_failures import retry_projection_failures
+
+    async def no_write() -> None:
+        return None
+
+    async def restore_lost(*a: Any, **kw: Any) -> None:
+        raise RuntimeError("restore lost")
+
+    await _drop_with_a_write_before_its_delete(
+        ch,
+        org,
+        monkeypatch,
+        no_write,
+        entities=["Alice Smith", "Bob Lane", "Xi"],
+        _restore_kept_links=restore_lost,
+    )
+    row = await ch.query_one(
+        "SELECT entities FROM loom.memory FINAL WHERE org = {org:String}"
+        " SETTINGS select_sequential_consistency = 1",
+        params={"org": org},
+    )
+    assert "xi" in row["entities"]
+    linked = {(sha256_value(_MEETING), "alice smith", "bob lane")}
+    assert await _links_by_value(ch, org) == linked
+
+    (replayed,) = await retry_projection_failures(org=org, projection="entity_edges_restore", ch=ch)
+    assert replayed.resolved
+    assert await _links_by_value(ch, org) == linked
+    assert await _open_edge_pairs(ch, org) == {("alice smith", "bob lane")}
+
+
+@pytest.mark.parametrize("then", ["plain", "new value"])
+async def test_the_restore_writes_no_link_for_a_row_made_plain_or_revised(
+    ch, org, monkeypatch, then
+) -> None:
+    """Between the drop's last read and its DELETE the row is re-set plain and tagged
+    with entities, as the entity worker tags a row whose writer declared none, or
+    revised high to a new value naming Erin Vale too. A plain row's tags are not pairs
+    its writer linked, and the DELETE names no value written after the drop's first
+    read. Fails when the restore links the pairs of the entities on such a row: it would
+    link the plain row to Erin, or write the new value's links a second time."""
+    from server.core.hashing import sha256_value
+    from server.memory.store import entities as entity_store
+
+    revised = "Alice Smith met Bob Lane and Erin Vale in Oslo"
+    restored: list[dict[str, Any]] = []
+    insert = type(ch).insert
+
+    async def recorded(self: Any, table: str, rows: Any, *a: Any, **kw: Any) -> Any:
+        if table == "loom.entity_edge_rows":
+            restored.extend(rows)
+        return await insert(self, table, rows, *a, **kw)
+
+    async def made_plain_and_tagged() -> None:
+        await _high_set(org, "s1", "contact", _MEETING, sensitivity="low")
+        head = await ch.query_one(
+            "SELECT version FROM loom.memory FINAL WHERE org = {org:String}"
+            " SETTINGS select_sequential_consistency = 1",
+            params={"org": org},
+        )
+        tagged = {
+            "org": org,
+            "namespace": NS,
+            "agent": "bot",
+            "user_id": USER,
+            "session_id": "s1",
+            "memory_key": "contact",
+            "version": head["version"],
+            "content_sha256": sha256_value(_MEETING),
+            "entities": ["alice smith", "bob lane", "erin vale"],
+        }
+        assert (await entity_store.apply_entities_batch([tagged], ch=ch))["memory"] == 1
+
+    async def revised_high() -> None:
+        await _high_set(
+            org,
+            "s1",
+            "contact",
+            revised,
+            sensitivity="high",
+            entities=["Alice Smith", "Bob Lane", "Erin Vale"],
+        )
+
+    async def write() -> None:
+        await (made_plain_and_tagged() if then == "plain" else revised_high())
+        restored.clear()  # the write's own links; what follows is the restore's
+
+    monkeypatch.setattr(type(ch), "insert", recorded)
+    await _drop_with_a_write_before_its_delete(ch, org, monkeypatch, write)
+    back = {(str(r["content_sha256"]), r["entity_a"], r["entity_b"]) for r in restored}
+    links = await _links_by_value(ch, org)
+    if then == "plain":
+        assert not [link for link in back | links if "erin vale" in link]
+        # The links the DELETE took of the value the plain row holds are back.
+        assert back and {sha for sha, *_ in back} == {sha256_value(_MEETING)}
+        assert back <= links
+    else:
+        assert back == set()
+        assert {link[1:] for link in links if link[0] == sha256_value(revised)} == _WITH_ERIN
 
 
 async def test_values_whose_edges_stay_open_do_not_block_a_value_less_close(

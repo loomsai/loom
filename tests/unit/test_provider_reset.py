@@ -97,6 +97,8 @@ async def test_reset_cannot_interrupt_an_incomplete_rebuild(dependencies, monkey
     with pytest.raises(HTTPException) as error:
         await reset.reset_configuration(ProviderResetInput(expected_version="123"))
     assert error.value.status_code == 409
+    # A failed change waits for an administrator, who can retry or discard it.
+    assert ("discard" in error.value.detail) == (state == "failed")
     reset.write_configuration.assert_not_awaited()
 
 

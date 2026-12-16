@@ -16,7 +16,11 @@ from server.insights.app.provider_runtime import (
     environment_embedding,
     environment_settings,
 )
-from server.insights.domain.provider_setup import committed_configuration, pending_configuration
+from server.insights.domain.provider_setup import (
+    committed_configuration,
+    pending_configuration,
+    pending_refusal,
+)
 from server.insights.store.provider_configuration import configurations, write_configuration
 from server.insights.store.provider_lock import ConfigurationLockUnavailable, configuration_lock
 
@@ -32,8 +36,9 @@ async def reset_configuration(request: ProviderResetInput) -> ProviderSaveResult
 
 async def _reset_locked(request: ProviderResetInput) -> ProviderSaveResult:
     rows = await configurations()
-    if pending_configuration(rows) is not None:
-        raise HTTPException(409, "Another model configuration is being applied")
+    pending = pending_configuration(rows)
+    if pending is not None:
+        raise HTTPException(409, pending_refusal(pending))
     active = committed_configuration(rows)
     version = str(active["version"]) if active else "0"
     if request.expected_version != version:

@@ -2,7 +2,7 @@
 name: loom
 license: Apache-2.0
 metadata:
-  version: "1.3.0"
+  version: "1.4.1"
 description: "How an agent uses Loom: memory, documents, working state, runs and code intelligence that persist across sessions and are shared with other agents. WHEN: you have a Loom server (LOOM_BASE_URL, an SDK `Agent`, `loom_*` MCP tools) and you start a task, learn a durable fact, hold a document or a large blob, need to resume, hand work to another agent, or answer from what an earlier session knew. Covers MCP, the Python and TypeScript SDKs and plain HTTP."
 ---
 
@@ -67,12 +67,13 @@ change between releases, and ops MCP does not serve with ‡.
    its `run_id` on your writes, your working-memory calls and
    `context.pack`, and keep it off `memory.search`‡ and `memory.ask`, where
    a `run_id` filters to the run's own rows (over HTTP, the `X-Loom-Run-Id`
-   header labels a read without filtering it). In Python, the typed
-   helpers inside `agent.run_scope(...)` carry the run for you, and a raw
-   `agent.call` there gets it only on some writes (the reference's Runs
-   section lists them); in TypeScript, pass `runId` in the scope argument
-   of writes, working-memory calls and `contextPack`, never of `recall` or
-   `ask`; over MCP, the connection's own run labels reads.
+   header labels a read without filtering it). In Python, every call
+   inside `agent.run_scope(...)` is labelled with that header and the typed
+   helpers carry the `run_id` for you; a raw `agent.call` there gets the
+   body `run_id` only on some writes (the reference's Runs section lists
+   them). In TypeScript, pass `runId` in the scope argument of writes,
+   working-memory calls and `contextPack`, never of `recall` or `ask`; over
+   MCP, the connection's own run labels reads.
 3. **Search once per question.** `search.query`† (`loom_search` over MCP)
    covers memory, profile, knowledge and conversations in one call;
    `memory.ask` returns a cited answer. Do not search before writing a fact
@@ -124,11 +125,12 @@ change between releases, and ops MCP does not serve with ‡.
 | a `version` with `noop` false on a `memory.set`; `updated: true` on a `memory.update` | it persisted | only now say "saved" |
 | `updated: false`, `reason: "not_found"` on a `memory.update` | no live row under that key for the identity you sent; nothing was written | resend with `agent: "*"` when another agent wrote it; never assume it saved |
 | 409 `AMBIGUOUS_KEY`, `candidates` on a `memory.update` | several writers hold that key | `memory.update_by_id` with the candidate's `memory_id` |
-| `conflict_verdict: "conflict"`, `peers` on a `memory.set` (`conflict_peers`, a count, on a `memory.update`) | it is close to a stored fact but different; it was stored and both rows are flagged for review, which the background resolver or the owner settles | if your write revises that fact, `memory.update` the key the `next` hint names; `conflicts.list`‡ shows the open pairs |
+| `conflict_verdict: "conflict"`, `peers` on a `memory.set` (`conflict_peers`, a count, on a `memory.update`) | it is close to a stored fact but different; it was stored and both rows are flagged for review, which the background resolver or the owner settles | if your write revises that fact, `memory.update` the key the `next` hint names; `conflicts.list` shows the open pairs |
 | 409 `PINNED_CONFLICT` | a pinned fact holds that key, or one close to it; a write that does not pin never replaces it | if the pinned fact is wrong, `memory.update` it (the pin stays); if yours is a different fact, store it under its own key |
 | `conflict_verdict: "refines"` | your write updates the peer; the older row retires (history kept) | nothing to do; a background resolver may also retire an older row later, recorded and undoable |
 | `noop`, `merged_into_key`, `duplicate_of` | already known | nothing more to store |
-| `advisories` on a write | the shape is wrong (a blob, double-encoded JSON) | fix the shape, by the table above |
+| `advisories` about the value's shape on a write | the shape is wrong (a blob, double-encoded JSON) | fix the shape, by the table above |
+| `status: "proposed"` with `review_required` in `advisories` on a `memory.set` | the namespace requires independent review: the write waits for an admin and is not recalled until it is accepted | go on with your task; to change a fact that is already there, prepare a correction (`knowledge.corrections.open`†) |
 | `abstain: true` on a read | nothing cleared the relevance floor | treat it as "not in Loom" and use your other context; never present the nearest weak hit as the answer |
 | `pending_extraction` > 0 (dropped over MCP unless `explain: true`) | extraction has not run yet | an empty result is not evidence of absence |
 | `source_class` and `verification` on a `memory.get`, `verified` on a search hit (`loom_search` drops them) | how a row entered memory and whether someone attested it | weigh `external` and unverified rows as claims |
@@ -193,7 +195,7 @@ naming it. That covers namespace-wide reads (`namespace.validate`,
 key or id (`memory.update`, `memory.move`, `memory.link`, `memory.verify`),
 writes to tables with no user column (`memory.record.write`,
 `decision.record`†, `procedure.record_run`†, `context.offload`†),
-the conversation log (`conversation.append`, `conversation.search`†‡) and
+the conversation log (`conversation.append`, `conversation.search`†) and
 the entity graph; skip that step or ask the owner. An end user's token
 also reaches no op outside a namespace except `collection.create`†,
 `collection.list`†, `namespace.list_mine`, `grants.pending_for_me`† and

@@ -54,7 +54,7 @@ async def test_search_grep_trace_verify_coverage_wire_fields() -> None:
     ag = _Agent()
     c = CodeClient(ag)  # type: ignore[arg-type]
     await c.search("q", bodies="none", annotate=False, path_prefix="src/")
-    await c.grep("LOGICAL_ERROR", regex=False, path_prefix="src/Core")
+    await c.grep("LOGICAL_ERROR", regex=False, path_prefix="src/Core", include_body=False)
     await c.trace("#0 DB::foo()\n#1 DB::bar()")
     await c.verify("calls", "DB::A", obj="DB::B", depth=3)
     await c.coverage()
@@ -68,6 +68,7 @@ async def test_search_grep_trace_verify_coverage_wire_fields() -> None:
     ]
     search = ag.transport.calls[0][1]
     assert search["bodies"] == "none" and search["annotate"] is False
+    assert ag.transport.calls[1][1]["include_body"] is False
     verify = ag.transport.calls[3][1]
     assert verify == {
         "kind": "calls",
@@ -110,6 +111,29 @@ async def test_verify_citations_sends_text_and_optional_commit_fields() -> None:
     body = ag.transport.calls[1][1]
     assert body["at_commit"] == "abc123" and body["base_namespace"] == "code-clickhouse"
     assert body["limit"] == 50
+
+
+async def test_test_gate_sends_at_commit_only_when_given() -> None:
+    ag = _Agent()
+    c = CodeClient(ag)  # type: ignore[arg-type]
+    await c.test_gate(files=["src/a.cpp"])
+    await c.test_gate(files=["src/a.cpp"], at_commit="a" * 40)
+    unset, given = (body for _, body in ag.transport.calls)
+    assert unset == {"depth": 2, "limit": 30, "files": ["src/a.cpp"]}
+    assert given == {**unset, "at_commit": "a" * 40}
+
+
+async def test_grep_and_symbol_send_at_commit_only_when_given() -> None:
+    ag = _Agent()
+    c = CodeClient(ag)  # type: ignore[arg-type]
+    await c.grep("parseInput")
+    await c.grep("parseInput", at_commit="a" * 40)
+    await c.symbol("DB::f")
+    await c.symbol("DB::f", at_commit="a" * 40)
+    grep_unset, grep_given, symbol_unset, symbol_given = (b for _, b in ag.transport.calls)
+    assert "at_commit" not in grep_unset and grep_given == {**grep_unset, "at_commit": "a" * 40}
+    assert "at_commit" not in symbol_unset
+    assert symbol_given == {**symbol_unset, "at_commit": "a" * 40}
 
 
 async def test_review_brief_sends_tier_and_only_the_named_optionals() -> None:
@@ -160,3 +184,46 @@ async def test_each_code_read_with_lessons_sends_the_opt_out_only_when_asked() -
     bodies = [body for _, body in ag.transport.calls]
     assert all("include_lessons" not in b for b in bodies[0::2])  # the server's default
     assert all(b["include_lessons"] is False for b in bodies[1::2])
+
+
+@pytest.mark.asyncio
+async def test_history_sends_offset_only_past_the_first_page() -> None:
+    ag = _Agent()
+    c = CodeClient(ag)  # type: ignore[arg-type]
+    await c.history(path="src/a.cpp", limit=50)
+    await c.history(path="src/a.cpp", limit=50, offset=40)
+    first, later = (body for _, body in ag.transport.calls)
+    assert first == {"name": "", "symbol_id": "", "path": "src/a.cpp", "limit": 50}
+    assert later == {**first, "offset": 40}
+
+
+@pytest.mark.asyncio
+async def test_each_group_read_sends_repo_group_only_when_given() -> None:
+    ag = _Agent()
+    c = CodeClient(ag)  # type: ignore[arg-type]
+    calls = {
+        "search": (c.search, ("q",), {}),
+        "grep": (c.grep, ("retry budget",), {"mode": "presence"}),
+        "symbol": (c.symbol, ("get_order",), {"presence": True}),
+        "callers": (c.callers, ("get_order",), {}),
+        "impact": (c.impact, ("get_order",), {}),
+    }
+    for op, (fn, args, kwargs) in calls.items():
+        await fn(*args, **kwargs)
+        await fn(*args, **kwargs, repo_group="checkout")
+        (unset_op, unset), (given_op, given) = ag.transport.calls[-2:]
+        assert unset_op == given_op == f"/v1/code.{op}"
+        assert "repo_group" not in unset
+        assert given == {**unset, "repo_group": "checkout"}
+
+
+@pytest.mark.asyncio
+async def test_symbol_repo_group_asks_for_presence_as_namespaces_does() -> None:
+    ag = _Agent()
+    c = CodeClient(ag)  # type: ignore[arg-type]
+    await c.symbol("get_order", repo_group="checkout")
+    await c.symbol("get_order", namespaces=["code-orders", "code-billing"])
+    group, listed = (body for _, body in ag.transport.calls)
+    assert group["presence"] is True and group["namespaces"] == []
+    assert group["repo_group"] == "checkout"
+    assert listed["presence"] is True and "repo_group" not in listed

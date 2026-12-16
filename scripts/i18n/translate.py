@@ -337,9 +337,7 @@ def language_line(current: str, *, available: set[str] | None = None) -> str:
 
 def readme_documentation(current: str) -> str:
     """Link a translated README to an existing documentation landing in its language."""
-    from scripts.docs_site import indexnow
-    from scripts.docs_site.messages import COPY
-    from scripts.docs_site.paths import landing_sources
+    from scripts.i18n.site import DOCUMENTATION, SITE, landing_sources, page_path
 
     language = next((lg for lg in LANGUAGES if current == target_path(lg.code, "README.md")), None)
     if language is None:
@@ -353,8 +351,8 @@ def readme_documentation(current: str) -> str:
     for source in landing_sources(available):
         target = available[source]
         if lifecycle.owner(target, (ROOT / target).read_text()) is not None:
-            url = indexnow.SITE + language.code + "/" + quote(indexnow.page_path("docs/" + source))
-            return f'\n  <br>\n  <a href="{url}">{COPY[language.code]["documentation"]}</a>'
+            url = SITE + language.code + "/" + quote(page_path("docs/" + source))
+            return f'\n  <br>\n  <a href="{url}">{DOCUMENTATION[language.code]}</a>'
     return ""
 
 
@@ -614,7 +612,9 @@ def link_problems() -> list[str]:
 
 
 def untranslated_pages() -> list[str]:
-    """Translations that kept a heading, link text, alt text or table cell in English."""
+    """Translations that kept a heading, link text, alt text or table cell in English, or
+    changed a protected source string. A page stamped with another English blob is not
+    compared: its labels answer to the page it was translated from."""
     problems = []
     discovered = sources()
     inventory = frozenset(discovered)
@@ -628,8 +628,12 @@ def untranslated_pages() -> list[str]:
                 raise SystemExit(f"{rel}: not a regular generated Markdown page")
             english = "\n".join(english_requests(prepare(source, lang, inventory=inventory)[0]))
             text = path.read_text()
-            # Generated banner links must not shift the source body's node identities.
             if (stamp := STAMP.match(text)) and stamp[1] == source:
+                # Labels pair with the English page's by position and by spelling, so an
+                # English edit would fail a page that has not seen it.
+                if stamp[2] != blob(source):
+                    continue
+                # Generated banner links must not shift the source body's node identities.
                 prefix = header(source, lang, stamp[3], stamp[2])
                 if text.startswith(prefix):
                     text = text[len(prefix) :]

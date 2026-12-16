@@ -37,7 +37,9 @@ async def test_memory_set_embeds_document_axes(
     raw = "  preserve\n  document whitespace  "
     monkeypatch.setattr(set_commit, "embedding_texts", lambda *a: (raw, raw, key_text))
     write = SimpleNamespace(
-        input=SimpleNamespace(memory_type="fact", value=raw, memory_key="key"), serialized_value=raw
+        input=SimpleNamespace(memory_type="fact", value=raw, memory_key="key"),
+        serialized_value=raw,
+        existing=None,
     )
     embedder = PurposeEmbedder()
     await set_commit._set_embed(write, embedder)
@@ -51,7 +53,7 @@ async def test_memory_set_embeds_document_axes(
 @pytest.mark.parametrize("key_text", ["", "configuration key"], ids=["value-only", "value-and-key"])
 async def test_memory_update_embeds_document_axes(key_text: str) -> None:
     embedder = PurposeEmbedder()
-    value, key = await update._embed_value_and_key(embedder, "value", key_text)
+    value, key, _ = await update._embed_value_and_key(embedder, "value", key_text)
     assert value == [0.0, 2.0]
     assert key == ([0.0, 2.0] if key_text else [])
     assert embedder.queries == []

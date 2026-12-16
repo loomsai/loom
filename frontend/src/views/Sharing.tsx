@@ -7,17 +7,25 @@ import { Icon } from "@clickhouse/click-ui/Icon";
 import { Link } from "@clickhouse/click-ui/Link";
 import { Table } from "@clickhouse/click-ui/Table";
 import { Title } from "@clickhouse/click-ui/Title";
-import { getMySharingSummary, isAuthDisabled, type SharingSummary, type CodeRepoSummary } from "../api";
+import {
+  getMySharingSummary,
+  isAuthDisabled,
+  type SharingAgentNamespaceRow,
+  type SharingSummary,
+  type CodeRepoSummary,
+} from "../api";
 import { sharedCodeRepos, sharedMine } from "../lib/sharedReads";
 import { useStore, useIdentity } from "../lib/state";
+import { takeUpNamespace } from "../lib/takeUpNamespace";
 import { canCallCodeRepos } from "../lib/canCall";
 import { Skeleton } from "../components/Skeleton";
 import { EmptyState } from "../components/EmptyState";
+import { InYourSessions } from "../components/InYourSessions";
 import { andList, displayAgent, SENTINEL_AGENTS } from "../lib/format";
 import { humanizeError } from "../lib/errorWords";
 import { PageContainer } from "../layout/PageContainer";
 import { ScopeBadge } from "../components/ScopeBadge";
-import { LoadingSkeleton, PageHeader, Stat, TipTarget } from "../components/ui";
+import { LoadingSkeleton, PageHeader, PathSteps, Stat, TipTarget } from "../components/ui";
 import {
   collectionPlace,
   collectionTitleOf,
@@ -175,7 +183,7 @@ export function Sharing() {
         <EmptyState
           icon="share-network"
           title="No activity yet"
-          // With auth off the header shows the one namespace, and no picker to point at.
+          // With auth off the picker offers no public namespaces to join: one person uses the server.
           description={`Once your agents start writing memories — or you join a public namespace${
             isAuthDisabled() ? "" : " from the namespace picker → Find public namespaces to join"
           } — the cross-tool flow will appear here.`}
@@ -205,8 +213,10 @@ export function Sharing() {
         <p className="mt-2 text-xs text-text-muted leading-relaxed">
           {spanned && `Totals span the ${spanned} you hold a grant on. `}A write is any operation that puts knowledge
           into a namespace — a memory, a captured observation, a seeded conversation, a typed record. A recall is a
-          memory search or a code read. A cross-namespace recall is a search that fanned out across all your own
-          namespaces, not only the one it was addressed to.
+          memory search or a code read. A cross-namespace recall is a search that read more than the namespace it was
+          addressed to: all your own namespaces, or the ones you took up. Served counts each memory an agent's read
+          returned from a namespace, context packs included, so a namespace that reaches sessions through packs shows
+          served memories with no recall.
         </p>
       </section>
 
@@ -252,7 +262,15 @@ export function Sharing() {
                       <span>
                         {n.recalls_7d.toLocaleString()} recall{n.recalls_7d === 1 ? "" : "s"}
                       </span>
+                      <span title="Memories this namespace served to agents in the last 7 days, context packs included">
+                        {n.served_7d == null ? "served: not recorded" : `${n.served_7d.toLocaleString()} served`}
+                      </span>
                     </div>
+                    {/* Stated only from the stored list_mine rows: no line while they are absent. */}
+                    <InYourSessions
+                      entry={mine?.find((r) => r.namespace === n.namespace)}
+                      onTakeUp={() => takeUpNamespace(identity.org, n.namespace)}
+                    />
                   </div>
                 </div>
               ))}
@@ -289,9 +307,9 @@ export function Sharing() {
                     </Link>
                     <RoleBadge role={n.role} />
                   </div>
-                  <p id={`place-${n.namespace}`} className="mt-1 break-words text-xs text-text-muted">
-                    {collectionPlace(n.namespace, collectionRows)}
-                  </p>
+                  <div id={`place-${n.namespace}`} className="mt-1 break-words text-xs text-text-muted">
+                    <PathSteps steps={collectionPlace(n.namespace, collectionRows)} />
+                  </div>
                 </div>
               </div>
             ))}
@@ -425,11 +443,21 @@ export function Sharing() {
                   label: "Fan-out",
                   title: "Searches that fanned out across all your own namespaces",
                 },
+                {
+                  label: "Pack size",
+                  title:
+                    "Median size, in tokens, of the context packs this agent received in this namespace in the last 7 days",
+                },
+                {
+                  label: "Taken up",
+                  title:
+                    "Largest size, in tokens, of the two pack sections served from namespaces taken up into a session",
+                },
                 { label: "Pattern" },
               ]}
               rows={rows.map((a) => {
                 const isSentinel = SENTINEL_AGENTS.has(a.agent);
-                const ns = "namespace" in a ? a.namespace : "";
+                const ns = a.namespace;
                 return {
                   id: `${a.agent}::${ns}`,
                   items: [
@@ -454,6 +482,8 @@ export function Sharing() {
                     { label: <span className="tabular">{a.writes.toLocaleString()}</span> },
                     { label: <span className="tabular">{a.recalls.toLocaleString()}</span> },
                     { label: <span className="tabular">{a.cross_namespace_recalls.toLocaleString()}</span> },
+                    { label: <span className="tabular">{packSize(a)}</span> },
+                    { label: <span className="tabular">{takenUpSizes(a)}</span> },
                     { label: <span className="text-xs text-text-muted">{isSentinel ? "—" : agentPattern(a)}</span> },
                   ],
                 };
@@ -464,6 +494,21 @@ export function Sharing() {
       })()}
     </PageContainer>
   );
+}
+
+const NOT_RECORDED = "not recorded";
+
+/** The median pack size with thousands separators; "not recorded" when no pack of the
+ *  agent and namespace recorded a size, or the server answers no such figure. */
+function packSize(a: SharingAgentNamespaceRow): string {
+  return a.pack_tokens_p50 == null ? NOT_RECORDED : a.pack_tokens_p50.toLocaleString();
+}
+
+/** Both sections served from taken-up namespaces, by name, each with its largest size. */
+function takenUpSizes(a: SharingAgentNamespaceRow): string {
+  const { other_namespaces_tokens_max: others, taken_up_memories_tokens_max: memories } = a;
+  if (others == null || memories == null) return NOT_RECORDED;
+  return `other_namespaces ${others.toLocaleString()} · taken_up_memories ${memories.toLocaleString()}`;
 }
 
 /**

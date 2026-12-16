@@ -12,19 +12,22 @@
 // LOOM_VALIDATE_GATE=off disables.
 
 import {
+  planeEnabled,
   postBounded,
   readStdinJson,
   resolveScope,
   resolveServerUrl,
   resolveToken,
+  runHookMain,
   scheduleExit,
   envSwitch,
 } from "../lib/loom-client.mjs";
+import { offView } from "../lib/session-switches.mjs";
 import { readSessionState, writeSessionState } from "../lib/tmp-state.mjs";
 import { readAllLines } from "../lib/transcript.mjs";
 import { decideBlock, gatePayload, keysSignature, renderValidate, writtenKeys } from "../lib/validate-gate.mjs";
 
-const ENABLED = envSwitch("LOOM_VALIDATE_GATE", true);
+const ENABLED = planeEnabled("memory") && envSwitch("LOOM_VALIDATE_GATE", true);
 async function main() {
   if (!ENABLED) {
     scheduleExit(0);
@@ -36,8 +39,9 @@ async function main() {
     return;
   }
   const payload = await readStdinJson();
-  // A Stop fired by our own block must never block again.
-  if (payload.stop_hook_active) {
+  // A Stop fired by our own block must never block again. Off the record:
+  // no lookup (Codex starts this hook itself).
+  if (payload.stop_hook_active || offView(payload).off) {
     scheduleExit(0);
     return;
   }
@@ -66,9 +70,8 @@ async function main() {
     { org: scope.org, namespace: scope.namespace, keys, sample_limit: 5, consumer: "claude-code-validategate" },
     { token, serverUrl: resolveServerUrl() },
   );
-  const out = gatePayload(renderValidate(report));
-  if (out) process.stdout.write(JSON.stringify(out) + "\n");
   scheduleExit(0);
+  return gatePayload(renderValidate(report));
 }
 
-main().catch(() => scheduleExit(0));
+runHookMain(main);

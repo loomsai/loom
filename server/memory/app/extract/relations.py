@@ -13,6 +13,7 @@ from server.llm import customer
 from server.llm.client import LLMResult, get_llm_client
 from server.llm.json_text import strip_code_fence
 from server.memory.app.extract.models import ExtractedFact
+from server.observability import degradations
 from server.observability.genai import llm_stage
 
 log = logging.getLogger("server.memory.app.extract")
@@ -83,6 +84,7 @@ async def _backfill_relations(
     except customer.HOLDS:
         raise  # a held call is not a provider failure: the extract waits
     except Exception as e:  # noqa: BLE001 — the first pass's facts stand
+        degradations.partial("memory.set_from_messages", "relations_unbackfilled", e)
         log.warning("relation backfill call failed (non-fatal): %s", e)
         return facts, None, 0
     try:

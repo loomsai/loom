@@ -16,16 +16,21 @@ from tests.unit.schema_ddl import columns, ddl, views
 INSERT_VIEWS = {
     "chunk_context_term_freq_mv": "chunk_term_freq",
     "chunk_term_freq_mv": "chunk_term_freq",
+    "chunk_terms_mv": "chunk_terms",
     "code_doc_stats_mv": "code_doc_stats",
     "code_symbol_ids_mv": "code_symbol_ids",
     "code_symbol_names_mv": "code_symbol_names",
     "code_term_freq_mv": "code_term_freq",
+    "conversation_term_freq_mv": "session_term_freq",
+    "document_link_targets_mv": "document_link_targets",
     "entity_degree_mv": "entity_degree",
+    "evidence_term_freq_mv": "session_term_freq",
     "memory_code_link_queue_mv": "memory_code_link_queue",
     "memory_record_versions_mv": "memory_record_versions",
     "memory_usage_totals_mv": "memory_usage_totals",
     "memory_versions_mv": "memory_versions",
     "session_brief_revisions_mv": "session_brief_revisions",
+    "shared_versions_mv": "shared_versions",
 }
 
 _TO = re.compile(r"^CREATE MATERIALIZED VIEW IF NOT EXISTS loom\.\w+ TO loom\.(\w+)$", re.M)

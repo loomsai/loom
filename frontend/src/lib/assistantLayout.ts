@@ -23,24 +23,22 @@ export type DockMode = "push" | "overlay" | "sheet" | "expanded";
 
 /** Why the assistant cannot answer, as the panel and the launcher word it. */
 export type AssistantReason =
-  | { kind: "auth_off" }
   | { kind: "org_wide" }
   | { kind: "narrowed"; scope: string }
   | { kind: "token_expires_soon"; leftS?: number }
   | { kind: "not_configured" }
-  | { kind: "starting" }
   | { kind: "failing" }
+  | { kind: "token_state" }
   | { kind: "model_calls_off" };
 
 /** The launcher tooltip's few words for a reason. */
 export const SHORT_REASON: Record<AssistantReason["kind"], string> = {
-  auth_off: "needs auth on",
   org_wide: "this token spans every org",
   narrowed: "this token is narrowed",
   token_expires_soon: "this token expires too soon",
   not_configured: "chat not set up",
-  starting: "setting up",
-  failing: "setup failed",
+  failing: "configuration failed",
+  token_state: "token state out of date",
   model_calls_off: "model calls are off",
 };
 

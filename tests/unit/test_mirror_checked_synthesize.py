@@ -148,7 +148,7 @@ async def test_marked_ordinary_only_corpus_keeps_ordinary_fallback(world):
 
 async def test_unmarked_corpus_uses_unchanged_ordinary_loader(world, monkeypatch):
     world.plan.marked = False
-    ordinary = AsyncMock(return_value=([cs.CorpusChunk("ordinary", 0, "Ordinary")], 1))
+    ordinary = AsyncMock(return_value=([cs.CorpusChunk("ordinary", 0, "Ordinary")], 1, 0))
     monkeypatch.setattr(app, "_corpus_chunks", ordinary)
     result = await synthesize()
     ordinary.assert_awaited_once()

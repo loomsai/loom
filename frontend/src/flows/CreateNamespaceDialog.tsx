@@ -3,6 +3,7 @@ import { Button } from "@clickhouse/click-ui/Button";
 import { Checkbox } from "@clickhouse/click-ui/Checkbox";
 import { TextField } from "@clickhouse/click-ui/TextField";
 import { registerNamespace, setSavedNamespace } from "../api";
+import { invalidateShared } from "../lib/sharedReads";
 import { useStore } from "../lib/state";
 import { toast } from "../components/Toast";
 import { ChoiceGroup } from "../components/ui/ChoiceGroup";
@@ -15,10 +16,12 @@ interface Props {
   open: boolean;
   onOpenChange: (v: boolean) => void;
   onCreated?: (namespace: string) => void;
+  /** Where the focus goes as the dialog closes; unset, back to the control that opened it. */
+  onCloseAutoFocus?: (e: Event) => void;
 }
 
 /**
- * Create-namespace dialog wired into the namespace picker.
+ * The create-namespace dialog of the namespace picker and of Namespaces in your org.
  *
  * Anyone authenticated can create a namespace (`namespace.register` is
  * VIEWER-gated and the caller auto-becomes admin). Visibility defaults
@@ -27,7 +30,7 @@ interface Props {
  * After creation the SPA switches identity to the new namespace so the
  * user lands in their fresh namespace.
  */
-export function CreateNamespaceDialog({ open, onOpenChange, onCreated }: Props) {
+export function CreateNamespaceDialog({ open, onOpenChange, onCreated, onCloseAutoFocus }: Props) {
   const identity = useStore((s) => s.identity);
   const whoami = useStore((s) => s.whoami);
   const setIdentity = useStore((s) => s.setIdentity);
@@ -73,9 +76,11 @@ export function CreateNamespaceDialog({ open, onOpenChange, onCreated }: Props) 
         },
       );
       toast(`Created ${trimmed}`, "ok");
-      // Switch to the freshly-created namespace.
+      // Switch to the freshly-created namespace, and read list_mine afresh wherever it is
+      // shown next (the picker, Namespaces in your org): it holds the new admin grant.
       setIdentity({ ...identity, namespace: trimmed });
       setSavedNamespace(trimmed);
+      invalidateShared("mine:");
       onCreated?.(trimmed);
       reset();
       onOpenChange(false);
@@ -91,7 +96,13 @@ export function CreateNamespaceDialog({ open, onOpenChange, onCreated }: Props) 
   };
 
   return (
-    <Modal open={open} onOpenChange={close} title="Create namespace" className="w-full max-w-[520px]">
+    <Modal
+      open={open}
+      onOpenChange={close}
+      title="Create namespace"
+      className="w-full max-w-[520px]"
+      onCloseAutoFocus={onCloseAutoFocus}
+    >
       <form
         className="space-y-4"
         onSubmit={(e) => {

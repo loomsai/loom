@@ -52,7 +52,7 @@ def test_private_boundary_starts_before_lease_and_listing(
     world: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     @contextlib.asynccontextmanager
-    async def lease(src: Any) -> Any:
+    async def lease(src: Any, worker: str = "") -> Any:
         assert diagnostics.codes_only()
         raise RuntimeError("private lease failure")
         yield

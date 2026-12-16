@@ -4,7 +4,9 @@ only to agents of its own trust, and nobody else calls them."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+from collections.abc import AsyncIterator
 from datetime import datetime
 from typing import Any
 
@@ -28,6 +30,8 @@ from server.identity.api.models_grants import (
 )
 from server.identity.app import agent_shares
 from server.identity.domain.grants import GrantState
+from server.knowledge.app import assigned_sources
+from server.knowledge.app import sources as source_ops
 from server.operations.base import Role
 
 _NOW = datetime(2026, 10, 20, 12, 0, 0)
@@ -59,10 +63,21 @@ def world(monkeypatch) -> dict[str, Any]:
     async def may_be_restricted(org: str, namespace: str) -> bool:
         return namespace in state["restricted"]
 
+    # The namespace holds no assigned source, and its source lease is free
+    # (tests/unit/test_assigned_source.py covers a namespace that holds one).
+    @contextlib.asynccontextmanager
+    async def sources_lease(org: str, namespace: str) -> AsyncIterator[None]:
+        yield
+
+    async def holds_assigned_source(org: str, namespace: str) -> bool:
+        return False
+
     monkeypatch.setattr(grant_cache, "grant_map", grant_map)
     monkeypatch.setattr(machines, "active_namespaces", active_namespaces)
     monkeypatch.setattr(machines, "get", get)
     monkeypatch.setattr(authz, "may_be_restricted", may_be_restricted)
+    monkeypatch.setattr(source_ops, "sources_lease", sources_lease)
+    monkeypatch.setattr(assigned_sources, "holds_assigned_source", holds_assigned_source)
     return state
 
 
@@ -436,8 +451,8 @@ def test_a_share_naming_no_grantee_fails_validation_over_mcp(monkeypatch, op: st
 
 
 def test_the_grantee_is_never_an_identity_field_clients_fill() -> None:
+    from server.operations.arguments import IDENTITY_KEYS
     from server.transport._common import IDENTITY_FIELDS
-    from server.transport.arg_check import IDENTITY_KEYS
 
     assert "grantee" not in IDENTITY_FIELDS and "grantee" not in IDENTITY_KEYS
     with pytest.raises(ValueError, match="grantee"):

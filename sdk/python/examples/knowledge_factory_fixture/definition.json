@@ -1,0 +1,6 @@
+{
+  "term": "active account",
+  "aliases": ["active accounts"],
+  "body": "An account that signed in at least once in the reporting week. Count it from the active_users column.",
+  "source_column": "active_users"
+}

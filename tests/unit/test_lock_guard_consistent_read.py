@@ -39,10 +39,10 @@ def _lagging_replica(monkeypatch: pytest.MonkeyPatch) -> tuple[_CH, list[dict[st
     stale = _row()  # the version before the lock
     locked = _row(version=101, lock_mode="read_only", lock_reason="hold", locked_by="human:o")
 
-    async def head_versions(*args: Any, **kw: Any) -> list[dict[str, Any]]:
+    async def head_versions(sql, params=None) -> list[dict[str, Any]]:
         from server.memory.store import build_memory_version_row
 
-        return [build_memory_version_row(locked)]
+        return [build_memory_version_row(locked)] if "FROM loom.memory FINAL" in sql else []
 
     monkeypatch.setattr(ch, "query_all", head_versions)
     reads: list[dict[str, Any]] = []
@@ -73,7 +73,7 @@ def _lagging_replica(monkeypatch: pytest.MonkeyPatch) -> tuple[_CH, list[dict[st
             }
         ]
 
-    monkeypatch.setattr(update_mod, "_live_rows_for_key", _one_live_row)
+    monkeypatch.setattr(update_mod, "live_rows_for_key", _one_live_row)
     return ch, reads
 
 
@@ -195,6 +195,13 @@ async def test_a_write_right_after_unlock_sees_the_unlock(monkeypatch: pytest.Mo
     ch = _CH()
     locked = _row(lock_mode="read_only", lock_reason="hold", locked_by="human:o")
     unlocked = _row(version=102)
+
+    async def head_versions(sql, params=None):
+        from server.memory.store import build_memory_version_row
+
+        return [build_memory_version_row(unlocked)] if "FROM loom.memory FINAL" in sql else []
+
+    monkeypatch.setattr(ch, "query_all", head_versions)
     reads: list[dict[str, Any]] = []
     monkeypatch.setattr(mem_handlers, "get_client", lambda: ch)
     monkeypatch.setattr(_stack_mod, "get_client", lambda: ch)

@@ -23,6 +23,8 @@ export const PLANE_PAGES: Record<string, PlanePage | null> = {
   tracker: { view: "code", page: "Repositories", arriveFocus: "trackers-heading" },
   records: { view: "setup", page: "Settings", query: { tab: "structure" } },
   runs: { view: "runs", page: "Runs" },
+  skills: { view: "skills", page: "Skills" },
+  tasks: { view: "tasks", page: "Tasks" },
   conversations: { view: "sessions", page: "Conversations" },
   profile: { view: "profile", page: "Profile" },
   conflicts: { view: "admin:review_queue", page: "Review queue", admin: true },

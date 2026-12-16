@@ -22,7 +22,8 @@ _INBOX_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:-]*$"
 
 
 class CodeCoverageWatchInput(_CodeIdentity):
-    # A full 40-hex SHA, or a 7..39-hex abbreviation the namespace's mirror resolves.
+    # A full 40-hex SHA, or a 7..39-hex abbreviation of a commit the index has reached;
+    # a commit still to come is named in full.
     commit: str = Field(min_length=7, max_length=40, description="Merge commit SHA to watch.")
     inbox: str = Field(
         min_length=1,
@@ -52,7 +53,8 @@ class CodeCoverageWatchOutput(BaseModel):
 
 
 class CodeCoverageUnwatchInput(_CodeIdentity):
-    # The watched commit: a full 40-hex SHA, or a 7..39-hex abbreviation the mirror resolves.
+    # The watched commit: a full 40-hex SHA, or a 7..39-hex abbreviation of a commit the
+    # index has reached.
     commit: str = Field(min_length=7, max_length=40)
     # The inbox the watch posts to; the caller must be a writer on its owner namespace.
     inbox: str = Field(min_length=1, max_length=128, pattern=_INBOX_PATTERN)

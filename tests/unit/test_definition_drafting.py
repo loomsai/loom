@@ -12,6 +12,17 @@ from server.llm.client import LLMResult
 from server.memory.app import definition_drafts as drafts
 from tests.unit.definition_queue_fake import install
 
+_SQL = "SELECT sum(amount) FROM sales"
+# The value the query-history worker stores: the source's record, in this key order.
+_LOG_LISTS = {
+    "sql": _SQL,
+    "lists_from": "query_log",
+    "tables_capped": False,
+    "columns_capped": False,
+    "tables": ["shop.sales"],
+    "columns": ["shop.sales.amount"],
+}
+
 
 @pytest.fixture
 def state(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
@@ -44,7 +55,7 @@ def state(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
     class Model:
         async def complete(self, system: str, user: str, **kw: Any) -> LLMResult:
-            assert json.loads(user) == {"sql": "SELECT sum(amount) FROM sales"}
+            assert json.loads(user) == {"sql": _SQL}
             value["calls"] += 1
             if value.get("hold"):
                 from server.llm.customer import ModelCallsDisabled
@@ -84,7 +95,8 @@ async def run(state: dict[str, Any]) -> str:
         "n",
         kind="query_history",
         resource_id="source/hash",
-        evidence={"sql": "SELECT sum(amount) FROM sales"},
+        evidence={"sql": _SQL},
+        rests_on=dict(_LOG_LISTS),
         supporters=3,
         still_valid=valid,
     )
@@ -95,8 +107,133 @@ async def test_repeat_keeps_exact_candidate_without_a_model_call(state: Any) -> 
     original = dict(state["row"])
     assert await run(state) == cid and state["calls"] == 1 and state["row"] == original
     proposal = json.loads(original["proposed_value"])
-    assert proposal["rests_on"]["sql"] == "SELECT sum(amount) FROM sales"
+    assert proposal["rests_on"]["sql"] == _SQL
     assert original["supporters"] == [] and original["status"] == "pending"
+
+
+async def test_stored_provenance_is_the_callers_and_the_model_sees_only_the_evidence(
+    state: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server.llm import client
+
+    seen: list[str] = []
+    model = client.get_llm_client()
+
+    class Recording:
+        async def complete(self, system: str, user: str, **kw: Any) -> LLMResult:
+            seen.append(user)
+            return await model.complete(system, user, **kw)
+
+    monkeypatch.setattr(client, "get_llm_client", Recording)
+    await run(state)
+    assert [json.loads(user) for user in seen] == [{"sql": _SQL}]
+    assert "shop.sales" not in seen[0] and "query_log" not in seen[0]
+    proposal = json.loads(state["row"]["proposed_value"])
+    assert list(proposal) == ["term", "aliases", "body", "rests_on"]
+    assert proposal["rests_on"] == _LOG_LISTS
+    assert list(proposal["rests_on"]) == list(_LOG_LISTS)
+
+
+@pytest.mark.parametrize("extra", ['"tables":["shop.sales"]', '"columns":["shop.sales.amount"]'])
+async def test_reply_with_a_table_or_column_list_spends_the_claim_and_stores_none(
+    state: Any, extra: str
+) -> None:
+    state["answer"] = '{"term":"Revenue","body":"Sum of sales.",' + extra + "}"
+    with pytest.raises(ValueError):
+        await run(state)
+    assert state["row"]["proposed_value"] == "null"
+    assert "reject this candidate" in state["row"]["rationale"]
+    await run(state)
+    assert state["calls"] == 1 and state["row"]["proposed_value"] == "null"
+
+
+async def _gap_draft(
+    monkeypatch: pytest.MonkeyPatch, question: str, gap_id: str, reply: str
+) -> Any:
+    """Draft one gap through its handler: the handler's answer and the model mock."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from server.knowledge.api.models_gaps import KnowledgeGapsDraftInput
+    from server.knowledge.app import gap_drafts
+    from server.llm import client
+
+    completion = AsyncMock(
+        return_value=LLMResult(
+            text=reply, tokens_in=10, tokens_out=10, provider="fake", model="fake"
+        )
+    )
+    monkeypatch.setattr(client, "get_llm_client", lambda: SimpleNamespace(complete=completion))
+    monkeypatch.setattr(gap_drafts.settings, "knowledge_gaps_enabled", True)
+    monkeypatch.setattr(gap_drafts.settings, "knowledge_gaps_min_askers", 3)
+    monkeypatch.setattr(
+        gap_drafts.capture_consent, "level_uncached", AsyncMock(return_value="full")
+    )
+    monkeypatch.setattr(gap_drafts.gaps, "erasure_since", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        gap_drafts.repo, "gap_for_draft", AsyncMock(return_value={"head": question, "samples": []})
+    )
+    # Three askers, none with a marked miss: the op counts every asker.
+    monkeypatch.setattr(
+        gap_drafts.repo, "draft_queries", AsyncMock(return_value=[(question, 3, 0)])
+    )
+    result = await gap_drafts.handle_gap_draft(
+        KnowledgeGapsDraftInput(org="o", namespace="n", gap_id=gap_id)
+    )
+    return result, completion
+
+
+async def _history_draft(monkeypatch: pytest.MonkeyPatch, *, capped: bool) -> None:
+    """Draft one query group through the worker's source turn."""
+    import time
+    from unittest.mock import AsyncMock
+
+    from server.knowledge.workers import query_history as worker
+    from server.workers import pass_context
+
+    source = {"org": "o", "namespace": "n", "name": "s", "source_id": "s", "tombstoned_at": None}
+    group = {
+        "query_hash": 1,
+        "template_hash": 2,
+        "users": 3,
+        "sql": _SQL,
+        "read_tables": ["shop.sales"],
+        "tables_capped": 0,
+        "read_columns": ["shop.sales.amount"],
+        "columns_capped": int(capped),
+    }
+    monkeypatch.setattr(worker.settings, "knowledge_query_history_enabled", True)
+    monkeypatch.setattr(worker.settings, "knowledge_query_history_min_users", 3)
+    monkeypatch.setattr(worker, "namespace_over_cap", AsyncMock(return_value=False))
+    monkeypatch.setattr(worker, "erasure_since", AsyncMock(return_value=False))
+    monkeypatch.setattr(worker.repo, "find", AsyncMock(return_value=source))
+    monkeypatch.setattr(worker, "already_claimed", AsyncMock(return_value=False))
+    monkeypatch.setattr(worker, "emit_worker_cost_event_for", lambda **kw: None)
+    monkeypatch.setattr(worker, "read_groups", AsyncMock(return_value=[group]))
+    pass_context.begin("query_history")
+    try:
+        assert await worker._source(source, time.monotonic() + 30) == 1
+    finally:
+        pass_context.clear()
+
+
+@pytest.mark.parametrize("case", ["gap", "query history", "a flag set"])
+async def test_completed_row_says_who_wrote_what(
+    state: Any, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    model = "A model wrote the term, aliases and body. It did not write the evidence they rest on."
+    log = (
+        " The SQL, tables and columns come from the source's query log, "
+        "for the latest run of this query."
+    )
+    cut = " A list is cut at its limit: the source read more than it names."
+    if case == "gap":
+        await _gap_draft(monkeypatch, "revenue", "g", '{"term":"Revenue","body":"Sum of sales."}')
+    else:
+        await _history_draft(monkeypatch, capped=case == "a flag set")
+    note = {"gap": "", "query history": log, "a flag set": log + cut}[case]
+    assert state["row"]["proposed_value"] != "null"
+    assert state["row"]["rationale"] == f"{model}{note} Requires admin review."
 
 
 async def test_parallel_repeat_answers_claim_while_model_runs(state: Any) -> None:
@@ -201,6 +338,7 @@ async def test_claim_retains_evidence_time_across_delayed_validation(
             kind="query_history",
             resource_id="source/hash",
             evidence={},
+            rests_on={},
             supporters=3,
             still_valid=valid,
         )
@@ -263,40 +401,11 @@ async def test_uncertain_generation_send_keeps_namespace_eraser_out(
 async def test_gap_model_receives_questions_without_automatic_persisted_copy(
     state: Any, monkeypatch: pytest.MonkeyPatch, repeat_question: bool
 ) -> None:
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock
-
-    from server.knowledge.api.models_gaps import KnowledgeGapsDraftInput
-    from server.knowledge.app import gap_drafts
-    from server.llm import client
-
     question = "private-question-canary revenue by account"
     gap_id = "gap-resource"
     body = question if repeat_question else "Revenue is the sum of completed sales."
-    completion = AsyncMock(
-        return_value=LLMResult(
-            text=json.dumps(
-                {"term": "Revenue", "body": body, "tables": ["sales"], "columns": ["sales.amount"]}
-            ),
-            tokens_in=10,
-            tokens_out=10,
-            provider="fake",
-            model="fake",
-        )
-    )
-    monkeypatch.setattr(client, "get_llm_client", lambda: SimpleNamespace(complete=completion))
-    monkeypatch.setattr(gap_drafts.settings, "knowledge_gaps_enabled", True)
-    monkeypatch.setattr(gap_drafts.settings, "knowledge_gaps_min_askers", 3)
-    monkeypatch.setattr(
-        gap_drafts.capture_consent, "level_uncached", AsyncMock(return_value="full")
-    )
-    monkeypatch.setattr(gap_drafts.gaps, "erasure_since", AsyncMock(return_value=False))
-    monkeypatch.setattr(
-        gap_drafts.repo, "gap_for_draft", AsyncMock(return_value={"head": question, "samples": []})
-    )
-    monkeypatch.setattr(gap_drafts.repo, "draft_queries", AsyncMock(return_value=[question]))
-    result = await gap_drafts.handle_gap_draft(
-        KnowledgeGapsDraftInput(org="o", namespace="n", gap_id=gap_id)
+    result, completion = await _gap_draft(
+        monkeypatch, question, gap_id, json.dumps({"term": "Revenue", "body": body})
     )
     assert json.loads(completion.await_args.args[1]) == {"queries": [question]}
     assert completion.await_count == 1
@@ -304,10 +413,6 @@ async def test_gap_model_receives_questions_without_automatic_persisted_copy(
     assert state["row"]["source_resource_id"] == gap_id
     proposal = json.loads(state["row"]["proposed_value"])
     assert proposal["term"] == "Revenue" and proposal["body"] == body
-    assert proposal["rests_on"] == {
-        "gap_id": gap_id,
-        "tables": ["sales"],
-        "columns": ["sales.amount"],
-    }
+    assert proposal["rests_on"] == {"gap_id": gap_id}
     if not repeat_question:
         assert question not in state["row"]["proposed_value"]

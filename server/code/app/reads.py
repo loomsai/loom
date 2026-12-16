@@ -22,12 +22,16 @@ class CodeIndexReads(Protocol):
 
     async def all_state(self, org: str, ns: str) -> IndexState: ...
 
+    async def all_state_many(
+        self, pairs: list[tuple[str, str]]
+    ) -> dict[tuple[str, str], IndexState]: ...
+
     async def state_values_for_keys(
         self, keys: list[str]
     ) -> dict[str, dict[tuple[str, str], str]]: ...
 
     async def items_by_number(
-        self, org: str, ns: str, numbers: list[int]
+        self, org: str, ns: str, numbers: list[int], *, within_head: bool = True
     ) -> dict[int, dict[str, Any]]: ...
 
     async def prs_by_number(

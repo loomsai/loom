@@ -13,15 +13,49 @@ and exchangeable; with a handful of clusters the interval is too narrow, so
 read `clusters` beside the bound. The point estimate is the item mean, which is
 what the resampled means average to.
 
+For fewer clusters than a gate trusts the bootstrap with, two small-sample
+readings over the per-cluster means: `paired_sign_flip`, an exact (or seeded
+Monte Carlo) one-sided test under sign symmetry, and `t_interval`, the t(G − 1)
+interval. `two_sample_cluster_bootstrap` and `welch_t_interval` compare two
+independent samples that share no items.
+
 Pure Python, deterministic under `seed`, no numpy.
 """
 
 from __future__ import annotations
 
+import math
 import random
+import statistics
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Literal
+
+# t(0.975, df) for df = 1..100, at index df − 1: the quantile a two-sided 95%
+# t interval reads. A table because bench/ runs without scipy; the values are
+# the regularized incomplete beta function inverted, rounded to 4 places, and
+# `test_t_table_matches_the_t_distribution` integrates the density to check
+# each one. A df above 100 reads the df=100 entry: slightly wider than exact.
+_T975 = (
+    12.7062, 4.3027, 3.1824, 2.7764, 2.5706, 2.4469, 2.3646, 2.3060, 2.2622, 2.2281,
+    2.2010, 2.1788, 2.1604, 2.1448, 2.1314, 2.1199, 2.1098, 2.1009, 2.0930, 2.0860,
+    2.0796, 2.0739, 2.0687, 2.0639, 2.0595, 2.0555, 2.0518, 2.0484, 2.0452, 2.0423,
+    2.0395, 2.0369, 2.0345, 2.0322, 2.0301, 2.0281, 2.0262, 2.0244, 2.0227, 2.0211,
+    2.0195, 2.0181, 2.0167, 2.0154, 2.0141, 2.0129, 2.0117, 2.0106, 2.0096, 2.0086,
+    2.0076, 2.0066, 2.0057, 2.0049, 2.0040, 2.0032, 2.0025, 2.0017, 2.0010, 2.0003,
+    1.9996, 1.9990, 1.9983, 1.9977, 1.9971, 1.9966, 1.9960, 1.9955, 1.9949, 1.9944,
+    1.9939, 1.9935, 1.9930, 1.9925, 1.9921, 1.9917, 1.9913, 1.9908, 1.9905, 1.9901,
+    1.9897, 1.9893, 1.9890, 1.9886, 1.9883, 1.9879, 1.9876, 1.9873, 1.9870, 1.9867,
+    1.9864, 1.9861, 1.9858, 1.9855, 1.9853, 1.9850, 1.9847, 1.9845, 1.9842, 1.9840,
+)  # fmt: skip
+
+# Up to this many clusters the sign-flip test enumerates every sign vector
+# (2^16 = 65,536); above it, it samples them.
+EXACT_SIGN_FLIP_MAX = 16
+
+# Sums closer than this are a tie, as in `paired_bootstrap`'s `tie_eps`.
+_TIE_EPS = 1e-9
 
 
 @dataclass(frozen=True)
@@ -70,41 +104,216 @@ def paired_bootstrap(
     if n == 0:
         return BootResult(0, 0, 0.0, 0.0, 0.0, 0, 0, 0, 0)
     keys = list(clusters) if clusters is not None else [str(i) for i in range(n)]
-    if len(keys) != n:
-        raise ValueError("clusters must align with deltas")
-    groups: dict[str, list[float]] = defaultdict(list)
-    for k, d in zip(keys, deltas, strict=True):
-        groups[k].append(float(d))
-    members = list(groups.values())
+    sums, sizes = _cluster_totals(deltas, keys)
     mean = sum(deltas) / n
     wins = sum(1 for d in deltas if d > tie_eps)
     losses = sum(1 for d in deltas if d < -tie_eps)
     ties = n - wins - losses
     rng = random.Random(seed)
-    means: list[float] = []
-    m = len(members)
-    for _ in range(max(1, resamples)):
-        total = 0.0
-        count = 0
-        for _j in range(m):
-            g = members[rng.randrange(m)]
-            total += sum(g)
-            count += len(g)
-        means.append(total / count if count else 0.0)
-    means.sort()
-    lo_i = max(0, min(len(means) - 1, int(round((alpha / 2) * (len(means) - 1)))))
-    hi_i = max(0, min(len(means) - 1, int(round((1 - alpha / 2) * (len(means) - 1)))))
+    means = sorted(_resampled_mean(sums, sizes, rng) for _ in range(max(1, resamples)))
+    lb, ub = _percentile_bounds(means, alpha)
     return BootResult(
         n=n,
-        clusters=m,
+        clusters=len(sums),
         mean=mean,
-        lb=means[lo_i],
-        ub=means[hi_i],
+        lb=lb,
+        ub=ub,
         wins=wins,
         ties=ties,
         losses=losses,
         resamples=len(means),
     )
+
+
+def paired_ratio_bootstrap(
+    b: Sequence[tuple[float, float]],
+    a: Sequence[tuple[float, float]] | None = None,
+    clusters: Sequence[str] | None = None,
+    *,
+    resamples: int = 10_000,
+    seed: int = 7,
+    alpha: float = 0.05,
+    tie_eps: float = 1e-9,
+) -> BootResult:
+    """Bootstrap a ratio of sums over items: B's, or B's minus A's on the same items.
+
+    Each item is a (numerator, denominator) pair per arm, and each resample recomputes
+    both ratios from its sums. A micro-averaged precision, recall or F1 is such a ratio,
+    which a mean of per-item deltas is not. With `clusters`, whole clusters are resampled
+    with replacement, as `paired_bootstrap` does; without, each item is its own cluster. A
+    ratio over a zero denominator is 0. Wins, ties and losses compare each item's own two
+    ratios."""
+    n = len(b)
+    pairs_a = list(a) if a is not None else [(0.0, 0.0)] * n
+    if len(pairs_a) != n:
+        raise ValueError("a and b must pair item by item")
+    keys = list(clusters) if clusters is not None else [str(i) for i in range(n)]
+    if len(keys) != n:
+        raise ValueError("clusters must align with the items")
+    if n == 0:
+        return BootResult(0, 0, 0.0, 0.0, 0.0, 0, 0, 0, 0)
+    groups: dict[str, list[int]] = defaultdict(list)
+    for i, k in enumerate(keys):
+        groups[k].append(i)
+    members = list(groups.values())
+    m = len(members)
+    rng = random.Random(seed)
+
+    def delta(items: Sequence[int]) -> float:
+        bn = bd = an = ad = 0.0
+        for i in items:
+            bn, bd = bn + b[i][0], bd + b[i][1]
+            an, ad = an + pairs_a[i][0], ad + pairs_a[i][1]
+        return (bn / bd if bd else 0.0) - (an / ad if ad else 0.0)
+
+    def resample() -> list[int]:
+        return [i for _ in range(m) for i in members[rng.randrange(m)]]
+
+    per_item = [delta([i]) for i in range(n)]
+    wins = sum(1 for d in per_item if d > tie_eps)
+    losses = sum(1 for d in per_item if d < -tie_eps)
+    means = sorted(delta(resample()) for _ in range(max(1, resamples)))
+    lb, ub = _percentile_bounds(means, alpha)
+    return BootResult(
+        n=n,
+        clusters=m,
+        mean=delta(range(n)),
+        lb=lb,
+        ub=ub,
+        wins=wins,
+        ties=n - wins - losses,
+        losses=losses,
+        resamples=len(means),
+    )
+
+
+def two_sample_cluster_bootstrap(
+    deltas_a: Sequence[float],
+    clusters_a: Sequence[str],
+    deltas_b: Sequence[float],
+    clusters_b: Sequence[str],
+    *,
+    resamples: int = 10_000,
+    seed: int = 7,
+    alpha: float = 0.05,
+) -> BootResult:
+    """Bootstrap mean(A) − mean(B) for two independent samples that share no items.
+
+    Each resample draws A's clusters from A and B's clusters from B, with
+    replacement and never from the pooled set (a cluster name that appears in
+    both samples names two different clusters), and takes the difference of the
+    two item means. The bounds are percentiles, as in `paired_bootstrap`.
+    `clusters` counts both samples' clusters; nothing is paired, so wins, ties
+    and losses are 0."""
+    if not deltas_a or not deltas_b:
+        raise ValueError("both samples need at least one item")
+    sums_a, sizes_a = _cluster_totals(deltas_a, clusters_a)
+    sums_b, sizes_b = _cluster_totals(deltas_b, clusters_b)
+    rng = random.Random(seed)
+    diffs = sorted(
+        _resampled_mean(sums_a, sizes_a, rng) - _resampled_mean(sums_b, sizes_b, rng)
+        for _ in range(max(1, resamples))
+    )
+    lb, ub = _percentile_bounds(diffs, alpha)
+    return BootResult(
+        n=len(deltas_a) + len(deltas_b),
+        clusters=len(sums_a) + len(sums_b),
+        mean=sum(deltas_a) / len(deltas_a) - sum(deltas_b) / len(deltas_b),
+        lb=lb,
+        ub=ub,
+        wins=0,
+        ties=0,
+        losses=0,
+        resamples=len(diffs),
+    )
+
+
+def cluster_means(deltas: Sequence[float], clusters: Sequence[str]) -> list[float]:
+    """The mean delta of each cluster, in the order the clusters first appear:
+    the values a few-cluster test treats as independent draws."""
+    sums, sizes = _cluster_totals(deltas, clusters)
+    return [total / size for total, size in zip(sums, sizes, strict=True)]
+
+
+def paired_sign_flip(
+    cluster_means: Sequence[float],
+    *,
+    shift: float = 0.0,
+    side: Literal["greater", "less"] = "greater",
+    resamples: int = 20_000,
+    seed: int = 7,
+) -> float:
+    """One-sided p-value that the mean of (cluster_means − shift) is above zero
+    (`side="greater"`) or below it (`"less"`), under sign symmetry.
+
+    `shift` is the margin as a fraction (−0.03 for −3 pp). With no effect each
+    shifted cluster mean is as likely negative as positive, so every way of
+    flipping their signs is equally likely; p is the share of sign vectors whose
+    sum is at least as extreme as the observed one, ties counted as extreme.
+    Exact over all 2^G vectors for G ≤ `EXACT_SIGN_FLIP_MAX`, else a Monte
+    Carlo of `resamples` vectors seeded by `seed`, with the observed vector
+    counted. The smallest exact p is 1/2^G: 1/32 for 5 clusters."""
+    if side not in ("greater", "less"):
+        raise ValueError("side must be 'greater' or 'less'")
+    values = [m - shift for m in cluster_means]
+    if side == "less":
+        # A mean below zero is a negated mean above zero.
+        values = [-v for v in values]
+    # Flipping the signs of a subset S moves the sum from T to T − 2·sum(S), so a
+    # flipped sum is at least the observed one exactly when sum(S) ≤ 0.
+    if len(values) <= EXACT_SIGN_FLIP_MAX:
+        subset_sums = [0.0]  # the empty subset: the observed vector
+        for v in values:
+            subset_sums += [s + v for s in subset_sums]
+        return sum(1 for s in subset_sums if s <= _TIE_EPS) / len(subset_sums)
+    rng = random.Random(seed)
+    as_extreme = 1  # the observed vector
+    for _ in range(resamples):
+        flipped = rng.getrandbits(len(values))
+        subset_sum = sum(v for i, v in enumerate(values) if flipped >> i & 1)
+        if subset_sum <= _TIE_EPS:
+            as_extreme += 1
+    return as_extreme / (resamples + 1)
+
+
+def t975(df: int) -> float:
+    """t(0.975, df), with df clamped to the table's 1–100."""
+    return _T975[min(max(df, 1), len(_T975)) - 1]
+
+
+def t_interval(cluster_means: Sequence[float]) -> tuple[float, float]:
+    """The 95% t interval of the mean of the cluster means:
+    mean ± t(0.975, G − 1) × sd / √G. With few clusters the percentile
+    bootstrap undercovers and this interval does not. Needs G ≥ 2."""
+    g = len(cluster_means)
+    if g < 2:
+        raise ValueError("a t interval needs at least two cluster means")
+    mean = statistics.fmean(cluster_means)
+    half = t975(g - 1) * math.sqrt(_variance_of_mean(cluster_means))
+    return mean - half, mean + half
+
+
+def welch_df(means_a: Sequence[float], means_b: Sequence[float]) -> int:
+    """Welch–Satterthwaite degrees of freedom of mean(A) − mean(B), floored and
+    clamped to the t table's 1–100. Each sample needs at least two means."""
+    va, vb = _variance_of_mean(means_a), _variance_of_mean(means_b)
+    df: float
+    if va + vb == 0:
+        # Both samples are constant: the interval has no width whatever the
+        # df, so report the pooled one.
+        df = len(means_a) + len(means_b) - 2
+    else:
+        df = (va + vb) ** 2 / (va**2 / (len(means_a) - 1) + vb**2 / (len(means_b) - 1))
+    return min(max(int(df), 1), len(_T975))
+
+
+def welch_t_interval(means_a: Sequence[float], means_b: Sequence[float]) -> tuple[float, float]:
+    """The 95% interval of mean(A) − mean(B) for two independent sets of cluster
+    means: the difference ± t(0.975, `welch_df`) × √(s_a²/G_a + s_b²/G_b)."""
+    diff = statistics.fmean(means_a) - statistics.fmean(means_b)
+    se = math.sqrt(_variance_of_mean(means_a) + _variance_of_mean(means_b))
+    half = t975(welch_df(means_a, means_b)) * se
+    return diff - half, diff + half
 
 
 def cluster_of_path(path: str, depth: int = 2) -> str:
@@ -113,3 +322,42 @@ def cluster_of_path(path: str, depth: int = 2) -> str:
     same subsystem move together under a ranking change."""
     parts = [p for p in (path or "").strip("/").split("/") if p]
     return "/".join(parts[:depth]) if parts else "(none)"
+
+
+def _variance_of_mean(values: Sequence[float]) -> float:
+    """s² / n: the squared standard error of the mean of `values`."""
+    return statistics.variance(values) / len(values)
+
+
+def _cluster_totals(
+    values: Sequence[float], clusters: Sequence[str]
+) -> tuple[list[float], list[int]]:
+    """Per cluster, in the order the clusters first appear: the sum of its
+    values and its item count. A resample draws clusters, so their sums are
+    computed once here and not again on every draw."""
+    if len(clusters) != len(values):
+        raise ValueError("clusters must align with deltas")
+    groups: dict[str, list[float]] = defaultdict(list)
+    for key, value in zip(clusters, values, strict=True):
+        groups[key].append(float(value))
+    return [sum(g) for g in groups.values()], [len(g) for g in groups.values()]
+
+
+def _resampled_mean(sums: Sequence[float], sizes: Sequence[int], rng: random.Random) -> float:
+    """The item mean of one resample: len(sums) clusters drawn with replacement."""
+    m = len(sums)
+    total = 0.0
+    count = 0
+    for _ in range(m):
+        j = rng.randrange(m)
+        total += sums[j]
+        count += sizes[j]
+    return total / count if count else 0.0
+
+
+def _percentile_bounds(means: list[float], alpha: float) -> tuple[float, float]:
+    """The alpha/2 and 1 − alpha/2 percentiles of sorted resampled means."""
+    last = len(means) - 1
+    lo_i = max(0, min(last, int(round((alpha / 2) * last))))
+    hi_i = max(0, min(last, int(round((1 - alpha / 2) * last))))
+    return means[lo_i], means[hi_i]

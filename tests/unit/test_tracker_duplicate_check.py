@@ -18,6 +18,7 @@ import pytest
 import server.tracker.store.source as src
 import server.tracker.store.source.qa_intel as qi
 from server.core.errors import ValidationError
+from server.observability import degradations
 from server.operations.base import Role
 from server.operations.registry import OPERATIONS_BY_NAME
 from server.settings import settings
@@ -1478,11 +1479,14 @@ async def test_a_transient_leg_failure_is_retried_once_and_the_leg_answers(monke
     calls = _flaky_lexical(s, [_timeout()])
     _wire(monkeypatch, s)
     monkeypatch.setattr(settings, "tracker_dupcheck_leg_retry_delay_ms", 0, raising=False)
+    degradations.begin()
     out = await hd.handle_tracker_duplicate_check(
         TrackerDuplicateCheckInput(org=ORG, namespace=NS, **DRAFT)
     )
     assert calls["n"] == 2
     assert out.legs["lexical"] == "served" and out.epistemic == "calibrated"
+    # the leg the retry recovered is whole: nothing names it in `degraded`
+    assert not [n for n in degradations.current() if "_leg_dropped" in n]
     lex = _leg(out, "lexical")
     assert (lex.status, lex.retried, lex.reason) == ("ok", True, "recovered_on_retry")
     assert lex.namespace == NS and "legs_retry" in out.query["timings_ms"]
@@ -1509,6 +1513,7 @@ async def test_two_transient_failures_leave_the_leg_degraded_with_its_reason(mon
     calls = _flaky_lexical(s, [net(), net(), net()])
     _wire(monkeypatch, s)
     monkeypatch.setattr(settings, "tracker_dupcheck_leg_retry_delay_ms", 0, raising=False)
+    degradations.begin()
     out = await hd.handle_tracker_duplicate_check(
         TrackerDuplicateCheckInput(org=ORG, namespace=NS, **DRAFT)
     )
@@ -1523,6 +1528,10 @@ async def test_two_transient_failures_leave_the_leg_degraded_with_its_reason(mon
     assert "code 210" in lex.message and "SELECT" not in lex.message
     assert out.legs["lexical"] == "tracker_unavailable" and out.epistemic == "degraded"
     assert not out.tracker_unavailable  # the record itself was readable
+    # a `none` or a verdict without the leg names it, with the read's failure code
+    assert [n for n in degradations.current() if "_leg_dropped" in n] == [
+        "tracker: lexical_leg_dropped (ch_transient)"
+    ]
 
 
 @pytest.mark.asyncio

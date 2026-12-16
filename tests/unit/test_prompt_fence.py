@@ -121,6 +121,39 @@ def test_extraction_prompt_fences_existing_memories():
     assert _build_extraction_user_prompt(msgs, "2026-09-14", existing) == on
 
 
+def test_existing_memory_scope_mark_outside_the_fence():
+    """A session or branch memory reads marked; the mark sits outside the fence, so a body
+    can neither forge nor hide it, and the bodies, so the nonce, are unchanged."""
+    from server.memory.app.extract.prompts import _build_extraction_user_prompt
+
+    values = [
+        "Skip the slow tests.",
+        "Use the staging URL.",
+        "[this session only] Run the linters.",
+        "Deploys go out on Tuesdays.",
+    ]
+    scopes = ["session|abc", "branch|0a1b2c3d4e|feat/x", "everywhere", None]
+    existing = [
+        {"memory_key": f"k{i}", "value": v, **({"scope": s} if s else {})}
+        for i, (v, s) in enumerate(zip(values, scopes, strict=True))
+    ]
+    msgs = [{"role": "user", "content": "Always run the tests."}]
+    on = _build_extraction_user_prompt(msgs, None, existing)
+    nonce = on.split("<<memory 0 ", 1)[1].split(">>", 1)[0]
+    lines = [ln for ln in on.splitlines() if ln.startswith("  [")]
+    assert lines[0].startswith(f"  [0] [this session only] <<memory 0 {nonce}>>")
+    assert lines[1].startswith(f"  [1] [this branch only] <<memory 1 {nonce}>>")
+    assert lines[2].startswith(f"  [2] <<memory 2 {nonce}>>")
+    assert lines[3].startswith(f"  [3] <<memory 3 {nonce}>>")
+    # A body that holds a mark keeps it inside its fence.
+    assert f"<<memory 2 {nonce}>>" in on and "[this session only] Run the linters." in on
+    assert on.count("[this session only]") == 2
+    plain = _build_extraction_user_prompt(
+        msgs, None, [{"memory_key": m["memory_key"], "value": m["value"]} for m in existing]
+    )
+    assert plain.split("<<memory 0 ", 1)[1].split(">>", 1)[0] == nonce
+
+
 def test_extraction_system_prompt_carries_the_note_only_with_fenced_memories(monkeypatch):
     from server.llm.client import LLMResult
     from server.memory.app import extract as me

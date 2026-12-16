@@ -224,16 +224,19 @@ async def test_a_present_bearer_is_honoured_even_when_auth_is_off(
     does the route — the refusal is a plain 404/403 before any frame."""
     from types import SimpleNamespace
 
+    from server.auth.jwt import AuthInfo
+    from server.operations.base import Role
     from server.tasks.app import common as th
     from server.tasks.store import repo as repo
 
     monkeypatch.setattr(w, "settings", SimpleNamespace(auth_actually_required=lambda: False))
-    principal = SimpleNamespace(
-        org="acme",
+    # A real principal: the route checks the subject it acts for, as the op gate does.
+    principal = AuthInfo(
         subject="eve",
+        org="acme",
+        namespaces=("elsewhere",),
+        roles=(Role.WRITER,),
         is_service_account=False,
-        gateway=False,
-        has_role=lambda role: False,
     )
     monkeypatch.setattr(
         "server.auth.bearer.authenticate_token", AsyncMock(side_effect=lambda tok: principal)

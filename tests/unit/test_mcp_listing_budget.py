@@ -8,9 +8,12 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from types import SimpleNamespace
 
 import pytest
 
+from server.code.domain.bundle import MCP_EFFECTIVE_MAX, MCP_MAX
+from server.code.domain.scope import reset_code_scope, set_code_scope
 from server.operations.registry import ALL_OPERATIONS
 from server.operations.toolsets import (
     _MCP_ATOMIC_OPS,
@@ -26,6 +29,7 @@ from server.transport.mcp_descriptions import (
     ASSISTANT_TOOL_DESCRIPTIONS,
     ATOMIC_TOOL_DESCRIPTIONS,
     CODING_TOOL_DESCRIPTIONS,
+    OP_POINTERS,
     REVISION_POLICY,
     TOOL_DESCRIPTIONS,
     revision_policy,
@@ -113,9 +117,9 @@ def test_input_schema_keeps_every_argument_and_field_description():
     """Full inputSchema: the argument tree and its prose are what the compact
     profile cuts and the standard profile keeps."""
     by = {t["name"]: t for t in _listing("core", True)}
-    apply = by["loom_memory_apply"]["inputSchema"]
-    assert {"target", "action", "reason", "limit", "dry_run"} <= set(apply["properties"])
-    assert "$defs" in apply and "ApplyTarget" in apply["$defs"]
+    save = by["loom_memory_set"]["inputSchema"]
+    assert {"memory_key", "value", "citations", "ttl_seconds"} <= set(save["properties"])
+    assert "$defs" in save and "Citation" in save["$defs"]
     assert by["loom_search"]["inputSchema"]["properties"]["page"].get("description")
     full = {t["name"]: t for t in _listing("core", True, "full")}
     n_field_desc = lambda t: json.dumps(t["inputSchema"]).count('"description"')  # noqa: E731
@@ -137,6 +141,40 @@ def test_input_schema_keeps_every_argument_and_field_description():
     assert "title" in tasks["loom_task_create"]["inputSchema"]["properties"]
     # the input model's class docstring is not an argument: gone where a curated description exists
     assert "description" not in by["loom_memory_update"]["inputSchema"]
+
+
+@pytest.mark.parametrize("profile", SCHEMA_PROFILES)
+def test_code_read_line_pair_schema_enforces_line_bounds(profile):
+    tool = next(t for t in _listing("coding", False, profile) if t["name"] == "loom_code_read")
+    schema = tool["inputSchema"]
+    properties = schema["properties"]
+    batch = next(
+        choice for choice in properties["ranges"]["anyOf"] if choice["items"].get("type") == "array"
+    )
+    pair = batch["items"]
+    assert batch["maxItems"] == 32
+    assert (pair["minItems"], pair["maxItems"]) == (2, 2)
+    assert pair["items"] == {"type": "integer", "minimum": 1, "exclusiveMaximum": 2**32}
+    assert properties["start_line"]["type"] == ["integer", "string"]
+    assert schema["$defs"]["CodeReadRangeInput"]["properties"]["start_line"]["type"] == [
+        "integer",
+        "string",
+    ]
+
+
+@pytest.mark.parametrize("profile", [*SCHEMA_PROFILES, "plugin", "plugin-code"])
+def test_code_read_describes_its_directory_bundle_on_every_profile(profile):
+    """The compact and plugin profiles keep a description's first paragraph and each
+    field's first sentence: the bundle, its budget over MCP and the count are in both."""
+    tool = next(t for t in _listing("coding", False, profile) if t["name"] == "loom_code_read")
+    assert tool["description"] == " ".join(TOOL_DESCRIPTIONS["code.read"].split())
+    for name in ("path:start-end", "`prefix`", "one bundle", "`token_budget`", "`count_only`"):
+        assert name in tool["description"], (profile, name)
+    properties = tool["inputSchema"]["properties"]
+    assert "one bundle" in properties["prefix"]["description"]
+    assert f"over MCP at most {MCP_MAX}" in properties["token_budget"]["description"]
+    assert f"never over {MCP_EFFECTIVE_MAX}" in properties["token_budget"]["description"]
+    assert "child directory" in properties["count_only"]["description"]
 
 
 # ---------------------------------------------------------------- reference lint
@@ -169,7 +207,7 @@ _TOOLSETS = [
 @pytest.mark.parametrize(("toolset", "code"), _TOOLSETS)
 def test_no_listed_text_names_a_hidden_op(toolset: str, code: bool):
     """A hidden op is refused by tools/call — naming it as a fallback sends
-    the model down a dead path. `assistant` lists two hidden searches."""
+    the model down a dead path. `assistant` lists one hidden search, memory.search."""
     tools = _listing(toolset, code, "full")  # full: output schemas too
     listed = {TOOL_TO_OP.get(t["name"], t["name"]) for t in tools}
     for t in tools:
@@ -246,6 +284,51 @@ def test_an_unlisted_op_loom_op_routes_is_marked_via_loom_op(
                     assert marked(op).search(text), (
                         f"{toolset}: {t['name']} names unlisted {op} without saying how to reach it"
                     )
+
+
+def test_loom_search_names_the_document_search_and_the_line_grep():
+    """`loom_search` passes a document search no date, folder, format, block type or
+    every-tag filter, so its text names the op that takes them and the op that matches
+    lines, each as the listing reaches it. A compact text is the first paragraph. Fails
+    when the text drops either op or a filter, or names an op as its listing cannot
+    call it."""
+
+    def text(toolset: str, profile: str | None = None) -> str:
+        tools = _listing(toolset, False, profile)
+        return next(t["description"] for t in tools if t["name"] == "loom_search")
+
+    core = text("core")
+    assert "knowledge.search (via loom_op)" in core and "knowledge.grep (via loom_op)" in core
+    for word in ("date", "folder", "format", "block type", "tag"):
+        assert word in core.rsplit("\n\n", 1)[1], word
+    listed = text("all")  # it lists the document search and leaves the line grep to loom_op
+    assert "loom_knowledge_search" in listed and "knowledge.search" not in listed
+    assert "knowledge.grep (via loom_op)" in listed
+    compact = text("coding", "compact")
+    assert "knowledge" in compact  # the store, in the first paragraph
+    assert not _op_refs(compact) & {"knowledge.search", "knowledge.grep"}
+
+
+def test_a_listing_of_code_tools_alone_names_no_op_it_leaves_out():
+    """A listing of the code tools alone, the plugin's code mode or a compact `coding`
+    listing bound to a repository, carries no `loom_op`: its texts name only the tools it
+    lists, and a clause pointing at another op (`OP_POINTERS`) is left out."""
+    scope = set_code_scope("acme/code-repo")
+    try:
+        bound = _listing("coding", False, "compact")
+    finally:
+        reset_code_scope(scope)
+    for tools in (bound, _listing("coding", False, "plugin-code")):
+        names = {t["name"] for t in tools}
+        assert "loom_op" not in names and "loom_code_callers" in names
+        listed = {TOOL_TO_OP[n] for n in names}
+        for t in tools:
+            for text in _texts(t):
+                assert _op_refs(text) <= listed, (t["name"], _op_refs(text) - listed)
+    for op, pointers in OP_POINTERS.items():
+        for target, clause in pointers:
+            assert target in OPS, (op, target)
+            assert any(clause in texts.get(op, "") for texts in _SOURCE_TEXTS), (op, target)
 
 
 def test_the_assistant_listing_names_only_its_own_tools():
@@ -371,11 +454,23 @@ def test_a_listing_build_leaves_the_source_texts_as_written():
 
 @pytest.mark.parametrize(("toolset", "code"), _TOOLSETS)
 def test_listed_tool_names_is_what_the_listing_shows(toolset: str, code: bool, monkeypatch):
-    """A refusal names ops by listed_tool_names; it must be the listing's own set."""
+    """A refusal names ops by listed_tool_names; it must be the listing's own set,
+    on a connection bound to a repository too."""
     listing = {t["name"] for t in _listing(toolset, code)}
     monkeypatch.setattr(settings, "mcp_toolset", toolset)
     monkeypatch.setattr(settings, "mcp_code_tools", code)
     assert mt.listed_tool_names(None) == listing
+    bound = set_code_scope("acme/code-repo")
+    try:
+        for profile in (None, *SCHEMA_PROFILES):
+            shown = {t["name"] for t in _listing(toolset, code, profile)}
+            assert mt.listed_tool_names(None, profile) == shown
+            # only a `coding` connection whose URL asks for the compact profile
+            # narrows the listing to the code tools
+            assert shown <= listing
+            assert (shown == listing) != (toolset == "coding" and profile == "compact")
+    finally:
+        reset_code_scope(bound)
 
 
 @pytest.mark.parametrize("toolset", ["core", "all", "readonly"])
@@ -394,6 +489,134 @@ def test_the_compact_profile_keeps_the_tool_names():
     for t in tools:
         if t["name"] != "loom_op":
             assert not {r for r in _OP_REF.findall(t["description"]) if r in listed}, t["name"]
+
+
+def test_compact_coding_grep_advertises_full_definitions_and_batch_scope():
+    compact = {t["name"]: t for t in _listing("coding", True, "compact")}
+    description = compact["loom_code_grep"]["description"]
+    assert "Keep default bodies for edits" in description
+    assert "Batch exact code and test literals with path_globs" in description
+    assert "mode=files for paths only" in description
+    assert "regex=true for RE2" in description
+    assert "For excerpts" in description
+    assert "`include_body: false`" in description and "`context_lines`" in description
+
+    full = {t["name"]: t for t in _listing("coding", True, "full")}
+    full_description = full["loom_code_grep"]["description"]
+    assert "Scope with `path_prefix` or `path_globs`" in full_description
+    assert "For locations, set `include_body: false`, `context_lines: 0`" in full_description
+    assert "loom_code_edit_context for a known definition" in full_description
+
+
+@pytest.mark.parametrize("toolset", ["core", "all", "readonly"])
+def test_compact_grep_retains_batch_scope_and_locations(toolset: str):
+    tools = {t["name"]: t for t in _listing(toolset, True, "compact")}
+    description = tools["loom_code_grep"]["description"]
+    assert "Path filters scope the batch" in description
+    assert "`context_lines: 0` for locations" in description
+
+
+def test_compact_coding_grep_advertises_common_args_and_help_lists_the_rest():
+    def props(profile):
+        tool = next(t for t in _listing("coding", True, profile) if t["name"] == "loom_code_grep")
+        return set(tool["inputSchema"]["properties"])
+
+    advanced = {
+        "related_on_miss",
+        "related_on_prefix",
+        "include_dependencies",
+        "neighbours",
+        "neighbour_k",
+        "deadline_ms",
+    }
+    assert advanced <= props("standard") and advanced <= props("full")
+    compact = props("compact")
+    assert not compact & advanced
+    assert {
+        "pattern",
+        "path_prefix",
+        "path_globs",
+        "regex",
+        "mode",
+        "cursor",
+        "include_body",
+        "context_lines",
+    } <= compact
+    help_row = next(
+        op for op in mcp_op.catalog("code.grep", toolset="coding")["ops"] if op["op"] == "code.grep"
+    )
+    assert advanced <= set(help_row["optional"])
+
+
+@pytest.mark.parametrize(
+    ("profile", "listed"),
+    [
+        ("standard", True),
+        ("full", True),
+        ("compact", False),
+        ("plugin", False),
+        ("plugin-code", False),
+    ],
+)
+def test_only_the_full_size_listings_advertise_repo_group_on_callers_and_impact(
+    profile: str, listed: bool
+):
+    """A compact or plugin listing leaves `repo_group` out of code.callers and code.impact,
+    which take it all the same; the coding listing shows it."""
+    tools = {t["name"]: t for t in _listing("coding", False, profile)}
+    for op in ("code.callers", "code.impact"):
+        schema = tools[OPS[op].mcp_tool_name]["inputSchema"]
+        assert ("repo_group" in schema["properties"]) is listed, (profile, op)
+        assert "repo_group" in OPS[op].input_model.model_fields
+
+
+@pytest.mark.parametrize("toolset", ["all", "readonly"])
+def test_code_coverage_names_each_tier_and_the_languages_searched_only_as_text(toolset: str):
+    """The listings that carry code.coverage describe what it answers, and `loom_op`'s
+    catalog gives it a purpose."""
+    tool = next(t for t in _listing(toolset, True) if t["name"] == "loom_code_coverage")
+    text = tool["description"]
+    for name in ("`compiler`", "`fast`", "`text_search_only`", "`text_languages`", "`next_step`"):
+        assert name in text, (toolset, name)
+    assert 'A name ending in "(not re-read yet)"' in text
+    assert "loom_code_search and loom_code_grep find them" in text
+    assert mcp_op._purpose(OPS["code.coverage"]) == (
+        "What the index holds per language and how far it reads each: a language's `tier` "
+        "is `compiler`, `fast` or `text_search_only`."
+    )
+
+
+@pytest.mark.parametrize("toolset", ["coding", "coding+tracker"])
+def test_search_grep_and_symbol_say_where_repo_group_names_come_from(toolset: str):
+    """A `repo_group` value names a group code.repo_group.list lists. That op is in no
+    curated roster, so the clause names it with loom_op's marker."""
+    tools = {t["name"]: t for t in _listing(toolset, False)}
+    for op in ("code.search", "code.grep", "code.symbol"):
+        text = tools[OPS[op].mcp_tool_name]["description"]
+        assert "a `repo_group` from code.repo_group.list (via loom_op)" in text, (toolset, op)
+
+
+def test_rename_plan_opens_with_what_it_returns_and_coding_impact_points_to_it():
+    """code.rename_plan's text opens with what it returns, and the coding text of
+    code.impact sends a rename to it: a trim to fit the listing ceilings keeps both."""
+    assert TOOL_DESCRIPTIONS["code.rename_plan"].startswith(
+        "Rename a symbol: a git-apply diff of every reference the index binds, plus what it"
+        " could not bind."
+    )
+    tools = {t["name"]: t for t in _listing("coding", False)}
+    impact = tools[OPS["code.impact"].mcp_tool_name]["description"]
+    assert f"For a rename, call {OPS['code.rename_plan'].mcp_tool_name}." in impact
+
+
+def test_compact_coding_grep_context_bounds_apply_to_the_advertised_type():
+    def radius(profile):
+        tool = next(t for t in _listing("coding", True, profile) if t["name"] == "loom_code_grep")
+        return tool["inputSchema"]["properties"]["context_lines"]
+
+    compact = radius("compact")
+    assert compact["type"] == "integer"
+    assert (compact["minimum"], compact["maximum"], compact["default"]) == (0, 20, 0)
+    assert radius("standard") == radius("full") == {**compact, "type": ["integer", "string"]}
 
 
 # ---------------------------------------------------------------- one revision policy
@@ -456,19 +679,386 @@ def test_roster_sizes_derive_from_the_registry():
 
 # ---------------------------------------------------------------- budget
 
+# The most the coding and compact listings may reach: 704 and 352 tokens over 9,800
+# and 3,700. The working ceilings below rise toward these as tools land, never past
+# them; the reply size hint's 24 coding tokens, the 18 of code.callers' pointer to
+# code.diagram, the 16 of code.impact's count and code.rename_plan's 285 coding and 202
+# compact tokens count inside them, and so do the 12 that memory.set's `pinned` field
+# description adds net on coding: the text that tells a client how to keep a standing fact,
+# and the 118 of the sentence on unconfirmed meeting and chat decisions.
+CODING_CEILING_END = 10_504
+COMPACT_CEILING_END = 4_052
+CODING_CEILING = 10_366
+COMPACT_CEILING = 4_034
+
+
+def test_the_working_ceilings_stay_within_the_end_state():
+    assert CODING_CEILING <= CODING_CEILING_END
+    assert COMPACT_CEILING <= COMPACT_CEILING_END
+
 
 def test_listing_budget_chars_over_four():
     """The ceilings sit a little above the current listings; a new tool or a
     long description pays for itself here."""
-    assert _tok({"tools": _listing("core", True)}) <= 9_475
-    assert _tok({"tools": _listing("core", False)}) <= 5_950
-    assert _tok({"tools": _listing("coding", False)}) <= 9_100
-    assert _tok({"tools": _listing("atomic", False)}) <= 4_500
+    # Every listing here has the write tool, whose `citations` field and the two models
+    # it names cost 514 tokens (515 on `core` without code tools).
+    # The write tool's text ends with the sentence on a namespace's review rule
+    # (36 tokens), on every listing here: an agent whose write waits as a proposal
+    # must know its next recall does not return it.
+    # `loom_search`'s `include_scoped` field (40 tokens) is on every listing here: it is
+    # how an agent reaches the memories kept for its own session or branch.
+    # The first sentence of `loom_code_callers` names code.diagram (18 tokens), here and
+    # on the coding listing: no curated listing carries the diagram op.
+    # `repo_group` on code.search, code.grep and code.symbol, with the code.search
+    # sentence that names it and the op its names come from (40 tokens).
+    # `repo_group` on code.callers, with the clause on its `cross_repo` block (40 tokens).
+    # `loom_search`'s last sentence names knowledge.grep and knowledge.search (37 tokens),
+    # on every listing here: no curated listing carries the op a string or a regex in
+    # documents needs, or the one that filters documents by date, folder, format, block
+    # type or every tag.
+    # `blacklist.add`'s WHEN NOT sentence on keeping a name out of the entity graph, with
+    # the dashboard place an admin marks it in (45 tokens, 46 on the next listing): an
+    # agent asked to forget a name must not refuse every write that contains it when an
+    # admin can mark it not an entity.
+    # `loom_search`'s `since` and `until` (71 tokens, 72 on the next listing and the atomic
+    # one), on every listing here: "what did we decide last week" selects decisions by
+    # when they were said, and each names the offset a bare date lacks, which the field
+    # refuses. The coding listing, at its end-state ceiling, leaves them out.
+    # The sentence that has an agent present an unconfirmed meeting or chat decision as a
+    # lead and name where the person confirms it ends `loom_search` and
+    # `loom_context_pack` (59 tokens each). Every listing here has both, except the
+    # atomic one, which has `loom_search` but not `loom_context_pack`. No person stands
+    # behind such a decision yet, and the review queue's default window need not hold it.
+    assert _tok({"tools": _listing("core", True)}) <= 8_380
+    # The next two listings carry the `known_as_of` and `as_of` field descriptions of
+    # memory.get (47 tokens).
+    # The update tool's `entities` field (13 tokens) is on every listing that has the tool.
+    # `loom_op` and `loom_code_read` carry `anthropic/maxResultSizeChars` (about 12
+    # tokens each where listed): a capped reply with its note must reach the model inline.
+    assert _tok({"tools": _listing("core", False)}) <= 4_912
+    # `repo_group` on code.search, code.grep and code.symbol, with the clause in each
+    # coding text that says which mode takes it and the op its names come from
+    # (82 tokens).
+    # `repo_group` on code.callers and code.impact, with the clause in each text on the
+    # `cross_repo` block it adds (66 tokens).
+    # `loom_code_read`'s scope bundle (`prefix`, `token_budget`, `count_only`, their
+    # descriptions and the sentence that names them) costs 163 tokens here and 162 in the
+    # compact listing: the description is one paragraph and each field's description one
+    # sentence, so the compact and plugin listings carry them whole.
+    # `loom_code_rename_plan` costs 275 tokens (201 in the compact listing), its size hint
+    # included, and the coding impact text's pointer to it 10.
+    # `loom_decision_record` costs 458 tokens with its coding text: a coding session
+    # records its choices without asking. It took the place of the duplicate check (714),
+    # which `tracker` lists and `loom_op` reaches.
+    assert _tok({"tools": _listing("coding", False)}) <= CODING_CEILING
+    # run.complete's `summary` (53 tokens): the agent that closes a run says what it did and
+    # dropped; run.begin's `requirements` and live-state fields are a caller's and stay
+    # hidden.
+    # memory.set's `pinned` field description (26 tokens): how a client keeps a standing
+    # fact.
+    assert _tok({"tools": _listing("atomic", False)}) <= 5_308
     # every listed tool on every listing: a text's length depends on the listing,
-    # since an unlisted op gains "(via loom_op)" where a listed one is renamed
+    # since an unlisted op gains "(via loom_op)" where a listed one is renamed.
+    # The longest is the core write tool's, with the review rule's sentence.
     for toolset, code in _TOOLSETS:
         for t in _listing(toolset, code):
-            assert len(t["description"]) // 4 <= 480, f"{toolset}: {t['name']} is over budget"
+            assert len(t["description"]) // 4 <= 516, f"{toolset}: {t['name']} is over budget"
+
+
+def test_the_listing_of_code_tools_alone_stays_within_its_budget():
+    """A `coding` connection bound to a repository whose URL asks for the compact
+    profile: its listing, and the routing its startup instructions and primer carry."""
+    from server.transport.mcp_primer import _coding_instructions
+
+    defaults = {"org": "acme", "namespace": "home", "agent": "a"}
+    bound = set_code_scope("acme/code-repo")
+    try:
+        assert _tok({"tools": _listing("coding", False, "compact")}) <= COMPACT_CEILING
+        routing = _coding_instructions("coding", defaults, schema_profile="compact")
+        assert len(routing) // 4 <= 210
+    finally:
+        reset_code_scope(bound)
+
+
+def test_a_plugin_connection_lists_its_tools_in_the_compact_shapes():
+    """A coding-agent plugin's URL names `schema_profile=plugin`. Bound to a repository
+    or not, it lists the roster without the tools its hooks run, in the compact shapes,
+    and loads the pre-edit read and the literal search up front: the memory tools stay
+    listed for the client's tool search."""
+    from server.transport.mcp_schemas import PLUGIN_SCHEMA_PROFILE, resolve_schema_profile
+
+    assert PLUGIN_SCHEMA_PROFILE not in SCHEMA_PROFILES, "only a URL names it"
+    assert resolve_schema_profile("plugin", "standard") == "plugin"
+    assert resolve_schema_profile(None, "plugin") == "standard"
+    unbound = _listing("coding", False, "plugin")
+    scope = set_code_scope("acme/code-repo")
+    try:
+        bound = _listing("coding", False, "plugin")
+        code_only = {t["name"] for t in _listing("coding", False, "compact")}
+        assert not mt.lists_follow_code_scope("coding", "plugin")
+    finally:
+        reset_code_scope(scope)
+    assert bound == unbound, "the listing does not follow the repository header"
+    names = {t["name"] for t in bound}
+    assert {t["name"] for t in _listing("coding", False)} - names == {
+        "loom_activate",
+        "loom_context_pack",
+        "loom_working_memory_set",
+    }
+    assert {"loom_search", "loom_memory_set", "loom_op"} <= names - code_only
+    compact = {t["name"]: t for t in _listing("coding", False, "compact")}
+    upfront = [t for t in bound if t.get("_meta", {}).get("anthropic/alwaysLoad")]
+    # the pre-edit read and the literal search, and the search a plugin that does not
+    # load on demand may be asked for first by its project's instruction block
+    assert {t["name"] for t in upfront} == {
+        "loom_code_edit_context",
+        "loom_code_grep",
+        "loom_code_search",
+    }
+    assert _tok(upfront) <= 1100
+    for tool in bound:
+        if tool["name"] == "loom_code_search":
+            # the compact shape, loaded up front on this connection alone
+            shape = {k: v for k, v in tool.items() if k != "_meta"}
+            assert shape == compact[tool["name"]], tool["name"]
+        elif tool["name"] != "loom_code_grep":
+            assert tool == compact[tool["name"]], tool["name"]
+    # grep keeps `namespace`, which the session's start names for the checkout, and
+    # leaves out what `path_globs` expresses and the several-repository presence check
+    grep = next(t for t in bound if t["name"] == "loom_code_grep")["inputSchema"]["properties"]
+    listed = set(compact["loom_code_grep"]["inputSchema"]["properties"])
+    assert set(grep) == listed - {"namespaces", "path_prefix", "langs"}
+    assert "namespace" in grep and "path_globs" in grep
+
+
+# Every toolset that lists `loom_memory_get` but the assistant, a union included; `tasks`
+# and `tracker` do not list it.
+_NEXT_TOOLSETS = ["core", "coding", "atomic", "all", "readonly", "coding+tracker"]
+
+
+@pytest.mark.parametrize("profile", [*SCHEMA_PROFILES, "plugin"])
+@pytest.mark.parametrize("toolset", [*_NEXT_TOOLSETS, "assistant"])
+def test_memory_get_describes_the_identity_a_search_hit_names_on_every_profile(
+    toolset: str, profile: str
+):
+    """A search hit's `next` names the row's agent, user_id and session_id, and the key
+    alone reads the newest row of the key. The compact shapes keep a structured
+    description's WHAT and WHEN lines and one sentence of each field description, so each
+    field says where its value comes from on every profile."""
+    tool = next(t for t in _listing(toolset, False, profile) if t["name"] == "loom_memory_get")
+    props = tool["inputSchema"]["properties"]
+    for arg in ("agent", "user_id", "session_id"):
+        assert "search hit" in props[arg].get("description", ""), (toolset, profile, arg)
+
+
+@pytest.mark.parametrize("toolset", _NEXT_TOOLSETS)
+def test_memory_get_takes_the_identity_from_next_alone(toolset: str):
+    """A hit's own fields do not read its row: the lean result drops its `session_id`, and a
+    shared hit's `agent` is `_shared`, which memory.get does not read. So each description
+    names only the call in the hit's `next`."""
+    from server.memory.api.models_search import _MemorySearchHit
+    from server.memory.domain.search_types import SHARED_AGENT
+    from server.transport.lean_results import lean_result
+
+    hit = _MemorySearchHit(
+        memory_key="release/checklist",
+        memory_type="semantic",
+        content_excerpt="The release checklist.",
+        distance=0.2,
+        similarity=0.8,
+        session_id="s1",
+    )
+    hit._row_identity = ("release-bot", "-", "s1")
+    served = lean_result({"results": [hit.model_dump()]}, {"query": "release checklist"})
+    assert "session_id" not in served["results"][0]
+    hit._row_identity = (SHARED_AGENT, "-", "-")
+    assert hit.model_dump()["agent"] == SHARED_AGENT
+    tool = next(t for t in _listing(toolset, False) if t["name"] == "loom_memory_get")
+    props = tool["inputSchema"]["properties"]
+    for arg in ("agent", "user_id", "session_id"):
+        text = props[arg]["description"]
+        assert text.endswith(", as a search hit's `next` names it.") and text.count("`") == 2, text
+
+
+def test_the_assistant_reads_name_a_search_hit_s_own_fields():
+    """An assistant result is not lean, so a hit served whole, which has no `next`, still
+    carries its writer's `agent` and its `session_id`: each assistant read that lists them
+    names the hit's own field, `memory.provenance` and `memory.aggregate` included, which
+    refuse a missing `agent`."""
+    from server.memory.api.models_search import _MemorySearchHit
+
+    hit = _MemorySearchHit(
+        memory_key="pr/7",
+        memory_type="semantic",
+        content_excerpt="PR 7 adds the release checklist.",
+        distance=0.2,
+        similarity=0.8,
+        session_id="s2",
+    )
+    hit._row_identity = ("pr-bot", "-", "s2")
+    served = hit.model_dump()
+    assert (served["next"], served["agent"], served["session_id"]) == ("", "pr-bot", "s2")
+    tools = {t["name"]: t for t in _listing("assistant", False)}
+    for name in (
+        "loom_memory_get",
+        "loom_memory_provenance",
+        "loom_memory_aggregate",
+        "loom_memory_history",
+    ):
+        props = tools[name]["inputSchema"]["properties"]
+        assert {arg: props[arg]["description"] for arg in ("agent", "user_id", "session_id")} == {
+            "agent": "The agent the read is about: a search hit's `agent` names its row's writer.",
+            "user_id": "The user the row belongs to: a search hit's `user_id`.",
+            "session_id": "The session the row belongs to: a search hit's `session_id`.",
+        }, name
+
+
+def test_a_plugin_connection_that_loads_on_demand_lists_the_same_tools_with_none_upfront():
+    """`X-Loom-Tool-Loading: on-demand` changes which schemas a plugin connection's
+    `tools/list` marks to load upfront and nothing else: every tool stays listed, in the
+    same shape, for the client's tool search. It marks none, also where the request is
+    bound to a repository: a schema loaded upfront is in every request of a session,
+    called or not. The list follows a request header, so no shared cache may keep it."""
+    from server.transport.mcp_schemas import loads_on_demand, set_tool_loading
+
+    def unmarked(tools: list[dict]) -> list[dict]:
+        return [{k: v for k, v in t.items() if k != "_meta"} for t in tools]
+
+    profiles = ("plugin", "plugin-code", "plugin-memory")
+    eager = {profile: _listing("coding", False, profile) for profile in profiles}
+    standard = _listing("coding", False)
+    try:
+        set_tool_loading("on-demand")
+        for profile in profiles:
+            assert loads_on_demand(profile)
+            for repository in ("acme/code-app", None):
+                scope = set_code_scope(repository)
+                try:
+                    listed = _listing("coding", False, profile)
+                finally:
+                    reset_code_scope(scope)
+                assert not [t for t in listed if t.get("_meta", {}).get("anthropic/alwaysLoad")]
+                assert unmarked(listed) == unmarked(eager[profile]), profile
+            assert mt.tools_follow_loading_header(profile)
+        for profile in (None, "standard", "compact", "full"):
+            assert not loads_on_demand(profile)
+            assert not mt.tools_follow_loading_header(profile)
+        assert _listing("coding", False) == standard, "another profile reads no such header"
+    finally:
+        set_tool_loading(None)
+    assert not loads_on_demand("plugin")
+    marked = [t for t in eager["plugin-code"] if t.get("_meta", {}).get("anthropic/alwaysLoad")]
+    assert len(marked) == 3
+    # what the header takes out of a code-mode session's first request
+    assert 900 <= _tok(marked) <= 1100
+
+
+def test_a_plugin_connection_in_one_mode_lists_that_plane_alone():
+    """A plugin installed for one plane adds `?mode=memory` or `?mode=code` to its URL.
+    Memory mode lists the plugin's listing without its code tools; code mode lists its
+    code tools alone, bound to a repository or not. Each tool is exactly as the listing
+    of both planes describes it, except `loom_code_callers` and `loom_code_impact` in
+    code mode: with no `loom_op` there, their texts leave out the pointer at
+    code.diagram. Any other mode, and a mode on another profile, changes nothing."""
+    from server.transport.mcp import _capabilities, _listing_params
+    from server.transport.mcp_schemas import plugin_profile
+
+    def selectors(**query: str) -> dict:
+        return _listing_params(SimpleNamespace(query_params=query))
+
+    both = {t["name"]: t for t in _listing("coding", False, "plugin")}
+    code_names = {name for name in both if TOOL_TO_OP.get(name, "").startswith("code.")}
+    assert len(both) == 21 and len(code_names) == 14
+    pointers = {
+        "loom_code_callers": "; code.diagram (via loom_op) kind=calls draws them as a Mermaid diagram",
+        "loom_code_impact": "; code.diagram (via loom_op) kind=change draws diffs in Mermaid",
+    }
+    unpointed = {}
+    for name, pointer in pointers.items():
+        text = both[name]["description"]
+        assert pointer in text, name
+        unpointed[name] = {**both[name], "description": text.replace(pointer, "")}
+    listed = {}
+    for mode in ("memory", "code"):
+        profile = selectors(toolset="coding", schema_profile="plugin", mode=mode)["schema_profile"]
+        unbound = _listing("coding", False, profile)
+        scope = set_code_scope("acme/code-repo")
+        try:
+            assert _listing("coding", False, profile) == unbound, mode
+            assert not mt.lists_follow_code_scope("coding", profile), "a shared cache may keep it"
+        finally:
+            reset_code_scope(scope)
+        listed[mode] = {t["name"]: t for t in unbound}
+        for name, tool in listed[mode].items():
+            if mode == "code" and name in unpointed:
+                assert tool == unpointed[name], name
+            else:
+                assert tool == both[name], name
+    assert set(listed["code"]) == code_names
+    assert set(listed["memory"]) == set(both) - code_names
+    assert {"loom_search", "loom_op", "loom_memory_set"} <= set(listed["memory"])
+    # A plugin connection lists no resource, and in code mode no prompt: it declares
+    # neither.
+    assert _capabilities({}, "coding", "plugin-code") == {"tools": {}}
+    for profile in ("plugin", "plugin-memory"):
+        assert _capabilities({}, "coding", profile) == {"tools": {}, "prompts": {}}
+    for profile in ("compact", None):
+        assert set(_capabilities({}, "coding", profile)) == {"tools", "prompts", "resources"}
+    scope = set_code_scope("acme/code-repo")
+    try:
+        # this listing follows a request header, so its capabilities stay whole
+        assert set(_capabilities({}, "coding", "compact")) == {"tools", "prompts", "resources"}
+    finally:
+        reset_code_scope(scope)
+    upfront = {
+        mode: {n for n, t in tools.items() if t.get("_meta", {}).get("anthropic/alwaysLoad")}
+        for mode, tools in listed.items()
+    }
+    assert upfront == {
+        "memory": set(),
+        "code": {"loom_code_edit_context", "loom_code_grep", "loom_code_search"},
+    }
+    # the counts the plugin's README and its integration page state are the builder's
+    from server.core.paths import REPO_ROOT
+
+    counts = {"both": len(both), "memory": len(listed["memory"]), "code": len(listed["code"])}
+    for page in (
+        "integrations/claude-code-plugin/README.md",
+        "docs/features/integrations/claude-code.md",
+    ):
+        text = (REPO_ROOT / page).read_text()
+        for mode, count in counts.items():
+            row = re.search(rf"^\| `{mode}`[^\n]*\| (\d+) tools:", text, re.MULTILINE)
+            assert row and int(row.group(1)) == count, f"{page}: {mode}"
+    readme = (REPO_ROOT / "integrations/claude-code-plugin/README.md").read_text()
+    stated = re.search(
+        r"entry\s+lists\s+(\d+)\s+of\s+its\s+(\d+)\s+tools.*?about\s+(\d+)k\s+tokens",
+        readme,
+        re.DOTALL,
+    )
+    assert stated and stated.groups() == (
+        str(len(both)),
+        str(len(_listing("coding", False))),
+        str(round(_tok(list(both.values())) / 1000)),
+    ), "integrations/claude-code-plugin/README.md: the coding entry sentence"
+    # each is strictly smaller than the listing of both planes
+    assert _tok(list(listed["memory"].values())) < _tok(list(both.values()))
+    assert _tok(list(listed["code"].values())) < _tok(list(both.values()))
+    for mode in ("both", "cod", "", "memory code"):
+        assert plugin_profile("plugin", mode) == "plugin", mode
+    assert plugin_profile("Plugin", "Code") == "plugin-code"
+    # read as the plugin's hooks read the option: trimmed, in any case
+    assert plugin_profile("plugin", "MEMORY ") == "plugin-memory"
+    assert plugin_profile("plugin", " code\n") == "plugin-code"
+    for profile in ("compact", "standard", ""):
+        assert selectors(schema_profile=profile, mode="code")["schema_profile"] == profile
+    # the one-plane names are the server's own: a URL that gives one names no profile
+    for profile in ("plugin-memory", "Plugin-Code"):
+        for mode in ({}, {"mode": "code"}):
+            named = selectors(toolset="coding", schema_profile=profile, **mode)
+            assert named["schema_profile"] is None, (profile, mode)
+    # a toolset with no `coding` part keeps its whole listing, as it keeps its own rules
+    assert _listing("core", False, "plugin-memory") == _listing("core", False, "plugin")
 
 
 def test_tracker_toolset_lists_the_tracker_record_bisect_pr_check_and_impact_within_its_own_budget():
@@ -489,9 +1079,8 @@ def test_tracker_toolset_lists_the_tracker_record_bisect_pr_check_and_impact_wit
     assert "loom_memory_set" not in qa and "loom_code_symbol" not in qa, (
         "QA work, not a coding superset"
     )
-    # The four QA-plane ops a coding session asks for are listed on coding too
+    # The three QA-plane ops a coding session asks for are listed on coding too
     assert (_MCP_TRACKER_OPS & _MCP_CODING_OPS) == {
-        "tracker.duplicate_check",
         "code.bisect_candidates",
         "code.pr_check",
         "code.impact",
@@ -499,7 +1088,18 @@ def test_tracker_toolset_lists_the_tracker_record_bisect_pr_check_and_impact_wit
     # One entry may list the union, within the two budgets added
     union = _listing("core", True) and asyncio.run(mt._tools_descriptor(toolset="coding+tracker"))
     assert len(union) == len(_MCP_CODING_OPS | _MCP_CODE_CORE_OPS | _MCP_TRACKER_OPS) + 3
-    assert _tok({"tools": union}) <= 12_000
+    # `repo_group` on code.callers and code.impact, with the clause in each text on the
+    # `cross_repo` block it adds (66 tokens).
+    # code.impact's pointer at code.diagram kind=change (15 tokens).
+    # `loom_code_read`'s scope bundle costs the union the 163 tokens it costs coding, and
+    # the clause naming code.repo_group.list 31 tokens.
+    # `loom_code_rename_plan` and the impact text's pointer to it cost the union 286
+    # tokens.
+    # memory.set's `pinned` field description (12 tokens).
+    # `loom_decision_record` with its coding text (458 tokens): on coding, it took the
+    # place of the duplicate check, which this union lists from `tracker`.
+    # The sentence on unconfirmed meeting and chat decisions (118 tokens).
+    assert _tok({"tools": union}) <= 13_146
     assert "tracker.answer" not in _MCP_CORE_OPS
     assert _tok({"tools": _listing("tracker", False)}) <= 9_000
 
@@ -509,8 +1109,9 @@ def test_tracker_toolset_lists_the_tracker_record_bisect_pr_check_and_impact_wit
 
 def test_marked_fields_are_unlisted_but_still_accepted():
     """A field carrying MCP_HIDDEN is absent from every listed
-    schema, the op's model still validates it (HTTP / SDK / MCP by name), and
-    nothing a curated description or skill tells an agent to pass is marked."""
+    schema, the op's model still validates it (HTTP / SDK / MCP by name), and the
+    fields of `keep` stay listed. A marked field a skill names is one
+    `HELP_ONLY_ARGS` puts in the `loom_op` help row."""
     from server.operations.base import MCP_HIDDEN
 
     # `all` lists every core tool plus the stable surface.
@@ -536,8 +1137,10 @@ def test_marked_fields_are_unlisted_but_still_accepted():
         {"org": "o", "namespace": "n", "query": "q", "kind_prior": "flat", "vector_shortlist": 50}
     )
     assert m.kind_prior == "flat" and m.vector_shortlist == 50
-    # the fields a description or a skill names stay listed
+    # these fields, each named by a description or a skill, stay listed; a marked field
+    # a skill names is in the help row instead (`HELP_ONLY_ARGS`)
     keep = {
+        "code.grep": {"include_lessons"},
         "code.search": {"query", "expand", "namespaces", "top_k", "cursor"},
         "memory.set": {
             "dry_run",
@@ -548,17 +1151,15 @@ def test_marked_fields_are_unlisted_but_still_accepted():
             "confidence",
             "source_resource_id",
             "if_match_sha256",
+            "pinned",
         },
-        "memory.set_from_messages": {"defer", "recalled_keys", "record_schema"},
+        "memory.set_from_messages": {"defer", "record_schema"},
         "context.pack": {"include_runs", "only_sections", "token_budget"},
         "code.callers": {"edge_kinds", "include_ambiguous", "max_nodes"},
     }
     for op_name, names in keep.items():
         props = set(listed[OPS[op_name].mcp_tool_name]["inputSchema"]["properties"])
         assert names <= props, (op_name, names - props)
-    # memory.pin forces pinned on; memory.set (same model) still lists it
-    assert "pinned" not in listed["loom_memory_pin"]["inputSchema"]["properties"]
-    assert "pinned" in listed["loom_memory_set"]["inputSchema"]["properties"]
 
 
 @pytest.mark.parametrize("toolset", ["core", "coding", "atomic"])

@@ -33,7 +33,14 @@ class _NamespaceCH:
     async def query_all(self, sql: str, params: Any = None, **_: Any) -> list[dict[str, Any]]:
         self.sql.append(sql)
         assert "loom.conflict_allowlist" in sql, sql
-        return [{"memory_key_a": "a", "memory_key_b": params["k"]}]
+        return [
+            {
+                "memory_key_a": "a",
+                "memory_key_b": params["k"],
+                "content_sha256_a": "1" * 64,
+                "content_sha256_b": "2" * 64,
+            }
+        ]
 
 
 def _env(monkeypatch: pytest.MonkeyPatch, *, type_dedup: float | None, ns_row: Any) -> Any:
@@ -93,12 +100,13 @@ async def test_prefetch_and_per_read_resolve_the_same_precedence(
     ch = _env(monkeypatch, type_dedup=type_dedup, ns_row=ns_row)
     cfg = await cf.prefetch_write_config("o", "n", "semantic", "k1")
     assert (cfg.threshold, cfg.duplicate_threshold, cfg.policy) == (threshold, dup, policy)
-    assert cfg.allowlisted == {"a"}
+    # the written key's hash first, whichever side of the pair it is
+    assert cfg.allowlisted == {"a": ("2" * 64, "1" * 64)}
 
     assert await cf._resolve_threshold("o", "n", memory_type="semantic") == threshold
     assert await cf._resolve_duplicate_threshold("o", "n") == dup
     assert await cf.namespace_conflict_policy("o", "n", ch=ch) == policy
-    assert await cf._allowlisted_keys("o", "n", "k1") == {"a"}
+    assert await cf._allowlisted_keys("o", "n", "k1") == cfg.allowlisted
 
 
 async def test_resolve_conflict_floor_without_a_type_skips_the_type_threshold(

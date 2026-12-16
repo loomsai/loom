@@ -58,7 +58,9 @@ else
   # checkout: this pass (run under `loom code entry-lock`, the same lock a
   # full C++ re-index holds), the in-process code_scip_py_delta worker, or the go/typescript
   # worker whose checkout it is. "-" stands for an empty field so `read`
-  # keeps the columns aligned.
+  # keeps the columns aligned. An entry another Loom instance indexes ends
+  # the read with a non-zero exit, and with it the script: this host
+  # fetches and checks out nothing for it.
   IDENT=$(
     cd "$LOOM_ROOT" && ORG_ARG="$ORG_ARG" NS_ARG="$NS_ARG" "$PYTHON" - <<PYEOF
 import asyncio, os
@@ -68,15 +70,25 @@ async def m():
     c = get_client(); await c.connect()
     from server.code.store.index import CodeRepo
     from server.code.app.index.producer_inference import worker_owns
-    from server.code.domain.index.repos import configured_repos
+    from server.code.domain.index.repos import (
+        INDEXED_ELSEWHERE,
+        configured_repos,
+        externally_indexed,
+    )
     from server.code.app.index.repo_registry import read_registry_or_exit
     await read_registry_or_exit("run_python_delta")
     repo = CodeRepo()
     org = os.environ.get("ORG_ARG") or settings.code_org
     ns = os.environ.get("NS_ARG") or settings.code_namespace
+    cfg = next((r for r in configured_repos() if r.org == org and r.namespace == ns), None)
+    if externally_indexed(cfg):
+        # this host holds no mirror and no checkout of it: stop before the script
+        # reaches git, whatever head the entry's state still names
+        raise SystemExit(
+            f"run_python_delta: {cfg.label} {INDEXED_ELSEWHERE}: run it on that instance"
+        )
     wm = await repo.get_state(org, ns, "scip_commit_py")
     head = await repo.get_state(org, ns, "git_head")
-    cfg = next((r for r in configured_repos() if r.org == org and r.namespace == ns), None)
     bare = os.path.abspath(cfg.git_dir or settings.code_git_dir) if cfg else ""
     producer = cfg.scip_producer if cfg else ""
     if cfg and settings.code_scip_py_delta_enabled and await worker_owns(repo, cfg, "python"):

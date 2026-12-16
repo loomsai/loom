@@ -1,0 +1,14 @@
+flowchart TB
+%% code.diagram calls at 1a2b3c4
+n1["annotate_units (server/code/app/fan_in.py:88)"]
+n2["brief_callers (server/code/app/review_brief.py:512)"]
+n3["risk_amp (server/code/app/risk.py:140)"]
+n4["caller_counts (server/code/store/index/edges.py:635)"]
+n5["12 more not shown"]
+n1 --> n4
+n2 -->|"3 sites"| n4
+n3 --> n4
+classDef touched fill:#fff3bf,stroke:#e8590c,stroke-width:2px,color:#212529
+classDef more fill:#f1f3f5,stroke:#868e96,stroke-dasharray:4 3,color:#212529
+class n4 touched
+class n5 more

@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { listTime, listTimeTitle, parseChTime } from "../../lib/format";
+import { listTime, listTimeTitle } from "../../lib/format";
+import { parseChTime } from "../../lib/chTime";
 import { inRowOrControl } from "./TipTarget";
 import { Tip } from "./Tooltip";
 

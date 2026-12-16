@@ -1,0 +1,205 @@
+"""Knowledge ingestion jobs held by their row's lease, against Postgres, on a database of
+the test's own (LOOM_PG_DSN): a take claims a job only once its `lease_until` has passed,
+a renewal and a release name the take's token, a lapsed lease goes to the next taker with
+the next token, and the queue reads one org a statement, the orgs in turn, offering no
+leased job (`server/knowledge/store/pg_jobs.py`, `JobLease` and `due`)."""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+
+from server.core import pg
+from server.settings import settings
+from tests.integration._pg_database import own_database
+
+pytestmark = pytest.mark.asyncio
+
+
+@pytest.fixture
+async def dsn(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[str]:
+    from server.knowledge.store import pg_jobs
+
+    async def unprojected(row: dict[str, Any]) -> None:
+        return None  # no ClickHouse here
+
+    monkeypatch.setattr(pg_jobs, "project", unprojected)
+    async with own_database() as target:
+        monkeypatch.setattr(settings, "pg_dsn", target)
+        monkeypatch.setattr(settings, "storage_authority", "postgres")
+        try:
+            yield target
+        finally:
+            await pg.close_pool()
+
+
+def _now() -> datetime:
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+async def _job(org: str, updated_at: datetime | None = None, **fields: Any) -> dict[str, Any]:
+    """A job held in Postgres, pending and due unless `fields` say otherwise, last saved
+    at `updated_at` (now by default)."""
+    from server.knowledge.store import ingestions, pg_jobs
+
+    row = ingestions.ingestion_row(
+        **{
+            "org": org,
+            "namespace": "docs",
+            "ingestion_id": str(uuid.uuid4()),
+            "source_uri": "repo://a.sql",
+            "upload_id": str(uuid.uuid4()),
+            "sha256": "a" * 64,
+            "state": "pending",
+            "created_at": _now() - timedelta(minutes=5),
+            "next_attempt_at": _now() - timedelta(minutes=1),
+            **fields,
+        }
+    )
+    if updated_at is not None:
+        row["updated_at"] = updated_at
+    await pg_jobs._write(pg_jobs._INSERT, *pg_jobs._args(row))
+    return row
+
+
+def _key(row: dict[str, Any]) -> tuple[str, str, str]:
+    return row["org"], row["namespace"], row["ingestion_id"]
+
+
+async def _offered(after: str = "") -> list[str]:
+    from server.knowledge.store import pg_jobs
+
+    return [
+        j["ingestion_id"] for j in await pg_jobs.due(10, stale_after_s=120, refused=[], after=after)
+    ]
+
+
+async def test_a_second_run_cannot_take_a_job_whose_lease_is_ahead(dsn: str) -> None:
+    from server.knowledge.store import ingestions, pg_jobs
+
+    row = await _job("acme")
+    first = await pg_jobs.take(*_key(row), ttl_s=30)
+    assert first is not None and first.token == 1 and first.row == row
+    assert await pg_jobs.take(*_key(row), ttl_s=30) is None
+    assert await pg.fetchval("SELECT lease_token FROM loom.knowledge_jobs") == 1
+    assert await first.renew()
+    await first.release()
+    second = await pg_jobs.take(*_key(row), ttl_s=30)
+    assert second is not None and second.token == 2
+    # The first run's renewal, release and save find another run's token.
+    assert not await first.renew()
+    await first.release()
+    assert await pg_jobs.take(*_key(row), ttl_s=30) is None
+    saved = ingestions.ingestion_row(row, state="processing", stage="parse")
+    assert await pg_jobs.save(saved, 1) == "taken"
+    assert await pg_jobs.save(saved, 2) == "saved"
+    await second.release()
+
+
+async def test_a_lapsed_lease_goes_to_the_next_taker(dsn: str) -> None:
+    from server.knowledge.store import pg_jobs
+
+    row = await _job("acme")
+    first = await pg_jobs.take(*_key(row), ttl_s=1)
+    assert first is not None
+    await asyncio.sleep(1.2)  # past `lease_until` on the Postgres clock
+    second = await pg_jobs.take(*_key(row), ttl_s=30)
+    assert second is not None and second.token == first.token + 1
+    assert not await first.renew()
+    await second.release()
+
+
+async def test_the_queue_reads_one_org_a_statement_in_turn(dsn: str) -> None:
+    from server.knowledge.store import pg_jobs
+
+    a = await _job("org-a")
+    b1 = await _job("org-b", source_uri="repo://1.sql")
+    b2 = await _job("org-b", source_uri="repo://2.sql", namespace="wiki")
+    c = await _job("org-c")
+    assert await _offered() == [a["ingestion_id"]]
+    assert sorted(await _offered("org-a")) == sorted([b1["ingestion_id"], b2["ingestion_id"]])
+    assert await _offered("org-b") == [c["ingestion_id"]]
+    assert await _offered("org-c") == [a["ingestion_id"]]  # wraps to the first
+    # A leased job is not offered, and an org with nothing else to offer is passed over.
+    taken = await pg_jobs.take(*_key(c), ttl_s=30)
+    assert taken is not None
+    assert await _offered("org-b") == [a["ingestion_id"]]
+    await taken.release()
+    assert await _offered("org-b") == [c["ingestion_id"]]
+    # A source's oldest job waiting out a retry holds its later one back.
+    await pg.execute(
+        "UPDATE loom.knowledge_jobs SET next_attempt_at = now() + interval '1 hour'"
+        " WHERE ingestion_id = $1",
+        a["ingestion_id"],
+    )
+    await _job("org-a", created_at=_now())
+    assert sorted(await _offered("org-c")) == sorted([b1["ingestion_id"], b2["ingestion_id"]])
+
+
+async def test_a_stale_run_is_offered_once_its_lease_has_passed(dsn: str) -> None:
+    from server.knowledge.store import ingestions, pg_jobs
+
+    run = await _job("acme", source_uri="repo://run.sql")
+    later = await _job("acme", source_uri="repo://run.sql", created_at=_now())
+    taken = await pg_jobs.take(*_key(run), ttl_s=30)
+    assert taken is not None
+    stale = {
+        **ingestions.ingestion_row(run, state="processing"),
+        "updated_at": _now() - timedelta(minutes=9),
+    }
+    assert await pg_jobs.save(stale, taken.token) == "saved"
+    # Not saved for 9 minutes, but its lease is ahead: neither it nor its source's later
+    # job is offered, and the org is passed over.
+    assert await _offered() == []
+    await taken.release()
+    assert await _offered() == [run["ingestion_id"]]
+    assert later["ingestion_id"] not in await _offered()
+
+
+async def test_an_org_s_namespaces_take_turns_and_a_stale_run_goes_first(dsn: str) -> None:
+    from server.knowledge.store import pg_jobs
+
+    now = _now()
+    await _job("acme", source_uri="repo://done.sql", state="ready", updated_at=now)
+    served = await _job("acme", created_at=now - timedelta(minutes=30))
+    stale = await _job(
+        "acme",
+        source_uri="repo://b.sql",
+        state="processing",
+        created_at=now - timedelta(minutes=30),
+        updated_at=now - timedelta(minutes=9),
+    )
+    quiet = await _job("acme", namespace="quiet", created_at=now - timedelta(minutes=1))
+    assert await _offered() == [quiet["ingestion_id"], stale["ingestion_id"]]
+    assert served["ingestion_id"] not in await _offered()
+    assert await pg_jobs.take(*_key(stale), ttl_s=30) is not None
+
+
+async def test_an_expired_job_is_neither_offered_nor_waited_on(dsn: str) -> None:
+    from server.knowledge.store import pg_jobs
+
+    now = _now()
+    expired = await _job(
+        "acme", created_at=now - timedelta(days=40), updated_at=now - timedelta(days=31)
+    )
+    later = await _job("acme", created_at=now - timedelta(hours=1))
+    assert await _offered() == [later["ingestion_id"]]
+    assert expired["ingestion_id"] not in await _offered()
+    assert not await pg_jobs.earlier_open(later)
+
+
+async def test_postgres_tells_which_of_clickhouse_s_due_jobs_it_holds_open(dsn: str) -> None:
+    from server.knowledge.store import pg_jobs
+
+    pending = await _job("acme")
+    ended = await _job("acme", source_uri="repo://b.sql", state="ready")
+    other = await _job("beta", namespace="wiki")
+    only_clickhouse = {**pending, "ingestion_id": str(uuid.uuid4())}
+    jobs = [pending, ended, other, only_clickhouse]
+    assert await pg_jobs.open_among(jobs) == {_key(pending), _key(other)}
+    assert await pg_jobs.open_among([]) == set()

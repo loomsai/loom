@@ -1,25 +1,29 @@
 [project]
 name = "clickhouse-loom-server"
-version = "1.3.0"
-description = "Loom server (control plane). Shared-production agent memory + knowledge plane on ClickHouse. Distributed as a Docker image (ghcr.io/clickhouse/loom) — `pip install` is for local dev / Docker-image build only; do NOT run the server from pip in production."
+version = "1.4.1"
+description = "ClickHouse Loom: memory for coding agents, linked to your code. The server stores shared memory, a code index, documents, decision records, and run history in ClickHouse. A team runs the image (ghcr.io/clickhouse/loom). Loom Lite, for one user with no Docker, is published only once its pinned engine is on PyPI."
 requires-python = ">=3.12"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES"]
 readme = "README.md"
 authors = [{ name = "ClickHouse, Inc." }]
-urls = { Homepage = "https://clickhouse.github.io/loom/", Repository = "https://github.com/ClickHouse/loom" }
-# PEP 541: PyPI rejects uploads whose primary classifier is "Private ::
-# Do Not Upload". Loom's server is a shared-production data plane,
-# deployed multi-user / multi-agent against ClickHouse Cloud or self-
-# hosted OSS ClickHouse — not something developers pip-install on a
-# laptop. The Docker image at ghcr.io/clickhouse/loom is the canonical
-# server artefact. The SDK (`clickhouse-loom` at sdk/python/) is what's
-# published to PyPI for application developers.
-classifiers = ["Private :: Do Not Upload"]
+urls = { Homepage = "https://loom.clickhouse.com/docs/", Repository = "https://github.com/ClickHouse/loom" }
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Intended Audience :: Developers",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Database :: Database Engines/Servers",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 
 dependencies = [
   "fastapi>=0.118",
   "uvicorn[standard]>=0.50", # ssl_context_factory, and a worker exiting 3 stops all (server/core/tls.py)
-  "pydantic>=2.9",
+  "pydantic>=2.14", # an object (dict) takes fail_fast
   "pydantic-settings>=2.5",
   # The YAML settings file (server/settings/_file.py); uvicorn[standard] pulls it in too.
   "pyyaml>=6.0",
@@ -30,7 +34,9 @@ dependencies = [
   "idna>=3.7",               # UTS 46 host names: server.settings.catalog.ascii_host
   "dnspython>=2.6",          # a cancellable lookup for names a tenant chooses: server.core.hosts
   "tenacity>=9.0",
-  "pyjwt[crypto]>=2.10",
+  "pyjwt[crypto]>=2.15",
+  # Application Default Credentials for the native Vertex AI client.
+  "google-auth[requests]>=2.40,<3",
   # OpenTelemetry: ship spans + logs to HyperDX / ClickStack's OTLP
   # collector. ClickStack is the OTel consumer in the Loom stack
   # (docs/features/integrations/clickstack.md); this wires the producer side.
@@ -62,12 +68,16 @@ dependencies = [
   # Postgres for the Postgres storage profile (LOOM_STORAGE_AUTHORITY=postgres): the async
   # driver and its pool. Imported only when that profile is configured.
   "asyncpg>=0.30",
+  # The conflict resolver's sibling check and the Postgres memory authority's admission check.
+  "numpy>=1.26",
   # lemmagen3 (the English lemmatizer) is the `[lemma]` extra below, not a
   # core dep: it ships no wheel and compiles against Python.h, and a host
   # that only wants the `loom` CLI (`loom up`) may have no build toolchain.
 ]
 
 [project.optional-dependencies]
+# Bounded in-process HTTP schema checks; not installed by the runtime or ordinary unit jobs.
+contract = ["schemathesis==4.34.4"]
 # Lemmagen3 English lemmatizer — covers irregular morphology Snowball misses
 # (went/go, mice/mouse, children/child). Matches ClickHouse's
 # lemmatize('en', ...) byte-for-byte: deploy/lemmagen3/en.bin, which ClickHouse
@@ -84,6 +94,7 @@ dev = [
   "clickhouse-loom-server[aws]",       # the export-analytics tests exercise boto3
   "clickhouse-loom-server[extractor]", # the extractor's parser tests parse every format
   "pytest>=8.0",
+  "hypothesis>=6.170.17,<7",           # bounded domain properties; no service or runtime dependency
   "pytest-asyncio>=0.24",
   "pytest-httpx>=0.32",
   "pytest-rerunfailures>=15.0",
@@ -92,6 +103,11 @@ dev = [
   "pytest-randomly>=3.15",
   # The unit job spreads the suite over the runner's cores (`-n auto`).
   "pytest-xdist>=3.6",
+  # tests/integration/test_worker_disconnect.py serves the source worker's revoke route
+  # in this environment, and the worker's client imports these three.
+  "mcp>=1.30.0,<2",
+  "jsonschema>=4.20",
+  "referencing>=0.37.0",
   # The ratchets count mypy errors and ruff findings per file; a new release
   # moves those counts with no code change, so both are pinned.
   "mypy==2.3.1",
@@ -102,7 +118,7 @@ dev = [
   "Markdown==3.11.2",
   "mdx-truly-sane-lists==1.3",
   "pymdown-extensions==12.3",
-  "markdown-it-py==4.0.0",
+  "markdown-it-py==4.3.0",
 ]
 # Operator CLI extra — needed only by `dev/loom_ingest.py` to fetch an S3
 # source. Not a server dep; the CLI lazy-imports it with an actionable error
@@ -126,10 +142,10 @@ aws = [
   # bucket client sets (put_object's IfNoneMatch came in 1.35.2)
   "boto3>=1.36",
 ]
-# Code intelligence plane: tree-sitter parses C++ for
-# the fast tier, numpy runs the weekly PageRank. Needed only when the code
-# workers / `loom code` CLI are used — all imports are lazy, the server
-# boots without these while the workers stay disabled.
+# Code intelligence plane: the tree-sitter parsers of the fast tier. Needed
+# only when the code workers / `loom code` CLI are used — all imports are
+# lazy, the server boots without these while the workers stay disabled. The
+# weekly PageRank runs on the base numpy.
 code = [
   "tree-sitter>=0.23",
   "tree-sitter-cpp>=0.23",
@@ -139,12 +155,18 @@ code = [
   "tree-sitter-typescript>=0.23",
   "tree-sitter-javascript>=0.23",
   "tree-sitter-rust>=0.23",
-  # Go and Java (lane parsers + SQL islands)
+  # Go, Java and Ruby (lane parsers + SQL islands)
   "tree-sitter-go>=0.23",
   "tree-sitter-java>=0.23",
-  "numpy>=1.26",
+  "tree-sitter-ruby>=0.23",
+  # C#, Kotlin, Swift, PHP and Scala (lane parsers outside the extractor stamp)
+  "tree-sitter-c-sharp>=0.24",
+  "tree-sitter-kotlin>=1.1",
+  "tree-sitter-swift>=0.7",
+  "tree-sitter-php>=0.25",
+  "tree-sitter-scala>=0.26.15",
 ]
-# scripts/scip_harness only (protobuf parse of scip-clang output). Never a
+# scripts/scip_harness only (protobuf parse of scip-clang and SemanticDB output). Never a
 # server dep — the server ingests the normalized JSON delta.
 scip = [
   "protobuf>=7.35.1",
@@ -159,14 +181,14 @@ local-embedder = [
 ]
 
 [project.scripts]
-# `loom` CLI — bundled INSIDE the Docker image for operator use.
-# Not exposed via PyPI (root pyproject is Private :: Do Not Upload).
+# `loom` CLI: in the image for operators, and on the host with Loom Lite (`loom lite`).
 # Operators run it via `docker exec loom-server loom mint-token ...` or
 # the equivalent on whatever orchestrator hosts the container. From a clone,
 # `pip install -e .` puts it on the host too — no compiler needed:
 # lemmagen3 is in the `[lemma]` extra.
 #   loom up            # boot the local stack + print how to connect
 #   loom serve         # boot the control plane (the image runs uvicorn directly)
+#   loom lite          # Loom Lite: the server on embedded chDB, for one user
 #   loom migrate       # apply schema migrations
 #   loom mint-token    # issue a JWT (operator's path; needs LOOM_JWT_SECRET)
 loom = "server.cli:main"
@@ -176,10 +198,12 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-# Server-only wheel. The SDK has its own pyproject at sdk/python/
-# (published to PyPI as `clickhouse-loom`); this root pyproject builds
-# the server wheel that the Dockerfile installs into the image.
+# The server wheel: the image installs it, and Loom Lite (lite/pyproject.toml) is it.
+# hatch_build.py adds the files the server reads at runtime and the reference
+# extractor. The SDK has its own pyproject at sdk/python/ (`clickhouse-loom`).
 packages = ["server"]
+
+[tool.hatch.build.targets.wheel.hooks.custom]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
@@ -195,7 +219,7 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "session"
 asyncio_default_test_loop_scope = "session"
 testpaths = ["tests"]
-# The reference extractor is its own package, outside the server wheel.
+# The reference extractor: its own package in the checkout, and in the server wheel.
 pythonpath = ["extractor"]
 # A mark that is not registered here or by a plugin is an error, not a
 # silent no-op: a typo in a tier marker would otherwise leave the test in the
@@ -203,12 +227,30 @@ pythonpath = ["extractor"]
 strict_markers = true
 markers = [
   "slow: takes more than a few seconds; runs in the integration job, never in unit",
+  "lite_differs(reason): needs what Loom Lite does not have by design; skips under the Lite harness (tests/integration/_lite_server.py)",
   "destructive: stops merges, drops or rewrites shared objects; needs a disposable ClickHouse",
   "provider: calls a real LLM or embedding provider; skips without its key",
   "recovery: kills, restarts or resumes a worker, saga or migration mid-flight",
   "copy_head_check: a unit test that runs the post-copy head re-check (off by default in unit)",
   "doctor_tier_read: a unit test that runs loom doctor's read of the failing code-index tiers (off by default in unit)",
   "claim_cap: a unit test that runs the namespace gate's claim cap (off by default in unit)",
+  "registry_rows: a unit test that runs the gate's repository registry read (off by default in unit)",
+  "deleted_value_check: a unit test that runs a write's read of the refusal policy for the values it is about to write (off by default in unit)",
+  "suite_gate: a unit test that runs a write's read of the required regression suites (off by default in unit)",
+  "review_gate: a unit test that runs a write's read of the namespace review rule (off by default in unit)",
+  "code_lead: a unit test that runs the lead block of code.symbol and code.grep (off by default in unit)",
+  "page_documents: a unit test that runs a search page's read of its hits' documents (off by default in unit)",
+  "upstream_edges: a unit test that runs the read of the watched edges out of served rows' keys (off by default in unit)",
+  "review_rules: a unit test that runs the review gate's reads of rules and protected documents (off by default in unit)",
+  "document_drafts: a unit test that runs the reads of loom.document_drafts (off by default in unit)",
+  "legal_holds: a unit test that runs the read of a namespace's active legal holds (off by default in unit)",
+  "source_controls: a unit test that runs the statements of a source's retention, change and governance rows (off by default in unit)",
+  "authority_copy: a unit test of an erasure or a redaction reaching a `loom authority migrate` pre-copy (off by default in unit)",
+  "overtaken_check: a unit test that runs a document write's check for a delete that overtook it, and a delete's second look for that write's chunks (both off by default in unit)",
+  "copy_stamps: a unit test that runs the withhold check's stamp read (off by default in unit)",
+  "stamp_clauses: a unit test that runs the read of which retention TTL clauses read their stamps, and the record of the table defaults (off by default in unit)",
+  "relink_cursor: a unit test that runs a graph read's read of the relink worker's cursor (off by default in unit)",
+  "document_anchors: a unit test that runs a document write's record of its sections and anchors, or a read of them (off by default in unit)",
 ]
 
 [tool.mypy]
@@ -226,6 +268,12 @@ exclude = ["tests/"]
 # Protocols.
 [[tool.mypy.overrides]]
 module = ["fastembed", "fastembed.*", "lemmagen3", "tiktoken", "tiktoken.*"]
+ignore_missing_imports = true
+
+# chDB (the engine Loom Lite runs in-process, `server/core/chdb.py`) is installed only with
+# Loom Lite; the server imports it only to refuse a missing one with the fix.
+[[tool.mypy.overrides]]
+module = ["chdb", "chdb.*"]
 ignore_missing_imports = true
 
 # pyarrow ships no type information; the extractor's Parquet reader types what it reads as Any.
@@ -320,8 +368,8 @@ src = [".", "extractor"]
 target-version = "py312"
 # The SDK supports Python 3.11 (sdk/python/pyproject.toml requires-python), so
 # its lint rules must not rewrite it to newer syntax. The wheel smoke test runs
-# on that floor too.
-per-file-target-version = { "sdk/python/**" = "py311", "scripts/gates/sdk_wheel_smoke.py" = "py311" }
+# on that floor too, and the section splitter stays on it so the SDK can copy it.
+per-file-target-version = { "sdk/python/**" = "py311", "scripts/gates/sdk_wheel_smoke.py" = "py311", "server/knowledge/domain/section_split.py" = "py311" }
 # Generated protobuf bindings keep their generated form.
 extend-exclude = ["scripts/scip_harness/vendor"]
 
@@ -343,12 +391,13 @@ exclude = [
   "server/code/domain/extract/chunker.py",
   "server/code/domain/extract/context_text.py",
   "server/code/domain/extract/cpp_receivers.py",
-  "server/code/domain/extract/crossref.py",
   "server/code/domain/extract/edges_treesitter.py",
   "server/code/domain/extract/lang_bash.py",
   "server/code/domain/extract/lang_python.py",
+  "server/code/domain/extract/py_decorated_chunks.py",
   "server/code/domain/extract/py_layouts.py",
   "server/code/domain/extract/py_library_methods.py",
+  "server/code/domain/extract/py_member_reads.py",
   "server/code/domain/extract/py_members.py",
   "server/code/domain/extract/py_receivers.py",
   "server/code/domain/extract/registration.py",

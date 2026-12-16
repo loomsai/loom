@@ -12,7 +12,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 from server.memory.api.models_common import _Identity
 from server.memory.domain.delete_marks import caller_trace
@@ -32,8 +32,9 @@ class ProfileSetInput(_Identity):
     value: str
     # The section's size cap, measured on the JSON-encoded value; a longer value is a 422.
     char_limit: int = DEFAULT_CHAR_LIMIT
-    # Where the section came from; a trace starting with `memory.delete_version:` is
-    # refused (that op's tombstone marker). A worker that folds facts with an LLM
+    # Where the section came from; a trace starting with `memory.delete_version:` or
+    # `copy_rule:` is refused (markers only the server writes). A worker that folds
+    # facts with an LLM
     # writes "profile.fold:<label>:<memory ids>" so provenance classes the row `derived`;
     # a client writing a persona leaves it empty (`asserted`).
     source_trace: str = ""
@@ -75,7 +76,9 @@ class ProfileRenderInput(_Identity):
     """
 
     format: str = "xml"  # "xml" | "markdown"
-    labels: list[str] | None = None  # if set, render only these labels in this order
+    labels: list[str] | None = Field(
+        default=None, fail_fast=True
+    )  # if set, render only these labels in this order
     scope: str = "namespace"  # "namespace" (default; fan-out) | "this_agent"
     # How far the render reaches across USERS (same grammar as
     # memory.search.read_scope, the token's claim is the ceiling). Under

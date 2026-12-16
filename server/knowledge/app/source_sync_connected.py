@@ -55,26 +55,7 @@ async def ensure_current(src: KnowledgeSource) -> None:
                 return
             except connected_accounts.OwnerUnavailable:
                 pass
-            pending = await source_ops._queue_retirement(current)
-            from server.knowledge.app.source_push import retire
-
-            await retire(current)
-            await source_store.insert_source(
-                dataclasses.replace(
-                    current,
-                    active=False,
-                    credential_enc="",
-                    secret_enc="",
-                    pending_delete=pending or current.pending_delete,
-                )
-            )
-            await source_store.write_state(
-                current.org,
-                current.namespace,
-                current.name,
-                state_value="",
-                detail={"status": "owner_inactive"},
-            )
+            await source_ops.retire_owner_inactive(current)
     raise sync.SourceGone(sync._cursor_of(src))
 
 

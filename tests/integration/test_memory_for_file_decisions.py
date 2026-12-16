@@ -73,6 +73,12 @@ def test_decision_rows_name_their_source_and_whether_they_are_pinned(
     assert lines[1].endswith(f" — source: {SOURCE} [id: design/spill]")
     assert lines[2].startswith("- design/draft [decision]: ") and "source:" not in lines[2]
     assert [h["source_resource_id"] for h in out["hits"]] == [SOURCE, ""]
+    # the answer names the rows the block prints, each with its line there; a decision
+    # is one a reader leaves in under every file
+    assert out["printed"] == [
+        {"namespace": team, "memory_key": "design/spill", "line": lines[1], "binding": True},
+        {"namespace": own, "memory_key": "design/draft", "line": lines[2], "binding": True},
+    ]
 
     # an attestation through memory.verify is read into the hit and adds no mark
     _post(

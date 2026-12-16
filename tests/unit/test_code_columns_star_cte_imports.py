@@ -1,5 +1,5 @@
 """SQL columns (`SELECT *`, CTE / derived-table columns, writes inside rule
-and function bodies) and Go module-path / Java source-root import resolution."""
+and function bodies) and Go module-path import resolution."""
 
 from __future__ import annotations
 
@@ -9,13 +9,6 @@ from server.code.domain.extract.lang_go import (
     go_module_path,
     go_resolve_imports,
     parse_go,
-)
-from server.code.domain.extract.lang_java import (
-    java_import_candidates,
-    java_package,
-    java_resolve_imports,
-    java_source_root,
-    parse_java,
 )
 from server.code.domain.extract.lang_sql_split import split_statements
 
@@ -82,7 +75,7 @@ VALUES (DEFAULT, new.customer_id, new.amount);
     ]
 
 
-# -------------------------------------------------------- Go and Java imports
+# ------------------------------------------------------------------ Go imports
 
 
 def test_go_imports_resolve_inside_the_module_only() -> None:
@@ -104,28 +97,3 @@ def test_go_imports_resolve_inside_the_module_only() -> None:
     ] == ("go/app/internal/repo/repo.go")
     pf = parse_go("cmd/main.go", b'package main\nimport (\n\t"fmt"\n\t"example.com/app/x"\n)\n')
     assert pf.includes == []  # raw module paths are not include edges at parse
-
-
-def test_java_imports_resolve_under_the_files_source_root() -> None:
-    pf = parse_java(
-        "svc/src/main/java/com/acme/repo/UserRepository.java",
-        b"package com.acme.repo;\nimport com.acme.model.User;\nclass UserRepository {}\n",
-    )
-    assert java_package(pf) == "com.acme.repo"
-    root = java_source_root(pf.path, "com.acme.repo")
-    assert root == "svc/src/main/java"
-    assert java_source_root("Foo.java", "") == ""
-    assert (
-        java_source_root("x/y/Foo.java", "com.acme") == ""
-    )  # the path does not end in the package
-    cands = java_import_candidates("com.acme.model.User", [root])
-    assert cands[0] == "svc/src/main/java/com/acme/model/User.java"
-    assert java_import_candidates("java.util.List", [root]) == []
-    assert java_import_candidates("static com.acme.util.Ids.next", [root])[1] == (
-        "svc/src/main/java/com/acme/util/Ids.java"
-    )
-    present = {"svc/src/main/java/com/acme/model/User.java"}
-    assert java_resolve_imports(["com.acme.model.User", "java.util.List"], [root], present) == [
-        "svc/src/main/java/com/acme/model/User.java"
-    ]
-    assert pf.includes == []

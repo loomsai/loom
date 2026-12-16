@@ -7,7 +7,10 @@ import asyncio
 from types import SimpleNamespace
 from typing import Any
 
+from server.identity.domain.read_scope import ReadFilters
+from server.memory.store import pg_memory
 from server.memory.store import usage as mru
+from server.settings import settings
 
 
 class _CH:
@@ -43,6 +46,26 @@ def test_record_usage_for_keys_groups_by_key(monkeypatch) -> None:
         "GROUP BY namespace, memory_key" in ch.sql
         and "argMax(toString(memory_id), updated_at)" in ch.sql
     )
+
+
+def test_under_postgres_the_newest_row_of_a_key_is_read_from_the_heads(monkeypatch) -> None:
+    """The authority's live-head index answers which row carries the credit; ClickHouse,
+    whose `loom.memory` sorts by key last, would scan the namespace for it."""
+    monkeypatch.setattr(settings, "storage_authority", "postgres")
+    asked: list[tuple[str, set[tuple[str, str]], ReadFilters]] = []
+
+    async def _newest(org: str, pairs: Any, *, scope: ReadFilters) -> list[dict[str, Any]]:
+        asked.append((org, set(pairs), scope))
+        return [{"memory_id": "m1", "namespace": "n", "memory_key": "k"}]
+
+    monkeypatch.setattr(pg_memory, "newest_live_ids", _newest)
+    ch = _CH()
+    own = ReadFilters(scope="own_user", user_id="u", session_id=None)
+    ns_keys = {"n": ["k", "k", ""], "m": ["j"], "": ["x"]}
+    rows = asyncio.run(mru.newest_key_ids("o", ns_keys, scope=own, ch=ch))
+    assert rows == [{"memory_id": "m1", "namespace": "n", "memory_key": "k"}]
+    assert asked == [("o", {("n", "k"), ("m", "j")}, own)]
+    assert ch.sql == ""  # no ClickHouse statement
 
 
 def test_ask_input_carries_reinforce_and_weight() -> None:

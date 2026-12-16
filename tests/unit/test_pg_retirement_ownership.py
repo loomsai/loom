@@ -13,10 +13,13 @@ from uuid import UUID
 import pytest
 
 from server.core import pg, provider_process, retirement
+from server.core.tenant_pool import TenantPool
 from server.insights.app import provider_barrier as barrier
 from tests.unit import test_pg_retirement_settlement as settlement
+from tests.unit.pg_lock_fake import LockConn, Opens, idle_lock_sessions, idle_stack, short, until
+from tests.unit.pg_lock_fake import idle_locks as idle_locks
 
-pytestmark = pytest.mark.asyncio
+pytestmark = pytest.mark.asyncio(loop_scope="function")
 settlement_world = settlement.world
 TARGET = UUID(int=711)
 RAW_PROOF = "test-host|test-boot||test-pidns|711|10||"
@@ -34,6 +37,9 @@ class Backend:
         self.closed = self.aborted = False
 
     async def set_type_codec(self, *args, **kwargs):
+        pass
+
+    def add_query_logger(self, callback):
         pass
 
     async def fetchrow(self, sql, *args, **kwargs):
@@ -101,6 +107,8 @@ def ownership(settlement_world, monkeypatch):
     monkeypatch.setattr(barrier, "_default_client", lambda: world)
     monkeypatch.setattr(barrier, "_last_here", -float("inf"))
     monkeypatch.setattr(barrier, "_last_sweep", 0.0)
+    monkeypatch.setattr(barrier, "_sweep_after", None)
+    monkeypatch.setattr(barrier, "_sweep_stale", {})
     monkeypatch.setattr(barrier, "_last_prune", 1000.0)
     monkeypatch.setattr(barrier, "_STALE", None)
     monkeypatch.setattr(provider_process, "_boot_and_pidns", lambda: ("test-boot", "test-pidns"))
@@ -160,14 +168,14 @@ async def recover(path, world, *, end):
 @pytest.mark.parametrize("path", ["manual", "reaped", "dead-here", "sweep"])
 @pytest.mark.parametrize("backend_live", [False, True])
 async def test_every_death_recovery_path_requires_positive_backend_absence(
-    ownership, path, backend_live
+    ownership, path, backend_live, pg_clock
 ):
     world = ownership
     target_row(world)
     backend(world, provider_process.participant_tag(UUID(int=712)))
     if backend_live:
         backend(world, provider_process.participant_tag(TARGET))
-    await recover(path, world, end=time.monotonic() + 0.2)
+    await recover(path, world, end=pg_clock() + 0.2)
     assert world.censuses and all(not legacy for _, legacy, _ in world.censuses)
     assert len(world.rows) == (0 if backend_live else 1)
     if world.rows:
@@ -180,13 +188,15 @@ async def test_every_death_recovery_path_requires_positive_backend_absence(
 
 
 @pytest.mark.parametrize("generic_idle", [False, True])
-async def test_raw_legacy_retired_row_waits_for_all_generic_sessions(ownership, generic_idle):
+async def test_raw_legacy_retired_row_waits_for_all_generic_sessions(
+    ownership, generic_idle, pg_clock
+):
     world = ownership
     target_row(world, legacy=True)
     backend(world, provider_process.participant_tag(UUID(int=712)))
     if generic_idle:
         backend(world, "loom")
-    result = await barrier.retire_participant(TARGET, ch=world, end=time.monotonic() + 0.2)
+    result = await barrier.retire_participant(TARGET, ch=world, end=pg_clock() + 0.2)
     assert result == ("live" if generic_idle else "retired")
     assert len(world.rows) == (0 if generic_idle else 1)
     assert world.censuses and all(legacy for _, legacy, _ in world.censuses)
@@ -237,7 +247,7 @@ class Pool:
         self.releases.append(conn)
 
 
-async def test_failed_close_is_retained_until_later_positive_census(ownership):
+async def test_failed_close_is_retained_until_later_positive_census(ownership, pg_clock):
     world = ownership
     gate = stopped_gate()
     gate.pg_sealed = True
@@ -245,17 +255,17 @@ async def test_failed_close_is_retained_until_later_positive_census(ownership):
     pool = Pool(fail=True)
     pg._pools[loop] = pool
     peer = backend(world, provider_process.participant_tag(provider_process.process_identity()))
-    assert not await barrier.retire_process(world, end=time.monotonic() + 0.2)
+    assert not await barrier.retire_process(world, end=pg_clock() + 0.2)
     child = pg._closing[loop]
     assert child.done() and pg._pools[loop] is pool
     assert pool.close_calls == 1 and not world.rows
     world.sessions.pop(peer.pid)
-    assert await barrier.retire_process(world, end=time.monotonic() + 0.2)
+    assert await barrier.retire_process(world, end=pg_clock() + 0.2)
     assert len(world.rows) == 1 and pool.close_calls == 1
     assert loop not in pg._pools and loop not in pg._closing
 
 
-async def test_pending_resistant_close_keeps_one_child_and_ownership(ownership):
+async def test_pending_resistant_close_keeps_one_child_and_ownership(ownership, pg_clock):
     world = ownership
     gate = stopped_gate()
     gate.pg_sealed = True
@@ -264,10 +274,10 @@ async def test_pending_resistant_close_keeps_one_child_and_ownership(ownership):
     pool = Pool(finish=finish)
     pg._pools[loop] = pool
     try:
-        assert not await pg.close_pool_until(end=time.monotonic() + 0.01)
+        assert not await pg.close_pool_until(end=pg_clock() + 0.01)
         child = pg._closing[loop]
         assert not child.done() and gate.active == 1
-        assert not await pg.close_pool_until(end=time.monotonic())
+        assert not await pg.close_pool_until(end=pg_clock())
         assert pg._closing[loop] is child and pool.close_calls == 1
         assert not gate.quiescent and not world.rows
     finally:
@@ -276,11 +286,13 @@ async def test_pending_resistant_close_keeps_one_child_and_ownership(ownership):
             await asyncio.gather(pg._closing[loop], return_exceptions=True)
         await asyncio.sleep(0)
     assert gate.quiescent and pg._pools[loop] is pool
-    assert await barrier.retire_process(world, end=time.monotonic() + 0.2)
+    assert await barrier.retire_process(world, end=pg_clock() + 0.2)
     assert len(world.rows) == 1 and pool.close_calls == 1
 
 
-async def test_repeated_cancellation_preserves_first_error_and_original_close_end(ownership):
+async def test_repeated_cancellation_preserves_first_error_and_original_close_end(
+    ownership, pg_clock
+):
     entered, finish = asyncio.Event(), asyncio.Event()
     children, timeouts, aborted = [], [], []
 
@@ -295,19 +307,21 @@ async def test_repeated_cancellation_preserves_first_error_and_original_close_en
                 pass
 
     conn = SimpleNamespace(close=close, terminate=lambda: aborted.append(True))
-    start = time.monotonic()
+    start = pg_clock()
     end = start + 0.03
     task = asyncio.create_task(pg.close_owned(conn, end=end))
     try:
-        await entered.wait()
+        await asyncio.wait_for(entered.wait(), 1)
         task.cancel("first close cancellation")
         await asyncio.sleep(0)
         task.cancel("second close cancellation")
+        done, _ = await asyncio.wait({task}, timeout=1)
+        assert task in done
         with pytest.raises(asyncio.CancelledError) as found:
             await task
         assert str(found.value) == "first close cancellation"
-        assert len(timeouts) == 1 and 0 < timeouts[0] <= end - start
-        assert aborted and len(children) == 1
+        assert timeouts == [end - start]  # the close got the whole budget
+        assert aborted and len(children) == 1 and pg_clock() == end
     finally:
         finish.set()
         await asyncio.gather(task, *children, return_exceptions=True)
@@ -434,7 +448,7 @@ async def test_dedicated_late_handoff_remains_owned_and_cannot_escape_seal(
 
     conn.set_type_codec = codec
     monkeypatch.setattr(asyncpg, "connect", connect)
-    task = asyncio.create_task(pg._connect_dedicated())
+    task = asyncio.create_task(pg.connect_dedicated())
     try:
         await entered.wait()
         assert gate.active == 1
@@ -482,7 +496,7 @@ async def test_child_without_cached_pg_state_opens_under_fresh_identity(ownershi
     monkeypatch.setattr(retirement, "_pid", -1)
     monkeypatch.setattr(pg, "_state_pid", -1)
     monkeypatch.setattr(provider_process, "_identity", (-1, parent_identity))
-    conn = await pg._connect_dedicated()
+    conn = await pg.connect_dedicated()
     gate = retirement.get_gate()
     assert gate is not old_gate and not gate.closed and not gate.pg_sealed
     assert gate.active == 0 and provider_process.process_identity() != parent_identity
@@ -511,7 +525,7 @@ async def test_pool_and_unmarked_startup_preserve_participant_attribution(
         assert captured[0]["server_settings"]["application_name"] == expected
         assert captured[0]["connect"] is pg._pool_connect and "init" not in captured[0]
     else:
-        conn = await pg._connect_dedicated(marked=False)
+        conn = await pg.connect_dedicated(marked=False)
         assert conn.application == expected
         assert pg.TENANCY_MARKER not in conn.startup
         assert conn.pid in ownership.sessions
@@ -520,12 +534,12 @@ async def test_pool_and_unmarked_startup_preserve_participant_attribution(
 
 async def test_closed_application_admission_still_allows_final_pg_drain_before_seal(ownership):
     gate = stopped_gate()
-    conn = await pg._connect_dedicated()
+    conn = await pg.connect_dedicated()
     assert gate.closed and gate.active == 0 and not gate.pg_sealed
     await conn.close()
     gate.pg_sealed = True
     with pytest.raises(retirement.ProcessStopping):
-        await pg._connect_dedicated()
+        await pg.connect_dedicated()
     assert not ownership.sessions
 
 
@@ -568,31 +582,146 @@ async def test_outer_disconnect_never_repeats_terminal_pg_cleanup(
     assert close.await_count == (0 if role and closed else 1)
 
 
-async def test_manual_recovery_uses_its_explicit_ch_for_both_authorities(ownership, monkeypatch):
+async def test_manual_recovery_uses_its_explicit_ch_for_both_authorities(
+    ownership, monkeypatch, pg_clock
+):
     target_row(ownership)
 
     def unrelated_default():
         raise AssertionError("explicit target cannot fall back to the process default")
 
     monkeypatch.setattr(barrier, "_default_client", unrelated_default)
-    assert (
-        await barrier.retire_participant(TARGET, ch=ownership, end=time.monotonic() + 0.2)
-        == "retired"
-    )
+    assert await barrier.retire_participant(TARGET, ch=ownership, end=pg_clock() + 0.2) == "retired"
     assert len(ownership.rows) == 1 and ownership.censuses
 
 
-async def test_verifier_close_failure_prevents_certificate_then_positive_close_recovers(ownership):
+async def test_verifier_close_failure_prevents_certificate_then_positive_close_recovers(
+    ownership, pg_clock
+):
     target_row(ownership)
     ownership.verifier_close_ack = False
-    assert (
-        await barrier.retire_participant(TARGET, ch=ownership, end=time.monotonic() + 0.2) == "live"
-    )
+    assert await barrier.retire_participant(TARGET, ch=ownership, end=pg_clock() + 0.2) == "live"
     assert not ownership.rows and ownership.sessions
     ownership.sessions.clear()
     ownership.verifier_close_ack = True
-    assert (
-        await barrier.retire_participant(TARGET, ch=ownership, end=time.monotonic() + 0.2)
-        == "retired"
-    )
+    assert await barrier.retire_participant(TARGET, ch=ownership, end=pg_clock() + 0.2) == "retired"
     assert len(ownership.rows) == 1 and not ownership.sessions
+
+
+@pytest.fixture
+def lock_sessions(monkeypatch, idle_locks) -> Opens:
+    """Lock sessions on a loop with no Postgres pool, its opening or its close."""
+    for name in ("_pools", "_opening", "_closing", "_pool_places_by_loop"):
+        monkeypatch.setattr(pg, name, weakref.WeakKeyDictionary())
+    return Opens(monkeypatch)
+
+
+async def test_an_idle_lock_session_is_authority_state(lock_sessions):
+    loop = asyncio.get_running_loop()
+    for closing in ("close_pool", "close_pool_until"):
+        await idle_lock_sessions(1)
+        assert pg.authority_state_present()  # the idle session alone: no pool yet
+        pg._pools[loop] = Pool()
+        if closing == "close_pool":
+            await pg.close_pool()
+        else:
+            assert await pg.close_pool_until(end=time.monotonic() + 1)
+            assert not idle_stack() and lock_sessions.opened[-1].terminated
+            pg.finish_retirement()
+        assert not pg.authority_state_present()
+    assert len(lock_sessions.opened) == 2
+    assert all(conn.terminated for conn in lock_sessions.opened)
+
+
+@pytest.mark.parametrize("closing", ["close_pool", "close_pool_until"])
+async def test_a_pool_less_loop_closes_its_idle_lock_sessions(lock_sessions, closing):
+    # A CLI loop that only took a source lock: no pool to close, its sessions end anyway.
+    await idle_lock_sessions(1)
+    assert pg.authority_state_present()
+    if closing == "close_pool":
+        await pg.close_pool()
+    else:
+        assert await pg.close_pool_until(end=time.monotonic() + 1)
+    (conn,) = lock_sessions.opened
+    assert conn.terminated and short()["in_use"] == 0 and not pg.authority_state_present()
+
+
+class _CloseFailsLater(Pool):
+    async def close(self):
+        self.close_calls += 1
+        self.entered.set()
+        await self.finish.wait()
+        raise OSError("pool public close failed")
+
+
+async def test_forgetting_a_pool_gives_its_lock_places_back(monkeypatch, lock_sessions):
+    monkeypatch.setattr(pg.settings, "pg_dedicated_max_sessions", 2)
+    pool = _CloseFailsLater(finish=asyncio.Event())
+    pg._pools[asyncio.get_running_loop()] = pool
+    closing = asyncio.create_task(pg.close_pool())
+    await pool.entered.wait()
+    await idle_lock_sessions(2)  # writes that end while the pool closes
+    pool.finish.set()
+    with pytest.raises(OSError, match="pool public close failed"):
+        await closing
+    # The failed close forgets the pool, and ends the idle sessions with it.
+    assert pool.terminations == 1 and not idle_stack()
+    assert all(conn.terminated for conn in lock_sessions.opened)
+    assert short()["in_use"] == 0
+    async with pg.dedicated():
+        assert short()["in_use"] == 1
+
+
+async def test_another_loops_idle_lock_session_is_ownership(monkeypatch, lock_sessions, idle_locks):
+    other = asyncio.new_event_loop()
+    stack = []
+    stack.append(pg._IdleLock(LockConn(), TenantPool(lambda: 1), stack))
+    idle_locks[other] = stack
+    try:
+        with pytest.raises(retirement.ProcessStopping, match="Another event loop"):
+            await pg.close_pool()
+        # A forked child inherited it: refused, as an inherited pool is.
+        monkeypatch.setattr(pg, "_state_pid", -1)
+        with pytest.raises(retirement.ProcessStopping, match="Inherited"):
+            pg.authority_state_present()
+    finally:
+        idle_locks.pop(other)
+        other.close()
+
+
+async def test_a_sealed_gate_closes_a_released_lock_session(lock_sessions):
+    async with pg.lock_session(), pg.lock_session():
+        pass
+    older, newer = (entry.conn for entry in idle_stack())
+    async with pg.lock_session() as session:
+        assert session.conn is newer
+        retirement.get_gate().pg_sealed = True
+    await asyncio.sleep(0)
+    # Retirement is closing Postgres: the session is ended, not kept.
+    assert newer.terminated and newer.kinds() == ["unlock"] and short()["in_use"] == 1
+    with pytest.raises(retirement.ProcessStopping):
+        async with pg.lock_session():
+            pytest.fail("a lock session was taken past the seal")
+    assert [entry.conn for entry in idle_stack()] == [older]
+
+
+async def test_a_gate_sealed_under_the_unlock_closes_the_session(lock_sessions):
+    conn = LockConn(effects={"unlock_all": 0.1})
+    lock_sessions.queued.append(conn)
+
+    async def write():
+        async with pg.lock_session():
+            pass
+
+    # The writer is cancelled mid-release, and retirement seals the gate and drops the idle
+    # sessions while the unlock still runs.
+    task = asyncio.create_task(write())
+    await until(lambda: "unlock" in conn.kinds())
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    retirement.get_gate().pg_sealed = True
+    assert await pg.close_pool_until(end=time.monotonic() + 1)
+    await until(lambda: short()["in_use"] == 0)
+    # Closed once the unlock returned, never kept past the drop.
+    assert conn.closed and not conn.ended_mid_statement and not idle_stack()

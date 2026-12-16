@@ -15,6 +15,7 @@ from tests.integration.test_cell_attach import (
 )
 from tests.integration.test_cell_attach import cell_stores as cell_stores
 from tests.integration.test_cell_attach import genuine_cell_processes as genuine_cell_processes
+from tests.integration.test_cell_attach import router_dsn as router_dsn
 from tests.integration.test_scim_person_live_ch import People
 from tests.integration.test_scim_sessions_live_ch import Sessions
 from tests.integration.test_scim_sessions_live_ch import sessions as sessions

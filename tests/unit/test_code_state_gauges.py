@@ -1,354 +1,360 @@
-"""Per-namespace code-plane gauges.
-
-Every gauge (`loom.code.index_age_seconds`, `scip_age_seconds`, the Python
-tier, the PR cursor, index errors, the embed backlog, symbol counts) is read
-per namespace, so a stalled repo is not hidden behind a healthy one. The
-probe is one UNION ALL query; this pins the pure transform of its rows and
-the gauge registration/attributes.
-"""
+"""The fleet code-tier lag gauges: per tier, the entries behind, measured and
+unmeasured, from the `tier_lags` rows the ingest pass counts against each fetched
+tip, read with no git and no code-row table; the entries whose content drift
+outpaces repair; and the memory links behind their repositories. No tenant label."""
 
 from __future__ import annotations
 
 import datetime as dt
+import json
+import time
 from typing import Any
 
 import pytest
 
-from server.observability import metrics_gauges, otel_exporters, otel_probes
+from server.code.domain.index import tier_lags
+from server.observability import metrics_gauges, otel_probes
+from server.settings import settings
+from tests.unit.clickhouse_local import CLICKHOUSE, ddl, run
 
-NOW = dt.datetime(2026, 9, 9, 12, 0, 0, tzinfo=dt.UTC)
-
-
-def _ts(seconds_ago: float) -> float:
-    return (NOW - dt.timedelta(seconds=seconds_ago)).timestamp()
-
-
-def test_code_series_from_rows_per_namespace() -> None:
-    rows = [
-        ("acme", "code-a", "state:git_head", _ts(60), "abc"),
-        ("acme", "code-b", "state:git_head", _ts(3600), "def"),  # the stalled one
-        ("acme", "code-a", "state:scip_commit", _ts(7200), "abc"),
-        ("acme", "code-a", "state:scip_commit_py", _ts(300), "abc"),
-        # pr_cursor: the VALUE is the datetime that matters, not the row's updated_at
-        ("acme", "code-a", "state:pr_cursor", _ts(10), "2026-09-09T11:00:00+00:00"),
-        # unparsable cursor falls back to updated_at
-        ("acme", "code-b", "state:pr_cursor", _ts(20), "not-a-date"),
-        ("acme", "code-a", "state:last_refresh_at", _ts(1), "ignored"),
-        ("acme", "code-a", "files_errored", 7.0, ""),
-        ("acme", "code-b", "files_errored", 0.0, ""),
-        ("acme", "code-a", "embed_backlog", 1234.0, ""),
-        ("acme", "code-a", "symbols:treesitter", 100000.0, ""),
-        ("acme", "code-a", "symbols:scip", 250000.0, ""),
-        ("acme", "code-a", "symbols:weird", 1.0, ""),
-    ]
-    out = otel_probes._code_series_from_rows(rows, now=NOW)
-    a = {"loom.org": "acme", "loom.namespace": "code-a"}
-    b = {"loom.org": "acme", "loom.namespace": "code-b"}
-
-    assert out["code_index_age_seconds"] == [(60.0, a), (3600.0, b)]
-    assert out["code_scip_age_seconds"] == [(7200.0, a)]
-    assert out["code_scip_py_age_seconds"] == [(300.0, a)]
-    assert out["code_pr_cursor_age_seconds"] == [(3600.0, a), (20.0, b)]
-    assert out["code_files_errored"] == [(7.0, a), (0.0, b)]
-    assert out["code_embed_backlog"] == [(1234.0, a)]
-    assert out["code_symbols"] == [
-        (100000.0, {**a, "tier": "treesitter"}),
-        (250000.0, {**a, "tier": "scip"}),
-        (1.0, {**a, "tier": "other"}),
-    ]
-    assert "last_refresh_at" not in str(out)
-
-
-def test_ages_never_negative() -> None:
-    rows = [("o", "n", "state:git_head", (NOW + dt.timedelta(seconds=30)).timestamp(), "")]
-    assert otel_probes._code_series_from_rows(rows, now=NOW)["code_index_age_seconds"] == [
-        (0.0, {"loom.org": "o", "loom.namespace": "n"})
-    ]
-
-
-def test_probe_state_no_longer_carries_the_global_code_readings() -> None:
-    """The scalar readings moved to the per-namespace probe; nothing may keep
-    a deployment-wide max() alive that masks a stalled second repo."""
-    import inspect
-
-    src = inspect.getsource(otel_probes._probe_state)
-    assert "code_index_state" not in src
-    assert "code_head_updated" not in src
+NOW = dt.datetime(2026, 9, 9, 12, 0, 0)
+TIP = "c" * 40
 
 
 class _Meter:
     def __init__(self) -> None:
         self.gauges: dict[str, Any] = {}
         self.descriptions: dict[str, str] = {}
+        self.units: dict[str, str] = {}
 
     def create_observable_gauge(
         self, *, name: str, callbacks: Any, description: str = "", unit: str = ""
     ) -> None:
         self.gauges[name] = callbacks[0]
         self.descriptions[name] = description
+        self.units[name] = unit
+
+    def create_observable_counter(self, **_kw: Any) -> None:
+        pass
 
 
-def test_code_gauges_registered_with_stable_names_and_attributes(
+def _entry(
+    lags: dict[str, tuple[str, int]],
+    marks: dict[str, str],
+    *,
+    tip: str = TIP,
+    counted_tip: str = TIP,
+    fetched_s_ago: float = 60,
+    records: dict[str, dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    """One entry's state rows as the probe builds them."""
+    state: dict[str, Any] = {
+        "clone_head": {"value": tip, "updated_at": NOW - dt.timedelta(seconds=fetched_s_ago)},
+        "tier_lags": {"value": tier_lags.TierLags(counted_tip, lags).to_json()},
+    }
+    for key, mark in marks.items():
+        state[key] = {"value": mark}
+    for tier, record in (records or {}).items():
+        state[f"tier_health:{tier}"] = {"value": json.dumps(record)}
+    return state
+
+
+def _counts(
+    states: dict[tuple[str, str], Any], tiers: tuple[str, ...] = tier_lags.LAG_TIERS
+) -> dict[str, dict[str, int]]:
+    return tier_lags.lag_counts(states, tiers=tiers, now=NOW, max_age_s=1800, stale_after=5)
+
+
+def test_an_entry_counts_behind_above_the_threshold_and_a_moved_mark_as_measured() -> None:
+    ok = {"clang": {"state": "ok"}}
+    states = {
+        ("o1", "a"): _entry(
+            {"git_head": ("a1", 0), "scip_commit": ("s1", 0)},
+            {"git_head": "a1", "scip_commit": "s1"},
+            records=ok,
+        ),
+        ("o1", "b"): _entry(
+            {"git_head": ("b1", 3), "scip_commit": ("s2", 3)},
+            {"git_head": "b1", "scip_commit": "s2"},
+            records=ok,
+        ),
+        ("o2", "c"): _entry(
+            {"git_head": ("c1", 40), "scip_commit": ("s3", 40)},
+            {"git_head": "c1", "scip_commit": "s3"},
+            records=ok,
+        ),
+        # the watermark moved after the count: advancing, measured and not behind
+        ("o2", "d"): _entry(
+            {"git_head": ("d1", 40), "scip_commit": ("s4", 40)},
+            {"git_head": "d2", "scip_commit": "s5"},
+            records=ok,
+        ),
+    }
+    counts = _counts(states)
+    for tier in ("ingest", "clang"):
+        assert counts[tier] == {
+            "behind": 1,
+            "measured": 4,
+            "unmeasured": 0,
+            "behind_orgs": 1,
+            "unmeasured_orgs": 0,
+        }, tier
+    # no entry holds a Python record: the tier is not run, so it has no point at all
+    assert "python" not in counts
+
+
+def test_a_stale_fetch_or_another_tip_reads_unmeasured() -> None:
+    marks = {"git_head": "a1"}
+    states = {
+        ("o1", "old"): _entry({"git_head": ("a1", 0)}, marks, fetched_s_ago=1801),
+        ("o2", "moved"): _entry({"git_head": ("a1", 0)}, marks, tip="d" * 40),
+        ("o2", "never"): {"git_head": {"value": "a1"}},
+    }
+    assert _counts(states)["ingest"] == {
+        "behind": 0,
+        "measured": 0,
+        "unmeasured": 3,
+        "behind_orgs": 0,
+        "unmeasured_orgs": 2,
+    }
+
+
+def test_a_tenant_owned_failure_counts_neither_behind_nor_unmeasured() -> None:
+    cmake = {"clang": {"state": "failing", "kind": "cmake"}}
+    disk = {"clang": {"state": "failing", "kind": "disk"}}
+    marks = {"git_head": "a1", "scip_commit": "s1"}
+    lags = {"git_head": ("a1", 0), "scip_commit": ("s1", 90)}
+    states = {
+        ("o1", "own-build"): _entry(lags, marks, records=cmake),
+        ("o1", "host-disk"): _entry(lags, marks, records=disk),
+        ("o1", "no-mark"): _entry({}, {}, records=cmake),
+    }
+    assert _counts(states)["clang"] == {
+        "behind": 1,
+        "measured": 1,
+        "unmeasured": 0,
+        "behind_orgs": 1,
+        "unmeasured_orgs": 0,
+    }
+
+
+def test_a_frozen_compiler_mark_reads_further_behind_as_the_tip_moves() -> None:
+    """The ingest pass recounts against each new tip, so a tier that stopped advancing
+    without a failure grows, where its last published status still read 0."""
+    for tip, behind in (("t" * 40, 3), ("u" * 40, 9)):
+        state = _entry(
+            {"git_head": ("h", 0), "python": ("p", 0), "scip_commit_py": ("p1", behind)},
+            {"git_head": "h", "scip_commit_py": "p1"},
+            tip=tip,
+            counted_tip=tip,
+            records={"python": {"state": "ok"}},
+        )
+        state["status_snapshot"] = {"value": json.dumps({"compiler_tiers": [{"lag": 0}]})}
+        assert tier_lags.known_lag(state, "scip_commit_py", NOW, 1800) == behind
+
+
+def test_only_the_tiers_counted_get_a_point() -> None:
+    state = _entry(
+        {"git_head": ("a1", 0), "scip_commit_go": ("g1", 90)},
+        {"git_head": "a1", "scip_commit_go": "g1"},
+        records={"go": {"state": "ok"}},
+    )
+    assert set(_counts({("o", "a"): state})) == {"ingest", "go"}
+    assert set(_counts({("o", "a"): state}, tiers=("ingest",))) == {"ingest"}
+    assert _counts({("o", "a"): state}, tiers=()) == {}
+
+
+def test_no_lag_is_counted_while_the_ingest_worker_is_off(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    series = {
-        "code_index_age_seconds": [(12.0, {"loom.org": "o", "loom.namespace": "n"})],
-        "code_symbols": [(5.0, {"loom.org": "o", "loom.namespace": "n", "tier": "scip"})],
-    }
+    """Only the ingest pass refreshes `clone_head` and counts lags: with it off every
+    entry would read unmeasured. A tier whose worker is off is left out too."""
+    from server.code.app.index.tier_lags import lag_tiers
+
+    assert lag_tiers() == frozenset(tier_lags.LAG_TIERS)
+    monkeypatch.setattr(settings, "code_scip_jvm_delta_enabled", False)
+    assert lag_tiers() == frozenset(tier_lags.LAG_TIERS) - {"jvm"}
+    monkeypatch.setattr(settings, "code_scip_go_delta_enabled", False)
+    assert lag_tiers() == frozenset(tier_lags.LAG_TIERS) - {"jvm", "go"}
+    monkeypatch.setattr(settings, "code_ingest_enabled", False)
+    assert lag_tiers() == frozenset()
+
+
+def test_a_lag_stays_known_for_two_ingest_passes(monkeypatch: pytest.MonkeyPatch) -> None:
+    from server.code.app.index.tier_lags import max_age_s
+
+    monkeypatch.setattr(settings, "code_ingest_interval_seconds", 3600)
+    monkeypatch.setattr(settings, "code_ingest_max_pass_seconds", 900)
+    assert max_age_s() == 2 * (3600 + 900)
+    state = _entry({"git_head": ("a1", 9)}, {"git_head": "a1"}, fetched_s_ago=5000)
+    assert tier_lags.known_lag(state, "git_head", NOW, max_age_s()) == 9
+
+
+def _client(rows: list[tuple[Any, ...]], seen: list[tuple[str, Any]]) -> Any:
+    class _Res:
+        def __init__(self, r: list[tuple[Any, ...]]) -> None:
+            self.result_rows = r
+
+    class _Client:
+        def query(self, sql: str, parameters: dict[str, Any] | None = None) -> _Res:
+            seen.append((sql, parameters))
+            return _Res(rows)
+
+    return _Client()
+
+
+def test_the_probe_runs_no_git_and_reads_only_the_state_table(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    from server.observability import state_inputs as si
+
+    def _no_git(*a: Any, **k: Any) -> Any:
+        raise AssertionError("the probe must not run git")
+
+    monkeypatch.setattr(subprocess, "run", _no_git)
+    fetched = dt.datetime.now(dt.UTC).replace(tzinfo=None)
+    rows = [
+        ("o", "a", "git_head", "a1", fetched),
+        ("o", "a", "clone_head", TIP, fetched),
+        (
+            "o",
+            "a",
+            "tier_lags",
+            tier_lags.TierLags(TIP, {"git_head": ("a1", 40)}).to_json(),
+            fetched,
+        ),
+        ("o", "a", "reconcile", "450", fetched),
+        ("o", "b", "reconcile", "7", fetched),
+        ("o", "c", "reconcile", "", fetched),
+        ("o", "gone", "git_head", "a1", fetched),  # not configured: counts nowhere
+        ("o", "gone", "reconcile", "900", fetched),
+    ]
+    seen: list[tuple[str, Any]] = []
+    monkeypatch.setattr(otel_probes, "_probe_client", lambda: _client(rows, seen))
+    monkeypatch.setattr(settings, "code_reconcile_heal_per_pass", 200)
+
+    class _Repo:
+        def __init__(self, ns: str) -> None:
+            self.org, self.namespace = "o", ns
+
+    real = si.state_inputs()
+    repos = [_Repo("a"), _Repo("b"), _Repo("c")]
+    monkeypatch.setattr(
+        otel_probes,
+        "state_inputs",
+        lambda: type(real)(**{**_fields(real), "code_repos": lambda: repos}),
+    )
+    out = otel_probes._probe_code_state()
+    assert out["code_tiers_behind"] == [(1.0, {"tier": "ingest"})]
+    assert out["code_tiers_measured"] == [(1.0, {"tier": "ingest"})]
+    assert out["code_tiers_unmeasured"] == [(2.0, {"tier": "ingest"})]
+    # one entry's drift outpaces a pass's heal of 200 paths; b's 7 and c's none do not
+    assert out["code_entries_with_stale_files"] == [(1.0, {})]
+    assert len(seen) == 1 and "reconcile" in seen[0][1]["keys"]
+    for sql, _params in seen:
+        assert "loom.code_index_state" in sql
+        for table in (
+            "memory_code_links",
+            "code_files",
+            "code_chunks",
+            "code_symbols",
+            "code_edges",
+        ):
+            assert table not in sql
+
+
+def _fields(inputs: Any) -> dict[str, Any]:
+    return {name: getattr(inputs, name) for name in inputs.__dataclass_fields__}
+
+
+@pytest.mark.skipif(CLICKHOUSE is None, reason="needs the clickhouse binary")
+def test_the_state_statement_returns_a_row_per_entry_and_key_and_a_record_shrunk() -> None:
+    record = json.dumps({"state": "failing", "kind": "cmake", "error": "x" * 500})
+    setup = [ddl("code_index_state")] + [
+        "INSERT INTO loom.code_index_state (org, namespace, state_key, state_value) VALUES "
+        f"('o', 'a', 'git_head', 'h'), ('o', 'a', 'clone_head', 't'), ('o', 'a', 'name_table', 'n'),"
+        f" ('o', 'a', 'tier_health:clang', '{record}'), ('o', 'a', 'tier_health:go', '')"
+    ]
+    rows = run(
+        setup,
+        otel_probes._CODE_STATE_SQL + " ORDER BY state_key",
+        {"keys": ["git_head", "clone_head", "tier_lags"]},
+    )
+    got = {r["state_key"]: r["state_value"] for r in rows}
+    assert got.keys() == {"clone_head", "git_head", "tier_health:clang", "tier_health:go"}
+    assert json.loads(got["tier_health:clang"]) == {"state": "failing", "kind": "cmake"}
+    assert got["tier_health:go"] == ""
+
+
+def _observe(gauge: Any) -> list[Any]:
+    for _ in range(50):
+        obs = gauge(None)
+        if obs:
+            return obs
+        time.sleep(0.02)
+    return []
+
+
+def test_the_lag_gauges_register_with_entry_and_org_units() -> None:
+    series = {"code_tiers_behind": [(4.0, {"tier": "ingest"})]}
     meter = _Meter()
     metrics_gauges.register_state_gauges(meter, ch_probe=dict, code_probe=lambda: series)
-
-    # Names are stable (existing panels keep working) and the new ones exist.
-    for name in (
+    for name in ("behind", "measured", "unmeasured"):
+        assert meter.units[f"loom.code.tiers_{name}"] == "{entry}"
+    for name in ("behind_orgs", "unmeasured_orgs"):
+        assert meter.units[f"loom.code.tiers_{name}"] == "{org}"
+    assert meter.units["loom.code.entries_with_stale_files"] == "{entry}"
+    (o,) = _observe(meter.gauges["loom.code.tiers_behind"])
+    assert o.value == 4.0 and dict(o.attributes) == {"tier": "ingest"}
+    for gone in (
         "loom.code.index_age_seconds",
         "loom.code.scip_age_seconds",
         "loom.code.scip_py_age_seconds",
         "loom.code.pr_cursor_age_seconds",
+        "loom.code.index_lag_commits",
+        "loom.code.scip_lag_commits",
+        "loom.code.tier_lag_seconds",
+        "loom.code.stale_files",
         "loom.code.files_errored",
         "loom.code.embed_backlog",
+        "loom.code.edges_unqualified",
+        "loom.code.edges_low_confidence",
         "loom.code.symbols",
-        "loom.worker.consecutive_failures",
-    ):
-        assert name in meter.gauges, name
-
-    # The TTL cache produces in a background thread; the first read is empty
-    # and must render as "no observation", never 0.
-    assert meter.gauges["loom.code.index_age_seconds"](None) == []
-    import time
-
-    for _ in range(50):
-        obs = meter.gauges["loom.code.index_age_seconds"](None)
-        if obs:
-            break
-        time.sleep(0.02)
-    (o,) = obs
-    assert o.value == 12.0 and o.attributes == {"loom.org": "o", "loom.namespace": "n"}
-    (sym,) = meter.gauges["loom.code.symbols"](None)
-    assert sym.attributes["tier"] == "scip"
-    # A key the probe did not return yields no observation, not a zero.
-    assert meter.gauges["loom.code.embed_backlog"](None) == []
-
-
-def test_without_a_code_probe_the_code_gauges_stay_silent() -> None:
-    meter = _Meter()
-    metrics_gauges.register_state_gauges(meter, ch_probe=dict)
-    assert meter.gauges["loom.code.index_age_seconds"](None) == []
-
-
-def test_edge_quality_rows_become_per_namespace_series() -> None:
-    import datetime as _dt
-
-    from server.observability.otel_probes import _code_series_from_rows
-
-    rows = [
-        ("o", "n", "edges_unqualified", 9352.0, ""),
-        ("o", "n", "edges_low_confidence", 12725.0, ""),
-        ("o", "clean", "edges_unqualified", 0.0, ""),
-    ]
-    out = _code_series_from_rows(rows, now=_dt.datetime.now(_dt.UTC))
-    assert out["code_edges_unqualified"] == [
-        (9352.0, {"loom.org": "o", "loom.namespace": "n"}),
-        (0.0, {"loom.org": "o", "loom.namespace": "clean"}),
-    ], "a clean namespace reads 0, it does not vanish"
-    assert out["code_edges_low_confidence"] == [(12725.0, {"loom.org": "o", "loom.namespace": "n"})]
-
-
-def test_code_counts_refresh_on_their_own_clock(monkeypatch) -> None:
-    """The watermark query runs every probe; the FINAL counts query runs once
-    per LOOM_OTEL_CODE_COUNTS_CACHE_S."""
-    from server.settings import settings
-
-    calls: list[str] = []
-
-    class _Res:
-        result_rows: list = []
-
-    class _Client:
-        def query(self, sql: str, *a, **k):
-            calls.append("counts" if "code_symbols FINAL" in sql else "state")
-            return _Res()
-
-    monkeypatch.setattr(otel_exporters, "_make_ch_client_for_otel", lambda: _Client())
-    monkeypatch.setattr(settings, "otel_code_counts_cache_s", 900)
-    # the grep wrong-abstain probe has its own clock, tested in
-    # test_grep_wrong_abstain_probe.py; off here so only the two clocks under
-    # test issue statements
-    monkeypatch.setattr(settings, "otel_code_grep_replay_cache_s", 0)
-    otel_probes._CODE_COUNTS_CACHE["at"] = 0.0
-    otel_probes._CODE_COUNTS_CACHE["rows"] = []
-    otel_probes._probe_code_state()
-    otel_probes._probe_code_state()
-    assert calls == ["state", "counts", "state"]
-    # 0 = every call
-    monkeypatch.setattr(settings, "otel_code_counts_cache_s", 0)
-    otel_probes._probe_code_state()
-    assert calls == ["state", "counts", "state", "state", "counts"]
-
-
-def test_retention_series_per_org_and_gauges_registered() -> None:
-    rows = [
-        ("dev", 1000, 800, 760, 12, 40, 300),
-        ("acme", 50, 0, 0, 0, 3, 0),
-    ]
-    series = otel_probes._retention_series_from_rows(rows)
-    dev = {k: v[0] for k, v in series.items()}
-    assert dev["retention_active_rows"] == (1000.0, {"loom.org": "dev"})
-    assert dev["retention_never_recalled_ratio"][0] == pytest.approx(0.95)
-    assert dev["retention_low_information_rows"][0] == 12.0
-    assert dev["retention_sensitive_without_expiry"][0] == 40.0
-    assert dev["retention_stale_candidates"][0] == 300.0
-    # no rows older than 7 days: the ratio is 0, not a division error
-    assert series["retention_never_recalled_ratio"][1] == (0.0, {"loom.org": "acme"})
-
-    meter = _Meter()
-    metrics_gauges.register_state_gauges(meter, ch_probe=dict, retention_probe=lambda: series)
-    for name in (
+        "loom.code.grep.wrong_abstain_24h",
+        "loom.memory.code_link_lag_commits",
+        "loom.memory.code_link_lag_seconds",
+        "loom.memory.code_links",
+        "loom.memory.agent_labels_24h",
+        "loom.memory.agent_labels_namespaces_at_pace",
         "loom.retention.active_rows",
         "loom.retention.never_recalled_ratio",
-        "loom.retention.low_information_rows",
-        "loom.retention.sensitive_without_expiry",
-        "loom.retention.stale_candidates",
     ):
-        assert name in meter.gauges, name
+        assert gone not in meter.gauges, gone
 
 
-def test_retention_sql_carries_the_stale_age_rule() -> None:
-    sql = otel_probes._RETENTION_SQL
-    assert "FROM loom.memory FINAL" in sql and "GROUP BY org" in sql
-    assert "memory_type NOT IN ('preference', 'procedural')" in sql
-    assert "pinned = 0" in sql and "{stale:UInt32} DAY" in sql
-    assert "coalesce(mentioned_at, created_at)" in sql and "valid_at" not in sql
-    assert "sensitivity != '' AND expires_at IS NULL" in sql
-    assert "value.size < 25" in sql  # length(value), read from the size stream
-
-
-def test_code_counts_probe_scans_the_parser_call_edges_once() -> None:
-    """The two edge-quality counts ride one FINAL scan of loom.code_edges,
-    unfolded into the same (k, v) rows — the same scan twice would be about
-    two thirds of the probe's bytes per call. FINAL stays on every leg:
-    without it the counts over-count by up to 575%."""
-    sql = otel_probes._CODE_COUNTS_SQL
-    assert sql.count("FROM loom.code_edges") == 1
-    assert sql.count("FROM loom.code_edges FINAL") == 1
-    assert "tuple('edges_unqualified', unqualified)" in sql
-    assert "tuple('edges_low_confidence', low_confidence)" in sql
-    assert "ARRAY JOIN" in sql and "kv.1 AS k, kv.2 AS v" in sql
-    for table in ("code_files", "code_chunks", "code_symbols", "code_edges"):
-        assert f"FROM loom.{table} FINAL" in sql, table
-    assert "FROM loom.code_files\n" not in sql and " FROM loom.code_chunks\n" not in sql
-
-
-# --- per-tier lag, commits and seconds -------------------------------------
-
-
-class _Repo:
-    def __init__(self, ns: str) -> None:
-        self.org, self.namespace, self.git_branch, self.git_dir = "o", ns, "main", "/bare"
-
-
-def _lag_series(monkeypatch: pytest.MonkeyPatch, rows: list, lags: dict, *, now: float) -> dict:
-    from server.code.domain.index import repos as r
-
-    monkeypatch.setattr(r, "configured_repos", lambda: [_Repo("code-loom")])
-    out = otel_probes._code_lag_series(
-        rows,
-        tip_of=lambda d, b: "tip",
-        lag_of=lambda d, since, until: lags.get((since, until), (0, 0.0)),
-        now=now,
-    )
-    return {(k, a.get("tier", "")): v for k, xs in out.items() for v, a in xs}
-
-
-def test_frozen_tier_watermark_while_git_head_moves_reads_as_lag(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The Python tier's watermark stopped while the fast tier moved on: the
-    oldest commit it has not reached is eight days old and 551 commits back.
-    The C++ tier on the same repository is current and reads 0."""
-    now = 1_000_000.0
-    rows = [
-        ("o", "code-loom", "state:git_head", 0.0, "h"),
-        ("o", "code-loom", "state:scip_commit", 0.0, "h"),
-        ("o", "code-loom", "state:scip_commit_py", 0.0, "py"),
-    ]
-    lags = {("py", "h"): (551, now - 8 * 86400), ("h", "tip"): (0, 0.0)}
-    by = _lag_series(monkeypatch, rows, lags, now=now)
-    assert by[("code_scip_lag_commits", "python")] == 551.0
-    assert by[("code_tier_lag_seconds", "python")] == 8 * 86400
-    assert by[("code_tier_lag_seconds", "python")] > 30 * 60  # the alert threshold
-    assert by[("code_scip_lag_commits", "clang")] == 0.0
-    assert by[("code_tier_lag_seconds", "clang")] == 0.0
-    assert by[("code_tier_lag_seconds", "fast")] == 0.0
-    # no watermark, no series: a tier the repository does not run stays silent
-    assert ("code_scip_lag_commits", "typescript") not in by
-
-
-def test_caught_up_tiers_read_zero_seconds(monkeypatch: pytest.MonkeyPatch) -> None:
-    rows = [
-        ("o", "code-loom", "state:git_head", 0.0, "h"),
-        ("o", "code-loom", "state:scip_commit_ts", 0.0, "h"),
-    ]
-    by = _lag_series(monkeypatch, rows, {}, now=5_000.0)
-    assert by[("code_tier_lag_seconds", "typescript")] == 0.0
-    assert by[("code_tier_lag_seconds", "fast")] == 0.0
-    assert by[("code_index_lag_commits", "")] == 0.0  # the fast series keeps its attributes
-
-
-def test_fresh_lag_under_the_threshold_and_unknown_lag_unobserved(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    now = 10_000.0
-    rows = [
-        ("o", "code-loom", "state:git_head", 0.0, "h"),
-        ("o", "code-loom", "state:scip_commit", 0.0, "c"),
-        ("o", "code-loom", "state:scip_commit_go", 0.0, "gone"),
-    ]
-    lags = {("c", "h"): (3, now - 600), ("gone", "h"): (-1, 0.0), ("h", "tip"): (2, now - 60)}
-    by = _lag_series(monkeypatch, rows, lags, now=now)
-    assert by[("code_tier_lag_seconds", "clang")] == 600.0
-    assert by[("code_tier_lag_seconds", "fast")] == 60.0
-    assert ("code_tier_lag_seconds", "go") not in by
-
-
-def test_git_lag_reads_count_and_oldest_commit_time(tmp_path: Any) -> None:
-    import subprocess
-
-    def git(*args: str, **env: str) -> str:
-        import os
-
-        e = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", **env}
-        e.update({"GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"})
-        return subprocess.run(
-            ["git", "-C", str(tmp_path), *args], capture_output=True, text=True, check=True, env=e
-        ).stdout.strip()
-
-    git("init", "-q", "-b", "main")
-    for i, ts in enumerate(("1000000000", "1000000100", "1000000200")):
-        git("commit", "-q", "--allow-empty", "-m", f"c{i}", GIT_COMMITTER_DATE=f"@{ts} +0000")
-    first = git("rev-list", "--max-parents=0", "HEAD")
-    head = git("rev-parse", "HEAD")
-    assert otel_probes._git_lag(str(tmp_path), first, head) == (2, 1000000100.0)
-    assert otel_probes._git_lag(str(tmp_path), head, head) == (0, 0.0)
-    assert otel_probes._git_lag(str(tmp_path), "nope", head) == (-1, 0.0)
-
-
-def test_tier_lag_seconds_gauge_registered() -> None:
+def test_without_a_code_probe_the_lag_gauges_stay_silent() -> None:
     meter = _Meter()
     metrics_gauges.register_state_gauges(meter, ch_probe=dict)
-    assert "loom.code.tier_lag_seconds" in meter.gauges
-    assert meter.descriptions["loom.code.tier_lag_seconds"]
+    assert meter.gauges["loom.code.tiers_behind"](None) == []
 
 
-def test_git_lag_runs_git_only_on_object_ids(monkeypatch: Any) -> None:
-    """A compiler-tier watermark is a writer-supplied `commit_sha`: one that
-    is not an object id never reaches `git log`, where `--output=<path>`
-    would write a file."""
-    import subprocess
+def test_the_link_gauges_read_the_in_process_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
+    from server.memory.app import code_link_lag
 
-    calls: list[Any] = []
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: calls.append(a))
-    head = "a" * 40
-    for bad in ("--output=/tmp/x", "-p", "HEAD", "a" * 6, "g" * 40, ""):
-        assert otel_probes._git_lag("/nonexistent", bad, head) == (-1, 0.0), bad
-        assert otel_probes._git_lag("/nonexistent", head, bad) == (-1, 0.0), bad
-    assert calls == []
+    monkeypatch.setattr(
+        code_link_lag, "_TRAILING", {("o", "a"): ("h", 0.0), ("o", "b"): ("h", 0.0)}
+    )
+    monkeypatch.setattr(code_link_lag, "_FOLLOWED", 7)
+    meter = _Meter()
+    metrics_gauges.register_state_gauges(meter, ch_probe=dict)
+    (behind,) = meter.gauges["loom.memory.code_link_repos_behind"](None)
+    (repos,) = meter.gauges["loom.memory.code_link_repos"](None)
+    assert (behind.value, repos.value) == (code_link_lag.behind(), 7)
+    assert (
+        behind.attributes in (None, {})
+        and meter.units["loom.memory.code_link_repos"] == "{repository}"
+    )
+    monkeypatch.setattr(code_link_lag, "_TRAILING", None)  # linking off
+    assert meter.gauges["loom.memory.code_link_repos"](None) == []

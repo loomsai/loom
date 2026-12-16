@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -171,6 +172,15 @@ async def test_an_operator_entry_over_an_inactive_access_row_writes_a_fresh_one(
         "scip_producer": "",
         "row_kind": "access",
         "git_proxy_identity": "",
+        "base_namespace": "",
+        "embed_exclude": [],
+        "forge": "",
+        "depends_on": [],
+        "scip_extra_producers": [],
+        "scip_ts_projects": [],
+        "include_contrib": 0,
+        "include_contrib_paths": [],
+        "ignore_file": None,
     }
 
 
@@ -212,3 +222,57 @@ async def test_a_page_branch_keeps_its_git_proxy_identity_until_it_is_removed(or
         False,
         "",
     )
+
+
+async def test_a_branch_keeps_the_namespace_it_was_added_from_until_it_is_removed(org: str) -> None:
+    """The base an add stored is read back as the entry's vector source, survives an
+    access change (which copies the row whole, as the previous build does) and reads
+    empty once the branch is removed; a row written without the column has none."""
+    await reg.insert_entry(
+        org=org,
+        namespace="code-release",
+        repo="it/row-kind",
+        branch="release/1.2",
+        classification="standard",
+        join_policy="open",
+        github_token="",
+        path_prefixes=[],
+        exclude=[],
+        created_by="admin",
+        base_namespace="code-main",
+    )
+    await _add(org, "code-main")
+    now = datetime.now(UTC).replace(microsecond=0, tzinfo=None)
+    # What a build without the column writes: the key is absent from the row.
+    await CodeRepo().insert_code_repo_row(
+        {
+            "org": org,
+            "namespace": "code-old",
+            "repo": "it/row-kind",
+            "git_remote": "https://github.com/it/row-kind.git",
+            "git_branch": "old",
+            "row_kind": "page",
+            "created_by": "member",
+            "created_at": now,
+            "updated_at": now,
+        }
+    )
+    row = await CodeRepo().code_repo_row(org, "code-release")
+    assert row is not None and row["base_namespace"] == "code-main"
+    release = dataclasses.replace(_entry(org, "code-release"), source="registry")
+    await reg.upsert_access(
+        release,
+        classification="restricted",
+        join_policy="approval",
+        created_by="admin",
+        current=await reg.live_row(release),
+    )
+    assert await reg.read_registry()
+    read = {c.namespace: c for c in repos.registry_repos() if c.org == org}
+    assert read["code-release"].embed_reuse_from == "code-main"
+    assert read["code-release"].classification == "restricted"
+    assert read["code-main"].embed_reuse_from == ""
+    assert read["code-old"].embed_reuse_from == ""
+    assert await CodeRepo().deactivate_code_repo(org, "code-release")
+    rows = {r["namespace"]: r for r in await CodeRepo().registry_rows() if r["org"] == org}
+    assert (rows["code-release"]["active"], rows["code-release"]["base_namespace"]) == (False, "")

@@ -1,6 +1,5 @@
-"""The cost ledger prices cached tokens at the provider's cache
-rates — Anthropic reads 0.1x / 5-minute writes 1.25x / 1-hour writes 2x,
-OpenAI reads 0.5x — while the token columns keep counting the whole prompt."""
+"""The cost ledger prices cached tokens at each model's cache rates, the ones
+`cost_accumulator` holds, while the token columns keep counting the whole prompt."""
 
 from __future__ import annotations
 
@@ -15,6 +14,164 @@ OPUS_IN, OPUS_OUT = cost.PRICE_PER_1K_TOKENS["claude-opus-4-8"]
 MINI_IN, MINI_OUT = cost.PRICE_PER_1K_TOKENS["gpt-4o-mini"]
 
 
+@pytest.mark.parametrize("model", ("claude-haiku-5-5", "anthropic/claude-haiku-5.5"))
+def test_haiku_default_is_priced_across_the_long_context_boundary(model: str) -> None:
+    assert cost.is_priced(model)
+    assert cost.llm_cost_usd(model, 100000, 1000) == pytest.approx(0.0105)
+    assert cost.llm_cost_usd(model, 100001, 1000) == pytest.approx(0.0525005)
+    assert cost.turn_cost_usd(
+        model, input_tokens=0, output_tokens=1000, cache_read_tokens=100000
+    ) == pytest.approx(0.0015)
+    acc = cost.begin_op()
+    cost.report_llm(model, 1, 1000, cache_read=100000)
+    assert acc.cost_usd == pytest.approx(0.0075005)
+    assert acc.llm_input_tokens == 100001
+    assert acc.by_model[model][3] == acc.cost_usd
+
+
+@pytest.mark.parametrize(
+    ("model", "key"),
+    [
+        ("openai/gpt-6-luna", "gpt-6-luna"),
+        ("anthropic/claude-haiku-5.5", "claude-haiku-5-5"),
+        ("openai/gpt-4o-mini", "gpt-4o-mini"),
+        ("openai/gpt-4.1", "gpt-4.1"),
+    ],
+)
+def test_vendor_model_prices_include_cached_reads_and_writes(model: str, key: str) -> None:
+    assert cost.llm_cost_usd(model, 1000, 1000) == pytest.approx(cost.llm_cost_usd(key, 1000, 1000))
+    assert cost.cache_read_price_per_1k(model) == pytest.approx(cost.cache_read_price_per_1k(key))
+    usage = dict(
+        input_tokens=1000,
+        output_tokens=1000,
+        cache_read_tokens=2000,
+        cache_creation_5m_tokens=3000,
+        cache_creation_1h_tokens=4000,
+    )
+    assert cost.turn_cost_usd(model, **usage) == pytest.approx(cost.turn_cost_usd(key, **usage))
+    if model == "openai/gpt-6-luna":
+        assert cost.turn_cost_usd(model, **usage) == pytest.approx(0.001795)
+    assert cost.is_priced(model) and cost.is_priced_for(model, embedding=False)
+    assert not cost.is_priced_for(model, embedding=True)
+
+
+@pytest.mark.parametrize(
+    ("model", "dollars", "cached_rate"),
+    [("gpt-6.1-sol", 0.012, 0.0001), ("gpt-4.1", 0.01, 0.0005)],
+)
+def test_exact_dotted_model_prices(model: str, dollars: float, cached_rate: float) -> None:
+    assert cost.llm_cost_usd(model, 1000, 1000) == pytest.approx(dollars)
+    assert cost.cache_read_price_per_1k(model) == pytest.approx(cached_rate)
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "google/gemini-3.8-flash",
+        "openai/gpt-6-luna:free",
+        "x/local",
+        "x/fake-echo-1",
+        "x/fake-ngram-512",
+        "x/fake-ngram-1024",
+        "x/fake-ngram-3072",
+    ],
+)
+def test_unlisted_and_zero_price_aliases_stay_unpriced(model: str) -> None:
+    assert not cost.is_priced(model)
+    assert not cost.is_priced_for(model, embedding=False)
+    assert not cost.is_priced_for(model, embedding=True)
+    assert cost.llm_cost_usd(model, 1000, 1000) == 0
+    assert cost.embed_cost_usd(model, 1000) == 0
+    assert cost.cache_read_price_per_1k(model) == 0
+    assert cost.turn_cost_usd(model, input_tokens=1000, output_tokens=1000) == 0
+
+
+@pytest.mark.parametrize(
+    ("model", "embedding"),
+    [("local", False), ("fake-echo-1", False)]
+    + [(f"fake-ngram-{width}", True) for width in (512, 1024, 3072)],
+)
+def test_exact_zero_prices_keep_their_protocol(model: str, embedding: bool) -> None:
+    assert cost.is_priced(model)
+    assert cost.is_priced_for(model, embedding=embedding)
+    assert not cost.is_priced_for(model, embedding=not embedding)
+    assert cost.llm_cost_usd(model, 1000, 1000) == 0
+    assert cost.embed_cost_usd(model, 1000) == 0
+
+
+@pytest.mark.parametrize(
+    ("model", "rate"),
+    [("openai/text-embedding-3-small", 0.00002), ("google/gemini-embedding-001", 0.00015)],
+)
+def test_paid_embedding_aliases_keep_their_protocol(model: str, rate: float) -> None:
+    assert cost.embed_cost_usd(model, 1000) == pytest.approx(rate)
+    assert cost.is_priced_for(model, embedding=True)
+    assert not cost.is_priced_for(model, embedding=False)
+
+
+@pytest.mark.parametrize(
+    ("model", "dollars"),
+    [
+        ("vendor/model.1.2", 0.03),
+        ("proxy/vendor/model.1.2", 0.07),
+        ("proxy/vendor/model-1.2", 0.11),
+        ("free/model.1.2", 0.0),
+    ],
+)
+def test_price_lookup_precedence(
+    monkeypatch: pytest.MonkeyPatch, model: str, dollars: float
+) -> None:
+    for key, rates in {
+        "vendor/model.1.2": (0.01, 0.02),
+        "model.1.2": (0.03, 0.04),
+        "model-1-2": (0.05, 0.06),
+        "free/model.1.2": (0.0, 0.0),
+    }.items():
+        monkeypatch.setitem(cost.PRICE_PER_1K_TOKENS, key, rates)
+    assert cost.llm_cost_usd(model, 1000, 1000) == pytest.approx(dollars)
+
+
+@pytest.mark.parametrize(
+    ("model", "rates"),
+    [
+        ("openai/gpt-6-luna", (0.0001, 0.0005)),
+        ("anthropic/claude-haiku-5.5", (0.0001, 0.0005)),
+        ("proxy/vendor/claude.haiku.5.5", (0.0001, 0.0005)),
+        ("openai/text-embedding-3-small", (0.00002, 0.0)),
+        ("local", (0.0, 0.0)),
+        ("x/local", (0.0, 0.0)),
+        ("unknown/model", (0.0, 0.0)),
+    ],
+)
+def test_base_rate_accessor(model: str, rates: tuple[float, float]) -> None:
+    assert cost.price_per_1k_tokens(model) == rates
+
+
+def test_alias_warnings_keep_only_unpriced_original_names(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(cost, "_UNPRICED_SEEN", set())
+    with caplog.at_level("WARNING", logger=cost.log.name):
+        for model in ("openai/gpt-6-luna", "anthropic/claude-haiku-5.5", "x/local", "x/unknown"):
+            cost._note_unpriced(model)
+            cost.llm_cost_usd(model, 1000, 1000)
+            cost.embed_cost_usd(model, 1000)
+            cost.turn_cost_usd(model, input_tokens=1000, output_tokens=1000)
+    assert cost._UNPRICED_SEEN == {"x/local", "x/unknown"}
+    messages = [r.getMessage() for r in caplog.records if r.name == cost.log.name]
+    assert len(messages) == 2
+    assert "'x/local'" in messages[0] and "'x/unknown'" in messages[1]
+
+
+def test_pricing_aliases_do_not_expand_metric_labels(monkeypatch: pytest.MonkeyPatch) -> None:
+    from server.observability import metrics
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "llm_model", "gpt-6-luna")
+    monkeypatch.setattr(settings, "llm_fallback_model", "")
+    assert metrics.model_label("x/gpt-6-luna") == "unlisted"
+
+
 def test_cache_read_price_is_provider_specific() -> None:
     assert cost.cache_read_price_per_1k("claude-opus-4-8") == pytest.approx(OPUS_IN * 0.1)
     assert cost.cache_read_price_per_1k("gpt-4o-mini") == pytest.approx(MINI_IN * 0.5)
@@ -22,6 +179,26 @@ def test_cache_read_price_is_provider_specific() -> None:
     assert cost.cache_read_price_per_1k("nobody-9") == 0.0
     assert cost.is_openai_model("gpt-4o") and cost.is_openai_model("o3-mini")
     assert not cost.is_openai_model("claude-sonnet-5")
+
+
+def test_opus_and_sonnet_5_5_cached_reads_bill_at_a_twentieth_of_the_input_rate() -> None:
+    """The provider's price list puts a cache read on these two models at 0.05x of the
+    input rate ($0.20 and $0.10 per M); their predecessors read at 0.1x."""
+    assert cost.cache_read_price_per_1k("claude-opus-5-5") == pytest.approx(0.0002)
+    assert cost.cache_read_price_per_1k("claude-sonnet-5-5") == pytest.approx(0.0001)
+    assert cost.cache_read_price_per_1k("claude-opus-5") == pytest.approx(0.0005)
+    assert cost.cache_read_price_per_1k("claude-sonnet-5") == pytest.approx(0.0002)
+    acc = cost.begin_op()
+    # 10,000 uncached at $4 per M, 40,000 read at $0.20 per M, 15,000 out at $20 per M
+    cost.report_llm("claude-opus-5-5", 10_000, 15_000, cache_read=40_000)
+    assert acc.cost_usd == pytest.approx(0.04 + 0.008 + 0.30)
+
+
+def test_gpt_6_luna_and_astra_cached_reads_bill_at_a_tenth_of_the_input_rate() -> None:
+    """The provider's price list puts cached input for these two models at $0.01 and
+    $1.00 per M, 0.1x of their input rates, not the 0.5x of gpt-4o."""
+    assert cost.cache_read_price_per_1k("gpt-6-luna") == pytest.approx(0.00001)
+    assert cost.cache_read_price_per_1k("gpt-6-astra") == pytest.approx(0.001)
 
 
 def test_report_llm_prices_the_split_and_counts_the_whole_prompt() -> None:
@@ -136,6 +313,44 @@ async def test_anthropic_client_passes_the_split_to_the_ledger(
     assert span["cache_write_5m_tokens"] == 200 and span["cache_write_1h_tokens"] == 100
 
 
+@pytest.mark.parametrize(
+    ("usage", "asked", "dollars"),
+    [
+        # The reply names the split: a 1-hour write at $4 per million tokens.
+        ({"cache_creation": {"ephemeral_1h_input_tokens": 1_000_000}}, "1h", 4.0),
+        # A gateway that drops the split: the write has the lifetime the request asked for.
+        ({}, "1h", 4.0),
+        ({}, "5m", 2.5),
+        # A gateway that keeps the object and drops its counts: the same.
+        ({"cache_creation": {}}, "1h", 4.0),
+        # The provider kept the prefix five minutes whatever was asked: billed as it reports.
+        ({"cache_creation": {"ephemeral_5m_input_tokens": 1_000_000}}, "1h", 2.5),
+    ],
+)
+async def test_a_cache_write_is_billed_at_the_lifetime_it_was_written_with(
+    monkeypatch: pytest.MonkeyPatch, usage: dict, asked: str, dollars: float
+) -> None:
+    from server.llm import anthropic as anthropic_mod
+    from server.llm import traits
+
+    traits.reset_for_tests()
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    data = {
+        "content": [{"type": "text", "text": "hi"}],
+        "usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_creation_input_tokens": 1_000_000,
+            **usage,
+        },
+    }
+    monkeypatch.setattr(anthropic_mod, "_http_client", lambda: _StubHTTP(data))
+    acc = cost.begin_op()
+    with anthropic_mod.cache_ttl(asked):
+        await anthropic_mod.AnthropicLLMClient(model="claude-sonnet-5-5").complete("sys", "user")
+    assert acc.cost_usd == pytest.approx(dollars)
+
+
 async def test_openai_client_passes_the_cached_share_to_the_ledger(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -143,11 +358,12 @@ async def test_openai_client_passes_the_cached_share_to_the_ledger(
 
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     data = {
-        "choices": [{"message": {"content": "hi"}}],
+        "status": "completed",
+        "output": [{"type": "message", "content": [{"type": "output_text", "text": "hi"}]}],
         "usage": {
-            "prompt_tokens": 21500,
-            "completion_tokens": 400,
-            "prompt_tokens_details": {"cached_tokens": 20000},
+            "input_tokens": 21500,
+            "output_tokens": 400,
+            "input_tokens_details": {"cached_tokens": 20000},
         },
     }
     monkeypatch.setattr(openai_mod, "_http_client", lambda: _StubHTTP(data))
@@ -168,8 +384,14 @@ async def test_openai_client_passes_the_cached_share_to_the_ledger(
     assert span["cached_input_tokens"] == 20000
 
 
-def test_span_cost_agrees_with_the_ledger(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "model", ("claude-opus-4-8", "openai/gpt-6-luna", "anthropic/claude-haiku-5.5")
+)
+def test_span_cost_agrees_with_the_ledger(monkeypatch: pytest.MonkeyPatch, model: str) -> None:
+    import time
+
     from server.observability import genai
+    from server.workers.cost_event import _worker_event
 
     class _Span:
         def __init__(self) -> None:
@@ -180,13 +402,21 @@ def test_span_cost_agrees_with_the_ledger(monkeypatch: pytest.MonkeyPatch) -> No
 
     g = genai._Generation.__new__(genai._Generation)
     g._span = _Span()
-    g._model = "claude-opus-4-8"
+    g._model = model
     g._attempts = 0
-    g.record_usage(7400, 300, priced=True, cached_input_tokens=1400)
+    g.record_accounting(usage_status="reported", price_model=model)
+    g.record_usage(7400, 300, priced=cost.is_priced(model), cached_input_tokens=1400)
     acc = cost.begin_op()
-    cost.report_llm("claude-opus-4-8", 6000, 300, cache_read=1400)
+    cost.report_llm(model, 6000, 300, cache_read=1400)
     assert g._span.attrs["gen_ai.usage.cost"] == pytest.approx(acc.cost_usd)
     assert g._span.attrs["gen_ai.usage.input_tokens"] == 7400
+    assert g._span.attrs["loom.llm.price_model"] == model
+    assert list(acc.by_model) == [model]
+    event = _worker_event(
+        acc, org="example", namespace="test", operation="worker.test", started=time.monotonic()
+    )
+    assert event.model == model
+    assert event.upstream_cost_usd == pytest.approx(acc.cost_usd)
 
 
 def test_gpt41_family_is_priced_and_an_unlisted_model_is_named_once(caplog) -> None:

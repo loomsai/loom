@@ -19,6 +19,7 @@ from server.memory.app import copy_ops as copy_ops
 from server.memory.app import ops as ops
 from server.memory.store import MemoryRow
 from server.operations.base import Role
+from tests.unit.single_user import NOT_LOCAL, serve
 
 _MID = "11111111-1111-1111-1111-111111111111"
 
@@ -167,3 +168,45 @@ async def test_another_orgs_admin_cannot_copy_into_or_out_of_an_org(
     with pytest.raises(AuthInsufficientError):
         await copy_ops.handle_memory_copy_to(MemoryCopyToInput(**body))
     assert wired == [] and looked_up == []
+
+
+def test_the_local_single_user_copies_between_its_namespaces(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when `memory.copy_to` and `memory.cross_promote` find no caller for a call
+    without a token on a single-user server only this machine reaches, or find one on
+    any other server."""
+    from server.core.errors import ValidationError
+
+    set_current_auth(None)
+    serve(monkeypatch)
+    assert copy_ops._resolve_subject_local() == "you"
+    for posture in NOT_LOCAL.values():
+        serve(monkeypatch, **posture)
+        with pytest.raises(ValidationError, match="needs an authenticated caller"):
+            copy_ops._resolve_subject_local()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("peer", "actor"), [("127.0.0.1", "human:you"), ("", "process:you")])
+async def test_the_single_user_s_copy_and_its_audit_row_agree(
+    monkeypatch: pytest.MonkeyPatch, wired: list[Any], peer: str, actor: str
+) -> None:
+    """Fails when a copy the single user makes without a token stores no actor while its
+    audit row names `you`, or names the person `human:you` for a call that is not the
+    user's own over HTTP from this machine."""
+    from tests.unit.single_user import from_peer
+
+    audits: list[dict[str, Any]] = []
+
+    async def _emit(**kw: Any) -> None:
+        audits.append(kw)
+
+    monkeypatch.setattr("server.observability.audit.emit", _emit)
+    _source(monkeypatch, _row("A"))
+    set_current_auth(None)
+    serve(monkeypatch)
+    with from_peer(peer):
+        await copy_ops.handle_memory_cross_promote(_promote())
+    assert [row["actor"] for row in wired] == [actor]
+    assert [a["actor"] for a in audits] == ["you"]

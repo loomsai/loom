@@ -12,13 +12,22 @@ from server.erasure.api.erasure import (
     ErasureStatusInput,
     ErasureStatusOutput,
 )
+from server.erasure.api.models_speaker import (
+    ErasureSpeakerPreviewInput,
+    ErasureSpeakerPreviewOutput,
+)
 from server.erasure.app.handlers import (
     handle_erasure_export,
     handle_erasure_list,
     handle_erasure_request,
     handle_erasure_status,
 )
-from server.operations.base import Operation, Role
+from server.erasure.app.speaker_preview import (
+    handle_erasure_speaker_preview,
+    preview_audit_namespace,
+    preview_audit_subject,
+)
+from server.operations.base import PUBLISHER_WAIT_TIMEOUT_S, Operation, Role
 
 # ============================================================
 # Operation declarations
@@ -38,6 +47,7 @@ erasure_request = Operation(
     required_role=Role.WRITER,
     skip_namespace_authz=True,
     audit=True,
+    client_timeout_s=PUBLISHER_WAIT_TIMEOUT_S,
 )
 
 erasure_status = Operation(
@@ -61,6 +71,9 @@ erasure_export = Operation(
     idempotent=True,
     required_role=Role.ADMIN,
     audit=True,
+    # One answer runs seven section reads in turn, each within `ch_timeout_read_s` (30 s
+    # by default), after the reads that authorize it.
+    client_timeout_s=300,
 )
 
 
@@ -72,8 +85,34 @@ erasure_list = Operation(
     handler=handle_erasure_list,
     idempotent=True,
     required_role=Role.VIEWER,
-    skip_namespace_authz=True,  # handler scopes by caller role
+    # The op lists the erasures of every namespace the caller reads, so the transport has
+    # no one namespace to check: the handler scopes the read by the caller's role and
+    # namespaces. A token scoped to namespaces passes the gate on its best role in the org.
+    skip_namespace_authz=True,
+    row_scoped=True,
     audit=False,
+)
+
+
+erasure_speaker_preview = Operation(
+    name="erasure.speaker_preview",
+    maturity="experimental",
+    input_model=ErasureSpeakerPreviewInput,
+    output_model=ErasureSpeakerPreviewOutput,
+    handler=handle_erasure_speaker_preview,
+    idempotent=True,
+    # The answer names the person (emails, sample turns, titles, outcomes): a replay kept
+    # in loom.idempotency would outlive any erasure step.
+    replays=False,
+    required_role=Role.WRITER,
+    # `namespaces` is a list the handler authorizes, admin on each.
+    skip_namespace_authz=True,
+    # The audit row, with hashed identifiers, is the op's only write.
+    audit=True,
+    audit_subject=preview_audit_subject,
+    audit_namespace=preview_audit_namespace,
+    # One deadline of 20 s for the namespace blocks, plus the block running at it.
+    client_timeout_s=60,
 )
 
 
@@ -82,4 +121,5 @@ OPERATIONS: list[Operation] = [
     erasure_status,
     erasure_export,
     erasure_list,
+    erasure_speaker_preview,
 ]

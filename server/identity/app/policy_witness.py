@@ -121,8 +121,8 @@ def hold_event(event: Any) -> bool:
 
 def hold_exposure(row: dict[str, Any], write: Callable[[], None]) -> bool:
     """`record_exposure`'s hook: True when the row is taken (written in the request
-    tail, or handed to `write`, which schedules its usual insert), False to write it
-    as usual."""
+    tail, or handed to `write`, which queues it in the read batch as usual), False to
+    queue it as usual."""
     org, ns = str(row.get("org") or ""), str(row.get("namespace") or "")
     if not _policies_on() or org in _SENTINEL or ns in _SENTINEL:
         return False
@@ -132,7 +132,7 @@ def hold_exposure(row: dict[str, Any], write: Callable[[], None]) -> bool:
             if exposure_named(await _rules(org, ns), str(row.get("operation") or "")):
                 await _write("loom.memory_exposures", row)
                 return
-        except Exception as e:  # noqa: BLE001 — the row is written the usual way instead
+        except Exception as e:  # noqa: BLE001 — the row is queued the usual way instead
             log.warning("policy witness for an exposure not written: %s", e)
         write()
 

@@ -11,7 +11,7 @@ import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
-from server.auth import oidc
+from server.auth import issuer_keys, oidc
 from server.settings import settings
 
 _ISS = "https://idp.example.com"
@@ -21,7 +21,7 @@ _ISS = "https://idp.example.com"
 def _cfg(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "oidc_issuer", _ISS)
     monkeypatch.setattr(settings, "oidc_client_id", "loom")
-    monkeypatch.setattr(oidc, "_jwk_clients", {})
+    issuer_keys.clear()
 
 
 @pytest.mark.parametrize(
@@ -51,14 +51,18 @@ def test_a_provider_listing_only_others_signs_no_one_in(listed: list[str]) -> No
 def _keys(monkeypatch: pytest.MonkeyPatch, listed: list[str] | None, *public: dict[str, Any]):
     """The provider's discovery document, listing `listed`, and its JWKS of `public`."""
 
-    async def discover() -> dict[str, Any]:
+    async def discover(p: Any = None) -> dict[str, Any]:
         doc = {"issuer": _ISS, "jwks_uri": f"{_ISS}/jwks"}
         if listed is not None:
             doc["id_token_signing_alg_values_supported"] = listed
         return doc
 
+    async def read(url: str, tenant: bool, headers: dict[str, str]) -> dict[str, Any]:
+        return issuer_keys.keys_of({"keys": list(public)})
+
     monkeypatch.setattr(oidc, "_discover", discover)
-    monkeypatch.setattr(oidc.PyJWKClient, "fetch_data", lambda self: {"keys": list(public)})
+    monkeypatch.setattr(issuer_keys, "_read", read)
+    issuer_keys.clear()
 
 
 def _token(key: Any, algorithm: str, kid: str, **claims: Any) -> str:

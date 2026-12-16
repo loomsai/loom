@@ -25,6 +25,7 @@ import math
 from collections.abc import Iterable
 from typing import Any, get_args
 
+from server.knowledge.domain import hidden_text
 from server.knowledge.domain.extract.artifact import (
     MAX_COLUMN_CHARS,
     MAX_COLUMNS,
@@ -175,6 +176,10 @@ def _block(d: dict[str, Any], path: str, seen: set[str]) -> Block:
     depth = _int(d, "depth", path, default=0)
     if depth < 0:
         raise _fail(f"{path}.depth", "is negative")
+    attrs = _obj(d, "attrs", path)
+    # A mark the server could not read would serve hidden text as visible: refused.
+    if fault := hidden_text.check_block_attrs(attrs, kind):
+        raise _fail(f"{path}.attrs.{fault[0]}", fault[1])
     return Block(
         id=block_id,
         type=kind,  # type: ignore[arg-type]  # checked against BlockType above
@@ -187,7 +192,7 @@ def _block(d: dict[str, Any], path: str, seen: set[str]) -> Block:
         depth=depth,
         # Once here, so every chunk cut from the block can share the tuple.
         keys=tuple(dict.fromkeys(_strs(d, "keys", path, most=MAX_KEYS, chars=MAX_KEY_CHARS))),
-        attrs=_obj(d, "attrs", path),
+        attrs=attrs,
     )
 
 
@@ -328,6 +333,9 @@ def parse_artifact(data: bytes, *, fmt: str, max_bytes: int) -> Artifact:
     )
     if len({t.id for t in tables}) != len(tables) or any(not t.id for t in tables):
         raise _fail("artifact.tables", "holds an empty or repeated id")
+    attrs = _obj(d, "attrs", "artifact")
+    if not isinstance(attrs.get("hidden_checked", False), bool):
+        raise _fail("artifact.attrs.hidden_checked", "is not a boolean")
     return Artifact(
         format=fmt,
         parser=parser,
@@ -336,7 +344,7 @@ def parse_artifact(data: bytes, *, fmt: str, max_bytes: int) -> Artifact:
         coverage=_coverage(_record(d.get("coverage"), "coverage"), "coverage"),
         warnings=_strs(d, "warnings", "artifact"),
         options=_obj(d, "options", "artifact"),
-        attrs=_obj(d, "attrs", "artifact"),
+        attrs=attrs,
         tables=tables,
     )
 

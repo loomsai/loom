@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from server.auth import aliases, jit, login, oauth, revocation, self_signup, sso_links, tenancy
-from server.core import grant_cache, leases
+from server.core import grant_cache, leases, org_admins
 from server.observability import audit
 from server.settings import settings
 from tests.unit.test_scim_people import people as people
@@ -26,6 +26,10 @@ STAMP = datetime(2026, 1, 1, tzinfo=UTC).replace(tzinfo=None)
 class _Accounts:
     rows: list[dict[str, Any]] = field(default_factory=list)
     grants: list[dict[str, Any]] = field(default_factory=list)
+    # Each org admin read: the org, the name asked about, and the account rows written by then.
+    admin_reads: list[tuple[str, str, int]] = field(default_factory=list)
+    # The name-in-use lookup JIT asks of a name with no registry row: nothing holds state.
+    holds: AsyncMock = field(default_factory=lambda: AsyncMock(return_value=False))
 
     def add(self, owner: str, *, org: str = ORG, contact: str = CONTACT) -> None:
         self.rows.append(
@@ -126,7 +130,7 @@ def callback(people, monkeypatch):
     monkeypatch.setattr(people, "insert", insert, raising=False)
     for module in (jit, login, self_signup, sso_links):
         monkeypatch.setattr(module, "get_client", lambda: people)
-    monkeypatch.setattr(aliases, "_CACHE", {})
+    aliases._CACHE.clear()
     monkeypatch.setattr(aliases, "_GENERATION", {})
     monkeypatch.setattr(settings, "oidc_jit_provision", True)
     monkeypatch.setattr(settings, "oidc_jit_org", ORG)
@@ -139,6 +143,15 @@ def callback(people, monkeypatch):
     monkeypatch.setattr(revocation, "subjects_revoked", AsyncMock(return_value=False))
     monkeypatch.setattr(tenancy, "ensure_held", AsyncMock())
     monkeypatch.setattr(audit, "emit", AsyncMock())
+
+    # A cell reads its org admin rows from Postgres, and this org has none: a new account's
+    # name is free only when no live org admin row names it (`jit.free_name`).
+    async def no_admin_row(org, subject):
+        accounts.admin_reads.append((org, subject, len(accounts.rows)))
+        return False
+
+    monkeypatch.setattr(org_admins, "is_admin", no_admin_row)
+    monkeypatch.setattr(jit, "holds_state", accounts.holds)
     return people, accounts
 
 
@@ -195,6 +208,11 @@ async def test_absent_provisioned_callback_creates_its_jit_account(callback):
     assert observed is not None and not isinstance(observed, oauth._Denied)
     owner, org, namespaces, roles = observed
     assert org == ORG and roles == ["writer"] and namespaces == [owner]
+    # The name was read against the org admin rows before its account row was written,
+    # and no other name was read.
+    assert accounts.admin_reads[0] == (ORG, owner, 0)
+    assert {read[:2] for read in accounts.admin_reads} == {(ORG, owner)}
+    accounts.holds.assert_awaited_once_with(ORG, owner)
     assert accounts.rows == [
         {
             "org": ORG,

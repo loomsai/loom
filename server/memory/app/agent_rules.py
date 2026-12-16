@@ -10,6 +10,7 @@ import logging
 from collections.abc import Awaitable, Callable
 
 from server.memory.domain import assistant_rules
+from server.observability import degradations
 
 log = logging.getLogger(__name__)
 
@@ -54,5 +55,6 @@ async def served_hits[H](
             wider = await widen(wider_k)
             served = [h for h in wider if serves(h)]
         except Exception as e:  # noqa: BLE001 — the first pass's served hits still answer
+            degradations.partial("knowledge", "widened_hits_dropped", e)
             log.warning("knowledge search widened past dropped hits failed: %s", e)
     return served[:top_k]

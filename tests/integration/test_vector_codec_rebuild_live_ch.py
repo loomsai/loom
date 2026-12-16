@@ -16,6 +16,10 @@ from server.core.schema import table_rebuild as tr
 from server.settings import settings
 from tests.integration._resources import ch_client_from_env
 
+_REPLICAS = pytest.mark.lite_differs(
+    "Replicated tables and replicas need a replicated cluster; Lite is one node"
+)
+
 
 @pytest.fixture(autouse=True)
 def _run_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
@@ -35,20 +39,32 @@ def ch() -> Iterator[Any]:
         client.close()
 
 
-@pytest.fixture
-def table(ch: Any, request: pytest.FixtureRequest) -> Iterator[str]:
+def _scratch(ch: Any, engine: str, settings: str = "") -> Iterator[str]:
+    """A new table of `engine`, dropped with its twin and its rollback copy."""
     name = f"vcr_it_{uuid.uuid4().hex[:8]}"
-    engine = getattr(request, "param", "ReplacingMergeTree(version)")
     ch.command(
         f"CREATE TABLE loom.{name} (org String, namespace String, id UInt64, "
         "embedding Array(Float32), version UInt64, note String DEFAULT '') "
-        f"ENGINE = {engine} ORDER BY (org, namespace, id)"
+        f"ENGINE = {engine} ORDER BY (org, namespace, id){settings}"
     )
     try:
         yield name
     finally:
         for suffix in ("", tr.TWIN_SUFFIX, tr.PRE_SUFFIX):
             ch.command(f"DROP TABLE IF EXISTS loom.{name}{suffix} SYNC")
+
+
+@pytest.fixture
+def table(ch: Any, request: pytest.FixtureRequest) -> Iterator[str]:
+    yield from _scratch(ch, getattr(request, "param", "ReplacingMergeTree(version)"))
+
+
+@pytest.fixture
+def patchable_table(ch: Any) -> Iterator[str]:
+    """A table whose rows a lightweight UPDATE patches: it stores the block-number
+    columns, which ClickHouse 26.11.16 takes in `CREATE TABLE` alone."""
+    pair = "enable_block_number_column = 1, enable_block_offset_column = 1"
+    yield from _scratch(ch, "ReplacingMergeTree(version)", f" SETTINGS {pair}")
 
 
 @pytest.fixture
@@ -254,15 +270,15 @@ def test_removing_one_unversioned_row_under_a_shared_key_stops_the_swap(
 
 
 def test_a_lightweight_update_of_the_vector_during_recall_stops_the_swap(
-    ch: Any, table: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ch: Any,
+    patchable_table: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """The UPDATE keeps the key and its version, and the vector in the row hash shows the
     change. A merge applies the patch but keeps its patch part active, so a change with no
     patch part is the finished ALTER UPDATE below."""
-    ch.command(
-        f"ALTER TABLE loom.{table} MODIFY SETTING "
-        "enable_block_number_column = 1, enable_block_offset_column = 1"
-    )
+    table = patchable_table
     insert(ch, table, 1, [1.0] * 8)
     job = vcr.VectorRebuild(ch, vcr.parse(args(table)))
     if why := job.codec_refusal():
@@ -287,10 +303,6 @@ def test_a_lightweight_update_of_the_vector_during_recall_stops_the_swap(
 
 def _with_patch_parts(ch: Any, table: str) -> None:
     """Two rows, each with a patch part from a lightweight UPDATE made before the run."""
-    ch.command(
-        f"ALTER TABLE loom.{table} MODIFY SETTING "
-        "enable_block_number_column = 1, enable_block_offset_column = 1"
-    )
     insert(ch, table, 1, [1.0] * 8)
     insert(ch, table, 2, [1.0] * 8)
     for ident in (1, 2):
@@ -298,10 +310,11 @@ def _with_patch_parts(ch: Any, table: str) -> None:
 
 
 def test_a_merge_after_the_last_check_keeps_the_postcondition(
-    ch: Any, table: str, monkeypatch: pytest.MonkeyPatch
+    ch: Any, patchable_table: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A merge between the last check and the swap moves parts and patch parts but no row,
     so a correct rebuild still passes."""
+    table = patchable_table
     _with_patch_parts(ch, table)
     job = vcr.VectorRebuild(ch, vcr.parse(args(table)))
     if why := job.codec_refusal():
@@ -318,12 +331,16 @@ def test_a_merge_after_the_last_check_keeps_the_postcondition(
 
 
 def test_a_lightweight_update_after_the_last_check_fails_the_postcondition(
-    ch: Any, table: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ch: Any,
+    patchable_table: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """An UPDATE between the last check and the swap keeps the row count and the version;
     the rollback copy holds it and the new table does not. A same-version difference
     could as well be a change in the new table, which --rollback would drop, so the run
     keeps both tables for inspection instead of naming --rollback."""
+    table = patchable_table
     _with_patch_parts(ch, table)
     job = vcr.VectorRebuild(ch, vcr.parse(args(table)))
     if why := job.codec_refusal():
@@ -399,14 +416,14 @@ def test_a_finished_alter_update_during_recall_stops_the_swap(
 
 
 def test_an_update_of_another_column_during_recall_stops_the_swap(
-    ch: Any, table: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ch: Any,
+    patchable_table: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """A quarantine changes a row's other columns and keeps its key and version: the row's
     content hash shows it, whether or not its patch part is still there."""
-    ch.command(
-        f"ALTER TABLE loom.{table} MODIFY SETTING "
-        "enable_block_number_column = 1, enable_block_offset_column = 1"
-    )
+    table = patchable_table
     insert(ch, table, 1, [1.0] * 8)
     job = vcr.VectorRebuild(ch, vcr.parse(args(table)))
     if why := job.codec_refusal():
@@ -443,6 +460,7 @@ def test_rows_sharing_a_key_and_its_version_are_counted_until_optimized(
     assert ch.query(vcr.tied_keys_sql(table, "version", key)).result_rows == [(0,)]
 
 
+@_REPLICAS
 def test_a_quiet_rebuild_of_a_replicated_table_checks_each_read_s_replica(
     replicated_ch: Any,
 ) -> None:
@@ -463,6 +481,7 @@ def test_a_quiet_rebuild_of_a_replicated_table_checks_each_read_s_replica(
     assert ch.query(f"EXISTS TABLE loom.{table}{tr.PRE_SUFFIX}").result_rows == [(0,)]
 
 
+@_REPLICAS
 def test_an_empty_replicated_table_is_rebuilt(replicated_ch: Any) -> None:
     """A ReplicatedMergeTree never written has an empty replication log, which every read
     after the drain takes as caught up; the recall gate has nothing to probe."""
@@ -476,6 +495,7 @@ def test_an_empty_replicated_table_is_rebuilt(replicated_ch: Any) -> None:
     assert vcr.main([*args(table), "--drop-pre-rebuild", "--yes"], ch=ch) == tr.OK
 
 
+@_REPLICAS
 def test_a_repair_into_a_replicated_twin_syncs_it_before_the_next_read(
     replicated_ch: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -505,6 +525,7 @@ def test_a_repair_into_a_replicated_twin_syncs_it_before_the_next_read(
     assert vcr.main([*args(table), "--drop-pre-rebuild", "--yes"], ch=ch) == tr.OK
 
 
+@_REPLICAS
 def test_a_read_on_a_replica_that_has_not_fetched_a_part_refuses_the_run(
     ch: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -538,6 +559,7 @@ def test_a_read_on_a_replica_that_has_not_fetched_a_part_refuses_the_run(
             ch.command(f"DROP TABLE IF EXISTS loom.{name} SYNC")
 
 
+@_REPLICAS
 def test_a_replica_that_has_not_pulled_a_single_log_entry_refuses_the_run(
     ch: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -570,7 +592,7 @@ def test_a_replica_that_has_not_pulled_a_single_log_entry_refuses_the_run(
             ch.command(f"DROP TABLE IF EXISTS loom.{name} SYNC")
 
 
-@pytest.mark.parametrize("db_engine", ["Atomic", "Replicated"])
+@pytest.mark.parametrize("db_engine", ["Atomic", pytest.param("Replicated", marks=_REPLICAS)])
 def test_an_exchange_leaves_the_twin_the_older_metadata_time(
     db_engine: str, request: pytest.FixtureRequest
 ) -> None:

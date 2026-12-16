@@ -80,7 +80,7 @@ async def test_refusals_are_coalesced_into_one_write_per_pattern_per_interval(en
 
     ch.execute = _exec
     bl._pending_hits.clear()
-    bl._last_hit_flush.clear()
+    bl._hits_written.clear()
     for _ in range(100):  # a client retrying a refused write
         clock["t"] += 0.1
         await bl.note_hit("00000000-0000-0000-0000-000000000001")

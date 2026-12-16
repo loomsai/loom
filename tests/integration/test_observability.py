@@ -3,7 +3,8 @@
 Every Loom operation writes one row to `loom.agent_events`. The refreshable
 view `loom.agent_cost_rollup_refresh` folds them once a minute into the
 AggregatingMergeTree `loom.agent_cost_rollup_daily` by (org, namespace, agent,
-day, operation), leaving the newest ten seconds to the next refresh.
+day, operation), leaving rows ClickHouse took in the last 70 seconds to a later
+refresh.
 """
 
 from __future__ import annotations
@@ -95,14 +96,14 @@ async def test_failed_operation_is_recorded_with_success_false(agent, ch_client)
 @pytest.mark.asyncio
 async def test_cost_rollup_refresh_folds_events(agent, ch_client) -> None:
     """The refresh keeps AggregateFunction state; queries finalize via *Merge.
-    Events younger than the ten-second settle wait for a later refresh, so the
-    test re-triggers the view until the three writes are folded."""
+    Rows ClickHouse took less than 70 seconds ago wait for a later refresh, so
+    the test re-triggers the view until the three writes are folded."""
     await agent.memory.set("k1", 1, memory_type="semantic")
     await agent.memory.set("k2", 2, memory_type="semantic")
     await agent.memory.set("k3", 3, memory_type="semantic")
     await _wait_for_events(ch_client, agent.namespace, expected=3)
 
-    deadline = asyncio.get_event_loop().time() + 45.0
+    deadline = asyncio.get_event_loop().time() + 150.0
     ops_count = 0
     while asyncio.get_event_loop().time() < deadline:
         ch_client.command("SYSTEM REFRESH VIEW loom.agent_cost_rollup_refresh")

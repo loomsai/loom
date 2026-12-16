@@ -37,6 +37,8 @@ async def test_key_probe_scopes_exact_live_model_keys_and_never_fetches_text(
     assert ("embedding_dim > 0" in call.sql) is embedded_only
     assert "doc_version" in selected and "AS revision" in selected
     assert "org = {org:String}" in call.sql and "LIMIT {limit:UInt32}" in call.sql
+    # One row past the keys and no `LIMIT 1 BY`: a key that holds two rows is seen.
+    assert "LIMIT 1 BY" not in call.sql
 
 
 async def test_duplicate_physical_keys_are_preserved_for_proof_ambiguity_detection(monkeypatch):

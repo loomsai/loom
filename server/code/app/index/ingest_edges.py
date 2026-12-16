@@ -8,23 +8,23 @@ import asyncio
 import logging
 import posixpath
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
+from dataclasses import dataclass
 from typing import Any
 
 from server.code.app.index.ingest_headers import HEADER_EXTS, forget_header, header_context
 from server.code.app.index.ingest_parse import (
     _LANE_INCLUDE_LANGS,
     CODE_ISLAND_LANGS,
-    LANE_UNIT_LANGS,
     TS_LANGS,
     _code_sql_units,
-    _lane_module,
     _py_islands_on,
     _statement_records_on,
 )
 from server.code.app.index.ingest_resolve import (
-    _LIVE_PATHS_CACHE,
     _barrel_targets_of,
+    _git_blob_paths,
+    _git_text,
     _go_module_index,
     _live_paths,
     _package_json_text,
@@ -32,18 +32,21 @@ from server.code.app.index.ingest_resolve import (
     _resolve_lane_includes,
 )
 from server.code.app.index.ingest_stats import FileIngestStats, error_text
+from server.code.domain.extract import py_member_reads
 from server.code.domain.extract.edges_treesitter import (
     Edge,
     HeaderDecls,
     collect_call_names,
     extract_edges_and_misses,
 )
+from server.code.domain.extract.lane_units import LANE_UNIT_LANGS, lane_module
 from server.code.domain.extract.lang_py_islands import py_sql_units
 from server.code.domain.extract.lang_shell_islands import drop_program_misses
 from server.code.domain.extract.lang_sql_model import SQL_LANG
 from server.code.domain.extract.name_scope import drop_test_local_shell_defs, gate_name_table
 from server.code.domain.extract.treesitter import ParsedFile
 from server.code.store.index import CodeRepo
+from server.settings import settings
 
 logger = logging.getLogger("loom.code_index.ingest")
 
@@ -119,7 +122,9 @@ async def _py_lane_context(
     }
 
 
-_PY_BASES_DEPTH = 3  # base, grandparent, great-grandparent rows
+# not a setting: the backfill's second resolution walks as many levels down as a file's
+# hierarchy read climbs (base, grandparent, great-grandparent), so the two must not drift
+PY_BASES_DEPTH = 3
 
 
 async def _py_class_bases(
@@ -132,8 +137,8 @@ async def _py_class_bases(
     """{class qualified name: [base qualified names]} for the classes this file's
     heritage clauses name and their bases, from the `inherits` rows — so
     `self.process()` in a compiler subclass reaches `Compiled.process` two files up, and
-    `super().__init__()` a mixin's. One keyed edge read per level, three levels, only
-    for files with clauses."""
+    `super().__init__()` a mixin's. One keyed edge read per level, `PY_BASES_DEPTH`
+    levels, only for files with clauses."""
     if not pf.inherits:
         return {}
     ids: list[str] = []
@@ -142,7 +147,7 @@ async def _py_class_bases(
         ids.extend(c[0] for c in name_table.get(bare, []) if c[2] == "class")
     out: dict[str, list[str]] = {}
     seen: set[str] = set()
-    for _ in range(_PY_BASES_DEPTH):
+    for _ in range(PY_BASES_DEPTH):
         wanted = [i for i in dict.fromkeys(ids) if i not in seen][:400]
         if not wanted:
             break
@@ -169,6 +174,88 @@ async def _py_class_bases(
     return out
 
 
+@dataclass
+class _EdgeNames:
+    calls: dict[str, list[tuple[str, str, str]]]
+    reads: dict[str, list[tuple[str, str, str]]]
+    member_sites: list[py_member_reads.MemberRead]
+    chains: dict[str, tuple[str, str]]
+
+
+async def _edge_names(
+    repo: CodeRepo, org: str, ns: str, pf: ParsedFile, header: HeaderDecls | None
+) -> _EdgeNames:
+    member_sites = (
+        await asyncio.to_thread(py_member_reads.read_sites, pf) if pf.lang == "python" else []
+    )
+    names = collect_call_names(pf, header)
+    chains = await _reexport_chains(repo, org, ns, pf)
+    names.update(declared for _module, declared in chains.values())
+    read_names = py_member_reads.read_candidate_names(member_sites)
+    if read_names:
+        rows, read_rows = await repo.name_candidate_views(org, ns, sorted(names | read_names))
+    else:
+        rows = await repo.name_candidates(org, ns, sorted(names)) if names else {}
+        read_rows = {}
+    # A site binds within its language class. A shell program can share a name with C++.
+    rows = gate_name_table(rows, pf.lang)
+    calls = {name: hits for name, hits in rows.items() if name in names}
+    if pf.lang == "shell":
+        calls = drop_test_local_shell_defs(calls, pf.path)
+    reads = gate_name_table(
+        {name: read_rows[name] for name in read_names if name in read_rows}, pf.lang
+    )
+    return _EdgeNames(calls, reads, member_sites, chains)
+
+
+async def _python_read_edges(
+    repo: CodeRepo,
+    org: str,
+    ns: str,
+    pf: ParsedFile,
+    names: _EdgeNames,
+    context: dict[str, Any] | None,
+) -> list[Edge]:
+    targets = await asyncio.to_thread(
+        py_member_reads.receiver_targets, pf, names.member_sites, names.reads, context
+    )
+    types = (
+        await repo.declared_types_for_symbols(org, ns, sorted(set(targets.values())))
+        if targets
+        else {}
+    )
+    paths = sorted({path for path, _ in types.values()} - {pf.path})
+    # Reconstructed chunks can contain summaries and gaps, which can change Python scope.
+    texts = await asyncio.gather(
+        *(_git_text(org, ns, path, settings.code_ingest_max_file_bytes) for path in paths)
+    )
+    sources = {path: text for path, text in zip(paths, texts, strict=True) if text}
+    modules = await asyncio.to_thread(py_member_reads.module_types, pf, sources)
+    unindexed = await asyncio.to_thread(
+        py_member_reads.unindexed_absolute_modules,
+        pf,
+        names.member_sites,
+        types,
+        modules,
+        context or {},
+    )
+    if known := await _git_blob_paths(unindexed):
+        context = {
+            **(context or {}),
+            "py_present": (context or {}).get("py_present", set()) | known,
+        }
+    return await asyncio.to_thread(
+        py_member_reads.read_edges,
+        pf,
+        names.member_sites,
+        names.reads,
+        targets,
+        types,
+        modules,
+        context,
+    )
+
+
 async def _derive_edges(
     repo: CodeRepo,
     org: str,
@@ -192,15 +279,8 @@ async def _derive_edges(
 
     async def _run() -> tuple[list[Edge], list[Any]]:
         await _resolve_lane_includes(repo, org, ns, pf)
-        names = collect_call_names(pf, header)
-        chains = await _reexport_chains(repo, org, ns, pf)
-        names |= {declared for _m, declared in chains.values()}
-        name_table = await repo.name_candidates(org, ns, sorted(names)) if names else {}
-        # A call site binds only within its language class — a bash `seq` must never
-        # resolve to a C++ method of that name.
-        name_table = gate_name_table(name_table, pf.lang)
-        if pf.lang == "shell":
-            name_table = drop_test_local_shell_defs(name_table, path)
+        names = await _edge_names(repo, org, ns, pf, header)
+        name_table, chains = names.calls, names.chains
         lane_context = await _go_lane_context(repo, org, ns, pf, name_table)
         lane_context = await _py_lane_context(repo, org, ns, pf, lane_context, name_table)
         callee_returns = await _ts_callee_returns(
@@ -221,6 +301,8 @@ async def _derive_edges(
             lane_context,
             chains,
         )
+        if names.member_sites:
+            edges.extend(await _python_read_edges(repo, org, ns, pf, names, lane_context))
         if pf.lang == "shell":
             misses = drop_program_misses(misses)  # A program is a facet
         if pf.lang in TS_LANGS:
@@ -243,6 +325,8 @@ async def _derive_edges(
             edges.extend(prisma_edges(pf))  # The relation graph
         if pf.lang in LANE_UNIT_LANGS:
             edges.extend(await _lane_site_edges(repo, org, ns, pf))
+        if pf.lang == "java":
+            edges.extend(await _java_heritage_edges(repo, org, ns, pf))
         if pf.lang in _LANE_INCLUDE_LANGS and pf.symbols:
             edges.extend(await _simple_lane_edges(repo, org, ns, pf))
         return edges, misses
@@ -276,11 +360,11 @@ async def _angular_edges(repo: CodeRepo, org: str, ns: str, pf: ParsedFile) -> l
         if cls is None:
             # A template named outside the CLI convention — the component in the same
             # directory whose templateUrl names it
-            live = _LIVE_PATHS_CACHE.get((org, ns))
+            live = await _live_paths(repo, org, ns, pf)
             here = pf.path.rsplit("/", 1)[0] + "/" if "/" in pf.path else ""
             for ts_path in sorted(
                 p
-                for p in (live[1] if live else set())
+                for p in (live or set())
                 if p.startswith(here) and p.endswith(".ts") and "/" not in p[len(here) :]
             ):
                 text = await _package_json_text(repo, org, ns, ts_path)
@@ -636,14 +720,12 @@ async def _reexport_chains(
     outside the TypeScript lane or without the live set."""
     if pf.lang not in TS_LANGS or pf.tree is None:
         return {}
-    live = _LIVE_PATHS_CACHE.get((org, ns))
-    if live is None:
+    present = await _live_paths(repo, org, ns, pf)
+    if present is None:
         return {}
     from server.code.domain.extract.lang_python import module_scope
     from server.code.domain.extract.lang_typescript_imports import import_bindings
     from server.code.domain.extract.ts_reexports import resolve_export, resolve_spec
-
-    present = live[1]
 
     async def _text(path: str) -> str:
         return await _package_json_text(repo, org, ns, path)
@@ -774,8 +856,8 @@ async def _ts_reference_edges(
     # importer, not by its unit — bind through the module
     from server.code.domain.extract.lang_sfc import import_target_edges, import_targets
 
-    live = _LIVE_PATHS_CACHE.get((org, ns))
-    present = live[1] if live is not None else set(pf.includes)
+    live = await _live_paths(repo, org, ns, pf)
+    present = live if live is not None else set(pf.includes)
 
     async def _text(path: str) -> str:
         return await _package_json_text(repo, org, ns, path)
@@ -814,18 +896,53 @@ async def _ts_reference_edges(
 
 
 async def _lane_site_edges(repo: CodeRepo, org: str, ns: str, pf: ParsedFile) -> list[Any]:
-    """The reference sites of a tree-less lane (an rpc's request type, a template's
-    `include "x"`) bound by `lane_units.bind_sites` over the lane's gated name table —
-    same-file unique at 1.0, repository-unique at 0.6, nothing when ambiguous."""
-    from server.code.domain.extract.lane_units import bind_sites
+    """A `LANE_UNIT_LANGS` lane's reference sites (an rpc's request type, a Ruby call)
+    bound by `lane_units.bind_lane_sites` over the lane's gated name table — same-file
+    unique at 1.0, repository-unique at 0.6, nothing when ambiguous; a lane's type sites
+    only to a type in a file their name can come from, read against the live path set."""
+    from server.code.domain.extract.lane_units import bind_lane_sites
 
-    lane = _lane_module(pf.lang)
+    lane = lane_module(pf.lang)
     sites = lane.reference_sites(pf)
     if not sites:
         return []
-    names = sorted({n for _l, n, _k in sites})
-    table = gate_name_table(await repo.name_candidates(org, ns, names), pf.lang)
-    return bind_sites(pf, sites, table, lane.SITE_RULES)
+    rules = lane.SITE_RULES
+    # a site that binds only inside its file needs no repository-wide candidates
+    names = sorted({s[1] for s in sites if s[2] in rules and rules[s[2]].allow_repo_wide})
+    table = gate_name_table(await repo.name_candidates(org, ns, names), pf.lang) if names else {}
+    present: Collection[str] = frozenset()
+    if hasattr(lane, "type_origins"):
+        live = await _live_paths(repo, org, ns, pf)
+        # a fake without the live set: fewer edges, never a wrong one
+        present = live if live is not None else set(pf.includes)
+    return bind_lane_sites(pf, lane, sites, table, present)
+
+
+async def _java_heritage_edges(repo: CodeRepo, org: str, ns: str, pf: ParsedFile) -> list[Any]:
+    """A Java type's `extends` / `implements` names as `inherits` edges: same file 1.0,
+    0.6 for the one candidate declared in a file the name can come from (F1), nothing for a
+    library or `java.lang` name or an ambiguous one. `pf.inherits` stays empty: the stamped
+    walker would bind it again. Fails open: the file's stamped call edges are bound in the
+    same `_run`, which a failure here would drop with it."""
+    from server.code.domain.extract.lang_java import heritage_edges, heritage_sites
+
+    try:
+        heritage = heritage_sites(pf)
+        if not heritage.sites:
+            return []
+        # the bases that may bind in another file: F1 reads no candidate of its own, and a
+        # site under a type with a base of its own binds only in its file
+        names = sorted({s.base for s in heritage.sites if not s.holder})
+        if not names:
+            return heritage_edges(pf, heritage, {}, set())
+        table = gate_name_table(await repo.name_candidates(org, ns, names), pf.lang)
+        live = await _live_paths(repo, org, ns, pf)
+        # a fake without the live set: fewer edges, never a wrong one
+        present = live if live is not None else set(pf.includes)
+        return heritage_edges(pf, heritage, table, present)
+    except Exception as e:  # noqa: BLE001 — a heritage edge is never worth the file's call edges
+        logger.warning("code ingest: Java heritage failed for %s: %s", pf.path, e)
+        return []
 
 
 async def _ts_island_edges(repo: CodeRepo, org: str, ns: str, pf: ParsedFile) -> list[Any]:
@@ -840,39 +957,52 @@ async def _ts_island_edges(repo: CodeRepo, org: str, ns: str, pf: ParsedFile) ->
     names = reference_names(statements)
     table = await repo.name_candidates(org, ns, sorted(names)) if names else {}
     gated = gate_name_table(table, SQL_LANG)
-    scope_dialects = await _scope_dialects_for(repo, org, ns, gated)
+    symbol_dialects = await _symbol_dialects_for(repo, org, ns, gated)
     return island_edges(
         pf,
         statements,
         scopes,
         gated,
         rw_kinds=True,
-        scope_dialects=scope_dialects,
+        symbol_dialects=symbol_dialects,
     )
 
 
-async def _scope_dialects_for(
+async def _symbol_dialects_for(
     repo: CodeRepo,
     org: str,
     ns: str,
     table: dict[str, list[tuple[str, str, str]]],
-) -> dict[str, str]:
-    """{module scope: dialect} for the defining files of every name the table holds MORE
-    than one definition of — the file-level `dialect` facet that `narrow_by_dialect`
-    reads. One id → path read, then one facet read per path; a file whose tables are all
-    unambiguous pays nothing."""
-    from server.code.domain.extract.lang_python import module_scope
+) -> dict[str, set[str]]:
+    """{candidate's symbol id: its dialects} for every name the table holds MORE than one
+    definition of, as `narrow_by_dialect` reads it: the file's `dialect` facet, else those
+    of the statements that create the name (the SQL a code file runs has no file-level one,
+    and may create one name in two databases). One id → path read, then one facet read per
+    path; a file whose tables are all unambiguous pays nothing."""
+    from server.code.domain.extract.lang_sql_objects import FACET_CREATES
 
-    ambiguous_ids = [c[0] for cands in table.values() if len(cands) > 1 for c in cands]
-    if not ambiguous_ids:
+    ambiguous = [(n, c) for n, cands in table.items() if len(cands) > 1 for c in cands][:200]
+    if not ambiguous:
         return {}
-    paths = await repo.symbol_paths_for_ids(org, ns, ambiguous_ids[:200])
-    out: dict[str, str] = {}
+    paths = await repo.symbol_paths_for_ids(org, ns, [c[0] for _n, c in ambiguous])
+    by_path: dict[str, dict[str, set[str]]] = {}  # {created name, '' for the file: dialects}
     for path in sorted(set(paths.values())):
-        for f in await repo.live_facets_for_path(org, ns, path):
-            if str(f["facet_kind"]) == "dialect" and int(f["ordinal"]) == 0:
-                out[module_scope(path)] = str(f["name"])
-                break
+        rows = await repo.live_facets_for_path(org, ns, path)
+        dialects: dict[int, str] = {}
+        for f in rows:
+            if str(f["facet_kind"]) == "dialect":
+                dialects.setdefault(int(f["ordinal"]), str(f["name"]))
+        known = by_path[path] = {"": {dialects[0]} if dialects.get(0) else set()}
+        for f in rows:
+            dialect = dialects.get(int(f["ordinal"]), "")
+            if str(f["facet_kind"]) == FACET_CREATES and dialect:
+                known.setdefault(str(f["name"]), set()).add(dialect)
+    out: dict[str, set[str]] = {}
+    for name, (sid, _qn, _kind) in ambiguous:
+        known = by_path.get(paths.get(sid, ""), {})
+        found = known.get("") or known.get(name)
+        if found:
+            out[sid] = found
     return out
 
 
@@ -892,10 +1022,11 @@ async def _sql_object_edges(repo: CodeRepo, org: str, ns: str, pf: ParsedFile) -
     names |= col.names
     table = await repo.name_candidates(org, ns, sorted(names)) if names else {}
     gated = gate_name_table(table, SQL_LANG)
-    edges = sql_edges(pf.path, module_scope(pf.path), statements, pf.symbols, gated, rw_kinds=True)
+    mod = module_scope(pf.path)
+    edges = sql_edges(pf.path, mod, statements, pf.symbols, gated, rw_kinds=True)
     if ju.dbt:
         edges.extend(jinja_edges(pf.path, ju, gated, rw_kinds=True))
-    edges.extend(col.edges(pf, statements, gated))
+    edges.extend(col.edges(pf, mod, statements, gated))
     return edges
 
 
@@ -923,8 +1054,9 @@ class _ColumnAsk:
         hyps = column_hypotheses(statements, known)
         return cls(known, hyps, hyps | column_names(statements, known))
 
-    def edges(self, pf: ParsedFile, statements: list[Any], gated: dict[str, Any]) -> list[Any]:
-        from server.code.domain.extract.lang_python import module_scope
+    def edges(
+        self, pf: ParsedFile, mod: str, statements: list[Any], gated: dict[str, Any]
+    ) -> list[Any]:
         from server.code.domain.extract.lang_sql_columns import (
             column_edges,
             known_from_name_table,
@@ -936,7 +1068,7 @@ class _ColumnAsk:
         known = merge_known(self.known, known_from_name_table(gated, self.hypotheses))
         return column_edges(
             pf.path,
-            module_scope(pf.path),
+            mod,
             statements,
             known,
             pf.symbols,
@@ -952,15 +1084,17 @@ async def _py_island_edges(repo: CodeRepo, org: str, ns: str, pf: ParsedFile) ->
     from server.code.domain.extract.lang_python import module_scope
     from server.code.domain.extract.lang_sql_objects import reference_names, sql_edges
 
-    statements = (
-        py_sql_units(pf).statements if pf.lang == "python" else _code_sql_units(pf).statements
-    )
+    if pf.lang == "python":
+        statements, mod = py_sql_units(pf).statements, module_scope(pf.path)
+    else:
+        units = _code_sql_units(pf)
+        statements, mod = units.statements, units.scope  # the scope the parse named them by
     if not statements:
         return []
     col = _ColumnAsk.for_statements(statements)
     names = reference_names(statements) | col.names
     table = await repo.name_candidates(org, ns, sorted(names)) if names else {}
     gated = gate_name_table(table, SQL_LANG)
-    edges = sql_edges(pf.path, module_scope(pf.path), statements, pf.symbols, gated, rw_kinds=True)
-    edges.extend(col.edges(pf, statements, gated))
+    edges = sql_edges(pf.path, mod, statements, pf.symbols, gated, rw_kinds=True)
+    edges.extend(col.edges(pf, mod, statements, gated))
     return edges

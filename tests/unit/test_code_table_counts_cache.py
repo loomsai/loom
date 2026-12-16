@@ -107,7 +107,7 @@ def test_state_fingerprint_uses_only_writer_watermarks():
         "reconcile": {"value": "1284"},
     }
     fp = cr.state_fingerprint(st)
-    assert fp == "abc|def||||2026-09-11"  # + scip_commit_ts, scip_commit_go
+    assert fp == "abc|def|||||2026-09-11"  # + scip_commit_py, _ts, _go, _jvm
     st["reconcile"] = {"value": "0"}
     assert cr.state_fingerprint(st) == fp, "read-only state keys never bust the cache"
 
@@ -158,3 +158,10 @@ def test_counts_fingerprint_leaves_the_pr_cursor_out():
     assert cr.counts_fingerprint(st) == "abc|def|||"
     st["pr_cursor"] = {"value": "2026-09-16"}
     assert cr.counts_fingerprint(st) == "abc|def|||", "the PR cursor moving never busts seven scans"
+    # A JVM upload moves the symbol and edge counts like any other compiler tier's.
+    # Without one the fingerprint is a build's that has no JVM tier, so a rolling
+    # upgrade's two builds read each other's shared coverage and counts rows.
+    st["scip_commit_jvm"] = {"value": ""}
+    assert cr.counts_fingerprint(st) == "abc|def|||"
+    st["scip_commit_jvm"] = {"value": "f" * 40}
+    assert cr.counts_fingerprint(st) == "abc|def|||" + "|" + "f" * 40

@@ -32,13 +32,13 @@ from array import array
 from collections.abc import Callable, Generator, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Annotated, Any, cast
+from typing import Any, NamedTuple, cast
 
 import pydantic_core
 from pydantic import TypeAdapter, ValidationError
 
-from server.code.app.index.scip_delta import ScipDelta, ScipFile
-from server.code.app.index.untrusted_files import FileRefused, open_regular
+from server.code.app.index.scip_delta import DELTA_VERSIONS, ScipDelta, ScipFile
+from server.code.app.index.untrusted_files import FileRefused, changed_while_read, open_regular
 from server.settings import settings
 
 _CHUNK = 1024 * 1024
@@ -250,6 +250,7 @@ class DeltaFile:
         self._path, self._stamp = path, stamp
         self.commit, self.features = header.commit, header.features
         self.deleted_files = parsed.deleted
+        self.skipped_files = parsed.skipped
         # each entry's path, counted bytes and characters, by index
         self.paths, self._nodes, self._chars = parsed.paths, parsed.nodes, parsed.chars
         self._round_nodes, self._max_bytes = round_nodes, max_bytes  # as read at open
@@ -295,7 +296,7 @@ class DeltaFile:
         fd, stamp = _open(self._path, self._max_bytes)
         try:
             if stamp != self._stamp:
-                raise FileRefused(f"{self._path} changed while it was read")
+                raise changed_while_read(self._path)
             values = _Values(self._path, fd, self._round_nodes, self._stamp.size)
             rounds = iter(plan)
             current, at = next(rounds), 0
@@ -310,7 +311,7 @@ class DeltaFile:
                         continue
                     entry = _entry(values.text(index)[0], index)
                     if entry.path != self.paths[index]:  # the entry the plan admitted
-                        raise FileRefused(f"{self._path} changed while it was read")
+                        raise changed_while_read(self._path)
                     batch.append(entry)
                     del entry  # held by the round alone, released with it
                     at += 1
@@ -323,7 +324,7 @@ class DeltaFile:
                     yield batch
                     batch, current, at = [], following, 0
             # the file held fewer entries than the first read planned
-            raise FileRefused(f"{self._path} changed while it was read")
+            raise changed_while_read(self._path)
         finally:
             os.close(fd)
 
@@ -333,12 +334,12 @@ class DeltaFile:
 # Any other key is checked for its shape and size only, and neither it nor its value is
 # kept.
 _HEADER = frozenset({"delta_version", "commit", "base", "features"})
-_READ = _HEADER | {"files", "deleted_files"}
+_PATH_LISTS = frozenset({"deleted_files", "skipped_files"})
+_READ = _HEADER | {"files"} | _PATH_LISTS
 # each header field as `ScipDelta` checks it, so a value past its cap is refused as it
 # is read, not held while the entries are parsed
 _HEADER_FIELDS: dict[str, TypeAdapter[Any]] = {
-    key: TypeAdapter(Annotated[ScipDelta.model_fields[key].annotation, ScipDelta.model_fields[key]])
-    for key in _HEADER
+    key: TypeAdapter(ScipDelta.model_fields[key].rebuild_annotation()) for key in _HEADER
 }
 
 
@@ -349,11 +350,13 @@ def _header_value(key: str, value: Any) -> Any:
         raise ValueError(f"delta invalid: {key!r}") from None
 
 
-def _deleted_path(value: Any) -> str:
+def _listed_path(value: Any, key: str) -> str:
+    """One path of `deleted_files` or `skipped_files`."""
+    what = key.removesuffix("_files")
     if not isinstance(value, str):
-        raise ValueError("delta invalid: a deleted path is not a string")
+        raise ValueError(f"delta invalid: a {what} path is not a string")
     if len(value.encode()) > PATH_BYTES:
-        raise ValueError(f"delta invalid: a deleted path is over {PATH_BYTES} bytes")
+        raise ValueError(f"delta invalid: a {what} path is over {PATH_BYTES} bytes")
     return value
 
 
@@ -362,9 +365,9 @@ def _deleted(paths: list[str]) -> list[ScipFile]:
 
 
 def _skip(values: _Values, key: str) -> None:
-    """Read past a top-level value: the deleted paths one at a time, as `open_delta`
-    reads them, any other value whole."""
-    if key == "deleted_files":
+    """Read past a top-level value: a path list one path at a time, as `open_delta`
+    reads it, any other value whole."""
+    if key in _PATH_LISTS:
         for _ in _array(values):
             values.span()
     else:
@@ -379,10 +382,10 @@ def _count(path: Path, fd: int, stamp: _Stamp, max_nodes: int) -> None:
     while data := os.read(fd, _CHUNK):
         read += len(data)
         if read > stamp.size:  # still being written: never read past what was opened
-            raise FileRefused(f"{path} changed while it was read")
+            raise changed_while_read(path)
         nodes += sum(data.count(b) for b in _COUNTED)
     if read != stamp.size:
-        raise FileRefused(f"{path} changed while it was read")
+        raise changed_while_read(path)
     if nodes > max_nodes:
         raise FileRefused(
             f"{path} holds {nodes} `{{`/`[`/`,` bytes; max {max_nodes} (code_scip_delta_max_nodes)"
@@ -391,11 +394,12 @@ def _count(path: Path, fd: int, stamp: _Stamp, max_nodes: int) -> None:
 
 @dataclass
 class _Parsed:
-    """What the checking parse keeps: the small header values, the deleted paths, and
-    each entry's path, counted bytes and characters."""
+    """What the checking parse keeps: the small header values, the deleted and skipped
+    paths, and each entry's path, counted bytes and characters."""
 
     header: dict[str, Any] = field(default_factory=dict)
     deleted: list[str] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)
     paths: list[str] = field(default_factory=list)
     nodes: array[int] = field(default_factory=lambda: array("I"))
     chars: array[int] = field(default_factory=lambda: array("Q"))
@@ -410,9 +414,13 @@ def _parse(values: _Values) -> _Parsed:
             if key in seen:
                 raise ValueError(f"delta invalid: {key!r} twice")
             seen.add(key)
-        if key == "deleted_files":
+        if key in _PATH_LISTS:
             # one path at a time: a long list is many small values, not one large one
-            out.deleted = [_deleted_path(values.value()) for _ in _array(values)]
+            listed = [_listed_path(values.value(), key) for _ in _array(values)]
+            if key == "deleted_files":
+                out.deleted = listed
+            else:
+                out.skipped = listed
         elif key == "files":
             for index, _ in enumerate(_array(values)):
                 text, nodes = values.text(index)
@@ -429,21 +437,44 @@ def _parse(values: _Values) -> _Parsed:
     return out
 
 
-def open_delta(path: Path) -> DeltaFile:
-    """The delta a compiler-tier harness wrote, every value parsed once and checked:
-    at most `code_scip_delta_file_max_mb` and `code_scip_delta_max_nodes` in all, no
-    value over `code_scip_delta_round_max_nodes`, every file entry a valid one, one
-    `files` array. Only an absent file raises FileNotFoundError; a link, even a
-    dangling one, is refused. An invalid delta raises a short ValueError."""
-    round_nodes = settings.code_scip_delta_round_max_nodes
-    max_bytes = settings.code_scip_delta_file_max_mb * 1024 * 1024
+class DeltaCaps(NamedTuple):
+    """The caps one open of a delta reads (`delta_caps`)."""
+
+    file_max_mb: int
+    max_nodes: int
+    round_max_nodes: int
+
+
+def delta_caps() -> DeltaCaps:
+    """The delta caps in effect now, read once: they are live settings, so an open and
+    a record of what it read share one snapshot."""
+    return DeltaCaps(
+        settings.code_scip_delta_file_max_mb,
+        settings.code_scip_delta_max_nodes,
+        settings.code_scip_delta_round_max_nodes,
+    )
+
+
+def open_delta(
+    path: Path, caps: DeltaCaps | None = None, *, versions: tuple[int, ...] = DELTA_VERSIONS
+) -> DeltaFile:
+    """The delta a compiler-tier harness wrote, every value parsed once and checked
+    under `caps` (`delta_caps` when none): at most `code_scip_delta_file_max_mb` and
+    `code_scip_delta_max_nodes` in all, no value over `code_scip_delta_round_max_nodes`,
+    every file entry a valid one, one `files` array. Only an absent file raises
+    FileNotFoundError; a link, even a dangling one, is refused. An invalid delta raises
+    a short ValueError. `versions` are the delta versions this reader applies: a reader
+    of a harness that writes another version names it (the JVM converter writes 3)."""
+    caps = caps or delta_caps()
+    round_nodes = caps.round_max_nodes
+    max_bytes = caps.file_max_mb * 1024 * 1024
     fd, stamp = _open(path, max_bytes)
     try:
-        _count(path, fd, stamp, settings.code_scip_delta_max_nodes)
+        _count(path, fd, stamp, caps.max_nodes)
         os.lseek(fd, 0, os.SEEK_SET)
         parsed = _parse(_Values(path, fd, round_nodes, stamp.size))
         if _stamp(os.fstat(fd)) != stamp:  # the parse read what the count counted
-            raise FileRefused(f"{path} changed while it was read")
+            raise changed_while_read(path)
     finally:
         os.close(fd)
     # the header without the entries and deleted paths, which were checked as read
@@ -451,4 +482,6 @@ def open_delta(path: Path) -> DeltaFile:
         checked = ScipDelta.model_validate(parsed.header)
     except ValidationError as e:
         raise ValueError(f"delta invalid: {e.error_count()} error(s)") from None
+    if checked.delta_version not in versions:
+        raise ValueError(f"delta invalid: unsupported delta_version {checked.delta_version}")
     return DeltaFile(path, stamp, checked, parsed, round_nodes=round_nodes, max_bytes=max_bytes)

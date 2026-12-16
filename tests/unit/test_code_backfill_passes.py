@@ -1,8 +1,10 @@
-"""The backfill's second edge pass and dialect folder pass."""
+"""The backfill's second edge pass and dialect folder pass, and the retirement of
+the files its commit does not have."""
 
 from __future__ import annotations
 
 import argparse
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -77,16 +79,28 @@ async def test_reconcile_keeps_a_folder_inherited_dialect_until_the_parse_decide
     # row (0.9) that the parse no longer produces is tombstoned like any facet
     repo = _Repo([_live_dialect(ld.CONF_FOLDER)])
     wrote = await _reconcile_facets(
-        repo, "o", "n", "q.sql", [Facet("statement_kind", "SELECT", 1, 1, 1.0)], "b" * 40
+        repo,
+        "o",
+        "n",
+        "q.sql",
+        [Facet("statement_kind", "SELECT", 1, 1, 1.0)],
+        "b" * 40,
+        table="code_test_facets",
     )
     assert wrote and [r["facet_kind"] for r in repo.inserted[0][1]] == ["statement_kind"]
     repo = _Repo([_live_dialect(ld.CONF_CLEAR)])
-    await _reconcile_facets(repo, "o", "n", "q.sql", [], "b" * 40)
+    await _reconcile_facets(repo, "o", "n", "q.sql", [], "b" * 40, table="code_test_facets")
     assert repo.inserted[0][1][0]["tombstoned_at"] is not None
     # the parse now decides the dialect itself: the folder's row is replaced
     repo = _Repo([_live_dialect(ld.CONF_FOLDER)])
     await _reconcile_facets(
-        repo, "o", "n", "q.sql", [Facet("dialect", "mysql", 0, 1, 0.9)], "b" * 40
+        repo,
+        "o",
+        "n",
+        "q.sql",
+        [Facet("dialect", "mysql", 0, 1, 0.9)],
+        "b" * 40,
+        table="code_test_facets",
     )
     kinds = sorted((r["name"], r["tombstoned_at"] is not None) for r in repo.inserted[0][1])
     assert kinds == [("mysql", False), ("postgres", True)]
@@ -130,3 +144,77 @@ def test_backfill_accepts_the_two_pass_flags() -> None:
     assert args.edges_second_pass is True and args.dialect_folder_pass is True
     plain = parser.parse_args(["code", "backfill"])
     assert plain.edges_second_pass is False and plain.dialect_folder_pass is False
+
+
+@pytest.mark.asyncio
+async def test_a_full_run_is_handed_the_commit_s_whole_listing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from server.cli.code_backfill import _backfill_paths
+    from server.code.app.index import gitrepo
+
+    tree = ["src/a.py", "src/a.h", "docs/guide.md"]
+
+    async def ls_tree(git_dir: str, sha: str) -> list[str]:
+        assert (git_dir, sha) == ("/g", "c" * 40)
+        return list(tree)
+
+    monkeypatch.setattr(gitrepo, "ls_tree", ls_tree)
+    cfg = SimpleNamespace(git_dir="/g", path_prefixes=("src/",))
+    full = argparse.Namespace(limit=0)
+    # the indexed paths are under the prefixes, headers first; the listing is whole
+    assert await _backfill_paths(cfg, full, "c" * 40) == (["src/a.h", "src/a.py"], tree)
+    assert "prefixes leave 1 of 3 files outside the index: docs/ 1" in capsys.readouterr().out
+    # a sample and a repair say nothing about the files they leave out
+    sample = argparse.Namespace(limit=1)
+    assert await _backfill_paths(cfg, sample, "c" * 40) == (["src/a.py"], None)
+    listed = tmp_path / "repair.txt"
+    listed.write_text("src/a.py\ndocs/guide.md\n")
+    repair = argparse.Namespace(limit=0, paths_file=str(listed))
+    assert await _backfill_paths(cfg, repair, "c" * 40) == (["src/a.py"], None)
+
+
+@pytest.mark.asyncio
+async def test_retirement_tombstones_each_live_file_the_listing_lacks(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from server.cli.code_backfill import _retire_gone, index_counters
+    from server.code.app.index import ingest
+
+    class Repo:
+        async def file_identities(self, org: str, ns: str) -> list[tuple[str, str, str]]:
+            assert (org, ns) == ("o", "n")
+            # a row without a blob is judged by its path like any other
+            return [
+                ("src/a.py", "a" * 40, "b1"),
+                ("src/z_gone.py", "a" * 40, "b2"),
+                ("src/failing.py", "a" * 40, ""),
+                ("docs/guide.md", "a" * 40, "b3"),
+            ]
+
+    tombstoned: list[tuple[str, str]] = []
+
+    async def tombstone_file(
+        repo: Any, org: str, ns: str, *, path: str, embedding_model: str
+    ) -> None:
+        assert isinstance(repo, Repo) and (org, ns) == ("o", "n")
+        if path == "src/failing.py":
+            raise ConnectionError("down")
+        tombstoned.append((path, embedding_model))
+
+    monkeypatch.setattr(ingest, "tombstone_file", tombstone_file)
+    run: Any = SimpleNamespace(repo=Repo(), org="o", ns="n", head="c" * 40, model_name="m")
+    counters = index_counters()
+    await _retire_gone(run, ["src/a.py", "docs/guide.md", "src/new.py"], counters)
+    assert tombstoned == [("src/z_gone.py", "m")]
+    # the file whose tombstones failed is an error of the run; the other is retired
+    assert counters == {**index_counters(), "errors": 1, "retired": 1}
+    io = capsys.readouterr()
+    assert io.err == "  ! retire src/failing.py: ConnectionError: down\n"
+    assert io.out == f"retired 1 of 2 indexed files that {'c' * 12} does not have\n"
+    # nothing gone: nothing written, counted or said
+    counters = index_counters()
+    await _retire_gone(
+        run, ["src/a.py", "src/z_gone.py", "src/failing.py", "docs/guide.md"], counters
+    )
+    assert counters == index_counters() and capsys.readouterr().out == ""

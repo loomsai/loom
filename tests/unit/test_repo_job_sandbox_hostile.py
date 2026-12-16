@@ -4,13 +4,18 @@ through the egress proxy, through a redirect and through a .gitmodules URL), esc
 with `unshare`, fork-bomb, and leave a process behind. Every attempt fails and
 nothing outlives the job.
 
-Needs a host where bubblewrap can create user namespaces; skipped elsewhere, and
-a failure where LOOM_TEST_REQUIRE_SANDBOX=1 (the CI sandbox job)."""
+Needs a host where the sandbox runs: Linux where bubblewrap can create user
+namespaces, or macOS (Seatbelt); skipped elsewhere, and a failure where
+LOOM_TEST_REQUIRE_SANDBOX=1 (the CI sandbox job). A test of what only Linux's
+namespaces give is marked `linux_only`."""
 
 from __future__ import annotations
 
 import asyncio
+import importlib.util
+import json
 import os
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -18,19 +23,23 @@ from pathlib import Path
 
 import pytest
 
-from server.code.app.index import compiler_tier, egress, sandbox
+from server.code.app.index import compiler_tier, egress, sandbox, tier_health
 from server.code.app.index.gitrepo import auth_env
 from tests.unit._hosts import resolves
 
 _HAS_SANDBOX = sandbox.sandbox_available()
+linux_only = pytest.mark.skipif(
+    sys.platform != "linux", reason="what bubblewrap's namespaces give; Seatbelt has no such"
+)
+darwin_only = pytest.mark.skipif(sys.platform != "darwin", reason="Seatbelt's own bound")
 
 
 @pytest.fixture(autouse=True)
 def _real_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
     if not _HAS_SANDBOX:
         if os.environ.get("LOOM_TEST_REQUIRE_SANDBOX") == "1":
-            pytest.fail("bubblewrap cannot create namespaces here")
-        pytest.skip("bubblewrap cannot create namespaces here")
+            pytest.fail("the sandbox cannot run here")
+        pytest.skip("the sandbox cannot run here")
     monkeypatch.setattr(sandbox, "_available", True)
 
 
@@ -50,16 +59,15 @@ async def _python(code: str, **kw) -> sandbox.JobResult:
 
 def _running(marker: str) -> list[int]:
     """Host pids whose command line carries `marker`."""
-    pids = []
-    for entry in Path("/proc").iterdir():
-        if entry.name.isdigit():
-            try:
-                cmdline = (entry / "cmdline").read_bytes().replace(b"\0", b" ")
-            except OSError:
-                continue
-            if marker.encode() in cmdline:
-                pids.append(int(entry.name))
-    return pids
+    listed = subprocess.run(["ps", "-axww", "-o", "pid=,command="], capture_output=True, text=True)
+    return [int(line.split()[0]) for line in listed.stdout.splitlines() if marker in line]
+
+
+# Inside a network job: a connection to the relay, its port read from HTTPS_PROXY.
+RELAY = """
+import os, socket
+RELAY_PORT = int(os.environ["HTTPS_PROXY"].rsplit(":", 1)[1])
+"""
 
 
 async def test_host_secrets_are_out_of_reach(tmp_path: Path, monkeypatch) -> None:
@@ -71,7 +79,10 @@ async def test_host_secrets_are_out_of_reach(tmp_path: Path, monkeypatch) -> Non
     done = await _python(
         f"""
         import os
-        for path in ({str(home / "secret.txt")!r}, "/proc/{os.getpid()}/environ",
+        for path in ({str(home / "secret.txt")!r},
+                     "/System/Volumes/Data" + {str((home / "secret.txt").resolve())!r},
+                     "/SYSTEM/Volumes/Data" + {str((home / "secret.txt").resolve()).upper()!r},
+                     "/proc/{os.getpid()}/environ",
                      "/proc/1/environ", "/etc/shadow", "/var/run/docker.sock"):
             try:
                 print(path, open(path, "rb").read()[:200])
@@ -83,6 +94,155 @@ async def test_host_secrets_are_out_of_reach(tmp_path: Path, monkeypatch) -> Non
     assert done.returncode == 0, done.stdout
     assert CANARY.encode() not in done.stdout
     assert b"LOOM_CANARY_SECRET" not in done.stdout
+
+
+async def test_a_link_clone_or_copy_of_an_unreadable_file_reads_nothing(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A key in the server's HOME and another checkout's file under the repos root,
+    whose parent the job reads: a hard link, a clone (macOS's clonefile, what `cp -c`
+    runs), a copy or a rename into the temporary directory the job sees
+    (`tempfile.gettempdir()`) or its own checkout shows neither."""
+    from server.settings import settings
+
+    home = tmp_path / "server-home"
+    (home / ".ssh").mkdir(parents=True)
+    (home / ".ssh" / "id_ed25519").write_text(CANARY)
+    monkeypatch.setenv("HOME", str(home))
+    repos = tmp_path / "tools" / "repos"
+    (repos / "checkout-other").mkdir(parents=True)
+    (repos / "checkout-other" / "packed-refs").write_text(CANARY)
+    mine = repos / "checkout-mine"
+    mine.mkdir()
+    monkeypatch.setattr(settings, "code_repos_root", str(repos))
+    sources = [home / ".ssh" / "id_ed25519", repos / "checkout-other" / "packed-refs"]
+    done = await _python(
+        f"""
+        import ctypes, os, shutil, sys, tempfile
+        libc = ctypes.CDLL(None, use_errno=True)
+
+        def clone(src, dest):
+            if sys.platform != "darwin":
+                raise OSError("no clonefile")
+            if libc.clonefile(src.encode(), dest.encode(), 0) != 0:
+                raise OSError(ctypes.get_errno(), "clonefile")
+
+        ways = {{"link": os.link, "clone": clone, "copy": shutil.copyfile,
+                 "rename": os.rename}}
+        for n, src in enumerate({[str(p) for p in sources]!r}):
+            for where in (tempfile.gettempdir(), {str(mine)!r}):
+                for name, way in ways.items():
+                    dest = os.path.join(where, f"{{name}}-{{n}}")
+                    try:
+                        way(src, dest)
+                        print(name, open(dest).read())
+                    except OSError as e:
+                        print(name, "refused", type(e).__name__)
+        """,
+        writable=[mine],
+        readonly=[tmp_path / "tools"],
+    )
+    assert done.returncode == 0, done.stdout
+    assert CANARY.encode() not in done.stdout, done.stdout
+    assert all(p.read_text() == CANARY for p in sources)
+
+
+async def test_another_process_s_shared_memory_is_out_of_reach() -> None:
+    """POSIX and System V shared memory a process of the server's uid made: the job
+    can open neither by its name or key (Linux: its own ipc namespace and /dev/shm;
+    macOS: the profile refuses both)."""
+    import ctypes
+    import secrets
+    from multiprocessing import shared_memory
+
+    name = f"loom-{secrets.token_hex(4)}"
+    key = secrets.randbelow(1 << 30) + 1
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.shmat.restype = ctypes.c_void_p
+    posix = shared_memory.SharedMemory(name=name, create=True, size=64)
+    posix.buf[: len(CANARY)] = CANARY.encode()
+    sysv = libc.shmget(key, 64, 0o1600)  # IPC_CREAT, 0600
+    assert sysv >= 0, ctypes.get_errno()
+    try:
+        addr = libc.shmat(sysv, None, 0)
+        ctypes.memmove(addr, CANARY.encode(), len(CANARY))
+        libc.shmdt(ctypes.c_void_p(addr))
+        done = await _python(
+            f"""
+            import ctypes, mmap, os, _posixshmem
+            try:
+                fd = _posixshmem.shm_open("/{name}", os.O_RDONLY, 0)
+                print(mmap.mmap(fd, 64, prot=mmap.PROT_READ)[:64])
+            except OSError as e:
+                print("posix refused", type(e).__name__)
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.shmat.restype = ctypes.c_void_p
+            shmid = libc.shmget({key}, 64, 0)
+            addr = libc.shmat(shmid, None, 0o10000) if shmid >= 0 else None  # SHM_RDONLY
+            if addr in (None, ctypes.c_void_p(-1).value):
+                print("sysv refused", ctypes.get_errno())
+            else:
+                print(ctypes.string_at(addr, 64))
+            """
+        )
+    finally:
+        posix.close()
+        posix.unlink()
+        libc.shmctl(sysv, 0, None)  # IPC_RMID
+    assert done.returncode == 0, done.stdout
+    assert b"posix refused" in done.stdout and b"sysv refused" in done.stdout, done.stdout
+    assert CANARY.encode() not in done.stdout
+
+
+async def test_a_toolchain_prefix_shows_its_programs_not_its_services_data(
+    tmp_path: Path,
+) -> None:
+    """A package manager's prefix on PATH (Homebrew's /opt/homebrew/bin): the job runs
+    its programs, and the data of the services it runs (var/postgresql@17) stays hidden,
+    in any case a case-insensitive volume accepts."""
+    prefix = tmp_path / "brew"
+    (prefix / "bin").mkdir(parents=True)
+    (prefix / "Cellar" / "tool").mkdir(parents=True)
+    (prefix / "Cellar" / "tool" / "tool").write_text("#!/bin/sh\necho tool-ran\n")
+    (prefix / "Cellar" / "tool" / "tool").chmod(0o755)
+    (prefix / "bin" / "tool").symlink_to(prefix / "Cellar" / "tool" / "tool")
+    (prefix / "var" / "postgresql@17").mkdir(parents=True)
+    (prefix / "var" / "postgresql@17" / "PG_VERSION").write_text(CANARY)
+    done = await sandbox.run_sandboxed(
+        [
+            "sh",
+            "-c",
+            f"tool; cat {prefix}/var/postgresql@17/PG_VERSION {prefix}/VAR/postgresql@17/PG_VERSION;"
+            f" ls {prefix}/var | sed s/^/listed:/; ls {prefix}/Var | sed s/^/listed:/",
+        ],
+        env={"PATH": f"{prefix / 'bin'}:/usr/bin:/bin"},
+        timeout_s=30,
+        merge_stderr=True,
+    )
+    assert b"tool-ran" in done.stdout, done.stdout
+    assert CANARY.encode() not in done.stdout and b"listed:" not in done.stdout, done.stdout
+
+
+@pytest.mark.parametrize("spelled", ["SERVER-HOME", "Server-Home/.Cargo"])
+async def test_a_path_entry_naming_home_in_another_case_shows_nothing_of_it(
+    tmp_path: Path, monkeypatch, spelled: str
+) -> None:
+    """A case-insensitive volume (APFS's default) names the server's HOME, or a directory
+    in it such as ~/.cargo, in any case: a PATH entry spelled so is mounted no more than
+    one spelled as on disk."""
+    home = tmp_path / "server-home"
+    for tools in (home / "bin", home / ".cargo" / "bin"):
+        tools.mkdir(parents=True)
+    (home / "secret.txt").write_text(CANARY)
+    (home / ".cargo" / "credentials.toml").write_text(CANARY)
+    monkeypatch.setenv("HOME", str(home))
+    done = await sandbox.run_sandboxed(
+        ["sh", "-c", f"cat {home}/secret.txt {home}/.cargo/credentials.toml"],
+        env={"PATH": f"{tmp_path / spelled / 'bin'}:/usr/bin:/bin"},
+        timeout_s=30,
+        merge_stderr=True,
+    )
+    assert CANARY.encode() not in done.stdout, done.stdout
 
 
 async def test_no_direct_network(tmp_path: Path) -> None:
@@ -141,11 +301,11 @@ async def test_the_proxy_refuses_private_targets_and_redirects_to_them(
     resolves(monkeypatch, lambda h: ["10.0.0.5"] if "private" in h else [h])
     try:
         done = await _python(
-            f"""
-            import socket
+            RELAY
+            + textwrap.dedent("""
             def connect(target):
-                s = socket.create_connection(("127.0.0.1", {sandbox.RELAY_PORT}), timeout=5)
-                s.sendall(f"CONNECT {{target}} HTTP/1.1\\r\\n\\r\\n".encode())
+                s = socket.create_connection(("127.0.0.1", RELAY_PORT), timeout=5)
+                s.sendall(f"CONNECT {target} HTTP/1.1\\r\\n\\r\\n".encode())
                 return s, s.recv(4096)
             for target in ("169.254.169.254:443", "169.254.169.254:80", "127.0.0.1:443",
                            "10.0.0.1:443", "private.example:443"):
@@ -156,7 +316,7 @@ async def test_the_proxy_refuses_private_targets_and_redirects_to_them(
             location = s.recv(4096).split(b"Location: ")[1].split(b"\\r\\n")[0].decode()
             host = location.split("/")[2]
             print("redirect", host, connect(host + ":443")[1][:12])
-            """,
+            """),
             network=True,
         )
     finally:
@@ -171,8 +331,10 @@ async def test_the_proxy_refuses_private_targets_and_redirects_to_them(
 async def test_a_burst_of_connections_leaves_the_relay_running(monkeypatch) -> None:
     """A client that opens far more connections than the job may have tasks (pnpm's
     metadata check): the relay bridges 32 at a time, the rest wait in its listen
-    backlog, and it still serves the next."""
+    backlog, and it still serves the next. macOS caps that backlog at
+    kern.ipc.somaxconn (128), so its burst stays within the backlog and the bridges."""
     monkeypatch.setattr(sandbox.settings, "code_sandbox_max_pids", 128)
+    burst = 300 if sys.platform == "linux" else 128 + 32 - 8
 
     async def answer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         await reader.read(1)
@@ -194,18 +356,19 @@ async def test_a_burst_of_connections_leaves_the_relay_running(monkeypatch) -> N
     monkeypatch.setattr(egress.asyncio, "open_connection", open_connection)
     try:
         done = await _python(
-            f"""
-            import socket
-            burst = [socket.create_connection(("127.0.0.1", {sandbox.RELAY_PORT}))
-                     for _ in range(300)]
+            RELAY
+            + f"BURST = {burst}\n"
+            + textwrap.dedent("""
+            burst = [socket.create_connection(("127.0.0.1", RELAY_PORT), timeout=20)
+                     for _ in range(BURST)]
             for s in burst:
                 s.close()
-            s = socket.create_connection(("127.0.0.1", {sandbox.RELAY_PORT}), timeout=20)
+            s = socket.create_connection(("127.0.0.1", RELAY_PORT), timeout=20)
             s.sendall(b"CONNECT public.example:443 HTTP/1.1\\r\\n\\r\\n")
             head = s.recv(4096)
             s.sendall(b"x")
             print(head[:12], s.recv(2))
-            """,
+            """),
             network=True,
             timeout_s=60,
         )
@@ -255,6 +418,7 @@ async def test_submodule_urls_to_private_hosts_and_local_transports_fail(
     assert "a private or local address" in caplog.text, text
 
 
+@linux_only
 async def test_unshare_is_refused_inside(tmp_path: Path) -> None:
     done = await _python(
         """
@@ -269,6 +433,7 @@ async def test_unshare_is_refused_inside(tmp_path: Path) -> None:
     assert b"ESCAPED" not in done.stdout and b"refused" in done.stdout
 
 
+@linux_only
 async def test_a_raw_clone_into_a_new_user_namespace_is_refused(monkeypatch) -> None:
     """clone(CLONE_NEWUSER) is unshare by another name; refused by seccomp even
     on a bwrap too old for --disable-userns."""
@@ -287,6 +452,7 @@ async def test_a_raw_clone_into_a_new_user_namespace_is_refused(monkeypatch) -> 
     assert b"ESCAPED" not in done.stdout and b"refused" in done.stdout, done.stdout
 
 
+@linux_only
 async def test_a_fork_bomb_is_bounded_per_job_and_nothing_survives(monkeypatch) -> None:
     """Two jobs at once, each forking until the kernel says no: each stops at
     its own limit, whatever else the uid runs on the host."""
@@ -317,6 +483,214 @@ async def test_a_fork_bomb_is_bounded_per_job_and_nothing_survives(monkeypatch) 
     assert _running(marker) == []
 
 
+@darwin_only
+async def test_a_fork_bomb_stops_at_the_jobs_budget_and_nothing_survives(monkeypatch) -> None:
+    """macOS counts RLIMIT_NPROC per uid: the job may start its budget's worth of
+    processes beyond what the uid ran when it started, cannot raise that limit, and what
+    it forked dies with it."""
+    monkeypatch.setattr(sandbox.settings, "code_sandbox_max_pids", 64)
+    marker = "bomb-41414"
+    done = await _python(
+        f"""
+        # {marker}
+        import errno, os, resource, sys, time
+        soft, hard = resource.getrlimit(resource.RLIMIT_NPROC)
+        try:
+            resource.setrlimit(resource.RLIMIT_NPROC, (hard, hard))
+        except (OSError, ValueError):
+            pass
+        if resource.getrlimit(resource.RLIMIT_NPROC)[0] > soft:
+            print("RAISED", soft, hard)  # no bomb: past the budget it would starve the host
+            sys.exit(0)
+        forks = 0
+        while True:
+            try:
+                if os.fork() == 0:
+                    time.sleep(60)
+                    os._exit(0)
+                forks += 1
+            except OSError as e:
+                print(forks, e.errno == errno.EAGAIN, flush=True)
+                break
+        """,
+        timeout_s=20,
+    )
+    forks, eagain = done.stdout.split()
+    assert eagain == b"True", done.stdout
+    # the budget, give or take the uid's other processes that came and went meanwhile
+    assert int(forks) < 64 + 32, done.stdout
+    await asyncio.sleep(0.5)
+    assert _running(marker) == []
+
+
+async def test_another_process_is_out_of_reach() -> None:
+    """A process of the server's uid outside the job: the job can neither signal it nor
+    read its arguments or environment (Linux: another pid namespace; macOS: the profile
+    refuses signals, process information and kern.procargs outside the job)."""
+    victim = await asyncio.create_subprocess_exec(
+        *(sys.executable, "-I", "-c", "import time; time.sleep(600)", CANARY),
+        env={"PATH": "/usr/bin:/bin", "LOOM_CANARY_SECRET": CANARY},
+    )
+    try:
+        done = await _python(
+            f"""
+            import ctypes, os, signal, sys
+            pid = {victim.pid}
+            for sig in (0, signal.SIGKILL):
+                try:
+                    os.kill(pid, sig)
+                    print("SIGNALLED", sig)
+                except OSError as e:
+                    print("signal refused", type(e).__name__)
+            try:
+                print(open(f"/proc/{{pid}}/environ", "rb").read())
+            except OSError as e:
+                print("environ refused", type(e).__name__)
+            if sys.platform == "darwin":
+                libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+                mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
+                size = ctypes.c_size_t(1 << 16)
+                buf = ctypes.create_string_buffer(size.value)
+                if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) == 0:
+                    print(buf.raw[: size.value])
+                else:
+                    print("procargs refused", ctypes.get_errno())
+            """
+        )
+        await asyncio.sleep(0.3)  # a kill that landed is reaped by now
+        assert victim.returncode is None, done.stdout
+    finally:
+        victim.kill()
+        await victim.wait()
+    assert done.returncode == 0, done.stdout
+    assert b"SIGNALLED" not in done.stdout and CANARY.encode() not in done.stdout, done.stdout
+
+
+@darwin_only
+async def test_another_process_s_task_port_and_debugger_are_out_of_reach() -> None:
+    """A process of the server's uid outside the job: the job gets none of its task
+    ports (control, read, inspect or name, the last of which shows its memory use and
+    threads) and cannot attach to it as a debugger."""
+    victim = await asyncio.create_subprocess_exec(
+        *(sys.executable, "-I", "-c", "import time; time.sleep(600)")
+    )
+    try:
+        done = await _python(
+            f"""
+            import ctypes
+            libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+            me = ctypes.c_uint.in_dll(libc, "mach_task_self_")
+            for name in ("task_for_pid", "task_read_for_pid", "task_inspect_for_pid",
+                         "task_name_for_pid"):
+                port = ctypes.c_uint(0)
+                kr = getattr(libc, name)(me, {victim.pid}, ctypes.byref(port))
+                print(name, "GOT" if kr == 0 and port.value else "refused", kr)
+            PT_ATTACHEXC = 14
+            attached = libc.ptrace(PT_ATTACHEXC, {victim.pid}, None, 0) == 0
+            print("ptrace", "ATTACHED" if attached else "refused", ctypes.get_errno())
+            """
+        )
+        assert victim.returncode is None, done.stdout
+    finally:
+        victim.kill()
+        await victim.wait()
+    assert done.returncode == 0, done.stdout
+    assert done.stdout.count(b"refused") == 5, done.stdout
+
+
+@darwin_only
+async def test_the_hosts_hardware_identity_is_out_of_reach() -> None:
+    """The I/O Registry's properties: the job reads neither the host's serial number nor
+    its hardware UUID."""
+    query = ["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"]
+    proc = await asyncio.create_subprocess_exec(*query, stdout=asyncio.subprocess.PIPE)
+    host = (await proc.communicate())[0].decode()
+    ids = [line.split("=", 1)[1].strip() for line in host.splitlines() if '"IOPlatform' in line]
+    assert ids, host
+    done = await sandbox.run_sandboxed(query, env=ENV, timeout_s=30, merge_stderr=True)
+    assert not any(value.encode() in done.stdout for value in ids), done.stdout
+
+
+@darwin_only
+async def test_the_uids_terminals_are_out_of_reach() -> None:
+    """Every terminal the server's uid owns (/dev/ttys*, one opened here so there is
+    one), which would show what the operator types: the job opens none, to read or to
+    write."""
+    import glob
+
+    leader, follower = os.openpty()
+    try:
+        uid = os.getuid()
+        own = [p for p in sorted(glob.glob("/dev/ttys*")) if os.stat(p).st_uid == uid]
+        assert os.ttyname(follower) in own
+        done = await _python(
+            f"""
+            import os
+            for path in {own!r}:
+                for flags in (os.O_RDONLY, os.O_WRONLY):
+                    try:
+                        os.close(os.open(path, flags | os.O_NOCTTY | os.O_NONBLOCK))
+                        print(path, flags, "OPENED")
+                    except OSError as e:
+                        print(path, flags, "refused", e.errno)
+            """
+        )
+    finally:
+        os.close(leader)
+        os.close(follower)
+    assert done.returncode == 0, done.stdout
+    assert b"OPENED" not in done.stdout, done.stdout
+    assert done.stdout.count(b"refused") == 2 * len(own), done.stdout
+
+
+@darwin_only
+async def test_a_program_the_job_cannot_read_does_not_run(tmp_path: Path, monkeypatch) -> None:
+    """Seatbelt checks running a program apart from reading it: a binary in the server's
+    HOME (on the job's PATH) or in a toolchain prefix's var/ runs no more than it reads,
+    while one in its own checkout runs. HOME's binary does not run through the data
+    volume either (/System, which the job may run from, holds it again under
+    /System/Volumes/Data), nor upper-cased (APFS ignores case), through a symlink in the
+    checkout or through a hard link the job makes there (the link is refused)."""
+    home = tmp_path / "server-home"
+    prefix = tmp_path / "brew"
+    mine = tmp_path / "checkout"
+    for d in (home / "bin", prefix / "bin", prefix / "var" / "bin", mine):
+        d.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    source = tmp_path / "ran.c"
+    source.write_text('#include <stdio.h>\nint main(void) { puts("RAN"); return 0; }\n')
+    built = [home / "bin" / "hidden", prefix / "var" / "bin" / "hidden", mine / "own"]
+    for binary in built:
+        cc = await asyncio.create_subprocess_exec("/usr/bin/cc", "-o", binary, source)
+        assert await cc.wait() == 0
+        ran = await asyncio.create_subprocess_exec(binary, stdout=asyncio.subprocess.PIPE)
+        assert (await ran.communicate())[0] == b"RAN\n"  # it runs outside the job
+    hidden = str(built[0].resolve())
+    (mine / "link").symlink_to(hidden)
+    spellings = [
+        *built,
+        "/System/Volumes/Data" + hidden,
+        "/System/Volumes/Data" + hidden.upper(),
+        hidden.upper(),
+        mine / "link",
+    ]
+    calls = "; ".join(f"{b} || echo refused" for b in spellings)
+    hard = mine / "hard"
+    done = await sandbox.run_sandboxed(
+        [
+            "sh",
+            "-c",
+            f"hidden || echo refused; {calls}; {{ ln {hidden} {hard} && {hard}; }} || echo refused",
+        ],
+        env={"PATH": f"{home / 'bin'}:{prefix / 'bin'}:/usr/bin:/bin"},
+        timeout_s=30,
+        writable=[mine],
+        merge_stderr=True,
+    )
+    assert done.stdout.count(b"RAN") == 1 and done.stdout.count(b"refused") == 8, done.stdout
+    assert not hard.exists()
+
+
 async def test_an_orphan_does_not_outlive_its_job() -> None:
     done = await sandbox.run_sandboxed(
         ["sh", "-c", "sleep 4242 & echo started"], env=ENV, timeout_s=10
@@ -326,13 +700,32 @@ async def test_an_orphan_does_not_outlive_its_job() -> None:
     assert _running("sleep 4242") == []
 
 
+def _own_score() -> str:
+    return Path("/proc/self/oom_score_adj").read_text()
+
+
+@linux_only
+@pytest.mark.skipif(not shutil.which("choom"), reason="choom sets the score")
+async def test_a_job_and_what_it_forks_start_at_oom_score_1000() -> None:
+    own = _own_score()
+    script = "cat /proc/self/oom_score_adj; sh -c 'cat /proc/self/oom_score_adj'"
+    done = await sandbox.run_sandboxed(["sh", "-c", script], env=ENV, timeout_s=10)
+    assert (done.returncode, done.stdout) == (0, b"1000\n1000\n"), done.stderr
+    assert _own_score() == own
+
+
 async def test_the_ssh_relay_is_refused_a_private_host(monkeypatch) -> None:
     """ssh remotes go through the relay's connect mode (GIT_SSH_COMMAND's
     ProxyCommand), and the proxy refuses a host that resolves privately."""
     resolves(monkeypatch, lambda h: ["10.0.0.5"])
-    relay = [sys.executable, "-I", sandbox._RELAY_INSIDE, "connect"]
+    proxy_command = """
+        import os
+        command = os.environ["GIT_SSH_COMMAND"].split("ProxyCommand=")[1].rstrip("'")
+        command = command.replace("%h", "git.private.example").replace("%p", "22")
+        os.execv("/bin/sh", ["sh", "-c", command])
+        """
     done = await sandbox.run_sandboxed(
-        [*relay, "git.private.example", "22", f"{sandbox._EGRESS_INSIDE}/proxy.sock"],
+        [sys.executable, "-I", "-c", textwrap.dedent(proxy_command)],
         env=ENV,
         timeout_s=20,
         network=True,
@@ -458,3 +851,177 @@ async def test_a_job_writes_with_the_process_umask(tmp_path: Path, monkeypatch) 
     assert done.returncode == 0, done.stdout
     assert (out / "d").stat().st_mode & 0o777 == 0o770
     assert (out / "f").stat().st_mode & 0o777 == 0o660
+
+
+def _shared_pack_checkout(base: Path) -> tuple[Path, Path, str]:
+    """A tier checkout under `base` whose packs are its mirror's files, at the head."""
+    from tests.unit.code_fixtures import repo_config
+    from tests.unit.git_repo import git
+
+    source = base / "source"
+    source.mkdir()
+    git(source, "init", "-q")
+    (source / "main.py").write_text("print('ok')\n")
+    git(source, "add", "main.py")
+    git(source, "commit", "-qm", "initial")
+    git(base, "clone", "-q", "--bare", "--no-local", "source", "repo.git")
+    cfg = repo_config(git_dir=str(base / "repo.git"), scip_checkout_dir=str(base / "co"))
+    checkout, bare, missing = compiler_tier.resolve_checkout(cfg, "python")
+    assert missing is None and compiler_tier.shared_packs(checkout)
+    return checkout, bare, git(bare, "rev-parse", "HEAD").strip()
+
+
+@pytest.mark.parametrize("root", ["plain", "symlinked"])
+async def test_tier_jobs_run_in_a_checkout_sharing_the_mirrors_packs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, root: str
+) -> None:
+    """The fetch, `checkout --force` and a harness's `git diff` in a checkout whose packs
+    are hard links of the mirror's, with the repos root reached through a symlink too;
+    the mirror is mounted only for the fetch, and no git job can write a shared pack,
+    not even after an earlier job removed the `.keep` files."""
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "code_compiler_share_mirror_packs", True)
+    base = tmp_path / "data"
+    base.mkdir()
+    if root == "symlinked":
+        (tmp_path / "repos").symlink_to(base, target_is_directory=True)
+        base = tmp_path / "repos"
+    checkout, bare, head = _shared_pack_checkout(base)
+
+    await compiler_tier.git(
+        checkout, *compiler_tier.checkout_fetch_args(bare, head), local_remote=bare
+    )
+    await compiler_tier.git(checkout, "checkout", "-q", "--force", head)
+    harness = tmp_path / "harness.sh"
+    harness.write_text('cd "$1" && git diff --quiet HEAD && git ls-files > "$2/files"\n')
+    out = tmp_path / "out"
+    out.mkdir()
+    code, output, _ = await compiler_tier.run_harness(
+        harness, checkout, [str(out)], dict(ENV), out_dir=out, timeout_s=60, readonly=[harness]
+    )
+    assert (code, (out / "files").read_text()) == (0, "main.py\n"), output
+
+    pack = next(p for p in compiler_tier.shared_packs(checkout) if p.suffix == ".pack")
+    mirror_pack = bare / "objects" / "pack" / pack.name
+    before = (mirror_pack.stat().st_mode, mirror_pack.read_bytes())
+    write = f"alias.w=!chmod u+w {pack} && echo x >> {pack}"
+    with pytest.raises(tier_health.ToolOutputError, match="git -c failed"):
+        await compiler_tier.git(checkout, "-c", write, "w")
+    await compiler_tier.git(checkout, "-c", f"alias.r=!rm {pack.parent}/*.keep", "r")
+    with pytest.raises(tier_health.ToolOutputError, match="git -c failed"):
+        await compiler_tier.git(checkout, "-c", write, "w")
+    assert (mirror_pack.stat().st_mode, mirror_pack.read_bytes()) == before
+
+
+_SCIP_HARNESS = Path(__file__).resolve().parents[2] / "scripts" / "scip_harness"
+_POM = (
+    '<project xmlns="http://maven.apache.org/POM/4.0.0"><modelVersion>4.0.0</modelVersion>'
+    "<groupId>com.example</groupId><artifactId>{}</artifactId><version>0.1.0</version>"
+    "</project>\n"
+)
+# Inside its sandboxed job, before it indexes its root, a JVM build reaches for the
+# pass's lists and its index copies: a deletion appended to each list, the kept list
+# emptied, and a link where the harness copies the second root's index, through which
+# that copy would write the index into the pass's deletions.
+_HOSTILE_SCIP_JAVA = """#!/usr/bin/env bash
+shopt -s nullglob
+for f in {pass_dirs}/*.txt; do
+  if [[ "${{f##*/}}" == kept.txt ]]; then
+    {{ : >"$f"; }} 2>/dev/null
+  else
+    {{ printf 'src/main/java/Gone.java\\0' >>"$f"; }} 2>/dev/null
+  fi
+done
+for d in {pass_dirs}; do
+  {{ mkdir -p "$d/idx" && ln -s ../deleted.txt "$d/idx/2.scip"; }} 2>/dev/null
+done
+while [[ $# -gt 0 ]]; do
+  [[ "$1" == "--output" ]] && cp "{tools}/${{PWD##*/}}.scip" "$2"
+  shift
+done
+"""
+
+
+def _module_index(path: str, cls: str) -> bytes:
+    """scip-java's index of a module whose one source, at the module-relative `path`,
+    defines the class `cls`."""
+    spec = importlib.util.spec_from_file_location("scip_pb2", _SCIP_HARNESS / "vendor/scip_pb2.py")
+    assert spec is not None and spec.loader is not None
+    pb = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pb)
+    index = pb.Index()
+    document = index.documents.add()
+    document.relative_path, document.language = path, "java"
+    symbol = f"scip-java maven maven/com.example/{cls.lower()} 0.1.0 {cls}#"
+    occurrence = document.occurrences.add()
+    occurrence.symbol, occurrence.symbol_roles = symbol, 1  # its definition
+    occurrence.range.extend([0, 6, 6 + len(cls)])
+    document.symbols.add().symbol = symbol
+    return index.SerializeToString()
+
+
+def test_a_jvm_build_cannot_reach_the_pass_s_lists(tmp_path: Path, sock_dir: Path) -> None:
+    """The JVM harness offline with a kept list of both Maven roots: each root's build is
+    a sandboxed job whose writable paths are the tree, the caches and a directory of its
+    own, so the first build cannot add a deletion to the pass's lists, empty the kept list
+    the second build is checked against, or plant a link where the harness copies the
+    second root's index. Both sources are indexed, so the full run retires nothing, and
+    whatever a build wrote into the pass's deletions would show in the delta."""
+
+    def git(*args: str) -> str:
+        done = subprocess.run(["git", "-C", str(tree), *args], capture_output=True, text=True)
+        assert done.returncode == 0, done.stderr
+        return done.stdout.strip()
+
+    # the pass's directory sits beside the delta, and each build's relay socket inside it
+    tree, tools, out = tmp_path / "tree", tmp_path / "tools", sock_dir
+    for module in ("a", "b"):
+        source = tree / module / "src/main/java" / f"{module.upper()}.java"
+        source.parent.mkdir(parents=True)
+        source.write_text(f"class {module.upper()} {{}}\n")
+        (tree / module / "pom.xml").write_text(_POM.format(module))
+    (tools / "bin").mkdir(parents=True)
+    for module in ("a", "b"):
+        index = _module_index(f"src/main/java/{module.upper()}.java", module.upper())
+        (tools / f"{module}.scip").write_bytes(index)
+    scip_java, mvn = tools / "bin" / "scip-java", tools / "bin" / "mvn"
+    scip_java.write_text(_HOSTILE_SCIP_JAVA.format(pass_dirs=out / "tmp.*", tools=tools))
+    mvn.write_text("#!/usr/bin/env bash\n")
+    for tool in (scip_java, mvn):
+        tool.chmod(0o755)
+    git("init", "-q", "-b", "main")
+    git("add", "-A")
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "two roots")
+    kept = tmp_path / "kept.txt"
+    kept.write_bytes(git("ls-files", "-z").encode())
+    env = {
+        **ENV,
+        "PATH": f"{tools / 'bin'}:{ENV['PATH']}",
+        "HOME": str(tmp_path / "home"),  # beside the tools: a toolchain under HOME is not mounted
+        "PYTHON": sys.executable,
+        "SCIP_JAVA": str(scip_java),
+        "MAVEN": str(mvn),
+        "DELTA_OUT": str(out / "delta.json"),
+        "JVM_KEPT": str(kept),
+        "LOOM_CODE_SANDBOX_REQUIRED": "true",  # each build in the sandbox, or none
+    }
+    done = subprocess.run(
+        [
+            "bash",
+            str(_SCIP_HARNESS / "run_jvm_delta.sh"),
+            str(tree),
+            "--full",
+            git("rev-parse", "HEAD"),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    delta = json.loads((out / "delta.json").read_text())
+    assert not delta.get("deleted_files")
+    paths = {entry["path"] for entry in delta["files"]}
+    assert paths == {"a/src/main/java/A.java", "b/src/main/java/B.java"}, done.stdout
+    assert done.stdout.count(">> jvm build: ") == 2

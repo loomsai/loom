@@ -21,8 +21,9 @@ explicit.
 
 `refuses_retirement` and `refuses_cross_key_retirement` are the predicates every
 automatic retirement re-reads its row with. `refuses_retirement` also keeps a
-definition's namespace-wide row, and `refuses_cross_key_retirement` any definition: a
-definition's key is its identity.
+definition's namespace-wide row, and `refuses_cross_key_retirement` any row judged alone
+(`memory_types.judged_alone`): a definition, requirement, hypothesis or experiment, whose
+key is its identity.
 """
 
 from __future__ import annotations
@@ -34,7 +35,7 @@ from fastapi import HTTPException
 
 from server.core.datetimes import naive_utc_now as _now
 from server.core.datetimes import to_naive_utc as _naive
-from server.memory.domain.memory_types import is_definition, is_namespace_definition
+from server.memory.domain.memory_types import is_namespace_definition, judged_alone
 
 LockAction = Literal["value", "expire", "delete"]
 
@@ -67,10 +68,10 @@ def refuses_retirement(row: Any) -> bool:
 
 def refuses_cross_key_retirement(row: Any) -> bool:
     """A row a retirement judged against another key may not take: one
-    `refuses_retirement` refuses, or any definition, whose key is its identity. The
-    retiring path reads it again, so a row rewritten as a definition since its peer read
-    is left too."""
-    return refuses_retirement(row) or is_definition(row)
+    `refuses_retirement` refuses, or any row judged alone (a definition, requirement,
+    hypothesis or experiment), whose key is its identity. The retiring path reads it again,
+    so a row retyped as one since its peer read is left too."""
+    return refuses_retirement(row) or judged_alone(row)
 
 
 def is_stricter_or_equal(new_mode: str, old_mode: str) -> bool:

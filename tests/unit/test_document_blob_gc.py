@@ -77,6 +77,7 @@ def test_the_sweep_runs_on_its_own_switch_and_cadence(monkeypatch: pytest.Monkey
     meta = registry.worker_meta()["document_blob_gc"]
     assert meta == {
         "enabled": settings.document_blob_gc_enabled,
+        "outside_mode": None,  # it runs in every mode
         "interval_seconds": 1234,
         "idle_interval_seconds": None,  # the sweep has no idle cadence
     }

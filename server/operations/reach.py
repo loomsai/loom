@@ -16,7 +16,8 @@ of reach kinds:
                  (``dev/``, ``scripts/``) calls it, directly or through an
                  SDK method.
 ``plugin_hook``  an integration names it: the Claude Code plugin hooks, the
-                 gateway and shim integrations (``integrations/``).
+                 gateway and shim integrations (``integrations/``, a plugin's
+                 ``evals`` aside: a stand-in reply calls nothing).
 ``dashboard``    the dashboard posts it: a quoted ``"/v1/<op>"`` call site in
                  ``frontend/src`` (tests and test helpers aside). An op without
                  it is in ``server.operations.dashboard``: ``NOT_IN_DASHBOARD``

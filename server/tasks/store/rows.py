@@ -92,6 +92,11 @@ class TaskRow(TypedDict, total=False):
     updated_at: datetime
     version: int
     is_deleted: int
+    # A question's asking run and person, computed by ClickHouse from the brief: read
+    # through TASK_READ_FIELDS and the question statements, never written.
+    q_run_namespace: str
+    q_run_id: str
+    q_addressed_to: str
 
 
 class TaskEventRow(TypedDict):
@@ -162,13 +167,54 @@ class SweepCandidates(TypedDict):
 
 
 class InboxCountRow(TypedDict):
-    """Tasks per (inbox, status, blocked_on) and the oldest one's age."""
+    """Tasks per (inbox, status, blocked_on, for_me) and the oldest one's age."""
 
     inbox: str
     status: str
     blocked_on: str
+    for_me: int
     n: int
     oldest: datetime
+
+
+class QuestionCountRow(TypedDict):
+    """Open questions per (namespace, inbox, for_me) and the oldest one's age."""
+
+    namespace: str
+    inbox: str
+    for_me: int
+    n: int
+    oldest: datetime
+
+
+class OpenQuestionRow(TypedDict):
+    """An open question as the namespace worklist lists it: no title, no brief."""
+
+    task_id: str | UUID
+    inbox: str
+    from_agent: str
+    addressed: str
+    created_at: datetime
+
+
+class OpenCountRow(TypedDict):
+    """The open questions one run asked that wait in one namespace: how many, when the
+    oldest was asked, and that question's id and inbox."""
+
+    run_ns: str
+    rid: str
+    namespace: str
+    n: int
+    oldest: datetime
+    oldest_q: tuple[str, str]
+
+
+class TaskWaitRow(TypedDict):
+    """A task blocked on a person, and when it last changed."""
+
+    inbox: str
+    tid: str
+    updated_at: datetime
 
 
 class ServiceAccountRow(TypedDict):
@@ -243,5 +289,104 @@ class RunLedgerRow(TypedDict, total=False):
     graded_at: datetime | None
     budget_usd: float
     budget_seconds: int
-    # Set only by a session run's first begin; every other write takes the server's clock.
+    # The version named beside each key of `memories_used`; empty when none was named.
+    used_versions: list[int]
+    # The change summary as JSON (`done`, `dropped`); '' when the run has none.
+    summary: str
+    # The requirements run.begin was given, as a JSON list of `{id, text}`.
+    requirements: str
+    # Present when the writer sets it (a session run's first begin from its start, the
+    # idle close and a session brief's summary fill from the row each read, the curator's
+    # rows from `PASS_VERSION_BASE`) or the row was read with it
+    # (`fetch_run(versioned=True)`, the idle sweep's picks). Every other write takes the
+    # server's clock.
     version: int
+
+
+class RunStateRow(TypedDict, total=False):
+    """One ``loom.run_state`` version (``RUN_STATE_COLUMNS``). Not total: a write builds
+    it from a stored row, a seed or a begin, and `insert_state` refuses one without
+    ``version``."""
+
+    org: str
+    namespace: str
+    agent: str
+    user_id: str
+    session_id: str
+    run_id: str
+    actor: str
+    source_class: str
+    client: str
+    repo_id: str
+    repo_name: str
+    branch: str
+    head_sha: str
+    base_commit: str
+    task_id: str
+    task_inbox: str
+    status: str
+    closed_at: datetime | None
+    presence: str
+    turn_open: bool | None
+    turn_changed_at: datetime | None
+    waiting: str
+    waiting_since: datetime | None
+    signal_seq: int
+    live_signal_at: datetime | None
+    last_activity_at: datetime
+    doing: str
+    last_action: str
+    started_at: datetime
+    updated_at: datetime
+    version: int
+
+
+class RunCheckRow(TypedDict):
+    """One ``loom.run_checks`` version (``RUN_CHECK_COLUMNS``): the run's identity tuple,
+    the writer's ``actor`` and the check it reported."""
+
+    org: str
+    namespace: str
+    agent: str
+    user_id: str
+    session_id: str
+    run_id: str
+    check_id: str
+    actor: str
+    source_class: str
+    name: str
+    command: str
+    result: str
+    summary: str
+    requirement: str
+    source: str
+    subagent: str
+    ran_at: datetime
+    duration_ms: int
+    recorded_at: datetime
+    version: int
+
+
+class RunIntentRow(TypedDict):
+    """One ``loom.run_intents`` row as a write inserts it (``RUN_INTENT_COLUMNS``): every
+    column, since the table merges rows of one key by the column's function and a missing
+    one would read as its default."""
+
+    org: str
+    repo_id: str
+    path: str
+    symbol: str
+    namespace: str
+    run_id: str
+    source: str
+    kind: str
+    agent: str
+    user_id: str
+    session_id: str
+    actor: str
+    source_class: str
+    branch: str
+    summary: str
+    subagent: str
+    first_seen: datetime
+    last_seen: datetime

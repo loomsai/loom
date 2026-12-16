@@ -44,9 +44,22 @@ def _no_analysis_lease(monkeypatch: pytest.MonkeyPatch) -> None:
     from server.insights.app import analysis
 
     monkeypatch.setattr(analysis, "lease", lambda ch=None: contextlib.nullcontext())
-    from server.assistant.app import service
+    from server.cli import secrets
 
-    monkeypatch.setattr(service, "lease", lambda ch=None: contextlib.nullcontext())
+    monkeypatch.setitem(
+        secrets._LEASED, "loom.assistant_service", lambda ch=None: contextlib.nullcontext()
+    )
+
+
+@pytest.fixture(autouse=True)
+def _no_crawl_registries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These sealed-registry fakes contain no crawl approvals."""
+    from server.knowledge.app import crawl_reseal
+
+    async def empty(*, dry_run: bool, ch: object) -> tuple[int, list[str]]:
+        return 0, []
+
+    monkeypatch.setattr(crawl_reseal, "approvals", empty)
 
 
 def test_purposes_do_not_open_each_other_and_empty_stays_empty(
@@ -96,7 +109,7 @@ def test_every_sealing_purpose_is_resealed() -> None:
     import ast
     from pathlib import Path
 
-    from server.cli.secrets import SEALED
+    from server.cli.secrets import PG_SEALED, SEALED
 
     found: set[str] = set()
     for path in Path("server").rglob("*.py"):
@@ -115,13 +128,115 @@ def test_every_sealing_purpose_is_resealed() -> None:
                     found.add(a.value)
                 elif isinstance(a, ast.Name) and a.id in consts:
                     found.add(consts[a.id])
-    assert found and found <= {purpose for *_, purpose, _ in SEALED} | set(SHORT_LIVED), found
+    listed = {purpose for *_, purpose, _ in SEALED} | {purpose for *_, purpose in PG_SEALED}
+    assert found and found <= listed | set(SHORT_LIVED), found
+
+
+def test_every_sealed_postgres_column_is_resealed() -> None:
+    """A Postgres column named `*_sealed` holds a sealed value: `loom secrets reseal`
+    lists it, or a rotation leaves it opening only with the previous root."""
+    import re
+    from pathlib import Path
+
+    from server.cli.secrets import PG_SEALED
+
+    found = set()
+    for path in Path("schemas/pg_migrations").glob("*.sql"):
+        sql = path.read_text(encoding="utf-8")
+        for table, body in re.findall(
+            r"CREATE (?:UNLOGGED )?TABLE IF NOT EXISTS (\S+)\s*\((.*?)\n\);", sql, re.S
+        ):
+            found |= {(table, c) for c in re.findall(r"^\s+(\w+_sealed)\s", body, re.M)}
+        for table, column in re.findall(
+            r"ALTER TABLE (\S+)\s+ADD COLUMN (?:IF NOT EXISTS )?(\w+_sealed)\b", sql
+        ):
+            found.add((table, column))
+    assert found == {(table, column) for table, _, column, _ in PG_SEALED}
+
+
+async def test_a_postgres_secret_is_resealed_only_where_it_still_holds_the_value_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import contextlib
+    from typing import Any
+
+    from server.cli import secrets
+    from server.core import pg
+
+    purpose = "org_oidc_connections.client_secret"
+    old_root = seal(purpose, "kept")
+    lost = "gAAAA-not-a-token"
+    rows = [
+        {"org": "acme", "connection_id": "c-1", "client_secret_sealed": old_root},
+        {"org": "beta", "connection_id": "c-2", "client_secret_sealed": lost},
+    ]
+    monkeypatch.setattr(settings, "jwt_secret_previous", settings.jwt_secret)
+    monkeypatch.setattr(settings, "jwt_secret", "replacement-root-sealing-secret-long-enough")
+    current = {"org": "gamma", "connection_id": "c-3", "client_secret_sealed": seal(purpose, "x")}
+    rows.append(current)
+    written: list[list[tuple[str, ...]]] = []
+
+    class _Conn:
+        async def executemany(self, sql: str, args: list[tuple[str, ...]]) -> None:
+            assert sql.endswith("AND client_secret_sealed = $4")
+            written.append(list(args))
+
+    @contextlib.asynccontextmanager
+    async def transaction() -> Any:
+        yield _Conn()
+
+    async def fetch(sql: str, *args: Any) -> list[dict[str, Any]]:
+        assert "FROM loom.org_oidc_connections" in sql
+        return rows
+
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    monkeypatch.setattr(pg, "fetch", fetch)
+    monkeypatch.setattr(pg, "transaction", transaction)
+    key = "loom.org_oidc_connections.client_secret_sealed"
+    assert await secrets.reseal_postgres(dry_run=True) == ({key: 1}, {key: ["beta/c-2"]})
+    assert written == []
+    counts, unopened = await secrets.reseal_postgres(dry_run=False)
+    assert counts == {key: 1} and unopened == {key: ["beta/c-2"]}
+    ((change,),) = written
+    org, connection_id, new, read = change
+    assert (org, connection_id, read) == ("acme", "c-1", old_root)
+    monkeypatch.setattr(settings, "jwt_secret_previous", "")
+    assert unseal(purpose, new, warn=False) == "kept"
+    # With ClickHouse alone there is no table to read.
+    monkeypatch.setattr(pg, "enabled", lambda: False)
+    assert await secrets.reseal_postgres(dry_run=False) == ({}, {})
 
 
 # Purposes sealed only into values that expire well within a rotation (a cookie,
 # a Keeper claim with a TTL): nothing stored to reseal. Each with its reason.
 SHORT_LIVED: dict[str, str] = {
     "oidc sign-in in flight": "the state cookie of an SSO round trip, refused after ten minutes",
+    "org host sign-in hand-off": (
+        "the cookie binding an org host's sign-in to its browser, refused after ten minutes"
+    ),
+    "org_signup_link": (
+        "the link an org sign-up mails, which only its recipient holds and which is refused "
+        "after 24 hours: nothing is stored to reseal"
+    ),
+    "knowledge_sources.worker_setup_evidence": (
+        "a worker setup preview's evidence, which the caller holds and registration refuses "
+        "after the 300-second evidence age"
+    ),
+    "memory.list position": (
+        "the position inside a memory.list cursor, which only the caller holds: nothing is "
+        "stored to reseal, and a cursor sealed under a root no longer configured is refused "
+        "with VALIDATION_FAILED, so the list is started again"
+    ),
+    "memory.changes position": (
+        "the position inside a memory.changes cursor, which only the caller holds: nothing "
+        "is stored to reseal, and a cursor sealed under a root no longer configured is "
+        "refused with VALIDATION_FAILED, so the change list is started again"
+    ),
+    "memory.reindex position": (
+        "the position inside a memory.reindex cursor, which only the caller holds: nothing "
+        "is stored to reseal, and a cursor sealed under a root no longer configured is "
+        "refused, so the reindex walk is started again from the newest memory"
+    ),
 }
 
 
@@ -142,7 +257,7 @@ async def test_reseal_rewrites_only_what_the_previous_root_opens(
         rebuilding: list = []
 
         async def query_all(self, sql: str, params: dict | None = None) -> list[dict]:
-            if "state IN" in sql:
+            if "ORDER BY version DESC" in sql:
                 return self.rebuilding
             if "qa_sources" not in sql:
                 return []
@@ -233,9 +348,13 @@ async def test_reseal_push_registry_uses_the_supplied_client(
         pytest.fail("reseal must use the supplied ClickHouse client")
 
     @asynccontextmanager
-    async def source_lease(name: str, *, ttl_s: float, wait_s: float, ch=None):
+    async def source_lease(name: str, *, ttl_s: float, wait_s: float, ch=None, settle_writes: bool):
         assert ch is client and name == "knowledge-source:o:docs"
-        assert ttl_s == 60.0 and wait_s == 5.0
+        assert settle_writes is True
+        # The process queue comes first and the lease store gets the rest of the caller's
+        # 5 s wait: never more, and more than half of it with nobody queued, a floor that
+        # leaves room for a stalled runner.
+        assert ttl_s == 60.0 and 2.5 < wait_s <= 5.0
         calls.append("lease")
         yield True
 
@@ -289,10 +408,10 @@ async def test_reseal_reaches_a_rebuild_recipe_and_waits_out_a_running_rebuild(
 
     class Ch:
         inserted: list = []
-        rebuilding: list = [{"config_id": "c"}]
+        rebuilding: list = [{"config_id": "c", "state": "rebuilding"}]
 
         async def query_all(self, sql: str, params: dict | None = None) -> list[dict]:
-            if "state IN" in sql:
+            if "ORDER BY version DESC" in sql:
                 return self.rebuilding
             if "provider_configuration" in sql and "progress" in sql:
                 return [{"config_id": "c", "envelope": "", "progress": progress, "version": 1}]
@@ -305,7 +424,7 @@ async def test_reseal_reaches_a_rebuild_recipe_and_waits_out_a_running_rebuild(
             return None
 
     ch = Ch()
-    with pytest.raises(RuntimeError, match="rebuild is under way"):
+    with pytest.raises(RuntimeError, match="reseal once it has finished"):
         await cli.reseal_all(ch, dry_run=False)
     ch.rebuilding = []
     await cli.reseal_all(ch, dry_run=False)
@@ -426,3 +545,132 @@ def test_reseal_check_waits_for_sign_ins_in_flight_under_the_previous_root(
     assert "1 sign-in in flight" in out and "2030-03-17T17:46:40Z" in out
     keeper.pop(0)  # expired and swept
     assert cli._cmd_reseal(argparse.Namespace(dry_run=False, check=True)) == 0
+
+
+def test_assistant_reseal_statements_are_bounded_inside_the_retained_lease(monkeypatch):
+    import contextlib
+
+    from server.cli import secrets
+    from server.core import ch, leases
+
+    client = object()
+    calls = []
+
+    @contextlib.asynccontextmanager
+    async def held(name, *, ttl_s, wait_s, ch):
+        calls.append((name, ttl_s, wait_s, ch))
+        yield
+
+    monkeypatch.setattr(leases, "cluster_lease", held)
+    before = ch.statement_timeout_var.get()
+
+    async def run():
+        async with secrets._assistant_lease(client):
+            assert ch.statement_timeout_var.get() == leases.statement_bound(60)
+        assert ch.statement_timeout_var.get() == before
+
+    asyncio.run(run())
+    assert calls == [("assistant.service", 60, 120, client)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", [True, False])
+async def test_reseal_leaves_a_source_erased_since_its_scan_and_reseals_the_rest(
+    monkeypatch: pytest.MonkeyPatch, dry_run: bool
+) -> None:
+    from contextlib import asynccontextmanager
+
+    from server.cli import secrets as cli
+    from server.knowledge.app import sources
+
+    monkeypatch.setattr(settings, "jwt_secret", "old-root-secret")
+    stale = seal("knowledge_sources.secret", "source-credential")
+    monkeypatch.setattr(settings, "jwt_secret", "new-root-secret")
+    monkeypatch.setattr(settings, "jwt_secret_previous", "old-root-secret")
+
+    def row(name: str, version: int) -> dict:
+        return {
+            "org": "o",
+            "namespace": "docs",
+            "name": name,
+            "secret_enc": stale,
+            "version": version,
+        }
+
+    # Scanned at version 1; under the lease "erased" is gone and "rewritten" is newer: the
+    # newest row is resealed, whatever wrote it since the scan.
+    current = {"kept": row("kept", 1), "rewritten": row("rewritten", 2)}
+    held: list[str] = []
+    inserted: list[dict] = []
+
+    class Ch:
+        async def query_all(self, sql: str, params: dict | None = None) -> list[dict]:
+            if "loom.knowledge_sources" in sql and "secret_enc != ''" in sql:
+                return [row(name, 1) for name in ("erased", "kept", "rewritten")]
+            return []
+
+        async def query_one(self, sql: str, params: dict | None = None) -> dict | None:
+            if "loom.knowledge_sources" in sql:
+                assert held, "a source row was read again outside its lease"
+                assert params is not None
+                return current.get(params["name"])
+            return None
+
+        async def insert(self, table: str, rows: list[dict], settings: dict) -> None:
+            assert held, "a source row was written outside its lease"
+            inserted.extend(rows)
+
+    @asynccontextmanager
+    async def lease(org: str, namespace: str, **_kw: object):
+        held.append(f"{org}/{namespace}")
+        try:
+            yield
+        finally:
+            held.pop()
+
+    monkeypatch.setattr(sources, "sources_lease", lease)
+    counts, lost, _ = await cli.reseal_all(Ch(), dry_run=dry_run)
+    assert counts["loom.knowledge_sources.secret_enc"] == 2 and lost == {}
+    if dry_run:
+        assert inserted == []
+    else:
+        assert [(r["name"], r["version"]) for r in inserted] == [("kept", 2), ("rewritten", 3)]
+        monkeypatch.setattr(settings, "jwt_secret_previous", "")
+        for written in inserted:
+            assert unseal("knowledge_sources.secret", written["secret_enc"]) == "source-credential"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["queued", "rebuilding", "validating", "failed"])
+async def test_reseal_refuses_while_a_model_change_is_pending_read_in_order(
+    monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    """A failed change counts: a retry or discard would write back the envelope it
+    read before the reseal. The read is sequential, so a replica that has not yet
+    seen the pending row cannot let the reseal through."""
+    from server.cli import secrets as cli
+    from server.core.ch import sequential_reads_active
+
+    monkeypatch.setattr(settings, "jwt_secret_previous", "old-root-secret")
+    reads: list[bool] = []
+
+    class Ch:
+        inserted: list = []
+
+        async def query_all(self, sql: str, params: dict | None = None) -> list[dict]:
+            if "ORDER BY version DESC" in sql:
+                reads.append(sequential_reads_active())
+                return [{"config_id": "c", "state": state, "progress": "{}"}]
+            return []
+
+        async def insert(self, table: str, rows: list[dict], settings: dict) -> None:
+            self.inserted.append((table, rows))
+
+        async def query_one(self, sql: str) -> dict | None:
+            return None
+
+    ch = Ch()
+    message = "retry or discard it" if state == "failed" else "reseal once it has finished"
+    with pytest.raises(RuntimeError, match=message):
+        await cli.reseal_all(ch, dry_run=False)
+    assert reads == [True] and ch.inserted == []

@@ -42,6 +42,8 @@ class _RecCH:
             self.reads.append((" ".join(sql.split()), dict(params or {})))
             return {"keys": self.keys}
         self.queries.append((" ".join(sql.split()), dict(params or {})))
+        if "agent_spend_hourly" in sql:
+            return {"n": 0}  # the spend rollup holds none of the user's rows
         return {"n": self.count}
 
     async def execute(self, sql, params=None):
@@ -346,7 +348,7 @@ async def test_redact_handler_reports_the_cache_and_precedent_rows_it_deleted(mo
             content_sha256="d" * 64,
         )
 
-    async def _scope(org, ns, role, *, hides_answer=True):
+    async def _scope(org, ns, role, *, hides_answer=True, files_row=False):
         return True
 
     redacted: list[tuple[Any, ...]] = []
@@ -459,9 +461,10 @@ def test_events_scrub_rewrites_memory_key_and_identifier_args_in_both_streams() 
     ch = _RecCH(count=5)
     n = asyncio.run(memory_steps.scrub_events_by_user("o", "alice", ch=ch))
     assert n == 10
-    assert len(ch.commands) == 2
+    *scrubs, (wait, _) = ch.commands  # then the spend rollup's wait, with no row to delete
+    assert wait == "SYSTEM WAIT VIEW loom.agent_spend_hourly_refresh"
     for table, (sql, params) in zip(
-        ("loom.agent_events", "loom.agent_events_private"), ch.commands, strict=True
+        ("loom.agent_events", "loom.agent_events_private"), scrubs, strict=True
     ):
         assert sql.startswith(
             f"ALTER TABLE {table} UPDATE user_id = '<erased>', memory_key = if(memory_key = '', '', '<erased>'), args = mapApply((k, v) -> (k, if(k IN ("
@@ -488,6 +491,7 @@ def test_events_scrub_rewrites_memory_key_and_identifier_args_in_both_streams() 
     assert erasure_census.STEP_ONLY_TABLES["agent_events.scrub"] == (
         "loom.agent_events",
         "loom.agent_events_private",
+        "loom.agent_spend_hourly",
     )
 
 

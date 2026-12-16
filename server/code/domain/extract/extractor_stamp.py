@@ -56,6 +56,7 @@ import pathlib
 import tokenize
 from collections.abc import Mapping
 from functools import lru_cache
+from typing import Any
 
 # The stages of `ingest_file`, in the order the blocks run.
 STAGES: tuple[str, ...] = ("chunk", "symbol", "edge", "guard")
@@ -66,7 +67,13 @@ STAGES: tuple[str, ...] = ("chunk", "symbol", "edge", "guard")
 # named in `tests/unit/test_code_extractor_stamp.py`'s non-extractor list
 # with the reason, or that test fails.
 STAGE_MODULES: dict[str, tuple[str, ...]] = {
-    "chunk": ("chunker.py", "context_text.py", "tokenize.py", "callee_outline.py"),
+    "chunk": (
+        "chunker.py",
+        "context_text.py",
+        "tokenize.py",
+        "callee_outline.py",
+        "py_decorated_chunks.py",
+    ),
     "symbol": (
         "treesitter.py",
         "lang_python.py",
@@ -76,10 +83,10 @@ STAGE_MODULES: dict[str, tuple[str, ...]] = {
     ),
     "edge": (
         "edges_treesitter.py",
-        "crossref.py",
         "registration.py",
         "ts_receivers.py",
         "py_receivers.py",
+        "py_member_reads.py",
         "py_library_methods.py",
         "ts_config.py",
         "ts_reexports.py",
@@ -274,6 +281,14 @@ def moved_stages(recorded: Mapping[str, str], current: Mapping[str, str]) -> fro
     return frozenset(s for s in STAGES if str(recorded.get(s) or "") != str(current.get(s) or ""))
 
 
+def heal_stages(detail: Mapping[str, object]) -> frozenset[str]:
+    """The stages a re-extraction's progress detail re-runs: the known names its `stages`
+    list holds, or every stage when it holds none or is no list."""
+    stages = detail.get("stages")
+    named = frozenset(s for s in stages if s in STAGES) if isinstance(stages, list) else None
+    return named or frozenset(STAGES)
+
+
 # ---------------------------------------------------------------------------
 # The heal is scoped by language. Every stage module shapes either every file's rows or
 # one language family's; a stamp per family says whether that family's files must
@@ -284,10 +299,12 @@ EVERY_LANGUAGE = "*"
 MODULE_LANGUAGES: dict[str, str] = {
     "lang_python.py": "python",
     "py_receivers.py": "python",
+    "py_member_reads.py": "python",
     "cpp_receivers.py": "cpp",
     "py_library_methods.py": "python",
     "py_members.py": "python",
     "py_layouts.py": "python",
+    "py_decorated_chunks.py": "python",
     "lang_bash.py": "shell",
     "ts_receivers.py": "typescript",
     "ts_config.py": "typescript",
@@ -343,6 +360,13 @@ def language_modules(lang: str) -> tuple[str, ...]:
     return tuple(
         sorted(m for m in EXTRACTOR_MODULES if language_of_module(m) in (EVERY_LANGUAGE, lang))
     )
+
+
+def heal_families(kept: list[Any]) -> frozenset[str]:
+    """The families a heal's progress record names (`languages`), those this build knows;
+    every family when it names none of them."""
+    known = frozenset(str(x) for x in kept if x in LANGUAGE_FAMILIES)
+    return known or frozenset(LANGUAGE_FAMILIES)
 
 
 def language_family_of_path(path: str) -> str:

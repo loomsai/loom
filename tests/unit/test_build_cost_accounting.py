@@ -33,21 +33,19 @@ def test_record_extraction_build_splits_direction_and_computes_yield(
     tokens, yld = _Instr(), _Instr()
     monkeypatch.setattr(metrics, "_memory_build_tokens", tokens)
     monkeypatch.setattr(metrics, "_memory_extraction_yield", yld)
-    metrics.record_extraction_build(
-        namespace="ns", tokens_in=15000, tokens_out=600, written=12, messages=40
-    )
+    metrics.record_extraction_build(tokens_in=15000, tokens_out=600, written=12, messages=40)
     assert [(n, a["direction"]) for n, a in tokens.adds] == [(15000, "in"), (600, "out")]
-    assert all(a["stage"] == "extract" and a["loom.namespace"] == "ns" for _, a in tokens.adds)
+    assert all(a == {"stage": "extract", "direction": a["direction"]} for _, a in tokens.adds)
     ((v, a),) = yld.records
     assert v == 15000 / 12 and a["messages"] == "21-100"
     # nothing written: the whole prompt is the cost of one (non-)memory
     yld.records.clear()
-    metrics.record_extraction_build(namespace="ns", tokens_in=9000, tokens_out=10, written=0)
+    metrics.record_extraction_build(tokens_in=9000, tokens_out=10, written=0)
     assert yld.records[0][0] == 9000.0
     # uninitialised instruments: silent no-op
     monkeypatch.setattr(metrics, "_memory_build_tokens", None)
     monkeypatch.setattr(metrics, "_memory_extraction_yield", None)
-    metrics.record_extraction_build(namespace="ns", tokens_in=1, tokens_out=1, written=1)
+    metrics.record_extraction_build(tokens_in=1, tokens_out=1, written=1)
 
 
 def test_handler_accounts_build_on_the_way_out(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -56,16 +54,14 @@ def test_handler_accounts_build_on_the_way_out(monkeypatch: pytest.MonkeyPatch) 
 
     seen: list[dict[str, Any]] = []
     monkeypatch.setattr(metrics, "record_extraction_build", lambda **kw: seen.append(kw))
-    h._account_build("ns", 1200, 80, 3, 9)
-    assert seen == [
-        {"namespace": "ns", "tokens_in": 1200, "tokens_out": 80, "written": 3, "messages": 9}
-    ]
+    h._account_build(1200, 80, 3, 9)
+    assert seen == [{"tokens_in": 1200, "tokens_out": 80, "written": 3, "messages": 9}]
 
     def _boom(**kw: Any) -> None:
         raise RuntimeError("telemetry down")
 
     monkeypatch.setattr(metrics, "record_extraction_build", _boom)
-    h._account_build("ns", 1, 1, 1, 1)  # never raises into the write path
+    h._account_build(1, 1, 1, 1)  # never raises into the write path
 
 
 def test_the_handler_prices_each_written_row_from_the_requests_accumulator(
@@ -80,13 +76,13 @@ def test_the_handler_prices_each_written_row_from_the_requests_accumulator(
 
     def request() -> None:
         cost_accumulator.begin_op().cost_usd = 0.3
-        h._account_build("ns", 1, 1, 3, 1)
+        h._account_build(1, 1, 3, 1)
 
     # Its own context, so the accumulator it binds ends with it.
     contextvars.Context().run(request)
     assert seen == [{"namespace_kind": "unclassified", "cost_usd": 0.3, "rows": 3}]
     # No accumulator outside a request: nothing priced.
-    contextvars.Context().run(h._account_build, "ns", 1, 1, 3, 1)
+    contextvars.Context().run(h._account_build, 1, 1, 3, 1)
     assert len(seen) == 1
 
 
@@ -165,9 +161,7 @@ def test_extraction_yield_messages_label_is_a_fixed_range_set(
     monkeypatch.setattr(metrics, "_memory_build_tokens", None)
     monkeypatch.setattr(metrics, "_memory_extraction_yield", yld)
     for n in (-3, *range(1500)):
-        metrics.record_extraction_build(
-            namespace="ns", tokens_in=10, tokens_out=1, written=1, messages=n
-        )
+        metrics.record_extraction_build(tokens_in=10, tokens_out=1, written=1, messages=n)
     seen = {a["messages"] for _, a in yld.records}
     assert seen == {"0", "1", "2-5", "6-20", "21-100", "101+"}
     edges = {1: "1", 2: "2-5", 5: "2-5", 6: "6-20", 20: "6-20", 21: "21-100", 101: "101+"}

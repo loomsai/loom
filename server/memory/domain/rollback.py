@@ -8,7 +8,8 @@ Pure planning over two views of the same keys:
 
 `version` on loom.memory is a wall-clock epoch-ns stamp taken at write
 time (`memory_repo.next_version`), so "the head as of T" is exactly "the
-largest version ≤ T_ns". That is head-state rollback: each key returns to
+largest version ≤ T_ns", where T_ns is the last nanosecond of T's microsecond
+(`server.core.past_time.record_bound_ns`). That is head-state rollback: each key returns to
 the row it had at T. It is not exact-state rollback — derived aggregates
 and embeddings are regenerated from the reinstated heads by
 the existing workers, not restored byte-for-byte. The planner never sees
@@ -18,15 +19,7 @@ ClickHouse; the handler feeds it join rows and applies the plan.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from typing import Any
-
-
-def version_at(as_of: datetime) -> int:
-    """Epoch-ns version threshold for `as_of` (naive values are UTC)."""
-    if as_of.tzinfo is None:
-        as_of = as_of.replace(tzinfo=UTC)
-    return int(as_of.timestamp() * 1_000_000_000)
 
 
 @dataclass(frozen=True)

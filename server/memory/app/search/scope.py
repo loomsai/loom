@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Coroutine
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from types import TracebackType
@@ -14,15 +15,19 @@ from typing import Any
 
 from server.auth.fanout import Fanout, resolve_fanout
 from server.core.background import create_deferred_task
-from server.core.ch import get_client
 from server.core.errors import VectorInputTooLargeError
 from server.core.llm_free import reads_llm_free
 from server.core.shielded import to_its_end
 from server.memory.api.models_search import SEARCH_ENTITY_FILTER_MAX, MemorySearchInput
+from server.memory.app import identity as identity_app
+from server.memory.app.identity import EntityIdentity
 from server.memory.app.search.query_plan import _enrichment_parser_gate_active
 from server.memory.domain.graph_quality import names_only
 
 log = logging.getLogger(__package__)
+
+# Each namespace's identity and the names its legs bind (`identity.search_names`).
+_Names = tuple[dict[str, EntityIdentity], dict[str, list[str]]]
 
 
 def _retain_task_result(task: asyncio.Task[Any]) -> None:
@@ -47,15 +52,22 @@ class _SearchRun:
     rerank_cfg_task: asyncio.Task[Any] | None
     calibration_task: asyncio.Task[Any]
     fanout_task: asyncio.Task[Fanout] | None
+    # Which namespaces the caller took up (`taken_up.launch_take_up_read`); None when the
+    # request gets no taken-up hit.
+    taken_up_namespaces_task: asyncio.Task[list[str]] | None = None
     # Scope, filled before the embed (parser-gate prelaunch) or after it.
     namespaces: list[str] = field(default_factory=list)
     # Whether `namespaces` is a priority order (a scoped token's), and the
     # caller's namespaces the all_mine fan-out cut at its cap.
     order_authoritative: bool = False
     namespaces_skipped: list[str] = field(default_factory=list)
+    # The searched names' canonical forms some namespace does not hide; per namespace,
+    # the names its legs bind and the identity that widened them (`identity.search_names`).
     effective_entity_filter: list[str] = field(default_factory=list)
-    canonical_task: asyncio.Task[list[str]] | None = None
-    canonical_prelaunched: bool = False
+    entity_filter_by_ns: dict[str, list[str]] = field(default_factory=dict)
+    identity_by_ns: dict[str, EntityIdentity] = field(default_factory=dict)
+    identity_task: asyncio.Task[_Names] | None = None
+    identity_prelaunched: bool = False
     # Set once the retrieval stages ran; read by the fallback, verdict and
     # output phases (every return path reports the same values).
     ns_calibration: Any = None
@@ -69,8 +81,8 @@ class _SearchRun:
     # The term leg (`term_leg.launch`), launched once the search is admitted and joined
     # after the verdict.
     term_task: asyncio.Task[Any] | None = None
-    # Sequential reads, entered once the Postgres barrier waited (`pg_validation.admit`)
-    # and left by `close`.
+    # Sequential reads, entered when the Postgres barrier's statement found a delivery owed
+    # or an unconfirmed marker (`pg_validation.admit`), and left by `close`.
     sequential_scope: ExitStack = field(default_factory=ExitStack)
 
     async def __aenter__(self) -> _SearchRun:
@@ -94,7 +106,8 @@ class _SearchRun:
                 self.rerank_cfg_task,
                 self.calibration_task,
                 self.fanout_task,
-                self.canonical_task,
+                self.taken_up_namespaces_task,
+                self.identity_task,
                 self.term_task,
                 *self.side_tasks,
             )
@@ -125,10 +138,12 @@ class _SearchRun:
 
 def _launch_scope_reads(input: MemorySearchInput) -> _SearchRun:
     """Phase 4: launch the config-plane reads (rerank config, calibration,
-    fan-out namespaces) as tasks so they overlap the plan/LLM/embed phases,
-    and note whether the token's namespace order is authoritative."""
+    fan-out namespaces, taken-up namespaces) as tasks so they overlap the
+    plan/LLM/embed phases, and note whether the token's namespace order is
+    authoritative."""
     from server.memory.app.embedder_calibration import resolve_calibration
     from server.memory.app.rerank import get_namespace_rerank_config
+    from server.memory.app.search import taken_up
 
     # Config-plane reads depend only on request identity, so they run
     # concurrently with the plan/LLM/embed stages and are awaited at first use.
@@ -151,6 +166,7 @@ def _launch_scope_reads(input: MemorySearchInput) -> _SearchRun:
         rerank_cfg_task=_rerank_cfg_task,
         calibration_task=_calibration_task,
         fanout_task=_fanout_task,
+        taken_up_namespaces_task=taken_up.launch_take_up_read(input),
     )
 
 
@@ -182,6 +198,23 @@ def _entity_filter(input: MemorySearchInput, llm_query_entities: list[str]) -> l
     return names_only(llm_query_entities)
 
 
+def _search_names(
+    input: MemorySearchInput, run: _SearchRun, names: list[str]
+) -> Coroutine[Any, Any, _Names]:
+    """The identity read of a search's names (`identity.search_names`), over the
+    namespaces settled when it is made: the caller's `entity_filter` names are asked;
+    the intent parser's are extracted, and an identity entry lists them only when a
+    person hides them."""
+    own = bool(names_only(input.entity_filter or []))
+    return identity_app.search_names(
+        input.org,
+        list(run.namespaces),
+        names if own else [],
+        extracted=[] if own else names,
+        op="memory.search",
+    )
+
+
 async def _prelaunch_canonical_lookup(
     input: MemorySearchInput,
     run: _SearchRun,
@@ -189,39 +222,17 @@ async def _prelaunch_canonical_lookup(
     actual_work: dict[str, Any],
 ) -> None:
     """Phase 9 (parser gate only): resolve the namespace + entity scope before
-    the embed and launch the canonical-entity lookup so it overlaps the embed
+    the embed and launch the identity read of the asked names so it overlaps the embed
     RTT. Writes the scope and the task into `run`; gate off leaves `run`
     untouched and the scope is resolved serially after the embed."""
-    # Latency: the canonical-entity lookup inputs (entity texts + resolved namespaces) are
-    # known here, BEFORE the embed RTT. Under the active gate we launch the lookup as a task so
-    # it overlaps the embed; the awaited result is identical to the serial path. Gate off →
-    # serial.
-    _canonical_task: asyncio.Task[list[str]] | None = None
-    effective_entity_filter: list[str] = []
-    _canonical_prelaunched = False
-    if _enrichment_parser_gate_active(input):
-        await _settle_namespaces(input, run, actual_work)
-        effective_entity_filter = _entity_filter(input, llm_query_entities)
-        if effective_entity_filter:
-            from server.memory.app.entity_resolution import lookup_canonical_entities
-
-            # Snapshot the inputs the task closes over so the parallel and
-            # serial paths resolve the same canonical set.
-            _canonical_entity_texts = list(effective_entity_filter)
-            _canonical_namespaces = list(run.namespaces)
-            _canonical_task = create_deferred_task(
-                lookup_canonical_entities(
-                    get_client(),
-                    org=input.org,
-                    namespaces=_canonical_namespaces,
-                    entity_texts=_canonical_entity_texts,
-                )
-            )
-            _canonical_task.add_done_callback(_retain_task_result)
-        _canonical_prelaunched = True
-    run.canonical_task = _canonical_task
-    run.effective_entity_filter = effective_entity_filter
-    run.canonical_prelaunched = _canonical_prelaunched
+    if not _enrichment_parser_gate_active(input):
+        return
+    await _settle_namespaces(input, run, actual_work)
+    asked = _entity_filter(input, llm_query_entities)
+    if asked:
+        run.identity_task = create_deferred_task(_search_names(input, run, asked))
+        run.identity_task.add_done_callback(_retain_task_result)
+    run.identity_prelaunched = True
 
 
 async def _resolve_entity_scope(
@@ -230,40 +241,22 @@ async def _resolve_entity_scope(
     llm_query_entities: list[str],
     actual_work: dict[str, Any],
 ) -> None:
-    """Phase 11: settle the namespaces searched and the canonical entity
-    filter — serially here, or by awaiting the lookup phase 9 prelaunched.
+    """Phase 11: settle the namespaces searched and the names each namespace's legs bind
+    — serially here, or by awaiting the read phase 9 prelaunched. A cluster above 256
+    names is cut with `identity_capped`; a failed read answers names as written.
     Writes the result into `run`."""
-    effective_entity_filter = run.effective_entity_filter
-    _canonical_prelaunched = run.canonical_prelaunched
-    _canonical_task = run.canonical_task
-    if not _canonical_prelaunched:
-        # Default (serial) path: entity-filter build, namespace resolution,
-        # and canonical lookup all run here, after the embed.
+    names: _Names | None = None
+    if not run.identity_prelaunched:
+        # Default (serial) path: entity-filter build, namespace resolution and the
+        # identity read all run here, after the embed.
         await _settle_namespaces(input, run, actual_work)
-        effective_entity_filter = _entity_filter(input, llm_query_entities)
-        if effective_entity_filter:
-            try:
-                from server.memory.app.entity_resolution import (
-                    lookup_canonical_entities,
-                )
-
-                effective_entity_filter = await lookup_canonical_entities(
-                    get_client(),
-                    org=input.org,
-                    namespaces=run.namespaces,
-                    entity_texts=effective_entity_filter,
-                )
-            except VectorInputTooLargeError:
-                raise
-            except Exception as e:  # noqa: BLE001 — canonical entity lookup is optional; raw filter kept
-                log.warning("entity canonical lookup failed (non-fatal): %s", e)
-    elif _canonical_task is not None:
-        # Parallel path: the lookup was launched before the embed and
-        # overlapped its RTT. Await it now; same fail-open as the serial path.
-        try:
-            effective_entity_filter = await _canonical_task
-        except VectorInputTooLargeError:
-            raise
-        except Exception as e:  # noqa: BLE001 — canonical entity lookup is optional; raw filter kept
-            log.warning("entity canonical lookup failed (non-fatal): %s", e)
-    run.effective_entity_filter = effective_entity_filter
+        asked = _entity_filter(input, llm_query_entities)
+        if asked:
+            names = await _search_names(input, run, asked)
+    elif run.identity_task is not None:
+        # Parallel path: the read was launched before the embed and overlapped its RTT.
+        names = await run.identity_task
+    if names is None:
+        return
+    run.identity_by_ns, run.entity_filter_by_ns = names
+    run.effective_entity_filter = identity_app.visible_names(run.identity_by_ns)

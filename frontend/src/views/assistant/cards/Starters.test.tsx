@@ -16,6 +16,7 @@ import type {
 } from "../../../api";
 import { ConfirmViewport } from "../../../components/ConfirmDialog";
 import { useDock } from "../../../lib/assistantDock";
+import { ApiError } from "../../../lib/errors";
 import { resetNamespaceRoleCache } from "../../../lib/namespaceRole";
 import { useStore } from "../../../lib/state";
 import { axeViolations } from "../../../test/axe";
@@ -24,6 +25,7 @@ import { AssistantChat } from "../Chat";
 import { resetChat, useChat, type Turn } from "../chatStore";
 import { DockBody } from "../Dock";
 import { supportLabel } from "../Sources";
+import { starterQuestion } from "./starterCatalog";
 import { Starters } from "./Starters";
 import { CARD_SNAPSHOT_MAX, storedCard } from "./types";
 import { forgetCards, isFresh } from "./cardStore";
@@ -83,10 +85,17 @@ const draft = (over: Partial<TuneProposal>): TuneProposal => ({
   apply: {
     op: "namespace.register_category",
     via: "op",
-    args: { org: "dev", namespace: "team", name: "billing", description: "Memories tagged billing." },
+    args: {
+      org: "dev",
+      namespace: "team",
+      name: "billing",
+      description: "Memories tagged billing.",
+      if_match_sha256: "absent",
+    },
     args_complete: true,
     required_role: "writer",
-    guard: "",
+    guard:
+      "The name must still be unregistered: a category of this name registered since the draft was read refuses the write.",
   },
   ...over,
 });
@@ -152,15 +161,15 @@ vi.mock("../../../api", async (importOriginal) => {
     listMine: vi.fn(async () => []),
     isAuthDisabled: () => false,
     auditNamespace: () => auditNamespace(),
+    // A server that does not serve the stored counts: the card is the audit alone
+    // (AuditCard.test.tsx reads them).
+    namespaceFindingsHistory: async () => {
+      throw new ApiError({ status: 404, code: "UNKNOWN_OP" });
+    },
     tuneNamespace: () => tuneNamespace(),
     getNamespaceGuide: () => getNamespaceGuide(),
   };
 });
-const registerCategory = vi.fn(async () => ({ category_id: "c", embedded: true }));
-vi.mock("../../../api/structure", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../../api/structure")>()),
-  registerCategory: (...a: unknown[]) => registerCategory(...(a as [])),
-}));
 
 const enc = new TextEncoder();
 /** The chat route's answer, fed event by event. */
@@ -189,7 +198,16 @@ const row = (role: MyNamespaceEntry["role"]): MyNamespaceEntry => ({
   joined_at: null,
   is_new: false,
 });
-const writer: WhoAmI = { authenticated: true, subject: "ada", org: "dev", roles: ["USER"], namespaces: ["team"] };
+// A person, as the server's whoami names one: the guide editor asks a caller who is not a
+// person for the namespace's row first.
+const writer: WhoAmI = {
+  authenticated: true,
+  subject: "ada",
+  org: "dev",
+  roles: ["USER"],
+  namespaces: ["team"],
+  is_service_account: false,
+};
 
 beforeEach(() => {
   resetInsights();
@@ -224,6 +242,7 @@ afterEach(() => {
 
 const AUDIT_STARTER = "How is this namespace being used?";
 const TUNE_STARTER = "What could be improved here?";
+const WORKLIST_STARTER = "What waits for a decision here?";
 
 /** The panel's conversation with the starters above it, and the assistant's live region. */
 function Panel({ cannotAnswer = null, phone = false }: { cannotAnswer?: string | null; phone?: boolean }) {
@@ -374,7 +393,7 @@ describe("a starter that asks the assistant", () => {
     await waitFor(() => expect(useChat.getState().answering).toBe(false));
     refusals.push(
       new Response(
-        JSON.stringify({ detail: { code: "ASSISTANT_UNAVAILABLE", message: "not yet", reason: "starting" } }),
+        JSON.stringify({ detail: { code: "ASSISTANT_UNAVAILABLE", message: "not yet", reason: "failing" } }),
         { status: 503, headers: { "Content-Type": "application/json" } },
       ),
     );
@@ -410,13 +429,13 @@ describe("a starter that asks the assistant", () => {
     vi.mocked(fetch).mockImplementationOnce(
       async () =>
         new Response(
-          JSON.stringify({ detail: { code: "ASSISTANT_UNAVAILABLE", message: "not yet", reason: "starting" } }),
+          JSON.stringify({ detail: { code: "ASSISTANT_UNAVAILABLE", message: "not yet", reason: "failing" } }),
           { status: 503, headers: { "Content-Type": "application/json" } },
         ),
     );
     await userEvent.click(screen.getByRole("button", { name: /^Ask again, answer/ }));
     await waitFor(() => expect(auditNamespace).toHaveBeenCalledTimes(2));
-    await waitFor(() => expect(useChat.getState().hint).toEqual({ kind: "starting" }));
+    await waitFor(() => expect(useChat.getState().hint).toEqual({ kind: "failing" }));
     await act(async () => land({ ...AUDIT, criticals: 9 }));
     const card = useChat.getState().turns[0].card;
     expect((card?.data as NamespaceAuditResult | undefined)?.criticals).toBe(1);
@@ -446,7 +465,7 @@ describe("a starter that asks the assistant", () => {
           refuse = () =>
             r(
               new Response(
-                JSON.stringify({ detail: { code: "ASSISTANT_UNAVAILABLE", message: "not yet", reason: "starting" } }),
+                JSON.stringify({ detail: { code: "ASSISTANT_UNAVAILABLE", message: "not yet", reason: "failing" } }),
                 { status: 503, headers: { "Content-Type": "application/json" } },
               ),
             );
@@ -455,7 +474,7 @@ describe("a starter that asks the assistant", () => {
     await userEvent.click(screen.getByRole("button", { name: /^Ask again, answer/ }));
     await waitFor(() => expect(isFresh(turnId)).toBe(true));
     await act(async () => refuse());
-    await waitFor(() => expect(useChat.getState().hint).toEqual({ kind: "starting" }));
+    await waitFor(() => expect(useChat.getState().hint).toEqual({ kind: "failing" }));
     const card = useChat.getState().turns[0].card;
     expect((card?.data as NamespaceAuditResult | undefined)?.criticals).toBe(9);
     expect(card?.again).toBeUndefined();
@@ -480,13 +499,13 @@ describe("a starter that asks the assistant", () => {
     vi.mocked(fetch).mockImplementationOnce(
       async () =>
         new Response(
-          JSON.stringify({ detail: { code: "ASSISTANT_UNAVAILABLE", message: "not yet", reason: "starting" } }),
+          JSON.stringify({ detail: { code: "ASSISTANT_UNAVAILABLE", message: "not yet", reason: "failing" } }),
           { status: 503, headers: { "Content-Type": "application/json" } },
         ),
     );
     await userEvent.click(screen.getByRole("button", { name: /^Ask again, answer/ }));
     await waitFor(() => expect(auditNamespace).toHaveBeenCalledTimes(2));
-    await waitFor(() => expect(useChat.getState().hint).toEqual({ kind: "starting" }));
+    await waitFor(() => expect(useChat.getState().hint).toEqual({ kind: "failing" }));
     const card = useChat.getState().turns[0].card;
     expect(card?.error).toBe(error);
     expect(card?.failed).toBe(true);
@@ -509,13 +528,13 @@ describe("a starter that asks the assistant", () => {
     vi.mocked(fetch).mockImplementationOnce(
       async () =>
         new Response(
-          JSON.stringify({ detail: { code: "ASSISTANT_UNAVAILABLE", message: "not yet", reason: "starting" } }),
+          JSON.stringify({ detail: { code: "ASSISTANT_UNAVAILABLE", message: "not yet", reason: "failing" } }),
           { status: 503, headers: { "Content-Type": "application/json" } },
         ),
     );
     await userEvent.click(screen.getByRole("button", { name: /^Ask again, answer/ }));
     await waitFor(() => expect(auditNamespace).toHaveBeenCalledTimes(2));
-    await waitFor(() => expect(useChat.getState().hint).toEqual({ kind: "starting" }));
+    await waitFor(() => expect(useChat.getState().hint).toEqual({ kind: "failing" }));
     expect(useChat.getState().turns[0].card?.busy).toBeFalsy();
     // Read again reads it, and the card shows the read.
     await userEvent.click(screen.getByRole("button", { name: "Read again" }));
@@ -565,7 +584,7 @@ describe("More questions", () => {
     expect(more).toHaveAttribute("aria-expanded", "false");
     await userEvent.click(more);
     // A disclosure: the rest show in place, and the focus stays on it.
-    expect(labels()).toHaveLength(7);
+    expect(labels()).toHaveLength(8);
     expect(more).toHaveAttribute("aria-expanded", "true");
     expect(more).toHaveFocus();
     await userEvent.click(more);
@@ -584,7 +603,31 @@ describe("More questions", () => {
     const list = await screen.findByRole("list", { name: "Starters" });
     expect(within(list).getAllByRole("button")).toHaveLength(3);
     await userEvent.click(screen.getByRole("button", { name: "More questions" }));
-    expect(within(list).getAllByRole("button")).toHaveLength(7);
+    expect(within(list).getAllByRole("button")).toHaveLength(8);
+  });
+
+  it("the worklist leads on the Review queue and is last elsewhere", async () => {
+    const labels = () =>
+      within(screen.getByRole("list", { name: "Starters" }))
+        .getAllByRole("button")
+        .map((b) => b.textContent);
+    useStore.setState({ view: "admin:review_queue" });
+    render(<Panel />);
+    await screen.findByRole("list", { name: "Starters" });
+    expect(labels()[0]).toBe(WORKLIST_STARTER);
+    // The other starters keep their order behind it.
+    expect(labels()[1]).toBe("What does this namespace hold, and who appears in it?");
+    cleanup();
+
+    useStore.setState({ view: "memories" });
+    render(<Panel />);
+    await screen.findByRole("list", { name: "Starters" });
+    expect(labels()).not.toContain(WORKLIST_STARTER);
+    await userEvent.click(screen.getByRole("button", { name: "More questions" }));
+    expect(labels().at(-1)).toBe(WORKLIST_STARTER);
+    expect(labels().filter((l) => l === WORKLIST_STARTER)).toHaveLength(1);
+    // Asked of the model, it is its label: the read takes no argument to name.
+    expect(starterQuestion("namespace.worklist", {})).toBe(WORKLIST_STARTER);
   });
 });
 
@@ -783,21 +826,8 @@ describe("the tune card's actions", () => {
     await userEvent.click(await screen.findByRole("button", { name: TUNE_STARTER }));
     return screen.findByTestId("assistant-review");
   }
-
-  it("registers a category on the person's click, after a confirmation", async () => {
-    const review = await openTune();
-    await userEvent.click(within(review).getByRole("button", { name: "Register this category" }));
-    expect(await screen.findByText(/Register the category billing\?/)).toBeInTheDocument();
-    expect(registerCategory).not.toHaveBeenCalled();
-    await userEvent.click(screen.getByRole("button", { name: "Register" }));
-    await waitFor(() =>
-      expect(registerCategory).toHaveBeenCalledWith(
-        { org: "dev", namespace: "team" },
-        "billing",
-        "Memories tagged billing.",
-      ),
-    );
-  });
+  // What the tick boxes, "Apply selected" and the outcomes do is in TuneCard.test.tsx.
+  const applyTune = () => vi.mocked(fetch).mock.calls.filter(([url]) => String(url) === "/v1/namespace.tune_apply");
 
   it("puts each draft's heading one level under the card's", async () => {
     const review = await openTune();
@@ -819,11 +849,14 @@ describe("the tune card's actions", () => {
     useStore.setState({ myNamespaces: [row("viewer")] });
     resetNamespaceRoleCache();
     const review = await openTune();
-    const register = within(review).getByRole("button", { name: "Register this category" });
-    expect(register).toHaveAttribute("aria-disabled", "true");
-    await userEvent.click(register);
-    expect(registerCategory).not.toHaveBeenCalled();
-    // The guide draft beside it says the same, from the same gate.
+    const card = screen.getByTestId("assistant-card");
+    expect(within(review).getByRole("checkbox", { name: "Register billing" })).toBeDisabled();
+    const apply = within(card).getByRole("button", { name: "Apply selected (0)" });
+    expect(apply).toHaveAttribute("aria-disabled", "true");
+    await userEvent.click(apply);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(applyTune()).toEqual([]);
+    // The guide draft's editor says the same, from the same gate.
     const guide = within(review).getByRole("button", { name: "Review in the guide editor" });
     expect(guide).toHaveAttribute("aria-disabled", "true");
     expect(guide).toHaveAccessibleDescription(/^Needs writer on .+\. An admin of it can grant that\.$/);
@@ -837,10 +870,14 @@ describe("the tune card's actions", () => {
     });
     resetNamespaceRoleCache();
     const review = await openTune();
-    const register = within(review).getByRole("button", { name: "Register this category" });
-    expect(register).toHaveAttribute("aria-disabled", "true");
-    await userEvent.click(register);
-    expect(registerCategory).not.toHaveBeenCalled();
+    const card = screen.getByTestId("assistant-card");
+    expect(within(review).getByRole("checkbox", { name: "Register billing" })).toBeDisabled();
+    const apply = within(card).getByRole("button", { name: "Apply selected (0)" });
+    expect(apply).toHaveAttribute("aria-disabled", "true");
+    expect(apply).toHaveAccessibleDescription(/^Needs writer on team\b/);
+    await userEvent.click(apply);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(applyTune()).toEqual([]);
   });
 
   it("opens a guide draft in the guide editor, on the conflict view when the guide moved since the read", async () => {
@@ -876,14 +913,22 @@ describe("the tune card's actions", () => {
     render(<Panel cannotAnswer="model calls are off" />);
     const card = await screen.findByTestId("assistant-card");
     expect(within(card).getByTestId("assistant-card-provenance")).toHaveTextContent(/^Read /);
-    const register = within(card).getByRole("button", { name: "Register this category" });
-    expect(register).toHaveAttribute("aria-disabled", "true");
-    expect(register).toHaveAccessibleDescription(/^Read again to apply; this read is from /);
+    const tick = () => within(card).getByRole("checkbox", { name: "Register billing" });
+    expect(tick()).toBeDisabled();
+    expect(tick()).toHaveAccessibleDescription(/^Read again to apply; this read is from /);
+    const apply = within(card).getByRole("button", { name: "Apply selected (0)" });
+    expect(apply).toHaveAttribute("aria-disabled", "true");
+    expect(apply).toHaveAccessibleDescription(/^Read again to apply; this read is from /);
+    // The guide draft's editor waits for the same read.
+    expect(within(card).getByRole("button", { name: "Review in the guide editor" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
     await userEvent.click(within(card).getByRole("button", { name: "Read again" }));
     await waitFor(() => expect(tuneNamespace).toHaveBeenCalledTimes(1));
-    await waitFor(() =>
-      expect(within(card).getByRole("button", { name: "Register this category" })).not.toHaveAttribute("aria-disabled"),
-    );
+    await waitFor(() => expect(tick()).toBeEnabled());
+    await userEvent.click(tick());
+    expect(within(card).getByRole("button", { name: "Apply selected (1)" })).toBeEnabled();
     expect(within(card).getByTestId("assistant-card-provenance")).toHaveTextContent("Loom's own read");
   });
 });

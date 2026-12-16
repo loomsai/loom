@@ -29,7 +29,7 @@ from typing import Any
 
 import httpx
 
-from loom.credentials import _origin
+from loom.credentials import _bearer, _handed_to, _origin
 from loom.errors import AuthInvalid, BackendUnavailable, LoomError, _busy
 
 ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
@@ -67,7 +67,7 @@ class MachineLogin(httpx.Auth):
         key_source: tuple[str, str] | None = None,
         audience: str = "",
     ) -> None:
-        self.server = server.rstrip("/")
+        self.server: str = server.rstrip("/")
         self.profile = client_id  # how the transport names the credential
         # (env var, value): where the key comes from; key_file is the file one.
         self._key_source = key_source or (("LOOM_CLIENT_KEY_FILE", key_file) if key_file else None)
@@ -132,7 +132,13 @@ class MachineLogin(httpx.Auth):
         if not self._token_endpoint:
             url = f"{self.server}/.well-known/oauth-authorization-server"
             what = f"bot {self.profile!r}: server metadata"
-            endpoint = _answer(lambda: httpx.get(url, timeout=30.0), what).get("token_endpoint")
+            r = _sent(lambda: httpx.get(url, timeout=30.0), what)
+            # An org host hands sign-in to the deployment's own host, whose token endpoint
+            # is the one a bot signs for; it still takes the grant itself.
+            own = _handed_to(r)
+            endpoint = (
+                f"{own.rstrip('/')}/oauth/token" if own else _body(r, what).get("token_endpoint")
+            )
             if not isinstance(endpoint, str) or not endpoint:
                 raise AuthInvalid(f"{what}: no token_endpoint")
             self._token_endpoint = endpoint
@@ -180,34 +186,45 @@ class MachineLogin(httpx.Auth):
     def sync_auth_flow(
         self, request: httpx.Request
     ) -> Generator[httpx.Request, httpx.Response, None]:
+        source = f"the token from bot:{self.profile}"
+        # The header takes the stripped form; a 401 hands back the token as issued.
         token = self._request_token(request)
-        request.headers["Authorization"] = f"Bearer {token}"
+        request.headers["Authorization"] = _bearer(token, source)
         response = yield request
         if response.status_code == 401:
-            request.headers["Authorization"] = f"Bearer {self._request_token(request, token)}"
+            request.headers["Authorization"] = _bearer(self._request_token(request, token), source)
             yield request
 
     async def async_auth_flow(
         self, request: httpx.Request
     ) -> AsyncGenerator[httpx.Request, httpx.Response]:
         # The token request blocks; keep it off the loop.
+        source = f"the token from bot:{self.profile}"
         token = await asyncio.to_thread(self._request_token, request)
-        request.headers["Authorization"] = f"Bearer {token}"
+        request.headers["Authorization"] = _bearer(token, source)
         response = yield request
         if response.status_code == 401:
             token = await asyncio.to_thread(self._request_token, request, token)
-            request.headers["Authorization"] = f"Bearer {token}"
+            request.headers["Authorization"] = _bearer(token, source)
             yield request
 
 
 def _answer(send: Callable[[], httpx.Response], what: str) -> dict[str, Any]:
-    """The JSON object `send` answers, {} for any other body (a proxy's page).
-    Unreachable, busy or away (Keeper, the CI issuer) is retryable; any
-    answer other than 200 is a refusal."""
+    """The JSON object `send` answers (`_sent`, `_body`)."""
+    return _body(_sent(send, what), what)
+
+
+def _sent(send: Callable[[], httpx.Response], what: str) -> httpx.Response:
+    """`send`'s answer; an unreachable server is retryable."""
     try:
-        r = send()
+        return send()
     except httpx.RequestError as e:
         raise BackendUnavailable(f"{what}: {e}") from e
+
+
+def _body(r: httpx.Response, what: str) -> dict[str, Any]:
+    """The JSON object `r` holds, {} for any other body (a proxy's page). Busy or away
+    (Keeper, the CI issuer) is retryable; any answer other than 200 is a refusal."""
     try:
         body = r.json()
     except ValueError:
@@ -254,7 +271,7 @@ def _workload_token(audience: str) -> str:
     if path:
         return Path(path).read_text().strip()
     url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL", "")
-    bearer = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
+    bearer = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "").strip()
     if not (url and bearer and audience):
         raise AuthInvalid(
             "LOOM_CLIENT_ID is set but there is no key (LOOM_CLIENT_KEY_FILE, LOOM_CLIENT_KEY "
@@ -265,7 +282,8 @@ def _workload_token(audience: str) -> str:
     # The runner's URL carries its own query (an API version): the audience joins it.
     asked = httpx.URL(url).copy_merge_params({"audience": audience})
     what = "the CI job's OIDC token"
-    headers = {"Authorization": f"Bearer {bearer}"}
+    # Refused before the runner is asked: asking again cannot change the environment.
+    headers = {"Authorization": _bearer(bearer, "ACTIONS_ID_TOKEN_REQUEST_TOKEN")}
     value = _answer(lambda: httpx.get(str(asked), headers=headers, timeout=30.0), what).get("value")
     if not isinstance(value, str) or not value:
         raise AuthInvalid(f"{what}: no value in the answer")

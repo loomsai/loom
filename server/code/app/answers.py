@@ -53,6 +53,8 @@ from server.core.errors import error_kind
 from server.embedding.embedder import served_model_label
 from server.llm import customer
 from server.llm.traits import is_complete_stop
+from server.memory.domain import served_label
+from server.observability import degradations
 from server.observability.genai import staged
 from server.settings import settings
 from server.settings.budgets import llm_max_tokens
@@ -99,13 +101,15 @@ async def ask(
     writes."""
     from server.llm.cache import exact_cache_scope
 
-    try:
-        qvec = await embedder.embed(question)
-    except customer.HOLDS:
-        raise
-    except Exception as exc:  # noqa: BLE001 — lexical evidence remains useful without embeddings
-        logger.warning("code.ask question embedding unavailable: %s", error_kind(exc))
-        qvec = []
+    qvec: list[float] = []
+    if embedder is not None:  # None: the caller noted why it has no embedder
+        try:
+            qvec = await embedder.embed(question)
+        except customer.HOLDS:
+            raise
+        except Exception as exc:  # noqa: BLE001 — lexical evidence remains useful without embeddings
+            degradations.partial("embedder", "question_vector_dropped", exc)
+            logger.warning("code.ask question embedding unavailable: %s", error_kind(exc))
     ctx = _AskCtx(
         repo=repo,
         org=org,
@@ -129,28 +133,30 @@ async def ask(
         outcome = looked.outcome
     llm_cache_on = cacheable and not no_cache and _pre_synthesis_cache_on()
     scope = exact_cache_scope(org, ns) if llm_cache_on else contextlib.nullcontext()
-    with scope:
-        res = await _answer_fresh(
-            ctx,
-            embedder=embedder if qvec else None,
-            llm=llm,
-            search_kwargs=search_kwargs
-            if qvec
-            else {**search_kwargs, "embedding_model": ctx.model},
-            allow_synthesis=allow_synthesis,
-            cache_llm=llm_cache_on,
-        )
-    res.cache = outcome
-    _disclose_retrieval(res)
-    if not qvec:
-        _mark_incomplete(
-            res,
-            "question embedding unavailable",
-            "Semantic retrieval and answer-cache lookup were unavailable; "
-            "available repository evidence was used.",
-        )
-    if cacheable:
-        await _remember(ctx, res, llm)
+    # the answer's own notes decide whether it is stored, not the request's before it
+    with degradations.unit():
+        with scope:
+            res = await _answer_fresh(
+                ctx,
+                embedder=embedder if qvec else None,
+                llm=llm,
+                search_kwargs=search_kwargs
+                if qvec
+                else {**search_kwargs, "embedding_model": ctx.model},
+                allow_synthesis=allow_synthesis,
+                cache_llm=llm_cache_on,
+            )
+        res.cache = outcome
+        _disclose_retrieval(res)
+        if not qvec:
+            _mark_incomplete(
+                res,
+                "question embedding unavailable",
+                "Semantic retrieval and answer-cache lookup were unavailable; "
+                "available repository evidence was used.",
+            )
+        if cacheable:
+            await _remember(ctx, res, llm)
     return res
 
 
@@ -231,7 +237,7 @@ async def _grounded_answer(
     units = retrieval.units[:_MAX_CONTEXT_UNITS]
     if units:
         units = units + await _expand_mechanism(repo, org, ns, question, units, ctx.model)
-    memory = await _inject_memory_context(question)
+    memory = await _inject_memory_context(question, _asking_org(org))
     try:
         synthesis = await _synthesize(
             llm,
@@ -243,6 +249,7 @@ async def _grounded_answer(
     except customer.HOLDS:
         raise
     except Exception as exc:  # noqa: BLE001 — return cited evidence when synthesis is unavailable
+        degradations.partial("llm", "synthesis_skipped", exc)
         logger.warning("code.ask synthesis unavailable: %s", error_kind(exc))
         result = AskResult(
             source="abstained",
@@ -386,6 +393,7 @@ async def _expand_mechanism(
         return out
     except Exception as e:  # noqa: BLE001 — expansion must never sink an answer
         logger.debug("mechanism expansion skipped: %s", e)
+        degradations.partial("code_index", "mechanism_expansion_skipped", e)
         return []
 
 
@@ -404,6 +412,8 @@ async def _propose_identifiers(llm: Any, question: str) -> list[str]:
         return [t for t in terms if t.replace("_", "").replace("::", "").isalnum()][:6]
     except Exception as e:  # noqa: BLE001 — expansion is best-effort
         logger.debug("identifier proposal skipped: %s", e)
+        # The model client counted its own failure in provider health.
+        degradations.partial("llm", "identifier_expansion_skipped", e)
         return []
 
 
@@ -521,12 +531,23 @@ class MemoryContext:
     items: tuple[MemoryExcerpt, ...] = ()
 
 
-async def _inject_memory_context(question: str) -> MemoryContext:
-    """Decision/rationale memories for a code question — the reverse of
-    memory.ask's code enrichment. Gated by an explicit memory-namespace binding
-    (code_ask_memory_namespace); a no-op when unset. Returns short excerpts with
-    their keys to ground code.ask's synthesis in WHY the code is the way it is.
-    Fail-open to no excerpts."""
+def _asking_org(target_org: str) -> str:
+    """The org a `code.ask`'s memory enrichment is charged to: the org the in-flight gate
+    charges, which is the verified caller's org, else `target_org` when the token has no
+    single org (a wildcard-org token or auth off)."""
+    from server.auth.context import current_caller
+    from server.core.naming import present
+
+    caller = present(current_caller()[1])
+    return target_org if caller in (None, "*") else caller
+
+
+async def _inject_memory_context(question: str, asking_org: str) -> MemoryContext:
+    """Decision/rationale memories for a code question — the reverse of memory.ask's code
+    enrichment. Gated by an explicit memory-namespace binding (code_ask_memory_namespace); a
+    no-op when unset. Returns short excerpts with their keys to ground code.ask's synthesis
+    in WHY the code is the way it is. The search holds a slot of `asking_org`, the caller's
+    org (`_asking_org`). Fail-open to no excerpts."""
     from server.settings import settings as _s
 
     mem_ns = _s.code_ask_memory_namespace.strip()
@@ -537,49 +558,78 @@ async def _inject_memory_context(question: str) -> MemoryContext:
     # against the code namespace only. No right to read it → no enrichment, never a 403
     # on the ask.
     try:
-        from server.auth.authz import row_in_scope
+        from server.auth.authz import row_reach
         from server.operations.base import Role
 
-        if not await row_in_scope(mem_org, mem_ns, Role.VIEWER, hides_answer=False):
+        verdict = await row_reach(mem_org, mem_ns, Role.VIEWER)
+        if verdict is None:  # the grant read failed: the excerpts are dropped, unnamed
+            degradations.partial("identity", "memory_context_unverified")
+        if not verdict:
             return MemoryContext()
     except Exception as e:  # noqa: BLE001 — fail closed
         logger.debug("code.ask memory enrichment authorization failed: %s", e)
+        degradations.partial("memory", "ask_context_dropped", e)
         return MemoryContext()
     shown = 3  # memory lines, one per key
     try:
+        from server.core import scan_slots, tenant_slots
         from server.memory.api.models_search import MemorySearchInput
         from server.memory.app.search import handle_memory_search
         from server.memory.app.search.scoring import one_per_key, per_key_fetch
+        from server.memory.domain.request_repo import without_request_repo
 
+        # The scan takes the asking org's slot, not the bound org's: other orgs' asks must
+        # not fill the bound org's share. The slot is held for the whole search, its model
+        # calls included, as the search's own scans of the bound org run uncounted. Under
+        # the Postgres authority the search's statements count on the asking org's scan
+        # slots instead, and hold one only while they run; the account is opened inside the
+        # request's count, so a first claim that finds no slot answers 429 and the
+        # enrichment is left out rather than waiting.
         # The bound namespace only, whatever the deployment's default scope: an excerpt
         # of the caller's other namespaces would reach every reader of the code cache.
-        out = await handle_memory_search(
-            MemorySearchInput(
-                org=mem_org,
-                namespace=mem_ns,
-                query=question[:2000],
-                top_k=per_key_fetch(shown),
-                namespace_scope="this",
-                include_tags=True,  # a consolidated row is told by its tags
+        # Nothing an instruction file carries is left out: Loom's model reads these
+        # excerpts, and the cached answer serves requests from any repository.
+        with (
+            tenant_slots.vector_scan(asking_org),
+            scan_slots.counting(asking_org),
+            tenant_slots.uncounted(),
+            without_request_repo(),
+        ):
+            out = await handle_memory_search(
+                MemorySearchInput(
+                    org=mem_org,
+                    namespace=mem_ns,
+                    query=question[:2000],
+                    top_k=per_key_fetch(shown),
+                    namespace_scope="this",
+                    include_tags=True,  # a consolidated row is told by its tags
+                )
             )
-        )
     except Exception as e:  # noqa: BLE001 — additive, never fatal
         logger.debug("code.ask memory enrichment failed: %s", e)
+        degradations.partial("memory", "ask_context_dropped", e)
         return MemoryContext()
     if getattr(out, "abstain", False):
         return MemoryContext()
     # a hit names its namespace only on a cross-namespace search; one from another
-    # namespace is dropped all the same
+    # namespace is dropped all the same. An undecided memory is no reason the code is as
+    # it is, so it is left out.
     hits = [
         r
         for r in getattr(out, "results", None) or []
         if (getattr(r, "namespace", "") or mem_ns) == mem_ns
+        and getattr(r, "stage", "") != "undecided"
     ]
     # a fact whose tags the search could not read reads as [], like an untagged one
     tags_read = not (getattr(out, "retrieval_work", None) or {}).get("tags_unread")
     items: list[MemoryExcerpt] = []
     for r in one_per_key(hits, mem_ns, shown):
-        text = (getattr(r, "content_excerpt", "") or "").strip()[:400]
+        excerpt = getattr(r, "content_excerpt", "") or ""
+        stage = getattr(r, "stage", "") or ""
+        text = served_label.text(
+            excerpt, stage, getattr(r, "memory_type", "") or "", json_text=True
+        )
+        text = text.strip()[:400]
         if text:
             label = str(getattr(r, "memory_key", "") or "")
             items.append(MemoryExcerpt(label, text, _erasure_key(r, tags_read=tags_read)))

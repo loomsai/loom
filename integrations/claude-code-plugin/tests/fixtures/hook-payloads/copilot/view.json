@@ -1,0 +1,7 @@
+{
+  "sessionId": "5d1c2a90-cp01",
+  "timestamp": 1765600000000,
+  "cwd": "{cwd}",
+  "toolName": "view",
+  "toolArgs": { "path": "{cwd}/src/a.cpp", "view_range": [10, 49] }
+}

@@ -1,15 +1,15 @@
 """Postgres payload clearing: drops the payload (`row`) of a memory revision once every
 ClickHouse backup a restore may use holds it.
 
-A revision ClickHouse came to hold more than the horizon ago (`effective_horizon_minutes`)
-and that `loom.memory_versions` shows it holds, same key, version, id and content hash,
-keeps its metadata and loses its payload: ClickHouse's history serves it from then on
-(docs/architecture/storage-authority.md, "Payload clearing"). A profile revision keeps
-its payload. A pass reads batches of LOOM_PG_DELIVERY_BATCH_ROWS until one comes back
-short or half its deadline has gone; the next, in any process, resumes where it stopped
-(the cursor in `loom.worker_status`), and one starts over after reaching the end. Idle
-under the ClickHouse authority, and until this process adopted the deployment's setting
-overrides. Off unless LOOM_PG_PAYLOAD_CLEAR_ENABLED.
+A revision ClickHouse came to hold more than the horizon ago (`payload_horizon`) and that
+`loom.memory_versions` shows it holds, same key, version, id and content hash, keeps its
+metadata and loses its payload: ClickHouse's history serves it from then on
+(docs/architecture/storage-authority.md, "Payload clearing"). A profile revision keeps its
+payload. A pass reads batches of LOOM_PG_DELIVERY_BATCH_ROWS until one comes back short or
+half its deadline has gone; the next, in any process, resumes where it stopped (the cursor
+in `loom.worker_status`), and one starts over after reaching the end. Idle until this
+process adopted the deployment's setting overrides. Runs only under the Postgres authority,
+and only with LOOM_PG_PAYLOAD_CLEAR_ENABLED.
 """
 
 from __future__ import annotations
@@ -17,25 +17,19 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import math
 import time
 from dataclasses import dataclass
 from datetime import datetime
 
-from server.core import pg, settings_overrides
+from server.core import settings_overrides
 from server.core.ch_errors import is_connection_failure, is_passing_state
 from server.memory.store import history, pg_memory
+from server.memory.store.payload_horizon import effective_horizon_minutes
 from server.settings import settings
 from server.workers import pass_context
 from server.workers.status import record_pass
 
 log = logging.getLogger(__name__)
-
-# Minutes the horizon keeps beyond the backup interval: the replica a backup reads lagging
-# the one that took the insert, and clock skew between Postgres and the backup host
-# (docs/operations/backup-and-recovery.md).
-# not a setting: the documented horizon arithmetic is built on it
-BACKUP_MARGIN_MINUTES = 60
 
 # The clock the pass's budget reads and the wait between ClickHouse retries (seams for
 # the tests).
@@ -81,16 +75,6 @@ def _cursor_of(text: str) -> tuple[datetime, str, str, int] | None:
         return None
 
 
-def effective_horizon_minutes() -> int:
-    """The configured horizon, never under the backup interval plus the margin, nor under
-    the insert bound plus the margin; 0 configured is twice the backup interval plus
-    the margin."""
-    interval = settings.ch_backup_interval_minutes
-    configured = settings.pg_payload_restore_horizon_minutes or 2 * interval + BACKUP_MARGIN_MINUTES
-    insert_bound = math.ceil(pg.insert_bound_s() / 60)
-    return max(configured, interval + BACKUP_MARGIN_MINUTES, insert_bound + BACKUP_MARGIN_MINUTES)
-
-
 async def _held(
     candidates: list[pg_memory.Clearable], until: float, *, first: bool
 ) -> list[pg_memory.Clearable] | None:
@@ -128,7 +112,7 @@ async def run_pass() -> ClearResult:
     result = ClearResult()
     # Before the overrides are adopted, the horizon and backup interval read here are the
     # ones the process started with, not an operator's override of them.
-    if not pg.enabled() or not settings_overrides.adopted():
+    if not settings_overrides.adopted():
         pass_context.mark_idle()
         return result
     # Batches, and ClickHouse's retries, within half the deadline: the pass ends with its

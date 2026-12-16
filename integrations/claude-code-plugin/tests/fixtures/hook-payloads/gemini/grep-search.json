@@ -1,0 +1,14 @@
+{
+  "session_id": "590ba6ac-8ac8-450b-b33a-5a9171cfd566",
+  "transcript_path": "{home}/.gemini/tmp/loom-code-hook-repo-5jmmca/chats/session-2026-12-13T12-17-590ba6ac.jsonl",
+  "cwd": "{cwd}",
+  "hook_event_name": "BeforeTool",
+  "timestamp": "2026-12-13T12:17:47.415Z",
+  "tool_name": "grep_search",
+  "tool_input": {
+    "pattern": "renameTempPartAndAdd",
+    "dir_path": "src",
+    "include_pattern": "*.cpp",
+    "names_only": true
+  }
+}

@@ -63,8 +63,12 @@ x-colour-common: &colour-common
     - loom-net
   volumes:
     - loom-shared:/app/var/shared
-    # Code-plane git mirrors (bare clones); see docker-compose.cloud.yml.
-    - ../var/code_repos:/app/var/code_repos
+    # A missing source would otherwise become a root-owned empty directory.
+    - type: bind
+      source: ../var/code_repos
+      target: /app/var/code_repos
+      bind:
+        create_host_path: false
   healthcheck:
     test:
       [

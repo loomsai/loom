@@ -17,6 +17,7 @@ export function DialogFrame({
   children,
   footer,
   width = 560,
+  layer,
   onCloseAutoFocus,
 }: {
   open: boolean;
@@ -27,6 +28,8 @@ export function DialogFrame({
   children: ReactNode;
   footer?: ReactNode;
   width?: keyof typeof WIDTH;
+  /** `confirm` for a dialog that opens over another one. */
+  layer?: "dialog" | "confirm";
   onCloseAutoFocus?: (e: Event) => void;
 }) {
   return (
@@ -36,6 +39,7 @@ export function DialogFrame({
       title={title}
       description={description}
       className={`w-full ${WIDTH[width]}`}
+      layer={layer}
       onCloseAutoFocus={onCloseAutoFocus}
     >
       <div className="space-y-4">{children}</div>

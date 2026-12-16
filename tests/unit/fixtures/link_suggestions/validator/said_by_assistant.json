@@ -1,0 +1,29 @@
+{
+  "case": "A new row the assistant said is said by the assistant; one the person said, by the person.",
+  "new_rows": [
+    {"label": "N1", "key": "queue_claim", "value": "The queue may drain before the first request.", "tags": ["source_role:assistant"]},
+    {"label": "N2", "key": "queue_rule", "value": "The queue must drain before the first request.", "tags": ["source_role:user"]}
+  ],
+  "candidates": [
+    {"label": "S1", "key": "dec:drain-on-start", "value": "Drain the queue at start.", "kind": "decision", "status": "decided"}
+  ],
+  "reply": {
+    "kinds": [
+      {"row": "N1", "kind": "hypothesis", "status": "open", "reason": "It is an unsettled claim."},
+      {"row": "N2", "kind": "requirement", "status": "", "reason": "It is a rule."}
+    ],
+    "links": [
+      {"from": "N1", "to": "S1", "quote": "drain before the first request", "reason": "The claim rests on draining at start.", "relation": "depends_on"},
+      {"from": "N2", "to": "S1", "quote": "must drain before the first request", "reason": "The rule comes from the start decision.", "relation": "derived_from"}
+    ]
+  },
+  "expect": {
+    "kept": [
+      {"type": "kind", "memory": "N1", "target": null, "from": "N1", "to": null, "relation": "", "kind": "hypothesis", "status": "open", "said_by": "assistant"},
+      {"type": "kind", "memory": "N2", "target": null, "from": "N2", "to": null, "relation": "", "kind": "requirement", "status": "", "said_by": "user"},
+      {"type": "link", "memory": "N1", "target": "S1", "from": "N1", "to": "S1", "relation": "depends_on", "kind": "", "status": "", "said_by": "assistant"},
+      {"type": "link", "memory": "N2", "target": "S1", "from": "N2", "to": "S1", "relation": "derived_from", "kind": "", "status": "", "said_by": "user"}
+    ],
+    "drops": {}
+  }
+}

@@ -207,8 +207,10 @@ def test_the_handler_gathers_the_leg_and_leads_the_payload_with_it() -> None:
         "the fifth leg rides the same gather"
     )
     assert '{"tracker": t_section} if isinstance(t_section, dict) else {}' in fan
-    src = inspect.getsource(mcp_tools.search_answer)
-    assert 'lines = tracker_text_lines(payload.get("tracker"), top_k) + [' in src, (
+    answer = inspect.getsource(mcp_tools.search_answer)
+    assert "lines = _count_lines(" in answer, "the text opens with the lines that lead"
+    src = inspect.getsource(mcp_tools._count_lines)
+    assert 'return tracker_text_lines(payload.get("tracker"), top_k) + [' in src, (
         "the text opens with the verdict"
     )
     assert fan.index('"tracker": t_section') < fan.index('payload["memory"]'), (

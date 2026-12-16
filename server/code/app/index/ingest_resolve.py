@@ -9,56 +9,63 @@ import hashlib
 import logging
 import posixpath
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
-from server.code.app.index.ingest_headers import include_candidates
+from server.code.app.index.ingest_headers import forget_headers, include_candidates
 from server.code.app.index.ingest_parse import (
     _LANE_INCLUDE_LANGS,
     CODE_ISLAND_LANGS,
-    LANE_UNIT_LANGS,
     TS_LANGS,
-    _lane_module,
 )
 from server.code.app.index.untrusted_files import PACKAGE_JSON_MAX_BYTES
-from server.code.app.ttl_cache import TtlCache
+from server.code.domain.extract.lane_units import LANE_UNIT_LANGS, lane_module
 from server.code.domain.extract.treesitter import ParsedFile
 from server.code.store.index import CodeRepo
+from server.core.single_flight import SingleFlight
+from server.core.ttl_cache import TtlCache
 from server.settings import settings
 
 if TYPE_CHECKING:
     from server.code.domain.extract.lang_typescript_imports import Manifest
+    from server.code.domain.extract.py_layouts import Layout
 
 logger = logging.getLogger("loom.code_index.ingest")
 
-_PY_LAYOUT_CACHE: dict[tuple[str, str], tuple[float, Any]] = {}
+_PY_LAYOUT_CACHE: TtlCache[tuple[str, ...], Layout] = TtlCache(
+    lambda: settings.code_ingest_sibling_text_ttl_s, name="code.py_layout"
+)
+_PY_LAYOUT_READS: SingleFlight[tuple[str, ...], Layout] = SingleFlight()
 
 
-async def _py_layout(repo: CodeRepo, org: str, ns: str, present: set[str]) -> Any:
-    """The namespace's Python layout — the roots its manifests declare (`pyproject.toml`
-    / `setup.py` / `setup.cfg` / `pytest.ini` / `tox.ini`, read the way package.json is:
-    from the mirror in a pass, up to `PACKAGE_JSON_MAX_BYTES`) and its entry points —
-    cached ten minutes; None when the set is not live. A manifest read before it is
-    indexed (a first backfill) is not cached, unless every one is known over its cap or
-    empty."""
-    import time
-
+def layout_manifests(paths: Iterable[str]) -> list[str]:
+    """The manifests among `paths` a Python layout reads: the shallow ones first, the
+    repository's own before a fixture package's, at most `MAX_MANIFESTS`. A rename plan
+    reads the ones the ingest read, so its import roots are the ingest's."""
     from server.code.domain.extract import py_layouts as pl
 
-    if _LIVE_PATHS_CACHE.get((org, ns)) is None:
-        return None
-    hit = _PY_LAYOUT_CACHE.get((org, ns))
-    now = time.monotonic()
-    if hit is not None and now - hit[0] < settings.code_ingest_sibling_text_ttl_s:
-        return hit[1]
+    manifests = (p for p in paths if pl.is_manifest_path(p))
+    return sorted(manifests, key=lambda p: (p.count("/"), p))[: pl.MAX_MANIFESTS]
 
-    async def _read() -> Any:
-        manifests = sorted(
-            (p for p in present if pl.is_manifest_path(p)), key=lambda p: (p.count("/"), p)
-        )[: pl.MAX_MANIFESTS]
-        texts = {p: await _package_json_text(repo, org, ns, p) for p in manifests}
+
+async def _py_layout(repo: CodeRepo, org: str, ns: str, present: set[str]) -> Layout:
+    """The namespace's Python layout — the roots its manifests declare (`pyproject.toml` /
+    `setup.py` / `setup.cfg` / `pytest.ini` / `tox.ini`, read the way package.json is: from
+    the mirror in a pass, up to `PACKAGE_JSON_MAX_BYTES`) and its entry points — from
+    `present`, the namespace's live set, cached ten minutes. A manifest read before it is
+    indexed (a first backfill) is not cached, unless every one is known over its cap or
+    empty."""
+    from server.code.domain.extract import py_layouts as pl
+
+    key = _source_key(org, ns)
+    hit = _PY_LAYOUT_CACHE.get(key)
+    if hit is not None:
+        return hit
+
+    async def _read() -> Layout:
+        texts = {p: await _package_json_text(repo, org, ns, p) for p in layout_manifests(present)}
         # off the event loop: the manifests are repository text, up to their cap each; the
         # live set is copied here, since `_live_paths` adds to it while the thread reads
         layout = await asyncio.to_thread(
@@ -67,11 +74,11 @@ async def _py_layout(repo: CodeRepo, org: str, ns: str, present: set[str]) -> An
         if all(
             t or _is_empty_verdict(org, ns, p, PACKAGE_JSON_MAX_BYTES) for p, t in texts.items()
         ):
-            _PY_LAYOUT_CACHE[(org, ns)] = (now, layout)
+            _PY_LAYOUT_CACHE.put(key, layout)
         return layout
 
     # One read for every file that misses the cache at once, not a thread each.
-    return await single_flight(("py_layout", org, ns), _read)
+    return await _PY_LAYOUT_READS.run(key, _read)
 
 
 async def _py_roots_for(
@@ -84,7 +91,7 @@ async def _py_roots_for(
     """The manifest roots this importer may start an absolute specifier
     from (a vendored root only for the files under it)."""
     layout = await _py_layout(repo, org, ns, present)
-    return layout.roots_for(pf.path) if layout is not None else ()
+    return layout.roots_for(pf.path)
 
 
 _MAX_INCLUDE_PROBES = 3000  # one bloom-filtered membership read per file
@@ -92,10 +99,14 @@ _MAX_INCLUDE_PROBES = 3000  # one bloom-filtered membership read per file
 # not a setting: each is a store read, and changing it changes the stored include edges
 _MAX_GO_LISTINGS = 256
 
-# (org, ns) -> (read at, live path set). The probing form — every candidate a file's
-# specifiers might name, one `IN` read of at most 500 of them — drops the imports of
-# any file with more than about ten. The set is the whole oracle.
-_LIVE_PATHS_CACHE: dict[tuple[str, str], tuple[float, set[str]]] = {}
+# (org, ns) -> live path set. The probing form — every candidate a file's specifiers might
+# name, one `IN` read of at most 500 of them — drops the imports of any file with more than
+# about ten. The set is the whole oracle. A reader gets the set from `_live_paths`, never
+# from here, so a set the cap or its TTL dropped is read again rather than missed.
+_LIVE_PATHS_CACHE: TtlCache[tuple[str, str], set[str]] = TtlCache(
+    lambda: settings.code_ingest_live_paths_ttl_s, name="code.live_paths", maxsize=256
+)
+_LIVE_PATHS_READS: SingleFlight[tuple[str, str], set[str]] = SingleFlight()
 
 
 async def _live_paths(repo: CodeRepo, org: str, ns: str, pf: ParsedFile) -> set[str] | None:
@@ -105,26 +116,43 @@ async def _live_paths(repo: CodeRepo, org: str, ns: str, pf: ParsedFile) -> set[
     has no set read (a fake in tests): the caller probes instead."""
     import time
 
-    from server.settings import settings as _settings
-
     reader = getattr(repo, "live_path_set", None)
     if reader is None:
         return None
     key = (org, ns)
-    now = time.monotonic()
-    hit = _LIVE_PATHS_CACHE.get(key)
-    if hit is None or now - hit[0] >= float(_settings.code_ingest_live_paths_ttl_s):
+    live = _LIVE_PATHS_CACHE.get(key)
+    if live is None:
         # One reload for every caller that saw it expire — otherwise concurrent
         # dependents each reload it, and each reload replaces the set the others have
         # just added paths to.
-        async def _reload() -> tuple[float, set[str]]:
-            fresh = (time.monotonic(), set(await reader(org, ns)))
-            _LIVE_PATHS_CACHE[key] = fresh
+        async def _reload() -> set[str]:
+            started = time.monotonic()
+            fresh = set(await reader(org, ns))
+            _LIVE_PATHS_CACHE.put(key, fresh, started=started)
             return fresh
 
-        hit = cast(tuple[float, set[str]], await single_flight(("live_paths", *key), _reload))
-    hit[1].add(pf.path)
-    return hit[1]
+        live = await _LIVE_PATHS_READS.run(key, _reload)
+    live.add(pf.path)
+    return live
+
+
+def forget_index_reads() -> None:
+    """Forget what this process cached of the index for a file's edges: the header
+    texts and, for import resolution, the live path sets, layouts, manifests, listings
+    and barrels. A pass that must read the finished index (the edges-only second pass)
+    starts here, whichever process wrote the rows."""
+    forget_headers()
+    _LIVE_PATHS_CACHE.clear()
+    for cache in (
+        _PY_LAYOUT_CACHE,
+        _GO_LISTING_CACHE,
+        _GO_MODULE_INDEX_CACHE,
+        _PACKAGE_JSON_CACHE,
+        _TSCONFIG_CACHE,
+        _WORKSPACE_CACHE,
+        _BARREL_CACHE,
+    ):
+        cache.clear()
 
 
 def _probes(wanted: Callable[[str], list[str]], specs: list[str]) -> list[str]:
@@ -140,19 +168,14 @@ def _probes(wanted: Callable[[str], list[str]], specs: list[str]) -> list[str]:
     return list(out)
 
 
-async def _present_for(
+async def _probed(
     repo: CodeRepo,
     org: str,
     ns: str,
-    pf: ParsedFile,
     wanted: Callable[[str], list[str]],
     specs: list[str],
 ) -> set[str]:
-    """The membership oracle for the specifiers' candidates (`wanted`): the live set or,
-    without one, the probing membership read; the candidates are built only for it."""
-    live = await _live_paths(repo, org, ns, pf)
-    if live is not None:
-        return live
+    """The probing membership read over the specifiers' candidates, built only for it."""
     probes = _probes(wanted, specs)
     if not probes:
         return set()
@@ -163,7 +186,11 @@ async def _resolve_lane_includes(repo: CodeRepo, org: str, ns: str, pf: ParsedFi
     """A TypeScript import specifier or a Rust `use` path names a repository file only
     through a probing ladder; the namespace's live paths are the oracle, read once per
     file. A specifier nothing indexed satisfies (a package, `std`) is not an edge."""
-    if pf.lang in CODE_ISLAND_LANGS:
+    if (cached := _LIVE_PATHS_CACHE.get((org, ns))) is not None:
+        # Every file joins a set already read, also one whose own lane reads none: a
+        # Kotlin import names a Java file
+        cached.add(pf.path)
+    if pf.lang in CODE_ISLAND_LANGS and pf.lang not in LANE_UNIT_LANGS:
         await _resolve_code_lane_imports(repo, org, ns, pf)
         return
     if pf.lang == "config" and not pf.includes:
@@ -179,20 +206,23 @@ async def _resolve_lane_includes(repo: CodeRepo, org: str, ns: str, pf: ParsedFi
             present = await repo.live_paths_present(org, ns, wanted) if wanted else set()
             pf.includes = [c for c in wanted if c in present]
         return
+    live = None
     if pf.lang in TS_LANGS or pf.lang in ("rust", "python") or pf.lang in LANE_UNIT_LANGS:
-        await _live_paths(repo, org, ns, pf)  # This file joins the set now
+        live = await _live_paths(repo, org, ns, pf)  # This file joins the set now
     if not pf.includes:
         return
     if pf.lang == "python":
-        await _resolve_py_includes(repo, org, ns, pf)
+        await _resolve_py_includes(repo, org, ns, pf, live)
         return
     if pf.lang in LANE_UNIT_LANGS:
         # A proto import's root is protoc's `-I`, unknown here — the file's directory and
         # its nearest ancestors (`MAX_ANCESTOR_DIRS` in all), then the root, + the specifier
-        unit_lane = _lane_module(pf.lang)
+        unit_lane = lane_module(pf.lang)
         specs = list(pf.includes)
-        present = await _present_for(
-            repo, org, ns, pf, lambda s: unit_lane.wanted_paths(pf.path, [s]), specs
+        present = (
+            live
+            if live is not None
+            else await _probed(repo, org, ns, lambda s: unit_lane.wanted_paths(pf.path, [s]), specs)
         )
         pf.includes = unit_lane.resolve_imports(pf.path, specs, present)
         return
@@ -214,14 +244,16 @@ async def _resolve_lane_includes(repo: CodeRepo, org: str, ns: str, pf: ParsedFi
         from server.code.domain.extract import lang_rust as lane  # type: ignore[no-redef]
     else:
         return
-    present = await _present_for(
-        repo, org, ns, pf, lambda s: lane.wanted_paths(pf.path, [s]), pf.includes
+    present = (
+        live
+        if live is not None
+        else await _probed(repo, org, ns, lambda s: lane.wanted_paths(pf.path, [s]), pf.includes)
     )
     if pf.lang in TS_LANGS:
         # The governing tsconfig's paths / baseUrl, exact, first; A workspace member's
         # real directory before the guesses
-        extra = await _tsconfig_candidates(repo, org, ns, pf, present)
-        for spec, cands in (await _workspace_candidates(repo, org, ns, pf, present)).items():
+        extra = await _tsconfig_candidates(repo, org, ns, pf, live)
+        for spec, cands in (await _workspace_candidates(repo, org, ns, pf, live)).items():
             extra[spec] = [*extra.get(spec, []), *cands]
         resolved = lane.resolve_imports(pf.path, pf.includes, present, extra)
     else:
@@ -229,57 +261,57 @@ async def _resolve_lane_includes(repo: CodeRepo, org: str, ns: str, pf: ParsedFi
     if pf.lang in TS_LANGS:
         # A workspace package's subpath export resolves only through its package.json
         # `exports` table
-        exports = await _resolve_package_exports(repo, org, ns, pf.path, pf.includes, present)
+        exports = await _resolve_package_exports(repo, org, ns, pf.path, pf.includes, present, live)
         resolved = list(dict.fromkeys([*resolved, *exports]))
     pf.includes = resolved
 
 
-async def _resolve_py_includes(repo: CodeRepo, org: str, ns: str, pf: ParsedFile) -> None:
+async def _resolve_py_includes(
+    repo: CodeRepo, org: str, ns: str, pf: ParsedFile, live: set[str] | None
+) -> None:
     """An import names a repository module through the interpreter's own ladder (`a.b` → `a/b.py`,
     `a/b/__init__.py` under the importer's ancestors, the root and their `src/`; a relative
     specifier under its package), plus the roots the checkout's manifests declare. A specifier
-    nothing indexed satisfies (the standard library, a dependency) is not an edge."""
+    nothing indexed satisfies (the standard library, a dependency) is not an edge. `live` is
+    the namespace's live path set; without one, the specifiers' candidates are probed."""
     from server.code.domain.extract import lang_python as py_lane
 
     specs = list(pf.includes)
-    live = await _live_paths(repo, org, ns, pf)
     roots: tuple[str, ...] = ()
     if live is not None:
         roots = await _py_roots_for(repo, org, ns, pf, live)
         present = live
     else:
-        present = await _present_for(
-            repo, org, ns, pf, lambda s: py_lane.wanted_paths(pf.path, [s]), specs
-        )
+        present = await _probed(repo, org, ns, lambda s: py_lane.wanted_paths(pf.path, [s]), specs)
     pf.includes = [
         p for p in py_lane.resolve_imports(pf.path, specs, present, roots) if p != pf.path
     ]
 
 
 async def _resolve_code_lane_imports(repo: CodeRepo, org: str, ns: str, pf: ParsedFile) -> None:
-    """Go import paths inside the repository's modules and Java imports under the file's own source
-    root resolve to indexed files through one membership read; everything else names no edge. The Go
-    side reads the namespace's shallowest `GO_MODS_MAX` `go.mod` files once (the module index) so
-    a multi-module repository's cross-module imports resolve like `go build` resolves them."""
+    """Go import paths inside the repository's modules, and Java imports under the file's source
+    root, the JVM roots beside it and, for a test, the main roots, resolve to indexed files;
+    everything else names no edge. The Go side reads the namespace's shallowest `GO_MODS_MAX`
+    `go.mod` files once (the module index) so a multi-module repository's cross-module imports
+    resolve like `go build` resolves them; the Java side reads the namespace's live path set."""
     if pf.lang == "go":
         await _resolve_go_imports(repo, org, ns, pf)
         return
-    from server.code.domain.extract.lang_java import (
-        java_import_candidates,
-        java_imports,
-        java_package,
-        java_resolve_imports,
-        java_source_root,
-    )
+    from server.code.domain.extract import jvm_imports
+    from server.code.domain.extract.lang_java import LANG_JAVA, java_import_specs
 
-    specs = java_imports(pf)
-    root = java_source_root(pf.path, java_package(pf))
-    if not specs or root is None:
+    specs = java_import_specs(pf)
+    if not specs:
         return
-    roots = [root]
-    wanted = [c for s in specs for c in java_import_candidates(s, roots)][:_MAX_INCLUDE_PROBES]
-    present = await repo.live_paths_present(org, ns, wanted) if wanted else set()
-    pf.includes = [p for p in java_resolve_imports(specs, roots, set(present)) if p != pf.path]
+    live = await _live_paths(repo, org, ns, pf)  # This file joins the set now
+    present = (
+        live
+        if live is not None
+        else await _probed(
+            repo, org, ns, lambda s: jvm_imports.wanted_paths(pf.path, [s], LANG_JAVA), specs
+        )
+    )
+    pf.includes = jvm_imports.resolve_imports(pf.path, specs, present, LANG_JAVA)
 
 
 async def _resolve_go_imports(repo: CodeRepo, org: str, ns: str, pf: ParsedFile) -> None:
@@ -320,7 +352,7 @@ async def _resolve_go_imports(repo: CodeRepo, org: str, ns: str, pf: ParsedFile)
 
 
 _GO_LISTING_CACHE: TtlCache[tuple[str, str, str], list[str]] = TtlCache(
-    lambda: settings.code_ingest_sibling_text_ttl_s, maxsize=50_000
+    lambda: settings.code_ingest_sibling_text_ttl_s, name="code.go_listing", maxsize=50_000
 )
 
 
@@ -344,8 +376,8 @@ async def _go_package_listing(repo: CodeRepo, org: str, ns: str, pkg_dir: str) -
 GO_MOD_MAX_BYTES = 64 * 1024
 # not a setting: like the 200 TypeScript workspace members, the go.mod files read
 GO_MODS_MAX = 200
-_GO_MODULE_INDEX_CACHE: TtlCache[tuple[str, str], list[tuple[str, str]]] = TtlCache(
-    lambda: settings.code_ingest_sibling_text_ttl_s
+_GO_MODULE_INDEX_CACHE: TtlCache[tuple[str, ...], list[tuple[str, str]]] = TtlCache(
+    lambda: settings.code_ingest_sibling_text_ttl_s, name="code.go_module_index"
 )
 
 
@@ -356,7 +388,7 @@ async def _go_module_index(repo: CodeRepo, org: str, ns: str) -> list[tuple[str,
     one-entry case."""
     from server.code.domain.extract.lang_go import go_module_index
 
-    key = (org, ns)
+    key = _source_key(org, ns)
     hit = _GO_MODULE_INDEX_CACHE.get(key)
     if hit is not None:
         return hit
@@ -379,12 +411,14 @@ async def _go_module_index(repo: CodeRepo, org: str, ns: str) -> list[tuple[str,
 # width) and by count.
 # not a setting: a memory bound on texts the TTL keeps; a miss only re-reads the mirror
 PACKAGE_JSON_CACHE_BYTES = 64 * 1024 * 1024
-_PACKAGE_JSON_CACHE: TtlCache[tuple[str, str, str, int], str] = TtlCache(
+_PACKAGE_JSON_CACHE: TtlCache[tuple[tuple[str, ...], str, int], str] = TtlCache(
     lambda: settings.code_ingest_sibling_text_ttl_s,
+    name="code.package_json",
     maxsize=50_000,
     weigh=sys.getsizeof,
     maxweight=PACKAGE_JSON_CACHE_BYTES,
 )
+_PACKAGE_JSON_READS: SingleFlight[tuple[tuple[str, ...], str, int], str] = SingleFlight()
 
 # Parsed package.json views, by text: every importer of a package asks again. A view
 # holds up to about 7 times its text's size, so the cache is bounded by the bytes its
@@ -393,6 +427,7 @@ _PACKAGE_JSON_CACHE: TtlCache[tuple[str, str, str, int], str] = TtlCache(
 MANIFEST_VIEWS_BYTES = 4 * 1024 * 1024
 _MANIFEST_VIEWS: TtlCache[bytes, tuple[Manifest | None, int]] = TtlCache(
     lambda: settings.code_ingest_sibling_text_ttl_s,
+    name="code.manifest_views",
     maxsize=256,
     weigh=lambda hit: hit[1],
     maxweight=MANIFEST_VIEWS_BYTES,
@@ -418,6 +453,23 @@ def _manifest_view(text: str) -> Manifest | None:
 _GIT_TEXT_SOURCE: ContextVar[tuple[str, str] | None] = ContextVar("git_text_source", default=None)
 
 
+def _source_key(org: str, ns: str) -> tuple[str, ...]:
+    """Keep indexed text and each pinned Git revision in separate cache entries."""
+    return (org, ns, *(_GIT_TEXT_SOURCE.get() or ()))
+
+
+async def _git_blob_paths(paths: set[str]) -> set[str]:
+    source = _GIT_TEXT_SOURCE.get()
+    if source is None or not paths:
+        return set()
+    from server.code.app.index import gitrepo
+
+    try:
+        return await gitrepo.blob_paths_at(*source, paths)
+    except gitrepo.GitError:
+        return set()
+
+
 @contextmanager
 def git_text_source(git_dir: str, sha: str) -> Iterator[None]:
     """Read sibling texts from `git_dir` at `sha` inside the block; tasks
@@ -436,6 +488,7 @@ def git_text_source(git_dir: str, sha: str) -> Iterator[None]:
 # needs the file would read it again; a file over one cap may be within a larger one.
 _EMPTY_VERDICTS: TtlCache[tuple[str, str, str, int], bool] = TtlCache(
     lambda: settings.code_ingest_sibling_text_ttl_s,
+    name="code.empty_verdicts",
     maxsize=65_536,  # a verdict is a few bytes; the barrels of one pass do not evict a manifest's
 )
 
@@ -456,30 +509,36 @@ def _over_cap(key: tuple[str, str, str, int], org: str, ns: str, why: object) ->
     return ""
 
 
-async def _live_text(repo: CodeRepo, org: str, ns: str, path: str, max_bytes: int) -> str:
-    """One file's text: the mirror's blob at the pass's commit when a
-    `git_text_source` is set and holds the path, else the indexed chunks. A file over
-    `max_bytes` reads as "": the repository chose its size, and the caller parses it.
-    The mirror's verdict is kept for its commit; the chunks', which may hold an older
-    version, for the namespace, so a mirror that recovers is asked again."""
+async def _git_text(org: str, ns: str, path: str, max_bytes: int) -> str | None:
+    """The exact sibling source at the indexing pass's commit, when available."""
     src = _GIT_TEXT_SOURCE.get()
-    if src is not None:
-        from server.code.app.index import gitrepo
+    if src is None:
+        return None
+    from server.code.app.index import gitrepo
 
-        at_commit = (*src, path, max_bytes)
-        if _EMPTY_VERDICTS.get(at_commit) is not None:
-            return ""
-        try:
-            blob = await gitrepo.show_file(src[0], src[1], path, max_bytes=max_bytes)
-        except gitrepo.BlobTooLarge as e:
-            return _over_cap(at_commit, org, ns, e)
-        except Exception:  # noqa: BLE001 — a slow or broken mirror falls back
-            blob = None
-        if blob is not None:
-            if not blob:
-                # a fact at this commit, unlike an unindexed file
-                _EMPTY_VERDICTS.put(at_commit, True)
-            return blob.decode("utf-8", "replace")
+    at_commit = (*src, path, max_bytes)
+    if _EMPTY_VERDICTS.get(at_commit) is not None:
+        return ""
+    try:
+        blob = await gitrepo.show_file(src[0], src[1], path, max_bytes=max_bytes)
+    except gitrepo.BlobTooLarge as e:
+        return _over_cap(at_commit, org, ns, e)
+    except Exception:  # noqa: BLE001 — some sibling readers can use indexed chunks
+        return None
+    if not blob and blob is not None:
+        _EMPTY_VERDICTS.put(at_commit, True)
+    return blob.decode("utf-8", "replace") if blob is not None else None
+
+
+async def _live_text(repo: CodeRepo, org: str, ns: str, path: str, max_bytes: int) -> str:
+    """One file's text from the pinned mirror or its indexed chunks.
+
+    A file over `max_bytes` reads as empty. The mirror's verdict is kept for its
+    commit and the chunks', which may hold an older version, for the namespace.
+    """
+    git_text = await _git_text(org, ns, path, max_bytes)
+    if git_text is not None:
+        return git_text
     in_chunks = (org, ns, path, max_bytes)
     if _EMPTY_VERDICTS.get(in_chunks) is not None:
         return ""
@@ -490,11 +549,11 @@ async def _live_text(repo: CodeRepo, org: str, ns: str, path: str, max_bytes: in
     return text
 
 
-_TSCONFIG_CACHE: TtlCache[tuple[str, str, str], Any] = TtlCache(
-    lambda: settings.code_ingest_sibling_text_ttl_s, maxsize=50_000
+_TSCONFIG_CACHE: TtlCache[tuple[str, ...], Any] = TtlCache(
+    lambda: settings.code_ingest_sibling_text_ttl_s, name="code.tsconfig", maxsize=50_000
 )
-_WORKSPACE_CACHE: TtlCache[tuple[str, str], dict[str, str]] = TtlCache(
-    lambda: settings.code_ingest_sibling_text_ttl_s
+_WORKSPACE_CACHE: TtlCache[tuple[str, ...], dict[str, str]] = TtlCache(
+    lambda: settings.code_ingest_sibling_text_ttl_s, name="code.workspace"
 )
 
 
@@ -502,23 +561,24 @@ async def _workspace_registry(
     repo: CodeRepo,
     org: str,
     ns: str,
-    present: set[str],
+    live: set[str] | None,
 ) -> dict[str, str]:
     """{package name: directory} for the namespace's workspace members, from
-    `pnpm-workspace.yaml` / the root `package.json` `workspaces` expanded against the
-    live paths; cached ten minutes; {} when the repository declares no workspace or the
-    set is not live."""
+    `pnpm-workspace.yaml` / the root `package.json` `workspaces` expanded against the live
+    set; cached ten minutes; {} when the repository declares no workspace or there is no
+    live set (None)."""
     from server.code.domain.extract import ts_workspace as tw
 
-    if _LIVE_PATHS_CACHE.get((org, ns)) is None:
+    if live is None:
         return {}
-    hit = _WORKSPACE_CACHE.get((org, ns))
+    key = _source_key(org, ns)
+    hit = _WORKSPACE_CACHE.get(key)
     if hit is not None:
         return hit
     read: dict[str, str] = {}
 
     async def _opt(path: str) -> str:
-        if path in present:
+        if path in live:
             read[path] = await _package_json_text(repo, org, ns, path)
         return read.get(path, "")
 
@@ -529,7 +589,7 @@ async def _workspace_registry(
         await _opt("rush.json"),
         await _opt("nx.json"),
     )
-    dirs = tw.member_dirs(globs, present)
+    dirs = tw.member_dirs(globs, live)
     texts = {d: await _package_json_text(repo, org, ns, f"{d}/package.json") for d in dirs[:200]}
     read.update((f"{d}/package.json", t) for d, t in texts.items())
     reg = tw.registry(texts)
@@ -539,7 +599,7 @@ async def _workspace_registry(
         any(_is_empty_verdict(org, ns, p, PACKAGE_JSON_MAX_BYTES) for p in read)
         and _read_or_empty_verdict(org, ns, read, PACKAGE_JSON_MAX_BYTES)
     ):
-        _WORKSPACE_CACHE.put((org, ns), reg)
+        _WORKSPACE_CACHE.put(key, reg)
     return reg
 
 
@@ -568,7 +628,7 @@ async def _tsconfig_candidates(
     org: str,
     ns: str,
     pf: ParsedFile,
-    present: set[str],
+    live: set[str] | None,
 ) -> dict[str, list[str]]:
     """Per import specifier, the repository files the governing tsconfig / jsconfig maps
     it to — `paths` (longest prefix, `*` substituted, fallbacks in order, relative to
@@ -579,27 +639,27 @@ async def _tsconfig_candidates(
     from server.code.domain.extract import ts_config as tc
     from server.code.domain.extract.lang_typescript_imports import stem_forms
 
-    if _LIVE_PATHS_CACHE.get((org, ns)) is None:
+    if live is None:
         return {}
-    configs = {p for p in present if p.endswith(tc.CONFIG_NAMES)}
+    configs = {p for p in live if p.endswith(tc.CONFIG_NAMES)}
     d = tc.config_dir_for(pf.path, configs)
     cp = tc.config_path_in(d, configs) if d is not None else None
     if cp is None:
         return {}
-    key = (org, ns, cp)
+    key = (*_source_key(org, ns), cp)
     cfg = _TSCONFIG_CACHE.get(key)
     if cfg is None:
         texts: dict[str, str] = {}
         cur: str | None = cp
-        reg = await _workspace_registry(repo, org, ns, present)
+        reg = await _workspace_registry(repo, org, ns, live)
 
         def dirs_for(spec: str) -> list[str]:
             return _registry_dirs(reg, spec)
 
         while cur is not None and cur not in texts and len(texts) < 8:
             texts[cur] = await _package_json_text(repo, org, ns, cur)
-            cur = tc.next_extends(cur, texts[cur], dirs_for, present)
-        cfg = tc.resolve_config(cp, texts, dirs_for, present)
+            cur = tc.next_extends(cur, texts[cur], dirs_for, live)
+        cfg = tc.resolve_config(cp, texts, dirs_for, live)
         # one read before it is indexed is not cached
         if texts.get(cp) or _is_empty_verdict(org, ns, cp, PACKAGE_JSON_MAX_BYTES):
             _TSCONFIG_CACHE.put(key, cfg)
@@ -616,7 +676,7 @@ async def _workspace_candidates(
     org: str,
     ns: str,
     pf: ParsedFile,
-    present: set[str],
+    live: set[str] | None,
 ) -> dict[str, list[str]]:
     """Per specifier naming a workspace member, the files it may mean under the member's
     REAL directory — the subpath as written and under `src/`, the entry (`src/index`,
@@ -625,7 +685,7 @@ async def _workspace_candidates(
     from server.code.domain.extract.lang_typescript_imports import exports_candidates, stem_forms
     from server.code.domain.extract.ts_workspace import package_name_of
 
-    reg = await _workspace_registry(repo, org, ns, present)
+    reg = await _workspace_registry(repo, org, ns, live)
     if not reg:
         return {}
     out: dict[str, list[str]] = {}
@@ -651,50 +711,19 @@ async def _workspace_candidates(
     return out
 
 
-_IN_FLIGHT: dict[tuple[str, ...], asyncio.Future[Any]] = {}
-
-
-async def single_flight(key: tuple[str, ...], read: Any) -> Any:
-    """One read per key at a time: concurrent dependents of one commit ask for the
-    same package.json / barrel text at once, each missing the cache the first has not
-    filled yet. The callers share the first one's
-    answer; nothing is kept past it (the TTL caches above decide what is kept).
-
-    Every caller, the first included, waits through `shield`: a cancelled caller (a
-    `code.refresh` whose wait timed out) must not cancel the read the others share, or
-    they raise CancelledError and a worker pass among them ends its supervised loop."""
-    running = _IN_FLIGHT.get(key)
-    if running is None or running.done() or running.get_loop() is not asyncio.get_running_loop():
-        running = asyncio.ensure_future(read())
-        _IN_FLIGHT[key] = running
-        running.add_done_callback(lambda t: _read_finished(key, t))
-    return await asyncio.shield(running)
-
-
-def _read_finished(key: tuple[str, ...], task: asyncio.Future[Any]) -> None:
-    if _IN_FLIGHT.get(key) is task:
-        del _IN_FLIGHT[key]
-    if not task.cancelled():
-        task.exception()  # retrieved: a read every caller left must not log "never retrieved"
-
-
 async def _package_json_text(
     repo: CodeRepo, org: str, ns: str, path: str, max_bytes: int = PACKAGE_JSON_MAX_BYTES
 ) -> str:
     """The live text of one manifest (a package.json, a go.mod), at most `max_bytes`
     from the mirror, cached ten minutes per namespace: a backfill reads it once per
     package, a worker pass a few times."""
-    key = (org, ns, path, max_bytes)
+    source = _source_key(org, ns)
+    key = (source, path, max_bytes)
     hit = _PACKAGE_JSON_CACHE.get(key)
     if hit is not None:
         return hit
-    text = cast(
-        str,
-        await single_flight(
-            ("package", org, ns, path, str(max_bytes)),
-            lambda: _live_text(repo, org, ns, path, max_bytes),
-        ),
-    )
+    # The dependents of one commit miss the cache at once: one read serves them all.
+    text = await _PACKAGE_JSON_READS.run(key, lambda: _live_text(repo, org, ns, path, max_bytes))
     if text:
         # An empty read (the file not yet indexed in a first backfill) is not a fact to
         # keep — it would poison every dependent of a manifest or component file for
@@ -710,10 +739,11 @@ async def _resolve_package_exports(
     from_path: str,
     specs: list[str],
     present: set[str],
+    live: set[str] | None,
 ) -> list[str]:
     """For every package-shaped specifier the ladder left unresolved, find the workspace
     package's package.json among the live paths, read its `exports` table and probe the
-    mapped target."""
+    mapped target. `present` is `live`, or the probing read's answer without a live set."""
     from server.code.domain.extract.lang_typescript_imports import (
         exports_candidates,
         unresolved_package_specs,
@@ -722,13 +752,12 @@ async def _resolve_package_exports(
     pending = unresolved_package_specs(from_path, specs, present)
     if not pending:
         return []
-    reg = await _workspace_registry(repo, org, ns, present)
+    reg = await _workspace_registry(repo, org, ns, live)
     manifests = [f"{d}/package.json" for spec in pending for d in _registry_dirs(reg, spec)]
-    # Under the live set, `present` answers membership itself
-    complete = _LIVE_PATHS_CACHE.get((org, ns)) is not None
+    # The live set answers membership itself
     live_manifests = (
-        {m for m in manifests if m in present}
-        if complete
+        {m for m in manifests if m in live}
+        if live is not None
         else await repo.live_paths_present(org, ns, list(dict.fromkeys(manifests)))
     )
     out: dict[str, None] = {}
@@ -744,8 +773,8 @@ async def _resolve_package_exports(
         if not cands:
             continue
         found = (
-            {c for c in cands if c in present}
-            if complete
+            {c for c in cands if c in live}
+            if live is not None
             else set(await repo.live_paths_present(org, ns, cands[:64]))
         )
         hit = next((c for c in cands if c in found), None)
@@ -754,9 +783,10 @@ async def _resolve_package_exports(
     return list(out)
 
 
-_BARREL_CACHE: TtlCache[tuple[str, str, str], tuple[str, ...]] = TtlCache(
-    lambda: settings.code_ingest_sibling_text_ttl_s, maxsize=50_000
+_BARREL_CACHE: TtlCache[tuple[str, ...], tuple[str, ...]] = TtlCache(
+    lambda: settings.code_ingest_sibling_text_ttl_s, name="code.barrels", maxsize=50_000
 )
+_BARREL_READS: SingleFlight[tuple[str, ...], str] = SingleFlight()
 
 
 async def _barrel_targets_of(repo: CodeRepo, org: str, ns: str, path: str) -> tuple[str, ...]:
@@ -768,16 +798,12 @@ async def _barrel_targets_of(repo: CodeRepo, org: str, ns: str, path: str) -> tu
         reexport_specs,
     )
 
-    key = (org, ns, path)
+    key = (*_source_key(org, ns), path)
     hit = _BARREL_CACHE.get(key)
     if hit is not None:
         return hit
-    text = cast(
-        str,
-        await single_flight(
-            ("barrel", *key),
-            lambda: _live_text(repo, org, ns, path, settings.code_ingest_max_file_bytes),
-        ),
+    text = await _BARREL_READS.run(
+        key, lambda: _live_text(repo, org, ns, path, settings.code_ingest_max_file_bytes)
     )
     specs = [s for s in reexport_specs(text) if s.startswith(".")]
     targets: tuple[str, ...] = ()

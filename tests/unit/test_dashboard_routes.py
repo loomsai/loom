@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -45,12 +46,14 @@ def _assets_mount(app):
 def _state_ts_page_segments() -> set[str]:
     """`viewToPath(v)`'s first segment for every view in frontend/src/lib/state.ts."""
     src = (Path(__file__).resolve().parents[2] / "frontend/src/lib/state.ts").read_text()
+    # A view's name may hold a hyphen, and such a name is a quoted key of CANONICAL_PATH.
     views = re.findall(
-        r'"([a-z_:]+)"', re.search(r"ALL_VIEWS: View\[\] = \[(.*?)\];", src, re.S)[1]
+        r'"([a-z_:-]+)"', re.search(r"ALL_VIEWS: View\[\] = \[(.*?)\];", src, re.S)[1]
     )
     canonical = dict(
         re.findall(
-            r"(\w+): \"([a-z/_-]+)\"", re.search(r"CANONICAL_PATH[^{]*\{(.*?)\};", src, re.S)[1]
+            r"\"?([\w-]+)\"?: \"([a-z/_-]+)\"",
+            re.search(r"CANONICAL_PATH[^{]*\{(.*?)\};", src, re.S)[1],
         )
     )
     return {canonical.get(v, v.replace(":", "/")).split("/", 1)[0] for v in views}
@@ -59,8 +62,8 @@ def _state_ts_page_segments() -> set[str]:
 def test_page_segments_are_the_frontend_views() -> None:
     from server.identity.app.dashboard_routes import PAGE_SEGMENTS
 
-    # `assistant` is no view: a bookmarked address the dashboard answers.
-    assert _state_ts_page_segments() | {"assistant"} == set(PAGE_SEGMENTS)
+    # `assistant` and `help` are no views: bookmarked addresses the dashboard answers.
+    assert _state_ts_page_segments() | {"assistant", "help"} == set(PAGE_SEGMENTS)
 
 
 def test_no_api_route_uses_a_page_segment() -> None:
@@ -134,8 +137,11 @@ def test_get_routes_still_answer_json(client, path: str, statuses: tuple[int, ..
         "/memories",
         "/memories/",
         "/memories/m-1",
+        "/copy-rules",
         "/admin/review_queue",
         "/settings?tab=tokens",
+        # where a source worker profile's authorization server sends the browser back
+        "/worker-connect/callback?state=s&code=c",
     ],
 )
 def test_page_paths_serve_the_dashboard(client, path: str) -> None:
@@ -147,6 +153,28 @@ def test_page_paths_serve_the_dashboard(client, path: str) -> None:
     assert "nonce-" in csp
     # No window of another origin keeps a handle on the dashboard to navigate it.
     assert r.headers["cross-origin-opener-policy"] == "same-origin"
+
+
+@pytest.mark.parametrize(
+    ("path", "policy"),
+    [
+        ("/worker-connect/callback?state=s&code=c", "no-referrer"),
+        ("/worker-connect/callback", "no-referrer"),
+        ("/worker-connect/callback/", "no-referrer"),
+        ("/worker-connect", "no-referrer"),
+        ("/", "same-origin"),
+        ("/memories", "same-origin"),
+        ("/settings?tab=tokens", "same-origin"),
+    ],
+)
+def test_only_the_worker_connect_page_sends_no_referrer(client, path: str, policy: str) -> None:
+    """The address an authorization server sends the browser back to holds a code until the
+    page's script takes it out, so no request that page causes carries the address. Fails
+    when that page answers the default policy or two policies, or when another page stops
+    answering `same-origin`."""
+    r = client.get(path, follow_redirects=False)
+    assert r.status_code == 200 and _PAGE_MARK in r.text
+    assert r.headers.get_list("referrer-policy") == [policy]
 
 
 _NAV = {"Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
@@ -176,13 +204,38 @@ def test_the_page_says_whether_loom_itself_asked_for_it(client, headers, own: bo
     assert f"window.__LOOM_OWN_ORIGIN = {flag};" in r.text
 
 
-@pytest.mark.parametrize(("url", "on"), [("http://chat.internal:3080", True), ("", False)])
+@pytest.mark.parametrize(("url", "on"), [(True, True), (False, False)])
 def test_the_page_says_whether_the_assistant_chat_is_set_up(client, monkeypatch, url, on) -> None:
     from server.settings import settings
 
-    monkeypatch.setattr(settings, "assistant_librechat_url", url)
+    monkeypatch.setattr(settings, "assistant_enabled", url)
     r = client.get("/memories")
     assert f"window.__LOOM_ASSISTANT = {'true' if on else 'false'};" in r.text
+
+
+def test_a_signed_in_page_names_no_single_user(client) -> None:
+    r = client.get("/memories")
+    assert "__LOOM_AUTH_OFF_SUBJECT" not in r.text
+    assert "__LOOM_AUTH_OFF_ORG" not in r.text
+
+
+def test_an_auth_off_page_names_the_single_user_and_its_org(client, monkeypatch) -> None:
+    """With auth off the dashboard acts as the subject and org a no-token MCP or HTTP call
+    acts as, written as script-safe literals: the org is operator text."""
+    from server.auth import default_namespace
+    from server.settings import settings
+
+    async def _provisioned() -> None:
+        return None
+
+    monkeypatch.setattr(default_namespace, "ensure_default_namespace_cached", _provisioned)
+    monkeypatch.setattr(settings, "auth_required", False)
+    monkeypatch.setattr(settings, "identity_provider", "single-user")
+    monkeypatch.setattr(settings, "self_signup_org", "acme</script>")
+    r = client.get("/memories")
+    assert "window.__LOOM_AUTH_DISABLED = true;" in r.text
+    assert 'window.__LOOM_AUTH_OFF_SUBJECT = "you";' in r.text
+    assert 'window.__LOOM_AUTH_OFF_ORG = "acme<\\/script>";' in r.text
 
 
 def test_a_referer_on_the_default_port_is_the_public_origin(client, monkeypatch) -> None:
@@ -244,3 +297,35 @@ def test_hsts_max_age_zero_sends_no_hsts(client, monkeypatch: pytest.MonkeyPatch
     r = client.get("/v1/whoami")
     assert "strict-transport-security" not in r.headers
     assert r.headers["x-frame-options"] == "DENY"
+
+
+@pytest.mark.parametrize(
+    ("over", "peer", "on"),
+    [
+        ({}, "127.0.0.1", True),
+        ({}, "10.0.0.7", False),
+        ({"public_base_url": "https://loom.example"}, "127.0.0.1", False),
+        ({"identity_provider": "gateway", "auth_required": True}, "127.0.0.1", False),
+    ],
+)
+def test_the_page_says_whether_its_user_decides_as_the_single_user(
+    client, monkeypatch, over: dict[str, Any], peer: str, on: bool
+) -> None:
+    """Fails when the dashboard offers the single user's decisions (publish, accept,
+    review) on a server others can reach, to a page loaded from another host, or with
+    sign-in on; or withholds them from the local single user."""
+    from starlette.testclient import TestClient
+
+    from server.auth import default_namespace
+    from server.main import app
+    from tests.unit.single_user import serve
+
+    async def provisioned() -> None:
+        return None
+
+    monkeypatch.setattr(default_namespace, "ensure_default_namespace_cached", provisioned)
+    serve(monkeypatch, **over)
+    page = TestClient(app, client=(peer, 50000), base_url="http://localhost:7777")
+    r = page.get("/memories")
+    assert r.status_code == 200, r.text
+    assert f"window.__LOOM_SINGLE_USER = {'true' if on else 'false'};" in r.text

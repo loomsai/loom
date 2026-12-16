@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
+from server.observability import degradations
 from server.tracker.domain import similar as sim
 from server.tracker.store.links import LinkCandidate
 
@@ -337,6 +338,7 @@ async def fix_candidate(
             repo = TrackerLinksRepo()
         rows = await repo.candidates_for_issue(org, tracker_namespace, int(issue_number), limit=2)
     except Exception as e:  # noqa: BLE001 — a candidate is a bonus, never the answer
+        degradations.partial("tracker", "fix_candidate_unread", e)
         logging.getLogger("loom.tracker.links").info("link candidate read failed: %s", e)
         return None
     if not rows:

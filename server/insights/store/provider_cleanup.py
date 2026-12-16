@@ -7,11 +7,14 @@ barrier; it is not a substitute for a distributed acknowledgement.
 
 import asyncio
 import time
+from collections.abc import Callable
 from uuid import UUID
 
-from server.core.ch_names import SCHEMA, physical
+from server.core.ch_names import PROVIDER_COPY_NAME, PROVIDER_COPY_PREFIX, SCHEMA, physical
 from server.core.repo_base import _CHClient, _default_client
+from server.insights.domain.provider_rebuild import REBUILD_TABLES
 from server.insights.domain.provider_rebuild_manifest import RebuildManifest
+from server.insights.store.provider_lock import ConfigurationLockUnavailable
 from server.insights.store.provider_staging import StagingNames, _identifier
 
 
@@ -37,7 +40,7 @@ async def _inspect(manifest: RebuildManifest, database: str, client: _CHClient) 
         {
             "database": database,
             "live": list(live),
-            "prefix": f"_provider_rebuild_{manifest.job_id.hex}_",
+            "prefix": f"{PROVIDER_COPY_PREFIX}{manifest.job_id.hex}_",
         },
     )
     present = {str(row["name"]): UUID(str(row["uuid"])) for row in rows}
@@ -110,3 +113,66 @@ async def cleanup_rebuild_copies(
     if await _inspect(manifest, database, client):
         raise ValueError("Rebuild cleanup left private copies behind")
     return len(private)
+
+
+class RebuildPublished(ValueError):
+    """The rebuild already replaced a live table; only its retry can finish."""
+
+
+async def _job_tables(job_id: UUID, database: str, client: _CHClient) -> list[dict[str, str]]:
+    return await client.query_all(
+        "SELECT name, comment FROM system.tables WHERE database = {database:String} "
+        "AND (name IN {live:Array(String)} OR startsWith(name, {prefix:String}))",
+        {
+            "database": database,
+            "live": list(REBUILD_TABLES),
+            "prefix": f"{PROVIDER_COPY_PREFIX}{job_id.hex}_",
+        },
+    )
+
+
+async def discard_rebuild_copies(
+    job_id: UUID,
+    *,
+    held: Callable[[], bool],
+    database: str = SCHEMA,
+    ch: _CHClient | None = None,
+) -> list[str]:
+    """Drop a failed rebuild's private copies, proven unpublished, and return their names.
+
+    Publish's first effect renames a live table to its `_backup` copy and its
+    last installs a table commented with the job's marker, so either one shows
+    publication already replaced a live table. Every copy must carry the job's id in its
+    name and comment before the first DROP; `held` is checked before each.
+    """
+    database = physical(database)
+    db = _identifier(database)
+    client = ch or _default_client()
+    marker = f"provider-rebuild:{job_id}:"
+    copies: list[str] = []
+    for row in await _job_tables(job_id, database, client):
+        name, comment = str(row["name"]), str(row["comment"])
+        if name in REBUILD_TABLES:
+            if comment.startswith(marker):
+                raise RebuildPublished(name)
+            continue
+        match = PROVIDER_COPY_NAME.fullmatch(name)
+        if match is None or match["job"] != job_id.hex or match["table"] not in REBUILD_TABLES:
+            raise ValueError("Discard found a copy it cannot attribute")
+        if match["kind"] == "backup":
+            raise RebuildPublished(name)
+        if not comment.startswith(marker):
+            raise ValueError("Discard found a copy this rebuild does not own")
+        copies.append(name)
+    if copies:
+        await _assert_idle(copies, database, client)
+    for name in copies:
+        if not held():
+            raise ConfigurationLockUnavailable("provider_configuration_lock_lost")
+        await client.execute(f"DROP TABLE IF EXISTS {db}.{_identifier(name)} SYNC")
+    if any(
+        str(row["name"]) not in REBUILD_TABLES
+        for row in await _job_tables(job_id, database, client)
+    ):
+        raise ValueError("Discard left rebuild copies behind")
+    return copies

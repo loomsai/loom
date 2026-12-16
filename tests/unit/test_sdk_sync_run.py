@@ -5,6 +5,7 @@ from the entering thread carry the run_id and the exit completes the run."""
 from __future__ import annotations
 
 import asyncio
+import inspect
 import threading
 from typing import Any
 
@@ -95,3 +96,32 @@ def test_run_scope_through_the_run_proxy_is_the_blocking_form(sa: Any) -> None:
         sa.memory.set("k", "v")
     assert run.run_id == "run-1" and _payload(sa, "/v1/memory.set")["run_id"] == "run-1"
     assert _payload(sa, "/v1/run.complete")["status"] == "completed"
+
+
+def test_a_blocking_scopes_methods_block_under_the_async_signatures(sa: Any) -> None:
+    """The scope a blocking block holds sends its notes, traces, reports and intents
+    before it returns, and keeps each `RunScope` method's signature and docstring."""
+    from loom.run import RunScope
+    from loom.sync import SyncRunScope
+
+    with sa.run_scope(goal="g") as run:
+        assert run.note("state") == {}
+        run.append_note("more")
+        run.trace("Ana", [{"role": "user", "content": "hi"}])
+        assert run.progress(doing="tests") == {}
+        assert run.intent(paths=["src/a.py"]) == {}
+    assert _payload(sa, "/v1/working_memory.set")["run_id"] == "run-1"
+    assert _payload(sa, "/v1/working_memory.append")["run_id"] == "run-1"
+    assert _payload(sa, "/v1/memory.set_from_messages")["user_id"] == "ana"
+    assert _payload(sa, "/v1/run.progress")["doing"] == "tests"
+    intent = _payload(sa, "/v1/run.intent")
+    assert (intent["run_id"], intent["source"], intent["paths"]) == (
+        "run-1",
+        "declared",
+        ["src/a.py"],
+    )
+    for name in ("progress", "intent", "note", "append_note", "trace"):
+        blocking, coroutine = getattr(SyncRunScope, name), getattr(RunScope, name)
+        assert inspect.signature(blocking) == inspect.signature(coroutine)
+        assert blocking.__doc__ == coroutine.__doc__
+        assert not inspect.iscoroutinefunction(blocking)

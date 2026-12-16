@@ -100,3 +100,74 @@ async def test_the_watermark_is_read_before_the_rows(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(bl, "get_client", lambda: _CH())
     await bl._refresh_cache()
     assert order == ["watermark", "rows"]
+
+
+@pytest.fixture
+def watermark_reads(store: MemoryStore, monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """The watermark reads the guard sends, one entry each."""
+    reads: list[int] = []
+    read = bl._repo.version_watermark
+
+    async def counted(**kwargs: Any) -> tuple[int, int]:
+        reads.append(1)
+        return await read(**kwargs)
+
+    monkeypatch.setattr(bl._repo, "version_watermark", counted)
+    monkeypatch.setattr(bl, "_covered", {})
+    monkeypatch.setattr(bl, "_cached_version", (-1, -1))
+    return reads
+
+
+async def test_under_postgres_a_write_with_policy_generations_reads_no_watermark(
+    store: MemoryStore, watermark_reads: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The generations a write captured say whether the patterns moved: the rows are read
+    again when one is newer than the cache covers, and the watermark never is. A pattern
+    added at a generation the write did not see is left to its commit, which refuses a
+    moved generation."""
+    from server.core import pg
+
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    seen = {("o", "*"): 0, ("", "*"): 0}
+    assert await bl.find_match(org="o", namespace="ns", value="a secret", policy=seen) is None
+    store.blacklist.append(_pattern("n", "namespace"))
+    assert await bl.find_match(org="o", namespace="ns", value="a secret", policy=seen) is None
+    moved = {**seen, ("o", "*"): 1}
+    hit = await bl.find_match(org="o", namespace="ns", value="a secret", policy=moved)
+    assert hit is not None and hit.pattern_id == "n"
+    assert watermark_reads == []
+    # A caller without generations keeps the timed watermark check.
+    await bl.find_match(org="o", namespace="ns", value="a secret")
+    assert watermark_reads == [1, 1]  # the check, then the refresh it found due
+
+
+async def test_under_postgres_the_ttl_bounds_a_change_whose_generation_did_not_move(
+    store: MemoryStore, watermark_reads: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pattern whose policy bump failed after its row was written moves no generation:
+    a write that carries generations still reads it once the cache's TTL passed."""
+    from server.core import pg
+
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    seen = {("o", "*"): 0, ("", "*"): 0}
+    assert await bl.find_match(org="o", namespace="ns", value="a secret", policy=seen) is None
+    store.blacklist.append(_pattern("n", "namespace"))
+    assert await bl.find_match(org="o", namespace="ns", value="a secret", policy=seen) is None
+    monkeypatch.setattr(
+        bl, "_loaded_at", bl._loaded_at - bl.settings.blacklist_cache_ttl_seconds - 1
+    )
+    hit = await bl.find_match(org="o", namespace="ns", value="a secret", policy=seen)
+    assert hit is not None and hit.pattern_id == "n"
+    assert watermark_reads == []
+
+
+async def test_under_clickhouse_a_write_reads_the_watermark_once_its_check_is_due(
+    store: MemoryStore, watermark_reads: list[int]
+) -> None:
+    await bl.find_match(org="o", namespace="ns", value="a secret")
+    assert watermark_reads == [1]  # a dirty cache: the refresh reads it
+    store.blacklist.append(_pattern("n", "namespace"))
+    await bl._bump_version("add:n")
+    hit = await bl.find_match(org="o", namespace="ns", value="a secret")
+    assert hit is not None and hit.pattern_id == "n"
+    assert watermark_reads == [1, 1, 1]  # the check found it moved, then the refresh

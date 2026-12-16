@@ -1,7 +1,8 @@
 """The `tasks` MCP toolset (wake-up layer): the task inbox
 plane's roster, listed under `?toolset=tasks` and nowhere else by default.
 Names task.pull, task.create, task.complete, task.fail, task.wont_do,
-task.defer, task.heartbeat, task.updates, task.list, task.get, inbox.list."""
+task.defer, task.heartbeat, task.updates, task.list, task.get, inbox.list,
+run.active and question.ask."""
 
 from __future__ import annotations
 
@@ -31,6 +32,8 @@ TASK_OPS = {
     "task.list",
     "task.get",
     "inbox.list",
+    "run.active",
+    "question.ask",
 }
 
 
@@ -54,8 +57,8 @@ def test_tasks_listing_is_the_roster_plus_the_synthetic_tools() -> None:
         "loom_activate",
         "loom_op",
     }
-    # 13 tools, ~3,450 tokens (chars/4) with headroom
-    assert len(json.dumps({"tools": tools})) // 4 <= 4_500
+    # 16 tools, 4,787 tokens (chars/4) measured, plus 300 of headroom
+    assert len(json.dumps({"tools": tools})) // 4 <= 5_087
     by = {t["name"]: t for t in tools}
     for name in ("loom_task_pull", "loom_task_create", "loom_task_complete", "loom_task_updates"):
         assert "WHEN NOT" in by[name]["description"], name

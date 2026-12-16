@@ -154,6 +154,71 @@ def test_a_type_seed_carries_its_supertypes_and_subtypes_folded_across_tiers() -
     assert repo.asked == [("callees", ["inherits"]), ("callers", ["inherits"])]
 
 
+def test_a_swift_extension_seed_carries_the_conformance_it_declares() -> None:
+    from server.code.app.symbol.hierarchy import _symbol_hierarchy
+
+    # an extension in another file than its type is a definition of its own
+    ext = "Sources.Note+Renderable::Note"
+    seeds = [{"symbol_id": "x", "kind": "type_extension", "qualified_name": ext}]
+    ups = [_edge("x", "r", "treesitter", ext, "Sources.Renderable::Renderable")]
+    repo = _Repo(ups, [], [{"symbol_id": "r", "kind": "interface"}])
+    out = asyncio.run(_symbol_hierarchy(repo, "o", "n", seeds))  # type: ignore[arg-type]
+    assert [(r["symbol"], r["via"]) for r in out["supertypes"]] == [
+        ("Sources.Renderable::Renderable", "implements")
+    ]
+
+
+def test_a_java_record_seed_lists_the_interfaces_it_implements() -> None:
+    from server.code.app.symbol.hierarchy import _symbol_hierarchy
+
+    seeds = [{"symbol_id": "r", "kind": "record", "qualified_name": "m::R"}]
+    ups = [_edge("r", "i", "treesitter", "m::R", "m::I")]
+    repo = _Repo(ups, [], [{"symbol_id": "i", "kind": "interface"}])
+    out = asyncio.run(_symbol_hierarchy(repo, "o", "n", seeds))  # type: ignore[arg-type]
+    assert [(r["symbol"], r["via"]) for r in out["supertypes"]] == [("m::I", "implements")]
+
+
+def test_each_edge_takes_the_kind_of_its_own_seed() -> None:
+    from server.code.app.symbol.hierarchy import _symbol_hierarchy
+
+    # a protocol extension longer than its protocol is the first seed of the name
+    proto = "Sources.Renderable::Renderable"
+    seeds = [
+        {
+            "symbol_id": "x",
+            "kind": "type_extension",
+            "qualified_name": "Sources.Renderable+Defaults::Renderable",
+        },
+        {"symbol_id": "p", "kind": "interface", "qualified_name": proto},
+    ]
+    ups = [_edge("p", "q", "treesitter", proto, "Sources.Shape::Shape")]
+    downs = [_edge("n", "p", "treesitter", "Sources.Note::Note", proto)]
+    symbols = [{"symbol_id": "q", "kind": "interface"}, {"symbol_id": "n", "kind": "struct"}]
+    out = asyncio.run(_symbol_hierarchy(_Repo(ups, downs, symbols), "o", "n", seeds))  # type: ignore[arg-type]
+    assert [(r["symbol"], r["via"]) for r in out["subtypes"]] == [
+        ("Sources.Note::Note", "implements")
+    ]
+    # a protocol refining another one extends it
+    assert [(r["symbol"], r["via"]) for r in out["supertypes"]] == [
+        ("Sources.Shape::Shape", "extends")
+    ]
+
+
+def test_a_trait_seed_lists_the_classes_that_use_it_as_subtypes() -> None:
+    from server.code.app.symbol.hierarchy import _symbol_hierarchy
+
+    trait = "app.Concerns.HasTotals::HasTotals"
+    seeds = [{"symbol_id": "t", "kind": "trait", "qualified_name": trait, "tier": "treesitter"}]
+    order = "app.Models.Order::Order"
+    repo = _Repo(
+        [], [_edge("o", "t", "treesitter", order, trait)], [{"symbol_id": "o", "kind": "class"}]
+    )
+    out = asyncio.run(_symbol_hierarchy(repo, "o", "n", seeds))  # type: ignore[arg-type]
+    assert [(r["symbol"], r["kind"], r["via"]) for r in out["subtypes"]] == [
+        (order, "class", "extends")
+    ]
+
+
 def test_a_function_seed_reads_no_hierarchy() -> None:
     from server.code.app.symbol.hierarchy import _symbol_hierarchy
 

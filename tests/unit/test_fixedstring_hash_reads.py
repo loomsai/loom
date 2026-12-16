@@ -46,8 +46,10 @@ async def test_bulk_gates_match_when_the_hash_comes_back_as_bytes(
                 return [
                     {
                         "head_sha": sha_bytes,
+                        "session_id": "s",
                         "memory_key": "user_task_branch",
                         "memory_id": "mid-1",
+                        "head_tags": [],
                     }
                 ]
             if "IN {keys:Array(Tuple(" in sql:  # same-session lookup
@@ -204,7 +206,7 @@ def test_row_model_list_verification_and_pipeline_dedup_read_bytes_as_hex() -> N
     st = pipeline_state.WorkflowState(
         org="o", namespace="n", agent="a", user_id="u", session_id="s"
     )
-    st.existing_memories = [{"content_sha256": h.encode()}]
+    st.existing_memories = [{"content_sha256": h.encode(), "scope": "everywhere"}]
     st.extracted_facts = [{"value": "v"}, {"value": "other"}]
     out = asyncio.run(mp._step_hash_dedup(st, {}))
     assert [f["value"] for f in out.extracted_facts] == ["other"] and out.skipped_dedup == 1

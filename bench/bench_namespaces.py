@@ -21,12 +21,14 @@ Registration. A harness registers each namespace before its first write with
 
 `namespace.register` needs only the viewer role, so any bench token can call it.
 
-Erasure. Harnesses record the namespaces they mint (`remember_bench_namespace`)
-and erase them with one list-scoped, purging erasure per batch. Run the work
-inside `erase_on_exit` (async) or `erase_on_exit_sync` so the erasure also runs
-when the run fails or is interrupted; `keep=True` (`--keep-namespaces`) skips it
-for namespaces a later run reuses. Erasure needs an org-admin token; a refusal
-is logged with the `loom namespaces-gc` command that finishes the job.
+Erasure. Harnesses record the namespaces they mint (`remember_bench_namespace`) and
+erase them with one list-scoped erasure per batch of 50 names (`ERASURE_BATCH`). Run
+the work inside `erase_on_exit` (async) or `erase_on_exit_sync` so the erasure also
+runs when the run fails or is interrupted; `keep=True` (`--keep-namespaces`) skips
+it for namespaces a later run reuses. A list-scoped erasure needs an org-admin
+token. A harness whose token is admin on its namespaces passes `scope="namespace"`:
+one erasure per name, which admin on that namespace may request. A refusal is logged
+with the `loom namespaces-gc` command that finishes the job.
 """
 
 from __future__ import annotations
@@ -35,7 +37,7 @@ import contextlib
 import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from typing import Any
+from typing import Any, Literal
 
 log = logging.getLogger(__name__)
 
@@ -44,6 +46,9 @@ BENCH_KIND = "bench"
 
 AsyncPost = Callable[[str, dict[str, Any]], Awaitable[Any]]
 SyncPost = Callable[[str, dict[str, Any]], Any]
+# `namespace_list`: one saga per batch of names, an org admin's request.
+# `namespace`: one saga per name, which admin on that namespace may request.
+ErasureScope = Literal["namespace_list", "namespace"]
 
 
 def register_body(
@@ -103,9 +108,10 @@ async def register_bench_namespace(
     extra: dict[str, Any] | None = None,
 ) -> bool:
     """Register the namespace through the harness's own POST helper
-    (`post(path, body)`); True on success. A failure is logged and the
-    harness continues with a bare first write: a bench must never fail on
-    its own bookkeeping."""
+    (`post(path, body)`); True on success. A failure is logged and answers
+    False, never raised: a bench must never fail on its own bookkeeping. The
+    caller decides what an unconfirmed registration means; one that does not
+    read the answer continues with a bare first write."""
     body = register_body(
         org,
         namespace,
@@ -145,6 +151,13 @@ def register_bench_namespace_sync(
 # ---------------------------------------------------------------------------
 # Erasure
 
+# The names one `erasure.request` carries. The request answers after its saga
+# has run, which takes longer the more names it carries, and a harness sends it
+# with its own POST helper's timeout (60 s in `bench/_http.py`). A request that
+# outlives that timeout is logged as a failed cleanup, with a command for
+# namespaces the server may go on to erase.
+ERASURE_BATCH = 50
+
 _MINTED: list[tuple[str, str]] = []
 
 
@@ -152,6 +165,13 @@ def remember_bench_namespace(org: str, namespace: str) -> None:
     """Record a namespace this run created, for `erase_bench_namespaces`."""
     if (org, namespace) not in _MINTED:
         _MINTED.append((org, namespace))
+
+
+def forget_bench_namespace(org: str, namespace: str) -> None:
+    """Drop a namespace whose erasure was accepted, so the exit block does not submit it
+    again."""
+    with contextlib.suppress(ValueError):
+        _MINTED.remove((org, namespace))
 
 
 def minted_bench_namespaces(org: str | None = None) -> list[str]:
@@ -162,22 +182,26 @@ def erasure_bodies(
     org: str,
     namespaces: list[str],
     *,
-    purge: bool = True,
-    batch: int = 200,
+    batch: int = ERASURE_BATCH,
     requester: str = BENCH_OWNER_EMAIL,
+    scope: ErasureScope = "namespace_list",
 ) -> list[dict[str, Any]]:
     """The `erasure.request` bodies that erase `namespaces`, `batch` per request.
-    `purge=True` removes the rows from the parts, not only from the readable set.
     `external` is False: bench rows have no traces in external backends, and
-    with the server default an unreachable backend fails the whole erasure."""
+    with the server default an unreachable backend fails the whole erasure.
+    With `scope="namespace"` each name gets its own body; the server takes no
+    `external` for that scope (it runs the backends)."""
+    if scope == "namespace":
+        return [
+            {"org": org, "scope_type": "namespace", "scope_value": ns, "requester": requester}
+            for ns in namespaces
+        ]
     step = max(1, int(batch))
     return [
         {
             "org": org,
             "scope_type": "namespace_list",
-            "scope_value": json.dumps(
-                {"namespaces": namespaces[i : i + step], "purge": bool(purge)}
-            ),
+            "scope_value": json.dumps({"namespaces": namespaces[i : i + step]}),
             "requester": requester,
             "external": False,
         }
@@ -186,11 +210,15 @@ def erasure_bodies(
 
 
 def gc_command(org: str, namespaces: list[str]) -> str:
-    """The operator command that erases namespaces a refused erasure left behind.
-    `--include-registered` because every bench namespace is registered."""
-    shown = " ".join(f"--namespace {ns}" for ns in namespaces[:5])
+    """The operator command that erases `namespaces`, the first five of them named.
+    `--include-registered` because every bench namespace is registered, and
+    `--idle-hours 0` because a named namespace is the operator's to erase however recent
+    its last write: the default 24 would skip a run's namespaces for a day."""
+    names = " ".join(f"--namespace {ns}" for ns in namespaces[:5])
     more = " …" if len(namespaces) > 5 else ""
-    return f"loom namespaces-gc --org {org} --include-registered --erase {shown}{more}"
+    return (
+        f"loom namespaces-gc --org {org} --include-registered --idle-hours 0 --erase {names}{more}"
+    )
 
 
 def _names(org: str, namespaces: list[str] | None) -> list[str]:
@@ -207,6 +235,8 @@ def _log_refusal(org: str, chunk: list[str], e: Exception) -> None:
 
 
 def _chunk_of(body: dict[str, Any]) -> list[str]:
+    if body["scope_type"] == "namespace":
+        return [body["scope_value"]]
     return list(json.loads(body["scope_value"])["namespaces"])
 
 
@@ -215,9 +245,9 @@ async def erase_bench_namespaces(
     *,
     org: str,
     namespaces: list[str] | None = None,
-    purge: bool = True,
-    batch: int = 200,
+    batch: int = ERASURE_BATCH,
     requester: str = BENCH_OWNER_EMAIL,
+    scope: ErasureScope = "namespace_list",
 ) -> int:
     """Erase this run's namespaces (or `namespaces`) through the harness's own
     async POST helper. Returns the number of namespaces submitted. A refusal is
@@ -225,7 +255,7 @@ async def erase_bench_namespaces(
     cleanup."""
     submitted = 0
     for body in erasure_bodies(
-        org, _names(org, namespaces), purge=purge, batch=batch, requester=requester
+        org, _names(org, namespaces), batch=batch, requester=requester, scope=scope
     ):
         chunk = _chunk_of(body)
         try:
@@ -234,7 +264,7 @@ async def erase_bench_namespaces(
         except Exception as e:  # noqa: BLE001 — cleanup, never the measurement
             _log_refusal(org, chunk, e)
     if submitted:
-        log.info("erased %d bench namespace(s) in %s (purge=%s)", submitted, org, purge)
+        log.info("erased %d bench namespace(s) in %s (scope=%s)", submitted, org, scope)
     return submitted
 
 
@@ -243,15 +273,12 @@ def erase_bench_namespaces_sync(
     *,
     org: str,
     namespaces: list[str] | None = None,
-    purge: bool = True,
-    batch: int = 200,
+    batch: int = ERASURE_BATCH,
     requester: str = BENCH_OWNER_EMAIL,
 ) -> int:
     """`erase_bench_namespaces` for a harness with a synchronous POST helper."""
     submitted = 0
-    for body in erasure_bodies(
-        org, _names(org, namespaces), purge=purge, batch=batch, requester=requester
-    ):
+    for body in erasure_bodies(org, _names(org, namespaces), batch=batch, requester=requester):
         chunk = _chunk_of(body)
         try:
             post("/v1/erasure.request", body)
@@ -259,34 +286,39 @@ def erase_bench_namespaces_sync(
         except Exception as e:  # noqa: BLE001 — cleanup, never the measurement
             _log_refusal(org, chunk, e)
     if submitted:
-        log.info("erased %d bench namespace(s) in %s (purge=%s)", submitted, org, purge)
+        log.info("erased %d bench namespace(s) in %s", submitted, org)
     return submitted
 
 
-def _minted_since(start: int, org: str) -> list[str]:
-    return [ns for o, ns in _MINTED[start:] if o == org]
+def _minted_since(before: set[tuple[str, str]], org: str) -> list[str]:
+    """The names remembered since `before` was taken and not forgotten since."""
+    return [ns for o, ns in _MINTED if o == org and (o, ns) not in before]
 
 
 @contextlib.asynccontextmanager
-async def erase_on_exit(post: AsyncPost, *, org: str, keep: bool = False) -> AsyncIterator[None]:
+async def erase_on_exit(
+    post: AsyncPost, *, org: str, keep: bool = False, scope: ErasureScope = "namespace_list"
+) -> AsyncIterator[None]:
     """Erase the namespaces remembered inside the block when it exits: after
     success, after an error, and after Ctrl-C (`asyncio.run` cancels the main
     task, and the cleanup still runs before the interrupt propagates). `post`
     must stay usable until the block exits, so open the client outside it."""
-    start = len(_MINTED)
+    before = set(_MINTED)
     try:
         yield
     finally:
         if not keep:
-            await erase_bench_namespaces(post, org=org, namespaces=_minted_since(start, org))
+            await erase_bench_namespaces(
+                post, org=org, namespaces=_minted_since(before, org), scope=scope
+            )
 
 
 @contextlib.contextmanager
 def erase_on_exit_sync(post: SyncPost, *, org: str, keep: bool = False) -> Iterator[None]:
     """`erase_on_exit` for a harness with a synchronous POST helper."""
-    start = len(_MINTED)
+    before = set(_MINTED)
     try:
         yield
     finally:
         if not keep:
-            erase_bench_namespaces_sync(post, org=org, namespaces=_minted_since(start, org))
+            erase_bench_namespaces_sync(post, org=org, namespaces=_minted_since(before, org))

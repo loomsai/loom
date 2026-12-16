@@ -100,6 +100,8 @@ async def note_restricted_access(
         from server.memory.domain.trust import actor_for
         from server.observability import audit
 
+        roles = tuple(getattr(auth, "roles", ()))
+        counted = tuple(getattr(auth, "wielded_roles", roles))
         write = audit.emit(
             EVENT_TYPE,
             org=str(org),
@@ -112,7 +114,13 @@ async def note_restricted_access(
                 "op": op,
                 "transport": transport,
                 "token_id": str(getattr(auth, "token_id", "") or ""),
-                "roles": [r.name.lower() for r in getattr(auth, "roles", ())],
+                "roles": [r.name.lower() for r in roles],
+                # The roles the checks counted, where they differ from the minted ones: a
+                # platform_admin the token does not wield counts as writer, so no platform
+                # authority admitted the request.
+                **(
+                    {"wielded_roles": [r.name.lower() for r in counted]} if counted != roles else {}
+                ),
                 # a mint: the token subject the namespace was granted to
                 **({"granted_to": granted_to} if granted_to else {}),
             },
@@ -142,4 +150,27 @@ async def note_restricted_grants(
     )
 
 
-__all__ = ["EVENT_TYPE", "digest_text", "drain", "note_restricted_access", "note_restricted_grants"]
+async def note_worker_access(worker: str, *, org: str, namespace: str) -> None:
+    """One audit row for a worker's pass over a restricted namespace, written and waited
+    for before the pass reads the namespace. No principal stands behind a pass, so the
+    row is the worker's own (`worker:<name>`) and names no token. The caller has read
+    the classification. Raises when the row is not written: the pass then reads nothing."""
+    from server.observability import audit
+
+    await audit.emit_strict(
+        EVENT_TYPE,
+        org=org,
+        namespace=namespace,
+        actor=f"worker:{worker}",
+        subject={"op": f"worker.{worker}", "transport": "worker", "token_id": "", "roles": []},
+    )
+
+
+__all__ = [
+    "EVENT_TYPE",
+    "digest_text",
+    "drain",
+    "note_restricted_access",
+    "note_restricted_grants",
+    "note_worker_access",
+]

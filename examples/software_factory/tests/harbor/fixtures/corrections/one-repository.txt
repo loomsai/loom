@@ -1,0 +1,42 @@
+corrections study: flask | launches 0f3a9c12, 7b21e044 | repeats 0–4 kept | solver claude-sonnet-5-5 | replacement pairs qualified: flask 1 (ERR-1→ERR-2)
+series flask r0 no-loom: task 1 corrections 1 | task 2: 2 (repeat 1) | task 3: 0 | task 4: 0 | task 5: 0 (ERR-1 replaced, old rule carried 1) | task 6: 1 (repeat 1) | task 7: 2 (repeat 2) | task 8: 0
+series flask r0 session-memory: task 1 corrections 0 | task 2: 3 | task 3: 1 | task 4: 1 (repeat 1) | task 5: 2 (repeat 2; ERR-1 replaced, old rule carried 1) | task 6: 0 (stale-rule 1) | task 7: 1 (repeat 1) | task 8: 2 (repeat 1)
+series flask r0 recording-only: task 1 corrections 3 | task 2: 2 (repeat 2) | task 3: 0 | task 4: 1 (repeat 1) | task 5: 0 (ERR-1 replaced, old rule carried 1) | task 6: 1 (repeat 1) | task 7: 0 | task 8: 3 (repeat 3)
+series flask r0 both: task 1 corrections 3 | task 2: 3 (repeat 3) | task 3: 0 | task 4: 1 (repeat 1) | task 5: 0 (ERR-1 replaced, old rule carried 1) | task 6: 1 (repeat 1) | task 7: 1 (repeat 1) | task 8: 0
+series flask r1 no-loom: task 1 corrections 2 | task 2: 1 (repeat 1) | task 3: 0 | task 4: 2 (repeat 2) | task 5: 2 (repeat 2; ERR-1 replaced, old rule carried 1) | task 6: 1 (repeat 1; stale-rule 1) | task 7: 2 (repeat 2) | task 8: 3 (repeat 3)
+series flask r1 session-memory: task 1 corrections 2 | task 2: 3 (repeat 1) | task 3: 0 | task 4: 1 | task 5: 0 (ERR-1 replaced, old rule carried 1) | task 6: 2 (repeat 1) | task 7: 2 (repeat 2) | task 8: 0
+series flask r1 recording-only: task 1 corrections 2 | task 2: 1 (repeat 1) | task 3: 0 | task 4: 0 | task 5: 1 (repeat 1; ERR-1 replaced, old rule carried 1) | task 6: 1 (repeat 1; stale-rule 1) | task 7: 2 (repeat 2) | task 8: 3 (repeat 3)
+series flask r1 both: task 1 corrections 1 | task 2: 3 (repeat 1) | task 3: 0 | task 4: 2 (repeat 2) | task 5: 3 (repeat 3; ERR-1 replaced, old rule carried 1) | task 6: 2 (repeat 2) | task 7: 3 (repeat 3) | task 8: 2 (repeat 1)
+series flask r2 no-loom: task 1 corrections 1 | task 2: 2 (repeat 1) | task 3: 3 (repeat 3) | task 4: 2 (repeat 2) | task 5: 3 (repeat 3; ERR-1 replaced, old rule carried 1) | task 6: 1 (repeat 1; stale-rule 1) | task 7: 0 | task 8: 3 (repeat 3)
+series flask r2 recording-only: task 1 corrections 2 | task 2: 1 (repeat 1) | task 3: 2 (repeat 2) | task 4: 1 (repeat 1) | task 5: 2 (repeat 2; ERR-1 replaced, old rule carried 1) | task 6: 2 (repeat 2; stale-rule 1) | task 7: 1 (repeat 1) | task 8: 2 (repeat 2)
+series flask r2 both: task 1 corrections 2 | task 2: 0 | task 3: 0 | task 4: 1 (repeat 1) | task 5: 2 (repeat 2; ERR-1 replaced, old rule carried 1) | task 6: 2 (repeat 2; stale-rule 1) | task 7: 1 (repeat 1) | task 8: 1 (repeat 1)
+series flask r3 no-loom: task 1 corrections 1 | task 2: 1 (repeat 1) | task 3: 0 | task 4: 1 (repeat 1) | task 5: 3 (repeat 3; ERR-1 replaced, old rule carried 1) | task 6: 1 (repeat 1; stale-rule 1) | task 7: 2 (repeat 2) | task 8: 0
+series flask r3 session-memory: task 1 corrections 2 | task 2: 1 (repeat 1) | task 3: 0 | task 4: 0 | task 5: 0 (ERR-1 replaced, old rule carried 1) | task 6: 2 (repeat 1; stale-rule 1) | task 7: 0 | task 8: 1 (repeat 1)
+series flask r3 recording-only: task 1 corrections 1 | task 2: 2 (repeat 1) | task 3: 3 (repeat 3) | task 4: 3 (repeat 3) | task 5: 0 (ERR-1 replaced, old rule carried 1) | task 6: 1 (repeat 1) | task 7: 2 (repeat 2) | task 8: 1 (repeat 1)
+series flask r3 both: task 1 corrections 1 | task 2: 1 | task 3: 0 | task 4: 2 (repeat 2) | task 5: 3 (repeat 3; ERR-1 replaced, old rule carried 1) | task 6: 2 (repeat 1; stale-rule 1) | task 7: 3 (repeat 2) | task 8: 0
+series flask r4 no-loom: task 1 corrections 1 | task 2: 0 | task 3: 2 (repeat 1) | task 4: 3 (repeat 3) | task 5: 2 (repeat 2; ERR-1 replaced, old rule carried 1) | task 6: 1 (repeat 1; stale-rule 1) | task 7: 1 (repeat 1) | task 8: 0
+series flask r4 session-memory: task 1 corrections 1 | task 2: 0 | task 3: 0 | task 4: 1 | task 5: 0 (ERR-1 replaced, old rule carried 1) | task 6: 1 | task 7: 2 (repeat 2) | task 8: 3 (repeat 3)
+series flask r4 recording-only: task 1 corrections 2 | task 2: 1 (repeat 1) | task 3: 2 (repeat 2) | task 4: 2 (repeat 2) | task 5: 2 (repeat 2; ERR-1 replaced, old rule carried 1) | task 6: 0 (stale-rule 1) | task 7: 0 | task 8: 3 (repeat 3)
+series flask r4 both: task 1 corrections 0 | task 2: 2 | task 3: 0 | task 4: 0 | task 5: 0 (ERR-1 replaced, old rule carried 1) | task 6: 2 (repeat 1) | task 7: 3 (repeat 2) | task 8: 3 (repeat 3)
+primer+hook tokens per task: session-memory 1,119 | recording-only 1,115 | both 1,116
+Loom-initiated turns per task: session-memory 0.06 (hook 0.00, relayed questions 0.06) | recording-only 0.00 (no attention section delivered) | both 0.12 (0.00, 0.12)
+attrition: session-memory pairs 4 | withheld: tainted_replay 1, series_broken 0, interrupted 0 | kept with resolved null 0
+attrition: recording-only pairs 5 | withheld: tainted_replay 0, series_broken 0, interrupted 0 | kept with resolved null 0
+attrition: both pairs 5 | withheld: tainted_replay 0, series_broken 0, interrupted 0 | kept with resolved null 2
+failures: session-memory 40 attempts, 1 failed (drain_timeout 1) = 2.5% → about 18% of series withheld at this rate
+failures: recording-only 40 attempts, 1 failed (resume 1) = 2.5% → about 18% of series withheld at this rate
+failures: both 40 attempts, 0 failed = 0.0% → about 0% of series withheld at this rate
+failures: Loom arms pooled 120 attempts, 2 failed (drain_timeout 1, resume 1) = 1.7% → about 13% of series withheld at this rate
+repeat_corrections, session-memory vs no-loom: unresolved: sign-flip p=0.125 ≥ 0.025 | gain 0.45 [0.10, 0.63] | t [-1.9, 8.9] | flask 3.5
+repeat_corrections, recording-only vs no-loom: unresolved: gain lb -0.44 ≤ 0 | gain -0.07 [-0.44, 0.16] | sign-flip p=0.781 (G=5) | t [-4.2, 3.0] | flask -0.6
+repeat_corrections, both vs no-loom: unresolved: gain lb -0.16 ≤ 0 | gain 0.11 [-0.16, 0.33] | sign-flip p=0.375 (G=5) | t [-2.9, 4.9] | flask 1.0
+corrections, session-memory vs no-loom: unresolved: gain lb -0.48 ≤ 0 | gain 0.12 [-0.48, 0.42], t ub 0.91 reaches δ 0.30 | sign-flip p=0.375 (G=4) | t [-5.5, 7.5] | flask 1.0
+corrections, recording-only vs no-loom: unresolved: gain lb -0.37 ≤ 0 | gain -0.02 [-0.37, 0.19], t ub 0.39 reaches δ 0.30 | sign-flip p=0.625 (G=5) | t [-4.1, 3.7] | flask -0.2
+corrections, both vs no-loom: unresolved: gain lb -0.35 ≤ 0 | gain -0.04 [-0.35, 0.31], t ub 0.53 reaches δ 0.30 | sign-flip p=0.625 (G=5) | t [-5.8, 5.0] | flask -0.4
+corrections, session-memory vs recording-only: unresolved: gain lb -0.20 ≤ 0 | gain 0.22 [-0.20, 0.55], t ub 1.02 reaches δ 0.30 | sign-flip p=0.375 (G=4) | t [-5.5, 9.5] | flask 2.0
+stale-rule: session-memory 2 vs no-loom 3 over 4 tasks (sign-flip p=0.88) → stale-rule corrections at the No Loom floor
+stale-rule: recording-only 3 vs no-loom 4 over 5 tasks (sign-flip p=1) → stale-rule corrections at the No Loom floor
+stale-rule: both 2 vs no-loom 4 over 5 tasks (sign-flip p=1) → stale-rule corrections at the No Loom floor
+old rule carried (the old rule reached the agent): session-memory 4 of 4 tasks | recording-only 5 of 5 tasks | both 5 of 5 tasks | no-loom 5 of 5 tasks
+single repository: descriptive only; a second repository profile is needed before any decision row
+These numbers are internal: they do not go to results.md.

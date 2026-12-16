@@ -7,6 +7,8 @@ from server.memory.api.models_admin import (
     ConsolidationsListOutput,
     MemoryAgentsListInput,
     MemoryAgentsListOutput,
+    MemoryConsolidateApplyInput,
+    MemoryConsolidateApplyOutput,
     MemoryConsolidateInput,
     MemoryConsolidateOutput,
     MemoryHealthInput,
@@ -17,6 +19,10 @@ from server.memory.api.models_admin import (
     MemoryResolveOrphanDuplicatesOutput,
 )
 from server.memory.app.consolidate import handle_consolidations_list, handle_memory_consolidate
+from server.memory.app.consolidate_apply import (
+    apply_audit_subject,
+    handle_memory_consolidate_apply,
+)
 from server.memory.app.health import handle_memory_health
 from server.memory.app.ops import (
     handle_memory_agents_list,
@@ -37,6 +43,19 @@ memory_consolidate = Operation(
     idempotent=False,
     required_role=Role.WRITER,
     audit=True,
+)
+
+memory_consolidate_apply = Operation(
+    name="memory.consolidate_apply",
+    maturity="experimental",
+    input_model=MemoryConsolidateApplyInput,
+    output_model=MemoryConsolidateApplyOutput,
+    handler=handle_memory_consolidate_apply,
+    # A resend writes nothing more: an applied cluster answers `already_applied`.
+    idempotent=True,
+    required_role=Role.WRITER,
+    audit=True,
+    audit_subject=apply_audit_subject,
 )
 
 consolidations_list = Operation(

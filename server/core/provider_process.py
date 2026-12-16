@@ -5,9 +5,14 @@ so `system.processes` says whether a participant that stopped heartbeating
 still has a query running.
 """
 
+import ctypes
+import fcntl
+import functools
 import os
 import re
 import socket
+import struct
+import sys
 from uuid import UUID, uuid4
 
 _identity: tuple[int, UUID] | None = None
@@ -33,7 +38,9 @@ def client_name() -> str:
 
 # host name | kernel boot id | container | pid namespace | pid | process start
 # (clock ticks after boot) | Kubernetes namespace and pod name (POD_NAMESPACE,
-# POD_NAME: the host name is the pod name cut to 63 characters; '' elsewhere)
+# POD_NAME: the host name is the pod name cut to 63 characters; '' elsewhere).
+# On macOS the boot id is the boot session's, the one pid namespace is `darwin` and
+# the start is in Mach absolute time.
 _proof: tuple[int, str] | None = None
 # Docker mounts /etc/hostname from its container's directory; a Kubernetes container
 # mounts its termination log from the pod's, under the container's name.
@@ -43,12 +50,43 @@ _CONTAINER = (
 )
 
 
+@functools.cache
+def _darwin() -> ctypes.CDLL:
+    lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    lib.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+    lib.proc_pid_rusage.restype = ctypes.c_int
+    lib.sysctlbyname.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+    ]
+    lib.sysctlbyname.restype = ctypes.c_int
+    return lib
+
+
 def _start_ticks(pid: int | str) -> str:
+    if sys.platform == "darwin":
+        # rusage_info_v0 (96 bytes): ri_proc_start_abstime at offset 80. A pid reused
+        # in one boot belongs to a later process, so its start differs.
+        info = ctypes.create_string_buffer(96)
+        target = os.getpid() if pid == "self" else int(pid)
+        if _darwin().proc_pid_rusage(target, 0, info) != 0:
+            raise OSError(ctypes.get_errno(), f"proc_pid_rusage({target})")
+        return str(struct.unpack_from("=Q", info.raw, 80)[0])
     with open(f"/proc/{pid}/stat", encoding="ascii") as f:
         return f.read().rsplit(")", 1)[1].split()[19]
 
 
 def _boot_and_pidns() -> tuple[str, str]:
+    if sys.platform == "darwin":
+        boot = ctypes.create_string_buffer(64)
+        size = ctypes.c_size_t(len(boot))
+        name = b"kern.bootsessionuuid"
+        if _darwin().sysctlbyname(name, boot, ctypes.byref(size), None, 0) != 0 or not boot.value:
+            raise OSError(ctypes.get_errno(), "kern.bootsessionuuid")
+        return boot.value.decode("ascii"), "darwin"
     with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
         boot = f.read().strip()
     return boot, str(os.stat("/proc/self/ns/pid").st_ino)
@@ -71,7 +109,7 @@ def _container() -> str:
 
 def host_proof() -> str:
     """What lets a later process on this host prove this one stopped (`proves_stopped`);
-    '' where /proc does not say."""
+    '' where neither /proc nor, on macOS, the kernel says."""
     global _proof
     if _proof is None or _proof[0] != os.getpid():
         try:
@@ -95,29 +133,49 @@ def host_proof() -> str:
 
 
 def proves_stopped(proof: str) -> bool:
-    """Whether the process `proof` names has stopped, judged from this one: same host
-    name and kernel boot, and its pid is free, runs a different birth, or is a
-    single-thread zombie of that birth (same pid namespace). Another namespace or API
+    """Whether the process `proof` names has stopped (`stopped_evidence`)."""
+    return stopped_evidence(proof) is not None
+
+
+def stopped_evidence(proof: str) -> str | None:
+    """Whether the process `proof` names has stopped, judged from this one, and how:
+    None when nothing here proves it, '' when its own PID namespace does, and a
+    `CENSUS` record when the host's does (`_census_record`).
+
+    From its own PID namespace: same host name (not on macOS: its boot session id
+    alone names the boot) and kernel boot, and its pid is free, runs a different
+    birth, or is a single-thread zombie of that birth. Another namespace or API
     object proves nothing. Sharing a host name or container identity alone does
     not prove death; an uninspectable process is not proven stopped."""
     parts = proof.split("|")
     if len(parts) == 9:
         if parts[8] != LIFECYCLE:
-            return False
+            return None
         parts = parts[:8]
     if len(parts) not in (6, 7, 8):
-        return False
+        return None
     host, boot, container, pidns, pid, start = parts[:6]
     try:
         my_boot, my_pidns = _boot_and_pidns()
     except OSError:
-        return False
-    if host != socket.gethostname() or boot != my_boot:
-        return False
+        return None
+    if boot != my_boot:
+        return None
+    if container and pidns != my_pidns:
+        # A container's host name never matches the host's; the boot binds the proof.
+        return _census_record(boot, pidns)
+    # A Mac's host name follows its network (DHCP, a VPN's DNS, a `-2` after a clash);
+    # its boot session id is drawn fresh at each boot, so it alone names this boot.
+    if sys.platform != "darwin" and host != socket.gethostname():
+        return None
     if pidns != my_pidns:
-        return False  # namespace identity alone says nothing about old processes
-    # Only positive evidence: absence, a different birth, or a fully exited group.
-    # A pid this process may not inspect (hidepid, a permission error) proves nothing.
+        return None  # namespace identity alone says nothing about old processes
+    return "" if _pid_stopped(pid, start) else None
+
+
+def _pid_stopped(pid: str, start: str) -> bool:
+    """Only positive evidence: absence, a different birth, or a fully exited group.
+    A pid this process may not inspect (hidepid, a permission error) proves nothing."""
     try:
         os.kill(int(pid), 0)
     except ProcessLookupError:
@@ -134,6 +192,119 @@ def proves_stopped(proof: str) -> bool:
         return stat[19] == start and stat[0] == "Z" and stat[17] == "1"
     except (OSError, IndexError, ValueError):
         return False
+
+
+# The exit of a container's whole run, proved from the host: a census of every
+# process finds none in the run's recorded PID namespace or one nested under it.
+CENSUS = "pidns-census-v1"
+# The kernel's fixed inode number of the initial PID namespace (PROC_PID_INIT_INO).
+# NS_GET_PARENT cannot tell it: it fails with EPERM on the caller's own namespace in
+# any namespace, since that namespace's parent lies outside the caller's view.
+_INITIAL_PIDNS = 0xEFFFFFFC
+# <linux/nsfs.h> _IO(0xb7, 0x2): a new descriptor of a namespace's parent.
+_NS_GET_PARENT = 0xB702
+
+
+def _host_pidns(proc: str = "/proc") -> tuple[int, int] | None:
+    """(st_dev, st_ino) of this process's PID namespace when it is the host's initial
+    one and `proc` is a procfs of it that hides no process; None otherwise."""
+    if sys.platform != "linux":
+        return None
+    try:
+        own = os.stat(f"{proc}/self/ns/pid")
+        # A procfs of another namespace has no `self` for this process, or another pid.
+        if own.st_ino != _INITIAL_PIDNS or os.readlink(f"{proc}/self") != str(os.getpid()):
+            return None
+        with open(f"{proc}/self/mountinfo", encoding="utf-8") as f:
+            mounts = f.read().splitlines()
+    except OSError:
+        return None
+    for line in mounts:
+        fields = line.split(" ")
+        if len(fields) > 4 and fields[4] == proc and " - proc " in line:
+            options = line.split(" - ", 1)[1].split(" ")[-1].split(",")
+            # hidepid=2 (invisible) leaves another user's /proc/<pid> out of a listing.
+            if any(
+                o.startswith("hidepid=") and o not in ("hidepid=0", "hidepid=off") for o in options
+            ):
+                return None
+    return own.st_dev, own.st_ino
+
+
+def _nested_in(fd: int, target: tuple[int, int], known: dict[tuple[int, int], bool]) -> bool:
+    """Whether the PID namespace open at `fd` is `target` or nested under it. Walks
+    NS_GET_PARENT up to a namespace `known` already answers for (the root, first)."""
+    walked: list[tuple[int, int]] = []
+    opened: list[int] = []
+    try:
+        while True:
+            st = os.fstat(fd)
+            key = (st.st_dev, st.st_ino)
+            if key in known:
+                nested = known[key]
+                break
+            if key == target:
+                nested = True
+                break
+            walked.append(key)
+            fd = fcntl.ioctl(fd, _NS_GET_PARENT)
+            opened.append(fd)
+    finally:
+        for parent in opened:
+            os.close(parent)
+    known.update(dict.fromkeys(walked, nested))
+    return nested
+
+
+def namespace_census(pidns: str, proc: str = "/proc") -> int | None:
+    """How many processes a census of every `proc/<pid>` read when none runs in the
+    PID namespace numbered `pidns` or one nested under it; None when one does, when a
+    process could not be read, or when this process cannot see the host's processes.
+
+    A process never leaves its PID namespace, and its children are born in it or
+    under it. A namespace whose init exited takes no new process, and its init's
+    `/proc` entry lasts until every process in or under the namespace exited (the
+    kernel kills them and waits), so a pid read before or after a fork cannot hide
+    the run. A frozen (paused) process stays in the namespace and refuses. A reused
+    namespace inode only refuses falsely."""
+    root = _host_pidns(proc)
+    if root is None or not pidns.isdecimal():
+        return None
+    target = (root[0], int(pidns))  # every namespace lives on the one nsfs device
+    if target == root:
+        return None  # the host's own namespace is never empty
+    known = {root: False}
+    count = 0
+    try:
+        entries = os.listdir(proc)
+    except OSError:
+        return None
+    for name in entries:
+        if not name.isdecimal():
+            continue
+        try:
+            fd = os.open(f"{proc}/{name}/ns/pid", os.O_RDONLY | os.O_CLOEXEC)
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # exited during the census
+        except OSError:
+            return None  # EACCES, an AppArmor denial: an unreadable process refuses
+        try:
+            if _nested_in(fd, target, known):
+                return None
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
+        count += 1
+    return count
+
+
+def _census_record(boot: str, pidns: str) -> str | None:
+    """The census result a retirement keeps next to its certificate."""
+    count = namespace_census(pidns)
+    if count is None:
+        return None
+    return "|".join((CENSUS, boot, pidns, str(count)))
 
 
 LIFECYCLE = "cell-retirement-v1"

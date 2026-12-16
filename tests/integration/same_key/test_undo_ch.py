@@ -482,13 +482,13 @@ async def test_an_undo_starts_a_fact_dated_ahead_on_its_date(ch, org) -> None:
     row, write, results = await _row_and_write(
         ch, org, "s1", "I live in Rome. Moving to Berlin on Dec 1.", [(*live, "rome")]
     )
-    await write_entity_triples(write, results, ch=ch, entity_map={})
+    await write_entity_triples(write, results, ch=ch)
     # The same row states Berlin, dated Dec 1.
     entry = write.entries[0].model_copy(
         update={"relations": [(*live, "berlin")], "valid_at": december}
     )
     dated = write.model_copy(update={"entries": [entry]})
-    await write_entity_triples(dated, results, ch=ch, entity_map={})
+    await write_entity_triples(dated, results, ch=ch)
     await _mutations_done(ch, org)
     await _edges_like_triples(ch, org)
     paris = await _stated(ch, org, "s2", "I live in Paris", (*live, "paris"))
@@ -533,12 +533,12 @@ async def test_a_replayed_undo_restates_a_fact_dated_ahead_as_stored(ch, org, mo
     row, write, results = await _row_and_write(
         ch, org, "s1", "I live in Rome. Moving to Berlin on Dec 1.", [(*live, "rome")]
     )
-    await write_entity_triples(write, results, ch=ch, entity_map={})
+    await write_entity_triples(write, results, ch=ch)
     entry = write.entries[0].model_copy(
         update={"relations": [(*live, "berlin")], "valid_at": december}
     )
     dated = write.model_copy(update={"entries": [entry]})
-    await write_entity_triples(dated, results, ch=ch, entity_map={})
+    await write_entity_triples(dated, results, ch=ch)
     await _mutations_done(ch, org)
     await _edges_like_triples(ch, org)
     paris = await _stated(ch, org, "s2", "I live in Paris", (*live, "paris"))
@@ -1095,7 +1095,7 @@ async def test_undo_reopens_only_what_the_restored_value_holds(ch, org, monkeypa
     result = _BulkSetResult(
         memory_key=KEY, version=london["version"], memory_id=str(london["memory_id"])
     )
-    await write_entity_triples(write, [result], ch=ch, entity_map={})
+    await write_entity_triples(write, [result], ch=ch)
     rome = await _stated(ch, org, "s2", "I currently live in Rome", (*live, "rome"))
     await _follow_retirement(ch, org, london, rome)
     await _mutations_done(ch, org)
@@ -1636,7 +1636,7 @@ async def test_a_replayed_insert_of_an_older_value_leaves_the_newer_one_current(
 
     monkeypatch.setattr(projections, "_insert_triples", _insert_fails)
     with pytest.raises(Exception) as raised:
-        await projections.write_entity_triples(write, results, ch=ch, entity_map={})
+        await projections.write_entity_triples(write, results, ch=ch)
     monkeypatch.setattr(projections, "_insert_triples", insert)
     await _stated(ch, org, "s2", "I currently live in Paris", ("user", "live_in", "paris"))
     payload = bulk_projection_payload(write, results, error=raised.value)

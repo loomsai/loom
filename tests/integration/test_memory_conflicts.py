@@ -1,6 +1,6 @@
 """Semantic conflict detection on memory.set.
 
-Five scenarios pinned at the SDK level — exercises the full HTTP path
+Six scenarios pinned at the SDK level — exercises the full HTTP path
 through transport, auth, RBAC, embedding, conflict detection, and the
 conflicts.list / conflicts.resolve wire ops:
 
@@ -12,8 +12,15 @@ conflicts.list / conflicts.resolve wire ops:
      user's search finds their own.
   4. Pinned short-circuit: a non-pinned write conflicting with a
      pinned peer is rejected with 409 PINNED_CONFLICT.
-  5. Resolve via revise: the chosen memory wins, peers tombstoned,
-     conflicts.list returns empty.
+  5. Resolve via revise: the chosen memory wins, peers superseded behind
+     it, conflicts.list returns empty.
+  6. Resolve via allow: both rows return to active and the key pair is
+     allowlisted once; a resolve that decides nothing allowlists no pair.
+
+The last four tests are the allow of two definitions of one name: `conflicts.resolve`
+records that both apply with the content hash of each, `memory.definitions.disputes`
+reads the pair as allowed until either text changes, and a pair without hashes allows
+nothing.
 
 Each conflict-triggering write first waits until the prior write's embedding
 is searchable (`_wait_for_embedding`), because conflict detection reads the
@@ -22,9 +29,11 @@ asynchronously inserted memory_embeddings rows.
 
 from __future__ import annotations
 
+import asyncio
 import sys
 import uuid
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -238,13 +247,14 @@ async def test_pinned_short_circuits_conflicting_write(
 
 
 @pytest.mark.asyncio
-async def test_resolve_revise_tombstones_peers(
+async def test_resolve_revise_supersedes_peers(
     control_plane_url,
     mint_test_token,
 ) -> None:
-    """resolve(memory_id, decision='revise') tombstones every peer
-    in the chosen memory's conflict_with set; chosen stays active;
-    subsequent conflicts.list returns empty for the namespace."""
+    """resolve(memory_id, decision='revise') supersedes every peer
+    in the chosen memory's conflict_with set behind it, as the conflict
+    resolver retires a row; chosen stays active; subsequent conflicts.list
+    returns empty for the namespace."""
     from loom import Agent
 
     ns = f"resolve-{uuid.uuid4().hex[:6]}"
@@ -277,3 +287,349 @@ async def test_resolve_revise_tombstones_peers(
         # No remaining conflicts
         post = await a.conflicts.list()
         assert len(post["rows"]) == 0
+        lost = await a.memory.get("style")
+        kept = await a.memory.get("style_v2")
+    assert (lost["status"], lost["superseded_by"]) == ("superseded", winner["memory_id"])
+    assert lost["value"] == "Always use 2-space indentation"
+    assert kept["status"] == "active"
+
+
+@pytest.mark.asyncio
+async def test_resolve_allow_allowlists_the_pair_of_an_accepted_settlement_only(
+    control_plane_url,
+    mint_test_token,
+) -> None:
+    """resolve(memory_id, decision='allow') returns both rows to active and records
+    the key pair once, under the token's actor and with why. An allow that decides
+    nothing, on a row that is not flagged or on the pair once it is settled, records no
+    pair."""
+    from loom import Agent
+
+    ns = f"allow-{uuid.uuid4().hex[:6]}"
+    tok = mint_test_token(org=ORG, namespaces=[ns], roles=["admin"])
+    async with Agent(
+        org=ORG, namespace=ns, agent="t", base_url=control_plane_url, api_key=tok
+    ) as a:
+        # Loosen per-namespace threshold; see top test for rationale.
+        await a.namespaces.register(
+            owner_email="itest@loom",
+            conflict_threshold=0.60,
+        )
+        plain = await a.memory.set("on_call", "The on-call shift starts on Monday")
+        await a.memory.set("style", "Always use 2-space indentation", memory_type="semantic")
+        await _wait_for_embedding(a, "2-space indentation", "style")
+        flagged = await a.memory.set(
+            "style_v2",
+            "Always use 2-space indentation throughout the project",
+            memory_type="semantic",
+        )
+        assert len((await a.conflicts.list())["rows"]) == 2
+
+        nothing = await a.conflicts.resolve(plain["memory_id"], "allow", reason="not flagged")
+        assert (nothing["resolved"], nothing["affected_memory_ids"]) == (False, [])
+        assert await a.conflicts.allowlist_list() == []
+
+        settled = await a.conflicts.resolve(
+            flagged["memory_id"], "allow", reason="both rules stand", resolved_by="itest"
+        )
+        assert settled["resolved"] is True and len(settled["affected_memory_ids"]) == 2
+        assert settled["ignored_args"] == ["resolved_by"]
+        assert (await a.conflicts.list())["rows"] == []
+        for key in ("style", "style_v2"):
+            assert (await a.memory.get(key))["status"] == "active"
+        pairs = await a.conflicts.allowlist_list()
+        assert [
+            (p["memory_key_a"], p["memory_key_b"], p["allowed_by"], p["reason"]) for p in pairs
+        ] == [("style", "style_v2", "process:test-suite", "both rules stand")]
+
+        again = await a.conflicts.resolve(flagged["memory_id"], "allow", reason="twice")
+        assert (again["resolved"], again["affected_memory_ids"]) == (False, [])
+        assert await a.conflicts.allowlist_list() == pairs
+
+
+@pytest.mark.asyncio
+async def test_list_conflicted_only_lists_each_conflicted_row_as_its_own(
+    control_plane_url,
+    mint_test_token,
+) -> None:
+    """`memory.list` with `conflicted_only` returns the conflicted rows themselves: a newer,
+    unrelated row another agent wrote under a conflicted key is not listed in its place."""
+    from loom import Agent
+
+    ns = f"confl-{uuid.uuid4().hex[:6]}"
+    tok = mint_test_token(org=ORG, namespaces=[ns], roles=["admin"])
+    async with (
+        Agent(org=ORG, namespace=ns, agent="a1", base_url=control_plane_url, api_key=tok) as a1,
+        Agent(org=ORG, namespace=ns, agent="a2", base_url=control_plane_url, api_key=tok) as a2,
+    ):
+        # The threshold test_semantic_conflict_flags_both_rows uses, for the same strings.
+        await a1.namespaces.register(owner_email="itest@loom", conflict_threshold=0.60)
+        await a1.memory.set("style", "Always use 2-space indentation", memory_type="semantic")
+        await _wait_for_embedding(a1, "2-space indentation", "style")
+        await a1.memory.set(
+            "shared",
+            "Always use 2-space indentation throughout the project",
+            memory_type="semantic",
+        )
+        await a2.memory.set(
+            "shared", "The office plants are watered on Fridays.", memory_type="semantic"
+        )
+
+        body = {"org": ORG, "namespace": ns, "agent": "*", "limit": 50}
+        listed = await a1.transport.post("/v1/memory.list", {**body, "conflicted_only": True})
+
+    rows = {(e["memory_key"], e["agent"]): e for e in listed["entries"]}
+    assert set(rows) == {("style", "a1"), ("shared", "a1")}, listed["entries"]
+    assert all(e["status"] == "conflicted" for e in rows.values())
+    assert listed["total"] == 2
+
+
+THIRTY = {"term": "Active user", "body": "Signed in during the last 30 days."}
+NINETY = {"term": "active  USER", "body": "Signed in during the last 90 days."}
+WEEK = {"term": "Active user", "body": "Signed in this week."}
+# The two keys in the order an allowed pair stores them.
+FINANCE_KEY, PLAIN_KEY = "definition/active-user-finance", "definition/zz-active-user"
+
+
+async def _define(agent: Any, key: str, value: Any) -> None:
+    """A definition saved for the whole namespace: agent, user and session `-`."""
+    body = {"memory_key": key, "value": value, "memory_type": "definition"}
+    await agent.call("memory.set", body, agent_id="-")
+
+
+async def _dispute(agent: Any) -> dict[str, Any]:
+    """The namespace's one dispute, with its claims by key."""
+    (dispute,) = (await agent.client.memory.definitions_disputes())["disputes"]
+    return {**dispute, "by_key": {c["memory_key"]: c for c in dispute["claims"]}}
+
+
+async def _allow_both(
+    agent: Any, first: dict[str, Any], second: dict[str, Any], **more: Any
+) -> Any:
+    """`conflicts.resolve` deciding that the two claims both apply, on the hashes read."""
+    body = {
+        "memory_id": first["memory_id"],
+        "peer_id": second["memory_id"],
+        "decision": "allow",
+        "reason": "finance counts a longer window",
+        "approved_sha256": first["content_sha256"],
+        "peer_approved_sha256": second["content_sha256"],
+    }
+    return await agent.call("conflicts.resolve", {**body, **more})
+
+
+@pytest.mark.asyncio
+async def test_an_edit_reopens_an_allowed_pair(control_plane_url, mint_test_token) -> None:
+    """Fails when an allow of two definitions changes a memory, is recorded under the
+    body's name, leaves the dispute suspected, or still allows it after either text
+    changed; and when a decision on the text as it was is accepted after the edit."""
+    from loom import Agent
+    from loom.errors import PreconditionFailed
+
+    ns = f"allow-{uuid.uuid4().hex[:6]}"
+    tok = mint_test_token(org=ORG, namespaces=[ns], roles=["admin"], subject="lead")
+    async with Agent(
+        org=ORG, namespace=ns, agent="t", base_url=control_plane_url, api_key=tok
+    ) as a:
+        await _define(a, PLAIN_KEY, THIRTY)
+        await _define(a, FINANCE_KEY, NINETY)
+        before = await _dispute(a)
+        assert (before["state"], before["exceptions"]) == ("suspected", [])
+        plain, finance = before["by_key"][PLAIN_KEY], before["by_key"][FINANCE_KEY]
+
+        out = await _allow_both(a, plain, finance, resolved_by="somebody else")
+        assert (out["resolved"], out["affected_memory_ids"], out["total"]) == (True, [], None)
+        assert out["ignored_args"] == ["resolved_by"]
+
+        allowed = await _dispute(a)
+        assert allowed["state"] == "allowed"
+        (exception,) = allowed["exceptions"]
+        assert (exception["memory_key_a"], exception["memory_key_b"]) == (FINANCE_KEY, PLAIN_KEY)
+        # The actor of the token that decided, whatever name the body carried.
+        assert (exception["allowed_by"], exception["reason"], exception["current"]) == (
+            "process:lead",
+            "finance counts a longer window",
+            True,
+        )
+        # No memory changed: both definitions are the rows the decision was read from.
+        assert allowed["claims"] == before["claims"]
+        for key in (PLAIN_KEY, FINANCE_KEY):
+            row = await a.memory.get(key, agent_id="-")
+            assert (row["status"], row["version"]) == ("active", before["by_key"][key]["version"])
+        (listed,) = await a.conflicts.allowlist_list()
+        assert (listed["memory_key_a"], listed["memory_key_b"]) == (FINANCE_KEY, PLAIN_KEY)
+
+        # An edit to either definition reopens the dispute; the decision stays, as changed.
+        await _define(a, FINANCE_KEY, {**NINETY, "body": "Signed in during the last 60 days."})
+        reopened = await _dispute(a)
+        assert reopened["state"] == "suspected"
+        assert [e["current"] for e in reopened["exceptions"]] == [False]
+        edited = reopened["by_key"][FINANCE_KEY]
+        assert edited["content_sha256"] != finance["content_sha256"]
+
+        # A decision made on the text as it was is refused, with both current hashes.
+        with pytest.raises(PreconditionFailed) as refused:
+            await _allow_both(a, plain, finance)
+        assert refused.value.status == 409
+        assert refused.value.current_sha256 == plain["content_sha256"]
+        assert refused.value.detail["peer_current_sha256"] == edited["content_sha256"]
+        assert (await _dispute(a))["state"] == "suspected"
+
+        # Decided again on the edited text, in the other order: allowed again, one row.
+        assert (await _allow_both(a, edited, plain))["resolved"] is True
+        again = await _dispute(a)
+        assert (again["state"], [e["current"] for e in again["exceptions"]]) == ("allowed", [True])
+
+        # Removing the pair on the allowlist reopens it with no decision left.
+        removed = await a.conflicts.allowlist_remove(FINANCE_KEY, PLAIN_KEY, reason="rethink")
+        assert removed["removed"] is True
+        gone = await _dispute(a)
+        assert (gone["state"], gone["exceptions"]) == ("suspected", [])
+
+
+@pytest.mark.asyncio
+async def test_another_claim_under_the_name_reads_suspected(
+    control_plane_url, mint_test_token
+) -> None:
+    """Fails when a decision about two of three differing definitions settles the name,
+    or when deciding every pair does not."""
+    from loom import Agent, LoomError
+
+    ns = f"allow3-{uuid.uuid4().hex[:6]}"
+    tok = mint_test_token(org=ORG, namespaces=[ns], roles=["admin"], subject="lead")
+    async with Agent(
+        org=ORG, namespace=ns, agent="t", base_url=control_plane_url, api_key=tok
+    ) as a:
+        await _define(a, PLAIN_KEY, THIRTY)
+        await _define(a, FINANCE_KEY, NINETY)
+        both = (await _dispute(a))["by_key"]
+        assert (await _allow_both(a, both[PLAIN_KEY], both[FINANCE_KEY]))["resolved"] is True
+        assert (await _dispute(a))["state"] == "allowed"
+
+        await _define(a, "definition/active-user-weekly", WEEK)
+        three = await _dispute(a)
+        assert len(three["claims"]) == 3 and three["state"] == "suspected"
+        assert [e["current"] for e in three["exceptions"]] == [True]
+
+        weekly = three["by_key"]["definition/active-user-weekly"]
+        for other in (PLAIN_KEY, FINANCE_KEY):
+            assert (await _allow_both(a, weekly, three["by_key"][other]))["resolved"] is True
+        settled = await _dispute(a)
+        assert settled["state"] == "allowed" and len(settled["exceptions"]) == 3
+
+        # A definition of another name shares none with these: there is nothing to allow.
+        await _define(a, "definition/churn", {"term": "Churn", "body": "Cancelled."})
+        churn = await a.memory.get("definition/churn", agent_id="-")
+        with pytest.raises(LoomError) as refused:
+            await _allow_both(a, weekly, churn)
+        assert refused.value.status == 422 and "share no name" in str(refused.value)
+        # An id no live row has reads as an unknown memory.
+        unknown = {**churn, "memory_id": str(uuid.uuid4())}
+        assert (await _allow_both(a, weekly, unknown))["resolved"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_pair_without_hashes_allows_nothing(control_plane_url, mint_test_token) -> None:
+    """Fails when an allowed pair that holds no hash, as an allow of conflicted rows and
+    a build without the columns write it, allows a definition dispute or is served as a
+    decision about it. A decision recorded after it replaces it."""
+    from loom import Agent
+
+    from server.core.datetimes import naive_utc_now
+    from server.memory.store import conflicts as conflicts_repo
+
+    ns = f"allow0-{uuid.uuid4().hex[:6]}"
+    tok = mint_test_token(org=ORG, namespaces=[ns], roles=["admin"], subject="lead")
+    async with Agent(
+        org=ORG, namespace=ns, agent="t", base_url=control_plane_url, api_key=tok
+    ) as a:
+        await _define(a, PLAIN_KEY, THIRTY)
+        await _define(a, FINANCE_KEY, NINETY)
+        await conflicts_repo.allowlist_insert(
+            [
+                {
+                    "org": ORG,
+                    "namespace": ns,
+                    "memory_key_a": FINANCE_KEY,
+                    "memory_key_b": PLAIN_KEY,
+                    "allowed_at": naive_utc_now(),
+                    "allowed_by": "human:lead",
+                    "reason": "resolve:allow::human:lead",
+                    "tombstoned_at": None,
+                }
+            ]
+        )
+        # The pair is on the allowlist, and the dispute read counts it for nothing.
+        (listed,) = await a.conflicts.allowlist_list()
+        assert (listed["memory_key_a"], listed["memory_key_b"]) == (FINANCE_KEY, PLAIN_KEY)
+        dispute = await _dispute(a)
+        assert (dispute["state"], dispute["exceptions"]) == ("suspected", [])
+
+        by_key = dispute["by_key"]
+        assert (await _allow_both(a, by_key[PLAIN_KEY], by_key[FINANCE_KEY]))["resolved"] is True
+        decided = await _dispute(a)
+        assert (decided["state"], [e["current"] for e in decided["exceptions"]]) == (
+            "allowed",
+            [True],
+        )
+        assert len(await a.conflicts.allowlist_list()) == 1
+
+
+@pytest.mark.asyncio
+async def test_two_allows_of_one_pair_at_once_leave_one_exception(
+    control_plane_url, mint_test_token
+) -> None:
+    """Eight concurrent allows of one pair, half naming the definitions in the other
+    order. Fails when two rows are live for the pair, or when a stored row holds a hash
+    under the key of the other definition."""
+    from loom import Agent
+
+    from server.core.ch import get_client
+
+    ns = f"allow8-{uuid.uuid4().hex[:6]}"
+    tok = mint_test_token(org=ORG, namespaces=[ns], roles=["admin"], subject="lead")
+    async with Agent(
+        org=ORG, namespace=ns, agent="t", base_url=control_plane_url, api_key=tok
+    ) as a:
+        await _define(a, PLAIN_KEY, THIRTY)
+        await _define(a, FINANCE_KEY, NINETY)
+        by_key = (await _dispute(a))["by_key"]
+        plain, finance = by_key[PLAIN_KEY], by_key[FINANCE_KEY]
+        reasons = [f"decision {i}" for i in range(8)]
+        outs = await asyncio.gather(
+            *(
+                _allow_both(a, *((plain, finance) if i % 2 else (finance, plain)), reason=reason)
+                for i, reason in enumerate(reasons)
+            )
+        )
+        assert [o["resolved"] for o in outs] == [True] * 8
+
+        params = {"org": ORG, "ns": ns}
+        where = "WHERE org = {org:String} AND namespace = {ns:String}"
+        fields = "memory_key_a, memory_key_b, content_sha256_a, content_sha256_b, reason"
+        ch = get_client()
+        stored = await ch.query_all(
+            f"SELECT {fields} FROM loom.conflict_allowlist {where}", params=params
+        )
+        # Every row a call wrote, merged or not, holds each hash under its own key.
+        assert stored and {r["reason"] for r in stored} <= set(reasons)
+        for row in stored:
+            assert (row["memory_key_a"], row["content_sha256_a"]) == (
+                FINANCE_KEY,
+                finance["content_sha256"],
+            )
+            assert (row["memory_key_b"], row["content_sha256_b"]) == (
+                PLAIN_KEY,
+                plain["content_sha256"],
+            )
+        live = await ch.query_all(
+            f"SELECT {fields} FROM loom.conflict_allowlist FINAL {where} AND tombstoned_at IS NULL",
+            params=params,
+        )
+        assert len(live) == 1
+        assert len(await a.conflicts.allowlist_list()) == 1
+        dispute = await _dispute(a)
+        assert (dispute["state"], [e["current"] for e in dispute["exceptions"]]) == (
+            "allowed",
+            [True],
+        )

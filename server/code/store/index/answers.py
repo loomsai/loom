@@ -10,13 +10,15 @@ from typing import Any
 from server.code.store.index.base import CodeRepoBase
 
 
-def _candidate_sql() -> str:
+def _candidate_sql(k: int) -> str:
     from server.core.vectors.search_settings import vector_search_settings
 
     # question_embedding carries the same codec as code_chunks.embedding; the settings
     # fragment turns the scan codes-first. No key filter on purpose: a close entry under
     # another key is reported as key_mismatch, not as a plain miss.
-    return """
+    codes = vector_search_settings(limit=k, table="loom.code_answers", column="question_embedding")
+    return (
+        """
         SELECT org, namespace, question_id, question, embedding_model, answer,
                citations, cited_paths, cited_hashes, llm_model,
                retrieval_confidence, indexed_commit, cache_key, prompt_version,
@@ -31,7 +33,9 @@ def _candidate_sql() -> str:
           AND tombstoned_at IS NULL AND answer != '' AND entry_kind = 'answer'
         ORDER BY distance ASC
         LIMIT {k:UInt32}
-        """ + vector_search_settings(table="loom.code_answers", column="question_embedding")
+        """
+        + codes
+    )
 
 
 class AnswersMixin(CodeRepoBase):
@@ -43,7 +47,7 @@ class AnswersMixin(CodeRepoBase):
         """The `k` live answer entries of (org, ns, model) nearest to `qvec`, nearest
         first, with their `distance` and `age_s`."""
         rows = await self._ch.query_all(
-            _candidate_sql(), {"org": org, "ns": ns, "model": model, "q": qvec, "k": k}
+            _candidate_sql(k), {"org": org, "ns": ns, "model": model, "q": qvec, "k": k}
         )
         return list(rows or [])
 
@@ -79,6 +83,16 @@ class AnswersMixin(CodeRepoBase):
             {"org": org, "ns": ns, "qid": question_id},
         )
         return list(rows or [])
+
+    async def delete_answer_entry(self, org: str, ns: str, question_id: str) -> None:
+        """Every version of the entry under `question_id`: one lightweight delete, which
+        the asking request does not wait on."""
+        await self._ch.execute(
+            "DELETE FROM loom.code_answers WHERE org = {org:String} "
+            "AND namespace = {ns:String} AND question_id = {qid:UUID} "
+            "SETTINGS lightweight_deletes_sync = 0",
+            {"org": org, "ns": ns, "qid": question_id},
+        )
 
     async def file_hash_rows(self, org: str, ns: str, paths: list[str]) -> list[dict[str, Any]]:
         """(`path`, `content_hash`) of the live `code_files` rows of `paths` (at most

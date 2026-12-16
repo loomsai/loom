@@ -5,8 +5,8 @@ verdict per release branch, not a ranked merge: the rank interleave code.search 
 wrong answer to it, and one single-namespace call per branch is eight round trips for one question.
 `code.symbol` with `presence: true` and `code.grep` with `mode: "presence"` take a `namespaces`
 list, authorize every entry first (fail closed, the fan-out gate), run the single-namespace op once
-per namespace concurrently under the fan-out deadline, and return one row per namespace with a
-verdict:
+per namespace, at most `fanout_cap()` at once, under the fan-out deadline, and return one row per
+namespace with a verdict:
 
 - `present`  — the namespace answered with a definition (symbol) or a
   matching file (grep); the row carries the first hit's path and span.
@@ -17,6 +17,11 @@ verdict:
 - `unknown`  — the namespace did not answer: past the deadline, an error,
   no index watermark, or a `path_prefix` outside its indexed prefixes.
   `reason` says which. An unknown is never folded into absent.
+
+A `repo_group` stands for its members, up to 16, authorized by `groups.scope_of`; the ones past
+`fanout_cap()` wait for a slot inside the same deadline. A grep's `deadline_ms` shortens that
+deadline, and a member gets what is left of it when its slot frees, so queueing never stretches
+the reply past the request's budget.
 
 The presence call writes no trace row of its own: each per-namespace call
 goes through the ordinary handler and keeps its trace row and its memo.
@@ -29,13 +34,17 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Awaitable, Callable
+from functools import partial
 from typing import Any
 
 from server.code.api.models_grep import CodeGrepInput, CodeGrepOutput
 from server.code.api.models_symbol import CodeSymbolInput, CodeSymbolOutput
-from server.settings import settings
+from server.code.app import search_fanout as fanout
+from server.code.domain import deadline as code_deadline
+from server.code.domain.repo_groups import MAX_GROUP_MEMBERS
+from server.core.ch import stops_when_cut
+from server.observability import degradations
 
-MAX_NAMESPACES = 8
 VERDICTS = ("present", "absent", "unknown")
 
 # ns -> (single-op output or None, as_of block, wall ms, error or None)
@@ -52,25 +61,29 @@ async def symbol_presence(
     """code.symbol presence=true: the definition's presence per namespace."""
     from server.code.domain.units import estimate_json_tokens
 
-    namespaces = _namespaces_of(inp)
+    namespaces, group = await _scope(inp, "code.symbol")
 
     def sub_for(ns: str) -> CodeSymbolInput:
         return inp.model_copy(
             update={
                 "namespace": ns,
                 "namespaces": [],
+                "repo_group": "",
                 "presence": False,
                 "include_body": False,
                 "include_history": False,
                 "include_examples": False,
                 "include_lessons": False,
                 "uses": False,
+                "lead": False,
             }
         )
 
-    rows = await run(inp, namespaces, sub_for, single, row_of=_symbol_row, op="code.symbol")
+    rows = await run(
+        inp, namespaces, sub_for, single, row_of=_symbol_row, op="code.symbol", group=group
+    )
     summary = summarize(rows)
-    _span(rows, summary, namespaces, inp.consumer)
+    _span(rows, summary, namespaces, inp.consumer, group=group)
     return CodeSymbolOutput(
         definitions=[],
         ambiguous=False,
@@ -88,21 +101,34 @@ async def grep_presence(
     per-namespace call is the files mode with limit 1 — `files_total` is
     counted before the limit, so the row has the count and the first path
     for the price of one grouped read, no line text."""
-    namespaces = _namespaces_of(inp)
+    namespaces, group = await _scope(inp, "code.grep")
+    request_budget = code_deadline.start(inp.deadline_ms)
 
     def sub_for(ns: str) -> CodeGrepInput:
         return inp.model_copy(
             update={
                 "namespace": ns,
                 "namespaces": [],
+                "repo_group": "",
                 "mode": "files",
                 "limit": 1,
+                "lead": False,
+                **fanout.budget_left(request_budget),
             }
         )
 
-    rows = await run(inp, namespaces, sub_for, single, row_of=_grep_row, op="code.grep")
+    rows = await run(
+        inp,
+        namespaces,
+        sub_for,
+        single,
+        row_of=_grep_row,
+        op="code.grep",
+        group=group,
+        request_budget=request_budget,
+    )
     summary = summarize(rows)
-    _span(rows, summary, namespaces, inp.consumer)
+    _span(rows, summary, namespaces, inp.consumer, group=group)
     return CodeGrepOutput(
         matches=[],
         files=[],
@@ -118,6 +144,17 @@ async def grep_presence(
 # ---- the runner ---------------------------------------------------------------
 
 
+async def _scope(inp: Any, op: str) -> tuple[list[str], str]:
+    """The namespaces a presence call asks, and the repository group they are the members
+    of ('' for a `namespaces` list or the addressed namespace)."""
+    group = inp.repo_group.strip()
+    if group:
+        from server.code.app import groups
+
+        return (await groups.scope_of(inp, op=op))[1], group
+    return _namespaces_of(inp), ""
+
+
 def _namespaces_of(inp: Any) -> list[str]:
     """The request's list, or the addressed namespace alone."""
     from server.code.app.common import resolve_code_identity
@@ -127,10 +164,12 @@ def _namespaces_of(inp: Any) -> list[str]:
     return [resolve_code_identity(inp.org, inp.namespace)[1]]
 
 
-def check_cap(op: str, namespaces: list[str]) -> None:
+def check_cap(op: str, namespaces: list[str], *, cap: int | None = None) -> None:
+    """Refuse more namespaces than `cap` (default: the explicit list's,
+    `fanout.fanout_cap()`)."""
     from server.core.errors import ValidationError
 
-    cap = max(1, min(MAX_NAMESPACES, int(settings.code_search_fanout_max_namespaces)))
+    cap = fanout.fanout_cap() if cap is None else cap
     if len(namespaces) > cap:
         raise ValidationError(
             f"{op}: {len(namespaces)} namespaces exceed this deployment's fan-out cap of {cap}"
@@ -145,23 +184,41 @@ async def run(
     *,
     row_of: RowOf,
     op: str,
+    group: str = "",
+    request_budget: code_deadline.Budget | None = None,
 ) -> list[dict[str, Any]]:
     """Authorize every namespace (fail closed), then run the single op per
-    namespace beside its as_of read, concurrently, under one deadline. A
-    namespace still running at the deadline is cancelled and reported
-    unknown(deadline); one that raised is unknown(error:<code>)."""
-    from server.code.app import search_fanout as fanout
+    namespace beside its as_of read, `fanout_cap()` at once, under one
+    deadline that covers the wait for a slot and that `request_budget` shortens.
+    `sub_for(ns)` is called once the namespace holds its slot, so the input it builds
+    can carry what is left of that budget. A namespace still running or waiting
+    at the deadline is cancelled, its reads stopped in ClickHouse
+    (`stops_when_cut`), and reported unknown(deadline); one that raised is
+    unknown(error:<code>). With `group`, `namespaces` are the members of that
+    repository group, authorized already."""
     from server.code.app.common import resolve_code_identity
     from server.code.store.index import CodeRepo
+    from server.observability.budget_shape import note_budget_shape
 
     org, _ = resolve_code_identity(inp.org, namespaces[0])
-    await fanout.authorize(org, namespaces, op=op)
-    check_cap(op, namespaces)
-    timeout_ms = int(settings.code_search_fanout_timeout_ms)
+    if group:
+        check_cap(op, namespaces, cap=MAX_GROUP_MEMBERS)
+        note_budget_shape("group")
+    else:
+        await fanout.authorize(org, namespaces, op=op)
+        check_cap(op, namespaces)
+    timeout_ms = fanout.fanout_timeout_ms(request_budget)
     repo = CodeRepo()
-    tasks = {
-        ns: asyncio.ensure_future(_one(org, ns, repo, single(sub_for(ns)))) for ns in namespaces
-    }
+
+    def member(ns: str) -> Awaitable[Answered]:
+        return _one(org, ns, repo, single, sub_for(ns))
+
+    slots = asyncio.Semaphore(fanout.fanout_cap())
+    with stops_when_cut():
+        tasks = {
+            ns: asyncio.ensure_future(fanout.bounded(slots, partial(member, ns)))
+            for ns in namespaces
+        }
     try:
         _, pending = await asyncio.wait(tasks.values(), timeout=max(0.001, timeout_ms / 1000.0))
     except BaseException:
@@ -183,7 +240,9 @@ async def run(
     return rows
 
 
-async def _one(org: str, ns: str, repo: Any, call: Awaitable[Any]) -> Answered:
+async def _one(
+    org: str, ns: str, repo: Any, single: Callable[[Any], Awaitable[Any]], sub: Any
+) -> Answered:
     """One namespace: the op and its provenance block side by side. The op's
     own error is caught here — a failing namespace is an unknown row, not a
     failed request — but a cancellation propagates so the deadline holds."""
@@ -193,10 +252,11 @@ async def _one(org: str, ns: str, repo: Any, call: Awaitable[Any]) -> Answered:
     out: Any = None
     err: BaseException | None = None
     try:
-        out, as_of = await asyncio.gather(call, index_as_of(repo, org, ns))
+        out, as_of = await asyncio.gather(single(sub), index_as_of(repo, org, ns))
     except asyncio.CancelledError:
         raise
     except Exception as e:  # noqa: BLE001 — per-namespace, disclosed as unknown
+        degradations.partial("code_index", "namespace_unanswered", e)
         err, as_of = e, {}
     return out, dict(as_of or {}), int((time.monotonic() - t0) * 1000), err
 
@@ -302,13 +362,19 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, list[str]]:
 
 
 def _span(
-    rows: list[dict[str, Any]], summary: dict[str, list[str]], namespaces: list[str], consumer: str
+    rows: list[dict[str, Any]],
+    summary: dict[str, list[str]],
+    namespaces: list[str],
+    consumer: str,
+    *,
+    group: str,
 ) -> None:
     from server.code.app.spans import set_code_span_attributes
 
     set_code_span_attributes(
         route="presence",
         fanout=len(namespaces),
+        group_members=len(namespaces) if group else None,
         fanout_dropped=sum(1 for r in rows if r["reason"] == "deadline"),
         results=len(summary["present"]),
         abstain=not summary["present"],

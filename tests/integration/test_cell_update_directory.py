@@ -56,15 +56,17 @@ async def configured(dsn: str):
                 "INSERT INTO loom_router.cells "
                 "(cell, is_first, host, state, mode, credential_sha256, deployment_id, "
                 "current_fp, keys_fp, issuers, attach_started_at) "
-                "VALUES ($1, $2, $3, 'serving', 'enforced', $4, $5, $6::jsonb, $7, $8, now())",
+                "VALUES ($1, $2, $3, $4, 'enforced', $5, $6, $7::jsonb, $8, $9, now())",
                 name,
                 name == "first",
                 f"{name}.example.test",
+                # A later cell not attached yet, with no routable issuer.
+                "serving" if name == "first" else "attaching",
                 ("a" if name == "first" else "b") * 64,
                 f"dep-{name}",
                 json.dumps(fingerprint(name, name)),
                 "c" * 64,
-                [name],
+                [name] if name == "first" else [],
             )
         yield conn
     finally:
@@ -186,7 +188,8 @@ async def test_concurrent_cells_cannot_reserve_one_issuer(configured: Any) -> No
             change(fingerprint("first", "contested", ("first-org",)), expected=first),
             directory.update_configuration(
                 "other",
-                fingerprint("other", "contested", ("other-org",)),
+                # A later cell's configured orgs are fixed: it races for the issuer only.
+                fingerprint("other", "contested"),
                 "config",
                 keys_fp="c" * 64,
                 refusal=app.placement_refusal,
@@ -198,8 +201,12 @@ async def test_concurrent_cells_cannot_reserve_one_issuer(configured: Any) -> No
     )
     assert sum(isinstance(result, directory.Attaching) for result in results) == 1
     assert sum(isinstance(result, directory.OperatorRefused) for result in results) == 1
-    assert await configured.fetchval("SELECT sum(placed) FROM loom_router.cells") == 1
-    assert await configured.fetchval("SELECT count(*) FROM loom_router.placements") == 1
+    (refused,) = [result for result in results if isinstance(result, Exception)]
+    assert "shared bearer issuer reservation" in str(refused)
+    # Only the first cell's change places an org.
+    placed = int(isinstance(results[0], directory.Attaching))
+    assert await configured.fetchval("SELECT sum(placed) FROM loom_router.cells") == placed
+    assert await configured.fetchval("SELECT count(*) FROM loom_router.placements") == placed
 
 
 @pytest.mark.asyncio
@@ -228,7 +235,6 @@ async def test_attaching_cell_keeps_issuers_unroutable(configured: Any) -> None:
 
 @pytest.mark.asyncio
 async def test_later_attaching_cell_refuses_configured_org_changes(configured: Any) -> None:
-    await configured.execute("UPDATE loom_router.cells SET state='attaching' WHERE cell='other'")
     with pytest.raises(directory.OperatorRefused, match="later cell"):
         await directory.update_configuration(
             "other",
@@ -286,6 +292,31 @@ async def test_update_does_not_rebuild_missing_serving_directory_placement(confi
     assert await configured.fetchval("SELECT count(*) FROM loom_router.placements") == 0
 
 
+async def test_update_finds_a_placed_configured_org_whatever_its_letters(configured: Any) -> None:
+    """The placements' collation lowers ASCII letters only, so a name with an uppercase
+    letter outside ASCII is its own holder, not 'missing'."""
+    await configured.execute(
+        "INSERT INTO loom_router.placements (org,cell) VALUES ('École','first')"
+    )
+    original = fingerprint("first", "first", ("École",))
+    await configured.execute(
+        "UPDATE loom_router.cells SET current_fp=$1::jsonb WHERE cell='first'", json.dumps(original)
+    )
+    await change(fingerprint("first", "new", ("École",)))
+    row = await configured.fetchrow(
+        "SELECT origin, legacy_name FROM loom_router.org_directory WHERE org='École'"
+    )
+    assert tuple(row) == ("config", True)
+
+
+async def test_update_refuses_a_new_spelling_of_a_placed_org(configured: Any) -> None:
+    await configured.execute(
+        "INSERT INTO loom_router.placements (org,cell) VALUES ('Acme','first')"
+    )
+    with pytest.raises(directory.OperatorRefused, match="another spelling of org 'Acme'"):
+        await change(fingerprint("first", "new", ("acme",)))
+
+
 @pytest.mark.asyncio
 async def test_configuration_fits_the_existing_operator_statement_budget(
     configured: Any,
@@ -306,7 +337,9 @@ async def test_configuration_fits_the_existing_operator_statement_budget(
         fingerprint("first", "new", tuple(f"configured-{i}" for i in range(40))), expected=expected
     )
     await asyncio.sleep(0)  # asyncpg schedules completed-query observers on the loop.
-    assert len(statements) == 9, statements
+    # The nine of the placements and the accepted pair, the check that no newly named org
+    # is a deleted one, and the directory rows' insert.
+    assert len(statements) == 11, statements
     assert directory._bound_s(len(statements)) <= directory.CONTROL_MAX_S
     assert await configured.fetchval("SELECT count(*) FROM loom_router.placements") == 40
 
@@ -464,9 +497,101 @@ async def test_placement_proof_read_is_a_bounded_durable_noop(configured, monkey
     await asyncio.sleep(0)
     assert len(statements) == 9, statements
     assert directory._bound_s(len(statements)) == 120
-    assert directory.CONTROL_MAX_S == 131
+    assert directory.CONTROL_MAX_S == directory._bound_s(directory.LATER_PLACE_STATEMENTS) == 153
     assert directory._bound_s(len(statements)) <= directory.CONTROL_MAX_S
     assert sum("pg_logical_emit_message" in sql for sql in statements) == 1
     assert statements[0] == "BEGIN;" and statements[-1] == "COMMIT;"
     assert await configured.fetchval("SELECT pg_current_wal_insert_lsn()") > wal_before
     assert await stored(configured) == before
+
+
+def later_pair() -> dict[str, Any]:
+    """The later cell's pair: two configured orgs."""
+    return cell.as_value(
+        {
+            "deployment_id": "dep-other",
+            "public_host": "other.example.test",
+            "oauth_issuer_host": "other.example.test",
+            "bearer_issuers": ["other"],
+            "configured_orgs": ["jit-other", "code-other"],
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_later_cells_attach_batch_runs_beside_live_places_and_updates(
+    configured: Any,
+) -> None:
+    """The batch takes its orgs' name and placement locks before the directory lock and its
+    row, as live placements and configuration updates do, so the three run together with
+    no deadlock, each org placed once and every count right. Afterwards the later cell
+    holds every configured org, so its `loom cell update` passes, and a create of one of
+    them answers 409 ORG_EXISTS."""
+    from server.router import orgs
+
+    pair = later_pair()
+    await configured.execute(
+        "UPDATE loom_router.cells SET current_fp=$1::jsonb WHERE cell='other'", json.dumps(pair)
+    )
+    names = ["code-other", "jit-other"]
+    for n in range(8):
+        live = f"partner-{n}"
+        results = await asyncio.wait_for(
+            asyncio.gather(
+                directory.attach_place(
+                    "other", "dep-other", names, expected=await observed("other", claim=False)
+                ),
+                # An end-user's first sign-in on the later cell, and another on the first
+                # cell for the same name, and the first cell's configuration update.
+                directory.place(live, "other", lambda _row: "", actor="cell:other"),
+                directory.place(live.upper(), "first", lambda _row: "", actor="cell:first"),
+                change(fingerprint("first", f"issuer-{n}", (f"first-org-{n}",))),
+                return_exceptions=True,
+            ),
+            timeout=30,
+        )
+        deadlocks = [r for r in results if "deadlock" in repr(r).lower()]
+        assert deadlocks == [], results
+        await change(fingerprint("first", "first"), "revert")
+    placed = await configured.fetch(
+        "SELECT cell, count(*) AS n FROM loom_router.placements GROUP BY cell ORDER BY cell"
+    )
+    counts = await configured.fetch("SELECT cell, placed FROM loom_router.cells ORDER BY cell")
+    assert {r["cell"]: r["n"] for r in placed} == {r["cell"]: r["placed"] for r in counts}
+    held = await configured.fetch(
+        "SELECT org FROM loom_router.placements WHERE cell='other' ORDER BY org"
+    )
+    assert {"code-other", "jit-other"} <= {r["org"] for r in held}
+    registered = await configured.fetch(
+        "SELECT d.org, d.origin FROM loom_router.org_directory d "
+        "JOIN loom_router.placements p USING (org) WHERE p.cell='other' ORDER BY d.org"
+    )
+    assert {r["org"] for r in registered} >= {"code-other", "jit-other"}
+    # Serving, the later cell's configuration update finds every configured org held.
+    await directory.attach_serving(
+        "other", "dep-other", expected=await observed("other", claim=False)
+    )
+    found = await directory.update_configuration(
+        "other",
+        {**pair, "fields": {**pair["fields"], "bearer_issuers": ["other", "other-next"]}},
+        "config",
+        keys_fp="c" * 64,
+        refusal=app.placement_refusal,
+        expected=await observed("other"),
+    )
+    assert found.row.state == "serving"
+    held_orgs = await directory.configuration_placements(
+        "other", ["code-other", "jit-other"], expected=await observed("other"), keys_fp="c" * 64
+    )
+    assert held_orgs == ["code-other", "jit-other"]
+    with pytest.raises(orgs.OrgRefused) as refused:
+        await orgs.create(
+            "first",
+            "a" * 64,
+            name="jit-other",
+            display_name="jit-other",
+            origin="admin",
+            actor="admin@example.com",
+            refusal=app.placement_refusal,
+        )
+    assert (refused.value.status, refused.value.code) == (409, "ORG_EXISTS")

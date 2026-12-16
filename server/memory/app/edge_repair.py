@@ -15,11 +15,8 @@ from server.memory.app.projection_failures import (
     insert_projection_failures,
     projection_failure_row,
 )
-from server.memory.domain.temporal_sql import (
-    EDGE_HOLDS_VALUE_SQL,
-    HOLDS_VALUE_SQL,
-    edge_holder_sql,
-)
+from server.memory.domain.temporal_sql import EDGE_HOLDS_VALUE_SQL
+from server.memory.store import edge_row_links
 
 log = logging.getLogger(__name__)
 
@@ -54,6 +51,7 @@ async def close_overtaken_values(org: str, namespace: str, memory_id: str, *, ch
         keep=sorted(keep),
         page=_VALUES_PAGE,
         skip_versions=[],
+        dropped_versions=[],
         edge_links=projections.EDGE_ROW_LINKS_MIGRATION,
     )
     held = projections.held_pairs_ctes("(SELECT entity_a, entity_b FROM row_pairs)")
@@ -132,8 +130,8 @@ async def _value_ended(
     ch: Any,
 ) -> datetime | None:
     """When the row stopped holding the value linking `pairs`, or None when it holds it
-    again (`edge_holder_sql` of their entities)."""
-    holder = edge_holder_sql(sorted({e for pair in pairs for e in pair}))
+    again (`graph_holders.edge_holder` of their entities)."""
+    holder = graph_holders.edge_holder(sorted({e for pair in pairs for e in pair}))
     version = [(memory_id, content_sha256)]
     if await graph_holders.rows_holding(org, namespace, version, ch=ch, holder=holder):
         return None
@@ -153,9 +151,10 @@ async def close_late_edges(
 ) -> None:
     """The projection repair of a late projection whose cleanup failed: end the
     edges of that value at `ended_at` (when the row stopped holding it; read again
-    when not given) unless the row holds it again (`edge_holder_sql` of the projected
-    `entities`). The edges between two of the entities `keep` stay. Safe to run twice."""
-    holder = edge_holder_sql(entities)
+    when not given) unless the row holds it again (`graph_holders.edge_holder` of the
+    projected `entities`). The edges between two of the entities `keep` stay. Safe to
+    run twice."""
+    holder = graph_holders.edge_holder(entities)
     version = [(memory_id, content_sha256)]
     if await graph_holders.rows_holding(org, namespace, version, ch=ch, holder=holder):
         return
@@ -178,10 +177,10 @@ async def end_overtaken_edges(
     """After revisions wrote their edges: another write since may have revised or
     retired one of these `versions` (memory_id, memory_key, content_sha256) before
     they landed, so end its edges at the moment the row stopped holding it. One read
-    asks which rows still hold theirs (`edge_holder_sql` of the projected `entities`).
-    A failure is recorded for the projection repair; `high`: the (memory_id,
+    asks which rows still hold theirs (`graph_holders.edge_holder` of the projected
+    `entities`). A failure is recorded for the projection repair; `high`: the (memory_id,
     content_sha256) versions of 'high' rows, recorded without their content."""
-    holder = edge_holder_sql(entities)
+    holder = graph_holders.edge_holder(entities)
     held: set[tuple[str, str]] = set()
     try:
         holding = [(memory_id, sha) for memory_id, _, sha in versions]
@@ -268,7 +267,7 @@ async def value_ended_at(
     content_sha256: str,
     *,
     ch: Any,
-    holder: tuple[str, dict[str, Any]] = (HOLDS_VALUE_SQL, {}),
+    holder: graph_holders.HolderTest = graph_holders.HOLDS_VALUE,
 ) -> datetime:
     """When the row last stopped holding the value `content_sha256`: the first version
     after the last one that held it (a revision, a retirement, a delete), read from the
@@ -281,7 +280,7 @@ async def value_ended_at(
             FROM loom.memory_versions
             WHERE org = {{org:String}} AND namespace = {{ns:String}}
               AND memory_id = {{id:UUID}} AND content_sha256 = {{sha:String}}
-              AND {holder[0]}
+              AND {holder.sql}
         ) AS holder
         -- A tombstone or retirement can keep the row's updated_at. A tombstoned_at here is
         -- fresh (the holders had none); an invalid_at is fresh when the holder's differs,
@@ -299,7 +298,13 @@ async def value_ended_at(
           AND version > holder.1
         SETTINGS select_sequential_consistency = 1
         """,
-        params={"org": org, "ns": namespace, "id": memory_id, "sha": content_sha256, **holder[1]},
+        params={
+            "org": org,
+            "ns": namespace,
+            "id": memory_id,
+            "sha": content_sha256,
+            **holder.params,
+        },
     )
     ended = row.get("ended") if row else None
     return to_naive_utc(ended) if isinstance(ended, datetime) else naive_utc_now()
@@ -318,19 +323,9 @@ async def _end_edges_of(
     """End at `ended_at` the open edges linked to the row's value `content_sha256` that
     no live row names (`end_edges` keeps those), but for the edges between two of the
     entities `keep`. An edge row another row closed since keeps its end."""
-    pairs = await ch.query_all(
-        """
-        SELECT DISTINCT entity_a, entity_b FROM loom.entity_edge_rows
-        WHERE org = {org:String} AND namespace = {ns:String}
-          AND memory_id = {id:UUID} AND content_sha256 = {sha:String}
-        SETTINGS select_sequential_consistency = 1
-        """,
-        params={"org": org, "ns": namespace, "id": memory_id, "sha": content_sha256},
+    pairs = await edge_row_links.pairs_at(
+        ch, org=org, namespace=namespace, memory_id=memory_id, content_sha256=content_sha256
     )
     kept = set(keep)
-    ends = [
-        (str(p["entity_a"]), str(p["entity_b"]), ended_at)
-        for p in pairs
-        if not {str(p["entity_a"]), str(p["entity_b"])} <= kept
-    ]
+    ends = [(a, b, ended_at) for a, b in pairs if not {a, b} <= kept]
     await projections.end_edges(ch, org=org, namespace=namespace, ends=ends, open_only=True)

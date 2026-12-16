@@ -35,6 +35,10 @@ RESERVED_SUBJECT = (
     "a token subject may not be a grant principal (user:, group:, agent:, everyone), "
     "nor end in one after a '/'"
 )
+# Why a Loom token refuses a subject that is empty or blank, or that starts or ends with
+# whitespace: the subject is who a row's `actor` and a subject revocation name, and a
+# name holds a character and has no whitespace around it.
+BLANK_SUBJECT = "a token subject may not be empty or blank, nor start or end with whitespace"
 
 
 def has_aliases(subject: str) -> bool:
@@ -82,3 +86,20 @@ def org_of_end_user_revocation(subject: str) -> str:
     user:<id>)` exactly as a token's check builds it (a lowercase id), else ''."""
     org, _, user = subject.rpartition("/")
     return org if org and principal_id(user, USER) else ""
+
+
+def revocation_refusal(subject: str) -> str | None:
+    """Why revoking `subject` would end no token, or None."""
+    if not subject.strip():
+        return "a subject is required"
+    if "\x00" in subject:  # the prefixed keys are an operator cutoff's and SCIM's
+        return "a subject may not contain a NUL character"
+    stripped = subject.strip()  # as `subject_revocation.record` keys it
+    if is_reserved_subject(stripped) and not org_of_end_user_revocation(stripped):
+        # No token's sub is a bare principal, and an end user's key is built from
+        # a lowercase id under a named org: any other spelling cuts off no one.
+        return (
+            "no token is revoked by that subject; revoke an end user as "
+            "<org>/user:<id>, the id as its issuer signs it (lowercase)"
+        )
+    return None

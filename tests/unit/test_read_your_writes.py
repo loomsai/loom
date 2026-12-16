@@ -228,10 +228,17 @@ async def test_procedure_read_modify_write_reads_strong(monkeypatch: pytest.Monk
 
     async def _get(inp: Any) -> Any:
         seen.append(inp)
-        return NS(found=True, value={"steps": ["a"], "revision": 1}, content_sha256="abc")
+        return NS(
+            found=True,
+            value={"steps": ["a"], "revision": 1},
+            content_sha256="abc",
+            agent=inp.agent,
+            user_id=inp.user_id,
+            session_id=inp.session_id,
+        )
 
     monkeypatch.setattr("server.memory.app.handlers.handle_memory_get", _get)
-    value, sha = await _load_procedure_value("o", "ns", "a", "-", "-", "proc")
+    value, sha, _ = await _load_procedure_value("o", "ns", "a", "-", "-", "proc")
     assert sha == "abc" and value["steps"] == ["a"]
     assert getattr(seen[0], "_strong_read", False) is True
 

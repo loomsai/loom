@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "kind": "historical-project-context",
+  "study_role": "predeclared historical issue study; no solver outcomes used for task selection",
+  "cases": [
+    {
+      "case_id": "pallets__flask-4045",
+      "base_commit": "d8c37f43724cd9fb0870f77877b7c4c7e38a19e0",
+      "cutoff": "2021-05-13T00:00:00Z",
+      "excluded_source_numbers": [4041, 4045]
+    },
+    {
+      "case_id": "pallets__flask-4074",
+      "base_commit": "a541c2ac8b05c2b23e11bd8540088fce1abc2373",
+      "cutoff": "2021-05-18T00:00:00Z",
+      "excluded_source_numbers": [1091, 4069, 4074]
+    },
+    {
+      "case_id": "pallets__flask-4230",
+      "base_commit": "4346498c85848c53843b810537b83a8f6124c9d3",
+      "cutoff": "2021-08-09T00:00:00Z",
+      "excluded_source_numbers": [4229, 4230]
+    },
+    {
+      "case_id": "pallets__flask-4575",
+      "base_commit": "bd56d19b167822a9a23e2e9e2a07ccccc36baa8d",
+      "cutoff": "2022-05-02T00:00:00Z",
+      "excluded_source_numbers": [4569, 4575]
+    },
+    {
+      "case_id": "pallets__flask-4642",
+      "base_commit": "97298e06fe19298c3ff9d2e0ed9ba70bb3fda2c8",
+      "cutoff": "2022-06-12T00:00:00Z",
+      "excluded_source_numbers": [3263, 4642]
+    },
+    {
+      "case_id": "pallets__flask-4935",
+      "base_commit": "fa1ee7066807c21256e90089731c548b313394d2",
+      "cutoff": "2023-01-03T00:00:00Z",
+      "excluded_source_numbers": [4834, 4856, 4935]
+    },
+    {
+      "case_id": "pallets__flask-4992",
+      "base_commit": "4c288bc97ea371817199908d0d9b12de9dae327e",
+      "cutoff": "2023-02-22T00:00:00Z",
+      "excluded_source_numbers": [4989, 4992]
+    },
+    {
+      "case_id": "pallets__flask-5014",
+      "base_commit": "7ee9ceb71e868944a46e1ff00b506772a53a4f1d",
+      "cutoff": "2023-03-04T00:00:00Z",
+      "excluded_source_numbers": [5010, 5014]
+    }
+  ]
+}

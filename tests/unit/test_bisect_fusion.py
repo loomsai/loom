@@ -198,6 +198,21 @@ async def test_a_failed_window_read_keeps_the_scan() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("window", ["window", "wide window"])
+async def test_a_window_read_that_raised_is_named_and_fuses_nothing(window: str) -> None:
+    from server.observability import degradations
+
+    async def down() -> list[dict]:
+        raise TimeoutError
+
+    with degradations.unit():
+        assert await cbf._read_and_embed(window, down, "") is None
+        assert degradations.current() == [
+            f"tracker: {window.replace(' ', '_')}_dropped (TimeoutError)"
+        ]
+
+
+@pytest.mark.asyncio
 async def test_rerank_is_off_by_default_and_keeps_order_on_failure(monkeypatch) -> None:
     pool = [_cand(1), _cand(2)]
     got, info = await cbf.rerank_stage(pool, text="report")

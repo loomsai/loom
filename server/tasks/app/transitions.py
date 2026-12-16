@@ -16,6 +16,8 @@ from typing import Any, cast
 from server.core import leases, readiness
 from server.core.datetimes import utc_now as _now
 from server.core.errors import PreconditionFailedError
+from server.core.nesting import ANSWER_CUT, cut_copy
+from server.observability.metrics import record_question_event
 from server.tasks.api.models_task import (
     TaskAcceptInput,
     TaskBlockInput,
@@ -47,12 +49,14 @@ from server.tasks.app.common import (
     _conflict,
     _drop_lease,
     _err,
+    _hidden_kinds,
     _invalid,
     _is_poster,
     _load_inbox,
     _load_inbox_or_none,
     _load_owned,
     _load_readable_inbox,
+    _load_task,
     _load_task_owner_side,
     _loads,
     _log_transition,
@@ -75,6 +79,8 @@ from server.tasks.app.trust import (
     _triage_note,
 )
 from server.tasks.domain.cursors import BACKFILLED
+from server.tasks.domain.questions import QUESTION_KIND, is_question
+from server.tasks.domain.reminders import REMINDER_KIND, is_reminder
 from server.tasks.domain.states import TaskStatus
 from server.tasks.store import repo as repo
 from server.tasks.store.rows import InboxRow, TaskRow
@@ -83,6 +89,10 @@ from server.tasks.store.rows import InboxRow, TaskRow
 async def handle_task_create(input: TaskCreateInput) -> TaskCreateOutput:
     """Poster side. ``namespace`` is the poster's own; ``inbox`` the target."""
 
+    if input.kind == REMINDER_KIND:
+        raise _invalid(f"the kind {REMINDER_KIND!r} is reserved for the reminder Loom posts")
+    if input.kind == QUESTION_KIND:
+        raise _invalid(f"the kind {QUESTION_KIND!r} is reserved for question.ask")
     inbox = await _load_inbox(input.org, input.inbox)
     subject = _caller_subject(input.from_subject)
     await _require_poster(inbox, subject, input.agent)
@@ -93,7 +103,7 @@ async def handle_task_create(input: TaskCreateInput) -> TaskCreateOutput:
         )
     if input.parent_task_id and not repo.is_uuid(input.parent_task_id):
         raise _invalid("parent_task_id is not a task id")
-    async with _one_create_per_key(input, subject):
+    async with _one_create_per_key(input.org, input.inbox, subject, input.idempotency_key):
         if input.idempotency_key:
             prior = await repo.fetch_task_by_idempotency_key(
                 input.org, input.inbox, subject, input.idempotency_key
@@ -113,12 +123,16 @@ async def _prior_task(prior: TaskRow, *, backfill: bool = True) -> TaskCreateOut
     return TaskCreateOutput(task=_payload(prior), created=False, seq=int(prior["version"]))
 
 
-async def _backfill_created_event(prior: TaskRow) -> None:
-    """Log the created event a cut-off create left out; a late first create's event
-    shares its dedup token, and readers keep only the first."""
+async def _backfill_created_event(
+    prior: TaskRow, *, patch: dict[str, Any] | None = None, source_class: str = ""
+) -> bool:
+    """Log the created event a cut-off create left out, and say whether one was logged;
+    a late first create's event shares its dedup token, and readers keep only the
+    first. `patch` and `source_class` are those of a task Loom itself posts; a caller's
+    task names the mode it landed in."""
     events = await repo.task_history(prior["org"], str(prior["task_id"]), consistent=True)
     if any(e["event"] == "created" for e in events):
-        return
+        return False
     if events:
         # The task was accepted or edited since: it landed in the status the first of
         # those events left, and its created event goes just before that one. A cursor
@@ -139,22 +153,25 @@ async def _backfill_created_event(prior: TaskRow) -> None:
         # The mode follows from where it landed; whether a policy decided is not kept.
         patch={
             "kind": prior["kind"],
-            "mode": "auto" if landed == "todo" else "triage",
+            **(patch or {"mode": "auto" if landed == "todo" else "triage"}),
             BACKFILLED: True,
         },
+        source_class=source_class,
     )
+    return True
 
 
 @asynccontextmanager
-async def _one_create_per_key(input: TaskCreateInput, subject: str) -> AsyncIterator[None]:
+async def _one_create_per_key(org: str, inbox: str, subject: str, key: str) -> AsyncIterator[None]:
     """Creates with one poster's idempotency key run one at a time across replicas, from
     the lookup to the insert, so a retry that waited finds the task the first one
     stored. 409 while another create keeps the key past the wait, 503 when the
-    lease store does not answer (as for a memory key's write lock)."""
-    if not input.idempotency_key:
+    lease store does not answer (as for a memory key's write lock). A create with no
+    key takes no lease."""
+    if not key:
         yield
         return
-    digest = repo.create_key_digest(input.org, input.inbox, subject, input.idempotency_key)
+    digest = repo.create_key_digest(org, inbox, subject, key)
     name = "task.create/" + digest[:40]
     async with leases.holding(name, ttl_s=60, wait_s=10) as held:
         if not held:
@@ -370,6 +387,7 @@ async def _pull(
     started = time.monotonic()
     deadline = started + input.wait_seconds
     key = task_wakeups.inbox_key(input.org, input.inbox)
+    hidden_kinds = _hidden_kinds()
     while True:
         if input.status == "triage":
             rows = await repo.list_tasks(
@@ -377,6 +395,7 @@ async def _pull(
                 inbox=input.inbox,
                 statuses=["triage"],
                 kinds=input.kinds or None,
+                exclude_kinds=hidden_kinds,
                 limit=input.limit,
             )
             claimed = rows
@@ -385,6 +404,7 @@ async def _pull(
                 input.org,
                 input.inbox,
                 kinds=input.kinds or None,
+                exclude_kinds=hidden_kinds,
                 now=_naive(_now()) or _now(),
                 limit=max(input.limit * 2, input.limit),
             )
@@ -578,18 +598,24 @@ async def handle_task_block(input: TaskBlockInput) -> TaskOutput:
     return TaskOutput(task=_payload(row), seq=seq)
 
 
+# A question waits for a person without a lease, so only question.answer or task.cancel
+# moves it; its brief, poster and inbox stay as question.ask wrote them, because the
+# erasure predicate and the answer's status read them.
+_QUESTION_ONLY = "a question is answered with question.answer or dismissed with task.cancel"
+
+
 async def handle_task_unblock(input: TaskUnblockInput) -> TaskOutput:
     """Owner side, or the poster when the task is blocked on the sender."""
 
-    task = await repo.fetch_task(input.org, input.task_id)
-    if task is None:
-        raise _not_found()
+    task = await _load_task(input.org, input.task_id)
     subject = _caller_subject()
     poster = task.get("blocked_on") == "sender" and _is_poster(task, subject)
     owner_side, unverified = await _owner_check(input.org, task["namespace"])
     if not owner_side and not poster:
         _owner_refusal(unverified)
         raise _not_found()
+    if is_question(task):
+        raise _invalid(_QUESTION_ONLY)
     if task["status"] != "blocked":
         raise await _state_conflict("TASK_NOT_BLOCKED", task)
     row, seq = await _record(
@@ -666,9 +692,7 @@ async def handle_task_fail(input: TaskFailInput) -> TaskOutput:
 async def _load_for_reason_op(input: TaskReasonInput) -> tuple[TaskRow, bool, bool]:
     """The row, whether the caller is on the owner side (else the poster), and
     whether an owner-side refusal was unverified (see `_owner_check`)."""
-    task = await repo.fetch_task(input.org, input.task_id)
-    if task is None:
-        raise _not_found()
+    task = await _load_task(input.org, input.task_id)
     poster = _is_poster(task, _caller_subject())
     owner_side, unverified = await _owner_check(input.org, task["namespace"])
     if not owner_side and not poster:
@@ -723,6 +747,8 @@ async def handle_task_cancel(input: TaskReasonInput) -> TaskOutput:
         owner="",
         lease_until=None,
     )
+    if is_question(task):
+        record_question_event("dismissed")
     return TaskOutput(task=_payload(row), seq=seq)
 
 
@@ -730,6 +756,8 @@ async def handle_task_reopen(input: TaskReasonInput) -> TaskOutput:
     """Owner side, a person: ``failed`` or ``wont_do`` back to ``todo``."""
 
     task = await _load_task_owner_side(input.org, input.task_id)
+    if is_question(task):
+        raise _invalid(_QUESTION_ONLY)
     if task["status"] not in ("failed", "wont_do", "cancelled"):
         raise await _state_conflict("TASK_NOT_REOPENABLE", task)
     backend = await repo.lease_backend()
@@ -760,14 +788,18 @@ async def handle_task_update(input: TaskUpdateInput) -> TaskUpdateOutput:
     todo, blocked, deferred); an ``if_match_version`` behind the row answers
     409 with the current row so the editor can merge."""
 
-    task = await repo.fetch_task(input.org, input.task_id)
-    if task is None:
-        raise _not_found()
+    task = await _load_task(input.org, input.task_id)
     poster = _is_poster(task, _caller_subject())
     owner_side, unverified = await _owner_check(input.org, task["namespace"])
     if not owner_side and not poster:
         _owner_refusal(unverified)
         raise _not_found()
+    if is_reminder(task):
+        # Its brief is the one place a reminder names an account, which user erasure
+        # deletes it by; an edit could write a name anywhere else on the row.
+        raise _invalid("a reminder is not edited; cancel it or mark it wont_do")
+    if is_question(task):
+        raise _invalid(_QUESTION_ONLY)
     if task["status"] not in EDITABLE:
         raise _conflict("TASK_NOT_EDITABLE", f"task is {task['status']!r}; add a note instead")
     if int(task["version"]) != int(input.if_match_version):
@@ -775,7 +807,8 @@ async def handle_task_update(input: TaskUpdateInput) -> TaskUpdateOutput:
             "PRECONDITION_FAILED",
             "task changed since it was read",
             current_version=int(task["version"]),
-            current=_payload(task).model_dump(mode="json"),
+            # Cut as an answer is: a brief the encoder cannot write still answers the 409.
+            current=cut_copy(_payload(task), ANSWER_CUT)[0].model_dump(mode="json"),
         )
     changes: dict[str, Any] = {}
     patch: dict[str, Any] = {}
@@ -819,6 +852,11 @@ async def handle_task_reassign(input: TaskReassignInput) -> TaskReassignOutput:
     (the destination's trust policy applies to the original poster)."""
 
     task = await _load_task_owner_side(input.org, input.task_id)
+    if is_reminder(task):
+        # A copy in another inbox would show the brief to that inbox's readers.
+        raise _invalid("a reminder is not moved to another inbox")
+    if is_question(task):
+        raise _invalid(_QUESTION_ONLY)
     if task["status"] in TERMINAL:
         raise await _state_conflict("TASK_TERMINAL", task, want="it is already finished")
     dest = await _load_inbox(input.org, input.to_inbox)

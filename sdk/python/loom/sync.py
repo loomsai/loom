@@ -26,7 +26,6 @@ import asyncio
 import functools
 import inspect
 import threading
-import time
 import weakref
 from collections.abc import Awaitable, Callable, Iterator
 from concurrent.futures import Future
@@ -57,6 +56,7 @@ _CLIENT_ATTRS: tuple[str, ...] = (
     "profile",
     "grants",
     "erasure",
+    "instance",
     "cost",
     "audit",
     "facts",
@@ -68,6 +68,8 @@ _CLIENT_ATTRS: tuple[str, ...] = (
     # block like every other client; `a.run_scope(...)` is the `with` form.
     "run",
     "tasks",
+    # Questions a run asks a person: `sa.questions.wait(question_id)` blocks.
+    "questions",
     "code",
     "policy",
     "decision",
@@ -186,6 +188,20 @@ def _blocking(
     return method
 
 
+def _blocking_scope(
+    fn: Callable[Concatenate[RunScope, _P], Awaitable[_R]],
+) -> Callable[Concatenate[SyncRunScope, _P], _R]:
+    """The `RunScope` coroutine method `fn` as a blocking `SyncRunScope` method, run
+    on the agent's loop."""
+
+    @functools.wraps(fn)
+    def method(self: SyncRunScope, /, *args: _P.args, **kwargs: _P.kwargs) -> _R:
+        out: _R = self._owner._run(fn(self, *args, **kwargs))
+        return out
+
+    return method
+
+
 def _proxied(
     fn: Callable[Concatenate[Agent, _P], object],
 ) -> Callable[Concatenate[SyncAgent, _P], Any]:
@@ -225,6 +241,7 @@ class SyncAgent:
     profile: _SyncClientProxy
     grants: _SyncClientProxy
     erasure: _SyncClientProxy
+    instance: _SyncClientProxy
     cost: _SyncClientProxy
     audit: _SyncClientProxy
     facts: _SyncClientProxy
@@ -234,6 +251,7 @@ class SyncAgent:
     context: _SyncClientProxy
     run: _SyncClientProxy
     tasks: _SyncClientProxy
+    questions: _SyncClientProxy
     code: _SyncClientProxy
     policy: _SyncClientProxy
     decision: _SyncClientProxy
@@ -247,7 +265,7 @@ class SyncAgent:
         *,
         base_url: str | None = None,
         api_key: str | None = None,
-        timeout_s: float = 60.0,
+        timeout_s: float | None = None,
         pacing: bool = True,
         coalesce_sets: bool = True,
         ratelimit_max_wait_s: float | None = None,
@@ -258,6 +276,7 @@ class SyncAgent:
         mentor_brief: bool | None = None,
         profile: str | None = None,
         session_protection: SessionProtection | None = None,
+        declare_session_protection: bool = False,
     ) -> None:
         self._closed = False
         self._close_lock = threading.Lock()
@@ -288,6 +307,7 @@ class SyncAgent:
                     mentor_brief=mentor_brief,
                     profile=profile,
                     session_protection=session_protection,
+                    declare_session_protection=declare_session_protection,
                 )
 
             self._agent: Agent = self._submit(_build()).result(_CLOSE_TIMEOUT_S)
@@ -405,28 +425,50 @@ class SyncAgent:
         self.close(failed=exc_type is not None)
 
 
-class SyncRunScope:
-    """Blocking `with` form of :class:`loom.run.RunScope`.
+class SyncRunScope(RunScope):
+    """Blocking `with` form of :class:`loom.run.RunScope`, and the scope its block holds.
 
     The run is opened and closed on the SyncAgent's loop; the active-run
     ContextVar is set in the *calling* thread, which is the context
     `run_coroutine_threadsafe` copies into every call the thread makes, so
     `memory.set` / `memory.search` / `memory.ask` from that thread stamp the
-    run_id and `ask` credits its cited keys. Yields the underlying RunScope
-    (`used()`, `final_response`, `confidence`, `outcome`, `status`, `completed`)."""
+    run_id and `ask` credits its cited keys. Yields itself, the run's RunScope
+    (`used()`, `final_response`, `confidence`, `outcome`, `status`, `completed`),
+    whose `progress()`, `check()`, `intent()`, `note()`, `append_note()`, `trace()` and
+    `ask()` block. A question `ask()` returns is waited for with
+    `sa.questions.wait(q.question_id, inbox=q.inbox)`."""
+
+    # RunScope's own signatures and docstrings, blocking. Each runs on the loop, so
+    # `progress` takes the scope's next signal and waits for the entry report as the
+    # async form does. They are built under private names first, since mypy infers a
+    # call assigned to an inherited name from the inherited type, the coroutine.
+    _progress = _blocking_scope(RunScope.progress)
+    _check = _blocking_scope(RunScope.check)
+    _intent = _blocking_scope(RunScope.intent)
+    _note = _blocking_scope(RunScope.note)
+    _append_note = _blocking_scope(RunScope.append_note)
+    _trace = _blocking_scope(RunScope.trace)
+    _ask = _blocking_scope(RunScope.ask)
+    progress = _progress  # type: ignore[assignment]
+    check = _check  # type: ignore[assignment]
+    intent = _intent  # type: ignore[assignment]
+    note = _note  # type: ignore[assignment]
+    append_note = _append_note  # type: ignore[assignment]
+    trace = _trace  # returns Any, which the override check accepts
+    ask = _ask  # type: ignore[assignment]
 
     def __init__(self, owner: SyncAgent, **begin_kwargs: Any) -> None:
+        super().__init__(owner._agent.run, **begin_kwargs)
         self._owner = owner
-        self._scope = RunScope(owner._agent.run, **begin_kwargs)
-        self._token: Any = None
 
-    def __enter__(self) -> RunScope:
-        scope = self._scope
-        res = self._owner._run(scope._client.begin(**scope._begin_kwargs))
-        scope.run_id = str(res.get("run_id") or scope.run_id)
-        scope._t0 = time.perf_counter()
-        self._token = _ACTIVE_RUN.set(scope)
-        return scope
+    def __enter__(self) -> SyncRunScope:
+        turn = self._opened(self._owner._run(self._client.begin(**self._begin_kwargs)))
+        # Set in this thread first: the loop runs the turn report in a copy of this
+        # thread's context, so it carries the run's label; only a report of the block's
+        # own waits on it.
+        self._token = _ACTIVE_RUN.set(self)
+        self._turn = self._owner._submit(turn)
+        return self
 
     def __exit__(
         self,
@@ -437,6 +479,6 @@ class SyncRunScope:
         if self._token is not None:
             _ACTIVE_RUN.reset(self._token)
             self._token = None
-        # RunScope.__aexit__ completes the run (its own token is unset here,
-        # so it touches no ContextVar) and never masks the block's exception.
-        self._owner._run(self._scope.__aexit__(exc_type, exc_val, exc_tb))
+        # RunScope.__aexit__ completes the run (the token is unset here, so it
+        # touches no ContextVar) and never masks the block's exception.
+        self._owner._run(self.__aexit__(exc_type, exc_val, exc_tb))

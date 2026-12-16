@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from server.core import org_registry
 from server.workers.first_pass import OwnedTable
 from server.workers.pass_context import note_failure, set_namespace
 from server.workers.status import record_pass
@@ -118,7 +119,12 @@ async def _run(result: TrackerTestDailyResult) -> None:
         return
     repo = _repo()
     now = datetime.now(UTC).replace(tzinfo=None)
+    refused = await org_registry.work_refused()
+    if refused is None:  # a shut cell gate: nothing may be taken
+        return
     for org, ns in _namespaces():
+        if not org_registry.takes_work(org, refused):
+            continue  # its org is not active on this cell
         result.namespaces += 1
         set_namespace(ns)  # Where a cut pass stopped
         try:

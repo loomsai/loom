@@ -172,15 +172,13 @@ def test_a_person_whose_personal_name_is_taken_defaults_to_the_fallback_name(_wi
     assert ns == personal_candidates("viewer@example.com")[1] != "personal-viewer"
 
 
-def test_a_person_this_process_already_resolved_is_not_provisioned_again(
-    _wired, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_person_this_process_already_resolved_is_not_provisioned_again(_wired) -> None:
     # The gate provisions a person once per process; a person resolved while
     # still holding grants is skipped after losing them, so it is no default.
     import server.auth.personal_namespace as pn
 
     _wired(_CH(saved=None, grants=[]))
-    monkeypatch.setattr(pn, "_seen", {("clickhouse", "viewer@example.com")})
+    pn._seen.put(("clickhouse", "viewer@example.com"), True)
     assert _defaults(_Auth("viewer@example.com", ("code-loom",)))["namespace"] == ""
 
 

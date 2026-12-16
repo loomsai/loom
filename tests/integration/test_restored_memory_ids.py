@@ -13,6 +13,7 @@ from typing import Any
 import httpx
 import pytest
 
+from tests.integration._publisher_wait import publisher_wait_s
 from tests.integration._resources import unique_org
 
 pytestmark = pytest.mark.asyncio
@@ -24,7 +25,9 @@ def call(control_plane_url: str, mint_test_token: Any) -> Any:
     token = mint_test_token(org=org, namespaces=["*"], roles=["writer", "admin", "org_admin"])
 
     async def _call(op: str, body: dict[str, Any]) -> httpx.Response:
-        async with httpx.AsyncClient(base_url=control_plane_url, timeout=60) as c:
+        # Under the Postgres authority a redaction waits out the version's publishers.
+        timeout = 60.0 + (publisher_wait_s() if op == "memory.redact" else 0.0)
+        async with httpx.AsyncClient(base_url=control_plane_url, timeout=timeout) as c:
             return await c.post(
                 f"/v1/{op}",
                 json={"org": org, **body},

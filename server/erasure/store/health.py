@@ -10,7 +10,7 @@ from server.core.repo_base import _CHClient, _default_client
 from server.erasure.store.rows import (
     OrphanGraphRow,
 )
-from server.knowledge.domain.live_chunks import LIVE_CHUNK_SQL
+from server.knowledge.domain.live_chunks import LIVE_CHUNK_SQL_ALL
 
 # The ClickStack leg matches OTel rows by a Map value; without a
 # `mapValues(Attributes)` bloom filter every count over a metrics table is a
@@ -60,8 +60,10 @@ async def otel_metrics_unindexed(
 #
 # A namespace whose entity graph outlived everything that could have written
 # it: edges present, no live memory row and no live knowledge chunk (the
-# chunk entity extractor writes edges from documents) — the residue of a saga
-# that failed before `entity_graph.delete`.
+# chunk entity extractor writes edges from documents). Only erasure deletes
+# edges, so this is the residue of a saga that failed before
+# `entity_graph.delete`, and also any namespace whose memories (deleted,
+# cleared or expired) and documents are all gone.
 ORPHAN_GRAPH_NAMESPACES_SQL = (
     """
 SELECT g.org AS org, g.namespace AS namespace, g.edges AS edges
@@ -77,7 +79,7 @@ LEFT ANTI JOIN (
     UNION ALL
     SELECT org, namespace FROM loom.chunks
     WHERE """
-    + LIVE_CHUNK_SQL
+    + LIVE_CHUNK_SQL_ALL
     + """
     GROUP BY org, namespace
 ) AS m ON g.org = m.org AND g.namespace = m.namespace
@@ -121,7 +123,8 @@ async def orphan_graph_namespaces(
 
 
 async def integrity_counts(*, ch: _CHClient | None = None) -> dict[str, int]:
-    """The two erasure-invariant gauges as one read, for the CLI's closing line."""
+    """The two erasure-residue counts as one read, for the CLI's closing line. Only the
+    graph count is also a gauge: no census slice holds an entity vector's memory."""
     ch = ch or _default_client()
     row = await ch.query_one(
         f"SELECT (SELECT count() FROM ({ORPHAN_ENTITY_VECTORS_SQL})) AS orphan_entity_vectors, "

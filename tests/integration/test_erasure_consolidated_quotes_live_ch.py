@@ -1,6 +1,6 @@
 """A user erasure retires the consolidated summaries built from the user's memories,
 though they live under another identity, and deletes the cached `memory.ask` answers
-and the precedents that quoted them, tombstoning or purging; the residue census counts
+and the precedents that quoted them, deleting every row; the residue census counts
 the same rows. A summary of a key in a namespace where the user holds none stays, and
 so do the answers that quoted it. In-process against a live ClickHouse; skips without
 LOOM_CH_HOST."""
@@ -120,9 +120,9 @@ def _column(ch_client: Any, org: str, sql: str) -> list[str]:
     return sorted(str(r[0]) for r in rows)
 
 
-@pytest.mark.parametrize(("purge", "crash"), [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("crash", [False, True])
 async def test_the_answers_that_quoted_a_consolidated_row_leave_with_its_source(
-    ch_client, ch, monkeypatch: pytest.MonkeyPatch, purge: bool, crash: bool
+    ch_client, ch, monkeypatch: pytest.MonkeyPatch, crash: bool
 ) -> None:
     """`crash`: `memory.retire` stops after the summaries' delete, before the user's,
     and runs again, as a resumed saga does."""
@@ -130,18 +130,18 @@ async def test_the_answers_that_quoted_a_consolidated_row_leave_with_its_source(
     _seed(ch_client, org)
     caches = _COUNTED[1:]
     if crash:
-        real = graph_steps.tombstone_scoped
+        real = graph_steps.delete_scoped
         stopped: list[str] = []
 
         async def stop_once(table: str, **kw: Any) -> int:
-            if kw["scope_where"] == UID and erasure_mutations.purge_mode() and not stopped:
+            if table == "loom.memory" and kw["scope_where"] == UID and not stopped:
                 stopped.append(table)
                 raise RuntimeError("stopped")
             return await real(table, **kw)
 
-        monkeypatch.setattr(graph_steps, "tombstone_scoped", stop_once)
-    with erasure_mutations.purge_scope(purge), erasure_mutations.saga_scope(f"erasure-{org}"):
-        # her row and the live summary of it; a purge counts every version, so the
+        monkeypatch.setattr(graph_steps, "delete_scoped", stop_once)
+    with erasure_mutations.saga_scope(f"erasure-{org}"):
+        # her row and the live summary of it; the census counts every version, so the
         # rebuilt summary's first too while no merge has dropped it (read on both sides of
         # the census, as a merge can land between)
         unmerged = "SELECT count() FROM loom.memory WHERE org = {org:String} "
@@ -151,15 +151,14 @@ async def test_the_answers_that_quoted_a_consolidated_row_leave_with_its_source(
             org, "user_id", "alice", ch=ch, spellings=["alice"]
         )
         last = ch_client.query(unmerged, parameters={"org": org}).result_rows[0][0]
-        extra = {first, last} if purge else {0}
-        assert before["loom.memory"] - 2 in extra
+        assert before["loom.memory"] - 2 in {first, last}
         assert {t: before[t] for t in caches} == {
             "loom.llm_response_cache": 2,
             "loom.memory_ask_precedents": 2,
         }
         for name, step in _STEPS[:-1]:
             await _run(name, step, org, ch)
-        # counted while the user's keys still name the rows: a purge's census reads none
+        # counted while the user's keys still name the rows: the census reads none
         mid = await erasure_census.residue_census(
             org, "user_id", "alice", ch=ch, spellings=["alice"]
         )
@@ -196,18 +195,57 @@ async def test_the_answers_that_quoted_a_consolidated_row_leave_with_its_source(
         "topic-rebuilt",
         "user_diet",
     ]
-    # a tombstone keeps the rows; a purge leaves none of alice's or of the summaries'
-    retired = ["topic-diets", "user_diet", "user_late"]
+    # none of alice's rows or of the summaries' is left, not even a tombstone
     kept = _column(ch_client, org, f"{memory} AND user_id IN ('alice', '-')")
-    stays = ["topic-bob", "topic-carol", "topic-cross", "topic-rebuilt"]
-    assert kept == (stays if purge else sorted([*stays, *retired]))
-    if purge:  # every version, merged or not: the rebuilt summary keeps only its new one
-        rebuilt = "SELECT value FROM loom.memory WHERE org = {org:String} AND memory_key = 'topic-rebuilt'"
-        assert _column(ch_client, org, rebuilt) == ["bob eats fish"]
+    assert kept == ["topic-bob", "topic-carol", "topic-cross", "topic-rebuilt"]
+    # every version, merged or not: the rebuilt summary keeps only its new one
+    rebuilt = (
+        "SELECT value FROM loom.memory WHERE org = {org:String} AND memory_key = 'topic-rebuilt'"
+    )
+    assert _column(ch_client, org, rebuilt) == ["bob eats fish"]
     vectors = "SELECT memory_key FROM loom.memory_embeddings FINAL WHERE org = {org:String}"
-    assert _column(ch_client, org, f"{vectors} AND tombstoned_at IS NULL") == []
-    assert _column(ch_client, org, vectors) == ([] if purge else ["topic-diets"])
+    assert _column(ch_client, org, vectors) == []
     cache = "SELECT key FROM loom.llm_response_cache WHERE org = {org:String}"
     assert _column(ch_client, org, cache) == ["quoted-bob", "quoted-carol"]
     prec = "SELECT question FROM loom.memory_ask_precedents WHERE org = {org:String}"
     assert _column(ch_client, org, prec) == ["bob?", "carol?"]
+
+
+async def test_a_user_erasure_deletes_the_event_refs_of_her_memories_and_their_summaries(
+    ch_client, ch
+) -> None:
+    """Her memory's refs go with the user scope, and a summary's of her memory with the
+    summaries; another user's and a summary not built from her memories stay."""
+    org = unique_org("erconsol")
+    _seed(ch_client, org)
+    heads = ch_client.query(
+        "SELECT memory_key, toString(memory_id), user_id FROM loom.memory FINAL "
+        "WHERE org = {org:String} AND namespace = 'ns'",
+        parameters={"org": org},
+    ).result_rows
+    named = ("user_diet", "topic-diets", "bob-diet", "topic-bob")
+    ch_client.insert(
+        "loom.memory_event_refs",
+        [
+            [org, "ns", mid, "code-widgets", "12", user, key, "waiting", 1, "h", 1]
+            for key, mid, user in heads
+            if key in named
+        ],
+        column_names=["org", "namespace", "memory_id", "code_namespace", "ref", "user_id"]
+        + ["memory_key", "cue", "cue_version", "inputs_hash", "version"],
+    )
+    refs = "SELECT memory_key FROM loom.memory_event_refs WHERE org = {org:String}"
+    assert _column(ch_client, org, refs) == sorted(named)
+    steps = (
+        ("memory.tombstone", memory_steps.tombstone_memory_by_user),
+        ("consolidated.tombstone", graph_steps.tombstone_consolidated_dependents_by_user),
+        ("code_links.delete", memory_steps.delete_code_links_by_user),
+    )
+    with erasure_mutations.saga_scope(f"erasure-{org}"):
+        for name, step in steps:
+            await _run(name, step, org, ch)
+        after = await erasure_census.residue_census(
+            org, "user_id", "alice", ch=ch, spellings=["alice"]
+        )
+    assert after["loom.memory_event_refs"] == 0
+    assert _column(ch_client, org, refs) == ["bob-diet", "topic-bob"]

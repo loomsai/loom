@@ -77,14 +77,26 @@ def test_private_calls_do_not_publish_cost_metrics(monkeypatch: pytest.MonkeyPat
     counter = SimpleNamespace(add=lambda *args, **kwargs: calls.append((args, kwargs)))
     monkeypatch.setattr(metrics, "_op_cost", counter)
     monkeypatch.setattr(metrics, "_op_tokens", counter)
-    args = dict(
-        namespace=MIRROR, cost_usd=1.0, embed_tokens=20, llm_input_tokens=30, llm_output_tokens=4
-    )
+    args = dict(cost_usd=1.0, embed_tokens=20, llm_input_tokens=30, llm_output_tokens=4)
     with diagnostics.private_work():
         metrics.record_cost("worker.source", **args)
     assert calls == []
-    metrics.record_cost("worker.source", **(args | {"namespace": "team"}))
+    metrics.record_cost("worker.source", **args)
     assert len(calls) == 4
+
+
+def test_private_search_shape_counters_record_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[Any] = []
+    counter = SimpleNamespace(add=lambda *args, **kwargs: calls.append((args, kwargs)))
+    for name in ("_enumeration_shaped", "_search_session_truncated", "_search_session_hits"):
+        monkeypatch.setattr(metrics, name, counter)
+    with diagnostics.private_work():
+        metrics.record_enumeration_shaped()
+        metrics.record_session_truncated(source="conversation")
+        metrics.record_session_hits({("conversation", "words"): 2})
+    assert calls == []
+    metrics.record_enumeration_shaped()
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize("namespace", ["team", MIRROR])

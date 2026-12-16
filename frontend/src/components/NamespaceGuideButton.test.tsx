@@ -2,7 +2,7 @@
  *  writer of a namespace without one lands in the editor on an outline. */
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import userEvent from "@testing-library/user-event";
-import { render, screen, fireEvent, waitFor } from "../test/rtl";
+import { act, render, screen, fireEvent, waitFor } from "../test/rtl";
 import { NamespaceGuideButton } from "./NamespaceGuideButton";
 import * as api from "../api";
 import { useNamespaceRoleRead } from "../lib/namespaceRole";
@@ -111,6 +111,18 @@ describe("NamespaceGuideButton", () => {
     render(<NamespaceGuideButton identity={identity} compact />);
     await waitFor(() => expect(guideButton()).toHaveAccessibleDescription(/Revision 3: Per-account plans/));
     expect(guideButton()).not.toHaveTextContent("Guide");
+  });
+
+  it("reads the guide's summary once while its tooltip shows it", async () => {
+    vi.mocked(api.getNamespaceGuide).mockResolvedValue(GUIDE);
+    for (const compact of [true, false]) {
+      const { unmount } = render(<NamespaceGuideButton identity={identity} compact={compact} />);
+      await waitFor(() => expect(guideButton()).toHaveAccessibleDescription("Revision 3: Per-account plans"));
+      act(() => guideButton().focus());
+      await screen.findByRole("tooltip");
+      expect(guideButton()).toHaveAccessibleDescription("Revision 3: Per-account plans");
+      unmount();
+    }
   });
 
   it("opens a writer on the read view when the namespace has a guide", async () => {

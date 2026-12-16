@@ -14,27 +14,35 @@ row not restricted is narrowed when the entry is restricted and no access row sa
 otherwise; an operator entry's restricted row is widened when a standard access row is
 newer than it (the maintainer's own decision; a page branch's is widened only by
 `code.repo.set_access`). A newer access row is required because
-`code.repo.set_access` writes the directory row first. The ingest pass sets the entry's
-mirror and checkouts to `repo_dir_mode`, not here.
+`code.repo.set_access` writes the directory row first. An add that takes a name back
+from its soft-deleted row writes it again before the entry (`register_taken_back`); no
+other caller brings a deleted row back. The ingest pass sets the entry's mirror and
+checkouts to `repo_dir_mode`, not here.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Any
 
+from server.core.ttl_cache import TtlCache
+
 logger = logging.getLogger("loom.code_index.registry")
 
-_DONE: set[tuple[str, str]] = set()
+# The branches this process registered, or found registered.
+_DONE: TtlCache[tuple[str, str], bool] = TtlCache(math.inf, name="code.registered", maxsize=50_000)
 # The branches whose maintainer sync ran in this process after the self-service
 # registry was read: before that read the sync does nothing, so it runs again.
-_SYNCED: set[tuple[str, str]] = set()
+_SYNCED: TtlCache[tuple[str, str], bool] = TtlCache(
+    math.inf, name="code.maintainers_synced", maxsize=50_000
+)
 
 
-def describe(cfg: Any) -> str:
-    return f"Code index of {cfg.repo} @ {cfg.git_branch} (read-only reference data)"
+def describe(repo: str, branch: str) -> str:
+    return f"Code index of {repo} @ {branch} (read-only reference data)"
 
 
 async def sync_maintainers(cfg: Any, client: Any) -> None:
@@ -49,7 +57,7 @@ async def sync_maintainers(cfg: Any, client: Any) -> None:
     read = registry_read()  # before the sync: a read landing during it is not this sync's
     await maintainers.sync_quietly(cfg.org, cfg.namespace, ch=client)
     if read:
-        _SYNCED.add((cfg.org, cfg.namespace))
+        _SYNCED.put((cfg.org, cfg.namespace), True)
 
 
 async def ensure_registered(
@@ -75,7 +83,7 @@ async def ensure_registered(
         account = nullcontext() if account_held else account_change(cfg.org, cfg.namespace)
         async with account, admins_change(cfg.org, cfg.namespace):
             inserted = await _write_row(cfg, client)
-        _DONE.add(key)
+        _DONE.put(key, True)
         if sync:
             await sync_maintainers(cfg, client)
         return inserted
@@ -86,17 +94,29 @@ async def ensure_registered(
         return False
 
 
-async def insert_first_row(cfg: Any, client: Any, *, restricted: bool, join_policy: str) -> None:
+async def insert_first_row(
+    client: Any,
+    *,
+    org: str,
+    namespace: str,
+    description: str,
+    restricted: bool,
+    join_policy: str,
+    replaces: dict[str, Any] | None = None,
+) -> None:
     """Write a code namespace's first directory row. The caller holds the namespace's
-    account and admins claims, under which it found no row."""
+    account and admins claims, under which it found no row, or the soft-deleted row it
+    `replaces`."""
     from server.auth.authz import identity_write
+    from server.identity.domain.take_back import kept_policy
 
     now = datetime.now(UTC).replace(microsecond=0, tzinfo=None)
     row = {
-        "org": cfg.org,
-        "namespace": cfg.namespace,
+        **kept_policy(replaces),
+        "org": org,
+        "namespace": namespace,
         "owner_email": "",
-        "description": describe(cfg),
+        "description": description,
         "tags": ["code"],
         "active": True,
         "kind": "code",
@@ -108,10 +128,41 @@ async def insert_first_row(cfg: Any, client: Any, *, restricted: bool, join_poli
         "classification": "restricted" if restricted else "standard",
         "join_policy": join_policy,
         "created_at": now,
-        "updated_at": now,
+        # Never behind the row it replaces: on a tie the row inserted last wins.
+        "updated_at": max(now, replaces["updated_at"]) if replaces else now,
     }
-    with identity_write():
+    with identity_write(org):
         await client.insert("loom.namespaces", [row])
+
+
+async def register_taken_back(
+    org: str,
+    namespace: str,
+    description: str,
+    replaces: dict[str, Any],
+    *,
+    restricted: bool,
+    join_policy: str,
+) -> None:
+    """Write again the soft-deleted row `replaces` of a name an add took back, before the
+    add stores its entry: no pass writes a soft-deleted row again, so a failed write refuses
+    the add while a retry can still take the name. The caller holds the account claim."""
+    from server.auth.grant_claims import admins_change
+    from server.core.ch import get_client
+    from server.identity.app.namespace_classification import note_restricted
+
+    async with admins_change(org, namespace):
+        await insert_first_row(
+            get_client(),
+            org=org,
+            namespace=namespace,
+            description=description,
+            restricted=restricted,
+            join_policy=join_policy,
+            replaces=replaces,
+        )
+    if restricted:
+        note_restricted(org, namespace)
 
 
 async def _access_row(cfg: Any, client: Any) -> dict[str, Any] | None:
@@ -134,8 +185,15 @@ async def _register_first_row(cfg: Any, client: Any, *, restricted: bool, public
         restricted = str(access.get("classification")) == "restricted"
         join_policy = str(access.get("join_policy") or "approval")
         if restricted and join_policy == "open":
-            join_policy = "approval"  # a restricted index is never open
-    await insert_first_row(cfg, client, restricted=restricted, join_policy=join_policy)
+            join_policy = "approval"  # registered restricted, never open
+    await insert_first_row(
+        client,
+        org=cfg.org,
+        namespace=cfg.namespace,
+        description=describe(cfg.repo, cfg.git_branch),
+        restricted=restricted,
+        join_policy=join_policy,
+    )
     if restricted:
         note_restricted(cfg.org, cfg.namespace)
     logger.info(
@@ -190,7 +248,7 @@ async def _write_row(cfg: Any, client: Any) -> bool:
         # readable — the row stays visibility=private; reads need the join.
         opened = dict(row)
         opened.update(join_policy="open", visibility="private", updated_at=now)
-        with identity_write():
+        with identity_write(cfg.org):
             await client.insert("loom.namespaces", [opened])
         logger.info(
             "code namespace %s/%s directory row set open (%s says public)",
@@ -203,7 +261,7 @@ async def _write_row(cfg: Any, client: Any) -> bool:
         narrowed["classification"] = "restricted"
         narrowed["visibility"] = "private"
         narrowed["updated_at"] = now
-        with identity_write():
+        with identity_write(cfg.org):
             await client.insert("loom.namespaces", [narrowed])
         note_restricted(cfg.org, cfg.namespace)
         logger.warning(
@@ -220,7 +278,7 @@ async def _write_row(cfg: Any, client: Any) -> bool:
         widened["classification"] = "standard"
         widened["join_policy"] = str((access or {}).get("join_policy") or "approval")
         widened["updated_at"] = now
-        with identity_write():
+        with identity_write(cfg.org):
             await client.insert("loom.namespaces", [widened])
         logger.warning(
             "code namespace %s/%s directory row widened to standard (a maintainer's "

@@ -24,7 +24,8 @@ def classify_query_shape(query: str) -> str:
     """'symbol' | 'issue' | 'hybrid'. Deterministic, unit-tested; false hybrids are fine
     (they still find the symbol), false symbols are not (they'd skip semantic search) —
     so multi-word queries are never symbol. 'issue' is a hybrid query that reads like a
-    bug report; every hybrid path treats it as hybrid, the history leg keys on it."""
+    bug report; every hybrid path treats it as hybrid, the history leg and the listwise
+    pick key on it."""
     q = query.strip()
     if not q or " " in q:
         return "issue" if is_issue_shaped(q) else "hybrid"

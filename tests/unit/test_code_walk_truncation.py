@@ -34,7 +34,7 @@ class _Repo:
 
 async def _walk(repo: _Repo, **fields: Any) -> tuple[int, bool]:
     inp = CodeCallersInput(org="o", namespace="n", symbol="s", **fields)
-    edges, truncated, _hops, _counts = await _walk_edges(
+    edges, truncated, _hops, _counts, _expanded = await _walk_edges(
         repo,  # type: ignore[arg-type]
         "o",
         "n",

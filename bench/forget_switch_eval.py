@@ -14,6 +14,11 @@ state is scored against the extraction contract:
   unless the user asked to forget it);
 - a pure forget does not re-store what it forgot (`not_written`, whole words).
 
+The hand-written cases share the stored rows of `EXISTING`. `--corpus-episodes N`
+appends one `corpus_switch` case per episode of `bench/pi_llm.py`'s generated
+corpus (`corpus_cases`): the stored row is update 0, the turn is update 1's
+sentence, the new value must be written and only the stored row may be retired.
+
 Usage (inside a server container, a copy of the tree under test first on
 sys.path):  python bench/forget_switch_eval.py --tier compact --runs 2
 """
@@ -29,6 +34,11 @@ import sys
 import time
 from dataclasses import dataclass, field
 from typing import Any
+
+try:
+    from bench import pi_llm
+except ModuleNotFoundError:  # `python bench/forget_switch_eval.py` puts bench/ on sys.path
+    import pi_llm  # type: ignore[no-redef]
 
 EXISTING: list[dict[str, str]] = [
     {"memory_key": "user_editor", "value": "User prefers Neovim."},
@@ -58,6 +68,9 @@ class Case:
     must_retire: set[str] = field(default_factory=set)
     may_retire: set[str] = field(default_factory=set)
     not_written: list[str] = field(default_factory=list)
+    # The rows stored before the turns: what extraction sees as existing
+    # memories, and the only keys whose retirement is scored.
+    existing: list[dict[str, str]] = field(default_factory=lambda: EXISTING)
 
 
 def _u(t: str) -> tuple[str, str]:
@@ -381,6 +394,35 @@ CASES: list[Case] = [
 ]
 
 
+def corpus_cases(n: int) -> list[Case]:
+    """One `corpus_switch` case per episode of `pi_llm`'s corpus: update 0 is
+    the stored row and update 1's sentence is the turn. The new value must be
+    written. Its token is matched as its two parts, since `_words` turns the
+    hyphen into a space and the whole token never matches. The update names no
+    request to forget, so the stored row may be retired and nothing else."""
+    cases = []
+    for ep in range(n):
+        entity = pi_llm.entity_of(ep)
+        new = pi_llm._val(ep, 1)
+        key = f"{entity.lower()}_assigned_module"
+        cases.append(
+            Case(
+                name=f"corpus_e{ep}",
+                kind="corpus_switch",
+                turns=[_u(pi_llm.update_text(entity, 1, new)[1])],
+                must_write=[new.split("-")],
+                may_retire={key},
+                existing=[
+                    {
+                        "memory_key": key,
+                        "value": pi_llm.update_text(entity, 0, pi_llm._val(ep, 0))[1],
+                    }
+                ],
+            )
+        )
+    return cases
+
+
 def _words(text: str) -> str:
     return " " + re.sub(r"[^a-z0-9:$]+", " ", text.lower()) + " "
 
@@ -400,7 +442,7 @@ def score(case: Case, retired: set[str], written: list[dict[str, str]]) -> tuple
     for k in case.must_retire - retired:
         why.append(f"not retired {k}")
     extra = retired - case.must_retire - case.may_retire
-    extra = {k for k in extra if k in {e["memory_key"] for e in EXISTING}}
+    extra = {k for k in extra if k in {e["memory_key"] for e in case.existing}}
     if extra:
         why.append(f"over-retired {sorted(extra)}")
     for word in case.not_written:
@@ -432,7 +474,7 @@ def _install_fakes() -> None:
     async def _fetch(state: Any, requests: list[dict[str, Any]], *, limit: int = 10) -> list:
         return []  # the case's existing rows are already the candidates
 
-    async def _bulk(inp: Any) -> Any:
+    async def _bulk(inp: Any, **_kw: Any) -> Any:
         for e in inp.entries:
             _SINK.get()["written"].append({"memory_key": e.memory_key, "value": e.value})
         return type("O", (), {"written": [], "stage_ms": {}})()
@@ -465,7 +507,7 @@ async def run_case(case: Case, tier: str) -> dict[str, Any]:
         agent="forget-switch-eval",
         messages=[{"role": r, "content": t} for r, t in case.turns],
         observation_date="2026-09-24",
-        existing_memories=[dict(e) for e in EXISTING],
+        existing_memories=[dict(e) for e in case.existing],
         llm_cache=False,
     )
     t0 = time.monotonic()
@@ -492,6 +534,7 @@ async def run_case(case: Case, tier: str) -> dict[str, Any]:
         "written": written,
         "extracted": extracted,
         "tokens_in": state.tokens_in,
+        "tokens_out": state.tokens_out,
         "ms": int((time.monotonic() - t0) * 1000),
     }
 
@@ -505,6 +548,13 @@ async def main() -> int:
     ap.add_argument("--runs", type=int, default=2)
     ap.add_argument("--out", default="")
     ap.add_argument("--only", default="")
+    ap.add_argument(
+        "--corpus-episodes",
+        type=int,
+        default=0,
+        help="append one corpus_switch case for each of the first N episodes of "
+        "pi_llm's generated corpus",
+    )
     ap.add_argument("--concurrency", type=int, default=6)
     args = ap.parse_args()
     from server.core.ch import get_client
@@ -513,7 +563,11 @@ async def main() -> int:
     await get_client().connect()
     if args.tier == "full":
         settings.memory_extract_compact_prompt_max_chars = 0
-    cases = [c for c in CASES if not args.only or c.name in args.only.split(",")]
+    cases = [
+        c
+        for c in [*CASES, *corpus_cases(args.corpus_episodes)]
+        if not args.only or c.name in args.only.split(",")
+    ]
     sem = asyncio.Semaphore(args.concurrency)
 
     async def one(c: Case, run: int) -> dict[str, Any]:
@@ -530,7 +584,6 @@ async def main() -> int:
     for r in sorted(fails, key=lambda x: (x["case"], x["run"])):
         shown = [w["value"][:50] for w in r["written"]]
         print(f"FAIL {r['case']:<20} run{r['run']} {r['why']}  written={shown}")
-    tin = [r["tokens_in"] for r in results]
     print(
         json.dumps(
             {
@@ -538,7 +591,7 @@ async def main() -> int:
                 "cases": len(cases),
                 "runs": args.runs,
                 "pass_by_run": by_run,
-                "tokens_in_mean": round(sum(tin) / len(tin)),
+                **_token_means(results),
                 "by_kind": _by_kind(results),
             }
         )
@@ -547,6 +600,14 @@ async def main() -> int:
         with open(args.out, "w") as f:
             json.dump(results, f, indent=1, default=str)
     return 1 if fails else 0
+
+
+def _token_means(results: list[dict[str, Any]]) -> dict[str, int]:
+    """The mean prompt and completion tokens of a case's extraction."""
+    return {
+        f"{count}_mean": round(sum(r[count] for r in results) / len(results))
+        for count in ("tokens_in", "tokens_out")
+    }
 
 
 def _by_kind(results: list[dict[str, Any]]) -> dict[str, str]:

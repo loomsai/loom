@@ -18,13 +18,15 @@
  * browser bundle never pulls them.
  */
 
+import { checkBaseUrl } from "./address.js";
 import { AuthError, BackendUnavailable, busy, classed, LoomError, NETWORK_ERROR_CODE } from "./errors.js";
-import { envVar } from "./runtime.js";
+import { envVar, HEADER_TEXT } from "./runtime.js";
 import { trimTrailingSlashes } from "./slashes.js";
 
 /** A credential fetched per request, e.g. a bot's renewing token. */
 export interface TokenProvider {
-  /** The token to send; a fresh one when `refused` is the token the server just answered 401 to. */
+  /** The token to send; a fresh one when `refused` is the token the server just answered 401 to.
+   *  It is sent with its ends trimmed and must be printable ASCII. */
   token(refused?: string): string | Promise<string>;
   /** The token in hand, without fetching; undefined before the first. */
   current?(): string | undefined;
@@ -99,13 +101,15 @@ export class MachineLogin implements TokenProvider {
 
   constructor(opts: MachineLoginOptions) {
     this.baseUrl = trimTrailingSlashes(opts.baseUrl);
+    // Checked before the origin is read, so a refused address raises this error.
+    checkBaseUrl(this.baseUrl, "MachineLogin");
     this.clientId = opts.clientId;
     this.label = `bot:${opts.clientId}`;
     this.origin = new URL(this.baseUrl).origin;
     this.#key = opts.key;
     this.#audience = opts.audience ?? "";
     const f = opts.fetch ?? (globalThis.fetch as FetchFn | undefined);
-    if (!f) throw new LoomError("no fetch available: pass `fetch` (Node ≥ 18 has one)");
+    if (!f) throw new LoomError("no fetch available: pass `fetch`");
     this.#fetch = f;
     this.#now = opts.now ?? (() => Date.now());
     this.#import = opts.importModule ?? loadModule;
@@ -185,13 +189,22 @@ export class MachineLogin implements TokenProvider {
   /** The token endpoint the server names itself by, which a bot reaching it by another URL must still sign for. */
   async #assertionAudience(): Promise<string> {
     if (!this.#tokenEndpoint) {
+      const what = `bot ${this.clientId}: server metadata`;
       const res = await this.#get(`${this.baseUrl}/.well-known/oauth-authorization-server`, {
         headers: { Accept: "application/json" },
       });
-      if (!res.ok) throw answerError(`bot ${this.clientId}: server metadata`, res.status);
-      const meta = await bodyObject(res, `bot ${this.clientId}: server metadata`);
-      if (typeof meta.token_endpoint !== "string") throw new AuthError("server metadata names no token_endpoint");
-      this.#tokenEndpoint = meta.token_endpoint;
+      // An org host hands sign-in to the deployment's own host, whose token endpoint is the
+      // one a bot signs for; it still takes the grant itself.
+      const own = res.status === 404 ? (await bodyObject(res, what)).authorization_server : undefined;
+      if (typeof own === "string" && own) {
+        this.#tokenEndpoint = `${trimTrailingSlashes(own)}/oauth/token`;
+      } else if (!res.ok) {
+        throw answerError(what, res.status);
+      } else {
+        const meta = await bodyObject(res, what);
+        if (typeof meta.token_endpoint !== "string") throw new AuthError(`${what} names no token_endpoint`);
+        this.#tokenEndpoint = meta.token_endpoint;
+      }
     }
     return this.#tokenEndpoint;
   }
@@ -261,12 +274,18 @@ export class MachineLogin implements TokenProvider {
     const path = envVar("LOOM_WORKLOAD_TOKEN_FILE")?.trim();
     if (path) return (await this.#readFile(path)).trim();
     const url = envVar("ACTIONS_ID_TOKEN_REQUEST_URL") ?? "";
-    const bearer = envVar("ACTIONS_ID_TOKEN_REQUEST_TOKEN") ?? "";
+    const bearer = envVar("ACTIONS_ID_TOKEN_REQUEST_TOKEN")?.trim() ?? "";
     if (!(url && bearer && this.#audience))
       throw new AuthError(
         "LOOM_CLIENT_ID is set but there is no key (LOOM_CLIENT_KEY_FILE, LOOM_CLIENT_KEY, LOOM_CLIENT_KEY_SECRET) " +
           "or workload token (LOOM_WORKLOAD_TOKEN, LOOM_WORKLOAD_TOKEN_FILE, or a GitHub Actions job with " +
           "LOOM_WORKLOAD_AUDIENCE)",
+      );
+    // Refused before the runner is asked: asking again cannot change the environment.
+    if (!HEADER_TEXT.test(bearer))
+      throw new AuthError(
+        "ACTIONS_ID_TOKEN_REQUEST_TOKEN must be printable ASCII: " +
+          "it holds a line break or another character outside printable ASCII",
       );
     // The runner's URL carries its own query (an API version): the audience joins it.
     const asked = new URL(url);

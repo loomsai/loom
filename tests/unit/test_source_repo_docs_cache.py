@@ -30,7 +30,7 @@ def world(monkeypatch):
         assert (org, namespaces) == ("acme", ["code-kj"])
         return source_access.ReadPlan(org, marked=state.marked, unread=state.unread)
 
-    async def run(request, plan):
+    async def run(request, plan, *, living):
         state.phases.append("list")
         assert request.namespaces == ("code-kj",) and plan.org == "acme"
         title = "Ordinary title" if not state.marked else "Current private title"
@@ -60,7 +60,7 @@ async def test_private_titles_are_never_shared_with_a_second_reader_by_the_names
     world.allowed = False
     second = (await repo_docs.list_repo_docs("acme", "code-kj")).docs
     assert second == []
-    assert repo_docs._LIST_CACHE == {}
+    assert len(repo_docs._LIST_CACHE) == 0
     assert world.phases == ["resolve", "prepare", "list"] * 2
 
 
@@ -69,7 +69,7 @@ async def test_private_titles_are_never_shared_with_a_second_reader_by_the_names
 )
 async def test_marked_listing_reads_neither_a_positive_nor_a_negative_cached_page(world, cached):
     key = ("acme", "code-kj", repo_docs.DOCS_SECTION_MAX_DOCS)
-    repo_docs._LIST_CACHE[key] = (float("inf"), cached)
+    repo_docs._LIST_CACHE.put(key, cached)
     docs = (await repo_docs.list_repo_docs("acme", "code-kj")).docs
     assert docs == [
         {
@@ -78,15 +78,14 @@ async def test_marked_listing_reads_neither_a_positive_nor_a_negative_cached_pag
             "description": "Description",
         }
     ]
-    assert repo_docs._LIST_CACHE[key][1] == cached
+    assert repo_docs._LIST_CACHE.get(key) == cached
     assert world.phases == ["resolve", "prepare", "list"]
 
 
 async def test_unread_mirror_preparation_never_falls_back_to_cached_private_titles(world):
     key = ("acme", "code-kj", repo_docs.DOCS_SECTION_MAX_DOCS)
-    repo_docs._LIST_CACHE[key] = (
-        float("inf"),
-        [{"source_uri": "old", "title": "Old private title", "description": ""}],
+    repo_docs._LIST_CACHE.put(
+        key, [{"source_uri": "old", "title": "Old private title", "description": ""}]
     )
     world.unread = True
     assert await repo_docs.list_repo_docs("acme", "code-kj") == repo_docs.RepoListing("code-kj", [])
@@ -109,7 +108,7 @@ async def test_preparation_is_inside_the_additive_listing_timeout(world, monkeyp
     assert await repo_docs.list_repo_docs(
         "acme", "code-kj", timeout_s=0.01
     ) == repo_docs.RepoListing("code-kj", [])
-    assert repo_docs._LIST_CACHE == {}
+    assert len(repo_docs._LIST_CACHE) == 0
 
 
 async def test_private_failure_details_do_not_escape_the_additive_logger(
@@ -125,7 +124,7 @@ async def test_private_failure_details_do_not_escape_the_additive_logger(
             "code-kj", []
         )
     assert "PRIVATE-SOURCE-CONTENT" not in caplog.text
-    assert repo_docs._LIST_CACHE == {}
+    assert len(repo_docs._LIST_CACHE) == 0
 
 
 async def test_permission_expiry_during_timeout_cleanup_returns_the_complete_ordinary_list(
@@ -168,7 +167,7 @@ async def test_permission_expiry_during_timeout_cleanup_returns_the_complete_ord
     proof = ListProofs(plan, False, (item,))
     results = []
 
-    async def run(request, actual_plan):
+    async def run(request, actual_plan, *, living):
         assert actual_plan is plan
         await proof.check()
         renderer = document_reads._ListRenderer(request)
@@ -201,4 +200,4 @@ async def test_permission_expiry_during_timeout_cleanup_returns_the_complete_ord
         ],
     )
     assert results[0].lost and results[0].proofs is None and proof.invalid
-    assert repo_docs._LIST_CACHE == {}
+    assert len(repo_docs._LIST_CACHE) == 0

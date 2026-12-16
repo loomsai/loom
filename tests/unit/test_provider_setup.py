@@ -1,4 +1,4 @@
-"""The onboarding contract cannot silently select local or fake embeddings."""
+"""The onboarding contract never selects fake embeddings, and a local one only by name."""
 
 import pytest
 from pydantic import ValidationError
@@ -7,7 +7,7 @@ from server.insights.api.models_provider_setup import EmbeddingSetup, LLMSetup, 
 from server.insights.domain.provider_setup import llm_setup_settings
 
 
-@pytest.mark.parametrize("provider", ["local", "fake", "anthropic", "", "voyage"])
+@pytest.mark.parametrize("provider", ["fake", "anthropic", "", "voyage"])
 def test_embedding_setup_rejects_unsupported_providers(provider: str) -> None:
     with pytest.raises(ValidationError):
         EmbeddingSetup.model_validate({"provider": provider, "model": "test-model"})
@@ -18,6 +18,30 @@ def test_embedding_setup_accepts_hosted_providers(provider: str) -> None:
     setup = EmbeddingSetup.model_validate({"provider": provider, "model": " test-model "})
     assert setup.model == "test-model"
     assert setup.dimensions == 3072
+
+
+@pytest.mark.parametrize(
+    ("model", "width"), [("local", 384), ("local:bge-base", 768), ("local:minilm", 384)]
+)
+def test_a_named_local_model_takes_its_own_width(model: str, width: int) -> None:
+    # The width sent is the one the form last showed; the model's own wins.
+    setup = EmbeddingSetup.model_validate({"provider": "local", "model": model, "dimensions": 3072})
+    assert (setup.model, setup.dimensions) == (model, width)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"model": "test-model"},
+        {"model": "local:bge-large"},
+        {"model": "local:"},
+        {"model": "local", "base_url": "http://127.0.0.1:8080/v1"},
+        {"model": "local", "send_dimensions": True},
+    ],
+)
+def test_a_local_embedding_names_a_known_model_and_no_endpoint(body: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        EmbeddingSetup.model_validate({"provider": "local", **body})
 
 
 def test_compatible_provider_requires_explicit_endpoint() -> None:

@@ -151,6 +151,9 @@ async def _owned(monkeypatch, *, fault=None):
     monkeypatch.setattr(barrier, "process_identity", lambda: UUID(int=18))
     monkeypatch.setattr(barrier, "proves_stopped", lambda _: fault != "alive")
     monkeypatch.setattr(provider_process, "proves_stopped", lambda _: fault != "alive")
+    monkeypatch.setattr(
+        provider_process, "stopped_evidence", lambda _: None if fault == "alive" else ""
+    )
     monkeypatch.setattr(provider_process, "host_proof", lambda: here)
     queries = AsyncMock(
         return_value=None if fault == "queries_unknown" else int(fault == "queries_running")

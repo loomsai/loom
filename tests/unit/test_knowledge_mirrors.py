@@ -1,11 +1,12 @@
 """The mirror registry (`loom.knowledge_mirrors`) and its erasure: the store's statements
-on clickhouse-local, a namespace erasure's steps over the mirrors as a purge, and the
+on clickhouse-local, a namespace erasure's steps over the mirrors, and the
 census that keeps a name with a live mirror from being taken
 (docs/architecture/document-sources.md)."""
 
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +15,6 @@ import pytest
 from server.core.ch import sequential_reads_active
 from server.erasure.app import saga_steps
 from server.erasure.store import census as erasure_census
-from server.erasure.store.mutations import purge_mode, purge_scope
 from server.identity.store import namespace_census
 from server.knowledge.app import mirrors as app_mirrors
 from server.knowledge.store import mirrors
@@ -88,40 +88,32 @@ def _recorded() -> tuple[list[Any], Any]:
     seen: list[Any] = []
 
     async def step(org: str, namespace: Any) -> int:
-        seen.append((namespace, purge_mode()))
+        seen.append(namespace)
         return 1
 
     return seen, step
 
 
-@pytest.mark.parametrize("purge", [False, True])
-async def test_a_scope_with_a_mirror_is_erased_in_one_purging_pass(
-    registry: list[Any], purge: bool
-) -> None:
+async def test_a_scope_with_a_mirror_is_erased_in_one_pass(registry: list[Any]) -> None:
     seen, step = _recorded()
-    with purge_scope(purge):
-        async with saga_steps.erased_scope(ORG, "namespace", "team") as scope:
-            assert await step(ORG, scope) == 1
+    async with saga_steps.erased_scope(ORG, "namespace", "team") as scope:
+        assert await step(ORG, scope) == 1
     # One pass, so a Postgres step commits one mark and an org-wide step runs once.
-    assert seen == [(["team", MIRROR], True)]
+    assert seen == [["team", MIRROR]]
 
 
-@pytest.mark.parametrize("purge", [False, True])
-async def test_a_scope_without_a_mirror_keeps_the_erasure_s_mode(
-    registry: list[Any], purge: bool
-) -> None:
+async def test_a_scope_without_a_mirror_keeps_its_own_name(registry: list[Any]) -> None:
     seen, step = _recorded()
-    with purge_scope(purge):
-        async with saga_steps.erased_scope(ORG, "namespace", "other") as scope:
-            await step(ORG, scope)
-    assert seen == [("other", purge)]
+    async with saga_steps.erased_scope(ORG, "namespace", "other") as scope:
+        await step(ORG, scope)
+    assert seen == ["other"]
 
 
 async def test_a_scope_naming_its_own_mirror_lists_it_once(registry: list[Any]) -> None:
     seen, step = _recorded()
     async with saga_steps.erased_scope(ORG, "namespace", ["team", MIRROR]) as scope:
         await step(ORG, scope)
-    assert seen == [(["team", MIRROR], True)]
+    assert seen == [["team", MIRROR]]
 
 
 async def test_a_list_scope_covers_every_named_namespace_s_mirrors(
@@ -136,29 +128,35 @@ async def test_a_list_scope_covers_every_named_namespace_s_mirrors(
     seen, step = _recorded()
     async with saga_steps.erased_scope(ORG, "namespace", ["a", "b", "c"]) as scope:
         await step(ORG, scope)
-    assert seen == [(["a", "b", "c", MIRROR, OLD_MIRROR], True)]
+    assert seen == [["a", "b", "c", MIRROR, OLD_MIRROR]]
 
 
-async def test_a_list_with_one_mirrored_namespace_is_purged_whole(registry: list[Any]) -> None:
+async def test_a_list_with_one_mirrored_namespace_is_erased_whole(registry: list[Any]) -> None:
     seen, step = _recorded()
     async with saga_steps.erased_scope(ORG, "namespace", ["team", "other"]) as scope:
         await step(ORG, scope)
-    # `other` has no mirror and is deleted too: the scope runs as one purge.
-    assert seen == [(["team", "other", MIRROR], True)]
+    # `other` has no mirror and is deleted too: the scope runs as one pass.
+    assert seen == [["team", "other", MIRROR]]
 
 
-async def test_a_mirror_named_in_the_scope_is_purged_and_has_no_mirror_looked_up(
+async def test_a_mirror_named_in_the_scope_is_erased_and_has_no_mirror_looked_up(
     registry: list[Any],
 ) -> None:
     seen, step = _recorded()
     async with saga_steps.erased_scope(ORG, "namespace", OLD_MIRROR) as scope:
         await step(ORG, scope)
-    assert seen == [([OLD_MIRROR], True)]
+    assert seen == [[OLD_MIRROR]]
     assert registry == []
 
 
-def test_the_last_step_forgets_the_mirrors(registry: list[Any]) -> None:
-    assert saga_steps.NAMESPACE_STEPS[-1][0] == "knowledge_mirrors.forget"
+def test_the_mirrors_are_forgotten_after_every_step_that_erases_their_rows(
+    registry: list[Any],
+) -> None:
+    # Only the copy rules step follows: no rule names a mirror at either end.
+    assert [name for name, _ in saga_steps.NAMESPACE_STEPS[-2:]] == [
+        "knowledge_mirrors.forget",
+        "copy_rules.delete",
+    ]
     assert asyncio.run(saga_steps._step_forget_mirrors_by_ns(ORG, "team")) == 1
     # Only the live mirrors are written again and counted.
     assert registry == [("mirrors_of", ["team"], None, True), ("forget", {MIRROR: "team"})]
@@ -170,24 +168,22 @@ def test_an_erasure_of_only_a_mirror_leaves_its_registry_row_live(registry: list
     assert not [c for c in registry if c[0] == "forget" and c[1]]
 
 
-def test_a_namespace_erasure_with_a_mirror_purges_both_and_counts_both(
+def test_a_namespace_erasure_with_a_mirror_deletes_both_and_counts_both(
     registry: list[Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     run = saga_runner(monkeypatch)
     censused: list[Any] = []
 
     async def _census(org: str, scope_type: str, scope_value: Any, **_: Any) -> dict[str, int]:
-        censused.append((scope_value, purge_mode()))
+        censused.append(scope_value)
         return {}
 
     monkeypatch.setattr(erasure_census, "residue_census", _census)
     trace = dict(asyncio.run(run("namespace", "team")))
-    assert ("DELETE", "loom.memory") in trace["memory.tombstone"]
+    assert ("LIGHTWEIGHT", "loom.memory") in trace["memory.tombstone"]
     assert ("UPDATE", "loom.memory") not in trace["memory.tombstone"]
-    assert censused == [(["team", MIRROR], True)]
+    assert censused == [["team", MIRROR]]
     assert ("forget", {MIRROR: "team"}) in registry
-    # The receipt keeps the scope's mode.
-    assert run.last["out"].purge is False
 
 
 def test_a_replay_runs_each_step_over_the_mirrors_too(
@@ -206,9 +202,10 @@ def test_a_replay_runs_each_step_over_the_mirrors_too(
         marked.append(True)
 
     monkeypatch.setattr(replay, "_promote_mark", promote)
-    asyncio.run(replay._run_steps(body, "e1", [("memory.tombstone", step)], {}))
+    row: Any = {"requested_at": datetime(2026, 3, 4, 5, 6, 7)}
+    asyncio.run(replay._run_steps(body, "e1", [("memory.tombstone", step)], row))
     assert marked == [True]
-    assert seen == [(["team", MIRROR], True)]
+    assert seen == [["team", MIRROR]]
 
 
 def test_a_registry_write_is_a_full_row(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -222,12 +219,12 @@ def test_a_registry_write_is_a_full_row(monkeypatch: pytest.MonkeyPatch) -> None
 
 def _counted(monkeypatch: pytest.MonkeyPatch, left_in_mirror: int) -> list[Any]:
     """The census answers `left_in_mirror` rows of loom.memory for the scope with its
-    mirror, and only when it counts as a purge (every row, tombstoned or not)."""
+    mirror."""
     counted: list[Any] = []
 
     async def _count(org: str, scope_type: str, scope: Any, **_: Any) -> dict[str, int]:
-        counted.append((scope, purge_mode()))
-        return {"loom.memory": left_in_mirror if scope == ["team", MIRROR] and purge_mode() else 0}
+        counted.append(scope)
+        return {"loom.memory": left_in_mirror if scope == ["team", MIRROR] else 0}
 
     async def _pairs(org: str, scope_type: str, scope: Any, **_: Any) -> Any:
         return await _count(org, scope_type, scope), {}
@@ -241,7 +238,7 @@ def _counted(monkeypatch: pytest.MonkeyPatch, left_in_mirror: int) -> list[Any]:
     return counted
 
 
-def test_a_tombstoning_erasure_fails_on_any_row_left_in_a_mirror(
+def test_an_erasure_fails_on_any_row_left_in_a_mirror(
     registry: list[Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     counted = _counted(monkeypatch, left_in_mirror=1)
@@ -267,7 +264,7 @@ def test_a_tombstoning_erasure_fails_on_any_row_left_in_a_mirror(
         )
     assert isinstance(failed.value.cause, saga_steps.ErasureResidueError)
     assert row["mirror_marked"]
-    assert counted == [(["team", MIRROR], True)]
+    assert counted == [["team", MIRROR]]
     assert holder["per_table"]["loom.memory"] == 1
 
 
@@ -278,9 +275,9 @@ def test_the_erased_scope_reads_the_registry_on_the_caller_s_connection(
 
     async def scenario() -> Any:
         async with saga_steps.erased_scope(ORG, "namespace", "team", ch=conn) as scope:  # type: ignore[arg-type]
-            return scope, purge_mode()
+            return scope
 
-    assert asyncio.run(scenario()) == (["team", MIRROR], True)
+    assert asyncio.run(scenario()) == ["team", MIRROR]
     assert ("mirrors_of", ["team"], conn, False) in registry
 
 
@@ -303,7 +300,6 @@ def test_a_failed_saga_s_census_counts_the_mirror(
             "namespace",
             "team",
             verify,
-            purge=False,
             row={},
             completed=set(),
         )
@@ -324,7 +320,8 @@ def test_erasure_re_verify_reports_what_a_mirror_still_holds(
     _counted(monkeypatch, left_in_mirror=4)
     row = {
         "id": "e1", "org": ORG, "scope_type": "namespace", "scope_value": "team",
-        "purge": False, "attempts": 1, "steps_completed": [], "failure_reason": "x",
+        "attempts": 1, "steps_completed": [], "failure_reason": "x",
+        "requested_at": datetime(2026, 3, 4, 5, 6, 7),
     }  # fmt: skip
 
     async def _failed(**_: Any) -> list[dict[str, Any]]:
@@ -336,12 +333,12 @@ def test_erasure_re_verify_reports_what_a_mirror_still_holds(
     monkeypatch.setattr(erasure_ledger, "list_failed_requests", _failed)
     monkeypatch.setattr(erasure_health, "integrity_counts", _gauges)
     args = argparse.Namespace(
-        completed_since=None, skip_external=False, org="", id=None, orphan_graph=False,
+        purge=False, completed_since=None, skip_external=False, org="", id=None, orphan_graph=False,
         resume=False,
     )  # fmt: skip
     asyncio.run(hygiene._re_verify_run(None, args))
     out = capsys.readouterr().out
-    assert 'residue now: 4 {"memory": 4}' in out and "purge=True" in out
+    assert 'residue now: 4 {"memory": 4}' in out
     assert "scope=2 name(s)" in out  # the namespace and its mirror
 
 
@@ -349,7 +346,14 @@ def test_erasure_re_verify_of_a_completed_saga_reads_its_mirrors_links(
     registry: list[Any], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     from server.cli import hygiene
-    from server.erasure.store import steps_graph
+    from server.erasure.store import (
+        steps_discussion_turns,
+        steps_graph,
+        steps_ledgers,
+        steps_lineage,
+        steps_living_documents,
+        steps_memory,
+    )
 
     scopes: list[Any] = []
 
@@ -357,13 +361,25 @@ def test_erasure_re_verify_of_a_completed_saga_reads_its_mirrors_links(
         scopes.append(scope)
         return {}
 
+    async def _none_left(org: str, scope_type: str, scope: Any, **_: Any) -> int:
+        scopes.append(scope)
+        return 0
+
     monkeypatch.setattr(steps_graph, "count_orphan_row_links", _orphans)
+    monkeypatch.setattr(steps_ledgers, "count_late_read_receipts", _none_left)
+    monkeypatch.setattr(steps_memory, "count_shared_versions_before", _none_left)
+    monkeypatch.setattr(steps_living_documents, "count_before", _none_left)
+    monkeypatch.setattr(steps_living_documents, "count_drafts_before", _none_left)
+    monkeypatch.setattr(steps_lineage, "count_before", _none_left)
+    monkeypatch.setattr(steps_discussion_turns, "count_before", _none_left)
     row = {
         "id": "e1", "org": ORG, "scope_type": "namespace", "scope_value": "team",
-        "purge": False, "verified_at": None,
+        "requested_at": datetime(2026, 3, 4, 5, 6, 7),
+        "verified_at": datetime(2026, 3, 4, 5, 9, 0),
     }  # fmt: skip
     assert asyncio.run(hygiene._re_verify_completed(None, row, resume=False)) == 0
-    assert scopes == [["team", MIRROR]]
+    # Each check reads the namespace and its mirror, as the saga erased them.
+    assert scopes == [["team", MIRROR]] * 7
 
 
 def test_a_listing_row_is_a_full_row(monkeypatch: pytest.MonkeyPatch) -> None:

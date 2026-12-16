@@ -7,6 +7,8 @@ from server.insights.api.models_ops import (
     OpsCapabilitiesOutput,
     OpsHealthInput,
     OpsHealthOutput,
+    OpsIncidentsInput,
+    OpsIncidentsOutput,
     ProjectionFailureListInput,
     ProjectionFailureListOutput,
     ProjectionFailureResolveInput,
@@ -14,6 +16,7 @@ from server.insights.api.models_ops import (
     ProjectionFailureRetryInput,
     ProjectionFailureRetryOutput,
 )
+from server.insights.app.incidents import handle_ops_incidents
 from server.insights.app.ops import (
     handle_ops_capabilities,
     handle_ops_health,
@@ -45,6 +48,22 @@ ops_health = Operation(
     required_role=Role.ORG_ADMIN,
     audit=False,
     skip_namespace_authz=True,
+)
+
+
+# Any caller polls it to tell a Loom incident from an empty answer: a viewer anywhere in
+# the org, a scoped token on its best namespace role.
+ops_incidents = Operation(
+    name="ops.incidents",
+    maturity="experimental",
+    input_model=OpsIncidentsInput,
+    output_model=OpsIncidentsOutput,
+    handler=handle_ops_incidents,
+    idempotent=True,
+    required_role=Role.VIEWER,
+    audit=False,
+    skip_namespace_authz=True,
+    deployment_scoped=True,
 )
 
 
@@ -88,6 +107,7 @@ projection_failures_retry = Operation(
 OPERATIONS = [
     ops_capabilities,
     ops_health,
+    ops_incidents,
     projection_failures_list,
     projection_failures_resolve,
     projection_failures_retry,

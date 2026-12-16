@@ -96,7 +96,7 @@ def test_run_begin_stores_the_role_and_the_reflection_carries_it(monkeypatch) ->
                 )
             )
         )
-        _, rows = fake.inserted[-1]
+        rows = next(r for t, r in reversed(fake.inserted) if t == "loom.agent_runs")
         assert '"role":"critic"' in rows[0]["metadata"] and '"k":1' in rows[0]["metadata"]
 
         existing = dict(rows[0])

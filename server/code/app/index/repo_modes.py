@@ -4,14 +4,15 @@ The host operator and the containers (uid 999) can share that directory through 
 group the operator names (`code_repos_shared_gid`): a mirror or checkout directory that
 belongs to that group is 2770, so either side can fetch into and check out what the
 other made, and a lock file is 0660 when the directory that holds it belongs to the
-group. Any other one stays the owner's alone (0700): sharing is the operator's
-decision, never read from a mode a directory inherited. Inside them git's files give
+group and new files inherit it. Any other directory stays the owner's alone
+(0700). Inside them git's files give
 the group what they give the owner (its objects stay read-only). Every other user is
 shut out, so a restricted entry stays unreadable to them."""
 
 from __future__ import annotations
 
 import os
+import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
 
@@ -57,11 +58,16 @@ def repo_dir_mode(gid: int) -> int:
 
 
 def lock_file_mode(path: str) -> int:
-    """The mode of a lock file created at `path`: `SHARED_LOCK_MODE` when the directory
-    that holds it belongs to `code_repos_shared_gid` (as `repo_dir_mode` decides for a
-    directory), else `PRIVATE_LOCK_MODE`."""
-    gid = os.stat(os.path.dirname(os.path.abspath(path))).st_gid
-    return SHARED_LOCK_MODE if _shared(gid) else PRIVATE_LOCK_MODE
+    """Grant group access only when the new file will belong to the shared group."""
+    parent = os.stat(os.path.dirname(os.path.abspath(path)))
+    inherits_group = bool(parent.st_mode & stat.S_ISGID) or parent.st_gid == os.getegid()
+    return SHARED_LOCK_MODE if _shared(parent.st_gid) and inherits_group else PRIVATE_LOCK_MODE
+
+
+def prepare_lock_file(path: str) -> int:
+    """Create the containing directory and choose the new lock file's mode."""
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    return lock_file_mode(path)
 
 
 def set_repo_dir_mode(path: str) -> None:

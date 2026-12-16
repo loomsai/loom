@@ -364,8 +364,9 @@ async def test_retry_repairs_the_current_failed_embedding(ch: Any, namespace: st
 
 @pytest.mark.asyncio
 async def test_embedding_handoff_uses_the_peer_saved_state(ch: Any, namespace: str) -> None:
+    """Once the saver's copy of a turn is gone, the embeddings reconcile hands the row to
+    the peer that still holds the turn, with the peer's saved state, not the saver's."""
     from server.core.datetimes import naive_utc_now
-    from server.knowledge.api.models_conversations import ConversationDeleteInput
     from server.knowledge.app import conversations
     from server.knowledge.store import conversations as repo
 
@@ -384,14 +385,27 @@ async def test_embedding_handoff_uses_the_peer_saved_state(ch: Any, namespace: s
         )
     )
     assert (await conversations.handle_conversation_save_message(request)).indexed
-    await conversations.handle_conversation_delete(
-        ConversationDeleteInput(
-            org=request.org,
-            namespace=namespace,
-            agent=request.agent,
-            thread_id=request.conversation_id,
-            confirm_thread_id=request.conversation_id,
-        )
+    when = naive_utc_now()
+    await ch.execute(
+        "ALTER TABLE loom.conversations UPDATE tombstoned_at = {now:DateTime} "
+        "WHERE org = {org:String} AND namespace = {ns:String} AND agent = {agent:String} "
+        "AND msg_id = {mid:String} SETTINGS mutations_sync = 2",
+        {
+            "now": when,
+            "org": request.org,
+            "ns": namespace,
+            "agent": request.agent,
+            "mid": request.message_id,
+        },
+    )
+    await repo.tombstone_embeddings(
+        request.org,
+        namespace,
+        request.agent,
+        request.conversation_id,
+        msg_ids=[request.message_id],
+        when=when,
+        ch=ch,
     )
     rows = await ch.query_all(
         "SELECT agent, user_id, is_saved, saved_at FROM loom.conversation_embeddings FINAL "

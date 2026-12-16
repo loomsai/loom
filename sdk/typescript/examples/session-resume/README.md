@@ -21,7 +21,7 @@ With `OPENAI_API_KEY` set, `ask` runs a real tool-use turn against `gpt-4o-mini`
 
 ## Actual output
 
-A run against an isolated Loom server on ClickHouse Cloud, extraction and synthesis by `gpt-4o-mini`. The namespace had conversation logging off (the default; an admin enables it with `conversation.set_logging`), so `transcriptStored` is `false`, resume returns 0 transcript turns, and the facts travel through extraction and working memory instead — the path the SDK warns about once.
+A run against an isolated Loom server on ClickHouse Cloud, extraction and synthesis by `gpt-4o-mini`. The namespace had conversation logging off (the default; an admin of the namespace, or a writer in a namespace of their own, turns it on with `conversation.set_logging`), so `transcriptStored` is `false`, resume returns 0 transcript turns, and the facts travel through extraction and working memory instead — the path the SDK warns about once.
 
 ```text
 $ node index.mjs tell "My rental car is a blue Nissan Micra, plate M-AB 1234, picked up at Frankfurt airport"

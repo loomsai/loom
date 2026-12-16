@@ -95,3 +95,4 @@ async def test_revoke_carries_ns_roles_and_the_inherit_flag(monkeypatch) -> None
     again = await me.me_service_accounts_revoke(no_bearer, {"name": "bot", "subject": "dev"})
     rows_written = [t for t, _ in ch.inserts if t == "loom.service_accounts"]
     assert again["revoked_at"] == first.isoformat() and len(rows_written) == 1
+    assert len([t for t, _ in ch.inserts if t == "loom.revoked_tokens"]) == 2

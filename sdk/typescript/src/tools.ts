@@ -54,6 +54,7 @@ const RECALL_HIT_FIELDS = [
   "source_class",
   "source_resource_id",
   "verified",
+  "use_guidance",
   "valid_at",
   "created_at",
   "below_threshold",
@@ -66,7 +67,11 @@ const RECALL_HIT_FIELDS = [
   "source",
   "parent_memory_key",
   "derived_from",
+  "event",
 ] as const;
+// Who said a memory and its stage ride only on an undecided one, the one that asks something
+// of the reader, as on MCP.
+const UNDECIDED_HIT_FIELDS = ["said_by", "stage"] as const;
 
 function present(source: object, fields: readonly string[]): Record<string, unknown> {
   return Object.fromEntries(
@@ -79,6 +84,7 @@ function recallResult(r: MemorySearchOutput) {
     ...present(r, RECALL_FIELDS),
     memories: (r.results ?? []).map((h) => ({
       ...present(h, RECALL_HIT_FIELDS),
+      ...(h.stage === "undecided" ? present(h, UNDECIDED_HIT_FIELDS) : {}),
       memory_key: h.memory_key,
       content: h.content_excerpt,
       similarity: Number(h.similarity.toFixed(3)),
@@ -148,7 +154,7 @@ const SPECS = [
   {
     name: "loom_recall",
     description:
-      "Search stored memories by meaning. Returns the closest facts with a similarity score; call before answering anything the user may have told you earlier. A result too long to return leaves out its lowest-ranked memories and counts them in omitted. Respect abstention, below_threshold, code_state and provenance; verified requires attestation. retrieval_risk and retrieval_confidence apply only to non-governed hits.",
+      "Search stored memories by meaning. Returns the closest facts with a similarity score; call before answering anything the user may have told you earlier. A result too long to return leaves out its lowest-ranked memories and counts them in omitted. Respect abstention, below_threshold, code_state and provenance; verified requires attestation. retrieval_risk and retrieval_confidence apply only to non-governed hits. A memory with stage undecided was put forward and never decided: ask the user before acting on it. A memory with an event names as unfinished a PR or issue that has since merged or closed: ask the user before relying on it, and never change one whose event.writer is set.",
     parameters: {
       type: "object",
       properties: {
@@ -345,7 +351,8 @@ export class AgentTools {
         ...(depth !== undefined ? { depth } : {}),
       });
       const input = { ...this.agent.identity(this.scope), ...body, namespace: this.codeNamespace } as OpInput<CodeOp>;
-      const response = await this.agent.client.callWithResponse(op, input);
+      // A code op's input declares no run_id: the header is what names the scope's run.
+      const response = await this.agent.client.callWithResponse(op, input, { runId: this.scope.runId });
       return fitCodeResult(
         {
           op,
@@ -402,17 +409,21 @@ export class AgentTools {
       case "loom_update": {
         const userId = namedCorrectionUserId(this.scope.userId);
         const expected = optText(a, "if_match_sha256");
-        return this.agent.client.call("memory.update", {
-          org: this.agent.org,
-          namespace: this.agent.namespace,
-          agent: "*",
-          user_id: userId,
-          session_id: "-",
-          run_id: this.scope.runId ?? "-",
-          memory_key: text(a, "memory_key"),
-          value: text(a, "value"),
-          ...(expected ? { if_match_sha256: expected } : {}),
-        });
+        return this.agent.client.call(
+          "memory.update",
+          {
+            org: this.agent.org,
+            namespace: this.agent.namespace,
+            agent: "*",
+            user_id: userId,
+            session_id: "-",
+            run_id: this.scope.runId ?? "-",
+            memory_key: text(a, "memory_key"),
+            value: text(a, "value"),
+            ...(expected ? { if_match_sha256: expected } : {}),
+          },
+          { runId: this.scope.runId },
+        );
       }
       case "loom_recall": {
         const topK = optInt(a, "top_k");

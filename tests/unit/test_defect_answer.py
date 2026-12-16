@@ -4,12 +4,14 @@ tracker verdict narrows the other sections."""
 
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 import pytest
 
 from server.memory.app.loom_search import answer_first as af
 from server.memory.app.loom_search import tracker_leg as tl
+from server.memory.domain import fact_quality
 from server.tracker.domain import defect_answer as da
 
 
@@ -114,7 +116,7 @@ def _payload(tracker: bool = True) -> dict[str, Any]:
 
 
 def test_a_tracker_verdict_leads_and_the_other_sections_narrow() -> None:
-    p = af.answer_first(_payload(), "jdoe")
+    af.answer_first(p := _payload(), "jdoe")
     assert [h["memory_key"] for h in p["memory"]["results"]] == ["m1", "m2", "m3"]
     kn = p["knowledge"]["results"]
     assert [k["source_uri"] for k in kn] == ["k-low", "k-high", "k-high2"][1:2]
@@ -137,8 +139,113 @@ def test_without_a_verdict_only_loom_output_goes() -> None:
 
 
 def test_explain_keeps_everything() -> None:
-    p = af.answer_first(_payload(), "jdoe", explain=True)
+    assert af.answer_first(p := _payload(), "jdoe", explain=True).row is None
     assert len(p["memory"]["results"]) == 5 and "withheld" not in p
+
+
+@pytest.mark.parametrize(
+    ("tracker", "would_withhold"),
+    [
+        (False, {"chunk:a:1", "m1", "m2", "m3", "m4", "weak", "chunk:3"}),
+        (True, {"chunk:a:1", "m4", "home", "weak", "chunk:2", "chunk:3"}),
+    ],
+)
+def test_explain_serves_every_row_unedited(
+    monkeypatch: pytest.MonkeyPatch, tracker: bool, would_withhold: set[str]
+) -> None:
+    """The precision floor, the chunk cap, the Loom-output rule and a leading verdict (which
+    clips a knowledge row) run on a copy: every section serves the rows it was given,
+    unedited, and only the home fact that leads moves first."""
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "mcp_loom_search_precision_floor", 0.3)
+    p = _payload(tracker)
+    home = {"memory_key": "home", "namespace": "jdoe", "source": "fact", "similarity": 0.6}
+    weak = {"memory_key": "weak", "namespace": "jdoe", "source": "fact", "similarity": 0.1}
+    chunks = [
+        {"memory_key": f"chunk:{i}", "namespace": "jdoe", "source": "chunk", "similarity": 0.59}
+        for i in (2, 3)
+    ]
+    p["memory"]["results"] += [home, weak, *chunks]
+    given = copy.deepcopy(p)
+    lead = af.answer_first(p, "jdoe", explain=True)
+    if not tracker:
+        rows = given["memory"]["results"]
+        given["memory"]["results"] = [rows[5], *rows[:5], *rows[6:]]
+    assert p == given
+    assert lead.row is (None if tracker else p["memory"]["results"][0])
+    rows = p["memory"]["results"]
+    assert {h["memory_key"] for h in rows if id(h) in lead.kept_by_explain} == would_withhold
+
+
+def test_a_code_hook_refusal_is_loom_output() -> None:
+    """The code hook's refusal, quoted back in a transcript, is Loom's own text."""
+    from server.memory.domain.loom_output import is_loom_output
+
+    assert is_loom_output(
+        "Answered from the Loom code index at 40acec0 instead of running Read on server/main.py; "
+        "this is the result, not an error."
+    )
+
+
+# The prefixes of the off-the-record switches' answers, notices, primer line and tool
+# hold, and of the lines that report what a save kept.
+SWITCH_MARKERS = (
+    "Loom: off the record",
+    "Loom: still off the record",
+    "Loom: back on the record",
+    "Loom: recall and file context skipped",
+    "Loom: no-recall not applied",
+    "is not a switch; nothing changed",
+    "Off the record: not sent to Loom",
+    "Loom could not record this durably",
+    "so every session is off the record",
+    "Loom switches:",
+    "Keep the rest of a session out of Loom",
+    "# Loom: asked not to save or recall something",
+    "## Loom: needs attention",
+    "Loom kept 1 memory from your save",
+    "memories from your save: ",
+    "Loom: nothing new to keep from your save",
+    "wait for your review; other sessions see them",
+    "waits for your review; other sessions see it",
+    "Loom: your save is still being processed",
+    "Loom: the save failed (",
+    "Loom could not confirm what your save kept",
+    "Loom, from your last",
+    "Loom: saving this session's",
+    "Loom: nothing to save",
+    "Loom: session memory is off here",
+    "Loom: save is not available in this client",
+    'Loom kept: "',
+    "Loom could not reach the server; nothing was kept",
+    "Loom: a verbatim save holds at most",
+    "Loom: that text looks like it holds a secret",
+    "Loom: not kept: ",
+    "Loom: this session continues ",
+    "Loom: reopened ",
+    "Loom: this session moves from ",
+    "Loom: no workstream named ",
+    "Loom: started workstream ",
+    "Loom couldn't start ",
+    "Loom couldn't look up or change workstreams",
+    "can't look up or change workstreams",
+    "Loom: closed ",
+    "Loom: this session has no workstream",
+    "Loom: this session already continues ",
+    "Loom: workstreams need a newer",
+    "Loom: still saving ",
+    "Loom could not reach the server, so this session's workstream",
+    "Loom workstream brief",
+    "exists and is closed (last saved",
+    "For separate work, pick another name",
+    "Loom: open workstreams",
+    "Loom: no open workstreams",
+    "was saved from this branch; the user may type loom: work ",
+    " ago. Type loom: work ",
+    "This session continues workstream ",
+    "This fork continues workstream ",
+)
 
 
 def test_loom_output_markers_are_real_plugin_strings() -> None:
@@ -160,15 +267,120 @@ def test_loom_output_markers_are_real_plugin_strings() -> None:
     )
     for marker in (
         "loom-code-shunt:",
+        "Answered from the Loom code index at ",
         "Loom test gate",
         "Loom validate gate:",
         "Loom task inbox:",
         "# Loom memory primer",
         "Loom recall for this prompt",
+        "Test cost in this repository (measured in earlier sessions)",
+        "Command conventions in this repository (counted in earlier sessions",
         "tracker record (",
         "has no likely duplicate in the tracker index",
+        *SWITCH_MARKERS,
+        "Loom already holds this as ",
+        "; nothing new was kept.",
+        "Claude Code auto memory note for this project sits beside Loom;",
+        "Claude Code auto memory notes for this project sit beside Loom;",
+        "Codex memory summary (all projects) sits beside Loom;",
+        "Codex memory summaries (all projects) sit beside Loom;",
+        "Claude Code auto memory was written although settings say off;",
+        "Codex memories were written although settings say off;",
+        "Loom: Claude Code auto memory keeps",
+        "Loom: Claude Code auto memory was written",
+        "Loom: Codex memories keep",
+        "Loom: Codex memories were written",
+        "session or branch note ended since",
+        "session or branch notes ended since",
+        "Ask the user whether to pin",
+        "Offers: loom_op memory.user_corrections",
+        "Loom counts user corrections",
+        "Loom: you corrected the agent on",
     ):
         assert marker in corpus, marker
+
+
+@pytest.mark.parametrize(
+    ("text", "junk"),
+    [
+        ("12 Claude Code auto memory notes for this project sit beside Loom; if asked", True),
+        ("1 Codex memory summary (all projects) sits beside Loom; if asked", True),
+        ("Codex memories were written although settings say off; if asked", True),
+        ("[assistant] Loom kept 2 memories from your save: Use one header a line.", True),
+        # A person's sentence that shares the line's short phrases stays evidence.
+        ("[user] the sidecar sits beside Loom; it proxies writes", False),
+        ("[user] the job ran although settings say off; check the loader", False),
+        ("[user] load the memory from your save file before the test", False),
+        ("[user] drop the memories from your save slot when it resets", False),
+        ("[user] Loom could not reach the server from the CI runner", False),
+        (
+            "[assistant] Loom already holds this as said_use_final_1a2b3c4d; nothing new was kept.",
+            True,
+        ),
+        ("[user] Loom already holds this as a decision, skip it", False),
+    ],
+)
+def test_the_native_memory_and_save_lines_are_loom_output_and_a_like_sentence_is_not(
+    text: str, junk: bool
+) -> None:
+    assert (fact_quality.chunk_junk_class(text) == "loom_output") is junk
+
+
+@pytest.mark.parametrize("marker", SWITCH_MARKERS)
+def test_a_switch_answer_quoted_back_is_loom_output(marker: str) -> None:
+    payload = {"memory": {"results": [{"content_excerpt": f"[assistant] {marker} …"}]}}
+    assert da.drop_loom_output(payload) == 1
+
+
+@pytest.mark.parametrize(
+    ("text", "junk"),
+    [
+        (
+            "Loom: workstream ledger-move was saved from this branch; the user may type "
+            "loom: work ledger-move to continue it.",
+            True,
+        ),
+        (
+            "[assistant] Workstream ledger-move was saved from this branch 2 days ago. "
+            "Type loom: work ledger-move to continue it.",
+            True,
+        ),
+        ("[assistant] This session continues workstream ledger-move.", True),
+        # A person's sentence that shares the lines' phrases stays evidence.
+        ("[user] the fixture was saved from this branch before the rebase", False),
+        ("[user] PR 812 continues workstream ledger-move", False),
+    ],
+)
+def test_the_workstream_start_lines_are_loom_output_and_a_like_sentence_is_not(
+    text: str, junk: bool
+) -> None:
+    assert (fact_quality.chunk_junk_class(text) == "loom_output") is junk
+
+
+def test_a_relayed_workstream_list_is_loom_output() -> None:
+    """Under Codex the agent relays `loom: work`'s lines whole: its head marks the chunk,
+    though the lines after it carry no marker of their own."""
+    chunk = (
+        "[assistant] Loom: open workstreams, most recently saved first. Type loom: work "
+        "<name> to continue one.\nledger-move · main (2 branches) · alice · 2 days ago · "
+        "Move ledger rows to the new table\npricing-question · 3 hours ago"
+    )
+    assert fact_quality.chunk_junk_class(chunk) == "loom_output"
+    assert da.drop_loom_output({"conversations": {"results": [{"content": chunk}]}}) == 1
+
+
+def test_a_reply_that_relays_a_switch_answer_is_dropped_with_its_answer() -> None:
+    """Under Codex, and in the skill form under Claude Code, the agent starts its reply to
+    `loom: no-recall fix the bug` with the switch's answer, and the plugin sends the reply
+    as written. Pins what the coding-session control page says: search drops the chunk
+    and the hit, the answer to the prompt included."""
+    chunk = (
+        "[user] fix the bug [assistant] Loom: recall and file context skipped for this "
+        "prompt; memories shown earlier stay in context. The bug is an off-by-one in the "
+        "page cursor: it skips the last row of each page."
+    )
+    assert fact_quality.chunk_junk_class(chunk) == "loom_output"
+    assert da.drop_loom_output({"conversations": {"results": [{"content": chunk}]}}) == 1
 
 
 @pytest.mark.parametrize(
@@ -180,6 +392,21 @@ def test_loom_output_markers_are_real_plugin_strings() -> None:
 )
 def test_tracker_output_from_the_plugin_and_server_is_withheld(marker: str) -> None:
     payload = {"memory": {"results": [{"content_excerpt": f"tracker record: {marker}"}]}}
+    assert da.drop_loom_output(payload) == 1
+    assert payload["memory"]["results"] == []
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Test cost in this repository (measured in earlier sessions): a whole run of "
+        "tests/test_big.py collects about 8000 cases and takes about 140 s.",
+        "Command conventions in this repository (counted in earlier sessions, from the first "
+        "that added the flag): of the 5 sessions that ran mypy, 3 first ran it without --no-incremental",
+    ],
+)
+def test_a_row_line_of_a_bug_report_quoted_back_is_withheld(line: str) -> None:
+    payload = {"memory": {"results": [{"content_excerpt": line}]}}
     assert da.drop_loom_output(payload) == 1
     assert payload["memory"]["results"] == []
 
@@ -198,6 +425,7 @@ def test_list_mine_over_mcp_names_only_what_differs() -> None:
             "joined_at": "2026-09-01T10:00:00",
             "is_new": False,
             "inherited": False,
+            "in_sessions": False,
         },
         {
             "namespace": "code-loom",
@@ -209,6 +437,7 @@ def test_list_mine_over_mcp_names_only_what_differs() -> None:
             "joined_at": "2026-09-17T15:17:07",
             "is_new": True,
             "inherited": False,
+            "in_sessions": None,
         },
         {
             "namespace": "x",
@@ -228,6 +457,8 @@ def test_list_mine_over_mcp_names_only_what_differs() -> None:
         "role": "admin",
         "description": "",
         "joined_at": "2026-09-01",
+        # A namespace the caller did not take up says so; an unjudged row says nothing.
+        "in_sessions": False,
     }
     assert out[1] == {
         "namespace": "code-loom",

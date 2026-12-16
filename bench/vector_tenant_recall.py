@@ -5,7 +5,7 @@ identity tuple is a PREWHERE filter. The bench compares a tenant-filtered neares
 neighbour read (no FINAL) with skip indexes on against the same read with
 `use_skip_indexes = 0`. A disagreement means some skip index changed which rows a
 tenant read returns. With no vector index on the table they agree by construction, and
-docs/architecture/clickhouse.md#why-there-is-no-vector-index measures why a
+docs/architecture/clickhouse.md#where-there-is-a-vector-index-and-why-not-elsewhere measures why a
 `vector_similarity` index would not even be searched by such a read. This bench keeps
 the agreement a standing assertion against a live deployment.
 

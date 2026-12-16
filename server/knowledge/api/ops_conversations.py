@@ -13,6 +13,7 @@ from server.knowledge.api.models_conversations import (
     ConversationDeleteOutput,
     ConversationGetInput,
     ConversationGetOutput,
+    ConversationImportInput,
     ConversationListInput,
     ConversationListOutput,
     ConversationListSavedMessagesInput,
@@ -29,17 +30,21 @@ from server.knowledge.api.models_conversations import (
     ConversationSetLoggingOutput,
     ConversationThreadsInput,
     ConversationThreadsOutput,
+    ConversationUndoImportInput,
+    ConversationUndoImportOutput,
     ConversationUnsaveMessageInput,
     ConversationUnsaveMessageOutput,
     ConversationUpdateInput,
     ConversationUpdateOutput,
 )
+from server.knowledge.app.conversation_undo import handle_conversation_undo_import
 from server.knowledge.app.conversations import (
     handle_conversation_append,
     handle_conversation_compact,
     handle_conversation_create,
     handle_conversation_delete,
     handle_conversation_get,
+    handle_conversation_import,
     handle_conversation_list,
     handle_conversation_list_saved_messages,
     handle_conversation_save_message,
@@ -76,6 +81,18 @@ conversation_append = Operation(
     audit=False,
 )
 
+conversation_import = Operation(
+    name="conversation.import",
+    session_content=True,
+    maturity="experimental",
+    input_model=ConversationImportInput,
+    output_model=ConversationAppendOutput,
+    handler=handle_conversation_import,
+    idempotent=True,  # dedup on msg_id
+    required_role=Role.WRITER,
+    audit=False,
+)
+
 conversation_save_message = Operation(
     name="conversation.save_message",
     session_content=True,
@@ -106,7 +123,9 @@ conversation_set_logging = Operation(
     output_model=ConversationSetLoggingOutput,
     handler=handle_conversation_set_logging,
     idempotent=True,
-    required_role=Role.ADMIN,  # changing a namespace setting
+    # An owner turns recording on or off in their own namespace; the handler admits
+    # admins and owners.
+    required_role=Role.WRITER,
     audit=True,
 )
 
@@ -151,8 +170,24 @@ conversation_delete = Operation(
     output_model=ConversationDeleteOutput,
     handler=handle_conversation_delete,
     idempotent=True,
-    required_role=Role.ADMIN,
+    # A writer deletes a session they wrote; the handler admits admins and such writers.
+    required_role=Role.WRITER,
     audit=True,
+)
+
+# A person removes what one `loom ingest-transcript` run wrote. Not session content: the
+# CLI never declares session protection, so a session-content op would be refused to it
+# wherever mirrored sources are on.
+conversation_undo_import = Operation(
+    name="conversation.undo_import",
+    maturity="experimental",
+    input_model=ConversationUndoImportInput,
+    output_model=ConversationUndoImportOutput,
+    handler=handle_conversation_undo_import,
+    idempotent=True,
+    required_role=Role.WRITER,
+    audit=True,
+    destructive=True,  # it tombstones the batch's turns, although its name says undo
 )
 
 conversation_search = Operation(
@@ -225,6 +260,7 @@ conversation_compact = Operation(
 OPERATIONS: list[Operation] = [
     conversation_create,
     conversation_append,
+    conversation_import,
     conversation_save_message,
     conversation_unsave_message,
     conversation_set_logging,
@@ -238,4 +274,5 @@ OPERATIONS: list[Operation] = [
     conversation_saved_status,
     conversation_threads,
     conversation_compact,
+    conversation_undo_import,
 ]

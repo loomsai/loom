@@ -42,12 +42,17 @@ export function useKnowledgeFormatsRead(
   return read;
 }
 
-/** The formats a person can pick, in words: "markdown, pdf, …" (the available ones). */
+/** The formats a person can pick, in words: "markdown, pdf, …" (the available ones), with the
+ *  extensions of one whose name is none of them ("transcript (.vtt, .transcript.json)"). */
 export function readableFormats(formats: KnowledgeFormats | null): string {
   if (!formats) return "";
   return formats.formats
     .filter((f) => f.available)
-    .map((f) => f.format)
+    .map((f) =>
+      f.extensions.length && !f.extensions.includes(f.format)
+        ? `${f.format} (${f.extensions.map((e) => `.${e}`).join(", ")})`
+        : f.format,
+    )
     .join(", ");
 }
 

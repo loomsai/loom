@@ -23,6 +23,7 @@ async def test_external_client_uses_only_explicit_connection_and_utc(monkeypatch
         username="record_writer",
         password="secret",
     )
+    assert client._share_slots is None  # no brief reads a record database
     await client.connect()
     assert connect.call_args.kwargs["host"] == "record.example"
     assert connect.call_args.kwargs["database"] == "team_record"

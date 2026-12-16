@@ -1,4 +1,4 @@
-// Click UI 0.13's Select option list leaves three things unnamed: its filter field, the
+// Click UI 0.16's Select option list leaves three things unnamed: its filter field, the
 // clear-filter button beside it (named after its icon, "cross") and the dialog that holds
 // them (axe: label, aria-dialog-name). The list is portalled and rendered on open, so the
 // names are added as its nodes are. Delete once Click UI names them.
@@ -28,7 +28,7 @@ export function labelSelectSearch(root: HTMLElement = document.body): () => void
   return () => observer.disconnect();
 }
 
-// Click UI 0.13's Button sets `disabled` while `loading`, and a focused button that is
+// Click UI 0.16's Button sets `disabled` while `loading`, and a focused button that is
 // disabled drops its focus to the body: a keyboard user who presses "Run audit" is sent
 // back to the top of the page. Two corrections share one record of the control the user
 // last pressed (by pointer, or Enter/Space): a dialog that click opens returns focus

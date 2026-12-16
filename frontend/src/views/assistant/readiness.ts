@@ -1,7 +1,23 @@
 import type { AssistantReason } from "../../lib/assistantLayout";
 import { isRecord } from "../../lib/guards";
 
-export type AssistantCheck = "ready" | "not_configured" | "starting" | "failing";
+/** `token_state`: with auth off, the server has not read its token revocation list or
+ *  signing keys recently (server/assistant/app/service.py `TOKEN_STATE_REASONS`), which the next
+ *  read that succeeds clears; `failing`: any other reason, a configuration to fix. */
+export type AssistantCheck = "ready" | "not_configured" | "failing" | "token_state";
+
+const TOKEN_STATE_REASONS = new Set(["revocation_list_unready", "signing_keyring_unready"]);
+
+/** The kind a failing assistant check's, or the chat route's refusal's, `reason` is. */
+export function failingKind(reason: unknown): "failing" | "token_state" {
+  return typeof reason === "string" && TOKEN_STATE_REASONS.has(reason) ? "token_state" : "failing";
+}
+
+/** A readiness read's assistant check, and the reason a failing one gives ("" otherwise). */
+export interface AssistantState {
+  check: AssistantCheck;
+  reason: string;
+}
 
 /** How long a readiness read may take before it counts as failed. */
 export const READINESS_TIMEOUT_MS = 10_000;
@@ -10,7 +26,7 @@ export const READINESS_TIMEOUT_MS = 10_000;
  *  read on a 503 as on a 200. The check is registered only where an assistant is configured,
  *  so a missing one means none is; null when the read failed, took over
  *  READINESS_TIMEOUT_MS, or the body is not readiness. */
-export async function readAssistantCheck(signal?: AbortSignal): Promise<AssistantCheck | null> {
+export async function readAssistantCheck(signal?: AbortSignal): Promise<AssistantState | null> {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), READINESS_TIMEOUT_MS);
   const stop = () => ctl.abort();
@@ -22,10 +38,10 @@ export async function readAssistantCheck(signal?: AbortSignal): Promise<Assistan
     const checks = isRecord(body) && isRecord(body.checks) ? body.checks : null;
     if (!checks) return null;
     const a = checks.assistant;
-    if (a === undefined) return "not_configured";
+    if (a === undefined) return { check: "not_configured", reason: "" };
     if (!isRecord(a)) return null;
-    if (a.ok === true) return "ready";
-    return a.reason === "starting" ? "starting" : "failing";
+    if (a.ok === true) return { check: "ready", reason: "" };
+    return { check: failingKind(a.reason), reason: typeof a.reason === "string" ? a.reason : "" };
   } catch {
     return null;
   } finally {
@@ -37,6 +53,6 @@ export async function readAssistantCheck(signal?: AbortSignal): Promise<Assistan
 /** The reason readiness gives the panel: none when the assistant is ready or the read
  *  failed (the chat route's refusal then decides). */
 export async function readReadiness(signal?: AbortSignal): Promise<AssistantReason | null> {
-  const check = await readAssistantCheck(signal);
-  return check === null || check === "ready" ? null : { kind: check };
+  const s = await readAssistantCheck(signal);
+  return s === null || s.check === "ready" ? null : { kind: s.check };
 }

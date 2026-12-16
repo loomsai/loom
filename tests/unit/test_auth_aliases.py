@@ -56,6 +56,19 @@ async def test_a_failed_read_leaves_the_subject_alone_and_is_not_cached() -> Non
 
 
 @pytest.mark.asyncio
+async def test_aliases_of_raises_on_a_failed_read_and_caches_a_good_one() -> None:
+    """A caller that matches a person by their verified emails is told the read failed,
+    never handed the subject alone as if nothing were tied to it."""
+    down = AsyncMock()
+    down.query_all.side_effect = RuntimeError("down")
+    with pytest.raises(RuntimeError):
+        await al.aliases_of("acme", "jdoe", ch=down)
+    up = _ch([{"owner_email": "jdoe", "contact_email": "avery@example.com"}])
+    assert await al.aliases_of("acme", "jdoe", ch=up) == ["jdoe", "avery@example.com"]
+    assert await al.aliases_of("acme", "jdoe", ch=down) == ["jdoe", "avery@example.com"]
+
+
+@pytest.mark.asyncio
 async def test_canonical_subject_is_the_login_handle() -> None:
     ch = _ch([{"owner_email": "jdoe", "contact_email": "avery@example.com"}])
     assert await al.canonical_subject("acme", "avery@example.com", ch=ch) == "jdoe"
@@ -70,8 +83,8 @@ async def test_canonical_subject_is_the_login_handle() -> None:
 async def test_canonical_subject_reads_past_a_stale_cache() -> None:
     # Another process linked or released the account: this one's cache still
     # holds the old binding, which a grant must not be written under.
-    al._CACHE[("acme", "alice@acme.io")] = (time.monotonic(), ("alice@acme.io", "alice"))
-    al._CACHE[("acme", "new@acme.io")] = (time.monotonic(), ("new@acme.io",))
+    al._CACHE.put(("acme", "alice@acme.io"), ("alice@acme.io", "alice"))
+    al._CACHE.put(("acme", "new@acme.io"), ("new@acme.io",))
     assert await al.canonical_subject("acme", "alice@acme.io", ch=_ch([])) == "alice@acme.io"
     linked = _ch([{"owner_email": "alice", "contact_email": "new@acme.io"}])
     assert await al.canonical_subject("acme", "new@acme.io", ch=linked) == "alice"
@@ -95,7 +108,7 @@ async def test_a_grant_after_a_release_lands_under_the_address(monkeypatch) -> N
     monkeypatch.setattr(grants_repo, "insert_row", _insert)
     monkeypatch.setattr(grants_mod, "_enforce_code_ceiling", _none)
     monkeypatch.setattr("server.core.ch.get_client", lambda: _ch([]))  # released: nothing tied
-    al._CACHE[("acme", "alice@acme.io")] = (time.monotonic(), ("alice@acme.io", "alice"))
+    al._CACHE.put(("acme", "alice@acme.io"), ("alice@acme.io", "alice"))
     await grants_mod.handle_grants_create(
         GrantsCreateInput(org="acme", namespace="ns", subject="alice@acme.io", role="writer")
     )
@@ -109,7 +122,45 @@ async def test_invalidate_drops_every_read_naming_the_spellings() -> None:
     await al.subject_aliases("acme", "new@example.com", ch=_ch([]))
     await al.subject_aliases("other", "jdoe", ch=ch)
     al.invalidate("acme", ["Avery@Example.com", "new@example.com"])
-    assert set(al._CACHE) == {("other", "jdoe")}  # found by its spelling, or asked under it
+    # found by its spelling, or asked under it
+    assert ("acme", "jdoe") not in al._CACHE and ("acme", "new@example.com") not in al._CACHE
+    assert ("other", "jdoe") in al._CACHE
+
+
+@pytest.mark.asyncio
+async def test_a_read_is_kept_its_ttl_from_its_start(monkeypatch) -> None:
+    """A slow read leaves the time it took off its entry's life; one slower than the
+    TTL is not kept, so another process's change still reaches this one in time."""
+    from server.settings import settings
+
+    now = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(settings, "grant_cache_ttl_seconds", 10.0)
+
+    class _Slow:
+        def __init__(self, seconds: float) -> None:
+            self.seconds = seconds
+
+        async def query_all(self, *_a: Any, **_k: Any) -> list[dict[str, str]]:
+            now[0] += self.seconds
+            return []
+
+    await al.subject_aliases("acme", "a@example.com", ch=_Slow(4.0))
+    now[0] += 5.9
+    assert ("acme", "a@example.com") in al._CACHE
+    now[0] += 0.2
+    assert ("acme", "a@example.com") not in al._CACHE
+    await al.subject_aliases("acme", "b@example.com", ch=_Slow(11.0))
+    assert ("acme", "b@example.com") not in al._CACHE
+
+
+@pytest.mark.asyncio
+async def test_past_its_cap_the_least_recent_read_goes(monkeypatch) -> None:
+    monkeypatch.setattr(al._CACHE, "_maxsize", 2)
+    for subject in ("a@example.com", "b@example.com", "a@example.com", "c@example.com"):
+        await al.subject_aliases("acme", subject, ch=_ch([]))
+    assert ("acme", "a@example.com") in al._CACHE and ("acme", "c@example.com") in al._CACHE
+    assert ("acme", "b@example.com") not in al._CACHE
 
 
 @pytest.mark.asyncio
@@ -241,3 +292,19 @@ async def test_the_gate_matches_a_grant_whatever_the_case_of_its_subject(monkeyp
     sql = client.query_one.await_args.args[0]
     assert "lower(subject) IN {subs:Array(String)}" in sql
     assert client.query_one.await_args.kwargs["params"]["subs"] == ["jdoe", "avery@example.com"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_grant_read_is_no_grant_at_the_gate_and_raises_for_a_writer(
+    monkeypatch,
+) -> None:
+    """The gate takes a failed read for no grant (fail closed); a caller that writes on the
+    answer gets the failure (`read_grant_role`)."""
+    from server.auth import authz
+
+    client = AsyncMock()
+    client.query_one.side_effect = ConnectionError("ClickHouse unreachable")
+    monkeypatch.setattr("server.core.ch.get_client", lambda: client)
+    assert await authz.grant_role_for("acme", "team", "jdoe") is None
+    with pytest.raises(ConnectionError):
+        await authz.read_grant_role("acme", "team", ["jdoe"])

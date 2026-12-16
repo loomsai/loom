@@ -119,7 +119,11 @@ def register_tracker_dupcheck_fit(sub: Any) -> None:
         "replays the duplicate gold at filing time, fits, stores the fit.",
     )
     p.add_argument("--namespace", required=True, help="the tracker namespace")
-    p.add_argument("--org", default=settings.tracker_org)
+    p.add_argument(
+        "--org",
+        default=settings.tracker_org,
+        help="the org of the tracker namespace (default: LOOM_TRACKER_ORG)",
+    )
     p.add_argument(
         "--negatives",
         type=int,
@@ -174,7 +178,11 @@ def register_tracker_embed_reset(sub: Any) -> None:
         "Dry run by default (prints the cursors); --apply clears them.",
     )
     p.add_argument("--namespace", required=True, help="the tracker namespace")
-    p.add_argument("--org", default=settings.tracker_org)
+    p.add_argument(
+        "--org",
+        default=settings.tracker_org,
+        help="the org of the tracker namespace (default: LOOM_TRACKER_ORG)",
+    )
     p.add_argument("--kind", default="", help="issue or pr (default: both)")
     add_apply_flags(p, writes="clear the cursors")
     p.set_defaults(func=_cmd_tracker_embed_reset)

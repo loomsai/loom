@@ -62,7 +62,15 @@ describe("CreateCollectionDialog", () => {
     type("Title", "Q3 Plans");
     expect(screen.getByText(/Its address is col-q3-plans, with a short suffix if that is taken/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Create" }));
-    await waitFor(() => expect(onCreated).toHaveBeenCalledWith("col-q3-plans", 1));
+    // The create answer rides along: a caller that selects the collection builds it from that.
+    await waitFor(() =>
+      expect(onCreated).toHaveBeenCalledWith("col-q3-plans", 1, {
+        namespace: "col-q3-plans",
+        parent: "col-team",
+        created: true,
+        title: "Q3 Plans",
+      }),
+    );
     expect(create).toHaveBeenCalledWith("acme", "col-q3-plans", {
       parent: "col-team",
       description: "",
@@ -104,7 +112,15 @@ describe("CreateCollectionDialog", () => {
     const onCreated = mount();
     type("Title", "docs");
     fireEvent.click(screen.getByRole("button", { name: "Create" }));
-    await waitFor(() => expect(onCreated).toHaveBeenCalledWith("col-docs", 1));
+    // The answer says found, not made.
+    await waitFor(() =>
+      expect(onCreated).toHaveBeenCalledWith("col-docs", 1, {
+        namespace: "col-docs",
+        parent: "",
+        created: false,
+        title: "Docs",
+      }),
+    );
     expect(toast).toHaveBeenCalledWith("Docs already exists here", "info");
   });
 

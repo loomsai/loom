@@ -5,7 +5,7 @@
   "dependencies": {
     "@sourcegraph/scip-typescript": "0.4.0",
     "@sourcegraph/scip-python": "0.6.6",
-    "pnpm": "12.15.0",
+    "pnpm": "12.17.0",
     "yarn": "1.22.22",
     "bun": "1.4.2"
   },
@@ -14,5 +14,10 @@
     "@oven/bun-linux-x64-baseline": "1.4.2",
     "@oven/bun-linux-x64-musl-baseline": "1.4.2",
     "@oven/bun-windows-x64-baseline": "1.4.2"
+  },
+  "overrides": {
+    "@sourcegraph/scip-python": {
+      "glob": "14.0.6"
+    }
   }
 }

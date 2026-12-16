@@ -80,7 +80,7 @@ class Session(FakeConn):
         store = self.store
         if sql == apg._HELD:
             return store.holder == self.identity
-        if sql == cell._STATE:
+        if sql == cell.STATE_READ:
             return {
                 "is_first": store.first["is_first"] if store.first else None,
                 "cell": store.first["cell"] if store.first else None,

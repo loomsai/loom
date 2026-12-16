@@ -1,0 +1,20 @@
+{
+  "tool": "read",
+  "info": {
+    "name": "read",
+    "id": "read",
+    "options": {
+      "codemode": false
+    }
+  },
+  "codemode": false,
+  "sessionID": "ses_d90a9a54effepypU1Q6nku9Pm2",
+  "agent": "build",
+  "messageID": "msg_26f566010001mxncXnU9OCoPut",
+  "id": "call_02read",
+  "input": {
+    "path": "{cwd}/src/a.cpp",
+    "offset": 10,
+    "limit": 40
+  }
+}

@@ -7,12 +7,17 @@ import asyncio
 from datetime import datetime
 from typing import Any
 
+import pytest
+
 from server.memory.app.reextract import (
     render_report,
     replay,
     request_body,
     sessions_from_rows,
 )
+from tests.unit.cli_notes import NOTED, run_notes_of
+from tests.unit.login_session import empty_home
+from tests.unit.sdk_signin_header import NOT_HEADER_TEXT, no_part
 
 
 def _row(sid: str, idx: int, content: str, at: datetime, role: str = "user") -> dict[str, Any]:
@@ -80,23 +85,32 @@ def test_request_body_targets_the_other_namespace_and_cuts_at_the_ceiling() -> N
 
 
 class _Resp:
-    def __init__(self, status: int, text: str = "") -> None:
+    """An answer; `body` None is a body that is not JSON."""
+
+    def __init__(self, status: int, text: str = "", body: Any = None) -> None:
         self.status_code = status
         self.text = text
+        self.body = body
+
+    def json(self) -> Any:
+        if self.body is None:
+            raise ValueError("not JSON")
+        return self.body
 
 
 class _Client:
-    def __init__(self, fail_session: str = "") -> None:
+    def __init__(self, fail_session: str = "", answers: dict[str, _Resp] | None = None) -> None:
         self.posts: list[dict[str, Any]] = []
         self.fail_session = fail_session
+        self.answers = answers or {}
 
     async def post(self, url: str, json: dict[str, Any], headers: dict[str, str], **kw: Any):
         assert url.endswith("/v1/memory.set_from_messages")
         assert headers["Authorization"] == "Bearer tok"
         self.posts.append(json)
         if json["session_id"] == self.fail_session:
-            return _Resp(500, "boom")
-        return _Resp(200)
+            return _Resp(500, "boom", body=NOTED)
+        return self.answers.get(json["session_id"], _Resp(200))
 
 
 def test_replay_posts_every_session_and_a_failure_fails_only_that_session() -> None:
@@ -123,6 +137,41 @@ def test_replay_posts_every_session_and_a_failure_fails_only_that_session() -> N
     assert out.startswith(
         "replayed 3 session(s), 3 message(s), 3 call(s) from src into dst; failed 1"
     )
+
+
+def test_replay_hands_each_answer_below_400_to_the_callback() -> None:
+    """Fails when `replay` drops the body of an answered call, hands over the body of a
+    failure, counts a session as failed because its answer is not JSON, or reads a body
+    when no caller asked for it."""
+    day = datetime(2023, 5, 7)
+    sessions = sessions_from_rows([_row(sid, 0, "x", day) for sid in "abcd"])
+    queued = {"deferred": True}
+    answers = {"a": _Resp(200, body=NOTED), "c": _Resp(200, "<html>"), "d": _Resp(202, body=queued)}
+    got: list[object] = []
+    rep = asyncio.run(
+        replay(
+            sessions,
+            base_url="http://x",
+            token="tok",
+            org="o",
+            into="dst",
+            client=_Client(fail_session="b", answers=answers),
+            log=lambda s: None,
+            answered=got.append,
+        )
+    )
+    assert rep.failed == 1 and rep.errors == ["b: HTTP 500 boom"]
+    assert sorted(got, key=str) == sorted([NOTED, queued], key=str)
+
+    class _Unread(_Resp):
+        def json(self) -> Any:
+            raise AssertionError("no caller asked for the body")
+
+    unread = _Client(answers={sid: _Unread(200) for sid in "abcd"})
+    rep = asyncio.run(
+        replay(sessions, base_url="http://x", token="tok", org="o", into="dst", client=unread)
+    )
+    assert rep.failed == 0 and len(unread.posts) == 4
 
 
 def test_dry_run_posts_nothing_and_names_undated_sessions() -> None:
@@ -208,3 +257,114 @@ def test_reextract_token_falls_back_to_the_saved_token(
     args.token = "flag"
     assert m._cmd_reextract(args) == 0
     assert seen == ["saved", "env", "flag"]
+
+
+def test_a_dry_run_refuses_a_token_a_header_cannot_carry(tmp_path, monkeypatch, capsys) -> None:
+    """Fails when `loom reextract --dry-run`, which resolves a token, goes on with a
+    `LOOM_API_KEY` that holds a character outside printable ASCII: builds a ClickHouse
+    client, ends other than with exit 1 and the one line that names the variable, or
+    prints a part of the token."""
+    import argparse
+
+    import server.cli.maintenance as m
+
+    def get_client() -> Any:
+        raise AssertionError("a ClickHouse client was built")
+
+    monkeypatch.setattr("server.core.ch.get_client", get_client)
+    empty_home(monkeypatch, tmp_path)
+    token = "sk-made\nup-key"
+    monkeypatch.setenv("LOOM_API_KEY", token)
+    args = argparse.Namespace(
+        org="o",
+        namespace="a",
+        into="b",
+        base_url="http://x",
+        token=None,
+        dates="auto",
+        concurrency=1,
+        limit_sessions=0,
+        dry_run=True,
+    )
+    with pytest.raises(SystemExit) as refused:
+        m._cmd_reextract(args)
+    assert refused.value.code == 1
+    out = capsys.readouterr()
+    assert out.err == f"the token from LOOM_API_KEY {NOT_HEADER_TEXT}\n" and out.out == ""
+    assert no_part(out.err)
+
+
+class _Http:
+    """What `replay` opens for a run: a call whose last message is in `failing` answers
+    500, every other 200, each with `keys` as its body. `answered` holds the 200 answers."""
+
+    def __init__(self, keys: dict[str, Any], failing: set[str]) -> None:
+        self.keys, self.failing = keys, failing
+        self.answered: list[dict[str, Any]] = []
+
+    async def __aenter__(self) -> _Http:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+    async def post(self, url: str, json: dict[str, Any], headers: dict[str, str], **kw: Any):
+        if json["messages"][-1]["content"] in self.failing:
+            return _Resp(500, "boom", body=self.keys)
+        self.answered.append(self.keys)
+        return _Resp(200, body=self.keys)
+
+
+def test_reextract_ends_with_the_notes_of_its_answers_after_the_report(
+    tmp_path, monkeypatch, stub_model_command, capsys
+) -> None:
+    """Fails when `loom reextract` ends with its report alone while the answers of the
+    calls it replayed name a field the server did not apply and a part it could not read,
+    when a failed call is counted, or when the notes change the report or the exit code:
+    0 when one session of three failed, 1 when the one session's second call did."""
+    import argparse
+
+    import server.cli.maintenance as m
+    import server.memory.app.reextract as rx
+
+    class _CH:
+        connected = False
+
+        async def connect(self): ...
+        async def disconnect(self): ...
+
+    monkeypatch.setattr("server.core.ch.get_client", lambda: _CH())
+    monkeypatch.setenv("HOME", str(tmp_path))
+    args = argparse.Namespace(
+        org="o",
+        namespace="a",
+        into="b",
+        base_url="http://x",
+        token="tok",
+        dates="auto",
+        concurrency=2,
+        limit_sessions=0,
+        dry_run=False,
+    )
+    day = datetime(2023, 5, 7)
+    three = sessions_from_rows([_row(sid, 0, f"said {sid}", day) for sid in "abc"])
+    long = sessions_from_rows([_row("long", i, f"turn {i}", day) for i in range(401)])
+
+    def run(sessions: list[Any], failing: str, keys: dict[str, Any]) -> tuple[Any, ...]:
+        http = _Http(keys, {failing})
+
+        async def _load(ch, *, org, namespace):
+            return sessions
+
+        monkeypatch.setattr(rx, "load_sessions", _load)
+        monkeypatch.setattr(rx.httpx, "AsyncClient", lambda: http)
+        rc = m._cmd_reextract(args)
+        printed = capsys.readouterr()
+        return rc, printed.out, printed.err, http.answered
+
+    for sessions, failing, rc, calls in ((three, "said b", 0, 2), (long, "turn 400", 1, 1)):
+        plain = run(sessions, failing, {})
+        assert plain[0] == rc and "failed 1" in plain[1] and plain[2] == ""
+        noted = run(sessions, failing, NOTED)
+        assert noted[:2] == plain[:2]
+        assert len(noted[3]) == calls and noted[2] == run_notes_of(noted[3])

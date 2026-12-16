@@ -132,6 +132,9 @@ async def store(
     # namespace write marks against it. Absent = never fast.
     if retrieved_at is not None:
         row["retrieved_at"] = retrieved_at.astimezone(UTC).replace(tzinfo=None)
+    # Committed, not batched: the answer quotes memory content, and this write runs
+    # after the request, where no erasure waits for it. A batch wait would widen the
+    # window in which a precedent lands after an erasure removed its sources.
     await ch.insert(TABLE, [row])
 
 
@@ -172,4 +175,5 @@ async def touch(
     fresh_at = retrieved_at or prec.retrieved_at
     if fresh_at is not None:
         row["retrieved_at"] = fresh_at.astimezone(UTC).replace(tzinfo=None)
+    # Committed, as in `store`.
     await ch.insert(TABLE, [row])

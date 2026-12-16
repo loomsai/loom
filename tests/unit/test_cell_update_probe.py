@@ -22,10 +22,10 @@ async def test_update_proof_has_whole_reply_deadline_and_exact_nonce_cleanup(mon
 
     nonce = {"postgres": "pg", "clickhouse": "ch", "bucket": None}
     monkeypatch.setattr(cell_control, "check_lock", AsyncMock())
-    monkeypatch.setattr(cell_update_probe.cell_prepare, "_new_nonces", lambda: nonce)
-    monkeypatch.setattr(cell_update_probe.cell_prepare, "_write_nonces", AsyncMock())
+    monkeypatch.setattr(cell_update_probe.cell_prepare, "new_nonces", lambda: nonce)
+    monkeypatch.setattr(cell_update_probe.cell_prepare, "write_nonces", AsyncMock())
     cleanup = AsyncMock()
-    monkeypatch.setattr(cell_update_probe.cell_prepare, "_delete_nonces", cleanup)
+    monkeypatch.setattr(cell_update_probe.cell_prepare, "delete_nonces", cleanup)
     monkeypatch.setattr(cell_update_probe, "ANSWER_S", 0.02, raising=False)
     cancelled = asyncio.Event()
 

@@ -146,7 +146,7 @@ def test_key_match_statement_filters_keys_in_prewhere_before_the_wide_read() -> 
         f"                              {KEY_PARTS})" in inner
     )
     assert "\n            WHERE" not in inner and "SELECT *" in sql  # no version rule
-    assert sql.count("FROM loom.memory_embeddings FINAL") == 3  # two statistics scans + wide pass
+    assert sql.count("FROM loom.memory_embeddings FINAL") == 2  # the statistics scan + wide pass
     assert "WHERE e.org = {org:String} AND e.tombstoned_at IS NULL" in sql
 
 
@@ -297,6 +297,59 @@ async def _ctx_for(
     )
     await _run_key_match_pool(ctx)
     return ctx, calls
+
+
+async def test_the_read_starts_beside_the_legs_only_when_the_pool_cannot_change_it(
+    monkeypatch,
+) -> None:
+    from server.core import ch as ch_mod
+    from server.memory.app.search.key_match import _run_key_match_pool, launch_key_match
+
+    calls: list[str] = []
+
+    class _CH:
+        async def query_all(self, sql, params=None):
+            calls.append(sql)
+            return []
+
+    monkeypatch.setattr(ch_mod, "get_client", lambda: _CH())
+
+    def ctx(query: str = "what is the user's task worktree path", **fields) -> SimpleNamespace:
+        return SimpleNamespace(
+            input=MemorySearchInput(org="o", namespace="n", agent="a", query=query, **fields),
+            all_hits=[],
+            actual_work={},
+            namespaces=["n"],
+            query_vec=[0.1, 0.2],
+            embedder=SimpleNamespace(model_name="m"),
+            endpoint=None,
+            query_shape=None,
+        )
+
+    # The pool decides (a thin pool, a pooled key, an identifier): the read waits for it.
+    assert launch_key_match(ctx(key_match_mode="gated", search_mode="semantic")) is None
+    assert launch_key_match(ctx(key_match_mode="off", search_mode="rrf")) is None
+    assert launch_key_match(ctx(key_match_mode="always", recipe="fast")) is None
+    assert launch_key_match(ctx("worktree", key_match_mode="always")) is None  # one stem
+    assert calls == []
+    # An RRF pool weighs an added row by its rank whatever the pool holds.
+    rrf = ctx(key_match_mode="gated", search_mode="rrf")
+    task = launch_key_match(rrf)
+    assert task is not None
+    assert await task == [("n", [], True)] and len(calls) == 1  # the keys-only pre-check
+    await _run_key_match_pool(rrf, task)
+    assert len(calls) == 1, "the stage reads again"
+    assert rrf.actual_work["key_match_gate"] == "rrf"
+    assert rrf.actual_work["key_match_precheck_skipped"] == 1
+    assert rrf.actual_work["key_match_added"] == 0
+    always = launch_key_match(ctx(key_match_mode="always", search_mode="semantic"))
+    assert always is not None and await always == [("n", [], True)]
+    # A reranker or the quality recipe reorders the pool whatever it holds.
+    reranked = ctx(key_match_mode="gated", search_mode="semantic")
+    reranked.endpoint = "https://rerank.invalid"
+    for early in (reranked, ctx(key_match_mode="gated", recipe="quality")):
+        task = launch_key_match(early)
+        assert task is not None and await task == [("n", [], True)]
 
 
 async def test_gated_pool_skips_the_read_and_says_so(monkeypatch) -> None:
@@ -506,6 +559,43 @@ async def test_a_key_match_row_carries_its_version(monkeypatch) -> None:
     )
     await _run_key_match_pool(ctx)
     assert [h.version for h in ctx.all_hits] == [9]
+
+
+async def test_a_key_match_row_carries_its_status(monkeypatch) -> None:
+    # an `include_superseded` read serves the row; a handle-only continuation re-checks
+    # the status the hit was served with, so the arm has to keep it
+    import server.core.ch as ch_mod
+
+    row = {"memory_key": "task_worktree", "agent": "a", "user_id": "u", "session_id": "s1"}
+
+    class _CH:
+        async def query_all(self, sql, params=None):
+            if "any_key" in sql:
+                return [{"any_key": 1}]
+            assert "e.status AS status" in sql
+            return [{**row, "version": 2, "status": "superseded"}]
+
+    monkeypatch.setattr(ch_mod, "get_client", lambda: _CH())
+    inp = MemorySearchInput(
+        org="o",
+        namespace="n",
+        agent="a",
+        query="task worktree",
+        key_match_mode="always",
+        include_superseded=True,
+    )
+    ctx = SimpleNamespace(
+        input=inp,
+        all_hits=[],
+        actual_work={},
+        namespaces=["n"],
+        query_vec=[0.1],
+        embedder=SimpleNamespace(model_name="m"),
+        endpoint=None,
+        query_shape="",
+    )
+    await _run_key_match_pool(ctx)
+    assert [h.status for h in ctx.all_hits] == ["superseded"]
 
 
 @pytest.mark.parametrize("shape", ["aggregational", "temporal_diff"])

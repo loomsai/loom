@@ -199,10 +199,7 @@ def test_a_table_defined_in_two_stores_binds_by_the_islands_dialect(
         "scores": [ch, pg],
         "events_core": [("id-ec", "m.0040_create_events_core.up::events_core", "table")],
     }
-    dialects = {
-        "packages.shared.clickhouse.migrations.canonical.0003_scores.up": "clickhouse",
-        "packages.shared.prisma.migrations.20230523_rename.migration": "postgres",
-    }
+    dialects = {"id-ch": {"clickhouse"}, "id-pg": {"postgres"}}
     assert narrow_by_dialect(table, "clickhouse", dialects)["scores"] == [ch]
     assert narrow_by_dialect(table, "postgres", dialects)["scores"] == [pg]
     # a dialect nobody's file speaks, or no dialect at all: the table is untouched
@@ -220,7 +217,7 @@ def test_a_table_defined_in_two_stores_binds_by_the_islands_dialect(
         scopes,
         gate_name_table(table, SQL_LANG),
         rw_kinds=True,
-        scope_dialects=dialects,
+        symbol_dialects=dialects,
     )
     by_stmt = {e.from_qualified_name.split("::")[-1]: e.to_qualified_name for e in edges}
     assert by_stmt["stmt_0001"] == ch[1] and by_stmt["stmt_0002"] == ch[1]

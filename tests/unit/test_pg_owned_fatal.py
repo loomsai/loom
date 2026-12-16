@@ -20,10 +20,10 @@ def test_native_failure_reaches_the_owner_after_cleanup(kind: str, phase: str, t
         import asyncio
         import contextlib
         import sys
-        import time
         from pathlib import Path
         from server.core import pg
         from server.core.schema import pg_migrate
+        from tests.unit.clock_fake import ManualClock, idle_time
 
         kind, phase, path = sys.argv[1:]
         fatal_type = SystemExit if kind == 'SystemExit' else KeyboardInterrupt
@@ -58,18 +58,24 @@ def test_native_failure_reaches_the_owner_after_cleanup(kind: str, phase: str, t
             events.append('work')
             raise original
 
+        # A manual clock that moves only while every task waits: a paused process cannot
+        # spend the cleanup's time before it starts. The migration cases get the 50 ms release
+        # end; the close case, given 1 s, must fail at once.
+        clock = ManualClock()
+        pg.time = pg_migrate.time = clock
+
         async def main():
             pg_migrate._migrate = fail
             pg._RELEASE_TIMEOUT_S = 0.05
-            started = time.monotonic()
+            started = clock()
             try:
                 if phase == 'close':
-                    await pg.close_owned(conn, end=time.monotonic() + 1)
+                    await pg.close_owned(conn, end=clock() + 1)
                 else:
                     await pg_migrate.migrate(Path(path), connect=connect, schema='test')
             except BaseException as error:
                 assert error is original, (type(error).__name__, events)
-                assert time.monotonic() - started < 0.3, events
+                assert clock() - started <= (0 if phase == 'close' else 0.05), events
                 assert 'close' in events, events
                 if phase != 'close':
                     assert 'exit' in events, events
@@ -81,7 +87,11 @@ def test_native_failure_reaches_the_owner_after_cleanup(kind: str, phase: str, t
                 return
             raise AssertionError('native failure was swallowed')
 
-        asyncio.run(main())
+        async def on_clock():
+            with idle_time(asyncio.get_running_loop(), clock):
+                await main()
+
+        asyncio.run(on_clock())
         """
     )
     result = subprocess.run(
@@ -105,12 +115,12 @@ def test_actual_connection_context_keeps_first_failure_and_cleanup_end(
         """
         import asyncio
         import sys
-        import time
         from pathlib import Path
         import asyncpg
         from server.core import pg
         from server.core.schema import pg_migrate
         from server.router import directory
+        from tests.unit.clock_fake import ManualClock, idle_time
 
         context, kind, exit_behavior, path = sys.argv[1:]
         original = {'SystemExit': SystemExit, 'KeyboardInterrupt': KeyboardInterrupt,
@@ -136,6 +146,9 @@ def test_actual_connection_context_keeps_first_failure_and_cleanup_end(
         async def fail(*args):
             raise original
 
+        clock = ManualClock()  # as in the test above
+        pg.time = pg_migrate.time = clock
+
         async def main():
             pg.settings.pg_dsn = "postgresql://unused/test"
             pg._check_deployment = checked
@@ -145,12 +158,12 @@ def test_actual_connection_context_keeps_first_failure_and_cleanup_end(
             pg._RELEASE_TIMEOUT_S = 0.05
             pg_migrate._migrate = fail
             connect = None if context == 'cell' else directory._dedicated
-            started = time.monotonic()
+            started = clock()
             try:
                 await pg_migrate.migrate(Path(path), connect=connect, schema='test')
             except BaseException as error:
                 assert error is original, (type(error).__name__, events)
-                assert time.monotonic() - started < 0.3, events
+                assert clock() - started <= 0.05, events
                 assert events.count('close') == 2, events
                 if exit_behavior == 'stalled':
                     assert 'abort' in events, events
@@ -158,7 +171,10 @@ def test_actual_connection_context_keeps_first_failure_and_cleanup_end(
                 print('first-failure-and-original-end-preserved')
                 return
             raise AssertionError('first migration failure was swallowed')
-        asyncio.run(main())
+        async def on_clock():
+            with idle_time(asyncio.get_running_loop(), clock):
+                await main()
+        asyncio.run(on_clock())
         """
     )
     result = subprocess.run(

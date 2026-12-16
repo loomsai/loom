@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Xunit;
 
 namespace ClickHouse.Loom.Tests;
@@ -50,6 +51,79 @@ public class LoomClientTests
         _stub.Answer(200, """{"found":false}""");
         await Client().GetAsync("k");
         Assert.Null(_stub.Seen.Single().Header("Authorization"));
+        // A token of whitespace alone is no token.
+        await Client(" \n").GetAsync("k");
+        Assert.Null(_stub.Seen[^1].Header("Authorization"));
+        Assert.Equal(2, _stub.Seen.Count);
+    }
+
+    [Fact]
+    public async Task ATokenIsSentWithItsEndsTrimmed()
+    {
+        _stub.Answer(200, """{"found":false}""");
+        await Client("sk-madeup-key\n").GetAsync("k");
+        Assert.Equal("Bearer sk-madeup-key", _stub.Seen[^1].Header("Authorization"));
+        // A copy carries the built client's token.
+        await Client(" \tsk-madeup-key\r\n").WithRun("run-1").GetAsync("k");
+        Assert.Equal("Bearer sk-madeup-key", _stub.Seen[^1].Header("Authorization"));
+        Assert.Equal(2, _stub.Seen.Count);
+    }
+
+    [Fact]
+    public async Task ATokenWithASpaceInsideIsSentAsGiven()
+    {
+        _stub.Answer(200, """{"found":false}""");
+        await Client("word-a word-b").GetAsync("k");
+        Assert.Equal("Bearer word-a word-b", _stub.Seen.Single().Header("Authorization"));
+    }
+
+    [Fact]
+    public async Task ATokenOfEveryPrintableCharacterIsSentAsGiven()
+    {
+        using var server = new RawServer("HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"found\":false}");
+        // U+0021 to U+007E in order, with one space inside: every character the client's rule passes.
+        var visible = string.Concat(Enumerable.Range(0x21, 0x7e - 0x21 + 1).Select(c => (char)c));
+        var token = visible[..47] + " " + visible[47..];
+        Assert.Equal(95, token.Length);
+        // No HttpClient passed in: the request goes through the default handler to a socket.
+        using var client = new LoomClient(
+            new LoomClientOptions { BaseUrl = server.Url, Token = token, Org = "dev", Namespace = "local", Agent = "dotnet-test" });
+
+        Assert.False((await client.GetAsync("k")).Found);
+
+        // The handler writes it whole, on one line.
+        var line = Assert.Single(
+            server.Requests.Single().Split("\r\n"),
+            l => l.StartsWith("Authorization:", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal("Authorization: Bearer " + token, line);
+    }
+
+    private const string TokenRefusal =
+        "Token (or LOOM_API_KEY) must be printable ASCII: it holds a line break or another character a header cannot carry";
+
+    [Theory]
+    [InlineData("sk-made\nup-key")]
+    [InlineData("sk-made\rup-key")]
+    [InlineData("sk-made\0up-key")]
+    [InlineData("sk-made\tup-key")]
+    [InlineData("sk-made\u0001up-key")]
+    [InlineData("sk-made\u007fup-key")]
+    [InlineData("sk-made\u00e9up-key")]
+    [InlineData("sk-made\u20acup-key")]
+    [InlineData("sk-madeup-key\0")]
+    // A byte order mark, which the trim leaves.
+    [InlineData("\ufeffsk-madeup-key")]
+    public void ATokenAHeaderCannotCarryIsRefusedWhenTheClientIsBuilt(string token)
+    {
+        var e = Assert.Throws<ArgumentException>(() => Client(token));
+
+        Assert.Equal("options", e.ParamName);
+        Assert.StartsWith(TokenRefusal, e.Message);
+        Assert.Null(e.InnerException);
+        Assert.Empty(e.Data);
+        // The whole printed exception holds no part of the token.
+        Assert.DoesNotContain("sk-made", e.ToString());
+        Assert.DoesNotContain("up-key", e.ToString());
     }
 
     [Fact]
@@ -69,6 +143,41 @@ public class LoomClientTests
         Assert.False(missing.Found);
         Assert.Null(missing.Value);
         Assert.Null(missing.Version);
+    }
+
+    [Fact]
+    public async Task ClientRaisesWhenCoverageMissing()
+    {
+        // An older build serves today's row and names the field in ignored_args.
+        _stub.Answer(200, """{"found":true,"value":"today's text","ignored_args":["known_as_of"]}""");
+        var at = new DateTimeOffset(2030, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        var e = await Assert.ThrowsAsync<LoomException>(() => Client().GetAsync("seat_pref", at, null));
+        Assert.Equal(LoomClient.PastTimeNotAnswered, e.Code);
+        Assert.Equal("dependency", e.Category);
+        Assert.True(e.Retryable);
+        Assert.Contains("known_as_of", e.Message);
+        Assert.Equal("2030-01-01T00:00:00.000000Z", _stub.Seen[0].Body.GetProperty("known_as_of").GetString());
+        Assert.False(_stub.Seen[0].Body.TryGetProperty("as_of", out _));
+
+        _stub.Answer(200, """{"found":false,"verdict":"no_recorded_assertion","coverage":{"complete":true}}""");
+        var r = await Client().GetAsync("seat_pref", null, at);
+        Assert.False(r.Found);
+        Assert.Equal("no_recorded_assertion", r.Raw.GetProperty("verdict").GetString());
+    }
+
+    [Fact]
+    public async Task OpWithoutCoverageDoesNotRaise()
+    {
+        _stub.Answer(200, """{"found":true}""");
+        Assert.True((await Client().GetAsync("seat_pref")).Found);
+        // An op whose answer has no coverage block keeps its as_of, through the generic call.
+        _stub.Answer(200, """{"results":[]}""");
+        var listed = await Client().CallAsync(
+            "memory.search_trace",
+            new Dictionary<string, object?> { ["query"] = "q", ["as_of"] = "2030-01-01T00:00:00Z" });
+        Assert.Equal(0, listed.GetProperty("results").GetArrayLength());
+        Assert.Equal("/v1/memory.search_trace", new Uri(_stub.Seen[1].Url).AbsolutePath);
+        Assert.Equal("dev", _stub.Seen[1].Body.GetProperty("org").GetString());
     }
 
     [Fact]
@@ -176,6 +285,540 @@ public class LoomClientTests
         Assert.Equal("internal", e.Category);
     }
 
+    private LoomClient ClientWith(ISessionProtectionStore? store) => new(Protection.Options(store), new HttpClient(_stub));
+
+    // `levels` arrays, each the only item of the one above; the deepest holds `innermost`.
+    private static string Arrays(int levels, string innermost = "") =>
+        new string('[', levels) + innermost + new string(']', levels);
+
+    // `levels` objects, each a value of the one above, which opens with `open`; the deepest is `innermost`.
+    private static string Objects(int levels, string open = """{"a":""", string innermost = "{}") =>
+        string.Concat(Enumerable.Repeat(open, levels - 1)) + innermost + new string('}', levels - 1);
+
+    // A memory.get answer whose arrays and objects nest `levels` deep: the answer object, then the value's arrays.
+    private static string AnswerOfArrays(int levels) => """{"found":true,"value":""" + Arrays(levels - 1) + "}";
+
+    // 65 is one level more than System.Text.Json reads by default; 512 is the client's bound.
+    public static TheoryData<int, bool> DepthsWithAndWithoutAStore()
+    {
+        var rows = new TheoryData<int, bool>();
+        foreach (var levels in new[] { 65, 100, 110, 116, 254, 512 })
+        {
+            rows.Add(levels, false);
+            rows.Add(levels, true);
+        }
+        return rows;
+    }
+
+    [Theory]
+    [MemberData(nameof(DepthsWithAndWithoutAStore))]
+    public async Task AnAnswerNestedUpToTheBoundIsReadWithOrWithoutAStore(int levels, bool withStore)
+    {
+        var store = withStore ? new RecordingStore() : null;
+        _stub.Answer(200, AnswerOfArrays(levels));
+        var r = await ClientWith(store).GetAsync("k");
+
+        Assert.True(r.Found);
+        Assert.Equal(Arrays(levels - 1), r.Value!.Value.GetRawText());
+        if (store is not null)
+        {
+            Assert.Equal(0, store.Reads);
+            Assert.Equal(0, store.Marks);
+        }
+    }
+
+    [Fact]
+    public async Task AnAnswerOfObjectsNestedToTheBoundIsRead()
+    {
+        var body = Objects(512);
+        _stub.Answer(200, body);
+        var answer = await Client().CallAsync("memory.list");
+        Assert.Equal(body, answer.GetRawText());
+    }
+
+    [Fact]
+    public async Task EveryCallReadsAnAnswerNestedToTheBound()
+    {
+        var deep = Arrays(511);
+        _stub.Answer(
+            200,
+            """{"found":true,"tombstoned":true,"version":7,"memory_id":"m-1","results":[],"coverage":{},"deep":""" + deep + "}");
+        var client = Client();
+
+        var set = await client.SetAsync("k", "v");
+        Assert.Equal("m-1", set.MemoryId);
+        var got = await client.GetAsync("k");
+        Assert.True(got.Found);
+        var past = await client.GetAsync("k", new DateTimeOffset(2030, 1, 1, 0, 0, 0, TimeSpan.Zero), null);
+        Assert.Equal(7L, past.Version);
+        var searched = await client.SearchAsync("q", 5);
+        Assert.Empty(searched.Hits);
+        var deleted = await client.DeleteAsync("k");
+        Assert.True(deleted.Tombstoned);
+        var called = await client.CallAsync("memory.list");
+        Assert.Equal(7L, called.GetProperty("version").GetInt64());
+
+        Assert.All(
+            new[] { set.Raw, got.Raw, past.Raw, searched.Raw, deleted.Raw, called },
+            raw => Assert.Equal(deep, raw.GetProperty("deep").GetRawText()));
+        Assert.Equal(6, _stub.Seen.Count);
+    }
+
+    [Fact]
+    public async Task AnErrorNestedUpToTheBoundKeepsItsCode()
+    {
+        var at = Arrays(510);
+        _stub.Answer(422, """{"detail":{"code":"VALIDATION_FAILED","message":"m","category":"input","at":""" + at + "}}");
+        var e = await Assert.ThrowsAsync<LoomException>(() => Client().GetAsync("k"));
+
+        Assert.Equal("VALIDATION_FAILED", e.Code);
+        Assert.Equal("m", e.Message);
+        Assert.Equal(at, e.Detail.GetProperty("at").GetRawText());
+    }
+
+    [Theory]
+    [InlineData("arrays")]
+    [InlineData("objects")]
+    public async Task AnAnswerNestedPastTheBoundIsWhatItWas(string shape)
+    {
+        var body = shape == "arrays" ? AnswerOfArrays(513) : Objects(513);
+
+        _stub.Answer(200, body);
+        var refused = await Assert.ThrowsAsync<LoomException>(() => Client().GetAsync("k"));
+        Assert.Equal("BAD_RESPONSE", refused.Code);
+        Assert.Equal("internal", refused.Category);
+        Assert.False(refused.Retryable);
+
+        _stub.Answer(422, body);
+        var failed = await Assert.ThrowsAsync<LoomException>(() => Client().GetAsync("k"));
+        Assert.Equal("", failed.Code);
+        Assert.Equal("input", failed.Category);
+        Assert.Equal(body[..200], failed.Message);
+
+        foreach (var status in new[] { 200, 422 })
+        {
+            var store = new RecordingStore();
+            _stub.Answer(status, body);
+            await Assert.ThrowsAsync<SessionProtectionUnavailableException>(() => ClientWith(store).GetAsync("k"));
+            Assert.Equal(SessionProtectionState.Protected, store.State);
+        }
+    }
+
+    // A read that needed stack in proportion to the answer's depth would end the test process here.
+    [Fact]
+    public async Task TheDeepestAnswerIsReadOnASmallStack()
+    {
+        const string shallow = """{"found":true,"value":[]}""";
+        (string Shape, string Body)[] answers =
+        [
+            // The control: a read that fails here says the stack is too small for a call of any depth.
+            ("shallow", shallow),
+            ("arrays", AnswerOfArrays(512)),
+            ("objects", Objects(512)),
+            // Each object holds a scalar before the object below it.
+            ("objects under a second key", Objects(512, """{"a":0,"b":""")),
+        ];
+        var store = new RecordingStore();
+        (string Name, LoomClient Client)[] clients = [("no store", ClientWith(null)), ("store", ClientWith(store))];
+
+        // Each client's first calls are made here: loading and compiling the path takes stack once.
+        _stub.Answer(200, shallow);
+        foreach (var (_, client) in clients)
+        {
+            Assert.True((await client.GetAsync("k")).Found);
+            Assert.True((await client.CallAsync("memory.list")).GetProperty("found").GetBoolean());
+        }
+
+        var outcomes = new List<string>();
+        var thread = new Thread(
+            () =>
+            {
+                // An exception that left this thread would end the process as a stack overflow does,
+                // so every outcome is kept and asserted after the join.
+                foreach (var (shape, body) in answers)
+                {
+                    _stub.Answer(200, body);
+                    foreach (var (name, client) in clients)
+                    {
+                        outcomes.Add($"{name}, GetAsync, {shape}: " + Outcome(() => client.GetAsync("k"), r => r.Raw, body));
+                        outcomes.Add($"{name}, CallAsync, {shape}: " + Outcome(() => client.CallAsync("memory.list"), r => r, body));
+                    }
+                }
+            },
+            256 * 1024);
+        thread.Start();
+        thread.Join();
+
+        var unread = outcomes.Where(row => !row.EndsWith(": read", StringComparison.Ordinal)).ToList();
+        if (unread.Count > 0)
+        {
+            Assert.Fail(string.Join("\n", unread));
+        }
+        Assert.Equal(answers.Length * clients.Length * 2, outcomes.Count);
+        Assert.Equal(0, store.Marks);
+    }
+
+    // One call made on the calling thread, as a word: "read" when its task was complete when the
+    // call returned and the answer is `body`. Nothing is thrown.
+    private static string Outcome<T>(Func<Task<T>> call, Func<T, JsonElement> raw, string body)
+    {
+        try
+        {
+            var task = call();
+            if (!task.IsCompleted)
+            {
+                return "not complete when the call returned";
+            }
+            return raw(task.GetAwaiter().GetResult()).GetRawText() == body ? "read" : "another answer";
+        }
+        catch (Exception e)
+        {
+            return e is LoomException failed ? $"{e.GetType().Name} {failed.Code}" : e.GetType().Name;
+        }
+    }
+
+    // A type of the caller's: each holds the next in its one property.
+    private sealed record Link
+    {
+        public Link? Next { get; init; }
+    }
+
+    // The kinds of value a caller hands the client. The deepest array or object of each is empty, or holds a null property.
+    private static readonly string[] Shapes = ["element", "node", "list", "dictionary", "record"];
+
+    // The kinds whose deepest array or object holds the number 1.
+    private static readonly string[] ScalarShapes =
+        ["list of 1", "dictionary of 1", "element of arrays of 1", "element of objects of 1"];
+
+    private static JsonElement Element(string text)
+    {
+        using var doc = JsonDocument.Parse(text, new JsonDocumentOptions { MaxDepth = 1_000 });
+        return doc.RootElement.Clone();
+    }
+
+    // A value of one shape whose arrays and objects nest `levels` deep, and the JSON it is sent as.
+    private static (object Value, string Text) Nested(string shape, int levels)
+    {
+        switch (shape)
+        {
+            case "element":
+                return (Element(Arrays(levels)), Arrays(levels));
+            case "node":
+                JsonNode node = new JsonArray();
+                for (var i = 1; i < levels; i++)
+                {
+                    node = new JsonArray(node);
+                }
+                return (node, Arrays(levels));
+            case "list":
+            case "list of 1":
+                var list = shape == "list" ? new List<object?>() : new List<object?> { 1 };
+                for (var i = 1; i < levels; i++)
+                {
+                    list = [list];
+                }
+                return (list, Arrays(levels, shape == "list" ? "" : "1"));
+            case "dictionary":
+            case "dictionary of 1":
+                var dictionary = shape == "dictionary" ? new Dictionary<string, object?>() : new Dictionary<string, object?> { ["a"] = 1 };
+                for (var i = 1; i < levels; i++)
+                {
+                    dictionary = new Dictionary<string, object?> { ["a"] = dictionary };
+                }
+                return (dictionary, Objects(levels, innermost: shape == "dictionary" ? "{}" : """{"a":1}"""));
+            case "record":
+                var link = new Link();
+                for (var i = 1; i < levels; i++)
+                {
+                    link = new Link { Next = link };
+                }
+                return (link, Objects(levels, """{"Next":""", """{"Next":null}"""));
+            case "element of arrays of 1":
+                return (Element(Arrays(levels, "1")), Arrays(levels, "1"));
+            case "element of objects of 1":
+                var objects = Objects(levels, innermost: """{"a":1}""");
+                return (Element(objects), objects);
+            default:
+                throw new ArgumentOutOfRangeException(nameof(shape), shape, "not a shape");
+        }
+    }
+
+    private static TheoryData<string, int> Rows(string[] shapes, params int[] depths)
+    {
+        var rows = new TheoryData<string, int>();
+        foreach (var levels in depths)
+        {
+            foreach (var shape in shapes)
+            {
+                rows.Add(shape, levels);
+            }
+        }
+        return rows;
+    }
+
+    // 65 is one level more than System.Text.Json serializes by default and 256 is the client's bound;
+    // 100, 101 and 253 lie between the two.
+    public static TheoryData<string, int> ValuesNestedUpToTheBound() => Rows(Shapes, 65, 100, 101, 253, 256);
+
+    [Theory]
+    [MemberData(nameof(ValuesNestedUpToTheBound))]
+    public async Task AValueNestedUpToTheBoundIsSent(string shape, int levels)
+    {
+        var (value, text) = Nested(shape, levels);
+        await Client().SetAsync("k", value);
+
+        Assert.Equal(text, _stub.Seen.Single().Body.GetProperty("value").GetRawText());
+    }
+
+    // The serializer counts a scalar inside a list or a dictionary as one level more, and one inside a
+    // JsonElement as none: the client's bound counts arrays and objects alone, whatever the kind of value.
+    public static TheoryData<string, int> ScalarsInsideTheDeepestArrayOrObject() => Rows(ScalarShapes, 64, 65, 256);
+
+    [Theory]
+    [MemberData(nameof(ScalarsInsideTheDeepestArrayOrObject))]
+    public async Task AValueWhoseDeepestArrayOrObjectHoldsAScalarIsSentToTheBound(string shape, int levels)
+    {
+        var (value, text) = Nested(shape, levels);
+        await Client().SetAsync("k", value);
+
+        Assert.Equal(text, _stub.Seen.Single().Body.GetProperty("value").GetRawText());
+    }
+
+    [Fact]
+    public async Task EveryCallSendsAnInputFieldNestedToTheBound()
+    {
+        var (deep, text) = Nested("dictionary of 1", 256);
+        var fields = new Dictionary<string, object?> { ["metadata"] = deep };
+        _stub.Answer(200, """{"found":true,"results":[]}""");
+        var client = Client();
+        var store = new RecordingStore();
+
+        await client.SetAsync("k", "v", fields);
+        await client.GetAsync("k", fields);
+        await client.SearchAsync("q", 5, fields);
+        await client.DeleteAsync("k", fields);
+        await client.CallAsync("memory.list", fields);
+        await client.WithRun("run-1").CallAsync("memory.list", fields);
+        await ClientWith(store).WithAutomaticCapture().SetAsync("k", "v", fields);
+
+        Assert.Equal(7, _stub.Seen.Count);
+        Assert.All(_stub.Seen, s => Assert.Equal(text, s.Body.GetProperty("metadata").GetRawText()));
+        Assert.Equal("run-1", _stub.Seen[5].Header(RunHeader));
+        Assert.Equal(0, store.Marks);
+    }
+
+    [Fact]
+    public async Task AValueTheClientReadIsSentBack()
+    {
+        var value = Arrays(253);
+        _stub.Answer(200, """{"found":true,"value":""" + value + "}");
+        var client = Client();
+
+        var read = await client.GetAsync("k");
+        await client.SetAsync("k", read.Value!.Value);
+
+        Assert.Equal(value, _stub.Seen[1].Body.GetProperty("value").GetRawText());
+    }
+
+    public static TheoryData<string> ArgumentsPastTheBound()
+    {
+        var rows = new TheoryData<string>();
+        foreach (var shape in Shapes.Concat(ScalarShapes).Append("list that holds itself"))
+        {
+            rows.Add(shape);
+        }
+        return rows;
+    }
+
+    [Theory]
+    [MemberData(nameof(ArgumentsPastTheBound))]
+    public async Task AnArgumentPastTheBoundIsRefusedAndNothingIsSent(string shape)
+    {
+        object value;
+        if (shape == "list that holds itself")
+        {
+            var loop = new List<object?>();
+            loop.Add(loop);
+            value = loop;
+        }
+        else
+        {
+            value = Nested(shape, 257).Value;
+        }
+        var fields = new Dictionary<string, object?> { ["metadata"] = value };
+        var clean = new RecordingStore();
+        var marked = new RecordingStore(SessionProtectionState.Protected);
+        LoomClient[] clients =
+        [
+            Client(),
+            ClientWith(clean),
+            ClientWith(clean).WithAutomaticCapture(),
+            ClientWith(marked).WithAutomaticCapture(),
+        ];
+
+        foreach (var client in clients)
+        {
+            Refused("value", await Assert.ThrowsAsync<ArgumentException>(() => client.SetAsync("k", value)));
+            Refused("metadata", await Assert.ThrowsAsync<ArgumentException>(() => client.SetAsync("k", "v", fields)));
+            Refused("metadata", await Assert.ThrowsAsync<ArgumentException>(() => client.GetAsync("k", fields)));
+            Refused("metadata", await Assert.ThrowsAsync<ArgumentException>(() => client.SearchAsync("q", 5, fields)));
+            Refused("metadata", await Assert.ThrowsAsync<ArgumentException>(() => client.DeleteAsync("k", fields)));
+            // CallAsync is not async: it throws from the call, as its null check does.
+            Refused("metadata", Assert.Throws<ArgumentException>(() => { _ = client.CallAsync("memory.list", fields); }));
+        }
+
+        Assert.Empty(_stub.Seen);
+        Assert.All(new[] { clean, marked }, store => Assert.Equal((0, 0), (store.Reads, store.Marks)));
+    }
+
+    // The refusal names the field and the bound, and quotes neither the value nor the serializer's path through it.
+    private static void Refused(string field, ArgumentException e)
+    {
+        Assert.Equal(field, e.ParamName);
+        Assert.Contains("256", e.Message);
+        Assert.DoesNotContain("$", e.Message);
+        Assert.DoesNotContain("Next", e.Message);
+        Assert.IsAssignableFrom<JsonException>(e.InnerException);
+    }
+
+    // The shared op name vectors, the file the other clients read: a name the table marks as sent is posted to
+    // /v1/<op>, and any other name is refused with the vector's text before a request is built. A failure names
+    // the vector, never its op.
+    [Fact]
+    public async Task ACallByNameGivesEachSharedOpNameVectorItsOutcome()
+    {
+        var file = await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "op_name_vectors.json"));
+        using var document = JsonDocument.Parse(file);
+        var vectors = document.RootElement.GetProperty("vectors").EnumerateArray().ToList();
+        var store = new RecordingStore();
+        (string Name, LoomClient Client)[] clients = [("no store", Client()), ("automatic", ClientWith(store).WithAutomaticCapture())];
+        var failures = new List<string>();
+        var sent = 0;
+
+        foreach (var vector in vectors)
+        {
+            var name = vector.GetProperty("name").GetString()!;
+            var op = vector.GetProperty("op").GetString()!;
+            if (vector.GetProperty("sent").GetBoolean())
+            {
+                sent++;
+                await Client().CallAsync(op);
+                if (_stub.Seen[^1].Method != HttpMethod.Post || _stub.Seen[^1].Url != $"http://loom.test/v1/{op}")
+                {
+                    failures.Add($"{name}: went elsewhere");
+                }
+                continue;
+            }
+            var text = vector.GetProperty("text").GetString()!;
+            foreach (var (label, client) in clients)
+            {
+                if (await WrongOpNameRefusalAsync(client, op, text) is { } wrong)
+                {
+                    failures.Add($"{name}, {label}: {wrong}");
+                }
+            }
+        }
+
+        Assert.True(failures.Count == 0, string.Join("\n", failures));
+        // A table without rows of both outcomes would pass the loop.
+        Assert.InRange(sent, 1, vectors.Count - 1);
+        Assert.Equal(sent, _stub.Seen.Count);
+        Assert.Equal((0, 0), (store.Reads, store.Marks));
+    }
+
+    // What is wrong with the refusal of `op`, or null. CallAsync is not async: the refusal leaves the call itself.
+    private async Task<string?> WrongOpNameRefusalAsync(LoomClient client, string op, string text)
+    {
+        var before = _stub.Seen.Count;
+        Task<JsonElement> pending;
+        try
+        {
+            pending = client.CallAsync(op);
+        }
+        catch (ArgumentException e)
+        {
+            if (e.GetType() != typeof(ArgumentException))
+            {
+                return $"threw {e.GetType().Name}";
+            }
+            if (e.ParamName != "op" || e.Message != $"{text} (Parameter 'op')")
+            {
+                return "said another text";
+            }
+            if (e.InnerException is not null)
+            {
+                return "has a cause";
+            }
+            return _stub.Seen.Count == before ? null : "was requested";
+        }
+        try
+        {
+            await pending;
+        }
+        catch (Exception e)
+        {
+            return _stub.Seen.Count == before ? $"failed in its task with {e.GetType().Name}" : "was sent";
+        }
+        return _stub.Seen.Count == before ? "returned a task" : "was sent";
+    }
+
+    // A send that needed more stack than a small thread has would end the test process here.
+    [Fact]
+    public async Task TheDeepestArgumentIsSentOnASmallStack()
+    {
+        const string answer = """{"version":1}""";
+        // The control: a send that fails here says the stack is too small for a call of any depth.
+        var values = new List<(string Shape, object Value, string Text)> { ("shallow", "v", "\"v\"") };
+        foreach (var shape in Shapes)
+        {
+            var (value, text) = Nested(shape, 256);
+            values.Add((shape, value, text));
+        }
+        var store = new RecordingStore();
+        (string Name, LoomClient Client)[] clients = [("no store", ClientWith(null)), ("store", ClientWith(store))];
+
+        // Each client's first calls are made here: loading and compiling the path takes stack once.
+        _stub.Answer(200, answer);
+        foreach (var (_, client) in clients)
+        {
+            Assert.Equal(1L, (await client.SetAsync("k", "v")).Version);
+            Assert.Equal(1L, (await client.CallAsync("memory.set", new Dictionary<string, object?> { ["value"] = "v" })).GetProperty("version").GetInt64());
+        }
+        var before = _stub.Seen.Count;
+
+        var outcomes = new List<string>();
+        var thread = new Thread(
+            () =>
+            {
+                // An exception that left this thread would end the process as a stack overflow does,
+                // so every outcome is kept and asserted after the join.
+                foreach (var (shape, value, _) in values)
+                {
+                    var input = new Dictionary<string, object?> { ["value"] = value };
+                    foreach (var (name, client) in clients)
+                    {
+                        outcomes.Add($"{name}, SetAsync, {shape}: " + Outcome(() => client.SetAsync("k", value), r => r.Raw, answer));
+                        outcomes.Add($"{name}, CallAsync, {shape}: " + Outcome(() => client.CallAsync("memory.set", input), r => r, answer));
+                    }
+                }
+            },
+            256 * 1024);
+        thread.Start();
+        thread.Join();
+
+        var unsent = outcomes.Where(row => !row.EndsWith(": read", StringComparison.Ordinal)).ToList();
+        if (unsent.Count > 0)
+        {
+            Assert.Fail(string.Join("\n", unsent));
+        }
+        Assert.Equal(values.Count * clients.Length * 2, outcomes.Count);
+        // Each value four times: both clients, both calls.
+        Assert.Equal(
+            values.SelectMany(v => Enumerable.Repeat(v.Text, clients.Length * 2)),
+            _stub.Seen.Skip(before).Select(s => s.Body.GetProperty("value").GetRawText()));
+        Assert.Equal(0, store.Marks);
+    }
+
     [Fact(Timeout = 10_000)]
     public async Task ATimeoutIsARetryableDependencyError()
     {
@@ -202,7 +845,7 @@ public class LoomClientTests
     [Fact]
     public async Task AnUnreachableServerIsARetryableDependencyError()
     {
-        var listener = new TcpListener(IPAddress.Loopback, 0);
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
         listener.Stop();
@@ -237,6 +880,80 @@ public class LoomClientTests
         Assert.Throws<ArgumentException>(() => new LoomClient(
             new LoomClientOptions { BaseUrl = "http://loom.test", Org = "o", Namespace = "n", Agent = " " }));
     }
+
+    private const string RunHeader = "X-Loom-Run-Id";
+
+    [Theory]
+    [InlineData(" run-1 ", "run-1")]
+    [InlineData("\trun-1\r\n", "run-1")]
+    [InlineData("run 1 ~ {a=b}", "run 1 ~ {a=b}")]
+    public async Task WithRun_SendsTheRunHeader(string id, string label)
+    {
+        _stub.Answer(200, """{"results":[]}""");
+        await Client().WithRun(id).SearchAsync("which seat?", 5);
+
+        var s = _stub.Seen.Single();
+        Assert.Equal(label, s.Header(RunHeader));
+        // The label is a header only: a body run_id would filter the search.
+        Assert.False(s.Body.TryGetProperty("run_id", out _));
+        Assert.Equal("which seat?", s.Body.GetProperty("query").GetString());
+    }
+
+    [Fact]
+    public async Task WithRun_LeavesTheParentUnlabelled()
+    {
+        _stub.Answer(200, """{"found":false}""");
+        var parent = Client("tok");
+        var bound = parent.WithRun("run-1");
+
+        await bound.GetAsync("k");
+        Assert.Equal("run-1", _stub.Seen[^1].Header(RunHeader));
+        // The bound client keeps the parent's server, token and identity.
+        Assert.Equal("http://loom.test/v1/memory.get", _stub.Seen[^1].Url);
+        Assert.Equal("Bearer tok", _stub.Seen[^1].Header("Authorization"));
+        Assert.Equal("dotnet-test", _stub.Seen[^1].Body.GetProperty("agent").GetString());
+
+        await parent.GetAsync("k");
+        Assert.Null(_stub.Seen[^1].Header(RunHeader));
+        Assert.Equal(2, _stub.Seen.Count);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("rün")]
+    [InlineData("a\nb")]
+    [InlineData("a\tb")]
+    [InlineData("a\u007fb")]
+    [InlineData(null)]
+    public async Task AnUnsendableRunId_SendsNoHeader(string? id)
+    {
+        _stub.Answer(200, """{"found":false}""");
+        // From a labelled client: the id given replaces its label.
+        var r = await Client().WithRun("run-1").WithRun(id).GetAsync("k");
+
+        Assert.False(r.Found);
+        Assert.Null(_stub.Seen.Single().Header(RunHeader));
+    }
+
+    [Fact]
+    public async Task DisposingTheBoundClient_LeavesTheParentUsable()
+    {
+        using var server = new RawServer("HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"found\":false}");
+        // No HttpClient passed in: the parent makes and owns the one both clients send through.
+        using var parent = new LoomClient(
+            new LoomClientOptions { BaseUrl = server.Url, Token = "", Org = "dev", Namespace = "local", Agent = "dotnet-test" });
+
+        using (var bound = parent.WithRun("run-1"))
+        {
+            Assert.False((await bound.GetAsync("k")).Found);
+        }
+        Assert.False((await parent.GetAsync("k")).Found);
+
+        Assert.Equal(2, server.Requests.Count);
+        Assert.Contains("\r\nX-Loom-Run-Id: run-1\r\n", server.Requests[0]);
+        Assert.DoesNotContain("X-Loom-Run-Id", server.Requests[1]);
+    }
 }
 
 /// <summary>Reads LOOM_BASE_URL and LOOM_API_KEY, so it runs alone: environment variables are process-wide.</summary>
@@ -266,6 +983,53 @@ public class FromEnvironmentTests
         Assert.StartsWith("POST /v1/memory.get HTTP/1.1\r\n", request);
         Assert.Contains("\r\nAuthorization: Bearer env-token\r\n", request);
     }
+
+    [Fact]
+    public async Task FromEnvironmentTrimsTheTokenAndRefusesOneAHeaderCannotCarry()
+    {
+        using var server = new RawServer("HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"found\":false}");
+        Environment.SetEnvironmentVariable("LOOM_BASE_URL", server.Url);
+        try
+        {
+            Environment.SetEnvironmentVariable("LOOM_API_KEY", "env-token\n");
+            using (var client = LoomClient.FromEnvironment("dev", "local", "a"))
+            {
+                Assert.False((await client.GetAsync("k")).Found);
+            }
+
+            // The server is still set, so the refusal is the token's and not the missing BaseUrl's.
+            Environment.SetEnvironmentVariable("LOOM_API_KEY", "sk-made\nup-key");
+            var e = Assert.Throws<ArgumentException>(() => LoomClient.FromEnvironment("dev", "local", "a"));
+            Assert.Equal("options", e.ParamName);
+            Assert.StartsWith(
+                "Token (or LOOM_API_KEY) must be printable ASCII: it holds a line break or another character a header cannot carry",
+                e.Message);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("LOOM_BASE_URL", null);
+            Environment.SetEnvironmentVariable("LOOM_API_KEY", null);
+        }
+        Assert.Contains("\r\nAuthorization: Bearer env-token\r\n", server.Requests.Single());
+    }
+
+    [Fact]
+    public async Task AnEmptyTokenOptionDoesNotFallBackToTheVariable()
+    {
+        using var server = new RawServer("HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"found\":false}");
+        Environment.SetEnvironmentVariable("LOOM_API_KEY", "env-token");
+        try
+        {
+            using var client = new LoomClient(
+                new LoomClientOptions { BaseUrl = server.Url, Token = "", Org = "dev", Namespace = "local", Agent = "a" });
+            Assert.False((await client.GetAsync("k")).Found);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("LOOM_API_KEY", null);
+        }
+        Assert.DoesNotContain("authorization", server.Requests.Single(), StringComparison.OrdinalIgnoreCase);
+    }
 }
 
 /// <summary>A transport that records each request and answers with a canned response.</summary>
@@ -290,7 +1054,8 @@ internal sealed class Stub : HttpMessageHandler
             request.RequestUri!.ToString(),
             request.Headers.ToDictionary(h => h.Key, h => string.Join(", ", h.Value), StringComparer.OrdinalIgnoreCase),
             request.Content.Headers.ContentType?.MediaType,
-            JsonDocument.Parse(body).RootElement.Clone()));
+            // A request's arrays and objects nest deeper than the parser reads by default.
+            JsonDocument.Parse(body, new JsonDocumentOptions { MaxDepth = 1_000 }).RootElement.Clone()));
         if (Hang)
         {
             await Task.Delay(Timeout.Infinite, cancellationToken);

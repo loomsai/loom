@@ -36,6 +36,10 @@ _FIELDS = Settings.model_fields
 # own tests (test_identity_mode, test_llm_provider_inference,
 # test_default_namespace*).
 _CROSS_CHECKED = {
+    # 0 or at least 2, so its sweep value 1 is refused (test_pg_connection_budget.py).
+    "workers_child_pg_pool_max_size",
+    # 0 or at least 31, so its sweep value is refused (test_usage_window.py).
+    "retention_memory_usage_events_days",
     # Its sweep value would exceed half the pass deadline (test_conflict_resolver.py).
     "memory_conflict_resolver_burst_seconds",
     # Checked against each other (test_model_calls_switch.py).
@@ -49,6 +53,8 @@ _CROSS_CHECKED = {
     "llm_provider",
     # Names and URLs checked by a model validator (test_rerank_names.py).
     "rerank_endpoints_json",
+    # Refuses the team and second-process settings the sweep sets (test_chdb.py).
+    "storage",
     # URLs checked by a model validator (test_knowledge_extractors.py).
     "document_extractor_url",
     "document_extractors_json",
@@ -103,6 +109,8 @@ _VALID = {
     "cell_router_token": "lcr_" + "0" * 128,
     "router_operator_sha256": "0" * 64,
     "router_operator_token": "lco_" + "0" * 128,
+    "smtp_url": "smtps://mail.example:465",
+    "mail_from": "Loom <loom@mail.example>",
     # The four other code_git_proxy_* settings load only beside it, and the bundle for
     # the proxy's own certificate only beside an https one.
     "code_git_proxy_url": "https://proxy.example:8443",

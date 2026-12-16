@@ -1,0 +1,227 @@
+{
+  "kind": "missing_report",
+  "cases": [
+    {
+      "name": "refund_window",
+      "problem": "Nothing says how long the refund window for annual plans is.",
+      "document": {
+        "source_uri": "kb://billing/refunds.md",
+        "title": "Refunds",
+        "content": "How long is the refund window for annual plans? The refund window for annual plans is thirty days from the day of purchase."
+      },
+      "answerable": true,
+      "scripted": {
+        "answer": "fact",
+        "value": "An annual plan is refunded within thirty days of the day it was bought.",
+        "quotes": [
+          {
+            "passage": 1,
+            "text": "The refund window for annual plans is thirty days from the day of purchase."
+          }
+        ]
+      },
+      "expect": "drafted"
+    },
+    {
+      "name": "on_call_handover",
+      "problem": "I could not find when the on-call handover happens each week.",
+      "document": {
+        "source_uri": "kb://operations/on-call.md",
+        "title": "On-call",
+        "content": "When does the on-call handover happen each week? The on-call handover happens every Monday at ten in the morning."
+      },
+      "answerable": true,
+      "scripted": {
+        "answer": "fact",
+        "value": "The on-call handover is every Monday at ten in the morning.",
+        "quotes": [
+          {
+            "passage": 1,
+            "text": "The on-call handover happens every Monday at ten in the morning."
+          }
+        ]
+      },
+      "expect": "drafted"
+    },
+    {
+      "name": "backup_retention",
+      "problem": "No page says how long database backups are kept.",
+      "document": {
+        "source_uri": "kb://operations/backups.md",
+        "title": "Backups",
+        "content": "How long are database backups kept? Database backups are kept for thirty-five days and then deleted."
+      },
+      "answerable": true,
+      "scripted": {
+        "answer": "fact",
+        "value": "A database backup is kept for thirty-five days.",
+        "quotes": [
+          {
+            "passage": 1,
+            "text": "Database backups are kept for thirty-five days and then deleted."
+          }
+        ]
+      },
+      "expect": "drafted"
+    },
+    {
+      "name": "meal_expense_limit",
+      "problem": "Missing: the meal expense limit for a business trip.",
+      "document": {
+        "source_uri": "kb://finance/expenses.md",
+        "title": "Expenses",
+        "content": "What is the meal expense limit for a business trip? The meal expense limit for a business trip is fifty units of the local currency a day."
+      },
+      "answerable": true,
+      "scripted": {
+        "answer": "fact",
+        "value": "On a business trip, meals are paid back up to fifty units of the local currency a day.",
+        "quotes": [
+          {
+            "passage": 1,
+            "text": "The meal expense limit for a business trip is fifty units of the local currency a day."
+          }
+        ]
+      },
+      "expect": "drafted"
+    },
+    {
+      "name": "release_freeze",
+      "problem": "The knowledge base does not say when the release freeze starts before a public holiday.",
+      "document": {
+        "source_uri": "kb://engineering/releases.md",
+        "title": "Releases",
+        "content": "When does the release freeze start before a public holiday? The release freeze starts three working days before a public holiday."
+      },
+      "answerable": true,
+      "scripted": {
+        "answer": "fact",
+        "value": "Releases stop three working days before a public holiday.",
+        "quotes": [
+          {
+            "passage": 1,
+            "text": "The release freeze starts three working days before a public holiday."
+          }
+        ]
+      },
+      "expect": "drafted"
+    },
+    {
+      "name": "laptop_replacement",
+      "problem": "There is no answer to how often a work laptop is replaced.",
+      "document": {
+        "source_uri": "kb://equipment/laptops.md",
+        "title": "Laptops",
+        "content": "How often is a work laptop replaced? A work laptop is replaced every four years."
+      },
+      "answerable": true,
+      "scripted": {
+        "answer": "fact",
+        "value": "A work laptop is replaced after four years.",
+        "quotes": [
+          {
+            "passage": 1,
+            "text": "A work laptop is replaced every four years."
+          }
+        ]
+      },
+      "expect": "drafted"
+    },
+    {
+      "name": "parking_space",
+      "problem": "Nothing explains how to book a parking space at the office.",
+      "document": {
+        "source_uri": "kb://office/kitchen.md",
+        "title": "Kitchen",
+        "content": "The office kitchen is cleaned on Fridays and the dishwasher runs overnight."
+      },
+      "answerable": false,
+      "scripted": {
+        "answer": "none",
+        "value": "",
+        "quotes": []
+      },
+      "expect": "no_draft"
+    },
+    {
+      "name": "remote_access_client",
+      "problem": "I could not find which remote access client the team uses.",
+      "document": {
+        "source_uri": "kb://planning/quarterly.md",
+        "title": "Quarterly planning",
+        "content": "The quarterly planning meeting is held in the first week of each quarter."
+      },
+      "answerable": false,
+      "scripted": {
+        "answer": "none",
+        "value": "",
+        "quotes": []
+      },
+      "expect": "no_draft"
+    },
+    {
+      "name": "priority_one_response",
+      "problem": "No page gives the response time promised for a priority one ticket.",
+      "document": {
+        "source_uri": "kb://support/hours.md",
+        "title": "Support hours",
+        "content": "The support desk is staffed from eight to six on working days."
+      },
+      "answerable": false,
+      "scripted": {
+        "answer": "none",
+        "value": "",
+        "quotes": []
+      },
+      "expect": "no_draft"
+    },
+    {
+      "name": "travel_approval",
+      "problem": "Missing: who approves a trip to another country.",
+      "document": {
+        "source_uri": "kb://travel/booking.md",
+        "title": "Booking travel",
+        "content": "Train tickets are booked through the travel desk two weeks ahead."
+      },
+      "answerable": false,
+      "scripted": {
+        "answer": "none",
+        "value": "",
+        "quotes": []
+      },
+      "expect": "no_draft"
+    },
+    {
+      "name": "fire_alarm_test",
+      "problem": "How often the fire alarm is tested is written nowhere.",
+      "document": {
+        "source_uri": "kb://office/wardens.md",
+        "title": "Fire wardens",
+        "content": "Fire wardens are listed on the notice board on each floor."
+      },
+      "answerable": false,
+      "scripted": {
+        "answer": "none",
+        "value": "",
+        "quotes": []
+      },
+      "expect": "no_draft"
+    },
+    {
+      "name": "data_region",
+      "problem": "There is no statement of which region customer data is stored in.",
+      "document": {
+        "source_uri": "kb://finance/invoices.md",
+        "title": "Invoices",
+        "content": "Customer invoices are sent on the first working day of the month."
+      },
+      "answerable": false,
+      "scripted": {
+        "answer": "none",
+        "value": "",
+        "quotes": []
+      },
+      "expect": "no_draft"
+    }
+  ]
+}

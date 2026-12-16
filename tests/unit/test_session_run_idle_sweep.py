@@ -113,20 +113,42 @@ async def test_a_pass_closes_a_few_runs_at_a_time(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 async def test_the_worker_pass_closes_with_the_idle_window(monkeypatch) -> None:
-    """The `mcp_session_run_sweep` worker's pass reads the window from settings."""
+    """The `mcp_session_run_sweep` worker's pass reads both legs' windows from settings."""
     from server.settings import settings
     from server.tasks.workers import session_run_sweep
 
-    windows: list[int] = []
+    windows: list[tuple[int, int]] = []
 
-    async def close(idle_seconds: int) -> int:
-        windows.append(idle_seconds)
-        return 2
+    async def close(session_idle_seconds: int, client_idle_seconds: int) -> tuple[int, int]:
+        windows.append((session_idle_seconds, client_idle_seconds))
+        return 2, 3
 
     monkeypatch.setattr(settings, "mcp_session_run_idle_seconds", 900)
-    monkeypatch.setattr(run_handlers, "close_idle_session_runs", close)
-    assert await session_run_sweep.run_pass() == 2
-    assert windows == [900]
+    monkeypatch.setattr(settings, "run_idle_close_seconds", 7200)
+    monkeypatch.setattr(run_handlers, "close_idle_runs", close)
+    assert await session_run_sweep.run_pass() == 5
+    assert windows == [(900, 7200)]
+
+
+@pytest.mark.asyncio
+async def test_both_legs_of_a_pass_share_one_deadline(monkeypatch) -> None:
+    """A first leg that spends the pass's time leaves the second no close to start."""
+    ledger = _ledger(monkeypatch, "slow")
+    picked = [{"org": "o", "namespace": "n", "run_id": "c", "version": 1}]
+
+    async def slow_complete(ch: Any, inp: Any, existing: Any, **_: Any) -> None:
+        await asyncio.sleep(0.2)
+        ledger.completes.append(inp)
+
+    # The client run's close would succeed: only the deadline keeps it from counting.
+    client_close = AsyncMock(return_value=True)
+    monkeypatch.setattr(run_handlers, "_complete", slow_complete)
+    monkeypatch.setattr(run_handlers, "_complete_idle_client_run", client_close)
+    monkeypatch.setattr(run_handlers, "IDLE_CLOSE_BUDGET_S", 0.1)
+    monkeypatch.setattr(run_handlers.runs_store, "idle_client_runs", AsyncMock(return_value=picked))
+    assert await run_handlers.close_idle_runs(1800, 14400) == (1, 0)
+    assert [c.run_id for c in ledger.completes] == ["slow"]
+    client_close.assert_not_awaited()
 
 
 def test_the_pass_deadline_leaves_room_for_the_close_budget() -> None:

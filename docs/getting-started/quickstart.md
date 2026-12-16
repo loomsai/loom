@@ -1,48 +1,36 @@
+---
+seo:
+  description: Install Loom and verify it by saving and recalling a memory over HTTP, Python, or MCP.
+---
+
 # Quickstart
 
-This page boots Loom on a laptop and saves a first memory over HTTP, Python and MCP. It
-needs no API key and no account. A fresh install of the released stack embeds with a small
-local model the image carries, so search returns meaningful hits with no network (an
-upgraded one keeps the embedder its `.env` names). Its fake LLM returns deterministic
-output for development and tests. Configure a real LLM for meaningful extraction and
-grounded `memory.ask` answers. A checkout's `.env` uses fake providers for both.
+Install Loom with Docker, then save and recall your first memory. A local installation
+listens on localhost and works without an API key.
 
-**The stock Docker installation is single-user:** no login, localhost-only access and
-a default `dev/local` namespace. One person can connect multiple agents without enabling
-multi-user mode. **Team deployments are also supported in OSS**, with authenticated
-accounts and namespace access controls; [start in multi-user mode](#start-in-multi-user-mode)
-or follow [Deployment → Identity modes](../operations/deployment.md#identity-modes).
-Both modes support the same Loom features; real LLMs and embeddings need provider
-configuration in either mode.
+[Install locally](#fast-path-released-image-no-clone) ·
+[Set up a shared instance](#start-in-multi-user-mode) ·
+[Try in Codespaces](#try-it-in-github-codespaces)
 
 ## Prerequisites
 
-| Need                           | For                                                                      |
-| ------------------------------ | ------------------------------------------------------------------------ |
-| Docker with the compose plugin | The stack: ClickHouse and the Loom server.                               |
-| Python 3.12 or newer           | Contributor-only `loom` CLI. The SDK supports 3.11+.                     |
-| Node.js 20 or newer            | The TypeScript SDK (optional).                                           |
-| Free port `7777`               | Loom. Checkout development also exposes ClickHouse on `8123` and `9000`. |
-| `jq`                           | Reading the `curl` output in step 4 (optional).                          |
+- Docker Desktop or Docker Engine with Compose 2.20 or later.
+- Port `7777` free for Loom.
+- On Windows, a WSL 2 terminal configured to run Docker.
 
 ## 1. Boot the stack
 
 ### Fast path: released image, no clone
 
-Prerequisite: Docker Desktop or Docker Engine with Compose 2.20 or later. On Windows, run
-the command in a WSL 2 terminal where `docker` works: Docker Desktop with its WSL
-integration turned on for that distribution, or Docker Engine installed in it. The
-installer is a POSIX shell script.
+Run the installer from a directory only you can write to.
 
 ```bash
 curl -fsSL https://github.com/ClickHouse/loom/releases/latest/download/install.sh -o loom-install.sh && sh loom-install.sh && rm loom-install.sh
 ```
 
-The command saves the installer in the current directory and then runs that file, so run
-it from your home directory, or another directory only you can write to: in a shared one,
-someone else can replace `loom-install.sh`, or point it at another file, before it runs. A
-failed download stops with curl's error and a non-zero exit; after a failed install, fix
-what it reports and run the whole command again. The installer downloads
+The command saves and runs `loom-install.sh` in your current directory. In a shared
+directory, another user could replace the file before it runs. If the installer fails,
+fix the error it reports and run the command again. The installer downloads
 `loom-stack.tar.gz` from the latest GitHub Release, verifies its SHA-256, installs the
 Compose and ClickHouse configuration under `~/.loom`, pulls the matching
 `ghcr.io/clickhouse/loom:X.Y.Z` and `ghcr.io/clickhouse/loom-extractor:X.Y.Z` (the
@@ -52,7 +40,8 @@ server root; no Python or Node installation is needed. Python, TypeScript and Go
 indexers are included and enabled, and so is the C++ one (`scip-clang`) on `amd64`. A
 repository indexed with the TypeScript indexer gets its dependencies installed
 automatically. Both images support Linux `amd64` and `arm64`, including Docker Desktop
-on Apple Silicon.
+on Apple Silicon. Use `jq` if you want to format the example HTTP responses below.
+The Python SDK supports Python 3.11 or newer, and the TypeScript SDK needs Node.js 22.13.0 or later.
 
 Once Loom answers, the installer:
 
@@ -63,7 +52,9 @@ Once Loom answers, the installer:
 2. **Learns whether sign-in is on.** With sign-in on, it connects no agent and says where
    tokens come from.
 3. **Offers to connect your coding agents.** On a terminal it asks, for each one it finds:
-   Claude Code and Codex through their plugins, VS Code through `code --add-mcp`.
+   Claude Code and Codex through their plugins, and the VS Code editor profile through
+   `code --add-mcp` (for the Copilot harness, check for the forwarded entry or add one:
+   [VS Code setup](../features/integrations/vscode.md#check-for-an-existing-entry)).
    `LOOM_CONNECT` answers instead, for a run without a terminal too, and only the clients
    it names are looked at: a comma list of `claude-code`, `codex` and `vscode`, `all`, or
    `none` alone; any other value stops the install. Without a terminal and without
@@ -300,24 +291,54 @@ enter their API keys, then click **Test & apply**. One OpenAI API key can serve 
 LLM and embeddings. No Docker restart is needed; embedding changes trigger a verified
 rebuild, with progress and retry shown in the dashboard.
 
-For environment-based deployment instead, replace the provider lines in `~/.loom/.env`
-(released stack) or `.env` (checkout). Setting `OPENAI_API_KEY` alone changes nothing:
-the stock provider lines name their providers explicitly. Moving off the local or fake
-embedder re-embeds what is stored.
+If you saved or reset a setup in **Models & keys**, change the embedder there.
+[Environment changes on one server](./models-and-keys.md#environment-changes-on-one-server)
+covers recovery if a later edit prevents startup.
 
-```bash
+To use the environment on one server, replace the provider lines in `~/.loom/.env`
+(released stack) or `.env` (checkout). A key alone leaves the stock providers in use.
+Keep `LOOM_JWT_SECRET` and the existing `LOOM_EMBEDDING_DIM` (384 on the released
+stack, 3072 in a checkout). The model below accepts both widths. To change width
+when local MergeTree tables already hold vectors, use **Settings → Models & keys**
+to [rebuild the tables](./models-and-keys.md).
+
+```dotenv
+LOOM_EMBEDDING_PROVIDER=openai
 LOOM_EMBEDDING_MODEL=text-embedding-3-large
-LOOM_EMBEDDING_DIM=3072
 LOOM_LLM_PROVIDER=openai
 LOOM_LLM_MODEL=gpt-6-luna
 OPENAI_API_KEY=sk-...
 ```
 
-For Claude, OpenAI, hosted embeddings, subscription-only clients and deployments with
-one LLM provider, follow [Configure models and API keys](./models-and-keys.md).
-Only after editing the released stack's `.env`, apply it with
-`docker compose --project-directory "$HOME/.loom" up -d --force-recreate loom`;
-a plain restart does not reload the container's environment. Advanced settings are in
+Run the block for your stack. The first command recreates the running server to
+load `.env`. Stop there if you only changed the LLM or rotated a working API key.
+
+Check [the health report](#check-the-stack) after an embedding change. Run
+`loom deployment publish --yes` only if `config_drift` lists just the changes you
+intended. It publishes the container's settings and lets the server take the
+workers lease. Skip publication if there is no drift.
+
+Once the server is ready, run `loom reembed` to rebuild stored memory vectors.
+This also applies if adding a missing key switched the server from the fake
+embedder to the configured model without drift. Rebuilding can incur provider charges.
+
+```bash
+# Released stack
+docker compose --project-directory "$HOME/.loom" up -d --no-deps --force-recreate loom
+docker compose --project-directory "$HOME/.loom" exec loom loom deployment publish --yes
+docker compose --project-directory "$HOME/.loom" exec loom loom reembed
+```
+
+```bash
+# Checkout, from the repository root
+docker compose --env-file .env -f compose.yaml -f dev/docker-compose.dev.yml --profile bundled up -d --no-deps --force-recreate loom
+docker compose --env-file .env -f compose.yaml -f dev/docker-compose.dev.yml exec loom loom deployment publish --yes
+docker compose --env-file .env -f compose.yaml -f dev/docker-compose.dev.yml exec loom loom reembed
+```
+
+[Configure models and API keys](./models-and-keys.md) covers other providers and
+[how to check drift and rebuild other indexes](./models-and-keys.md#apply-changes-and-check-the-result).
+Advanced settings are in
 [Deployment → Providers](../operations/deployment.md#providers).
 
 ### Check the stack
@@ -484,8 +505,20 @@ Where the SDK finds its server and credential is in
 The TypeScript SDK installs with `npm install @clickhouse/loom`
 ([from a clone](../reference/typescript-sdk.md#install)).
 
+From your application's directory, install the Rust SDK from crates.io:
+
+```bash
+cargo add clickhouse-loom
+```
+
+To install from source, clone this repository and run
+`cargo add clickhouse-loom --path ../loom/sdk/rust`, adjusting the path to your
+clone. Installation and client configuration are in the
+[Rust SDK installation](../reference/rust-sdk.md#install).
+
 The client surfaces are in the [Python SDK](../reference/python-sdk.md) and
-[TypeScript SDK](../reference/typescript-sdk.md) references.
+[TypeScript SDK](../reference/typescript-sdk.md) references, and the
+[Rust SDK](../reference/rust-sdk.md) reference.
 
 ## 6. First memory from a coding agent
 
@@ -496,7 +529,8 @@ capture at the end) and skills on top of the MCP tools:
 
 ```bash
 claude plugin marketplace add ClickHouse/loom
-claude plugin install loom@loom
+claude plugin marketplace update loom
+claude plugin install clickhouse-loom@loom
 ```
 
 On a single-user server on this machine, keep the default server URL and leave the token
@@ -527,8 +561,10 @@ with the token in it. Then:
    before running the dialog's command, which refuses a name that exists.
 
 `loom install --client <name>` writes the MCP entry for Claude Desktop, Claude Code,
-Codex, Cursor, VS Code, Cline, Windsurf, Zed, Gemini CLI and OpenCode; with no flag it wires every client it
-finds. [Connect a coding agent](connect-a-coding-agent.md) covers Codex and Cursor.
+Codex, Cursor, the VS Code editor profile, Cline, Windsurf, Zed, Gemini CLI, OpenCode and
+Kiro; with no flag it configures every client it finds. For the Copilot harness, first
+[check for an existing entry](../features/integrations/vscode.md#check-for-an-existing-entry).
+[Connect a coding agent](connect-a-coding-agent.md) covers Codex and Cursor.
 
 Start a new session and say _"Remember that I never deploy on Friday."_ The agent calls
 `loom_memory_set`. In a fresh session, ask _"When can I deploy?"_ The agent calls
@@ -622,7 +658,7 @@ the answer and the chunks it cited. With the fake LLM it prints the top
 | Symptom                                                                       | Cause and fix                                                                                                                                                                                                                                                                |
 | ----------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `set_from_messages` writes no facts                                           | An empty result can be valid when the text contains nothing memorable. Check the provider configuration in [Models and keys](./models-and-keys.md); meaningful extraction needs a real LLM.                                                                                  |
-| Search results look arbitrary                                                 | The embedder is a fake one (`fake-ngram-*` in `.env`). Switch it as [Models and keys](./models-and-keys.md) says, which re-embeds what is stored. Do not delete your volumes to change models.                                                                               |
+| Search results look arbitrary                                                 | The embedder is a fake one (`fake-ngram-*` in `.env`). Follow [Models and keys](./models-and-keys.md#apply-changes-and-check-the-result) to switch models and rebuild the indexes. Do not delete your volumes to change models.                                              |
 | 401 `AUTH_INVALID` after turning auth on                                      | No token, or one signed with another `LOOM_JWT_SECRET`. Re-mint with the Compose command in [Get a token](#3-get-a-token).                                                                                                                                                   |
 | The dashboard returns 503                                                     | The server runs from source (`make server`) without a built frontend. Run `make frontend-build`.                                                                                                                                                                             |
 | Released stack does not become healthy                                        | Run `docker compose --project-directory "$HOME/.loom" logs --tail 100 loom clickhouse`. See [Troubleshooting](../operations/troubleshooting.md).                                                                                                                             |

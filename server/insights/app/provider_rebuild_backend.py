@@ -5,6 +5,8 @@ from dataclasses import replace
 from uuid import UUID
 
 from server.core.repo_base import _CHClient
+from server.core.vectors.index import state as index_state
+from server.core.vectors.index.domain import RESET_REEMBED
 from server.embedding.embedder import Embedder
 from server.insights.app.provider_rebuild_batch import PASSAGE_TABLES, TEXT_COLUMNS
 from server.insights.app.provider_rebuild_page import rebuild_snapshot_page
@@ -14,12 +16,16 @@ from server.insights.domain.provider_rebuild_manifest import RebuildManifest, Re
 from server.insights.domain.provider_views import RebuildView
 from server.insights.store.provider_cache import verify_staged_cache
 from server.insights.store.provider_cleanup import cleanup_rebuild_copies
+from server.insights.store.provider_index import reset_derived_index
 from server.insights.store.provider_prefix import verify_staged_prefixes
 from server.insights.store.provider_prepared import prepare_live_table
-from server.insights.store.provider_publish import publish_prepared_table
-from server.insights.store.provider_staging import SourceSchema, StagingNames
+from server.insights.store.provider_publish import publication_started, publish_prepared_table
+from server.insights.store.provider_staging import SourceSchema, StagingNames, source_schema
 from server.insights.store.provider_verify import verify_reembedded_target
-from server.insights.store.provider_views import rebind_rebuild_views
+from server.insights.store.provider_views import capture_rebuild_views, rebind_rebuild_views
+from server.memory.domain.vector_index import INDEX_SPECS
+
+_INDEX_RESET_ACTOR = "process:embedding-rebuild"
 
 
 def _schema(table: RebuildTablePlan) -> SourceSchema:
@@ -138,6 +144,7 @@ class ClickHouseRebuildBackend:
     async def publish(self, config_id: UUID, manifest: RebuildManifest) -> None:
         self._require_job(config_id, manifest)
         manifest.require_prepared()
+        await self._require_unchanged_live(config_id, manifest)
         for table in manifest.tables:
             assert table.prepared_uuid is not None
             await publish_prepared_table(
@@ -146,7 +153,36 @@ class ClickHouseRebuildBackend:
                 table.prepared_uuid,
                 ch=self.ch,
             )
+        await reset_derived_index(self.target.dim, ch=self.ch)
+        # After the table is emptied: every index is built again from the new vectors,
+        # and a build that overlapped the publication names an older request.
+        for spec in INDEX_SPECS:
+            await index_state.request_reset_every_index(
+                spec, RESET_REEMBED, actor=_INDEX_RESET_ACTOR, ch=self.ch
+            )
         await rebind_rebuild_views(self.views, ch=self.ch)
+
+    async def _require_unchanged_live(self, config_id: UUID, manifest: RebuildManifest) -> None:
+        """Refuse publication when a live table's schema or the live views differ from
+        what this rebuild recorded, as after a migration run while it sat failed at
+        publish: verification checked the schemas once, and rebinding the frozen view
+        plan would undo the migration, or refuse once every table was renamed. Checked
+        only before the first rename, while the views still read the live tables, so a
+        refusal leaves the change discardable."""
+        first = manifest.tables[0]
+        assert first.prepared_uuid is not None  # require_prepared establishes this.
+        names = StagingNames(config_id, first.table)
+        if await publication_started(names, first.source_uuid, first.prepared_uuid, ch=self.ch):
+            return
+        for table in manifest.tables:
+            live_schema = await source_schema(StagingNames(config_id, table.table), ch=self.ch)
+            if live_schema != _schema(table):
+                raise ValueError("Live schema changed since this rebuild verified it")
+        live = await capture_rebuild_views(ch=self.ch)
+        if {(v.name, v.original, v.ddl) for v in live} != {
+            (v.name, v.original, v.ddl) for v in self.views
+        }:
+            raise ValueError("Materialized views changed since this rebuild froze its plan")
 
     async def cleanup(self, config_id: UUID, manifest: RebuildManifest) -> None:
         self._require_job(config_id, manifest)

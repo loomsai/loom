@@ -1,0 +1,27 @@
+{
+  "case": "A quote must be 12 to 120 characters, and a reason must not be blank; a long reason is cut, not left out.",
+  "new_rows": [
+    {"label": "N1", "key": "cache_misses_full", "value": "The cache misses one request in ten when the pool is full and the queue is draining and the index is still loading lazily, which we measured twice.", "tags": ["source_role:user"]}
+  ],
+  "candidates": [
+    {"label": "S1", "key": "hyp:cache-never-misses", "value": "The cache never misses under load.", "kind": "hypothesis", "status": "open"}
+  ],
+  "reply": {
+    "kinds": [
+      {"row": "N1", "kind": "experiment", "status": "done", "reason": "   "}
+    ],
+    "links": [
+      {"from": "N1", "to": "S1", "quote": "The cache misses one request in ten when the pool is full and the queue is draining and the index is still loading lazily", "reason": "Misses under load.", "relation": "refutes"},
+      {"from": "N1", "to": "S1", "quote": "  ", "reason": "Misses under load.", "relation": "refutes"},
+      {"from": "N1", "to": "S1", "quote": "the cache", "reason": "Misses under load.", "relation": "refutes"},
+      {"from": "N1", "to": "S1", "quote": "misses one request in ten", "reason": " \n ", "relation": "refutes"},
+      {"from": "N1", "to": "S1", "quote": "misses one request in ten", "reason": "Misses Misses Misses Misses Misses Misses Misses Misses Misses Misses Misses Misses Misses Misses Misses Misses Misses Misses Misses Misses Misses Misses Misses Misses Misses Misses Misses Misses Misses Misses Misses Misses Misses Misses Misses Misses Misses Misses Misses Misses ", "relation": "refutes"}
+    ]
+  },
+  "expect": {
+    "kept": [
+      {"type": "link", "memory": "N1", "target": "S1", "from": "N1", "to": "S1", "relation": "refutes", "kind": "", "status": "", "said_by": "user"}
+    ],
+    "drops": {"no_reason": 2, "quote": 3}
+  }
+}

@@ -14,7 +14,6 @@
 //   expanded a window over the page from EXPAND_MIN px, anchored at the right; modal. It
 //            changes neither the address nor the history, and a reload never restores it.
 import { create } from "zustand";
-import { isAuthDisabled } from "../api";
 import { INDEX_KEY, PANEL_KEY } from "./assistantStorage";
 import { patchEntry } from "./place";
 import { pathnameView, sheetEntry, urlParam, useStore, type View } from "./state";
@@ -85,18 +84,24 @@ export interface DockState {
 }
 
 /** Whether this deployment's chat is off (the server's boot snippet): the panel is its
- *  starters, Loom's own reads, and nothing asks a model. A missing flag reads as on. */
+ *  starters, Loom's own reads, and nothing asks the chat's model; the tune card's entity
+ *  type drafts, which an admin turns on, still call the namespace's extraction model. A
+ *  missing flag reads as on. */
 export function chatOff(): boolean {
   return window.__LOOM_ASSISTANT === false;
 }
 
-// Chat off and auth off are known from the first paint (chat off wins); the token's claims
-// are read when the panel's behaviour loads, and the rest when it opens.
-const seed: AssistantReason | null = chatOff()
-  ? { kind: "not_configured" }
-  : isAuthDisabled()
-    ? { kind: "auth_off" }
-    : null;
+/** A reason, or a readiness check, that the assistant cannot answer while its
+ *  configuration fails or its token state is out of date. The open panel reads readiness
+ *  again until it clears; the header search keeps its answer card. Here, not beside
+ *  AssistantReason (./assistantLayout.ts), because the header's placeholder asks it from
+ *  the shell. */
+export const settingUp = (k?: AssistantReason["kind"] | "ready"): k is "failing" | "token_state" =>
+  k === "failing" || k === "token_state";
+
+// Chat off is known from the first paint; the token's claims are read when the panel's
+// behaviour loads, and the rest when it opens.
+const seed: AssistantReason | null = chatOff() ? { kind: "not_configured" } : null;
 
 export const useDock = create<DockState>(() => ({
   open: false,
@@ -110,7 +115,7 @@ export const useDock = create<DockState>(() => ({
   unread: false,
   draft: "",
   reason: seed,
-  reasonShort: seed ? (seed.kind === "auth_off" ? "needs auth on" : "chat not set up") : "",
+  reasonShort: seed ? "chat not set up" : "",
   focusField: false,
   item: null,
   pageOff: false,

@@ -19,6 +19,7 @@ vi.mock("../api", async (importOriginal) => {
       return { runs, total: runs.length, paged: true };
     },
     getRun: vi.fn(async () => ({ found: false, run: null })),
+    getRunReliance: vi.fn(async () => ({ found: true, items: [], truncated: false })),
     listMine: vi.fn(async () => []),
     isAuthDisabled: () => false,
   };
@@ -75,6 +76,7 @@ async function focusFor(el: HTMLElement) {
 
 describe("Runs table", () => {
   beforeEach(() => {
+    window.history.replaceState(null, "", "/runs?runs_tab=history");
     useStore.setState({
       authed: true,
       identity: { org: "dev", namespace: "ns", agent: "loom-ui" },

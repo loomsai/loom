@@ -26,7 +26,7 @@ class AdminRoutes:
         self._agent = agent
 
     async def audit_summary(self, body: dict[str, Any] | None = None) -> Any:
-        """`POST /v1/admin/audit.summary` (platform_admin). Aggregate audit_log by event_type in a window."""
+        """`POST /v1/admin/audit.summary` (platform_admin). Aggregate audit_log by event_type in a window, over the orgs the caller may read."""
         return await self._agent.transport.request_json(
             "POST", "/v1/admin/audit.summary", json=body or {}
         )
@@ -62,9 +62,87 @@ class AdminRoutes:
         )
 
     async def budget_violations(self, body: dict[str, Any] | None = None) -> Any:
-        """`POST /v1/admin/budget.violations` (platform_admin). Aggregate recent `budget.violated` events (loom.events) for ops alerting."""
+        """`POST /v1/admin/budget.violations` (platform_admin). Aggregate recent `budget.violated` events (loom.events): a sampled per-namespace drill-down of the requests over their latency budget."""
         return await self._agent.transport.request_json(
             "POST", "/v1/admin/budget.violations", json=body or {}
+        )
+
+    async def cell_blacklist_global_add(self, body: dict[str, Any] | None = None) -> Any:
+        """`POST /v1/admin/cell.blacklist_global_add` (platform_admin automation bot). Add one exact global blacklist pattern with the verified bot as its author."""
+        return await self._agent.transport.request_json(
+            "POST", "/v1/admin/cell.blacklist_global_add", json=body or {}
+        )
+
+    async def cell_blacklist_global_list(self, body: dict[str, Any] | None = None) -> Any:
+        """`POST /v1/admin/cell.blacklist_global_list` (platform_admin automation bot). List exact-global blacklist rows and report whether more rows exist."""
+        return await self._agent.transport.request_json(
+            "POST", "/v1/admin/cell.blacklist_global_list", json=body or {}
+        )
+
+    async def cell_bot_identity(self, body: dict[str, Any] | None = None) -> Any:
+        """`POST /v1/admin/cell.bot_identity` (platform_admin bot). Report the calling bot's fresh public identity; it grants no automation purpose."""
+        return await self._agent.transport.request_json(
+            "POST", "/v1/admin/cell.bot_identity", json=body or {}
+        )
+
+    async def cell_budget_set(self, body: dict[str, Any] | None = None) -> Any:
+        """`POST /v1/admin/cell.budget_set` (platform_admin automation bot). Change one latency budget through this verified cell's ordinary budget owner."""
+        return await self._agent.transport.request_json(
+            "POST", "/v1/admin/cell.budget_set", json=body or {}
+        )
+
+    async def cell_capabilities(self, body: dict[str, Any] | None = None) -> Any:
+        """`POST /v1/admin/cell.capabilities` (platform_admin automation bot). Report this verified cell's supported administration actions and fixed limits."""
+        return await self._agent.transport.request_json(
+            "POST", "/v1/admin/cell.capabilities", json=body or {}
+        )
+
+    async def cell_ratelimit_namespace_set(self, body: dict[str, Any] | None = None) -> Any:
+        """`POST /v1/admin/cell.ratelimit_namespace_set` (platform_admin automation bot). Change a namespace-label rate override through the cell's ordinary limiter."""
+        return await self._agent.transport.request_json(
+            "POST", "/v1/admin/cell.ratelimit_namespace_set", json=body or {}
+        )
+
+    async def cell_settings_history(self, body: dict[str, Any] | None = None) -> Any:
+        """`POST /v1/admin/cell.settings_history` (platform_admin automation bot). Read the newest changes of one live setting in this verified cell."""
+        return await self._agent.transport.request_json(
+            "POST", "/v1/admin/cell.settings_history", json=body or {}
+        )
+
+    async def cell_settings_list(self, body: dict[str, Any] | None = None) -> Any:
+        """`POST /v1/admin/cell.settings_list` (platform_admin automation bot). List non-secret settings after fresh cell and automation authorization."""
+        return await self._agent.transport.request_json(
+            "POST", "/v1/admin/cell.settings_list", json=body or {}
+        )
+
+    async def cell_settings_set(self, body: dict[str, Any] | None = None) -> Any:
+        """`POST /v1/admin/cell.settings_set` (platform_admin automation bot). Change one live setting and confirm its completed cell administration audits."""
+        return await self._agent.transport.request_json(
+            "POST", "/v1/admin/cell.settings_set", json=body or {}
+        )
+
+    async def cell_signing_keys_list(self, body: dict[str, Any] | None = None) -> Any:
+        """`POST /v1/admin/cell.signing_keys_list` (platform_admin automation bot). List public signing-key metadata after fresh cell and automation authorization."""
+        return await self._agent.transport.request_json(
+            "POST", "/v1/admin/cell.signing_keys_list", json=body or {}
+        )
+
+    async def cell_signing_keys_retire(self, body: dict[str, Any] | None = None) -> Any:
+        """`POST /v1/admin/cell.signing_keys_retire` (platform_admin automation bot). Retire one signing key through this verified cell's ordinary retirement checks."""
+        return await self._agent.transport.request_json(
+            "POST", "/v1/admin/cell.signing_keys_retire", json=body or {}
+        )
+
+    async def cell_signing_keys_rotate(self, body: dict[str, Any] | None = None) -> Any:
+        """`POST /v1/admin/cell.signing_keys_rotate` (platform_admin automation bot). Rotate a signing key through the ordinary cell owner and return public metadata."""
+        return await self._agent.transport.request_json(
+            "POST", "/v1/admin/cell.signing_keys_rotate", json=body or {}
+        )
+
+    async def cell_subject_revoke(self, body: dict[str, Any] | None = None) -> Any:
+        """`POST /v1/admin/cell.subject_revoke` (platform_admin automation bot). Revoke one exact global subject through the ordinary subject revocation owner."""
+        return await self._agent.transport.request_json(
+            "POST", "/v1/admin/cell.subject_revoke", json=body or {}
         )
 
     async def claim_release(self, body: dict[str, Any] | None = None) -> Any:
@@ -86,7 +164,7 @@ class AdminRoutes:
         )
 
     async def fleet_cost(self, body: dict[str, Any] | None = None) -> Any:
-        """`POST /v1/admin/fleet.cost` (platform_admin). Top-N tenants by attributed cost over a window."""
+        """`POST /v1/admin/fleet.cost` (platform_admin). Top-N tenants by attributed cost over a window, over the orgs the caller may read."""
         return await self._agent.transport.request_json(
             "POST", "/v1/admin/fleet.cost", json=body or {}
         )
@@ -98,6 +176,12 @@ class AdminRoutes:
     async def save_model_configuration(self, body: dict[str, Any] | None = None) -> Any:
         """`POST /v1/admin/models` (platform_admin). Save the LLM and embedding setup as the next configuration; an embedding change queues a rebuild of the vector tables."""
         return await self._agent.transport.request_json("POST", "/v1/admin/models", json=body or {})
+
+    async def discard_model_configuration(self, body: dict[str, Any] | None = None) -> Any:
+        """`POST /v1/admin/models/discard` (platform_admin). Give up a failed model transition that never replaced a live table, keeping the settings in force."""
+        return await self._agent.transport.request_json(
+            "POST", "/v1/admin/models/discard", json=body or {}
+        )
 
     async def reset_model_configuration(self, body: dict[str, Any] | None = None) -> Any:
         """`POST /v1/admin/models/reset` (platform_admin). Go back to the model settings the environment gives."""
@@ -136,7 +220,7 @@ class AdminRoutes:
         )
 
     async def revocations(self, params: dict[str, Any] | None = None) -> Any:
-        """`GET /v1/admin/revocations` (platform_admin). The unexpired revocations, newest first, at most `limit` (1000 by default); `?subject=` narrows them to one subject's own row, an operator cutoff's and SCIM's, `?since=` to those written since (see `loom revoke-token --list`). `params` are its query parameters."""
+        """`GET /v1/admin/revocations` (platform_admin). The unexpired revocations, newest first, at most `limit` (1000 by default); `?subject=` narrows them to one subject's own row, an operator cutoff's, SCIM's and its org admin removals, `?since=` to those written since (see `loom revoke-token --list`). `params` are its query parameters."""
         return await self._agent.transport.request_json(
             "GET", "/v1/admin/revocations", params=params
         )
@@ -195,6 +279,18 @@ class AdminRoutes:
             "POST", "/v1/admin/sso.unlink", json=body or {}
         )
 
+    async def tenant_inflight_set(self, body: dict[str, Any] | None = None) -> Any:
+        """`POST /v1/admin/tenant_inflight.set` (platform_admin). Set or clear an org's own in-flight request cap on every server process."""
+        return await self._agent.transport.request_json(
+            "POST", "/v1/admin/tenant_inflight.set", json=body or {}
+        )
+
+    async def tenant_quota_set(self, body: dict[str, Any] | None = None) -> Any:
+        """`POST /v1/admin/tenant_quota.set` (platform_admin). Set or clear an org's own limit on what it holds (docs/architecture/org-quotas.md)."""
+        return await self._agent.transport.request_json(
+            "POST", "/v1/admin/tenant_quota.set", json=body or {}
+        )
+
     async def token_mint(self, body: dict[str, Any] | None = None) -> Any:
         """`POST /v1/admin/token.mint` (org_admin). Mint a Loom JWT."""
         return await self._agent.transport.request_json(
@@ -202,7 +298,7 @@ class AdminRoutes:
         )
 
     async def workers_status(self, params: dict[str, Any] | None = None) -> Any:
-        """`GET /v1/admin/workers.status` (platform_admin). Snapshot of each background worker's config + most recent run summary. `params` are its query parameters."""
+        """`GET /v1/admin/workers.status` (platform_admin). Each background worker's configuration, state and most recent pass. `params` are its query parameters."""
         return await self._agent.transport.request_json(
             "GET", "/v1/admin/workers.status", params=params
         )

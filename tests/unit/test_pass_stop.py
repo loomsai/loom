@@ -15,6 +15,7 @@ import pytest
 from server.code.app.index import scip_delta as sd
 from server.workers import leader, pass_context
 from server.workers.leader import SupervisorLease
+from tests.unit.ch_fake import identity_answers_nothing
 from tests.unit.test_scip_apply_rounds import _Cfg, _delta, _RoundRepo
 
 
@@ -105,7 +106,7 @@ def test_a_delta_stops_between_rounds_when_the_lease_goes_stale(lease: _Lease) -
     async def run() -> None:
         pass_context.begin("code_scip_delta")
         try:
-            await sd.apply_delta(repo, "o", "n", _delta(250))  # type: ignore[arg-type]
+            await sd.apply_delta(repo, "o", "n", _delta(250), tier="clang")  # type: ignore[arg-type]
         finally:
             pass_context.clear()
 
@@ -134,7 +135,7 @@ def test_a_delta_stops_when_its_entry_lease_is_lost(monkeypatch: pytest.MonkeyPa
     async def run() -> None:
         token = el._current.set(lease)  # type: ignore[arg-type]
         try:
-            await sd.apply_delta(repo, "o", "n", _delta(250))  # type: ignore[arg-type]
+            await sd.apply_delta(repo, "o", "n", _delta(250), tier="clang")  # type: ignore[arg-type]
         finally:
             el._current.reset(token)
 
@@ -189,6 +190,7 @@ async def test_community_propagation_in_its_thread_stops_with_the_pass(
     monkeypatch.setattr(ec, "_namespaces_with_edges", _namespaces)
     monkeypatch.setattr(ec, "_edges", _edges)
     monkeypatch.setattr(ec, "rows_for_namespace", slow_rows)
+    identity_answers_nothing(monkeypatch)
     pass_context.begin("entity_communities")
     try:
         with pytest.raises(pass_context.PassStopped):

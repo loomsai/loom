@@ -110,6 +110,7 @@ from typing import Any
 if (_ROOT := str(Path(__file__).resolve().parents[2])) not in sys.path:  # run as a file
     sys.path.insert(0, _ROOT)
 
+from scripts.ops.vector_codes_recall import coded_settings, distance_recall, meets_bar
 from server.core.ch_names import database, unqualify
 from server.core.schema import table_rebuild as tr
 from server.core.schema.table_rebuild import (
@@ -145,8 +146,6 @@ DEFAULT_STATEMENT_TIMEOUT_S = 1800.0
 # not a setting: the defaults of this operator tool's --gate-fetch-multiplier and --probes flags
 DEFAULT_GATE_FETCH_MULTIPLIER = 3.0
 DEFAULT_PROBES = 20
-# How far above the exact 20th distance a twin hit may read and still count.
-DISTANCE_TOLERANCE = 1e-6
 COUNT_SETTLE_ATTEMPTS = 8
 COUNT_SETTLE_SLEEP_S = 15
 # Mutation timestamps come from other replicas; allow up to one minute of clock skew.
@@ -489,10 +488,7 @@ def twin_read(column: str, lit: str, multiplier: float) -> tuple[str, dict[str, 
     """(distance expression, settings) the recall gate reads the twin with: the
     read the search legs issue, the quantized codes at the leg's fetch
     multiplier. Pure."""
-    return f"cosineDistance({column}, {lit})", {
-        "vector_search_use_quantized_codes": 1,
-        "vector_search_index_fetch_multiplier": multiplier,
-    }
+    return f"cosineDistance({column}, {lit})", coded_settings(multiplier)
 
 
 def vector_filter(column: str, *, dim: int) -> str:
@@ -1186,7 +1182,7 @@ class VectorRebuild:
         waits for the fetch, attach and drop-range entries only, the ones the reads
         require, and not for a long merge that merges on the live table keep queuing.
         """
-        self.cmd(f"SYSTEM FLUSH ASYNC INSERT QUEUE loom.{self.t}")
+        tr.flush_async_queue(self.ch, self.t)
         if engine.startswith("Replicated"):
             self.cmd(f"SYSTEM SYNC REPLICA loom.{self.t} LIGHTWEIGHT")
         elif engine.startswith("Shared"):
@@ -1212,7 +1208,6 @@ class VectorRebuild:
             f"SELECT org, namespace, {vcol} FROM loom.{self.t}{fin} WHERE {real} ORDER BY rand() LIMIT {self.a.probes}"
         )
         src_v = exact_vector_expr(ddl, vcol)
-        tol = DISTANCE_TOLERANCE
         drec: list[float] = []
         for org, ns, v in probes:
             lit = "[" + ",".join(f"{float(x):.6g}" for x in v) + "]"
@@ -1227,9 +1222,8 @@ class VectorRebuild:
                 f"WHERE {scope} AND {real} ORDER BY {dist} LIMIT 20",
                 **st,
             )
-            d20 = ex[-1][0] if ex else 0.0
             # the denominator is the real neighbours the exact read found, at most 20
-            drec.append(sum(1 for r in tw if r[0] <= d20 + tol) / max(1, len(ex)))
+            drec.append(distance_recall([r[0] for r in ex], [r[0] for r in tw]))
         return drec
 
     def copy_and_swap(self, ddl: str, twin_ddl: str) -> int:
@@ -1293,7 +1287,7 @@ class VectorRebuild:
             log(
                 f"recall gate: distance recall mean {statistics.mean(drec):.3f} min {min(drec):.3f}"
             )
-            if not (min(drec) >= 0.95 and statistics.mean(drec) >= 0.99):
+            if not meets_bar(drec):
                 log("GATE FAILED: recall; the twin is left for inspection")
                 return GATE_FAILED
         elif tr.row_count(self.ch, self.t):

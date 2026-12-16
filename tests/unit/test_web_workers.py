@@ -128,3 +128,45 @@ def test_cpu_limit_is_the_affinity_lowered_by_the_quota(tmp_path: Path) -> None:
     _w(tmp_path, "/", "cpu.max", "250000 100000")
     assert web_workers.cpu_limit(cpus=32, proc_cgroup="0::/\n", root=tmp_path) == 2
     assert web_workers.cpu_limit(cpus=1, proc_cgroup="0::/\n", root=tmp_path) == 1
+
+
+def test_free_memory_counts_what_the_host_has_left(tmp_path: Path) -> None:
+    """A process that starts beside others (`free`) is sized by MemAvailable."""
+    meminfo = BIG_MEM + f"MemAvailable:   {int(3.5 * GB) // 1024} kB\n"
+    assert default_workers(cpus=6, proc_cgroup="0::/\n", meminfo=meminfo, root=tmp_path) == 6
+    args = {"cpus": 6, "proc_cgroup": "0::/\n", "meminfo": meminfo, "root": tmp_path}
+    assert default_workers(**args, free=True) == 3
+
+
+def test_free_memory_that_cannot_be_read_counts_one(tmp_path: Path) -> None:
+    """No /proc/meminfo and no cgroup limit: nothing says a second process fits beside
+    what already runs. The limits' own count stays bounded by the CPUs."""
+    args = {"cpus": 10, "proc_cgroup": "", "meminfo": "", "root": tmp_path}
+    assert default_workers(**args, free=True) == 1
+    assert default_workers(**args) == MAX_WORKERS
+    total_only = {**args, "meminfo": BIG_MEM}  # MemTotal, no MemAvailable
+    assert default_workers(**total_only, free=True) == 1
+
+
+def test_free_memory_is_a_cgroup_limit_less_its_working_set(tmp_path: Path) -> None:
+    """The container's limit, less what its processes hold; the file cache the kernel
+    can drop is not held."""
+    meminfo = BIG_MEM + "MemAvailable:   134217728 kB\n"
+    _w(tmp_path, "/", "memory.max", str(6 * GB))
+    _w(tmp_path, "/", "memory.current", str(5 * GB))
+    _w(tmp_path, "/", "memory.stat", f"anon {3 * GB}\ninactive_file {GB + GB // 2}\n")
+    args = {"cpus": 8, "proc_cgroup": "0::/\n", "meminfo": meminfo, "root": tmp_path}
+    assert default_workers(**args) == 6
+    assert default_workers(**args, free=True) == 2  # 6 - (5 - 1.5) = 2.5 GiB
+    _w(tmp_path, "/", "memory.current", str(7 * GB))  # over its limit: still one
+    assert default_workers(**args, free=True) == 1
+
+
+def test_free_memory_under_cgroup_v1(tmp_path: Path) -> None:
+    cg = "12:memory:/docker/abc\n"
+    meminfo = BIG_MEM + "MemAvailable:   134217728 kB\n"
+    _w(tmp_path, "/memory/docker/abc", "memory.limit_in_bytes", str(4 * GB))
+    _w(tmp_path, "/memory/docker/abc", "memory.usage_in_bytes", str(3 * GB))
+    _w(tmp_path, "/memory/docker/abc", "memory.stat", f"total_inactive_file {2 * GB}\n")
+    args = {"cpus": 8, "proc_cgroup": cg, "meminfo": meminfo, "root": tmp_path}
+    assert default_workers(**args, free=True) == 3  # 4 - (3 - 2) = 3 GiB

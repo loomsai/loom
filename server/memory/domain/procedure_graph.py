@@ -689,8 +689,8 @@ def gate_revision(
     min_runs: int = MIN_GATE_RUNS,
     margin: float = GATE_MARGIN,
 ) -> GateVerdict:
-    """Compare success against the previous revision with success against the
-    current one. `undecided` until `after` has `min_runs` runs; with no
+    """Compare the accepted graph's success (`before`) with the revision under
+    test's (`after`). `undecided` until `after` has `min_runs` runs; with no
     baseline (`before` empty) the revision is accepted once it has evidence."""
     if after.total < min_runs:
         return "undecided"
@@ -792,7 +792,7 @@ def cost_verdict(
 ) -> str | None:
     """When the success gate accepts a revision, ask what it cost. Returns
     "costlier" when the revision's successful runs are more than
-    `tolerance` more expensive than the prior's on the first dimension both
+    `tolerance` more expensive than the accepted graph's on the first dimension both
     sides reported (duration, then steps, then tokens), "cheaper" when they
     are that much less, None when there is nothing to say — too few costed
     runs on either side, or within tolerance. A revision should replace its

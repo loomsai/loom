@@ -12,7 +12,8 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from server.core import idempotency, pg_lease
-from server.core.errors import NotFoundError, ValidationError
+from server.core.errors import BackendUnavailableError, NotFoundError, ValidationError
+from server.core.pg import PostgresUnavailableError
 from server.memory import store as memory_repo
 from server.memory.api.models_bulk import MemoryAppendBatchInput
 from server.memory.app import blacklist_guard, bulk_rows, bulk_set
@@ -85,7 +86,7 @@ class _Authority:
             "_bulk_resolve_entities",
             AsyncMock(side_effect=AssertionError("entity lookup")),
         )
-        monkeypatch.setattr(pg_memory, "capture", AsyncMock(return_value={}))
+        monkeypatch.setattr(pg_memory, "capture", AsyncMock(return_value=({}, 0)))
         monkeypatch.setattr(memory_repo, "memory_rows_by_identity_keys", self.read_heads)
         monkeypatch.setattr(blacklist_guard, "find_match", self.find_match)
         monkeypatch.setattr(blacklist_guard, "note_hit", AsyncMock())
@@ -117,9 +118,11 @@ class _Authority:
         targets: list[int],
         admission: pg_memory.Admission,
         idempotent: bool,
+        documents: list[dict[str, Any]],
     ) -> pg_memory.Committed:
         self.commit_attempts += 1
         assert idempotent
+        assert not documents  # an episodic append embeds nothing to stage
         assert admission.recheck is not None
         for row in rows:
             key = identity_key(row)
@@ -249,7 +252,20 @@ async def test_existing_live_or_deleted_head_refuses_the_entire_append(
 async def test_unverifiable_freshness_never_becomes_a_first_write(authority: _Authority) -> None:
     authority.lookup_error = RuntimeError("head read unavailable")
 
-    with pytest.raises(ValidationError, match="verify fresh keys"):
+    with pytest.raises(BackendUnavailableError, match="could not read its keys' live rows"):
+        await bulk_set.handle_memory_append_batch(_input(("first", "hello")))
+
+    assert authority.commit_attempts == 0
+    assert authority.rows == {}
+
+
+@pytest.mark.asyncio
+async def test_a_coded_store_failure_refuses_the_append_with_its_own_code(
+    authority: _Authority,
+) -> None:
+    authority.lookup_error = PostgresUnavailableError("authority down")
+
+    with pytest.raises(PostgresUnavailableError, match="authority down"):
         await bulk_set.handle_memory_append_batch(_input(("first", "hello")))
 
     assert authority.commit_attempts == 0

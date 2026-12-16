@@ -10,6 +10,9 @@ from pydantic import BaseModel, Field, field_validator
 
 from server.code.api.models_common import _CodeIdentity
 
+# not a setting: the request schema publishes it as `files`' limit
+CONVENTIONS_FILES_MAX = 400
+
 
 class CodeSettingFactsInput(_CodeIdentity):
     """One ClickHouse setting, the four places that define it: its
@@ -32,7 +35,9 @@ class CodeSettingFactsOutput(BaseModel):
     name: str
     # known | not_a_setting | unknown
     verdict: str = "unknown"
-    # control_failed | no_declaration | invalid_name | history_unread
+    # control_failed | no_declaration | invalid_name | control_unread and declaration_unread
+    # (verdict unknown) | history_unread | randomizer_unread: a read that raised, whose part
+    # of the answer is unread
     causes: list[str] = Field(default_factory=list)
     # {file, line, type, default, description, tier, alias}
     declaration: dict[str, Any] = Field(default_factory=dict)
@@ -45,7 +50,8 @@ class CodeSettingFactsOutput(BaseModel):
     randomized_in_ci: dict[str, Any] = Field(default_factory=dict)
     # test files under tests/ whose chunks name the setting (a floor)
     tests_total: int = 0
-    # {setting, ok}: the positive control this call ran; ok=False ⇒ unknown
+    # {setting, ok}: the positive control this call ran; ok=False ⇒ a name with no
+    # declaration is unknown
     control: dict[str, Any] = Field(default_factory=dict)
     # Id of this call's trace row ('' for an invalid name); pass it to `code.outcome`.
     trace_run_id: str = ""
@@ -67,10 +73,11 @@ class CodeConventionsInput(_CodeIdentity):
     # A merged PR in the ledger: its title, labels and merge commit's diff are checked; 0 = none.
     pr_number: int = Field(default=0, ge=0)
     # A commit the mirror holds: the diff from its merge-base with the branch tip is checked;
-    # falls back to the ledger's merge commit when the mirror lacks it.
+    # falls back to the ledger's merge commit when the mirror lacks it, or when it is of a
+    # change merged after the indexed head.
     head_sha: str = Field(default="", max_length=40)
     # An open PR's changed paths; with `diff` they replace any ledger file list.
-    files: list[str] = Field(default_factory=list, max_length=400)
+    files: list[str] = Field(default_factory=list, max_length=CONVENTIONS_FILES_MAX)
     # An open PR's unified diff; its hunks are what the rules check (with `files`).
     diff: str = Field(default="", max_length=1_500_000)
     # The rules to run (names from the conventions rule table); empty = every rule.
@@ -126,7 +133,8 @@ class CodeConventionsOutput(BaseModel):
     # {coverage_symbol, ok, ran}: the coverage control rule 7 depends on
     control: dict[str, Any] = Field(default_factory=dict)
     # Why part of the answer is weaker: PR not in the ledger, merged into another branch, commit
-    # not in the mirror, diff cut, supplied-diff pre-image; empty when none applies.
+    # not in the mirror, `head_sha` not placed against the indexed head (a state or record read
+    # failed), diff cut, supplied-diff pre-image; empty when none applies.
     notes: list[str] = Field(default_factory=list)
     # Id of this call's trace row; pass it to `code.outcome`.
     trace_run_id: str = ""

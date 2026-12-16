@@ -89,14 +89,15 @@ export function collectionTitleOf(
   return mine?.find((m) => m.namespace === namespace)?.title?.trim() || namespace;
 }
 
-/** Where a collection sits, its own title left out: the collections above it from the top
- *  of the Library, "Library › Papers" ("Library" for a top-level one). A parent the caller
- *  cannot read shows as "…", and the walk stops there. "" without its row (the list not read
- *  yet, failed, or not holding it): the place is not known, so none is claimed. */
-export function collectionPlace(namespace: string, rows: readonly CollectionEntry[] | null): string {
+/** Where a collection sits, its own title left out: the steps above it from the top of the
+ *  Library, ["Library", "Papers"] (["Library"] for a top-level one), drawn by `ui/PathSteps`.
+ *  A parent the caller cannot read is "…", and the walk stops there. Empty without its row
+ *  (the list not read yet, failed, or not holding it): the place is not known, so none is
+ *  claimed. */
+export function collectionPlace(namespace: string, rows: readonly CollectionEntry[] | null): string[] {
   const byName = new Map((rows ?? []).map((c) => [c.namespace, c]));
   const row = byName.get(namespace);
-  if (!row) return "";
+  if (!row) return [];
   const titles: string[] = [];
   let parent = row.parent;
   for (let depth = 0; parent && depth < MAX_DEPTH; depth++) {
@@ -108,7 +109,7 @@ export function collectionPlace(namespace: string, rows: readonly CollectionEntr
     titles.unshift(collectionTitle(at));
     parent = at.parent;
   }
-  return ["Library", ...titles].join(" › ");
+  return ["Library", ...titles];
 }
 
 /** The first page of the collections the caller reads (one shared read per page), or null

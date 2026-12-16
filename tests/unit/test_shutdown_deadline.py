@@ -93,7 +93,7 @@ async def test_a_stalled_instance_stop_write_still_leaves_time_for_the_cleanup(
     monkeypatch.setattr(instances, "STOP_S", 0.1)
     monkeypatch.setattr(main, "_shutdown_drains", _drains)
     monkeypatch.setattr(boot, "leave_deployment", _leave)
-    monkeypatch.setattr(boot, "SHUTDOWN_DRAIN_BUDGET_S", 1.0)
+    monkeypatch.setattr(instances, "SHUTDOWN_DRAIN_BUDGET_S", 1.0)
     started = time.monotonic()
     await main._shut_down(_StalledCH(), None, None, None)
     assert time.monotonic() - started < 0.6

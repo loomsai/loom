@@ -35,6 +35,7 @@ from collections.abc import Awaitable
 from typing import Any
 
 from server.core.llm_free import reads_llm_free
+from server.observability import degradations
 from server.settings import settings
 
 # The legs whose rows the answer cannot do without; the deadline waits for
@@ -141,7 +142,12 @@ async def _await_legs(
     if plain:
         await asyncio.wait(plain, timeout=_left())
     pending_model = [t for t in model if not t.done()]
+    # A model leg cut by `code_search_llm_leg_grace_ms` with the request's budget still
+    # left is a fixed-bound cut, noted; one cut by what was left is the budget working.
+    grace_cut = False
     if pending_model:
+        rem = _left()
+        grace_cut = bool(grace) and (rem is None or grace / 1000.0 < rem)
         await asyncio.wait(pending_model, timeout=_left(grace / 1000.0 if grace else None))
     core = [tasks[n] for n in names if n in CORE_LEGS]
     if core and not any(t.done() for t in core):
@@ -157,6 +163,9 @@ async def _await_legs(
     for n in dropped:
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await tasks[n]
+    for n in dropped:
+        if grace_cut and n in LLM_LEGS:
+            degradations.partial("llm", f"{n}_leg_dropped", "past its grace")
     if dropped:
         result.legs_timed_out = dropped
         result.epistemic = "partial"

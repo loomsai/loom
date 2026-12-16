@@ -19,7 +19,9 @@ services, routed by LOOM_DOCUMENT_EXTRACTORS_JSON, their own tokens. */}}
 {{- $k := "LOOM_DOCUMENT_EXTRACTOR_TOKEN" }}
 {{- if hasKey $.Values.env $k }}{{ fail (printf "%s, not env.%s" $refused $k) }}{{ end }}
 {{- range $.Values.extraEnv }}{{ if eq .name $k }}{{ fail (printf "%s, not extraEnv %s" $refused $k) }}{{ end }}{{ end }}
-{{- if hasKey ($.Values.settingsFile | default dict) "document_extractor_token" }}{{ fail (printf "%s, not settingsFile.document_extractor_token" $refused) }}{{ end }}
+{{- $settingsFile := dict }}
+{{- $_ := include "loom.settingsFileMap" (list $ $settingsFile) }}
+{{- if hasKey $settingsFile "document_extractor_token" }}{{ fail (printf "%s, not document_extractor_token in settingsFile or settingsFileWithPostgres" $refused) }}{{ end }}
 {{- $name := include "loom.extractorName" $ }}
 apiVersion: apps/v1
 kind: Deployment
@@ -67,7 +69,7 @@ spec:
             - name: LOOM_EXTRACTOR_TOKEN
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "loom.secretName" $ }}
+                  name: {{ include "loom.secretName" $ | quote }}
                   key: LOOM_DOCUMENT_EXTRACTOR_TOKEN
             - name: LOOM_EXTRACTOR_HOST
               value: "0.0.0.0"

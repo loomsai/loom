@@ -21,6 +21,7 @@ from server.code.app.bisect_facts import (
 from server.code.app.spans import code_span
 from server.code.domain.index import blame_introduced as intro
 from server.code.store.index import CodeRepo
+from server.observability import degradations
 from server.settings import settings
 from server.tracker.domain import bisect as bi
 from server.tracker.domain import bisect_fusion as fu
@@ -57,6 +58,7 @@ async def _cause_stage(
                 org, tracker_ns, [c.pr_number for c in head], since=since[:19].replace("T", " ")
             )
     except Exception as e:  # noqa: BLE001 — a ranking prior, never the answer
+        degradations.partial("tracker", "cause_statements_dropped", e)
         logger.info("bisect: cause statements unavailable (%s)", e)
         return pool
     if not stmts:
@@ -147,7 +149,8 @@ async def _dupcheck_fix(task: Any, started: float | None = None) -> dict[str, An
     """The matched issue's fix, or {} when there is none. The check started at the top of
     the call; this waits for what is left of
     its budget (`code_bisect_dupcheck_timeout_s` from `started`). Past it the
-    bisect answers with the fusion alone and says so (`status: timeout`); any
+    bisect answers with the fusion alone and says so (`status: timeout`, and in
+    `degraded`; `status: deadline` when the caller's deadline ran out first); any
     error answers as it would without the check."""
     if task is None:
         return {}
@@ -155,11 +158,13 @@ async def _dupcheck_fix(task: Any, started: float | None = None) -> dict[str, An
     left = budget - (time.monotonic() - started) if started is not None else budget
     try:
         return dict(await asyncio.wait_for(task, timeout=max(0.05, _budget(left))))
-    except TimeoutError:
+    except TimeoutError as e:
         if _expired("dupcheck"):
             return {"status": "deadline", "budget_s": budget}
+        degradations.partial("tracker", "dupcheck_fix_timed_out", e)
         return {"status": "timeout", "budget_s": budget}
     except Exception as e:  # noqa: BLE001 — fail open
+        degradations.partial("tracker", "dupcheck_fix_skipped", e)
         logger.info("bisect: duplicate-check fix skipped: %s", e)
         return {}
 
@@ -257,6 +262,7 @@ async def _fix_named_stage(
     try:
         named = await read(org, tracker_ns, int(fix_pr))
     except Exception as e:  # noqa: BLE001 — fails open to the scan's order
+        degradations.partial("tracker", "fix_cause_dropped", e)
         logger.info("bisect: fix #%s cause statement unavailable (%s)", fix_pr, e)
         return pool
     if not named:
@@ -269,6 +275,7 @@ async def _fix_named_stage(
         try:
             rows = await source.items_by_number(org, tracker_ns, missing)
         except Exception as e:  # noqa: BLE001 — fails open to the scan's order
+            degradations.partial("tracker", "named_cause_unread", e)
             logger.info("bisect: named cause rows unavailable (%s)", e)
     lead: list[bi.Candidate] = []
     for n in named[:3]:
@@ -305,8 +312,9 @@ async def _fix_blame_stage(
     `code.blame_range`, name the PR that wrote them; those PRs go first with `blamed_by_fix`.
     Bounded (a few ranges, a wall budget) and fail-open: the pool as it was, and a summary
     saying why."""
-    from server.code.app.blame import handle_code_blame_range, history_git_dir, repo_siblings
+    from server.code.app.blame import handle_code_blame_range, repo_siblings
     from server.code.app.index import gitrepo
+    from server.code.app.index.mirrors import history_dir
     from server.code.domain.index import fix_blame as fb
 
     summary: dict[str, Any] = {"fix_pr": fix_pr}
@@ -319,7 +327,7 @@ async def _fix_blame_stage(
             summary["skipped"] = "fix_not_in_ledger"
             return pool, summary
         cfg, _ = repo_siblings(org, ns)
-        git_dir, gap = await history_git_dir(cfg, "code.bisect_candidates")
+        git_dir, gap = await history_dir(cfg, op="code.bisect_candidates")
         if gap:
             summary["skipped"] = gap
             return pool, summary
@@ -354,10 +362,16 @@ async def _fix_blame_stage(
                 asyncio.gather(*(one(r) for r in ranges)),
                 timeout=_budget(settings.code_bisect_fix_blame_budget_s),
             )
-    except TimeoutError:
-        summary["skipped"] = "deadline" if _expired("fix_blame") else "timeout"
+    except TimeoutError as e:
+        if _expired("fix_blame"):
+            summary["skipped"] = "deadline"
+            return pool, summary
+        # cut by `code_bisect_fix_blame_budget_s`, a fixed bound: the mirror answered slowly
+        degradations.partial("git_mirror", "fix_blame_timed_out", e)
+        summary["skipped"] = "timeout"
         return pool, summary
     except Exception as e:  # noqa: BLE001 — a lever beside the scan, never the answer
+        degradations.partial("git_mirror", "fix_blame_skipped", e)
         logger.info("bisect: fix blame of #%s unavailable (%s)", fix_pr, e)
         summary["skipped"] = "unavailable"
         return pool, summary

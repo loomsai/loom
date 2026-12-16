@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -127,6 +128,15 @@ async def load_sessions(ch: Any, *, org: str, namespace: str) -> list[Session]:
     return sessions_from_rows(list(rows or []))
 
 
+def _hand_over(r: Any, answered: Callable[[object], None]) -> None:
+    """Give `answered` the JSON body of one answer; a body that is not JSON is skipped."""
+    try:
+        body = r.json()
+    except ValueError:
+        return
+    answered(body)
+
+
 async def replay(
     sessions: list[Session],
     *,
@@ -139,9 +149,12 @@ async def replay(
     dry_run: bool = False,
     client: Any | None = None,
     log: Any = None,
+    answered: Callable[[object], None] | None = None,
 ) -> Report:
     """POST every session's request to `base_url`. One failure fails that
-    session only (counted, named); the rest continue."""
+    session only (counted, named); the rest continue. `answered` is called with the
+    JSON body of each answer below 400, for a caller that reports what the answers
+    carry; an answer's body is read only for it, and never fails the session."""
     log = log or (lambda s: print(s, file=sys.stderr, flush=True))
     rep = Report()
     sem = asyncio.Semaphore(max(1, concurrency))
@@ -176,6 +189,9 @@ async def replay(
             except Exception as e:  # noqa: BLE001 — one session, not the replay
                 rep.failed += 1
                 rep.errors.append(f"{s.session_id}: {type(e).__name__}: {e}")
+            else:
+                if answered is not None and r.status_code < 400:
+                    _hand_over(r, answered)
 
     if client is not None:
         await asyncio.gather(*(one(client, s) for s in sessions))

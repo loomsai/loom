@@ -33,9 +33,27 @@ def _wire(monkeypatch: pytest.MonkeyPatch, rows: list[Any], *, doc: bool = True)
     async def _get_one(org: str, ns: str, uri: str, **kw: Any) -> Any:
         return NS(title="Handbook", source_uri=uri) if doc else None
 
-    async def _list(org: str, ns: str, uri: str, *, embedding_model: str, **kw: Any) -> list[Any]:
+    async def _list(
+        org: str, ns: str, uri: str, *, embedding_model: str, **kw: Any
+    ) -> list[knowledge_repo.ChunkRow]:
+        """`rows` as the store lists them: at the address read and of one version, which
+        is what the served-chunk check reads of each."""
         assert embedding_model == "stub-model"
-        return rows
+        return [
+            knowledge_repo.ChunkRow(
+                org=org,
+                namespace=ns,
+                source_uri=uri,
+                chunk_idx=r.chunk_idx,
+                content=r.content,
+                chunk_metadata=r.chunk_metadata,
+                ingested_at=r.ingested_at,
+                embedding_model=embedding_model,
+                created_at=r.ingested_at,
+                doc_version=1,
+            )
+            for r in rows
+        ]
 
     monkeypatch.setattr(documents_repo, "get_one", _get_one)
     monkeypatch.setattr(knowledge_repo, "list_for_doc", _list)

@@ -135,8 +135,8 @@ function SourceList({ org, namespace, focusDisclosure }: Scope & { focusDisclosu
   return (
     <div className="mt-2 rounded-lg border border-border p-3" aria-busy={data !== null && loading}>
       <p className="text-sm text-text-muted">
-        Frequently used SELECT queries become private definition drafts. An admin approves each draft before it is
-        published.
+        Connect a team's ClickHouse so that schema checks can read its tables and columns, and, where the deployment
+        drafts definitions, so that frequent SELECT queries become private definition drafts an admin approves.
       </p>
       {readError ? (
         <ListState kind="error" things="query-history sources" error={readError} onRetry={reload} />
@@ -146,7 +146,8 @@ function SourceList({ org, namespace, focusDisclosure }: Scope & { focusDisclosu
         <>
           {!data.enabled && (
             <p className="text-sm text-text-muted">
-              An operator can enable query history for this deployment. Disconnecting a source remains available.
+              Definition drafting from query history is off on this deployment. A source can still be connected for
+              schema checks.
             </p>
           )}
           {data.sources.length === 0 && !form && (
@@ -154,7 +155,7 @@ function SourceList({ org, namespace, focusDisclosure }: Scope & { focusDisclosu
               kind="empty"
               icon="database"
               title="No query-history sources"
-              description="Connect a team's ClickHouse to draft definitions from its query history."
+              description="Connect a team's ClickHouse to check guidance against its schema, or to draft definitions from its query history."
             />
           )}
           {data.sources.length > 0 && (
@@ -166,6 +167,9 @@ function SourceList({ org, namespace, focusDisclosure }: Scope & { focusDisclosu
                 >
                   <div className="min-w-0">
                     <span className="break-words text-sm text-text">{source.name}</span>
+                    {source.query_log === false && (
+                      <span className="ml-2 text-xs text-text-muted">Schema checks only</span>
+                    )}
                     <p className="m-0 break-words text-xs text-text-muted">
                       {source.host}:{source.port} · {source.databases.join(", ")}
                     </p>
@@ -185,7 +189,7 @@ function SourceList({ org, namespace, focusDisclosure }: Scope & { focusDisclosu
               ))}
             </ul>
           )}
-          {data.enabled && !form && (
+          {!form && (
             <Button ref={connectButton} type="secondary" htmlType="button" onClick={() => setForm(true)}>
               Connect query history
             </Button>
@@ -194,7 +198,9 @@ function SourceList({ org, namespace, focusDisclosure }: Scope & { focusDisclosu
             <SourceForm
               org={org}
               namespace={namespace}
+              drafting={data.enabled}
               onCancel={closeForm}
+              onStored={reload}
               onDone={() => {
                 closeForm();
                 reload();
@@ -212,7 +218,17 @@ function SourceList({ org, namespace, focusDisclosure }: Scope & { focusDisclosu
   );
 }
 
-function SourceForm({ org, namespace, onDone, onCancel }: Scope & { onDone: () => void; onCancel: () => void }) {
+/** The connect form. `drafting` is the deployment's drafting switch: with it off a
+ *  source is connected for schema checks only. `onStored` refreshes the list under a
+ *  form that stays open; `onDone` closes it. */
+function SourceForm({
+  org,
+  namespace,
+  drafting,
+  onStored,
+  onDone,
+  onCancel,
+}: Scope & { drafting: boolean; onStored: () => void; onDone: () => void; onCancel: () => void }) {
   const id = useId();
   const formElement = useRef<HTMLFormElement>(null);
   useEffect(() => {
@@ -228,9 +244,14 @@ function SourceForm({ org, namespace, onDone, onCancel }: Scope & { onDone: () =
     databases: "",
     cluster: "",
     secure: true,
+    query_log: drafting,
   });
+  const queryLog = drafting && form.query_log;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  // The name of a source the server stored as a drafting source though the form asked
+  // for schema checks only.
+  const [storedForDrafting, setStoredForDrafting] = useState("");
   function field(key: keyof typeof form, value: string | boolean) {
     setForm((current) => ({ ...current, [key]: value }));
   }
@@ -239,7 +260,7 @@ function SourceForm({ org, namespace, onDone, onCancel }: Scope & { onDone: () =
     setBusy(true);
     setError("");
     try {
-      await addQueryHistory(
+      const stored = await addQueryHistory(
         { org, namespace },
         {
           ...form,
@@ -248,11 +269,33 @@ function SourceForm({ org, namespace, onDone, onCancel }: Scope & { onDone: () =
             .split(",")
             .map((s) => s.trim())
             .filter(Boolean),
+          cluster: queryLog ? form.cluster : "",
+          query_log: queryLog,
         },
       );
-      if (mounted.current) onDone();
+      if (!mounted.current) return;
+      if (!queryLog && (stored.ignored_args?.includes("query_log") || stored.query_log !== false)) {
+        setStoredForDrafting(stored.name);
+        onStored();
+      } else onDone();
     } catch (e) {
-      if (mounted.current) setError(humanizeError(e, { bare: true }));
+      if (mounted.current) setError(`Couldn't connect query history — ${humanizeError(e, { bare: true })}`);
+    } finally {
+      if (mounted.current) setBusy(false);
+    }
+  }
+  async function removeStored() {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      await removeQueryHistory({ org, namespace }, storedForDrafting);
+      if (mounted.current) {
+        setStoredForDrafting("");
+        onStored();
+      }
+    } catch (e) {
+      if (mounted.current) setError(`Couldn't remove this source — ${humanizeError(e, { bare: true })}`);
     } finally {
       if (mounted.current) setBusy(false);
     }
@@ -322,21 +365,49 @@ function SourceForm({ org, namespace, onDone, onCancel }: Scope & { onDone: () =
           disabled={busy}
           required
         />
-        <TextField
-          id={`${id}-cluster`}
-          label="Cluster (optional)"
-          value={form.cluster}
-          onChange={(v) => field("cluster", v)}
-          disabled={busy}
-        />
+        {queryLog && (
+          <TextField
+            id={`${id}-cluster`}
+            label="Cluster (optional)"
+            value={form.cluster}
+            onChange={(v) => field("cluster", v)}
+            disabled={busy}
+          />
+        )}
+        <div>
+          <Checkbox
+            label="Read the query log to draft definitions"
+            checked={queryLog}
+            onCheckedChange={(v) => field("query_log", v === true)}
+            disabled={busy || !drafting}
+            aria-describedby={drafting ? undefined : `${id}-drafting-off`}
+          />
+          {!drafting && (
+            <p id={`${id}-drafting-off`} className="m-0 text-xs text-text-muted">
+              Drafting is off on this deployment
+            </p>
+          )}
+        </div>
       </div>
       <p className="text-xs text-text-muted">
-        Only queries entirely within these databases are read. The account needs read access to system.query_log; its
-        password is stored encrypted.
+        {queryLog
+          ? "Only queries entirely within these databases are read. The account needs read access to system.query_log; its password is stored encrypted."
+          : "The account needs read access to the tables a check names and nothing else; its password is stored encrypted."}
       </p>
+      {storedForDrafting && (
+        <div role="alert" className="space-y-2">
+          <p className="m-0 text-sm text-text-muted">
+            The server stored this as a drafting source: it does not know sources for schema checks only yet. Remove it,
+            or keep it for drafting.
+          </p>
+          <BusyButton busy={busy} type="secondary" htmlType="button" onClick={() => void removeStored()}>
+            Remove
+          </BusyButton>
+        </div>
+      )}
       {error && (
         <p role="alert" className="text-sm text-text-muted">
-          Couldn't connect query history — {error}
+          {error}
         </p>
       )}
       <div className="flex gap-2">

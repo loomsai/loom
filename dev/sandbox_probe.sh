@@ -1,15 +1,12 @@
 #!/usr/bin/env bash
-# Does a freshly started colour run the repository-job sandbox? redeploy.sh
-# runs this after the colour is healthy and before the proxy swaps to it: a
-# profile that loads but refuses bwrap would otherwise leave repository jobs
-# unsandboxed without a word.
+# Can a freshly started colour use the git mirrors and repository-job sandbox?
+# redeploy.sh checks both after readiness and before moving the proxy.
 #
 # Each container started under the loom-repo-sandbox profile (decided from what
 # it runs with, not the compose text) must pass sandbox_available(); one that
 # does not run under it is skipped. A container that cannot be inspected or
-# fails the probe stops the deploy, and the colour's containers are removed:
-# the build already replaced the previous one there, so it is no rollback
-# target, and its workers must not take the lease and run jobs unsandboxed.
+# fails a check stops the deploy. Remove the staged containers so a rollback
+# cannot select a colour that failed a check.
 #
 # Usage: dev/sandbox_probe.sh <colour>
 # Exit:  0 go · 1 stop (the colour's containers removed)
@@ -21,14 +18,15 @@ containers=("loom-$colour" "loom-$colour-workers")
 
 stop() {
   echo "!!! $1; not swapping."
-  echo "    Removing loom-$colour: --rollback must never start this build, and its workers must"
-  echo "    not take the lease. See \"Repository-job sandbox\" in docs/operations/code-index-operations.md"
-  docker rm -f "${containers[@]}" >/dev/null || true
+  echo "    Removing the staged loom-$colour containers. See docs/operations/code-index-operations.md."
+  docker rm -f -v "${containers[@]}" >/dev/null || true
   exit 1
 }
 
 for c in "${containers[@]}"; do
   opts=$(docker inspect -f '{{.HostConfig.SecurityOpt}}' "$c") || stop "cannot inspect $c"
+  docker exec "$c" sh -c 'test -d "$1" && test -r "$1" && test -w "$1" && test -x "$1"' \
+    sh /app/var/code_repos || stop "$c cannot read and write /app/var/code_repos"
   # The whole token: `[seccomp=… apparmor=loom-repo-sandbox systempaths=…]`.
   if [[ " ${opts//[\[\]]/ } " != *" apparmor=loom-repo-sandbox "* ]]; then
     continue

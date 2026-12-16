@@ -1,6 +1,7 @@
-"""Shutdown waits for the policy decision rows and the memory side effects
-(exposure rows, recall credit, verify mirror, ask credit) still being written, and flushes the drop ledger after the side effects that record
-drops, before the ClickHouse client goes."""
+"""Shutdown waits for the op audit rows chDB writes in tasks, the policy decision rows and
+the memory side effects (the read batch's exposure rows and receipts, recall credit, verify
+mirror, ask credit) still being written, and flushes the drop ledger after the side effects
+that record drops, before the ClickHouse client goes."""
 
 from __future__ import annotations
 
@@ -13,10 +14,14 @@ import server.boot as boot
 import server.main as m
 from server.identity.app import policy_gate
 from server.memory.app import after_write
+from server.observability import audit
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mod,tasks", [(policy_gate, "_LEDGER_TASKS"), (after_write, "_TASKS")])
+@pytest.mark.parametrize(
+    "mod,tasks",
+    [(audit, "_unawaited"), (policy_gate, "_LEDGER_TASKS"), (after_write, "_TASKS")],
+)
 async def test_drain_waits_for_the_rows_in_flight(mod, tasks) -> None:
     landed: list[int] = []
 
@@ -39,6 +44,7 @@ async def test_drain_waits_for_the_rows_in_flight(mod, tasks) -> None:
 def test_the_lifespan_drains_them_before_the_client_disconnects() -> None:
     src = inspect.getsource(boot.drain_writes)
     order = [
+        src.index("_audit.drain("),
         src.index("_policy_gate.drain("),
         src.index("_after_write.drain("),
         src.index("_graph_marks.drain("),
@@ -63,10 +69,11 @@ def test_the_writes_drain_before_the_emitter_and_the_http_pool_stop() -> None:
 
 
 @pytest.mark.asyncio
-async def test_an_exposure_row_is_an_after_write_task_the_shutdown_drain_lands(
+async def test_the_read_batch_sender_is_an_after_write_task_the_shutdown_drain_lands(
     monkeypatch,
 ) -> None:
-    from server.memory.app import exposure_ledger
+    from server.memory.app import exposure_ledger, read_batch
+    from server.memory.store import exposure_ledger as exposure_store
     from server.settings import settings
 
     inserted: list[str] = []
@@ -78,12 +85,13 @@ async def test_an_exposure_row_is_an_after_write_task_the_shutdown_drain_lands(
 
     monkeypatch.setattr(settings, "memory_exposure_ledger_enabled", True)
     monkeypatch.setattr("server.core.ch.get_client", lambda: _CH())
+    monkeypatch.setattr(read_batch, "_SEND_INTERVAL_S", 0.01)
     row = exposure_ledger.record_exposure(
         operation="memory.search", org="o", namespace="n", keys=["k"]
     )
     assert row is not None and after_write.pending() == 1
     assert await after_write.drain(timeout_s=2.0) == 1
-    assert inserted == [exposure_ledger.TABLE]
+    assert inserted == [exposure_store.TABLE]
 
 
 @pytest.mark.asyncio

@@ -2,7 +2,8 @@
 // in that view's chunk and the shell evaluates only the functions it calls. Importers
 // still import from `api.ts`.
 import { post } from "../api";
-import type { Identity, RequestOpts } from "../api";
+import type { BudgetStatus, ClaimReleaseResponse, ConnectedAgentRow, Identity, RequestOpts } from "../api";
+import type { DocumentReview, DocumentRulesOut } from "./knowledge";
 
 /** One row of the coding agent's own spend (`server/insights/api/models_cost.py`). */
 export interface AgentSpendRow {
@@ -162,7 +163,9 @@ export interface MentorHint {
   severity: MentorSeverity;
   text: string;
   ops: string[];
-  // The counts the rule fired on — checkable, never a value.
+  // The counts the rule fired on — checkable, never a value. For a hint about one key or
+  // one key prefix, also the name `mentor.brief` read from the request ledger for this
+  // brief.
   evidence: Record<string, unknown>;
   // The plane of the first of the hint's ops that has one (a `planes` name); null or absent
   // (a server a release behind) when none does.
@@ -230,12 +233,15 @@ export type ConsolidationStatus = "written" | "skipped" | "failed";
 export interface ConsolidationRunRow {
   run_id: string;
   memory_type: string;
+  /** The memories the run deleted, in no order that matches `source_memory_keys`; empty on
+   *  a failed or skipped run. */
   source_memory_ids: string[];
   /** The original memory_keys that were merged. */
   source_memory_keys: string[];
   cluster_size: number;
   cluster_cohesion: number;
   output_memory_key: string;
+  /** `00000000-0000-0000-0000-000000000000` when the run wrote no summary. */
   output_memory_id: string;
   llm_provider: string;
   llm_model: string;
@@ -249,6 +255,20 @@ export interface ConsolidationRunRow {
 
 // ===== Namespace flags =====
 
+/** A namespace's rule for proposals. In either mode the two thresholds mark a proposal
+ *  ready to accept and `reject_after_fails` failed graded runs mark it ready to reject,
+ *  which is checked first (0 never marks one). Under `auto` that count also rejects the
+ *  proposal. No mode accepts one. */
+export interface ProposalPolicy {
+  mode: "manual" | "auto";
+  min_passes: number;
+  max_fails: number;
+  reject_after_fails: number;
+}
+
+/** The curator modes `namespace.register` takes. */
+export type CuratorMode = "off" | "findings" | "assist";
+
 export interface NamespaceInfo {
   namespace: string;
   owner_email: string;
@@ -256,14 +276,37 @@ export interface NamespaceInfo {
   tags: string[];
   active: boolean;
   conversation_logging_enabled?: boolean;
+  /** Whether the namespace is the caller's own, where a writer sets its Record
+   *  conversations switch. A server that does not answer it sends no field. */
+  own?: boolean;
   /** null/undefined = inherit the server default; false = this namespace declined
    *  to have its prompt/completion text captured. */
   capture_generation_io?: boolean | null;
+  /** true and false force the extraction coverage sweep on and off; null/undefined leaves
+   *  it to each ingest's density. */
+  coverage_sweep?: boolean | null;
+  /** false: session captures here record no user correction; true or null/undefined: they
+   *  do while the server's setting is on. */
+  user_corrections?: boolean | null;
+  /** The defaults (manual, 2 passed, 0 failed, never rejects) when none is stored. */
+  proposal_policy?: ProposalPolicy;
+  /** Whether the curator's scheduled pass reads the namespace: `off` when never set, else
+   *  the stored word, which can be a mode a newer server stored. */
+  curator_mode?: string | null;
+  /** Whether new shared memory from a writer who is not a person waits for one: `off` when
+   *  never set, else the stored word, which reads as on and can be one a newer server
+   *  stored. A server that does not serve the rule sends no field. */
+  review_policy?: string | null;
   daily_cost_cap_usd?: number;
   daily_user_cost_cap_usd?: number;
   budget_alert_inbox?: string;
+  /** The task inbox the weekly reminder is posted to; "" when none is named. A server that
+   *  does not serve the setting sends no field. */
+  reminder_inbox?: string;
   consolidation_enabled: boolean;
   conflict_threshold: number | null;
+  captured_conflict_policy?: "manual_review" | "resolver_update";
+  captured_conflict_confidence?: number;
   visibility?: "private" | "public";
   requires_approval?: boolean;
   /** The stored join word and the resolved one. */
@@ -272,6 +315,12 @@ export interface NamespaceInfo {
   kind?: "memory" | "code" | "qa" | "bench";
   /** "restricted": only a named-namespace ADMIN token with a direct grant may update it. */
   classification?: "standard" | "restricted" | null;
+  /** Its rules for its documents: the repository they describe when they name none,
+   *  whether their names written as code become anchors, the protected prefixes and Agent
+   *  drafts; absent from a server without them. */
+  document_rules?: DocumentRulesOut | null;
+  /** What a person's token is told where protection or Agent drafts do not hold its writes. */
+  document_rules_note?: string;
   created_at: string;
   updated_at: string;
 }
@@ -311,15 +360,47 @@ export interface NamespaceRegisterFields {
   daily_cost_cap_usd?: number;
   daily_user_cost_cap_usd?: number;
   budget_alert_inbox?: string;
+  /** Omit to keep the stored inbox; "" turns the weekly reminder off. */
+  reminder_inbox?: string;
   consolidation_enabled?: boolean;
   conflict_threshold?: number | null;
+  captured_conflict_policy?: "manual_review" | "resolver_update";
+  captured_conflict_confidence?: number;
   requires_approval?: boolean;
   /** Omit to keep the stored value. */
   join_policy?: "inherit" | "open" | "approval" | "closed";
   capture_generation_io?: boolean | null;
+  /** Omit to keep the stored choice; null returns it to each ingest's density. */
+  coverage_sweep?: boolean | null;
+  /** Omit to keep the stored switch. */
+  user_corrections?: boolean;
+  /** Omit to keep the stored policy; it is written whole. */
+  proposal_policy?: ProposalPolicy;
+  /** Omit to keep the stored mode. */
+  curator_mode?: CuratorMode;
+  /** Omit to keep the stored rule. */
+  review_policy?: "off" | "independent";
+  /** The repository the namespace's documents describe when they name none; "" clears it.
+   *  Omit to keep the stored one. */
+  document_repo?: string;
+  /** Whether names written as code in its documents become anchors. Omit to keep it. */
+  document_auto_anchors?: boolean;
+  /** Agent drafts for documents; omit to keep the stored value. */
+  document_review?: DocumentReview;
+  /** The whole list of protected prefixes; omit to keep the stored list. */
+  protected_prefixes?: string[];
 }
 
-type RegisterResult = { registered: boolean; namespace: string; updated_at: string; visibility?: string };
+export type RegisterResult = {
+  registered: boolean;
+  namespace: string;
+  updated_at: string;
+  visibility?: string;
+  /** The fields the server did not read (a build a release behind names the new ones). */
+  ignored_args?: string[];
+  /** The document rules as stored, when the call named one. */
+  document_rules?: DocumentRulesOut | null;
+};
 
 /** Register or update the namespace. Doubles as the flag-flip op: a
  * re-register with a different flag value supersedes the prior row. */
@@ -345,13 +426,50 @@ export async function registerNamespace(
   if (opts.budget_alert_inbox !== undefined) {
     body["budget_alert_inbox"] = opts.budget_alert_inbox;
   }
+  if (opts.reminder_inbox !== undefined) {
+    body["reminder_inbox"] = opts.reminder_inbox;
+  }
   if (opts.conflict_threshold !== undefined) {
     body["conflict_threshold"] = opts.conflict_threshold;
+  }
+  if (opts.captured_conflict_policy !== undefined) {
+    body["captured_conflict_policy"] = opts.captured_conflict_policy;
+  }
+  if (opts.captured_conflict_confidence !== undefined) {
+    body["captured_conflict_confidence"] = opts.captured_conflict_confidence;
   }
   // Sent only when explicitly set. Omitting it means "unchanged" server-side, so
   // an unrelated settings save cannot silently reset a privacy choice.
   if (opts.capture_generation_io !== undefined) {
     body["capture_generation_io"] = opts.capture_generation_io;
+  }
+  // The same rule: omitted keeps the stored value, and a null sweep is sent as null.
+  if (opts.coverage_sweep !== undefined) {
+    body["coverage_sweep"] = opts.coverage_sweep;
+  }
+  if (opts.user_corrections !== undefined) {
+    body["user_corrections"] = opts.user_corrections;
+  }
+  if (opts.proposal_policy !== undefined) {
+    body["proposal_policy"] = opts.proposal_policy;
+  }
+  if (opts.curator_mode !== undefined) {
+    body["curator_mode"] = opts.curator_mode;
+  }
+  if (opts.review_policy !== undefined) {
+    body["review_policy"] = opts.review_policy;
+  }
+  if (opts.document_repo !== undefined) {
+    body["document_repo"] = opts.document_repo;
+  }
+  if (opts.document_auto_anchors !== undefined) {
+    body["document_auto_anchors"] = opts.document_auto_anchors;
+  }
+  if (opts.document_review !== undefined) {
+    body["document_review"] = opts.document_review;
+  }
+  if (opts.protected_prefixes !== undefined) {
+    body["protected_prefixes"] = opts.protected_prefixes;
   }
   return post("/v1/namespace.register", body);
 }
@@ -390,18 +508,20 @@ export async function deleteNamespace(
 
 // ===== Consolidations =====
 
+/** How many runs the Consolidations tab reads, the op's own default: the op has no cursor,
+ *  so a read that answers this many may leave older runs out. */
+export const CONSOLIDATION_RUNS_LIMIT = 50;
+
+/** POST /v1/consolidations.list: the namespace's newest runs, across its agents and users. */
 export async function listConsolidations(
   id: Pick<Identity, "org" | "namespace">,
-  opts: { status?: ConsolidationStatus; limit?: number; before?: string } & RequestOpts = {},
-): Promise<{ rows: ConsolidationRunRow[]; next_before: string | null }> {
-  const body: Record<string, unknown> = {
-    org: id.org,
-    namespace: id.namespace,
-    limit: opts.limit || 50,
-  };
-  if (opts.status) body["status"] = opts.status;
-  if (opts.before) body["before"] = opts.before;
-  return post("/v1/consolidations.list", body, opts.signal);
+  opts: { limit?: number } & RequestOpts = {},
+): Promise<{ rows: ConsolidationRunRow[] }> {
+  return post(
+    "/v1/consolidations.list",
+    { org: id.org, namespace: id.namespace, limit: opts.limit ?? CONSOLIDATION_RUNS_LIMIT },
+    opts.signal,
+  );
 }
 
 // ===== Admin: ops.health (ORG_ADMIN) =====
@@ -466,6 +586,10 @@ export interface AdminUsersResult {
   total_pending_elevations: number;
   total_active_last_7d: number;
   platform_admins_configured: string[];
+  /** Pass as `cursor` for the next page; null on the last. */
+  next_cursor?: string | null;
+  /** Inputs this server does not know (a release behind), named rather than refused. */
+  ignored_args?: string[];
 }
 
 /** Org-wide user list (platform admin only; the op refuses non-admin
@@ -476,6 +600,7 @@ export async function adminListUsers(
     namespace?: string;
     include_service_accounts?: boolean;
     limit?: number;
+    cursor?: string;
   },
   opts: RequestOpts = {},
 ): Promise<AdminUsersResult> {
@@ -486,6 +611,7 @@ export async function adminListUsers(
       namespace: id.namespace,
       include_service_accounts: id.include_service_accounts ?? false,
       limit: id.limit ?? 200,
+      cursor: id.cursor,
     },
     opts.signal,
   );
@@ -493,7 +619,7 @@ export async function adminListUsers(
 
 // ===== Erasure history =====
 
-export interface ErasureListRow {
+export interface ErasureListRow extends ErasureHoldFields {
   erasure_id: string;
   scope_type: string;
   scope_value: string;
@@ -506,6 +632,31 @@ export interface ErasureListRow {
   /** Rows tombstoned by this erasure that were later restored. Non-zero
    *  means "completed" status overstates what's actually erased. */
   reversals_count: number;
+}
+
+/** Mirrors `server/erasure/api/erasure.py::WaitingOnHold`: documents of an erasure a
+ *  legal hold keeps, not erased yet. */
+export interface WaitingOnHold {
+  /** "H-7"; null when no active hold keeps the documents any more: their hold was
+   *  released, and the release leg erases them on its next pass. */
+  hold_id: string | null;
+  /** The namespace of the hold and its documents. */
+  namespace: string;
+  documents: number;
+  /** Turns of a speaker erasure the hold keeps. */
+  turns: number;
+}
+
+/** The hold fields of `erasure.status` and `erasure.list`, answered to an admin of the
+ *  namespaces they count only (absent otherwise, and from a server a release behind). */
+export interface ErasureHoldFields {
+  /** Documents the erasure skipped because a legal hold covered them, finished or not. */
+  held_skipped?: number;
+  /** Per hold, the documents not erased yet; absent when none waits. */
+  waiting_on_holds?: WaitingOnHold[];
+  /** The scope reaches namespaces whose holds the caller may not read, so both fields
+   *  count only the namespaces it can read. */
+  holds_partial?: boolean;
 }
 
 /** Audit roll-up of every erasure ever issued in this org. Scoped
@@ -547,20 +698,20 @@ export interface ErasureRequestResult {
   failure_reason: string;
 }
 
-/** POST /v1/erasure.request: runs the delete saga and answers when it ends. `purge`
- *  hard-deletes instead of tombstoning, with no restore window. */
+/** POST /v1/erasure.request: runs the delete saga, which deletes every row of the scope
+ *  with no restore window, and answers when it ends, or `in_progress` when another run
+ *  of it is still at work. */
 export async function requestErasure(
   org: string,
   scope: ErasureScope,
   requester: string,
-  purge: boolean,
   signal?: AbortSignal,
 ): Promise<ErasureRequestResult> {
-  return post("/v1/erasure.request", { org, ...scope, requester, purge }, signal);
+  return post("/v1/erasure.request", { org, ...scope, requester }, signal);
 }
 
 /** Mirrors `server/erasure/api/erasure.py::ErasureStatusOutput` (the parts shown). */
-export interface ErasureStatus {
+export interface ErasureStatus extends ErasureHoldFields {
   found: boolean;
   erasure_id: string;
   scope_type: string | null;
@@ -574,6 +725,21 @@ export interface ErasureStatus {
   residue_count: number;
   residue: Record<string, number>;
   verified_at: string | null;
+  /** For a user erasure: the organization's sources in collections no one can read now
+   *  (its present state, no part of the receipt). `null` could not be read; absent from a
+   *  server a release behind. */
+  sources_without_reader?: SourceWithoutReader[] | null;
+  /** The list above is cut: more sources exist than it names. */
+  sources_without_reader_truncated?: boolean;
+}
+
+/** Mirrors `server/erasure/api/erasure.py::SourceWithoutReader`. */
+export interface SourceWithoutReader {
+  /** The collection that holds the source. */
+  namespace: string;
+  name: string;
+  /** As `knowledge.source.list` answers it. */
+  kind: string;
 }
 
 export async function getErasureStatus(erasureId: string, opts: RequestOpts = {}): Promise<ErasureStatus> {
@@ -1003,6 +1169,8 @@ export interface MemoryHistoryEntry {
   pinned?: boolean;
   // State a version can change with the value unchanged.
   status?: string;
+  /** The stored reason of a rejected version; null where none is stored or its text is not served. */
+  rejection_reason?: string | null;
   conflict_with?: string[];
   tags?: string[];
   verified_at?: string | null;
@@ -1011,15 +1179,45 @@ export interface MemoryHistoryEntry {
   lock_mode?: string;
   lock_reason?: string;
   lock_until?: string | null;
+  // Who wrote the version, and its source.
+  actor?: string;
+  source_class?: string;
+  redaction_reason?: string;
+  /** `refused`: the text matches a deletion and is not returned. */
+  withheld?: string | null;
+  /** The record-time period the version stood for; `end` is null for the newest. */
+  held_for?: { start: string; end: string | null } | null;
+  /** When the retirement the version records took effect. */
+  retired_at?: string | null;
+  /** When the content starts to hold; null when it held from an unknown time until `valid_to`. */
+  valid_from?: string | null;
+  /** Where `valid_from` comes from, or would: `stated`, `anchor` or `first_write`. */
+  valid_basis?: string | null;
+  /** When the content stops holding; null while it still holds. */
+  valid_to?: string | null;
+  /** The version is a correction of a past period, written by `memory.amend`. */
+  amend?: boolean;
 }
 
-/** Version-by-version timeline for a single memory key. */
+/** Version-by-version timeline for a single memory key, newest first. `since` and `until`
+ *  are record times that keep the versions recorded after the one and by the other, and
+ *  `cursor` is the `next_cursor` of the page before, sent with the same period. A server
+ *  that does not read one of the three names it in `ignored_args` and answers the newest
+ *  versions: that is a failed read, not the period asked. */
 export async function memoryHistory(
   id: Identity,
   memoryKey: string,
   limit: number = 10,
-): Promise<{ rows: MemoryHistoryEntry[] }> {
-  return post("/v1/memory.history", { ...id, memory_key: memoryKey, limit });
+  period: { since?: string; until?: string; cursor?: string } = {},
+): Promise<{ rows: MemoryHistoryEntry[]; next_cursor?: string | null }> {
+  const sent = Object.fromEntries(Object.entries(period).filter(([, value]) => value));
+  const out = await post<{ rows: MemoryHistoryEntry[]; next_cursor?: string | null; ignored_args?: string[] }>(
+    "/v1/memory.history",
+    { ...id, memory_key: memoryKey, limit, ...sent },
+  );
+  const ignored = (out.ignored_args ?? []).filter((name) => name in sent);
+  if (ignored.length) throw new Error(`This server does not read ${ignored.join(", ")} on memory.history.`);
+  return out;
 }
 
 export interface RelatedMemoryRow {
@@ -1091,21 +1289,77 @@ export async function adminSettingsList(opts: RequestOpts = {}): Promise<Setting
   return out.settings;
 }
 
+/** Mirrors `SettingWarningSource`: a source a warning names. */
+export interface SettingWarningSource {
+  org: string;
+  namespace: string;
+  name: string;
+  /** Seconds between the source's last two turns that ended without an error. */
+  gap_seconds: number;
+}
+
+/** Mirrors `SettingWarning`: what a stored change means for sources already there. */
+export interface SettingWarning {
+  /** bound_shorter_than_turns · interval_reaches_bound · advice_unavailable. */
+  code: string;
+  setting: string;
+  previous?: unknown;
+  // As on `SettingChange`; absent or null on a warning that carries no value before.
+  previous_source?: string | null;
+  sources?: SettingWarningSource[];
+  /** Sources outside the bound beyond the ones named. */
+  more?: number;
+}
+
+/** A stored change: the setting's row after it (null after the reset of a setting the
+ *  answering replica does not have), and its warnings (none from an older server). */
+export interface SettingChanged {
+  setting: SettingRow | null;
+  warnings: SettingWarning[];
+}
+
+type SettingSetAnswer = { setting: SettingRow | null; warnings?: SettingWarning[] };
+
 /** POST /v1/admin/settings.set — override a live setting, refused (409) unless `expected`
  *  is still the value in force. */
-export async function adminSettingSet(name: string, value: unknown, expected: unknown): Promise<SettingRow> {
-  const out = await post<{ setting: SettingRow }>("/v1/admin/settings.set", { name, value, expected });
-  return out.setting;
+export async function adminSettingSet(name: string, value: unknown, expected: unknown): Promise<SettingChanged> {
+  const out = await post<SettingSetAnswer>("/v1/admin/settings.set", { name, value, expected });
+  return { setting: out.setting, warnings: out.warnings ?? [] };
 }
 
 /** POST /v1/admin/settings.set with `clear` — back to the environment's value or the default. */
-export async function adminSettingReset(name: string, expected: unknown): Promise<SettingRow> {
-  const out = await post<{ setting: SettingRow }>("/v1/admin/settings.set", { name, clear: true, expected });
-  return out.setting;
+export async function adminSettingReset(name: string, expected: unknown): Promise<SettingChanged> {
+  const out = await post<SettingSetAnswer>("/v1/admin/settings.set", { name, clear: true, expected });
+  return { setting: out.setting, warnings: out.warnings ?? [] };
 }
 
 /** POST /v1/admin/settings.history — recorded changes, newest first. */
 export async function adminSettingsHistory(name = "", limit = 50, opts: RequestOpts = {}): Promise<SettingChange[]> {
   const out = await post<{ changes: SettingChange[] }>("/v1/admin/settings.history", { name, limit }, opts.signal);
   return out.changes;
+}
+
+/** Per-agent rollup over agent_events. Filters out sentinels server-side
+ *  so the UI only sees real clients. Empty namespace = org-wide. */
+export async function listConnectedAgents(
+  id: Pick<Identity, "org"> & { namespace?: string; window_hours?: number },
+  opts: RequestOpts = {},
+): Promise<{ rows: ConnectedAgentRow[]; window_hours: number }> {
+  const body: Record<string, unknown> = {
+    org: id.org,
+    window_hours: id.window_hours ?? 24,
+  };
+  if (id.namespace) body["namespace"] = id.namespace;
+  return post("/v1/agents.connected", body, opts.signal);
+}
+
+/** Org-wide 24h LLM spend rollup (all namespaces in the org). For
+ *  admin visibility into "what's this tenant burning across the
+ *  whole org" without per-namespace summation. */
+export async function getOrgBudgetStatus(id: Pick<Identity, "org">, opts: RequestOpts = {}): Promise<BudgetStatus> {
+  return post("/v1/cost.budget_status", { org: id.org }, opts.signal);
+}
+
+export async function claimRelease(org: string, namespace: string, reason: string = ""): Promise<ClaimReleaseResponse> {
+  return post<ClaimReleaseResponse>("/v1/admin/claim_release", { org, namespace, reason });
 }

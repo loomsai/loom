@@ -1,0 +1,11 @@
+flowchart TB
+%% code.diagram module at 1a2b3c4
+n1["code/"]
+n2["core/"]
+n3["memory/"]
+n4["7 more not shown"]
+n1 -->|"52 calls"| n2
+n3 -.->|"2 calls"| n1
+n3 -->|"18 calls"| n2
+classDef more fill:#f1f3f5,stroke:#868e96,stroke-dasharray:4 3,color:#212529
+class n4 more

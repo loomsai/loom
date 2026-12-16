@@ -8,6 +8,10 @@ count is above zero at warning severity or worse, or, for the system-state and
 intentional-read rules, when its count is above zero. The run prints the per-rule table
 and asserts precision and recall of 1.0 over every rule that ran.
 
+namespace.validate runs with a conflict age of zero. Its default of seven days hides a
+conflict the test wrote a moment ago, so only at zero does the conflict rule fire on the
+case that holds a conflicting pair and prove that no other case holds one.
+
 Run: LOOM_BASE_URL=... LOOM_CH_HOST=... pytest -s tests/integration/test_findings_labeled_cases.py
 """
 
@@ -37,13 +41,43 @@ Case = Callable[["_Ns"], Awaitable[None]]
 # A procedure body memory.set keeps as procedural: a situation and at least two steps.
 _PROCEDURE = {"situation": "a node is stuck draining", "steps": ["drain", "restart", "verify"]}
 
+# The background every case writes. The texts of a case share no template: two rows that
+# read alike are a conflict to memory.set, which only the conflicting case may hold. None
+# holds a word the validation reads as a time cue ("recently", a month, a year).
+_CLAIMS = (
+    "The deploy window for the billing service is Tuesday.",
+    "Rollbacks need a second approver from the platform team.",
+    "Staging data is refreshed from a masked snapshot every night.",
+    "Incident notes are kept in the shared operations handbook.",
+)
+
+_ENCODED_CONFIGS = {
+    "cfg/billing": {"service": "billing", "owner": "payments"},
+    "cfg/search": {"index": "catalog", "shards": 12, "replicas": 2},
+    "cfg/mail": {"sender": "outbound-mail", "retry_limit": 5, "backoff": "exponential"},
+    "cfg/cache": {"ttl_seconds": 300, "eviction": "lru"},
+    "cfg/gateway": {"timeout_ms": 1500, "regions": ["east", "west"]},
+    "cfg/reports": {"schedule": "hourly", "format": "parquet", "bucket": "analytics"},
+}
+
+_TYPED_RECORDS = {
+    "svc/api/limits": {"cpu": 2, "memory_gb": 8},
+    "svc/worker/retries": {"attempts": 5, "backoff_seconds": 30},
+    "svc/search/shards": {"primary": 12, "replicas": 2},
+    "svc/mail/quota": {"per_hour": 400, "burst": 50},
+}
+
 
 class _Ns:
-    def __init__(self, c: httpx.AsyncClient, ch: Any, name: str) -> None:
-        self.c, self.ch, self.name = c, ch, name
+    def __init__(self, c: httpx.AsyncClient, ch: Any, name: str, admin_token: str) -> None:
+        self.c, self.ch, self.name, self.admin_token = c, ch, name, admin_token
 
-    async def op(self, op: str, body: dict[str, Any]) -> dict[str, Any]:
-        r = await self.c.post(f"/v1/{op}", json={"org": ORG, "namespace": self.name, **body})
+    async def op(self, op: str, body: dict[str, Any], *, as_admin: bool = False) -> dict[str, Any]:
+        # The admin token replaces the client's writer token for this one request.
+        headers = {"Authorization": f"Bearer {self.admin_token}"} if as_admin else None
+        r = await self.c.post(
+            f"/v1/{op}", json={"org": ORG, "namespace": self.name, **body}, headers=headers
+        )
         assert r.status_code == 200, (op, r.text[:400])
         return r.json()
 
@@ -69,15 +103,24 @@ class _Ns:
             == 0
         )
 
+    async def last_write_aged(self) -> bool:
+        """ClickHouse's clock is past the second of the namespace's newest write."""
+        return bool(
+            self.count(
+                "SELECT max(updated_at) < now() FROM loom.memory "
+                "WHERE org = {org:String} AND namespace = {ns:String}"
+            )
+        )
+
     def count(self, sql: str, **params: Any) -> int:
         rows = self.ch.query(sql, parameters={"org": ORG, "ns": self.name, **params}).result_rows
         return int(rows[0][0])
 
 
-async def _claims(ns: _Ns, n: int = 4) -> None:
+async def _claims(ns: _Ns) -> None:
     """Plain, readable claims: the background every case writes."""
-    for i in range(n):
-        await ns.set(f"team/fact/{i}", f"The deploy window for service {i} is Tuesday.")
+    for i, claim in enumerate(_CLAIMS):
+        await ns.set(f"team/fact/{i}", claim)
 
 
 async def clean(ns: _Ns) -> None:
@@ -88,8 +131,8 @@ async def clean(ns: _Ns) -> None:
 
 async def double_encoded(ns: _Ns) -> None:
     await _claims(ns)
-    for i in range(6):
-        await ns.set(f"cfg/svc/{i}", json.dumps({"service": f"s{i}", "owner": "payments"}))
+    for key, config in _ENCODED_CONFIGS.items():
+        await ns.set(key, json.dumps(config))
 
 
 async def oversized(ns: _Ns) -> None:
@@ -104,8 +147,8 @@ async def hash_keys(ns: _Ns) -> None:
 
 async def valid_typed_records(ns: _Ns) -> None:
     await _claims(ns)
-    for i in range(4):
-        await ns.set(f"svc/{i}/limits", {"cpu": i + 1, "memory_gb": 4 * (i + 1)})
+    for key, record in _TYPED_RECORDS.items():
+        await ns.set(key, record)
     await ns.set("runbook/restart", _PROCEDURE, memory_type="procedural")
 
 
@@ -123,6 +166,35 @@ async def stale_records(ns: _Ns) -> None:
     await ns.op("memory.update_by_id", {"memory_id": w["memory_id"], "value": "Fridays now."})
     ended = (datetime.now(UTC) - timedelta(days=3)).replace(tzinfo=None).isoformat()
     await ns.set("oncall/rota", "Alex is on call.", valid_to=ended)
+
+
+async def conflicting_records(ns: _Ns) -> None:
+    # The namespace's own threshold, so the pair is flagged on any embedder.
+    await ns.op(
+        "namespace.register",
+        {"owner_email": "itest@loom", "conflict_threshold": 0.60},
+        as_admin=True,
+    )
+    await _claims(ns)
+    await ns.set(
+        "billing/refund-approver",
+        "A refund above the daily limit needs approval from the finance lead.",
+        memory_type="semantic",
+    )
+    # memory.set reads a write's peers from the vector rows.
+    await eventually(ns.all_embedded, description="the first fact's vector lands")
+    second = await ns.set(
+        "billing/refund-approval",
+        "A refund above the daily limit needs approval from the support lead.",
+        memory_type="semantic",
+    )
+    assert second["conflict_verdict"] == "conflict", second
+    # Both flags are written before memory.set answers.
+    n = ns.count(
+        "SELECT count() FROM loom.memory FINAL WHERE org = {org:String} "
+        "AND namespace = {ns:String} AND tombstoned_at IS NULL AND status = 'conflicted'"
+    )
+    assert n == 2, f"{n} rows are flagged as conflicting: only the pair may be"
 
 
 async def delayed_indexing(ns: _Ns) -> None:
@@ -188,6 +260,7 @@ CASES: dict[str, tuple[Case, set[str]]] = {
         {"intentional_exact_key_reads"},
     ),
     "stale_records": (stale_records, {"stale_verification", "stale_valid_to"}),
+    "conflicting_records": (conflicting_records, {"conflicted_aging"}),
     "delayed_indexing": (delayed_indexing, {"index_backlog"}),
     "unavailable_telemetry": (unavailable_telemetry, {"telemetry_unavailable"}),
 }
@@ -214,20 +287,30 @@ async def test_labeled_cases_score_full_precision_and_recall(
 ) -> None:
     names = {case: f"lb-{case.replace('_', '-')[:20]}-{uuid.uuid4().hex[:4]}" for case in CASES}
     token = mint_test_token(org=ORG, namespaces=list(names.values()), roles=["writer"])
+    # namespace.register needs an admin: for the one namespace that sets a threshold.
+    admin_token = mint_test_token(
+        org=ORG, namespaces=[names["conflicting_records"]], roles=["admin"]
+    )
     scores: dict[str, list[int]] = {}  # rule -> [tp, fp, fn]
     errors: list[str] = []
     async with httpx.AsyncClient(
         base_url=control_plane_url, timeout=60, headers={"Authorization": f"Bearer {token}"}
     ) as c:
         for case, (build, labels) in CASES.items():
-            ns = _Ns(c, ch_client, names[case])
+            ns = _Ns(c, ch_client, names[case], admin_token)
             await build(ns)
             if case != "delayed_indexing":
                 # Audit once every row is embedded: a row the worker has not reached yet is
                 # an indexing backlog, which only the delayed case is labelled with.
                 await eventually(ns.all_embedded, description=f"{case}: rows embedded")
+            # updated_at is whole seconds and the conflict rule compares with a strict `<`:
+            # a report in the second of a case's last write would not count that row.
+            await eventually(
+                ns.last_write_aged, description=f"{case}: the last write's second has passed"
+            )
             audit = await ns.op("namespace.audit", {"window_seconds": 3600})
-            validate = await ns.op("namespace.validate", {})
+            # At age zero a conflict of any age is counted, on whichever case holds one.
+            validate = await ns.op("namespace.validate", {"conflict_age_seconds": 0})
             raised, ran = _raised(audit, validate)
             assert labels <= ran, (case, labels - ran)
             for rule in ran:

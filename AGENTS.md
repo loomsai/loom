@@ -5,7 +5,7 @@ Loom is a memory, knowledge, and observability data plane for AI agents, built o
 ## Layout
 
 - `server/` — FastAPI control plane. One package per plane (`memory/`, `code/`, `tracker/`, `knowledge/`, `erasure/`, `tasks/`, `identity/`, `insights/`), each split into `api/` (wire models, `Operation` declarations), `app/` (handlers), `domain/` (pure logic, no I/O), `store/` (every ClickHouse statement and row builder) and `workers/`; `tests/unit/test_package_contracts.py` enforces the import direction. `server/operations/registry.py` collects every op; `server/transport/` serves them over HTTP (`POST /v1/{op}`) and MCP; `server/core/ch.py` is the one ClickHouse client.
-- `sdk/python/`, `sdk/typescript/`, `frontend/` (the dashboard, served at `/`), `extractor/` (the document extractor service, run apart from the server), `schemas/migrations/` (numbered SQL; `schemas/schema.sql` is generated), `integrations/` (the Claude Code and Codex plugins), `bench/`, `dev/`, `deploy/` (ClickHouse config, the proxy, the Helm chart), `docs/`.
+- `sdk/python/`, `sdk/typescript/`, `frontend/` (the dashboard, served at `/`), `extractor/` (the document extractor service, run apart from the server), `source_worker/` (the standalone MCP source worker that holds upstream credentials), `lite/` (the Loom Lite package, which pins the server wheel), `schemas/migrations/` (numbered SQL; `schemas/schema.sql` is generated), `integrations/` (the Claude Code and Codex plugins), `bench/`, `dev/`, `deploy/` (ClickHouse config, the proxy, the Helm chart), `docs/`.
 - The full map: [repository guide](docs/development/repository-guide.md), `docs/architecture/server-layout.md`.
 
 ## Rules by area
@@ -64,8 +64,8 @@ Each line is a rule; the skill named after it is the procedure (`.claude/skills/
 - **One task, one worktree from `origin/main`, its own ClickHouse.** The branch ref `main` and the git stash are shared by every worktree, so a linked worktree never checks out `main` and nobody uses `git stash` (a WIP commit instead). Tests and migrations run against a ClickHouse you started, never one you found listening (`loom-dev-setup`).
 - **Shared machine**: stop every server, container and background run you started before you report, and remove only what you created, by exact name, never by a prefix filter.
 - **Run local format, lint, type checks and focused tests before the push**, fixing failures at the source. The full unit suite and other heavy checks run in CI; they are not mandatory local push gates (`loom-pre-push`; what else a change must touch: `loom-change`).
-- **A pull request** is one concern with a title that says what is now true, a public body from the template, signed-off commits, a fresh review at every push and a squash merge on green (`loom-ship-pr`, `loom-review`, `loom-address-review`). Issues: `loom-file-issue`.
-- **A release** is cut, soaked as a release candidate and checked from outside, and every step others see is the owner's to start (`loom-release`).
+- **A pull request** is one concern with a title that says what is now true, a public body from the template, signed-off commits, a fresh review at every push and a squash merge on green, except a `release/X.Y` line merged into `main` after a dead tag, which takes a merge commit (`loom-ship-pr`, `loom-review`, `loom-address-review`). Issues: `loom-file-issue`.
+- **A release** starts at the owner's request, which covers merging its pull request, the tag and the registry publication; it publishes the final once a gating image scan passed, and verifies it from outside. Soak a candidate when requested (`loom-release`).
 - **Benchmarks run only on request**: they spend provider money and hours (`loom-bench`).
 - **Committed and posted text** is plain technical English: the fact first, short comments that say why, no history, dates, people, hosts, internal namespaces or other products' names (`loom-writing`; `tests/unit/test_public_copy.py`).
 

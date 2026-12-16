@@ -1,0 +1,523 @@
+{
+  "knowledge.source.worker.claim": {
+    "input": {
+      "properties": {
+        "org": {
+          "type": "string"
+        },
+        "profile_digests": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 64,
+          "minItems": 1,
+          "type": "array"
+        },
+        "readers": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 16,
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "org",
+        "readers",
+        "profile_digests"
+      ],
+      "type": "object"
+    },
+    "output": {
+      "$defs": {
+        "KnowledgeSourceWorkerAttention": {
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "namespace": {
+              "type": "string"
+            },
+            "reason": {
+              "default": "",
+              "type": "string"
+            },
+            "status": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "namespace",
+            "name",
+            "status"
+          ],
+          "type": "object"
+        },
+        "KnowledgeSourceWorkerItem": {
+          "properties": {
+            "id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "type": "object"
+        },
+        "KnowledgeSourceWorkerTurn": {
+          "properties": {
+            "changed_since": {
+              "type": "boolean"
+            },
+            "checkpoint": {
+              "default": "",
+              "type": "string"
+            },
+            "excluded": {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 1000,
+              "type": "array"
+            },
+            "full": {
+              "type": "boolean"
+            },
+            "generation": {
+              "type": "integer"
+            },
+            "items": {
+              "items": {
+                "$ref": "#/$defs/KnowledgeSourceWorkerItem"
+              },
+              "type": "array"
+            },
+            "name": {
+              "type": "string"
+            },
+            "namespace": {
+              "type": "string"
+            },
+            "profile_digest": {
+              "type": "string"
+            },
+            "reader": {
+              "type": "string"
+            },
+            "ref": {
+              "type": "string"
+            },
+            "remaining_documents": {
+              "default": 0,
+              "type": "integer"
+            },
+            "selection": {
+              "type": "string"
+            },
+            "source_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "namespace",
+            "name",
+            "source_id",
+            "reader",
+            "ref",
+            "generation",
+            "profile_digest",
+            "selection",
+            "changed_since",
+            "full"
+          ],
+          "type": "object"
+        }
+      },
+      "properties": {
+        "attention": {
+          "items": {
+            "$ref": "#/$defs/KnowledgeSourceWorkerAttention"
+          },
+          "type": "array"
+        },
+        "claim": {
+          "default": "",
+          "type": "string"
+        },
+        "retry_after_s": {
+          "default": 0,
+          "type": "integer"
+        },
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KnowledgeSourceWorkerTurn"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "status": {
+          "type": "string"
+        },
+        "turn_ends_in_s": {
+          "default": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "type": "object"
+    }
+  },
+  "knowledge.source.worker.commit": {
+    "input": {
+      "$defs": {
+        "KnowledgeSourceWorkerCounts": {
+          "properties": {
+            "absent": {
+              "default": 0,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "failed": {
+              "default": 0,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "listed": {
+              "default": 0,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "over_budget": {
+              "default": 0,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "over_cap": {
+              "default": 0,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "too_large": {
+              "default": 0,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "unchanged": {
+              "default": 0,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "uploaded": {
+              "default": 0,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
+        "KnowledgeSourceWorkerObservation": {
+          "properties": {
+            "document_id": {
+              "maxLength": 2048,
+              "minLength": 1,
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "gone",
+                "absent",
+                "denied"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "document_id",
+            "kind"
+          ],
+          "type": "object"
+        }
+      },
+      "properties": {
+        "checkpoint": {
+          "default": "",
+          "maxLength": 4096,
+          "type": "string"
+        },
+        "claim": {
+          "maxLength": 256,
+          "type": "string"
+        },
+        "counts": {
+          "$ref": "#/$defs/KnowledgeSourceWorkerCounts"
+        },
+        "done": {
+          "default": false,
+          "type": "boolean"
+        },
+        "error": {
+          "default": "",
+          "maxLength": 32,
+          "type": "string"
+        },
+        "listing": {
+          "default": "partial",
+          "enum": [
+            "complete",
+            "partial"
+          ],
+          "type": "string"
+        },
+        "name": {
+          "maxLength": 64,
+          "type": "string"
+        },
+        "namespace": {
+          "type": "string"
+        },
+        "observations": {
+          "items": {
+            "$ref": "#/$defs/KnowledgeSourceWorkerObservation"
+          },
+          "type": "array"
+        },
+        "org": {
+          "type": "string"
+        },
+        "seq": {
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "org",
+        "namespace",
+        "name",
+        "claim",
+        "seq"
+      ],
+      "type": "object"
+    },
+    "output": {
+      "properties": {
+        "absent_held": {
+          "default": 0,
+          "type": "integer"
+        },
+        "next_due_s": {
+          "default": 0,
+          "type": "integer"
+        },
+        "retired": {
+          "default": 0,
+          "type": "integer"
+        },
+        "source_id": {
+          "default": "",
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "type": "object"
+    }
+  },
+  "knowledge.source.worker.put": {
+    "input": {
+      "properties": {
+        "claim": {
+          "maxLength": 256,
+          "type": "string"
+        },
+        "document_id": {
+          "maxLength": 2048,
+          "minLength": 1,
+          "type": "string"
+        },
+        "mime_type": {
+          "pattern": "^text/(plain|markdown)$",
+          "type": "string"
+        },
+        "modified_at": {
+          "default": "",
+          "maxLength": 40,
+          "type": "string"
+        },
+        "name": {
+          "maxLength": 64,
+          "type": "string"
+        },
+        "namespace": {
+          "type": "string"
+        },
+        "org": {
+          "type": "string"
+        },
+        "payload": {
+          "maxLength": 8000000,
+          "type": "string"
+        },
+        "payload_encoding": {
+          "default": "identity",
+          "enum": [
+            "identity",
+            "gzip"
+          ],
+          "type": "string"
+        },
+        "revision": {
+          "maxLength": 2048,
+          "type": "string"
+        },
+        "source_link": {
+          "default": "",
+          "maxLength": 2048,
+          "type": "string"
+        },
+        "tags": {
+          "items": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 32,
+          "type": "array"
+        },
+        "text_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "title": {
+          "maxLength": 4096,
+          "type": "string"
+        }
+      },
+      "required": [
+        "org",
+        "namespace",
+        "name",
+        "claim",
+        "document_id",
+        "revision",
+        "text_sha256",
+        "title",
+        "mime_type",
+        "payload"
+      ],
+      "type": "object"
+    },
+    "output": {
+      "properties": {
+        "source_uri": {
+          "default": "",
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "type": "object"
+    }
+  },
+  "knowledge.source.worker.stored": {
+    "input": {
+      "properties": {
+        "after": {
+          "default": "",
+          "maxLength": 64,
+          "type": "string"
+        },
+        "claim": {
+          "maxLength": 256,
+          "type": "string"
+        },
+        "document_ids": {
+          "items": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 500,
+          "type": "array"
+        },
+        "limit": {
+          "default": 500,
+          "maximum": 500,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "name": {
+          "maxLength": 64,
+          "type": "string"
+        },
+        "namespace": {
+          "type": "string"
+        },
+        "org": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "org",
+        "namespace",
+        "name",
+        "claim"
+      ],
+      "type": "object"
+    },
+    "output": {
+      "$defs": {
+        "KnowledgeSourceWorkerStoredItem": {
+          "properties": {
+            "content_sha256": {
+              "type": "string"
+            },
+            "document_id": {
+              "type": "string"
+            },
+            "revision": {
+              "type": "string"
+            },
+            "searchable": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "document_id",
+            "revision",
+            "content_sha256",
+            "searchable"
+          ],
+          "type": "object"
+        }
+      },
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/$defs/KnowledgeSourceWorkerStoredItem"
+          },
+          "type": "array"
+        },
+        "next": {
+          "default": "",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    }
+  }
+}

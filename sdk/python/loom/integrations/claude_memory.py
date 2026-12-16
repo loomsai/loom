@@ -212,7 +212,9 @@ class AsyncLoomMemoryTool(BetaAsyncAbstractMemoryTool):
 
     async def _text(self, path: str) -> str | None:
         doc = await self._agent.knowledge.get(self._store.uri(path))
-        return None if doc is None else str(doc.get("content") or "")
+        if doc is None or not doc.get("found"):  # a deleted, replaced address holds no text
+            return None
+        return str(doc.get("content") or "")
 
     async def _write(self, path: str, text: str) -> None:
         await self._agent.knowledge.upsert(

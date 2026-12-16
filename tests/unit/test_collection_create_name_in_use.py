@@ -61,6 +61,7 @@ def test_a_collection_name_holding_data_is_taken(
     monkeypatch.setattr(collections.collections_repo, "stored_version", _zero)
     monkeypatch.setattr(collections.grant_cache, "changed", _none)
     monkeypatch.setattr(collections, "insert_admin_grant", _write)
+    monkeypatch.setattr(collections, "_copy_parent_rules", _none)
     monkeypatch.setattr(collections, "get_client", _CH)
     monkeypatch.setattr(collections.grants_repo, "list_active", _no_grants)
     monkeypatch.setattr(collections, "resolve_subject", lambda *_a, **_k: "user:mallory")

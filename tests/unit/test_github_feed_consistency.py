@@ -10,6 +10,7 @@ import pytest
 
 from server.core import ch
 from server.tracker.app import github_feed as app
+from server.tracker.domain import github_feed as domain
 from server.tracker.store import github_feed as store
 
 NOW = datetime(2025, 1, 2, microsecond=123000, tzinfo=UTC)
@@ -97,13 +98,13 @@ async def test_old_public_observation_cannot_replace_acknowledged_private_revisi
     private_revision = state.latest["revision"]
     published = await app._publish(
         state.client,
+        app._PROVIDERS["github"],
         dict(state.stale),
         OWNER,
         TARGET,
         "items",
-        None,
-        {},
-        app._Observation(7, False, NOW),
+        domain.Scan(0, {}, [], None),
+        app._Observation(7, False, NOW, ""),
     )
     assert published is False
     assert state.latest["is_private"] == 1 and state.latest["revision"] == private_revision

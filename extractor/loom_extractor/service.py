@@ -10,26 +10,35 @@
 
 Every `/v1` call needs `Authorization: Bearer <LOOM_EXTRACTOR_TOKEN>`. Each
 extraction runs in a child process (`child`) under its own memory and CPU
-limits, killed at the wall-clock timeout or when its output passes the
-artifact bound; at most `concurrency` (1 by default) read their source and run
+limits (on macOS the service stops a child past its memory, `_watch_memory`),
+killed at the wall-clock timeout or when its output passes the artifact bound;
+at most `concurrency` (1 by default) read their source and run
 at once, and the rest wait. The service and every child are non-dumpable, so
 a child cannot read the token through /proc; they set no-new-privileges, so
 no exec gives a child a privilege; a child can start no process, so none
 outlives its extraction; and a child can make no socket (seccomp), so one a
 hostile source takes over reaches no address while it runs alone (concurrency 1,
-the default; see `Config.concurrency`).
+the default; see `Config.concurrency`). On macOS a Seatbelt profile stands for
+those (`child.confine`). With `LOOM_EXTRACTOR_PRIVATE_DIR` (a supervisor sets it to
+its data directory when the extractor runs as the user, with no container
+around it) a child reads only what Python loads it from and the system's own
+files and nothing in that directory: Landlock on Linux, which the service then
+requires; on macOS the profile holds a child to those reads with or without it.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
+import functools
 import hmac
 import json
 import math
 import os
 import re
 import signal
+import struct
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -61,6 +70,18 @@ _CHILD_MODULE = "loom_extractor.child"
 _LANGUAGES = re.compile(r"[a-z][a-z_]{1,15}(\+[a-z][a-z_]{1,15}){0,7}")
 
 
+def number[N: (int, float)](env: Mapping[str, str], name: str, default: N, kind: type[N]) -> N:
+    """The setting `name` read as `kind`, or `default` when it is unset; a value
+    that is not one raises SystemExit naming the setting."""
+    if name not in env:
+        return default
+    try:
+        return kind(env[name])
+    except ValueError:
+        whole = "a whole number" if kind is int else "a number"
+        raise SystemExit(f"{name} must be {whole}, not {env[name]!r}") from None
+
+
 @dataclass(frozen=True)
 class Config:
     token: str
@@ -77,6 +98,8 @@ class Config:
     ocr: bool = True
     ocr_languages: str = "eng"
     ocr_max_images: int = 30
+    # A directory a child may not read (`child.confine`): the user's own data.
+    private_dir: str = ""
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> Config:
@@ -89,17 +112,20 @@ class Config:
         d = cls(token=token)
         config = cls(
             token=token,
-            timeout_s=float(env.get("LOOM_EXTRACTOR_TIMEOUT_S", d.timeout_s)),
-            memory_mb=int(env.get("LOOM_EXTRACTOR_MEMORY_MB", d.memory_mb)),
-            concurrency=int(env.get("LOOM_EXTRACTOR_CONCURRENCY", d.concurrency)),
-            max_bytes=int(env.get("LOOM_EXTRACTOR_MAX_BYTES", d.max_bytes)),
-            max_artifact_bytes=int(
-                env.get("LOOM_EXTRACTOR_MAX_ARTIFACT_BYTES", d.max_artifact_bytes)
+            timeout_s=number(env, "LOOM_EXTRACTOR_TIMEOUT_S", d.timeout_s, float),
+            memory_mb=number(env, "LOOM_EXTRACTOR_MEMORY_MB", d.memory_mb, int),
+            concurrency=number(env, "LOOM_EXTRACTOR_CONCURRENCY", d.concurrency, int),
+            max_bytes=number(env, "LOOM_EXTRACTOR_MAX_BYTES", d.max_bytes, int),
+            max_artifact_bytes=number(
+                env, "LOOM_EXTRACTOR_MAX_ARTIFACT_BYTES", d.max_artifact_bytes, int
             ),
             ocr=env.get("LOOM_EXTRACTOR_OCR", "on") != "off",
             ocr_languages=env.get("LOOM_EXTRACTOR_OCR_LANGUAGES", d.ocr_languages),
-            ocr_max_images=int(env.get("LOOM_EXTRACTOR_OCR_MAX_IMAGES", d.ocr_max_images)),
+            ocr_max_images=number(env, "LOOM_EXTRACTOR_OCR_MAX_IMAGES", d.ocr_max_images, int),
+            private_dir=env.get("LOOM_EXTRACTOR_PRIVATE_DIR", d.private_dir),
         )
+        if config.private_dir and not os.path.isabs(config.private_dir):
+            raise SystemExit("LOOM_EXTRACTOR_PRIVATE_DIR must be an absolute path")
         if env.get("LOOM_EXTRACTOR_OCR", "on") not in ("on", "off"):
             raise SystemExit("LOOM_EXTRACTOR_OCR must be on or off")
         if not _LANGUAGES.fullmatch(config.ocr_languages):
@@ -160,6 +186,36 @@ async def _drain(stream: asyncio.StreamReader) -> None:
         pass
 
 
+# How often the service reads a macOS child's memory: a parser that allocates
+# faster than this can pass its limit by what it allocates in one interval.
+_MEMORY_POLL_S = 0.01
+
+
+@functools.cache
+def _libsystem() -> ctypes.CDLL:
+    return ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+
+
+def footprint(pid: int) -> int:
+    """A macOS process's physical footprint in bytes (`proc_pid_rusage`, the
+    figure the kernel kills on under memory pressure: resident and compressed
+    memory), or 0 once it has exited."""
+    info = ctypes.create_string_buffer(96)  # struct rusage_info_v0
+    if _libsystem().proc_pid_rusage(pid, 0, info) != 0:  # RUSAGE_INFO_V0
+        return 0
+    return int(struct.unpack_from("=Q", info, 72)[0])  # ri_phys_footprint
+
+
+async def _watch_memory(pid: int, limit: int, stop: Callable[[], None]) -> None:
+    """macOS, where a child cannot limit its own address space: returns once the
+    child's footprint passes `limit`, when it is stopped; else runs until cancelled."""
+    while True:
+        if footprint(pid) > limit:
+            stop()
+            return
+        await asyncio.sleep(_MEMORY_POLL_S)
+
+
 async def run_child(config: Config, data: bytes, request: dict[str, object]) -> bytes:
     """The artifact JSON of one extraction, or _Refused. The child runs in `/`
     with no environment beyond what Python needs to find this package and the
@@ -174,6 +230,7 @@ async def run_child(config: Config, data: bytes, request: dict[str, object]) -> 
             "languages": config.ocr_languages,
             "max_images": config.ocr_max_images,
         },
+        "private_dir": config.private_dir,
     }
     proc = await asyncio.create_subprocess_exec(
         sys.executable,
@@ -210,11 +267,18 @@ async def run_child(config: Config, data: bytes, request: dict[str, object]) -> 
         )
         return out, await proc.wait()
 
+    memory = (
+        asyncio.ensure_future(_watch_memory(proc.pid, config.memory_mb * 1024 * 1024, stop))
+        if sys.platform == "darwin"
+        else None
+    )
     try:
         out, code = await asyncio.wait_for(run(), config.timeout_s)
     except TimeoutError as e:
         raise _Refused("timeout", f"the extraction took over {config.timeout_s:g} s") from e
     finally:
+        if memory is not None and not memory.done():
+            memory.cancel()
         # On a timeout or a cancel the child is still running: it is stopped, and what
         # it left in the pipes read so they close and `wait` returns, within a bound.
         if proc.returncode is None:
@@ -226,6 +290,8 @@ async def run_child(config: Config, data: bytes, request: dict[str, object]) -> 
             except TimeoutError:
                 # The child is killed. Logging this request would reveal its existence.
                 pass
+    if memory is not None and memory.done() and not memory.cancelled():
+        raise _Refused("resource_limit", "the extraction ran out of its memory limit")
     if out is None:
         raise _Refused("resource_limit", f"the artifact is over {config.max_artifact_bytes} bytes")
     if code == 0:
@@ -265,6 +331,8 @@ def create_app(config: Config) -> Starlette:
                 "contract_version": CONTRACT_VERSION,
                 "extractor": {"name": NAME, "version": VERSION},
                 "max_bytes": config.max_bytes,
+                # every DOCX, HTML and PDF artifact says whether it checked for hidden text
+                "hidden_text": True,
                 "formats": [
                     {"format": fmt, "options": opts} for fmt, opts in _FORMAT_OPTIONS.items()
                 ],

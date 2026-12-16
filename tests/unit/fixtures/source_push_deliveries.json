@@ -1,0 +1,186 @@
+{
+  "linear": [
+    {
+      "relevant": true,
+      "why": "a document added to a project becomes a knowledge document",
+      "body": {
+        "action": "create",
+        "type": "Document",
+        "organizationId": "11111111-1111-4111-8111-111111111111",
+        "webhookTimestamp": 1676056940508
+      }
+    },
+    {
+      "relevant": true,
+      "why": "a document's content is the body a turn writes, and its title and link are the title and address",
+      "body": {
+        "action": "update",
+        "type": "Document",
+        "organizationId": "11111111-1111-4111-8111-111111111111",
+        "webhookTimestamp": 1676056940508
+      }
+    },
+    {
+      "relevant": true,
+      "why": "a removed document is retired once the tracker's API says it is gone",
+      "body": {
+        "action": "remove",
+        "type": "Document",
+        "organizationId": "11111111-1111-4111-8111-111111111111",
+        "webhookTimestamp": 1676056940508
+      }
+    },
+    {
+      "relevant": true,
+      "why": "a turn reads the document list of each listed project, and whether it can depends on the project's state",
+      "body": {
+        "action": "update",
+        "type": "Project",
+        "organizationId": "11111111-1111-4111-8111-111111111111",
+        "webhookTimestamp": 1676056940508
+      }
+    },
+    {
+      "relevant": true,
+      "why": "a listed project the tracker no longer answers for fails the turn, which the source's status then reports",
+      "body": {
+        "action": "remove",
+        "type": "Project",
+        "organizationId": "11111111-1111-4111-8111-111111111111",
+        "webhookTimestamp": 1676056940508
+      }
+    },
+    {
+      "relevant": false,
+      "why": "a turn requests projects and their documents, never an issue",
+      "body": {
+        "action": "create",
+        "type": "Issue",
+        "organizationId": "11111111-1111-4111-8111-111111111111",
+        "webhookTimestamp": 1676056940508
+      }
+    },
+    {
+      "relevant": false,
+      "why": "a turn requests a document's content, never a comment",
+      "body": {
+        "action": "create",
+        "type": "Comment",
+        "organizationId": "11111111-1111-4111-8111-111111111111",
+        "webhookTimestamp": 1676056940508
+      }
+    }
+  ],
+  "notion": [
+    {
+      "relevant": true,
+      "why": "a page's blocks are the body a turn writes",
+      "body": {
+        "type": "page.content_updated",
+        "workspace_id": "22222222-2222-4222-8222-222222222222"
+      }
+    },
+    {
+      "relevant": true,
+      "why": "a page's title property is the title a turn writes",
+      "body": {
+        "type": "page.properties_updated",
+        "workspace_id": "22222222-2222-4222-8222-222222222222"
+      }
+    },
+    {
+      "relevant": true,
+      "why": "a page added to a listed database, or under a listed page, becomes a knowledge document",
+      "body": {
+        "type": "page.created",
+        "workspace_id": "22222222-2222-4222-8222-222222222222"
+      }
+    },
+    {
+      "relevant": true,
+      "why": "a moved page can enter or leave the listed pages and databases",
+      "body": {
+        "type": "page.moved",
+        "workspace_id": "22222222-2222-4222-8222-222222222222"
+      }
+    },
+    {
+      "relevant": true,
+      "why": "a page in the trash is left out of the listing, and a full turn retires its document",
+      "body": {
+        "type": "page.deleted",
+        "workspace_id": "22222222-2222-4222-8222-222222222222"
+      }
+    },
+    {
+      "relevant": true,
+      "why": "a page restored from the trash is listed and written again",
+      "body": {
+        "type": "page.undeleted",
+        "workspace_id": "22222222-2222-4222-8222-222222222222"
+      }
+    },
+    {
+      "relevant": true,
+      "why": "a data source's pages are the rows of a listed database, each a knowledge document",
+      "body": {
+        "type": "data_source.content_updated",
+        "workspace_id": "22222222-2222-4222-8222-222222222222"
+      }
+    },
+    {
+      "relevant": true,
+      "why": "a listed database in the trash fails the turn, which the source's status then reports",
+      "body": {
+        "type": "database.deleted",
+        "workspace_id": "22222222-2222-4222-8222-222222222222"
+      }
+    },
+    {
+      "relevant": false,
+      "why": "a turn requests pages, blocks, databases and data sources, never a comment",
+      "body": {
+        "type": "comment.created",
+        "workspace_id": "22222222-2222-4222-8222-222222222222"
+      }
+    },
+    {
+      "relevant": false,
+      "why": "a turn requests pages, blocks, databases and data sources, never a comment",
+      "body": {
+        "type": "comment.updated",
+        "workspace_id": "22222222-2222-4222-8222-222222222222"
+      }
+    },
+    {
+      "relevant": false,
+      "why": "a turn requests pages, blocks, databases and data sources, never a comment",
+      "body": {
+        "type": "comment.deleted",
+        "workspace_id": "22222222-2222-4222-8222-222222222222"
+      }
+    }
+  ],
+  "gdrive": [
+    {
+      "relevant": true,
+      "why": "the change log gained an item, which can be an edit, a move or a removal of any file the account sees",
+      "headers": {
+        "X-Goog-Channel-ID": "33333333-3333-4333-8333-333333333333",
+        "X-Goog-Channel-Token": "channel-token",
+        "X-Goog-Resource-ID": "watched-resource",
+        "X-Goog-Resource-State": "change"
+      }
+    },
+    {
+      "relevant": false,
+      "why": "a sync message says a channel was created, not that a file changed",
+      "headers": {
+        "X-Goog-Channel-ID": "33333333-3333-4333-8333-333333333333",
+        "X-Goog-Channel-Token": "channel-token",
+        "X-Goog-Resource-ID": "watched-resource",
+        "X-Goog-Resource-State": "sync"
+      }
+    }
+  ]
+}

@@ -1,8 +1,8 @@
 // The API client is split by plane behind the `api.ts` barrel, so a view's client rides
 // in that view's chunk and the shell evaluates only the functions it calls. Importers
 // still import from `api.ts`.
-import { post } from "../api";
-import type { CodeId, RequestOpts } from "../api";
+import { LONG_CALL_MS, post } from "../api";
+import type { CheckSummary, CodeId, RequestOpts, RunDecision, RunSummaryWire } from "../api";
 import type { TierHealth } from "../lib/tierHealth";
 
 // ---------------------------------------------------------------------------
@@ -16,6 +16,9 @@ export interface CodeRepoSummary {
   org: string;
   namespace: string;
   repo: string;
+  /** The repository with its host (`github.com/owner/name`); "" on a row the caller may not
+   *  read. */
+  repo_key?: string;
   branch: string;
   provider?: string;
   profile?: "generic" | "clickhouse";
@@ -23,6 +26,7 @@ export interface CodeRepoSummary {
   quality_warnings?: string[];
   git_head: string;
   clone_head: string;
+  fetch_overdue?: boolean;
   fast_tier_lag: number;
   /** The ENTRY'S compiler tier (the one `scip_producer` names), not the C++ key by name —
    *  a TypeScript repository's scip_lag is its scip-typescript watermark against the tip.
@@ -36,16 +40,17 @@ export interface CodeRepoSummary {
   indexed_at: string;
   last_refresh_at: string;
   counts: Record<string, number>;
-  /** false only for admin-shaped callers without a grant: the entry is shown
-   *  so it can be adopted, but nothing can be read until then. */
+  /** Whether the caller may read code; a false row carries permitted request-only or
+   *  adoption metadata without populated index counts or watermarks. */
   readable?: boolean;
   /** How the namespace is joined and where the caller stands. `open` joins at once
    *  (read-only); `approval` pends on a maintainer; `closed` is not joinable. `my_status`
    *  is `member` with a live grant, `pending` with a request on file, else `none`. */
   join_policy?: "open" | "approval" | "closed";
   my_status?: "none" | "pending" | "member";
-  /** The caller's active role on the entry ("admin" = maintainer), where the entry came
-   *  from, and a self-service entry's first-index stage (queued → cloning → indexing →
+  /** The caller's active role on the entry ("admin" = maintainer; a delegated token's is
+   *  the role its gate admits it at, so its own grant alone may leave it ""), where the entry
+   *  came from, and a self-service entry's first-index stage (queued → cloning → indexing →
    *  ready | error) with a JSON detail. */
   my_role?: "" | "viewer" | "writer" | "admin";
   source?: "config" | "registry";
@@ -71,9 +76,62 @@ export interface CodeRepoSummary {
   searchable?: boolean;
   /** The namespace the repository's documents live in (its trunk branch's). */
   docs_namespace?: string;
+  /** The repository's trunk code namespace, the same on every branch row of it. */
+  primary_namespace?: string;
   /** The trackers this branch links, primary first ([] = none), on a row the caller
    *  maintains; null/absent for a reader. */
   bound_trackers?: string[] | null;
+  /** The repository's Markdown files as documents, the same on every branch row; absent on
+   *  a row the caller may not read and from a server without the option. */
+  documents?: CodeRepoDocuments | null;
+  /** The repository's PR decision switches, the same on every row of it; only on the rows of
+   *  a trunk the caller maintains, and absent from a server without them. */
+  pr_decisions?: CodeRepoPrDecisions | null;
+}
+
+/** Each PR decision switch's effect sentence, worded by the server for the repository's forge. */
+export interface CodeRepoPrDecisionsEffects {
+  offers: string;
+}
+
+/** The switches `code.repo.set_pr_decisions` stores on the trunk code namespace `namespace`,
+ *  `undecided`, the live undecided decisions read back from merged PRs (null when the server
+ *  could not count them), and `set_at`, when the switches were last set (ISO-8601 UTC to the
+ *  millisecond; "" before the first set). */
+export interface CodeRepoPrDecisions {
+  namespace: string;
+  offers: boolean;
+  effects: CodeRepoPrDecisionsEffects;
+  undecided: number | null;
+  set_at: string;
+}
+
+/** The option (`code.repo.set_documents`) and what the last ingest pass that brought the
+ *  files over left: `count` documents at commit `head` ("" before the first such pass),
+ *  `left_out` selected files past the deployment's bound on one source's documents. */
+export interface CodeRepoDocuments {
+  enabled: boolean;
+  paths: string[];
+  link_template: string;
+  namespace: string;
+  count: number;
+  head: string;
+  left_out: number;
+  // Living documents; a server without them sends none, and the form shows only the above.
+  /** Whether names written as code in the documents the repository scopes become anchors. */
+  auto_anchors?: boolean;
+  /** The globs of the documents whose names written as code never become anchors. */
+  auto_anchor_exclude?: string[];
+  /** How a body-only change of the code marks a section. */
+  body_marks?: "demote" | "label";
+  /** The id in the documents' addresses; "" when the remote names no host, owner and name,
+   *  and then the documents cannot be turned on. */
+  repo_id?: string;
+  /** Whether `code.repo.set_documents` admits the caller on the trunk: admin there by a grant
+   *  or the token's roles, or any caller of a server with auth off. */
+  can_enable?: boolean;
+  /** What turning the documents on does, worded by the server. */
+  enable_effects?: string;
 }
 
 export interface CodeRepoAddResult {
@@ -93,7 +151,8 @@ export interface CodeRepoAddResult {
   skipped?: { branch: string; reason: string }[];
 }
 
-/** Any signed-in person adds a repository index and becomes its first maintainer; the worker clones and builds it. */
+/** Any signed-in person adds a repository index and becomes its first maintainer (through a delegated token,
+ *  the account that created it does); the worker clones and builds it. */
 export async function addCodeRepo(
   org: string,
   body: {
@@ -144,10 +203,10 @@ export async function remoteBranches(
   return post<CodeRepoRemoteBranches>("/v1/code.repo.remote_branches", { org, repo, access_token, query, limit });
 }
 
-/** A maintainer retires a repository index they added; `confirm` must equal the
- *  namespace. The rows leave through an erasure saga — `erasure_id` follows it under
- *  Audit log → Erasures; the mirror goes when no other branch uses it. Operator-configured
- *  entries are refused. */
+/** A maintainer retires a repository index, however it was added; `confirm` must equal
+ *  the namespace. The rows leave through an erasure saga — `erasure_id` follows it under
+ *  Audit log → Erasures; the mirror goes when no other branch uses it. An operator-configured
+ *  entry stays retired while the deployment's configuration lists it. */
 export interface CodeRepoRemoveResult {
   org: string;
   namespace: string;
@@ -158,14 +217,57 @@ export interface CodeRepoRemoveResult {
   purged_tables: number;
   erasure_id: string;
   mirror_removed: boolean;
+  /** A legal hold landed on the namespace during the removal: the namespace and its held
+   *  documents stay, the rest is erased. Absent from a server a release behind. */
+  namespace_under_legal_hold?: boolean;
+}
+
+/** The tail of a retirement's notice when a legal hold keeps the namespace. */
+export function heldNamespaceNote(out: Pick<CodeRepoRemoveResult, "namespace_under_legal_hold">): string {
+  return out.namespace_under_legal_hold
+    ? " · its namespace stays because a legal hold was placed on it during the removal; release the hold, then delete the namespace"
+    : "";
 }
 export async function removeCodeRepo(org: string, namespace: string): Promise<CodeRepoRemoveResult> {
   return post<CodeRepoRemoveResult>("/v1/code.repo.remove", { org, namespace, confirm: namespace });
 }
 
+/** A branch `code.repo.remove_all` did not retire, or `retired` and did not erase, with the
+ *  code a single removal answers. */
+export interface CodeRepoRemoveRefused {
+  namespace: string;
+  branch: string;
+  code: string;
+  message: string;
+  /** Retired and not erased: no longer listed, its rows wait for `erasure.request`. */
+  retired: boolean;
+}
+export interface CodeRepoRemoveAllResult {
+  org: string;
+  repo: string;
+  removed: CodeRepoRemoveResult[];
+  refused: CodeRepoRemoveRefused[];
+}
+/** A maintainer retires the branches of a repository their confirmation named, in one
+ *  call; `namespace` is any of its branches, `repo` confirms the repository and
+ *  `namespaces` are the branch indexes to retire, nothing else. */
+export async function removeCodeRepoAll(
+  org: string,
+  namespace: string,
+  repo: string,
+  namespaces: readonly string[],
+): Promise<CodeRepoRemoveAllResult> {
+  // One retirement per branch, then one erasure: past the 60 s default.
+  return post<CodeRepoRemoveAllResult>(
+    "/v1/code.repo.remove_all",
+    { org, namespace, confirm: repo, namespaces },
+    AbortSignal.timeout(LONG_CALL_MS),
+  );
+}
+
 /** A maintainer sets a repository's access — classification and join policy. Opening a
  *  restricted index needs `confirm` = namespace (the page passes it after the person
- *  types it); a restricted index is never `open`. */
+ *  types it); this op never sets a restricted index `open`. */
 export interface CodeRepoSetAccessResult {
   org: string;
   namespace: string;
@@ -213,6 +315,55 @@ export async function setCodeRepoSource(
   tracker_namespaces: string[],
 ): Promise<CodeRepoSetSourceResult> {
   return post<CodeRepoSetSourceResult>("/v1/code.repo.set_source", { org, namespace, tracker_namespaces });
+}
+
+/** The option as stored: the server trims the globs, and stores its default glob (every
+ *  `.md` file) when none is sent. */
+export interface CodeRepoSetDocumentsResult extends CodeRepoAnchorOptions {
+  org: string;
+  namespace: string;
+  enabled: boolean;
+  paths: string[];
+  link_template: string;
+  /** The fields the server did not read: a build a release behind names the anchor options. */
+  ignored_args?: string[];
+}
+
+/** The repository's anchor options; each is sent only when set, and an unset one keeps the
+ *  stored value. A server without them answers none. */
+export interface CodeRepoAnchorOptions {
+  auto_anchors?: boolean;
+  auto_anchor_exclude?: string[];
+  body_marks?: "demote" | "label";
+}
+/** A maintainer turns the repository's Markdown files into documents, or off, on its trunk
+ *  code namespace; the ingest pass brings the files over, or retires the documents it wrote. */
+export async function setCodeRepoDocuments(
+  org: string,
+  namespace: string,
+  option: { enabled: boolean; paths: string[]; link_template: string } & CodeRepoAnchorOptions,
+): Promise<CodeRepoSetDocumentsResult> {
+  return post<CodeRepoSetDocumentsResult>("/v1/code.repo.set_documents", { org, namespace, ...option });
+}
+
+export interface CodeRepoSetPrDecisionsResult {
+  org: string;
+  namespace: string;
+  offers: boolean;
+  previous_offers: boolean;
+  effects: CodeRepoPrDecisionsEffects;
+  /** When the switches were last set: this call's time when it changed them, else the stored one. */
+  set_at: string;
+}
+
+/** A maintainer turns the repository's decision offers on or off on its trunk code
+ *  namespace; an omitted switch keeps its stored value. */
+export async function setCodePrDecisions(
+  org: string,
+  namespace: string,
+  switches: { offers?: boolean },
+): Promise<CodeRepoSetPrDecisionsResult> {
+  return post<CodeRepoSetPrDecisionsResult>("/v1/code.repo.set_pr_decisions", { org, namespace, ...switches });
 }
 
 /** A maintainer indexes another branch of a repository they maintain. */
@@ -335,7 +486,7 @@ export async function codeSymbol(id: CodeId, name: string): Promise<CodeSymbolRe
     include_history: true,
     include_examples: false,
     include_lessons: false,
-    token_budget: 4000,
+    lead: false,
   });
 }
 
@@ -375,19 +526,63 @@ export async function codeCallees(id: CodeId, name: string): Promise<CodeEdgesRe
   });
 }
 
+export interface CodeDiagramNode {
+  id: string;
+  label: string;
+  path: string;
+  line: number;
+  symbol_id: string;
+  touched: boolean;
+}
+
+export interface CodeDiagram {
+  summary: string;
+  as_of: string;
+  tier: string;
+  epistemic: string;
+  causes: string[];
+  mermaid: string;
+  nodes: number;
+  edges: number;
+  truncated: boolean;
+  omitted_nodes: number;
+  omitted_edges: number;
+  node_index: CodeDiagramNode[];
+  // change: "path:line" of each run of changed lines no symbol holds.
+  unplaced: string[];
+  cached: boolean;
+  trace_run_id: string;
+}
+
+// A pull request merged inside the indexed commit or open; a definition's unit_id, or its
+// path:line when the unit has no id (a code.symbol form).
+export type CodeDiagramAsk =
+  | { kind: "change"; pr_number: number }
+  | { kind: "calls"; symbol_id: string }
+  | { kind: "calls"; name: string };
+
+// The dashboard sends no max_nodes, max_edges, depth or direction: the server's defaults are
+// the reviewer's view.
+export async function codeDiagram(id: CodeId, ask: CodeDiagramAsk, opts: RequestOpts = {}): Promise<CodeDiagram> {
+  return post<CodeDiagram>("/v1/code.diagram", { ...id, ...ask }, opts.signal);
+}
+
 export async function codeMap(
   id: CodeId,
   opts: { token_budget?: number; module_prefix?: string } = {},
 ): Promise<{ map: string; tokens_used: number; commit_sha: string }> {
   return post("/v1/code.map", {
     ...id,
-    token_budget: opts.token_budget ?? 1500,
+    token_budget: opts.token_budget,
     module_prefix: opts.module_prefix ?? "",
   });
 }
 
 export interface CodeLanguageCoverage {
   lang: string;
+  // compiler | fast | text_search_only; "" for the chunks outside the indexed files. A server a
+  // release behind sends none.
+  tier?: string;
   files: number;
   files_errored: number;
   files_first_at: string;
@@ -402,11 +597,28 @@ export interface CodeLanguageCoverage {
   symbols_scip_last_at: string;
 }
 
+/**
+ * A source language no parser reads: search and grep find it, and no symbol or caller does
+ * unless a compiler tier's upload gave it some (`tier` compiler: Scala, through the JVM tier).
+ */
+export interface CodeTextLanguage {
+  // "Dart", or "C# (not re-read yet)" for the rows a language the server now parses still holds as text.
+  name: string;
+  extensions: string[];
+  files: number;
+  // text_search_only | compiler
+  tier: string;
+  // The operator command that re-reads a language not re-read yet; "" otherwise.
+  next_step: string;
+}
+
 export interface CodeCoverage {
   org: string;
   namespace: string;
   as_of_commit: string;
   languages: CodeLanguageCoverage[];
+  // Most files first. A server a release behind sends none.
+  text_languages?: CodeTextLanguage[];
   tiers: Array<{ tier: string; edges: number; edges_last_at: string }>;
   gaps?: {
     functions_scanned: number;
@@ -503,11 +715,224 @@ export async function listCodeContextPacks(
 export async function codeContextPack(
   id: CodeId,
   pr_number: number,
-  token_budget = 4000,
+  token_budget?: number,
 ): Promise<{ context: string; tokens_used: number; source: "precomputed" | "orientation"; merge_commit_sha: string }> {
   return post("/v1/code.context_pack", {
     ...id,
     pr_number,
     token_budget,
   });
+}
+
+// ---------------------------------------------------------------------------
+// Catch up, why a line exists and the review brief, as the Repositories page reads them
+// (server/code/api/models_history.py, models_review.py; LinkedRun in
+// server/tasks/api/models_run.py). Keys the server leaves out (None) are absent, never
+// null; a field a server a release behind does not send is optional and reads as no value.
+// ---------------------------------------------------------------------------
+
+/** `code.catch_up`'s largest `limit`: one page of pull requests. */
+export const CATCH_UP_MAX_LIMIT = 200;
+/** The most lines `code.why` reads from `start_line`; a wider range is cut there. */
+export const CODE_WHY_MAX_LINES = 400;
+
+/** CodeDecisionRef: a decision or constraint a code answer cites, linked to a file (`path`)
+ *  or recorded by a linked run (`run`). */
+export interface CodeDecisionRef {
+  memory_key: string;
+  namespace: string;
+  kind: "decision" | "constraint";
+  line: string;
+  via: "path" | "run";
+  run_id: string;
+}
+
+/** LinkedRequirement: a linked run's requirement; `text` only on a run the caller reads. */
+export interface LinkedRequirement {
+  id: string;
+  covered: boolean;
+  text?: string;
+}
+
+/** LinkedRun: a run linked to a pull request or a direct push. A presence-only run (in a
+ *  namespace the caller does not read) carries its person, client, start, outcome, link,
+ *  checks and requirement coverage, and never its agent, goal, summary, requirement text or
+ *  decisions. */
+export interface LinkedRun {
+  run_id: string;
+  namespace: string;
+  pr_number?: number;
+  agent?: string;
+  client: string;
+  started_by: string;
+  started_at: string;
+  outcome: string;
+  presence_only: boolean;
+  link_source: string;
+  goal?: string;
+  summary?: RunSummaryWire;
+  requirements?: LinkedRequirement[];
+  checks?: CheckSummary[];
+  decisions?: RunDecision[];
+}
+
+export interface CatchUpPR {
+  pr_number: number;
+  title: string;
+  author: string;
+  merged_at: string;
+  url: string;
+  headline: string;
+  brief_stored: boolean;
+  callers_changed: { symbol: string; path: string; fan_in: number }[];
+  runs: LinkedRun[];
+  runs_left_out?: number;
+  decisions: CodeDecisionRef[];
+  checks: { passed: number; failed: number; names: string[] };
+}
+
+export type CatchUpRememberCause =
+  | ""
+  | "not_requested"
+  | "receipts_off"
+  | "replicas_behind"
+  | "nothing_returned"
+  | "already_past"
+  | "write_failed";
+
+export interface CatchUpResponse {
+  since_resolved: "receipt" | "date" | "commit" | "default";
+  since_at: string;
+  until_at: string;
+  coverage: { pr_history: "on" | "off"; indexed: boolean; pr_history_from: string; receipts?: "on" | "off" };
+  groups: { module: string; prs: CatchUpPR[] }[];
+  truncated: boolean;
+  next_since: string;
+  remembered: boolean;
+  remember_cause: CatchUpRememberCause;
+  causes?: string[];
+}
+
+/** What a catch-up reads: a file (`path`), a folder (`prefix`, with its trailing `/`) or the
+ *  files that define a symbol. */
+export type CatchUpScope = { kind: "path" | "prefix" | "symbol"; value: string };
+
+/** POST /v1/code.catch_up. A read moves no position: only `remember: true` keeps the newest
+ *  pull request listed as the caller's position on the scope. */
+export async function codeCatchUp(
+  id: CodeId,
+  q: { scope: CatchUpScope; since: string; until?: string; remember?: boolean; limit?: number },
+  signal?: AbortSignal,
+): Promise<CatchUpResponse> {
+  return post<CatchUpResponse>(
+    "/v1/code.catch_up",
+    {
+      ...id,
+      [q.scope.kind]: q.scope.value,
+      since: q.since,
+      until: q.until ?? "",
+      remember: q.remember ?? false,
+      limit: q.limit ?? CATCH_UP_MAX_LIMIT,
+    },
+    signal,
+  );
+}
+
+export interface CodeWhyPr {
+  pr_number: number;
+  title: string;
+  author: string;
+  merged_at: string;
+  url: string;
+  lines_blamed: number;
+  merge_sha: string;
+}
+
+export interface CodeWhyResponse {
+  verdict: "found" | "no_readable_run" | "unknown";
+  causes: string[];
+  prs: CodeWhyPr[];
+  runs: LinkedRun[];
+  related_decisions: CodeDecisionRef[];
+  /** Where the lines are at the indexed head when the head moved them; `{}` otherwise. */
+  mapped?: { from_commit?: string; to_commit?: string; path?: string; start_line?: number; end_line?: number };
+  pr_history_from?: string;
+}
+
+/** POST /v1/code.why: the merged pull requests that last changed the lines, the runs that
+ *  made them and the decisions linked to the file. A range past `CODE_WHY_MAX_LINES` is cut
+ *  here, as the server would cut it. */
+export async function codeWhy(
+  id: CodeId,
+  q: { path: string; startLine: number; endLine: number; atCommit?: string },
+  signal?: AbortSignal,
+): Promise<CodeWhyResponse> {
+  return post<CodeWhyResponse>(
+    "/v1/code.why",
+    {
+      ...id,
+      path: q.path,
+      start_line: q.startLine,
+      end_line: Math.min(Math.max(q.endLine, q.startLine), q.startLine + CODE_WHY_MAX_LINES - 1),
+      at_commit: q.atCommit ?? "",
+    },
+    signal,
+  );
+}
+
+/** One step of a review brief in reading order (`sections.symbols.steps`). `end_line` 0 is
+ *  not known; a test file's step has no name and no line. */
+export interface ReadingStep {
+  step: number;
+  kind: "symbol" | "test";
+  qualified_name: string;
+  path: string;
+  start_line: number;
+  end_line: number;
+  role: "entry" | "callee" | "test";
+  depth: number;
+  called_by: string[];
+  decisions: CodeDecisionRef[];
+  conventions: { rule: string; verdict: string; line: string }[];
+}
+
+export interface ReviewBriefSection {
+  rows?: Record<string, unknown>[];
+  order?: "stored" | "reading";
+  steps?: ReadingStep[];
+  reading_causes?: string[];
+}
+
+export interface ReviewBriefResponse {
+  verdict: string;
+  verdict_causes: string[];
+  pr_number: number;
+  merge_sha: string;
+  source: "precomputed" | "built" | "built_from_mirror" | "missing";
+  overlay?: boolean;
+  overlay_note?: string;
+  overlay_head_sha?: string;
+  order?: "stored" | "reading";
+  sections: Record<string, ReviewBriefSection>;
+  runs?: LinkedRun[];
+  ignored_args?: string[];
+  /** `<part>: <cause>` for each part the answer could not read (`code.review_brief:
+   *  runs_unread` when the linked runs are not listed). */
+  degraded?: string[];
+}
+
+/** POST /v1/code.review_brief for a person reading a pull request: its paths and symbols, the
+ *  symbols in reading order, and the runs linked to it. The op is gated on the body's code
+ *  namespace, so the target is the namespace and never a repository. */
+export async function reviewBrief(
+  org: string,
+  target: { namespace: string },
+  q: { prNumber: number; open: boolean },
+  signal?: AbortSignal,
+): Promise<ReviewBriefResponse> {
+  return post<ReviewBriefResponse>(
+    "/v1/code.review_brief",
+    { org, ...target, pr_number: q.prNumber, open: q.open, order: "reading", tier: "trivial" },
+    signal,
+  );
 }

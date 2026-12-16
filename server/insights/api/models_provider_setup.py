@@ -1,7 +1,7 @@
 """Validated input for the operator's model setup flow.
 
 These models describe onboarding, not the full set of development providers.
-Local and fake embeddings remain backend options but are not setup choices.
+Fake embeddings remain a backend option, never a setup choice.
 """
 
 from typing import Annotated, Literal
@@ -9,6 +9,8 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints, model_validator
+
+from server.settings.catalog import DEFAULT_LOCAL_EMBEDDING_MODEL, LOCAL_EMBEDDING_MODELS
 
 ModelName = Annotated[
     str,
@@ -34,6 +36,7 @@ ModelJob = Literal[
     "code_search_concept_expand_model",
     "code_bisect_llm_rerank_model",
     "code_summary_model",
+    "code_draft_doc_model",
     "tracker_dupcheck_rerank_model",
     "tracker_dupcheck_judge_model",
     "retrieval_judge_model",
@@ -53,7 +56,8 @@ class LLMSetup(SetupModel):
 
 
 class EmbeddingSetup(SetupModel):
-    provider: Literal["openai", "gemini", "compatible", "bedrock"]
+    # `local` runs `local` or `local:<alias>` on this server's CPU, with no key.
+    provider: Literal["openai", "gemini", "compatible", "bedrock", "local"]
     model: ModelName
     dimensions: int = Field(default=3072, ge=1, le=65535, strict=True)
     base_url: str = Field(default="", max_length=2048)
@@ -62,6 +66,16 @@ class EmbeddingSetup(SetupModel):
     @model_validator(mode="after")
     def validate_endpoint(self) -> "EmbeddingSetup":
         self.base_url = self.base_url.strip().rstrip("/")
+        if self.provider == "local":
+            name, _, alias = self.model.partition(":")
+            if self.model != "local" and (name != "local" or alias not in LOCAL_EMBEDDING_MODELS):
+                choices = ", ".join(f"local:{a}" for a in LOCAL_EMBEDDING_MODELS)
+                raise ValueError(f"A local embedding model is local or one of {choices}")
+            if self.base_url or self.send_dimensions:
+                raise ValueError("Custom endpoint options require the compatible provider")
+            # A local model emits its own width, as the settings resolve it.
+            self.dimensions = LOCAL_EMBEDDING_MODELS[alias or DEFAULT_LOCAL_EMBEDDING_MODEL][1]
+            return self
         if self.provider != "compatible":
             if self.provider == "bedrock" and "dimensions" not in self.model_fields_set:
                 self.dimensions = 1536
@@ -134,6 +148,10 @@ class ProviderResetInput(SetupModel):
 
 
 class ProviderRetryInput(SetupModel):
+    config_id: UUID
+
+
+class ProviderDiscardInput(SetupModel):
     config_id: UUID
 
 

@@ -1,7 +1,7 @@
 """`code.repos` with `repo=owner/name` answers with that
 repository's entries only, filtered before the status prefetch, and the key
 is the same owner/name reduction the plugin's shunt applies to the origin
-remote."""
+remote. Each of its rows says who can turn the trunk's documents on."""
 
 from __future__ import annotations
 
@@ -16,10 +16,14 @@ from server.auth.jwt import AuthInfo
 from server.code.app import index_status
 from server.code.app import repos as repos_mod
 from server.code.app.repos import repo_slug
+from server.code.domain.index import repo_documents
+from server.code.domain.index.repo_documents import DEFAULT_AUTO_ANCHOR_EXCLUDE
+from server.knowledge.domain import mark_notes
 from server.operations.base import Role
 from tests.unit.code_fixtures import repo_config
 
 ORG = "clickhouse"
+_CHECK_AUTHORIZED = authz.check_authorized  # before a fixture replaces it
 
 
 def _cfg(ns: str, repo: str):
@@ -27,6 +31,7 @@ def _cfg(ns: str, repo: str):
         org=ORG,
         namespace=ns,
         repo=repo,
+        git_remote=f"https://github.com/{repo}.git",  # its files' documents have an address
         git_branch="master",
         classification="standard",
         org_readable=True,
@@ -82,7 +87,7 @@ def plane(monkeypatch):
     monkeypatch.setattr(authz, "check_authorized", _allow)
 
     async def _state(auth):
-        return {}, {}, {}, None
+        return repos_mod._DirectoryState({}, {}, {}, {}, None)
 
     monkeypatch.setattr(repos_mod, "_repo_directory_state", _state)
     nc.reset()
@@ -151,11 +156,109 @@ async def test_no_repo_keeps_the_full_listing(plane) -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_field_list_without_tier_health_still_gets_it(plane) -> None:
-    """The dashboard does not name `tier_health`: a replica of the build before it
-    would refuse the field during a rolling upgrade. The server sends it anyway."""
+async def test_the_listing_says_whether_the_page_manages_repositories(plane, monkeypatch) -> None:
+    """The dashboard offers a configured entry's retirement only where `code.repo.remove`
+    takes it: with self-service off it refuses one with REPO_FROM_CONFIG."""
+    from server.code.api.models_repos import CodeReposInput
+    from server.settings import settings
+
+    assert (await repos_mod.handle_code_repos(CodeReposInput(org=ORG))).self_service is True
+    monkeypatch.setattr(settings, "code_self_service_enabled", False)
+    assert (await repos_mod.handle_code_repos(CodeReposInput(org=ORG))).self_service is False
+
+
+@pytest.mark.asyncio
+async def test_a_field_list_without_the_newer_row_fields_still_gets_them(plane) -> None:
+    """A client does not name `tier_health`, `groups`, `default_branch`, `documents` or
+    `pr_decisions`: a replica of a build before the field would refuse it during a rolling
+    upgrade. The server sends all five anyway."""
     from server.code.api.models_repos import CodeReposInput
 
     out = await repos_mod.handle_code_repos(CodeReposInput(org=ORG, fields=["org"]))
     row = out.model_dump()["repos"][0]
-    assert set(row) == {"org", "namespace", "tier_health"}
+    assert set(row) == {
+        "org",
+        "namespace",
+        "tier_health",
+        "groups",
+        "default_branch",
+        "documents",
+        "pr_decisions",
+    }
+    # a repository whose option was never set
+    assert row["documents"] == {
+        "enabled": False,
+        "paths": ["**/*.md"],
+        "link_template": "",
+        "namespace": "code-clickhouse",
+        "count": 0,
+        "head": "",
+        "left_out": 0,
+        "auto_anchors": True,
+        "auto_anchor_exclude": list(DEFAULT_AUTO_ANCHOR_EXCLUDE),
+        "body_marks": "demote",
+        "repo_id": repo_documents.repo_id("https://github.com/ClickHouse/ClickHouse.git", ""),
+        "can_enable": True,
+        "notice": mark_notes.documents_off_notice("code-clickhouse", can_enable=True),
+        "enable_effects": mark_notes.documents_enable_effects("code-clickhouse"),
+    }
+
+
+@pytest.mark.asyncio
+async def test_every_rows_documents_say_whether_set_documents_admits_the_caller(
+    plane, monkeypatch
+) -> None:
+    """`can_enable` and the notice follow the gate code.repo.set_documents takes, admin on
+    the trunk, on a branch row too, with the grant the listing read handed in, asked once
+    for both rows."""
+    from server.code.api.models_repos import CodeReposInput
+
+    trunk = _cfg("code-example-private", "ClickHouse/example-private")
+    rid = repo_documents.repo_id(trunk.git_remote, trunk.repo)
+    ask = (
+        "Ask an admin of code-example-private to run loom docs enable --repo code-example-private."
+    )
+    run = "Run loom docs enable --repo code-example-private in your terminal."
+
+    async def _state(auth):
+        held = {(ORG, "code-example-private"): "writer"}
+        return repos_mod._DirectoryState({}, {}, {}, held, set())
+
+    monkeypatch.setattr(repos_mod, "_repo_directory_state", _state)
+    for admin_of, can, tail in (
+        ("code-example-private-26-9", False, ask),
+        (trunk.namespace, True, run),
+    ):
+        asked: list[tuple[str | None, object]] = []
+
+        async def _gate(
+            auth, role, org=None, namespace=None, *, admin_of=admin_of, asked=asked, **kw
+        ):
+            if role is Role.ADMIN:
+                asked.append((namespace, kw.get("known_grant")))
+                if namespace != admin_of:
+                    raise PermissionError("admin required")
+
+        monkeypatch.setattr(authz, "check_authorized", _gate)
+        index_status.reset_repo_status_cache()
+        out = await repos_mod.handle_code_repos(
+            CodeReposInput(org=ORG, repo="clickhouse/example-private")
+        )
+        assert len(out.repos) == 2
+        for row in out.repos:
+            assert row.documents is not None and row.documents.repo_id == rid
+            assert row.documents.can_enable is can, (admin_of, row.namespace)
+            assert row.documents.notice.endswith(tail), (admin_of, row.namespace)
+        assert asked == [(trunk.namespace, Role.WRITER)]
+
+
+@pytest.mark.asyncio
+async def test_with_auth_off_every_caller_can_turn_documents_on(plane, monkeypatch) -> None:
+    from server.code.api.models_repos import CodeReposInput
+
+    monkeypatch.setattr(authz, "check_authorized", _CHECK_AUTHORIZED)
+    set_current_auth(None)
+    out = await repos_mod.handle_code_repos(CodeReposInput(org=ORG, repo="clickhouse/loom"))
+    (row,) = out.repos
+    assert row.documents is not None and row.documents.can_enable is True
+    assert row.documents.notice.endswith("Run loom docs enable --repo code-loom in your terminal.")

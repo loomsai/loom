@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Iterator
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -14,6 +15,7 @@ import pytest
 from server.knowledge.api.models_knowledge import KnowledgeAddInput
 from server.knowledge.app import writes as kh
 from server.knowledge.store import documents as documents_repo
+from tests.unit.source_claims_fake import claims as claims  # the fixture
 
 
 class _Store:
@@ -46,12 +48,18 @@ class _NoCH:
 
 @pytest.fixture
 def store(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Store]:
+    from server.core.vectors.index import state as index_state
     from server.knowledge.store import blobs
+
+    async def _no_index(spec: object, org: str) -> frozenset[str]:
+        return frozenset()
 
     s = _Store()
     s.ch = _NoCH()  # type: ignore[attr-defined]
     monkeypatch.setattr(blobs, "put", s.put)
     monkeypatch.setattr(blobs, "delete", s.delete)
+    # A chunk insert asks which namespaces have a vector index: none here.
+    monkeypatch.setattr(index_state, "indexed_namespaces", _no_index)
     monkeypatch.setattr("server.core.ch.get_client", lambda: s.ch)
     yield s
     assert s.ch.calls == []  # type: ignore[attr-defined]
@@ -63,23 +71,23 @@ def _add(uri: str = "doc-a") -> KnowledgeAddInput:
     )
 
 
-def _prior(**over: object) -> SimpleNamespace:
-    row = SimpleNamespace(
-        blob_path="old",
-        blob_size=7,
-        blob_content_type="application/pdf",
-        original_filename="a.pdf",
-        superseded_at=None,
-        blob_erased_at=None,
-        content="an earlier text",  # not the new one: the writer becomes its author
-        user_id="-",  # written by no end user: its original carries to any writer
-        revision=1,
-        version=1,
-        doc_id="d-1",
-    )
-    for k, v in over.items():
-        setattr(row, k, v)
-    return row
+def _prior(**over: object) -> documents_repo.DocumentRow:
+    fields: dict[str, object] = {
+        "org": "o",
+        "namespace": "n",
+        "source_uri": "doc-a",
+        "doc_id": "d-1",
+        "blob_path": "old",
+        "blob_size": 7,
+        "blob_content_type": "application/pdf",
+        "original_filename": "a.pdf",
+        "content": "an earlier text",  # not the new one: the writer becomes its author
+        "user_id": "-",  # written by no end user: its original carries to any writer
+        "revision": 1,
+        "version": 1,
+        "ingested_at": datetime(2026, 1, 1),
+    }
+    return documents_repo.DocumentRow.model_validate({**fields, **over})
 
 
 def test_replacing_bytes_leaves_the_prior_original_to_the_sweep(store) -> None:
@@ -267,7 +275,9 @@ def test_an_end_user_s_upload_is_recorded_before_its_bytes() -> None:
     ch = _CH()
     sha = asyncio.run(blobs.put("o", "n", b"bytes", uploader="u-1", ch=ch))  # type: ignore[arg-type]
     assert [t for t, _ in ch.inserts] == [blobs.UPLOADS, blobs.TABLE]
-    assert ch.inserts[0][1] == [{"org": "o", "namespace": "n", "sha256": sha, "user_id": "u-1"}]
+    # The ClickHouse store: the bytes are the row, so the record locates no object.
+    record = {"org": "o", "namespace": "n", "sha256": sha, "user_id": "u-1", "location": ""}
+    assert ch.inserts[0][1] == [record]
     ch = _CH()
     asyncio.run(blobs.put("o", "n", b"bytes", uploader="-", ch=ch))  # type: ignore[arg-type]
     assert [t for t, _ in ch.inserts] == [blobs.TABLE]

@@ -1,11 +1,11 @@
 import { useState } from "react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
-import { cleanup, render, screen } from "../test/rtl";
+import { cleanup, fireEvent, render, screen } from "../test/rtl";
 import { ListRow } from "../components/ui/ListRow";
 import { useRowNav } from "./useRowNav";
 
-function List({ names = ["one", "two", "three"], onOpen = (_: string) => {}, controls = false }) {
+function List({ names = ["one", "two", "three"], onOpen = (_: string) => {}, controls = false, source = false }) {
   const [checked, setChecked] = useState<Set<string>>(new Set());
   const listRef = useRowNav();
   return (
@@ -38,6 +38,12 @@ function List({ names = ["one", "two", "three"], onOpen = (_: string) => {}, con
                 <button type="button">{`tag ${n}`}</button>
                 <button type="button">{`Actions for ${n}`}</button>
               </>
+            )}
+            {source && (
+              // biome-ignore lint/a11y/noNoninteractiveTabindex: a scroll region, as the change diagram's source
+              <section aria-label={`Source of ${n}`} tabIndex={0} data-own-keys="">
+                text
+              </section>
             )}
           </ListRow>
         ))}
@@ -169,6 +175,17 @@ describe("useRowNav", () => {
     expect(screen.getByRole("button", { name: "tag two" })).not.toHaveAttribute("tabindex");
     await user.tab();
     expect(screen.getByRole("button", { name: "tag two" })).toHaveFocus();
+  });
+
+  it("leaves the arrows and Home/End to a scroll region in a row", () => {
+    render(<List source />);
+    const region = screen.getByRole("region", { name: "Source of two" });
+    region.focus();
+    for (const key of ["ArrowDown", "ArrowUp", "Home", "End"]) {
+      // Not prevented, so the browser scrolls the region.
+      expect(fireEvent.keyDown(region, { key })).toBe(true);
+      expect(region).toHaveFocus();
+    }
   });
 
   it("makes a row current when one of its controls takes the focus", () => {

@@ -15,12 +15,13 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
-import time
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, TypedDict
 
+from server.code.domain.index.repo_documents import KIND_TAG
 from server.core.background import gather_or_cancel
 from server.core.diagnostics import private_work
+from server.core.ttl_cache import TtlCache
 from server.knowledge.api.models_knowledge import (
     KnowledgeListInput,
     KnowledgeSearchInput,
@@ -28,6 +29,7 @@ from server.knowledge.api.models_knowledge import (
     _SearchHit,
 )
 from server.knowledge.app import source_publication
+from server.observability import degradations
 from server.settings import settings
 
 log = logging.getLogger("loom.repo_docs")
@@ -73,6 +75,8 @@ class RepoSearch:
     request: RepoSearchRequest
     base: CheckedSearch
     extra: CheckedSearch | None
+    # The notes its legs made while they ran, their renders' groups among them
+    held: degradations.Held = dataclasses.field(default_factory=lambda: degradations.Held([]))
 
     _lost: bool = dataclasses.field(default=False, init=False)
     _base_used: bool = dataclasses.field(default=False, init=False)
@@ -113,8 +117,10 @@ class RepoSearch:
                         await extra.ordinary()
                     else:
                         await extra.current()
-        except Exception:  # noqa: BLE001 — an additive renewal failure leaves the base search intact
+        except Exception as e:  # noqa: BLE001 — an additive renewal failure leaves the base search intact
+            _note_dropped("repo_docs_dropped", e, marked=self.base.marked)
             self._lost |= extra.lost
+            extra.discard()
             self.extra = None
             log.info("repo docs search did not answer")
 
@@ -125,7 +131,15 @@ class RepoSearch:
             and asyncio.get_running_loop().time() >= self.request.extra_deadline
         ):
             self._lost |= self.extra.lost
+            self.extra.discard()
             self.extra = None
+
+    def discard(self) -> None:
+        """Take its legs' notes back, its renders' with them: the caller serves nothing
+        of this search."""
+        self.held.swap([])
+        for child in self.children:
+            child.discard()
 
     async def _ordinary(self) -> KnowledgeSearchOutput:
         self._lost = True
@@ -209,8 +223,18 @@ async def resolve_repo_search(
                     )
                 )
         except Exception:  # noqa: BLE001 — an additive scope failure leaves the base search intact
+            degradations.partial("knowledge", "repo_docs_dropped")
             log.info("repo docs search did not answer")
     return RepoSearchRequest(base, extra, repo_namespace, deadline)
+
+
+def _note_dropped(effect: str, e: BaseException, *, marked: bool) -> None:
+    """Name a dropped additive leg, except a timeout under a plan that reads mirrors: the
+    leg's mirror candidate checks run inside its bound, and how long they take depends on
+    documents the caller may not see, of which `degraded` says nothing
+    (docs/architecture/document-sources.md). The leg is dropped either way."""
+    if not (marked and isinstance(e, TimeoutError)):
+        degradations.partial("knowledge", effect)
 
 
 async def search_repo_docs(request: RepoSearchRequest, plan: ReadPlan) -> CheckedSearch | None:
@@ -224,7 +248,8 @@ async def search_repo_docs(request: RepoSearchRequest, plan: ReadPlan) -> Checke
             raise TimeoutError()
         async with asyncio.timeout_at(request.extra_deadline):
             return await run_checked_search(request.extra, plan)
-    except Exception:  # noqa: BLE001 — a failed additive search cannot expose private details
+    except Exception as e:  # noqa: BLE001 — a failed additive search cannot expose private details
+        _note_dropped("repo_docs_dropped", e, marked=plan.marked)
         log.info("repo docs search did not answer")
         return None
 
@@ -235,11 +260,13 @@ async def run_repo_search(request: RepoSearchRequest, plan: ReadPlan) -> RepoSea
     if any(child.input.org != plan.org for child in (request.base, request.extra) if child):
         raise ValueError("document read scope changed")
     with private_work() if plan.marked else nullcontext():
-        base, extra = await gather_or_cancel(
-            run_checked_search(request.base, plan), search_repo_docs(request, plan)
-        )
+        # A search that fails lists nothing its legs noted: the caller names the failure.
+        with degradations.scoped() as legs:
+            base, extra = await gather_or_cancel(
+                run_checked_search(request.base, plan), search_repo_docs(request, plan)
+            )
         assert base is not None
-        return RepoSearch(request, base, extra)
+        return RepoSearch(request, base, extra, degradations.hold(legs))
 
 
 def merge_hits(base: list[_SearchHit], extra: list[_SearchHit], top_k: int) -> list[_SearchHit]:
@@ -303,7 +330,10 @@ class RepoDoc(TypedDict):
 
 DOCS_SECTION_MAX_TOKENS = 300
 DOCS_SECTION_MAX_DOCS = 12
-_LIST_CACHE: dict[tuple[str, str, int], tuple[float, list[RepoDoc]]] = {}
+# (org, code namespace, limit) -> the unmarked listing's documents.
+_LIST_CACHE: TtlCache[tuple[str, str, int], list[RepoDoc]] = TtlCache(
+    lambda: settings.knowledge_repo_docs_list_ttl_s, name="knowledge.repo_docs", maxsize=10_000
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -328,6 +358,7 @@ async def list_repo_docs(
     ns = await readable_repo_namespace(org, code_namespace)
     if not ns:
         return RepoListing("", [])
+    marked = False
     try:
         from server.knowledge.app.document_reads import resolve_list, run_checked_list
         from server.knowledge.app.source_access import prepare
@@ -340,19 +371,24 @@ async def list_repo_docs(
                     namespace=ns,
                     limit=max(1, min(int(limit), 50)),
                     fields=["source_uri", "title", "description"],
+                    # The documents made from the repository's files are found by
+                    # search; this lists the ones people attached.
+                    tags_none=[KIND_TAG],
                 )
             )
             plan = await prepare(org, list(request.namespaces))
+            marked = plan.marked
             if not plan.marked:
                 hit = _LIST_CACHE.get((org, ns, limit))
-                if hit is not None and hit[0] > time.monotonic():
-                    return RepoListing(ns, list(hit[1]))
-            checked = await run_checked_list(request, plan)
+                if hit is not None:
+                    return RepoListing(ns, list(hit))
+            checked = await run_checked_list(request, plan, living=False)
             await settle([checked])
         # Check retained deadlines after the timeout context has finished its cleanup.
         if checked.proofs is not None and not checked.proofs.fresh():
             await checked.ordinary()
-    except Exception:  # noqa: BLE001 — a failed additive listing cannot expose private details
+    except Exception as e:  # noqa: BLE001 — a failed additive listing cannot expose private details
+        _note_dropped("repo_docs_unlisted", e, marked=marked)
         log.info("repo docs listing did not answer")
         return RepoListing(ns, [])
     docs = [
@@ -360,10 +396,7 @@ async def list_repo_docs(
         for r in checked.output.rows
     ]
     if not plan.marked:
-        _LIST_CACHE[(org, ns, limit)] = (
-            time.monotonic() + settings.knowledge_repo_docs_list_ttl_s,
-            docs,
-        )
+        _LIST_CACHE.put((org, ns, limit), docs)
     proof = checked.proofs
     if proof is not None:
         # The docs section uses page rows/counts, never knowledge.list's cursor.
@@ -379,7 +412,7 @@ def docs_section(ns: str, docs: list[RepoDoc], max_tokens: int) -> str:
     """The context pack's `Repository docs` section: one line per document
     — what it is and where to read it — within `max_tokens` (the pack's
     estimate, 4 characters a token); "" when there are none."""
-    if not ns or not docs or max_tokens <= 0:
+    if not ns or not docs or max_tokens < 0:
         return ""
     head = (
         f"## Repository docs ({ns})\n"
@@ -392,7 +425,7 @@ def docs_section(ns: str, docs: list[RepoDoc], max_tokens: int) -> str:
         title = d.get("title") or d.get("source_uri") or ""
         desc = (d.get("description") or "").replace("\n", " ").strip()
         line = f"- {title} — {d.get('source_uri')}" + (f": {desc[:160]}" if desc else "")
-        if budget - len(line) - 1 < 0:
+        if max_tokens and budget - len(line) - 1 < 0:
             lines.append(f"- … {len(docs) - len(lines)} more (knowledge.list on {ns})")
             break
         budget -= len(line) + 1

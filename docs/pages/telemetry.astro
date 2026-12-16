@@ -1,0 +1,63 @@
+---
+import { Icon } from "@clickhouse/click-ui/Icon";
+import { Link } from "@clickhouse/click-ui/Link";
+import { Panel } from "@clickhouse/click-ui/Panel";
+import { Text } from "@clickhouse/click-ui/Text";
+import { Title } from "@clickhouse/click-ui/Title";
+import SiteFrame from "../components/SiteFrame.astro";
+---
+
+<SiteFrame
+  title="Telemetry and privacy | ClickHouse Loom"
+  description="What self-hosted Loom reports and how to control sharing."
+  path="/telemetry"
+>
+  <Title type="h1" size="xl" family="brand">Telemetry and privacy</Title>
+  <Text color="muted" className="lead">
+    Self-hosted Loom reports aggregate usage by default so we can see which features
+    people use and how installations adopt them.
+  </Text>
+  <div class="telemetry-grid">
+    <div class="details">
+    <section>
+      <Title type="h2" size="lg">What Loom sends</Title>
+      <Text color="muted">
+        Every completed 12-hour window can produce one report with an installation identifier,
+        software versions, database hosting labels, the authentication requirement, and counts of requests, feature usage, namespaces, agents, and sessions.
+        The second report of the day includes daily counts of active users and serving processes
+        and the number of signed-up users: people whose active account names a contact address.
+        The public adoption page counts an installation's signed-up users. Until an installation
+        reports them, it counts the distinct contact addresses at domains with requests on the
+        installation's latest complete day.
+        An active user is an authenticated identity, including a service identity, that made
+        at least one retained eligible successful request in the window. Serving processes are the server processes that handled successful requests.
+        Loom also sends installation-wide totals and aggregate activity for eligible contact domains every 30 minutes.
+        Reports contain no customer content, account identifiers, full email addresses, database hostnames, or credentials.
+      </Text>
+    </section>
+    <section>
+      <Title type="h2" size="lg">Where it goes</Title>
+      <Text color="muted">
+        The server sends reports over HTTPS to <code>loom.clickhouse.com/api/v1/adoption</code>.
+        Completed reports are retained for 400 days. Domain snapshots are retained for two days.
+      </Text>
+      <Text color="muted">The <Link href="/adoption#reported-contact-domains">public adoption page</Link> groups installations under one reported domain, including personal email domains. Installations with no unambiguous domain, authentication off, or reports from before the domain-sharing notice in the window appear under <strong>No domain assigned</strong>. Expand a named domain with more than one installation to see usage and software versions for each one. The public rows use numbers in place of reporting UUIDs. Database hosting labels and versions come from each installation's latest active day.</Text>
+    </section>
+    <Link className="text-link" href="/docs/features/observability/telemetry#self-hosted-adoption">Read the telemetry field reference <Icon name="arrow-right" size="sm" className="link-arrow" aria-hidden="true" /></Link>
+    </div>
+    <Panel orientation="vertical" alignItems="start" gap="none" hasBorder role="region" aria-labelledby="sharing-heading" className="site-panel">
+      <Title type="h2" size="lg" id="sharing-heading">Disable adoption reports</Title>
+      <Text color="muted">Set this on every server and worker replica to stop adoption reports.</Text>
+      <pre><code>LOOM_ADOPTION_TELEMETRY_ENABLED=false</code></pre>
+    </Panel>
+  </div>
+</SiteFrame>
+
+<style>
+  .telemetry-grid { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr); align-items: start; gap: clamp(1.4rem, 4vw, 4rem); margin-block: 2rem; }
+  .details section { padding-block: 1.35rem; border-top: 1px solid var(--line); }
+  section p { margin-top: 0.6rem; }
+  code { overflow-wrap: anywhere; }
+  pre { background: var(--page); padding: 0.75rem 0.9rem; white-space: pre-wrap; border-radius: var(--radius); }
+  @media (max-width: 54rem) { .telemetry-grid { grid-template-columns: minmax(0, 1fr); } }
+</style>

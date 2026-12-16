@@ -39,10 +39,20 @@ HIDDEN_FROM_UNFILTERED_SEARCH: frozenset[str] = frozenset({"reflection"})
 # is not a revision of `ARR`), and its namespace-wide row is revised only by its own write.
 DEFINITION = "definition"
 
+# The four kinds of development knowledge (`record_kinds`): a row of one is served with its
+# kind and state, and is identified by its key.
+KIND_TYPES: frozenset[str] = frozenset({"requirement", "hypothesis", "experiment", "decision"})
+
 # Types whose rows are identified by their key, not their text: a decision's key is
 # its category + scenario, so two rows under different keys are two rows however
 # alike they read.
-KEY_IDENTIFIED_TYPES: frozenset[str] = frozenset({"decision", DEFINITION})
+KEY_IDENTIFIED_TYPES: frozenset[str] = KIND_TYPES | {DEFINITION}
+
+# Types judged against no row under another key: a definition names a term, and a
+# requirement, hypothesis or experiment contradicts another row only through a
+# `contradicts` link. Templated experiment runs and competing hypotheses read alike, and
+# an automatic verdict on them would flag or retire rows nobody asked to change.
+JUDGED_ALONE_TYPES: frozenset[str] = KEY_IDENTIFIED_TYPES - {"decision"}
 
 
 def _row_field(row: Any, name: str) -> Any:
@@ -52,6 +62,12 @@ def _row_field(row: Any, name: str) -> Any:
 def is_definition(row: Any) -> bool:
     """Whether `row` (a mapping or a memory row) is a definition."""
     return bool(_row_field(row, "memory_type") == DEFINITION)  # the field is Any
+
+
+def judged_alone(row: Any) -> bool:
+    """Whether `row` (a mapping or a memory row) is of a JUDGED_ALONE_TYPES type: no write
+    verdict, flag, fold or automatic retirement judges it against a row under another key."""
+    return _row_field(row, "memory_type") in JUDGED_ALONE_TYPES
 
 
 def is_namespace_definition(row: Any) -> bool:

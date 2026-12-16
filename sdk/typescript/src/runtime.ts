@@ -20,6 +20,9 @@ export type ProcessLike = {
   listenerCount?: (event: string) => number;
 };
 
+/** Printable ASCII: what every runtime's fetch carries in a header value. */
+export const HEADER_TEXT = /^[\x20-\x7e]+$/;
+
 /** Node's `process`, or undefined on a runtime without one. */
 export function proc(): ProcessLike | undefined {
   return (globalThis as { process?: ProcessLike }).process;

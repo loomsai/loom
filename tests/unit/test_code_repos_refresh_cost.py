@@ -175,3 +175,52 @@ async def test_index_status_serves_the_cached_status_on_a_copy(
     assert computed["n"] == 1, "index_status reads the 30 s status code.repos already holds"
     assert out1.ops and out1 is not listing_row and out2 is not out1
     assert not listing_row.ops, "the per-call fields were set on a copy, not on the cached row"
+
+
+@pytest.mark.asyncio
+async def test_a_commit_judged_without_the_state_read_says_so(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With `commit` set the fresh heads come from the state read; when it fails the
+    commit is judged against the cached status's heads, and the answer names it."""
+    import server.code.app.index.commit_coverage as cc
+    import server.code.app.index.mirrors as mirrors
+    from server.code.api.models_status import CodeIndexStatusInput
+    from server.observability import degradations
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "code_intel_enabled", True)
+    monkeypatch.setattr(settings, "code_org", "acme")
+    monkeypatch.setattr(settings, "code_namespace", "code-z")
+    monkeypatch.setattr(settings, "code_repo", "acme/code-z")
+    monkeypatch.setattr(settings, "code_git_dir", "var/code-z.git")
+    monkeypatch.setattr(settings, "code_git_branch", "main")
+    monkeypatch.setattr(settings, "code_path_prefixes", "")
+    monkeypatch.setattr(settings, "code_github_token", "")
+
+    async def _none(org: str, ns: str, **_: Any) -> tuple[int, str]:
+        return 0, ""
+
+    async def _dir(cfg: Any, **_: Any) -> tuple[str, str]:
+        return "var/code-z.git", ""
+
+    async def _coverage(*_: Any, **__: Any) -> dict[str, Any]:
+        return {"commit": "abc1234"}
+
+    monkeypatch.setattr(index_status, "symbol_stats_summary_cached", _none)
+    monkeypatch.setattr(index_status, "unit_risk_summary_cached", _none)
+    monkeypatch.setattr(mirrors, "history_dir", _dir)
+    monkeypatch.setattr(cc, "commit_coverage", _coverage)
+    await index_status._repo_status_cached(_cfg("code-z"))  # the cached status, read whole
+
+    async def _down(self: Any, org: str, ns: str) -> dict[str, Any]:
+        raise TimeoutError("state read timed out")
+
+    monkeypatch.setattr(_FakeRepo, "all_state", _down)
+    degradations.begin()
+    out = await index_status.handle_code_index_status(
+        CodeIndexStatusInput(org="acme", namespace="code-z", commit="abc1234")
+    )
+    assert out.commit_coverage is not None and out.commit_coverage.commit == "abc1234"
+    # (the fake repository leaves the cached status its own notes too)
+    assert "code_index: state_unread (TimeoutError)" in degradations.current()

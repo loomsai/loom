@@ -3,18 +3,32 @@
 `facts.traverse` remembers a walk for a minute. A walk read before a graph write must not
 be served after it, and a walk should not start while a projection a `memory.set` left
 running is still landing. The write and the walk rarely land on the same Loom process, so
-both are recorded in `loom.graph_projections` (server/memory/store/graph_projections.py),
-read by every process and stamped by the ClickHouse server's clock:
+both are recorded in a store every process reads: under the Postgres authority
+`loom.graph_inflight` and `loom.graph_writes`, stamped by the Postgres clock, and under the
+ClickHouse authority `loom.graph_projections`, stamped by the ClickHouse server's clock
+(server/memory/store/graph_projections.py):
 
 - each projection in flight: recorded before the `memory.set` that starts it answers.
-  Its end records the namespace's write first and then clears it, so a walk that sees
-  it cleared also sees the write.
+  Its end records the namespace's write first and then clears it, so a walk that sees it
+  cleared also sees the write.
 - any other graph write (a graph mutation, an insert into a graph table): recorded
-  within `_FLUSH_S`, one flush at a time, the writes of a burst together.
+  within `_FLUSH_S`, one flush at a time, the writes of a burst together. The inserts
+  reach `observe_insert`, which `server/wiring.py` registers on the ClickHouse client.
+- a change to what a memory row holds. A walk follows a pair only while a live row names
+  it at its current value (`store.graph_support`), so a row that stops holding, holds
+  again or holds another value moves the graph with no insert into a graph table. An
+  insert into `loom.memory` of a row that holds no edge (deleted, retired, rejected,
+  proposed, expired, ended) reaches `observe_insert`; a write that leaves a holder with
+  another value or makes a row a holder again calls `note_rows` where it writes. A
+  write over a live row that retires nothing and changes no value records nothing, so
+  remembered walks stay. A row that expires, whose validity ends or that passes the
+  retention window does so with no write: a remembered walk can serve its pairs until
+  the walk's own lifetime ends.
 
-A walk takes its stamp from the server's clock in its first read, before it reads the
-graph, so no two hosts' clocks are compared. A write of this process not recorded yet
-counts as a write at the walk's stamp.
+A walk takes its stamp from the store's clock in its first read, before it reads the
+graph, so a stamp is compared only with the clock that wrote it. What must count as a
+write at the walk (a write of this process not recorded yet, a projection still in flight
+after the wait or waited out before) is `LastWrite.write_now`, never a stamp.
 """
 
 from __future__ import annotations
@@ -22,11 +36,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Iterable, Mapping
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from server.core import pg
 from server.core.background import TaskSet
+from server.memory.app.graph_holders import holds_edges, holds_graph_facts
 from server.memory.store import graph_projections
 
 log = logging.getLogger("loom.graph_write_marks")
@@ -52,6 +69,120 @@ _waited_out: dict[str, float] = {}
 # Namespaces with a tracked projection running in this process, and how many: the
 # projection's end records the write, so its inserts are not recorded one by one.
 _projecting: dict[tuple[str, str], int] = {}
+
+# The entity-graph tables: an insert into one marks its namespace's graph as written.
+GRAPH_TABLES = frozenset(
+    {
+        "loom.entity_edges",
+        "loom.entity_edge_memories",
+        "loom.entity_triples",
+        "loom.entity_triple_memories",
+    }
+)
+
+# A row of it that holds no edge marks its namespace's graph as written.
+MEMORY_TABLE = "loom.memory"
+# What `holds_edges` reads of a row.
+_HOLDER_COLUMNS = ("status", "tombstoned_at", "expires_at", "valid_to")
+
+
+def namespaces_of_rows(table: str, rows: list[dict[str, Any]]) -> set[tuple[str, str]]:
+    """(org, namespace) pairs a graph-table insert touches; empty for other tables or rows
+    without both columns. Looks at the first rows only — a bulk insert writes one
+    namespace."""
+    if table not in GRAPH_TABLES or not rows:
+        return set()
+    out: set[tuple[str, str]] = set()
+    for r in rows[:64]:
+        org, ns = r.get("org"), r.get("namespace")
+        if org and ns:
+            out.add((str(org), str(ns)))
+    return out
+
+
+def observe_insert(table: str, rows: list[dict[str, Any]]) -> None:
+    """After a successful insert: note a graph write for the entity-graph tables, and
+    for the `loom.memory` rows that hold no edge."""
+    for org, ns in namespaces_of_rows(table, rows):
+        note_write(org, ns)
+    if table == MEMORY_TABLE:
+        mark_rows(r for r in rows if not holds_edges(r))
+
+
+def note_rows(rows: Iterable[Mapping[str, Any]]) -> None:
+    """A graph write to the namespace of each of `rows` (`loom.memory` rows): what they
+    hold changed, by a write that may leave them holding their facts again. The
+    single-valued relations such a row links are settled beside the response
+    (`graph_settle.hold_again`). For a caller whose rows are in ClickHouse: one called
+    at the commit marks there (`mark_rows`) and settles once they have landed
+    (`settle_rows`). Never raises."""
+    rows = list(rows)
+    mark_rows(rows)
+    settle_rows(rows)
+
+
+def mark_rows(rows: Iterable[Mapping[str, Any]]) -> None:
+    """The graph write of `note_rows` alone, for a caller at the commit: a call that
+    fails after it still drops the walks remembered before."""
+    for org, ns in {(str(r.get("org") or ""), str(r.get("namespace") or "")) for r in rows}:
+        note_write(org, ns)
+
+
+def settle_rows(rows: Iterable[Mapping[str, Any]]) -> None:
+    """The settle of `note_rows` alone, once `rows` are in ClickHouse: under the
+    Postgres authority a commit comes before its publication, and a settle that ran
+    then would read the rows these replace."""
+    # Imported here: graph_settle reaches the triple writers, which import this module.
+    from server.memory.app import graph_settle
+
+    graph_settle.hold_again(rows)
+
+
+def note_revision(previous: Any, row: Mapping[str, Any], content_sha256: str) -> None:
+    """A graph write when `row`, holding `content_sha256`, replaces a `previous` version
+    (a `MemoryRow`) that held another value or held no edge. The replaced value's pairs
+    lost their row; a row that holds edges again gives its pairs back, and the pairs it
+    already links get no new edge. A row that keeps its value and held no graph fact
+    before (expired, ended or 'high') may hold its facts again: its single-valued
+    relations are settled, as `note_rows` settles them, and with the same two halves
+    for a caller at the commit (`mark_revision`, `settle_revision`). Never raises."""
+    mark_revision(previous, row, content_sha256)
+    settle_revision(previous, row, content_sha256)
+
+
+def _held_before(previous: Any) -> dict[str, Any]:
+    return {c: getattr(previous, c, None) for c in _HOLDER_COLUMNS}
+
+
+def _revalued(previous: Any, content_sha256: str) -> bool:
+    return str(getattr(previous, "content_sha256", "")) != str(content_sha256)
+
+
+def mark_revision(previous: Any, row: Mapping[str, Any], content_sha256: str) -> None:
+    """The graph write of `note_revision` alone."""
+    if _revalued(previous, content_sha256) or not holds_edges(_held_before(previous)):
+        mark_rows([row])
+
+
+def settle_revision(previous: Any, row: Mapping[str, Any], content_sha256: str) -> None:
+    """The settle of `note_revision` alone, once `row` is in ClickHouse."""
+    # A revised value is reconciled by its own write, which keeps one value current.
+    was = {**_held_before(previous), "sensitivity": getattr(previous, "sensitivity", None)}
+    if not _revalued(previous, content_sha256) and not holds_graph_facts(was):
+        settle_rows([row])
+
+
+@dataclass(frozen=True)
+class LastWrite:
+    """What a walk checks its memo against: the namespace's last graph write recorded
+    (`written`), the store's clock at the walk's first read (`started`, the walk's
+    stamp), and under the Postgres authority the namespace's write generation (None
+    otherwise). `write_now`: count as a graph write at this walk."""
+
+    written: datetime | None
+    started: datetime
+    generation: int | None = None
+    write_now: bool = False
 
 
 def note_write(org: str, namespace: str) -> None:
@@ -131,8 +262,12 @@ def track(
             log.warning("graph projection begin uncertain (non-fatal): %s", e)
         except Exception as e:  # noqa: BLE001 — the write never fails on its in-flight mark
             log.warning("graph projection mark not written (non-fatal): %s", e)
-        if token is None:
-            # No walk elsewhere waits on it: it counts as a write now, and again at its end.
+        # No walk waits on a begin that recorded nothing: it counts as a write now, and
+        # again at its end. An uncertain begin is ended all the same. In Postgres it also
+        # counts as a write now, since nothing else marks a row it may not have inserted;
+        # in the KeeperMap it does not, as a second Keeper write would wait on the same
+        # slow Keeper.
+        if token is None or (not certain and pg.enabled()):
             await _record_write(org, namespace)
         if projection is None:
             end_pending(org, namespace, token, begun, certain)
@@ -158,18 +293,25 @@ async def _record_write(org: str, namespace: str) -> None:
         note_write(org, namespace)
 
 
+async def record_write_now(org: str, namespace: str) -> None:
+    """(org, namespace)'s graph changed now: the write is recorded, so remembered walks
+    drop on every replica. Raises when it cannot be: for a change that must not answer
+    before every replica would see it (`entity.decide`)."""
+    await graph_projections.note_writes([(org, namespace)])
+
+
 def end_pending(
     org: str, namespace: str, token: str | None, begun: float, certain: bool = True
 ) -> None:
     if token is None:
-        note_write(org, namespace)
+        note_write(org, namespace)  # counted as a write at its begin, and again now
         return
+    end = _end(org, namespace, token, begun, certain)
     try:
-        _ends.spawn(
-            _end(org, namespace, token, begun, certain), name="loom-graph-end", detached=True
-        )
+        _ends.spawn(end, name="loom-graph-end", detached=True)
     except RuntimeError:
-        note_write(org, namespace)  # no loop: the record goes stale after STALE_PENDING_S
+        # No loop: the record goes stale after STALE_PENDING_S.
+        note_write(org, namespace)
 
 
 async def _end(org: str, namespace: str, token: str, begun: float, certain: bool) -> None:
@@ -205,33 +347,28 @@ async def drain(timeout_s: float) -> int:
     return len(live)
 
 
-async def last_write(
-    org: str, namespace: str, *, wait_s: float
-) -> tuple[datetime | None, datetime]:
-    """(the last graph write to (org, namespace) any process recorded or None, the
-    server's clock when this was called), read after waiting at most `wait_s` for
-    the projections of it in flight in any process when this is called. One still
-    in flight after the wait, or a write of this process not recorded yet, counts
-    as a write at that time."""
+async def last_write(org: str, namespace: str, *, wait_s: float) -> LastWrite:
+    """The graph writes to (org, namespace) any process recorded, read after waiting at
+    most `wait_s` for the projections of it in flight in any process when this is
+    called. One still in flight after the wait, one a walk here already waited out, or
+    a write of this process not recorded yet sets `write_now`."""
     deadline = time.monotonic() + wait_s
     own = (org, namespace) in _unrecorded or (org, namespace) in _recording
     snap = await graph_projections.snapshot(org, namespace, stale_s=STALE_PENDING_S)
-    at = snap.now
-    now = time.monotonic()
-    if any(_waited_out.get(t, 0.0) > now for t in snap.busy):
-        return at, at  # waited out once already: not waited on again, still a write
+    started = snap.now
     # Only the projections that began before this walk: later ones are after it.
     busy = set(snap.busy)
+    now = time.monotonic()
+    if any(_waited_out.get(t, 0.0) > now for t in busy):
+        # Waited out once already: not waited on again, still a write.
+        return LastWrite(snap.written, started, snap.generation, write_now=True)
     while busy and (left := deadline - time.monotonic()) > 0:
         await asyncio.sleep(min(_POLL_S, left))
         snap = await graph_projections.snapshot(org, namespace, stale_s=STALE_PENDING_S)
         busy &= snap.busy
     if busy:
         _remember_waited_out(busy)
-        return at, at
-    if own:
-        return max(at, snap.written or at), at
-    return snap.written, at
+    return LastWrite(snap.written, started, snap.generation, write_now=own or bool(busy))
 
 
 def _remember_waited_out(tokens: set[str]) -> None:
@@ -256,10 +393,18 @@ def _reset_for_tests() -> None:
 
 __all__ = [
     "STALE_PENDING_S",
+    "LastWrite",
     "drain",
     "end_pending",
     "flush_now",
     "last_write",
+    "mark_revision",
+    "mark_rows",
+    "note_revision",
+    "note_rows",
     "note_write",
+    "record_write_now",
+    "settle_revision",
+    "settle_rows",
     "track",
 ]

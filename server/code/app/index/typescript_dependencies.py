@@ -17,6 +17,7 @@ import subprocess
 import uuid
 from pathlib import Path
 
+from server.code.app.index.compiler_tier import forwarded_values
 from server.code.app.index.gitrepo import auth_env
 from server.code.app.index.sandbox import run_job
 from server.code.app.index.tier_health import ToolOutputError, error_text
@@ -81,7 +82,7 @@ def _dependency_state(checkout: Path) -> tuple[Path, str]:
 
 
 def _install_command(checkout: Path, root: Path) -> tuple[list[str], dict[str, str]]:
-    """Use shipped managers and immutable lockfiles; never load JS config hooks."""
+    """Use shipped managers; never run scripts or load JS config hooks."""
     # An earlier root's install may have made this folder a link: re-check before the
     # host reads its lockfile or the job runs in it.
     _require_inside(checkout, root)
@@ -100,7 +101,9 @@ def _install_command(checkout: Path, root: Path) -> tuple[list[str], dict[str, s
     if os.path.lexists(root / "yarn.lock"):
         modern = b"__metadata:" in read_checkout_file(root / "yarn.lock")
         if modern:
-            return ["yarn-modern", "install", "--immutable", "--mode=skip-build"], {
+            # Not --immutable: it refuses the format version and builtin patch hashes
+            # another Yarn 4 release wrote. Ranges no locked entry matches are resolved.
+            return ["yarn-modern", "install", "--no-immutable", "--mode=skip-build"], {
                 "YARN_ENABLE_SCRIPTS": "false",
                 "YARN_IGNORE_PATH": "true",
                 "YARN_NODE_LINKER": "node-modules",
@@ -194,6 +197,7 @@ async def prepare_dependencies(
                 cwd=root,
                 network=True,
                 merge_stderr=True,
+                forwarded=forwarded_values(install_env),
             )
         except TimeoutError:
             raise ToolOutputError(
@@ -209,5 +213,7 @@ async def prepare_dependencies(
                 f"TypeScript dependency installation failed ({command[0]}, exit "
                 f"{done.returncode}) in {_project(checkout, root)}"
             )
-            raise ToolOutputError(f"{head}\n{_recorded_tail(head, output)}")
+            # the kind from the output as printed; the message holds it masked
+            kind = done.printed().kind(f"{head}\n", chars=_WINDOW_CHARS)
+            raise ToolOutputError(f"{head}\n{_recorded_tail(head, output)}", kind=kind)
     await asyncio.to_thread(marker.write_text, fingerprint)

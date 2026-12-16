@@ -908,6 +908,9 @@ async def test_callers_of_a_sql_name_walk_the_class_and_say_so(monkeypatch) -> N
         async def call_guards_for_callers(self, *a, **k):
             return {}
 
+        async def scip_stale_sample(self, org, ns, tier=None, *, limit=3):
+            return set()
+
         def __getattr__(self, name):
             async def _none(*a, **k):
                 return [] if name != "class_of_method" else None
@@ -1032,7 +1035,7 @@ class _CovRepo(_Repo):
         return []
 
     async def coverage_rows_for(self, org, ns, paths, *, limit=2000):
-        return []
+        return [], False
 
     async def coverage_files_for(self, org, ns, paths):
         return {}

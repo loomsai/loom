@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 
+from server.core import org_registry
 from server.knowledge.app import ingest_jobs, ingest_run
 from server.workers import pass_context
 from server.workers.status import record_pass
@@ -35,9 +36,16 @@ class IngestResult:
 async def run_pass() -> IngestResult:
     state = None
     with record_pass("knowledge_ingest") as rec:
-        jobs = await ingest_jobs.due(_CANDIDATES, stale_after_s=ingest_run.JOB_LEASE_S)
+        refused = await org_registry.work_refused()
+        jobs = []
+        if refused is not None:
+            jobs = await ingest_jobs.due(
+                _CANDIDATES, stale_after_s=ingest_run.JOB_LEASE_S, refused=refused
+            )
         for job in jobs:
             pass_context.check_stop()
+            if not org_registry.takes_work(job["org"], refused):
+                continue
             state = await ingest_run.take_and_run(job)
             if state is not None:
                 break

@@ -3,6 +3,14 @@
   "cmake/CMakeLists.txt | includes | file": 2,
   "cmake/lib/CMakeLists.txt | uses_type | target": 1,
   "cmake/tests/CMakeLists.txt | uses_type | target": 1,
+  "csharp/ledger/Api/InvoicesController.cs | calls | class": 1,
+  "csharp/ledger/Api/InvoicesController.cs | calls | function": 5,
+  "csharp/ledger/Billing/Entity.cs | calls | function": 1,
+  "csharp/ledger/Billing/Invoice.cs | calls | function": 8,
+  "csharp/ledger/Billing/Invoice.cs | inherits | class": 1,
+  "csharp/ledger/Billing/Invoice.cs | inherits | interface": 1,
+  "csharp/ledger/Program.cs | calls | class": 1,
+  "csharp/ledger/Program.cs | calls | function": 2,
   "fbs/log.fbs | includes | file": 1,
   "fbs/log.fbs | uses_type | enum": 1,
   "fbs/log.fbs | uses_type | struct": 5,
@@ -31,14 +39,32 @@
   "helm/mychart/templates/deployment.yaml | calls | function": 4,
   "helm/mychart/templates/service.yaml | calls | function": 4,
   "hosts/Jenkinsfile | includes | file": 1,
+  "java/src/main/java/com/acme/repo/AccountCrud.java | includes | file": 1,
+  "java/src/main/java/com/acme/repo/AuditedRepository.java | includes | file": 1,
+  "java/src/main/java/com/acme/repo/AuditedRepository.java | inherits | class": 1,
+  "java/src/main/java/com/acme/repo/AuditedRepository.java | inherits | interface": 1,
   "java/src/main/java/com/acme/repo/CachedRepository.java | calls | function": 1,
+  "java/src/main/java/com/acme/repo/CachedRepository.java | inherits | interface": 1,
+  "java/src/main/java/com/acme/repo/UserCrud.java | includes | file": 1,
   "java/src/main/java/com/acme/repo/UserRepository.java | calls | column": 4,
   "java/src/main/java/com/acme/repo/UserRepository.java | calls | model": 1,
   "java/src/main/java/com/acme/repo/UserRepository.java | calls | table": 1,
   "java/src/main/java/com/acme/repo/UserRepository.java | includes | file": 1,
+  "java/src/main/java/com/acme/web/UserRoutes.java | calls | field": 1,
   "js/constructs/src/cjs.js | calls | function": 1,
   "js/constructs/src/iife.js | calls | function": 1,
   "js/synthetic/lib/reply.js | calls | function": 3,
+  "kotlin/inventory/src/main/kotlin/Report.kt | calls | function": 2,
+  "kotlin/inventory/src/main/kotlin/Report.kt | includes | file": 2,
+  "kotlin/inventory/src/main/kotlin/com/acme/inventory/Warehouse.kt | calls | function": 6,
+  "kotlin/inventory/src/main/kotlin/com/acme/inventory/Warehouse.kt | includes | file": 2,
+  "kotlin/inventory/src/main/kotlin/com/acme/inventory/Warehouse.kt | inherits | interface": 1,
+  "kotlin/inventory/src/main/kotlin/com/acme/inventory/model/Item.kt | calls | class": 3,
+  "kotlin/inventory/src/main/kotlin/com/acme/inventory/model/Item.kt | inherits | class": 3,
+  "kotlin/inventory/src/test/kotlin/com/acme/inventory/WarehouseTest.kt | calls | class": 4,
+  "kotlin/inventory/src/test/kotlin/com/acme/inventory/WarehouseTest.kt | calls | function": 3,
+  "kotlin/inventory/src/test/kotlin/com/acme/inventory/WarehouseTest.kt | includes | file": 2,
+  "kotlin/inventory/src/test/kotlin/com/acme/inventory/WarehouseTest.kt | inherits | interface": 1,
   "lua/game/lib/vec.lua | calls | function": 1,
   "lua/game/scenes/menu.lua | calls | function": 4,
   "lua/game/scenes/menu.lua | includes | file": 1,
@@ -49,6 +75,19 @@
   "md/fences.md | reads | operator": 1,
   "md/glossary.md | reads | operator": 1,
   "md/glossary.md | reads | variable": 1,
+  "php/shop/app/Concerns/HasTotals.php | calls | function": 2,
+  "php/shop/app/Http/Controllers/OrderController.php | calls | class": 1,
+  "php/shop/app/Http/Controllers/OrderController.php | calls | function": 4,
+  "php/shop/app/Http/Controllers/OrderController.php | includes | file": 1,
+  "php/shop/app/Models/Order.php | calls | class": 1,
+  "php/shop/app/Models/Order.php | calls | function": 6,
+  "php/shop/app/Models/Order.php | includes | file": 1,
+  "php/shop/app/Models/Order.php | inherits | class": 1,
+  "php/shop/app/Models/Order.php | inherits | trait": 1,
+  "php/shop/bootstrap.php | calls | function": 3,
+  "php/shop/bootstrap.php | includes | file": 2,
+  "php/shop/resources/views/order.php | calls | function": 4,
+  "php/shop/routes/api.php | includes | file": 1,
   "prisma/langfuse/packages/shared/prisma/schema.prisma | uses_type | model": 4,
   "proto/acme/v1/common.proto | uses_type | enum": 1,
   "proto/acme/v1/common.proto | uses_type | struct": 1,
@@ -98,10 +137,34 @@
   "python/tests/integration/test_kafka_islands/test.py | calls | table": 5,
   "python/tests/integration/test_kafka_islands/test.py | calls | view": 1,
   "python/tests/integration/test_kafka_islands/test.py | fixture_use | fixture": 2,
+  "ruby/ledger/Rakefile | includes | file": 1,
+  "ruby/ledger/ledger.gemspec | includes | file": 1,
+  "ruby/ledger/lib/ledger.rb | calls | function": 1,
+  "ruby/ledger/lib/ledger.rb | includes | file": 3,
+  "ruby/ledger/lib/ledger/account.rb | calls | class": 2,
+  "ruby/ledger/lib/ledger/account.rb | calls | function": 6,
+  "ruby/ledger/lib/ledger/account.rb | includes | file": 2,
+  "ruby/ledger/lib/ledger/account.rb | inherits | module": 1,
+  "ruby/ledger/lib/ledger/auditable.rb | calls | function": 1,
+  "ruby/ledger/lib/ledger/report.rb | calls | class": 1,
+  "ruby/ledger/lib/ledger/report.rb | calls | column": 6,
+  "ruby/ledger/lib/ledger/report.rb | calls | function": 1,
+  "ruby/ledger/lib/ledger/report.rb | calls | table": 3,
+  "ruby/ledger/lib/ledger/report.rb | includes | file": 1,
+  "ruby/ledger/lib/ledger/report.rb | inherits | class": 1,
+  "ruby/ledger/lib/tasks/close.rake | calls | function": 1,
+  "ruby/ledger/lib/tasks/close.rake | includes | file": 1,
   "rust/langfuse/ai-gateway/src/capture/mod.rs | calls | function": 7,
   "rust/langfuse/ai-gateway/src/capture/mod.rs | includes | file": 2,
   "rust/langfuse/ai-gateway/src/capture/sse.rs | calls | function": 1,
   "rust/synthetic/src/lib.rs | inherits | trait": 1,
+  "scala/billing/scripts/report.sc | calls | function": 1,
+  "scala/billing/src/main/scala/com/acme/billing/Billing.scala | calls | function": 1,
+  "scala/billing/src/main/scala/com/acme/billing/Folio.scala | calls | class": 2,
+  "scala/billing/src/main/scala/com/acme/billing/Folio.scala | calls | function": 1,
+  "scala/billing/src/main/scala/com/acme/billing/Folio.scala | includes | file": 1,
+  "scala/billing/src/main/scala/com/acme/billing/Folio.scala | inherits | interface": 1,
+  "scala/billing/src/test/scala/com/acme/billing/FolioSpec.scala | calls | function": 1,
   "shell/bats-core/test/cat-formatter.bats | includes | file": 1,
   "shell/clickhouse/00092_obfuscator.sh | includes | file": 1,
   "shell/nvm/test/fast/Unit tests/Running 'nvm install --save' works as expected' | calls | function": 1,
@@ -123,6 +186,17 @@
   "sql/views/rollup.sql | calls | column": 3,
   "sql/views/rollup.sql | calls | table": 4,
   "sql/views/rollup.sql | calls | view": 1,
+  "swift/notes/Sources/App/main.swift | calls | class": 1,
+  "swift/notes/Sources/App/main.swift | calls | function": 3,
+  "swift/notes/Sources/Notes/BaseStore.swift | calls | function": 1,
+  "swift/notes/Sources/Notes/Note.swift | calls | function": 2,
+  "swift/notes/Sources/Notes/Note.swift | inherits | interface": 1,
+  "swift/notes/Sources/Notes/Store.swift | calls | function": 3,
+  "swift/notes/Sources/Notes/Store.swift | calls | struct": 1,
+  "swift/notes/Sources/Notes/Store.swift | inherits | class": 1,
+  "swift/notes/Tests/NotesTests/StoreTests.swift | calls | class": 1,
+  "swift/notes/Tests/NotesTests/StoreTests.swift | calls | function": 2,
+  "swift/notes/Tests/NotesTests/StoreTests.swift | calls | struct": 1,
   "thrift/acme/machines.thrift | includes | file": 1,
   "thrift/acme/machines.thrift | inherits | interface": 1,
   "thrift/acme/machines.thrift | uses_type | enum": 2,
@@ -197,6 +271,57 @@
    "lang": "cmake",
    "symbols": {
     "target": 1
+   }
+  },
+  "csharp/ledger/Api/InvoicesController.cs": {
+   "facets": {
+    "http_route": 2
+   },
+   "includes": [],
+   "lang": "csharp",
+   "symbols": {
+    "class": 1,
+    "function": 5,
+    "interface": 1
+   }
+  },
+  "csharp/ledger/Billing/Entity.cs": {
+   "facets": {},
+   "includes": [],
+   "lang": "csharp",
+   "symbols": {
+    "class": 1,
+    "function": 3
+   }
+  },
+  "csharp/ledger/Billing/IAuditable.cs": {
+   "facets": {},
+   "includes": [],
+   "lang": "csharp",
+   "symbols": {
+    "function": 1,
+    "interface": 1
+   }
+  },
+  "csharp/ledger/Billing/Invoice.cs": {
+   "facets": {},
+   "includes": [],
+   "lang": "csharp",
+   "symbols": {
+    "class": 2,
+    "enum": 1,
+    "function": 11,
+    "struct": 1
+   }
+  },
+  "csharp/ledger/Program.cs": {
+   "facets": {
+    "http_route": 2
+   },
+   "includes": [],
+   "lang": "csharp",
+   "symbols": {
+    "function": 2
    }
   },
   "fbs/header.fbs": {
@@ -489,12 +614,51 @@
     "target": 4
    }
   },
+  "java/src/main/java/com/acme/audit/AuditTagged.java": {
+   "facets": {},
+   "includes": [],
+   "lang": "java",
+   "symbols": {
+    "function": 1,
+    "interface": 1
+   }
+  },
+  "java/src/main/java/com/acme/legacy/CrudRepository.java": {
+   "facets": {},
+   "includes": [],
+   "lang": "java",
+   "symbols": {
+    "function": 1,
+    "interface": 1
+   }
+  },
   "java/src/main/java/com/acme/model/User.java": {
    "facets": {},
    "includes": [],
    "lang": "java",
    "symbols": {
     "record": 1
+   }
+  },
+  "java/src/main/java/com/acme/repo/AccountCrud.java": {
+   "facets": {},
+   "includes": [
+    "java/src/main/java/com/acme/model/User.java"
+   ],
+   "lang": "java",
+   "symbols": {
+    "interface": 1
+   }
+  },
+  "java/src/main/java/com/acme/repo/AuditedRepository.java": {
+   "facets": {},
+   "includes": [
+    "java/src/main/java/com/acme/audit/AuditTagged.java"
+   ],
+   "lang": "java",
+   "symbols": {
+    "class": 1,
+    "function": 2
    }
   },
   "java/src/main/java/com/acme/repo/CachedRepository.java": {
@@ -515,6 +679,16 @@
     "interface": 1
    }
   },
+  "java/src/main/java/com/acme/repo/UserCrud.java": {
+   "facets": {},
+   "includes": [
+    "java/src/main/java/com/acme/model/User.java"
+   ],
+   "lang": "java",
+   "symbols": {
+    "interface": 1
+   }
+  },
   "java/src/main/java/com/acme/repo/UserRepository.java": {
    "facets": {
     "column_read": 2,
@@ -525,7 +699,9 @@
     "table_read": 3,
     "table_write": 2
    },
-   "includes": [],
+   "includes": [
+    "java/src/main/java/com/acme/model/User.java"
+   ],
    "lang": "java",
    "symbols": {
     "class": 1,
@@ -533,6 +709,50 @@
     "function": 6,
     "statement": 7,
     "table": 1
+   }
+  },
+  "java/src/main/java/com/acme/web/BookController.java": {
+   "facets": {
+    "http_route": 2
+   },
+   "includes": [],
+   "lang": "java",
+   "symbols": {
+    "class": 1,
+    "function": 2
+   }
+  },
+  "java/src/main/java/com/acme/web/OrderResource.java": {
+   "facets": {
+    "http_route": 2
+   },
+   "includes": [],
+   "lang": "java",
+   "symbols": {
+    "class": 1,
+    "function": 3
+   }
+  },
+  "java/src/main/java/com/acme/web/UserController.java": {
+   "facets": {
+    "http_route": 6
+   },
+   "includes": [],
+   "lang": "java",
+   "symbols": {
+    "class": 1,
+    "function": 4
+   }
+  },
+  "java/src/main/java/com/acme/web/UserRoutes.java": {
+   "facets": {
+    "http_route": 2
+   },
+   "includes": [],
+   "lang": "java",
+   "symbols": {
+    "class": 1,
+    "function": 1
    }
   },
   "js/constructs/src/cjs.js": {
@@ -560,6 +780,68 @@
    "specifiers": [],
    "symbols": {
     "const": 1,
+    "function": 4
+   }
+  },
+  "kotlin/inventory/build.gradle.kts": {
+   "facets": {},
+   "includes": [],
+   "lang": "kotlin",
+   "symbols": {}
+  },
+  "kotlin/inventory/src/main/java/com/acme/inventory/legacy/LegacyLedger.java": {
+   "facets": {},
+   "includes": [],
+   "lang": "java",
+   "symbols": {
+    "class": 1,
+    "function": 3
+   }
+  },
+  "kotlin/inventory/src/main/kotlin/Report.kt": {
+   "facets": {},
+   "includes": [
+    "kotlin/inventory/src/main/kotlin/com/acme/inventory/Warehouse.kt",
+    "kotlin/inventory/src/main/kotlin/com/acme/inventory/model/Item.kt"
+   ],
+   "lang": "kotlin",
+   "symbols": {
+    "function": 1
+   }
+  },
+  "kotlin/inventory/src/main/kotlin/com/acme/inventory/Warehouse.kt": {
+   "facets": {},
+   "includes": [
+    "kotlin/inventory/src/main/java/com/acme/inventory/legacy/LegacyLedger.java",
+    "kotlin/inventory/src/main/kotlin/com/acme/inventory/model/Item.kt"
+   ],
+   "lang": "kotlin",
+   "symbols": {
+    "class": 1,
+    "function": 5,
+    "interface": 1
+   }
+  },
+  "kotlin/inventory/src/main/kotlin/com/acme/inventory/model/Item.kt": {
+   "facets": {},
+   "includes": [],
+   "lang": "kotlin",
+   "symbols": {
+    "class": 6,
+    "function": 8,
+    "interface": 1,
+    "type": 1
+   }
+  },
+  "kotlin/inventory/src/test/kotlin/com/acme/inventory/WarehouseTest.kt": {
+   "facets": {},
+   "includes": [
+    "kotlin/inventory/src/main/java/com/acme/inventory/legacy/LegacyLedger.java",
+    "kotlin/inventory/src/main/kotlin/com/acme/inventory/model/Item.kt"
+   ],
+   "lang": "kotlin",
+   "symbols": {
+    "class": 2,
     "function": 4
    }
   },
@@ -609,6 +891,83 @@
    "symbols": {
     "section": 2
    }
+  },
+  "php/shop/app/Concerns/HasTotals.php": {
+   "facets": {},
+   "includes": [],
+   "lang": "php",
+   "symbols": {
+    "function": 2,
+    "trait": 1
+   }
+  },
+  "php/shop/app/Http/Controllers/OrderController.php": {
+   "facets": {
+    "http_route": 1
+   },
+   "includes": [
+    "php/shop/app/Models/Order.php"
+   ],
+   "lang": "php",
+   "symbols": {
+    "class": 1,
+    "function": 2
+   }
+  },
+  "php/shop/app/Models/Model.php": {
+   "facets": {},
+   "includes": [],
+   "lang": "php",
+   "symbols": {
+    "class": 1,
+    "function": 4
+   }
+  },
+  "php/shop/app/Models/Order.php": {
+   "facets": {},
+   "includes": [
+    "php/shop/app/Concerns/HasTotals.php"
+   ],
+   "lang": "php",
+   "symbols": {
+    "class": 1,
+    "enum": 1,
+    "function": 6,
+    "interface": 1
+   }
+  },
+  "php/shop/bootstrap.php": {
+   "facets": {},
+   "includes": [
+    "php/shop/lib/helpers.php",
+    "php/shop/app/Models/Model.php"
+   ],
+   "lang": "php",
+   "symbols": {}
+  },
+  "php/shop/lib/helpers.php": {
+   "facets": {},
+   "includes": [],
+   "lang": "php",
+   "symbols": {
+    "function": 2
+   }
+  },
+  "php/shop/resources/views/order.php": {
+   "facets": {},
+   "includes": [],
+   "lang": "php",
+   "symbols": {}
+  },
+  "php/shop/routes/api.php": {
+   "facets": {
+    "http_route": 8
+   },
+   "includes": [
+    "php/shop/app/Http/Controllers/OrderController.php"
+   ],
+   "lang": "php",
+   "symbols": {}
   },
   "prisma/langfuse/packages/shared/prisma/schema.prisma": {
    "facets": {
@@ -1258,6 +1617,120 @@
     "view": 1
    }
   },
+  "ruby/ledger/Rakefile": {
+   "facets": {},
+   "includes": [
+    "ruby/ledger/lib/ledger.rb"
+   ],
+   "lang": "ruby",
+   "symbols": {}
+  },
+  "ruby/ledger/db/structure.sql": {
+   "facets": {
+    "creates": 1,
+    "dialect": 1,
+    "function": 1,
+    "statement_kind": 1
+   },
+   "includes": [],
+   "lang": "sql",
+   "symbols": {
+    "column": 4,
+    "statement": 1,
+    "table": 1
+   }
+  },
+  "ruby/ledger/ledger.gemspec": {
+   "facets": {},
+   "includes": [
+    "ruby/ledger/lib/ledger/version.rb"
+   ],
+   "lang": "ruby",
+   "symbols": {}
+  },
+  "ruby/ledger/lib/ledger.rb": {
+   "facets": {},
+   "includes": [
+    "ruby/ledger/lib/ledger/version.rb",
+    "ruby/ledger/lib/ledger/account.rb",
+    "ruby/ledger/lib/ledger/report.rb"
+   ],
+   "lang": "ruby",
+   "symbols": {
+    "class": 1,
+    "function": 3,
+    "module": 1
+   }
+  },
+  "ruby/ledger/lib/ledger/account.rb": {
+   "facets": {},
+   "includes": [
+    "ruby/ledger/lib/ledger/auditable.rb",
+    "ruby/ledger/lib/ledger/entry.rb"
+   ],
+   "lang": "ruby",
+   "symbols": {
+    "class": 1,
+    "function": 7,
+    "module": 1
+   }
+  },
+  "ruby/ledger/lib/ledger/auditable.rb": {
+   "facets": {},
+   "includes": [],
+   "lang": "ruby",
+   "symbols": {
+    "function": 2,
+    "module": 2
+   }
+  },
+  "ruby/ledger/lib/ledger/entry.rb": {
+   "facets": {},
+   "includes": [],
+   "lang": "ruby",
+   "symbols": {
+    "class": 1,
+    "function": 2,
+    "module": 1
+   }
+  },
+  "ruby/ledger/lib/ledger/report.rb": {
+   "facets": {
+    "dialect": 3,
+    "function": 2,
+    "statement_kind": 3,
+    "table_read": 2,
+    "table_write": 1
+   },
+   "includes": [
+    "ruby/ledger/lib/ledger/account.rb"
+   ],
+   "lang": "ruby",
+   "symbols": {
+    "class": 1,
+    "function": 4,
+    "module": 1,
+    "statement": 3
+   }
+  },
+  "ruby/ledger/lib/ledger/version.rb": {
+   "facets": {},
+   "includes": [],
+   "lang": "ruby",
+   "symbols": {
+    "module": 1
+   }
+  },
+  "ruby/ledger/lib/tasks/close.rake": {
+   "facets": {},
+   "includes": [
+    "ruby/ledger/lib/ledger.rb"
+   ],
+   "lang": "ruby",
+   "symbols": {
+    "function": 1
+   }
+  },
   "rust/langfuse/ai-gateway/src/capture/facts.rs": {
    "facets": {},
    "includes": [],
@@ -1331,6 +1804,61 @@
     "macro": 1,
     "struct": 1,
     "trait": 1
+   }
+  },
+  "scala/billing/scripts/report.sc": {
+   "facets": {},
+   "includes": [],
+   "lang": "scala",
+   "symbols": {}
+  },
+  "scala/billing/src/main/java/com/acme/billing/legacy/Daybook.java": {
+   "facets": {},
+   "includes": [],
+   "lang": "java",
+   "symbols": {
+    "class": 1,
+    "function": 1
+   }
+  },
+  "scala/billing/src/main/scala/com/acme/billing/Billing.scala": {
+   "facets": {},
+   "includes": [],
+   "lang": "scala",
+   "symbols": {
+    "class": 1,
+    "enum": 1,
+    "function": 5,
+    "interface": 1,
+    "type": 1
+   }
+  },
+  "scala/billing/src/main/scala/com/acme/billing/Folio.scala": {
+   "facets": {},
+   "includes": [
+    "scala/billing/src/main/java/com/acme/billing/legacy/Daybook.java"
+   ],
+   "lang": "scala",
+   "symbols": {
+    "class": 3,
+    "function": 4
+   }
+  },
+  "scala/billing/src/main/scala/com/acme/billing/package.scala": {
+   "facets": {},
+   "includes": [],
+   "lang": "scala",
+   "symbols": {
+    "class": 1,
+    "function": 1
+   }
+  },
+  "scala/billing/src/test/scala/com/acme/billing/FolioSpec.scala": {
+   "facets": {},
+   "includes": [],
+   "lang": "scala",
+   "symbols": {
+    "class": 1
    }
   },
   "shell/bats-core/test/cat-formatter.bats": {
@@ -1720,6 +2248,54 @@
     "view": 2
    }
   },
+  "swift/notes/Sources/App/main.swift": {
+   "facets": {},
+   "includes": [],
+   "lang": "swift",
+   "symbols": {
+    "function": 1
+   }
+  },
+  "swift/notes/Sources/Notes/BaseStore.swift": {
+   "facets": {},
+   "includes": [],
+   "lang": "swift",
+   "symbols": {
+    "class": 1,
+    "function": 4
+   }
+  },
+  "swift/notes/Sources/Notes/Note.swift": {
+   "facets": {},
+   "includes": [],
+   "lang": "swift",
+   "symbols": {
+    "enum": 1,
+    "function": 6,
+    "interface": 1,
+    "struct": 1,
+    "type": 1,
+    "type_extension": 1
+   }
+  },
+  "swift/notes/Sources/Notes/Store.swift": {
+   "facets": {},
+   "includes": [],
+   "lang": "swift",
+   "symbols": {
+    "class": 1,
+    "function": 7
+   }
+  },
+  "swift/notes/Tests/NotesTests/StoreTests.swift": {
+   "facets": {},
+   "includes": [],
+   "lang": "swift",
+   "symbols": {
+    "class": 1,
+    "function": 2
+   }
+  },
   "thrift/acme/machines.thrift": {
    "facets": {},
    "includes": [
@@ -2078,6 +2654,8 @@
   "go/sqlc/authors/postgresql/query.sql.go": 4,
   "java/src/main/java/com/acme/repo/CachedRepository.java": 1,
   "java/src/main/java/com/acme/repo/UserRepository.java": 6,
+  "java/src/main/java/com/acme/web/UserRoutes.java": 5,
+  "kotlin/inventory/src/main/java/com/acme/inventory/legacy/LegacyLedger.java": 1,
   "python/app/repository.py": 6,
   "python/imports/app/main.py": 4,
   "python/imports/pkg/impl.py": 1,

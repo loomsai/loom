@@ -6,9 +6,9 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from server.core.errors import NotFoundError
+from server.core.errors import NotFoundError, PreconditionFailedError, ValidationError
 from server.memory.api.models_crud import MemorySetInput
 from server.memory.api.models_procedure import (
     ProcedureEvolveInput,
@@ -19,6 +19,11 @@ from server.memory.api.models_procedure import (
     ProcedureReviseOutput,
 )
 from server.memory.app.procedure import _load_procedure_value, _procedure_memory_key
+from server.memory.domain.procedural_contract import PROCEDURAL_TYPE
+from server.memory.store.pg_memory import AdmissionContendedError, ContendedBeforeCommitError
+
+if TYPE_CHECKING:
+    from server.memory.domain.procedure_graph import ProcedureGraph
 
 MAX_REJECTED_KEPT = 8
 MAX_REVISIONS_KEPT = 16
@@ -37,23 +42,23 @@ def _apply_gate(
     beta: float = 0.20,
     max_runs: int = 50,
     cost_by_revision: dict[int, dict[str, float]] | None = None,
+    cost_pool: list[int] | None = None,
     cost_tolerance: float = 0.25,
     cost_min_samples: int = 3,
 ) -> str:
     """Judge the pending revision (if any) on ledger evidence and mutate
-    `value` accordingly: accept locks it in, revert restores the prior graph
+    `value` accordingly: accept locks it in, revert restores the accepted graph
     (carrying the statistics accumulated meanwhile) and records the rejected
     topology so it is recognised if proposed again. Returns the verdict.
 
     A revision the success gate accepts is then asked what it cost: if its successful
-    runs are more than `cost_tolerance` dearer than the prior revision's, with
-    `cost_min_samples` costed successes on each side, it is reverted with
-    `gate_reason="cost"`."""
+    runs are more than `cost_tolerance` dearer than the accepted graph's, pooled over
+    every revision number it served under, with `cost_min_samples` costed successes
+    on each side, it is reverted with `gate_reason="cost"`."""
     from server.memory.domain.procedure_graph import (
         ProcedureGraph,
         RevisionCost,
         RunStats,
-        carry_stats,
         cost_verdict,
         gate_revision,
         gate_revision_sprt,
@@ -61,14 +66,19 @@ def _apply_gate(
         live_steps,
     )
 
-    pend = value.get("pending_revision")
-    if not isinstance(pend, dict):
+    pend = pending_revision(value)
+    if pend is None:
         return "none"
     if by_revision is None:
         return "undecided"  # ledger unavailable: no evidence, no verdict
     cur_rev = int(value.get("revision", 1) or 1)
-    prior_rev = int(pend.get("prior_revision", cur_rev - 1))
-    b_total, b_ok = by_revision.get(prior_rev, (0, 0))
+    baseline_revs = _baseline_revisions(pend)
+    prior_rev = baseline_revs[0]
+    if cost_by_revision is not None and cost_pool != baseline_revs:
+        # The ledger was read for another baseline (a revise landed since): no verdict.
+        return "undecided"
+    b_total = sum(by_revision.get(r, (0, 0))[0] for r in baseline_revs)
+    b_ok = sum(by_revision.get(r, (0, 0))[1] for r in baseline_revs)
     a_total, a_ok = by_revision.get(cur_rev, (0, 0))
     before, after = RunStats(total=b_total, ok=b_ok), RunStats(total=a_total, ok=a_ok)
     out["gate_before"] = before.model_dump()
@@ -93,6 +103,7 @@ def _apply_gate(
 
     out["gate_reason"] = "success" if verdict == "revert" else ""
     if verdict == "accept" and cost_by_revision is not None and cost_tolerance > 0:
+        # The ledger pools the baseline numbers' costs under `prior_rev`.
         c_before = RevisionCost.model_validate(cost_by_revision.get(prior_rev, {}))
         c_after = RevisionCost.model_validate(cost_by_revision.get(cur_rev, {}))
         out["gate_cost_before"] = c_before.model_dump()
@@ -119,11 +130,8 @@ def _apply_gate(
         value["revisions"] = revisions[-MAX_REVISIONS_KEPT:]
         return verdict
 
-    # revert: the revision under test lost. Restore the prior graph, carrying
-    # over the statistics the current graph accumulated on shared ids.
+    # revert: the revision under test lost. Record it, then restore the accepted graph.
     current = ProcedureGraph.model_validate(value.get("graph") or {})
-    prior = ProcedureGraph.model_validate(pend.get("graph") or {})
-    restored = carry_stats(current, prior)
     rejected = [r for r in (value.get("rejected") or []) if isinstance(r, dict)]
     rejected.append(
         {
@@ -145,15 +153,67 @@ def _apply_gate(
         if int(r.get("revision", -1)) == cur_rev:
             r["outcome"] = "reverted"
             r["gate"] = {"before": before.model_dump(), "after": after.model_dump()}
+    # A new revision number so runs after the revert are not attributed to
+    # either judged side.
+    _restore_accepted(value, current, pend, revisions, cur_rev + 1)
+    return verdict
+
+
+def pending_revision(value: dict[str, Any]) -> dict[str, Any] | None:
+    """The revision under test the row holds, or None. A record without the accepted
+    revision it is judged against (empty, or written by hand) counts as none."""
+    pend = value.get("pending_revision")
+    return pend if isinstance(pend, dict) and "prior_revision" in pend else None
+
+
+def _baseline_revisions(pend: dict[str, Any]) -> list[int]:
+    """Every revision number the accepted graph served under: `prior_revision` first
+    and, when it served again after a revert or a withdrawal, the numbers before."""
+    return [int(pend["prior_revision"]), *(int(r) for r in pend.get("same_graph_revisions") or [])]
+
+
+def _restore_accepted(
+    value: dict[str, Any],
+    current: ProcedureGraph,
+    pend: dict[str, Any],
+    revisions: list[dict[str, Any]],
+    revision: int,
+) -> None:
+    """Serve the accepted graph `pend` holds again under `revision`, carrying over
+    the statistics the graph under test accumulated on shared ids, and close the
+    revision under test. `baseline_revision` lists the numbers the accepted graph
+    served under before, so while `revision` serves the next revision is judged on
+    the runs of all of them."""
+    from server.memory.domain.procedure_graph import ProcedureGraph, carry_stats, live_steps
+
+    restored = carry_stats(current, ProcedureGraph.model_validate(pend.get("graph") or {}))
     value["revisions"] = revisions[-MAX_REVISIONS_KEPT:]
     value["graph"] = restored.model_dump()
     value["steps"] = live_steps(restored) or list(pend.get("steps") or value.get("steps", []))
     value["template"] = False
-    # A new revision number so runs after the revert are not attributed to
-    # either judged side.
-    value["revision"] = cur_rev + 1
+    value["revision"] = revision
+    served = _baseline_revisions(pend)[:MAX_REVISIONS_KEPT]
+    value["baseline_revision"] = {"serving": revision, "revisions": served}
     value.pop("pending_revision", None)
-    return verdict
+
+
+def _at_digest(
+    mutate: Callable[[dict[str, Any]], dict[str, Any]], digest: str
+) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    """`mutate`, refused when the procedure it is handed serves a graph of another
+    digest than `digest`; '' admits any. The check runs on the read the write is
+    conditioned on, so no revision lands between the two."""
+    from server.memory.domain.procedure_graph import ProcedureGraph, graph_digest
+
+    def checked(value: dict[str, Any]) -> dict[str, Any]:
+        if graph_digest(ProcedureGraph.model_validate(value.get("graph") or {})) != digest:
+            raise PreconditionFailedError(
+                "the procedure serves another graph than the one this revision was written against",
+                reason="target_changed",
+            )
+        return mutate(value)
+
+    return checked if digest else mutate
 
 
 async def _rmw_procedure(
@@ -165,6 +225,7 @@ async def _rmw_procedure(
     memory_key: str,
     mutate: Callable[[dict[str, Any]], dict[str, Any]],
     attempts: int = 6,
+    trace: str = "",
 ) -> tuple[int, dict[str, Any]]:
     """Read-modify-write a procedure row under optimistic concurrency.
 
@@ -173,6 +234,13 @@ async def _rmw_procedure(
     race. We read the row + its content hash, apply `mutate`, and write back
     with `if_match_sha256`; a stale read makes the precondition fail, and we
     re-read and retry with backoff until it converges. Returns (version, value).
+    A write that loses every attempt raises the retryable 503 `ADMISSION_CONTENDED`.
+    Under the Postgres memory authority a write that gives up before its commit raises
+    the same, at once; a contention raised after the commit is raised as it came.
+    The write goes to the row the read found, under the agent, user and session that
+    hold it: the read reaches the same user's row under another agent or session, and
+    the precondition is checked where the write lands.
+    `trace` is the server's own `source_trace` of the version written, '' for none.
     """
     import asyncio
 
@@ -182,7 +250,7 @@ async def _rmw_procedure(
 
     last: Exception | None = None
     for attempt in range(attempts):
-        value, sha = await _load_procedure_value(
+        value, sha, stored = await _load_procedure_value(
             org,
             namespace,
             agent,
@@ -191,22 +259,30 @@ async def _rmw_procedure(
             memory_key,
         )
         new_value = mutate(value)
+        # `stored` is set past the model's validation, which reads an empty user or
+        # session as `-`: a row held under the empty string is written back there.
+        write = MemorySetInput(
+            org=org,
+            namespace=namespace,
+            agent=agent,
+            user_id=user_id,
+            session_id=session_id,
+            memory_key=memory_key,
+            value=new_value,
+            memory_type=PROCEDURAL_TYPE,
+            tags=["procedure", *list(new_value.get("tags", []))],
+            if_match_sha256=sha,
+        ).model_copy(update=stored)
+        write._trace = trace
         try:
-            result = await handle_memory_set(
-                MemorySetInput(
-                    org=org,
-                    namespace=namespace,
-                    agent=agent,
-                    user_id=user_id,
-                    session_id=session_id,
-                    memory_key=memory_key,
-                    value=new_value,
-                    memory_type="procedural",
-                    tags=["procedure", *list(new_value.get("tags", []))],
-                    if_match_sha256=sha,
-                )
-            )
+            result = await handle_memory_set(write)
             return int(result.version), new_value
+        except ContendedBeforeCommitError as e:
+            # It stored no version and neither caller writes before this helper, so the
+            # same call can be sent again. No further attempt here: the rounds and the
+            # deadline bound how long a namespace's admissions queue.
+            e.extra["retryable"] = True
+            raise
         except HTTPException as e:
             code = ""
             if isinstance(e.detail, dict):
@@ -215,9 +291,11 @@ async def _rmw_procedure(
                 raise
             last = e
             await asyncio.sleep(0.25 * (attempt + 1))
-    raise RuntimeError(
-        f"procedure {memory_key!r} write lost to contention after {attempts} attempts"
-    ) from last
+    contended = AdmissionContendedError(f"procedure {memory_key!r} kept changing during this write")
+    # No attempt stored a version and neither caller writes before this helper, so the
+    # same call can be sent again, on an op that is not idempotent too.
+    contended.extra["retryable"] = True
+    raise contended from last
 
 
 MAX_AGENTS_TRACKED = 32
@@ -273,18 +351,22 @@ def _fold_runs_into_value(value: dict[str, Any], traces: list[Any]) -> dict[str,
 async def _evolve_ledger(
     input: ProcedureEvolveInput,
 ) -> tuple[
-    list[dict[str, Any]], dict[int, tuple[int, int]] | None, dict[int, dict[str, float]] | None
+    list[dict[str, Any]],
+    dict[int, tuple[int, int]] | None,
+    dict[int, dict[str, float]] | None,
+    list[int] | None,
 ]:
     """Ledger rows not yet folded into the row, and — when a revision is on
-    trial — the per-revision outcome and cost stats the gate reads. Fetched
-    once, outside the RMW; `mutate` re-filters against the watermark it
-    actually reads, so a concurrent evolve that already folded some of them
-    cannot double-count."""
+    trial — the per-revision outcome and cost stats the gate reads, with the
+    baseline numbers the costs were pooled over. Fetched once, outside the RMW;
+    `mutate` re-filters against the watermark it actually reads, so a concurrent
+    evolve that already folded some of them cannot double-count."""
     from server.memory.app import procedure_ledger
 
     by_revision: dict[int, tuple[int, int]] | None = None
     cost_by_revision: dict[int, dict[str, float]] | None = None
-    probe, _ = await _load_procedure_value(
+    cost_pool: list[int] | None = None
+    probe, _, _ = await _load_procedure_value(
         input.org,
         input.namespace,
         input.agent,
@@ -298,18 +380,21 @@ async def _evolve_ledger(
         memory_key=input.memory_key,
         since=str(probe.get("ledger_folded_through") or ""),
     )
-    if probe.get("pending_revision"):
+    pend = pending_revision(probe)
+    if pend is not None:
         by_revision = await procedure_ledger.stats_by_revision(
             org=input.org,
             namespace=input.namespace,
             memory_key=input.memory_key,
         )
+        cost_pool = _baseline_revisions(pend)
         cost_by_revision = await procedure_ledger.cost_by_revision(
             org=input.org,
             namespace=input.namespace,
             memory_key=input.memory_key,
+            pool=cost_pool,
         )
-    return pending, by_revision, cost_by_revision
+    return pending, by_revision, cost_by_revision, cost_pool
 
 
 def _fold_pending(value: dict[str, Any], pending: list[dict[str, Any]]) -> int:
@@ -360,12 +445,11 @@ def _strike_out(value: dict[str, Any], traces: list[Any], limit: int) -> tuple[i
     return strikes, False
 
 
-def _record_evolve_metric(namespace: str, out: dict[str, Any]) -> None:
+def _record_evolve_metric(out: dict[str, Any]) -> None:
     try:
         from server.observability.metrics import record_procedure_evolve
 
         record_procedure_evolve(
-            namespace=namespace,
             result=(
                 "reverted"
                 if out.get("gate") == "revert"
@@ -429,7 +513,7 @@ async def handle_procedure_evolve(input: ProcedureEvolveInput) -> ProcedureEvolv
     from server.settings import settings as _settings
 
     out: dict[str, Any] = {}
-    pending, by_revision, cost_by_revision = await _evolve_ledger(input)
+    pending, by_revision, cost_by_revision, cost_pool = await _evolve_ledger(input)
 
     def mutate(value: dict[str, Any]) -> dict[str, Any]:
         out["folded"] = _fold_pending(value, pending)
@@ -445,6 +529,7 @@ async def handle_procedure_evolve(input: ProcedureEvolveInput) -> ProcedureEvolv
             beta=input.gate_beta,
             max_runs=input.gate_max_runs,
             cost_by_revision=cost_by_revision,
+            cost_pool=cost_pool,
             cost_tolerance=input.gate_cost_tolerance,
             cost_min_samples=(
                 input.gate_cost_min_samples
@@ -505,7 +590,7 @@ async def handle_procedure_evolve(input: ProcedureEvolveInput) -> ProcedureEvolv
         input.memory_key,
         mutate,
     )
-    _record_evolve_metric(input.namespace, out)
+    _record_evolve_metric(out)
     return _evolve_output(input, version, out)
 
 
@@ -515,9 +600,13 @@ async def handle_procedure_revise(input: ProcedureReviseInput) -> ProcedureRevis
     returns `fail_prone_steps`; the ledger has every run) and proposes a new
     graph. loom validates it structurally, refuses a topology the gate has
     already reverted (unless `force`), carries over statistics for unchanged
-    nodes and edges, snapshots the prior graph, and opens a new revision.
-    Runs recorded from now on are attributed to it; the next procedure.evolve
-    with enough runs on both sides accepts or reverts it."""
+    nodes and edges, keeps the last accepted graph, and opens a new revision
+    that serves at once. Runs recorded from now on are attributed to it; the
+    next procedure.evolve with enough runs on both sides accepts it or restores
+    the accepted graph. A revision still under test is superseded: the new one
+    is judged against the same accepted revision, and the runs recorded while the
+    superseded one served count for neither side. Proposing the accepted graph
+    again withdraws the revision under test."""
     from server.memory.domain.procedure_graph import (
         GraphValidationError,
         ProcedureGraph,
@@ -530,36 +619,62 @@ async def handle_procedure_revise(input: ProcedureReviseInput) -> ProcedureRevis
     try:
         proposed = normalize_graph(input.graph)
     except GraphValidationError as e:
-        raise ValueError(f"invalid procedure graph: {e}") from e
+        raise ValidationError(f"invalid procedure graph: {e}") from e
     digest = graph_digest(proposed)
     out: dict[str, Any] = {}
 
     def mutate(value: dict[str, Any]) -> dict[str, Any]:
-        if value.get("pending_revision"):
-            raise ValueError(
-                "a revision is already pending the gate; record runs and call "
-                "procedure.evolve before proposing another"
-            )
+        pend = pending_revision(value)
+        # Proposing the accepted graph again withdraws the revision under test. That graph
+        # may carry a rejected digest (a forced retry that was accepted), so it is never
+        # refused as a rejected retry.
+        withdrawing = (
+            pend
+            if pend is not None
+            and graph_digest(ProcedureGraph.model_validate(pend.get("graph") or {})) == digest
+            else None
+        )
         for r in value.get("rejected") or []:
-            if isinstance(r, dict) and r.get("digest") == digest and not input.force:
-                raise ValueError(
+            if (
+                isinstance(r, dict)
+                and r.get("digest") == digest
+                and not input.force
+                and withdrawing is None
+            ):
+                raise ValidationError(
                     f"this topology was rejected at revision {r.get('revision')} "
                     f"(success {r.get('before')} -> {r.get('after')}); pass force=true to retry"
                 )
         current = ProcedureGraph.model_validate(value.get("graph") or {})
         if graph_digest(current) == digest:
-            raise ValueError("proposed graph is identical to the current topology")
+            raise ValidationError("proposed graph is identical to the current topology")
         cur_rev = int(value.get("revision", 1) or 1)
+        revisions = [r for r in (value.get("revisions") or []) if isinstance(r, dict)]
+        if withdrawing is not None:
+            _withdraw(value, current, withdrawing, revisions, cur_rev, input)
+            out.update(
+                revision=cur_rev + 1,
+                prior_revision=int(withdrawing["prior_revision"]),
+                steps=list(value["steps"]),
+                outcome="withdrawn",
+            )
+            return value
         new_graph = carry_stats(current, proposed)
+        out["outcome"] = "superseded" if pend is not None else "opened"
+        if pend is not None:
+            keep = ("prior_revision", "same_graph_revisions", "graph", "steps")
+            baseline: dict[str, Any] = {k: pend[k] for k in keep if k in pend}
+            for r in revisions:
+                if int(r.get("revision", -1)) == cur_rev and r.get("outcome") == "pending":
+                    r["outcome"] = "superseded"
+        else:
+            baseline = _fresh_baseline(value, current.model_dump(), cur_rev)
         value["pending_revision"] = {
-            "prior_revision": cur_rev,
-            "graph": current.model_dump(),
-            "steps": list(value.get("steps", [])),
+            **baseline,
             "reason": input.reason,
             "by": input.agent,
             "ts": _now_iso(),
         }
-        revisions = [r for r in (value.get("revisions") or []) if isinstance(r, dict)]
         revisions.append(
             {
                 "revision": cur_rev + 1,
@@ -576,7 +691,7 @@ async def handle_procedure_revise(input: ProcedureReviseInput) -> ProcedureRevis
         value["template"] = False  # must re-prove itself
         value["revision"] = cur_rev + 1
         out["revision"] = cur_rev + 1
-        out["prior_revision"] = cur_rev
+        out["prior_revision"] = int(baseline["prior_revision"])
         out["steps"] = list(value["steps"])
         return value
 
@@ -587,7 +702,8 @@ async def handle_procedure_revise(input: ProcedureReviseInput) -> ProcedureRevis
         input.user_id,
         input.session_id,
         input.memory_key,
-        mutate,
+        _at_digest(mutate, input._if_digest),
+        trace=input._trace,
     )
     return ProcedureReviseOutput(
         memory_key=input.memory_key,
@@ -596,7 +712,41 @@ async def handle_procedure_revise(input: ProcedureReviseInput) -> ProcedureRevis
         prior_revision=int(out["prior_revision"]),
         digest=digest,
         steps=list(out["steps"]),
+        outcome=out["outcome"],
     )
+
+
+def _withdraw(
+    value: dict[str, Any],
+    current: ProcedureGraph,
+    pend: dict[str, Any],
+    revisions: list[dict[str, Any]],
+    cur_rev: int,
+    input: ProcedureReviseInput,
+) -> None:
+    """Withdraw the revision under test: the caller proposed the accepted graph again,
+    and judging that graph against itself would prove nothing. The accepted graph
+    serves under a fresh number, as after a revert."""
+    for r in revisions:
+        if int(r.get("revision", -1)) == cur_rev and r.get("outcome") == "pending":
+            r["outcome"] = "withdrawn"
+            r["withdrawn"] = {"reason": input.reason, "by": input.agent, "ts": _now_iso()}
+    _restore_accepted(value, current, pend, revisions, cur_rev + 1)
+
+
+def _fresh_baseline(value: dict[str, Any], graph: dict[str, Any], cur_rev: int) -> dict[str, Any]:
+    """The accepted side of a revision opened with none under test: the serving graph
+    as `cur_rev`, plus, when it serves again after a revert or a withdrawal, the
+    numbers it served under before, so the gate counts all of its runs."""
+    restored = value.pop("baseline_revision", None)
+    baseline: dict[str, Any] = {
+        "prior_revision": cur_rev,
+        "graph": graph,
+        "steps": list(value.get("steps", [])),
+    }
+    if isinstance(restored, dict) and restored.get("serving") == cur_rev:
+        baseline["same_graph_revisions"] = [int(r) for r in restored.get("revisions") or []]
+    return baseline
 
 
 def _now_iso() -> str:
@@ -609,22 +759,25 @@ async def _assert_can_read_namespace(org: str, namespace: str) -> str:
     """VIEWER-or-better on (org, namespace) for the current caller, by the
     canonical check (a scoped token's per-namespace role is its ceiling; an
     unscoped token needs the namespace in its claim plus a role, else a grant,
-    with the service-account creator fallback). Returns the caller subject."""
-    from server.auth.authz import row_in_scope
-    from server.auth.context import current_auth
-    from server.core.errors import AuthInsufficientError, ValidationError
+    with the service-account creator fallback). Returns the caller subject: the
+    token's, or the single user of a single-user server only this machine reaches."""
+    from server.auth.authz import row_in_scope, scope_refusal
+    from server.auth.single_user import acting_subject
     from server.operations.base import Role
 
-    auth = current_auth()
-    if auth is None or not auth.subject:
+    subject = acting_subject()
+    if not subject:
         raise ValidationError(
             "procedure.fork requires an authenticated caller; enable LOOM_AUTH_REQUIRED=true"
         )
     if not await row_in_scope(org, namespace, Role.VIEWER):
-        raise AuthInsufficientError(
-            f"{auth.subject!r} cannot read {org}/{namespace}; cannot fork from it"
+        raise await scope_refusal(
+            f"{subject!r} cannot read {org}/{namespace}; cannot fork from it",
+            Role.VIEWER,
+            org,
+            namespace,
         )
-    return auth.subject
+    return subject
 
 
 async def handle_procedure_fork(input: ProcedureForkInput) -> ProcedureForkOutput:
@@ -645,7 +798,7 @@ async def handle_procedure_fork(input: ProcedureForkInput) -> ProcedureForkOutpu
     from_org = input.from_org or input.org
     caller = await _assert_can_read_namespace(from_org, input.from_namespace)
 
-    source, _ = await _load_procedure_value(
+    source, _, _ = await _load_procedure_value(
         from_org,
         input.from_namespace,
         "*",
@@ -655,7 +808,7 @@ async def handle_procedure_fork(input: ProcedureForkInput) -> ProcedureForkOutpu
     )
     name = (input.new_name or str(source.get("name") or "")).strip()
     if not name:
-        raise ValueError("source procedure has no name; pass new_name")
+        raise ValidationError("source procedure has no name; pass new_name")
     target_key = _procedure_memory_key(name)
 
     # Refuse to overwrite a procedure the target already has under that key.
@@ -671,7 +824,7 @@ async def handle_procedure_fork(input: ProcedureForkInput) -> ProcedureForkOutpu
     except NotFoundError:
         pass
     else:
-        raise ValueError(
+        raise ValidationError(
             f"procedure {target_key!r} already exists in {input.namespace}; pass new_name"
         )
 
@@ -717,7 +870,7 @@ async def handle_procedure_fork(input: ProcedureForkInput) -> ProcedureForkOutpu
             session_id=input.session_id,
             memory_key=target_key,
             value=value,
-            memory_type="procedural",
+            memory_type=PROCEDURAL_TYPE,
             tags=["procedure", *value["tags"]],
         )
     )

@@ -54,18 +54,20 @@ GROUP BY operation
 # ------------------------------------------------------------------ file scan
 
 _SDK_DIR = "sdk/python/loom"
+_RUST_SDK_DIR = "sdk/rust/src"
 _EXAMPLE_DIRS = ("examples", "dev", "scripts")
 _PLUGIN_DIR = "integrations"
 _PLUGIN_SUFFIXES = (".mjs", ".js", ".ts", ".tsx", ".sh", ".py", ".yaml", ".yml", ".json")
 _DASHBOARD_DIR = "frontend/src"
 _DASHBOARD_SUFFIXES = (".ts", ".tsx")
 
-_V1 = re.compile(r"/v1/([a-z_]+(?:\.[a-z_]+){1,2})\b")
-_QUOTED = re.compile(r"""["']([a-z_]+(?:\.[a-z_]+){1,2})["']""")
+_V1 = re.compile(r"/v1/([a-z_]+(?:\.[a-z_]+){1,3})\b")
+_QUOTED = re.compile(r"""["']([a-z_]+(?:\.[a-z_]+){1,3})["']""")
 _SDK_CALL = re.compile(r"\.([a-z_]+)\.([a-z_]+)\(")
+_RUST_CALL = re.compile(r'\b(?:self|client)\.call\(\s*"([a-z_]+(?:\.[a-z_]+){1,3})"')
 # A dashboard call site: the path as a string literal (`post("/v1/<op>", …)`), outside
 # a comment. A bare op name there is an audit label, not a call.
-_DASHBOARD_CALL = re.compile(r"""["'`]/v1/([a-z_]+(?:\.[a-z_]+){1,2})\b""")
+_DASHBOARD_CALL = re.compile(r"""["'`]/v1/([a-z_]+(?:\.[a-z_]+){1,3})\b""")
 # Keeps escapes, strings (a `'` or `"` string ends at its line) and template literals;
 # drops `//` and `/* */`. A JSX apostrophe paired with a `'` later in a comment on its
 # line keeps the rest of that comment.
@@ -114,17 +116,21 @@ def _sdk_index(root: Path) -> tuple[dict[str, dict[str, set[str]]], dict[str, st
             continue
         for cls in (n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)):
             for node in ast.walk(cls):
+                if isinstance(node, ast.Assign) and len(node.targets) == 1:
+                    target = node.targets[0]
+                elif isinstance(node, ast.AnnAssign):
+                    target = node.target
+                else:
+                    continue
                 if (
-                    isinstance(node, ast.Assign)
-                    and len(node.targets) == 1
-                    and isinstance(node.targets[0], ast.Attribute)
-                    and isinstance(node.targets[0].value, ast.Name)
-                    and node.targets[0].value.id == "self"
+                    isinstance(target, ast.Attribute)
+                    and isinstance(target.value, ast.Name)
+                    and target.value.id == "self"
                     and isinstance(node.value, ast.Call)
                     and isinstance(node.value.func, ast.Name)
                 ):
-                    target = agent_attrs if cls.name == "Agent" else attrs
-                    target[node.targets[0].attr] = node.value.func.id
+                    receivers = agent_attrs if cls.name == "Agent" else attrs
+                    receivers[target.attr] = node.value.func.id
         for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef):
                 methods = classes.setdefault(node.name, {})
@@ -159,12 +165,19 @@ def derive_static_reach(root: Path | None = None) -> dict[str, tuple[str, ...]]:
     for path in _files(root, _SDK_DIR, (".py",)):
         for m in _V1.finditer(path.read_text(encoding="utf-8")):
             hit(m.group(1), "sdk_method")
+    for path in _files(root, _RUST_SDK_DIR, (".rs",)):
+        code = _without_comments(path.read_text(encoding="utf-8"))
+        for m in _RUST_CALL.finditer(code):
+            hit(m.group(1), "sdk_method")
 
     # sdk_example: literals in examples/ and dev/, plus SDK calls resolved
     # through the Agent attribute → client class → method → op index.
     classes, attrs = _sdk_index(root)
     for rel in _EXAMPLE_DIRS:
         for path in _files(root, rel, (".py", ".sh")):
+            # Generators declare contracts without calling the operations.
+            if rel == "scripts" and path.is_relative_to(root / "scripts/codegen"):
+                continue
             text = path.read_text(encoding="utf-8")
             for m in _V1.finditer(text):
                 hit(m.group(1), "sdk_example")
@@ -177,7 +190,10 @@ def derive_static_reach(root: Path | None = None) -> dict[str, tuple[str, ...]]:
                     hit(op, "sdk_example")
 
     # plugin_hook: op names or /v1/<op> in the integrations (hooks, gateways, shims).
+    # A plugin's eval cases hold stand-in replies, which name ops nothing there calls.
     for path in _files(root, _PLUGIN_DIR, _PLUGIN_SUFFIXES):
+        if "evals" in path.relative_to(root / _PLUGIN_DIR).parts:
+            continue
         text = path.read_text(encoding="utf-8", errors="replace")
         for m in _V1.finditer(text):
             hit(m.group(1), "plugin_hook")

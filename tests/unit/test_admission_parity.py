@@ -83,6 +83,9 @@ def world(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         seen["policy"].append((op.name, identity["org"], identity["namespace"]))
 
     class _Limiter:
+        def check_caller(self, *_a: Any, **_k: Any) -> None:
+            return None  # no early tier applies
+
         def check(self, namespace: str, op_name: str, **kw: Any) -> Any:
             seen["limit"].append((namespace, op_name, kw.get("traffic_class")))
             return None  # the gate treats a None answer as "does not apply"
@@ -121,8 +124,12 @@ def world(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         return _principal()
 
     monkeypatch.setattr(bearer_mod, "authenticate_token", AsyncMock(side_effect=_verify))
+    monkeypatch.setattr("server.auth.jwt.authenticate_token", AsyncMock(side_effect=_verify))
+    from server.transport import mcp as mcp_mod
+
     app = FastAPI()
     app.include_router(http_mod.build_router())
+    mcp_mod.attach(app)
     client = TestClient(app)
 
     def _http() -> None:
@@ -188,10 +195,10 @@ def test_the_rate_limiter_draws_the_namespace_bucket_in_the_calls_class(
 def test_an_org_at_its_in_flight_cap_is_refused_and_a_finished_call_frees_its_slot(
     world: dict[str, Any], transport: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import server.transport.mcp_call as mcp_call
     from server.core import tenant_slots
 
     monkeypatch.setattr(settings, "tenant_max_concurrent_requests", 1)
+    monkeypatch.setattr(settings, "tenant_min_in_flight_per_process", 1)
     monkeypatch.setattr(settings, "replica_count", 1)
     monkeypatch.setattr(settings, "web_workers", 1)
     world[transport]()  # under the cap: admitted, and the slot is released after
@@ -206,8 +213,55 @@ def test_an_org_at_its_in_flight_cap_is_refused_and_a_finished_call_frees_its_sl
         assert r.status_code == 429 and r.json()["detail"]["code"] == "RATE_LIMITED"
         assert r.headers["Retry-After"] == "1"
     else:
+        # Through the endpoint: the slot is taken with the entry's early charge.
         params = {"name": "loom_search", "arguments": {"query": "coffee"}}
-        out = asyncio.run(mcp_call._call_tool(1, params, auth=_principal()))
-        assert out["result"]["isError"] is True
+        r = world["client"].post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params},
+            headers={"Authorization": "Bearer alice"},
+        )
+        out = r.json()
+        assert "result" in out and out["result"]["isError"] is True, out
         assert out["result"]["structuredContent"]["code"] == "RATE_LIMITED"
     assert tenant_slots._IN_FLIGHT[ORG] == 1  # the refused call took no slot
+
+
+@pytest.mark.parametrize("transport", ["http", "mcp"])
+def test_a_wildcard_org_token_at_its_orgs_cap_is_refused_before_the_namespace_tier(
+    world: dict[str, Any], transport: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A token that names no org takes its target org's slot once authorized: at the cap
+    the call draws no namespace bucket, leaves no audit row and reaches no policy."""
+    from server.core import tenant_slots
+
+    monkeypatch.setattr(settings, "tenant_max_concurrent_requests", 1)
+    monkeypatch.setattr(settings, "tenant_min_in_flight_per_process", 1)
+    monkeypatch.setattr(settings, "replica_count", 1)
+    monkeypatch.setattr(settings, "web_workers", 1)
+    monkeypatch.setitem(tenant_slots._IN_FLIGHT, ORG, 1)  # another call of the org is running
+    wide = AuthInfo(
+        subject="ops", org="*", namespaces=("*",), roles=(Role.VIEWER,), is_service_account=True
+    )
+    if transport == "http":
+        monkeypatch.setattr(bearer_mod, "authenticate_token", AsyncMock(return_value=wide))
+        monkeypatch.setattr("server.auth.jwt.authenticate_token", AsyncMock(return_value=wide))
+        r = world["client"].post(
+            "/v1/search.query",
+            json={"org": ORG, "namespace": NS, "query": "coffee"},
+            headers={"Authorization": "Bearer ops"},
+        )
+        assert r.status_code == 429 and r.json()["detail"]["code"] == "RATE_LIMITED"
+    else:
+        import server.transport.mcp_call as mcp_call
+
+        params = {
+            "name": "loom_search",
+            "arguments": {"org": ORG, "namespace": NS, "query": "coffee"},
+        }
+        out = asyncio.run(mcp_call._call_tool(1, params, auth=wide))
+        assert out["result"]["isError"] is True, out
+        assert out["result"]["structuredContent"]["code"] == "RATE_LIMITED"
+    seen = world["seen"]
+    assert (ORG, NS) in seen["authz"]  # the slot is taken after authorization
+    assert seen["limit"] == [] and seen["restricted"] == [] and seen["policy"] == []
+    assert tenant_slots._IN_FLIGHT[ORG] == 1

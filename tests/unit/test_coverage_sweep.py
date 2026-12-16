@@ -124,6 +124,7 @@ async def test_sweep_adds_only_facts_that_cite_an_uncovered_turn(monkeypatch) ->
         FIRST,
         base_prompt="SYS",
         operator_policy="",
+        types_block="",
         observation_date="2023-07-03",
         last_messages=None,
         max_tokens=512,
@@ -183,6 +184,7 @@ async def test_sweep_same_key_as_first_pass_gets_a_turn_distinct_key(monkeypatch
         first,
         base_prompt="SYS",
         operator_policy="",
+        types_block="",
         observation_date=None,
         last_messages=None,
         max_tokens=512,
@@ -203,6 +205,7 @@ async def test_sweep_is_silent_when_everything_is_cited_and_fails_open(monkeypat
         covered,
         base_prompt="SYS",
         operator_policy="",
+        types_block="",
         observation_date=None,
         last_messages=None,
         max_tokens=512,
@@ -217,6 +220,7 @@ async def test_sweep_is_silent_when_everything_is_cited_and_fails_open(monkeypat
         FIRST,
         base_prompt="SYS",
         operator_policy="",
+        types_block="",
         observation_date=None,
         last_messages=None,
         max_tokens=512,
@@ -231,6 +235,7 @@ async def test_sweep_is_silent_when_everything_is_cited_and_fails_open(monkeypat
         FIRST,
         base_prompt="SYS",
         operator_policy="",
+        types_block="",
         observation_date=None,
         last_messages=None,
         max_tokens=512,
@@ -309,6 +314,7 @@ async def test_sweep_tags_its_facts_and_filters_noise(monkeypatch) -> None:
         FIRST,
         base_prompt="SYS",
         operator_policy="",
+        types_block="",
         observation_date="2023-07-03",
         last_messages=[{"role": "user", "content": "old"}],
         max_tokens=512,
@@ -400,6 +406,7 @@ async def test_sweep_reads_the_uncovered_sentences_of_a_cited_turn(monkeypatch) 
         LIST_FIRST,
         base_prompt="SYS",
         operator_policy="",
+        types_block="",
         observation_date=None,
         last_messages=None,
         max_tokens=512,
@@ -422,10 +429,10 @@ async def test_request_level_coverage_sweep_override(monkeypatch) -> None:
     from server.memory.app.extract import client as extract_client
     from server.memory.app.extract import extract
 
-    calls: list[bool] = []
+    calls: list[str] = []
 
     async def fake_sweep(messages, facts, **kw):
-        calls.append(True)
+        calls.append(kw["types_block"])
         return facts, None, 0
 
     monkeypatch.setattr(extract, "_coverage_sweep", fake_sweep)
@@ -453,10 +460,12 @@ async def test_request_level_coverage_sweep_override(monkeypatch) -> None:
             )
 
     monkeypatch.setattr(extract_client, "get_llm_client", lambda: _LLM())
-    await extract.extract_from_messages(MSGS, judge=False, coverage_sweep=True, operator_policy="")
-    assert calls == [True]
+    await extract.extract_from_messages(
+        MSGS, judge=False, coverage_sweep=True, operator_policy="", types_block="TYPES"
+    )
+    assert calls == ["TYPES"]  # the namespace's entity types reach the sweep
     await extract.extract_from_messages(MSGS, judge=False, coverage_sweep=None, operator_policy="")
-    assert calls == [True]  # no override, no dense turn → no sweep
+    assert calls == ["TYPES"]  # no override, no dense turn → no sweep
 
 
 def test_uncovered_sentences_flag_a_one_word_update_by_its_salient_token() -> None:
@@ -579,6 +588,7 @@ async def test_batched_sweep_reads_items_in_groups_and_merges(monkeypatch) -> No
         FIRST,
         base_prompt="SYS",
         operator_policy="",
+        types_block="",
         observation_date="2023-07-03",
         last_messages=None,
         max_tokens=512,
@@ -610,6 +620,7 @@ async def test_batched_sweep_fails_open_per_group(monkeypatch) -> None:
         FIRST,
         base_prompt="SYS",
         operator_policy="",
+        types_block="",
         observation_date="2023-07-03",
         last_messages=None,
         max_tokens=512,

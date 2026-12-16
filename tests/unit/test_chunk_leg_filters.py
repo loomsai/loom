@@ -7,7 +7,6 @@ and neighbour windows share the predicates; session-only chunks remain eligible.
 
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Any
 
 import pytest
@@ -20,6 +19,15 @@ _PARENT_NOT_IN = (
     "if(c.session_id = '', '-', c.session_id), c.parent_memory_key) NOT IN "
     "(SELECT agent, if(user_id = '', '-', user_id), "
     "if(session_id = '', '-', session_id), memory_key FROM loom.memory FINAL"
+)
+
+# The parents of the chunks a statement names, in both anonymous spellings.
+_KEYED = (
+    "(agent, user_id, session_id, memory_key) IN (SELECT agent, "
+    "arrayJoin(if(user_id IN ('', '-'), ['', '-'], [user_id])), "
+    "arrayJoin(if(session_id IN ('', '-'), ['', '-'], [session_id])), "
+    "parent_memory_key FROM loom.memory_chunks WHERE org = {org:String} "
+    "AND namespace = {ns:String} AND "
 )
 
 
@@ -75,24 +83,6 @@ async def test_hard_tags_gate_both_stages_through_the_parent() -> None:
     assert "FROM loom.memory_chunks AS c\n" in sql1 and "JOIN" not in sql1
 
 
-@pytest.mark.asyncio
-async def test_as_of_with_tags_replays_the_parent() -> None:
-    at = datetime(2026, 8, 25, 12, 0, 0)
-    (sql1, p1), (_sql2, _p2) = await _both_stages(_q(tags=["workflow:w"], as_of=at))
-    assert _PARENT_IN in sql1 and "{as_of:DateTime}" in sql1
-    assert p1["as_of"] == at and p1["tags"] == ["workflow:w"]
-
-
-@pytest.mark.asyncio
-async def test_as_of_alone_excludes_parents_not_valid_then_and_keeps_orphans() -> None:
-    at = datetime(2026, 8, 25, 12, 0, 0)
-    (sql1, p1), (sql2, _p2) = await _both_stages(_q(as_of=at))
-    for sql in (sql1, sql2):
-        assert _PARENT_NOT_IN in sql and "NOT (" in sql and "{as_of:DateTime}" in sql
-        assert "hasAny(tags" not in sql
-    assert p1["as_of"] == at
-
-
 def test_cross_agent_read_has_no_agent_term() -> None:
     from server.memory.app.retrieval.chunks import _chunk_parent_pred
 
@@ -136,7 +126,6 @@ async def test_no_session_bound_leaves_the_leg_unsessioned() -> None:
         {"user_id": "u1"},
         {"session_id": "s1", "session_ids": ["s1", "s2"]},
         {"run_id": "r1", "tags": ["t"]},
-        {"as_of": datetime(2020, 1, 1)},
     ],
 )
 def test_the_neighbour_fallback_binds_every_parameter_its_predicate_names(
@@ -147,22 +136,27 @@ def test_the_neighbour_fallback_binds_every_parameter_its_predicate_names(
     fails and the anchors lose their neighbour windows."""
     import re
 
-    from server.memory.app.retrieval.chunks import (
-        _chunk_identity_pred,
-        _chunk_neighbor_sql,
-        _chunk_parent_pred,
-    )
+    from server.memory.app.retrieval.chunks import _chunk_neighbor_sql
 
     q = _q(query_text="alpha beta", **bounds)
     params: dict[str, Any] = {"q": q.query_vec, "org": q.org, "ns": q.namespace, "model": "m"}
-    pred = _chunk_identity_pred(q, params)
-    if parent := _chunk_parent_pred(q, params):
-        pred = f"{pred}\n{parent}"
     params["chunk_limit"] = 30  # stage-only keys stay out of the neighbour statement
-    sql, bound = _chunk_neighbor_sql([("s1", 3)], chunk_agent_pred=pred, base_params=params)
+    sql, bound = _chunk_neighbor_sql([("s1", 3)], q=q, base_params=params)
     named = set(re.findall(r"\{(\w+):", sql))
     assert named <= set(bound), named - set(bound)
     assert "chunk_limit" not in bound
+    assert _KEYED + "((session_id = {ns0:String}" in " ".join(sql.split())
+
+
+@pytest.mark.asyncio
+async def test_only_a_statement_that_names_its_chunks_reads_their_parents_by_key() -> None:
+    """Stage 1 does not know its chunks before the read; each branch of stage 2 names its own."""
+    (sql1, _), (sql2, _) = await _both_stages(_q(query_text="alpha beta"))
+    sql2 = " ".join(sql2.split())
+    assert _KEYED not in sql1
+    assert sql2.count(_KEYED) == 2
+    assert _KEYED + "(session_id, chunk_index) IN arrayZip({cand_sess:" in sql2
+    assert _KEYED + "(session_id, chunk_index) IN arrayZip({nb_sess:" in sql2
 
 
 @pytest.mark.asyncio
@@ -188,12 +182,3 @@ async def test_hard_tag_lookup_cannot_replace_the_known_parents_status_gate() ->
     for sql in (sql1, sql2):
         assert _PARENT_NOT_IN in sql
         assert _PARENT_IN in sql
-
-
-def test_knowledge_time_replays_retirement_and_deletion_of_the_known_parent() -> None:
-    from server.memory.app.retrieval.chunks import _chunk_parent_pred
-
-    pred = _chunk_parent_pred(_q(as_of=datetime(2020, 1, 1), as_of_basis="knowledge_time"), {})
-    assert _PARENT_NOT_IN in pred
-    assert "invalid_at > {as_of:DateTime}" in pred
-    assert "tombstoned_at > {as_of:DateTime}" in pred

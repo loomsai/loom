@@ -22,6 +22,10 @@ from server.core.hashing import query_text, valid_unicode
 MAX_SAMPLES = 5  # not a setting: the size of the tile's sample list
 # Kept inside a word beside letters and numbers, so `C++`, `C#` and `arr_v2` stay whole.
 _WORD_SYMBOLS = frozenset("_+#")
+# What a miss row's `recorded_rule` holds when the build that wrote it records no miss
+# for a request that read a per-reader mirror: the row does not depend on what a mirror
+# held for its asker. A row from a build that does not state the rule reads 0.
+RECORDED_RULE_MIRROR = 1  # not a setting: a value of the stored column
 
 
 def normalize_query(query: str) -> str | None:

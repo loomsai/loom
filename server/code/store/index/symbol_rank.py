@@ -49,17 +49,16 @@ def _bare_name(qualified: str) -> str:
 
 
 def prefer_scip_edges(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """When both tiers observed the same call, keep only the scip row.
-    Keyed on the call site plus the BARE names of both ends, NOT symbol_ids
-    or qualified names — the tiers hash signatures differently (parameter
-    text vs scip overload hash) and, for Go and file-local
-    C++, scope one definition differently (`a.b.util::Recv.Name` from the
-    parser, `example.com/a/b::Recv::Name` from the compiler), so ids and
-    qualified names for the same logical symbol diverge across tiers while
-    the site (path, line) and the bare names do not."""
+    """Prefer the compiler when the edge kind, source site and bare endpoint names agree.
 
-    def key(r: dict[str, Any]) -> tuple[str, str, str, int]:
+    The tiers can assign different IDs and scopes to the same definition. For example,
+    Go's parser can report `a.b.util::Recv.Name` for `example.com/a/b::Recv::Name`
+    in the compiler index.
+    """
+
+    def key(r: dict[str, Any]) -> tuple[str, str, str, str, int]:
         return (
+            str(r.get("edge_kind", "")),
             _bare_name(str(r["from_qualified_name"])),
             _bare_name(str(r["to_qualified_name"])),
             str(r["path"]),
@@ -164,15 +163,16 @@ def demote_member_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def collapse_outline_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Source-ordered outline rows, one per (qualified_name, start_line):
     the row with the widest extent wins the span, and `tier` is 'scip' when
-    ANY tier-scip row named the declaration at that line. Pure so the
-    handler tests can feed it two-tier fixtures."""
+    ANY tier-scip row named the declaration at that line. The signature
+    keeps its own tier so the formatter can distinguish a real empty
+    parameter list from a compiler placeholder."""
     best: dict[tuple[str, int], dict[str, Any]] = {}
     order: list[tuple[str, int]] = []
     for r in rows:
         key = (str(r.get("qualified_name") or ""), int(r.get("start_line") or 0))
         cur = best.get(key)
         if cur is None:
-            best[key] = dict(r)
+            best[key] = {**r, "signature_tier": r.get("tier")}
             order.append(key)
             continue
         if int(r.get("end_line") or 0) > int(cur.get("end_line") or 0):
@@ -180,10 +180,13 @@ def collapse_outline_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             tier = "scip" if "scip" in tiers else str(r.get("tier") or "")
             cur.update({k: v for k, v in r.items() if k != "tier"})
             cur["tier"] = tier
+            if "signature" in r:
+                cur["signature_tier"] = r.get("tier")
         elif str(r.get("tier")) == "scip":
             cur["tier"] = "scip"
             if not cur.get("signature") and r.get("signature"):
                 cur["signature"] = r["signature"]
+                cur["signature_tier"] = r.get("tier")
     # A class/struct row with no extent is a forward declaration, a `using`
     # alias or a compiler-only sighting (types_for_paths excludes the same
     # rows): it declares nothing a reader can open. Functions keep their
@@ -200,7 +203,9 @@ def collapse_outline_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def _prefer_scip(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Collapse two-tier symbol rows: for each (qualified_name, symbol_id)
-    keep the scip row when both tiers have one (compiler beats parser).
+    keep the scip row with the parser's start and `tier_ids`, the id both tiers share,
+    when the compiler's line sits inside the parser's span, and the parser row otherwise
+    (`_shared_id_join`).
 
     Second pass: the two tiers can name ONE definition differently — scip
     scopes file-local symbols as `DB::$anonymous_namespace_<path>::f` where
@@ -210,23 +215,22 @@ def _prefer_scip(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     parser span (end_line) is carried onto the surviving compiler row, whose
     own span is a single line. Without this, one real definition read as
     `ambiguous: true` to a bot that cannot supply further qualification."""
-    best: dict[tuple[str, str], dict[str, Any]] = {}
-    order: list[tuple[str, str]] = []
+    best: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    order: list[tuple[str, str, str, str]] = []
     for r in rows:
-        key = (str(r["qualified_name"]), str(r["symbol_id"]))
+        key = (
+            str(r["qualified_name"]),
+            str(r["symbol_id"]),
+            str(r["path"]) if "extent_commit" in r else "",
+            str(r.get("extent_commit") or ""),
+        )
         if key not in best:
             best[key] = r
             order.append(key)
         elif str(r["tier"]) == "scip" and str(best[key]["tier"]) != "scip":
-            # The compiler row of a class or of a function it saw only as a
-            # declaration spans one line; the parser row carries the body
-            # extent. Keep the compiler identity, keep the parser extent —
-            # otherwise a grep hit inside a long class reports the class as
-            # spanning only its own declaration line.
-            _carry_extent(r, best[key])
-            best[key] = r
+            best[key] = _shared_id_join(r, best[key])
         elif str(r["tier"]) != "scip" and str(best[key]["tier"]) == "scip":
-            _carry_extent(best[key], r)
+            best[key] = _shared_id_join(best[key], r)
     out = [best[k] for k in order]
     scip_rows = [r for r in out if str(r.get("tier")) == "scip"]
     if not scip_rows or len(scip_rows) == len(out):
@@ -237,7 +241,11 @@ def _prefer_scip(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             continue
         t_start, t_end = int(t.get("start_line") or 0), int(t.get("end_line") or 0)
         for s in scip_rows:
-            if str(s.get("path")) != str(t.get("path")) or _bare(s) != _bare(t):
+            if (
+                s.get("extent_commit") != t.get("extent_commit")
+                or str(s.get("path")) != str(t.get("path"))
+                or _bare(s) != _bare(t)
+            ):
                 continue
             s_start = int(s.get("start_line") or 0)
             if s_start == t_start or (t_start <= s_start <= t_end):
@@ -255,13 +263,28 @@ def _prefer_scip(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [r for r in out if id(r) not in drop]
 
 
-def _carry_extent(keep: dict[str, Any], other: dict[str, Any]) -> None:
-    """Copy `other`'s span onto `keep` when keep's span is a single line and
-    other's is a real extent starting at the same definition line."""
-    k_start, k_end = int(keep.get("start_line") or 0), int(keep.get("end_line") or 0)
-    o_start, o_end = int(other.get("start_line") or 0), int(other.get("end_line") or 0)
-    if k_end <= k_start and o_end > o_start and (k_start == o_start or o_start <= k_start <= o_end):
-        keep["start_line"], keep["end_line"] = o_start, o_end
+def _shared_id_join(compiler: dict[str, Any], parser: dict[str, Any]) -> dict[str, Any]:
+    """The one row of a definition both tiers name by one id, when the compiler's first
+    line sits inside the parser's span: the compiler row with `tier_ids` and the parser's
+    start, which may be earlier (a decorator above a method). A one-line compiler row (a
+    class, or a function it saw only declared) takes the parser's end too; one with its
+    own extent keeps its end. A compiler line outside the parser's span (lines added above
+    the definition since the compiler ran) describes an older file, so the parser row, of
+    the same id, stands."""
+    c_start, c_end = int(compiler.get("start_line") or 0), int(compiler.get("end_line") or 0)
+    p_start, p_end = int(parser.get("start_line") or 0), int(parser.get("end_line") or 0)
+    if not p_start <= c_start <= p_end:
+        return parser
+    compiler["start_line"] = p_start
+    if c_end <= c_start:
+        compiler["end_line"] = p_end
+    compiler.setdefault("tier_ids", [str(compiler["symbol_id"])])
+    # A shared id hashes an equal signature, so a compiler `()` here is the parser's
+    # real empty parameter list, not the placeholder (`signature_tier` tells
+    # `symbol_signature`).
+    if str(compiler.get("signature") or "") == "()":
+        compiler["signature_tier"] = parser.get("tier")
+    return compiler
 
 
 def _bare(row: dict[str, Any]) -> str:

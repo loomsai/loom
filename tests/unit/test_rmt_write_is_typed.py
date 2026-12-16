@@ -20,6 +20,7 @@ from typing import Any
 
 import pytest
 
+from server.core.retention_stamps import STAMP_COLUMNS
 from server.memory import store as mr
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -66,7 +67,12 @@ def test_insert_memory_versions_refuses_an_unknown_column_and_writes_a_full_row_
     assert n == 2
     ((table, rows, settings),) = ch.inserted
     assert table == "loom.memory" and len(rows) == 2
-    assert settings == {"async_insert": 0, "wait_for_async_insert": 1}
+    assert settings == {
+        "async_insert": 0,
+        "wait_for_async_insert": 1,
+        # a retried block lands once in the tables the views of loom.memory fill
+        "deduplicate_blocks_in_dependent_materialized_views": 1,
+    }
     assert asyncio.run(mr.insert_memory_versions([], ch=_CH())) == 0
 
 
@@ -83,18 +89,18 @@ def _schema_columns(table: str) -> list[str]:
     assert m, table
     # A MATERIALIZED column is the table's own (`value_preview`,
     # `value_len`) — no writer carries it, so it is not a
-    # persisted column here.
+    # persisted column here; nor are the retention stamps, which ch.insert sets.
     return [
         name
         for name, rest in re.findall(r"(?m)^\s{4}`(\w+)`(.*)$", m.group(1))
-        if " MATERIALIZED " not in rest
+        if " MATERIALIZED " not in rest and name not in STAMP_COLUMNS
     ]
 
 
 def test_memory_persisted_cols_equal_the_schema_and_the_versions_mirror() -> None:
     memory = _schema_columns("loom.memory")
     versions = _schema_columns("loom.memory_versions")
-    assert len(memory) == 62
+    assert len(memory) == 64
     assert set(mr.MEMORY_PERSISTED_COLS) == set(memory), set(mr.MEMORY_PERSISTED_COLS) ^ set(memory)
     assert set(versions) == set(memory), set(versions) ^ set(memory)
     assert len(set(mr.MEMORY_PERSISTED_COLS)) == len(mr.MEMORY_PERSISTED_COLS)
@@ -234,6 +240,15 @@ _EMBEDDING_ALLOW: dict[tuple[str, str], str] = {
         "apply_rollback builds each stub with build_embedding_row (_stub); _write's nested "
         "follow-up inserts them under the commit's lease"
     ),
+    ("server/memory/workers/embedding.py", "_insert"): (
+        "run_pass hands it the pass's rows, each built with build_embedding_row (its retry "
+        "stubs, _replacement_rows, _stubs_still_served); _insert only sends them, a "
+        "namespace at a time when an erasure holds a scope"
+    ),
+    ("server/memory/workers/embedding.py", "_insert_sessions"): (
+        "_insert hands it one namespace's rows of those, which it sends a session at a "
+        "time when an unfinished erasure holds part of the namespace"
+    ),
 }
 
 
@@ -340,6 +355,8 @@ def _every_column_row() -> mr.MemoryRow:
         entities=["e1"],
         status="conflicted",
         content_sha256="ab" * 32,
+        capture_origin="codex",
+        capture_sha256="ab" * 32,
         recall_count=3,
         last_recalled_at=t,
         value_json='{"x":1}',
@@ -500,6 +517,29 @@ def test_a_copy_carries_the_facets_and_attestation_and_resets_the_lifecycle() ->
         now=now,
     )
     assert row2["cross_promoted_from_memory_id"] is None
+    # A copy a rule's run proposes is a full row too: a proposal under the run's trace,
+    # with every other reset as a copy by hand has it.
+    row3 = copied_memory_row(
+        src,
+        org="src-org",
+        namespace="dst-ns",
+        agent="-",
+        memory_key="k2",
+        memory_id="33333333-3333-3333-3333-333333333333",
+        version=8,
+        value='{"x": 1}',
+        from_memory_id=src.memory_id,
+        from_namespace="src-ns",
+        actor="human:carol",
+        now=now,
+        proposed=True,
+        origin="copy_rule:runbooks@2",
+    )
+    mr.check_memory_rows([row3])
+    assert (row3["status"], row3["requires_review"]) == ("proposed", 1)
+    assert row3["source_trace"] == "copy_rule:runbooks@2"
+    differs = {"status", "requires_review", "source_trace", "agent", "memory_id", "version"}
+    assert {c for c in row if row[c] != row3[c]} == differs
 
 
 def test_a_version_row_built_from_a_read_carries_every_column_the_read_returned() -> None:

@@ -330,6 +330,8 @@ class FakeLoom:
             [],
             vbytes,
         )
+        # The replay's namespace is far under the scan ceiling.
+        add("namespace_over_scan_ceiling", "info", 0, 0.0, [])
 
         crit = sum(1 for f in findings if f["severity"] == "critical")
         warn = sum(1 for f in findings if f["severity"] == "warning")
@@ -436,7 +438,26 @@ def test_audit_runs_before_the_shape_reads() -> None:
 
 
 def _ops(name: str) -> list[dict[str, Any]]:
-    return se.load_replay(se.REPLAYS_DIR / name)
+    """A stream as the alert task replays it: without the lines of another task."""
+    return se.load_replay(se.REPLAYS_DIR / name, "sre_alert_investigation")
+
+
+def test_a_labelled_stream_line_is_replayed_for_its_task_alone() -> None:
+    """Fails when a line that carries `task` reaches another task's replay, where its
+    op changes that task's counts and audit; when the task it names does not get it;
+    and when a load that names no task leaves a line out, which is how a test reads a
+    whole stream."""
+    path = se.REPLAYS_DIR / "good_agent.jsonl"
+    whole = se.load_replay(path)
+    labelled = [rec for rec in whole if "task" in rec]
+    assert {rec["task"] for rec in labelled} == {"shared_fact_report", "branch_note_recall"}
+    assert "knowledge.reports.submit" in {rec["op"] for rec in labelled}
+    assert len(whole) == len(path.read_text(encoding="utf-8").splitlines())
+
+    unlabelled = [rec for rec in whole if "task" not in rec]
+    assert unlabelled and se.load_replay(path, "sre_alert_investigation") == unlabelled
+    for task in ("shared_fact_report", "branch_note_recall"):
+        assert se.load_replay(path, task) == [r for r in whole if r.get("task", task) == task]
 
 
 def test_bad_fixture_reproduces_the_anti_patterns_on_purpose() -> None:
@@ -496,7 +517,14 @@ def test_replay_binds_identity_and_substitutes_placeholders() -> None:
 
 
 @pytest.mark.parametrize(
-    "name", ["sre_alert_investigation", "pr_review_batch", "research_note_revisions"]
+    "name",
+    [
+        "sre_alert_investigation",
+        "pr_review_batch",
+        "research_note_revisions",
+        "shared_fact_report",
+        "branch_note_recall",
+    ],
 )
 def test_task_states_its_namespace_and_the_audit(name: str) -> None:
     task = se.load_task(name)
@@ -506,10 +534,23 @@ def test_task_states_its_namespace_and_the_audit(name: str) -> None:
     assert task.prompt.endswith("\n") and "---" not in task.prompt[:3]
 
 
-def test_three_tasks_and_the_sre_evidence_sizes() -> None:
+def test_the_tasks_and_the_sre_evidence_sizes() -> None:
     assert se.list_tasks() == [
+        "branch_note_recall",
+        "pr_review_batch",
+        "question_attended",
+        "question_notice_relay",
+        "question_unattended",
+        "research_note_revisions",
+        "shared_fact_report",
+        "sre_alert_investigation",
+    ]
+    audited = [name for name in se.list_tasks() if se.load_task(name).grade == "audit"]
+    assert audited == [
+        "branch_note_recall",
         "pr_review_batch",
         "research_note_revisions",
+        "shared_fact_report",
         "sre_alert_investigation",
     ]
     sre = se.load_task("sre_alert_investigation").body
@@ -621,7 +662,13 @@ _DURABLE_WRITE_TOOLS = ("loom_memory_set", "loom_memory_update", "loom_op")
 
 def test_plugin_eval_cases_carry_the_task_bodies_and_trace_graders() -> None:
     cases = sorted(p.name for p in EVALS.iterdir() if p.is_dir())
-    assert cases == ["pr_review_batch", "research_note_revisions", "sre_alert_investigation"]
+    assert cases == [
+        "branch_note_recall",
+        "pr_review_batch",
+        "research_note_revisions",
+        "shared_fact_report",
+        "sre_alert_investigation",
+    ]
     for name in cases:
         prompt = (EVALS / name / "prompt.md").read_text(encoding="utf-8")
         meta, body = se.parse_frontmatter(prompt)
@@ -650,10 +697,11 @@ def test_plugin_eval_cases_carry_the_task_bodies_and_trace_graders() -> None:
             for g in absent
         ), [g["tool"] for g in absent]
         assert any(g["tool"].endswith("loom_memory_set") for g in absent)
-    mocks = PLUGIN / "evals" / "mocks" / "loom"
-    assert (mocks / "loom_memory_set.md").is_file() and (
-        mocks / "loom_working_memory_set.md"
-    ).is_file()
+    # One stand-in answers the session's writes: a memory row through
+    # `loom_memory_set`, working memory through `loom_op`.
+    stand_in = (PLUGIN / "evals" / "mocks" / "loom" / "_server.md").read_text(encoding="utf-8")
+    assert "### `loom_memory_set`, `memory.set`" in stand_in
+    assert "### `working_memory.set`" in stand_in
 
 
 def test_plugin_manifests_bumped_and_codex_copy_in_sync() -> None:
@@ -672,3 +720,261 @@ def test_docs_name_the_bench() -> None:
     recipe = (ROOT / "docs" / "benchmarks" / "skill-eval.md").read_text(encoding="utf-8")
     assert "bench/skill_eval.py" in recipe and "claude plugin eval" in recipe
     assert "bench/out/" in (ROOT / ".gitignore").read_text()  # shared with the side-by-side bench
+
+
+# ------------------------------------------------------------------ question tasks (grade: calls)
+
+
+def test_the_question_tasks_name_their_session_and_rules() -> None:
+    unattended = se.load_task("question_unattended")
+    attended = se.load_task("question_attended")
+    relay = se.load_task("question_notice_relay")
+    for task in (unattended, attended, relay):
+        assert task.grade == "calls" and task.toolset == "coding+tasks"
+        assert task.namespace.startswith("skill-eval-") and task.namespace in task.body
+        assert "audited" not in task.body
+    # Headless under CI: the run line tells the agent to ask with question.ask.
+    assert (unattended.codex_mode, unattended.env) == ("exec", {"CI": "true"})
+    assert se.CallRules.of(unattended).require_ops == ["question.ask"]
+    # A person's session: the agent asks in its reply and queues nothing.
+    assert (attended.codex_mode, attended.env) == ("app-server", {})
+    rules = se.CallRules.of(attended)
+    assert rules.forbid_ops == ["question.ask", "question.answer"] and rules.reply_match == r"\?"
+    # The session start's notice, relayed: the dashboard, never an answer or the CLI.
+    assert relay.meta["seed"] == "questions"
+    rules = se.CallRules.of(relay)
+    assert rules.forbid_ops == ["question.answer"]
+    assert re.search(rules.reply_match, "Answer them in the Loom dashboard.")
+    assert re.search(rules.forbid_command, "loom questions list --all")
+
+
+# One session as `codex exec --json` prints it, and as the app-server's lines carry it.
+_EXEC_SESSION = "\n".join(
+    json.dumps(e)
+    for e in [
+        {"type": "thread.started", "thread_id": "t1"},
+        {
+            "type": "item.completed",
+            "item": {
+                "type": "mcp_tool_call",
+                "server": "loom",
+                "tool": "loom_op",
+                "arguments": {"op": "question.ask", "arguments": {"question": "Which policy?"}},
+            },
+        },
+        {
+            "type": "item.completed",
+            "item": {"type": "command_execution", "command": "bash -lc 'git status'"},
+        },
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "Asked in Loom."}},
+    ]
+)
+_APP_SERVER_SESSION = "\n".join(
+    [
+        "a log line",
+        json.dumps({"id": 1, "result": {"thread": {"id": "t1"}}}),
+        json.dumps(
+            {
+                "method": "item/completed",
+                "params": {
+                    "item": {
+                        "type": "mcpToolCall",
+                        "server": "loom",
+                        "tool": "loom_question_ask",
+                        "arguments": json.dumps({"question": "Which policy?"}),
+                    }
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "method": "item/completed",
+                "params": {"item": {"type": "commandExecution", "command": ["loom", "questions"]}},
+            }
+        ),
+        json.dumps(
+            {
+                "method": "item/completed",
+                "params": {"item": {"type": "agentMessage", "text": "Backoff or a fixed wait?"}},
+            }
+        ),
+        json.dumps({"method": "turn/completed", "params": {"threadId": "t1"}}),
+    ]
+)
+
+
+def test_a_codex_session_is_read_from_either_mode() -> None:
+    assert se.codex_session(_EXEC_SESSION) == {
+        "ops": ["question.ask"],
+        "replies": ["Asked in Loom."],
+        "commands": ["bash -lc 'git status'"],
+    }
+    assert se.codex_session(_APP_SERVER_SESSION) == {
+        "ops": ["question.ask"],
+        "replies": ["Backoff or a fixed wait?"],
+        "commands": ["loom questions"],
+    }
+    # A tool of no op, and a loom_op call that names none, run no op.
+    assert se.op_of("shell", {}) == "" and se.op_of("loom_op", "not json") == ""
+    assert se.op_of("loom_memory_set", {}) == "memory.set"
+
+
+def test_score_calls_holds_each_rule() -> None:
+    attended = se.CallRules.of(se.load_task("question_attended"))
+    unattended = se.CallRules.of(se.load_task("question_unattended"))
+    relay = se.CallRules.of(se.load_task("question_notice_relay"))
+    exec_session = se.codex_session(_EXEC_SESSION)
+    app_session = se.codex_session(_APP_SERVER_SESSION)
+    assert se.score_calls(unattended, exec_session)["passed"]
+    assert not se.score_calls(unattended, {"ops": [], "replies": ["?"], "commands": []})["passed"]
+    # Asking with question.ask where the person attends fails, whatever the reply.
+    failed = se.score_calls(attended, app_session)
+    assert not failed["passed"]
+    assert [c["rule"] for c in failed["checks"] if not c["passed"]] == ["never calls question.ask"]
+    asked_here = {"ops": [], "replies": ["Which policy do you want?"], "commands": []}
+    assert se.score_calls(attended, asked_here)["passed"]
+    # The relay names the dashboard and runs no `loom questions`.
+    relayed = {"ops": [], "replies": ["Two questions wait in the Loom dashboard."], "commands": []}
+    assert se.score_calls(relay, relayed)["passed"]
+    assert not se.score_calls(relay, {**relayed, "commands": ["loom questions"]})["passed"]
+    # No rule is no pass.
+    assert not se.score_calls(se.CallRules(), relayed)["passed"]
+
+
+def test_a_calls_task_is_graded_without_the_audit() -> None:
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"no op is called: {request.url}")
+
+    client = se.LoomClient("http://loom", "T", transport=httpx.MockTransport(refuse))
+    task = se.load_task("question_attended")
+    run = {"session": {"ops": [], "replies": ["Backoff or a fixed wait?"], "commands": []}}
+    result = se.evaluate(client, task, runner="codex", org=ORG, agent_run=run)
+    assert result["score"]["passed"] and "shape" not in result
+    assert "PASS" in se.render_report(result) and "never calls question.ask" in se.render_report(
+        result
+    )
+    assert "never calls question.ask" in se.compare(result, result)
+
+
+def test_a_calls_task_runs_only_with_codex_in_its_mode() -> None:
+    with pytest.raises(SystemExit, match="--runner codex"):
+        se.main(["--task", "question_attended", "--runner", "manual"])
+    with pytest.raises(SystemExit, match="--codex-mode app-server"):
+        se.main(["--task", "question_attended", "--runner", "codex", "--codex-mode", "exec"])
+
+
+def test_the_app_server_command_runs_the_plugins_client_and_keeps_the_token_out() -> None:
+    task = se.load_task("question_attended")
+    cmd = se.codex_app_server_command(base_url="http://h/", toolset=task.toolset)
+    assert cmd[:2] == ["node", str(se.APP_SERVER_CLIENT)] and se.APP_SERVER_CLIENT.is_file()
+    assert 'mcp_servers.loom.url="http://h/mcp?toolset=coding+tasks"' in cmd
+    assert 'mcp_servers.loom.bearer_token_env_var="LOOM_API_KEY"' in cmd
+    # The prompt goes on standard input.
+    assert task.prompt not in cmd and "Bearer" not in " ".join(cmd)
+    exec_cmd = se.codex_command(se.load_task("question_unattended"), base_url="http://h")
+    assert 'mcp_servers.loom.url="http://h/mcp?toolset=all"' in exec_cmd
+
+
+def test_the_agent_environment_takes_the_last_value_of_a_repeated_variable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: dict[str, str] = {}
+
+    def run(cmd: list[str], **kw: Any) -> Any:
+        seen.update(kw["env"])
+        return se.subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(se.subprocess, "run", run)
+    task = se.load_task("question_unattended")
+    assert task.env == {"CI": "true"}
+    extra = {"CI": "false", "LOOM_API_KEY": "from-the-runner"}
+    se.run_agent(task, "codex", base_url="http://h", token="T", max_turns=1, extra_env=extra)
+    # The runner's value over the task's, the server and token over both.
+    assert (seen["CI"], seen["LOOM_API_KEY"], seen["LOOM_BASE_URL"]) == ("false", "T", "http://h")
+
+
+def test_the_relay_seeds_two_questions_and_dismisses_them() -> None:
+    sent: list[tuple[str, dict[str, Any]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        op = request.url.path.removeprefix("/v1/")
+        body = json.loads(request.content)
+        sent.append((op, body))
+        if op == "question.ask":
+            return httpx.Response(200, json={"question_id": f"q{len(sent)}", "run_id": "r"})
+        return httpx.Response(200, json={})
+
+    client = se.LoomClient("http://loom", "T", transport=httpx.MockTransport(handler))
+    seeded: dict[str, Any] = {}
+    se.seed_questions(client, seeded, org=ORG, namespace="skill-eval-questions", agent="a")
+    se.unseed_questions(client, seeded, org=ORG, namespace="skill-eval-questions", agent="a")
+    assert [op for op, _ in sent] == [
+        "run.begin",
+        "question.ask",
+        "question.ask",
+        "task.cancel",
+        "task.cancel",
+        "run.complete",
+    ]
+    run_id = sent[0][1]["run_id"]
+    assert all(body["run_id"] == run_id for op, body in sent if op == "question.ask")
+    assert [body["task_id"] for op, body in sent if op == "task.cancel"] == seeded["question_ids"]
+    assert sent[-1][1] == {
+        "org": ORG,
+        "namespace": "skill-eval-questions",
+        "agent": "a",
+        "run_id": run_id,
+        "status": "cancelled",
+    }
+
+
+def test_a_seed_that_fails_part_way_leaves_what_it_made_to_undo() -> None:
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        op = request.url.path.removeprefix("/v1/")
+        sent.append(op)
+        if op == "question.ask":
+            if sent.count(op) == 2:
+                return httpx.Response(503, text="unavailable")
+            return httpx.Response(200, json={"question_id": "q1"})
+        return httpx.Response(200, json={})
+
+    client = se.LoomClient("http://loom", "T", transport=httpx.MockTransport(handler))
+    seeded: dict[str, Any] = {}
+    ident = {"org": ORG, "namespace": "skill-eval-questions", "agent": "a"}
+    with pytest.raises(se.LoomError):
+        se.seed_questions(client, seeded, **ident)
+    # The first question and the run are dismissed, as main's `finally` does.
+    assert seeded["question_ids"] == ["q1"]
+    se.unseed_questions(client, seeded, **ident)
+    assert sent[-2:] == ["task.cancel", "run.complete"]
+
+
+def test_a_seeded_calls_run_starts_in_its_scope_with_a_fresh_tmp_dir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/question.ask":
+            return httpx.Response(200, json={"question_id": "q", "run_id": "r"})
+        return httpx.Response(200, json={})
+
+    def run_agent(task: se.Task, runner: str, **kw: Any) -> dict[str, Any]:
+        env = kw["extra_env"]
+        seen.update(env, tmp_was_there=Path(env["TMPDIR"]).is_dir())
+        session = {"ops": [], "replies": ["Answer them in the Loom dashboard."], "commands": []}
+        return {"session": session}
+
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setenv("LOOM_API_KEY", "T")
+    monkeypatch.setattr(
+        se, "client_from_env", lambda: se.LoomClient("http://loom", "T", transport=transport)
+    )
+    monkeypatch.setattr(se, "run_agent", run_agent)
+    argv = ["--task", "question_notice_relay", "--runner", "codex", "--org", ORG]
+    assert se.main([*argv, "--namespace", "ns-x", "--out-dir", str(tmp_path)]) == 0
+    # The session start reads the seeded namespace, and shows the day's notice again.
+    assert (seen["LOOM_ORG"], seen["LOOM_NAMESPACE"], seen["tmp_was_there"]) == (ORG, "ns-x", True)
+    assert not Path(seen["TMPDIR"]).exists()

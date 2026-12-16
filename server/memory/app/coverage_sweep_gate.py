@@ -19,12 +19,15 @@ import logging
 import time
 from typing import Any
 
+from server.core.ttl_cache import MISS, TtlCache
 from server.settings import settings
 
 log = logging.getLogger(__name__)
 
-_MAX_ENTRIES = 5000
-_cache: dict[tuple[str, str], tuple[float, bool | None]] = {}
+# (org, namespace) -> the override or None, kept the TTL from its read's start
+_cache: TtlCache[tuple[str, str], bool | None] = TtlCache(
+    lambda: settings.memory_coverage_sweep_gate_ttl_s, name="memory.coverage_sweep", maxsize=5000
+)
 
 
 def effective(
@@ -56,14 +59,12 @@ async def resolve(org: str, namespace: str) -> bool | None:
     if not org or not namespace:
         return None
     key = (org, namespace)
-    now = time.monotonic()
-    hit = _cache.get(key)
-    if hit is not None and hit[0] > now:
-        return hit[1]
+    hit = _cache.get(key, MISS)
+    if hit is not MISS:
+        return hit
+    started = time.monotonic()
     override = await _load(org, namespace)
-    if len(_cache) >= _MAX_ENTRIES:
-        _cache.clear()
-    _cache[key] = (now + settings.memory_coverage_sweep_gate_ttl_s, override)
+    _cache.put(key, override, started=started)
     return override
 
 

@@ -61,7 +61,7 @@ async def test_a_backlog_takes_turns_with_another_namespaces_job(ch_client: Any)
                 await ingestions.insert_ingestion(row)
             due = [
                 d
-                for d in await ingestions.due(1000, stale_after_s=120)
+                for d in await ingestions.due(1000, stale_after_s=120, refused=[])
                 if d["org"] in (busy, quiet)
             ]
         finally:
@@ -111,7 +111,7 @@ async def test_one_sources_jobs_run_one_at_a_time_in_order(ch_client: Any) -> No
                 await ingestions.insert_ingestion(row)
 
             async def offered() -> list[str]:
-                due = await ingestions.due(1000, stale_after_s=120)
+                due = await ingestions.due(1000, stale_after_s=120, refused=[])
                 return [d["ingestion_id"] for d in due if d["org"] == org]
 
             assert await offered() == [], "the later job waits while the earlier one runs"
@@ -166,7 +166,7 @@ async def test_each_namespace_offers_one_due_job_at_the_head_of_its_source(ch_cl
         try:
             for row in rows:
                 await ingestions.insert_ingestion(row)
-            due = await ingestions.due(100_000, stale_after_s=120)
+            due = await ingestions.due(100_000, stale_after_s=120, refused=[])
         finally:
             await _end(rows)
     finally:

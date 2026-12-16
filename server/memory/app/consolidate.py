@@ -1,27 +1,33 @@
 """memory.consolidate: merge a cluster of near-duplicate memories into one
-canonical row through an LLM, and the run ledger consolidations.list reads."""
+canonical row through an LLM, and the run ledger consolidations.list reads. Its dry
+run answers each cluster with a hash `memory.consolidate_apply` writes it by
+(`server.memory.app.consolidate_apply`), which shares the write helpers here."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
 import re
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, NamedTuple
 
 from fastapi import HTTPException
 
 import server.memory.store as memory_repo
-from server.core import pg
+from server.core import org_quota, pg
+from server.core.ch_params import fits
+from server.core.datetimes import to_naive_utc_second
 from server.core.error_summary import error_summary
-from server.core.errors import stored_caller_text
+from server.core.errors import ChecksRequiredError, ValidationError, stored_caller_text
 from server.core.hashing import hash_text, sha256_value
 from server.embedding.documents import document_vector
 from server.identity.domain.read_scope import WHOLE_NAMESPACE
 from server.memory.api.models_admin import (
+    ConsolidateMember,
     ConsolidationRunRow,
     ConsolidationsListInput,
     ConsolidationsListOutput,
@@ -29,20 +35,30 @@ from server.memory.api.models_admin import (
     MemoryConsolidateOutput,
     MemoryConsolidateResult,
 )
-from server.memory.app import blacklist_guard
+from server.memory.api.models_common import _Identity
+from server.memory.app import blacklist_guard, identity, suite_holds
 from server.memory.app.drops import record_drop
+from server.memory.app.for_file import value_text
 from server.memory.app.provenance import writer_actor
+from server.memory.app.review_routes import refuse_non_person
+from server.memory.app.triple_projections import link_carried_facts
+from server.memory.domain import fact_scope
+from server.memory.domain.consolidate_hash import cluster_hash
+from server.memory.domain.entity_sentinels import SENTINEL_ENTITIES
 from server.memory.domain.lock import refuses_cross_key_retirement
-from server.memory.domain.memory_types import DEFINITION
+from server.memory.domain.memory_types import JUDGED_ALONE_TYPES
 from server.memory.domain.proposal_review import pending_review
+from server.memory.domain.record_kinds import holds_reserved, reserved_sql
 from server.memory.domain.sensitivity import (
     Sensitivity,
     inherited_sensitivity,
     sensitivity_tags,
     value_reads_high,
 )
+from server.memory.store import vector_index as memory_vector_index
 from server.memory.store.pg_memory import AdmissionContendedError, MemoryErased
 from server.memory.store.rows import next_version
+from server.observability import degradations
 from server.observability.genai import staged
 from server.settings import settings
 from server.settings.budgets import llm_max_tokens
@@ -56,7 +72,17 @@ _NO_JSON = "no JSON object in merge response"
 _NOT_OBJECT = "merge response JSON is not an object"
 _NO_CANONICAL = "merge response lacked canonical_key/value"
 _LEFT_LIVE = "merged rows left live: "
-_OWN_REASONS = (_LOSSY_MERGE, _NO_JSON, _NOT_OBJECT, _NO_CANONICAL, _LEFT_LIVE)
+# A cluster left alone, or a summary refused, because a required regression suite covers
+# a key: an automatic writer does not revise such a key.
+_CHECKS_REQUIRED = "checks_required: a required regression suite covers "
+_OWN_REASONS = (
+    _LOSSY_MERGE,
+    _NO_JSON,
+    _NOT_OBJECT,
+    _NO_CANONICAL,
+    _LEFT_LIVE,
+    _CHECKS_REQUIRED,
+)
 # `error_summary`'s shape: a kind and a code, never a message.
 _SUMMARY = re.compile(r"[A-Za-z_]\w*(?: (?:code|status|sqlstate) \w+)*")
 _UNSHOWN_FAILURE = "the merge failed; the error is in the server log"
@@ -64,6 +90,8 @@ _UNSHOWN_FAILURE = "the merge failed; the error is in the server log"
 _SUPPRESSION_TAG = "polarity:negative"
 # The session a canonical row is written in: a merge spans its writer's sessions.
 _CANONICAL_SESSION = "-"
+# Characters of a member's text a preview shows: what `memory.for_file` reads of a hit.
+_MEMBER_VALUE_CHARS = 600
 
 
 def _consolidation_compatible(row: Mapping[str, Any], seed: Mapping[str, Any]) -> bool:
@@ -155,7 +183,7 @@ def _summary_sensitivity(cluster: list[dict[str, Any]], canonical_value: str) ->
 
 
 def _consolidation_canonical_row(
-    input: MemoryConsolidateInput,
+    input: _Identity,
     cluster: list[dict[str, Any]],
     *,
     canonical_key: str,
@@ -265,6 +293,9 @@ def _consolidation_canonical_row(
         # Expiry post-action: a merged row takes the default.
         "on_expire": "",
         "expire_reason": "",
+        # A merged row is derived content: no integration captured it.
+        "capture_origin": "",
+        "capture_sha256": "",
     }
     missing = [c for c in MEMORY_PERSISTED_COLS if c not in row]
     if missing:  # pragma: no cover — schema drift guard
@@ -274,7 +305,7 @@ def _consolidation_canonical_row(
 
 async def _record_consolidation_run(
     ch: Any,
-    input: MemoryConsolidateInput,
+    input: _Identity,
     *,
     merged_keys: list[str],
     cluster_size: int,
@@ -286,10 +317,18 @@ async def _record_consolidation_run(
     duration_ms: int,
     status: str,
     failure_reason: str,
+    source_memory_ids: list[str],
+    output_memory_id: str | None,
+    ran_at: datetime,
 ) -> None:
     """One loom.consolidation_runs row per cluster examined (written OR
     failed). Fail-open (the consolidation itself already happened) but
-    never silent: a swallowed insert error here would make failed clusters disappear."""
+    never silent: a swallowed insert error here would make failed clusters disappear.
+
+    `source_memory_ids` are the rows the run tombstoned, `output_memory_id` the summary it
+    wrote (None when it wrote none) and `ran_at` the time on those tombstones, stored to
+    the second as they hold it: `id_liveness.live_or_merged` follows a tombstoned id to
+    its summary through the row that names the id at the tombstone's second."""
     try:
         await ch.insert(
             "loom.consolidation_runs",
@@ -299,11 +338,11 @@ async def _record_consolidation_run(
                     "namespace": input.namespace,
                     "agent": input.agent,
                     "user_id": input.user_id,
-                    # source_memory_keys carries lineage; source_memory_ids is
-                    # left to its CH default rather than written empty.
+                    "source_memory_ids": list(source_memory_ids),
                     "source_memory_keys": list(merged_keys),
                     "cluster_size": int(cluster_size),
                     "cluster_cohesion": float(cluster_cohesion),
+                    "output_memory_id": output_memory_id,
                     "output_memory_key": output_memory_key,
                     "memory_type": memory_type,
                     "llm_provider": getattr(llm, "provider", ""),
@@ -313,6 +352,7 @@ async def _record_consolidation_run(
                     "duration_ms": int(duration_ms),
                     "status": status,
                     "failure_reason": failure_reason[:500],
+                    "ran_at": to_naive_utc_second(ran_at),
                 }
             ],
             settings={"async_insert": 1, "wait_for_async_insert": 0},
@@ -329,7 +369,8 @@ async def _record_consolidation_run(
         )
 
 
-_CONSOLIDATION_CANDIDATES_SQL = """
+_CONSOLIDATION_CANDIDATES_SQL = (
+    """
 SELECT
     toString(m.memory_id) AS memory_id,
     m.org,
@@ -354,7 +395,11 @@ SELECT
     m.temporal_confidence,
     m.sensitivity,
     e.embedding,
-    e.entities
+    -- Aliased: `loom.memory` has an `entities` column too, so ClickHouse names the
+    -- unaliased item `e.entities`, which no reader of these rows takes. The entity
+    -- extractor's marks are no entity: two marked rows share none, and a summary that
+    -- carried a mark would never be read by the extractor.
+    arrayFilter(x -> NOT has({sent:Array(String)}, x), e.entities) AS entities
 FROM loom.memory AS m FINAL
 INNER JOIN loom.memory_embeddings AS e FINAL
         ON m.org = e.org AND m.namespace = e.namespace
@@ -370,12 +415,28 @@ WHERE m.org = {org:String}
   AND m.status IN ('active', 'duplicate', 'conflicted')
   AND m.requires_review = 0
   AND m.created_at <= {age_cutoff:DateTime}
+  -- an apply reads its cluster's members only; a preview names none and reads them all
+  AND (empty({ids:Array(UUID)}) OR m.memory_id IN {ids:Array(UUID)})
+  -- the members' keys too: `memory_key` is in both sort keys, `memory_id` in neither
+  AND (empty({keys:Array(String)}) OR m.memory_key IN {keys:Array(String)})
+  AND (empty({keys:Array(String)}) OR e.memory_key IN {keys:Array(String)})
   -- Pinned and locked rows stay out of a cluster; one pinned or locked
   -- since this read is left by `_held_since`.
   AND m.pinned = 0
   AND (m.lock_mode = '' OR (m.lock_until IS NOT NULL AND m.lock_until <= now()))
-  -- a definition under another key is another term, never a revision to merge
-  AND m.memory_type != {definition:String}
+  -- a row judged alone (a definition, requirement, hypothesis or experiment) under
+  -- another key is another row, never a revision to merge
+  AND m.memory_type NOT IN {unmerged:Array(String)}
+  -- nor is a decision with kind state, a status or set-aside tag or an active record: a
+  -- merge would carry its tags to the summary and leave its record and edges on a deleted
+  -- row. A captured decision without either is a fact like any other.
+  AND NOT (m.memory_type = 'decision' AND ("""
+    + reserved_sql("m")
+    + """ OR m.memory_key IN (
+      SELECT memory_key FROM loom.memory_records FINAL
+      WHERE org = {org:String} AND namespace = {ns:String} AND schema_name = 'decision'
+        AND (empty({keys:Array(String)}) OR memory_key IN {keys:Array(String)})
+        AND status = 'active' AND tombstoned_at IS NULL)))
   -- a live vector only: a retired copy or a high write's fence is not a candidate
   AND e.tombstoned_at IS NULL
   AND e.embedding_dim > 0
@@ -383,9 +444,96 @@ WHERE m.org = {org:String}
   AND e.embedding_model = {model:String}
   AND length(e.embedding) > 0
   AND m.sensitivity != 'high'
+  -- a session, branch or person row is never merged: the summary is written at session '-'
+  AND NOT """
+    + fact_scope.scoped_sql("m.")
+    + """
 ORDER BY m.created_at DESC
 LIMIT {limit:UInt32}
 """
+)
+
+
+async def candidates(
+    ch: Any,
+    identity: _Identity,
+    *,
+    age_cutoff: datetime,
+    limit: int,
+    model: str,
+    ids: Sequence[str] = (),
+    keys: Sequence[str] = (),
+) -> list[dict[str, Any]]:
+    """The identity's rows a merge may take, newest first, at most `limit`: all of them,
+    or those of `ids`, read by `keys`, the keys those ids are stored under. `age_cutoff`
+    is naive UTC."""
+    named = sorted(set(keys))
+    rows = await ch.query_all(
+        _CONSOLIDATION_CANDIDATES_SQL,
+        params={
+            "org": identity.org,
+            "ns": identity.namespace,
+            "agent": identity.agent,
+            "uid": identity.user_id,
+            "age_cutoff": age_cutoff,
+            "ids": list(ids),
+            # The keys only narrow the read; `ids` selects the rows. Past one form field,
+            # read by id.
+            "keys": named if fits(named) else [],
+            "limit": int(limit),
+            "model": model,
+            "unmerged": sorted(JUDGED_ALONE_TYPES),
+            "sent": sorted(SENTINEL_ENTITIES),
+        },
+    )
+    # A row whose value reads as high, whatever its label (unset after copy_to or an import,
+    # or `low` from its writer), never goes into the merge prompt, which is sent to the LLM.
+    rows = [r for r in rows if not value_reads_high(r.get("value"))]
+    # Under Postgres, only the rows the authority still serves: a delete, a rewrite or a
+    # redaction ClickHouse has not published is never merged back in.
+    served: list[dict[str, Any]] = await memory_repo.served_rows(rows)
+    return served
+
+
+def _hash_key() -> bytes:
+    """The key of a cluster's hash, derived from the root secret: a deployment whose
+    secret is rotated verifies no earlier preview."""
+    return hashlib.sha256(b"loom.consolidate-cluster:" + str(settings.jwt_secret).encode()).digest()
+
+
+def _previewed(
+    input: _Identity, cluster: list[dict[str, Any]], canonical_key: str, canonical_value: str
+) -> MemoryConsolidateResult:
+    """A dry run's answer for `cluster` (oldest first): the merge, the members it was
+    built from and the hash that binds the two for `memory.consolidate_apply`."""
+    texts = [value_text(r) for r in cluster]  # the stored JSON decoded, as a hit's is
+    members = [
+        ConsolidateMember(
+            memory_key=str(r["memory_key"]),
+            memory_id=str(r["memory_id"]),
+            content_sha256=hash_text(r.get("content_sha256")),
+            value=text[:_MEMBER_VALUE_CHARS],
+            value_truncated=len(text) > _MEMBER_VALUE_CHARS,
+        )
+        for r, text in zip(cluster, texts, strict=True)
+    ]
+    return MemoryConsolidateResult(
+        canonical_key=canonical_key,
+        canonical_value=canonical_value,
+        merged_keys=[m.memory_key for m in members],
+        cluster_size=len(cluster),
+        cluster_hash=cluster_hash(
+            _hash_key(),
+            org=input.org,
+            namespace=input.namespace,
+            agent=input.agent,
+            user_id=input.user_id,
+            members=[(m.memory_id, m.memory_key, m.content_sha256) for m in members],
+            canonical_key=canonical_key,
+            canonical_value=canonical_value,
+        ),
+        members=members,
+    )
 
 
 def _cos(a: list[float], b: list[float]) -> float:
@@ -399,18 +547,33 @@ def _cos(a: list[float], b: list[float]) -> float:
     return dot / (na * nb)
 
 
-def _cluster_rows(rows: list[dict[str, Any]], threshold: float) -> list[list[dict[str, Any]]]:
+def _entities_of(row: Mapping[str, Any], names: identity.EntityIdentity | None) -> set[str]:
+    """The entities a row names, each as its cluster's display name and hidden ones left
+    out, so two rows naming one entity under two names share it; as written without
+    `names`."""
+    written = row.get("entities") or []
+    if names is None:
+        return set(written)
+    return {names.display(n) for n in written if not names.hidden(n)}
+
+
+def _cluster_rows(
+    rows: list[dict[str, Any]],
+    threshold: float,
+    names: identity.EntityIdentity | None = None,
+) -> list[list[dict[str, Any]]]:
     """Greedy single-link agglomeration: each row joins the first cluster whose
-    seed it's close to, else starts a new singleton."""
+    seed it's close to, else starts a new singleton. Entity overlap is read through
+    the namespace's identity `names`."""
     clusters: list[list[dict[str, Any]]] = []
     for row in rows:
-        row_entities = set(row.get("entities") or [])
+        row_entities = _entities_of(row, names)
         merged_into = False
         for cluster in clusters:
             seed = cluster[0]
             if not _consolidation_compatible(row, seed):
                 continue
-            seed_entities = set(seed.get("entities") or [])
+            seed_entities = _entities_of(seed, names)
             # Require entity overlap OR very-high similarity, so memories that
             # merely share vocabulary don't merge.
             sim = _cos(list(row["embedding"]), list(seed["embedding"]))
@@ -497,6 +660,13 @@ class _Blacklisted(_Unmerged):
     drop, reason = "blacklisted", "the summary matches a blacklist pattern"
 
 
+class _Forgotten(_Unmerged):
+    """The summary repeats a value a forget or an erasure refused, such as a merged row's
+    value when a memory.delete removed that row after the read."""
+
+    drop, reason = "forgotten", "the summary repeats a forgotten value"
+
+
 class _HeldSince(_Unmerged):
     """A row the merge reads or writes over is not its to take: a merged row changed,
     pinned, locked, redacted, deleted or erased since the read."""
@@ -509,6 +679,13 @@ class _KeyTaken(_Unmerged):
     cluster of the pass took it, or (for a 'high' summary) a merged row sits there."""
 
     drop, reason = "key_taken", "no key was free for the summary"
+
+
+class _ChecksRequired(_Unmerged):
+    """The commit refused the summary: the model named a key a required regression suite
+    covers, and the suite holds no passing results for the summary's text."""
+
+    drop, reason = "checks_required", f"{_CHECKS_REQUIRED}the summary's key"
 
 
 class _VectorOwed(Exception):
@@ -536,13 +713,16 @@ def _canonical_member(cluster: list[dict[str, Any]], canonical_key: str) -> dict
 
 def _held_since(row: memory_repo.MemoryRow, read_sha: str) -> bool:
     """Whether `row`, a head the merge read as holding `read_sha`, holds other text now,
-    is redacted (a redaction keeps the hash), is pinned or locked against a merge, or is a
-    definition now (a type-only rewrite keeps the hash too)."""
+    is redacted (a redaction keeps the hash), is pinned or locked against a merge, or is
+    judged alone, scoped or a decision with kind state now (a type-only or tags-only
+    rewrite keeps the hash too)."""
     return (
         hash_text(row.content_sha256) != read_sha
         or row.redacted_at is not None
         or bool(row.pinned)
         or refuses_cross_key_retirement(row)
+        or fact_scope.is_scoped(row.tags)
+        or (row.memory_type == "decision" and holds_reserved(row.tags or ()))
     )
 
 
@@ -553,7 +733,7 @@ def _cluster_key(canonical_key: str, cluster: list[dict[str, Any]]) -> str:
 
 
 async def _summary_target(
-    input: MemoryConsolidateInput,
+    input: _Identity,
     cluster: list[dict[str, Any]],
     canonical_key: str,
     claimed: set[str],
@@ -600,7 +780,7 @@ async def _summary_target(
 
 async def _write_canonical(
     ch: Any,
-    input: MemoryConsolidateInput,
+    input: _Identity,
     embedder: Any,
     cluster: list[dict[str, Any]],
     *,
@@ -613,7 +793,9 @@ async def _write_canonical(
     key `_summary_target` picks; the vector under the commit's lease. A text that cannot be
     embedded raises `_EmbedFailed`, before anything is written. A merged row at the key
     changed since the read raises `_HeldSince`; under Postgres, a merged row deleted,
-    rewritten, redacted or erased before the commit raises it too."""
+    rewritten, redacted or erased before the commit raises it too. A summary that repeats
+    a value a forget or an erasure refused raises `_Forgotten`, though an erased merged row
+    at the summary's key still raises `_HeldSince`."""
     try:
         policy = await blacklist_guard.enforce_rows(
             [{"org": input.org, "namespace": input.namespace, "value": canonical_value}]
@@ -657,6 +839,9 @@ async def _write_canonical(
             return
         row = _canonical_embedding_row(input, embedder, canonical_row, embedding)
         try:
+            # The vector copy first, as every insert into loom.memory_embeddings sends it.
+            targets = await memory_vector_index.read_targets([row])
+            await memory_vector_index.write_index_rows([row], targets, ch=ch)
             await ch.insert(
                 "loom.memory_embeddings",
                 [row],
@@ -670,28 +855,7 @@ async def _write_canonical(
     async def _landed() -> None:
         if fence and not pg.enabled():  # under Postgres `fenced_once_committed` fences it
             await fence_committed(fence, op="consolidate.merge", ch=ch)
-        await _lineage()
-
-    async def _lineage() -> None:
-        # One belief-source link per merged row, so memory.provenance and erasure walk
-        # from the summary down.
-        from server.memory.app.evidence import link_belief_sources
-
-        try:
-            await link_belief_sources(
-                org=input.org,
-                namespace=input.namespace,
-                memory_links=[(canonical_key, str(canonical_row["memory_id"]))],
-                evidence_ids=[
-                    str(r["memory_id"])
-                    for r in cluster
-                    if str(r["memory_id"]) != str(canonical_row["memory_id"])
-                ],
-                support_type="derived_from",
-                ch=ch,
-            )
-        except Exception as e:  # noqa: BLE001 — lineage is additive
-            log.warning("consolidate: derived_from links failed (non-fatal): %s", error_summary(e))
+        await _link_lineage(ch, input, cluster, canonical_row)
 
     try:
         async with fenced_once_committed(lambda: fence, op="consolidate.merge", ch=ch) as answer:
@@ -709,13 +873,55 @@ async def _write_canonical(
             )
     except (AdmissionContendedError, MemoryErased) as e:
         raise _HeldSince(canonical_key) from e
+    except ChecksRequiredError as e:
+        raise _ChecksRequired(canonical_key) from e
+    except ValidationError as e:
+        if e.extra.get("reason") != "forgotten":
+            raise
+        raise _Forgotten() from e
     except _VectorOwed as owed:  # the delivery worker builds it
         log.warning("consolidate: the summary's vector is left owed: %s", owed)
+    if _canonical_member(cluster, canonical_key) is not None:
+        await _link_carried(ch, input, str(canonical_row["memory_id"]))
     return canonical_row
 
 
+async def _link_lineage(
+    ch: Any,
+    input: _Identity,
+    cluster: list[dict[str, Any]],
+    canonical_row: dict[str, Any],
+) -> None:
+    """One belief-source link per merged row, so memory.provenance and erasure walk from
+    the summary down."""
+    from server.memory.app.evidence import link_belief_sources
+
+    memory_id = str(canonical_row["memory_id"])
+    try:
+        await link_belief_sources(
+            org=input.org,
+            namespace=input.namespace,
+            memory_links=[(canonical_row["memory_key"], memory_id)],
+            evidence_ids=[str(r["memory_id"]) for r in cluster if str(r["memory_id"]) != memory_id],
+            support_type="derived_from",
+            ch=ch,
+        )
+    except Exception as e:  # noqa: BLE001 — lineage is additive
+        log.warning("consolidate: derived_from links failed (non-fatal): %s", error_summary(e))
+
+
+async def _link_carried(ch: Any, input: _Identity, memory_id: str) -> None:
+    """The summary took a merged row's key, so that row holds a new value: the facts it
+    carries from the value it replaced are linked to the summary's. Fail-open: without
+    the link the row still holds them by the link at the replaced value."""
+    try:
+        await link_carried_facts(input, [memory_id], ch=ch)
+    except Exception as e:  # noqa: BLE001 — a projection; the summary stands
+        log.warning("consolidate: carried facts not linked: %s", error_summary(e))
+
+
 def _canonical_embedding_row(
-    input: MemoryConsolidateInput, embedder: Any, row: dict[str, Any], embedding: list[float]
+    input: _Identity, embedder: Any, row: dict[str, Any], embedding: list[float]
 ) -> dict[str, Any]:
     return memory_repo.build_embedding_row(
         org=input.org,
@@ -744,17 +950,26 @@ def _canonical_embedding_row(
     )
 
 
+class _Retired(NamedTuple):
+    """What `_retire_merged` did: the ids of the rows it tombstoned, and the keys of the
+    merged rows it left live beside the summary (none when it retired every one)."""
+
+    ids: list[str]
+    left_live: list[str]
+
+
 async def _retire_merged(
     ch: Any,
-    input: MemoryConsolidateInput,
+    input: _Identity,
     cluster: list[dict[str, Any]],
     *,
     canonical_key: str,
     now_naive: datetime,
-) -> bool:
-    """Tombstone the merged-from rows (except the canonical itself); False when one is
-    left live beside the summary: held since the read, or moving through every admission
-    round under Postgres. The tombstone is a NEW RMT version, so it must mirror EVERY
+) -> _Retired:
+    """Tombstone the merged-from rows (except the canonical itself) and answer the ids
+    tombstoned, with the keys of those left live beside the summary: held since the
+    read, or moving through every admission round under Postgres (which tombstones
+    none). The tombstone is a NEW RMT version, so it must mirror EVERY
     persisted column: an omitted column would be zeroed under FINAL (memory_id/tags/
     entities/created_at/pinned/content_sha256) and leave memory.restore nothing to
     restore."""
@@ -818,7 +1033,7 @@ async def _retire_merged(
             item=",".join(str(r["memory_key"]) for r in cluster if r is not kept),
             n=len(tombstone_ids),
         )
-        return False
+        return _Retired([], [str(r["memory_key"]) for r in cluster if r is not kept])
     held = [r for r in cluster if str(r["memory_id"]) in held_ids]
     if held:
         # held since the read (`_held_since`): not the merge's to retire
@@ -866,7 +1081,64 @@ async def _retire_merged(
             user_id=input.user_id,
             ch=ch,
         )
-    return not held
+    return _Retired(list(versions), [str(r["memory_key"]) for r in held])
+
+
+async def _left_alone(
+    ch: Any,
+    input: MemoryConsolidateInput,
+    out: MemoryConsolidateOutput,
+    cluster: list[dict[str, Any]],
+    cover: suite_holds.Cover,
+    *,
+    ran_at: datetime,
+) -> bool:
+    """Whether a required regression suite covers a key of `cluster`, which is then left
+    as it is before the model is asked, in a dry run too: counted, recorded in the drop
+    ledger and, outside a dry run, as a `skipped` run that names the covered key."""
+    keys = [str(r["memory_key"]) for r in cluster]
+    covered = next((k for k in keys if cover.covers(k)), None)
+    if covered is None:
+        return False
+    out.clusters_checks_required += 1
+    record_drop(
+        input.org,
+        input.namespace,
+        "consolidate.merge",
+        "checks_required",
+        item=",".join(keys),
+        n=len(cluster),
+    )
+    if not input.dry_run:
+        await _record_consolidation_run(
+            ch,
+            input,
+            merged_keys=keys,
+            cluster_size=len(cluster),
+            cluster_cohesion=_cluster_cohesion(cluster, _cos),
+            output_memory_key="",
+            memory_type=cluster[-1].get("memory_type", "semantic"),
+            llm=None,  # no model was asked
+            llm_result=None,
+            duration_ms=0,
+            status="skipped",
+            failure_reason=f"{_CHECKS_REQUIRED}{covered}",
+            source_memory_ids=[],
+            output_memory_id=None,
+            ran_at=ran_at,
+        )
+    return True
+
+
+async def _names(input: MemoryConsolidateInput, ch: Any) -> identity.EntityIdentity | None:
+    """The namespace's identity, which the clustering reads entity overlap through; None
+    (the names as written) when it cannot be read."""
+    try:
+        return await identity.namespace_mapping(input.org, input.namespace, ch=ch)
+    except Exception as e:  # noqa: BLE001 — a merge clusters by the names as written
+        degradations.partial("memory.consolidate", "identity_unavailable", e)
+        log.warning("memory.consolidate: identity unread (%s); names as written", e)
+        return None
 
 
 @staged("consolidate_merge")
@@ -887,41 +1159,39 @@ async def handle_memory_consolidate(
     from server.embedding import get_embedder
     from server.llm.client import get_llm_client
 
+    if input.user_id == "-":
+        # A merge reads every session of its user and writes its summary under session '-',
+        # so a session_id does not make it private.
+        # Before the candidates are read: a merge the commit check would refuse still
+        # costs a model call a cluster, so the dry run is refused too.
+        await refuse_non_person(input.org, input.namespace)
     ch = get_client()
     embedder = get_embedder()
     llm = get_llm_client()
     now_utc = datetime.now(UTC)
+    # One time a call: on the summaries, on the tombstones and on every run row.
+    now_naive = now_utc.replace(tzinfo=None)
     age_cutoff = now_utc - timedelta(seconds=input.min_age_seconds)
 
-    rows = await ch.query_all(
-        _CONSOLIDATION_CANDIDATES_SQL,
-        params={
-            "org": input.org,
-            "ns": input.namespace,
-            "agent": input.agent,
-            "uid": input.user_id,
-            "age_cutoff": age_cutoff.replace(tzinfo=None),
-            "limit": int(input.limit),
-            "model": embedder.model_name,
-            "definition": DEFINITION,
-        },
+    rows = await candidates(
+        ch,
+        input,
+        age_cutoff=age_cutoff.replace(tzinfo=None),
+        limit=input.limit,
+        model=embedder.model_name,
     )
-    # A row whose value reads as high, whatever its label (unset after copy_to or an import,
-    # or `low` from its writer), never goes into the merge prompt, which is sent to the LLM.
-    rows = [r for r in rows if not value_reads_high(r.get("value"))]
-    # Under Postgres, only the rows the authority still serves: a delete, a rewrite or a
-    # redaction ClickHouse has not published is never merged back in.
-    rows = await memory_repo.served_rows(rows)
 
     out = MemoryConsolidateOutput(examined=len(rows))
     if len(rows) < 2:
         return out
 
-    clusters = _cluster_rows(rows, float(input.similarity_threshold))
+    clusters = _cluster_rows(rows, float(input.similarity_threshold), await _names(input, ch))
     merge_clusters = [c for c in clusters if len(c) >= 2]
     out.clusters_found = len(merge_clusters)
     if not merge_clusters:
         return out
+    # Read once a call, and only with a cluster to merge. A failed read ends the call.
+    cover = await suite_holds.required_cover(input.org, input.namespace, ch=ch)
 
     consolidated: list[MemoryConsolidateResult] = []
     tokens_in = tokens_out = 0
@@ -943,6 +1213,8 @@ async def handle_memory_consolidate(
             # LAST entry, and the canonical row inherits cluster[-1]'s memory_type.
             # Candidates arrive DESC, so this re-sort is required.
             cluster.sort(key=lambda r: r["created_at"])
+            if cover and await _left_alone(ch, input, out, cluster, cover, ran_at=now_naive):
+                return
             merged_keys = [r["memory_key"] for r in cluster]
             cluster_cohesion = _cluster_cohesion(cluster, _cos)
             (
@@ -956,15 +1228,16 @@ async def handle_memory_consolidate(
                 tokens_in += llm_result.tokens_in
                 tokens_out += llm_result.tokens_out
 
-            async def _failed(*, status: str, reason: str, drop: str = "") -> None:
+            async def _failed(*, reason: str, drop: str) -> None:
                 # Recorded like a written merge, so the Admin UI and the drop ledger see
-                # every cluster examined.
+                # every cluster examined. The run's status is `failed` whatever the cause:
+                # the ledger's column lists no other for one, and `reason` names it.
                 out.clusters_failed += 1
                 record_drop(
                     input.org,
                     input.namespace,
                     "consolidate.merge",
-                    drop or status,
+                    drop,
                     item=",".join(merged_keys),
                     n=len(cluster),
                 )
@@ -980,8 +1253,11 @@ async def handle_memory_consolidate(
                         llm=llm,
                         llm_result=llm_result,
                         duration_ms=int((_time.monotonic() - cluster_started) * 1000),
-                        status=status,
+                        status="failed",
                         failure_reason=reason,
+                        source_memory_ids=[],
+                        output_memory_id=None,
+                        ran_at=now_naive,
                     )
 
             if not canonical_key or not canonical_value:
@@ -995,34 +1271,32 @@ async def handle_memory_consolidate(
                 )
                 if refused_lossy:
                     out.clusters_refused_lossy += 1
-                status = "refused_lossy" if refused_lossy else "failed"
-                await _failed(status=status, reason=failure_reason)
+                drop = "refused_lossy" if refused_lossy else "failed"
+                await _failed(reason=failure_reason, drop=drop)
                 return
 
             if input.dry_run:
-                slots[slot] = MemoryConsolidateResult(
-                    canonical_key=canonical_key,
-                    canonical_value=canonical_value,
-                    merged_keys=merged_keys,
-                    cluster_size=len(cluster),
-                )
+                slots[slot] = _previewed(input, cluster, canonical_key, canonical_value)
                 return
 
-            now_naive = now_utc.replace(tzinfo=None)
             try:
-                canonical_row = await _write_canonical(
-                    ch,
-                    input,
-                    embedder,
-                    cluster,
-                    canonical_key=canonical_key,
-                    canonical_value=canonical_value,
-                    now_naive=now_naive,
-                    claimed=claimed,
-                )
+                # The members are tombstoned next: the summary adds no head to the count.
+                with org_quota.retiring(len(cluster)):
+                    canonical_row = await _write_canonical(
+                        ch,
+                        input,
+                        embedder,
+                        cluster,
+                        canonical_key=canonical_key,
+                        canonical_value=canonical_value,
+                        now_naive=now_naive,
+                        claimed=claimed,
+                    )
             except _Unmerged as e:  # the next pass merges what the rows hold then
                 log.warning("memory.consolidate: cluster %s not merged: %s", merged_keys, e.drop)
-                await _failed(status="failed", reason=e.reason, drop=e.drop)
+                if isinstance(e, _ChecksRequired):
+                    out.clusters_checks_required += 1
+                await _failed(reason=e.reason, drop=e.drop)
                 return
             canonical_key = str(canonical_row["memory_key"])  # the key written
             slots[slot] = MemoryConsolidateResult(
@@ -1046,7 +1320,10 @@ async def handle_memory_consolidate(
                 llm_result=llm_result,
                 duration_ms=int((_time.monotonic() - cluster_started) * 1000),
                 status="written",
-                failure_reason="" if retired else f"{_LEFT_LIVE}changed since the read",
+                failure_reason=f"{_LEFT_LIVE}changed since the read" if retired.left_live else "",
+                source_memory_ids=retired.ids,
+                output_memory_id=str(canonical_row["memory_id"]),
+                ran_at=now_naive,
             )
 
     await _asyncio.gather(*[_merge_one(i, c) for i, c in enumerate(merge_clusters)])
@@ -1113,7 +1390,7 @@ def _shown_failure(reason: str) -> str:
         return reason
     # A parser reason may be stored after its kind (`ValueError: ...`): the same reason.
     own = reason.removeprefix("ValueError: ")
-    unmerged = {c.reason for c in (_HeldSince, _KeyTaken, _EmbedFailed)}
+    unmerged = {c.reason for c in _Unmerged.__subclasses__()}
     if own.startswith(_OWN_REASONS) or own in unmerged or _SUMMARY.fullmatch(reason):
         return own
     return stored_caller_text(reason) or _UNSHOWN_FAILURE

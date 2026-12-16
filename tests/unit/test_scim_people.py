@@ -107,8 +107,8 @@ class People:
                     qualified.update(row["work_addresses"] & set(p["missing"]))
             return {"qualified": sorted(qualified)}
         if "loom.scim_users" in sql:
-            row = self.users.get(p["id"])
-            return {"x": 1} if row and not row["active"] else None
+            rows = [self.users.get(uid) for uid in p["ids"]]
+            return {"x": 1} if any(row and not row["active"] for row in rows) else None
         raise AssertionError(sql)
 
 
@@ -123,7 +123,7 @@ def people(monkeypatch):
     monkeypatch.setattr(scim, "get_client", lambda: world)
     monkeypatch.setattr(scim, "deactivated", _DEACTIVATED)
     monkeypatch.setattr(machines, "get_client", lambda: world)
-    monkeypatch.setattr(authz, "_ENDED", {})
+    authz._ENDED.clear()
     return world
 
 
@@ -361,21 +361,13 @@ async def test_repeated_edges_count_as_work_even_when_the_person_is_shared(peopl
 
 
 async def test_security_does_not_reuse_grant_inheritance_metadata(people, monkeypatch):
-    import time
 
     from server.auth import service_accounts
 
     people.provision("alice@example.test")
     people.services["sa:personal:one"] = {"created_by": "missing@example.test", "lineage": []}
-    monkeypatch.setattr(
-        service_accounts,
-        "_creators",
-        {
-            ("acme", "sa:personal:one"): (
-                time.monotonic(),
-                service_accounts.SACreator("alice@example.test", True),
-            )
-        },
+    service_accounts._creators.put(
+        ("acme", "sa:personal:one"), service_accounts.SACreator("alice@example.test", True)
     )
     assert await scim.refuses_subject("sa:personal:one", org="acme")
 
@@ -446,8 +438,124 @@ async def test_local_invalidation_prevents_overtaken_memo_population(people):
     assert await scim.refuses_subject("alice@example.test", org="acme")
 
 
+async def test_an_orgs_identity_write_leaves_other_orgs_decisions_cached(people):
+    people.provision("alice@example.test")
+    for org in ("org-a", "org-b"):
+        assert not await scim.refuses_subject("alice@example.test", org=org)
+    reads = len(people.reads)
+    with authz.identity_write("org-a"):
+        pass
+    assert not await scim.refuses_subject("alice@example.test", org="org-b")
+    assert len(people.reads) == reads  # org-b's decision still answers
+    assert not await scim.refuses_subject("alice@example.test", org="org-a")
+    assert len(people.reads) > reads  # org-a's was dropped and read again
+
+
+async def test_an_orgs_identity_write_drops_only_its_own_reads_in_flight(people):
+    """A read of org-b's decision that an org-a write overtakes is kept; org-a's is not."""
+    people.provision("alice@example.test")
+    people.on_read = lambda: authz._forget_orgs(("org-a",))
+    assert not await scim.refuses_subject("alice@example.test", org="org-b")
+    assert not await scim.refuses_subject("alice@example.test", org="org-a")
+    people.on_read = None
+    keys = {k[3] for k in _decision_keys()}
+    assert keys == {"org-b"}
+
+
+async def test_an_identity_write_naming_no_org_drops_every_orgs_decisions(people):
+    people.provision("alice@example.test")
+    for org in ("org-a", "org-b"):
+        assert not await scim.refuses_subject("alice@example.test", org=org)
+    with authz.identity_write():
+        assert _decision_keys() == []
+
+
+@pytest.mark.parametrize("kind,key", [("scim", "alice@example.test"), ("bot", "ci")])
+async def test_a_scim_or_bot_write_drops_every_orgs_decisions(people, kind, key):
+    """A deactivated email or a disabled bot can refuse a person in any org."""
+    people.provision("alice@example.test")
+    for org in ("org-a", "org-b"):
+        assert not await scim.refuses_subject("alice@example.test", org=org)
+    authz.forget_ended(kind, key)
+    assert _decision_keys() == []
+
+
+async def test_an_sso_link_across_two_orgs_drops_both_and_leaves_a_third(people, monkeypatch):
+    """A link verifies an email in every org it names, so each of their decisions goes."""
+    import contextlib
+
+    from server.auth import sso_links
+    from server.core import grant_cache
+
+    people.provision("alice@example.test")
+    for org in ("org-a", "org-b", "org-c"):
+        assert not await scim.refuses_subject("alice@example.test", org=org)
+    seen: list[set[str]] = []
+
+    class _Links:
+        async def query_one(self, *_a, **_k) -> dict:
+            return {"v": 1}
+
+        async def insert(self, *_a, **_k) -> None:
+            seen.append({str(k[3]) for k in _decision_keys()})
+
+    @contextlib.asynccontextmanager
+    async def _announced(*_a, **_k):
+        yield
+
+    monkeypatch.setattr(grant_cache, "announced", _announced)
+    accounts = [("org-a", "ns"), ("org-b", "ns")]
+    await sso_links._write("alice@example.test", accounts, "admin", linked=1, ch=_Links())
+    assert seen == [{"org-c"}]
+
+
+def _decision_keys() -> list[tuple]:
+    return [k for k in authz._ENDED._items if k[0] == "scim_people"]
+
+
 async def test_standalone_read_failure_retains_the_sign_in_exception(people, monkeypatch):
     monkeypatch.setattr(settings, "cell", "")
     people.unavailable = True
     with pytest.raises(login.SignInUnavailable):
         await scim.refuses_subject("alice@example.test", org="acme")
+
+
+@pytest.mark.parametrize("answer", ["refused", "provisioned", "unreadable"])
+async def test_an_admin_route_reads_the_scim_decision_in_the_org_it_acts_in(
+    people, monkeypatch, answer
+):
+    """A platform admin whose subject is not an email, unlinking in another org, passes the
+    real SCIM decision there only with a verified account SCIM provisions: refused, it gets
+    a 403 before the cell is checked or anything is unlinked, and an unreadable decision
+    is a retryable 503."""
+    from unittest.mock import AsyncMock
+
+    from fastapi import HTTPException
+
+    from server.auth import tenancy
+    from server.core.errors import BackendUnavailableError
+    from server.identity.app import account_admin
+    from server.identity.app import admin_account_routes as routes
+    from server.operations.base import Role
+    from tests.unit.principals import principal
+
+    people.accounts.append(("beta", "ops", "ops@example.test", answer != "refused"))
+    people.provision("ops@example.test")
+    people.unavailable = answer == "unreadable"
+    held = AsyncMock()
+    monkeypatch.setattr(tenancy, "ensure_held", held)
+    unlinked = AsyncMock(return_value=[])
+    monkeypatch.setattr(account_admin, "unlink", unlinked)
+    admin = principal(Role.PLATFORM_ADMIN, org="acme", subject="ops", service_account=False)
+    call = routes.sso_unlink(routes.EmailInput(email="lee@example.test", org="beta"), admin)
+    if answer == "provisioned":
+        assert await call == {"unlinked": []}
+    elif answer == "refused":
+        with pytest.raises(HTTPException) as e:
+            await call
+        assert e.value.status_code == 403
+        assert "the subject this token acts for is refused there" in e.value.detail["message"]
+    else:
+        with pytest.raises(BackendUnavailableError, match="SCIM provisioning cannot be checked"):
+            await call
+    assert held.await_count == unlinked.await_count == int(answer == "provisioned")

@@ -13,6 +13,9 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from server.core.past_time import Coverage
+from server.memory.api.models_identity import IdentityEntry, OmitsEmptyIdentity
+
 _MAX_LIMIT = 500
 _DEFAULT_LIMIT = 50
 
@@ -25,37 +28,42 @@ _DEFAULT_LIMIT = 50
 class FactsListInput(BaseModel):
     org: str
     namespace: str
-    # Only triples with this subject, canonicalised like a write (or as given, lowered);
-    # subject/object/relation AND together, and unfiltered returns top triples by co_occur.
+    # Only triples with this subject, in any spelling a stored node can have for it
+    # (`repo` for `repos`); subject/object/relation AND together, and unfiltered returns
+    # top triples by co_occur.
     subject: str | None = None
-    # Only triples with this object, canonicalised like a write (or as given, lowered);
-    # ignored when `entity` is set.
+    # Only triples with this object, in any spelling of it, as `subject`; ignored when
+    # `entity` is set.
     object: str | None = None
     # Only triples with this relation, normalised the way writes store it (`works_at` ->
     # `work_at`).
     relation: str | None = None
-    # Triples with this subject or object, canonicalised like a write (or as given,
-    # lowered). Wins over subject/object when both are passed.
+    # Triples with this subject or object, in any spelling of it, as `subject`. Wins over
+    # subject/object when both are passed.
     entity: str | None = None
     # At most this many triples; the server caps it at 500.
     limit: int = Field(default=_DEFAULT_LIMIT, ge=1, le=_MAX_LIMIT)
     # `co_occur` ranks by observation count, then recency; `recency` by `last_seen` first.
     sort_by: Literal["co_occur", "recency"] = "co_occur"
-    # Fan out each triple to source memory_keys — extra CH round-trip, off by default.
+    # Add each triple's `source_keys`: the keys of the memories that state it now, or
+    # with `as_of` of the memories that stated it. Off by default.
     include_sources: bool = False
-    # With the keys, read each source row's status (one more round-trip) and
-    # flag a triple that is open while every row behind it is superseded —
-    # the triple plane lagging a row update (writes close these at write time;
-    # this read shows any that remain).
+    # Add each triple's `sources` (every source key with its row's status, one more
+    # read) and `stale`. Off by default.
     include_source_status: bool = False
     # Drop triples observed fewer than this many times (summed over their rows).
     min_co_occur: int = Field(default=1, ge=1)
-    # Only triples whose (valid_from, valid_to) interval contains this timestamp.
+    # Only triples whose interval holds this time: from `valid_from` up to, not
+    # including, `valid_to`. A triple with a recorded end is served while a memory that
+    # stated it is not deleted, rejected or `high` and the version that stated it is
+    # not redacted; one with no recorded end, while a live memory states it now.
     as_of: datetime | None = None
     # Provenance tiers to keep: any of "extracted", "inferred",
     # "facet". None = every tier. Older rows carry ''
     # and are read as inferred.
-    provenance: list[Literal["extracted", "inferred", "facet"]] | None = None
+    provenance: list[Literal["extracted", "inferred", "facet"]] | None = Field(
+        default=None, fail_fast=True
+    )
 
 
 class FactRow(BaseModel):
@@ -64,29 +72,55 @@ class FactRow(BaseModel):
     object: str
     co_occur: int
     last_seen: datetime
+    # The type of the subject and of the object among the namespace's accepted entity
+    # types: the one the most rows gave it, of at most 256 rows. "" when it has none.
+    subject_type: str = ""
+    object_type: str = ""
     # "extracted" (both endpoints in the carrier text),
     # "inferred", or "facet" (a loom-minted navigation edge); "" when no tier
     # was recorded. The strongest tier among the rows behind this triple.
     provenance: str = ""
-    # Only when include_sources=True; bounded to ~10 keys per triple.
+    # Only when include_sources=True: the keys of the memories behind the triple, at
+    # most 10. A key whose memory no longer states the triple is not listed.
     source_keys: list[str] = Field(default_factory=list)
-    # Only when include_source_status=True: each source key's row status
-    # ("active", "superseded", "duplicate", …) and whether the triple is open
-    # with no active row behind it.
+    # Only when include_source_status=True: each source key with its row's status.
     sources: list[SourceRef] = Field(default_factory=list)
+    # True when the triple is served on its interval alone and none of its `sources` is
+    # live: in a namespace whose memories are not linked to their triples yet, and for
+    # a triple stored only as facet edges.
     stale: bool = False
+    # False when the namespace's identity joins this subject with another stored name
+    # that states a newer value of this single-valued relation: that value is current.
+    current: bool = True
+    # Why `current` is false ("identity: <subject> is the same entity as <name>"); null
+    # when it is true.
+    not_current_reason: str | None = None
 
 
 class SourceRef(BaseModel):
     memory_key: str
+    # The status of the key's row: "active", "conflicted", "superseded", "duplicate",
+    # "deleted" for a deleted memory, or "" when no row was found. A key with several
+    # rows reads as its live one.
     status: str
 
 
-class FactsListOutput(BaseModel):
-    # The matching triples in `sort_by` order. Without `as_of`, only triples still valid now.
+class FactsListOutput(OmitsEmptyIdentity):
+    # The matching triples in `sort_by` order. Without `as_of`, only the triples a live
+    # memory's current value states and whose interval has not ended.
     rows: list[FactRow]
-    # True when more triples matched than `limit`.
+    # True when more triples matched than `limit`, and when a list with no `subject`,
+    # `object`, `entity` or `relation` stopped after testing 50 times `limit`
+    # candidates with fewer than `limit` found: filter by a name for the exact list.
+    # Also true when triples naming a name a person hides filled the page on its third
+    # read, at four times `limit`.
     truncated: bool = False
+    # One entry for each asked name the namespace's identity widened to more stored
+    # names or hides; omitted when there is none.
+    identity: list[IdentityEntry] | None = None
+    # Set when `as_of` was sent: the graph is today's, filtered by that date, and keeps
+    # no history, so the block is at level `today_only` and never complete.
+    coverage: Coverage | None = None
 
 
 # ============================================================
@@ -97,27 +131,40 @@ class FactsListOutput(BaseModel):
 class FactsRelatedInput(BaseModel):
     org: str
     namespace: str
-    # The entity whose neighbours to list, matched as subject or object: as the write path
-    # stores it (canonicalised) or as given, lowered.
+    # The entity whose neighbours to list, matched as subject or object in any spelling a
+    # stored node can have for it: canonicalised like a write, as given lowered, or in the
+    # other number (`repo` for `repos`).
     entity: str
     # At most this many neighbours; the server caps it at 200.
     top_k: int = Field(default=20, ge=1, le=200)
-    # Only edges valid at this time; `None` keeps the edges still valid now.
+    # Only triples whose interval holds this time, as `facts.list` reads `as_of`;
+    # `None` keeps the triples a live memory states now.
     as_of: datetime | None = None
 
 
 class _RelatedEntity(BaseModel):
     entity: str
     co_occur: int
-    # The seed's role relative to this neighbor; "both" when edges run both ways.
+    # The neighbour's side of the entity's relations: `object` where the entity is the
+    # subject, `subject` where it is the object, `both` for a neighbour on both sides.
     role: Literal["subject", "object", "both"]
 
 
-class FactsRelatedOutput(BaseModel):
+class FactsRelatedOutput(OmitsEmptyIdentity):
     # `entity` canonicalised like a write, or "" when it has no canonical form.
     entity: str
-    # Neighbours of `entity` over any relation, by summed `co_occur` descending.
+    # Its type among the namespace's accepted entity types: the one the most rows gave
+    # it, of at most 256 rows. "" when it has none.
+    entity_type: str = ""
+    # Neighbours of `entity` over any relation a live memory states, by summed
+    # `co_occur` descending.
     related: list[_RelatedEntity]
+    # One entry for each asked name the namespace's identity widened to more stored
+    # names or hides; omitted when there is none.
+    identity: list[IdentityEntry] | None = None
+    # Set when `as_of` was sent: the graph is today's, filtered by that date, and keeps
+    # no history, so the block is at level `today_only` and never complete.
+    coverage: Coverage | None = None
 
 
 # ============================================================
@@ -138,7 +185,8 @@ class FactsTraverseInput(BaseModel):
     org: str
     namespace: str
     # Entity to walk from; canonicalised like the write path (articles, possessives,
-    # plurals) before the lookup.
+    # plurals), and walked from every spelling a stored node can have for it (`repo` and
+    # `repos`).
     seed_entity: str
     # How many hops out from the seed to walk (1–4).
     max_hops: int = Field(default=2, ge=1, le=4)
@@ -161,7 +209,8 @@ class FactsTraverseInput(BaseModel):
     # the subject, "in" = seed side is the object). Default off: the
     # co-occurrence walk.
     relations: list[str] = Field(default_factory=list, max_length=20)
-    # True walks every typed edge (see `relations` above); False walks co-occurrence.
+    # True walks every typed edge a live memory states (see `relations` above); False
+    # walks co-occurrence.
     labeled: bool = False
     # Hub-expansion policy. A reached entity whose total
     # co-occurrence degree (loom.entity_degree) is at or above this value is
@@ -192,7 +241,11 @@ class FactsTraverseInput(BaseModel):
 
 
 class _TraversalNode(BaseModel):
+    # The node's name: the display name of its cluster in the namespace's identity.
     entity: str
+    # The stored names of the cluster the walk reached for this node, in the order it
+    # reached them.
+    spellings: list[str] = Field(default_factory=list)
     hop: int
     cumulative_weight: float
     via_co_occur: int  # the strongest edge that brought this node in
@@ -217,14 +270,15 @@ class _TraversalNode(BaseModel):
     # Community of the node in the latest entity_communities pass; None when the worker
     # has not run or the entity is unclustered.
     community_id: int | None = None
-    # The chain that reached this node, seed first, this entity last;
-    # hop == len(path) - 1. Lets a reader draw the walk
-    # as a tree instead of a star, and lets an agent cite the route.
+    # The chain of nodes that reached this node, each named by its `entity`, this one
+    # last. It starts at the stored name of the seed its first edge is stored on, which
+    # may not be `seed`; hop == len(path) - 1. Lets a reader draw the walk as a tree
+    # instead of a star, and lets an agent cite the route.
     path: list[str] = Field(default_factory=list)
 
 
-class FactsTraverseOutput(BaseModel):
-    seed: str  # the entity actually walked from (canonicalised; see handler)
+class FactsTraverseOutput(OmitsEmptyIdentity):
+    seed: str  # the first name of the seed's cluster with an edge, else its canonical form
     # Community of the seed in the latest community pass; `None` when unclustered.
     seed_community_id: int | None = None
     nodes: list[_TraversalNode]  # ordered by hop ASC, then cumulative_weight DESC
@@ -234,6 +288,12 @@ class FactsTraverseOutput(BaseModel):
     # in the order the walk met them; empty when the policy is off or no
     # node crossed the threshold.
     hubs: list[str] = Field(default_factory=list)
+    # One entry for each asked name the namespace's identity widened to more stored
+    # names or hides; omitted when there is none.
+    identity: list[IdentityEntry] | None = None
+    # Set when `as_of` was sent: the graph is today's, filtered by that date, and keeps
+    # no history, so the block is at level `today_only` and never complete.
+    coverage: Coverage | None = None
 
 
 # ============================================================
@@ -250,7 +310,8 @@ class FactsPathInput(BaseModel):
 
     org: str
     namespace: str
-    # One end of the path; canonicalised like the write path before the search.
+    # One end of the path; canonicalised like the write path, and searched from every
+    # spelling a stored node can have for it (`repo` and `repos`).
     entity_a: str = Field(min_length=1, max_length=500)
     # The other end; canonicalised the same way.
     entity_b: str = Field(min_length=1, max_length=500)
@@ -281,13 +342,15 @@ class _PathEdge(BaseModel):
     valid_to: datetime | None = None
 
 
-class FactsPathOutput(BaseModel):
+class FactsPathOutput(OmitsEmptyIdentity):
     entity_a: str  # canonical form searched
     # Canonical form searched for the other end.
     entity_b: str
     # True when a path within `max_hops` exists; also True when both ends canonicalise alike.
     found: bool
-    path: list[str]  # entity_a ... entity_b when found; [] otherwise
+    # The nodes from entity_a to entity_b when found, each by its cluster's display name;
+    # [] otherwise. `edges` hold the stored names.
+    path: list[str]
     edges: list[_PathEdge]  # len(path) - 1 when found
     hops: int  # len(edges) when found; hops explored when not
     # True when the answer may be incomplete: the hop budget ran out with
@@ -295,6 +358,12 @@ class FactsPathOutput(BaseModel):
     # the way. False + not found = the two entities are not connected
     # within `max_hops` on qualifying edges.
     truncated: bool
+    # One entry for each asked name the namespace's identity widened to more stored
+    # names or hides; omitted when there is none.
+    identity: list[IdentityEntry] | None = None
+    # Set when `as_of` was sent: the graph is today's, filtered by that date, and keeps
+    # no history, so the block is at level `today_only` and never complete.
+    coverage: Coverage | None = None
 
 
 # ============================================================

@@ -1,9 +1,11 @@
 # Haystack document store and retriever
 
-The optional Haystack 3.5 adapter implements its document-store protocol and a native
-retrieval component through the synchronous Loom SDK. The core SDK and server do not
-depend on the framework. Each HTTP call has an SDK-managed client lifetime; the
-adapter leaves no server, local database, cache or persistent background process.
+The optional Haystack adapter (`haystack-ai>=3.5,<4`) implements the document-store
+protocol and a native retrieval component through the synchronous Loom SDK. It needs
+a running Loom server whose indexing and search providers are configured; those
+providers may cost money. The core SDK and server do not depend on the framework.
+Each HTTP call has an SDK-managed client lifetime; the adapter leaves no server,
+local database, cache or persistent background process.
 
 ## Invariants
 
@@ -15,12 +17,15 @@ text is indexed as document content, or the id when no text exists. Loom's
 normal document write, provenance, namespace-grant, versioning and erasure paths apply
 to every write and deletion. Documents are namespace-shared rather than user-private.
 
-Counting and filtering hydrate the whole store through cursor pages. Native filter
-helpers apply comparisons and Boolean logic. Retrieval searches up to 100 chunks with
-explicit namespace, tag and URI boundaries, hydrates full documents and deduplicates
-by source URI, preserving each document's best-ranked hit. These operations have no
-cross-request snapshot. Concurrent writes can return a conflict from Loom. Duplicate
-checks and multi-document operations are not transactions.
+`count_documents` and `filter_documents` hydrate the whole store through cursor pages
+of `knowledge.list`, then download each document. Native filter helpers apply
+comparisons and Boolean logic. Retrieval requests 100 chunks, the `knowledge.search`
+maximum (`MAX_SEARCH_TOP_K` in `server/knowledge/domain/documents.py`), with explicit
+namespace, tag and URI boundaries, hydrates full documents and deduplicates by source
+URI, preserving each document's best-ranked hit. A query can return fewer than `top_k`
+documents when chunks repeat. These operations have no cross-request snapshot.
+Concurrent writes can return a conflict from Loom. Duplicate checks and
+multi-document operations are not transactions.
 
 Serialized connections carry Haystack environment-variable Secret references; raw
 Secret tokens refuse serialization. Explicit endpoint URLs reject embedded secrets.

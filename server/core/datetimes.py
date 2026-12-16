@@ -67,6 +67,18 @@ def parse_iso_dt(raw: object) -> datetime | None:
     return None
 
 
+def ago(seconds: int) -> str:
+    """How long ago, for a line a reader skims: "just now", "12 min ago", "3 h ago",
+    "5 d ago"."""
+    if seconds < 90:
+        return "just now"
+    if seconds < 5400:
+        return f"{seconds // 60} min ago"
+    if seconds < 172_800:
+        return f"{seconds // 3600} h ago"
+    return f"{seconds // 86_400} d ago"
+
+
 # The tz-aware epoch: the "never" value of lease and watermark columns.
 UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
@@ -84,6 +96,13 @@ def naive_utc_now() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
 
 
+def naive_utc_now_ms() -> datetime:
+    """`naive_utc_now()` truncated to whole milliseconds, what a DateTime64(3) column
+    keeps, so a write answers the time a read of its row returns."""
+    now = naive_utc_now()
+    return now.replace(microsecond=now.microsecond // 1000 * 1000)
+
+
 def naive_utc_now_seconds() -> datetime:
     """`naive_utc_now()` truncated to whole seconds (DateTime has no sub-second part)."""
     return datetime.now(UTC).replace(tzinfo=None, microsecond=0)
@@ -99,6 +118,17 @@ def to_naive_utc(dt: datetime | None) -> datetime | None:
     if dt is None:
         return None
     return dt.astimezone(UTC).replace(tzinfo=None) if dt.tzinfo else dt
+
+
+def iso_utc_ms(value: Any) -> str:
+    """A time as an answer carries it: ISO 8601 UTC to the millisecond with a trailing Z,
+    an aware datetime converted and a naive one read as UTC; '' for None, and any other
+    value as its text."""
+    if value is None:
+        return ""
+    if isinstance(value, datetime):
+        return to_naive_utc(value).isoformat(timespec="milliseconds") + "Z"
+    return str(value)
 
 
 def to_naive_utc_second(dt: datetime) -> datetime:

@@ -353,8 +353,8 @@ async def rewrite() -> None:
         if not await store.can_manage_access():
             raise SetupRefused(
                 "LOOM_CH_USER cannot manage access entities, so `loom ch-setup` cannot write "
-                "the analyst user: run `loom ch-setup --apply-analyst-sql` with existing "
-                "access-management credentials"
+                "the analyst user: run `loom ch-setup --apply-analyst-sql` with LOOM_CH_USER "
+                "and LOOM_CH_PASSWORD set to a user with access management"
             )
         if await store.sealed_secrets() is None and not await store.analyst_user_absent():
             raise SetupRefused(_LOST_ROW)
@@ -402,8 +402,10 @@ async def reprobe() -> None:
     global _loaded
     try:
         stored = _opened(await store.sealed_secrets())
-        if stored is not None and stored != _loaded and await _canary_reads(stored):
-            _loaded = stored
+        if stored is not None and stored != _loaded:
+            refused, _ = await _canary_refusal(stored)
+            if not refused:
+                _loaded = stored
         problem, repairable, detail = await _probe()
         manages = await store.can_manage_access()
     except Exception as e:  # noqa: BLE001 — a failed probe is a reported problem
@@ -425,10 +427,26 @@ async def reprobe() -> None:
             _probe_failed(f"checking for row policies {_LOOM_DID_NOT_WRITE} failed", e)
             return
         detail = f"{detail}; the repair or its re-check did not finish: {error_line(e)}"
-    _set_problem(problem, detail.lstrip("; "))
+    fix = ""
+    if problem and repairable and not manages:
+        # The write that repairs it never comes from this server.
+        problem, fix = f"{problem}; {_CANNOT_WRITE}", _ADMIN_WRITES
+    _set_problem(problem, detail.lstrip("; "), fix)
 
 
 _LOOM_DID_NOT_WRITE = "Loom did not write"
+_CANNOT_WRITE = (
+    "LOOM_CH_USER cannot manage access entities, so this server never writes the analyst user"
+)
+_ADMIN_WRITES = (
+    "Give LOOM_CH_USER access management (the bundled ClickHouse's loom user has it): the "
+    "next probe writes the analyst user, and later builds keep it current. Or run "
+    "`loom ch-setup --apply-analyst-sql` in a server's environment with LOOM_CH_USER and "
+    "LOOM_CH_PASSWORD set to a user with access management, now and again after each "
+    "upgrade and each change to the insights.query caps: the probe flags neither an "
+    "older stored version nor changed caps, so an upgrade or a caps change can need it "
+    "with no finding."
+)
 # ClickHouse's own socket timeout and network error: no answer reached it.
 _NETWORK_CODES = frozenset({209, 210})
 
@@ -512,16 +530,29 @@ def start_probe_loop() -> asyncio.Task[None]:
     return asyncio.get_running_loop().create_task(_run(), name="loom-analysis-probe")
 
 
-async def _canary_reads(secrets_: tuple[bytes, str]) -> bool:
-    """Whether a scope signed with this key reads the canary's one row."""
+async def _canary_refusal(secrets_: tuple[bytes, str]) -> tuple[str, str]:
+    """('', '') when a scope signed with this key reads the canary's one row,
+    else why not, for `/v1/health`, and ClickHouse's error line, for the log
+    only. Each cause has its own fix, so none is reported as another."""
     key, password = secrets_
     extra = _scope_extra(boundary.CANARY_ORG, [boundary.CANARY_NAMESPACE], key)
     try:
-        return await store.count_rows(boundary.CANARY_TABLE, password=password, extra=extra) == 1
+        if await store.count_rows(boundary.CANARY_TABLE, password=password, extra=extra) == 1:
+            return "", ""
     except Exception as e:
         if _no_answer(e):
             raise  # no answer about the key
-        return False  # a refused login, a refused or capped read: the key is not in force
+        if error_code(e) == _AUTHENTICATION_FAILED:
+            return (
+                f"ClickHouse refused {boundary.ANALYST_USER}'s login: the user does not exist, "
+                "or its password is not the one this replica holds; a write never changes "
+                "an existing user's password, so drop the user "
+                f"(`DROP USER IF EXISTS {boundary.ANALYST_USER}`) and the next write creates it",
+                error_line(e),
+            )
+        cause, _ = shown_cause(e)
+        return f"the canary read as {boundary.ANALYST_USER} failed with {cause}", error_line(e)
+    return "the analyst's policies do not accept this replica's key", ""
 
 
 def shown_cause(e: BaseException) -> tuple[str, str]:
@@ -571,8 +602,9 @@ async def _probe() -> tuple[str, bool, str]:
             True,
             "",
         )
-    if not await _canary_reads(_loaded):
-        return "the analyst's policies do not accept this replica's key", True, ""
+    canary, detail = await _canary_refusal(_loaded)
+    if canary:
+        return canary, True, detail
     if await store.own_version(_names(), password=_password(), extra={}) > boundary.ENTITY_VERSION:
         # The key canary stays mandatory; the newer build owns its changed catalog and grants.
         return "", False, ""
@@ -703,6 +735,11 @@ async def handle_insights_query(input: InsightsQueryInput) -> InsightsQueryOutpu
         raise ValidationError("the empty org and namespace are reserved for the analysis probe")
     if "," in input.namespace:
         raise ValidationError("a namespace name cannot hold a comma")
+    if not settings.ch_users_per_statement():
+        raise AnalysisUnavailableError(
+            "insights.query runs each statement as the analyst ClickHouse user, which chDB "
+            "(Loom Lite) cannot do: it needs the full server"
+        )
     if _ready is None:
         raise OverloadedError(
             "insights.query has no probe answer on this replica yet, or its last probe got "

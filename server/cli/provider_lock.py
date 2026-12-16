@@ -20,14 +20,15 @@ _REFUSED = {
 
 
 def _cmd_clear(args: argparse.Namespace) -> int:
-    from server.core.schema.migrate import client
+    from server.cli._ch import run_control_connected, writes
     from server.insights.store.provider_lock import clear_holder
 
-    ch = client(connect_timeout_s=5)
-    try:
-        outcome = clear_holder(ch, args.holder)
-    finally:
-        ch.close()
+    async def _clear(_ch: Any) -> str:
+        return await clear_holder(args.holder)
+
+    outcome = run_control_connected(
+        _clear, org_free=writes("frees the deployment's provider configuration lock")
+    )
     if outcome != "cleared":
         print(f"  ✗ not cleared: {_REFUSED[outcome].format(holder=args.holder)}", file=sys.stderr)
         return 1
@@ -46,7 +47,7 @@ def register_provider_lock_cli(sub: Any) -> None:
     c.add_argument(
         "--holder",
         required=True,
-        help="The holder the lock names (`holder` in loom._migration_lock, "
-        "name = 'provider_configuration')",
+        help="The holder the lock names (lease `provider_configuration`, as the boot or "
+        "`loom migrate` that waits on it prints)",
     )
     c.set_defaults(func=_cmd_clear)

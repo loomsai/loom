@@ -1,0 +1,858 @@
+# promtool tests for rules/code-tiers.rules.yaml, run by `make check-alerts` against the
+# rendered rules (scripts/gates/alerts_promtool.py). Each case feeds the series the gauges
+# export and names the alerts it must fire, with the count each summary carries; every
+# other alert stays quiet. Each series step is 60m, so a 15m or 30m `for` has run by 80m.
+rule_files:
+  - alerts.rules.yaml
+evaluation_interval: 1m
+tests:
+  - name: 50 of 60 clang entries failing operator-side across 10 orgs
+    interval: 1m
+    input_series:
+      - series: loom_code_tiers_failing{job="loom/loom.loom",instance="web-1",tier="clang",kind="disk",owner="operator",severity="warn"}
+        values: 50x120
+      - series: loom_code_tier_entries{job="loom/loom.loom",instance="web-1",tier="clang"}
+        values: 60x120
+      - series: loom_code_tier_orgs{job="loom/loom.loom",instance="web-1",tier="clang"}
+        values: 10x120
+      - series: loom_code_tiers_failing_orgs{job="loom/loom.loom",instance="web-1",tier="clang"}
+        values: 10x120
+      - series: loom_code_tier_entries{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: 5000x120
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              tier: clang
+            exp_annotations:
+              summary: 50 entries are failing the clang code-index tier for operator-side or shared causes
+              description: Failing entries across several orgs point at a host, the egress path, a git proxy credential or an indexer image. The code plane dashboard's failing-tiers tile splits them by kind and owner; /v1/health (code_tier_failing) and code.repos tier_health give each entry's fix.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomcodetiersfailing
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingRose
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingFarBehind
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersBehind
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTierLagsUnmeasured
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomMemoryCodeLinksBehindRose
+        exp_alerts: []
+  - name: two replicas exporting the same count read as that count
+    interval: 1m
+    input_series:
+      - series: loom_code_tiers_failing{job="loom/loom.loom",instance="web-1",tier="clang",kind="disk",owner="operator",severity="warn"}
+        values: 50x120
+      - series: loom_code_tiers_failing{job="loom/loom.loom",instance="web-2",tier="clang",kind="disk",owner="operator",severity="warn"}
+        values: 50x120
+      - series: loom_code_tier_entries{job="loom/loom.loom",instance="web-1",tier="clang"}
+        values: 60x120
+      - series: loom_code_tier_orgs{job="loom/loom.loom",instance="web-1",tier="clang"}
+        values: 10x120
+      - series: loom_code_tiers_failing_orgs{job="loom/loom.loom",instance="web-1",tier="clang"}
+        values: 10x120
+      - series: loom_code_tier_entries{job="loom/loom.loom",instance="web-2",tier="clang"}
+        values: 60x120
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              tier: clang
+            exp_annotations:
+              summary: 50 entries are failing the clang code-index tier for operator-side or shared causes
+              description: Failing entries across several orgs point at a host, the egress path, a git proxy credential or an indexer image. The code plane dashboard's failing-tiers tile splits them by kind and owner; /v1/health (code_tier_failing) and code.repos tier_health give each entry's fix.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomcodetiersfailing
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingRose
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingFarBehind
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersBehind
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTierLagsUnmeasured
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomMemoryCodeLinksBehindRose
+        exp_alerts: []
+  - name: 3 first failures among 5,000 healthy entries
+    interval: 1m
+    input_series:
+      - series: loom_code_tiers_failing{job="loom/loom.loom",instance="web-1",tier="clang",kind="network",owner="shared",severity="warn"}
+        values: 3x120
+      - series: loom_code_tier_entries{job="loom/loom.loom",instance="web-1",tier="clang"}
+        values: 5000x120
+      - series: loom_code_tier_orgs{job="loom/loom.loom",instance="web-1",tier="clang"}
+        values: 400x120
+      - series: loom_code_tiers_failing_orgs{job="loom/loom.loom",instance="web-1",tier="clang"}
+        values: 3x120
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailing
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingRose
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingFarBehind
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersBehind
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTierLagsUnmeasured
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomMemoryCodeLinksBehindRose
+        exp_alerts: []
+  - name: 50 tenant-owned failures
+    interval: 1m
+    input_series:
+      - series: loom_code_tiers_failing{job="loom/loom.loom",instance="web-1",tier="clang",kind="cmake",owner="tenant",severity="warn"}
+        values: 50x120
+      - series: loom_code_tier_entries{job="loom/loom.loom",instance="web-1",tier="clang"}
+        values: 60x120
+      - series: loom_code_tier_orgs{job="loom/loom.loom",instance="web-1",tier="clang"}
+        values: 10x120
+      - series: loom_code_tiers_failing_orgs{job="loom/loom.loom",instance="web-1",tier="clang"}
+        values: "0x120"
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailing
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingRose
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingFarBehind
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersBehind
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTierLagsUnmeasured
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomMemoryCodeLinksBehindRose
+        exp_alerts: []
+  - name: 300 network failures in one org of 400
+    interval: 1m
+    input_series:
+      - series: loom_code_tiers_failing{job="loom/loom.loom",instance="web-1",tier="clang",kind="network",owner="shared",severity="warn"}
+        values: 0x60 300x60
+      - series: loom_code_tier_entries{job="loom/loom.loom",instance="web-1",tier="clang"}
+        values: 5000x120
+      - series: loom_code_tier_orgs{job="loom/loom.loom",instance="web-1",tier="clang"}
+        values: 400x120
+      - series: loom_code_tiers_failing_orgs{job="loom/loom.loom",instance="web-1",tier="clang"}
+        values: 0x60 1x60
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailing
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingRose
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingFarBehind
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersBehind
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTierLagsUnmeasured
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomMemoryCodeLinksBehindRose
+        exp_alerts: []
+  - name: the same 300 across 40 orgs
+    interval: 1m
+    input_series:
+      - series: loom_code_tiers_failing{job="loom/loom.loom",instance="web-1",tier="clang",kind="network",owner="shared",severity="warn"}
+        values: 0x60 300x60
+      - series: loom_code_tier_entries{job="loom/loom.loom",instance="web-1",tier="clang"}
+        values: 5000x120
+      - series: loom_code_tier_orgs{job="loom/loom.loom",instance="web-1",tier="clang"}
+        values: 400x120
+      - series: loom_code_tiers_failing_orgs{job="loom/loom.loom",instance="web-1",tier="clang"}
+        values: 0x60 40x60
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              tier: clang
+            exp_annotations:
+              summary: 300 entries are failing the clang code-index tier for operator-side or shared causes
+              description: Failing entries across several orgs point at a host, the egress path, a git proxy credential or an indexer image. The code plane dashboard's failing-tiers tile splits them by kind and owner; /v1/health (code_tier_failing) and code.repos tier_health give each entry's fix.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomcodetiersfailing
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingRose
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              tier: clang
+            exp_annotations:
+              summary: 300 more entries are failing the clang code-index tier than an hour ago
+              description: A correlated new failure across orgs. The code plane dashboard's failing-tiers tile splits them by kind and owner; /v1/health (code_tier_failing) and code.repos tier_health give each entry's fix.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomcodetiersfailingrose
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingFarBehind
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersBehind
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTierLagsUnmeasured
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomMemoryCodeLinksBehindRose
+        exp_alerts: []
+  - name: a one-org deployment with 10 of 50 entries failing operator-side
+    interval: 1m
+    input_series:
+      - series: loom_code_tiers_failing{job="loom/loom.loom",instance="web-1",tier="clang",kind="egress",owner="operator",severity="warn"}
+        values: 10x120
+      - series: loom_code_tier_entries{job="loom/loom.loom",instance="web-1",tier="clang"}
+        values: 50x120
+      - series: loom_code_tier_orgs{job="loom/loom.loom",instance="web-1",tier="clang"}
+        values: 1x120
+      - series: loom_code_tiers_failing_orgs{job="loom/loom.loom",instance="web-1",tier="clang"}
+        values: 1x120
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              tier: clang
+            exp_annotations:
+              summary: 10 entries are failing the clang code-index tier for operator-side or shared causes
+              description: Failing entries across several orgs point at a host, the egress path, a git proxy credential or an indexer image. The code plane dashboard's failing-tiers tile splits them by kind and owner; /v1/health (code_tier_failing) and code.repos tier_health give each entry's fix.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomcodetiersfailing
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingRose
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingFarBehind
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersBehind
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTierLagsUnmeasured
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomMemoryCodeLinksBehindRose
+        exp_alerts: []
+  - name: a rise of one in a 5,000-entry tier
+    interval: 1m
+    input_series:
+      - series: loom_code_tiers_failing{job="loom/loom.loom",instance="web-1",tier="clang",kind="timeout",owner="shared",severity="warn"}
+        values: 120x60 121x60
+      - series: loom_code_tier_entries{job="loom/loom.loom",instance="web-1",tier="clang"}
+        values: 5000x120
+      - series: loom_code_tier_orgs{job="loom/loom.loom",instance="web-1",tier="clang"}
+        values: 400x120
+      - series: loom_code_tiers_failing_orgs{job="loom/loom.loom",instance="web-1",tier="clang"}
+        values: 5x120
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailing
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingRose
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingFarBehind
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersBehind
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTierLagsUnmeasured
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomMemoryCodeLinksBehindRose
+        exp_alerts: []
+  - name: a rise from 20 to 130 across 5 orgs
+    interval: 1m
+    input_series:
+      - series: loom_code_tiers_failing{job="loom/loom.loom",instance="web-1",tier="clang",kind="timeout",owner="shared",severity="warn"}
+        values: 20x60 130x60
+      - series: loom_code_tier_entries{job="loom/loom.loom",instance="web-1",tier="clang"}
+        values: 5000x120
+      - series: loom_code_tier_orgs{job="loom/loom.loom",instance="web-1",tier="clang"}
+        values: 400x120
+      - series: loom_code_tiers_failing_orgs{job="loom/loom.loom",instance="web-1",tier="clang"}
+        values: 5x120
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailing
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingRose
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              tier: clang
+            exp_annotations:
+              summary: 110 more entries are failing the clang code-index tier than an hour ago
+              description: A correlated new failure across orgs. The code plane dashboard's failing-tiers tile splits them by kind and owner; /v1/health (code_tier_failing) and code.repos tier_health give each entry's fix.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomcodetiersfailingrose
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingFarBehind
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersBehind
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTierLagsUnmeasured
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomMemoryCodeLinksBehindRose
+        exp_alerts: []
+  - name: a rise from a tier that exported only zeros
+    interval: 1m
+    input_series:
+      - series: loom_code_tiers_failing{job="loom/loom.loom",instance="web-1",tier="clang",kind="harness",owner="shared",severity="warn"}
+        values: 0x60 130x60
+      - series: loom_code_tiers_failing{job="loom/loom.loom",instance="web-1",tier="clang",kind="disk",owner="operator",severity="warn"}
+        values: "0x120"
+      - series: loom_code_tier_entries{job="loom/loom.loom",instance="web-1",tier="clang"}
+        values: 5000x120
+      - series: loom_code_tier_orgs{job="loom/loom.loom",instance="web-1",tier="clang"}
+        values: 400x120
+      - series: loom_code_tiers_failing_orgs{job="loom/loom.loom",instance="web-1",tier="clang"}
+        values: 0x60 5x60
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailing
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingRose
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              tier: clang
+            exp_annotations:
+              summary: 130 more entries are failing the clang code-index tier than an hour ago
+              description: A correlated new failure across orgs. The code plane dashboard's failing-tiers tile splits them by kind and owner; /v1/health (code_tier_failing) and code.repos tier_health give each entry's fix.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomcodetiersfailingrose
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingFarBehind
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersBehind
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTierLagsUnmeasured
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomMemoryCodeLinksBehindRose
+        exp_alerts: []
+  - name: one entry far behind
+    interval: 1m
+    input_series:
+      - series: loom_code_tiers_failing{job="loom/loom.loom",instance="web-1",tier="clang",kind="disk",owner="operator",severity="error"}
+        values: 1x120
+      - series: loom_code_tier_entries{job="loom/loom.loom",instance="web-1",tier="clang"}
+        values: 5000x120
+      - series: loom_code_tier_orgs{job="loom/loom.loom",instance="web-1",tier="clang"}
+        values: 400x120
+      - series: loom_code_tiers_failing_orgs{job="loom/loom.loom",instance="web-1",tier="clang"}
+        values: 1x120
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailing
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingRose
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingFarBehind
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersBehind
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTierLagsUnmeasured
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomMemoryCodeLinksBehindRose
+        exp_alerts: []
+  - name: 100 entries far behind across 5 orgs
+    interval: 1m
+    input_series:
+      - series: loom_code_tiers_failing{job="loom/loom.loom",instance="web-1",tier="clang",kind="disk",owner="operator",severity="error"}
+        values: 100x120
+      - series: loom_code_tier_entries{job="loom/loom.loom",instance="web-1",tier="clang"}
+        values: 5000x120
+      - series: loom_code_tier_orgs{job="loom/loom.loom",instance="web-1",tier="clang"}
+        values: 400x120
+      - series: loom_code_tiers_failing_orgs{job="loom/loom.loom",instance="web-1",tier="clang"}
+        values: 5x120
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailing
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingRose
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingFarBehind
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: loom/loom.loom
+              tier: clang
+            exp_annotations:
+              summary: 100 entries failing the clang code-index tier are far behind their branch
+              description: Each is failing and at least LOOM_CODE_TIER_FAILING_ERROR_LAG_COMMITS behind the fetched tip, so what the tier answers is far from the branch. The code plane dashboard's failing-tiers tile splits them by kind and owner; /v1/health (code_tier_failing) and code.repos tier_health give each entry's fix.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomcodetiersfailingfarbehind
+      - eval_time: 80m
+        alertname: LoomCodeTiersBehind
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTierLagsUnmeasured
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomMemoryCodeLinksBehindRose
+        exp_alerts: []
+  - name: 400 of 5,000 measured entries behind
+    interval: 1m
+    input_series:
+      - series: loom_code_tier_entries{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: 5000x120
+      - series: loom_code_tier_orgs{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: 400x120
+      - series: loom_code_tiers_behind{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: 400x120
+      - series: loom_code_tiers_measured{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: 5000x120
+      - series: loom_code_tiers_unmeasured{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: "0x120"
+      - series: loom_code_tiers_behind_orgs{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: 40x120
+      - series: loom_code_tiers_unmeasured_orgs{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: "0x120"
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailing
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingRose
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingFarBehind
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersBehind
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              tier: ingest
+            exp_annotations:
+              summary: 400 entries are more than LOOM_CODE_STALE_AFTER_COMMITS behind on the ingest code-index tier
+              description: "The tier is not keeping up with the branches it follows, with no failure recorded: a worker that stopped or falls behind its entries. code.status gives one entry's lag."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomcodetiersbehind
+      - eval_time: 80m
+        alertname: LoomCodeTierLagsUnmeasured
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomMemoryCodeLinksBehindRose
+        exp_alerts: []
+  - name: 3 entries behind
+    interval: 1m
+    input_series:
+      - series: loom_code_tier_entries{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: 5000x120
+      - series: loom_code_tier_orgs{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: 400x120
+      - series: loom_code_tiers_behind{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: 3x120
+      - series: loom_code_tiers_measured{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: 5000x120
+      - series: loom_code_tiers_unmeasured{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: "0x120"
+      - series: loom_code_tiers_behind_orgs{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: 3x120
+      - series: loom_code_tiers_unmeasured_orgs{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: "0x120"
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailing
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingRose
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingFarBehind
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersBehind
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTierLagsUnmeasured
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomMemoryCodeLinksBehindRose
+        exp_alerts: []
+  - name: 400 of 5,000 entries with no known lag
+    interval: 1m
+    input_series:
+      - series: loom_code_tier_entries{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: 5000x120
+      - series: loom_code_tier_orgs{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: 400x120
+      - series: loom_code_tiers_behind{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: "0x120"
+      - series: loom_code_tiers_measured{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: 4600x120
+      - series: loom_code_tiers_unmeasured{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: 400x120
+      - series: loom_code_tiers_behind_orgs{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: "0x120"
+      - series: loom_code_tiers_unmeasured_orgs{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: 40x120
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailing
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingRose
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingFarBehind
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersBehind
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTierLagsUnmeasured
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              tier: ingest
+            exp_annotations:
+              summary: 400 entries running the ingest code-index tier have no known lag
+              description: "The ingest pass has not fetched them within two of its passes: it falls behind its entries, their fetches fail, or nothing runs it. Check the code_ingest worker in /v1/admin/workers.status."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomcodetierlagsunmeasured
+      - eval_time: 80m
+        alertname: LoomMemoryCodeLinksBehindRose
+        exp_alerts: []
+  - name: no entry measured
+    interval: 1m
+    input_series:
+      - series: loom_code_tier_entries{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: 5000x120
+      - series: loom_code_tier_orgs{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: 400x120
+      - series: loom_code_tiers_behind{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: "0x120"
+      - series: loom_code_tiers_measured{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: "0x120"
+      - series: loom_code_tiers_unmeasured{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: 5000x120
+      - series: loom_code_tiers_behind_orgs{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: "0x120"
+      - series: loom_code_tiers_unmeasured_orgs{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: 400x120
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailing
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingRose
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingFarBehind
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersBehind
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTierLagsUnmeasured
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              tier: ingest
+            exp_annotations:
+              summary: 5000 entries running the ingest code-index tier have no known lag
+              description: "The ingest pass has not fetched them within two of its passes: it falls behind its entries, their fetches fail, or nothing runs it. Check the code_ingest worker in /v1/admin/workers.status."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomcodetierlagsunmeasured
+      - eval_time: 80m
+        alertname: LoomMemoryCodeLinksBehindRose
+        exp_alerts: []
+  - name: 3 entries with no known lag
+    interval: 1m
+    input_series:
+      - series: loom_code_tier_entries{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: 5000x120
+      - series: loom_code_tier_orgs{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: 400x120
+      - series: loom_code_tiers_behind{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: "0x120"
+      - series: loom_code_tiers_measured{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: 4997x120
+      - series: loom_code_tiers_unmeasured{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: 3x120
+      - series: loom_code_tiers_behind_orgs{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: "0x120"
+      - series: loom_code_tiers_unmeasured_orgs{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: 3x120
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailing
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingRose
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingFarBehind
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersBehind
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTierLagsUnmeasured
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomMemoryCodeLinksBehindRose
+        exp_alerts: []
+  - name: memory links of 120 of 5,000 repositories newly behind
+    interval: 1m
+    input_series:
+      - series: loom_memory_code_link_repos_behind{job="loom/loom.loom",instance="web-1"}
+        values: 0x60 120x60
+      - series: loom_memory_code_link_repos{job="loom/loom.loom",instance="web-1"}
+        values: 5000x120
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailing
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingRose
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingFarBehind
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersBehind
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTierLagsUnmeasured
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomMemoryCodeLinksBehindRose
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+            exp_annotations:
+              summary: 120 more repositories' memory links trail their indexed head than an hour ago
+              description: The memory link pass is failing, cut or skipped, so memories keep the link states of older commits. /v1/health (memory_links_behind) names the cause.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loommemorycodelinksbehindrose
+  - name: memory links of one repository newly behind
+    interval: 1m
+    input_series:
+      - series: loom_memory_code_link_repos_behind{job="loom/loom.loom",instance="web-1"}
+        values: 0x60 1x60
+      - series: loom_memory_code_link_repos{job="loom/loom.loom",instance="web-1"}
+        values: 5000x120
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailing
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingRose
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersFailingFarBehind
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTiersBehind
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomCodeTierLagsUnmeasured
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomMemoryCodeLinksBehindRose
+        exp_alerts: []
+  - name: 40 of 500 indexed entries drifting for three hours, read by two replicas
+    interval: 1m
+    input_series:
+      - series: loom_code_entries_with_stale_files{job="loom/loom.loom",instance="web-1"}
+        values: 40x300
+      - series: loom_code_entries_with_stale_files{job="loom/loom.loom",instance="web-2"}
+        values: 40x300
+      - series: loom_code_tier_entries{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: 500x300
+    alert_rule_test:
+      - eval_time: 150m
+        alertname: LoomCodeContentDrift
+        exp_alerts: []
+      - eval_time: 240m
+        alertname: LoomCodeContentDrift
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+            exp_annotations:
+              summary: 40 code-index entries have more stale paths than a reconcile pass heals
+              description: "Content drifts faster than the hourly reconcile repairs it, or the heal fails, so positional answers (code.symbol lines, code.enclosing) are wrong for those files. The code plane dashboard's stale-files tile tracks it; loom code reconcile lists an entry's stale paths."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomcodecontentdrift
+  - name: drift under the floor of entries fires nothing
+    interval: 1m
+    input_series:
+      - series: loom_code_entries_with_stale_files{job="loom/loom.loom",instance="web-1"}
+        values: 4x300
+      - series: loom_code_tier_entries{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: 10x300
+    alert_rule_test:
+      - eval_time: 240m
+        alertname: LoomCodeContentDrift
+        exp_alerts: []
+  - name: drift under the share of the indexed entries fires nothing
+    interval: 1m
+    input_series:
+      - series: loom_code_entries_with_stale_files{job="loom/loom.loom",instance="web-1"}
+        values: 20x300
+      - series: loom_code_tier_entries{job="loom/loom.loom",instance="web-1",tier="ingest"}
+        values: 1000x300
+    alert_rule_test:
+      - eval_time: 240m
+        alertname: LoomCodeContentDrift
+        exp_alerts: []
+  - name: one workers pod's active clang sweep past 3.5 hours for a working day
+    interval: 1m
+    input_series:
+      - series: loom_code_tier_sweep_seconds{job="loom/loom.loom",instance="workers-0:12",tier="clang",scope="active"}
+        values: 13000x600
+      - series: loom_code_tier_sweep_seconds{job="loom/loom.loom",instance="workers-1:12",tier="clang",scope="active"}
+        values: 5000x600
+      - series: loom_code_tier_sweep_seconds{job="loom/loom.loom",instance="workers-1:12",tier="go",scope="active"}
+        values: 600x600
+    alert_rule_test:
+      - eval_time: 7h
+        alertname: LoomCodeTierSweepHigh
+        exp_alerts: []
+      - eval_time: 9h
+        alertname: LoomCodeTierSweepHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              tier: clang
+            exp_annotations:
+              summary: One sweep of the clang code-index tier takes 13000 s on a workers pod
+              description: "The entries that ran in the last 7 days wait that long between runs of the tier. In Postgres mode, add workers pods (workers.replicaCount): each runs the entries it owns."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomcodetiersweephigh
+  - name: a long sweep of entries that no longer run fires nothing
+    interval: 1m
+    input_series:
+      - series: loom_code_tier_sweep_seconds{job="loom/loom.loom",instance="workers-0:12",tier="clang",scope="all"}
+        values: 20000x600
+      - series: loom_code_tier_sweep_seconds{job="loom/loom.loom",instance="workers-0:12",tier="clang",scope="active"}
+        values: 12000x600
+    alert_rule_test:
+      - eval_time: 9h
+        alertname: LoomCodeTierSweepHigh
+        exp_alerts: []
+  - name: a workers pod whose mirrors and the most one peer hands it pass 80% of its disk
+    interval: 1m
+    input_series:
+      - series: loom_code_mirror_bytes{job="loom/loom.loom",instance="workers-0:12",heir="all"}
+        values: 60x60
+      - series: loom_code_mirror_bytes{job="loom/loom.loom",instance="workers-0:12",heir="workers-1"}
+        values: 30x60
+      - series: loom_code_mirror_bytes{job="loom/loom.loom",instance="workers-0:12",heir="workers-2"}
+        values: 30x60
+      - series: loom_code_mirror_disk_bytes{job="loom/loom.loom",instance="workers-0:12"}
+        values: 100x60
+      - series: loom_code_mirror_bytes{job="loom/loom.loom",instance="workers-1:12",heir="all"}
+        values: 35x60
+      - series: loom_code_mirror_bytes{job="loom/loom.loom",instance="workers-1:12",heir="workers-0"}
+        values: 25x60
+      - series: loom_code_mirror_bytes{job="loom/loom.loom",instance="workers-1:12",heir="workers-2"}
+        values: 10x60
+      - series: loom_code_mirror_disk_bytes{job="loom/loom.loom",instance="workers-1:12"}
+        values: 100x60
+      - series: loom_code_mirror_bytes{job="loom/loom.loom",instance="workers-2:12",heir="all"}
+        values: 10x60
+      - series: loom_code_mirror_bytes{job="loom/loom.loom",instance="workers-2:12",heir="workers-0"}
+        values: 10x60
+      - series: loom_code_mirror_disk_bytes{job="loom/loom.loom",instance="workers-2:12"}
+        values: 100x60
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: LoomCodeMirrorClaimFilling
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              pod: workers-0
+            exp_annotations:
+              summary: workers-0's git mirrors would pass 80% of its disk after one workers pod is lost
+              description: "Its mirrors plus the most one other workers pod would hand it pass 80% of its claim. Grow the claim (it grows online) or add workers pods."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomcodemirrorclaimfilling
+  - name: a lone workers pod past 80% of its disk on its own mirrors
+    interval: 1m
+    input_series:
+      - series: loom_code_mirror_bytes{job="loom/loom.loom",instance="workers-0:12",heir="all"}
+        values: 90x60
+      - series: loom_code_mirror_disk_bytes{job="loom/loom.loom",instance="workers-0:12"}
+        values: 100x60
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: LoomCodeMirrorClaimFilling
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              pod: workers-0
+            exp_annotations:
+              summary: workers-0's git mirrors would pass 80% of its disk after one workers pod is lost
+              description: "Its mirrors plus the most one other workers pod would hand it pass 80% of its claim. Grow the claim (it grows online) or add workers pods."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomcodemirrorclaimfilling
+  - name: mirrors and the most one peer hands a pod under 80% of its disk fire nothing
+    interval: 1m
+    input_series:
+      - series: loom_code_mirror_bytes{job="loom/loom.loom",instance="workers-0:12",heir="all"}
+        values: 50x60
+      - series: loom_code_mirror_bytes{job="loom/loom.loom",instance="workers-0:12",heir="workers-1"}
+        values: 50x60
+      - series: loom_code_mirror_disk_bytes{job="loom/loom.loom",instance="workers-0:12"}
+        values: 100x60
+      - series: loom_code_mirror_bytes{job="loom/loom.loom",instance="workers-1:12",heir="all"}
+        values: 25x60
+      - series: loom_code_mirror_bytes{job="loom/loom.loom",instance="workers-1:12",heir="workers-0"}
+        values: 25x60
+      - series: loom_code_mirror_disk_bytes{job="loom/loom.loom",instance="workers-1:12"}
+        values: 100x60
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: LoomCodeMirrorClaimFilling
+        exp_alerts: []

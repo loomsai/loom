@@ -7,11 +7,13 @@ import axe from "axe-core";
  *
  * `color-contrast` is off: jsdom loads no stylesheet, so every colour is
  * the default and the check would measure nothing. Contrast is a browser
- * question and belongs to the Playwright job.
+ * question and belongs to the Playwright job. `label-content-name-mismatch` is off as in
+ * e2e/axe.ts, until https://github.com/ClickHouse/loom/issues/1925 renames the controls it
+ * names there.
  */
 export async function axeViolations(root: Element): Promise<string[]> {
   const results = await axe.run(root, {
-    rules: { "color-contrast": { enabled: false } },
+    rules: { "color-contrast": { enabled: false }, "label-content-name-mismatch": { enabled: false } },
   });
   return results.violations.map(
     (v) => `${v.id} (${v.impact ?? "n/a"}): ${v.help} — ${v.nodes.map((n) => JSON.stringify(n.target)).join(", ")}`,

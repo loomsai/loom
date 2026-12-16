@@ -24,11 +24,21 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 
-async def overrides_adopted() -> None:
+def _overrides_bound_s() -> float:
     """An admin override binds the worker that took it at once and every other
-    process within one refresh of loom.runtime_overrides; wait out that bound."""
+    process within one refresh of loom.runtime_overrides."""
     refresh = float(os.environ.get("LOOM_RUNTIME_OVERRIDES_REFRESH_SECONDS", "10"))
-    await asyncio.sleep(max(1.0, refresh) + 1.0)
+    return max(1.0, refresh) + 1.0
+
+
+async def overrides_adopted() -> None:
+    """Wait out the bound on an admin override (`_overrides_bound_s`)."""
+    await asyncio.sleep(_overrides_bound_s())
+
+
+def overrides_adopted_sync() -> None:
+    """`overrides_adopted`, for a sync test or fixture."""
+    time.sleep(_overrides_bound_s())
 
 
 def policy_change_adopted(changed_at: float) -> None:
@@ -38,6 +48,22 @@ def policy_change_adopted(changed_at: float) -> None:
     since `changed_at` (a `time.monotonic()` taken right after the change)."""
     refresh = float(os.environ.get("LOOM_MODEL_CALLS_POLICY_REFRESH_SECONDS", "10"))
     time.sleep(max(0.0, changed_at + refresh + 1.0 - time.monotonic()))
+
+
+def budget_read_bound_s() -> float:
+    """A namespace's caps and spend, as a process last read them, answer its budget
+    checks for LOOM_BUDGET_SPEND_CACHE_SECONDS; a cap change drops the entry only in the
+    process that took it, and spend written by another process waits for the next read.
+    The bound adds the time of a read."""
+    return float(os.environ.get("LOOM_BUDGET_SPEND_CACHE_SECONDS", "60")) + 5.0
+
+
+def registry_change_adopted(changed_at: float) -> None:
+    """A row written to loom.code_repos reaches every server process at its next read of
+    the registry, one LOOM_CODE_REPOS_REFRESH_SECONDS apart; wait until that bound has
+    passed since `changed_at` (a `time.monotonic()` taken right after the write)."""
+    refresh = float(os.environ.get("LOOM_CODE_REPOS_REFRESH_SECONDS", "30"))
+    time.sleep(max(0.0, changed_at + max(1.0, refresh) + 2.0 - time.monotonic()))
 
 
 # The ops that change who may read what: a grant, a SCIM group or the collection tree.
@@ -129,3 +155,53 @@ def wait_until[T](
                 f"last observed value = {last_value!r}"
             )
         time.sleep(interval)
+
+
+async def within_cache_life(check: Callable[[], bool]) -> bool:
+    """Whether `check` comes to hold while a process of the server may still answer from
+    a source's stamp it read before the stored one moved: the life of its stamp cache
+    (`copy_freshness.STAMP_CACHE_SECONDS`) and the time of a few calls. The stamp moves
+    when a test back-dates it and when a worker's commit verifies the source; each
+    request may reach another process, and only the one that took the commit drops its
+    stamp at once. No wait when no process holds a stamp of the namespace."""
+    from server.knowledge.app.copy_freshness import STAMP_CACHE_SECONDS
+
+    deadline = time.monotonic() + STAMP_CACHE_SECONDS + 30
+    while not check():
+        if time.monotonic() > deadline:
+            return False
+        await asyncio.sleep(1)
+    return True
+
+
+# The note in `degraded` of a search that answered without its term leg: the leg was
+# past its wait, or past its work bound, which the server notes alike.
+TERM_LEG_NOT_JOINED = "memory.search: term_definitions_withheld (TimeoutError)"
+
+
+async def term_leg_joined[T](read: Callable[[], Awaitable[T]], *, max_wait: float = 15.0) -> T:
+    """The first answer of `read` whose search waited for its term leg.
+
+    A search waits `memory_term_leg_wait_ms` for the leg and answers without the
+    definitions past it. How long the leg's reads take is the machine's, so a case
+    that asserts what the leg served reads an answer that joined it.
+    """
+
+    async def joined() -> tuple[T] | None:
+        answer = await read()
+        notes = getattr(answer, "degraded", None)
+        if notes is None and isinstance(answer, dict):
+            notes = answer.get("degraded")  # an answer nothing degraded carries no key
+        # Wrapped: an SDK search result with no hit is an empty list.
+        return None if TERM_LEG_NOT_JOINED in (notes or ()) else (answer,)
+
+    (answer,) = await eventually(
+        joined,
+        max_wait=max_wait,
+        description=(
+            f"an answer without the note {TERM_LEG_NOT_JOINED!r}: no search waited for its"
+            " term leg. On a machine that cannot finish the leg in its wait, start the"
+            " server under test with LOOM_MEMORY_TERM_LEG_WAIT_MS raised"
+        ),
+    )
+    return answer

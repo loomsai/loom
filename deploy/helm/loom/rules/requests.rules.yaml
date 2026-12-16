@@ -1,0 +1,59 @@
+# A pod whose own ClickHouse path fails, over the request ledger's counters, and ledger
+# rows the SLI rollup never counts. The server-fault objective's burn rates are in
+# objectives.rules.yaml.
+groups:
+  - name: loom-requests
+    rules:
+      # One pod's own ClickHouse path: its BACKEND_UNAVAILABLE share is high and four
+      # times the other pods' share, which a ClickHouse outage raises on every pod. The
+      # pod is the host of `instance` (host:pid): a pod's web workers share its path, so
+      # they rise together and count as one.
+      - alert: LoomInstanceBackendUnavailable
+        expr: |
+          sum by (pod) (label_replace(rate(loom_request_errors_total{job="__JOB__",loom_error_code="BACKEND_UNAVAILABLE"}[10m]), "pod", "$1", "instance", "(.+):[0-9]+"))
+            / sum by (pod) (label_replace(rate(loom_requests_total{job="__JOB__",loom_status_class=~".+"}[10m]), "pod", "$1", "instance", "(.+):[0-9]+"))
+            > 0.2
+          and
+          sum by (pod) (label_replace(increase(loom_request_errors_total{job="__JOB__",loom_error_code="BACKEND_UNAVAILABLE"}[10m]), "pod", "$1", "instance", "(.+):[0-9]+")) >= 5
+          and
+          sum by (pod) (label_replace(rate(loom_request_errors_total{job="__JOB__",loom_error_code="BACKEND_UNAVAILABLE"}[10m]), "pod", "$1", "instance", "(.+):[0-9]+"))
+            / sum by (pod) (label_replace(rate(loom_requests_total{job="__JOB__",loom_status_class=~".+"}[10m]), "pod", "$1", "instance", "(.+):[0-9]+"))
+            > 4 * (
+              (
+                sum(rate(loom_request_errors_total{job="__JOB__",loom_error_code="BACKEND_UNAVAILABLE"}[10m]))
+                - on () group_right
+                sum by (pod) (label_replace(rate(loom_request_errors_total{job="__JOB__",loom_error_code="BACKEND_UNAVAILABLE"}[10m]), "pod", "$1", "instance", "(.+):[0-9]+"))
+              )
+              /
+              (
+                sum(rate(loom_requests_total{job="__JOB__",loom_status_class=~".+"}[10m]))
+                - on () group_right
+                sum by (pod) (label_replace(rate(loom_requests_total{job="__JOB__",loom_status_class=~".+"}[10m]), "pod", "$1", "instance", "(.+):[0-9]+"))
+              )
+            )
+        for: 10m
+        labels:
+          severity: warning
+          job: __JOB__
+        annotations:
+          summary: "{{ $labels.pod }} answers BACKEND_UNAVAILABLE far more often than the other pods"
+          description: "Over 20% of this pod's requests answer 503 BACKEND_UNAVAILABLE, four times the other pods' share: its own path to ClickHouse is broken, not ClickHouse."
+          runbook_url: __RUNBOOK_URL__#loominstancebackendunavailable
+      # Read on the workers-lease holder every five minutes, over the rows of the last day,
+      # so one late commit holds the count for a day, and rows leaving the day or erased
+      # lower it. The rule fires while the count is above its low of the last 30 minutes:
+      # new missed rows do that even as older ones age out, and aging alone does not. A
+      # new lease holder's series starts at the count and does not fire.
+      - alert: LoomSliRollupMissedRows
+        expr: |
+          max(
+            loom_sli_rollup_missed_rows_ratio{job="__JOB__"}
+              - min_over_time(loom_sli_rollup_missed_rows_ratio{job="__JOB__"}[30m])
+          ) > 0
+        labels:
+          severity: warning
+          job: __JOB__
+        annotations:
+          summary: "The SLI rollup missed more request rows in the last 30 minutes"
+          description: "Their ledger insert committed after loom_telemetry.sli_minute's mark had passed them, so ops.incidents and the SLO dashboards undercount those minutes."
+          runbook_url: __RUNBOOK_URL__#loomslirollupmissedrows

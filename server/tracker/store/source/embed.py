@@ -9,13 +9,17 @@ import time
 from datetime import datetime
 from typing import Any
 
+from server.core.ttl_cache import TtlCache
 from server.settings import settings
 from server.tracker.store.embed import EmbedHit, TrackerEmbedRepo
 from server.tracker.store.source.base import SourceBase
 from server.tracker.store.source.rows import split_source, upstream_dt
 
-# Error name → code, per (org, namespace)
-_ERROR_NAMES: dict[tuple[str, str], tuple[float, dict[str, int]]] = {}
+# (org, namespace) -> (read's start, error name -> code); the reader checks the start
+# against the live TTL too.
+_ERROR_NAMES: TtlCache[tuple[str, str], tuple[float, dict[str, int]]] = TtlCache(
+    lambda: settings.tracker_error_names_ttl_s, name="tracker.error_names", maxsize=10_000
+)
 # a ClickHouse server error line: `Code: 9. DB::Exception: … (SIZES_OF_COLUMNS_DOESNT_MATCH)`
 _ERROR_LINE_PAT = r"Code: (\d{1,4})\. DB::Exception:[^\n]{0,400}?\(([A-Z][A-Z0-9_]{3,})\)"
 
@@ -92,7 +96,7 @@ class EmbedReads(SourceBase):
         refs = [f"{repo}#{n}" for repo in repos for n in nums]
         rows = await self._rows(
             "embed_items_by_number",
-            f"""SELECT source_id, title, substring(body, 1, {{chars:UInt32}}) AS body,
+            f"""SELECT source_id, url, title, substring(body, 1, {{chars:UInt32}}) AS body,
                        primary_component, created_at, updated_at, closed_at
                 FROM {self.db}.{table} FINAL
                 WHERE {priv}source_id IN {{refs:Array(String)}}
@@ -149,7 +153,7 @@ class EmbedReads(SourceBase):
                 params["since_id"] = since_id
         rows = await self._rows(
             "embed_items",
-            f"""SELECT source_id, title, substring(body, 1, {{chars:UInt32}}) AS body,
+            f"""SELECT source_id, url, title, substring(body, 1, {{chars:UInt32}}) AS body,
                        primary_component, created_at, updated_at, closed_at
                 FROM {self.db}.{table} FINAL
                 WHERE {priv}splitByChar('#', source_id)[1] IN {{repos:Array(String)}}
@@ -172,6 +176,7 @@ class EmbedReads(SourceBase):
             "kind": kind,
             "source_id": str(r.get("source_id") or ""),
             "number": number,
+            "url": str(r.get("url") or ""),
             "title": str(r.get("title") or ""),
             "body": str(r.get("body") or ""),
             "component": str(r.get("primary_component") or ""),
@@ -272,7 +277,7 @@ class EmbedReads(SourceBase):
             budget_ms=int(settings.tracker_live_bisect_budget_ms),
         )
         out = {str(r["name"]): int(r["code"]) for r in rows if r.get("name") and r.get("code")}
-        _ERROR_NAMES[key] = (now, out)
+        _ERROR_NAMES.put(key, (now, out), started=now)
         return out
 
     async def fingerprint_issues(

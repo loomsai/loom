@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -23,6 +24,7 @@ from server.knowledge.app.source_corpus import LostCorpus
 from server.memory.api.models_search import MemorySearchOutput
 from server.memory.app.loom_search import fanout
 from server.memory.domain.assistant_rules import hits_to_ask
+from server.observability import degradations
 
 
 def hit(uri, *, other=False):
@@ -38,7 +40,9 @@ def hit(uri, *, other=False):
     )
 
 
-def result(name, *, lost=False, fail_render=False, needs_widen=False, ordinary_full=False):
+def result(
+    name, *, lost=False, fail_render=False, needs_widen=False, ordinary_full=False, noted=()
+):
     inp = KnowledgeSearchInput(org="acme", namespace="home", query="cache", top_k=2)
     request = repo_docs.RepoSearchRequest(
         SearchRequest(inp, ("home",), ()), None, "", asyncio.get_running_loop().time() + 100
@@ -70,7 +74,7 @@ def result(name, *, lost=False, fail_render=False, needs_widen=False, ordinary_f
         fresh=lambda: not lost,
     )
     renderer = SimpleNamespace(marked=True, render=AsyncMock(side_effect=render))
-    checked = CheckedSearch(mixed, proof, renderer, [], 7)
+    checked = CheckedSearch(mixed, proof, renderer, [], 7, held=degradations.hold(list(noted)))
     return repo_docs.RepoSearch(request, checked, None), renderer
 
 
@@ -142,6 +146,7 @@ async def test_independently_cancelled_knowledge_child_is_propagated(monkeypatch
             query="cache",
             top_k=2,
             tags=[],
+            kinds_first=[],
             namespace_scope="this",
             recipe="",
             bodies="excerpt",
@@ -241,3 +246,128 @@ async def test_expired_extra_can_remove_widen_need_without_losing_the_first_base
     wider.base.proofs.check.assert_not_awaited()
     wider_renderer.render.assert_not_awaited()
     first_renderer.render.assert_not_awaited()
+
+
+def _first_whose_extra_needs_widening(noted=()):
+    """A first pass that fills its page alone once its repository-docs extra leg, whose
+    one hit is another bot's, is dropped; `expire` drops it at the next renewal."""
+    first, _ = result("first", noted=list(noted))
+    first.base.output.results = [hit("private-a"), hit("private-b")]
+    extra, _ = result("extra")
+    other = hit("extra-other", other=True)
+    other.namespace, other.score = "repo", 0.99
+    extra.base.output.results = [other]
+    first.extra = extra.base
+    extra_request = SearchRequest(
+        first.request.base.input.model_copy(
+            update={"namespace": "repo", "namespace_scope": "this", "rerank": "none"}
+        ),
+        ("repo",),
+        (),
+    )
+    first.request = replace(first.request, extra=extra_request, repo_namespace="repo")
+
+    def expire():
+        first.request = replace(first.request, extra_deadline=asyncio.get_running_loop().time() - 1)
+
+    return first, expire
+
+
+async def test_a_wider_pass_the_renewed_first_pass_does_not_use_takes_its_notes_with_it(
+    monkeypatch,
+):
+    """The first ranking built the wider search; the renewed first pass, its expired extra
+    dropped, fills the page alone, so only the first pass's notes are named."""
+    degradations.begin()
+    first, expire = _first_whose_extra_needs_widening(noted=["knowledge: first_noted"])
+    wider, _ = result("wider", noted=["knowledge: wider_noted"])
+
+    async def run(request, plan):
+        expire()
+        return wider
+
+    monkeypatch.setattr(repo_docs, "run_repo_search", run)
+    with private_work():
+        know = await fanout._knowledge_section(first, ReadPlan("acme", marked=True), "reader")
+    assert [h["source_uri"] for h in know["results"]] == ["private-a", "private-b"]
+    assert degradations.current() == ["knowledge: first_noted"]
+
+
+def _widened_dropped():
+    return [n for n in degradations.current() if n.startswith("knowledge: widened_hits_dropped")]
+
+
+async def test_a_failed_eager_widening_the_renewed_first_pass_does_not_need_names_nothing(
+    monkeypatch,
+):
+    degradations.begin()
+    first, expire = _first_whose_extra_needs_widening()
+
+    async def run(request, plan):
+        expire()
+        raise RuntimeError("wider failed")
+
+    monkeypatch.setattr(repo_docs, "run_repo_search", run)
+    with private_work():
+        know = await fanout._knowledge_section(first, ReadPlan("acme", marked=True), "reader")
+    assert [h["source_uri"] for h in know["results"]] == ["private-a", "private-b"]
+    assert _widened_dropped() == []
+
+
+async def test_a_failed_eager_widening_the_ordinary_section_replaces_names_nothing(monkeypatch):
+    """The first pass is lost at its renewal: the ordinary section widens again, and that
+    search answers."""
+    degradations.begin()
+    first, _ = result("first", needs_widen=True)
+    first.base.proofs.check.side_effect = [None, LostCorpus()]
+    ordinary_wider, _ = result("ordinary-wider")
+    run = AsyncMock(side_effect=[RuntimeError("wider failed"), ordinary_wider])
+    monkeypatch.setattr(repo_docs, "run_repo_search", run)
+    with private_work():
+        know = await fanout._knowledge_section(first, ReadPlan("acme", marked=True), "reader")
+    assert [h["source_uri"] for h in know["results"]] == ["private-ordinary-wider"]
+    assert run.await_count == 2
+    assert _widened_dropped() == []
+
+
+async def test_a_failed_eager_widening_the_renewed_first_pass_needs_is_named(monkeypatch):
+    degradations.begin()
+    first, _ = result("first", needs_widen=True)
+    monkeypatch.setattr(
+        repo_docs, "run_repo_search", AsyncMock(side_effect=RuntimeError("wider failed"))
+    )
+    with private_work():
+        know = await fanout._knowledge_section(first, ReadPlan("acme", marked=True), "reader")
+    assert [h["source_uri"] for h in know["results"]] == ["private-a"]
+    assert len(_widened_dropped()) == 1
+
+
+@pytest.mark.parametrize("wider_case", ["unused", "failed"])
+async def test_a_wider_pass_the_ordinary_section_does_not_serve_takes_its_notes_with_it(
+    wider_case,
+):
+    from server.observability import degradations
+
+    degradations.begin()
+    first, _ = result("first", ordinary_full=wider_case == "unused")
+    wider, wider_renderer = result("wider", fail_render=wider_case == "failed")
+    wider.base.held = degradations.hold(["rerank: input_order_kept (TimeoutError)"])
+    with private_work():
+        know = await fanout._ordinary_knowledge(first, wider, "reader")
+    served = ["ordinary-a", "ordinary-b"] if wider_case == "unused" else ["ordinary-a"]
+    assert [h["source_uri"] for h in know["results"]] == served
+    assert wider_renderer.render.await_count == (wider_case == "failed")
+    assert "rerank: input_order_kept (TimeoutError)" not in degradations.current()
+
+
+async def test_a_knowledge_section_that_fails_takes_both_searches_notes_with_it(monkeypatch):
+    """The wider search answered, then the first pass's renewal raised: the section is an
+    error, so neither search's render notes are named."""
+    degradations.begin()
+    first, _ = result("first", needs_widen=True, noted=["knowledge: first_noted"])
+    wider, _ = result("wider", noted=["knowledge: wider_noted"])
+    first.base.proofs.check.side_effect = [None, RuntimeError("renewal failed")]
+    monkeypatch.setattr(repo_docs, "run_repo_search", AsyncMock(return_value=wider))
+    with private_work(), pytest.raises(RuntimeError, match="renewal failed"):
+        await fanout._published_knowledge(first, ReadPlan("acme", marked=True), "reader")
+    assert degradations.current() == []

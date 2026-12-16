@@ -1,0 +1,1590 @@
+{
+  "dataset": "bench/fixtures/service_notes.jsonl",
+  "hardware": {
+    "machine": "x86_64",
+    "system": "Linux-6.18.33.2-microsoft-standard-WSL2-x86_64-with-glibc2.36",
+    "cpus": 22,
+    "python": "3.12.16"
+  },
+  "arms": [
+    {
+      "arm": "loom-stated",
+      "available": true,
+      "version": "loom 1.3.0, fastino/gliner2-large-v1 (gliner2 2.2.0)",
+      "notes": 240,
+      "coverage": 1.0,
+      "entity_precision": 0.9548,
+      "entity_recall": 0.7129,
+      "span_accuracy": 0.9974,
+      "relation_precision": 0.7667,
+      "relation_recall": 0.691,
+      "relation_false_positives": 49,
+      "wrong_direction": 12,
+      "corrections_per_note": 1.1625,
+      "by_category": {
+        "plain": {
+          "notes": 80,
+          "coverage": 1.0,
+          "entity_precision": 0.98,
+          "entity_recall": 0.9187,
+          "span_accuracy": 1.0,
+          "relation_precision": 0.96,
+          "relation_recall": 0.9,
+          "relation_false_positives": 3,
+          "wrong_direction": 0,
+          "corrections_per_note": 0.3375
+        },
+        "inverted": {
+          "notes": 40,
+          "coverage": 1.0,
+          "entity_precision": 0.9571,
+          "entity_recall": 0.8375,
+          "span_accuracy": 1.0,
+          "relation_precision": 0.5714,
+          "relation_recall": 0.5,
+          "relation_false_positives": 15,
+          "wrong_direction": 12,
+          "corrections_per_note": 0.975
+        },
+        "multi": {
+          "notes": 30,
+          "coverage": 1.0,
+          "entity_precision": 0.9333,
+          "entity_recall": 0.7636,
+          "span_accuracy": 1.0,
+          "relation_precision": 0.7857,
+          "relation_recall": 0.55,
+          "relation_false_positives": 12,
+          "wrong_direction": 0,
+          "corrections_per_note": 2.6667
+        },
+        "negated": {
+          "notes": 40,
+          "coverage": 1.0,
+          "entity_precision": 1.0,
+          "entity_recall": 0.4773,
+          "span_accuracy": 1.0,
+          "relation_precision": 0.381,
+          "relation_recall": 1.0,
+          "relation_false_positives": 13,
+          "wrong_direction": 0,
+          "corrections_per_note": 1.475
+        },
+        "ambiguous": {
+          "notes": 25,
+          "coverage": 1.0,
+          "entity_precision": 0.9474,
+          "entity_recall": 0.6316,
+          "span_accuracy": 1.0,
+          "relation_precision": 0.8947,
+          "relation_recall": 0.68,
+          "relation_false_positives": 2,
+          "wrong_direction": 0,
+          "corrections_per_note": 1.32
+        },
+        "undeclared": {
+          "notes": 25,
+          "coverage": 1.0,
+          "entity_precision": 0.5,
+          "entity_recall": 0.1053,
+          "span_accuracy": 0.8,
+          "relation_precision": 0.0,
+          "relation_recall": null,
+          "relation_false_positives": 4,
+          "wrong_direction": 0,
+          "corrections_per_note": 1.64
+        }
+      },
+      "denied_relations_extracted": {
+        "no longer depends": 2,
+        "does not depend": 0,
+        "is not the owner": 3,
+        "stopped reading": 8,
+        "moved away": 0,
+        "owned by X, not Y": 0
+      },
+      "skipped": [],
+      "notes_per_s": 0.293,
+      "cold_start_s": 70.701,
+      "cpu_s_per_note": null,
+      "peak_rss_mb": null,
+      "loom_triples": {
+        "plain-001": [
+          [
+            "image-resizer",
+            "own_by",
+            "platform team"
+          ]
+        ],
+        "plain-002": [
+          [
+            "audit-postgre",
+            "own_by",
+            "risk team"
+          ]
+        ],
+        "plain-003": [
+          [
+            "auth-gateway",
+            "own_by",
+            "payments team"
+          ]
+        ],
+        "plain-004": [
+          [
+            "search-indexer",
+            "own_by",
+            "ines carvalho"
+          ]
+        ],
+        "plain-005": [
+          [
+            "auth-gateway",
+            "depend_on",
+            "invoice-renderer"
+          ]
+        ],
+        "plain-006": [
+          [
+            "report-builder",
+            "depend_on",
+            "ledger-db"
+          ]
+        ],
+        "plain-007": [],
+        "plain-008": [
+          [
+            "profile-api",
+            "depend_on",
+            "orders-postgre"
+          ]
+        ],
+        "plain-009": [
+          [
+            "notification-service",
+            "own_by",
+            "payments team"
+          ]
+        ],
+        "plain-010": [
+          [
+            "audit-postgre",
+            "own_by",
+            "payments team"
+          ]
+        ],
+        "plain-011": [
+          [
+            "search-indexer",
+            "own_by",
+            "platform team"
+          ]
+        ],
+        "plain-012": [
+          [
+            "auth-gateway",
+            "own_by",
+            "jonas petrov"
+          ]
+        ],
+        "plain-013": [
+          [
+            "rate-limiter",
+            "depend_on",
+            "checkout-api"
+          ]
+        ],
+        "plain-014": [
+          [
+            "notification-service",
+            "depend_on",
+            "ledger-db"
+          ]
+        ],
+        "plain-015": [],
+        "plain-016": [
+          [
+            "profile-api",
+            "depend_on",
+            "events-kafka"
+          ]
+        ],
+        "plain-017": [
+          [
+            "search-indexer",
+            "own_by",
+            "storefront team"
+          ]
+        ],
+        "plain-018": [
+          [
+            "metrics-clickhouse",
+            "own_by",
+            "storefront team"
+          ]
+        ],
+        "plain-019": [
+          [
+            "pricing-engine",
+            "own_by",
+            "payments team"
+          ]
+        ],
+        "plain-020": [
+          [
+            "report-builder",
+            "own_by",
+            "ines carvalho"
+          ]
+        ],
+        "plain-021": [
+          [
+            "search-indexer",
+            "depend_on",
+            "fraud-scorer"
+          ]
+        ],
+        "plain-022": [
+          [
+            "billing-worker",
+            "depend_on",
+            "ledger-db"
+          ]
+        ],
+        "plain-023": [
+          [
+            "report-builder",
+            "depend_on",
+            "cart-service"
+          ]
+        ],
+        "plain-024": [
+          [
+            "profile-api",
+            "depend_on",
+            "catalog-db"
+          ]
+        ],
+        "plain-025": [
+          [
+            "shipping-planner",
+            "own_by",
+            "storefront team"
+          ]
+        ],
+        "plain-026": [
+          [
+            "queue-redis",
+            "own_by",
+            "growth team"
+          ]
+        ],
+        "plain-027": [
+          [
+            "fraud-scorer",
+            "own_by",
+            "platform team"
+          ]
+        ],
+        "plain-028": [
+          [
+            "pricing-engine",
+            "own_by",
+            "aiko morland"
+          ]
+        ],
+        "plain-029": [
+          [
+            "notification-service",
+            "depend_on",
+            "auth-gateway"
+          ]
+        ],
+        "plain-030": [
+          [
+            "fraud-scorer",
+            "depend_on",
+            "queue-redis"
+          ]
+        ],
+        "plain-031": [],
+        "plain-032": [
+          [
+            "shipping-planner",
+            "depend_on",
+            "metrics-clickhouse"
+          ]
+        ],
+        "plain-033": [
+          [
+            "billing-worker",
+            "own_by",
+            "payments team"
+          ]
+        ],
+        "plain-034": [
+          [
+            "audit-postgre",
+            "own_by",
+            "platform team"
+          ]
+        ],
+        "plain-035": [
+          [
+            "image-resizer",
+            "own_by",
+            "platform team"
+          ]
+        ],
+        "plain-036": [
+          [
+            "invoice-renderer",
+            "own_by",
+            "devi ranganathan"
+          ]
+        ],
+        "plain-037": [
+          [
+            "auth-gateway",
+            "depend_on",
+            "export-scheduler"
+          ]
+        ],
+        "plain-038": [
+          [
+            "billing-worker",
+            "depend_on",
+            "catalog-db"
+          ]
+        ],
+        "plain-039": [
+          [
+            "export-scheduler",
+            "depend_on",
+            "queue-redis"
+          ]
+        ],
+        "plain-040": [
+          [
+            "shipping-planner",
+            "own_by",
+            "payments team"
+          ]
+        ],
+        "plain-041": [
+          [
+            "orders-postgre",
+            "own_by",
+            "growth team"
+          ]
+        ],
+        "plain-042": [
+          [
+            "invoice-renderer",
+            "own_by",
+            "risk team"
+          ]
+        ],
+        "plain-043": [
+          [
+            "billing-worker",
+            "own_by",
+            "mara lindqvist"
+          ]
+        ],
+        "plain-044": [
+          [
+            "fraud-scorer",
+            "depend_on",
+            "export-scheduler"
+          ]
+        ],
+        "plain-045": [
+          [
+            "shipping-planner",
+            "depend_on",
+            "metrics-clickhouse"
+          ]
+        ],
+        "plain-046": [],
+        "plain-047": [
+          [
+            "export-scheduler",
+            "depend_on",
+            "ledger-db"
+          ]
+        ],
+        "plain-048": [
+          [
+            "shipping-planner",
+            "own_by",
+            "growth team"
+          ]
+        ],
+        "plain-049": [
+          [
+            "events-kafka",
+            "own_by",
+            "storefront team"
+          ]
+        ],
+        "plain-050": [
+          [
+            "search-indexer",
+            "own_by",
+            "data infra team"
+          ]
+        ],
+        "plain-051": [
+          [
+            "auth-gateway",
+            "own_by",
+            "tomas okafor"
+          ]
+        ],
+        "plain-052": [
+          [
+            "fraud-scorer",
+            "depend_on",
+            "billing-worker"
+          ]
+        ],
+        "plain-053": [
+          [
+            "notification-service",
+            "depend_on",
+            "audit-postgre"
+          ]
+        ],
+        "plain-054": [
+          [
+            "invoice-renderer",
+            "depend_on",
+            "orders-postgre"
+          ]
+        ],
+        "plain-055": [
+          [
+            "pricing-engine",
+            "own_by",
+            "data infra team"
+          ]
+        ],
+        "plain-056": [
+          [
+            "audit-postgre",
+            "own_by",
+            "storefront team"
+          ]
+        ],
+        "plain-057": [
+          [
+            "cart-service",
+            "own_by",
+            "platform team"
+          ]
+        ],
+        "plain-058": [
+          [
+            "profile-api",
+            "own_by",
+            "jonas petrov"
+          ]
+        ],
+        "plain-059": [],
+        "plain-060": [
+          [
+            "profile-api",
+            "depend_on",
+            "catalog-db"
+          ]
+        ],
+        "plain-061": [
+          [
+            "rate-limiter",
+            "depend_on",
+            "search-indexer"
+          ]
+        ],
+        "plain-062": [
+          [
+            "inventory-api",
+            "depend_on",
+            "orders-postgre"
+          ]
+        ],
+        "plain-063": [
+          [
+            "pricing-engine",
+            "own_by",
+            "platform team"
+          ]
+        ],
+        "plain-064": [
+          [
+            "session-redis",
+            "own_by",
+            "risk team"
+          ]
+        ],
+        "plain-065": [
+          [
+            "notification-service",
+            "own_by",
+            "payments team"
+          ]
+        ],
+        "plain-066": [
+          [
+            "invoice-renderer",
+            "own_by",
+            "jonas petrov"
+          ]
+        ],
+        "plain-067": [
+          [
+            "pricing-engine",
+            "depend_on",
+            "inventory-api"
+          ]
+        ],
+        "plain-068": [
+          [
+            "fraud-scorer",
+            "depend_on",
+            "ledger-db"
+          ]
+        ],
+        "plain-069": [
+          [
+            "inventory-api",
+            "depend_on",
+            "notification-service"
+          ]
+        ],
+        "plain-070": [
+          [
+            "export-scheduler",
+            "depend_on",
+            "catalog-db"
+          ]
+        ],
+        "plain-071": [
+          [
+            "inventory-api",
+            "own_by",
+            "risk team"
+          ]
+        ],
+        "plain-072": [
+          [
+            "ledger-db",
+            "own_by",
+            "data infra team"
+          ]
+        ],
+        "plain-073": [
+          [
+            "rate-limiter",
+            "own_by",
+            "data infra team"
+          ]
+        ],
+        "plain-074": [
+          [
+            "rate-limiter",
+            "own_by",
+            "devi ranganathan"
+          ]
+        ],
+        "plain-075": [
+          [
+            "search-indexer",
+            "depend_on",
+            "cart-service"
+          ]
+        ],
+        "plain-076": [
+          [
+            "rate-limiter",
+            "depend_on",
+            "ledger-db"
+          ]
+        ],
+        "plain-077": [
+          [
+            "report-builder",
+            "depend_on",
+            "auth-gateway"
+          ]
+        ],
+        "plain-078": [
+          [
+            "report-builder",
+            "depend_on",
+            "queue-redis"
+          ]
+        ],
+        "plain-079": [
+          [
+            "pricing-engine",
+            "own_by",
+            "payments team"
+          ]
+        ],
+        "plain-080": [
+          [
+            "catalog-db",
+            "own_by",
+            "storefront team"
+          ]
+        ],
+        "inverted-001": [
+          [
+            "search-indexer",
+            "own_by",
+            "payments team"
+          ]
+        ],
+        "inverted-002": [
+          [
+            "inventory-api",
+            "own_by",
+            "mara lindqvist"
+          ]
+        ],
+        "inverted-003": [
+          [
+            "search-indexer",
+            "depend_on",
+            "report-builder"
+          ]
+        ],
+        "inverted-004": [
+          [
+            "billing-worker",
+            "depend_on",
+            "ledger-db"
+          ]
+        ],
+        "inverted-005": [
+          [
+            "report-builder",
+            "depend_on",
+            "image-resizer"
+          ]
+        ],
+        "inverted-006": [
+          [
+            "inventory-api",
+            "own_by",
+            "data infra team"
+          ]
+        ],
+        "inverted-007": [
+          [
+            "cart-service",
+            "own_by",
+            "aiko morland"
+          ]
+        ],
+        "inverted-008": [
+          [
+            "export-scheduler",
+            "depend_on",
+            "fraud-scorer"
+          ]
+        ],
+        "inverted-009": [
+          [
+            "invoice-renderer",
+            "depend_on",
+            "catalog-db"
+          ]
+        ],
+        "inverted-010": [
+          [
+            "search-indexer",
+            "depend_on",
+            "auth-gateway"
+          ]
+        ],
+        "inverted-011": [
+          [
+            "shipping-planner",
+            "own_by",
+            "data infra team"
+          ]
+        ],
+        "inverted-012": [
+          [
+            "invoice-renderer",
+            "own_by",
+            "devi ranganathan"
+          ]
+        ],
+        "inverted-013": [
+          [
+            "fraud-scorer",
+            "depend_on",
+            "auth-gateway"
+          ]
+        ],
+        "inverted-014": [
+          [
+            "search-indexer",
+            "depend_on",
+            "events-kafka"
+          ]
+        ],
+        "inverted-015": [
+          [
+            "image-resizer",
+            "own_by",
+            "rate-limiter"
+          ]
+        ],
+        "inverted-016": [
+          [
+            "invoice-renderer",
+            "own_by",
+            "growth team"
+          ]
+        ],
+        "inverted-017": [
+          [
+            "pricing-engine",
+            "own_by",
+            "aiko morland"
+          ]
+        ],
+        "inverted-018": [
+          [
+            "checkout-api",
+            "depend_on",
+            "inventory-api"
+          ]
+        ],
+        "inverted-019": [
+          [
+            "inventory-api",
+            "depend_on",
+            "catalog-db"
+          ]
+        ],
+        "inverted-020": [
+          [
+            "checkout-api",
+            "depend_on",
+            "profile-api"
+          ]
+        ],
+        "inverted-021": [
+          [
+            "fraud-scorer",
+            "own_by",
+            "storefront team"
+          ]
+        ],
+        "inverted-022": [
+          [
+            "billing-worker",
+            "own_by",
+            "aiko morland"
+          ]
+        ],
+        "inverted-023": [],
+        "inverted-024": [
+          [
+            "pricing-engine",
+            "depend_on",
+            "catalog-db"
+          ]
+        ],
+        "inverted-025": [
+          [
+            "export-scheduler",
+            "depend_on",
+            "profile-api"
+          ]
+        ],
+        "inverted-026": [
+          [
+            "image-resizer",
+            "own_by",
+            "platform team"
+          ]
+        ],
+        "inverted-027": [
+          [
+            "notification-service",
+            "own_by",
+            "aiko morland"
+          ]
+        ],
+        "inverted-028": [
+          [
+            "report-builder",
+            "depend_on",
+            "profile-api"
+          ]
+        ],
+        "inverted-029": [],
+        "inverted-030": [],
+        "inverted-031": [
+          [
+            "invoice-renderer",
+            "own_by",
+            "storefront team"
+          ]
+        ],
+        "inverted-032": [
+          [
+            "checkout-api",
+            "own_by",
+            "ines carvalho"
+          ]
+        ],
+        "inverted-033": [
+          [
+            "checkout-api",
+            "depend_on",
+            "profile-api"
+          ]
+        ],
+        "inverted-034": [
+          [
+            "invoice-renderer",
+            "own_by",
+            "metrics-clickhouse"
+          ]
+        ],
+        "inverted-035": [],
+        "inverted-036": [
+          [
+            "export-scheduler",
+            "own_by",
+            "risk team"
+          ]
+        ],
+        "inverted-037": [
+          [
+            "export-scheduler",
+            "own_by",
+            "devi ranganathan"
+          ]
+        ],
+        "inverted-038": [
+          [
+            "export-scheduler",
+            "depend_on",
+            "auth-gateway"
+          ]
+        ],
+        "inverted-039": [],
+        "inverted-040": [
+          [
+            "notification-service",
+            "depend_on",
+            "cart-service"
+          ]
+        ],
+        "multi-001": [
+          [
+            "report-builder",
+            "own_by",
+            "growth team"
+          ],
+          [
+            "report-builder",
+            "depend_on",
+            "session-redis"
+          ]
+        ],
+        "multi-002": [
+          [
+            "checkout-api",
+            "depend_on",
+            "catalog-db"
+          ],
+          [
+            "checkout-api",
+            "own_by",
+            "data infra team"
+          ]
+        ],
+        "multi-003": [
+          [
+            "billing-worker",
+            "depend_on",
+            "shipping-planner"
+          ],
+          [
+            "shipping-planner",
+            "own_by",
+            "devi ranganathan"
+          ]
+        ],
+        "multi-004": [
+          [
+            "report-builder",
+            "own_by",
+            "data infra team"
+          ],
+          [
+            "report-builder",
+            "depend_on",
+            "events-kafka"
+          ]
+        ],
+        "multi-005": [
+          [
+            "image-resizer",
+            "depend_on",
+            "audit-postgre"
+          ],
+          [
+            "image-resizer",
+            "own_by",
+            "data infra team"
+          ]
+        ],
+        "multi-006": [
+          [
+            "report-builder",
+            "own_by",
+            "aiko morland"
+          ],
+          [
+            "shipping-planner",
+            "depend_on",
+            "report-builder"
+          ]
+        ],
+        "multi-007": [
+          [
+            "pricing-engine",
+            "depend_on",
+            "events-kafka"
+          ],
+          [
+            "pricing-engine",
+            "own_by",
+            "platform team"
+          ]
+        ],
+        "multi-008": [
+          [
+            "inventory-api",
+            "depend_on",
+            "queue-redis"
+          ],
+          [
+            "inventory-api",
+            "own_by",
+            "payments team"
+          ]
+        ],
+        "multi-009": [
+          [
+            "inventory-api",
+            "depend_on",
+            "image-resizer"
+          ],
+          [
+            "inventory-api",
+            "own_by",
+            "aiko morland"
+          ]
+        ],
+        "multi-010": [
+          [
+            "export-scheduler",
+            "own_by",
+            "platform team"
+          ],
+          [
+            "export-scheduler",
+            "depend_on",
+            "events-kafka"
+          ]
+        ],
+        "multi-011": [
+          [
+            "checkout-api",
+            "own_by",
+            "payments team"
+          ],
+          [
+            "checkout-api",
+            "depend_on",
+            "orders-postgre"
+          ]
+        ],
+        "multi-012": [
+          [
+            "inventory-api",
+            "depend_on",
+            "notification-service"
+          ],
+          [
+            "inventory-api",
+            "own_by",
+            "tomas okafor"
+          ]
+        ],
+        "multi-013": [
+          [
+            "checkout-api",
+            "depend_on",
+            "session-redis"
+          ],
+          [
+            "checkout-api",
+            "own_by",
+            "growth team"
+          ]
+        ],
+        "multi-014": [
+          [
+            "notification-service",
+            "own_by",
+            "growth team"
+          ],
+          [
+            "notification-service",
+            "depend_on",
+            "catalog-db"
+          ]
+        ],
+        "multi-015": [
+          [
+            "cart-service",
+            "depend_on",
+            "fraud-scorer"
+          ]
+        ],
+        "multi-016": [
+          [
+            "auth-gateway",
+            "own_by",
+            "risk team"
+          ],
+          [
+            "auth-gateway",
+            "depend_on",
+            "catalog-db"
+          ]
+        ],
+        "multi-017": [
+          [
+            "profile-api",
+            "own_by",
+            "data infra team"
+          ],
+          [
+            "shipping-planner",
+            "depend_on",
+            "events-kafka"
+          ]
+        ],
+        "multi-018": [
+          [
+            "inventory-api",
+            "depend_on",
+            "fraud-scorer"
+          ],
+          [
+            "inventory-api",
+            "own_by",
+            "devi ranganathan"
+          ]
+        ],
+        "multi-019": [
+          [
+            "pricing-engine",
+            "depend_on",
+            "ledger-db"
+          ],
+          [
+            "pricing-engine",
+            "own_by",
+            "storefront team"
+          ]
+        ],
+        "multi-020": [
+          [
+            "pricing-engine",
+            "own_by",
+            "platform team"
+          ],
+          [
+            "billing-worker",
+            "depend_on",
+            "queue-redis"
+          ]
+        ],
+        "multi-021": [
+          [
+            "search-indexer",
+            "depend_on",
+            "fraud-scorer"
+          ]
+        ],
+        "multi-022": [
+          [
+            "invoice-renderer",
+            "own_by",
+            "payments team"
+          ],
+          [
+            "invoice-renderer",
+            "depend_on",
+            "ledger-db"
+          ]
+        ],
+        "multi-023": [
+          [
+            "report-builder",
+            "depend_on",
+            "ledger-db"
+          ],
+          [
+            "report-builder",
+            "own_by",
+            "platform team"
+          ]
+        ],
+        "multi-024": [
+          [
+            "search-indexer",
+            "depend_on",
+            "fraud-scorer"
+          ]
+        ],
+        "multi-025": [
+          [
+            "checkout-api",
+            "own_by",
+            "payments team"
+          ],
+          [
+            "checkout-api",
+            "depend_on",
+            "queue-redis"
+          ]
+        ],
+        "multi-026": [
+          [
+            "report-builder",
+            "own_by",
+            "growth team"
+          ],
+          [
+            "rate-limiter",
+            "depend_on",
+            "metrics-clickhouse"
+          ]
+        ],
+        "multi-027": [
+          [
+            "shipping-planner",
+            "depend_on",
+            "cart-service"
+          ]
+        ],
+        "multi-028": [
+          [
+            "notification-service",
+            "own_by",
+            "risk team"
+          ],
+          [
+            "notification-service",
+            "depend_on",
+            "metrics-clickhouse"
+          ]
+        ],
+        "multi-029": [
+          [
+            "report-builder",
+            "own_by",
+            "storefront team"
+          ],
+          [
+            "shipping-planner",
+            "depend_on",
+            "queue-redis"
+          ]
+        ],
+        "multi-030": [
+          [
+            "inventory-api",
+            "own_by",
+            "devi ranganathan"
+          ],
+          [
+            "inventory-api",
+            "depend_on",
+            "notification-service"
+          ]
+        ],
+        "negated-001": [],
+        "negated-002": [],
+        "negated-003": [
+          [
+            "billing-worker",
+            "own_by",
+            "data infra team"
+          ]
+        ],
+        "negated-004": [
+          [
+            "report-builder",
+            "depend_on",
+            "metrics-clickhouse"
+          ]
+        ],
+        "negated-005": [
+          [
+            "search-indexer",
+            "own_by",
+            "aiko morland"
+          ]
+        ],
+        "negated-006": [
+          [
+            "export-scheduler",
+            "depend_on",
+            "billing-worker"
+          ]
+        ],
+        "negated-007": [],
+        "negated-008": [],
+        "negated-009": [
+          [
+            "search-indexer",
+            "depend_on",
+            "audit-postgre"
+          ]
+        ],
+        "negated-010": [
+          [
+            "invoice-renderer",
+            "own_by",
+            "aiko morland"
+          ]
+        ],
+        "negated-011": [],
+        "negated-012": [],
+        "negated-013": [],
+        "negated-014": [
+          [
+            "report-builder",
+            "depend_on",
+            "catalog-db"
+          ]
+        ],
+        "negated-015": [
+          [
+            "image-resizer",
+            "own_by",
+            "aiko morland"
+          ]
+        ],
+        "negated-016": [
+          [
+            "export-scheduler",
+            "depend_on",
+            "checkout-api"
+          ]
+        ],
+        "negated-017": [],
+        "negated-018": [],
+        "negated-019": [
+          [
+            "rate-limiter",
+            "depend_on",
+            "catalog-db"
+          ]
+        ],
+        "negated-020": [
+          [
+            "fraud-scorer",
+            "own_by",
+            "mara lindqvist"
+          ]
+        ],
+        "negated-021": [],
+        "negated-022": [],
+        "negated-023": [],
+        "negated-024": [
+          [
+            "cart-service",
+            "depend_on",
+            "ledger-db"
+          ]
+        ],
+        "negated-025": [
+          [
+            "pricing-engine",
+            "own_by",
+            "tomas okafor"
+          ]
+        ],
+        "negated-026": [],
+        "negated-027": [],
+        "negated-028": [],
+        "negated-029": [
+          [
+            "image-resizer",
+            "depend_on",
+            "orders-postgre"
+          ]
+        ],
+        "negated-030": [
+          [
+            "cart-service",
+            "own_by",
+            "aiko morland"
+          ]
+        ],
+        "negated-031": [],
+        "negated-032": [],
+        "negated-033": [
+          [
+            "billing-worker",
+            "own_by",
+            "payments team"
+          ]
+        ],
+        "negated-034": [
+          [
+            "cart-service",
+            "depend_on",
+            "orders-postgre"
+          ]
+        ],
+        "negated-035": [
+          [
+            "notification-service",
+            "own_by",
+            "ines carvalho"
+          ]
+        ],
+        "negated-036": [],
+        "negated-037": [],
+        "negated-038": [
+          [
+            "profile-api",
+            "own_by",
+            "storefront team"
+          ]
+        ],
+        "negated-039": [
+          [
+            "cart-service",
+            "depend_on",
+            "events-kafka"
+          ]
+        ],
+        "negated-040": [
+          [
+            "auth-gateway",
+            "own_by",
+            "aiko morland"
+          ]
+        ],
+        "ambiguous-001": [
+          [
+            "billing",
+            "own_by",
+            "billing team"
+          ]
+        ],
+        "ambiguous-002": [
+          [
+            "search",
+            "depend_on",
+            "atlas"
+          ]
+        ],
+        "ambiguous-003": [
+          [
+            "atlas",
+            "own_by",
+            "payments team"
+          ]
+        ],
+        "ambiguous-004": [
+          [
+            "billing",
+            "depend_on",
+            "session-redis"
+          ]
+        ],
+        "ambiguous-005": [
+          [
+            "atlas",
+            "own_by",
+            "atlas team"
+          ]
+        ],
+        "ambiguous-006": [
+          [
+            "compass",
+            "depend_on",
+            "atlas"
+          ]
+        ],
+        "ambiguous-007": [
+          [
+            "identity",
+            "own_by",
+            "platform team"
+          ]
+        ],
+        "ambiguous-008": [
+          [
+            "atlas",
+            "depend_on",
+            "queue-redis"
+          ]
+        ],
+        "ambiguous-009": [
+          [
+            "identity",
+            "own_by",
+            "identity team"
+          ]
+        ],
+        "ambiguous-010": [],
+        "ambiguous-011": [
+          [
+            "atlas",
+            "own_by",
+            "growth team"
+          ]
+        ],
+        "ambiguous-012": [],
+        "ambiguous-013": [
+          [
+            "search",
+            "own_by",
+            "search team"
+          ]
+        ],
+        "ambiguous-014": [],
+        "ambiguous-015": [
+          [
+            "compass",
+            "own_by",
+            "storefront team"
+          ]
+        ],
+        "ambiguous-016": [],
+        "ambiguous-017": [],
+        "ambiguous-018": [
+          [
+            "beacon",
+            "own_by",
+            "payments team"
+          ]
+        ],
+        "ambiguous-019": [
+          [
+            "compass",
+            "depend_on",
+            "audit-postgre"
+          ]
+        ],
+        "ambiguous-020": [
+          [
+            "compass",
+            "own_by",
+            "compass team"
+          ]
+        ],
+        "ambiguous-021": [
+          [
+            "beacon",
+            "depend_on",
+            "compass"
+          ]
+        ],
+        "ambiguous-022": [
+          [
+            "beacon",
+            "own_by",
+            "storefront team"
+          ]
+        ],
+        "ambiguous-023": [
+          [
+            "atlas",
+            "depend_on",
+            "session-redis"
+          ]
+        ],
+        "ambiguous-024": [],
+        "ambiguous-025": [
+          [
+            "compass",
+            "own_by",
+            "risk team"
+          ]
+        ],
+        "undeclared-001": [],
+        "undeclared-002": [],
+        "undeclared-003": [
+          [
+            "runbook",
+            "own_by",
+            "platform team"
+          ]
+        ],
+        "undeclared-004": [],
+        "undeclared-005": [],
+        "undeclared-006": [],
+        "undeclared-007": [],
+        "undeclared-008": [],
+        "undeclared-009": [],
+        "undeclared-010": [],
+        "undeclared-011": [],
+        "undeclared-012": [],
+        "undeclared-013": [],
+        "undeclared-014": [
+          [
+            "runbook",
+            "own_by",
+            "data infra team"
+          ]
+        ],
+        "undeclared-015": [],
+        "undeclared-016": [],
+        "undeclared-017": [],
+        "undeclared-018": [],
+        "undeclared-019": [
+          [
+            "export-scheduler runbook",
+            "own_by",
+            "platform team"
+          ]
+        ],
+        "undeclared-020": [],
+        "undeclared-021": [
+          [
+            "image-resizer",
+            "depend_on",
+            "dashboard"
+          ]
+        ],
+        "undeclared-022": [],
+        "undeclared-023": [],
+        "undeclared-024": [],
+        "undeclared-025": []
+      },
+      "round_trip_lost": []
+    }
+  ]
+}

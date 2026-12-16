@@ -79,6 +79,28 @@ def test_a_hand_added_vector_index_is_not_dumped() -> None:
     assert "`e` Array(BFloat16)\n)" in out
 
 
+def test_the_declared_index_is_kept_and_a_hand_added_one_is_removed() -> None:
+    """The dump keeps the index a migration declares on loom.chunk_vectors and drops
+    every other vector index: one added by hand to that table, and the same
+    declaration on another table."""
+    declared = (
+        "    INDEX embedding_hnsw embedding TYPE vector_similarity('hnsw', 'cosineDistance', "
+        "3072, 'b1', 32, 128) GRANULARITY 100000000"
+    )
+    by_hand = "    INDEX mine embedding TYPE vector_similarity('hnsw', 'L2Distance', 3072)"
+    body = "\n(\n    `embedding` Array(BFloat16) CODEC(NONE),\n"
+    tail = "\n)\nENGINE = MergeTree\nORDER BY tuple()"
+
+    out = ds.strip_runtime_indexes(
+        f"CREATE TABLE loom.chunk_vectors{body}{declared},\n{by_hand}{tail}"
+    )
+    assert out == f"CREATE TABLE loom.chunk_vectors{body}{declared}{tail}"
+
+    elsewhere = ds.strip_runtime_indexes(f"CREATE TABLE loom.chunks{body}{declared}{tail}")
+    assert "vector_similarity" not in elsewhere
+    assert "`embedding` Array(BFloat16) CODEC(NONE)\n)" in elsewhere
+
+
 def test_a_table_without_ddl_fails_the_dump() -> None:
     client = _Client(OBJECTS)
     client.query = lambda sql, parameters=None: (  # type: ignore[method-assign]

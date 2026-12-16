@@ -7,7 +7,9 @@ modify-written FULL (mirror-every-column) so the LLM summary text written
 by code_summary survives a rank refresh.
 
 test_map methods: `path_convention` (src/**/tests/ name-stem match) and
-`pr_cooccurrence` (source+test changed together in >= 2 merged PRs).
+`pr_cooccurrence` (source+test changed together in >= 2 merged PRs the indexed
+head contains; a live row those PRs no longer yield is tombstoned, unless they
+yield more pairs than one pass reads).
 
 Symbol fan-in: one aggregation
 over live `calls` edges per namespace becomes loom.code_symbol_stats —
@@ -46,7 +48,11 @@ from datetime import UTC, datetime
 from pathlib import PurePosixPath
 from typing import Any
 
+from server.code.app.index import erasing
+from server.code.store.index import build_row
 from server.code.store.index.graph_stats import GraphStatsState
+from server.core import org_registry
+from server.core.ch import sequential_reads
 from server.core.datetimes import naive_utc_now
 from server.core.datetimes import utc_now as _utcnow
 from server.workers import pass_context
@@ -238,8 +244,6 @@ def _path_convention_rows(org: str, ns: str, known: set[str]) -> list[dict[str, 
     stem is a substring of its stem, for stems that name at most three files.
     Looks up each substring of the test stem up to the longest source stem,
     rather than scanning every stem for every test."""
-    from server.code.store.index import build_row
-
     src_by_stem: dict[str, list[str]] = {}
     for p in known:
         if p.startswith("src/") and "/tests/" not in p:
@@ -294,7 +298,7 @@ def compute_symbol_stats(
     fan_in_nontest among the rows sharing a qualified name (tiers, overloads, template
     instantiations); a chunk carries one id, the field shows the name's number."""
     from server.code.domain.external_symbols import is_external_symbol
-    from server.code.store.index import build_row, version_now
+    from server.code.store.index import version_now
 
     ver = version or version_now()
     stamp = computed_at or naive_utc_now()
@@ -401,20 +405,22 @@ async def _refit_jit_risk(repos: list[Any], result: CodeGraphStatsResult) -> Non
     namespace, refitted when its stored fit is a week old — one QA statement
     and a ~0.3 s fit per namespace, never fatal to the pass."""
     from server.code.app.index import risk_fit
+    from server.code.domain.index.repos import derived_once
     from server.code.store.index import CodeRepo
 
     repo = CodeRepo()
-    for cfg in repos:
-        out = await risk_fit.refit_namespace(repo, cfg.org, cfg.namespace)
-        if out.status == "written":
-            result.jit_risk_fits += 1
-            result.jit_risk_fit_n = out.n
-            result.jit_risk_holdout_auc = out.holdout_auc
-            logger.info("code_graph_stats: risk fit %s — %s", cfg.label, out.detail)
-        elif out.status == "failed":
-            result.errors.append(f"{cfg.label}: jit_risk: {out.detail}")
-        else:
-            result.jit_risk_skipped += 1
+    with derived_once():  # each entry is asked for the tracker bound to it
+        for cfg in repos:
+            out = await risk_fit.refit_namespace(repo, cfg.org, cfg.namespace)
+            if out.status == "written":
+                result.jit_risk_fits += 1
+                result.jit_risk_fit_n = out.n
+                result.jit_risk_holdout_auc = out.holdout_auc
+                logger.info("code_graph_stats: risk fit %s — %s", cfg.label, out.detail)
+            elif out.status == "failed":
+                result.errors.append(f"{cfg.label}: jit_risk: {out.detail}")
+            else:
+                result.jit_risk_skipped += 1
 
 
 async def _run(result: CodeGraphStatsResult) -> None:
@@ -424,22 +430,25 @@ async def _run(result: CodeGraphStatsResult) -> None:
     from server.code.domain.index.repos import configured_repos
 
     started = time.monotonic()
-    repos = configured_repos()
+    # An org that is not active on this cell waits; a shut cell gate takes no entry.
+    refused = await org_registry.work_refused()
+    repos = [c for c in configured_repos() if org_registry.takes_work(c.org, refused)]
     # The cheap legs run for the namespaces that are owed
     # them — stats missing or older than the interval (the first-pass rule,
     # per namespace).
     due = await due_namespaces()
+    erased = {c.label for c in repos if await erasing.being_erased(c.org, c.namespace)}
     result.namespaces_refreshed = len(due)
     # Items are namespace-legs; planned up front so a pass cut
     # short still says how much it set out to do.
     result.legs_planned += len(due)
     for cfg in repos:
-        if cfg.label not in due:
+        if cfg.label not in due or cfg.label in erased:
             continue
         pass_context.set_namespace(cfg.namespace)  # Where a cut pass stopped
         pass_context.check_stop()
         try:
-            await _run_repo(cfg.org, cfg.namespace, result)
+            await _run_repo(cfg, result)
             result.legs_done += 1
         except Exception as e:
             result.errors.append(f"{cfg.label}: {type(e).__name__}: {e}")
@@ -459,6 +468,8 @@ async def _run(result: CodeGraphStatsResult) -> None:
                 ",".join(left),
             )
             break
+        if cfg.label in erased:
+            continue
         pass_context.set_namespace(cfg.namespace)
         pass_context.check_stop()
         try:
@@ -470,7 +481,7 @@ async def _run(result: CodeGraphStatsResult) -> None:
             result.errors.append(f"{cfg.label}: unit_risk: {type(e).__name__}: {e}")
             logger.exception("code_graph_stats: unit risk failed for %s", cfg.label)
             pass_context.note_failure(e, f"{cfg.namespace}:unit_risk")
-    await _refit_jit_risk(list(repos), result)
+    await _refit_jit_risk([c for c in repos if c.label not in erased], result)
 
 
 async def _run_unit_risk(org: str, ns: str, result: CodeGraphStatsResult, deadline: float) -> None:
@@ -543,11 +554,60 @@ def _rank_unchanged(live: dict[str, Any], rank: float, in_degree: int, out_degre
     )
 
 
-async def _run_repo(org: str, ns: str, result: CodeGraphStatsResult) -> None:
+# Co-change pairs one pass reads, the most co-changed first.
+_CO_CHANGE_PAIRS = 20000
+
+
+async def _co_change_rows(
+    repo: Any, org: str, ns: str
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The test map's `pr_cooccurrence` rows the ledger yields inside the indexed head,
+    and a tombstone for each live one it no longer yields: a row mined before the
+    bound applied, or from a change past a head that has moved back. A ledger that
+    fills the read is read in part, and a pair past the cut is not a pair it dropped:
+    nothing is retired. The reads are sequential: `history_bound.publish` may have
+    written the bound a moment ago, on another replica."""
+    with sequential_reads():
+        pairs = await repo.pr_file_pairs(org, ns, limit=_CO_CHANGE_PAIRS)
+        whole = len(pairs) < _CO_CHANGE_PAIRS
+        live = await repo.live_test_pairs(org, ns, "pr_cooccurrence") if whole else set()
+    mined = [
+        build_row(
+            "code_test_map",
+            org=org,
+            namespace=ns,
+            src_path=str(pr["src_path"]),
+            method="pr_cooccurrence",
+            test_path=str(pr["test_path"]),
+            confidence=min(0.9, 0.3 + 0.1 * int(pr["n"])),
+            evidence=f"co-changed in {pr['n']} PRs",
+        )
+        for pr in pairs
+    ]
+    gone = live - {(r["src_path"], r["test_path"]) for r in mined}
+    now = naive_utc_now()
+    retired = [
+        build_row(
+            "code_test_map",
+            org=org,
+            namespace=ns,
+            src_path=src,
+            method="pr_cooccurrence",
+            test_path=test,
+            tombstoned_at=now,
+        )
+        for src, test in sorted(gone)
+    ]
+    return mined, retired
+
+
+async def _run_repo(cfg: Any, result: CodeGraphStatsResult) -> None:
+    from server.code.app.index import history_bound
     from server.code.domain.index.pagerank import degrees, pagerank
-    from server.code.store.index import CodeRepo, build_row
+    from server.code.store.index import CodeRepo
     from server.embedding.embedder import get_embedder
 
+    org, ns = cfg.org, cfg.namespace
     repo = CodeRepo()
     model = get_embedder().model_name
 
@@ -556,6 +616,9 @@ async def _run_repo(org: str, ns: str, result: CodeGraphStatsResult) -> None:
     if not file_hashes:
         return
     known = set(file_hashes)
+    # The co-change rows below are mined inside the indexed head. The ingest pass
+    # publishes that bound after its last leg, which can be after this pass starts.
+    await history_bound.publish(cfg, repo)
 
     raw_includes = await repo.include_edges(org, ns)
     edges = _resolve_includes(raw_includes, known)
@@ -597,6 +660,10 @@ async def _run_repo(org: str, ns: str, result: CodeGraphStatsResult) -> None:
             if live is not None:
                 row = CodeRepo.tombstone_of("code_summaries", live)  # full mirror
                 row["tombstoned_at"] = None
+                # Just above the version read: a tombstone or a new summary
+                # written since carries a later clock version and wins, so
+                # the rank copy never brings back a card retired meanwhile.
+                row["version"] = int(live["version"]) + 1
                 row["pagerank"] = rank
                 row["in_degree"] = ind
                 row["out_degree"] = outd
@@ -623,22 +690,11 @@ async def _run_repo(org: str, ns: str, result: CodeGraphStatsResult) -> None:
     # loop (and the supervisor lease it renews) keeps running.
     test_rows = await asyncio.to_thread(_path_convention_rows, org, ns, known)
     pass_context.check_stop()  # the thread ran on past a lost lease
-    pairs = await repo.pr_file_pairs(org, ns)
-    for pr in pairs:
-        test_rows.append(
-            build_row(
-                "code_test_map",
-                org=org,
-                namespace=ns,
-                src_path=str(pr["src_path"]),
-                method="pr_cooccurrence",
-                test_path=str(pr["test_path"]),
-                confidence=min(0.9, 0.3 + 0.1 * int(pr["n"])),
-                evidence=f"co-changed in {pr['n']} PRs",
-            )
-        )
-    for start in range(0, len(test_rows), 5000):
-        await repo.insert_rows("code_test_map", test_rows[start : start + 5000])
+    mined, retired = await _co_change_rows(repo, org, ns)
+    test_rows += mined
+    written = test_rows + retired
+    for start in range(0, len(written), 5000):
+        await repo.insert_rows("code_test_map", written[start : start + 5000])
     result.test_map_rows = len(test_rows)
     await _publish_test_map(repo, org, ns, len(test_rows), head)
 

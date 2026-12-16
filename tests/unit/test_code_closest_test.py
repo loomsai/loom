@@ -88,6 +88,7 @@ class _Input:
     facets = [{"kind": k, "name": n} for k, n in ASK]
     limit = 5
     closest = True
+    at_commit = ""
 
 
 def test_handler_closest_branch(monkeypatch) -> None:

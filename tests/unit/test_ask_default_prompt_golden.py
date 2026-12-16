@@ -127,3 +127,36 @@ def test_default_window_lines_name_no_speaker() -> None:
 if __name__ == "__main__":
     if "--capture" in sys.argv:
         _capture()
+
+
+@pytest.mark.asyncio
+async def test_synthesis_prompt_keeps_cyrillic_memory_readable() -> None:
+    word = "\u044f\u043d\u0442\u0430\u0440\u044c"
+    excerpt = json.dumps(f"Code word: {word}") + " (#code_word)"
+    run = await _run("unicode", "What is the code word?", [_hit("code_word", excerpt)])
+
+    assert f'"Code word: {word}" (#code_word)' in run["user"]
+    assert r"\u044f" not in run["user"]
+
+
+@pytest.mark.parametrize(
+    "excerpt",
+    [
+        json.dumps(r"Path contains \u044f") + " (#code_word)",
+        r"Plain text contains \u044f",
+        r'"\u044f incomplete',
+        r'"\ud800" (#code_word)',
+        r'"\u044f" (#another_key)',
+    ],
+)
+def test_memory_prompt_preserves_literal_or_incomplete_escapes(excerpt: str) -> None:
+    assert rendering._memory_text(_hit("code_word", excerpt)) == excerpt
+
+
+def test_unicode_preview_keeps_json_quotes_and_its_key() -> None:
+    encoded = r'{"word": "\u044f\u0022"} (#code_word)'
+
+    decoded = rendering._memory_text(_hit("code_word", encoded))
+
+    assert decoded.endswith(" (#code_word)")
+    assert json.loads(decoded.removesuffix(" (#code_word)")) == {"word": '\u044f"'}

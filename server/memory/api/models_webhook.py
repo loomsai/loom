@@ -31,7 +31,9 @@ class WebhookRegisterInput(BaseModel):
     # other than a-z and 0-9 as `_` plus two hex digits.
     secret_ref: str = Field(..., min_length=1, max_length=256)
     # The event types to send; default every one.
-    events: list[EventType] = Field(default_factory=lambda: list(EVENT_TYPES), min_length=1)
+    events: list[EventType] = Field(
+        default_factory=lambda: list(EVENT_TYPES), min_length=1, fail_fast=True
+    )
 
 
 class WebhookInfo(BaseModel):

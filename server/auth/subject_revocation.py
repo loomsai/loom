@@ -19,32 +19,17 @@ wrote nothing, one in `finish` left the revocation in force.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
 from server.auth import revocation
 from server.core.datetimes import as_aware_utc
-from server.core.principals import is_reserved_subject, org_of_end_user_revocation
+from server.core.principals import org_of_end_user_revocation
 from server.observability import audit
 
-NO_TOKEN = (
-    "no token is revoked by that subject; revoke an end user as "
-    "<org>/user:<id>, the id as its issuer signs it (lowercase)"
-)
-
-
-def refusal(subject: str) -> str | None:
-    """Why revoking `subject` would end no token, or None."""
-    if not subject.strip():
-        return "a subject is required"
-    if "\x00" in subject:  # the prefixed keys are an operator cutoff's and SCIM's
-        return "a subject may not contain a NUL character"
-    if is_reserved_subject(subject) and not org_of_end_user_revocation(subject):
-        # No token's sub is a bare principal, and an end user's key is built from
-        # a lowercase id under a named org: any other spelling cuts off no one.
-        return NO_TOKEN
-    return None
+log = logging.getLogger(__name__)
 
 
 def cutoff(issued_before: datetime) -> datetime:
@@ -149,10 +134,12 @@ async def finish(subject: str, row: dict[str, Any], kept: bool, *, by: str, org:
             outright = at is None
             in_force = None if at is None else datetime.fromtimestamp(at, UTC)
             families = await oauth_store.session_families(subject)
-            sessions = sum(
-                revocation.kills(at, newest) and not revocation.is_revoked(family)
+            killed = [
+                family
                 for family, newest in families.items()
-            )
+                if revocation.kills(at, newest) and not revocation.is_revoked(family)
+            ]
+            sessions = len(killed) - len(await _ended_before(killed))
         tokens = len(await service_accounts.revoke_created_by([subject], revoked_by=by))
     finally:  # a revocation that landed is recorded, even if the marking did not finish
         end_user_org = org_of_end_user_revocation(subject)
@@ -171,10 +158,24 @@ async def finish(subject: str, row: dict[str, Any], kept: bool, *, by: str, org:
     )
 
 
+async def _ended_before(families: list[str]) -> set[str]:
+    """Those of `families` a logout, a replay or a refusal ended earlier, whose
+    revocation rows lapsed: an ended key outlives every refresh-token grant
+    `session_families` reads (oauth._ended_key_until). An unreadable read counts
+    none, so an outage can only raise the count, never stop the revocation."""
+    from server.auth import claims, oauth
+
+    try:
+        return await oauth.store.ended_families(families)
+    except claims.Busy as e:
+        log.warning("revocation: could not read whether %d sessions ended: %s", len(families), e)
+        return set()
+
+
 async def revoke_subject(
     subject: str, *, by: str, org: str, reason: str = "", at: datetime | None = None
 ) -> Revoked:
-    """`record` then `finish`. The caller has checked `refusal`."""
+    """`record` then `finish`. The caller has checked `principals.revocation_refusal`."""
     row, kept = await record(subject, by=by, reason=reason, at=at)
     return await finish(subject, row, kept, by=by, org=org)
 

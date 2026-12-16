@@ -42,6 +42,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from server.observability import degradations
 from server.settings import settings
 from server.tracker.domain.patch_presence import (
     EXACT,
@@ -189,7 +190,8 @@ async def _git_rc(git_dir: str, *args: str, timeout_s: float) -> tuple[int, str]
     )
     try:
         out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
-    except TimeoutError:
+    except TimeoutError as e:
+        degradations.partial("git_mirror", "patch_history_timed_out", e)
         return -1, ""
     finally:
         # a deadline or the caller cancelling (code_backport) must not leave a
@@ -285,14 +287,15 @@ async def line_history(
 ) -> LineHistory:
     """One removed line the tip lacks: never in the branch's first-parent
     history for that path (`never`), or there once and removed since
-    (`removed`, with the commit that changed its count)."""
+    (`removed`, with the commit that changed its count). A refused `git log`
+    raises `MirrorReadError`."""
     if timeout_s is None:
         timeout_s = settings.tracker_patch_line_timeout_s
     rc, sha, _, _ = await _last_count_change(git_dir, branch, path, norm, timeout_s=timeout_s)
     if rc == -1:
         return LineHistory(path, norm, "deadline")
-    if rc != 0:
-        return LineHistory(path, norm, "error:git")
+    if rc != 0:  # `log -S` finding nothing exits 0
+        raise MirrorReadError(f"git log exited {rc} for {path}")
     return LineHistory(path, norm, REMOVED if sha else NEVER, commit=sha[:12])
 
 
@@ -319,7 +322,8 @@ async def line_origin(
 ) -> LineHistory:
     """One added line the tip HAS: the commit that brought it, and whether
     that commit names the fix (`picked`) or not (`added`: the line may be
-    generic, or the pick was squashed into something unnamed)."""
+    generic, or the pick was squashed into something unnamed). A refused
+    `git log` raises `MirrorReadError`."""
     if timeout_s is None:
         timeout_s = settings.tracker_patch_line_timeout_s
     rc, sha, subject, body = await _last_count_change(
@@ -331,22 +335,29 @@ async def line_origin(
     )
     if rc == -1:
         return LineHistory(path, norm, "deadline")
-    if rc != 0 or not sha:
-        return LineHistory(path, norm, "error:git" if rc != 0 else NEVER)
+    if rc != 0:
+        raise MirrorReadError(f"git log exited {rc} for {path}")
+    if not sha:
+        return LineHistory(path, norm, NEVER)
     state = PICKED if names_fix(subject, body, pr_number=pr_number, merge_sha=merge_sha) else ADDED
     return LineHistory(path, norm, state, commit=sha[:12], subject=subject.strip())
 
 
 async def _unreadable_ref(git_dir: str, branch: str, *, timeout_s: float) -> str:
     """Why `branch` has no tip to read ("no_branch_ref", "deadline"), or "" when it
-    does. A path read against a ref the mirror lacks, or a mirror that is not
-    there, fails like any other read, so only a resolved tip may read as
-    `path_absent`."""
-    if not branch or not git_dir:
+    does. A path read against a ref the mirror lacks fails like any other read,
+    so only a resolved tip may read as `path_absent`. Only a missing ref (no branch
+    name, or exit 1) is `no_branch_ref`; no mirror, or one git cannot read, raises
+    `MirrorReadError`."""
+    if not branch:
         return "no_branch_ref"
+    if not git_dir:
+        raise MirrorReadError(f"no mirror to read {branch}")
     rc, _ = await _git_rc(
         git_dir, "rev-parse", "--verify", "-q", f"{branch}^{{commit}}", timeout_s=timeout_s
     )
+    if rc not in (0, -1, 1):
+        raise MirrorReadError(f"git rev-parse exited {rc} for {branch}")
     return "" if rc == 0 else "deadline" if rc == -1 else "no_branch_ref"
 
 
@@ -397,7 +408,7 @@ async def branch_history(
     present_added: list[tuple[str, str]] = []
     for (p, (a, r)), tip in zip(per_path.items(), tips, strict=True):
         if isinstance(tip, BaseException):
-            hp.reason = f"error:{type(tip).__name__}"
+            hp.reason = _unread(tip)
             hp.ms = int((time.monotonic() - started) * 1000)
             return hp
         if tip is None:
@@ -444,14 +455,24 @@ async def branch_history(
     if probes:
         results = await asyncio.gather(*coros, return_exceptions=True)
         for (p, x), res in zip(probes, results, strict=True):
-            hp.lines.append(
-                LineHistory(p, x, f"error:{type(res).__name__}")
-                if isinstance(res, BaseException)
-                else res
-            )
+            hp.lines.append(_unread_line(p, x, res) if isinstance(res, BaseException) else res)
         decide_history(hp) if leg == "removed" else decide_origin(hp)
     hp.ms = int((time.monotonic() - started) * 1000)
     return hp
+
+
+def _unread(error: BaseException) -> str:
+    """A tip read that raised: the branch is left undecided, and named in `degraded`."""
+    degradations.partial("git_mirror", "patch_history_unread", error)
+    return f"error:{type(error).__name__}"
+
+
+def _unread_line(path: str, line: str, error: BaseException) -> LineHistory:
+    """A line probe that raised: the branch stays undecided (`error:*`, or
+    `deadline` when another probe timed out) unless another probe names the pick,
+    and the probe is named in `degraded`."""
+    degradations.partial("git_mirror", "patch_history_line_unread", error)
+    return LineHistory(path, line, f"error:{type(error).__name__}")
 
 
 def history_leg(hp: HistoryPresence) -> str:

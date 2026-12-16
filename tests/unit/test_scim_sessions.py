@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import time
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -31,12 +32,13 @@ def session(people, monkeypatch):
         minted.append((args, kwargs))
         return "unit-session-access"
 
-    async def rotate(grant, refresh):
+    async def rotate(grant, refresh, provider):
         rotated.append(grant["upstream_refresh"])
-        return "unit-upstream-next"
+        return oidc.Refreshed("unit-upstream-next", "", "")
 
-    async def revoke(value):
+    async def revoke(value, **kw: Any):
         revoked.append(value)
+        return True
 
     async def not_revoked(*args, **kwargs):
         return False
@@ -84,7 +86,7 @@ def grant(**changes):
 
 
 async def test_callback_requires_provisioning_before_jit_writes(people, session, monkeypatch):
-    async def read_identity(email):
+    async def read_identity(email, **kw: Any):
         return None
 
     async def no_jit(*args, **kwargs):
@@ -173,11 +175,11 @@ async def test_local_outage_puts_back_identical_refresh_before_upstream_rotation
 async def test_later_outage_keeps_an_already_rotated_upstream_credential(
     people, session, monkeypatch
 ):
-    async def rotated_then_unavailable(current, refresh):
+    async def rotated_then_unavailable(current, refresh, provider):
         session["rotated"].append(current["upstream_refresh"])
         authz.forget_ended("identity", "alice")
         people.unavailable = True
-        return "unit-upstream-next"
+        return oidc.Refreshed("unit-upstream-next", "", "")
 
     monkeypatch.setattr(oauth, "_ask_identity_provider", rotated_then_unavailable)
     await session["store"].save_refresh("unit-refresh", grant())
@@ -223,10 +225,10 @@ async def test_native_refresh_row_and_parser_keep_the_optional_email(session, mo
 
     store = oauth_store.ClickHouseStore()
     monkeypatch.setattr(store, "_ch", lambda: Rows())
-    parsed = await store._refresh_grant("unit-id")
+    parsed = await store.refresh_grant("unit-id")
     assert parsed["verified_email"] == EMAIL
     del row["verified_email"]
-    assert (await store._refresh_grant("unit-id"))["verified_email"] == ""
+    assert (await store.refresh_grant("unit-id"))["verified_email"] == ""
 
 
 async def test_refresh_put_back_preserves_held_cas_values_and_email(session):

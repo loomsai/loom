@@ -1,0 +1,15 @@
+{
+  "about": "Prompts with a history cue whose other words match no seeded turn of test_session_recall_fixture.py: context.pack with history_cue must inject no past-session turn for any of them.",
+  "prompts": [
+    "why did we change this?",
+    "what did we decide about it last time?",
+    "last time, what was the plan?",
+    "in the previous session we talked about something",
+    "have we ever seen this before?",
+    "have we tried that already?",
+    "what did I agree on about that?",
+    "why did we do it this way?",
+    "in our earlier conversation, what happened?",
+    "have I discussed this before?"
+  ]
+}

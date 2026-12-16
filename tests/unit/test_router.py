@@ -104,6 +104,15 @@ class _Directory:
         name = self.placements.get(org)
         return (name, self.cells[name].host) if name else None
 
+    async def placement_read(self, name: str, org: str) -> directory.PlacementRead | None:
+        self._check()
+        row = self.cells.get(name)
+        if row is None:
+            return None
+        return directory.PlacementRead(
+            row.credential_sha256, row.credential_next_sha256, self.placements.get(org)
+        )
+
     async def set_limit(self, name: str, **fields: Any) -> directory.Cell:
         self._check()
         expected = fields.pop("expected")
@@ -115,6 +124,14 @@ class _Directory:
     async def ping(self) -> None:
         self.pings += 1
         self._check()
+
+    async def routing(self) -> tuple[list[dict[str, Any]], list[tuple[str, str]]]:
+        return [], []
+
+    async def org_feed(
+        self, after: int, limit: int, top: int | None = None
+    ) -> tuple[int, list[Any]]:
+        return 0, []
 
 
 @pytest.fixture
@@ -134,8 +151,11 @@ def fake(monkeypatch: pytest.MonkeyPatch) -> _Directory:
         "first_cell_named",
         "place",
         "lookup",
+        "placement_read",
         "ping",
         "set_limit",
+        "routing",
+        "org_feed",
     ):
         monkeypatch.setattr(directory, name, getattr(d, name))
     return d
@@ -620,6 +640,43 @@ def test_the_router_runs_only_against_a_directory_of_its_own(
     assert (refused in router_cli._refusal()) if refused else router_cli._refusal() == ""
 
 
+@pytest.mark.parametrize(
+    ("key_id", "held", "code", "says"),
+    [
+        (9, 0, 2, "no key 9 is set"),
+        (2, 0, 2, "key 2 is the newest"),
+        (1, 3, 1, "3 rows are held under key 1"),
+        (1, 0, 0, "no row is held under key 1"),
+    ],
+    ids=["unknown", "newest", "rows left", "removable"],
+)
+def test_check_key_clears_a_key_only_when_no_row_is_held_under_it(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    key_id: int,
+    held: int,
+    code: int,
+    says: str,
+) -> None:
+    from server.cli.app import main
+    from server.router import identity
+
+    asked: list[int] = []
+
+    async def rows_under(key: int) -> int:
+        asked.append(key)
+        return held
+
+    monkeypatch.setattr(router_cli, "_refusal", lambda: "")
+    monkeypatch.setattr(identity, "keyring", lambda: {1: b"old", 2: b"new"})
+    monkeypatch.setattr(identity, "rows_under", rows_under)
+    monkeypatch.setattr(directory, "close", AsyncMock())
+    assert main(["router", "identity", "check-key", str(key_id)]) == code
+    out = capsys.readouterr()
+    assert says in out.out + out.err
+    assert asked == ([key_id] if key_id == 1 else [])  # a refused key reads no row
+
+
 def _state(client: TestClient, name: str = "eu-1", *, token: str = TOKEN) -> Any:
     return client.get(f"/cells/v1/cells/{name}", headers={"Authorization": f"Bearer {token}"})
 
@@ -649,6 +706,62 @@ def test_a_state_read_needs_the_named_cells_own_credential(
 ) -> None:
     fake.cells["eu-1"] = _row(is_first=True, state="attaching")
     assert _state(_client(), path, token=token).status_code == 401
+
+
+def _placement_read(
+    client: TestClient, org: str | None, *, cell: str = "eu-1", token: str = TOKEN
+) -> Any:
+    return client.get(
+        f"/cells/v1/cells/{cell}/placement",
+        params={"org": org} if org is not None else None,
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+
+def test_a_cell_reads_an_orgs_placement_with_its_own_credential(fake: _Directory) -> None:
+    """The cell an org is placed in, or null for one placed nowhere (the public lookup
+    names the first cell there); nothing is placed."""
+    fake.cells["eu-1"] = _row(is_first=True)
+    fake.placements["far"] = "us-1"
+    client = _client()
+    assert _placement_read(client, "far").json() == {"org": "far", "cell": "us-1"}
+    assert _placement_read(client, "new").json() == {"org": "new", "cell": None}
+    assert fake.placements == {"far": "us-1"}
+    assert _placement_read(client, "far", token=US_TOKEN).status_code == 401
+    assert _placement_read(client, None).status_code == 400
+    fake.down = True
+    assert _placement_read(client, "other").status_code == 503
+
+
+def test_a_cells_placement_reads_are_limited_per_minute(
+    fake: _Directory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each read costs the directory a statement: past the per-cell budget the route
+    answers 429 with the wait, and another cell keeps its own budget."""
+    monkeypatch.setattr(settings, "router_placements_per_minute", 2)
+    client = _client()
+    assert [_placement_read(client, f"o-{i}").status_code for i in range(3)] == [200, 200, 429]
+    refused = _placement_read(client, "o-3")
+    assert refused.status_code == 429 and int(refused.headers["retry-after"]) >= 1
+    assert _placement_read(client, "o-4", cell="us-1", token=US_TOKEN).status_code == 200
+    assert _place(client, "o-5").status_code == 200  # placements keep their own budget
+
+
+def test_a_placement_read_checks_the_credential_against_the_fresh_row(
+    fake: _Directory,
+) -> None:
+    """Another replica took --finish while this one still caches the old hash: the old
+    credential passes the cache and is refused by the row read with the placement."""
+    new = "rotated-credential-0123456789abcdef"
+    sha = hashlib.sha256(new.encode()).hexdigest()
+    fake.cells["eu-1"] = _row(is_first=True, credential_next_sha256=sha)
+    client = _client()
+    assert _placement_read(client, "far").status_code == 200  # caches (old, new)
+    fake.cells["eu-1"] = _row(is_first=True, credential_sha256=sha)
+    reads = fake.credential_reads
+    assert _placement_read(client, "far").status_code == 401
+    assert _placement_read(client, "far", token=new).status_code == 200
+    assert fake.credential_reads > reads  # the refusal dropped the stale cache
 
 
 def test_a_state_read_with_no_bearer_reads_nothing(fake: _Directory) -> None:

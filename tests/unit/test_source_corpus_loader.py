@@ -48,7 +48,11 @@ def world(monkeypatch):
             "chunk_idx": 3,
             "content": "Checked chunk",
             "doc_version": 10,
-            "chunk_metadata": '{"revision":0,"section_path":["Notes"],"locator":{"page":2}}',
+            "chunk_metadata": (
+                '{"revision":0,"section_path":["Notes"],"char_start":40,"locator":{"page":2}}'
+            ),
+            "hidden_reason": "",
+            "hidden": 0,
         },
     )
     plan = SimpleNamespace(
@@ -58,7 +62,7 @@ def world(monkeypatch):
         current=lambda _item: True,
         check=AsyncMock(return_value=[admitted]),
     )
-    ordinary = AsyncMock(return_value=[])
+    ordinary = AsyncMock(return_value=([], 0))
     monkeypatch.setattr(documents, "get_one", AsyncMock(return_value=None))
     monkeypatch.setattr(source_documents, "get", AsyncMock(return_value=checked))
     monkeypatch.setattr(source_documents, "chunks", AsyncMock(return_value=[hydrated]))
@@ -73,15 +77,36 @@ async def load(world, uris=None):
 async def test_admitted_chunks_keep_public_uri_structure_and_recorded_serving_pair(world):
     result = await load(world)
     assert result.documents == 1 and result.proofs.mirrored
-    assert result.chunks == [CorpusChunk(URI, 3, "Checked chunk", ("Notes",), 0, {"page": 2})]
+    # its place in the stored document too, which places a meeting chunk's turns
+    assert result.chunks == [
+        CorpusChunk(
+            URI, 3, "Checked chunk", ("Notes",), 0, {"page": 2}, (NS, URI + "#source"), 40, 53
+        )
+    ]
     source_documents.chunks.assert_awaited_once_with(world[0], world[2], model="fixture")
+
+
+async def test_a_mirrored_chunk_the_original_hid_is_left_out_and_counted(world):
+    """Only a person's read (`include_hidden`) gets it, led by its label."""
+    _plan, _ordinary, _checked, hydrated = world
+    hydrated.row.update(hidden_reason="low_contrast", hidden=1)
+
+    left_out = await load(world)
+    assert left_out.chunks == [] and left_out.hidden_omitted == 1
+
+    plan, ordinary, _checked, _hydrated = world
+    read = await app.load(
+        plan, "team", [URI], ordinary_chunks=ordinary, model="fixture", include_hidden=True
+    )
+    assert [c.text for c in read.chunks] == ["[hidden in the original: white text]\nChecked chunk"]
+    assert read.hidden_omitted == 0
 
 
 async def test_existing_ordinary_chunks_win_even_without_document_head(world):
     _plan, ordinary, _checked, _hydrated = world
-    ordinary.return_value = [CorpusChunk(URI, 1, "Ordinary legacy chunk")]
+    ordinary.return_value = ([CorpusChunk(URI, 1, "Ordinary legacy chunk")], 0)
     result = await load(world)
-    assert result.chunks == ordinary.return_value and result.documents == 1
+    assert result.chunks == ordinary.return_value[0] and result.documents == 1
     assert not result.proofs.mirrored
     documents.get_one.assert_not_awaited()
     source_documents.get.assert_not_awaited()
@@ -117,7 +142,7 @@ async def test_empty_or_failed_checked_chunk_read_contributes_nothing(world, chu
 
 async def test_later_mirror_failure_discards_every_mirror_but_preserves_ordinary_corpus(world):
     plan, ordinary, _checked, _hydrated = world
-    ordinary.side_effect = [[], [], [CorpusChunk("ordinary", 0, "Ordinary")]]
+    ordinary.side_effect = [([], 0), ([], 0), ([CorpusChunk("ordinary", 0, "Ordinary")], 0)]
 
     async def get(_plan, _namespace, uri):
         if uri != URI:

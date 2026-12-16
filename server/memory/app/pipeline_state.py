@@ -36,21 +36,43 @@ class WorkflowState:
     operator_policy: str = ""
     max_tokens: int = 4096
     extra_tags: list[str] = field(default_factory=list)
-    # Per-call fallback for bi-temporal `valid_at`. Applied to every
-    # emitted fact that the extractor didn't anchor itself. None =
-    # leave the row's valid_at NULL.
+    # The downgrade the request declared for every extracted fact (`imported`); None
+    # stores the class the fact's trace implies, `extracted`.
+    source_class: str | None = None
+    # Per-call fallback for bi-temporal `valid_at`: the first stand-in start for a fact
+    # the extractor gave no start, or one on a later day than its end, unless the fact
+    # ended on or before it (`_stand_in_start`). None = no call default.
     valid_at: datetime | None = None
 
     # Populated by fetch_existing_memories step
     existing_memories: list[dict[str, str]] = field(default_factory=list)
+    # Whether the capture declared that it counts user corrections (`count_user_corrections`).
+    count_user_corrections: bool = False
+    # Whether it is asked for them: declared, and every switch open (the fetch step
+    # decides, `user_corrections.should_ask`). Only then are heads read, the corrections call
+    # made and events written.
+    ask_user_corrections: bool = False
+    # The memory keys the session was served: the plugin's stash, then (fetch step) the run's
+    # receipt keys too. Empty unless the capture counts user corrections.
+    served_keys: list[str] = field(default_factory=list)
+    # The heads of served keys the corrections call is shown. Never part of
+    # existing_memories: the fact call and every step after it read none of them.
+    served_heads: list[dict[str, str]] = field(default_factory=list)
 
     # Populated by fetch_namespace_categories step. Each entry:
     # {name, description, summary}. The extractor sees these so emitted
     # tags anchor to the registered taxonomy instead of inventing synonyms.
     namespace_categories: list[dict[str, str]] = field(default_factory=list)
+    # The namespace's accepted entity types, (name, description) in name order, and its
+    # accepted verbs: the extraction prompt offers them, the write keeps only those types.
+    namespace_entity_types: list[tuple[str, str]] = field(default_factory=list)
+    namespace_verbs: list[str] = field(default_factory=list)
 
     # Populated by llm_extract step
     extracted_facts: list[dict[str, Any]] = field(default_factory=list)
+    # The user corrections the corrections call listed, unchecked; None when the capture
+    # was not asked or the call went unanswered (the turns were not examined).
+    user_corrections: list[dict[str, Any]] | None = None
     # Per-call override of the coverage sweep.
     coverage_sweep: bool | None = None
     # Per-call pin of the extractor's response cache
@@ -62,6 +84,13 @@ class WorkflowState:
     # The agent a filed rule is for (`agent_rules.request_rule_agent`):
     # a pinned token's signed agent, else the body's; '' files nothing.
     rule_agent: str = ""
+    # Capture review, settled on the request path (`extract.handler`): every fact waits
+    # for its writer's review (`proposed`).
+    propose: bool = False
+    # The latest offer of a review made in an earlier session (`expire_offered_before`):
+    # before writing, the writer's waiting captures offered before it are expired as the
+    # rule says (`capture_review.expire`), also when the batch is served.
+    expire_before: datetime | None = None
     # Rules that wrote a new candidate or this session's support of one.
     learning_candidates: int = 0
     segments: int = 1
@@ -94,10 +123,21 @@ class WorkflowState:
     llm_cache_hits: int = 0
     llm_cache_misses: int = 0
 
+    # Populated by verify_durable step: (fact, memory_id) of each stored undecided
+    # memory a user's decision adopts, one fact per memory.
+    adopting: list[tuple[dict[str, Any], str]] = field(default_factory=list)
+
     # Populated by bulk_write step
     written: list[dict[str, Any]] = field(default_factory=list)
-    # The entries bulk_set refused: {memory_key, verdict} each.
+    # Stored undecided memories revised into the decision a user turn made (adopted),
+    # and (memory_key, memory_id, fact) of each, for its evidence links.
+    adopted: int = 0
+    adopted_links: list[tuple[str, str, dict[str, Any]]] = field(default_factory=list)
+    # The facts not written: {memory_key, verdict} for each entry bulk_set refused and
+    # each one skipped before it for a value its writer deleted.
     refused: list[dict[str, str]] = field(default_factory=list)
+    # The keys among `written` that bulk_set stored as a proposal.
+    proposed: list[str] = field(default_factory=list)
 
     # Pipeline metadata
     # Wall time per step (`step.<step_id>`) and, carried up from the bulk
@@ -109,10 +149,15 @@ class WorkflowState:
     skipped_non_durable: int = 0
     skipped_unverified: int = 0
     skipped_session_echo: int = 0
-    # Keys the session's Loom tools served (from the caller).
-    recalled_keys: list[str] = field(default_factory=list)
     # Text the session's own Loom tool calls carried.
     session_values: list[str] = field(default_factory=list)
+    # The files the client found changed in the checkout when the session ended, each
+    # with the time it was last written (ISO 8601) and the definitions the client named
+    # in its changed lines; None when it reported none.
+    changed_files: list[tuple[str, str, tuple[str, ...]]] | None = None
+    # The files that are no test which a session capture's session changed
+    # (`fix_records.activity_of` reads them); empty for any other capture.
+    session_changes: tuple[str, ...] = ()
     errors: list[str] = field(default_factory=list)
     # Drop accounting (see memory/app/drops.py for the durable ledger):
     # fact objects the parser discarded, facts the judge graded WRONG, and
@@ -121,6 +166,17 @@ class WorkflowState:
     dropped_parse: int = 0
     dropped_judge_wrong: int = 0
     key_collisions: int = 0
+
+    @property
+    def declared(self) -> bool:
+        """Whether the request declared a class for its facts (`imported` for an
+        imported transcript)."""
+        return self.source_class is not None
+
+    def prompt_memories(self) -> list[dict[str, str]]:
+        """The memories the corrections call is shown, in the order its indices name them:
+        the nearest rows, then the served heads."""
+        return [*self.existing_memories, *self.served_heads]
 
 
 # A step is an async callable: (state, config) -> state (mutated in place)

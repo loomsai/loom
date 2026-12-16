@@ -497,7 +497,6 @@ class _Repo:
 @pytest.fixture(autouse=True)
 def _fresh_cache() -> None:
     ingest_headers._header_cache.clear()
-    ingest_headers._sibling_includes.clear()
 
 
 async def test_header_context_reads_the_sibling_first_and_stops_when_nothing_is_left() -> None:
@@ -594,7 +593,7 @@ async def test_reingesting_a_header_forgets_its_cached_text() -> None:
         hstats,
     )
     assert ("o", "n", "src/Processors/Holder.h") not in ingest_headers._header_cache
-    ingest_headers._header_cache[("o", "n", "x.h")] = "t"
+    ingest_headers._header_cache.put(("o", "n", "x.h"), "t")
     ingest_headers.forget_header("o", "n", "x.h")
     assert ("o", "n", "x.h") not in ingest_headers._header_cache
 

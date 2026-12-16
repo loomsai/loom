@@ -535,7 +535,7 @@ def test_list_pages_are_paced(
         slept.append(seconds)
 
     monkeypatch.setattr(linear, "PAGE_PACE_S", 0.5)
-    monkeypatch.setattr(linear, "_sleep", _sleep)
+    monkeypatch.setattr(linear, "pause", _sleep)
     tracker.projects[PROJECT] = [_node(n, f"2026-01-0{n}T00:00:00.000Z") for n in (1, 2, 3, 4, 5)]
     _sync()
     assert slept == [0.5, 0.5]  # three pages of the first project, one of the other
@@ -581,3 +581,20 @@ def test_an_address_taken_during_the_fetch_is_counted_skipped(
     assert world.upserts == []
     assert world.docs[uri]["actor"] == "human:ann"
     assert (result.skipped, result.changed) == (1, 0)
+
+
+def test_a_quiet_turn_sends_the_stated_number_of_requests(world: _World, tracker: _Tracker) -> None:
+    """Fails when a quiet turn of a shared project source (two projects of one document
+    each) sends more or fewer requests than tests/unit/source_quiet_turns.py and the
+    page state."""
+    from tests.unit.source_quiet_turns import by_name
+
+    tracker.projects[PROJECT] = [_node(1, "2026-01-01T00:00:00.000Z")]
+    tracker.projects[OTHER] = [_node(2, "2026-01-02T00:00:00.000Z")]
+    first = _sync()
+    assert (first.changed, _detail(world)["status"]) == (2, "ok")
+    tracker.requests.clear()
+    world.upserts.clear()
+    quiet = _sync()
+    assert (quiet.changed, quiet.removed, world.upserts) == (0, 0, [])
+    assert len(tracker.requests) == by_name("linear").requests

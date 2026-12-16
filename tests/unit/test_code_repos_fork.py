@@ -1,7 +1,8 @@
 """`code.repos` takes the checkout's remotes as ordered
 `repos` candidates — the first one the caller reads wins — and a candidate
 that is a GitHub fork resolves to its parent, then its source, through the
-same per-entry gate (no new access path)."""
+same per-entry gate (no new access path). GitHub is asked only about a
+candidate the request names on github.com."""
 
 from __future__ import annotations
 
@@ -17,11 +18,14 @@ from server.auth.context import set_current_auth
 from server.auth.jwt import AuthInfo
 from server.code.app import index_status
 from server.code.app import repos as repos_mod
+from server.observability import degradations
 from server.operations.base import Role
 from server.settings import settings
 from tests.unit.code_fixtures import repo_config
 
 ORG = "clickhouse"
+# A candidate named on the public code host: the only kind the fork lookup asks about.
+_GH = "https://github.com/"
 
 
 def _cfg(ns: str, repo: str, org: str = ORG):
@@ -83,7 +87,7 @@ def plane(monkeypatch):
     monkeypatch.setattr(authz, "check_authorized", _gate)
 
     async def _state(auth):
-        return {}, {}, {}, None
+        return repos_mod._DirectoryState({}, {}, {}, {}, None)
 
     monkeypatch.setattr(repos_mod, "_repo_directory_state", _state)
     nc.reset()
@@ -154,12 +158,12 @@ async def test_an_unreadable_candidate_yields_to_the_next(plane, github) -> None
 async def test_a_fork_resolves_to_its_parent_then_source(plane, github) -> None:
     answers, calls = github
     answers["someone/clickhouse"] = ["someone-else/ClickHouse", "ClickHouse/ClickHouse"]
-    rows = await _repos(repos=["someone/ClickHouse"])
+    rows = await _repos(repos=[_GH + "someone/ClickHouse"])
     assert [r.namespace for r in rows] == ["code-clickhouse"]
     assert rows[0].matched_via == "fork_of" and rows[0].checkout_slug == "someone/clickhouse"
     assert calls == ["someone/clickhouse"]
     # the cache answers the second call: no fetch
-    rows = await _repos(repos=["someone/ClickHouse"])
+    rows = await _repos(repos=[_GH + "someone/ClickHouse"])
     assert [r.namespace for r in rows] == ["code-clickhouse"] and calls == ["someone/clickhouse"]
 
 
@@ -167,7 +171,7 @@ async def test_a_fork_resolves_to_its_parent_then_source(plane, github) -> None:
 async def test_parent_wins_over_source(plane, github) -> None:
     answers, _ = github
     answers["me/loom-fork"] = ["ClickHouse/loom", "ClickHouse/ClickHouse"]
-    rows = await _repos(repos=["me/loom-fork"])
+    rows = await _repos(repos=["git@github.com:me/loom-fork.git"])
     assert [r.namespace for r in rows] == ["code-loom"]
 
 
@@ -177,8 +181,11 @@ async def test_non_fork_error_or_timeout_is_not_indexed(plane, github, monkeypat
     answers, calls = github
     answers["someone/clickhouse"] = answer
     monkeypatch.setattr(settings, "code_fork_upstream_budget_s", 0.05)
-    assert await _repos(repos=["someone/ClickHouse"]) == []
-    assert await _repos(repos=["someone/ClickHouse"]) == []
+    for _ in range(2):  # the second answer is served from the kept miss, noted again
+        degradations.begin()
+        assert await _repos(repos=[_GH + "someone/ClickHouse"]) == []
+        noted = [n for n in degradations.current() if "fork_upstream_unread" in n]
+        assert len(noted) == (0 if answer == [] else 1)
     assert calls == ["someone/clickhouse"]  # the miss is cached too
 
 
@@ -186,14 +193,78 @@ async def test_non_fork_error_or_timeout_is_not_indexed(plane, github, monkeypat
 async def test_a_fork_of_an_unreadable_upstream_stays_omitted(plane, github) -> None:
     answers, _ = github
     answers["me/secret"] = ["Other/secret"]
-    assert await _repos(repos=["me/secret"]) == []
+    assert await _repos(repos=[_GH + "me/secret"]) == []
 
 
 @pytest.mark.asyncio
 async def test_only_the_first_three_candidates_are_asked(plane, github) -> None:
     _, calls = github
-    await _repos(repos=["a/1", "b/2", "c/3", "d/4"])
+    await _repos(repos=[_GH + slug for slug in ("a/1", "b/2", "c/3", "d/4")])
     assert calls == ["a/1", "b/2", "c/3"]
+
+
+@pytest.mark.parametrize(
+    "candidate",
+    [
+        "someone/ClickHouse",
+        "git@git.internal.example:someone/ClickHouse.git",
+        "https://gitlab.com/someone/ClickHouse",
+        "git.internal.example/someone/ClickHouse",
+        "https://github.com/group/someone/ClickHouse",
+        "https://github.com.internal.example/someone/ClickHouse",
+        "https://github.com@git.internal.example/someone/ClickHouse",
+        "github.com:someone/ClickHouse",
+        "file:///srv/git/someone/ClickHouse",
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_candidate_not_named_on_github_is_asked_of_no_outside_service(
+    plane, github, candidate
+) -> None:
+    """A bare owner/name states no host, and a repository on another forge is not
+    GitHub's to be asked about: the name stays in Loom and the answer is "not indexed"."""
+    answers, calls = github
+    answers["someone/clickhouse"] = ["ClickHouse/ClickHouse"]
+    assert await _repos(repos=[candidate]) == []
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "candidate",
+    [
+        "https://github.com/someone/ClickHouse.git",
+        "git@github.com:someone/ClickHouse.git",
+        "ssh://git@ssh.github.com:443/someone/ClickHouse.git",
+        "github.com/someone/ClickHouse",
+        "https://www.GitHub.com/someone/ClickHouse/",
+    ],
+)
+@pytest.mark.asyncio
+async def test_every_spelling_of_a_github_remote_is_asked(plane, github, candidate) -> None:
+    answers, calls = github
+    answers["someone/clickhouse"] = ["ClickHouse/ClickHouse"]
+    rows = await _repos(repos=[candidate])
+    assert [r.namespace for r in rows] == ["code-clickhouse"]
+    assert rows[0].matched_via == "fork_of" and calls == ["someone/clickhouse"]
+
+
+@pytest.mark.asyncio
+async def test_only_the_candidates_named_on_github_are_asked(plane, github) -> None:
+    _, calls = github
+    await _repos(repos=["a/1", _GH + "b/2", "git@git.internal.example:c/3.git", _GH + "d/4"])
+    assert calls == ["b/2", "d/4"]
+
+
+@pytest.mark.asyncio
+async def test_with_the_lookup_off_github_is_never_asked(plane, github, monkeypatch) -> None:
+    answers, calls = github
+    answers["someone/clickhouse"] = ["ClickHouse/ClickHouse"]
+    monkeypatch.setattr(settings, "code_fork_upstream_lookup_enabled", False)
+    assert await _repos(repos=[_GH + "someone/ClickHouse"]) == []
+    assert calls == []
+    # a remote that names the parent still resolves: no outside read is needed
+    rows = await _repos(repos=[_GH + "someone/ClickHouse", "ClickHouse/ClickHouse"])
+    assert [r.namespace for r in rows] == ["code-clickhouse"] and calls == []
 
 
 @pytest.mark.asyncio
@@ -301,3 +372,46 @@ def test_a_cancelled_caller_takes_its_github_reads_with_it() -> None:
         assert cancelled == ["someone/clickhouse"]
 
     asyncio.run(main())
+
+
+@pytest.mark.asyncio
+async def test_a_readable_row_carries_the_repositorys_key_with_its_host(
+    plane, github, monkeypatch
+) -> None:
+    """An entry the operator named `owner/name` says its host only in its remote. The
+    row's key names both, so a client tells the entry from a namesake on another host."""
+    import server.code.domain.index.repos as repos
+
+    def entry(ns: str, repo: str, remote: str):
+        return repo_config(
+            org=ORG,
+            namespace=ns,
+            repo=repo,
+            git_remote=remote,
+            git_branch="main",
+            classification="standard",
+            org_readable=True,
+        )
+
+    entries = [
+        entry("code-clickhouse", "ClickHouse/ClickHouse", ""),
+        entry("code-app", "team/app", "git@git.example.com:team/app.git"),
+        entry("code-tool", "git.example.com/team/tool", "https://git.example.com/team/tool.git"),
+        entry("code-mirror", "Team/Lib", "/srv/mirrors/lib.git"),
+    ]
+    monkeypatch.setattr(repos, "configured_repos", lambda: entries)
+    index_status.reset_repo_status_cache()
+    keys = {r.namespace: r.repo_key for r in await _repos()}
+    assert keys == {
+        "code-clickhouse": "github.com/clickhouse/clickhouse",
+        # the name alone reads as GitHub's; the remote says the host
+        "code-app": "git.example.com/team/app",
+        "code-tool": "git.example.com/team/tool",
+        # a local mirror names no host: the name decides
+        "code-mirror": "github.com/team/lib",
+    }
+    # the candidate filter still finds the entry by its owner and name
+    rows = await _repos(repos=["team/app"])
+    assert [(r.namespace, r.repo, r.repo_key) for r in rows] == [
+        ("code-app", "team/app", "git.example.com/team/app")
+    ]

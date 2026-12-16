@@ -72,6 +72,10 @@ def test_the_file_sets_a_value_and_the_dotenv_file_and_environment_win(
         ("version: 1\nsettings: {a: [\n", "not readable YAML"),
         ("version: true\nsettings: {}\n", "version True is not supported"),
         ("version: 1\nsettings:\n  ? [a]\n  : 1\n", "a key must be a name"),
+        ("version: 1\nsettings:\n  <<: 1\n", "expected a mapping or list of mappings for merging"),
+        ("version: 1\nsettings:\n  <<: [1]\n", "expected a mapping for merging"),
+        # the first bad source is the one named
+        ("version: 1\nsettings:\n  <<: [1, [2]]\n", "but found scalar"),
         (
             "version: 1\nsettings:\n"
             "  <<: {memory_ask_recency_weight: 0.3, memory_ask_recency_weight: 0.4}\n",

@@ -1,7 +1,7 @@
 """Every member of a repository's code namespace may add team
 file rules there, and revise or delete the rules they wrote — nothing more.
 
-The rule is one function (`code_member_writes.code_member_may_write`), asked
+The rule is `member_writes.is_member` beside the token's own write ceiling, asked
 by the transports' gate (`authorize_op`) only after the ordinary gate refused;
 the handlers' second check (`assert_own_row`) refuses another principal's row
 with a hint naming its author, key and what a member can do instead.
@@ -9,6 +9,8 @@ with a hint naming its author, key and what a member can do instead.
 
 from __future__ import annotations
 
+import re
+from dataclasses import replace
 from datetime import datetime
 from types import SimpleNamespace
 from typing import Any
@@ -36,6 +38,12 @@ GRANTS = {
     ("code-example-private", "maint"): Role.ADMIN,
     ("team-notes", "bob"): Role.VIEWER,  # a memory namespace bob only views
 }
+# The member rule's refusal; a non-member gets the ordinary gate's.
+_MEMBER_REFUSAL = (
+    r"acts for a member of this repository, but its claim does not reach it\. A token "
+    r"whose namespaces name the repository \(and whose write claim, if it has one, holds "
+    r"it\) writes a member's own team rows there\.$"
+)
 
 
 def _auth(subject: str) -> AuthInfo:
@@ -91,8 +99,9 @@ async def test_a_viewer_cannot_write_a_non_code_namespace_they_only_view() -> No
 async def test_a_non_member_cannot_write_the_private_repositorys_namespace() -> None:
     with pytest.raises(PermissionError):
         await _authorize("bob", "memory.set", "code-example-private")
-    with pytest.raises(PermissionError):
+    with pytest.raises(PermissionError) as refused:
         await _authorize("carol", "memory.set", "code-clickhouse")  # no grant at all
+    assert not re.search(_MEMBER_REFUSAL, str(refused.value))  # the ordinary gate's refusal
 
 
 @pytest.mark.asyncio
@@ -132,18 +141,200 @@ async def test_code_admin_ops_stay_refused_for_a_viewer() -> None:
     ]
     assert admin_ops, "the registry has code.* ops above viewer"
     for name in admin_ops:
-        assert not await cmw.code_member_may_write(_auth("bob"), name, ORG, "code-clickhouse")
         with pytest.raises(PermissionError):
             await _authorize("bob", name, "code-clickhouse")
 
 
 @pytest.mark.asyncio
-async def test_the_rule_never_widens_a_read() -> None:
-    # asked only after a refusal, and only for the three write ops
+async def test_the_rule_admits_its_three_writes_and_never_a_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """For a member whose own read passes and every op the ordinary gate refuses, a read
+    included, only the three writes are admitted."""
+
+    async def check_authorized(auth, required_role, org=None, namespace=None, **kw):
+        if "allow_repository_read" not in kw:  # the op's own check, not the member's read
+            raise PermissionError("the gate's own refusal")
+
+    monkeypatch.setattr(authz, "check_authorized", check_authorized)
     for name in OPERATIONS_BY_NAME:
-        if name not in cmw.CODE_MEMBER_WRITE_OPS:
-            assert not await cmw.code_member_may_write(_auth("bob"), name, ORG, "code-clickhouse")
+        if name in cmw.CODE_MEMBER_WRITE_OPS:
+            await _authorize("bob", name, "code-clickhouse")
+            assert cmw.admitted_as_code_member() is True
+        else:
+            with pytest.raises(PermissionError, match="the gate's own refusal"):
+                await _authorize("bob", name, "code-clickhouse")
+            assert cmw.admitted_as_code_member() is False
     assert cmw.CODE_MEMBER_WRITE_OPS == {"memory.set", "memory.update", "memory.delete"}
+
+
+def _token(**claims: Any) -> AuthInfo:
+    """A token of bob, who holds viewer on the repository: the gate above admits his
+    read there, as the real one reads a repository through the grant (a delegated
+    token's through its creator's, here bob's own)."""
+    bob = AuthInfo(subject="bob", org=ORG, namespaces=(), roles=(), is_service_account=False)
+    return replace(bob, **claims)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "auth",
+    [
+        pytest.param(
+            _token(namespaces=("team-notes",), ns_roles=(("team-notes", "writer"),)),
+            id="scoped-names-no-repository",
+        ),
+        pytest.param(
+            _token(
+                namespaces=("code-clickhouse", "team-notes"),
+                ns_roles=(("code-clickhouse", "writer"), ("team-notes", "writer")),
+                write_namespaces=("team-notes",),
+            ),
+            id="scoped-write-claim-leaves-it-out",
+        ),
+        pytest.param(
+            _token(namespaces=("team-notes",), roles=(Role.WRITER,), creator="bob"),
+            id="delegated-claim-leaves-it-out",
+        ),
+        pytest.param(
+            _token(
+                namespaces=("team-notes",),
+                roles=(Role.WRITER,),
+                write_namespaces=("code-clickhouse", "team-notes"),
+                creator="bob",
+            ),
+            id="delegated-claim-leaves-it-out-its-write-claim-names-it",
+        ),
+        pytest.param(
+            _token(
+                namespaces=("code-clickhouse", "team-notes"),
+                roles=(Role.WRITER,),
+                write_namespaces=("team-notes",),
+                creator="bob",
+            ),
+            id="delegated-write-claim-leaves-it-out",
+        ),
+        pytest.param(
+            _token(
+                namespaces=("code-clickhouse", "team-notes"),
+                roles=(Role.WRITER,),
+                write_namespaces=("team-notes",),
+            ),
+            id="primary-write-claim-leaves-it-out",
+        ),
+        pytest.param(
+            _token(
+                namespaces=("*",),
+                roles=(Role.WRITER,),
+                write_namespaces=("team-notes",),
+                creator="bob",
+            ),
+            id="delegated-star-write-claim-leaves-it-out",
+        ),
+    ],
+)
+async def test_a_member_writes_only_where_the_tokens_claim_reaches(auth: AuthInfo) -> None:
+    """The refusal names the token a member writes with, not a writer token or a join."""
+    set_current_auth(auth)
+    with pytest.raises(PermissionError, match=_MEMBER_REFUSAL):
+        await cmw.authorize_op(
+            auth, OPERATIONS_BY_NAME["memory.set"], org=ORG, namespace="code-clickhouse"
+        )
+    assert cmw.admitted_as_code_member() is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "own", [None, Role.ADMIN], ids=["no-grant-of-its-own", "an-admin-grant-of-its-own"]
+)
+async def test_a_service_account_of_a_member_is_told_it_acts_for_one(
+    monkeypatch: pytest.MonkeyPatch, own: Role | None
+) -> None:
+    """Its creator's grant is the one its token is checked against, whatever grant the
+    account holds itself."""
+    grants = dict(GRANTS)
+    if own is not None:
+        grants[("code-clickhouse", "sa:ci")] = own
+
+    async def check_authorized(auth, required_role, org=None, namespace=None, **_kw):
+        role = grants.get((namespace, auth.creator or auth.subject))
+        if role is None or role.value < required_role.value:
+            raise PermissionError(f"{required_role.name} required on {org}/{namespace}")
+
+    async def lookup_grant(org, namespace, subject):
+        return grants.get((namespace, subject)) or grants.get((namespace, "bob"))
+
+    monkeypatch.setattr(authz, "check_authorized", check_authorized)
+    monkeypatch.setattr(authz, "_lookup_grant", lookup_grant)
+    auth = _token(
+        subject="sa:ci",
+        namespaces=("team-notes",),
+        roles=(Role.WRITER,),
+        creator="bob",
+        is_service_account=True,
+    )
+    set_current_auth(auth)
+    with pytest.raises(PermissionError, match=_MEMBER_REFUSAL):
+        await cmw.authorize_op(
+            auth, OPERATIONS_BY_NAME["memory.set"], org=ORG, namespace="code-clickhouse"
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_maintainer_whose_token_misses_the_repository_is_told_which_token_writes_there(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Their grant allows the op, but the token's claim misses the repository: the
+    refusal is the member's, which names the token that writes there."""
+
+    async def check_authorized(auth, required_role, org=None, namespace=None, **_kw):
+        if required_role.value > Role.VIEWER.value:
+            raise PermissionError("the gate's own refusal")
+
+    monkeypatch.setattr(authz, "check_authorized", check_authorized)
+    auth = _token(subject="maint", namespaces=("team-notes",), ns_roles=(("team-notes", "writer"),))
+    set_current_auth(auth)
+    with pytest.raises(PermissionError, match=_MEMBER_REFUSAL):
+        await cmw.authorize_op(
+            auth, OPERATIONS_BY_NAME["memory.delete"], org=ORG, namespace="code-clickhouse"
+        )
+    assert cmw.admitted_as_code_member() is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "auth",
+    [
+        pytest.param(
+            _token(namespaces=("code-clickhouse",), ns_roles=(("code-clickhouse", "viewer"),)),
+            id="scoped-names-the-repository",
+        ),
+        pytest.param(
+            _token(namespaces=("code-clickhouse",), roles=(Role.WRITER,), creator="bob"),
+            id="delegated-claim-covers-it",
+        ),
+        pytest.param(
+            _token(namespaces=("*",), roles=(Role.WRITER,), creator="bob"),
+            id="delegated-star",
+        ),
+        pytest.param(
+            _token(
+                namespaces=("code-clickhouse", "team-notes"),
+                roles=(Role.WRITER,),
+                write_namespaces=("code-clickhouse",),
+            ),
+            id="primary-write-claim-holds-it",
+        ),
+    ],
+)
+async def test_a_token_whose_claim_reaches_the_repository_writes_as_a_member(
+    auth: AuthInfo,
+) -> None:
+    set_current_auth(auth)
+    await cmw.authorize_op(
+        auth, OPERATIONS_BY_NAME["memory.set"], org=ORG, namespace="code-clickhouse"
+    )
+    assert cmw.admitted_as_code_member() is True
 
 
 # --- the handlers' own-row check -----------------------------------------------------
@@ -175,16 +366,25 @@ def _row(actor: str, **over: Any) -> memory_repo.MemoryRow:
 
 
 class _CH:
-    def __init__(self) -> None:
+    def __init__(self, existing=None) -> None:
         self.inserts: list[tuple[str, list[dict[str, Any]]]] = []
+        self.heads = {}
+        if existing is not None:
+            row = memory_repo.build_memory_version_row(existing)
+            self.heads[memory_repo.identity_key(row)] = row
 
     async def insert(self, table: str, rows: list[dict[str, Any]], **_: Any) -> None:
         self.inserts.append((table, rows))
+        if table == "loom.memory":
+            self.heads.update((memory_repo.identity_key(r), dict(r)) for r in rows)
 
     async def query_one(self, *_: Any, **__: Any) -> dict[str, Any] | None:
         return None
 
-    async def query_all(self, *_: Any, **__: Any) -> list[dict[str, Any]]:
+    async def query_all(self, sql, params=None) -> list[dict[str, Any]]:
+        if "FROM loom.memory FINAL" in sql:
+            keys = set((params or {}).get("keys", self.heads))
+            return [r for key, r in self.heads.items() if key in keys]
         return []
 
     async def execute(self, *_: Any, **__: Any) -> None:
@@ -206,7 +406,7 @@ def _wire(monkeypatch: pytest.MonkeyPatch, existing: memory_repo.MemoryRow | Non
     from server.memory.app import restore as _restore_mod
     from server.memory.app import stack as _stack_mod
 
-    ch = _CH()
+    ch = _CH(existing)
     monkeypatch.setattr(mem_handlers, "get_client", lambda: ch)
     monkeypatch.setattr(_stack_mod, "get_client", lambda: ch)
     monkeypatch.setattr(_restore_mod, "get_client", lambda: ch)
@@ -336,7 +536,7 @@ async def test_memory_update_by_key_checks_the_author(monkeypatch: pytest.Monkey
     monkeypatch.setattr(_restore_mod, "get_client", lambda: _CH())
     monkeypatch.setattr("server.memory.app.write.get_client", mem_handlers.get_client)
     monkeypatch.setattr("server.memory.app.update.get_client", mem_handlers.get_client)
-    monkeypatch.setattr(update_mod, "_live_rows_for_key", _candidates)
+    monkeypatch.setattr(update_mod, "live_rows_for_key", _candidates)
     monkeypatch.setattr("server.memory.store.get_by_id", _by_id)
     monkeypatch.setattr(update_mod, "_update_live_row", _update)
     inp = MemoryUpdateInput(
@@ -368,9 +568,8 @@ async def test_a_refused_member_is_sent_to_the_decisions_author() -> None:
     (step,) = cmw.refusal_hint(row, op="memory.delete")["next"]
     assert step.startswith("ask alice (who can memory.delete 'decision:k') or a maintainer")
     assert "decision.record" in step and "memory.update" not in step
-    assert not await cmw.code_member_may_write(
-        _auth("bob"), "decision.record", ORG, "code-clickhouse"
-    )
+    with pytest.raises(PermissionError):
+        await _authorize("bob", "decision.record", "code-clickhouse")
 
 
 @pytest.mark.asyncio

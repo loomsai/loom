@@ -35,7 +35,7 @@ export function renderDuplicateNotice(names) {
     `Loom notice: Loom is registered twice in Claude Code — this plugin's own mount and the ` +
     `user-scope MCP entry "${n}" in ~/.claude.json. Every turn lists both tool sets, and the ` +
     `user-scope copy carries no code scope for this checkout. Prefer the plugin's tools ` +
-    `(mcp__plugin_loom_loom__*); the user can remove the duplicate with ` +
+    `(mcp__plugin_clickhouse-loom_loom__*); the user can remove the duplicate with ` +
     `\`claude mcp remove ${n} -s user\`.`
   );
 }

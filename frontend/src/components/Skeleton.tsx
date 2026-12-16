@@ -1,18 +1,16 @@
+import { Skeleton as ClickSkeleton } from "@clickhouse/click-ui/Skeleton";
 import { LoadingSkeleton } from "./ui/Loading";
 
-/** Skeleton placeholders that shimmer while data loads. */
+/** A placeholder bar while data loads: Click UI's rectangle skeleton, sized by `className`
+ *  (its height and width). */
 export function Skeleton({ className = "" }: { className?: string }) {
-  return <div className={`skeleton ${className}`} />;
+  return <ClickSkeleton shape="rectangle" className={className} />;
 }
 
+/** Lines of text while they load: Click UI's text skeleton, each line as tall as a line of
+ *  its small text, the last of several shorter. */
 export function SkeletonText({ lines = 3 }: { lines?: number }) {
-  return (
-    <div className="space-y-2">
-      {Array.from({ length: lines }).map((_, i) => (
-        <Skeleton key={i} className={`h-3 ${i === lines - 1 ? "w-2/3" : "w-full"}`} />
-      ))}
-    </div>
-  );
+  return <ClickSkeleton shape="text" size="sm" lines={lines} />;
 }
 
 export function SkeletonCard() {

@@ -22,7 +22,6 @@ together with a successful `insert()` is the proof the retry happened.
 
 from __future__ import annotations
 
-import asyncio
 import re
 import time
 import uuid
@@ -31,102 +30,19 @@ from typing import Any
 
 import pytest
 
+from tests.integration._fault_proxy import FaultProxy
+
 pytestmark = [pytest.mark.usefixtures("ch_target_required"), pytest.mark.recovery]
 
 _TABLE = "loom.agent_events"
 _OP = "itest.fault-3720"
 
 
-class _FaultProxy:
-    """TCP relay 127.0.0.1:<port> → upstream. `mode`: `pass` relays;
-    `drop_response` relays the request, then closes the client side the
-    moment the first response byte arrives (once, then back to `pass`);
-    `stall` relays the request and never relays the response."""
-
-    def __init__(self, upstream_host: str, upstream_port: int) -> None:
-        self.upstream = (upstream_host, upstream_port)
-        self.mode = "pass"
-        self.drops = 0
-        self.stalled = 0
-        self.port = 0
-        self._server: asyncio.AbstractServer | None = None
-        self._stalls: list[asyncio.Event] = []
-
-    async def start(self) -> None:
-        self._server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
-        self.port = self._server.sockets[0].getsockname()[1]
-
-    async def stop(self) -> None:
-        for ev in self._stalls:
-            ev.set()
-        if self._server is not None:
-            self._server.close()
-            await self._server.wait_closed()
-
-    async def _handle(self, cr: asyncio.StreamReader, cw: asyncio.StreamWriter) -> None:
-        try:
-            ur, uw = await asyncio.open_connection(*self.upstream)
-        except OSError:
-            cw.close()
-            return
-
-        async def c2u() -> None:
-            try:
-                while True:
-                    data = await cr.read(65536)
-                    if not data:
-                        break
-                    uw.write(data)
-                    await uw.drain()
-            except (ConnectionError, asyncio.CancelledError):
-                pass
-            finally:
-                try:
-                    uw.write_eof()
-                except Exception:  # noqa: BLE001 — peer may be gone
-                    pass
-
-        async def u2c() -> None:
-            try:
-                while True:
-                    data = await ur.read(65536)
-                    if not data:
-                        break
-                    if self.mode == "drop_response":
-                        self.mode = "pass"
-                        self.drops += 1
-                        cw.transport.abort()  # RST: the client sees a peer close
-                        return
-                    if self.mode == "stall":
-                        self.stalled += 1
-                        ev = asyncio.Event()
-                        self._stalls.append(ev)
-                        await ev.wait()  # hold the response until told otherwise
-                        return
-                    cw.write(data)
-                    await cw.drain()
-            except (ConnectionError, asyncio.CancelledError):
-                pass
-
-        t1 = asyncio.create_task(c2u())
-        t2 = asyncio.create_task(u2c())
-        try:
-            await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
-        finally:
-            for t in (t1, t2):
-                t.cancel()
-            for w in (cw, uw):
-                try:
-                    w.close()
-                except Exception:  # noqa: BLE001
-                    pass
-
-
 @pytest.fixture
 async def proxy() -> Any:
     from server.settings import settings
 
-    p = _FaultProxy(settings.ch_host, int(settings.ch_port))
+    p = FaultProxy(settings.ch_host, int(settings.ch_port))
     await p.start()
     yield p
     await p.stop()
@@ -144,7 +60,7 @@ async def direct() -> Any:
 
 
 @pytest.fixture
-async def through_proxy(proxy: _FaultProxy, monkeypatch: pytest.MonkeyPatch) -> Any:
+async def through_proxy(proxy: FaultProxy, monkeypatch: pytest.MonkeyPatch) -> Any:
     """A fresh CHClient whose only route to the server is the proxy."""
     from server.core.ch import CHClient, describe_cache_clear
     from server.settings import settings
@@ -213,7 +129,7 @@ async def _count(direct: Any, namespace: str) -> tuple[int, int]:
 
 
 async def test_a_socket_dropped_after_commit_lands_the_batch_once(
-    proxy: _FaultProxy, direct: Any, through_proxy: Any, monkeypatch: pytest.MonkeyPatch
+    proxy: FaultProxy, direct: Any, through_proxy: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     if await _dedup_window(direct) <= 0:
         pytest.skip("this server keeps no insert block tokens (deduplication window 0)")
@@ -236,7 +152,7 @@ async def test_a_socket_dropped_after_commit_lands_the_batch_once(
 
 
 async def test_a_hung_statement_releases_its_slot_at_the_class_deadline(
-    proxy: _FaultProxy, through_proxy: Any, monkeypatch: pytest.MonkeyPatch
+    proxy: FaultProxy, through_proxy: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from server.core.ch import pool_reading
     from server.core.errors import BackendTimeoutError

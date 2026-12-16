@@ -15,9 +15,11 @@ var/
 .claude/worktrees/
 .codex/worktrees/
 deploy/helm/*/templates/
+source_worker/chart/templates/
 # Test fixtures are inputs whose exact bytes tests assert on.
 tests/fixtures/
 tests/unit/fixtures/knowledge/
+tests/unit/fixtures/pr_block/
 tests/analyzer/
 # Generated.
 sdk/typescript/src/generated/
@@ -26,6 +28,7 @@ scripts/scip_harness/vendor/
 # Prompt text agents read verbatim: padding costs tokens on every session.
 skills/
 integrations/**/skills/
+server/transport/served_skills/
 .claude/skills/
 .claude/rules/
 .claude/agents/

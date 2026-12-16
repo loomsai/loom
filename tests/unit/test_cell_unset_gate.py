@@ -14,6 +14,7 @@ from server import boot
 from server.core import cell, instances, readiness
 from server.settings import settings
 from server.workers import leader
+from tests.unit.lifespan_calls import lifespan_calls
 from tests.unit.test_supervisor_lease import _auto, _Lock
 
 _OWN = {"v": 1, "fields": {}}
@@ -195,43 +196,26 @@ def test_the_server_reads_the_state_once_and_runs_one_refresh_loop(
 
 def test_token_state_starts_no_cell_refresh(monkeypatch: pytest.MonkeyPatch) -> None:
     """The lifespan's own read replaces it: a booted web process runs one loop."""
-    from server.auth import end_user_keys, keyring, revocation
-    from server.core import grant_cache
+    from server.auth import keyring, revocation
+    from server.core import pg_listen
 
     for mod, name in (
         (revocation, "load_at_boot"),
         (keyring, "refresh"),
-        (grant_cache, "poll"),
-        (end_user_keys, "refresh"),
+        (pg_listen, "poll"),
     ):
         monkeypatch.setattr(mod, name, AsyncMock())
-    for mod in (revocation, keyring, end_user_keys):
+    for mod in (revocation, keyring):
         monkeypatch.setattr(mod, "start_refresh_loop", lambda *_a: "loop")
-    monkeypatch.setattr(grant_cache, "start_poll_loop", lambda *_a: "loop")
+    monkeypatch.setattr(pg_listen, "start", lambda: "loop")
     read = AsyncMock(return_value=True)
     monkeypatch.setattr(cell, "refresh", read)
     monkeypatch.setattr(settings, "cell", "eu-1")
-    assert asyncio.run(boot.start_token_state()) == ["loop"] * 4
+    assert asyncio.run(boot.start_token_state()) == ["loop"] * 3
     read.assert_not_awaited()
 
 
 def test_the_lifespan_reads_the_state_before_its_heartbeat_and_lease() -> None:
-    """The calls the lifespan makes, in the order it makes them (its syntax tree: a
-    comment or a renamed variable changes nothing here)."""
-    import ast
-    from pathlib import Path
-
-    tree = ast.parse((Path(boot.__file__).parent / "main.py").read_text())
-    lifespan = next(
-        n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == "lifespan"
-    )
-    calls = [
-        ast.unparse(n.func)
-        for n in sorted(
-            ast.walk(lifespan), key=lambda n: (getattr(n, "lineno", 0), getattr(n, "col_offset", 0))
-        )
-        if isinstance(n, ast.Call)
-    ]
     wanted = [
         "boot.require_storage_authority",
         "boot.start_cell_gate",
@@ -239,7 +223,7 @@ def test_the_lifespan_reads_the_state_before_its_heartbeat_and_lease() -> None:
         "boot.ensure_default_namespace",
         "_leader.decide_supervisor",
     ]
-    assert [c for c in calls if c in wanted] == wanted
+    assert [c for c in lifespan_calls() if c in wanted] == wanted
 
 
 def test_keep_lease_starts_and_stops_an_unset_on_process_workers_with_the_state(

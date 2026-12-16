@@ -90,7 +90,7 @@ def test_key_axis_guard_trusts_the_dim_column() -> None:
         / "retrieval"
         / "fact_sql.py"
     ).read_text()
-    assert "e.memory_key_embedding_dim = length({q:Array(Float32)})" in src
+    assert "e.memory_key_embedding_dim = length(query_vector)" in src
     # the length check stays as a second guard
     assert "length(e.memory_key_embedding)" in src
 

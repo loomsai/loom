@@ -9,7 +9,9 @@ from uuid import UUID
 from fastapi import APIRouter, Request, Response
 
 from server.auth import tenancy
+from server.core import write_deadline
 from server.core.ch import set_query_tag
+from server.core.errors import ORG_REFUSED
 from server.knowledge.app.source_push import receive
 from server.knowledge.domain.source_push import MAX_BODY_BYTES, DeliveryRefused
 
@@ -24,8 +26,14 @@ async def notification(
     set_query_tag("knowledge.source.push")
     try:
         async with asyncio.timeout(CALLBACK_TIMEOUT_S):
-            # Public callbacks may use an existing placement, never create one.
+            # Public callbacks may use an existing placement, never create one, and
+            # write nothing for an org the registry refuses.
             if not await tenancy.is_held(org):
+                return Response(status_code=403)
+            write_deadline.start()  # before the check that admits the org
+            try:
+                await tenancy.check_registry(org)
+            except ORG_REFUSED:
                 return Response(status_code=403)
             raw = bytearray()
             async for chunk in request.stream():

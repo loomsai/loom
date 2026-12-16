@@ -1,0 +1,33 @@
+{
+  "description": "The checkout verdict of a repository section, for the file hook (integrations/claude-code-plugin/lib/doc-context.mjs checkoutVerdict) and loom docs stale (sdk/python/loom/_checkout.py checkout_verdict). local_sha: the checkout's text hash of the section, '' when the file read has no such section. trunk_sha: the served section_sha256. marked: an open code mark words the row. contains_marking: whether HEAD holds the marking commit, null when unknown. base_sha: the section's text hash at the merge base, '' when it was not there, null when no merge base was read. A file the client could not read is not compared. cites_gone: the first gone name the local text cites, '' for none. cited: a text, the gone names, and the first of them the text cites as a word (citedName, cited_name): a name next to a word character (Python's \\w: a letter, a number or '_') or after a '.' or ':' is part of another name.",
+  "cases": [
+    {"name": "equal to trunk", "local_sha": "a", "trunk_sha": "a", "marked": true, "contains_marking": null, "base_sha": null, "cites_gone": "", "verdict": "equal"},
+    {"name": "equal to trunk, unmarked", "local_sha": "a", "trunk_sha": "a", "marked": false, "contains_marking": null, "base_sha": null, "cites_gone": "", "verdict": "equal"},
+    {"name": "absent locally and on trunk is no equality", "local_sha": "", "trunk_sha": "", "marked": false, "contains_marking": null, "base_sha": null, "cites_gone": "", "verdict": "different"},
+    {"name": "different, unmarked", "local_sha": "a", "trunk_sha": "b", "marked": false, "contains_marking": true, "base_sha": "c", "cites_gone": "x", "verdict": "different"},
+    {"name": "holds the marking commit, cites no gone name", "local_sha": "a", "trunk_sha": "b", "marked": true, "contains_marking": true, "base_sha": null, "cites_gone": "", "verdict": "changes"},
+    {"name": "holds the marking commit, still cites a gone name", "local_sha": "a", "trunk_sha": "b", "marked": true, "contains_marking": true, "base_sha": null, "cites_gone": "validateToken", "verdict": "still_names"},
+    {"name": "branched before the marking commit, unchanged since the merge base", "local_sha": "a", "trunk_sha": "b", "marked": true, "contains_marking": false, "base_sha": "a", "cites_gone": "", "verdict": "predates"},
+    {"name": "branched before the marking commit, changed since the merge base", "local_sha": "a", "trunk_sha": "b", "marked": true, "contains_marking": false, "base_sha": "c", "cites_gone": "", "verdict": "changes"},
+    {"name": "changed since the merge base, still cites a gone name", "local_sha": "a", "trunk_sha": "b", "marked": true, "contains_marking": false, "base_sha": "c", "cites_gone": "validateToken", "verdict": "still_names"},
+    {"name": "git answered neither containment nor a merge base", "local_sha": "a", "trunk_sha": "b", "marked": true, "contains_marking": null, "base_sha": null, "cites_gone": "", "verdict": "different"},
+    {"name": "git answered nothing, a gone name cited", "local_sha": "a", "trunk_sha": "b", "marked": true, "contains_marking": null, "base_sha": null, "cites_gone": "validateToken", "verdict": "different"},
+    {"name": "the branch removed the section, git answered nothing", "local_sha": "", "trunk_sha": "b", "marked": true, "contains_marking": null, "base_sha": null, "cites_gone": "", "verdict": "different"},
+    {"name": "branched before the marking commit, no merge base read", "local_sha": "a", "trunk_sha": "b", "marked": true, "contains_marking": false, "base_sha": null, "cites_gone": "", "verdict": "predates"},
+    {"name": "marking commit unknown, unchanged since the merge base with origin/HEAD", "local_sha": "a", "trunk_sha": "b", "marked": true, "contains_marking": null, "base_sha": "a", "cites_gone": "", "verdict": "predates"},
+    {"name": "the section was not at the merge base", "local_sha": "a", "trunk_sha": "b", "marked": true, "contains_marking": null, "base_sha": "", "cites_gone": "", "verdict": "changes"},
+    {"name": "the branch removed the section", "local_sha": "", "trunk_sha": "b", "marked": true, "contains_marking": false, "base_sha": "c", "cites_gone": "", "verdict": "changes"},
+    {"name": "absent locally and at the merge base", "local_sha": "", "trunk_sha": "b", "marked": true, "contains_marking": false, "base_sha": "", "cites_gone": "", "verdict": "predates"}
+  ],
+  "cited": [
+    {"name": "the first name cited", "text": "call validateToken() first", "names": ["parseClaims", "validateToken"], "cited": "validateToken"},
+    {"name": "part of a longer name", "text": "call revalidateToken or validateTokens", "names": ["validateToken"], "cited": ""},
+    {"name": "a member of another name", "text": "call auth.validateToken", "names": ["validateToken"], "cited": ""},
+    {"name": "a dotted name", "text": "call Invoice.total", "names": ["Invoice.total"], "cited": "Invoice.total"},
+    {"name": "a dot is a dot", "text": "call Invoicextotal", "names": ["Invoice.total"], "cited": ""},
+    {"name": "a path of colons", "text": "call auth::verify(t)", "names": ["auth::verify"], "cited": "auth::verify"},
+    {"name": "next to a non-ASCII letter", "text": "call \u00e9validateToken or validateToken\u00fc", "names": ["validateToken"], "cited": ""},
+    {"name": "next to a non-ASCII digit", "text": "call validateToken\u0663", "names": ["validateToken"], "cited": ""},
+    {"name": "a non-ASCII name", "text": "set `gr\u00f6\u00dfe` first", "names": ["gr\u00f6\u00dfe"], "cited": "gr\u00f6\u00dfe"}
+  ]
+}

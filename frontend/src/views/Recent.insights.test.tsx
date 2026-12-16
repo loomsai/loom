@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from "../test/rtl";
+import { cleanup, render, screen, waitFor } from "../test/rtl";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MemoryListEntry, MyNamespaceEntry, WhoAmI } from "../api";
@@ -77,7 +77,7 @@ describe("Memories: the Insights button", () => {
     await screen.findByText("value of coffee_pref");
     expect(screen.queryByRole("tab", { name: "Insights" })).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "Insights" }));
-    await vi.waitFor(() => expect(openStarters).toHaveBeenCalledWith(false));
+    await waitFor(() => expect(openStarters).toHaveBeenCalledWith(false));
   });
 
   it("says, while an answer streams, when the starters show", async () => {

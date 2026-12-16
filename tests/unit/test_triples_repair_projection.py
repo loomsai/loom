@@ -87,7 +87,6 @@ class _CH:
 
 def _inserted_payload() -> dict[str, Any]:
     error = TriplesRepairFailed(_AT, RuntimeError("down"))
-    error.entity_map = {}
     return json.loads(json.dumps(repair_failure_payload(error)))
 
 
@@ -221,5 +220,5 @@ async def test_a_bulk_write_records_a_failed_repair_under_the_new_name(monkeypat
     )
     state = _BulkWriteState()
     state.results = [_BulkSetResult(memory_key="k1", version=1, memory_id=_ROW_ID)]
-    await bulk_set._bulk_run_projections(None, write, state, None, None, {}, {})
+    await bulk_set._bulk_run_projections(None, write, state, None, None, {})
     assert recorded == [TRIPLES_REPAIR]

@@ -89,6 +89,56 @@ def test_the_mentor_hint_is_not_repeated_when_the_pack_renders_it() -> None:
     assert other["hint"] == _MENTOR and other["hint_code"] == "facts_graph_unused"
 
 
+def test_a_file_blocks_rows_are_not_repeated_beside_its_rendered_text() -> None:
+    """`printed` is each row's line of `rendered` again, for a reader that takes lines
+    out: a model that calls the op reads the block and the hits."""
+    line = "- lesson: The loader reads rows in batches."
+    result = {
+        "path": "a.py",
+        "total": 1,
+        "hits": [{"memory_key": "lesson", "value": '"The loader reads rows in batches."'}],
+        "rendered": f"Loom: 1 memory anchored to a.py — read before editing:\n{line}",
+        "printed": [{"namespace": "n", "memory_key": "lesson", "line": line, "binding": False}],
+        "namespaces_skipped": ["team-d"],
+    }
+    out = mcp_op_result("memory.for_file", copy.deepcopy(result), {}, None)
+    assert "printed" not in out
+    assert out["rendered"] == result["rendered"] and out["hits"] == result["hits"]
+    # The taken-up namespaces the read left out stay named: the block does not say them.
+    assert out["namespaces_skipped"] == ["team-d"]
+
+
+def test_a_file_blocks_documents_fields_are_not_repeated_beside_its_rendered_text() -> None:
+    """The documents fields are the plugins' material for their own block: a model that
+    calls the op reads the documents part at the end of `rendered`, once."""
+    part = "Docs covering a.py (Loom):\n  - docs/a.md › A (covers this file)"
+    result = {
+        "path": "a.py",
+        "total": 0,
+        "hits": [],
+        "rendered": part,
+        "documents": [{"line": "  - docs/a.md › A (covers this file)"}],
+        "documents_header": "Docs covering a.py (Loom):",
+        "documents_more": "  1 more covering section: loom_op knowledge.covering {...}",
+        "documents_rendered": part,
+        "documents_tokens_estimate": 16,
+        "document_marks": [{"line": "x"}],
+        "document_marks_header": "Marked sections in a.py (Loom):",
+        "document_marks_more": "  1 more marked section: loom_op knowledge.outline {...}",
+        "anchored_symbols": [{"symbol": "A"}],
+        "anchored_more": {"one": "x", "many": "y"},
+        "repository_documents": {"notice": "n"},
+    }
+    out = mcp_op_result("memory.for_file", copy.deepcopy(result), {}, None)
+    assert out == {
+        "path": "a.py",
+        "total": 0,
+        "hits": [],
+        "rendered": part,
+        "documents_tokens_estimate": 16,
+    }
+
+
 def test_another_ops_result_is_only_leaned() -> None:
     out = mcp_op_result("memory.get", {"found": True, "value": "v", "session_id": "-"}, {}, None)
     assert out == {"found": True, "value": "v"}

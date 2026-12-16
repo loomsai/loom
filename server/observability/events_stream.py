@@ -1,10 +1,11 @@
 """The `loom.events` stream: budget violations, queued in-process and written in batches.
 
 A budget violation is a latency reading, not an audit row. It lives on `loom.events` only
-and is read by `admin_repo.budget_violations` (`memory.budget_violations`, the SLO
-alerts). Rows queue in-process and a drain task writes the queue as ONE committed insert
-every `flush_interval_s` (or sooner at `flush_batch` rows). Identity columns are typed;
-the kind-specific scalars ride a JSON payload. Telemetry never fails a request: a failed
+and is read by `admin_repo.budget_violations` (`/v1/admin/budget.violations`, a sampled
+per-namespace drill-down; the latency objective's alerts read `loom.requests`). Rows
+queue in-process and a drain task writes the queue as ONE committed insert every
+`flush_interval_s` (or sooner at `flush_batch` rows). Identity columns are typed; the
+kind-specific scalars ride a JSON payload. Telemetry never fails a request: a failed
 flush is logged and counted; the loss window on a crash is the queue.
 """
 
@@ -17,6 +18,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from server.core.background import TaskSet
+from server.core.ch_writes import encodable_row
 
 log = logging.getLogger(__name__)
 
@@ -109,7 +111,7 @@ def to_event(kind: str, row: dict[str, Any]) -> dict[str, Any]:
         consumed.add(col)
     payload = {k: v for k, v in row.items() if k not in consumed}
     ev["payload"] = json.dumps(payload, sort_keys=True, default=str, separators=(",", ":"))
-    return ev
+    return encodable_row(ev)
 
 
 def record(kind: str, row: dict[str, Any]) -> dict[str, Any]:

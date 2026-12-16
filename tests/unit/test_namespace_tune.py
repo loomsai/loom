@@ -104,10 +104,13 @@ class World:
         self.by_hand: set[str] = set()
         # Every spelling on any number of rows; None: the same as `tags`.
         self.spellings: list[tuple[str, int]] | None = None
+        # Each read made, by name, in order.
+        self.reads: list[str] = []
 
     def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
         def reader(name: str, value: Any) -> Any:
             async def read(*a: Any, **k: Any) -> Any:
+                self.reads.append(name)
                 if name in self.fail:
                     raise RuntimeError(f"{name} failed")
                 return value() if callable(value) else value
@@ -150,7 +153,11 @@ class World:
                 )
             if self.admin:
                 return CallerPolicy(self.policy, "", "")
-            return CallerPolicy(None, "only an org admin reads the operator extraction policy", "")
+            return CallerPolicy(
+                None,
+                "only the org's admin or an admin of the namespace reads the extraction rules",
+                "",
+            )
 
         monkeypatch.setattr(tune.extraction_policy, "for_caller", for_caller)
         monkeypatch.setattr(
@@ -211,6 +218,7 @@ class World:
         )
 
         async def revisions_for(org: str, ns: str, samples: Any, *, scope: Any) -> Any:
+            self.reads.append("cited")
             return {
                 tuple(s[c] for c in tune.IDENTITY): {
                     **_evidence(s["memory_key"]).model_dump(),
@@ -228,6 +236,15 @@ class World:
 
         # The document drafts are test_namespace_tune_documents.py's.
         monkeypatch.setattr(tune, "document_drafts", no_documents)
+        # And the ontology drafts test_namespace_tune_ontology.py's: none here.
+        from server.identity.app import namespace_tune_ontology
+
+        monkeypatch.setattr(
+            namespace_tune_ontology,
+            "handle_namespace_list_ontology",
+            reader("ontology", lambda: SimpleNamespace(entries=[])),
+        )
+        monkeypatch.setattr(tune.store, "relation_verbs", reader("ontology.verbs", []))
 
 
 @pytest.fixture
@@ -272,7 +289,8 @@ async def test_a_writer_gets_per_request_instructions(world: World) -> None:
     assert p.affected_agents == ["bot"] and p.affected_agents_total == 1
     assert p.effect == "future" and p.apply.args_complete is False
     assert "turns off the recovery passes" in p.limits
-    assert out.extraction_policy is None and "org admin" in out.extraction_policy_unavailable
+    assert out.extraction_policy is None
+    assert "an admin of the namespace" in out.extraction_policy_unavailable
 
 
 @pytest.mark.asyncio
@@ -311,6 +329,22 @@ async def test_a_much_used_plain_tag_with_no_category_drafts_one(world: World) -
 
 
 @pytest.mark.asyncio
+async def test_a_category_draft_sends_the_absent_precondition(world: World) -> None:
+    """Fails when applying the draft could replace a category registered after the read:
+    the arguments carry no guard, or one the op's input refuses."""
+    out = await tune.handle_namespace_tune(_inp())
+    (p,) = _by_target(out, "namespace.category")
+    assert p.apply.args["if_match_sha256"] == "absent"
+    assert p.apply.guard == (
+        "The name must still be unregistered: a category of this name registered since "
+        "the draft was read refuses the write."
+    )
+    assert "if_match_sha256" in p.refs and _prose_names(p) == []
+    sent = OPERATIONS_BY_NAME[p.apply.op].input_model(**p.apply.args)
+    assert sent.if_match_sha256 == "absent" and p.apply.args_complete
+
+
+@pytest.mark.asyncio
 async def test_two_tags_that_differ_only_in_case_draft_one_category(world: World) -> None:
     world.tags = [("Billing", 12), ("billing", 9)]
     out = await tune.handle_namespace_tune(_inp())
@@ -334,9 +368,77 @@ async def test_no_guide_drafts_one_and_its_guard_is_revision_zero(world: World) 
     assert p.current == "" and p.current_revision == 0
     assert p.apply.args["expected_revision"] == 0 and p.apply.args["content"] == p.proposed
     assert p.refs == ["namespace.guide_get", "expected_revision"] and _prose_names(p) == []
-    assert "- `billing/…`: 9 memories" in p.proposed and "- `sre/…`: 6 memories" in p.proposed
+    assert "- `billing/…`\n- `sre/…`\n" in p.proposed
     # A prefix under the threshold or not a plain name is left out.
     assert "tmp/" not in p.proposed and "bad prefix" not in p.proposed
+
+
+@pytest.mark.asyncio
+async def test_a_guide_drafts_text_holds_no_row_count_and_lists_entries_by_name(
+    world: World,
+) -> None:
+    """A draft whose text carried counts, or listed its entries by count, would take
+    another id at every write to the namespace."""
+    world.prefixes = [("sre", 60), ("billing", 9), ("ops", 7)]
+    world.tags = [("urgent", 40), ("billing", 12)]
+    out = await tune.handle_namespace_tune(_inp())
+    (p,) = _by_target(out, "namespace.guide")
+    assert p.proposed == (
+        "# ns\n\n## Key layout\n\n- `billing/…`\n- `ops/…`\n- `sre/…`\n\n"
+        "## Tags\n\n- `billing`\n- `urgent`\n"
+    )
+    # The counts are the rationale's last clause, and the evidence still sums them.
+    assert p.rationale.endswith(
+        "Live memories under each today: `billing/` 9, `ops/` 7, `sre/` 60. "
+        "Live memories with each tag today: `billing` 12, `urgent` 40."
+    )
+    assert p.evidence.supporting_count == 76
+
+    # Ten more rows under a listed prefix and a listed tag: the same text, the same id.
+    world.prefixes = [("sre", 60), ("billing", 19), ("ops", 7)]
+    world.tags = [("urgent", 40), ("billing", 22)]
+    (again,) = _by_target(await tune.handle_namespace_tune(_inp()), "namespace.guide")
+    assert (again.id, again.proposed) == (p.id, p.proposed)
+    assert "`billing/` 19" in again.rationale
+
+    # The entries are picked by count before they are sorted: past the cap the least
+    # used is the one left out, whatever its name.
+    world.prefixes = [(f"p{n:02d}", 100 - n) for n in range(tune.MAX_GUIDE_ENTRIES)]
+    world.prefixes.append(("a-least-used", 5))
+    (capped,) = _by_target(await tune.handle_namespace_tune(_inp()), "namespace.guide")
+    assert "a-least-used" not in capped.proposed and "`p00/…`" in capped.proposed
+
+    # A prefix entering the listed set does change the id.
+    world.prefixes = [("sre", 60), ("billing", 9), ("ops", 7), ("new", 6)]
+    (moved,) = _by_target(await tune.handle_namespace_tune(_inp()), "namespace.guide")
+    assert moved.id != p.id
+
+    # A guide that leaves prefixes out gets them the same way, with the tags not listed.
+    world.guide = _guide(found=True, revision=4, content="# ns\n\nKeys: `new/<id>`.")
+    (added,) = _by_target(await tune.handle_namespace_tune(_inp()), "namespace.guide")
+    assert added.proposed.endswith("## Key layout\n\n- `billing/…`\n- `ops/…`\n- `sre/…`\n")
+    assert added.rationale.endswith(
+        "Live memories under each today: `billing/` 9, `ops/` 7, `sre/` 60."
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_guide_is_not_drafted_from_scratch_when_the_tags_could_not_be_read(
+    world: World,
+) -> None:
+    """A guide drafted without its tags would be another text, under another id, than
+    the one drafted once the tags are read."""
+    world.fail = {"tags"}
+    out = await tune.handle_namespace_tune(_inp())
+    assert not _by_target(out, "namespace.guide") and "tags: RuntimeError" in out.skipped
+    # The guide itself was read.
+    assert out.guide_revision == 0
+
+    # A guide that exists lists no tag, so its draft does not wait for them.
+    world.guide = _guide(found=True, revision=4, content="# ns\n\nKeys: `billing/<id>`.")
+    out = await tune.handle_namespace_tune(_inp())
+    (p,) = _by_target(out, "namespace.guide")
+    assert "`sre/…`" in p.proposed
 
 
 @pytest.mark.asyncio
@@ -417,6 +519,7 @@ async def test_stored_text_never_chooses_a_target_or_an_op(world: World) -> None
             "namespace",
             "name",
             "description",
+            "if_match_sha256",
             "content",
             "expected_revision",
             "note",
@@ -706,7 +809,7 @@ async def test_the_sql_filter_keeps_only_plain_names_on_enough_rows() -> None:
     kw: dict[str, Any] = {
         "scope": WHOLE_NAMESPACE,
         "min_rows": 2,
-        "name_pattern": tune._NAME.pattern,
+        "name_pattern": tune.PLAIN_NAME.pattern,
         "limit": 10,
         "ch": ch,
     }
@@ -851,4 +954,75 @@ def test_the_documents_tab_labels_the_memory_checks_as_the_audit_panel_does() ->
 
 
 def test_a_count_of_one_is_said_in_the_singular() -> None:
-    assert tune._memories(1) == "1 memory" and tune._memories(2) == "2 memories"
+    assert tune.memories_phrase(1) == "1 memory" and tune.memories_phrase(2) == "2 memories"
+
+
+@pytest.mark.parametrize("admin", [False, True])
+@pytest.mark.asyncio
+async def test_the_ontology_drafts_follow_the_guide_under_the_callers_policy(
+    world: World, monkeypatch: pytest.MonkeyPatch, admin: bool
+) -> None:
+    from server.identity.app import namespace_tune_ontology as onto
+
+    world.admin = admin
+    verb = {"relation": "depend_on", "memories": 6, "triples": 6, "sample_ids": []}
+
+    async def verbs(*_a: Any, **_k: Any) -> list[dict[str, Any]]:
+        return [verb]
+
+    async def untyped(*_a: Any, **_k: Any) -> list[str]:
+        return []
+
+    async def under_cap(*_a: Any, **_k: Any) -> bool:
+        return False
+
+    monkeypatch.setattr(tune.store, "relation_verbs", verbs)
+    monkeypatch.setattr(onto.store, "untyped_entities", untyped)
+    monkeypatch.setattr(onto, "operation_over_share", under_cap)
+    out = await tune.handle_namespace_tune(_inp(draft_entity_types=True))
+    targets = [p.target for p in out.proposals]
+    assert targets.index("namespace.ontology") > targets.index("namespace.guide")
+    (d,) = _by_target(out, "namespace.ontology")
+    # Only extraction reads an accepted entry: its writers, not every agent, are named.
+    assert (d.proposed, d.affected_agents, d.affected_agents_total) == ("depend_on", ["bot"], 1)
+    # The type drafts take the report's own read of the caller's policy: an admin passes
+    # to the sample, anyone else is told why not.
+    skipped = [s for s in out.skipped if s.startswith("ontology.entity_types")]
+    assert skipped == (
+        ["ontology.entity_types: 0 untyped entities"]
+        if admin
+        else [
+            "ontology.entity_types: only the org's admin or an admin of the namespace reads "
+            "the extraction rules"
+        ]
+    )
+
+
+@pytest.mark.asyncio
+async def test_extractions_writers_are_read_once_a_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    reads: list[int] = []
+
+    async def writers(*_a: Any, **_k: Any) -> list[dict[str, Any]]:
+        reads.append(1)
+        return [{"agent": "bot", "rows": 3, "total": 1, "total_rows": 3}]
+
+    monkeypatch.setattr(tune.store, "extraction_writers", writers)
+    run = tune.TuneRun(_inp())
+    assert await run.extraction_writers() == await run.extraction_writers()
+    assert len(reads) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_failed_writers_read_is_read_and_reported_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reads: list[int] = []
+
+    async def writers(*_a: Any, **_k: Any) -> list[dict[str, Any]]:
+        reads.append(1)
+        raise RuntimeError("writers")
+
+    monkeypatch.setattr(tune.store, "extraction_writers", writers)
+    run = tune.TuneRun(_inp())
+    assert await run.extraction_writers() is None and await run.extraction_writers() is None
+    assert len(reads) == 1 and run.skipped == ["extraction.writers: RuntimeError"]

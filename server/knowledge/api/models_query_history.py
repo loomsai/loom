@@ -1,4 +1,5 @@
-"""Opt-in query-history sources that queue definitions for an admin to review."""
+"""A namespace's registered ClickHouse sources: read for definition drafts an admin
+reviews, or for schema checks only."""
 
 from __future__ import annotations
 
@@ -11,7 +12,8 @@ from server.operations.read_projection import ProjectedRow
 
 
 class QueryHistoryAddInput(BaseModel):
-    """Register a read-only ClickHouse query-history source for definition drafts."""
+    """Register a read-only ClickHouse source: for definition drafts from its query log,
+    or with `query_log` false for schema checks only."""
 
     org: str
     namespace: str
@@ -28,7 +30,7 @@ class QueryHistoryAddInput(BaseModel):
     secure: bool = Field(
         default=True, description="Whether the HTTP connection uses TLS; default true."
     )
-    # Read-only ClickHouse account with SELECT on system.query_log.
+    # Read-only ClickHouse account; a drafting source's needs SELECT on system.query_log.
     user: str = Field(min_length=1, max_length=255)
     # Sealed at rest and never returned.
     password: str = Field(max_length=4096)
@@ -38,6 +40,13 @@ class QueryHistoryAddInput(BaseModel):
     )
     # Optional configured ClickHouse cluster, read through clusterAllReplicas.
     cluster: str = Field(default="", max_length=255)
+    query_log: bool = Field(
+        default=True,
+        description=(
+            "Whether the source's query log is read to draft definitions; false registers "
+            "the source for schema checks only. Default true."
+        ),
+    )
 
 
 class QueryHistorySource(ProjectedRow):
@@ -50,13 +59,15 @@ class QueryHistorySource(ProjectedRow):
     user: str
     databases: list[str]
     cluster: str = ""
+    # False for a source registered for schema checks only: its query log is never read.
+    query_log: bool = True
     created_at: datetime
 
 
 class QueryHistoryListInput(BaseModel):
     """List the namespace's registered query-history sources."""
 
-    fields: list[str] | None = None
+    fields: list[str] | None = Field(default=None, fail_fast=True)
     org: str
     namespace: str
     limit: int = Field(
@@ -65,7 +76,7 @@ class QueryHistoryListInput(BaseModel):
 
 
 class QueryHistoryListOutput(BaseModel):
-    # Whether the operator permits new registrations and query-history turns.
+    # Whether the operator permits drafting sources and query-history turns.
     enabled: bool = False
     sources: list[QueryHistorySource] = Field(default_factory=list)
 

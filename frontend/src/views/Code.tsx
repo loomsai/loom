@@ -3,12 +3,29 @@
  *
  * Not memory: a code namespace is one repo@branch, read-only, machine-built,
  * pinned to a commit, with a health pipeline behind it. So it gets a section
- * of its own instead of a slot in the namespace picker. Repos list → one repo
- * with four tabs: Health (watermarks, lag, workers, CI breadcrumb), Explore
- * (search/symbol/callers — the same ops agents call), PR packs (precomputed
- * per-PR context), Access (who can read it, how tokens get the claim).
+ * of its own instead of a slot in the namespace picker. Repos list, with the
+ * org's repository groups and trackers below it → one repo with six tabs,
+ * the open one in the address (`?tab=`): Health (watermarks, lag, workers, CI
+ * breadcrumb), Explore (search/symbol/callers — the same ops agents call), PR
+ * packs (precomputed per-PR context), Catch up (the PRs merged into an area
+ * since a point, oldest first), Access (who can read it, how tokens get
+ * the claim), Agent use (how coding agents used the index, a lazy chunk). Any
+ * PR opens in the review brief drawer at `?pr=`. A coding-agent session's
+ * timeline opens at `?session=`, from the Agent use tab or a run, in the same
+ * chunk.
  */
-import { lazy, Suspense, useCallback, useDeferredValue, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useId,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+} from "react";
 import { Badge } from "@clickhouse/click-ui/Badge";
 import { Button } from "@clickhouse/click-ui/Button";
 import { Checkbox } from "@clickhouse/click-ui/Checkbox";
@@ -23,14 +40,23 @@ import { TextField } from "@clickhouse/click-ui/TextField";
 import { VerticalStepper } from "@clickhouse/click-ui/VerticalStepper";
 import { PageContainer } from "../layout/PageContainer";
 import { useNamespaceRoleRead } from "../lib/namespaceRole";
+import { repoRoleWord } from "../lib/namespace";
 import { restrictedReason } from "../lib/namespaceUpdate";
 import { useGrantRows } from "../lib/useGrantRows";
-import { useStore, useIdentity } from "../lib/state";
+import { setViewParam, urlParam, useStore, useIdentity } from "../lib/state";
+import { useUrlParam } from "../lib/useUrlParam";
+import { isSessionId } from "../lib/sessionId";
 import { hasPlatformAdminClaim, holdsAdminGrant } from "../lib/role";
-import { fmtInt, relativeTime, listTime, parseChTime, refreshDetail } from "../lib/format";
+import { fmtInt, relativeTime, listTime } from "../lib/format";
+import { parseChTime } from "../lib/chTime";
+import { refreshDetail } from "../lib/refreshDetail";
 import { humanizeError, errorLine } from "../lib/errorWords";
 import { useAbortableEffect, useVisiblePoll } from "../lib/hooks";
 import { EmptyState } from "../components/EmptyState";
+import { ScopeBadge } from "../components/ScopeBadge";
+import { SubjectHelp } from "../components/SubjectHelp";
+import { invite, isPersonSpelling, type InviteResult } from "../api/invites";
+import { InviteLinks, OpenInvitations } from "../components/Invitations";
 import { IconButton } from "../components/IconButton";
 import { ChoiceGroup } from "../components/ui/ChoiceGroup";
 import { Modal, ModalFooter } from "../components/ui/Modal";
@@ -42,8 +68,9 @@ import { ListToolbar } from "../components/ui/ListToolbar";
 import { BusyButton } from "../components/ui/BusyButton";
 import { stageFlips, stageLabel } from "../lib/codeStage";
 import { confirmAction } from "../components/ConfirmDialog";
+import { CopyButton } from "../components/CopyButton";
 import {
-  listCodeRepos,
+  codeRepos,
   codeRefresh,
   codeSearch,
   codeSymbol,
@@ -60,14 +87,13 @@ import {
   codeIndexErrors,
   codeRecentCommits,
   listCostRollup,
-  joinNamespace,
-  cancelNamespaceRequest,
-  leaveNamespace,
   approveGrant,
   reregisterNamespace,
   addCodeRepo,
   addCodeBranch,
+  heldNamespaceNote,
   removeCodeRepo,
+  removeCodeRepoAll,
   setCodeRepoAccess,
   setCodeRepoSource,
   type CodeRepoSummary,
@@ -80,6 +106,7 @@ import {
   type CodeId,
   type NamespaceInfo,
   type CodeCoverage,
+  type CodeTextLanguage,
   type CodeIndexErrorRow,
   type CodeRecentCommitRow,
   type CostRow,
@@ -89,16 +116,39 @@ import {
   type CodeWorkerStatus,
   isAuthDisabled,
 } from "../api";
+import { joinMembership, leaveMembership, withdrawRequest } from "../lib/membership";
 import { invalidateShared, sharedHealth, sharedIndexStatus } from "../lib/sharedReads";
 import { NamespaceSettingsDialog } from "../flows/NamespaceSettingsDialog";
 import { CodeReindexDialog } from "../flows/CodeReindexDialog";
-import { joinTarget, withdrawTarget, leaveTarget, type JoinTarget } from "../lib/joinActions";
+import { joinTarget, withdrawTarget, leaveTarget, LEAVE_HELD, type JoinTarget } from "../lib/joinActions";
 import { freshness, type Fresh, lagLabel } from "../lib/codeFreshness";
 import { tierCards, type TierIcon } from "../lib/compilerTiers";
-import { branchState, branchOrder, buildCards, type CodeFacet } from "../lib/repositoryCard";
+import {
+  branchState,
+  branchOrder,
+  buildCards,
+  CONFIGURED_NOTE,
+  leavable,
+  maintainsOutOfScope,
+  retireAllMessage,
+  retireAllSummary,
+  retireAllTargets,
+  retiredBy,
+  retireMessage,
+  type CodeFacet,
+} from "../lib/repositoryCard";
 import { RepositoryCard, BranchChip, FRESH_STATE, type CodeActions, type RecordActionProps } from "./RepositoryCard";
 import { useTrackerSources, useRecordActions, TRACKER_SOURCES_ABSENT } from "./TrackerSources";
 import { TrackersPanel } from "./TrackersPanel";
+import { RepoGroupsPanel } from "./code/RepoGroupsPanel";
+import { CatchUpTab } from "./code/CatchUp";
+import { ReviewBriefDrawer } from "./code/ReviewBriefDrawer";
+import { OpenPrDialog } from "../flows/OpenPrDialog";
+import { prNumberOf } from "../lib/codeWords";
+import { CallsDiagram, ChangeDiagram } from "./code/MermaidSource";
+import { DocsCovering } from "../components/docs/DocsCovering";
+import { SectionHeading } from "../components/ui/SectionHeading";
+import { docsText } from "../lib/docsText";
 import {
   Alert,
   Chip,
@@ -117,7 +167,7 @@ import {
   Unavailable,
 } from "../components/ui";
 import { GatedIconButton } from "../components/ui/GatedIconButton";
-import { callReason, loadingLine, needsMaintainer, scopedUnseen, serverDecides, unreadLine } from "../lib/callReason";
+import { callReason, loadingLine, manageLine, needsMaintainer, unreadLine } from "../lib/callReason";
 import { isRecord } from "../lib/guards";
 import { oneOf } from "../lib/oneOf";
 import { PHONE_QUERY, useMedia } from "../lib/useMedia";
@@ -127,6 +177,9 @@ import { useRowNav } from "../lib/useRowNav";
 const RegisterTrackerSourceDialog = lazy(() =>
   import("../flows/TrackerSourceDialogs").then((m) => ({ default: m.RegisterTrackerSourceDialog })),
 );
+// The Agent use tab and a session's timeline load with one chunk when either opens.
+const AgentUseTab = lazy(() => import("./code/AgentUse").then((m) => ({ default: m.AgentUseTab })));
+const SessionTimelinePage = lazy(() => import("./code/AgentUse").then((m) => ({ default: m.SessionTimelinePage })));
 
 // ---------------------------------------------------------------------------
 // helpers
@@ -134,20 +187,32 @@ const RegisterTrackerSourceDialog = lazy(() =>
 
 const short = (sha: string) => (sha || "").slice(0, 12);
 
+/** Repositories with a retirement running, a branch's or the whole repository's, by
+ *  org/repo. A repository's retirement can run for minutes, and another one of its branches
+ *  would race it; the list and a repository page unmount each other, so the set outlives
+ *  both. */
+const retiringRepos = new Set<string>();
+
+/** Whether a retirement of `repo` is running already, saying so when it is. */
+function retiringAlready(org: string, repo: string): boolean {
+  if (!retiringRepos.has(`${org}/${repo}`)) return false;
+  toast(`A retirement of ${repo} is running; try again once it ends`, "error");
+  return true;
+}
+
+/** Runs `retire` as the one retirement of `repo` while it runs. */
+async function retireRepoOnce(org: string, repo: string, retire: () => Promise<void>): Promise<void> {
+  if (retiringAlready(org, repo)) return;
+  retiringRepos.add(`${org}/${repo}`);
+  try {
+    await retire();
+  } finally {
+    retiringRepos.delete(`${org}/${repo}`);
+  }
+}
+
 function Mono({ children, className = "" }: { children: React.ReactNode; className?: string }) {
   return <span className={`font-mono text-xs ${className}`}>{children}</span>;
-}
-
-function readRepoParam(): string | null {
-  if (typeof window === "undefined") return null;
-  return new URLSearchParams(window.location.search).get("repo");
-}
-
-function writeRepoParam(ns: string | null) {
-  const url = new URL(window.location.href);
-  if (ns) url.searchParams.set("repo", ns);
-  else url.searchParams.delete("repo");
-  window.history.replaceState(null, "", url.toString());
 }
 
 // ---------------------------------------------------------------------------
@@ -157,16 +222,21 @@ function writeRepoParam(ns: string | null) {
 export function CodeView() {
   const identity = useIdentity();
   const [repos, setRepos] = useState<CodeRepoSummary[] | null>(null);
+  // Whether the page retires a configured index here (`code.repos`' `self_service`).
+  const [selfService, setSelfService] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [selected, setSelected] = useState<string | null>(readRepoParam);
+  // The open repository is the address's (`?repo=`), read on every render: Back from a
+  // session's timeline lands on the repository and its tab, also after a reload of it.
+  const selected = useUrlParam("repo");
+  const [, redraw] = useReducer((n: number) => n + 1, 0);
 
   // The page announces a first index that became searchable or failed between two polls
   // (the approvals bell has no generic feed yet).
   const seen = useRef<CodeRepoSummary[] | null>(null);
   const load = useCallback(
     (signal?: AbortSignal, live: () => boolean = () => true) => {
-      listCodeRepos(identity.org, { signal })
-        .then((rows) => {
+      codeRepos(identity.org, { signal })
+        .then(({ repos: rows, self_service }) => {
           if (!live()) return;
           for (const f of stageFlips(seen.current, rows)) {
             if (f.to === "ready") toast(`${f.repo} @ ${f.branch} is ready to search`, "ok");
@@ -174,6 +244,7 @@ export function CodeView() {
           }
           seen.current = rows;
           setRepos(rows);
+          setSelfService(self_service !== false);
           setError(null);
         })
         .catch((e) => {
@@ -193,9 +264,13 @@ export function CodeView() {
   // A repository's stage changes over minutes, not seconds.
   useVisiblePoll(load, 120_000);
 
-  const select = (ns: string | null) => {
-    setSelected(ns);
-    writeRepoParam(ns);
+  // The open tab belongs to the repository: another branch keeps it, the list drops it.
+  const select = (ns: string | null, keepTab = false) => {
+    setViewParam("repo", ns);
+    // An open review brief is one branch's; the Catch up area goes with its tab.
+    setViewParam("pr", null);
+    if (!keepTab) for (const key of ["tab", "scope", "since"]) setViewParam(key, null);
+    redraw();
   };
 
   const current = useMemo(
@@ -208,19 +283,45 @@ export function CodeView() {
     [repos, current],
   );
 
+  // A session's timeline is the page's object at its address (`?session=`), drawn in place of
+  // the list and the repository. An id the timeline would refuse is dropped unread, with the
+  // compare and the window that go with it.
+  const session = useUrlParam("session");
+  const timeline = isSessionId(session);
+  useEffect(() => {
+    if (session === null || timeline) return;
+    for (const key of ["session", "compare", "hours"]) setViewParam(key, null);
+  }, [session, timeline]);
+  if (timeline) {
+    return (
+      <Suspense fallback={<Loading label="Loading the session" />}>
+        <SessionTimelinePage key={session} org={identity.org} session={session} repos={repos} />
+      </Suspense>
+    );
+  }
+
   if (selected && current) {
     return (
       <RepoDetail
         repo={current}
         siblings={siblings}
+        selfService={selfService}
         onBack={() => select(null)}
-        onSwitch={(ns) => select(ns)}
+        onSwitch={(ns) => select(ns, true)}
         onJoined={load}
       />
     );
   }
 
-  return <RepositoriesHome repos={repos} error={error} onOpen={(ns) => select(ns)} onChanged={load} />;
+  return (
+    <RepositoriesHome
+      repos={repos}
+      selfService={selfService}
+      error={error}
+      onOpen={(ns) => select(ns)}
+      onChanged={load}
+    />
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -232,7 +333,6 @@ export function CodeView() {
 
 /** The two roles a repository has: viewer = reader, admin = maintainer. */
 type RepoRole = "viewer" | "admin";
-const ROLE_WORD: Record<RepoRole, string> = { viewer: "reader", admin: "maintainer" };
 const REPO_ROLES: ReadonlyArray<{ value: RepoRole; label: string }> = [
   { value: "viewer", label: "reader (read-only)" },
   { value: "admin", label: "maintainer (approves readers, sets the rule)" },
@@ -271,7 +371,7 @@ function useJoinActions(onChanged: () => void) {
   const leave = async (r: CodeRepoSummary) => {
     setBusy(r.namespace);
     try {
-      if (await leaveTarget(branchTarget(r))) onChanged();
+      if (await leaveTarget(branchTarget(r), branchState(r) === "held")) onChanged();
     } finally {
       setBusy(null);
     }
@@ -293,7 +393,7 @@ function useJoinActions(onChanged: () => void) {
       failed = 0;
     for (const b of plan.join) {
       try {
-        const res = await joinNamespace(b.org, b.namespace, { role: "viewer" });
+        const res = await joinMembership(b.org, b.namespace, { role: "viewer" });
         if (res.status === "pending") requested++;
         else joined++;
       } catch {
@@ -302,7 +402,7 @@ function useJoinActions(onChanged: () => void) {
     }
     for (const b of plan.leave) {
       try {
-        await leaveNamespace(b.org, b.namespace);
+        await leaveMembership(b.org, b.namespace);
         left++;
       } catch {
         failed++;
@@ -310,7 +410,7 @@ function useJoinActions(onChanged: () => void) {
     }
     for (const b of plan.withdraw) {
       try {
-        await cancelNamespaceRequest(b.org, b.namespace);
+        await withdrawRequest(b.org, b.namespace);
         withdrawn++;
       } catch {
         failed++;
@@ -324,11 +424,12 @@ function useJoinActions(onChanged: () => void) {
       failed && `${failed} failed`,
     ].filter((x): x is string => typeof x === "string");
     toast(parts.join(" · ") + (joined || requested ? " · read-only" : ""), failed ? "error" : "ok");
+    invalidateShared("mine:");
     setBusy(null);
     onChanged();
   };
-  const joinAll = async (branches: CodeRepoSummary[]) => {
-    const targets = branches.filter((b) => branchState(b) === "open" || branchState(b) === "approval");
+  // `targets`: the card's joinable branches (`CodeFacet.joinable`).
+  const joinAll = async (targets: CodeRepoSummary[]) => {
     if (targets.length === 0) return;
     const asks = targets.filter((b) => branchState(b) === "approval").length;
     if (
@@ -346,12 +447,16 @@ function useJoinActions(onChanged: () => void) {
     await applyPlan({ join: targets, leave: [], withdraw: [] });
   };
   const leaveAll = async (branches: CodeRepoSummary[]) => {
-    const targets = branches.filter((b) => branchState(b) === "member");
+    const targets = branches.filter(leavable);
     if (targets.length === 0) return;
     if (
       !(await confirmAction({
         title: `Leave all ${targets.length} branches of ${targets[0].repo}?`,
-        message: `${targets.map((b) => b.branch).join(", ")}. You stop seeing these indexes and new tokens no longer include them. You can join again any time.`,
+        message: `${targets.map((b) => b.branch).join(", ")}. ${
+          targets.every((b) => branchState(b) === "held")
+            ? LEAVE_HELD
+            : "You stop seeing the indexes you read and new tokens no longer include them. You can join again any time."
+        }`,
         confirmLabel: "Leave all",
         danger: true,
       }))
@@ -377,12 +482,16 @@ export function linkedToast(
 /** How `/v1/health` reports a deployment without the repository-job sandbox, where adding
  *  a repository or branch from the page is refused (`SANDBOX_UNAVAILABLE`): "warn" while
  *  LOOM_CODE_REPOS_JSON entries still index, "error" when LOOM_CODE_SANDBOX_REQUIRED
- *  refuses them too, null when the sandbox runs or health has not said. */
+ *  refuses them too, null when the sandbox runs or health has not said. Health lists it
+ *  as `info` where git goes through the operator's proxy and no background job runs
+ *  anything else; the page offers no add there either, so that reads as "warn". */
 export function sandboxProblem(health: Record<string, unknown> | null): "warn" | "error" | null {
   const problems = health?.problems;
   if (!Array.isArray(problems)) return null;
   const found = problems.find((p) => isRecord(p) && p.code === "repo_jobs_unsandboxed");
-  return isRecord(found) && (found.severity === "warn" || found.severity === "error") ? found.severity : null;
+  if (!isRecord(found)) return null;
+  if (found.severity === "error") return "error";
+  return found.severity === "warn" || found.severity === "info" ? "warn" : null;
 }
 
 const sandboxRefused = (err: unknown): boolean => err instanceof ApiError && err.code === "SANDBOX_UNAVAILABLE";
@@ -408,11 +517,14 @@ function useSandboxProblem(): { problem: "warn" | "error" | null; recheck: () =>
 
 function RepositoriesHome({
   repos,
+  selfService = true,
   error,
   onOpen,
   onChanged,
 }: {
   repos: CodeRepoSummary[] | null;
+  /** Whether the page retires a configured index here (`code.repos`' `self_service`). */
+  selfService?: boolean;
   error: string | null;
   onOpen: (ns: string) => void;
   onChanged: () => void;
@@ -423,6 +535,11 @@ function RepositoriesHome({
   const actions = useJoinActions(onChanged);
   const phone = useMedia(PHONE_QUERY);
   const [requesting, setRequesting] = useState<{ repo: CodeRepoSummary; role: RepoRole } | null>(null);
+  // The one join dialog, opened from a card's branch or a repository group's member.
+  const requestJoin = useCallback(
+    (repo: CodeRepoSummary, role: RepoRole = "viewer") => setRequesting({ repo, role }),
+    [],
+  );
   const [reindexing, setReindexing] = useState<CodeRepoSummary | null>(null);
   const [adding, setAdding] = useState(false);
   const { problem: sandbox, recheck: recheckSandbox } = useSandboxProblem();
@@ -443,7 +560,12 @@ function RepositoriesHome({
   // once here and joined onto the cards by repository.
   const tracker = useTrackerSources(org);
   const record = useRecordActions(org, tracker.refresh);
-  const cards = useMemo(() => buildCards(repos ?? [], tracker.sources), [repos, tracker.sources]);
+  const delegated = useStore((s) => !!s.whoami?.delegated);
+  const claim = useStore((s) => s.whoami?.namespaces);
+  const cards = useMemo(
+    () => buildCards(repos ?? [], tracker.sources, delegated, claim),
+    [repos, tracker.sources, delegated, claim],
+  );
   // The cards filter by the text a render behind the box, so a keystroke paints the box
   // first; the memoised cards render again only when what they show changes.
   const listQuery = useDeferredValue(query).trim();
@@ -511,22 +633,54 @@ function RepositoriesHome({
     }
   };
   const removeBranch = async (b: CodeRepoSummary) => {
+    if (retiringAlready(b.org, b.repo)) return;
     if (
       !(await confirmAction({
         title: `Retire ${b.repo} @ ${b.branch}?`,
-        message: `The index ${b.namespace} is retired now: its readers are refused from this moment, its rows are purged by an erasure that runs in the background (Audit log → Erasures), and the mirror goes if no other branch uses it. This cannot be undone; adding the branch again re-indexes from scratch.`,
+        message: retireMessage(b, "branch"),
         confirmLabel: "Retire index",
         danger: true,
       }))
     )
       return;
-    try {
-      const out = await removeCodeRepo(b.org, b.namespace);
-      toast(`Retired ${out.repo} @ ${out.branch} · its rows are purging in the background`, "ok");
-      onChanged();
-    } catch (e) {
-      toastError(`Couldn't retire ${b.namespace}`, e);
-    }
+    await retireRepoOnce(b.org, b.repo, async () => {
+      try {
+        const out = await removeCodeRepo(b.org, b.namespace);
+        toast(
+          `Retired ${out.repo} @ ${out.branch} · its rows are purging in the background${heldNamespaceNote(out)}`,
+          "ok",
+        );
+        onChanged();
+      } catch (e) {
+        toastError(`Couldn't retire ${b.namespace}`, e);
+      }
+    });
+  };
+  const removeRepository = async (g: CodeFacet) => {
+    const mine = retireAllTargets(g.branches, selfService);
+    const anchor = mine[0];
+    if (!anchor || retiringAlready(anchor.org, anchor.repo)) return;
+    const ok = await confirmAction({
+      title: `Remove ${anchor.repo}?`,
+      message: retireAllMessage(anchor.repo, mine),
+      confirmLabel: mine.length === 1 ? "Retire index" : `Retire ${mine.length} indexes`,
+      danger: true,
+    });
+    if (!ok) return;
+    await retireRepoOnce(anchor.org, anchor.repo, async () => {
+      try {
+        const out = await removeCodeRepoAll(
+          anchor.org,
+          anchor.namespace,
+          anchor.repo,
+          mine.map((b) => b.namespace),
+        );
+        toast(retireAllSummary(out), out.refused.length ? "error" : "ok");
+        onChanged();
+      } catch (e) {
+        toastError(`Couldn't remove ${anchor.repo}`, e);
+      }
+    });
   };
   /** The links a repository holds now, primary first. */
   const linksOf = (g: RepoGroup): string[] => g.primary.bound_trackers ?? [];
@@ -569,7 +723,17 @@ function RepositoriesHome({
   // The cards call the latest render's handlers through objects that keep their identity
   // while the data they carry is unchanged, so a memoised card renders again only when its
   // own fields change.
-  const now = { onOpen, onChanged, actions, record, refreshBranch, removeBranch, setAccess, bindSource };
+  const now = {
+    onOpen,
+    onChanged,
+    actions,
+    record,
+    refreshBranch,
+    removeBranch,
+    removeRepository,
+    setAccess,
+    bindSource,
+  };
   const handlers = useRef(now);
   handlers.current = now;
 
@@ -577,7 +741,7 @@ function RepositoriesHome({
     () => ({
       onOpen: (b) => handlers.current.onOpen(b.namespace),
       onJoin: (b) => void handlers.current.actions.join(b),
-      onRequest: (b, role) => setRequesting({ repo: b, role: role ?? "viewer" }),
+      onRequest: requestJoin,
       onCancel: (b) => void handlers.current.actions.cancel(b),
       onLeave: (b) => void handlers.current.actions.leave(b),
       onJoinAll: (bs) => void handlers.current.actions.joinAll(bs),
@@ -587,13 +751,16 @@ function RepositoriesHome({
       onRefresh: (b) => void handlers.current.refreshBranch(b),
       onReindex: setReindexing,
       onRemove: (b) => void handlers.current.removeBranch(b),
+      onRemoveAll: (g) => void handlers.current.removeRepository(g),
+      selfService,
       onSetAccess: (g, classification, join_policy, opening) =>
         void handlers.current.setAccess(g, classification, join_policy, opening),
       onSetSource: (g, namespaces) => void handlers.current.bindSource(g, namespaces),
+      onDocumentsChanged: () => handlers.current.onChanged(),
       trackerSources: tracker.sources,
       onRegisterSource: tracker.selfService ? (g) => setRegistering({ group: g }) : undefined,
     }),
-    [canAdd, tracker.sources, tracker.selfService],
+    [canAdd, selfService, tracker.sources, tracker.selfService, requestJoin],
   );
   const cardRecord = useMemo<RecordActionProps>(
     () => ({
@@ -615,6 +782,19 @@ function RepositoriesHome({
     <PageContainer>
       <PageHeader
         title="Repositories"
+        description={
+          !empty && (
+            <div className="flex items-center gap-1">
+              Browse indexed Git branches and the trackers linked to them.
+              <IconButton
+                icon="info-in-circle"
+                size="xs"
+                label="About repositories"
+                tooltip="You can search and ask about a branch's code; the tracker is read live. An open repository joins in one click; a restricted one is requested and a maintainer approves."
+              />
+            </div>
+          )
+        }
         actions={
           org && (
             <>
@@ -641,22 +821,9 @@ function RepositoriesHome({
             </>
           )
         }
-      />
-      {!empty && (
-        <p className="text-sm text-text-muted mb-3 max-w-[72ch]">
-          Indexed code branches and their trackers of issues and PRs, read-only.{" "}
-          {/* As tall as the text: a 44 px touch target overflows it instead of stretching the line. */}
-          <span className="inline-flex h-5 items-center align-middle">
-            <IconButton
-              icon="info-in-circle"
-              size="xs"
-              label="About repositories"
-              tooltip="You can search and ask about a branch's code; the tracker is read live. An open repository joins in one click; a restricted one is requested and a maintainer approves."
-            />
-          </span>
-        </p>
-      )}
-
+      >
+        {org && <ScopeBadge kind="org" value={org} />}
+      </PageHeader>
       {pendingRows.length > 0 && (
         <Alert
           className="mb-3"
@@ -761,6 +928,10 @@ function RepositoriesHome({
       {loaded && cards.length > 0 && visible.length === 0 && (
         <ListState kind="filtered" things="repositories or branches" filter={listQuery} onClear={() => setQuery("")} />
       )}
+
+      {/* A group's members are code namespaces the caller reads or may request, all of them
+          listed here: with none listed, no group can be shown either. */}
+      {loaded && repos.length > 0 && <RepoGroupsPanel org={org} repos={repos} onRequest={requestJoin} />}
 
       {(tracker.status.kind === "ready" || tracker.status.kind === "loading") && loaded && (
         <TrackersPanel
@@ -954,7 +1125,9 @@ function JoinDialog({
 // Choose branches: one checklist for a whole repository. Each row is a branch with where
 // you stand; the checkbox means "I read this". Ticking a branch you do not read joins it
 // (or requests it, said inline); unticking one you read leaves it; unticking a request
-// withdraws it. The footer counts what Apply will do, so nothing happens by surprise.
+// withdraws it. A grant of your own that admits no read (a delegated token's own, which its
+// gate does not count there) starts ticked too, and unticking it leaves it. The footer counts what
+// Apply will do, so nothing happens by surprise.
 // ---------------------------------------------------------------------------
 
 function BranchesDialog({
@@ -972,27 +1145,31 @@ function BranchesDialog({
     if (group)
       setWant(
         new Set(
-          group.branches
-            .filter((b) => branchState(b) === "member" || branchState(b) === "pending")
-            .map((b) => b.namespace),
+          group.branches.filter((b) => ["member", "pending", "held"].includes(branchState(b))).map((b) => b.namespace),
         ),
       );
   }, [group]);
   if (!group) return null;
   const rows = group.branches;
+  // A delegated token's states: no join off a restricted branch (`joinsThroughCreator`).
+  const stateOf = (b: CodeRepoSummary) => branchState(b, group.delegated);
+  // Read through a role held with no grant of one's own (an inheriting service account's
+  // or a delegated token's creator's): ticked, and not one a leave could end.
+  const inherited = rows.filter((b) => stateOf(b) === "member" && !leavable(b));
   const plan = {
-    join: rows.filter((b) => want.has(b.namespace) && (branchState(b) === "open" || branchState(b) === "approval")),
-    leave: rows.filter((b) => !want.has(b.namespace) && branchState(b) === "member"),
-    withdraw: rows.filter((b) => !want.has(b.namespace) && branchState(b) === "pending"),
+    join: rows.filter((b) => want.has(b.namespace) && (stateOf(b) === "open" || stateOf(b) === "approval")),
+    leave: rows.filter((b) => !want.has(b.namespace) && leavable(b)),
+    withdraw: rows.filter((b) => !want.has(b.namespace) && stateOf(b) === "pending"),
   };
-  const requests = plan.join.filter((b) => branchState(b) === "approval").length;
+  const requests = plan.join.filter((b) => stateOf(b) === "approval").length;
   const changes = plan.join.length + plan.leave.length + plan.withdraw.length;
-  const selectable = rows.filter((b) => branchState(b) !== "closed");
-  const setAll = (on: boolean) => setWant(on ? new Set(selectable.map((b) => b.namespace)) : new Set());
+  const selectable = rows.filter((b) => stateOf(b) !== "closed" && !inherited.includes(b));
+  const setAll = (on: boolean) => setWant(new Set([...inherited, ...(on ? selectable : [])].map((b) => b.namespace)));
   const rowWord = (b: CodeRepoSummary) => {
-    const st = branchState(b);
+    const st = stateOf(b);
     const on = want.has(b.namespace);
     if (st === "member") return on ? "reading" : "will leave";
+    if (st === "held") return on ? "joined, not readable" : "will leave";
     if (st === "pending") return on ? "requested" : "will withdraw";
     if (st === "open") return on ? "will join" : "not joined";
     if (st === "approval") return on ? "will request" : "not joined · needs approval";
@@ -1020,23 +1197,24 @@ function BranchesDialog({
         </Button>
         <span className="text-text-muted">·</span>
         <span className="text-text-muted tabular">
-          {want.size} of {selectable.length} selected
+          {selectable.filter((b) => want.has(b.namespace)).length} of {selectable.length} selected
         </span>
       </div>
       {/* biome-ignore lint/a11y/useSemanticElements: the list of branch rows, named for assistive technology; its checkboxes carry their own labels */}
       <div role="group" aria-label="Branches">
         <div className="rounded-xl border border-border divide-y divide-border">
           {rows.map((b) => {
-            const st = branchState(b);
+            const st = stateOf(b);
             const on = want.has(b.namespace);
             const changed =
-              (st === "member" && !on) || (st === "pending" && !on) || ((st === "open" || st === "approval") && on);
+              ((st === "member" || st === "pending" || st === "held") && !on) ||
+              ((st === "open" || st === "approval") && on);
             return (
               <div key={b.namespace} className="flex items-center gap-3 px-3 py-2 text-sm">
                 <div className="min-w-0 flex-1">
                   <Checkbox
                     checked={on}
-                    disabled={st === "closed"}
+                    disabled={st === "closed" || inherited.includes(b)}
                     onCheckedChange={(x) =>
                       setWant((prev) => {
                         const n = new Set(prev);
@@ -1264,8 +1442,15 @@ export function AddRepositoryDialog({
       const skipped = out.skipped?.length
         ? `; ${out.skipped.length} branch${out.skipped.length === 1 ? "" : "es"} refused: ${out.skipped.map((x) => x.branch).join(", ")}`
         : "";
+      // A name taken back keeps the restriction and a closed rule it had, whatever was asked.
+      const kept =
+        out.join_policy === "closed"
+          ? "; restricted and closed to joins, as its namespace was"
+          : out.classification === "restricted" && rule !== "restricted"
+            ? "; restricted, as its namespace was"
+            : "";
       toast(
-        `Added ${out.repo} — ${n} branch${n === 1 ? "" : "es"} indexing within two minutes; you maintain them${skipped}`,
+        `Added ${out.repo} — ${n} branch${n === 1 ? "" : "es"} indexing within two minutes; you maintain them${kept}${skipped}`,
         "ok",
       );
       onOpenChange(false);
@@ -1568,7 +1753,7 @@ export function AddRepositoryDialog({
                 </Select>
                 <div className="text-xs text-text-muted mt-1">
                   A parser indexes the repository's files; a compiler tier adds exact cross-file calls on top. Left to
-                  the tree, the tier is detected from go.mod, tsconfig, CMakeLists or pyproject.
+                  the tree, the tier is detected from go.mod, tsconfig, CMakeLists, pyproject or pom.xml.
                 </div>
               </div>
             </div>
@@ -1677,15 +1862,20 @@ function AddBranchDialog({
 // Repo detail
 // ---------------------------------------------------------------------------
 
+const CODE_TABS = ["health", "explore", "packs", "catch-up", "access", "agent-use"] as const;
+type CodeTab = (typeof CODE_TABS)[number];
+
 function RepoDetail({
   repo,
   siblings,
+  selfService = true,
   onBack,
   onSwitch,
   onJoined,
 }: {
   repo: CodeRepoSummary;
   siblings: CodeRepoSummary[];
+  selfService?: boolean;
   onBack: () => void;
   onSwitch: (ns: string) => void;
   onJoined: () => void;
@@ -1695,13 +1885,43 @@ function RepoDetail({
   const actions = useJoinActions(onJoined);
   const [joinTarget, setJoinTarget] = useState<{ repo: CodeRepoSummary; role: RepoRole } | null>(null);
   const others = siblings.filter((s) => s.namespace !== repo.namespace).sort(branchOrder);
+  // The open tab rides the address, so Back and a reload return to it; a choice rewrites the
+  // entry rather than adding one.
+  const [tab, setTab] = useState<CodeTab>(() => oneOf(CODE_TABS, urlParam("tab")) ?? "health");
+  const selectTab = (t: CodeTab) => {
+    setTab(t);
+    setViewParam("tab", t === "health" ? null : t);
+  };
+  // The PR whose review brief is open rides the address (`?pr=`): Catch up, a PR packs row and
+  // Go to PR all set it, so one drawer answers every way in, and a reload reopens it.
+  const prParam = useUrlParam("pr");
+  const pr = prNumberOf(prParam ?? "");
+  const [prTitle, setPrTitle] = useState<{ pr: number; title: string } | null>(null);
+  const [goToPr, setGoToPr] = useState(false);
+  const [, redraw] = useReducer((n: number) => n + 1, 0);
+  const openPr = (n: number, title = "") => {
+    setPrTitle(title ? { pr: n, title } : null);
+    setViewParam("pr", String(n));
+    redraw();
+  };
+  const closePr = () => {
+    setViewParam("pr", null);
+    redraw();
+  };
   return (
     <PageContainer>
       <Button type="empty" htmlType="button" iconLeft="chevron-left" onClick={onBack} className="mb-3">
         Repositories
       </Button>
       <div className="mb-5">
-        <PageHeader title={repo.repo}>
+        <PageHeader
+          title={repo.repo}
+          actions={
+            <Button type="secondary" htmlType="button" iconLeft="git-merge" onClick={() => setGoToPr(true)}>
+              Go to PR
+            </Button>
+          }
+        >
           <Mono className="text-sm px-2 py-0.5 rounded bg-surface-2 text-text-muted">{repo.branch}</Mono>
           <TipTarget tip={f.detail}>
             <Badge text={f.label} state={FRESH_STATE[f.tone]} size="sm" />
@@ -1727,6 +1947,24 @@ function RepoDetail({
           </div>
         )}
       </div>
+      {goToPr && (
+        <OpenPrDialog
+          onClose={() => setGoToPr(false)}
+          onShow={(n) => {
+            setGoToPr(false);
+            openPr(n);
+          }}
+        />
+      )}
+      <ReviewBriefDrawer
+        open={pr > 0}
+        onOpenChange={(v) => {
+          if (!v) closePr();
+        }}
+        target={{ namespace: repo.namespace }}
+        prNumber={pr}
+        title={prTitle?.pr === pr ? prTitle.title : undefined}
+      />
       <JoinDialog
         target={joinTarget}
         onOpenChange={(v) => {
@@ -1738,7 +1976,7 @@ function RepoDetail({
         }}
       />
 
-      <Tabs defaultValue="health">
+      <Tabs value={tab} onValueChange={(v) => selectTab(oneOf(CODE_TABS, v) ?? "health")}>
         <Tabs.TriggersList className="mb-5" aria-label={`${repo.repo} @ ${repo.branch}`}>
           <TabTrigger value="health" icon="activity">
             Health
@@ -1749,12 +1987,20 @@ function RepoDetail({
           <TabTrigger value="packs" icon="cards">
             PR packs
           </TabTrigger>
+          <TabTrigger value="catch-up" icon="history">
+            Catch up
+          </TabTrigger>
           <TabTrigger value="access" icon="secure">
             Access
           </TabTrigger>
+          <TabTrigger value="agent-use" icon="pie-chart">
+            Agent use
+          </TabTrigger>
         </Tabs.TriggersList>
         {/* Each tab is keyed by branch: another branch starts each one fresh (its status,
-            results, open pack and filter), and the tab the reader is on stays selected. */}
+            results, open pack and filter), and the tab the reader is on stays selected.
+            Agent use reports the whole repository, so it is keyed by the repository and
+            another branch keeps its read. */}
         <Tabs.Content value="health">
           <HealthTab key={repo.namespace} id={id} repo={repo} />
         </Tabs.Content>
@@ -1762,7 +2008,10 @@ function RepoDetail({
           <ExploreTab key={repo.namespace} id={id} />
         </Tabs.Content>
         <Tabs.Content value="packs">
-          <PacksTab key={repo.namespace} id={id} repo={repo.repo} />
+          <PacksTab key={repo.namespace} id={id} repo={repo.repo} onOpenPr={openPr} />
+        </Tabs.Content>
+        <Tabs.Content value="catch-up">
+          <CatchUpTab key={repo.namespace} id={id} onOpenPr={openPr} />
         </Tabs.Content>
         <Tabs.Content value="access">
           <AccessTab
@@ -1770,11 +2019,18 @@ function RepoDetail({
             id={id}
             siblings={siblings}
             repo={repo}
+            selfService={selfService}
+            onChanged={onJoined}
             onRetired={() => {
               onJoined();
               onBack();
             }}
           />
+        </Tabs.Content>
+        <Tabs.Content value="agent-use">
+          <Suspense fallback={<Loading label="Loading agent use" />}>
+            <AgentUseTab key={repo.repo} repo={repo} siblings={siblings} />
+          </Suspense>
         </Tabs.Content>
       </Tabs>
     </PageContainer>
@@ -1791,6 +2047,7 @@ const TIER_ICONS: Record<TierIcon, IconName> = {
   typescript: "brackets",
   go: "code-in-square",
   python: "brackets",
+  jvm: "brackets",
   none: "share-network",
 };
 
@@ -1830,6 +2087,7 @@ function StageCard({
   lag,
   freshness,
   updatedAt,
+  updatedLabel = "advanced",
   workers,
   note,
   tone,
@@ -1840,6 +2098,7 @@ function StageCard({
   lag: number;
   freshness?: { text: string; tone: Fresh["tone"] };
   updatedAt?: string;
+  updatedLabel?: string;
   workers: Array<[string, CodeIndexStatus["workers"][string] | undefined]>;
   note?: string;
   tone?: Fresh["tone"];
@@ -1855,7 +2114,7 @@ function StageCard({
       </div>
       <div className="mt-2 text-xs text-text-muted">
         watermark <Mono className="text-text">{watermarkText(watermark) || "—"}</Mono>
-        {updatedAt && <> · advanced {listTime(updatedAt)}</>}
+        {updatedAt && ` · ${updatedLabel} ${listTime(updatedAt)}`}
       </div>
       {note && <div className={`mt-1 text-xs ${tone === "warn" ? "text-warn" : "text-text-muted"}`}>{note}</div>}
       {workers.length > 0 && (
@@ -1883,6 +2142,51 @@ function StageCard({
           ))}
         </div>
       )}
+    </div>
+  );
+}
+
+/** The source languages no parser reads: those held only as text, those a compiler tier's
+ *  upload gives symbols and callers, and for a language the server now parses whose files are
+ *  still text from before its parser, the command that re-reads them. */
+function UnparsedLanguages({ langs }: { langs: CodeTextLanguage[] }) {
+  const line = (t: CodeTextLanguage) =>
+    `${t.name} · ${t.extensions.join(" ")} · ${fmtInt(t.files)} ${t.files === 1 ? "file" : "files"}`;
+  // A compiler tier's upload (Scala, through the JVM tier) gives symbols and callers to files
+  // no parser reads.
+  const compiled = langs.filter((t) => !t.next_step && t.tier === "compiler");
+  const textOnly = langs.filter((t) => !t.next_step && t.tier !== "compiler");
+  return (
+    <div className="space-y-1 text-xs">
+      {textOnly.length > 0 && (
+        <div>
+          <span className="text-text-muted">Searched only as text, with no symbols or callers: </span>
+          {textOnly.map(line).join(", ")}
+        </div>
+      )}
+      {compiled.length > 0 && (
+        <div>
+          <span className="text-text-muted">No parser; symbols and callers from a compiler tier: </span>
+          {compiled.map(line).join(", ")}
+        </div>
+      )}
+      {langs
+        .filter((t) => t.next_step)
+        .map((t) => (
+          <div key={t.name} className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span>
+              {line(t)}
+              <span className="text-text-muted">: searched only as text until an operator re-reads them with</span>
+            </span>
+            <Mono>{t.next_step}</Mono>
+            <CopyButton
+              text={t.next_step}
+              label="Copy command"
+              ariaLabel={`Copy command for ${t.name}`}
+              className="shrink-0"
+            />
+          </div>
+        ))}
     </div>
   );
 }
@@ -2100,6 +2404,7 @@ export function HealthTab({ id, repo }: { id: CodeId; repo: CodeRepoSummary }) {
               watermark={c.watermark}
               lag={c.lag}
               updatedAt={c.updatedAt}
+              updatedLabel={c.updatedLabel}
               workers={c.workers.map((name) => [name, W[name]] as [string, CodeWorkerStatus | undefined])}
               note={c.note}
             />
@@ -2143,6 +2448,7 @@ export function HealthTab({ id, repo }: { id: CodeId; repo: CodeRepoSummary }) {
               size="sm"
               headers={[
                 { label: "Language" },
+                { label: "Tier" },
                 { label: "Files" },
                 { label: "Last file indexed" },
                 { label: "Chunks · embedded · described" },
@@ -2162,6 +2468,9 @@ export function HealthTab({ id, repo }: { id: CodeId; repo: CodeRepoSummary }) {
                         ) : (
                           <span className="text-text-muted">(outside indexed paths)</span>
                         ),
+                      },
+                      {
+                        label: l.tier ? l.tier.replaceAll("_", " ") : <span className="text-text-muted">—</span>,
                       },
                       {
                         label: (
@@ -2229,9 +2538,12 @@ export function HealthTab({ id, repo }: { id: CodeId; repo: CodeRepoSummary }) {
                   };
                 })}
             />
+            {!!cov.text_languages?.length && <UnparsedLanguages langs={cov.text_languages} />}
             <div className="text-xs text-text-muted">
-              Symbols agents can trust for exact callers/callees are the compiler (scip) column; languages with only
-              tree-sitter symbols answer search and definitions but their call graph is heuristic.
+              Compiler: callers and callees come from compiler (scip) symbols, which agents can trust as exact. Fast:
+              syntax (tree-sitter) symbols answer search and definitions, and the call graph is heuristic. Text search
+              only: search and grep find the files, and no parser reads the language; any syntax symbols on a config row
+              come from its Dockerfiles, Makefiles and CI files.
               {cov.tiers.map((t) => (
                 <span key={t.tier} className="ml-3">
                   {t.tier} edges {fmtInt(t.edges)} · {ago(t.edges_last_at)}
@@ -2444,8 +2756,15 @@ function StateValue({ value }: { value: string }) {
 // Explore
 // ---------------------------------------------------------------------------
 
-function UnitCard({ u, onOpen }: { u: CodeUnit; onOpen: (symbol: string) => void }) {
+/** Who asks Docs covering and of which repository: the person's own namespace, so the
+ *  answer says whether their coding sessions' hook offers each section, and any code
+ *  namespace of the repository. */
+type CoveringAsk = { identity: { org: string; namespace: string }; repo: string };
+
+function UnitCard({ u, onOpen, covering }: { u: CodeUnit; onOpen: (symbol: string) => void; covering: CoveringAsk }) {
   const [open, setOpen] = useState(false);
+  const [docsOpen, setDocsOpen] = useState(false);
+  const docsId = useId();
   return (
     <div className="p-3.5 rounded-xl border border-border bg-surface">
       <div className="flex items-start justify-between gap-3">
@@ -2500,10 +2819,28 @@ function UnitCard({ u, onOpen }: { u: CodeUnit; onOpen: (symbol: string) => void
             {open ? "Hide" : "Show"} body{u.elided ? " (elided)" : ""}
           </Button>
           {open && (
-            <pre className="mt-2 p-3 rounded-lg bg-bg border border-border text-xs font-mono overflow-x-auto max-h-96">
+            <pre className="mt-2 p-3 rounded-lg bg-surface-2 border border-border text-xs font-mono overflow-x-auto max-h-96">
               {u.body}
             </pre>
           )}
+        </>
+      )}
+      {u.path && (
+        <>
+          <Button
+            type="empty"
+            htmlType="button"
+            iconLeft={docsOpen ? "chevron-down" : "chevron-right"}
+            aria-expanded={docsOpen}
+            aria-controls={docsId}
+            onClick={() => setDocsOpen((v) => !v)}
+            className="mt-2"
+          >
+            {docsText("ui.covering.title_file")}
+          </Button>
+          <div id={docsId} className="mt-1" hidden={!docsOpen}>
+            {docsOpen && <DocsCovering identity={covering.identity} repo={covering.repo} query={{ path: u.path }} />}
+          </div>
         </>
       )}
     </div>
@@ -2548,7 +2885,11 @@ function EdgeList({
   );
 }
 
-function ExploreTab({ id }: { id: CodeId }) {
+export function ExploreTab({ id }: { id: CodeId }) {
+  // Docs covering asks as the person's namespace; with none picked, as the repository's own.
+  const own = useStore((s) => s.identity)?.namespace;
+  const covering: CoveringAsk = { identity: { org: id.org, namespace: own || id.namespace }, repo: id.namespace };
+  const symHeading = useId();
   const [q, setQ] = useState("");
   const [prefix, setPrefix] = useState("");
   const [busy, setBusy] = useState(false);
@@ -2643,7 +2984,7 @@ function ExploreTab({ id }: { id: CodeId }) {
       {error && <div className="text-sm text-danger">{error}</div>}
 
       {sym && (
-        <div className="p-4 rounded-xl border border-accent/40 bg-surface space-y-4">
+        <div className="p-4 rounded-xl border border-border bg-surface space-y-4">
           <div className="flex items-center justify-between gap-3">
             <div className="font-mono text-sm break-all inline-flex items-center gap-2 flex-wrap">
               {sym.name}
@@ -2656,9 +2997,25 @@ function ExploreTab({ id }: { id: CodeId }) {
           {sym.defs.length === 0 && <div className="text-xs text-text-muted">No definition resolved.</div>}
           <div className="space-y-2">
             {sym.defs.map((u) => (
-              <UnitCard key={u.unit_id || u.path + u.start_line} u={u} onOpen={openSymbol} />
+              <div key={u.unit_id || u.path + u.start_line}>
+                <UnitCard u={u} onOpen={openSymbol} covering={covering} />
+                <CallsDiagram id={id} unit={u} />
+              </div>
             ))}
           </div>
+          <section aria-labelledby={symHeading}>
+            <SectionHeading
+              id={symHeading}
+              level={3}
+              label={docsText("ui.covering.title_symbol", { name: sym.name })}
+            />
+            <DocsCovering
+              key={sym.name}
+              identity={covering.identity}
+              repo={covering.repo}
+              query={{ symbol: sym.name }}
+            />
+          </section>
           <div className="grid md:grid-cols-2 gap-4">
             <EdgeList title="Callers" edges={sym.callers} side="from" onOpen={openSymbol} />
             <EdgeList title="Callees" edges={sym.callees} side="to" onOpen={openSymbol} />
@@ -2737,7 +3094,7 @@ function ExploreTab({ id }: { id: CodeId }) {
             />
           )}
           {res.results.map((u) => (
-            <UnitCard key={u.unit_id || u.path + u.start_line} u={u} onOpen={openSymbol} />
+            <UnitCard key={u.unit_id || u.path + u.start_line} u={u} onOpen={openSymbol} covering={covering} />
           ))}
         </div>
       )}
@@ -2767,7 +3124,15 @@ function ExploreTab({ id }: { id: CodeId }) {
 // PR packs
 // ---------------------------------------------------------------------------
 
-export function PacksTab({ id, repo }: { id: CodeId; repo: string }) {
+export function PacksTab({
+  id,
+  repo,
+  onOpenPr,
+}: {
+  id: CodeId;
+  repo: string;
+  onOpenPr?: (pr: number, title: string) => void;
+}) {
   const [pageSize, setPageSize] = usePageSize("packs");
   const [rows, setRows] = useState<CodeContextPackRow[] | null>(null);
   const [total, setTotal] = useState(0);
@@ -2894,7 +3259,14 @@ export function PacksTab({ id, repo }: { id: CodeId; repo: string }) {
                   ? `No precomputed pack for PR #${prSettled}. Unmerged PRs get an orientation pack on demand.`
                   : "Packs appear as merges are ingested."
               }
-            />
+            >
+              {/* An open PR has no pack, and may still have a change diagram. */}
+              {Number(prSettled) > 0 && (
+                <div className="mt-4 flex w-full flex-col items-center">
+                  <ChangeDiagram key={`${id.namespace}:${prSettled}`} id={id} pr={Number(prSettled)} auto={false} />
+                </div>
+              )}
+            </EmptyState>
           )}
           {rows.length > 0 && (
             <div ref={packNav} className="space-y-2">
@@ -2923,6 +3295,13 @@ export function PacksTab({ id, repo }: { id: CodeId; repo: string }) {
                       <span className="text-xs text-text-muted tabular shrink-0">{fmtInt(r.pack_tokens)} tokens</span>
                       <ListTime time={r.created_at} quiet className="text-xs text-text-muted shrink-0" />
                     </button>
+                    {onOpenPr && (
+                      <span className="list-row-control shrink-0 text-xs">
+                        <Link component="button" type="button" size="sm" onClick={() => onOpenPr(r.pr_number, r.title)}>
+                          Open review brief
+                        </Link>
+                      </span>
+                    )}
                     <span className="list-row-control shrink-0">
                       <ExternalLink
                         href={`https://github.com/${repo}/pull/${r.pr_number}`}
@@ -2945,6 +3324,8 @@ export function PacksTab({ id, repo }: { id: CodeId; repo: string }) {
                           </pre>
                         </>
                       )}
+                      {/* Outside the pack's loading state, so both reads start together. */}
+                      <ChangeDiagram key={`${id.namespace}:${r.pr_number}`} id={id} pr={r.pr_number} auto />
                     </div>
                   )}
                 </ListRow>
@@ -3036,12 +3417,18 @@ export function AccessTab({
   id,
   siblings = [],
   repo: repoRow,
+  selfService = true,
   onRetired,
+  onChanged,
 }: {
   id: CodeId;
   siblings?: CodeRepoSummary[];
   repo?: CodeRepoSummary;
+  /** Whether the page retires a configured index here (`code.repos`' `self_service`). */
+  selfService?: boolean;
   onRetired?: () => void;
+  /** The repository list's re-read, after a retirement that left this branch. */
+  onChanged?: () => void;
 }) {
   const whoami = useStore((s) => s.whoami);
   const [orgReadable, setOrgReadable] = useState<boolean>(false);
@@ -3051,6 +3438,11 @@ export function AccessTab({
   // grants.list refused the caller (a viewer read): not a reader, so not a maintainer.
   const [refused, setRefused] = useState(false);
   const [subject, setSubject] = useState("");
+  // The invitations adds made, newest first, each with its link to copy (Loom keeps only its
+  // hash, so a link taken off the screen is gone); and how many, which reads the open
+  // invitations again.
+  const [sent, setSent] = useState<{ email: string; result: InviteResult }[]>([]);
+  const [invited, setInvited] = useState(0);
   const [role, setRole] = useState<GrantRole>("viewer");
   const [busy, setBusy] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -3092,6 +3484,13 @@ export function AccessTab({
 
   const me = whoami?.subject;
   const myGrant = grants?.find((g) => g.subject === me);
+  // The branches a "Retire every branch" retires: this one and the others the caller
+  // maintains through this token, each one the page can retire.
+  const retirable = siblings.filter(
+    (b) => selfService && !maintainsOutOfScope(b) && (b.namespace === id.namespace || b.my_role === "admin"),
+  );
+  // A configured index where the page manages no repository is the deployment's alone.
+  const retiresThis = !!repoRow && selfService;
   // A restricted repository's gate refuses a maintainer's token that does not name it, or
   // whose claim is below admin, and an admin claim with no direct grant (`restrictedMisses`).
   const repoName = repoRow ? `${repoRow.repo} @ ${repoRow.branch}` : id.namespace;
@@ -3112,11 +3511,9 @@ export function AccessTab({
       return error ? unreadLine(false, repoName) : null;
     }
     if (!whoami) return loadingLine(repoName, id.namespace);
-    if (scopedUnseen(whoami, !!myGrant)) return serverDecides(repoName);
-    return needsMaintainer(repoName);
+    return manageLine(whoami, !!myGrant, true, repoName);
   };
   const manageReason = manageNeeds();
-  const roleWord = (r: string) => (r === "viewer" ? "reader" : r === "admin" ? "maintainer" : r);
   const active = (grants || []).filter((g) => g.status === "active");
   // Two shapes of "waiting" (namespace.join): no access yet (status pending),
   // or a reader asking to become a maintainer (active + pending_role).
@@ -3197,8 +3594,22 @@ export function AccessTab({
     if (!s || !canManage) return;
     setBusy("add");
     try {
-      await createGrant(id, s, role);
-      toast(`${s} is now a ${roleWord(role)}`, "ok");
+      // A person by handle or email goes through grants.invite, which grants at once or
+      // answers a link to copy. Any other principal goes to grants.create as typed.
+      let granted = s;
+      let told = "";
+      if (isPersonSpelling(s)) {
+        const out = await invite(id, s, role);
+        if (out.outcome === "invited") {
+          setSent((x) => [{ email: s, result: out }, ...x]);
+          setInvited((n) => n + 1);
+          setSubject("");
+          return;
+        }
+        granted = out.subject; // the handle the server granted, which may differ from what was typed
+        if (out.emailed) told = ", and was emailed";
+      } else await createGrant(id, s, role);
+      toast(`${granted} is now a ${repoRoleWord(role)}${told}`, "ok");
       setSubject("");
       load();
     } catch (err) {
@@ -3403,7 +3814,7 @@ export function AccessTab({
               >
                 <span className="font-mono flex-1 min-w-48 truncate">{g.subject}</span>
                 <span className="text-text-muted">
-                  asks to be a <span className="font-medium text-text">{ROLE_WORD[asked]}</span>
+                  asks to be a <span className="font-medium text-text">{repoRoleWord(asked)}</span>
                   {g.status !== "pending" && g.role === "viewer" && asked === "admin" ? " (reads today)" : ""}
                 </span>
                 <span className="text-text-muted tabular hidden md:inline">
@@ -3456,7 +3867,7 @@ export function AccessTab({
                       onClick={() => void decide(g, "approve")}
                       disabled={busy !== null}
                     >
-                      Approve as {ROLE_WORD[asked]}
+                      Approve as {repoRoleWord(asked)}
                     </Button>
                   </Unavailable>
                 </div>
@@ -3519,7 +3930,7 @@ export function AccessTab({
                   {
                     label: (
                       <Badge
-                        text={`${roleWord(g.role)}${g.pending_role ? " · asked to maintain" : ""}`}
+                        text={`${repoRoleWord(g.role)}${g.pending_role ? " · asked to maintain" : ""}`}
                         state="neutral"
                         size="sm"
                       />
@@ -3559,8 +3970,9 @@ export function AccessTab({
                 <TextField
                   value={subject}
                   onChange={(v) => setSubject(v)}
-                  placeholder="login handle (sign-in namespace), verified email or service-account subject"
-                  aria-label="Subject to add"
+                  placeholder="login handle or email"
+                  aria-label="Login handle or email of the reader to add"
+                  aria-describedby="add-reader-help"
                   disabled={!canManage}
                 />
               </div>
@@ -3594,17 +4006,31 @@ export function AccessTab({
                   Add
                 </Button>
               </Unavailable>
-              <span className="text-xs text-text-muted basis-full">
-                Adding someone by name works under every rule. Agents read with a token that names this repository.
-              </span>
+              <div className="basis-full space-y-1">
+                <SubjectHelp id="add-reader-help" />
+                <p className="text-xs text-text-muted">
+                  Adding someone by name works under every rule. Agents read with a token that names this repository.
+                </p>
+              </div>
             </form>
+          )}
+          {canManage && <InviteLinks links={sent} className="mt-3 space-y-2" />}
+          {canManage && (
+            <OpenInvitations
+              scope={id}
+              version={invited}
+              onJoined={() => load()}
+              onClosed={(inviteId) => setSent((s) => s.filter((x) => x.result.invite_id !== inviteId))}
+              roleWord={repoRoleWord}
+            />
           )}
         </section>
       )}
 
       {/* 4. Retire — the one irreversible verb, last, red, and
-             behind a confirmation that spells out what goes. Operator-configured
-             entries say who owns them instead. */}
+             behind a confirmation that spells out what goes. An operator-configured
+             entry also says its configuration still lists it, or, where the page
+             manages no repository, who owns it instead. */}
       {(canManage || manageReason) && repoRow && (
         <section
           className="rounded-xl border border-border p-4 flex items-start justify-between gap-4 flex-wrap"
@@ -3613,15 +4039,17 @@ export function AccessTab({
           <div className="min-w-0">
             <div className="text-sm font-medium">Retire this index</div>
             <p className="mt-1 text-xs text-text-muted max-w-xl">
-              {repoRow.source === "registry" ? (
+              {retiresThis ? (
                 <>
                   Removes the index of{" "}
                   <b>
                     {repoRow.repo} @ {repoRow.branch}
                   </b>
-                  : readers lose access, tokens naming it stop working, every indexed row is purged by an erasure you
-                  can follow under Audit log → Erasures, and the mirror is deleted when no other branch uses it. Adding
-                  it again re-indexes from scratch.
+                  : readers lose access, tokens naming it stop working, the index and the memories and documents Loom
+                  stores in its namespace are erased in the background, which you can follow under Audit log → Erasures
+                  {repoRow.source === "registry" ? ", and the mirror is deleted when no other branch uses it" : ""}.
+                  Adding it again re-indexes from scratch.
+                  {repoRow.source !== "registry" && ` ${CONFIGURED_NOTE}`}
                 </>
               ) : (
                 <>
@@ -3631,48 +4059,88 @@ export function AccessTab({
               )}
             </p>
           </div>
-          {/* A configured index is the deployment's for everyone: natively off, with its tip. */}
+          {/* A configured index where the page manages none is the deployment's: off, with its tip. */}
           <Unavailable
-            reason={repoRow.source === "registry" ? manageReason : null}
-            tip={
-              repoRow.source === "registry"
-                ? "Irreversible; a confirmation follows"
-                : "Managed by the deployment config"
-            }
+            reason={retiresThis ? manageReason : null}
+            tip={retiresThis ? "Irreversible; a confirmation follows" : "Managed by the deployment config"}
           >
             <Button
               type="danger"
               htmlType="button"
               iconLeft="trash"
-              disabled={repoRow.source !== "registry" || (!manageReason && busy !== null)}
+              disabled={!retiresThis || (!manageReason && busy !== null)}
               onClick={async () => {
+                if (retiringAlready(id.org, repoRow.repo)) return;
                 if (
                   !(await confirmAction({
                     title: `Retire ${repoRow.repo} @ ${repoRow.branch}?`,
-                    message: `The index ${id.namespace} is retired now: its readers are refused from this moment, its rows are purged by an erasure that runs in the background (Audit log → Erasures), and the mirror goes if no other branch uses it. This cannot be undone; adding the repository again re-indexes from scratch.`,
+                    message: retireMessage(repoRow, "repository"),
                     confirmLabel: "Retire index",
                     danger: true,
                   }))
                 )
                   return;
                 setBusy("retire");
-                try {
-                  const out = await removeCodeRepo(id.org, id.namespace);
-                  toast(
-                    `Retired ${out.repo} @ ${out.branch} · ${out.purged_tables} tables purging as erasure ${out.erasure_id.slice(0, 8)}${out.mirror_removed ? " · mirror removed" : ""}`,
-                    "ok",
-                  );
-                  onRetired?.();
-                } catch (err) {
-                  toastError("Couldn't retire the repository", err);
-                } finally {
-                  setBusy(null);
-                }
+                await retireRepoOnce(id.org, repoRow.repo, async () => {
+                  try {
+                    const out = await removeCodeRepo(id.org, id.namespace);
+                    toast(
+                      `Retired ${out.repo} @ ${out.branch} · ${out.purged_tables} tables purging as erasure ${out.erasure_id.slice(0, 8)}${out.mirror_removed ? " · mirror removed" : ""}${heldNamespaceNote(out)}`,
+                      "ok",
+                    );
+                    onRetired?.();
+                  } catch (err) {
+                    toastError("Couldn't retire the repository", err);
+                  }
+                });
+                setBusy(null);
               }}
             >
               Retire…
             </Button>
           </Unavailable>
+          {retirable.length > 1 && (
+            <Unavailable reason={manageReason} tip="Irreversible; a confirmation follows">
+              <Button
+                type="danger"
+                htmlType="button"
+                iconLeft="trash"
+                disabled={!manageReason && busy !== null}
+                onClick={async () => {
+                  if (retiringAlready(id.org, repoRow.repo)) return;
+                  const ok = await confirmAction({
+                    title: `Remove ${repoRow.repo}?`,
+                    message: retireAllMessage(repoRow.repo, retirable),
+                    confirmLabel: `Retire ${retirable.length} indexes`,
+                    danger: true,
+                  });
+                  if (!ok) return;
+                  setBusy("retire");
+                  await retireRepoOnce(id.org, repoRow.repo, async () => {
+                    try {
+                      const out = await removeCodeRepoAll(
+                        id.org,
+                        id.namespace,
+                        repoRow.repo,
+                        retirable.map((b) => b.namespace),
+                      );
+                      toast(retireAllSummary(out), out.refused.length ? "error" : "ok");
+                      // The page leaves only an index that is gone, erased or not; otherwise it
+                      // re-reads its siblings.
+                      const gone = retiredBy(out);
+                      if (gone.includes(id.namespace)) onRetired?.();
+                      else if (gone.length > 0) onChanged?.();
+                    } catch (err) {
+                      toastError(`Couldn't remove ${repoRow.repo}`, err);
+                    }
+                  });
+                  setBusy(null);
+                }}
+              >
+                Retire every branch…
+              </Button>
+            </Unavailable>
+          )}
         </section>
       )}
 

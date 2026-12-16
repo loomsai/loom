@@ -25,7 +25,7 @@ import pytest
 from loom_extractor import ExtractionError, Options, decode, detect_format, extract
 from loom_extractor.artifact import Artifact, Block, Coverage, Locator
 from server.knowledge.domain.extract import InvalidArtifact, parse_artifact, structural
-from tests.unit.code_fixtures import linear_sample_context, untraced
+from tests.unit.code_fixtures import assert_linear, untraced
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "knowledge"
 
@@ -1278,7 +1278,7 @@ def test_an_encoding_error_names_the_byte_offset_counting_a_byte_order_mark() ->
 
 def test_a_page_with_only_an_unclosed_head_reads_whole() -> None:
     a = extract(b"<head><title>Doc</title>", "x.html")
-    assert a.blocks == () and a.attrs == {"title": "Doc"}
+    assert a.blocks == () and a.attrs == {"title": "Doc", "hidden_checked": True}
     assert a.coverage.failed == ()
 
 
@@ -1388,19 +1388,14 @@ def test_a_heading_line_with_a_long_run_of_blanks_is_read_whole() -> None:
     assert (heading.type, heading.text) == ("heading", "a b")
 
 
-def _cpu(fn: Any, *, samples: list[dict[str, Any]] | None = None) -> float:
+def _cpu(fn: Any) -> float:
     """This process's CPU seconds `fn` takes, timed `untraced`, so neither a test running
     beside it nor the tracer counts. Every caller runs extractor code, which the unit
     job's coverage does not measure, so the pause loses no coverage."""
-    before = linear_sample_context() if samples is not None else None
-    try:
-        with untraced():
-            start = time.process_time()
-            fn()
-            return time.process_time() - start
-    finally:
-        if samples is not None:
-            samples.append({"before": before, "after": linear_sample_context()})
+    with untraced():
+        start = time.process_time()
+        fn()
+        return time.process_time() - start
 
 
 def _within(seconds: float, fn: Any) -> None:
@@ -1544,7 +1539,7 @@ def test_html_and_toml_name_the_python_whose_parser_read_them() -> None:
 
     for data, name in ((b"<p>x</p>", "x.html"), (b"a = 1\n", "c.toml")):
         assert extract(data, name).parser_version.endswith(f"+python{platform.python_version()}")
-    assert extract(b"# x\n", "a.md").parser_version == "2"
+    assert extract(b"# x\n", "a.md").parser_version == "3"
 
 
 def test_text_inside_an_unclosed_hidden_element_is_recorded_as_not_read() -> None:
@@ -1587,23 +1582,25 @@ def test_one_line_sql_with_a_comment_after_every_semicolon_splits_in_linear_time
     from loom_extractor import sql
 
     sql._spans("SELECT 1;", "clickhouse")  # imports sqlglot and the dialect before timing
-    small_text = "SELECT 1; /* c */ " * 10_000
-    samples: list[dict[str, Any]] = []
-    small = _cpu(lambda: sql._spans(small_text, "clickhouse"), samples=samples)
-    text = "SELECT 1; /* c */ " * 160_000
-    out: list[list[Any]] = []
-    large = _cpu(lambda: out.append(sql._spans(text, "clickhouse")), samples=samples)
-    # A linear split costs about 17x for 16x the statements; a newline search from each `;`
-    # not stopped at the next token scans to the end of this one-line text (about 50x).
-    assert large < 24 * small + 0.05, json.dumps(
-        {"small_s": small, "large_s": large, "samples": samples}, sort_keys=True
-    )
-    assert len(out[0]) == 160_000
+    texts = {n: "SELECT 1; /* c */ " * n for n in (10_000, 160_000)}
+    out: dict[int, list[Any]] = {}
+
+    def cost(n: int) -> float:
+        start = time.process_time()
+        out[n] = sql._spans(texts[n], "clickhouse")
+        return time.process_time() - start
+
+    # A linear split costs about 16x for 16x the statements, and up to 26x on a loaded
+    # runner; a newline search from each `;` not stopped at the next token scans to the
+    # end of this one-line text (about 48x).
+    assert_linear(cost, 10_000, 160_000, ratio=32, floor=0.05)
+    text, spans = texts[160_000], out[160_000]
+    assert len(spans) == 160_000
     # No span cuts a comment: each holds every `*/` its `/*` opens.
     assert all(
-        text[sp.start : sp.end].count("/*") == text[sp.start : sp.end].count("*/") for sp in out[0]
+        text[sp.start : sp.end].count("/*") == text[sp.start : sp.end].count("*/") for sp in spans
     )
-    assert text[out[0][-1].start : out[0][-1].end].endswith("*/"), "the last keeps its own comment"
+    assert text[spans[-1].start : spans[-1].end].endswith("*/"), "the last keeps its own comment"
 
 
 def test_an_atx_line_whose_title_cleans_to_nothing_stays_text() -> None:
@@ -1677,9 +1674,10 @@ def test_a_comment_on_the_line_a_crossing_comment_ends_on_belongs_with_it() -> N
 
 def test_an_html_pages_title_is_an_attr_and_no_block() -> None:
     a = extract(b"<html><head><title>Loom  Guide</title></head><body><p>x</p>", "x.html")
-    assert a.attrs == {"title": "Loom Guide"} and [b.text for b in a.blocks] == ["x"]
+    assert a.attrs == {"title": "Loom Guide", "hidden_checked": True}
+    assert [b.text for b in a.blocks] == ["x"]
     assert a.coverage.complete
-    assert extract(b"<p>no title</p>", "x.html").attrs == {}
+    assert extract(b"<p>no title</p>", "x.html").attrs == {"hidden_checked": True}
 
 
 def test_a_deck_opening_on_a_rule_then_a_heading_is_no_front_matter() -> None:

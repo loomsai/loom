@@ -150,7 +150,7 @@ def section_text(content: str, section: str) -> str | None:
     named; None when no section, or more than one, fits the citation."""
     if not section:
         return content[:CITED_TEXT_CHARS]
-    from server.knowledge.domain.chunking import detect_sections
+    from server.knowledge.domain.section_split import detect_sections
 
     sections = [s for s in detect_sections(content) if s.path]
     cleaned = section.replace("`", "").replace("*", "").strip()
@@ -171,7 +171,7 @@ def _cited_section(cited: str, sections: list[Any]) -> Any:
     segments; else those whose path, or its last segments, the cited text is the start
     of; else the longest path the cited text starts with, followed by words rather than
     another segment. Exactly one section must fit, or none is chosen."""
-    from server.knowledge.domain.chunking import SEPARATOR
+    from server.knowledge.domain.section_split import SEPARATOR
 
     exact: dict[int, Any] = {}
     cut: dict[int, Any] = {}

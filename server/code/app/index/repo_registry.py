@@ -3,7 +3,8 @@ beside LOOM_CODE_REPOS_JSON.
 
 The environment variable is the operator's; this table is everyone's. A
 person adds a repository (or a branch of one) from the Repositories page,
-becomes its first maintainer, and the ingest worker clones and indexes it.
+becomes its first maintainer (through a delegated token, the account that created
+it does), and the ingest worker clones and indexes it.
 ``config_entries()`` (authorization) and ``configured_repos()`` (every other
 reader) stay synchronous, so this module keeps an in-process snapshot refreshed by
 ``refresh_db_repos`` (boot and every ``code_repos_refresh_seconds`` on every process,
@@ -20,10 +21,12 @@ import logging
 import os
 import re
 import time
+from collections.abc import Mapping
 from typing import Any
 
 from server.code.domain.index.remote import parse_remote
 from server.code.domain.index.repos import (
+    WHOLE_TREE,
     RepoConfig,
     registry_repos,
     registry_unread,
@@ -32,6 +35,7 @@ from server.code.domain.index.repos import (
 from server.code.domain.index.repos import reset_for_tests as reset_snapshot_for_tests
 from server.core import readiness
 from server.core.secrets_at_rest import seal, unseal
+from server.observability import degradations
 from server.settings import settings
 
 logger = logging.getLogger("loom.code_index.repo_registry")
@@ -107,6 +111,45 @@ def decrypt_token(enc: str) -> str:
 # --- snapshot ---------------------------------------------------------------
 
 
+def _strings(raw: Any) -> tuple[str, ...]:
+    return tuple(str(p) for p in (raw or ()) if str(p))
+
+
+def _indexing(r: dict[str, Any]) -> dict[str, Any]:
+    """The fields of a row that decide how its namespace is indexed beyond its prefixes,
+    `exclude` and the compiler tier (migrations 235 and 236): what it embeds, its further
+    tiers and what it takes in, as `RepoConfig` keywords. A column that reads NULL, or is
+    absent from a row an earlier build wrote, leaves the field at the default a row has
+    always had."""
+    out: dict[str, Any] = {
+        "embed_exclude": _strings(r.get("embed_exclude")),
+        "forge": str(r.get("forge") or ""),
+        "depends_on": _strings(r.get("depends_on")),
+        "scip_extra_producers": _strings(r.get("scip_extra_producers")),
+        "scip_ts_projects": _strings(r.get("scip_ts_projects")),
+        "include_contrib": bool(r.get("include_contrib")),
+        "include_contrib_paths": _strings(r.get("include_contrib_paths")),
+    }
+    if r.get("ignore_file") is not None:
+        out["ignore_file"] = str(r["ignore_file"])
+    return out
+
+
+def indexing_columns(cfg: RepoConfig) -> dict[str, Any]:
+    """`cfg`'s indexing fields as row columns, the inverse of `_indexing`: every one is
+    written, so the row says how the entry indexes and no later default moves it."""
+    return {
+        "embed_exclude": list(cfg.embed_exclude),
+        "forge": cfg.forge,
+        "depends_on": list(cfg.depends_on),
+        "scip_extra_producers": list(cfg.scip_extra_producers),
+        "scip_ts_projects": list(cfg.scip_ts_projects),
+        "include_contrib": int(cfg.include_contrib),
+        "include_contrib_paths": list(cfg.include_contrib_paths),
+        "ignore_file": cfg.ignore_file,
+    }
+
+
 def row_to_config(r: dict[str, Any]) -> RepoConfig:
     classification = str(r.get("classification") or "standard")
     restricted = classification == "restricted"
@@ -120,12 +163,14 @@ def row_to_config(r: dict[str, Any]) -> RepoConfig:
         git_dir=git_dir_for(repo),
         git_remote=str(r.get("git_remote") or remote_for(repo)),
         git_branch=str(r.get("git_branch") or "master"),
-        path_prefixes=tuple(str(p) for p in (r.get("path_prefixes") or ()) if str(p)),
+        # A row with no prefixes (or only the empty one) is the whole tree, as an operator entry
+        # is: `()` would keep no path where a consumer tests `startswith(prefixes)`.
+        path_prefixes=_strings(r.get("path_prefixes")) or WHOLE_TREE,
         github_token=decrypt_token(str(r.get("github_token_enc") or "")),
         git_proxy_identity=str(r.get("git_proxy_identity") or ""),
         org_readable=False,
         scip_checkout_dir=checkout_dir_for(namespace),
-        exclude=tuple(str(p) for p in (r.get("exclude") or ()) if str(p)),
+        exclude=_strings(r.get("exclude")),
         classification=classification,
         public=(policy == "open") and not restricted,
         source="registry",
@@ -133,6 +178,9 @@ def row_to_config(r: dict[str, Any]) -> RepoConfig:
         exclude_generated=bool(r.get("exclude_generated", False)),
         scip_producer=str(r.get("scip_producer") or ""),
         row_kind=str(r.get("row_kind") or ""),
+        # A branch added from the page copies the vectors of the namespace it came from.
+        embed_reuse_from=str(r.get("base_namespace") or ""),
+        **_indexing(r),
     )
 
 
@@ -149,7 +197,7 @@ async def refresh_db_repos(*, force: bool = False, ch: Any | None = None) -> lis
 
 async def read_registry(ch: Any | None = None) -> bool:
     """Read loom.code_repos into the snapshot now. False when that read failed
-    and the last snapshot was kept; True with self-service off."""
+    and the last snapshot was kept, noted; True with self-service off."""
     global _LOADED_AT
     if not settings.code_self_service_enabled:
         return True
@@ -164,10 +212,11 @@ async def read_registry(ch: Any | None = None) -> bool:
         set_registry_repos([row_to_config(r) for r in active], page)
         _LOADED_AT = time.monotonic()
         return True
-    except Exception as e:  # noqa: BLE001 — keep the last snapshot
+    except Exception as e:  # noqa: BLE001 — keep the last snapshot, which answers stale
         logger.warning(
             "code_repos: refresh failed, keeping %d entries: %s", len(registry_repos()), e
         )
+        degradations.partial("code_index", "registry_unread", e)
         return False
 
 
@@ -200,11 +249,23 @@ async def start_refresher(ch: Any | None = None) -> asyncio.Task[None]:
     """Every process loads the registry before it serves and re-reads it every
     ``code_repos_refresh_seconds``, so an added repository or a new restriction
     reaches every replica within that time, whichever ops it serves. The same timer
-    re-reads the failing code-index tiers the health problem reports."""
-    from server.code.app.index import tier_health
+    re-reads what the health problems report of the entries: the failing code-index
+    tiers, how many entries nothing indexes, the repositories whose memory links or
+    document anchors trail their index, and why out-of-date checks do not run for some.
+    It also probes the sandbox once a repository job can be owed, so a replica that
+    started with no repository reports on the sandbox after the first one is added
+    through another."""
+    from server.code.app.index import ingest_trigger, sandbox, tier_health
+    from server.knowledge.app import anchor_lag
+    from server.memory.app import code_link_lag, event_coverage_gaps
 
     await refresh_db_repos(force=True, ch=ch)
     await tier_health.refresh_failing(ch)
+    await ingest_trigger.refresh(ch)
+    await code_link_lag.refresh(ch)
+    await anchor_lag.refresh(ch)
+    await event_coverage_gaps.refresh(ch)
+    await sandbox.probe_where_owed()
 
     async def _loop() -> None:
         from server.core.ch import set_query_tag
@@ -214,6 +275,11 @@ async def start_refresher(ch: Any | None = None) -> asyncio.Task[None]:
             await asyncio.sleep(max(1.0, float(settings.code_repos_refresh_seconds)))
             await refresh_db_repos(force=True, ch=ch)  # never raises
             await tier_health.refresh_failing(ch)  # never raises
+            await ingest_trigger.refresh(ch)  # never raises
+            await code_link_lag.refresh(ch)  # never raises
+            await anchor_lag.refresh(ch)  # never raises
+            await event_coverage_gaps.refresh(ch)  # never raises
+            await sandbox.probe_where_owed()  # never raises: the probe catches its own
 
     return asyncio.create_task(_loop(), name="loom-code-repos-refresh")
 
@@ -246,8 +312,12 @@ async def insert_entry(
     exclude_generated: bool = True,
     scip_producer: str = "",
     git_proxy_identity: str = "",
+    base_namespace: str = "",
+    columns: Mapping[str, Any] | None = None,
     ch: Any | None = None,
 ) -> None:
+    """Write a new version of the entry's row. `columns` are the row's other columns
+    (`indexing_columns`), written over the defaults."""
     from datetime import UTC, datetime
 
     from server.code.store.index import CodeRepo
@@ -255,6 +325,7 @@ async def insert_entry(
     now = datetime.now(UTC).replace(microsecond=0, tzinfo=None)
     await CodeRepo(ch).insert_code_repo_row(
         {
+            **(columns or {}),
             "org": org,
             "namespace": namespace,
             "repo": repo,
@@ -269,6 +340,7 @@ async def insert_entry(
             "join_policy": join_policy,
             "github_token_enc": encrypt_token(github_token),
             "git_proxy_identity": git_proxy_identity,
+            "base_namespace": base_namespace,
             "created_by": created_by,
             "active": True,
             "created_at": now,
@@ -278,10 +350,67 @@ async def insert_entry(
     )
 
 
+async def retire_operator_entry(cfg: RepoConfig, *, retired_by: str, ch: Any | None = None) -> None:
+    """Record that a maintainer retired the operator entry `cfg`: a removed `page` row for
+    its namespace, which replaces an access row there. Every build reads that row as a
+    namespace the page owns and lists no operator entry for it (`repos._with_registry`),
+    so no replica indexes or serves the entry while the configuration still lists it. An
+    add from the page whose derived namespace (`namespace_for`) is this one writes the row
+    active again."""
+    from datetime import UTC, datetime
+
+    from server.code.store.index import CodeRepo
+
+    now = datetime.now(UTC).replace(microsecond=0, tzinfo=None)
+    await CodeRepo(ch).insert_code_repo_row(
+        {
+            "org": cfg.org,
+            "namespace": cfg.namespace,
+            "repo": cfg.repo,
+            "git_remote": cfg.git_remote or remote_for(cfg.repo),
+            "git_branch": cfg.git_branch,
+            "classification": cfg.classification,
+            "row_kind": "page",
+            "created_by": retired_by,
+            "active": False,
+            "created_at": now,
+            "updated_at": now,
+            "version": time.time_ns(),
+        }
+    )
+
+
+async def registered(org: str, namespace: str) -> bool:
+    """Whether (org, namespace) holds an active registry row that is not a maintainer's
+    access row, read at the call: a repository another replica added is one before this
+    process's snapshot reads it. False with self-service off, where the snapshot reads no
+    registry either."""
+    if not settings.code_self_service_enabled:
+        return False
+    from server.code.store.index import CodeRepo
+    from server.core.ch import sequential_reads
+
+    with sequential_reads():
+        return await CodeRepo().is_registered_repository(org, namespace)
+
+
+async def registered_namespaces(org: str) -> frozenset[str]:
+    """The namespaces of `org` that `registered` answers True for, in one read at the
+    call: for a check over many namespaces of one org. Empty with self-service off."""
+    if not settings.code_self_service_enabled:
+        return frozenset()
+    from server.code.store.index import CodeRepo
+    from server.core.ch import sequential_reads
+
+    with sequential_reads():
+        return await CodeRepo().registered_repository_namespaces(org)
+
+
 async def live_row(cfg: Any, ch: Any | None = None) -> dict[str, Any] | None:
     """`cfg`'s registry row read now, when active; None for an operator entry with no
     active row. NOT_A_REPO for a branch added from the page whose row is gone or
-    inactive, and for an operator entry whose namespace holds a member's row."""
+    inactive, and for an operator entry whose namespace holds a page row: a member's
+    branch, or the entry's own retirement."""
     from server.code.store.index import CodeRepo
     from server.core.ch import sequential_reads
     from server.core.errors import ValidationError
@@ -290,7 +419,8 @@ async def live_row(cfg: Any, ch: Any | None = None) -> dict[str, Any] | None:
         current = await CodeRepo(ch).code_repo_row(cfg.org, cfg.namespace)
     if cfg.source == "config" and (current or {}).get("row_kind") == "page":
         raise ValidationError(
-            f"a member added {cfg.namespace} from the page; list the entry under another namespace",
+            f"{cfg.namespace} was added or retired on the Repositories page; remove the "
+            "entry from the deployment configuration, or list it under another namespace",
             code="NOT_A_REPO",
         )
     if current and current.get("active"):

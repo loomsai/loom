@@ -20,11 +20,13 @@ from pydantic import BaseModel
 
 from server.operations.registry import OPERATIONS_BY_NAME
 from server.settings import settings
-from server.transport._common import request_identity
+from server.transport._common import ledger_identity
 
 
 def test_null_and_absent_fields_are_the_sentinel() -> None:
-    got = request_identity({"org": "o", "namespace": None, "user_id": "", "agent": 3})
+    # An op whose input declares the five fields, so each is read as the call sent it.
+    body = {"org": "o", "namespace": None, "user_id": "", "agent": 3}
+    got = ledger_identity("memory.set", body)
     assert got == {"org": "o", "namespace": "-", "agent": "3", "user_id": "", "session_id": "-"}
 
 

@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from server.auth import oauth, sso_links
 from server.identity.app import password_link
+from tests.unit import org_connection_fake
 from tests.unit.oauth_store_fake import MemoryOAuthStore, oauth_app
 
 _ACCOUNT = {
@@ -115,6 +116,16 @@ def test_no_link_works_while_sso_is_on(world, monkeypatch) -> None:
     monkeypatch.setattr(oauth.settings, "oauth_login_provider", "oidc")
     assert c.get("/oauth/set-password", params={"code": code}).status_code == 400
     assert _set(c, code, "correct horse").status_code == 400 and not world["rows"]
+
+
+def test_no_link_works_in_an_org_with_its_own_connection(world, monkeypatch) -> None:
+    c, code = TestClient(oauth_app()), _code()
+    org_connection_fake.serve(monkeypatch, org_connection_fake.connection("acme"))
+    assert c.get("/oauth/set-password", params={"code": code}).status_code == 400
+    assert _set(c, code, "correct horse").status_code == 400 and not world["rows"]
+    # Another org's connection leaves acme's links working.
+    org_connection_fake.serve(monkeypatch, org_connection_fake.connection("beta"))
+    assert _set(c, code, "correct horse").status_code == 200 and world["rows"]
 
 
 def test_an_account_that_changed_since_the_link_is_left_alone(world) -> None:

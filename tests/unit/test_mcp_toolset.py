@@ -12,13 +12,24 @@ to return an empty preamble, so no CH is required.
 from __future__ import annotations
 
 import asyncio
+import json
+from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
 import server.transport.mcp as mcp
-from server.operations.toolsets import _MCP_CORE_OPS, _MCP_HIDDEN_OPS
+from server.core.paths import REPO_ROOT
+from server.operations.registry import OPERATIONS_BY_NAME
+from server.operations.toolsets import (
+    _MCP_CORE_OPS,
+    _MCP_HIDDEN_OPS,
+    CURATED_TOOLSETS,
+    curated_roster,
+)
 from server.settings import settings
 from server.transport import mcp_primer
+from server.transport import mcp_tools as mt
 from server.transport.mcp_schemas import _shape_schema
 
 
@@ -56,13 +67,15 @@ def test_core_surface_is_small_and_focused():
     for expected in (
         "loom_memory_set",
         "loom_memory_get",
-        "loom_memory_pin",
-        "loom_memory_apply",
         "loom_context_pack",
     ):
         assert expected in names, expected
     # Every op off the memory loop is callable by name, not listed.
     for demoted in (
+        "loom_memory_apply",
+        "loom_memory_history",
+        "loom_memory_pin",
+        "loom_memory_lock",
         "loom_profile_render",
         "loom_profile_set",
         "loom_memory_list",
@@ -78,8 +91,8 @@ def test_core_surface_is_small_and_focused():
         "loom_namespace_browse",
     ):
         assert demoted not in names, demoted
-    # Thirteen at most: every listed tool is read on every turn.
-    assert len(names) <= 13, f"core surface too large: {len(names)}"
+    # Nine at most: every listed tool is read on every turn.
+    assert len(names) <= 9, f"core surface too large: {len(names)}"
     # The Refuse verb must be reachable in-band ("never remember X").
     assert "loom_blacklist_add" in names
 
@@ -123,6 +136,60 @@ def test_core_ops_are_a_subset_of_visible_all_ops():
     for op_name in _MCP_CORE_OPS:
         assert op_name not in _MCP_HIDDEN_OPS, f"{op_name} is both core and hidden"
         assert f"loom_{op_name.replace('.', '_')}" in all_names, op_name
+
+
+# What a coding-agent plugin's connection leaves out of its listing (its hooks run them).
+_PLUGIN_UNLISTED = {"loom_activate", "loom_context_pack", "loom_working_memory_set"}
+
+
+def _connection(toolset: str | None, profile: str | None) -> tuple[set[str], dict, list]:
+    """A connection's listed tool names, declared capabilities and listed resources."""
+    tools = asyncio.run(mt._tools_descriptor(schema_profile=profile, toolset=toolset))
+    names = {tool["name"] for tool in tools}
+    resources = asyncio.run(mcp._list_result("resources/list", toolset, profile))["resources"]
+    return names, mcp._capabilities({}, toolset, profile), resources
+
+
+@pytest.mark.parametrize(
+    "toolset", ["coding", "coding+tracker", "core", "atomic", "tracker", "all"]
+)
+@pytest.mark.parametrize("profile", [None, "standard", "compact", "full"])
+def test_a_connection_that_is_not_a_plugins_lists_its_whole_roster(toolset, profile):
+    """Only a coding-agent plugin's URL names the plugin profile. Every other connection
+    lists the whole roster of its toolset, `loom_activate` included, and declares its
+    prompts and resources."""
+    assert not mt.plugin_listing(toolset, profile)
+    names, capabilities, resources = _connection(toolset, profile)
+    assert set(capabilities) == {"tools", "prompts", "resources"}
+    assert [r["uri"] for r in resources] == ["loom://primer"]
+    assert "loom_activate" in names
+    if all(part in CURATED_TOOLSETS for part in toolset.split("+")):
+        roster = curated_roster(toolset, code_tools=False)
+        assert roster is not None
+        listed = {OPERATIONS_BY_NAME[name].mcp_tool_name for name in roster}
+        assert names == listed | {"loom_activate", "loom_search", "loom_op"}
+    if "coding" in toolset:
+        assert _PLUGIN_UNLISTED <= names
+
+
+def test_the_plugin_profile_on_a_toolset_with_no_coding_part_changes_no_listing():
+    for toolset in ("core", "atomic", "tracker", "all"):
+        assert not mt.plugin_listing(toolset, "plugin")
+        assert _connection(toolset, "plugin")[0] == _connection(toolset, "compact")[0], toolset
+        assert set(_connection(toolset, "plugin")[1]) == {"tools", "prompts", "resources"}
+
+
+def test_the_codex_plugins_entry_keeps_every_tool():
+    """The Codex plugin's URL names no profile, so its listing keeps every tool and its
+    connection its resources."""
+    entry = json.loads((REPO_ROOT / "integrations/codex-plugin/.mcp.json").read_text())
+    query = parse_qs(urlsplit(entry["mcpServers"]["loom"]["url"]).query)
+    request = SimpleNamespace(query_params={key: value[0] for key, value in query.items()})
+    selectors = mcp._listing_params(request)
+    assert selectors["schema_profile"] is None
+    names, capabilities, resources = _connection(selectors["toolset"], None)
+    assert _PLUGIN_UNLISTED | {"loom_decision_record"} <= names
+    assert set(capabilities) == {"tools", "prompts", "resources"} and resources
 
 
 def test_shape_schema_applies_the_three_node_fixes():

@@ -149,12 +149,20 @@ case "$1" in
       *) echo "[]" ;;
     esac
     ;;
-  exec) exit "$STUB_PROBE" ;;
+  exec)
+    if [[ "$3" == sh ]]; then
+      [[ "${@: -1}" == /app/var/code_repos && "$2" != "$STUB_UNWRITABLE" ]]
+    else
+      exit "$STUB_PROBE"
+    fi
+    ;;
 esac
 """
 
 
-def _probe(tmp_path: Path, inspect: str, probe: int) -> tuple[int, list[str]]:
+def _probe(
+    tmp_path: Path, inspect: str, probe: int, *, unwritable: str = ""
+) -> tuple[int, list[str]]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     (bin_dir / "docker").write_text(_STUB_DOCKER)
@@ -167,6 +175,7 @@ def _probe(tmp_path: Path, inspect: str, probe: int) -> tuple[int, list[str]]:
         "STUB_LOG": str(log),
         "STUB_INSPECT": inspect,
         "STUB_PROBE": str(probe),
+        "STUB_UNWRITABLE": unwritable,
     }
     done = subprocess.run(
         ["bash", str(ROOT / "dev" / "sandbox_probe.sh"), "green"],
@@ -178,7 +187,7 @@ def _probe(tmp_path: Path, inspect: str, probe: int) -> tuple[int, list[str]]:
     return done.returncode, log.read_text().splitlines()
 
 
-_RM = "rm -f loom-green loom-green-workers"
+_RM = "rm -f -v loom-green loom-green-workers"
 
 
 @pytest.mark.parametrize(
@@ -186,7 +195,7 @@ _RM = "rm -f loom-green loom-green-workers"
     [
         # an inspection error is a failure, not "not under the profile"
         ("fail", 0, 1, 0, True),
-        ("plain", 0, 0, 0, False),  # not under the profile: nothing to probe
+        ("plain", 0, 0, 0, False),  # the mirror probe still runs
         ("sandbox", 1, 1, 1, True),  # the first container fails: stop there
         ("sandbox", 0, 0, 2, False),  # both containers probed and pass
         ("last", 1, 1, 1, True),  # the profile as the last option
@@ -198,5 +207,18 @@ def test_the_sandbox_probe_gates_the_swap(
 ) -> None:
     code, calls = _probe(tmp_path, inspect, probe)
     assert code == rc
-    assert sum(c.startswith("exec ") for c in calls) == execs
+    assert sum(c.startswith("exec ") and c.split()[2] == "python" for c in calls) == execs
+    if code == 0:
+        assert [c.split()[1] for c in calls if c.startswith("exec ") and c.split()[2] == "sh"] == [
+            "loom-green",
+            "loom-green-workers",
+        ]
     assert (_RM in calls) is removed
+
+
+@pytest.mark.parametrize("unwritable", ["loom-green", "loom-green-workers"])
+def test_an_unwritable_mirror_mount_stops_the_swap(tmp_path: Path, unwritable: str) -> None:
+    code, calls = _probe(tmp_path, "plain", 0, unwritable=unwritable)
+    assert code == 1
+    assert calls[-2].startswith(f"exec {unwritable} sh ")
+    assert calls[-1] == _RM

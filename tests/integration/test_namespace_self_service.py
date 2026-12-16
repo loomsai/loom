@@ -21,6 +21,9 @@ from pathlib import Path
 import httpx
 import pytest
 
+from tests.integration._eventually import acl_change_adopted, wait_until
+from tests.integration._resources import unique_org
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "sdk" / "python"))
 sys.path.insert(0, str(ROOT))
@@ -291,3 +294,45 @@ async def test_leave_refused_when_last_admin(control_plane_url) -> None:
     )
     assert r.status_code == 409, r.text
     assert r.json()["detail"]["code"] == "PRECONDITION_FAILED"
+
+
+def test_list_mine_says_no_until_the_namespace_is_taken_up(
+    control_plane_url: str, mint_test_token
+) -> None:
+    """Fails when a grant alone answers `in_sessions: true`, when the answer after
+    `namespace.mark_seen` is not `true`, or when a namespace the token names is not."""
+    org = unique_org("in-sessions")
+    tag = uuid.uuid4().hex[:8]
+    home, team = f"home-{tag}", f"team-{tag}"
+    owner = mint_test_token(
+        org=org, namespaces=[team], roles=["admin", "writer"], subject=f"owner-{tag}"
+    )
+    member = mint_test_token(org=org, namespaces=[home], roles=["writer"], subject=f"member-{tag}")
+    scope = {"org": org, "namespace": team}
+
+    def ok(token: str, op: str, body: dict) -> dict:
+        r = _post(control_plane_url, f"/v1/{op}", body, token=token)
+        assert r.status_code == 200, f"{op}: {r.status_code} {r.text[:300]}"
+        return r.json()
+
+    ok(owner, "namespace.register", {**scope, "owner_email": f"owner-{tag}"})
+    ok(owner, "grants.create", {**scope, "subject": f"member-{tag}", "role": "viewer"})
+    acl_change_adopted()
+
+    def rows() -> dict[str, dict]:
+        listed = ok(member, "namespace.list_mine", {"org": org})["rows"]
+        return {r["namespace"]: r for r in listed}
+
+    granted = wait_until(lambda: rows() if team in rows() else None, description="the grant row")
+    # The grant is its sender's act: the member reaches the namespace and did not take it up.
+    assert (granted[team]["is_new"], granted[team]["in_sessions"]) == (True, False)
+    # The namespace the member's token names needs no visit.
+    assert granted[home]["in_sessions"] is True
+
+    ok(member, "namespace.mark_seen", scope)
+
+    taken = wait_until(
+        lambda: rows() if rows()[team]["in_sessions"] else None,
+        description="the namespace in the member's sessions",
+    )
+    assert (taken[team]["is_new"], taken[team]["in_sessions"]) == (False, True)

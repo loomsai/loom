@@ -134,7 +134,7 @@ def gated(monkeypatch: pytest.MonkeyPatch, probe: tuple[_Store, list[str]]):
         return None
 
     monkeypatch.setattr(member_writes, "authorize_op", _authorize_op)
-    monkeypatch.setattr("server.transport.gates._admitted", _admitted)
+    monkeypatch.setattr("server.transport.gates.admitted", _admitted)
     monkeypatch.setattr(mcp_call, "_admission_refusal", _no_refusal)
     return probe
 

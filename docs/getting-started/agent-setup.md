@@ -71,7 +71,7 @@ Keep `~/loom-agent-setup`: it is the marketplace's source. Then, for Claude Code
 
 ```sh
 claude plugin marketplace add ~/loom-agent-setup/loom-<version>
-claude plugin install loom@loom
+claude plugin install clickhouse-loom@loom
 ```
 
 or for Codex:
@@ -242,7 +242,7 @@ When `server` fails, the script writes nothing and runs no other check.
 Call your `loom_search` tool once, with the query `agent setup check`, and run
 `claude plugin list` (or `codex plugin list`). The line is
 `[PASS]  agent  loom_search answered` when the tool answers without an error and the list
-shows `loom@loom` enabled, otherwise
+shows `clickhouse-loom@loom` enabled (Codex: `loom@loom`), otherwise
 `[FAIL]  agent  <the tool's error, or the plugin's status>`.
 
 ## Report

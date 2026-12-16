@@ -16,8 +16,16 @@ One pod at a time runs the background workers; the holder logs one of:
 
 devClickhouse is on: one ClickHouse pod and one volume. Not for production.
 {{- end }}
+{{- if not .Values.workers.enabled }}
+
+workers.enabled is off: the chart switches the compiler tiers off on the web pods
+unless env, extraEnv or settingsFile turns one on, and the code index serves the
+tree-sitter tier alone where a tier is off
+(docs/operations/kubernetes.md#compiler-tiers).
+{{- end }}
 {{- if not .Values.sandbox.required }}
 
-sandbox.required is off: the operator's repositories' build code runs unsandboxed
-in the pod, and repositories added from the dashboard are refused.
+sandbox.required is off: repository jobs (clones, fetches and the compiler tiers'
+builds of the operator's repositories, in whichever pods run a tier) run unsandboxed,
+and repositories added from the dashboard are refused.
 {{- end }}

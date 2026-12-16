@@ -1,9 +1,10 @@
-"""Document formats and the format a source is sent to an extractor as, from what
-the caller says about it: a declared format, else the file name's extension,
-else its media type, else `text`. The settings check extractor routes against
-these names, so they live in `core`. The server reads no byte of the original
-to decide; the extractor checks the content and refuses a name that claims
-another format (`format_mismatch`).
+"""Document formats and the format a source is read as, from what the caller says
+about it: a declared format, else the file name's extension, else its media type,
+else `text`. A file of a server format (a transcript upload) is converted by the
+server; every other format is sent to an extractor service. The settings check
+extractor routes against these names, so they live in `core`. The server reads no
+byte of the original to decide; the extractor checks the content and refuses a name
+that claims another format (`format_mismatch`).
 
 Pure and I/O-free.
 """
@@ -49,6 +50,13 @@ _EXTENSIONS = {
     "parquet": "parquet",
 }
 
+# Formats the server converts itself, never sent to an extractor service.
+SERVER_FORMATS = ("transcript",)
+_SERVER_EXTENSIONS = {"vtt": "transcript", "transcript.json": "transcript"}
+_SERVER_MEDIA_TYPES = {"text/vtt": "transcript"}
+# A transcript in Loom's JSON form: a name whose last extension alone says only `json`.
+TRANSCRIPT_JSON_SUFFIX = ".transcript.json"
+
 # Legacy binary Office formats: not supported, refused by name before any call.
 _LEGACY = {"doc", "xls", "ppt"}
 
@@ -71,8 +79,9 @@ _MEDIA_TYPES = {
 
 def names_of(fmt: str) -> tuple[list[str], list[str]]:
     """The file extensions and media types that name `fmt`, sorted."""
-    exts = sorted(e for e, f in _EXTENSIONS.items() if f == fmt)
-    return exts, sorted(m for m, f in _MEDIA_TYPES.items() if f == fmt)
+    exts = sorted(e for e, f in (_EXTENSIONS | _SERVER_EXTENSIONS).items() if f == fmt)
+    media = sorted(m for m, f in (_MEDIA_TYPES | _SERVER_MEDIA_TYPES).items() if f == fmt)
+    return exts, media
 
 
 def legacy_extensions() -> list[str]:
@@ -102,13 +111,23 @@ def format_of_media_type(media_type: str) -> str:
 
 
 def format_of(name: str, media_type: str = "", declared: str = "") -> str:
-    """The format to extract `name` as. A declared format outside KNOWN_FORMATS,
-    or a legacy Office name with none declared, is a ValueError."""
+    """The format to read `name` as: the declared one, else a `.transcript.json` name's,
+    else its extension's, else its media type's, a server format's name before an
+    extractor's. A declared format outside KNOWN_FORMATS and SERVER_FORMATS, or a
+    legacy Office name with none declared, is a ValueError."""
     if declared:
-        if declared not in KNOWN_FORMATS:
+        if declared not in KNOWN_FORMATS and declared not in SERVER_FORMATS:
             raise ValueError(f"unknown format {declared!r}")
         return declared
+    if name.casefold().endswith(TRANSCRIPT_JSON_SUFFIX):
+        return _SERVER_EXTENSIONS["transcript.json"]
     ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
     if ext in _LEGACY:
         raise ValueError(f".{ext} files are not supported; save it as {ext}x")
-    return _EXTENSIONS.get(ext) or _MEDIA_TYPES.get(media_type_of(media_type), DEFAULT_FORMAT)
+    media = media_type_of(media_type)
+    return (
+        _SERVER_EXTENSIONS.get(ext)
+        or _EXTENSIONS.get(ext)
+        or _SERVER_MEDIA_TYPES.get(media)
+        or _MEDIA_TYPES.get(media, DEFAULT_FORMAT)
+    )

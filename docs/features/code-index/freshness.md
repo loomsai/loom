@@ -40,7 +40,10 @@ unknown, read files you are about to edit from your checkout.
 
 The lag is counted against Loom's local mirror, so it reads 0 while the mirror has
 stopped fetching. `stale` therefore also turns true when the fetch is overdue, and the
-status ops report the mirror's age:
+status ops report the mirror's age. Every pass that fetches records the time. An index
+with no fetch on record (a backfill that nothing polls or refreshes) is overdue once its
+`git_head` is older than the same limit; `clone_fetched_at` and `fetched_at` are then
+empty.
 
 - `code.index_status` (one namespace) and `code.repos` (every readable entry) return
   `clone_head`, `clone_fetched_at` and `fetch_overdue` (older than
@@ -49,12 +52,20 @@ status ops report the mirror's age:
   `last_refresh_at` and `chunks_total` / `chunks_embedded` / `embedding_coverage`.
 - Both return `tier_health`: each tier's last recorded outcome (fetch, ingest, the
   compiler tiers and the weekly C++ full run), with the error kind, `failing_since`,
-  `failed_passes` and the fix while it fails. A Go tier that left out modules whose
-  dependencies it cannot fetch on this host reads `state: "unavailable"` (kind
-  `dependency_unavailable`, `failing_since` when first noted, no pass count) with its
-  fix: not failing, and not in `as_of.failing_tiers`.
+  `failed_passes`, the fix and `error_line`, the line of the error that says why, while
+  it fails. A Go tier that left out modules whose dependencies it cannot fetch on this
+  host reads `state: "unavailable"` (kind `dependency_unavailable`, `failing_since` when
+  first noted, no pass count) with its fix: not failing, and not in
+  `as_of.failing_tiers`.
 - `code.repos` rows carry `searchable`: `embedding_coverage` has reached
   `LOOM_CODE_READY_EMBED_COVERAGE`.
+- The chunk counts and coverage are republished by an ingest pass that indexed a
+  commit, and by the first `code_embed_recovery` pass that finds no stub left in
+  a namespace it wrote vectors to, whatever other namespaces still have to embed;
+  a long backlog in one namespace shows at its end. A pass that scanned from zero
+  (the first after a restart, then every
+  `LOOM_CODE_EMBED_RECOVERY_FULL_SCAN_SECONDS`) also has recovery republish a
+  namespace whose published counts or coverage trail its chunks.
 
 `compiler_tiers` has one card per tier the entry runs (`producer`, `tool`, `label`,
 `commit`, `lag`, `workers`). `code.index_status` answers compactly over MCP and whenever
@@ -68,14 +79,20 @@ A reviewer of a merged PR needs every tier to hold that merge. `code.index_statu
 | Field                   | Meaning                                                                                  |
 | ----------------------- | ---------------------------------------------------------------------------------------- |
 | `ready`                 | true once the fast tier and every compiler tier with a watermark have reached the commit |
-| `waiting_on`            | the tiers that have not                                                                  |
-| `in_mirror`             | whether the mirror holds the commit                                                      |
-| `fast`, `tiers[]`       | per tier: `covered` (null when the mirror lacks the commit) and `commits_since`          |
+| `waiting_on`            | the compiler tiers that have not, once the fast tier has                                 |
+| `in_mirror`             | whether the mirror holds the commit inside the indexed head                              |
+| `fast`, `tiers[]`       | per tier: `covered` (null until the fast tier reaches the commit) and `commits_since`    |
 | `commits_since`         | how far the fast tier has moved past the commit                                          |
 | `paths_changed_overlap` | with `paths=[…]`: which of those paths a later merge changed                             |
 
 Paths in `paths_changed_overlap` differ in the index from the commit; read them from
 your checkout.
+
+A commit the fast tier has not reached answers as a commit the mirror does not hold:
+`in_mirror` false, every `covered` null and one `waiting_on` entry that says so. A
+namespace says nothing about a commit outside its indexed head
+([the bound](history-and-prs.md#history-stays-inside-the-indexed-head)), so a poller
+reads `ready` and nothing else until it turns true.
 
 ```python
 st = await agent.code.index_status(namespace="code-myrepo", commit=merge_sha, paths=pr_files)
@@ -94,7 +111,8 @@ curl -fsS -X POST "$LOOM_BASE_URL/v1/code.coverage.watch" \
   -d '{"org":"<org>","namespace":"code-myrepo","commit":"'"$MERGE_SHA"'","inbox":"<your-inbox>"}'
 ```
 
-- `commit` is a full SHA or an abbreviation the mirror resolves. `inbox` is a task
+- `commit` is a full SHA, or an abbreviation of a commit the index has already
+  reached; a commit still to come is named in full. `inbox` is a task
   inbox (`inbox.register`). The caller needs viewer on the code namespace and writer on
   the inbox's owner namespace.
 - The `code_coverage_notify` worker (on by default, every
@@ -119,9 +137,11 @@ The Python SDK has `agent.code.coverage_watch(commit, inbox, namespace=…)` and
 
 ## Pushing freshness from CI
 
-The poller (`LOOM_CODE_INGEST_INTERVAL_SECONDS`, 120) catches every merge. To index a
-merge at once, call `code.refresh` from the post-merge job with a writer token scoped to
-the code namespace:
+The `code_ingest` poller is on by default (`LOOM_CODE_INGEST_ENABLED`): once a
+repository is configured it fetches every `LOOM_CODE_INGEST_INTERVAL_SECONDS` (120) and
+catches every merge. With no repository configured its pass ends at once: no git job, no
+sandbox probe and no model call. To index a merge at once, call `code.refresh` from the
+post-merge job with a writer token scoped to the code namespace:
 
 ```bash
 curl -fsS -X POST "$LOOM_BASE_URL/v1/code.refresh" \
@@ -133,10 +153,74 @@ curl -fsS -X POST "$LOOM_BASE_URL/v1/code.refresh" \
   otherwise), and indexes its configured branch to the fetched tip.
 - `expected_head` is only logged. `wait=true` blocks until the pass ends (up to
   `wait_timeout_seconds`, default 300); the answer carries `triggered`,
-  `already_running`, `head_before` and `head_after`.
+  `already_running`, `head_before` and `head_after`. In Postgres mode a call that finds
+  the namespace's lease held, by the poller's pass (which may have fetched before the
+  merge) or another replica's refresh, waits for it first, then runs its own pass; only
+  triggers on one replica coalesce. When the lease store does not answer, a call with
+  `wait=true` fails with 503 and can be sent again. On a ClickHouse-only deployment a
+  call that finds another replica's refresh running answers `already_running`.
+- A pass that ran to its end is followed by a recheck of the
+  [memories linked to the namespace's code](../../concepts/memory.md#memories-linked-to-code),
+  so with `wait=true` their link state is that of `head_after` when the call returns. The
+  recheck calls no model: a claim the `revise` policy has to judge stays due for the
+  `memory_code_links` worker. A recheck that fails, that the link worker or another
+  refresh is already running, or that the wait cuts short never fails the call; the
+  worker's next pass finishes it.
 - The call is best-effort; the poller heals a missed trigger.
 
-Operators watch `loom.code.tier_lag_seconds{tier}`; the lagging-tier runbook is in
+As a GitHub Actions job, with `LOOM_BASE_URL` a repository variable and `LOOM_CI_TOKEN` a
+repository secret:
+
+```yaml
+name: loom-refresh
+on:
+  push:
+    branches: [main]
+permissions: {}
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Index this push in Loom
+        env:
+          LOOM_BASE_URL: ${{ vars.LOOM_BASE_URL }}
+          LOOM_CI_TOKEN: ${{ secrets.LOOM_CI_TOKEN }}
+        run: |
+          curl -fsS -X POST "$LOOM_BASE_URL/v1/code.refresh" \
+            -H "Authorization: Bearer $LOOM_CI_TOKEN" -H 'Content-Type: application/json' \
+            -d '{"org":"<org>","namespace":"code-myrepo","expected_head":"'"$GITHUB_SHA"'"}'
+```
+
+As a GitLab CI job, with both values as masked CI/CD variables:
+
+```yaml
+loom-refresh:
+  stage: deploy
+  image: curlimages/curl:latest
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  script:
+    - >-
+      curl -fsS -X POST "$LOOM_BASE_URL/v1/code.refresh"
+      -H "Authorization: Bearer $LOOM_CI_TOKEN" -H 'Content-Type: application/json'
+      -d '{"org":"<org>","namespace":"code-myrepo","expected_head":"'"$CI_COMMIT_SHA"'"}'
+```
+
+### Trigger-only deployments
+
+`LOOM_CODE_INGEST_ENABLED=false` switches the poller off: nothing fetches on a timer, and
+`code.refresh` is the only thing that indexes a push. Every configured repository then
+needs a CI job like the ones above. `/v1/health` reports `code_repos_untriggered` as an
+error, with a count and no repository name, while a repository is configured, the poller
+is off, the worker ledger holds no `code_ingest` pass from the last day and no
+`code.refresh` was ever recorded for that repository (`last_refresh_at` in
+`code.index_status`). A poller's pass counts whatever it did, so after the poller is
+switched off the error can take a day to appear. The first `code.refresh` for the
+repository clears it within `LOOM_CODE_REPOS_REFRESH_SECONDS`.
+
+With the poller off no tier lag is counted, so `loom.code.tiers_behind` and
+`loom.code.tiers_measured` export nothing: operators watch the `code_repos_untriggered`
+error and `code.status` for one entry's lag; the lagging-tier runbook is in
 [code index operations](../../operations/code-index-operations.md).
 
 ## Settings
@@ -145,6 +229,7 @@ Operators watch `loom.code.tier_lag_seconds{tier}`; the lagging-tier runbook is 
 | -------------------------------------------- | ------- | -------------------------------------------------------------------- |
 | `LOOM_CODE_STALE_AFTER_COMMITS`              | 5       | commits behind before `as_of.stale` is true                          |
 | `LOOM_CODE_FETCH_STALE_AFTER_SECONDS`        | 3600    | mirror age before `fetch_overdue` and `stale` (0 disables the check) |
+| `LOOM_CODE_INGEST_ENABLED`                   | true    | the `code_ingest` poller; false leaves `code.refresh` as the trigger |
 | `LOOM_CODE_INGEST_INTERVAL_SECONDS`          | 120     | how often `code_ingest` polls the mirror                             |
 | `LOOM_CODE_READY_EMBED_COVERAGE`             | 0.95    | embedded share before `code.search` uses its vector leg              |
 | `LOOM_CODE_COVERAGE_NOTIFY_INTERVAL_SECONDS` | 60      | how often coverage watches are checked                               |

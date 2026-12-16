@@ -4,10 +4,9 @@ name: release-check
 # nothing: the one-line installer from github.com in clean Debian, Ubuntu and
 # Alpine containers on amd64 and arm64 (install, round trip, re-run, a refused
 # downgrade, an upgrade from the previous release), the signatures of both
-# images and of every release file, and the SDKs from PyPI and npm. The release
-# workflow calls it after publishing, with neither the upgrade nor the SDKs
-# (they publish later, from the registry dispatch); a maintainer dispatches it
-# for any release, with `previous_version` and `sdks`
+# images and of every release file, and the SDKs from PyPI, npm and crates.io.
+# The release workflow calls it before and after SDK publication.
+# A maintainer can dispatch it to recheck a published release
 # (docs/development/release-process.md).
 
 on:
@@ -19,9 +18,15 @@ on:
       previous_version:
         type: string
         default: ""
+      installer:
+        type: boolean
+        default: true
       sdks:
         type: boolean
         default: false
+      rust_sdk_version:
+        type: string
+        default: ""
   workflow_dispatch:
     inputs:
       version:
@@ -31,18 +36,31 @@ on:
         description: A published release earlier than version, with install.sh and loom-stack.tar.gz, to upgrade from (X.Y.Z or X.Y.Z-rc.N), or empty for none
         required: false
         default: ""
+      installer:
+        description: Check the installer and release signatures
+        type: boolean
+        default: true
       sdks:
-        description: Also install the SDKs from PyPI and npm (after the registry dispatch)
+        description: Also install the SDKs from PyPI and npm after publication
         type: boolean
         required: false
         default: true
+      rust_sdk_version:
+        description: The published Rust SDK version to install, or empty to skip
+        required: false
+        default: ""
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.version }}-${{ inputs.previous_version }}-${{ inputs.installer }}-${{ inputs.sdks }}-${{ inputs.rust_sdk_version }}
+  cancel-in-progress: false
+
 jobs:
   installer:
     name: One-line installer (${{ matrix.arch }})
+    if: inputs.installer
     strategy:
       fail-fast: false
       matrix:
@@ -81,13 +99,14 @@ jobs:
 
   signatures:
     name: Image and release file signatures
+    if: inputs.installer
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Both images carry the release workflow's keyless signature
         env:
           VERSION: ${{ inputs.version }}
@@ -103,11 +122,37 @@ jobs:
           bash scripts/release/download_release_files.sh "$VERSION" "$RUNNER_TEMP/files"
           bash scripts/release/verify_release_files.sh "$VERSION" "$RUNNER_TEMP/files"
 
+  sdk-rust:
+    name: Rust SDK from crates.io
+    if: inputs.rust_sdk_version != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Install the Rust SDK in a clean project
+        env:
+          CRATE_VERSION: ${{ inputs.rust_sdk_version }}
+        run: |
+          project=$(mktemp -d "$RUNNER_TEMP/loom-rust-sdk.XXXXXX")
+          cargo init --vcs none --name sdk_smoke "$project"
+          cd "$project"
+          # The public index can lag the publisher's view of the crate.
+          for attempt in {1..12}; do
+            if cargo add --registry crates-io --features blocking "clickhouse-loom@=$CRATE_VERSION"; then
+              break
+            fi
+            if [ "$attempt" -eq 12 ]; then
+              echo "::error::Cargo could not resolve clickhouse-loom $CRATE_VERSION from crates.io"
+              exit 1
+            fi
+            sleep 10
+          done
+          cargo check --locked
+
   sdks:
     name: SDKs from PyPI and npm
     if: inputs.sdks
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25 # the npm listing wait below can take ten minutes
     outputs:
       python_extras: ${{ steps.sdk-metadata.outputs.python_extras }}
       has_python_extras: ${{ steps.sdk-metadata.outputs.has_python_extras }}
@@ -120,7 +165,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
       - name: Validate the checked release tag
@@ -149,14 +194,29 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           mkdir -p "$RUNNER_TEMP/npm" && cd "$RUNNER_TEMP/npm"
+          # npm can take minutes to list a version it has just accepted.
+          for attempt in {1..30}; do
+            listed=$(npm view "@clickhouse/loom@$VERSION" version --registry=https://registry.npmjs.org 2>/dev/null || true)
+            [ "$listed" = "$VERSION" ] && break
+            if [ "$attempt" -eq 30 ]; then
+              echo "::error::npm does not list @clickhouse/loom@$VERSION"
+              exit 1
+            fi
+            sleep 20
+          done
           npm init -y >/dev/null
-          npm install --registry=https://registry.npmjs.org --ignore-scripts --no-audit --no-fund "@clickhouse/loom@$VERSION"
-          npm audit signatures
+          npm pkg set "dependencies[@clickhouse/loom]=$VERSION"
+          # Each release check resolves its requested version in a fresh project.
+          npm install --package-lock-only --registry=https://registry.npmjs.org --ignore-scripts --no-audit --no-fund
+          npm ci --registry=https://registry.npmjs.org --ignore-scripts --no-audit --no-fund
+          npm audit signatures --registry=https://registry.npmjs.org
           node -e 'const { SDK_VERSION } = require("@clickhouse/loom"); if (SDK_VERSION !== process.argv[1]) { throw new Error(SDK_VERSION) }' "$VERSION"
       - name: Install the metadata checker separately from the SDKs
         run: |
           python -m venv "$RUNNER_TEMP/metadata-check"
-          "$RUNNER_TEMP/metadata-check/bin/pip" --isolated install --index-url https://pypi.org/simple packaging==24.2
+          printf '%s\n' 'packaging==24.2 --hash=sha256:09abb1bccd265c01f4a3aa3f7a7db064b36514d2cba19a2f694fe6150451a759' > "$RUNNER_TEMP/metadata-check.txt"
+          "$RUNNER_TEMP/metadata-check/bin/pip" --isolated install --index-url https://pypi.org/simple \
+            --require-hashes --only-binary=:all: -r "$RUNNER_TEMP/metadata-check.txt"
       - name: Published SDK metadata matches the release tag
         id: sdk-metadata
         env:
@@ -242,7 +302,7 @@ jobs:
                   raise SystemExit(f"published npm {field} differs from the release tag")
           peers = source_js.get("peerDependencies", {})
           node_rows = [{"peer": "none", "requirement": ""}]
-          node_rows += [{"peer": name, "requirement": f"{name}@{peers[name]}"} for name in sorted(peers)]
+          node_rows += [{"peer": name, "requirement": peers[name]} for name in sorted(peers)]
           outputs = {
               "python_extras": json.dumps({"extra": sorted(extras)}, separators=(",", ":")),
               "has_python_extras": str(bool(extras)).lower(),
@@ -286,19 +346,23 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.sdks.outputs.node_peers) }}
     steps:
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
       - name: Install the published SDK with its declared peer
         env:
           VERSION: ${{ inputs.version }}
-          PEER_SPEC: ${{ matrix.requirement }}
+          PEER_NAME: ${{ matrix.peer }}
+          PEER_REQUIREMENT: ${{ matrix.requirement }}
         run: |
           mkdir -p "$RUNNER_TEMP/peer" && cd "$RUNNER_TEMP/peer"
           npm init -y >/dev/null
-          packages=("@clickhouse/loom@$VERSION")
-          [ -z "$PEER_SPEC" ] || packages+=("$PEER_SPEC")
-          npm install --registry=https://registry.npmjs.org --ignore-scripts --no-audit --no-fund "${packages[@]}"
-          npm audit signatures
+          npm pkg set "dependencies[@clickhouse/loom]=$VERSION"
+          if [ -n "$PEER_REQUIREMENT" ]; then
+            npm pkg set "dependencies[$PEER_NAME]=$PEER_REQUIREMENT"
+          fi
+          npm install --package-lock-only --registry=https://registry.npmjs.org --ignore-scripts --no-audit --no-fund
+          npm ci --registry=https://registry.npmjs.org --ignore-scripts --no-audit --no-fund
+          npm audit signatures --registry=https://registry.npmjs.org
           node -e 'const { SDK_VERSION } = require("@clickhouse/loom"); if (SDK_VERSION !== process.argv[1]) { throw new Error(SDK_VERSION) }' "$VERSION"
           npm ls --depth=0

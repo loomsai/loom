@@ -1,0 +1,18 @@
+"""Build, verify and drop the document vector index of each namespace whose method
+asks for one. A pass with no such namespace is one read of the state table."""
+
+from server.core.ch import set_query_tag
+from server.core.vectors.index.build import MAX_PASS_SECONDS as MAX_PASS_SECONDS
+from server.knowledge.app.vector_index_build import WORKER, run_once
+from server.workers import pass_context
+from server.workers.status import record_pass
+
+
+async def run_pass() -> dict[str, int]:
+    set_query_tag(f"worker.{WORKER}")
+    with record_pass(WORKER, trace_pass=False) as rec:
+        outcome = await run_once()
+        rec.outcome = dict(outcome)
+    if not outcome:
+        pass_context.mark_idle()
+    return outcome

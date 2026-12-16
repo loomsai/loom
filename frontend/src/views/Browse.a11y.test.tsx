@@ -32,10 +32,10 @@ describe("Browse: the namespace count", () => {
   it("is the toolbar's live count, the same element through a search", async () => {
     render(<Browse />);
     expect(await screen.findByText("alpha")).toBeInTheDocument();
-    const count = screen.getByText("2 namespaces");
+    const count = screen.getByText("2 public namespaces");
     expect(count).toHaveAttribute("aria-live");
     await userEvent.setup().type(screen.getByRole("textbox", { name: "Search namespaces" }), "alp");
-    expect(count).toHaveTextContent("1 namespace");
+    expect(count).toHaveTextContent("1 public namespace");
     expect(count).toBeInTheDocument();
   });
 });

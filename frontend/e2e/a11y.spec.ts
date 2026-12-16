@@ -1,6 +1,16 @@
 import { expect, test, type Page } from "@playwright/test";
 import { violations } from "./axe";
-import { boxOf, installApi, MIN_TARGET_PX, ROUTES } from "./fixtures";
+import {
+  boxOf,
+  codeReposFixture,
+  HEALTH_WARNING,
+  installApi,
+  MIN_TARGET_PX,
+  queuePage,
+  queueRow,
+  repoGroupsFixture,
+  ROUTES,
+} from "./fixtures";
 
 // axe-core on the rendered dashboard (e2e/axe.ts): every route at desktop and phone width,
 // and the shell's dialog and menu open. Any violation fails. Contrast is only measurable
@@ -25,6 +35,92 @@ for (const width of [1400, 375]) {
     }
   });
 }
+
+for (const width of [1400, 375]) {
+  test(`the procedure inspector at ${width} px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 850 });
+    await open(page, "/memories");
+    await page.route("**/v1/memory.get", (route) =>
+      route.fulfill({
+        json: {
+          ...route.request().postDataJSON(),
+          found: true,
+          memory_type: "procedural",
+          version: 1,
+          tags: [],
+          value: {
+            name: "Triage a failed job",
+            situation: "A scheduled job fails",
+            steps: ["Open the runbook in Library", "Check the error"],
+            graph: {
+              nodes: [
+                { id: "runbook", text: "Open the runbook in Library", tool: "knowledge.get" },
+                { id: "escalate", text: "Escalate to the owner" },
+              ],
+              edges: [{ src: "runbook", dst: "escalate", condition: "The error is unfamiliar" }],
+            },
+            run_stats: { total: 5, ok: 3 },
+          },
+        },
+      }),
+    );
+    await page.locator("[data-memory-open]").first().click();
+    const drawer = page.getByRole("dialog");
+    await expect(drawer.getByRole("heading", { name: "Triage a failed job" })).toBeVisible();
+    await expect(drawer.getByText("Start Open the runbook in Library", { exact: true })).toBeVisible();
+    await expect(drawer.getByText("The error is unfamiliar", { exact: true })).toBeVisible();
+    await expect(drawer.getByText("3 of 5 summarized runs succeeded.")).toBeVisible();
+    expect(await violations(page)).toEqual([]);
+    const stored = drawer.getByText(/"total": 5/);
+    await expect(stored).toBeHidden();
+    await drawer.getByText("Stored value", { exact: true }).click();
+    await expect(stored).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+  });
+}
+
+// The dimmed turns around a quote and its flagged words are where contrast can fail.
+for (const width of [1400, 375]) {
+  test(`the review queue's Meetings and chat tab at ${width} px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await installApi(page);
+    await page.route("**/v1/decision.review_queue", (r) =>
+      r.fulfill({ json: queuePage([queueRow("decision-rollout")]) }),
+    );
+    await page.goto("/admin/review_queue?tab=meetings_chat");
+    const item = page.getByRole("listitem").filter({ hasText: "Roll out payments in Rusk at 18%" });
+    await expect(item.locator("#flag-m-decision-rollout-0")).toBeVisible();
+    await expect(item.getByText("Ana Ruiz: Where do we start?")).toBeVisible();
+    await page.waitForTimeout(300); // the rows' entry animation
+    expect(await violations(page)).toEqual([]);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+  });
+}
+
+test.describe("a health warning on a 375 px touch screen", () => {
+  test.use({ viewport: { width: 375, height: 812 }, hasTouch: true, isMobile: true });
+
+  test("the banner's headline opens its problems, is a whole target, and holds its dismiss", async ({ page }) => {
+    await installApi(page, { memoryRows: 8 });
+    await page.route("**/v1/health", (r) => r.fulfill({ json: HEALTH_WARNING }));
+    await page.goto("/memories");
+    const banner = page.getByTestId("problems-banner");
+    const headline = banner.locator("summary");
+    await expect(headline).toBeVisible();
+    expect(await violations(page)).toEqual([]);
+    expect((await boxOf(headline)).height).toBeGreaterThanOrEqual(MIN_TARGET_PX);
+    const box = await boxOf(banner.getByTestId("click-alert"));
+    const dismiss = await boxOf(banner.getByRole("button", { name: "Dismiss for this session" }));
+    expect(dismiss.y + dismiss.height).toBeLessThanOrEqual(box.y + box.height);
+    // Its chevron turns while its own <details> is open, with no class on the <details>.
+    const turn = () => headline.locator(".details-chevron").evaluate((el) => getComputedStyle(el).rotate);
+    expect(await turn()).toBe("none");
+    await headline.tap();
+    await expect(banner.getByText("1 code-index tier is failing.")).toBeVisible();
+    await expect.poll(turn).toBe("90deg");
+    expect(await violations(page)).toEqual([]);
+  });
+});
 
 test("the New menu has no WCAG A/AA violations", async ({ page }) => {
   await open(page, "/memories");
@@ -93,6 +189,15 @@ test.describe("open overlays", () => {
     expect(await violations(page)).toEqual([]);
   });
 
+  test("the members dialog the picker's Invite opens on its add field", async ({ page }) => {
+    await open(page, "/memories");
+    await page.getByRole("button", { name: /^Namespace: / }).click();
+    await page.getByRole("button", { name: "Invite people to this namespace" }).click();
+    await expect(page.getByRole("dialog", { name: /^Members of / })).toBeVisible();
+    await expect(page.getByRole("textbox", { name: /member to add/ })).toBeFocused();
+    expect(await violations(page)).toEqual([]);
+  });
+
   test("the memory inspector", async ({ page }) => {
     await open(page, "/memories");
     await page.locator("[data-memory-key] button").first().click();
@@ -140,7 +245,10 @@ test.describe("open overlays", () => {
 
   test("the two header bells", async ({ page }) => {
     await open(page, "/memories");
-    for (const name of [/^Pending approvals/, /^Tasks waiting for a person/]) {
+    // The task bell is named for what waits: "1 task in triage", or "Tasks waiting for a person".
+    const taskBell =
+      /^(Tasks waiting for a person|\d+ (questions? for you|tasks? in triage|tasks? blocked on a person))/;
+    for (const name of [/^Pending approvals/, taskBell]) {
       await page.getByRole("button", { name }).click();
       await expect(page.getByRole("dialog")).toBeVisible();
       expect(await violations(page)).toEqual([]);
@@ -195,6 +303,8 @@ test.describe("open overlays", () => {
         },
       });
     });
+    // A signed-in person picks the credential type before Create token is enabled.
+    await page.getByRole("radio", { name: "Standard token" }).click();
     const create = page.getByRole("button", { name: "Create token" });
     await create.focus();
     await page.keyboard.press("Enter");
@@ -404,6 +514,133 @@ test.describe("open overlays", () => {
     expect(await violations(page)).toEqual([]);
   });
 
+  // A Zoom recording (`turn`) and a Meet export (`marker`), whose muted precision line is
+  // audited for contrast with the rest. The recording's first turn holds a word its vendor
+  // scored low: its mark and the muted line that lists it are audited too.
+  const unsure = { char_start: 16, char_end: 22, asr_confidence: 0.42, offset_ms: 1500 };
+  const unsureLine = "Low confidence: Friday (0.42) at 0:01. Check the recording.";
+  const meetings = {
+    turn: { link: "https://zoom.us/rec/share/abc", files: 1, file: 1, end: 4000, at: "12:34 into the recording" },
+    marker: { link: null, files: 0, file: 0, end: null, at: "12:34 into the meeting" },
+  } as const;
+  for (const width of [1400, 375]) {
+    for (const [precision, m] of Object.entries(meetings)) {
+      test(`the Library preview of a meeting with its turn list at ${precision} precision at ${width} px`, async ({
+        page,
+      }) => {
+        await page.setViewportSize({ width, height: 900 });
+        await installApi(page, { knowledgeRows: 4 });
+        const content = "Ana: we ship on Friday.\n\nBen: latency is fine.";
+        const turn = (id: number, speaker: string, start: number, end: number, ms: number) => ({
+          turn_id: id,
+          speaker,
+          offset_start_ms: ms,
+          offset_end_ms: m.end === null ? null : ms + m.end,
+          recording_file: m.file,
+          said_at: precision === "turn" ? "2026-09-18T14:00:00Z" : null,
+          permalink: "",
+          char_start: start,
+          char_end: end,
+        });
+        await page.route("**/v1/knowledge.get", (route) => {
+          const body = route.request().postDataJSON() as Record<string, unknown>;
+          return route.fulfill({
+            json: {
+              found: true,
+              source_uri: body.source_uri,
+              title: "Runbook 0: lane 0 recovery",
+              content,
+              revision: 2,
+              tags: [],
+              discussion: {
+                kind: "meeting",
+                title: "Weekly",
+                topic: "",
+                item_time: "2026-09-18T14:00:00Z",
+                recording_link: m.link,
+                recording_files: m.files,
+                time_precision: precision,
+                confidence_available: precision === "turn",
+                low_confidence_spans: precision === "turn" && body.include_turns ? [unsure] : [],
+                participants: [{ name: "Ana Ruiz", email: null }],
+                turns: body.include_turns ? [turn(1, "Ana", 0, 23, 1000), turn(2, "Ben", 25, 46, 754000)] : [],
+                next_turns_cursor: null,
+              },
+            },
+          });
+        });
+        await page.goto("/library");
+        await page.getByRole("button", { name: "Preview Runbook 0: lane 0 recovery", exact: true }).click();
+        const dialog = page.getByRole("dialog");
+        await expect(dialog.getByText(m.at)).toBeVisible();
+        if (precision === "turn") {
+          await expect(dialog.getByText("Opens at the start.")).toBeVisible();
+          await expect(dialog.getByText(unsureLine)).toBeVisible();
+          await expect(dialog.locator("mark")).toHaveCount(1);
+        } else
+          await expect(
+            dialog.getByText("Times are the transcript's time markers; turns have no end time."),
+          ).toBeVisible();
+        expect(await violations(page)).toEqual([]);
+      });
+    }
+
+    test(`a Library passage row of a transcript with a low-confidence word at ${width} px`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 900 });
+      await installApi(page, { knowledgeRows: 4 });
+      const content = "Ana: we ship on Friday.";
+      const hit = {
+        source_uri: "uploads/weekly.vtt",
+        chunk_idx: 0,
+        content,
+        title: "Weekly",
+        section: "",
+        score: 0.8,
+        revision: 2,
+        discussion: {
+          kind: "meeting",
+          title: "Weekly",
+          topic: "",
+          item_time: "2026-09-18T14:00:00Z",
+          recording_link: null,
+          recording_files: 1,
+          time_precision: "turn",
+          confidence_available: true,
+          low_confidence_spans: [unsure],
+          offset_text: "0:01 into the recording",
+          turns: [
+            {
+              turn_id: 1,
+              speaker: "Ana",
+              offset_start_ms: 1000,
+              offset_end_ms: 5000,
+              recording_file: 1,
+              said_at: "2026-09-18T14:00:01Z",
+              permalink: "",
+              char_start: 0,
+              char_end: 23,
+              asr_confidence: 0.81,
+            },
+          ],
+          turn_count: 1,
+          speakers: ["Ana"],
+          turns_truncated: false,
+        },
+      };
+      await page.route("**/v1/knowledge.search", (route) => route.fulfill({ json: { results: [hit] } }));
+      await page.goto("/library");
+      await expect(page.locator("main [data-doc-row]").first()).toBeVisible();
+      await page.getByRole("button", { name: "Find a passage" }).click();
+      const panel = page.getByRole("region", { name: "Find a passage" });
+      const field = panel.getByRole("textbox", { name: "Passage to find" });
+      await field.fill("ship date");
+      await field.press("Enter");
+      await expect(panel.getByText(unsureLine)).toBeVisible();
+      await expect(panel.locator("mark")).toHaveCount(1);
+      expect(await violations(page)).toEqual([]);
+    });
+  }
+
   test("the Library's collections, a collection's menu, Share and the New collection dialog", async ({ page }) => {
     // Under 1280 px, where the select lists the places (the tree's own scan is in
     // library-tree.spec.ts).
@@ -425,6 +662,38 @@ test.describe("open overlays", () => {
     await page.keyboard.press("Escape");
     await page.getByRole("button", { name: "New collection" }).click();
     await expect(page.getByRole("dialog", { name: "New collection" })).toBeVisible();
+    expect(await violations(page)).toEqual([]);
+  });
+
+  test("the Repositories page's groups, a group's menu and the New group dialog", async ({ page }) => {
+    // The caller maintains the trunk and 25.8, so it may group them.
+    const repos = codeReposFixture().map((r) =>
+      r.branch === "25.7" ? r : { ...r, my_status: "member" as const, my_role: "admin" as const },
+    );
+    await installApi(page, { codeRepos: repos, repoGroups: repoGroupsFixture() });
+    await page.goto("/repositories");
+    const groups = page.getByRole("region", { name: "Repository groups" });
+    await expect(groups.getByRole("button", { name: "Request access: ClickHouse/ClickHouse @ 25.7" })).toBeVisible();
+    await expect(groups.getByText("and 1 repository you cannot see")).toBeVisible();
+    expect(await violations(page)).toEqual([]);
+    await groups.getByRole("button", { name: "Actions for clickhouse-releases" }).click();
+    await expect(page.getByRole("menuitem", { name: /Edit/ })).toHaveAttribute("aria-disabled", "true");
+    expect(await violations(page)).toEqual([]);
+    await page.keyboard.press("Escape");
+    await groups.getByRole("button", { name: "New group" }).click();
+    await expect(page.getByRole("dialog", { name: "New repository group" })).toBeVisible();
+    expect(await violations(page)).toEqual([]);
+  });
+
+  test("a repository's Agent use tab", async ({ page }) => {
+    const repos = codeReposFixture().map((r) =>
+      r.branch === "25.7" ? r : { ...r, my_status: "member" as const, my_role: "viewer" as const },
+    );
+    await installApi(page, { codeRepos: repos });
+    await page.goto("/repositories?repo=code-clickhouse&tab=agent-use");
+    await expect(page.getByRole("tab", { name: "Agent use" })).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByRole("table", { name: "By client" })).toBeVisible();
+    await expect(page.getByText("Reads and searches checked", { exact: true }).first()).toBeVisible();
     expect(await violations(page)).toEqual([]);
   });
 
@@ -547,6 +816,21 @@ test("the profile section dialog opens on itself and closes on one Escape", asyn
   await expect(page.getByRole("tooltip")).toHaveCount(0);
   await page.keyboard.press("Escape");
   await expect(dialog).toBeHidden();
+});
+
+// Click UI's skeleton shimmer is a fixed layer two viewports wide; a dialog's loading
+// shapes keep it out of the dialog's scroll area.
+test("a dialog loading its content does not scroll past it", async ({ page }) => {
+  await installApi(page, { profileRows: 3 });
+  await page.goto("/profile");
+  const section = page.getByRole("button", { name: "role", exact: true });
+  await expect(section).toBeVisible();
+  await page.route("**/v1/memory.list", () => {});
+  await section.click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.locator(".loading-shapes[data-shown]")).toBeVisible();
+  const box = await dialog.evaluate((el) => [el.scrollWidth - el.clientWidth, el.scrollHeight - el.clientHeight]);
+  expect(box).toEqual([0, 0]);
 });
 
 // A date field keeps Click UI's active border while focus is anywhere in it, its calendar

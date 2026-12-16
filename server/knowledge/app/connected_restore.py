@@ -12,12 +12,14 @@ from typing import Any
 from server.auth import claims
 from server.core import ch as ch_module
 from server.core.ch import set_query_tag
+from server.core.error_summary import error_with_code
 from server.core.secrets_at_rest import unseal
 from server.erasure.app.connected_accounts import require_restore_erased
 from server.knowledge.app import connected_accounts as accounts
 from server.knowledge.app import source_push
 from server.knowledge.app import sources as source_ops
 from server.knowledge.domain.connected_accounts import CREDENTIAL_PURPOSE, KINDS, ConnectedAccount
+from server.knowledge.domain.restore import RestoreRefused
 from server.knowledge.domain.sources import KnowledgeSource
 from server.knowledge.store import connected_accounts as account_store
 from server.knowledge.store import sources as source_store
@@ -25,6 +27,13 @@ from server.settings import settings
 
 Owner = tuple[str, str, str]
 Registration = tuple[str, str, str, str]
+
+
+def failure_text(e: BaseException) -> str:
+    """A restore failure as the restore tools print it: a refusal as it reads, anything
+    else as its type and Loom's own error code, never its message, which can quote a
+    stored value."""
+    return str(e) if isinstance(e, RestoreRefused) else error_with_code(e)
 
 
 async def offline_refusal(ch: Any) -> str:
@@ -170,11 +179,11 @@ async def restore_all(*, apply: bool, ch: Any) -> None:
     including when an unrelated recovery command accepts a live override.
     """
     if ch is not ch_module.get_client():
-        raise RuntimeError("connected_restore_target_mismatch")
+        raise RestoreRefused("connected_restore_target_mismatch")
     set_query_tag("knowledge.connected_accounts.restore")
     why = await offline_refusal(ch)
     if why:
-        raise RuntimeError(why)
+        raise RestoreRefused(why)
     groups: dict[Owner, set[str]] = defaultdict(set)
     prefixes: dict[str, Owner] = {}
     keys, _sources = await _metadata(ch)
@@ -186,7 +195,7 @@ async def restore_all(*, apply: bool, ch: Any) -> None:
         for owner in sorted(groups):
             why = await offline_refusal(ch)
             if why:
-                raise RuntimeError(why)
+                raise RestoreRefused(why)
             if ended := await _restore_owner(owner, groups, prefixes, ch):
                 revocations.append(ended)
         await require_restore_erased(ch=ch)

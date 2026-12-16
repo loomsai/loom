@@ -286,6 +286,79 @@ describe("bound transport observation", () => {
     expect(state.value).toBe("protected");
   });
 
+  it("withholds an error body led by a byte order mark and protects", async () => {
+    const { state, root } = family();
+    const body = new TextEncoder().encode('\ufeff{"detail":{"code":"INTERNAL_ERROR","message":"example"}}');
+    const client = new LoomClient({
+      baseUrl: "http://inert.invalid",
+      sessionProtection: root,
+      fetch: async () => new Response(body, { status: 500, headers: { "content-type": "application/json" } }),
+      logLevel: "off",
+    });
+    await expect(client.call("knowledge.get", { org: "o", namespace: "n", source_uri: "doc" })).rejects.toBeInstanceOf(
+      SessionProtectionUnavailable,
+    );
+    expect(state.value).toBe("protected");
+  });
+
+  it("withholds a stream route's error body led by a byte order mark and protects", async () => {
+    const { state, root } = family();
+    const body = new TextEncoder().encode('\ufeff{"detail":{"code":"INTERNAL_ERROR","message":"example"}}');
+    const transport = new Transport({
+      baseUrl: "http://inert.invalid",
+      sessionProtection: root,
+      fetch: async () => new Response(body, { status: 500, headers: { "content-type": "application/json" } }),
+      logLevel: "off",
+    });
+    await expect(transport.stream("/assistant/chat", {})).rejects.toBeInstanceOf(SessionProtectionUnavailable);
+    expect(state.value).toBe("protected");
+  });
+
+  const answered = (text: string) => {
+    const { state, root } = family();
+    const client = new LoomClient({
+      baseUrl: "http://inert.invalid",
+      sessionProtection: root,
+      fetch: async () => new Response(text, { status: 200, headers: { "content-type": "application/json" } }),
+      logLevel: "off",
+    });
+    return { state, call: client.call("knowledge.get", { org: "o", namespace: "n", source_uri: "doc" }) };
+  };
+
+  it("reads a key written twice by its last value, whatever its first value nests", async () => {
+    const { state, call } = answered(`{"a":${"[".repeat(512)}${"]".repeat(512)},"a":0}`);
+    expect(await call).toEqual({ a: 0 });
+    expect(state.marks).toBe(0);
+  });
+
+  it("counts a text block inside a text block's object as the bytes its own parse reads", async () => {
+    // The body's parse leaves half of a surrogate pair before the escape for the other half,
+    // which the inner block's own parse reads: each half is U+FFFD, three bytes, in the count.
+    const half = "\ud83d\\ude00";
+    const units = 279_617;
+    const held = (spaces: number) =>
+      JSON.stringify({
+        content: [
+          { type: "text", text: `{"content":[{"type":"text","text":"${half.repeat(units)}${" ".repeat(spaces)}"}]}` },
+        ],
+      });
+    // The outer text is 39 bytes around nine for each unit and the inner text six for each
+    // unit; a space is one byte in both. Five spaces fill the 4 MiB and the sixth passes it.
+    expect(39 + units * 15 + 5 * 2).toBe(4 * 1024 * 1024);
+    // A megabyte of answer stays out of a failure's report.
+    const outcome = (call: Promise<unknown>) =>
+      call.then(
+        () => "read",
+        (error: unknown) => error,
+      );
+    const filled = answered(held(5));
+    expect(await outcome(filled.call)).toBe("read");
+    expect(filled.state.marks).toBe(0);
+    const over = answered(held(6));
+    expect(await outcome(over.call)).toBeInstanceOf(SessionProtectionUnavailable);
+    expect(over.state).toEqual({ value: "protected", marks: 1 });
+  });
+
   it("keeps explicit calls available after protection and leaves ordinary shapes intact", async () => {
     const { state, root } = family();
     state.value = "protected";

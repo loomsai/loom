@@ -2,9 +2,12 @@ import { act, cleanup, render, screen, waitFor, within } from "../test/rtl";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MemoryDetail, MyNamespaceEntry, WhoAmI } from "../api";
+import { ApiError } from "../lib/errors";
+import { versionLabel, versionPhrase } from "../lib/pastTimeWords";
 import { useStore } from "../lib/state";
 import { resetNamespaceRoleCache } from "../lib/namespaceRole";
 import { axeViolations } from "../test/axe";
+import { REVIEWS_UNREAD_LINE } from "./DecisionTrust";
 import { MemoryInspector } from "./MemoryInspector";
 
 // The drawer's lifecycle actions write through the row's own identity, and each is
@@ -27,8 +30,16 @@ const LIVE: MemoryDetail = {
   user_id: "alice",
 };
 
-vi.mock("./Toast", () => ({ toast: vi.fn(), toastError: vi.fn(), ToastViewport: () => null }));
-vi.mock("./ConfirmDialog", () => ({ confirmAction: vi.fn(async () => true), ConfirmViewport: () => null }));
+vi.mock("./Toast", () => ({
+  toast: vi.fn(),
+  toastError: vi.fn(),
+  toastWithId: vi.fn(),
+  ToastViewport: () => null,
+}));
+vi.mock("./ConfirmDialog", () => ({
+  confirmAction: vi.fn(async () => true),
+  ConfirmViewport: () => null,
+}));
 
 vi.mock("../api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api")>();
@@ -46,6 +57,11 @@ vi.mock("../api", async (importOriginal) => {
     listMine: vi.fn(async () => []),
   };
 });
+// The cases of a held edit are read only when an administrator opens them.
+vi.mock("../api/suiteResults", () => ({
+  readSuiteResults: vi.fn(async () => ({ covered: false })),
+  getSuiteAt: vi.fn(),
+}));
 vi.mock("../api/memoryLifecycle", () => ({
   lockMemory: vi.fn(async () => ({ locked: true })),
   unlockMemory: vi.fn(async () => ({ unlocked: true, reason: "" })),
@@ -77,8 +93,9 @@ vi.mock("../api/memoryLifecycle", () => ({
 }));
 import * as api from "../api";
 import * as lc from "../api/memoryLifecycle";
+import { readSuiteResults } from "../api/suiteResults";
 import { confirmAction } from "./ConfirmDialog";
-import { toast, toastError } from "./Toast";
+import { toast, toastError, toastWithId } from "./Toast";
 
 const grant = (role: MyNamespaceEntry["role"]): MyNamespaceEntry => ({
   namespace: "team",
@@ -125,6 +142,29 @@ afterEach(() => {
 });
 
 describe("MemoryInspector lifecycle actions", () => {
+  it.each([{ agent: "other-agent" }, { user_id: "other-user" }, { session_id: "-" }])(
+    "hides a namesake returned by a writer-checked lookup (%j)",
+    async (otherWriter) => {
+      vi.mocked(api.getMemory).mockResolvedValue({ ...LIVE, ...otherWriter });
+      render(
+        <MemoryInspector identity={row} memoryKey="coffee_pref" verifyWriter onClose={() => {}} onChanged={() => {}} />,
+      );
+      expect(await screen.findByText(/Memory not found/)).toBeInTheDocument();
+      expect(screen.queryByText("oat milk, no sugar")).toBeNull();
+      expect(api.getMemory).toHaveBeenCalledWith(row, "coffee_pref", {
+        include_recall_breakdown: true,
+      });
+    },
+  );
+
+  it("shows the selected row when the lookup returns its writer", async () => {
+    vi.mocked(api.getMemory).mockResolvedValue(LIVE);
+    render(
+      <MemoryInspector identity={row} memoryKey="coffee_pref" verifyWriter onClose={() => {}} onChanged={() => {}} />,
+    );
+    expect(await screen.findByText("oat milk, no sugar")).toBeInTheDocument();
+  });
+
   it("shows a viewer each lifecycle action unavailable, with the role it needs, and sends nothing", async () => {
     await open("viewer");
     const list = await menu();
@@ -225,7 +265,12 @@ describe("MemoryInspector lifecycle actions", () => {
 
   it("leaves a repository member's edit and delete to the server, whatever the role", async () => {
     vi.mocked(api.getMemory).mockResolvedValue(LIVE);
-    useStore.setState({ authed: true, whoami: person, myNamespaces: [{ ...grant("viewer"), kind: "code" }], identity });
+    useStore.setState({
+      authed: true,
+      whoami: person,
+      myNamespaces: [{ ...grant("viewer"), kind: "code" }],
+      identity,
+    });
     render(<MemoryInspector identity={identity} memoryKey="coffee_pref" onClose={() => {}} onChanged={() => {}} />);
     await screen.findByText("oat milk, no sugar");
     for (const name of ["Edit", "Delete"])
@@ -318,7 +363,10 @@ describe("MemoryInspector lifecycle actions", () => {
   });
 
   it("says an outcome was not recorded", async () => {
-    vi.mocked(lc.recordMemoryOutcome).mockResolvedValueOnce({ recorded: false, quarantined: false });
+    vi.mocked(lc.recordMemoryOutcome).mockResolvedValueOnce({
+      recorded: false,
+      quarantined: false,
+    });
     await open("writer");
     await userEvent.click(within(await menu()).getByRole("menuitem", { name: "This helped" }));
     await waitFor(() => expect(toast).toHaveBeenCalledWith("Couldn't record that", "error"));
@@ -349,6 +397,301 @@ describe("MemoryInspector lifecycle actions", () => {
     await open("admin", { ...LIVE, lock_mode: "read_only" });
     await userEvent.click(within(await menu()).getByRole("menuitem", { name: "Unlock" }));
     await waitFor(() => expect(toast).toHaveBeenCalledWith("This memory carried no lock", "info"));
+  });
+
+  // The attestation is of what the drawer shows: the call names that row and its hash.
+  it("verifies the row it shows with the hash of the value it shows", async () => {
+    const attested = {
+      found: true,
+      changed: true,
+      verified_by: "human:o@example.com",
+      verified_at: "2026-09-18T10:00:00Z",
+      verification: "human" as const,
+      content_sha256: "abc",
+    };
+    vi.mocked(api.verifyMemory).mockResolvedValue(attested);
+    await open("writer", { ...LIVE, content_sha256: "abc" });
+    await userEvent.click(within(await menu()).getByRole("menuitem", { name: "Verify" }));
+    await waitFor(() =>
+      expect(api.verifyMemory).toHaveBeenCalledWith(row, "coffee_pref", {
+        revoke: false,
+        ifMatchSha256: "abc",
+      }),
+    );
+    await waitFor(() => expect(toast).toHaveBeenCalledWith("Verified as human:o@example.com", "ok"));
+
+    await userEvent.click(within(await menu()).getByRole("menuitem", { name: "Remove verification" }));
+    await waitFor(() =>
+      expect(api.verifyMemory).toHaveBeenLastCalledWith(row, "coffee_pref", {
+        revoke: true,
+        ifMatchSha256: "abc",
+      }),
+    );
+  });
+
+  it.each(["meeting", "chat", "document", "recorded"] as const)(
+    "offers a %s decision with review actions Confirm in Verify's place",
+    async (origin) => {
+      const decision: MemoryDetail = {
+        ...LIVE,
+        memory_type: "decision",
+        origin,
+        content_sha256: "abc",
+        review_actions: ["confirm"],
+        review_refusals: {},
+        review_refusal_text: {},
+      };
+      await open("writer", decision);
+      expect(screen.getByRole("button", { name: "Confirm" })).toBeInTheDocument();
+      expect(within(await menu()).queryByRole("menuitem", { name: "Verify" })).toBeNull();
+      cleanup();
+      await open("writer", { ...decision, review_actions: ["withdraw"] });
+      expect(screen.getByRole("button", { name: "Withdraw my confirmation" })).toBeInTheDocument();
+      expect(within(await menu()).queryByRole("menuitem", { name: "Verify" })).toBeNull();
+    },
+  );
+
+  it("keeps Verify on a decision a server a release behind serves without review actions", async () => {
+    await open("writer", { ...LIVE, memory_type: "decision", origin: "meeting" });
+    expect(screen.queryByRole("button", { name: "Confirm" })).toBeNull();
+    expect(within(await menu()).getByRole("menuitem", { name: "Verify" })).toBeInTheDocument();
+  });
+
+  describe("a decision's review", () => {
+    const reviewed = (over: Partial<MemoryDetail>): MemoryDetail => ({
+      ...LIVE,
+      memory_type: "decision",
+      content_sha256: "abc",
+      review_actions: ["confirm", "correct", "reject"],
+      review_refusals: {},
+      review_refusal_text: {},
+      ...over,
+    });
+    const extractor = { agent: "loom-decisions", user_id: "-", session_id: "-" };
+    const marks = () => screen.queryAllByRole("button", { name: "Mark as wrong…" });
+
+    it.each([
+      ["meeting", {}],
+      ["document", extractor],
+    ] as const)("gives a %s decision one Mark as wrong…, the review's", async (origin, who) => {
+      await open("writer", reviewed({ origin, ...who }));
+      expect(marks()).toHaveLength(1);
+      expect(within(await menu()).queryByRole("menuitem", { name: "Mark as wrong…" })).toBeNull();
+      await userEvent.keyboard("{Escape}");
+      await userEvent.click(marks()[0]!);
+      expect(await screen.findByRole("dialog", { name: "Mark as wrong" })).toHaveTextContent(
+        "Mark this decision as wrong? It leaves search",
+      );
+      expect(lc.rejectMemory).not.toHaveBeenCalled();
+    });
+
+    it("gives an extractor decision without review fields no Mark as wrong…", async () => {
+      await open("writer", { ...LIVE, memory_type: "decision", origin: "meeting", ...extractor });
+      expect(marks()).toHaveLength(0);
+      expect(within(await menu()).queryByRole("menuitem", { name: "Mark as wrong…" })).toBeNull();
+    });
+
+    it("shows a refused mark once, closed with the server's sentence", async () => {
+      const text = "Marking a decision wrong needs write access to this namespace.";
+      await open(
+        "viewer",
+        reviewed({
+          origin: "recorded",
+          review_actions: [],
+          review_refusals: { reject: "writer_required" },
+          review_refusal_text: { reject: text },
+        }),
+      );
+      expect(marks()).toHaveLength(1);
+      expect(marks()[0]).toHaveAttribute("aria-disabled", "true");
+      expect(within(await menu()).queryByRole("menuitem", { name: "Mark as wrong…" })).toBeNull();
+    });
+
+    it("keeps the drawer's Mark as wrong… on a recorded decision without review fields and on other rows", async () => {
+      await open("writer", { ...LIVE, memory_type: "decision", origin: "recorded" });
+      expect(within(await menu()).getByRole("menuitem", { name: "Mark as wrong…" })).toBeInTheDocument();
+      cleanup();
+      await open("writer");
+      expect(within(await menu()).getByRole("menuitem", { name: "Mark as wrong…" })).toBeInTheDocument();
+    });
+
+    it.each(["meeting", "chat"] as const)(
+      "edits a %s decision only through Edit and confirm…, with no Delete or Report",
+      async (origin) => {
+        await open("writer", reviewed({ origin }));
+        expect(screen.getByRole("button", { name: "Edit and confirm…" })).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
+        expect(screen.queryByRole("button", { name: "Delete" })).toBeNull();
+        const items = within(await menu());
+        expect(items.queryByRole("menuitem", { name: "Report a problem…" })).toBeNull();
+        expect(items.getByRole("menuitem", { name: "Pin" })).toBeInTheDocument();
+      },
+    );
+
+    it.each(["document", "recorded"] as const)("keeps Edit, Delete and Report on a %s decision", async (origin) => {
+      await open("writer", reviewed({ origin }));
+      expect(screen.queryByRole("button", { name: "Edit and confirm…" })).toBeNull();
+      expect(screen.getAllByRole("button", { name: "Edit" }).length).toBeGreaterThan(0);
+      expect(screen.getAllByRole("button", { name: "Delete" }).length).toBeGreaterThan(0);
+      expect(within(await menu()).getByRole("menuitem", { name: "Report a problem…" })).toBeInTheDocument();
+    });
+
+    it("says who marked a rejected decision wrong, or that no reviewer is recorded", async () => {
+      const marked = {
+        state: "unconfirmed" as const,
+        by: [],
+        process_checked: false,
+        stale_review: false,
+        needs_evidence: false,
+        marked_wrong: { actor: "human:ben@acme.com", at: "2026-11-04T10:00:00Z" },
+      };
+      await open("writer", reviewed({ origin: "meeting", status: "rejected", confirmation: marked }));
+      expect(screen.getByText("Marked wrong", { selector: "*" })).toBeInTheDocument();
+      const about = screen.getByRole("button", { name: "About marked wrong" });
+      await userEvent.hover(about);
+      const tip = await screen.findByRole("tooltip");
+      expect(tip).toHaveTextContent("marked this decision wrong on Nov 4, 2026, 10:00 UTC.");
+      expect(tip).toHaveTextContent("won't be mined again from this quote");
+      cleanup();
+      await open(
+        "writer",
+        reviewed({
+          origin: "recorded",
+          status: "rejected",
+          confirmation: { ...marked, marked_wrong: null },
+        }),
+      );
+      await userEvent.hover(screen.getByRole("button", { name: "About rejected" }));
+      expect(await screen.findByRole("tooltip")).toHaveTextContent(
+        "rejected without a review, so no reviewer is recorded",
+      );
+      cleanup();
+      await open("writer", { ...LIVE, status: "rejected" });
+      await userEvent.hover(screen.getByRole("button", { name: "About rejected" }));
+      expect(await screen.findByRole("tooltip")).toHaveTextContent("The write-time LLM judge rejected this candidate");
+    });
+
+    it("says a rejected decision's reviews went unread instead of naming no reviewer", async () => {
+      const unread = {
+        state: "unconfirmed" as const,
+        by: [],
+        process_checked: false,
+        stale_review: false,
+        needs_evidence: false,
+        marked_wrong: null,
+      };
+      await open(
+        "writer",
+        reviewed({
+          origin: "meeting",
+          status: "rejected",
+          confirmation: unread,
+          degraded: ["decision_trust: review_records_unread (TimeoutError)"],
+        }),
+      );
+      expect(screen.getByText("Rejected", { selector: "*" })).toBeInTheDocument();
+      await userEvent.hover(screen.getByRole("button", { name: "About rejected" }));
+      const tip = await screen.findByRole("tooltip");
+      expect(tip).toHaveTextContent(REVIEWS_UNREAD_LINE);
+      expect(tip).not.toHaveTextContent("no reviewer is recorded");
+    });
+  });
+
+  it("offers Still true on an out-of-date decision only where Confirm is not offered", async () => {
+    const outOfDate: MemoryDetail = {
+      ...LIVE,
+      memory_type: "decision",
+      origin: "meeting",
+      content_sha256: "abc",
+      events: [
+        {
+          ref: "#4127",
+          kind: "pr",
+          state: "merged",
+          at: "2026-12-09T15:00:00Z",
+          cue: "waiting",
+          marks: true,
+        },
+      ],
+      review_actions: ["confirm"],
+      review_refusals: {},
+      review_refusal_text: {},
+    };
+    await open("writer", outOfDate);
+    const events = screen.getByRole("region", { name: "Out of date" });
+    expect(within(events).queryByRole("button", { name: "Still true" })).toBeNull();
+    cleanup();
+    await open("writer", { ...outOfDate, review_actions: ["withdraw"] });
+    const again = screen.getByRole("region", { name: "Out of date" });
+    expect(within(again).getByRole("button", { name: "Still true" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Withdraw my confirmation" })).toBeInTheDocument();
+  });
+
+  it("reads the memory again when a verify is refused because the content changed", async () => {
+    const refused = new ApiError({
+      status: 409,
+      code: "PRECONDITION_FAILED",
+      detail: { current_sha256: "def" },
+    });
+    vi.mocked(api.verifyMemory).mockRejectedValueOnce(refused);
+    await open("writer", { ...LIVE, content_sha256: "abc" });
+    vi.mocked(api.getMemory).mockResolvedValue({
+      ...LIVE,
+      value: "oat milk, one sugar",
+      content_sha256: "ghi",
+    });
+    await userEvent.click(within(await menu()).getByRole("menuitem", { name: "Verify" }));
+    await waitFor(() =>
+      expect(toastWithId).toHaveBeenCalledWith(
+        "This memory changed since it was opened. Check the current content, then try again.",
+        "info",
+        refused,
+      ),
+    );
+    expect(await screen.findByText("oat milk, one sugar")).toBeInTheDocument();
+    expect(toastError).not.toHaveBeenCalled();
+    // The next try attests the text now shown, never the hash the refusal returned unread.
+    vi.mocked(api.verifyMemory).mockResolvedValueOnce({
+      found: true,
+      changed: true,
+      verified_by: "human:o@example.com",
+      verified_at: "2026-09-18T10:00:00Z",
+      verification: "human",
+      content_sha256: "ghi",
+    });
+    await userEvent.click(within(await menu()).getByRole("menuitem", { name: "Verify" }));
+    await waitFor(() =>
+      expect(api.verifyMemory).toHaveBeenLastCalledWith(row, "coffee_pref", {
+        revoke: false,
+        ifMatchSha256: "ghi",
+      }),
+    );
+    await waitFor(() => expect(toast).toHaveBeenCalledWith("Verified as human:o@example.com", "ok"));
+    expect(toastError).not.toHaveBeenCalled();
+    cleanup();
+
+    const down = new ApiError({ status: 503, code: "ADMISSION_CONTENDED" });
+    vi.mocked(api.verifyMemory).mockRejectedValueOnce(down);
+    await open("writer", { ...LIVE, content_sha256: "abc" });
+    await userEvent.click(within(await menu()).getByRole("menuitem", { name: "Verify" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Verify failed", down));
+  });
+
+  it("says a memory is gone when the verify finds no row", async () => {
+    vi.mocked(api.verifyMemory).mockResolvedValueOnce({
+      found: false,
+      changed: false,
+      verified_by: "",
+      verified_at: null,
+      verification: "none",
+      content_sha256: "",
+    });
+    await open("writer", { ...LIVE, content_sha256: "abc" });
+    vi.mocked(api.getMemory).mockResolvedValue({ ...LIVE, found: false });
+    await userEvent.click(within(await menu()).getByRole("menuitem", { name: "Verify" }));
+    await waitFor(() => expect(toast).toHaveBeenCalledWith("This memory is no longer live", "info"));
+    expect(await screen.findByText("Memory not found. It may have been deleted.")).toBeInTheDocument();
+    expect(toast).not.toHaveBeenCalledWith(expect.stringContaining("Verified as"), "ok");
   });
 
   it("says why a share was refused", async () => {
@@ -606,7 +949,9 @@ describe("MemoryInspector lifecycle actions", () => {
     await userEvent.click(within(await menu()).getByRole("menuitem", { name: "Stop sharing" }));
     await waitFor(() => expect(lc.unshareMemory).toHaveBeenCalledWith(identity, "coffee_pref"));
     expect(confirmAction).toHaveBeenCalledTimes(2);
-    expect(vi.mocked(confirmAction).mock.calls[1][0]).toMatchObject({ title: "Stop sharing coffee_pref in team?" });
+    expect(vi.mocked(confirmAction).mock.calls[1][0]).toMatchObject({
+      title: "Stop sharing coffee_pref in team?",
+    });
   });
 
   it("shares nothing when the confirmation is declined", async () => {
@@ -618,7 +963,14 @@ describe("MemoryInspector lifecycle actions", () => {
   });
 
   it("reads the evidence of the memory it moved to, under that memory's own identity", async () => {
-    const other = { ...LIVE, memory_id: "m-other", value: "black", agent: "cursor", user_id: "bob", session_id: "s9" };
+    const other = {
+      ...LIVE,
+      memory_id: "m-other",
+      value: "black",
+      agent: "cursor",
+      user_id: "bob",
+      session_id: "s9",
+    };
     vi.mocked(api.getMemory).mockImplementation(async (_id, key) => (key === "coffee_pref" ? LIVE : other));
     useStore.setState({ authed: true, whoami: person, myNamespaces: [grant("viewer")], identity });
     const { rerender } = render(
@@ -648,67 +1000,108 @@ describe("MemoryInspector lifecycle actions", () => {
     expect(screen.getByText("mentions from")).toBeInTheDocument();
   });
 
-  it("redacts a past version by its exact version and the reason, for an admin", async () => {
-    const v = (version_text: string, value: string) => ({
-      memory_id: "m1",
-      version: Number(version_text),
-      version_text,
-      value,
-      created_at: "2026-09-18T09:00:00Z",
-      written_at: "2026-09-18T09:00:00Z",
-      confidence: 0.8,
-      pinned: false,
-    });
-    vi.mocked(api.memoryHistory).mockResolvedValue({
-      rows: [v("1790000000000000002", "oat milk"), v("1790000000000000001", "card 4111 1111")],
-    } as never);
+  /** Two versions of one memory: the current one and an older one that holds a card number. */
+  const version = (version_text: string, value: string, written_at: string) => ({
+    memory_id: "m1",
+    version: Number(version_text),
+    version_text,
+    value,
+    created_at: "2026-09-18T09:00:00Z",
+    written_at,
+    confidence: 0.8,
+    pinned: false,
+  });
+  const CARD_WRITTEN = "2026-09-18T09:00:00Z";
+  const CARD_VERSIONS = [
+    version("1790000000000000002", "oat milk", "2026-09-19T09:00:00Z"),
+    version("1790000000000000001", "card 4111 1111", CARD_WRITTEN),
+  ];
+  /** The older version as a sentence names it: its recorded time, in the runner's zone. */
+  const CARD_PHRASE = versionPhrase(versionLabel({ written_at: CARD_WRITTEN }, false));
+  const REDACT = "Redact this version";
+
+  /** The redact confirmation of the older version, opened by an admin. */
+  async function openRedact(): Promise<HTMLElement> {
+    vi.mocked(api.memoryHistory).mockResolvedValue({ rows: CARD_VERSIONS } as never);
     await open("admin");
     await userEvent.click(screen.getByRole("button", { name: /History/ }));
     await userEvent.click(await screen.findByText(/card 4111/));
-    await userEvent.click(await screen.findByRole("button", { name: "Redact v1" }));
-    const dialog = await screen.findByRole("dialog", { name: "Redact v1" });
+    await userEvent.click(await screen.findByRole("button", { name: REDACT }));
+    return screen.findByRole("dialog", { name: REDACT });
+  }
+  async function confirmRedact(dialog: HTMLElement) {
     await userEvent.type(within(dialog).getByLabelText("Reason"), "card number");
     await userEvent.click(within(dialog).getByRole("button", { name: "Redact" }));
+  }
+
+  it("redacts a past version by its exact version and the reason, for an admin", async () => {
+    const dialog = await openRedact();
+    await confirmRedact(dialog);
     await waitFor(() =>
       expect(lc.redactMemoryVersion).toHaveBeenCalledWith("dev", "m1", "1790000000000000001", "card number"),
     );
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Redact v1" })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: REDACT })).toBeNull());
+  });
+
+  it("the confirmation says what is removed with the version", async () => {
+    const dialog = await openRedact();
+    expect(dialog).toHaveTextContent(
+      `The value of ${CARD_PHRASE} of coffee_pref is scrubbed for good; the version and its audit row stay. ` +
+        "Decision records and cached answers made from this version are removed with it.",
+    );
+    expect(await axeViolations(dialog)).toEqual([]);
+    expect(lc.redactMemoryVersion).not.toHaveBeenCalled();
+  });
+
+  it("the redact toast names what went with the version", async () => {
+    vi.mocked(lc.redactMemoryVersion).mockResolvedValueOnce({
+      redacted: true,
+      refused_head: false,
+      records_deleted: 2,
+      cache_rows_deleted: 0,
+      precedent_rows_deleted: 1,
+    });
+    await confirmRedact(await openRedact());
+    await waitFor(() =>
+      expect(toast).toHaveBeenCalledWith(
+        `Redacted ${CARD_PHRASE}. Also removed: 2 decision records, 1 precedent.`,
+        "ok",
+      ),
+    );
+  });
+
+  it("the redact toast is one sentence when nothing else was removed", async () => {
+    // An answer with no counts, as a server that counts none gives.
+    await confirmRedact(await openRedact());
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(`Redacted ${CARD_PHRASE}.`, "ok"));
   });
 
   it("keeps the redact dialog open with the reason when the version is live", async () => {
-    vi.mocked(lc.redactMemoryVersion).mockResolvedValueOnce({ redacted: false, refused_head: true });
-    vi.mocked(api.memoryHistory).mockResolvedValue({
-      rows: [
-        {
-          memory_id: "m1",
-          version: 2,
-          version_text: "2",
-          value: "oat milk",
-          created_at: "2026-09-18T09:00:00Z",
-          written_at: "2026-09-18T09:00:00Z",
-          confidence: 0.8,
-          pinned: false,
-        },
-        {
-          memory_id: "m1",
-          version: 1,
-          version_text: "1",
-          value: "card 4111 1111",
-          created_at: "2026-09-18T09:00:00Z",
-          written_at: "2026-09-18T09:00:00Z",
-          confidence: 0.8,
-          pinned: false,
-        },
-      ],
-    } as never);
-    await open("admin");
-    await userEvent.click(screen.getByRole("button", { name: /History/ }));
-    await userEvent.click(await screen.findByText(/card 4111/));
-    await userEvent.click(await screen.findByRole("button", { name: "Redact v1" }));
-    const dialog = await screen.findByRole("dialog", { name: "Redact v1" });
-    await userEvent.type(within(dialog).getByLabelText("Reason"), "card number");
-    await userEvent.click(within(dialog).getByRole("button", { name: "Redact" }));
-    expect(await within(dialog).findByRole("alert")).toHaveTextContent("live version");
+    vi.mocked(lc.redactMemoryVersion).mockResolvedValueOnce({
+      redacted: false,
+      refused_head: true,
+    });
+    const dialog = await openRedact();
+    await confirmRedact(dialog);
+    const alert = await within(dialog).findByRole("alert");
+    expect(alert).toHaveTextContent("live version");
+    expect(alert).toHaveTextContent(/Nothing was redacted\.$/);
+  });
+
+  it("a version that is no longer recorded keeps the dialog open", async () => {
+    // The same answer for a version that is gone and for a caller without admin on its
+    // namespace: the sentence confirms neither.
+    vi.mocked(lc.redactMemoryVersion).mockResolvedValueOnce({
+      redacted: false,
+      refused_head: false,
+    });
+    const dialog = await openRedact();
+    await confirmRedact(dialog);
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "This version is no longer recorded. Nothing was redacted.",
+    );
+    expect(within(dialog).getByLabelText("Reason")).toHaveValue("card number");
+    expect(toast).not.toHaveBeenCalled();
   });
 
   it("records a writer's verdict on the memory", async () => {
@@ -724,6 +1117,177 @@ describe("MemoryInspector lifecycle actions", () => {
     const reads = vi.mocked(api.getMemory).mock.calls.length;
     await userEvent.click(within(await menu()).getByRole("menuitem", { name: "This misled" }));
     await waitFor(() => expect(vi.mocked(api.getMemory).mock.calls.length).toBe(reads + 1));
-    expect(vi.mocked(api.getMemory).mock.calls.at(-1)?.[2]).toEqual({ include_recall_breakdown: true });
+    expect(vi.mocked(api.getMemory).mock.calls.at(-1)?.[2]).toEqual({
+      include_recall_breakdown: true,
+    });
+  });
+});
+
+describe("MemoryInspector edit held by a required suite", () => {
+  const SHA = "3c".repeat(32);
+  // What `memory.set` answers for text a required suite holds no satisfied checks for.
+  const held = () =>
+    new ApiError({
+      status: 409,
+      code: "CHECKS_REQUIRED",
+      message: `'coffee_pref' is held by required regression suite 'coffee-facts' (revision 2, failed).`,
+      detail: {
+        held: [
+          {
+            memory_key: "coffee_pref",
+            suite: "coffee-facts",
+            revision: 2,
+            state: "failed",
+            passed: 3,
+            failed: 2,
+            unavailable: 0,
+            content_sha256: SHA,
+          },
+        ],
+        held_total: 1,
+      },
+    });
+
+  // Opens Edit, types `text` over the value and saves.
+  async function saveEdit(text: string) {
+    await userEvent.click(screen.getByRole("button", { name: "Edit" }));
+    const field = await screen.findByLabelText("Memory value");
+    await userEvent.clear(field);
+    await userEvent.type(field, text);
+    await userEvent.click(screen.getByRole("button", { name: "Save new version" }));
+    return field;
+  }
+
+  it("an edit a suite holds keeps the text and shows the suite, the state and the hash", async () => {
+    vi.mocked(api.setMemory).mockRejectedValueOnce(held());
+    await open("writer");
+    const field = await saveEdit("oat milk, one sugar");
+    const notice = await screen.findByRole("alert");
+    expect(notice).toHaveTextContent("Held by a required regression suite");
+    expect(notice).toHaveTextContent("coffee_pref");
+    expect(notice).toHaveTextContent("Suite coffee-facts, revision 2");
+    expect(notice).toHaveTextContent("2 failed");
+    expect(notice).toHaveTextContent(SHA);
+    expect(within(notice).getByRole("button", { name: "Copy hash" })).toBeInTheDocument();
+    // A writer is told who acts, and is offered no page it cannot read.
+    expect(notice).toHaveTextContent(
+      "An administrator of the namespace records passing results for this hash. Then save again.",
+    );
+    expect(within(notice).queryByRole("link")).toBeNull();
+    // The cases are an administrator's read: a writer gets no button for them.
+    expect(screen.queryByRole("button", { name: /^Show the cases/ })).toBeNull();
+    // The editor is still open on the typed text, with the notice between it and its buttons.
+    expect(field).toHaveValue("oat milk, one sugar");
+    const save = screen.getByRole("button", { name: "Save new version" });
+    expect(field.compareDocumentPosition(notice) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(notice.compareDocumentPosition(save) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    // The notice stands in for the toast.
+    expect(toastError).not.toHaveBeenCalled();
+    expect(toast).not.toHaveBeenCalled();
+    expect(notice.parentElement && (await axeViolations(notice.parentElement))).toEqual([]);
+  });
+
+  it("offers an administrator the suite's page", async () => {
+    vi.mocked(api.setMemory).mockRejectedValueOnce(held());
+    await open("admin");
+    await saveEdit("oat milk, one sugar");
+    const notice = await screen.findByRole("alert");
+    expect(notice).toHaveTextContent("Record passing results for this hash from a runner");
+    expect(within(notice).getByRole("link", { name: "Open suite coffee-facts" })).toBeInTheDocument();
+    // The cases of the held text open under the notice, read for the key and the hash the
+    // refusal named, and not before they are asked for.
+    const cases = screen.getByRole("button", { name: "Show the cases of coffee-facts" });
+    expect(notice).not.toContainElement(cases);
+    expect(readSuiteResults).not.toHaveBeenCalled();
+    await userEvent.click(cases);
+    expect(await screen.findByText("No regression suite covers this key.")).toBeInTheDocument();
+    const [scope, target, hash] = vi.mocked(readSuiteResults).mock.calls[0];
+    expect(scope).toMatchObject({ org: "dev", namespace: "team" });
+    expect([target, hash]).toEqual([{ memoryKey: "coffee_pref" }, SHA]);
+    cleanup();
+
+    // A memory read in another namespace than the page's: the Regression suites page would
+    // open on the page's namespace, so the notice offers no link to it.
+    vi.mocked(api.setMemory).mockRejectedValueOnce(held());
+    useStore.setState({ authed: true, whoami: person, myNamespaces: [grant("admin")] });
+    useStore.setState({ identity: { ...identity, namespace: "elsewhere" } });
+    render(<MemoryInspector identity={identity} memoryKey="coffee_pref" onClose={() => {}} onChanged={() => {}} />);
+    await screen.findByText("oat milk, no sugar");
+    await saveEdit("oat milk, one sugar");
+    expect(within(await screen.findByRole("alert")).queryByRole("link")).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Show the cases/ })).toBeNull();
+  });
+
+  it("the notice stays until the form closes", async () => {
+    vi.mocked(api.setMemory).mockRejectedValueOnce(held());
+    await open("writer");
+    const field = await saveEdit("oat milk, one sugar");
+    await screen.findByRole("alert");
+    // Typing keeps it: the hash on screen is the one to hand over.
+    await userEvent.type(field, " please");
+    expect(screen.getByRole("alert")).toHaveTextContent(SHA);
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Edit" }));
+    await screen.findByRole("button", { name: "Save new version" });
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("a save that fails otherwise after a hold clears the notice and toasts", async () => {
+    vi.mocked(api.setMemory).mockRejectedValueOnce(held()).mockRejectedValueOnce(new Error("network down"));
+    await open("writer");
+    const field = await saveEdit("oat milk, one sugar");
+    await screen.findByRole("alert");
+    await userEvent.click(screen.getByRole("button", { name: "Save new version" }));
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith("Save failed", expect.objectContaining({ message: "network down" })),
+    );
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(field).toHaveValue("oat milk, one sugar");
+  });
+
+  it("a held edit is dropped when the drawer moves to another key", async () => {
+    vi.mocked(api.setMemory).mockRejectedValueOnce(held());
+    const other = { ...LIVE, memory_id: "m-other", value: "black" };
+    vi.mocked(api.getMemory).mockImplementation(async (_id, key) => (key === "morning_routine" ? other : LIVE));
+    useStore.setState({ authed: true, whoami: person, myNamespaces: [grant("writer")], identity });
+    const drawer = (key: string) => (
+      <MemoryInspector identity={identity} memoryKey={key} onClose={() => {}} onChanged={() => {}} />
+    );
+    const view = render(drawer("coffee_pref"));
+    await screen.findByText("oat milk, no sugar");
+    await saveEdit("oat milk, one sugar");
+    await screen.findByRole("alert");
+    view.rerender(drawer("morning_routine"));
+    await screen.findByText("black");
+    expect(screen.queryByRole("alert")).toBeNull();
+    // The next key's editor opens with no notice of the key left.
+    let refuse: (e: Error) => void = () => {};
+    vi.mocked(api.setMemory).mockImplementationOnce(() => new Promise((_resolve, reject) => (refuse = reject)));
+    await saveEdit("black, no sugar");
+    expect(screen.queryByRole("alert")).toBeNull();
+    // A hold that answers after its form closed has no form to stand beside: it is toasted.
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await act(async () => refuse(held()));
+    expect(toastError).toHaveBeenCalledWith("Save failed", expect.objectContaining({ code: "CHECKS_REQUIRED" }));
+    await userEvent.click(screen.getByRole("button", { name: "Edit" }));
+    await screen.findByRole("button", { name: "Save new version" });
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("a hold that answers after the drawer closed is toasted", async () => {
+    let refuse: (e: Error) => void = () => {};
+    vi.mocked(api.setMemory).mockImplementationOnce(() => new Promise((_resolve, reject) => (refuse = reject)));
+    vi.mocked(api.getMemory).mockResolvedValue(LIVE);
+    useStore.setState({ authed: true, whoami: person, myNamespaces: [grant("writer")], identity });
+    const view = render(
+      <MemoryInspector identity={identity} memoryKey="coffee_pref" onClose={() => {}} onChanged={() => {}} />,
+    );
+    await screen.findByText("oat milk, no sugar");
+    await saveEdit("oat milk, one sugar");
+    // Closed with the editor open: no drawer is left to draw a notice in.
+    view.unmount();
+    await act(async () => refuse(held()));
+    expect(toastError).toHaveBeenCalledWith("Save failed", expect.objectContaining({ code: "CHECKS_REQUIRED" }));
   });
 });

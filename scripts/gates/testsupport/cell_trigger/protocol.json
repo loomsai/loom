@@ -63,7 +63,9 @@
     "locked_by",
     "locked_at",
     "on_expire",
-    "expire_reason"
+    "expire_reason",
+    "capture_origin",
+    "capture_sha256"
   ],
   "memory_types": {
     "org": "string",
@@ -95,6 +97,8 @@
     "locked_by": "string",
     "on_expire": "string",
     "expire_reason": "string",
+    "capture_origin": "string",
+    "capture_sha256": "string",
     "tombstoned_at": "nullable_utc_second",
     "created_at": "utc_second",
     "expires_at": "nullable_utc_second",
@@ -225,6 +229,7 @@
     "read_user_id",
     "traffic_class",
     "consumer",
+    "saves_to",
     "token_path"
   ],
   "page_rows": 100,

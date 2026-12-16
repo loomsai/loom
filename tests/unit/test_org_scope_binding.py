@@ -16,7 +16,7 @@ import pytest
 
 from server.auth import context
 from server.auth.jwt import AuthInfo
-from server.core.naming import not_mirror_sql
+from server.core.naming import not_reserved_sql
 from server.operations.base import Role
 
 
@@ -48,7 +48,7 @@ def _scope(org_of_token: str, role: Role, org: str, namespaces: tuple[str, ...] 
 
 
 # Every org-wide view leaves out the mirrors.
-_NO_MIRROR = f" AND {not_mirror_sql()}"
+_NO_MIRROR = f" AND {not_reserved_sql()}"
 # An org admin's view leaves out the collections its grants do not reach.
 _UNREAD_COLLECTIONS = (
     " AND (NOT startsWith(namespace, {col_prefix:String})"

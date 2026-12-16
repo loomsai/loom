@@ -6,6 +6,7 @@ import json
 import logging
 import time
 
+from server.core import org_registry
 from server.core.ch import set_query_tag
 from server.knowledge.app.source_push import renew_drive, require_ready
 from server.knowledge.store.source_push import drive_page
@@ -25,7 +26,9 @@ async def run_pass() -> dict[str, int]:
         after = ["", "", ""]
     if not isinstance(after, list) or len(after) != 3 or not all(isinstance(s, str) for s in after):
         after = ["", "", ""]
-    rows = await drive_page((after[0], after[1], after[2]))
+    # A channel of an org that is not active on this cell is not renewed: an outward call.
+    refused = await org_registry.work_refused()
+    rows = [] if refused is None else await drive_page((after[0], after[1], after[2]))
     result = {"items_planned": len(rows), "items_done": 0, "failed": 0}
     # Leave one provider attempt and cleanup/status time before the supervisor cancels.
     deadline = (
@@ -39,6 +42,9 @@ async def run_pass() -> dict[str, int]:
             pass_context.check_stop()
             if time.monotonic() >= deadline:
                 break
+            if not org_registry.takes_work(reg.org, refused):
+                pass_context.set_cursor(json.dumps([reg.org, reg.namespace, reg.source_id]))
+                continue
             try:
                 await renew_drive(reg)
                 result["items_done"] += 1

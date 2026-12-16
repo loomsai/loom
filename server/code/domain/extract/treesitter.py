@@ -141,6 +141,11 @@ class Symbol:
     start_line: int  # 1-indexed, inclusive
     end_line: int
     doc_comment: str = ""
+    # The rows of the source the doc stands on, when the parser reports them: a Python
+    # docstring sits inside the symbol's own span, a comment run above it. (0, 0) when
+    # the lane does not say, and then a probe takes the doc off only where the chunk
+    # writes it ahead of the declaration. Not part of the id.
+    doc_span: tuple[int, int] = (0, 0)
     # False only for body-less declarations we index (pure-virtual methods).
     has_body: bool = True
     # The one named type a function returns — its annotation,
@@ -290,6 +295,10 @@ def _doc_comment(node: Any, source: bytes) -> str:
 _INCLUDE_RE = re.compile(r'#\s*include\s*[<"]([^>"]+)[>"]')
 
 
+# The C++ specifiers that define a class type with a body of members.
+_CLASS_SPECIFIERS = frozenset({"class_specifier", "struct_specifier", "union_specifier"})
+
+
 def parse_cpp(path: str, source: bytes) -> ParsedFile:
     """Parse one C++ file: symbols with qualified names, includes, inherits."""
     parser = _cpp_parser()
@@ -298,7 +307,55 @@ def parse_cpp(path: str, source: bytes) -> ParsedFile:
 
     pf.includes = _INCLUDE_RE.findall(source.decode("utf-8", "replace"))
 
-    def walk(node: Any, scope: tuple[str, ...]) -> None:
+    def walk_class(
+        child: Any, scope: tuple[str, ...], namespace: tuple[str, ...], outer: Any = None
+    ) -> None:
+        # `outer`: the declaration a class defined in it is the type of, whose doc comment
+        # is the class's
+        t = child.type
+        name_node = child.child_by_field_name("name")
+        body = child.child_by_field_name("body")
+        # Body-less = forward declaration (`class Field;`). NEVER
+        # index it: it shares the RMT key with the real definition
+        # (same qualified_name, empty signature), so whichever row
+        # lands last would clobber the other — a forward decl in an
+        # unrelated header would hide the real class.
+        if name_node is not None and body is not None:
+            cls_name = node_text(name_node, source)
+            qname = "::".join(scope + (cls_name,))
+            # a union is a struct row, as Thrift's is: a scope of members no claim is
+            # read for
+            kind = "class" if t == "class_specifier" else "struct"
+            pf.symbols.append(
+                Symbol(
+                    qualified_name=qname,
+                    name=cls_name.split("::")[-1],
+                    kind=kind,
+                    signature="",
+                    path=path,
+                    start_line=child.start_point[0] + 1,
+                    end_line=child.end_point[0] + 1,
+                    doc_comment=_doc_comment(outer or child, source),
+                )
+            )
+            bases = next(
+                (c for c in child.named_children if c.type == "base_class_clause"),
+                None,
+            )
+            if bases is not None:
+                for b in bases.named_children:
+                    if b.type in {
+                        "type_identifier", "qualified_identifier", "template_type",
+                    }:
+                        base = node_text(b, source)
+                        base = re.sub(r"<.*", "", base).strip()
+                        if base:
+                            pf.inherits.append((qname, base))
+            walk(body, scope + (cls_name,), namespace)
+
+    def walk(node: Any, scope: tuple[str, ...], namespace: tuple[str, ...]) -> None:
+        # `namespace`: the innermost namespace around `scope`, which a friend defined in a
+        # class body is a function of
         for child in node.named_children:
             t = child.type
             if t == "namespace_definition":
@@ -306,47 +363,28 @@ def parse_cpp(path: str, source: bytes) -> ParsedFile:
                 ns = node_text(name_node, source) if name_node is not None else ""
                 body = child.child_by_field_name("body")
                 if body is not None:
-                    walk(body, scope + tuple(ns.split("::")) if ns else scope)
+                    inner = scope + tuple(ns.split("::")) if ns else scope
+                    walk(body, inner, inner)
                 continue
-            if t in {"class_specifier", "struct_specifier"}:
-                name_node = child.child_by_field_name("name")
-                body = child.child_by_field_name("body")
-                # Body-less = forward declaration (`class Field;`). NEVER
-                # index it: it shares the RMT key with the real definition
-                # (same qualified_name, empty signature), so whichever row
-                # lands last would clobber the other — a forward decl in an
-                # unrelated header would hide the real class.
-                if name_node is not None and body is not None:
-                    cls_name = node_text(name_node, source)
-                    qname = "::".join(scope + (cls_name,))
-                    kind = "class" if t == "class_specifier" else "struct"
-                    pf.symbols.append(
-                        Symbol(
-                            qualified_name=qname,
-                            name=cls_name.split("::")[-1],
-                            kind=kind,
-                            signature="",
-                            path=path,
-                            start_line=child.start_point[0] + 1,
-                            end_line=child.end_point[0] + 1,
-                            doc_comment=_doc_comment(child, source),
-                        )
-                    )
-                    bases = next(
-                        (c for c in child.named_children if c.type == "base_class_clause"),
-                        None,
-                    )
-                    if bases is not None:
-                        for b in bases.named_children:
-                            if b.type in {
-                                "type_identifier", "qualified_identifier", "template_type",
-                            }:
-                                base = node_text(b, source)
-                                base = re.sub(r"<.*", "", base).strip()
-                                if base:
-                                    pf.inherits.append((qname, base))
-                    if body is not None:
-                        walk(body, scope + (cls_name,))
+            if t == "friend_declaration":
+                # a friend defined in the class body (`friend bool operator==(...) { }`)
+                # is a function of the namespace, not a member: its lines are no class's
+                walk(child, namespace, namespace)
+                continue
+            if t in {"field_declaration", "declaration", "type_definition"}:
+                # A class or struct defined in a member, a variable declaration or a
+                # typedef (`struct Options { ... };` in a class body, `struct S { ... } s;`)
+                # is the declaration's type: its body holds members and methods of its own.
+                type_node = child.child_by_field_name("type")
+                if (
+                    type_node is not None
+                    and type_node.type in _CLASS_SPECIFIERS
+                    and type_node.child_by_field_name("body") is not None
+                ):
+                    walk_class(type_node, scope, namespace, child)
+                    continue
+            if t in _CLASS_SPECIFIERS:
+                walk_class(child, scope, namespace)
                 continue
             if t == "enum_specifier":
                 name_node = child.child_by_field_name("name")
@@ -432,15 +470,16 @@ def parse_cpp(path: str, source: bytes) -> ParsedFile:
                             )
                 continue
             if t == "template_declaration":
-                walk(child, scope)
+                walk(child, scope, namespace)
                 continue
             if t in {
                 "linkage_specification", "declaration_list",
-                "preproc_ifdef", "preproc_if", "preproc_else",
+                "preproc_ifdef", "preproc_if", "preproc_else", "preproc_elif",
+                "preproc_elifdef",
             }:
-                walk(child, scope)
+                walk(child, scope, namespace)
                 continue
         return
 
-    walk(tree.root_node, ())
+    walk(tree.root_node, (), ())
     return pf

@@ -29,14 +29,15 @@ export function RunGrade({
     setBusy(true);
     try {
       const r = await gradeRun(identity, run.run_id, g, reason.trim(), grader);
-      // Under an owner's auto policy any grade, an unchanged one too, may accept or reject proposals.
+      // Under an owner's `auto` policy any grade, an unchanged one too, rejects the proposals
+      // whose failed graded runs reached `reject_after_fails`. No grade accepts a proposal.
       const n = r.proposals_decided.length;
-      const decided = n ? `, ${n} proposal${n === 1 ? "" : "s"} decided` : "";
+      const rejected = n ? `, ${n} proposal${n === 1 ? "" : "s"} rejected` : "";
       if (r.skipped_active) toast("The run is still active; it can be graded once it ends.", "info");
-      else if (r.unchanged) toast(`Already graded as ${VERDICT[g]}${decided}`, "info");
+      else if (r.unchanged) toast(`Already graded as ${VERDICT[g]}${rejected}`, "info");
       else {
         setCurrent({ grade: g, source: grader, reason: reason.trim() });
-        toast(`Graded: ${VERDICT[g]}${decided}`, "ok");
+        toast(`Graded: ${VERDICT[g]}${rejected}`, "ok");
       }
     } catch (e) {
       toastError("Grade failed", e);

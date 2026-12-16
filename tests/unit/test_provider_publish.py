@@ -5,7 +5,7 @@ from uuid import uuid4
 
 import pytest
 
-from server.insights.store.provider_publish import publish_prepared_table
+from server.insights.store.provider_publish import publication_started, publish_prepared_table
 from server.insights.store.provider_staging import StagingNames
 
 
@@ -70,4 +70,18 @@ async def test_missing_identity_evidence_is_not_permission_to_publish(publicatio
     client.query_all.return_value = []
     with pytest.raises(ValueError, match="durable plan"):
         await publish_prepared_table(names, old, new, ch=client)
+    client.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_publication_counts_as_started_from_the_first_rename(publication):
+    names, old, new, client, before, between, after = publication
+    started = []
+    for tables in (before, between, after):
+        client.query_all.side_effect = [tables]
+        started.append(await publication_started(names, old, new, ch=client))
+    assert started == [False, True, True]
+    client.query_all.side_effect = [[{"name": names.table, "uuid": uuid4()}]]
+    with pytest.raises(ValueError):
+        await publication_started(names, old, new, ch=client)
     client.execute.assert_not_awaited()

@@ -72,6 +72,7 @@ def _namespace(ch_client: Any, org: str, ns: str) -> None:
     )
 
 
+@pytest.mark.lite_zero_server_uuid
 def test_a_bot_signs_in_with_its_key_and_is_cut_off_when_disabled(
     base: str, ch_client: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

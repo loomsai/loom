@@ -231,17 +231,32 @@ def test_paid_runner_remains_main_only_with_finite_cumulative_default() -> None:
     root = Path(__file__).resolve().parents[2]
     workflow = yaml.load((root / ".github/workflows/i18n.yml").read_text(), Loader=yaml.BaseLoader)
     assert "pull_request" not in workflow["on"]
-    assert workflow["on"]["workflow_run"]["branches"] == ["i18n/update"]
+    assert set(workflow["on"]) == {"push", "schedule", "workflow_dispatch"}
+    assert workflow["on"]["schedule"] == [{"cron": "37 */6 * * *"}, {"cron": "11,26,41,56 * * * *"}]
+    assert workflow["concurrency"]["group"] == "${{ github.workflow }}"
+    assert workflow["concurrency"]["cancel-in-progress"] == "false"
+    assert workflow["concurrency"]["queue"] == "max"
     update = workflow["jobs"]["update"]
     assert update["env"]["LOOM_I18N_BATCH_LANGUAGES"] == "${{ inputs.languages }}"
     assert "github.ref == 'refs/heads/main'" in update["if"]
+    # Unset runner labels skip the updater, as they skip the finalizer.
+    assert "vars.LOOM_I18N_RUNNER != ''" in update["if"]
     assert update["environment"] == "i18n"
-    assert "workflow_run" not in update["if"]
-    assert workflow["jobs"]["finalize"]["runs-on"] == "ubuntu-latest"
-    assert "environment" not in workflow["jobs"]["finalize"]
-    assert workflow["jobs"]["finalize"]["steps"][0]["with"]["ref"] == "main"
+    assert update["needs"] == "finalize"
+    assert "!cancelled()" in update["if"]
+    finalize = workflow["jobs"]["finalize"]
+    assert "github.event.schedule == '37 */6 * * *'" in update["if"]
+    assert finalize["if"] == (
+        "github.ref == 'refs/heads/main' && github.event_name == 'schedule' && vars.LOOM_I18N_RUNNER != ''"
+    )
+    assert finalize["runs-on"] == "ubuntu-latest"
+    assert finalize["timeout-minutes"] == "20"
+    assert "environment" not in finalize
+    assert finalize["steps"][0]["with"]["ref"] == "main"
     steps = update["steps"]
-    assert steps[0]["with"]["ref"] == "${{ github.sha }}"
+    assert steps[0]["with"]["ref"] == "main"
+    assert steps[0]["with"]["persist-credentials"] == "false"
+    assert all("GITHUB_PATH" not in step.get("run", "") for step in steps)
     paid = next(step for step in steps if step.get("id") == "translate")
     assert paid["env"]["LOOM_I18N_TOTAL_USD"] == "${{ vars.LOOM_I18N_TOTAL_USD || '0' }}"
 
@@ -330,6 +345,132 @@ def test_finalizer_requires_nonempty_successful_checks(checks: list[dict[str, An
     assert not a.checks_succeeded(checks)
 
 
+@pytest.mark.parametrize(("conclusion", "dispatches"), [("failure", True), ("success", False)])
+def test_finalizer_retries_unsubmitted_indexnow_after_translation_merge(
+    monkeypatch: pytest.MonkeyPatch,
+    conclusion: str,
+    dispatches: bool,
+) -> None:
+    monkeypatch.setenv("GITHUB_REPOSITORY", "ClickHouse/loom")
+    calls: list[tuple[str, ...]] = []
+    merge = "b" * 40
+    head = "a" * 40
+
+    def api(path: str) -> Any:
+        if "state=open" in path:
+            return []
+        if "state=closed" in path:
+            return [{"merged_at": "2026-11-27T18:00:00Z", "merge_commit_sha": merge}]
+        if "actions/workflows/docs-site.yml/runs" in path:
+            return {
+                "workflow_runs": [
+                    {
+                        "created_at": "2026-11-27T18:01:00Z",
+                        "conclusion": conclusion,
+                        "head_sha": head,
+                    }
+                ]
+            }
+        raise AssertionError(path)
+
+    monkeypatch.setattr(a, "api", api)
+    monkeypatch.setattr(a, "command", lambda *args, **kwargs: calls.append(args) or "")
+    monkeypatch.setattr(a, "contains_commit", lambda ancestor, descendant: True)
+
+    a.finalize()
+
+    expected = [("gh", "workflow", "run", "docs-site.yml", "--ref", "main")]
+    assert calls == (expected if dispatches else [])
+
+
+def test_finalizer_retries_previous_merge_while_next_translation_batch_waits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GITHUB_REPOSITORY", "ClickHouse/loom")
+    calls: list[tuple[str, ...]] = []
+    paths: list[str] = []
+
+    def api(path: str) -> Any:
+        paths.append(path)
+        if "state=closed" in path:
+            return [{"merged_at": "2026-11-27T18:00:00Z", "merge_commit_sha": "b" * 40}]
+        if "actions/workflows/docs-site.yml/runs" in path:
+            return {"workflow_runs": []}
+        if "state=open" in path:
+            return [{"number": 7}]
+        raise AssertionError(path)
+
+    monkeypatch.setattr(a, "api", api)
+    monkeypatch.setattr(a, "command", lambda *args, **kwargs: calls.append(args) or "")
+
+    a.finalize()
+
+    assert calls == [("gh", "workflow", "run", "docs-site.yml", "--ref", "main")]
+    assert not any("state=open" in path for path in paths)
+
+
+def test_finalizer_retries_the_latest_unsubmitted_translation_merge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GITHUB_REPOSITORY", "ClickHouse/loom")
+    calls: list[tuple[str, ...]] = []
+
+    def api(path: str) -> Any:
+        if "state=open" in path:
+            return []
+        if "state=closed" in path:
+            return [
+                {"merged_at": "2026-11-27T17:00:00Z"},
+                {"merged_at": "2026-11-27T19:00:00Z"},
+            ]
+        if "actions/workflows/docs-site.yml/runs" in path:
+            return {
+                "workflow_runs": [{"created_at": "2026-11-27T18:00:00Z", "conclusion": "success"}]
+            }
+        raise AssertionError(path)
+
+    monkeypatch.setattr(a, "api", api)
+    monkeypatch.setattr(a, "command", lambda *args, **kwargs: calls.append(args) or "")
+
+    a.finalize()
+
+    assert calls == [("gh", "workflow", "run", "docs-site.yml", "--ref", "main")]
+
+
+def test_finalizer_retries_when_same_second_run_predates_translation_merge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GITHUB_REPOSITORY", "ClickHouse/loom")
+    calls: list[tuple[str, ...]] = []
+    merge = "b" * 40
+    preceding = "a" * 40
+
+    def api(path: str) -> Any:
+        if "state=open" in path:
+            return []
+        if "state=closed" in path:
+            return [{"merged_at": "2026-11-27T18:00:00Z", "merge_commit_sha": merge}]
+        if "actions/workflows/docs-site.yml/runs" in path:
+            return {
+                "workflow_runs": [
+                    {
+                        "created_at": "2026-11-27T18:00:00Z",
+                        "conclusion": "success",
+                        "head_sha": preceding,
+                    }
+                ]
+            }
+        raise AssertionError(path)
+
+    monkeypatch.setattr(a, "api", api)
+    monkeypatch.setattr(a, "command", lambda *args, **kwargs: calls.append(args) or "")
+    monkeypatch.setattr(a, "contains_commit", lambda ancestor, descendant: False)
+
+    a.finalize()
+
+    assert calls == [("gh", "workflow", "run", "docs-site.yml", "--ref", "main")]
+
+
 @pytest.mark.parametrize(
     "review,merge_state,merged",
     [
@@ -399,13 +540,15 @@ def test_hosted_finalizer_respects_reviews_and_merges_only_exact_successful_head
 
     monkeypatch.setattr(a, "api", api)
     calls: list[tuple[str, ...]] = []
+    build_environments: list[dict[str, str] | None] = []
     actual = a.command
 
     def command(*args: str, **kwargs: Any) -> str:
-        if args[0] == "mkdocs":
+        if args[0] == "npm":
             calls.append(args)
+            build_environments.append(kwargs.get("env"))
             if site_raises:
-                raise RuntimeError("strict site build failed")
+                raise RuntimeError("documentation build failed")
             return ""
         if args[0] != "gh":
             return actual(*args, **kwargs)
@@ -423,17 +566,29 @@ def test_hosted_finalizer_respects_reviews_and_merges_only_exact_successful_head
     monkeypatch.setattr(a, "command", command)
     permitted = published_code in (approved.split() or list(a.t.ROLLOUT_LANGUAGES))
     if merged and permitted and site_raises:
-        with pytest.raises(RuntimeError, match="strict site build failed"):
+        with pytest.raises(RuntimeError, match="documentation build failed"):
             a.finalize()
     else:
         a.finalize()
     merge_calls = [call for call in calls if call[1:3] == ("pr", "merge")]
     if merged and permitted and not site_raises:
         assert len(merge_calls) == 1
-        assert calls.index(("mkdocs", "build", "--strict")) < calls.index(merge_calls[0])
+        assert calls.index(("npm", "--prefix", "docs", "run", "build")) < calls.index(
+            merge_calls[0]
+        )
         assert merge_calls[0][-2:] == ("--match-head-commit", sha)
         assert "--admin" not in merge_calls[0] and "--auto" not in merge_calls[0]
-        assert calls[-1] == ("gh", "workflow", "run", "docs-site.yml", "--ref", "main")
+        assert calls[-2:] == [
+            merge_calls[0],
+            ("gh", "workflow", "run", "docs-site.yml", "--ref", "main"),
+        ]
+        assert build_environments == [
+            {
+                key: value
+                for key, value in os.environ.items()
+                if key not in {"GH_TOKEN", "GITHUB_TOKEN"}
+            }
+        ]
     else:
         assert merge_calls == []
         assert not any(call[1:3] == ("workflow", "run") for call in calls)
@@ -463,51 +618,6 @@ def test_unchanged_pending_data_keeps_the_reviewed_commit(
     monkeypatch.setattr(a, "command", command)
     a.publish()
     assert calls[-1][-1] == f"expected_sha={previous}"
-
-
-@pytest.mark.parametrize(
-    "site_result,expected_dispatch", [(None, True), ("failure", True), ("success", False)]
-)
-def test_scheduled_reconciliation_retries_suppressed_or_failed_site_deployment(
-    repository: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    site_result: str | None,
-    expected_dispatch: bool,
-) -> None:
-    sha = a.git("rev-parse", "HEAD")
-    runs = (
-        []
-        if site_result is None
-        else [
-            {
-                "head_branch": "main",
-                "head_sha": sha,
-                "status": "completed",
-                "conclusion": site_result,
-            }
-        ]
-    )
-
-    def api(path: str) -> Any:
-        if "/pulls?" in path:
-            return [{"merged_at": "one", "merge_commit_sha": sha}]
-        return {"workflow_runs": runs}
-
-    monkeypatch.setattr(a, "api", api)
-    actual = a.command
-    calls: list[tuple[str, ...]] = []
-
-    def command(*args: str, **kwargs: Any) -> str:
-        if args[0] == "gh":
-            calls.append(args)
-            return ""
-        return actual(*args, **kwargs)
-
-    monkeypatch.setattr(a, "command", command)
-    a.sync_site("ClickHouse/loom")
-    assert bool(calls) is expected_dispatch
-    if expected_dispatch:
-        assert calls == [("gh", "workflow", "run", "docs-site.yml", "--ref", "main")]
 
 
 @pytest.mark.parametrize(
@@ -657,31 +767,6 @@ def test_publisher_refuses_changes_outside_requested_batch_before_push(
     monkeypatch.setattr(a, "command", command)
     with pytest.raises(ValueError, match="outside the selected batch"):
         a.publish()
-
-
-def test_finalize_retries_merged_site_while_next_translation_pr_waits_for_ci(
-    repository: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("GITHUB_REPOSITORY", "ClickHouse/loom")
-    monkeypatch.setenv("GITHUB_EVENT_NAME", "schedule")
-    sha = a.git("rev-parse", "HEAD")
-    calls: list[tuple[str, ...]] = []
-
-    def api(path: str) -> Any:
-        if "/pulls?state=closed" in path:
-            return [{"merged_at": "one", "merge_commit_sha": sha}]
-        if "/pulls?state=open" in path:
-            return [
-                {"draft": False, "head": {"sha": sha, "repo": {"full_name": "ClickHouse/loom"}}}
-            ]
-        if "/actions/workflows/" in path:
-            return {"workflow_runs": []}
-        raise AssertionError(path)
-
-    monkeypatch.setattr(a, "api", api)
-    monkeypatch.setattr(a, "command", lambda *args: calls.append(args) or "")
-    a.finalize()
-    assert calls == [("gh", "workflow", "run", "docs-site.yml", "--ref", "main")]
 
 
 def test_rollout_scope_preserves_generic_language_capability() -> None:

@@ -15,6 +15,8 @@ from pydantic import ValidationError
 
 from server.code.app import bisect as cb
 from server.code.app import bisect_facts, bisect_fix
+from server.observability import degradations
+from server.settings import settings
 from server.tracker.domain import bisect as bi
 
 
@@ -69,11 +71,14 @@ def test_fix_blame_is_skipped_when_too_little_is_left() -> None:
         _reset(tokens)
 
 
+@pytest.mark.parametrize("deadline_s", [0.7, None])
 def test_a_slow_fix_blame_stops_at_the_deadline_not_its_own_budget(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, deadline_s: float | None
 ) -> None:
+    """Cut by the caller's deadline the stage says `deadline` and notes nothing; cut by its
+    own fixed budget (`code_bisect_fix_blame_budget_s`) it says `timeout` and is noted."""
     from server.code.app import blame as code_blame
-    from server.code.app.index import gitrepo
+    from server.code.app.index import gitrepo, mirrors
     from server.code.domain.index import fix_blame as fb
 
     class Repo:
@@ -86,19 +91,63 @@ def test_a_slow_fix_blame_stops_at_the_deadline_not_its_own_budget(
     async def slow_blame(inp: Any) -> Any:
         await asyncio.sleep(30)
 
+    async def served(cfg: Any, **_k: Any) -> tuple[str, str]:
+        return cfg.git_dir, ""
+
+    cfg = SimpleNamespace(git_dir="/mirror.git")
     monkeypatch.setattr(gitrepo, "run", run)
-    monkeypatch.setattr(code_blame, "repo_siblings", lambda org, ns: (None, None))
+    monkeypatch.setattr(code_blame, "repo_siblings", lambda org, ns: (cfg, [cfg]))
+    monkeypatch.setattr(mirrors, "history_dir", served)
     monkeypatch.setattr(code_blame, "handle_code_blame_range", slow_blame)
     monkeypatch.setattr(
         fb, "pre_image_ranges", lambda diff: [SimpleNamespace(path="src/a.cpp", start=1, end=2)]
     )
-    tokens = _with_deadline(0.7)
+    if deadline_s is None:
+        monkeypatch.setattr(settings, "code_bisect_fix_blame_budget_s", 0.7)
+
+    async def stage() -> tuple[Any, dict[str, Any], list[str]]:
+        out, summary = await bisect_fix._fix_blame_stage(Repo(), "o", "n", _pool(), 5)  # type: ignore[arg-type]
+        return out, summary, degradations.current()
+
+    tokens = _with_deadline(deadline_s)
     try:
         t0 = time.monotonic()
-        out, summary = asyncio.run(bisect_fix._fix_blame_stage(Repo(), "o", "n", _pool(), 5))  # type: ignore[arg-type]
+        out, summary, notes = asyncio.run(stage())
         assert time.monotonic() - t0 < 1.5, "answered at the deadline, not after 8 s"
-        assert out == _pool() and summary["skipped"] == "deadline"
-        assert bisect_facts._CUT.get() == ["fix_blame"]
+        if deadline_s is None:
+            assert out == _pool() and summary["skipped"] == "timeout"
+            assert bisect_facts._CUT.get() == []
+            assert notes == ["git_mirror: fix_blame_timed_out (TimeoutError)"]
+        else:
+            assert out == _pool() and summary["skipped"] == "deadline"
+            assert bisect_facts._CUT.get() == ["fix_blame"]
+            assert notes == []
+    finally:
+        _reset(tokens)
+
+
+@pytest.mark.parametrize("deadline_s", [0.2, None])
+def test_a_duplicate_check_past_its_budget_is_noted_and_one_past_the_deadline_is_not(
+    monkeypatch: pytest.MonkeyPatch, deadline_s: float | None
+) -> None:
+    monkeypatch.setattr(settings, "code_bisect_dupcheck_timeout_s", 30.0 if deadline_s else 0.2)
+
+    async def run() -> tuple[dict[str, Any], list[str]]:
+        task = asyncio.ensure_future(asyncio.sleep(30))
+        try:
+            return await bisect_fix._dupcheck_fix(task, time.monotonic()), degradations.current()
+        finally:
+            task.cancel()
+
+    tokens = _with_deadline(deadline_s)
+    try:
+        out, notes = asyncio.run(run())
+        if deadline_s is None:
+            assert out == {"status": "timeout", "budget_s": 0.2}
+            assert notes == ["tracker: dupcheck_fix_timed_out (TimeoutError)"]
+        else:
+            assert out == {"status": "deadline", "budget_s": 30.0}
+            assert notes == []
     finally:
         _reset(tokens)
 

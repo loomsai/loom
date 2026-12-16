@@ -188,7 +188,7 @@ def configured(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_release_namespaces_are_the_same_repository_newest_first(configured) -> None:
-    got = h.release_namespaces(ORG, NS)
+    got = h.resolve_branches(ORG, NS, [])
     assert got[0] == ("code-clickhouse-26-8", "26.8") and got[-1] == (
         "code-clickhouse-26-1",
         "26.1",

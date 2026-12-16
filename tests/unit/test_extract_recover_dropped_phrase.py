@@ -17,12 +17,19 @@ TURN = (
 MSGS = [{"role": "user", "content": TURN, "timestamp": f"{SAID}T10:57:00"}]
 
 
-def _fact(value: str, *, anchor: str | None = f"{SAID}T00:00:00", idx=(0,)) -> ExtractedFact:
+def _fact(
+    value: str,
+    *,
+    anchor: str | None = f"{SAID}T00:00:00",
+    idx=(0,),
+    valid_to: str | None = None,
+) -> ExtractedFact:
     return ExtractedFact(
         memory_key="joanna_book_feedback",
         value=value,
         temporal_anchor=anchor,
         valid_at=anchor,
+        valid_to=valid_to,
         source_message_indices=list(idx),
     )
 
@@ -65,6 +72,17 @@ def test_backstop_recovers_the_dropped_span_phrase() -> None:
         '"Joanna shared her book with her writers group and received great feedback '
         '(last week, around 2022-08-15)."'
     )
+
+
+def test_a_recovered_day_on_the_facts_end_is_not_its_start() -> None:
+    """A fact that ended on the day its dropped phrase names anchors there and keeps no
+    start. Fails when the day becomes both its start and its end."""
+    ended = _fact(
+        '"Joanna shared her book with her writers group and received great feedback."',
+        valid_to="2022-08-15T00:00:00",
+    )
+    f = _apply_temporal_anchor_backstop([ended], SAID, MSGS)[0]
+    assert (f.valid_at, f.temporal_anchor) == (None, "2022-08-15T00:00:00")
 
 
 def test_backstop_recovers_a_point_phrase_with_on() -> None:

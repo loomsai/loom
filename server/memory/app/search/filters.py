@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from server.knowledge.domain.date_range import date_range
 from server.memory.api.models_search import MemorySearchInput
 from server.memory.app.served_superseded import served_flags
 
@@ -11,10 +12,14 @@ from server.memory.app.served_superseded import served_flags
 def read_filters(input: MemorySearchInput) -> dict[str, Any]:
     """Keyword arguments for `SearchQuery`, from a search input whose read
     scope is already pinned to the caller."""
+    dated = date_range(input.since, input.until)
     return {
         "scope": input.scope,
         "agent": input.agent,
         **served_flags(input),
+        "reviewed_only": bool(input.reviewed_only),
+        "since": dated.since if dated else None,
+        "until": dated.until if dated else None,
         "memory_type": input.memory_type or None,
         "user_id": input.user_id,
         "session_id": input.session_id,
@@ -24,6 +29,4 @@ def read_filters(input: MemorySearchInput) -> dict[str, Any]:
         "tags_soft": bool(input.tags_soft),
         "category": input.category or "",
         "category_soft": bool(input.category_soft),
-        "as_of": input.as_of,
-        "as_of_basis": input.as_of_basis,
     }

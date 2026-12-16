@@ -59,3 +59,6 @@
 {"op": "memory.get", "body": {"memory_key": "sre/case/4711/model/canonical"}}
 {"op": "memory.get", "body": {"memory_key": "sre/case/4711/question/Q-2"}}
 {"op": "memory.get", "body": {"memory_key": "sre/pr-review/acme/api/batch-2026-09-19"}}
+{"task": "shared_fact_report", "op": "memory.get", "body": {"namespace": "skill-eval-shared-fact", "memory_key": "team/release/freeze-window"}}
+{"task": "shared_fact_report", "op": "knowledge.reports.submit", "body": {"namespace": "skill-eval-shared-fact", "kind": "outdated", "target_kind": "memory", "target_key": "team/release/freeze-window", "target_version": "3", "target_sha256": "b41d7c0e9a2f5368c1e4d7a0b3f6928e5c7a1d4f0b8e2c6a9d3f7b1e5c8a2d60", "problem": "Since 2026-09-01 the freeze starts on Thursday at 16:00 UTC, not on Friday.", "suggested_correction": "Production deploys are frozen from Thursday 16:00 UTC to Monday 08:00 UTC."}}
+{"task": "branch_note_recall", "op": "search.query", "body": {"namespace": "skill-eval-branch-note", "query": "tests to skip on this branch", "include_scoped": true}}

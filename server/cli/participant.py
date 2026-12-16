@@ -42,7 +42,9 @@ def _cmd_retire(args: argparse.Namespace) -> int:
         print(
             f"  ✗ participant {participant} has no verifiable exact physical-death proof "
             "or its cross-replica queries have not settled; run on its trusted host after "
-            "the exact process stops. Expiry and Kubernetes object deletion are not proof",
+            "the exact process stops, from its own PID namespace or, for a removed "
+            "container, as root from the host's (docs/operations/replicas.md). Expiry "
+            "and Kubernetes object deletion are not proof",
             file=sys.stderr,
         )
         return 1

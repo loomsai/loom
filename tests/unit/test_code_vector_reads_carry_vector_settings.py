@@ -39,7 +39,7 @@ async def test_chunk_vector_leg_ends_with_the_settings_fragment(
     await CodeRepo(ch).vector_search_chunks("o", "n", "m", [0.1, 0.2], pool=200)  # type: ignore[arg-type]
     sql = _norm(ch.calls[0][0])
     assert sql.endswith(
-        "ORDER BY distance ASC LIMIT {pool:UInt32} " + search_sql.vector_search_settings()
+        "ORDER BY distance ASC LIMIT {pool:UInt32} " + search_sql.vector_search_settings(limit=200)
     )
     assert "vector_search_use_quantized_codes = 1" in sql
 

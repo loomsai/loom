@@ -186,15 +186,24 @@ async def test_run_pass_emits_tamper_for_deletions_but_not_late_inserts(
         emitted.append({"event_type": event_type, **kw})
         return "h"
 
-    async def _verify_window(*_: Any, **__: Any) -> list[dict[str, Any]]:
+    async def _verify_page(*_: Any, **__: Any) -> list[dict[str, Any]]:
         return []
 
-    monkeypatch.setattr(mod.audit, "emit", _emit)
+    async def _nothing(*_: Any, **__: Any) -> Any:
+        return None
+
+    async def _no_rows(*_: Any, **__: Any) -> list[Any]:
+        return []
+
+    monkeypatch.setattr(mod.audit, "emit_strict", _emit)
+    monkeypatch.setattr("server.settings.settings.storage_authority", "clickhouse")
 
     async def _reported(*_: Any, **__: Any) -> set[str]:
         return set()
 
-    monkeypatch.setattr("server.insights.store.audit.verify_window", _verify_window)
+    monkeypatch.setattr("server.insights.store.audit.verify_page", _verify_page)
+    monkeypatch.setattr("server.insights.store.audit.latest_progress", _nothing)
+    monkeypatch.setattr("server.insights.store.audit.system_rows_since", _no_rows)
     monkeypatch.setattr("server.insights.store.audit.reported_tamper_keys", _reported)
     calls: list[str] = []
 
@@ -204,7 +213,9 @@ async def test_run_pass_emits_tamper_for_deletions_but_not_late_inserts(
 
     monkeypatch.setattr(mod, "run_checkpoints", _fake_checkpoints)
     out = await mod.run_pass(_cfg())
-    assert calls == ["ran"] and out.checkpoint_breaks and emitted == []
+    assert calls == ["ran"] and out.checkpoint_breaks
+    assert [e["event_type"] for e in emitted] == ["audit.verify_progress"]
+    emitted.clear()
 
     async def _fake_deletion(cfg, result, **_):
         result.checkpoint_breaks.append({"window_start": "w", "kind": "deletion"})

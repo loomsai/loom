@@ -6,10 +6,15 @@ from __future__ import annotations
 from typing import Any
 
 from server.core.tag_sql import tag_predicate
+from server.core.vectors.search_settings import vector_search_settings
 from server.memory.app.search_tag_filter import request_hard_tags as _request_hard_tags
 from server.memory.app.served_superseded import served_flags as _served
-from server.memory.domain.search_sql import agent_filter, agent_or_shared_predicate
-from server.memory.domain.temporal_sql import as_of_predicate, served_status_sql
+from server.memory.domain.search_sql import (
+    agent_filter,
+    agent_or_shared_predicate,
+    attested_copy_sql,
+)
+from server.memory.domain.temporal_sql import served_status_sql
 
 # A memory key's parts as the key-match arm stems them: split at `_` and at the six ASCII
 # whitespace characters `stem()` refuses in a word; `translate` maps bytes, so this costs
@@ -18,10 +23,9 @@ KEY_PARTS = r"splitByChar('_', translate(lower(memory_key), ' \t\n\v\f\r', '____
 
 
 def _read_scope_where(input: Any, params: dict[str, Any], alias: str = "e") -> list[str]:
-    """The read-scope and replay predicates the fact leg applies (`memory/domain/search_sql`):
-    the caller's user, session or session set, and the as-of cut. Without them an additive
-    arm would serve rows of another user or session to a `read_scope=user|session` read, or
-    rows written after an as-of replay's instant."""
+    """The read-scope predicates the fact leg applies (`memory/domain/search_sql`): the
+    caller's user, session or session set. Without them an additive arm would serve rows
+    of another user or session to a `read_scope=user|session` read."""
     col = f"{alias}." if alias else ""
     parts: list[str] = []
     user_id = getattr(input, "user_id", None)
@@ -36,31 +40,26 @@ def _read_scope_where(input: Any, params: dict[str, Any], alias: str = "e") -> l
     if session_ids:
         parts.append(f"{col}session_id IN {{rs_session_ids:Array(String)}}")
         params["rs_session_ids"] = session_ids
-    as_of = getattr(input, "as_of", None)
-    if as_of is not None:
-        parts.append(
-            as_of_predicate(
-                getattr(input, "as_of_basis", "valid_time"),
-                alias=alias,
-                param="rs_as_of",
-                invalid_col="invalid_at",
-                tomb_col="tombstoned_at",
-            )
-        )
-        params["rs_as_of"] = as_of
     return parts
 
 
 def _live_window_where(input: Any, alias: str = "e") -> list[str]:
     """The fact leg's liveness window (`memory/domain/search_sql._build_where`): an expired row
-    is never served, and a row whose stated validity has ended (`valid_to`) is not current;
-    under an as-of replay the as-of predicate owns the validity window instead. Without them
-    an additive arm would serve a fact the dense leg already stopped serving."""
+    is never served, and a row whose stated validity has ended (`valid_to`) is not current.
+    Without them an additive arm would serve a fact the dense leg already stopped serving."""
     col = f"{alias}." if alias else ""
-    parts = [f"({col}expires_at IS NULL OR {col}expires_at > now())"]
-    if getattr(input, "as_of", None) is None:
-        parts.append(f"({col}valid_to IS NULL OR {col}valid_to > now())")
-    return parts
+    return [
+        f"({col}expires_at IS NULL OR {col}expires_at > now())",
+        f"({col}valid_to IS NULL OR {col}valid_to > now())",
+    ]
+
+
+def _attested_where(input: Any, alias: str = "e") -> list[str]:
+    """The fact leg's `reviewed_only` narrowing (`memory/domain/search_sql._build_where`),
+    on an additive arm: none without the field."""
+    if not getattr(input, "reviewed_only", False):
+        return []
+    return [attested_copy_sql(alias)]
 
 
 def _anchor_pool_where(input: Any, params: dict[str, Any]) -> list[str]:
@@ -92,14 +91,32 @@ def _anchor_pool_where(input: Any, params: dict[str, Any]) -> list[str]:
     if hard_tags:
         parts.append(tag_predicate("e"))
         params["tags"] = hard_tags
-    return parts + _live_window_where(input) + _read_scope_where(input, params)
+    return (
+        parts
+        + _attested_where(input)
+        + _live_window_where(input)
+        + _read_scope_where(input, params)
+    )
 
 
-def anchor_pool_sql(where_sql: str) -> str:
+def anchor_pool_sql(where_sql: str, limit: int) -> str:
     """The entity / temporal anchor pool's statement: tags selected, plus the row's identity
     and scope so the post-fusion belt can judge the row in process. `where_sql` is
-    `_anchor_pool_where` plus the anchor terms."""
-    return f"""
+    `_anchor_pool_where` plus the anchor terms; `limit` is the pool's size, the value the
+    caller binds to `{limit}`, which sets the shortlist a codes-first read rescores.
+
+    Exact, one sort takes the pool: by distance, then in row order, so rows that hold one
+    value, which tie on distance, are taken in row order, and the sort keeps no more rows
+    than the pool has. A second sort key is a shape the codes-first read does not serve
+    (`vector_search_settings`), so where the codes apply the inner read ranks by the bare
+    distance alone and the outer one puts the rows it took in row order where they tie. It
+    returns the rows its codes kept: of rows that hold one value any number can be missing,
+    wherever they rank, as on every codes-first read. A replica that rejects the codes flag
+    gets that statement again without it (`ch_errors.strip_quantized_setting`): a
+    full-precision read that takes its tied rows in no row order either."""
+    codes_sql = vector_search_settings(limit=limit, table="loom.memory_embeddings")
+    if not codes_sql:
+        return f"""
                 SELECT e.memory_key AS memory_key,
                        e.memory_type AS memory_type,
                        e.content_excerpt AS content_excerpt,
@@ -113,6 +130,8 @@ def anchor_pool_sql(where_sql: str) -> str:
                        e.agent AS agent,
                        e.user_id AS user_id,
                        e.version AS version,
+                       e.status AS status,
+                       e.content_sha256 AS content_sha256,
                        e.scope AS scope
                 FROM loom.memory_embeddings AS e FINAL
                 WHERE {where_sql}
@@ -120,6 +139,35 @@ def anchor_pool_sql(where_sql: str) -> str:
                 ORDER BY cosineDistance(e.embedding, {{qv:Array(Float32)}}) ASC,
                          e.agent, e.user_id, e.session_id, e.memory_key
                 LIMIT {{limit:UInt32}}
+            """
+    return f"""
+                SELECT * EXCEPT (distance)
+                FROM (
+                    SELECT e.memory_key AS memory_key,
+                           e.memory_type AS memory_type,
+                           e.content_excerpt AS content_excerpt,
+                           cosineDistance(e.embedding, {{qv:Array(Float32)}}) AS distance,
+                           1.0 - distance AS similarity,
+                           toString(coalesce(e.temporal_anchor, toDateTime(0))) AS temporal_anchor,
+                           e.temporal_confidence AS temporal_confidence,
+                           toString(coalesce(e.valid_at, toDateTime(0))) AS valid_at,
+                           e.session_id AS session_id,
+                           ifNull(e.source_resource_id, '') AS source_resource_id,
+                           e.tags AS tags,
+                           e.agent AS agent,
+                           e.user_id AS user_id,
+                           e.version AS version,
+                           e.status AS status,
+                           e.content_sha256 AS content_sha256,
+                           e.scope AS scope
+                    FROM loom.memory_embeddings AS e FINAL
+                    WHERE {where_sql}
+                    ORDER BY distance ASC
+                    LIMIT {{limit:UInt32}}
+                )
+                -- the rows the codes kept: those that tie on distance go in row order
+                ORDER BY distance ASC, agent, user_id, session_id, memory_key
+                {codes_sql}
             """
 
 
@@ -148,11 +196,32 @@ def key_match_precheck_sql() -> str:
     """
 
 
+# The idf weights of both key-match statements, from one narrow FINAL pass over the
+# namespace's live keys: the key count, and for each query stem the keys that carry it
+# (`sumMap` over each row's distinct matching stems).
+_KEY_STATS = f"""
+            (SELECT (toFloat64(count()),
+                     sumMap(arrayFilter(s -> has({{stems:Array(String)}}, s),
+                                        arrayDistinct(arrayMap(
+                                            t -> stem(t, 'en'),
+                                            {KEY_PARTS}))) AS ks,
+                            arrayResize([toUInt64(1)], length(ks), toUInt64(1))))
+               FROM loom.memory_embeddings FINAL
+              WHERE org = {{org:String}} AND namespace = {{ns:String}}
+                AND tombstoned_at IS NULL) AS stats,
+            assumeNotNull(tupleElement(assumeNotNull(stats), 1)) AS n_keys,
+            mapFromArrays(tupleElement(tupleElement(assumeNotNull(stats), 2), 1),
+                          arrayMap(c -> toFloat64(c),
+                                   tupleElement(tupleElement(assumeNotNull(stats), 2), 2))) AS df,
+            arraySum(arrayMap(q -> log(1.0 + n_keys / greatest(1.0, df[q])),
+                              {{stems:Array(String)}})) AS q_weight"""
+
+
 def key_match_sql(where_sql: str) -> str:
     """The key-match arm's statement.
 
-    Three passes over the namespace's keys: `n_keys` and the per-stem
-    document frequencies are narrow FINAL scans (memory_key and the key
+    Two passes over the namespace's keys: `n_keys` and the per-stem document
+    frequencies come from one narrow FINAL scan (`_KEY_STATS`: memory_key and the key
     columns only); the wide pass carries every column, the vectors included.
     The wide pass filters on the key in PREWHERE — a row whose key shares no stem with the query
     is dropped before its 6 KB of vectors are read. `memory_key` is in the table's ORDER BY, so
@@ -160,26 +229,7 @@ def key_match_sql(where_sql: str) -> str:
     it, a mid-size namespace read 239 MB and 110k rows per call to return 0–5 rows.
     """
     return f"""
-        WITH
-            (SELECT toFloat64(count()) FROM loom.memory_embeddings FINAL
-              WHERE org = {{org:String}} AND namespace = {{ns:String}}
-                AND tombstoned_at IS NULL) AS n_keys,
-            (SELECT mapFromArrays(groupArray(s), groupArray(toFloat64(c)))
-               FROM (
-                 SELECT s, count() AS c
-                 FROM (
-                   SELECT arrayJoin(arrayDistinct(arrayMap(t -> stem(t, 'en'),
-                          {KEY_PARTS}))) AS s
-                   FROM loom.memory_embeddings FINAL
-                   WHERE org = {{org:String}} AND namespace = {{ns:String}}
-                     AND tombstoned_at IS NULL
-                 )
-                 WHERE has({{stems:Array(String)}}, s)
-                 GROUP BY s
-               )) AS df,
-            arraySum(arrayMap(q -> log(1.0 + assumeNotNull(n_keys)
-                                            / greatest(1.0, assumeNotNull(df)[q])),
-                              {{stems:Array(String)}})) AS q_weight
+        WITH{_KEY_STATS}
         SELECT e.memory_key AS memory_key,
                e.memory_type AS memory_type,
                e.content_excerpt AS content_excerpt,
@@ -191,12 +241,13 @@ def key_match_sql(where_sql: str) -> str:
                e.user_id AS user_id,
                e.session_id AS session_id,
                e.version AS version,
+               e.status AS status,
+               e.content_sha256 AS content_sha256,
                ifNull(e.source_resource_id, '') AS source_resource_id,
                toString(e.created_at) AS created_at,
                e.tags AS tags,
                matched, key_parts,
-               arraySum(arrayMap(q -> log(1.0 + assumeNotNull(n_keys)
-                                               / greatest(1.0, assumeNotNull(df)[q])),
+               arraySum(arrayMap(q -> log(1.0 + n_keys / greatest(1.0, df[q])),
                         arrayFilter(k -> has({{stems:Array(String)}}, k),
                                     arrayDistinct(key_stems)))) / q_weight AS strength
         FROM (
@@ -224,32 +275,15 @@ def key_match_sql(where_sql: str) -> str:
 
 def key_match_component_sql(where_sql: str) -> str:
     """The key-match arm's component-only statement: the strength of the keys already in the
-    pool, and nothing else. The same idf weights as `key_match_sql` — `n_keys` and the per-stem
-    document frequencies over the namespace's live keys, here folded into one narrow pass
-    (`sumMap` over each row's distinct matching stems; measured identical to the two-pass form,
-    163 → 130 ms server, 14 → 10 MiB) — and the same predicate and floor, but the candidate
-    read is restricted to `{pool_keys}` and touches no vector or text column: the wide FINAL
-    pass that costs 289 of the full statement's 304 MiB on a 30k-row namespace is not issued.
+    pool, and nothing else. The same idf weights as `key_match_sql` (`_KEY_STATS`) and the
+    same predicate and floor, but the candidate read is restricted to `{pool_keys}` and
+    touches no vector or text column: the wide FINAL pass that costs 289 of the full
+    statement's 304 MiB on a 30k-row namespace is not issued.
     Used when the gate says only a pooled row can be affected (`pool_key`), so a row the pool
     missed would not have been served.
     """
     return f"""
-        WITH
-            (SELECT (toFloat64(count()),
-                     sumMap(arrayFilter(s -> has({{stems:Array(String)}}, s),
-                                        arrayDistinct(arrayMap(
-                                            t -> stem(t, 'en'),
-                                            {KEY_PARTS}))) AS ks,
-                            arrayResize([toUInt64(1)], length(ks), toUInt64(1))))
-               FROM loom.memory_embeddings FINAL
-              WHERE org = {{org:String}} AND namespace = {{ns:String}}
-                AND tombstoned_at IS NULL) AS stats,
-            assumeNotNull(tupleElement(assumeNotNull(stats), 1)) AS n_keys,
-            mapFromArrays(tupleElement(tupleElement(assumeNotNull(stats), 2), 1),
-                          arrayMap(c -> toFloat64(c),
-                                   tupleElement(tupleElement(assumeNotNull(stats), 2), 2))) AS df,
-            arraySum(arrayMap(q -> log(1.0 + n_keys / greatest(1.0, df[q])),
-                              {{stems:Array(String)}})) AS q_weight
+        WITH{_KEY_STATS}
         SELECT e.memory_key AS memory_key,
                arraySum(arrayMap(q -> log(1.0 + n_keys / greatest(1.0, df[q])),
                         arrayFilter(k -> has({{stems:Array(String)}}, k),
@@ -261,6 +295,8 @@ def key_match_component_sql(where_sql: str) -> str:
                    user_id, session_id, created_at, valid_at, temporal_anchor, invalid_at,
                    -- liveness window (`_live_window_where`)
                    expires_at, valid_to,
+                   -- `reviewed_only` narrowing (`_attested_where`)
+                   verified,
                    arrayMap(t -> stem(t, 'en'),
                             {KEY_PARTS}) AS key_stems,
                    arrayCount(t -> has({{stems:Array(String)}}, t), key_stems) AS matched,
@@ -302,7 +338,12 @@ def _key_match_where(input: Any, params: dict[str, Any]) -> list[str]:
     if hard_tags:
         where.append(tag_predicate("e"))
         params["tags"] = hard_tags
-    return where + _live_window_where(input) + _read_scope_where(input, params)
+    return (
+        where
+        + _attested_where(input)
+        + _live_window_where(input)
+        + _read_scope_where(input, params)
+    )
 
 
 def _digest_descent_where(input: Any, params: dict[str, Any]) -> list[str]:
@@ -334,7 +375,12 @@ def _digest_descent_where(input: Any, params: dict[str, Any]) -> list[str]:
     if hard_tags:
         where.append(tag_predicate(""))
         params["tags"] = hard_tags
-    return where + _live_window_where(input, alias="") + _read_scope_where(input, params, alias="")
+    return (
+        where
+        + _attested_where(input, alias="")
+        + _live_window_where(input, alias="")
+        + _read_scope_where(input, params, alias="")
+    )
 
 
 def digest_descent_sql(where_sql: str) -> str:
@@ -348,7 +394,7 @@ def digest_descent_sql(where_sql: str) -> str:
                        toString(coalesce(valid_at, toDateTime(0))) AS valid_at,
                        ifNull(source_resource_id, '') AS source_resource_id,
                        toString(created_at) AS created_at,
-                       tags, agent, user_id, session_id, version
+                       tags, agent, user_id, session_id, version, content_sha256
                 FROM loom.memory_embeddings FINAL
                 WHERE {where_sql}
                 -- rows that hold one value tie on distance: take them in row order

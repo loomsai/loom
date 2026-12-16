@@ -21,6 +21,7 @@ from datetime import datetime
 from typing import Any
 
 from server.memory.app import after_write
+from server.memory.domain.definitions import DEFINITION_KEY_PREFIX
 from server.memory.domain.precedents import (
     Evidence,
     Precedent,
@@ -120,6 +121,11 @@ async def fast_reuse(
         why = fast_eligibility(prec, max_age_hours=max_age_hours)
         if why:
             log.debug("memory.ask precedent fast miss %s: %s", key[:12], why)
+            return None
+        # Another claim of a definition's name changes the right answer and none of
+        # the rows compared here: such an answer is decided after retrieval.
+        if any(k.startswith(DEFINITION_KEY_PREFIX) for _, k in prec.evidence.hashes):
+            log.debug("memory.ask precedent fast miss %s: definition", key[:12])
             return None
         nss = fast_namespaces(prec, namespace)
         marks = await marks_repo.last_writes(org, nss)

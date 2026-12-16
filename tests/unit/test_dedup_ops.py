@@ -8,9 +8,11 @@ from typing import Any
 import pytest
 from fastapi import HTTPException
 
+from server.core.hashing import sha256_value
 from server.memory.domain.webhook_events import memory_change
 from server.memory.store.dedup import CanonicalRef, DuplicateCluster
 from server.memory.store.rows import MemoryRow
+from tests.unit.source_claims_fake import claims as claims  # the fixture
 
 
 @pytest.mark.asyncio
@@ -427,12 +429,10 @@ async def test_knowledge_dedup_list_loads_chunk_clusters_when_requested(
     assert out.chunk_clusters[0].uri_count == 3
 
 
-@pytest.mark.asyncio
-async def test_knowledge_resolve_keep_canonical_supersedes_duplicate(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from server.knowledge.api.models_knowledge import KnowledgeDedupResolveInput
-    from server.knowledge.app.dedup import handle_knowledge_dedup_resolve
+def _fake_retirement(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The addresses the resolve retires; the heads it judges first, read under the claim,
+    are none."""
+    from server.knowledge.app import source_claims
     from server.knowledge.store import chunks as knowledge_repo
 
     superseded: list[str] = []
@@ -440,7 +440,22 @@ async def test_knowledge_resolve_keep_canonical_supersedes_duplicate(
     async def fake_supersede(org, ns, uri, *, when, ch=None):
         superseded.append(uri)
 
+    async def no_heads(org: str, ns: str, read: dict[str, None]) -> source_claims.Heads:
+        return source_claims.Heads(rows=dict(read), moved=frozenset())
+
     monkeypatch.setattr(knowledge_repo, "mark_doc_superseded", fake_supersede)
+    monkeypatch.setattr(source_claims, "heads_under_claim", no_heads)
+    return superseded
+
+
+@pytest.mark.asyncio
+async def test_knowledge_resolve_keep_canonical_supersedes_duplicate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server.knowledge.api.models_knowledge import KnowledgeDedupResolveInput
+    from server.knowledge.app.dedup import handle_knowledge_dedup_resolve
+
+    superseded = _fake_retirement(monkeypatch)
 
     out = await handle_knowledge_dedup_resolve(
         KnowledgeDedupResolveInput(
@@ -462,14 +477,8 @@ async def test_knowledge_resolve_swap_supersedes_canonical(
 ) -> None:
     from server.knowledge.api.models_knowledge import KnowledgeDedupResolveInput
     from server.knowledge.app.dedup import handle_knowledge_dedup_resolve
-    from server.knowledge.store import chunks as knowledge_repo
 
-    superseded: list[str] = []
-
-    async def fake_supersede(org, ns, uri, *, when, ch=None):
-        superseded.append(uri)
-
-    monkeypatch.setattr(knowledge_repo, "mark_doc_superseded", fake_supersede)
+    superseded = _fake_retirement(monkeypatch)
 
     out = await handle_knowledge_dedup_resolve(
         KnowledgeDedupResolveInput(
@@ -557,17 +566,28 @@ async def test_clear_duplicate_tag_writes_a_full_version_and_mirrors_it(monkeypa
             if "FROM loom.memory_refusals" in sql:
                 return []
             if "FROM loom.memory FINAL" in sql and "PREWHERE (org, namespace" in sql:
-                return [mr.build_memory_version_row(existing)]
-            emb = {c: None for c in mr.EMBEDDING_PERSISTED_COLS}
-            identity = {
-                "org": "src-org",
-                "namespace": "src-ns",
-                "agent": "a",
-                "user_id": "u",
-                "session_id": "s",
-                "memory_key": "k",
-            }
-            return [emb | identity | {"status": "duplicate"}]
+                return next(
+                    (rows for table, rows in reversed(self.inserts) if table == "loom.memory"),
+                    [mr.build_memory_version_row(existing)],
+                )
+            return [
+                mr.build_embedding_row(
+                    **{
+                        c: getattr(existing, c)
+                        for c in (
+                            "org",
+                            "namespace",
+                            "agent",
+                            "user_id",
+                            "session_id",
+                            "memory_key",
+                        )
+                    },
+                    status="duplicate",
+                    version=existing.version,
+                    content_sha256=sha256_value(existing.value),
+                )
+            ]
 
         async def insert(self, table, rows, settings=None):
             self.inserts.append((table, rows))
@@ -765,3 +785,35 @@ async def test_a_pair_resolved_since_answers_not_found_whatever_its_lock(
     with pytest.raises(HTTPException) as e:
         await handle_memory_dedup_resolve(_resolve_input("keep_canonical"))
     assert e.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_a_withheld_copy_answers_as_a_missing_document(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when the duplicate listing scans the copies of a source nobody verified
+    within the bound: both statements carry the term that leaves the source's addresses
+    out, with its values bound, and a namespace with nothing withheld adds no term."""
+    from server.knowledge.api.models_knowledge import KnowledgeDedupListInput
+    from server.knowledge.app.dedup import handle_knowledge_dedup_list
+    from tests.unit.ch_fake import RecordingCH
+    from tests.unit.withheld_copies import SOURCE_ID, withhold
+
+    ch = RecordingCH().on("GROUP BY content_sha256", []).install(monkeypatch)
+    plain = KnowledgeDedupListInput(org="acme", namespace="plain", include_chunk_clusters=True)
+    await handle_knowledge_dedup_list(plain)
+    unfiltered = [call.sql for call in ch.calls]
+    assert len(unfiltered) == 2
+    assert all(set(call.params) == {"org", "ns", "lim"} for call in ch.calls)
+
+    withhold("acme", "finance")
+    ch.calls.clear()
+    out = await handle_knowledge_dedup_list(
+        KnowledgeDedupListInput(org="acme", namespace="finance", include_chunk_clusters=True)
+    )
+    assert out.doc_clusters == [] and out.chunk_clusters == []
+    assert ["loom.documents" in call.sql for call in ch.calls] == [True, False]
+    for call, sql in zip(ch.calls, unfiltered, strict=True):
+        assert call.sql != sql and "startsWith(source_uri, {wh_prefix:String})" in call.sql
+        assert [tuple(pair) for pair in call.params["wh_pairs"]] == [("finance", SOURCE_ID)]
+        assert SOURCE_ID not in call.sql

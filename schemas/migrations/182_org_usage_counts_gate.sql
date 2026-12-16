@@ -1,0 +1,6 @@
+-- No statement: this file raises the build's schema version past the first build whose
+-- Postgres commits keep each org's usage counts (Postgres migration 030,
+-- `server/core/usage_counts.py`). The `org_usage_recount` worker counts an org only while
+-- no live process reports an older version, and unmarks every count taken before such a
+-- process last beat (`instances.read_below(ch, usage_counts.GATE_MIGRATION)`): an older
+-- build's commits change heads without their count.

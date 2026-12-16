@@ -46,8 +46,11 @@ mapping is `server/tracker/domain/mapping.py`, and the columns read per table ar
 3. **Register the source.** Any signed-in member of the org can, from the dashboard's
    _Add a tracker_ flow ([tracker overview](overview.md#adding-a-tracker-from-the-dashboard))
    or with the ops below; the registrant becomes the first `admin` of the tracker
-   namespaces. Before anything is written Loom checks that the host resolves to a public
-   address (`HOST_REFUSED`), that the credential is read-only (`CREDENTIAL_NOT_READONLY`,
+   namespaces. A sign-in carries the `writer` role, which `tracker.source.add`,
+   `set_mapping`, `rotate` and `remove` ask of the token itself: they name no namespace,
+   so no grant raises a token whose own role is `viewer`. Before anything is written
+   Loom checks that the host resolves to a public address (`HOST_REFUSED`), that the
+   credential is read-only (`CREDENTIAL_NOT_READONLY`,
    `CREDENTIAL_READONLY_MODE`), that it can connect (`SOURCE_UNREACHABLE`) and that the
    schema or mapping meets the contract (`CONTRACT_FAILED`). Read-only means every access
    type `SHOW GRANTS` and `SHOW GRANTS FINAL` list, the granted roles' types included,
@@ -93,12 +96,24 @@ mapping is `server/tracker/domain/mapping.py`, and the columns read per table ar
    configured entry wins over a registered one of the same name and is changed only in
    configuration (`SOURCE_FROM_CONFIG`).
 
+   A removed source leaves its namespaces soft-deleted. A later add that names one, by an
+   admin of it, registers it again, live, before it stores the source; a soft-deleted
+   namespace of another kind is in use (`NAMESPACE_TAKEN`). A restricted one is taken back
+   only with `restricted: true` (`BAD_NAMESPACE` otherwise), keeping a `closed` join rule
+   it had: its restriction decides what the source reads, and an add never widens a name's
+   restriction. Its grants come back with it, those of readers who joined it while it was
+   standard included: an add that takes a standard name back restricted is followed by
+   `grants.list` and a revoke of the readers it no longer wants.
+
 4. **Loom creates the namespaces' directory rows**: `kind = tracker`, private,
    `classification = restricted` for a restricted namespace, `join_policy` `open` (or
-   `approval`) for a standard one and `approval` for a restricted one.
+   `approval`) for a standard one and `approval` for a restricted one, or `closed` for one
+   taken back with that rule.
 
 5. **Readers join.** `namespace.join` with `role: "viewer"` on an open tracker namespace
-   admits at once, service accounts included. A restricted one waits for its admin, and the
+   admits at once, service accounts included. A restricted one takes no join from a reader
+   with no grant or request there, and answers as for an absent name: its admin adds the
+   reader (`grants.invite` for a person, `grants.create` for a service account), and the
    reader's token must name the namespace
    ([identities and namespaces](../../concepts/identities-and-namespaces.md)).
 
@@ -254,22 +269,52 @@ An absent table makes the ops that need it answer `not_provided`; a present tabl
 one of its minimum columns (`OPTIONAL` in `contract.py`) is reported `incomplete` and
 treated as absent.
 
-| Table                                        | Minimum columns                                                                                                                                               |
-| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `core_incidents`                             | `id`, `source_id`, `title`, `body`, `primary_component`, `severity_level`, `stack_functions Array(String)` (stack-frame matching), `error_code`, `created_at` |
-| `support_cases`                              | `id`, `source_id`, `title`                                                                                                                                    |
-| `slack_threads`                              | `source_id`, `title`, `body`                                                                                                                                  |
-| `component_risk_snapshot`                    | `computed_at`, `component`                                                                                                                                    |
-| `release_items`                              | `release_version`, `issue_number`                                                                                                                             |
-| `release_health_snapshot`                    | `computed_at`, `release_version`                                                                                                                              |
-| `version_history`, `version_history_private` | `commit_sha`, `version`                                                                                                                                       |
-| `checks`                                     | `check_name`, `test_name`                                                                                                                                     |
-| `cloud_instances`                            | `instance_id`                                                                                                                                                 |
-| `rel_instance_mentions`                      | `from_id`, `instance_id`                                                                                                                                      |
-| `slack_incidents`                            | `incident_id`                                                                                                                                                 |
+| Table                                        | Minimum columns                                                                                                                                                                                        |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `core_incidents`                             | `id`, `source_id`, `title`, `body`, `primary_component`, `severity_level`, `stack_functions Array(String)` (stack-frame matching), `error_code`, `created_at`, `has_test` (the incidents-in-area read) |
+| `support_cases`                              | `id`, `source_id`, `title`                                                                                                                                                                             |
+| `slack_threads`                              | `source_id`, `title`, `body`                                                                                                                                                                           |
+| `component_risk_snapshot`                    | `computed_at`, `component`                                                                                                                                                                             |
+| `release_items`                              | `release_version`, `issue_number`                                                                                                                                                                      |
+| `release_health_snapshot`                    | `computed_at`, `release_version`                                                                                                                                                                       |
+| `version_history`, `version_history_private` | `commit_sha`, `version`                                                                                                                                                                                |
+| `checks`                                     | `check_name`, `test_name`                                                                                                                                                                              |
+| `cloud_instances`                            | `instance_id`                                                                                                                                                                                          |
+| `rel_instance_mentions`                      | `from_id`, `instance_id`                                                                                                                                                                               |
+| `slack_incidents`                            | `incident_id`                                                                                                                                                                                          |
 
 `core_incidents`, `support_cases` and `slack_threads` are read only through a restricted
 namespace.
+
+### Issue documents of a feed record
+
+A record the [tracker feed](github-feed.md#issue-documents) maintains also has a
+`documents` view: one row per issue with its whole body and every comment. It is not
+part of the contract. No tracker op reads it, the contract check ignores it, and a
+source without it is complete. Its shape is that of a table of documents:
+
+| Column                     | Type                   | Holds                                                            |
+| -------------------------- | ---------------------- | ---------------------------------------------------------------- |
+| `item_id`                  | `String`               | the document's address within the table, `<repository>#<number>` |
+| `repository`               | `String`               | the repository, as the source's allowlist spells it              |
+| `title`, `body`, `link`    | `String`               | the title, the whole text and the issue's page                   |
+| `tags`                     | `Array(String)`        | the labels and `state:<state>`                                   |
+| `created_at`, `updated_at` | `DateTime64(3, 'UTC')` | upstream times                                                   |
+| `changed_at`               | `DateTime64(3, 'UTC')` | when the row was last written; rows are listed by it             |
+| `content_sha256`           | `String`               | the hash of `body`                                               |
+| `is_private`               | `UInt8`                | 1 for a row that only a restricted audience may read             |
+| `deleted`                  | `UInt8`                | 1 for a row that is gone upstream or that the feed ignores       |
+| `fresh_until`              | `DateTime64(3, 'UTC')` | after this time the rows are stale                               |
+
+Grant a reader `SELECT` on the view alone, never on `feed_documents`.
+
+The document worker's `table` reader copies the view into a namespace as searchable
+documents, one source for each repository
+([a table of documents](../../guides/document-worker-as-a-service.md#a-table-of-documents-in-a-teams-own-clickhouse)).
+Its profile maps `id` to `item_id`, `updated_at` to `changed_at`, `date` to
+`updated_at`, `revision` to `content_sha256`, `private` to `is_private` and `container`
+to `repository`; `title`, `body`, `link`, `tags`, `deleted` and `fresh_until` keep
+their names.
 
 ### Feature columns
 
@@ -296,12 +341,13 @@ alias with no columns of its own is a **default** (`defaulted`): every row reads
 | Table                                            | Column                                                                                       | Accepted forms, in order                                                   |
 | ------------------------------------------------ | -------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
 | `github_issues`                                  | `severity_level`                                                                             | `severity`                                                                 |
-| `github_issues`                                  | `has_test`                                                                                   | `toUInt8(metadata.has_test.:Bool)` (a JSON `metadata` column), else `NULL` |
+| `github_issues`, `core_incidents`                | `has_test`                                                                                   | `toUInt8(metadata.has_test.:Bool)` (a JSON `metadata` column), else `NULL` |
 | `github_issues`                                  | `triage_bisect_outcome`, `triage_introduced_commit`, `triage_component`, `triage_confidence` | `''`                                                                       |
 | `github_issues`                                  | `triage_reproduces_on`, `triage_clean_on`                                                    | `[]`                                                                       |
 | `github_prs`                                     | `has_test`                                                                                   | `toUInt8(metadata.has_test.:Bool)`, else `toUInt8(tests_added > 0)`        |
 | `github_prs`                                     | `upstream_pr_number`                                                                         | `ifNull(toUInt32(metadata.original_pr_number.:Int64), 0)`, else `0`        |
 | `github_prs`                                     | `review_requests_test`                                                                       | `NULL`                                                                     |
+| `github_prs`                                     | `ci_result`                                                                                  | `''`                                                                       |
 | `github_prs`                                     | `test_types`, `src_components`                                                               | `[]`                                                                       |
 | `github_prs`                                     | `merged_at`                                                                                  | `if(is_merged = 1, closed_at, toDateTime64(0, 3))`                         |
 | `github_prs`, `core_incidents`                   | `severity_level`                                                                             | `''`                                                                       |

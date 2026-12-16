@@ -14,7 +14,7 @@ from server.memory.store.rows import identity_key
 from server.memory.workers import observe_extract as ox
 
 NARRATIVE = (
-    "[tool_use] tool=mcp__plugin_loom_loom__loom_code_symbol\n"
+    "[tool_use] tool=mcp__plugin_clickhouse-loom_loom__loom_code_symbol\n"
     'input: {"name":"StorageSharedMergeTree::mergeSelectingTask","namespace":"code-example-private",'
     '"include_body":true,"token_budget":2500}\n'
     'output: {"definitions":[{"unit_id":"84ad0bfe5df4b1a1f66c907d13c7460f","path":"src/Storages/'
@@ -26,7 +26,7 @@ NARRATIVE = (
 def test_compact_keeps_head_error_paths_and_short_plain_payloads() -> None:
     out = replay.compact_narrative(NARRATIVE, ["src/Storages/StorageSharedMergeTree.cpp"])
     assert out == (
-        "[tool_use] tool=mcp__plugin_loom_loom__loom_code_symbol\n"
+        "[tool_use] tool=mcp__plugin_clickhouse-loom_loom__loom_code_symbol\n"
         "paths: src/Storages/StorageSharedMergeTree.cpp"
     )
     # a shell command and its one-line result are the session's own words: kept

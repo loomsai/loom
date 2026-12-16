@@ -1,59 +1,90 @@
 import { create } from "zustand";
 import type { Identity, MyNamespaceEntry, WhoAmI } from "../api";
-import { hasToken, isAuthDisabled, isProxyMode } from "../api";
+import {
+  getSavedNamespace,
+  hasToken,
+  isAuthDisabled,
+  isProxyMode,
+  keepSavedNamespace,
+  listMine,
+  postDefaultNamespace,
+  setSavedNamespace,
+} from "../api";
 import { sameIdentity } from "./boot";
-import { NAMESPACE_NAME, isCollectionName } from "./namespace";
-import { patchEntry, readPlace, rememberPlace, type InspectedOwner, type Place } from "./place";
+import { NAMESPACE_NAME, canReadNamespace, isCollectionName, withReached } from "./namespace";
+import { hasPlatformAdminClaim } from "./role";
+import { HANDOFF_QUERY_KEYS, readSessionHandoff, type SessionHandoffRef } from "./sessionHandoff";
+import {
+  patchEntry,
+  readInspect,
+  readPlace,
+  rememberPlace,
+  type InspectedOwner,
+  type InspectedScope,
+  type Place,
+} from "./place";
 
 export type View =
   | "memories"
   | "recall"
+  | "copy-rules"
   | "profile"
   | "knowledge"
+  | "skills"
   | "sharing"
   | "sessions"
   | "runs"
   | "graph"
-  | "help"
   | "browse"
   | "code"
   | "tasks"
   | "setup"
   | "connected-accounts"
+  | "worker-connect"
   | "admin:review_queue"
   | "admin:health"
   | "admin:guardrails"
   | "admin:policies"
+  | "admin:legal_holds"
+  | "admin:suites"
   | "admin:activity"
   | "admin:usage"
   | "admin:agents"
   | "admin:users"
-  | "admin:settings";
+  | "admin:orgs"
+  | "admin:settings"
+  | "admin:transfers";
 
 export const ALL_VIEWS: View[] = [
   "memories",
   "recall",
+  "copy-rules",
   "profile",
   "knowledge",
+  "skills",
   "sharing",
   "sessions",
   "runs",
   "graph",
-  "help",
   "browse",
   "code",
   "tasks",
   "setup",
   "connected-accounts",
+  "worker-connect",
   "admin:review_queue",
   "admin:health",
   "admin:guardrails",
   "admin:policies",
+  "admin:legal_holds",
+  "admin:suites",
   "admin:activity",
   "admin:usage",
   "admin:agents",
   "admin:users",
+  "admin:orgs",
   "admin:settings",
+  "admin:transfers",
 ];
 
 /** A page's URL reads like its label. The view ids stay (they are the stable keys in
@@ -66,6 +97,9 @@ const CANONICAL_PATH: Partial<Record<View, string>> = {
   browse: "spaces",
   setup: "settings",
   "connected-accounts": "settings/connected-accounts",
+  "admin:legal_holds": "admin/legal-holds",
+  // Where a source worker profile's authorization server sends the browser back.
+  "worker-connect": "worker-connect/callback",
 };
 
 /** View → URL path segment, e.g. "admin:health" → "admin/health". */
@@ -82,36 +116,116 @@ export function viewHref(v: View): string {
   return `/${viewToPath(v)}`;
 }
 
+export const DEFAULT_SETTINGS_TAB = "tokens";
+
+/** The address keys that name one item on the Review queue's Stewardship tab, as a link
+ *  to it writes them. */
+export const STEWARDSHIP_ITEM_KEYS = ["target_kind", "target_key", "target_agent"] as const;
+
 /** Query-string keys a view owns. Graph links a walk with `?seed=`, the
  *  Repositories view a repo with `?repo=`; nobody else reads either, so a
  *  navigation carries a key only into the view that owns it — otherwise
  * `?seed=` rode along into every other view's URL. */
 const VIEW_QUERY_KEYS: Partial<Record<View, readonly string[]>> = {
   // Patterns mode links a cell or an issue with
-  // `?mode=patterns&component=…&severity=…&issue=N`; path mode links `?path=a->b`.
-  graph: ["seed", "mode", "component", "severity", "issue", "path"],
-  code: ["repo"],
+  // `?mode=patterns&component=…&severity=…&issue=N`; path mode links `?path=a->b`;
+  // `?seed=<entity>&panel=identity` opens the seed's Identity section (Open identity).
+  graph: ["seed", "mode", "component", "severity", "issue", "path", "panel"],
+  // Repositories carries the open repository and its tab (`?tab=`), the Catch up tab's area
+  // and starting point (`?scope=`, `?since=`), the PR whose review brief is open (`?pr=`),
+  // and a session's timeline (`?session=`, the session it is compared with and the hours it
+  // reads).
+  code: ["repo", "tab", "scope", "since", "pr", "session", "compare", "hours"],
   // The Tasks view links an inbox with `?inbox=` and an open task with `?task=` (the bell
   // deep-links a triage queue).
   tasks: ["inbox", "task"],
+  // The Audit log carries the filters of its Events tab: the period read, one actor and one
+  // event type. Boot rewrites the address to the keys its view owns, so a reload or a
+  // copied link keeps the filters only while they are listed here.
+  "admin:activity": ["period", "actor", "event"],
   // Settings carries its open tab (`?tab=memory|system`).
   setup: ["tab"],
+  // The Review queue carries its open tab, the item's key (the pending proposal open on
+  // Proposals, the item whose reports the Reports tab lists), the report open on Reports,
+  // the correction open on Corrections, the report the Corrections tab's list is filtered
+  // to (`for_report`), the item the Stewardship tab marks, the name the Definitions tab's
+  // differing names are filtered to (`term`) and the states the Schema checks tab is
+  // filtered to (`check_state`) and the upstream the Upstream changes tab shows alone
+  // (`upstream`), and the item the Meetings and chat tab is filtered to (`source_uri`); with
+  // that tab, `key` names one decision. That item's agent is `target_agent`: Runs owns
+  // `agent`, and a navigation keeps the keys its destination owns.
+  "admin:review_queue": [
+    "tab",
+    "key",
+    "source_uri",
+    "report",
+    "correction",
+    "for_report",
+    ...STEWARDSHIP_ITEM_KEYS,
+    "term",
+    "check_state",
+    "upstream",
+  ],
   "connected-accounts": ["kind"],
   // The object open on a page rides its URL, so a deep link, a reload and Back reopen it:
-  // the memory in the drawer, the document in the preview, the thread in the replay.
-  memories: ["memory"],
-  // The Library also carries the place it shows (`?collection=`, or `?place=all`).
-  knowledge: ["doc", "collection", "place"],
-  sessions: ["thread"],
-  // The Help view's page of the docs (`?page=features/knowledge.md`); its section is the
-  // URL's anchor.
-  help: ["page"],
+  // the memory in the drawer, the document in the preview, the thread and the run in
+  // their replays. Memories also carries the Status a link sets (`stage=proposed` is
+  // Undecided) and its tag filter (`tag`).
+  memories: ["memory", "stage", "tag"],
+  // The Library also carries the marked section a link opens the document at (`?mark=`,
+  // which the page reads once as the document opens and drops), the draft reviewed over
+  // the open document (`draft`), the Has draft filter a link sets (`has_draft`), the place
+  // it shows (`?collection=`, or `?place=all`), whether its Sources section is open
+  // (`?sources=open`), whether its document check is open (`?checks=1`), how a connection
+  // of the person's own worker account ended (`?worker_account=`, which the section says
+  // once and drops), the list's date range (`from`, `to`) and the filter row of its
+  // passage search (the `passage_` keys).
+  knowledge: [
+    "doc",
+    "mark",
+    "draft",
+    "has_draft",
+    "collection",
+    "place",
+    "sources",
+    "checks",
+    "worker_account",
+    "from",
+    "to",
+    "passage_from",
+    "passage_to",
+    "passage_tags",
+    "passage_mode",
+    "passage_order",
+    "passage_match",
+    "passage_text",
+    "passage_folder",
+  ],
+  // Conversations also carries the search hit whose turns are open (`?ref=`).
+  sessions: ["thread", "ref", ...HANDOFF_QUERY_KEYS],
+  // The Runs page also carries the namespace of the open run when it is not the page's
+  // (`?run_namespace=`), starts its agent filter from the address (`?agent=`), so a link
+  // opens on one agent's runs, keeps the runs that were served one memory, document or skill
+  // (`?served_key=`, with `?served_kind=` for the last two), and shows what one request
+  // served (`?request=`). `?runs_tab=history` opens the list rather than the board of active
+  // runs: other pages own `tab`, and a navigation keeps the keys its destination owns.
+  // `?pr=` with `?pr_repo=` opens a pull request's review brief over the page.
+  runs: ["run", "run_namespace", "agent", "served_key", "served_kind", "request", "runs_tab", "pr", "pr_repo"],
+  // The skill whose page is open (`?skill=builtin/<name>`, or `?skill=<namespace>/<name>`
+  // with the revision shown), and the tab open on it.
+  skills: ["skill", "tab", "revision"],
+  // The regression suite whose page is open, the past revision of it on screen
+  // (`?revision=`; without it the page shows the current one), and the shared collection
+  // whose suites the page reads in place of the namespace's (`?suites_of=`).
+  "admin:suites": ["suite", "revision", "suites_of"],
+  // The hold open on Legal holds, by its namespace and id (hold numbers restart in each
+  // namespace), and whether the page lists every namespace (`all=1`).
+  "admin:legal_holds": ["hold", "hold_ns", "all"],
 };
 
 /** The key naming the namespace a page shows. The app's own addresses carry it first (a
  *  navigation, a switch, boot, an object's link), so a reload or a copied link shows the
- *  same namespace, and a link from elsewhere opens on it (App's boot). Auth-off mode
- *  serves one namespace and names none. */
+ *  same namespace, and a link from elsewhere opens on it (App's boot). */
 const NAMESPACE_KEY = "namespace";
 
 /** The namespace the address names: the page's, or the one a link asked for while the
@@ -122,10 +236,10 @@ function pageNamespace(): string {
 }
 
 /** `params` as a query string with `namespace` first, or without it when empty. */
-function withNamespace(params: URLSearchParams, namespace = pageNamespace()): string {
+export function withNamespace(params: URLSearchParams, namespace = pageNamespace()): string {
   params.delete(NAMESPACE_KEY);
   const rest = params.toString();
-  if (!namespace || isAuthDisabled()) return rest;
+  if (!namespace) return rest;
   const head = new URLSearchParams({ [NAMESPACE_KEY]: namespace }).toString();
   return rest ? `${head}&${rest}` : head;
 }
@@ -172,25 +286,38 @@ export interface NavOptions {
   back?: string;
   focusKey?: string;
   note?: string;
+  /** The namespace the address names when it is not the page's (a drawer memory from another). */
+  namespace?: string;
   /** The element the arrival focuses, by its `data-focus-key`, in place of the page's h1
    *  (`arriveAt`); `focusKey` stays the one Back focuses. */
   arriveFocus?: string;
 }
 
+/** The two times of a read of the past (`PastTimeControl`). The address a page boots on
+ *  keeps them, so a reload and a copied link show the same read; a navigation to another
+ *  page starts on today. */
+const PAST_TIME_KEYS: readonly string[] = ["known_as_of", "as_of"];
+
 /** The URL for `v`: the page's namespace, then with `query` exactly those keys, else only
- *  the current query keys `v` owns. */
-export function navigationHref(v: View, query?: Record<string, string>): string {
+ *  the current query keys `v` owns and those in `also`. */
+export function navigationHref(
+  v: View,
+  query?: Record<string, string>,
+  namespace?: string,
+  also: readonly string[] = [],
+): string {
   const want = viewHref(v);
   if (typeof window === "undefined") return want;
   const kept = new URLSearchParams(query);
   if (!query) {
     const current = new URLSearchParams(window.location.search);
-    for (const key of VIEW_QUERY_KEYS[v] ?? []) {
+    for (const key of [...(VIEW_QUERY_KEYS[v] ?? []), ...also]) {
       const value = current.get(key);
       if (value != null) kept.set(key, value);
     }
   }
-  const qs = withNamespace(kept);
+  if (v === "setup" && kept.get("tab") === DEFAULT_SETTINGS_TAB) kept.delete("tab");
+  const qs = withNamespace(kept, namespace);
   return qs ? `${want}?${qs}` : want;
 }
 
@@ -198,7 +325,7 @@ export function navigationHref(v: View, query?: Record<string, string>): string 
  *  focus, the open memory) so Back can restore it; skipped for a no-op. */
 function pushView(v: View, opts: NavOptions = {}, remember = true): void {
   if (typeof window === "undefined") return;
-  const want = navigationHref(v, opts.query);
+  const want = navigationHref(v, opts.query, opts.namespace, remember ? [] : PAST_TIME_KEYS);
   if (window.location.pathname + window.location.search === want) return;
   // Boot (`remember` off) only rewrites the address it arrived at, and the entry keeps
   // its state.
@@ -209,9 +336,13 @@ function pushView(v: View, opts: NavOptions = {}, remember = true): void {
   // under the sheet, which remembered its place when the sheet opened.
   const replace = sheetEntry();
   if (!replace)
-    rememberPlace({ key: s.inspectedMemoryKey, agent: s.inspectedAgent, owner: s.inspectedOwner }, opts.focusKey);
-  // A navigation's entry is made in the current namespace.
-  const namespace = s.identity?.namespace ?? null;
+    rememberPlace(
+      { key: s.inspectedMemoryKey, agent: s.inspectedAgent, owner: s.inspectedOwner, scope: s.inspectedScope },
+      opts.focusKey,
+    );
+  // A navigation's entry is made in the namespace it opens: the current one unless it names
+  // another (a thread the drawer opens in its own).
+  const namespace = opts.namespace ?? s.identity?.namespace ?? null;
   const state = {
     ...(opts.back ? { loomBack: opts.back } : {}),
     ...(namespace !== null ? { loomNamespace: namespace } : {}),
@@ -220,9 +351,14 @@ function pushView(v: View, opts: NavOptions = {}, remember = true): void {
   else history.pushState(state, "", want);
 }
 
+/** The current history entry's state; null where there is no history. */
+function entryState(): unknown {
+  return typeof history === "undefined" ? null : history.state;
+}
+
 /** Whether the current history entry is the one the assistant's phone sheet pushed. */
 export function sheetEntry(): boolean {
-  const st: unknown = typeof history === "undefined" ? null : history.state;
+  const st = entryState();
   return !!st && typeof st === "object" && (st as Record<string, unknown>).loomSheet === true;
 }
 
@@ -243,28 +379,55 @@ export function setViewParam(key: string, value: string | null, state: Record<st
   patchEntry(state, `${window.location.pathname}${qs ? `?${qs}` : ""}${window.location.hash}`);
 }
 
-/** The writer agent a `?memory=` link opens under: the one the entry remembers (a reload
- *  keeps history.state), else every agent ("*", as Runs opens a key it only knows by name). */
-function linkedAgent(key: string): string {
-  const s: unknown = typeof history === "undefined" ? null : history.state;
-  const remembered = s && typeof s === "object" ? (s as Record<string, unknown>).loomInspect : null;
-  if (remembered && typeof remembered === "object") {
-    const r = remembered as Record<string, unknown>;
-    if (r.key === key && typeof r.agent === "string") return r.agent;
-  }
-  return "*";
-}
-
-// The URL keys that name an object of one namespace: a switch drops them.
-const SWITCH_CLEARS = ["memory", "thread", "doc", "task"];
+// The URL keys that name an object of one namespace: a switch drops them. The Runs page's
+// agent filter, its served item and its request go with them: another namespace's list
+// starts on every agent and every run, and a request id is one namespace's.
+export const SWITCH_CLEARS = [
+  "memory",
+  "thread",
+  // A search hit's turns on Conversations.
+  "ref",
+  "doc",
+  "mark",
+  // A draft under review in the Library is one namespace's document's.
+  "draft",
+  "task",
+  "key",
+  "report",
+  "correction",
+  // The report a list of corrections is filtered to.
+  "for_report",
+  // The meeting or Slack conversation the Meetings and chat tab is filtered to.
+  "source_uri",
+  "run",
+  // The namespace of the open run, when it is not the page's.
+  "run_namespace",
+  "suite",
+  "agent",
+  "served_key",
+  "served_kind",
+  "request",
+  ...STEWARDSHIP_ITEM_KEYS,
+  "candidate",
+  // A disputed name is one namespace's.
+  "term",
+  // The Library's open Sources section lists one namespace's sources, its open Checks one
+  // namespace's findings, and how a connection of a worker account ended is about one
+  // namespace's collection.
+  "sources",
+  "checks",
+  "worker_account",
+  ...HANDOFF_QUERY_KEYS,
+];
 // A collection is the org's, not a namespace's: an entry made in another namespace keeps it,
-// and only the person's own switch of namespace leaves it.
-const PICK_CLEARS = [...SWITCH_CLEARS, "collection"];
+// and only the person's own switch of namespace leaves it, in the Library (`collection`)
+// and on the Regression suites page (`suites_of`).
+const PICK_CLEARS = [...SWITCH_CLEARS, "collection", "suites_of"];
 
 /** The namespace the current history entry was made in: the app's stamp, else the one its
  *  address names (the entry a link opened, which boot rewrites and never stamps). */
 function entryNamespace(): string | null {
-  const s: unknown = typeof history === "undefined" ? null : history.state;
+  const s = entryState();
   const ns = s && typeof s === "object" ? (s as Record<string, unknown>).loomNamespace : null;
   return typeof ns === "string" ? ns : urlParam(NAMESPACE_KEY);
 }
@@ -275,9 +438,29 @@ function collectionDoc(view: View): string | null {
   return view === "knowledge" && isCollectionName(urlParam("collection")) ? urlParam("doc") : null;
 }
 
+/** A thread the entry opens in a namespace of its own (`openConversationThread` with the
+ *  namespace of the memory the thread is the source of): the entry names both, so it reopens
+ *  the thread there under whatever namespace the page shows. Null once the address names
+ *  another thread or none. */
+function entryThread(view: View): { threadId: string; namespace: string } | null {
+  const s = entryState();
+  const stamped = s && typeof s === "object" ? (s as Record<string, unknown>).loomThread : null;
+  const threadId = view === "sessions" ? urlParam("thread") : null;
+  const namespace = entryNamespace();
+  return threadId && namespace && stamped === threadId ? { threadId, namespace } : null;
+}
+
+/** Whether the current entry's address names a thread. A thread the drawer opens is a new
+ *  entry, of the same page when the drawer was open on Conversations: Back and Forward onto
+ *  it reopen the thread, though a move inside one view restores only what an entry
+ *  remembers. */
+export function entryNamesThread(view: View): boolean {
+  return view === "sessions" && urlParam("thread") !== null;
+}
+
 /** Whether what the current entry names belongs to `namespace`: an entry made in another
  *  reopens nothing (a memory, a document, a thread) under this one. */
-function entryHere(namespace: string | null): boolean {
+export function entryHere(namespace: string | null): boolean {
   const ns = entryNamespace();
   return ns === null || ns === namespace;
 }
@@ -287,6 +470,8 @@ function entryHere(namespace: string | null): boolean {
 export function addressPageNamespace(): void {
   const namespace = useStore.getState().identity?.namespace ?? null;
   const here = entryHere(namespace);
+  // A thread the entry opens in its own namespace is read there: its address stays as made.
+  if (!here && entryThread(useStore.getState().view)) return;
   const keepDoc = !here && collectionDoc(useStore.getState().view) !== null;
   const want = addressFor(pageNamespace(), here ? [] : SWITCH_CLEARS.filter((k) => !(keepDoc && k === "doc")));
   // An entry made in another namespace becomes this one's, so what is opened on it next
@@ -296,14 +481,22 @@ export function addressPageNamespace(): void {
 }
 
 /** The entry state that makes the current entry `namespace`'s: stamped with it, and
- *  remembering no memory of the namespace it was made in. */
+ *  remembering no memory or thread of the namespace it was made in. */
 function stampFor(namespace: string | null): Record<string, unknown> {
-  const place = readPlace(typeof history === "undefined" ? null : history.state);
+  const place = readPlace(entryState());
+  const forgotten = { inspected: null, inspectedAgent: "", inspectedOwner: null, inspectedScope: null };
   return {
     loomNamespace: namespace,
     loomInspect: null,
-    ...(place ? { loomPlace: { ...place, inspected: null, inspectedAgent: "", inspectedOwner: null } } : {}),
+    loomThread: null,
+    ...(place ? { loomPlace: { ...place, ...forgotten } } : {}),
   };
+}
+
+function linkedSessionHandoff(v: View) {
+  return v === "sessions" && typeof window !== "undefined"
+    ? readSessionHandoff(new URLSearchParams(window.location.search), pageNamespace())
+    : null;
 }
 
 /** What the URL opens on view `v`: the memory, document or thread its query names. */
@@ -313,8 +506,7 @@ function openedByUrl(v: View): Partial<AppState> {
   const thread = v === "sessions" ? urlParam("thread") : null;
   return {
     inspectedMemoryKey: memory,
-    inspectedAgent: memory ? linkedAgent(memory) : "",
-    inspectedOwner: null,
+    ...(memory ? readInspect(memory) : { inspectedAgent: "", inspectedOwner: null, inspectedScope: null }),
     ...(doc ? { pendingDocSourceUri: doc } : {}),
     ...(thread ? { pendingConversationThread: { threadId: thread } } : {}),
   };
@@ -338,16 +530,23 @@ export function pathnameView(): View | null {
  *  sign-in link brought that it refused is "refused"; a first visit carries null. */
 export type GateReason = "expired" | "ended" | "refused" | null;
 
-/** One namespace's admin badge answer: its open conflicts, whether Loom retired a memory
- *  on its own lately, whether it is over its LLM cap, and the agents new in the last 24 h. */
+/** One namespace's admin badge answer: its open conflicts, pending proposals and skill
+ *  drafts that wait (each null or absent when that count is unknown), whether Loom retired
+ *  a memory on its own lately, whether it is over its LLM cap, and the agents new in the
+ *  last 24 h. */
 export interface AdminBadges {
   conflicts: number | null;
+  proposals?: number | null;
+  skillDrafts?: number | null;
+  documentDrafts?: number | null;
   autoResolved: boolean;
   overCap: boolean;
   newAgents: number;
+  /** Upstream notes wait in the namespace: the Review queue entry's dot. */
+  upstreamFlagged?: boolean;
 }
 
-interface AppState {
+export interface AppState {
   authed: boolean;
   whoami: WhoAmI | null;
   identity: Identity | null;
@@ -355,13 +554,28 @@ interface AppState {
   /** The server refused the stored token mid-session: a card among the toasts says so and
    *  offers the sign-in, and the page stays as it is, so nothing typed into it is lost. */
   sessionExpired: boolean;
-  /** The caller's namespaces with roles (`namespace.list_mine`), set once at
-   *  boot. null = not fetched / the fetch failed, which the role helpers
-   * treat as "unknown", not "no access". */
+  /** The caller's namespaces with roles: `namespace.list_mine`'s rows plus the reached rows
+   *  they do not name (`reachedNamespaces`). null = not fetched / the fetch failed, which the
+   *  role helpers treat as "unknown", not "no access". */
   myNamespaces: MyNamespaceEntry[] | null;
+  /** The boot's membership read has answered or failed. With `myNamespaces` still null, it
+   *  failed: a surface that reads every namespace of the person falls back to the selected
+   *  one (`fleetView`) rather than waiting for a list that never comes. */
+  membershipSettled: boolean;
+  /** Bumped after a task changes on the Tasks page: the counts it changed are read again. */
+  taskCountsSeq: number;
+  /** Namespaces a platform admin opened by link or saved pick that no claim or active grant
+   *  names (`server/auth/authz.py`'s platform reach). Every view and the picker read a
+   *  namespace's kind from its row, so each is a token row with the kind `namespace.get` gave:
+   *  merged into `myNamespaces` where its rows do not name them (a pending request's row
+   *  stays), and removed from it when whoami loses platform_admin. */
+  reachedNamespaces: MyNamespaceEntry[];
   /** The namespace a link named that the account cannot read. The page says so, over the
    *  namespace a visit without the link opens, until a navigation or a pick leaves it. */
   deniedNamespace: string | null;
+  /** The denied link's namespace when namespace.get, asked at boot for a platform admin,
+   *  found no live one or refused it: its no-access page speaks to that role. */
+  reachRefused: string | null;
   /** The namespace a link opened for this tab: never saved as the pick, so what saves a
    *  namespace on the way back from elsewhere (a tracker's Patterns board) skips it. A
    *  switch ends it, except a return to it (`setLinkOpened`). */
@@ -373,6 +587,9 @@ interface AppState {
    *  application of the URL's view nor Back/Forward; the shell's scroll reset and its
    *  focus move key on it. */
   navSeq: number;
+  /** Counts the writes of the address's past-time fields, which are no navigation: every
+   *  reader of the two fields is drawn again by one (`usePastTime`). */
+  pastTimeSeq: number;
   /** What the latest navigation's arrival says, when not just the page's title. */
   navNote: string | null;
   /** The element the latest navigation's arrival focuses (`NavOptions.arriveFocus`). */
@@ -385,12 +602,26 @@ interface AppState {
   // The user and session the inspected row is filed under, when the view that opened it
   // names them (the Assistant's inspected and cited rows); null reads the caller's own.
   inspectedOwner: InspectedOwner | null;
+  inspectedScope: InspectedScope | null;
+  /** The two versions (decimal strings) a memory opens with ticked for a comparison in
+   *  its History, and the key they are versions of; null opens a memory with none. */
+  inspectedCompare: { key: string; versions: [string, string] } | null;
+  /** The section a memory opens with unfolded (`served`), or its editor open from the
+   *  Upstream changes tab's group for an upstream (`editFrom`, that upstream's key), set by
+   *  the page that opens it beside its `inspect`; the drawer takes it whenever it is set and
+   *  clears it. Optional, with no initial value and no line in `inspect`: the hand-off adds
+   *  nothing to the index chunk. */
+  inspectedSection?: "served" | { editFrom: string };
   // Tag-chip navigation target; Recent.tsx filters by it.
   memoryTagFilter: string | null;
+  /** A search Memories is opened with (`openMemoriesSearching`), until Recent.tsx takes it.
+   *  Optional, with no initial value: one card's hand-off adds nothing to the index chunk. */
+  pendingMemoriesSearch?: string;
   // Header-search document target; Documents.tsx opens its preview dialog.
   pendingDocSourceUri: string | null;
   /** A thread to open on Conversations. */
-  pendingConversationThread: { threadId: string } | null;
+  pendingConversationThread: { threadId: string; namespace?: string } | null;
+  sessionHandoff: SessionHandoffRef | "invalid" | null;
   // Header-search profile-section target; App.tsx opens ProfileSectionDialog.
   inspectedProfileLabel: string | null;
   // Profile section to open directly in edit mode after navigation.
@@ -404,6 +635,8 @@ interface AppState {
   setGateReason: (r: GateReason) => void;
   setSessionExpired: (v: boolean) => void;
   setMyNamespaces: (rows: MyNamespaceEntry[] | null) => void;
+  addReachedNamespace: (row: MyNamespaceEntry) => void;
+  setReachRefused: (namespace: string) => void;
   setWhoami: (w: WhoAmI | null) => void;
   setIdentity: (i: Identity | null) => void;
   /** Boot's identity, provisional or settled: not a switch, so the URL's object stays, and
@@ -426,22 +659,37 @@ interface AppState {
   /** The sidebar's latest badge answer for the current namespace, which it writes; the
    *  phone's More sheet reads it too. */
   adminBadges: AdminBadges | null;
-  inspect: (memoryKey: string | null, opts?: { agent?: string; userId?: string; sessionId?: string }) => void;
+  /** How many of the viewer's own runs need them (the Runs rail badge, `useRunsBadge`); null
+   *  while not known, or when the server cannot count them. */
+  runsNeedYou: number | null;
+  /** Review queue decisions made in this tab; the sidebar reads its badges again on each. */
+  reviewDecisions: number;
+  inspect: (
+    memoryKey: string | null,
+    opts?: {
+      agent?: string;
+      userId?: string;
+      sessionId?: string;
+      namespace?: string;
+      exact?: boolean;
+      versions?: [string, string];
+    },
+  ) => void;
   toggleSidebar: () => void;
   sidebarCollapsed: boolean;
   /** Navigate to Memories filtered by tag. */
   searchByTag: (tag: string) => void;
   setMemoryTagFilter: (tag: string | null) => void;
-  openDocument: (sourceUri: string) => void;
-  /** Open a page of Loom's docs on the Help view, at a section's anchor when given. */
-  openDocsPage: (page: string, anchor?: string) => void;
+  /** Open a document in the Library: of the page's namespace or of `collection`, at the
+   *  callout of its open mark `mark` when given. */
+  openDocument: (sourceUri: string, at?: { mark?: string; collection?: string }) => void;
   clearPendingDoc: () => void;
   /** The Library shows a place other than the header's namespace (a collection, or one it
    *  is confirming), or shows nothing of a namespace that holds no documents: the header's
    *  New › Document, which adds to the header's namespace, steps aside then. */
   libraryElsewhere: boolean;
   setLibraryElsewhere: (elsewhere: boolean) => void;
-  openConversationThread: (threadId: string) => void;
+  openConversationThread: (threadId: string, namespace?: string) => void;
   clearPendingConversationThread: () => void;
   inspectProfile: (label: string | null) => void;
   requestEditProfile: (label: string | null) => void;
@@ -477,19 +725,27 @@ export const useStore = create<AppState>((set, get) => ({
   gateReason: null,
   sessionExpired: false,
   myNamespaces: null,
+  membershipSettled: false,
+  taskCountsSeq: 0,
+  reachedNamespaces: [],
   deniedNamespace: null,
+  reachRefused: null,
   linkOpened: null,
   setLinkOpened: (linkOpened) => set({ linkOpened }),
   view: "memories",
   navSeq: 0,
+  pastTimeSeq: 0,
   navNote: null,
   arriveFocus: null,
   inspectedMemoryKey: null,
   inspectedAgent: "",
   inspectedOwner: null,
+  inspectedScope: null,
+  inspectedCompare: null,
   memoryTagFilter: null,
   pendingDocSourceUri: null,
   pendingConversationThread: null,
+  sessionHandoff: null,
   inspectedProfileLabel: null,
   pendingEditProfileLabel: null,
   recallRunFilter: null,
@@ -497,11 +753,35 @@ export const useStore = create<AppState>((set, get) => ({
   setAuthed: (authed) => set({ authed }),
   setGateReason: (gateReason) => set({ gateReason }),
   setSessionExpired: (sessionExpired) => set({ sessionExpired }),
-  setMyNamespaces: (myNamespaces) => set({ myNamespaces }),
-  setWhoami: (whoami) => set({ whoami }),
+  setMyNamespaces: (rows) => set((s) => ({ myNamespaces: rows && withReached(rows, s.reachedNamespaces) })),
+  // Once per namespace: a second boot (StrictMode's) asks namespace.get again. Neither
+  // reach setter keeps anything once whoami lacks the role (gone while namespace.get was out).
+  addReachedNamespace: (row) =>
+    set((s) => {
+      if (!hasPlatformAdminClaim(s.whoami) || s.reachedNamespaces.some((r) => r.namespace === row.namespace)) return {};
+      const reachedNamespaces = [...s.reachedNamespaces, row];
+      return { reachedNamespaces, myNamespaces: s.myNamespaces && withReached(s.myNamespaces, reachedNamespaces) };
+    }),
+  setReachRefused: (reachRefused) => set((s) => (hasPlatformAdminClaim(s.whoami) ? { reachRefused } : {})),
+  // What platform reach found (its rows) or refused lasts only while whoami holds the role;
+  // withReached put these very row objects in myNamespaces.
+  setWhoami: (whoami) =>
+    set((s) =>
+      hasPlatformAdminClaim(whoami)
+        ? { whoami }
+        : {
+            whoami,
+            reachRefused: null,
+            reachedNamespaces: [],
+            myNamespaces:
+              s.reachedNamespaces.length === 0
+                ? s.myNamespaces
+                : s.myNamespaces && s.myNamespaces.filter((m) => !s.reachedNamespaces.includes(m)),
+          },
+    ),
   // A memory belongs to its namespace: a switch, from any picker, closes the open one. The
   // address names the new namespace and drops the keys that name an object of the one left
-  // (`?memory=`, `?thread=`, `?doc=`, `?task=`, `?collection=`), and the entry is stamped with the new
+  // (`?memory=`, `?thread=`, `?doc=`, `?task=`, `?run=`, `?suite=`, `?collection=`, `?suites_of=`), and the entry is stamped with the new
   // namespace and forgets the memory it remembered, so neither a reload nor Back reopens
   // the old namespace's object here. Any pick leaves a link's unreadable namespace, the
   // namespace the page already shows included.
@@ -516,6 +796,7 @@ export const useStore = create<AppState>((set, get) => ({
         linkOpened: null,
         inspectedMemoryKey: null,
         pendingConversationThread: null,
+        sessionHandoff: null,
         pendingDocSourceUri: null,
         recallRunFilter: null,
       });
@@ -541,8 +822,11 @@ export const useStore = create<AppState>((set, get) => ({
       view,
       inspectedMemoryKey: null,
       navSeq: s.navSeq + 1,
+      sessionHandoff: linkedSessionHandoff(view),
       navNote: opts.note ?? null,
       arriveFocus: opts.arriveFocus ?? null,
+      // A Library address that names a document opens it, as a link to one does.
+      ...(view === "knowledge" && opts.query?.doc ? { pendingDocSourceUri: opts.query.doc } : {}),
     }));
   },
   bootView: (view) => {
@@ -552,27 +836,42 @@ export const useStore = create<AppState>((set, get) => ({
     const here = !get().deniedNamespace && entryHere(get().identity?.namespace ?? null);
     set({
       view,
-      ...(here ? openedByUrl(view) : { inspectedMemoryKey: null, inspectedAgent: "", inspectedOwner: null }),
+      sessionHandoff: here ? linkedSessionHandoff(view) : null,
+      ...(here
+        ? openedByUrl(view)
+        : { inspectedMemoryKey: null, inspectedAgent: "", inspectedOwner: null, inspectedScope: null }),
     });
   },
   arriveFromHistory: (view, place) => {
-    // An entry made in another namespace reopens nothing it names in this one.
+    // An entry made in another namespace reopens nothing it names in this one, but a
+    // collection's document and a thread the entry opens in its own namespace.
     const here = entryHere(get().identity?.namespace ?? null);
     const doc = collectionDoc(view);
-    const opened = here ? openedByUrl(view) : doc ? { pendingDocSourceUri: doc } : {};
+    const thread = entryThread(view);
+    const opened = here
+      ? openedByUrl(view)
+      : doc
+        ? { pendingDocSourceUri: doc }
+        : thread
+          ? { pendingConversationThread: thread }
+          : {};
     const inspected = here ? (place?.inspected ?? null) : null;
     set({
       view,
       ...opened,
+      sessionHandoff: here ? linkedSessionHandoff(view) : null,
       inspectedMemoryKey: inspected ?? opened.inspectedMemoryKey ?? null,
       inspectedAgent: inspected ? (place?.inspectedAgent ?? "") : (opened.inspectedAgent ?? ""),
-      inspectedOwner: inspected ? (place?.inspectedOwner ?? null) : null,
+      inspectedOwner: inspected ? (place?.inspectedOwner ?? null) : (opened.inspectedOwner ?? null),
+      inspectedScope: inspected ? (place?.inspectedScope ?? null) : (opened.inspectedScope ?? null),
     });
     addressPageNamespace();
   },
   namespacePickerOpen: false,
   openNamespacePicker: (namespacePickerOpen) => set({ namespacePickerOpen }),
   adminBadges: null,
+  runsNeedYou: null,
+  reviewDecisions: 0,
   inspect: (inspectedMemoryKey, opts) => {
     const { identity, deniedNamespace } = get();
     // A memory opens in the namespace the page reads (the palette searches that one): a
@@ -581,12 +880,20 @@ export const useStore = create<AppState>((set, get) => ({
     const agent = opts?.agent || "";
     const owner =
       opts?.userId || opts?.sessionId ? { user_id: opts.userId || "-", session_id: opts.sessionId || "-" } : null;
-    set({ inspectedMemoryKey, inspectedAgent: agent, inspectedOwner: owner });
-    // On Memories the open memory is the page's URL (`?memory=`), with the agent it was
-    // read as in the entry's state for a reload.
+    const scope = opts?.namespace || opts?.exact ? { namespace: opts.namespace, exact: !!opts.exact } : null;
+    set({
+      inspectedMemoryKey,
+      inspectedAgent: agent,
+      inspectedOwner: owner,
+      inspectedScope: scope,
+      inspectedCompare:
+        inspectedMemoryKey && opts?.versions ? { key: inspectedMemoryKey, versions: opts.versions } : null,
+    });
+    // On Memories the open memory is the page's URL (`?memory=`), with the agent, user and
+    // session it was read as and its namespace in the entry's state for a reload.
     if (get().view === "memories") {
       setViewParam("memory", inspectedMemoryKey, {
-        loomInspect: inspectedMemoryKey ? { key: inspectedMemoryKey, agent } : null,
+        loomInspect: inspectedMemoryKey ? { key: inspectedMemoryKey, agent, owner, scope } : null,
       });
     }
   },
@@ -595,25 +902,17 @@ export const useStore = create<AppState>((set, get) => ({
     set({ memoryTagFilter: tag });
   },
   setMemoryTagFilter: (tag) => set({ memoryTagFilter: tag }),
-  openDocument: (sourceUri) => {
-    get().navigate("knowledge", { query: { doc: sourceUri } });
-    set({ pendingDocSourceUri: sourceUri });
-  },
+  openDocument: (sourceUri, { mark, collection } = {}) =>
+    get().navigate("knowledge", {
+      query: { ...(collection ? { collection } : {}), doc: sourceUri, ...(mark ? { mark } : {}) },
+    }),
   clearPendingDoc: () => set({ pendingDocSourceUri: null }),
-  openDocsPage: (page, anchor = "") => {
-    const before = window.location.pathname + window.location.search;
-    get().navigate("help", { query: { page } });
-    // The section rides the URL's anchor, which the Help view scrolls to once it has read
-    // the page; navSeq moves on either way, so the view reads the address again. A move to
-    // another section of the same page gets its own entry, so Back returns to the first.
-    const here = window.location.pathname + window.location.search;
-    const hash = anchor ? `#${anchor}` : "";
-    if (here === before && hash !== window.location.hash) history.pushState(history.state, "", here + hash);
-    else history.replaceState(history.state, "", here + hash);
-  },
-  openConversationThread: (threadId) => {
-    get().navigate("sessions", { query: { thread: threadId } });
-    set({ pendingConversationThread: { threadId } });
+  openConversationThread: (threadId, namespace) => {
+    get().navigate("sessions", { query: { thread: threadId }, namespace });
+    // A thread read outside the page's namespace: its entry says which thread its namespace
+    // is for, so Back and Forward reopen it there (`entryThread`).
+    if (namespace && namespace !== get().identity?.namespace) patchEntry({ loomThread: threadId });
+    set({ pendingConversationThread: { threadId, namespace } });
   },
   clearPendingConversationThread: () => set({ pendingConversationThread: null }),
   inspectProfile: (inspectedProfileLabel) => set({ inspectedProfileLabel }),
@@ -646,6 +945,27 @@ export const useStore = create<AppState>((set, get) => ({
       return { sidebarCollapsed: next };
     }),
 }));
+
+/** Save a namespace pick: in this browser, and as the server-side default, which steers the
+ *  person's agent calls that name no namespace. A platform admin's pick becomes that default
+ *  only once a fresh list_mine has an active row for it, while it is still the pick, so
+ *  platform reach alone never moves those calls. list_mine lists each live claim as a token
+ *  row, so a claim that outlived its grant does not count. A namespace the person has just
+ *  created, accepted or opened from their own tracker list is theirs: those callers save it
+ *  with `setSavedNamespace`. */
+export function savePick(ns: string): void {
+  const { whoami, identity } = useStore.getState();
+  // Auth off keeps the pick in this browser alone (`setSavedNamespace`), so it asks nothing.
+  if (!hasPlatformAdminClaim(whoami) || isAuthDisabled()) return setSavedNamespace(ns);
+  keepSavedNamespace(ns);
+  if (!identity) return;
+  listMine(identity.org).then(
+    (rows) => {
+      if (getSavedNamespace() === ns && canReadNamespace(ns, [], rows)) postDefaultNamespace(ns);
+    },
+    () => {}, // fail-quiet: the pick stays in this browser
+  );
+}
 
 /**
  * The caller's identity, for components App renders only once identity is set

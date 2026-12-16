@@ -15,6 +15,7 @@ from typing import Any
 
 from server.code.app.index import gitrepo
 from server.code.domain.index.blame_range import landed_pr_of, sha_text
+from server.observability import degradations
 from server.settings import settings
 
 logger = logging.getLogger("loom.code_index.merge_shas")
@@ -53,7 +54,8 @@ async def mirror_landed(
     git_dir: str, ref: str, numbers: list[int], *, since_unix: int = 0
 ) -> dict[int, str]:
     """{pr_number: sha} for the PRs `ref`'s first-parent history lands, in one git call.
-    Empty on any git failure: the mirror is a fallback, never the answer's gate."""
+    Empty on any git failure, noted unless it timed out: the mirror is a fallback, never
+    the answer's gate."""
     wanted = {int(n) for n in numbers if int(n) > 0}
     if not wanted or not git_dir or not ref:
         return {}
@@ -71,6 +73,8 @@ async def mirror_landed(
     try:
         text = await gitrepo.run(git_dir, *args, timeout_s=settings.code_merge_shas_log_timeout_s)
     except gitrepo.GitError as e:
+        if not isinstance(e, gitrepo.GitTimedOut):
+            degradations.partial("git_mirror", "merge_shas_unread", e)
         logger.info("merge shas: mirror search failed (%s)", e)
         return {}
     return parse_landed(text, wanted)

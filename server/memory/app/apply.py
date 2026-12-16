@@ -10,23 +10,33 @@ tagged q3-migration" or "lock every runbook I wrote last week".
 
 `memory.apply` is that one grammar over loom's existing write paths:
 
-    target   keys | filter | search   (exactly one; `all` is memory.clear)
-    limit    required for filter and search; keys are their own limit
+    target   keys | filter | search | rows   (exactly one; `all` is memory.clear)
+    limit    required for filter and search; keys and rows are their own limit
     action   delete | expire | lock | label | demote
-    dry_run  True by default — the enforcing call says dry_run=false
+    dry_run  True by default — the enforcing call says dry_run=false and names
+             `rows`, the rows a preview answered, each with its version
     reason   required; carried where a column exists (lock_reason,
              expire_reason) and into the trace for every row
 
 Resolution is one primary-key-pinned read (org, namespace, agent[, user,
 session]) with the filters and `LIMIT n + 1` so truncation is reported,
 or one search call, over-fetched per key, read up to one past `limit` of
-the caller's rows. Execution goes through the same
-handlers a single-row call uses — delete, touch, lock — so every guard
+the caller's rows, or for `rows` one bulk read of the named keys under the
+call's exact identity, or one per part when the keys exceed one statement
+parameter. Execution goes through the same handlers a single-row call uses —
+the delete (on ClickHouse the versioned delete), touch, lock — so every guard
 (locks, policy, blacklist) fires per row; a 423 becomes a `refused` row,
 never a failed batch. Label and demote are the two writes loom had no
 single-row op for; they are version rows here, mirrored onto the
 embeddings table the way touch mirrors expiry. Never an ALTER UPDATE on
 loom.memory.
+
+Each write lands only over the head `resolve` returned (`resolved_head`): a row
+written since is `refused`, not written over and not `failed`, which a client
+retries. A row named in `rows` is acted on only while that head carries the
+version the caller names (`apply_named`), so the write changes the rows a
+preview showed, at the versions it showed, and nothing is kept between the
+two calls.
 """
 
 from __future__ import annotations
@@ -37,9 +47,12 @@ from typing import Any
 
 from fastapi import HTTPException
 
+from server.core import pg
+from server.core.ch_params import chunks
 from server.core.datetimes import naive_utc_now, to_naive_utc_second
 from server.core.datetimes import to_naive_utc as _naive
 from server.core.errors import LoomServerError, caller_text
+from server.core.hashing import served_content_sha256
 from server.core.logging_config import request_id_var
 from server.core.numbers import float32
 from server.identity.domain.read_scope import WHOLE_NAMESPACE
@@ -50,13 +63,30 @@ from server.memory.api.models_apply import (
     ApplyLabel,
     ApplyLock,
     ApplyRow,
+    ApplyRowRef,
     ApplyTarget,
 )
-from server.memory.api.models_crud import MemoryDeleteInput, MemoryTouchInput
+from server.memory.api.models_crud import (
+    MemoryDeleteInput,
+    MemoryDeleteOutput,
+    MemoryDeleteVersionInput,
+    MemoryDeleteVersionOutput,
+    MemoryTouchInput,
+)
 from server.memory.api.models_lock import MemoryLockInput
 from server.memory.api.models_search import MemorySearchInput
 from server.memory.domain import lock as _lock
+from server.memory.domain import trust
+from server.memory.domain.delete_marks import TRACE_BODY_SQL, trace_body
+from server.memory.domain.redaction_lineage import is_content_hash
+from server.memory.domain.request_repo import without_request_repo
+from server.memory.domain.resolved_head import (
+    NO_LIVE_HEAD_DETAIL,
+    ROW_CHANGED_DETAIL,
+    ROW_CHANGED_SINCE_PREVIEW_DETAIL,
+)
 from server.memory.domain.search_types import hit_row_key, names_row
+from server.memory.store.pg_memory import AdmissionContendedError
 
 log = logging.getLogger(__name__)
 # The statuses a single-row handler refuses with, rather than fails.
@@ -100,10 +130,37 @@ def _in_window(f: ApplyFilter, created_at: datetime | None) -> bool:
     )
 
 
+def _marks(row: Any) -> dict[str, bool]:
+    """The three marks a wide write shows of a row before it writes: the row is pinned,
+    its attestation binds its current content (the stored hash, as
+    `copy_rules.verified_by_another` reads it), and it carries file rules."""
+    return {
+        "pinned": bool(row.pinned),
+        "verified": trust.attests(row.verified_by, row.verified_sha256, row.content_sha256),
+        "has_files": bool(row.files),
+    }
+
+
+def _mark_clauses(f: ApplyFilter) -> list[str]:
+    """The ClickHouse form of the filter's narrowing predicates, one constant clause for
+    each one given: the rows `_marks` marks, or with `false` the rows it does not."""
+    from server.memory.store.sql import attested_sql
+
+    clauses = []
+    if f.pinned is not None:
+        clauses.append("pinned = 1" if f.pinned else "pinned = 0")
+    if f.verified is not None:
+        clauses.append(attested_sql() if f.verified else "NOT " + attested_sql())
+    if f.has_files is not None:
+        clauses.append("notEmpty(files)" if f.has_files else "empty(files)")
+    return clauses
+
+
 def _matches(f: ApplyFilter, row: Any) -> bool:
     """Whether a row matches the filter, as the ClickHouse read selects it: times to the
     second (a DateTime) and `confidence` as a Float32."""
     tags = set(row.tags or [])
+    marks = _marks(row)
     return (
         row.tombstoned_at is None
         and (not f.memory_type or row.memory_type == f.memory_type)
@@ -114,13 +171,18 @@ def _matches(f: ApplyFilter, row: Any) -> bool:
         and (
             f.confidence_lte is None or float32(row.confidence or 0.0) <= float32(f.confidence_lte)
         )
-        and (not f.source_trace or row.source_trace == f.source_trace)
+        and (not f.source_trace or trace_body(row.source_trace) == f.source_trace)
+        and (f.pinned is None or marks["pinned"] is f.pinned)
+        and (f.verified is None or marks["verified"] is f.verified)
+        and (f.has_files is None or marks["has_files"] is f.has_files)
     )
 
 
 async def resolve(input: Any) -> tuple[list[Any], bool]:
     """Return (rows, truncated). One PK-pinned read for keys/filter; one
-    search call for search. Rows are hydrated MemoryRow objects."""
+    search call for search; for rows one bulk read under the call's exact identity,
+    or one per part when the keys exceed one statement parameter.
+    Rows are hydrated MemoryRow objects."""
     import server.memory.store as memory_repo
 
     identity = memory_repo.Identity(
@@ -139,6 +201,17 @@ async def resolve(input: Any) -> tuple[list[Any], bool]:
             )
             if row is not None:
                 rows.append(row)
+        return rows, False
+    if target.rows:
+        # Only by key under the call's identity, never by `memory_id`: a row no preview
+        # of this identity could show cannot be named.
+        rows = []
+        # One read when the keys fit one statement parameter, as 1,000 keys of 60 bytes
+        # do; ClickHouse refuses a longer parameter, so longer keys are read in parts.
+        for part in chunks([ref.memory_key for ref in target.rows]):
+            rows += await memory_repo.get_many_by_keys(
+                identity, part, strong=True, scope=WHOLE_NAMESPACE
+            )
         return rows, False
     limit = int(input.limit)
     if target.filter:
@@ -181,8 +254,9 @@ async def resolve(input: Any) -> tuple[list[Any], bool]:
             where.append("confidence <= {cl:Float32}")
             params["cl"] = float(f.confidence_lte)
         if f.source_trace:
-            where.append("source_trace = {st:String}")
+            where.append(f"{TRACE_BODY_SQL} = {{st:String}}")
             params["st"] = f.source_trace
+        where += _mark_clauses(f)
         from server.core.ch import get_client
 
         ch = get_client()
@@ -209,17 +283,20 @@ async def resolve(input: Any) -> tuple[list[Any], bool]:
     # No `session_id`: a session filter would leave out a long value's set chunks. One row
     # past `limit` says `truncated`.
     top_k = per_key_fetch(limit + 1)
-    out = await handle_memory_search(
-        MemorySearchInput(
-            org=input.org,
-            namespace=input.namespace,
-            agent=input.agent,
-            user_id=input.user_id,
-            query=target.search.query,
-            top_k=top_k,
-            namespace_scope="this",
+    # Every match, those an instruction file of the request's repository carries
+    # included: a wide write reaches each row it matched.
+    with without_request_repo():
+        out = await handle_memory_search(
+            MemorySearchInput(
+                org=input.org,
+                namespace=input.namespace,
+                agent=input.agent,
+                user_id=input.user_id,
+                query=target.search.query,
+                top_k=top_k,
+                namespace_scope="this",
+            )
         )
-    )
     rows = []
     seen: set[str] = set()
     mine = (input.agent, input.user_id, input.session_id)
@@ -257,6 +334,15 @@ def _clamp(v: float, floor: float) -> float:
     return round(max(floor, min(1.0, v)), 4)
 
 
+def _demoted(row: Any, spec: ApplyDemote) -> tuple[float, float]:
+    """The confidence of `row` as read and the confidence the demotion leaves it. The
+    preview, the write and the answer share this one computation."""
+    conf = float(getattr(row, "confidence", 1.0) or 0.0)
+    if spec.confidence_delta is not None:
+        return conf, _clamp(conf + spec.confidence_delta, spec.floor)
+    return conf, _clamp(conf * float(spec.confidence_factor or 1.0), spec.floor)
+
+
 async def _label(row: Any, spec: ApplyLabel, *, reason: str) -> int:
     import server.memory.store as memory_repo
     from server.core.ch import get_client
@@ -275,8 +361,8 @@ async def _label(row: Any, spec: ApplyLabel, *, reason: str) -> int:
     vrow = memory_repo.build_memory_version_row(
         row, version=version, tags=new, updated_at=memory_repo.written_now()
     )
-    await memory_repo.insert_versions_over_heads([vrow], [row], ch=get_client())
-    await _mirror(row, tags=new)
+    await memory_repo.insert_versions_over_heads([vrow], [row], ch=get_client(), exact=True)
+    await _mirror(row, version=version, tags=new)
     return version
 
 
@@ -284,25 +370,23 @@ async def _demote(row: Any, spec: ApplyDemote, *, reason: str) -> int:
     import server.memory.store as memory_repo
     from server.core.ch import get_client
 
-    conf = float(getattr(row, "confidence", 1.0) or 0.0)
-    if spec.confidence_delta is not None:
-        new_conf = _clamp(conf + spec.confidence_delta, spec.floor)
-    else:
-        new_conf = _clamp(conf * float(spec.confidence_factor or 1.0), spec.floor)
+    conf, new_conf = _demoted(row, spec)
     if abs(new_conf - conf) < 1e-6:
         return 0
     version = memory_repo.version_over(row)
     vrow = memory_repo.build_memory_version_row(
         row, version=version, confidence=new_conf, updated_at=memory_repo.written_now()
     )
-    await memory_repo.insert_versions_over_heads([vrow], [row], ch=get_client())
-    await _mirror(row, confidence=new_conf)
+    await memory_repo.insert_versions_over_heads([vrow], [row], ch=get_client(), exact=True)
+    await _mirror(row, version=version, confidence=new_conf)
     return version
 
 
-async def _mirror(row: Any, **overrides: Any) -> None:
-    """Keep the embeddings rows (what search reads) in step: a versioned
-    re-emit of the key's live rows with the changed columns.
+async def _mirror(row: Any, *, version: int, **overrides: Any) -> None:
+    """Keep the embeddings rows (what search reads) in step: a re-emit of the key's
+    live rows of the content the call read, at `version` (that of the memory row it
+    wrote), with the changed columns; a search row of other content, or at or above
+    `version` (a later write's), keeps its own.
     Never a lightweight UPDATE — its patch part would switch the fact leg's
     codes-first read off for every search. Non-fatal: the
     loom.memory version row already landed; a stray embedding is the known,
@@ -311,33 +395,84 @@ async def _mirror(row: Any, **overrides: Any) -> None:
 
     if row.sensitivity == "high":  # a 'high' head keeps no vector
         return
+    key = memory_repo.identity_key(row)
     try:
-        await memory_repo.reemit_embedding_rows_for_key(
-            row.org,
-            row.namespace,
-            row.agent,
-            row.user_id,
-            row.session_id,
-            row.memory_key,
-            **overrides,
+        # A row written before hashes holds a placeholder every version shares.
+        sha = row.content_sha256
+        if not is_content_hash(sha):
+            sha = served_content_sha256(row.value)
+        await memory_repo.reemit_embedding_rows_for_keys(
+            [(key, {**overrides, "version": version})], of_content={key: sha}
         )
     except Exception as e:  # noqa: BLE001 — the loom.memory row already landed
         log.warning("memory.apply: embeddings mirror failed for %s: %s", row.memory_key, e)
 
 
-async def apply_one(row: Any, input: Any) -> ApplyRow:
-    """Apply `input.action` to one resolved row through the single-row
-    handlers, translating a refusal into a row status."""
-    from server.memory.app.handlers import handle_memory_delete, handle_memory_touch
-    from server.memory.app.lock import handle_memory_lock
-
-    base = {
+def _selected(row: Any) -> dict[str, Any]:
+    """What every answer row says of the head the call read, before any write: its
+    identity, its version and its marks."""
+    return {
         "memory_key": row.memory_key,
         "memory_id": str(row.memory_id),
         "agent": row.agent,
         "user_id": row.user_id,
         "session_id": row.session_id,
+        "version": row.version,
+        **_marks(row),
     }
+
+
+async def apply_named(head: Any | None, ref: ApplyRowRef, input: Any) -> ApplyRow:
+    """Apply `input.action` to one row of `target.rows`: only while `head`, the key's
+    live head under the call's identity, carries the version the caller named. A key
+    with no such head answers the same whether it was never written, is erased or is
+    held by another identity."""
+    if head is None:
+        return ApplyRow(
+            memory_key=ref.memory_key,
+            agent=input.agent,
+            user_id=input.user_id,
+            session_id=input.session_id,
+            status="refused",
+            detail=NO_LIVE_HEAD_DETAIL,
+        )
+    if head.version != ref.version:
+        return ApplyRow(
+            **_selected(head), status="refused", detail=ROW_CHANGED_SINCE_PREVIEW_DETAIL
+        )
+    return await apply_one(head, input)
+
+
+async def _delete(row: Any, ident: dict[str, str], base: dict[str, Any]) -> ApplyRow:
+    """Tombstone `row` only while it is its key's live head. Under Postgres the delete's
+    commit checks the head in its own transaction, so it takes no key lease and runs no
+    check after the tombstone; on ClickHouse the versioned delete does both."""
+    from server.memory.app.handlers import handle_memory_delete, handle_memory_delete_version
+
+    out: MemoryDeleteOutput | MemoryDeleteVersionOutput
+    if pg.enabled():
+        out = await handle_memory_delete(
+            MemoryDeleteInput(**ident, memory_key=row.memory_key), expected_version=row.version
+        )
+    else:
+        out = await handle_memory_delete_version(
+            MemoryDeleteVersionInput(**ident, memory_key=row.memory_key, version=row.version)
+        )
+        if out.reason == "version_changed":
+            return ApplyRow(**base, status="refused", detail=ROW_CHANGED_DETAIL)
+    if out.tombstoned:
+        return ApplyRow(**{**base, "version": out.version}, status="applied")
+    # `found: false`: the key holds no live row, which is what a delete asks for.
+    return ApplyRow(**base, status="noop")
+
+
+async def apply_one(row: Any, input: Any) -> ApplyRow:
+    """Apply `input.action` to one resolved row through the single-row
+    handlers, each held to `row.version`, translating a refusal into a row status."""
+    from server.memory.app.handlers import handle_memory_touch
+    from server.memory.app.lock import handle_memory_lock
+
+    base = _selected(row)
     ident = {
         "org": row.org,
         "namespace": row.namespace,
@@ -353,14 +488,17 @@ async def apply_one(row: Any, input: Any) -> ApplyRow:
             status="refused",
             detail=f"locked {mode}: {row.lock_reason or 'no reason recorded'}",
         )
+    # A demote row that would be written, is written or needs no change states the
+    # confidence before and after; every other row states neither.
+    stated: dict[str, Any] = {}
+    if input.action == "demote":
+        before, after = _demoted(row, input.demote)
+        stated = {"confidence": round(before, 4), "confidence_after": after}
     if input.dry_run:
-        return ApplyRow(**base, status="would_apply")
+        return ApplyRow(**base, **stated, status="would_apply")
     try:
         if input.action == "delete":
-            out = await handle_memory_delete(MemoryDeleteInput(**ident, memory_key=row.memory_key))
-            return ApplyRow(
-                **base, status="applied" if out.tombstoned else "noop", version=out.version
-            )
+            return await _delete(row, ident, base)
         if input.action == "expire":
             spec: ApplyExpire = input.expire
             out_t = await handle_memory_touch(
@@ -370,11 +508,10 @@ async def apply_one(row: Any, input: Any) -> ApplyRow:
                     ttl_seconds=_ttl_from(spec.ttl_seconds, spec.until),
                     on_expire=spec.on_expire,
                     expire_reason=input.reason,
-                )
+                ),
+                expected_version=row.version,
             )
-            return ApplyRow(
-                **base, status="applied" if out_t.touched else "noop", version=out_t.version
-            )
+            return ApplyRow(**{**base, "version": out_t.version}, status="applied")
         if input.action == "lock":
             spec_l: ApplyLock = input.lock
             out_l = await handle_memory_lock(
@@ -385,16 +522,17 @@ async def apply_one(row: Any, input: Any) -> ApplyRow:
                     reason=input.reason,
                     until=spec_l.until,
                     ttl_seconds=spec_l.ttl_seconds,
-                )
+                ),
+                expected_version=row.version,
             )
-            return ApplyRow(
-                **base, status="applied" if out_l.locked else "noop", version=out_l.version
-            )
+            return ApplyRow(**{**base, "version": out_l.version}, status="applied")
         if input.action == "label":
             v = await _label(row, input.label, reason=input.reason)
-            return ApplyRow(**base, status="applied" if v else "noop", version=v or None)
-        v = await _demote(row, input.demote, reason=input.reason)
-        return ApplyRow(**base, status="applied" if v else "noop", version=v or None)
+        else:
+            v = await _demote(row, input.demote, reason=input.reason)
+        if v:
+            return ApplyRow(**{**base, "version": v}, **stated, status="applied")
+        return ApplyRow(**base, **stated, status="noop")
     except HTTPException as e:
         detail = e.detail if isinstance(e.detail, dict) else {"message": str(e.detail)}
         code = str(detail.get("code", e.status_code))
@@ -405,6 +543,10 @@ async def apply_one(row: Any, input: Any) -> ApplyRow:
         return ApplyRow(
             **base, status="failed", detail=f"{code}: {detail.get('message', '')}"[:300]
         )
+    except AdmissionContendedError:
+        # An exact write found another head under the key's fence. A 503 would invite a
+        # retry of the same row; the caller resolves again instead.
+        return ApplyRow(**base, status="refused", detail=ROW_CHANGED_DETAIL)
     except LoomServerError as e:  # a typed error's message is written for the caller
         if e.status_code in _REFUSED_STATUS:
             return ApplyRow(**base, status="refused", detail=caller_text(e)[:300])

@@ -258,18 +258,71 @@ async def test_source_projection_preserves_identity_and_refuses_credentials(
         )
 
 
-async def test_recent_source_keeps_its_open_circuit_when_cache_evicts_an_older_source(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from collections import OrderedDict
-
+async def _probe(monkeypatch: pytest.MonkeyPatch, cluster: str, failure: Exception) -> None:
+    """Run the registration probe against a source whose group read raises `failure`."""
     from server.knowledge.store import query_history_remote as remote
 
     @asynccontextmanager
     async def connection(source: Any) -> Any:
         yield object()
 
-    monkeypatch.setattr(remote, "_BREAKERS", OrderedDict())
+    async def query(client: Any, sql: str, params: Any = None) -> Any:
+        if params is None:  # the grant and role reads
+            return []
+        raise failure
+
+    monkeypatch.setattr(remote, "connection", connection)
+    monkeypatch.setattr(remote, "query", query)
+    monkeypatch.setattr(sources, "review_grants", lambda *a, **kw: SimpleNamespace(read_only=True))
+    await sources.probe(
+        {"cluster": cluster, "databases": ["sales"], "user": "reader", "query_log": True}
+    )
+
+
+@pytest.mark.parametrize("cluster", ["", "main"])
+async def test_probe_words_a_refused_log_read(
+    monkeypatch: pytest.MonkeyPatch, cluster: str
+) -> None:
+    from clickhouse_connect.driver.exceptions import DatabaseError
+
+    refusal = DatabaseError(
+        "Code: 497. DB::Exception: reader: Not enough privileges. To execute this query, it's "
+        "necessary to have the grant SELECT(tables, columns) ON system.query_log. "
+        "(ACCESS_DENIED) (version 26.1.1.1)"
+    )
+    with pytest.raises(ValidationError) as refused:
+        await _probe(monkeypatch, cluster, refusal)
+    words = "query history requires SELECT on system.query_log, its tables and columns included"
+    assert refused.value.message == words + (", and REMOTE to read the cluster" if cluster else "")
+    # The driver's text names the account: it is the cause, never the message.
+    assert refused.value.__cause__ is refusal and refused.value.to_detail() == {
+        "code": "VALIDATION_FAILED",
+        "message": refused.value.message,
+    }
+
+
+async def test_probe_leaves_other_source_errors_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    from clickhouse_connect.driver.exceptions import DatabaseError
+
+    over = DatabaseError(
+        "Code: 241. DB::Exception: Query memory limit exceeded: would use 256.10 MiB. "
+        "(MEMORY_LIMIT_EXCEEDED) (version 26.1.1.1)"
+    )
+    with pytest.raises(DatabaseError) as raised:
+        await _probe(monkeypatch, "", over)
+    assert raised.value is over
+
+
+async def test_recent_source_keeps_its_open_circuit_when_cache_evicts_an_older_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server.knowledge.store import query_history_remote as remote
+
+    @asynccontextmanager
+    async def connection(source: Any) -> Any:
+        yield object()
+
+    remote._BREAKERS.clear()
     monkeypatch.setattr(remote, "connection", connection)
     query = AsyncMock(return_value=[])
     monkeypatch.setattr(remote, "query", query)
@@ -292,15 +345,13 @@ async def test_recent_source_keeps_its_open_circuit_when_cache_evicts_an_older_s
 async def test_remote_group_read_applies_the_history_window_and_group_bound(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from collections import OrderedDict
-
     from server.knowledge.store import query_history_remote as remote
 
     @asynccontextmanager
     async def connection(source: Any) -> Any:
         yield object()
 
-    monkeypatch.setattr(remote, "_BREAKERS", OrderedDict())
+    remote._BREAKERS.clear()
     monkeypatch.setattr(remote, "connection", connection)
     read = AsyncMock(return_value=[{"query_hash": 1}])
     monkeypatch.setattr(remote, "query", read)

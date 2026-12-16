@@ -7,6 +7,14 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import os
+import plistlib
+import pwd
+import re
+import shlex
+import shutil
+import socket
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -15,6 +23,8 @@ import pytest
 
 import server.cli.doctor_client as dc
 from server.cli import _client
+from tests.unit.login_session import empty_home
+from tests.unit.sdk_signin_header import NOT_HEADER_TEXT, no_part
 
 
 def _jwt(**claims: Any) -> str:
@@ -28,6 +38,18 @@ NOW = 1_800_000_000.0
 TOKEN = _jwt(
     sub="bob", org="acme", namespaces=["coding", "docs"], roles=["writer"], exp=NOW + 30 * 86400
 )
+
+
+@pytest.fixture(autouse=True)
+def _outside_any_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """client_checks reads Claude Code settings from the directory it runs in;
+    a call without PWD reads none of the developer's own, nor the machine's
+    managed settings, nor the code hook `loom install` put in the developer's
+    clients (found as `loom install` finds them, through HOME)."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setitem(dc._CLAUDE_MANAGED_DIRS, sys.platform, tmp_path / "managed")
+    monkeypatch.setitem(dc._CLAUDE_MDM_DIRS, sys.platform, tmp_path / "mdm")
 
 
 def _args(**kw: Any) -> argparse.Namespace:
@@ -75,6 +97,51 @@ def _grades(checks: list[tuple[str, str, str]]) -> dict[str, str]:
 
 def _detail(checks: list[tuple[str, str, str]], name: str) -> str:
     return next(d for n, _, d in checks if n == name)
+
+
+def _refused_token() -> tuple[str, str, str]:
+    """A made-up token of three parts that holds a line feed in its last, with the two
+    parts before it."""
+    head, claims, _signature = _jwt(sub="bob", org="acme", exp=NOW + 30 * 86400).split(".")
+    token = f"{head}.{claims}.sk-made\nup-key"
+    return token, head, claims
+
+
+def _no_token_part(checks: list[tuple[str, str, str]], head: str, claims: str) -> bool:
+    """Whether no check's detail holds a part of the token `_refused_token` makes up: its
+    head, its claims, or either side of the line feed in its last part."""
+    return all(
+        no_part(detail) and head not in detail and claims not in detail
+        for _name, _grade, detail in checks
+    )
+
+
+def _presenting() -> tuple[Any, Any, list[str]]:
+    """Stand-ins for the two request functions that keep the token of every call: the
+    server answers health, and 200 with no rows to every op."""
+    presented: list[str] = []
+
+    def get_json(url: str, token: str, timeout: float) -> tuple[int, dict[str, Any]]:
+        presented.append(token)
+        return 200, {"status": "ok", "build_commit": "abcdef1234", "problems": []}
+
+    def post_json(
+        base_url: str, op: str, body: dict[str, Any], token: str, timeout: float
+    ) -> tuple[int, dict[str, Any]]:
+        presented.append(token)
+        return 200, {"rows": []}
+
+    return get_json, post_json, presented
+
+
+def _codex_entry(home: Path) -> None:
+    """A Codex entry for the server these checks look at by default, which reads its
+    bearer from `LOOM_API_KEY`: the entry `loom install --client codex` registers."""
+    (home / ".codex").mkdir()
+    (home / ".codex" / "config.toml").write_text(
+        f'[mcp_servers.loom]\nurl = "{_client.DEFAULT_BASE_URL}/mcp?toolset=coding"\n'
+        'bearer_token_env_var = "LOOM_API_KEY"\n'
+    )
 
 
 # ---- resolution mirrors the hooks ----
@@ -309,6 +376,63 @@ def test_token_lines_expired_soon_and_missing() -> None:
     assert sa[1] == "PASS" and sa[2].startswith("service account sa:x @ o")
 
 
+@pytest.mark.parametrize("copy", ["no copy", "the same token", "another token"])
+def test_a_token_a_header_cannot_carry_fails_the_token_line_and_is_presented_to_no_one(
+    tmp_path: Path, copy: str
+) -> None:
+    """Fails when the client checks hand a token that holds a character outside
+    printable ASCII to a request, grade it other than FAIL with the line that names its
+    source and the fix, hold a part of it in a line, or leave out the checks after it;
+    or when a copy of the same token in the config file is reported as a different one,
+    or a copy that differs is not reported, or is reported with words about a run that
+    passes or advice to paste the refused token elsewhere."""
+    token, head, claims = _refused_token()
+    if copy != "no copy":
+        (tmp_path / ".loom").mkdir()
+        saved = token if copy == "the same token" else TOKEN
+        (tmp_path / ".loom" / "config.json").write_text(json.dumps({"token": saved}))
+    get_json, post_json, presented = _presenting()
+    checks = dc.client_checks(
+        _args(),
+        get_json=get_json,
+        post_json=post_json,
+        home=tmp_path,
+        env={"LOOM_API_KEY": token},
+        tmp=tmp_path,
+        now=NOW,
+    )
+    g = _grades(checks)
+    line = f"the token from LOOM_API_KEY {NOT_HEADER_TEXT}"
+    assert (g["client:token"], _detail(checks, "client:token")) == (
+        "FAIL",
+        f"{line}. Fix: re-copy it.",
+    )
+    assert (g["client:auth"], _detail(checks, "client:auth")) == (
+        "WARN",
+        "skipped: no token to present",
+    )
+    assert presented and not any(presented)
+    assert _no_token_part(checks, head, claims)
+    assert {"client:namespace", "client:recording", "client:reads", "client:flush"} <= set(g)
+    assert ("client:token-shadow" in g) == (copy == "another token")
+    if copy == "another token":
+        assert _detail(checks, "client:token-shadow") == (
+            "~/.loom/config.json `token` hold(s) a different token from the one LOOM_API_KEY "
+            "gave this run, which the `client:token` line refuses: that line has the fix."
+        )
+
+
+def test_a_refused_token_gets_an_agent_the_agents_fix() -> None:
+    """Fails when the token line of a token a header cannot carry tells an agent to copy
+    it again: an agent drops the flag and the variable."""
+    line = f"the token from --token {NOT_HEADER_TEXT}"
+    check = dc.token_check(
+        "", "--token", {}, NOW, _client.DEFAULT_BASE_URL, agent=True, refused=line
+    )
+    assert check[:2] == ("client:token", "FAIL") and check[2].startswith(f"{line}. Fix: drop ")
+    assert "re-copy" not in check[2]
+
+
 def test_degraded_server_warns_with_the_error_codes() -> None:
     get_json, _, _ = _http(
         health=(
@@ -348,6 +472,175 @@ def test_a_repositorys_failing_tier_does_not_make_the_server_warn() -> None:
     assert grade == "PASS" and "status ok" in detail
 
 
+def test_session_search_gaps_are_warn_lines_naming_the_operator() -> None:
+    from server.knowledge.domain.session_refs import GAP_EXTRACTION_OFF, GAP_NO_EMBEDDER
+
+    assert dc.session_gap_checks({"extraction_queue_enabled": True, "fake_embedding": False}) == []
+    # a server that does not answer the field shows no gap
+    assert dc.session_gap_checks({}) == []
+    assert dc.session_gap_checks({"extraction_queue_enabled": False, "fake_embedding": True}) == [
+        ("client:session_search", "WARN", GAP_EXTRACTION_OFF),
+        ("client:session_search", "WARN", GAP_NO_EMBEDDER),
+    ]
+
+
+_AUDIT_WARN = {
+    "code": "audit_writes_dropped",
+    "severity": "warn",
+    "message": "This process could not write 3 audit rows since it started.",
+    "fix": "Read this process's log.",
+}
+
+
+def test_the_servers_warn_problems_are_warn_lines_with_their_fix() -> None:
+    """A `warn` of the server, and an `error` that does not degrade it, is a line of its
+    own: the `client:server` line names only the errors of a degraded server, so without
+    these a client's doctor says nothing of them. An entry the dashboard banner would
+    drop (no `code` or `message`) gives no line."""
+    health = {
+        "problems": [
+            _AUDIT_WARN,
+            {"code": "dev_jwt_secret", "severity": "warn", "message": "The dev secret."},
+            {"code": "revocation_stale", "severity": "warn", "fix": "Wait."},
+            {"code": "code_tier_failing", "severity": "error", "message": "1 tier.", "fix": "F."},
+            {"code": "pending_migrations", "severity": "error", "message": "m", "fix": "f"},
+            {"code": "workers_lease_absent", "severity": "info", "message": "m", "fix": "f"},
+            "not an entry",
+            {"severity": "warn", "message": "m", "fix": "f"},
+        ]
+    }
+    assert dc.server_warning_checks(health) == [
+        (
+            "client:server:audit_writes_dropped",
+            "WARN",
+            "This process could not write 3 audit rows since it started. "
+            "Fix: Read this process's log.",
+        ),
+        ("client:server:dev_jwt_secret", "WARN", "The dev secret."),
+        ("client:server:code_tier_failing", "WARN", "1 tier. Fix: F."),
+    ]
+    assert dc.server_warning_checks({}) == []
+    assert dc.server_warning_checks({"problems": "x"}) == []
+    # A fix that is empty or not text prints the message alone; a code that is empty or
+    # not text gives no line, whatever its severity.
+    odd = [
+        {"code": "a", "severity": "warn", "message": "m", "fix": ""},
+        {"code": "b", "severity": "warn", "message": "m", "fix": 3},
+        {"code": "", "severity": "warn", "message": "m"},
+        {"code": ["c"], "severity": "error", "message": "m"},
+        {"code": "d", "severity": "warn", "message": ""},
+    ]
+    assert dc.server_warning_checks({"problems": odd}) == [
+        ("client:server:a", "WARN", "m"),
+        ("client:server:b", "WARN", "m"),
+    ]
+
+
+def test_client_checks_print_the_servers_warnings_after_the_server_line(tmp_path: Path) -> None:
+    """The warnings follow the line of the server that reported them. A degraded server
+    keeps its one line naming the error codes, and its warnings are still printed."""
+
+    def lines(health: tuple[int, dict[str, Any]]) -> list[tuple[str, str, str]]:
+        get_json, post_json, _ = _http(health=health)
+        return dc.client_checks(
+            _args(),
+            get_json=get_json,
+            post_json=post_json,
+            home=tmp_path,
+            env={"LOOM_BASE_URL": "https://loom.test", "LOOM_API_KEY": TOKEN},
+            tmp=tmp_path,
+            now=NOW,
+        )
+
+    ok = lines((200, {"status": "ok", "build_commit": "b", "problems": [_AUDIT_WARN]}))
+    assert [(n, g) for n, g, _ in ok[:2]] == [
+        ("client:server", "PASS"),
+        ("client:server:audit_writes_dropped", "WARN"),
+    ]
+    assert ok[1][2] == f"{_AUDIT_WARN['message']} Fix: {_AUDIT_WARN['fix']}"
+
+    fake_llm = {"code": "fake_llm", "severity": "error", "message": "m", "fix": "f"}
+    degraded = lines(
+        (503, {"status": "degraded", "build_commit": "b", "problems": [fake_llm, _AUDIT_WARN]})
+    )
+    assert _grades(degraded)["client:server"] == "WARN"
+    assert "fake_llm" in _detail(degraded, "client:server")
+    assert "client:server:fake_llm" not in _grades(degraded)
+    assert [(n, g) for n, g, _ in degraded[:2]] == [
+        ("client:server", "WARN"),
+        ("client:server:audit_writes_dropped", "WARN"),
+    ]
+
+
+def test_capture_review_switch_reads_the_variable_then_the_config(tmp_path: Path) -> None:
+    (tmp_path / ".loom").mkdir()
+    assert dc.capture_review_switch(tmp_path, {}) is None
+    (tmp_path / ".loom" / "config.json").write_text(json.dumps({"capture_review": True}))
+    assert dc.capture_review_switch(tmp_path, {}) is True
+    assert dc.capture_review_switch(tmp_path, {"LOOM_CAPTURE_REVIEW": "off"}) is False
+    assert dc.capture_review_switch(tmp_path, {"LOOM_CAPTURE_REVIEW": "ON"}) is True
+
+
+def test_capture_review_gap_names_the_token_or_the_shared_namespace() -> None:
+    name = "client:capture_review"
+    assert dc.capture_review_checks(None, False, None, "ns") == []
+    assert dc.capture_review_checks(True, True, {"total": 0, "expiring_3d": 0}, "ns") == []
+    # token-cause gap line for a personal namespace
+    assert dc.capture_review_checks(True, False, None, "personal-dev", shaped=True) == [
+        (
+            name,
+            "WARN",
+            "unavailable: capture review — this token does not act as personal-dev's owner; "
+            'use a "My coding agent" token',
+        )
+    ]
+    assert dc.capture_review_checks(True, False, None, "team") == [
+        (
+            name,
+            "WARN",
+            "unavailable: capture review — team is shared; "
+            "memories from your sessions there are saved and used as before",
+        )
+    ]
+    assert dc.capture_review_checks(True, True, {"total": 3}, "ns") == [
+        (
+            name,
+            "WARN",
+            "unavailable: capture review — the server does not support it yet; upgrade the server",
+        )
+    ]
+
+
+def test_capture_review_probe_asks_only_with_the_switch_on() -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
+    own = {"own": False}
+
+    def post_json(
+        base: str, op: str, body: dict[str, Any], token: str, timeout: float
+    ) -> tuple[int, dict[str, Any]]:
+        calls.append((op, body))
+        if op == "namespace.get":
+            return 200, {"found": True, "own_with_personal_token": True, **own}
+        return 200, {"total": 3}
+
+    assert dc.capture_review_probe("https://h", "t", "o", "personal-dev", post_json, False) == []
+    assert calls == []
+    # Not own: the gap line, and no count.
+    checks = dc.capture_review_probe("https://h", "t", "o", "personal-dev", post_json, True)
+    assert [c[1] for c in checks] == ["WARN"]
+    assert "does not act as personal-dev's owner" in checks[0][2]
+    assert [op for op, _ in calls] == ["namespace.get"]
+    # Own: the count, here from a server that lacks `expiring_3d`.
+    calls.clear()
+    own["own"] = True
+    checks = dc.capture_review_probe("https://h", "t", "o", "personal-dev", post_json, True)
+    assert "does not support it yet" in checks[0][2]
+    assert calls[1] == (
+        "memory.proposals",
+        {"org": "o", "namespace": "personal-dev", "count_only": True, "mine": True},
+    )
+
+
 # ---- client wiring ----
 
 
@@ -365,11 +658,15 @@ def test_claude_code_wiring_is_read_from_the_files_claude_code_reads(tmp_path: P
     checks = dc.claude_code_checks(tmp_path, "https://loom.test")
     g = _grades(checks)
     assert g["client:claude-code:mcp"] == "PASS"
-    assert g[
-        "client:claude-code:plugin"
-    ] == "WARN" and "claude plugin install loom@loom" in _detail(
-        checks, "client:claude-code:plugin"
+    assert g["client:claude-code:plugin"] == "WARN"
+    assert (
+        "claude plugin marketplace update loom && "
+        'claude plugin install clickhouse-loom@loom --config "server_url=https://loom.test/mcp?toolset=coding'
+        '&schema_profile=plugin"' in _detail(checks, "client:claude-code:plugin")
     )
+    # a trailing slash on the base gives no empty path segment
+    trailing = dc.claude_code_checks(tmp_path, "https://loom.test/")
+    assert '"server_url=https://loom.test/mcp?' in _detail(trailing, "client:claude-code:plugin")
     # a different server is not "registered" (no plugin yet either)
     assert (
         _grades(dc.claude_code_checks(tmp_path, "https://other.test"))["client:claude-code:mcp"]
@@ -382,6 +679,350 @@ def test_claude_code_wiring_is_read_from_the_files_claude_code_reads(tmp_path: P
     )
 
 
+@pytest.mark.parametrize(
+    "ids", [["loom@loom"], ["clickhouse-loom@loom", "loom@loom"]], ids=["alone", "both"]
+)
+def test_a_loom_at_loom_install_is_told_to_reinstall(tmp_path: Path, ids: list[str]) -> None:
+    record = tmp_path / ".claude" / "plugins" / "installed_plugins.json"
+    record.parent.mkdir(parents=True)
+    install = [{"scope": "user", "installPath": str(tmp_path / "p")}]
+    record.write_text(json.dumps({"version": 2, "plugins": dict.fromkeys(ids, install)}))
+    checks = dc.claude_code_checks(tmp_path, "https://loom.test")
+    assert _grades(checks)["client:claude-code:plugin"] == "WARN"
+    assert _detail(checks, "client:claude-code:plugin").endswith(
+        "Fix: `claude plugin marketplace update loom && claude plugin uninstall loom@loom "
+        "&& claude plugin install clickhouse-loom@loom "
+        '--config "server_url=https://loom.test/mcp?toolset=coding&schema_profile=plugin"`, '
+        "with a `--config` for each other option that was set, `token=…` too if one was set."
+    )
+    # A disabled loom@loom does not load. With nothing else installed the
+    # doctor says so; clickhouse-loom@loom beside it still counts.
+    (tmp_path / ".claude" / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"loom@loom": False}})
+    )
+    disabled = dc.claude_code_checks(tmp_path, "https://loom.test")
+    if ids == ["loom@loom"]:
+        assert _grades(disabled)["client:claude-code:plugin"] == "WARN"
+        assert "not installed" in _detail(disabled, "client:claude-code:plugin")
+        assert _grades(disabled)["client:claude-code:mcp"] == "WARN"
+    else:
+        assert _grades(disabled)["client:claude-code:plugin"] == "PASS"
+        # every recorded id disabled: installed, not missing
+        settings = {"enabledPlugins": {"loom@loom": False, "clickhouse-loom@loom": False}}
+        (tmp_path / ".claude" / "settings.json").write_text(json.dumps(settings))
+        off = dc.claude_code_checks(tmp_path, "https://loom.test")
+        assert _grades(off)["client:claude-code:plugin"] == "WARN"
+        assert "installed but disabled" in _detail(off, "client:claude-code:plugin")
+        assert "`claude plugin enable clickhouse-loom@loom`" in _detail(
+            off, "client:claude-code:plugin"
+        )
+        # the MCP check does not contradict it with "not installed"
+        assert "not installed" not in _detail(off, "client:claude-code:mcp")
+        assert "is disabled" in _detail(off, "client:claude-code:mcp")
+    (tmp_path / ".claude" / "settings.json").unlink()
+    record.write_text(json.dumps({"version": 2, "plugins": {"clickhouse-loom@loom": install}}))
+    assert (
+        _grades(dc.claude_code_checks(tmp_path, "https://loom.test"))["client:claude-code:plugin"]
+        == "PASS"
+    )
+
+
+def test_the_project_settings_decide_whether_the_plugin_loads(tmp_path: Path) -> None:
+    """Claude Code applies the user's enabledPlugins, then the project's
+    settings.json, then its settings.local.json."""
+    home, project = tmp_path / "home", tmp_path / "repo"
+    record = home / ".claude" / "plugins" / "installed_plugins.json"
+    record.parent.mkdir(parents=True)
+    install = [{"scope": "user", "installPath": str(tmp_path / "p")}]
+    record.write_text(json.dumps({"version": 2, "plugins": {"clickhouse-loom@loom": install}}))
+    off = {"enabledPlugins": {"clickhouse-loom@loom": False}}
+    on = {"enabledPlugins": {"clickhouse-loom@loom": True}}
+    (home / ".claude" / "settings.json").write_text(json.dumps(off))
+    (project / ".claude").mkdir(parents=True)
+
+    def grade() -> str:
+        checks = dc.claude_code_checks(home, "https://loom.test", project=project)
+        return _grades(checks)["client:claude-code:plugin"]
+
+    assert grade() == "WARN"  # disabled for the user, nothing in the project
+    (project / ".claude" / "settings.json").write_text(json.dumps(on))
+    assert grade() == "PASS"
+    (project / ".claude" / "settings.local.json").write_text(json.dumps(off))
+    assert grade() == "WARN"
+    # another directory does not see this project's settings
+    elsewhere = dc.claude_code_checks(home, "https://loom.test", project=tmp_path / "other")
+    assert _grades(elsewhere)["client:claude-code:plugin"] == "WARN"
+    # `loom doctor` passes the directory it runs in (PWD)
+    (project / ".claude" / "settings.local.json").unlink()
+    get_json, post_json, _ = _http()
+    env = {"LOOM_BASE_URL": "https://loom.test", "LOOM_API_KEY": TOKEN, "PWD": str(project)}
+    checks = dc.client_checks(
+        _args(), get_json=get_json, post_json=post_json, home=home, env=env, tmp=tmp_path, now=NOW
+    )
+    assert _grades(checks)["client:claude-code:plugin"] == "PASS"
+
+
+def test_a_plugin_the_managed_settings_turn_off_asks_whoever_sets_them(tmp_path: Path) -> None:
+    """`claude plugin enable` cannot outrank the managed settings: when they
+    turn the plugin off, the fix names them instead."""
+    record = tmp_path / ".claude" / "plugins" / "installed_plugins.json"
+    record.parent.mkdir(parents=True)
+    install = [{"scope": "user", "installPath": str(tmp_path / "p")}]
+    record.write_text(json.dumps({"version": 2, "plugins": {"clickhouse-loom@loom": install}}))
+    remote = tmp_path / ".claude" / "remote-settings.json"
+    remote.write_text(json.dumps({"enabledPlugins": {"clickhouse-loom@loom": False}}))
+
+    def detail() -> str:
+        return _detail(
+            dc.claude_code_checks(tmp_path, "https://loom.test"), "client:claude-code:plugin"
+        )
+
+    assert f"turned off in the managed settings in {remote}" in detail()
+    assert "ask whoever sets them" in detail()
+    assert "claude plugin enable" not in detail()
+    # The user's own false, under managed settings that leave the plugin alone.
+    (tmp_path / ".claude" / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"clickhouse-loom@loom": False}})
+    )
+    remote.write_text(json.dumps({"enabledPlugins": {"other@x": True}}))
+    assert "`claude plugin enable clickhouse-loom@loom`" in detail()
+    assert "managed settings" not in detail()
+    # Beside a loom@loom that loads, the move to clickhouse-loom@loom waits for
+    # whoever keeps it off: moving first would leave no plugin.
+    both = {"clickhouse-loom@loom": install, "loom@loom": install}
+    record.write_text(json.dumps({"version": 2, "plugins": both}))
+    (tmp_path / ".claude" / "settings.json").write_text("{}")
+    remote.write_text(json.dumps({"enabledPlugins": {"clickhouse-loom@loom": False}}))
+    assert detail().startswith("`loom@loom` is installed")
+    assert f"The managed settings in {remote}, which override every other" in detail()
+    assert "settings file, turn clickhouse-loom@loom off" in detail()
+    assert "ask whoever sets them to turn it on, then `claude plugin marketplace update" in detail()
+    remote.write_text(json.dumps({"enabledPlugins": {"clickhouse-loom@loom": True}}))
+    assert "managed settings" not in detail()  # the managed settings turn it on: the plain move
+    remote.unlink()
+    assert "managed settings" not in detail()  # nothing keeps it off: the plain move
+
+
+def test_the_start_dir_and_the_managed_settings_decide(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Claude Code applies the project settings of the directory it started
+    in, wherever its Bash tool has moved since, and over every file its
+    managed settings: the highest admin source that sets a key (the
+    server-managed cache, the configuration profiles or HKLM, the managed
+    files), every one with `managedSourcesBehavior: "merge"`, and HKCU only
+    when none sets one."""
+    home, project = tmp_path / "home", tmp_path / "ré😀po"
+    record = home / ".claude" / "plugins" / "installed_plugins.json"
+    record.parent.mkdir(parents=True)
+    install = [{"scope": "user", "installPath": str(tmp_path / "p")}]
+    record.write_text(json.dumps({"version": 2, "plugins": {"clickhouse-loom@loom": install}}))
+    (project / ".claude").mkdir(parents=True)
+    (project / "server").mkdir()
+    off = {"enabledPlugins": {"clickhouse-loom@loom": False}}
+    on = {"enabledPlugins": {"clickhouse-loom@loom": True}}
+    (project / ".claude" / "settings.json").write_text(json.dumps(off))
+    get_json, post_json, _ = _http()
+    env = {
+        "LOOM_BASE_URL": "https://loom.test",
+        "LOOM_API_KEY": TOKEN,
+        "PWD": str(project / "server"),
+        "CLAUDE_CODE_SESSION_ID": "s-1",
+    }
+
+    def grade() -> str:
+        checks = dc.client_checks(
+            _args(),
+            get_json=get_json,
+            post_json=post_json,
+            home=home,
+            env=env,
+            tmp=tmp_path,
+            now=NOW,
+        )
+        return _grades(checks)["client:claude-code:plugin"]
+
+    assert grade() == "PASS"  # no transcript: the subdirectory, with no settings
+    # One `-` per UTF-16 unit: two for the emoji.
+    slug = re.sub(r"[^A-Za-z0-9]", "-", str(tmp_path.resolve())) + "-r---po"
+    (home / ".claude" / "projects" / slug).mkdir(parents=True)
+    transcript = home / ".claude" / "projects" / slug / "s-1.jsonl"
+    transcript.write_text("")
+    assert grade() == "WARN"  # the start directory's settings disable it
+    # Moved outside the start directory's tree: the transcript records it.
+    env["PWD"] = str(tmp_path / "elsewhere")
+    assert grade() == "PASS"  # the transcript records no directory yet
+    transcript.write_text(json.dumps({"type": "user", "cwd": str(project.resolve())}) + "\n")
+    assert grade() == "WARN"
+    env["PWD"] = str(project / "server")
+    drop_ins = tmp_path / "managed" / "managed-settings.d"
+    drop_ins.mkdir(parents=True)
+    (drop_ins / "10-loom.json").write_text(json.dumps(on))
+    assert grade() == "PASS"
+    (drop_ins / ".30-hidden.json").write_text(json.dumps(off))
+    assert grade() == "PASS"  # a hidden drop-in is skipped
+    (drop_ins / "20-off.json").write_text(json.dumps(off))
+    assert grade() == "WARN"  # a later drop-in wins
+    (drop_ins / "20-off.json").unlink()
+    mdm = tmp_path / "mdm" / "com.anthropic.claudecode.plist"
+    mdm.parent.mkdir()
+    mdm.write_text("<plist><dict><key>env</key></dict")
+    assert grade() == "PASS"  # a malformed profile is not a source
+    mdm.write_bytes(plistlib.dumps({"managedSourcesBehavior": "first-wins"}))
+    assert grade() == "PASS"  # a profile with only control keys is not a source
+    mdm.write_bytes(plistlib.dumps(off))
+    assert grade() == "WARN"  # the profile outranks the files
+    user_mdm = (
+        tmp_path / "mdm" / pwd.getpwuid(os.getuid()).pw_name / "com.anthropic.claudecode.plist"
+    )
+    user_mdm.parent.mkdir()
+    user_mdm.write_bytes(plistlib.dumps(on))
+    assert grade() == "PASS"  # the user's profile wins over the machine's
+    remote = home / ".claude" / "remote-settings.json"
+    remote.write_text(json.dumps(off))
+    assert grade() == "WARN"  # the server-managed settings outrank the profiles
+    # The top source decides how admin sources combine.
+    user_mdm.unlink()
+    mdm.write_bytes(plistlib.dumps(on))
+    other = {"enabledPlugins": {"other@x": True}}
+    remote.write_text(json.dumps({**other, "managedSourcesBehavior": "first-wins"}))
+    assert grade() == "WARN"  # only the server-managed settings apply: the project's off
+    remote.write_text(json.dumps(other))
+    assert grade() == "WARN"  # without managedSourcesBehavior, first-wins
+    remote.write_text(json.dumps({**other, "managedSourcesBehavior": "merge"}))
+    assert grade() == "PASS"  # every admin source applies: the profile turns it on
+    remote.write_text(json.dumps({**off, "managedSourcesBehavior": "merge"}))
+    assert grade() == "WARN"  # merged, the server-managed off wins over the profile's on
+    remote.write_text(json.dumps({"managedSourcesBehavior": "merge"}))
+    mdm.write_bytes(plistlib.dumps(other))
+    assert grade() == "PASS"  # a top source of control keys still decides: the files' on
+    # Windows: HKLM ranks with the profiles; HKCU applies only alone.
+    remote.unlink()
+    mdm.unlink()
+    policies: dict[str, dict[str, Any]] = {"HKLM": off}
+    monkeypatch.setattr(
+        dc, "_windows_policy", lambda hive: (hive, policies[hive]) if hive in policies else None
+    )
+    assert grade() == "WARN"  # HKLM outranks the files
+    policies = {"HKCU": off}
+    assert grade() == "PASS"  # the managed files set a key, so HKCU does not apply
+    shutil.rmtree(tmp_path / "managed")
+    (project / ".claude" / "settings.json").write_text(json.dumps(on))
+    assert grade() == "WARN"  # no admin source sets a key: HKCU applies
+    (tmp_path / "managed").mkdir()
+    control_only = {"managedSourcesBehavior": "first-wins"}
+    (tmp_path / "managed" / "managed-settings.json").write_text(json.dumps(control_only))
+    assert grade() == "WARN"  # control keys are no policy: HKCU still applies
+
+
+def test_client_checks_include_native_memory(tmp_path: Path) -> None:
+    """The last lines: the native memory beside Loom, PASS, for each client
+    installed on the machine, in the words loom-status prints."""
+    home = tmp_path / "home"
+    project = tmp_path / "app"
+    memory = home / ".claude" / "projects" / dc._claude_project_folder(project) / "memory"
+    memory.mkdir(parents=True)
+    project.mkdir()
+    (memory / "build_flags.md").write_text("x")
+    get_json, post_json, _ = _http()
+    env = {"LOOM_BASE_URL": "https://loom.test", "LOOM_API_KEY": TOKEN, "PWD": str(project)}
+    checks = dc.client_checks(
+        _args(), get_json=get_json, post_json=post_json, home=home, env=env, tmp=tmp_path, now=NOW
+    )
+    assert checks[-1] == (
+        "client:claude-code:native-memory",
+        "PASS",
+        f"Claude Code auto memory is on for this project: 1 note in ~/{memory.relative_to(home)}"
+        " (decided by default); Loom works beside it",
+    )
+    assert not any(name == "client:codex:native-memory" for name, _, _ in checks)
+
+
+def test_claude_config_dir_moves_the_settings_the_record_and_claude_json(tmp_path: Path) -> None:
+    """CLAUDE_CONFIG_DIR replaces ~/.claude for settings.json and the plugin
+    record, and holds .claude.json."""
+    home, config = tmp_path / "home", tmp_path / "config"
+    (home / ".claude").mkdir(parents=True)
+    (config / "plugins").mkdir(parents=True)
+    install = [{"scope": "user", "installPath": str(tmp_path / "p")}]
+    (config / "plugins" / "installed_plugins.json").write_text(
+        json.dumps({"version": 2, "plugins": {"clickhouse-loom@loom": install}})
+    )
+    get_json, post_json, _ = _http()
+    env = {"LOOM_BASE_URL": "https://loom.test", "LOOM_API_KEY": TOKEN, "PWD": str(tmp_path)}
+
+    def details() -> dict[str, str]:
+        checks = dc.client_checks(
+            _args(),
+            get_json=get_json,
+            post_json=post_json,
+            home=home,
+            env=env,
+            tmp=tmp_path,
+            now=NOW,
+        )
+        return {name: f"{grade} {line}" for name, grade, line in checks}
+
+    assert details()["client:claude-code:plugin"].startswith("WARN")  # ~/.claude has no record
+    env["CLAUDE_CONFIG_DIR"] = str(config)
+    assert details()["client:claude-code:plugin"].startswith("PASS")
+    (config / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"clickhouse-loom@loom": False}})
+    )
+    assert details()["client:claude-code:plugin"].startswith("WARN")
+    assert str(config / ".claude.json") in details()["client:claude-code:mcp"]
+    # The server-managed settings are cached there too.
+    (config / "settings.json").write_text("{}")
+    assert details()["client:claude-code:plugin"].startswith("PASS")
+    (config / "remote-settings.json").write_text(
+        json.dumps({"enabledPlugins": {"clickhouse-loom@loom": False}})
+    )
+    assert details()["client:claude-code:plugin"].startswith("WARN")
+
+
+@pytest.mark.parametrize(
+    ("name", "tail"),
+    [
+        (b"r\x80po", "-r-po"),
+        (b"r\xe2\x82po", "-r-po"),
+        (b"r\xf0\x9f\x98po", "-r-po"),
+        (b"r\x80\x80po", "-r--po"),
+    ],
+)
+def test_a_start_dir_name_that_is_not_utf8_is_found(tmp_path: Path, name: bytes, tail: str) -> None:
+    """Claude Code reads a name that is not UTF-8 with one U+FFFD, so one `-`,
+    per stray byte or cut-off sequence."""
+    home = tmp_path / "home"
+    start = Path(os.fsdecode(os.fsencode(tmp_path.resolve()) + b"/" + name))
+    folder = re.sub(r"[^A-Za-z0-9]", "-", str(tmp_path.resolve())) + tail
+    (home / ".claude" / "projects" / folder).mkdir(parents=True)
+    (home / ".claude" / "projects" / folder / "s-1.jsonl").write_text("")
+    env = {"PWD": str(start / "sub"), "CLAUDE_CODE_SESSION_ID": "s-1"}
+    assert dc._claude_start_dir(home, env) == start
+
+
+def test_client_checks_name_an_override_in_the_directory_they_run_in(tmp_path: Path) -> None:
+    project = tmp_path / "repo"
+    (project / ".claude").mkdir(parents=True)
+    (project / ".claude" / "settings.local.json").write_text(
+        json.dumps({"env": {"LOOM_HOOK_TIMEOUT_MS": "8000"}})
+    )
+    get_json, post_json, _ = _http()
+    env = {"LOOM_BASE_URL": "https://loom.test", "LOOM_API_KEY": TOKEN, "PWD": str(project)}
+    checks = dc.client_checks(
+        _args(),
+        get_json=get_json,
+        post_json=post_json,
+        home=tmp_path,
+        env=env,
+        tmp=tmp_path,
+        now=NOW,
+    )
+    assert str(project / ".claude" / "settings.local.json") in _detail(
+        checks, "client:hook-override"
+    )
+
+
 def test_codex_wiring_is_read_from_config_toml_and_the_plugin_cache(tmp_path: Path) -> None:
     (tmp_path / ".codex").mkdir()
     (tmp_path / ".codex" / "config.toml").write_text(
@@ -390,8 +1031,8 @@ def test_codex_wiring_is_read_from_config_toml_and_the_plugin_cache(tmp_path: Pa
     checks = dc.codex_checks(tmp_path, "https://loom.test")
     g = _grades(checks)
     assert g["client:codex:mcp"] == "PASS"
-    assert g["client:codex:plugin"] == "WARN" and "codex plugin add loom@loom" in _detail(
-        checks, "client:codex:plugin"
+    assert g["client:codex:plugin"] == "WARN" and _detail(checks, "client:codex:plugin").endswith(
+        "Fix: `codex plugin marketplace add ClickHouse/loom && codex plugin add loom@loom`."
     )
     (tmp_path / ".codex" / "config.toml").write_text(
         '[plugins."loom@loom"]\nenabled = true\n'
@@ -402,10 +1043,45 @@ def test_codex_wiring_is_read_from_config_toml_and_the_plugin_cache(tmp_path: Pa
     assert _grades(dc.codex_checks(tmp_path, "https://loom.test"))["client:codex:plugin"] == "WARN"
     (tmp_path / ".codex" / "plugins" / "cache" / "loom" / "loom" / "0.9.38").mkdir(parents=True)
     assert _grades(dc.codex_checks(tmp_path, "https://loom.test"))["client:codex:plugin"] == "PASS"
-    (tmp_path / ".codex" / "config.toml").write_text("")
-    assert "enable `loom@loom`" in _detail(
+    config = tmp_path / ".codex" / "config.toml"
+    config.write_text("")
+    # The plugin from ClickHouse/loom uses http://localhost:7777, so only there is it a fix.
+    assert _detail(dc.codex_checks(tmp_path, "http://localhost:7777"), "client:codex:mcp").endswith(
+        "Fix: `codex plugin marketplace add ClickHouse/loom && codex plugin add loom@loom`, or "
+        "configure [mcp_servers.loom] for http://localhost:7777."
+    )
+    assert _detail(dc.codex_checks(tmp_path, "https://loom.test"), "client:codex:mcp").endswith(
+        "Fix: configure [mcp_servers.loom] for https://loom.test."
+    )
+    # A `loom` marketplace already added may be a deployment's own, with its URL.
+    config.write_text('[marketplaces.loom]\nsource = "example/loom"\n')
+    assert _detail(dc.codex_checks(tmp_path, "https://loom.test"), "client:codex:mcp").endswith(
+        "Fix: `codex plugin add loom@loom`, or configure [mcp_servers.loom] for https://loom.test."
+    )
+    # A local clone as the source: its plugin's URL is unknown, so the add is offered.
+    config.write_text('[marketplaces.loom]\nsource_type = "local"\nsource = "/src/loom"\n')
+    assert "Fix: `codex plugin add loom@loom`, or" in _detail(
         dc.codex_checks(tmp_path, "https://loom.test"), "client:codex:mcp"
     )
+    # A name that only contains ClickHouse/loom is another marketplace.
+    config.write_text(
+        '[marketplaces.loom]\nsource = "https://github.com/ClickHouse/loom-deploy.git"\n'
+    )
+    assert "Fix: `codex plugin add loom@loom`, or" in _detail(
+        dc.codex_checks(tmp_path, "https://loom.test"), "client:codex:mcp"
+    )
+    # ClickHouse/loom's, as given or as Codex records it, brings http://localhost:7777.
+    for source in ("ClickHouse/loom", "https://github.com/ClickHouse/loom.git"):
+        config.write_text(f'[marketplaces.loom]\nsource_type = "git"\nsource = "{source}"\n')
+        assert _detail(dc.codex_checks(tmp_path, "https://loom.test"), "client:codex:mcp").endswith(
+            "Fix: configure [mcp_servers.loom] for https://loom.test."
+        ), source
+        assert _detail(
+            dc.codex_checks(tmp_path, "http://localhost:7777"), "client:codex:mcp"
+        ).endswith(
+            "Fix: `codex plugin add loom@loom`, or configure [mcp_servers.loom] for "
+            "http://localhost:7777."
+        ), source
 
 
 def test_codex_plugin_mcp_mount_is_checked_without_redundant_user_entry(tmp_path: Path) -> None:
@@ -418,7 +1094,7 @@ def test_codex_plugin_mcp_mount_is_checked_without_redundant_user_entry(tmp_path
                 "mcpServers": {
                     "loom": {
                         "type": "http",
-                        "url": "https://loom.test/mcp?toolset=core,coding,tracker,tasks",
+                        "url": "https://loom.test/mcp?toolset=coding",
                         "http_headers_helper": "node helper.mjs",
                     }
                 }
@@ -445,9 +1121,33 @@ def test_codex_plugin_mcp_mount_is_checked_without_redundant_user_entry(tmp_path
     assert "plugin" in _detail(checks, "client:codex:mcp")
 
     config.write_text('[plugins."loom@loom"]\nenabled = false\n')
-    disabled = _grades(dc.codex_checks(tmp_path, "https://loom.test"))
-    assert disabled["client:codex:mcp"] == "WARN"
-    assert disabled["client:codex:plugin"] == "WARN"
+    checks = dc.codex_checks(tmp_path, "https://loom.test")
+    assert _grades(checks)["client:codex:mcp"] == "WARN"
+    assert _grades(checks)["client:codex:plugin"] == "WARN"
+    # The add brings ClickHouse/loom's plugin, at http://localhost:7777, whatever the
+    # cache holds, so it is no fix for loom.test.
+    assert _detail(checks, "client:codex:mcp").endswith(
+        "Fix: configure [mcp_servers.loom] for https://loom.test."
+    )
+    # A cached copy outlives `codex plugin marketplace remove`: the step stays.
+    assert _detail(checks, "client:codex:plugin").endswith(
+        "Fix: `codex plugin marketplace add ClickHouse/loom && codex plugin add loom@loom`."
+    )
+    # A config tomllib cannot read is one warning: Codex reads TOML 1.1 too, so the
+    # file may still work, and nothing else here can be judged.
+    config.write_text('[mcp_servers.loom]\nurl = "https://loom.test/mcp"\n[marketplaces.loom\n')
+    broken = dc.codex_checks(tmp_path, "https://loom.test")
+    assert _grades(broken) == {"client:codex:config": "WARN"}
+    assert "checks are skipped" in _detail(broken, "client:codex:config")
+    # With the marketplace added, the plugin add alone turns the plugin on.
+    for header in ("[marketplaces.loom]", '  [marketplaces."loom"]'):
+        config.write_text(
+            f'{header}\nsource = "ClickHouse/loom"\n[plugins."loom@loom"]\nenabled = false\n'
+        )
+        checks = dc.codex_checks(tmp_path, "https://loom.test")
+        assert _detail(checks, "client:codex:plugin").endswith(
+            "Fix: `codex plugin add loom@loom`."
+        ), header
 
     # Codex replaces the bundled entry whole when the user configures loom.
     config.write_text(
@@ -455,6 +1155,56 @@ def test_codex_plugin_mcp_mount_is_checked_without_redundant_user_entry(tmp_path
         '[mcp_servers.loom]\nurl = "https://other.test/mcp"\n'
     )
     assert _grades(dc.codex_checks(tmp_path, "https://loom.test"))["client:codex:mcp"] == "WARN"
+    # The plugin serves loom.test, so a manual entry turned off beside it is harmless.
+    config.write_text(
+        '[plugins."loom@loom"]\nenabled = true\n'
+        '[mcp_servers.loom-prod]\nurl = "https://loom.test/mcp"\nenabled = false\n'
+    )
+    assert _grades(dc.codex_checks(tmp_path, "https://loom.test"))["client:codex:mcp"] == "PASS"
+    # Where the plugin is elsewhere, turning that entry on would run it beside the
+    # plugin's: the fix is the `loom` override, which replaces the plugin's entry.
+    config.write_text(
+        '[plugins."loom@loom"]\nenabled = true\n'
+        '[mcp_servers.loom-prod]\nurl = "https://elsewhere.test/mcp"\nenabled = false\n'
+    )
+    assert _detail(
+        dc.codex_checks(tmp_path, "https://elsewhere.test"), "client:codex:mcp"
+    ).endswith("Fix: configure [mcp_servers.loom] for https://elsewhere.test.")
+    # A disabled `loom` itself replaces the plugin's entry, so turning it on is the fix,
+    # even listed after another disabled name for the same server.
+    config.write_text(
+        '[plugins."loom@loom"]\nenabled = true\n'
+        '[mcp_servers.loom-prod]\nurl = "https://elsewhere.test/mcp"\nenabled = false\n'
+        '[mcp_servers.loom]\nurl = "https://elsewhere.test/mcp"\nenabled = false\n'
+    )
+    detail = _detail(dc.codex_checks(tmp_path, "https://elsewhere.test"), "client:codex:mcp")
+    assert detail.startswith(
+        "[mcp_servers.loom] in ~/.codex/config.toml points at https://elsewhere.test"
+    )
+    assert detail.endswith("Fix: set `enabled = true` or delete the `enabled` key.")
+    config.write_text(
+        '[plugins."loom@loom"]\nenabled = true\n'
+        '[mcp_servers.loom]\nurl = "https://other.test/mcp"\n'
+    )
+    # The entry points elsewhere, so the entry is the fix.
+    assert _detail(dc.codex_checks(tmp_path, "https://loom.test"), "client:codex:mcp").endswith(
+        "Fix: configure [mcp_servers.loom] for https://loom.test."
+    )
+    # At http://localhost:7777 the add would reach, so each case below loses it to
+    # one guard alone. An override with the plugin off: Codex replaces its entry.
+    config.write_text(
+        '[plugins."loom@loom"]\nenabled = false\n'
+        '[mcp_servers.loom]\nurl = "https://other.test/mcp"\n'
+    )
+    local = "http://localhost:7777"
+    assert _detail(dc.codex_checks(tmp_path, local), "client:codex:mcp").endswith(
+        f"Fix: configure [mcp_servers.loom] for {local}."
+    )
+    # The plugin is there and on (its copy points at loom.test), so its URL is wrong.
+    config.write_text('[plugins."loom@loom"]\nenabled = true\n')
+    assert _detail(dc.codex_checks(tmp_path, local), "client:codex:mcp").endswith(
+        f"Fix: configure [mcp_servers.loom] for {local}."
+    )
 
 
 def test_claude_code_registration_token_is_probed(tmp_path: Path) -> None:
@@ -465,7 +1215,7 @@ def test_claude_code_registration_token_is_probed(tmp_path: Path) -> None:
         json.dumps(
             {
                 "mcpServers": {
-                    "loom": {
+                    "loom-team": {
                         "type": "http",
                         "url": "https://loom.test/mcp",
                         "headers": {"Authorization": f"Bearer {TOKEN}"},
@@ -481,8 +1231,12 @@ def test_claude_code_registration_token_is_probed(tmp_path: Path) -> None:
     g = _grades(checks)
     assert g["client:claude-code:mcp-token"] == "FAIL"
     d = _detail(checks, "client:claude-code:mcp-token")
-    assert "~/.claude.json mcpServers.loom" in d and "kid unknown" in d and "failed to connect" in d
-    assert "claude mcp remove" in d
+    assert (
+        "~/.claude.json mcpServers.loom-team" in d
+        and "kid unknown" in d
+        and "failed to connect" in d
+    )
+    assert "`claude mcp remove loom-team -s user` then" in d
     _, accepted, _ = _http()
     ok = dc.claude_code_checks(tmp_path, "https://loom.test", post_json=accepted, now=NOW)
     assert _grades(ok)["client:claude-code:mcp-token"] == "PASS"
@@ -550,16 +1304,209 @@ def test_codex_registration_env_var_is_checked_and_probed(tmp_path: Path) -> Non
     )
     none = dc.codex_checks(tmp_path, "https://loom.test", env={}, post_json=accepted, now=NOW)
     assert "client:codex:mcp-token" not in _grades(none)
+    # An entry marked `enabled = false` is one Codex does not start.
+    (tmp_path / ".codex" / "config.toml").write_text(
+        '[mcp_servers.loom]\nurl = "https://loom.test/mcp"\nenabled = false\n'
+        'bearer_token_env_var = "LOOM_API_KEY"\n'
+    )
+    off = dc.codex_checks(tmp_path, "https://loom.test", env={}, post_json=accepted, now=NOW)
+    assert _grades(off)["client:codex:mcp"] == "WARN"
+    assert _detail(off, "client:codex:mcp").endswith(
+        "[mcp_servers.loom] in ~/.codex/config.toml points at https://loom.test but is "
+        "marked `enabled = false`, so Codex does not start it. Fix: set `enabled = true` or "
+        "delete the `enabled` key."
+    )
+    assert "client:codex:mcp-token" not in _grades(off)
+    # With no plugin, any name turned off is the one to turn on.
+    (tmp_path / ".codex" / "config.toml").write_text(
+        '[mcp_servers.loom-prod]\nurl = "https://loom.test/mcp"\nenabled = false\n'
+    )
+    assert _detail(dc.codex_checks(tmp_path, "https://loom.test"), "client:codex:mcp").startswith(
+        "[mcp_servers.loom-prod] in ~/.codex/config.toml points at https://loom.test but is "
+        "marked `enabled = false`"
+    )
+    # Another server's entry first: the one that reaches this server is read,
+    # with its own bearer variable.
+    (tmp_path / ".codex" / "config.toml").write_text(
+        '[mcp_servers.github]\nurl = "https://api.github.test/mcp"\n'
+        'bearer_token_env_var = "GITHUB_PAT"\n'
+        '[mcp_servers.loom]\nurl = "https://loom.test/mcp"\nbearer_token_env_var = "LOOM_API_KEY"\n'
+    )
+    both = dc.codex_checks(tmp_path, "https://loom.test", env={}, post_json=accepted, now=NOW)
+    assert _grades(both)["client:codex:mcp"] == "PASS"
+    assert _detail(both, "client:codex:mcp").startswith("[mcp_servers.loom] ")
+    assert "$LOOM_API_KEY" in _detail(both, "client:codex:mcp-token")
+
+
+_CODEX_REFUSED = (
+    f"the token from $LOOM_API_KEY (named by ~/.codex/config.toml) {NOT_HEADER_TEXT}. Fix: "
+    "re-export LOOM_API_KEY with a fresh token (`loom mint-token --save` prints one)."
+)
+
+
+@pytest.mark.parametrize("flag", [None, TOKEN], ids=["no flag", "a good --token"])
+def test_a_codex_bearer_a_header_cannot_carry_fails_its_line_and_is_presented_to_no_one(
+    tmp_path: Path, flag: str | None
+) -> None:
+    """Fails when the Codex registration check hands a request the token of the variable
+    its entry names while that token holds a character outside printable ASCII, also
+    beside a `--token` that is sent; grades it other than FAIL with the line that names
+    the variable; drops the token line; or holds a part of the token in a line."""
+    token, head, claims = _refused_token()
+    _codex_entry(tmp_path)
+    get_json, post_json, presented = _presenting()
+    checks = dc.client_checks(
+        _args(token=flag),
+        get_json=get_json,
+        post_json=post_json,
+        home=tmp_path,
+        env={"LOOM_API_KEY": token},
+        tmp=tmp_path,
+        now=NOW,
+    )
+    g = _grades(checks)
+    assert g["client:token"] == ("PASS" if flag else "FAIL")
+    assert (g["client:codex:mcp-token"], _detail(checks, "client:codex:mcp-token")) == (
+        "FAIL",
+        _CODEX_REFUSED,
+    )
+    assert presented and set(presented) <= {"", flag or ""}
+    assert _no_token_part(checks, head, claims)
+
+
+def _refused_connections(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("a check opened a connection")
+
+    monkeypatch.setattr(socket, "getaddrinfo", refuse)
+    monkeypatch.setattr(socket, "create_connection", refuse)
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+
+
+def _doctor_with_a_refused_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Any, str, str]:
+    """The `doctor` module set to run its client checks as the command does, with the
+    command's own `post_op` building any request, in a home with a Codex entry and a
+    `LOOM_API_KEY` a header cannot carry: the server answers health and every
+    connection is refused. Answers the module and the token's first two parts."""
+    from server.cli import doctor
+
+    home = empty_home(monkeypatch, tmp_path)
+    token, head, claims = _refused_token()
+    _codex_entry(home)
+    health = (200, {"status": "ok", "build_commit": "abcdef1234", "problems": []})
+    monkeypatch.setattr(_client, "get_json", lambda url, token, timeout=5.0: health)
+    _refused_connections(monkeypatch)
+    checks = dc.client_checks
+    env = {"LOOM_API_KEY": token}
+    monkeypatch.setattr(
+        dc,
+        "client_checks",
+        lambda args, **sends: checks(args, home=home, env=env, tmp=home, now=NOW, **sends),
+    )
+    return doctor, head, claims
+
+
+_EVERY_CLIENT_LINE = {
+    "client:server",
+    "client:token",
+    "client:auth",
+    "client:namespace",
+    "client:recording",
+    "client:reads",
+    "client:codex:mcp",
+    "client:codex:mcp-token",
+    "client:flush",
+}
+
+
+def test_the_client_report_holds_every_check_beside_a_codex_bearer_a_header_cannot_carry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when the client checks of `loom doctor`, sent with the command's own
+    request function, answer one line in place of the report, lose the token line or the
+    Codex line, open a connection, or hold a part of the token in a line."""
+    doctor, head, claims = _doctor_with_a_refused_key(tmp_path, monkeypatch)
+    checks = doctor._client_checks(_args())
+    g = _grades(checks)
+    assert _EVERY_CLIENT_LINE <= set(g) and "client" not in g
+    assert (g["client:token"], g["client:codex:mcp-token"]) == ("FAIL", "FAIL")
+    assert _detail(checks, "client:codex:mcp-token") == _CODEX_REFUSED
+    assert _no_token_part(checks, head, claims)
+
+
+def test_a_static_bearer_a_header_cannot_carry_fails_its_line_and_is_not_sent(
+    tmp_path: Path,
+) -> None:
+    """Fails when the check of a static bearer read from another program's entry hands a
+    request one that holds a character outside printable ASCII, grades it other than
+    FAIL with the line that names the entry, or holds a part of it in the line."""
+    head, claims, _signature = TOKEN.split(".")
+    bearer = f"{head}.{claims}.sk-made\u00e9up-key"
+    entry = {"url": "https://loom.test/mcp", "headers": {"Authorization": f"Bearer {bearer}"}}
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".claude.json").write_text(json.dumps({"mcpServers": {"loom": entry}}))
+    get_json, post_json, presented = _presenting()
+    checks = dc.claude_code_checks(tmp_path, "https://loom.test", post_json=post_json, now=NOW)
+    detail = _detail(checks, "client:claude-code:mcp-token")
+    assert _grades(checks)["client:claude-code:mcp-token"] == "FAIL"
+    assert detail.startswith(
+        f"the token from ~/.claude.json mcpServers.loom {NOT_HEADER_TEXT}. Fix: `claude mcp remove"
+    )
+    assert presented == []
+    assert _no_token_part(checks, head, claims)
+
+
+def test_the_code_access_check_skips_a_credential_a_header_cannot_carry() -> None:
+    """Fails when the code access check posts with a credential that holds a character
+    outside printable ASCII, or skips the credential beside it."""
+    head, claims, _signature = TOKEN.split(".")
+    bearer = f"{head}.{claims}.sk-made\u00e9up-key"
+    get_json, post_json, presented = _presenting()
+    credentials = [("user-scope 'loom'", bearer), ("plugin/hooks", TOKEN)]
+    dc.code_access_check("acme/app", "https://loom.test", credentials, post_json)
+    assert presented == [TOKEN]
+
+
+@pytest.mark.parametrize("as_json", [True, False], ids=["--json", "the table"])
+def test_the_doctor_command_exits_one_and_prints_every_client_check_beside_a_refused_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any, as_json: bool
+) -> None:
+    """Fails when `loom doctor --client`, given a `LOOM_API_KEY` a header cannot carry,
+    exits other than 1, prints one line in place of its client checks, leaves the token
+    line out of the table or of either list of the JSON form, or prints a part of the
+    token."""
+    doctor, head, claims = _doctor_with_a_refused_key(tmp_path, monkeypatch)
+    monkeypatch.setattr(doctor, "_run_doctor_checks", lambda *_: [("python", "PASS", "3.12")])
+    monkeypatch.setattr(doctor, "_doctor_problems", lambda: [])
+    line = f"the token from LOOM_API_KEY {NOT_HEADER_TEXT}. Fix: re-copy it."
+    args = argparse.Namespace(json=as_json, client=True, server_url=None, token=None)
+    assert doctor._cmd_doctor(args) == 1
+    out = capsys.readouterr().out
+    assert no_part(out) and head not in out and claims not in out
+    if as_json:
+        report = json.loads(out)
+        assert report["ok"] is False
+        for listed in (report["checks"], report["client_checks"]):
+            assert _EVERY_CLIENT_LINE <= {c["name"] for c in listed}
+            assert {"name": "client:token", "grade": "FAIL", "detail": line} in listed
+    else:
+        table = [row for row in out.splitlines() if row.startswith("  [")]
+        assert all(any(f"  {name}  " in row for row in table) for name in _EVERY_CLIENT_LINE)
+        assert any(row.startswith("  [FAIL]  client:token ") and line in row for row in table)
 
 
 def test_stranded_flush_jobs_are_a_warning_with_the_cause(tmp_path: Path) -> None:
     now_ms = int(NOW * 1000)
     (tmp_path / f"loom-flush-{now_ms - 2_000_000}-1.json").write_text("{}")  # 33 min old
+    (tmp_path / f"loom-record-Stop-{now_ms - 2_000_000}-1.json").write_text("{}")  # a payload
     (tmp_path / f"loom-flush-{now_ms - 1000}-2.json").write_text("{}")  # in flight
     (tmp_path / "unrelated.json").write_text("{}")
     name, grade, detail = dc.flush_check(tmp_path, NOW)
-    assert grade == "WARN" and "1 capture job" in detail and "fail open" in detail
+    assert grade == "WARN" and "2 capture job" in detail and "fail open" in detail
     (tmp_path / f"loom-flush-{now_ms - 2_000_000}-1.json").unlink()
+    (tmp_path / f"loom-record-Stop-{now_ms - 2_000_000}-1.json").unlink()
     name, grade, detail = dc.flush_check(tmp_path, NOW)
     assert grade == "PASS" and "1 in flight" in detail
 
@@ -590,6 +1537,77 @@ def test_doctor_client_flag_appends_the_lines_and_json_carries_them(
         argparse.Namespace(json=False, client=False, server_url=None, token=None)
     )
     assert rc == 0 and "client:" not in capsys.readouterr().out
+
+
+def _server_line(code: str) -> tuple[str, str, str]:
+    return (f"client:server:{code}", "WARN", f"the server's {code}. Fix: f")
+
+
+def test_only_a_host_warning_or_failure_hides_the_servers_line() -> None:
+    """The host's own `problem:<code>` line graded WARN or FAIL already prints the code. A
+    host PASS (an `info` there) hides nothing, or the server's warning would be lost; the
+    whole code is compared, since a code can hold a colon."""
+    from server.cli import doctor
+
+    host = [
+        ("python", "PASS", "3.12"),
+        ("problem:a", "WARN", "m"),
+        ("problem:b", "FAIL", "m"),
+        ("problem:c", "PASS", "m"),
+        ("problem:provider_failing:gemini:embeddings", "WARN", "m"),
+    ]
+    server, token = ("client:server", "PASS", "ok"), ("client:token", "PASS", "ok")
+    codes = ("a", "b", "c", "provider_failing:gemini:embeddings", "provider_failing:gemini", "d")
+    client = [server, *(_server_line(code) for code in codes), token]
+    assert doctor._without_repeated_problems(host, client) == [
+        server,
+        _server_line("c"),
+        _server_line("provider_failing:gemini"),
+        _server_line("d"),
+        token,
+    ]
+
+
+def test_a_server_warning_the_host_list_holds_is_printed_once(
+    monkeypatch: Any, capsys: Any
+) -> None:
+    """On the server's own host both lists hold a code such as `fake_llm`: it is printed as
+    the host's line only, in the table and in both JSON lists."""
+    from server.cli import doctor
+
+    host = [
+        ("problem:fake_llm", "WARN", "A fake LLM. Fix: set a provider."),
+        ("problem:repo_jobs_unsandboxed", "PASS", "m"),
+    ]
+    monkeypatch.setattr(doctor, "_run_doctor_checks", lambda *_: list(host))
+    monkeypatch.setattr(doctor, "_doctor_problems", lambda: [])
+    monkeypatch.setattr(
+        doctor,
+        "_client_checks",
+        lambda args: [
+            ("client:server", "PASS", "https://loom.test"),
+            _server_line("fake_llm"),
+            _server_line("repo_jobs_unsandboxed"),
+            _server_line("audit_writes_dropped"),
+        ],
+    )
+    kept = {"client:server:repo_jobs_unsandboxed", "client:server:audit_writes_dropped"}
+    rc = doctor._cmd_doctor(argparse.Namespace(json=True, client=True, server_url=None, token=None))
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    for listed in (out["checks"], out["client_checks"]):
+        names = {c["name"] for c in listed}
+        assert "client:server:fake_llm" not in names and kept <= names
+
+    rc = doctor._cmd_doctor(
+        argparse.Namespace(json=False, client=True, server_url=None, token=None)
+    )
+    text = capsys.readouterr().out
+    assert rc == 0 and "client:server:fake_llm" not in text
+    # The closing line names every warning again: count over the table's lines only.
+    table = [line for line in text.splitlines() if line.startswith("  [")]
+    assert len([line for line in table if "fake_llm" in line]) == 1
+    assert all(any(name in line for line in table) for name in kept)
 
 
 def test_client_checks_never_crash_the_doctor(monkeypatch: Any) -> None:
@@ -719,3 +1737,129 @@ def test_an_agent_is_checked_for_no_one_against_the_doctors_server(
     assert g["client:recording"] == g["client:reads"] == "WARN"
     assert all("check auth first" not in c[2] for c in checks if c[0].startswith("client:"))
     assert all(TOKEN not in str(call) for call in seen.values())
+
+
+# ---- the commands a fix names ----
+
+
+@pytest.mark.parametrize("reachable", [True, False], ids=["answers", "no answer"])
+def test_a_doctor_run_prints_no_credential_of_its_server_address(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reachable: bool
+) -> None:
+    """Fails when a line of `loom doctor --client` holds the user name or the password
+    of the address the doctor resolved: in the server's line, in a fix that names the
+    address, or in the reason a request to it failed."""
+
+    def refuse(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("the doctor opened a connection")
+
+    monkeypatch.setattr(socket, "getaddrinfo", refuse)
+    monkeypatch.setattr(socket, "create_connection", refuse)
+    for folder in (".claude", ".codex"):
+        (tmp_path / folder).mkdir()
+    env = {
+        "LOOM_BASE_URL": "https://robot:s3cret@loom.test",
+        "LOOM_CLIENT_ID": "ci",
+        "LOOM_WORKLOAD_TOKEN": "proof",
+    }
+    get_json, post_json, _ = _http()
+    if not reachable:
+        get_json, post_json = _client.get_json, _client.post_op
+    checks = dc.client_checks(
+        _args(),
+        get_json=get_json,
+        post_json=post_json,
+        home=tmp_path,
+        env=env,
+        tmp=tmp_path,
+        now=NOW,
+    )
+    text = "\n".join(" ".join(check) for check in checks)
+    assert "s3cret" not in text and "robot" not in text
+    assert _grades(checks)["client:server"] == ("PASS" if reachable else "FAIL")
+    assert "https://loom.test" in _detail(checks, "client:server")
+    assert "`loom call --server https://loom.test namespace.list_mine`" in _detail(
+        checks, "client:token"
+    )
+    assert "points at https://loom.test" in _detail(checks, "client:claude-code:mcp")
+    assert "<server-url>/mcp?toolset=coding" in _detail(checks, "client:claude-code:plugin")
+
+
+def test_an_address_no_request_can_be_built_from_fails_the_server_line(tmp_path: Path) -> None:
+    """Fails when an address the transport refuses to build a request from ends the
+    client checks with the transport's error, which quotes the address whole."""
+    env = {"LOOM_BASE_URL": "//robot:s3cret@loom.test", "LOOM_API_KEY": TOKEN}
+    checks = dc.client_checks(
+        _args(),
+        get_json=_client.get_json,
+        post_json=_client.post_op,
+        home=tmp_path,
+        env=env,
+        tmp=tmp_path,
+        now=NOW,
+    )
+    text = "\n".join(" ".join(check) for check in checks)
+    assert _grades(checks)["client:server"] == "FAIL"
+    assert "s3cret" not in text and "robot" not in text
+
+
+def test_an_install_fix_wires_the_server_and_the_token_the_doctor_checked(
+    tmp_path: Path,
+) -> None:
+    """Fails when the `loom install` a fix names leaves out the `--server-url` the doctor
+    was given, or lets a shell run it with another token than the one the doctor
+    checked: run as printed it would wire the server and the token this machine
+    resolves. Fails too when a run given neither prints an option."""
+    (tmp_path / ".claude").mkdir()
+    get_json, post_json, _ = _http()
+
+    def fix(**given: Any) -> str:
+        checks = dc.client_checks(
+            _args(**given),
+            get_json=get_json,
+            post_json=post_json,
+            home=tmp_path,
+            env={"LOOM_API_KEY": TOKEN},
+            tmp=tmp_path,
+            now=NOW,
+        )
+        return _detail(checks, "client:claude-code:mcp").rsplit(" or ", 1)[1]
+
+    assert fix() == "`loom install --client claude-code`."
+    other = _jwt(sub="eve", org="acme", namespaces=["coding"], exp=NOW + 30 * 86400)
+    assert fix(server_url="https://staging.test", token=other) == (
+        "`loom install --client claude-code --server-url https://staging.test --token '<token>'`."
+    )
+    assert fix(server_url="https://robot:s3cret@staging.test") == (
+        "`loom install --client claude-code --server-url '<server-url>'`."
+    )
+
+
+def test_a_fix_names_the_entry_it_replaces_as_one_word(tmp_path: Path) -> None:
+    """Fails when the `loom install` a fix names leaves out the name of the entry it
+    replaces, splits a name that holds a space into two words, or prints a name that
+    begins with a dash as a word of its own, which the parser reads as an option."""
+    (tmp_path / ".claude").mkdir()
+    stale = _jwt(sub="bob", org="acme", exp=NOW - 3600)
+    entry = {"url": "https://loom.test/mcp", "headers": {"Authorization": f"Bearer {stale}"}}
+    (tmp_path / ".claude.json").write_text(json.dumps({"mcpServers": {"my loom": entry}}))
+    checks = dc.claude_code_checks(tmp_path, "https://loom.test", now=NOW, env={})
+    command = _detail(checks, "client:claude-code:mcp-token").split("`")[3]
+    assert shlex.split(command) == [
+        "loom",
+        "install",
+        "--client",
+        "claude-code",
+        "--name",
+        "my loom",
+        "--token",
+        "<token>",
+    ]
+    [(_, _, detail)] = dc.codex_limits_check([("-staging", {})])
+    assert shlex.split(detail.split("`")[1]) == [
+        "loom",
+        "install",
+        "--client",
+        "codex",
+        "--name=-staging",
+    ]

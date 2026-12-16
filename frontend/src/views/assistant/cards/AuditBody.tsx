@@ -2,7 +2,9 @@ import { useState } from "react";
 import { Badge, type BadgeState } from "@clickhouse/click-ui/Badge";
 import type { NamespaceAuditFinding, NamespaceAuditResult, NamespaceAuditSeverity } from "../../../api";
 import { IconButton } from "../../../components/IconButton";
+import { AuditOverTimeSection, type WorklistStarter } from "./AuditOverTime";
 import { CardKey } from "./linked";
+import type { OverTimeRead } from "./overTime";
 import { useCardSection } from "./section";
 import { useStore } from "../../../lib/state";
 
@@ -10,7 +12,8 @@ import { useStore } from "../../../lib/state";
  * The audit card's body: what `namespace.audit` read over its window, as the CLI table
  * prints it — the summary line, the findings sorted critical → warning → info, and the
  * checks that could not run. Samples are keys and counts only (the op never returns a
- * value); a key sample opens that memory in the drawer. It never writes: the remedy for
+ * value); a key sample opens that memory in the drawer. Under them, "Over time" shows the
+ * finding counts stored by day, when the card holds them. It never writes: the remedy for
  * what it names is the optimize recipe the owner's agent runs with approval.
  */
 
@@ -79,8 +82,19 @@ export function sampleText(sample: Record<string, unknown>): string {
     .join(", ");
 }
 
-export function AuditBody({ result }: { result: NamespaceAuditResult }) {
+/** A finding's row id under the card's prefix: "Over time" moves the focus into it. */
+const findingRowId = (prefix: string, code: string) => `${prefix}-audit-finding-${code}`;
+
+export function AuditBody({
+  result,
+  worklist,
+}: {
+  result: NamespaceAuditResult & OverTimeRead;
+  /** The worklist starter, which a worklist row of "Over time" runs. */
+  worklist: WorklistStarter;
+}) {
   const inspect = useStore((s) => s.inspect);
+  const { prefix } = useCardSection();
   const [open, setOpen] = useState<Set<string>>(new Set());
   const toggle = (code: string) => {
     setOpen((prev) => {
@@ -89,6 +103,11 @@ export function AuditBody({ result }: { result: NamespaceAuditResult }) {
       else next.add(code);
       return next;
     });
+  };
+  // Expand a finding's row and move the focus to its toggle, which says it is open.
+  const openFinding = (code: string) => {
+    setOpen((prev) => new Set(prev).add(code));
+    document.getElementById(findingRowId(prefix, code))?.querySelector("button")?.focus();
   };
   const findings = sortFindings(result.findings);
   const s = result.summary;
@@ -111,7 +130,7 @@ export function AuditBody({ result }: { result: NamespaceAuditResult }) {
           / sets {s.sets.toLocaleString()} (ratio{" "}
           {s.get_search_ratio.toLocaleString(undefined, { maximumFractionDigits: 1 })})
           {s.inspector_calls > 0 &&
-            ` · ${s.inspector_calls.toLocaleString()} dashboard and assistant calls not counted`}
+            ` · ${s.inspector_calls.toLocaleString()} dashboard, assistant and command-line inspection calls not counted`}
           {(s.typed_gets ?? 0) > 0 &&
             ` · ${(s.typed_gets ?? 0).toLocaleString()} procedure reads left out of the ratio`}
         </span>
@@ -175,6 +194,14 @@ export function AuditBody({ result }: { result: NamespaceAuditResult }) {
         approval (<span className="font-mono">docs/guides/optimize-namespace.md</span>). The dashboard shows; it does
         not rewrite.
       </p>
+
+      <AuditOverTimeSection
+        result={result}
+        findingCodes={new Set(findings.map((f) => f.code))}
+        auditLabel={humanizeAuditCode}
+        onOpenFinding={openFinding}
+        worklist={worklist}
+      />
     </div>
   );
 }
@@ -214,10 +241,12 @@ function FindingRows({
   onInspect: (key: string) => void;
 }) {
   // Unique in the conversation, which may hold two audit cards.
-  const detailId = `${useCardSection().prefix}-audit-detail-${f.code}`;
+  const { prefix } = useCardSection();
+  const detailId = `${prefix}-audit-detail-${f.code}`;
   return (
     <>
       <tr
+        id={findingRowId(prefix, f.code)}
         className="border-t border-border align-top"
         data-testid="audit-finding"
         data-code={f.code}

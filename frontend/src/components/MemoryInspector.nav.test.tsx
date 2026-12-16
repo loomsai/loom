@@ -87,7 +87,7 @@ vi.mock("../api", async (importOriginal) => {
   };
 });
 vi.mock("./SessionBriefPanel", () => ({ SessionBriefPanel: () => null }));
-import { getConversationThread, getMemory, memoryRelated, relatedFacts } from "../api";
+import { getConversationThread, getMemory, getProvenance, memoryRelated, relatedFacts } from "../api";
 
 const writer: WhoAmI = {
   authenticated: true,
@@ -183,6 +183,37 @@ describe("an entity on a memory opens in place", () => {
     await new Promise((r) => setTimeout(r, 50));
     expect(h1).toHaveFocus();
     expect(screen.getByRole("button", { name: "Opener" })).not.toHaveFocus();
+  });
+
+  it("returns focus to the opener's row when the list replaces its buttons", async () => {
+    const page = (drawer: boolean, generation: number) => (
+      <>
+        <main key={generation}>
+          <div data-focus-key='memory:["ns","bot","user","s1","api/rate-limit"]'>
+            <button type="button" data-row-open="">
+              First writer
+            </button>
+          </div>
+          <div data-focus-key='memory:["ns","bot","user","s2","api/rate-limit"]'>
+            <button type="button" data-row-open="">
+              Second writer
+            </button>
+          </div>
+        </main>
+        {drawer && (
+          <MemoryInspector identity={identity} memoryKey="api/rate-limit" onClose={() => {}} onChanged={() => {}} />
+        )}
+      </>
+    );
+    const { rerender } = render(page(false, 1));
+    const opener = screen.getByRole("button", { name: "Second writer" });
+    opener.focus();
+    rerender(page(true, 1));
+    await screen.findByText("the public API allows 100 requests a minute");
+    rerender(page(true, 2));
+    expect(opener.isConnected).toBe(false);
+    rerender(page(false, 2));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Second writer" })).toHaveFocus());
   });
 
   it("shows a tag by its name, with no '#' glyph", async () => {
@@ -382,6 +413,82 @@ describe("the drawer's provenance and source conversation", () => {
     expect(useStore.getState().view).toBe("sessions");
     expect(location.pathname + location.search).toBe("/conversations?namespace=ns&thread=t-42");
   });
+
+  // `thread_exists` is false for a transcript that is gone and for one outside the
+  // reader's read scope, so the row names both causes and offers no link.
+  it("a source conversation the reader cannot open says it may be gone or not theirs to read", async () => {
+    const served = await getProvenance(identity, "api/rate-limit");
+    vi.mocked(getProvenance).mockResolvedValueOnce({ ...served, thread_exists: false });
+    await open();
+    await userEvent.click(screen.getByRole("button", { name: /Provenance/ }));
+    expect(await screen.findByText("transcript not available")).toBeInTheDocument();
+    expect(
+      screen.getByText("Recording was off, it expired past the 180-day window, or you may not read it."),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "View source conversation" })).not.toBeInTheDocument();
+  });
+});
+
+describe("a source conversation of a memory from another namespace", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    resetNamespaceRoleCache();
+    sessionStorage.clear();
+    vi.mocked(getMemory).mockResolvedValue(DETAIL);
+    history.replaceState(null, "", "/memories?namespace=ns");
+    useStore.setState({ authed: true, whoami: writer, myNamespaces: mine, identity, view: "memories" });
+  });
+  afterEach(() => cleanup());
+
+  it("links and navigates under the drawer's namespace, not the page's", async () => {
+    render(
+      <MemoryInspector
+        identity={{ ...identity, namespace: "other" }}
+        memoryKey="api/rate-limit"
+        onClose={() => {}}
+        onChanged={() => {}}
+      />,
+    );
+    await screen.findByText("the public API allows 100 requests a minute");
+    await userEvent.click(screen.getByRole("button", { name: /Provenance/ }));
+    await userEvent.click(await screen.findByRole("button", { name: "View source conversation" }));
+    const replay = await screen.findByRole("dialog", { name: "Rate limits chat" });
+    const link = within(replay).getByRole("link", { name: "Open in Conversations" });
+    expect(link).toHaveAttribute("href", "/conversations?namespace=other&thread=t-42");
+    await userEvent.click(link);
+    expect(location.pathname + location.search).toBe("/conversations?namespace=other&thread=t-42");
+    expect(useStore.getState().pendingConversationThread).toEqual({ threadId: "t-42", namespace: "other" });
+  });
+
+  // The Memories list and the Graph show the page's namespace: from this drawer they would
+  // list and walk another namespace's rows under this memory's tag and entity.
+  it("leaves for no page of the page's namespace from a tag or an entity", async () => {
+    vi.mocked(getMemory).mockResolvedValue({ ...DETAIL, tags: ["ops"] });
+    render(
+      <MemoryInspector
+        identity={{ ...identity, namespace: "other" }}
+        memoryKey="api/rate-limit"
+        onClose={() => {}}
+        onChanged={() => {}}
+      />,
+    );
+    await screen.findByText("the public API allows 100 requests a minute");
+    // The tag is named, and is no button.
+    expect(screen.getByText("ops")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "ops" })).toBeNull();
+    // The entity's anchor names the memory's namespace, for a new tab; its popover reads the
+    // memory's namespace and offers no walk in this tab.
+    expect(chip("rate limiting")).toHaveAttribute("href", "/graph?namespace=other&seed=rate+limiting");
+    await userEvent.click(chip("rate limiting"));
+    const popover = await screen.findByRole("dialog", { name: "Entity rate limiting" });
+    await within(popover).findByRole("button", { name: "api/quota" });
+    expect(vi.mocked(memoryRelated).mock.calls[0][0]).toMatchObject({ namespace: "other" });
+    expect(vi.mocked(relatedFacts).mock.calls[0][0]).toMatchObject({ namespace: "other" });
+    expect(within(popover).queryByRole("link", { name: /Open in Graph/ })).toBeNull();
+    expect(within(popover).getByText("Read in other: switch to it to walk its graph.")).toBeInTheDocument();
+    expect(location.pathname + location.search).toBe("/memories?namespace=ns");
+    expect(useStore.getState().view).toBe("memories");
+  });
 });
 
 describe("the drawer footer: one row, two on a narrow drawer", () => {
@@ -412,15 +519,26 @@ describe("the drawer footer: one row, two on a narrow drawer", () => {
     ).toEqual([
       "Pin",
       "Remove verification",
+      "Stewardship…",
       "Copy to…",
       "Lock…",
       "Share with every agent",
       "Stop sharing",
       "Rename",
       "Copy",
+      "Runs that read this",
       "This helped",
       "This misled",
+      "Report a problem…",
       "Mark as wrong…",
     ]);
+  });
+
+  it("Runs that read this opens the Runs page on the runs that were served the memory", async () => {
+    await open();
+    await userEvent.click(screen.getByRole("button", { name: "More actions" }));
+    await userEvent.click(await screen.findByRole("menuitem", { name: "Runs that read this" }));
+    expect(useStore.getState().view).toBe("runs");
+    expect(new URLSearchParams(location.search).get("served_key")).toBe("api/rate-limit");
   });
 });

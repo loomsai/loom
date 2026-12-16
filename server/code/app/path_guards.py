@@ -46,10 +46,11 @@ from server.code.app.symbol import (
     _resolve_claim_symbol,
     bfs_callees,
 )
-from server.code.app.ttl_cache import TtlCache
 from server.code.domain.extract.call_guards import callee_tag, guard_names, site_guards_of
 from server.code.store.index import CodeRepo
-from server.core.errors import NotFoundError
+from server.core.errors import NotFoundError, caller_text
+from server.core.ttl_cache import TtlCache
+from server.observability import degradations
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +60,10 @@ CAUSE_NOT_INDEXED = "guards_not_indexed"
 # others not yet, so an absent row is "not walked", not "unconditional".
 CAUSE_INDEXING = "guards_indexing"
 CAUSE_NO_SITE = "hop_without_site"
-_GUARD_STAGE_CACHE: TtlCache[tuple[str, str], bool] = TtlCache(300.0)
+# (org, ns) -> (converged, failed read's text or "")
+_GUARD_STAGE_CACHE: TtlCache[tuple[str, str], tuple[bool, str]] = TtlCache(
+    300.0, name="code.guard_stage"
+)
 
 
 async def _guard_stage_converged(repo: Any, org: str, ns: str) -> bool:
@@ -69,18 +73,19 @@ async def _guard_stage_converged(repo: Any, org: str, ns: str) -> bool:
     namespace per five minutes; an unreadable state falls back to the row probe alone rather
     than turning a measured verdict into `unknown`."""
     hit = _GUARD_STAGE_CACHE.get((org, ns))
-    if hit is not None:
-        return hit
-    try:
-        from server.code.domain.extract.extractor_stamp import stage_stamps
+    if hit is None:
+        try:
+            from server.code.domain.extract.extractor_stamp import stage_stamps
 
-        state = await repo.all_state(org, ns)
-        recorded = str((state.get("extractor_stamp_guard") or {}).get("value") or "")
-        ok = bool(recorded) and recorded == stage_stamps()["guard"]
-    except Exception:  # noqa: BLE001 — state unreadable: do not invent an abstain
-        ok = True
-    _GUARD_STAGE_CACHE.put((org, ns), ok)
-    return ok
+            state = await repo.all_state(org, ns)
+            recorded = str((state.get("extractor_stamp_guard") or {}).get("value") or "")
+            hit = (bool(recorded) and recorded == stage_stamps()["guard"], "")
+        except Exception as e:  # noqa: BLE001 — state unreadable: do not invent an abstain
+            hit = (True, caller_text(e))
+        _GUARD_STAGE_CACHE.put((org, ns), hit)
+    if hit[1]:  # judged converged without the state read
+        degradations.partial("code_index", "guard_stage_unread", hit[1])
+    return hit[0]
 
 
 async def _unindexed_verdict(

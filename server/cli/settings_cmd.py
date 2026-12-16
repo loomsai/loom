@@ -13,6 +13,7 @@ import sys
 from typing import Any
 
 from server.cli._ch import reads, run_connected, writes
+from server.settings import COPY_MAX_AGE_SETTING, COPY_WITHHOLD_SETTING
 
 
 def _print_rows(rows: list[dict[str, Any]], as_json: bool) -> None:
@@ -36,6 +37,51 @@ def _cmd_list(args: argparse.Namespace) -> int:
     return run_connected(_go, org_free=reads("the cell's settings"))
 
 
+# What a bound's change does next, by the bound's setting.
+_BOUND_EFFECT = {
+    COPY_MAX_AGE_SETTING: "The next retirement pass applies the new bound.",
+    COPY_WITHHOLD_SETTING: "Copies are withheld from the next request on.",
+}
+
+
+def warning_lines(warning: dict[str, Any]) -> list[str]:
+    """What `set` and `reset` print for one warning of a stored change
+    (`copy_bounds.advise`): its sentence, the sources it names, and the command that
+    takes the change back."""
+    setting, code = warning["setting"], warning["code"]
+    if code == "bound_shorter_than_turns":
+        sources = warning.get("sources", [])
+        more = int(warning.get("more", 0))
+        lines = [
+            f"! {setting} is now shorter than the time between turns of "
+            f"{len(sources) + more} source(s):"
+        ]
+        lines += [
+            f"{s['org']}/{s['namespace']}/{s['name']}: turns {s['gap_seconds']} s apart"
+            for s in sources
+        ]
+        if more:
+            lines.append(f"and {more} more")
+        if setting in _BOUND_EFFECT:
+            lines.append(_BOUND_EFFECT[setting])
+    elif code == "interval_reaches_bound":
+        lines = [
+            f"! {setting} is now at or above a copy bound: a source that lists everything "
+            "has one turn per full interval, so its copies are withheld or deleted between "
+            "turns. Raise the bound first."
+        ]
+    else:
+        lines = ["! The change is stored; the sources could not be checked."]
+    # Only an override is the deployment's value to set back; any other source was the
+    # changing process's own, which a reset restores.
+    source = warning.get("previous_source")
+    if source == "override":
+        lines.append(f"Undo: loom settings set {setting} {json.dumps(warning.get('previous'))}")
+    elif source is not None:
+        lines.append(f"Undo: loom settings reset {setting}")
+    return lines
+
+
 def _cmd_change(args: argparse.Namespace) -> int:
     from server.core.errors import LoomServerError
     from server.core.settings_overrides import NOT_GIVEN
@@ -49,7 +95,7 @@ def _cmd_change(args: argparse.Namespace) -> int:
     async def _go(ch: Any) -> int:
         try:
             # The raw text, validated as the environment variable would be.
-            row = await settings_changes.change(
+            row, warnings = await settings_changes.change(
                 args.name,
                 None if clearing else args.value,
                 clear=clearing,
@@ -65,6 +111,8 @@ def _cmd_change(args: argparse.Namespace) -> int:
         else:
             verb = "reset" if clearing else "set"
             print(f"✓ {verb}: {args.name} = {json.dumps(row['value'])} ({row['source']})")
+        for warning in warnings:
+            print("\n".join(warning_lines(warning)))
         return 0
 
     return run_connected(_go, org_free=writes("the cell's settings"))
@@ -121,6 +169,8 @@ def register_settings_cli(sub: Any) -> None:
         "history", help="Recorded changes, newest first: who, the value before and after."
     )
     hs.add_argument("name", nargs="?", default="", help="One setting; all when omitted")
-    hs.add_argument("--limit", type=int, default=50)
+    hs.add_argument(
+        "--limit", type=int, default=50, help="Most changes to print, newest first (default: 50)"
+    )
     hs.add_argument("--json", action="store_true", help="One JSON array")
     hs.set_defaults(func=_cmd_history)

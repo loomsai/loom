@@ -11,7 +11,7 @@ an indexed read returns short of `LIMIT` after a lightweight DELETE. A sample
 reading: 83 parts (61 under 1,000 rows), 2.74 GiB of HNSW for 596k rows, ≤17% of
 granules pruned org-wide, 0% inside a namespace, latency identical to exact at every
 size, FINAL doubling the read (526 vs 271 ms org-wide).
-docs/architecture/clickhouse.md#why-there-is-no-vector-index measures why: a
+docs/architecture/clickhouse.md#where-there-is-a-vector-index-and-why-not-elsewhere measures why: a
 namespace-filtered read never searches the graph of a part that holds many tenants.
 
     python bench/vector_index_health.py --env .env --namespaces a,b --org dev

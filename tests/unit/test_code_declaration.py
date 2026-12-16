@@ -678,6 +678,6 @@ def test_a_destructor_or_operator_has_a_declaration(name: str) -> None:
 def test_a_grammar_follows_the_language_the_index_parses_a_path_as(
     path: str, grammar: str | None
 ) -> None:
-    from server.code.domain.declaration import _grammar
+    from server.code.domain.declaration import grammar_for
 
-    assert _grammar(path) == grammar
+    assert grammar_for(path) == grammar

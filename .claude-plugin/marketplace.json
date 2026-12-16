@@ -3,12 +3,12 @@
   "owner": {
     "name": "ClickHouse"
   },
-  "description": "ClickHouse Loom: shared long-term memory and code intelligence for AI coding agents, self-hosted.",
+  "description": "ClickHouse Loom: memory for coding agents, linked to your code. Shared long-term memory and a code index, self-hosted.",
   "plugins": [
     {
-      "name": "loom",
+      "name": "clickhouse-loom",
       "source": "./integrations/claude-code-plugin",
-      "description": "Shared long-term memory and code intelligence for Claude Code: MCP tools to save and recall decisions across sessions, hooks that capture each session with no model call, and a code index that answers structure questions without whole-file reads.",
+      "description": "ClickHouse Loom: memory for coding agents, linked to your code. Shared long-term memory and a code index for Claude Code: MCP tools to save and recall decisions across sessions, hooks that capture each session with no model call, and a code index that answers structure questions without whole-file reads.",
       "license": "Apache-2.0",
       "category": "memory",
       "tags": ["agent-memory", "long-term-memory", "code-intelligence", "code-search", "mcp", "clickhouse"],
@@ -33,7 +33,7 @@
     {
       "name": "loom-code-skill",
       "source": "./",
-      "description": "Code search and code intelligence for repositories in a Loom code index (the loom-code Agent Skill: code.* first, then read only that), and the loom Agent Skill: how an agent uses Loom. No hooks; GitHub Copilot CLI also adds the loom MCP server.",
+      "description": "ClickHouse Loom skills: memory for coding agents, linked to your code. Code search for repositories in a Loom code index (the loom-code Agent Skill), what to save and how (loom-memory), why Loom is quiet (loom-status), and the loom Agent Skill: how an agent uses Loom. No hooks; GitHub Copilot CLI also adds the loom MCP server.",
       "license": "Apache-2.0",
       "category": "code-intelligence"
     }

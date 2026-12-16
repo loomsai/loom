@@ -7,10 +7,17 @@ the read ops resolve to `memory.read`, the
 write / list / search ops stay in `memory`, the registry stays totally
 covered, and a read burst leaves the write bucket full — pinned with the
 injected clock of `test_ratelimit_clock.py` so no wall time is involved.
-Knowledge reads get the same split: `knowledge.search` and `knowledge.query` have
-their own buckets, the other read-only knowledge ops but `knowledge.inspect` (a
-whole-namespace report) draw on `knowledge.read`, and a burst of them leaves
-`knowledge.add` full.
+Knowledge reads get the same split: `knowledge.search`, `knowledge.query` and
+`knowledge.citations.check` have their own buckets, the other read-only knowledge ops
+but `knowledge.inspect`, `knowledge.schema_checks.list` (each reads the whole
+namespace) and `knowledge.grep` (it scans the text of the documents of the namespaces
+it names) draw on `knowledge.read`, `knowledge.reports.list` among them, as do the reads
+that change nothing and are not `read_only` because they read above the viewer floor or
+are not idempotent: the suite and corrections reads, a worker account's listing and the
+assignment preview, and the listings `knowledge.gaps.list`,
+`knowledge.query_history.list`, `knowledge.source.worker_profiles` and
+`knowledge.source.push_status`. A burst of the listings leaves `knowledge.add` full.
+`knowledge.dedup_list` reads the whole namespace too and stays in `knowledge.add`.
 """
 
 from __future__ import annotations
@@ -177,18 +184,65 @@ def test_knowledge_query_draws_from_its_own_read_bucket() -> None:
     assert DEFAULT_LIMITS["knowledge.query"] == DEFAULT_LIMITS["knowledge.search"]
 
 
+# Reads that change nothing and are not `read_only`, for one of two reasons. Above the
+# viewer floor: the suites reads, knowledge.gaps.list, knowledge.query_history.list and
+# knowledge.source.worker_profiles (admin), the corrections reads and a worker account's
+# listing (writer). Not idempotent, so that an answer is never replayed: the assignment
+# preview and knowledge.source.push_status (admin).
+_UNMARKED_READS = frozenset(
+    {
+        "knowledge.corrections.get",
+        "knowledge.corrections.list",
+        "knowledge.gaps.list",
+        "knowledge.query_history.list",
+        "knowledge.source.push_status",
+        "knowledge.source.worker_assign_preview",
+        "knowledge.source.worker_profiles",
+        "knowledge.source.worker_resources",
+        "knowledge.suites.get",
+        "knowledge.suites.list",
+        "knowledge.suites.results",
+    }
+)
+
+# The listings a dashboard page or a reader's agent sends several of in a row.
+_LISTINGS = (
+    "knowledge.reports.list",
+    "knowledge.gaps.list",
+    "knowledge.query_history.list",
+    "knowledge.source.worker_profiles",
+    "knowledge.source.push_status",
+)
+
+
 def test_knowledge_reads_draw_from_their_own_bucket() -> None:
-    """Every read-only knowledge op but search and query (their own buckets) and inspect (a
-    whole-namespace report, kept in the tight bucket) draws on knowledge.read, and every
-    other knowledge op stays in knowledge.add: a new read the set does not name fails here,
-    not in production as a read that spends the write bucket."""
+    """Every read-only knowledge op but search, query and the citation check (their own
+    buckets, as a worker subject's claim and commit have theirs) and the three kept in
+    the tight bucket (inspect and schema_checks.list, which read the whole namespace, and
+    grep, which scans the text of the documents of the namespaces it names) draws on
+    knowledge.read, the reports list among them, and so do the reads `_UNMARKED_READS`
+    names: the suites reads, the gaps, query-history and worker-profile listings, a
+    source's push status and the assignment preview (admin floor), and the corrections
+    reads and a worker account's listing (writer floor). Every other
+    knowledge op stays in knowledge.add, knowledge.dedup_list among them (it reads the
+    whole namespace): a new read the set does not name fails here, not in production as
+    a read that spends the write bucket."""
     for op in ALL_OPERATIONS:
         if not op.name.startswith("knowledge.") or op.name in (
             "knowledge.search",
             "knowledge.query",
+            "knowledge.citations.check",
+            "knowledge.source.worker.claim",
+            "knowledge.source.worker.commit",
+            "knowledge.source.worker.put",
+            "knowledge.source.worker.stored",
         ):
             continue
-        read = op.read_only and op.name != "knowledge.inspect"
+        read = (op.read_only or op.name in _UNMARKED_READS) and op.name not in (
+            "knowledge.inspect",
+            "knowledge.schema_checks.list",
+            "knowledge.grep",
+        )
         want = "knowledge.read" if read else "knowledge.add"
         assert op_class_for(op.name) == want, op.name
     assert _KNOWLEDGE_READS <= {o.name for o in ALL_OPERATIONS}, "a named read is not registered"
@@ -203,3 +257,63 @@ def test_a_knowledge_read_burst_leaves_the_add_bucket_full() -> None:
     reads = ("knowledge.list", "knowledge.ingest_status", "knowledge.source.list")
     assert all(lim.check("ns", reads[i % 3]).allowed for i in range(20))
     assert sum(1 for _ in range(12) if lim.check("ns", "knowledge.add").allowed) == 10
+
+
+def test_a_knowledge_listing_burst_leaves_the_add_bucket_full() -> None:
+    """Twenty reports, gaps, query-history, worker-profile and push-status reads in one
+    instant are all admitted against the read bucket's cap, and knowledge.add still has
+    its whole burst of 10 afterwards. Filed under knowledge.add, the eleventh listing is
+    refused and names a limit of 10."""
+    clk = FakeClock()
+    lim = Limiter(clock=clk)
+    for i in range(20):
+        res = lim.check("ns", _LISTINGS[i % len(_LISTINGS)])
+        assert res.allowed, f"listing #{i + 1} ({_LISTINGS[i % len(_LISTINGS)]}) refused"
+        assert res.limit == 50  # the headers name the read bucket's cap
+    assert sum(1 for _ in range(12) if lim.check("ns", "knowledge.add").allowed) == 10
+
+
+def test_a_knowledge_write_burst_refuses_no_listing() -> None:
+    """The converse: a namespace whose document writes drained knowledge.add still
+    serves each of the listings."""
+    clk = FakeClock()
+    lim = Limiter(clock=clk)
+    for _ in range(10):
+        assert lim.check("ns", "knowledge.add").allowed
+    assert lim.check("ns", "knowledge.add").allowed is False
+    for op in _LISTINGS:
+        res = lim.check("ns", op)
+        assert res.allowed, op
+        assert res.limit == 50
+
+
+def test_an_override_of_the_read_class_bounds_the_listings() -> None:
+    """`admin/ratelimit.set` on knowledge.read resizes the bucket the listings draw on;
+    one on knowledge.add does not bound them."""
+    clk = FakeClock()
+    lim = Limiter(clock=clk)
+    lim.set_namespace_limit("ns", "knowledge.add", Limit(capacity=1, rate=1))
+    lim.set_namespace_limit("ns", "knowledge.read", Limit(capacity=5, rate=1))
+    for op in _LISTINGS:
+        assert lim.check("ns", op).allowed, op
+    for op in _LISTINGS:
+        refused = lim.check("ns", op)
+        assert refused.allowed is False, op
+        assert refused.limit == 5
+
+
+def test_whole_namespace_reads_stay_in_the_add_bucket() -> None:
+    """knowledge.inspect, knowledge.schema_checks.list and knowledge.dedup_list each read
+    the whole namespace (knowledge.dedup_list every live document and, on request, every
+    live chunk), and knowledge.grep scans the text of the documents of the namespaces it
+    names, so the tight bucket bounds them. knowledge.dedup_list is not `read_only`, so
+    the registry walk alone would not notice it moved."""
+    registered = {o.name for o in ALL_OPERATIONS}
+    for op in (
+        "knowledge.inspect",
+        "knowledge.schema_checks.list",
+        "knowledge.dedup_list",
+        "knowledge.grep",
+    ):
+        assert op in registered, f"{op} is not a registered operation"
+        assert op_class_for(op) == "knowledge.add", op

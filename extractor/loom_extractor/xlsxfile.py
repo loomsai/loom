@@ -16,7 +16,8 @@ that is makes the row data, and a title merged over the whole header row heads
 every name. A row or cell that names no position (`r`) takes the one after the
 row or cell before it.
 
-The rows are blocks too, cited by sheet and rows (`tabular`).
+The rows are blocks too, cited by sheet and rows (`tabular`). A hidden sheet is
+read, its heading, its rows' blocks and its table marked `attrs.hidden`.
 
 Pure and I/O-free.
 """
@@ -54,7 +55,7 @@ from loom_extractor.tabular import (
     table,
 )
 
-PARSER_VERSION = "2"
+PARSER_VERSION = "3"  # a hidden sheet's rows are marked hidden
 _WORKBOOK = "xl/workbook.xml"
 _CELL_REF = re.compile(r"([A-Z]{1,3})([1-9][0-9]{0,6})")
 _RANGE = re.compile(r"([A-Z]{1,3})([1-9][0-9]{0,6}):([A-Z]{1,3})([1-9][0-9]{0,6})")
@@ -875,10 +876,11 @@ def extract_xlsx(data: bytes) -> Artifact:
             total += len(rows.rows) + rows.more  # its rows, none of them kept
             continue
         mark = len(acc.blocks)
-        acc.heading(1, name, Locator(sheet=name), **({"hidden": True} if hidden else {}))
-        t, table_failed = table(acc, f"t{i}", name, rows, budget, sheet=name)
+        marks = {"hidden": True} if hidden else {}
+        acc.heading(1, name, Locator(sheet=name), **marks)
+        t, table_failed = table(acc, f"t{i}", name, rows, budget, sheet=name, attrs=marks)
         if t is not None:
-            tables.append(replace(t, attrs={"hidden": True}) if hidden else t)
+            tables.append(replace(t, attrs=marks))
             kept += len(t.rows)
         else:  # no table: no heading over nothing, which would be a chunk of its own
             del acc.blocks[mark:]

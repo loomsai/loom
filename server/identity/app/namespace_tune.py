@@ -2,20 +2,30 @@
 memories and cut and extract its documents, from what its rows, its documents and its
 audit show.
 
-Three settings shape the memories a namespace gets: the extraction rules (an org
+Four settings shape the memories a namespace gets: the extraction rules (an org
 admin's namespace policy, or the instructions a request sends), the registered
-categories, and the guide its writers read. Each proposal names one of them, its
-current value, the value it would set, the rows that support it and the rows it must
-keep working for, the agents whose future memories it shapes, and the ordinary write
-that would apply it with the guard that write has. Nothing is applied, and every draft
-is built here from fixed templates: a tag or key prefix from the rows is used only when
-it is a plain name (`_NAME`), so stored text can never choose a target, an op or an
-argument other than the name it is. No model is called.
+categories, the guide its writers read, and the ontology's accepted entity types and
+relation verbs. Each proposal names one of them, its current value, the value it would
+set, the rows that support it and the rows it must keep working for, the agents whose
+future memories it shapes, and the ordinary write that would apply it with the guard
+that write has. Nothing is applied, and every draft is built here from fixed templates:
+a tag or key prefix from the rows is used only when it is a plain name (`PLAIN_NAME`), so
+stored text can never choose a target, an op or an argument other than the name it is.
+No model is called, except for the entity types an admin asks for
+(`server.identity.app.namespace_tune_ontology`, which also drafts the relation verbs).
+That call is the one exception to the templates: a drafted type's definition is model
+text written from stored entity names, and once accepted it goes into extraction prompts
+as written while the type is among the namespace's first 20 accepted types by name, which
+the draft's `limits` say.
 
 The document drafts (the chunk size and stride, an extractor route per format) come from
 `server.knowledge.app.tune`, which cuts a sample of the documents again in process.
 
 Each section is guarded: one that cannot be read lands in `skipped` and drafts nothing.
+
+`guide_and_category_drafts` computes the guide and category drafts for `namespace.tune`
+and, without the reads that only serve a draft's evidence, for `namespace.tune_apply`,
+which applies the drafts a person selected by id.
 """
 
 from __future__ import annotations
@@ -24,10 +34,12 @@ import hashlib
 import logging
 import re
 from collections.abc import Awaitable, Callable, Iterable
+from dataclasses import dataclass, field
 from functools import partial
 from typing import Any
 
 from server.auth.sharing import is_personal
+from server.core.ch_errors import TOO_MANY_ROWS_CODE, error_code
 from server.core.datetimes import naive_utc_now
 from server.identity.api.models_findings import FindingEvidence
 from server.identity.api.models_namespace_catalog import (
@@ -60,18 +72,22 @@ from server.memory.app.search import pg_validation
 
 log = logging.getLogger(__name__)
 
-# A tag or key prefix the drafts may name: a plain identifier, nothing a reader could
-# take for an instruction. The store reads filter by this pattern in SQL; the drafts
-# check it again with `fullmatch`, a second guard that does not rest on the SQL regex
-# engine's reading of it. A `<prefix>:` tag names where a row came from (`source:`,
-# `speaker:`, `agent:`), not what it is about, so it is never a topic.
-_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+# A tag, key prefix or relation verb the drafts may name or send to the model: a plain
+# identifier, nothing a reader could take for an instruction. The store reads filter by
+# this pattern in SQL; the drafts check it again with `fullmatch`, a second guard that
+# does not rest on the SQL regex engine's reading of it. A `<prefix>:` tag names where a
+# row came from (`source:`, `speaker:`, `agent:`), not what it is about, so it is never
+# a topic.
+PLAIN_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 # Agents named as affected, most rows first; `affected_agents_total` counts them all.
 MAX_AFFECTED_AGENTS = 20  # not a setting: bounds one response
 # Key prefixes and tags a drafted guide lists, each.
 MAX_GUIDE_ENTRIES = 12  # not a setting: the draft's length, which a person edits anyway
-# Plain-named tags and key prefixes on at least `min_rows` rows, each, read to draft from.
-MAX_CANDIDATES = 500  # not a setting: bounds one read; a namespace with more has no layout
+# Plain-named tags, key prefixes and relation verbs on at least `min_rows` rows, each, read
+# to draft from. A namespace with more tags or prefixes has no layout to draft, and the verb
+# drafts keep only the most used verbs, which the read returns first
+# (`max_ontology_proposals`).
+MAX_CANDIDATES = 500  # not a setting: it bounds one read
 
 # The extraction rule each writer-side audit finding asks for. Only these findings draft
 # a rule: the deployment's own state (`system_state`) and read patterns are not the
@@ -129,6 +145,7 @@ _CATEGORY_REFS = [
     "namespace.search_categories",
     "memory.assign_category",
     "namespace.list_categories",
+    "if_match_sha256",
 ]
 
 _HISTORICAL_EXTRACTION = (
@@ -138,7 +155,7 @@ _HISTORICAL_EXTRACTION = (
 )
 
 
-def _memories(n: int) -> str:
+def memories_phrase(n: int) -> str:
     return f"{n} {'memory' if n == 1 else 'memories'}"
 
 
@@ -147,26 +164,65 @@ def _named(findings: list[Any]) -> str:
     return ", ".join(f"{_FINDING_WORDS[f.code]} ({f.code})" for f in findings)
 
 
-def _proposal_id(target: str, proposed: str) -> str:
+def proposal_id(target: str, proposed: str) -> str:
     return hashlib.sha256(f"{target}\n{proposed}".encode()).hexdigest()[:16]
 
 
-class _Tune:
+class TuneRun:
+    """One call's input, its read scope and the sections it could not read."""
+
     def __init__(self, inp: NamespaceTuneInput) -> None:
         self.inp = inp
         # A narrowed token is refused before the handler, so this is the whole namespace;
         # every read of memory rows still takes it.
         self.scope = request_scope()
         self.skipped: list[str] = []
+        # Each section whose read failed, with its `skipped` entry.
+        self.failed: dict[str, str] = {}
+        # Extraction's writers, read once a call (a failed read too): the extraction and
+        # ontology drafts name them.
+        self._writers_read = False
+        self._writers: list[dict[str, Any]] | None = None
 
     async def guarded[T](self, section: str, read: Callable[[], Awaitable[T]], default: T) -> T:
-        """One section's read; a failure lands in `skipped` and the default stands."""
+        """One section's read; a failure lands in `skipped`, naming the row cap when the
+        read passed it, and the default stands."""
         try:
             return await read()
         except Exception as exc:  # noqa: BLE001 — a read-only draft; one section must not sink the rest
             log.warning("namespace.tune %s skipped: %s", section, exc)
-            self.skipped.append(f"{section}: {type(exc).__name__}")
+            # A graph read's cap, or an operator's `max_rows_to_read` on any section.
+            why = (
+                "the read passed a row cap"
+                if error_code(exc) == TOO_MANY_ROWS_CODE
+                else type(exc).__name__
+            )
+            self.failed[section] = f"{section}: {why}"
+            self.skipped.append(self.failed[section])
             return default
+
+    async def extraction_writers(self) -> list[dict[str, Any]] | None:
+        """The agents whose live rows extraction wrote (`store.extraction_writers`), read
+        once a call; None when the read failed."""
+        if not self._writers_read:
+            self._writers_read = True
+            i = self.inp
+            self._writers = await self.guarded(
+                "extraction.writers",
+                partial(
+                    store.extraction_writers,
+                    i.org,
+                    i.namespace,
+                    scope=self.scope,
+                    limit=MAX_AFFECTED_AGENTS,
+                ),
+                None,
+            )
+        return self._writers
+
+    def unread(self, *sections: str) -> str | None:
+        """The `skipped` entry of the first of `sections` whose read failed, or None."""
+        return next((self.failed[s] for s in sections if s in self.failed), None)
 
     async def cite(self, section: str, rows: Iterable[dict[str, Any]]) -> list[FindingEvidence]:
         """The live revision of each row named by identity, as the reports cite rows."""
@@ -187,8 +243,8 @@ class _Tune:
         return out
 
 
-async def _caller_policy(run: _Tune, out: NamespaceTuneOutput) -> str | None:
-    """The policy in force, shown to an org admin; None with the reason otherwise."""
+async def _caller_policy(run: TuneRun, out: NamespaceTuneOutput) -> str | None:
+    """The policy in force, for a caller who reads the rules; None with the reason otherwise."""
     read = await extraction_policy.for_caller(run.inp.org, run.inp.namespace)
     out.extraction_policy, out.extraction_policy_unavailable = read.policy, read.unavailable
     if read.skipped:
@@ -216,7 +272,7 @@ def _ref(e: FindingEvidence) -> tuple[str, str, str, str]:
 
 
 async def _extraction_proposal(
-    run: _Tune, policy: str | None, findings: list[NamespaceAuditFinding]
+    run: TuneRun, policy: str | None, findings: list[NamespaceAuditFinding]
 ) -> TuneProposal | None:
     """One draft of extraction instructions for the writer-side findings the audit raised,
     when memory.set_from_messages' extraction writes into the namespace.
@@ -237,17 +293,7 @@ async def _extraction_proposal(
     drafted = [f for f in fired if _FINDING_RULES[f.code] not in held]
     if not drafted:
         return None
-    writers = await run.guarded(
-        "extraction.writers",
-        partial(
-            store.extraction_writers,
-            i.org,
-            i.namespace,
-            scope=run.scope,
-            limit=MAX_AFFECTED_AGENTS,
-        ),
-        None,
-    )
+    writers = await run.extraction_writers()
     if writers is None:
         return None
     if not writers:
@@ -289,9 +335,9 @@ async def _extraction_proposal(
         return None
     rule_text = "\n".join(f"- {_FINDING_RULES[f.code]}" for f in drafted)
     counts = "; ".join(
-        f"{_FINDING_WORDS[f.code]}: {f.count} of {_memories(f.population)}"
+        f"{_FINDING_WORDS[f.code]}: {f.count} of {memories_phrase(f.population)}"
         if f.population is not None
-        else f"{_FINDING_WORDS[f.code]}: {_memories(f.count)}"
+        else f"{_FINDING_WORDS[f.code]}: {memories_phrase(f.count)}"
         for f in drafted
     )
     extraction_rows = int(writers[0]["total_rows"])
@@ -300,7 +346,7 @@ async def _extraction_proposal(
     supporting = _round_robin([by_finding[f.code] for f in drafted], i.sample_limit)
     from_it = len({_ref(e) for f in drafted for e in by_finding[f.code]})
     return TuneProposal(
-        id=_proposal_id("extraction_instructions.request", rule_text),
+        id=proposal_id("extraction_instructions.request", rule_text),
         target="extraction_instructions.request",
         scope=(
             f"each request that extracts memories from messages into {i.org}/{i.namespace} "
@@ -353,13 +399,17 @@ async def _extraction_proposal(
 
 
 async def _category_proposals(
-    run: _Tune,
+    run: TuneRun,
     names: list[str],
     tags: list[tuple[str, int]],
     agents: list[str],
     total: int | None,
+    *,
+    evidence: bool,
 ) -> list[TuneProposal]:
-    """A category for each much-used tag no category is named after."""
+    """A category for each much-used tag no category is named after. Without `evidence`
+    none of the reads a draft's evidence and limits rest on is made: the draft's id,
+    target and write are the same."""
     i = run.inp
     out: list[TuneProposal] = []
     registered = {n.lower() for n in names}
@@ -368,41 +418,34 @@ async def _category_proposals(
     for tag, rows in tags:
         if len(chosen) >= i.max_category_proposals:
             break
-        if rows < i.min_rows or not _NAME.fullmatch(tag) or tag.lower() in registered:
+        if rows < i.min_rows or not PLAIN_NAME.fullmatch(tag) or tag.lower() in registered:
             continue
         registered.add(tag.lower())
         chosen.append((tag, rows))
     if not chosen:
         return out
-    # Every spelling of the chosen names, however few rows carry it.
-    found = await run.guarded(
-        "category.spellings",
-        partial(
-            store.tag_spellings,
-            i.org,
-            i.namespace,
-            [t.lower() for t, _ in chosen],
-            scope=run.scope,
-        ),
-        list[dict[str, Any]](),
-    )
-    spellings: dict[str, list[tuple[str, int]]] = {}
-    for r in found:
-        # The second guard: only a plain name reaches the draft's text.
-        if _NAME.fullmatch(str(r["tag"])):
-            spellings.setdefault(str(r["tag"]).lower(), []).append((str(r["tag"]), int(r["rows"])))
-    for tag, rows in chosen:
-        tagged = await run.guarded(
-            f"category.{tag}",
+    found = list[dict[str, Any]]()
+    if evidence:
+        # Every spelling of the chosen names, however few rows carry it.
+        found = await run.guarded(
+            "category.spellings",
             partial(
-                store.tagged_rows, i.org, i.namespace, tag, scope=run.scope, limit=i.sample_limit
+                store.tag_spellings,
+                i.org,
+                i.namespace,
+                [t.lower() for t, _ in chosen],
+                scope=run.scope,
             ),
             list[dict[str, Any]](),
         )
-        filed = await run.guarded(
-            f"category.{tag}.filed",
-            partial(store.tagged_in_other_categories, i.org, i.namespace, tag, scope=run.scope),
-            None,
+    spellings: dict[str, list[tuple[str, int]]] = {}
+    for r in found:
+        # The second guard: only a plain name reaches the draft's text.
+        if PLAIN_NAME.fullmatch(str(r["tag"])):
+            spellings.setdefault(str(r["tag"]).lower(), []).append((str(r["tag"]), int(r["rows"])))
+    for tag, rows in chosen:
+        supporting, filed = (
+            await _category_evidence(run, tag) if evidence else (list[FindingEvidence](), None)
         )
         # A count that could not be read is left out, not stated as 0.
         filed_clause = (
@@ -411,7 +454,7 @@ async def _category_proposals(
         description = f"Memories tagged `{tag}`."
         out.append(
             TuneProposal(
-                id=_proposal_id("namespace.category", tag),
+                id=proposal_id("namespace.category", tag),
                 target="namespace.category",
                 scope=f"namespace {i.org}/{i.namespace}",
                 title=f"Register a category for the tag `{tag}`",
@@ -426,7 +469,7 @@ async def _category_proposals(
                 proposed=tag,
                 evidence=TuneEvidence(
                     supporting_count=rows,
-                    supporting=await run.cite(f"category.{tag}.cited", tagged),
+                    supporting=supporting,
                     counter_count=filed,
                 ),
                 affected_agents=agents,
@@ -442,11 +485,12 @@ async def _category_proposals(
                         "namespace": i.namespace,
                         "name": tag,
                         "description": description,
+                        "if_match_sha256": "absent",
                     },
                     required_role="writer",
                     guard=(
-                        "None: registering a name that exists updates that category, so list "
-                        "the categories again just before applying."
+                        "The name must still be unregistered: a category of this name "
+                        "registered since the draft was read refuses the write."
                     ),
                 ),
                 limits=_spelling_limits(tag, spellings.get(tag.lower(), []))
@@ -454,6 +498,23 @@ async def _category_proposals(
             )
         )
     return out
+
+
+async def _category_evidence(run: TuneRun, tag: str) -> tuple[list[FindingEvidence], int | None]:
+    """The newest rows tagged `tag`, cited at their live revisions, and how many of the
+    tagged rows another category holds (None when that count could not be read)."""
+    i = run.inp
+    tagged = await run.guarded(
+        f"category.{tag}",
+        partial(store.tagged_rows, i.org, i.namespace, tag, scope=run.scope, limit=i.sample_limit),
+        list[dict[str, Any]](),
+    )
+    filed = await run.guarded(
+        f"category.{tag}.filed",
+        partial(store.tagged_in_other_categories, i.org, i.namespace, tag, scope=run.scope),
+        None,
+    )
+    return await run.cite(f"category.{tag}.cited", tagged), filed
 
 
 def _offer_limits(tag: str, names: list[str]) -> str:
@@ -470,7 +531,7 @@ def _offer_limits(tag: str, names: list[str]) -> str:
     # A category name is stored unchecked: only a plain one is quoted.
     named = (
         f"`{pushed}`"
-        if _NAME.fullmatch(pushed)
+        if PLAIN_NAME.fullmatch(pushed)
         else f"the category at position {OFFERED_CATEGORIES} by name"
     )
     return (
@@ -483,7 +544,7 @@ def _spelling_limits(tag: str, spellings: list[tuple[str, int]]) -> str:
     """The draft's limits, naming any other spelling of its tag, which new rows filed
     under the category's exact name would stay apart from."""
     text = "A tag used for two meanings would need two categories, not one."
-    others = [f"`{t}` ({_memories(n)})" for t, n in spellings if t != tag]
+    others = [f"`{t}` ({memories_phrase(n)})" for t, n in spellings if t != tag]
     if others:
         text += (
             f" Also tagged {', '.join(others)}: extraction tags new memories with the "
@@ -500,16 +561,33 @@ def _names_prefix(content: str, prefix: str) -> bool:
 
 
 def _guide_lines(prefixes: list[tuple[str, int]], tags: list[tuple[str, int]]) -> list[str]:
+    """The drafted lines: each entry by name with no row count, so a write to the
+    namespace leaves the text, and the draft's id with it, as they were."""
     lines = ["## Key layout", ""]
-    lines += [f"- `{p}/…`: {n} memories" for p, n in prefixes]
+    lines += [f"- `{p}/…`" for p, _ in prefixes]
     if tags:
         lines += ["", "## Tags", ""]
-        lines += [f"- `{t}`: {n} memories" for t, n in tags]
+        lines += [f"- `{t}`" for t, _ in tags]
     return lines
 
 
+def _most_used(entries: list[tuple[str, int]]) -> list[tuple[str, int]]:
+    """The `MAX_GUIDE_ENTRIES` most used of `entries`, which are read most used first, by
+    name."""
+    return sorted(entries[:MAX_GUIDE_ENTRIES])
+
+
+def _counts(prefixes: list[tuple[str, int]], tags: list[tuple[str, int]]) -> str:
+    """The listed entries' row counts, which the rationale states and the text leaves out."""
+    text = "Live memories under each today: " + ", ".join(f"`{p}/` {n}" for p, n in prefixes) + "."
+    if tags:
+        text += " Live memories with each tag today: " + ", ".join(f"`{t}` {n}" for t, n in tags)
+        text += "."
+    return text
+
+
 def _guide_proposal(
-    run: _Tune,
+    run: TuneRun,
     guide: NamespaceGuideGetOutput,
     prefixes: list[tuple[str, int]],
     tags: list[tuple[str, int]],
@@ -518,17 +596,18 @@ def _guide_proposal(
 ) -> TuneProposal | None:
     """A guide naming the key layout and tags, or the prefixes the guide leaves out."""
     i = run.inp
-    named = [(p, n) for p, n in prefixes if _NAME.fullmatch(p) and n >= i.min_rows]
+    named = [(p, n) for p, n in prefixes if PLAIN_NAME.fullmatch(p) and n >= i.min_rows]
     revision = guide.revision
     content = guide.content if guide.found else ""
     if content:
         # The prefixes the guide leaves out, capped after they are found: a guide that
         # names the most-used ones may still leave out the next.
         missing = [(p, n) for p, n in named if not _names_prefix(content, p)]
-        listed = missing[:MAX_GUIDE_ENTRIES]
+        listed = _most_used(missing)
         if not listed:
             return None
-        addition = "\n".join(_guide_lines(listed, []))
+        listed_tags = list[tuple[str, int]]()
+        addition = "\n".join(_guide_lines(listed, listed_tags))
         proposed = f"{content.rstrip()}\n\n{addition}\n"
         if len(proposed) > GUIDE_MAX_CHARS:
             # namespace.guide_set would refuse it; a person shortens the guide first.
@@ -545,22 +624,24 @@ def _guide_proposal(
         if len(missing) > len(listed):
             why += f" (the {len(listed)} most used are drafted)"
     else:
-        listed = named[:MAX_GUIDE_ENTRIES]
+        listed = _most_used(named)
         if not listed:
             return None
-        shown_tags = [(t, n) for t, n in tags if _NAME.fullmatch(t) and n >= i.min_rows]
-        body = "\n".join(_guide_lines(listed, shown_tags[:MAX_GUIDE_ENTRIES]))
+        listed_tags = _most_used(
+            [(t, n) for t, n in tags if PLAIN_NAME.fullmatch(t) and n >= i.min_rows]
+        )
+        body = "\n".join(_guide_lines(listed, listed_tags))
         proposed = f"# {i.namespace}\n\n{body}\n"
         title = "Write a guide from the key layout and tags"
         why = "the namespace has no guide"
     return TuneProposal(
-        id=_proposal_id("namespace.guide", proposed),
+        id=proposal_id("namespace.guide", proposed),
         target="namespace.guide",
         scope=f"namespace {i.org}/{i.namespace}",
         title=title,
         rationale=(
             f"{why}. A writer reads the guide before its first write, so it names the "
-            "layout new memories should follow; the counts are today's live memories."
+            f"layout new memories should follow. {_counts(listed, listed_tags)}"
         ),
         current=content,
         current_revision=revision,
@@ -593,8 +674,96 @@ def _guide_proposal(
     )
 
 
+@dataclass
+class GuideAndCategoryDrafts:
+    """The category drafts and the guide draft of one namespace, as read now."""
+
+    categories: list[TuneProposal] = field(default_factory=list)
+    guide: TuneProposal | None = None
+    # Each target that drafts nothing because a read its drafts' ids depend on failed,
+    # with the `skipped` entry that names the read.
+    unread: dict[str, str] = field(default_factory=dict)
+    # Categories registered now and the guide's revision; None for one that was not read.
+    categories_registered: int | None = None
+    guide_revision: int | None = None
+
+
+async def guide_and_category_drafts(
+    run: TuneRun, *, evidence: bool, agents: list[str], agents_total: int | None
+) -> GuideAndCategoryDrafts:
+    """The category and guide drafts, from four reads: the plain tags, the registered
+    categories, the guide and the key prefixes. With `evidence` each category draft also
+    reads what it cites (`namespace.tune`); without it a draft keeps its id, target,
+    revision and write, which is all `namespace.tune_apply` matches and sends."""
+    i = run.inp
+    tag_rows = await run.guarded(
+        "tags",
+        lambda: store.plain_tags(
+            i.org,
+            i.namespace,
+            scope=run.scope,
+            min_rows=i.min_rows,
+            name_pattern=PLAIN_NAME.pattern,
+            limit=MAX_CANDIDATES,
+        ),
+        None,
+    )
+    tags = [(str(r["tag"]), int(r["rows"])) for r in tag_rows or []]
+    cats = await run.guarded(
+        "categories",
+        lambda: handle_namespace_list_categories(
+            NamespaceListCategoriesInput(org=i.org, namespace=i.namespace)
+        ),
+        None,
+    )
+    guide = await run.guarded(
+        "guide",
+        lambda: handle_namespace_guide_get(
+            NamespaceGuideGetInput(org=i.org, namespace=i.namespace)
+        ),
+        None,
+    )
+    prefix_rows = await run.guarded(
+        "key_prefixes",
+        lambda: store.key_prefixes(
+            i.org,
+            i.namespace,
+            scope=run.scope,
+            min_rows=i.min_rows,
+            name_pattern=PLAIN_NAME.pattern,
+            limit=MAX_CANDIDATES,
+        ),
+        None,
+    )
+    prefixes = [(str(r["prefix"]), int(r["rows"])) for r in prefix_rows or []]
+
+    out = GuideAndCategoryDrafts()
+    if cats is not None:
+        out.categories_registered = len(cats.categories)
+    if cats is None or tag_rows is None:
+        out.unread["namespace.category"] = str(run.unread("tags", "categories"))
+    else:
+        names = [c.name for c in cats.categories]
+        out.categories = await _category_proposals(
+            run, names, tags, agents, agents_total, evidence=evidence
+        )
+    if guide is not None:
+        out.guide_revision = int(guide.revision)
+    # A guide written from scratch lists the tags: with the tags unread it would be
+    # another text, under another id, than the one drafted when they are read.
+    from_scratch = guide is not None and not (guide.found and guide.content)
+    # A personal collection has no guide (namespace.guide_set refuses one), so none is drafted.
+    if is_personal(i.namespace):
+        return out
+    if guide is None or prefix_rows is None or (from_scratch and tag_rows is None):
+        out.unread["namespace.guide"] = str(run.unread("guide", "key_prefixes", "tags"))
+    else:
+        out.guide = _guide_proposal(run, guide, prefixes, tags, agents, agents_total)
+    return out
+
+
 async def handle_namespace_tune(input: NamespaceTuneInput) -> NamespaceTuneOutput:
-    run = _Tune(input)
+    run = TuneRun(input)
     published = pg_validation.published_reads(
         input.org,
         [input.namespace],
@@ -604,7 +773,7 @@ async def handle_namespace_tune(input: NamespaceTuneInput) -> NamespaceTuneOutpu
         return await _tune(input, run)
 
 
-async def _tune(input: NamespaceTuneInput, run: _Tune) -> NamespaceTuneOutput:
+async def _tune(input: NamespaceTuneInput, run: TuneRun) -> NamespaceTuneOutput:
     out = NamespaceTuneOutput(org=input.org, namespace=input.namespace, computed_at=naive_utc_now())
     org, ns = input.org, input.namespace
 
@@ -630,44 +799,11 @@ async def _tune(input: NamespaceTuneInput, run: _Tune) -> NamespaceTuneOutput:
         ),
         None,
     )
-    tag_rows = await run.guarded(
-        "tags",
-        lambda: store.plain_tags(
-            org,
-            ns,
-            scope=run.scope,
-            min_rows=input.min_rows,
-            name_pattern=_NAME.pattern,
-            limit=MAX_CANDIDATES,
-        ),
-        list[dict[str, Any]](),
+    drafts = await guide_and_category_drafts(
+        run, evidence=True, agents=agents, agents_total=agents_total
     )
-    tags = [(str(r["tag"]), int(r["rows"])) for r in tag_rows]
-    cats = await run.guarded(
-        "categories",
-        lambda: handle_namespace_list_categories(
-            NamespaceListCategoriesInput(org=org, namespace=ns)
-        ),
-        None,
-    )
-    guide = await run.guarded(
-        "guide",
-        lambda: handle_namespace_guide_get(NamespaceGuideGetInput(org=org, namespace=ns)),
-        None,
-    )
-    prefix_rows = await run.guarded(
-        "key_prefixes",
-        lambda: store.key_prefixes(
-            org,
-            ns,
-            scope=run.scope,
-            min_rows=input.min_rows,
-            name_pattern=_NAME.pattern,
-            limit=MAX_CANDIDATES,
-        ),
-        list[dict[str, Any]](),
-    )
-    prefixes = [(str(r["prefix"]), int(r["rows"])) for r in prefix_rows]
+    out.categories_registered = drafts.categories_registered
+    out.guide_revision = drafts.guide_revision
 
     policy = await _caller_policy(run, out)
     if audit is not None:
@@ -676,24 +812,20 @@ async def _tune(input: NamespaceTuneInput, run: _Tune) -> NamespaceTuneOutput:
         extraction = await _extraction_proposal(run, policy, audit.findings)
         if extraction is not None:
             out.proposals.append(extraction)
-    if cats is not None:
-        out.categories_registered = len(cats.categories)
-        names = [c.name for c in cats.categories]
-        out.proposals += await _category_proposals(run, names, tags, agents, agents_total)
-    if guide is not None:
-        out.guide_revision = int(guide.revision)
-    # A personal collection has no guide (namespace.guide_set refuses one), so none is drafted.
-    if guide is not None and not is_personal(ns):
-        drafted = _guide_proposal(run, guide, prefixes, tags, agents, agents_total)
-        if drafted is not None:
-            out.proposals.append(drafted)
+    out.proposals += drafts.categories
+    if drafts.guide is not None:
+        out.proposals.append(drafts.guide)
+    # Imported here: the ontology drafts build on this module's run and names.
+    from server.identity.app.namespace_tune_ontology import ontology_drafts
+
+    out.proposals += await ontology_drafts(run, out)
     documents = await run.guarded(
         "documents",
         lambda: document_drafts(input, run.guarded, run.skipped),
         DocumentDrafts(),
     )
     for p in documents.proposals:
-        p.id = _proposal_id(p.target, p.proposed)
+        p.id = proposal_id(p.target, p.proposed)
     out.proposals += documents.proposals
     out.chunking = documents.chunking
     out.skipped = run.skipped

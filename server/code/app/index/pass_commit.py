@@ -3,16 +3,26 @@ merged PR's pack and brief, and the dependents the change re-resolves."""
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from server.code.app.index.denylist import default_denylist
 from server.code.app.index.gitrepo import BlobTooLarge
 from server.code.app.index.ingest import record_oversize
 from server.code.app.index.pass_budget import _PR_NUMBER_RE, CodeIngestResult
+from server.core.ch import stops_when_cut
 from server.settings import settings
 
+if TYPE_CHECKING:
+    from server.code.app.index.dependents import DependentsResult
+
 logger = logging.getLogger("loom.workers.code_ingest")
+
+# A review brief cut short during a merge is built on its first read.
+# not a setting: a stuck read must not hold the commit's lane and git_head past the pass
+_BRIEF_SECONDS = 60.0
 
 
 async def _ingest_commit(
@@ -83,7 +93,7 @@ async def _ingest_commit(
         on_round=on_round,
     )
 
-    await _resolve_dependents(
+    await resolve_dependents(
         repo,
         org,
         ns,
@@ -94,6 +104,7 @@ async def _ingest_commit(
         embedding_model=embedder.model_name,
         gitrepo=gitrepo,
         ingest_file=ingest_file,
+        denylist=denylist,
         result=result,
     )
     await _refresh_unit_risk(
@@ -148,6 +159,7 @@ async def _ingest_commit(
             parent_sha=base_sha,
             changed_paths=changed_paths,
             result=result,
+            clock=clock,
         )
     return None
 
@@ -208,13 +220,15 @@ async def _ingest_commit_files(
                 if src is not None:
                     sources[entry.path] = src
         reads = RoundReads(repo, org, ns)
+        rules = denylist if denylist is not None else default_denylist()
         if size > 0:
             await reads.prefetch(sources, denylist)
             await _prefetch_round_models(
                 reads,
                 org,
                 ns,
-                sources,
+                # an embed-excluded file is neither described nor embedded
+                {p: src for p, src in sources.items() if not rules.embed_excluded(p)},
                 embedder=embedder,
                 llm=llm if describe else None,
                 embed_reuse_from=embed_reuse_from,
@@ -421,31 +435,46 @@ async def _brief_after_pack(
     parent_sha: str,
     changed_paths: list[str],
     result: CodeIngestResult,
+    clock: Any = None,
 ) -> None:
     """The review brief rides the pack's trigger and inputs.
     Never fatal to the commit — the pack and the index are durable, and a
-    brief the ingest did not write is built on its first read."""
+    brief the ingest did not write is built on its first read. It is cut at
+    `_BRIEF_SECONDS` or at the pass deadline `clock` names, whichever comes first, and
+    ClickHouse stops the reads a cut leaves running."""
     if build_brief is None:
         return
+    left = _BRIEF_SECONDS if clock is None else min(_BRIEF_SECONDS, clock.seconds_left())
+    if left <= 0:
+        result.briefs_failed += 1
+        logger.warning("code_ingest: review brief for PR %s not started: no time left", pr_number)
+        return
+    cut = asyncio.timeout(left)
     try:
-        await build_brief(
-            repo,
-            org,
-            ns,
-            git_dir=git_dir,
-            pr_number=pr_number,
-            title=title,
-            merge_sha=merge_sha,
-            parent_sha=parent_sha,
-            changed_paths=changed_paths,
-        )
+        with stops_when_cut():
+            async with cut:
+                await build_brief(
+                    repo,
+                    org,
+                    ns,
+                    git_dir=git_dir,
+                    pr_number=pr_number,
+                    title=title,
+                    merge_sha=merge_sha,
+                    parent_sha=parent_sha,
+                    changed_paths=changed_paths,
+                    # the rows of the PR's files are at the merge this step wrote; `git_head`
+                    # moves after it
+                    rows_at=merge_sha,
+                )
         result.briefs_built += 1
     except Exception as e:  # noqa: BLE001 — a missing brief is a miss, built on read
         result.briefs_failed += 1
-        logger.warning("code_ingest: review brief for PR %s failed: %s", pr_number, e)
+        why = f"not done in {left:.0f} s" if cut.expired() else e
+        logger.warning("code_ingest: review brief for PR %s failed: %s", pr_number, why)
 
 
-async def _resolve_dependents(
+async def resolve_dependents(
     repo: Any,
     org: str,
     ns: str,
@@ -457,20 +486,26 @@ async def _resolve_dependents(
     embedding_model: str,
     gitrepo: Any,
     ingest_file: Any,
+    denylist: Any,
     result: CodeIngestResult,
-) -> None:
-    """After a commit's touched files: bind declined sites
+    stop_after: float | None = None,
+    reraise: bool = False,
+) -> DependentsResult | None:
+    """After a commit's touched files (or a reconcile's healed ones): bind declined sites
     whose name just gained its one definition, then re-extract edges for the
     untouched files whose edges or declined sites depend on what this commit
     added, removed or retired. Bounded per commit; failures are recorded,
-    never fatal to the commit (its own files are already durable)."""
+    never fatal to the commit (its own files are already durable). Paths
+    `stop_after` leaves unread queue with the overflow. Returns the
+    dependents' result, None when nothing ran; with `reraise`, a failure is raised
+    once it is recorded."""
     if not (settings.code_ingest_dependents_enabled or settings.code_closure_repair_enabled):
-        return
+        return None
     from server.code.app.index.dependents import CommitDelta, run_for_commit
 
     delta = CommitDelta.from_stats(file_stats, touched)
-    if delta.empty:
-        return
+    if delta.empty and not (settings.code_ingest_dependents_enabled and delta.python_binding_files):
+        return None
     try:
         closure, deps = await run_for_commit(
             repo,
@@ -488,11 +523,15 @@ async def _resolve_dependents(
             pending_max=settings.code_ingest_dependents_pending_max,
             closure_max_names=settings.code_closure_repair_max_names,
             closure_max_sites=settings.code_closure_repair_max_sites,
+            denylist=denylist,
+            stop_after=stop_after,
         )
     except Exception as e:
         result.errors.append(f"{sha[:12]} dependents: {type(e).__name__}: {e}")
         logger.exception("code_ingest: dependents for %s failed", sha[:12])
-        return
+        if reraise:
+            raise
+        return None
     if closure is not None:
         result.closure_resolved += closure.resolved
         result.closure_ms += closure.ms
@@ -527,3 +566,4 @@ async def _resolve_dependents(
             closure.left_declined if closure else 0,
             closure.ms if closure else 0,
         )
+    return deps

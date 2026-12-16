@@ -1,0 +1,37 @@
+# Principals a deployment gains with no operator in the loop: the agents of workload trusts,
+# the orgs of self-service sign-ups and the personal orgs of platform sign-ins. Each is a
+# deployment total with no tenant label; the runbooks name the trust or the orgs.
+groups:
+  - name: loom-auth
+    rules:
+      # Read on the workers-lease holder over the last LOOM_OTEL_TRUST_SURGE_WINDOW_S
+      # seconds; LOOM_OTEL_TRUST_SURGE_AGENTS sets what counts as a surge.
+      - alert: LoomAgentTrustSurging
+        expr: max(loom_auth_trusts_surging{job="__JOB__"}) > 0
+        labels:
+          severity: warning
+          job: __JOB__
+        annotations:
+          summary: "{{ $value }} workload trusts make agents faster than a fleet grows"
+          description: "A trust made LOOM_OTEL_TRUST_SURGE_AGENTS agents or more in the last LOOM_OTEL_TRUST_SURGE_WINDOW_S seconds: a leaked issuer key or a runaway control plane."
+          runbook_url: __RUNBOOK_URL__#loomagenttrustsurging
+      # Each web process counts the sign-ups it served; the sum is the deployment's.
+      - alert: LoomSignupFlood
+        expr: sum(increase(loom_signup_orgs_created_total{job="__JOB__"}[1h])) > __SIGNUP_ORGS_PER_HOUR__
+        labels:
+          severity: warning
+          job: __JOB__
+        annotations:
+          summary: "Self-service sign-ups created {{ $value | humanize }} orgs in the last hour"
+          description: "Faster than real onboarding: a scripted sign-up across many mailboxes and domains. LOOM_SELF_SIGNUP_NEW_ORG=false, a runtime override, stops new sign-ups at once."
+          runbook_url: __RUNBOOK_URL__#loomsignupflood
+      # Each web process counts the personal orgs its platform sign-ins created.
+      - alert: LoomJitOrgFlood
+        expr: sum(increase(loom_signin_jit_orgs_created_total{job="__JOB__"}[1h])) > __JIT_ORGS_PER_HOUR__
+        labels:
+          severity: warning
+          job: __JOB__
+        annotations:
+          summary: "Platform sign-ins created {{ $value | humanize }} personal orgs in the last hour"
+          description: "Faster than real onboarding: scripted sign-ins with many verified addresses. oidc_jit_org_mode=fixed and a restart stop new personal orgs."
+          runbook_url: __RUNBOOK_URL__#loomjitorgflood

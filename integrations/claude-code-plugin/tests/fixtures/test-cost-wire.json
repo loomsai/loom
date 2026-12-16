@@ -1,0 +1,31 @@
+{
+  "requests": {
+    "memory.get": {
+      "org": "default",
+      "namespace": "coding",
+      "agent": "claude-code",
+      "memory_key": "repo:315f533aed/test-cost/pytest",
+      "fields": ["value", "content_sha256", "agent"]
+    },
+    "memory.set": {
+      "org": "default",
+      "namespace": "coding",
+      "agent": "claude-code",
+      "memory_key": "repo:315f533aed/test-cost/pytest",
+      "value": "In the repository tagged repo:315f533aed, a whole run of tests/test_big.py collects about 8000 cases and takes about 140 s; a run of it filtered with -k takes about 2 s.",
+      "tags": ["repo:315f533aed", "source:claude-code", "pytest-cost"],
+      "files": [],
+      "entities": ["tests/test_big.py"],
+      "source_class": "external",
+      "if_match_sha256": "absent"
+    }
+  },
+  "responses": {
+    "memory.get": {
+      "found": true,
+      "value": "In the repository tagged repo:315f533aed, a whole run of tests/test_big.py collects about 8000 cases and takes about 140 s; a run of it filtered with -k takes about 2 s.",
+      "content_sha256": "abc",
+      "agent": "claude-code"
+    }
+  }
+}

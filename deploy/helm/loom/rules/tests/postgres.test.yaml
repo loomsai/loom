@@ -1,0 +1,644 @@
+# promtool tests for rules/postgres.rules.yaml, run by `make check-alerts` against the
+# rendered rules (scripts/gates/alerts_promtool.py). Every series carries the job a
+# release named loom in namespace loom exports under, and every attribute its
+# instrument records.
+rule_files:
+  - alerts.rules.yaml
+evaluation_interval: 1m
+tests:
+  - name: a full pool on one process for 10 minutes
+    interval: 1m
+    input_series:
+      - series: loom_pg_pool_in_use_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 4x30
+      - series: loom_pg_pool_max_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 4x30
+      - series: loom_pg_pool_in_use_ratio{job="loom/loom.loom",instance="web-2"}
+        values: 3x30
+      - series: loom_pg_pool_max_ratio{job="loom/loom.loom",instance="web-2"}
+        values: 4x30
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LoomPostgresPoolSaturated
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: LoomPostgresPoolSaturated
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              instance: web-1
+            exp_annotations:
+              summary: web-1 uses 90% of its Postgres pool
+              description: Requests that find no pooled connection wait and then answer 503 OVERLOADED.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loompostgrespoolsaturated
+  - name: three of four pooled connections in use
+    interval: 1m
+    input_series:
+      - series: loom_pg_pool_in_use_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 3x30
+      - series: loom_pg_pool_max_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 4x30
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LoomPostgresPoolSaturated
+        exp_alerts: []
+  - name: request waits run out on two processes
+    interval: 1m
+    input_series:
+      - series: loom_pg_overloaded_total_ratio{job="loom/loom.loom",instance="web-1",kind="pool"}
+        values: 0+1x30
+      - series: loom_pg_overloaded_total_ratio{job="loom/loom.loom",instance="web-2",kind="pool"}
+        values: 0+1x30
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: LoomPostgresOverloaded
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: LoomPostgresOverloaded
+        exp_alerts:
+          - exp_labels:
+              severity: high
+              job: loom/loom.loom
+              kind: pool
+            exp_annotations:
+              summary: Waits for a Postgres connection (pool) run out and answer 503 OVERLOADED
+              description: A pooled connection or a dedicated session of this kind was not free within the wait, for 5 minutes running.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loompostgresoverloaded
+  - name: only retirement proofs wait past their deadline
+    interval: 1m
+    input_series:
+      - series: loom_pg_overloaded_total_ratio{job="loom/loom.loom",instance="web-1",kind="proof"}
+        values: 0+1x30
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: LoomPostgresOverloaded
+        exp_alerts: []
+  - name: a sweep backlog of 1,000 s for 15 minutes
+    interval: 1m
+    input_series:
+      - series: loom_pg_sweep_backlog_age_s_seconds{job="loom/loom.loom",instance="web-1",table="idempotency_keys"}
+        values: 1000x40
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: LoomSweepBehind
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: LoomSweepBehind
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              table: idempotency_keys
+            exp_annotations:
+              summary: The idempotency_keys retention sweep is behind
+              description: Rows the sweep would delete have waited longer than one pass and its interval for 15 minutes.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomsweepbehind
+  - name: a sweep backlog of 800 s
+    interval: 1m
+    input_series:
+      - series: loom_pg_sweep_backlog_age_s_seconds{job="loom/loom.loom",instance="web-1",table="idempotency_keys"}
+        values: 800x40
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: LoomSweepBehind
+        exp_alerts: []
+  - name: no rescan completed for 1,300 s
+    interval: 1m
+    input_series:
+      - series: loom_pg_sweep_rescan_age_s_seconds{job="loom/loom.loom",instance="web-1",table="idempotency_keys"}
+        values: 1300x10
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LoomSweepRescanStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              table: idempotency_keys
+            exp_annotations:
+              summary: The idempotency_keys retention sweep has not completed a rescan in two rescan intervals
+              description: "Rows below the sweep's cursor go uncollected: its rescans fail, usually under a held vacuum horizon."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomsweeprescanstale
+  - name: the last rescan 1,100 s ago
+    interval: 1m
+    input_series:
+      - series: loom_pg_sweep_rescan_age_s_seconds{job="loom/loom.loom",instance="web-1",table="idempotency_keys"}
+        values: 1100x10
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LoomSweepRescanStale
+        exp_alerts: []
+  - name: every process's sweep reading is over 1,200 s old
+    interval: 1m
+    input_series:
+      - series: loom_pg_sweep_reading_age_s_seconds{job="loom/loom.loom",instance="web-1",table="idempotency_keys"}
+        values: 1300x10
+      - series: loom_pg_sweep_reading_age_s_seconds{job="loom/loom.loom",instance="web-2",table="idempotency_keys"}
+        values: 1250x10
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LoomSweepReadingsStopped
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              table: idempotency_keys
+            exp_annotations:
+              summary: No process has read a retention sweep's backlog in two rescan intervals
+              description: The retention workers' backlog reads fail, or no retention pass runs.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomsweepreadingsstopped
+  - name: one process still reads the sweep backlog
+    interval: 1m
+    input_series:
+      - series: loom_pg_sweep_reading_age_s_seconds{job="loom/loom.loom",instance="web-1",table="idempotency_keys"}
+        values: 1300x10
+      - series: loom_pg_sweep_reading_age_s_seconds{job="loom/loom.loom",instance="web-2",table="idempotency_keys"}
+        values: 30x10
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LoomSweepReadingsStopped
+        exp_alerts: []
+  - name: the sweep reads stop at 15 minutes
+    interval: 1m
+    input_series:
+      - series: loom_process_open_fds_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 100x60
+      - series: loom_pg_sweep_reading_age_s_seconds{job="loom/loom.loom",instance="web-1",table="idempotency_keys"}
+        values: 30x15
+    alert_rule_test:
+      - eval_time: 34m
+        alertname: LoomSweepReadingsStopped
+        exp_alerts: []
+      - eval_time: 36m
+        alertname: LoomSweepReadingsStopped
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+            exp_annotations:
+              summary: No process has read a retention sweep's backlog in two rescan intervals
+              description: The retention workers' backlog reads fail, or no retention pass runs.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomsweepreadingsstopped
+  - name: no sweep or statistics reading yet while the release boots
+    interval: 1m
+    input_series:
+      - series: loom_pg_sweep_reading_age_s_seconds{job="loom/other",instance="loom-other-1:12",table="idempotency_keys"}
+        values: 30x30
+      - series: loom_pg_stats_reading_age_s_seconds{job="loom/other",instance="loom-other-1:12",worker="pg_retention_sweep"}
+        values: 40x30
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: LoomSweepReadingsStopped
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: LoomPostgresStatsReadingsStopped
+        exp_alerts: []
+      - eval_time: 14m
+        alertname: LoomSweepReadingsStopped
+        exp_alerts: []
+      - eval_time: 14m
+        alertname: LoomPostgresStatsReadingsStopped
+        exp_alerts: []
+  - name: the release exports its telemetry but has read no sweep or statistics yet
+    interval: 1m
+    input_series:
+      - series: loom_process_open_fds_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 100x30
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: LoomSweepReadingsStopped
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: LoomPostgresStatsReadingsStopped
+        exp_alerts: []
+      - eval_time: 14m
+        alertname: LoomSweepReadingsStopped
+        exp_alerts: []
+      - eval_time: 14m
+        alertname: LoomPostgresStatsReadingsStopped
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: LoomSweepReadingsStopped
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+            exp_annotations:
+              summary: No process has read a retention sweep's backlog in two rescan intervals
+              description: The retention workers' backlog reads fail, or no retention pass runs.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomsweepreadingsstopped
+      - eval_time: 16m
+        alertname: LoomPostgresStatsReadingsStopped
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+            exp_annotations:
+              summary: No process has read the Postgres vacuum statistics for 5 minutes
+              description: The statistics read fails, or no retention pass starts.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loompostgresstatsreadingsstopped
+  - name: the whole release stops exporting
+    interval: 1m
+    input_series:
+      - series: loom_process_open_fds_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 100x20
+      - series: loom_pg_sweep_reading_age_s_seconds{job="loom/loom.loom",instance="web-1",table="idempotency_keys"}
+        values: 30x20
+      - series: loom_pg_stats_reading_age_s_seconds{job="loom/loom.loom",instance="web-1",worker="pg_retention_sweep"}
+        values: 40x20
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: LoomSweepReadingsStopped
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: LoomPostgresStatsReadingsStopped
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: LoomSweepReadingsStopped
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: LoomPostgresStatsReadingsStopped
+        exp_alerts: []
+  - name: every process's statistics reading is over 5 minutes old
+    interval: 1m
+    input_series:
+      - series: loom_pg_stats_reading_age_s_seconds{job="loom/loom.loom",instance="web-1",worker="pg_retention_sweep"}
+        values: 400x10
+      - series: loom_pg_stats_reading_age_s_seconds{job="loom/loom.loom",instance="web-2",worker="pg_retention_sweep"}
+        values: 350x10
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LoomPostgresStatsReadingsStopped
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              worker: pg_retention_sweep
+            exp_annotations:
+              summary: No process has read the Postgres vacuum statistics for 5 minutes
+              description: The statistics read fails, or no retention pass starts.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loompostgresstatsreadingsstopped
+  - name: one process still reads the statistics
+    interval: 1m
+    input_series:
+      - series: loom_pg_stats_reading_age_s_seconds{job="loom/loom.loom",instance="web-1",worker="pg_retention_sweep"}
+        values: 400x10
+      - series: loom_pg_stats_reading_age_s_seconds{job="loom/loom.loom",instance="web-2",worker="pg_retention_sweep"}
+        values: 40x10
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LoomPostgresStatsReadingsStopped
+        exp_alerts: []
+  - name: the statistics reads stop at 15 minutes
+    interval: 1m
+    input_series:
+      - series: loom_process_open_fds_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 100x30
+      - series: loom_pg_stats_reading_age_s_seconds{job="loom/loom.loom",instance="web-1",worker="pg_retention_sweep"}
+        values: 40x15
+    alert_rule_test:
+      - eval_time: 19m
+        alertname: LoomPostgresStatsReadingsStopped
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: LoomPostgresStatsReadingsStopped
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+            exp_annotations:
+              summary: No process has read the Postgres vacuum statistics for 5 minutes
+              description: The statistics read fails, or no retention pass starts.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loompostgresstatsreadingsstopped
+  - name: 50,000 dead rows at a ratio of 0.3 for 30 minutes
+    interval: 30s
+    input_series:
+      - series: loom_pg_table_dead_tuples_ratio{job="loom/loom.loom",instance="web-1",table="idempotency_keys"}
+        values: 50000x100
+      - series: loom_pg_table_dead_tuple_ratio{job="loom/loom.loom",instance="web-1",table="idempotency_keys"}
+        values: 0.3x100
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LoomTableBloat
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: LoomTableBloat
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              table: idempotency_keys
+            exp_annotations:
+              summary: Vacuum is not keeping up with idempotency_keys
+              description: More than 10,000 dead rows, over a fifth of the table's rows, for 30 minutes.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomtablebloat
+  - name: 5,000 dead rows at a ratio of 0.3
+    interval: 30s
+    input_series:
+      - series: loom_pg_table_dead_tuples_ratio{job="loom/loom.loom",instance="web-1",table="idempotency_keys"}
+        values: 5000x100
+      - series: loom_pg_table_dead_tuple_ratio{job="loom/loom.loom",instance="web-1",table="idempotency_keys"}
+        values: 0.3x100
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: LoomTableBloat
+        exp_alerts: []
+  - name: a reading missing for 90 s between two passes
+    interval: 30s
+    input_series:
+      - series: loom_pg_table_dead_tuples_ratio{job="loom/loom.loom",instance="web-1",table="idempotency_keys"}
+        values: 50000x40 _x3 50000x60
+      - series: loom_pg_table_dead_tuple_ratio{job="loom/loom.loom",instance="web-1",table="idempotency_keys"}
+        values: 0.3x40 _x3 0.3x60
+    alert_rule_test:
+      - eval_time: 35m
+        alertname: LoomTableBloat
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              table: idempotency_keys
+            exp_annotations:
+              summary: Vacuum is not keeping up with idempotency_keys
+              description: More than 10,000 dead rows, over a fifth of the table's rows, for 30 minutes.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomtablebloat
+  - name: the database's transaction ids 1.2 billion old
+    interval: 1m
+    input_series:
+      - series: loom_pg_database_xid_age_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 1200000000x10
+      - series: loom_pg_database_mxid_age_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 1000x10
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LoomTransactionIdWraparound
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: loom/loom.loom
+            exp_annotations:
+              summary: "Postgres transaction ids are a billion old: freezing is falling behind"
+              description: Postgres stops taking writes near 2^31 to avoid wraparound.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomtransactionidwraparound
+  - name: a table's transaction ids 1.2 billion old
+    interval: 1m
+    input_series:
+      - series: loom_pg_table_xid_age_ratio{job="loom/loom.loom",instance="web-1",table="memory_revisions"}
+        values: 1200000000x10
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LoomTransactionIdWraparound
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: loom/loom.loom
+              table: memory_revisions
+            exp_annotations:
+              summary: "Postgres transaction ids are a billion old: freezing is falling behind"
+              description: Postgres stops taking writes near 2^31 to avoid wraparound.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomtransactionidwraparound
+  - name: transaction ids 200 million old
+    interval: 1m
+    input_series:
+      - series: loom_pg_database_xid_age_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 200000000x10
+      - series: loom_pg_database_mxid_age_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 200000000x10
+      - series: loom_pg_table_xid_age_ratio{job="loom/loom.loom",instance="web-1",table="idempotency_keys"}
+        values: 200000000x10
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LoomTransactionIdWraparound
+        exp_alerts: []
+  - name: a backend holds the horizon 20 million transactions back for 5 minutes
+    interval: 1m
+    input_series:
+      - series: loom_pg_database_oldest_xmin_age_ratio{job="loom/loom.loom",instance="web-1",holder="backend"}
+        values: 20000000x20
+      - series: loom_pg_database_oldest_xmin_age_ratio{job="loom/loom.loom",instance="web-1",holder="replication_slot"}
+        values: "0x20"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: LoomXminHorizonHeld
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: LoomXminHorizonHeld
+        exp_alerts:
+          - exp_labels:
+              severity: high
+              job: loom/loom.loom
+              holder: backend
+            exp_annotations:
+              summary: A backend holds the Postgres vacuum horizon
+              description: While it does, vacuum removes no dead row in any table of the database.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomxminhorizonheld
+  - name: a horizon 5 million transactions back
+    interval: 1m
+    input_series:
+      - series: loom_pg_database_oldest_xmin_age_ratio{job="loom/loom.loom",instance="web-1",holder="backend"}
+        values: 5000000x20
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: LoomXminHorizonHeld
+        exp_alerts: []
+  - name: a session's transaction 61 s old and a slot's xmin held 10 s
+    interval: 1m
+    input_series:
+      - series: loom_pg_database_oldest_snapshot_age_s_seconds{job="loom/loom.loom",instance="workers-1",holder="backend"}
+        values: 61x5
+      - series: loom_pg_database_oldest_snapshot_age_s_seconds{job="loom/loom.loom",instance="workers-1",holder="replication_slot"}
+        values: 10x5
+      - series: loom_pg_database_oldest_snapshot_age_s_seconds{job="loom/loom.loom",instance="workers-1",holder="prepared_xact"}
+        values: "0x5"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: LoomSnapshotHeld
+        exp_alerts:
+          - exp_labels:
+              severity: high
+              job: loom/loom.loom
+              holder: backend
+            exp_annotations:
+              summary: A backend has held a Postgres snapshot for more than 60 seconds
+              description: "While it does, vacuum leaves the delivery queues' dead rows and the publication lanes' claims slow down."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomsnapshotheld
+  - name: snapshots under a minute old
+    interval: 1m
+    input_series:
+      - series: loom_pg_database_oldest_snapshot_age_s_seconds{job="loom/loom.loom",instance="workers-1",holder="backend"}
+        values: 59x5
+      - series: loom_pg_database_oldest_snapshot_age_s_seconds{job="loom/loom.loom",instance="workers-1",holder="replication_slot"}
+        values: 59x5
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: LoomSnapshotHeld
+        exp_alerts: []
+  - name: the standbys dropped on one process's check
+    interval: 1m
+    input_series:
+      - series: loom_pg_sync_standbys_dropped_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 0 1 1
+      - series: loom_pg_sync_standbys_dropped_ratio{job="loom/loom.loom",instance="web-2"}
+        values: "0x2"
+    alert_rule_test:
+      - eval_time: 0m
+        alertname: LoomSyncStandbysDropped
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: LoomSyncStandbysDropped
+        exp_alerts:
+          - exp_labels:
+              severity: high
+              job: loom/loom.loom
+            exp_annotations:
+              summary: "synchronous_standby_names is empty: the primary alone acknowledges commits"
+              description: A failover now can lose acknowledged writes; the HA manager dropped the synchronous requirement.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomsyncstandbysdropped
+  - name: the standbys named
+    interval: 1m
+    input_series:
+      - series: loom_pg_sync_standbys_dropped_ratio{job="loom/loom.loom",instance="web-1"}
+        values: "0x10"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LoomSyncStandbysDropped
+        exp_alerts: []
+  - name: no partition added for 6 hours and a minute
+    interval: 1m
+    input_series:
+      - series: loom_pg_journal_ahead_s_seconds{job="loom/loom.loom",instance="workers-1"}
+        values: 151140-60x10
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: LoomJournalPartitionRefused
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: LoomJournalPartitionRefused
+        exp_alerts:
+          - exp_labels:
+              severity: high
+              job: loom/loom.loom
+            exp_annotations:
+              summary: No memory journal partition has been added for at least 6 hours
+              description: "The partitions run less than 42 of their 48 hours ahead, or no process has read them in the last 6 hours: the partition worker's DDL is refused pass after pass, its reads fail, or it does not run."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomjournalpartitionrefused
+  - name: no partition added for 5 hours 59 minutes
+    interval: 1m
+    input_series:
+      - series: loom_pg_journal_ahead_s_seconds{job="loom/loom.loom",instance="workers-1"}
+        values: 151260x10
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: LoomJournalPartitionRefused
+        exp_alerts: []
+  - name: the journal readings stop at 30 minutes
+    interval: 1m
+    input_series:
+      - series: loom_process_open_fds_ratio{job="loom/loom.loom",instance="workers-1"}
+        values: 100x420
+      - series: loom_pg_journal_ahead_s_seconds{job="loom/loom.loom",instance="workers-1"}
+        values: 172800x30
+    alert_rule_test:
+      - eval_time: 380m
+        alertname: LoomJournalPartitionRefused
+        exp_alerts: []
+      - eval_time: 400m
+        alertname: LoomJournalPartitionRefused
+        exp_alerts:
+          - exp_labels:
+              severity: high
+              job: loom/loom.loom
+            exp_annotations:
+              summary: No memory journal partition has been added for at least 6 hours
+              description: "The partitions run less than 42 of their 48 hours ahead, or no process has read them in the last 6 hours: the partition worker's DDL is refused pass after pass, its reads fail, or it does not run."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomjournalpartitionrefused
+  - name: the release exports its telemetry but has read no journal partition yet
+    interval: 1m
+    input_series:
+      - series: loom_process_open_fds_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 100x30
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: LoomJournalPartitionRefused
+        exp_alerts: []
+      - eval_time: 22m
+        alertname: LoomJournalPartitionRefused
+        exp_alerts:
+          - exp_labels:
+              severity: high
+              job: loom/loom.loom
+            exp_annotations:
+              summary: No memory journal partition has been added for at least 6 hours
+              description: "The partitions run less than 42 of their 48 hours ahead, or no process has read them in the last 6 hours: the partition worker's DDL is refused pass after pass, its reads fail, or it does not run."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomjournalpartitionrefused
+  - name: the whole release stops exporting for 7 hours
+    interval: 1m
+    input_series:
+      - series: loom_process_open_fds_ratio{job="loom/loom.loom",instance="workers-1"}
+        values: 100x20
+      - series: loom_pg_journal_ahead_s_seconds{job="loom/loom.loom",instance="workers-1"}
+        values: 172800x20
+    alert_rule_test:
+      - eval_time: 300m
+        alertname: LoomJournalPartitionRefused
+        exp_alerts: []
+      - eval_time: 420m
+        alertname: LoomJournalPartitionRefused
+        exp_alerts: []
+  - name: journal partitions 23 hours ahead
+    interval: 1m
+    input_series:
+      - series: loom_pg_journal_ahead_s_seconds{job="loom/loom.loom",instance="workers-1"}
+        values: 82800x10
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: LoomJournalPartitionsShort
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: LoomJournalPartitionsShort
+        exp_alerts:
+          - exp_labels:
+              severity: high
+              job: loom/loom.loom
+            exp_annotations:
+              summary: The memory journal's partitions run less than 24 hours ahead
+              description: A commit whose hour has no partition fails; the partition worker is not adding them.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomjournalpartitionsshort
+  - name: journal partitions 48 hours ahead
+    interval: 1m
+    input_series:
+      - series: loom_pg_journal_ahead_s_seconds{job="loom/loom.loom",instance="workers-1"}
+        values: 172800x5
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: LoomJournalPartitionsShort
+        exp_alerts: []
+  - name: a journal partition 2 hours and a minute past the horizon
+    interval: 1m
+    input_series:
+      - series: loom_pg_journal_past_horizon_s_seconds{job="loom/loom.loom",instance="workers-1"}
+        values: 7260x10
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: LoomJournalPastHorizon
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: LoomJournalPastHorizon
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+            exp_annotations:
+              summary: A memory journal partition is more than 2 hours past the horizon
+              description: The partition worker has not dropped a partition whose hour ended before the horizon.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomjournalpasthorizon
+  - name: the oldest journal partition inside the horizon
+    interval: 1m
+    input_series:
+      - series: loom_pg_journal_past_horizon_s_seconds{job="loom/loom.loom",instance="workers-1"}
+        values: -169200x5
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: LoomJournalPastHorizon
+        exp_alerts: []

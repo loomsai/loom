@@ -48,6 +48,21 @@ def test_consistency_score_is_dsmart_formula() -> None:
     assert v.score == round((1 + 0.6 - 0.1) / 2, 3)
 
 
+@pytest.mark.parametrize("premise", [False, True])
+def test_judge_prompt_renders_cyrillic_evidence(premise: bool) -> None:
+    word = "\u044f\u043d\u0442\u0430\u0440\u044c"
+    excerpt = r'"Code word: \u044f\u043d\u0442\u0430\u0440\u044c" (#code_word)'
+    row = SimpleNamespace(memory_key="code_word", content_excerpt=excerpt)
+    if premise:
+        prompt = ac.build_premise_prompt("What is the code word?", [row], [])
+    else:
+        prompt = ac.build_user_prompt("What is the code word?", word, [row])
+
+    assert f'"Code word: {word}" (#code_word)' in prompt
+    assert r"\u044f" not in prompt
+    assert row.content_excerpt == excerpt
+
+
 def test_build_user_prompt_shows_cited_only() -> None:
     m = SimpleNamespace(memory_key="m1", content_excerpt="x" * 5000, valid_at="2026-09-01 00:00:00")
     text = ac.build_user_prompt("q", "a", [m])

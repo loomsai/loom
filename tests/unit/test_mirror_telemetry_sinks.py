@@ -103,13 +103,16 @@ def test_unavailable_owner_decision_drops_public_sinks(monkeypatch):
 @pytest.mark.parametrize("transport", ["http", "mcp"])
 @pytest.mark.parametrize("success", [True, False])
 def test_operation_metrics_keep_ordinary_values_and_drop_marked(monkeypatch, transport, success):
-    counter, duration = Mock(), Mock()
+    counter, duration, errors = Mock(), Mock(), Mock()
     monkeypatch.setattr(otel, "_request_counter", counter)
     monkeypatch.setattr(otel, "_request_duration", duration)
+    monkeypatch.setattr(otel, "_request_errors", errors)
+    status = "ok" if success else "server"
     values = dict(
-        namespace="example",
-        success=success,
+        slo_class="search",
+        status_class=status,
         duration_ms=17.5,
+        budget_ms=200,
         transport=transport,
         error_code="" if success else "UNAVAILABLE",
     )
@@ -118,17 +121,27 @@ def test_operation_metrics_keep_ordinary_values_and_drop_marked(monkeypatch, tra
         otel.record_op("memory.search", **values)
     counter.add.assert_not_called()
     duration.record.assert_not_called()
+    errors.add.assert_not_called()
     otel.record_op("memory.search", **values)
     attrs = {
         "loom.operation": "memory.search",
-        "loom.namespace": "example",
         "loom.transport": transport,
-        "success": "true" if success else "false",
+        "loom.slo_class": "search",
+        "loom.status_class": status,
     }
-    counter.add.assert_called_once_with(
-        1, attributes={**attrs, "loom.error_code": values["error_code"]}
-    )
+    counter.add.assert_called_once_with(1, attributes={**attrs, "loom.over_budget": "false"})
     duration.record.assert_called_once_with(17.5, attributes=attrs)
+    if success:
+        errors.add.assert_not_called()
+    else:
+        errors.add.assert_called_once_with(
+            1,
+            attributes={
+                "loom.error_code": "UNAVAILABLE",
+                "loom.transport": transport,
+                "loom.status_class": "server",
+            },
+        )
 
 
 def test_batch_export_after_owner_reset_contains_only_ordinary_spans(local_traces):

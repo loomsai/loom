@@ -10,7 +10,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // Each test boots the whole shell: more than the default 5 s on a loaded runner.
 vi.setConfig({ testTimeout: 20_000 });
 
-vi.mock("./views/registry", () => ({ preloadView: vi.fn(), VIEW_LOADERS: {} }));
+// The views load through the registry's loaders (App.tsx), so the mock keeps them.
+vi.mock("./views/registry", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./views/registry")>()),
+  preloadView: vi.fn(),
+}));
 vi.mock("./lib/navigation", () => ({ goToSso: vi.fn(), reloadPage: vi.fn() }));
 
 import App from "./App";
@@ -214,8 +218,8 @@ describe("the Ask AI button", () => {
     await boot(1100);
     await userEvent.setup().hover(launcher());
     expect(await screen.findByRole("tooltip")).toHaveTextContent(/^Ask AI about this namespace$/);
-    act(() => useDock.setState({ reason: { kind: "starting" }, reasonShort: "setting up" }));
-    await waitFor(() => expect(screen.getByRole("tooltip")).toHaveTextContent(/^Ask AI: setting up$/));
+    act(() => useDock.setState({ reason: { kind: "failing" }, reasonShort: "configuration failed" }));
+    await waitFor(() => expect(screen.getByRole("tooltip")).toHaveTextContent(/^Ask AI: configuration failed$/));
     act(() => useDock.setState({ reason: null, reasonShort: "" }));
   });
 
@@ -223,8 +227,8 @@ describe("the Ask AI button", () => {
     await boot(1440);
     await userEvent.setup().hover(launcher());
     expect(await screen.findByRole("tooltip")).toHaveTextContent(/^Ask AI about this namespace$/);
-    act(() => useDock.setState({ reason: { kind: "starting" }, reasonShort: "setting up" }));
-    await waitFor(() => expect(screen.getByRole("tooltip")).toHaveTextContent(/^Ask AI: setting up$/));
+    act(() => useDock.setState({ reason: { kind: "failing" }, reasonShort: "configuration failed" }));
+    await waitFor(() => expect(screen.getByRole("tooltip")).toHaveTextContent(/^Ask AI: configuration failed$/));
     act(() => useDock.setState({ reason: { kind: "not_configured" }, reasonShort: "chat not set up" }));
     await waitFor(() => expect(screen.getByRole("tooltip")).toHaveTextContent(/^Ask AI: chat not set up$/));
   });
@@ -260,7 +264,7 @@ describe("the Ask AI button", () => {
     act(() => useDock.setState({ working: false, unread: true }));
     expect(launcher()).toHaveAccessibleName("Ask AI, answer ready");
     expect(document.querySelector(".assistant-launcher-dot")).not.toBeNull();
-    act(() => useDock.setState({ reason: { kind: "starting" } }));
+    act(() => useDock.setState({ reason: { kind: "failing" } }));
     expect(launcher()).toHaveAccessibleName("Ask AI, unavailable");
     // Never disabled: a click opens the panel to the reason.
     expect(launcher()).not.toHaveAttribute("aria-disabled");
@@ -685,20 +689,17 @@ describe("the assistant's live region", () => {
 });
 
 describe("chat not set up", () => {
-  it("links every reader, at overlay widths, to the docs on setting up the assistant service", async () => {
+  it("links every reader, at overlay widths, to the native assistant configuration", async () => {
     assistantCheck = null;
     await boot(900);
     await userEvent.setup().click(launcher());
     const body = await screen.findByTestId("assistant-unavailable", {}, { timeout: 5000 });
     expect(body).toHaveTextContent("Chat isn't set up");
-    expect(body).toHaveTextContent("An operator sets up the assistant service for this deployment.");
+    expect(body).toHaveTextContent("An operator configures the assistant provider and model for this deployment.");
     expect(body).not.toHaveTextContent("Models & keys");
-    await userEvent.setup().click(within(body).getByRole("button", { name: "How to set up the assistant service" }));
-    await until(() => panel().hasAttribute("hidden"));
-    expect(useStore.getState().view).toBe("help");
-    expect(location.search).toContain("page=features");
-    expect(location.hash).toBe("#the-deployed-assistant");
-    expect(inertOnPage()).toBeNull();
+    const link = within(body).getByRole("link", { name: "How to configure the assistant (opens in a new tab)" });
+    expect(link).toHaveAttribute("href", "https://loom.clickhouse.com/docs/operations/assistant#configuration");
+    expect(link).toHaveAttribute("target", "_blank");
   });
 });
 
@@ -709,5 +710,18 @@ describe("readiness", () => {
     await openByLauncher();
     await until(() => paths.includes("/v1/health/ready"));
     expect(useChat.getState().readiness).toBeNull();
+  });
+
+  it("names a token state out of date in the button's tooltip, not a configuration failure", async () => {
+    assistantCheck = { ok: false, reason: "signing_keyring_unready", required: false };
+    await boot(1440);
+    const user = userEvent.setup();
+    await user.click(launcher());
+    await until(() => useChat.getState().readiness !== null);
+    // The click closed the tooltip: the pointer leaves and comes back.
+    await user.unhover(launcher());
+    await user.hover(launcher());
+    await waitFor(() => expect(screen.getByRole("tooltip")).toHaveTextContent(/^Ask AI: token state out of date$/));
+    expect(launcher()).toHaveAccessibleName("Ask AI, unavailable");
   });
 });

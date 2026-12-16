@@ -1,0 +1,30 @@
+{
+  "case": "A planned experiment has no outcome: one suggested planned in this reply, or stored planned, cannot support or refute; its tests link is kept.",
+  "new_rows": [
+    {"label": "N1", "key": "plan_batch_transactions", "value": "Planned: run the import with one transaction per batch to see whether it gets faster.", "tags": ["source_role:user"]},
+    {"label": "N2", "key": "lazy_index_claim", "value": "Loading the index lazily may halve the start time.", "tags": ["source_role:user"]}
+  ],
+  "candidates": [
+    {"label": "S1", "key": "hyp:row-transactions-slow", "value": "Per-row transactions make the import slow.", "kind": "hypothesis", "status": "open"},
+    {"label": "S2", "key": "exp:lazy-index", "value": "Plan: load the index lazily and time the start.", "kind": "experiment", "status": "planned"}
+  ],
+  "reply": {
+    "kinds": [
+      {"row": "N1", "kind": "experiment", "status": "planned", "reason": "It is a run not made yet."},
+      {"row": "N2", "kind": "hypothesis", "status": "open", "reason": "It is an unsettled claim."}
+    ],
+    "links": [
+      {"from": "N1", "to": "S1", "quote": "one transaction per batch", "reason": "Batching would show per-row transactions are not the cause.", "relation": "refutes"},
+      {"from": "S2", "to": "N2", "quote": "may halve the start time", "reason": "The plan would show the gain.", "relation": "supports"},
+      {"from": "N1", "to": "S1", "quote": "to see whether it gets faster", "reason": "The run checks the claim.", "relation": "tests"}
+    ]
+  },
+  "expect": {
+    "kept": [
+      {"type": "kind", "memory": "N1", "target": null, "from": "N1", "to": null, "relation": "", "kind": "experiment", "status": "planned", "said_by": "user"},
+      {"type": "kind", "memory": "N2", "target": null, "from": "N2", "to": null, "relation": "", "kind": "hypothesis", "status": "open", "said_by": "user"},
+      {"type": "link", "memory": "N1", "target": "S1", "from": "N1", "to": "S1", "relation": "tests", "kind": "", "status": "", "said_by": "user"}
+    ],
+    "drops": {"planned_outcome": 2}
+  }
+}

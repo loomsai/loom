@@ -9,15 +9,15 @@ never runs beside an attach or another prepare:
 1. It reads the cell's Postgres (deployment id, `first`, mode and own rows, tenancy rows)
    and the live processes' heartbeats, and refuses a cell whose rows name another cell
    or a process it cannot take on its own (no heartbeat row, another `LOOM_CELL`, other
-   stores).
+   stores, or on a later cell another `keys_fp` than the command's).
 2. It writes a nonce into the cell's Postgres, ClickHouse and bucket, and asks the router
    to register the cell; the router reads the nonces back through the cell's probe
    listener before it records anything. A busy or unreachable listener is retried within
    `--wait`.
 3. It deletes the nonces, checks that every live process runs a configuration the cell
-   accepts (judged from the router's answer: the directory's once attach wrote it), and
-   writes the missing `first` and mode rows and the own row where it differs, in one
-   Postgres transaction.
+   accepts, using the published directory pair when present, else its own row or the
+   live processes' configuration, and writes the missing `first` and mode rows and the
+   own row where it differs, in one Postgres transaction.
 
 A rerun is safe at any point: the router answers the row it holds.
 """
@@ -32,6 +32,7 @@ import json
 import secrets
 import sys
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -40,7 +41,9 @@ import httpx
 from server.cli import cell as cell_cli
 from server.cli import cell_control
 from server.cli._ch import writes
-from server.core import cell
+from server.core import cell, cell_identity, deployment_config, pg
+from server.router import fingerprints, routing
+from server.router.limits import MAX_BODY_BYTES, json_exceeds
 from server.settings import settings
 
 # How long a run retries a busy or unreachable probe listener by default.
@@ -72,24 +75,25 @@ class _CellRows:
 
 @dataclass
 class _Beat:
-    """One live process: the `LOOM_CELL` it runs with and its fingerprint's stored form
-    (None with no heartbeat row, as a build before cells writes none, or an unreadable
-    one)."""
+    """One live process: the `LOOM_CELL` it runs with, its fingerprint's stored form (None
+    with no readable heartbeat row) and the root-secret fingerprint its instance row
+    reports."""
 
     instance_id: str
     cell: str
     fingerprint: dict[str, Any] | None
+    keys_fp: str
 
 
 def _args_problem(args: argparse.Namespace) -> str:
-    if not cell.NAME.fullmatch(args.cell or ""):
+    if not cell_identity.is_cell_name(args.cell):
         return f"{args.cell!r} is no cell name (1 to 32 of a-z, 0-9, -)"
     if args.cell != settings.cell:
         return (
             f"LOOM_CELL is {settings.cell!r}: prepare runs with the cell's own configuration, "
             f"LOOM_CELL={args.cell}"
         )
-    if settings.storage_authority != "postgres" or not settings.pg_dsn:
+    if not pg.enabled() or not settings.pg_dsn:
         return (
             "a cell keeps its state in Postgres: set LOOM_STORAGE_AUTHORITY=postgres and "
             "LOOM_PG_DSN"
@@ -101,6 +105,12 @@ def _args_problem(args: argparse.Namespace) -> str:
             "--credential-sha256 takes the cell credential's sha256 (64 lowercase hex), never "
             "the credential: `loom cell credential new` prints both"
         )
+    if args.upstream_url is not None and not args.probe_url:
+        return "a later cell names --probe-url with --upstream-url"
+    if args.upstream_url is not None and routing.cell_address(args.upstream_url) is None:
+        return "--upstream-url is an http(s)://host[:port] origin with no path, query or userinfo"
+    if args.probe_url and args.upstream_url is None:
+        return "a later cell names --upstream-url with --probe-url"
     if not 0 <= args.wait <= _WAIT_MAX_S:
         return f"--wait is a number of seconds from 0 to {_WAIT_MAX_S}"
     return ""
@@ -122,17 +132,13 @@ async def _read_rows(conn: Any, *, count_tenancy: bool = True) -> _CellRows:
     )
 
 
-async def _read_beats(ch: Any) -> list[_Beat]:
-    """Every live process sharing this ClickHouse, with its heartbeat row if it wrote one."""
+async def _read_beats(ch: Any, conn: Any) -> list[_Beat]:
+    """Every live process sharing this ClickHouse, with its heartbeat row if it wrote one
+    (in this cell's Postgres, read on `conn`)."""
     from server.core import instances
 
     live = await instances.read_live(ch, all_deployments=True)
-    rows = await ch.query_all(
-        f"SELECT instance_id, cell, fingerprint FROM {instances.CELL_TABLE} "
-        "WHERE has({ids:Array(String)}, instance_id)",
-        {"ids": [str(r["instance_id"]) for r in live]},
-    )
-    reported = {str(r["instance_id"]): r for r in rows}
+    reported = await instances.read_cell_rows([str(r["instance_id"]) for r in live], conn)
     beats = []
     for r in live:
         row = reported.get(str(r["instance_id"]))
@@ -141,6 +147,7 @@ async def _read_beats(ch: Any) -> list[_Beat]:
                 instance_id=str(r["instance_id"]),
                 cell="" if row is None else str(row["cell"]),
                 fingerprint=None if row is None else _fingerprint(str(row["fingerprint"])),
+                keys_fp=str(r["keys_fp"]),
             )
         )
     return beats
@@ -166,7 +173,9 @@ def _beat_fields(beats: list[_Beat], rows: _CellRows) -> list[dict[str, Any]]:
     if missing:
         raise Refused(
             f"live process(es) {', '.join(missing[:5])} report no readable heartbeat row: a build "
-            "before cells (upgrade it), or one that just started (rerun shortly)"
+            "before cells (upgrade it), one that just started (rerun shortly), one under "
+            "the ClickHouse authority (a cell needs LOOM_STORAGE_AUTHORITY=postgres on every "
+            "process), or one whose LOOM_PG_DSN is not this cell's Postgres"
         )
     elsewhere = [b.instance_id for b in beats if b.cell and b.cell != settings.cell]
     if elsewhere:
@@ -196,6 +205,16 @@ def _beat_fields(beats: list[_Beat], rows: _CellRows) -> list[dict[str, Any]]:
     return out
 
 
+def _refuse_other_keys_fp(beats: list[_Beat], keys_fp: str, remedy: str) -> None:
+    """Refused naming the live processes that report another root-secret fingerprint."""
+    other = [b.instance_id for b in beats if b.keys_fp != keys_fp]
+    if other:
+        raise Refused(
+            f"live process(es) {', '.join(other[:5])} report another root-secret fingerprint "
+            f"(keys_fp) than this command's configuration: {remedy}"
+        )
+
+
 def _state_rows(rows: _CellRows) -> int:
     """How many of the `first`, mode and own rows the cell's Postgres holds."""
     return (rows.first is not None) + bool(rows.mode) + (rows.current is not None)
@@ -215,7 +234,7 @@ async def _prefix_objects() -> int:
     return sum(1 for o in page.objects if o.key != probe)
 
 
-def _new_nonces() -> dict[str, str | None]:
+def new_nonces() -> dict[str, str | None]:
     return {
         "postgres": secrets.token_hex(16),
         "clickhouse": secrets.token_hex(16),
@@ -223,17 +242,32 @@ def _new_nonces() -> dict[str, str | None]:
     }
 
 
-async def _write_nonces(ch: Any, nonces: dict[str, str | None]) -> None:
+Execute = Callable[..., Awaitable[Any]]
+
+
+def nonce_location() -> Any:
+    from server.core import cell_probe, object_store
+
+    return object_store.Location(
+        settings.document_s3_bucket, object_store.root_prefix() + cell_probe.OBJECT_NAME
+    )
+
+
+async def write_nonces(
+    ch: Any, nonces: dict[str, str | None], *, execute: Execute | None = None
+) -> None:
+    """Write each probe nonce; `execute` runs the Postgres write on a caller's session
+    instead of the pool."""
     from server.core import cell_probe, leases, object_store, pg
 
-    await pg.execute(
+    await (execute or pg.execute)(
         "INSERT INTO loom.cell_probe (name, nonce) VALUES ($1, $2) "
         "ON CONFLICT (name) DO UPDATE SET nonce = EXCLUDED.nonce, written_at = now()",
         cell_probe.NONCE_NAME,
         nonces["postgres"],
     )
-    # A key left by a stopped run is replaced (a KeeperMap insert replaces the key): the
-    # probe key is prepare's alone.
+    # A key left by a stopped run is replaced (a KeeperMap insert replaces the key):
+    # every caller writes it only under the cell's operator lock.
     await ch.execute(
         f"INSERT INTO {leases.LOCK_TABLE} (name, holder, acquired_at, renewed_at, ttl_s, "
         "build_commit) SETTINGS keeper_map_strict_mode = 0, async_insert = 0 "
@@ -242,14 +276,13 @@ async def _write_nonces(ch: Any, nonces: dict[str, str | None]) -> None:
     )
     if nonces["bucket"] is not None:
         data = nonces["bucket"].encode()
-        loc = object_store.Location(
-            settings.document_s3_bucket, object_store.root_prefix() + cell_probe.OBJECT_NAME
-        )
         async with object_store.transfer() as lease:
-            await object_store.put(loc, data, hashlib.sha256(data).hexdigest(), lease)
+            await object_store.put(nonce_location(), data, hashlib.sha256(data).hexdigest(), lease)
 
 
-async def _delete_nonces(ch: Any, nonces: dict[str, str | None]) -> None:
+async def delete_nonces(
+    ch: Any, nonces: dict[str, str | None], *, execute: Execute | None = None
+) -> None:
     """Delete each nonce only while it holds this run's value; one that stays is named.
     The bucket object is read, then deleted, so a run that replaced it in between loses
     its object and is rerun."""
@@ -258,7 +291,7 @@ async def _delete_nonces(ch: Any, nonces: dict[str, str | None]) -> None:
     name = cell_probe.NONCE_NAME
 
     async def _postgres() -> None:
-        await pg.execute(
+        await (execute or pg.execute)(
             "DELETE FROM loom.cell_probe WHERE name = $1 AND nonce = $2", name, nonces["postgres"]
         )
 
@@ -267,9 +300,7 @@ async def _delete_nonces(ch: Any, nonces: dict[str, str | None]) -> None:
         await ch.execute(leases.LOCK_RELEASE, {"name": name, "me": nonces["clickhouse"]})
 
     async def _bucket() -> None:
-        loc = object_store.Location(
-            settings.document_s3_bucket, object_store.root_prefix() + cell_probe.OBJECT_NAME
-        )
+        loc = nonce_location()
         data = await object_store.read(loc)
         if data is not None and data.decode("utf-8", "replace") == nonces["bucket"]:
             await object_store.delete(loc.bucket, [loc.key])
@@ -365,7 +396,7 @@ def _own_rows(
     rows: _CellRows, answer: dict[str, Any], every: list[dict[str, Any]]
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """The `current` and `next` values the cell's own row should hold, from the directory
-    once attach wrote them, else the own row, else the processes' one configuration; each
+    when published, else the own row, else the processes' one configuration; each
     live process (`every`, its fingerprint fields) must run one of them, as a process
     judges itself (`cell.matches`: builds N-1 and N of one configuration agree)."""
     nxt: dict[str, Any] | None = None
@@ -478,13 +509,51 @@ async def prepare(
     router: httpx.URL,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> int:
-    """Prepare on one independently supervised ATTACH-lock backend."""
+    """Prepare the cell while holding the attach lock (`cell_control.run`). A later cell's
+    registration records its fingerprint pair."""
     try:
         return await cell_control.run(
             "prepare", lambda owner: _prepare_locked(ch, args, router, transport, owner)
         )
     except cell_control.Refused as error:
         raise Refused(str(error)) from None
+
+
+def _add_registration_pair(
+    body: dict[str, Any], rows: _CellRows, every: list[dict[str, Any]], cell_name: str
+) -> None:
+    """The pair a later registration records: the own row's, else the live processes'
+    one configuration; refused when the router would refuse it."""
+    current, nxt = _own_rows(rows, {}, every)
+    body.update(current_fp=current, next_fp=nxt)
+    if reason := fingerprints.later_pair_refusal({**body, "cell": cell_name}):
+        raise Refused(reason)
+
+
+def _refuse_changed_later_row(
+    snapshot: dict[str, Any], body: dict[str, Any], deployment_id: str, probe_url: str
+) -> None:
+    """Refuse unless the registered later row still carries what this run registered."""
+    expected = {
+        "upstream_url": body["upstream_url"],
+        "deployment_id": deployment_id,
+        "host": body["host"],
+        "probe_url": routing.cell_address(probe_url),
+        "bucket": body["bucket"],
+        "bucket_prefix": body["bucket_prefix"],
+        "is_first": False,
+        "current_fp": body["current_fp"],
+        "next_fp": body["next_fp"],
+    }
+    changed = [
+        name
+        for name, value in expected.items()
+        if json.dumps(snapshot.get(name), sort_keys=True) != json.dumps(value, sort_keys=True)
+    ]
+    if changed:
+        raise Refused(
+            f"the registered later cell's {', '.join(changed)} changed; stop and rerun prepare"
+        )
 
 
 async def _prepare_locked(
@@ -501,8 +570,8 @@ async def _prepare_locked(
     if rows.first is not None and rows.first[1] != settings.cell:
         raise Refused(f"this cell's Postgres is cell {rows.first[1]!r}'s")
     # Refused before anything is written: a process this cell cannot take on its own.
-    beats = await _read_beats(ch)
-    _beat_fields(beats, rows)
+    beats = await _read_beats(ch, conn)
+    every = _beat_fields(beats, rows)
     body: dict[str, Any] = {
         "host": cell.normalise_host(args.host),
         "deployment_id": rows.deployment_id,
@@ -518,19 +587,35 @@ async def _prepare_locked(
     }
     if args.probe_url:
         body["probe_url"] = args.probe_url
-    body["nonces"] = _new_nonces()
+    later = args.upstream_url is not None
+    if later:
+        body["upstream_url"] = routing.cell_address(args.upstream_url)
+        # This command's root-secret fingerprint: the row records it, and `loom cell
+        # update` and a prepare rerun are checked against it.
+        body["keys_fp"] = deployment_config.fingerprints(settings)["keys_fp"]
+        _refuse_other_keys_fp(beats, body["keys_fp"], "finish the root-secret rollout first")
+        _add_registration_pair(body, rows, every, args.cell)
+    body["nonces"] = new_nonces()
+    if later and json_exceeds(body, MAX_BODY_BYTES):
+        raise Refused(f"the later registration body exceeds {MAX_BODY_BYTES // 1024} KiB")
     try:
-        await _write_nonces(ch, body["nonces"])
+        await write_nonces(ch, body["nonces"])
         answer = await _register(args, router, body, transport)
     except BaseException:  # Nonce cleanup preserves the first failure or cancellation.
         with contextlib.suppress(BaseException):
-            await _delete_nonces(ch, body["nonces"])
+            await delete_nonces(ch, body["nonces"])
         raise
     else:
-        await _delete_nonces(ch, body["nonces"])
+        await delete_nonces(ch, body["nonces"])
     # The processes may have changed while the probe was retried: judge the ones live now.
-    beats = await _read_beats(ch)
+    beats = await _read_beats(ch, conn)
     every = _beat_fields(beats, rows)
+    if later:
+        _refuse_other_keys_fp(
+            beats,
+            body["keys_fp"],
+            "run every process on the root secret the cell was registered with",
+        )
     if problem := _answer_problem(rows, answer, beats):
         raise Refused(problem)
     current, nxt = _own_rows(rows, answer, every)
@@ -539,6 +624,10 @@ async def _prepare_locked(
         return await cell_control.request(router, args.cell, transport, path, body)
 
     snapshot = await cell_control.request(router, args.cell, transport, "", method="GET")
+    if later:
+        _refuse_changed_later_row(snapshot, body, rows.deployment_id, args.probe_url)
+    # The claim refuses unless its row equals this snapshot on every control field, the
+    # pair included.
     snapshot = await cell_control.claim(conn, call, snapshot)
     # A queued earlier controller may have committed before this claim. Its returned
     # row, including the highest mode, supersedes the registration response.
@@ -613,6 +702,9 @@ def add_prepare_parser(csub: Any) -> None:
     )
     p.add_argument(
         "--probe-url", default="", help="A later cell's probe listener address (not the first's)"
+    )
+    p.add_argument(
+        "--upstream-url", help="A later cell's internal main-port origin (with --probe-url)"
     )
     p.add_argument(
         "--wait",

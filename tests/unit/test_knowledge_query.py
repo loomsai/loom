@@ -188,7 +188,7 @@ def test_a_list_is_counted_as_the_client_encodes_it() -> None:
     for values in (["`\n\t'\\x€"] * 3, ["plain", "two words"]):
         # `[a, b]`: the brackets take the bytes of the `, ` the last value has none of.
         sent = len(format_bind_value(values, None).encode())  # what a {p:Array(T)} sends
-        assert sum(models_query._sent_bytes(v) for v in values) == sent
+        assert sum(models_query.sent_bytes(v) for v in values) == sent
 
 
 def test_a_date_compares_as_its_midnight_in_utc_and_refuses_a_date_time() -> None:
@@ -484,3 +484,42 @@ def test_a_result_says_what_it_may_not_cover_and_when_more_matched(stores: Store
         "o: the extraction left part of the table out (knowledge.dataset_get)",
         "t: 2 of the source's rows were rejected, so not counted",
     ]
+
+
+def test_a_withheld_copy_answers_as_a_missing_document(
+    stores: Stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a query reads the dataset of a copy of a source nobody verified
+    within the bound: it answers the 404 of a source with no live document, the version
+    read never names the address, and a source that passes the bound while the
+    statement runs is refused as changed."""
+    from server.knowledge.app import copy_freshness
+    from tests.unit.withheld_copies import SOURCE_ID, withhold
+
+    uri = withhold("o", "ns")
+    stores.versions[uri] = 7
+    stores.catalogs["orders"] = {**stores.catalogs["orders"], "source_uri": uri}
+    asked: list[list[str]] = []
+    read = stores.live_versions
+
+    async def live_versions(org: str, namespace: str, uris: list[str]) -> dict[str, int]:
+        asked.append(list(uris))
+        return await read(org, namespace, uris)
+
+    monkeypatch.setattr(app.documents_repo, "live_versions", live_versions)
+    datasets = [{"alias": "o", "source_uri": uri, "dataset_id": "orders"}]
+    with pytest.raises(NotFoundError, match="no live dataset"):
+        _run(datasets=datasets)
+    assert asked == [[]] and stores.ran == []
+
+    # Served when the query starts, withheld once its statement ran.
+    async def passes_the_bound(
+        org: str, namespaces: list[str], **_: Any
+    ) -> copy_freshness.Withheld:
+        past = {(namespace, SOURCE_ID) for namespace in namespaces} if stores.ran else set()
+        return copy_freshness.Withheld(pairs=frozenset(past))
+
+    monkeypatch.setattr(copy_freshness, "withheld", passes_the_bound)
+    with pytest.raises(PreconditionFailedError, match="changed while the query ran"):
+        _run(datasets=datasets)
+    assert asked[1:] == [[uri], []]

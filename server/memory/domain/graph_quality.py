@@ -13,6 +13,11 @@ import unicodedata
 from collections.abc import Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from functools import cache
+from pathlib import Path
+
+from server.core.datetimes import as_aware_utc
+from server.memory.domain.conflicts import conflict_date
 
 _SPACE_RE = re.compile(r"\s+")
 _VOWELS = frozenset("aeiouy")
@@ -249,10 +254,13 @@ MAX_ENTITY_CHARS = 256  # not a setting: a wire bound of a triple's subject and 
 
 # Singularize the head noun so distinct-thing COUNTs don't split on
 # plural/singular surface forms ("data breach" vs "data breaches", "kit" vs
-# "kits" → off-by-one counts). Lightweight, dependency-free; only the LAST word
-# is touched (multi-word entities + proper-noun heads are rarely plural). A
+# "kits" → off-by-one counts). Only the LAST segment is touched. A
 # singular head is itself singular, so a second pass changes nothing. A head
 # without a vowel is an acronym (`https`, `dns`), never a plural.
+# The spelling rule below proposes a singular; the noun lexicon (`_lexicon`) keeps it
+# only when it is a common noun and the name does not end in a proper noun. So "kits" is
+# "kit", while "Texas", "Wales", "United States" and a word the lexicon does not know
+# ("Tomas", "Kubernetes", "Postgres") keep their "s".
 # Changing canonical_entity reshapes the whole graph plane, so re-ingest and
 # re-bench before relying on this.
 _SINGULAR_UNCHANGED = frozenset(
@@ -294,16 +302,17 @@ def _lead(text: str) -> str:
         i = article.end()
 
 
-def _settle(text: str) -> str:
+def _settle(text: str, *, lexicon: bool = True) -> str:
     """`text` without its trailing dots and spaces and with its last segment singular
     (`api responses` -> `api response`, `system.databases` -> `system.database`); a
-    segment ends at a space or `./_-:`, so `node.js` and `foo.rs` keep their suffix."""
+    segment ends at a space or `./_-:`, so `node.js` and `foo.rs` keep their suffix.
+    Without `lexicon`, the spelling rule alone decides (`tomas` -> `toma`)."""
     end = len(text)
     while end and text[end - 1] in " .":
         end -= 1
     start = max(map(lambda sep: text.rfind(sep, 0, end), _SEGMENT_ENDS)) + 1
     vowel = any(text[i] in _VOWELS for i in range(start, end))
-    cut = _singular_cut(text, start, end, vowel)
+    cut = (_singular_cut if lexicon else _suffix_cut)(text, start, end, vowel)
     if cut is None:
         return text[:end]
     end, suffix = cut
@@ -311,11 +320,64 @@ def _settle(text: str) -> str:
 
 
 _SEGMENT_ENDS = " ./_-:"
+_SEGMENT_ENDS_AS_SPACES = str.maketrans(dict.fromkeys(_SEGMENT_ENDS, " "))
+
+# The noun lexicon, generated from WordNet 3.0 by scripts/codegen/entity_lexicon.py. A
+# data file of the package, so the canonical form is the same on every host.
+LEXICON_FILE = Path(__file__).with_name("entity_lexicon.txt")
+
+
+@dataclass(frozen=True)
+class _Lexicon:
+    proper: frozenset[str]  # proper nouns ending in "s", in `entity_spelling`
+    common: frozenset[str]  # common nouns of one segment
+    proper_words: int  # the most words one proper noun has
+
+
+@cache
+def _lexicon() -> _Lexicon:
+    """The noun lexicon, read once."""
+    sections: dict[str, set[str]] = {"[proper]": set(), "[common]": set()}
+    names = sections["[proper]"]
+    for line in LEXICON_FILE.read_text(encoding="utf-8").splitlines():
+        if line.startswith("["):
+            names = sections[line]
+        elif line and not line.startswith("#"):
+            names.add(line)
+    proper = sections["[proper]"]
+    words = max((name.count(" ") + 1 for name in proper), default=1)
+    return _Lexicon(frozenset(proper), frozenset(sections["[common]"]), words)
+
+
+def _ends_in_proper_noun(text: str, s: int, e: int, lexicon: _Lexicon) -> bool:
+    """Whether `text[:e]`, its last segment `text[s:e]`, or one of its last words is a
+    proper noun (`texas`, `las vegas`, `the united states`). The words are read as
+    written and with every segment end as a space, so `united_states` is one too."""
+    if text[s:e] in lexicon.proper:
+        return True
+    for name in {text[:e], text[:e].translate(_SEGMENT_ENDS_AS_SPACES)}:
+        words = name.rsplit(" ", lexicon.proper_words)
+        if any(" ".join(words[i:]) in lexicon.proper for i in range(len(words))):
+            return True
+    return False
 
 
 def _singular_cut(text: str, s: int, e: int, has_vowel: bool) -> tuple[int, str] | None:
     """The singular of the word `text[s:e]` as (its new end, what follows it); None when
-    it is singular already."""
+    it is singular already, a proper noun ends the name, or the spelling rule's singular
+    is not a common noun (an unknown word keeps its "s")."""
+    cut = _suffix_cut(text, s, e, has_vowel)
+    if cut is None:
+        return None
+    lexicon = _lexicon()
+    if text[s : cut[0]] + cut[1] not in lexicon.common:
+        return None
+    return None if _ends_in_proper_noun(text, s, e, lexicon) else cut
+
+
+def _suffix_cut(text: str, s: int, e: int, has_vowel: bool) -> tuple[int, str] | None:
+    """The spelling rule's singular of the word `text[s:e]` as (its new end, what follows
+    it); None when its spelling is singular."""
     n = e - s
     if n <= 3 or not has_vowel or text.endswith("ss", s, e):
         return None
@@ -433,7 +495,9 @@ def fold_case(text: str) -> str:
     return unicodedata.normalize("NFC", _DOTTED_I_RE.sub("i", text))
 
 
-def _normalise(lowered: str) -> str:
+def _spelled(lowered: str) -> str:
+    """`lowered` folded to one spelling, without its leading articles: the canonical form
+    before its singular step."""
     # The possessive goes after lower() ("'S" is "'s" only then) and before the
     # fold's NFC: a mark after it ("x's" + "¨") then joins the letter before it.
     if _PLAIN_ASCII_ENTITY_RE.fullmatch(lowered):
@@ -443,7 +507,17 @@ def _normalise(lowered: str) -> str:
         text = unicodedata.normalize("NFKC", lowered).lower()
         text = fold_case(text.replace("'s", "").replace("’s", ""))
         text = _SPACE_RE.sub(" ", _PUNCT_RE.sub(_marks_kept, text))
-    text = _lead(text)
+    return _lead(text)
+
+
+def entity_spelling(raw: str) -> str:
+    """`raw` spelled as the canonical form spells a name before making it singular:
+    `The United States` is `united states`. The noun lexicon holds names in this form."""
+    return _spelled(str(raw or "").strip().lower()).rstrip(" .")
+
+
+def _normalise(lowered: str) -> str:
+    text = _spelled(lowered)
     text = text.rstrip(" .") if _CODE_FACET_NAME.match(text) else _settle(text)
     return SELF_SUBJECT if text in _FIRST_PERSON_FORMS else text
 
@@ -492,6 +566,175 @@ def canonical_entities(values: Iterable[str]) -> list[str]:
     return list(dict.fromkeys(c for v in values if (c := canonical_entity_text(v))))
 
 
+_ASCII_COMPACT_DELETE = str.maketrans(
+    "", "", "".join(chr(i) for i in range(128) if not chr(i).isalnum())
+)
+
+
+def compact_canonical(text: str) -> str:
+    """A canonical name with only its letters and digits: the spellings that differ in
+    case, `-`, `_` or spaces alone share it."""
+    if text.isascii():
+        return text.translate(_ASCII_COMPACT_DELETE)
+    return "".join(char for char in text if char.isalnum())
+
+
+def compact_entity_text(text: str) -> str:
+    """Normalize away separators for near-exact product/org spellings."""
+
+    return compact_canonical(canonical_entity_text(text))
+
+
+# Identifiers name one thing exactly: `decisions.py` is not `decision.py`, nor `paymentserror`
+# `paymenterror`, although string similarity scores both pairs above 0.95.
+_URL_RE = re.compile(r"[a-z][a-z0-9+.-]*://")
+_SHA_RE = re.compile(r"[0-9a-f]{40}")
+_ERROR_NAME_RE = re.compile(r"[a-z0-9_]{3,}(?:error|exception)")
+_VERSION_RE = re.compile(r"v?\d+(?:\.\d+){1,3}(?:[-+][0-9a-z.]+)?")
+_DIGIT_RUN_RE = re.compile(r"\d+")
+_ERROR_SEPARATORS_RE = re.compile(r"[-_ ]")
+_NUMBER_TAG_RE = re.compile(r"[-_]?[vr]?\d+")
+_ASCII_LETTER_RE = re.compile(r"[a-z]")
+_LOCATION_RE = re.compile(r"(?::\d+){1,2}$")
+# ponytail: a fixed list, so a product named like a file (`<name>.sh`) reads as one; a
+# name typer replaces it.
+_FILE_EXTENSIONS = frozenset(
+    "py pyi ipynb js mjs cjs jsx ts tsx go rs rb java kt scala c h cc cpp hpp cs php swift sh "
+    "bash zsh sql lua pl md mdx rst txt json jsonl yaml yml toml ini cfg conf env xml html css "
+    "scss csv tsv log lock proto graphql vue svelte pdf png jpg jpeg gif svg parquet patch diff "
+    "out".split()
+)
+
+
+def has_file_extension(text: str) -> bool:
+    """Whether the last path segment of `text` ends in a listed file extension after a
+    stem with a letter (`x.py`, not `.py` or `1.0`)."""
+    stem, dot, ext = text.rsplit("/", 1)[-1].rpartition(".")
+    return bool(dot and stem and ext in _FILE_EXTENSIONS and _ASCII_LETTER_RE.search(stem))
+
+
+def _without_location(text: str) -> str:
+    """`x.py:469:3` as `x.py`: a line and column only after a listed extension, so an image
+    tag (`ghcr.io/acme/api:16`) stays part of the name."""
+    at = _LOCATION_RE.search(text)
+    return text[: at.start()] if at and has_file_extension(text[: at.start()]) else text
+
+
+def identifier_kind(text: str) -> str:
+    """`url`, `commit`, `error`, `version` or `file` for an identifier-shaped canonical
+    name, else "". One slash and no file extension (`ci/cd`, `tcp/ip`) is not a file, nor
+    is a `.js` name without a slash (`node.js`, `d3.js`: libraries); a version or a file
+    has a letter, so a date (`2024/01/05`, `2024.01.05`) is a plain name."""
+    if _URL_RE.match(text):
+        return "url"
+    facet = _CODE_FACET_NAME.match(text)
+    if (facet and text.startswith("commit:")) or _SHA_RE.fullmatch(text):
+        return "commit"
+    if (facet and text.startswith("error:")) or _ERROR_NAME_RE.fullmatch(text):
+        return "error"
+    if not _ASCII_LETTER_RE.search(text):
+        return ""
+    if _VERSION_RE.fullmatch(text):
+        return "version"
+    path = _without_location(text)
+    if " " not in path and (
+        path.count("/") >= 2
+        or path.startswith("/")
+        or (has_file_extension(path) and ("/" in path or not path.endswith(".js")))
+    ):
+        return "file"
+    return ""
+
+
+def identifier_key(text: str) -> str:
+    """What two spellings of one identifier share: one trailing slash dropped, and
+    `https://` read as `http://`; on a name that is not a URL, also a diff's `a/`/`b/`
+    prefix (on a path that keeps a slash), a line and column after a file name
+    (`x.py:469:3`) and leading slashes. Other separators stay significant."""
+    if _URL_RE.match(text):
+        return ("http://" + text[8:] if text.startswith("https://") else text).removesuffix("/")
+    key = text[2:] if text.startswith(("a/", "b/")) and "/" in text[2:] else text
+    return _without_location(key).lstrip("/").removesuffix("/")
+
+
+def error_key(key: str) -> str:
+    """An error name's identifier key without its separators: two error names that
+    differ only there name one error."""
+    return _ERROR_SEPARATORS_RE.sub("", key)
+
+
+def _same_identifier(a: str, b: str, kind: str) -> bool:
+    key_a, key_b = identifier_key(a), identifier_key(b)
+    if key_a == key_b:
+        return True
+    if kind == "error":
+        return error_key(key_a) == error_key(key_b)
+    if kind != "file":
+        return False
+    short, long_ = sorted((key_a, key_b), key=len)
+    if not short:
+        return False
+    if long_.startswith(short):
+        # A name cut at a length cap (`cella` for `cellar`), never a whole file name
+        # (`x.py`, `x.pyi`), a longer number (`shard-1`, `shard-12`) or a numbered
+        # sibling (`run`, `run-r2`, `run2`).
+        rest = long_[len(short) :]
+        if has_file_extension(short) or "/" in rest or (short[-1].isdigit() and rest[0].isdigit()):
+            return False
+        return not (_NUMBER_TAG_RE.fullmatch(rest) and short[-1] not in "-_")
+    # The same file under a longer root: `components/x.tsx` in `src/components/x.tsx`.
+    return "/" in short and long_.endswith("/" + short)
+
+
+def identifier_mismatch(a: str, b: str) -> bool:
+    """Whether two canonical names must not merge however alike they read: either is an
+    identifier and they name different ones, or neither is and their digit runs differ
+    (`windows 10` and `windows 1.0`, `borealis-e11` and `borealis-e1`)."""
+    kind = identifier_kind(a) or identifier_kind(b)
+    if kind:
+        return not _same_identifier(a, b, kind)
+    return _DIGIT_RUN_RE.findall(a) != _DIGIT_RUN_RE.findall(b)
+
+
+def entity_spellings(raw: str) -> list[str]:
+    """The spellings a stored node can have for the name `raw`, canonical first: the form
+    every writer stores; `raw` lowered, which a `commit:` or `error:` concept facet row can
+    still hold; and the canonical form in the other number (`_other_number`). The last
+    finds a plural the noun lexicon keeps from its singular and back (`repos`, `repo`),
+    and a node that an older canonical form stored without its final "s" (`toma` for
+    `Tomas`). Empty for a name with no canonical form. Pure: a reader matches them all in
+    the statement it already sends."""
+    node = canonical_entity_text(raw)
+    if not node:
+        return []
+    lowered = str(raw or "").strip().lower()
+    return list(dict.fromkeys(s for s in (node, lowered, _other_number(node)) if s))
+
+
+def _other_number(node: str) -> str:
+    """The canonical form `node` in the other number, as the spelling rule alone pairs
+    them: its singular when the rule reads it as a plural (`repos` -> `repo`, `tomas` ->
+    `toma`); else `node` + "s" when a writer keeps that plural (the noun lexicon does not
+    know the word) and the rule reads it back as `node` (`repo` -> `repos`) or the last
+    segment is an abbreviation of two letters at most and no vowel (`pr` -> `prs`, `vm`
+    -> `vms`; not `io`, whose plural would read `ios`). A longer word without a vowel is
+    no plural, so `http` and `https` are not paired; `kits` is stored as `kit`, so `kit`
+    has no other number. An identifier (`identifier_kind`: a URL, a commit, an error name,
+    a version, a file path) has none either: it names one thing exactly, so
+    `src/app/utils` does not reach `src/app/util`. Empty when there is none."""
+    if identifier_kind(node):
+        return ""
+    singular = _settle(node, lexicon=False)
+    if singular != node:
+        return singular
+    plural = node + "s"
+    if node.endswith("s") or canonical_entity_text(plural) != plural:
+        return ""
+    segment = node[max(map(node.rfind, _SEGMENT_ENDS)) + 1 :]
+    abbreviation = len(segment) <= 2 and _VOWELS.isdisjoint(segment)
+    return plural if abbreviation or _settle(plural, lexicon=False) == node else ""
+
+
 def canonical_relation(
     raw: str,
     *,
@@ -513,7 +756,7 @@ def canonical_relation(
 _SINGLE_VALUED_LEMMAS: set[str] | None = None
 
 
-def _lemma_relation(raw: str) -> str:
+def lemma_relation(raw: str) -> str:
     """The relation exactly as the triple WRITE path stores it:
     canonicalize_verb (head-word lemma) then canonical_relation.
     Lazy import — search_text imports this module."""
@@ -538,7 +781,7 @@ def declared_cardinality(entries: Iterable[tuple[str, str]]) -> dict[str, str]:
         c = str(card or "").strip().lower()
         if c not in (CARDINALITY_ONE, CARDINALITY_MANY):
             continue
-        out[_lemma_relation(str(name))] = c
+        out[lemma_relation(str(name))] = c
     return out
 
 
@@ -557,8 +800,8 @@ def is_single_valued_relation(raw: str, declared: Mapping[str, str] | None = Non
     """
     global _SINGLE_VALUED_LEMMAS
     if _SINGLE_VALUED_LEMMAS is None:
-        _SINGLE_VALUED_LEMMAS = {_lemma_relation(v) for v in _SINGLE_VALUED_RELATIONS}
-    relation = _lemma_relation(raw)
+        _SINGLE_VALUED_LEMMAS = {lemma_relation(v) for v in _SINGLE_VALUED_RELATIONS}
+    relation = lemma_relation(raw)
     if declared:
         card = declared.get(relation)
         if card == CARDINALITY_ONE:
@@ -585,6 +828,23 @@ def canonical_edge_pair(entity_a: str, entity_b: str) -> tuple[str, str]:
     a = canonical_entity_text(entity_a)
     b = canonical_entity_text(entity_b)
     return (a, b) if a <= b else (b, a)
+
+
+def triple_start(
+    valid_from: datetime | None, valid_to: datetime | None, seen_at: datetime
+) -> datetime | None:
+    """The start a new triple takes in its relation's order (`observation_key`), and so
+    when it closes the older value: its `valid_from`; else, for one whose `valid_to` had
+    passed when it was seen, a second before that end (`conflict_date`), so it never
+    closes a value that began on a later day than that; else None: it holds when it
+    arrives, and starts then."""
+    if (
+        valid_from is None
+        and valid_to is not None
+        and as_aware_utc(valid_to) > as_aware_utc(seen_at)
+    ):
+        return None
+    return conflict_date(valid_from, valid_to)
 
 
 def observation_key(

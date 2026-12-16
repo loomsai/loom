@@ -92,6 +92,16 @@ async def test_the_503s_cause_is_logged_once_per_interval_and_counted(
     assert ch_mod._SHORT_OF_MEMORY.total == 3 and ch_mod._SHORT_OF_MEMORY.since_log == 2
 
 
+async def test_a_short_of_memory_503_counts_on_the_request() -> None:
+    from server.core import request_work
+
+    bag = request_work.RequestWork()
+    fn, _calls = _raising(_TOTAL)
+    with request_work.bind(bag), pytest.raises(OverloadedError):
+        await _client()._with_retry("query_all", fn)
+    assert bag.ch_refused == 1
+
+
 @pytest.mark.parametrize(
     "first",
     [

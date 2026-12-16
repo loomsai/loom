@@ -60,8 +60,10 @@
             </constraints>
         </loom_reader>
     </profiles>
-    <!-- Keyed by the quota_key Loom sends per request (<org>:<subject>); every
-         limit is 0, so it only counts per tenant in system.quotas_usage. -->
+    <!-- Keyed by the quota_key Loom sends per request (<org>:<subject>, or
+         <org>: for a read the org's callers share, such as a policy's
+         namespace row count); every limit is 0, so it only counts per tenant
+         in system.quotas_usage. -->
     <quotas>
         <loom_tenant>
             <!-- keyed = by the client's quota_key, else the user name -->

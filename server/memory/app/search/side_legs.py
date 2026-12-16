@@ -12,8 +12,9 @@ from server.core.background import create_deferred_task
 from server.core.ch import get_client
 from server.core.errors import VectorInputTooLargeError
 from server.core.vectors.private_first import each
+from server.memory.app import identity as identity_app
 from server.memory.app.search.ann_entity_boosts import _ann_entity_boosts
-from server.memory.app.search.context import SearchContext
+from server.memory.app.search.context import SearchContext, entities_for, hidden_in, identity_of
 from server.memory.app.search.scope import _retain_task_result
 from server.memory.app.search.vector_legs import _leg_or_empty
 from server.memory.domain.search_types import SearchHit
@@ -95,6 +96,12 @@ def _launch_entity_boost(
         actual_work["embedding_calls"] = int(actual_work["embedding_calls"]) + len(
             ctx.effective_entity_filter
         )
+        # Each name boosts the rows of the namespaces whose identity does not hide it: a
+        # namespace's identity applies to its own rows only.
+        namespaces_of = {
+            name: [ns for ns in ctx.namespaces if not hidden_in(ctx, ns, name)]
+            for name in ctx.effective_entity_filter
+        }
         _entity_boost_task = create_deferred_task(
             _ann_entity_boosts(
                 org=input.org,
@@ -103,6 +110,8 @@ def _launch_entity_boost(
                 user_id=input.user_id,
                 query_entities=ctx.effective_entity_filter,
                 embedder=embedder,
+                actual_work=actual_work,
+                namespaces_of=namespaces_of,
             )
         )
         _entity_boost_task.add_done_callback(_retain_task_result)
@@ -128,8 +137,6 @@ def _launch_summary_leg(ctx: SearchContext) -> asyncio.Task[Any]:
                 user_id=input.user_id,
                 query_vec=ctx.query_vec,
                 embedding_model=embedder.model_name,
-                as_of=input.as_of,
-                as_of_basis=getattr(input, "as_of_basis", "valid_time"),
                 # The digest leg keeps to the run and the read's session bound the
                 # way the fact and chunk legs do.
                 run_id=input.run_id,
@@ -158,11 +165,11 @@ async def _launch_entity_summary_leg(ctx: SearchContext) -> asyncio.Task[Any] | 
     input = ctx.input
     embedder = ctx.embedder
     # PRE-BUILT entity-summary leg. When the query carries entities, fetch
-    # the offline-worker-built per-entity summaries for those entities (the entity_filter is
-    # already canonical/alias-expanded) and fold them in as source="entity_summary" ADDITIVE
-    # dense rows — RRF-fused like session summaries, NEVER pool-displacing. It is a PURE CH
-    # read of pre-built rows — NO LLM on the hot path, so the leg is latency-flat. Launched
-    # concurrently with the other legs.
+    # the offline-worker-built per-entity summaries for those entities (and, per
+    # namespace, the other names of their clusters in its identity) and fold them in as
+    # source="entity_summary" ADDITIVE dense rows — RRF-fused like session summaries,
+    # NEVER pool-displacing. It is a PURE CH read of pre-built rows — NO LLM on the hot
+    # path, so the leg is latency-flat. Launched concurrently with the other legs.
     from server.settings import settings as _es_settings
 
     # The parsed-intent entity filter (ctx.effective_entity_filter) is EMPTY on the cheap
@@ -174,8 +181,8 @@ async def _launch_entity_summary_leg(ctx: SearchContext) -> asyncio.Task[Any] | 
     # (covers bare maintainer names named without an @). The vocabulary read is cached.
     _es_entities: list[str] = []
     # Entity summaries are namespace-wide aggregates no run wrote, so a run-scoped read does
-    # not open that leg at all.
-    if input.run_id is None:
+    # not open that leg at all; nor does `reviewed_only`, which serves memory rows alone.
+    if input.run_id is None and not input.reviewed_only:
         from server.memory.app.retrieval import summary_entities_present
 
         _known = await summary_entities_present(get_client(), input.org, ctx.namespaces)
@@ -189,6 +196,15 @@ async def _launch_entity_summary_leg(ctx: SearchContext) -> asyncio.Task[Any] | 
 
         async def _entity_summary_legs() -> list[Any]:
             async def _entity_summary_for_ns(ns: str) -> list[SearchHit]:
+                # the seeds, then the asked names' clusters in this namespace, without
+                # the names a person hides there: a hidden name has no summary entry
+                seeds = list(dict.fromkeys([*_es_entities, *entities_for(ctx, ns)]))
+                hidden = await identity_app.hidden_among(
+                    identity_of(ctx, ns), seeds, op="memory.search"
+                )
+                seeds = [n for n in seeds if n not in hidden][:_MAX_ENTITY_SUMMARY_SEEDS]
+                if not seeds:
+                    return []
                 return await fetch_entity_summaries(
                     get_client(),
                     org=input.org,
@@ -197,10 +213,8 @@ async def _launch_entity_summary_leg(ctx: SearchContext) -> asyncio.Task[Any] | 
                     user_id=input.user_id,
                     query_vec=ctx.query_vec,
                     embedding_model=embedder.model_name,
-                    entity_filter=_es_entities,
+                    entity_filter=seeds,
                     n=_entity_summary_top_n,
-                    as_of=input.as_of,
-                    as_of_basis=getattr(input, "as_of_basis", "valid_time"),
                 )
 
             per_ns = await each(_entity_summary_for_ns)(ctx.namespaces)
@@ -224,7 +238,8 @@ def _launch_observation_leg(ctx: SearchContext) -> asyncio.Task[Any] | None:
     embedder = ctx.embedder
     _stated_value_update = ctx.stated_value_update
     _observation_task: asyncio.Task[Any] | None = None
-    if _stated_value_update:
+    # An observation is no memory row: `reviewed_only` serves none.
+    if _stated_value_update and not input.reviewed_only:
 
         async def _observation_legs() -> list[Any]:
             async def _observation_for_ns(ns: str) -> list[SearchHit]:
@@ -236,9 +251,7 @@ def _launch_observation_leg(ctx: SearchContext) -> asyncio.Task[Any] | None:
                     user_id=input.user_id,
                     query_vec=ctx.query_vec,
                     embedding_model=embedder.model_name,
-                    entity_filter=ctx.effective_entity_filter,
-                    as_of=input.as_of,
-                    as_of_basis=getattr(input, "as_of_basis", "valid_time"),
+                    entity_filter=entities_for(ctx, ns),
                 )
 
             per_ns = await each(_observation_for_ns)(ctx.namespaces)

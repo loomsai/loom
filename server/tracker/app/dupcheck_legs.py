@@ -17,6 +17,8 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from server.observability import degradations
+
 # The legs a check reports, in answer order.
 LEGS: tuple[str, ...] = ("lexical", "frames", "mentions", "vector", "fix_path")
 
@@ -226,7 +228,8 @@ def leg_report(
     """One row per leg: `status` ok | degraded | skipped, a `reason` code and
     `message`, `retried`, and the leg's `ms` (both tries when retried); a
     degraded row's `cause` is its read's failure code (the `reason` too, unless
-    the retry was skipped: then the reason says why).
+    the retry was skipped: then the reason says why), and each degraded row is named
+    in `degraded`: a leg the retry recovered is not.
     `trace` is what the handler recorded per failed leg: the Failure of its
     last try, `retried`, and a retry that was skipped with its reason; a leg that
     failed after the retry step (the fix-path file read) is classified from `errors`."""
@@ -261,6 +264,7 @@ def leg_report(
                 message = f"{message}; {MESSAGES[skip]}"[:_MESSAGE_MAX]
                 reason = skip
             row.update(status="degraded", reason=reason, message=message)
+            degradations.partial("tracker", f"{name}_leg_dropped", row["cause"])
         elif raw in _SKIP_REASONS:
             code, message = _SKIP_REASONS[raw]
             row.update(status="skipped", reason=code, message=message)

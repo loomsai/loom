@@ -10,25 +10,35 @@ import {
   acceptTask,
   claimTask,
   listInboxes,
-  listTasks,
   resumeTask,
-  taskCounts,
+  taskCountsKey,
   unblockTask,
+  wontDoTask,
+  type Caller,
   type Inbox,
-  type InboxCount,
   type TaskEvent,
   type TaskListRow,
   type TaskRow,
 } from "../api/tasks";
-import { setViewParam, useStore, useIdentity } from "../lib/state";
+import { setViewParam, urlParam, useStore, useIdentity } from "../lib/state";
 import { callReason } from "../lib/callReason";
 import { useNamespaceRoleRead } from "../lib/namespaceRole";
-import { useVisiblePoll } from "../lib/hooks";
+import { invalidateShared } from "../lib/sharedReads";
+import { useFleetTaskCounts } from "../lib/fleetTaskCounts";
+import { isQuestionInbox } from "../lib/taskBell";
+import {
+  TASK_PANEL_FOCUS,
+  openQuestionInbox,
+  questionBrief,
+  questionCounts,
+  type QuestionBrief,
+} from "../lib/questions";
 import { humanizeError } from "../lib/errorWords";
 import {
   ACTION_LABEL,
   DIALOG_ACTIONS,
   NO_FILTERS,
+  QUESTION_ACTIONS,
   actionDone,
   actionsFor,
   attentionCounts,
@@ -45,7 +55,7 @@ import {
   type TaskAction,
 } from "../lib/tasks";
 import { SkeletonCard } from "../components/Skeleton";
-import { LoadingSkeleton, PageHeader, Unavailable } from "../components/ui";
+import { Alert, LoadingSkeleton, PageHeader, Unavailable } from "../components/ui";
 import { GatedItem, menuReasons } from "../components/ui/GatedItem";
 import { MenuTrigger } from "../components/ui/Menu";
 import { ListState } from "../components/ui/ListState";
@@ -57,18 +67,24 @@ import { ScopeBadge } from "../components/ScopeBadge";
 import { toast, toastError } from "../components/Toast";
 import { PageContainer } from "../layout/PageContainer";
 import { AttentionTiles } from "./tasks/AttentionTiles";
+import { QuestionsTile, fleetCutWords } from "./tasks/QuestionsTile";
 import { ANY, FiltersMenu, POSTED_BY } from "./tasks/FiltersMenu";
 import { ALL_INBOXES, InboxRail, InboxSelect, railCounts } from "./tasks/InboxRail";
 import { TaskList, type RowContext } from "./tasks/TaskList";
 import { TaskBoard } from "./tasks/TaskBoard";
 import { TaskPanel } from "./tasks/TaskPanel";
 import { copyTaskId } from "./tasks/TaskBits";
+import { CLOSED_QUESTIONS, useInboxRows, type QuestionScope } from "./tasks/useInboxRows";
+import { useTaskLink } from "./tasks/useTaskLink";
 import type { ReasonAction } from "../flows/TaskActionDialog";
 import { useMedia } from "../lib/useMedia";
 
 // Dialogs load on the click that opens them.
 const TaskEditDialog = lazy(() => import("../flows/TaskEditDialog").then((m) => ({ default: m.TaskEditDialog })));
 const TaskActionDialog = lazy(() => import("../flows/TaskActionDialog").then((m) => ({ default: m.TaskActionDialog })));
+const QuestionAnswerDialog = lazy(() =>
+  import("../flows/QuestionAnswerDialog").then((m) => ({ default: m.QuestionAnswerDialog })),
+);
 const InboxSettingsDialog = lazy(() =>
   import("../flows/InboxSettingsDialog").then((m) => ({ default: m.InboxSettingsDialog })),
 );
@@ -88,10 +104,17 @@ const InboxSettingsDialog = lazy(() =>
  * it); the action bar under its header holds the status's moves. After a move
  * made from the list, the focus goes on to the next row.
  *
- * Reads on load: `inbox.list` once, `task.counts` once (the rail), and
- * `task.list` once for the picked inbox (the list's projection); a 60 s poll while
- * visible. "All inboxes" reads one `task.list` per inbox (the op needs an inbox), on that
- * click only. The panel reads `task.get` + `task.history` when it opens.
+ * Questions agents ask a person live in `questions-` inboxes: a fifth tile counts the ones
+ * for the viewer across the namespaces they read and opens the inbox of the oldest; there
+ * the list shows the viewer's questions or every one ("Which questions"), and the panel
+ * answers or dismisses one.
+ *
+ * Reads on load: `inbox.list` once, `task.counts` once (the rail and the questions tile,
+ * shared with the header's bell), and `task.list` once for the picked inbox (the list's
+ * projection); a question inbox reads its open and its closed questions apart
+ * (`useInboxRows`). A 60 s poll while visible. "All inboxes" reads one `task.list` per
+ * inbox (the op needs an inbox), on that click only. The panel reads `task.get` +
+ * `task.history` when it opens; a link to a task opens it (`useTaskLink`).
  *
  * Keys: the list is a grid (the arrows move, Enter opens), a board card opens on Enter or
  * Space, Esc closes the panel; every move on a task is a button or a menu item.
@@ -105,14 +128,6 @@ function ViewLabel({ icon, text }: { icon: "list-bulleted" | "services"; text: s
       {text}
     </span>
   );
-}
-
-function readQuery(key: string): string | null {
-  try {
-    return new URLSearchParams(window.location.search).get(key);
-  } catch {
-    return null;
-  }
 }
 
 // Below Click UI's xl breakpoint the panel is a modal sheet over the list, not a column
@@ -141,12 +156,14 @@ function useNarrowMain(): boolean {
 // page draws the list only. Wider than lib/useMedia's PHONE_QUERY.
 const RAIL_QUERY = "(max-width: 767px)";
 
-// A row's menu, in this order: the move forward, the other ways out, then the hand-offs.
+// A row's menu, in this order: the move forward (a reminder's is Dismiss), the other ways
+// out, then the hand-offs.
 // Accept is the triage row's inline button; Edit brief needs the full task (the panel).
 const ROW_MENU: readonly TaskAction[] = [
   "start",
   "complete",
   "unblock",
+  "dismiss",
   "resume",
   "fail",
   "defer",
@@ -156,6 +173,26 @@ const ROW_MENU: readonly TaskAction[] = [
   "reassign",
   "cancel",
 ];
+
+/** The reason Dismiss records on a reminder: the move asks for none. */
+const DISMISSED = "dismissed";
+
+/** The page's inbox list with a fresh read, or a saved inbox, merged in: an entry the read
+ *  has replaces the page's, a new one is appended, one it lacks stays (an inbox just
+ *  registered, on a replica behind). The same array when nothing changed. */
+function mergeInboxes(cur: Inbox[], read: Inbox[]): Inbox[] {
+  const fresh = new Map(read.map((i) => [i.inbox, i]));
+  let changed = false;
+  const next = cur.map((i) => {
+    const r = fresh.get(i.inbox);
+    fresh.delete(i.inbox);
+    if (!r || JSON.stringify(r) === JSON.stringify(i)) return i;
+    changed = true;
+    return r;
+  });
+  if (fresh.size > 0) changed = true;
+  return changed ? [...next, ...fresh.values()] : cur;
+}
 
 /** The task rows the list or the board shows, in their order on screen. */
 function shownTaskIds(): string[] {
@@ -204,22 +241,26 @@ export function Tasks() {
   // Each action stays in view for a role that cannot take it, with the role it needs.
   const writeReason = callReason("task.create", roleRead, whoami, identity.namespace);
   const adminReason = callReason("inbox.register", roleRead, whoami, identity.namespace);
+  const answerReason = callReason("question.answer", roleRead, whoami, identity.namespace);
   const mayWrite = writeReason === null;
   const optionsId = useId();
+  const subject = whoami?.subject ?? "";
 
   const [inboxes, setInboxes] = useState<Inbox[] | null>(null);
   const [inboxError, setInboxError] = useState<unknown>(null);
   const [inboxReads, setInboxReads] = useState(0);
-  const [counts, setCounts] = useState<InboxCount[] | null>(null);
+  // The rail's counts and the questions tile: the one task.counts the header's bell reads.
+  const fleetCounts = useFleetTaskCounts({ selectedAlone: true });
+  const counts = fleetCounts.settled ? fleetCounts.selected : null;
+  const questions = useMemo(() => questionCounts(fleetCounts.questions), [fleetCounts.questions]);
+  const fleetNames = fleetCounts.fleet.namespaces;
   const [picked, setPicked] = useState<string | null>(null);
-  const [rows, setRows] = useState<TaskListRow[] | null>(null);
-  const [truncated, setTruncated] = useState(false);
-  const [rowsError, setRowsError] = useState<unknown>(null);
-  // A failed poll or refresh after a good read keeps the rows and says it could not
-  // refresh; only a failed first read is the list's error state.
-  const [refreshError, setRefreshError] = useState<unknown>(null);
-  const rowsNow = useRef(rows);
-  rowsNow.current = rows;
+  const pickedRef = useRef(picked);
+  pickedRef.current = picked;
+  const [questionScope, setQuestionScope] = useState<QuestionScope>("for_me");
+  // The question inboxes of this namespace a fleet count named and the list lacked: each
+  // read the list again once.
+  const inboxesAsked = useRef(new Set<string>());
   const [mode, setMode] = useState<Mode>(() => {
     try {
       return localStorage.getItem("loom_tasks_mode") === "board" ? "board" : "list";
@@ -252,6 +293,8 @@ export function Tasks() {
   } | null>(null);
   const dialogDone = useRef(false);
   const [editing, setEditing] = useState<TaskRow | null>(null);
+  const [answering, setAnswering] = useState<{ task: TaskRow; brief: QuestionBrief } | null>(null);
+  const answerDone = useRef(false);
   // A reason that appears while a dialog is open closes it, so nothing is sent below the gate.
   useEffect(() => {
     if (writeReason) {
@@ -260,58 +303,63 @@ export function Tasks() {
       setEditing(null);
     }
     if (adminReason) setSettings(null);
-  }, [writeReason, adminReason]);
+    if (answerReason) setAnswering(null);
+  }, [writeReason, adminReason, answerReason]);
   const [now, setNow] = useState(() => Date.now());
   const narrowMain = useNarrowMain();
   const sheetLayout = useMedia(SHEET_QUERY) || narrowMain;
   const narrow = useMedia(RAIL_QUERY);
 
-  // Only the latest task.counts may write the counts: a namespace switch while A's read is
-  // in flight drops A's answer, so B's tiles never show A's numbers.
-  const countsSeq = useRef(0);
+  // After a change the shared counts are stale: drop them and have every reader read again.
   const refreshCounts = useCallback(() => {
-    const seq = ++countsSeq.current;
-    taskCounts(caller)
-      .then((c) => {
-        if (seq === countsSeq.current) setCounts(c);
-      })
-      // A failed read keeps what the rail had: with none yet the counts stay unknown (not
-      // "empty" for inboxes that hold tasks), and the poll below reads them again.
-      .catch(() => {});
+    invalidateShared(taskCountsKey(caller));
+    useStore.setState((st) => ({ taskCountsSeq: st.taskCountsSeq + 1 }));
   }, [caller]);
 
-  // Only the latest task.list may write the rows: picking B while A's read (or A's poll)
-  // is in flight drops A's answer. A refresh after an action is the latest, so it lands.
-  const rowsSeq = useRef(0);
-  // Another namespace's task is not this one's: a switch closes it and clears the filters,
-  // during render, so the open panel never reads the old task under the new namespace.
-  const [openFor, setOpenFor] = useState(caller);
-  if (openFor !== caller) {
-    setOpenFor(caller);
-    setOpenRow(null);
-    setSelectedId(null);
-    setFilters(NO_FILTERS);
-    // The old inbox is read again only once the new namespace says it has one; its rows
-    // never draw under the new namespace's inbox.
-    setPicked(null);
-    setRows(null);
-    setRefreshError(null);
-  }
   // The caller as of the latest render, for an answer that lands after a switch.
   const callerNow = useRef(caller);
   callerNow.current = caller;
+  const inboxesNow = useRef(inboxes);
+  inboxesNow.current = inboxes;
+
+  // One read of the inbox list at a time, per namespace.
+  const inboxesRead = useRef<{ caller: Caller; p: Promise<Inbox[] | null> } | null>(null);
+  /** Reads `task.inboxes` again and merges the answer into the page's list (`mergeInboxes`):
+   *  an inbox registered after the page read it, such as a namespace's first question inbox.
+   *  The merged list, or null on a failed read or one a namespace switch overtook. */
+  const readInboxesAgain = useCallback((): Promise<Inbox[] | null> => {
+    if (inboxesRead.current?.caller === caller) return inboxesRead.current.p;
+    const p = listInboxes(caller)
+      .then(
+        (read) => {
+          if (callerNow.current !== caller) return null;
+          const cur = inboxesNow.current ?? [];
+          const merged = mergeInboxes(cur, read);
+          if (merged !== cur) {
+            inboxesNow.current = merged;
+            setInboxes(merged);
+            // A namespace that had no inbox shows its first one.
+            if (pickedRef.current === null && merged[0]) setPicked(merged[0].inbox);
+          }
+          return merged;
+        },
+        () => null,
+      )
+      .finally(() => {
+        if (inboxesRead.current?.p === p) inboxesRead.current = null;
+      });
+    inboxesRead.current = { caller, p };
+    return p;
+  }, [caller]);
 
   useEffect(() => {
-    // A namespace switch restores only its own inboxes, and drops any row read in flight.
-    // `inboxReads` is the error state's Retry.
+    // A namespace switch restores only its own inboxes. `inboxReads` is the error state's Retry.
     void inboxReads;
     let live = true;
-    rowsSeq.current += 1;
     setInboxes(null);
     setInboxError(null);
-    setCounts(null);
     setPicked(null);
-    const want = readQuery("inbox");
+    const want = urlParam("inbox");
     listInboxes(caller)
       .then((list) => {
         if (!live) return;
@@ -329,57 +377,56 @@ export function Tasks() {
         setInboxError(e);
         setInboxes([]);
       });
-    refreshCounts();
     return () => {
       live = false;
     };
-  }, [caller, refreshCounts, inboxReads]);
-
-  // A navigation to Tasks while it is up (the bell's inbox) names the inbox in the URL:
-  // open it, when this namespace has it.
-  const navSeq = useStore((s) => s.navSeq);
-  useEffect(() => {
-    if (!inboxes || navSeq === 0) return;
-    const want = readQuery("inbox");
-    if (want && (want === ALL_INBOXES || inboxes.some((i) => i.inbox === want))) setPicked(want);
-  }, [navSeq, inboxes]);
-
-  const refresh = useCallback(() => {
-    if (!picked || !inboxes) return;
-    const seq = ++rowsSeq.current;
-    const targets = picked === ALL_INBOXES ? inboxes.map((i) => i.inbox) : [picked];
-    Promise.all(targets.map((inbox) => listTasks(caller, { inbox, limit: 200 })))
-      .then((results) => {
-        if (seq !== rowsSeq.current) return;
-        setRows(results.flatMap((r) => r.tasks));
-        setTruncated(results.some((r) => r.truncated));
-        setRowsError(null);
-        setRefreshError(null);
-      })
-      .catch((e) => {
-        if (seq !== rowsSeq.current) return;
-        if (rowsNow.current !== null) {
-          setRefreshError(e);
-          return;
-        }
-        setRowsError(e);
-        setRows([]);
-      });
-  }, [caller, picked, inboxes]);
+  }, [caller, inboxReads]);
 
   useEffect(() => {
-    if (!picked) return;
-    setRows(null);
-    setRowsError(null);
-    setRefreshError(null);
-    setViewParam("inbox", picked);
-    refresh();
-  }, [picked, refresh]);
-  useVisiblePoll(refresh, 60_000, !!picked);
-  // Counts a failed read left unknown are read again on the same beat until they land.
-  useVisiblePoll(refreshCounts, 60_000, counts === null);
+    if (!inboxes || inboxError !== null) return;
+    const missing = questions.inboxes
+      .filter((q) => q.namespace === caller.namespace && !inboxesAsked.current.has(q.inbox))
+      .map((q) => q.inbox)
+      .filter((name) => !inboxes.some((i) => i.inbox === name));
+    if (missing.length === 0) return;
+    for (const name of missing) inboxesAsked.current.add(name);
+    void readInboxesAgain().then((answer) => {
+      // A failed read tries again on the next count.
+      if (answer === null) for (const name of missing) inboxesAsked.current.delete(name);
+    });
+  }, [questions, inboxes, inboxError, caller, readInboxesAgain]);
 
-  // The lease bars and ages tick while something runs.
+  // The inboxes the rows are read from: the picked one, or every one under All inboxes.
+  // Keyed by the names, so a merged inbox list re-reads a single picked inbox only when it must.
+  const targetNames =
+    !picked || !inboxes ? "" : picked === ALL_INBOXES ? inboxes.map((i) => i.inbox).join("\n") : picked;
+  const targets = useMemo(() => (targetNames ? targetNames.split("\n") : []), [targetNames]);
+  const questionTargets = targets.filter(isQuestionInbox).length;
+
+  const {
+    rows,
+    setRows,
+    rowsFor,
+    truncated,
+    closedCut,
+    forMeIgnored,
+    rowsError,
+    refreshError,
+    refresh,
+    keepClosed,
+    forgetClosed,
+    reset: resetRows,
+  } = useInboxRows({ caller, picked, targets, questionScope });
+
+  // The ages and deadlines read the clock of the latest rows and counts, set during render
+  // as they land: a question asked after the page loaded never reads "oldest in 12m", and a
+  // deadline passed meanwhile reads as expired.
+  const [clockFor, setClockFor] = useState({ rows, questions: fleetCounts.questions });
+  if (clockFor.rows !== rows || clockFor.questions !== fleetCounts.questions) {
+    setClockFor({ rows, questions: fleetCounts.questions });
+    setNow(Date.now());
+  }
+  // Between reads, the lease bars and ages tick while something runs.
   const anyRunning = !!rows?.some((r) => r.status === "in_progress");
   useEffect(() => {
     if (!anyRunning) return;
@@ -387,17 +434,64 @@ export function Tasks() {
     return () => window.clearInterval(id);
   }, [anyRunning]);
 
-  // A `?task=` deep link opens its row once the list has it.
-  useEffect(() => {
-    if (!rows || openRow) return;
-    const want = readQuery("task");
-    if (!want) return;
-    const r = rows.find((x) => x.task_id === want);
-    if (r) {
-      setOpenRow(r);
-      setSelectedId(r.task_id);
-    }
-  }, [rows, openRow]);
+  const openTask = useCallback((r: TaskListRow) => {
+    setSelectedId(r.task_id);
+    setOpenRow(r);
+    setReloadKey(0);
+    setViewParam("task", r.task_id);
+  }, []);
+  // What a new inbox resets: the panel, the selection, the filters and the question scope.
+  const resetForPick = useCallback(() => {
+    setFilters(NO_FILTERS);
+    setSelectedId(null);
+    setOpenRow(null);
+    setQuestionScope("for_me");
+    forgetClosed();
+  }, [forgetClosed]);
+  const switchTo = useCallback(
+    (i: string) => {
+      resetForPick();
+      setPicked(i);
+    },
+    [resetForPick],
+  );
+  const closePanel = useCallback(() => {
+    setOpenRow(null);
+    setSelectedId(null);
+  }, []);
+  const link = useTaskLink({
+    caller,
+    inboxes,
+    readInboxesAgain,
+    picked,
+    targets,
+    rows,
+    rowsFor,
+    openRow,
+    openTask,
+    switchTo,
+    closePanel,
+  });
+  const cancelLink = link.cancel;
+
+  // Another namespace's task is not this one's: a switch closes it and clears the filters,
+  // during render, so the open panel never reads the old task under the new namespace.
+  const [openFor, setOpenFor] = useState(caller);
+  if (openFor !== caller) {
+    setOpenFor(caller);
+    setOpenRow(null);
+    setSelectedId(null);
+    setFilters(NO_FILTERS);
+    // The old inbox is read again only once the new namespace says it has one; its rows
+    // never draw under the new namespace's inbox.
+    setPicked(null);
+    resetRows();
+    // No effect checks the old namespace's inboxes, or opens what it asked for.
+    setInboxes(null);
+    setQuestionScope("for_me");
+    cancelLink();
+    inboxesAsked.current.clear();
+  }
 
   // The open row follows the list: a refresh after an action carries the
   // new status into the panel's header before task.get answers.
@@ -434,21 +528,13 @@ export function Tasks() {
     }
   };
   const pick = (i: string) => {
-    setPicked(i);
-    setFilters(NO_FILTERS);
-    setSelectedId(null);
-    setOpenRow(null);
+    switchTo(i);
     setViewParam("task", null);
+    cancelLink();
   };
   const toggleTile = (k: Attention) => setFilters((f) => ({ ...f, attention: f.attention === k ? null : k }));
   const toggleLane = useCallback((g: Group) => setCollapsed((c) => ({ ...c, [g]: !c[g] })), []);
 
-  const openTask = useCallback((r: TaskListRow) => {
-    setSelectedId(r.task_id);
-    setOpenRow(r);
-    setReloadKey(0);
-    setViewParam("task", r.task_id);
-  }, []);
   const closeTask = useCallback(() => {
     // Closing the side panel from inside it hands the focus back to its row (the sheet's
     // dialog does the same on its own close).
@@ -458,7 +544,8 @@ export function Tasks() {
       document.querySelector<HTMLElement>(`[data-task-id="${open.task_id}"]`)?.focus({ preventScroll: true });
     setOpenRow(null);
     setViewParam("task", null);
-  }, []);
+    cancelLink();
+  }, [cancelLink]);
 
   // Moving the selection (the arrow keys in the list) follows with the open
   // panel and takes the focus to the row.
@@ -492,6 +579,7 @@ export function Tasks() {
 
   const afterChange = useCallback(
     (t: TaskRow, replacement?: TaskRow) => {
+      keepClosed(t);
       setRows((cur) => {
         if (!cur) return cur;
         let next = cur.map((r) => (r.task_id === t.task_id ? { ...r, ...t } : r));
@@ -502,19 +590,29 @@ export function Tasks() {
       refresh();
       refreshCounts();
     },
-    [picked, refresh, refreshCounts],
+    [picked, refresh, refreshCounts, keepClosed, setRows],
   );
 
   const onAction = useCallback(
     async (action: TaskAction, task: TaskListRow | TaskRow, origin: Origin) => {
-      if (!mayWrite || !actionsFor(task.status).includes(action)) return;
+      const reason = QUESTION_ACTIONS.has(action) ? answerReason : writeReason;
+      if (reason !== null || !actionsFor(task.status, task.kind).includes(action)) return;
       if (action === "edit") {
         if (isFullTask(task)) setEditing(task);
         return;
       }
+      if (action === "answer") {
+        if (!isFullTask(task)) return;
+        const brief = questionBrief(task.brief);
+        if (brief) {
+          answerDone.current = false;
+          setAnswering({ task, brief });
+        }
+        return;
+      }
       const next = origin === "list" ? neighbourOf(task.task_id) : null;
-      // Resume and start never open the dialog; ruling them out narrows the action to a ReasonAction.
-      if (action !== "resume" && action !== "start" && DIALOG_ACTIONS.has(action)) {
+      // Resume, start and dismiss never open the dialog; ruling them out narrows the action to a ReasonAction.
+      if (action !== "resume" && action !== "start" && action !== "dismiss" && DIALOG_ACTIONS.has(action)) {
         dialogDone.current = false;
         setDialog({ action, task, origin, next });
         return;
@@ -527,7 +625,9 @@ export function Tasks() {
               ? await claimTask(caller, task.task_id)
               : action === "unblock"
                 ? await unblockTask(caller, task.task_id)
-                : await resumeTask(caller, task.task_id);
+                : action === "dismiss"
+                  ? await wontDoTask(caller, task.task_id, DISMISSED)
+                  : await resumeTask(caller, task.task_id);
         toast(actionDone(action, task.title), "ok");
         // A switch while the move was out: the list on screen is another namespace's.
         if (callerNow.current !== caller) return;
@@ -537,7 +637,7 @@ export function Tasks() {
         toastError(ACTION_LABEL[action], e);
       }
     },
-    [mayWrite, caller, afterChange, focusAfter],
+    [writeReason, answerReason, caller, afterChange, focusAfter],
   );
 
   // The action dialog closes: on to the next row once the move is made from the list, back
@@ -578,7 +678,7 @@ export function Tasks() {
 
   const menuFor = useCallback(
     (r: TaskListRow): RowMenuItem[] => {
-      const offered = actionsFor(r.status);
+      const offered = actionsFor(r.status, r.kind);
       const items: RowMenuItem[] = ROW_MENU.filter((a) => offered.includes(a)).map((a) => ({
         label: menuLabel(a),
         onSelect: () => void onAction(a, r, "list"),
@@ -599,6 +699,7 @@ export function Tasks() {
       progressNotes,
       selectedId,
       writeReason,
+      subject,
       onOpen: openTask,
       onSelect: selectRow,
       onAccept: (r) => {
@@ -606,11 +707,23 @@ export function Tasks() {
       },
       menuFor,
       onDrop: (r: TaskListRow, to: Group) => {
-        const a = dropAction(r.status, to);
+        const a = dropAction(r.status, to, r.kind);
         if (a) void onAction(a, r, "list");
       },
     }),
-    [now, ownerAgentOf, leaseSecondsOf, progressNotes, selectedId, writeReason, openTask, selectRow, onAction, menuFor],
+    [
+      now,
+      ownerAgentOf,
+      leaseSecondsOf,
+      progressNotes,
+      selectedId,
+      writeReason,
+      subject,
+      openTask,
+      selectRow,
+      onAction,
+      menuFor,
+    ],
   );
 
   const createInbox = inbox?.inbox ?? inboxes?.[0]?.inbox ?? null;
@@ -641,6 +754,37 @@ export function Tasks() {
         : `${visible.length} ${visible.length === 1 ? "task" : "tasks"}${cut}`
       : undefined;
   const clearFilters = () => setFilters(NO_FILTERS);
+  // A question inbox's closed questions are its most recently asked ones.
+  const closedNote = closedCut
+    ? questionTargets > 1
+      ? `Showing the ${CLOSED_QUESTIONS} most recently asked closed questions of each question inbox.`
+      : `Showing the ${CLOSED_QUESTIONS} most recently asked closed questions.`
+    : undefined;
+  const questionPicked = !!inbox && isQuestionInbox(inbox.inbox);
+
+  // The questions tile: the inbox that holds the oldest question for the viewer, in this
+  // namespace first; one in another namespace switches to it.
+  const pressQuestions = () => {
+    const target =
+      questions.inboxes.find((q) => q.forMe > 0 && q.namespace === caller.namespace) ??
+      questions.inboxes.find((q) => q.forMe > 0) ??
+      questions.inboxes[0];
+    if (!target) return;
+    if (target.namespace !== caller.namespace) {
+      openQuestionInbox(target.namespace, target.inbox);
+      return;
+    }
+    void (async () => {
+      // An inbox created after the page read the list.
+      if (!(inboxes ?? []).some((i) => i.inbox === target.inbox) && (await readInboxesAgain()) === null) {
+        toast("Couldn't open that inbox. Try again.", "error");
+        return;
+      }
+      pick(target.inbox);
+    })();
+  };
+  const fleetShown = fleetNames.length > 0;
+  const fleetCut = fleetShown ? fleetCutWords(fleetCounts.fleet) : null;
 
   // The open task beside the list, or (below xl) as the content of a modal sheet.
   const panelFor = (task: TaskListRow, sheet: boolean) => (
@@ -649,6 +793,9 @@ export function Tasks() {
       row={task}
       inboxes={inboxes ?? []}
       writeReason={writeReason}
+      answerReason={answerReason}
+      subject={subject}
+      fleet={fleetNames}
       sheet={sheet}
       now={now}
       reloadKey={reloadKey}
@@ -657,6 +804,11 @@ export function Tasks() {
         void onAction(a, t, "panel");
       }}
       onHistory={onHistory}
+      onChanged={(closed) => {
+        toast(actionDone("dismiss_question", closed.title), "ok");
+        afterChange(closed);
+        focusAfter("panel", null);
+      }}
       onOpenTask={(id) => {
         const r = rows?.find((x) => x.task_id === id);
         if (r) openTask(r);
@@ -668,6 +820,18 @@ export function Tasks() {
   const compact = narrow || (!!openRow && !sheetLayout);
   const filterSelects = (
     <>
+      {/* Wherever a question inbox is read, the For-you filter is in view and can be changed. */}
+      {questionTargets > 0 && (
+        <ButtonGroup
+          aria-label="Which questions"
+          selected={questionScope}
+          onClick={(v) => setQuestionScope(v === "all" ? "all" : "for_me")}
+          options={[
+            { value: "for_me", label: "For you" },
+            { value: "all", label: picked === ALL_INBOXES ? "All questions" : "All questions in this inbox" },
+          ]}
+        />
+      )}
       {(kinds.length > 1 || filters.kind) && (
         <Select
           value={filters.kind ?? ANY}
@@ -704,6 +868,7 @@ export function Tasks() {
     <PageContainer>
       <PageHeader
         title="Tasks"
+        description="Triage work handed off by agents and see what needs a person."
         actions={
           <>
             {/* A narrow page shows the list: a board's columns do not fit it. */}
@@ -753,6 +918,8 @@ export function Tasks() {
         </span>
       </PageHeader>
 
+      {/* The arrival waits for the panel a link asked for (lib/place.ts arriveAt). */}
+      {link.pendingPanel && <span hidden data-focus-pending={TASK_PANEL_FOCUS + link.pendingPanel} />}
       {inboxes === null && (
         <LoadingSkeleton label="Loading the inboxes">
           <div className="space-y-3">
@@ -805,10 +972,32 @@ export function Tasks() {
                 counts={attention}
                 kinds={kinds}
                 onChange={(next) => setFilters((f) => ({ ...f, ...next }))}
+                questions={
+                  fleetShown && fleetCounts.settled
+                    ? { forMe: questions.forMe, none: questions.inboxes.length === 0, onPress: pressQuestions }
+                    : undefined
+                }
               />
             </div>
           )}
-          {!narrow && <AttentionTiles counts={attention} active={filters.attention} onToggle={toggleTile} />}
+          {!narrow && (
+            <AttentionTiles
+              counts={attention}
+              active={filters.attention}
+              onToggle={toggleTile}
+              questions={
+                fleetShown && (
+                  <QuestionsTile
+                    questions={questions}
+                    settled={fleetCounts.settled}
+                    now={now}
+                    onPress={pressQuestions}
+                  />
+                )
+              }
+            />
+          )}
+          {!narrow && fleetCut && <p className="-mt-2 mb-3 text-xs text-text-muted">{fleetCut}</p>}
           <div className="tq-body" data-panel={!!openRow && !sheetLayout}>
             {!narrow && (
               <InboxRail inboxes={inboxes} counts={counts ? railCounts(counts) : null} picked={picked} onPick={pick} />
@@ -839,6 +1028,14 @@ export function Tasks() {
               {rows !== null && rowsError !== null && (
                 <ListState kind="error" things="tasks" error={rowsError} onRetry={refresh} />
               )}
+              {forMeIgnored && questionScope === "for_me" && (
+                <Alert
+                  state="info"
+                  size="small"
+                  className="mb-2"
+                  text="This server lists every question in the inbox, not only yours."
+                />
+              )}
               {refreshError !== null && rowsError === null && (
                 <div className="mb-2 text-xs text-text-muted" role="status">
                   {`Showing the last read; couldn't refresh the tasks: ${humanizeError(refreshError, { bare: true, read: true })}`}
@@ -848,13 +1045,23 @@ export function Tasks() {
                 <ListState
                   kind="empty"
                   icon="email"
-                  title={inbox ? `No tasks in ${inbox.inbox} yet` : "No tasks in these inboxes yet"}
-                  description={
-                    newTask && mayWrite
-                      ? "Agents post tasks here; people use New task."
-                      : "Agents and people post tasks here."
+                  title={
+                    questionPicked
+                      ? questionScope === "for_me"
+                        ? "No questions wait for you"
+                        : "No open questions in this inbox"
+                      : inbox
+                        ? `No tasks in ${inbox.inbox} yet`
+                        : "No tasks in these inboxes yet"
                   }
-                  actions={newTaskButton() || undefined}
+                  description={
+                    questionPicked
+                      ? "Questions an agent asks a person appear here."
+                      : newTask && mayWrite
+                        ? "Agents post tasks here; people use New task."
+                        : "Agents and people post tasks here."
+                  }
+                  actions={questionPicked ? undefined : newTaskButton() || undefined}
                 />
               )}
               {loaded && !emptyInbox && visible.length === 0 && (
@@ -871,7 +1078,11 @@ export function Tasks() {
                   kind="empty"
                   icon="check-in-circle"
                   title="No open tasks"
-                  description={`${visible.length} closed ${visible.length === 1 ? "task" : "tasks"} in this inbox.`}
+                  description={
+                    closedCut
+                      ? `The ${CLOSED_QUESTIONS} most recently asked closed questions are shown.`
+                      : `${visible.length} closed ${visible.length === 1 ? "task" : "tasks"} in this inbox.`
+                  }
                   action={{ label: "Show closed", onClick: () => toggleLane("closed") }}
                 />
               )}
@@ -885,9 +1096,10 @@ export function Tasks() {
                     collapsed={collapsed}
                     onToggle={toggleLane}
                     forceOpen={filtering}
+                    closedNote={closedNote}
                   />
                 ) : (
-                  <TaskBoard groups={groups} ctx={ctx} filtering={filtering} />
+                  <TaskBoard groups={groups} ctx={ctx} filtering={filtering} closedNote={closedNote} />
                 ))}
             </div>
             {openRow && !sheetLayout && panelFor(openRow, false)}
@@ -959,6 +1171,36 @@ export function Tasks() {
           />
         </Suspense>
       )}
+      {answering && (
+        <Suspense fallback={null}>
+          <QuestionAnswerDialog
+            open
+            onOpenChange={(v) => {
+              if (!v) setAnswering(null);
+            }}
+            identity={caller}
+            task={answering.task}
+            brief={answering.brief}
+            subject={subject}
+            reason={answerReason}
+            onAnswered={() => {
+              answerDone.current = true;
+              afterChange({ ...answering.task, status: "done" });
+            }}
+            // The Answer button goes with the move: the panel's title takes the focus.
+            onCloseAutoFocus={(e) => {
+              if (!answerDone.current) return;
+              e.preventDefault();
+              focusAfter("panel", null);
+            }}
+            onStale={() => {
+              setReloadKey((k) => k + 1);
+              refresh();
+              refreshCounts();
+            }}
+          />
+        </Suspense>
+      )}
       {settings && (
         <Suspense fallback={null}>
           <InboxSettingsDialog
@@ -969,12 +1211,7 @@ export function Tasks() {
             identity={caller}
             inbox={settings === "edit" ? inbox : null}
             onSaved={(i) => {
-              setInboxes((cur) => {
-                const list = cur ?? [];
-                return list.some((x) => x.inbox === i.inbox)
-                  ? list.map((x) => (x.inbox === i.inbox ? i : x))
-                  : [...list, i];
-              });
+              setInboxes((cur) => mergeInboxes(cur ?? [], [i]));
               if (settings === "register") pick(i.inbox);
             }}
           />

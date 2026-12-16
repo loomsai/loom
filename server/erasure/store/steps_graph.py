@@ -15,16 +15,14 @@ from server.core.repo_base import _CHClient, _default_client
 from server.erasure.store.mutations import (
     delete_scoped,
     namespaces_of,
-    purge_mode,
-    purge_scope,
     tombstone_scoped,
 )
 from server.erasure.store.predicates import (
+    ANSWER_NS_EQ,
     COMMUNITY_ROWS_IN,
     CONFLICT_RECORD_IDS_IN,
     CONSOLIDATED_IN,
     MEMORY_KEYS_IN,
-    MEMORY_NS_EQ,
     NS_EQ,
     NS_IN,
     PARENT_KEYS_IN,
@@ -47,10 +45,14 @@ from server.erasure.store.scope_reads import (
     user_summary_rows,
 )
 from server.erasure.store.steps_memory import (
+    delete_embeddings_by_user,
+    delete_memory_chunks_by_user,
     delete_memory_versions_by_user,
-    tombstone_memory_chunks_by_user,
-    tombstone_shared_by_user,
-    tombstone_shared_embeddings_by_user,
+    delete_shared_by_user,
+    delete_shared_embeddings_by_user,
+    delete_shared_versions_by_user,
+    rebuild_spellings_by_user,
+    user_namespaces,
 )
 
 # ---------------------------------------------------------------------------
@@ -61,7 +63,7 @@ from server.erasure.store.steps_memory import (
 # ---------------------------------------------------------------------------
 
 # Fact → source-turn links and chunk → source links. All carry tombstoned_at.
-_LINK_TABLES_TOMBSTONE = (
+_SOURCE_LINK_TABLES = (
     "loom.memory_belief_sources",
     "loom.memory_chunk_sources",
 )
@@ -82,40 +84,50 @@ _GRAPH_TABLES_DELETE = (
 _SUMMARY_TABLES = ("loom.session_summaries", "loom.entity_summaries")
 
 
-async def tombstone_source_links_by_namespace(
+async def delete_source_links_by_namespace(
     org: str, namespace: str | Sequence[str], *, ch: _CHClient | None = None
 ) -> int:
     total = 0
-    for t in _LINK_TABLES_TOMBSTONE:
-        total += await tombstone_scoped(
+    for t in _SOURCE_LINK_TABLES:
+        total += await delete_scoped(
             t, org=org, scope_where="namespace = {ns:String}", params={"ns": namespace}, ch=ch
         )
     return total
 
 
-async def tombstone_source_links_by_user(
-    org: str, user_id: str, *, ch: _CHClient | None = None
+async def delete_source_links_by_user(
+    org: str, user_id: str, *, tombstoned_by: datetime | None = None, ch: _CHClient | None = None
 ) -> int:
     ch = ch or _default_client()
     keys = await user_key_pairs(org, user_id, ch=ch)
     total = 0
-    for t in _LINK_TABLES_TOMBSTONE:
+    for t in _SOURCE_LINK_TABLES:
         for part in chunks(keys):
-            total += await tombstone_scoped(
-                t, org=org, scope_where=PARENT_KEYS_IN, params={"keys": part}, ch=ch
+            total += await delete_scoped(
+                t,
+                org=org,
+                scope_where=PARENT_KEYS_IN,
+                params={"keys": part},
+                tombstoned_by=tombstoned_by,
+                ch=ch,
             )
     return total
 
 
 # The row-link tables a build older than their migrations did not know, so its
-# erasures left them (`graph_holders._ROW_LINKS_MIGRATION` and
-# `projections.EDGE_ROW_LINKS_MIGRATION`).
+# erasures left them (`graph_holders._ROW_LINKS_MIGRATION`,
+# `projections.EDGE_ROW_LINKS_MIGRATION`, and `195_entity_type_rows.sql` for
+# `entity_type_rows`).
 # `loom erasure-re-verify --completed-since` checks a completed saga's scope for
 # links whose memory has no live row (rolling-upgrades rule 14). A link of a live
 # memory is not an orphan, and neither is one of a memory written after the
 # erasure finished: that data stays, even once memory.delete tombstones it (it
 # can still be restored).
-ROW_LINK_TABLES = ("loom.entity_triple_rows", "loom.entity_edge_rows")
+ROW_LINK_TABLES = ("loom.entity_triple_rows", "loom.entity_edge_rows", "loom.entity_type_rows")
+# What the re-verify checks: the row links, and the PR and issue refs a build without
+# loom.memory_event_refs left (rolling-upgrades rule 208). The saga's own graph steps
+# delete from ROW_LINK_TABLES alone; `code_links.delete` owns the refs.
+ORPHAN_LINK_TABLES = (*ROW_LINK_TABLES, "loom.memory_event_refs")
 _KEY_LINK_TABLES = ("loom.entity_triple_memories", "loom.entity_edge_memories")
 # Entity-graph link tables: no soft-delete column → ALTER DELETE. A user's key
 # links are found by the user's keys, row links by the writer they carry, which
@@ -185,7 +197,7 @@ async def count_orphan_row_links(
     """Orphan row links in scope, per table."""
     ch = ch or _default_client()
     out: dict[str, int] = {}
-    for table in ROW_LINK_TABLES:
+    for table in ORPHAN_LINK_TABLES:
         orphans = _orphan_row_links(table, scope_type, scope_value, verified_at)
         # A memory written a moment ago on another replica must count as live.
         row = await ch.query_one(
@@ -227,7 +239,7 @@ async def delete_orphan_row_links(
     can still lose one."""
     ch = ch or _default_client()
     total = 0
-    for table in ROW_LINK_TABLES:
+    for table in ORPHAN_LINK_TABLES:
         orphans = _orphan_row_links(table, scope_type, scope_value, verified_at)
         found = await ch.query_all(
             f"SELECT DISTINCT toString(memory_id) AS id FROM {table} "
@@ -266,7 +278,7 @@ async def delete_entity_graph_by_namespace(
 # verbatim and is read by the entity boost on every search. A
 # ReplacingMergeTree with
 # `tombstoned_at`, but a derived table with nothing to restore: a lightweight
-# DELETE in every mode, not a tombstone that keeps the text in the parts.
+# DELETE, as every erasure step deletes.
 async def delete_entity_vectors_by_namespace(
     org: str, namespace: str | Sequence[str], *, ch: _CHClient | None = None
 ) -> int:
@@ -275,7 +287,6 @@ async def delete_entity_vectors_by_namespace(
         org=org,
         scope_where=NS_EQ,
         params={"ns": namespace},
-        lightweight=True,
         ch=ch,
     )
 
@@ -296,7 +307,6 @@ async def delete_entity_vectors_by_user(
             org=org,
             scope_where=f"(user_id = {{uid:String}} OR {PARENT_KEYS_IN})",
             params={"uid": user_id, "keys": part},
-            lightweight=True,
             ch=ch,
         )
     for rows in chunks((await user_summary_rows(org, user_id, ch=ch)).identities):
@@ -305,7 +315,6 @@ async def delete_entity_vectors_by_user(
             org=org,
             scope_where=SUMMARY_VECTORS_IN,
             params={"rows": rows},
-            lightweight=True,
             ch=ch,
         )
     return total
@@ -382,74 +391,148 @@ async def delete_graph_links_by_user(org: str, user_id: str, *, ch: _CHClient | 
     return total
 
 
-async def tombstone_summaries_by_namespace(
+async def delete_summaries_by_namespace(
     org: str, namespace: str | Sequence[str], *, ch: _CHClient | None = None
 ) -> int:
     total = 0
     for t in _SUMMARY_TABLES:
-        total += await tombstone_scoped(
+        total += await delete_scoped(
             t, org=org, scope_where="namespace = {ns:String}", params={"ns": namespace}, ch=ch
         )
     return total
 
 
-async def tombstone_summaries_by_user(
-    org: str, user_id: str, *, ch: _CHClient | None = None
+async def delete_summaries_by_user(
+    org: str, user_id: str, *, tombstoned_by: datetime | None = None, ch: _CHClient | None = None
 ) -> int:
     total = 0
     for t in _SUMMARY_TABLES:
-        total += await tombstone_scoped(
-            t, org=org, scope_where="user_id = {uid:String}", params={"uid": user_id}, ch=ch
+        total += await delete_scoped(
+            t,
+            org=org,
+            scope_where=UID,
+            params={"uid": user_id},
+            tombstoned_by=tombstoned_by,
+            ch=ch,
         )
     return total
+
+
+async def delete_summary_embeddings_by_user(
+    org: str,
+    user_id: str,
+    *,
+    slices: list[dict[str, Any]] | None = None,
+    tombstoned_by: datetime | None = None,
+    ch: _CHClient | None = None,
+) -> int:
+    """Delete the search rows of the summaries built from the user's memories, by the
+    bound `slices` of `CONSOLIDATED_IN` (read when not given)."""
+    ch = ch or _default_client()
+    if slices is None:
+        slices = await consolidated_slices(org, user_id, ch=ch)
+    total = 0
+    for params in slices:
+        total += await delete_scoped(
+            "loom.memory_embeddings",
+            org=org,
+            scope_where=CONSOLIDATED_IN,
+            params=params,
+            tombstoned_by=tombstoned_by,
+            ch=ch,
+        )
+    return total
+
+
+async def delete_search_rows_by_user(
+    org: str, user_id: str, *, tombstoned_by: datetime | None = None, ch: _CHClient | None = None
+) -> int:
+    """The loom.memory_embeddings rows the user-scope census counts: the user's, those of
+    the summaries built from the user's memories, and those of the shared copies, found
+    through the copies before `shared.tombstone` deletes them."""
+    ch = ch or _default_client()
+    total = await delete_embeddings_by_user(org, user_id, tombstoned_by=tombstoned_by, ch=ch)
+    total += await delete_summary_embeddings_by_user(
+        org, user_id, tombstoned_by=tombstoned_by, ch=ch
+    )
+    return total + await delete_shared_embeddings_by_user(
+        org, user_id, tombstoned_by=tombstoned_by, ch=ch
+    )
+
+
+async def delete_memory_by_user(
+    org: str,
+    user_id: str,
+    *,
+    slices: list[dict[str, Any]] | None = None,
+    tombstoned_by: datetime | None = None,
+    ch: _CHClient | None = None,
+) -> int:
+    """Delete the loom.memory rows of the summaries built from the user's memories, by the
+    bound `slices` of `CONSOLIDATED_IN` (read when not given), then the user's own: last,
+    as every other step finds rows through them."""
+    ch = ch or _default_client()
+    if slices is None:
+        slices = await consolidated_slices(org, user_id, ch=ch)
+    total = 0
+    for params in slices:
+        total += await delete_scoped(
+            "loom.memory",
+            org=org,
+            scope_where=CONSOLIDATED_IN,
+            params=params,
+            tombstoned_by=tombstoned_by,
+            ch=ch,
+        )
+    return total + await delete_scoped(
+        "loom.memory",
+        org=org,
+        scope_where=UID,
+        params={"uid": user_id},
+        tombstoned_by=tombstoned_by,
+        ch=ch,
+    )
 
 
 async def _retire_summaries(
     org: str, user_id: str, *, ch: _CHClient
 ) -> tuple[int, list[dict[str, Any]]]:
-    """The summaries' loom.memory_embeddings and loom.memory rows, and their code links:
-    a link's `suggestion` holds a rewrite of the row's text, and this is a mutation, so
-    the link queue never sees it. The loom.memory rows are only tombstoned, even in a
-    purge, so no new link or read finds them live while the steps that read their keys
-    still can. Returns the count and the bound slices."""
+    """The summaries' loom.memory_embeddings and loom.memory rows, and their code links
+    and event refs: a link's `suggestion` holds a rewrite of the row's text, a ref the
+    summary's key, and this is a mutation, so the link queue never sees it. The
+    loom.memory rows are only tombstoned here, so no new link or read finds them live
+    while the steps that read their keys still can; `memory.retire` deletes and counts
+    them. Returns the count and the bound slices."""
     slices = await consolidated_slices(org, user_id, ch=ch)
-    total = 0
+    total = await delete_summary_embeddings_by_user(org, user_id, slices=slices, ch=ch)
     for params in slices:
-        total += await tombstone_scoped(
-            "loom.memory_embeddings", org=org, scope_where=CONSOLIDATED_IN, params=params, ch=ch
+        await tombstone_scoped(
+            "loom.memory", org=org, scope_where=CONSOLIDATED_IN, params=params, ch=ch
         )
-    with purge_scope(False):
-        for params in slices:
-            total += await tombstone_scoped(
-                "loom.memory", org=org, scope_where=CONSOLIDATED_IN, params=params, ch=ch
-            )
     # after the tombstones, as every link delete: a link written meanwhile for a row read
     # as live goes too, and so does one a rebuilt summary's old text gave it
     for part in chunks((await user_summary_rows(org, user_id, ch=ch)).ids):
-        total += await delete_scoped(
-            "loom.memory_code_links",
-            org=org,
-            scope_where=SUMMARY_IDS_IN,
-            params={"ids": part},
-            ch=ch,
-        )
+        for table in ("loom.memory_code_links", "loom.memory_event_refs"):
+            total += await delete_scoped(
+                table, org=org, scope_where=SUMMARY_IDS_IN, params={"ids": part}, ch=ch
+            )
     return total, slices
 
 
 async def tombstone_consolidated_dependents_by_user(
     org: str, user_id: str, *, ch: _CHClient | None = None
 ) -> int:
-    """The consolidated rows the user's memories fed, under another identity. In a
-    purge their loom.memory rows are only tombstoned: the cache steps read their keys,
-    and `memory.retire` deletes them."""
+    """The consolidated rows the user's memories fed, under another identity. Their
+    loom.memory rows are only tombstoned: the cache steps read their keys, and
+    `memory.retire` deletes and counts them."""
     total, _ = await _retire_summaries(org, user_id, ch=ch or _default_client())
     return total
 
 
 _SUMMARY_DERIVED_STEPS = (
-    tombstone_shared_embeddings_by_user,
-    tombstone_shared_by_user,
-    tombstone_memory_chunks_by_user,
+    delete_shared_by_user,
+    delete_shared_versions_by_user,
+    delete_memory_chunks_by_user,
     delete_entity_vectors_by_user,
     delete_graph_links_by_user,
     delete_memory_versions_by_user,
@@ -457,24 +540,28 @@ _SUMMARY_DERIVED_STEPS = (
 
 
 async def retire_memory_by_user(org: str, user_id: str, *, ch: _CHClient | None = None) -> int:
-    """After every step that finds rows by the user's memory keys. In a purge it runs
-    `_purge_memory_by_user`; otherwise it retires what a write made live since the first
-    steps: the summaries built from the user's memories (while the user's rows still
-    name them), the shared copies promoted from either, the user's rows, then the cached
-    answers and precedents that quote either."""
+    """After every step that finds rows by the user's memory keys. A summary written since
+    the steps that delete what summaries fed goes with what it fed, before the rows that
+    name it go: after this step nothing, not even the census, finds them. After its last
+    delete of a search row (the user's, a summary's or a shared copy's), it rebuilds the
+    spelling counts of the user's namespaces: the user saga's one rebuild, which a rerun of
+    the step runs again."""
     ch = ch or _default_client()
-    if purge_mode():
-        return await _purge_memory_by_user(org, user_id, ch=ch)
-    total, _ = await _retire_summaries(org, user_id, ch=ch)
-    # a copy promoted since `shared.tombstone`: the user-scope census does not count loom.shared
-    total += await tombstone_shared_embeddings_by_user(org, user_id, ch=ch)
-    total += await tombstone_shared_by_user(org, user_id, ch=ch)
-    # the rows written since memory.tombstone are stamped before the answers go, so no
-    # new answer quotes them in between
-    total += await tombstone_scoped(
-        "loom.memory", org=org, scope_where=UID, params={"uid": user_id}, ch=ch
-    )
-    return total + await _delete_quoting_answers(org, user_id, ch=ch)
+    # Read before any delete: when the census reopens this step for a search row or a copy
+    # written since, that row may be all that names its namespace.
+    namespaces = await user_namespaces(org, user_id, ch=ch)
+    await tombstone_scoped("loom.memory", org=org, scope_where=UID, params={"uid": user_id}, ch=ch)
+    total, slices = await _retire_summaries(org, user_id, ch=ch)
+    total += await delete_embeddings_by_user(org, user_id, ch=ch)
+    # the answers before the history goes, as in the saga
+    total += await _delete_quoting_answers(org, user_id, ch=ch)
+    # `delete_shared_by_user` deletes the copies' search rows with the copies
+    for step in _SUMMARY_DERIVED_STEPS:
+        total += await step(org, user_id, ch=ch)
+    # the spelling counts of those namespaces and of any the user's memory rows, deleted
+    # last, still name; it waits for a running refresh pass, then for each namespace's claim
+    total += await rebuild_spellings_by_user(org, user_id, deleted_from=namespaces, ch=ch)
+    return total + await delete_memory_by_user(org, user_id, slices=slices, ch=ch)
 
 
 async def _delete_quoting_answers(org: str, user_id: str, *, ch: _CHClient) -> int:
@@ -483,36 +570,12 @@ async def _delete_quoting_answers(org: str, user_id: str, *, ch: _CHClient) -> i
     return total + await delete_code_answers_by_user(org, user_id, ch=ch)
 
 
-async def _purge_memory_by_user(org: str, user_id: str, *, ch: _CHClient) -> int:
-    """`memory.retire` in a purge. A summary written since the steps that delete what
-    summaries fed goes with what it fed, before the rows that name it go: after the
-    purge nothing, not even the census, finds them."""
-    with purge_scope(False):
-        await tombstone_scoped(
-            "loom.memory", org=org, scope_where=UID, params={"uid": user_id}, ch=ch
-        )
-    total, slices = await _retire_summaries(org, user_id, ch=ch)
-    # the answers before the history goes, as in the saga
-    total += await _delete_quoting_answers(org, user_id, ch=ch)
-    for step in _SUMMARY_DERIVED_STEPS:
-        total += await step(org, user_id, ch=ch)
-    for params in slices:
-        # counted at their tombstone in this saga; one tombstoned before it is not
-        await delete_scoped(
-            "loom.memory", org=org, scope_where=CONSOLIDATED_IN, params=params, ch=ch
-        )
-    total += await tombstone_scoped(
-        "loom.memory", org=org, scope_where=UID, params={"uid": user_id}, ch=ch
-    )
-    return total
-
-
-async def tombstone_records_by_namespace(
+async def delete_records_by_namespace(
     org: str, namespace: str | Sequence[str], *, ch: _CHClient | None = None
 ) -> int:
     total = 0
     for t in ("loom.memory_records", "loom.memory_record_fields", "loom.memory_record_conflicts"):
-        total += await tombstone_scoped(
+        total += await delete_scoped(
             t, org=org, scope_where="namespace = {ns:String}", params={"ns": namespace}, ch=ch
         )
     total += await delete_scoped(
@@ -525,14 +588,12 @@ async def tombstone_records_by_namespace(
     return total
 
 
-async def tombstone_records_by_user(org: str, user_id: str, *, ch: _CHClient | None = None) -> int:
+async def delete_records_by_user(
+    org: str, user_id: str, *, tombstoned_by: datetime | None = None, ch: _CHClient | None = None
+) -> int:
     """Records carry user_id; their fields and conflicts do not — reach them
-    through the record ids, read before the records are tombstoned.
-
-    The records' version history (loom.memory_record_versions) is deleted,
-    not tombstoned, in both scopes: a tombstone is an ALTER UPDATE, which the
-    mirror's view never sees, so the history would keep serving erased
-    records."""
+    through the record ids, read before the records are deleted. The records'
+    version history (loom.memory_record_versions) goes with them."""
     ch = ch or _default_client()
     rows = await ch.query_all(
         f"SELECT DISTINCT toString(record_id) AS id FROM {USER_RECORDS_SUBQ}",
@@ -545,23 +606,23 @@ async def tombstone_records_by_user(org: str, user_id: str, *, ch: _CHClient | N
         ("loom.memory_record_conflicts", CONFLICT_RECORD_IDS_IN),
     ):
         for part in chunks(ids):
-            total += await tombstone_scoped(
-                t, org=org, scope_where=scope, params={"ids": part}, ch=ch
+            total += await delete_scoped(
+                t,
+                org=org,
+                scope_where=scope,
+                params={"ids": part},
+                tombstoned_by=tombstoned_by,
+                ch=ch,
             )
-    total += await tombstone_scoped(
-        "loom.memory_records",
-        org=org,
-        scope_where="user_id = {uid:String}",
-        params={"uid": user_id},
-        ch=ch,
-    )
-    total += await delete_scoped(
-        "loom.memory_record_versions",
-        org=org,
-        scope_where="user_id = {uid:String}",
-        params={"uid": user_id},
-        ch=ch,
-    )
+    for t in ("loom.memory_records", "loom.memory_record_versions"):
+        total += await delete_scoped(
+            t,
+            org=org,
+            scope_where=UID,
+            params={"uid": user_id},
+            tombstoned_by=tombstoned_by,
+            ch=ch,
+        )
     return total
 
 
@@ -598,20 +659,19 @@ async def delete_llm_response_cache_by_namespace(
 async def delete_code_answers_by_namespace(
     org: str, namespace: str | Sequence[str], *, ch: _CHClient | None = None
 ) -> int:
-    """Cached code.ask answers that quoted the namespace's memories, in whatever code
-    namespace they were asked; a tombstone version an older build wrote mirrors the
-    text, so every version goes. A cache: the next ask synthesizes again. The count that
-    decides whether to delete reads sequentially, so it sees an answer another replica
-    just stored. A lightweight delete: the table carries a vector column a mutation would
-    rewrite."""
+    """Cached code.ask answers of the namespace: those asked in it, whose text quotes its
+    code, and those that quoted its memories, in whatever code namespace they were
+    asked. A tombstone version an older build wrote mirrors the text, so every version
+    goes. A cache: the next ask synthesizes again. The count that decides whether to
+    delete reads sequentially, so it sees an answer another replica just stored. A
+    lightweight delete: the table carries a vector column a mutation would rewrite."""
     with sequential_reads():
         return await delete_scoped(
             "loom.code_answers",
             org=org,
-            scope_where=MEMORY_NS_EQ,
+            scope_where=ANSWER_NS_EQ,
             params={"ns": namespace},
             ch=ch,
-            lightweight=True,
         )
 
 
@@ -680,7 +740,6 @@ async def delete_code_answers_by_user(
                 scope_where=MEMORY_KEYS_IN,
                 params={"keys": part},
                 ch=ch,
-                lightweight=True,
             )
     return total
 

@@ -21,10 +21,45 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
+from clickhouse_connect.driver.common import ShowClickHouseErrors
+from clickhouse_connect.driver.exceptions import DatabaseError
 from clickhouse_connect.driver.external import ExternalData
 
 Rows = list[dict[str, Any]]
 Answer = Rows | Callable[[str, dict[str, Any]], Rows]
+
+
+SERVER_URL = "http://db.invalid:8123"
+
+
+def server_error(
+    message: str,
+    code: int = 395,
+    *,
+    body_code: int | None = None,
+    with_header: bool = True,
+    detail: ShowClickHouseErrors = True,
+    retried: bool = False,
+) -> DatabaseError:
+    """A ClickHouse server error as the HTTP driver raises it: `message` after the
+    server's `Code: <n>. DB::Exception: `, the code also in the exception-code header
+    unless `with_header` is false. `detail` is the driver's `show_clickhouse_errors`."""
+    # The driver's private builder, imported here so that a driver release moving it
+    # breaks only the tests that build a server error.
+    from clickhouse_connect.driver._backend.httpcommon import build_http_error
+
+    body = f"Code: {code if body_code is None else body_code}. DB::Exception: {message}"
+    header = str(code) if with_header else None
+    return build_http_error(
+        500, header, body, show_clickhouse_errors=detail, url=SERVER_URL, retried=retried
+    )
+
+
+def chdb_error(message: str, code: int = 395) -> DatabaseError:
+    """A ClickHouse engine error as clickhouse-connect's chDB backend raises it (Loom
+    Lite): the engine's `Code: <n>. DB::Exception: <message>`, with no driver prefix
+    (`chdb_backend.ChdbBackend._wrap_exception`, which needs chdb-core to import)."""
+    return DatabaseError(f"Code: {code}. DB::Exception: {message}", code=code)
 
 
 @dataclass(frozen=True)
@@ -88,7 +123,14 @@ class RecordingCH:
             raise AssertionError(f"unrouted {kind}: {head!r}; routes: {known}")
         return []
 
-    async def query_all(self, sql: str, params: dict[str, Any] | None = None, **_: Any) -> Rows:
+    async def query_all(
+        self,
+        sql: str,
+        params: dict[str, Any] | None = None,
+        *,
+        settings: dict[str, Any] | None = None,
+        **_: Any,
+    ) -> Rows:
         return self._read("query_all", sql, params)
 
     async def query_one(
@@ -195,3 +237,67 @@ class ConversationsCH:
     async def execute(self, sql: str, params: dict[str, Any] | None = None, **kw: Any) -> None:
         self.sql.append(sql)
         self.executed.append((sql, params or {}))
+
+
+def identity_has_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The identity helper's slices (`server.memory.app.identity`) long enough that a
+    loaded runner never cuts a gather against a fake: these tests check what it reads."""
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "latency_budget_multiplier", 100.0)
+
+
+def namespace_identity(joins: dict[str, str], hidden: Sequence[str] = ()) -> Any:
+    """The whole identity of a namespace whose map joins each mention of `joins` to its
+    canonical and where a `not_entity` hides each of `hidden`, as
+    `identity.namespace_mapping` answers it."""
+    from datetime import UTC, datetime
+
+    from server.memory.app.identity import EntityIdentity
+    from server.memory.domain.entity_identity import (
+        Decision,
+        Facts,
+        MapRow,
+        clusters,
+        decisions,
+    )
+
+    at = datetime(2026, 1, 1, tzinfo=UTC)
+    made = [Decision(f"hide-{n}", "not_entity", n, "", "", "human:ana", at) for n in hidden]
+    facts = Facts(forward={m: MapRow(m, c) for m, c in joins.items()}, decisions=decisions(made))
+    names = {*joins, *joins.values(), *hidden}
+    return EntityIdentity(
+        "o", "n", facts=facts, by_name=clusters(facts, names), read=frozenset(names)
+    )
+
+
+def identity_answers_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The identity helper's reads (`server.memory.app.identity`) answer no row: no map
+    row, member, decision or degree, and no identity key in the window. Each name is its
+    own entity, and a stub scripted for a read's own statements sees none of them."""
+    from server.core import namespace_write_marks
+    from server.memory.store import entity_identity
+
+    async def nothing(*_a: Any, **_kw: Any) -> Any:
+        return {}
+
+    async def no_members(*_a: Any, **_kw: Any) -> tuple[dict[str, list[str]], set[str]]:
+        return {}, set()
+
+    async def no_rows(*_a: Any, **_kw: Any) -> list[Any]:
+        return []
+
+    async def no_names(*_a: Any, **_kw: Any) -> set[str]:
+        return set()
+
+    async def no_keys(*_a: Any, **_kw: Any) -> frozenset[str]:
+        return frozenset()
+
+    monkeypatch.setattr(entity_identity, "map_rows", nothing)
+    monkeypatch.setattr(entity_identity, "namespace_joins", nothing)
+    monkeypatch.setattr(entity_identity, "namespace_decisions", no_rows)
+    monkeypatch.setattr(entity_identity, "degree", nothing)
+    monkeypatch.setattr(entity_identity, "members_of", no_members)
+    monkeypatch.setattr(entity_identity, "decisions_naming", no_rows)
+    monkeypatch.setattr(entity_identity, "hidden_names", no_names)
+    monkeypatch.setattr(namespace_write_marks, "identity_keys_within", no_keys)

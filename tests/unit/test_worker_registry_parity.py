@@ -2,9 +2,10 @@
 
 `worker_meta()` (the set rendered on /v1/admin/workers.status, including
 disabled workers) and `enabled_workers()` (the set the supervisor actually
-runs) are both read off `_WORKERS`. With every worker enabled, the two must
-enumerate exactly the same set, so a worker cannot drop from the ops dashboard
-or the supervised loop with green CI.
+runs) are both read off `_WORKERS`. A row runs in one deployment mode or in
+every one, so with every worker enabled, the sets the ClickHouse authority and a
+Postgres cell supervise must together enumerate exactly the declared set, and a
+worker cannot drop from the ops dashboard or the supervised loop with green CI.
 """
 
 import pytest
@@ -23,11 +24,19 @@ _WORKER_ENABLE_FLAGS = sorted(
 )
 
 
+def _supervised(monkeypatch: pytest.MonkeyPatch, authority: str, cell: str) -> set[str]:
+    monkeypatch.setattr(settings, "storage_authority", authority)
+    monkeypatch.setattr(settings, "cell", cell)
+    return {w.name for w in enabled_workers()}
+
+
 def test_worker_meta_matches_enabled_set(monkeypatch: pytest.MonkeyPatch) -> None:
     for flag in _WORKER_ENABLE_FLAGS:
         monkeypatch.setattr(settings, flag, True)
 
-    supervised = {w.name for w in enabled_workers()}
+    supervised = _supervised(monkeypatch, "clickhouse", "") | _supervised(
+        monkeypatch, "postgres", "c1"
+    )
     declared = set(worker_meta())
 
     assert supervised == declared, (

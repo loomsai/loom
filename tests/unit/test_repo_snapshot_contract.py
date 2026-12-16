@@ -27,7 +27,14 @@ CONFIG_ENTRY_READERS = {
     "insights/app/sql_access.py",
 }
 # The snapshot's internals and the raw configuration: only repos.py reads them.
-INTERNALS = {"_configured_from_env", "_with_registry", "_registry_repos", "_page_namespaces"}
+INTERNALS = {
+    "_configured_from_env",
+    "_operator_entries",
+    "_configured_entries",
+    "_with_registry",
+    "_registry_repos",
+    "_page_namespaces",
+}
 
 
 def _modules() -> list[tuple[str, ast.Module]]:
@@ -128,6 +135,27 @@ def test_only_repos_reads_the_default_code_namespace_setting() -> None:
     assert _reads_code_namespace_setting(probe)
 
 
+def _reads_raw_configuration(tree: ast.Module) -> bool:
+    """The settings that locate the operator's repositories and the scalar entry's mirror,
+    branch and repository, read raw: one of those names or `_scalar_repo`, an attribute
+    read of `code_repo` (which also names local variables), or a getattr of any of them
+    by a literal name."""
+    raw = {"code_repos_json", "code_git_dir", "code_git_branch", "code_git_remote", "_scalar_repo"}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Attribute) and n.attr == "code_repo":
+            return True
+        if (
+            isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Name)
+            and n.func.id == "getattr"
+            and len(n.args) >= 2
+            and isinstance(n.args[1], ast.Constant)
+            and n.args[1].value in raw | {"code_repo"}
+        ):
+            return True
+    return bool(raw & _names(tree))
+
+
 def test_no_module_reads_the_snapshot_or_the_raw_configuration_around_the_accessors() -> None:
     bypass = {
         path: sorted(INTERNALS & _names(tree))
@@ -135,14 +163,21 @@ def test_no_module_reads_the_snapshot_or_the_raw_configuration_around_the_access
         if path != "code/domain/index/repos.py" and INTERNALS & _names(tree)
     }
     assert bypass == {}
-    # The operator's repositories and the scalar clone, read raw, skip nothing.
     raw = {
         path
         for path, tree in _modules()
-        if {"code_repos_json", "code_git_dir", "_scalar_repo"} & _names(tree)
+        if _reads_raw_configuration(tree)
         and not path.startswith(("settings/", "code/domain/index/repos.py"))
     }
     assert raw == set()
+    for read in (
+        "settings.code_git_branch",
+        "settings.code_repo",
+        "getattr(settings, 'code_git_remote')",
+        "getattr(settings, 'code_repo', '')",
+    ):
+        assert _reads_raw_configuration(ast.parse(f"x = {read}\n")), read
+    assert not _reads_raw_configuration(ast.parse("code_repo = CodeRepo()\nf(code_repo)\n"))
 
 
 def test_the_accessors_refuse_until_the_registry_is_read(monkeypatch) -> None:
@@ -340,6 +375,7 @@ def test_a_name_whose_cached_directory_row_is_restricted_is_not_suggested(monkey
         github_token="",
     )
     monkeypatch.setattr(repos, "configured_repos", lambda: [entry])
+    monkeypatch.setattr(namespace_classification, "_closed", {"o": frozenset()})
     monkeypatch.setattr(namespace_classification, "is_restricted_cached", lambda org, ns: True)
     assert "code-x" not in namespace_resolve.suggestable("o", lambda org, ns: False)
     monkeypatch.setattr(namespace_classification, "is_restricted_cached", lambda org, ns: False)
@@ -358,9 +394,12 @@ async def test_a_refused_plane_call_is_not_told_the_namespace_is_unknown_while_u
     monkeypatch.setattr(repos, "_registry_loaded", False)
     monkeypatch.setattr(access_refusal, "is_plane_tool", lambda name: True)
     auth = SimpleNamespace(org="o", can_access=lambda org, ns: False)
-    assert await mcp_auth._plane_namespace("loom_code_search", auth, "code-x") == (None, False)
+    assert await mcp_auth._plane_namespace("loom_code_search", auth, "code-x", "o") == (None, False)
     # A tracker tool naming a code namespace too (a tracker typo still resolves).
-    assert await mcp_auth._plane_namespace("loom_tracker_search", auth, "code-x") == (None, False)
+    assert await mcp_auth._plane_namespace("loom_tracker_search", auth, "code-x", "o") == (
+        None,
+        False,
+    )
 
 
 @pytest.mark.asyncio

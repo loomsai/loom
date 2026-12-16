@@ -14,12 +14,12 @@ from server.code.app import search_fanout as fanout
 
 
 def _patch_readable(monkeypatch: pytest.MonkeyPatch, readable: set[str]) -> None:
-    async def row_in_scope(org: str, ns: str, role: object, *, hides_answer=True) -> bool:
+    async def row_reach(org: str, ns: str, role: object) -> bool:
         return ns in readable
 
     import server.auth.authz as authz
 
-    monkeypatch.setattr(authz, "row_in_scope", row_in_scope)
+    monkeypatch.setattr(authz, "row_reach", row_reach)
 
 
 @pytest.mark.asyncio

@@ -16,6 +16,8 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from server.observability import degradations
+
 logger = logging.getLogger("loom.tracker.facts")
 
 _EDGE_RELS = ("fixes", "backports", "caused_by", "tested_by")
@@ -116,6 +118,7 @@ async def tracker_facts_for_numbers(
         refs = [f"{r.get('repo') or ''}#{n}" for n, r in rows.items()]
         edges = await source.edges_from(org, tracker_ns, refs, list(_EDGE_RELS))
     except Exception as e:  # noqa: BLE001 — additive, never a failed request
+        degradations.partial("tracker", "item_facts_unread", e)
         logger.debug("qa facts skipped for %s/%s: %s", org, tracker_ns, e)
         return {}
     return {n: fact_of(r, edges) for n, r in rows.items()}

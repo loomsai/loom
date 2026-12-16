@@ -37,10 +37,15 @@ async def decisions_by_document(
     scope: ReadFilters,
     ch: _CHClient | None = None,
 ) -> list[dict[str, Any]]:
-    """(source_uri, proposed, total, confirmed, source_changed, outcome_known) of the
-    decision rows citing a document of the namespace, one row per document and stage:
-    `proposed` is 1 for rows tagged `decision:proposed`, 0 for decided ones. Each row goes
-    to the longest of `source_uris` whose `<uri>#` its citation starts with, so
+    """(source_uri, proposed, total, confirmed, pinned_unconfirmed, process_checked,
+    source_changed, outcome_known) of the decision rows citing a document of the
+    namespace, one row per document and stage: `proposed` is 1 for rows tagged
+    `decision:proposed`, 0 for decided ones. `confirmed` counts a person's attestation at
+    the current content, which a decision's review records project (an attestation no
+    record explains counts, as the records' fold reads it); `pinned_unconfirmed` the
+    pinned rows no person confirmed (named apart from the `pinned` column its filter
+    reads); `process_checked` the unpinned rows only a service account checked. Each row
+    goes to the longest of `source_uris` whose `<uri>#` its citation starts with, so
     `doc#v2#Intro` is `doc#v2`'s when both are passed; a row citing none of them is counted
     under source_uri ''. Pass every document that extends a wanted one with `#`, or its
     rows are counted under the shorter."""
@@ -56,6 +61,7 @@ async def decisions_by_document(
         "known": OUTCOME_KNOWN_TAG,
         "proposed_tag": PROPOSED_TAG,
     }
+    attested = attested_sql()
     return await (ch or _default_client()).query_all(
         f"""
         SELECT arrayFirst(
@@ -64,7 +70,11 @@ async def decisions_by_document(
                ) AS source_uri,
                toUInt8(has(tags, {{proposed_tag:String}})) AS proposed,
                count() AS total,
-               countIf(pinned = 1 OR {attested_sql()}) AS confirmed,
+               countIf(startsWith(verified_by, 'human:') AND {attested}) AS confirmed,
+               countIf(pinned = 1 AND NOT (startsWith(verified_by, 'human:') AND {attested}))
+                   AS pinned_unconfirmed,
+               countIf(pinned = 0 AND startsWith(verified_by, 'process:') AND {attested})
+                   AS process_checked,
                countIf(has(tags, {{changed:String}})) AS source_changed,
                countIf(has(tags, {{known:String}})) AS outcome_known
         FROM loom.memory FINAL

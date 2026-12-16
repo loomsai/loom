@@ -30,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -42,15 +43,15 @@ from server.code.app.common import (
     resolve_code_identity,
     schedule_code_trace,
 )
-from server.code.app.index import gitrepo
+from server.code.app.index import gitrepo, history_bound
 from server.code.app.index import pr_overlay as po
 from server.code.app.index.mirrors import history_dir
 from server.code.app.index.sql_names import combinator_stems, registration_classes
 from server.code.app.spans import code_span, set_code_span_attributes, span_attrs
 from server.code.domain.index import citations as cit
 from server.code.domain.index.blame_range import sha_text
-from server.code.domain.index.repos import default_git_dir
 from server.code.store.index import CodeRepo
+from server.observability import degradations
 from server.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -186,6 +187,7 @@ async def _read_names(
         try:
             idx.error_codes = await error_code_names(repo, org, ns)
         except Exception as e:  # noqa: BLE001 — the table is optional; its names stay unresolved
+            degradations.partial("code_index", "error_codes_unread", e)
             logger.info("verify_citations: ErrorCodes table unread: %s", e)
     sem = asyncio.Semaphore(NAME_CONCURRENCY)
 
@@ -194,6 +196,7 @@ async def _read_names(
             try:
                 return await repo.symbols_by_name(org, ns, name, limit=20)
             except Exception as e:  # noqa: BLE001 — one name's failure is one unresolved
+                degradations.partial("code_index", "name_unresolved", e)
                 logger.info("verify_citations: name lookup failed for %s: %s", name, e)
                 return []
 
@@ -416,6 +419,30 @@ def _pending(cits: list[cit.Citation]) -> list[cit.Citation]:
     return [c for c in cits if c.verdict == "unresolved" and c.reason in _RETRY_REASONS]
 
 
+async def verify_index_citations(
+    repo: CodeRepo,
+    org: str,
+    namespaces: Sequence[str],
+    citations: list[cit.Citation],
+    *,
+    cfg: Any,
+) -> list[cit.Citation]:
+    """The verifier's index leg, public so a drafted document's citations resolve as
+    `code.verify_citations` resolves them: judges `citations` in place against the index
+    of the first of `namespaces` that resolves each (a branch's namespace, then its
+    base) and returns them. No git leg and no line-reference pass."""
+    pending = list(citations)
+    for ns in namespaces:
+        if not pending:
+            break
+        with code_span("verify_citations.reads", namespace=ns, seeds=len(pending)) as sp:
+            idx = await _read_ns(repo, org, ns, pending)
+            span_attrs(sp, results=len(idx.files) + len(idx.items) + len(idx.names))
+        _judge(pending, idx, cfg)
+        pending = _pending(pending)
+    return citations
+
+
 class _GitBudget:
     """At most `code_citations_git_call_cap` subprocesses and `code_citations_git_budget_s`
     of wall time per request."""
@@ -481,10 +508,15 @@ async def _mirror_leg(
     head: str,
     cits: list[cit.Citation],
     budget: _GitBudget | None = None,
+    *,
+    base_heads: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Read-only, bounded: rev-parse, one diff --name-only over the cited
     paths, git show per path while the budget lasts. `budget` is shared with
-    the PR-diff and registration legs when a request runs several."""
+    the PR-diff and registration legs when a request runs several. A commit
+    neither the index head nor a base namespace's (`base_heads`) contains is an
+    unknown commit: the draft was written against code the request reads, or the
+    leg has nothing to compare."""
     budget = budget or _GitBudget()
     out: dict[str, Any] = {
         "requested": requested,
@@ -499,6 +531,11 @@ async def _mirror_leg(
     try:
         budget.take()
         sha = await gitrepo.resolve_commit(git_dir, requested)
+        for inside in (head, *base_heads):
+            if await history_bound.contains(git_dir, inside, sha):
+                break
+        else:
+            raise ValueError(requested)
     except (ValueError, gitrepo.GitError) as e:
         out["error"] = "unknown_commit" if isinstance(e, ValueError) else "git_error"
         out["calls"], out["ms"] = budget.calls, int((time.monotonic() - budget.t0) * 1000)
@@ -637,6 +674,7 @@ async def _merge_sha_of(
         try:
             facts = await repo.pr_merge_facts(org, ns_i, pr_number=pr_number)
         except Exception as e:  # noqa: BLE001 — a ledger read failure is a miss
+            degradations.partial("code_index", "merge_ledger_unread", e)
             logger.info("verify_citations: pr_merge_facts failed for %s: %s", ns_i, e)
             facts = None
         sha = sha_text(facts.get("merge_sha")) if facts else ""
@@ -669,15 +707,21 @@ async def _merge_sha_of(
     return out
 
 
+def _unregistered(cits: list[cit.Citation]) -> list[cit.Citation]:
+    """The bare names still unknown after every namespace: what the registration leg
+    looks for in the mirror."""
+    return [
+        c for c in cits if c.kind == "name" and c.form == "bare_name" and c.verdict == "unresolved"
+    ]
+
+
 async def _registration_leg(
     git_dir: str, rev: str, ns: str, cits: list[cit.Citation], budget: _GitBudget
 ) -> None:
     """A bare name still unknown after every namespace, looked for as its
     quoted registration string in the mirror's registration trees — one
     bounded `git grep -l -F` per name, at most REGISTRATION_GREP_CAP names."""
-    names = [
-        c for c in cits if c.kind == "name" and c.form == "bare_name" and c.verdict == "unresolved"
-    ]
+    names = _unregistered(cits)
     if not names or not git_dir or not rev:
         return
 
@@ -867,7 +911,7 @@ async def _git_legs(
     """The mirror reads a request may run, on one shared budget: the PR's
     merge commit (which becomes the default `at_commit`), the at_commit
     leg, the registration-string grep, the PR-diff leg. (at_commit, pr_diff)."""
-    git_dir, gap = await history_dir(cfg) if cfg is not None else (default_git_dir(), "")
+    git_dir, gap = await history_dir(cfg)
     head = str(as_of.get("commit") or "")
     budget = _GitBudget()
     pr: dict[str, Any] = {}
@@ -889,12 +933,26 @@ async def _git_legs(
         # No mirror here (yet): the commit and registration legs are not run, and say so.
         if at_commit:
             at = {"requested": at_commit, "known": False, "error": gap}
+        if _unregistered(cits):
+            # a name left `unresolved` was not looked for as a registration string
+            degradations.partial("git_mirror", "registration_unread", gap)
         return at, pr
     if at_commit:
         with code_span("verify_citations.mirror") as sp:
-            at = await _mirror_leg(git_dir, at_commit, head, cits, budget=budget)
+            # A release-branch request also reads its trunk namespace, whose ledger may
+            # have named the PR's merge commit.
+            others = [n for n in namespaces if n != ns] if head else []
+            base_heads = await asyncio.gather(*(repo.get_state(org, n, "git_head") for n in others))
+            at = await _mirror_leg(
+                git_dir,
+                at_commit,
+                head,
+                cits,
+                budget=budget,
+                base_heads=tuple(h for h in base_heads if h),
+            )
             span_attrs(sp, results=at.get("calls", 0))
-    rev = head or (cfg.git_branch if cfg is not None else "") or settings.code_git_branch
+    rev = head or cfg.git_branch
     await _registration_leg(git_dir, rev, ns, cits, budget)
     if pr_number and img is None:
         with code_span("verify_citations.pr_diff") as sp:
@@ -916,15 +974,7 @@ async def handle_code_verify_citations(input: Any) -> Any:
     cfg = repo_for_namespace(org, ns)
     ex = cit.extract(input.text, limit=input.limit)
     namespaces = await _readable_namespaces(org, ns, input.base_namespace.strip())
-    pending = list(ex.citations)
-    for ns_i in namespaces:
-        if not pending:
-            break
-        with code_span("verify_citations.reads", namespace=ns_i, seeds=len(pending)) as sp:
-            idx = await _read_ns(repo, org, ns_i, pending)
-            span_attrs(sp, results=len(idx.files) + len(idx.items) + len(idx.names))
-        _judge(pending, idx, cfg)
-        pending = _pending(pending)
+    await verify_index_citations(repo, org, namespaces, ex.citations, cfg=cfg)
     await _judge_line_refs(repo, org, namespaces, cfg, ex)
     ex.citations = cit.fold_shorthands(ex.citations)
     as_of = await index_as_of(repo, org, ns)

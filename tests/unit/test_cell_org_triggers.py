@@ -142,7 +142,7 @@ def test_the_lock_key_the_troubleshooting_drop_step_prints_is_the_migration_lock
     page = (
         Path(pg.__file__).resolve().parents[2] / "docs/operations/troubleshooting.md"
     ).read_text()
-    assert page.count(str(pg_migrate._LOCK_KEY)) >= 2  # the state transaction and the drop step
+    assert page.count(str(pg_migrate.LOCK_KEY)) >= 2  # the state transaction and the drop step
 
 
 # The migration rules the triggers rest on (.claude/rules/migrations.md).
@@ -359,6 +359,7 @@ def test_doctor_names_every_other_defect_in_any_state() -> None:
 def test_doctor_refuses_a_cell_with_no_pg_dsn(monkeypatch: pytest.MonkeyPatch) -> None:
     from server.cli import doctor_cell
 
+    monkeypatch.setattr(settings, "storage_authority", "postgres")
     monkeypatch.setattr(settings, "pg_dsn", "")
     rows = asyncio.run(doctor_cell._checks(object()))
     assert rows[0][1] == "FAIL" and "LOOM_PG_DSN" in rows[0][2]
@@ -367,8 +368,8 @@ def test_doctor_refuses_a_cell_with_no_pg_dsn(monkeypatch: pytest.MonkeyPatch) -
 @pytest.mark.parametrize(
     "raised,grade,text",
     [
-        ("mismatch", "FAIL", "deployment check refused"),
-        ("access", "FAIL", "deployment check refused"),
+        ("mismatch", "FAIL", "the deployment records the ClickHouse authority"),
+        ("access", "FAIL", "ClickHouse refused the read"),
         ("outage", "WARN", "not read"),
     ],
 )
@@ -389,6 +390,7 @@ def test_doctor_fails_only_on_a_refusal(
             raise _Denied("Code: 497. ACCESS_DENIED")
         raise OSError("connection refused")
 
+    monkeypatch.setattr(settings, "storage_authority", "postgres")
     monkeypatch.setattr(settings, "pg_dsn", "postgresql://x/y")
     monkeypatch.setattr(pg_profile, "recorded_authority", _recorded)
     rows = asyncio.run(doctor_cell._checks(object()))
@@ -402,6 +404,7 @@ def test_doctor_passes_before_the_first_boot(monkeypatch: pytest.MonkeyPatch) ->
     async def _none(_ch: Any) -> None:
         return None
 
+    monkeypatch.setattr(settings, "storage_authority", "postgres")
     monkeypatch.setattr(settings, "pg_dsn", "postgresql://x/y")
     monkeypatch.setattr(pg_profile, "recorded_authority", _none)
     rows = asyncio.run(doctor_cell._checks(object()))
@@ -453,6 +456,7 @@ def _recorded_ok(monkeypatch: pytest.MonkeyPatch) -> None:
     async def _recorded(_ch: Any) -> dict[str, Any]:
         return {"deployment_id": "dep-1", "epoch": 1}
 
+    monkeypatch.setattr(settings, "storage_authority", "postgres")
     monkeypatch.setattr(settings, "pg_dsn", "postgresql://x/y")
     monkeypatch.setattr(pg_profile, "recorded_authority", _recorded)
     monkeypatch.setattr(pg, "_expected", None)
@@ -500,6 +504,7 @@ def test_doctor_bounds_a_clickhouse_that_stalls(monkeypatch: pytest.MonkeyPatch)
     async def _stalls(_ch: Any) -> Any:
         await asyncio.sleep(3600)
 
+    monkeypatch.setattr(settings, "storage_authority", "postgres")
     monkeypatch.setattr(settings, "pg_dsn", "postgresql://x/y")
     monkeypatch.setattr(pg_profile, "recorded_authority", _stalls)
     monkeypatch.setattr(doctor_cell, "_SESSION_S", 0.05)
@@ -749,3 +754,84 @@ def test_the_guards_function_is_read_from_its_migration() -> None:
     assert not rest and "IF TG_OP = 'UPDATE' AND OLD.org = NEW.org" in body
     assert "from a session that ran no tenancy check" in body and "$$" not in body
     assert config == ["search_path=pg_catalog, loom, pg_temp"]
+
+
+def test_the_first_guards_function_is_read_from_its_migration() -> None:
+    (body, config), *rest = cell_triggers.expected_functions("loom.cell_first_immutable")
+    assert not rest
+    assert "RAISE EXCEPTION 'loom.cell_first is written once and never changed'" in body
+    assert "$$" not in body and not body.lstrip().startswith("AS")
+    assert config == []  # migration 008 sets no search_path on it
+
+
+def test_first_missing_names_a_first_guard_probe_it_cannot_run() -> None:
+    class _NoTemp:
+        def transaction(self) -> Any:
+            class _Tx:
+                async def start(self) -> None:
+                    return None
+
+                async def rollback(self) -> None:
+                    return None
+
+            return _Tx()
+
+        async def execute(self, sql: str, *_a: Any) -> None:
+            if "TEMP TABLE" in sql:
+                raise PermissionError("permission denied to create temporary tables")
+
+        async def fetchval(self, sql: str, *_a: Any) -> bool:
+            assert "prorettype" in sql
+            return True
+
+        async def fetch(self, _sql: str, names: list[str]) -> list[dict[str, Any]]:
+            # The truncate guard calls another function, named without a compared definition.
+            return [
+                {"relname": "cell_first", "tgname": name, "function_oid": oid, "definition": ""}
+                for name, oid in zip(names, (7, 8), strict=True)
+            ]
+
+        async def fetchrow(self, _sql: str, function: str) -> dict[str, Any]:
+            body, config = cell_triggers.expected_functions(function.removesuffix("()"))[-1]
+            return {"oid": 7, "volatile": "v", "definer": False, "body": body, "config": config}
+
+    defects = [(d.kind, d.text) for d in asyncio.run(cell_triggers.first_missing(_NoTemp()))]
+    assert defects == [
+        ("cell_first", "first guard definitions not compared: PermissionError"),
+        (
+            "cell_first",
+            "loom.cell_first: cell_first_no_truncate has another definition or function",
+        ),
+    ]
+
+
+def test_first_guard_shapes_ignore_the_table_postgres_prints():
+    # pg_get_triggerdef(oid) prints the session's temporary probe as pg_temp.
+    stored = {
+        "cell_first_immutable": "CREATE TRIGGER cell_first_immutable BEFORE UPDATE OR DELETE "
+        "ON loom.cell_first FOR EACH ROW EXECUTE FUNCTION loom.cell_first_immutable()",
+        "cell_first_no_truncate": "CREATE TRIGGER cell_first_no_truncate BEFORE TRUNCATE "
+        "ON loom.cell_first FOR EACH STATEMENT EXECUTE FUNCTION loom.cell_first_immutable()",
+    }
+    shape = cell_triggers.definition_shape
+    for definition in stored.values():
+        probe = definition.replace(" ON loom.cell_first ", " ON pg_temp.loom_trigger_probe ")
+        assert probe != definition and shape(definition) == shape(probe)
+    update_only = stored["cell_first_immutable"].replace("UPDATE OR DELETE", "UPDATE")
+    assert shape(update_only) != shape(stored["cell_first_immutable"])
+    per_row = stored["cell_first_no_truncate"].replace("STATEMENT", "ROW")
+    assert shape(per_row) != shape(stored["cell_first_no_truncate"])
+
+
+@pytest.mark.parametrize(
+    ("is_first", "mode"), [(True, None), (True, "open"), (False, "recording"), (False, None)]
+)
+async def test_restore_trigger_backstop_refuses_a_mode_it_did_not_write(is_first, mode):
+    class State:
+        async def fetchrow(self, sql):
+            return {"cell": "c1", "is_first": is_first, "has_own": False, "mode": mode}
+
+    with pytest.raises(RuntimeError, match="first/mode with own absent"):
+        await cell_triggers.ensure_restore_missing_own_table(
+            State(), "tenancy", cell_name="c1", is_first=is_first
+        )

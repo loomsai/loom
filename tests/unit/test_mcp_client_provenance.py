@@ -27,6 +27,7 @@ from server.transport.mcp_identity import (
     _client_name_to_agent,
     _remember_client_for_session,
     _resolve_client_name,
+    client_name_of,
 )
 
 # ---- _client_name_to_agent (pure slugifier) ----
@@ -72,6 +73,35 @@ def test_resolve_prefers_inline_client_info() -> None:
         _MCP_AGENT_BY_SESSION.pop("sess-inline", None)
 
 
+def _named(name: Any) -> dict[str, Any]:
+    return {"method": "initialize", "params": {"clientInfo": {"name": name}}}
+
+
+# A listed name is at most 2,046 bytes in the longer of its escaped JSON form, quotes
+# included, and its percent-encoded form: 2,044 ASCII letters, or 227 three-byte characters.
+@pytest.mark.parametrize(
+    "name",
+    ["Cursor", "  Claude Code  ", "x" * 2044, "文" * 227],
+    ids=["word", "padded", "longest", "longest-three-byte"],
+)
+def test_a_client_name_that_can_be_listed_is_read_whole(name: str) -> None:
+    assert client_name_of(_named(name)) == name
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["", "   ", "x" * 2045, "文" * 228, "canary\ud800", 7, None, ["Cursor"]],
+    ids=["empty", "blank", "past-the-bound", "past-the-bound-three-byte", "lone-surrogate"]
+    + ["number", "null", "array"],
+)
+def test_a_client_name_that_is_blank_or_cannot_be_listed_is_no_name(name: Any) -> None:
+    """A string that is not blank, valid UTF-8 and within a listed name's bytes names a
+    client; with any other value the request is its session's."""
+    assert client_name_of(_named(name)) is None
+    assert _resolve_client_name(_named(name), "a" * 32 + ".cursor") == "cursor"
+    assert _resolve_client_name(_named(name), None) is None
+
+
 def test_resolve_falls_back_to_session_cache() -> None:
     _remember_client_for_session("sess-cache", "Cursor")
     try:
@@ -97,18 +127,34 @@ def test_remember_ignores_blank_and_default() -> None:
     assert "sess-default" not in _MCP_AGENT_BY_SESSION
 
 
+def test_past_its_cap_a_recent_session_without_a_slug_keeps_its_client(monkeypatch) -> None:
+    """A session id the client chose carries no slug: only the cache names its agent, so
+    the cap drops the least recent session, never every one."""
+    monkeypatch.setattr(_MCP_AGENT_BY_SESSION, "_maxsize", 2)
+    call = {"method": "tools/call", "params": {"name": "loom_memory_set"}}
+    _remember_client_for_session("own-a", "Cursor")
+    _remember_client_for_session("own-b", "Cursor")
+    assert _resolve_client_name(call, "own-a") == "cursor"
+    _remember_client_for_session("own-c", "Cursor")
+    assert _resolve_client_name(call, "own-a") == "cursor"
+    assert _resolve_client_name(call, "own-c") == "cursor"
+    assert _resolve_client_name(call, "own-b") is None
+
+
 # ---- _caller_defaults integrated agent derivation (CH-free) ----
 
 
-class _FakeAuth:
-    subject = "agent-detector"
-    org = "clickhouse"
+def _token() -> Any:
+    from server.operations.base import Role
+    from tests.unit.principals import principal
+
+    return principal(Role.WRITER, org="clickhouse", subject="agent-detector")
 
 
 def test_caller_defaults_uses_client_name_for_agent() -> None:
     async def _run() -> None:
-        cursor = await _caller_defaults(_FakeAuth(), "Cursor")
-        default = await _caller_defaults(_FakeAuth(), None)
+        cursor = await _caller_defaults(_token(), "Cursor")
+        default = await _caller_defaults(_token(), None)
         assert cursor is not None and default is not None
         # Provenance: the resolved client becomes the agent default.
         assert cursor["agent"] == "cursor"
@@ -174,7 +220,7 @@ async def test_loom_search_uses_grant_namespace_and_fans_profile_across_membersh
         captured["knowledge_input"] = input_obj
         return _Dump({"results": []})
 
-    async def _conversation_search(input_obj: Any) -> _Dump:
+    async def _conversation_search(input_obj: Any, **_: Any) -> _Dump:
         captured["conversation_input"] = input_obj
         return _Dump({"results": []})
 
@@ -437,6 +483,7 @@ def test_key_reads_default_to_every_writer_in_the_namespace(
         return {"org": "o", "namespace": "n", "agent": "claude-code"}
 
     monkeypatch.setattr(mcp_call, "_caller_defaults", _defaults)
+    monkeypatch.setattr("server.transport.mcp_identity.caller_org", lambda auth: "o")
     name = f"loom_{op_name.replace('.', '_')}"
     for extra in ({}, {"agent": "codex"}):
         asyncio.run(
@@ -455,3 +502,51 @@ def test_codex_mcp_client_writes_as_its_hooks_agent() -> None:
     assert _client_name_to_agent("codex-mcp-client") == "codex"
     assert _client_name_to_agent("Codex MCP Client") == "codex"
     assert _client_name_to_agent("codex") == "codex"
+
+
+# ---- beyond the transport's identity code a client is known by its agent slug ----
+
+
+def test_the_recall_key_names_the_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An answered startup recall is kept under the agent the client writes as."""
+    from server.auth.jwt import AuthInfo
+    from server.transport import mcp
+
+    caller = AuthInfo(
+        subject="sa:bot", org="acme", namespaces=("n",), roles=(), is_service_account=True
+    )
+
+    async def _defaults(_auth: Any) -> dict[str, str]:
+        return {"org": "acme", "namespace": "n", "agent": "bot"}
+
+    async def _pack(_call: Any) -> dict[str, Any]:
+        return {"result": {"isError": False, "structuredContent": {"rendered": "RECALLED"}}}
+
+    monkeypatch.setattr(mcp, "_caller_defaults", _defaults)
+    answer = {"jsonrpc": "2.0", "id": 1, "result": {"instructions": "RULES"}}
+    key = ("acme", "sa:bot", "", "canary-client", "n")
+    try:
+        asyncio.run(
+            mcp._with_startup_recall("initialize", answer, caller, "core", "Canary Client", _pack)
+        )
+        assert "RECALLED" in answer["result"]["instructions"]
+        assert key in mcp._RECALLED
+        assert (*key[:3], "Canary Client", "n") not in mcp._RECALLED
+    finally:
+        mcp._RECALLED.pop(key, None)
+
+
+def test_the_initialize_row_of_a_caller_with_no_defaults_names_the_agent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server.transport import mcp_primer
+
+    async def _no_defaults(_auth: Any, _client_name: str | None = None) -> None:
+        return None
+
+    emitted: list[dict[str, Any]] = []
+    monkeypatch.setattr(mcp_primer, "_caller_defaults", _no_defaults)
+    monkeypatch.setattr(mcp_primer, "_emit_mcp_event", lambda **kw: emitted.append(kw))
+    for client_name, agent in (("Canary Client", "canary-client"), (None, _DEFAULT_MCP_AGENT)):
+        asyncio.run(mcp_primer._emit_initialize_event(object(), client_name))
+        assert emitted.pop()["raw_args"]["agent"] == agent

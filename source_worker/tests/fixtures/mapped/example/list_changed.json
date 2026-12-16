@@ -1,0 +1,19 @@
+{
+  "name": "query-collection",
+  "arguments": {
+    "data": {
+      "collection_id": "scope-0001",
+      "edited_on_or_after": "2026-03-04T08:59:00Z",
+      "page_size": 2
+    }
+  },
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"results\":[{\"id\":\"doc-0004\",\"title\":\"Release checklist\",\"url\":\"https://docs.example.test/doc-0004\",\"last_edited_time\":\"2026-03-04T09:00:00.000Z\"}],\"has_more\":false,\"next_cursor\":null}"
+      }
+    ],
+    "isError": false
+  }
+}

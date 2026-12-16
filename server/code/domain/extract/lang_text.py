@@ -1,10 +1,9 @@
 """A text file with no parser is still indexed.
 
-A file whose language the ingest does not recognise — Kotlin, Ruby, PHP,
-Swift, Scala, Lua, Zig, C#, Dart, Elixir sources; `.txt`, `.cfg`, `.conf`,
-`.properties`, `.gradle`, GraphQL schemas — would otherwise be invisible to
-`code.grep` and `code.search` although the tree holds it. Such a file is
-chunked line-wise without symbols, the way config and doc files
+A file whose language the ingest does not recognise — Zig, Dart, Elixir
+sources; `.txt`, `.cfg`, `.conf`, `.properties` — would otherwise be
+invisible to `code.grep` and `code.search` although the tree holds it. Such
+a file is chunked line-wise without symbols, the way config and doc files
 are: searchable, greppable, citable; no symbols, no edges, nothing the
 extractor stamp sees (this module sits outside `treesitter.py`).
 
@@ -21,68 +20,83 @@ TEXT_LANG = "text"
 # for, and a multi-megabyte text file would be thousands of chunks.
 TEXT_MAX_BYTES = 512 * 1024
 
-# Source languages without a symbol parser: read as text so their functions
-# are at least findable by name and by sentence.
-_CODE_TEXT_EXTENSIONS: frozenset[str] = frozenset(
+# Source languages without a symbol parser, by extension: read as text so their functions
+# are at least findable by name and by sentence, and named "text search only" by
+# `code.coverage`. A lane that starts parsing one takes its extension out of this table and
+# has it in `LANE_EXTENSIONS`, so `code.coverage` names its old text rows and
+# `loom code backfill --languages` re-reads them.
+TEXT_SOURCE_LANGUAGES: dict[str, str] = {
+    ".zig": "Zig",
+    ".dart": "Dart",
+    ".ex": "Elixir",
+    ".exs": "Elixir",
+    ".erl": "Erlang",
+    ".hrl": "Erlang",
+    ".hs": "Haskell",
+    ".ml": "OCaml",
+    ".mli": "OCaml",
+    ".r": "R",
+    ".jl": "Julia",
+    ".pl": "Perl",
+    ".pm": "Perl",
+    ".m": "Objective-C",
+    ".mm": "Objective-C",
+    ".groovy": "Groovy",
+    ".gradle": "Groovy",
+    ".ps1": "PowerShell",
+    ".psm1": "PowerShell",
+    ".bat": "Batch",
+    ".cmd": "Batch",
+    ".nim": "Nim",
+    ".v": "Verilog",
+    ".sv": "Verilog",
+    ".vhd": "VHDL",
+    ".sol": "Solidity",
+    ".clj": "Clojure",
+    ".cljs": "Clojure",
+    ".fs": "F#",
+    ".fsx": "F#",
+    ".vb": "Visual Basic",
+    ".pas": "Pascal",
+    ".d": "D",
+    ".cr": "Crystal",
+    ".elm": "Elm",
+    ".purs": "PureScript",
+    ".re": "Reason",
+    ".hx": "Haxe",
+    ".capnp": "Cap'n Proto",
+    ".asm": "Assembly",
+    ".s": "Assembly",
+    ".cu": "CUDA",
+    ".cuh": "CUDA",
+    ".cl": "OpenCL",
+    ".glsl": "GLSL",
+    ".hlsl": "HLSL",
+    ".wgsl": "WGSL",
+    ".metal": "Metal",
+    ".pyx": "Cython",
+    ".pxd": "Cython",
+    ".pxi": "Cython",
+}
+
+# The lanes that replace a text reading, by extension: the lane id (`ingest_parse._PARSERS`)
+# and its display name. Once the lane is in `ingest_parse.FAST_TIER_LANGS`, `code.coverage`
+# names the extension's rows indexed as text "<name> (not re-read yet)", and
+# `loom code backfill --languages <lane id>` re-reads them.
+LANE_EXTENSIONS: dict[str, tuple[str, str]] = {
+    ".cs": ("csharp", "C#"),
+    ".php": ("php", "PHP"),
+    ".kt": ("kotlin", "Kotlin"),
+    ".kts": ("kotlin", "Kotlin"),
+    ".swift": ("swift", "Swift"),
+    ".scala": ("scala", "Scala"),
+    ".sc": ("scala", "Scala"),
+}
+
+# Text that is no programming language: schemas, documents, configuration, data.
+_PLAIN_TEXT_EXTENSIONS: frozenset[str] = frozenset(
     {
-        ".kt",
-        ".kts",
-        ".rb",
-        ".php",
-        ".swift",
-        ".scala",
-        ".sc",
-        ".zig",
-        ".cs",
-        ".dart",
-        ".ex",
-        ".exs",
-        ".erl",
-        ".hrl",
-        ".hs",
-        ".ml",
-        ".mli",
-        ".r",
-        ".jl",
-        ".pl",
-        ".pm",
-        ".m",
-        ".mm",
-        ".groovy",
-        ".gradle",
-        ".ps1",
-        ".psm1",
-        ".bat",
-        ".cmd",
-        ".nim",
-        ".v",
-        ".sv",
-        ".vhd",
-        ".sol",
-        ".clj",
-        ".cljs",
-        ".fs",
-        ".fsx",
-        ".vb",
-        ".pas",
-        ".d",
-        ".cr",
-        ".elm",
-        ".purs",
-        ".re",
-        ".hx",
         ".avsc",
-        ".capnp",
-        ".asm",
-        ".s",
-        ".S",
-        ".cu",
-        ".cuh",
-        ".cl",
-        ".glsl",
-        ".hlsl",
-        ".wgsl",
-        ".metal",
         ".tex",
         ".bib",
         ".adoc",
@@ -103,11 +117,9 @@ _CODE_TEXT_EXTENSIONS: frozenset[str] = frozenset(
         ".pylintrc",
         ".csv",
         ".tsv",
-        ".pyx",
-        ".pxd",
-        ".pxi",  # Cython reads as text (no grammar)
     }
 )
+_CODE_TEXT_EXTENSIONS: frozenset[str] = frozenset(TEXT_SOURCE_LANGUAGES) | _PLAIN_TEXT_EXTENSIONS
 _TEXT_BASENAMES: frozenset[str] = frozenset(
     {
         "dockerfile",
@@ -116,8 +128,6 @@ _TEXT_BASENAMES: frozenset[str] = frozenset(
         "jenkinsfile",
         "vagrantfile",
         "procfile",
-        "gemfile",
-        "rakefile",
         "brewfile",
         "justfile",
         "license",
@@ -198,6 +208,13 @@ def _ext(lower: str) -> str:
     base = lower.rsplit("/", 1)[-1]
     dot = base.rfind(".")
     return base[dot:] if dot >= 0 else ""
+
+
+def lane_for_path(path: str) -> str:
+    """The `LANE_EXTENSIONS` lane id of the file at `path`, '' when its extension names
+    none."""
+    lane_id, _name = LANE_EXTENSIONS.get(_ext(path.lower()), ("", ""))
+    return lane_id
 
 
 def text_lang_for_path(path: str, source: bytes) -> str:

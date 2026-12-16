@@ -26,9 +26,12 @@ from server.core.errors import (
     register_exception_handler,
 )
 from server.core.principals import personal_name
+from server.operations.base import Role
 from server.transport import mcp
 from server.transport.mcp_refusals import classify_tool_errors
+from tests.unit._mcp_request import handle_request
 from tests.unit.mcp_probe import FLAT_PATH, FLAT_TOOL, PATH, TOOL, serve_probe
+from tests.unit.principals import principal
 
 
 @pytest.fixture
@@ -184,7 +187,7 @@ def test_an_mcp_role_refusal_carries_its_class(
         "method": "tools/call",
         "params": {"name": FLAT_TOOL, "arguments": {"org": "acme", "namespace": "team"}},
     }
-    out = asyncio.run(mcp._handle_request(payload, auth=probe["tokens"]["intruder"]))
+    out = asyncio.run(handle_request(payload, auth=probe["tokens"]["intruder"]))
     assert out is not None
     body = out["result"]["structuredContent"]
     assert out["result"]["isError"] is True
@@ -205,7 +208,7 @@ def test_a_code_index_refusal_gets_no_namespace_step(
         "method": "tools/call",
         "params": {"name": TOOL, "arguments": {"org": "acme", "namespace": "team"}},
     }
-    out = asyncio.run(mcp._handle_request(payload, auth=probe["tokens"]["intruder"]))
+    out = asyncio.run(handle_request(payload, auth=probe["tokens"]["intruder"]))
     assert out is not None
     body = out["result"]["structuredContent"]
     assert (body["reason"], body["retryable"]) == ("NO_REPO_ACCESS", False)
@@ -288,6 +291,35 @@ def test_a_handler_5xx_is_retryable_only_for_an_idempotent_op(
     )
     detail = r.json()["detail"]
     assert (r.status_code, detail["category"], detail["retryable"]) == (503, category, retryable)
+
+
+def test_a_refusal_that_names_retryable_keeps_it_on_an_op_that_is_not_idempotent(
+    probe: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A write refused before it ran (a working-memory block's lease wait) says so."""
+    from server.core.errors import BackendUnavailableError
+    from server.transport import http as http_mod
+
+    async def _refused(_inp: Any) -> Any:
+        error = BackendUnavailableError("the block is busy")
+        error.extra["retryable"] = True
+        raise error
+
+    ops = [
+        dataclasses.replace(o, handler=_refused, idempotent=False)
+        if o.name == "test.refusal_probe"
+        else o
+        for o in http_mod.ALL_OPERATIONS
+    ]
+    monkeypatch.setattr(http_mod, "ALL_OPERATIONS", ops)
+    probe["http"] = TestClient(_app_with(http_mod))
+    r = _http(probe).post(
+        FLAT_PATH,
+        json={"org": "acme", "namespace": "team"},
+        headers={"Authorization": "Bearer alice"},
+    )
+    detail = r.json()["detail"]
+    assert (r.status_code, detail["category"], detail["retryable"]) == (503, "dependency", True)
 
 
 def test_an_overload_before_the_handler_stays_retryable_on_any_op(
@@ -374,25 +406,31 @@ def test_the_mcp_screen_refusal_carries_its_class_and_next_step(
     assert all({"category", "retryable"} <= set(b) for b in bodies.values()), bodies
 
 
-def test_a_code_index_refusal_over_mcp_is_the_same_whether_or_not_the_check_ran() -> None:
+async def test_a_code_index_refusal_over_mcp_is_the_same_whether_or_not_the_check_ran() -> None:
     """A restricted code namespace is refused before the grant read that fails, so a
-    different answer for an unverified refusal would tell it from a missing one."""
+    different answer for an unverified refusal would tell it from a missing one. A
+    third-party session's held platform_admin is explained alike on both."""
 
     from server.operations.registry import OPERATIONS_BY_NAME
     from server.transport import mcp_auth, mcp_call
 
-    auth = SimpleNamespace(subject="sa:agent-x", org="acme")
+    machine = principal(Role.WRITER, org="acme", subject="sa:agent-x")
+    session = principal(
+        Role.PLATFORM_ADMIN, org="acme", service_account=False, session_id="family-1"
+    )
     failed = PermissionError("grants could not be read")
     failed.unverified = True  # type: ignore[attr-defined]
     checked = PermissionError("no grant")
     op = OPERATIONS_BY_NAME["code.search"]
-    assert mcp_call._forbidden_result(op, failed, auth, "acme", "code-x") == (
-        mcp_call._forbidden_result(op, checked, auth, "acme", "code-x")
-    )
     tool = "loom_code_grep"
-    assert mcp_auth._not_accessible_result(tool, auth, "code-x", unverified=True) == (
-        mcp_auth._not_accessible_result(tool, auth, "code-x")
-    )
+    for auth in (machine, session):
+        assert await mcp_call.forbidden_result(op, failed, auth, "acme", "code-x") == (
+            await mcp_call.forbidden_result(op, checked, auth, "acme", "code-x")
+        )
+        unverified = mcp_auth._not_accessible_result(
+            tool, auth, "code-x", org="acme", unverified=True
+        )
+        assert unverified == mcp_auth._not_accessible_result(tool, auth, "code-x", org="acme")
 
 
 def test_an_unverified_refusal_on_a_code_index_is_retryable_over_http(
@@ -458,8 +496,16 @@ def test_a_named_5xx_over_mcp_is_retryable_only_for_an_idempotent_op(
         rl_ns=None,
         elapsed_ms=1,
     )
-    data = classify_tool_errors(out)["error"]["data"]
+    rpc = classify_tool_errors(out)["error"]
+    data = rpc["data"]
     assert (data["code"], data["category"], data["retryable"]) == (code, category, retryable)
+    assert data["op"] == "memory.set" and "memory.set" in rpc["message"]
+    assert code in rpc["message"] and "request_id=rid" in rpc["message"]
+    wait = data.get("retry_after_s")
+    hint = " (retry later)" if wait is None else f" (retry after {wait} s)"
+    assert (hint in rpc["message"]) is retryable
+    if code == "BACKEND_UNAVAILABLE":
+        assert data["operation"] == "probe"
 
 
 @pytest.mark.parametrize(
@@ -503,7 +549,6 @@ def test_the_namespace_screen_names_no_step_where_it_would_not_help(
     ns: str, kwargs: dict[str, Any]
 ) -> None:
     from server.auth.jwt import AuthInfo
-    from server.operations.base import Role
     from server.transport import mcp_auth
 
     auth = AuthInfo(
@@ -513,9 +558,27 @@ def test_the_namespace_screen_names_no_step_where_it_would_not_help(
         roles=(Role.VIEWER,),
         is_service_account=False,
     )
-    out = mcp_auth._not_accessible_result("loom_memory_get", auth, ns, **kwargs)
+    out = mcp_auth._not_accessible_result("loom_memory_get", auth, ns, org="dev", **kwargs)
     body = out["structuredContent"]
     assert body["code"] == "NAMESPACE_NOT_ACCESSIBLE" and "next" not in body
+
+
+@pytest.mark.parametrize("assistant", [False, True])
+def test_a_refusal_in_another_org_never_advises_omitting_the_namespace(assistant: bool) -> None:
+    """No default fills an omitted namespace in another org: omitting it would fail
+    validation, so the refusal there names only the grant."""
+    from server.transport import mcp_auth
+
+    auth = principal(Role.VIEWER, org="dev", subject="viewer@dev", service_account=False)
+    home = mcp_auth._not_accessible_result(
+        "loom_memory_get", auth, "x", org="dev", assistant=assistant
+    )
+    away = mcp_auth._not_accessible_result(
+        "loom_memory_get", auth, "x", org="dev", assistant=assistant, away=True
+    )
+    assert "Omit the namespace argument" in home["structuredContent"]["error"]
+    text = away["structuredContent"]["error"]
+    assert "Omit" not in text and "Request a grant from the dashboard" in text
 
 
 def test_an_unverified_plain_namespace_refusal_is_answered_as_any_other() -> None:
@@ -524,9 +587,11 @@ def test_an_unverified_plain_namespace_refusal_is_answered_as_any_other() -> Non
 
     from server.transport import mcp_auth
 
-    auth = SimpleNamespace(subject="viewer@dev", org="dev", creator=None)
-    checked = mcp_auth._not_accessible_result("loom_memory_get", auth, "other")
-    unverified = mcp_auth._not_accessible_result("loom_memory_get", auth, "other", unverified=True)
+    auth = principal(Role.VIEWER, org="dev", subject="viewer@dev", service_account=False)
+    checked = mcp_auth._not_accessible_result("loom_memory_get", auth, "other", org="dev")
+    unverified = mcp_auth._not_accessible_result(
+        "loom_memory_get", auth, "other", org="dev", unverified=True
+    )
     assert unverified == checked
 
 
@@ -615,19 +680,21 @@ def test_a_policy_refusal_whose_check_could_not_run_is_retryable() -> None:
     assert (detail["category"], detail["retryable"]) == ("auth", False)
 
 
-def test_an_unverified_role_or_collection_refusal_over_mcp_is_retryable() -> None:
+async def test_an_unverified_role_or_collection_refusal_over_mcp_is_retryable() -> None:
     """Where the answer already differs (a role refusal after the screen admitted the
     namespace, a collection), an unverified check says so in its class."""
 
     from server.operations.registry import OPERATIONS_BY_NAME
     from server.transport import mcp_auth, mcp_call
 
-    auth = SimpleNamespace(subject="viewer@dev", org="dev", creator=None)
+    auth = principal(Role.VIEWER, org="dev", subject="viewer@dev", service_account=False)
     failed = PermissionError("grants could not be read")
     failed.unverified = True  # type: ignore[attr-defined]
-    role = mcp_call._forbidden_result(OPERATIONS_BY_NAME["memory.set"], failed, auth, "dev", "a")
+    role = await mcp_call.forbidden_result(
+        OPERATIONS_BY_NAME["memory.set"], failed, auth, "dev", "a"
+    )
     collection = mcp_auth._not_accessible_result(
-        "loom_memory_get", auth, "col-team-docs", unverified=True
+        "loom_memory_get", auth, "col-team-docs", org="dev", unverified=True
     )
     for out in (role, collection):
         body = out["structuredContent"]
@@ -682,3 +749,33 @@ def test_handler_failure_detail_keeps_a_503_retryable_only_on_an_idempotent_op(
         handler_failure_detail({"code": code, "message": "m"}, 503, idempotent), 503
     )
     assert detail["retryable"] is retryable
+
+
+@pytest.mark.parametrize("named", [None, True])
+def test_a_named_5xx_over_mcp_keeps_a_retryable_its_error_set(
+    named: bool | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On an op that is not idempotent a 503 is not retryable, unless the error itself
+    says it was raised before any write."""
+    from server.core.errors import BackendUnavailableError
+    from server.transport import mcp_outcome
+
+    monkeypatch.setattr(mcp_outcome, "_emit_mcp_event", lambda *a, **k: None)
+    error = BackendUnavailableError("the block is busy")
+    if named is not None:
+        error.extra["retryable"] = named
+    out = mcp_outcome._handler_failed(
+        error,
+        9,
+        "loom_working_memory_append",
+        SimpleNamespace(name="working_memory.append", idempotent=False),
+        {},
+        None,
+        None,
+        "rid",
+        "",
+        rl_ns=None,
+        elapsed_ms=1,
+    )
+    data = classify_tool_errors(out)["error"]["data"]
+    assert data["retryable"] is bool(named)

@@ -17,20 +17,16 @@ export function GatedIconButton({
   className,
   ...rest
 }: Omit<ComponentProps<typeof IconButton>, "tooltip"> & { tooltip?: string; reason?: string | null }) {
-  // No Radix trigger wraps it (as one wraps IconButton), so `type` is only ever a variant.
-  const variant = rest.type ?? "ghost";
   // `gated-icon` gives every variant, danger too, Click UI's icon-button disabled look.
   return (
-    <Unavailable reason={reason ?? null} tip={tooltip ?? label}>
+    <Unavailable reason={reason} tip={tooltip ?? label}>
       <ClickIconButton
         {...rest}
-        type={variant}
+        // No Radix trigger wraps it (as one wraps IconButton), so `type` is only ever a variant.
+        type={rest.type ?? "ghost"}
         htmlType="button"
         aria-label={label}
         className={className ? `gated-icon ${className}` : "gated-icon"}
-        // As IconButton: a tooltip that only repeats the name is not read again as its
-        // description; a reason sets its own (ui/Unavailable).
-        {...(tooltip ? {} : { "aria-describedby": rest["aria-describedby"] })}
       />
     </Unavailable>
   );

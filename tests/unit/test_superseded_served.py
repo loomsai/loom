@@ -14,12 +14,13 @@ from typing import Any
 
 import pytest
 
+from server.core import usage_counters
 from server.memory.api.models_crud import MemoryListInput
 from server.memory.api.models_search import MemorySearchInput, _MemorySearchHit
 from server.memory.app import served_superseded as ss
 from server.memory.app.ask import prompts, rendering, supersession
 from server.memory.domain.search_types import RowKey
-from server.memory.domain.temporal_sql import served_status_sql, served_statuses, status_predicate
+from server.memory.domain.temporal_sql import served_status_sql, served_statuses
 from server.memory.store.dedup import SupersededSuccessor
 
 # ---------------------------------------------------------------- predicate
@@ -37,20 +38,11 @@ def test_served_statuses_widen_by_flag() -> None:
     )
 
 
-def test_status_predicate_and_served_sql_carry_the_flag() -> None:
+def test_served_sql_carries_the_flag() -> None:
     assert served_status_sql(alias="e") == "e.status IN ('active', 'conflicted')"
     assert served_status_sql(alias="e", include_superseded=True) == (
         "e.status IN ('active', 'conflicted', 'superseded')"
     )
-    assert status_predicate(alias="e", include_superseded=True) == (
-        "e.status IN ('active', 'conflicted', 'superseded')"
-    )
-    # knowledge_time replay: the anchor clause is redundant once every
-    # superseded row is admitted, and the widened base stands alone.
-    kt_off = status_predicate("knowledge_time", alias="e", replaying=True)
-    assert kt_off.startswith("(e.status IN ('active', 'conflicted') OR (e.status = 'superseded'")
-    kt_on = status_predicate("knowledge_time", alias="e", replaying=True, include_superseded=True)
-    assert kt_on == "e.status IN ('active', 'conflicted', 'superseded')"
 
 
 def test_search_query_threads_the_flag_into_the_leg_where() -> None:
@@ -376,6 +368,8 @@ class _ListCH:
         self, sql: str, params: dict[str, Any] | None = None
     ) -> list[dict[str, Any]]:
         self.calls.append((sql, dict(params or {})))
+        if sql == usage_counters.TOTALS_BY_ID:
+            return []  # the served rows' usage, read by id
         return list(self.rows)
 
     async def query_one(self, sql: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -386,6 +380,7 @@ class _ListCH:
 def _score_row(key: str, status: str) -> dict[str, Any]:
     now = datetime(2026, 9, 16, tzinfo=UTC)
     return {
+        "memory_id": "00000000-0000-0000-0000-000000000001",
         "memory_key": key,
         "memory_type": "semantic",
         "confidence": 1.0,

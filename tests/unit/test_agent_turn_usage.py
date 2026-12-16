@@ -27,6 +27,18 @@ def test_turn_cost_applies_cache_multipliers_and_the_fable_read_override() -> No
         "claude-fable-5-1", input_tokens=0, output_tokens=0, cache_read_tokens=1_000_000
     )
     assert f == pytest.approx(0.25)
+    # fable and mythos 5.2: $8 / $40 per M, a read at a flat $0.20/M, a 1-hour write at 2 x $8
+    for model in ("claude-fable-5-2", "claude-mythos-5-2"):
+        assert is_priced(model)
+        assert turn_cost_usd(model, input_tokens=10**6, output_tokens=10**6) == pytest.approx(48.0)
+        cached = turn_cost_usd(
+            model,
+            input_tokens=0,
+            output_tokens=0,
+            cache_read_tokens=10**6,
+            cache_creation_1h_tokens=10**6,
+        )
+        assert cached == pytest.approx(0.20 + 16.0)
     assert turn_cost_usd("gpt-9-unknown", input_tokens=10**6, output_tokens=10**6) == 0.0
     assert is_priced("claude-sonnet-5") and not is_priced("gpt-9-unknown")
 

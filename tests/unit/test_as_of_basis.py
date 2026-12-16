@@ -1,16 +1,26 @@
-"""Unit tests for as_of replay basis (valid-time vs knowledge-time) in the
-search WHERE builder."""
+"""The WHERE of the fact leg with and without a time field, and the clock `as_of_basis`
+names.
+
+A search with no time field filters today's rows and carries no time filter. A search
+at another time is today's vectors joined to the as-of set: its WHERE holds the
+identity, the vector tests and the semi-join, and no test of a row's present state.
+"""
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
 
 from server.memory.domain.search_sql import _build_where
 from server.memory.domain.search_types import SearchQuery
 
+AS_OF_SET = "SELECT agent, user_id, session_id, memory_key, sha FROM held"
 
-def _q(**kw) -> SearchQuery:
-    base = dict(
+
+def _q(**kw: Any) -> SearchQuery:
+    base: dict[str, Any] = dict(
         org="o",
         namespace="n",
         scope="private",
@@ -23,84 +33,51 @@ def _q(**kw) -> SearchQuery:
     return SearchQuery(**base)
 
 
-def test_no_as_of_emits_no_time_filter():
+def test_present_where_has_no_time_filter() -> None:
     where, params = _build_where(_q())
     joined = " ".join(where)
-    assert "as_of" not in joined and "as_of" not in params
+    assert "as_of" not in joined and "record_ns" not in joined
+    assert not [name for name in params if "as_of" in name]
+    # Today's rows: not deleted, not expired, inside their validity, in a served status.
+    assert "e.tombstoned_at IS NULL" in where
+    assert "(e.expires_at IS NULL OR e.expires_at > now())" in where
+    assert "(e.valid_to IS NULL OR e.valid_to > now())" in where
+    assert "e.status IN ('active', 'conflicted')" in where
+    assert AS_OF_SET not in joined
 
 
-def test_valid_time_is_default_or_form():
-    where, params = _build_where(_q(as_of=datetime(2026, 9, 1)))
-    joined = " ".join(where)
-    assert "e.valid_at" in joined and "e.created_at" in joined  # coalesce OR-form
-    assert params["as_of"] == datetime(2026, 9, 1)
-
-
-def test_knowledge_time_filters_created_at_only():
-    where, params = _build_where(_q(as_of=datetime(2026, 9, 1), as_of_basis="knowledge_time"))
-    joined = " ".join(where)
-    assert "e.created_at <= {as_of:DateTime}" in joined
-    # knowledge-time ignores valid_at entirely — a backdated fact stays excluded
-    assert "valid_at <=" not in joined
-    # ...but keeps a row retired or deleted AFTER the anchor: loom still believed it then
-    assert "(e.invalid_at IS NULL OR e.invalid_at > {as_of:DateTime})" in joined
-    assert "(e.tombstoned_at IS NULL OR e.tombstoned_at > {as_of:DateTime})" in joined
-    assert (
-        "e.status = 'superseded' AND e.invalid_at IS NOT NULL AND e.invalid_at > {as_of:DateTime}"
-        in joined
-    )
-    assert "e.tombstoned_at IS NULL," not in joined  # the bare live-read form is gone under replay
-    assert params["as_of"] == datetime(2026, 9, 1)
-
-
-def test_valid_time_prefers_event_date_over_ingest_clock():
-    # valid_at wins; else the event date the fact is ABOUT; else the write time.
-    where, _ = _build_where(_q(as_of=datetime(2026, 9, 1)))
+def test_past_time_where_is_semi_join_without_live_state() -> None:
+    where, params = _build_where(_q(as_of_set=(AS_OF_SET, {"record_ns": 7}), tags=["t"]))
     joined = " ".join(where)
     assert (
-        "(e.valid_at IS NULL AND e.temporal_anchor IS NOT NULL AND e.temporal_anchor <= {as_of:DateTime})"
-        in joined
+        "(e.agent, e.user_id, e.session_id, e.memory_key, e.content_sha256) IN "
+        f"({AS_OF_SET})" in joined
     )
-    assert (
-        "(e.valid_at IS NULL AND e.temporal_anchor IS NULL AND e.created_at <= {as_of:DateTime})"
-        in joined
-    )
-    # live-read shape under valid_time replay: superseded stays excluded, tombstones stay hidden
-    assert "e.status IN ('active', 'conflicted')" in joined
-    assert "e.tombstoned_at IS NULL" in joined and "e.tombstoned_at >" not in joined
+    assert "e.content_sha256 != ''" in joined
+    assert params["record_ns"] == 7 and params["org"] == "o" and params["model"] == "m"
+    # No test of the row's present state: the as-of set chose the versions, and a
+    # vector whose text is unchanged since stands for the version held then.
+    for live in ("tombstoned_at", "expires_at", "valid_to", "e.status", "now()", "hasAny("):
+        assert live not in joined, live
+    assert "e.org = {org:String}" in where and "e.namespace = {ns:String}" in where
 
 
-def test_live_read_shape_unchanged_without_as_of():
-    where, _ = _build_where(_q())
-    joined = " ".join(where)
-    assert "e.tombstoned_at IS NULL" in joined
-    assert "e.status IN ('active', 'conflicted')" in joined
-    assert "invalid_at" not in joined
+@pytest.mark.parametrize("model", ["memory.search", "memory.ask"])
+def test_basis_knowledge_time_resolves_to_record_clock(model: str) -> None:
+    """`as_of` with `as_of_basis: knowledge_time` names the record clock, as
+    `known_as_of` does: the two requests resolve to the same instants."""
+    from server.memory.api.models_ask import MemoryAskInput
+    from server.memory.api.models_search import MemorySearchInput
+    from server.memory.app.search import past_time
 
-
-def test_as_of_interval_is_half_open_start_inclusive_end_exclusive():
-    """The boundary rule, stated once so it cannot drift leg by leg (the
-    replay interval is half-open):
-
-    a row is IN at T when its start stamp is <= T (valid_at / temporal_anchor
-    / created_at, by authority) and its end stamp is > T (invalid_at /
-    tombstoned_at). A row whose start equals T is visible at T; a row retired
-    exactly at T is already gone at T. Every leg that builds its own fragment
-    inherits this from temporal_sql; a leg that hand-rolls `<` or `>=` here
-    drifts."""
-    from server.memory.domain.temporal_sql import as_of_predicate, status_predicate
-
-    vt = as_of_predicate("valid_time", alias="e")
-    assert vt.count("<= {as_of:DateTime}") == 3 and "<" + " {as_of" not in vt
-    assert ">= {as_of" not in vt and "> {as_of" not in vt
-
-    kt = as_of_predicate(
-        "knowledge_time", alias="e", invalid_col="invalid_at", tomb_col="tombstoned_at"
-    )
-    assert "e.created_at <= {as_of:DateTime}" in kt
-    assert "e.invalid_at > {as_of:DateTime}" in kt and "e.invalid_at >=" not in kt
-    assert "e.tombstoned_at > {as_of:DateTime}" in kt and "e.tombstoned_at >=" not in kt
-
-    # a supersession that happened exactly at T is not believed at T
-    st = status_predicate("knowledge_time", alias="e", replaying=True)
-    assert "e.invalid_at > {as_of:DateTime}" in st and ">=" not in st
+    make = MemorySearchInput if model == "memory.search" else MemoryAskInput
+    at = (datetime.now(UTC) - timedelta(hours=1)).replace(microsecond=0)
+    base: dict[str, Any] = {"org": "o", "namespace": "n", "query": "q", "namespace_scope": "this"}
+    record = past_time.asked(model, make(**base, known_as_of=at))
+    basis = past_time.asked(model, make(**base, as_of=at, as_of_basis="knowledge_time"))
+    assert record is not None and record == basis
+    assert record.clock == "record" and record.world is None
+    assert record.record_defaulted is False
+    assert past_time.asked(model, make(**base)) is None
+    world = past_time.asked(model, make(**base, as_of=at))
+    assert world is not None and world.world is not None and world.record_defaulted is True

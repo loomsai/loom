@@ -125,6 +125,25 @@ def test_a_fanned_out_hit_is_named_by_its_own_namespace() -> None:
     assert doc.id == "billing/doc://refunds#0" and doc.metadata["namespace"] == "billing"
 
 
+def test_a_knowledge_document_carries_the_stale_signal_its_hit_carries() -> None:
+    guidance: Any = {"next_step": "recheck_source", "reasons": ["code_recheck_needed"]}
+    stale = dataclasses.replace(
+        _chunk("doc://refunds", 0, "Annual plans refund pro rata."),
+        code_state="changed",
+        stale_note=" (code_state=changed) (the body of refund_amount changed in 4f1c2a9b0d3e)",
+        use_guidance=guidance,
+    )
+    fresh = dataclasses.replace(_chunk("doc://faq", 1, "text"), code_state="fresh")
+    knowledge = _FakeSearch([stale, fresh])
+    docs = asyncio.run(LoomKnowledgeRetriever(agent=_agent(knowledge=knowledge)).ainvoke("q"))
+    assert docs[0].metadata["code_state"] == "changed"
+    assert docs[0].metadata["stale_note"] == stale.stale_note
+    assert docs[0].metadata["use_guidance"] == guidance
+    # Only what the hit carries: this one has a state and no note or guidance.
+    assert docs[1].metadata["code_state"] == "fresh"
+    assert "stale_note" not in docs[1].metadata and "use_guidance" not in docs[1].metadata
+
+
 def test_knowledge_search_fields_are_sent_only_when_set() -> None:
     knowledge = _FakeSearch([])
     retriever = LoomKnowledgeRetriever(

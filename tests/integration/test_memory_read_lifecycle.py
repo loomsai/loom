@@ -9,13 +9,24 @@ from typing import Any
 import httpx
 import pytest
 
-from server.core.ch import CHClient
+from server.core.ch import CHClient, get_client
 from server.core.datetimes import naive_utc_now
 from server.memory.app.retrieval.summaries import fetch_session_summaries
+from server.memory.domain.summary_provenance import render_summary
 from server.memory.store import lifecycle
+from server.memory.store.history import fetch_version_rows
 from server.memory.store.lifecycle import bulk_tombstone_scope
-from server.memory.store.rows import MEMORY_PERSISTED_COLS, next_version
-from tests.integration._resources import minted_identity
+from server.memory.store.rows import MEMORY_PERSISTED_COLS, build_memory_version_row, next_version
+from tests.integration._resources import minted_identity, past_rate_limit
+
+
+@pytest.fixture
+async def connected_blacklist_policy():
+    """Direct retrieval also reads the process's blacklist store."""
+    client = get_client()
+    await client.connect()
+    yield
+    await client.disconnect()
 
 
 def _memory(ch: Any, me: dict[str, str], key: str, **fields: Any) -> None:
@@ -87,19 +98,20 @@ async def test_file_context_excludes_a_fact_past_its_validity_end(
 
 
 async def test_session_summaries_inherit_known_source_state_and_version(
-    mint_test_token: Any, ch_client: Any
+    mint_test_token: Any, ch_client: Any, connected_blacklist_policy
 ) -> None:
     me = minted_identity(mint_test_token, "summary-sources")
     vector = [1.0] + [0.0] * 3071
     states = ["active", "conflicted", "rejected", "proposed", "superseded", "tombstoned"]
     for status in [*states, "rewritten", "high", "expired", "past", "standalone", "missing"]:
-        fields: dict[str, Any] = {"version": 100, "session_id": status}
+        fields: dict[str, Any] = {"version": 100, "session_id": status, "value": json.dumps(status)}
         if status in states:
             fields["status"] = status
         if status == "tombstoned":
             fields["tombstoned_at"] = naive_utc_now()
         if status == "rewritten":
             fields["version"] = 300
+            fields["value"] = json.dumps("a replacement fact")
         if status == "high":
             fields["sensitivity"] = "high"
         if status in ("past", "expired"):
@@ -115,7 +127,8 @@ async def test_session_summaries_inherit_known_source_state_and_version(
             "user_id": "reader",
             "session_id": status,
             "version": 200,
-            "summary_text": status,
+            "summary_text": render_summary([status]),
+            "key_facts": [status],
             "summary_embedding": vector,
             "embedding_model": "fixture-model",
             "embedding_dim": len(vector),
@@ -140,7 +153,7 @@ async def test_session_summaries_inherit_known_source_state_and_version(
         )
     finally:
         await ch.disconnect()
-    assert {h.content_excerpt for h in hits} == {"active", "conflicted", "standalone"}
+    assert {h.content_excerpt for h in hits} == {"active", "conflicted"}
 
 
 async def test_clear_keeps_a_complete_tombstone_in_version_history(
@@ -203,6 +216,92 @@ async def test_clear_keeps_a_complete_tombstone_in_version_history(
     assert {row[0] for row in live} == {"locked", "outside"}
 
 
+async def test_clear_tombstones_every_value_type(
+    control_plane_url: str, mint_test_token: Any, ch_client: Any
+) -> None:
+    """Fails when the clear builds its tombstones from a row whose `value_json` is the
+    client's dict: the insert refuses the dict's text with a 500, and the namespace's
+    next write waits out the fences the failed insert left."""
+    me = minted_identity(mint_test_token, "clear-values")
+    me["token"] = mint_test_token(org=me["org"], namespaces=["*"], roles=["admin"])
+    scope = {"org": me["org"], "namespace": me["namespace"], "agent": "clearer"}
+    values: dict[str, Any] = {
+        "object": {"v": 1},
+        "nested": {"service": {"owners": ["ada", {"team": "storage", "on_call": True}]}},
+        "members": {"whole": 1.0, "none": None, "empty": {}, "kept": "x"},
+        "array": ["first", 2, {"third": 3}],
+        "string": "the deploy window opens on tuesday",
+    }
+    query = (
+        f"SELECT {', '.join(MEMORY_PERSISTED_COLS)} FROM loom.memory_versions FINAL "
+        "WHERE org = {org:String} AND namespace = {namespace:String} "
+        "AND memory_key = {key:String} ORDER BY version"
+    )
+    async with httpx.AsyncClient(
+        base_url=control_plane_url,
+        headers={"Authorization": f"Bearer {me['token']}"},
+        timeout=30,
+    ) as client:
+
+        async def call(op: str, **body: Any) -> dict[str, Any]:
+            response = await past_rate_limit(
+                lambda: client.post(f"/v1/{op}", json={**scope, **body})
+            )
+            assert response.status_code == 200, response.text
+            answer: dict[str, Any] = response.json()
+            return answer
+
+        for key, value in values.items():
+            await call("memory.set", memory_key=key, value=value)
+        cleared = await call("memory.clear", confirm_subject="clearer")
+        assert cleared["rows_affected"]["loom.memory"] == len(values), cleared
+        for key in values:
+            assert (await call("memory.get", memory_key=key))["found"] is False, key
+            original, tombstone = ch_client.query(
+                query, parameters={**me, "key": key}
+            ).named_results()
+            assert original["tombstoned_at"] is None and tombstone["tombstoned_at"] is not None
+            assert tombstone["version"] > original["version"]
+            changed = {"version", "tombstoned_at"}
+            assert {k: v for k, v in tombstone.items() if k not in changed} == {
+                k: v for k, v in original.items() if k not in changed
+            }, key
+        history = (await call("memory.history", memory_key="object"))["rows"]
+        assert [row["tombstoned_at"] is not None for row in history] == [True, False], history
+        assert history[1]["value"] == {"v": 1}
+        # A clear that failed at its insert left its fences to expire, and this write
+        # waited on them past the client's timeout.
+        assert (await call("memory.set", memory_key="after", value="written after"))["version"]
+
+
+async def test_a_version_row_read_to_be_written_again_carries_its_object_as_json_text(
+    mint_test_token: Any, ch_client: Any
+) -> None:
+    """Fails when `fetch_version_rows` hands back `value_json` as the client's dict: the
+    row a rollback or a delete's recovery writes again carries the dict's text, which the
+    insert refuses."""
+    me = minted_identity(mint_test_token, "version-object")
+    stored = json.dumps({"v": 1, "service": {"owners": ["ada", {"on_call": True}]}})
+    _memory(ch_client, me, "object", version=100, value=stored, value_json=stored)
+    ch = CHClient()
+    await ch.connect()
+    try:
+        rows = await fetch_version_rows(me["org"], me["namespace"], [("object", 100)], ch=ch)
+    finally:
+        await ch.disconnect()
+    assert len(rows) == 1
+    again = build_memory_version_row(rows[0], version=200)
+    assert again["value"] == stored
+    assert json.loads(again["value_json"]) == json.loads(stored)
+    ch_client.insert("loom.memory", [list(again.values())], column_names=list(again))
+    head = ch_client.query(
+        "SELECT version, value, value_json FROM loom.memory FINAL WHERE org = {org:String} "
+        "AND namespace = {namespace:String} AND memory_key = 'object'",
+        parameters=me,
+    ).result_rows
+    assert head == [(200, stored, json.loads(stored))]
+
+
 @pytest.mark.parametrize("when", ["before", "after"])
 async def test_clear_yields_to_a_write_above_its_cutoff(
     mint_test_token: Any, ch_client: Any, monkeypatch: Any, when: str
@@ -234,11 +333,11 @@ async def test_clear_yields_to_a_write_above_its_cutoff(
 
     async def advance(sql: str, params: Any = None) -> list[dict[str, Any]]:
         nonlocal advanced
-        if "SELECT * FROM loom.memory FINAL" in sql and not advanced and when == "before":
+        if "LIMIT {clear_limit:UInt32}" in sql and not advanced and when == "before":
             advanced = True
             write_new_value(params["clear_version"] + 100)
         rows = await read(sql, params=params)
-        if "SELECT * FROM loom.memory FINAL" in sql and rows and not advanced and when == "after":
+        if "LIMIT {clear_limit:UInt32}" in sql and rows and not advanced and when == "after":
             advanced = True
             write_new_value(next_version())
         return rows
@@ -415,7 +514,7 @@ async def test_a_lock_that_overtakes_clear_keeps_its_old_vector(
     async def lock_after_read(sql: str, params: Any = None) -> list[dict[str, Any]]:
         nonlocal locked
         rows = await read(sql, params=params)
-        if "SELECT * FROM loom.memory FINAL" in sql and rows and not locked:
+        if "LIMIT {clear_limit:UInt32}" in sql and rows and not locked:
             locked = True
             _memory(
                 ch_client,
@@ -444,7 +543,7 @@ async def test_a_lock_that_overtakes_clear_keeps_its_old_vector(
 
 
 async def test_nearest_stale_summary_does_not_hide_the_next_valid_digest(
-    mint_test_token: Any, ch_client: Any
+    mint_test_token: Any, ch_client: Any, connected_blacklist_policy
 ) -> None:
     me = minted_identity(mint_test_token, "summary-next")
     query = [1.0] + [0.0] * 3071
@@ -452,7 +551,15 @@ async def test_nearest_stale_summary_does_not_hide_the_next_valid_digest(
         ("stale", "rejected", query),
         ("fresh", "active", [0.7, 0.2] + [0.0] * 3070),
     ):
-        _memory(ch_client, me, "source", session_id=session, status=status, version=100)
+        _memory(
+            ch_client,
+            me,
+            "source",
+            session_id=session,
+            status=status,
+            version=100,
+            value=json.dumps(session),
+        )
         row = {
             "org": me["org"],
             "namespace": me["namespace"],
@@ -460,7 +567,8 @@ async def test_nearest_stale_summary_does_not_hide_the_next_valid_digest(
             "user_id": "reader",
             "session_id": session,
             "version": 200,
-            "summary_text": session,
+            "summary_text": render_summary([session]),
+            "key_facts": [session],
             "summary_embedding": vector,
             "embedding_dim": 3072,
             "embedding_model": "fixture-model",

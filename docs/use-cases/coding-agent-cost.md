@@ -1,20 +1,31 @@
-# Lower model cost for coding agents
+---
+title: "ClickHouse Loom: coding-agent model cost"
+description: On Loom's own runs, Claude Code's session model bill was 6% to 21% lower with the plugin and code index. That bill excludes Loom's model calls.
+seo:
+  title: "ClickHouse Loom: coding-agent model cost"
+---
 
-With the Loom plugin and code index, Claude Code answered questions about the ClickHouse
-codebase at 6% to 21% lower model cost than without it on all three measured question
-sets. The savings were 20% on 24 answer-graded questions (answer quality 0.84 against
-0.78), 21% on 36 conceptual questions and 6% on 24 multi-hop questions, where tracing a bug
-to its fix on a release branch cost the same both ways.
+# ClickHouse Loom: model cost for coding agents
+
+ClickHouse Loom is worth measuring when coding agents keep paying to rediscover the same repository.
+
+## Short answer
+
+On Loom's own runs, Claude Code answered three sets of ClickHouse code questions at 6% to 21% lower session model cost with the plugin and the code index, and judged quality was not lower. The cost is the Claude Code session's whole model bill. It excludes Loom's server-side model calls, hosting and indexing, so the result does not establish lower total cost. A question also takes longer on the clock. [With and without Loom](../benchmarks/results.md#with-and-without-loom).
 
 ## What was measured
 
+The savings were 20% on 24 answer-graded questions (judged score 0.84 with Loom against
+0.78 without), 21% on 36 conceptual questions (right file 96.4% against 91.4%) and 6% on 24
+multi-hop questions (judged score 0.76 against 0.72), where tracing a bug to its fix on a
+release branch cost the same both ways.
+
 Both arms ran Claude Code (`claude-sonnet-5`) on the same checkout: one plain session, one
-with the Loom plugin and the `coding` toolset. Cost is the whole session's model bill and
-excludes Loom's own server-side model calls, hosting and indexing. The comparison measures
-the plugin as a whole; it does not separate the code index from memory. Results are
-specific to the tested workloads. With Loom a question takes longer on the clock: the
-plugin's per-prompt search and the MCP round trips add latency. How per-question cost is
-compared against run-to-run noise is on the results page.
+with the Loom plugin and the `coding` toolset. The comparison measures the plugin as a
+whole; it does not separate the code index from memory. Results are specific to the tested
+workloads. With Loom a question takes longer on the clock: the plugin's per-prompt search
+and the MCP round trips add latency. How per-question cost is compared against run-to-run
+noise is on the results page.
 [With and without Loom](../benchmarks/results.md#with-and-without-loom) has every set, the
 protocol and the artifacts, and [evaluate Loom](../getting-started/evaluate.md) shows how
 to measure it on your own repository.
@@ -60,7 +71,7 @@ For each task record:
   hosting are allocated across tasks. Count each charge once.
 - **Elapsed time.** Report time to an accepted answer as well as model cost.
 
-The [usage summary](../features/observability/cost-and-usage.md#the-coding-agents-own-spend)
+The [per-session usage summary](../features/observability/cost-and-usage.md#track-token-usage-and-cost-by-session)
 reports model token classes, cost and unpriced turns. Unpriced usage is unknown, not
 free. Preserve missing prices and missing task outcomes rather than count them as zero.
 The [evaluation guide](../getting-started/evaluate.md) describes the paired setup.
@@ -80,21 +91,21 @@ For an indexed repository on the `coding` toolset, ask the agent to call
 {
   "namespace": "<indexed namespace>",
   "query": "where are request quotas enforced?",
-  "top_k": 3,
-  "bodies": "none",
-  "token_budget": 1200
+  "top_k": 3
 }
 ```
 
-`bodies: "none"` withholds code bodies. Choose a hit by its path, span and tier, when
-present. If its `next` is `code.symbol name=...`, pass that name to `loom_code_symbol`
-in the same namespace with `include_body: true` to request source. A name can resolve
-to several definitions, so check their paths and tiers before using one.
+The reply lists places, not code bodies: each has a path, a span, the definition's
+name and kind, a `reason` and up to two matching lines
+([the place shape](../features/code-index/operations.md#search-replies-over-mcp)).
+Choose a place by its path, span and matching lines, then pass its `symbol` or
+`path:start_line` to `loom_code_symbol` in the same namespace with `include_body: true`
+to request source. A name can resolve to several definitions, so check their paths
+before using one.
 
-Read `elided`, `granularity` and `next`: a card or class skeleton is not the complete
-implementation. Follow the [definition and revision check](code-intelligence.md#a-coding-agent-that-reads-the-definition-it-needs)
+A matching line is not the complete implementation. Follow the [definition and revision check](code-intelligence.md#a-coding-agent-that-reads-the-definition-it-needs)
 before relying on the source; missing bodies or freshness metadata need a local read.
-The budget estimates the code answer's size, not the model's whole context or bill.
+The places fit a budget that estimates their size, not the model's whole context or bill.
 Measure cost and task quality for the complete workflow on your own repository.
 
 Loom also records what it spends on embedding and LLM calls per operation.

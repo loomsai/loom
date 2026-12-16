@@ -20,13 +20,16 @@ from server.memory.domain import okf_bundle as okf
 from server.memory.domain import okf_lint
 from server.memory.domain.edge_relations import canonical_edge
 from server.memory.domain.graph_quality import canonical_entities
+from tests.unit.cli_notes import NOTED, okf_client_over, run_notes_of
 
 _NOW = datetime(2026, 9, 1, tzinfo=UTC)
 _CLOCK = datetime(2026, 9, 1, 12)  # what the expiry tests pin `_now` to
 # An unsigned token the CLI reads claims from; _ACTOR is the actor these claims give.
 _TOKEN = (
     "e30."
-    + base64.urlsafe_b64encode(json.dumps({"sub": "okf-sync", "sa": True}).encode())
+    + base64.urlsafe_b64encode(
+        json.dumps({"sub": "okf-sync", "sa": True, "org": "token-org"}).encode()
+    )
     .decode()
     .rstrip("=")
     + ".x"
@@ -221,6 +224,13 @@ def _project(row: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in row.items() if k == "memory_key" or k in body["fields"]}
 
 
+@pytest.fixture(autouse=True)
+def _own_home(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> None:
+    """A `--token` with no `--server-url` goes to the server a `loom login` session
+    names: a home of the test's own holds none."""
+    monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
+
+
 @pytest.fixture
 def loom(monkeypatch: pytest.MonkeyPatch) -> _FakeLoom:
     fake = _FakeLoom()
@@ -240,15 +250,34 @@ def _export(out: Path, *flags: str) -> dict[str, Any]:
     return okf_lint.generation_pointer(okf_lint.read_bundle(out))
 
 
-def _run(root: Path, *flags: str, agent: str | None = "okf-sync", namespace: str = "dst") -> int:
+def _run(
+    root: Path,
+    *flags: str,
+    agent: str | None = "okf-sync",
+    namespace: str = "dst",
+    org: str | None = "acme",
+) -> int:
     parser = argparse.ArgumentParser()
     cli_okf.register_okf_cli(parser.add_subparsers())
     args = parser.parse_args(
-        ["import-okf", str(root), "--token", _TOKEN, "--org", "acme", "--namespace", namespace]
+        ["import-okf", str(root), "--token", _TOKEN, "--namespace", namespace]
+        + (["--org", org] if org is not None else [])
         + (["--agent", agent] if agent is not None else [])
         + list(flags)
     )
     return int(args.func(args))
+
+
+@pytest.mark.parametrize("flags", [(), ("--dry-run",)])
+def test_import_routes_by_token_org_and_prints_only_the_namespace(
+    tmp_path: Path, loom: _FakeLoom, capsys: pytest.CaptureFixture[str], flags: tuple[str, ...]
+) -> None:
+    root = _bundle(tmp_path, [_entry("a")])
+    assert _run(root, *flags, org=None) == 0
+    assert loom.calls and {body["org"] for _, body in loom.calls} == {"token-org"}
+    output = capsys.readouterr()
+    assert "namespace dst" in output.out
+    assert "token-org" not in output.out + output.err
 
 
 def test_a_second_import_of_the_same_bundle_writes_nothing(tmp_path: Path, loom: _FakeLoom):
@@ -619,6 +648,38 @@ def test_a_concept_merged_into_another_key_is_counted_apart(
     assert "0 written, 0 unchanged, 0 failed, 1 merged into another key" in capsys.readouterr().out
 
 
+def test_a_concept_stored_as_a_proposal_is_counted_apart_and_named(
+    tmp_path: Path,
+    loom: _FakeLoom,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Fails when a write the namespace's review rule stored as a proposal counts as
+    written, when its key is not named, when the summary is not the last line, or when
+    the run exits 1: the server took the write, and nobody is served it yet."""
+    from server.memory.domain.review_policy import SET_ADVISORY
+
+    serve = loom.post
+
+    async def reviewed(op: str, body: dict[str, Any]) -> dict[str, Any]:
+        answer = await serve(op, body)
+        if op == "memory.set" and body["memory_key"] != "b":
+            return {**answer, "status": "proposed", "advisories": [SET_ADVISORY]}
+        return answer
+
+    monkeypatch.setattr(loom, "post", reviewed)
+    assert _run(_bundle(tmp_path / "b", [_entry("a"), _entry("b"), _entry("c")])) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[-4:-1] == [
+        "2 writes are stored as proposals and are served after an admin accepts them "
+        "(loom proposals list --namespace dst --org acme):",
+        "  a",
+        "  c",
+    ]
+    summary = "3 rows from the bundle into acme/dst: 1 written, 2 stored as proposals, "
+    assert out[-1].startswith(summary + "0 unchanged, 0 failed (")
+
+
 def test_prune_refuses_an_export_into_a_reused_directory(tmp_path: Path, loom: _FakeLoom):
     root = _bundle(tmp_path / "b", [_entry("a"), _entry("gone")])
     _bundle(root, [_entry("a")])  # the file of `gone` stays behind
@@ -807,16 +868,19 @@ def _failing(loom: _FakeLoom, monkeypatch: pytest.MonkeyPatch, failing_op: str) 
     monkeypatch.setattr(loom, "post", post)
 
 
+@pytest.mark.parametrize(("org", "target"), [("acme", "acme/dst"), (None, "namespace dst")])
 def test_a_target_that_cannot_be_read_exits_1_before_any_write(
     tmp_path: Path,
     loom: _FakeLoom,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    org: str | None,
+    target: str,
 ) -> None:
     _failing(loom, monkeypatch, "memory.list")
-    assert _run(_bundle(tmp_path / "b", [_entry("a")])) == 1
+    assert _run(_bundle(tmp_path / "b", [_entry("a")]), org=org) == 1
     assert loom.writes() == []
-    assert "cannot read acme/dst" in capsys.readouterr().err
+    assert capsys.readouterr().err == f"cannot read {target}: memory.list → 503\n"
 
 
 @pytest.mark.parametrize("failing_op", ["memory.set", "memory.link", "memory.delete_version"])
@@ -1056,3 +1120,21 @@ def test_a_namespace_whose_last_exportable_row_turned_high_is_not_pruned(
     assert _run(tmp_path / "2" / "b", "--prune") == 2
     assert "the bundle has no concepts" in capsys.readouterr().err
     assert ("okf-sync", "-", "a") in loom.rows
+
+
+def test_an_import_ends_with_the_notes_of_its_answers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fails when an import whose answers name a field the server did not apply and a part
+    it could not read ends with its counts alone, counts a call twice or not at all (each
+    answer the server gave is one call), or when the notes change standard output or the
+    exit code."""
+    edge = {"from_key": "a", "to_key": "b", "relation": "supports", "author": "x"}
+    root = _bundle(tmp_path / "b", [_entry("a"), _entry("b")], edges=[edge])
+    printed = []
+    for keys in ({}, NOTED):
+        answered = okf_client_over(monkeypatch, _FakeLoom(), keys)
+        assert _run(root, "--server-url", "http://loom") == 0
+        printed.append(capsys.readouterr())
+    assert printed[0].err == "" and printed[1].out == printed[0].out
+    assert len(answered) >= 2 and printed[1].err == run_notes_of(answered)

@@ -1,6 +1,7 @@
 """Delete the KeeperMap keys a process died holding (`server.core.leases.DEAD_KEYS`):
-leases and claims an hour past their expiry, and graph projection slots a day old.
-Leader-only like every worker."""
+leases and claims an hour past their expiry, and graph projection slots a day old; in
+Postgres mode also the `loom.leases` rows an hour past theirs. Leader-only like every
+worker."""
 
 from __future__ import annotations
 

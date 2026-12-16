@@ -103,7 +103,7 @@ async def _plans(
         try:
             # chunking can parse again (a host file's shell, a TLA+ spec): off the event loop
             chunks, prefixes, _facets = await asyncio.to_thread(
-                _chunks_for, pf, path, sources[path], max_chars, (org, ns), got[1]
+                _chunks_for, pf, path, sources[path], max_chars, None, got[1]
             )
         except Exception:  # noqa: BLE001 — the file's own ingest records the error
             continue
@@ -166,8 +166,12 @@ async def _describe_call(llm: Any, prompt: tuple[str, str, int]) -> str:
     """The description call the file would make (`ingest.describe_prompt`)."""
     from server.code.app.index.describe import describe_line
 
+    if getattr(llm, "provider", None) == "fake":
+        return ""
     system, user, max_tokens = prompt
     res = await llm.complete(system, user, max_tokens=max_tokens)
+    if getattr(res, "provider", None) == "fake":
+        return ""
     return describe_line(system, res.text)
 
 

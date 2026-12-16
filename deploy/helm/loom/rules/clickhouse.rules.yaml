@@ -1,0 +1,35 @@
+# A process's ClickHouse slot gate, and the cell's pool of search scan slots. Each process
+# exports its own gauges (by instance); the pool's held rows are summed over them.
+groups:
+  - name: loom-clickhouse
+    rules:
+      - alert: LoomClickHousePoolSaturated
+        expr: |
+          max by (instance) (loom_ch_pool_waiters_ratio{job="__JOB__"}) > 0
+          and
+          max by (instance) (increase(loom_ch_pool_overloaded_total_ratio{job="__JOB__"}[10m])) > 0
+        for: 10m
+        labels:
+          severity: high
+          job: __JOB__
+        annotations:
+          summary: "{{ $labels.instance }} has statements waiting for a ClickHouse slot and refuses some with OVERLOADED"
+          description: "The process's ClickHouse pool has had waiters for 10 minutes and refused statements with 503 OVERLOADED: it runs out of connections."
+          runbook_url: __RUNBOOK_URL__#loomclickhousepoolsaturated
+      # Under the Postgres authority: the orgs above their own scan slots hold most of the
+      # cell's pool, so their searches soon wait for a slot or answer 429. The pool size is
+      # the same on every process, so the rule takes its max.
+      - alert: LoomSearchScanPoolHeld
+        expr: |
+          sum(loom_search_pool_slots_held_ratio{job="__JOB__"})
+            >= 0.8 * max(loom_search_pool_slots_ratio{job="__JOB__"})
+          and
+          max(loom_search_pool_slots_ratio{job="__JOB__"}) > 0
+        for: 5m
+        labels:
+          severity: warning
+          job: __JOB__
+        annotations:
+          summary: "80% of the cell's pool of search scan slots is held"
+          description: "Orgs searching past their own scan slots have held at least 80% of the cell's pool for 5 minutes: one more such org's searches wait for a slot or answer 429 RATE_LIMITED."
+          runbook_url: __RUNBOOK_URL__#loomsearchscanpoolheld

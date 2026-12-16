@@ -1,4 +1,4 @@
-"""A user erasure tombstones the shared embeddings of the namespaces its shared rows
+"""A user erasure deletes the shared embeddings of the namespaces its shared rows
 live in, run as real SQL on clickhouse-local: another namespace's shared row of the
 same key, promoted from someone else, keeps its embedding."""
 
@@ -47,13 +47,10 @@ async def test_a_shared_row_of_the_same_key_in_another_namespace_keeps_its_embed
         _embedding("team-a"),
         _embedding("team-b"),
     )
-    n = await memory_steps.tombstone_shared_embeddings_by_user("acme", "alice", ch=ch)
-    rows = await ch.query_all(
-        "SELECT namespace, tombstoned_at IS NOT NULL AS gone"
-        " FROM loom.memory_embeddings FINAL ORDER BY namespace"
-    )
+    n = await memory_steps.delete_shared_embeddings_by_user("acme", "alice", ch=ch)
+    rows = await ch.query_all("SELECT namespace FROM loom.memory_embeddings ORDER BY namespace")
     assert n == 1
-    assert [(r["namespace"], r["gone"]) for r in rows] == [("team-a", 1), ("team-b", 0)]
+    assert [r["namespace"] for r in rows] == ["team-b"]
 
 
 def _promoted(namespace: str, key: str, source: str) -> str:
@@ -83,18 +80,12 @@ async def test_a_copy_promoted_from_a_summary_of_the_users_memory_goes(tmp_path:
         ddl("shared"),
         ddl("memory"),
         ddl("memory_versions"),
+        *EMBEDDINGS,
         summary,
         _promoted("ns", "copy-mine", "ns/a/-/-/topic/diets"),
         _promoted("ns", "copy-other", "ns/b/-/-/topic/diets"),
         _promoted("ns", "copy-session", "ns/a/-/run/7/topic"),
     )
-    assert await memory_steps.tombstone_shared_by_user("acme", "alice", ch=ch) == 2
-    rows = await ch.query_all(
-        "SELECT memory_key, tombstoned_at IS NOT NULL AS gone FROM loom.shared FINAL"
-        " ORDER BY memory_key"
-    )
-    assert [(r["memory_key"], r["gone"]) for r in rows] == [
-        ("copy-mine", 1),
-        ("copy-other", 0),
-        ("copy-session", 1),
-    ]
+    assert await memory_steps.delete_shared_by_user("acme", "alice", ch=ch) == 2
+    rows = await ch.query_all("SELECT memory_key FROM loom.shared ORDER BY memory_key")
+    assert [r["memory_key"] for r in rows] == ["copy-other"]

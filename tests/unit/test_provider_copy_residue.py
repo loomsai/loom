@@ -67,3 +67,30 @@ async def test_a_code_answer_copy_counts_the_answers_that_quoted_the_namespace()
         "OR memory_namespace IN {namespaces:Array(String)})"
     )
     assert params == {"org": "o", "namespaces": ["decisions"]}
+
+
+@pytest.mark.asyncio
+async def test_session_scope_counts_only_session_copies():
+    """A copy of a session table counts the session's rows by (org, namespace, thread);
+    a copy of any other table holds no turn and is not counted."""
+    job = uuid4().hex
+    session = f"_provider_rebuild_{job}_conversation_embeddings_source"
+    chunks = f"_provider_rebuild_{job}_chunks_source"
+    ch = SimpleNamespace(
+        query_all=AsyncMock(
+            return_value=[
+                {"table": session, "columns": ["org", "namespace", "thread_id", "embedding"]},
+                {"table": chunks, "columns": ["org", "namespace", "embedding"]},
+            ]
+        ),
+        query_one=AsyncMock(return_value={"n": 3}),
+    )
+    scope = '{"namespace": "team", "session_id": "s1"}'
+    assert await copy_residue("o", "session", scope, ch=ch) == {f"loom.{session}": 3}
+    sql, params = ch.query_one.call_args.args
+    assert sql == (
+        f"SELECT count() AS n FROM loom.`{session}` WHERE org = {{org:String}} AND "
+        "namespace = {ns:String} AND thread_id = {sid:String}"
+    )
+    assert params == {"org": "o", "ns": "team", "sid": "s1"}
+    assert ch.query_one.call_count == 1

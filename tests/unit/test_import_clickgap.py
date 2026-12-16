@@ -312,6 +312,54 @@ def test_rerun_keeps_loom_side_columns_of_an_imported_lesson(
     assert row["content_sha256"] == fresh["content_sha256"]
 
 
+def _rerun_over_rejected(
+    monkeypatch: pytest.MonkeyPatch, stored_text: str, *, hashed: bool = True
+) -> dict:
+    """The version a re-run writes for lesson 7 over a rejected row that holds
+    `stored_text`, under its hash or under none, with a reason that quotes it."""
+    from server.core.hashing import sha256_value
+    from server.memory.store import MemoryRow
+
+    (fresh,), _ = _map_lesson(monkeypatch, {})
+    prior = MemoryRow.from_snapshot(
+        fresh,
+        version=1,
+        value=json.dumps(stored_text),
+        content_sha256=sha256_value(stored_text) if hashed else "",
+        status="rejected",
+        rejection_reason=f"wrong: {stored_text}",
+    )
+    key = ("o", "n", "clickgap", "-", fresh["session_id"], "lesson_7")
+    (row,), _ = _map_lesson(monkeypatch, {key: prior})
+    assert row["value"] == fresh["value"] and row["content_sha256"] == fresh["content_sha256"]
+    return row
+
+
+@pytest.mark.parametrize(
+    ("stored_text", "hashed"),
+    [("never run OPTIMIZE without EXPLAIN", True), (_LESSON["text"], False)],
+    ids=["other-text", "no-stored-hash"],
+)
+def test_rerun_with_other_text_over_a_rejected_lesson_stores_no_reason(
+    monkeypatch: pytest.MonkeyPatch, stored_text: str, hashed: bool
+) -> None:
+    """Fails when a re-run carries a rejection's reason onto text the reason
+    was not given for: the lesson stays rejected and its new version stores no
+    reason. A stored row with no hash counts as other text."""
+    row = _rerun_over_rejected(monkeypatch, stored_text, hashed=hashed)
+    assert (row["status"], row["rejection_reason"]) == ("rejected", "")
+
+
+def test_rerun_with_the_same_text_over_a_rejected_lesson_keeps_the_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a re-run over the text that was rejected drops the reason
+    given for it."""
+    text = str(_LESSON["text"])
+    row = _rerun_over_rejected(monkeypatch, text)
+    assert (row["status"], row["rejection_reason"]) == ("rejected", f"wrong: {text}")
+
+
 def test_first_import_row_is_a_full_version_row(monkeypatch: pytest.MonkeyPatch) -> None:
     """A new lesson's row carries every persisted column, so the checked
     insert funnel accepts it; the export's own columns are kept."""
@@ -321,3 +369,173 @@ def test_first_import_row_is_a_full_version_row(monkeypatch: pytest.MonkeyPatch)
     check_memory_rows([row])
     assert row["duplicate_of"] == "" and row["lock_mode"] == "" and row["valid_to"] is None
     assert row["value"] == json.dumps(_LESSON["text"]) and row["version"] == 2
+
+
+def test_the_imports_categories_take_the_lease_and_a_version_above_the_row_they_replace(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fails when a category row is inserted outside the claim on its name, or with the
+    run's version where a live row of the name is stamped above it."""
+    import asyncio
+    from collections.abc import AsyncIterator
+    from contextlib import asynccontextmanager
+    from datetime import datetime
+    from typing import Any
+
+    from server.cli.import_clickgap import _clickgap_write_categories, _ClickgapWrite
+    from server.identity.app import namespace_catalog as catalog
+
+    heads = {"billing": 5_000, "ops": 0}
+    held: list[str] = []
+    written: list[tuple[str, dict[str, Any]]] = []
+
+    @asynccontextmanager
+    async def _holding(name: str, **k: Any) -> AsyncIterator[bool]:
+        held.append(name)
+        yield True
+        held.remove(name)
+
+    class _CH:
+        async def query_one(self, sql: str, params: dict[str, Any]) -> dict[str, int]:
+            assert "max(version) + 1" in sql and "FROM loom.categories WHERE" in sql
+            assert (params["k0"], params["k1"]) == ("o", "n")
+            return {"v": max(1_000, heads[params["k2"]] + 1)}
+
+        async def insert(self, table: str, rows: list[dict[str, Any]]) -> None:
+            assert table == "loom.categories"
+            written.extend((",".join(held), r) for r in rows)
+
+    class _Embedder:
+        async def embed_many(self, texts: list[str]) -> list[list[float]]:
+            return [[0.1, 0.2] for _ in texts]
+
+    monkeypatch.setattr(catalog.leases, "holding", _holding)
+    w = _ClickgapWrite(
+        ch=_CH(),
+        org="o",
+        ns="n",
+        agent="clickgap",
+        batch_size=10,
+        embedder=_Embedder(),
+        live_model="fake",
+        now=datetime(2026, 1, 1),
+        run_version=2,
+        actor="process:cli:import-clickgap",
+    )
+    meta = {
+        "c1": {"name": "billing", "description": "invoices", "summary": ""},
+        "c2": {"name": "ops", "description": "runbooks", "summary": ""},
+    }
+    asyncio.run(_clickgap_write_categories(w, meta))
+    capsys.readouterr()
+
+    assert [(lease, r["name"], r["version"]) for lease, r in written] == [
+        ('namespace-category:["o", "n", "billing"]', "billing", 5_001),
+        ('namespace-category:["o", "n", "ops"]', "ops", 1_000),
+    ]
+    assert all(r["embedding"] == [0.1, 0.2] and r["embedding_dim"] == 2 for _, r in written)
+
+
+@pytest.mark.suite_gate
+def test_a_run_with_a_held_lesson_exits_1_with_the_count_and_writes_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fails when the importer writes any row, or embeds anything, in a run one of whose
+    lessons a required regression suite of the destination holds, when a run with no
+    held lesson is stopped too, or when the suites are read before the command connected
+    and verified its stores."""
+    import json
+    import sqlite3
+    from types import SimpleNamespace
+    from typing import Any
+
+    import server.core.ch as ch_mod
+    from server.cli import import_clickgap as cli
+    from server.core.hashing import sha256_value
+    from server.memory.domain.suite_gate import Check, SuiteAnswer
+    from server.memory.store import suite_gate
+
+    path = tmp_path / "memory.db"
+    sdb = sqlite3.connect(path)
+    cols = ", ".join(f"{c} TEXT" for c in _LESSON if c != "id")
+    sdb.execute(f"CREATE TABLE lessons (id INTEGER, {cols})")
+    sdb.execute("CREATE TABLE lesson_entities (lesson_id INTEGER, entity TEXT, entity_kind TEXT)")
+    sdb.execute(
+        "CREATE TABLE lesson_categories (id INTEGER, name TEXT, description TEXT, summary TEXT)"
+    )
+    sdb.execute("CREATE TABLE lesson_category_items (lesson_id INTEGER, category_id INTEGER)")
+    for lesson_id, text in ((7, _LESSON["text"]), (8, "never OPTIMIZE FINAL in a loop")):
+        row = {**_LESSON, "id": lesson_id, "text": text}
+        sdb.execute(
+            f"INSERT INTO lessons ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
+            list(row.values()),
+        )
+    sdb.commit()
+    sdb.close()
+
+    held_sha = sha256_value(json.loads(_clickgap_value_json(str(_LESSON["text"]), None)))
+    satisfied: set[str] = set()
+    asked: list[list[tuple[str, str]]] = []
+
+    async def _required(org: str, namespace: str, pairs: Any, _ch: Any) -> SuiteAnswer:
+        if not _ch.connected:  # what the client answers a statement before `connect()`
+            raise RuntimeError("ClickHouse client not connected; call connect() first")
+        asked.append(sorted(pairs))
+        state = "satisfied" if held_sha in satisfied else "missing"
+        return SuiteAnswer(
+            answered=frozenset((org, namespace, key, sha) for key, sha in pairs),
+            checks={
+                (org, namespace, key, sha): Check("lessons", 1, state)
+                for key, sha in pairs
+                if key == "lesson_7"
+            },
+        )
+
+    class _Reached(Exception):
+        """The run went on to its first write."""
+
+    async def _enroll(*_a: Any, **_k: Any) -> Any:
+        ch.connected = True  # the one place the command connects and verifies its stores
+        return SimpleNamespace(model_name="m")
+
+    async def _first_write(*_a: Any, **_k: Any) -> None:
+        raise _Reached
+
+    async def _no_heads(keys: Any, **_k: Any) -> dict[Any, Any]:
+        return {}
+
+    async def _disconnect(_ch: Any) -> None:
+        ch.connected = False
+
+    inserts: list[str] = []
+    ch = SimpleNamespace(connected=False, insert=lambda table, *_a, **_k: inserts.append(table))
+    monkeypatch.setattr(ch_mod, "get_client", lambda: ch)
+    monkeypatch.setattr("server.embedding.get_embedder", lambda: SimpleNamespace(model_name="m"))
+    monkeypatch.setattr("server.cli._ch.disconnect", _disconnect)
+    monkeypatch.setattr("server.memory.store.memory_rows_by_identity_keys", _no_heads)
+    monkeypatch.setattr(cli, "_clickgap_enroll", _enroll)
+    monkeypatch.setattr(cli, "_clickgap_write_categories", _first_write)
+    args = SimpleNamespace(
+        sqlite=str(path),
+        org="o",
+        namespace="n",
+        agent=None,
+        dry_run=False,
+        batch_size=10,
+        seed_recall_events=False,
+    )
+    before = suite_gate._reader
+    suite_gate.use_reader(_required)
+    try:
+        assert cli._cmd_import_clickgap(args) == 1
+        assert "holds 1 of 2 lessons; nothing was written" in capsys.readouterr().err
+        assert inserts == []
+        # One read for the whole run, asking for every lesson as the row it would write.
+        assert [[key for key, _ in pairs] for pairs in asked] == [["lesson_7", "lesson_8"]]
+        assert dict(asked[0])["lesson_7"] == held_sha
+        # With passing results for the held text the same run goes on to its writes.
+        satisfied.add(held_sha)
+        with pytest.raises(_Reached):
+            cli._cmd_import_clickgap(args)
+    finally:
+        suite_gate.use_reader(before)

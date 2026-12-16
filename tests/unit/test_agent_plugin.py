@@ -51,3 +51,10 @@ def test_the_entry_is_the_local_server_with_no_headers() -> None:
     entry = MCP["mcpServers"]["loom"]
     default = CURSOR["variables"]["properties"]["LOOM_MCP_URL"]["default"]
     assert entry == {"type": "streamable-http", "url": default}
+
+
+def test_the_descriptions_say_where_the_code_hook_installs() -> None:
+    gemini = json.loads((ROOT / "gemini-extension.json").read_text())
+    for manifest, client in ((MANIFEST, "copilot"), (gemini, "gemini")):
+        assert "hooks" not in manifest
+        assert f"installs with `loom install --client {client}`" in manifest["description"]

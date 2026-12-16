@@ -1,12 +1,37 @@
 <clickhouse>
-    <!-- Bound how long the server keeps statements and errors. A refused statement's
-         error can quote a metadata value it failed on, and erasure reaches neither log.
-         Changing a log's definition makes ClickHouse rename the existing table to
-         <table>_0 on the next start and keep it: drop that table to remove its rows. -->
+    <!-- Bound how long the server keeps statements and errors: a refused statement's
+         error can quote a metadata value it failed on, and erasure reaches neither
+         query_log nor text_log. The image keeps the other logs here with no TTL either,
+         and they grow while the server runs. text_log takes Information and above; the
+         log file keeps every level. A new TTL renames a log's table on the next start,
+         and the old table stays until dropped (docs/operations/deployment.md, "Log
+         retention"). -->
     <query_log>
         <ttl>event_date + INTERVAL 30 DAY DELETE</ttl>
     </query_log>
+    <query_views_log>
+        <ttl>event_date + INTERVAL 30 DAY DELETE</ttl>
+    </query_views_log>
+    <query_metric_log>
+        <ttl>event_date + INTERVAL 30 DAY DELETE</ttl>
+    </query_metric_log>
     <text_log>
+        <level>information</level>
         <ttl>event_date + INTERVAL 30 DAY DELETE</ttl>
     </text_log>
+    <trace_log>
+        <ttl>event_date + INTERVAL 30 DAY DELETE</ttl>
+    </trace_log>
+    <part_log>
+        <ttl>event_date + INTERVAL 30 DAY DELETE</ttl>
+    </part_log>
+    <metric_log>
+        <ttl>event_date + INTERVAL 30 DAY DELETE</ttl>
+    </metric_log>
+    <asynchronous_metric_log>
+        <ttl>event_date + INTERVAL 30 DAY DELETE</ttl>
+    </asynchronous_metric_log>
+    <error_log>
+        <ttl>event_date + INTERVAL 30 DAY DELETE</ttl>
+    </error_log>
 </clickhouse>

@@ -15,6 +15,8 @@ from pathlib import Path
 
 import pytest
 
+pytest_plugins = ("pytester",)
+
 SUITE = Path(__file__).resolve().parents[1] / "integration"
 CLIENT_FACTORY = "_resources.py"
 _DRIVER_CONSTRUCTORS = {"get_client", "get_async_client"}
@@ -114,13 +116,44 @@ def test_the_gate_catches_each_implicit_target(tmp_path: Path) -> None:
     ], found
 
 
+def test_cell_stores_without_a_router_skips_before_the_clickhouse_pair_is_created(
+    pytester, monkeypatch
+):
+    from server.core.schema import migrate
+    from tests.integration import test_cell_attach as attach
+
+    for name in ("LOOM_PG_DSN", "LOOM_CH_HOST"):
+        monkeypatch.setenv(name, "owned-test-target")
+    monkeypatch.delenv("LOOM_ROUTER_PG_DSN", raising=False)
+    reached = []
+
+    def admin(**kwargs):
+        reached.append("ClickHouse")
+        raise AssertionError("the pair was created")
+
+    monkeypatch.setattr(attach, "ch_client_from_env", admin)
+    monkeypatch.setattr(migrate, "main", lambda args: reached.append("migration"))
+    pytester.makepyfile(
+        "from tests.integration.test_cell_attach import (\n"
+        "    cell_clickhouse_databases, cell_stores, genuine_cell_processes, router_dsn\n"
+        ")\n"
+        "async def test_uses_the_stores(cell_stores):\n"
+        "    raise AssertionError('cell_stores was set up')\n"
+    )
+    result = pytester.runpytest_inprocess(
+        "-p", "no:randomly", "-p", "no:cacheprovider", "-o", "asyncio_mode=auto"
+    )
+    result.assert_outcomes(skipped=1)
+    assert reached == []
+
+
 @pytest.mark.parametrize("fault", ["none", "second_create", "migration", "first_drop"])
 def test_cell_attach_owns_only_its_created_clickhouse_databases(monkeypatch, fault):
     from server.core.schema import migrate
     from server.settings import settings
     from tests.integration import test_cell_attach as attach
 
-    for name in ("LOOM_PG_DSN", "LOOM_ROUTER_PG_DSN", "LOOM_CH_HOST"):
+    for name in ("LOOM_PG_DSN", "LOOM_CH_HOST"):
         monkeypatch.setenv(name, "owned-test-target")
     initial = settings.ch_database, settings.ch_telemetry_database
     created, dropped, connections, migrations = [], [], [], []

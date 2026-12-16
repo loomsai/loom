@@ -2,7 +2,7 @@
 # Prints `true` when every image already carries the version's tag on ghcr.io,
 # `false` when none does, and fails when only some do (a docker-tag that stopped
 # halfway: re-run the failed jobs of the run that tagged, which tag the same build).
-# A run on a tag whose images are out (the registry dispatch, a later dispatch)
+# A run on a tag whose images are out (a recovery dispatch, a second push)
 # then builds and tags none: an uncached rebuild would move the version's tags
 # onto other bytes.
 #

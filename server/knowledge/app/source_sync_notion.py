@@ -36,7 +36,7 @@ from typing import Any
 
 from server.clients import notion
 from server.clients._checked_access import Credential
-from server.core.errors import ValidationError
+from server.core.errors import ChecksRequiredError, ValidationError
 from server.core.hashing import sha256_text
 from server.knowledge.app import source_sync as sync
 from server.knowledge.app import sources as source_ops
@@ -516,6 +516,8 @@ async def _write(
         written = await sync.write_document(
             t.src, f, uri, content, ingested_format="blocks", extra_metadata=metadata
         )
+    except ChecksRequiredError as e:
+        return sync.hold_for_checks(f, t.result, e)
     except ValidationError as e:
         # The write refuses this page whatever the pass: it will not go through.
         code = e.to_detail().get("code") or "invalid"

@@ -1,17 +1,23 @@
 """Changing a live setting and reading back its changes: what `/v1/admin/settings.*`
 and `loom settings` share. Every change writes one `setting.changed` audit row,
 deployment-wide (org and namespace `-`), with the value before and after and where the
-value before came from."""
+value before came from. A stored and audited change then answers its warnings: what the
+new value means for sources already there (`copy_bounds.advise`)."""
 
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 
 from server.core import settings_overrides
+from server.core.error_summary import error_summary
+from server.core.logging_config import log_value
 from server.core.repo_base import _CHClient
 from server.insights.store import admin as admin_repo
 from server.observability import audit
+
+log = logging.getLogger(__name__)
 
 EVENT = "setting.changed"
 
@@ -24,8 +30,13 @@ async def change(
     expected: Any = settings_overrides.NOT_GIVEN,
     actor: str,
     ch: _CHClient | None = None,
-) -> dict[str, Any] | None:
-    """`settings_overrides.change`, audited; returns the setting's row after."""
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """`settings_overrides.change`, audited; returns the setting's row after and the
+    warnings of the change. A warning never refuses or fails a change: the advice runs
+    after the value is stored and audited, and advice that cannot be computed is the
+    warning `advice_unavailable`."""
+    from server.knowledge.app import copy_bounds
+
     before, row = await settings_overrides.change(
         name, value, clear=clear, expected=expected, ch=ch
     )
@@ -45,7 +56,12 @@ async def change(
             "cleared": clear,
         },
     )
-    return row
+    try:
+        warnings = await copy_bounds.advise(name, before=before, after=row, ch=ch)
+    except Exception as e:  # noqa: BLE001 — a stored change must not fail on its advice
+        log.warning("settings: no advice on %s: %s", log_value(name), error_summary(e))
+        warnings = [{"code": "advice_unavailable", "setting": name}]
+    return row, warnings
 
 
 async def history(

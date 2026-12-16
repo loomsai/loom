@@ -6,8 +6,6 @@
 [gaps]
 "ch:code_scip_parts" = { owner = "code", reason = "No test names this object; only schema-check pins its DDL." }
 "ch:code_unit_signal" = { owner = "code", reason = "No test names this object; only schema-check pins its DDL." }
-"ch:oauth_claims" = { owner = "platform", reason = "No code path writes it." }
-"ch:task_claims" = { owner = "memory", reason = "No code path writes it." }
 "cli:entity-export" = { owner = "platform", reason = "No test invokes this command." }
 "cli:export-actions" = { owner = "platform", reason = "No test invokes this command." }
 "cli:import-recall" = { owner = "platform", reason = "No test invokes this command." }
@@ -38,7 +36,6 @@
 "sdk-ts:SDK_NAME" = { owner = "platform", reason = "No test uses this export." }
 "sdk-ts:SessionOptions" = { owner = "platform", reason = "No test uses this export." }
 "sdk-ts:TokenClaims" = { owner = "platform", reason = "No test uses this export." }
-"sdk-ts:ToolDefinition" = { owner = "platform", reason = "No test uses this export." }
 "sdk-ts:ToolFormat" = { owner = "platform", reason = "No test uses this export." }
 "sdk-ts:ToolName" = { owner = "platform", reason = "No test uses this export." }
 "sdk-ts:consoleLogger" = { owner = "platform", reason = "No test uses this export." }
@@ -49,7 +46,6 @@
 "setting:audit_verifier_interval_seconds" = { owner = "platform", reason = "No test names this setting or its LOOM_ env var." }
 "setting:auth_machine_discovery_ttl_s" = { owner = "platform", reason = "No test names this setting or its LOOM_ env var." }
 "setting:auth_oidc_discovery_ttl_s" = { owner = "platform", reason = "No test names this setting or its LOOM_ env var." }
-"setting:bulk_conflict_check_concurrency" = { owner = "memory", reason = "No test names this setting or its LOOM_ env var." }
 "setting:code_backport_gaps_interval_seconds" = { owner = "code", reason = "No test names this setting or its LOOM_ env var." }
 "setting:code_bisect_fix_blame_budget_s" = { owner = "code", reason = "No test names this setting or its LOOM_ env var." }
 "setting:code_bisect_history_days" = { owner = "code", reason = "No test names this setting or its LOOM_ env var." }
@@ -232,10 +228,7 @@
 "setting:memory_summary_entity_ttl_s" = { owner = "memory", reason = "No test names this setting or its LOOM_ env var." }
 "setting:memory_usage_fold_max_memories_per_pass" = { owner = "memory", reason = "No test names this setting or its LOOM_ env var." }
 "setting:memory_usage_fold_pass_time_budget_s" = { owner = "memory", reason = "No test names this setting or its LOOM_ env var." }
-"setting:namespace_autoregister_skip_prefixes" = { owner = "memory", reason = "No test names this setting or its LOOM_ env var." }
 "setting:namespace_gc_sagas_per_pass" = { owner = "memory", reason = "No test names this setting or its LOOM_ env var." }
-"setting:namespace_ontology_cardinality_ttl_s" = { owner = "platform", reason = "No test names this setting or its LOOM_ env var." }
-"setting:namespace_taxonomy_ttl_s" = { owner = "platform", reason = "No test names this setting or its LOOM_ env var." }
 "setting:observe_extract_buffer_min_observations" = { owner = "memory", reason = "No test names this setting or its LOOM_ env var." }
 "setting:ops_op_mix_min_writes" = { owner = "platform", reason = "No test names this setting or its LOOM_ env var." }
 "setting:ops_op_mix_reads_per_write_warn" = { owner = "platform", reason = "No test names this setting or its LOOM_ env var." }
@@ -261,7 +254,6 @@
 "setting:recalibration_interval_seconds" = { owner = "memory", reason = "No test names this setting or its LOOM_ env var." }
 "setting:reflection_distill_interval_seconds" = { owner = "memory", reason = "No test names this setting or its LOOM_ env var." }
 "setting:retention_reconcile_enabled" = { owner = "memory", reason = "No test names this setting or its LOOM_ env var." }
-"setting:retention_reconcile_interval_seconds" = { owner = "memory", reason = "No test names this setting or its LOOM_ env var." }
 "setting:schema_status_ttl_s" = { owner = "platform", reason = "No test names this setting or its LOOM_ env var." }
 "setting:sensitivity_sweep_enabled" = { owner = "memory", reason = "No test names this setting or its LOOM_ env var." }
 "setting:task_lease_sweep_enabled" = { owner = "memory", reason = "No test names this setting or its LOOM_ env var." }

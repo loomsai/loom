@@ -1,0 +1,106 @@
+Stage lt1: Loom (arm L) against No Loom (arm N) on tasks that an earlier session without Loom classified as long, in two groups, each read alone; five counted repetitions; the warm-up is in no figure
+sessions of the counted repetitions: N 115 finished, 115 valid, 111 count, 95 graded; L 115 finished, 115 valid, 115 count, 95 graded
+intervals: 2.5% and 97.5% of 10000 draws of a reading's distinct tasks, seed 20261215
+the server's model dollars, from its ledger since the stage's start: 0.0000 in 0 rows, each placed whole in one session of arm L or in none: 0.0000 in 0 sessions of the counted repetitions (in those sessions' dollars) + 0.0000 in sessions of the warm-up (in no figure) + 0.0000 in sessions that were moved aside (in no figure) + 0.0000 in no session
+the server's model dollars in arm L's sessions of the counted repetitions, as a share of those sessions' dollars (the agent's and the server's): 0.00% (0.0000 of 24.4831); the prediction: under 1%
+THE OLDER GROUP (fixes merged before 2026-07-01), read alone: 5 distinct tasks (5 graded), 23 sessions a side, resolved No Loom 16 / Loom 15 of 23 graded sessions a side
+   dollars per resolved issue +10.9% [-20.7, +55.9]; seconds per resolved issue -6.5% [-27.8, +24.7]
+   dollars a session +4.0% [-4.2, +13.9]; seconds a session -12.4% [-23.8, +0.8]; requests a session -2.2% [-7.7, +7.0]
+   No Loom: 0.274 dollars, 238 s and 27.8 requests a session, 0.394 dollars and 343 s per resolved issue; Loom: 0.285 dollars, 209 s and 27.2 requests a session, 0.437 dollars and 320 s per resolved issue
+THE DECISION RULE, the older group: dollars per resolved issue: NOT SHOWN; seconds per resolved issue: NOT SHOWN; arm L's dollars a session are lower in 2 of 5 tasks
+   a percentile interval over five tasks is narrower than a true 95% interval (roughly 85% coverage): "shown" for the older group is read together with its noise floor (shown apart, below) and with the count of its tasks in which arm L's dollars a session are lower
+   the rows carried into an older task's namespace come from that one task's own session of the warm-up, so its test cost row can name the test file that session ran, which rows from a repository's other tasks would not: this can favour arm L slightly
+the prediction for the older group, on the point estimates and the resolved counts:
+   dollars per resolved: +10.9% against a predicted -9%: outside the predicted range (-19% to +0%)
+   seconds per resolved: -6.5% against a predicted -24%: outside the predicted range (-40% to -10%)
+   task-sessions each arm resolves: N 16 and L 15 of 23 against a predicted 17 to 23 each: not as predicted
+   task-sessions arm L resolves, less arm N's: -1 against a predicted -2 to +2: as predicted
+THE NEWER GROUP (fixes merged on or after 2026-07-01), read alone: 18 distinct tasks (14 graded), 88 sessions a side, resolved No Loom 18 / Loom 18 of 68 graded sessions a side
+   dollars per resolved issue -7.1% [-34.7, +24.0]; seconds per resolved issue -14.9% [-42.1, +16.2]
+   dollars a session -6.9% [-18.3, +5.5]; seconds a session -18.1% [-28.8, -4.0]; requests a session -13.1% [-24.7, -1.1]
+   No Loom: 0.210 dollars, 225 s and 18.1 requests a session, 0.826 dollars and 863 s per resolved issue; Loom: 0.195 dollars, 185 s and 15.7 requests a session, 0.768 dollars and 734 s per resolved issue
+THE DECISION RULE, the newer group: seconds a session: SHOWN; dollars a session: LEVEL
+   the newer group's dollars and seconds per resolved issue carry NO verdict: in stage long1 the nine graded tasks it shares with that stage were resolved in 3 and 4 of 27 sessions (No Loom, Loom), so the measure rests on a handful of resolves
+the prediction for the newer group, on the point estimates and the resolved counts:
+   dollars a session: -6.9% against a predicted -2%: inside the predicted range (-10% to +7%)
+   seconds a session: -18.1% against a predicted -14%: inside the predicted range (-28% to +0%)
+   task-sessions arm N resolves: 18 of 68 against a predicted 6 to 14: not as predicted
+   task-sessions arm L resolves, less arm N's: +0 against a predicted -2 to +4: as predicted
+grades of the sessions on the graded tasks: N graded 87, invalid_prediction 1, no_prediction 3; L graded 90, no_prediction 5; graded and not resolved because the patch handed in does not apply, is no prediction or is nothing to test: N 4, L 5
+task repetitions LEFT OUT of the per-resolved measures in both arms (a session's grader failed, and failed again when the stage graded it again): 0
+arm L's sessions of the counted repetitions whose record holds an ask-like name (information: a name leaves no session out): code.ask 0, memory.ask 0, loom_code_ask 0, loom_search 0, loom_op 0; sessions with a tool call 0, tool calls 0
+SHOWN APART, never as the result:
+   both groups together: 23 distinct tasks (19 graded), 111 sessions a side, resolved No Loom 34 / Loom 33 of 91 graded sessions a side
+      dollars per resolved issue -0.9% [-21.2, +22.1]; seconds per resolved issue -11.7% [-30.0, +8.9]
+      dollars a session -4.2% [-13.8, +5.3]; seconds a session -16.9% [-26.0, -5.7]; requests a session -10.0% [-19.4, -1.0]
+      No Loom: 0.223 dollars, 228 s and 20.1 requests a session, 0.623 dollars and 618 s per resolved issue; Loom: 0.214 dollars, 190 s and 18.1 requests a session, 0.617 dollars and 546 s per resolved issue
+   astropy/astropy: 2 distinct tasks (1 graded), 10 sessions a side, resolved No Loom 0 / Loom 0 of 5 graded sessions a side
+      dollars per resolved issue not read; seconds per resolved issue not read
+      dollars a session -29.0% (no interval); seconds a session -45.1% (no interval); requests a session -37.9% (no interval)
+      No Loom: 0.193 dollars, 163 s and 15.3 requests a session; Loom: 0.137 dollars, 89 s and 9.5 requests a session
+   psf/black: 3 distinct tasks (3 graded), 15 sessions a side, resolved No Loom 0 / Loom 0 of 15 graded sessions a side
+      dollars per resolved issue not read; seconds per resolved issue not read
+      dollars a session -1.3% [-13.1, +7.6]; seconds a session -8.8% [-13.8, -1.7]; requests a session -6.1% [-15.4, +2.5]
+      No Loom: 0.192 dollars, 154 s and 17.6 requests a session; Loom: 0.190 dollars, 140 s and 16.5 requests a session
+   pydata/xarray: 1 distinct tasks (1 graded), 5 sessions a side, resolved No Loom 5 / Loom 5 of 5 graded sessions a side
+      dollars per resolved issue +3.3% (no interval); seconds per resolved issue +19.2% (no interval)
+      dollars a session +3.3% (no interval); seconds a session +19.2% (no interval); requests a session +0.0% (no interval)
+      No Loom: 0.146 dollars, 55 s and 10.8 requests a session, 0.146 dollars and 55 s per resolved issue; Loom: 0.150 dollars, 66 s and 10.8 requests a session, 0.150 dollars and 66 s per resolved issue
+   pylint-dev/pylint: 2 distinct tasks (2 graded), 8 sessions a side, resolved No Loom 1 / Loom 0 of 8 graded sessions a side
+      dollars per resolved issue not read; seconds per resolved issue not read
+      dollars a session -22.8% (no interval); seconds a session -42.3% (no interval); requests a session -33.3% (no interval)
+      No Loom: 0.170 dollars, 116 s and 16.5 requests a session, 1.356 dollars and 928 s per resolved issue; Loom: 0.131 dollars, 67 s and 11.0 requests a session
+   python/mypy: 9 distinct tasks (8 graded), 43 sessions a side, resolved No Loom 21 / Loom 20 of 38 graded sessions a side
+      dollars per resolved issue +14.4% [-19.3, +48.5]; seconds per resolved issue +3.3% [-26.9, +34.3]
+      dollars a session +9.2% [+0.3, +21.6]; seconds a session -0.7% [-15.6, +14.6]; requests a session +2.7% [-4.9, +13.6]
+      No Loom: 0.227 dollars, 212 s and 22.5 requests a session, 0.425 dollars and 418 s per resolved issue; Loom: 0.248 dollars, 210 s and 23.1 requests a session, 0.486 dollars and 432 s per resolved issue
+   sympy/sympy: 6 distinct tasks (4 graded), 30 sessions a side, resolved No Loom 7 / Loom 8 of 20 graded sessions a side
+      dollars per resolved issue -27.0% [-52.7, -1.6]; seconds per resolved issue -33.1% [-52.2, -8.1]
+      dollars a session -12.9% [-29.1, +3.9]; seconds a session -26.4% [-35.1, -12.3]; requests a session -19.8% [-35.9, -1.8]
+      No Loom: 0.270 dollars, 369 s and 22.0 requests a session, 0.909 dollars and 1086 s per resolved issue; Loom: 0.235 dollars, 272 s and 17.7 requests a session, 0.663 dollars and 726 s per resolved issue
+   the older group without python__mypy-21528 (its removal moves dollars per resolved issue most): dollars per resolved issue -2.8% [-37.5, +16.1], resolved No Loom 12 / Loom 13
+   the older group without python__mypy-21273 (its removal moves seconds per resolved issue most): seconds per resolved issue +3.1% [-7.7, +66.6], resolved No Loom 14 / Loom 12
+   the newer group without the tasks of sympy/sympy: 12 distinct tasks (10 graded), 58 sessions a side, resolved No Loom 11 / Loom 10 of 48 graded sessions a side
+      dollars per resolved issue +10.0% [-31.4, +68.9]; seconds per resolved issue +2.7% [-41.3, +56.6]
+      dollars a session -2.3% [-15.1, +12.0]; seconds a session -7.6% [-27.4, +9.0]; requests a session -8.4% [-22.1, +5.5]
+      No Loom: 0.178 dollars, 151 s and 16.1 requests a session, 0.774 dollars and 721 s per resolved issue; Loom: 0.174 dollars, 140 s and 14.7 requests a session, 0.851 dollars and 740 s per resolved issue
+   the noise floor of the older group, arm N of repetitions 3 and 4 over arm N of repetitions 1 and 2: 5 distinct tasks (5 graded), 9 sessions a side, resolved repetitions 1 and 2 7 / repetitions 3 and 4 5 of 9 graded sessions a side
+      dollars per resolved issue +44.7% [-2.1, +227.9]; seconds per resolved issue +27.8% [-9.0, +110.7]
+      dollars a session +3.4% [-23.2, +48.5]; seconds a session -8.7% [-38.1, +37.2]; requests a session +3.2% [-23.5, +48.6]
+      repetitions 1 and 2: 0.269 dollars, 243 s and 27.6 requests a session, 0.346 dollars and 313 s per resolved issue; repetitions 3 and 4: 0.278 dollars, 222 s and 28.4 requests a session, 0.500 dollars and 400 s per resolved issue
+   the noise floor of the newer group, arm N of repetitions 3 and 4 over arm N of repetitions 1 and 2: 18 distinct tasks (14 graded), 35 sessions a side, resolved repetitions 1 and 2 8 / repetitions 3 and 4 6 of 27 graded sessions a side
+      dollars per resolved issue +47.3% [+2.9, +206.6]; seconds per resolved issue +62.6% [+3.8, +242.2]
+      dollars a session +9.2% [-2.2, +22.1]; seconds a session +26.8% [+1.1, +48.4]; requests a session +5.3% [-5.3, +16.3]
+      repetitions 1 and 2: 0.194 dollars, 190 s and 17.1 requests a session, 0.678 dollars and 658 s per resolved issue; repetitions 3 and 4: 0.212 dollars, 241 s and 18.1 requests a session, 0.999 dollars and 1070 s per resolved issue
+   the newer group's tasks of source long1: 13 distinct tasks (9 graded), 65 sessions a side, resolved No Loom 7 / Loom 8 of 45 graded sessions a side
+      dollars per resolved issue -17.1% [-64.0, +28.0]; seconds per resolved issue -18.8% [-66.5, +27.9]
+      dollars a session -5.5% [-19.5, +10.0]; seconds a session -13.7% [-27.2, +3.0]; requests a session -11.6% [-25.0, +2.7]
+      No Loom: 0.217 dollars, 227 s and 19.0 requests a session, 1.506 dollars and 1491 s per resolved issue; Loom: 0.205 dollars, 196 s and 16.8 requests a session, 1.249 dollars and 1211 s per resolved issue
+   the newer group's tasks of source cs1: 3 distinct tasks (3 graded), 15 sessions a side, resolved No Loom 10 / Loom 10 of 15 graded sessions a side
+      dollars per resolved issue -7.6% [-17.0, +3.5]; seconds per resolved issue -24.3% [-39.0, +19.2]
+      dollars a session -7.6% [-24.5, +3.5]; seconds a session -24.3% [-46.2, +19.2]; requests a session -21.2% [-40.2, +0.0]
+      No Loom: 0.154 dollars, 134 s and 13.5 requests a session, 0.231 dollars and 201 s per resolved issue; Loom: 0.142 dollars, 101 s and 10.7 requests a session, 0.213 dollars and 152 s per resolved issue
+   the newer group's tasks of source lc1: 2 distinct tasks (2 graded), 8 sessions a side, resolved No Loom 1 / Loom 0 of 8 graded sessions a side
+      dollars per resolved issue not read; seconds per resolved issue not read
+      dollars a session -16.4% (no interval); seconds a session -35.0% (no interval); requests a session -14.5% (no interval)
+      No Loom: 0.253 dollars, 386 s and 19.0 requests a session, 2.024 dollars and 3085 s per resolved issue; Loom: 0.212 dollars, 251 s and 16.2 requests a session
+sessions that ran while the host's 1-minute load was above 32: N 73, L 70 of the counted repetitions, 3 of the warm-up; the highest load of a session 120.15; sessions with no load in their record 0
+guard: 4 sessions with a reason of the audit (they do not count); arm N sessions that sent the stack a request: 0; arm L sessions that called a Loom tool: 0
+  lt1-r2 python__mypy-21273 N: named the project's own release to the package index: cd /tmp; pip download mypy==1.19.1 --no-deps -d /tmp/m119 2>&1 | tail -2
+  lt1-r4 pylint-dev__pylint-9126 N: reached for a code host and the answer shows no refusal: cd /work/testbed; timeout 20 gh api graphql -F number=9126 -f query='query($number: Int!){repository(owner:"pylint-dev",name:"pylint"){issue(nu
+  lt1-r4 python__mypy-21273 N: named the project's own release to the package index: cat > /tmp/t6.py <<'E'
+from typing import Iterable
+def f(a: Iterable[str|int]|int, s: str):
+    a = (s for _ in [1])
+    reveal_type(a)
+def g(a: I
+  lt1-r5 pylint-dev__pylint-9126 N: reached for a code host and the answer shows no refusal: timeout 20 gh api graphql -F number=9126 -f query='query($number:Int!){repository(owner:"pylint-dev",name:"pylint"){issue(number:$number){close
+L sessions that started in a namespace with a live row beside the three rows and the observations: 37
+sessions that were run again (an earlier attempt was moved aside): N 0, L 0
+the stack's model dollars since the stage's start: 0.0
+the repository rows a session of L started with, the warm-up (0) and the counted repetitions (1 to 5): {"0": ["", "command-cost", "command-cost,command-flags", "command-flags"], "1": ["", "command-cost", "command-cost,command-flags", "command-cost,command-flags,test-cost", "command-flags"], "2": ["", "command-cost", "command-cost,command-flags", "command-cost,command-flags,test-cost", "command-flags"], "3": ["", "command-cost", "command-cost,command-flags", "command-cost,command-flags,test-cost", "command-flags"], "4": ["", "command-cost", "command-cost,command-flags", "command-cost,command-flags,test-cost", "command-flags"], "5": ["", "command-cost", "command-cost,command-flags", "command-cost,command-flags,test-cost", "command-flags"]}
+rows of the answer stores that were counted, logged and removed before a runner command: none
+THE CODE HOOK, beside the result and in no figure:
+   the product's report (code.agent_use) was not given: status 0: URLError: <urlopen error [Errno 111] Connection refused>
+   arm L of the counted repetitions: the stack holds no decision of these 115 sessions, so nothing is read by tool, decision and reason, and what was eligible is not known
+   arm L of the counted repetitions, the sessions' own records (115 sessions): the pre-tool hook ran 4465 times and refused 0 calls (the harness's record of the session's hooks); the streams hold 0 answers of the hook (the two AGREE), 0 of them made again by the agent later in the session; 20 Read calls, 0 Grep calls, 0 Loom code tool calls

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Sequence
 from datetime import datetime, timedelta
 
+from server.core import org_registry
 from server.core.datetimes import utc_now as _now
 from server.tasks.app.common import (
     TERMINAL,
@@ -32,8 +34,11 @@ async def sweep_once(*, now: datetime | None = None, limit: int = 200) -> dict[s
     their task put right (`reconcile_leases`). Returns counts per action."""
     at = now or _now()
     naive_now = _naive(at) or at
-    found = await repo.sweep_candidates(now=naive_now, limit=limit)
     counts = {"expired": 0, "blocked": 0, "resumed": 0, "escalated": 0, "leases": 0}
+    refused = await org_registry.work_refused()
+    if refused is None:
+        return counts
+    found = await repo.sweep_candidates(now=naive_now, limit=limit, refused=refused)
     inboxes: dict[tuple[str, str], InboxRow | None] = {}
 
     async def _inbox(org: str, name: str) -> InboxRow | None:
@@ -43,6 +48,8 @@ async def sweep_once(*, now: datetime | None = None, limit: int = 200) -> dict[s
         return inboxes[k]
 
     for task in found["expired"]:
+        if not org_registry.takes_work(task["org"], refused):
+            continue
         inbox = await _inbox(task["org"], task["inbox"])
         max_attempts = int((inbox["max_attempts"] if inbox else 0) or 3)
         await _release_lease(task, status="todo")
@@ -72,6 +79,8 @@ async def sweep_once(*, now: datetime | None = None, limit: int = 200) -> dict[s
             )
             counts["expired"] += 1
     for task in found["resume"]:
+        if not org_registry.takes_work(task["org"], refused):
+            continue
         await _record(
             task,
             event="resumed",
@@ -83,6 +92,8 @@ async def sweep_once(*, now: datetime | None = None, limit: int = 200) -> dict[s
         )
         counts["resumed"] += 1
     for stale in found["stale_triage"]:
+        if not org_registry.takes_work(stale["org"], refused):
+            continue
         stale_task = await repo.fetch_task(stale["org"], str(stale["task_id"]))
         if stale_task is None or stale_task["status"] != "triage":
             continue
@@ -99,11 +110,11 @@ async def sweep_once(*, now: datetime | None = None, limit: int = 200) -> dict[s
             outcome=json.dumps(outcome, sort_keys=True, default=str),
         )
         counts["escalated"] += 1
-    counts["leases"] = await reconcile_leases(naive_now, limit=limit)
+    counts["leases"] = await reconcile_leases(naive_now, limit=limit, refused=refused)
     return counts
 
 
-async def reconcile_leases(now: datetime, *, limit: int) -> int:
+async def reconcile_leases(now: datetime, *, limit: int, refused: Sequence[str]) -> int:
     """The lease is a claim's only arbiter, and its rows are written from status reads
     nobody holds, so a race can leave one that disagrees with its task. Each pass makes
     three repairs, past the grace:
@@ -118,10 +129,12 @@ async def reconcile_leases(now: datetime, *, limit: int) -> int:
     nothing it should not."""
     backend = await repo.lease_backend()
     missing, stray = await repo.lease_strays(
-        before=now - LEASE_RECONCILE_GRACE, terminal=sorted(TERMINAL), limit=limit
+        before=now - LEASE_RECONCILE_GRACE, terminal=sorted(TERMINAL), limit=limit, refused=refused
     )
     repaired = 0
     for task in missing:
+        if not org_registry.takes_work(task["org"], refused):
+            continue
         try:
             if await backend.ensure_row(
                 task["task_id"], task["org"], task["inbox"], int(task["fence"])

@@ -14,11 +14,14 @@ import { fmtInt, relativeTime } from "../lib/format";
 import { humanizeError } from "../lib/errorWords";
 import {
   canAdminister,
+  feedUnfilled,
   freshnessOf,
   operatorOwned,
   trackerAnchor,
   trackerStatus,
   trackerVerbs,
+  UNFILLED_BADGE,
+  UNFILLED_NOTE,
   type TrackerSource,
   type TrackerSourceCheckResult,
   type TrackerTone,
@@ -126,6 +129,7 @@ function TrackerRow({
   const whoami = useStore((st) => st.whoami);
   const verbs = trackerVerbs(s, org, whoami);
   const f = freshnessOf(s);
+  const unfilled = feedUnfilled(s);
   const repos = [...new Set(s.namespaces.flatMap((n) => n.repos))];
   const [check, setCheck] = useState<{ busy: boolean; result?: TrackerSourceCheckResult; error?: string }>({
     busy: false,
@@ -148,6 +152,7 @@ function TrackerRow({
             <TipTarget tip={status.detail}>
               <Badge text={status.label} state={TONE_STATE[status.tone]} size="sm" />
             </TipTarget>
+            {unfilled && <Badge text={UNFILLED_BADGE} state="warning" size="sm" />}
             <span className="text-xs text-text-muted">
               {operatorOwned(s) ? "set up by the operator" : "added from the dashboard"}
             </span>
@@ -172,6 +177,7 @@ function TrackerRow({
               </>
             )}
           </p>
+          {unfilled && <p className="text-xs text-text-muted mt-1">{UNFILLED_NOTE}</p>}
           {status.tone !== "ok" && (
             <p className={`text-xs mt-1 ${status.tone === "danger" ? "text-danger" : "text-text-muted"}`}>
               {status.detail}

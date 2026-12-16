@@ -181,6 +181,87 @@ async def test_partial_abstention_is_not_written_as_a_negative_cache_entry(
     await answers_cache._remember(SimpleNamespace(), result, None)
 
 
+@pytest.mark.asyncio
+async def test_an_answer_served_from_a_fallback_is_not_stored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A later ask would get it from the cache without its `degraded`."""
+    from server.code.app import answers_cache
+    from server.observability import degradations
+    from server.settings import settings
+
+    stored: list[Any] = []
+
+    async def store(ctx: Any, row: Any) -> None:
+        stored.append(row)
+
+    async def not_gone(*args: Any, **kwargs: Any) -> bool:
+        return False
+
+    monkeypatch.setattr(answers_cache, "_store_then_check", store)
+    monkeypatch.setattr(answers_cache, "_answer_may_be_gone", not_gone)
+    monkeypatch.setattr(answers_cache, "_entry_row", lambda ctx, **kw: kw)
+    monkeypatch.setattr(settings, "code_ask_negative_cache_ttl_s", 600)
+    result = answers_entry.AskResult(source="abstained", abstain=True, abstain_reason="no_evidence")
+    ctx = SimpleNamespace(index_head="h" * 40)
+
+    degradations.begin()
+    degradations.partial("code_index", "lexical_leg_dropped", "DatabaseError")
+    await answers_cache._remember(ctx, result, None)
+    assert stored == []
+    degradations.begin()
+    await answers_cache._remember(ctx, result, None)
+    assert stored == [{"kind": "negative", "abstain_reason": "no_evidence"}]
+
+
+@pytest.mark.asyncio
+async def test_an_answer_built_on_a_cut_literal_read_is_not_stored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The cut names nothing, but under load it can drop a rare literal's function: a
+    later ask may read it, so neither the answer nor an abstain is kept."""
+    import asyncio
+
+    from server.code.app import answers_cache
+    from server.code.app.search import definitions
+    from server.observability import degradations
+    from server.settings import settings
+
+    class _Slow:
+        async def literal_function_chunks(self, *a: Any, **k: Any) -> list[Any]:
+            await asyncio.sleep(60)
+            return []
+
+    stored: list[Any] = []
+
+    async def store(ctx: Any, row: Any) -> None:
+        stored.append(row)
+
+    async def not_gone(*args: Any, **kwargs: Any) -> bool:
+        return False
+
+    monkeypatch.setattr(answers_cache, "_store_then_check", store)
+    monkeypatch.setattr(answers_cache, "_answer_may_be_gone", not_gone)
+    monkeypatch.setattr(answers_cache, "_entry_row", lambda ctx, **kw: kw)
+    monkeypatch.setattr(settings, "code_ask_negative_cache_ttl_s", 600)
+    result = answers_entry.AskResult(source="abstained", abstain=True, abstain_reason="no_evidence")
+    ctx = SimpleNamespace(index_head="h" * 40)
+
+    degradations.begin()
+    with degradations.unit():  # as `ask` builds its answer
+        work: dict[str, int] = {}
+        literal = ["quota-exceeded"]
+        cut = await definitions._literal_leg(
+            _Slow(), "o", "n", "m", literal, seconds=0.001, work=work, path_prefix="", scope=None
+        )
+        assert cut == [] and work == {"literal_read_cut": 1}
+        await answers_cache._remember(ctx, result, None)
+    assert stored == [] and degradations.current() == []
+    with degradations.unit():
+        await answers_cache._remember(ctx, result, None)
+    assert stored == [{"kind": "negative", "abstain_reason": "no_evidence"}]
+
+
 def test_ranking_changes_invalidate_cached_answers(monkeypatch: pytest.MonkeyPatch) -> None:
     from server.settings import settings
 
@@ -191,6 +272,14 @@ def test_ranking_changes_invalidate_cached_answers(monkeypatch: pytest.MonkeyPat
     with monkeypatch.context() as changed:
         changed.setattr(settings, "code_search_kind_prior", "off")
         assert answers_entry.prompt_version() != original
+    with monkeypatch.context() as changed:
+        changed.setattr(settings, "code_search_generated_globs", "clients/**")
+        assert answers_entry.prompt_version() == original
+        changed.setattr(settings, "code_search_generated_penalty", 0.25)
+        demoted = answers_entry.prompt_version()
+        assert demoted != original
+        changed.setattr(settings, "code_search_generated_globs", "sdk/**")
+        assert answers_entry.prompt_version() != demoted
 
 
 @pytest.mark.asyncio
@@ -202,8 +291,8 @@ async def test_wire_response_keeps_incomplete_retrieval_warning(
     from server.code.api.models_search import CodeAskInput
     from server.code.app import ask as handler
 
-    async def thresholds(*args: Any) -> tuple[float, float]:
-        return (0.3, 0.2)
+    async def thresholds(*args: Any) -> tuple[float, float, float]:
+        return (0.3, 0.2, 0.62)
 
     async def as_of(*args: Any) -> dict[str, Any]:
         return {}

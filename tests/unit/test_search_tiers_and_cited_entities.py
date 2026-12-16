@@ -100,25 +100,22 @@ async def test_anchor_first_places_the_oldest_run_memory_first(
         run_id="r1",
         top_k=3,
     )
-    out, _ = await h._prepend_anchor([sim], inp, {})
+    out, _ = await h._prepend_anchor([sim], inp, {}, work={})
     assert [x.memory_key for x in out] == ["base", "sim"]
     assert out[0].score_components == {"anchor_first": 1.0}
     assert calls[0]["order_by"] == "created_at_asc" and calls[0]["limit"] == 4
 
 
-async def test_canonical_lookup_keeps_the_cited_order() -> None:
-    # The bodies="unit" budget reads the list in order, so the lookup
-    # must not re-sort a cited-first list; unseen aliases follow, sorted.
-    from server.memory.app.entity_resolution import lookup_canonical_entities
+async def test_the_search_names_keep_the_cited_order() -> None:
+    # The bodies="unit" budget reads the list in order, so the names a search binds
+    # must not re-sort a cited-first list.
+    from server.memory.app.identity import search_names
+    from tests.unit.ch_fake import RecordingCH
 
-    class _CH:
-        async def query_all(self, sql: str, params: dict | None = None) -> list[dict]:
-            return [{"canonical_text": "zoey"}, {"canonical_text": "aaron"}]
-
-    out = await lookup_canonical_entities(
-        _CH(), org="o", namespaces=["ns"], entity_texts=["noah", "aurora", "bart"]
+    _, by_ns = await search_names(
+        "o", ["ns"], ["noah", "aurora", "bart"], op="memory.search", ch=RecordingCH(strict=False)
     )
-    assert out == ["noah", "aurora", "bart", "aaron", "zoey"]
+    assert by_ns["ns"] == ["noah", "aurora", "bart"]
 
 
 def test_tier_displaces_the_window_tail() -> None:

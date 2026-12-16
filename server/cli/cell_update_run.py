@@ -45,10 +45,10 @@ class Run:
     async def durable(self) -> local.State:
         async def read() -> local.State:
             if await pg_profile.standby_now() != "synchronous":
-                raise cell_control._refused("update requires an attached synchronous standby")
+                raise cell_control.refused("update requires an attached synchronous standby")
             found = await local.read(self.owner.conn, self.args.cell)
             if await pg_profile.standby_now() != "synchronous":
-                raise cell_control._refused("the synchronous standby disappeared during update")
+                raise cell_control.refused("the synchronous standby disappeared during update")
             return found
 
         return await self.owner.transaction(read)
@@ -65,15 +65,16 @@ class Run:
                 self.state.deployment_id,
                 self.row,
             )
+            await self.org_host_precondition(self.target)
         if self.args.config or self.args.finish or self.args.revert:
             _action, _recorded, _current, _pending, target, _desired, _next = self.selection()
             await self.scim_precondition(target)
         elif self.row["is_first"] and self.args.probe_url:
-            raise cell_control._refused(
+            raise cell_control.refused(
                 "the first cell refreshes router-configured addresses without --probe-url"
             )
         elif not self.row["is_first"] and not self.args.probe_url:
-            raise cell_control._refused("a later cell probe refresh requires --probe-url")
+            raise cell_control.refused("a later cell probe refresh requires --probe-url")
         self.row = await cell_control.claim(owner.conn, self.call, self.row)
         local.paired(self.state, self.row)
         if self.args.config or self.args.finish or self.args.revert:
@@ -81,6 +82,18 @@ class Run:
         from server.cli.cell_update_addresses import refresh
 
         return await refresh(self)
+
+    async def org_host_precondition(self, target: dict[str, Any]) -> None:
+        """Org hosts need the backfill closed: an org placed here before the org directory
+        with no row yet would answer 421 on its host."""
+        suffix = target["fields"].get("org_host_suffix", "")
+        if not suffix or suffix == self.state.current["fields"].get("org_host_suffix", ""):
+            return
+        if not await self.owner.transaction(lambda: local.backfilled(self.owner.conn)):
+            raise cell_control.refused(
+                "org_host_suffix needs the org backfill closed on this cell "
+                "(LOOM_ORG_REGISTRY_REQUIRED and its backfill: `loom doctor` shows it)"
+            )
 
     async def scim_precondition(self, target: dict[str, Any]) -> None:
         from server.cli.cell_attach import _SCAN_BUDGET_S
@@ -109,7 +122,7 @@ class Run:
             )
             or not same((answer["current_fp"], answer["next_fp"]), (current, pending))
         ):
-            raise cell_control._refused(
+            raise cell_control.refused(
                 "directory update acknowledgement differs from its intended result; outcome unknown"
             )
 
@@ -136,13 +149,13 @@ class Run:
             or len(set(held)) != len(held)
             or not set(held) <= set(orgs)
         ):
-            raise cell_control._refused(
+            raise cell_control.refused(
                 "directory returned an unreadable configured-placement proof"
             )
-        if set(held) != set(orgs) and not (
-            self.row["is_first"] and self.row["state"] == "attaching"
-        ):
-            raise cell_control._refused(
+        # An attaching cell's configured orgs may be unplaced still: its attach places
+        # them (a later cell's before it serves).
+        if set(held) != set(orgs) and self.row["state"] != "attaching":
+            raise cell_control.refused(
                 "configured placement is missing; restore directory metadata before updating"
             )
         return held
@@ -178,7 +191,11 @@ class Run:
         assert target is not None
         desired, nxt = fingerprints.configuration_pair(current, pending, target, action)
         if reason := fingerprints.registration_pair_refusal(self.row, desired, nxt):
-            raise cell_control._refused(reason)
+            raise cell_control.refused(reason)
+        # Before any publish or local write, the refusal the directory also gives.
+        if recorded and not self.row["is_first"]:
+            if reason := fingerprints.org_change_refusal([current, pending, desired, nxt]):
+                raise cell_control.refused(reason)
         return action, recorded, current, pending, target, desired, nxt
 
     async def configuration(self) -> dict[str, Any]:
@@ -192,7 +209,7 @@ class Run:
         self.state = await local.write(self.owner, self.state, self.row, desired, nxt, held)
         self.state = await self.durable()
         if not same((self.state.current, self.state.pending), (desired, nxt)):
-            raise cell_control._refused("local acceptance differs after its durable update")
+            raise cell_control.refused("local acceptance differs after its durable update")
         await self.scim_precondition(target)
         if action != "config" and old_pending:
             from server.cli.cell_update_participants import settle
@@ -200,12 +217,12 @@ class Run:
             await settle(self, target)
             self.state = await self.durable()
             if not same((self.state.current, self.state.pending), (target, None)):
-                raise cell_control._refused("local cutoff changed while participants turned over")
+                raise cell_control.refused("local cutoff changed while participants turned over")
             await self.scim_precondition(target)
             # A fresh full-row read refuses a delayed claim before final reservation release.
             latest = await self.call("")
             if not same(cell_control.preconditions(latest), cell_control.preconditions(self.row)):
-                raise cell_control._refused(
+                raise cell_control.refused(
                     "directory ownership or reservation changed; rerun with a fresh census"
                 )
             if recorded:

@@ -1,10 +1,12 @@
 """The deduplication settings `CHClient.insert` adds to every write
 (`dedup_settings`, `insert_dedup_token`), and the settings a call site passes
 for a batched insert (`batched_insert_settings`), a waited async insert
-(`async_insert_settings`) or a committed one (`committed_insert_settings`), and the
-blocks an insert spanning many partitions is split into (`partition_blocks`).
-Each returns a new dict the caller may change. A committed insert uses
-`committed_insert_settings` in a module that also batches, or where
+(`async_insert_settings`), one nobody waits for (`unawaited_insert_settings`), a committed
+one (`committed_insert_settings`) or a committed one into a table whose views fill other
+tables (`mirrored_insert_settings`), the blocks an insert spanning many partitions is
+split into (`partition_blocks`, by a table's `partition_of`), and the row a ledger writer
+sends (`encodable_row`). Each returns a new dict the caller may change. A committed
+insert uses `committed_insert_settings` in a module that also batches, or where
 `tests/unit/test_read_your_write_inserts.py` pins its table committed; elsewhere the
 literal dict is the same.
 """
@@ -12,9 +14,11 @@ literal dict is the same.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable, Hashable
+import re
+from collections.abc import Callable, Hashable, Mapping
 from typing import Any
 
+from server.core.hashing import as_valid_unicode
 from server.settings import settings
 
 # not a setting: a ceiling above the wait windows' reach, so the live windows decide the flush
@@ -24,16 +28,22 @@ _ASYNC_INSERT_MAX_QUERY_NUMBER = 10_000
 # not a setting: ClickHouse's limit, which a larger value would exceed
 MAX_PARTITIONS_PER_INSERT = 100
 
+# A row's partition in a table (`partition_of`).
+Partition = Callable[[Mapping[str, Any]], Hashable]
+
 
 def partition_blocks(
     rows: list[dict[str, Any]],
-    partition: Callable[[dict[str, Any]], Hashable],
+    partition: Partition | None,
     cap: int = MAX_PARTITIONS_PER_INSERT,
 ) -> list[list[dict[str, Any]]]:
     """`rows` as one block, or, when they span more than `cap` partitions
-    (`partition(row)`), blocks of at most `cap` partitions each; none for no rows."""
+    (`partition(row)`), blocks of at most `cap` partitions each; none for no rows.
+    `partition` is None for an unpartitioned table, whose rows stay one block."""
     if not rows:
         return []
+    if partition is None:
+        return [rows]
     by_part: dict[Hashable, list[dict[str, Any]]] = {}
     for r in rows:
         by_part.setdefault(partition(r), []).append(r)
@@ -43,9 +53,44 @@ def partition_blocks(
     return [[r for g in groups[i : i + cap] for r in g] for i in range(0, len(groups), cap)]
 
 
+_MONTH = re.compile(r"toYYYYMM\(\s*(\w+)\s*\)")
+_COLUMN = re.compile(r"\b([A-Za-z_]\w*)\b(?!\s*\()")
+
+
+def partition_of(key: str) -> Partition | None:
+    """A row's partition under a table's partition key (`system.tables.partition_key`),
+    for `partition_blocks`; None for an unpartitioned table. Each column the key names
+    stands for itself, and one under `toYYYYMM` for its month: two rows that differ in
+    no such value share a partition, so a block of at most 100 of these spans at most 100
+    partitions, whatever the key computes from them."""
+    if key.strip() in ("", "tuple()"):
+        return None
+    months = sorted(set(_MONTH.findall(key)))
+    columns = sorted(set(_COLUMN.findall(_MONTH.sub("", key))))
+
+    def partition(row: Mapping[str, Any]) -> Hashable:
+        return (
+            *(str(row.get(c) or "")[:7] for c in months),
+            *(row.get(c) for c in columns),
+        )
+
+    return partition
+
+
 def committed_insert_settings() -> dict[str, Any]:
     """Settings of an insert that commits its rows before it returns."""
     return {"async_insert": 0, "wait_for_async_insert": 1}
+
+
+def mirrored_insert_settings() -> dict[str, Any]:
+    """`committed_insert_settings` for a table whose materialized views fill other
+    tables. `deduplicate_blocks_in_dependent_materialized_views` is pinned at 1: a
+    retried block the table drops as a duplicate still reaches the views, and each
+    view's target deduplicates it within its own window. A retry then completes a
+    view write that failed and writes no row twice. At 0, the value of a profile
+    that sets it or of a `compatibility` level that predates the default of 1, the
+    targets do not deduplicate and every retry adds a row to each."""
+    return {**committed_insert_settings(), "deduplicate_blocks_in_dependent_materialized_views": 1}
 
 
 def batched_insert_settings() -> dict[str, Any]:
@@ -79,6 +124,13 @@ def async_insert_settings(*, background: bool = False) -> dict[str, Any]:
         "async_insert_busy_timeout_max_ms": wait_max,
         "async_insert_max_query_number": _ASYNC_INSERT_MAX_QUERY_NUMBER,
     }
+
+
+def unawaited_insert_settings() -> dict[str, Any]:
+    """`async_insert_settings` answered once ClickHouse has queued the rows, not once their
+    part is written: they land within the same window, and the caller does not wait for
+    the flush. For rows no read depends on right after the call (an op's audit row)."""
+    return {**async_insert_settings(), "wait_for_async_insert": 0}
 
 
 # Bytes of a str or bytes value the token reads.
@@ -129,7 +181,12 @@ def dedup_settings(token: str, base: dict[str, Any] | None) -> dict[str, Any]:
     buffer through `async_insert_deduplicate`. With a token the check is by
     token only, never by content, so the reason the async switch is otherwise
     off (byte-identical event rows in one flush window) does not apply. A token
-    the caller set is kept: a replay names its batch so a second attempt drops."""
+    the caller set is kept: a replay names its batch so a second attempt drops.
+    `base` holds the mode the statement is sent in, which for a guarded batch is
+    synchronous whatever its caller asked for (`CHClient._insert_rows`). The two
+    switches decide where `deduplicate_insert` is `backward_compatible_choice`, the
+    value of a profile that sets it or of a `compatibility` level that predates the
+    default of `enable`."""
     out = dict(base or {})
     out.setdefault("insert_deduplication_token", token)
     if out.get("async_insert") == 1:
@@ -139,10 +196,32 @@ def dedup_settings(token: str, base: dict[str, Any] | None) -> dict[str, Any]:
     return out
 
 
+def encodable_row(row: dict[str, Any]) -> dict[str, Any]:
+    """`row` with every string it holds, in a cell, a map or an array, as valid Unicode
+    (`as_valid_unicode`): `?` stands for what UTF-8 cannot encode, so an insert encodes the
+    row. The row, its maps and its arrays are new objects."""
+    return {column: _encodable(value) for column, value in row.items()}
+
+
+def _encodable(value: Any) -> Any:
+    if isinstance(value, str):
+        # An ASCII string is valid and the check is constant time.
+        return value if value.isascii() else as_valid_unicode(value)
+    if isinstance(value, dict):
+        return {_encodable(k): _encodable(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_encodable(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_encodable(v) for v in value)
+    return value
+
+
 __all__ = [
     "async_insert_settings",
     "batched_insert_settings",
     "committed_insert_settings",
     "dedup_settings",
+    "encodable_row",
     "insert_dedup_token",
+    "mirrored_insert_settings",
 ]

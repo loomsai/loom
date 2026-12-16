@@ -45,6 +45,50 @@ describe("signed / whyTerms", () => {
     expect(terms.map(termText)).toEqual(["+2", "-3", "+0.25"]);
   });
 
+  it("names the places a memory whose upstream changed moved down", () => {
+    const terms = whyTerms({ upstream_changed_places: -3, rerank_delta: 1, semantic: 0.25 });
+    expect(terms.map((t) => t.label)).toEqual(["reranked", "upstream changed", "semantic"]);
+    expect(terms.map(termText)).toEqual(["+1", "-3", "+0.25"]);
+  });
+
+  it("names the places a refuted or set-aside memory moved down", () => {
+    const terms = whyTerms({ not_current_places: -3, semantic: 0.25 });
+    expect(terms.map((t) => t.label)).toEqual(["not current", "semantic"]);
+    expect(terms.map(termText)).toEqual(["-3", "+0.25"]);
+  });
+
+  it("shows one term when one move recorded both its code and its upstream", () => {
+    const terms = whyTerms({ upstream_changed_places: -3, code_changed_places: -3, semantic: 0.25 });
+    expect(terms.map((t) => t.label)).toEqual(["code and upstream changed", "semantic"]);
+    expect(terms.map(termText)).toEqual(["-3", "+0.25"]);
+  });
+
+  it("shows one term when one move recorded its code and that it is not current", () => {
+    const terms = whyTerms({ code_changed_places: -3, not_current_places: -3, semantic: 0.25 });
+    expect(terms.map((t) => t.label)).toEqual(["code changed and not current", "semantic"]);
+    expect(terms.map(termText)).toEqual(["-3", "+0.25"]);
+  });
+
+  it("joins every term one move recorded", () => {
+    const terms = whyTerms({ not_current_places: -2, upstream_changed_places: -2, code_changed_places: -2 });
+    expect(terms.map((t) => t.label)).toEqual(["code and upstream changed and not current"]);
+    expect(terms.map(termText)).toEqual(["-2"]);
+    const upstream = whyTerms({ upstream_changed_places: -1, not_current_places: -1 });
+    expect(upstream.map((t) => t.label)).toEqual(["upstream changed and not current"]);
+  });
+
+  it("keeps the two terms apart when their places differ", () => {
+    const terms = whyTerms({ upstream_changed_places: -2, code_changed_places: -3 });
+    expect(terms.map((t) => t.label)).toEqual(["code changed", "upstream changed"]);
+  });
+
+  it("names the stored name a hit matched an entity through on the entity term", () => {
+    const terms = whyTerms({ entity_ann_boost_effective: 0.2, semantic: 0.1 }, "memorycard.tsx");
+    expect(terms.map((t) => t.label)).toEqual(["entity (via memorycard.tsx)", "semantic"]);
+    // No alias: the term reads as it always did.
+    expect(whyTerms({ entity_ann_boost_effective: 0.2 }, null).map((t) => t.label)).toEqual(["entity"]);
+  });
+
   it("shows an unknown component under its own spelling rather than hiding it", () => {
     expect(whyTerms({ brand_new_term: 0.2 })).toEqual([{ label: "brand new term", value: 0.2 }]);
   });

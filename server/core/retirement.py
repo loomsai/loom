@@ -21,6 +21,20 @@ class ProcessStopping(RuntimeError):
     """This participant can never accept another unit of work."""
 
 
+class Uncertifiable(RuntimeError):
+    """This process settled its writes but cannot itself supply evidence its
+    retirement needs: its row stays, and a provider change waits for it."""
+
+
+# Marks, as an exception note, a failed shutdown of a command whose body returned.
+UNFINISHED = "the command returned; its shutdown did not complete"
+
+
+def unfinished(error: BaseException) -> bool:
+    """Whether `error` carries `UNFINISHED`: `loom` prints one line for it."""
+    return UNFINISHED in getattr(error, "__notes__", ())
+
+
 class RetirementGate:
     """One event loop; checking admission and incrementing never await."""
 
@@ -108,6 +122,9 @@ class RetirementProof:
     host_proof: str
     after: int
     version: int | None = None
+    # A death proved from the host's PID namespace: its census record
+    # (`provider_process.CENSUS`), kept beside the unchanged certificate.
+    evidence: str = ""
 
 
 def guarded_proof(participant: UUID, *, version: int) -> RetirementProof:
@@ -120,6 +137,7 @@ def guarded_proof(participant: UUID, *, version: int) -> RetirementProof:
 
 def death_proof(participant: UUID, proof: str, *, after: int) -> RetirementProof | None:
     """Called only after the complete cross-replica running-query census is zero."""
-    if not provider_process.proves_stopped(proof):
+    evidence = provider_process.stopped_evidence(proof)
+    if evidence is None:
         return None
-    return RetirementProof(participant, provider_process.certified(proof), after)
+    return RetirementProof(participant, provider_process.certified(proof), after, evidence=evidence)

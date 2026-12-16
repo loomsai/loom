@@ -60,7 +60,7 @@ def test_an_org_admin_neither_reads_nor_resolves_a_restricted_namespaces_failure
         "loom.namespaces",
         [
             [org, ns, "ops@pfail.invalid", "", [], True, "memory", "private", cls, now, now]
-            for ns, cls in ((restricted, "restricted"), (ordinary, ""))
+            for ns, cls in ((restricted, "restricted"), (ordinary, "standard"))
         ],
         column_names=[
             "org",

@@ -1,6 +1,8 @@
-{{- range $k, $_ := .Values.settingsFile }}
+{{- $settingsFile := dict }}
+{{- $_ := include "loom.settingsFileMap" (list . $settingsFile) }}
+{{- range $k, $_ := $settingsFile }}
 {{- if has (printf "LOOM_%s" (upper $k)) (include "loom.guardedNames" $ | fromJsonArray) }}
-{{- fail (printf "set %s through %s, not settingsFile" $k (include "loom.guardedThrough" (dict "key" $k "root" $))) }}
+{{- fail (printf "set %s through %s, not settingsFile or settingsFileWithPostgres" $k (include "loom.guardedThrough" (dict "key" $k "root" $))) }}
 {{- end }}
 {{- end }}
 {{- /* Rendered and mounted even when empty: a pod of the previous ReplicaSet started

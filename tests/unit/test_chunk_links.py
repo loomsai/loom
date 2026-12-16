@@ -122,18 +122,19 @@ class _ErasureCH:
         return [{"mutation_id": "m", "is_done": 1, "parts_to_do": 0, "latest_fail_reason": ""}]
 
 
-def test_erasure_tombstones_the_provenance_tables_in_both_scopes() -> None:
-    assert graph_steps._LINK_TABLES_TOMBSTONE == (
+def test_erasure_deletes_the_provenance_tables_in_both_scopes() -> None:
+    assert graph_steps._SOURCE_LINK_TABLES == (
         "loom.memory_belief_sources",
         "loom.memory_chunk_sources",
     )
     for run in (
-        lambda ch: graph_steps.tombstone_source_links_by_namespace("o", "ns", ch=ch),
-        lambda ch: graph_steps.tombstone_source_links_by_user("o", "alice", ch=ch),
+        lambda ch: graph_steps.delete_source_links_by_namespace("o", "ns", ch=ch),
+        lambda ch: graph_steps.delete_source_links_by_user("o", "alice", ch=ch),
     ):
         ch = _ErasureCH()
         asyncio.run(run(ch))
-        assert [s.split("ALTER TABLE ")[1].split()[0] for s in ch.execute_calls] == list(
-            graph_steps._LINK_TABLES_TOMBSTONE
-        )
+        # mutations: neither table is in LIGHTWEIGHT_PURGE_TABLES
+        assert [s.split()[:4] for s in ch.execute_calls] == [
+            ["ALTER", "TABLE", t, "DELETE"] for t in graph_steps._SOURCE_LINK_TABLES
+        ]
     assert "loom.memory_chunk_sources" in erasure_census.census_tables("user_id")

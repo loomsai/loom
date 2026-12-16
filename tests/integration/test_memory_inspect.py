@@ -135,7 +135,7 @@ async def test_inspect_splits_own_from_others_and_changes_nothing(
         # The server checks a token it is sent even with auth off, so a writer never
         # reads the policy.
         assert settings["extraction_policy"] is None
-        assert "org admin" in settings["extraction_policy_unavailable"]
+        assert "an admin of the namespace" in settings["extraction_policy_unavailable"]
         async with httpx.AsyncClient(base_url=control_plane_url, timeout=30) as anon:
             # An inspection names no agent, so the probe adds no call to the agent's count.
             anonymous = await anon.post(

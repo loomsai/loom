@@ -1,9 +1,40 @@
+---
+title: Procedures and learnings
+description: Use procedural memory to give AI agents reusable steps for recurring tasks. Find matching procedures, inspect prior runs, and review candidate lessons.
+seo:
+  title: Procedural memory for AI agents
+---
+
 # Procedures and learnings
 
-This page covers what an agent learns from doing, as opposed to facts it is told:
-procedures ("how to do X", a graph of steps learned from reported runs), reflections
-(lessons written at the end of a run) and learnings (a review queue of candidate facts an
-admin promotes). Typed records are in [writing memory](./writing.md#typed-records).
+Procedural memory gives AI agents reusable steps for recurring tasks and evidence from
+earlier runs. In Loom, a procedure stores the steps and allowed transitions. An agent
+finds a procedure for its situation, runs the steps, and reports the path and outcome.
+[Reflections](#reflections) keep lessons about specific runs. The
+[learnings review queue](#learnings-review-queue) holds candidate facts for a reviewer.
+Typed records are in [writing memory](./writing.md#typed-records).
+
+## Use procedural memory for a recurring task
+
+For a recurring release check, keep the approval rules and expected test results in the
+versioned runbook or skill. Use a procedure to capture the steps agents follow and the
+branches they take when a check fails or needs human review.
+
+- Before reusing a procedure, match it against the current task and check its author,
+  [trust status](#matching), and prior outcomes. Have the agent check the current runbook
+  revision before following the steps.
+- After the task, report the path and outcome with `procedure.record_run`. Include failed
+  attempts so a later agent can see where earlier runs got stuck. Use
+  [learning from runs](#learning-from-runs) to inspect which paths worked and which steps
+  regularly failed.
+
+Start with the [worked procedure example](#example) to register a procedure, find it by
+situation, and report one execution.
+
+To inspect a saved procedure in the dashboard, select its namespace in **Memories**
+and open the procedure by its key. The drawer shows when to use it, its steps or
+workflow, and the run outcomes Loom has summarized. Open **Stored value** to see
+the full procedure record.
 
 ## Procedures
 
@@ -124,14 +155,23 @@ a run (with an empty path) for any procedure key in `memories_used`; an agent th
 ### Revisions are gated
 
 `procedure.revise` takes a full `graph` and a `reason`, keeps the statistics of surviving
-node ids, and holds the prior graph as `pending_revision`. Later runs carry the new
-revision, and `procedure.evolve` compares them with the prior revision's:
+node ids, serves the new graph at once, and holds the last accepted graph as
+`pending_revision`. Later runs carry the new revision, and `procedure.evolve` compares them
+with the accepted revision's. A revision proposed while another is still under test
+replaces it (`superseded` in the history) and is judged against the same accepted
+revision. Proposing the accepted graph again withdraws the revision under test, even if
+that graph was once rejected. The reply's `outcome` is `opened`, `superseded` or
+`withdrawn`. After a withdrawal or a revert the accepted graph serves under a new revision
+number, and the gate judges the next revision on the accepted graph's runs under every
+number it served under, success and cost alike.
 
-| Gate                         | Parameters (defaults)                                                                                                                 |
-| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `gate_mode="sprt"` (default) | Sequential probability ratio test: `gate_min_drop` 0.15, `gate_alpha` 0.05, `gate_beta` 0.20, `gate_max_runs` 50, `gate_min_runs` 3.  |
-| `gate_mode="margin"`         | A fixed `gate_margin` on the success-rate difference.                                                                                 |
-| Cost                         | A revision whose successful runs cost more than `gate_cost_tolerance` (0.25) above the prior's is reverted (`gate_cost_min_samples`). |
+The gate:
+
+| Gate                         | Parameters (defaults)                                                                                                                                                                     |
+| ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `gate_mode="sprt"` (default) | Sequential probability ratio test: `gate_min_drop` 0.15, `gate_alpha` 0.05, `gate_beta` 0.20, `gate_max_runs` 50, `gate_min_runs` 3.                                                      |
+| `gate_mode="margin"`         | A fixed `gate_margin` on the success-rate difference.                                                                                                                                     |
+| Cost                         | A revision whose successful runs cost more than `gate_cost_tolerance` (0.25) above the accepted graph's, pooled over every number it served under, is reverted (`gate_cost_min_samples`). |
 
 The sequential test decides as soon as the evidence is strong enough. A reverted revision
 goes into `rejected_revisions`, and `procedure.revise` refuses to re-propose it unless
@@ -184,7 +224,15 @@ unfiltered recall, because it is a hypothesis about process, not a fact. Read re
 with `memory.search(memory_type="reflection")`.
 
 - `run.complete(reflection=...)` writes the agent's own lesson ([runs](../runs.md)).
-- The `reflection_distill` worker (off by default; makes model calls) pairs confidently
+- The `reflection_distill` worker (off by default; makes model calls) labels each session
+  from its digest and, when the session's run recorded them, the run's goal and final
+  response. The run is the one the digest records or, when it records none, the newest run
+  of the same agent, user and session. A session whose run is still active waits for the
+  run to complete, up to `reflection_distill_active_run_wait_hours` after it began. Meanwhile
+  it takes no label and none of the pass's `reflection_distill_max_judged_per_pass` slots:
+  the pass reads past it, at most `reflection_distill_max_pages_per_pass` pages of that
+  many sessions. Keep the wait shorter than `reflection_distill_lookback_days`: a session
+  still waiting when its digest leaves the lookback is never labelled. It pairs confidently
   failed sessions with their nearest successful ones and distils the difference.
 
 ## Learnings review queue
@@ -231,8 +279,17 @@ extraction quality; pass `source_kind="assistant_turn"` for the bot rules.
 | `learnings.review`  | admin  | `decision` `promote` or `reject`, with `reason`. `destination`: `memory` (the shared zone for a supporters candidate, a namespace row under the approver's `user_id` for a conversation-seeded fact, the agent's `user_id` '-' row for a bot's rule), `knowledge` or `both`; unset, `knowledge` for a bot's rule and `memory` otherwise. A `definition` candidate is refused for `memory` and `both`: it is promoted with `memory.promote`. |
 | `learnings.quality` | viewer | Per-namespace pending / promoted / rejected counts and the approve ratio.                                                                                                                                                                                                                                                                                                                                                                   |
 
-`learnings.list` and `learnings.review` are HTTP and SDK only (`bot.learnings`). A
-promotion to `memory` carries the candidate id, so
+`learnings.list` and `learnings.review` are served over HTTP and not over MCP: the SDK
+(`bot.learnings`) and `loom learnings` reach them. From a terminal,
+`loom learnings list --namespace <ns>` lists the candidates that wait and
+`loom learnings show <id>` prints one whole. `loom learnings accept <id>` stores it, in
+the place `--destination` names (`memory`, `knowledge` or `both`),
+`loom learnings reject <id> --reason "<why>"` rejects it, and
+`loom learnings rewrite <id> --from <file>` stores your own text in place of a curator's
+draft. The three print what they would decide and send nothing until `--apply`; a
+curator's draft is accepted and rewritten with `--sha256`, the hash `show` printed.
+
+A promotion to `memory` carries the candidate id, so
 [`memory.lineage`](./history-and-provenance.md#lineage) traces it back to the candidate.
 Reviewing a candidate again with the decision it already holds is a no-op; rejecting a
 promoted candidate marks it rejected and leaves what the promotion wrote (delete a
@@ -268,6 +325,9 @@ candidate does. Field lists:
 
 Definition drafts from knowledge gaps and query history are visible only to namespace
 admins, including their queue counts and lineage. Approving one publishes its complete
-value, including supporting SQL, to namespace readers. See [definition
+value, including supporting SQL and the tables and columns the source read for it, to
+namespace readers. See [definition
 drafts](../../architecture/definition-drafts.md) for source setup, review conflicts and
 interrupted promotion.
+
+See [Using retrieved guidance](history-and-provenance.md#using-retrieved-guidance) for the next step on a maintained result.

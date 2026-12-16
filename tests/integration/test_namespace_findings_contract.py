@@ -75,7 +75,10 @@ async def test_findings_cite_the_revision_memory_get_serves(
         assert [(e["agent"], e["content_sha256"]) for e in stale["evidence"]] == [
             ("t", upd["content_sha256"])
         ]
-        assert rep["coverage"]["rules_skipped"] == []
+        # the org indexes no repository: `event_stale` does not apply, and that is named
+        # without making the report incomplete
+        assert rep["coverage"]["rules_skipped"] == [] and rep["coverage"]["complete"]
+        assert rep["skipped"] == ["event_stale: repo_not_indexed"]
 
 
 @pytest.mark.asyncio
@@ -276,3 +279,29 @@ async def test_hot_key_samples_are_not_complete_beside_a_cold_key(
         f = await eventually(audited, description="the gets reach the ledger")
         assert [s["memory_key"] for s in f["samples"]] == ["lease/worker"]
         assert f["samples_complete"] is False
+
+
+@pytest.mark.asyncio
+async def test_search_query_calls_count_as_searches_in_the_audit(
+    control_plane_url, mint_test_token
+) -> None:
+    """The ledger rows of `search.query` (what MCP's `loom_search` runs) are searches, as
+    those of `memory.search` and `memory.ask` are."""
+    from loom import Agent
+
+    ns = f"fc-{uuid.uuid4().hex[:6]}"
+    tok = mint_test_token(org=ORG, namespaces=[ns], roles=["writer"], subject="findings")
+    async with Agent(
+        org=ORG, namespace=ns, agent="t", base_url=control_plane_url, api_key=tok
+    ) as a:
+        await a.memory.set("team/fact", "Deploys happen on Tuesdays.", memory_type="semantic")
+        for _ in range(3):
+            await a.call("search.query", {"query": "when are deploys", "namespace_scope": "this"})
+        await a.memory.search("when are deploys", top_k=3)
+
+        async def audited() -> Any:
+            out = await a.call("namespace.audit", {"window_seconds": 3600})
+            return out["summary"] if out["summary"]["searches"] >= 4 else None
+
+        summary = await eventually(audited, description="the searches reach the ledger")
+        assert summary["searches"] == 4

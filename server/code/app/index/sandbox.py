@@ -1,29 +1,34 @@
 """The one isolation boundary for repository jobs (clone, fetch, submodules,
 dependency installs, compiler-tier harnesses): they run what a repository ships.
-`run_job` runs each inside bubblewrap when the host supports it, else as a plain
-child process; `sandbox_available()` says which. What the sandbox mounts, limits
-and lets out is in docs/operations/code-index-operations.md (repository job sandbox).
+`run_job` runs each inside bubblewrap on Linux and under a Seatbelt profile on macOS
+when the host supports it, else as a plain child process; `sandbox_available()` says
+which. What the sandbox mounts, limits and lets out is in
+docs/operations/code-index-operations.md (repository job sandbox).
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import fcntl
+import functools
+import json
 import logging
 import os
 import platform
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
 import tempfile
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Required, TypedDict, Unpack
 
-from server.code.app.index import git_proxy
+from server.code.app.index import git_proxy, output_mask
 from server.code.domain.index.state import GIT_PROXY_SANDBOX_REFUSAL, SANDBOX_REQUIRED_REFUSAL
 from server.core import readiness
 from server.settings import settings
@@ -44,6 +49,11 @@ _HOME_INSIDE = "/tmp/home"
 _STDOUT_LIMIT = 64 * 1024 * 1024  # not a setting: the parent's memory bound against a hostile job
 _TAIL_BYTES = 1024 * 1024
 _READ_CHUNK = 64 * 1024
+# What a value the job's `forwarded` names reads as in its output.
+FORWARDED_MASK = b"<forwarded-value>"
+# What a job's output reads as when a value its `forwarded` names is too short to mask
+# (`output_mask.maskable`).
+FORWARDED_WITHHELD = b"output withheld: a forwarded value is too short to mask reliably"
 # How long a killed job's pipes may stay open. Outside the sandbox a process that
 # left the job's session (setsid) can hold them for as long as it runs.
 _REAP_GRACE_S = 5.0
@@ -68,6 +78,76 @@ _SYSTEM_PATHS = (
     "/etc/group",
     "/etc/nsswitch.conf",
 )
+
+# macOS: each job runs under a Seatbelt profile (`_seatbelt_profile`), started by
+# seatbelt_exec.py, in place of bwrap.
+_SEATBELT = sys.platform == "darwin"
+# Linux: each job starts at OOM score 1000 (`oom_argv`); macOS has no such score.
+_LINUX = sys.platform == "linux"
+_SEATBELT_EXEC = Path(__file__).with_name("seatbelt_exec.py")
+# What a macOS job may read besides its own paths, the toolchains, the server's python
+# and /dev's sinks and random sources (`_SEATBELT_BASE`): the system, the command line
+# tools, the user database and CA certificates ssh and git look themselves up in, and
+# the links /bin/sh and /etc/localtime go through. Nothing else of /etc, /private/var,
+# /Users, /Volumes or /opt.
+_SEATBELT_SYSTEM = (
+    "/System",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/Library/Developer",
+    "/private/etc/ssl",
+    "/private/etc/passwd",
+    "/private/etc/group",
+    "/private/etc/services",
+    "/private/etc/protocols",
+    "/private/var/db/timezone",
+    "/private/var/select",
+)
+_XCODE_SELECT_LINK = "/private/var/db/xcode_select_link"
+_XCODE_SELECT = "/usr/bin/xcode-select"
+_XCODE_DEFAULT = "/Applications/Xcode.app/Contents/Developer"
+# `(deny default)` refuses what no rule names, but not every operation: on macOS 26
+# process information, System V shared memory and I/O Registry properties stay allowed
+# under it, so every refusal a job relies on is named as well. Among rules on one
+# operation the last that matches applies. A job forks, reads sysctls (node, go and
+# rustc abort without) but not another process's arguments or environment
+# (kern.procargs), and opens POSIX named semaphores (Python's multiprocessing locks; a
+# job can open one of the uid's whose name it knows). It signals, inspects and takes the
+# task ports (what a debugger or `ps` uses) of its own processes alone. Reads: nothing
+# but the root directory itself and /dev's sinks and random sources, then what
+# `_SEATBELT_SYSTEM` and the job's paths add; any file's metadata (stat, readlink) stays
+# readable, so a path resolves. Programs run only where reads are allowed: Seatbelt
+# checks process-exec apart from file-read-data, so `_seatbelt_profile` names it beside
+# them. No other device: the uid's terminals (/dev/ttys*) would show what the operator
+# types. Writes: only /dev's sinks and the job's writable paths. No network but what the
+# profile adds for a network job (`_seatbelt_profile`), no Mach service (the user
+# database, DNS, the keychain), no shared memory, POSIX or System V, which any process
+# of the uid could open by name or key (Linux's own ipc namespace), no device driver and
+# no I/O Registry property (the host's serial number and hardware UUID). A hard link,
+# clone or rename of a file needs the write or read access these rules already refuse
+# outside the job.
+_SEATBELT_BASE = """(version 1)
+(deny default)
+(allow process-fork sysctl-read ipc-posix-sem)
+(deny network*)
+(deny mach-lookup)
+(deny ipc-posix-shm* ipc-sysv*)
+(deny iokit-open iokit-get-properties)
+(deny signal process-info* mach-priv-task-port mach-task-read mach-task-inspect
+  mach-task-name)
+(allow signal process-info* mach-priv-task-port mach-task-read mach-task-inspect
+  mach-task-name (target same-sandbox))
+(deny sysctl-read (sysctl-name-prefix "kern.procargs"))
+(deny file-read*)
+(allow file-read-metadata)
+(allow file-read* (literal "/") (literal "/dev/null") (literal "/dev/zero")
+  (literal "/dev/random") (literal "/dev/urandom") (literal "/dev/tty")
+  (literal "/dev/dtracehelper") (subpath "/dev/fd"))
+(deny file-write*)
+(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty")
+  (literal "/dev/dtracehelper") (subpath "/dev/fd"))
+"""
 
 # seccomp: syscalls a repository job never needs, as (x86_64, aarch64) numbers.
 _DENIED_SYSCALLS = {
@@ -114,9 +194,21 @@ SECCOMP_RET_ALLOW = 0x7FFF0000
 
 @dataclass(frozen=True)
 class JobResult:
+    """A repository job's exit and its output, the values it carries masked
+    (`run_job`). Only the tiers' failure classification reads stdout as printed
+    (`printed`)."""
+
     returncode: int
     stdout: bytes
     stderr: bytes
+    _printed: output_mask.Unmasked | None = field(default=None, repr=False, compare=False)
+
+    def printed(self) -> output_mask.Unmasked:
+        """stdout as the job printed it, for failure classification: it gives out only
+        a kind or masked text (`output_mask.Unmasked`)."""
+        if self._printed is not None:
+            return self._printed
+        return output_mask.Unmasked(self.stdout)  # nothing was masked
 
 
 def seccomp_filter(machine: str = "") -> bytes:
@@ -153,9 +245,9 @@ _disable_userns = False
 
 
 def sandbox_available() -> bool:
-    """Whether repository jobs run inside the sandbox on this host (bwrap and
-    prlimit installed, a seccomp table for the architecture, a trivial job runs).
-    Probed once per process."""
+    """Whether repository jobs run inside the sandbox on this host (Linux: bwrap and
+    prlimit installed, a seccomp table for the architecture; macOS: Seatbelt; on
+    either, a trivial job runs). Probed once per process."""
     global _available
     if _available is None:
         _available = _probe()
@@ -172,10 +264,45 @@ def sandbox_available() -> bool:
     return _available
 
 
+def job_owed() -> bool:
+    """A repository job can be owed: this deployment indexes a repository itself and the
+    poller is on, or the deployment requires the sandbox."""
+    from server.code.domain.index.repos import known_repo_count
+
+    return settings.code_sandbox_required or (
+        settings.code_ingest_enabled and known_repo_count() > 0
+    )
+
+
+async def probe_where_owed() -> None:
+    """Probe, off the event loop, once a repository job can be owed here. `/v1/health`
+    reports only what this process has probed, and a web process runs no repository job
+    that would probe it."""
+    if _available is None and job_owed():
+        await asyncio.to_thread(sandbox_available)
+
+
 def sandbox_state() -> bool | None:
     """The probe's answer if this process has probed, else None (no probe here:
     `/v1/health` must not spawn processes)."""
     return _available
+
+
+SEATBELT_SSH_REFUSAL = (
+    "an ssh remote cannot be reached from a repository job on macOS: its sandbox keeps "
+    "ssh from the user database and the server's keys; use an https remote with an "
+    "access token"
+)
+
+
+def remote_refusal(remote: str) -> str:
+    """Why a repository job on this host cannot reach `remote`, '' when it can: under
+    the macOS profile ssh fails before it connects, as it cannot look its own user up
+    (no Mach service)."""
+    from server.code.app.index.gitrepo import is_local_remote
+
+    ssh = not remote.startswith("https://") and not is_local_remote(remote)
+    return SEATBELT_SSH_REFUSAL if _SEATBELT and _available and ssh else ""
 
 
 # What `/v1/health` and `/v1/health/ready` (no token) say of a layout refusal, which
@@ -195,6 +322,35 @@ def readiness_check() -> readiness.CheckResult:
 
 
 def _probe() -> bool:
+    if _SEATBELT:
+        return _probe_seatbelt()
+    return _probe_bwrap()
+
+
+def _probe_seatbelt() -> bool:
+    """A trivial job under a profile like every job's."""
+    scratch = tempfile.mkdtemp(prefix="loom-probe-")
+    try:
+        argv = _seatbelt_argv(["true"], _seatbelt_profile([Path(scratch)], [], None), budget=False)
+        done = subprocess.run(
+            argv,
+            capture_output=True,
+            timeout=10,  # not a setting: a probe that runs `true`
+            env={"PATH": os.defpath},
+            cwd=scratch,
+            start_new_session=True,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        logger.warning("sandbox probe failed: %s", e)
+        return False
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    if done.returncode != 0:
+        logger.warning("sandbox probe failed: %s", done.stderr.decode(errors="replace")[-300:])
+    return done.returncode == 0
+
+
+def _probe_bwrap() -> bool:
     global _disable_userns
     bwrap = shutil.which("bwrap")
     missing = [name for name in ("bwrap", "prlimit") if not shutil.which(name)]
@@ -300,6 +456,112 @@ def _bwrap_argv(argv: Sequence[str], *, scratch: str, binds: list[str], fd: int)
     return [*args, "--", prlimit, f"--nproc={nproc}:{nproc}", "--", *argv]
 
 
+def _quoted(path: str) -> str:
+    """`path` as a Seatbelt string literal."""
+    return '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _forms(path: Path | str) -> list[str]:
+    """The spellings a Seatbelt rule names for `path`: as given and resolved (the
+    kernel matches the resolved one; /tmp and /var are links into /private)."""
+    given = os.path.abspath(path)
+    return sorted({given, os.path.realpath(given)})
+
+
+def _developer_dirs() -> tuple[str, ...]:
+    """The Xcodes whose tools /usr/bin/git and the other xcrun shims run, each as its
+    bundle (the command line tools are under /Library/Developer): the one `xcode-select`
+    chose (its link), else the one xcrun's search finds, and DEVELOPER_DIR, which a
+    tier may forward to a job. Nothing that is not a directory: a git job then fails,
+    and none runs unconfined."""
+    linked = os.path.islink(_XCODE_SELECT_LINK)
+    chosen = os.path.realpath(_XCODE_SELECT_LINK) if linked else _xcode_select_default()
+    out = [_XCODE_SELECT_LINK] if linked else []
+    for path in (chosen, os.environ.get("DEVELOPER_DIR", "")):
+        if not (os.path.isabs(path) and os.path.isdir(path)):
+            continue
+        head, sep, _ = os.path.realpath(path).partition(".app/")
+        bundle = head + ".app" if sep else head
+        if bundle not in out:
+            out.append(bundle)
+    return tuple(out)
+
+
+@functools.cache
+def _xcode_select_default() -> str:
+    """The developer directory xcrun picks with no link: what `xcode-select -p` prints
+    (Xcode.app, else the command line tools), run once outside any job and without the
+    server's DEVELOPER_DIR, which a job does not carry and which would replace the
+    answer; the default Xcode when it fails. Never raises: the probe builds a profile,
+    and a probe that fails leaves every job unconfined."""
+    env = {k: v for k, v in os.environ.items() if k != "DEVELOPER_DIR"}
+    try:
+        done = subprocess.run(
+            [_XCODE_SELECT, "-p"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=10,  # not a setting: a local binary that prints a path
+        )
+    except (OSError, subprocess.SubprocessError):
+        return _XCODE_DEFAULT
+    answer = done.stdout.strip()
+    usable = done.returncode == 0 and os.path.isabs(answer) and os.path.isdir(answer)
+    return answer if usable else _XCODE_DEFAULT
+
+
+def _seatbelt_profile(
+    writable: Sequence[Path], readonly: Sequence[Path], network: tuple[int, str] | None
+) -> str:
+    """A macOS job's profile: `_SEATBELT_BASE`, the system paths, then Loom's data and
+    the job's paths in `_binds`'s order (parents before children, read-only last at
+    equal depth), each later rule winning where it covers an earlier one. Loom's data
+    is readable only where the job's own paths lie inside it (its checkout or mirror),
+    as under bwrap. With `network` = (relay port, proxy socket) the job may connect to
+    those two alone."""
+    rules = [_SEATBELT_BASE]
+    if network is not None:
+        port, sock = network
+        rules.append(
+            f'(allow network-outbound (remote ip "localhost:{port}")\n'
+            f"  (remote unix-socket (path-literal {_quoted(os.path.realpath(sock))})))\n"
+        )
+    system = [form for p in (*_SEATBELT_SYSTEM, *_developer_dirs()) for form in _forms(p)]
+    rules.append(
+        "(allow file-read* process-exec"
+        + "".join(f" (subpath {_quoted(p)})" for p in system)
+        + ")\n"
+    )
+    # One operation set throughout: a rule on file-read-data outranks one on
+    # file-read* wherever it sits, so the order decides only among equals.
+    reads = "file-read-data file-read-xattr process-exec"
+    deny = f"(deny {reads} file-write* (subpath {{}}))"
+    allow_rw = f"(allow {reads} file-write* (subpath {{}}))"
+    allow_ro = f"(allow {reads} (subpath {{0}}))\n(deny file-write* (subpath {{0}}))"
+    entries = [(form, 0, deny) for p in _protected_paths(readonly) for form in _forms(p)]
+    entries += [(form, 1, allow_rw) for p in writable for form in _forms(p)]
+    entries += [(form, 2, allow_ro) for p in readonly for form in _forms(p)]
+    entries.sort(key=lambda entry: (len(Path(entry[0]).parts), entry[1]))
+    rules += [rule.format(_quoted(form)) + "\n" for form, _, rule in entries]
+    return "".join(rules)
+
+
+def _seatbelt_argv(argv: Sequence[str], profile: str, *, budget: bool = True) -> list[str]:
+    """seatbelt_exec.py setting the job's rlimits and running `argv` confined to
+    `profile`: macOS has no prlimit, and no Python of the server's runs between fork and
+    exec. No memory limit: macOS refuses to lower RLIMIT_DATA and RLIMIT_AS. Without
+    `budget` (the probe) `nproc` is null and the uid's process count is not checked: a
+    busy uid at start must not read as no sandbox, which would leave every later job
+    unconfined. The launcher refuses limits that leave `nproc` out."""
+    mib = 1024 * 1024
+    limits = {
+        "cpu": settings.code_sandbox_cpu_seconds,
+        "fsize": settings.code_sandbox_max_file_mb * mib,
+        "nproc": settings.code_sandbox_max_pids if budget else None,
+    }
+    return [sys.executable, "-I", str(_SEATBELT_EXEC), json.dumps(limits), profile, "--", *argv]
+
+
 def tool_mounts(path: Path) -> list[Path]:
     """What to mount for a tool at `path` (a binary or its directory): a `bin`
     directory's parent when that is safe (node's lib, go's pkg sit beside it),
@@ -328,10 +590,11 @@ def _exposes_data(path: Path) -> bool:
     such as var/bin/scip-clang, may)."""
     from server.core.paths import REPO_ROOT
 
-    data = _data_paths()
-    no_dirs_under = _var_and_home()
-    for p in {path.absolute(), path.resolve()}:
-        if any(q.is_relative_to(p) for q in [*data, *no_dirs_under, REPO_ROOT]):
+    data = [q for d in _data_paths() for q in _spellings(d)]
+    no_dirs_under = [q for d in _var_and_home() for q in _spellings(d)]
+    held = [*data, *no_dirs_under, *_spellings(REPO_ROOT)]
+    for p in _spellings(path):
+        if any(q.is_relative_to(p) for q in held):
             return True
         if any(p.is_relative_to(q) for q in data):
             return True
@@ -340,11 +603,43 @@ def _exposes_data(path: Path) -> bool:
     return False
 
 
+def _spellings(path: Path) -> set[Path]:
+    """`path` as given, resolved and as the volume spells it, the forms a containment
+    check compares. APFS by default matches names case-insensitively, and so does
+    Seatbelt: a PATH entry spelled `/Users/x/LIBRARY` or `/USERS/x` is the server's
+    HOME or inside it, though no string comparison of the given spelling says so."""
+    return {path.absolute(), path.resolve(), _on_disk(path)}
+
+
+def _on_disk(path: Path) -> Path:
+    """`path` resolved, on macOS in the spelling the volume holds (fcntl F_GETPATH on
+    its longest existing part); elsewhere, or when that part cannot be opened, resolved
+    alone."""
+    resolved = path.resolve()
+    if sys.platform != "darwin":
+        return resolved
+    found, tail = resolved, []
+    while not found.exists() and found != found.parent:
+        tail.append(found.name)
+        found = found.parent
+    try:
+        fd = os.open(found, os.O_EVTONLY)  # no read permission needed
+    except OSError:
+        return resolved
+    try:
+        spelled = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024))  # MAXPATHLEN
+    except OSError:
+        return resolved
+    finally:
+        os.close(fd)
+    return Path(os.fsdecode(spelled.split(b"\0", 1)[0])).joinpath(*reversed(tail))
+
+
 def _readonly_paths(env: Mapping[str, str], readonly: Sequence[Path]) -> list[Path]:
     """The caller's read-only paths, the server's python (harness converters and
     the relay run it) and the toolchains on the job's PATH (absolute entries
     only, through `tool_mounts`). Never the server's HOME or a directory above it."""
-    home = Path.home()
+    home = _spellings(Path.home())
     found = [Path(p) for p in env.get("PATH", "").split(":") if p.startswith("/")]
     from_path = [mount for p in found for mount in tool_mounts(p)]
     _refuse_in_data(_own_mounts())
@@ -352,8 +647,9 @@ def _readonly_paths(env: Mapping[str, str], readonly: Sequence[Path]) -> list[Pa
     out: list[Path] = []
     for p in paths:
         p = p.absolute()
-        holds_home = home.is_relative_to(p)
-        system = any(p.is_relative_to(d) for d in _SYSTEM_PATHS)
+        forms = _spellings(p)
+        holds_home = any(h.is_relative_to(q) for h in home for q in forms)
+        system = any(p.is_relative_to(d) for d in _system_paths())
         if not (holds_home or system or p in out) and p.exists():
             out.append(p)
     return out
@@ -364,9 +660,14 @@ def _python_mounts() -> list[Path]:
     return [Path(sys.prefix), Path(sys.base_prefix)]
 
 
+def _system_paths() -> tuple[str, ...]:
+    """What every job on this platform sees of the host's system."""
+    return _SEATBELT_SYSTEM if _SEATBELT else _SYSTEM_PATHS
+
+
 def _own_mounts() -> list[Path]:
     """The mounts Loom adds on its own: the server's python and the system paths."""
-    return [*_python_mounts(), *map(Path, _SYSTEM_PATHS)]
+    return [*_python_mounts(), *map(Path, _system_paths())]
 
 
 def _refuse_in_data(paths: Sequence[Path]) -> None:
@@ -374,9 +675,9 @@ def _refuse_in_data(paths: Sequence[Path]) -> None:
     is or sits inside a data path would show that data, and no empty mount over
     it can help: such a host layout runs no sandboxed job. The job's own checkout
     and mirror sit there by design and are not passed here."""
-    data = [q for d in _data_paths() for q in {d, d.resolve()}]
+    data = [q for d in _data_paths() for q in _spellings(d)]
     for path in paths:
-        for p in {path.absolute(), path.resolve()}:
+        for p in _spellings(path):
             if any(p.is_relative_to(q) for q in data):
                 raise PermissionError(
                     f"sandbox: {path} is inside Loom's data; refusing to mount it"
@@ -404,7 +705,7 @@ def _binds(writable: Sequence[Path], readonly: Sequence[Path], egress_dir: str) 
     sources += [(os.path.abspath(p), 2, "--ro-bind") for p in readonly]
     mounts = [(dest, rank, [flag, dest, dest]) for dest, rank, flag in sources]
     system = [p for p in _SYSTEM_PATHS if not os.path.islink(p) and os.path.exists(p)]
-    hidden = _hidden([*system, *(dest for dest, _, _ in sources)])
+    hidden = _hidden([*system, *(dest for dest, _, _ in sources)], readonly)
     mounts += [(dest, 0, args) for dest, args in hidden]
     mounts.sort(key=lambda mount: (len(Path(mount[0]).parts), mount[1]))
     out = [arg for _, _, args in mounts for arg in args]
@@ -426,19 +727,29 @@ def _var_and_home() -> list[Path]:
     return [Path("var").absolute(), REPO_ROOT / "var", Path.home().absolute()]
 
 
-def _protected_paths() -> list[Path]:
-    """What no job may read wherever it sits: Loom's data, var/ and the server's HOME.
-    The install root is not covered: the server's python may run from it."""
-    return [*_data_paths(), *_var_and_home()]
+# A prefix whose var/ a system mount shows (Homebrew on an Intel Mac).
+_SYSTEM_PREFIXES = ("/usr/local",)
 
 
-def _hidden(sources: Sequence[str]) -> list[tuple[str, list[str]]]:
-    """(path, bwrap args) covering each protected path that lies strictly inside a
-    mounted source (blobs inside a python prefix, var/ under /usr): an empty tmpfs
-    over a directory, /dev/null over a file. A source that is itself inside a
-    protected path (the job's checkout or mirror) is the job's own and stays."""
+def _protected_paths(readonly: Sequence[Path]) -> list[Path]:
+    """What no job may read wherever it sits: Loom's data, var/, the server's HOME, and
+    the var/ of /usr/local and of each of the job's read-only mounts. A package
+    manager keeps the data of the services it runs there, beside the bin/ whose parent
+    `tool_mounts` mounts (Homebrew's var/postgresql@17, var/mysql). Such a prefix's
+    etc/ stays readable: Homebrew's TLS libraries read their CA certificates there. The
+    install root is not covered: the server's python may run from it."""
+    state = [p / "var" for p in [*map(Path, _SYSTEM_PREFIXES), *readonly]]
+    return [*_data_paths(), *_var_and_home(), *state]
+
+
+def _hidden(sources: Sequence[str], readonly: Sequence[Path]) -> list[tuple[str, list[str]]]:
+    """(path, bwrap args) covering each protected path (`_protected_paths` of the job's
+    `readonly` mounts) that lies strictly inside a mounted source (blobs inside a python
+    prefix, var/ under /usr or a toolchain's prefix): an empty tmpfs over a directory,
+    /dev/null over a file. A source that is itself inside a protected path (the job's
+    checkout or mirror) is the job's own and stays."""
     out: dict[str, list[str]] = {}
-    for protected in _protected_paths():
+    for protected in _protected_paths(readonly):
         for source in sources:
             dest = _inside(protected, Path(source))
             if dest is None or dest in out:
@@ -460,18 +771,22 @@ def _inside(protected: Path, source: Path) -> str | None:
     return None
 
 
-def _network_env(env: dict[str, str]) -> None:
-    """Point git, curl, go, npm and ssh at the relay; plain http has no route."""
+def _network_env(env: dict[str, str], relay_url: str, relay: str, sock: str, home: str) -> None:
+    """Point git, curl, go, npm and ssh at the relay (`relay_url`; for ssh the script
+    at `relay` and the proxy's socket `sock`, as the job sees them); plain http has no
+    route."""
     from server.code.app.index.gitrepo import add_git_config
 
     for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY"):
-        env[key] = RELAY_URL
+        env[key] = relay_url
+    # Modern Yarn reads its own proxy settings.
+    env["YARN_HTTP_PROXY"] = env["YARN_HTTPS_PROXY"] = relay_url
     env["NO_PROXY"] = env["no_proxy"] = ""
-    add_git_config(env, "http.proxy", RELAY_URL)
-    proxy = f"{sys.executable} -I {_RELAY_INSIDE} connect %h %p {_EGRESS_INSIDE}/proxy.sock"
+    add_git_config(env, "http.proxy", relay_url)
+    proxy = f"{sys.executable} -I {relay} connect %h %p {sock}"
     env["GIT_SSH_COMMAND"] = (
         f"ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new "
-        f"-o UserKnownHostsFile={_HOME_INSIDE}/known_hosts -o 'ProxyCommand={proxy}'"
+        f"-o UserKnownHostsFile={home}/known_hosts -o 'ProxyCommand={proxy}'"
     )
 
 
@@ -494,6 +809,29 @@ def _prlimit_argv() -> list[str]:
     return [prlimit, *(f"{option}={value}:{value}" for option, value in _rlimits()), "--"]
 
 
+@functools.cache
+def _choom() -> str | None:
+    """util-linux's `choom`, looked up once per process."""
+    choom = shutil.which("choom")
+    if choom is None:
+        logger.warning(
+            "choom not on PATH: repository jobs and git gc start at the server's OOM score"
+        )
+    return choom
+
+
+def oom_argv() -> list[str]:
+    """`choom` starting a job at OOM score 1000 before it execs; each process it forks
+    inherits that. The kernel ranks a process by its memory plus score/1000 of the
+    memory the OOM applies to, so the job gets a head start of (1000 - the server's
+    score)/1000 of it: more than all of it in a Guaranteed pod, about an eighth in a
+    default Burstable one. Nothing off Linux or without choom: the job then runs at the
+    server's score."""
+    if not _LINUX or (choom := _choom()) is None:
+        return []
+    return [choom, "-n", "1000", "--"]
+
+
 class JobOptions(TypedDict, total=False):
     """`run_job`'s options. `writable` and `readonly` are host paths mounted at
     the same place; they must exist. With `network` the job reaches public
@@ -504,7 +842,11 @@ class JobOptions(TypedDict, total=False):
     _STDOUT_LIMIT and the job killed past it; otherwise only its tail is kept.
     `network_git` is set by the git helpers alone, for git talking to a network remote:
     with LOOM_CODE_GIT_PROXY_URL such a job connects through that proxy (`git_proxy`)
-    or is refused. A harness job never carries it, so no build sees the proxy's password."""
+    or is refused. A harness job never carries it, so no build sees the proxy's password.
+    `forwarded`: the values `env` carries from the worker's own environment
+    (`compiler_tier.forwarded_values`); each is masked in every spelling
+    `output_mask.spellings` gives, in stdout and stderr alike. When one is too short to
+    mask (`output_mask.maskable`), both read FORWARDED_WITHHELD instead."""
 
     env: Required[Mapping[str, str]]
     timeout_s: Required[float]
@@ -517,6 +859,7 @@ class JobOptions(TypedDict, total=False):
     merge_stderr: bool
     keep_stdout: bool
     network_git: git_proxy.NetworkGit
+    forwarded: Sequence[str]
 
 
 async def run_sandboxed(argv: Sequence[str], **job: Unpack[JobOptions]) -> JobResult:
@@ -531,39 +874,109 @@ async def run_sandboxed(argv: Sequence[str], **job: Unpack[JobOptions]) -> JobRe
     outer = await asyncio.to_thread(tempfile.mkdtemp, prefix="loom-job-")
     scratch = os.path.join(outer, "tmp")
     egress_dir = os.path.join(outer, "egress") if network else ""
-    job_env = {**job["env"], "HOME": _HOME_INSIDE, "TMPDIR": "/tmp"}
+    # Under Seatbelt the job sees the host's paths: HOME and TMPDIR are in its scratch.
+    home = os.path.join(scratch, "home") if _SEATBELT else _HOME_INSIDE
+    job_env = {**job["env"], "HOME": home, "TMPDIR": scratch if _SEATBELT else "/tmp"}
     proxy = None
+    listener = None
+    reach: tuple[int, str] | None = None  # Seatbelt: the relay's port, the proxy's socket
     try:
         await asyncio.to_thread(os.mkdir, scratch, 0o700)
+        if _SEATBELT:
+            await asyncio.to_thread(os.mkdir, home, 0o700)
         if network:
             await asyncio.to_thread(os.mkdir, egress_dir, 0o700)
-            proxy = await egress.start_proxy(
-                f"{egress_dir}/proxy.sock", job.get("allow_remote_port")
-            )
-            _network_env(job_env)
-            relay = [sys.executable, "-I", _RELAY_INSIDE, "serve", str(RELAY_PORT)]
+            sock = f"{egress_dir}/proxy.sock"
+            proxy = await egress.start_proxy(sock, job.get("allow_remote_port"))
             idle = str(settings.code_egress_idle_timeout_s)
-            argv = [*relay, f"{_EGRESS_INSIDE}/proxy.sock", idle, "--", *argv]
+            if _SEATBELT:
+                listener = _relay_listener()
+                reach = (listener.getsockname()[1], sock)
+                url = f"http://127.0.0.1:{reach[0]}"
+                _network_env(job_env, url, str(_RELAY_SCRIPT), sock, home)
+                relay = [sys.executable, "-I", str(_RELAY_SCRIPT), "serve-fd"]
+                argv = [*relay, str(listener.fileno()), sock, idle, "--", *argv]
+            else:
+                inside = f"{_EGRESS_INSIDE}/proxy.sock"
+                _network_env(job_env, RELAY_URL, _RELAY_INSIDE, inside, _HOME_INSIDE)
+                relay = [sys.executable, "-I", _RELAY_INSIDE, "serve", str(RELAY_PORT)]
+                argv = [*relay, inside, idle, "--", *argv]
         readonly = _readonly_paths(job["env"], job.get("readonly", ()))
-        binds = _binds(job.get("writable", ()), readonly, egress_dir)
-        if (cwd := job.get("cwd")) is not None:
-            binds += ["--chdir", str(cwd)]
-        fd = _seccomp_fd()
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *_prlimit_argv(),
-                *_bwrap_argv(argv, scratch=scratch, binds=binds, fd=fd),
-                env=job_env,
-                pass_fds=(fd,),
-                **_pipes(job),
-            )
-        finally:
-            os.close(fd)
-        return await _result(proc, job)
+        if _SEATBELT:
+            proc = await _start_seatbelt(argv, job, job_env, scratch, readonly, listener, reach)
+        else:
+            proc = await _start_bwrap(argv, job, job_env, scratch, readonly, egress_dir)
+        return await _result(proc, job, _forwarded_spellings(job))
     finally:
+        if listener is not None:
+            listener.close()
         if proxy is not None:
             await proxy.close()
         await asyncio.to_thread(shutil.rmtree, outer, True)
+
+
+async def _start_bwrap(
+    argv: Sequence[str],
+    job: JobOptions,
+    env: Mapping[str, str],
+    scratch: str,
+    readonly: Sequence[Path],
+    egress_dir: str,
+) -> asyncio.subprocess.Process:
+    binds = _binds(job.get("writable", ()), readonly, egress_dir)
+    if (cwd := job.get("cwd")) is not None:
+        binds += ["--chdir", str(cwd)]
+    fd = _seccomp_fd()
+    try:
+        return await asyncio.create_subprocess_exec(
+            *oom_argv(),
+            *_prlimit_argv(),
+            *_bwrap_argv(argv, scratch=scratch, binds=binds, fd=fd),
+            env=env,
+            pass_fds=(fd,),
+            **_pipes(job),
+        )
+    finally:
+        os.close(fd)
+
+
+def _relay_listener() -> socket.socket:
+    """The relay's listening socket on a free loopback port, bound here so the job's
+    environment can name the port: on macOS the job shares the host's network stack,
+    so no fixed port is free for it."""
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(4096)  # the kernel caps it at kern.ipc.somaxconn
+    except OSError:
+        listener.close()
+        raise
+    return listener
+
+
+async def _start_seatbelt(
+    argv: Sequence[str],
+    job: JobOptions,
+    env: Mapping[str, str],
+    scratch: str,
+    readonly: Sequence[Path],
+    listener: socket.socket | None,
+    network: tuple[int, str] | None,
+) -> asyncio.subprocess.Process:
+    """The job under its Seatbelt profile, in `cwd` or else its scratch directory. A
+    network job (`network` = the relay's port, the proxy's socket) may connect to those
+    two alone, and reads the relay script and the proxy's directory."""
+    writable = [*job.get("writable", ()), Path(scratch)]
+    if network is not None:
+        readonly = [*readonly, Path(network[1]).parent, _RELAY_SCRIPT]
+    profile = _seatbelt_profile(writable, readonly, network)
+    return await asyncio.create_subprocess_exec(
+        *_seatbelt_argv(argv, profile),
+        env=env,
+        cwd=job.get("cwd") or scratch,
+        pass_fds=(listener.fileno(),) if listener is not None else (),
+        **_pipes(job),
+    )
 
 
 def _pipes(job: JobOptions) -> dict[str, Any]:
@@ -574,11 +987,16 @@ def _pipes(job: JobOptions) -> dict[str, Any]:
     return {"stdin": stdin, "stdout": pipe, "stderr": stderr, "start_new_session": True}
 
 
-async def _result(proc: asyncio.subprocess.Process, job: JobOptions) -> JobResult:
-    """Wait for the job with its output bounded. On the timeout, a cancellation or
-    an error the whole process group is killed and reaped."""
+async def _result(
+    proc: asyncio.subprocess.Process, job: JobOptions, secrets: Sequence[bytes]
+) -> JobResult:
+    """Wait for the job with its output bounded, never cutting it inside one of
+    `secrets`. On the timeout, a cancellation or an error the whole process group is
+    killed and reaped."""
     try:
-        out, err = await asyncio.wait_for(_talk_and_wait(proc, job), timeout=job["timeout_s"])
+        out, err = await asyncio.wait_for(
+            _talk_and_wait(proc, job, secrets), timeout=job["timeout_s"]
+        )
     except BaseException:
         await _kill_group(proc)
         raise
@@ -590,28 +1008,37 @@ async def _result(proc: asyncio.subprocess.Process, job: JobOptions) -> JobResul
 
 
 async def _talk_and_wait(
-    proc: asyncio.subprocess.Process, job: JobOptions
+    proc: asyncio.subprocess.Process, job: JobOptions, secrets: Sequence[bytes]
 ) -> tuple[bytes | None, bytes]:
     """Output to EOF, then the exit: a job that closes its pipes and keeps
     running is still inside the deadline."""
-    done = await _talk(proc, job.get("stdin"), keep_stdout=job.get("keep_stdout", False))
+    keep_stdout = job.get("keep_stdout", False)
+    done = await _talk(proc, job.get("stdin"), keep_stdout=keep_stdout, secrets=secrets)
     await proc.wait()
     return done
 
 
 async def _talk(
-    proc: asyncio.subprocess.Process, stdin: bytes | None, *, keep_stdout: bool
+    proc: asyncio.subprocess.Process,
+    stdin: bytes | None,
+    *,
+    keep_stdout: bool,
+    secrets: Sequence[bytes],
 ) -> tuple[bytes | None, bytes]:
     """Feed stdin and read stdout and stderr to EOF, each into a bounded buffer.
     stdout is None when it passed _STDOUT_LIMIT (the job was killed then)."""
     feed = None
     if stdin is not None and proc.stdin is not None:
         feed = asyncio.create_task(_feed(proc.stdin, stdin))
-    errs = asyncio.create_task(_read(proc, proc.stderr, keep_all=False)) if proc.stderr else None
+    errs = (
+        asyncio.create_task(_read(proc, proc.stderr, keep_all=False, secrets=secrets))
+        if proc.stderr
+        else None
+    )
     tasks = [task for task in (feed, errs) if task is not None]
     try:
         assert proc.stdout is not None
-        out = await _read(proc, proc.stdout, keep_all=keep_stdout)
+        out = await _read(proc, proc.stdout, keep_all=keep_stdout, secrets=secrets)
         await asyncio.gather(*tasks)
     finally:
         for task in tasks:
@@ -629,11 +1056,15 @@ async def _feed(pipe: asyncio.StreamWriter, data: bytes) -> None:
 
 
 async def _read(
-    proc: asyncio.subprocess.Process, stream: asyncio.StreamReader, *, keep_all: bool
+    proc: asyncio.subprocess.Process,
+    stream: asyncio.StreamReader,
+    *,
+    keep_all: bool,
+    secrets: Sequence[bytes],
 ) -> bytes | None:
-    """A stream to EOF: with `keep_all` all of it, else only its last _TAIL_BYTES.
-    A `keep_all` stream past _STDOUT_LIMIT kills the job and gives None; the rest
-    is read and dropped, as asyncio's wait() waits for the pipes to close."""
+    """A stream to EOF: with `keep_all` all of it, else only its last _TAIL_BYTES
+    (`_cut`). A `keep_all` stream past _STDOUT_LIMIT kills the job and gives None; the
+    rest is read and dropped, as asyncio's wait() waits for the pipes to close."""
     buf = bytearray()
     overflowed = False
     while chunk := await stream.read(_READ_CHUNK):
@@ -645,8 +1076,27 @@ async def _read(
             buf.clear()
             _signal_group(proc)
         elif not keep_all and len(buf) > _TAIL_BYTES:
-            del buf[:-_TAIL_BYTES]
+            if secrets:  # a long run of copies takes time: off the event loop
+                await asyncio.to_thread(_cut, buf, secrets)
+            else:
+                del buf[: len(buf) - _TAIL_BYTES]
     return None if overflowed else bytes(buf)
+
+
+def _cut(buf: bytearray, secrets: Sequence[bytes]) -> None:
+    """Drop all but the last _TAIL_BYTES of `buf`, and with them the rest of any of
+    `secrets` the cut would split: the part left at the head would match no spelling
+    when the output is masked."""
+    cut = len(buf) - _TAIL_BYTES
+    moved = True
+    while moved:
+        moved = False
+        for secret in secrets:
+            # the last copy that starts before the cut and ends after it
+            at = buf.rfind(secret, max(0, cut - len(secret) + 1), cut + len(secret) - 1)
+            if 0 <= at < cut:
+                cut, moved = at + len(secret), True
+    del buf[:cut]
 
 
 def _signal_group(proc: asyncio.subprocess.Process) -> None:
@@ -695,32 +1145,89 @@ async def run_job(argv: Sequence[str], **job: Unpack[JobOptions]) -> JobResult:
     Network git (`network_git`) under LOOM_CODE_GIT_PROXY_URL runs here, as a plain
     process, with the proxy and its credentials in a copy of the environment
     (`git_proxy.job_env`) and the password taken out of what git says; GitProxyRefused
-    when it cannot go through the proxy."""
+    when it cannot go through the proxy.
+
+    On either path the values in `forwarded` are masked in the job's output, once and
+    in a worker thread, before a tier logs it, keeps it in the entry's tier-health record
+    or puts it in an error; when one of them is too short to mask, the job's output
+    is withheld whole (`_withheld`). stdout as printed stays in the result for the
+    tiers' failure classification alone (`JobResult.printed`)."""
     if sandbox_available():
-        return await run_sandboxed(argv, **job)
+        done = await run_sandboxed(argv, **job)
+    else:
+        done = await _run_plain(argv, **job)
+    forwarded = _forwarded_spellings(job)
+    if not forwarded:
+        return done
+    if not all(map(output_mask.maskable, job.get("forwarded", ()))):
+        return _withheld(done)
+    return await asyncio.to_thread(_mask_forwarded, done, forwarded)
+
+
+def _withheld(done: JobResult) -> JobResult:
+    """`done` with each stream that printed anything read as FORWARDED_WITHHELD. A value
+    of one or two bytes inside longer base64 text cannot be masked, and any output can
+    hold such text, so no part of it is shown. stdout as printed is kept for the tiers'
+    failure classification, which gives out only a kind or FORWARDED_WITHHELD."""
+    stdout = FORWARDED_WITHHELD if done.stdout else b""
+    stderr = FORWARDED_WITHHELD if done.stderr else b""
+    printed = output_mask.Unmasked(done.stdout, withheld=stdout)
+    return JobResult(done.returncode, stdout, stderr, printed)
+
+
+def _mask_forwarded(done: JobResult, forwarded: Sequence[bytes]) -> JobResult:
+    """`done` with the spellings in `forwarded` masked in stdout and stderr, one pass
+    each (`output_mask.redact` is not idempotent), and stdout as printed kept for the
+    tiers' failure classification."""
+    printed = output_mask.Unmasked.masking(done.stdout, forwarded, FORWARDED_MASK)
+    stderr = output_mask.redact(done.stderr, forwarded, FORWARDED_MASK)
+    return JobResult(done.returncode, printed.masked(), stderr, printed)
+
+
+def _forwarded_spellings(job: JobOptions) -> tuple[bytes, ...]:
+    """Every spelling of the job's `forwarded` values, longest first."""
+    forms = {form for value in job.get("forwarded", ()) for form in output_mask.spellings(value)}
+    return tuple(sorted(forms, key=len, reverse=True))
+
+
+async def _run_plain(argv: Sequence[str], **job: Unpack[JobOptions]) -> JobResult:
+    """`run_job` without the sandbox, unless LOOM_CODE_SANDBOX_REQUIRED refuses it."""
     if settings.code_sandbox_required:
         raise SandboxRequiredError(SANDBOX_REQUIRED_REFUSAL)
     env = dict(job["env"])
     secrets: tuple[bytes, ...] = ()
     if "network_git" in job and git_proxy.configured():
         env, secrets = await git_proxy.job_env(env, job["network_git"])
-    proc = await asyncio.create_subprocess_exec(*argv, env=env, cwd=job.get("cwd"), **_pipes(job))
-    done = await _result(proc, job)
-    if not secrets:
-        return done
+    proc = await asyncio.create_subprocess_exec(
+        *oom_argv(), *argv, env=env, cwd=job.get("cwd"), **_pipes(job)
+    )
+    done = await _result(proc, job, (*secrets, *_forwarded_spellings(job)))
     # Stdout the caller parses is the remote's refs, which git never mixes its own
     # words into: masking a ref that happens to spell the password would corrupt it.
     parsed = job.get("keep_stdout", False) and not job.get("merge_stderr", False)
-    stdout = done.stdout if parsed else git_proxy.redact(done.stdout, secrets)
-    return JobResult(done.returncode, stdout, git_proxy.redact(done.stderr, secrets))
+    return await asyncio.to_thread(_masked, done, secrets, git_proxy.REDACTED, parsed_stdout=parsed)
+
+
+def _masked(
+    done: JobResult, secrets: Sequence[bytes], mask: bytes, *, parsed_stdout: bool
+) -> JobResult:
+    """`done` with every spelling in `secrets` replaced by `mask`; stdout left as it
+    is when `parsed_stdout`."""
+    if not secrets:
+        return done
+    stdout = done.stdout if parsed_stdout else output_mask.redact(done.stdout, secrets, mask)
+    return JobResult(done.returncode, stdout, output_mask.redact(done.stderr, secrets, mask))
 
 
 __all__ = [
+    "FORWARDED_MASK",
+    "FORWARDED_WITHHELD",
     "RELAY_URL",
     "JobOptions",
     "JobResult",
     "SandboxRequiredError",
     "layout_refusal",
+    "oom_argv",
     "run_job",
     "run_sandboxed",
     "sandbox_available",

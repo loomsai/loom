@@ -13,6 +13,7 @@ const api = vi.hoisted(() => ({
   listKnowledge: vi.fn(),
   downloadKnowledge: vi.fn(),
   deleteKnowledge: vi.fn(),
+  liveRevision: vi.fn(async () => ({ revision: 2, ingested_at: "2026-09-28T12:00:00Z", title: "Handbook", tags: [] })),
   getKnowledge: vi.fn(),
   fetchKnowledgePreview: vi.fn(),
 }));
@@ -28,6 +29,7 @@ const ROWS = [
     original_filename: "handbook.pdf",
     description: "",
     tags: [],
+    ingested_at: "2026-09-28T12:00:00Z",
     has_blob: true,
   },
   {
@@ -117,7 +119,9 @@ describe("Library download", () => {
     await settle();
     await pick("Handbook", "Delete");
     await settle();
-    expect(api.deleteKnowledge).toHaveBeenCalledWith({ org: ORG, namespace: NS }, "docs/handbook.pdf");
+    expect(api.deleteKnowledge).toHaveBeenCalledWith({ org: ORG, namespace: NS }, "docs/handbook.pdf", {
+      expected_revision: 2,
+    });
     const alert = screen.getByRole("alert");
     expect(alert.textContent).toContain("Delete failed");
     expect(alert.textContent).toContain("request id rid-123");

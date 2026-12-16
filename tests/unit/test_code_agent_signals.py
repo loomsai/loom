@@ -11,8 +11,8 @@ import pytest
 from server.code.app import common as code_common
 from server.code.app import grep, index_status
 from server.code.app.search import handler as search_mod
-from server.code.app.ttl_cache import clear_all
 from server.code.domain.index.repos import RepoConfig
+from server.core.ttl_cache import clear_all
 from server.settings import settings
 
 pytestmark = pytest.mark.usefixtures("mirror_here")
@@ -241,4 +241,7 @@ async def test_pr_history_skips_every_github_leg_for_other_providers(
 
     result = w.CodePrHistoryResult()
     await w._run(result)
-    assert result.note == "PR history is not available for git remotes"
+    assert result.note == (
+        "PR history is not available for git remotes; "
+        "on a server whose #N names a pull request, set the entry's forge to git"
+    )

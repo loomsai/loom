@@ -26,14 +26,29 @@ BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 
 
-def command(*args: str, input_text: str | None = None) -> str:
+def command(*args: str, input_text: str | None = None, env: dict[str, str] | None = None) -> str:
     return subprocess.run(
-        args, cwd=t.ROOT, input=input_text, check=True, capture_output=True, text=True
+        args, cwd=t.ROOT, input=input_text, check=True, capture_output=True, text=True, env=env
     ).stdout.strip()
 
 
 def git(*args: str, input_text: str | None = None) -> str:
     return command("git", *args, input_text=input_text)
+
+
+def contains_commit(ancestor: str, descendant: str) -> bool:
+    if not SHA.fullmatch(ancestor) or not SHA.fullmatch(descendant):
+        return False
+    return (
+        subprocess.run(
+            ["git", "merge-base", "--is-ancestor", ancestor, descendant],
+            cwd=t.ROOT,
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode
+        == 0
+    )
 
 
 def fetch(ref: str) -> str | None:
@@ -410,33 +425,6 @@ def checks_succeeded(checks: list[dict[str, Any]]) -> bool:
     )
 
 
-def sync_site(repository: str) -> None:
-    """Retry a suppressed or failed deployment after a generated PR has merged."""
-    owner = repository.split("/")[0]
-    merged = api(
-        f"repos/{repository}/pulls?state=closed&head={owner}:i18n/update&base=main&per_page=10"
-    )
-    merged = [item for item in merged if item.get("merged_at") and item.get("merge_commit_sha")]
-    if not merged:
-        return
-    latest = max(merged, key=lambda item: item["merged_at"])
-    merge_sha = latest["merge_commit_sha"]
-    runs = api(f"repos/{repository}/actions/workflows/docs-site.yml/runs?branch=main&per_page=20")
-    for run in runs["workflow_runs"]:
-        if run["status"] == "completed" and run["conclusion"] != "success":
-            continue
-        if run["head_branch"] != "main" or not SHA.fullmatch(run["head_sha"]):
-            continue
-        ancestry = subprocess.run(
-            ["git", "merge-base", "--is-ancestor", merge_sha, run["head_sha"]],
-            cwd=t.ROOT,
-            capture_output=True,
-        )
-        if ancestry.returncode == 0:
-            return
-    command("gh", "workflow", "run", "docs-site.yml", "--ref", "main")
-
-
 def rollout_changes_allowed(base: str, candidate: str, codes: list[str]) -> bool:
     """Retain deferred data; new hidden copies may preserve an earlier pending batch."""
     changed = git("diff", "--name-status", "--no-renames", "-z", base, candidate).split("\0")[:-1]
@@ -450,28 +438,55 @@ def rollout_changes_allowed(base: str, candidate: str, codes: list[str]) -> bool
     return True
 
 
+def retry_indexnow_after_translation_merge(repository: str) -> bool:
+    """Dispatch the site build when the latest translation merge lacks one."""
+    owner = repository.split("/")[0]
+    closed = api(
+        f"repos/{repository}/pulls?state=closed&head={owner}:i18n/update&base=main&"
+        "sort=updated&direction=desc&per_page=100"
+    )
+    merged = max(
+        (pr for pr in closed if pr.get("merged_at")),
+        key=lambda pr: pr["merged_at"],
+        default=None,
+    )
+    if merged is None:
+        return False
+    runs = api(
+        f"repos/{repository}/actions/workflows/docs-site.yml/runs?branch=main&"
+        "status=completed&per_page=100"
+    )
+    submitted = any(
+        run.get("conclusion") == "success"
+        and run.get("created_at", "") >= merged["merged_at"]
+        and contains_commit(merged.get("merge_commit_sha", ""), run.get("head_sha", ""))
+        for run in runs["workflow_runs"]
+    )
+    if submitted:
+        return False
+    command("gh", "workflow", "run", "docs-site.yml", "--ref", "main")
+    return True
+
+
 def finalize() -> None:
     """Merge only an exact successful hosted CI head, with repository protections."""
     repository = os.environ["GITHUB_REPOSITORY"]
-    sync_site(repository)
+    if retry_indexnow_after_translation_merge(repository):
+        return
     owner = repository.split("/")[0]
     prs = api(f"repos/{repository}/pulls?state=open&head={owner}:i18n/update&base=main&per_page=2")
+    if not prs:
+        return
     if len(prs) != 1:
         return
     pr = prs[0]
     sha = pr["head"]["sha"]
     if pr["draft"] or pr["head"]["repo"]["full_name"].casefold() != repository.casefold():
         return
-    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_run":
-        event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-        run = api(f"repos/{repository}/actions/runs/{event['workflow_run']['id']}")
-        valid_ci = trusted_ci(run, repository, sha)
-    else:
-        runs = api(
-            f"repos/{repository}/actions/workflows/ci.yml/runs?branch=i18n/update&event=workflow_dispatch&status=success&head_sha={sha}&per_page=10"
-        )
-        valid_ci = any(trusted_ci(run, repository, sha) for run in runs["workflow_runs"])
-    if not valid_ci:
+    runs = api(
+        f"repos/{repository}/actions/workflows/ci.yml/runs?branch=i18n/update&event=workflow_dispatch&status=success&head_sha={sha}&per_page=10"
+    )
+    if not any(trusted_ci(run, repository, sha) for run in runs["workflow_runs"]):
         return
     view = json.loads(
         command(
@@ -504,7 +519,10 @@ def finalize() -> None:
     git("restore", "--source", sha, "--worktree", "--", "README.md", "i18n")
     if t.check(skip_stale=True):
         raise ValueError("translation validation failed before merge")
-    command("mkdocs", "build", "--strict")
+    build_env = {
+        key: value for key, value in os.environ.items() if key not in {"GH_TOKEN", "GITHUB_TOKEN"}
+    }
+    command("npm", "--prefix", "docs", "run", "build", env=build_env)
     command("gh", "pr", "merge", str(pr["number"]), "--squash", "--match-head-commit", sha)
     merged = api(f"repos/{repository}/pulls/{pr['number']}")
     if not merged["merged"] or merged["head"]["sha"] != sha:

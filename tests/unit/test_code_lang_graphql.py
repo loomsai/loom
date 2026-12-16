@@ -247,8 +247,8 @@ def test_broken_input_parses_without_error(src: bytes) -> None:
 def test_a_file_of_many_units_parses_in_linear_time(unit: str) -> None:
     def cost(n: int) -> float:
         src = (unit * n).encode()
-        t0 = time.perf_counter()
+        t0 = time.thread_time()
         reference_sites(parse_graphql("a.graphql", src))
-        return time.perf_counter() - t0
+        return time.thread_time() - t0
 
     assert_linear(cost, 2_000, 8_000)

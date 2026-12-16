@@ -20,7 +20,9 @@ selection + normalization logic is testable offline.
 
 from __future__ import annotations
 
+import asyncio
 import functools
+import logging
 import math
 import sys
 from pathlib import Path
@@ -193,6 +195,7 @@ class _StubTextEmbedding:
     instantiated_with: list[str] = []
     loaded_from: list[str] = []
     calls: list[list[str]] = []
+    batch_sizes: list[int] = []
 
     def __init__(
         self, model_name: str, specific_model_path: str, threads: int | None = None
@@ -201,10 +204,11 @@ class _StubTextEmbedding:
         type(self).loaded_from.append(specific_model_path)
         self.model_name, self.threads = model_name, threads
 
-    def embed(self, texts):
+    def embed(self, texts, *, batch_size):
         import array
 
         type(self).calls.append(list(texts))
+        type(self).batch_sizes.append(batch_size)
         for _ in texts:
             # 384-dim raw vector (norm != 1) — .tolist() compatible.
             yield array.array("f", [3.0, 4.0] + [0.0] * 382)
@@ -219,6 +223,7 @@ def _stub_fastembed(monkeypatch: pytest.MonkeyPatch, tmp_path):
     _StubTextEmbedding.instantiated_with = []
     _StubTextEmbedding.loaded_from = []
     _StubTextEmbedding.calls = []
+    _StubTextEmbedding.batch_sizes = []
     monkeypatch.setattr(local_models, "model_dir", lambda alias: tmp_path / alias)
     import types
 
@@ -261,12 +266,16 @@ async def test_local_embed_empty_input_is_zero_vector(_stub_fastembed) -> None:
     assert _StubTextEmbedding.instantiated_with == []
 
 
+@pytest.mark.parametrize("batch_size", [1, 16, 32])
 @pytest.mark.asyncio
 async def test_local_embed_many_is_one_inference_call_over_the_raw_texts(
     _stub_fastembed,
+    monkeypatch: pytest.MonkeyPatch,
+    batch_size: int,
 ) -> None:
     """The write path sends raw text (queries are normalised; batches are
     not) in one inference call; a blank text is a zero vector in its slot."""
+    monkeypatch.setattr(settings, "local_embedding_batch_size", batch_size)
     e = local_mod.LocalEmbedder(spec="local")
     out = await e.embed_many(["a  b", "   ", "c\n\nd"])
     assert _StubTextEmbedding.calls == [["a  b", "c\n\nd"]]
@@ -274,6 +283,37 @@ async def test_local_embed_many_is_one_inference_call_over_the_raw_texts(
     assert out[0][:2] == pytest.approx([0.6, 0.8]) and out[2][:2] == pytest.approx([0.6, 0.8])
     await e.embed("a  b")
     assert _StubTextEmbedding.calls[-1] == ["a b"]
+    assert _StubTextEmbedding.batch_sizes == [batch_size, batch_size]
+
+
+@pytest.mark.asyncio
+async def test_one_request_runs_one_inference_for_a_query_several_legs_embed(
+    _stub_fastembed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The sections of one context.pack and the legs of one search embed the same
+    query at the same moment. The second waits for the first's vector, and a later
+    one reads it from the process cache, as with a hosted embedder."""
+    from server.embedding import _cache as query_cache
+    from server.observability import genai
+
+    monkeypatch.setattr(settings, "embedding_cache_shared", False)
+    query_cache._cache.clear()
+    genai.set_identity(org="acme", namespace="ns", operation="context.pack")
+    try:
+        e = local_mod.LocalEmbedder(spec="local")
+        first, second = await asyncio.gather(
+            e.embed("where is the bound set"), e.embed("where is the  bound set")
+        )
+        # `local` is this alias: the same weights, so the same cache entries
+        third = await local_mod.LocalEmbedder(spec="local:bge-small").embed(
+            "where is the bound set"
+        )
+    finally:
+        genai._identity.set(None)
+        query_cache._cache.clear()
+    assert first == second == third
+    assert first[:2] == pytest.approx([0.6, 0.8])
+    assert _StubTextEmbedding.calls == [["where is the bound set"]]
 
 
 @pytest.mark.asyncio
@@ -371,6 +411,68 @@ def test_onnx_threads_stay_within_the_cpu_quota(
     monkeypatch.setattr(web_workers, "cpu_limit", limit)
     monkeypatch.setattr(emb.settings, "web_workers", 1)
     assert local.onnx_threads() == 2
+
+
+@pytest.mark.asyncio
+async def test_a_bulk_process_embeds_one_text_per_inference_on_its_share_of_the_cpus(
+    _stub_fastembed, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """`one_thread_streams`: a one-thread session, every text its own inference whatever
+    the batch size setting, as many side by side as the process's share of the CPUs."""
+    import array
+    import threading
+
+    from server.core import web_workers
+
+    # An inference returns once four are in flight; twelve texts pass it three times.
+    four_in_flight = threading.Barrier(4, timeout=30)
+    lock, running = threading.Lock(), {"now": 0, "peak": 0, "threads": 0}
+
+    class _Gated(_StubTextEmbedding):
+        def embed(self, texts, *, batch_size):
+            with lock:
+                running["now"] += 1
+                running["peak"] = max(running["peak"], running["now"])
+                running["threads"] = self.threads
+                type(self).calls.append(list(texts))
+                type(self).batch_sizes.append(batch_size)
+            four_in_flight.wait()
+            with lock:
+                running["now"] -= 1
+            return [array.array("f", [float(len(t)), 1.0]) for t in texts]
+
+    monkeypatch.setattr(_stub_fastembed, "TextEmbedding", _Gated)
+    monkeypatch.setattr(web_workers, "cpu_limit", lambda: 8)
+    monkeypatch.setattr(settings, "local_embedding_batch_size", 16)
+    e = local_mod.LocalEmbedder(spec="local")
+    with caplog.at_level(logging.INFO, logger=local_mod.__name__):
+        e.one_thread_streams(2)
+    assert caplog.messages == [
+        "local embedder local embeds on one-thread streams (streams=4, processes=2)"
+    ]
+    texts = ["x" * n for n in range(1, 13)]
+    out = await e.embed_many([*texts[:6], "  ", *texts[6:]])
+    assert sorted(_Gated.calls) == sorted([t] for t in texts), "one inference per text"
+    assert set(_Gated.batch_sizes) == {1}
+    assert running["peak"] == 4 and running["threads"] == 1
+    assert out.pop(6) == [0.0] * 384, "a blank text is a zero vector in its slot"
+    assert [round(v[0] / v[1]) for v in out] == list(range(1, 13)), "in input order"
+
+
+def test_a_process_s_streams_stay_within_its_cpus(
+    _stub_fastembed, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from server.core import web_workers
+
+    monkeypatch.setattr(web_workers, "cpu_limit", lambda: 2)
+    e = local_mod.LocalEmbedder(spec="local")
+    with caplog.at_level(logging.INFO, logger=local_mod.__name__):
+        e.one_thread_streams(1)
+        e.one_thread_streams(4)  # more processes than CPUs: one stream each
+    assert [m.split("(")[1] for m in caplog.messages] == [
+        "streams=2, processes=1)",
+        "streams=1, processes=4)",
+    ]
 
 
 @pytest.mark.parametrize(

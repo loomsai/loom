@@ -22,8 +22,8 @@ from urllib.parse import urlencode, urlsplit
 import httpx
 
 from server.clients._http import get_client
-from server.clients._vendor import read_capped
 from server.clients.notion import API_VERSION
+from server.core.capped_body import read_capped
 from server.settings import settings
 
 Kind = Literal["gdrive", "notion", "linear"]

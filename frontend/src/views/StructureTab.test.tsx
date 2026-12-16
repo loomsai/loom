@@ -5,6 +5,8 @@ import * as api from "../api/structure";
 import type { MyNamespaceEntry, WhoAmI } from "../api";
 import { useStore } from "../lib/state";
 import { resetNamespaceRoleCache } from "../lib/namespaceRole";
+import { NO_STATED_DATE, RECORDED } from "../lib/pastTimeWords";
+import { must } from "../test/must";
 import { StructureTab } from "./StructureTab";
 
 const listMine = vi.hoisted(() => vi.fn());
@@ -14,7 +16,8 @@ vi.mock("../api", async (importOriginal) => ({
 }));
 vi.mock("../components/ConfirmDialog", () => ({ confirmAction: vi.fn(async () => true) }));
 import { confirmAction } from "../components/ConfirmDialog";
-import { toast } from "../components/Toast";
+import { toast, toastError } from "../components/Toast";
+import { ApiError } from "../lib/errors";
 vi.mock("../components/Toast", () => ({ toast: vi.fn(), toastError: vi.fn(), ToastViewport: () => null }));
 vi.mock("../api/structure", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api/structure")>();
@@ -81,6 +84,7 @@ afterEach(() => {
   cleanup();
   vi.clearAllMocks();
   useStore.setState({ whoami: null, myNamespaces: null, identity: null });
+  window.history.replaceState(null, "", "/");
 });
 
 describe("StructureTab", () => {
@@ -90,6 +94,8 @@ describe("StructureTab", () => {
     expect(await screen.findByText("invoice")).toBeInTheDocument();
     expect(screen.getByText("Billing")).toBeInTheDocument();
     expect(screen.getByText("works_at")).toBeInTheDocument();
+    // A term's description shows under its name.
+    expect(screen.getByText("employer")).toBeInTheDocument();
     const admin = "Needs admin on team. An admin of it can grant that.";
     const writer = "Needs writer on team. An admin of it can grant that.";
     for (const [name, reason] of [
@@ -219,7 +225,59 @@ describe("StructureTab", () => {
     render(<StructureTab />);
     await userEvent.type(await screen.findByLabelText("Name"), "Legal");
     await userEvent.click(screen.getByRole("button", { name: "Add category" }));
-    await waitFor(() => expect(api.registerCategory).toHaveBeenCalledWith(expect.objectContaining(scope), "Legal", ""));
+    await waitFor(() =>
+      expect(api.registerCategory).toHaveBeenCalledWith(expect.objectContaining(scope), "Legal", "", "absent"),
+    );
+  });
+
+  it("says a category of the name was registered and reads the list again", async () => {
+    signIn("writer");
+    vi.mocked(api.registerCategory).mockRejectedValueOnce(
+      new ApiError({ status: 409, code: "PRECONDITION_FAILED", message: "category 'Legal' is already registered" }),
+    );
+    render(<StructureTab />);
+    const name = await screen.findByLabelText("Name", { selector: "#category-name" });
+    await userEvent.type(name, "Legal");
+    await userEvent.type(screen.getByLabelText("Description", { selector: "#category-description" }), "contracts");
+    await waitFor(() => expect(api.listCategories).toHaveBeenCalledTimes(1));
+    await userEvent.click(screen.getByRole("button", { name: "Add category" }));
+    await waitFor(() =>
+      expect(toast).toHaveBeenCalledWith("A category of this name was registered since this list was read.", "info"),
+    );
+    expect(toastError).not.toHaveBeenCalled();
+    await waitFor(() => expect(api.listCategories).toHaveBeenCalledTimes(2));
+    // What was typed is kept.
+    expect(name).toHaveValue("Legal");
+    expect(screen.getByLabelText("Description", { selector: "#category-description" })).toHaveValue("contracts");
+  });
+
+  it("says an older server did not check", async () => {
+    signIn("writer");
+    vi.mocked(api.registerCategory).mockResolvedValueOnce({
+      category_id: "c3",
+      embedded: true,
+      ignored_args: ["if_match_sha256"],
+    });
+    render(<StructureTab />);
+    await userEvent.type(await screen.findByLabelText("Name", { selector: "#category-name" }), "Legal");
+    await userEvent.click(screen.getByRole("button", { name: "Add category" }));
+    await waitFor(() =>
+      expect(toast).toHaveBeenCalledWith(
+        "Saved. The server that answered is older and did not check for an existing category.",
+        "info",
+      ),
+    );
+  });
+
+  it("says a category already registered with the same description", async () => {
+    signIn("writer");
+    vi.mocked(api.registerCategory).mockResolvedValueOnce({ category_id: "c3", embedded: true, written: false });
+    render(<StructureTab />);
+    await userEvent.type(await screen.findByLabelText("Name", { selector: "#category-name" }), "Legal");
+    await waitFor(() => expect(api.listCategories).toHaveBeenCalledTimes(1));
+    await userEvent.click(screen.getByRole("button", { name: "Add category" }));
+    await waitFor(() => expect(toast).toHaveBeenCalledWith("Already registered with this description: Legal", "info"));
+    await waitFor(() => expect(api.listCategories).toHaveBeenCalledTimes(2));
   });
 
   it("opens the prior record a disagreement superseded", async () => {
@@ -480,5 +538,128 @@ describe("StructureTab", () => {
     expect(api.getProfileSchema).toHaveBeenCalledTimes(1);
     expect((field as HTMLTextAreaElement).value).toBe("");
     expect(screen.queryByText(/Set by/)).toBeNull();
+  });
+
+  const THEN = "2030-01-01T09:00:00Z";
+  const COVERAGE = {
+    clock: "record",
+    known_as_of: THEN,
+    namespace: "team",
+    complete: true,
+    gaps: [],
+    summary: "Memory as recorded at 2030-01-01T09:00:00Z in team: complete.",
+  };
+
+  // Fails if the time chosen is not sent with the query or not kept in the address, if a
+  // record of then carries no mark of what happened to it since, or if Today leaves the
+  // time in place.
+  it("reads the records of a time chosen in the control, keeps it in the address and marks each record", async () => {
+    signIn("viewer");
+    render(<StructureTab />);
+    await userEvent.click(await screen.findByRole("button", { name: "Records" }));
+    const table = await screen.findByRole("table", { name: "Records of invoice" });
+    expect(within(table).queryByRole("columnheader", { name: "Since then" })).toBeNull();
+    // With no time chosen there is no Recorded column, and no mark.
+    expect(within(table).queryByRole("columnheader", { name: RECORDED })).toBeNull();
+    expect(within(table).queryByText(NO_STATED_DATE)).toBeNull();
+    expect(vi.mocked(api.queryRecords).mock.lastCall?.[2]).toMatchObject({ known_as_of: null, as_of: null });
+
+    vi.mocked(api.queryRecords).mockResolvedValueOnce({
+      truncated: false,
+      coverage: COVERAGE,
+      rows: [
+        {
+          record_id: "r0",
+          memory_key: "inv-0",
+          record: { number: "A-0" },
+          status: "active",
+          valid_at: null,
+          valid_to: null,
+          recorded_at: "2029-12-30T10:00:00Z",
+          since: "changed",
+        },
+      ],
+    });
+    fireEvent.change(screen.getByLabelText("As recorded at"), { target: { value: THEN } });
+    fireEvent.click(screen.getByRole("button", { name: "Show" }));
+
+    await waitFor(() =>
+      expect(vi.mocked(api.queryRecords).mock.lastCall?.[2]).toMatchObject({ known_as_of: THEN, as_of: null }),
+    );
+    expect(new URLSearchParams(window.location.search).get("known_as_of")).toBe(THEN);
+    await waitFor(() => expect(screen.getByText("inv-0")).toBeInTheDocument());
+    const then = screen.getByRole("table", { name: "Records of invoice" });
+    expect(within(then).getByRole("columnheader", { name: "Since then" })).toBeInTheDocument();
+    expect(within(then).getByText("changed since")).toBeInTheDocument();
+    expect(screen.getByTestId("past-time-coverage")).toHaveTextContent(COVERAGE.summary);
+
+    fireEvent.click(screen.getByRole("button", { name: "Today" }));
+    await waitFor(() => expect(new URLSearchParams(window.location.search).get("known_as_of")).toBeNull());
+    await waitFor(() => expect(screen.queryByText("changed since")).toBeNull());
+  });
+
+  // Fails if a record of then does not say when its version was recorded, or if a record
+  // whose period is counted from its first write reads like one that states its date.
+  it("with a time chosen the records show when each was recorded, and mark one with no stated date", async () => {
+    signIn("viewer");
+    window.history.replaceState(null, "", `/?known_as_of=${THEN}&as_of=2029-12-31`);
+    const row = (key: string, recordedAt: string, basis: string) => ({
+      record_id: `r-${key}`,
+      memory_key: key,
+      record: { number: key },
+      status: "active",
+      valid_at: null,
+      valid_to: null,
+      recorded_at: recordedAt,
+      since: "current",
+      valid_basis: basis,
+    });
+    vi.mocked(api.queryRecords).mockResolvedValueOnce({
+      truncated: false,
+      coverage: COVERAGE,
+      rows: [
+        row("inv-stated", "2029-12-30T10:00:00Z", "stated"),
+        row("inv-counted", "2029-12-29T10:00:00Z", "first_write"),
+      ],
+    });
+    render(<StructureTab />);
+    await userEvent.click(await screen.findByRole("button", { name: "Records" }));
+    const table = await screen.findByRole("table", { name: "Records of invoice" });
+    // Key, Recorded, Since then, then the schema's fields.
+    expect(
+      within(table)
+        .getAllByRole("columnheader")
+        .map((header) => header.textContent),
+    ).toEqual(["Key", RECORDED, "Since then", "number"]);
+    const rowOf = (key: string) => must(within(table).getByText(key, { selector: ".font-mono" }).closest("tr"), key);
+    const counted = rowOf("inv-counted");
+    const stated = rowOf("inv-stated");
+    for (const [line, at] of [
+      [counted, "2029-12-29T10:00:00Z"],
+      [stated, "2029-12-30T10:00:00Z"],
+    ] as const) {
+      expect(must(line.querySelector("time"), "the recorded time")).toHaveAttribute(
+        "datetime",
+        new Date(at).toISOString(),
+      );
+    }
+    expect(within(counted).getByText(NO_STATED_DATE)).toBeInTheDocument();
+    expect(within(stated).queryByText(NO_STATED_DATE)).toBeNull();
+    // On a phone's card the key and the recorded time each take a whole line.
+    const cells = counted.querySelectorAll("td");
+    for (const cell of [cells[0], cells[1]]) expect(cell.className).toContain("basis-full");
+    expect(cells[2].className).not.toContain("basis-full");
+  });
+
+  // Fails if today's records, answered by a server that did not read the time, are shown
+  // as the records of the time in the address.
+  it("shows no record when the answer for a time carries no coverage", async () => {
+    signIn("viewer");
+    window.history.replaceState(null, "", "/?known_as_of=" + THEN);
+    render(<StructureTab />);
+    await userEvent.click(await screen.findByRole("button", { name: "Records" }));
+    expect(await screen.findByText(/its answer carries no coverage/)).toBeInTheDocument();
+    expect(screen.queryByRole("table", { name: "Records of invoice" })).toBeNull();
+    expect(screen.queryByText("inv-1")).toBeNull();
   });
 });

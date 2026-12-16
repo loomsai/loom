@@ -284,7 +284,8 @@ test.describe("an /assistant address", () => {
   });
 
   test("a namespace the account cannot read opens nothing", async ({ page }) => {
-    await installApi(page);
+    // No platform admin role: that role's link reads namespace.get first.
+    await installApi(page, { viewer: true });
     await page.goto("/assistant?namespace=group-b-shared");
     await expect(page.getByRole("heading", { level: 1, name: "No access to group-b-shared" })).toBeVisible();
     await page.waitForTimeout(500);

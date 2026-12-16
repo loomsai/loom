@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from server.cli import okf as cli_okf
+from tests.unit.cli_notes import NOTED, okf_client_over, run_notes_of
 
 _DELETED = "2026-09-01T00:00:00"
 
@@ -423,6 +424,9 @@ def test_export_keeps_the_evidence_of_a_held_row_home(tmp_path, monkeypatch, cap
 
     monkeypatch.setattr(cli_okf, "_Client", lambda *_a: _OlderEvidenceClient())
     monkeypatch.setattr(cli_okf, "_server_build", lambda _url: "")
+    # No `--server-url`: the server is asked of a `loom login` session, under a home of
+    # the test's own.
+    monkeypatch.setenv("HOME", str(tmp_path))
     parser = argparse.ArgumentParser()
     cli_okf.register_okf_cli(parser.add_subparsers())
     out = tmp_path / "b"
@@ -586,3 +590,49 @@ async def test_a_high_row_past_its_retention_leaves_an_include_high_export_compl
     )
     assert why == "" and unreadable == []
     assert [r["memory_key"] for r in rows] == ["plain"]
+
+
+def _export_command(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """`export-okf` of namespace `ns` into a folder of the test's, as the parser reads it."""
+    import argparse
+
+    monkeypatch.setattr(cli_okf, "_server_build", lambda _url: "")
+    parser = argparse.ArgumentParser()
+    cli_okf.register_okf_cli(parser.add_subparsers())
+    flags = ["--token", "t", "--org", "o", "--namespace", "ns", "--no-evidence"]
+    return parser.parse_args(
+        ["export-okf", "--server-url", "http://loom", *flags, "--out", str(tmp_path / "b")]
+    )
+
+
+def test_an_export_ends_with_the_notes_of_its_answers(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fails when an export whose reads name a field the server did not apply and a part
+    it could not read ends with its counts alone (a listing served degraded is what the
+    counts rest on), or when the notes change standard output or the exit code."""
+    import shutil
+
+    args = _export_command(tmp_path, monkeypatch)
+    printed = []
+    for keys in ({}, NOTED):
+        answered = okf_client_over(monkeypatch, _FakeClient(), keys)
+        assert int(args.func(args)) == 0
+        printed.append(capsys.readouterr())
+        shutil.rmtree(tmp_path / "b")  # the next export writes every file again
+    assert printed[0].err == "" and printed[1].out == printed[0].out
+    assert len(answered) >= 2 and printed[1].err == run_notes_of(answered)
+
+
+def test_an_export_whose_read_fails_prints_the_notes_of_the_reads_before_it(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fails when an export stopped by a refused read drops the note of the read answered
+    before it, counts the refusal, or no longer raises the refusal."""
+    args = _export_command(tmp_path, monkeypatch)
+    answered = okf_client_over(monkeypatch, _FakeClient(), NOTED, refuse_from=2)
+    with pytest.raises(RuntimeError, match="HTTP 500 INTERNAL"):
+        args.func(args)
+    printed = capsys.readouterr()
+    assert len(answered) == 1 and printed.out == ""
+    assert printed.err == run_notes_of(answered)

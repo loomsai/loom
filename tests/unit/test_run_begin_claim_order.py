@@ -26,9 +26,14 @@ from server.identity.domain.read_scope import bind_request_read_filters, resolve
 from server.observability import degradations, provider_health
 from server.tasks.api.models_run import RunBeginInput
 from server.tasks.app import run as run_app
+from server.tasks.app import run_progress
 from server.tasks.store import runs as runs_store
 
 _who: contextvars.ContextVar[str] = contextvars.ContextVar("who", default="")
+
+
+async def _no_live_state(*args: Any, **kwargs: Any) -> None:
+    return None
 
 
 class _Schedule:
@@ -125,6 +130,8 @@ def ledger(monkeypatch):
     monkeypatch.setattr(run_app, "get_client", lambda: state["ch"])
     monkeypatch.setattr(runs_store, "fetch_run", fetch_run)
     monkeypatch.setattr(runs_store, "insert_runs", insert_runs)
+    # The run's live state is not what these schedules order (test_run_begin_state.py).
+    monkeypatch.setattr(run_progress, "write_begin_state", _no_live_state)
     return rows, state
 
 

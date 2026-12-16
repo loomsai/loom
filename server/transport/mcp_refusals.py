@@ -9,44 +9,31 @@ and the ledger would record it as INTERNAL_ERROR.
 
 `refusal_body(e)` classifies: a 4xx other than 401 is a refusal and comes back
 as `isError: true` with the structured body. A 401 (the session must
-re-authenticate) and a 5xx (the server failed) stay transport errors; a 5xx
-Loom raised on purpose (`server_failure`) keeps its code and retry hint there.
+re-authenticate) and a 5xx (the server failed) stay transport errors; one Loom
+raised with a code (`server_failure`) keeps its code and retry hint there.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-# A 401 means the credential itself failed; the client must re-authenticate,
-# so it stays a transport error. 5xx is a server failure.
-_NOT_REFUSALS = frozenset({401})
-
-
-def _status_and_detail(e: BaseException) -> tuple[int, Any, dict[str, str]] | None:
-    from server.core.errors import LoomServerError
-
-    if isinstance(e, LoomServerError):
-        return int(e.status_code), e.to_detail(), {}
-    status = getattr(e, "status_code", None)
-    if isinstance(status, int) and hasattr(e, "detail"):  # fastapi/starlette HTTPException
-        return status, getattr(e, "detail", None), dict(getattr(e, "headers", None) or {})
-    return None
-
 
 def refusal_body(e: BaseException) -> dict[str, Any] | None:
     """The structured refusal for a handler's 4xx, or None when `e` is not
     one (a bug, a 5xx, a 401)."""
-    got = _status_and_detail(e)
+    from server.core.errors import NOT_REFUSALS, default_code, status_and_detail
+
+    got = status_and_detail(e)
     if got is None:
         return None
     status, detail, headers = got
-    if not 400 <= status < 500 or status in _NOT_REFUSALS:
+    if not 400 <= status < 500 or status in NOT_REFUSALS:
         return None
     if isinstance(detail, dict):
         body: dict[str, Any] = dict(detail)
     else:
         body = {"message": str(detail or "")}
-    body.setdefault("code", _default_code(status))
+    body.setdefault("code", default_code(status))
     body.setdefault("message", "")
     body["status"] = status
     return _with_retry_after(body, headers)
@@ -64,15 +51,19 @@ def _with_retry_after(body: dict[str, Any], headers: dict[str, str]) -> dict[str
 
 
 def server_failure(e: BaseException) -> dict[str, Any] | None:
-    """A 5xx the server raised with a code (a LoomServerError such as OVERLOADED or
-    BACKEND_TIMEOUT, or an HTTPException whose detail names one): its wire detail plus
+    """A 401 or a 5xx the server raised with a code (a LoomServerError such as OVERLOADED
+    or BACKEND_TIMEOUT, or an HTTPException whose detail names one): its wire detail plus
     `status`, the body HTTP answers with. None for anything else. It stays a JSON-RPC
     error, but one that names its code and hint instead of reading as an internal error."""
-    got = _status_and_detail(e)
+    from server.core.errors import NOT_REFUSALS, status_and_detail
+
+    got = status_and_detail(e)
     if got is None:
         return None
     status, detail, headers = got
-    if status < 500 or not isinstance(detail, dict) or not detail.get("code"):
+    if status < 500 and status not in NOT_REFUSALS:
+        return None
+    if not isinstance(detail, dict) or not detail.get("code"):
         return None
     return _with_retry_after({**detail, "status": status}, headers)
 
@@ -84,18 +75,6 @@ def refusal_text(body: dict[str, Any]) -> str:
     if isinstance(nxt, str) and nxt and nxt not in line:
         line += f" Next: {nxt}"
     return line
-
-
-def _default_code(status: int) -> str:
-    return {
-        400: "BAD_REQUEST",
-        403: "AUTH_INSUFFICIENT",
-        404: "RESOURCE_NOT_FOUND",
-        409: "CONFLICT",
-        422: "VALIDATION_FAILED",
-        423: "LOCKED",
-        429: "RATE_LIMITED",
-    }.get(status, f"HTTP_{status}")
 
 
 def _with_line(block: dict[str, Any], line: str) -> dict[str, Any]:

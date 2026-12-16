@@ -56,7 +56,6 @@ from server.knowledge.app.datasets import (
 )
 from server.knowledge.app.dedup import handle_knowledge_dedup_list, handle_knowledge_dedup_resolve
 from server.knowledge.app.document_reads import (
-    handle_knowledge_get,
     handle_knowledge_list,
     handle_knowledge_outline,
 )
@@ -67,9 +66,9 @@ from server.knowledge.app.ingest import (
     handle_knowledge_ingest_status,
 )
 from server.knowledge.app.inspect import handle_knowledge_inspect
-from server.knowledge.app.knowledge_search import handle_knowledge_search
 from server.knowledge.app.move import handle_knowledge_move
 from server.knowledge.app.query import handle_knowledge_query
+from server.knowledge.app.read_receipts import receipted_knowledge_get, receipted_knowledge_search
 from server.knowledge.app.reads import handle_knowledge_reads
 from server.knowledge.app.restore import handle_knowledge_restore
 from server.knowledge.app.synthesize import handle_knowledge_synthesize
@@ -81,7 +80,7 @@ from server.knowledge.app.writes import (
     handle_knowledge_update_metadata,
     handle_knowledge_upsert,
 )
-from server.operations.base import Operation, Role
+from server.operations.base import PUBLISHER_WAIT_TIMEOUT_S, Operation, Role
 
 knowledge_add = Operation(
     name="knowledge.add",
@@ -109,7 +108,7 @@ knowledge_search = Operation(
     session_content=True,
     input_model=KnowledgeSearchInput,
     output_model=KnowledgeSearchOutput,
-    handler=handle_knowledge_search,
+    handler=receipted_knowledge_search,
     idempotent=True,
     required_role=Role.VIEWER,
     audit=False,
@@ -135,6 +134,7 @@ knowledge_move = Operation(
     idempotent=True,  # a moved document is gone from where it was: a retry finds nothing
     required_role=Role.WRITER,
     audit=True,
+    client_timeout_s=PUBLISHER_WAIT_TIMEOUT_S,  # taking back an overtaken or failed copy
 )
 
 knowledge_restore = Operation(
@@ -145,7 +145,8 @@ knowledge_restore = Operation(
     handler=handle_knowledge_restore,
     idempotent=True,  # a second call finds the document live and restores nothing
     required_role=Role.WRITER,
-    audit=True,
+    audit=False,  # the handler writes its own row, before its first write
+    client_timeout_s=PUBLISHER_WAIT_TIMEOUT_S,  # taking back a restore a purging erasure overlapped
 )
 
 knowledge_update_metadata = Operation(
@@ -194,7 +195,7 @@ knowledge_get = Operation(
     name="knowledge.get",
     input_model=KnowledgeGetInput,
     output_model=KnowledgeGetOutput,
-    handler=handle_knowledge_get,
+    handler=receipted_knowledge_get,
     idempotent=True,
     required_role=Role.VIEWER,
     audit=False,

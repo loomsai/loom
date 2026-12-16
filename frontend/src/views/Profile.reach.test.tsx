@@ -73,7 +73,10 @@ describe("Profile: where the profile goes", () => {
 
   it("offers the plugin install commands behind a disclosure", async () => {
     await open();
-    expect(screen.getByText(/claude plugin install loom@loom/)).toBeInTheDocument();
+    const install = screen.getByText(/claude plugin install clickhouse-loom@loom/);
+    expect(install.textContent).toContain(
+      `--config "server_url=${window.location.origin}/mcp?toolset=coding&schema_profile=plugin"`,
+    );
   });
 
   it("folds the bot snippet shut and pins a current model", async () => {

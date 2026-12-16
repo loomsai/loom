@@ -1,7 +1,9 @@
+import type { ReactNode } from "react";
 import { Avatar } from "@clickhouse/click-ui/Avatar";
 import { Badge, type BadgeState } from "@clickhouse/click-ui/Badge";
+import { Title } from "@clickhouse/click-ui/Title";
 import type { TaskStatus } from "../../api/tasks";
-import { GROUP_META, PRIORITY_LABEL, STATUS_META, leaseMinutesLeft, type Group } from "../../lib/tasks";
+import { GROUP_META, PRIORITY_LABEL, leaseMinutesLeft, taskStatusWords, type Group } from "../../lib/tasks";
 import { Tip } from "../../components/ui";
 import { toast } from "../../components/Toast";
 
@@ -93,10 +95,18 @@ const STATUS_STATE: Record<TaskStatus, BadgeState> = {
   cancelled: "disabled",
 };
 
-export function StatusPill({ status }: { status: TaskStatus }) {
-  const { label } = STATUS_META[status] ?? STATUS_META.todo;
-  // Sentence case, as every label: "In progress".
-  return <Badge text={label[0].toUpperCase() + label.slice(1)} state={STATUS_STATE[status] ?? "neutral"} size="md" />;
+/** A task's status in sentence case ("In progress"); a closed question's as the question's
+ *  ("Answered", "Dismissed"). */
+export function StatusPill({
+  status,
+  kind,
+  outcome,
+}: {
+  status: TaskStatus;
+  kind?: string;
+  outcome?: Record<string, unknown>;
+}) {
+  return <Badge text={taskStatusWords(status, kind, outcome)} state={STATUS_STATE[status] ?? "neutral"} size="md" />;
 }
 
 export function PriorityBadge({ priority }: { priority: number }) {
@@ -120,5 +130,26 @@ export function LaneBadge({ group, id }: { group: Group; id?: string }) {
     <span id={id} className="inline-flex">
       <Badge text={GROUP_META[group].label} state={LANE_STATE[group]} size="md" />
     </span>
+  );
+}
+
+/** A section of the task panel under its h3; `aside` is a short muted line beside the title. */
+export function PanelSection({ title, aside, children }: { title: string; aside?: ReactNode; children: ReactNode }) {
+  return (
+    <div className="tq-sec">
+      {aside ? (
+        <div className="mb-1.5 flex flex-wrap items-baseline gap-x-2">
+          <Title type="h3" size="sm">
+            {title}
+          </Title>
+          <span className="text-xs text-text-muted">{aside}</span>
+        </div>
+      ) : (
+        <Title type="h3" size="sm" className="mb-1.5">
+          {title}
+        </Title>
+      )}
+      {children}
+    </div>
   );
 }

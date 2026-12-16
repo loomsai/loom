@@ -323,7 +323,8 @@ def previous_release(version: str, root: Path) -> str:
     if not tags:  # a checkout without its tags, not a repository without releases
         raise SystemExit("no v* tags: fetch them (fetch-depth: 0)")
     final = prepare.final_of(version)
-    if version == final and f"v{version}" in tags and not prepare.tag_on_head(version, root):
+    released = f"v{version}" in tags and f"v{version}" not in prepare.UNRELEASED
+    if version == final and released and not prepare.tag_on_head(version, root):
         return version
     try:
         return prepare.previous_release(final, root).removeprefix("v")

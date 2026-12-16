@@ -1,4 +1,5 @@
-"""Checked downloads revalidate before headers and every emitted chunk."""
+"""Checked downloads revalidate before headers and every emitted chunk, and refuse an
+agent an original holding a passage no person shows to agents."""
 
 from __future__ import annotations
 
@@ -15,11 +16,12 @@ from fastapi import Request
 from fastapi.testclient import TestClient
 from starlette.requests import ClientDisconnect
 
+from server.knowledge.app import document_rules, source_access, source_documents
 from server.knowledge.app import download_routes as app
-from server.knowledge.app import source_access, source_documents
 from server.knowledge.app.source_access import Admitted
 from server.knowledge.store import blobs, documents
 from server.knowledge.store.documents import DocumentRow
+from tests.unit.test_download_hidden import ALL_SHOWN, NONE_SHOWN, ONE_OF_TWO_SHOWN
 
 SID = "11111111-1111-4111-8111-111111111111"
 PUBLIC_URI = "gdrive:file#native"
@@ -109,9 +111,9 @@ def world(monkeypatch):
     return state, plan, checked, phases
 
 
-def _blob(world):
+def _blob(world, **row):
     state, _plan, checked, _phases = world
-    selected = replace(checked, row=checked.row.model_copy(update={"blob_path": "a" * 64}))
+    selected = replace(checked, row=checked.row.model_copy(update={"blob_path": "a" * 64, **row}))
     state["checked"] = selected
     source_documents.get.return_value = selected
 
@@ -176,6 +178,24 @@ def test_checked_blob_uses_admitted_namespace_and_closes(world, client):
     assert SID not in result.headers["content-disposition"]
     blobs.locate.assert_awaited_once_with("acme", MIRROR, "a" * 64)
     blobs.read.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("hidden", "status"),
+    [(ALL_SHOWN, 200), (ONE_OF_TWO_SHOWN, 403), (NONE_SHOWN, 403)],
+    ids=["every passage shown", "one of two passages shown", "reviewed, none shown"],
+)
+def test_an_agent_gets_a_mirrored_original_once_a_person_shows_every_passage(
+    world, client, monkeypatch, hidden, status
+):
+    state, _plan, _checked, _phases = world
+    _blob(world, **hidden)
+    monkeypatch.setattr(document_rules, "review_actor", lambda: "process:digest-bot")
+    result = client.get(URL, params=params(), headers={"Accept-Encoding": "identity"})
+    assert result.status_code == status
+    assert (result.content == state["data"]) == (status == 200)
+    if status == 403:
+        assert result.json()["detail"]["reason"] == "include_hidden_person_only"
 
 
 @pytest.mark.parametrize("change", ["locate", "revoke", "error"])

@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from server.auth import tenancy
+from server.core.cell import TENANCY_ADD
 from tests.integration._pg_database import own_database
 
 if TYPE_CHECKING:
@@ -42,8 +43,8 @@ async def test_the_recording_and_placement_statements() -> None:
             await conn.execute("UPDATE loom.tenancy_mode SET mode = 'enforced'")
             assert await conn.fetchval(tenancy._RECORD, b) is None  # enforced records nothing
             assert await conn.fetchval(tenancy._HOLDS, b) is None
-            await conn.execute(tenancy._ADD, c)
-            await conn.execute(tenancy._ADD, c)  # a retried placement writes no second row
+            await conn.execute(TENANCY_ADD, c)
+            await conn.execute(TENANCY_ADD, c)  # a retried placement writes no second row
             assert await conn.fetchval("SELECT count(*) FROM loom.tenancy WHERE org = $1", c) == 1
         finally:
             await tx.rollback()

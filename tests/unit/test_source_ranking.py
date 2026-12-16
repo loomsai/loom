@@ -69,6 +69,8 @@ def test_different_semantic_and_lexical_copies_never_mix_text_distance_or_credit
     assert hit.score == pytest.approx(1 / 61)
     assert result.admitted is a.admitted and result.mirrored
     assert hit.namespace == "docs" and hit.source_uri == "drive:file"
+    # The mirror row stays with the renamed hit: `synced_from` reads the copy there.
+    assert hit.stored_at == (a.admitted.candidate["namespace"], a.admitted.candidate["source_uri"])
 
 
 def test_lexical_and_key_credit_can_choose_one_copy_without_borrowing_semantic_distance():

@@ -33,14 +33,15 @@ from collections.abc import AsyncIterator, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
+from server.core import retention_stamps, write_deadline
+from server.core.ch_errors import error_code
 from server.core.ch_names import database, logical, split_table
 from server.core.ch_writes import async_insert_settings
 from server.core.errors import BackendUnavailableError, LoomServerError
 
 log = logging.getLogger(__name__)
 
-# How often the schema is checked: a migration's new column is carried at most
-# this long after its ALTER lands.
+# The watcher's tick: a held write is settled at this pace.
 _POLL_S = 2.0
 _LOOKUP_CHUNK = 500
 ACK_TABLE = "loom.carry_acks"
@@ -49,7 +50,9 @@ _ACK_LIVE_S = 30
 # A carried write is admitted only while the last published acknowledgement is
 # younger than this: a boot still counts the process when the write lands.
 _ADMIT_S = _ACK_LIVE_S / 2
-# The watcher re-publishes this often, so a write rarely finds it stale.
+# The watcher re-publishes this often, so a write rarely finds it stale. It checks
+# the schema at the same pace: a migration's new column is carried at most about
+# this long after its ALTER lands.
 _ACK_REFRESH_S = _ADMIT_S / 2
 # How long a booting process waits for every live process to acknowledge.
 ACK_WAIT_S = 120.0
@@ -116,6 +119,10 @@ _carried: contextvars.ContextVar[_Write | None] = contextvars.ContextVar(
 _lease_end: contextvars.ContextVar[float | None] = contextvars.ContextVar(
     "rmt_carry_lease_end", default=None
 )
+# All enclosing claims retain unanswered sends, including sends in nested claims.
+_claim_writes: contextvars.ContextVar[tuple[set[str], ...]] = contextvars.ContextVar(
+    "rmt_claim_writes", default=()
+)
 _pinned: list[_Pin] = []
 # How long a send may take to reach the server and start: a request still
 # queued past this is refused by its guard.
@@ -131,6 +138,8 @@ _SKEW_REFRESH_S = 60.0
 _watch_ch: Any = None
 # A server without the cluster answers for itself.
 _CLUSTER_DOESNT_EXIST = 701
+# A statement names a column its table does not have.
+_UNKNOWN_IDENTIFIER = 47
 
 
 def process_id() -> str:
@@ -172,12 +181,18 @@ def fingerprint(columns: Iterable[str]) -> str:
 
 def register(table: str, *, key: Iterable[str], columns: Iterable[str]) -> None:
     """`table` is a ReplacingMergeTree(version) ordered by `key` whose
-    builder writes `columns`."""
-    _TABLES[table] = _Table(tuple(key), frozenset(columns))
+    builder writes `columns`; `ch.insert` adds the retention stamps of a stamped table."""
+    stamps = retention_stamps.STAMP_COLUMNS if retention_stamps.stamped(table) else ()
+    _TABLES[table] = _Table(tuple(key), frozenset(columns) | frozenset(stamps))
 
 
 def carries(table: str) -> bool:
     return table in _TABLES
+
+
+def key(table: str) -> tuple[str, ...]:
+    """The ORDER BY `table` was registered with."""
+    return _TABLES[table].key
 
 
 async def _stored(ch: Any, tables: Iterable[str]) -> dict[str, set[str]]:
@@ -229,25 +244,26 @@ async def _publish(ch: Any, *, force: bool = False) -> bool:
     global _published
     value = json.dumps(acknowledged(), sort_keys=True)
     now = time.monotonic()  # taken before the send: freshness never overstated
-    if (
-        not force
-        and _published
-        and _published[0] == value
-        and (now - _published[1] < _ACK_REFRESH_S)
-    ):
+    if not force and _published and _published[0] == value and not _renewal_due():
         return True
     try:
-        await ch.insert(
-            ACK_TABLE,
-            [{"process": process_id(), "fingerprints": value}],
-            # Durable when it returns; the processes' refreshes share parts.
-            settings=async_insert_settings(),
-        )
+        # The process's row, not the call's that found it stale: no write deadline.
+        with write_deadline.lifted():
+            await ch.insert(
+                ACK_TABLE,
+                [{"process": process_id(), "fingerprints": value}],
+                # Durable when it returns; the processes' refreshes share parts.
+                settings=async_insert_settings(),
+            )
     except Exception as e:  # noqa: BLE001 — re-published next poll; writes wait for it
         log.warning("rmt carry: acknowledgement not written (%s)", e)
         return False
     _published = (value, now)
     return True
+
+
+def _renewal_due() -> bool:
+    return _published is None or time.monotonic() - _published[1] >= _ACK_REFRESH_S
 
 
 def _fresh() -> bool:
@@ -333,6 +349,8 @@ async def writing() -> AsyncIterator[None]:
 def note_ended(query_id: str) -> None:
     """The server answered this send (its rows, or an error of its own): the query
     is over and holds nothing back."""
+    for pending in _claim_writes.get():
+        pending.discard(query_id)
     write = _carried.get()
     if write is not None:
         write.ended.add(query_id)
@@ -341,6 +359,8 @@ def note_ended(query_id: str) -> None:
 def note_send(query_id: str, deadline: float = 0.0, max_s: float = 0.0) -> None:
     """The client sent one batch of this carried write as `query_id`, to start by
     `deadline` (server clock) and run for at most `max_s`."""
+    for pending in _claim_writes.get():
+        pending.add(query_id)
     write = _carried.get()
     if write is not None:
         write.query_ids.append(query_id)
@@ -380,8 +400,34 @@ def under_lease(ends_at: float) -> Iterator[None]:
         _lease_end.reset(token)
 
 
+@contextlib.contextmanager
+def claim_writes(ends_at: float) -> Iterator[set[str]]:
+    """Track sends without server completion in every enclosing claim."""
+    pending: set[str] = set()
+    token = _claim_writes.set((*_claim_writes.get(), pending))
+    try:
+        with under_lease(ends_at):
+            yield pending
+    finally:
+        _claim_writes.reset(token)
+
+
+def unanswered_claim_writes() -> bool:
+    """Whether an enclosing claim (`claim_writes`) has a send the server has not
+    answered: the claim then keeps its key until that send can no longer run."""
+    return any(_claim_writes.get())
+
+
 def sent_under_lease() -> bool:
     return _lease_end.get() is not None
+
+
+def lease_writes_end() -> float | None:
+    """When (monotonic) a send made under the current lease can no longer be running on
+    the server: the lease's end, the latest a send may start, plus `send_bound_s`; None
+    outside a lease."""
+    end = _lease_end.get()
+    return None if end is None else end + send_bound_s()
 
 
 async def _refresh_skew(ch: Any) -> None:
@@ -435,13 +481,23 @@ def _deadline_at(now: float) -> float:
     return start + _TRANSIT_S
 
 
+def _id_column() -> str:
+    """A statement's id in `system.processes`: on chDB, which drops `query_id`, its
+    `loom_query_id` setting, which the processes table shows quoted (`server.core.chdb`);
+    a carry id holds no quote or backslash, so trimming the quotes gives it back."""
+    from server.settings import settings
+
+    if settings.storage == "chdb":
+        return "trim(BOTH '\\'' FROM Settings['loom_query_id'])"
+    return "query_id"
+
+
 def _processes_sql(source: str) -> str:
-    return f"SELECT count() AS n FROM {source} WHERE query_id IN {{ids:Array(String)}}"
+    return f"SELECT count() AS n FROM {source} WHERE {_id_column()} IN {{ids:Array(String)}}"
 
 
 async def _still_running(ch: Any, ids: list[str]) -> int | None:
     """How many of `ids` run on any replica; None when that cannot be read."""
-    from server.core.ch_errors import error_code
     from server.settings import settings
 
     cluster = settings.ch_cluster
@@ -459,15 +515,14 @@ async def _still_running(ch: Any, ids: list[str]) -> int | None:
 
 # A carried insert of another schema on the service never acknowledges in this one.
 _WRITERS_SQL = (
-    "SELECT DISTINCT splitByChar('/', query_id)[2] AS process FROM {source} "
-    "WHERE startsWith(query_id, {{prefix:String}}) AND current_database = {{db:String}}"
+    "SELECT DISTINCT splitByChar('/', {id})[2] AS process FROM {source} "
+    "WHERE startsWith({id}, {{prefix:String}}) AND current_database = {{db:String}}"
 )
 
 
 async def _running_writers(ch: Any) -> set[str] | None:
     """The processes with a carried insert running on any replica; None when
     that cannot be read."""
-    from server.core.ch_errors import error_code
     from server.settings import settings
 
     cluster = settings.ch_cluster
@@ -475,7 +530,7 @@ async def _running_writers(ch: Any) -> set[str] | None:
     for source in [*sources, "system.processes"]:
         try:
             rows = await ch.query_all(
-                _WRITERS_SQL.format(source=source),
+                _WRITERS_SQL.format(source=source, id=_id_column()),
                 {"prefix": CARRY_QUERY_PREFIX, "db": database()},
             )
         except Exception as e:  # noqa: BLE001 — only a missing cluster asks the local server
@@ -491,10 +546,11 @@ async def _kill(ch: Any, ids: list[str]) -> None:
 
     cluster = settings.ch_cluster
     on = f" ON CLUSTER '{cluster}'" if cluster else ""
+    column = _id_column()
     for sql in dict.fromkeys(
         (
-            f"KILL QUERY{on} WHERE query_id IN {{ids:Array(String)}} SYNC",
-            "KILL QUERY WHERE query_id IN {ids:Array(String)} SYNC",
+            f"KILL QUERY{on} WHERE {column} IN {{ids:Array(String)}} SYNC",
+            f"KILL QUERY WHERE {column} IN {{ids:Array(String)}} SYNC",
         )
     ):
         try:
@@ -691,10 +747,13 @@ async def _watch(ch: Any) -> None:
     seen: tuple[Any, ...] | None = None
     while True:
         await asyncio.sleep(_POLL_S)
-        stamp = await _schema_stamp(ch)
-        if stamp is not None and (stamp != seen or not _read_ok):
-            if await _read_columns(ch):
-                seen = stamp
+        # Read the stamp with the renewal published below, or every tick while the last
+        # column read failed.
+        if not _read_ok or _renewal_due():
+            stamp = await _schema_stamp(ch)
+            if stamp is not None and (stamp != seen or not _read_ok):
+                if await _read_columns(ch):
+                    seen = stamp
         await _refresh_skew(ch)
         if _pinned:
             await _settle(ch)
@@ -726,8 +785,8 @@ async def unknown_columns(ch: Any, table: str) -> list[str]:
 
 
 def invalidate(table: str) -> None:
-    """The server refused a write to `table` for lists it no longer matches: the
-    next write reads them again (and re-acknowledges) before it sends."""
+    """The server refused a write to `table`, or its version lookup, for lists it no
+    longer matches: the next write reads them again (and re-acknowledges) before it sends."""
     t = _TABLES.get(table)
     if t is not None:
         t.stored = None
@@ -797,15 +856,26 @@ async def _newest_versions(
     for i in range(0, len(keys), _LOOKUP_CHUNK):
         # Sequentially consistent: another replica may have just written the row.
         with own_write_reads():
-            found = await ch.query_all(
-                f"""
-                SELECT {key_sql}, {", ".join(cols)} FROM {table}
-                WHERE ({key_sql}) IN {{keys:Array(Tuple({key_type}))}}
-                ORDER BY version DESC
-                LIMIT 1 BY {key_sql}
-                """,
-                {"keys": keys[i : i + _LOOKUP_CHUNK]},
-            )
+            try:
+                found = await ch.query_all(
+                    f"""
+                    SELECT {key_sql}, {", ".join(cols)} FROM {table}
+                    WHERE ({key_sql}) IN {{keys:Array(Tuple({key_type}))}}
+                    ORDER BY version DESC
+                    LIMIT 1 BY {key_sql}
+                    """,
+                    {"keys": keys[i : i + _LOOKUP_CHUNK]},
+                )
+            except Exception as e:
+                if error_code(e) != _UNKNOWN_IDENTIFIER:
+                    raise
+                # A carried column was dropped since the lists were read: the retry
+                # reads them again and carries what the table has now.
+                log.warning("rmt carry: %s lacks a column its lookup names (%s)", table, e)
+                invalidate(table)
+                raise BackendUnavailableError(
+                    f"rmt carry: {table} changed under this write; retry"
+                ) from None
         for r in found:
             out[t.key_of(r)] = r
     return out

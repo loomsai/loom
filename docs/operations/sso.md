@@ -4,8 +4,9 @@ Loom can hand the human sign-in to an OpenID Connect identity provider. With
 it on, the dashboard shows one **Sign in with SSO** button, `loom login` and
 `loom.login()` approve through the provider, MCP clients that connect with
 OAuth sign in there too, and Loom refuses password sign-in and self-signup.
-Loom still issues its own tokens; the provider only vouches for who the user
-is. Off by default: a fresh install signs in with passwords.
+Loom still issues its own tokens; the provider vouches for who the user is,
+and one of its groups can name the platform admins. Off by default: a fresh
+install signs in with passwords.
 
 ## How sign-in works without SSO
 
@@ -13,6 +14,10 @@ With auth on (`LOOM_AUTH_REQUIRED=true`), `loom login` works out of the box:
 it prints a URL and a code, the user opens the URL on any browser, signs in
 with their Loom password and approves. Nothing here needs configuring. See
 [tokens and grants](../guides/tokens-and-grants.md#sign-in-from-a-terminal-or-a-notebook).
+
+A password sign-in reads the accounts of one org: the org host's
+(`<org>.<LOOM_ORG_HOST_SUFFIX>`), else the org the sign-in page or
+`/v1/auth/login` names in `org`, else `LOOM_SELF_SIGNUP_ORG`.
 
 ## Okta setup
 
@@ -24,7 +29,13 @@ with their Loom password and approves. Nothing here needs configuring. See
    (for example `https://loom.example.com/oauth/callback`). No sign-out
    redirect is needed.
 4. **Assignments:** the people or groups allowed into Loom.
-5. Copy the client ID and secret, then set:
+5. Optionally, a platform-admin group: assign it to the app too, and under
+   **Sign On → OpenID Connect ID Token** set the groups claim to type
+   **Filter**, name `groups`, matching only that group. Its members sign in as
+   platform admins ([below](#platform-admins)). The filter matches group names
+   from every source, imported directories included, so pick a name no
+   connected directory can create.
+6. Copy the client ID and secret, then set:
 
 ```bash
 LOOM_OAUTH_LOGIN_PROVIDER=oidc
@@ -35,22 +46,44 @@ LOOM_OIDC_CLIENT_SECRET=…
 ```
 
 Loom refuses to start when one of these is missing. The org authorization
-server is enough: Loom reads only the ID token's standard claims.
+server is enough. Okta's ID tokens from a sign-in carry `email` but not
+`email_verified`, which Loom reads from the UserInfo endpoint (below).
 
 ### Scopes and claims
 
 Loom asks for `openid email profile`, plus `offline_access` when the
-provider's discovery document lists it (Okta's does). It needs:
+provider's discovery document lists it (Okta's does), and `groups` when it
+lists that and a [platform-admin group](#platform-admins) is set. It needs:
 
 - `email` with `email_verified: true` — the account key. A sign-in without a
   verified email is refused.
-- An Okta refresh token (from `offline_access`). Every Loom refresh, at most an
-  hour apart, spends it at Okta first. A user deactivated in Okta, or signed
-  out with **End all sessions**, therefore loses Loom at their next refresh.
-  A provider that issues no refresh token gets no Loom refresh token either:
-  its sessions end when the hour-long access token does.
+- An Okta refresh token (from `offline_access`). Every Loom refresh, at most
+  one access-token lifetime apart (`LOOM_OAUTH_ACCESS_TOKEN_TTL_SECONDS`, an
+  hour by default), spends it at Okta first. A user deactivated in Okta, or
+  signed out with **End all sessions**, therefore loses Loom at their next
+  refresh. A provider that issues no refresh token gets no Loom refresh token
+  either: its sessions end when the access token does.
 
-Group claims are not mapped. Namespace access comes from Loom's own grants.
+When the verified ID token has no `email_verified`, or no `groups` while a
+platform-admin group is set, Loom reads the provider's UserInfo endpoint with
+the access token issued beside it, and the sign-in waits on that read. With
+Okta, whose ID tokens carry no `email_verified`, every sign-in makes it, and so
+does every refresh of a session whose `platform_admin` came from the group. The
+reply fills only what the ID token lacks, taking `email` together with
+`email_verified`, and counts only for the ID token's subject (how the claims
+merge: the OIDC and OAuth paragraph of [identity
+modes](../architecture/security.md#identity-modes)). A provider with no UserInfo
+endpoint, one that refuses the read, or one that answers with a signed (JWT)
+reply, which Loom does not read, leaves the ID token's claims as they are, and
+Loom logs why. A UserInfo endpoint that cannot be reached, answers 5xx or
+throttles the read with 429 counts as away: a sign-in that needs
+`email_verified` from it offers to start again, one that needs only `groups`
+signs in without the platform-admin role, and a refresh answers 503 and is
+retried.
+
+One group claim can be read: the `groups` entry `LOOM_OIDC_PLATFORM_ADMIN_GROUP`
+names ([platform admins](#platform-admins)). Loom maps no group to a
+namespace grant.
 
 Loom checks an ID token's signature with the algorithms the discovery document
 lists in `id_token_signing_alg_values_supported`, among RS256, RS384, RS512,
@@ -128,18 +161,130 @@ For a person with no account:
 
 - `LOOM_OIDC_JIT_PROVISION=true` creates one on their first sign-in: a
   personal namespace in `LOOM_OIDC_JIT_ORG`, which the person is admin of;
-  their sessions carry role `writer`.
+  their sessions carry role `writer`, or `platform_admin` for a
+  [platform admin](#platform-admins).
 - `LOOM_OIDC_JIT_EMAIL_DOMAINS=example.com,example.org` limits that to
   those domains. Anyone else is shown "sign-in denied", and `loom login`
   stops with an error.
 - With JIT off, only existing accounts can sign in.
+- With a router, `LOOM_OIDC_JIT_ORG_MODE=personal` lands a first sign-in in the
+  org of the email's account, an org that invited it, or else a new org of the
+  person's own, instead of `LOOM_OIDC_JIT_ORG`
+  ([platform sign-in](../architecture/cells.md#platform-sign-in)).
 - A JIT account's namespace is `u-<name>-<8 hex>`, named from the email.
   With JIT on, nobody else can create one. A name someone made before JIT
   was turned on stays theirs, and the person gets the next free one
-  (`-2`, `-3`, then a random suffix).
+  (`-2`, `-3`, then a random suffix). The same goes for a name that already
+  holds data, or grants on it, with no account.
 
-Platform admins are the verified emails listed in `LOOM_PLATFORM_ADMINS`.
-The provider can never grant admin.
+### Personal orgs
+
+On cells behind a router, `LOOM_OIDC_JIT_ORG_MODE=personal` gives every person an org of
+their own on first sign-in, routed by the router's email-to-org index
+([platform sign-in](../architecture/cells.md#platform-sign-in)). To turn it on:
+
+1. Set `LOOM_ROUTER_IDENTITY_LOOKUP_KEYS` on every `loom router serve` replica, for example
+   `{"1": "<openssl rand -hex 32>"}`, and restart them.
+2. Run `loom identity reindex` on every cell, which writes the index from each org's
+   accounts and email grants. The daily `identity_index_reconcile` worker keeps it after.
+3. Set `LOOM_OIDC_JIT_ORG_MODE=personal` on every cell, with `LOOM_ORG_REGISTRY_REQUIRED`
+   and `LOOM_OAUTH_LOGIN_PROVIDER=oidc`, and restart. A cell missing one refuses to start.
+
+With mail set up (`LOOM_SMTP_URL`, `LOOM_MAIL_FROM` and `LOOM_PUBLIC_BASE_URL`), the shared
+host also serves `/org/find`, linked from the dashboard's sign-in: a person enters an email
+and gets the sign-in link of each org it has an account in, for example when their org signs
+in through its own identity provider.
+
+`LOOM_OIDC_JIT_EMAIL_DOMAINS` still limits who gets a new org; `LOOM_OIDC_JIT_PROVISION`
+and `LOOM_OIDC_JIT_ORG` are not read. Setting the mode back to `fixed` and restarting stops
+new personal orgs at once; the orgs already made keep serving.
+
+To rotate the index's key, add a key with a higher id, restart the router, run
+`loom identity reindex` on every cell, then check with
+`loom router identity check-key <old id>` that no row is left under the old key, and
+remove it from the setting.
+
+### Verified domains
+
+Under `personal`, an org's admin can verify the org's mail domain ([platform
+sign-in](../architecture/cells.md#platform-sign-in)). A first sign-in with an email at that
+domain then joins the org instead of getting an org of its own. To verify one:
+
+1. Call `org.domain.add` with the org and the domain. It answers a DNS name,
+   `_loom-challenge.<domain>`, and a TXT value; publish that record.
+2. Call `org.domain.verify` with the same org and domain once DNS serves the record. One org
+   holds a domain: another org's verify answers 409 `DOMAIN_CLAIMED`.
+3. Call `org.domain.list` with the org to see the domains it holds, each with when it was
+   verified. A verified domain is not checked again and does not expire: a first sign-in at
+   any domain listed joins the org.
+
+A person who joins this way gets an account with their own namespace and no grant on the
+org's other namespaces; an admin grants those (`namespace.join` asks the org's admins).
+`org.domain.remove` stops new joins and removes no account. Public mail domains (gmail.com
+and the like, and any listed in `LOOM_PLATFORM_PUBLIC_EMAIL_DOMAINS`) cannot be verified.
+After a root-secret rotation, or once the org moves to another cell, the TXT value changes:
+call `org.domain.add` again before a new verify.
+
+A verified email joins only where the deployment's provider is trusted for its domain,
+`LOOM_OIDC_DOMAIN_AUTHORITY`:
+
+- `hd` (the default): the verified ID token's `hd` claim must be the email's domain. A
+  provider can verify a consumer account made under a work address, which carries no `hd`
+  and outlives its owner's job; such an account gets an org of its own.
+- `issuer`: every verified email of the domain joins. Set it only for a provider that signs
+  only addresses of domains it administers, such as a company's own.
+- `off`: nobody joins by domain.
+
+### Platform admins
+
+A person signs in as a platform admin when `LOOM_PLATFORM_ADMINS` lists their
+verified email or the login handle of the password account they linked, or when
+the `groups` claim of their verified ID token, or of its UserInfo when the ID
+token has none, holds the group `LOOM_OIDC_PLATFORM_ADMIN_GROUP` names, exactly:
+
+```bash
+LOOM_OIDC_PLATFORM_ADMIN_GROUP=loom-platform-admin
+```
+
+A platform admin's session reaches every namespace of every org but a
+restricted one, a mirror and a code store, and reads every repository without
+writing one, whatever its token names and with no grant there
+([the gate](../architecture/security.md#the-gate)). That reach belongs to
+Loom's own sign-in: the dashboard and `loom login`. A third-party MCP client
+the person signs in to Loom counts the role as `writer`: it keeps the person's
+own namespaces and grants, and passes no check that admits `platform_admin` or
+`org_admin`, so it reaches no other org and no `/v1/admin` route, and reads a
+repository only as any member of the org does: one it was granted, or one its
+org opens to every member
+([who wields the role](../architecture/security.md#who-wields-platform_admin)).
+
+A platform admin administers every org, so keep the group to as few people as
+you can. Loom matches the name exactly as the provider sends it, so pick a
+group only the provider's administrators can create and fill: on a provider
+that lets members create groups, any member who creates one of that name signs
+in as a platform admin. The Okta step above and the Keycloak note below name
+their cases.
+
+Loom does not keep the group's members, but each sign-in's audit row
+(`auth.sso_signin`, `auth.device_approved`, `auth.connect_approved`) carries
+the roles it minted, so the audit log names who signed in as a platform admin
+and when.
+
+With the group set, sign-in asks for the `groups` scope where the provider's
+discovery document lists it (Okta's org authorization server needs it). With
+a custom authorization server that lists no `groups` scope, define the
+groups claim on that server for any scope, in the ID token or in UserInfo:
+Loom reads it from either. Each refresh, at most one access-token lifetime apart
+(`LOOM_OAUTH_ACCESS_TOKEN_TTL_SECONDS`, an hour by default), reads the ID
+token the provider issues with it, completed from its UserInfo endpoint as at
+sign-in: the role lasts while those claims list the group. A refresh that
+brings no ID token Loom can verify for the same email refreshes without the
+role; while discovery or the provider's keys cannot be fetched, or UserInfo is
+away (above), the refresh answers 503 and is retried with the role kept.
+A refresh never adds the role: a person added to the group signs in again to
+get it. The group confers `platform_admin` alone and maps to no namespace
+grant. Taking someone out of the group leaves the `--platform-admin` bots
+they registered working: disable those with `loom bot disable`.
 
 ## Bots and CI
 
@@ -150,6 +295,12 @@ with more than one admin, registered first, in one org); its tokens are for
 asks for another lifetime up to that maximum (below), and its writes are stamped
 `actor=process:sa:<name>`.
 
+A registration with a role on a
+[restricted namespace](../guides/tokens-and-grants.md#restricted-namespaces-classificationrestricted)
+admits nothing there by itself: an admin of that namespace also grants the
+bot's subject there, `sa:<name>`, and each agent of a trust under its own
+`sa:<name>:<agent>`.
+
 - **A key.** Loom keeps the public half; the bot signs a short assertion for
   each token (OAuth client credentials with `private_key_jwt`).
 
@@ -159,6 +310,11 @@ asks for another lifetime up to that maximum (below), and its writes are stamped
   # on the bot, with `pip install clickhouse-loom[machine]`:
   LOOM_CLIENT_ID=triage-bot LOOM_CLIENT_KEY_FILE=./triage-bot.pem python agent.py
   ```
+
+  `loom bot create` exits 2 when it is refused: nothing is saved and the key file
+  is removed. It exits 3 when it failed once its save may have begun: the bot may
+  stand on the key, so the file stays, and a run with `--replace` and another
+  `--generate-key` path finishes the create.
 
   The key comes from one of: `LOOM_CLIENT_KEY_FILE` (a PEM file), `LOOM_CLIENT_KEY`
   (the PEM itself, as a secret manager injects it into the environment), or
@@ -196,7 +352,8 @@ asks for another lifetime up to that maximum (below), and its writes are stamped
   `<trust>-<agent>` in the trust's org, made on its first exchange. The
   `--namespace-role`s are what every agent shares besides its own. The trust
   never reaches a namespace it did not make, and a claim never picks the org.
-  People reach an agent's memory as any namespace's: an admin grants it.
+  People reach an agent's memory as any namespace's: an admin grants it (a
+  platform admin reaches it without one).
 
   ```bash
   loom bot create --name fleet --org acme --issuer https://issuer.example \
@@ -229,7 +386,10 @@ asks for another lifetime up to that maximum (below), and its writes are stamped
   the others. A grant an admin made stays (409). An admin of the namespace
   grants or revokes `sa:fleet:b` with `grants.create` and `grants.revoke`; an
   agent's token takes any grant its subject holds in the org, as writer at
-  most. A token names lent namespaces by name while all its namespaces, its
+  most. On its own namespace, unless it is restricted, an agent also settles conflicts
+  ([`conflicts.resolve`](../features/memory/conflicts-and-refusal.md#resolving-conflicts),
+  an admin's operation anywhere else) while it holds the owner grant its first
+  exchange wrote. A token names lent namespaces by name while all its namespaces, its
   own and the trust's included, fit 4,096 bytes of the token (fifteen of the
   longest names, more of shorter ones), which keeps it under a proxy's 8 KB
   header limit; a share that would pass that is refused, and one that only
@@ -299,9 +459,10 @@ sa:fleet:<agent>` ends one agent's, and `loom claim-release` frees its
   renews ever sooner in its last five minutes.
 
   A burst of new agents is the sign of a leaked issuer key or a runaway control
-  plane, and a trust at its cap refuses every new agent: alert on
-  `loom.auth.agents_provisioned` and `loom.auth.trust_agents_used_ratio`
-  ([what to alert on](./monitoring.md#what-to-alert-on)).
+  plane, and a trust at its cap refuses every new agent:
+  [`LoomAgentTrustSurging`](./alerts.md#loomagenttrustsurging) fires on
+  `loom.auth.trusts_surging`, and `loom.auth.trusts_at_cap` is a
+  [Watch](./monitoring.md#watch) row.
 
 - **How long a token lives.** Unasked, a token lives an hour, or the bot's
   maximum when that is shorter. A bot registered with
@@ -329,29 +490,63 @@ sa:fleet:<agent>` ends one agent's, and `loom claim-release` frees its
   A longer token is no harder to end: disabling or replacing the bot,
   `loom revoke-token --subject` without `--expires-at`,
   `/v1/admin/revoke_subject` (with or without `issued_before`) and
-  `loom claim-release` refuse its tokens at once, whatever their expiry, and
-  `/oauth/revoke` keeps one token's revocation until that token expires. An
-  `--expires-at` earlier than a bot token's own expiry lets that token back in
+  `loom claim-release` refuse its tokens whatever their expiry, while
+  `/oauth/revoke` keeps one token's revocation only until that token expires.
+  Each takes effect at once in the process that writes it, and in every other
+  process at its next revocation refresh (`LOOM_JWT_REVOCATION_CACHE_TTL_SECONDS`,
+  30 s by default). `loom bot disable`, `loom bot create --replace`,
+  `loom revoke-token` and `loom claim-release` write from their own process, so
+  every server waits for that refresh. An `--expires-at` earlier than a bot token's own expiry lets that token back in
   once the revocation lapses. What a token names is read when it is issued: a
   share or grant made later reaches an agent at its next token, up to a day
   later with day-long tokens, while revoking one does not wait for that.
   Deleting a namespace (`namespace.delete`) does not end the bot tokens that
   name it, as `loom claim-release` does: they keep their access until they
   expire, up to a day for a bot that allows it, so replace or disable the bot,
-  or revoke its subject, to end them at once. Nor does rotating the issuer's
-  signing key end the Loom tokens already exchanged for its old tokens: they
-  live until they expire, so replace or disable the trust to end them at once.
+  or revoke its subject, to end them before they expire. Nor does rotating the
+  issuer's signing key end the Loom tokens already exchanged for its old tokens:
+  they live until they expire, so replace or disable the trust to end them
+  sooner.
 
-- `loom bot list` shows them; `loom bot disable --name …` refuses every later
+- `loom bot list` shows them, each with every namespace and role it is
+  registered with, a restricted namespace's included;
+  `loom bot disable --name …` refuses every later
   proof and revokes the tokens the bot holds, and `loom bot create --replace`
   (a new key, fewer roles) revokes them too. A platform admin does the same
   from anywhere with `loom call /v1/admin/bots.create --data '{…}'` (with
   `"generate_key": true` the answer carries the private key, once, and a
   `warning` to send the request again if saving it may not have finished),
   `/v1/admin/bots.list` and `/v1/admin/bots.disable`; `/v1/admin/sso.adopt`,
-  `sso.link`, `sso.unlink` and `sso.password_link` mirror `loom sso`.
+  `sso.link`, `sso.unlink` and `sso.password_link` mirror `loom sso`. A
+  `bots.create` whose name is a bot's in another org answers 403 unless the admin
+  may act in that org too, even without `replace` over an active bot there, which
+  it then refuses as taken. With `replace`, or over a disabled bot, it moves the
+  bot out of that org: the org left gets an `auth.machine_moved` row with the
+  bot's name, the bot's org an `auth.machine_created` row marked `moved`, and
+  neither row names the other org. A `bots.create` whose save returned is audited
+  even when what follows fails or the request is cancelled; one whose save raised
+  writes no row. Either way it cuts off the tokens of the bot it replaced, or may
+  have replaced, a cancelled request too. When another revocation of that bot
+  holds the cutoff up, the answer says the old tokens are not yet cut off, or, for
+  a request cancelled by then, the server logs
+  `bot <name>: its old tokens are not cut off`; `loom bot create --replace` then
+  cuts them off. At shutdown the server waits up to 5 s for these cutoffs, and one
+  queued behind another revocation of the same bot can wait 10 s for it: a cutoff
+  still running then is named in the `shutdown: writes left running` warning and
+  logged as `bot <name>: stopped before its cutoff and audit ended`, and those
+  tokens stay valid until they expire. Without a generated key, a create that failed
+  once its save may have begun answers 503 `BACKEND_UNAVAILABLE` with
+  `outcome_unknown`: send it again with `replace`. Sent again as it was, a create
+  without `replace` that did save answers 422, so its 503 says `retryable` false;
+  a replace's says true. On a
+  [cell](../architecture/cells.md#invariants) whose Postgres does not answer, these
+  calls answer 503 for an org the server has not seen held and 409 `WRONG_CELL` for
+  one it knows is placed in another cell, and every call answers 503 once the outage
+  lasts longer than `LOOM_JWT_REVOCATION_MAX_STALE_SECONDS`; on the host,
+  `loom bot disable` and `loom sso unlink` still revoke.
 - Replacing or disabling a bot revokes its tokens up to the next second plus
-  5 s, and both wait that out (about 6 s) before they return. Replica clocks
+  5 s, and both wait until 5 s past that cutoff, for a replica whose clock runs
+  behind (10 to 11 s in all), before they return. Replica clocks
   must agree within 5 s (NTP does): a replica ahead could issue a token from
   the old bot that survives, and one behind refuses the new key until its
   clock passes the cutoff.
@@ -367,13 +562,15 @@ loom mint-token --subject sa:legacy --org acme --service-account \
 
 A system that administers Loom itself, such as a control plane that registers
 trusts and grants for its tenants, holds the `platform_admin` role as a bot.
-**Platform admin spans every org**: a token holding it passes every admin route
-and acts in any org, so give it to as few identities as you can, and prefer a
-trust (no secret to leak) to a key. `--platform-admin` registers such a bot; it
-takes no `--namespace-role` (its tokens cover every namespace), no
-`--agent-claim` (it is one identity, never an agent's), and only exact `--claim`
-values (a prefix would hand the role to every token it matches). Give it an
-audience of its own, so no token meant for another trust can meet it:
+**Platform admin spans every org**: a token holding it passes the platform-admin
+routes but the cell automation routes (a cell's key-proof bots only) and those that
+change a person's sign-in or register a platform-admin bot, and acts in any org, so
+give it to as few identities as you can, and prefer a trust (no secret to leak) to a
+key. `--platform-admin` registers such a bot; it takes no `--namespace-role` (its
+tokens claim every namespace of its org and hold a signed-in platform admin's
+reach), no `--agent-claim` (it is one identity, never an agent's), and only exact
+`--claim` values (a prefix would hand the role to every token it matches). Give it
+an audience of its own, so no token meant for another trust can meet it:
 
 ```bash
 loom bot create --name controlplane --org acme --platform-admin \
@@ -387,9 +584,9 @@ or the bot's maximum when shorter. `loom bot disable` ends it as it ends any
 bot's. Only a person signed in
 to Loom as a platform admin (`"platform_admin": true` on `/v1/admin/bots.create`)
 or an operator on the host sets the flag: the route refuses it to every service
-account's token, a platform-admin bot's included, and to a third-party MCP
-client's session, whose tokens end with it, so a leaked token never mints itself
-a lasting successor. The `auth.machine_created` audit row records it, and
+account's token, a platform-admin bot's included, so a leaked token never mints
+itself a lasting successor, and a third-party MCP client's session reaches no
+admin route at all. The `auth.machine_created` audit row records it, and
 `loom bot list` and `/v1/admin/bots.list` show it. A trust of the same issuer
 that tells agents apart must not be able to take the platform-admin trust's
 token: give each a claim the other's tokens cannot meet, such as distinct `sub`
@@ -450,7 +647,7 @@ of the above, so they do not stop with someone's offboarding.
   ended session writes an `auth.*` row to the audit log:
   `auth.sso_signin`, `auth.signin_denied`, `auth.device_approved`,
   `auth.device_denied`, `auth.connect_approved`, `auth.connect_denied`,
-  `auth.jit_provisioned`, `auth.sso_linked`, `auth.sso_unlinked`, `auth.sso_link_declined`, `auth.password_set`, `auth.agent_claimed`, `auth.machine_created`, `auth.machine_token`, `auth.machine_disabled`, `auth.agent_provisioned`, `auth.platform_admin_minted`,
+  `auth.jit_provisioned`, `auth.org_owner_claimed`, `auth.org_owner_ungrant_failed`, `auth.sso_linked`, `auth.sso_unlinked`, `auth.sso_link_declined`, `auth.password_set`, `auth.agent_claimed`, `auth.machine_created`, `auth.machine_moved`, `auth.machine_token`, `auth.machine_disabled`, `auth.agent_provisioned`, `auth.platform_admin_minted`,
   `auth.session_revoked`, `auth.scim_deactivated`, `auth.scim_reactivated`,
   `auth.scim_deleted`, `auth.scim_collateral`.
 
@@ -524,11 +721,11 @@ below. The cache TTL alone is not the cross-process observation bound; the linke
 architecture describes the complete read budget.
 
 Loom keys a SCIM user on an email: of the request's `emails` entries with an
-address, the one marked primary, else the first work one, else the first; or
-its `userName` when it sends none (Loom logs a warning when a user is created
-or renamed with a `userName` other than that address). That address must be
-the one the provider puts in the ID token's `email` claim, since that is what
-a sign-in carries.
+address, the one marked primary, else the first work one, else the first; or its
+`userName` when it sends none (Loom logs a warning when a user is created or
+renamed with a `userName` other than that address). That address must be the one
+a sign-in carries: the ID token's `email` claim, or UserInfo's `email` when the
+ID token has no `email_verified` (as with Okta).
 
 In Okta, on the app integration from [Okta setup](#okta-setup):
 
@@ -572,7 +769,7 @@ In **Microsoft Entra ID**, on the enterprise application you sign in with:
 3. **Mappings:** keep the user mapping. Entra maps `userPrincipalName` to
    `userName` and `mail` to `emails[type eq "work"].value`, and its ID token's
    `email` claim is `mail`, so Loom takes the email from `mail`. Where a user
-   has no `mail`, map `mail` from the address their ID token carries, not
+   has no `mail`, map `mail` from the address their sign-in carries, not
    from the UPN, which can be another address. Matching on `userName` (the
    default) or on `emails[type eq "work"].value` both work. Set **Provision
    Microsoft Entra ID Groups** to **No**: Loom keeps no groups, and refuses
@@ -652,9 +849,18 @@ What Loom does with each request:
   still refuses the new session until its next revocation refresh, then takes
   it.
 - **Deleting** deactivates and the user answers 404 from then on
-  (`auth.scim_deleted` is audited). The provider creating them again
-  reactivates them, answering after the same wait; a retry of that create
-  waits out the rest, then answers 409.
+  (`auth.scim_deleted` is audited). It stops and revokes their connected
+  accounts and service accounts, then erases their connected accounts, their
+  source worker accounts and the worker sources they registered, in every
+  namespace. Every delete reads the owners of all worker sources in the
+  deployment to find the user's. When that read or the erasure outlasts
+  `LOOM_KNOWLEDGE_CONNECTED_STOP_TIMEOUT_S`, or a worker source written
+  meanwhile is left, the delete answers 503 and a retry finishes it. Past
+  `LOOM_KNOWLEDGE_CONNECTED_REGISTRY_SCAN_LIMIT` such owners it answers 503 on
+  every retry, as it does when one user's worker sources span more namespaces
+  than that limit, until the limit is raised above their count. The provider
+  creating them again reactivates them, answering after the same wait; a retry
+  of that create waits out the rest, then answers 409.
 
 SCIM keeps its revocations apart from an operator's. Each subject a
 deactivation revokes gets a SCIM revocation of its own, beside the one
@@ -713,7 +919,7 @@ What happens to the old account:
 - A password account: point it at the new address with
   `loom sso link --email <new> --org <org> --namespace <ns> --apply`. The old
   address no longer reaches it, and the next `PUT` or `PATCH` for the new
-  user lets it go (or give it back at once with
+  user lets it go (or give it back sooner with
   `loom revoke-token --subject <it> --issued-before <now> --scim`).
 - An account made at an SSO sign-in has no command to move it: the person's
   first sign-in with the new address makes a new account. Grant it the old
@@ -791,7 +997,8 @@ after the revocations landed (marking the tokens did not finish) is finished by
 the retry.
 
 `GET /v1/admin/revocations?subject=<subject>` lists a subject's revocations:
-its own, an operator cutoff's and SCIM's (`kind`). Without `subject` it lists
+its own, an operator cutoff's, SCIM's and the removals of its org admin role,
+each with the `org` it was removed in (`kind`). Without `subject` it lists
 every unexpired one, as `loom revoke-token --list` does, newest first; `since`
 (RFC 3339) keeps those written since, and `limit` (1 to 10000, default 1000)
 bounds the answer. The Python SDK passes them as
@@ -809,27 +1016,87 @@ addresses so that address is the user's own, not the proxy's for everyone.
 
 When Loom cannot reach the identity provider at the issuer's own host (its
 public name resolves to an address only browsers reach, for example), set
-`LOOM_OIDC_BACKCHANNEL_BASE_URL` to an address it can reach the provider at, such
-as `http://idp.example:8080`: a scheme, a host and an optional port, nothing
-else. Loom's own calls to the issuer's host then go there, with the path kept and
-the issuer's host in the `Host` header: the discovery document
-(`<base>/<issuer path>/.well-known/openid-configuration`), the token and
-revocation endpoints, and the keys ID tokens are checked with. The browser still
-goes to the issuer's `authorization_endpoint`, an endpoint the document names on
-another host is called as it is, a bot trust's keys are always fetched from the
-https address it names, and the document and every ID token must still name
-`LOOM_OIDC_ISSUER` as their issuer. None of these calls follows a redirect. A
-plain `http` base sends the client secret unencrypted: use one only on a network
-you trust.
+`LOOM_OIDC_BACKCHANNEL_BASE_URL` to an address it can reach the provider at,
+such as `http://idp.example:8080`: a scheme, a host and an optional port,
+nothing else. Loom's own calls to the issuer's host then go there, with the path
+kept and the issuer's host in the `Host` header and its scheme and host in
+`X-Forwarded-Proto` and `X-Forwarded-Host`, which a provider behind a
+TLS-terminating proxy builds its issuer and endpoint URLs from. A port in the
+issuer URL travels inside `X-Forwarded-Host` (`idp.example:8443`), and Loom sends
+no `X-Forwarded-Port`, so a provider cannot name the port twice. The calls are the
+discovery document
+(`<base>/<issuer path>/.well-known/openid-configuration`), the token, revocation
+and UserInfo endpoints, and the keys ID tokens are checked with. The browser
+still goes to the issuer's `authorization_endpoint`, an endpoint the document
+names on another host is called as it is, a bot trust's keys are always fetched
+from the https address it names, and the document and every ID token must still
+name `LOOM_OIDC_ISSUER` as their issuer. None of these calls follows a redirect.
+A plain `http` base sends the client secret and every person's codes and tokens
+unencrypted: use one only on a network you trust.
 
-## ClickHouse Keeper
+## Sign-in state in ClickHouse Keeper
 
 Sign-in keeps codes, device grants and each session's current refresh token in
-ClickHouse Keeper and changes them only by compare-and-set, so each is spent
-exactly once; Loom requires a Keeper and refuses to start without one.
-If `/v1/health` reports `oauth_signin_state_full`, the Keeper table hit its key
-limit (a flood of device sign-ins): new sign-ins answer 503 until keys expire,
-so rate-limit the sign-in routes by network at your proxy.
+ClickHouse Keeper, in the KeeperMap table `loom.oauth_signin_state`, and changes them
+only by compare-and-set, so each is spent exactly once. Loom requires a Keeper and
+refuses to start without one; an embedded deployment runs its own.
+
+The table holds at most 2,000,000 keys: about 600 MB of Keeper memory when sessions fill
+it, and about 1.2 GB when a flood of device grants does, since a device grant's key takes
+about twice a session's. An embedded deployment's Keeper runs inside the Loom server
+process, so the server carries that memory: size its host for it. The limit is per
+ClickHouse service, each with its own Keeper: per cell under the Postgres authority with a
+router, and for the whole deployment without one. A session holds one key from its sign-in
+until 30 days after its last refresh or its end, so a sign-out frees no key for 30 days.
+Codes, device grants, identity-provider callback marks, MCP approvals awaiting their click,
+machine client assertions and revoked identity-provider tokens hold short-lived keys on
+top. A ClickHouse service therefore holds about 2,000,000 sessions signed in, refreshed or
+ended in the last 30 days, less its short-lived keys.
+
+Read the count on the service:
+
+```sql
+SELECT count() FROM loom.oauth_signin_state
+```
+
+Past 1,000,000, half the limit:
+
+- **A ClickHouse-only deployment**, on a ClickHouse server or embedded, has no step that
+  spreads its keys: 2,000,000 sessions within 30 days is its bound ([known
+  limits](../architecture/failure-and-recovery.md#known-limits)). A deployment that
+  expects more starts on the Postgres authority.
+- **Under the Postgres authority with a router**, limit the cell's new orgs and attach a
+  cell for them, by the steps for its kind of cell in [when a cell nears its
+  budget](postgres.md#when-a-cell-nears-its-budget).
+- **Under the Postgres authority without a router**, the deployment's one service holds
+  every key. Attach it as the first cell behind a router ([attaching a
+  cell](cell-attach.md)), then attach a later cell for new orgs.
+
+At the limit, a sign-in or a machine token request that needs a new key answers 503 until
+the sweep drops expired keys. A signed-in session keeps refreshing, since a refresh
+changes its session's key in place. The sweep deletes expired keys 500 to a statement, up
+to 500,000 a pass, and a key changed meanwhile delays only its batch, to a later round or
+the next pass. `/v1/admin/workers.status` shows the newest pass's counts for
+`oauth_signin_state_sweep`: `stopped_short` of 1 on pass after pass means the sweep is
+falling behind before the table fills. `oauth_signin_state_full` on `/v1/health` means a
+request the answering process served found the table full in the last 15 minutes, so
+sign-ins have already failed; another process may have found it full while this one shows
+nothing, so watch the count, not the flag. A flood of device sign-ins is one way there:
+the per-address limits on sign-in starts ([behind a proxy](#behind-a-proxy)) are the guard
+against it, so rate-limit the sign-in routes by network at your proxy too.
+
+Attaching a cell spreads new orgs, not keys already held. An org placed on a later cell
+signs in on that cell's host or its [org host](../architecture/cells.md#org-hosts), so
+its sessions hold keys in that cell's Keeper. Every session signed in on the
+deployment's shared host holds its key in the first cell's Keeper. With JIT provisioning
+on, that includes each person who signs in through the first cell's identity provider,
+all in `oidc_jit_org`: closing the first cell does not stop their keys, and no step moves
+an org to another cell. Past the limit the first cell's new sign-ins answer 503, while
+sign-ins on later cells go on.
+
+The [storage layout](../architecture/storage-layout.md#waves) places this table in
+Postgres, which has no key limit, under the Postgres authority from its wave 1. Under the
+ClickHouse authority it stays in Keeper with its limit.
 
 ## Upgrading to this build
 
@@ -883,6 +1150,13 @@ one you revoked shows up once that one is revoked. Stop when it lists only
 tokens made from subjects you minted. While the previous build still serves, a
 token it lists, revokes or reuses the name of records no lineage.
 
+The previous build confers no role from `LOOM_OIDC_PLATFORM_ADMIN_GROUP`. A
+sign-in it starts does not ask for `groups`, so an Okta org authorization
+server sends no groups claim and the person signs in as a member, and a
+refresh it serves demotes a group-conferred platform admin, who stays a
+member until they sign in again. Set the group once every replica runs this
+build.
+
 A browser sign-in whose steps land on both builds (a code exchanged, an
 identity provider's callback) fails and is started again. The SDK and `loom
 login` ride it out: this build marks its token and device sign-in answers with
@@ -891,6 +1165,31 @@ the previous build's, and they keep the session (a refresh says retry) or keep
 polling (a device sign-in). A proxy that strips the header only loses this. Roll
 the upgrade quickly so few sign-ins span it: with the Helm chart, a surge of
 the whole replica count at once.
+
+## An org's own identity provider
+
+Under the [Postgres memory authority](postgres.md), with org hosts on
+(`LOOM_ORG_HOST_SUFFIX`), an org's admin can sign the org's people in through the
+org's own OIDC provider, apart from the deployment's:
+
+1. At the provider, register a web application whose redirect URI is
+   `https://<org>.<LOOM_ORG_HOST_SUFFIX>/oauth/callback`, with the `openid`, `email` and
+   `profile` scopes, and the `groups` claim, which carries the admin group.
+2. Call `org.sso.set` with the org, the provider's issuer URL, the client id and secret, and
+   the group whose members sign in as the org's admin, which an enabled connection needs:
+   the org's other ways in close, so its admins sign in through it. Optionally name the
+   email domains a first sign-in must be at and the role a sign-in carries (`writer` by
+   default, or `viewer`). The answer's `connection_id` names the connection; a later
+   `org.sso.set` with that id changes only the fields it names. `org.sso.get` shows whether
+   it serves, and why not.
+
+From then on the org host offers only that provider, and the org's passwords,
+self-signup, set-password links, agent claims and password invites are refused. A
+change reaches every replica within `LOOM_ORG_IDENTITY_CACHE_S`. Disabling or deleting
+the connection ends its sessions at their next refresh and reopens the org's other ways
+in. On a cell that requires SCIM provisioning for every person, connections do not
+serve. The rules are in
+[security](../architecture/security.md#an-orgs-own-sign-in-connection).
 
 ## Turning SSO off
 
@@ -923,8 +1222,22 @@ The same settings work with any OIDC provider that serves discovery at
 `<issuer>/.well-known/openid-configuration`:
 
 - **Microsoft Entra ID:** `LOOM_OIDC_ISSUER=https://login.microsoftonline.com/<tenant>/v2.0`.
-  Its ID tokens often carry no `email_verified`, and Loom refuses those.
-  Use a provider configuration that asserts it.
-- **Google:** `LOOM_OIDC_ISSUER=https://accounts.google.com`. Google issues
-  no refresh token to Loom, so sessions last an hour.
-- **Keycloak:** `LOOM_OIDC_ISSUER=https://<host>/realms/<realm>`.
+  Its ID tokens often carry no `email_verified`; Loom then reads its UserInfo
+  endpoint and signs the person in only when the ID token or UserInfo asserts
+  it: use a provider configuration that does. For a platform-admin group, add a
+  groups claim to the ID token (**Token configuration → Add groups
+  claim**) with **Groups assigned to the application**, since a member of more
+  than 200 groups otherwise gets no `groups` claim. It lists group object
+  IDs: set `LOOM_OIDC_PLATFORM_ADMIN_GROUP` to the group's object ID.
+- **Google:** `LOOM_OIDC_ISSUER=https://accounts.google.com`. Google issues no
+  refresh token to Loom, so a session lasts one access token
+  (`LOOM_OAUTH_ACCESS_TOKEN_TTL_SECONDS`, an hour by default). Neither its ID
+  tokens nor its UserInfo carry a `groups` claim, so no group confers
+  `platform_admin`: leave the group unset, or each sign-in reads UserInfo for a
+  group it never finds.
+- **Keycloak:** `LOOM_OIDC_ISSUER=https://<host>/realms/<realm>`. For a
+  platform-admin group, add a **Group Membership** mapper to the client with
+  claim name `groups` and **Add to ID token** on. Keep **Full group path** on
+  and set the group to its path (`/loom-platform-admin`): Keycloak keeps names
+  unique only among siblings, so a short name would match a subgroup of that
+  name anywhere in the realm.

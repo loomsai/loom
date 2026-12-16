@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from bench.fama_forgetting import CORPUS_RELATION, corpus_cases
 from bench.temporal_assertions import (
     forgetting_violation,
     step_field_ok,
@@ -109,6 +110,27 @@ def test_step_field_state_mismatch_and_cleared() -> None:
         observed_value=None,
         observed_state="unknown",
     )
+
+
+def test_corpus_cases_sit_inside_and_after_their_interval() -> None:
+    from server.memory.domain.graph_quality import canonical_entity_text, is_single_valued_relation
+
+    cases = corpus_cases(100)
+    assert len({c.case_id for c in cases}) == 100
+    for c in cases:
+        # The old value's interval is [opened_at, closed_at]: one read inside it,
+        # one strictly after it.
+        assert triple_visible_as_of(c.opened_at, c.closed_at, c.as_of_within)
+        assert not triple_visible_as_of(c.opened_at, c.closed_at, c.as_of_after)
+        assert forgetting_violation(
+            valid_from=c.opened_at, valid_to=c.closed_at, as_of=c.as_of_after, surfaced=True
+        )
+        assert c.relation == CORPUS_RELATION and c.old_object != c.new_object
+        # facts.list is asked for the names as the triple stores them.
+        for name in (c.subject, c.old_object, c.new_object):
+            assert canonical_entity_text(name) == name
+    # A relation that is not single-valued never closes the old interval.
+    assert is_single_valued_relation(CORPUS_RELATION)
 
 
 def _main() -> int:

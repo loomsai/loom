@@ -10,34 +10,36 @@ from server.core.event_source import ALL_EVENTS
 from server.insights.api.models_cost import BudgetStatusInput
 from server.insights.app import cost
 from server.observability import budget
+from tests.unit.budget_fake import spend_rows
 
 
 class BudgetCH:
+    """The namespace's caps and spend; each check reads them afresh, as a new process
+    would, since these tests are about which figures a check compares, not how long a
+    process keeps them (test_budget_snapshot_cache.py). `checked` holds the named user
+    each check compared."""
+
     def __init__(self, *, namespace_cap: float = 0, user_cap: float = 2, spent: float = 3) -> None:
         self.namespace_cap, self.user_cap, self.spent = namespace_cap, user_cap, spent
         self.reads: list[dict[str, Any]] = []
+        self.checked: list[str] = []
         self.inbox = ""
         self.marked_spent = 0.0
 
-    async def query_one(self, sql: str, params: dict[str, Any]) -> dict[str, Any]:
+    async def query_all(self, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
         self.reads.append(params)
-        if "FROM loom.namespaces" in sql:
-            return {
-                "daily_cost_cap_usd": self.namespace_cap,
-                "daily_user_cost_cap_usd": self.user_cap,
-                "budget_alert_inbox": self.inbox,
-            }
         assert f"FROM {ALL_EVENTS}" in sql
         assert "WHERE" not in ALL_EVENTS.upper(), "the source must include every event"
         assert "mirror_marked" not in sql.replace(ALL_EVENTS, "event_rows"), (
             "budget predicates and aggregates count marked spend too"
         )
-        return {
-            "spent": 10.0,
-            "own": 0.0,
-            "user_spent": self.spent + self.marked_spent if params.get("uid") == "alice" else 0.0,
-            "user_own": 0.0,
+        policy = {
+            "daily_cost_cap_usd": self.namespace_cap,
+            "daily_user_cost_cap_usd": self.user_cap,
+            "budget_alert_inbox": self.inbox,
         }
+        users = {"alice": self.spent + self.marked_spent}
+        return spend_rows(("o", "n"), params, policy=policy, ops={"": 10.0}, users=users)
 
 
 @pytest.fixture
@@ -48,7 +50,15 @@ def ch(monkeypatch: pytest.MonkeyPatch) -> BudgetCH:
     monkeypatch.setattr("server.core.ch.get_client", lambda: client)
     monkeypatch.setattr(cost, "get_client", lambda: client)
     monkeypatch.setattr(settings, "default_daily_cost_cap_usd", 0)
+    monkeypatch.setattr(settings, "budget_spend_cache_seconds", 0.0)
     monkeypatch.setattr("server.auth.context.current_auth", lambda: None)
+    snapshot = budget._snapshot
+
+    def checked(entry: Any, operation: str, uid: str) -> budget.BudgetSnapshot:
+        client.checked.append(uid)
+        return snapshot(entry, operation, uid)
+
+    monkeypatch.setattr(budget, "_snapshot", checked)
     return client
 
 
@@ -71,7 +81,7 @@ async def test_namespace_cap_still_stops_a_user_under_their_own_cap(ch: BudgetCH
 async def test_an_unattributed_check_does_not_guess_a_user(ch: BudgetCH) -> None:
     assert await budget.namespace_over_cap("o", "n") is False
     assert await budget.namespace_budget_ratio("o", "n") == 0.0
-    assert len(ch.reads) == 2, "uncapped anonymous checks need only their cap reads"
+    assert len(ch.reads) == 2, "each check is one statement"
 
 
 async def test_user_budget_status_uses_the_named_users_spend(
@@ -139,7 +149,7 @@ async def test_user_spend_is_operator_only_even_when_every_event_is_ordinary(
     assert len(warnings) == (1 if marked_spent else 0)
     if warnings:
         assert warnings[0].user_id == "alice" and warnings[0].spent == real_spent
-    snapshot = await budget.budget_snapshot("o", "n", user_id="alice", read_uncapped=True, ch=ch)
+    snapshot = await budget.budget_snapshot("o", "n", user_id="alice", for_status=True)
     assert snapshot.user_spent == real_spent
     assert await budget.namespace_over_cap("o", "n", user_id="alice") is (real_spent >= 2)
     assert await budget.namespace_budget_ratio("o", "n", user_id="alice") == real_spent / 2
@@ -228,7 +238,7 @@ async def test_ask_admission_uses_the_same_named_user_as_its_ledger(
     )
     assert state[4] is True
     assert state[:4] == (None, None, None, None)
-    assert ch.reads[-1]["uid"] == "alice"
+    assert ch.checked[-1] == "alice"
 
 
 @pytest.mark.parametrize("query", ["summarize the report", "overview of the report"])
@@ -272,7 +282,7 @@ async def test_document_route_honors_the_named_users_cap(
             return SimpleNamespace(text="The report describes a deployment. [doc://report#0]")
 
     async def chunks(inp: Any) -> Any:
-        return [CorpusChunk(source_uri="doc://report", idx=0, text="Deployment report.")], 1
+        return [CorpusChunk(source_uri="doc://report", idx=0, text="Deployment report.")], 1, 0
 
     from server.settings import settings
 
@@ -306,7 +316,7 @@ async def test_direct_synthesis_checks_the_token_pinned_users_budget(
     )
     out = await handle_knowledge_synthesize(inp)
     assert out.abstain and out.abstain_reason == "budget_capped"
-    assert ch.reads[-1]["uid"] == "alice"
+    assert ch.checked[-1] == "alice"
 
 
 @pytest.mark.parametrize("user_id", ["alice", "bob"])
@@ -339,7 +349,9 @@ async def test_code_synthesis_checks_its_ledger_user_before_building_a_client(
     monkeypatch.setattr(code_ask, "refuse_synthesis", lambda *args: None)
     monkeypatch.setattr(code_ask, "resolve_code_identity", lambda org, ns: (org, ns))
     monkeypatch.setattr(code_ask, "CodeRepo", lambda: object())
-    monkeypatch.setattr(code_ask, "resolve_code_thresholds", AsyncMock(return_value=(0.5, 0.1)))
+    monkeypatch.setattr(
+        code_ask, "resolve_code_thresholds", AsyncMock(return_value=(0.5, 0.1, 0.62))
+    )
     monkeypatch.setattr(code_ask, "index_as_of", AsyncMock(return_value={}))
     monkeypatch.setattr("server.embedding.embedder.get_embedder", lambda: object())
     monkeypatch.setattr("server.llm.client.get_llm_client", client)
@@ -351,7 +363,7 @@ async def test_code_synthesis_checks_its_ledger_user_before_building_a_client(
         )
     assert clients == ([] if user_id == "alice" else ["bob"])
     assert (selected[0] is None) == (user_id == "alice")
-    assert ch.reads[-1]["uid"] == user_id
+    assert ch.checked[-1] == user_id
 
 
 @pytest.mark.parametrize("user_id", ["alice", "bob"])
@@ -379,7 +391,9 @@ async def test_code_query_expansion_checks_its_named_users_cap(
     monkeypatch.setattr(handler, "require_code_intel", lambda: None)
     monkeypatch.setattr(handler, "resolve_code_identity", lambda org, ns: (org, ns))
     monkeypatch.setattr(handler, "CodeRepo", lambda: object())
-    monkeypatch.setattr(handler, "resolve_code_thresholds", AsyncMock(return_value=(0.5, 0.1)))
+    monkeypatch.setattr(
+        handler, "resolve_code_thresholds", AsyncMock(return_value=(0.5, 0.1, 0.62))
+    )
     monkeypatch.setattr(handler, "_not_covered_output", lambda *args: None)
     monkeypatch.setattr(handler, "_search_embedder", lambda inp: (None, "fake"))
     monkeypatch.setattr(handler, "_user_recent_dirs", AsyncMock(return_value=[]))
@@ -393,4 +407,4 @@ async def test_code_query_expansion_checks_its_named_users_cap(
             CodeSearchInput(org="o", namespace="n", user_id=user_id, query="retention", expand=True)
         )
     assert expanded == ([] if user_id == "alice" else ["bob"])
-    assert ch.reads[-1]["uid"] == user_id
+    assert ch.checked[-1] == user_id

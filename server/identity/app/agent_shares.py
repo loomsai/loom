@@ -10,7 +10,9 @@ the namespace (`agents.with_grants`); a revoke caps the claim at once.
 
 An agent writes over and takes back only what it lent: a grant an admin made
 stays. A share is refused while the namespace is restricted; one made before
-stays until revoked.
+stays until revoked. It is refused too while the namespace holds a document source
+assigned to the agent's worker subject (`knowledge.source.worker_assign`): the agent's
+own token writes those copies, and who reads them is not widened in Loom.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ from server.auth import agents, machines
 from server.core.errors import (
     AuthInsufficientError,
     GrantWouldDowngradeError,
+    NamespaceHoldsAssignedSourceError,
     PreconditionFailedError,
     ValidationError,
 )
@@ -97,15 +100,27 @@ async def handle_grants_share_agent(input: GrantsShareAgentInput) -> GrantsShare
             f"agent {input.grantee}'s token has no room for {input.namespace}: its namespaces "
             f"fill {agents.TOKEN_NAMESPACE_BYTES} bytes"
         )
+    # Imported here: the knowledge handlers import identity's.
+    from server.knowledge.app.assigned_sources import holds_assigned_source
+    from server.knowledge.app.sources import sources_lease
+
     # Never lowering and never over someone else's grant: an agent lowers its
     # own share by taking it back first.
     try:
-        out = await create_grant(
-            GrantsCreateInput(
-                org=input.org, namespace=input.namespace, subject=subject, role=input.role
-            ),
-            _made_by(me, subject, input.namespace),
-        )
+        # An assignment is written under the same lease and reads the namespace's
+        # shares there, so neither lands beside the other.
+        async with sources_lease(input.org, input.namespace):
+            if await holds_assigned_source(input.org, input.namespace):
+                raise NamespaceHoldsAssignedSourceError(
+                    f"{input.namespace} holds a document source assigned to its agent; "
+                    "remove the source before sharing the namespace"
+                )
+            out = await create_grant(
+                GrantsCreateInput(
+                    org=input.org, namespace=input.namespace, subject=subject, role=input.role
+                ),
+                _made_by(me, subject, input.namespace),
+            )
     except GrantWouldDowngradeError as e:
         current = str(e.extra.get("current_role", ""))
         raise GrantWouldDowngradeError(

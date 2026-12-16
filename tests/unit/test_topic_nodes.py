@@ -69,15 +69,14 @@ async def test_topics_become_cooccurrence_nodes_beside_entities() -> None:
 
     ch = _StubCH()
     await write_entity_edges(
-        _input(entities=["alice"], topics=["retry storms after deploys"]),
+        _input(entities=["alice"], topics=["retry storms after releases"]),
         [_BulkSetResult(memory_key="k1", version=0)],
         ch=ch,
-        entity_map={},
     )
     edges = {t: rows for t, rows in ch.inserts}.get("loom.entity_edges", [])
     pairs = {(e["entity_a"], e["entity_b"]) for e in edges}
     # canonical form (head singularized, as every entity node is), one edge
-    assert pairs == {("alice", "retry storms after deploy")}
+    assert pairs == {("alice", "retry storms after release")}
 
 
 @pytest.mark.asyncio
@@ -89,7 +88,6 @@ async def test_topics_write_about_triples_not_code_kinds() -> None:
         _input(topics=["vegetarian cooking"]),
         [_BulkSetResult(memory_key="k1", version=0)],
         ch=ch,
-        entity_map={},
     )
     triples = {t: rows for t, rows in ch.inserts}.get("loom.entity_triples", [])
     # subject = the fact's actor (the writing agent), as the code-facet edges do;

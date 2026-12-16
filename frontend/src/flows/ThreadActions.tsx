@@ -2,7 +2,8 @@ import { useEffect, useState } from "react";
 import { Button } from "@clickhouse/click-ui/Button";
 import { TextField } from "@clickhouse/click-ui/TextField";
 import { createThreadRow, deleteThread, getConversationThread, renameThread, type Identity } from "../api";
-import { humanizeError } from "../lib/errorWords";
+import { asSentence, humanizeError } from "../lib/errorWords";
+import { ApiError } from "../lib/errors";
 import { confirmAction } from "../components/ConfirmDialog";
 import { toast, toastErrorLine } from "../components/Toast";
 import { Modal, ModalFooter } from "../components/ui/Modal";
@@ -18,9 +19,10 @@ interface Thread {
   label: string;
 }
 
-/** A thread row's menu: Rename (conversation.update, WRITER) and Delete
- *  (conversation.delete, ADMIN). Each `…Reason` is why the caller's role cannot use it: the
- *  item stays in the menu, unavailable, with it. */
+/** A thread row's menu: Rename (conversation.update, WRITER) and Delete (an admin's: the
+ *  list does not say which sessions a writer wrote, and conversation.delete refuses a writer
+ *  any other). Each `…Reason` is why the caller's role cannot use it: the item stays in the
+ *  menu, unavailable, with it. */
 export function ThreadActions({
   identity,
   thread,
@@ -42,23 +44,7 @@ export function ThreadActions({
   const name = thread.label || thread.thread_id;
 
   const remove = async () => {
-    const ok = await confirmAction({
-      title: `Delete "${name}"?`,
-      message: "Its messages leave search and the replay, and the dashboard cannot bring them back.",
-      confirmLabel: "Delete",
-      danger: true,
-    });
-    if (!ok) return;
-    const r = await deleteEveryAgent(identity, thread);
-    if (r.error) {
-      const why = humanizeError(r.error, { bare: true });
-      // The error's words end the line: they may close with a full stop and a retry tail.
-      const left = r.left ? ` (${r.left} messages are left)` : "";
-      const msg = r.parts ? `Deleted part of "${name}"${left}, then failed: ${why}` : `Delete failed: ${why}`;
-      toastErrorLine(msg, r.error);
-    } else if (r.left) toast(`Deleted part of "${name}"; ${r.left} messages are left`, "info");
-    else toast(`Deleted "${name}"`, "ok");
-    onChanged();
+    if (await deleteSession(identity, thread.agent, thread.thread_id, name)) onChanged();
   };
 
   const items: RowMenuItem[] = [
@@ -134,43 +120,49 @@ function RenameDialog({
   );
 }
 
+/** Ask, then delete the session for good with one conversation.delete, which spans every
+ *  agent's turns, and say how it went. Answers whether the delete was sent. */
+export async function deleteSession(
+  id: Pick<Identity, "org" | "namespace">,
+  agent: string,
+  sessionId: string,
+  name: string,
+): Promise<boolean> {
+  const ok = await confirmAction({
+    title: "Delete this session?",
+    message:
+      "Its turns and the turns Loom kept for memory extraction are removed for good. Memories learned from it stay.",
+    confirmLabel: "Delete",
+    danger: true,
+  });
+  if (!ok) return false;
+  try {
+    const r = await deleteThread(id, agent, sessionId);
+    // A previous build answers no status: its delete is done.
+    if (r.status && r.status !== "completed") toast("Delete did not finish; Loom retries it.", "info");
+    else toast(`Deleted "${name}"`, "ok");
+  } catch (e) {
+    toastErrorLine(deleteFailure(e), e);
+  }
+  return true;
+}
+
+/** The line for a refused delete: a 404 means none of the session is the caller's; a 403
+ *  (another writer wrote part of it) and a 503 (an upgrade still rolling out, or earlier
+ *  deletes still running) say what to do in the server's words. */
+function deleteFailure(e: unknown): string {
+  if (e instanceof ApiError) {
+    if (e.status === 404) return "This session is not yours to delete.";
+    if ((e.status === 403 || e.status === 503) && e.serverMessage) return asSentence(e.serverMessage);
+  }
+  return `Delete failed: ${humanizeError(e, { bare: true })}`;
+}
+
 /** The thread across every agent, one turn of it: whether it is `found`, its `msg_count`,
  *  its `created_at` (null when no row is left) and its `agent` (the row's owner while a
  *  row is left, else the oldest remaining turn's writer). */
 const readHead = (id: Pick<Identity, "org" | "namespace">, threadId: string) =>
   getConversationThread(id, "*", threadId, { limit: 1 });
-
-// A thread's turns are deleted per agent; one thread is unlikely to hold more agents.
-const MAX_AGENTS = 20;
-
-/** Delete the thread one agent at a time, the list's agent first, until nothing of it is
- *  left: no turn and no row. Answers how many parts it deleted, the messages left when it
- *  stopped early, and the error that stopped it. */
-async function deleteEveryAgent(
-  id: Pick<Identity, "org" | "namespace">,
-  thread: Thread,
-): Promise<{ parts: number; left: number; error?: unknown }> {
-  let agent = thread.agent;
-  let parts = 0;
-  let left = 0;
-  try {
-    while (parts < MAX_AGENTS) {
-      await deleteThread(id, agent, thread.thread_id);
-      parts++;
-      // What was left before this delete is no longer known.
-      left = 0;
-      const rest = await readHead(id, thread.thread_id);
-      if (!rest.found) return { parts, left: 0 };
-      left = rest.msg_count;
-      // The same agent again means its delete took nothing more.
-      if (!rest.agent || rest.agent === agent) break;
-      agent = rest.agent;
-    }
-  } catch (error) {
-    return { parts, left, error };
-  }
-  return { parts, left };
-}
 
 /** Title the thread: update its row as the agent that owns it (not always the last
  *  writer), or write one for a thread built by appends, which has none. When the update

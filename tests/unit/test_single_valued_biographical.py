@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from server.memory.domain.graph_quality import _lemma_relation, is_single_valued_relation
+from server.memory.domain.graph_quality import is_single_valued_relation, lemma_relation
 
 
 @pytest.mark.parametrize(
@@ -34,7 +34,7 @@ from server.memory.domain.graph_quality import _lemma_relation, is_single_valued
 )
 def test_biographical_attributes_close_older_values(surface: str) -> None:
     # probed in the STORED (lemma) form, as the write path does
-    assert is_single_valued_relation(_lemma_relation(surface))
+    assert is_single_valued_relation(lemma_relation(surface))
 
 
 @pytest.mark.parametrize(
@@ -55,7 +55,7 @@ def test_biographical_attributes_close_older_values(surface: str) -> None:
 def test_functional_roles_close_older_holders(surface: str) -> None:
     # The verbs the relation backfill emits for offices and
     # one-at-a-time affiliations, probed in the stored lemma form.
-    assert is_single_valued_relation(_lemma_relation(surface))
+    assert is_single_valued_relation(lemma_relation(surface))
 
 
 @pytest.mark.parametrize(
@@ -75,11 +75,11 @@ def test_functional_roles_close_older_holders(surface: str) -> None:
     ],
 )
 def test_relations_with_real_multiplicity_stay_open(surface: str) -> None:
-    assert not is_single_valued_relation(_lemma_relation(surface))
+    assert not is_single_valued_relation(lemma_relation(surface))
 
 
 def test_a_namespace_declaration_still_wins() -> None:
     from server.memory.domain.graph_quality import declared_cardinality
 
     declared = declared_cardinality([("born_in", "many")])
-    assert not is_single_valued_relation(_lemma_relation("born_in"), declared)
+    assert not is_single_valued_relation(lemma_relation("born_in"), declared)

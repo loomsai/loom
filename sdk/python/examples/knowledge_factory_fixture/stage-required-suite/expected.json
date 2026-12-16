@@ -1,0 +1,129 @@
+{
+  "result": {
+    "stages_selected": ["required-suite"],
+    "stages": [
+      {
+        "stage": "required-suite",
+        "status": "passed",
+        "suite": {
+          "name": "kf-report-rounding",
+          "revision": 1,
+          "required": true
+        },
+        "attempts": [
+          {
+            "text": "a",
+            "results_state": "missing",
+            "decided": false,
+            "code": "checks_required",
+            "reason": "<reason>"
+          },
+          {
+            "text": "a",
+            "results_state": "failed",
+            "decided": false,
+            "code": "checks_required",
+            "reason": "<reason>"
+          },
+          {
+            "text": "b",
+            "results_state": "outdated",
+            "decided": false,
+            "code": "checks_required",
+            "reason": "<reason>"
+          },
+          {
+            "text": "b",
+            "results_state": "satisfied",
+            "decided": true,
+            "code": "",
+            "reason": ""
+          }
+        ],
+        "served": {
+          "key": "note/report-rounding",
+          "sha256": "<sha256>"
+        }
+      }
+    ],
+    "coverage": {
+      "required_suite": {
+        "kind": "extension",
+        "exercised": true,
+        "gates_qualified": false
+      }
+    },
+    "checks": [
+      {
+        "name": "required_suite_published",
+        "stage": "required-suite",
+        "passed": true,
+        "detail": "",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "suite_note_proposed",
+        "stage": "required-suite",
+        "passed": true,
+        "detail": "proposed",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "suite_note_not_served_before_acceptance",
+        "stage": "required-suite",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "acceptance_without_results_refused",
+        "stage": "required-suite",
+        "passed": true,
+        "detail": "results missing; not accepted (checks_required)",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "acceptance_after_a_failed_result_refused",
+        "stage": "required-suite",
+        "passed": true,
+        "detail": "results failed; not accepted (checks_required)",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "passing_result_recorded_for_text_a",
+        "stage": "required-suite",
+        "passed": true,
+        "detail": "satisfied",
+        "request_id": ""
+      },
+      {
+        "name": "proposal_rewritten_to_text_b",
+        "stage": "required-suite",
+        "passed": true,
+        "detail": "proposed",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "acceptance_with_results_for_other_text_refused",
+        "stage": "required-suite",
+        "passed": true,
+        "detail": "results outdated; not accepted (checks_required)",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "acceptance_with_results_for_the_exact_text_admitted",
+        "stage": "required-suite",
+        "passed": true,
+        "detail": "results satisfied; accepted",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "reader_served_text_b",
+        "stage": "required-suite",
+        "passed": true,
+        "detail": "active",
+        "request_id": ""
+      }
+    ]
+  }
+}

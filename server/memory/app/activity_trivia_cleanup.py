@@ -19,7 +19,13 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Any
 
-from server.memory.api.models_apply import ApplyDemote, ApplyLabel, ApplyTarget, MemoryApplyInput
+from server.memory.api.models_apply import (
+    ApplyDemote,
+    ApplyLabel,
+    ApplyRowRef,
+    ApplyTarget,
+    MemoryApplyInput,
+)
 from server.memory.domain.activity_facts import is_activity_narration
 from server.observability.store.event_reads import MASKED_EVENTS
 
@@ -151,8 +157,10 @@ async def apply(
     label: str = LABEL,
     reason: str = "activity narration is not a memory",
 ) -> dict[str, int]:
-    """One `memory.apply` per writer identity (it resolves keys at an exact
-    identity). `action` demote (confidence × factor) or label (tag only)."""
+    """One `memory.apply` preview per writer identity (it resolves keys at an exact
+    identity) and slice of 500 keys; with `execute`, a second call that names the rows
+    the preview answered as `would_apply`, each at the version it showed. `action`
+    demote (confidence × factor) or label (tag only)."""
     from server.memory.app.apply_ops import handle_memory_apply
 
     groups: dict[tuple[str, str, str, str], list[str]] = defaultdict(list)
@@ -162,23 +170,38 @@ async def apply(
     totals = {"groups": len(groups), "matched": 0, "applied": 0, "would_apply": 0, "refused": 0}
     for (agent, user_id, session_id, cls), keys in groups.items():
         tags = [label] + ([f"junk:{cls}"] if cls else [])
+        # What the preview and the write of one identity share.
+        shared: dict[str, Any] = {
+            "org": org,
+            "namespace": namespace,
+            "agent": agent,
+            "user_id": user_id,
+            "session_id": session_id,
+            "action": "label" if action == "label" else "demote",
+            "label": ApplyLabel(tags=tags, mode="add") if action == "label" else None,
+            "demote": ApplyDemote(confidence_factor=factor) if action != "label" else None,
+            "reason": reason,
+        }
         for i in range(0, len(keys), 500):
-            inp = MemoryApplyInput(
-                org=org,
-                namespace=namespace,
-                agent=agent,
-                user_id=user_id,
-                session_id=session_id,
-                target=ApplyTarget(keys=keys[i : i + 500]),
-                action="label" if action == "label" else "demote",
-                label=ApplyLabel(tags=tags, mode="add") if action == "label" else None,
-                demote=ApplyDemote(confidence_factor=factor) if action != "label" else None,
-                reason=reason,
-                dry_run=not execute,
+            preview = await handle_memory_apply(
+                MemoryApplyInput(**shared, target=ApplyTarget(keys=keys[i : i + 500]))
             )
-            out = await handle_memory_apply(inp)
-            for k in ("matched", "applied", "would_apply", "refused"):
-                totals[k] += int(getattr(out, k, 0) or 0)
+            totals["matched"] += preview.matched
+            totals["refused"] += preview.refused
+            if not execute:
+                totals["would_apply"] += preview.would_apply
+                continue
+            rows = [
+                ApplyRowRef(memory_key=r.memory_key, version=r.version_text)
+                for r in preview.rows
+                if r.status == "would_apply"
+            ]
+            if rows:
+                out = await handle_memory_apply(
+                    MemoryApplyInput(**shared, target=ApplyTarget(rows=rows), dry_run=False)
+                )
+                totals["applied"] += out.applied
+                totals["refused"] += out.refused
     return totals
 
 

@@ -51,7 +51,7 @@ def test_readonly_keeps_reads_and_drops_writes() -> None:
         "loom_memory_set",
         "loom_memory_delete",
         "loom_memory_update",
-        "loom_memory_pin",
+        "loom_knowledge_add",
         "loom_blacklist_add",
         "loom_conversation_create",
     ):
@@ -80,12 +80,12 @@ _VIEWER_WRITES = (
     "namespace.join",
     "namespace.leave",
     "namespace.restore",
-    "tracker.source.remove",
-    "tracker.source.set_mapping",
     "knowledge.synthesize",
     "code.outcome",
+    "code.hook_events",
     "code.coverage.watch",
     "namespace.mark_seen",
+    "memory.instructions_sync",
 )
 
 

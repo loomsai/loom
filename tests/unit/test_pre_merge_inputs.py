@@ -8,6 +8,7 @@ byte for byte what it was."""
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any
 from unittest.mock import patch
@@ -188,28 +189,90 @@ def test_overlay_lookup_and_disclosure() -> None:
     }
 
 
-async def test_load_overlay_head_missing_or_no_merge_base(monkeypatch) -> None:
-    async def no_head(git_dir, n):
+class _NothingIndexed:
+    """A namespace with no indexed head: every pull head the mirror has is read."""
+
+    async def get_state(self, org, ns, key):
         return ""
 
-    monkeypatch.setattr(gitrepo, "pull_head_sha", no_head)
-    ov = await po.load_pr_overlay(None, ORG, NS, git_dir="/g", pr_number=1, branch="master")
+
+async def test_load_overlay_head_missing_or_no_merge_base(monkeypatch) -> None:
+    async def no_head(git_dir, *refs):
+        return {}
+
+    repo = _NothingIndexed()
+    monkeypatch.setattr(gitrepo, "ref_tips", no_head)
+    ov = await po.load_pr_overlay(repo, ORG, NS, git_dir="/g", pr_number=1, branch="master")
     assert ov.reason == po.HEAD_NOT_IN_MIRROR and not ov.ok
 
-    async def head(git_dir, n):
-        return HEAD
+    async def head(git_dir, *refs):
+        return {refs[0]: HEAD}
 
     async def no_base(git_dir, a, b):
         return ""
 
-    monkeypatch.setattr(gitrepo, "pull_head_sha", head)
+    monkeypatch.setattr(gitrepo, "ref_tips", head)
     monkeypatch.setattr(gitrepo, "merge_base", no_base)
     po.reset_cache_for_tests()
-    ov = await po.load_pr_overlay(None, ORG, NS, git_dir="/g", pr_number=1, branch="master")
+    ov = await po.load_pr_overlay(repo, ORG, NS, git_dir="/g", pr_number=1, branch="master")
     assert ov.reason == po.NO_MERGE_BASE and ov.head_sha == HEAD and not ov.ok
     assert (
-        await po.load_pr_overlay(None, ORG, NS, git_dir="", pr_number=1, branch="m")
+        await po.load_pr_overlay(repo, ORG, NS, git_dir="", pr_number=1, branch="m")
     ).reason == po.NO_REPO
+
+
+async def test_the_overlay_of_a_pr_merged_after_the_indexed_head_is_a_head_the_mirror_lacks(
+    monkeypatch, caplog
+) -> None:
+    """The mirror keeps the pull head of a merged PR. One the records place after the
+    indexed head is answered as a head the mirror lacks, with no diff or file read. One
+    whose placing fails is off with `error` and logged as a warning: the answer is then
+    the store's fault, not the PR's."""
+
+    class _Indexed:
+        def __init__(self, merged_later):
+            self.merged_later = merged_later
+
+        async def get_state(self, org, ns, key):
+            return "b" * 40
+
+        async def merged_past_head(self, org, ns, pr_number):
+            if self.merged_later is None:
+                raise RuntimeError("ledger unread")
+            return self.merged_later
+
+    async def head(git_dir, *refs):
+        return {refs[0]: HEAD}
+
+    async def outside(git_dir, commit, watermark):
+        return False  # neither the indexed head nor the branch contains the pull head
+
+    async def base(git_dir, a, b):
+        return ""
+
+    from server.code.app.index import commit_coverage
+
+    monkeypatch.setattr(gitrepo, "ref_tips", head)
+    monkeypatch.setattr(gitrepo, "merge_base", base)
+    monkeypatch.setattr(commit_coverage, "covered", outside)
+    cases = (
+        (_Indexed(True), po.HEAD_NOT_IN_MIRROR, []),
+        (_Indexed(None), po.LOAD_FAILED, [logging.WARNING]),
+    )
+    for repo, reason, logged in cases:
+        po.reset_cache_for_tests()
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="loom.code_index.pr_overlay"):
+            ov = await po.load_pr_overlay(repo, ORG, NS, git_dir="/g", pr_number=1, branch="master")
+        assert ov == po.PrOverlay(pr_number=1, reason=reason)
+        assert ov.disclosure()["overlay_head_sha"] == ""
+        levels = [r.levelno for r in caplog.records if r.name == "loom.code_index.pr_overlay"]
+        assert levels == logged  # a merged PR is no failure
+    po.reset_cache_for_tests()
+    ov = await po.load_pr_overlay(
+        _Indexed(False), ORG, NS, git_dir="/g", pr_number=1, branch="master"
+    )
+    assert ov.head_sha == HEAD and ov.reason == po.NO_MERGE_BASE  # an open PR is read
 
 
 # ---- the handlers: impact and callers with the overlay -------------------------
@@ -261,8 +324,10 @@ class _Repo:
     async def symbols_by_ids(self, org, ns, ids):
         return [s for s in self.symbols.values() if s["symbol_id"] in ids]
 
-    async def functions_for_paths(self, org, ns, paths, *, limit=400, **kw):
-        return [r for r in self.functions if r["path"] in paths]
+    async def functions_for_paths(self, org, ns, paths, *, limit=400, source_only=False, **kw):
+        rows = [r for r in self.functions if r["path"] in paths]
+        # the parser tier names each function as the compiler does, under the same id
+        return [{**r, "tier": "treesitter"} for r in rows] if source_only else rows
 
     async def edges_for_symbols(
         self,
@@ -301,6 +366,12 @@ class _Repo:
     async def test_map_for(self, org, ns, paths):
         return []
 
+    async def test_files_calling(self, org, ns, definitions, *, limit):
+        return []
+
+    async def coverage_files_for(self, org, ns, paths):
+        return {}
+
     async def pr_history_for(self, org, ns, *, paths, limit):
         return []
 
@@ -333,6 +404,7 @@ OVERLAY = po.PrOverlay(
         # a site the index already carries: counted once, the index's tier winning
         po.OverlayEdge("calls", "sX", "sOld", "DB::X::x", "DB::A::old", "src/X.cpp", 5, 1.0),
     ],
+    parsed=["src/A.cpp"],
 )
 
 
@@ -370,7 +442,7 @@ async def test_impact_with_pr_number_seeds_added_functions_and_counts_pr_call_si
     data = out.model_dump(mode="json")
     # the PR's range is the diff: old() is touched by hunk, fresh() is an added seed
     touched = {t["qualified_name"]: t for t in data["touched_symbols"]}
-    assert touched["DB::A::old"]["via"] == "header"  # git's hunk header names it
+    assert touched["DB::A::old"]["via"] == "hunk"  # the added lines sit inside it
     assert touched["DB::A::fresh"] == {
         "qualified_name": "DB::A::fresh",
         "path": "src/A.cpp",
@@ -424,6 +496,136 @@ async def test_impact_added_function_alone_is_a_seed_the_index_lacks(intel) -> N
         ("DB::X::x", "scip", 2),
     ]
     assert out.overlay and out.overlay_added == 1
+
+
+async def test_impact_places_a_run_the_pr_inserts_on_the_functions_its_overlay_parsed(
+    intel,
+) -> None:
+    """`fresh` is new at the PR's head, lines 50-60, below every function of the base: the
+    run the diff inserts there is `fresh`'s, no change in no function. A run outside the
+    extent stays `unmapped_changes`, and so does every run of a file the overlay did not
+    parse, whose new side is named unread."""
+    from server.code.api.models_symbol import CodeImpactInput
+
+    head = "diff --git a/src/A.cpp b/src/A.cpp\n--- a/src/A.cpp\n+++ b/src/A.cpp\n"
+    body = "".join(f"+  line{i};\n" for i in range(11))
+    for hunk, parsed, causes in (
+        (f"@@ -45,0 +50,11 @@\n{body}", ["src/A.cpp"], []),
+        (
+            f"@@ -45,0 +50,11 @@\n{body}@@ -60,0 +72 @@\n+int counter = 0;\n",
+            ["src/A.cpp"],
+            ["unmapped_changes"],
+        ),
+        (f"@@ -45,0 +50,11 @@\n{body}", [], ["new_side_unread", "unmapped_changes"]),
+    ):
+        ov = po.PrOverlay(
+            pr_number=77,
+            head_sha=HEAD,
+            base_sha=BASE,
+            changed_paths=["src/A.cpp"],
+            diff=head + hunk,
+            hunks={"src/A.cpp": [(50, 60)]},
+            symbols=[FRESH],
+            edges=[],
+            parsed=parsed,
+        )
+        with patch.object(intel, "CodeRepo", return_value=_Repo()), _patch_overlay(intel, ov):
+            out = await intel.handle_code_impact(
+                CodeImpactInput(org=ORG, namespace=NS, pr_number=77)
+            )
+        assert [t.get("via") for t in out.touched_symbols] == ["added"]
+        assert [c for c in out.causes if c in ("new_side_unread", "unmapped_changes")] == causes
+
+
+async def test_impact_places_a_decorator_the_pr_adds_on_the_function_below_it(intel) -> None:
+    """The PR decorates `f`. At its head `f` starts at its `def`, the line below the
+    decorator, and the decorator is `f`'s line all the same, as code.test_gate reads it:
+    `f` is touched and no line is in no function."""
+    from server.code.api.models_symbol import CodeImpactInput
+
+    repo = _Repo()
+    repo.functions = [_sym("src.m::f", "sF", path="src/m.py", start=4, end=5)]
+    ov = po.PrOverlay(
+        pr_number=77,
+        head_sha=HEAD,
+        base_sha=BASE,
+        changed_paths=["src/m.py"],
+        diff="diff --git a/src/m.py b/src/m.py\n--- a/src/m.py\n+++ b/src/m.py\n"
+        "@@ -3,0 +4 @@\n+@functools.cache\n",
+        hunks={"src/m.py": [(4, 4)]},
+        symbols=[
+            po.OverlaySymbol("sF", "src.m::f", "f", "function", "()", "src/m.py", 5, 6, "modified")
+        ],
+        parsed=["src/m.py"],
+    )
+    with patch.object(intel, "CodeRepo", return_value=repo), _patch_overlay(intel, ov):
+        out = await intel.handle_code_impact(CodeImpactInput(org=ORG, namespace=NS, pr_number=77))
+    assert [(t["qualified_name"], t["via"]) for t in out.touched_symbols] == [("src.m::f", "hunk")]
+    assert "unmapped_changes" not in out.causes
+
+
+async def test_impact_places_a_decorator_a_merged_pr_adds_on_the_function_below_it(intel) -> None:
+    """The same PR merged, as its brief reads it: the diff reversed, its old side the merge
+    commit, where the index holds `f` from its `def`. The decorator is a line the reversed
+    diff removes directly above that `def`, and `f`'s line all the same: `f` is touched
+    and no line is in no function, as the open PR's brief reads it."""
+    from server.code.api.models_symbol import CodeImpactInput
+
+    repo = _Repo()
+    repo.functions = [_sym("src.m::f", "sF", path="src/m.py", start=5, end=6)]
+    diff = (
+        "diff --git a/src/m.py b/src/m.py\n--- a/src/m.py\n+++ b/src/m.py\n"
+        "@@ -4 +3,0 @@\n-@functools.cache\n"
+    )
+    with patch.object(intel, "CodeRepo", return_value=repo):
+        out = await intel.handle_code_impact(
+            CodeImpactInput(org=ORG, namespace=NS, diff=diff, new_side_sha=BASE)
+        )
+    assert [(t["qualified_name"], t["via"]) for t in out.touched_symbols] == [("src.m::f", "hunk")]
+    assert "unmapped_changes" not in out.causes
+
+
+async def test_impacted_tests_keep_the_class_a_member_the_pr_adds_sits_in(intel) -> None:
+    """An open PR adds a data member to class `C`. At its head the line is in no function,
+    and the class `inserted_in` names on the old side holds it, as code.test_gate reads it:
+    `C` is a touched definition of the gate's rows, so `impacted_tests` names the test that
+    calls `C`, as code.test_gate does. The line stays a change in no function."""
+    from server.code.api.models_symbol import CodeImpactInput
+    from server.code.app.symbol.diff import _parse_unified_diff_full, _touched_rows_for_diff
+
+    repo = _Repo()
+    cls = {**_sym("src.m::C", "sC", path="src/m.py", start=1, end=5), "kind": "class"}
+    repo.functions = [cls, _sym("src.m::C::m", "sM", path="src/m.py", start=4, end=5)]
+    repo.callers = {
+        "sC": [
+            _edge("sT", "sC", "tests.test_m::test_c", "src.m::C", path="tests/test_m.py", line=3)
+        ]
+    }
+    diff = (
+        "diff --git a/src/m.py b/src/m.py\n--- a/src/m.py\n+++ b/src/m.py\n"
+        "@@ -2,0 +3 @@\n+    y: int = 0\n"
+    )
+    ov = po.PrOverlay(
+        pr_number=77,
+        head_sha=HEAD,
+        base_sha=BASE,
+        changed_paths=["src/m.py"],
+        diff=diff,
+        hunks={"src/m.py": [(3, 3)]},
+        symbols=[
+            po.OverlaySymbol(
+                "sM", "src.m::C::m", "m", "function", "(self)", "src/m.py", 5, 6, "unchanged"
+            )
+        ],
+        parsed=["src/m.py"],
+    )
+    # code.test_gate's mapping, which reads no new side, touches the class
+    gate_rows, _, _ = _touched_rows_for_diff(repo.functions, _parse_unified_diff_full(diff)[2])
+    assert [r["qualified_name"] for r in gate_rows] == ["src.m::C"]
+    with patch.object(intel, "CodeRepo", return_value=repo), _patch_overlay(intel, ov):
+        out = await intel.handle_code_impact(CodeImpactInput(org=ORG, namespace=NS, pr_number=77))
+    assert out.touched_symbols == [] and "unmapped_changes" in out.causes
+    assert [t["test_path"] for t in out.impacted_tests] == ["tests/test_m.py"]
 
 
 async def test_impact_without_pr_number_is_byte_for_byte_what_it_was(intel) -> None:
@@ -514,6 +716,36 @@ async def test_callers_without_pr_number_is_byte_for_byte_what_it_was(intel) -> 
 # ---- the review brief's open path ------------------------------------------------
 
 
+async def test_an_open_head_the_store_cannot_place_is_missing_and_logged(
+    monkeypatch, caplog
+) -> None:
+    """The head of an open PR is placed with the namespace's state and merge records. A
+    read of them that fails answers `error`, never an open PR, and is logged as a
+    warning."""
+    import server.code.app.review_brief as h
+    from server.code.domain.index import repos as repos_mod
+
+    class _Unreachable:
+        async def get_state(self, org, ns, key):
+            raise ConnectionError("the store did not answer")
+
+    async def mirror(cfg):
+        return "/g", ""
+
+    async def head(git_dir, *refs):
+        return {refs[0]: HEAD}
+
+    cfg = type("Cfg", (), {"git_dir": "/g", "git_branch": "master"})()
+    monkeypatch.setattr(repos_mod, "repo_for_namespace", lambda org, ns: cfg)
+    monkeypatch.setattr(h, "history_dir", mirror)
+    monkeypatch.setattr(gitrepo, "ref_tips", head)
+    with caplog.at_level(logging.INFO, logger=h.logger.name):
+        assert await h._open_head(_Unreachable(), ORG, NS, 1) == ("", po.LOAD_FAILED)
+    logged = [r for r in caplog.records if r.name == h.logger.name]
+    assert [r.levelno for r in logged] == [logging.WARNING]
+    assert "the store did not answer" in logged[0].getMessage()
+
+
 async def test_review_brief_open_requires_pr_number_and_keys_by_head(monkeypatch) -> None:
     import server.code.app.review_brief as h
     from server.code.api.models_review import CodeReviewBriefInput
@@ -533,7 +765,7 @@ async def test_review_brief_open_requires_pr_number_and_keys_by_head(monkeypatch
             reads.append((pr_number, merge_sha))
             return None
 
-    async def head(org, ns, n):
+    async def head(repo, org, ns, n):
         return HEAD, ""
 
     payload = {
@@ -564,7 +796,7 @@ async def test_review_brief_open_requires_pr_number_and_keys_by_head(monkeypatch
 
     async def build(repo, org, ns, *, pr_number, head_sha, store):
         assert head_sha == HEAD and store is False  # `eval-*` consumers never fill the cache
-        return payload
+        return h._Served(payload, "built")
 
     monkeypatch.setattr(h, "_open_head", head)
     monkeypatch.setattr(h, "_build_open", build)
@@ -582,7 +814,7 @@ async def test_review_brief_open_requires_pr_number_and_keys_by_head(monkeypatch
     )
 
     # a head the mirror lacks: missing, with the reason
-    async def no_head(org, ns, n):
+    async def no_head(repo, org, ns, n):
         return "", po.HEAD_NOT_IN_MIRROR
 
     monkeypatch.setattr(h, "_open_head", no_head)
@@ -608,8 +840,8 @@ async def test_review_brief_merged_read_is_byte_for_byte_what_it_was(monkeypatch
         async def review_brief(self, org, ns, *, pr_number, merge_sha):
             return None
 
-    async def miss(repo, org, ns, *, pr_number, merge_sha, store):
-        return None, "missing"
+    async def miss(repo, org, ns, **kw):
+        return h._Served(None, "missing")
 
     monkeypatch.setattr(h, "_build_on_miss", miss)
     with patch.object(h, "CodeRepo", return_value=_BriefRepo()):
@@ -631,9 +863,21 @@ def test_touched_wire_keeps_every_added_seed_behind_the_index_rows() -> None:
         {"qualified_name": f"a{i}", "path": "q", "start_line": i, "tier": "overlay", "via": "added"}
         for i in range(3)
     ]
-    wire = h._touched_wire(rows)
+    wire, left_out = h._touched_wire(rows)
     assert len(wire) == 203 and [r["qualified_name"] for r in wire[-3:]] == ["a0", "a1", "a2"]
-    assert h._touched_wire(rows[:250]) == wire[:200]  # a merged input: the first 200, as before
+    assert left_out == 50
+    # a merged input of one file: its first 200 rows
+    assert h._touched_wire(rows[:250]) == (wire[:200], 50)
+    # the extent and ids ride only for a caller that asks for them (the review brief)
+    assert not any("end_line" in r or "symbol_id" in r for r in wire)
+    # `tier_ids` only on a row the store joined, as it served them
+    one, joined = [
+        {**rows[0], "symbol_id": "f0"},
+        {**rows[1], "symbol_id": "f1", "tier_ids": ["f1"]},
+    ]
+    (row, row_joined), _ = h._touched_wire([one, joined], ids=True)
+    assert row == {**one, "end_line": 0}
+    assert row_joined == {**joined, "end_line": 0}
 
 
 def test_overlay_call_puts_the_pr_on_the_impact_read_only() -> None:
@@ -663,7 +907,14 @@ def test_symbols_section_carries_via_added_only_for_overlay_seeds() -> None:
     from server.code.app.index import review_brief_build
 
     inp = rb.BriefInputs(
-        org=ORG, ns=NS, pr_number=1, merge_sha="", title="", changed_paths=[], diff=""
+        org=ORG,
+        ns=NS,
+        pr_number=1,
+        merge_sha="",
+        title="",
+        changed_paths=[],
+        diff="",
+        diff_unread=False,
     )
     impact = {
         "touched_symbols": [
@@ -681,8 +932,17 @@ def test_symbols_section_carries_via_added_only_for_overlay_seeds() -> None:
         "causes": [],
         "by_hop_counts": {},
     }
-    sec = asyncio.run(
-        review_brief_build._symbols_section(impact, impact["touched_symbols"], inp, None)
+    sec, _, _ = asyncio.run(
+        review_brief_build._symbols_section(
+            impact,
+            impact["touched_symbols"],
+            inp,
+            None,
+            facts=rb.DiffFacts(),
+            diff="",
+            failed=[],
+            kinds={},
+        )
     )
     rows = {r["qualified_name"]: r for r in sec["rows"]}
     assert "via" not in rows["a"] and rows["b"]["via"] == "added"
@@ -745,7 +1005,9 @@ async def test_ingest_fetches_only_open_pr_heads_the_mirror_lacks(monkeypatch) -
     assert await ingest_fetch.fetch_pr_heads(_Cfg(git_fetch_pr_heads=False), "/g", _R(), res) == 0
 
 
-async def test_pr_history_fills_heads_from_the_mirror_and_carries_them_forward(monkeypatch) -> None:
+async def test_pr_history_fills_heads_from_the_mirror_and_carries_them_forward(
+    monkeypatch, mirror_here
+) -> None:
     from server.code.workers import pr_history as w
 
     monkeypatch.setattr(settings, "code_gh_items_enabled", True)
@@ -808,17 +1070,21 @@ async def test_pr_history_fills_heads_from_the_mirror_and_carries_them_forward(m
     async def local(git_dir):
         return {7: "7" * 40, 8: HEAD}
 
+    async def tip(git_dir, branch):
+        assert branch == "master"
+        return "c" * 40
+
     async def mb(git_dir, a, b):
-        assert b == "refs/heads/master"
+        assert b == "c" * 40  # the branch tip, read once for the pass
         return BASE
 
     async def names(git_dir, base, head, *, limit=2000):
         return ["src/A.cpp", "tests/t.sql"]
 
     monkeypatch.setattr(gitrepo, "local_pull_heads", local)
+    monkeypatch.setattr(gitrepo, "branch_tip", tip)
     monkeypatch.setattr(gitrepo, "merge_base", mb)
     monkeypatch.setattr(gitrepo, "diff_name_only", names)
-    monkeypatch.setattr(w, "_isdir", lambda p: True)
 
     @dataclass
     class _Cfg:

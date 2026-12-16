@@ -313,6 +313,7 @@ def _defaults(monkeypatch: pytest.MonkeyPatch) -> None:
         return {"org": "o", "namespace": "n", "agent": "chat-agent"}
 
     monkeypatch.setattr(mcp_call, "_caller_defaults", _caller_defaults)
+    monkeypatch.setattr(settings, "self_signup_org", "o")  # the single-user install's org
 
 
 def test_loom_op_runs_it_through_the_listed_tool_path(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -1,3 +1,7 @@
+---
+description: Loom uses keyword and vector search to rank memories and signals when the results do not support an answer.
+---
+
 # Retrieval and ranking
 
 This page explains how `memory.search` finds rows. It runs several retrieval legs over
@@ -57,7 +61,12 @@ adding one costs a statement, not a second system.
 
 **The vector legs scan, with no vector index.** The scan is exact, or, where
 [codes-first reads](../architecture/clickhouse.md#vector-storage) apply, a pass over
-quantized codes keeps a candidate pool and rescores it at full precision.
+quantized codes keeps a candidate pool and rescores it at full precision. The fact read
+of `bm25_hybrid` is exact wherever its predicate tests a distance in the WHERE. Past
+`LOOM_MEMORY_SEARCH_BM25_CODES_MIN_ROWS` a search that reads the namespace whole asks
+that test of the nearest rows, and the read is codes first where codes-first reads apply
+([search cost per
+tenant](../architecture/failure-and-recovery.md#search-cost-per-tenant)).
 
 **The key axis** is on per namespace when its keys are reused (`LOOM_MEMORY_SEARCH_KEY_AXIS=auto`,
 threshold `LOOM_MEMORY_SEARCH_KEY_AXIS_AUTO_REUSE_SHARE`): reading two vector columns
@@ -146,7 +155,22 @@ and without a reranker ([results](../benchmarks/results.md#longmemeval-s)).
 
 After ranking, the served window is shaped: `duplicate` and `superseded` rows are hidden
 unless asked for, at most `LOOM_MEMORY_SEARCH_PER_KEY_CAP` rows per key are kept, and
-`exclude_keys` removes rows the caller already holds.
+`exclude_keys` removes rows the caller already holds. The rows kept of a key are its
+best-ranked ones, and with a cap above 1 the newest of the key's rows in the pool is one
+of them: when rank alone leaves it out, it takes the place and the `rank_score` of the
+key's lowest-ranked kept row, so a key whose value changed across sessions keeps a place
+for the latest value the search retrieved. The steps after the cap that drop rows keep a
+row placed this way: it is served beside a row with the same text, from a session at its
+`diversify` cap, and past `summary_cap`. The cap runs before
+the `top_k` cut, so a
+place past `top_k` is on a later page and not in the window. Newest is the latest
+`valid_at`, else the event date, else `created_at` (a row the entity and date anchor pool
+added carries none, and counts as undated without the other two); a key whose rows carry
+no date is cut by rank alone. `kinds_first` serves the first
+page's rows of the named kinds (their `kind:<name>` tag) ahead of the rest, after every
+step that reads rank order, so the window and the abstain and confidence gates are those
+of the search without it. A row placed by something other than its rank, or by the
+stale-code move, keeps its position. A later page is served in rank order.
 
 ## Abstain
 
@@ -205,16 +229,18 @@ ranking signals, the RRF score and weight when that mode ran, and after a rerank
 row's move (`rerank_from`, `rerank_pos`, `rerank_delta`) and, when the reranker changed
 the order, its own fused score (`rank_score_pre_rerank`). A memory whose linked code
 changed and that moved down carries how many places (`code_changed_places`; when it
-moves is in [memories linked to code](memory.md#memories-linked-to-code)). `memory.search_trace` takes
-the same request and scores the vector leg alone (no fusion, assembly or reranker):
+moves is in [memories linked to code](memory.md#memories-linked-to-code)). A key's newest
+row served in the place of a better-ranked row of that key carries `newest_of_key`, and
+`newest_of_key_lift` is how far the place's score is above its own.
+`memory.search_trace` takes the same request and scores the vector leg alone (no fusion, assembly or reranker):
 every candidate with its `similarity`, `entity_boost`, `rank_score`, `rank` and the
 plane it came from (`source`: `fact` or `chunk`). With
 `LOOM_SEARCH_TRACE_LOG_ENABLED=true` every search also appends a row to
 `loom.search_trace_log` (returned keys, scores, abstain, risk, latency), readable with
-`memory.search_trace_log`; the query text is stored only when the namespace consents to
-text capture. The dashboard's Recall Lab (`<server>/recall`) shows the rows the Memories
-list shows for a query: keyword matches, then `memory.search` hits with their
-`score_components`.
+`memory.search_trace_log`, whose empty answer names its reason in `empty_reason`; the
+query text is stored only when the namespace consents to text capture. The dashboard's
+Recall Lab (`<server>/recall`) shows the rows the Memories list shows for a query:
+keyword matches, then `memory.search` hits with their `score_components`.
 
 `memory.ask` retrieves the same way and then writes an answer from a narrower pool; see
 [search and ask](../features/memory/search-and-ask.md). The `loom_search` MCP tool (the

@@ -191,7 +191,16 @@ def test_cli_issued_before_rejects_a_bad_instant(
 
 @pytest.mark.parametrize(
     "subject",
-    ["user:u-1", "Group:finance", "everyone", "acme/User:u-1", "acme/user:U-1", "/user:u-1"],
+    [
+        "user:u-1",
+        "Group:finance",
+        "everyone",
+        "acme/User:u-1",
+        "acme/user:U-1",
+        "/user:u-1",
+        " user:u-1",
+        "everyone ",
+    ],
 )
 def test_cli_refuses_a_subject_no_token_check_builds(
     fake_ch: _FakeCH, capsys: pytest.CaptureFixture[str], subject: str
@@ -202,6 +211,14 @@ def test_cli_refuses_a_subject_no_token_check_builds(
     rc = cli.main(["revoke-token", "--subject", subject])
     assert rc == 2 and "<org>/user:<id>" in capsys.readouterr().err, subject
     assert fake_ch.inserts == []
+
+
+@pytest.mark.parametrize("subject", [" user:abc", "everyone ", "\tacme/User:u-1 "])
+def test_a_padded_reserved_subject_is_refused_as_it_would_be_keyed(subject: str) -> None:
+    """The revocation is keyed by the stripped subject, so the refusal judges that."""
+    from server.core.principals import revocation_refusal
+
+    assert revocation_refusal(subject) is not None, subject
 
 
 def test_cli_revokes_an_end_user_in_their_org(
@@ -545,3 +562,26 @@ def test_cli_mint_refuses_a_reserved_subject_without_a_traceback(
     monkeypatch.setattr(keyring, "load_for_connected_mint", _read)
     rc = cli.main(["mint-token", "--subject", subject, "--org", "acme", "--namespaces", "shop"])
     assert rc == 2 and "grant principal" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "subject",
+    ["", "  ", " alice", "alice ", "\talice", "alice\n"],
+    ids=["empty", "blank", "leading-space", "trailing-space", "leading-tab", "trailing-newline"],
+)
+def test_cli_mint_refuses_a_blank_or_padded_subject_without_a_traceback(
+    fake_ch: _FakeCH,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    subject: str,
+) -> None:
+    """Refused before the keyring is read: a subject that is empty or blank, or has
+    whitespace around its name, is never signed, connected or not."""
+    from server.auth import keyring
+
+    def _read(**_k: Any) -> None:
+        raise AssertionError("the keyring was read for a subject no token may carry")
+
+    monkeypatch.setattr(keyring, "load_for_connected_mint", _read)
+    rc = cli.main(["mint-token", "--subject", subject, "--org", "acme", "--namespaces", "shop"])
+    assert rc == 2 and "nor start or end with whitespace" in capsys.readouterr().err

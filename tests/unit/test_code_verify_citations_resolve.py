@@ -185,6 +185,18 @@ async def _as_of(*_a: Any, **_k: Any) -> dict[str, Any]:
     return {"commit": "head0000", "status": "fresh"}
 
 
+def _entry() -> Any:
+    """o/n's repository entry; its mirror is the stubbed git's."""
+    from tests.unit.code_fixtures import repo_config
+
+    return repo_config(org="o", namespace="n", git_dir="/nonexistent/mirror.git")
+
+
+async def _served(cfg: Any, **_k: Any) -> tuple[str, str]:
+    """`mirrors.history_dir` on a host that holds the entry's mirror."""
+    return cfg.git_dir, ""
+
+
 def _run(repo: _Repo, text: str, **kw: Any) -> Any:
     from server.code.api.models_verify import CodeVerifyCitationsInput
     from server.code.app import citations as h
@@ -368,11 +380,11 @@ def test_base_namespaces_are_read_only_when_the_caller_may_read_them() -> None:
     from server.code.app import citations as h
     from server.core.errors import AuthInsufficientError
 
-    async def _only_n(org: str, ns: str, role: Any, *, hides_answer: bool = True) -> bool:
+    async def _only_n(org: str, ns: str, role: Any) -> bool:
         return ns == "n"
 
     repo = _repo()
-    with patch.object(authz, "row_in_scope", _only_n):
+    with patch.object(authz, "row_reach", _only_n):
         with pytest.raises(AuthInsufficientError):
             _run(repo, "#101", base_namespace="base")
         assert not any(c[1] == "base" for c in repo.calls), "refused before any base read"
@@ -380,11 +392,32 @@ def test_base_namespaces_are_read_only_when_the_caller_may_read_them() -> None:
             assert asyncio.run(h._readable_namespaces("o", "n", "")) == ["n"]
 
 
-def _run_git(repo: _Repo, text: str, *, resolve: Any, show: Any, diff: str = "", **kw: Any) -> Any:
+def _run_git(
+    repo: _Repo,
+    text: str,
+    *,
+    resolve: Any,
+    show: Any,
+    diff: str = "",
+    held_by: set[str] | None = None,
+    namespaces: list[str] | None = None,
+    **kw: Any,
+) -> Any:
+    """`held_by`: the indexed heads that contain the commit `resolve` returns; None =
+    every head does. `namespaces`: the namespaces the request reads, the addressed one
+    first."""
     from server.code.api.models_verify import CodeVerifyCitationsInput
     from server.code.app import citations as h
+    from server.code.app.index import commit_coverage
 
     calls: list[tuple[str, ...]] = []
+    commit_coverage.reset()  # the ancestry answers are remembered per (mirror, commit, head)
+
+    async def fake_is_ancestor(git_dir: str, ancestor: str, descendant: str, **_k: Any) -> bool:
+        return held_by is None or descendant in held_by
+
+    async def fake_namespaces(org: str, ns: str, base: str) -> list[str]:
+        return namespaces or [ns]
 
     async def fake_resolve(git_dir: str, rev: str) -> str:
         calls.append(("rev-parse", rev))
@@ -403,9 +436,12 @@ def _run_git(repo: _Repo, text: str, *, resolve: Any, show: Any, diff: str = "",
             patch.object(h, "CodeRepo", return_value=repo),
             patch.object(h, "index_as_of", new=_as_of),
             patch.object(h, "schedule_code_trace", new=lambda **k: None),
-            patch("server.code.domain.index.repos.repo_for_namespace", return_value=None),
+            patch("server.code.domain.index.repos.repo_for_namespace", return_value=_entry()),
             patch("server.code.domain.index.repos.configured_repos", return_value=[]),
+            patch.object(h, "history_dir", new=_served),
+            patch.object(h, "_readable_namespaces", new=fake_namespaces),
             patch.object(h.gitrepo, "resolve_commit", new=fake_resolve),
+            patch.object(h.gitrepo, "is_ancestor", new=fake_is_ancestor),
             patch.object(h.gitrepo, "run", new=fake_run),
             patch.object(h.gitrepo, "show_file", new=fake_show),
         ):
@@ -415,6 +451,55 @@ def _run_git(repo: _Repo, text: str, *, resolve: Any, show: Any, diff: str = "",
         return out, calls
 
     return asyncio.run(go())
+
+
+@pytest.mark.parametrize(("org", "ns"), [("other-org", "code-a"), ("o", "n")])
+def test_a_namespace_no_entry_indexes_reads_no_mirror(
+    monkeypatch, mirror_here, org: str, ns: str
+) -> None:
+    """o/code-a is the scalar entry (`LOOM_CODE_*`). A namespace no entry indexes runs no
+    git leg, on that entry's mirror or any: the commit leg says why. o/code-a itself
+    reads its mirror through the same `history_dir`."""
+    from server.code.api.models_verify import CodeVerifyCitationsInput
+    from server.code.app import citations as h
+    from tests.unit.code_fixtures import repo_config
+
+    monkeypatch.setattr(settings, "code_org", "o")
+    monkeypatch.setattr(settings, "code_namespace", "code-a")
+    scalar = repo_config(org="o", namespace="code-a", git_dir="/scalar/mirror.git")
+    dirs: list[str] = []
+
+    async def _git(git_dir: str, *_a: Any, **_k: Any) -> Any:
+        dirs.append(git_dir)
+        raise h.gitrepo.GitError("not run here")
+
+    async def go(org: str, ns: str) -> Any:
+        with (
+            patch.object(h, "CodeRepo", return_value=_repo()),
+            patch.object(h, "index_as_of", new=_as_of),
+            patch.object(h, "schedule_code_trace", new=lambda **k: None),
+            patch("server.code.domain.index.repos.configured_repos", return_value=[scalar]),
+            patch.object(h.gitrepo, "resolve_commit", new=_git),
+            patch.object(h.gitrepo, "is_ancestor", new=_git),
+            patch.object(h.gitrepo, "run", new=_git),
+            patch.object(h.gitrepo, "show_file", new=_git),
+            patch.object(h.gitrepo, "grep_paths", new=_git),
+        ):
+            return await h.handle_code_verify_citations(
+                CodeVerifyCitationsInput(
+                    org=org, namespace=ns, text=f"{WH}:130 `sumMap`", at_commit="b41b780f"
+                )
+            )
+
+    out = asyncio.run(go(org, ns))
+    assert out.at_commit == {
+        "requested": "b41b780f",
+        "known": False,
+        "error": "no_git_mirror: the namespace has no repository entry",
+    }
+    assert dirs == []
+    asyncio.run(go("o", "code-a"))
+    assert dirs and set(dirs) == {"/scalar/mirror.git"}
 
 
 def test_at_commit_leg_marks_changed_absent_and_short_files() -> None:
@@ -480,6 +565,56 @@ def test_at_commit_line_beyond_eof_at_commit_and_unknown_commit() -> None:
     )
     assert "not a commit the mirror knows" in out.note
     assert calls == [("rev-parse", "nope")]
+
+
+def test_at_commit_outside_the_index_head_is_an_unknown_commit() -> None:
+    """The mirror holds commits the index has not reached. One of them answers as a commit
+    the mirror does not know: no file of it is read, and nothing says it exists."""
+    repo = _repo()
+
+    def unknown(rev: str) -> str:
+        raise ValueError("not a commit")
+
+    known, _ = _run_git(repo, f"{WH}:130", at_commit="later", resolve=unknown, show=lambda p: None)
+    out, calls = _run_git(
+        repo,
+        f"{WH}:130",
+        at_commit="later",
+        resolve=lambda rev: "e" * 40,
+        show=lambda p: b"x\n" * 100,
+        held_by=set(),
+    )
+    assert calls == [("rev-parse", "later")], "no diff against the head, no file read"
+    assert out.at_commit["known"] is False and out.at_commit["sha"] == ""
+    assert out.at_commit["error"] == "unknown_commit"
+    assert {k: v for k, v in out.at_commit.items() if k != "ms"} == {
+        k: v for k, v in known.at_commit.items() if k != "ms"
+    }
+    assert out.citations == known.citations and out.note == known.note
+
+
+def test_at_commit_inside_a_base_namespaces_head_is_checked() -> None:
+    """A release-branch request also reads its trunk namespace, whose ledger names the
+    merge commit of the PR under review: a commit the trunk's head contains is checked
+    though the release branch's head does not contain it."""
+    repo = _repo()
+    heads = {"n": "head0000", "trunk": "t" * 40}
+
+    async def get_state(org: str, ns: str, key: str) -> str:
+        return heads[ns]
+
+    repo.get_state = get_state  # type: ignore[attr-defined]
+    out, calls = _run_git(
+        repo,
+        f"{WH}:130",
+        at_commit="merge",
+        resolve=lambda rev: "e" * 40,
+        show=lambda p: b"x\n" * 200,
+        held_by={"t" * 40},
+        namespaces=["n", "trunk"],
+    )
+    assert out.at_commit["known"] is True and out.at_commit["sha"] == "e" * 40
+    assert ("show", WH) in calls
 
 
 def test_at_commit_leg_is_capped_at_twenty_calls() -> None:

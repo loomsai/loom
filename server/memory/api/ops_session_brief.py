@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from server.memory.api.models_session_brief import (
+    SessionBriefCloseInput,
+    SessionBriefCloseOutput,
     SessionBriefDeleteInput,
     SessionBriefDeleteOutput,
     SessionBriefGetInput,
@@ -13,6 +15,7 @@ from server.memory.api.models_session_brief import (
     SessionBriefSaveOutput,
 )
 from server.memory.app.session_brief import (
+    handle_session_brief_close,
     handle_session_brief_delete,
     handle_session_brief_get,
     handle_session_brief_list,
@@ -67,10 +70,27 @@ session_brief_delete = Operation(
     audit=True,
 )
 
+session_brief_close = Operation(
+    name="session.brief_close",
+    maturity="experimental",
+    input_model=SessionBriefCloseInput,
+    output_model=SessionBriefCloseOutput,
+    handler=handle_session_brief_close,
+    # A repeat records the same state again.
+    idempotent=True,
+    required_role=Role.WRITER,
+    audit=True,
+    refused_instead=(
+        "A person closes a workstream by typing loom: work close, and reopens it by "
+        "typing loom: work <name>, in Claude Code or Codex."
+    ),
+)
+
 
 OPERATIONS: list[Operation] = [
     session_brief_save,
     session_brief_get,
     session_brief_list,
     session_brief_delete,
+    session_brief_close,
 ]

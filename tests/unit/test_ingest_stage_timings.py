@@ -124,7 +124,6 @@ async def test_bulk_tail_legs_overlap_and_phases_are_named(monkeypatch: pytest.M
     assert _overlap(spans.spans["entity_edges"], spans.spans["derived_facts"])
     for phase in (
         "existing_lookup",
-        "entity_resolution",
         "prepare",
         "embed",
         "verdicts",
@@ -190,7 +189,7 @@ async def test_bulk_write_step_carries_bulk_phases_onto_the_state(
     from server.memory.app import bulk_set as bulk_set_mod
     from server.memory.app import pipeline_state as pipeline_state
 
-    async def _fake_bulk(bulk_input: Any) -> MemoryBulkSetOutput:
+    async def _fake_bulk(bulk_input: Any, **_kw: Any) -> MemoryBulkSetOutput:
         return MemoryBulkSetOutput(
             written=[_BulkSetResult(memory_key="home", version=1)],
             stage_ms={"embed": 12.5, "total": 40.0},
@@ -263,6 +262,41 @@ async def test_entity_texts_ride_the_value_embedding_batch(monkeypatch: pytest.M
 
 
 @pytest.mark.asyncio
+async def test_the_map_leg_maps_only_the_names_of_entries_that_landed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A refused entry's names never reach the alias map: no erasure could find them there.
+    from server.memory.app.blacklist_guard import BlacklistPattern
+
+    _wire(monkeypatch, _Spans())
+    mapped: list[list[str]] = []
+
+    async def _resolve(org: str, namespace: str, names: Any, *, ch: Any) -> None:
+        mapped.append(list(names))
+
+    async def _refuse_nightjar(*, value: str, **_: Any) -> BlacklistPattern | None:
+        if "nightjar" not in value.lower():
+            return None
+        return BlacklistPattern("p1", "test", "ns", "nightjar", "substring", "namespace", "")
+
+    monkeypatch.setattr("server.memory.app.entity_resolution.resolve_entities_for_write", _resolve)
+    monkeypatch.setattr("server.memory.app.blacklist_guard.find_match", _refuse_nightjar)
+    batch = _input()
+    batch.entries.append(
+        _BulkSetEntry(
+            memory_key="codename",
+            value="the launch is called Nightjar",
+            memory_type="semantic",
+            entities=["Project Nightjar"],
+            relations=[("launch", "called", "Project Nightjar")],
+        )
+    )
+    out = await mx.handle_memory_bulk_set(batch)
+    assert out.skipped_blacklisted == ["codename"]
+    assert mapped == [["Lisbon", "user", "Lisbon"]]
+
+
+@pytest.mark.asyncio
 async def test_a_refused_entry_is_not_written_but_its_keys_written_twin_is(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -272,7 +306,7 @@ async def test_a_refused_entry_is_not_written_but_its_keys_written_twin_is(
     from server.memory.app import bulk_set as bulk_set_mod
     from server.memory.app import pipeline_state as pipeline_state
 
-    async def _fake_bulk(bulk_input: Any) -> MemoryBulkSetOutput:
+    async def _fake_bulk(bulk_input: Any, **_kw: Any) -> MemoryBulkSetOutput:
         return MemoryBulkSetOutput(
             written=[
                 _BulkSetResult(memory_key="home", version=0, conflict_verdict=BLACKLISTED),
@@ -301,7 +335,7 @@ async def test_a_pinned_or_locked_refusal_is_not_written_but_a_restatement_is(
     from server.memory.app import bulk_set as bulk_set_mod
     from server.memory.app import pipeline_state as pipeline_state
 
-    async def _fake_bulk(bulk_input: Any) -> MemoryBulkSetOutput:
+    async def _fake_bulk(bulk_input: Any, **_kw: Any) -> MemoryBulkSetOutput:
         return MemoryBulkSetOutput(
             written=[
                 _BulkSetResult(memory_key="home", version=0, conflict_verdict=PINNED),

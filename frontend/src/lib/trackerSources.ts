@@ -1,5 +1,6 @@
-import { ApiError } from "./errors";
-import { joinState, type JoinPolicy, type JoinState } from "./joinActions";
+import type { WhoAmI } from "../api";
+import { joinState, joinsThroughCreator, type JoinPolicy, type JoinState } from "./joinActions";
+import { wieldedRoles } from "./role";
 
 /**
  * tracker sources on the Repositories page.
@@ -28,8 +29,15 @@ export interface TrackerSourceNamespace {
   /** False until the leader wrote the directory row; `join_policy` is then
    *  the rule the map will give it, and nothing can be joined yet. */
   registered: boolean;
+  /** The caller's own grant and request, which Leave and Withdraw end. */
   member_role: TrackerMemberRole;
   pending_role: TrackerPendingRole;
+  /** The role the caller holds the namespace with: its own grant's, else an inheriting
+   *  service account's creator's off a restricted namespace; a delegated token's, as its
+   *  gate admits it, its creator's within the token's claim (on a restricted namespace,
+   *  also at most its own grant, and none without one; `authz.delegated_role`).
+   *  Absent from a server that predates it, which reads as `member_role`. */
+  held_role?: TrackerMemberRole;
 }
 
 export interface TrackerContract {
@@ -45,6 +53,16 @@ export interface TrackerFreshness {
   issues: number;
   prs: number;
   last_refresh_at: string;
+}
+
+/** How the source's last feed run ended, as the feed reported it. */
+export interface TrackerFeed {
+  /** `github`, `linear`, or "" when the run could not name it. */
+  provider: string;
+  last_run_at: string;
+  ok: boolean;
+  /** "" when `ok`, else a code `FEED_ERROR_TEXT` has words for. */
+  error: string;
 }
 
 /** Where a source's entry came from: the operator's config, or the self-service
@@ -69,6 +87,9 @@ export interface TrackerSource {
   /** Read through a mapping of the team's own tables, or loom's views. */
   mode?: "mapping" | "views";
   mapping?: SourceMapping | null;
+  /** Absent: the server is a release behind or could not read it. `null`: no run was
+   *  reported. */
+  feed?: TrackerFeed | null;
 }
 
 export interface TrackerSourceListResponse {
@@ -83,17 +104,79 @@ export function freshnessOf(s: Pick<TrackerSource, "freshness">): TrackerFreshne
   return typeof issues === "number" && typeof prs === "number" ? { issues, prs, last_refresh_at } : null;
 }
 
+// ---------------------------------------------------------------------------
+// What fills a source: Loom reads its database, a feed or the team's own job writes it.
+// ---------------------------------------------------------------------------
+
+export const FILLS_NOTE =
+  "Loom reads this database and does not fill it. A tracker feed run on a host, or a job of your own, writes the issues and pull requests.";
+export const FILLS_LINK = "Set up a feed";
+export const FILLS_DOCS_PAGE = "features/tracker/overview.md";
+export const FILLS_DOCS_ANCHOR = "what-fills-a-tracker";
+export const UNFILLED_BADGE = "Nothing fills it yet";
+export const UNFILLED_NOTE =
+  "No issue or pull request has been written to this tracker's database. Run a feed on a host to fill it.";
+export const FILLED_BY_LABEL = "Filled by";
+export const LAST_FILLED_LABEL = "Last filled";
+export const LAST_FEED_ERROR_LABEL = "Last feed error";
+export const FEED_NOT_REPORTED = "Not reported";
+
+/** No run was reported and the source holds no issue and no pull request, so nothing
+ *  fills it yet. Never a guess: an absent `feed`, unread counts or a mapped source (a
+ *  feed cannot write one) says nothing. */
+export function feedUnfilled(s: Pick<TrackerSource, "feed" | "freshness" | "mode">): boolean {
+  const counts = freshnessOf(s);
+  return s.feed === null && counts !== null && counts.issues === 0 && counts.prs === 0 && s.mode !== "mapping";
+}
+
+const FEED_PROVIDER_LABEL: Record<string, string> = { github: "GitHub", linear: "Linear" };
+
+/** The provider's name as a person writes it; a value this build does not know as sent. */
+export function feedProviderLabel(provider: string): string {
+  if (!provider) return FEED_NOT_REPORTED;
+  return Object.hasOwn(FEED_PROVIDER_LABEL, provider) ? FEED_PROVIDER_LABEL[provider] : provider;
+}
+
+/** The sentence for each result code a failed feed run reports
+ *  (`FEED_ERROR_CODES`, server/tracker/app/sources.py). */
+export const FEED_ERROR_TEXT: Record<string, string> = {
+  credential: "The provider refused the feed's credential. Give the feed a valid token or key.",
+  provider: "The provider did not answer, or gave an answer the feed does not accept. The job's output names it.",
+  capacity: "The run reached its page limit before it could move on. Raise the feed's page limit.",
+  refused:
+    "The feed refused to run: its settings, a credential or the tracker's database did not pass a check. The job's output says which.",
+  timeout: "The run passed its time limit.",
+  internal: "The feed stopped on an error. The job's output names it.",
+};
+
+export function feedErrorText(code: string): string {
+  if (!code) return "The feed failed.";
+  // An own key only: a code is the server's text, and "toString" names no sentence.
+  return Object.hasOwn(FEED_ERROR_TEXT, code) ? FEED_ERROR_TEXT[code] : `The feed failed (${code}).`;
+}
+
+/** The role the caller reads a namespace with (`held_role`). */
+export function heldRole(ns: Pick<TrackerSourceNamespace, "member_role" | "held_role">): TrackerMemberRole {
+  return ns.held_role ?? ns.member_role;
+}
+
 /** A namespace the leader has not registered yet cannot be joined; every
- *  other standing is the BranchChip rule with `member_role` /
- *  `pending_role` in place of `my_status`. */
+ *  other standing is the BranchChip rule with the held role (`heldRole`) /
+ *  `pending_role` in place of `my_status`, a delegated token's (`delegated`) included. */
 export type TrackerNamespaceState = JoinState | "registering";
 
 export function namespaceState(
   ns: Pick<TrackerSourceNamespace, "member_role" | "pending_role" | "join_policy"> &
-    Partial<Pick<TrackerSourceNamespace, "registered">>,
+    Partial<Pick<TrackerSourceNamespace, "registered" | "held_role" | "classification">>,
+  delegated = false,
 ): TrackerNamespaceState {
   if (ns.registered === false) return "registering";
-  return joinState({ member: ns.member_role !== "", pending: ns.pending_role !== "", join_policy: ns.join_policy });
+  return joinState({
+    member: heldRole(ns) !== "",
+    pending: ns.pending_role !== "",
+    held: ns.member_role !== "",
+    join_policy: joinsThroughCreator(delegated, ns.classification) ? "closed" : ns.join_policy,
+  });
 }
 
 /** Sources you read first, then the ones you can join at once, then by name
@@ -102,14 +185,6 @@ export function sortSources(sources: readonly TrackerSource[]): TrackerSource[] 
   const reads = (s: TrackerSource) => (s.namespaces.some((n) => namespaceState(n) === "member") ? 1 : 0);
   const instant = (s: TrackerSource) => (s.namespaces.some((n) => namespaceState(n) === "open") ? 1 : 0);
   return [...sources].sort((a, b) => reads(b) - reads(a) || instant(b) - instant(a) || a.name.localeCompare(b.name));
-}
-
-/** An absent op is a stated result, never an error banner. The transport answers an op
- *  this deployment does not serve with 404, or with an unknown-op code. */
-export function isOpAbsent(err: unknown): boolean {
-  if (!(err instanceof ApiError)) return false;
-  if (err.status === 404 || err.status === 405) return true;
-  return /^(UNKNOWN_OP|OP_NOT_FOUND|NOT_FOUND|UNKNOWN_OPERATION)$/.test(err.code);
 }
 
 /** The words a person knows a namespace by: its name, and its repos when
@@ -129,11 +204,11 @@ export function operatorOwned(source: Pick<TrackerSource, "origin">): boolean {
  *  maintains, once the deployment's tracker listing reports self-service on. Which of them
  *  it may use is `trackerVerbs`. */
 export function canAdminister(source: Pick<TrackerSource, "namespaces" | "origin">, opsPresent: boolean): boolean {
-  return opsPresent && source.origin === "registry" && source.namespaces.some((n) => n.member_role === "admin");
+  return opsPresent && source.origin === "registry" && source.namespaces.some((n) => heldRole(n) === "admin");
 }
 
-/** The token claims a tracker source's verbs read: its org and flat roles. */
-export type TrackerToken = { org?: string; roles?: string[] } | null;
+/** The token claims a tracker source's verbs read: its org and the flat roles the server counts. */
+export type TrackerToken = Pick<WhoAmI, "org" | "roles" | "wielded_roles"> | null;
 
 export interface TrackerVerbs {
   /** `tracker.source.set_mapping`, `rotate` and `remove`: each changes what every
@@ -147,25 +222,25 @@ const ADMIN_ROLES = new Set(["admin", "org_admin", "platform_admin"]);
 
 /** The tracker source verbs the caller may use, by the rule `server/tracker/app/sources.py`
  *  (`_authority`) applies: admin on every namespace of the source. A public namespace
- *  counts when the caller holds admin there (`member_role`). A private (restricted) one
+ *  counts when the caller holds admin there (`heldRole`). A private (restricted) one
  *  also needs a token of its org whose own role is admin, as the restricted gate caps
  *  every op at the token's role: a writer dashboard session cannot manage a private
- *  tracker; an admin-role token can. The server stays the authority (a scoped or
- *  delegated token's limits are not here). */
+ *  tracker; an admin-role token can. A delegated token's limits ride `held_role`; a
+ *  scoped token's are not here. The server stays the authority. */
 export function trackerVerbs(
   source: Pick<TrackerSource, "namespaces">,
   org: string,
   token: TrackerToken,
 ): TrackerVerbs {
-  const adminToken = !!token && token.org === org && (token.roles ?? []).some((r) => ADMIN_ROLES.has(r.toLowerCase()));
+  const adminToken = !!token && token.org === org && wieldedRoles(token).some((r) => ADMIN_ROLES.has(r.toLowerCase()));
   const administers = (n: TrackerSourceNamespace) =>
-    n.member_role === "admin" && (n.classification !== "restricted" || adminToken);
+    heldRole(n) === "admin" && (n.classification !== "restricted" || adminToken);
   const manage = source.namespaces.length > 0 && source.namespaces.every(administers);
   if (manage) return { manage, reason: "" };
   // The token is the reason only when the session administers every namespace.
   const blockedPrivate =
     !adminToken &&
-    source.namespaces.every((n) => n.member_role === "admin") &&
+    source.namespaces.every((n) => heldRole(n) === "admin") &&
     source.namespaces.some((n) => n.classification === "restricted");
   return {
     manage,
@@ -385,7 +460,7 @@ export function bindableRecords(sources: readonly TrackerSource[], repo: string)
         restricted: ns.classification === "restricted",
         covers: ns.repos.includes(repo),
         repos: [...ns.repos],
-        admin: ns.member_role === "admin",
+        admin: heldRole(ns) === "admin",
       });
     }
   }

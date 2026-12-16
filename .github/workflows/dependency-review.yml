@@ -1,0 +1,307 @@
+name: dependency review
+
+on:
+  pull_request:
+    branches: [main, "release/**"]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  dependencies:
+    name: introduced dependency vulnerabilities
+    if: github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Review dependency changes without checking out source
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import base64
+          import binascii
+          import http.client
+          import json
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          MAX_PAGES = 10
+          # Page size is a request hint; enforce the budget across all responses.
+          PAGE_SIZE = 100
+          MAX_CHANGES = 1000
+          MAX_BYTES = 1024 * 1024
+          MAX_FINDINGS = 20
+          # The Compare API returns at most 300 files, even with commit pagination.
+          COMPARE_FILE_LIMIT = 300
+          MAX_COMPARE_BYTES = 8 * 1024 * 1024
+          SEVERITIES = {"low", "moderate", "high", "critical"}
+          SNAPSHOT_WORKFLOWS = {
+              ".github/workflows/maven-dependency-graph.yml",
+              ".github/workflows/rust-dependency-graph.yml",
+          }
+          EXPRESSION = "$" + "{{ "
+          PR_EVENT = "github.event_name == 'pull_request'"
+          CONCURRENCY_LINES = [
+              "+concurrency:",
+              "+  group: " + EXPRESSION + "github.workflow }}-" + EXPRESSION
+              + PR_EVENT + " && github.ref || github.sha }}",
+              "+  cancel-in-progress: " + EXPRESSION + PR_EVENT + " }}",
+              "+",
+          ]
+          PACKAGE_VERSION = re.compile(r'version = "[0-9A-Za-z.+-]+"')
+
+
+          class ReviewError(ValueError):
+              pass
+
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+
+          def missing_head_snapshot(value, head):
+              if not value:
+                  return False
+              if len(value) > 8192:
+                  raise ReviewError("Snapshot warning header exceeds its limit")
+              try:
+                  warning = base64.b64decode(value, validate=True)
+              except binascii.Error as error:
+                  raise ReviewError("Invalid dependency snapshot warning header") from error
+              if warning == b"[]":
+                  return False
+              if warning == f"No snapshots were found for the head SHA {head}.".encode():
+                  return True
+              raise ReviewError("Dependency snapshots are incomplete")
+
+
+          def next_page(value, endpoint, canonical_endpoint, page):
+              if len(value) > 4096:
+                  raise ReviewError("Pagination header exceeds its limit")
+              links = []
+              for item in value.split(",") if value else []:
+                  match = re.fullmatch(r'\s*<([^>]+)>;\s*rel="([^"]+)"\s*', item)
+                  if not match:
+                      raise ReviewError("Invalid dependency pagination header")
+                  if "next" in match[2].split():
+                      links.append(urllib.parse.urlsplit(match[1]))
+              if not links:
+                  return False
+              expected = {urllib.parse.urlsplit(endpoint), urllib.parse.urlsplit(canonical_endpoint)}
+              if len(links) != 1 or links[0]._replace(query="") not in expected:
+                  raise ReviewError("Unexpected dependency pagination destination")
+              query = urllib.parse.parse_qs(links[0].query, strict_parsing=True)
+              if query != {"per_page": [str(PAGE_SIZE)], "page": [str(page + 1)]}:
+                  raise ReviewError("Unexpected dependency pagination sequence")
+              return True
+
+
+          def read_response(opener, url, token, max_bytes=MAX_BYTES):
+              request = urllib.request.Request(
+                  url,
+                  headers={
+                      "Authorization": "Bearer " + token,
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                  },
+              )
+              try:
+                  with opener.open(request, timeout=20) as response:
+                      if response.status != 200:
+                          raise ReviewError("Dependency review API did not return HTTP 200")
+                      body = response.read(max_bytes + 1)
+                      headers = response.headers
+              except urllib.error.HTTPError as error:
+                  raise ReviewError(f"Dependency review API returned HTTP {error.code}") from error
+              except (urllib.error.URLError, TimeoutError, http.client.HTTPException) as error:
+                  raise ReviewError("Dependency review API request failed") from error
+              if len(body) > max_bytes:
+                  raise ReviewError("Dependency review response exceeds its limit")
+              return json.loads(body), headers
+
+
+          def read_page(opener, url, token, head):
+              changes, headers = read_response(opener, url, token)
+              if not isinstance(changes, list):
+                  raise ReviewError("Invalid dependency review response")
+              missing = missing_head_snapshot(
+                  headers.get("x-github-dependency-graph-snapshot-warnings", ""), head
+              )
+              return changes, headers.get("Link", ""), missing
+
+
+          def scheduler_only(file):
+              if file["status"] != "modified" or file.get("deletions") != 0:
+                  return False
+              patch = file.get("patch")
+              if not isinstance(patch, str) or file.get("additions") != len(CONCURRENCY_LINES):
+                  return False
+              added = [line for line in patch.splitlines() if line.startswith("+")]
+              return added == CONCURRENCY_LINES and "\n".join(added + [" permissions:"]) in patch
+
+
+          def package_version_only(path, file):
+              # The converter leaves the SDK's own package out of the snapshot, so a release's
+              # version bump changes nothing in it. The bump must sit in one hunk that opens at
+              # the file's first line, `[package]`, so every line above it is in view, and no
+              # other line above it may read as a header: a line inside a string only refuses more.
+              if path != "sdk/rust/Cargo.toml" or file["status"] != "modified":
+                  return False
+              patch = file.get("patch")
+              if not isinstance(patch, str) or (file.get("additions"), file.get("deletions")) != (1, 1):
+                  return False
+              # TOML ends a line only at a newline and allows an indented header.
+              hunk, *lines = patch.split("\n")
+              changed = [i for i, line in enumerate(lines) if line.startswith(("+", "-"))]
+              return (
+                  hunk.startswith("@@ -1,")
+                  and lines[:1] == [" [package]"]
+                  and len(changed) == 2
+                  and not any(
+                      line.startswith("@@") or line[1:].lstrip().startswith("[")
+                      for line in lines[1 : changed[-1]]
+                  )
+                  and all(PACKAGE_VERSION.fullmatch(lines[i][1:]) for i in changed)
+              )
+
+
+          def affects_snapshot(path, file):
+              parts = path.split("/")
+              if path in SNAPSHOT_WORKFLOWS:
+                  return not scheduler_only(file)
+              if package_version_only(path, file):
+                  return False
+              if ".cargo" in parts or ".mvn" in parts or parts[-1] in {"Cargo.toml", "Cargo.lock", "pom.xml"}:
+                  return True
+              if path.startswith("sdk/java/"):
+                  # Maven resolves these graphs from the POMs and build configuration.
+                  return not ("src" in parts and path.endswith(".java"))
+              # Python loads the Rust workflow's modules from the checkout root as well.
+              module = parts[0].partition(".")[0]
+              if module in sys.stdlib_module_names or module in {"sitecustomize", "usercustomize"}:
+                  return True
+              # Cargo reads no Markdown when it resolves the graph.
+              if path.startswith("sdk/rust/") and path.endswith(".md"):
+                  return False
+              # Rust runs the converter and its tests before publishing the resolved graph.
+              return path.startswith(("sdk/rust/", ".github/scripts/"))
+
+
+          def check_snapshot_inputs(repository_url, base, head, token, opener):
+              data, _ = read_response(
+                  opener, f"{repository_url}/compare/{base}...{head}?per_page=1", token, MAX_COMPARE_BYTES
+              )
+              if not isinstance(data, dict) or not isinstance(data.get("files"), list):
+                  raise ReviewError("Cannot verify the dependency snapshot inputs")
+              if len(data["files"]) >= COMPARE_FILE_LIMIT:
+                  raise ReviewError("Too many changed files to verify the dependency snapshot inputs")
+              for file in data["files"]:
+                  paths = [file["filename"]]
+                  if file["status"] == "renamed":
+                      paths.append(file["previous_filename"])
+                  if any(affects_snapshot(path, file) for path in paths):
+                      raise ReviewError("Dependency snapshots are incomplete and snapshot inputs changed")
+
+
+          def blocked_changes(change):
+              if not isinstance(change, dict) or change.get("change_type") not in {"added", "removed"}:
+                  raise ReviewError("Invalid dependency change")
+              for field in ("name", "version", "manifest"):
+                  if not isinstance(change.get(field), str) or not 0 < len(change[field]) <= 4096:
+                      raise ReviewError("Invalid dependency identity")
+              vulnerabilities = change.get("vulnerabilities")
+              if not isinstance(vulnerabilities, list) or len(vulnerabilities) > 100:
+                  raise ReviewError("Invalid dependency vulnerabilities")
+              findings = []
+              for vulnerability in vulnerabilities:
+                  if not isinstance(vulnerability, dict) or vulnerability.get("severity") not in SEVERITIES:
+                      raise ReviewError("Invalid dependency vulnerability severity")
+                  advisory = vulnerability.get("advisory_ghsa_id")
+                  if not isinstance(advisory, str) or not re.fullmatch(
+                      r"GHSA-[a-z0-9]{4}(?:-[a-z0-9]{4}){2}", advisory
+                  ):
+                      raise ReviewError("Invalid dependency advisory identity")
+                  if change["change_type"] == "added" and vulnerability["severity"] in {"high", "critical"}:
+                      findings.append(
+                          {
+                              **{key: change[key][:200] for key in ("name", "version", "manifest")},
+                              "severity": vulnerability["severity"],
+                              "advisory": advisory,
+                          }
+                      )
+              return findings
+
+
+          def review(repository, base, head, token, opener, repository_id):
+              if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+                  raise ReviewError("Invalid repository identity")
+              if type(repository_id) is not int or not 0 < repository_id < 2**63:
+                  raise ReviewError("Invalid numeric repository identity")
+              if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (base, head)) or not token:
+                  raise ReviewError("Missing token or invalid commit identities")
+              comparison = f"/dependency-graph/compare/{base}...{head}"
+              repository_url = f"https://api.github.com/repos/{repository}"
+              endpoint = repository_url + comparison
+              canonical_endpoint = f"https://api.github.com/repositories/{repository_id}{comparison}"
+              findings, blocked, total = [], 0, 0
+              head_snapshot_missing = False
+              for page in range(1, MAX_PAGES + 1):
+                  changes, link, missing = read_page(
+                      opener, f"{endpoint}?per_page={PAGE_SIZE}&page={page}", token, head
+                  )
+                  head_snapshot_missing = head_snapshot_missing or missing
+                  total += len(changes)
+                  if total > MAX_CHANGES:
+                      raise ReviewError(
+                          "Dependency changes exceed the total record limit; review is incomplete"
+                      )
+                  for change in changes:
+                      matches = blocked_changes(change)
+                      blocked += len(matches)
+                      findings.extend(matches[: MAX_FINDINGS - len(findings)])
+                  if not next_page(link, endpoint, canonical_endpoint, page):
+                      result = {"changes": total, "blocked_advisories": blocked, "findings": findings}
+                      if head_snapshot_missing:
+                          # The compare reads from the merge base, so it holds only this
+                          # pull request's changes; the base branch's are not its to review.
+                          check_snapshot_inputs(repository_url, base, head, token, opener)
+                          result["snapshot_inputs"] = "unchanged"
+                      return result
+              raise ReviewError("Dependency changes exceed the page limit; review is incomplete")
+
+
+          def main():
+              try:
+                  with open(os.environ["GITHUB_EVENT_PATH"]) as source:
+                      event = json.load(source)
+                  pull = event["pull_request"]
+                  result = review(
+                      os.environ["GITHUB_REPOSITORY"],
+                      pull["base"]["sha"],
+                      pull["head"]["sha"],
+                      os.environ["GITHUB_TOKEN"],
+                      urllib.request.build_opener(NoRedirect),
+                      event["repository"]["id"],
+                  )
+              except (ReviewError, OSError, ValueError, KeyError, TypeError) as error:
+                  reason = str(error) if isinstance(error, ReviewError) else type(error).__name__
+                  print("Dependency review could not complete:", reason)
+                  return 2
+              print(json.dumps(result, ensure_ascii=True))
+              return 1 if result["blocked_advisories"] else 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PY

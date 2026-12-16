@@ -29,6 +29,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from server.core.datetimes import UNIX_EPOCH
+from server.core.errors import BackendTimeoutError
 
 log = logging.getLogger(__name__)
 
@@ -495,15 +496,41 @@ FROM {TABLE}
 WHERE worker = {{worker:String}} AND resume_cursor != ''
 """
 
+# The cursor a restarted pass of a sharded worker on a workers pod reads: the latest one
+# this host's processes left (`process` is `hostname:pid`), since each pod runs the entries
+# it owns and another pod's cursor names none of them (`WorkerSpec.sharded`).
+HOST_RESUME_CURSOR_SQL = f"""
+SELECT argMax(resume_cursor, version) AS cursor
+FROM {TABLE}
+WHERE worker = {{worker:String}} AND startsWith(process, {{host:String}})
+  AND resume_cursor != ''
+"""
 
-async def latest_rows(*, ch: Any = None, days: int = 7) -> list[dict[str, Any]]:
+# Passes of one worker whose cursors `read_resume_cursors` returns.
+_CURSOR_ROWS = 8  # not a setting: bounds the rows a reader compares, not what a pass does
+
+# The cursors the newest passes of a worker left, newest first.
+RESUME_CURSORS_SQL = f"""
+SELECT resume_cursor AS cursor
+FROM {TABLE}
+WHERE worker = {{worker:String}} AND resume_cursor != ''
+ORDER BY version DESC
+LIMIT {_CURSOR_ROWS}
+"""
+
+
+async def latest_rows(
+    *, ch: Any = None, days: int = 7, strict: bool = False
+) -> list[dict[str, Any]]:
     """Latest pass per (worker, instance_label) within `days`, as plain dicts
     with ISO timestamps. Empty on any error (one WARNING) — the handler still
-    answers from the registry."""
+    answers from the registry — unless `strict`, which raises it."""
     try:
         client = ch if ch is not None else _client()
         rows = await client.query_all(LATEST_SQL, {"days": max(int(days), 1)})
-    except Exception as e:  # noqa: BLE001 — the admin read must not 500 on the store
+    except Exception as e:
+        if strict:
+            raise
         log.warning("worker_status: latest rows not read (%s: %s)", type(e).__name__, str(e)[:200])
         return []
     out: list[dict[str, Any]] = []
@@ -525,11 +552,16 @@ WHERE worker = {{worker:String}} AND startsWith(instance_label, {{family:String}
 """
 
 
+# The first `:` segment of a deployment process's label (`deploy:<role>[:<colour>]`); an
+# isolated or a bench server sharing the tables carries another.
+DEPLOY_SEGMENT = "deploy"
+
+
 def label_family(label: str) -> str:
     """`deploy:workers:green` → `deploy:workers:` (every colour of the
     deployment); any other label is its own family, exactly."""
     parts = str(label or "").split(":")
-    if len(parts) >= 3 and parts[0] == "deploy":
+    if len(parts) >= 3 and parts[0] == DEPLOY_SEGMENT:
         return ":".join(parts[:-1]) + ":"
     return str(label or "")
 
@@ -552,14 +584,57 @@ async def last_pass_finished(
         return None
 
 
-async def resume_cursor(worker: str, *, ch: Any = None, timeout_s: float = 5.0) -> str:
-    """The cursor the last pass of `worker` left ('' when none, or when the
-    store cannot answer — a restarted pass then starts from the beginning)."""
+async def read_resume_cursor(
+    worker: str, *, this_host: bool = False, ch: Any = None, timeout_s: float = 5.0
+) -> str:
+    """The cursor the last pass of `worker` left, or with `this_host` the last one on this
+    host left; '' when none. Raises what the read raises, and `BackendTimeoutError` after
+    `timeout_s`: for a caller that must tell no cursor from a store that cannot answer."""
+    client = ch if ch is not None else _client()
+    if this_host:
+        host = _stamps().get("instance", "").rpartition(":")[0]
+        read = client.query_one(HOST_RESUME_CURSOR_SQL, {"worker": worker, "host": f"{host}:"})
+    else:
+        read = client.query_one(RESUME_CURSOR_SQL, {"worker": worker})
+    row = await _cursor_read(worker, read, timeout_s)
+    return str((row or {}).get("cursor") or "")[:_CURSOR_LIMIT]
+
+
+async def read_resume_cursors(worker: str, *, ch: Any = None, timeout_s: float = 5.0) -> list[str]:
+    """The cursors the newest passes of `worker` left, newest first; empty when none.
+    For a reader that takes the furthest of them: a pass cancelled at a lease handover
+    writes its row when it stops, after the new holder's, so the newest row can be
+    behind. One statement, and it raises as `read_resume_cursor` does."""
+    client = ch if ch is not None else _client()
+    read = client.query_all(RESUME_CURSORS_SQL, {"worker": worker})
+    rows = await _cursor_read(worker, read, timeout_s)
+    return [str(r.get("cursor") or "")[:_CURSOR_LIMIT] for r in rows or []]
+
+
+async def _cursor_read(worker: str, read: Any, timeout_s: float) -> Any:
+    """The answer of `read` (an awaitable statement), or `BackendTimeoutError` after
+    `timeout_s`."""
     try:
-        client = ch if ch is not None else _client()
-        async with asyncio.timeout(timeout_s):
-            row = await client.query_one(RESUME_CURSOR_SQL, {"worker": worker})
-        return str((row or {}).get("cursor") or "")[:_CURSOR_LIMIT]
+        async with asyncio.timeout(timeout_s) as bound:
+            return await read
+    except TimeoutError:
+        if not bound.expired():
+            raise
+        raise BackendTimeoutError(
+            f"the cursor of {worker} was not read in {timeout_s:g} s",
+            statement_class="read",
+            timeout_s=timeout_s,
+        ) from None
+
+
+async def resume_cursor(
+    worker: str, *, this_host: bool = False, ch: Any = None, timeout_s: float = 5.0
+) -> str:
+    """The cursor the last pass of `worker` left, or with `this_host` the last one on this
+    host left ('' when none, or when the store cannot answer — a restarted pass then
+    starts from the beginning)."""
+    try:
+        return await read_resume_cursor(worker, this_host=this_host, ch=ch, timeout_s=timeout_s)
     except Exception as e:  # noqa: BLE001 — a missing cursor is a fresh start
         log.debug("%s: resume cursor not read (%s: %s)", worker, type(e).__name__, e)
         return ""
@@ -590,7 +665,148 @@ async def pass_summaries(prefix: str, days: int, *, ch: Any = None) -> list[dict
     return list(await client.query_all(PASS_SUMMARY_SQL, {"prefix": prefix, "days": int(days)}))
 
 
+# The newest supervisor pass of {worker} per instance within 7 days, past the longest
+# window `forget-tier` waits on (about 28.5 h for clang_full). A manual pass (`loom code
+# backfill`, `loom code scip-delta`) carries the label of the pod it runs in, so it is
+# dropped before the fold, where it would hide the supervisor's pass there.
+SUPERVISOR_PASSES_SQL = f"""
+SELECT instance_label,
+       max(pass_finished) AS finished,
+       argMax(interval_s, pass_finished) AS interval_s,
+       argMax(deadline_s, pass_finished) AS deadline_s
+FROM {TABLE}
+WHERE worker = {{worker:String}} AND trigger != 'manual'
+  AND pass_started > now() - toIntervalDay(7)
+GROUP BY instance_label
+ORDER BY instance_label
+"""
+
+
+async def supervisor_passes(worker: str, *, ch: Any = None) -> list[dict[str, Any]]:
+    """`SUPERVISOR_PASSES_SQL` rows for `worker`, `finished` as ISO UTC. Raises what the
+    read raises."""
+    client = ch if ch is not None else _client()
+    rows = await client.query_all(SUPERVISOR_PASSES_SQL, {"worker": worker})
+    return [{**r, "finished": _iso(r.get("finished"))} for r in rows or []]
+
+
+# The worker whose pass declares the three counts COUNTS_READING_SQL names
+# (`status.PUBLIC_COUNTS`): the retirement of document sources' copies.
+COUNTS_READING_WORKER = "knowledge_source_retire"
+
+# What the passes of {worker} within {days} days counted, one row a pass (its freshest
+# version): the largest `silent_over_day` of one pass, the two expiry counts summed, how
+# many passes carry counts and when the oldest of them started. A row written by a build
+# that records no counts is left out. `pass_started` is not aliased to itself: it is in
+# the WHERE.
+COUNTS_READING_SQL = f"""
+SELECT max(JSONExtractUInt(d, 'silent_over_day')) AS silent_over_day_max,
+       sum(JSONExtractUInt(d, 'expired_silent')) AS expired_silent,
+       sum(JSONExtractUInt(d, 'expired_waiting')) AS expired_waiting,
+       count() AS passes,
+       min(started) AS first_pass_at
+FROM (
+    SELECT argMax(detail, version) AS d, pass_started AS started
+    FROM {TABLE}
+    WHERE worker = {{worker:String}} AND pass_started >= now() - INTERVAL {{days:UInt16}} DAY
+    GROUP BY instance_label, pass_started
+)
+WHERE JSONHas(d, 'silent_over_day')
+"""
+
+
+async def counts_reading(worker: str, *, days: int = 28, ch: Any = None) -> dict[str, Any]:
+    """`COUNTS_READING_SQL` for `worker` over `days`: `silent_over_day_max`,
+    `expired_silent`, `expired_waiting`, `passes`, the `days` asked, and `first_pass_at`
+    (ISO UTC) when a pass was counted. Raises what the read raises."""
+    client = ch if ch is not None else _client()
+    row = await client.query_one(COUNTS_READING_SQL, {"worker": worker, "days": int(days)}) or {}
+    passes = int(row.get("passes") or 0)
+    reading: dict[str, Any] = {
+        "silent_over_day_max": int(row.get("silent_over_day_max") or 0),
+        "expired_silent": int(row.get("expired_silent") or 0),
+        "expired_waiting": int(row.get("expired_waiting") or 0),
+        "passes": passes,
+        "days": int(days),
+    }
+    first = _iso(row.get("first_pass_at")) if passes else None
+    if first:
+        reading["first_pass_at"] = first
+    return reading
+
+
+# The {workers} (a prefix of the key) whose freshest pass within the window, in this
+# process's deployment, left a failure streak of at least {min_failures}: the class of
+# its last error, never its text or namespace, which can name an org. The deployment's
+# processes carry no label or one whose first segment is DEPLOY_SEGMENT; any other
+# process (an isolated or a bench server sharing the table) reads only its own label's
+# rows.
+FAILING_STREAKS_SQL = f"""
+SELECT worker,
+       argMax(failures, finished) AS consecutive_failures,
+       argMax(error_class, finished) AS error_class,
+       max(finished) AS last_finished
+FROM (
+    SELECT worker, instance_label,
+           argMax(consecutive_failures, version) AS failures,
+           argMax(error_class, version) AS error_class,
+           argMax(pass_finished, version) AS finished
+    FROM {TABLE}
+    WHERE worker IN {{workers:Array(String)}}
+      AND pass_started > now() - toIntervalHour({{hours:UInt32}})
+      AND if({{deployment:Bool}},
+             instance_label = '' OR splitByChar(':', instance_label)[1] = '{DEPLOY_SEGMENT}',
+             instance_label = {{label:String}})
+    GROUP BY worker, instance_label
+)
+GROUP BY worker
+HAVING consecutive_failures >= {{min_failures:UInt32}}
+ORDER BY worker
+LIMIT 50
+"""
+
+
+def is_deployment_label(label: str) -> bool:
+    """Whether a process labelled `label` is the deployment's (`deploy:<role>[:<colour>]`,
+    or no label), not an isolated or a bench server sharing its tables."""
+    return not label or label.split(":", 1)[0] == DEPLOY_SEGMENT
+
+
+async def failing_streaks(
+    workers: list[str], label: str, min_failures: int, hours: int, *, ch: Any = None
+) -> list[dict[str, Any]]:
+    """`FAILING_STREAKS_SQL` rows for `workers` in the deployment of a process labelled
+    `label`. Raises what the read raises."""
+    if not workers:
+        return []
+    client = ch if ch is not None else _client()
+    params = {
+        "workers": list(workers),
+        "deployment": is_deployment_label(label),
+        "label": label,
+        "min_failures": int(min_failures),
+        "hours": int(hours),
+    }
+    return list(await client.query_all(FAILING_STREAKS_SQL, params))
+
+
 # --------------------------------------------------------------------------- merge
+
+
+def freshest_rows(store_rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Of `latest_rows`, each worker's row of the pass that finished last, whichever
+    process ran it."""
+    best: dict[str, dict[str, Any]] = {}
+    for r in store_rows:
+        name = str(r.get("worker") or "")
+        if not name:
+            continue
+        cur = best.get(name)
+        if cur is None or (_parse(r.get("pass_finished")) or UNIX_EPOCH) > (
+            _parse(cur.get("pass_finished")) or UNIX_EPOCH
+        ):
+            best[name] = r
+    return best
 
 
 def merge_status(
@@ -603,18 +819,12 @@ def merge_status(
     store row otherwise — and every row says where it came from
     (`reporting_from`, `source`). A worker the store knows and this build's
     meta does not (a newer colour) is added, so the list is the union."""
-    best: dict[str, dict[str, Any]] = {}
+    best = freshest_rows(store_rows)
     reporters: dict[str, set[str]] = {}
     for r in store_rows:
         name = str(r.get("worker") or "")
-        if not name:
-            continue
-        reporters.setdefault(name, set()).add(str(r.get("instance_label") or ""))
-        cur = best.get(name)
-        if cur is None or (_parse(r.get("pass_finished")) or UNIX_EPOCH) > (
-            _parse(cur.get("pass_finished")) or UNIX_EPOCH
-        ):
-            best[name] = r
+        if name:
+            reporters.setdefault(name, set()).add(str(r.get("instance_label") or ""))
     out: dict[str, dict[str, Any]] = {}
     for name, row in base.items():
         out[name] = _merge_one(dict(row), best.get(name), reporters.get(name, set()))
@@ -627,6 +837,8 @@ def merge_status(
                     "interval_seconds": r.get("interval_s") or None,
                     "disabled_reason": None,
                     "disabled_detail": None,
+                    # This build has no sentence for a worker only the store names.
+                    "description": None,
                 },
                 r,
                 reporters.get(name, set()),
@@ -642,6 +854,10 @@ def _merge_one(
     reg_at = _parse(row.get("last_run_at"))
     store_at = _parse(store.get("pass_finished")) if store else None
     row["reporters"] = sorted(labels)
+    # How long one pass may run before it reports again: the deadline the process that
+    # ran the last pass enforced. None with no row, or a row that states none (an
+    # operator's pass, a pass on a private source).
+    row["max_pass_seconds"] = (float(store.get("deadline_s") or 0.0) or None) if store else None
     if store is not None and store_at is not None and (reg_at is None or store_at > reg_at):
         started = _parse(store.get("pass_started"))
         row["last_run_at"] = _iso(store_at)
@@ -654,6 +870,10 @@ def _merge_one(
         row["last_pass_status"] = str(store.get("status") or "ok")
         row["rows_written"] = int(store.get("rows_written") or 0)
         row["items_done"] = int(store.get("items_done") or 0)
+        row["items_planned"] = int(store.get("items_planned") or 0)
+        row["llm_calls"] = int(store.get("llm_calls") or 0)
+        row["spent_usd"] = float(store.get("spent_usd") or 0.0)
+        row["partial_failures"] = int(store.get("partial_failures") or 0)
         row["detail"] = str(store.get("detail") or "")
         row["reporting_from"] = str(store.get("instance_label") or "") or "unlabelled process"
         # Where the pass reached and why it ran.
@@ -670,6 +890,38 @@ def _merge_one(
         return row
     row["source"] = None
     return row
+
+
+# --------------------------------------------------------------------------- state
+
+# What `/v1/admin/workers.status` answers as a worker's `state`.
+WORKER_STATES = ("healthy", "degraded", "stalled", "disabled", "waiting")
+
+
+def worker_state(row: dict[str, Any], now: datetime) -> str:
+    """The state of one merged row at `now`, the first of these that holds: `disabled`
+    (the worker is off in this process), `degraded` (a failure streak, or a last pass that
+    failed, timed out or lost a leg), `waiting` (no pass reported), `stalled` (the last
+    pass ended longer ago than three of the worker's waits, or than one wait and one whole
+    pass when that is longer), `healthy`. A wait is the longer of the interval and the idle
+    interval; a worker with neither never stalls."""
+    if not row.get("effective"):
+        return "disabled"
+    if (row.get("consecutive_failures") or 0) > 0:
+        return "degraded"
+    if row.get("last_pass_status") in ("failed", "timeout", "partial"):
+        return "degraded"
+    last_run = _parse(row.get("last_run_at"))
+    if last_run is None:
+        return "waiting"
+    cadence = max(row.get("interval_seconds") or 0, row.get("idle_interval_seconds") or 0)
+    if cadence > 0:
+        # A worker reports when a pass ends, so one whose pass may outlast two waits is
+        # given one wait and one whole pass.
+        bound = max(3 * cadence, cadence + (row.get("max_pass_seconds") or 0))
+        if (_utc(now) - last_run).total_seconds() > bound:
+            return "stalled"
+    return "healthy"
 
 
 # --------------------------------------------------------------------------- helpers
@@ -754,25 +1006,35 @@ def wall_from_monotonic(started_monotonic: float) -> tuple[datetime, datetime]:
 
 __all__ = [
     "COLUMNS",
+    "COUNTS_READING_SQL",
+    "COUNTS_READING_WORKER",
     "COUNT_KEYS",
+    "HOST_RESUME_CURSOR_SQL",
     "LATEST_SQL",
     "RESUME_CURSOR_SQL",
+    "RESUME_CURSORS_SQL",
     "STATUSES",
     "TABLE",
     "TRIGGERS",
+    "WORKER_STATES",
     "build_row",
     "classify",
     "counts",
+    "counts_reading",
     "detail_text",
     "drain",
     "error_fields",
     "flush",
+    "freshest_rows",
     "latest_rows",
     "merge_status",
     "queued",
+    "read_resume_cursor",
+    "read_resume_cursors",
     "record_manual_pass",
     "record_pass",
     "reset_for_tests",
     "resume_cursor",
     "wall_from_monotonic",
+    "worker_state",
 ]

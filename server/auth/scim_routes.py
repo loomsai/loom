@@ -28,6 +28,7 @@ from server.auth import scim
 from server.auth.bearer import bearer_token
 from server.auth.jwt import AuthUnavailable, TokenError
 from server.auth.public_url import public_base_url
+from server.core import admission
 from server.core.ch import set_query_tag
 from server.core.datetimes import as_aware_utc
 from server.core.errors import LoomServerError
@@ -486,8 +487,8 @@ def int_param(request: Request, name: str, default: int) -> int:
 
 async def read_body(request: Request) -> dict[str, Any]:
     try:
-        body = json.loads(await request.body())
-    except (ValueError, RecursionError):  # not JSON, or nested too deep to parse
+        body = await admission.json_body(request)
+    except ValueError:  # not JSON, or nested too deep to parse
         raise ScimError(400, "the body is not JSON", "invalidSyntax") from None
     if not isinstance(body, dict):
         raise ScimError(400, "the body must be a JSON object", "invalidSyntax")

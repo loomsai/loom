@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
-from server.clients import gdrive, notion
+from server.clients import gdrive, linear, notion
 from server.clients._checked_access import CheckedAccess
 from server.clients._http import get_client
 from server.clients._vendor import VendorError, request_json
@@ -293,6 +293,63 @@ async def _notion(
     return list(found.values())[:top_k]
 
 
+def linear_projects(source: KnowledgeSource) -> list[str]:
+    return [
+        item["id"]
+        for item in source.items[: settings.knowledge_live_search_max_items]
+        if item.get("type") == "project"
+        and isinstance(item.get("id"), str)
+        and linear.valid_id(item["id"])
+    ]
+
+
+def _linear_member(source: KnowledgeSource, ident: Any, row: dict[str, Any]) -> bool:
+    project = row.get("project")
+    return (
+        isinstance(ident, str)
+        and linear.valid_id(ident)
+        and row.get("id") == ident
+        # The API answers null, not false, for a document that was never trashed.
+        and "trashed" in row
+        and (row["trashed"] is None or row["trashed"] is False)
+        and "archivedAt" in row
+        and row["archivedAt"] is None
+        and isinstance(project, dict)
+        and isinstance(project.get("id"), str)
+        and linear.valid_id(project["id"])
+        and project["id"] in linear_projects(source)
+    )
+
+
+async def _linear(
+    source: KnowledgeSource, access: CheckedAccess, query: str, top_k: int
+) -> list[LiveProviderHit]:
+    projects = linear_projects(source)
+    if not projects:
+        return []
+    try:
+        rows = await linear.search_documents(
+            access,
+            query,
+            projects,
+            first=top_k,
+            max_bytes=settings.knowledge_live_search_response_max_bytes,
+        )
+    except linear.LinearError as e:
+        raise SearchUnavailable("live source is unavailable") from e
+    if len(rows) > top_k or any(not isinstance(row, dict) for row in rows):
+        raise SearchUnavailable("live source is unavailable")
+    found: dict[str, LiveProviderHit] = {}
+    for row in rows:
+        ident = row.get("id")
+        if not _linear_member(source, ident, row) or not isinstance(row.get("title"), str):
+            continue
+        hit = _hit("linear", ident, row["title"], row.get("url"))
+        if hit is not None:
+            found.setdefault(hit.id, hit)
+    return list(found.values())[:top_k]
+
+
 async def search(
     source: KnowledgeSource,
     access: CheckedAccess,
@@ -314,6 +371,10 @@ async def search(
             )
         elif source.kind == "notion":
             result = await _notion(
+                source, access, query, min(top_k, settings.knowledge_live_search_max_hits)
+            )
+        elif source.kind == "linear":
+            result = await _linear(
                 source, access, query, min(top_k, settings.knowledge_live_search_max_hits)
             )
         else:
@@ -348,6 +409,13 @@ async def revalidate(
             if source.kind == "notion" and notion.valid_id(hit.id):
                 row = await _notion_json(access, "GET", "/pages/" + hit.id)
                 return row.get("id") == hit.id and await _notion_member(source, access, row)
-        except VendorError:
+            if source.kind == "linear" and linear.valid_id(hit.id):
+                document = await linear.document_state(
+                    access,
+                    hit.id,
+                    max_bytes=settings.knowledge_live_search_response_max_bytes,
+                )
+                return _linear_member(source, hit.id, document)
+        except (VendorError, linear.LinearError):
             return False
         return False

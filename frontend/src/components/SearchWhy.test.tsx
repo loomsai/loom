@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from "../test/rtl";
+import { cleanup, render, screen, within } from "../test/rtl";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
 import type { SearchHit } from "../api";
@@ -27,6 +27,55 @@ const open = async () => {
 
 describe("SearchWhy", () => {
   afterEach(cleanup);
+
+  it("shows the server's suggested action and reasons for the returned hit", async () => {
+    const guidance = { next_step: "recheck_source", reasons: ["code_recheck_needed", "human_review_current"] };
+    render(<SearchWhy rank={1} hit={hit({ use_guidance: guidance })} />);
+    const why = await open();
+    expect(why).toHaveTextContent("Matched text: the user prefers oat milk");
+    expect(why).toHaveTextContent("Suggested use: recheck source");
+    expect(why).toHaveTextContent("code recheck needed, human review current");
+  });
+
+  // Fails when the popover drops the dispute object on the way to the label.
+  it("renders the chip from the hit's guidance", async () => {
+    const use_guidance = {
+      next_step: "clarify_dispute",
+      reasons: ["dispute_unresolved"],
+      dispute: "unresolved",
+      definition_dispute: {
+        state: "suspected",
+        names: ["active user"],
+        applies_to: {},
+        others: [
+          {
+            memory_key: "definition/active-user-finance",
+            memory_id: "m-2",
+            content_sha256: "b".repeat(64),
+            actor: "human:dana@example.com",
+            term: "Active User",
+            applies_to: {},
+            body: "Signed in during the last 90 days.",
+          },
+        ],
+        incomplete: false,
+      },
+    };
+    render(<SearchWhy rank={1} hit={hit({ use_guidance })} />);
+    const why = await open();
+    expect(within(why).getByText("Disputed")).toBeInTheDocument();
+    await userEvent.click(within(why).getByRole("button", { name: "Other definitions (1)" }));
+    expect(why).toHaveTextContent("definition/active-user-finance");
+    expect(why).toHaveTextContent("Signed in during the last 90 days.");
+  });
+
+  it("shows suggested use without a matched-text line when the excerpt is empty", async () => {
+    const guidance = { next_step: "recheck_source", reasons: ["code_recheck_needed"] };
+    render(<SearchWhy rank={1} hit={hit({ content_excerpt: "", use_guidance: guidance })} />);
+    const why = await open();
+    expect(why).toHaveTextContent("Suggested use: recheck source");
+    expect(why).not.toHaveTextContent("Matched text:");
+  });
 
   it("is one button until opened; the popover shows rank, similarity, score and the terms by magnitude", async () => {
     const { container } = render(

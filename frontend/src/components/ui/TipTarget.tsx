@@ -26,8 +26,7 @@ export const TipTarget = forwardRef<HTMLSpanElement, TipTargetProps>(function Ti
     <Tip content={tip} disabled={disabled}>
       <span
         ref={ref}
-        tabIndex={disabled ? undefined : 0}
-        role={disabled ? undefined : "note"}
+        {...(!disabled && { tabIndex: 0, role: "note" })}
         className={className ?? `inline-flex rounded ${underline ? "underline decoration-dotted" : ""}`}
         style={style}
       >

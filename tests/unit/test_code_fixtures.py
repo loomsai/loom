@@ -25,22 +25,30 @@ def test_untraced_leaves_the_collector_as_it_found_it() -> None:
         gc.enable()
 
 
+def test_each_judged_call_runs_without_the_collector_or_the_tracer() -> None:
+    seen: list[tuple[bool, object]] = []
+
+    def cost(size: int) -> float:
+        seen.append((gc.isenabled(), sys.gettrace()))
+        return 1.0
+
+    collecting, tracer = gc.isenabled(), sys.gettrace()
+    code_fixtures.assert_linear(cost, 1, 4)
+    assert seen == [(False, None), (False, None)]
+    assert (gc.isenabled(), sys.gettrace()) == (collecting, tracer)
+
+
 @pytest.mark.parametrize(
     ("values", "calls", "ratio", "floor"),
     [
         ([1.0, 4.0], ["small", "big"], 8.0, 0.0),
-        (
-            [0.001, 0.01, 0.001, 0.001, 0.01, 0.01],
-            ["small", "big", "small", "small", "big", "big"],
-            8.0,
-            0.05,
-        ),
-        (
-            [1.0, 3.0, 1.0, 1.0, 3.0, 3.0],
-            ["small", "big", "small", "small", "big", "big"],
-            2.0,
-            4.0,
-        ),
+        ([0.001, 0.01] * 3, ["small", "big"] * 3, 8.0, 0.05),
+        ([1.0, 3.0] * 3, ["small", "big"] * 3, 2.0, 4.0),
+        # One small run about twice as fast as the two after it, as timed on a runner: the
+        # first pair reads over 8 times, the other two under 5.
+        ([0.262, 2.161, 0.463, 2.242, 0.451, 2.223], ["small", "big"] * 3, 8.0, 0.0),
+        # The second pair grew most but is under the floor, so two of the three are not over.
+        ([0.007, 0.060, 0.003, 0.045, 0.015, 0.060], ["small", "big"] * 3, 8.0, 0.05),
     ],
 )
 def test_linear_cost_success_does_not_collect_failure_context(
@@ -65,15 +73,18 @@ def test_linear_cost_success_does_not_collect_failure_context(
     assert observed == calls
 
 
-@pytest.mark.parametrize("values", [[1.0, 8.0], [1.0, 16.0, 2.0, 3.0, 17.0, 18.0]])
+# Three pairs that grew 17, 16 and 18 times, the middle one first; then 16 times on every
+# pair but the second, whose small run was 3 times as slow.
+_OVER = [[1.0, 8.0], [1.0, 17.0, 2.0, 32.0, 3.0, 54.0], [1.0, 16.0, 3.0, 16.0, 1.0, 16.5]]
+
+
+@pytest.mark.parametrize("values", _OVER)
 def test_context_is_collected_after_the_original_failed_judge(
     monkeypatch: pytest.MonkeyPatch, values: list[float]
 ) -> None:
     calls: list[str] = []
     measurements = iter(values)
-    expected = ["private-small", "private-big"]
-    if len(values) == 6:
-        expected += ["private-small", "private-small", "private-big", "private-big"]
+    expected = ["private-small", "private-big"] * (len(values) // 2)
     seen: list[BaseException] = []
     context = {"process_cpu_ns_at_failure": 123, "gc_count_at_failure": [1, 2, 3]}
 
@@ -175,7 +186,7 @@ def test_real_failure_context_contains_numeric_state_without_input_text() -> Non
     assert numeric(context)
 
 
-@pytest.mark.parametrize("values", [[1.0, 8.0], [1.0, 16.0, 2.0, 3.0, 17.0, 18.0]])
+@pytest.mark.parametrize("values", _OVER)
 def test_failed_cost_samples_keep_values_and_boundary_context(values: list[float]) -> None:
     calls: list[str] = []
     measurements = iter(values)
@@ -189,9 +200,7 @@ def test_failed_cost_samples_keep_values_and_boundary_context(values: list[float
     context = json.loads(error.value.__notes__[0].removeprefix("linear_cost_context="))
     samples = context["samples"]
     assert [sample["cost_s"] for sample in samples] == values
-    expected = ["private-small", "private-big"]
-    if len(values) == 6:
-        expected += ["private-small", "private-small", "private-big", "private-big"]
+    expected = ["private-small", "private-big"] * (len(values) // 2)
     assert calls == expected
     assert error.value.args == ((values[0], values[1]),)
     assert "private-small" not in error.value.__notes__[0]
@@ -288,52 +297,8 @@ def test_sample_context_is_collected_outside_the_cost_call(
 
 
 @pytest.mark.parametrize("raises", [False, True])
-def test_document_cpu_samples_surround_the_original_timed_call(
+def test_document_cpu_times_the_original_call_untraced(
     monkeypatch: pytest.MonkeyPatch, raises: bool
-) -> None:
-    from types import SimpleNamespace
-
-    from tests.unit import test_document_extraction as document
-
-    clocks = iter([3.0, 5.0])
-    monkeypatch.setattr(document, "time", SimpleNamespace(process_time=lambda: next(clocks)))
-    snapshots: list[str] = []
-    inside = False
-    real = code_fixtures.linear_sample_context
-
-    def snapshot() -> dict[str, object]:
-        assert not inside
-        snapshots.append("boundary")
-        return real()
-
-    monkeypatch.setattr(document, "linear_sample_context", snapshot, raising=False)
-    failure = RuntimeError("private cost failure")
-
-    def cost() -> None:
-        nonlocal inside
-        inside = True
-        try:
-            assert sys.gettrace() is None
-            if raises:
-                raise failure
-        finally:
-            inside = False
-
-    samples: list[dict[str, object]] = []
-    if raises:
-        with pytest.raises(RuntimeError) as error:
-            document._cpu(cost, samples=samples)
-        assert error.value is failure
-    else:
-        assert document._cpu(cost, samples=samples) == 2.0
-    assert snapshots == ["boundary", "boundary"]
-    assert len(samples) == 1
-    assert samples[0]["after"]["thread_cpu_ns"] >= samples[0]["before"]["thread_cpu_ns"]
-    assert "private cost failure" not in json.dumps(samples)
-
-
-def test_document_cpu_without_samples_does_not_collect_context(
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from types import SimpleNamespace
 
@@ -343,45 +308,93 @@ def test_document_cpu_without_samples_does_not_collect_context(
     monkeypatch.setattr(document, "time", SimpleNamespace(process_time=lambda: next(clocks)))
 
     def forbidden() -> dict[str, object]:
-        pytest.fail("A caller without diagnostics must not collect context")
+        pytest.fail("_cpu collects no sample context")
 
-    monkeypatch.setattr(document, "linear_sample_context", forbidden, raising=False)
-    assert document._cpu(lambda: None) == 2.0
+    monkeypatch.setattr(code_fixtures, "linear_sample_context", forbidden)
+    failure = RuntimeError("private cost failure")
+
+    def cost() -> None:
+        assert sys.gettrace() is None
+        if raises:
+            raise failure
+
+    if raises:
+        with pytest.raises(RuntimeError) as error:
+            document._cpu(cost)
+        assert error.value is failure
+    else:
+        assert document._cpu(cost) == 2.0
 
 
-def test_sql_failure_keeps_the_complete_sample_context(
+def test_sql_failure_keeps_the_sample_context_around_each_split(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from types import SimpleNamespace
+
+    from loom_extractor import sql
     from tests.unit import test_document_extraction as document
 
-    values = iter([1.0, 25.0])
-    recorded: list[dict[str, object]] = []
+    # Each timed split reads the clock twice: 1 s for 10,000 statements, 40 s for 160,000.
+    clocks = iter([0.0, 1.0, 0.0, 40.0] * 3)
+    monkeypatch.setattr(document, "time", SimpleNamespace(process_time=lambda: next(clocks)))
+    inside = False
+    splits: list[int] = []
 
-    def cpu(fn: object, *, samples: list[dict[str, object]]) -> float:
-        context = {
-            "before": {"thread_cpu_ns": len(recorded)},
-            "after": {"thread_cpu_ns": len(recorded) + 1},
-        }
-        samples.append(context)
-        recorded.append(context)
-        return next(values)
+    def spans(text: str, dialect: str) -> list[object]:
+        nonlocal inside
+        inside = True
+        try:
+            splits.append(text.count(";"))
+            return []
+        finally:
+            inside = False
 
-    monkeypatch.setattr(document, "_cpu", cpu)
+    real = code_fixtures.linear_sample_context
+    boundaries = 0
+
+    def snapshot() -> dict[str, object]:
+        nonlocal boundaries
+        assert not inside
+        boundaries += 1
+        return real()
+
+    monkeypatch.setattr(sql, "_spans", spans)
+    monkeypatch.setattr(code_fixtures, "linear_sample_context", snapshot)
     with pytest.raises(AssertionError) as error:
         document.test_one_line_sql_with_a_comment_after_every_semicolon_splits_in_linear_time()
-    assert json.loads(str(error.value.args[0]).splitlines()[0]) == {
-        "small_s": 1.0,
-        "large_s": 25.0,
-        "samples": recorded,
-    }
-    assert len(recorded) == 2
+    assert error.value.args[0] == (1.0, 40.0)
+    (note,) = [n for n in error.value.__notes__ if n.startswith("linear_cost_context=")]
+    context = json.loads(note.removeprefix("linear_cost_context="))
+    samples = context["samples"]
+    assert [s["cost_s"] for s in samples] == [1.0, 40.0] * 3  # over on every pair
+    assert all(s["after"]["thread_cpu_ns"] >= s["before"]["thread_cpu_ns"] for s in samples)
+    assert context["trace_active_at_failure"] is (sys.gettrace() is not None)
+    # The warm-up split is untimed; each timed one has a context on either side.
+    assert splits == [1] + [10_000, 160_000] * 3
+    assert boundaries == 2 * 6
 
 
 @pytest.mark.parametrize(
-    "values", [[3.0, 1.0, 2.0, 6.0, 4.0, 5.0], [3.0, 1.0, 2.0, 10.0, 8.0, 9.0]]
+    ("values", "judged", "linear"),
+    [
+        ([1.0, 4.0, 1.0, 5.0, 1.0, 3.0], (1.0, 4.0), True),
+        ([1.0, 8.0, 1.0, 10.0, 1.0, 9.0], (1.0, 9.0), False),  # over on every pair
+        # One N run about twice as fast as the other two, as timed on a runner: with it in
+        # the first pair that pair reads 8 times, the other two under 5.
+        ([0.0188, 0.1506, 0.0425, 0.1507, 0.0353, 0.1525], (0.0353, 0.1525), True),
+        # The second pair grew most but is under the floor, so two of the three are not over.
+        ([0.012, 0.11, 0.004, 0.09, 0.03, 0.11], (0.004, 0.09), True),
+        # 16 times, with one N run 3 times as slow: the other two pairs are still over,
+        # whichever pair it falls in.
+        ([3.0, 16.0, 1.0, 16.5, 1.0, 16.0], (1.0, 16.0), False),
+        ([1.0, 16.0, 1.0, 16.5, 3.0, 16.0], (1.0, 16.0), False),
+    ],
 )
-def test_walk_samples_preserve_six_costs_and_boundary_context(
-    monkeypatch: pytest.MonkeyPatch, values: list[float]
+def test_walk_samples_preserve_judged_costs_and_boundary_context(
+    monkeypatch: pytest.MonkeyPatch,
+    values: list[float],
+    judged: tuple[float, float],
+    linear: bool,
 ) -> None:
     from contextlib import contextmanager
     from types import SimpleNamespace
@@ -390,7 +403,7 @@ def test_walk_samples_preserve_six_costs_and_boundary_context(
 
     clocks = iter(
         value
-        for index, value in enumerate(values)
+        for index, value in enumerate([50.0, 50.0, *values])  # the first two: not judged
         for value in (index * 100.0, index * 100.0 + value)
     )
     events: list[tuple[str, object]] = []
@@ -423,14 +436,15 @@ def test_walk_samples_preserve_six_costs_and_boundary_context(
     monkeypatch.setattr(lane_walks, "time", SimpleNamespace(process_time=lambda: next(clocks)))
     monkeypatch.setattr(lane_walks, "linear_sample_context", snapshot)
     samples: list[dict[str, object]] = []
-    small, big = lane_walks.walk_cost("observed", diagnostics=samples)
-    assert (small, big) == (min(values[:3]), min(values[3:]))
-    assert (big < 0.1 or big < 8.0 * small) == (values[-2] == 4.0)
-    sizes = [100_000] * 3 + [400_000] * 3
+    small, big = lane_walks.walk_cost("observed", floor=0.1, diagnostics=samples)
+    assert (small, big) == pytest.approx(judged)
+    assert (big < 0.1 or big < 8.0 * small) == linear
+    sizes = [100_000, 400_000] * 3
     assert [sample["n"] for sample in samples] == sizes
-    assert [sample["cpu_s"] for sample in samples] == values
-    assert [value for event, value in events if event == "source"] == sizes
-    assert [value for event, value in events if event == "walk"] == [str(n) for n in sizes]
+    assert [sample["cpu_s"] for sample in samples] == pytest.approx(values)
+    walked = [100_000, 400_000, *sizes]
+    assert [value for event, value in events if event == "source"] == walked
+    assert [value for event, value in events if event == "walk"] == [str(n) for n in walked]
     assert len([event for event, _ in events if event == "snapshot"]) == 12
     for sample in samples:
         assert sample["after"]["boundary"] > sample["before"]["boundary"]
@@ -448,7 +462,8 @@ def test_walk_sample_keeps_the_original_walker_error(
 
     def walk(text: str) -> None:
         seen.append(text)
-        raise failure
+        if len(seen) == 3:  # the first two walks are not judged and leave no sample
+            raise failure
 
     monkeypatch.setattr(lane_walks, "WALKS", [("observed", walk, lambda n: "private source")])
     monkeypatch.setattr(lane_walks, "time", SimpleNamespace(process_time=lambda: 0.0))
@@ -456,7 +471,7 @@ def test_walk_sample_keeps_the_original_walker_error(
     with pytest.raises(RuntimeError) as error:
         lane_walks.walk_cost("observed", diagnostics=samples)
     assert error.value is failure
-    assert seen == ["private source"]
+    assert seen == ["private source"] * 3
     assert len(samples) == 1
     assert samples[0]["n"] == 100_000
     assert samples[0]["cpu_s"] is None
@@ -475,22 +490,8 @@ def test_walk_context_error_keeps_selected_costs(
     def unavailable() -> int:
         raise RuntimeError("private observer error")
 
-    clocks = iter(
-        [
-            0.0,
-            1.0,
-            10.0,
-            11.0,
-            20.0,
-            21.0,
-            30.0,
-            30.0 + large,
-            40.0,
-            40.0 + large,
-            50.0,
-            50.0 + large,
-        ]
-    )
+    costs = [1.0, large] * 4  # the first walk at each size is not judged
+    clocks = iter(t for i, cost in enumerate(costs) for t in (10.0 * i, 10.0 * i + cost))
     monkeypatch.setattr(code_fixtures.time, "thread_time_ns", unavailable)
     monkeypatch.setattr(lane_walks, "WALKS", [("observed", lambda text: None, lambda n: "")])
     monkeypatch.setattr(lane_walks, "time", SimpleNamespace(process_time=lambda: next(clocks)))
@@ -516,7 +517,7 @@ def test_walk_without_diagnostics_does_not_collect_context(
 
     monkeypatch.setattr(lane_walks, "linear_sample_context", forbidden)
     monkeypatch.setattr(lane_walks, "WALKS", [("observed", lambda text: None, lambda n: "")])
-    clocks = iter(range(12))
+    clocks = iter(range(16))
     monkeypatch.setattr(lane_walks, "time", SimpleNamespace(process_time=lambda: next(clocks)))
     assert lane_walks.walk_cost("observed") == (1, 1)
 
@@ -537,8 +538,10 @@ def test_walk_child_publishes_the_complete_sample_packet(
         )
     ]
 
-    def walk_cost(name: str, *, diagnostics: list[dict[str, object]]) -> tuple[float, float]:
-        assert name == "observed"
+    def walk_cost(
+        name: str, *, floor: float, diagnostics: list[dict[str, object]]
+    ) -> tuple[float, float]:
+        assert name == "observed" and floor == costs._FLOOR_S
         diagnostics.extend(samples)
         return 1.0, 4.0
 

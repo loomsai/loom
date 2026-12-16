@@ -1,7 +1,7 @@
 """namespace.summary — at-a-glance rollup.
 
-Pure compose endpoint: three CH aggregates over existing tables, run
-concurrently.
+Pure compose endpoint: aggregates over existing tables, the tested top entities
+(`memory.app.graph_entities`) and the served figure, run concurrently.
 No new storage. Read-only.
 """
 
@@ -18,6 +18,7 @@ from server.identity.api.models_namespace_catalog import (
     _NamespaceTopEntity,
     _NamespaceTypeCount,
 )
+from server.memory.app import graph_entities, served_reads
 from server.memory.domain.graph_quality import is_lexical_junk_entity
 from server.observability.consumer import INSPECTOR_CONSUMERS
 from server.observability.store.event_reads import MASKED_EVENTS
@@ -69,24 +70,14 @@ async def handle_namespace_summary(input: NamespaceSummaryInput) -> NamespaceSum
     async def _entities() -> list[dict[str, Any]]:
         if input.top_entities_limit <= 0:
             return []
-        # Degree is read from the live edges, not the loom.entity_degree rollup: the rollup
-        # sums every edge ever inserted and never forgets one whose `invalid_at` was stamped
-        # or that the 180-day TTL dropped, so a retired node would stay "top" forever. The
-        # live read costs ~165 ms over 1.9M edges. Over-fetch so the lexical-junk filter
-        # below still fills the limit.
-        return await ch.query_all(
-            """
-            SELECT node AS entity, sum(co_occur) AS degree
-            FROM loom.entity_edges
-            ARRAY JOIN [entity_a, entity_b] AS node
-            WHERE org = {org:String}
-              AND namespace = {ns:String}
-              AND invalid_at IS NULL
-            GROUP BY node
-            ORDER BY degree DESC
-            LIMIT {lim:UInt32}
-            """,
-            params={**params, "lim": int(input.top_entities_limit) * 2},
+        # Ranked by the pairs that were not retired; an entity is listed only while a
+        # live row names it in a pair (`graph_entities`). Lexical junk is no entity.
+        return await graph_entities.top_entities(
+            ch,
+            org=input.org,
+            namespace=input.namespace,
+            limit=int(input.top_entities_limit),
+            keep=lambda entity: not is_lexical_junk_entity(entity),
         )
 
     async def _activity() -> dict[str, Any] | None:
@@ -119,16 +110,16 @@ async def handle_namespace_summary(input: NamespaceSummaryInput) -> NamespaceSum
             },
         )
 
-    type_rows, entity_rows, activity_row = await asyncio.gather(_types(), _entities(), _activity())
+    type_rows, entity_rows, activity_row, served = await asyncio.gather(
+        _types(), _entities(), _activity(), served_reads.served_7d(input.org, input.namespace)
+    )
     type_counts = [
         _NamespaceTypeCount(memory_type=str(r["memory_type"]), n=int(r["n"])) for r in type_rows
     ]
     total_memories = sum(t.n for t in type_counts)
     top_entities = [
-        _NamespaceTopEntity(entity=str(r["entity"]), degree=int(r["degree"]))
-        for r in entity_rows
-        if not is_lexical_junk_entity(str(r["entity"]))
-    ][: input.top_entities_limit]
+        _NamespaceTopEntity(entity=str(r["entity"]), degree=int(r["degree"])) for r in entity_rows
+    ]
     if activity_row is None:
         activity_row = {"writes": 0, "recalls": 0, "agents": 0, "last_at": None}
 
@@ -142,4 +133,5 @@ async def handle_namespace_summary(input: NamespaceSummaryInput) -> NamespaceSum
         recent_recalls=int(activity_row["recalls"]),
         distinct_agents=int(activity_row["agents"]),
         last_activity_at=activity_row.get("last_at") or None,
+        served_7d=served,
     )

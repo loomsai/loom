@@ -30,10 +30,11 @@ function emptyStates(text: string): { line: number; block: string }[] {
     if (!open) return;
     const indent = l.length - l.trimStart().length;
     const at = (m: string) => m.length - m.trimStart().length === indent;
+    // A tag passed as an argument closes with `/>,`: without it the block would run on to
+    // the next tag's close at that indentation, through code that is no empty state.
+    const closes = (m: string) => /^\/>,?$/.test(m.trim()) || m.trim().startsWith(`</${open[1]}>`);
     // One line (`<ListState kind="error" … />`), else the close at the tag's own indentation.
-    const end = l.trimEnd().endsWith("/>")
-      ? i
-      : lines.findIndex((m, j) => j > i && at(m) && (m.trim() === "/>" || m.trim().startsWith(`</${open[1]}>`)));
+    const end = /\/>,?$/.test(l.trimEnd()) ? i : lines.findIndex((m, j) => j > i && at(m) && closes(m));
     const block = lines.slice(i, end === -1 ? undefined : end + 1).join("\n");
     if (open[1] === "ListState" && !/kind="empty"/.test(block)) return;
     found.push({ line: i + 1, block });

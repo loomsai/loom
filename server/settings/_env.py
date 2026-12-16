@@ -99,8 +99,14 @@ NON_SETTINGS_ENV = frozenset(
         "LOOM_RELEASES_URL",
         "LOOM_REPO",
         "LOOM_REPOSITORY",
+        # The run a commit names in its Loom-Run trailer, read by the `loom git-hook` block.
+        "LOOM_RUN_ID",
+        "LOOM_SESSION_PROTECTION",
         "LOOM_SETTINGS_FILE",
         "LOOM_SHUNT_READ_CAP",
+        "LOOM_TRACKER_FEED_APP_ID",
+        "LOOM_TRACKER_FEED_APP_KEY_FILE",
+        "LOOM_TRACKER_FEED_INSTALLATION_ID",
         "LOOM_UVICORN_LOOP",
         "LOOM_VERSION",
     }
@@ -140,6 +146,7 @@ _SECRET_FIELD = re.compile(
             r"(?:^|_)key$",
             r"(?:^|_)public_keys_json$",
             r"(?:^|_)credentials_json$",
+            r"^router_identity_lookup_keys$",
             r"^code_repos_json$",
             # Its URLs can carry a credential (`_check_rerank_endpoints`).
             r"^rerank_endpoints_json$",
@@ -149,6 +156,8 @@ _SECRET_FIELD = re.compile(
             r"(?:^|_)otlp_headers$",
             # A Postgres DSN carries the password: the memory authority's and the router's.
             r"(?:^|_)pg_dsn$",
+            # Its userinfo is the mail server's login.
+            r"^smtp_url$",
         )
     )
 )

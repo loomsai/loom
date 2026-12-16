@@ -278,6 +278,11 @@ def test_payment_and_identity_numbers_are_labelled_on_write(
         "verified_by": "",
         "verified_at": None,
         "verification": "none",
+        # the row has no speaker tag and is neither a coding capture nor a decision, so
+        # it is not undecided and names no tags to keep
+        "said_by": "",
+        "stage": "",
+        "kept_tags": [],
         "lock_mode": "",
         "lock_reason": "",
         "lock_until": None,
@@ -285,12 +290,17 @@ def test_payment_and_identity_numbers_are_labelled_on_write(
         "recall_by_agent": [],
         "sensitivity": level,
     }, r.text[:500]
-    stored = ch_client.query(
-        "SELECT memory_id, org, namespace, agent, user_id, session_id, sensitivity "
-        "FROM loom.memory FINAL WHERE org = {o:String} AND namespace = {n:String} "
-        "AND memory_key = {k:String} AND tombstoned_at IS NULL",
-        parameters={"o": ORG, "n": NAMESPACE, "k": key},
-    ).result_rows
+
+    def stored_rows():
+        return ch_client.query(
+            "SELECT memory_id, org, namespace, agent, user_id, session_id, sensitivity "
+            "FROM loom.memory FINAL WHERE org = {o:String} AND namespace = {n:String} "
+            "AND memory_key = {k:String} AND tombstoned_at IS NULL",
+            parameters={"o": ORG, "n": NAMESPACE, "k": key},
+        ).result_rows
+
+    _wait(lambda: bool(stored_rows()))
+    stored = stored_rows()
     assert [tuple(map(str, row)) for row in stored] == [
         (got["memory_id"], ORG, NAMESPACE, "canary", "-", "-", level)
     ]

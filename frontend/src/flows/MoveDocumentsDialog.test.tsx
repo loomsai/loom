@@ -5,9 +5,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { axeViolations } from "../test/axe";
 import { cleanup, render, screen, waitFor } from "../test/rtl";
 import type { KnowledgeMoveResult } from "../api";
+import { ApiError } from "../lib/errors";
 import { MoveDocumentsDialog, moveSummary, type MovePlace } from "./MoveDocumentsDialog";
 
-const api = vi.hoisted(() => ({ moveKnowledge: vi.fn() }));
+const api = vi.hoisted(() => ({ moveKnowledge: vi.fn(), inspectRemovalEffects: vi.fn() }));
 vi.mock("../api", async (importOriginal) => ({ ...(await importOriginal<typeof import("../api")>()), ...api }));
 const toast = vi.hoisted(() => vi.fn());
 vi.mock("../components/Toast", async (importOriginal) => ({
@@ -36,6 +37,8 @@ function answers(value: { found: boolean; results: KnowledgeMoveResult[]; error?
 
 beforeEach(() => {
   api.moveKnowledge.mockReset();
+  api.inspectRemovalEffects.mockReset();
+  api.inspectRemovalEffects.mockResolvedValue(null);
   toast.mockReset();
 });
 afterEach(cleanup);
@@ -95,6 +98,22 @@ describe("moveSummary", () => {
 });
 
 describe("MoveDocumentsDialog", () => {
+  it("says what the move does to the decisions mined from the document here", async () => {
+    api.inspectRemovalEffects.mockResolvedValue({ unfrozen: 2, frozen: 1 });
+    dialog(["doc://a.md"]);
+    await pick("Storage");
+    expect(
+      await screen.findByText(
+        "It is written there whole and deleted here. 2 decisions mined from it here will be retired, and can be restored from Memories → Recently deleted for 14 days. Storage mines it again if its mining is on. 1 decision a person kept stays here, marked 'Source gone'.",
+      ),
+    ).toBeInTheDocument();
+    expect(api.inspectRemovalEffects).toHaveBeenCalledWith(
+      { org: "acme", namespace: "col-ingest" },
+      ["doc://a.md"],
+      expect.anything(),
+    );
+  });
+
   it("adds to a collection by moving, explains relocation and sharing, and excludes namespace destinations", async () => {
     answers({ found: true, results: [{ source_uri: "doc://a.md", moved: true, reason: "" }] });
     const { onMoved, onClose } = dialog(["doc://a.md"], PLACES, null, "add-to-collection");
@@ -235,6 +254,27 @@ describe("MoveDocumentsDialog", () => {
       expect.any(AbortSignal),
       expect.any(Function),
     );
+  });
+
+  it("keeps the words of a call refused under one document's claims, and drops what it moved", async () => {
+    const words =
+      "'B' was not moved; the call moved 1 of its 2 documents. A namespace admin has preserved this document.";
+    answers({
+      found: true,
+      results: [],
+      error: new ApiError({
+        status: 423,
+        code: "LEGAL_HOLD",
+        message: words,
+        detail: { namespace: "col-ingest", held: ["doc://b.md"], held_count: 1, moved: ["doc://a.md"] },
+      }),
+    });
+    dialog();
+    await pick("Engineering");
+    await userEvent.click(screen.getByRole("button", { name: "Move" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(words);
+    // Move again sends only the refused one.
+    expect(screen.getByRole("dialog", { name: "Move 1 document" })).toBeInTheDocument();
   });
 
   it("hands on what each call moved as it lands", async () => {

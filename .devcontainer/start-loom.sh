@@ -46,10 +46,10 @@ LOOM_CONNECT=none sh "$installer"
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 npm ci --prefix "$script_dir/agent-cli" --ignore-scripts --no-fund --no-audit
 node "$script_dir/agent-cli/bind-native.cjs" "$script_dir/agent-cli" claude
-npm install --global --offline --ignore-scripts --silent "$script_dir/agent-cli/node_modules/@anthropic-ai/claude-code"
+sudo ln -sf "$script_dir/agent-cli/node_modules/.bin/claude" /usr/local/bin/claude
 claude plugin marketplace list 2>/dev/null | grep -Eq '[[:space:]]loom$' \
   || claude plugin marketplace add ClickHouse/loom
-claude plugin install loom@loom
+claude plugin install clickhouse-loom@loom
 
 # The installer printed the dashboard at 127.0.0.1, the codespace's own address.
 printf '\nLoom is running in the codespace. Dashboard: %s\n' "${codespace_url:-the forwarded port 7777 (Ports tab)}"

@@ -170,6 +170,9 @@ def test_chunks_follow_the_function_spans() -> None:
     assert [c.kind for c in chunks].count("function") == 3
 
 
+# The linear-time judge below times this thread's CPU, as the GraphQL and Ruby ones do: a
+# worker the runner preempts during the larger size adds wall time the code did not spend.
+# The parse and the site read run in this thread, so all of their cost is counted.
 @pytest.mark.parametrize(
     "unit",
     [
@@ -185,9 +188,9 @@ def test_chunks_follow_the_function_spans() -> None:
 def test_a_file_of_many_units_parses_in_linear_time(unit: str) -> None:
     def cost(n: int) -> float:
         src = (unit * n).encode()
-        t0 = time.perf_counter()
+        t0 = time.thread_time()
         pf = parse_lua("a.lua", src)
         reference_sites(pf)
-        return time.perf_counter() - t0
+        return time.thread_time() - t0
 
     assert_linear(cost, 4_000, 16_000)

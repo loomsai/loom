@@ -34,7 +34,7 @@ Scalar = (
 _ESCAPED = ("\\", "'", "`", "\t", "\n")
 
 
-def _sent_bytes(v: Any) -> int:
+def sent_bytes(v: Any) -> int:
     """`v`'s bytes in a text list parameter: its UTF-8, a backslash before each
     character the client escapes, its two quotes and the `, ` after it."""
     text = str(v)
@@ -98,7 +98,7 @@ class QueryFilter(BaseModel):
     # take none.
     value: Scalar | None = None
     # The values of in and not_in: at most 1,000, of about 100 KB in all as UTF-8.
-    values: list[Scalar] = Field(default_factory=list, max_length=MAX_FILTER_VALUES)
+    values: list[Scalar] = Field(default_factory=list, max_length=MAX_FILTER_VALUES, fail_fast=True)
 
     @model_validator(mode="after")
     def _values_fit_a_parameter(self) -> QueryFilter:
@@ -109,7 +109,7 @@ class QueryFilter(BaseModel):
             raise ValueError(f"{self.op} takes no value; its list is values")
         if self.values and not lists:
             raise ValueError(f"{self.op} takes one value, not values")
-        if sum(_sent_bytes(v) for v in self.values) > MAX_LIST_BYTES:
+        if sum(sent_bytes(v) for v in self.values) > MAX_LIST_BYTES:
             raise ValueError(f"in and not_in values may be {MAX_LIST_BYTES} bytes in all")
         return self
 

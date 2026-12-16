@@ -15,6 +15,7 @@ import pytest
 
 from server.identity.api.models import NamespaceGetInput
 from server.identity.app import namespace as ns_handler
+from server.knowledge.api.models_anchors import DocumentRulesOut
 
 _NOW = datetime(2026, 9, 28, 8, 0, 0)
 
@@ -78,6 +79,11 @@ async def _get(monkeypatch: pytest.MonkeyPatch, row: dict[str, Any] | None) -> A
         return {}
 
     monkeypatch.setattr(ns_handler.namespace_guides, "summaries", _no_guide)
+
+    async def _no_rules(org: str, namespace: str) -> DocumentRulesOut:
+        return DocumentRulesOut(namespace=namespace)
+
+    monkeypatch.setattr(ns_handler.document_rules, "served_of", _no_rules)
     out = await ns_handler.handle_namespace_get(NamespaceGetInput(org="o", namespace="n"))
     assert "toString(classification) AS classification" in ch.sql
     return out
@@ -100,7 +106,15 @@ async def test_a_missing_namespace_says_nothing_about_classification(
     out = await _get(monkeypatch, None)
     assert out.found is False
     assert out.classification is None
-    assert out.model_dump(exclude_none=True) == {"found": False, "namespace": "n"}
+    assert out.model_dump(exclude_none=True) == {
+        "found": False,
+        "namespace": "n",
+        "conversation_logging_set_at": 0,
+        "logging_never_set": False,
+        "own": False,
+        "own_with_personal_token": False,
+        "document_rules_note": "",
+    }
 
 
 async def test_budget_policy_round_trips_in_namespace_get(monkeypatch: pytest.MonkeyPatch) -> None:

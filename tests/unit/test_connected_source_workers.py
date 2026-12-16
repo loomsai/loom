@@ -76,8 +76,8 @@ class _World(_PublicationWorld):
         assert (org, namespaces, kw) == ("team", ["shared-space"], {"live_only": True})
         return {_MIRROR: "shared-space"}
 
-    async def read_states(self, org: str, namespace: str, names: list[str]):
-        assert (org, namespace, names) == ("team", _MIRROR, ["source-id"])
+    async def read_states(self, org: str, namespace: str, names: dict[str, str], **_: Any):
+        assert (org, namespace, names) == ("team", _MIRROR, {"source-id": "source-id"})
         return {}
 
     async def source_revisions(
@@ -215,6 +215,7 @@ async def test_native_connected_notion_turn_publishes_real_rows_then_a_guarded_l
         "org": "team",
         "namespace": _MIRROR,
         "source_id": "source-id",
+        "crawl_generation": "",
         "name": "documents",
     }
     assert isinstance(listing["started_at"], datetime)

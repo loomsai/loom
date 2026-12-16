@@ -2,9 +2,11 @@
 
 `main` assembles one argparse tree out of dozens of subcommands (its own and
 the ones `cli_code`, `cli_okf`, `cli_up`, `cli_demo`, `cli_init` and the
-tracker modules register). A refactor of how that tree is written must not
-move any of it, so this test captures the root parser `main` builds (by
-stopping it at `parse_args`) and compares two snapshots:
+tracker modules register), and hands the Python SDK's commands, which that tree
+holds as one-line stubs, to `loom.cli`. A refactor of how either tree is written
+must not move any of it, so this test captures the root parser `main` builds (by
+stopping it at `parse_args`), replaces each SDK command's stub with the parser
+`loom.cli.build_parser("loom")` builds for it, and compares two snapshots:
 
   - ``snapshots/cli_tree.json``: every parser (prog, description, epilog,
     usage, defaults such as the ``func`` each subcommand dispatches to, its
@@ -32,14 +34,17 @@ import argparse
 import json
 import os
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
+from loom import cli as sdk_cli
 from pydantic_core import PydanticUndefined
 
 from server import cli
 from server.cli import app
+from server.cli.login import SDK_COMMANDS
 from server.settings import settings
 
 _SNAPSHOTS = Path(__file__).parent / "snapshots"
@@ -77,7 +82,32 @@ def _build_parser(monkeypatch: pytest.MonkeyPatch, home: Path) -> argparse.Argum
     monkeypatch.setattr(argparse.ArgumentParser, "parse_args", _capture)
     with pytest.raises(_Captured) as ex:
         cli.main([])
+    # Inside the patched environment: argparse renders a subparser's `prog` when
+    # the tree is built.
+    _graft_sdk(ex.value.parser)
     return ex.value.parser
+
+
+def _subcommands(parser: argparse.ArgumentParser) -> Any:
+    """The one subparsers action of `parser`."""
+    (action,) = (a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+    return action
+
+
+def _graft_sdk(parser: argparse.ArgumentParser) -> None:
+    """Put the SDK's parser of each SDK command in place of its stub. The stub's key
+    keeps its place and the root's help rows stay, so `loom --help` reads as `main`
+    prints it. The program name is `loom`, the command as it is typed."""
+    sdk = _subcommands(sdk_cli.build_parser("loom")).choices
+    only_stubs = sorted(set(SDK_COMMANDS) - set(sdk))
+    only_sdk = sorted(set(sdk) - set(SDK_COMMANDS))
+    assert not only_stubs and not only_sdk, (
+        "`SDK_COMMANDS` (server/cli/login.py) and `loom.cli.build_parser` name different "
+        f"commands: only in SDK_COMMANDS {only_stubs}; only in the SDK {only_sdk}"
+    )
+    choices = _subcommands(parser).choices
+    for name in SDK_COMMANDS:
+        choices[name] = sdk[name]
 
 
 def _name(value: Any) -> Any:
@@ -108,9 +138,13 @@ def _action(action: argparse.Action) -> dict[str, Any]:
         else _name(list(action.choices)),
         "nargs": _name(action.nargs),
         "type": _name(action.type),
-        # argparse's answer for a `nargs="..."` positional differs between
-        # Python patch releases, so it is left out of the snapshot.
-        "required": None if action.nargs == argparse.REMAINDER else action.required,
+        # argparse's answer for a positional that may take no value (`nargs="..."`,
+        # `nargs="*"`) differs between Python patch releases, so it is left out of
+        # the snapshot.
+        "required": None
+        if action.nargs == argparse.REMAINDER
+        or (action.nargs == argparse.ZERO_OR_MORE and not action.option_strings)
+        else action.required,
         "help": action.help,
         "metavar": _name(action.metavar),
     }
@@ -153,8 +187,9 @@ def _parser(p: argparse.ArgumentParser) -> dict[str, Any]:
 
 
 # `-o OUTPUT, --output OUTPUT` (before 3.13) and `-o, --output OUTPUT` (3.13+)
-# name the same option; the snapshot keeps the newer spelling.
-_REPEATED_METAVAR = re.compile(r"(?<!\S)(-[^\s,-][^\s,]*) (\S+), (--[^\s,]+) \2(?=[\s,]|$)")
+# name the same option, as do two long spellings (`--server-url URL, --server URL`);
+# the snapshot keeps the newer spelling.
+_REPEATED_METAVAR = re.compile(r"(?<!\S)(--?[^\s,-][^\s,]*) (\S+), (--[^\s,]+) \2(?=[\s,]|$)")
 
 
 def _help_sections(text: str) -> list[str]:
@@ -188,3 +223,69 @@ def test_cli_argument_tree_is_pinned(monkeypatch: pytest.MonkeyPatch, tmp_path: 
 
 def test_cli_help_output_is_pinned(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     _check(_HELP, _helps(_build_parser(monkeypatch, tmp_path), {}))
+
+
+def _sdk_tree_with(name: str, under: str | None = None) -> Any:
+    """`loom.cli.build_parser` with one more command: `name` at the top level, or
+    under the command `under`."""
+    real = sdk_cli.build_parser
+
+    def build(prog: str = "loom") -> argparse.ArgumentParser:
+        parser = real(prog)
+        commands = _subcommands(parser)
+        parent = commands if under is None else _subcommands(commands.choices[under])
+        parent.add_parser(name, help="a command no snapshot holds")
+        return parser
+
+    return build
+
+
+def test_an_sdk_subcommand_added_without_regenerating_fails_both_snapshots(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(sdk_cli, "build_parser", _sdk_tree_with("zz-fake", under="token"))
+    # Never written, in an update run too.
+    monkeypatch.setattr(sys.modules[__name__], "_UPDATE", False)
+    parser = _build_parser(monkeypatch, tmp_path)
+    helps = _helps(parser, {})
+    assert "loom token zz-fake" in helps
+    with pytest.raises(AssertionError, match=r"cli_tree\.json drifted"):
+        _check(_TREE, _parser(parser))
+    with pytest.raises(AssertionError, match=r"cli_help\.json drifted"):
+        _check(_HELP, helps)
+
+
+@pytest.mark.parametrize("table", ["SDK_COMMANDS", "the SDK"])
+def test_a_command_in_one_table_only_fails(
+    table: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    if table == "SDK_COMMANDS":
+        monkeypatch.setitem(SDK_COMMANDS, "zz-fake", "A command the SDK lacks.")
+    else:
+        monkeypatch.setattr(sdk_cli, "build_parser", _sdk_tree_with("zz-fake"))
+    with pytest.raises(AssertionError) as ex:
+        _build_parser(monkeypatch, tmp_path)
+    message = str(ex.value)
+    assert "`SDK_COMMANDS` (server/cli/login.py)" in message
+    assert "`loom.cli.build_parser`" in message
+    assert f"only in {table} ['zz-fake']" in message
+
+
+def test_no_pinned_value_is_an_object_address() -> None:
+    """A value pinned as `<... object at 0x...>` differs on every run."""
+    for path in (_TREE, _HELP):
+        assert " at 0x" not in path.read_text(encoding="utf-8"), path.name
+
+
+def test_a_positional_that_may_take_no_value_pins_no_required() -> None:
+    """Whether argparse calls such a positional required depends on the Python patch
+    release, so a pinned answer would hold on one release only."""
+    parser = argparse.ArgumentParser()
+    pinned = {
+        "fields": parser.add_argument("fields", nargs="*"),
+        "command": parser.add_argument("command", nargs=argparse.REMAINDER),
+        "tag": parser.add_argument("--tag", nargs="*", required=True),
+        "name": parser.add_argument("name"),
+    }
+    required = {dest: _action(action)["required"] for dest, action in pinned.items()}
+    assert required == {"fields": None, "command": None, "tag": True, "name": True}

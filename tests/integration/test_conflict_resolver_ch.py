@@ -82,22 +82,39 @@ class _ScriptedLLM:
         return SimpleNamespace(text=json.dumps({"peers": entries}))
 
 
-async def _set(org: str, session: str, key: str, value: str, user: str = USER, **kw: Any) -> str:
+async def _set(
+    org: str,
+    session: str,
+    key: str,
+    value: str,
+    user: str = USER,
+    *,
+    stored_user: str | None = None,
+    stored_session: str | None = None,
+    **kw: Any,
+) -> str:
+    """One `memory.set`. With `stored_user` or `stored_session` the handler is given the
+    input under that user or session as it stands, for a row under the empty one: the
+    wire model reads an empty user or session as `-`, so no request writes such a row,
+    and rows stored under it remain."""
     from server.memory.api.models_crud import MemorySetInput
     from server.memory.app.write import handle_memory_set
 
-    out = await handle_memory_set(
-        MemorySetInput(
-            org=org,
-            namespace=NS,
-            agent="bot",
-            user_id=user,
-            session_id=session,
-            memory_key=key,
-            value=value,
-            **kw,
-        )
+    sent = MemorySetInput(
+        org=org,
+        namespace=NS,
+        agent="bot",
+        user_id=user,
+        session_id=session,
+        memory_key=key,
+        value=value,
+        **kw,
     )
+    if stored_user is not None:
+        sent.user_id = stored_user
+    if stored_session is not None:
+        sent.session_id = stored_session
+    out = await handle_memory_set(sent)
     return str(out.memory_id)
 
 
@@ -207,11 +224,19 @@ async def _drop_vectors(ch: Any, org: str, namespace: str, key_prefix: str) -> N
 
 def _policy(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
     from server.memory.app import conflicts
+    from server.memory.store import conflicts as conflicts_repo
 
     async def policy(org: str, namespace: str, ch: Any = None) -> str:
         return name
 
+    namespace_row = conflicts_repo.namespace_write_row
+
+    async def write_row(org: str, namespace: str, *, ch: Any = None) -> dict[str, Any]:
+        row = await namespace_row(org, namespace, ch=ch)
+        return {**row, "default_conflict_policy": name}
+
     monkeypatch.setattr(conflicts, "namespace_conflict_policy", policy)
+    monkeypatch.setattr(conflicts_repo, "namespace_write_row", write_row)
 
 
 async def _later() -> None:
@@ -584,7 +609,16 @@ async def test_a_deleted_namespace_is_not_judged_until_it_is_registered_again(
     assert (await _marks(ch, org))["office_location"] == 2
 
 
-async def _pair(ch: Any, org: str, old: str, new: str, axis: int, *, gap: bool = True) -> None:
+async def _pair(
+    ch: Any,
+    org: str,
+    old: str,
+    new: str,
+    axis: int,
+    *,
+    gap: bool = True,
+    values: tuple[str, str] = ("The office is in Paris", "The office moved to Rome"),
+) -> None:
     """An older row and, a second later (or at once), a newer owed one close to it."""
     from server.memory.app import after_write, conflicts
     from server.memory.domain.conflicts import ConflictResult
@@ -594,13 +628,539 @@ async def _pair(ch: Any, org: str, old: str, new: str, axis: int, *, gap: bool =
 
     with pytest.MonkeyPatch.context() as m:
         m.setattr(conflicts, "check_on_commit", clear)
-        await _set(org, "s1", old, "The office is in Paris")
+        await _set(org, "s1", old, values[0])
         if gap:
             await _later()
-        await _set(org, "s2", new, "The office moved to Rome")
+        await _set(org, "s2", new, values[1])
         await after_write.drain()
     await _place(ch, org, "s1", old, _vec((axis, 1.0)), owed=False)
     await _place(ch, org, "s2", new, _vec((axis, 0.8), (axis + 1, 0.6)), owed=True)
+
+
+async def test_bulk_accept_applies_a_reviewed_decision_once(ch: Any, wired) -> None:
+    import server.memory.store as memory_repo
+    from server.identity.domain.read_scope import WHOLE_NAMESPACE
+    from server.memory.api.models_conflicts import (
+        ConflictsBulkAcceptInput,
+        ConflictsResolverAcceptItem,
+    )
+    from server.memory.app import conflicts as conflict_app
+    from server.memory.app.conflicts_ops import handle_conflicts_bulk_accept
+
+    org, _ = wired
+    await _pair(ch, org, "office_city", "office_location", 150, gap=False)
+    rows = await _rows(ch, org)
+    old, new = rows["office_city"], rows["office_location"]
+    old_row, new_row = await asyncio.gather(
+        memory_repo.get_by_id(
+            old["id"], org=org, namespace=NS, scope=WHOLE_NAMESPACE, fresh=True, strong=True
+        ),
+        memory_repo.get_by_id(
+            new["id"], org=org, namespace=NS, scope=WHOLE_NAMESPACE, fresh=True, strong=True
+        ),
+    )
+    assert old_row is not None and new_row is not None
+    assert (
+        await conflict_app.mark_peers_conflicted(
+            org=org,
+            namespace=NS,
+            new_memory_id=new["id"],
+            peer_ids=[old["id"]],
+            expected_sha256=str(new_row.content_sha256),
+            peer_sha256={old["id"]: str(old_row.content_sha256)},
+        )
+        == "conflict"
+    )
+    request = ConflictsBulkAcceptInput(
+        org=org,
+        namespace=NS,
+        items=[
+            ConflictsResolverAcceptItem(
+                memory_id=new["id"],
+                peer_id=old["id"],
+                memory_sha256=str(new_row.content_sha256),
+                peer_sha256=str(old_row.content_sha256),
+            ),
+            # The reverse decision on the same pair finds it settled.
+            ConflictsResolverAcceptItem(
+                memory_id=old["id"],
+                peer_id=new["id"],
+                memory_sha256=str(old_row.content_sha256),
+                peer_sha256=str(new_row.content_sha256),
+            ),
+        ],
+    )
+
+    accepted = await handle_conflicts_bulk_accept(request)
+    retry = await handle_conflicts_bulk_accept(request)
+    after = await _rows(ch, org)
+    retired = await ch.query_all(
+        "SELECT status, superseded_by, tombstoned_at FROM loom.memory FINAL"
+        " WHERE org = {org:String} AND namespace = {ns:String} AND memory_id = {id:UUID}"
+        " SETTINGS select_sequential_consistency = 1",
+        params={"org": org, "ns": NS, "id": old["id"]},
+    )
+
+    assert (accepted.resolved, accepted.stale, accepted.failed) == (1, 1, 0)
+    assert accepted.results[1].reason == "A memory is no longer live"
+    assert [item.status for item in retry.results] == ["stale", "stale"]
+    # Superseded behind the row the person kept, as the resolver itself retires.
+    assert retired and (retired[0]["status"], retired[0]["superseded_by"]) == (
+        "superseded",
+        new["id"],
+    )
+    assert retired[0]["tombstoned_at"] is None
+    assert after["office_location"]["status"] == "active"
+    audit_rows = await ch.query_all(
+        "SELECT count() AS n FROM loom.audit_log WHERE org = {org:String} "
+        "AND namespace = {ns:String} AND event_type = 'memory.conflict_suggestion_accepted'",
+        params={"org": org, "ns": NS},
+    )
+    assert int(audit_rows[0]["n"]) == 1
+
+
+@pytest.mark.parametrize("change", ["none", "before_read", "before_commit"])
+async def test_activation_settlement_fences_conflict_links_in_clickhouse(
+    ch: Any, wired, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    from server.core.datetimes import naive_utc_now_seconds
+    from server.core.hashing import sha256_value
+    from server.memory.store import conflicts as conflict_store
+    from server.memory.store.pg_memory import AdmissionContendedError
+
+    org, _ = wired
+    await _pair(ch, org, "old", "new", 153, gap=False)
+    rows = await _rows(ch, org)
+    ids = [rows[key]["id"] for key in ("old", "new")]
+    heads = await lifecycle.heads_by_ids(org, NS, ids, ch=ch, strong=True)
+    expected = {mid: heads[mid].content_sha256 for mid in ids}
+    for mid, peer in (ids, ids[::-1]):
+        await lifecycle.write_versions_by_ids(
+            org,
+            [mid],
+            lambda _row, peer=peer: {"status": "conflicted", "conflict_with": [peer]},
+            namespace=NS,
+            ch=ch,
+            exact=True,
+        )
+
+    changed_value = "A revised peer"
+    changed_hash = sha256_value(changed_value)
+
+    async def replace_peer() -> None:
+        await lifecycle.write_versions_by_ids(
+            org,
+            [ids[1]],
+            lambda row: {"value": json.dumps(changed_value), "content_sha256": changed_hash},
+            namespace=NS,
+            ch=ch,
+            exact=True,
+        )
+
+    async def settle() -> Any:
+        return await conflict_store.settle(
+            org,
+            namespace=NS,
+            retire=[],
+            activate=ids,
+            audit_note="allow",
+            when=naive_utc_now_seconds(),
+            expected_sha256=expected,
+            ch=ch,
+        )
+
+    if change == "before_read":
+        await replace_peer()
+        assert await settle() is None
+    elif change == "before_commit":
+        commit = lifecycle.insert_versions_over_heads
+
+        async def race(*args: Any, **kwargs: Any) -> Any:
+            monkeypatch.setattr(lifecycle, "insert_versions_over_heads", commit)
+            await replace_peer()
+            return await commit(*args, **kwargs)
+
+        monkeypatch.setattr(lifecycle, "insert_versions_over_heads", race)
+        with pytest.raises(AdmissionContendedError):
+            await settle()
+    else:
+        assert await settle() == []
+
+    after = await lifecycle.heads_by_ids(org, NS, ids, ch=ch, strong=True)
+    assert all(after[mid].status == ("active" if change == "none" else "conflicted") for mid in ids)
+    # A settled row keeps its `conflict_with`, as a resolve leaves it.
+    for mid, peer in (ids, ids[::-1]):
+        assert after[mid].conflict_with == [peer]
+    assert after[ids[1]].content_sha256 == (expected[ids[1]] if change == "none" else changed_hash)
+
+
+async def test_signed_capture_origin_reaches_conflicts_list_and_backlog(ch: Any) -> None:
+    import server.memory.store as memory_repo
+    from server.auth import revocation
+    from server.auth.context import set_current_auth
+    from server.auth.jwt import mint_token, verify_token
+    from server.identity.domain.read_scope import WHOLE_NAMESPACE
+    from server.memory.api.models_conflicts import ConflictsListInput
+    from server.memory.app.conflicts import mark_peers_conflicted
+    from server.memory.app.conflicts_ops import handle_conflicts_list
+    from server.memory.store.conflict_resolver import stamp_judged
+    from server.memory.store.conflicts import count_conflict_backlog
+    from server.settings import settings
+
+    org = unique_org("resolver-capture-origin")
+    token = mint_token(
+        "sa:capture-test",
+        org,
+        [NS],
+        ["writer"],
+        capture_origin="claude-code",
+        secret=settings.jwt_secret,
+    )
+    await revocation.refresh()
+    set_current_auth(verify_token(token, secret=settings.jwt_secret))
+    try:
+        await _pair(ch, org, "captured_old", "captured_new", 152, gap=False)
+        rows = await _rows(ch, org)
+        old, new = rows["captured_old"], rows["captured_new"]
+        old_row, new_row = await asyncio.gather(
+            memory_repo.get_by_id(
+                old["id"], org=org, namespace=NS, scope=WHOLE_NAMESPACE, fresh=True, strong=True
+            ),
+            memory_repo.get_by_id(
+                new["id"], org=org, namespace=NS, scope=WHOLE_NAMESPACE, fresh=True, strong=True
+            ),
+        )
+        assert old_row is not None and new_row is not None
+        await mark_peers_conflicted(
+            org=org,
+            namespace=NS,
+            new_memory_id=new["id"],
+            peer_ids=[old["id"]],
+            expected_sha256=str(new_row.content_sha256),
+            peer_sha256={old["id"]: str(old_row.content_sha256)},
+        )
+        listed = await handle_conflicts_list(ConflictsListInput(org=org, namespace=NS))
+        assert listed.rows and all(row.capture_origin == "claude-code" for row in listed.rows)
+        judged = {
+            "org": org,
+            "namespace": NS,
+            "agent": new_row.agent,
+            "user_id": new_row.user_id,
+            "session_id": new_row.session_id,
+            "memory_key": new_row.memory_key,
+            "version": new_row.version,
+            "content_sha256": new_row.content_sha256,
+        }
+        assert await stamp_judged(judged, ch=ch) > 0
+        backlog = await count_conflict_backlog(org, NS, scope=WHOLE_NAMESPACE, ch=ch)
+        assert backlog["resolver_judged"]["plugin_captured"] >= 1
+        assert sum(group["plugin_captured"] for group in backlog.values()) == 2
+    finally:
+        set_current_auth(None)
+
+
+async def test_conflict_backlog_uses_current_marks_and_counts_unmatched_rows(
+    ch: Any, wired, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server.core.ch import sequential_reads
+    from server.core.datetimes import naive_utc_now_seconds
+    from server.memory.api.models_conflicts import ConflictsListInput
+    from server.memory.app import after_write, conflicts
+    from server.memory.app.conflicts_ops import conflict_backlog, handle_conflicts_list
+    from server.memory.domain.conflicts import ConflictResult
+    from server.memory.store.conflict_resolver import JUDGED_MARK, OWED_MARK
+    from server.memory.store.embeddings import live_embedding_rows_for_key
+    from server.memory.store.rows import EMBEDDING_PERSISTED_COLS, capture_columns
+
+    org, _ = wired
+
+    async def clear(**kwargs: Any) -> ConflictResult:
+        return ConflictResult(verdict="clear", peers=[])
+
+    monkeypatch.setattr(conflicts, "check_on_commit", clear)
+    cases = {
+        "cosine": (None, "conflicted"),
+        "owed": (OWED_MARK, "conflicted"),
+        "owed-mirror-behind": (OWED_MARK, "active"),
+        "judged": (JUDGED_MARK, "conflicted"),
+        "judged-mirror-behind": (JUDGED_MARK, "active"),
+        "missing": (JUDGED_MARK, "conflicted"),
+        "shared": (JUDGED_MARK, "conflicted"),
+        "different-hash": (JUDGED_MARK, "conflicted"),
+    }
+    for key, (mark, status) in cases.items():
+        mid = await _set(org, "backlog", key, f"Value recorded for {key}")
+        await after_write.drain()
+        await lifecycle.write_versions_by_ids(
+            org,
+            [mid],
+            lambda row: {"status": "conflicted", **capture_columns("codex", row.content_sha256)},
+            namespace=NS,
+            ch=ch,
+            exact=True,
+        )
+        with sequential_reads():
+            embeddings = await live_embedding_rows_for_key(
+                ch,
+                org=org,
+                namespace=NS,
+                agent="bot",
+                user_id=USER,
+                session_id="backlog",
+                memory_key=key,
+            )
+        assert len(embeddings) == 1
+        row = {col: embeddings[0][col] for col in EMBEDDING_PERSISTED_COLS}
+        row.update(version=int(row["version"]) + 2, conflict_checked_at=mark, status=status)
+        writes = [row]
+        if key == "cosine":
+            # An older model's mark cannot replace the latest model's explicit NULL.
+            writes.append(
+                {
+                    **row,
+                    "embedding_model": "older-model",
+                    "version": row["version"] - 1,
+                    "conflict_checked_at": JUDGED_MARK,
+                }
+            )
+        if key in ("missing", "shared"):
+            row["tombstoned_at"] = naive_utc_now_seconds()
+        if key == "shared":
+            writes.append({**row, "scope": "shared", "tombstoned_at": None})
+        if key == "different-hash":
+            row["content_sha256"] = "f" * 64
+        await ch.insert("loom.memory_embeddings", writes, settings={"async_insert": 0})
+
+    # SessionStart and the dashboard both request this count-only response.
+    result = await handle_conflicts_list(
+        ConflictsListInput(org=org, namespace=NS, count_only=True, fresh=True)
+    )
+    with sequential_reads():
+        # `mentor.brief` reads the same split.
+        mentor = await conflict_backlog(org, NS, ch=ch)
+    assert result.total == len(cases)
+    assert result.backlog is not None
+    assert result.backlog.model_dump() == mentor
+    assert {kind: group["plugin_captured"] for kind, group in mentor.items()} == {
+        "cosine_only": 1,
+        "pending_judgement": 5,
+        "resolver_judged": 2,
+    }
+
+
+async def test_captured_conflict_confidence_round_trips_at_threshold(ch: Any) -> None:
+    org = unique_org("resolver-confidence-roundtrip")
+    await ch.insert(
+        "loom.namespaces",
+        [{"org": org, "namespace": NS, "captured_conflict_confidence": 0.98}],
+    )
+    row = await ch.query_one(
+        "SELECT captured_conflict_confidence FROM loom.namespaces "
+        "WHERE org = {org:String} AND namespace = {ns:String} "
+        "ORDER BY updated_at DESC LIMIT 1",
+        params={"org": org, "ns": NS},
+    )
+    assert row is not None
+    assert float(row["captured_conflict_confidence"]) == 0.98
+    assert 0.98 >= float(row["captured_conflict_confidence"])
+
+
+@pytest.mark.parametrize("lock_mode", ["no_delete", "read_only"])
+async def test_bulk_accept_respects_loser_delete_lock_at_write_fence(
+    ch: Any, lock_mode: str
+) -> None:
+    import server.memory.store as memory_repo
+    from server.identity.domain.read_scope import WHOLE_NAMESPACE
+    from server.memory.api.models_conflicts import (
+        ConflictsBulkAcceptInput,
+        ConflictsResolverAcceptItem,
+    )
+    from server.memory.app.conflicts import mark_peers_conflicted
+    from server.memory.app.conflicts_ops import handle_conflicts_bulk_accept
+
+    org = unique_org("resolver-bulk-lock")
+    await _pair(ch, org, "locked_old", "locked_new", 157, gap=False)
+    rows = await _rows(ch, org)
+    old, new = rows["locked_old"], rows["locked_new"]
+    old_row, new_row = await asyncio.gather(
+        memory_repo.get_by_id(
+            old["id"], org=org, namespace=NS, scope=WHOLE_NAMESPACE, fresh=True, strong=True
+        ),
+        memory_repo.get_by_id(
+            new["id"], org=org, namespace=NS, scope=WHOLE_NAMESPACE, fresh=True, strong=True
+        ),
+    )
+    assert old_row is not None and new_row is not None
+    await mark_peers_conflicted(
+        org=org,
+        namespace=NS,
+        new_memory_id=new["id"],
+        peer_ids=[old["id"]],
+        expected_sha256=str(new_row.content_sha256),
+        peer_sha256={old["id"]: str(old_row.content_sha256)},
+    )
+    await memory_repo.write_versions_by_ids(
+        org,
+        [old["id"]],
+        lambda _row: {"lock_mode": lock_mode, "lock_reason": "review guard"},
+        namespace=NS,
+        strong=True,
+    )
+    accepted = await handle_conflicts_bulk_accept(
+        ConflictsBulkAcceptInput(
+            org=org,
+            namespace=NS,
+            items=[
+                ConflictsResolverAcceptItem(
+                    memory_id=new["id"],
+                    peer_id=old["id"],
+                    memory_sha256=str(new_row.content_sha256),
+                    peer_sha256=str(old_row.content_sha256),
+                )
+            ],
+        )
+    )
+    loser = await memory_repo.get_by_id(
+        old["id"], org=org, namespace=NS, scope=WHOLE_NAMESPACE, fresh=True, strong=True
+    )
+    assert accepted.results[0].status == "failed"
+    assert accepted.results[0].reason == "A memory lock protects this pair from bulk acceptance"
+    assert loser is not None and loser.tombstoned_at is None
+    assert loser.lock_mode == lock_mode
+
+
+@pytest.mark.parametrize("replace_winner", [False, True])
+@pytest.mark.parametrize("change", ["replacement", "relabel_guard"])
+async def test_bulk_accept_does_not_retire_a_replaced_pair_member_after_validation(
+    ch: Any, monkeypatch: pytest.MonkeyPatch, replace_winner: bool, change: str
+) -> None:
+    import server.memory.store as memory_repo
+    from server.core.hashing import hash_text
+    from server.identity.domain.read_scope import WHOLE_NAMESPACE
+    from server.memory.api.models_conflicts import (
+        ConflictsBulkAcceptInput,
+        ConflictsResolverAcceptItem,
+    )
+    from server.memory.app import conflicts, conflicts_ops
+
+    org = unique_org("resolver-bulk-cas")
+    await _pair(ch, org, "city_old", "city_new", 151, gap=False)
+    rows = await _rows(ch, org)
+    old, new = rows["city_old"], rows["city_new"]
+    old_row, new_row = await asyncio.gather(
+        memory_repo.get_by_id(
+            old["id"], org=org, namespace=NS, scope=WHOLE_NAMESPACE, fresh=True, strong=True
+        ),
+        memory_repo.get_by_id(
+            new["id"], org=org, namespace=NS, scope=WHOLE_NAMESPACE, fresh=True, strong=True
+        ),
+    )
+    assert old_row is not None and new_row is not None
+    await conflicts.mark_peers_conflicted(
+        org=org,
+        namespace=NS,
+        new_memory_id=new["id"],
+        peer_ids=[old["id"]],
+        expected_sha256=str(new_row.content_sha256),
+        peer_sha256={old["id"]: str(old_row.content_sha256)},
+    )
+    request = ConflictsBulkAcceptInput(
+        org=org,
+        namespace=NS,
+        items=[
+            ConflictsResolverAcceptItem(
+                memory_id=new["id"],
+                peer_id=old["id"],
+                memory_sha256=str(new_row.content_sha256),
+                peer_sha256=str(old_row.content_sha256),
+            )
+        ],
+    )
+    original_resolve = conflicts_ops._resolve_conflict
+    replaced = new if replace_winner else old
+    replaced_key = "city_new" if replace_winner else "city_old"
+    replaced_session = "s2" if replace_winner else "s1"
+
+    if change == "relabel_guard":
+        original_heads = lifecycle.heads_by_ids
+        relabelled = False
+
+        async def relabel_before_guard(*args: Any, **kwargs: Any) -> Any:
+            nonlocal relabelled
+            if not relabelled:
+                relabelled = True
+                await lifecycle.write_versions_by_ids(
+                    org,
+                    [replaced["id"]],
+                    lambda row: {"sensitivity": "high"},
+                    namespace=NS,
+                    ch=ch,
+                    strong=True,
+                    exact=True,
+                )
+            return await original_heads(*args, **kwargs)
+
+        monkeypatch.setattr(lifecycle, "heads_by_ids", relabel_before_guard)
+    elif replace_winner:
+        original_insert = lifecycle.insert_versions_over_heads
+        replacing = False
+
+        async def replace_winner_after_read(rows: Any, read: Any, **kwargs: Any) -> Any:
+            nonlocal replacing
+            if kwargs.get("guard_heads") and not replacing:
+                replacing = True
+                replacement_id = await _set(
+                    org, replaced_session, replaced_key, "The office is in London"
+                )
+                assert replacement_id == replaced["id"]
+            return await original_insert(rows, read, **kwargs)
+
+        monkeypatch.setattr(lifecycle, "insert_versions_over_heads", replace_winner_after_read)
+    else:
+
+        async def replace_peer_then_resolve(resolve_input: Any, **kwargs: Any) -> Any:
+            replacement_id = await _set(
+                org, replaced_session, replaced_key, "The office is in London"
+            )
+            assert replacement_id == replaced["id"]
+            return await original_resolve(resolve_input, **kwargs)
+
+        monkeypatch.setattr(conflicts_ops, "_resolve_conflict", replace_peer_then_resolve)
+    accepted = await conflicts_ops.handle_conflicts_bulk_accept(request)
+    current = await ch.query_all(
+        "SELECT content_sha256, status, sensitivity, conflict_with, tombstoned_at FROM loom.memory FINAL "
+        "WHERE org = {org:String} AND namespace = {ns:String} AND memory_id = {id:UUID} "
+        "SETTINGS select_sequential_consistency = 1",
+        params={"org": org, "ns": NS, "id": replaced["id"]},
+    )
+
+    prior_hash = new_row.content_sha256 if replace_winner else old_row.content_sha256
+    assert current
+    if change == "relabel_guard":
+        assert accepted.results[0].status == "failed"
+        assert "protected" in accepted.results[0].reason
+        assert hash_text(current[0]["content_sha256"]) == str(prior_hash)
+        assert current[0]["sensitivity"] == "high"
+        assert current[0]["status"] == "conflicted" and current[0]["conflict_with"]
+    else:
+        assert accepted.results[0].status == "stale"
+        assert hash_text(current[0]["content_sha256"]) != str(prior_hash)
+    assert current[0]["tombstoned_at"] is None
+    if change == "relabel_guard":
+        both = await ch.query_all(
+            "SELECT tombstoned_at, status FROM loom.memory FINAL "
+            "WHERE org = {org:String} AND namespace = {ns:String} "
+            "AND memory_id IN {ids:Array(UUID)} SETTINGS select_sequential_consistency = 1",
+            params={"org": org, "ns": NS, "ids": [old["id"], new["id"]]},
+        )
+        assert len(both) == 2
+        assert all(row["tombstoned_at"] is None and row["status"] == "conflicted" for row in both)
+    accepted_events = await ch.query_all(
+        "SELECT count() AS n FROM loom.audit_log WHERE org = {org:String} "
+        "AND namespace = {ns:String} AND event_type = 'memory.conflict_suggestion_accepted'",
+        params={"org": org, "ns": NS},
+    )
+    assert int(accepted_events[0]["n"]) == 0
 
 
 async def test_a_row_the_provider_refuses_does_not_stop_another_orgs_update(
@@ -687,7 +1247,7 @@ async def test_an_org_under_erasure_is_left_out_of_the_queue(
 async def test_an_empty_user_is_the_anonymous_user_and_owes_no_other_session(
     ch, wired, monkeypatch, path
 ) -> None:
-    """A write sent with user_id "" is stored as sent, and the anonymous user's rules
+    """A write sent with user_id "" is stored under `-`, the anonymous user, whose rules
     hold for it: the same key from another session is owed no judgement."""
     from server.embedding import get_embedder
     from server.memory.api.models_bulk import MemoryBulkSetInput
@@ -735,7 +1295,7 @@ async def test_an_empty_user_is_the_anonymous_user_and_owes_no_other_session(
         " AND tombstoned_at IS NULL SETTINGS select_sequential_consistency = 1",
         params={"org": org},
     )
-    assert {r["user_id"] for r in rows} == {""}
+    assert {r["user_id"] for r in rows} == {"-"}
     assert {r["session_id"]: r["mark"] for r in rows} == {"s1": None, "s2": None}
 
 
@@ -743,33 +1303,34 @@ async def test_an_empty_user_is_the_anonymous_user_and_owes_no_other_session(
 async def test_a_named_users_rewrite_in_its_own_session_is_owed_nothing(
     ch, wired, monkeypatch, first, second
 ) -> None:
-    """A named user rewriting a key with no session (sent empty or '-', either spelling
+    """A named user rewriting a key with no session (stored empty or '-', either spelling
     each time) holds the key in no other session, so the rewrite owes no judgement."""
     from server.memory.app import after_write
 
     org, _ = wired
     _policy(monkeypatch, "auto_reinforce")
-    await _set(org, first, "office", "office: Paris", user="u1")
+    await _set(org, "-", "office", "office: Paris", user="u1", stored_session=first)
     await after_write.drain()
-    await _set(org, second, "office", "office: Rome", user="u1")
+    await _set(org, "-", "office", "office: Rome", user="u1", stored_session=second)
     await after_write.drain()
     rows = await ch.query_all(
-        "SELECT toUnixTimestamp(conflict_checked_at) AS mark"
+        "SELECT session_id, toUnixTimestamp(conflict_checked_at) AS mark"
         " FROM loom.memory_embeddings FINAL WHERE org = {org:String} AND memory_key = 'office'"
         " AND tombstoned_at IS NULL SETTINGS select_sequential_consistency = 1",
         params={"org": org},
     )
-    assert rows and all(r["mark"] is None for r in rows), rows
+    assert {r["session_id"] for r in rows} == {first, second}, rows
+    assert all(r["mark"] is None for r in rows), rows
 
 
 async def test_the_anonymous_users_two_spellings_are_one_subject(ch, wired, monkeypatch) -> None:
-    """One agent's rows under user '-' and under a user_id sent empty are one subject:
-    each is the other's peer in the cluster."""
+    """One agent's rows under user '-' and under the empty user are one subject: each
+    is the other's peer in the cluster."""
     from server.memory.store import conflict_resolver as queue
 
     org, _ = wired
     await _set(org, "s1", "office_city", "The office is in Paris", user="-")
-    await _set(org, "s1", "office_location", "The office moved to Rome", user="")
+    await _set(org, "s1", "office_location", "The office moved to Rome", stored_user="")
     await _place(ch, org, "s1", "office_city", _vec((90, 1.0)), owed=False, user="-")
     await _place(ch, org, "s1", "office_location", _vec((90, 0.8), (91, 0.6)), owed=True, user="")
     (row,) = [r for r in await queue.owed_rows(limit=50) if r["org"] == org]
@@ -784,7 +1345,7 @@ async def test_a_spelling_twin_of_the_row_is_its_peer(ch, wired, monkeypatch) ->
     from server.memory.store import conflict_resolver as queue
 
     org, _ = wired
-    await _set(org, "-", "office", "The office is in Paris", user="")
+    await _set(org, "-", "office", "The office is in Paris", stored_user="")
     await _set(org, "-", "office", "The office moved to Rome", user="-")
     await _place(ch, org, "-", "office", _vec((92, 1.0)), owed=False, user="")
     await _place(ch, org, "-", "office", _vec((92, 0.8), (93, 0.6)), owed=True, user="-")
@@ -3139,15 +3700,20 @@ async def test_an_undo_whose_restore_failed_does_not_hold_a_later_restatement(
     assert rows["office_location"]["superseded_by"] == rows["office_city"]["id"]
 
 
-async def test_an_attest_of_a_retired_row_keeps_its_first_assertion(ch, wired, monkeypatch) -> None:
-    """Paris retired by Rome, Berlin written; a person attests the retired Paris row (a
-    copy, still retired), then undoes it. Paris was stated before Berlin, and Berlin's
-    update retires it."""
+@pytest.mark.parametrize(
+    "attest_successor", [True, False], ids=["equal-standing", "lower-standing"]
+)
+async def test_an_attest_of_a_retired_row_keeps_its_first_assertion(
+    ch, wired, monkeypatch, attest_successor: bool
+) -> None:
+    """The restored Paris row predates Berlin even when attested later. Berlin retires
+    Paris at equal standing and flags it at lower standing."""
     from server.memory.api.models_crud import MemoryVerifyInput
     from server.memory.app import after_write, conflicts
     from server.memory.app.verify import handle_memory_verify
     from server.memory.domain.conflicts import ConflictResult
     from server.memory.workers.conflict_resolver import run_pass
+    from tests.integration._resources import as_person
 
     org, _ = wired
     await _pair(ch, org, "office_city", "office_location", 2140)
@@ -3162,26 +3728,33 @@ async def test_an_attest_of_a_retired_row_keeps_its_first_assertion(ch, wired, m
         await _set(org, "s3", "office_site", "The office is in Berlin")
         await after_write.drain()
     await _place(ch, org, "s3", "office_site", _vec((2140, 0.9), (2142, 0.436)), owed=False)
+    attest = {"org": org, "namespace": NS, "agent": "bot", "user_id": USER}
+    if attest_successor:
+        with as_person("alice", org, NS):
+            await handle_memory_verify(
+                MemoryVerifyInput(**attest, session_id="s3", memory_key="office_site")
+            )
     await _later()
-    await handle_memory_verify(
-        MemoryVerifyInput(
-            org=org,
-            namespace=NS,
-            agent="bot",
-            user_id=USER,
-            session_id="s1",
-            memory_key="office_city",
-            actor="human:alice",
+    with as_person("alice", org, NS):
+        await handle_memory_verify(
+            MemoryVerifyInput(**attest, session_id="s1", memory_key="office_city")
         )
-    )
     assert (await _rows(ch, org))["office_city"]["status"] == "superseded"
     winner = (await _rows(ch, org))["office_location"]["id"]
     assert (await _undo(org, "office_city", winner)).restored
+    await after_write.drain(timeout_s=60.0)
+    assert after_write.pending() == 0, "verification mirrors still pending"
     await _place(ch, org, "s3", "office_site", _vec((2140, 0.9), (2142, 0.436)), owed=True)
     monkeypatch.setitem(_SCRIPT, "office_site", ("update", 0.98))
     out = await run_pass()
     rows = await _rows(ch, org)
-    assert rows["office_city"]["superseded_by"] == rows["office_site"]["id"], out
+    paris, berlin = rows["office_city"], rows["office_site"]
+    if attest_successor:
+        assert paris["superseded_by"] == berlin["id"], out
+    else:
+        assert paris["status"] == berlin["status"] == "conflicted", out
+        assert paris["superseded_by"] == ""
+        assert berlin["id"] in {str(peer) for peer in paris["conflict_with"]}
 
 
 async def test_an_undo_whose_insert_answer_was_lost_finishes(ch, wired, monkeypatch) -> None:
@@ -3253,14 +3826,16 @@ async def test_memory_statuses_says_which_retirements_still_stand(ch, wired) -> 
         MemoryStatusesInput(org=org, namespace="elsewhere", memory_ids=[loser])
     )
     assert other.rows == [], "another namespace holds none of them"
-    # A delete, then its restore: the row reads deleted, then live again.
+    # Explicit deletion remains deleted when restoration is refused.
     key = {"org": org, "namespace": NS, "agent": "bot", "user_id": USER, "session_id": "s2"}
     await handle_memory_delete(MemoryDeleteInput(**key, memory_key="office_location"))
     assert (await statuses())[winner][0] == "deleted"
-    assert (
+    from server.core.errors import ValidationError
+
+    with pytest.raises(ValidationError) as refused:
         await handle_memory_restore(MemoryRestoreInput(**key, memory_key="office_location"))
-    ).restored
-    assert (await statuses())[winner] == ("active", "")
+    assert refused.value.extra["reason"] == "forgotten"
+    assert (await statuses())[winner][0] == "deleted"
 
 
 async def test_a_retried_undo_finishes_a_restore_that_landed_after_its_503(
@@ -3710,6 +4285,28 @@ async def test_a_pass_stopped_by_the_lease_store_pauses_the_worker(ch, wired, mo
     assert len(llm.calls) > before, "the pause ended: rows are judged again"
 
 
+async def _undelete_after_uncertain_sends_settle(input: Any) -> Any:
+    from server.core import lease_writes, rmt_carry
+    from server.core.ch import write_limit_s
+    from server.core.lease_writes import FenceUnavailableError
+    from server.memory.app import restore
+    from tests.integration._eventually import eventually
+
+    async def retry() -> Any:
+        try:
+            return await restore.handle_memory_restore(input)
+        except FenceUnavailableError:
+            return None
+
+    # Visibility of the canonical row cannot certify that duplicate sends have ended.
+    return await eventually(
+        retry,
+        max_wait=lease_writes.lease_ttl_s(rmt_carry.send_bound_s()) + 2 * write_limit_s(),
+        interval=1.0,
+        description="the uncertain restore's writers to settle",
+    )
+
+
 async def test_an_undelete_whose_insert_answer_was_lost_finishes(ch, wired, monkeypatch) -> None:
     """The undelete's insert lands with its answer lost: the re-read finds it, so the
     search row and the facts come back as on any undelete, and it answers restored."""
@@ -3717,13 +4314,13 @@ async def test_an_undelete_whose_insert_answer_was_lost_finishes(ch, wired, monk
 
     from server.memory.api.models_crud import MemoryDeleteInput, MemoryRestoreInput
     from server.memory.app import restore
-    from server.memory.app.handlers import handle_memory_delete
+    from tests.integration._memory import retire_reversibly
 
     org, _ = wired
     key = {"org": org, "namespace": NS, "agent": "bot", "user_id": USER, "session_id": "s1"}
     await _set(org, "s1", "home2", "Ana lives in Porto", relations=[("ana", "lives_in", "porto")])
     await asyncio.sleep(1.0)
-    await handle_memory_delete(MemoryDeleteInput(**key, memory_key="home2"))
+    await retire_reversibly(MemoryDeleteInput(**key, memory_key="home2"))
     await asyncio.sleep(1.0)
     real = ch.insert
 
@@ -3736,6 +4333,7 @@ async def test_an_undelete_whose_insert_answer_was_lost_finishes(ch, wired, monk
         m.setattr(ch, "insert", lands_then_fails)
         out = await restore.handle_memory_restore(MemoryRestoreInput(**key, memory_key="home2"))
     assert out.restored and out.from_status == "tombstoned"
+    await _undelete_after_uncertain_sends_settle(MemoryRestoreInput(**key, memory_key="home2"))
     search = await ch.query_all(
         "SELECT tombstoned_at FROM loom.memory_embeddings FINAL WHERE org = {o:String}"
         " AND memory_key = 'home2' SETTINGS select_sequential_consistency = 1",
@@ -3839,13 +4437,13 @@ async def test_an_undelete_whose_answer_and_reread_were_lost_finishes_on_retry(
     from server.core.errors import BackendUnavailableError
     from server.memory.api.models_crud import MemoryDeleteInput, MemoryRestoreInput
     from server.memory.app import restore
-    from server.memory.app.handlers import handle_memory_delete
+    from tests.integration._memory import retire_reversibly
 
     org, _ = wired
     key = {"org": org, "namespace": NS, "agent": "bot", "user_id": USER, "session_id": "s1"}
     await _set(org, "s1", "home3", "Ana lives in Braga")
     await asyncio.sleep(1.0)
-    await handle_memory_delete(MemoryDeleteInput(**key, memory_key="home3"))
+    await retire_reversibly(MemoryDeleteInput(**key, memory_key="home3"))
     await asyncio.sleep(1.0)
     real = ch.insert
 
@@ -3863,7 +4461,9 @@ async def test_an_undelete_whose_answer_and_reread_were_lost_finishes_on_retry(
         with pytest.raises(BackendUnavailableError) as lost:
             await restore.handle_memory_restore(MemoryRestoreInput(**key, memory_key="home3"))
         assert lost.value.extra["outcome_unknown"]
-    out = await restore.handle_memory_restore(MemoryRestoreInput(**key, memory_key="home3"))
+    out = await _undelete_after_uncertain_sends_settle(
+        MemoryRestoreInput(**key, memory_key="home3")
+    )
     assert out.restored and out.from_status == "tombstoned"
     search = await ch.query_all(
         "SELECT tombstoned_at FROM loom.memory_embeddings FINAL WHERE org = {o:String}"
@@ -3920,13 +4520,13 @@ async def test_a_high_row_restored_after_a_lost_undelete_answers_not_restored(
     from server.core.errors import BackendUnavailableError
     from server.memory.api.models_crud import MemoryDeleteInput, MemoryRestoreInput
     from server.memory.app import restore
-    from server.memory.app.handlers import handle_memory_delete
+    from tests.integration._memory import retire_reversibly
 
     org, _ = wired
     key = {"org": org, "namespace": NS, "agent": "bot", "user_id": USER, "session_id": "s1"}
     await _set(org, "s1", "vault4", "The vault code is 4417", sensitivity="high")
     await asyncio.sleep(1.0)
-    await handle_memory_delete(MemoryDeleteInput(**key, memory_key="vault4"))
+    await retire_reversibly(MemoryDeleteInput(**key, memory_key="vault4"))
     await asyncio.sleep(1.0)
     real = ch.insert
 

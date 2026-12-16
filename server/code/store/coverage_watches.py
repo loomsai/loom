@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import dataclasses
 import uuid
+from collections.abc import Sequence
 from typing import Any
 
 from server.code.domain.coverage_watch import CoverageWatch
+from server.core import org_registry
 from server.core.repo_base import _CHClient, _default_client
 
 WATCH_COLS = (
@@ -60,15 +62,20 @@ async def fetch_watch(
     return _watch(row) if row else None
 
 
-async def pending_watches(*, limit: int = 5000, ch: _CHClient | None = None) -> list[CoverageWatch]:
-    """Every live watch not yet delivered, org-wide."""
+async def pending_watches(
+    *, limit: int = 5000, refused: Sequence[str], ch: _CHClient | None = None
+) -> list[CoverageWatch]:
+    """Every live watch not yet delivered, org-wide, but the `refused` orgs'
+    (`org_registry.work_refused`)."""
     ch = ch or _default_client()
+    params: dict[str, Any] = {"limit": int(limit)}
+    waiting = org_registry.ch_refused_sql("org", refused, params)
     rows = await ch.query_all(
         f"SELECT {WATCH_COLS} FROM loom.code_coverage_watches FINAL "
-        "WHERE is_deleted = 0 AND delivered_at IS NULL "
+        f"WHERE is_deleted = 0 AND delivered_at IS NULL{waiting} "
         "ORDER BY org, namespace, commit_sha, inbox LIMIT {limit:UInt32} "
         "SETTINGS select_sequential_consistency = 1",
-        params={"limit": int(limit)},
+        params=params,
     )
     return [_watch(r) for r in rows]
 

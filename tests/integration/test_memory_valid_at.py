@@ -2,10 +2,10 @@
 running control plane.
 
 `valid_at` records when a fact became true in the world (distinct from
-`created_at`, which is when Loom recorded the row). The read paths
-(`memory.get` / `memory.get_by_id` / `memory.list` / `memory.search`)
-accept an optional `as_of` kwarg and filter results via
-`coalesce(valid_at, created_at) <= as_of`.
+`created_at`, which is when Loom recorded the row). `memory.list` and
+`memory.search` accept an optional `as_of` kwarg and filter results via
+`coalesce(valid_at, created_at) <= as_of`; `memory.get` and `memory.get_by_id`
+answer an `as_of` from the key's version history, with a verdict.
 
 The `valid_at` column lives on both `loom.memory`
 and `loom.memory_embeddings` (the latter is the WHERE target for
@@ -38,8 +38,8 @@ async def test_set_with_valid_at_roundtrips(agent) -> None:
 
 @pytest.mark.asyncio
 async def test_get_as_of_filters_by_valid_at(agent) -> None:
-    """A row with valid_at=2023-01-01 is visible at as_of=2023-06-01 but
-    not at as_of=2022-06-01."""
+    """A row with valid_at=2023-01-01 is served at as_of=2023-06-01; at
+    as_of=2022-06-01 the answer says nothing was asserted for that date."""
     await agent.memory.set(
         "user_location",
         "NYC",
@@ -47,34 +47,35 @@ async def test_get_as_of_filters_by_valid_at(agent) -> None:
         valid_at=datetime(2023, 1, 1),
     )
     visible = await agent.memory.get("user_location", as_of=datetime(2023, 6, 1))
-    assert visible is not None
+    assert visible["verdict"] == "value" and visible["valid_basis"] == "stated"
     assert visible["value"] == "NYC"
 
     hidden = await agent.memory.get("user_location", as_of=datetime(2022, 6, 1))
-    assert hidden is None
+    assert hidden["found"] is False and hidden["verdict"] == "no_recorded_assertion"
+    assert hidden["coverage"]["clock"] == "world"
 
 
 @pytest.mark.asyncio
 async def test_get_as_of_null_valid_at_falls_through_to_created_at(agent) -> None:
-    """A row with valid_at=NULL is included when as_of >= created_at and
-    excluded when as_of < created_at — the coalesce branch."""
+    """A row with no stated date holds from its first write: served when
+    as_of >= created_at, and not asserted before it."""
     # Caller doesn't pass valid_at — row writes NULL.
     await agent.memory.set("dialect", "ClickHouse SQL", memory_type="semantic")
 
     # as_of in the future → row is in window
     visible = await agent.memory.get("dialect", as_of=datetime(2100, 1, 1))
-    assert visible is not None
+    assert visible["verdict"] == "value" and visible["valid_basis"] == "first_write"
     assert visible["value"] == "ClickHouse SQL"
 
-    # as_of in the past (long before the row was written) → row hidden
+    # as_of in the past (long before the row was written) → nothing asserted
     hidden = await agent.memory.get("dialect", as_of=datetime(2000, 1, 1))
-    assert hidden is None
+    assert hidden["found"] is False and hidden["verdict"] == "no_recorded_assertion"
 
 
 @pytest.mark.asyncio
 async def test_list_as_of_excludes_future_rows(agent, ch_client) -> None:
-    """memory.list(as_of=X) returns only rows whose
-    coalesce(valid_at, created_at) <= X."""
+    """memory.list(as_of=X) lists the keys whose content held on X: a key whose stated
+    `valid_at` is later is not listed."""
     await agent.memory.set(
         "fact_old",
         "true in 2020",
@@ -158,12 +159,12 @@ async def test_get_by_id_honors_as_of(agent) -> None:
 
     # Visible at as_of=2024-06
     row = await agent.memory.get_by_id(mid, as_of=datetime(2024, 6, 1))
-    assert row is not None
+    assert row["verdict"] == "value"
     assert row["valid_at"] == datetime(2024, 4, 1).isoformat()
 
-    # Hidden at as_of=2024-01 (before the fact became true)
+    # Not asserted at as_of=2024-01 (before the fact became true)
     row2 = await agent.memory.get_by_id(mid, as_of=datetime(2024, 1, 1))
-    assert row2 is None
+    assert row2["found"] is False and row2["verdict"] == "no_recorded_assertion"
 
 
 @pytest.mark.asyncio

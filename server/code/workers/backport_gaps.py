@@ -5,15 +5,17 @@ run `code.backport_gap` with `exact` and `history` in-process and write one
 row per release branch into loom.code_backport_gaps, so `code.backport_gaps`
 answers "which fixes does 26.6 still owe" from loom's own table.
 
-Paced under the QA budgets: one fix per `pace_s` (three tracker reads each, all
+Paced under the QA budgets: one fix per `pace_s` (its tracker reads all go
 through the source layer — predicate, budget, breaker, cache), at most
-`prs_per_pass` fixes a night, never computed first and then the stalest,
-and a fix whose every branch row is settled (covered / not_affected exact)
-is skipped until its window closes. The leg stops cleanly at `budget_s`
-and says where; a QA miss on one fix writes nothing for it (a night of
-`unknown` rows would overwrite a day of verdicts) and the next fix runs.
-Rows are inserted in batches, never one fix at a time. Restricted trunks
-are skipped: the table would hold the private record's titles.
+`prs_per_pass` fixes a trunk per pass, never computed first and then the
+stalest, and a fix whose every branch row is settled (covered / not_affected
+exact) is skipped until its window closes. The leg stops cleanly at
+`budget_s` and says where; a QA miss on one fix, or a read its answer fell
+back on, writes nothing for it (a night of `unknown` rows would overwrite a
+day of verdicts) and the next fix runs. A read that made only notes
+`backport.BRANCH_NOTES` lists does not count. Rows are inserted in batches,
+never one fix at a time. Restricted trunks are skipped: the table would hold
+the private record's titles.
 """
 
 from __future__ import annotations
@@ -27,7 +29,9 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from server.code.store.backport_gaps import FixStamp, GapRow, build_gap_row
+from server.core import org_registry
 from server.core.datetimes import naive_utc_now_seconds as _now
+from server.observability import degradations
 from server.settings import settings
 from server.workers.pass_context import note_failure
 from server.workers.status import log_pass_errors, record_pass
@@ -39,6 +43,10 @@ VERSION_LABEL_RE = re.compile(r"^v(\d{2}\.\d{1,2})-must-backport")
 INSERT_EVERY = 50  # fixes per insert batch (never one-row parts)
 CONSUMER = "worker.code_backport_gaps"
 SETTLED = frozenset({"covered", "not_affected"})
+
+
+class FellBack(RuntimeError):
+    """A fix's composed read served a smaller answer (its notes are the message)."""
 
 
 @dataclass
@@ -121,7 +129,9 @@ async def _run(
     runner: Any = None,
 ) -> None:
     from server.code.app.backport import run_backport_gap
+    from server.code.app.index import shards
     from server.code.app.index.bootstrap import awaits_first_index
+    from server.code.domain.index.repos import derived_once
     from server.code.store.backport_gaps import CodeBackportGapsRepo
     from server.code.store.index import CodeRepo
 
@@ -129,26 +139,32 @@ async def _run(
     repo = repo or CodeBackportGapsRepo()
     code_repo = code_repo or CodeRepo()
     run = runner or run_backport_gap
-    for cfg, sibs in trunks():
-        try:
-            if await awaits_first_index(cfg, code_repo):
-                continue
-            await refresh_namespace(
-                cfg,
-                sibs,
-                repo,
-                code_repo,
-                result=result,
-                now=now or _now(),
-                runner=run,
-                source_factory=source_factory,
-                started=started,
-            )
-            result.namespaces += 1
-        except Exception as e:
-            result.errors.append(f"{cfg.namespace}: {type(e).__name__}: {e}")
-            note_failure(e, f"code_backport_gaps:{cfg.namespace}")
-            logger.exception("code_backport_gaps: namespace %s failed", cfg.namespace)
+    # each trunk is asked for its tracker, each fix for its release branches
+    refused = await org_registry.work_refused()
+    with derived_once():
+        # A workers pod in Postgres mode reports the trunks its shard owns: it holds their
+        # mirrors, which the history leg reads.
+        owned = await shards.owned(trunks(), key=lambda t: shards.mirror_key(t[0]))
+        for cfg, sibs in org_registry.taken(owned, refused, lambda t: t[0].org):
+            try:
+                if await awaits_first_index(cfg, code_repo):
+                    continue
+                await refresh_namespace(
+                    cfg,
+                    sibs,
+                    repo,
+                    code_repo,
+                    result=result,
+                    now=now or _now(),
+                    runner=run,
+                    source_factory=source_factory,
+                    started=started,
+                )
+                result.namespaces += 1
+            except Exception as e:
+                result.errors.append(f"{cfg.namespace}: {type(e).__name__}: {e}")
+                note_failure(e, f"code_backport_gaps:{cfg.namespace}")
+                logger.exception("code_backport_gaps: namespace %s failed", cfg.namespace)
     result.wall_ms = int((time.monotonic() - started) * 1000)
 
 
@@ -240,22 +256,12 @@ async def collect_fixes(
     return fixes
 
 
-async def compute_fix(
-    cfg: Any,
-    pr: int,
-    fix: dict[str, Any],
-    *,
-    runner: Any,
-    result: BackportGapsResult,
-    stamp: datetime,
-    version: int,
-) -> list[GapRow]:
-    """One fix's composed read → its table rows; [] when the fix could not be
-    read or its tracker record did not answer (a night of unknowns must not
-    overwrite verdicts), counted on the result either way."""
-    from server.code.app.backport import BackportGapRequest
+async def _read_fix(cfg: Any, pr: int, runner: Any) -> tuple[Any, list[str]]:
+    """The fix's composed read, and the notes it made apart from the pass's, except those
+    `BRANCH_NOTES` lists."""
+    from server.code.app.backport import BRANCH_NOTES, BackportGapRequest
 
-    try:
+    with degradations.scoped():
         out = await runner(
             BackportGapRequest(
                 org=cfg.org,
@@ -267,13 +273,47 @@ async def compute_fix(
                 trace=False,
             )
         )
+        noted = degradations.current()
+    return out, [n for n in noted if n.split(" (", 1)[0] not in BRANCH_NOTES]
+
+
+async def compute_fix(
+    cfg: Any,
+    pr: int,
+    fix: dict[str, Any],
+    *,
+    runner: Any,
+    result: BackportGapsResult,
+    stamp: datetime,
+    version: int,
+    deadline: float | None = None,
+) -> list[GapRow]:
+    """One fix's composed read → its table rows; [] when the fix could not be
+    read, its tracker record did not answer, or a read it fell back on left a
+    smaller answer (a night of unknowns must not overwrite verdicts), counted on
+    the result either way. A note `BRANCH_NOTES` lists does not count: the
+    fix's rows are written as the read left them. A read that fell back is
+    retried once while the pass is before `deadline` (on the monotonic clock;
+    None: no bound); one that still falls back is a failure of the pass
+    (`note_failure`), so a fix that falls back every night builds the worker's
+    failure streak."""
+    try:
+        out, noted = await _read_fix(cfg, pr, runner)
+        if noted and (deadline is None or time.monotonic() < deadline):
+            logger.info("code_backport_gaps: #%s fell back (%s), read again", pr, "; ".join(noted))
+            out, noted = await _read_fix(cfg, pr, runner)
     except Exception as e:  # noqa: BLE001 — one fix must not end the pass
         result.fixes_unavailable += 1
         note_failure(e, f"code_backport_gaps:#{pr}")
         logger.info("code_backport_gaps: #%s failed: %s", pr, e)
         return []
-    if bool(getattr(out, "tracker_unavailable", False)) or "tracker_unbound" in list(
-        out.causes or []
+    if noted:
+        logger.info("code_backport_gaps: #%s not written, it fell back: %s", pr, "; ".join(noted))
+        note_failure(FellBack("; ".join(noted)), f"code_backport_gaps:#{pr}")
+    if (
+        noted
+        or bool(getattr(out, "tracker_unavailable", False))
+        or "tracker_unbound" in list(out.causes or [])
     ):
         result.fixes_unavailable += 1
         return []
@@ -334,6 +374,7 @@ async def refresh_namespace(
                 result=result,
                 stamp=stamp,
                 version=version,
+                deadline=started + budget,
             )
         )
         if len(batch) >= INSERT_EVERY * max(1, len(sibs)):

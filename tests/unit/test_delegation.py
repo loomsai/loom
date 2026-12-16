@@ -138,6 +138,34 @@ async def _child(parent: AuthInfo, requested: dict[str, str | None], **kw: Any) 
     return verify_token(d.mint(kw.pop("subject", "sa:bot")))
 
 
+@pytest.mark.asyncio
+async def test_a_child_token_does_not_inherit_capture_origin(world) -> None:
+    admin = _login()
+    approved = await delegate(
+        admin,
+        org=ORG,
+        requested={"a": "writer"},
+        scoped=True,
+        ttl_seconds=3600,
+        is_service_account=True,
+    )
+    parent = verify_token(approved.mint("sa:capture", capture_origin="claude-code"))
+    assert parent.capture_origin == "claude-code"
+    child_claims = await delegate(
+        parent,
+        org=ORG,
+        requested={"a": "writer"},
+        scoped=False,
+        ttl_seconds=None,
+        is_service_account=True,
+    )
+    child = verify_token(child_claims.mint("sa:child"))
+    assert child.capture_origin == ""
+    assert child.roles == (Role.WRITER,)
+    assert child.parents == (*parent.parents, parent.token_id)
+    assert await _reaches(child, "a", Role.WRITER)
+
+
 async def _reaches(token: AuthInfo, ns: str, role: Role = Role.VIEWER, org: str = ORG) -> bool:
     try:
         await authz.check_authorized(token, role, org, ns)
@@ -495,7 +523,7 @@ async def test_creator_account_active(
     ch = _AccountCH(row, fail)
     monkeypatch.setattr("server.core.ch.get_client", lambda: ch)
     monkeypatch.setattr("server.auth.aliases.subject_aliases", _no_aliases)
-    monkeypatch.setattr(delegation, "_account_active", {})
+    delegation._account_active.clear()
     assert await delegation.creator_account_active(ORG, "alice") is active
     assert await delegation.creator_account_active(ORG, "alice") is active
     assert await delegation.creator_best_grant(ORG, "alice") == best
@@ -588,14 +616,14 @@ async def test_a_claim_release_disables_the_creator(monkeypatch: pytest.MonkeyPa
     )
     monkeypatch.setattr("server.core.ch.get_client", lambda: ch)
     monkeypatch.setattr("server.auth.aliases.subject_aliases", _no_aliases)
-    monkeypatch.setattr(delegation, "_account_active", {})
+    delegation._account_active.clear()
     assert await delegation.creator_account_active(ORG, "alice") is True
     await release_claim(org=ORG, namespace="a", reason="", actor_subject="op", ch=ch)
     released = ch.namespaces[(ORG, "a")]
     assert released["owner_email"] == ""
     # The handle-to-email binding the claim cap reads is kept, for that cap alone.
     assert released["released_aliases"] == ["a@x", "alice"]
-    monkeypatch.setattr(delegation, "_account_active", {})
+    delegation._account_active.clear()
     assert await delegation.creator_account_active(ORG, "alice") is False
 
 
@@ -611,7 +639,7 @@ async def test_an_owner_stored_under_the_email_alias_is_the_same_account(
 
     monkeypatch.setattr("server.core.ch.get_client", lambda: ch)
     monkeypatch.setattr("server.auth.aliases.subject_aliases", aliases)
-    monkeypatch.setattr(delegation, "_account_active", {})
+    delegation._account_active.clear()
     assert await delegation.creator_account_active(ORG, "alice") is False  # deactivated
 
 
@@ -620,11 +648,53 @@ async def test_the_account_cache_is_bounded(monkeypatch: pytest.MonkeyPatch) -> 
     ch = _AccountCH({})
     monkeypatch.setattr("server.core.ch.get_client", lambda: ch)
     monkeypatch.setattr("server.auth.aliases.subject_aliases", _no_aliases)
-    monkeypatch.setattr(delegation, "_account_active", {})
-    monkeypatch.setattr(delegation, "_ACCOUNT_CACHE_MAX", 3)
+    monkeypatch.setattr(delegation._account_active, "_maxsize", 3)
     for i in range(10):
         await delegation.creator_account_active(ORG, f"c{i}")
     assert len(delegation._account_active) <= 3
+
+
+@pytest.mark.asyncio
+async def test_past_its_cap_the_least_recent_account_reads_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ch = _AccountCH({})
+    monkeypatch.setattr("server.core.ch.get_client", lambda: ch)
+    monkeypatch.setattr("server.auth.aliases.subject_aliases", _no_aliases)
+    monkeypatch.setattr(delegation._account_active, "_maxsize", 2)
+    for creator in ("a", "b", "a", "c"):
+        await delegation.creator_account_active(ORG, creator)
+    assert ch.reads == 3  # the second check of a is a hit
+    await delegation.creator_account_active(ORG, "a")
+    await delegation.creator_account_active(ORG, "c")
+    assert ch.reads == 3
+    await delegation.creator_account_active(ORG, "b")
+    assert ch.reads == 4
+
+
+@pytest.mark.asyncio
+async def test_an_account_read_is_kept_its_ttl_from_its_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server.settings import settings
+
+    now = [1000.0]
+
+    class _Slow(_AccountCH):
+        async def query_one(self, sql: str, params: Any = None) -> dict[str, int] | None:
+            now[0] += 10.0
+            return await super().query_one(sql, params)
+
+    ch = _Slow({})
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(settings, "jwt_revocation_cache_ttl_seconds", 30.0)
+    monkeypatch.setattr("server.core.ch.get_client", lambda: ch)
+    monkeypatch.setattr("server.auth.aliases.subject_aliases", _no_aliases)
+    await delegation.creator_account_active(ORG, "a")
+    now[0] += 19.9
+    assert (ORG, "a") in delegation._account_active
+    now[0] += 0.2
+    assert (ORG, "a") not in delegation._account_active
 
 
 @pytest.mark.asyncio
@@ -864,6 +934,19 @@ async def test_read_scope_and_write_namespaces_are_inherited(world) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_flat_child_writes_only_inside_its_own_namespaces(world) -> None:
+    """A child inherits its parent's write claim whole; its own namespaces still bound
+    where it writes."""
+    parent = _login(namespaces=("a", "b"), write_namespaces=("a", "b"))
+    child = await _child(parent, {"a": None})
+    assert child.namespaces == ("a",) and child.write_namespaces == ("a", "b")
+    # A token it mints is held there too: a per-namespace writer on b is refused.
+    assert "b" in await _refused(child, {"b": "writer"}, scoped=True)
+    assert await _reaches(child, "a", Role.WRITER)
+    assert not await _reaches(child, "b", Role.WRITER)
+
+
+@pytest.mark.asyncio
 async def test_a_scoped_child_cannot_write_outside_the_parents_write_claim(world) -> None:
     """Reads a and b, writes only a: a scoped writer child for b is refused at
     mint, one naming no role on b is minted viewer there, and one that carries
@@ -877,6 +960,13 @@ async def test_a_scoped_child_cannot_write_outside_the_parents_write_claim(world
     assert child.ns_roles == (("a", "writer"), ("b", "viewer")), child.ns_roles
     assert child.write_namespaces == ("a",)
     assert await _reaches(child, "b") and not await _reaches(child, "b", Role.WRITER)
+    # From a primary token with a write claim (only `mint_token(write_namespaces=…)` makes
+    # one) the child takes the person's grant on b; the claim it inherits refuses its writes.
+    signed_in = await _child(
+        _login(namespaces=("a", "b"), write_namespaces=("a",)), {"b": "writer"}, scoped=True
+    )
+    assert signed_in.ns_roles == (("b", "writer"),) and signed_in.write_namespaces == ("a",)
+    assert await _reaches(signed_in, "b") and not await _reaches(signed_in, "b", Role.WRITER)
     minted = _login(
         roles=(),
         ns_roles=(("a", "writer"), ("b", "writer")),

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Badge } from "@clickhouse/click-ui/Badge";
 import { displayAgent } from "../lib/format";
-import { useClamped } from "./ui/TextClamp";
+import { useClamped } from "./ui/useClamped";
 import { inRowOrControl } from "./ui/TipTarget";
 import { Tip } from "./ui/Tooltip";
 

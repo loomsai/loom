@@ -17,8 +17,8 @@ sys.path.insert(0, str(ROOT))
 
 async def _admin_post(mint, agent, control_plane_url: str, op: str, body: dict) -> dict:
     """POST `op` with an admin token for the agent's org (`mint` is the
-    `mint_test_token` fixture): namespace settings and conversation.delete need one,
-    and the `agent` fixture is writer-scoped on purpose."""
+    `mint_test_token` fixture): namespace settings need one, and the `agent` fixture
+    is writer-scoped on purpose."""
 
     tok = mint(org=agent.org, roles=["admin"], subject="test-suite-admin")
     async with httpx.AsyncClient(base_url=control_plane_url, timeout=30.0) as c:
@@ -89,9 +89,9 @@ async def test_append_then_list_chronological(agent) -> None:
 async def test_search_semantic_returns_relevant(agent) -> None:
     """search() ranks semantically-similar rows above unrelated ones.
 
-    Search is cosineDistance over OpenAI embeddings, not literal substring,
-    so a question about "preferences" can match a statement of one, and
-    an unrelated chitchat row stays out of the top hits.
+    Search fuses the turns' words with cosine similarity over their embeddings,
+    so a question about "preferences" can match a statement of one, and an
+    unrelated chitchat row stays out of the top hits.
     """
     tid = f"thr-{uuid.uuid4().hex[:6]}"
     await agent.conversations.append(
@@ -119,7 +119,7 @@ async def test_search_filters_by_role(agent) -> None:
     await agent.conversations.append(tid, uuid.uuid4().hex, "assistant", "marker xyz")
 
     only_user = await agent.conversations.search("marker", role="user", top_k=10)
-    roles = {h["role"] for h in only_user["hits"]}
+    roles = {h["said"] for h in only_user["hits"]}
     assert roles == {"user"}
 
 
@@ -207,7 +207,8 @@ async def test_thread_scope_isolation(agent) -> None:
 @pytest.mark.asyncio
 async def test_a_compacted_turn_leaves_search(agent, ch_client) -> None:
     """conversation.compact tombstones the summarised turns' embeddings with the turns,
-    so search returns only what conversation.list still shows."""
+    so search returns only what conversation.list still shows. The summary is embedded
+    but, as a system turn, is not a hit: search serves what the user and assistant said."""
     tid = f"thr-{uuid.uuid4().hex[:6]}"
     nonce = uuid.uuid4().hex[:10]
     old = [uuid.uuid4().hex for _ in range(4)]
@@ -230,8 +231,7 @@ async def test_a_compacted_turn_leaves_search(agent, ch_client) -> None:
     hit_ids = {h["msg_id"] for h in after["hits"]}
     assert not hit_ids & set(old), after["hits"]
     assert hit_ids <= listed
-    # The summary is embedded: the compacted content is still found through it.
-    assert out["summary_msg_id"] in hit_ids, after["hits"]
+    assert out["summary_msg_id"] not in hit_ids, after["hits"]
     [summary] = [r for r in rows if r["msg_id"] == out["summary_msg_id"]]
     stored = ch_client.query(
         "SELECT agent, thread_id, role, content_excerpt, embedding_dim > 0, tombstoned_at, "
@@ -312,81 +312,95 @@ async def test_a_turn_another_agent_logged_survives_compaction(agent) -> None:
     assert shared in {h["msg_id"] for h in theirs["hits"]}, theirs["hits"]
 
 
+async def _log_under_two_agents(agent, tid: str, mid: str, mine: str, peers: str) -> None:
+    """`agent` logs `mine`, then its peer logs `peers` under the same ids, so the
+    peer's copy is the embedding row FINAL keeps."""
+    for agent_id, content in ((None, mine), (f"{agent.agent}-peer", peers)):
+        await agent.call(
+            "conversation.append",
+            {"thread_id": tid, "msg_id": mid, "role": "user", "content": content},
+            user_id="u-1",
+            agent_id=agent_id,
+            idempotency_key=uuid.uuid4().hex,
+        )
+
+
+def _save_body(tid: str, mid: str, content: str) -> dict[str, str]:
+    return {
+        "conversation_id": tid,
+        "message_id": mid,
+        "role": "user",
+        "content": content,
+        "user_id": "u-1",
+    }
+
+
 @pytest.mark.asyncio
-async def test_a_deleted_thread_leaves_search_but_another_agents_turn_stays(
-    agent, control_plane_url: str, ch_client, mint_test_token
+@pytest.mark.parametrize("short_peer_row", [False, True], ids=["as-written", "earlier-build"])
+async def test_saving_a_turn_another_agent_also_logged_indexes_it(
+    agent, ch_client, short_peer_row: bool
 ) -> None:
-    """conversation.delete tombstones the embeddings of every turn the agent logged in
-    the thread, one compacted earlier included, and keeps the row of a turn another
-    agent still holds."""
+    """Two agents that logged the identical turn share its embedding row. When the
+    peer's copy holds that row, as this build writes it or with the shorter excerpt
+    an earlier build wrote, saving the first agent's copy indexes it instead of
+    refusing with EMBEDDING_KEY_CONFLICT."""
     tid = f"thr-{uuid.uuid4().hex[:6]}"
-    nonce = uuid.uuid4().hex[:10]
-    ids = [uuid.uuid4().hex for _ in range(4)]
-    compacted, shared = ids[0], ids[1]
-    # The peer logs the shared turn first, so this agent's copy is the row FINAL keeps.
-    await agent.call(
-        "conversation.append",
-        {"thread_id": tid, "msg_id": shared, "role": "user", "content": f"ibex {nonce} 1"},
-        agent_id=f"{agent.agent}-peer",
+    mid = uuid.uuid4().hex
+    content = f"tapir handoff {uuid.uuid4().hex[:10]} " + "and the long tail " * 30
+    await _log_under_two_agents(agent, tid, mid, content, content)
+    if short_peer_row:
+        ch_client.command(
+            "ALTER TABLE loom.conversation_embeddings "
+            "UPDATE content_excerpt = substringUTF8(content_excerpt, 1, 240) "
+            "WHERE org = {org:String} AND namespace = {ns:String} AND thread_id = {tid:String} "
+            "AND msg_id = {mid:String} AND agent = {peer:String} SETTINGS mutations_sync = 2",
+            parameters={
+                "org": agent.org,
+                "ns": agent.namespace,
+                "tid": tid,
+                "mid": mid,
+                "peer": f"{agent.agent}-peer",
+            },
+        )
+
+    out = await agent.call(
+        "conversation.save_message",
+        _save_body(tid, mid, content),
         idempotency_key=uuid.uuid4().hex,
     )
-    for i, mid in enumerate(ids):
-        role = "user" if i % 2 == 0 else "assistant"
-        await agent.conversations.append(tid, mid, role, f"ibex {nonce} {i}")
-    # A turn tombstoned while its embedding stays live.
-    ch_client.command(
-        "ALTER TABLE loom.conversations UPDATE tombstoned_at = now() "
-        "WHERE org = {org:String} AND namespace = {ns:String} AND thread_id = {tid:String} "
-        "AND msg_id = {mid:String} SETTINGS mutations_sync = 2",
-        parameters={"org": agent.org, "ns": agent.namespace, "tid": tid, "mid": compacted},
+    assert out["indexed"] is True, out
+    saved = await agent.call(
+        "conversation.search_saved_messages", {"query": content[:60], "user_id": "u-1"}
     )
+    assert mid in {h["message_id"] for h in saved["hits"]}, saved["hits"]
 
-    out = await _admin_post(
-        mint_test_token,
-        agent,
-        control_plane_url,
-        "conversation.delete",
-        {
-            "org": agent.org,
-            "namespace": agent.namespace,
-            "agent": agent.agent,
-            "thread_id": tid,
-            "confirm_thread_id": tid,
-        },
-    )
-    assert out["rows_affected"]["loom.conversations"] == 4
-    assert out["rows_affected"]["loom.conversation_embeddings"] == 3  # all but the shared
-    # Every row this delete tombstoned carries the time it answered with.
-    stamped = ch_client.query(
-        "SELECT DISTINCT toDateTime(tombstoned_at) FROM loom.conversation_embeddings FINAL "
-        "WHERE org = {org:String} AND namespace = {ns:String} AND thread_id = {tid:String} "
-        "AND msg_id IN {ids:Array(String)} "
-        "UNION DISTINCT SELECT DISTINCT toDateTime(tombstoned_at) FROM loom.conversations "
-        "WHERE org = {org:String} AND namespace = {ns:String} AND thread_id = {tid:String} "
-        "AND agent = {agent:String} AND msg_id != {compacted:String}",
-        parameters={
-            "org": agent.org,
-            "ns": agent.namespace,
-            "tid": tid,
-            "agent": agent.agent,
-            "ids": [i for i in ids if i not in (shared, compacted)],
-            "compacted": compacted,
-        },
-    ).result_rows
-    when = datetime.fromisoformat(out["tombstoned_at"].replace("Z", "+00:00"))
-    assert [r[0].replace(tzinfo=None) for r in stamped] == [
-        when.replace(tzinfo=None, microsecond=0)
-    ]
 
-    hits = await agent.conversations.search(f"ibex {nonce}", thread_id=tid, agent_id="*")
-    assert {h["msg_id"] for h in hits["hits"]} == {shared}, hits["hits"]
-    # The shared row passed to the peer: this agent's own search drops it.
-    mine = await agent.conversations.search(f"ibex {nonce}", thread_id=tid)
-    assert mine["hits"] == [], mine["hits"]
-    theirs = await agent.conversations.search(
-        f"ibex {nonce}", thread_id=tid, agent_id=f"{agent.agent}-peer"
-    )
-    assert {h["msg_id"] for h in theirs["hits"]} == {shared}, theirs["hits"]
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared_prefix", [0, 240, 2048], ids=["distinct", "240", "2048"])
+async def test_saving_a_turn_whose_key_another_agent_indexes_differently_conflicts(
+    agent, shared_prefix: int
+) -> None:
+    """A msg_id is unique per agent only. When a peer's different turn holds the
+    shared embedding row, saving this agent's turn refuses with 409 rather than
+    replace the peer's vector, also when the two turns share the first 240 or
+    2,048 characters, the cuts an embedding row's excerpt holds."""
+    from loom.errors import LoomError
+
+    tid = f"thr-{uuid.uuid4().hex[:6]}"
+    mid = uuid.uuid4().hex
+    nonce = uuid.uuid4().hex[:10]
+    head = (f"tapir {nonce} " + "shared opening words " * 120)[:shared_prefix]
+    mine = f"{head}tapir mine {nonce}"
+    await _log_under_two_agents(agent, tid, mid, mine, f"{head}tapir peer {nonce}")
+
+    with pytest.raises(LoomError) as e:
+        await agent.call(
+            "conversation.save_message",
+            _save_body(tid, mid, mine),
+            idempotency_key=uuid.uuid4().hex,
+        )
+    assert e.value.status == 409, e.value.detail
+    assert e.value.detail.get("code") == "EMBEDDING_KEY_CONFLICT", e.value.detail
 
 
 @pytest.mark.asyncio
@@ -394,7 +408,7 @@ async def test_the_embedding_row_keeps_the_embedded_text_and_a_hit_shows_its_sta
     agent, ch_client
 ) -> None:
     """A long turn's embedding row keeps the 2,048 characters its vector was built
-    from, which a re-embed reads; a search hit shows the first 240."""
+    from, which a re-embed reads; a search hit shows 200 characters around the match."""
     tid = f"thr-{uuid.uuid4().hex[:6]}"
     nonce = uuid.uuid4().hex[:10]
     content = f"gazelle {nonce} " * 200  # about 3,800 characters, all on topic
@@ -434,247 +448,7 @@ async def test_the_embedding_row_keeps_the_embedded_text_and_a_hit_shows_its_sta
 
     hits = await agent.conversations.search(f"gazelle {nonce}", thread_id=tid)
     [hit] = [h for h in hits["hits"] if h["msg_id"] == mid]
-    assert hit["content_excerpt"] == content[:240]
-
-
-@pytest.mark.asyncio
-async def test_a_turn_another_agent_relogged_after_compaction_is_not_counted_on_delete(
-    agent, control_plane_url: str, ch_client, mint_test_token
-) -> None:
-    """This agent's copy of a turn was compacted (message and embedding tombstoned);
-    a peer then logs the turn again, a newer live row before any merge. Deleting the
-    thread keeps that row and counts only the agent's turns whose embedding is
-    tombstoned, not the peer's live row."""
-    tid = f"thr-{uuid.uuid4().hex[:6]}"
-    nonce = uuid.uuid4().hex[:10]
-    shared, own = uuid.uuid4().hex, uuid.uuid4().hex
-    await agent.conversations.append(tid, shared, "user", f"tapir {nonce} 0")
-    await agent.conversations.append(tid, own, "assistant", f"tapir {nonce} 1")
-    for table in ("loom.conversations", "loom.conversation_embeddings"):
-        ch_client.command(
-            f"ALTER TABLE {table} UPDATE tombstoned_at = now() "
-            "WHERE org = {org:String} AND namespace = {ns:String} AND thread_id = {tid:String} "
-            "AND msg_id = {mid:String} SETTINGS mutations_sync = 2",
-            parameters={"org": agent.org, "ns": agent.namespace, "tid": tid, "mid": shared},
-        )
-    await agent.call(
-        "conversation.append",
-        {"thread_id": tid, "msg_id": shared, "role": "user", "content": f"tapir {nonce} 0"},
-        agent_id=f"{agent.agent}-peer",
-        idempotency_key=uuid.uuid4().hex,
-    )
-
-    out = await _admin_post(
-        mint_test_token,
-        agent,
-        control_plane_url,
-        "conversation.delete",
-        {
-            "org": agent.org,
-            "namespace": agent.namespace,
-            "agent": agent.agent,
-            "thread_id": tid,
-            "confirm_thread_id": tid,
-        },
-    )
-    assert out["rows_affected"]["loom.conversation_embeddings"] == 1  # `own` only
-
-    hits = await agent.conversations.search(f"tapir {nonce}", thread_id=tid, agent_id="*")
-    assert {h["msg_id"] for h in hits["hits"]} == {shared}, hits["hits"]
-
-
-@pytest.mark.asyncio
-async def test_a_deleted_thread_takes_an_embedding_no_message_backs(
-    agent, control_plane_url: str, ch_client, mint_test_token
-) -> None:
-    """A turn whose message row is gone (the conversation retention TTL expires message
-    rows only) leaves its embedding row; deleting the thread tombstones it too."""
-    tid = f"thr-{uuid.uuid4().hex[:6]}"
-    nonce = uuid.uuid4().hex[:10]
-    orphan = uuid.uuid4().hex
-    await agent.conversations.append(tid, uuid.uuid4().hex, "user", f"quokka {nonce} 0")
-    await agent.conversations.append(tid, orphan, "assistant", f"quokka {nonce} 1")
-    ch_client.command(
-        "ALTER TABLE loom.conversations DELETE "
-        "WHERE org = {org:String} AND namespace = {ns:String} AND thread_id = {tid:String} "
-        "AND msg_id = {mid:String} SETTINGS mutations_sync = 2",
-        parameters={"org": agent.org, "ns": agent.namespace, "tid": tid, "mid": orphan},
-    )
-
-    out = await _admin_post(
-        mint_test_token,
-        agent,
-        control_plane_url,
-        "conversation.delete",
-        {
-            "org": agent.org,
-            "namespace": agent.namespace,
-            "agent": agent.agent,
-            "thread_id": tid,
-            "confirm_thread_id": tid,
-        },
-    )
-    assert out["rows_affected"]["loom.conversation_embeddings"] == 2
-
-    hits = await agent.conversations.search(f"quokka {nonce}", thread_id=tid, agent_id="*")
-    assert hits["hits"] == [], hits["hits"]
-
-
-@pytest.mark.asyncio
-async def test_a_delete_counts_a_turn_once_however_many_models_embed_it(
-    agent, control_plane_url: str, ch_client, mint_test_token
-) -> None:
-    """A re-embed to a new model leaves a turn with one row per model until the old
-    rows are dropped: a delete tombstones every model's row and counts the turn once."""
-    tid = f"thr-{uuid.uuid4().hex[:6]}"
-    nonce = uuid.uuid4().hex[:10]
-    mids = [uuid.uuid4().hex for _ in range(2)]
-    for i, mid in enumerate(mids):
-        await agent.conversations.append(tid, mid, "user", f"okapi {nonce} {i}")
-    ch_client.command(
-        "INSERT INTO loom.conversation_embeddings "
-        "SELECT * REPLACE ('next-model' AS embedding_model) "
-        "FROM loom.conversation_embeddings FINAL "
-        "WHERE org = {org:String} AND namespace = {ns:String} AND thread_id = {tid:String}",
-        parameters={"org": agent.org, "ns": agent.namespace, "tid": tid},
-    )
-    copies = ch_client.query(
-        "SELECT count() FROM loom.conversation_embeddings FINAL "
-        "WHERE org = {org:String} AND namespace = {ns:String} AND thread_id = {tid:String} "
-        "AND embedding_model = 'next-model'",
-        parameters={"org": agent.org, "ns": agent.namespace, "tid": tid},
-    ).result_rows[0][0]
-    assert copies == 2  # the setup wrote the second model's rows
-
-    out = await _admin_post(
-        mint_test_token,
-        agent,
-        control_plane_url,
-        "conversation.delete",
-        {
-            "org": agent.org,
-            "namespace": agent.namespace,
-            "agent": agent.agent,
-            "thread_id": tid,
-            "confirm_thread_id": tid,
-        },
-    )
-    assert out["rows_affected"]["loom.conversation_embeddings"] == 2
-
-    live = ch_client.query(
-        "SELECT count() FROM loom.conversation_embeddings FINAL "
-        "WHERE org = {org:String} AND namespace = {ns:String} AND thread_id = {tid:String} "
-        "AND tombstoned_at IS NULL",
-        parameters={"org": agent.org, "ns": agent.namespace, "tid": tid},
-    ).result_rows[0][0]
-    assert live == 0
-
-
-@pytest.mark.asyncio
-async def test_a_deleted_turn_leaves_search_when_a_peer_reused_its_msg_id(
-    agent, control_plane_url: str, ch_client, mint_test_token
-) -> None:
-    """A msg_id is unique per agent only: a peer's different turn under the same id
-    shares the embedding row, which holds this agent's text when it wrote last. The
-    peer's live turn does not keep that text searchable after this agent's delete."""
-    tid = f"thr-{uuid.uuid4().hex[:6]}"
-    nonce = uuid.uuid4().hex[:10]
-    mid = "1"  # a client numbering its own turns
-    await agent.call(
-        "conversation.append",
-        {"thread_id": tid, "msg_id": mid, "role": "user", "content": f"heron peer {nonce}"},
-        agent_id=f"{agent.agent}-peer",
-        idempotency_key=uuid.uuid4().hex,
-    )
-    # Its own key too: the SDK derives one from the msg_id, here a fixed "1".
-    await agent.call(
-        "conversation.append",
-        {"thread_id": tid, "msg_id": mid, "role": "user", "content": f"walrus mine {nonce}"},
-        idempotency_key=uuid.uuid4().hex,
-    )
-    # The shared row holds this agent's text, live, before the delete.
-    row = (
-        "SELECT content_excerpt, tombstoned_at IS NULL FROM loom.conversation_embeddings "
-        "FINAL WHERE org = {org:String} AND namespace = {ns:String} "
-        "AND thread_id = {tid:String} AND msg_id = {mid:String}"
-    )
-    params = {"org": agent.org, "ns": agent.namespace, "tid": tid, "mid": mid}
-    before = [tuple(r) for r in ch_client.query(row, parameters=params).result_rows]
-    assert before == [(f"walrus mine {nonce}", True)]
-
-    await _admin_post(
-        mint_test_token,
-        agent,
-        control_plane_url,
-        "conversation.delete",
-        {
-            "org": agent.org,
-            "namespace": agent.namespace,
-            "agent": agent.agent,
-            "thread_id": tid,
-            "confirm_thread_id": tid,
-        },
-    )
-    hits = await agent.conversations.search(f"walrus mine {nonce}", thread_id=tid, agent_id="*")
-    assert not [h for h in hits["hits"] if "walrus" in h["content_excerpt"]], hits["hits"]
-    after = [tuple(r) for r in ch_client.query(row, parameters=params).result_rows]
-    assert after == [(f"walrus mine {nonce}", False)]
-
-
-@pytest.mark.asyncio
-async def test_a_delete_keeps_another_models_row_a_peer_holds(
-    agent, control_plane_url: str, ch_client, mint_test_token
-) -> None:
-    """During a re-embed a turn has a row per model, and each row's text decides on its
-    own: this agent's text left under the old model goes with its delete, while the
-    current model's row, which now holds a peer's turn under the same msg_id, stays."""
-    tid = f"thr-{uuid.uuid4().hex[:6]}"
-    nonce = uuid.uuid4().hex[:10]
-    mid = "1"
-    await agent.call(
-        "conversation.append",
-        {"thread_id": tid, "msg_id": mid, "role": "user", "content": f"lynx mine {nonce}"},
-        idempotency_key=uuid.uuid4().hex,
-    )
-    params = {"org": agent.org, "ns": agent.namespace, "tid": tid}
-    ch_client.command(
-        "INSERT INTO loom.conversation_embeddings "
-        "SELECT * REPLACE ('old-model' AS embedding_model) "
-        "FROM loom.conversation_embeddings FINAL "
-        "WHERE org = {org:String} AND namespace = {ns:String} AND thread_id = {tid:String}",
-        parameters=params,
-    )
-    await agent.call(
-        "conversation.append",
-        {"thread_id": tid, "msg_id": mid, "role": "user", "content": f"marten peer {nonce}"},
-        agent_id=f"{agent.agent}-peer",
-        idempotency_key=uuid.uuid4().hex,
-    )
-
-    await _admin_post(
-        mint_test_token,
-        agent,
-        control_plane_url,
-        "conversation.delete",
-        {
-            "org": agent.org,
-            "namespace": agent.namespace,
-            "agent": agent.agent,
-            "thread_id": tid,
-            "confirm_thread_id": tid,
-        },
-    )
-    rows = ch_client.query(
-        "SELECT embedding_model = 'old-model', content_excerpt, tombstoned_at IS NULL "
-        "FROM loom.conversation_embeddings FINAL "
-        "WHERE org = {org:String} AND namespace = {ns:String} AND thread_id = {tid:String} "
-        "ORDER BY embedding_model = 'old-model'",
-        parameters=params,
-    ).result_rows
-    assert [tuple(r) for r in rows] == [
-        (False, f"marten peer {nonce}", True),  # the peer's turn, current model: live
-        (True, f"lynx mine {nonce}", False),  # this agent's text, old model: tombstoned
-    ]
+    assert hit["content_excerpt"] == " ".join(content.split())[:200] + "…"
 
 
 @pytest.mark.asyncio
@@ -691,3 +465,507 @@ async def test_threads_offset_pages_neither_repeat_nor_drop_a_thread(agent) -> N
         seen.extend(t["thread_id"] for t in page["threads"])
 
     assert sorted(seen) == sorted(tids)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_turn", [True, False], ids=["same-turn", "different-turn"])
+async def test_saving_a_key_another_user_owns_refuses_as_owner_mismatch(
+    agent, same_turn: bool
+) -> None:
+    """Ownership is judged before the turn: a peer's row owned by another user
+    refuses with owner_mismatch whether it holds this turn or a different one."""
+    tid = f"thr-{uuid.uuid4().hex[:6]}"
+    mid = uuid.uuid4().hex
+    nonce = uuid.uuid4().hex[:10]
+    peers = f"tapir owned {nonce}"
+    await agent.call(
+        "conversation.append",
+        {"thread_id": tid, "msg_id": mid, "role": "user", "content": peers},
+        user_id="u-2",
+        agent_id=f"{agent.agent}-peer",
+        idempotency_key=uuid.uuid4().hex,
+    )
+
+    out = await agent.call(
+        "conversation.save_message",
+        _save_body(tid, mid, peers if same_turn else f"tapir mine {nonce}"),
+        idempotency_key=uuid.uuid4().hex,
+    )
+    assert out["indexed"] is False, out
+    assert out["reason"] == "owner_mismatch", out
+
+
+@pytest.mark.asyncio
+async def test_an_import_losing_a_key_to_a_peer_turn_in_flight_writes_nothing(
+    agent, ch_client
+) -> None:
+    """A peer's different turn under the key whose vector is not written yet (its
+    import still embedding) refuses the import with 409 before any row is stored."""
+    from loom.errors import LoomError
+
+    tid = f"thr-{uuid.uuid4().hex[:6]}"
+    mid = uuid.uuid4().hex
+    nonce = uuid.uuid4().hex[:10]
+    peer = f"{agent.agent}-peer"
+    await agent.call(
+        "conversation.import",
+        {"thread_id": tid, "msg_id": mid, "role": "user", "content": f"tapir peer {nonce}"},
+        agent_id=peer,
+        idempotency_key=uuid.uuid4().hex,
+    )
+    params = {"org": agent.org, "ns": agent.namespace, "tid": tid, "mid": mid}
+    # The peer's turn as it stands while its vector is still being built.
+    ch_client.command(
+        "DELETE FROM loom.conversation_embeddings WHERE org = {org:String} "
+        "AND namespace = {ns:String} AND thread_id = {tid:String} AND msg_id = {mid:String}",
+        parameters=params,
+    )
+
+    with pytest.raises(LoomError) as e:
+        await agent.call(
+            "conversation.import",
+            {"thread_id": tid, "msg_id": mid, "role": "user", "content": f"tapir mine {nonce}"},
+            idempotency_key=uuid.uuid4().hex,
+        )
+    assert e.value.status == 409, e.value.detail
+    assert e.value.detail.get("code") == "EMBEDDING_KEY_CONFLICT", e.value.detail
+    rows = ch_client.query(
+        "SELECT agent FROM loom.conversations WHERE org = {org:String} "
+        "AND namespace = {ns:String} AND thread_id = {tid:String} AND msg_id = {mid:String}",
+        parameters=params,
+    ).result_rows
+    assert [r[0] for r in rows] == [peer], rows
+
+
+@pytest.mark.asyncio
+async def test_a_save_losing_a_key_to_a_peer_turn_in_flight_writes_nothing(
+    agent, ch_client
+) -> None:
+    """A save of a different turn while a peer's import is still embedding refuses
+    with 409, so the import's vector, written next, takes the key it checked."""
+    from loom.errors import LoomError
+
+    tid = f"thr-{uuid.uuid4().hex[:6]}"
+    mid = uuid.uuid4().hex
+    nonce = uuid.uuid4().hex[:10]
+    peer = f"{agent.agent}-peer"
+    await agent.call(
+        "conversation.import",
+        {"thread_id": tid, "msg_id": mid, "role": "user", "content": f"tapir peer {nonce}"},
+        agent_id=peer,
+        idempotency_key=uuid.uuid4().hex,
+    )
+    params = {"org": agent.org, "ns": agent.namespace, "tid": tid, "mid": mid}
+    # The peer's turn as it stands while its vector is still being built.
+    ch_client.command(
+        "DELETE FROM loom.conversation_embeddings WHERE org = {org:String} "
+        "AND namespace = {ns:String} AND thread_id = {tid:String} AND msg_id = {mid:String}",
+        parameters=params,
+    )
+
+    with pytest.raises(LoomError) as e:
+        await agent.call(
+            "conversation.save_message",
+            _save_body(tid, mid, f"tapir mine {nonce}"),
+            idempotency_key=uuid.uuid4().hex,
+        )
+    assert e.value.status == 409, e.value.detail
+    assert e.value.detail.get("code") == "EMBEDDING_KEY_CONFLICT", e.value.detail
+    for table in ("conversations", "conversation_embeddings"):
+        rows = ch_client.query(
+            f"SELECT agent FROM loom.{table} WHERE org = {{org:String}} "
+            "AND namespace = {ns:String} AND thread_id = {tid:String} "
+            "AND msg_id = {mid:String}",
+            parameters=params,
+        ).result_rows
+        assert [r[0] for r in rows] == ([peer] if table == "conversations" else []), rows
+
+
+@pytest.mark.asyncio
+async def test_conversation_import_persists_ts_provenance_dedupes_and_enforces_retention(
+    agent, control_plane_url: str, ch_client, mint_test_token
+) -> None:
+    """conversation.import stores historical ts + imported provenance, dedupes on replay,
+    and rejects turns older than namespace retention with no message or embedding row."""
+    import asyncio
+    from datetime import UTC, timedelta
+
+    ns_info = await agent.call("namespace.get", {})
+    await _admin_post(
+        mint_test_token,
+        agent,
+        control_plane_url,
+        "namespace.register",
+        {
+            "org": agent.org,
+            "namespace": agent.namespace,
+            "owner_email": ns_info["owner_email"],
+            "retention_days": 30,
+        },
+    )
+
+    tid = f"imp-{uuid.uuid4().hex[:8]}"
+    recent_ts = (datetime.now(UTC) - timedelta(days=5)).replace(microsecond=123000)
+    imported = await agent.call(
+        "conversation.import",
+        {
+            "thread_id": tid,
+            "msg_id": "imp-1",
+            "role": "user",
+            "content": "imported historical turn",
+            "ts": recent_ts.isoformat(),
+            "source_class": "imported",
+            "metadata": {"source_class": "observed"},
+        },
+        idempotency_key=uuid.uuid4().hex,
+    )
+    assert imported["stored"] is True
+    assert imported["reason"] == ""
+
+    thread = await agent.call("conversation.get", {"thread_id": tid, "include_messages": True})
+    assert len(thread["messages"]) == 1
+    msg = thread["messages"][0]
+    assert msg["msg_id"] == "imp-1"
+    assert msg["content"] == "imported historical turn"
+    assert msg["metadata"]["source_class"] == "imported"
+    got_ts = datetime.fromisoformat(msg["ts"].replace("Z", "+00:00"))
+    if got_ts.tzinfo is None:
+        got_ts = got_ts.replace(tzinfo=UTC)
+    assert got_ts == recent_ts
+
+    replayed = await agent.call(
+        "conversation.import",
+        {
+            "thread_id": tid,
+            "msg_id": "imp-1",
+            "role": "user",
+            "content": "imported historical turn",
+            "ts": recent_ts.isoformat(),
+            "source_class": "imported",
+            "metadata": {"source_class": "observed"},
+        },
+        idempotency_key=uuid.uuid4().hex,
+    )
+    assert replayed["stored"] is True
+    assert replayed["reason"] == "duplicate"
+
+    expired_ts = datetime.now(UTC) - timedelta(days=60)
+    expired = await agent.call(
+        "conversation.import",
+        {
+            "thread_id": tid,
+            "msg_id": "imp-expired",
+            "role": "user",
+            "content": "too old to keep",
+            "ts": expired_ts.isoformat(),
+            "source_class": "imported",
+        },
+        idempotency_key=uuid.uuid4().hex,
+    )
+    assert expired["stored"] is False
+    assert expired["reason"] == "deleted"
+
+    params = {"org": agent.org, "ns": agent.namespace, "tid": tid}
+    msg_rows = ch_client.query(
+        "SELECT msg_id FROM loom.conversations "
+        "WHERE org = {org:String} AND namespace = {ns:String} AND thread_id = {tid:String}",
+        parameters=params,
+    ).result_rows
+    assert [r[0] for r in msg_rows] == ["imp-1"]
+
+    # Overlapping concurrent imports of the same message ID must land one physical row.
+    conc_payload = {
+        "thread_id": tid,
+        "msg_id": "imp-concurrent",
+        "role": "user",
+        "content": "concurrent import turn",
+        "ts": recent_ts.isoformat(),
+        "source_class": "imported",
+    }
+    res_a, res_b = await asyncio.gather(
+        agent.call("conversation.import", conc_payload, idempotency_key=uuid.uuid4().hex),
+        agent.call("conversation.import", conc_payload, idempotency_key=uuid.uuid4().hex),
+    )
+    assert res_a["stored"] is True and res_b["stored"] is True
+
+    conc_rows = ch_client.query(
+        "SELECT msg_id FROM loom.conversations "
+        "WHERE org = {org:String} AND namespace = {ns:String} "
+        "AND thread_id = {tid:String} AND msg_id = 'imp-concurrent'",
+        parameters=params,
+    ).result_rows
+    assert [r[0] for r in conc_rows] == ["imp-concurrent"]
+
+    emb_rows = ch_client.query(
+        "SELECT msg_id FROM loom.conversation_embeddings FINAL "
+        "WHERE org = {org:String} AND namespace = {ns:String} AND thread_id = {tid:String} "
+        "AND tombstoned_at IS NULL AND embedding_dim > 0",
+        parameters=params,
+    ).result_rows
+    assert sorted(r[0] for r in emb_rows) == ["imp-1", "imp-concurrent"]
+
+    expired_emb_rows = ch_client.query(
+        "SELECT count() FROM loom.conversation_embeddings FINAL "
+        "WHERE org = {org:String} AND namespace = {ns:String} AND thread_id = {tid:String} "
+        "AND msg_id = 'imp-expired'",
+        parameters=params,
+    ).result_rows
+    assert expired_emb_rows[0][0] == 0
+
+
+@pytest.mark.asyncio
+async def test_undo_import_tombstones_its_batch_and_a_reimport_answers_deleted(
+    agent, ch_client
+) -> None:
+    """`conversation.undo_import` tombstones one batch's turns and their vectors, a page
+    per call until `more` is false. The other batch's turns and a turn appended to a
+    shared thread read back with every field as before, a thread left with no turn loses
+    its title and keeps its live row, and a re-import of an undone turn answers
+    `deleted`."""
+    from datetime import UTC, timedelta
+
+    undone, kept = (f"imp_{uuid.uuid4().hex[:16]}" for _ in range(2))
+    shared, only_undone, only_kept = (f"undo-{uuid.uuid4().hex[:8]}" for _ in range(3))
+    start = (datetime.now(UTC) - timedelta(days=2)).replace(microsecond=0)
+
+    def turn(tid: str, mid: str, batch: str, i: int) -> dict:
+        return {
+            "thread_id": tid,
+            "msg_id": mid,
+            "role": ("user", "assistant")[i % 2],
+            "content": f"imported turn {mid} about the staging deploy",
+            "ts": (start + timedelta(seconds=i)).isoformat(),
+            "metadata": {"import_batch": batch, "source": "claude-code"},
+        }
+
+    turns = [
+        turn(shared, "s-1", undone, 0),
+        turn(shared, "s-2", kept, 1),
+        turn(only_undone, "u-1", undone, 2),
+        turn(only_undone, "u-2", undone, 3),
+        turn(only_kept, "k-1", kept, 4),
+    ]
+    for body in turns:
+        r = await agent.call("conversation.import", body, idempotency_key=uuid.uuid4().hex)
+        assert (r["stored"], r["reason"]) == (True, ""), r
+    appended = await agent.call(
+        "conversation.append",
+        {"thread_id": shared, "msg_id": "live-1", "role": "user", "content": "typed live"},
+    )
+    assert appended["stored"] is True
+
+    # The rows the titler writes for recent threads, titled from their opening turns.
+    for tid in (shared, only_undone):
+        ch_client.command(
+            "INSERT INTO loom.conversation_threads (org, namespace, agent, thread_id, title) "
+            "VALUES ({org:String}, {ns:String}, {agent:String}, {tid:String}, {title:String})",
+            parameters={
+                "org": agent.org,
+                "ns": agent.namespace,
+                "agent": agent.agent,
+                "tid": tid,
+                "title": f"title of {tid}",
+            },
+        )
+
+    params = {"org": agent.org, "ns": agent.namespace, "tids": [shared, only_undone, only_kept]}
+    scope = (
+        "FROM loom.conversations WHERE org = {org:String} AND namespace = {ns:String} "
+        "AND thread_id IN {tids:Array(String)}"
+    )
+
+    def kept_rows() -> list[tuple]:
+        return ch_client.query(
+            f"SELECT * {scope} AND msg_id IN ('s-2', 'k-1', 'live-1') ORDER BY thread_id, msg_id",
+            parameters=params,
+        ).result_rows
+
+    def live() -> list[str]:
+        rows = ch_client.query(
+            f"SELECT msg_id {scope} AND tombstoned_at IS NULL ORDER BY msg_id", parameters=params
+        ).result_rows
+        return [r[0] for r in rows]
+
+    def live_vectors() -> list[str]:
+        rows = ch_client.query(
+            "SELECT msg_id FROM loom.conversation_embeddings FINAL "
+            "WHERE org = {org:String} AND namespace = {ns:String} "
+            "AND thread_id IN {tids:Array(String)} "
+            "AND tombstoned_at IS NULL AND embedding_dim > 0 ORDER BY msg_id",
+            parameters=params,
+        ).result_rows
+        return [r[0] for r in rows]
+
+    async def messages(tid: str) -> list[dict]:
+        got = await agent.call("conversation.get", {"thread_id": tid, "include_messages": True})
+        return got["messages"]
+
+    everything = ["k-1", "live-1", "s-1", "s-2", "u-1", "u-2"]
+    before = kept_rows()
+    before_shared = [m for m in await messages(shared) if m["msg_id"] != "s-1"]
+    before_kept = await messages(only_kept)
+    assert len(before) == 3 and len(before_shared) == 2 and len(before_kept) == 1
+    titled = await agent.call("conversation.get", {"thread_id": only_undone})
+    assert (titled["found"], titled["title"]) == (True, f"title of {only_undone}")
+    assert live() == everything and live_vectors() == everything
+
+    async def undo(dry_run: bool) -> dict:
+        body = {"batch_id": undone, "dry_run": dry_run}
+        return await agent.call("conversation.undo_import", body, idempotency_key=uuid.uuid4().hex)
+
+    counted = await undo(dry_run=True)
+    assert (counted["turns_removed"], counted["threads"], counted["more"]) == (3, 2, False)
+    assert live() == everything
+
+    removed, calls = 0, 0
+    while True:
+        r = await undo(dry_run=False)
+        removed, calls = removed + r["turns_removed"], calls + 1
+        if not r["more"]:
+            break
+        assert calls < 5, r
+    assert removed == 3
+    assert live() == ["k-1", "live-1", "s-2"]
+    assert live_vectors() == ["k-1", "live-1", "s-2"]
+    assert kept_rows() == before
+    assert [m for m in await messages(shared) if m["msg_id"] != "s-1"] == before_shared
+    assert await messages(only_kept) == before_kept
+    assert [m["msg_id"] for m in await messages(shared)] == ["s-2", "live-1"]
+    emptied = await agent.call("conversation.get", {"thread_id": only_undone})
+    assert (emptied["found"], emptied["title"], emptied["msg_count"]) == (True, "", 0)
+    kept_thread = await agent.call("conversation.get", {"thread_id": shared})
+    assert (kept_thread["found"], kept_thread["title"]) == (True, f"title of {shared}")
+
+    again = await undo(dry_run=False)
+    assert (again["turns_removed"], again["threads"], again["more"]) == (0, 0, False)
+    assert (await undo(dry_run=True))["turns_removed"] == 0
+
+    reimported = await agent.call("conversation.import", turns[2], idempotency_key=uuid.uuid4().hex)
+    assert (reimported["stored"], reimported["reason"]) == (False, "deleted")
+    survivor = await agent.call("conversation.import", turns[1], idempotency_key=uuid.uuid4().hex)
+    assert (survivor["stored"], survivor["reason"]) == (True, "duplicate")
+    assert live() == ["k-1", "live-1", "s-2"]
+
+
+@pytest.mark.asyncio
+async def test_undo_import_blanks_the_title_a_stopped_call_left(agent, ch_client) -> None:
+    """A call that stopped after its mutation leaves the title of the thread it emptied,
+    and no page reaches that thread again. The next call blanks the title and the titler's
+    refusal mark; every other field of the thread row reads back as before."""
+    from datetime import UTC, timedelta
+
+    batch = f"imp_{uuid.uuid4().hex[:16]}"
+    tid = f"undo-{uuid.uuid4().hex[:8]}"
+    ts = (datetime.now(UTC) - timedelta(days=1)).replace(microsecond=0)
+    body = {
+        "thread_id": tid,
+        "msg_id": "m-1",
+        "role": "user",
+        "content": "imported turn about the staging deploy",
+        "ts": ts.isoformat(),
+        "metadata": {"import_batch": batch, "source": "claude-code"},
+    }
+    r = await agent.call("conversation.import", body, idempotency_key=uuid.uuid4().hex)
+    assert (r["stored"], r["reason"]) == (True, ""), r
+    params = {"org": agent.org, "ns": agent.namespace, "agent": agent.agent, "tid": tid}
+    ch_client.command(
+        "INSERT INTO loom.conversation_threads (org, namespace, agent, thread_id, title, "
+        "metadata, run_id, user_id, created_at, updated_at) VALUES ({org:String}, "
+        "{ns:String}, {agent:String}, {tid:String}, 'title of the thread', "
+        "'{\"k\": 1, \"title_refused\": true}', 'run-1', 'u-1', "
+        "toDateTime('2026-01-02 03:04:05'), toDateTime('2026-01-03 00:00:00'))",
+        parameters=params,
+    )
+    # What the stopped call's waited mutation left: its turn tombstoned, the title kept.
+    ch_client.command(
+        "ALTER TABLE loom.conversations UPDATE tombstoned_at = now() "
+        "WHERE org = {org:String} AND namespace = {ns:String} AND thread_id = {tid:String} "
+        "SETTINGS mutations_sync = 2",
+        parameters=params,
+    )
+
+    def thread_row() -> list[tuple]:
+        return ch_client.query(
+            "SELECT org, namespace, agent, thread_id, title, metadata, run_id, user_id, "
+            "created_at, tombstoned_at FROM loom.conversation_threads FINAL "
+            "WHERE org = {org:String} AND namespace = {ns:String} AND thread_id = {tid:String}",
+            parameters=params,
+        ).result_rows
+
+    [before] = thread_row()
+    dry = {"batch_id": batch, "dry_run": True}
+    r = await agent.call("conversation.undo_import", dry, idempotency_key=uuid.uuid4().hex)
+    assert (r["turns_removed"], r["threads"], r["more"]) == (0, 1, False)  # the title left
+    assert thread_row() == [before]
+    r = await agent.call(
+        "conversation.undo_import", {"batch_id": batch}, idempotency_key=uuid.uuid4().hex
+    )
+    assert (r["turns_removed"], r["threads"], r["more"]) == (0, 1, False)
+    assert thread_row() == [(*before[:4], "", '{"k": 1}', *before[6:])]
+    again = await agent.call(
+        "conversation.undo_import", {"batch_id": batch}, idempotency_key=uuid.uuid4().hex
+    )
+    assert (again["turns_removed"], again["threads"], again["more"]) == (0, 0, False)
+    r = await agent.call("conversation.undo_import", dry, idempotency_key=uuid.uuid4().hex)
+    assert (r["turns_removed"], r["threads"], r["more"]) == (0, 0, False)
+
+
+@pytest.mark.asyncio
+async def test_import_reply_carries_indexed(agent, ch_client) -> None:
+    """Each import reply says whether its turn holds a search vector, and why not; a
+    re-sent import reports the vector it found."""
+    from datetime import UTC, timedelta
+
+    tid = f"idx-{uuid.uuid4().hex[:8]}"
+    ts = (datetime.now(UTC) - timedelta(days=1)).isoformat()
+    api_key = "sk-" + "proj-" + uuid.uuid4().hex + uuid.uuid4().hex[:8]
+    turns = {
+        "plain": ("user", "the deploy moved to friday"),
+        "system": ("system", "compaction summary of the thread"),
+        "secret": ("user", f"for the nightly export use the key {api_key}"),
+    }
+
+    async def send(msg_id: str) -> dict:
+        role, content = turns[msg_id]
+        body = {"thread_id": tid, "msg_id": msg_id, "role": role, "content": content, "ts": ts}
+        return await agent.call("conversation.import", body, idempotency_key=uuid.uuid4().hex)
+
+    def vector_reply(r: dict) -> tuple:
+        return (r["stored"], r["reason"], r["indexed"], r["not_indexed"])
+
+    assert vector_reply(await send("plain")) == (True, "", True, "")
+    assert vector_reply(await send("system")) == (True, "", False, "role")
+    assert vector_reply(await send("secret")) == (True, "", False, "high_sensitivity")
+    assert vector_reply(await send("plain")) == (True, "duplicate", True, "")
+    assert vector_reply(await send("system")) == (True, "duplicate", False, "role")
+
+    rows = ch_client.query(
+        "SELECT msg_id FROM loom.conversation_embeddings FINAL "
+        "WHERE org = {org:String} AND namespace = {ns:String} AND thread_id = {tid:String} "
+        "AND tombstoned_at IS NULL AND embedding_dim > 0",
+        parameters={"org": agent.org, "ns": agent.namespace, "tid": tid},
+    ).result_rows
+    assert [r[0] for r in rows] == ["plain"]
+
+
+@pytest.mark.asyncio
+async def test_an_exact_error_code_is_found_by_its_words_with_a_ref(agent) -> None:
+    """The words ranking finds a turn by an identifier the embedding may not carry, and
+    a phrase keeps only the turns holding its words in order."""
+    tid = f"thr-{uuid.uuid4().hex[:6]}"
+    code = f"ECONNRESET{uuid.uuid4().hex[:6]}"
+    await agent.conversations.append(tid, uuid.uuid4().hex, "user", "deploy the proxy")
+    await agent.conversations.append(
+        tid, uuid.uuid4().hex, "assistant", f"the deploy failed with {code} twice"
+    )
+
+    async def search(**body: object) -> list[dict]:
+        payload = {**agent.conversations._identity(None), "top_k": 5, **body}
+        out = await agent.transport.post("/v1/conversation.search", payload)
+        return out["hits"]
+
+    [hit] = await search(query=code, search_mode="lexical")
+    assert (hit["ref"], hit["said"], hit["match"]) == (f"session:{tid}#2", "assistant", "lexical")
+    assert code in hit["content_excerpt"]
+    assert [h["ref"] for h in await search(phrase=f"failed with {code}")] == [hit["ref"]]
+    assert await search(phrase=f"{code} failed") == []

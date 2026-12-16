@@ -116,6 +116,28 @@ def remember_caller(request: Request, subject: str, org: str) -> None:
         pass
 
 
+def route_operation(template: str) -> str:
+    """The operation a caller-API route is ledgered and tagged as, from its path
+    template alone: `/v1/me/service_accounts.create` → `me.service_accounts.create`,
+    `/v1/me/set-default-namespace` → `me.set-default-namespace`. A placeholder
+    stays as the route declares it, so no value of a request is in the name."""
+    tail = template[len("/v1/me/") :].strip("/").replace("/", ".")
+    return f"me.{tail}" if tail else "me"
+
+
+async def tag_route(request: Request) -> None:
+    """Router dependency: the handler's ClickHouse statements carry
+    `<operation> <request_id>`, the operation of the route the router matched.
+    `async`, so the tag is bound in the handler's own context: a plain `def`
+    dependency runs in a worker thread, whose binding the handler never sees."""
+    from server.core.ch import set_query_tag
+    from server.core.logging_config import request_id_var
+
+    operation = route_operation(request.scope["route"].path)
+    request_id = request_id_var.get()
+    set_query_tag(f"{operation} {request_id}" if request_id else operation)
+
+
 async def subject_aliases_of(org: str, subject: str) -> list[str]:
     """Every spelling the directory ties to the caller (login handle + verified email), so a
     grant under either spelling counts."""
@@ -159,5 +181,7 @@ __all__ = [
     "parse_ns_roles",
     "remember_caller",
     "require_authed_caller",
+    "route_operation",
     "subject_aliases_of",
+    "tag_route",
 ]

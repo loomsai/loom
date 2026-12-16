@@ -11,6 +11,7 @@ from server.code.app.search.state import _POOL
 from server.code.app.spans import code_span, span_attrs
 from server.code.domain.search_scope import SearchScope
 from server.code.store.index import CodeRepo
+from server.observability import degradations
 from server.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -97,6 +98,7 @@ async def _hyde_leg_rows(
             span_attrs(sp, results=len(rows))
             return rows
         except Exception as e:  # noqa: BLE001 — a vote, never a gate
+            degradations.partial("code_index", "hyde_leg_dropped", e)
             logger.warning("code.search hyde leg failed: %s", e)
             work["hyde_leg_failed"] = 1
             return []

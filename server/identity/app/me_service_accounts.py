@@ -16,17 +16,19 @@ from datetime import datetime
 
 from fastapi import APIRouter, HTTPException, Request
 
+from server.auth.context import caller_org
 from server.auth.default_namespace import auth_off_subject
 from server.auth.delegation import Delegated, ceiling_role, delegate
-from server.auth.jwt import AuthInfo
-from server.auth.public_url import public_base_url
+from server.auth.jwt import CAPTURE_ORIGINS, AuthInfo
+from server.auth.public_url import own_origin
 from server.auth.self_signup import AGENT_NAME_PREFIX
 from server.auth.service_accounts import hand_down_lineage, revoked_row
+from server.code.domain.index.repos import derived_once
 from server.core.datetimes import naive_utc_now_seconds
-from server.core.errors import BackendUnavailableError
+from server.core.errors import BACKEND_NOT_NOW, BackendUnavailableError
 from server.core.grant_sql import LIVE_GRANT
 from server.identity.app import me_callers, namespace_classification, token_grants
-from server.identity.app.caller_home import caller_org, default_namespace, star_home
+from server.identity.app.caller_home import default_namespace, star_home
 from server.identity.app.restricted_access import note_restricted_grants
 from server.identity.app.token_clients import client_configs
 from server.identity.app.token_saves_to import asked_saves_to, saves_to_target
@@ -202,6 +204,7 @@ async def save_token(
     created_by: str,
     now: datetime,
     personal: bool = False,
+    client: str = "",
 ) -> None:
     """List the token in its owner's token list (`loom.service_accounts`).
     Called under the name's claim."""
@@ -219,7 +222,7 @@ async def save_token(
     # revoked row from a host running ahead would otherwise replace this one.
     version = await next_version(ch, "loom.service_accounts", {"org": delegated.org, "name": name})
     lineage = {created_by, delegated.creator, *delegated.parent_subjects} - {""}
-    with identity_write():
+    with identity_write(delegated.org):
         await ch.insert(
             "loom.service_accounts",
             [
@@ -238,7 +241,7 @@ async def save_token(
                     "revoked_by": "",
                     "version": version,
                     "kind": "personal_agent" if personal else "service_account",
-                    "client": "",
+                    "client": client,
                     # The gate and the namespace listings read this flag: a token
                     # reads through its creator's live grants (server/auth/service_accounts.py).
                     "inherit_creator_grants": True,
@@ -290,7 +293,8 @@ async def me_service_accounts_create(
     request: Request, payload: dict[str, object]
 ) -> dict[str, object]:
     """Mint a general service-account token under the caller's live grants."""
-    return await _create_token(request, payload)
+    with derived_once():  # each namespace the token names is asked for its entry
+        return await _create_token(request, payload)
 
 
 @router.post("/v1/me/personal_tokens.create")
@@ -312,7 +316,8 @@ async def me_personal_tokens_create(
         or request.headers.get("X-Loom-On-Behalf-Of") is not None
     ):
         raise _personal_session_required()
-    return await _create_token(request, payload, personal_parent=parent)
+    with derived_once():  # each namespace the token names is asked for its entry
+        return await _create_token(request, payload, personal_parent=parent)
 
 
 def _personal_session_required() -> HTTPException:
@@ -323,6 +328,47 @@ def _personal_session_required() -> HTTPException:
             "message": "connect your own agent from your signed-in dashboard session",
         },
     )
+
+
+async def _check_capture_credential(
+    origin: str, parent: AuthInfo, roles: Mapping[str, str | None], *, personal: bool
+) -> None:
+    """A captured credential writes as one integration to one namespace: issued by an
+    admin of that namespace, as a writer, never from another captured credential."""
+    if not origin:
+        return
+    if origin not in CAPTURE_ORIGINS:
+        raise _invalid("capture_origin must be claude-code or codex")
+    if parent.capture_origin:
+        raise _invalid("a captured credential cannot issue another")
+    if personal or not settings.auth_actually_required() or "*" in roles or len(roles) != 1:
+        raise _invalid("captured credentials require auth, one named namespace and the writer role")
+    namespace, role = next(iter(roles.items()))
+    if role != "writer":
+        raise _invalid("captured credentials require auth, one named namespace and the writer role")
+
+    from server.auth.authz import check_authorized
+
+    try:
+        await check_authorized(parent, Role.ADMIN, org=parent.org, namespace=namespace)
+        admin_grant = await me_callers.caller_admin_of(parent.org, namespace, parent.subject)
+    except PermissionError as exc:
+        if getattr(exc, "unverified", False):
+            from server.auth.fail_closed import refused_unverified
+
+            refused_unverified()
+            raise BackendUnavailableError(
+                "could not verify namespace administrator access"
+            ) from exc
+        admin_grant = False
+    if not admin_grant:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "AUTH_INSUFFICIENT",
+                "message": "only a namespace admin may issue a captured credential",
+            },
+        )
 
 
 async def _create_token(
@@ -350,6 +396,7 @@ async def _create_token(
                           #   otherwise); null: the parent token's when it may
                           #   write there, else the first such entry. Not with "*".
       ttl_days: int|null  # default and null: 90 days; 0: never expires
+      capture_origin?: "claude-code" | "codex"  # namespace-admin-issued capture credential
 
     Each namespace's role is delegated from the caller's token
     (`server.auth.delegation.delegate`): at most the caller's live grant on
@@ -375,6 +422,8 @@ async def _create_token(
 
     name = token_name(payload.get("name"), default=generated_name(naive_utc_now_seconds()))
     requested_role = _requested_roles(payload)
+    capture_origin = str(payload.get("capture_origin") or "").strip()
+    await _check_capture_credential(capture_origin, parent, requested_role, personal=personal)
     ttl_seconds = parse_ttl_days(payload.get("ttl_days"))
     everything = "*" in requested_role
     asked = asked_saves_to(payload.get("saves_to"), everything=everything)
@@ -408,11 +457,21 @@ async def _create_token(
         )
         is_code = await token_grants.code_namespace_predicate(org, list(restricted_roles))
         sa_subject = new_token_subject(org, name, subject)
-        minted = delegated.mint(sa_subject, reads_as_creator=personal)
+        minted = delegated.mint(
+            sa_subject,
+            reads_as_creator=personal,
+            capture_origin=capture_origin or None,
+        )
         now = naive_utc_now_seconds()  # after the mint: the row is never older than the token's iat
         expires_at = delegated.expires_at(now)
         await save_token(
-            name, sa_subject, delegated, created_by=subject, now=now, personal=personal
+            name,
+            sa_subject,
+            delegated,
+            created_by=subject,
+            now=now,
+            personal=personal,
+            client=capture_origin,
         )
     # A restricted namespace named here is read only when the token's own subject holds a
     # direct grant: write it now, capped, revoked with the token; a name in the claim alone
@@ -433,11 +492,11 @@ async def _create_token(
         # The org the MCP transport resolves this token in: an org-wide parent's `*`
         # child lands in the self-signup org there.
         saves_to: str | None = await default_namespace(token, caller_org(token) or org)
-    except BackendUnavailableError:
+    except BACKEND_NOT_NOW:
         # The token is minted and listed: hand it over without a name rather than
         # fail, or a retry would mint a second one. Each call resolves it.
         saves_to = None
-    mcp_url = f"{public_base_url(request)}/mcp"
+    mcp_url = f"{own_origin(request)}/mcp"
     return {
         "token": minted,
         "name": name,
@@ -456,6 +515,7 @@ async def _create_token(
         "created_at": now.isoformat(),
         "expires_at": expires_at.isoformat() if expires_at else None,
         "restricted_namespaces": restricted_granted,
+        "capture_origin": capture_origin or None,
         "mcp_url": mcp_url,
         "clients": client_configs(mcp_url, minted),
     }
@@ -627,7 +687,7 @@ async def me_service_accounts_revoke(
         # Revoked already (a retry, a second click): its revocation stands as it was.
         now = row["revoked_at"] or naive_utc_now_seconds()
         if not row["revoked_at"]:
-            with identity_write():
+            with identity_write(org):
                 await ch.insert(
                     "loom.service_accounts",
                     [

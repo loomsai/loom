@@ -83,6 +83,26 @@ def census(monkeypatch, tmp_path):
     return owner, owned, clock
 
 
+def test_nightly_work_deadline_leaves_time_for_owned_cleanup(census):
+    original, owned, clock = census
+    started = clock.now
+    clock.now += 13 * 60
+    owner = fixture.Owner(original.spec, owned, original.note, started=started)
+    clock.now = started + 137 * 60 - 1
+    owner.sampled = clock.now
+    owner.monitor()
+
+    clock.now += 1
+    with pytest.raises(fixture.Refused, match="global work deadline"):
+        owner.monitor()
+    owner.monitor(cleanup=True)
+    assert len(owner.failures) == 1
+
+    clock.now += 180
+    owner.monitor(cleanup=True)
+    assert str(owner.failures[-1][0]) == "global wall overrun; cleanup retains exclusion"
+
+
 @pytest.fixture
 def rss_census(census, monkeypatch):
     owner, owned, clock = census

@@ -3,6 +3,7 @@ import { beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor } from "../test/rtl";
 import { axeViolations } from "../test/axe";
 import { addQueryHistory, listQueryHistory, removeQueryHistory, type QueryHistorySource } from "../api/queryHistory";
+import { ApiError } from "../lib/errors";
 import { QueryHistorySources } from "./QueryHistorySources";
 
 vi.mock("../api/queryHistory", () => ({
@@ -58,9 +59,34 @@ it("connects only the entered database scope and clears the credential form", as
       databases: ["analytics", "finance"],
       cluster: "",
       secure: true,
+      query_log: true,
     },
   );
   expect(screen.queryByLabelText("Password")).toBeNull();
+});
+
+it("shows the server's words when the source refuses the log read", async () => {
+  const words = "query history requires SELECT on system.query_log, its tables and columns included";
+  vi.mocked(listQueryHistory).mockResolvedValue({ enabled: true, sources: [] });
+  vi.mocked(addQueryHistory).mockRejectedValue(
+    new ApiError({ status: 422, code: "VALIDATION_FAILED", message: words }),
+  );
+  render(<QueryHistorySources org="o" namespace="n" />);
+  fireEvent.click(screen.getByRole("button", { name: "Query history" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Connect query history" }));
+  for (const [label, value] of [
+    ["Source name", "metrics"],
+    ["ClickHouse host", "db.example"],
+    ["Read-only username", "reader"],
+    ["Password", "test-credential"],
+    ["Databases (comma separated)", "analytics"],
+  ]) {
+    fireEvent.change(screen.getByLabelText(label), { target: { value } });
+  }
+  fireEvent.click(screen.getByRole("button", { name: /^Connect$/ }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(`Couldn't connect query history — ${words}.`);
+  // Nothing was stored, so the form and its credential stay for a second try.
+  expect(screen.getByLabelText("Password")).toHaveValue("test-credential");
 });
 
 it("keeps disconnect available when the operator turns drafting off", async () => {
@@ -73,8 +99,124 @@ it("keeps disconnect available when the operator turns drafting off", async () =
   await userEvent.click(await screen.findByRole("button", { name: "Actions for metrics" }));
   await userEvent.click(await screen.findByRole("menuitem", { name: "Disconnect" }));
   await waitFor(() => expect(removeQueryHistory).toHaveBeenCalledWith({ org: "o", namespace: "n" }, "metrics"));
-  expect(screen.queryByRole("button", { name: "Connect query history" })).toBeNull();
-  await waitFor(() => expect(screen.getByRole("button", { name: "Query history" })).toHaveFocus());
+  // A source can still be connected for schema checks, so Connect stays and takes the focus.
+  await waitFor(() => expect(screen.getByRole("button", { name: "Connect query history" })).toHaveFocus());
+});
+
+async function openForm() {
+  render(<QueryHistorySources org="o" namespace="n" />);
+  fireEvent.click(screen.getByRole("button", { name: "Query history" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Connect query history" }));
+}
+
+function fill(fields: [string, string][]) {
+  for (const [label, value] of fields) fireEvent.change(screen.getByLabelText(label), { target: { value } });
+}
+
+const CHECKS: [string, string][] = [
+  ["Source name", "warehouse"],
+  ["ClickHouse host", "db.example"],
+  ["Read-only username", "reader"],
+  ["Password", "test-credential"],
+  ["Databases (comma separated)", "analytics"],
+];
+
+it("offers Connect with drafting off and the checkbox disabled with its reason", async () => {
+  vi.mocked(listQueryHistory).mockResolvedValue({ enabled: false, sources: [] });
+  const { container } = render(<QueryHistorySources org="o" namespace="n" />);
+  fireEvent.click(screen.getByRole("button", { name: "Query history" }));
+  expect(
+    await screen.findByText(
+      "Definition drafting from query history is off on this deployment. A source can still be connected for schema checks.",
+    ),
+  ).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Connect query history" }));
+  const drafting = screen.getByRole("checkbox", { name: "Read the query log to draft definitions" });
+  expect(drafting).not.toBeChecked();
+  expect(drafting).toBeDisabled();
+  expect(drafting).toHaveAccessibleDescription("Drafting is off on this deployment");
+  expect(screen.queryByLabelText("Cluster (optional)")).toBeNull();
+  expect(
+    screen.getByText(
+      "The account needs read access to the tables a check names and nothing else; its password is stored encrypted.",
+    ),
+  ).toBeVisible();
+  expect(await axeViolations(container)).toEqual([]);
+});
+
+it("sends query_log false and no cluster for a schema-checks-only source", async () => {
+  vi.mocked(listQueryHistory).mockResolvedValue({ enabled: true, sources: [] });
+  vi.mocked(addQueryHistory).mockResolvedValue({ ...source, name: "warehouse", query_log: false });
+  await openForm();
+  fill([...CHECKS, ["Cluster (optional)", "main"]]);
+  const drafting = screen.getByRole("checkbox", { name: "Read the query log to draft definitions" });
+  expect(drafting).toBeChecked();
+  expect(screen.getByText(/The account needs read access to system.query_log/)).toBeVisible();
+  await userEvent.click(drafting);
+  expect(drafting).not.toBeChecked();
+  expect(screen.queryByLabelText("Cluster (optional)")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: /^Connect$/ }));
+  await waitFor(() => expect(screen.queryByLabelText("Password")).toBeNull());
+  expect(addQueryHistory).toHaveBeenCalledWith(
+    { org: "o", namespace: "n" },
+    {
+      name: "warehouse",
+      host: "db.example",
+      port: 8443,
+      user: "reader",
+      password: "test-credential",
+      databases: ["analytics"],
+      cluster: "",
+      secure: true,
+      query_log: false,
+    },
+  );
+});
+
+it("marks a schema-checks-only source", async () => {
+  vi.mocked(listQueryHistory).mockResolvedValue({
+    enabled: false,
+    sources: [
+      { ...source, name: "warehouse", source_id: "checks", query_log: false },
+      { ...source, name: "drafts", source_id: "drafts", query_log: true },
+      source,
+    ],
+  });
+  render(<QueryHistorySources org="o" namespace="n" />);
+  fireEvent.click(screen.getByRole("button", { name: "Query history" }));
+  const marks = await screen.findAllByText("Schema checks only");
+  expect(marks).toHaveLength(1);
+  expect(marks[0].closest("li")).toHaveTextContent("warehouse");
+  // Each form keeps its Disconnect with drafting off.
+  for (const name of ["warehouse", "drafts", "metrics"]) {
+    expect(screen.getByRole("button", { name: `Actions for ${name}` })).toBeVisible();
+  }
+});
+
+it.each([
+  ["names query_log in ignored_args", { ignored_args: ["query_log"] }],
+  ["answers a source that is not for schema checks only", {}],
+])("warns and offers Remove when the server ignored query_log: it %s", async (_case, answer) => {
+  vi.mocked(listQueryHistory)
+    .mockResolvedValueOnce({ enabled: true, sources: [] })
+    .mockResolvedValueOnce({ enabled: true, sources: [{ ...source, name: "warehouse" }] })
+    .mockResolvedValue({ enabled: true, sources: [] });
+  vi.mocked(addQueryHistory).mockResolvedValue({ ...source, name: "warehouse", ...answer });
+  vi.mocked(removeQueryHistory).mockResolvedValue({ removed: true });
+  await openForm();
+  fill(CHECKS);
+  await userEvent.click(screen.getByRole("checkbox", { name: "Read the query log to draft definitions" }));
+  fireEvent.click(screen.getByRole("button", { name: /^Connect$/ }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "The server stored this as a drafting source: it does not know sources for schema checks only yet. Remove it, or keep it for drafting.",
+  );
+  // The form stays open over the refreshed list, which shows the stored source.
+  expect(screen.getByLabelText("Source name")).toHaveValue("warehouse");
+  expect(await screen.findByRole("button", { name: "Actions for warehouse" })).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "Remove" }));
+  await waitFor(() => expect(removeQueryHistory).toHaveBeenCalledWith({ org: "o", namespace: "n" }, "warehouse"));
+  await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Actions for warehouse" })).toBeNull());
 });
 
 it("does not show the old namespace's late source response", async () => {

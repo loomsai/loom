@@ -12,6 +12,7 @@ import pytest
 from bench import cell_trigger_gate as gate
 from tests.unit.test_bench_cell_trigger_gate import (
     args,
+    head_record,
     stored_bfloat16,
 )
 from tests.unit.test_bench_cell_trigger_gate import (
@@ -125,11 +126,11 @@ async def test_actual_verify_keeps_full_proof_with_native_json(monkeypatch, faul
     monkeypatch.setattr(server.embedding, "get_embedder", lambda: FakeNGramEmbedder(dim=16))
     block = await gate._build_block(args(), 1)
     block.seqs = [("org", "ns", i + 1) for i in range(5)]
-    assert len(MEMORY_PERSISTED_COLS) == 62
+    assert len(MEMORY_PERSISTED_COLS) == 64
     assert all(set(row) == set(MEMORY_PERSISTED_COLS) for row in block.rows)
     records = [
         {
-            "head": json.dumps(pg_memory.encode_row(row)),
+            **head_record(pg_memory.encode_row(row)),
             "revision": json.dumps(pg_memory.encode_row(row)),
             "audit": json.dumps(pg_memory.encode_audit(audit)),
             "seq": i + 1,
@@ -167,7 +168,7 @@ async def test_actual_verify_keeps_full_proof_with_native_json(monkeypatch, faul
 
     def full_compare(expected, actual, fields, phase):
         if phase == "full memory projection":
-            assert set(fields) == set(block.rows[0]) and len(fields) == 62
+            assert set(fields) == set(block.rows[0]) and len(fields) == 64
         phases.append(phase)
         return compare(expected, actual, fields, phase)
 

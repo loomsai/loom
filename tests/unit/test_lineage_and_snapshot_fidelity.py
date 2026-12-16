@@ -55,7 +55,9 @@ def test_snapshot_query_and_restore_row_agree_with_the_model() -> None:
 
     selected = set(SNAPSHOT_COLUMNS)
     assert ATTESTATION <= selected, sorted(ATTESTATION - selected)
-    assert selected == set(MEMORY_PERSISTED_COLS) - {"org", "namespace", "memory_id"}
+    # capture provenance is never restored: it holds only for a write this deployment verified
+    capture = {"capture_origin", "capture_sha256"}
+    assert selected == set(MEMORY_PERSISTED_COLS) - {"org", "namespace", "memory_id"} - capture
     # a snapshot reads live rows only, so the payload has no tombstoned_at
     payload_fields = set(_SnapshotMemoryRow.model_fields) | {"tombstoned_at"}
     assert payload_fields >= selected, sorted(selected - payload_fields)
@@ -93,6 +95,42 @@ def test_snapshot_query_and_restore_row_agree_with_the_model() -> None:
     for col in ("verified_by", "verified_sha256", "grounding", "evidence", "valid_at"):
         assert out[col] == getattr(row, col), col
     assert out["content_sha256"] == "ab" * 32 and out["tags"] == ["t"] and out["version"] == 7
+
+
+def test_a_restored_row_drops_a_copy_rules_marker() -> None:
+    """Fails when a snapshot payload writes the trace only a copy rule's run stamps, so a
+    restored proposal names a rule that proposed nothing. A caller's trace and the row's
+    lineage are restored as the payload has them."""
+    from server.memory.app.snapshot_rows import restore_rows
+
+    def restored(trace: str) -> tuple[str, str, str]:
+        row = _SnapshotMemoryRow(
+            memory_id="55555555-5555-5555-5555-555555555555",
+            agent="-",
+            user_id="-",
+            session_id="-",
+            run_id="-",
+            memory_key="share/deploys",
+            memory_type="semantic",
+            value='"v"',
+            confidence=1.0,
+            source_trace=trace,
+            pinned=False,
+            status="proposed",
+            cross_promoted_from_namespace="finance",
+        )
+        (out,) = restore_rows(
+            [row],
+            org="o",
+            target_namespace="n",
+            rebind_agent=None,
+            version_base=7,
+            actor="human:restorer",
+        )
+        return out["source_trace"], out["cross_promoted_from_namespace"], out["status"]
+
+    assert restored("copy_rule:shared@3") == ("", "finance", "proposed")
+    assert restored("ticket 12") == ("ticket 12", "finance", "proposed")
 
 
 def test_consolidation_writer_links_derived_from() -> None:

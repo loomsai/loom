@@ -18,9 +18,8 @@ const TOKEN = [
   "sig-not-printed",
 ].join(".");
 
-function launch(name, args, env, stdin = "") {
+function launch(name, args, env, stdin = "", home = fs.mkdtempSync(path.join(os.tmpdir(), "loom-bin-"))) {
   return new Promise((resolve) => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), "loom-bin-"));
     const child = spawn(process.execPath, [bin(name), ...args], {
       cwd: home,
       env: hostEnv({ PATH: process.env.PATH, HOME: home, TMPDIR: home, LOOM_AUTO_SIGNUP: "off", ...env }),
@@ -35,10 +34,14 @@ function launch(name, args, env, stdin = "") {
 }
 
 async function fakeLoom() {
+  const seen = [];
   const srv = http.createServer((req, res) => {
     req.resume();
     req.on("end", () => {
       res.writeHead(200, { "content-type": "application/json" });
+      // A proxy prefix answers as the root: the tests that use one check the path.
+      seen.push(req.url);
+      req.url = req.url.replace(/^\/proxy(?=\/)/, "");
       if (req.url === "/v1/health") return res.end(JSON.stringify({ build_commit: "abc" }));
       if (req.url === "/v1/namespace.list_mine")
         return res.end(JSON.stringify({ rows: [{ namespace: "ns", role: "writer", status: "active" }] }));
@@ -48,7 +51,7 @@ async function fakeLoom() {
     });
   });
   await new Promise((r) => srv.listen(0, "127.0.0.1", r));
-  return { url: `http://127.0.0.1:${srv.address().port}`, close: () => new Promise((r) => srv.close(r)) };
+  return { url: `http://127.0.0.1:${srv.address().port}`, seen, close: () => new Promise((r) => srv.close(r)) };
 }
 
 const UNREACHABLE = "http://127.0.0.1:9";
@@ -71,6 +74,39 @@ test("loom-brief: no token, no server, a healthy server", async () => {
     await loom.close();
   }
   for (const r of [none, down]) assert.equal(r.stderr, "");
+});
+
+test("loom-brief asks the server the plugin's SessionStart saved, not config.json's url", async () => {
+  const { saveInstall } = await import("../lib/plugin-options.mjs");
+  const loom = await fakeLoom();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "loom-bin-"));
+  try {
+    fs.mkdirSync(path.join(home, ".loom"));
+    fs.writeFileSync(path.join(home, ".loom", "config.json"), JSON.stringify({ url: UNREACHABLE }));
+    const plugin = { CLAUDE_PLUGIN_ROOT: "/plugin" };
+    saveInstall({ ...plugin, CLAUDE_PLUGIN_OPTION_SERVER_URL: `${loom.url}/proxy/mcp?toolset=coding` }, { tmp: home });
+    const ok = await launch("loom-brief.mjs", ["list", "--all"], { LOOM_API_KEY: TOKEN }, "", home);
+    assert.equal(ok.code, 0, ok.stderr);
+    assert.match(ok.stdout, /1\. auto\/p\/main — rev 2/);
+    assert.ok(loom.seen.includes("/proxy/v1/session.brief_list"), loom.seen.join(", "));
+    // A bare lowercase key is the user's argument, not a client name: the same server.
+    const from = loom.seen.length;
+    await launch("loom-brief.mjs", ["get", "release-notes"], { LOOM_API_KEY: TOKEN }, "", home);
+    const asked = loom.seen.slice(from);
+    assert.ok(asked.length > 0 && asked.every((url) => url.startsWith("/proxy/v1/")), asked.join(", "));
+    // A saved invalid endpoint: the fixed message, and no request.
+    assert.throws(() => saveInstall({ ...plugin, CLAUDE_PLUGIN_OPTION_SERVER_URL: loom.url }, { tmp: home }), {
+      name: "EndpointError",
+    });
+    const before = loom.seen.length;
+    const invalid = await launch("loom-brief.mjs", ["list"], { LOOM_API_KEY: TOKEN }, "", home);
+    assert.deepEqual([invalid.code, invalid.stderr], [1, ""]);
+    assert.match(invalid.stdout, /configure server_url as the full MCP URL/);
+    assert.equal(loom.seen.length, before);
+  } finally {
+    await loom.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test("loom-client-status: exit 1 without a token or a server, 0 when every check passes", async () => {
@@ -100,9 +136,19 @@ test("loom-client-status: exit 1 without a token or a server, 0 when every check
 test("loom-mcp-headers: one JSON object on stdout in every case", async () => {
   const none = await launch("loom-mcp-headers.mjs", [], { LOOM_BASE_URL: UNREACHABLE });
   assert.equal(none.code, 0);
-  assert.deepEqual(JSON.parse(none.stdout), {});
+  // The client is named even with nothing else to send.
+  assert.deepEqual(JSON.parse(none.stdout), {
+    "X-Loom-Client": "claude-code",
+    "X-Loom-Call-Origin": "tool",
+    "X-Loom-Caller-Type": "agent",
+  });
   const tok = await launch("loom-mcp-headers.mjs", [], { LOOM_BASE_URL: UNREACHABLE, LOOM_API_KEY: TOKEN });
   assert.equal(tok.code, 0);
-  assert.deepEqual(JSON.parse(tok.stdout), { Authorization: `Bearer ${TOKEN}` });
+  assert.deepEqual(JSON.parse(tok.stdout), {
+    Authorization: `Bearer ${TOKEN}`,
+    "X-Loom-Client": "claude-code",
+    "X-Loom-Call-Origin": "tool",
+    "X-Loom-Caller-Type": "agent",
+  });
   assert.equal(tok.stderr, "");
 });

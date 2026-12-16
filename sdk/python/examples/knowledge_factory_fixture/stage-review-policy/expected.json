@@ -1,0 +1,125 @@
+{
+  "result": {
+    "stages_selected": ["review-policy"],
+    "stages": [
+      {
+        "stage": "review-policy",
+        "status": "passed",
+        "policy": "independent",
+        "enforcement": [
+          {
+            "rule": "Setting the review policy needs `admin` on the namespace",
+            "enforced_by": "server",
+            "check": "curator_policy_set_refused",
+            "code": "403 AUTH_INSUFFICIENT"
+          },
+          {
+            "rule": "A service account's new team row waits for a person's review",
+            "enforced_by": "server",
+            "check": "curator_new_key_stored_as_proposal",
+            "code": "review_required"
+          },
+          {
+            "rule": "A service account cannot write over a published team row",
+            "enforced_by": "server",
+            "check": "curator_write_over_the_definition_refused",
+            "code": "409 KEY_HOLDS_FACT"
+          }
+        ]
+      }
+    ],
+    "coverage": {
+      "review_policy": {
+        "kind": "criterion",
+        "exercised": true,
+        "gates_qualified": false
+      }
+    },
+    "checks": [
+      {
+        "name": "policy_off_before_the_stage",
+        "stage": "review-policy",
+        "passed": true,
+        "detail": "off",
+        "request_id": ""
+      },
+      {
+        "name": "curator_policy_set_refused",
+        "stage": "review-policy",
+        "passed": true,
+        "detail": "403 AUTH_INSUFFICIENT",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "policy_off_after_the_refused_set",
+        "stage": "review-policy",
+        "passed": true,
+        "detail": "off",
+        "request_id": ""
+      },
+      {
+        "name": "policy_set_by_the_reviewer",
+        "stage": "review-policy",
+        "passed": true,
+        "detail": "independent",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "policy_reads_independent_and_the_marker_is_kept",
+        "stage": "review-policy",
+        "passed": true,
+        "detail": "independent",
+        "request_id": ""
+      },
+      {
+        "name": "curator_new_key_stored_as_proposal",
+        "stage": "review-policy",
+        "passed": true,
+        "detail": "proposed",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "curator_new_key_says_review_required",
+        "stage": "review-policy",
+        "passed": true,
+        "detail": "",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "curator_new_key_not_served_while_proposed",
+        "stage": "review-policy",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "curator_new_key_served_once_accepted",
+        "stage": "review-policy",
+        "passed": true,
+        "detail": "",
+        "request_id": ""
+      },
+      {
+        "name": "curator_write_over_the_definition_refused",
+        "stage": "review-policy",
+        "passed": true,
+        "detail": "409 KEY_HOLDS_FACT",
+        "request_id": "<request_id>"
+      },
+      {
+        "name": "definition_unchanged_by_the_refused_write",
+        "stage": "review-policy",
+        "passed": true,
+        "detail": "governed",
+        "request_id": ""
+      },
+      {
+        "name": "reviewer_write_served_without_review",
+        "stage": "review-policy",
+        "passed": true,
+        "detail": "active",
+        "request_id": "<request_id>"
+      }
+    ]
+  }
+}

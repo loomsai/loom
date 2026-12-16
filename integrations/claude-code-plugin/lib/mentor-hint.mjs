@@ -10,10 +10,13 @@
 
 const MAX_PER_SESSION = 6;
 
-/** True for the loom MCP server's tools, whatever the client's prefix. */
+/** True for the loom MCP server's tools, whatever the client's prefix: a
+ *  server name with `loom` as one of its `_`- or `-`-separated words
+ *  (`loom`, `loom-prod`, `plugin_clickhouse-loom_loom`), never inside one
+ *  (`bloomy`, `heirloom`). The hooks.json matchers of the tool hold read the same. */
 export function isLoomTool(toolName) {
   const n = String(toolName || "");
-  return /^mcp__loom__/.test(n) || /^loom_[a-z]/.test(n) || /mcp__[a-z0-9_-]*loom[a-z0-9_-]*__/.test(n);
+  return /^loom_[a-z]/.test(n) || /^mcp__(?:[a-z0-9]+[_-])*loom(?:[_-][a-z0-9]+)*__/.test(n);
 }
 
 function parseMaybeJson(text) {

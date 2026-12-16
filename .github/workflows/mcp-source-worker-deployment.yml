@@ -1,0 +1,218 @@
+name: MCP source worker deployment smoke
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/mcp-source-worker-deployment.yml
+      - source_worker/**
+      - LICENSE
+      - NOTICE
+  pull_request:
+    paths:
+      - .github/workflows/mcp-source-worker-deployment.yml
+      - source_worker/**
+      - LICENSE
+      - NOTICE
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  compose:
+    name: External worker and mTLS proxy on Docker Compose
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      QUALIFICATION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.QUALIFICATION_SHA }}
+          persist-credentials: false
+          # The image builds from the repository root, which carries the license files.
+          sparse-checkout: |
+            /source_worker/
+            /LICENSE
+            /NOTICE
+          sparse-checkout-cone-mode: false
+      - name: Qualify the exact checkout with synthetic credentials
+        run: python3 -IBu source_worker/qualification/compose_smoke.py
+      - name: Build the worker image for the scan
+        run: docker build -f source_worker/Dockerfile -t loom-source-worker:smoke .
+      # Only a dispatched run fails on a fixed critical CVE; other runs report it.
+      - name: Scan the worker image with the release's scan settings
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        continue-on-error: ${{ github.event_name != 'workflow_dispatch' }}
+        with:
+          image-ref: loom-source-worker:smoke
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+  kubernetes:
+    name: Standalone worker chart lint and schema
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      QUALIFICATION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.QUALIFICATION_SHA }}
+          persist-credentials: false
+          sparse-checkout: /source_worker/
+          sparse-checkout-cone-mode: false
+      - name: Install the pinned render and schema tools
+        run: |
+          tools=$(mktemp -d)
+          cd "$tools"
+          curl -sSfL -o helm.tgz https://get.helm.sh/helm-v3.16.2-linux-amd64.tar.gz
+          echo '9318379b847e333460d33d291d4c088156299a26cd93d570a7f5d0c36e50b5bb  helm.tgz' | sha256sum -c -
+          tar -xzf helm.tgz
+          curl -sSfL -o kubeconform.tgz https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz
+          echo '95f14e87aa28c09d5941f11bd024c1d02fdc0303ccaa23f61cef67bc92619d73  kubeconform.tgz' | sha256sum -c -
+          tar -xzf kubeconform.tgz kubeconform
+          echo "$tools/linux-amd64" >> "$GITHUB_PATH"
+          echo "$tools" >> "$GITHUB_PATH"
+      - name: Validate the exact checkout, default and enabled charts
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$QUALIFICATION_SHA"
+          chart=source_worker/chart
+          cmp source_worker/proxy.conf "$chart/files/proxy.conf"
+          # The chart example pins the same proxy image as Compose; Renovate bumps only
+          # Compose, so a proxy bump edits the example in the same pull request.
+          proxy=$(sed -n 's/^ *image: \(nginx:.*\)$/\1/p' source_worker/compose.yaml)
+          grep -qxF "  proxy: $proxy" "$chart/examples/qualification-values.yaml"
+          helm lint --strict "$chart"
+          disabled=$(helm template source-worker "$chart")
+          test -z "$disabled"
+          values="$chart/examples/qualification-values.yaml"
+          helm lint --strict "$chart" -f "$values"
+          rendered=$(helm template source-worker "$chart" -f "$values")
+          printf '%s\n' "$rendered" | kubeconform -strict -summary -kubernetes-version 1.30.0
+          grep -Fq 'ipFamilies: [IPv4]' <<< "$rendered"
+          # The enrollment key is mounted only when its Secret is named.
+          if grep -Fq 'enrollment-key.pem' <<< "$rendered"; then
+            echo "rendered: the enrollment key without its Secret" >&2
+            exit 1
+          fi
+          enrolled=$(helm template source-worker "$chart" -f "$values" \
+            --set-string inputs.enrollmentKeySecret=source-worker-enrollment-key)
+          printf '%s\n' "$enrolled" | kubeconform -strict -summary -kubernetes-version 1.30.0
+          grep -Fq '{key: enrollment-key.pem, path: enrollment-key.pem}' <<< "$enrolled"
+          grep -Fq '{key: vault-token, path: vault-token}' <<< "$enrolled"
+          if out=$(helm template source-worker "$chart" -f "$values" \
+            --set-string inputs.enrollmentKeySecret=source-worker-proxy-tls-v1 2>&1); then
+            echo "accepted: the proxy TLS Secret as the enrollment key" >&2
+            exit 1
+          fi
+          grep -Fq 'enrollmentKeySecret and proxyTlsSecret must name separate Secrets' <<< "$out"
+          # The state key and the client secrets of a person's own authorization are
+          # mounted beside the enrollment key, only when their Secrets are named.
+          if grep -Eq 'state-key|client-docs' <<< "$enrolled"; then
+            echo "rendered: an authorization file without its Secret" >&2
+            exit 1
+          fi
+          authorize=(
+            --set inputs.enrollmentKeySecret=source-worker-enrollment-key
+            --set inputs.stateKeySecret=source-worker-state-key
+            --set 'inputs.clientSecrets[0].secret=source-worker-clients'
+            --set 'inputs.clientSecrets[0].key=client-docs'
+          )
+          helm lint --strict "$chart" -f "$values" "${authorize[@]}"
+          authorized=$(helm template source-worker "$chart" -f "$values" "${authorize[@]}")
+          printf '%s\n' "$authorized" | kubeconform -strict -summary -kubernetes-version 1.30.0
+          grep -Fq '{key: state-key, path: state-key}' <<< "$authorized"
+          grep -Fq '{key: client-docs, path: client-docs}' <<< "$authorized"
+          for case in \
+            'inputs.stateKeySecret=source-worker-proxy-tls-v1|stateKeySecret and proxyTlsSecret must name separate Secrets' \
+            'inputs.clientSecrets[0].secret=source-worker-proxy-tls-v1|a client secret and proxyTlsSecret must name separate Secrets' \
+            'inputs.clientSecrets[1].secret=source-worker-clients,inputs.clientSecrets[1].key=client-docs|two client secrets share a key' \
+            'inputs.stateKeySecret=null|clientSecrets needs stateKeySecret' \
+            'inputs.enrollmentKeySecret=null|stateKeySecret needs enrollmentKeySecret' \
+            'inputs.clientSecrets[0].key=vault-token|a client secret key must match'; do
+            if helm template source-worker "$chart" -f "$values" "${authorize[@]}" \
+              --set "${case%%|*}"; then
+              echo "accepted: ${case%%|*}" >&2
+              exit 1
+            fi
+            if out=$(helm template source-worker "$chart" -f "$values" "${authorize[@]}" \
+              --skip-schema-validation --set "${case%%|*}" 2>&1); then
+              echo "accepted without the schema: ${case%%|*}" >&2
+              exit 1
+            fi
+            grep -Fq "${case#*|}" <<< "$out"
+          done
+          # Each value is refused with the schema on and, with it skipped, by the
+          # templates themselves, which must name why.
+          refused() {
+            if helm template source-worker "$chart" -f "$values" --set-string "$1"; then
+              echo "accepted: $1" >&2
+              return 1
+            fi
+            if out=$(helm template source-worker "$chart" -f "$values" \
+              --skip-schema-validation --set-string "$1" 2>&1); then
+              echo "accepted without the schema: $1" >&2
+              return 1
+            fi
+            grep -Eq 'must be an IPv4|has host bits set' <<< "$out"
+          }
+          refused 'network.dns.nameservers[0]=2001:db8::53'
+          grep -Fq "socket.create_connection(('127.0.0.1', 8443)" <<< "$rendered"
+          for cidr in 999.0.2.44/32 192.0.2.44/24 2001:db8::/32 2001:db8::/48; do
+            refused "network.httpsCidrs[0].cidr=$cidr"
+          done
+          # An empty peer list or selector would admit every source, so the templates
+          # refuse each one even with the schema skipped.
+          for case in \
+            'network.callers=null|needs at least one approved caller' \
+            'network.dns.nameservers=null|needs at least one DNS nameserver' \
+            'network.httpsCidrs=null,network.httpsPods=null|needs at least one HTTPS egress' \
+            'network.callers[0].matchLabels=null|needs nonempty matchLabels' \
+            'network.httpsCidrs[0].port=null|HTTPS egress needs a port' \
+            'network.httpsPods[0].port=null|HTTPS egress needs a port'; do
+            if out=$(helm template source-worker "$chart" -f "$values" \
+              --skip-schema-validation --set "${case%%|*}" 2>&1); then
+              echo "accepted: ${case%%|*}" >&2
+              exit 1
+            fi
+            grep -Fq "${case#*|}" <<< "$out"
+          done
+          # The sync deployment, alone and beside the read service. It has no Service,
+          # no ingress rule and no proxy.
+          sync="$chart/examples/sync-values.yaml"
+          helm lint --strict "$chart" -f "$sync"
+          synced=$(helm template source-worker "$chart" -f "$sync")
+          printf '%s\n' "$synced" | kubeconform -strict -summary -kubernetes-version 1.30.0
+          test "$(grep -c '^kind: ' <<< "$synced")" = 3
+          grep -Fq 'command: [python, -IBu, -m, loom_source_worker.sync_main]' <<< "$synced"
+          if grep -Eq '^kind: Service$|ingress:|nginx' <<< "$synced"; then
+            echo "rendered: a listener for the sync deployment" >&2
+            exit 1
+          fi
+          helm template source-worker "$chart" -f "$values" -f "$sync" --set enabled=true \
+            --set-string sync.inputs.credentialsSecret=source-sync-credentials \
+            | kubeconform -strict -summary -kubernetes-version 1.30.0
+          for case in \
+            'sync.network.dns.nameservers=null|source sync needs at least one DNS nameserver' \
+            'sync.network.httpsCidrs=null,sync.network.httpsPods=null|source sync needs at least one HTTPS egress' \
+            'sync.network.httpsPods[0].matchLabels=null|needs nonempty matchLabels' \
+            'sync.network.httpsCidrs[0].port=null|HTTPS egress needs a port'; do
+            if helm template source-worker "$chart" -f "$sync" --set "${case%%|*}"; then
+              echo "accepted: ${case%%|*}" >&2
+              exit 1
+            fi
+            if out=$(helm template source-worker "$chart" -f "$sync" \
+              --skip-schema-validation --set "${case%%|*}" 2>&1); then
+              echo "accepted without the schema: ${case%%|*}" >&2
+              exit 1
+            fi
+            grep -Fq "${case#*|}" <<< "$out"
+          done

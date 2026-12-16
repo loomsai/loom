@@ -37,6 +37,15 @@ async def main() -> None:
     except RateLimited as e:
         _after: float = e.retry_after_s
     await agent.memory.set("k", "v", tags=["t"], ttl_seconds=60, on_expire="tombstone")
+    await agent.memory.set(
+        "k2",
+        "v",
+        proposed=True,
+        citations=[{"ref": {"key": "doc://a", "version": 3}, "quote": "the quoted words here"}],
+    )
+    await agent.conflicts.resolve(
+        "m1", "confirm", peer_id="m2", reason="r", approved_sha256="a", peer_approved_sha256="b"
+    )
     got = await agent.memory.get("k", fields=["value"])
     if got is not None:
         _value: object = got.get("value")

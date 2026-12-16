@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 
 from server.core.ch import sequential_reads, set_query_tag
+from server.core.datetimes import parse_iso_dt
 from server.core.diagnostics import private_work
 from server.knowledge.app.search import ChunkHit, HybridSearchQuery
 from server.knowledge.app.source_access import Admitted, ReadPlan
 from server.knowledge.app.source_ranking import RankedHit, ordinary_families, rank
-from server.knowledge.app.source_search import Hydrated, _chunk_key, discover, hydrate, recheck
+from server.knowledge.app.source_search import Hydrated, discover, hydrate, recheck
 from server.knowledge.app.source_search_proofs import SearchProofs
-from server.knowledge.store.source_candidates import ChunkKey, Leg
+from server.knowledge.store.source_candidates import ChunkKey, Leg, chunk_key
 
 
 @dataclass
@@ -22,6 +24,9 @@ class _Pass:
     fallback: list[ChunkHit]
     top_k: int
     lexical_weight: float
+    # The date of the copy that filled the `recent` leg's pool, where its stream was
+    # closed; None when the stream ended, and for any other leg.
+    mirrored_through: datetime | None = None
 
     def ranked(self, checked: dict[ChunkKey, Admitted]) -> list[RankedHit]:
         mirrored = {
@@ -29,12 +34,12 @@ class _Pass:
                 replace(
                     item,
                     admitted=replace(
-                        checked[_chunk_key(item.admitted.candidate)],
+                        checked[chunk_key(item.admitted.candidate)],
                         candidate=item.admitted.candidate,
                     ),
                 )
                 for item in pool
-                if _chunk_key(item.admitted.candidate) in checked
+                if chunk_key(item.admitted.candidate) in checked
             ]
             for leg, pool in self.mirrored.items()
         }
@@ -82,6 +87,7 @@ class SearchPasses:
         """Gather a statically selected pass without exposing provisional rankings."""
         set_query_tag("knowledge.mirror.search_pass")
         mirrored = {}
+        filled: dict[Leg, Admitted] = {}
         try:
             with private_work(), sequential_reads():
                 if self._model and query.embedding_model != self._model:
@@ -93,11 +99,23 @@ class SearchPasses:
                     legs=legs,
                     limit=query.top_k,
                     ordinary=ordinary_families({leg: ordinary.get(leg, []) for leg in legs}),
+                    filled=filled,
                 )
                 mirrored = await hydrate(self.plan, candidates, model=query.embedding_model)
         except Exception:  # noqa: BLE001 — a failed conditional pass must disclose no partial mirrors
             self.plan.failed = True
-        self._passes.append(_Pass(ordinary, mirrored, legs, fallback, top_k, lexical_weight))
+        last = filled.get("recent")
+        through = None if last is None else parse_iso_dt(last.candidate.get("dated_at"))
+        self._passes.append(
+            _Pass(ordinary, mirrored, legs, fallback, top_k, lexical_weight, through)
+        )
+
+    def mirrored_through(self) -> datetime | None:
+        """The earliest date at which a pass over mirrored copies ordered by date was
+        closed with its pool full: copies of that second and older may be unread. None
+        when every such pass read to its end."""
+        cuts = [p.mirrored_through for p in self._passes if p.mirrored_through is not None]
+        return min(cuts, default=None)
 
     async def finish(self) -> list[list[RankedHit]]:
         """Return final pass pools; route selection and providers run only after this."""
@@ -110,7 +128,7 @@ class SearchPasses:
                         retained.setdefault(leg, []).extend(item.admitted for item in pool)
                 refreshed = await recheck(self.plan, retained)
                 checked = {
-                    _chunk_key(item.candidate): item for pool in refreshed.values() for item in pool
+                    chunk_key(item.candidate): item for pool in refreshed.values() for item in pool
                 }
                 if self.plan.failed or self.plan.unread:
                     checked = {}

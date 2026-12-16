@@ -387,16 +387,18 @@ describe("All documents", () => {
       if (places.includes("col-legal")) throw REFUSED;
       return { rows: EVERY.filter((r) => places.includes(r.namespace)), next_cursor: null };
     });
-    api.searchKnowledge.mockResolvedValue([
-      {
-        source_uri: "runbooks/drain.md",
-        chunk_idx: 0,
-        content: "Drain it.",
-        section: "",
-        score: 1,
-        namespace: "col-eng",
-      },
-    ]);
+    api.searchKnowledge.mockResolvedValue({
+      results: [
+        {
+          source_uri: "runbooks/drain.md",
+          chunk_idx: 0,
+          content: "Drain it.",
+          section: "",
+          score: 1,
+          namespace: "col-eng",
+        },
+      ],
+    });
     render(<Documents />);
     await screen.findByText("Drain a lane");
     fireEvent.click(screen.getAllByRole("button", { name: "Find a passage" })[0]);
@@ -840,9 +842,9 @@ describe("The Library's search scope", () => {
     ["is still reading", () => new Promise(() => {})],
   ] as const) {
     it(`drops the passages found here when the search goes everywhere and its read ${what}`, async () => {
-      api.searchKnowledge.mockResolvedValue([
-        { source_uri: "runbooks/drain.md", chunk_idx: 0, content: "Drain it.", section: "", score: 1 },
-      ]);
+      api.searchKnowledge.mockResolvedValue({
+        results: [{ source_uri: "runbooks/drain.md", chunk_idx: 0, content: "Drain it.", section: "", score: 1 }],
+      });
       api.listKnowledge.mockImplementation(async (id: { namespace: string }, opts: ListOpts) => {
         if (opts.namespaces?.length) return everywhere();
         return { rows: EVERY.filter((r) => r.namespace === id.namespace), next_cursor: null };
@@ -905,7 +907,7 @@ describe("The Library's search scope", () => {
   });
 
   it("says a passage search cannot run while the list's read of every place failed", async () => {
-    api.searchKnowledge.mockResolvedValue([]);
+    api.searchKnowledge.mockResolvedValue({ results: [] });
     api.listKnowledge.mockImplementation(async (id: { namespace: string }, opts: ListOpts) => {
       if (opts.namespaces?.length) throw new ApiError({ status: 503, code: "BACKEND_UNAVAILABLE", message: "busy" });
       return { rows: EVERY.filter((r) => r.namespace === id.namespace), next_cursor: null };
@@ -928,9 +930,9 @@ describe("The Library's search scope", () => {
   });
 
   it("keeps Find a passage open, with its query and hits, when the search goes everywhere", async () => {
-    api.searchKnowledge.mockResolvedValue([
-      { source_uri: "runbooks/drain.md", chunk_idx: 0, content: "Drain it.", section: "", score: 1 },
-    ]);
+    api.searchKnowledge.mockResolvedValue({
+      results: [{ source_uri: "runbooks/drain.md", chunk_idx: 0, content: "Drain it.", section: "", score: 1 }],
+    });
     render(<Documents />);
     await screen.findByText("Drain a lane");
     fireEvent.click(screen.getAllByRole("button", { name: "Find a passage" })[0]);

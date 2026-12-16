@@ -17,6 +17,7 @@ from server.knowledge.app.knowledge_search import CheckedSearch, SearchRequest
 from server.knowledge.app.source_access import ReadPlan
 from server.knowledge.app.source_corpus import LostCorpus
 from server.memory.app.ask import cascade, handler, pipeline
+from server.memory.app.ask.context_blocks import AskBlock
 from server.observability import cost_accumulator
 from server.observability.genai import current_stage
 from tests.unit.test_ask_synth_accounting import _ask, make_env
@@ -370,3 +371,96 @@ async def test_repeated_request_cancellation_joins_the_provider_cleanup(world):
             if not task.done():
                 task.cancel()
         await asyncio.gather(*owned, return_exceptions=True)
+
+
+_PRIVATE_HIT = SimpleNamespace(namespace="docs", source_uri="private.md", chunk_idx=0, revision=4)
+_ORDINARY_HIT = SimpleNamespace(namespace="docs", source_uri="public.md", chunk_idx=2, revision=7)
+
+
+class _Knowledge:
+    """Admitted mirrored passages whose document is lost while `lose` says so."""
+
+    mirrored = True
+    passages = None
+
+    def __init__(self, lose):
+        self.lose, self.lost = lose, False
+
+    async def current(self):
+        return AskBlock("private block", 1, (_PRIVATE_HIT,))
+
+    async def ordinary(self):
+        return AskBlock("ordinary block", 1, (_ORDINARY_HIT,))
+
+    def fresh(self):
+        return not self.lost
+
+
+@pytest.mark.parametrize("lose", [True, False])
+async def test_a_discarded_mirrored_attempt_takes_its_notes_with_it(lose):
+    """The mirrored attempt noted a fallback: served, its note stands; discarded for a
+    lost document, the ordinary attempt is served and names only its own."""
+    from server.observability import degradations
+
+    knowledge = _Knowledge(lose)
+
+    async def generate(block, checked):
+        if checked is not None:
+            degradations.partial("llm", "fallback_model_answered", "http_503")
+            knowledge.lost = knowledge.lose
+        return block.text
+
+    degradations.begin()
+    degradations.partial("memory.search", "earlier_note")
+    got = await pipeline._answer_with_knowledge(generate, knowledge, marked=True)
+    assert got == ("ordinary block" if lose else "private block")
+    attempt = [] if lose else ["llm: fallback_model_answered (http_503)"]
+    assert degradations.current() == ["memory.search: earlier_note", *attempt]
+
+
+async def test_a_served_mirrored_attempt_keeps_the_answer_out_of_the_callers_caches():
+    """The attempt's code grounding cut a literal read, which names nothing: the mark
+    reaches the unit `memory.ask` builds its answer in, so no precedent keeps it."""
+    from server.observability import degradations
+
+    async def generate(block, _checked):
+        degradations.unkeepable()
+        return block.text
+
+    degradations.begin()
+    with degradations.unit():
+        got = await pipeline._answer_with_knowledge(generate, _Knowledge(False), marked=True)
+        assert got == "private block" and degradations.current() == []
+        assert not degradations.keepable()
+
+
+async def test_a_mirrored_attempt_that_fails_keeps_its_notes():
+    from server.observability import degradations
+
+    async def generate(_block, _checked):
+        degradations.partial("llm", "fallback_model_answered", "http_503")
+        raise RuntimeError("synthesis failed")
+
+    degradations.begin()
+    with pytest.raises(RuntimeError):
+        await pipeline._answer_with_knowledge(generate, _Knowledge(False), marked=True)
+    assert degradations.current() == ["llm: fallback_model_answered (http_503)"]
+
+
+@pytest.mark.parametrize("lose", [True, False])
+async def test_an_ask_that_fell_back_receipts_the_block_the_model_was_given(lose):
+    """The served answer's passages are those of the block its generation was called
+    with: after a lost mirrored attempt the ordinary block's, and none of the discarded
+    attempt's."""
+    from server.memory.app.ask.result import MemoryAskResult
+
+    knowledge = _Knowledge(lose)
+
+    async def generate(block, checked):
+        if checked is not None:
+            knowledge.lost = knowledge.lose
+        return MemoryAskResult(knowledge_hits=block.hits, knowledge_passages=list(block.passages))
+
+    got = await pipeline._answer_with_knowledge(generate, knowledge, marked=True)
+    assert got.knowledge_passages == [_ORDINARY_HIT if lose else _PRIVATE_HIT]
+    assert got.knowledge_hits == 1

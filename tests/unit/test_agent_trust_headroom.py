@@ -1,6 +1,7 @@
-"""How far each agent trust is towards its --max-agents: counted as the cap
-counts (every live namespace of the trust's org carrying its mark; a released
-one does not count), for active agent trusts only, and exported per trust."""
+"""The agent trusts as deployment totals: live agents counted as the cap counts
+(every live namespace of the trust's org carrying its mark; a released one does
+not count), the active trusts, those at their --max-agents and those that made
+many agents in a short window, folded in SQL with no trust or org label."""
 
 from __future__ import annotations
 
@@ -28,11 +29,16 @@ def _trust(
     )
 
 
-def _namespace(ns: str, tags: list[str], *, org: str = "acme", active: str = "true") -> str:
+def _namespace(
+    ns: str, tags: list[str], *, org: str = "acme", active: str = "true", age_s: int = 86_400
+) -> str:
     return (
-        "INSERT INTO loom.namespaces (org, namespace, owner_email, tags, active) "
-        f"VALUES ('{org}', '{ns}', 'sa:x', {tags!r}, {active})"
+        "INSERT INTO loom.namespaces (org, namespace, owner_email, tags, active, created_at) "
+        f"VALUES ('{org}', '{ns}', 'sa:x', {tags!r}, {active}, now() - {age_s})"
     )
+
+
+_PARAMS = {"surge": 50, "window": 600}
 
 
 @pytest.mark.skipif(CLICKHOUSE is None, reason="needs the clickhouse binary")
@@ -41,7 +47,7 @@ def test_the_census_counts_what_the_cap_counts() -> None:
         [
             ddl("machine_identities"),
             ddl("namespaces"),
-            _trust("fleet", max_agents=4),
+            _trust("fleet", max_agents=2),
             _trust("idle", max_agents=10),
             _trust("bot", agent_claim=""),  # one bot, no agents
             _trust("gone", active=0),
@@ -52,12 +58,31 @@ def test_the_census_counts_what_the_cap_counts() -> None:
             _namespace("fleet-x", ["machine:fleetwood"]),
             _namespace("team", ["x"]),
         ],
-        f"SELECT * FROM ({otel_probes._AGENT_TRUSTS_SQL}) ORDER BY trust",
+        otel_probes._AGENT_TRUSTS_SQL,
+        _PARAMS,
     )
-    assert rows == [
-        {"org": "acme", "trust": "fleet", "max_agents": 4, "made": 2},
-        {"org": "acme", "trust": "idle", "max_agents": 10, "made": 0},
-    ]
+    # two live agents of fleet, which is at its cap of 2; two active trusts with a claim
+    assert rows == [{"agents": 2, "at_cap": 1, "trusts": 2, "surging": 0}]
+
+
+@pytest.mark.skipif(CLICKHOUSE is None, reason="needs the clickhouse binary")
+def test_a_trust_that_made_many_agents_in_the_window_is_surging() -> None:
+    fast = [_namespace(f"fast-{i}", ["machine:fast"], age_s=60) for i in range(60)]
+    slow = [_namespace(f"slow-{i}", ["machine:slow"], age_s=1_440 * i) for i in range(60)]
+    rows = run(
+        [
+            ddl("machine_identities"),
+            ddl("namespaces"),
+            _trust("fast", max_agents=100),
+            _trust("slow", max_agents=100),
+            *fast,
+            *slow,
+        ],
+        otel_probes._AGENT_TRUSTS_SQL,
+        _PARAMS,
+    )
+    # 60 agents in the last ten minutes against 60 spread over a day
+    assert rows == [{"agents": 120, "at_cap": 0, "trusts": 2, "surging": 1}]
 
 
 def test_the_census_reads_the_mark_agents_gives_a_namespace() -> None:
@@ -65,23 +90,39 @@ def test_the_census_reads_the_mark_agents_gives_a_namespace() -> None:
     assert f"'{agents.TAG_PREFIX}'" in otel_probes._AGENT_TRUSTS_SQL
 
 
-def test_each_trust_reports_its_agents_and_its_share_of_the_cap() -> None:
-    series = otel_probes._agent_trust_series_from_rows(
-        [("acme", "fleet", 4, 3), ("acme", "idle", 10, 0)]
-    )
-    fleet = {"loom.org": "acme", "loom.trust": "fleet"}
-    idle = {"loom.org": "acme", "loom.trust": "idle"}
-    assert series == {
-        "agent_trust_agents": [(3.0, fleet), (0.0, idle)],
-        "agent_trust_used_ratio": [(0.75, fleet), (0.0, idle)],
+def test_the_probe_exports_one_unlabelled_point_per_total(monkeypatch: pytest.MonkeyPatch) -> None:
+    from server.settings import settings
+
+    sent: list[dict[str, int]] = []
+
+    class _Client:
+        def query(self, sql: str, parameters: dict[str, int]) -> object:
+            sent.append(parameters)
+            return type("R", (), {"result_rows": [(7, 1, 3, 1)]})()
+
+    monkeypatch.setattr(otel_probes, "_probe_client", _Client)
+    monkeypatch.setattr(settings, "otel_trust_surge_agents", 5)
+    monkeypatch.setattr(settings, "otel_trust_surge_window_s", 120)
+    assert otel_probes._probe_agent_trusts() == {
+        "agent_trust_agents": [(7.0, {})],
+        "agent_trusts_at_cap": [(1.0, {})],
+        "agent_trusts": [(3.0, {})],
+        "agent_trusts_surging": [(1.0, {})],
     }
+    assert sent == [{"surge": 5, "window": 120}]
 
 
 def test_the_gauges_are_registered_only_with_a_probe() -> None:
+    names = {
+        "loom.auth.trust_agents",
+        "loom.auth.trusts",
+        "loom.auth.trusts_at_cap",
+        "loom.auth.trusts_surging",
+    }
     meter = _Meter()
     metrics_gauges.register_state_gauges(meter, ch_probe=dict)
-    assert not any(n.startswith("loom.auth.trust_agents") for n in meter.gauges)
+    assert not names & set(meter.gauges)
     meter = _Meter()
     metrics_gauges.register_state_gauges(meter, ch_probe=dict, agent_trusts_probe=dict)
-    assert {"loom.auth.trust_agents", "loom.auth.trust_agents_used_ratio"} <= set(meter.gauges)
-    assert "--max-agents" in meter.descriptions["loom.auth.trust_agents_used_ratio"]
+    assert names <= set(meter.gauges)
+    assert "loom.auth.trust_agents_used_ratio" not in meter.gauges

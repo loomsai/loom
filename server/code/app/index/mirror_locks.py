@@ -13,7 +13,7 @@ import re
 import time
 from collections.abc import AsyncIterator
 
-from server.code.app.index.repo_modes import lock_file_mode
+from server.code.app.index.repo_modes import lock_file_mode, prepare_lock_file
 
 # A clone's temp tree beside its mirror: `<mirror>.partial-<pid>-<monotonic ns>`.
 _PARTIAL = re.compile(r"\A(.+)\.partial-\d+-\d+")  # fullmatch only
@@ -44,16 +44,10 @@ def try_lock(path: str) -> int | None:
     return fd
 
 
-def _prepare_lock(path: str) -> int:
-    """Make the lock's directory and return the mode to create the lock file `path` at."""
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    return lock_file_mode(path)
-
-
 async def lock_file(path: str) -> int:
     """An fd holding an exclusive lock on `path`, polled for, so a cancelled
     wait holds nothing."""
-    mode = await asyncio.to_thread(_prepare_lock, path)
+    mode = await asyncio.to_thread(prepare_lock_file, path)
     # On the loop, as entry_lock opens its own: an open in a thread a cancellation
     # abandons would leak its fd.
     fd = os.open(path, os.O_RDWR | os.O_CREAT, mode)

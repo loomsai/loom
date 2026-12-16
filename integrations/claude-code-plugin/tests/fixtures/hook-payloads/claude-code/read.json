@@ -1,0 +1,10 @@
+{
+  "session_id": "0b9d3c1e-cc01",
+  "transcript_path": "{cwd}/transcript.jsonl",
+  "cwd": "{cwd}",
+  "permission_mode": "default",
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Read",
+  "tool_input": { "file_path": "{cwd}/src/a.cpp", "offset": 10, "limit": 40 },
+  "tool_use_id": "toolu_01read"
+}

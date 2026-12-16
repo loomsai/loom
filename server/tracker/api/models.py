@@ -19,6 +19,7 @@ from pydantic import (
     model_serializer,
 )
 
+from server.core.past_time import Coverage
 from server.operations.base import MCP_HIDDEN
 
 # One frame, symbol, trace line or path: a deep template frame runs to a few thousand
@@ -571,15 +572,20 @@ class TrackerDuplicateCheckOutput(BaseModel):
     # On none / related, PRs that may already address the
     # draft (code.pr_check) — [{number, title, state, relation, score, merged_at}]
     related_prs: list[dict[str, Any]] = Field(default_factory=list)
+    # Set when `as_of` was sent: which items existed and whether each was closed are as
+    # of that instant (level `identified`); their titles, texts, vectors and the
+    # thresholds are today's, so the block is never complete.
+    coverage: Coverage | None = None
 
 
 class TrackerSourceListInput(BaseModel):
     """The tracker sources of an org: every configured source with
     its contract verdict, breaker and freshness, and the tracker namespaces reading
     it — each with the directory row's effective join rule and the caller's
-    own standing there (`member_role`, `pending_role`), so a card can offer
-    Join / Request / Open without another call. Org-level: any signed-in
-    principal of the org may read it; no user or password is ever returned."""
+    own grant and request there (`member_role`, `pending_role`) and the role it reads
+    the namespace with (`held_role`), so a card can offer Join / Request / Open without
+    another call. Org-level: any signed-in principal of the org may read it; no user or
+    password is ever returned."""
 
     org: str = Field(..., description="The org whose tracker sources to list.")
     # Right after the caller's own add — re-read the registry
@@ -589,13 +595,21 @@ class TrackerSourceListInput(BaseModel):
 
 class TrackerSourceListOutput(BaseModel):
     # [{name, origin: config|registry, host, port, database, configured,
+    #   feed: {provider, last_run_at, ok, error}|None (the last feed run; None when none
+    #         was reported),
     #   contract: {ok: bool|None, summary, checked_at, optional_present[], features{}},
     #   breaker: {state, consecutive_failures},
     #   freshness: {issues, prs, last_refresh_at} (a standard namespace's view; {} when
     #              the source could not be read in time or has none),
-    #   namespaces: [{namespace, kind: "qa", visibility, repos[], classification,
+    #   namespaces: [{namespace, kind: "tracker", visibility, repos[], classification,
     #                 join_policy (effective: open|approval|closed), registered,
-    #                 member_role, pending_role}]}]
+    #                 member_role, pending_role (the caller's own grant and request,
+    #                 which Leave and Withdraw end),
+    #                 held_role (the role the caller holds it with: its own grant's,
+    #                 else an inheriting service account's creator's off a restricted
+    #                 namespace; a delegated token's, as its gate admits it, its
+    #                 creator's within the token's claim and, on a restricted namespace,
+    #                 at most its own grant; "" for none)}]}]
     sources: list[dict[str, Any]] = Field(default_factory=list)
     # Whether tracker.source.add/rotate/remove answer on this
     # deployment (LOOM_TRACKER_SELF_SERVICE_ENABLED) — the page offers the
@@ -612,7 +626,9 @@ class TrackerSourceNamespaceSpec(BaseModel):
         "not listed is never read.",
     )
     restricted: bool = Field(
-        False, description="Private record: a token claim and a direct grant; join by approval."
+        False,
+        description="Private record: a token claim and a direct grant; join by approval, "
+        "or closed when the name is taken back from a closed one.",
     )
     join_policy: Literal["open", "approval"] | None = Field(
         None, description="For a standard namespace: open (default) or approval."
@@ -672,7 +688,8 @@ class TrackerSourceAddOutput(BaseModel):
     contract: dict[str, Any] = Field(default_factory=dict)
     # Roles the credential holds; the read-only check reads their grants too.
     roles: list[str] = Field(default_factory=list)
-    # `admin` when the caller becomes the namespaces' first admin; "" with auth off.
+    # `admin` when the caller (a delegated token: the account that created it) becomes the
+    # namespaces' first admin; "" with auth off.
     my_role: str = ""
     # A dry run says what it would write and writes nothing;
     # view_templates = table → a CREATE OR REPLACE VIEW draft for each
@@ -828,6 +845,9 @@ class TrackerSourceRemoveOutput(BaseModel):
     deactivated: bool = False
     # The source's tracker namespaces that were deleted; one that failed is left out.
     namespaces_retired: list[str] = Field(default_factory=list)
+    # The source's tracker namespaces kept because a legal hold is active on them; release
+    # the holds, then delete each with `namespace.delete`.
+    namespaces_under_legal_hold: list[str] = Field(default_factory=list)
 
 
 class TrackerLinksInput(_TrackerIdentity):

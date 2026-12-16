@@ -32,6 +32,8 @@ from typing import Any, NamedTuple
 
 ROOT = Path(__file__).resolve().parents[2]
 NOTES_FILE = ROOT / "release-notes.md"
+# release.yml reads the merged release pull request's notes up to this line.
+NOTES_END = "<!-- end release notes -->"
 TEMPLATE = ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md"
 SEMVER = re.compile(r"(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?")
 FINAL = re.compile(r"\d+\.\d+\.\d+")
@@ -40,16 +42,28 @@ REPOSITORY = "ClickHouse/loom"
 
 
 class Pin(NamedTuple):
-    """One place a file carries the version: `pattern`'s group `v`, found exactly once."""
+    """One place a file carries the version: `pattern`'s group `v`, found exactly once,
+    or with `every` at least once and naming one version wherever it is found."""
 
     path: str
     pattern: str
+    every: bool = False
 
 
 _TOP_JSON = r'^  "version": "(?P<v>[^"]+)",$'
 # npm's lockfile names the package's own version twice: at the top and as packages[""].
 _LOCK_ROOT = r'"packages": \{\n    "": \{\n      "name": "[^"]+",\n      "version": "(?P<v>[^"]+)"'
 _PROJECT = r'^version = "(?P<v>[^"]+)"$'
+_SKILL = r'^  version: "(?P<v>[^"]+)"$'
+# A generated skill bundle states its version to tools and to the model that reads it
+# (`scripts/codegen/standalone_skills.py`).
+_BUNDLES = [
+    Pin(f"skills/{skill}/SKILL.md", pattern)
+    for skill in ("loom-memory", "loom-code", "loom-status")
+    for pattern in (_SKILL, r"^Loom version of this copy: (?P<v>\S+)$")
+]
+
+_FRAMEWORKS = "docs/features/integrations/frameworks.md"
 
 # The version every other pin follows.
 SERVER = Pin("server/__init__.py", r'^__version__ = "(?P<v>[^"]+)"$')
@@ -58,6 +72,9 @@ FOLLOWERS = [
     Pin("uv.lock", r'^name = "clickhouse-loom-server"\nversion = "(?P<v>[^"]+)"$'),
     Pin("server.json", _TOP_JSON),
     Pin("sdk/python/pyproject.toml", _PROJECT),
+    # Loom Lite's package and the server release it installs.
+    Pin("lite/pyproject.toml", _PROJECT),
+    Pin("lite/pyproject.toml", r'"clickhouse-loom-server\[[a-z0-9,-]+\]==(?P<v>[^"]+)"'),
     Pin("sdk/python/loom/_version.py", r'^__version__ = "(?P<v>[^"]+)"$'),
     Pin("sdk/typescript/package.json", _TOP_JSON),
     Pin("sdk/typescript/package-lock.json", _TOP_JSON),
@@ -70,9 +87,15 @@ FOLLOWERS = [
     Pin(".cursor-plugin/plugin.json", _TOP_JSON),
     Pin("plugin.json", _TOP_JSON),
     Pin("gemini-extension.json", _TOP_JSON),
-    Pin("skills/loom-code/SKILL.md", r'^  version: "(?P<v>[^"]+)"$'),
-    Pin("skills/loom/SKILL.md", r'^  version: "(?P<v>[^"]+)"$'),
+    Pin("skills/loom/SKILL.md", _SKILL),
+    *_BUNDLES,
     Pin("deploy/helm/loom/Chart.yaml", r'^appVersion: "(?P<v>[^"]+)"$'),
+    # Install commands in the docs name the release, which the image serves through
+    # `help.search`: a version PyPI or npm does not have fails the command.
+    Pin(_FRAMEWORKS, r"clickhouse-loom(?:\[[a-z0-9,-]+\])?==(?P<v>\d+\.\d+\.\d+)", every=True),
+    Pin(_FRAMEWORKS, r"@clickhouse/loom@(?P<v>\d+\.\d+\.\d+)", every=True),
+    Pin("docs/features/integrations/mcp-clients.md", r"--ref v(?P<v>\d+\.\d+\.\d+)$", every=True),
+    Pin("docs/features/integrations/gemini-cli.md", r"--ref v(?P<v>\d+\.\d+\.\d+)$", every=True),
 ]
 PINS = [SERVER, *FOLLOWERS]
 CHART = Pin("deploy/helm/loom/Chart.yaml", r"^version: (?P<v>\S+)$")
@@ -101,11 +124,12 @@ class PinError(ValueError):
         self.reason = reason
 
 
-def _match(pin: Pin, text: str) -> re.Match[str]:
+def _matches(pin: Pin, text: str) -> list[re.Match[str]]:
     found = list(re.finditer(pin.pattern, text, re.MULTILINE))
-    if len(found) != 1:
-        raise PinError(pin.path, f"{pin.pattern!r} matches {len(found)} times, not once")
-    return found[0]
+    if len(found) != 1 and not (pin.every and found):
+        wanted = "at least once" if pin.every else "once"
+        raise PinError(pin.path, f"{pin.pattern!r} matches {len(found)} times, not {wanted}")
+    return found
 
 
 def _text(path: str, root: Path) -> str:
@@ -116,7 +140,10 @@ def _text(path: str, root: Path) -> str:
 
 
 def read(pin: Pin, root: Path = ROOT) -> str:
-    return _match(pin, _text(pin.path, root)).group("v")
+    named = sorted({m.group("v") for m in _matches(pin, _text(pin.path, root))})
+    if len(named) != 1:
+        raise PinError(pin.path, f"{pin.pattern!r} names {', '.join(named)}, not one version")
+    return named[0]
 
 
 def check(tag_version: str | None = None, root: Path = ROOT) -> list[tuple[str, str]]:
@@ -143,8 +170,8 @@ def check(tag_version: str | None = None, root: Path = ROOT) -> list[tuple[str, 
 
 def validate(version: str, root: Path = ROOT) -> None:
     """Refuse a final version the files cannot take, before any `gh` call or
-    write: every pin is found once, the chart's own version parses, and the version
-    is not below the current one."""
+    write: every pin is found as `Pin` says and names one version, the chart's own
+    version parses, and the version is not below the current one."""
     for pin in FOLLOWERS:
         read(pin, root)
     chart = read(CHART, root)
@@ -166,8 +193,10 @@ def bump(version: str, chart: str, root: Path = ROOT) -> None:
         if pin.path not in texts:
             texts[pin.path] = _text(pin.path, root)
         text = texts[pin.path]
-        start, end = _match(pin, text).span("v")
-        texts[pin.path] = text[:start] + value + text[end:]
+        for found in reversed(_matches(pin, text)):  # from the end, so earlier spans hold
+            start, end = found.span("v")
+            text = text[:start] + value + text[end:]
+        texts[pin.path] = text
     for path, text in texts.items():
         (root / path).write_text(text, encoding="utf-8")
 
@@ -202,10 +231,18 @@ def _version_of(tag: str) -> str:
     return tag.removeprefix("v")
 
 
+# Final tags whose tag run published nothing (no image, GitHub Release or package).
+# A v* tag is never moved or deleted, so it stays, and no release starts its notes
+# from one or rehearses an upgrade over it.
+UNRELEASED = frozenset({"v1.4.0"})
+
+
 def previous_release(version: str, root: Path = ROOT) -> str:
-    """The highest final v* tag below `version`."""
+    """The highest final v* tag below `version` that was released (not UNRELEASED)."""
     listed = _git(root, "tag", "--list", "v*")
-    finals = [t for t in listed.stdout.split() if FINAL.fullmatch(_version_of(t))]
+    finals = [
+        t for t in listed.stdout.split() if FINAL.fullmatch(_version_of(t)) and t not in UNRELEASED
+    ]
     older = [t for t in finals if parse(_version_of(t)) < parse(version)]
     if not older:
         raise ValueError(f"no final release tag below {version} (are the tags fetched?)")
@@ -239,45 +276,50 @@ def refuse_tagged(version: str, root: Path = ROOT) -> None:
         raise ValueError(f"v{version} is already tagged: prepare the next version")
 
 
+_NEXT_PATCH = (
+    "If no v{final} run passed its version job, the release run published nothing: add"
+    " v{final} to UNRELEASED in scripts/release/prepare.py and release the next patch from"
+    ' the commit that should ship. Otherwise "Re-run failed jobs" on that run skips this'
+    " check. What the re-run cannot publish (a scan finding or a build that needs a fix, a"
+    ' refused ClickHouse downgrade, a run past 30 days or after "Re-run all jobs") ships as'
+    " the next patch, with v{final} in UNRELEASED if the run published nothing"
+)
+
+
 def check_tag(tag_version: str, root: Path = ROOT) -> str | None:
     """An error for a tag that breaks the candidate order, or None.
 
     Once `vX.Y.Z` is out, a candidate of it is refused three ways: on the
     final's commit (run the final), numbered below the highest-numbered
-    candidate on that commit (nothing to run, and its tag stays), or any other
-    (a stray, to delete). A final `vX.Y.Z` is refused on another commit than its
-    highest-numbered candidate."""
+    candidate on that commit (nothing to run), or any other (a stray). A
+    final `vX.Y.Z` is refused on another commit than its highest-numbered
+    candidate. A `v*` tag is never moved or deleted, so a refused tag stays,
+    and a fix ships as the next version."""
     final = final_of(tag_version)
     if tag_version != final:  # a candidate, X.Y.Z-rc.N
         final_sha = _tag_sha(root, f"v{final}")
         if not final_sha:
             return None
         if final_sha == _sha(root, "HEAD"):
-            # No deletion advice: the final's runs may read this tag as the one soaked.
             return (
                 f"v{tag_version} is on v{final}'s commit, which is released: run v{final} instead"
             )
         on_final = candidates_at(final, final_sha, root)
         if on_final and _candidate_number(tag_version) < _candidate_number(on_final[0]):
-            # Most likely soaked before on_final[0]; git cannot tell when a tag
-            # was pushed, so its tag is kept.
+            # Most likely soaked before on_final[0].
             return (
                 f"v{tag_version} is numbered below {on_final[0]}, the highest-numbered candidate"
                 f" on v{final}'s commit: nothing to run"
             )
         return (
-            f"v{final} is already tagged: a candidate for it would publish after it;"
-            f" delete this tag (git push origin :refs/tags/v{tag_version}), or, when"
-            f" v{final}'s run published nothing, delete v{final} instead"
-            f" (git push origin :refs/tags/v{final})"
+            f"v{final} is already tagged: a candidate for it would publish after it, so"
+            f" v{tag_version} is not run and its tag stays. {_NEXT_PATCH.format(final=final)}"
         )
     tags = candidates(final, root)
     if tags and _tag_sha(root, tags[-1]) != _sha(root, "HEAD"):
         return (
-            f"v{final} is not on {tags[-1]}'s commit: delete {tags[-1]}"
-            f" (git push origin :refs/tags/{tags[-1]}) if it is a stray;"
-            f" if v{final}'s run published nothing, delete v{final}"
-            f" (git push origin :refs/tags/v{final}) and tag it on {tags[-1]}'s commit"
+            f"v{final} is not on {tags[-1]}'s commit, the highest-numbered candidate's, so"
+            f" it is not run. {_NEXT_PATCH.format(final=final)}"
         )
     return None
 
@@ -286,7 +328,7 @@ def released_chart(tag: str, root: Path = ROOT) -> str:
     """The chart's own version at a release tag."""
     shown = _git(root, "show", f"{tag}:{CHART.path}")
     try:
-        version = _match(CHART, shown.stdout).group("v")
+        version = _matches(CHART, shown.stdout)[0].group("v")
         parse(version)
     except PinError as e:
         raise PinError(CHART.path, f"{e.reason} (at {tag})") from None
@@ -465,7 +507,7 @@ def notes(version: str, previous: str, pulls: list[dict[str, Any]], wire: str) -
     # and its own sections sit one level under it.
     body = wire.strip().split("\n", 1)[1].strip()
     body = re.sub(r"^(#+) ", r"#\1 ", body, flags=re.M)
-    out += [f"### What changed for clients since {previous}", "", body, ""]
+    out += [f"### What changed for clients since {previous}", "", body, "", NOTES_END]
     return "\n".join(out)
 
 

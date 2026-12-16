@@ -5,6 +5,8 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Inbox, TaskEvent, TaskListRow, TaskRow, TaskStatus } from "../../api/tasks";
 import { TaskPanel } from "./TaskPanel";
+import { listTime } from "../../lib/format";
+import { useStore, viewHref } from "../../lib/state";
 import { must } from "../../test/must";
 
 // The panel is a document, the footer is the verb. Sections come from the brief; the
@@ -112,10 +114,15 @@ vi.mock("../../api/tasks", async (importOriginal) => {
       ev(7, "lease_expired", "process:task_lease_sweep", 1, { reason: "lease of 'reporter' expired" }),
     ]),
     listPolicies: vi.fn(async () => []),
-    listTasks: vi.fn(async () => ({ tasks: [], truncated: false })),
+    listTasks: vi.fn(async () => ({ tasks: [], truncated: false, ignoredArgs: [] })),
   };
 });
 import { getTask, listPolicies, listTasks, taskHistory } from "../../api/tasks";
+// A question's panel reads its precedents and its decision.
+vi.mock("../../api/decisions", () => ({
+  listPrecedents: vi.fn(async () => ({ precedents: [], ignoredArgs: [] })),
+  readDecision: vi.fn(async () => null),
+}));
 
 const identity = { org: "dev", namespace: "team" };
 const noop = () => undefined;
@@ -134,6 +141,7 @@ function mount(status: TaskStatus, extra: Partial<TaskRow> = {}, props: Partial<
       onAction={onAction}
       onOpenTask={noop}
       writeReason={null}
+      answerReason={null}
       {...props}
     />,
   );
@@ -145,6 +153,80 @@ describe("TaskPanel", () => {
     vi.clearAllMocks();
   });
   afterEach(cleanup);
+
+  it("an http(s) origin is a link that opens in a new tab; another origin is text", async () => {
+    mount("todo", { origin: "https://github.com/ClickHouse/loom/issues/12" });
+    const panel = await screen.findByRole("complementary", { name: "Task detail" });
+    const link = await within(panel).findByRole("link", {
+      name: "https://github.com/ClickHouse/loom/issues/12 (opens in a new tab)",
+    });
+    expect(link).toHaveAttribute("href", "https://github.com/ClickHouse/loom/issues/12");
+    expect(link).toHaveAttribute("target", "_blank");
+    cleanup();
+    mount("todo", { origin: "jira:ABC-1" });
+    const again = await screen.findByRole("complementary", { name: "Task detail" });
+    expect(await within(again).findByText(/jira:ABC-1/)).toBeInTheDocument();
+    expect(within(again).queryByRole("link", { name: /jira:ABC-1/ })).toBeNull();
+  });
+
+  it("a question's bar answers and dismisses, gated by question.answer's role, and its title is the arrival's", async () => {
+    const question = {
+      kind: "question",
+      status: "blocked" as const,
+      brief: {
+        v: 1,
+        question: "Which retry policy?",
+        options: [
+          { id: "a", label: "Three tries" },
+          { id: "b", label: "Five tries" },
+        ],
+        recommended: "a",
+      },
+    };
+    const onAction = mount("blocked", question, { answerReason: "Needs the writer role in team." });
+    const panel = await screen.findByRole("complementary", { name: "Task detail" });
+    await within(panel).findByText("Which retry policy?");
+    expect(within(panel).getByRole("heading", { name: /UB in JSONObjectReader/ })).toHaveAttribute(
+      "data-focus-key",
+      "task-panel:0123456789abcdef",
+    );
+    // No Objective: the question is the body.
+    expect(within(panel).queryByRole("heading", { name: "Objective" })).toBeNull();
+    const answer = within(panel).getByRole("button", { name: "Answer" });
+    const dismiss = within(panel).getByRole("button", { name: "Dismiss…" });
+    expect(answer).toHaveAttribute("aria-disabled", "true");
+    expect(dismiss).toHaveAttribute("aria-disabled", "true");
+    await userEvent.setup().click(answer);
+    expect(onAction).not.toHaveBeenCalled();
+  });
+
+  it("a question offers Answer only once its brief reads; Dismiss… is there from the start", async () => {
+    let answer!: (t: TaskRow) => void;
+    vi.mocked(getTask).mockImplementationOnce(() => new Promise((r) => (answer = r)));
+    const question = { kind: "question", status: "blocked" as const };
+    render(
+      <TaskPanel
+        identity={identity}
+        row={listRow("blocked", question)}
+        inboxes={[INBOX]}
+        now={NOW}
+        reloadKey={0}
+        onClose={noop}
+        onAction={vi.fn()}
+        onOpenTask={noop}
+        writeReason={null}
+        answerReason={null}
+      />,
+    );
+    const panel = await screen.findByRole("complementary", { name: "Task detail" });
+    // The options come with task.get.
+    expect(within(panel).queryByRole("button", { name: "Answer" })).toBeNull();
+    expect(within(panel).getByRole("button", { name: "Dismiss…" })).toBeInTheDocument();
+    await act(async () => answer(fullRow("blocked", { ...question, brief: { v: 2 } })));
+    await within(panel).findByText("This question's details can't be read.");
+    expect(within(panel).queryByRole("button", { name: "Answer" })).toBeNull();
+    expect(within(panel).getByRole("button", { name: "Dismiss…" })).toBeInTheDocument();
+  });
 
   it("renders the brief as sections with links and mono where the value asks for it, and the header names the handoff", async () => {
     mount("todo");
@@ -219,6 +301,7 @@ describe("TaskPanel", () => {
     vi.mocked(listTasks).mockResolvedValueOnce({
       tasks: [listRow("done"), listRow("done"), listRow("wont_do"), listRow("triage")],
       truncated: false,
+      ignoredArgs: [],
     });
     mount("triage");
     const panel = await screen.findByRole("complementary", { name: "Task detail" });
@@ -287,7 +370,7 @@ describe("TaskPanel", () => {
   });
 
   it("footer per status: blocked unblocks, deferred resumes now (task.resume) and says when the sweeper would, closed short of done reopens, done only copies", async () => {
-    let onAction = mount("blocked", { blocked_on: "sender", reason: "need the exact server flags" });
+    mount("blocked", { blocked_on: "sender", reason: "need the exact server flags" });
     let f = await footerOf();
     expect(buttons(f)).toEqual(["More actions", "Won't do…", "Unblock"]);
     expect(screen.getByRole("heading", { name: "Blocked on sender" })).toBeInTheDocument();
@@ -302,7 +385,7 @@ describe("TaskPanel", () => {
     expect(screen.getByText("need the exact server flags")).toBeInTheDocument();
     cleanup();
 
-    onAction = mount("deferred", { reason: "binary for merge SHA not built yet", resume_at: iso(-120) });
+    const onAction = mount("deferred", { reason: "binary for merge SHA not built yet", resume_at: iso(-120) });
     f = await footerOf();
     expect(buttons(f)).toEqual(["More actions", "Won't do…", "Resume now"]);
     expect(screen.getByRole("complementary", { name: "Task detail" })).toHaveTextContent("resumes in 2h");
@@ -351,6 +434,7 @@ describe("TaskPanel", () => {
         now={NOW}
         reloadKey={0}
         writeReason={null}
+        answerReason={null}
         onClose={noop}
         onAction={noop}
         onOpenTask={noop}
@@ -378,6 +462,7 @@ describe("TaskPanel", () => {
         now={NOW}
         reloadKey={0}
         writeReason={null}
+        answerReason={null}
         onClose={noop}
         onAction={noop}
         onOpenTask={noop}
@@ -392,6 +477,7 @@ describe("TaskPanel", () => {
         now={NOW}
         reloadKey={1}
         writeReason={null}
+        answerReason={null}
         onClose={noop}
         onAction={noop}
         onOpenTask={noop}
@@ -400,6 +486,227 @@ describe("TaskPanel", () => {
     await waitFor(() => expect(getTask).toHaveBeenCalledTimes(2));
     expect(taskHistory).toHaveBeenCalledTimes(2);
   });
+
+  // The weekly reminder Loom posts: blocked on a person, with the brief the server wrote.
+  const REMINDER_BRIEF = {
+    objective: "Waiting in team: 3 overdue, 1 due soon, 4 pending proposals (oldest 15 days), 1 open report.",
+    namespace: "team",
+    week: "2027-W03",
+    stewardship: { missing: 0, never_reviewed: 0, out_of_date: 0, overdue: 3, due: 1, nobody_to_act: 2 },
+    responsible: [
+      { account: "ana@example.com", items: 3 },
+      { account: "lead@example.com", items: 1 },
+    ],
+    accounts: ["ana@example.com", "lead@example.com"],
+    more_accounts: 4,
+    waiting: { drafts_pending: 0, proposals_oldest_days: 15, proposals_pending: 4, reports_open: 1 },
+    url: "https://loom.example/admin/review_queue?namespace=team&tab=stewardship",
+  };
+  const reminder = (brief: Record<string, unknown> = REMINDER_BRIEF): Partial<TaskRow> => ({
+    kind: "namespace_reminder",
+    priority: 3,
+    blocked_on: "human",
+    title: "Weekly reminder for team",
+    from_agent: "namespace_reminder",
+    from_subject: "process:namespace_reminder",
+    disclosure: "internal",
+    brief,
+  });
+  const menuItems = async (footer: HTMLElement) => {
+    await userEvent.click(within(footer).getByRole("button", { name: "More actions" }));
+    return screen.getAllByRole("menuitem").map((m) => m.textContent);
+  };
+
+  // Fails when a reminder offers Unblock or Reopen (which queue it for an agent), the Won't do
+  // dialog or Edit brief, or when Dismiss is not the press that closes it. The page sends the
+  // press as task.wont_do with the reason "dismissed" (Tasks.test.tsx).
+  it("a reminder's primary is Dismiss, on the press, with Cancel under More", async () => {
+    const onAction = mount("blocked", reminder());
+    const f = await footerOf();
+    expect(buttons(f)).toEqual(["More actions", "Dismiss"]);
+    await userEvent.click(within(f).getByRole("button", { name: "Dismiss" }));
+    expect(onAction).toHaveBeenCalledTimes(1);
+    expect(onAction).toHaveBeenCalledWith("dismiss", expect.objectContaining({ task_id: "0123456789abcdef" }));
+    expect(await menuItems(f)).toEqual(["Cancel task…", "Copy id"]);
+    cleanup();
+
+    // Once closed it offers no move: Reopen would put it in To do.
+    for (const status of ["wont_do", "cancelled"] as const) {
+      mount(status, { ...reminder(), reason: "dismissed" });
+      const closed = await footerOf();
+      expect(buttons(closed)).toEqual(["More actions"]);
+      expect(await menuItems(closed)).toEqual(["Copy id"]);
+      cleanup();
+    }
+  });
+
+  // Fails when the counts print as raw keys, a zero is drawn, a number is not the brief's, or
+  // the section does not say the counts are those of the post.
+  it("a reminder shows its counts under When posted with the creation time and no Edit brief", async () => {
+    mount("blocked", reminder());
+    const panel = await screen.findByRole("complementary", { name: "Task detail" });
+    await within(panel).findByText(REMINDER_BRIEF.objective);
+    expect(
+      within(panel)
+        .getAllByRole("heading", { level: 3 })
+        .map((h) => h.textContent),
+    ).toEqual(["Objective", "When posted", "Should act", "Timeline"]);
+    const section = (name: string) =>
+      must(within(panel).getByRole("heading", { name }).closest(".tq-sec"), `${name} section`) as HTMLElement;
+    const posted = section("When posted");
+    // The time the task was posted, beside the title, and that the counts are of then.
+    expect(posted).toHaveTextContent(/^When posted42m ago\. These counts are not refreshed\./);
+    expect(
+      [...posted.querySelectorAll("dt")].map((dt) => [dt.textContent, dt.nextElementSibling?.textContent]),
+    ).toEqual([
+      ["Overdue", "3"],
+      ["Due soon", "1"],
+      ["Nobody to act", "2"],
+      ["Proposals waiting", "4"],
+      ["Oldest proposal, days", "15"],
+      ["Open reports", "1"],
+    ]);
+    expect([...section("Should act").querySelectorAll("li")].map((li) => li.textContent)).toEqual([
+      "ana@example.com: 3 items",
+      "lead@example.com: 1 item",
+      "and 4 more",
+    ]);
+    // The brief's own keys are not printed as inputs.
+    for (const raw of ["more accounts", "proposals pending", "accounts", "week"])
+      expect(within(panel).queryByText(raw)).toBeNull();
+    expect(await menuItems(await footerOf())).not.toContain("Edit brief");
+    cleanup();
+
+    // A brief with no account lists none, and one of another shape draws no count.
+    mount("blocked", reminder({ objective: "Waiting in team: 1 open report.", namespace: "team", waiting: [] }));
+    const bare = await screen.findByRole("complementary", { name: "Task detail" });
+    await within(bare).findByText("Waiting in team: 1 open report.");
+    expect(within(bare).queryByRole("heading", { name: "Should act" })).toBeNull();
+    expect(within(bare).getByText("The reminder names no count.")).toBeInTheDocument();
+  });
+
+  // Fails when a reminder about the page's namespace leaves the app, or one about another
+  // namespace opens this namespace's tab.
+  it("the link is in-app for the page's namespace and the brief's address for another", async () => {
+    window.history.replaceState(null, "", "/tasks?inbox=private-bot");
+    mount("blocked", reminder());
+    const panel = await screen.findByRole("complementary", { name: "Task detail" });
+    expect(within(panel).queryByRole("link", { name: /Open Stewardship/ })).toBeNull();
+    await userEvent.click(await within(panel).findByRole("button", { name: "Open Stewardship" }));
+    expect(useStore.getState().view).toBe("admin:review_queue");
+    expect(new URLSearchParams(window.location.search).get("tab")).toBe("stewardship");
+    cleanup();
+
+    const url = "https://loom.example/admin/review_queue?namespace=support&tab=stewardship";
+    mount("blocked", reminder({ ...REMINDER_BRIEF, namespace: "support", url }));
+    const other = await screen.findByRole("complementary", { name: "Task detail" });
+    expect(await within(other).findByRole("link", { name: /^Open Stewardship of support/ })).toHaveAttribute(
+      "href",
+      url,
+    );
+    expect(within(other).queryByRole("button", { name: "Open Stewardship" })).toBeNull();
+    cleanup();
+
+    // An address that is not absolute is no link: the namespace is named.
+    mount(
+      "blocked",
+      reminder({ ...REMINDER_BRIEF, namespace: "support", url: "/admin/review_queue?namespace=support" }),
+    );
+    const named = await screen.findByRole("complementary", { name: "Task detail" });
+    expect(await within(named).findByText("The items are in support.")).toBeInTheDocument();
+    expect(within(named).queryByRole("link", { name: /Open Stewardship/ })).toBeNull();
+    expect(within(named).queryByRole("button", { name: "Open Stewardship" })).toBeNull();
+  });
+
+  // The brief of a namespace with sources whose copies are withheld: a count and the epoch
+  // second the first deletion is due at.
+  const DUE = Math.floor(NOW / 1000) + 5 * 86_400;
+  const withSources = (waiting: Record<string, unknown> = { sources_withheld: 2, sources_delete_at: DUE }) => ({
+    ...REMINDER_BRIEF,
+    waiting: { ...REMINDER_BRIEF.waiting, ...waiting },
+  });
+  const postedSection = async () => {
+    const panel = await screen.findByRole("complementary", { name: "Task detail" });
+    await within(panel).findByText(REMINDER_BRIEF.objective);
+    const posted = within(panel).getByRole("heading", { name: "When posted" }).closest(".tq-sec");
+    return must(posted, "When posted section") as HTMLElement;
+  };
+
+  // Fails when the deletion time is a count row, the sentence or its link is missing, one
+  // source reads in the plural, or a brief without the keys draws a sentence.
+  it("the two keys render as one sentence with the link", async () => {
+    mount("blocked", reminder(withSources()));
+    const posted = await postedSection();
+    expect([...posted.querySelectorAll("dt")].map((dt) => dt.textContent)).toEqual([
+      "Overdue",
+      "Due soon",
+      "Nobody to act",
+      "Proposals waiting",
+      "Oldest proposal, days",
+      "Open reports",
+    ]);
+    const due = new Date(DUE * 1000).toISOString();
+    const line = must(
+      within(posted)
+        .getByText(/withheld copies/)
+        .closest("p"),
+      "the sentence",
+    );
+    expect(line).toHaveTextContent(
+      `2 sources have withheld copies; the first deletion is due ${listTime(due)}. Open Sources`,
+    );
+    expect(must(line.querySelector("time"), "the date")).toHaveAttribute("datetime", due);
+    expect(within(line).getByRole("button", { name: "Open Sources" })).toBeInTheDocument();
+    cleanup();
+
+    // One source, and a brief with no deletion time: the first half alone.
+    mount("blocked", reminder({ ...REMINDER_BRIEF, stewardship: {}, waiting: { sources_withheld: 1 } }));
+    const alone = await postedSection();
+    expect(alone).toHaveTextContent(/not refreshed\.1 source has withheld copies\. Open Sources$/);
+    // The one time left is the task's creation, beside the title.
+    expect(alone.querySelectorAll("time")).toHaveLength(1);
+    expect(within(alone).queryByText("The reminder names no count.")).toBeNull();
+    cleanup();
+
+    // Neither key, or a time with no count: no sentence.
+    for (const waiting of [{}, { sources_delete_at: DUE }]) {
+      mount("blocked", reminder(withSources(waiting)));
+      const none = await postedSection();
+      expect(within(none).queryByText(/withheld copies/)).toBeNull();
+      expect(within(none).queryByText(/Open Sources/)).toBeNull();
+      cleanup();
+    }
+  });
+
+  // Fails when the link of a reminder about the page's namespace leaves the app, or one
+  // about another namespace opens this namespace's sources or an address the brief wrote.
+  it("the link is in-app for the page's namespace and this dashboard's address for another", async () => {
+    window.history.replaceState(null, "", "/tasks?inbox=private-bot");
+    mount("blocked", reminder(withSources()));
+    const posted = await postedSection();
+    expect(within(posted).queryByRole("link", { name: /Open Sources/ })).toBeNull();
+    await userEvent.click(within(posted).getByRole("button", { name: "Open Sources" }));
+    expect(useStore.getState().view).toBe("knowledge");
+    expect(window.location.pathname).toBe(viewHref("knowledge"));
+    expect(new URLSearchParams(window.location.search).get("sources")).toBe("open");
+    cleanup();
+
+    mount("blocked", reminder({ ...withSources(), namespace: "support", url: "https://loom.example/elsewhere" }));
+    const other = await postedSection();
+    expect(within(other).getByRole("link", { name: "Open Sources of support" })).toHaveAttribute(
+      "href",
+      `${viewHref("knowledge")}?namespace=support&sources=open`,
+    );
+    expect(within(other).queryByRole("button", { name: /Open Sources/ })).toBeNull();
+    cleanup();
+
+    // A brief that names no namespace has the sentence and no link.
+    mount("blocked", reminder({ ...withSources(), namespace: "" }));
+    const unnamed = await postedSection();
+    expect(unnamed).toHaveTextContent(/2 sources have withheld copies/);
+    expect(within(unnamed).queryByText(/Open Sources/)).toBeNull();
+  });
+
   // Under 1280 px the page renders the panel as a modal sheet: a dialog named by the task's
   // title that takes the focus, closes on Escape and hands the focus back to the task's row.
   it("as a sheet is a dialog that takes the focus, closes on Escape and returns it to the row", async () => {
@@ -424,6 +731,7 @@ describe("TaskPanel", () => {
                   now={NOW}
                   reloadKey={0}
                   writeReason={null}
+                  answerReason={null}
                   onClose={() => setOpen(false)}
                   onAction={noop}
                   onOpenTask={noop}

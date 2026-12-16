@@ -90,7 +90,7 @@ async def test_pipeline_entry_carries_the_grade(monkeypatch: pytest.MonkeyPatch)
 
     captured: list = []
 
-    async def _capture(bulk_input):
+    async def _capture(bulk_input, **_kw: Any):
         captured.append(bulk_input)
 
         class _Out:
@@ -322,7 +322,7 @@ async def test_an_extracted_fact_with_a_huge_entity_reaches_the_bulk_write(
     (fact,) = _parse_fact_list(json.dumps(reply))
     captured: list = []
 
-    async def _capture(bulk_input):
+    async def _capture(bulk_input, **_kw: Any):
         captured.append(bulk_input)
 
         class _Out:

@@ -170,6 +170,52 @@ def test_an_event_no_rule_names_is_queued_as_usual(
     assert ch.inserts == [] and [e.operation for e in queued] == ["memory.set"]
 
 
+def test_an_exposure_a_breadth_rule_counts_is_written_before_the_answer(
+    witness: tuple[_Recorder, list[AgentEvent]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read's exposure row is sent in the read batch after the answer, except one a
+    breadth rule counts: a waited insert in the request tail, so the caller's next call
+    is decided with it. A read no rule counts joins the batch."""
+    from server.identity.app import history_policy
+    from server.memory.app import exposure_ledger
+    from server.memory.store import exposure_ledger as exposure_store
+
+    ch, _ = witness
+    breadth = R.parse_rule(
+        {
+            "policy_id": "b",
+            "effect": "forbid",
+            "actions": ["memory.search"],
+            "condition": {
+                "op": "breadth_within",
+                "within": "1h",
+                "operation": ["memory.get"],
+                "cmp": "gt",
+                "value": 100,
+            },
+        }
+    )
+
+    async def _rules(org: str, ns: str, ch: Any = None) -> list[R.PolicyRule]:
+        return [breadth]
+
+    monkeypatch.setattr(history_policy, "rules_for", _rules)
+    monkeypatch.setattr(settings, "memory_exposure_ledger_enabled", True)
+
+    async def run() -> list[str]:
+        with in_request() as tail:
+            for op in ("memory.get", "memory.list"):
+                exposure_ledger.record_exposure(operation=op, org="o", namespace="n", keys=["k"])
+            await request_tail.settle(tail)
+        # The answer starts here: the batch has not sent yet.
+        return [row["operation"] for row in exposure_ledger.EXPOSURES.queued]
+
+    assert asyncio.run(run()) == ["memory.list"]
+    ((table, rows, sent),) = ch.inserts
+    assert table == exposure_store.TABLE and rows[0]["operation"] == "memory.get"
+    assert "ts" not in rows[0] and sent == async_insert_settings()
+
+
 def test_rule_windows_end_at_the_servers_now() -> None:
     ctx = R.CallContext(
         org="o", namespace="n", agent="a", user_id="u", session_id="s", operation="memory.delete"
@@ -244,8 +290,12 @@ def test_a_memory_write_lands_its_mark_before_the_answer(monkeypatch: pytest.Mon
     assert landed == [("o", "n")]
 
 
-def test_a_search_after_another_replicas_write_reads_sequentially(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("window_s", "expected", "tables"),
+    [(20, True, [namespace_write_marks.KEYS_TABLE]), (0.0, False, [])],
+)
+def test_a_search_reads_another_replicas_write_key_only_within_the_window(
+    monkeypatch: pytest.MonkeyPatch, window_s: float, expected: bool, tables: list[str]
 ) -> None:
     from server.memory.app.search import consistency
 
@@ -254,16 +304,16 @@ def test_a_search_after_another_replicas_write_reads_sequentially(
     class _Marks:
         async def query_one(self, sql: str, params: Any = None) -> Any:
             seen.append(sql.split("FROM ")[1].split()[0])
-            return {"engine": "KeeperMap"} if "system.tables" in sql else {"n": 1}
+            return {"n": 1}
 
     monkeypatch.setattr(namespace_write_marks, "_default_client", _Marks)
     namespace_write_marks._reset_for_tests()
     got = asyncio.run(
-        consistency._written_elsewhere(
-            "o", "n", already_sequential=False, enabled=True, window_s=20
+        consistency._written_within_window(
+            "o", "n", already_sequential=False, enabled=True, window_s=window_s
         )
     )
-    assert got is True and seen == [namespace_write_marks.KEYS_TABLE]
+    assert got is expected and seen == tables
 
 
 # ---- key lock and cursor ----------------------------------------------------

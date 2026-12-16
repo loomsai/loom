@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 
+from server.core import org_registry
 from server.workers import pass_context
 from server.workers.status import log_pass_errors, record_pass
 
@@ -33,7 +34,8 @@ async def run_pass() -> CodeCrossrefResult:
     result = CodeCrossrefResult()
     with record_pass("code_crossref") as rec:
         repo = CodeRepo()
-        for cfg in configured_repos():
+        refused = await org_registry.work_refused()
+        for cfg in org_registry.taken(configured_repos(), refused, lambda c: c.org):
             if not await worker_owns(repo, cfg, "clang"):
                 continue
             result.repos_checked += 1

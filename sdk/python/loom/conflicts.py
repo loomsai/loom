@@ -8,9 +8,12 @@ This client exposes that triage surface to agents + scripts.
   agent.conflicts.resolve(memory_id, decision, ...) → close a conflict
 
 Decisions:
-  - "revise":   memory_id wins; peer(s) tombstoned
+  - "revise":   memory_id wins; peer(s) superseded behind it
   - "contract": memory_id is wrong; tombstoned; peer(s) restored to active
-  - "allow":    both legitimately different; flip all back to active
+  - "allow":    both legitimately different; flip all back to active. With a
+                peer_id the memory does not list as a conflict: two definitions
+                of one name both apply
+  - "confirm":  two definitions of one name disagree; recorded, nothing settled
 """
 
 from __future__ import annotations
@@ -21,7 +24,7 @@ from typing import TYPE_CHECKING, Any, Literal
 if TYPE_CHECKING:
     from loom.agent import Agent
 
-ResolveDecision = Literal["revise", "contract", "allow"]
+ResolveDecision = Literal["revise", "contract", "allow", "confirm"]
 
 
 class ConflictsClient:
@@ -56,8 +59,19 @@ class ConflictsClient:
         peer_id: str | None = None,
         reason: str = "",
         resolved_by: str = "",
+        approved_sha256: str = "",
+        peer_approved_sha256: str = "",
     ) -> dict[str, Any]:
-        """Close a conflict pair. See module docstring for decision semantics."""
+        """Close a conflict pair. See module docstring for decision semantics.
+
+        A `confirm`, and an `allow` whose `peer_id` the memory does not list as a
+        conflict, decide a dispute between two definitions of one name and change no
+        memory. Both need `peer_id`, a `reason` and the `content_sha256` of each
+        definition as `memory.definitions.disputes` served it: `approved_sha256` for
+        `memory_id`, `peer_approved_sha256` for `peer_id`. A hash that is not the
+        definition's current one raises `PreconditionFailed` (409), whose `detail`
+        carries both current hashes. `resolved` is false, as for an unknown memory,
+        when the caller is no administrator of the namespace."""
         payload: dict[str, Any] = {
             "org": self._agent.org,
             "namespace": self._agent.namespace,
@@ -68,6 +82,10 @@ class ConflictsClient:
         }
         if peer_id is not None:
             payload["peer_id"] = peer_id
+        if approved_sha256:
+            payload["approved_sha256"] = approved_sha256
+        if peer_approved_sha256:
+            payload["peer_approved_sha256"] = peer_approved_sha256
         return await self._agent.transport.post("/v1/conflicts.resolve", payload)
 
     async def allowlist_list(self, *, limit: int = 100) -> builtins.list[dict[str, Any]]:

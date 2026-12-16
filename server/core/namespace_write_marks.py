@@ -2,9 +2,12 @@
 
 One row per (org, namespace, plane), kept at the max write time, fed by the
 ClickHouse client after every INSERT into a plane table and flushed from an
-in-process buffer; `last_writes` reads them. Where the server has a Keeper, a namespace's
-last write is also one key of `loom.namespace_write_keys`, for read-your-writes on
-any replica (`written_within`).
+in-process buffer; `last_writes` reads them. Where the server has a Keeper, the time
+a namespace's identity decisions last changed is one key of `loom.namespace_write_keys`
+(`identity_keys_within`), and on ClickHouse alone so is its last write, for
+read-your-writes on any replica (`written_within`). Under the Postgres authority a
+search's barrier decides read-your-writes (`pg_validation.admit`), so a write sets no
+such key.
 """
 
 from __future__ import annotations
@@ -15,10 +18,12 @@ from datetime import datetime, timedelta
 from functools import partial
 from typing import Any
 
+from server.core import pg
 from server.core.background import TaskSet
 from server.core.ch_writes import async_insert_settings, committed_insert_settings
 from server.core.datetimes import as_aware_utc as _utc
 from server.core.datetimes import naive_utc_now
+from server.core.logging_config import log_value
 from server.core.repo_base import _CHClient, _default_client
 
 log = logging.getLogger("loom.namespace_write_marks")
@@ -52,8 +57,9 @@ def _interval_s() -> float:
 
 def observe_insert(table: str, rows: list[dict[str, Any]]) -> None:
     """Called by the client after a successful INSERT: one mark per distinct
-    (org, namespace) in the batch for the table's plane. Tables outside the
-    planes, and the buffer's own flush, are ignored."""
+    (org, namespace) in the batch for the table's plane, and on ClickHouse alone that
+    namespace's write key, landed before the answer. Tables outside the planes, and the
+    buffer's own flush, are ignored."""
     plane = PLANE_BY_TABLE.get(table)
     if plane is None or not rows:
         return
@@ -68,6 +74,8 @@ def observe_insert(table: str, rows: list[dict[str, Any]]) -> None:
             continue
         seen.add((org, ns))
         touch(org, ns, plane, at=now)
+    if pg.enabled():
+        return
     for org, ns in seen:
         _land_key_before_answer(org, ns)
 
@@ -213,9 +221,51 @@ async def land_key(org: str, namespace: str, *, ch: _CHClient | None = None) -> 
         ch = ch or _default_client()
         await ch.execute(_KEY_INSERT, {"key": _key(org, namespace)})
     except Exception as e:  # noqa: BLE001 — a lost key only skips one sequential read
-        log.warning("namespace write key not set (%s/%s): %s", org, namespace, e)
+        log.warning(
+            "namespace write key not set (%s/%s): %s",
+            log_value(org),
+            log_value(namespace),
+            log_value(e),
+        )
     finally:
         query_tag_var.reset(tag)
+
+
+def _identity_key(org: str, namespace: str) -> str:
+    """The key of a namespace's identity decisions: a read whose namespace's key landed
+    within the window reads decisions with sequential consistency."""
+    return f"identity{_SEP}{org}{_SEP}{namespace}"
+
+
+async def land_identity_key(org: str, namespace: str, *, ch: _CHClient | None = None) -> None:
+    """(org, namespace)'s identity decisions change now: its identity key is set, before
+    the decision rows are inserted. Raises, unlike `land_key`: a decision a read on
+    another replica could miss is never answered."""
+    from server.core.ch import query_tag_var
+
+    tag = query_tag_var.set(KEY_QUERY_TAG)
+    try:
+        ch = ch or _default_client()
+        await ch.execute(_KEY_INSERT, {"key": _identity_key(org, namespace)})
+    finally:
+        query_tag_var.reset(tag)
+
+
+async def identity_keys_within(
+    org: str, namespaces: list[str], window_s: float, *, ch: _CHClient | None = None
+) -> frozenset[str]:
+    """Those of `namespaces` whose identity key landed within the last `window_s`
+    seconds, by the server's clock: one Keeper read for all of them."""
+    if not namespaces:
+        return frozenset()
+    ch = ch or _default_client()
+    by_key = {_identity_key(org, ns): ns for ns in namespaces}
+    rows = await ch.query_all(
+        f"SELECT key FROM {KEYS_TABLE} WHERE key IN {{keys:Array(String)}} "
+        "AND last_write >= now64(3) - toIntervalMillisecond({ms:UInt32})",
+        {"keys": list(by_key), "ms": int(window_s * 1000)},
+    )
+    return frozenset(by_key[str(r["key"])] for r in rows if str(r["key"]) in by_key)
 
 
 def pending() -> dict[tuple[str, str, str], datetime]:
@@ -315,8 +365,9 @@ async def bump(
     *,
     ch: _CHClient | None = None,
 ) -> None:
-    """Record a write no plane-table INSERT carries. Best-effort: a failed bump is
-    logged, never raised — the caller is on an erasure or a write path."""
+    """Record a write no plane-table INSERT carries, and on ClickHouse alone set its
+    write key. Best-effort: a failed bump is logged, never raised — the caller is on an
+    erasure or a write path."""
     ch = ch or _default_client()
     try:
         await ch.insert(
@@ -333,4 +384,5 @@ async def bump(
         )
     except Exception as e:  # noqa: BLE001 — telemetry-grade write
         log.warning("namespace_write_marks bump failed (%s/%s/%s): %s", org, namespace, plane, e)
-    await land_key(org, namespace, ch=ch)
+    if not pg.enabled():
+        await land_key(org, namespace, ch=ch)

@@ -1,7 +1,9 @@
 import type { CodeRepoSummary } from "../api";
-import { joinState, type JoinState } from "./joinActions";
+import { creatorJoins, joinState, joinsThroughCreator, type JoinState } from "./joinActions";
 import {
+  feedUnfilled,
   freshnessOf,
+  heldRole,
   namespaceState,
   type TrackerFreshness,
   type TrackerNamespaceState,
@@ -46,13 +48,62 @@ export function verbForState(st: TrackerNamespaceState): Verb | null {
 }
 
 /** Where the caller stands on a branch — the one rule tracker namespaces share
- * (`lib/joinActions.ts`). */
-export function branchState(r: Pick<CodeRepoSummary, "my_status" | "join_policy">): JoinState {
+ * (`lib/joinActions.ts`). The role its gate admits makes a member (`my_role`): an
+ * inheriting service account's creator's role too, which a join leaves as it is and a
+ * leave cannot end (`leavable`). A branch read with no role (an org-readable repository)
+ * where the caller holds a grant of its own is a member too, with that grant to leave.
+ * Beside that role, a request of its own may wait (`waiting`). A grant of its own on a
+ * branch it does not read is `held` (a delegated token's own its gate ignores), which a
+ * leave ends. A restricted branch the token does not name (`token_scope`) reads as closed:
+ * no join or request admits the token there; so does any other a delegated token
+ * (`delegated`) does not read, where the account that created it joins
+ * (`joinsThroughCreator`). */
+export function branchState(
+  r: Pick<
+    CodeRepoSummary,
+    "my_status" | "my_role" | "join_policy" | "unreadable_reason" | "readable" | "classification"
+  >,
+  delegated = false,
+): JoinState {
+  const closed =
+    r.unreadable_reason === "token_scope" || (r.readable === false && joinsThroughCreator(delegated, r.classification));
   return joinState({
-    member: r.my_status === "member",
+    member: !!r.my_role || (leavable(r) && r.readable !== false),
     pending: r.my_status === "pending",
-    join_policy: r.join_policy,
+    held: leavable(r),
+    join_policy: closed ? "closed" : r.join_policy,
   });
+}
+
+const TOKEN_SCOPE_HINT = "Restricted, and this token does not name it";
+export const CREATOR_HINT = "Not joinable with this token — the account that created it joins";
+
+/** A branch closed to a delegated token where its creator's join admits it; a branch's chip,
+ *  its card's summary and a repository group's member ask this. */
+export function branchCreatorJoins(b: CodeRepoSummary, delegated: boolean): boolean {
+  return (
+    branchState(b, delegated) === "closed" &&
+    b.unreadable_reason !== "token_scope" &&
+    creatorJoins(b.join_policy, b.classification, delegated)
+  );
+}
+
+/** Why a closed branch takes no join, where its row says more than its rule. */
+export function closedHint(b: CodeRepoSummary, delegated: boolean): string | undefined {
+  if (b.unreadable_reason === "token_scope") return TOKEN_SCOPE_HINT;
+  return branchCreatorJoins(b, delegated) ? CREATOR_HINT : undefined;
+}
+
+/** Whether a request of the caller's own waits on a branch where it holds no grant of its
+ *  own (`my_status` pending), which Withdraw ends; an inheriting account may read the
+ *  branch through its creator meanwhile. */
+export function waiting(r: Pick<CodeRepoSummary, "my_status">): boolean {
+  return r.my_status === "pending";
+}
+
+/** Whether the caller holds a grant of their own on a branch, which Leave ends. */
+export function leavable(r: Pick<CodeRepoSummary, "my_status">): boolean {
+  return r.my_status === "member";
 }
 
 /** master first, then release branches newest first, then the rest. */
@@ -87,9 +138,11 @@ export interface CodeFacet {
   pendingCount: number;
   /** The caller maintains at least one branch, so may add one. */
   maintained: boolean;
+  /** The caller is a delegated token: the facet's states are `branchState(b, delegated)`. */
+  delegated: boolean;
 }
 
-export function buildCodeFacet(repo: string, list: readonly CodeRepoSummary[]): CodeFacet {
+export function buildCodeFacet(repo: string, list: readonly CodeRepoSummary[], delegated = false): CodeFacet {
   const branches = [...list].sort(branchOrder);
   const joined = branches.filter((b) => branchState(b) === "member");
   const pending = branches.filter((b) => branchState(b) === "pending");
@@ -105,10 +158,11 @@ export function buildCodeFacet(repo: string, list: readonly CodeRepoSummary[]): 
     ),
     joined,
     pending,
-    joinable: branches.filter((b) => branchState(b) === "open" || branchState(b) === "approval"),
+    joinable: branches.filter((b) => ["open", "approval"].includes(branchState(b, delegated))),
     joinedCount: joined.length,
     pendingCount: pending.length,
     maintained: branches.some((b) => b.my_role === "admin"),
+    delegated,
   };
 }
 
@@ -122,6 +176,9 @@ export interface RecordNamespace {
   scope: RecordScope;
   /** "Public" or "Private"; the namespace name when two share a scope. */
   label: string;
+  /** Closed to a delegated token where its creator's join admits it (`creatorJoins`), inside
+   *  the token's claim: outside it no grant reaches a tracker namespace (`authz.delegated_role`). */
+  creator: boolean;
 }
 
 /** The Tracker facet: the tracker namespace(s) whose `repos` name the repository. */
@@ -131,12 +188,14 @@ export interface RecordFacet {
   sources: TrackerSource[];
   /** The first source that carries counts, else null. */
   freshness: TrackerFreshness | null;
+  /** That source holds nothing and no feed run was reported (`feedUnfilled`). */
+  unfilled: boolean;
   /** Every source lacks a credential: nothing can be read yet. */
   unconfigured: boolean;
   restricted: boolean;
   joined: RecordNamespace[];
   pending: RecordNamespace[];
-  /** `member_role: admin` on one of the namespaces. */
+  /** Admin held (`heldRole`) on one of the namespaces. */
   maintained: boolean;
 }
 
@@ -148,18 +207,23 @@ const SCOPE_LABEL: Record<RecordScope, string> = { public: "Public", private: "P
 
 export function buildRecordFacet(
   entries: ReadonlyArray<{ ns: TrackerSourceNamespace; source: TrackerSource }>,
+  delegated = false,
+  claim?: readonly string[],
 ): RecordFacet {
   const byScope = new Map<RecordScope, number>();
   for (const e of entries) byScope.set(scopeOf(e.ns), (byScope.get(scopeOf(e.ns)) ?? 0) + 1);
   const namespaces: RecordNamespace[] = entries
     .map(({ ns, source }) => {
       const scope = scopeOf(ns);
+      const state = namespaceState(ns, delegated);
+      const claimed = !claim || claim.includes("*") || claim.includes(ns.namespace);
       return {
         ns,
         source,
-        state: namespaceState(ns),
+        state,
         scope,
         label: (byScope.get(scope) ?? 0) > 1 ? ns.namespace : SCOPE_LABEL[scope],
+        creator: state === "closed" && claimed && creatorJoins(ns.join_policy, ns.classification, delegated),
       };
     })
     // Public before private; then by name so the order is stable.
@@ -169,15 +233,17 @@ export function buildRecordFacet(
   const sources: TrackerSource[] = [];
   for (const e of entries) if (!sources.includes(e.source)) sources.push(e.source);
   const configured = sources.filter((s) => s.configured && s.breaker.state !== "unconfigured");
+  const counted = sources.find((s) => freshnessOf(s) !== null);
   return {
     namespaces,
     sources,
-    freshness: sources.map(freshnessOf).find((f) => f !== null) ?? null,
+    freshness: counted ? freshnessOf(counted) : null,
+    unfilled: counted !== undefined && feedUnfilled(counted),
     unconfigured: sources.length > 0 && configured.length === 0,
     restricted: namespaces.length > 0 && namespaces.every((n) => n.scope === "private"),
     joined: namespaces.filter((n) => n.state === "member"),
     pending: namespaces.filter((n) => n.state === "pending"),
-    maintained: namespaces.some((n) => n.ns.member_role === "admin"),
+    maintained: namespaces.some((n) => heldRole(n.ns) === "admin"),
   };
 }
 
@@ -202,7 +268,13 @@ const norm = (repo: string) => repo.trim().toLowerCase();
  * configured repository gets a record-only card headed by the name it
  * declares (or by its source's name when it declares none).
  */
-export function buildCards(repos: readonly CodeRepoSummary[], sources: readonly TrackerSource[]): RepositoryCard[] {
+export function buildCards(
+  repos: readonly CodeRepoSummary[],
+  sources: readonly TrackerSource[],
+  delegated = false,
+  /** whoami's `namespaces`: the token's claim. */
+  claim?: readonly string[],
+): RepositoryCard[] {
   const codeBy = new Map<string, { repo: string; rows: CodeRepoSummary[] }>();
   for (const r of repos) {
     const k = norm(r.repo);
@@ -234,8 +306,8 @@ export function buildCards(repos: readonly CodeRepoSummary[], sources: readonly 
     const r = recordBy.get(k);
     const repo = c?.repo ?? r?.repo;
     if (repo === undefined) continue;
-    const code = c ? buildCodeFacet(c.repo, c.rows) : null;
-    const record = r ? buildRecordFacet(r.entries) : null;
+    const code = c ? buildCodeFacet(c.repo, c.rows, delegated) : null;
+    const record = r ? buildRecordFacet(r.entries, delegated, claim) : null;
     const joinedCount = (code?.joinedCount ?? 0) + (record?.joined.length ?? 0);
     const pendingCount = (code?.pendingCount ?? 0) + (record?.pending.length ?? 0);
     const facets = [code ? code.restricted : null, record ? record.restricted : null].filter(
@@ -269,8 +341,8 @@ interface PrimaryAction {
 }
 
 function codeTarget(code: CodeFacet, st: JoinState): CodeRepoSummary | undefined {
-  if (branchState(code.primary) === st) return code.primary;
-  return code.branches.find((b) => branchState(b) === st);
+  if (branchState(code.primary, code.delegated) === st) return code.primary;
+  return code.branches.find((b) => branchState(b, code.delegated) === st);
 }
 
 /**
@@ -298,25 +370,75 @@ export function primaryAction(card: Pick<RepositoryCard, "code" | "record">): Pr
   return null;
 }
 
-/**
- * Whether a restricted namespace can be approved at all. Neither
- * `tracker.source.list` nor `code.repos` says who maintains a namespace before
- * the click — `pending_admins` arrives only on the join response and on
- * `namespace.list_mine` rows already pending. Until the list carries the live-admin
- * count, the answer is "unknown" and Request stays enabled.
- */
-export function canBeApproved(_ns: Pick<TrackerSourceNamespace, "namespace">): boolean | null {
-  return null;
-}
-
-export const NO_APPROVER = "no maintainer can approve yet";
-
 /** The caller maintains the repository but this token does not name it:
  *  say so (`unreadable_reason`). The UI never offers to adopt a repository: whoever adds
  * one is its maintainer, and an indexer-registered one
  *  gets its first maintainer from an operator. */
-export function maintainsOutOfScope(b: Pick<CodeRepoSummary, "unreadable_reason" | "my_role">): boolean {
+export function maintainsOutOfScope(b: { unreadable_reason?: string | null; my_role?: string }): boolean {
   return b.unreadable_reason === "token_scope" && b.my_role === "admin";
 }
 
 export const OUT_OF_SCOPE_MAINTAINER = "Sign in again — a fresh login names the repositories you maintain.";
+
+/** What a retirement of an index the deployment's configuration lists adds: it stays
+ *  retired, and the entry is the operator's to remove. */
+export const CONFIGURED_NOTE =
+  "The deployment config still lists this index: it stays retired, its mirror stays the operator's, and an operator should remove its entry there.";
+
+/** The confirmation of a retirement; `again` names what adding back re-indexes. */
+export function retireMessage(
+  r: Pick<CodeRepoSummary, "namespace" | "source">,
+  again: "branch" | "repository",
+): string {
+  const base = `The index ${r.namespace} is retired now: its readers are refused from this moment, the index and the memories and documents Loom stores in its namespace are erased in the background (Audit log → Erasures)${r.source === "registry" ? ", and the mirror goes if no other branch uses it" : ""}. This cannot be undone; adding the ${again} again re-indexes from scratch.`;
+  return r.source === "registry" ? base : `${base} ${CONFIGURED_NOTE}`;
+}
+
+type RetiredBranch = Pick<CodeRepoSummary, "namespace" | "branch" | "source">;
+
+/** The confirmation of a repository's retirement: it names every branch's namespace. */
+export function retireAllMessage(repo: string, branches: readonly RetiredBranch[]): string {
+  const names = branches.map((b) => `${b.namespace} (${b.branch})`).join(", ");
+  const base = `Every branch of ${repo} you maintain is retired now: ${names}. Their readers are refused from this moment, the index and the memories and documents Loom stores in their namespaces are erased in the background (Audit log → Erasures), and a mirror Loom made goes once no branch uses it. This cannot be undone; adding the repository again re-indexes from scratch.`;
+  const configured = branches.some((b) => b.source !== "registry");
+  return configured
+    ? `${base} The deployment config lists some of them: the server may refuse one whose namespace is not the index's own, the rest stay retired, and an operator should remove their entries there.`
+    : base;
+}
+
+/** The branches **Remove repository…** retires: those the caller administers through this
+ *  token and the page can retire, under the name the first of them is written with, which
+ *  is the call's anchor. The server matches the repository's name exactly; a card groups
+ *  names case-blind. */
+export function retireAllTargets<T extends { repo: string; my_role?: string; unreadable_reason?: string | null }>(
+  branches: readonly T[],
+  selfService = true,
+): T[] {
+  // With `self_service` off `code.repos` lists only configured branches, which the server
+  // refuses to retire (REPO_FROM_CONFIG). A branch this token does not name is refused too.
+  const mine = selfService ? branches.filter((b) => b.my_role === "admin" && !maintainsOutOfScope(b)) : [];
+  const anchor = mine[0];
+  return anchor ? mine.filter((b) => b.repo === anchor.repo) : [];
+}
+
+/** The namespaces a repository's retirement took off the list: those it erases, and those
+ *  it retired and could not erase. */
+export function retiredBy(out: {
+  removed: readonly { namespace: string }[];
+  refused: readonly { namespace: string; retired?: boolean }[];
+}): string[] {
+  return [...out.removed, ...out.refused.filter((r) => r.retired)].map((r) => r.namespace);
+}
+
+/** The toast after a repository's retirement: what was retired, then each branch that was not wholly. */
+export function retireAllSummary(out: {
+  repo: string;
+  removed: readonly { namespace: string }[];
+  refused: readonly { namespace: string; message: string; retired?: boolean }[];
+}): string {
+  const n = retiredBy(out).length;
+  const done = `Retired ${n} ${n === 1 ? "branch" : "branches"} of ${out.repo}`;
+  if (out.refused.length === 0) return `${done} · ${n === 1 ? "its" : "their"} rows are purging in the background`;
+  // The server's message says whether a branch was left listed or retired and not erased.
+  return `${done} · ${out.refused.map((r) => `${r.namespace}: ${r.message}`).join("; ")}`;
+}

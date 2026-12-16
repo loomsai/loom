@@ -20,9 +20,9 @@ from __future__ import annotations
 
 import json
 import logging
-import time
 from typing import Any
 
+from server.core.ttl_cache import TtlCache
 from server.settings import settings
 
 log = logging.getLogger(__name__)
@@ -41,8 +41,11 @@ FIELDS: tuple[str, ...] = (
     "chunk_max_share",
 )
 
-_MAX_ENTRIES = 5000
-_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+_cache: TtlCache[tuple[str, str], dict[str, Any]] = TtlCache(
+    lambda: settings.memory_namespace_retrieval_defaults_ttl_s,
+    name="memory.retrieval_defaults",
+    maxsize=5000,
+)
 
 
 def parse(raw: Any) -> dict[str, Any]:
@@ -111,23 +114,16 @@ def clear_cache() -> None:
 
 
 def _put(org: str, namespace: str, defaults: dict[str, Any]) -> None:
-    if len(_cache) >= _MAX_ENTRIES:
-        _cache.clear()
-    _cache[(org, namespace)] = (
-        time.monotonic() + settings.memory_namespace_retrieval_defaults_ttl_s,
-        defaults,
-    )
+    _cache.put((org, namespace), defaults)
 
 
 async def resolve(org: str, namespace: str, ch: Any | None = None) -> dict[str, Any]:
     """The namespace's set knobs, {} when none. TTL-cached; fails open to {}."""
     if not org or not namespace:
         return {}
-    key = (org, namespace)
-    hit = _cache.get(key)
-    now = time.monotonic()
-    if hit is not None and hit[0] > now:
-        return hit[1]
+    hit = _cache.get((org, namespace))
+    if hit is not None:
+        return hit
     defaults: dict[str, Any] = {}
     try:
         if ch is None:

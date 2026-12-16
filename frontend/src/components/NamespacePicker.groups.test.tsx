@@ -338,6 +338,7 @@ describe("NamespacePicker groups", () => {
               onPick={() => {}}
               onClose={() => {}}
               onCreate={() => {}}
+              onInvite={() => {}}
             />
           )}
         </>

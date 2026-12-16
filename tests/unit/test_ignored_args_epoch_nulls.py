@@ -199,6 +199,7 @@ def test_mcp_structured_content_names_the_dropped_key_and_nulls_the_zero_date(
         return {"org": "o", "namespace": "n", "agent": "claude-code"}
 
     monkeypatch.setattr(mcp_call, "_caller_defaults", _defaults)
+    monkeypatch.setattr("server.transport.mcp_identity.caller_org", lambda auth: "o")
     resp = asyncio.run(
         mcp_call._call_tool(
             1,
@@ -231,6 +232,7 @@ def test_mcp_refuses_a_writes_misspelled_argument(monkeypatch: pytest.MonkeyPatc
         return {"org": "o", "namespace": "n", "agent": "claude-code"}
 
     monkeypatch.setattr(mcp_call, "_caller_defaults", _defaults)
+    monkeypatch.setattr("server.transport.mcp_identity.caller_org", lambda auth: "o")
     resp = asyncio.run(
         mcp_call._call_tool(
             1,

@@ -71,7 +71,11 @@ def client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
             if "max(version)" in sql:  # a new token's version, past its name's rows
                 return {"v": time.time_ns()}
             return next(
-                ({"created_by": r["created_by"]} for r in saved if r["name"] == params["name"]),
+                (
+                    {"created_by": r["created_by"], "live": r.get("revoked_at") is None}
+                    for r in saved
+                    if r["name"] == params["name"]
+                ),
                 None,
             )
 

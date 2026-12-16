@@ -268,6 +268,30 @@ async def test_an_address_is_held_by_a_verified_account_or_a_handle_that_is_it(
 
 
 @pytest.mark.asyncio
+async def test_the_verified_owner_is_the_accounts_handle_as_stored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # An SSO account signing in as an address, its verified contact another; a
+    # namespace registered naming that contact as its owner holds no verified email.
+    client = _CH(
+        *SETUP,
+        "INSERT INTO loom.namespaces (org, namespace, owner_email, contact_email,"
+        " password_hash, active, created_at, updated_at) VALUES"
+        f" ('{ORG}', 'hana', 'Hana@Corp.Example', 'hana.home@x.example', '', 1, now(), now()),"
+        f" ('{ORG}', 'hana-home', 'hana.home@x.example', '', '', 1, now(), now()),"
+        # A second SSO account for carol's address, its handle an email.
+        f" ('{ORG}', 'a-carol', 'a.carol@corp.example', 'carol@corp.example', '', 1, now(),"
+        " now())",
+    )
+    monkeypatch.setattr("server.core.ch.get_client", lambda: client)
+    for typed in ("Hana.Home@X.Example", "hana@corp.example"):
+        assert await aliases.verified_owner(ORG, typed) == "Hana@Corp.Example"
+    # A handle that is no email first, as canonical_subject picks.
+    assert await aliases.verified_owner(ORG, "carol@corp.example") == "u-carol"
+    assert await aliases.verified_owner(ORG, "bob@corp.example") is None  # unverified
+
+
+@pytest.mark.asyncio
 async def test_revoking_an_address_whose_handle_is_it_leaves_a_squatters_row_and_tokens(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

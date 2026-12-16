@@ -50,7 +50,7 @@ def wired(monkeypatch):
     async def _scope(org, ns, role=None, *, hides_answer=True):
         return ns in readable
 
-    monkeypatch.setattr(authz, "row_in_scope", _scope)
+    monkeypatch.setattr(authz, "row_reach", _scope)
     yield readable
     b.reset_overrides_for_tests({})
 
@@ -186,6 +186,23 @@ async def test_similar_by_number_searches_the_others_by_that_items_text(wired, m
 
 
 @pytest.mark.asyncio
+async def test_similar_names_a_linked_tracker_it_could_not_read(wired, monkeypatch) -> None:
+    from server.observability import degradations
+    from server.tracker.api.models import TrackerSimilarInput, TrackerSimilarOutput
+
+    async def _one(inp):
+        if inp.namespace == DESK:
+            raise RuntimeError("desk down")
+        return TrackerSimilarOutput(items=[{"number": 7, "score": 0.9}])
+
+    monkeypatch.setattr(tsim, "_similar_one", _one)
+    degradations.begin()
+    out = await tsim.handle_tracker_similar(TrackerSimilarInput(org=ORG, namespace=CODE, text="x"))
+    assert out.namespaces == [QA] and [it["namespace"] for it in out.items] == [QA]
+    assert degradations.current() == ["tracker: linked_tracker_unread (RuntimeError)"]
+
+
+@pytest.mark.asyncio
 async def test_similar_on_one_tracker_is_the_single_read(wired, monkeypatch) -> None:
     from server.tracker.api.models import TrackerSimilarInput, TrackerSimilarOutput
 
@@ -263,6 +280,34 @@ async def test_bisect_merges_the_other_trackers_prs_once_each(wired, monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_bisect_names_a_linked_tracker_whose_scan_failed(wired, monkeypatch) -> None:
+    from server.code.app import bisect_scan
+    from server.observability import degradations
+
+    async def _scan(src, org, t, plan, **_):
+        raise TimeoutError
+
+    monkeypatch.setattr(bisect_scan, "_scan", _scan)
+    monkeypatch.setattr(
+        "server.tracker.store.source.TrackerSource", lambda org, t: SimpleNamespace()
+    )
+    with degradations.unit():
+        got = await bisect_scan._linked_scan(
+            ORG,
+            CODE,
+            QA,
+            bisect_scan.ScanPlan(paths=["a.cpp"]),
+            set(),
+            frames=[],
+            patterns=[],
+            weights={},
+            limit=5,
+        )
+        assert degradations.current() == ["tracker: linked_tracker_dropped (TimeoutError)"]
+    assert got == []
+
+
+@pytest.mark.asyncio
 async def test_memory_ask_searches_every_tracker_for_a_component_question(
     wired, monkeypatch
 ) -> None:
@@ -318,7 +363,7 @@ async def test_set_source_writes_the_ordered_list(wired, monkeypatch) -> None:
     async def _scope(org, ns, role=None, *, hides_answer=True):
         return ns in admin_of if role is Role.ADMIN else ns in admin_of | readers
 
-    monkeypatch.setattr(authz, "row_in_scope", _scope)
+    monkeypatch.setattr(authz, "row_reach", _scope)
     try:
         out = await adm.handle_code_repo_set_source(
             CodeRepoSetSourceInput(org=ORG, namespace=CODE, tracker_namespaces=[DESK, QA])
@@ -443,9 +488,14 @@ async def test_memory_ask_names_a_tracker_it_could_not_read(wired, monkeypatch) 
     monkeypatch.setattr(
         "server.tracker.store.source.TrackerSource", lambda org, t: SimpleNamespace()
     )
+    from server.observability import degradations
+
+    degradations.begin()
     lines, key = await ar._searched_everywhere("component", "merges?", ORG, CODE, QA, "merges")
     assert lines == [f"{DESK}:", f"{DESK} line", f"Not read (tracker unavailable): {QA}"]
     assert key == f"key:{DESK}"
+    # `degraded` says so too, without the namespace the text names
+    assert degradations.current() == ["memory.ask: record_tracker_unread (RuntimeError)"]
 
 
 @pytest.mark.asyncio
@@ -485,7 +535,7 @@ async def test_set_source_reads_its_own_stored_links_fail_closed(monkeypatch) ->
     monkeypatch.setattr(
         "server.tracker.domain.namespaces.tracker_namespace", lambda org, n: NAMESPACES.get(n)
     )
-    monkeypatch.setattr(authz, "row_in_scope", _scope)
+    monkeypatch.setattr(authz, "row_reach", _scope)
     monkeypatch.setattr(
         "server.code.domain.index.repos.repo_for_namespace",
         lambda org, ns: SimpleNamespace(repo="Acme/widgets"),
@@ -540,7 +590,7 @@ async def test_set_source_says_which_branches_read_the_links_too(wired, monkeypa
         lambda org, ns: SimpleNamespace(repo="Acme/widgets"),
     )
     monkeypatch.setattr(b, "branches_following", lambda org, ns: [f"{CODE}-26-8"])
-    monkeypatch.setattr(authz, "row_in_scope", _scope)
+    monkeypatch.setattr(authz, "row_reach", _scope)
     out = await adm.handle_code_repo_set_source(
         CodeRepoSetSourceInput(org=ORG, namespace=CODE, tracker_namespaces=[QA])
     )

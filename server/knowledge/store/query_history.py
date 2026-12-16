@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
+from server.core import org_registry
 from server.core.ch import sequential_reads
 from server.core.repo_base import _CHClient, _default_client
 
@@ -11,7 +13,7 @@ TABLE = "loom.query_history_sources"
 _COLUMNS = (
     "org, namespace, agent, user_id, session_id, name, source_id, host, port, secure, "
     "user, password_enc, cluster, databases, actor, source_class, created_at, "
-    "tombstoned_at, version"
+    "tombstoned_at, version, query_log"
 )
 
 
@@ -38,12 +40,20 @@ async def list_sources(
         )
 
 
-async def active_after(after: str, limit: int) -> list[dict[str, Any]]:
-    return await _default_client().query_all(
+async def active_after(
+    after: str, limit: int, *, refused: Sequence[str], ch: _CHClient | None = None
+) -> list[dict[str, Any]]:
+    """The live sources the drafting worker reads, in rotation order. A source
+    registered for schema checks only (`query_log = 0`) is never one of them, and the
+    `refused` orgs' sources wait without taking a slot."""
+    params: dict[str, Any] = {"after": after, "lim": limit}
+    left_out = org_registry.ch_refused_sql("org", refused, params)
+    return await (ch or _default_client()).query_all(
         f"SELECT {_COLUMNS} FROM {TABLE} FINAL "
         "WHERE source_id > {after:UUID} "
-        "AND tombstoned_at IS NULL ORDER BY source_id LIMIT {lim:UInt32}",
-        params={"after": after, "lim": limit},
+        f"AND tombstoned_at IS NULL AND query_log = 1{left_out} "
+        "ORDER BY source_id LIMIT {lim:UInt32}",
+        params=params,
     )
 
 

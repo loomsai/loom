@@ -1,0 +1,21 @@
+{
+  "case": "tests starts at an experiment: from a row of no kind or from a decision it is left out.",
+  "new_rows": [
+    {"label": "N1", "key": "cache_cold_start", "value": "Turning off the cache halves the cold start.", "tags": ["source_role:user"]},
+    {"label": "N2", "key": "keep_cache_on", "value": "Keep the cache on until the cold start is measured.", "tags": ["source_role:user"], "kind": "decision", "status": "decided"}
+  ],
+  "candidates": [
+    {"label": "S1", "key": "hyp:cache-slows-start", "value": "The cache slows the cold start.", "kind": "hypothesis", "status": "open"}
+  ],
+  "reply": {
+    "kinds": [],
+    "links": [
+      {"from": "N1", "to": "S1", "quote": "halves the cold start", "reason": "It measures the cold start.", "relation": "tests"},
+      {"from": "N2", "to": "S1", "quote": "until the cold start is measured", "reason": "It waits on the measurement.", "relation": "tests"}
+    ]
+  },
+  "expect": {
+    "kept": [],
+    "drops": {"direction": 2}
+  }
+}

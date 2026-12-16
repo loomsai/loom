@@ -1,0 +1,41 @@
+lane,status,pallets,note
+north-01,loaded,2,Frozen peas wait on the dock until the chilled trailer backs into bay one
+east-01,dispatched,9,The driver signed for nine pallets and asked for the tenth to follow tomorrow
+south-01,held,16,One carton of glass jars broke in transit and was swept up before loading
+west-01,waiting,4,The route was changed after the bridge closed and adds forty minutes each way
+north-02,waiting,11,Paper sacks of flour were restacked because the bottom layer had split open
+east-02,loaded,18,The seal number on the trailer door matches the number written on the manifest
+south-02,dispatched,6,A second pallet jack is needed at this lane whenever the heavy drums arrive
+west-02,held,13,The load was held back because the customs form lacked a signature on page two
+north-03,held,20,Bottled water goes out first so the floor is clear for the bulky furniture
+east-03,waiting,8,The consignee asked for delivery before noon and a phone call on arrival
+south-03,loaded,15,Half of this order ships from the overflow shed on the other side of the yard
+west-03,dispatched,3,Corner boards were added to every pallet after the last complaint about dents
+north-04,dispatched,10,The trailer floor was wet so the cartons were raised on a layer of slats
+east-04,held,17,This lane stays empty until the inspector has released the quarantined stock
+south-04,waiting,5,Cleaning supplies must never share a trailer with any of the food orders
+west-04,loaded,12,The return leg carries empty crates and the folded cages back to the depot
+north-05,loaded,19,A late change swapped two pallets of rice for two pallets of dried beans
+east-05,dispatched,7,The tail lift failed its check and the load moved to a truck with a ramp
+south-05,held,14,Fragile stickers were missing and were applied to all four sides by hand
+west-05,waiting,2,The order was split across two vehicles because of the weight limit in town
+north-06,waiting,9,Garden tools were strapped upright against the bulkhead to stop them sliding
+east-06,loaded,16,The first drop is the market stall and the second is the school kitchen
+south-06,dispatched,4,Temperature strips were placed in three cartons and are read on delivery
+west-06,held,11,The pallet wrap was torn at the base and was replaced before the truck left
+north-07,held,18,Delivery notes for this lane are printed twice and one copy stays in the cab
+east-07,waiting,6,Paint tins travel on the bottom tier and nothing is stacked on top of them
+south-07,loaded,13,The gate pass expires at six so the vehicle has to be off site before then
+west-07,dispatched,20,An extra pallet of spare parts was added at the request of the workshop
+north-08,dispatched,8,The count on the handheld was one short until a hidden carton was found
+east-08,held,15,Rolls of carpet overhang the bed and carry a flag on the end for the road
+south-08,waiting,3,This shipment waits for a payment release and cannot leave without the code
+west-08,loaded,10,Seed trays are loaded last so they can be lifted off at the first stop
+north-09,loaded,17,The pallets were turned so every label faces the door for a faster check
+east-09,dispatched,5,A substitute driver took this run and has the printed directions in the cab
+south-09,held,12,Tins of cooking oil were moved off the top tier after one began to leak
+west-09,waiting,19,The bay door sensor was faulty so loading was done under a second pair of eyes
+north-10,waiting,7,Loose items were boxed and taped so nothing rolls about under the netting
+east-10,loaded,14,The night crew staged this load early to free the lane for the morning rush
+south-10,dispatched,2,Bulk salt goes to the road depot and the driver knows the yard entrance
+west-10,held,9,The final pallet holds mixed samples and is marked for the front office

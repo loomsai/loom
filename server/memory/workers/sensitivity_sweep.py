@@ -25,6 +25,7 @@ import json
 import logging
 from typing import TYPE_CHECKING, Any
 
+from server.core import org_registry
 from server.core.repo_base import _CHClient
 from server.memory.store.sensitivity_sweep_sql import AGENT_KEY, SORT_KEY, past_agent
 from server.workers import pass_context
@@ -48,6 +49,9 @@ async def run_pass(ch: _CHClient | None = None) -> dict[str, Any]:
     shapes = [x.strip() for x in str(settings.sensitivity_sweep_shapes).split(",") if x.strip()]
     start = cursor_key(pass_context.resume_cursor())
     with record_pass("sensitivity_sweep") as rec:
+        refused = await org_registry.work_refused()
+        if refused is None:  # a shut cell gate: nothing may be taken
+            return {}
         report = await sweep.scan(
             since_days=window,
             limit=limit,
@@ -62,7 +66,10 @@ async def run_pass(ch: _CHClient | None = None) -> dict[str, Any]:
             seconds=pass_deadline_seconds("sensitivity_sweep") / 2,
             ch=ch,
         )
-        result = await sweep.apply(report.candidates, ch=ch)
+        # An org that is not active on this cell gets no relabel: its rows wait for the
+        # operator's sweep of the backlog.
+        taken = [c for c in report.candidates if org_registry.takes_work(c.org, refused)]
+        result = await sweep.apply(taken, ch=ch)
         pass_context.set_cursor(
             cursor_text(report.resume_after, past=_resume_past_agent(report, result))
         )

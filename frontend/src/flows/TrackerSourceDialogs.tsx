@@ -29,6 +29,7 @@ import { TextField } from "@clickhouse/click-ui/TextField";
 import {
   addTrackerSource,
   getTrackerContract,
+  heldNamespacesNotice,
   inspectTrackerSource,
   removeTrackerSource,
   rotateTrackerSource,
@@ -36,10 +37,15 @@ import {
 } from "../api";
 import { ApiError } from "../lib/errors";
 import { humanizeError } from "../lib/errorWords";
+import { docsUrl } from "../lib/docsLinks";
 import {
   CAPABILITY_LABEL,
   contractRows,
   defaultNamespaceFor,
+  FILLS_DOCS_ANCHOR,
+  FILLS_DOCS_PAGE,
+  FILLS_LINK,
+  FILLS_NOTE,
   formFingerprint,
   mappingProblems,
   parseClickHouseUrl,
@@ -59,8 +65,11 @@ import { CopyButton } from "../components/CopyButton";
 import { IconButton } from "../components/IconButton";
 import { Skeleton } from "../components/Skeleton";
 import { ChoiceGroup } from "../components/ui/ChoiceGroup";
+import { ExternalLink } from "../components/ui/ExternalLink";
 import { LoadingSkeleton } from "../components/ui/Loading";
+import { Summary } from "../components/ui/Summary";
 import { Unavailable } from "../components/ui/Unavailable";
+import { toast } from "../components/Toast";
 import { MappingEditor } from "./TrackerMapping";
 import { CancelButton, DialogFrame, ErrorNote } from "./TaskDialogFrame";
 
@@ -549,20 +558,14 @@ function MapStep({
         </ul>
       )}
       <details
-        className="group rounded-lg border border-border"
+        className="rounded-lg border border-border"
         open={views}
         onToggle={(e) => setViews(e.currentTarget.open)}
       >
-        <summary className="cursor-pointer list-none px-3 min-h-10 flex items-center gap-1.5 text-sm">
-          <Icon
-            name="chevron-right"
-            size="xs"
-            aria-hidden="true"
-            className="transition-transform group-open:rotate-90"
-          />
+        <Summary className="px-3 py-2.5 text-sm">
           Prefer views?{" "}
           <span className="text-xs text-text-muted">— create Loom's tables in your database yourself</span>
-        </summary>
+        </Summary>
         <div className="px-3 pb-3 space-y-3">
           <div>
             <Checkbox
@@ -604,7 +607,7 @@ function Stepper({
               onClick={() => onStep(s.id)}
               aria-current={state === "current" ? "step" : undefined}
               disabled={state === "current" || !canGo(s.id)}
-              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 min-h-8 border ${state === "current" ? "border-accent bg-accent-soft text-text font-medium" : state === "done" ? "border-border text-text" : "border-border text-text-muted"} disabled:cursor-default`}
+              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 min-h-8 border ${state === "current" ? "border-accent bg-surface-2 text-text font-medium" : state === "done" ? "border-border text-text" : "border-border text-text-muted"} disabled:cursor-default`}
             >
               {state === "done" ? (
                 <Icon name="check-in-circle" size="xs" color={SUCCESS} aria-hidden="true" />
@@ -753,19 +756,13 @@ function ViewsStep({ org, database }: { org: string; database: string }) {
               copyLabel="Copy the SQL for the read-only user"
             />
           </section>
-          <details className="group rounded-lg border border-border">
-            <summary className="cursor-pointer list-none px-3 min-h-10 flex items-center gap-1.5 text-sm">
-              <Icon
-                name="chevron-right"
-                size="xs"
-                aria-hidden="true"
-                className="transition-transform group-open:rotate-90"
-              />
+          <details className="rounded-lg border border-border">
+            <Summary className="px-3 py-2.5 text-sm">
               Optional views ({optional.length}){" "}
               <span className="text-xs text-text-muted">
                 — incidents, checks, releases; add them when you have the data
               </span>
-            </summary>
+            </Summary>
             <div className="px-3 pb-3 space-y-2">
               <Button
                 type="secondary"
@@ -794,21 +791,17 @@ function ViewsStep({ org, database }: { org: string; database: string }) {
 function TableCard({ t, defaultOpen }: { t: ContractTable; defaultOpen: boolean }) {
   const must = t.columns.filter((c) => c.must_map).length;
   return (
-    <details className="group rounded-lg border border-border" open={defaultOpen}>
-      <summary className="cursor-pointer list-none px-3 py-2 flex flex-wrap items-center gap-x-2 gap-y-0.5 min-h-10">
-        <Icon
-          name="chevron-right"
-          size="xs"
-          aria-hidden="true"
-          className="transition-transform group-open:rotate-90 shrink-0"
-        />
-        <span className="font-mono text-sm">{t.table}</span>
-        <span className="text-xs text-text-muted">{t.note}</span>
-        <span className="text-xs text-text-muted ml-auto">
-          {t.columns.length} column{t.columns.length === 1 ? "" : "s"}
-          {must ? ` · ${must} must map` : ""}
+    <details className="rounded-lg border border-border" open={defaultOpen}>
+      <Summary className="px-3 py-2.5">
+        <span className="flex flex-1 min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+          <span className="font-mono text-sm">{t.table}</span>
+          <span className="text-xs text-text-muted">{t.note}</span>
+          <span className="text-xs text-text-muted ml-auto">
+            {t.columns.length} column{t.columns.length === 1 ? "" : "s"}
+            {must ? ` · ${must} must map` : ""}
+          </span>
         </span>
-      </summary>
+      </Summary>
       <div className="px-3 pb-3">
         <Table
           size="sm"
@@ -903,16 +896,10 @@ function ConnectStep({
   const id = (s: string) => `tsrc-${s}`;
   return (
     <div className="space-y-4">
-      <details className="group rounded-lg border border-border">
-        <summary className="cursor-pointer list-none px-3 min-h-10 flex items-center gap-1.5 text-sm">
-          <Icon
-            name="chevron-right"
-            size="xs"
-            aria-hidden="true"
-            className="transition-transform group-open:rotate-90"
-          />
+      <details className="rounded-lg border border-border">
+        <Summary className="px-3 py-2.5 text-sm">
           Need a read-only user? <span className="text-xs text-text-muted">— run this in your ClickHouse</span>
-        </summary>
+        </Summary>
         <div className="px-3 pb-3 space-y-1">
           <p className="text-xs text-text-muted">
             <span className="font-mono">readonly = 2</span>, not 1: SELECT only, and Loom can still set a timeout on
@@ -949,11 +936,21 @@ function ConnectStep({
         </div>
       )}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        <TextField
-          label={hinted("Database", "the one holding your tracker tables")}
-          value={form.database}
-          onChange={(v) => set("database", v)}
-        />
+        <div>
+          <TextField
+            label={hinted("Database", "the one holding your tracker tables")}
+            value={form.database}
+            onChange={(v) => set("database", v)}
+            aria-describedby={id("fills")}
+          />
+          {/* A div: the link's icon is a block element, which a paragraph cannot hold. */}
+          <div className="mt-1 text-xs text-text-muted">
+            <span id={id("fills")}>{FILLS_NOTE}</span>{" "}
+            <ExternalLink size="sm" href={docsUrl(FILLS_DOCS_PAGE, FILLS_DOCS_ANCHOR)}>
+              {FILLS_LINK}
+            </ExternalLink>
+          </div>
+        </div>
         <div>
           <label htmlFor={id("repos")} className="block text-xs font-medium text-text-muted mb-1.5">
             {hinted("Repositories it holds", "Org/repo")}
@@ -1254,9 +1251,11 @@ function DoneStep({ added, repo }: { added: TrackerSourceAddResult; repo?: strin
         </li>
         {ns && (
           <li>
-            Readers join <span className="font-mono">{ns.namespace}</span> (
+            {ns.join_policy === "closed" ? "Admins add readers to " : "Readers join "}
+            <span className="font-mono">{ns.namespace}</span> (
             {ns.classification === "restricted" ? "private" : "public"},{" "}
-            {ns.join_policy === "open" ? "joins at once" : "join by approval"}). You are its admin.
+            {ns.join_policy === "open" ? "joins at once" : ns.join_policy === "closed" ? "closed" : "join by approval"}
+            ). You are its admin.
           </li>
         )}
         {repo && <li>{repo} is linked to it: agents in that repository's checkout see its issues and PRs.</li>}
@@ -1353,6 +1352,8 @@ export function RetireSourceDialog({
     try {
       const out = await removeTrackerSource(org, name, typed.trim());
       onRetired(out.namespaces_retired);
+      const held = heldNamespacesNotice(out.namespaces_under_legal_hold ?? []);
+      if (held) toast(held, "info");
       onOpenChange(false);
     } catch (e) {
       setError(humanizeError(e));

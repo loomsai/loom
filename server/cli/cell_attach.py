@@ -1,4 +1,4 @@
-"""`loom cell attach`: turn a prepared first cell into a `serving` one
+"""`loom cell attach`: turn a prepared cell into a `serving` one
 (docs/architecture/cells.md, "Attaching a cell"; the runbook is
 docs/operations/cell-attach.md).
 
@@ -23,6 +23,12 @@ Steps 1 to 4 are the design's, as cells.md numbers them:
   transaction that could have read `recording`, the rescan, the tenancy rows and their
   placements (`attach/place`), the final checks and `attach/serving`.
 
+A later cell is `enforced` from prepare and holds no org, so it has no scan and no mode
+commit: after the same refusals and `attach/begin`, the triggers, its pair's configured
+orgs in `attach/place` batches and their tenancy rows, the checks again and
+`attach/serving` (`Run.attach_later`). Its `--dry-run` runs the refusals and prints the
+configured orgs it would place.
+
 `--wait` bounds the waits in wall time, `--scan-budget` each full scan. `--dry-run` runs
 the refusals and the scan and prints what would be placed. Participant enrollment and
 retirement are recorded; cell state, tenancy triggers and placements remain unchanged.
@@ -46,7 +52,7 @@ from server.cli import cell_attach_beats as beats
 from server.cli import cell_attach_pg as apg
 from server.cli import cell_control, cell_scan, cell_scim
 from server.cli._ch import writes
-from server.core import cell, cell_sync, cell_triggers
+from server.core import cell, cell_identity, cell_sync, cell_triggers, pg
 from server.core.cell_ch import Refusal, Refused, read_topology
 from server.insights.store import cell_catalog
 from server.settings import settings
@@ -58,11 +64,11 @@ _HEALTH_TIMEOUT = httpx.Timeout(10.0, connect=5.0)  # not a setting: one health 
 
 
 def _args_problem(args: argparse.Namespace) -> str:
-    if not cell.NAME.fullmatch(args.cell or ""):
+    if not cell_identity.is_cell_name(args.cell):
         return f"{args.cell!r} is no cell name (1 to 32 of a-z, 0-9, -)"
     if args.cell != settings.cell:
         return f"LOOM_CELL is {settings.cell!r}: attach runs with LOOM_CELL={args.cell}"
-    if settings.storage_authority != "postgres" or not settings.pg_dsn:
+    if not pg.enabled() or not settings.pg_dsn:
         return (
             "a cell keeps its state in Postgres: set LOOM_STORAGE_AUTHORITY=postgres and "
             "LOOM_PG_DSN"
@@ -195,12 +201,18 @@ class Run:
             raise _refused("postgres loom.cell_self", "absent: run loom cell prepare first")
         self.own_fp = (cell.json_object(own["current_fp"]), cell.json_object(own["next_fp"]))
 
-    def judge_beats(self, stopped_unset: str) -> Callable[[list[beats.Beat]], beats.Verdict]:
+    def judge_beats(
+        self, stopped_unset: str, *, enforced: bool = False
+    ) -> Callable[[list[beats.Beat]], beats.Verdict]:
         def _judge(found: list[beats.Beat]) -> beats.Verdict:
             if stopped_unset == "ignore":
                 found = [b for b in found if b.live or b.cell == self.name]
             return beats.judge(
-                found, self.name, self.own_fp, "wait" if stopped_unset == "wait" else "refuse"
+                found,
+                self.name,
+                self.own_fp,
+                "wait" if stopped_unset == "wait" else "refuse",
+                enforced=enforced,
             )
 
         return _judge
@@ -235,15 +247,12 @@ class Run:
 
         out = []
         row = self.row
-        if not row.get("is_first") or row.get("state") != "attaching":
+        first = bool(row.get("is_first"))
+        if row.get("state") != "attaching":
             out.append(
-                Refusal(
-                    "directory row",
-                    f"is {'the first' if row.get('is_first') else 'a later'} cell, "
-                    f"{row.get('state')}: this attach is the first cell's, while attaching",
-                )
+                Refusal("directory row", f"is {row.get('state')}: attach runs while attaching")
             )
-        if row.get("other"):
+        if first and row.get("other"):
             out.append(
                 Refusal(
                     "directory row",
@@ -262,15 +271,21 @@ class Run:
         recorded = await pg_profile.recorded_authority(self.ch)
         if recorded is None or str(recorded["deployment_id"]) != expected:
             out.append(Refusal("clickhouse", f"records another deployment id than {expected!r}"))
-        state, first = await apg.read_mode(self.lock_conn)
+        state, first_row = await apg.read_mode(self.lock_conn)
         if state in cell.MODES:
             self.mode = state  # what a refusal from here on leaves the cell at
-        if first != (True, self.name):
+        if first_row != (first, self.name):
             out.append(
-                Refusal("postgres loom.cell_first", f"reads {first}, not (true, {self.name})")
+                Refusal(
+                    "postgres loom.cell_first",
+                    f"reads {first_row}, not ({str(first).lower()}, {self.name})",
+                )
             )
-        if state not in ("recording", "enforced"):
+        if first and state not in ("recording", "enforced"):
             out.append(Refusal("postgres cell state", f"reads {state}"))
+        elif not first and state != "enforced":
+            # Prepare writes a later cell `enforced`, and its attach has no mode commit.
+            out.append(Refusal("postgres cell state", f"reads {state}, not enforced"))
         answered = await self.router.health(str(row.get("host") or ""))
         if answered != expected:
             out.append(
@@ -355,7 +370,7 @@ class Run:
         if out:
             raise Refused(out)
         state, _ = await apg.read_mode(self.lock_conn)
-        # A stopped process with LOOM_CELL unset refuses while the cell can still be
+        # A stopped process that may still be writing refuses while the cell can still be
         # backed out; on a resume in `enforced` step 4 waits for it to age out.
         await self.check_beats("refuse" if state == "recording" else "ignore")
         writers, topology, names = await self.writer_refusals()
@@ -369,11 +384,11 @@ class Run:
     # -- begin -------------------------------------------------------------------------
 
     async def begin(self) -> None:
-        from server.cli.cell_prepare import _delete_nonces, _new_nonces, _write_nonces
+        from server.cli.cell_prepare import delete_nonces, new_nonces, write_nonces
         from server.router.limits import ATTACH_BEGIN_MAX_BYTES
 
         current, nxt = self.own_fp
-        nonces = _new_nonces()
+        nonces = new_nonces()
         body = {
             "deployment_id": self.row["deployment_id"],
             "current_fp": current,
@@ -394,15 +409,15 @@ class Run:
                 "fingerprints or the allow lists are too large",
             )
         try:
-            await _write_nonces(self.ch, nonces)
+            await write_nonces(self.ch, nonces)
             self.row = {**self.row, **await self.mutate("/attach/begin", body)}
             self.begun_keys_fp = self.keys_fp
         except BaseException:  # Nonce cleanup preserves the first failure or cancellation.
             with contextlib.suppress(BaseException):
-                await _delete_nonces(self.ch, nonces)
+                await delete_nonces(self.ch, nonces)
             raise
         else:
-            await _delete_nonces(self.ch, nonces)
+            await delete_nonces(self.ch, nonces)
 
     # -- the scans ---------------------------------------------------------------------
 
@@ -427,15 +442,15 @@ class Run:
 
     # -- step 3 ------------------------------------------------------------------------
 
-    async def ready_for_commit(self) -> list[str]:
+    async def ready_for_commit(self) -> list[Refusal]:
         """The cheap heartbeat refusals right before a mode-commit try: a refusal raises,
-        a booting process skips the try."""
+        a booting process skips the try, returned with its refusal at the end of --wait."""
         verdict = self.judge_beats("refuse")(await beats.read_beats(self.ch))
         if verdict.refusals:
             raise Refused(verdict.refusals)
         if not verdict.booting:
             await self.scim_precondition()
-        return verdict.booting
+        return beats.waited_refusals(verdict, "--wait")
 
     async def commit_mode(self) -> None:
         await self.mutate("/attach/enforced", {"deployment_id": self.row["deployment_id"]})
@@ -502,7 +517,10 @@ class Run:
     async def final_checks(self, watch: beats.Watch) -> None:
         from server.core import instances
 
-        floor = apg.Wait(max(self.wait.left(), instances.boot_allowance_s()))
+        # A process that read `recording` just before the commit reports `enforced` within
+        # one mode refresh and one beat.
+        reread_s = settings.tenancy_mode_cache_s + settings.instance_heartbeat_seconds
+        floor = apg.Wait(max(self.wait.left(), instances.boot_allowance_s(), reread_s))
 
         async def _read() -> list[beats.Beat]:
             found = await watch.read_once()
@@ -511,8 +529,14 @@ class Run:
             # A cell-correct process whose cell row alone was swept.
             return [b for b in found if not (b.cell is None and b.instance_id in watch.cell_ids)]
 
+        # Wait for every live server process to read `enforced`: on a cached `recording` it
+        # refuses cell administration and new orgs and skips SCIM's provisioning check.
         verdict = await beats.settle(
-            _read, self.judge_beats("refuse"), floor, extend_s=instances.boot_allowance_s()
+            _read,
+            self.judge_beats("refuse", enforced=True),
+            floor,
+            extend_s=instances.boot_allowance_s(),
+            until="the final checks",
         )
         await self.scim_precondition()
         if verdict.keys_fps != {self.begun_keys_fp}:
@@ -550,6 +574,11 @@ class Run:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
         await self.final_checks(watch)
+        await self.last_reads()
+
+    async def last_reads(self) -> None:
+        """The directory's fingerprints equal `loom.cell_self`, and the cell reads
+        `enforced`, right before `attach/serving`."""
         row = await self.router.call("")
         current, nxt = self.own_fp
         if json.dumps((row.get("current_fp"), row.get("next_fp")), sort_keys=True) != json.dumps(
@@ -564,21 +593,60 @@ class Run:
         if state != "enforced":
             raise _refused("postgres cell state", f"reads {state}, not enforced")
 
-    async def serving(self) -> dict[str, Any]:
-        from server.cli.cell_prepare import _delete_nonces, _new_nonces, _write_nonces
+    # -- a later cell ------------------------------------------------------------------
 
-        nonces = _new_nonces()
+    async def attach_later(self) -> int:
+        """A later cell's attach: its pair's configured orgs placed, their tenancy rows,
+        then `attach/serving`. The router places them past the closed mark and quota and
+        refuses one placed in another cell. Tenancy rows follow the placements, so a
+        refused batch leaves no org held here that another cell holds."""
+        configured = cell_scan.configured_orgs(*self.own_fp)
+        if self.args.dry_run:
+            self.report.update(dry_run=True, configured_orgs=sorted(configured))
+            return 0
+        self.row = await cell_control.claim(self.lock_conn, self.router.call, self.row)
+        await self.begin()
+        await self.triggers()
+        placed = 0
+        for batch in batches(configured, self.row["deployment_id"]):
+            await self.confirm_lock()
+            answer = await self.mutate(
+                "/attach/place", {"deployment_id": self.row["deployment_id"], "orgs": batch}
+            )
+            placed += int(answer.get("placed") or 0)
+        written = await apg.write_tenancy(self.owner, configured)
+        self.report.update(
+            orgs_named=len(configured),
+            placed_now=placed,
+            tenancy_rows_written=written,
+        )
+        await self.cheap_checks("ignore")
+        if self.keys_fp != self.begun_keys_fp:
+            raise _refused(
+                "processes",
+                "the root-secret fingerprint changed during attach (a root-secret rotation): "
+                "rerun attach",
+            )
+        await self.last_reads()
+        answer = await self.serving()
+        self.report.update(state=answer.get("state"), placed_orgs=answer.get("placed_orgs"))
+        return 0
+
+    async def serving(self) -> dict[str, Any]:
+        from server.cli.cell_prepare import delete_nonces, new_nonces, write_nonces
+
+        nonces = new_nonces()
         try:
-            await _write_nonces(self.ch, nonces)
+            await write_nonces(self.ch, nonces)
             answer = await self.mutate(
                 "/attach/serving", {"deployment_id": self.row["deployment_id"], "nonces": nonces}
             )
         except BaseException:  # Nonce cleanup preserves the first failure or cancellation.
             with contextlib.suppress(BaseException):
-                await _delete_nonces(self.ch, nonces)
+                await delete_nonces(self.ch, nonces)
             raise
         else:
-            await _delete_nonces(self.ch, nonces)
+            await delete_nonces(self.ch, nonces)
         return answer
 
     # -- the run -----------------------------------------------------------------------
@@ -635,6 +703,8 @@ class Run:
         self.owner, self.lock_conn = owner, owner.conn
         await self.read_own_row()
         topology, names, listed = await self.refusals()
+        if not self.row.get("is_first"):
+            return await self.attach_later()
         if self.args.dry_run:
             return await self.dry_run(topology, listed)
         self.row = await cell_control.claim(self.lock_conn, self.router.call, self.row)
@@ -762,7 +832,7 @@ def cmd_attach(args: argparse.Namespace) -> int:
 
 
 def add_attach_parser(csub: Any) -> None:
-    p = csub.add_parser("attach", help="Attach the prepared first cell: place its orgs, serve.")
+    p = csub.add_parser("attach", help="Attach a prepared cell: place its orgs, serve.")
     p.add_argument("--cell", required=True, help="This cell's name (LOOM_CELL)")
     p.add_argument(
         "--wait",

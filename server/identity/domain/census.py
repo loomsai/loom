@@ -33,18 +33,14 @@ class BenchGcCandidate:
 
     org: str
     namespace: str
-    owner_email: str
     live_rows: int
-    last_write: datetime | None
 
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> BenchGcCandidate:
         return cls(
             org=str(row["org"]),
             namespace=str(row["namespace"]),
-            owner_email=str(row.get("owner_email") or ""),
             live_rows=int(row.get("live_rows") or 0),
-            last_write=row.get("last_write"),
         )
 
 

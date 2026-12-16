@@ -5,9 +5,11 @@
 #
 #   ingest.sh [--dry-run] [--thread-id ID] <transcript.json|.md>
 #
-# Checks the file, its size and the identity before anything is sent. The
-# token stays in the environment (the CLI reads LOOM_API_KEY or
-# ~/.loom/token), and no diagnostic prints the token or transcript text.
+# Checks the file, its size and the namespace before anything is sent. The
+# server and the token are the command's: it is handed no flag for either, so
+# it reads LOOM_BASE_URL and LOOM_API_KEY first and resolves the rest itself,
+# and refuses a run it finds no token for. The token is never on argv, and no
+# diagnostic prints the token or transcript text.
 
 set -euo pipefail
 
@@ -49,13 +51,6 @@ if [[ -n "$thread_id" && ! "$thread_id" =~ ^[A-Za-z0-9._:-]{1,128}$ ]]; then
 fi
 [[ "$MAX_BYTES" =~ ^[0-9]+$ ]] || die "LOOM_INGEST_MAX_BYTES must be a whole number" 2
 [[ -n "${LOOM_NAMESPACE:-}" ]] || die "LOOM_NAMESPACE is not set" 2
-if [[ -n "${LOOM_API_KEY:-}" ]]; then
-  token_source="LOOM_API_KEY"
-elif [[ -s "$HOME/.loom/token" ]]; then
-  token_source="$HOME/.loom/token"
-else
-  die "no token: set LOOM_API_KEY or save one to ~/.loom/token" 2
-fi
 LOOM_BIN="${LOOM_BIN:-loom}"
 command -v "$LOOM_BIN" >/dev/null 2>&1 || die "loom CLI not found (set LOOM_BIN)" 2
 
@@ -74,10 +69,26 @@ cmd=("$LOOM_BIN" ingest-transcript
 [[ -z "$thread_id" ]] || cmd+=(--thread-id "$thread_id")
 
 if [[ $dry_run -eq 1 ]]; then
+  # Name a server or a token source only when its variable gives it: the
+  # command strips both and reads one of white space as unset. An address
+  # that can hold a credential (before an `@`, in a query, in a fragment) is
+  # named by its variable.
+  chosen="chosen by loom ingest-transcript"
+  server="$chosen"
+  token="$chosen"
+  if [[ "${LOOM_BASE_URL:-}" =~ [^[:space:]] ]]; then
+    case "$LOOM_BASE_URL" in
+      *[@?#]*) server="LOOM_BASE_URL (the address holds a credential, a query or a fragment, which is not shown)" ;;
+      *) server="$LOOM_BASE_URL (LOOM_BASE_URL)" ;;
+    esac
+  fi
+  if [[ "${LOOM_API_KEY:-}" =~ [^[:space:]] ]]; then
+    token="LOOM_API_KEY"
+  fi
   # The CLI's dry run parses the whole file and previews turns; keep only its
   # summary line so no transcript text reaches the terminal or a log.
   printf 'server:    %s\nnamespace: %s\ntoken:     %s\nfile:      %s (%s bytes)\n' \
-    "${LOOM_BASE_URL:-http://localhost:7777 (default)}" "$LOOM_NAMESPACE" "$token_source" "$file" "$size"
+    "$server" "$LOOM_NAMESPACE" "$token" "$file" "$size"
   set +e
   out="$("${cmd[@]}" --dry-run 2>&1)"
   code=$?

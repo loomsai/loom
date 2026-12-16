@@ -107,6 +107,11 @@ _cut_off: dict[str, int] = {}
 # takes the subject's own row, and a subject is revoked while either says so.
 # The snapshot holds it in `_revoked_jtis` / `_revoked_before` under that key.
 SCIM_PREFIX = "\x00scim:"
+# The removal of a subject's org admin role in one org (org.update remove_org_admin) is a
+# cutoff on ORG_ADMIN_PREFIX + "<org>/<subject>": it ends only the tokens that carry
+# org_admin in that org (`jwt._check_org_admin_kept`), never the same subject name's
+# tokens in another org. An org name holds no `/`.
+ORG_ADMIN_PREFIX = "\x00org_admin:"
 # Writes folded into the snapshot here, kept a while: every refresh lays them
 # over what it read, so neither a read already in flight nor one from a replica
 # behind drops them. One is laid back only while the read holds no newer row
@@ -133,23 +138,46 @@ def snapshot_age_seconds() -> float:
     return time.monotonic() - _loaded_at if _loaded else math.inf
 
 
+def token_state_fresh(loaded: bool, age_s: float) -> bool:
+    """True when state every token check reads would not refuse a token: loaded,
+    and no older than `jwt_revocation_max_stale_seconds`."""
+    from server.settings import settings
+
+    return loaded and age_s <= float(settings.jwt_revocation_max_stale_seconds)
+
+
+def token_state_error(loaded: bool, age_s: float, what: str) -> str:
+    """Why state every token check reads would refuse a token: not loaded, or
+    older than `jwt_revocation_max_stale_seconds`; '' when `token_state_fresh`."""
+    from server.settings import settings
+
+    if token_state_fresh(loaded, age_s):
+        return ""
+    if not loaded:
+        return f"{what} not loaded"
+    max_stale = float(settings.jwt_revocation_max_stale_seconds)
+    return f"{what} {age_s:.0f} s old (> {max_stale:.0f} s)"
+
+
 def token_state_ready(loaded: bool, age_s: float, what: str) -> readiness.CheckResult:
-    """Readiness of state every token check reads: loaded, and no older than
-    `jwt_revocation_max_stale_seconds`. Always ready with auth off."""
+    """Readiness of state every token check reads (`token_state_error`). Always
+    ready with auth off: the assistant reports it for its own answer tokens
+    (`server.assistant.app.service.configuration_error`)."""
     from server.settings import settings
 
     if not settings.auth_actually_required():
         return readiness.CheckResult(True, "auth off")
-    if not loaded:
-        return readiness.CheckResult(False, f"{what} not loaded")
-    max_stale = float(settings.jwt_revocation_max_stale_seconds)
-    if age_s > max_stale:
-        return readiness.CheckResult(False, f"{what} {age_s:.0f} s old (> {max_stale:.0f} s)")
-    return readiness.CheckResult(True)
+    error = token_state_error(loaded, age_s, what)
+    return readiness.result(not error, error)
 
 
 def readiness_check() -> readiness.CheckResult:
     return token_state_ready(loaded(), snapshot_age_seconds(), "revocation snapshot")
+
+
+def org_admin_key(org: str, subject: str) -> str:
+    """The key whose cutoff ends `subject`'s org_admin tokens in `org`."""
+    return f"{ORG_ADMIN_PREFIX}{org}/{subject}"
 
 
 def revoked_outright_any_case(subject: str) -> bool:
@@ -208,7 +236,7 @@ async def refresh() -> None:
         ch = get_client()
         # A session whose revocation could not be written gets a
         # revocation_owed row instead (oauth_store.owe_revocation), which
-        # stands in for it as long as a session revocation lasts (30 days).
+        # stands in for it for 30 days, the longest a session revocation lasts.
         rows = await ch.query_all(
             """
             SELECT jti, issued_before, version FROM loom.revoked_tokens FINAL
@@ -572,17 +600,24 @@ async def list_active(
     worker reads every `jwt_revocation_cache_ttl_seconds`, so this read is
     already paid for at that cadence. It grows with the revoked tokens not yet
     expired and with every subject an operator or SCIM cut off, whose row never
-    expires. An operator cutoff's row says `kind: cutoff`, SCIM's `kind: scim`,
-    and each names its subject. With `subject`, only the rows of that subject
-    (its own, an operator cutoff's and SCIM's), read by key; with `since`, only
-    those written since; at most `limit`."""
+    expires. An operator cutoff's row says `kind: cutoff`, SCIM's `kind: scim`, an org
+    admin removal's `kind: org_admin` with its `org`, and each names its subject. With
+    `subject`, only the rows of that subject (its own, an operator cutoff's, SCIM's and
+    its org admin removals in every org); with `since`, only those written since; at most
+    `limit`."""
     from server.core.ch import get_client
 
     where = "expires_at > now()"
     params: dict[str, Any] = {}
     if subject is not None:
-        where += " AND jti IN {keys:Array(String)}"
+        # An org admin key is the org, a `/` and the subject, and an org name holds no `/`.
+        where += (
+            " AND (jti IN {keys:Array(String)} OR (startsWith(jti, {org_admin:String})"
+            " AND substring(jti, position(jti, '/') + 1) = {subject:String}))"
+        )
         params["keys"] = _keys_of([subject])
+        params["org_admin"] = CUTOFF_PREFIX + ORG_ADMIN_PREFIX
+        params["subject"] = subject
     if since is not None:
         # clickhouse-connect binds naive datetimes as client-local; pin UTC.
         where += " AND revoked_at >= {since:DateTime64(3)}"
@@ -603,6 +638,10 @@ async def list_active(
     out = []
     for r in rows:
         key = str(r["jti"])
+        if key.startswith(CUTOFF_PREFIX + ORG_ADMIN_PREFIX):
+            org, _, subject = key.removeprefix(CUTOFF_PREFIX + ORG_ADMIN_PREFIX).partition("/")
+            out.append({**r, "jti": subject, "kind": "org_admin", "org": org})
+            continue
         kind = "revocation"
         if key.startswith(CUTOFF_PREFIX):
             kind = "cutoff"

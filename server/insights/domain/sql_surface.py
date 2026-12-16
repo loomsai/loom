@@ -1,9 +1,9 @@
 """The SQL surface as data: the views a SQL user of the surface reads, the
 scope rows `loom sql-access` writes, and the ClickHouse statements that make
-the user. The views and `loom.sql_access` are made by migration 090
+the user. The views and `loom.sql_access` are made by the migrations
 (docs/reference/sql-surface.md); each view admits only the rows
-`loom.sql_access` grants to `currentUser()`, so a user with SELECT on the
-views and no scope row reads nothing.
+`loom.sql_access` grants to `currentUser()`, so a user with SELECT on a
+view and no scope row reads nothing. A grant names the views it gives.
 
 Pure: no I/O. `server.insights.store.sql_access` runs the statements.
 """
@@ -17,16 +17,23 @@ from datetime import UTC, datetime, timedelta
 
 from server.core.sql_literal import sql_string
 
-VIEWS: tuple[str, ...] = (
+# What a grant that names no view gives a new SQL user.
+EARLIER_VIEWS: tuple[str, ...] = (
     "sql_v1_memories",
     "sql_v1_memory_history",
     "sql_v1_conversations",
     "sql_v1_agent_events",
     "sql_v1_usage_daily",
 )
-# Every SQL user of the surface carries this profile, so `loom sql-access`
-# tells its own users from any other ClickHouse user of the same name.
+VIEWS: tuple[str, ...] = (*EARLIER_VIEWS, "sql_v1_runs")
+_PREFIX = "sql_v1_"
+# Every SQL user of the surface carries one of these profiles, so `loom
+# sql-access` tells its own users from any other ClickHouse user of the same
+# name. A grant puts its user on PROFILE_VIEWS alone: a build that knows only
+# PROFILE, and would give the user every earlier view, refuses it.
 PROFILE = "loom_sql_surface"
+PROFILE_VIEWS = "loom_sql_surface_views"
+PROFILES: tuple[str, ...] = (PROFILE, PROFILE_VIEWS)
 ALL = "*"
 # Names go into the SQL between backticks.
 _USER_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
@@ -53,6 +60,28 @@ def user_name_problem(name: str, reserved: set[str]) -> str:
     if name in reserved:
         return f"{name} is one of Loom's own ClickHouse users"
     return ""
+
+
+def short_list(views: tuple[str, ...]) -> list[str]:
+    """`views` by the short names `--views` takes."""
+    return [view.removeprefix(_PREFIX) for view in views]
+
+
+def short_names(views: tuple[str, ...]) -> str:
+    """`views` as `--views` takes them: `memories,runs`."""
+    return ",".join(short_list(views))
+
+
+def views_named(names: tuple[str, ...]) -> tuple[tuple[str, ...], str]:
+    """The views the short `names` name, in the surface's order, and ''; or no
+    view and why the names name none."""
+    known = short_names(VIEWS).replace(",", ", ")
+    if not names or not all(names):
+        return (), f"name at least one view: {known}"
+    wanted = {_PREFIX + name for name in names}
+    if unknown := sorted(wanted - set(VIEWS)):
+        return (), f"{unknown[0].removeprefix(_PREFIX)} is not a view: the views are {known}"
+    return tuple(view for view in VIEWS if view in wanted), ""
 
 
 def scope_problem(scope: Scope) -> str:
@@ -113,6 +142,51 @@ def revoke_rows(user: str, held: set[tuple[str, str]], now: datetime) -> list[di
 
 def _row(user: str, org: str, ns: str, granted: bool, now: datetime) -> dict[str, object]:
     return dict(zip(ACCESS_COLUMNS, (user, org, ns, granted, now), strict=True))
+
+
+# The SQL users one answer of `insights.sql_access` lists. A fixed bound, so
+# the answer and its one read of the users' grants stay small.
+LISTED_USERS = 500
+
+
+def held_by_any(held: dict[str, tuple[str, ...]]) -> tuple[str, ...]:
+    """The views at least one of the users holds, in the surface's order."""
+    any_holds = {view for views in held.values() for view in views}
+    return tuple(view for view in VIEWS if view in any_holds)
+
+
+def access_statement(
+    *,
+    restricted: bool = False,
+    users: int = 0,
+    views: tuple[str, ...] | None = (),
+    truncated: bool = False,
+    config_only: bool = False,
+) -> str:
+    """Who reads a namespace through the SQL views, in words: `users` SQL
+    users are granted it and hold `views` between them (None: their views were
+    not read). A restricted namespace is read by none, whatever is granted."""
+    if restricted:
+        return "This namespace is restricted: the SQL views leave it out, so no SQL user reads it."
+    one = users == 1
+    who = f"{users} SQL user{'' if one else 's'} {'is' if one else 'are'} granted this namespace"
+    if not users:
+        said = "No SQL user is granted this namespace."
+    elif views is None:
+        said = f"{who}; {'its' if one else 'their'} views could not be read."
+    elif not views:
+        reads = "holds no view, so it reads" if one else "hold no view, so they read"
+        said = f"{who} and {reads} nothing."
+    else:
+        said = f"{who} and {'reads' if one else 'read'} it through {', '.join(short_list(views))}."
+    if truncated:
+        said += f" The list stops at {LISTED_USERS} SQL users; more are granted."
+    if config_only:
+        said += (
+            " The server's repository configuration restricts this namespace, "
+            "and the SQL views still serve it."
+        )
+    return said
 
 
 def draw_password() -> str:
@@ -180,7 +254,7 @@ class Caps:
 
 
 def profile_sql(caps: Caps) -> list[str]:
-    """The profile every SQL user of the surface carries."""
+    """The two profiles a SQL user of the surface may carry, with the same settings."""
     settings = ", ".join(
         [
             *PINNED,
@@ -193,8 +267,9 @@ def profile_sql(caps: Caps) -> list[str]:
         ]
     )
     return [
-        f"CREATE SETTINGS PROFILE IF NOT EXISTS `{PROFILE}` SETTINGS {settings}",
-        f"ALTER SETTINGS PROFILE `{PROFILE}` SETTINGS {settings}",
+        f"{verb} `{profile}` SETTINGS {settings}"
+        for profile in PROFILES
+        for verb in ("CREATE SETTINGS PROFILE IF NOT EXISTS", "ALTER SETTINGS PROFILE")
     ]
 
 
@@ -202,13 +277,22 @@ def create_user_sql(user: str, password: str) -> str:
     """A new SQL user with no grant yet."""
     return (
         f"CREATE USER `{user}` IDENTIFIED WITH sha256_password BY {sql_string(password)} "
-        f"SETTINGS PROFILE '{PROFILE}'"
+        f"SETTINGS PROFILE '{PROFILE_VIEWS}'"
     )
 
 
-def grant_sql(db: str, user: str) -> list[str]:
-    """SELECT on the views and nothing else; `db` is already quoted."""
-    return [f"GRANT SELECT ON {db}.`{view}` TO `{user}`" for view in VIEWS]
+def profile_user_sql(user: str) -> str:
+    """An existing SQL user carries PROFILE_VIEWS and no other profile."""
+    return f"ALTER USER `{user}` SETTINGS PROFILE '{PROFILE_VIEWS}'"
+
+
+def grant_sql(db: str, user: str, views: tuple[str, ...]) -> list[str]:
+    """SELECT on `views` and nothing else; `db` is already quoted."""
+    return [f"GRANT SELECT ON {db}.`{view}` TO `{user}`" for view in views]
+
+
+def revoke_sql(db: str, user: str, views: tuple[str, ...]) -> list[str]:
+    return [f"REVOKE SELECT ON {db}.`{view}` FROM `{user}`" for view in views]
 
 
 def password_sql(user: str, password: str) -> str:

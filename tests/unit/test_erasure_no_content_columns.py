@@ -24,6 +24,9 @@ _CONTENT_SHAPED = re.compile(
 
 # table -> {column: why it is not subject content}
 _REVIEWED: dict[str, dict[str, str]] = {
+    "loom.memory_refusals": {
+        "scope_value": "the namespace or user id whose deletion consent the hash guards"
+    },
     "loom.blacklist": {"reason": "the admin's reason for a refusal pattern"},
     "loom.org_model_calls": {"reason": "the org admin's note on switching model calls off"},
     "loom.runtime_overrides": {"value": "a rate limit or latency budget as JSON numbers"},
@@ -41,6 +44,7 @@ _REVIEWED: dict[str, dict[str, str]] = {
     "loom.policy_decisions": {"detail": "rule ids and error codes, no memory text"},
     "loom.qa_link_candidates": {"bm25_body": "titles of the public tracker record"},
     "loom.revoked_tokens": {"reason": "why a token was revoked"},
+    "loom.usage_meter": {"value": "an org's count of requests or its model spend for a day"},
     "loom.worker_status": {"detail": "a bounded worker error text"},
 }
 

@@ -1,0 +1,31 @@
+{
+  "requests": {
+    "memory.get": {
+      "org": "default",
+      "namespace": "coding",
+      "agent": "claude-code",
+      "memory_key": "repo:315f533aed/command-cost/shell",
+      "fields": ["value", "content_sha256", "agent"]
+    },
+    "memory.set": {
+      "org": "default",
+      "namespace": "coding",
+      "agent": "claude-code",
+      "memory_key": "repo:315f533aed/command-cost/shell",
+      "value": "In the repository tagged repo:315f533aed, shell calls that take a minute or more: a call that ran `cargo test` can take about 310 s.",
+      "tags": ["repo:315f533aed", "source:claude-code", "command-cost"],
+      "files": [],
+      "entities": ["cargo"],
+      "source_class": "external",
+      "if_match_sha256": "absent"
+    }
+  },
+  "responses": {
+    "memory.get": {
+      "found": true,
+      "value": "In the repository tagged repo:315f533aed, shell calls that take a minute or more: a call that ran `cargo test` can take about 310 s.",
+      "content_sha256": "abc",
+      "agent": "claude-code"
+    }
+  }
+}

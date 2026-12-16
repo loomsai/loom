@@ -18,6 +18,7 @@ from server.knowledge.api.models_knowledge import (
 from server.knowledge.app import knowledge_search as search
 from server.knowledge.app import repo_docs, source_access
 from server.knowledge.app.source_corpus import LostCorpus
+from server.observability import degradations
 from tests.unit.clock_fake import ManualClock
 
 
@@ -386,25 +387,35 @@ async def test_expiry_before_renewal_does_not_start_the_extra_proof(monkeypatch,
     async def expire_before_renewal(request, plan):
         result = await original(request, plan)
         children["repo"].proofs.check = wait_forever
+        children["repo"].held = degradations.hold(["knowledge: spans_unnarrowed"])
         clock.advance(request.extra_deadline - clock.monotonic())
         return result
 
     monkeypatch.setattr(repo_docs, "run_repo_search", expire_before_renewal)
     monkeypatch.setattr(repo_docs.settings, "knowledge_repo_docs_timeout_s", 0.005)
-    out = await asyncio.wait_for(
-        repo_docs.knowledge_with_repo_docs(INPUT, repo_namespace="repo"), timeout=0.1
-    )
+    with degradations.scoped():
+        out = await asyncio.wait_for(
+            repo_docs.knowledge_with_repo_docs(INPUT, repo_namespace="repo"), timeout=0.1
+        )
+        # The renewal's checks of mirror candidates ran inside the bound: no timeout named,
+        # and the dropped leg's render notes go with it.
+        assert degradations.current() == []
     assert [h.source_uri for h in out.results] == ["private:home"]
     assert entered == [] and cleaned == []
     assert not children["home"].lost and "check:home" in events
 
 
-async def test_timed_out_extra_fallback_keeps_loss_sticky_and_preserves_base_rebuild(monkeypatch):
+@pytest.mark.asyncio(loop_scope="function")
+async def test_timed_out_extra_fallback_keeps_loss_sticky_and_preserves_base_rebuild(
+    monkeypatch, renewal_clock
+):
     from unittest.mock import AsyncMock
 
     events, children = install(monkeypatch)
+    clock, active = renewal_clock
     original = search.run_checked_search
     canceled = []
+    at_expiry = []
 
     async def run(request, plan):
         result = await original(request, plan)
@@ -412,6 +423,16 @@ async def test_timed_out_extra_fallback_keeps_loss_sticky_and_preserves_base_reb
 
             async def block(*_args):
                 try:
+                    deadline, scope = active[-1]
+                    at_expiry.append(
+                        (
+                            children["repo"].lost,
+                            children["repo"].proofs,
+                            deadline - clock.monotonic(),
+                        )
+                    )
+                    clock.advance(0.01)
+                    scope.reschedule(asyncio.get_running_loop().time())
                     await asyncio.Event().wait()
                 finally:
                     canceled.append("drained")
@@ -425,6 +446,7 @@ async def test_timed_out_extra_fallback_keeps_loss_sticky_and_preserves_base_reb
     request = await repo_docs.resolve_repo_search(INPUT, repo_namespace="repo")
     result = await repo_docs.run_repo_search(request, source_access.ReadPlan("acme", marked=True))
     out = await asyncio.wait_for(result.current(), timeout=0.2)
+    assert at_expiry == [(True, None, 0.01)]
     assert [h.source_uri for h in out.results] == ["ordinary:home"]
     assert result.lost and result.extra is None and canceled == ["drained"]
     assert children["repo"]._failed
@@ -469,7 +491,10 @@ async def test_base_wait_can_expire_the_additive_result_without_reusing_its_wire
         await asyncio.sleep(0.01)
 
     children["home"].proofs.check = check
-    out = await result.current()
+    with degradations.scoped():
+        children["repo"].held = degradations.hold(["knowledge: spans_unnarrowed"])
+        out = await result.current()
+        assert degradations.current() == []  # the expired leg's notes went with it
     assert [h.source_uri for h in out.results] == ["private:home"]
     assert result.extra is None and not children["home"].lost
     assert "ordinary:home" not in events
@@ -492,3 +517,66 @@ async def test_completed_ordinary_extra_survives_base_work_after_its_deadline(
     home = "ordinary:home" if force_ordinary or prior_loss else "private:home"
     assert [h.source_uri for h in out.results] == [home, "ordinary:repo"]
     assert result.extra is children["repo"]
+
+
+async def test_a_failed_base_takes_the_finished_extra_legs_notes_with_it(monkeypatch):
+    """The additive leg answered, then the base search raised: nothing of the search is
+    served, so the leg's render notes are not named."""
+    done = asyncio.Event()
+
+    async def run(request, plan):
+        if request.input.namespace == "home":
+            await done.wait()
+            raise RuntimeError("base failed")
+        done.set()
+        out = KnowledgeSearchOutput(results=[hit("repo:a", 0.9, "repo")], embedding_model="fake")
+        renderer = SimpleNamespace(marked=True, render=None)
+        held = degradations.hold(["knowledge: repo_noted"])
+        return search.CheckedSearch(out, None, renderer, [], 0, held=held)
+
+    monkeypatch.setattr(search, "run_checked_search", run)
+    degradations.begin()
+    request = repo_docs.RepoSearchRequest(
+        search.SearchRequest(INPUT, ("home",), ()),
+        search.SearchRequest(INPUT.model_copy(update={"namespace": "repo"}), ("repo",), ()),
+        "repo",
+        asyncio.get_running_loop().time() + 100,
+    )
+    with pytest.raises(RuntimeError, match="base failed"):
+        await repo_docs.run_repo_search(request, source_access.ReadPlan("acme", marked=True))
+    assert degradations.current() == []
+
+
+async def _lexical_noting_search(monkeypatch):
+    """A repository search whose base leg noted its lexical leg dropped while it ran, then
+    rendered with a rerank note of its own."""
+
+    async def run(request, plan):
+        degradations.partial("knowledge", "lexical_leg_dropped", "TimeoutError")
+        out = KnowledgeSearchOutput(results=[hit("home:a", 0.9, "home")], embedding_model="fake")
+        held = degradations.hold(["rerank: input_order_kept (TimeoutError)"])
+        renderer = SimpleNamespace(marked=False, render=None)
+        return search.CheckedSearch(out, None, renderer, [], 0, held=held)
+
+    monkeypatch.setattr(search, "run_checked_search", run)
+    request = repo_docs.RepoSearchRequest(
+        search.SearchRequest(INPUT, ("home",), ()), None, "", asyncio.get_running_loop().time()
+    )
+    return await repo_docs.run_repo_search(request, source_access.ReadPlan("acme"))
+
+
+async def test_a_pass_left_out_takes_its_legs_notes_with_it(monkeypatch):
+    degradations.begin()
+    wider = await _lexical_noting_search(monkeypatch)
+    wider.discard()
+    assert degradations.current() == []
+
+
+async def test_a_served_pass_lists_its_legs_notes_once(monkeypatch):
+    degradations.begin()
+    degradations.partial("knowledge", "lexical_leg_dropped", "TimeoutError")
+    await _lexical_noting_search(monkeypatch)
+    assert degradations.current() == [
+        "knowledge: lexical_leg_dropped (TimeoutError)",
+        "rerank: input_order_kept (TimeoutError)",
+    ]

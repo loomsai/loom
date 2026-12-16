@@ -1,0 +1,18 @@
+{
+  "tool": "read",
+  "info": {
+    "name": "read",
+    "id": "read",
+    "options": {
+      "codemode": false
+    }
+  },
+  "codemode": false,
+  "sessionID": "ses_d90a99d46ffeKv1F1YmqJuR72f",
+  "agent": "general",
+  "messageID": "msg_26f5662d0001roYxBOmX4ERckW",
+  "id": "call_09subread",
+  "input": {
+    "path": "src/a.cpp"
+  }
+}

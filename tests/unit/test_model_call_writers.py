@@ -54,6 +54,20 @@ def test_a_pipelines_own_actor_names_no_principal() -> None:
     assert trust.subject_of("sa:cell-t1:agent-8") == ""  # no kind: not an actor string
 
 
+def test_a_question_stamp_leaves_a_service_account_of_its_name_its_writer() -> None:
+    """The question task's stamps are no token's actor, so a service account whose
+    subject spells one's name is still its rows' writer, and no pipeline that
+    `session_writers` passes over."""
+    from server.tasks.domain.questions import ANSWER_ACTOR, QUESTION_INBOX_CREATOR
+
+    for stamp in (QUESTION_INBOX_CREATOR, ANSWER_ACTOR):
+        assert trust.subject_of(stamp) == ""
+        name = stamp.partition(":")[2]
+        actor = trust.actor_for(name, is_service_account=True)
+        row = {"org": "acme", "namespace": NS_8, "actor": actor}
+        assert model_attribution.attribution_for(row, {}).subject == name
+
+
 def test_every_process_actor_the_server_writes_is_a_registered_pipeline() -> None:
     root = Path(__file__).resolve().parents[2] / "server"
     found = set()
@@ -64,6 +78,11 @@ def test_every_process_actor_the_server_writes_is_a_registered_pipeline() -> Non
                     found.add(node.value)
     assert found, "the scan found no pipeline actor"
     assert {a for a in found if not provenance.is_pipeline_actor(a)} == set()
+    # A vector index's build actor is computed from its worker's name, which the scan
+    # of literals above cannot see.
+    from server.memory.domain.vector_index import INDEX_SPECS
+
+    assert all(provenance.is_pipeline_actor(spec.actor) for spec in INDEX_SPECS)
 
 
 def test_the_embedding_worker_calls_for_each_stubs_writer(writers: _Directory) -> None:
@@ -119,7 +138,7 @@ def test_observe_extract_calls_for_the_agent_that_recorded_the_session(
         "session_id": "s1",
     }
 
-    async def sessions(cfg: Any, ch: Any) -> list[dict[str, Any]]:
+    async def sessions(cfg: Any, ch: Any, **_: Any) -> list[dict[str, Any]]:
         return [session]
 
     async def observations(session: Any, cfg: Any, ch: Any) -> list[Any]:
@@ -293,7 +312,9 @@ def test_the_profile_fold_calls_for_its_facts_newest_writer(
     assert seen == [AS_AGENT_8]
 
 
-def test_a_reflection_judges_a_session_for_its_writer(writers: _Directory, monkeypatch) -> None:
+def test_a_reflection_judges_a_session_for_its_writer(
+    writers: _Directory, monkeypatch, no_blacklisted_values
+) -> None:
     from server.memory.app import session_outcomes as so
 
     seen: list[dict[str, str]] = []
@@ -306,6 +327,10 @@ def test_a_reflection_judges_a_session_for_its_writer(writers: _Directory, monke
         "summary_text": "did things",
         "key_facts": [],
     }
+
+    from tests.unit.memory_store import seed_summary_sources
+
+    seed_summary_sources(monkeypatch, [summary])
 
     class _CH:
         async def query_all(self, sql: str, params: Any = None) -> list[dict[str, Any]]:
@@ -325,7 +350,9 @@ def test_a_reflection_judges_a_session_for_its_writer(writers: _Directory, monke
 
     monkeypatch.setattr(so, "session_writers", session_writers)
     monkeypatch.setattr(so, "insert_outcomes", insert)
-    asyncio.run(so.label_sessions(_CH(), _LLM(), so.DistillConfig(), so.DistillResult()))
+    asyncio.run(
+        so.label_sessions(_CH(), _LLM(), so.DistillConfig(), so.DistillResult(), refused=())
+    )
     assert seen == [AS_AGENT_8]
 
 
@@ -415,7 +442,7 @@ def test_a_deferred_extraction_by_a_member_is_the_members(writers: _Directory, m
 
     seen: list[dict[str, str]] = []
 
-    async def handler(inp: Any, *, rule_agent: str) -> Any:
+    async def handler(inp: Any, *, rule_agent: str, replayed: bool) -> Any:
         seen.append(await _sent())
         return MemorySetFromMessagesOutput()
 
@@ -445,7 +472,7 @@ def test_code_refresh_runs_the_ingest_pass_as_its_caller(monkeypatch) -> None:
 
     async def run_repo(cfg: Any, result: Any, budget: Any) -> Any:
         record()
-        return SimpleNamespace(cfg=cfg, bootstrap=True, walk=False)
+        return SimpleNamespace(cfg=cfg, bootstrap=True, walk=False, documents=False)
 
     async def leg(plan: Any, result: Any, budget: Any) -> None:
         record()
@@ -459,7 +486,7 @@ def test_code_refresh_runs_the_ingest_pass_as_its_caller(monkeypatch) -> None:
     monkeypatch.setattr(ip, "selected_repos", lambda org, ns: [repo])
     monkeypatch.setattr(ip, "_without_unsandboxed", lambda repos, result: repos)
     monkeypatch.setattr(ip, "prefetch_mirrors", nothing)
-    monkeypatch.setattr(ip, "ingest_oldest_first", nothing)
+    monkeypatch.setattr(ip, "ingest_round_robin", nothing)
     monkeypatch.setattr(ip, "_run_repo", run_repo)
     monkeypatch.setattr(ip, "_bootstrap_leg", leg)
     monkeypatch.setattr(ip, "_post_steps", nothing)

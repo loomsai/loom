@@ -1,7 +1,7 @@
 import { lazy, Suspense } from "react";
 import { isAuthDisabled } from "../api";
-import { pluginInstallLines } from "../lib/clients";
-import { DOCS_MCP_URL } from "../flows/TokenGate";
+import { claudePluginEndpoint, pluginInstallLines } from "../lib/clients";
+import { DOCS_MCP_URL } from "../lib/docsLinks";
 import { Modal } from "./ui/Modal";
 import { ExternalLink, Loading } from "./ui";
 import { CopyButton } from "./CopyButton";
@@ -58,7 +58,8 @@ export function ConnectAgentDialog({ open, onOpenChange }: { open: boolean; onOp
 
 /** A single-user server takes no token: the plugin needs only the address. */
 export function AuthOffConnect({ instructionsId }: { instructionsId?: string }) {
-  const lines = `${pluginInstallLines("claude-code")} --config server_url=${window.location.origin}`;
+  const endpoint = claudePluginEndpoint(`${window.location.origin}/mcp`);
+  const lines = `${pluginInstallLines("claude-code")} --config "server_url=${endpoint}"`;
   return (
     <div className="mt-2">
       <p id={instructionsId} tabIndex={instructionsId ? -1 : undefined} className="text-xs text-text-muted mb-1">
@@ -73,7 +74,7 @@ export function AuthOffConnect({ instructionsId }: { instructionsId?: string }) 
 function CopyBlock({ text, label }: { text: string; label: string }) {
   return (
     <div className="relative">
-      <pre className="text-xs font-mono bg-bg border border-border rounded-sm p-2.5 pr-32 max-h-40 overflow-auto whitespace-pre-wrap break-all">
+      <pre className="text-xs font-mono bg-surface-2 border border-border rounded-sm p-2.5 pr-32 max-h-40 overflow-auto whitespace-pre-wrap break-all">
         {text}
       </pre>
       <CopyButton text={text} label={label} className="absolute top-1.5 right-1.5" />

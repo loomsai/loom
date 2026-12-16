@@ -1,7 +1,7 @@
 """The corpus spelling of a query word written all-lowercase. Pure.
 
 A word is a maximal run of `[A-Za-z0-9_]`, the same rule the lookup
-(`server.memory.store.query_spellings`) uses to sample and count, so
+(`server.memory.store.query_spellings`) uses to count, so
 `datalakecatalog2` and `datalakecatalog_x` are words of their own, never
 `datalakecatalog` with a suffix."""
 
@@ -16,6 +16,11 @@ MIN_WORD_LEN = 4
 MAX_CANDIDATES = 8
 MIN_ROWS = 2
 LEAD = 2
+# The words the spelling roll-up (loom.memory_spelling_freq) counts: the whole
+# WORD_PATTERN words of MIN_WORD_LEN or more letters and nothing else, the only
+# words spelling_candidates asks about. RE2 reads `\b` as an ASCII word
+# boundary, so `DATA` in `DATA_DIR` is not one.
+ROLLUP_WORD_PATTERN = r"\b[A-Za-z]{4,}\b"
 
 
 def spelling_candidates(query: str, *, max_words: int) -> list[str]:

@@ -1,5 +1,4 @@
-"""The agent-label gauge never carries the self-credit
-and caps its namespace label; the storage housekeeping readings are gauges.
+"""The storage housekeeping readings are gauges, one series per table or view.
 
 CH-free: the transforms are pure and every client is a stub."""
 
@@ -13,154 +12,6 @@ import pytest
 
 from server.observability import metrics_gauges, otel_probes
 from tests.unit.test_code_state_gauges import _Meter
-
-# ----------------------------------------------------------- self-credit stays out
-
-
-def test_agent_labels_transform_drops_every_server_sourced_kind() -> None:
-    """A wider read (the pre-split `used_cited`, recall, evidence, contradicted)
-    never reaches the series: the exclusion holds in Python as well as in the
-    statement's `kinds` parameter."""
-    rows = [
-        ("o", "demo-full2", "used_cited", 232_350),
-        ("o", "demo-full2", "recall", 1_371_321),
-        ("o", "demo-full2", "evidence", 2_805),
-        ("o", "demo-full2", "contradicted", 40),
-        ("o", "demo-full2", "used", 3),
-        ("o", "clickgap-private", "harm", 25),
-        ("o", "bench-d2-acted", "acted", 1),
-    ]
-    series = otel_probes._agent_labels_series_from_rows(rows)["agent_labels_24h"]
-    kinds = {a["loom.kind"] for _v, a in series}
-    assert kinds == {"used", "harm", "acted"}
-    by_ns = {(a["loom.namespace"], a["loom.kind"]): v for v, a in series}
-    assert by_ns[("demo-full2", "used")] == 3.0
-    assert by_ns[("clickgap-private", "harm")] == 25.0
-    assert by_ns[("bench-d2-acted", "acted")] == 1.0
-    assert not any(v > 1_000 for v, _a in series), "the 232k self-credit leaked"
-
-
-def test_agent_labels_statement_parameterises_the_kinds_and_reads_one_day() -> None:
-    from server.memory.store.usage import AGENT_LABEL_EVENT_TYPES
-
-    sql = otel_probes._AGENT_LABELS_SQL
-    assert "{kinds:Array(String)}" in sql and "INTERVAL 24 HOUR" in sql
-    assert "used_cited" not in sql and "recall" not in sql
-    assert set(AGENT_LABEL_EVENT_TYPES) == {"used", "acted", "harm"}
-
-
-# ------------------------------------------------------------------ cardinality cap
-
-
-def _bench_rows(n: int, *, org: str = "dev") -> list[tuple[str, str, str, int]]:
-    # namespace i carries i `used` labels and one `harm`: totals are distinct
-    return [(org, f"locomo-conv-{i:03d}", "used", i) for i in range(1, n + 1)] + [
-        (org, f"locomo-conv-{i:03d}", "harm", 1) for i in range(1, n + 1)
-    ]
-
-
-def test_cap_keeps_the_top_namespaces_and_folds_the_rest_into_other() -> None:
-    rows = _bench_rows(30) + [("clickhouse", "demo-full2", "used", 5)]
-    series = otel_probes._agent_labels_series_from_rows(rows, max_namespaces=20)["agent_labels_24h"]
-    named = {
-        a["loom.namespace"]
-        for _v, a in series
-        if a["loom.namespace"] != otel_probes.OTHER_NAMESPACE
-    }
-    assert len(named) == 20
-    # the top 20 by total: conv-030 (31) … conv-011 (12); demo (5) and
-    # conv-001..010 (2..11) fold
-    assert named == {f"locomo-conv-{i:03d}" for i in range(11, 31)}
-    other = {
-        (a["loom.org"], a["loom.kind"]): v
-        for v, a in series
-        if a["loom.namespace"] == otel_probes.OTHER_NAMESPACE
-    }
-    assert other == {
-        ("dev", "used"): float(sum(range(1, 11))),
-        ("dev", "harm"): 10.0,
-        ("clickhouse", "used"): 5.0,
-    }
-    # the fleet total is exact: nothing lost in the fold
-    assert sum(v for v, a in series if a["loom.kind"] == "used") == float(sum(range(1, 31)) + 5)
-    assert len(series) == 20 * 2 + 3
-
-
-def test_cap_is_off_at_zero_and_inert_under_the_limit() -> None:
-    rows = _bench_rows(30)
-    uncapped = otel_probes._agent_labels_series_from_rows(rows, max_namespaces=0)[
-        "agent_labels_24h"
-    ]
-    assert len(uncapped) == 60 and not any(
-        a["loom.namespace"] == otel_probes.OTHER_NAMESPACE for _v, a in uncapped
-    )
-    small = otel_probes._agent_labels_series_from_rows(_bench_rows(5), max_namespaces=20)[
-        "agent_labels_24h"
-    ]
-    assert len(small) == 10 and not any(a["loom.namespace"] == "other" for _v, a in small)
-
-
-def test_cap_order_is_deterministic_on_ties() -> None:
-    rows = [("o", f"ns-{c}", "used", 7) for c in "zyxwv"]
-    a = otel_probes._agent_labels_series_from_rows(rows, max_namespaces=2)["agent_labels_24h"]
-    b = otel_probes._agent_labels_series_from_rows(list(reversed(rows)), max_namespaces=2)[
-        "agent_labels_24h"
-    ]
-    assert a == b
-    assert [x["loom.namespace"] for _v, x in a] == ["ns-v", "ns-w", otel_probes.OTHER_NAMESPACE]
-
-
-def test_a_namespace_at_the_trigger_pace_is_counted_even_when_folded() -> None:
-    """The phase-1 trigger (1,000 labels a month in one namespace, ~33 a day)
-    is read from a count that needs no namespace label: a tenant out-ranked by
-    200 busier bench namespaces is folded into `other` in the per-namespace
-    series and still counted at pace for its org."""
-    rows = _bench_rows(200) + [
-        ("clickhouse", "prod", "acted", 40),
-        ("clickhouse", "quiet", "used", 3),
-    ]
-    series = otel_probes._agent_labels_series_from_rows(rows, max_namespaces=20)
-    named = {a["loom.namespace"] for _v, a in series["agent_labels_24h"]}
-    assert "prod" not in named and otel_probes.OTHER_NAMESPACE in named
-    assert otel_probes.WORTH_TRIGGER_LABELS_PER_DAY == pytest.approx(1000 / 30)
-    # dev: conv-033 .. conv-200 carry >= 34 labels (i used + 1 harm >= 33.3)
-    assert series["agent_labels_namespaces_at_pace"] == [
-        (1.0, {"loom.org": "clickhouse"}),
-        (float(sum(1 for i in range(1, 201) if i + 1 >= 1000 / 30)), {"loom.org": "dev"}),
-    ]
-    # an org whose namespaces are all under pace reads 0, not absent
-    quiet = otel_probes._agent_labels_series_from_rows([("o", "n", "used", 5)])
-    assert quiet["agent_labels_namespaces_at_pace"] == [(0.0, {"loom.org": "o"})]
-    assert otel_probes._agent_labels_series_from_rows([]) == {
-        "agent_labels_24h": [],
-        "agent_labels_namespaces_at_pace": [],
-    }
-
-
-def test_probe_reads_the_cap_from_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    from server.settings import settings
-
-    monkeypatch.setattr(settings, "otel_agent_labels_max_namespaces", 2, raising=False)
-
-    class _Res:
-        result_rows = [("o", "a", "used", 9), ("o", "b", "used", 8), ("o", "c", "used", 7)]
-
-    class _Sync:
-        def query(self, sql: str, parameters: dict[str, Any]) -> _Res:
-            assert parameters["kinds"] == ["used", "acted", "harm"]
-            return _Res()
-
-    monkeypatch.setattr(otel_probes, "_probe_client", lambda: _Sync())
-    series = otel_probes._probe_agent_labels()["agent_labels_24h"]
-    assert [a["loom.namespace"] for _v, a in series] == ["a", "b", otel_probes.OTHER_NAMESPACE]
-    assert settings.otel_agent_labels_max_namespaces == 2
-
-
-def test_default_cap_is_twenty() -> None:
-    from server.settings import Settings
-
-    assert Settings.model_fields["otel_agent_labels_max_namespaces"].default == 20
-
 
 # ------------------------------------------------------------- storage gauges
 
@@ -265,6 +116,10 @@ def test_storage_probe_reads_how_far_the_sli_rollup_trails(monkeypatch) -> None:
         def query(self, sql: str, parameters: dict[str, Any] | None = None) -> _Res:
             if sql == otel_probes._SLI_MISSED_SQL:
                 return _Res([(3,)])
+            if sql == otel_probes._COST_MISSED_SQL:
+                return _Res([(2,)])
+            if sql == otel_probes._SPEND_MISSED_SQL:  # an aggregate: always one row
+                return _Res([(0,)])
             if "loom_telemetry.sli_minute" in sql:
                 return _Res(self.lag_rows)
             return _Res([])
@@ -273,6 +128,7 @@ def test_storage_probe_reads_how_far_the_sli_rollup_trails(monkeypatch) -> None:
     series = otel_probes._probe_storage()
     assert series["sli_rollup_lag_s"] == [(3725.5, {})]
     assert series["sli_rollup_missed_rows"] == [(3.0, {})]
+    assert series["cost_rollup_missed_rows"] == [(2.0, {})]
     # No sentinel yet (a rollup that never ran): no point, not a huge lag.
     monkeypatch.setattr(otel_probes, "_probe_client", lambda: _Sync([]))
     series = otel_probes._probe_storage()
@@ -300,6 +156,7 @@ def test_storage_gauges_registered_only_with_a_probe_and_attributed_by_table() -
         "loom.ch.view_refresh.age_s",
         "loom.sli.rollup_lag_s",
         "loom.sli.rollup_missed_rows",
+        "loom.cost.rollup_missed_rows",
     ):
         assert name in meter.gauges, name
     assert "index_granularity = 256" in meter.descriptions["loom.ch.table.rows_per_mark"]
@@ -316,33 +173,19 @@ def test_storage_gauges_registered_only_with_a_probe_and_attributed_by_table() -
     assert meter.gauges["loom.ch.table.patch_parts"](None) == []
 
 
-def test_at_pace_gauge_is_registered_beside_the_label_gauge() -> None:
-    meter = _Meter()
-    metrics_gauges.register_state_gauges(meter, ch_probe=dict, agent_labels_probe=dict)
-    assert "loom.memory.agent_labels_namespaces_at_pace" in meter.gauges
-    assert (
-        "LOOM_OTEL_AGENT_LABELS_MAX_NAMESPACES"
-        in meter.descriptions["loom.memory.agent_labels_24h"]
-    )
-    meter = _Meter()
-    metrics_gauges.register_state_gauges(meter, ch_probe=dict)
-    assert "loom.memory.agent_labels_namespaces_at_pace" not in meter.gauges
-
-
 def test_state_gauge_probes_name_every_probe_once() -> None:
     probes = otel_probes._state_gauge_probes()
     assert set(probes) == {
         "ch_probe",
         "code_probe",
-        "retention_probe",
-        "agent_labels_probe",
         "storage_probe",
         "agent_trusts_probe",
+        "index_cache_probe",
     }
     # The censuses are wrapped to run where the lease is held.
     assert probes["storage_probe"].__wrapped__ is otel_probes._probe_storage
-    assert probes["agent_labels_probe"].__wrapped__ is otel_probes._probe_agent_labels
     assert probes["agent_trusts_probe"].__wrapped__ is otel_probes._probe_agent_trusts
+    assert probes["index_cache_probe"].__wrapped__ is otel_probes._probe_index_cache
     # every key is a parameter of the registrar
     import inspect
 

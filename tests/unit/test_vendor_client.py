@@ -13,6 +13,7 @@ import httpx
 import pytest
 
 from server.clients import _vendor
+from server.core.capped_body import read_capped
 
 URL = "https://vendor.example/v1/thing"
 SECRET = "doc-title-from-the-body"
@@ -117,13 +118,44 @@ def test_an_answer_that_is_not_a_json_object_is_refused(answer: httpx.Response, 
     assert caught.value.status == 0
 
 
-def test_a_network_failure_names_its_type_only() -> None:
-    def _down(request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("vendor.example refused", request=request)
+def _down(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError("vendor.example refused", request=request)
 
-    with pytest.raises(_vendor.VendorError, match="^thing: ConnectError$") as caught:
+
+def test_a_network_failure_names_its_type_only() -> None:
+    with pytest.raises(_vendor.Unreachable, match="^thing: ConnectError$") as caught:
         asyncio.run(_vendor.request_json(_client(_down), "GET", URL, "thing"))
     assert caught.value.status == 0
+
+
+def test_a_token_exchange_with_no_answer_is_unreachable() -> None:
+    with pytest.raises(_vendor.Unreachable, match="^token exchange: ConnectError$"):
+        asyncio.run(_vendor.exchange_token(_client(_down), URL, "token exchange"))
+
+
+def test_a_capped_read_with_no_answer_is_unreachable() -> None:
+    with pytest.raises(_vendor.Unreachable, match="^download: ConnectError$"):
+        asyncio.run(_vendor.get_capped(_client(_down), URL, "tok", "download", max_bytes=10))
+
+
+def test_a_checked_capped_read_with_no_answer_is_unreachable() -> None:
+    from server.clients._checked_access import CheckedAccess
+
+    async def run() -> None:
+        async def validate() -> None:
+            pass
+
+        access = CheckedAccess(
+            "checked-token",
+            kind="gdrive",
+            deadline=asyncio.get_running_loop().time() + 60,
+            validate=validate,
+        )
+        url = "https://www.googleapis.com/drive/v3/files/file/export"
+        await _vendor.get_capped(_client(_down), url, access, "download", max_bytes=10)
+
+    with pytest.raises(_vendor.Unreachable, match="^download: ConnectError$"):
+        asyncio.run(run())
 
 
 @pytest.mark.parametrize(
@@ -173,7 +205,7 @@ def test_a_capped_read_keeps_a_body_at_the_bound_and_stops_past_it() -> None:
     async def _read(size: int, cap: int) -> bytes | None:
         client = _client(lambda r: httpx.Response(200, content=b"x" * size))
         async with client.stream("GET", URL) as resp:
-            return await _vendor.read_capped(resp, cap)
+            return await read_capped(resp, cap)
 
     assert asyncio.run(_read(1000, 1000)) == b"x" * 1000
     assert asyncio.run(_read(1001, 1000)) is None

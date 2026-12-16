@@ -4,12 +4,13 @@ import { useLastPageFocus } from "./useLastPageFocus";
 /** How many more each Show more adds. */
 export const MORE_SHOWN = 50;
 
-/** A list drawn a step at a time (`useShowMore`). */
-export interface ShowMore<T> {
+/** A list drawn a step at a time (`useShowMore`). `E` is the element that holds the rows: a
+ *  `ul`, or a table's wrapper. */
+export interface ShowMore<T, E extends HTMLElement = HTMLUListElement> {
   /** The items drawn now. */
   shown: T[];
   /** The list's element, where the focus goes after a press. */
-  list: MutableRefObject<HTMLUListElement | null>;
+  list: MutableRefObject<E | null>;
   /** Show more's label (what a press adds), or null once all are shown. */
   moreLabel: string | null;
   showMore: () => void;
@@ -19,24 +20,24 @@ export interface ShowMore<T> {
 }
 
 /** How a list's items are told apart, and its rows found with the control each focuses. */
-export interface ShowMoreRows<T> {
+export interface ShowMoreRows<T, E extends HTMLElement = HTMLUListElement> {
   key: (item: T) => string;
-  rows: (list: HTMLUListElement | null) => Array<[string, HTMLElement]>;
+  rows: (list: E | null) => Array<[string, HTMLElement]>;
 }
 
 /** The first `first` items, each Show more adding MORE_SHOWN; `extra` (one of `items`) is drawn
  *  past them wherever it sits. `moreLabel` is the button's label, null once all are shown. The
  *  last press removes its button: the focus goes to the first row it added, else the last row
  *  shown, else `fallback`. */
-export function useShowMore<T>(
+export function useShowMore<T, E extends HTMLElement = HTMLUListElement>(
   items: T[],
   first: number,
-  how: ShowMoreRows<T>,
+  how: ShowMoreRows<T, E>,
   extra: T | null = null,
   fallback: () => HTMLElement | null = () => null,
-): ShowMore<T> {
+): ShowMore<T, E> {
   const [count, setCount] = useState(first);
-  const list = useRef<HTMLUListElement | null>(null);
+  const list = useRef<E | null>(null);
   const shownAt = (n: number) => {
     const head = items.slice(0, n);
     return extra && !head.includes(extra) ? [...head, extra] : head;

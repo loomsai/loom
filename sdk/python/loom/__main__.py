@@ -1,4 +1,4 @@
-"""`python -m loom login | logout | whoami | call | token`: with only the SDK installed."""
+"""`python -m loom <command>`: the commands of `loom.cli`, with only the SDK installed."""
 
 import sys
 

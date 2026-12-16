@@ -6,7 +6,7 @@ import { axeViolations } from "../test/axe";
 import * as api from "../api/connections";
 import { confirmAction } from "../components/ConfirmDialog";
 import { toast, toastError } from "../components/Toast";
-import { canCallOwnConnections } from "../lib/canCall";
+import { canCallOwnConnections } from "../lib/ownConnections";
 import { goToConnectionConsent } from "../lib/navigation";
 import { navigationHref, pathnameView, useStore } from "../lib/state";
 import { ConnectedAccounts } from "./ConnectedAccounts";
@@ -17,6 +17,11 @@ vi.mock("../api/connections", async (original) => ({
   startConnection: vi.fn(),
   disconnectConnection: vi.fn(),
 }));
+const { authOff } = vi.hoisted(() => ({ authOff: { value: false } }));
+vi.mock("../api", async (original) => ({
+  ...(await original<typeof import("../api")>()),
+  isAuthDisabled: () => authOff.value,
+}));
 vi.mock("../components/ConfirmDialog", () => ({ confirmAction: vi.fn(async () => true) }));
 vi.mock("../components/Toast", () => ({ toast: vi.fn(), toastError: vi.fn() }));
 vi.mock("../lib/navigation", () => ({ goToConnectionConsent: vi.fn() }));
@@ -25,6 +30,8 @@ function entries(email = "reader@example.com"): api.ConnectionEntry[] {
   return api.CONNECTION_KINDS.map((kind) => ({
     kind,
     connected: kind === "gdrive",
+    // As the server answers: a usable connection is a stored one.
+    stored: kind === "gdrive",
     account_email: kind === "gdrive" ? email : null,
     scopes: ["private-scope-proof"],
     connect_url: `/settings/connected-accounts?kind=${kind}`,
@@ -65,6 +72,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  authOff.value = false;
   useStore.setState({ whoami: null, identity: null, authed: false });
 });
 
@@ -81,6 +89,23 @@ describe("Connected accounts", () => {
     expect(useStore.getState().view).toBe("setup");
   });
 
+  it("keeps the provider through boot while dropping unrelated query keys", async () => {
+    useStore.setState({ identity: { org: "acme", namespace: "team", agent: "loom-ui" } });
+    history.replaceState(
+      null,
+      "",
+      "/settings/connected-accounts?kind=notion&from=source&state=drop&code=drop&return_url=https%3A%2F%2Felsewhere.example",
+    );
+    act(() => useStore.getState().bootView("connected-accounts"));
+    expect(window.location.pathname + window.location.search).toBe(
+      "/settings/connected-accounts?namespace=team&kind=notion",
+    );
+    render(<ConnectedAccounts />);
+    await screen.findByText("reader@example.com");
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Notion" })).toHaveFocus());
+    expect(api.startConnection).not.toHaveBeenCalled();
+  });
+
   it("shows three statuses and only supplied emails, without scopes or credential controls", async () => {
     const { container } = render(<ConnectedAccounts />);
     await screen.findByText("reader@example.com");
@@ -90,6 +115,51 @@ describe("Connected accounts", () => {
     expect(container.querySelector("input")).toBeNull();
     expect(api.listConnections).toHaveBeenCalledWith("acme", { signal: expect.any(AbortSignal) });
     expect(await axeViolations(container)).toEqual([]);
+  });
+
+  it("keeps an unconfigured provider's reason keyboard reachable without starting consent", async () => {
+    vi.mocked(api.listConnections).mockResolvedValue({
+      connections: entries().map((entry) => (entry.kind === "notion" ? { ...entry, connect_available: false } : entry)),
+    });
+    const { container } = render(<ConnectedAccounts />);
+    const connect = await screen.findByRole("button", { name: "Connect Notion" });
+    expect(connect).toHaveAttribute("aria-disabled", "true");
+    expect(connect).not.toBeDisabled();
+    expect(connect).toHaveAccessibleDescription(
+      "An operator must configure Notion connections before you can connect your account.",
+    );
+    connect.focus();
+    expect(connect).toHaveFocus();
+    await userEvent.keyboard("{Enter}");
+    await userEvent.click(connect);
+    expect(api.startConnection).not.toHaveBeenCalled();
+    expect(goToConnectionConsent).not.toHaveBeenCalled();
+    expect(container.querySelector("input")).toBeNull();
+    expect(await axeViolations(container)).toEqual([]);
+  });
+
+  it("allows disconnect while reconnect needs operator configuration", async () => {
+    vi.mocked(api.listConnections).mockResolvedValue({
+      connections: entries().map((entry) => (entry.kind === "gdrive" ? { ...entry, connect_available: false } : entry)),
+    });
+    render(<ConnectedAccounts />);
+    const reconnect = await screen.findByRole("button", { name: "Reconnect Google Drive" });
+    expect(reconnect).toHaveAttribute("aria-disabled", "true");
+    await userEvent.click(screen.getByRole("button", { name: "Disconnect Google Drive" }));
+    expect(api.disconnectConnection).toHaveBeenCalledWith("acme", "gdrive", { signal: expect.any(AbortSignal) });
+    expect(api.startConnection).not.toHaveBeenCalled();
+  });
+
+  it("opens on a provider without starting consent or storing a draft", async () => {
+    history.replaceState(null, "", "/settings/connected-accounts?kind=notion");
+    const localBefore = JSON.stringify(localStorage);
+    const sessionBefore = JSON.stringify(sessionStorage);
+    render(<ConnectedAccounts />);
+    await screen.findByRole("button", { name: "Connect Notion" });
+    expect(api.startConnection).not.toHaveBeenCalled();
+    expect(goToConnectionConsent).not.toHaveBeenCalled();
+    expect(JSON.stringify(localStorage)).toBe(localBefore);
+    expect(JSON.stringify(sessionStorage)).toBe(sessionBefore);
   });
 
   it("reads a personal viewer's connections without a namespace and refuses other known identities", () => {
@@ -123,10 +193,72 @@ describe("Connected accounts", () => {
     expect(screen.queryByText(/consent-proof/)).toBeNull();
   });
 
-  it("offers reconnect through the same consent route", async () => {
+  it("confirms that reconnect retires the sources using the connection, then starts consent", async () => {
     render(<ConnectedAccounts />);
     await userEvent.click(await screen.findByRole("button", { name: "Reconnect Google Drive" }));
+    expect(confirmAction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message:
+          "Reconnecting replaces this connection, stops the document sources that use it and retires their imported copies. Add them again afterwards.",
+        confirmLabel: "Reconnect",
+      }),
+    );
     expect(api.startConnection).toHaveBeenCalledWith("gdrive", { signal: expect.any(AbortSignal) });
+  });
+
+  it("confirms before replacing a stored connection the server cannot use", async () => {
+    vi.mocked(api.listConnections).mockResolvedValue({
+      connections: [
+        {
+          kind: "gdrive",
+          connected: false,
+          stored: true,
+          account_email: null,
+          scopes: [],
+          connect_url: "/settings/connected-accounts?kind=gdrive",
+        },
+      ],
+    });
+    render(<ConnectedAccounts />);
+    expect(await screen.findByText("Not usable")).toBeInTheDocument();
+    expect(
+      screen.getByText("This connection is stored but cannot be used now. Reconnect to replace it, or disconnect it."),
+    ).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Reconnect Google Drive" }));
+    expect(confirmAction).toHaveBeenCalledWith(expect.objectContaining({ confirmLabel: "Reconnect" }));
+    // It can be removed as well as replaced.
+    await userEvent.click(screen.getByRole("button", { name: "Disconnect Google Drive" }));
+    expect(api.disconnectConnection).toHaveBeenCalledWith("acme", "gdrive", { signal: expect.any(AbortSignal) });
+  });
+
+  it("offers only Disconnect for a stored connection whose provider is not configured", async () => {
+    vi.mocked(api.listConnections).mockResolvedValue({
+      connections: [
+        {
+          kind: "gdrive",
+          connected: false,
+          stored: true,
+          connect_available: false,
+          account_email: null,
+          scopes: [],
+          connect_url: "/settings/connected-accounts?kind=gdrive",
+        },
+      ],
+    });
+    render(<ConnectedAccounts />);
+    expect(
+      await screen.findByText("This connection is stored but cannot be used now. You can disconnect it."),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Reconnect Google Drive" })).toHaveAttribute("aria-disabled", "true");
+    await userEvent.click(screen.getByRole("button", { name: "Disconnect Google Drive" }));
+    expect(api.disconnectConnection).toHaveBeenCalledWith("acme", "gdrive", { signal: expect.any(AbortSignal) });
+  });
+
+  it("starts no consent when the reconnect is not confirmed", async () => {
+    vi.mocked(confirmAction).mockResolvedValue(false);
+    render(<ConnectedAccounts />);
+    await userEvent.click(await screen.findByRole("button", { name: "Reconnect Google Drive" }));
+    expect(api.startConnection).not.toHaveBeenCalled();
   });
 
   it("confirms that disconnect stops owned sources, then refreshes status", async () => {
@@ -134,7 +266,7 @@ describe("Connected accounts", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Disconnect Google Drive" }));
     expect(confirmAction).toHaveBeenCalledWith(
       expect.objectContaining({
-        message: "This stops your document sources that use this connection.",
+        message: "This stops your document sources that use this connection and retires their imported copies.",
         confirmLabel: "Disconnect",
         danger: true,
       }),
@@ -142,6 +274,16 @@ describe("Connected accounts", () => {
     expect(api.disconnectConnection).toHaveBeenCalledWith("acme", "gdrive", { signal: expect.any(AbortSignal) });
     await waitFor(() => expect(api.listConnections).toHaveBeenCalledTimes(2));
     expect(toast).toHaveBeenCalledWith("Google Drive disconnected", "ok");
+  });
+
+  it("shows a disconnected account as not connected while the list is read again", async () => {
+    render(<ConnectedAccounts />);
+    await screen.findByRole("button", { name: "Disconnect Google Drive" });
+    vi.mocked(api.listConnections).mockReturnValueOnce(new Promise(() => {}));
+    await userEvent.click(screen.getByRole("button", { name: "Disconnect Google Drive" }));
+    // Google Drive joins the two providers that were never connected.
+    await waitFor(() => expect(screen.getAllByText("Not connected", { exact: true })).toHaveLength(3));
+    expect(screen.queryByText("Not usable")).not.toBeInTheDocument();
   });
 
   it("does not disconnect when confirmation is cancelled", async () => {
@@ -249,6 +391,28 @@ describe("Connected accounts", () => {
     await act(async () => stop.reject(new Error("old owner's failure")));
     expect(toastError).not.toHaveBeenCalled();
     expect(toast).not.toHaveBeenCalled();
+  });
+
+  // The server refuses a connection without a signed-in person: with auth off the page
+  // says sign-in is off and how to turn it on, and asks nothing.
+  it("makes no connection request with auth off, and says connected accounts need sign-in", () => {
+    authOff.value = true;
+    useStore.setState({
+      whoami: { authenticated: true, subject: "you", org: "acme", roles: ["PLATFORM_ADMIN"], namespaces: ["local"] },
+    });
+    expect(canCallOwnConnections(useStore.getState().whoami)).toBe(false);
+    render(<ConnectedAccounts />);
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Sign-in is off on this server. Connected accounts need it (LOOM_AUTH_REQUIRED=true).",
+    );
+    expect(api.listConnections).not.toHaveBeenCalled();
+    // Boot forgets a stored token with auth off, so none counts here either.
+    localStorage.setItem("loom_token_v1", "leftover.token.sig");
+    try {
+      expect(canCallOwnConnections(useStore.getState().whoami)).toBe(false);
+    } finally {
+      localStorage.removeItem("loom_token_v1");
+    }
   });
 
   it("makes no connection request for a service account", () => {

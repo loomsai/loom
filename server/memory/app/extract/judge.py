@@ -18,6 +18,7 @@ from server.memory.domain.extraction_prompts import (
     _JUDGE_SYSTEM_PROMPT,
     with_strict_examples_preamble,
 )
+from server.observability import degradations
 from server.observability.genai import staged
 
 log = logging.getLogger("server.memory.app.extract")
@@ -58,6 +59,7 @@ async def _judge_facts(
     except customer.HOLDS:
         raise  # a held call is no verdict to keep every fact on: the extract waits
     except Exception as e:  # noqa: BLE001 — a failed judge call means no verdicts, not a failed extract
+        degradations.partial("memory.set_from_messages", "judge_skipped", e)
         log.warning("extraction judge call failed (every fact kept): %s", e)
         return {}, None
     try:

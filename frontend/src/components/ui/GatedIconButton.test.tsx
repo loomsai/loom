@@ -26,6 +26,16 @@ describe("GatedIconButton", () => {
     const button = screen.getByRole("button", { name: "Remove bob" });
     await userEvent.tab();
     expect(button).toHaveFocus();
+    await screen.findByRole("tooltip");
     expect(button).toHaveAccessibleDescription("");
+  });
+
+  it("reads its reason alone as its description while the tooltip shows it over the name", async () => {
+    const reason = "Needs admin on team. An admin of it can grant that.";
+    render(<GatedIconButton icon="trash" label="Remove bob" reason={reason} />);
+    const button = screen.getByRole("button", { name: "Remove bob" });
+    await userEvent.tab();
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("Remove bob");
+    expect(button).toHaveAccessibleDescription(reason);
   });
 });

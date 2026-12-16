@@ -1,3 +1,10 @@
+---
+title: Evaluate Loom
+description: Test shared agent memory and namespace isolation. Compare coding tasks with and without memory using the same acceptance tests, budgets, and starting revisions.
+seo:
+  title: How to evaluate memory for coding agents
+---
+
 # Evaluate Loom
 
 Evaluate the decision you need to make, not every harness in the repository. This guide
@@ -80,6 +87,9 @@ separately:
 - **Economy:** p50/p95 latency, input/output tokens, model cost, construction cost and
   stored rows.
 
+Use the [internal document citation checks](../use-cases/document-search.md#evaluate-rag-over-internal-documents)
+to cover revised sources, missing evidence, and a reader outside the document namespace.
+
 For an existing memory corpus, save a JSON dataset with this shape (the supplied harness
 targets `memory.search`; use an equivalent scorer for `knowledge.search`):
 
@@ -129,6 +139,73 @@ Record the server-enforced namespace access for each identity. Report cross-clie
 recall and denied-access results separately, with the client, operation and expected
 response.
 
+[Reuse a SQL lesson across sessions](../use-cases/self-hosted-clickhouse.md#reuse-sql-lessons-across-agent-sessions)
+to check how a fresh client handles a saved predicate after a schema change.
+
+### Namespace health reports
+
+Before you rely on `namespace.audit` and `namespace.validate` to name a misused or
+neglected namespace, read the
+[labelled cases](../features/namespaces-and-sharing.md#labelled-cases): namespaces built
+to a known shape (double-encoded or oversized values, hash-shaped keys, stale or
+conflicting facts, an indexing backlog, missing telemetry, and healthy namespaces that
+must raise nothing), the findings each must raise, and the test that scores the two
+reports against those labels.
+
+### Compare coding agents with and without memory
+
+Replay the same coding tasks with and without access to saved lessons. Grade the
+patches against tests fixed before the run. A recall score measures whether an agent
+found a lesson. A patch score measures whether it completed the work.
+[Check which lessons the agent used](../concepts/memory.md#how-to-tell-whether-an-agent-used-a-memory)
+when you investigate why outcomes differ.
+
+1. **Choose tasks from the repository's history.** Include a task that depends on
+   an earlier decision, one with an outdated lesson, and one with no useful prior
+   memory. Record the starting commit, issue text, and required tests for each.
+2. **Freeze what the agent can know.** Give the memory-enabled runs only lessons
+   available before the task started. Give both runs a source snapshot of the
+   starting commit or a repository containing only that commit and its
+   ancestors, including in its Git objects and refs. Keep the fix, later
+   discussions, and evaluator tests out of the inputs, memory, and index.
+   Restrict remote repository and issue access that could reveal the solution.
+   For a comparison of memory alone, index the same source in both setups and
+   keep the model, ordinary tools, and budgets fixed. Give each setup its own
+   memory scope and credentials. Start the baseline with an empty store and
+   verify that its code lookups and hook-injected context contain no saved
+   lessons. When a tool changes search or capture too, compare the complete
+   setups.
+3. **Use fresh sessions and separate workspaces.** Start both runs at the recorded
+   commit and apply the same acceptance tests in an evaluator workspace. Restore
+   each setup's memory snapshot before each replay so one run cannot teach the
+   next. Give each timeout, missing patch, and failed required check a failing
+   outcome and keep the reason in the report.
+4. **Record the result per task.** Keep both test outcomes, elapsed times, and
+   costs including retries. For the memory-enabled run, also record the retrieved
+   memory keys or the absence of a result. When a patch regresses, inspect the
+   agent's trace for stale or irrelevant evidence and check the source at the
+   starting revision.
+
+For an illustrative six-task pilot, count the paired outcomes like this.
+
+| Outcome                    | Tasks |
+| -------------------------- | ----: |
+| Both runs pass             |     2 |
+| Only the memory run passes |     2 |
+| Only the baseline passes   |     1 |
+| Neither run passes         |     1 |
+
+The memory run passes 4 of 6 tasks and the baseline passes 3 of 6. Inspect the
+tasks where the two runs disagree. If the baseline-only pass came from the
+task with an outdated lesson, check whether the agent relied on that lesson
+before editing the code. Repeat representative tasks to see whether the same
+pattern holds across fresh sessions.
+
+For a purchase or rollout decision, set your acceptance threshold before running
+and apply the [full cost accounting procedure](../use-cases/coding-agent-cost.md#compare-completed-tasks-including-overhead)
+across the same tasks. Run the [shared-memory access checks](#shared-memory-across-clients)
+separately for each setup that stores team data.
+
 ### Code intelligence
 
 Index a repository that resembles your production repositories. Do not start with only
@@ -140,20 +217,52 @@ the repository Loom was tuned on. Label:
 - out-of-repository questions that should abstain;
 - the tests or dependants expected from an impact query.
 
-Run the code-agent acceptance report against an indexed repository:
+Run the code-agent acceptance report against an indexed repository. Replace the
+organization and namespace with values the token can read:
 
 ```bash
 export PYTHONPATH=$PWD
 .venv/bin/python bench/acceptance/code_agent.py \
   --base-url http://localhost:7777 --token-file /path/to/token \
-  --namespace <code-namespace>
+  --org <org> --namespace <code-namespace> --no-outcomes
 ```
+
+`--no-outcomes` keeps the harness from posting feedback based on the labels. Otherwise
+that feedback can influence later rankings. Post outcomes (omit `--no-outcomes`) only in
+an isolated evaluation of the feedback loop.
 
 The built-in fixture targets ClickHouse and is useful for checking a deployment. For a
 product decision, replace or extend it with your labelled questions and compare the same
 agent tasks with ordinary repository tools only. Report task success first, then turns,
 tokens, cost and wall time. Tool-schema overhead depends on the client, so record whether
-it defers MCP tool definitions.
+it defers MCP tool definitions. To run the harness on your own questions, pass a JSONL
+file with `--dataset <path>`; the row format and the gold each question type takes are in
+[code-plane QA cases](../benchmarks/adding-a-case.md#code-plane-qa-benchfixturescode_intel_qajsonl).
+
+#### Grade whole tasks with a task sheet
+
+`--dataset` scores retrieval against the labels above. To grade whole tasks (answers,
+patches, refusals and cost), keep a task sheet for your own repository with these
+columns before collecting results:
+
+| Column                 | What to record                                                                                 |
+| ---------------------- | ---------------------------------------------------------------------------------------------- |
+| Task and frozen source | Question, repository commit, branch and task category                                          |
+| Expected answer        | Claims the answer must support and claims it must not make                                     |
+| Expected refusal       | Unanswerable, wrong-repository and denied-access cases                                         |
+| Retrieval outcome      | Returned identifiers, ranks, citations, freshness and completeness limits                      |
+| Agent outcome          | Actual calls and evidence used, answer or patch, objective test result, latency and total cost |
+
+Call `code.symbol`, `code.callers`, `code.impact`, `code.search` or `code.ask`
+for the corresponding labelled cases using the
+[operation reference](../reference/operations/code.md). Read each result's uncertainty:
+an incomplete graph should not be graded as an exhaustive caller set, and changed or
+missing watermarks leave a freshness comparison unverified. Keep stale, failed and
+permission-denied requests visible alongside successful retrieval.
+
+For an agent platform, add the
+[platform-specific steps](../guides/agent-platforms.md#evaluate-loom-on-your-own-tasks):
+call paths, zero-call tasks and integration cost.
 
 ### Keep the comparison fair
 

@@ -168,14 +168,14 @@ async def test_another_user_cannot_withdraw_a_saved_message(
 async def test_erasure_by_user_removes_their_saved_messages(
     ch: Any, namespace: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from server.erasure.store.steps_ledgers import tombstone_conversations_by_user
+    from server.erasure.store.steps_ledgers import delete_conversations_by_user
 
     org = f"itest-unsave-erase-{uuid.uuid4().hex[:8]}"
     _recording(monkeypatch, False)
     await _save(org, namespace, user_id="u-erase")
     assert await _saved_ids(org, namespace, user_id="u-erase") == ["m-1"]
 
-    await tombstone_conversations_by_user(org, "u-erase")
+    await delete_conversations_by_user(org, "u-erase")
 
     assert await _saved_ids(org, namespace, user_id="u-erase") == []
     for table in ("loom.conversations", "loom.conversation_embeddings"):

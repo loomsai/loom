@@ -1,0 +1,155 @@
+# promtool tests for rules/retention.rules.yaml, run by `make check-alerts` against the
+# rendered rules (scripts/gates/alerts_promtool.py). Every series carries the job a
+# release named loom in namespace loom exports under, and every attribute its
+# instrument records.
+rule_files:
+  - alerts.rules.yaml
+evaluation_interval: 1m
+tests:
+  - name: a retention change unstamped for two days and two hours
+    interval: 1m
+    input_series:
+      - series: loom_retention_restamp_oldest_change_time_seconds{job="loom/loom.loom",instance="web-1",table="memory"}
+        values: 1x3100
+    alert_rule_test:
+      - eval_time: 48h
+        alertname: LoomRetentionRestampBehind
+        exp_alerts: []
+      - eval_time: 50h
+        alertname: LoomRetentionRestampBehind
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              table: memory
+            exp_annotations:
+              summary: "memory: a retention change is not on the rows written before it after two days"
+              description: The oldest retention change memory has not restamped is 2d 1h 59m 59s old, so rows written before it still expire by the old value.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomretentionrestampbehind
+  - name: a retention change ten hours old at hour 50
+    interval: 1m
+    input_series:
+      - series: loom_retention_restamp_oldest_change_time_seconds{job="loom/loom.loom",instance="web-1",table="memory"}
+        values: 144000x3100
+    alert_rule_test:
+      - eval_time: 50h
+        alertname: LoomRetentionRestampBehind
+        exp_alerts: []
+  - name: two lengthened namespaces missing from a TTL
+    interval: 1m
+    input_series:
+      - series: loom_retention_hold_unapplied_namespaces_ratio{job="loom/loom.loom",instance="web-1",table="memory"}
+        values: 2x30
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LoomRetentionHoldUnapplied
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: LoomRetentionHoldUnapplied
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: loom/loom.loom
+              table: memory
+            exp_annotations:
+              summary: "memory: a lengthened retention is not in the table's TTL"
+              description: 2 lengthened namespaces or org defaults are missing from the installed TTL of memory, so their rows can expire by the shorter value they carry.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomretentionholdunapplied
+  - name: no lengthened namespace missing
+    interval: 1m
+    input_series:
+      - series: loom_retention_hold_unapplied_namespaces_ratio{job="loom/loom.loom",instance="web-1",table="memory"}
+        values: "0x30"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: LoomRetentionHoldUnapplied
+        exp_alerts: []
+  - name: a TTL not installed for 30 minutes
+    interval: 1m
+    input_series:
+      - series: loom_retention_ttl_unapplied_ratio{job="loom/loom.loom",instance="web-1",table="memory"}
+        values: 1x60
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LoomRetentionTtlUnapplied
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: LoomRetentionTtlUnapplied
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: loom/loom.loom
+              table: memory
+            exp_annotations:
+              summary: "memory: the table's retention TTL cannot be installed"
+              description: The reconcile pass has not installed the planned TTL of memory for 30 minutes, so no retention change reaches that table.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomretentionttlunapplied
+  - name: every TTL installed
+    interval: 1m
+    input_series:
+      - series: loom_retention_ttl_unapplied_ratio{job="loom/loom.loom",instance="web-1",table="memory"}
+        values: "0x60"
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: LoomRetentionTtlUnapplied
+        exp_alerts: []
+  - name: a privacy removal 21000 seconds old for an hour
+    interval: 1m
+    input_series:
+      - series: loom_knowledge_purge_lag_s_seconds{job="loom/loom.loom",instance="web-1"}
+        values: 21000x60
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: LoomDocumentPurgeBehind
+        exp_alerts: []
+      - eval_time: 60m
+        alertname: LoomDocumentPurgeStalled
+        exp_alerts: []
+  - name: a privacy removal 22000 seconds old for 35 minutes
+    interval: 1m
+    input_series:
+      - series: loom_knowledge_purge_lag_s_seconds{job="loom/loom.loom",instance="web-1"}
+        values: 22000x35
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LoomDocumentPurgeBehind
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: LoomDocumentPurgeBehind
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+            exp_annotations:
+              summary: "A privacy removal has waited more than 6 hours for its purge"
+              description: "The oldest document removed for privacy is still not purged. Look for an unfinished mutation of a purged table (system.mutations), a purge batch slower than 60 s, or a record whose residue never reads clean. The purge runs again knowledge_document_purge_behind_interval_seconds after a pass that left work."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomdocumentpurgebehind
+      - eval_time: 30m
+        alertname: LoomDocumentPurgeStalled
+        exp_alerts: []
+  - name: a privacy removal 44000 seconds old for 35 minutes
+    interval: 1m
+    input_series:
+      - series: loom_knowledge_purge_lag_s_seconds{job="loom/loom.loom",instance="web-1"}
+        values: 44000x35
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: LoomDocumentPurgeStalled
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: loom/loom.loom
+            exp_annotations:
+              summary: "A privacy removal has waited more than 12 hours for its purge"
+              description: "Half of the 24-hour purge bound is gone and the vector copies still have to leave. Same causes as LoomDocumentPurgeBehind."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomdocumentpurgestalled
+      - eval_time: 30m
+        alertname: LoomDocumentPurgeBehind
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+            exp_annotations:
+              summary: "A privacy removal has waited more than 6 hours for its purge"
+              description: "The oldest document removed for privacy is still not purged. Look for an unfinished mutation of a purged table (system.mutations), a purge batch slower than 60 s, or a record whose residue never reads clean. The purge runs again knowledge_document_purge_behind_interval_seconds after a pass that left work."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomdocumentpurgebehind

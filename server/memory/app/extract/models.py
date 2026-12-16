@@ -26,6 +26,9 @@ class ExtractedFact:
     value: str
     tags: list[str] = field(default_factory=list)
     entities: list[str] = field(default_factory=list)
+    # Canonical entity of `entities` -> the type the model gave it, lowercased; the
+    # write keeps only the namespace's accepted types.
+    entity_types: dict[str, str] = field(default_factory=dict)
     # Existing-memory keys this fact updates or refines (provenance chain).
     linked_keys: list[str] = field(default_factory=list)
     # Zero-based indices into current_messages that support this fact, so
@@ -93,6 +96,12 @@ class ExtractedFact:
     # NEVER coarsens the value — under `memory_embed_answer_topic` it is
     # prepended to the EMBEDDED text only. Empty for non-answer facts.
     question_topic: str = ""
+    # "proposed" when nobody in the messages decided the fact (a coding session's
+    # option an assistant or a user put forward); "" otherwise.
+    stage: str = ""
+    # "session" or "branch" when the user tied the fact to this session or this branch
+    # (`scope_parse.parse_scope`); "" when it applies everywhere.
+    scope: str = ""
 
 
 @dataclass(frozen=True)

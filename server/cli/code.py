@@ -15,7 +15,7 @@ import sys
 from typing import Any
 
 from server.cli._apply import add_apply_flags
-from server.cli.code_backfill import _backfill
+from server.cli.code_backfill import _backfill, lane_languages
 from server.cli.code_maintenance import (
     _answers_purge,
     _compact,
@@ -40,8 +40,17 @@ from server.cli.code_prs import (
     _backfill_reviews,
 )
 from server.cli.code_run import _identity, _run
-from server.cli.code_scip import _entries, _entry_locked, _scip_delta, _scip_full, _scip_retry
-from server.code.domain.index.tier_health import COMPILER_TIERS
+from server.cli.code_scip import (
+    FORGET_TIER_WORKER_RUNS_EXIT,
+    _entries,
+    _entry_locked,
+    _forget_tier,
+    _scip_delta,
+    _scip_full,
+    _scip_retry,
+)
+from server.cli.ops import _positive_int
+from server.code.domain.index.tier_health import COMPILER_TIERS, TIERS
 
 
 def _add_common(p: argparse.ArgumentParser) -> None:
@@ -62,7 +71,10 @@ def _add_backfill_pass_flags(p_bf: argparse.ArgumentParser) -> None:
     p_bf.add_argument(
         "--no-edges-second-pass",
         action="store_true",
-        help="skip the implied second pass of a first full backfill",
+        help="skip the implied second pass of a first full backfill; the run then "
+        "stays in one process unless --workers or LOOM_CODE_BACKFILL_WORKERS names a count. "
+        "A pass owed by batches written side by side, in this run or an earlier one "
+        "whose count was sized or set, cannot be declined",
     )
     p_bf.add_argument(
         "--dialect-folder-pass",
@@ -144,15 +156,41 @@ def _add_scip_full_parser(csub: Any) -> None:
         default="",
         help="Record the command's outcome as this compiler tier's health on the entry: "
         "exit 0 clears the tier's record (a failure or an unavailable note), except that "
-        "for go the modules its output names as not "
-        "built fail it (or, when only a dependency the host cannot fetch stopped them, are "
-        "noted as unavailable, not failed); exit 3 (the window's base is gone) records "
+        "a run whose last line is a tier worker's yield line (`>> <namespace>: the "
+        "code_scip_<worker> worker owns the <tier> tier — skipping`) records nothing, and "
+        "for go the modules its output names as not built fail it (or, when only a "
+        "dependency the host cannot fetch stopped them, are noted as unavailable, not "
+        "failed); exit 3 (the window's base is gone) records "
         "nothing; any other exit records a failure with the end of the output, a timeout "
         "when a SIGTERM to entry-lock (the caller's time limit) stopped it. The command's "
         "output, stderr included, is relayed to stdout.",
     )
     p_run.add_argument("command", nargs=argparse.REMAINDER, help="-- <command> [args…]")
     p_run.set_defaults(func=_cmd_entry_lock)
+
+
+def _add_forget_tier_parser(csub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """`loom code forget-tier`: drop a tier's failing records once nothing runs it."""
+    p = csub.add_parser(
+        "forget-tier",
+        help="Drop the failing health records of a tier nothing runs any more (its worker "
+        "off on every instance), on every configured entry or those --org and --namespace "
+        "name. Stop the tier's cron jobs first (scip-delta, scip-full, entry-lock --tier); "
+        "a code.refresh call records fetch and ingest again, as a live result. Skips an "
+        "org this cell does not admit, a namespace being erased and an entry whose lock "
+        "another pass holds (exit 1: rerun later); exit 2 when --org and --namespace name "
+        f"no configured entry. Exit {FORGET_TIER_WORKER_RUNS_EXIT} while the tier's worker "
+        "passed within two of its intervals plus pass deadlines on any instance; only "
+        "finished supervisor passes count, so roll the switch-off out to every instance "
+        "first. Under Loom Lite, run it with the server stopped: it refuses at once while "
+        "the worker is enabled.",
+    )
+    p.add_argument(
+        "--tier", required=True, choices=TIERS, help="the tier whose failing records to drop"
+    )
+    p.add_argument("--org", default=None, help="only this org's entries")
+    p.add_argument("--namespace", default=None, help="only entries of this namespace")
+    p.set_defaults(func=_cmd_forget_tier)
 
 
 def _add_backfill_parser(csub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -196,7 +234,41 @@ def _add_backfill_parser(csub: argparse._SubParsersAction[argparse.ArgumentParse
         help="repair mode: re-ingest ONLY these repo-relative paths (one per line) at "
         "the branch tip; leaves the git_head watermark and cursor untouched",
     )
-    p_bf.add_argument("--concurrency", type=int, default=4)
+    p_bf.add_argument(
+        "--languages",
+        type=lane_languages,
+        default=(),
+        metavar="LANG[,LANG]",
+        help="repair mode over the files of these languages at the branch tip (csharp, "
+        "php, kotlin, swift, scala): re-reads rows indexed as text before this build parsed "
+        "them, then runs the edge second pass over them; leaves the git_head watermark "
+        "and cursor untouched. Pass --embed: every re-read chunk is new and needs a "
+        "vector. Not with --paths-file, --limit or --contract-facets; exit 2 for any "
+        "other value or a lane this build has no parser for",
+    )
+    p_bf.add_argument(
+        "--contract-facets",
+        action="store_true",
+        help="repair mode over the files that carry contract facts (HTTP clients, IDL, "
+        "package manifests and imports), then retires the contract facts of files the "
+        "index no longer holds; leaves the git_head watermark and cursor untouched. Not "
+        "with --paths-file, --limit or --languages",
+    )
+    p_bf.add_argument(
+        "--concurrency",
+        type=int,
+        default=4,
+        help="files each process ingests at once (default: 4)",
+    )
+    p_bf.add_argument(
+        "--workers",
+        type=_positive_int,
+        default=None,
+        help="--phase index: processes that index the cursor batches and run the edge "
+        "pass, each with its own connection and --concurrency (1: this process; "
+        "default: LOOM_CODE_BACKFILL_WORKERS, else sized from the host's CPUs and free "
+        "memory and from the number of files, for a run that runs the edge pass anyway)",
+    )
     _add_backfill_pass_flags(p_bf)
     p_bf.set_defaults(func=_cmd_backfill)
 
@@ -229,25 +301,77 @@ def _add_pr_history_parsers(csub: argparse._SubParsersAction[argparse.ArgumentPa
     )
     p_rp.add_argument("--org", default=None, help="default: LOOM_CODE_ORG")
     p_rp.add_argument("--namespace", default=None, help="default: LOOM_CODE_NAMESPACE")
-    p_rp.add_argument("--days", type=int, default=60)
-    p_rp.add_argument("--limit", type=int, default=400)
-    p_rp.add_argument("--dry-run", action="store_true")
+    p_rp.add_argument(
+        "--days", type=int, default=60, help="repack PRs merged in the last N days (default: 60)"
+    )
+    p_rp.add_argument("--limit", type=int, default=400, help="most PRs to repack (default: 400)")
+    p_rp.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print each pack's symbol and token counts and write nothing",
+    )
     p_rp.set_defaults(func=_cmd_repack)
+
+
+def _count(text: str) -> int:
+    """An argparse type: an integer, 0 or more."""
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError("must be 0 or more")
+    return value
+
+
+def _dollars(text: str) -> float:
+    """An argparse type: a dollar amount, 0 or more."""
+    value = float(text)
+    if not value >= 0:  # a NaN compares false and is refused with the negatives
+        raise argparse.ArgumentTypeError("must be 0 or more")
+    return value
 
 
 def _add_describe_parser(csub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     """`loom code describe`: LLM one-liners for the top-PageRank chunks."""
     p_desc = csub.add_parser("describe", help="LLM contextual one-liners for top-PageRank chunks.")
     _add_common(p_desc)
-    p_desc.add_argument("--top-pct", type=float, default=20.0)
-    p_desc.add_argument("--limit", type=int, default=0, help="max chunks (0 = all in pct)")
+    p_desc.add_argument(
+        "--top-pct",
+        type=float,
+        default=20.0,
+        help="percent of files, ranked by PageRank, whose chunks are described (default: 20)",
+    )
+    p_desc.add_argument(
+        "--limit",
+        type=_count,
+        default=0,
+        help="most chunks this run describes (0 = all in pct); a rerun skips described chunks",
+    )
+    p_desc.add_argument(
+        "--max-usd",
+        type=_dollars,
+        default=0.0,
+        help="stop before a description that would take this run's provider spend past "
+        "this many dollars (0 = no cap); needs a price for the description model and for an "
+        "embedding model that reports usage",
+    )
     p_desc.add_argument(
         "--suffix",
         default="",
         help="only files with this suffix (e.g. .cpp — implementation files "
         "move conceptual retrieval; headers dominate PageRank)",
     )
-    p_desc.add_argument("--concurrency", type=int, default=8)
+    p_desc.add_argument(
+        "--prefix",
+        default="",
+        help="only files under this path prefix, ranked within it (e.g. src/auth/ with "
+        "--top-pct 100 describes the whole area)",
+    )
+    p_desc.add_argument(
+        "--concurrency",
+        type=int,
+        default=8,
+        help="limit on concurrent file reads and, separately, on concurrent chunk "
+        "descriptions (default: 8)",
+    )
     p_desc.set_defaults(func=_cmd_describe)
 
 
@@ -255,9 +379,7 @@ def _add_answers_purge_parser(csub: argparse._SubParsersAction[argparse.Argument
     """`loom code answers-purge`: tombstone cached code.ask answers."""
     p_purge = csub.add_parser(
         "answers-purge",
-        help="Tombstone cached code.ask answers (after a synthesis-model "
-        "upgrade, stale weaker-model answers would otherwise be served "
-        "forever — the cache only self-invalidates on cited-file change). "
+        help="Tombstone stored code.ask answers. "
         "Dry run by default (counts and samples the matches); --apply tombstones.",
     )
     p_purge.add_argument(
@@ -316,26 +438,46 @@ def _add_export_matrix_parser(csub: argparse._SubParsersAction[argparse.Argument
     )
     _add_common(p_matrix)
     p_matrix.add_argument("--prs", type=int, default=3000, help="window of most recent merged PRs")
-    p_matrix.add_argument("--min-together", type=int, default=4)
-    p_matrix.add_argument("--min-conf", type=float, default=0.5)
-    p_matrix.add_argument("--max-partners", type=int, default=6)
+    p_matrix.add_argument(
+        "--min-together",
+        type=int,
+        default=4,
+        help="fewest merged PRs a file pair must have changed together in (default: 4)",
+    )
+    p_matrix.add_argument(
+        "--min-conf",
+        type=float,
+        default=0.5,
+        help="lowest confidence a pair needs: PRs that changed both files / PRs that "
+        "changed the source file (default: 0.5)",
+    )
+    p_matrix.add_argument(
+        "--max-partners",
+        type=int,
+        default=6,
+        help="most co-changing files listed per source file (default: 6)",
+    )
     p_matrix.add_argument(
         "--max-rows", type=int, default=40, help="cap on source files (0 = all); ~55 tokens per row"
     )
     p_matrix.add_argument("--out", default="", help="write markdown here instead of stdout")
-    p_matrix.add_argument("--json", action="store_true")
+    p_matrix.add_argument(
+        "--json", action="store_true", help="print the pairs as JSON instead of markdown"
+    )
     p_matrix.set_defaults(func=_cmd_export_matrix)
 
 
 def _add_lint_instructions_parser(
     csub: argparse._SubParsersAction[argparse.ArgumentParser],
 ) -> None:
-    """`loom code lint-instructions`: stale references in agent-instruction files."""
+    """`loom code lint-instructions`: stale references in agent-instruction files, and
+    copies `loom instructions sync` generated that drifted from their source."""
     p_lint = csub.add_parser(
         "lint-instructions",
         help="Agent-instruction files (CLAUDE.md, AGENTS.md, copilot-instructions, "
         ".claude/**.md, skills) whose path or symbol references no longer "
-        "resolve at the clone's head.",
+        "resolve at the clone's head, and copies `loom instructions sync` generated "
+        "that drifted from their source.",
     )
     _add_common(p_lint)
     p_lint.add_argument(
@@ -358,9 +500,13 @@ def _add_lint_instructions_parser(
     p_lint.add_argument(
         "--all", action="store_true", help="list clean files too (default: stale only)"
     )
-    p_lint.add_argument("--json", action="store_true")
     p_lint.add_argument(
-        "--fail-on-stale", action="store_true", help="exit 1 when any reference is stale (for CI)"
+        "--json", action="store_true", help="print the report as JSON instead of text"
+    )
+    p_lint.add_argument(
+        "--fail-on-stale",
+        action="store_true",
+        help="exit 1 when any reference is stale or a generated instruction block drifted (for CI)",
     )
     p_lint.set_defaults(func=_cmd_lint_instructions)
 
@@ -405,7 +551,9 @@ def register_code_cli(sub: argparse._SubParsersAction[argparse.ArgumentParser]) 
         "reranker fine-tuning.",
     )
     _add_common(p_pairs)
-    p_pairs.add_argument("--days", type=int, default=90)
+    p_pairs.add_argument(
+        "--days", type=int, default=90, help="read traffic from the last N days (default: 90)"
+    )
     p_pairs.add_argument("--out", required=True, help="output JSONL path")
     p_pairs.set_defaults(func=_cmd_export_pairs)
 
@@ -415,6 +563,7 @@ def register_code_cli(sub: argparse._SubParsersAction[argparse.ArgumentParser]) 
     _add_answers_purge_parser(csub)
 
     _add_scip_full_parser(csub)
+    _add_forget_tier_parser(csub)
 
     p_delta = csub.add_parser(
         "scip-delta",
@@ -437,7 +586,7 @@ def register_code_cli(sub: argparse._SubParsersAction[argparse.ArgumentParser]) 
         help="Pre-seed the code.ask answer cache from a question list (one "
         "question per line, or JSONL with a 'question' field). Each miss "
         "pays one synthesis; every future asker fleet-wide gets the "
-        "cached answer. Safe to re-run: hits are free.",
+        "cached answer. Safe to re-run: a hit skips synthesis.",
     )
     p_warm.add_argument("file", help="questions file (text lines or JSONL)")
     _add_common(p_warm)
@@ -459,10 +608,24 @@ def register_code_cli(sub: argparse._SubParsersAction[argparse.ArgumentParser]) 
 
 
 def _register_backfill_prs(csub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    p_prs = csub.add_parser("backfill-prs", help="Merged-PR history from GitHub.")
+    p_prs = csub.add_parser(
+        "backfill-prs", help="Merged-PR history from GitHub, a Forgejo host or the git history."
+    )
     _add_common(p_prs)
-    p_prs.add_argument("--months", type=int, default=None)
-    p_prs.add_argument("--max-prs", type=int, default=100000)
+    p_prs.add_argument(
+        "--months",
+        type=int,
+        default=None,
+        help="how many months back to fetch merged PRs (default: the code_pr_backfill_months "
+        "setting)",
+    )
+    p_prs.add_argument(
+        "--max-prs",
+        type=int,
+        default=100000,
+        help="stop after this many PRs; checked between days, so the last day's PRs are "
+        "all written and can take the total past it (GitHub and Forgejo)",
+    )
     p_prs.set_defaults(func=_cmd_backfill_prs)
 
 
@@ -487,8 +650,18 @@ def _add_reconcile_parser(csub: Any) -> None:
     p_rec.add_argument("--namespace", default=None, help="default: LOOM_CODE_NAMESPACE")
     p_rec.add_argument("--heal", action="store_true", help="re-ingest the stale paths")
     p_rec.add_argument("--limit", type=int, default=0, help="max paths to heal (0 = all)")
-    p_rec.add_argument("--max-commits", type=int, default=1000)
-    p_rec.add_argument("--no-fetch", action="store_true")
+    p_rec.add_argument(
+        "--max-commits",
+        type=int,
+        default=1000,
+        help="most distinct chunk commits checked (default: 1000); past it the stale count "
+        "is a lower bound",
+    )
+    p_rec.add_argument(
+        "--no-fetch",
+        action="store_true",
+        help="check the clone's current tip without fetching upstream",
+    )
     p_rec.add_argument("--show", type=int, default=20, help="stale paths to print")
     p_rec.set_defaults(func=_cmd_reconcile)
 
@@ -585,6 +758,10 @@ def _cmd_entry_lock(args: argparse.Namespace) -> int:
 
 def _cmd_scip_full(args: argparse.Namespace) -> int:
     return _run("scip-full", _scip_full(args))
+
+
+def _cmd_forget_tier(args: argparse.Namespace) -> int:
+    return _run("forget-tier", _forget_tier(args))
 
 
 def _cmd_entries(args: argparse.Namespace) -> int:

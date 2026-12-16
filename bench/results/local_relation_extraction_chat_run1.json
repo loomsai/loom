@@ -1,0 +1,118 @@
+{
+  "dataset": "bench/fixtures/service_notes.jsonl",
+  "hardware": {
+    "machine": "x86_64",
+    "system": "Linux-6.18.33.2-microsoft-standard-WSL2-x86_64-with-glibc2.36",
+    "cpus": 22,
+    "python": "3.12.12"
+  },
+  "arms": [
+    {
+      "arm": "chat",
+      "available": true,
+      "version": "qwen2.5:3b",
+      "notes": 240,
+      "coverage": 0.9833,
+      "entity_precision": 0.8845,
+      "entity_recall": 0.8049,
+      "span_accuracy": 1.0,
+      "relation_precision": 0.8151,
+      "relation_recall": 0.5107,
+      "relation_false_positives": 27,
+      "wrong_direction": 6,
+      "corrections_per_note": 1.2292,
+      "by_category": {
+        "plain": {
+          "notes": 80,
+          "coverage": 1.0,
+          "entity_precision": 0.8529,
+          "entity_recall": 0.725,
+          "span_accuracy": 1.0,
+          "relation_precision": 0.6923,
+          "relation_recall": 0.3375,
+          "relation_false_positives": 12,
+          "wrong_direction": 0,
+          "corrections_per_note": 1.6125
+        },
+        "inverted": {
+          "notes": 40,
+          "coverage": 1.0,
+          "entity_precision": 0.8148,
+          "entity_recall": 0.825,
+          "span_accuracy": 1.0,
+          "relation_precision": 0.6667,
+          "relation_recall": 0.35,
+          "relation_false_positives": 7,
+          "wrong_direction": 6,
+          "corrections_per_note": 1.4
+        },
+        "multi": {
+          "notes": 30,
+          "coverage": 1.0,
+          "entity_precision": 0.9815,
+          "entity_recall": 0.9636,
+          "span_accuracy": 1.0,
+          "relation_precision": 0.9688,
+          "relation_recall": 0.775,
+          "relation_false_positives": 2,
+          "wrong_direction": 0,
+          "corrections_per_note": 0.8667
+        },
+        "negated": {
+          "notes": 40,
+          "coverage": 1.0,
+          "entity_precision": 0.9048,
+          "entity_recall": 0.8636,
+          "span_accuracy": 1.0,
+          "relation_precision": 0.8333,
+          "relation_recall": 0.625,
+          "relation_false_positives": 1,
+          "wrong_direction": 0,
+          "corrections_per_note": 0.6
+        },
+        "ambiguous": {
+          "notes": 25,
+          "coverage": 0.96,
+          "entity_precision": 0.8667,
+          "entity_recall": 0.6842,
+          "span_accuracy": 1.0,
+          "relation_precision": 0.6875,
+          "relation_recall": 0.44,
+          "relation_false_positives": 5,
+          "wrong_direction": 0,
+          "corrections_per_note": 1.72
+        },
+        "undeclared": {
+          "notes": 25,
+          "coverage": 0.88,
+          "entity_precision": 0.8387,
+          "entity_recall": 0.6842,
+          "span_accuracy": 1.0,
+          "relation_precision": null,
+          "relation_recall": null,
+          "relation_false_positives": 0,
+          "wrong_direction": 0,
+          "corrections_per_note": 0.68
+        }
+      },
+      "denied_relations_extracted": {
+        "no longer depends": 0,
+        "does not depend": 0,
+        "is not the owner": 0,
+        "stopped reading": 0,
+        "moved away": 0,
+        "owned by X, not Y": 0
+      },
+      "skipped": [
+        "ambiguous-012: JSONDecodeError: Extra data: line 2 column 1 (char 3)",
+        "undeclared-002: JSONDecodeError: Extra data: line 2 column 1 (char 3)",
+        "undeclared-006: JSONDecodeError: Extra data: line 2 column 1 (char 3)",
+        "undeclared-008: JSONDecodeError: Extra data: line 2 column 1 (char 3)"
+      ],
+      "notes_per_s": 0.1,
+      "cold_start_s": 29.083,
+      "cpu_s_per_note": null,
+      "peak_rss_mb": null
+    }
+  ]
+}

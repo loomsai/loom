@@ -40,7 +40,7 @@ git push -u origin HEAD
 gh pr create --base main --title "<subject>" --body-file /path/to/body.md
 ```
 
-CI runs on PRs into `main` or a `release/X.Y` line (and pushes to them). A stacked PR gets checks once retargeted (`gh pr edit <n> --base main`); a PR with a merge conflict gets none, silently. After every push:
+CI runs on PRs into `main` or a `release/X.Y` line (and pushes to them). Retarget a stacked PR (`gh pr edit <n> --base main`) before pushing its next real change or required rebase. A base edit alone does not trigger the default `pull_request` events: `opened`, `synchronize` or `reopened`. A PR with a merge conflict gets none, silently. After every push:
 
 ```bash
 gh pr view <n> --json mergeable --jq .mergeable     # CONFLICTING: rebase on origin/main now, or CI never starts
@@ -77,10 +77,10 @@ git push origin --delete <branch>   # the repository keeps merged branches
 
 `--delete-branch` would check out and pull `main` in this linked worktree, which `main`'s shared ref forbids, and fails after the merge when `main` is checked out elsewhere.
 
-- Squash-merge always. Never merge another author's PR for them.
-- If another PR merged after your last green run and yours adds files the whole-tree gates scan (any `.py`, `.md`, test or doc), rebase on it (`git fetch origin main && git rebase origin/main && git push --force-with-lease`, which asks for approval; `--force`, `-f` and `+ref` are denied) and wait for green again: two PRs green alone can be red together.
+- Squash-merge always, except a `release/X.Y` line merged into `main` after a dead tag `main` still names: open it from a branch at `release/X.Y`'s head, merge it with `gh pr merge <n> --merge`, and delete only that branch, never `release/X.Y` (as the [release process](../../../docs/development/release-process.md#what-the-release-workflow-does) says). Never merge another author's PR for them.
+- If another PR merged after your last green run and yours adds files the whole-tree gates scan (any `.py`, `.md`, test or doc), rebase on it (`git fetch origin main && git rebase origin/main && git push --force-with-lease`; `--force`, `-f` and `+ref` are denied) and wait for green again: two PRs green alone can be red together.
 - Two open PRs that bump the plugin to the same version: the second ships nothing. Re-bump before merging.
 
 ## 7. After the merge
 
-Remove the private ClickHouse (`docker rm -f <your container>`), then the worktree and its branch. If this session is inside the worktree (entered with `EnterWorktree` or `--worktree`, or resumed into it), leave with `ExitWorktree` (`action: "remove"`, and `discard_changes: true`, since a squash merge leaves the branch's commits off `main`): while inside, commands aimed at the primary checkout are refused. Then, from the primary checkout: `git worktree remove <worktree>` if it is still there, and `git branch -D <branch>`. Deploying is a separate, explicit step (`loom-deploy`).
+Remove the private ClickHouse (`docker rm -f -v <your container>`), then the worktree and its branch. If this session is inside the worktree (entered with `EnterWorktree` or `--worktree`, or resumed into it), leave with `ExitWorktree` (`action: "remove"`, and `discard_changes: true`, since a squash merge leaves the branch's commits off `main`): while inside, commands aimed at the primary checkout are refused. Then, from the primary checkout: `git worktree remove <worktree>` if it is still there, and `git branch -D <branch>`. Deploying is a separate, explicit step (`loom-deploy`).

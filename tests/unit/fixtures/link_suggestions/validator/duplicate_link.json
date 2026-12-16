@@ -1,0 +1,26 @@
+{
+  "case": "A link the reply repeats is kept once; a copy left out for its quote does not keep a later valid one out.",
+  "new_rows": [
+    {"label": "N1", "key": "worker_retries", "value": "The worker retries a failed job three times.", "tags": ["source_role:user"]},
+    {"label": "N2", "key": "worker_gives_up", "value": "After three failures the worker gives up on the job.", "tags": ["source_role:user"]}
+  ],
+  "candidates": [
+    {"label": "S1", "key": "hyp:retries-clear", "value": "Retrying clears most failures.", "kind": "hypothesis", "status": "open"}
+  ],
+  "reply": {
+    "kinds": [],
+    "links": [
+      {"from": "N1", "to": "S1", "quote": "retries a failed job three times", "reason": "Retries are what the claim names.", "relation": "supports"},
+      {"from": "N1", "to": "S1", "quote": "retries a failed job", "reason": "The same link again.", "relation": "supports"},
+      {"from": "N2", "to": "S1", "quote": "the worker never gives up", "reason": "A made-up quote.", "relation": "refutes"},
+      {"from": "N2", "to": "S1", "quote": "the worker gives up on the job", "reason": "Giving up means retries did not clear it.", "relation": "refutes"}
+    ]
+  },
+  "expect": {
+    "kept": [
+      {"type": "link", "memory": "N1", "target": "S1", "from": "N1", "to": "S1", "relation": "supports", "kind": "", "status": "", "said_by": "user"},
+      {"type": "link", "memory": "N2", "target": "S1", "from": "N2", "to": "S1", "relation": "refutes", "kind": "", "status": "", "said_by": "user"}
+    ],
+    "drops": {"duplicate": 1, "ungrounded": 1}
+  }
+}

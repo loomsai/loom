@@ -3,7 +3,7 @@
 // A collection is a shelf of documents that only grants open (`col-…`). An agent searches
 // the ones it can read without naming them (knowledge.search and loom_search fan out over
 // them), but it cannot write into one, or say where a hit came from, without knowing the
-// names. This line names them: one `collection.list` call, cached for a minute per token,
+// names. This line names them: one `collection.list` call at session start,
 // listing only what the caller's grants already reach. Silent when there are none, on an op
 // the deployment does not serve, and on any error.
 //
@@ -118,15 +118,8 @@ export function renderCollectionsLine(result, { writes = true } = {}) {
   );
 }
 
-/** What the toolset (the plugin's `toolset` option) lets the lines say: null for none (the
- *  assistant toolset alone, which routes neither loom_search nor loom_op), else whether they
- *  may say how to write, read as the server does (parts split on `+`, a space or a comma,
- *  lower-cased; `readonly` alone routes no write). An unknown value takes the
- *  deployment's default toolset on the server, which this cannot know. The Codex plugin names its toolset
- *  in its own .mcp.json and sets no option, so it reads as writable. */
-export function toolsetAllows(toolset) {
-  const raw = String(toolset || "").toLowerCase();
-  const parts = [...new Set(raw.split(/[+ ,]+/).filter(Boolean))];
-  if (parts.length === 1 && parts[0] === "assistant") return null;
-  return { writes: !(parts.length === 1 && parts[0] === "readonly") };
+/** Whether the parsed roster routes the tools the collections line names: a
+ *  roster left to the server (null) may, since its default lists `loom_op`. */
+export function listsCollections(toolset) {
+  return toolset !== "assistant";
 }

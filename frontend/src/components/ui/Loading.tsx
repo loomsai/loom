@@ -28,6 +28,11 @@ function useAfter(ms: number): boolean {
   return passed;
 }
 
+/** True once a loader may show, for one drawn outside a status region of its own. */
+export function useLoaderDelay(): boolean {
+  return useAfter(DELAY_MS);
+}
+
 /** Click UI's loader icon. Decorative: the label beside it says what is loading. */
 function Spinner({ size = "sm" }: { size?: "xs" | "sm" | "md" }) {
   return <Icon name="loading-animated" size={size} aria-hidden="true" />;
@@ -75,7 +80,7 @@ export function LoadingSkeleton({ label, children, className = "" }: LoadingSkel
       <div
         aria-hidden="true"
         data-shown={shown || undefined}
-        className="opacity-0 transition-opacity duration-150 data-[shown]:opacity-100"
+        className="loading-shapes opacity-0 transition-opacity duration-150 data-[shown]:opacity-100"
       >
         {children}
       </div>

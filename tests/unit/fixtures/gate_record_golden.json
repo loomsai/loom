@@ -1,0 +1,314 @@
+[
+ {
+  "name": "clustered_pass",
+  "record": {
+   "n": 60,
+   "clusters": 6,
+   "repeats_a": 1,
+   "repeats_b": 1,
+   "accuracy_a": 0.6167,
+   "accuracy_b": 0.8333,
+   "delta_pp": 21.67,
+   "lb_pp": 16.67,
+   "ub_pp": 26.67,
+   "wins": 13,
+   "ties": 47,
+   "losses": 0,
+   "flip_rate_a": null,
+   "flip_rate_b": null,
+   "band_pp": 4.0,
+   "min_delta_pp": 0.0,
+   "verdict": "pass",
+   "reason": "lower bound +16.67 clears +0.00",
+   "excluded": 0,
+   "health_a": {
+    "expected": 60,
+    "unfinished": 0,
+    "broken": 0,
+    "reasons": {},
+    "broken_share": 0.0
+   },
+   "health_b": {
+    "expected": 60,
+    "unfinished": 0,
+    "broken": 0,
+    "reasons": {},
+    "broken_share": 0.0
+   },
+   "failure_limit": 0.05,
+   "calibration": null,
+   "n_unstable": 0,
+   "stable": null,
+   "resamples": 2000,
+   "seed": 7,
+   "discordance": 0.2167
+  },
+  "lines": [
+   "run health: excluded=0 failure_limit=0.05",
+   "  A: expected=60 unfinished=0 broken=0 share=0.0000 reasons={}",
+   "  B: expected=60 unfinished=0 broken=0 share=0.0000 reasons={}",
+   "gate: n=60 clusters=6 repeats A=1 B=1 (majority labels)",
+   "  accuracy A 61.67  B 83.33  delta +21.67 pp  95% CI [+16.67, +26.67]  W/T/L 13/47/0",
+   "  within-run flip rate A -  B -   between-arm discordance 21.7%   band ±4.0 pp   threshold +0.00 pp",
+   "  VERDICT PASS — lower bound +16.67 clears +0.00"
+  ]
+ },
+ {
+  "name": "repeats_unstable_calibrated",
+  "record": {
+   "n": 60,
+   "clusters": 6,
+   "repeats_a": 3,
+   "repeats_b": 3,
+   "accuracy_a": 0.6167,
+   "accuracy_b": 0.8333,
+   "delta_pp": 21.67,
+   "lb_pp": 16.67,
+   "ub_pp": 26.67,
+   "wins": 13,
+   "ties": 47,
+   "losses": 0,
+   "flip_rate_a": 0.0,
+   "flip_rate_b": 0.1667,
+   "band_pp": 4.0,
+   "min_delta_pp": 0.0,
+   "verdict": "pass",
+   "reason": "judge-calibrated: lower bound +19.67 clears +0.00",
+   "excluded": 0,
+   "health_a": {
+    "expected": 60,
+    "unfinished": 0,
+    "broken": 0,
+    "reasons": {},
+    "broken_share": 0.0
+   },
+   "health_b": {
+    "expected": 60,
+    "unfinished": 0,
+    "broken": 0,
+    "reasons": {},
+    "broken_share": 0.0
+   },
+   "failure_limit": 0.05,
+   "calibration": {
+    "tpr": 0.9,
+    "fpr": 0.1,
+    "n_pos": 50,
+    "n_neg": 50,
+    "judge_model": "judge",
+    "youden": 0.8,
+    "delta_pp": 27.08,
+    "lb_pp": 19.67,
+    "ub_pp": 34.49
+   },
+   "n_unstable": 10,
+   "stable": {
+    "n": 50,
+    "clusters": 6,
+    "repeats_a": 3,
+    "repeats_b": 3,
+    "accuracy_a": 0.6,
+    "accuracy_b": 0.8,
+    "delta_pp": 20.0,
+    "lb_pp": 13.21,
+    "ub_pp": 29.79,
+    "wins": 10,
+    "ties": 40,
+    "losses": 0,
+    "flip_rate_a": 0.0,
+    "flip_rate_b": 0.0,
+    "band_pp": 4.0,
+    "min_delta_pp": 0.0,
+    "verdict": "pass",
+    "reason": "judge-calibrated: lower bound +14.01 clears +0.00",
+    "excluded": 0,
+    "health_a": {
+     "expected": 50,
+     "unfinished": 0,
+     "broken": 0,
+     "reasons": {},
+     "broken_share": 0.0
+    },
+    "health_b": {
+     "expected": 50,
+     "unfinished": 0,
+     "broken": 0,
+     "reasons": {},
+     "broken_share": 0.0
+    },
+    "failure_limit": 0.05,
+    "calibration": {
+     "tpr": 0.9,
+     "fpr": 0.1,
+     "n_pos": 50,
+     "n_neg": 50,
+     "judge_model": "judge",
+     "youden": 0.8,
+     "delta_pp": 25.0,
+     "lb_pp": 14.01,
+     "ub_pp": 35.99
+    },
+    "n_unstable": 0,
+    "stable": null,
+    "resamples": 2000,
+    "seed": 3,
+    "discordance": 0.2
+   },
+   "resamples": 2000,
+   "seed": 3,
+   "discordance": 0.2167
+  },
+  "lines": [
+   "run health: excluded=0 failure_limit=0.05",
+   "  A: expected=60 unfinished=0 broken=0 share=0.0000 reasons={}",
+   "  B: expected=60 unfinished=0 broken=0 share=0.0000 reasons={}",
+   "gate: n=60 clusters=6 repeats A=3 B=3 (majority labels)",
+   "  accuracy A 61.67  B 83.33  delta +21.67 pp  95% CI [+16.67, +26.67]  W/T/L 13/47/0",
+   "  within-run flip rate A 0.0%  B 16.7%   between-arm discordance 21.7%   band ±4.0 pp   threshold +0.00 pp",
+   "  judge-calibrated (TPR 0.900 FPR 0.100 J 0.800): delta +27.08 pp  CI [+19.67, +34.49]",
+   "  stable items only (excl. 10 unstable within-run): n=50 delta +20.00 pp  CI [+13.21, +29.79]  discordance 20.0%  pass",
+   "  VERDICT PASS — judge-calibrated: lower bound +19.67 clears +0.00"
+  ]
+ },
+ {
+  "name": "broken_item_measured_band",
+  "record": {
+   "n": 59,
+   "clusters": 59,
+   "repeats_a": 1,
+   "repeats_b": 1,
+   "accuracy_a": 0.6271,
+   "accuracy_b": 0.8475,
+   "delta_pp": 22.03,
+   "lb_pp": 11.86,
+   "ub_pp": 33.9,
+   "wins": 13,
+   "ties": 46,
+   "losses": 0,
+   "flip_rate_a": null,
+   "flip_rate_b": null,
+   "band_pp": 2.5,
+   "min_delta_pp": -3.0,
+   "verdict": "pass",
+   "reason": "lower bound +11.86 clears -3.00",
+   "excluded": 1,
+   "health_a": {
+    "expected": 60,
+    "unfinished": 0,
+    "broken": 0,
+    "reasons": {},
+    "broken_share": 0.0
+   },
+   "health_b": {
+    "expected": 60,
+    "unfinished": 0,
+    "broken": 1,
+    "reasons": {
+     "failed_ingest": 1
+    },
+    "broken_share": 0.016666666666666666
+   },
+   "failure_limit": 0.1,
+   "calibration": null,
+   "n_unstable": 0,
+   "stable": null,
+   "resamples": 2000,
+   "seed": 7,
+   "discordance": 0.2203
+  },
+  "lines": [
+   "run health: excluded=1 failure_limit=0.1",
+   "  A: expected=60 unfinished=0 broken=0 share=0.0000 reasons={}",
+   "  B: expected=60 unfinished=0 broken=1 share=0.0167 reasons={'failed_ingest': 1}",
+   "gate: n=59 clusters=59 repeats A=1 B=1 (majority labels)",
+   "  accuracy A 62.71  B 84.75  delta +22.03 pp  95% CI [+11.86, +33.90]  W/T/L 13/46/0",
+   "  within-run flip rate A -  B -   between-arm discordance 22.0%   band ±2.5 pp   threshold -3.00 pp",
+   "  VERDICT PASS — lower bound +11.86 clears -3.00"
+  ]
+ },
+ {
+  "name": "withheld_unfinished",
+  "record": {
+   "excluded": 1,
+   "health_a": {
+    "expected": 60,
+    "unfinished": 0,
+    "broken": 0,
+    "reasons": {},
+    "broken_share": 0.0
+   },
+   "health_b": {
+    "expected": 60,
+    "unfinished": 1,
+    "broken": 0,
+    "reasons": {
+     "no_output": 1
+    },
+    "broken_share": 0.0
+   },
+   "failure_limit": 0.05,
+   "reason": "an arm has unfinished items",
+   "verdict": "withheld"
+  },
+  "lines": [
+   "run health: excluded=1 failure_limit=0.05",
+   "  A: expected=60 unfinished=0 broken=0 share=0.0000 reasons={}",
+   "  B: expected=60 unfinished=1 broken=0 share=0.0000 reasons={'no_output': 1}",
+   "  VERDICT WITHHELD — an arm has unfinished items"
+  ]
+ },
+ {
+  "name": "from_args",
+  "record": {
+   "n": 60,
+   "clusters": 6,
+   "repeats_a": 1,
+   "repeats_b": 1,
+   "accuracy_a": 0.6167,
+   "accuracy_b": 0.8333,
+   "delta_pp": 21.67,
+   "lb_pp": 16.67,
+   "ub_pp": 26.67,
+   "wins": 13,
+   "ties": 47,
+   "losses": 0,
+   "flip_rate_a": null,
+   "flip_rate_b": null,
+   "band_pp": 2.5,
+   "min_delta_pp": -3.0,
+   "verdict": "pass",
+   "reason": "lower bound +16.67 clears -3.00",
+   "excluded": 0,
+   "health_a": {
+    "expected": 60,
+    "unfinished": 0,
+    "broken": 0,
+    "reasons": {},
+    "broken_share": 0.0
+   },
+   "health_b": {
+    "expected": 60,
+    "unfinished": 0,
+    "broken": 0,
+    "reasons": {},
+    "broken_share": 0.0
+   },
+   "failure_limit": 0.05,
+   "calibration": null,
+   "n_unstable": 0,
+   "stable": null,
+   "resamples": 10000,
+   "seed": 7,
+   "discordance": 0.2167
+  },
+  "lines": [
+   "run health: excluded=0 failure_limit=0.05",
+   "  A: expected=60 unfinished=0 broken=0 share=0.0000 reasons={}",
+   "  B: expected=60 unfinished=0 broken=0 share=0.0000 reasons={}",
+   "gate: n=60 clusters=6 repeats A=1 B=1 (majority labels)",
+   "  accuracy A 61.67  B 83.33  delta +21.67 pp  95% CI [+16.67, +26.67]  W/T/L 13/47/0",
+   "  within-run flip rate A -  B -   between-arm discordance 21.7%   band ±2.5 pp   threshold -3.00 pp",
+   "  VERDICT PASS — lower bound +16.67 clears -3.00"
+  ]
+ }
+]

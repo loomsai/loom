@@ -116,7 +116,7 @@ test("/memories with a code-only token stays on Memories with its empty state an
   await expect(page).toHaveURL(/\/memories$/);
   await expect(page.getByRole("heading", { name: "Memories", exact: true })).toBeVisible();
   await expect(page.getByRole("heading", { name: "No memory namespace to read" })).toBeVisible();
-  await expect(page.getByText("No namespace selected")).toBeVisible();
+  await expect(page.getByText("No namespace selected", { exact: true })).toBeVisible();
   await shot(page, "17-memories-code-only-empty-state");
   expect(calls.memory).toEqual([]);
   expect(calls.search).toEqual([]);

@@ -46,12 +46,22 @@ search](../concepts/identities-and-namespaces.md#governed-definitions-in-search)
 A definition's value is a JSON object, which `memory.set` stores whole in `value` and in
 `value_json` (the embedding reads its excerpt, as for any row):
 
-| Field      | Meaning                                                                     |
-| ---------- | --------------------------------------------------------------------------- |
-| `term`     | The name as people write it.                                                |
-| `aliases`  | Other names for the same thing (an abbreviation, an older name).            |
-| `body`     | The definition's text.                                                      |
-| `rests_on` | What it is based on: for query history, the SQL and its tables and columns. |
+| Field        | Meaning                                                                                                      |
+| ------------ | ------------------------------------------------------------------------------------------------------------ |
+| `term`       | The name as people write it.                                                                                 |
+| `aliases`    | Other names for the same thing (an abbreviation, an older name).                                             |
+| `body`       | The definition's text.                                                                                       |
+| `rests_on`   | What it is based on: for query history, the SQL and its tables and columns.                                  |
+| `applies_to` | What it is for: an object of `team`, `product`, the days `effective_from` and `effective_to`, plus a `note`. |
+
+Two definitions of one name that both declare a `team`, or both a `product`, with
+different values, or that both declare periods that share no day, are alternatives, not
+a contradiction ([definitions that
+differ](../concepts/identities-and-namespaces.md#definitions-that-differ)).
+
+The tables and columns of a query-history `rests_on` are the ones the source's query
+log recorded for the SQL, marked `lists_from: "query_log"` and flagged when a list is
+cut ([what a draft rests on](../architecture/definition-drafts.md#what-a-draft-rests-on)).
 
 The admin who promotes a definition answers for it (`promoted_by`, stamped from the
 token); the value names no owner, so it holds no person's name for an erasure to miss.
@@ -150,10 +160,6 @@ and is not part of this design.
 Recording misses, grouping them and `knowledge.gaps.list` are built: [knowledge
 gaps](../architecture/knowledge-gaps.md). What the later parts add to them follows.
 
-Once a document can be hidden from some readers (the `mirrored` access of [document
-sources](../architecture/document-sources.md)), a `knowledge.search` or `loom_search` that
-left out a document its reader may not see records no miss.
-
 ### Drafting, query history and review
 
 These paths are implemented in [definition drafts](../architecture/definition-drafts.md),
@@ -164,7 +170,7 @@ history** source list for namespace admins.
 ## Erasure and audit
 
 Definitions follow memory and shared-layer erasure, history and audit paths. Namespace
-erasure tombstones promoted rows. Historical source redaction also scrubs shared copies
+erasure deletes promoted rows. Historical source redaction also scrubs shared copies
 of that text, unless a live source still holds it. See [the shared
 layer](../concepts/identities-and-namespaces.md#agent-written-rows-and-the-shared-layer).
 
@@ -189,6 +195,19 @@ search](../concepts/identities-and-namespaces.md#governed-definitions-in-search)
 - `memory.definitions.list` reads the definition rows once and returns at most twice the
   ceiling, with values for the ceiling's most recent only; it reads their sources in one
   bulk read and grades the value of each source nothing else lapses.
+- `memory.definitions.disputes` reads the namespace-wide definition rows in two
+  statements: the key columns of every version under the `definition/` prefix, which
+  locate at most `memory_shared_definitions_max` plus one live heads, and the names of at
+  most `memory_shared_definitions_max` of them. It then reads the heads of the
+  definitions that share a name, at most 256 KiB of text a call, the bound the term leg
+  works within; a name past it is listed in `unread_names`
+  ([definitions that differ](../concepts/identities-and-namespaces.md#definitions-that-differ)).
+  When it serves a dispute it makes one more statement: the recorded pairs among the keys
+  of the disputes it serves, from `loom.conflict_allowlist`, at most one row a pair of
+  keys, with the two content hash columns of migration `140_conflict_allowlist_hashes.sql`
+  and the two confirmed hash columns of migration `163_conflict_allowlist_confirmed.sql`.
+  It writes nothing. The memory rows it reads are rows N-1 knows; the four hash columns
+  are not ([rolling upgrades](../architecture/rolling-upgrades.md), rules 105 and 144).
 
 ## Rolling upgrades
 

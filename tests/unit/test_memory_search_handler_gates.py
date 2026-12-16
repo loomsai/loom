@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from dataclasses import replace
 from datetime import datetime
 from types import SimpleNamespace
 from typing import Any
@@ -9,8 +11,10 @@ from typing import Any
 import pytest
 
 from server.memory.api.models_search import MemorySearchInput
+from server.memory.app.identity import search_names as real_search_names
 from server.memory.domain.search_types import SearchHit
 from tests.unit._memory_search_pkg import patch_handler_name
+from tests.unit.memory_search_fakes import pass_names_through
 
 
 class _FakeEmbedder:
@@ -64,7 +68,6 @@ def search_env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     import server.core.ch as ch_mod
     import server.llm.client as llm_client
     import server.memory.app.embedder_calibration as ec
-    import server.memory.app.entity_resolution as er
     import server.memory.app.rerank as rerank_mod
     import server.memory.app.retrieval as msearch
     import server.memory.app.search_llm as sllm
@@ -135,12 +138,7 @@ def search_env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
     monkeypatch.setattr(sllm, "judge_results_iteratively", fake_judge)
 
-    async def fake_lookup(
-        ch: Any, *, org: str, namespaces: list[str], entity_texts: list[str]
-    ) -> list[str]:
-        return list(entity_texts)
-
-    monkeypatch.setattr(er, "lookup_canonical_entities", fake_lookup)
+    pass_names_through(monkeypatch)
     monkeypatch.setattr(llm_client, "get_llm_client", lambda: _FakeLLM())
     monkeypatch.setattr(llm_client, "get_llm_client_for_model", lambda *a, **k: _FakeLLM())
     return env
@@ -157,6 +155,168 @@ async def test_fast_budget_spends_no_llm_call(search_env) -> None:
     out = await _run(search_env, retrieval_budget="fast", top_k=1)
     assert search_env.judge_calls == []
     assert out.retrieval_work["llm_calls_total"] == 0
+
+
+@pytest.mark.parametrize(
+    "unavailable_head", [{"tombstoned_at": "now"}, {"expires_at": "2000-01-01"}]
+)
+async def test_verdict_abstains_when_guidance_drops_the_last_hit(
+    search_env, monkeypatch: pytest.MonkeyPatch, unavailable_head: dict[str, str]
+) -> None:
+    from server.memory.app.search import guidance
+
+    hit = replace(_svc_hit("blue", sim=0.95), identity=("a", "-", "-"), version=42)
+    search_env.hits = [hit]
+    head: dict[str, Any] = {"version": hit.version, "status": "active"}
+
+    async def heads(keys):
+        assert keys == [("o", "ns", "a", "-", "-", "blue")]
+        return {keys[0]: head}
+
+    monkeypatch.setattr(guidance, "guidance_heads", heads)
+    monkeypatch.setattr(guidance, "naive_utc_now", lambda: datetime(2000, 1, 2))
+    live = await _run(search_env)
+    assert [row.memory_key for row in live.results] == ["blue"]
+    assert not live.abstain and live.retrieval_confidence > 0
+
+    head.update(unavailable_head)
+    unavailable = await _run(search_env)
+    assert unavailable.results == []
+    assert unavailable.abstain and unavailable.abstain_code == "no_match"
+    assert unavailable.retrieval_confidence == 0.0 and unavailable.retrieval_risk == "abstain"
+
+
+async def test_verdict_keeps_belief_support_for_a_retained_hit(search_env, monkeypatch) -> None:
+    from server.memory.app.search import evidence_support, guidance
+
+    retained = _svc_hit("retained", sim=0.75)
+    removed = replace(_svc_hit("removed", sim=0.95), identity=("a", "-", "-"), version=42)
+
+    async def heads(keys):
+        return {keys[0]: {"version": 42, "tombstoned_at": "now"}}
+
+    async def support(sql, params):
+        return [{"n": int(("ns", "retained") in params["keys"])}]
+
+    monkeypatch.setattr(guidance, "guidance_heads", heads)
+    monkeypatch.setattr(evidence_support, "get_client", lambda: SimpleNamespace(query_all=support))
+    search_env.hits = [retained]
+    baseline = await _run(search_env)
+    search_env.hits = [removed, retained]
+    result = await _run(search_env)
+
+    assert [row.memory_key for row in result.results] == ["retained"]
+    assert result.retrieval_confidence == baseline.retrieval_confidence
+    assert "evidence_support=1" in baseline.calibration_explanation
+    assert result.calibration_explanation == baseline.calibration_explanation
+
+
+async def test_verdict_uses_the_retained_excerpt_when_bodies_are_omitted(search_env, monkeypatch):
+    from server.memory.app.search import guidance
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "memory_search_identifier_grounding", True)
+    retained = replace(_svc_hit("retained", sim=0.85), content_excerpt="PR 123 needs review")
+    removed = replace(_svc_hit("removed", sim=0.95), identity=("a", "-", "-"), version=42)
+
+    async def heads(keys):
+        return {keys[0]: {"version": 42, "tombstoned_at": "now"}}
+
+    monkeypatch.setattr(guidance, "guidance_heads", heads)
+    search_env.hits = [removed, retained]
+    result = await _run(search_env, query="PR 123", bodies="none")
+
+    assert [(hit.memory_key, hit.content_excerpt) for hit in result.results] == [("retained", "")]
+    assert not result.abstain
+
+
+async def test_belief_support_binds_exact_namespace_and_key_pairs(monkeypatch) -> None:
+    from server.memory.app.search import evidence_support
+
+    queries = []
+
+    async def support(sql, params):
+        queries.append((" ".join(sql.split()), params))
+        return [{"n": 0}]
+
+    monkeypatch.setattr(evidence_support, "get_client", lambda: SimpleNamespace(query_all=support))
+    hits = [
+        SimpleNamespace(namespace="a", memory_key="x"),
+        SimpleNamespace(namespace="b", memory_key="y"),
+    ]
+    assert await evidence_support._evidence_support_count(_input(), hits) == 0
+    [(sql, params)] = queries
+    assert "(namespace, memory_key) IN {keys:Array(Tuple(String, String))}" in sql
+    assert "GROUP BY namespace, memory_key, evidence_id" in sql
+    assert params == {"org": "o", "keys": [("a", "x"), ("b", "y")]}
+
+
+@pytest.mark.parametrize("governed", [False, True])
+async def test_verdict_describes_survivors_outside_the_original_verdict_pool(governed):
+    from server.memory.api.models_search import _MemorySearchHit
+    from server.memory.app.search.verdict import _verdict_after_guidance
+
+    dropped = _MemorySearchHit(
+        memory_key="dropped",
+        memory_type="semantic",
+        content_excerpt="old",
+        distance=0.1,
+        similarity=0.9,
+    )
+    survivor = _MemorySearchHit(
+        memory_key="survivor",
+        memory_type="definition" if governed else "semantic",
+        content_excerpt="current",
+        distance=1.0 if governed else 0.25,
+        similarity=0.0 if governed else 0.75,
+        governed=governed,
+    )
+    ctx = SimpleNamespace(input=_input(), actual_work={}, query_triples=[])
+    run = SimpleNamespace(ns_calibration=None, graph_seeds=0, graph_neighbors=0, triples_matched=0)
+    calibration, verdict = await _verdict_after_guidance(ctx, run, [dropped], [survivor], 0)
+
+    assert verdict == (False, "", "")
+    if governed:
+        assert calibration.confidence == 0.0
+        assert calibration.explanation == "only governed definitions survived"
+    else:
+        assert calibration.confidence > 0.0
+        assert "top_similarity=0.75" in calibration.explanation
+
+
+async def test_a_support_recount_that_fails_after_guidance_dropped_a_hit_is_named(monkeypatch):
+    """Guidance dropped a hit, so the support of the rest is counted again; a count that
+    cannot be read calibrates on none and the answer names it."""
+    from server.memory.api.models_search import _MemorySearchHit
+    from server.memory.app.search import verdict
+    from server.observability import degradations
+
+    async def down(input, hits):
+        raise TimeoutError("support read timed out")
+
+    counted = []
+
+    def calibrate(ctx, run, retained, support):
+        counted.append(support)
+        return "calibration", (False, "", "")
+
+    monkeypatch.setattr(verdict, "_evidence_support_count", down)
+    monkeypatch.setattr(verdict, "_calibrate_final_hits", calibrate)
+    dropped, kept = (
+        _MemorySearchHit(
+            memory_key=key,
+            memory_type="semantic",
+            content_excerpt=key,
+            distance=0.1,
+            similarity=0.9,
+        )
+        for key in ("dropped", "kept")
+    )
+    ctx = SimpleNamespace(input=_input(), actual_work={}, query_triples=[])
+    degradations.begin()
+    await verdict._verdict_after_guidance(ctx, SimpleNamespace(), [dropped, kept], [kept], 3)
+    assert counted == [0]
+    assert degradations.current() == ["memory.search: evidence_support_unread (TimeoutError)"]
 
 
 async def test_weak_top_hit_makes_no_hyde_call(search_env) -> None:
@@ -274,6 +434,57 @@ async def test_derived_aggregate_injected_as_first_result_row(search_env) -> Non
     assert out.derived_aggregate["op"] == "count"
     assert {h.memory_key for h in out.results[1:]} == {"kit_a", "kit_b"}
     assert out.abstain is False
+
+
+@pytest.mark.parametrize("llm_free", [False, True], ids=["llm", "llm-free"])
+async def test_a_broadened_aggregate_expands_its_predicate_once(
+    search_env, monkeypatch: pytest.MonkeyPatch, llm_free: bool
+) -> None:
+    """The category matches nothing, so the aggregate reads twice; the predicate's
+    synonyms are asked for once and both reads get the same set."""
+    import server.llm.client as llm_client
+    import server.memory.app.retrieval as msearch
+    import server.memory.app.search_llm as sllm
+    from server.memory.domain.search_text import canonicalize_verb
+
+    synonym_calls: list[str] = []
+
+    class _FailingSynonyms:
+        model = "failing"
+
+        async def complete(self, system: str = "", user: str = "", **kw: Any) -> Any:
+            if user.startswith("verb:"):
+                synonym_calls.append(user)
+                raise RuntimeError("synonym call failed")
+            return SimpleNamespace(text="hypothetical answer")
+
+    calls: list[dict[str, Any]] = []
+
+    async def category_misses(ch: Any, **kw: Any) -> dict | None:
+        calls.append(kw)
+        if kw["category"] is not None:
+            return None
+        return {"count": 2, "sum": 40.0, "avg": 20.0, "items": []}
+
+    sllm._VERB_SYNONYM_CACHE.clear()
+    monkeypatch.setattr(llm_client, "get_llm_client", lambda: _FailingSynonyms())
+    monkeypatch.setattr(msearch, "fetch_derived_aggregate", category_misses)
+    search_env.hits = [_svc_hit("book_a", sim=0.80, rank=0.8)]
+    posture = {"retrieval_budget": "fast"} if llm_free else {}
+    out = await _run(
+        search_env,
+        query="how much did I spend on books in total?",
+        observation_date="2023-07-15",
+        **posture,
+    )
+    assert [c["category"] for c in calls] == ["books", None]
+    assert out.derived_aggregate is not None and out.derived_aggregate["category_broadened"]
+    if llm_free:
+        assert synonym_calls == []
+        assert [c["verbs"] for c in calls] == [None, None]
+    else:
+        assert len(synonym_calls) == 1
+        assert [c["verbs"] for c in calls] == [[canonicalize_verb("spend")]] * 2
 
 
 async def test_temporal_diff_injected_as_pinned_first_row(search_env) -> None:
@@ -462,7 +673,7 @@ def llm_attempts(search_env, monkeypatch: pytest.MonkeyPatch) -> list[str]:
         return []
 
     monkeypatch.setattr(sllm, "extract_query_triples_llm", no_triples)
-    monkeypatch.setattr(sllm, "_VERB_SYNONYM_CACHE", type(sllm._VERB_SYNONYM_CACHE)())
+    sllm._VERB_SYNONYM_CACHE.clear()
     monkeypatch.setattr(msearch, "fetch_derived_aggregate", fetch_derived_aggregate)
     search_env.hits = [_svc_hit("a", sim=0.80, rank=0.8), _svc_hit("b", sim=0.40, rank=0.4)]
     return attempts
@@ -547,8 +758,8 @@ async def test_a_context_pack_makes_no_llm_call(
         return (reranker, "")  # builtin:openai is an LLM; builtin:cohere a rerank service
 
     monkeypatch.setattr(rerank_mod, "get_namespace_rerank_config", namespace_rerank)
-    import server.knowledge.app.conversations as conversations_mod
     import server.knowledge.app.knowledge_search as knowledge_mod
+    import server.knowledge.app.session_search as session_search_mod
     import server.memory.app.search as search_mod
 
     searched: list[Any] = []
@@ -566,7 +777,7 @@ async def test_a_context_pack_makes_no_llm_call(
 
     for mod, name in (
         (knowledge_mod, "run_checked_search"),
-        (conversations_mod, "handle_conversation_search"),
+        (session_search_mod, "search"),
     ):
         monkeypatch.setattr(mod, name, recorded(name, getattr(mod, name)))
     search = search_mod.handle_memory_search
@@ -587,7 +798,7 @@ async def test_a_context_pack_makes_no_llm_call(
     assert llm_attempts == []
     assert "memories" in out.sections  # answered from the vector query alone
     # The opt-in sections ran (an empty one that raised would pass the check above).
-    assert {"run_checked_search", "handle_conversation_search"} <= set(ran)
+    assert {"run_checked_search", "search"} <= set(ran)
     assert searched  # the memories search, and the procedures section's
     for search_out in searched:
         _assert_plans_no_llm(search_out)
@@ -604,6 +815,28 @@ async def test_a_debug_pack_never_asks_the_retry_judge(search_env, llm_attempts)
         ContextPackInput(org="o", namespace="ns", agent="a", query="what is my plan", mode="debug")
     )
     assert "judge" not in llm_attempts
+
+
+def test_an_llm_free_read_collects_no_set_expansion_phrases() -> None:
+    # Each phrase is another embedding call and another vector leg. A pack's read is
+    # LLM-free whatever its recipe; `_llm_free` is how context.pack marks it.
+    from server.memory.app.search.plan import _collect_set_expansion
+
+    question = "how many siblings and children do I have?"
+    work: dict[str, Any] = {}
+    plain = MemorySearchInput(org="o", namespace="ns", agent="a", query=question)
+    assert _collect_set_expansion(plain, work) == [
+        "has a sister",
+        "has a brother",
+        "has a son",
+        "has a daughter",
+    ]
+    assert work["set_expansion_phrases"] == 4
+    pack = MemorySearchInput(org="o", namespace="ns", agent="a", query=question)
+    pack._llm_free = True
+    fast = MemorySearchInput(org="o", namespace="ns", agent="a", query=question, recipe="fast")
+    for read in (pack, fast):
+        assert _collect_set_expansion(read, work) == [] and work["set_expansion_phrases"] == 0
 
 
 async def test_off_the_llm_free_posture_the_judge_runs_on_the_same_hits(
@@ -660,20 +893,40 @@ async def test_the_standard_budget_still_asks_the_llm_for_a_count_intent(
 
 
 def _canonical_recorder(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
-    # Recording canonical-lookup stub; prefixes 'C:' to mark the resolved set.
-    import server.memory.app.entity_resolution as er
+    # Recording identity-read stub; prefixes 'C:' to mark the names a namespace binds.
+    from server.memory.app import identity as identity_app
 
     calls: list[dict] = []
 
-    async def fake_lookup(
-        ch: Any, *, org: str, namespaces: list[str], entity_texts: list[str]
-    ) -> list[str]:
+    async def fake_names(
+        org: str,
+        namespaces: list[str],
+        asked: list[str],
+        *,
+        extracted: Sequence[str] = (),
+        op: str,
+        ch: Any = None,
+    ) -> tuple[dict, dict]:
         calls.append(
-            {"org": org, "namespaces": list(namespaces), "entity_texts": list(entity_texts)}
+            {
+                "org": org,
+                "namespaces": list(namespaces),
+                "asked": list(asked),
+                "extracted": list(extracted),
+            }
         )
-        return [f"C:{e}" for e in entity_texts]
+        named = [*asked, *extracted]
+        return (
+            {
+                ns: identity_app.EntityIdentity(
+                    org, ns, asked=tuple(asked), extracted=tuple(extracted)
+                )
+                for ns in namespaces
+            },
+            {ns: [f"C:{e}" for e in named] for ns in namespaces},
+        )
 
-    monkeypatch.setattr(er, "lookup_canonical_entities", fake_lookup)
+    monkeypatch.setattr(identity_app, "search_names", fake_names)
     return calls
 
 
@@ -689,7 +942,7 @@ async def test_canonical_lookup_serial_default_path(
         top_k=1,
     )
     assert len(calls) == 1
-    assert calls[0]["entity_texts"] == ["Acme", "Bowie"]
+    assert calls[0]["asked"] == ["Acme", "Bowie"]
     assert calls[0]["namespaces"] == ["ns"]
     assert search_env.search_queries[0].entity_filter == ["C:Acme", "C:Bowie"]
 
@@ -707,7 +960,7 @@ async def test_canonical_lookup_parallel_path_returns_identical_set(
         top_k=1,
     )
     assert len(calls) == 1
-    assert calls[0]["entity_texts"] == ["Acme", "Bowie"]
+    assert calls[0]["asked"] == ["Acme", "Bowie"]
     assert calls[0]["namespaces"] == ["ns"]
     assert search_env.search_queries[0].entity_filter == ["C:Acme", "C:Bowie"]
 
@@ -715,14 +968,16 @@ async def test_canonical_lookup_parallel_path_returns_identical_set(
 async def test_canonical_lookup_fail_open_identical_both_paths(
     search_env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import server.memory.app.entity_resolution as er
+    """A failed identity read binds the asked names as written, on both paths."""
+    from server.memory.app import identity as identity_app
+    from tests.unit.ch_fake import RecordingCH
 
-    async def boom(
-        ch: Any, *, org: str, namespaces: list[str], entity_texts: list[str]
-    ) -> list[str]:
-        raise RuntimeError("canonical backend down")
+    def down(_sql: str, _params: dict) -> list[dict]:
+        raise RuntimeError("identity backend down")
 
-    monkeypatch.setattr(er, "lookup_canonical_entities", boom)
+    ch = RecordingCH(strict=False).on("entity_canonical_map", down).on("memory_embeddings", down)
+    monkeypatch.setattr(identity_app, "get_client", lambda: ch)
+    monkeypatch.setattr(identity_app, "search_names", real_search_names)
 
     search_env.hits = [_svc_hit("a", sim=0.80, rank=1.0)]
     await _run(search_env, query="what is my favorite color", entity_filter=["Acme"], top_k=1)
@@ -738,9 +993,8 @@ async def test_canonical_lookup_fail_open_identical_both_paths(
     )
     parallel_filter = list(search_env.search_queries[-1].entity_filter)
 
-    assert serial_filter == ["Acme"]
-    assert parallel_filter == ["Acme"]
-    assert serial_filter == parallel_filter
+    assert serial_filter == ["acme"]
+    assert parallel_filter == ["acme"]
 
 
 async def test_canonical_lookup_empty_filter_skips_lookup_both_paths(
@@ -933,6 +1187,108 @@ async def test_the_iterative_retry_is_one_level_deep_and_credits_once(
     assert sorted(merged for _q, merged in finished) == [False, True]
 
 
+async def test_the_iterative_retry_merges_a_row_its_pass_served_shaped_once(search_env) -> None:
+    """The retry pass serves its rows shaped (a summary by its head under
+    short_summaries); the same stored row from both passes is served once."""
+    from dataclasses import replace
+
+    summary = replace(
+        _svc_hit("pr/1", sim=0.50, rank=1.0),
+        content_excerpt="PR#1: " + "changes " * 100,
+        tags=["kind:summary"],
+    )
+    search_env.hits = [summary, _svc_hit("other", sim=0.48, rank=0.2)]
+    search_env.judge_result = (False, "a better question")
+    out = await _run(search_env, recipe="quality", bodies="full", short_summaries=True)
+    assert len(search_env.judge_calls) == 1
+    assert [h.memory_key for h in out.results] == ["pr/1", "other"]
+    assert out.results[0].body_truncated is True
+
+
+def test_the_retry_merge_keeps_two_records_of_one_parent_and_session_apart() -> None:
+    """A record hit carries its parent's key and session and names no row of its own: its
+    record id tells two records apart, and the same record from both passes is served once."""
+    from server.memory.api.models_search import _MemorySearchHit
+    from server.memory.app.search.fallbacks import merge_retry_rows
+
+    def record(rid: str, text: str) -> _MemorySearchHit:
+        return _MemorySearchHit(
+            memory_key="parent",
+            memory_type="record",
+            content_excerpt=text,
+            distance=0.3,
+            similarity=0.7,
+            source="record",
+            source_resource_id=rid,
+            session_id="s1",
+            namespace="ns",
+        )
+
+    retry = [record("r1", "r1 as the retry pass shaped it"), record("r2", "another record")]
+    merged = merge_retry_rows([record("r1", "r1 as this pass served it")], retry, "ns")
+    assert [(h.source_resource_id, h.content_excerpt) for h in merged] == [
+        ("r1", "r1 as this pass served it"),
+        ("r2", "another record"),
+    ]
+
+
+async def test_a_summary_only_the_retry_pass_served_is_counted(search_env, monkeypatch) -> None:
+    from dataclasses import replace
+
+    import server.memory.app.retrieval as msearch
+
+    summary = replace(
+        _svc_hit("pr/1", sim=0.50, rank=1.0),
+        content_excerpt="PR#1: " + "changes " * 100,
+        tags=["kind:summary"],
+    )
+
+    async def vector_search(q: Any, *, ch: Any = None) -> list[SearchHit]:
+        if "better question" in q.query_text:
+            return [summary]
+        return [_svc_hit("other", sim=0.50, rank=1.0)]
+
+    monkeypatch.setattr(msearch, "vector_search", vector_search)
+    search_env.judge_result = (False, "a better question")
+    out = await _run(search_env, recipe="quality", bodies="full", short_summaries=True)
+    assert "pr/1" in [h.memory_key for h in out.results]
+    assert out.retrieval_work["summaries_short"] == 1
+
+
+async def test_a_retry_row_the_parent_has_no_unit_budget_for_keeps_its_clip(
+    search_env, monkeypatch
+) -> None:
+    """The retry pass is merged into its parent, which reads every row it serves. A row only
+    the retry served, which the parent's own row leaves no `unit` budget for, is served by
+    its clip with the call that reads it, and the bodies served stay within the budget. A
+    retry pass that read bodies would hand that row over whole, to be marked short."""
+    import server.memory.app.retrieval as msearch
+    import server.memory.store as repo
+
+    async def vector_search(q: Any, *, ch: Any = None) -> list[SearchHit]:
+        if "better question" in q.query_text:
+            return [_svc_hit("retry-row", sim=0.48, rank=0.5)]
+        return [_svc_hit("own-row", sim=0.52, rank=1.0)]
+
+    async def bodies(identity: Any, keys: list[str], **_: Any) -> list[Any]:
+        return [
+            SimpleNamespace(memory_key=k, value=f"{k}: " + "word " * 200, sensitivity="")
+            for k in keys
+        ]
+
+    monkeypatch.setattr(msearch, "vector_search", vector_search)
+    monkeypatch.setattr(repo, "get_many_by_keys", bodies)
+    search_env.judge_result = (False, "a better question")
+    out = await _run(search_env, recipe="quality", bodies="unit", body_budget_tokens=300)
+    assert len(search_env.judge_calls) == 1
+    own, retry = out.results
+    assert (own.memory_key, own.body_truncated) == ("own-row", False)
+    assert (retry.memory_key, retry.content_excerpt) == ("retry-row", "fact about retry-row")
+    assert retry.body_truncated and retry.next.startswith('memory.get(namespace="ns"')
+    assert out.tokens_returned <= 300
+    assert sum(len(h.content_excerpt) // 4 for h in out.results) <= 300
+
+
 async def test_a_re_entered_pass_never_re_reads(monkeypatch) -> None:
     import server.memory.app.search as pkg
     from server.memory.app.search.budget import SearchBudget
@@ -1006,7 +1362,9 @@ async def test_a_moved_memory_is_never_cut_by_a_tier_and_a_date_order_stays(
         for h in pool:
             h._code_ranked_down = h.memory_key == "stale"
 
-    async def recent(hits: list[Any], input: Any, counted: Any) -> tuple[list[Any], int]:
+    async def recent(
+        hits: list[Any], input: Any, counted: Any, *, work: Any
+    ) -> tuple[list[Any], int]:
         # two tier rows ahead of the similarity hits, cut to top_k as the tier window does
         tier = []
         for key in ("r1", "r2"):
@@ -1101,3 +1459,134 @@ async def test_the_parent_moves_and_explains_a_stale_row_its_retry_merged(
     assert moved.score_components["code_changed_places"] == -3.0
     assert f"rank_score={moved.rank_score:.2f}" in moved.explanation
     assert "rank_score=0.95" not in moved.explanation
+
+
+async def test_a_parked_page_keeps_the_rankings_notes_not_the_served_blocks(
+    search_env, monkeypatch
+) -> None:
+    """A note taken before validation is the ranking's and is parked with the tail; a tag
+    or body fill after it is the served block's, named on this page alone."""
+    import json
+
+    from server.memory.app import search_pages
+    from server.memory.app.search import handler, pg_validation
+    from server.observability import degradations
+
+    real_validate, real_shape = pg_validation.validate, handler._shape_final_hits
+    parked: dict[str, Any] = {}
+
+    async def validate(ctx: Any) -> Any:
+        degradations.partial("memory.search", "lexical_leg_dropped", "DatabaseError")
+        return await real_validate(ctx)
+
+    async def shape(ctx: Any, hits: Any) -> Any:
+        degradations.partial("memory.search", "tags_unread", "TimeoutError")
+        return await real_shape(ctx, hits)
+
+    async def store_page(ch: Any, **kw: Any) -> str:
+        parked.update(json.loads(kw["content"]))
+        return "page/abc"
+
+    monkeypatch.setattr(pg_validation, "validate", validate)
+    monkeypatch.setattr(handler, "_shape_final_hits", shape)
+    monkeypatch.setattr(search_pages, "store_page", store_page)
+    search_env.hits = [_svc_hit(k, sim=s) for k, s in (("a", 0.9), ("b", 0.8), ("c", 0.7))]
+    degradations.begin()
+    out = await _run(search_env, top_k=1, paging=True)
+    assert out.next_page and parked["hits"]
+    assert parked["degraded"] == ["memory.search: lexical_leg_dropped (DatabaseError)"]
+    assert "memory.search: tags_unread (TimeoutError)" in degradations.current()
+
+
+def _park_with_head_reads(
+    search_env: Any, monkeypatch: pytest.MonkeyPatch, failing_read: int
+) -> dict[str, Any]:
+    """Three versioned hits of one writer, a page store that keeps what was parked, and
+    head reads of which the `failing_read`-th fails: the first is the served page's, the
+    second the parked tail's."""
+    import json
+
+    from server.memory.app import search_pages
+    from server.memory.app.search import guidance
+
+    parked: dict[str, Any] = {}
+    reads: list[int] = []
+
+    async def heads(keys: list[Any]) -> dict[Any, dict[str, Any]]:
+        reads.append(len(keys))
+        if len(reads) == failing_read:
+            raise ConnectionError("x")
+        return {key: {"version": 42, "status": "active"} for key in keys}
+
+    async def store_page(ch: Any, **kw: Any) -> str:
+        parked.update(json.loads(kw["content"]))
+        return "page/abc"
+
+    monkeypatch.setattr(guidance, "guidance_heads", heads)
+    monkeypatch.setattr(search_pages, "store_page", store_page)
+    search_env.hits = [
+        replace(_svc_hit(k, sim=s), identity=("a", "-", "-"), version=42)
+        for k, s in (("a", 0.9), ("b", 0.8), ("c", 0.7))
+    ]
+    return parked
+
+
+async def test_a_parked_page_leaves_out_the_served_pages_guidance_notes(
+    search_env, monkeypatch
+) -> None:
+    """Guidance is read for each page when it is served: a head read that failed for the
+    first page is named there and not parked, so a later page names only its own."""
+    from server.observability import degradations
+
+    parked = _park_with_head_reads(search_env, monkeypatch, failing_read=1)
+    degradations.begin()
+    out = await _run(search_env, top_k=1, paging=True)
+    assert out.next_page and parked["hits"]
+    assert "degraded" not in parked
+    assert "memory.search: guidance_heads_unread (ConnectionError)" in degradations.current()
+
+
+async def test_a_failed_head_read_for_the_parked_tail_is_named_by_its_pages(
+    search_env, monkeypatch
+) -> None:
+    """The tail is parked without the head each hit was served on, so a later page may
+    drop a hit or serve it with less guidance: the note is parked with the tail, and
+    the first page, which the read does not change, does not name it."""
+    from server.observability import degradations
+
+    parked = _park_with_head_reads(search_env, monkeypatch, failing_read=2)
+    degradations.begin()
+    out = await _run(search_env, top_k=1, paging=True)
+    assert out.next_page and parked["hits"]
+    note = "memory.search: guidance_heads_unread (ConnectionError)"
+    assert parked["degraded"] == [note]
+    assert note not in degradations.current() and note not in out.degraded
+
+
+async def test_a_parked_page_keeps_the_term_legs_note(search_env, monkeypatch) -> None:
+    """The term leg joins the pool before its tail is parked: when its read fails, the
+    definitions it would have placed are missing from every page, so the note is parked
+    with the tail."""
+    import asyncio
+    import json
+
+    from server.memory.app import search_pages
+    from server.memory.app.search import term_leg
+    from server.observability import degradations
+
+    parked: dict[str, Any] = {}
+
+    async def failed_read() -> Any:
+        raise ConnectionError("x")
+
+    async def store_page(ch: Any, **kw: Any) -> str:
+        parked.update(json.loads(kw["content"]))
+        return "page/abc"
+
+    monkeypatch.setattr(term_leg, "launch", lambda *a, **k: asyncio.ensure_future(failed_read()))
+    monkeypatch.setattr(search_pages, "store_page", store_page)
+    search_env.hits = [_svc_hit(k, sim=s) for k, s in (("a", 0.9), ("b", 0.8), ("c", 0.7))]
+    degradations.begin()
+    out = await _run(search_env, top_k=1, paging=True)
+    assert out.next_page and parked["hits"]
+    assert parked["degraded"] == ["memory.search: term_definitions_withheld (ConnectionError)"]

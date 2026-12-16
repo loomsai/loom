@@ -30,13 +30,17 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import Collection
 from datetime import timedelta
 from typing import Any, NamedTuple
 
+from server.core import org_registry
+from server.core.ch import sequential_reads
 from server.core.ch_names import split_table
 from server.core.datetimes import UNIX_EPOCH
 from server.core.datetimes import utc_now as _now
-from server.core.errors import stored_caller_text
+from server.core.errors import ValidationError, stored_caller_text
+from server.core.hashing import sha256_text
 from server.identity.domain.read_scope import (
     READ_SCOPE_KEY,
     ReadFilters,
@@ -46,6 +50,7 @@ from server.identity.domain.read_scope import (
 )
 from server.llm import customer
 from server.memory.api.models_bulk import MemorySetFromMessagesInput
+from server.memory.domain.refusals import transcript_content
 from server.memory.store.rows import next_version
 from server.settings import settings
 
@@ -112,6 +117,12 @@ ENQUEUED_BY_KEY = "enqueued_by"
 # (`agent_rules.request_rule_agent`), so the replay files as the inline
 # call would; '' (or a payload without it) files nothing.
 RULE_AGENT_KEY = "rule_agent"
+# The enqueuing token's verified capture origin, so the replay stamps its rows as
+# the inline call would; N-1's replay ignores the key and writes them caller-written.
+CAPTURE_ORIGIN_KEY = "capture_origin"
+# Whom the request's raw turns belong to (`session_owner()` at enqueue), so the replay
+# stamps the evidence rows as the inline call would; N-1's replay ignores the key.
+SESSION_OWNER_KEY = "session_owner"
 
 
 def payload_for(
@@ -119,10 +130,11 @@ def payload_for(
 ) -> tuple[str, int, int]:
     """Serialize a MemorySetFromMessagesInput for storage: the request minus
     `defer` (the replay must run inline), plus the enqueuing principal
-    (`enqueued_by`, else the current request's `writer_actor()`) and the
-    request's resolved read `scope` and the agent a filed rule is for
-    (`rule_agent`, '' files nothing). Returns (json, messages, chars)."""
-    from server.memory.app.provenance import writer_actor
+    (`enqueued_by`, else the current request's `writer_actor()`), whom its raw
+    turns belong to (`session_owner()`), the request's resolved read `scope`
+    and the agent a filed rule is for (`rule_agent`, '' files nothing).
+    Returns (json, messages, chars)."""
+    from server.memory.app.provenance import capture_origin, session_owner, writer_actor
 
     data = input.model_dump(mode="json", exclude={"defer"})
     msgs = data.get("messages") or []
@@ -130,6 +142,10 @@ def payload_for(
     actor = writer_actor() if enqueued_by is None else str(enqueued_by)
     if actor:
         data[ENQUEUED_BY_KEY] = actor
+    if origin := capture_origin():
+        data[CAPTURE_ORIGIN_KEY] = origin
+    if owner := session_owner():
+        data[SESSION_OWNER_KEY] = owner
     data[RULE_AGENT_KEY] = rule_agent
     data[READ_SCOPE_KEY] = stored_read_scope(scope)
     return json.dumps(data, ensure_ascii=False, separators=(",", ":")), len(msgs), chars
@@ -177,8 +193,90 @@ async def enqueue(
         "version": next_version(),
         "enqueued_by": str(json.loads(payload).get(ENQUEUED_BY_KEY) or ""),
     }
-    await ch.insert(TABLE, [row], settings=_SYNC)
+    await _insert_rows(ch, [row], skip_refused=False, create=True)
     return qid
+
+
+async def _insert_rows(
+    ch: Any, rows: list[dict[str, Any]], *, skip_refused: bool = True, create: bool = False
+) -> list[dict[str, Any]]:
+    """State transitions carry raw payloads, so they need intake admission too."""
+    from server.memory.store.refusals import content_policy_row, publication
+
+    written = []
+    for row in rows:
+        content = [*transcript_content(json.loads(row.get("payload") or "{}"))]
+        if row.get("last_error"):
+            content.append(row["last_error"])
+        try:
+            async with publication(ch, [content_policy_row(row, content)]):
+                if not create and not await _source_present(ch, row):
+                    continue
+                await ch.insert(TABLE, [row], settings=_SYNC)
+            written.append(row)
+        except ValidationError as error:
+            if not skip_refused or error.extra.get("reason") != "forgotten":
+                raise
+            await _drop_refused(ch, row)
+    return written
+
+
+class _QueueRevision(dict[str, Any]):
+    def __init__(self, values: dict[str, Any], source_version: int) -> None:
+        super().__init__(values)
+        self.source_version = source_version
+
+
+async def _source_present(ch: Any, row: dict[str, Any]) -> bool:
+    if not isinstance(row, _QueueRevision):
+        raise ValueError("A queue transition requires its exact source revision")
+    with sequential_reads():
+        found = await ch.query_all(
+            "SELECT 1 FROM loom.memory_extraction_queue FINAL "
+            "WHERE org={org:String} AND namespace={namespace:String} AND agent={agent:String} "
+            "AND user_id={user_id:String} AND session_id={session_id:String} "
+            "AND queue_id={queue_id:String} AND version={source_version:UInt64} "
+            "AND hex(SHA256(payload))={payload_sha:String} LIMIT 1",
+            params={
+                **{
+                    key: row[key]
+                    for key in (
+                        "org",
+                        "namespace",
+                        "agent",
+                        "user_id",
+                        "session_id",
+                        "queue_id",
+                    )
+                },
+                "source_version": row.source_version,
+                "payload_sha": sha256_text(str(row.get("payload") or "")).upper(),
+            },
+        )
+    return bool(found)
+
+
+async def _drop_refused(ch: Any, row: dict[str, Any]) -> None:
+    """End an existing refused job without copying any of its erased payload."""
+    if not isinstance(row, _QueueRevision):
+        raise ValueError("A refused transition requires its exact source revision")
+    await ch.execute(
+        "ALTER TABLE loom.memory_extraction_queue UPDATE status='failed', "
+        "last_error='dropped: refusal policy', lease_until=toDateTime64(0,3) "
+        "WHERE org={org:String} AND namespace={namespace:String} AND agent={agent:String} "
+        "AND user_id={user_id:String} AND session_id={session_id:String} "
+        "AND queue_id={queue_id:String} AND version={source_version:UInt64} "
+        "AND hex(SHA256(payload))={payload_sha:String} "
+        "AND status IN ('pending','running')",
+        params={
+            **{
+                key: row[key]
+                for key in ("org", "namespace", "agent", "user_id", "session_id", "queue_id")
+            },
+            "source_version": row.source_version,
+            "payload_sha": sha256_text(str(row.get("payload") or "")).upper(),
+        },
+    )
 
 
 def _mirror(row: dict[str, Any], **changes: Any) -> dict[str, Any]:
@@ -197,7 +295,7 @@ def _mirror(row: dict[str, Any], **changes: Any) -> dict[str, Any]:
     for c in ("last_error", "payload", "enqueued_by"):
         if out.get(c) is None:
             out[c] = ""
-    return out
+    return _QueueRevision(out, int(row["version"]))
 
 
 def backoff_s(attempts: int) -> int:
@@ -212,12 +310,13 @@ async def claim_batch(
     ch: Any | None = None,
     org_filter: str | None = None,
     namespace_filter: str | None = None,
-    exclude_orgs: frozenset[str] = frozenset(),
+    exclude_orgs: Collection[str],
 ) -> list[dict[str, Any]]:
     """The oldest claimable rows (pending, lease-expired running, or held past
     their hold, each past its `lease_until`), rewritten `running` with a fresh
     lease. Returns the claimed rows (post-rewrite projection). `exclude_orgs`
-    (orgs whose model calls are switched off) leaves their rows unclaimed, and so
+    (orgs whose model calls are switched off, and those `org_registry.work_refused`
+    lists) leaves their rows unclaimed, and so
     does a request held now its enqueuer's other requests in that namespace and
     for that user: the batch is other work, never rows that would only be held
     again.
@@ -241,9 +340,7 @@ async def claim_batch(
     if namespace_filter is not None:
         scope += " AND namespace = {ns_f:String}"
         params["ns_f"] = namespace_filter
-    if exclude_orgs:
-        scope += " AND org NOT IN {xo:Array(String)}"
-        params["xo"] = sorted(exclude_orgs)
+    scope += org_registry.ch_refused_sql("org", sorted(exclude_orgs), params, "xo")
     cols = ", ".join(COLUMNS)
     rows = await ch.query_all(
         f"""
@@ -269,18 +366,15 @@ async def claim_batch(
     claimed = [
         _mirror(dict(r), status=STATUS_RUNNING, lease_until=lease, last_error="") for r in rows
     ]
-    await ch.insert(TABLE, claimed, settings=_SYNC)
-    return claimed
+    return await _insert_rows(ch, claimed)
 
 
 async def mark_done(row: dict[str, Any], *, written: int, ch: Any | None = None) -> None:
     from server.core.ch import get_client
 
     ch = ch or get_client()
-    await ch.insert(
-        TABLE,
-        [_mirror(row, status=STATUS_DONE, written=int(written), lease_until=UNIX_EPOCH)],
-        settings=_SYNC,
+    await _insert_rows(
+        ch, [_mirror(row, status=STATUS_DONE, written=int(written), lease_until=UNIX_EPOCH)]
     )
 
 
@@ -299,8 +393,8 @@ async def mark_error(
     ch = ch or get_client()
     attempts = int(row.get("attempts") or 0) + 1
     failed = attempts >= max(1, int(max_attempts))
-    await ch.insert(
-        TABLE,
+    await _insert_rows(
+        ch,
         [
             _mirror(
                 row,
@@ -312,7 +406,6 @@ async def mark_error(
                 else _now() + timedelta(seconds=backoff_s(attempts)),
             )
         ],
-        settings=_SYNC,
     )
     return STATUS_FAILED if failed else STATUS_PENDING
 
@@ -324,8 +417,8 @@ async def mark_unreachable(row: dict[str, Any], *, error: str, ch: Any | None = 
 
     ch = ch or get_client()
     wait = backoff_s(int(row.get("attempts") or 0) + 1)
-    await ch.insert(
-        TABLE,
+    await _insert_rows(
+        ch,
         [
             _mirror(
                 row,
@@ -334,22 +427,21 @@ async def mark_unreachable(row: dict[str, Any], *, error: str, ch: Any | None = 
                 lease_until=_now() + timedelta(seconds=wait),
             )
         ],
-        settings=_SYNC,
     )
 
 
 async def mark_held(
     row: dict[str, Any], *, reason: str, seconds: float, ch: Any | None = None
 ) -> None:
-    """The replay's model call was held (its org switched off, its identity refused,
-    asked to wait or unread): `held` with the reason, no attempt spent, claimable
-    once the hold ends; meanwhile no other request of its enqueuer, namespace and
-    user is claimed (`claim_batch`)."""
+    """The replay's model call was held (its org switched off or at its memories limit,
+    its identity refused, asked to wait or unread): `held` with the reason, no attempt
+    spent, claimable once the hold ends; meanwhile no other request of its enqueuer,
+    namespace and user is claimed (`claim_batch`)."""
     from server.core.ch import get_client
 
     ch = ch or get_client()
-    await ch.insert(
-        TABLE,
+    await _insert_rows(
+        ch,
         [
             _mirror(
                 row,
@@ -360,7 +452,6 @@ async def mark_held(
                 enqueued_by=str(row.get("enqueued_by") or "") or enqueued_actor(row),
             )
         ],
-        settings=_SYNC,
     )
 
 
@@ -423,13 +514,12 @@ async def drop_waiting(
         ch=ch,
     )
     why = f"{DROPPED_LABEL}model calls switched off, waited over {older_than_days} days"
-    await ch.insert(
-        TABLE,
+    await _insert_rows(
+        ch,
         [
             _mirror(dict(r), status=STATUS_FAILED, last_error=why, lease_until=UNIX_EPOCH)
             for r in rows
         ],
-        settings=_SYNC,
     )
     return len(rows)
 
@@ -482,8 +572,8 @@ async def drop_expiring(
     why = (
         f"{DROPPED_LABEL}still waiting after {_LAST_DAY} days, a day before the {TTL_DAYS}-day TTL"
     )
-    await ch.insert(
-        TABLE,
+    await _insert_rows(
+        ch,
         [
             _mirror(
                 dict(r),
@@ -493,7 +583,6 @@ async def drop_expiring(
             )
             for r in rows
         ],
-        settings=_SYNC,
     )
     return len(rows)
 
@@ -836,10 +925,12 @@ async def _retries_unapplied(ch: Any, versions: list[tuple[str, int]]) -> set[st
 
 __all__ = [
     "COLUMNS",
+    "CAPTURE_ORIGIN_KEY",
     "ENQUEUED_BY_KEY",
     "READ_SCOPE_KEY",
     "RULE_AGENT_KEY",
     "Requeued",
+    "SESSION_OWNER_KEY",
     "STATUS_DONE",
     "STATUS_FAILED",
     "STATUS_HELD",
@@ -872,6 +963,8 @@ def rebuild_input(row: dict[str, Any]) -> Any:
     data.pop(ENQUEUED_BY_KEY, None)  # server stamps, not request fields
     data.pop(READ_SCOPE_KEY, None)
     data.pop(RULE_AGENT_KEY, None)
+    data.pop(CAPTURE_ORIGIN_KEY, None)
+    data.pop(SESSION_OWNER_KEY, None)
     return MemorySetFromMessagesInput.model_validate(data)
 
 
@@ -892,17 +985,24 @@ def queued_rule_agent(row: dict[str, Any]) -> str:
 
 async def replay_row(row: dict[str, Any]) -> int:
     """Run one queued request through the inline handler under the enqueuer's
-    principal and read scope; returns memories written."""
+    principal and read scope; returns memories written. Rows it writes under a run
+    that was closed with `demote` or `expire` before the replay began take that mode."""
     from server.identity.domain.read_scope import read_filters_bound
     from server.memory.app.extract.handler import handle_memory_set_from_messages
     from server.memory.domain import provenance as _prov
     from server.memory.domain.trust import subject_of
+    from server.tasks.app import run as run_ledger
 
     # The worker has no auth bound; replay the stored scope and name the enqueuer
     # for every model call.
-    scope = replayed_read_scope(json.loads(row["payload"]).get(READ_SCOPE_KEY))
+    payload = json.loads(row["payload"])
+    scope = replayed_read_scope(payload.get(READ_SCOPE_KEY))
+    origin = str(payload.get(CAPTURE_ORIGIN_KEY) or "")
+    # The owner stored at enqueue, else the enqueuer: a payload N-1 queued names only its
+    # token's own actor. With neither, the replay stamps `process:extraction-worker`.
+    owner = str(payload.get(SESSION_OWNER_KEY) or "") or enqueued_actor(row)
     with (
-        _prov.pipeline_actor(replay_actor(row)),
+        _prov.pipeline_actor(replay_actor(row), capture_origin=origin, session_owner=owner),
         read_filters_bound(None, scope),
         customer.for_org(
             str(row.get("org") or ""),
@@ -911,7 +1011,17 @@ async def replay_row(row: dict[str, Any]) -> int:
             user_id=str(row.get("user_id") or ""),
         ),
     ):
+        request = rebuild_input(row)
+        run = (request.org, request.namespace, request.run_id)
+        # Read before the handler runs: a close that lands while it runs has revised
+        # the rows written before it, and a read after it would revise them again.
+        retain = await run_ledger.closed_retain(*run)
         out = await handle_memory_set_from_messages(
-            rebuild_input(row), rule_agent=queued_rule_agent(row)
+            request, rule_agent=queued_rule_agent(row), replayed=True
         )
+        if retain:
+            # A result with no id inserted no row: it restates one stored before this
+            # replay ran, which an earlier attempt of the same request may have written.
+            late = [r.memory_id for r in out.written if r.memory_id]
+            await run_ledger.retain_late_rows(*run, retain, late)
     return len(out.written)

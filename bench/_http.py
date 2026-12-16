@@ -4,6 +4,8 @@ One request policy:
 
 * `Authorization: Bearer <token>` when a token is given; otherwise the
   client's own headers (a client built with auth headers passes no token).
+* `headers` are sent with the request. The bearer header comes from `token`
+  alone: a key that is `authorization` in any letter case raises `ValueError`.
 * A 429 waits out `Retry-After` (seconds; 1 s when absent or unreadable,
   clamped to [0.2, 60]) and retries, up to `waits_429` times. A rate-limited
   call is not an errored one, and waits do not use up the 5xx budget.
@@ -23,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Mapping
 from typing import Any
 
 import httpx
@@ -62,8 +65,14 @@ def raise_for_status(r: httpx.Response) -> None:
     )
 
 
-def _headers(token: str) -> dict[str, str]:
-    return {"Authorization": f"Bearer {token}"} if token else {}
+def _headers(token: str, extra: Mapping[str, str] | None = None) -> dict[str, str]:
+    """`extra`, then the bearer header, which `token` alone sets."""
+    headers = dict(extra or {})
+    if any(name.lower() == "authorization" for name in headers):
+        raise ValueError("headers cannot carry Authorization: the bearer header comes from token")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
 
 
 def _next_wait(r: httpx.Response, sent: int, waited: int, attempts: int, waits_429: int) -> float:
@@ -81,14 +90,16 @@ def post(
     body: Any,
     *,
     token: str = "",
+    headers: Mapping[str, str] | None = None,
     timeout_s: float = 60.0,
     attempts: int = 1,
     waits_429: int = 8,
 ) -> httpx.Response:
     """POST `body` as JSON under the module's policy; the successful response."""
+    sent_headers = _headers(token, headers)
     sent = waited = 0
     while True:
-        r = client.post(url, json=body, headers=_headers(token), timeout=timeout_s)
+        r = client.post(url, json=body, headers=sent_headers, timeout=timeout_s)
         if r.status_code != 429:
             sent += 1
         wait = _next_wait(r, sent, waited, max(1, attempts), waits_429)
@@ -105,14 +116,16 @@ async def apost(
     body: Any,
     *,
     token: str = "",
+    headers: Mapping[str, str] | None = None,
     timeout_s: float = 60.0,
     attempts: int = 1,
     waits_429: int = 8,
 ) -> httpx.Response:
     """`post` for an `httpx.AsyncClient`."""
+    sent_headers = _headers(token, headers)
     sent = waited = 0
     while True:
-        r = await client.post(url, json=body, headers=_headers(token), timeout=timeout_s)
+        r = await client.post(url, json=body, headers=sent_headers, timeout=timeout_s)
         if r.status_code != 429:
             sent += 1
         wait = _next_wait(r, sent, waited, max(1, attempts), waits_429)

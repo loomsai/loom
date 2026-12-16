@@ -1,14 +1,100 @@
 # Cost budgets
 
-Namespace and named-user caps use the rolling 24-hour cost ledger in `agent_events`.
+Namespace and named-user caps read the paid spend of the current hour and the 24 before
+it, so the window is 24 to 25 hours, never less than 24.
 A positive namespace policy overrides its corresponding server default; zero inherits,
 and zero on both tiers disables that cap. A named user's cap is independent of the
 namespace ceiling. Admission refuses paid synthesis when either is reached, and model
 routing uses the larger spend fraction. `memory.ask`, including its whole-document
 route, `code.ask`, `knowledge.synthesize` and `code.search` query expansion supply the
 logical user recorded in the ledger. Namespace-wide workers keep their namespace accounting;
-a token subject is never substituted for an unattributed user. These soft controls do
-not reserve spend or establish a billing identity.
+a token subject is never substituted for an unattributed user. The extraction queue
+is the exception: a replay's row carries the user the deferred request named, so its
+spend counts toward that user's cap and can refuse that user's paid synthesis. These
+soft controls do not reserve spend or establish a billing identity.
+
+## The spend read
+
+Every cap read sums `loom.agent_spend_hourly` plus the ledger rows its last refresh has
+not folded yet, in one statement. Scope `n` rows hold a namespace's spend per operation
+and hour; scope `u` rows hold a named user's spend per hour across operations, since no
+caller holds a user to one operation's share. A row that names no user (`''` or `-`)
+counts in the namespace's rows only. The refreshable view `agent_spend_hourly_refresh`
+folds both event stores once a minute, as `sli_minute_refresh` does ([request
+SLIs](../features/observability/telemetry.md)): by when ClickHouse took each row
+(`ingested_at`), at most an hour per refresh, never later than 70 seconds ago. One read
+of the event stores feeds both scopes through `GROUPING SETS`. Its mark sits in a scope
+`w` sentinel row under org and namespace `''`, so the view, the guards' tail and the
+probe read it by key prefix. The view inserts with one thread and squashes its output
+into one block (`max_insert_threads = 1`, `min_insert_block_size_rows`), so a refresh
+writes one part and its rows commit with their mark. The tail is the ledger rows taken
+after the mark, normally the last one to two minutes. On an empty table the view starts
+25 hours back and catches up in about 25 refreshes; until then the tail reads more of
+the ledger, and the answer is the same. The table keeps two days of rows.
+
+The read has two bounded errors. A refresh that commits while a read runs can count its
+rows in both the rollup and the tail: an over-count of at most one refresh's rows. A
+ledger part that becomes visible more than 70 seconds after ClickHouse stamped its rows,
+after the mark passed them, is in neither: an under-count for the rest of its window,
+which `loom.budget.rollup_missed_usd` measures.
+
+### Erasure
+
+`user_id` is in the table's sort key, so user erasure deletes the user's `u` rows in
+`agent_events.scrub`, after the event scrub. A refresh that read the user's events
+before the scrub finished can still be writing their rows, so the step first runs
+`SYSTEM WAIT VIEW loom.agent_spend_hourly_refresh`, which waits for the running refresh,
+on any replica of a Replicated or Shared database, and then deletes once. Every later
+refresh reads the scrubbed rows. When the latest refresh failed, the wait answers
+`REFRESH_FAILED` with none running, and the step goes on. The wait needs
+`SYSTEM REFRESH VIEW` on `loom.*`, which the server checks at boot. A grant revoked after
+boot fails the step as `RefreshGrantMissing`, the server log names the `GRANT`, and the
+recovery worker abandons the erasure after its five attempts, to be requested again after
+the grant. The `n` rows stay, as the cost rollups do.
+
+## Each process's read
+
+A process keeps one entry per namespace, read in one statement (`spend_sql`): the
+namespace's caps and alert inbox, its spend by operation and, where a positive user cap
+applies or a status call asks for a user, its spend by named user. An entry answers every
+check for `LOOM_BUDGET_SPEND_CACHE_SECONDS` (60 s). Past that, a check that goes ahead
+uncapped when its read fails (a request's paid call, the code index) is still answered
+from it, up to `LOOM_BUDGET_SPEND_STALE_SECONDS` (600 s), while the process reads it again
+in the background: the namespaces that went stale within one second are read again in one
+statement, and a check that must read one of them in line waits for that read. Every other
+check reads again in line, so the assistant's share and `cost.budget_status` still refuse
+when the read fails. A worker that does not spend on an unread cap (`fail_open=False`)
+flushes its own ledger rows and reads uncached, reading no user's spend unless it names
+one. No read waits for Keeper: none is sequentially consistent.
+
+A read that fails backs its namespace off for a random half to one TTL, at least a
+second, and no background read of it is sent until then: an entry inside the stale window
+answers a fail-open check (`loom.budget.backoff_served_total`). A check that no entry can
+answer sends no read for a second after the failure: a fail-open check goes ahead
+uncapped (`loom.budget.unverified_total`), and the assistant's share and status answer
+503 `BACKEND_UNAVAILABLE`, to be asked again in a second. After that second, such a check
+reads in line again, sharing a read in flight that covers the figures it needs. A TTL of 0
+reads on every check.
+
+Another process's spend counts here after its ledger flush and this process's next read:
+normally within the TTL plus the read, and within the stale window while reads fail.
+Across P processes (replicas times web workers, plus the workers process), a namespace
+can pass its cap by up to P - 1 times each process's spend rate over that window, plus
+the rollup's missed spend. `namespace.register` and `collection.budget_set` drop the
+writing process's entry and its reads in flight, so the next check there reads the
+namespace again. A read sees a changed cap or inbox once the write has reached the
+replica it lands on: on a single ClickHouse server at once, so the writing process
+applies the change at its next check; on a replicated cluster every process, the writing
+one included, applies it within the TTL plus the replica's lag. Status reads the guards'
+entry, so its figures are as old as theirs, and two processes can answer with figures
+that differ by the spend neither has read. The entries hold at most 500,000 user figures
+per process; a process with more paid users reads the namespaces it dropped again.
+
+A user erasure drops the saga's process's entries of the org, and their reads in flight,
+after `agent_events.scrub`. Another process answers an erased user's figure in status for
+at most the TTL, and in a guard's check of that user for at most the stale window.
+
+## Status and warnings
 
 `cost.budget_status` shares the policy and spend read with the guards. User mode requires
 a namespace and reports the user's cap and verdict, plus `namespace_over_cap`. Exact
@@ -22,13 +108,26 @@ existing read scopes. The [cost guide](../features/observability/cost-and-usage.
 describes configuration and warning timing.
 
 An optional `budget_alert_inbox` must name an existing inbox owned by the budget's
-namespace in the same org. Registration validates it and delivery rechecks ownership.
+namespace in the same org. `namespace.register` (`collection.budget_set` for a
+collection) validates it, and delivery rechecks ownership.
 Point checks and status polls schedule bounded background warnings through the existing
 task event stream, with at most 32 pending deliveries per process. Deliveries for one
 org run serially within the process so a namespace and user warning do not compete
 with each other. There is no discovery worker. The event ID includes org, namespace, inbox, selected user, cap, warning share
-and UTC day. A distributed claim and strongly consistent event read serialize the
-check and insert; a deduplication token plus readback handles an uncertain retry.
+and UTC day. With ClickHouse alone, the org's warning-writer lease and a strongly
+consistent event read serialize the check and insert. Under the Postgres authority a
+claim row decides the sender first: of the processes that reach the send, only the one
+whose `INSERT … ON CONFLICT DO NOTHING RETURNING` into `loom.budget_warning_claims`
+returns a row goes on to the event read and the insert. The key is the org, the UTC day
+and the event ID. The lease alone could not decide it: a holder whose lease expired
+before its insert landed, and the process that took the lease over, can both read no
+event. A send that fails or that an erasure withdraws deletes its claim, so a later
+check sends the warning, and that sender's event read finds a first insert that landed
+with its reply lost. A process that stops between its claim and its send leaves that
+day's warning unsent. Each claim deletes its org's claims from before the previous day.
+In both modes a deduplication token plus readback handles an uncertain retry. A process
+keeps, for a day, the event IDs it found stored or wrote and, under the Postgres
+authority, those another process claimed, and schedules no delivery for them again.
 Notification failures cannot change a cap verdict.
 
 User warning payloads carry the selected user, cap and warning share, with
@@ -44,14 +143,15 @@ Task updates and watch streams apply the caller's user and session scope to warn
 before pagination. An incomplete scope receives no warnings; ordinary task events stay
 shared within the inbox. The registered inbox's webhook receives its namespace stream.
 
-Every delivery and task-event erasure takes the same org-wide warning-writer lease.
-Inserts use the existing server-side start deadline and execution bound; the lease TTL
-exceeds the working window plus the full send bound. An uncertain insert or cancellation
-leaves that lease to expire, so erasure cannot acquire it until every possible send has
-finished. Erasure keeps its tagged mutation, polling and resume protocol. Ledger checks
-before and after publication invalidate an observation reached by erasure; post-write
-cleanup names only that delivery's exact event and sequence. An unreadable ledger
-refuses publication.
+Every delivery and task-event erasure takes the same org-wide warning-writer lease, in
+both modes: under the Postgres authority it fences the send, and the claim row decides
+it. Inserts use the existing server-side start deadline and execution bound; the lease
+TTL exceeds the working window plus the full send bound. An uncertain insert or
+cancellation leaves that lease to expire, so erasure cannot acquire it until every
+possible send has finished. Erasure keeps its tagged mutation, polling and resume
+protocol. Ledger checks before and after publication invalidate an observation reached
+by erasure; post-write cleanup names only that delivery's exact event and sequence. An
+unreadable ledger refuses publication.
 
 Warning rows carry the full identity tuple, a process actor and derived source class.
 User erasure deletes their task events and the residue census verifies the deletion;
@@ -88,8 +188,9 @@ rollback. Rollback requires a maintenance interval:
    also deletes unrelated data.
 4. Keep user caps and warnings disabled while older builds serve. After every serving
    process supports migration 107 again, restore the saved global default and reapply
-   the namespace user caps and alert inboxes with `namespace.register`. Read the
-   namespace policies and check the effective caps before resuming warning production.
+   the namespace user caps and alert inboxes with `namespace.register`, or
+   `collection.budget_set` for a collection. Read the namespace policies and check the
+   effective caps before resuming warning production.
 
 This limits activation during mixed-version operation and trades availability for
 privacy during rollback. Older task readers do not filter private warnings, and older
@@ -100,8 +201,10 @@ must therefore preserve and restore policy rather than rely on it surviving roll
 
 ## Source entry points
 
-- `server/observability/budget.py`: `budget_snapshot` reads policy and rolling spend for the guards and status.
+- `server/observability/budget.py`: `budget_snapshot` answers the guards and status from the process's entry; `spend_sql` is the one statement that reads it.
+- `schemas/migrations/170_agent_spend_hourly.sql`: the hourly spend rollup and its view.
 - `server/tasks/app/budget_notifications.py`: `deliver` owns warning claims and erasure fences.
+- `server/tasks/store/budget_notifications.py`: the event read and insert, and under the Postgres authority the claim row's statements.
 - `server/tasks/store/repo.py`: `events_since` applies warning scope before cursor pagination.
 - `server/tasks/app/reads.py` and `server/tasks/app/watch_routes.py`: polling and streaming readers bind that scope.
 - `server/erasure/store/steps_ledgers.py`: warning-writer leases protect task-event deletion.
@@ -111,4 +214,5 @@ must therefore preserve and restore policy rather than rely on it surviving roll
 - A named user's allowance never raises the namespace ceiling, and attribution never guesses a token subject.
 - A narrowed reader receives no warning outside its user and session scope.
 - An uncertain warning write keeps erasure fenced until its possible send has finished.
+- Under the Postgres authority, one claim row per event and day admits one send.
 - Notification failure never changes the cap decision.

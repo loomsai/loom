@@ -12,6 +12,10 @@ import pytest
 from server.core import request_tail, request_work
 from server.transport import mcp
 
+# A method the transport gives no answer. A message with no `id` is not dispatched at all,
+# so the entry that runs and gets no answer carries an `id` and this method.
+UNANSWERED = "notifications/initialized"
+
 
 def request(index, method="tools/call"):
     return {"jsonrpc": "2.0", "id": index, "method": method}
@@ -163,7 +167,7 @@ async def test_required_entry_commit_precedes_the_next_call_without_ordinary_cle
         ordinary.append("ordinary")
 
     async def dispatch(entry):
-        index = entry.get("id", 1)
+        index = entry["id"]
         if index == 2:
             assert committed == [1]
             assert ordinary == [] and request_tail.required_active()
@@ -172,11 +176,11 @@ async def test_required_entry_commit_precedes_the_next_call_without_ordinary_cle
         assert request_tail.defer_required(lambda: commit(index))
         if index == 1:
             assert request_tail.defer(later)
-        return frame(index, {"content": "CHECKED-CONTENT"}) if "id" in entry else None
+        if entry["method"] == UNANSWERED:
+            return None
+        return frame(index, {"content": "CHECKED-CONTENT"})
 
-    first = request(1)
-    if notification:
-        first.pop("id")
+    first = request(1, UNANSWERED) if notification else request(1)
     result = await mcp._dispatch_batch([first, request(2)], dispatch)
     assert committed == [1, 2] and ordinary == []
     assert request_tail.required_active() and not bag.tail.closed
@@ -288,13 +292,13 @@ async def test_only_a_retained_single_frame_renews_its_publication_dependencies(
         assert request_work.mark_mirrored()
         assert request_tail.defer_required(commit)
         request_tail.retain_publication(object(), check, lambda: True)
-        return None if "id" not in entry else frame(1, {"private": True})
+        return None if entry["method"] == UNANSWERED else frame(1, {"private": True})
 
     entries = [request(1)]
     if shape == "multi":
         entries.append(request(2))
     elif shape == "notification":
-        entries[0].pop("id")
+        entries[0]["method"] = UNANSWERED
     result = await mcp._dispatch_batch(entries, dispatch)
     assert commits == ["event"]
     await request_tail.settle(bag.tail)
@@ -327,14 +331,12 @@ async def test_single_endpoint_keeps_response_proofs_and_discards_notification_p
         assert request_work.mark_mirrored()
         request_tail.retain_publication(object(), check, lambda: live[0])
         assert request_tail.defer_required(commit)
-        return None if "id" not in req else frame(1, {"private": True})
+        return None if req["method"] == UNANSWERED else frame(1, {"private": True})
 
     monkeypatch.setattr(mcp, "_effective_auth_mode", lambda: "open")
     monkeypatch.setattr(mcp, "_verify_bearer", AsyncMock(return_value=None))
-    monkeypatch.setattr(mcp, "_handle_request", dispatch)
-    payload = request(1, "ping")
-    if notification:
-        payload.pop("id")
+    monkeypatch.setattr(mcp, "_dispatch_request", dispatch)
+    payload = request(1, UNANSWERED if notification else "ping")
 
     async def receive():
         return {"type": "http.request", "body": json.dumps(payload).encode()}

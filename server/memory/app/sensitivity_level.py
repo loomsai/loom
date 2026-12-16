@@ -27,6 +27,9 @@ from server.memory.domain.sensitivity import (
 # characters hold the event loop for about 20 ms at most. Past it, in one request, a
 # value is read a window of this size at a time.
 ON_LOOP_CHARS = 16 * 1024
+# The characters of definition names and text one request normalizes or compares on the
+# loop: the term leg of memory.search and memory.definitions.disputes each start from it.
+DEFINITION_WORK_CHARS = 16 * ON_LOOP_CHARS
 # Lines of a decoded value read between two turns, however short they are.
 _LINES_PER_TURN = 2_000
 

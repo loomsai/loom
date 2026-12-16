@@ -84,30 +84,83 @@ def _py_parser() -> Any:
     return tree_sitter.Parser(tree_sitter.Language(tree_sitter_python.language()))
 
 
-def _docstring(body: Any, source: bytes) -> str:
-    """First statement of a def/class body when it is a string literal."""
+def _docstring_node(body: Any) -> Any:
+    """The string literal that opens a def/class body, or None."""
     if body is None or not body.named_children:
-        return ""
+        return None
     first = body.named_children[0]
     if first.type == "expression_statement" and first.named_children:
         expr = first.named_children[0]
         if expr.type == "string":
-            doc = node_text(expr, source).strip("\"' \n")
-            return doc[:_MAX_DOC]
-    return ""
+            return expr
+    return None
 
 
-def _comment_above(node: Any, source: bytes) -> str:
-    parts: list[str] = []
+def _comment_nodes_above(node: Any) -> list[Any]:
+    """The run of comment nodes directly above `node`, in source order."""
+    parts: list[Any] = []
     sib = node.prev_named_sibling
     expected_end = node.start_point[0]
     while sib is not None and sib.type == "comment":
         if expected_end - sib.end_point[0] > 2:
             break
-        parts.append(node_text(sib, source))
+        parts.append(sib)
         expected_end = sib.start_point[0]
         sib = sib.prev_named_sibling
-    return "\n".join(reversed(parts))[:_MAX_DOC] if parts else ""
+    return list(reversed(parts))
+
+
+def _comment_above(node: Any, source: bytes) -> str:
+    parts = [node_text(c, source) for c in _comment_nodes_above(node)]
+    return "\n".join(parts)[:_MAX_DOC] if parts else ""
+
+
+def _owns_whole_rows(rows: list[bytes], start: tuple[int, int], end: tuple[int, int]) -> bool:
+    """True when only indentation sits before the doc on its first row and only
+    whitespace after it on its last, so cutting those rows cuts the doc and no code.
+
+    The parser counts columns in bytes and rows at the `\\n` bytes, so the rows are
+    sliced as bytes too: a decoded row measured at a byte column drifts into text it
+    does not hold, and a doc whose row ends in code then measures as if it ended
+    where the sliced text does. `splitlines()` is not used either -- it breaks on
+    form feed and U+2028, which the row arithmetic does not count.
+    """
+    if not (0 <= start[0] < len(rows) and 0 <= end[0] < len(rows)):
+        return False
+    return not rows[start[0]][: start[1]].strip() and not rows[end[0]][end[1] :].strip()
+
+
+def _doc_with_span(
+    node: Any, body: Any, source: bytes, rows: list[bytes]
+) -> tuple[str, tuple[int, int]]:
+    """The doc a def or class carries and the rows of the source it stands on: its
+    first statement when that is a string literal, which sits inside the symbol's own
+    span, else the comment run above it. (0, 0) when it carries none, and also when it
+    shares a row with code -- `def f(): "doc"; return 1` -- since no line cut takes
+    such a doc off without the code beside it. The chunker carries the rows, so a probe
+    takes the doc off by position and never by matching its text against the body."""
+    expr = _docstring_node(body)
+    if expr is not None and (doc := node_text(expr, source).strip("\"' \n")[:_MAX_DOC]):
+        if _owns_whole_rows(rows, expr.start_point, expr.end_point):
+            return doc, (expr.start_point[0] + 1, expr.end_point[0] + 1)
+        return doc, (0, 0)
+    # no docstring, or an empty one that says nothing: the comment above is the doc
+    comments = _comment_nodes_above(node)
+    if not comments:
+        return "", (0, 0)
+    doc = "\n".join(node_text(c, source) for c in comments)[:_MAX_DOC]
+    if _owns_whole_rows(rows, comments[0].start_point, comments[-1].end_point):
+        return doc, (comments[0].start_point[0] + 1, comments[-1].end_point[0] + 1)
+    return doc, (0, 0)
+
+
+def _return_type(node: Any, kind: str, source: bytes) -> str:
+    """The return annotation, so `x = make_client()` types x; a class has none."""
+    if kind == "fixture":
+        return fixture_yield_type(node.child_by_field_name("return_type"), source)
+    if kind == "class":
+        return ""
+    return type_name_of(node.child_by_field_name("return_type"), source)
 
 
 def parse_python(path: str, source: bytes) -> ParsedFile:
@@ -116,23 +169,18 @@ def parse_python(path: str, source: bytes) -> ParsedFile:
     tree = bounded_parse.parse(parser, source)
     pf = ParsedFile(path=path, lang="python", tree=tree, source=source)
     mod = module_scope(path)
+    rows = source.split(b"\n")  # once per file: every doc's rows are read from it
 
     def add_symbol(node: Any, scope: tuple[str, ...], kind: str) -> str:
-        name_node = node.child_by_field_name("name")
-        if name_node is None:
+        if (name_node := node.child_by_field_name("name")) is None:
             return ""
         name = node_text(name_node, source)
         qname = "::".join((mod, *scope, name))
         params = node.child_by_field_name("parameters")
         sig = node_text(params, source) if params is not None else ""
         body = node.child_by_field_name("body")
-        doc = _docstring(body, source) or _comment_above(node, source)
-        # the return annotation, so `x = make_client()` types x
-        rt = ""
-        if kind == "fixture":
-            rt = fixture_yield_type(node.child_by_field_name("return_type"), source)
-        elif kind != "class":
-            rt = type_name_of(node.child_by_field_name("return_type"), source)
+        doc, doc_span = _doc_with_span(node, body, source, rows)
+        rt = _return_type(node, kind, source)
         pf.symbols.append(
             Symbol(
                 qualified_name=qname,
@@ -151,6 +199,7 @@ def parse_python(path: str, source: bytes) -> ParsedFile:
                 start_line=node.start_point[0] + 1,
                 end_line=node.end_point[0] + 1,
                 doc_comment=doc,
+                doc_span=doc_span,
                 # a `...` body is a declaration (Protocol,
                 # abstract, `@overload`, stub), not a unit with code
                 has_body=kind == "class" or not is_stub_body(body),

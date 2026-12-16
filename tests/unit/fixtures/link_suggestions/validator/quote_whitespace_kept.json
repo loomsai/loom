@@ -1,0 +1,21 @@
+{
+  "case": "A quote that differs from the new row's text only in spacing and letter case is kept.",
+  "new_rows": [
+    {"label": "N1", "key": "retry_backoff", "value": "Retries back off\n  by thirty seconds   each time.", "tags": ["source_role:user"]}
+  ],
+  "candidates": [
+    {"label": "S1", "key": "hyp:backoff-clears", "value": "Backing off clears transient errors.", "kind": "hypothesis", "status": "open"}
+  ],
+  "reply": {
+    "kinds": [],
+    "links": [
+      {"from": "N1", "to": "S1", "quote": "retries back off by thirty seconds each time", "reason": "Backing off is what the claim names.", "relation": "supports"}
+    ]
+  },
+  "expect": {
+    "kept": [
+      {"type": "link", "memory": "N1", "target": "S1", "from": "N1", "to": "S1", "relation": "supports", "kind": "", "status": "", "said_by": "user"}
+    ],
+    "drops": {}
+  }
+}

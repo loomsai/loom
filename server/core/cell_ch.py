@@ -1,6 +1,7 @@
 """What the first attach's org scan (`cell_scan`) and ClickHouse writer check
 (`cell_writers`) share: refusals as data, the cluster as `system.clusters` lists it, the
-per-host reads through `clusterAllReplicas`, and the settings every read carries."""
+per-host reads through `clusterAllReplicas`, the settings every read carries, and the log
+tables whose orgs never count."""
 
 from __future__ import annotations
 
@@ -12,6 +13,32 @@ from typing import Any
 from server.core import ch_names
 from server.core.ch import query_tag
 from server.settings import settings
+
+# Tables whose orgs are never placed: rows written before any check (a refused or
+# unauthenticated request's log row keeps the org it named), and tables a view fills from
+# one of them. `tests/unit/test_cell_scan_tables.py` holds every other table with an `org`
+# column, so each new one is judged here deliberately. With no router, a sign-up's name
+# probe leaves them out too (`namespace_census.org_in_use`).
+LOG_TABLES = frozenset(
+    {
+        "loom.agent_events",
+        "loom.agent_events_private",
+        # A request refused at validation writes its row with the org it named.
+        "loom.code_search_trace",
+        # Names, not this deployment's orgs: an uploaded bundle's are the source
+        # deployment's, which no check here placed, and an import's are those its map
+        # names (the target orgs, and the orgs of its subjects' keys).
+        "loom.instance_transfer_orgs",
+        # A model call's spend is metered under the org a `loom` command's --org names,
+        # which no check may have placed: a typo would pin its name to this cell.
+        "loom.usage_meter",
+        # Refreshable views reading loom.agent_events.
+        "loom.agent_cost_rollup_daily",
+        "loom.agent_spend_hourly",
+        "loom.subject_last_seen",
+        "loom_telemetry.sli_minute",
+    }
+)
 
 # system.query_log's log_comment: the scan's, and the writer check's. Attach's own grant
 # reads carry the tag of the check that runs them; the host names always carry the scan's.

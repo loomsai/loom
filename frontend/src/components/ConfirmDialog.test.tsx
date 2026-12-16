@@ -72,6 +72,44 @@ describe("confirmAction", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
+  it("dismisses the confirm, answered false, when its signal aborts", async () => {
+    renderViewport();
+    const action = vi.fn();
+    const gone = new AbortController();
+    const { result: p } = await open(async () => {
+      const ok = await confirmAction({ title: "Erase ns1?", danger: true, signal: gone.signal });
+      if (ok) action();
+      return ok;
+    });
+    expect(screen.getByRole("dialog")).toBeTruthy();
+    await act(async () => gone.abort());
+    await expect(p).resolves.toBe(false);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(action).not.toHaveBeenCalled();
+    // An aborted signal opens nothing.
+    await expect(confirmAction({ title: "Erase ns1?", signal: gone.signal })).resolves.toBe(false);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("drops a settled confirm's abort listener, so its signal never closes a later confirm", async () => {
+    renderViewport();
+    const cancelled = new AbortController();
+    const superseded = new AbortController();
+    const { result: a } = await open(() => confirmAction({ title: "Erase ns1?", signal: cancelled.signal }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    });
+    await expect(a).resolves.toBe(false);
+    const { result: b } = await open(() => confirmAction({ title: "Erase ns2?", signal: superseded.signal }));
+    await open(() => confirmAction({ title: "Erase ns3?" }));
+    await expect(b).resolves.toBe(false);
+    await act(async () => {
+      cancelled.abort();
+      superseded.abort();
+    });
+    expect(screen.getByText("Erase ns3?")).toBeTruthy();
+  });
+
   it("resolves true exactly once when confirmed", async () => {
     renderViewport();
     const action = vi.fn();

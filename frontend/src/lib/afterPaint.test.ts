@@ -17,6 +17,19 @@ describe("afterPaint", () => {
     expect(ran).toHaveLength(1);
   });
 
+  // The sidebar's test waits behind the sidebar's reads with a second call.
+  it("runs calls in the order they were made", async () => {
+    const ran: string[] = [];
+    afterPaint(() => ran.push("first"));
+    await new Promise<void>((resolve) => {
+      afterPaint(() => {
+        ran.push("second");
+        resolve();
+      });
+    });
+    expect(ran).toEqual(["first", "second"]);
+  });
+
   it("can be cancelled before it fires", async () => {
     const fn = vi.fn();
     const cancel = afterPaint(fn);

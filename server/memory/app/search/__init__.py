@@ -8,7 +8,7 @@ re-entry resolve the same name. Every module logs to the package's logger,
 `server.memory.app.search`.
 """
 
-from server.memory.app.search.handler import handle_memory_search
+from server.memory.app.search.handler import handle_memory_search, handle_memory_search_op
 from server.memory.app.search.trace import (
     handle_memory_search_trace,
     handle_memory_search_trace_log,
@@ -16,6 +16,7 @@ from server.memory.app.search.trace import (
 
 __all__ = [
     "handle_memory_search",
+    "handle_memory_search_op",
     "handle_memory_search_trace",
     "handle_memory_search_trace_log",
 ]

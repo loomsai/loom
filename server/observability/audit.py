@@ -8,6 +8,7 @@ without a single-leader writer, which a stateless Control Plane isn't.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -18,13 +19,36 @@ from typing import Any, Literal, Union, get_args, get_origin
 
 from pydantic import BaseModel
 
+from server.core.background import TaskSet
 from server.core.ch import get_client
-from server.core.ch_writes import batched_insert_settings
+from server.core.ch_writes import batched_insert_settings, unawaited_insert_settings
 from server.core.hashing import sha256_value
+from server.core.repo_base import _CHClient
 from server.observability import pg_pipeline
 from server.observability.instance import stamp_row
+from server.settings import settings
 
 log = logging.getLogger(__name__)
+
+# Rows of the `emit`, `emit_unawaited` and `emit_many` writes that raised since this
+# process started, by event type. The server names every event type (an op name or one of
+# its own events), so the map is bounded and names no tenant.
+_dropped: dict[str, int] = {}
+
+
+def _count_dropped(event_type: str, rows: int) -> None:
+    _dropped[event_type] = _dropped.get(event_type, 0) + rows
+
+
+def stats() -> dict[str, Any]:
+    """Rows of this process's fail-open audit writes that raised, in total and by event
+    type, for `/v1/health` (the `audit_writes_dropped` problem and `?include=events`) and
+    `loom.audit.dropped`. An upper bound on the rows missing (an insert that raised may
+    have landed, and a failed `memory.auto_supersede` record is owed to the projection
+    repair, which writes it), except an op's row a ClickHouse server queued and then
+    failed to flush, which only `system.asynchronous_insert_log` records."""
+    by_event_type = dict(_dropped)
+    return {"dropped": sum(by_event_type.values()), "by_event_type": by_event_type}
 
 
 def _canonical(row: dict[str, Any]) -> bytes:
@@ -104,6 +128,7 @@ async def emit(
             consumer=consumer,
         )
     except Exception as e:  # fail open: an audit write never fails the op it records
+        _count_dropped(event_type, 1)
         log.exception("audit.emit failed for event_type=%s: %s", event_type, e)
         return ""
 
@@ -118,9 +143,11 @@ async def emit_strict(
     request_id: str = "",
     ts: datetime | None = None,
     consumer: str | None = None,
+    ch: _CHClient | None = None,
 ) -> str:
     """`emit` that raises when the row is not written: for a record an op depends on (an
-    Undo's, which the conflict resolver reads; a restore's, which marks it done)."""
+    Undo's, which the conflict resolver reads; a restore's, which marks it done).
+    A point receipt uses its writer's selected client to reach the same store."""
     row = audit_row(
         event_type,
         org,
@@ -131,9 +158,60 @@ async def emit_strict(
         ts=ts,
         consumer=consumer,
     )
-    await get_client().insert("loom.audit_log", [row], settings=batched_insert_settings())
+    await (ch or get_client()).insert("loom.audit_log", [row], settings=batched_insert_settings())
     pg_pipeline.record_insert("audit_log", 1)
     return str(row["row_hash"])
+
+
+# The op audit rows chDB is writing in tasks of this process (`emit_unawaited`).
+_unawaited = TaskSet()
+# not a setting: a backstop for a stalled store, past which a call waits for its row
+_UNAWAITED_TASKS_MAX = 256
+
+
+async def emit_unawaited(
+    event_type: str,
+    *,
+    org: str,
+    namespace: str,
+    actor: str,
+    subject: dict[str, Any] | list[Any] | str | None = None,
+    request_id: str = "",
+) -> None:
+    """`emit` for an op's audit row, which the call does not wait to land. A ClickHouse
+    server answers once the row is in its async insert queue and writes it with the next
+    flush. chDB has no such queue and writes a row before it answers, so there the row is
+    inserted in a task; with `_UNAWAITED_TASKS_MAX` tasks in flight the call waits for its
+    row, so a stalled store grows no backlog. Never raises."""
+    try:
+        # Built here, in the request, whose context gives the token and consumer stamps.
+        row = audit_row(event_type, org, namespace, actor, subject, request_id=request_id)
+    except Exception as e:  # fail open: an audit write never fails the op it records
+        _count_dropped(event_type, 1)
+        log.exception("audit.emit_unawaited failed for event_type=%s: %s", event_type, e)
+        return
+    if settings.storage == "chdb" and len(_unawaited) < _UNAWAITED_TASKS_MAX:
+        _unawaited.spawn(_insert_unawaited(row), name=f"audit {event_type}")
+    else:
+        await _insert_unawaited(row)
+
+
+async def _insert_unawaited(row: dict[str, Any]) -> None:
+    try:
+        await get_client().insert("loom.audit_log", [row], settings=unawaited_insert_settings())
+        pg_pipeline.record_insert("audit_log", 1)
+    except Exception as e:  # fail open: an audit write never fails the op it records
+        _count_dropped(row["event_type"], 1)
+        log.exception("audit.emit_unawaited failed for event_type=%s: %s", row["event_type"], e)
+
+
+async def drain(timeout_s: float = 5.0) -> int:
+    """Wait for the rows chDB is still writing in tasks (at most `timeout_s`); returns
+    how many were in flight. Shutdown calls it before the client disconnects."""
+    live = [t for t in _unawaited if not t.done()]
+    if live:
+        await asyncio.wait(live, timeout=timeout_s)
+    return len(live)
 
 
 async def emit_many(
@@ -152,6 +230,7 @@ async def emit_many(
         await get_client().insert("loom.audit_log", rows, settings=batched_insert_settings())
         pg_pipeline.record_insert("audit_log", len(rows))
     except Exception as e:  # fail open: an audit write never fails the op it records
+        _count_dropped(event_type, len(subjects))
         log.exception("audit.emit_many failed for event_type=%s: %s", event_type, e)
 
 
@@ -220,7 +299,7 @@ def is_credential(name: str) -> bool:
     return bool(_CREDENTIAL_WORDS & parts) or any(key in name for key in _CREDENTIAL_KEYS)
 
 
-def _is_vocabulary(annotation: Any) -> bool:
+def is_vocabulary(annotation: Any) -> bool:
     """True for a Literal or Enum annotation, alone, in a list or inside Optional/Union."""
     origin = get_origin(annotation)
     if origin is Literal:
@@ -228,10 +307,10 @@ def _is_vocabulary(annotation: Any) -> bool:
     if isinstance(annotation, type) and issubclass(annotation, Enum):
         return True
     if origin in (Union, UnionType):
-        return all(a is type(None) or _is_vocabulary(a) for a in get_args(annotation))
+        return all(a is type(None) or is_vocabulary(a) for a in get_args(annotation))
     if origin in (list, tuple, set, frozenset):
         args = [a for a in get_args(annotation) if a is not Ellipsis]
-        return bool(args) and all(_is_vocabulary(a) for a in args)
+        return bool(args) and all(is_vocabulary(a) for a in args)
     return False
 
 
@@ -286,7 +365,7 @@ def _shape(model: type[BaseModel], dumped: dict[str, Any]) -> dict[str, Any]:
                 (name in _NAMING_FIELDS or name.endswith(_NAMING_SUFFIXES))
                 and not is_credential(name)
             )
-            or (annotation is not None and _is_vocabulary(annotation))
+            or (annotation is not None and is_vocabulary(annotation))
         )
         subject[name] = value if keep else digest(value)
     return subject

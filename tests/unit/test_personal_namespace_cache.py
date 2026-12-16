@@ -16,8 +16,11 @@ class _CH:
         self.owners = owners
         self.used: set[str] = set()
         self.inserts: list[str] = []
+        self.grant_reads: list[list[str]] = []
 
     async def query_one(self, sql: str, params: Any = None) -> Any:
+        if "namespace_grants" in sql and "subs" in params:
+            self.grant_reads.append(params["subs"])
         if "AS in_use" in sql:
             return {"in_use": 1} if params["ns"] in self.used else None
         if "namespace_grants" in sql:
@@ -45,6 +48,17 @@ def ch(monkeypatch: pytest.MonkeyPatch) -> _CH:
     return fake
 
 
+@pytest.fixture()
+def no_grants(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The caller holds no live grant, so `_provisioned` goes on to the names."""
+    from server.core.grant_cache import GrantMap
+
+    async def _no_grants(org: str, subject: str) -> GrantMap:
+        return GrantMap(ranks={})
+
+    monkeypatch.setattr("server.core.grant_cache.grant_map", _no_grants)
+
+
 def _ensure(subject: str) -> None:
     asyncio.run(
         pn.ensure_personal_namespace_cached(org="o", subject=subject, is_service_account=False)
@@ -54,10 +68,28 @@ def _ensure(subject: str) -> None:
 def test_a_full_cache_still_provisions_new_subjects(
     ch: _CH, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(pn, "_MAX_CACHE", 3)
+    monkeypatch.setattr(pn._seen, "_maxsize", 3)
     for i in range(5):
         _ensure(f"user{i}@x.io")
     assert ch.inserts == [f"personal-user{i}" for i in range(5)]
+
+
+def test_past_its_cap_the_least_recently_seen_person_reads_again(
+    ch: _CH, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A full cache drops one pair, not all: a person seen again stays without a read."""
+    monkeypatch.setattr(pn._seen, "_maxsize", 2)
+    ch.owners |= {"a@x.io", "b@x.io", "c@x.io"}
+    _ensure("a@x.io")
+    _ensure("b@x.io")
+    _ensure("a@x.io")  # a hit: a is now the most recent
+    _ensure("c@x.io")  # drops b
+    reads = len(ch.grant_reads)
+    _ensure("a@x.io")
+    _ensure("c@x.io")
+    assert len(ch.grant_reads) == reads
+    _ensure("b@x.io")
+    assert ch.grant_reads[-1] == ["b@x.io"]
 
 
 def test_a_grant_under_the_persons_email_counts_as_owned(ch: _CH) -> None:
@@ -120,18 +152,13 @@ def test_a_name_holding_data_with_no_row_is_passed_over(ch: _CH) -> None:
 
 
 def test_the_default_namespace_picks_the_name_the_auto_claim_will_provision(
-    ch: _CH, monkeypatch: pytest.MonkeyPatch
+    ch: _CH, no_grants: None
 ) -> None:
     """The default-namespace picker and the auto-claim pass over the same in-use name, so
     the caller's default is the namespace it is given."""
     from server.auth.jwt import AuthInfo
-    from server.core.grant_cache import GrantMap
     from server.identity.app import caller_home
 
-    async def _no_grants(org: str, subject: str) -> GrantMap:
-        return GrantMap(ranks={})
-
-    monkeypatch.setattr("server.core.grant_cache.grant_map", _no_grants)
     ch.used = {"personal-bob"}
     bob = AuthInfo(
         subject="bob@x.io", org="o", namespaces=("*",), roles=(), is_service_account=False
@@ -168,3 +195,96 @@ def test_the_auto_claim_holds_the_account_claim_without_waiting(
     assert taken == [("personal-bob", True)] and ch.inserts == []  # no wait, short statements
     busy.clear()
     assert asyncio.run(pn.ensure_personal_namespace(ch, "o", "bob@x.io")) == "personal-bob"
+
+
+def test_an_answer_token_predicts_no_personal_namespace(ch: _CH, no_grants: None) -> None:
+    """Fails when the gate counts an admin grant on a personal namespace for an answer
+    token, the auth-off single user's included (no `creator`): `gates.authorize`
+    provisions nothing for an answer, so nothing is given before the gate runs."""
+    from dataclasses import replace
+
+    from server.auth.answer_tokens import ANSWER_JTI_PREFIX
+    from server.auth.jwt import AuthInfo
+    from server.identity.app import caller_home
+    from server.observability.consumer import ASSISTANT_CONSUMER
+
+    person = AuthInfo(
+        subject="you",
+        org="o",
+        namespaces=("local",),
+        roles=(),
+        ns_roles=(("local", "viewer"),),
+        is_service_account=False,
+    )
+    answer = replace(person, consumer=ASSISTANT_CONSUMER, token_id=f"{ANSWER_JTI_PREFIX}x")
+    assert asyncio.run(caller_home._provisioned(person, "o")) == "personal-you"
+    assert asyncio.run(caller_home._provisioned(answer, "o")) == ""
+
+
+def test_a_delegated_answer_token_predicts_no_personal_namespace(ch: _CH, no_grants: None) -> None:
+    """Fails when the gate counts an admin grant for an answer delegated from the asker's
+    own token (`creator` is the asker), or for a token delegated from that answer, in a
+    personal namespace not yet provisioned: the creator check alone would count it, but
+    `gates.authorize` provisions nothing for an answer or its descendants."""
+    from dataclasses import replace
+
+    from server.auth.answer_tokens import ANSWER_JTI_PREFIX
+    from server.auth.jwt import AuthInfo
+    from server.identity.app import caller_home
+    from server.observability.consumer import ASSISTANT_CONSUMER
+
+    asker = AuthInfo(
+        subject="bob@x.io",
+        org="o",
+        namespaces=("personal-bob",),
+        roles=(),
+        ns_roles=(("personal-bob", "viewer"),),
+        is_service_account=False,
+        creator="bob@x.io",
+    )
+    answer = replace(asker, consumer=ASSISTANT_CONSUMER, token_id=f"{ANSWER_JTI_PREFIX}x")
+    # A token delegated from the answer names it only among its `parents`.
+    descendant = replace(asker, token_id="child", parents=(answer.token_id,))
+    assert asyncio.run(caller_home._provisioned(asker, "o")) == "personal-bob"
+    assert asyncio.run(caller_home._provisioned(answer, "o")) == ""
+    assert asyncio.run(caller_home._provisioned(descendant, "o")) == ""
+
+
+def test_an_end_user_is_predicted_and_given_no_personal_namespace(
+    ch: _CH, no_grants: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when the gate counts an admin grant on a personal namespace for an end user
+    (`is_end_user`), or when `gates.authorize` provisions one for it: the gate provisions
+    nothing for an end user, so nothing is given before it runs. A person with the same
+    claims is predicted the name the gate then gives."""
+    from dataclasses import replace
+
+    from server.auth.gateway import is_end_user
+    from server.auth.jwt import AuthInfo
+    from server.code.app import member_writes
+    from server.identity.app import caller_home
+    from server.operations.registry import OPERATIONS_BY_NAME
+    from server.transport import gates
+
+    async def _admit(*_a: Any, **_k: Any) -> None:
+        return None
+
+    # The tenancy and role checks are stubbed: only first-contact provisioning is under test.
+    monkeypatch.setattr("server.auth.tenancy.acted_for_and_held", _admit)
+    monkeypatch.setattr(member_writes, "authorize_op", _admit)
+    end_user = AuthInfo(
+        subject="user:42", org="o", namespaces=(), roles=(), is_service_account=False
+    )
+    person = replace(end_user, subject="dana@x.io")
+    assert is_end_user(end_user) and not is_end_user(person)
+    op = OPERATIONS_BY_NAME["memory.get"]
+    target = gates.Target(
+        org="o", namespace="team", named_namespace="team", register_namespace=None
+    )
+
+    assert asyncio.run(caller_home._provisioned(end_user, "o")) == ""
+    asyncio.run(gates.authorize(op, end_user, target, transport="http"))
+    assert ch.inserts == []
+    assert asyncio.run(caller_home._provisioned(person, "o")) == "personal-dana"
+    asyncio.run(gates.authorize(op, person, target, transport="http"))
+    assert ch.inserts == ["personal-dana"]

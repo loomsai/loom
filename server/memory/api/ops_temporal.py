@@ -5,6 +5,8 @@ from __future__ import annotations
 from server.memory.api.models_temporal import (
     MemoryBacklinksInput,
     MemoryBacklinksOutput,
+    MemoryChangesInput,
+    MemoryChangesOutput,
     MemoryDigestsInput,
     MemoryDigestsOutput,
     MemoryHistoryInput,
@@ -20,6 +22,7 @@ from server.memory.api.models_temporal import (
     MemoryTimelineInput,
     MemoryTimelineOutput,
 )
+from server.memory.app.changes import handle_memory_changes
 from server.memory.app.curation import (
     handle_memory_backlinks,
     handle_memory_digests,
@@ -76,6 +79,17 @@ memory_history = Operation(
     input_model=MemoryHistoryInput,
     output_model=MemoryHistoryOutput,
     handler=handle_memory_history,
+    idempotent=True,
+    required_role=Role.VIEWER,
+    audit=False,
+)
+
+memory_changes = Operation(
+    name="memory.changes",
+    maturity="experimental",
+    input_model=MemoryChangesInput,
+    output_model=MemoryChangesOutput,
+    handler=handle_memory_changes,
     idempotent=True,
     required_role=Role.VIEWER,
     audit=False,

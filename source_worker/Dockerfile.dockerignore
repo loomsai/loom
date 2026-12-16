@@ -1,0 +1,8 @@
+# The worker image is built from the repository root; it needs only these.
+*
+!LICENSE
+!NOTICE
+!source_worker/pyproject.toml
+!source_worker/uv.lock
+!source_worker/loom_source_worker/*.py
+!source_worker/loom_source_worker/readers/*.py

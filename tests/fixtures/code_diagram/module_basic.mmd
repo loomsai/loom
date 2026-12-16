@@ -1,0 +1,13 @@
+flowchart TB
+%% code.diagram module at 1a2b3c4
+subgraph g1 ["server/code/"]
+  n1["app/"]
+  n2["domain/"]
+  n3["store/"]
+end
+n4["core/"]
+n5["memory/"]
+n1 -->|"41 calls"| n2
+n1 -->|"27 calls"| n3
+n3 -->|"9 calls"| n4
+n5 -.->|"3 calls"| n4

@@ -1,5 +1,5 @@
-"""The commit walk: each namespace's commits as a stream, walked oldest first across
-namespaces under a per-namespace share of the pass budget."""
+"""The commit walk: each namespace's commits as a stream, oldest first within it, and
+the streams served round-robin, one commit per entry per round, under the pass budget."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import time
 from typing import Any
 
 from server.auth.context import current_caller
+from server.code.app.index.entry_lock import entry_fenced
 from server.code.app.index.pass_budget import (
     CodeIngestResult,
     PassBudget,
@@ -25,20 +26,49 @@ from server.workers.status import set_worker_identity
 logger = logging.getLogger("loom.workers.code_ingest")
 
 
-# `<base>..<sha>:<files durable>` — how far a commit too big
-# for one pass has been ingested. One per entry: commits land in order.
+# `<base>..<sha>:<files durable>` — the commit being ingested on top of
+# `git_head` (`<base>`) and how far it got. Set before its first row is written and
+# cleared after `git_head` moves, so readers can tell its rows from a published head.
+# One per entry: commits land in order.
 SLICE_KEY = "commit_slice"
 
 
-async def _slice_done(repo: Any, org: str, ns: str, slice_key: str) -> int:
+async def _slice_done(repo: Any, org: str, ns: str, slice_key: str) -> int | None:
     """Files of `slice_key`'s commit an earlier pass already made durable; 0
-    when the cursor names another commit (a force-push moved the base)."""
+    when the cursor names another commit (a force-push moved the base); None
+    when the cursor could not be read, which is not the same as no cursor: the
+    caller starts no work on None, so no row lands behind no marker."""
+    from server.core.ch import own_write_reads
+
     try:
-        raw = await repo.get_state(org, ns, SLICE_KEY)
-    except Exception:  # noqa: BLE001 — no cursor reads as a fresh commit
-        return 0
+        with own_write_reads():
+            raw = await repo.get_state(org, ns, SLICE_KEY)
+    except Exception:  # noqa: BLE001 — an unreadable cursor is unknown, not zero
+        return None
     key, _, n = str(raw or "").rpartition(":")
     return int(n) if key == slice_key and n.isdigit() else 0
+
+
+_fake_llm_warned = False
+
+
+def _llm_is_fake() -> bool:
+    """True when the description writer would run on the fake client, whose echo
+    must never be stored (and embedded) as a chunk's `llm` description. Logs once
+    per process."""
+    from server.llm.client import llm_is_fake
+
+    global _fake_llm_warned
+    if not llm_is_fake():
+        return False
+    if not _fake_llm_warned:
+        _fake_llm_warned = True
+        logger.warning(
+            "code_ingest: LOOM_CODE_CONTEXT_DESCRIPTION_ENABLED is on but the llm "
+            "provider is fake (configured so, or its API key is not set); chunks "
+            "get structural context instead of llm descriptions"
+        )
+    return True
 
 
 class CommitStream:
@@ -61,8 +91,6 @@ class CommitStream:
         self.commits = list(commits)
         self.index = 0
         self.landed = 0
-        # committer unix seconds per sha: the scheduler's order
-        self.times: dict[str, int] = {}
         self._ctx: dict[str, Any] | None = None
 
     @property
@@ -72,10 +100,6 @@ class CommitStream:
     @property
     def next_sha(self) -> str:
         return self.commits[self.index]
-
-    @property
-    def next_time(self) -> int:
-        return self.times.get(self.next_sha, 0)
 
     async def next_files(self) -> int:
         """Changed files of the next commit (its cost driver); 0 unknown."""
@@ -99,7 +123,10 @@ class CommitStream:
         describe = settings.code_context_description_enabled
         llm = None
         if describe:
-            if await namespace_over_cap(cfg.org, cfg.namespace):
+            if _llm_is_fake():
+                describe = False
+                self.result.note = "describe skipped: the llm provider is fake"
+            elif await namespace_over_cap(cfg.org, cfg.namespace):
                 describe = False
                 self.result.note = "describe skipped: namespace over budget cap"
             else:
@@ -138,16 +165,32 @@ class CommitStream:
         cfg, sha = self.cfg, self.next_sha
         org, ns = cfg.org, cfg.namespace
         slice_key = f"{self.base}..{sha}"
-        skip = await _slice_done(self.repo, org, ns, slice_key)
+        done_files = await _slice_done(self.repo, org, ns, slice_key)
+        if done_files is None:
+            # An unreadable cursor cannot fence the commit: which commit it names is
+            # unknown, so a `:0` marker could overwrite a durable `:N`, and no marker
+            # at all leaves the commit's rows under a `git_head` that does not name
+            # them, which a reader takes for settled. Start nothing; the stored cursor
+            # (if any) still fences, and the next pass reads it again.
+            self.result.errors.append(
+                f"{ns}: commit {sha[:12]} not started: commit_slice unreadable"
+            )
+            logger.warning(
+                "code_ingest: %s commit %s not started: commit_slice unreadable",
+                cfg.label,
+                sha[:12],
+            )
+            self.index = len(self.commits)
+            return False
+        skip = done_files
+        if done_files == 0:  # in progress before its first row, one round or many
+            await self.repo.set_state(org, ns, SLICE_KEY, f"{slice_key}:0")
         commit_started = time.monotonic()
         cost_accumulator.begin_op()
         try:
 
             async def _saved(n: int) -> None:
-                wrote.append(n)
                 await self.repo.set_state(org, ns, SLICE_KEY, f"{slice_key}:{n}")
-
-            wrote: list[int] = []
 
             with git_text_source(cfg.git_dir, sha):
                 done = await _ingest_commit(
@@ -190,9 +233,9 @@ class CommitStream:
                 done,
             )
             return None
-        if skip or wrote:
-            await self.repo.set_state(org, ns, SLICE_KEY, "")
+        # `git_head` first: a reader sees the cursor or the new head, never neither.
         await self.repo.set_state(org, ns, "git_head", sha, detail=f"base {self.base[:12]}")
+        await self.repo.set_state(org, ns, SLICE_KEY, "")
         self.result.commits += 1
         self.result.commits_done += 1
         self.landed += 1
@@ -215,39 +258,35 @@ class CommitStream:
         )
 
 
-# Commits older than this sort as if committed then — an
-# old-dated backlog (a branch re-pointed at old history) ties, in entry
-# order, instead of holding the phase.
-_OLDEST_FIRST_HORIZON_S = 86_400
-
-
-async def ingest_oldest_first(
+async def ingest_round_robin(
     plans: list[RepoPass],
     result: CodeIngestResult,
     budget: PassBudget,
 ) -> None:
-    """The pass's pending commits across EVERY entry, the one
-    that has waited longest first (committer time; merges land with the merge
-    time). Walking each entry's whole backlog in its turn would let one
-    release tree's backlog hold the phase pass after pass while another
-    entry's single merge waits behind it. Oldest
-    first bounds every commit's wait by the work committed before it, which
-    is the least worst-case staleness a budget-bound pass can give; per entry
-    the order stays oldest first, so the watermark contract holds. At the
-    budget every entry still waiting is cut, the longest-waiting first (the
-    next pass starts at its entry). `code_ingest_lanes` lanes pop the same
-    order at once, each a different entry."""
+    """The pass's pending commits across EVERY entry, round-robin: each round
+    serves every entry still waiting one commit, the entry that has landed the
+    fewest this pass first, then in entry order. Per entry the order stays
+    oldest first, so the watermark contract holds. An entry's share of the
+    phase is one commit per round whatever its backlog, so a branch with one
+    new merge lands in the first round instead of waiting behind a sibling's
+    thousand-commit backlog, pass after pass. At the budget every entry still
+    waiting is cut, the one the scheduler would have served next first (a
+    sliced commit counts as its entry's turn, like a landed one); the
+    next pass's entry order starts there (`rotate_to` on the `commits` cut),
+    so a round the budget ends early resumes at the entry it did not reach.
+    `code_ingest_lanes` lanes pop the same order at once, each a different
+    entry."""
     import heapq
 
-    heap, streams = await _commit_streams(plans, result)
+    heap, streams = _commit_streams(plans, result)
     pace = _Pace(budget)
-    deferred: list[CommitStream] = []
+    deferred: list[tuple[int, int, CommitStream]] = []
 
     async def lane() -> None:
         # A stream is off the heap while a lane steps it, so no two lanes
         # ever run one entry's commits: each entry stays oldest first.
         while heap and not budget.exhausted():
-            _, _, order, stream = heapq.heappop(heap)
+            _, order, stream = heapq.heappop(heap)
             try:
                 await lane_step(order, stream)
             except Exception as e:  # one entry never ends the phase for the rest
@@ -262,7 +301,8 @@ async def ingest_oldest_first(
     async def lane_step(order: int, stream: CommitStream) -> None:
         files = await stream.next_files()
         if not pace.fits(files):
-            deferred.append(stream)  # too big for what is left: first next pass
+            # too big for what is left: first next pass
+            deferred.append((stream.landed, order, stream))
             return
         # A commit bigger than a round shares the phase while
         # other entries wait — it gets `code_ingest_slice_share` of the budget
@@ -274,14 +314,19 @@ async def ingest_oldest_first(
         pass_context.set_namespace(stream.cfg.namespace)
         set_worker_identity("code_ingest", org=stream.cfg.org, namespace=stream.cfg.namespace)
         # The caller's model calls when code.refresh runs the pass (its token's subject).
-        with customer.for_org(
-            stream.cfg.org, namespace=stream.cfg.namespace, subject=current_caller()[0]
+        with (
+            entry_fenced(stream.cfg.org, stream.cfg.namespace),
+            customer.for_org(
+                stream.cfg.org, namespace=stream.cfg.namespace, subject=current_caller()[0]
+            ),
         ):
             landed = await stream.step(clock=clock)
         if landed is None:
-            deferred.append(stream)  # sliced: continues next pass
+            # sliced: continues next pass. The slice was its turn, so it sorts
+            # after the entries this round has not reached.
+            deferred.append((stream.landed + 1, order, stream))
         elif landed and stream.remaining:
-            heapq.heappush(heap, (stream.next_time, stream.landed, order, stream))
+            heapq.heappush(heap, (stream.landed, order, stream))
 
     lanes = min(int(settings.code_ingest_lanes), len(heap))
     if lanes > 1:
@@ -292,39 +337,27 @@ async def ingest_oldest_first(
                 tg.create_task(lane())
     else:
         await lane()
-    waiting = deferred + [h[3] for h in heap]
-    for stream in sorted(waiting, key=lambda st: st.next_time):
+    for _, _, stream in sorted(deferred + heap, key=lambda w: (w[0], w[1])):
         stream.cut(budget)
     for plan, stream in streams:
         plan.commits = stream.landed
 
 
-async def _commit_streams(
+def _commit_streams(
     plans: list[RepoPass], result: CodeIngestResult
-) -> tuple[list[tuple[int, int, int, CommitStream]], list[tuple[RepoPass, CommitStream]]]:
+) -> tuple[list[tuple[int, int, CommitStream]], list[tuple[RepoPass, CommitStream]]]:
     """One stream per entry with pending commits, and the heap of them in
-    oldest-first order."""
-    import heapq
-
-    from server.code.app.index import gitrepo
-
-    floor = int(time.time()) - _OLDEST_FIRST_HORIZON_S
-    # (time, landed, entry order): commits older than the horizon share the
-    # floor time, and `landed` breaks that tie round-robin — entry order alone
-    # would serve the first old backlog to exhaustion before the next one.
-    heap: list[tuple[int, int, int, CommitStream]] = []
+    round-robin order: (commits landed this pass, entry order)."""
+    heap: list[tuple[int, int, CommitStream]] = []
     streams: list[tuple[RepoPass, CommitStream]] = []
     for plan in plans:
         if not plan.pending:
             continue
         stream = CommitStream(plan.cfg, plan.repo, plan.head, plan.watermark, plan.pending, result)
         result.commits_planned += len(plan.pending)
-        try:
-            meta = await gitrepo.commit_meta_many(plan.cfg.git_dir, plan.pending)
-        except Exception:  # noqa: BLE001 — unknown times sort first, in entry order
-            meta = {}
-        stream.times = {sha: max(floor, int(meta.get(sha, ("", 0))[1])) for sha in plan.pending}
-        heapq.heappush(heap, (stream.next_time, 0, len(streams), stream))
+        # Entry order is unique, so the tuple never compares two streams;
+        # the plans arrive in heap order already.
+        heap.append((0, len(streams), stream))
         streams.append((plan, stream))
     return heap, streams
 
@@ -354,6 +387,9 @@ class _ShareClock:
 
     def observe(self, files: int, seconds: float) -> None:
         self.pace.observe(files, seconds)
+
+    def seconds_left(self) -> float:
+        return self.pace.seconds_left()
 
 
 class _Pace:
@@ -395,6 +431,10 @@ class _Pace:
         if files > 0 and seconds > 0:
             self.rate = 0.7 * self.rate + 0.3 * (seconds / files)
 
+    def seconds_left(self) -> float:
+        """The seconds to the pass deadline, which bounds a landed commit's brief."""
+        return max(0.0, self.deadline - time.monotonic())
+
 
 def _brief_builder(cfg: Any) -> Any:
     """The review-brief builder the commit step calls after the pack. Bound to the
@@ -402,10 +442,14 @@ def _brief_builder(cfg: Any) -> Any:
     code.impact."""
     from server.code.app.index.review_brief_build import build_for_merge
     from server.code.app.review_brief import call_code_op
+    from server.observability import degradations
 
     async def _build(repo: Any, org: str, ns: str, **kw: Any) -> None:
-        await build_for_merge(
-            repo, org, ns, path_prefixes=tuple(cfg.path_prefixes), call=call_code_op, **kw
-        )
+        # A brief's notes stay off the pass's list and off a waiting `code.refresh`'s;
+        # `build_for_merge`'s own `unit()` decides whether it is stored.
+        with degradations.scoped():
+            await build_for_merge(
+                repo, org, ns, path_prefixes=tuple(cfg.path_prefixes), call=call_code_op, **kw
+            )
 
     return _build

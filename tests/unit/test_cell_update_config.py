@@ -86,7 +86,7 @@ def test_full_model_rules_apply_and_unknown_settings_keep_the_normal_warning(
     [
         ("", {"scalar"}),
         ("not json", {"scalar"}),
-        ("[]", {"scalar"}),
+        ("[]", set()),
         ('[{"namespace":"code-only"}]', {"scalar"}),
         (
             '[{"namespace":"first","org":"one","repo":"a/b"},'

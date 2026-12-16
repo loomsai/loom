@@ -1,0 +1,89 @@
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <groupId>com.example</groupId>
+  <artifactId>scala-mod</artifactId>
+  <version>0.1.0</version>
+  <packaging>jar</packaging>
+
+  <properties>
+    <encoding>UTF-8</encoding>
+    <scala.version>2.12.18</scala.version>
+    <scala-maven-plugin.version>4.9.2</scala-maven-plugin.version>
+    <semanticdb.version>4.9.9</semanticdb.version>
+  </properties>
+
+  <dependencies>
+    <dependency>
+      <groupId>org.scala-lang</groupId>
+      <artifactId>scala-library</artifactId>
+      <version>${scala.version}</version>
+    </dependency>
+    <!-- The semanticdb compiler plugin: provided scope keeps it off the runtime
+         classpath while scala-maven-plugin puts it on scalac's, where scalac
+         loads it through the jar's scalac-plugin.xml. -->
+    <dependency>
+      <groupId>org.scalameta</groupId>
+      <artifactId>semanticdb-scalac_2.12.18</artifactId>
+      <version>${semanticdb.version}</version>
+      <scope>provided</scope>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <plugins>
+      <!-- Copy the plugin jar into target so -Xplugin can name it portably. -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-dependency-plugin</artifactId>
+        <version>3.6.1</version>
+        <executions>
+          <execution>
+            <id>copy-semanticdb-plugin</id>
+            <phase>initialize</phase>
+            <goals><goal>copy</goal></goals>
+            <configuration>
+              <artifactItems>
+                <artifactItem>
+                  <groupId>org.scalameta</groupId>
+                  <artifactId>semanticdb-scalac_2.12.18</artifactId>
+                  <version>${semanticdb.version}</version>
+                  <type>jar</type>
+                  <outputDirectory>${project.build.directory}/semanticdb-plugin</outputDirectory>
+                  <destFileName>semanticdb-scalac.jar</destFileName>
+                </artifactItem>
+              </artifactItems>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+      <plugin>
+        <groupId>net.alchim31.maven</groupId>
+        <artifactId>scala-maven-plugin</artifactId>
+        <version>${scala-maven-plugin.version}</version>
+        <executions>
+          <execution>
+            <id>scala-compile</id>
+            <goals><goal>compile</goal></goals>
+          </execution>
+        </executions>
+        <configuration>
+          <args>
+            <!-- exact ranges, which semanticdb requires -->
+            <arg>-Yrangepos</arg>
+            <!-- -P: is the standard scalac-plugin option prefix; sourceroot makes the
+             emitted URIs relative to the module root. -->
+            <arg>-P:semanticdb:sourceroot:${project.basedir}</arg>
+            <!-- fail the build when the plugin did not load, rather than silently
+             emitting an empty index. -->
+            <arg>-Xplugin-require:semanticdb</arg>
+            <!-- load the plugin explicitly. -->
+            <arg>-Xplugin:${project.build.directory}/semanticdb-plugin/semanticdb-scalac.jar</arg>
+          </args>
+        </configuration>
+      </plugin>
+    </plugins>
+  </build>
+</project>

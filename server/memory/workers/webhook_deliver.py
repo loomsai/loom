@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -43,8 +44,10 @@ from typing import Any
 
 import httpx
 
+from server.core import org_registry
 from server.core import webhooks as signed
 from server.core.datetimes import naive_utc_now
+from server.core.ttl_cache import TtlCache
 from server.core.webhook_secrets import webhook_secret_org_prefix
 from server.memory.app.webhooks import url_schemes
 from server.memory.domain.webhook_events import backoff_seconds, event_body
@@ -107,7 +110,7 @@ class _Health:
 
 # Per webhook, in this process only (best effort: a restart or another leader
 # starts afresh, which costs a few more failed POSTs).
-_health: dict[str, _Health] = {}
+_health: TtlCache[str, _Health] = TtlCache(math.inf, name="memory.webhook_health", maxsize=10_000)
 
 # Secret refs already reported as not usable: said once each, not on every pass.
 _warned_missing_secret: set[str] = set()
@@ -137,7 +140,10 @@ def _note_post(webhook_id: str, ok: bool) -> None:
     if ok:
         _health.pop(webhook_id, None)
         return
-    h = _health.setdefault(webhook_id, _Health())
+    h = _health.get(webhook_id)
+    if h is None:
+        h = _Health()
+        _health.put(webhook_id, h)
     h.failures += 1
     if h.failures >= settings.memory_webhook_failures_before_cooldown:
         h.cooldown = min(
@@ -369,7 +375,14 @@ async def deliver_once(
     def mine(hook: store.Hook) -> bool:
         return (not org or hook[0] == org) and (not namespace or hook[1] == namespace)
 
-    live = [h for h in await store.live_webhooks() if mine(_hook(h))]
+    # A webhook of an org that is not active on this cell sends nothing and marks nothing
+    # dead: its events wait. A shut cell gate takes none.
+    refused = await org_registry.work_refused()
+    live = [
+        h
+        for h in await store.live_webhooks()
+        if mine(_hook(h)) and org_registry.takes_work(str(h["org"]), refused)
+    ]
     secrets = {_hook(h): signed.read_secret(str(h["org"]), str(h["secret_ref"]), env) for h in live}
     urls = {_hook(h): str(h["url"]) for h in live}
     usable = {k: s for k, s in secrets.items() if s is not None}

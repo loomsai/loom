@@ -26,12 +26,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from server.core import org_registry
 from server.core.datetimes import naive_utc_now_seconds as _now
+from server.core.ttl_cache import TtlCache
 from server.llm import customer
 from server.settings import settings
 from server.tracker.app.embed_index import (
@@ -69,7 +72,9 @@ def due_scope() -> list[tuple[str, str]]:
 
 
 # namespaces whose upstream column turned out populated: said once per process
-_UPSTREAM_LOGGED: set[str] = set()
+_UPSTREAM_LOGGED: TtlCache[str, bool] = TtlCache(
+    math.inf, name="tracker.upstream_logged", maxsize=10_000
+)
 
 
 @dataclass
@@ -147,7 +152,9 @@ async def _run(
     state = state or cursor_state()
     make = source_factory or tracker_source
     emb = embedder or _embedder()
-    for ns, cfg in sorted(configured_namespaces().items()):
+    refused = await org_registry.work_refused()
+    namespaces = sorted(configured_namespaces().items())
+    for ns, cfg in org_registry.taken(namespaces, refused, lambda item: item[1].org):
         if await customer.switched_off(cfg.org):
             continue  # its cursor stays put: the pages wait until the org is back on
         # every configured namespace, restricted included: its own source, its
@@ -160,7 +167,7 @@ async def _run(
                 # the leg reads it first; the two never both run
                 result.skipped_upstream += 1
                 if ns not in _UPSTREAM_LOGGED:
-                    _UPSTREAM_LOGGED.add(ns)
+                    _UPSTREAM_LOGGED.put(ns, True)
                     logger.info(
                         "tracker_embed: %s: the upstream embedding column is populated; "
                         "the pass is a no-op for it",

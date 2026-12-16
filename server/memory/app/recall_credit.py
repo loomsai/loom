@@ -47,6 +47,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from server.core.diagnostics import public_diagnostics
+from server.core.ttl_cache import TtlCache
 from server.observability.consumer import (
     CLASS_ANONYMOUS,
     CLASS_SERVICE_ACCOUNT,
@@ -190,11 +191,19 @@ async def decide_recall_credit(
 
 # ---------------------------------------------------------------- closer window
 
-# (org, consumer) -> (closed, expires_at monotonic). Positive and negative
-# answers are both cached for the same TTL: a consumer that posts its first
-# outcome is credited within one TTL (or at once on the worker that saw the
-# post, via note_closer).
-_CLOSER_CACHE: dict[tuple[str, str], tuple[bool, float]] = {}
+
+def _ttl_seconds() -> float:
+    from server.settings import settings
+
+    return float(max(0, int(settings.memory_reinforcement_closer_cache_seconds)))
+
+
+# (org, consumer) -> closed. Positive and negative answers are both cached for the same TTL:
+# a consumer that posts its first outcome is credited within one TTL (or at once on the
+# worker that saw the post, via note_closer).
+_CLOSER_CACHE: TtlCache[tuple[str, str], bool] = TtlCache(
+    _ttl_seconds, name="memory.consumer_closers", maxsize=10_000
+)
 
 _CLOSER_SQL = (
     """
@@ -210,12 +219,6 @@ LIMIT 1
 ).replace("{masked_events}", MASKED_EVENTS)
 
 
-def _ttl_seconds() -> float:
-    from server.settings import settings
-
-    return float(max(0, int(settings.memory_reinforcement_closer_cache_seconds)))
-
-
 async def consumer_closed_loop(org: str, consumer: str, *, ch: Any | None = None) -> bool:
     """Has `consumer` posted a closer in the org within the window? Cached per
     (org, consumer); a read error answers False and caches nothing."""
@@ -224,8 +227,8 @@ async def consumer_closed_loop(org: str, consumer: str, *, ch: Any | None = None
     key = (org, consumer)
     now = time.monotonic()
     hit = _CLOSER_CACHE.get(key)
-    if hit is not None and hit[1] > now:
-        return hit[0]
+    if hit is not None:
+        return hit
     from server.settings import settings
 
     try:
@@ -246,7 +249,7 @@ async def consumer_closed_loop(org: str, consumer: str, *, ch: Any | None = None
         log.warning("recall-credit closer lookup failed (not credited): %s", e)
         return False
     closed = bool(rows)
-    _CLOSER_CACHE[key] = (closed, now + _ttl_seconds())
+    _CLOSER_CACHE.put(key, closed, started=now)
     return closed
 
 
@@ -258,7 +261,7 @@ def note_closer(org: str, consumer: str | None) -> None:
     c = str(consumer or "").strip()
     if not c:
         return
-    _CLOSER_CACHE[(org, c)] = (True, time.monotonic() + _ttl_seconds())
+    _CLOSER_CACHE.put((org, c), True)
 
 
 def note_closer_from_request(org: str) -> None:

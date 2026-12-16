@@ -19,7 +19,11 @@ from server.insights.app.provider_runtime import (
 )
 from server.insights.app.provider_validation import validate_providers
 from server.insights.domain.provider_rebuild import unpublishable_refusal
-from server.insights.domain.provider_setup import committed_configuration, pending_configuration
+from server.insights.domain.provider_setup import (
+    committed_configuration,
+    pending_configuration,
+    pending_refusal,
+)
 from server.insights.store.provider_configuration import configurations, write_configuration
 from server.insights.store.provider_lock import ConfigurationLockUnavailable, configuration_lock
 from server.insights.store.provider_rebuild import (
@@ -105,8 +109,9 @@ async def _save_locked(setup: ProviderSetupInput) -> ProviderSaveResult:
         # The check the settings run at load; applied, it would be refused too.
         raise HTTPException(422, refusal)
     rows = await configurations()
-    if pending_configuration(rows) is not None:
-        raise HTTPException(409, "Another model configuration is being applied")
+    pending = pending_configuration(rows)
+    if pending is not None:
+        raise HTTPException(409, pending_refusal(pending))
     active = committed_configuration(rows)
     version = str(active["version"]) if active else "0"
     if setup.expected_version != version:

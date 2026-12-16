@@ -1,7 +1,7 @@
 """One idempotency decision for both transports (`gates.idempotency_check`):
 the key is scoped to the verified caller, or for an anonymous call to the
-authorized org; the validated input is hashed; a non-idempotent op or a
-call without a key never reads the cache."""
+authorized org; the validated input is hashed; a non-idempotent op, one that
+keeps no replay (`replays`) or a call without a key never reads the cache."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ async def _handler(inp: Any) -> _Out:
     return _Out()
 
 
-def _op(idempotent: bool = True) -> Operation:
+def _op(idempotent: bool = True, replays: bool = True) -> Operation:
     return Operation(
         name="memory.test_idem_probe",
         input_model=_In,
@@ -38,6 +38,7 @@ def _op(idempotent: bool = True) -> Operation:
         handler=_handler,
         idempotent=idempotent,
         required_role=Role.WRITER,
+        replays=replays,
     )
 
 
@@ -63,6 +64,7 @@ def _decide(op: Operation, auth: AuthInfo | None, key: str, inp: _In, **kw: Any)
 def test_no_key_or_a_non_idempotent_op_reads_nothing(reads: list[Any]) -> None:
     assert _decide(_op(), None, "", _In()) == gates.Replay()
     assert _decide(_op(idempotent=False), None, "k", _In()) == gates.Replay()
+    assert _decide(_op(replays=False), None, "k", _In()) == gates.Replay()
     assert reads == []
 
 
@@ -90,3 +92,19 @@ def test_a_field_the_transport_filled_is_not_part_of_the_hash(reads: list[Any]) 
     stamped = _decide(_op(), None, "k", _In(text="x", run_id="r1"), unset=("run_id",))
     asked = _decide(_op(), None, "k", _In(text="x"))
     assert stamped.body_hash == asked.body_hash
+
+
+def test_the_speaker_preview_never_replays(reads: list[Any]) -> None:
+    """Its answer names the person (emails, sample turns, titles): a stored replay would
+    keep that in `loom.idempotency`, which no erasure reaches."""
+    from server.erasure.api.models_speaker import ErasureSpeakerPreviewInput
+    from server.operations.registry import OPERATIONS_BY_NAME
+
+    op = OPERATIONS_BY_NAME["erasure.speaker_preview"]
+    assert op.replays is False
+    inp = ErasureSpeakerPreviewInput(
+        org="acme", namespaces=["n"], identifiers={"emails": ["ana@acme.com"]}
+    )
+    replay = asyncio.run(gates.idempotency_check(op, None, TARGET, "k", inp))
+    assert replay == gates.Replay()
+    assert reads == []

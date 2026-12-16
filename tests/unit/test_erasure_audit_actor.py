@@ -137,7 +137,7 @@ async def test_a_tokenless_resume_of_a_user_saga_names_the_ledgers_actor(
     """The real user saga resumed without a token: `erasure.completed` names the
     ledger's actor, else the resuming process (the CLI's pipeline actor, or the
     worker)."""
-    from server.identity.app import grants
+    from server.identity.app import grants, invites
 
     _, audits, _ = recorded
 
@@ -149,6 +149,7 @@ async def test_a_tokenless_resume_of_a_user_saga_names_the_ledgers_actor(
 
     monkeypatch.setattr(grants, "revoke_subject", _revoke)
     monkeypatch.setattr(grants, "forget_granter", _none)
+    monkeypatch.setattr(invites, "forget_maker", _none)
     set_current_auth(None)
     with pipeline_actor(outer):
         await saga.run_saga(**_resume_args(stored))

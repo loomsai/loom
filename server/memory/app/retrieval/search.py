@@ -5,11 +5,13 @@ side legs run concurrently, then the hits are merged, fused and finished.
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from collections.abc import Awaitable, Sequence
 from typing import Any
 
+from server.core import tenant_slots
+from server.core.background import gather_or_cancel
+from server.core.hashing import hash_text
 from server.core.repo_base import _default_client
 from server.memory.app.retrieval.chunks import _search_memory_chunks
 from server.memory.app.retrieval.fact_rank import (
@@ -42,6 +44,7 @@ from server.memory.domain.search_types import (
     hit_row_key,
     row_identity,
 )
+from server.observability import degradations
 
 log = logging.getLogger("server.memory.app.retrieval")
 
@@ -94,6 +97,7 @@ async def _fold_reinforcement_into_rows(
             memory_keys=[str(r.get("memory_key") or "") for r in rows],
         )
     except Exception as e:  # noqa: BLE001 — the fold is a boost, never the leg
+        degradations.partial("memory.search", "reinforcement_unread", e)
         _reinforcement_read_failures += 1
         if _reinforcement_read_failures <= 3 or _reinforcement_read_failures % 100 == 0:
             log.warning(
@@ -212,7 +216,8 @@ async def _gather_legs(
         else None
     )
     optional_tasks = [t for t in (chunks_task, lexical_task, records_task) if t is not None]
-    gathered = await asyncio.gather(rows_task, *optional_tasks)
+    # A failing leg stops its siblings: none scans on after the request's slot is back.
+    gathered = await gather_or_cancel(rows_task, *optional_tasks)
     rows = gathered[0]
     chunk_hits, lexical_pool, record_hits = _split_gathered(
         gathered, chunks_task is not None, lexical_task is not None, records_task is not None
@@ -225,6 +230,9 @@ def _fact_rows_to_hits(
 ) -> list[SearchHit]:
     """Phase 9 of `vector_search`: the fact rows as typed hits, with the
     per-hit score decomposition the SQL computed."""
+    from server.memory.app.read_receipts import note_selected
+
+    note_selected(q.namespace, rows)  # the version and hash this leg read, for a receipt
     hits = [
         SearchHit(
             memory_key=r["memory_key"],
@@ -238,6 +246,7 @@ def _fact_rows_to_hits(
             valid_at=_iso_date(str(r.get("valid_at", ""))),
             status=str(r.get("status") or ""),
             version=int(r.get("version") or 0),
+            content_sha256=hash_text(r.get("content_sha256")),
             created_at=_iso_date(str(r.get("created_at", ""))),
             source_resource_id=str(r.get("source_resource_id") or ""),
             source_class=str(r.get("source_class") or ""),
@@ -393,9 +402,15 @@ async def vector_search(
         memory_type / user_id / run_id filters.
       - rank_score: per-mode formula + entity-match bonus.
       - ORDER BY rank_score DESC, distance ASC, LIMIT top_k.
-    """
-    ch = ch or _default_client()
 
+    Runs on the request's vector-scan slot (`tenant_slots.vector_scan`): RateLimitedError
+    (429) when it is the request's first scan of the org and the org's share is in use.
+    """
+    with tenant_slots.vector_scan(q.org):
+        return await _vector_search(q, ch or _default_client())
+
+
+async def _vector_search(q: SearchQuery, ch: _CHClient) -> list[SearchHit]:
     q = _apply_plane_mask(q)
 
     # BM25 precursor: per-token IDF, corpus avgdl
@@ -438,13 +453,12 @@ async def vector_search_trace(
 
     entity_boost_select = "0.0 AS entity_boost"
     if q.entity_filter:
-        _raw_ents = [t.lower() for t in q.entity_filter]
         entity_boost_select = (
-            "0.5 * length(arrayIntersect(e.entities, {ents:Array(String)})) "
-            "/ greatest(toFloat32(length({ents:Array(String)})), 1.0) "
+            "0.5 * arrayCount(g -> hasAny(e.entities, g), {ent_groups:Array(Array(String))}) "
+            "/ greatest(toFloat32(length({ent_groups:Array(Array(String))})), 1.0) "
             "AS entity_boost"
         )
-        params["ents"] = _raw_ents
+        params["ent_groups"] = q.entity_groups_lower()
 
     sql = f"""
         SELECT
@@ -453,6 +467,7 @@ async def vector_search_trace(
             e.content_excerpt  AS content_excerpt,
             e.status           AS status,
             e.version          AS version,
+            e.content_sha256   AS content_sha256,
             e.agent            AS agent,
             e.user_id          AS user_id,
             e.session_id       AS session_id,
@@ -465,7 +480,8 @@ async def vector_search_trace(
         LIMIT {{top_k:UInt32}}
         SETTINGS query_plan_direct_read_from_text_index = 0
     """
-    rows = await ch.query_all(sql, params=params)
+    with tenant_slots.vector_scan(q.org):
+        rows = await ch.query_all(sql, params=params)
     return [
         SearchTraceHit(
             memory_key=r["memory_key"],
@@ -475,6 +491,7 @@ async def vector_search_trace(
             entity_boost=float(r["entity_boost"]),
             rank_score=float(r["rank_score"]),
             version=int(r["version"]),
+            content_sha256=hash_text(r.get("content_sha256")),
             identity=row_identity(r),
         )
         for r in rows

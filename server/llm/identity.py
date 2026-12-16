@@ -26,12 +26,14 @@ that fails serves the copy in hand, and with none the call waits
 from __future__ import annotations
 
 import logging
+import math
 import string
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from server.core.errors import BackendUnavailableError
+from server.core.ttl_cache import TtlCache
 from server.settings import settings
 from server.settings.catalog import IDENTITY_PLACEHOLDER
 
@@ -39,8 +41,10 @@ log = logging.getLogger(__name__)
 
 # How long a trust's claims and a namespace's owner are kept before they are read again.
 _KEEP_S = 60.0  # not a setting: both change only when an operator re-registers them
-_KEPT_MAX = 10_000  # not a setting: bounds memory; a dropped entry costs one read
-_kept: dict[tuple[str, str, str], tuple[float, str]] = {}
+# key -> (read at, value). No expiry: a copy past _KEEP_S still serves a failed re-read.
+_kept: TtlCache[tuple[str, str, str], tuple[float, str]] = TtlCache(
+    math.inf, name="llm.identity", maxsize=10_000, fresh_s=_KEEP_S
+)
 
 # What a header value carries as it is: printable ASCII but the space and '%'.
 _AS_IS = "".join(c for c in string.punctuation if c != "%")
@@ -232,9 +236,7 @@ async def _kept_read(
             raise IdentityUnread(f"the identity headers could not read {what}") from e
         log.warning("identity headers: re-reading %s failed, its copy serves: %s", what, e)
         value = hit[1]
-    if len(_kept) >= _KEPT_MAX:
-        _kept.clear()
-    _kept[key] = (now, value)
+    _kept.put(key, (now, value))
     return value
 
 

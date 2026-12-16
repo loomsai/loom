@@ -287,21 +287,28 @@ _CP_BODY = {
 
 
 @pytest.mark.parametrize(
-    ("subject", "service_account", "session", "status"),
+    ("subject", "service_account", "session", "status", "admin"),
     [
-        ("sa:cp", True, {}, 403),  # a platform-admin bot's own hour-long token
-        ("ops", True, {}, 403),  # a token minted from a person's session: a service account
-        ("sa:cp", False, {}, 403),  # an `sa:` subject is a machine's, whatever the token says
-        # A third-party client's session mints nothing that outlives it.
-        ("ops", False, {"session_id": "s-1", "first_party": False}, 403),
-        ("ops", False, {"session_id": "s-1", "first_party": True}, 200),  # `loom login`
-        ("ops", False, {}, 200),  # a person signed in as a platform admin
+        ("sa:cp", True, {}, 403, True),  # a platform-admin bot's own hour-long token
+        ("ops", True, {}, 403, True),  # a token minted from a person's session: a service account
+        ("sa:cp", False, {}, 403, True),  # an `sa:` subject is a machine's, whatever it says
+        # A third-party client's session counts the role as writer: it registers no bot at all.
+        ("ops", False, {"session_id": "s-1", "first_party": False}, 403, False),
+        ("ops", False, {"session_id": "s-1", "first_party": True}, 200, True),  # `loom login`
+        ("ops", False, {}, 200, True),  # a person signed in as a platform admin
     ],
 )
 def test_only_a_person_registers_a_platform_admin_bot(
-    registry, monkeypatch, subject: str, service_account: bool, session: Any, status: int
+    registry,
+    monkeypatch,
+    subject: str,
+    service_account: bool,
+    session: Any,
+    status: int,
+    admin: bool,
 ) -> None:
-    """A leaked platform-admin token must not mint itself a lasting successor."""
+    """A leaked platform-admin token must not mint itself a lasting successor. `admin`:
+    whether the admin gate passes the token at all."""
     from server.auth.jwt import mint_token
     from server.insights.app import admin_routes
 
@@ -326,7 +333,9 @@ def test_only_a_person_registers_a_platform_admin_bot(
     from server.identity.store import namespaces as namespaces_store
 
     monkeypatch.setattr(namespaces_store, "is_active", _is_active)
-    assert c.post("/v1/admin/bots.create", json=plain, headers=auth).status_code == 200
+    r = c.post("/v1/admin/bots.create", json=plain, headers=auth)
+    assert r.status_code == (200 if admin else 403), r.text
+    assert ("ci" in registry["bots"]) is admin
 
 
 async def _all_active(org: str, names: list[str]) -> set[str]:

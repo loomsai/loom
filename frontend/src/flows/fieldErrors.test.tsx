@@ -23,6 +23,13 @@ vi.mock("../api", async (importOriginal) => {
     }),
   };
 });
+// A person's handle or email is added through grants.invite, which refuses an unknown one.
+vi.mock("../api/invites", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../api/invites")>()),
+  invite: vi.fn(async () => {
+    throw new Error("No such subject");
+  }),
+}));
 vi.mock("../api/tasks", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api/tasks")>();
   return {

@@ -179,6 +179,8 @@ class SessionProtection:
     def observe(self, value: Any) -> Any:
         """Observe response envelopes before typed conversion or caller output."""
         try:
+            if not isinstance(value, dict):
+                raise SessionProtectionUnavailable()
             if _marked(value):
                 self.mark()
             return value
@@ -260,6 +262,47 @@ def refuse_response(root: SessionProtection | None) -> NoReturn:
     raise SessionProtectionUnavailable()
 
 
+def refuse_constant(name: str) -> NoReturn:
+    """``NaN`` and the infinities are not JSON: as ``parse_constant``, this fails a parse
+    that meets one, as any other text that is not JSON fails it."""
+    raise ValueError(name)
+
+
+# The arrays and objects one answer, frame or text block object may hold inside one another.
+_DEPTH = 512
+
+
+def _integer(digits: str) -> int | float:
+    """An integer of any length: one past the digits the interpreter converts is a float,
+    as a float past the double range is."""
+    try:
+        return int(digits)
+    except ValueError:
+        return float(digits)
+
+
+def decode_answer(raw: bytes | str) -> Any:
+    """One answer, frame or text block object as strict JSON: UTF-8 with no byte order
+    mark, no constant that is not JSON, a number of any length, and no more than
+    ``_DEPTH`` arrays and objects inside one another. Anything else raises ``ValueError``,
+    or ``RecursionError`` where the nesting passes the interpreter's own limit."""
+    text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+    value = json.loads(text, parse_constant=refuse_constant, parse_int=_integer)
+    level = [value]
+    for _ in range(_DEPTH):
+        level = [
+            child
+            for node in level
+            if type(node) is dict or type(node) is list
+            for child in (node.values() if type(node) is dict else node)
+        ]
+        if not level:
+            return value
+    if any(type(node) is dict or type(node) is list for node in level):
+        raise ValueError("nested too deep")
+    return value
+
+
 def observe_response(value: Any, root: SessionProtection | None) -> Any:
     """Every known app-owned family observes before any response escapes."""
     roots = response_roots(root)
@@ -274,7 +317,19 @@ def observe_response(value: Any, root: SessionProtection | None) -> Any:
     return value
 
 
+# What a text block may carry around the object it holds: Unicode white space, U+001C to
+# U+001F, U+FEFF and NUL. Every client's walk drops the same characters.
+_PADDING = (
+    "\x00\t\n\x0b\x0c\r\x1c\x1d\x1e\x1f \x85\xa0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+
+
 def _marked(value: Any) -> bool:
+    """Whether a decoded answer carries ``"mirrored": true``: at the top level, under
+    ``result``, ``structuredContent`` or ``error.data``, in a row of ``items``, or in the
+    JSON object a text block of ``content`` holds."""
     pending = [value]
     visited: dict[int, dict[str, Any]] = {}
     remaining = 10000
@@ -296,6 +351,9 @@ def _marked(value: Any) -> bool:
         for key in ("result", "structuredContent"):
             if isinstance(item.get(key), dict):
                 pending.append(item[key])
+        failure = item.get("error")
+        if isinstance(failure, dict) and isinstance(failure.get("data"), dict):
+            pending.append(failure["data"])
         if isinstance(item.get("items"), list):
             if len(pending) + len(item["items"]) > remaining:
                 raise SessionProtectionUnavailable()
@@ -314,9 +372,10 @@ def _marked(value: Any) -> bool:
                 text = block["text"]
                 if len(text) > text_bytes:
                     raise SessionProtectionUnavailable()
-                text_bytes -= len(text.encode("utf8"))
+                text_bytes -= len(text.encode("utf8", "surrogatepass"))
                 if text_bytes < 0:
                     raise SessionProtectionUnavailable()
-                if text.lstrip().startswith("{"):
-                    pending.append(json.loads(text))
+                held = text.strip(_PADDING)
+                if held.startswith("{"):
+                    pending.append(decode_answer(held))
     return False

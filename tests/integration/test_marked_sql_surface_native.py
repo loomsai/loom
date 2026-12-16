@@ -16,7 +16,12 @@ from server.observability.events import AgentEvent
 from tests.integration._event_fixtures import insert_event_rows
 from tests.integration._resources import ch_client_from_env, unique_org
 
-pytestmark = pytest.mark.usefixtures("ch_target_required")
+pytestmark = [
+    pytest.mark.usefixtures("ch_target_required"),
+    pytest.mark.lite_differs(
+        "SQL access runs as separate ClickHouse users, which chDB does not have"
+    ),
+]
 
 
 @pytest.mark.parametrize("private_success", [False, True])

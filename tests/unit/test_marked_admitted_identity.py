@@ -38,7 +38,7 @@ def test_admitted_ledger_identity_survives_diagnostic_suppression(private, expli
             body.update(org=" org-a ", namespace=" team-a ")
         with private_work() if private else nullcontext():
             assert (request_work.current() is None) is private
-            assert ledger_identity(body) == {
+            assert ledger_identity("memory.set", body) == {
                 "org": "org-a",
                 "namespace": "team-a",
                 "agent": "reader",
@@ -57,7 +57,7 @@ def test_a_fresh_logical_call_cannot_inherit_an_earlier_admitted_scope(private):
             request_work.begin().admitted = ("org-a", "team-a")
             request_work.begin()
             with private_work() if private else nullcontext():
-                assert ledger_identity({}) == {
+                assert ledger_identity("memory.set", {}) == {
                     "org": "org-a",
                     "namespace": "-",
                     "agent": "-",

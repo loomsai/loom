@@ -3,7 +3,9 @@ each process's copy that the extraction paths read.
 
 An org admin sets one policy for the whole org and may add one per namespace,
 for at most `LOOM_EXTRACTION_POLICY_MAX_NAMESPACES` namespaces; an extraction
-runs under both (`domain.extraction_policy.combine`). Every process reads every
+runs under both (`domain.extraction_policy.combine`). The org's admin reads
+both; an admin of a namespace reads the rules its own namespace runs under
+(`reads_rules`). Every process reads every
 live policy at most every `LOOM_MODEL_CALLS_POLICY_REFRESH_SECONDS`, as it reads
 the model-call switch, and a change made here is read again at once. A copy
 older than `LOOM_MODEL_CALLS_POLICY_MAX_STALE_SECONDS` is not trusted:
@@ -17,14 +19,22 @@ import logging
 import time
 from typing import NamedTuple
 
-from server.auth import fail_closed
+from server.auth import authz, fail_closed
 from server.auth.authz import row_in_scope
+from server.auth.context import current_auth
+from server.auth.directory import ClassificationUnavailable, directory
 from server.auth.sharing import PERSONAL_ALIAS
 from server.core.ch import own_write_reads
 from server.core.datetimes import naive_utc_now
-from server.core.errors import ValidationError
+from server.core.errors import (
+    AuthInsufficientError,
+    BackendUnavailableError,
+    IdentityIncompleteError,
+    ValidationError,
+)
 from server.core.polled_copy import PolledCopy
 from server.identity.app.org_admin import caller, one_org
+from server.identity.app.restricted_access import note_restricted_access
 from server.llm import customer
 from server.memory.api.models_extraction_policy import (
     ExtractionPolicyClearInput,
@@ -69,7 +79,8 @@ async def effective(org: str, namespace: str) -> str:
 class CallerPolicy(NamedTuple):
     """The policy in force for (org, namespace), as a report shows it to its caller."""
 
-    # The effective policy for an org admin ("" when none is set); None otherwise.
+    # The effective policy for a caller who reads the rules ("" when none is set); None
+    # otherwise.
     policy: str | None
     # Why `policy` is None, or "".
     unavailable: str
@@ -77,23 +88,59 @@ class CallerPolicy(NamedTuple):
     skipped: str
 
 
+# One refusal for every refused caller and scope: nothing in it depends on the namespace
+# asked for, so it never confirms that a namespace exists or holds a policy.
+_REFUSED = (
+    "extraction_policy.get: the org's rules are read by the org's admin, and a "
+    "namespace's by the org's admin or an admin of that namespace"
+)
+
+
+async def _org_admin(org: str) -> bool:
+    """Whether the caller is an admin of `org`, checked on the org with no namespace. A
+    scoped token, whose authority is its namespaces, is not. With sign-in off there is
+    no caller and it admits."""
+    try:
+        await authz.check_authorized(current_auth(), Role.ORG_ADMIN, org=org, namespace=None)
+    except (PermissionError, IdentityIncompleteError):
+        return False
+    return True
+
+
+async def reads_rules(org: str, namespace: str) -> bool:
+    """Whether the caller reads the rules extractions in (org, namespace) run under: the
+    org's admin, or an admin of the namespace by the check every namespace-scoped op
+    makes (a live grant, a scoped token's entry, or a claim that covers the namespace)."""
+    return await _org_admin(org) or await row_in_scope(org, namespace, Role.ADMIN)
+
+
 async def for_caller(org: str, namespace: str) -> CallerPolicy:
     """The policy extractions in (org, namespace) run under, read for the caller of a
-    report: an org admin reads it, anyone else is told why not. A grant read that fails
-    refuses (fails closed) and is reported as unreadable, not as a non-admin's refusal;
-    a process copy too old to trust withholds the policy."""
+    report: the org's admin or an admin of the namespace reads it, anyone else is told
+    why not. A grant read that fails refuses (fails closed) and is reported as
+    unreadable, not as a refusal, as is a check that answers a retry (a provisioning
+    state it could not read); a process copy too old to trust withholds the policy."""
+    unreadable = CallerPolicy(
+        None, "the caller's access could not be read", "the caller's access was unreadable"
+    )
     # Cleared first: a clean refusal restores a note an earlier check in the request left.
     fail_closed.reset()
-    if await row_in_scope(org, namespace, Role.ORG_ADMIN):
+    try:
+        admitted = await reads_rules(org, namespace)
+    except BackendUnavailableError:
+        fail_closed.note_answered_unverified()  # answered as unread: the request is the server's
+        return unreadable
+    if admitted:
         try:
             return CallerPolicy(await effective(org, namespace), "", "")
         except customer.SwitchUnread as exc:
             return CallerPolicy(None, "the policy could not be read", type(exc).__name__)
     if fail_closed.unreadable():
-        return CallerPolicy(
-            None, "the caller's access could not be read", "the caller's access was unreadable"
-        )
-    return CallerPolicy(None, "only an org admin reads the operator extraction policy", "")
+        fail_closed.note_answered_unverified()  # either check's failed read
+        return unreadable
+    return CallerPolicy(
+        None, "only the org's admin or an admin of the namespace reads the extraction rules", ""
+    )
 
 
 def note_policy_change() -> None:
@@ -181,10 +228,42 @@ async def handle_extraction_policy_clear(
 
 
 async def handle_extraction_policy_get(input: ExtractionPolicyGetInput) -> ExtractionPolicyOutput:
-    """The scope's policy and the one its extractions run under. For scope
-    `org`, also every namespace that holds a policy of its own."""
+    """The scope's policy and the one its extractions run under: the org's admin
+    reads either scope, an admin of a namespace reads that namespace's. Scope
+    `org` also lists every namespace that holds a policy of its own; scope
+    `namespace` answers the org's rules in `org_policy`, what was added for the
+    namespace in `policy` and both in `effective`. Any other caller is refused,
+    the same way whatever namespace is named."""
     org, namespace = _scope(input)
+    # Cleared first, so a refusal is the server's only for a read these checks needed.
+    fail_closed.reset()
+    admitted = await reads_rules(org, namespace) if namespace else await _org_admin(org)
+    if not admitted:
+        fail_closed.refused_unverified()
+        raise AuthInsufficientError(_REFUSED)
+    if namespace:
+        await _note_read(org, namespace)
     return await _output(org, namespace)
+
+
+async def _note_read(org: str, namespace: str) -> None:
+    """The audit row an admitted read of a restricted namespace's rules leaves. The note
+    reads the org's classification snapshot, which the org-level check never fills, so
+    the classification is read here first: the row never depends on what an earlier
+    request left in this process. A classification that cannot be read refuses, as the
+    namespace's own check does, and the refusal is the server's. With sign-in off there
+    is no caller and no row."""
+    auth = current_auth()
+    if auth is None:
+        return
+    try:
+        await directory().is_restricted(org, namespace)
+    except ClassificationUnavailable:
+        fail_closed.note_answered_unverified()
+        raise AuthInsufficientError(_REFUSED) from None
+    await note_restricted_access(
+        auth, op="extraction_policy.get", org=org, namespace=namespace, transport="op"
+    )
 
 
 async def _output(org: str, namespace: str) -> ExtractionPolicyOutput:
@@ -200,6 +279,7 @@ async def _output(org: str, namespace: str) -> ExtractionPolicyOutput:
         scope="namespace" if namespace else "org",
         namespace=namespace,
         policy=policy,
+        org_policy=org_policy,
         updated_by=str((row or {}).get("updated_by") or ""),
         updated_at=(row or {}).get("updated_at"),
         effective=combine(org_policy, ns_policy),

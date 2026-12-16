@@ -31,13 +31,18 @@ from loom.errors import (
     BackendUnavailable,
     ErrorCategory,
     IdempotentConflict,
+    Locked,
     LoomError,
+    NotAppliedError,
     NotFound,
+    OlderReplicaError,
+    PastTimeNotAnswered,
     PreconditionFailed,
     RateLimited,
     ValidationError,
     WrongCell,
 )
+from loom.questions import Question
 from loom.retry import DEFAULT_RETRY_POLICY, RetryPolicy
 from loom.session import Resumed, Session
 from loom.sync import SyncAgent
@@ -64,10 +69,15 @@ __all__ = [
     "Datapack",
     "ErrorCategory",
     "IdempotentConflict",
+    "Locked",
     "LoomError",
+    "NotAppliedError",
     "NotFound",
+    "OlderReplicaError",
     "OpsClient",
+    "PastTimeNotAnswered",
     "PreconditionFailed",
+    "Question",
     "DEFAULT_RETRY_POLICY",
     "RateLimit",
     "RateLimited",

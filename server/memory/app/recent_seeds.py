@@ -14,6 +14,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from server.observability import degradations
+
 _SQL = """
 SELECT arrayJoin(entities) AS entity, max(created_at) AS last_seen
 FROM (
@@ -97,7 +99,8 @@ async def recent_seed_entities(
             if e and e not in out:
                 out.append(e)
         return out
-    except Exception:  # noqa: BLE001 — a recency seed never fails a search
+    except Exception as exc:  # noqa: BLE001 — a recency seed never fails a search
+        degradations.partial("memory.search", "recent_seeds_dropped", exc)
         return []
 
 

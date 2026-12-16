@@ -121,7 +121,8 @@ def test_none_arm_drops_every_user_derived_term_in_every_mode():
         assert "(0.0) AS prior_group_sql" in sql, mode
         assert "{pref_fallback:Float32}, 0.0)) AS" not in sql, mode
         # Relevance terms survive: cosine still ranks.
-        assert "1.0 - distance" in sql or "value_distance" in sql or mode == "lexical", mode
+        cosine_ranks = "1.0 - distance" in sql or "ORDER BY value_distance" in sql
+        assert cosine_ranks or mode == "lexical", mode
 
 
 def test_eligibility_gates_priors_on_provenance(monkeypatch):

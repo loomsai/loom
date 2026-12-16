@@ -173,7 +173,7 @@ def test_a_release_of_a_restricted_namespace_writes_the_access_audit_row(
         _client = object()
 
         async def query_all(self, sql: str, params: Any = None) -> list[dict[str, str]]:
-            return [{"namespace": "repo-x"}]
+            return [{"namespace": "repo-x", "restricted": True, "closed": False}]
 
     monkeypatch.setattr(nc, "is_restricted", _REAL_IS_RESTRICTED)
     monkeypatch.setattr("server.core.ch.get_client", lambda: _Directory())

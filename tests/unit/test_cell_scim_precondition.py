@@ -79,7 +79,7 @@ def provisioned_run(monkeypatch):
     monkeypatch.setattr(cell, "mode", lambda: "recording")
     monkeypatch.setattr(ch, "get_client", lambda: world)
     monkeypatch.setattr(scim, "get_client", lambda: world)
-    monkeypatch.setattr(authz, "_ENDED", {})
+    authz._ENDED.clear()
     native = {"mode": "recording", "first": True}
     run = cell_attach.Run(world, _args(), SimpleNamespace(), lambda _text: None)
     run.row = {

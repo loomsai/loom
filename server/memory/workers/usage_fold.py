@@ -1,12 +1,19 @@
 """Usage fold-back worker.
 
 Folds the SummingMergeTree usage totals (`loom.memory_usage_totals`) onto
-the denormalized columns that ranking/promotion read:
+the denormalized counters ranking reads:
 `loom.memory_reinforcement.reinforcement_count` / `last_reinforced_at`
-(search boost; a keyed side table the fact leg reads after
-its fetch, so the vector table takes no lightweight UPDATE and keeps its
-codes-first lazy read) and `loom.memory.evidence_count` / `recall_count` /
-`last_recalled_at` (list score + auto-promote gate).
+(search boost; a keyed side table the fact leg reads after its fetch, so the
+vector table takes no lightweight UPDATE and keeps its codes-first lazy read),
+and on the same row the totals it folded for the memory named by `memory_id`
+(`evidence_total`, `recall_total`, `last_recalled_at`); under the Postgres
+authority, a memory's `evidence_count` / `recall_count` / `last_recalled_at`
+in `loom.memory_usage_counters`, beside the heads.
+
+Nothing here writes `loom.memory`. `memory.list` by score and the stack's
+recent section order a writer's rows by the totals copied onto
+`loom.memory_reinforcement`; every other reader of `loom.memory` takes the
+three counters from the totals themselves (`server.core.usage_counters`).
 
 Every target is an *absolute* value recomputed from the full totals,
 never an increment — so re-running the same totals is a fixed point and
@@ -30,39 +37,44 @@ crashes/restarts/overlapping passes converge instead of double-counting:
     is weighted by LOOM_MEMORY_HARM_REINFORCEMENT_WEIGHT and subtracts; the
     floor at base means harm can cancel earned reinforcement but never
     pushes a row below its cosine rank.
-  - last_reinforced_at, last_recalled_at := greatest(existing, live max).
-  - recall_count := greatest(existing, recall_total).
-  - evidence_count := greatest(existing, 1 + evidence_total) — the +1 is
-    the schema DEFAULT write-time credit.
+  - last_reinforced_at := the later of the last recall and the newest credit
+    that still counts; for a memory with a compensation, its own last write
+    too. An absolute value, so a retraction moves it back.
+  - the Postgres counters := evidence 1 + evidence_total, recall
+    recall_total, the last recall's time (`_counters`); `pg_memory.fold_usage`
+    only ever raises a counter row.
 
-greatest() preserves bulk-import-seeded counts until live traffic passes
-them.
+A statement that filters on memory_id reads the string id `AS mid`, never
+`AS memory_id`: a same-named alias shadows the column in a WHERE at its
+level, so `memory_id IN {ids:Array(UUID)}` would compare a String alias to
+UUIDs and match nothing, with green tests. `tests/unit/test_sql_alias_shadow.py`
+fails the build on that pattern anywhere under server/. Writes are batched:
+one Postgres statement and one INSERT into `loom.memory_reinforcement` per
+chunk of memories.
 
-Two shapes matter for correctness and cost:
+Each batch folds both stores, each whatever the other does, and the
+watermark moves past the batch only once both have it. A batch picks its
+memories by `bumped_at` from the totals' by_bumped projection, up to a cut
+that keeps the pick under the batch size, and sums the picked memories'
+rows through the table's key, so a batch reads about its own memories, not
+the table. A cursor on bumped_at, fixed-width identity digests, and
+memory_id pages through ties; it is set after each batch and saved on the
+pass's worker_status row. A cold start resumes from that saved cursor, so a
+new leader folds what the last one had not reached, a retraction included
+(every usage event, a compensation too, bumps its memory's totals). Digests
+keep supported identity sizes within its cursor limit.
 
-  - A statement that filters on memory_id reads the string id `AS mid`,
-    never `AS memory_id`: a same-named alias shadows the column in a WHERE
-    at its level, so `memory_id IN {ids:Array(UUID)}` would compare a String
-    alias to UUIDs and match nothing, with green tests.
-    `tests/unit/test_sql_alias_shadow.py` fails the build on that pattern
-    anywhere under server/.
-  - Writes are batched: one UPDATE per chunk of memories for `loom.memory`
-    (cut again by the keys' rendered size), carrying the per-row targets as
-    parallel arrays through `transform()`, and one INSERT per chunk into
-    `loom.memory_reinforcement` (not a lightweight UPDATE on
-    `loom.memory_embeddings`, whose patch parts would switch the codec's lazy
-    read off for every fact leg). A pass of 1,000 memories is a handful of
-    statements instead of 2,000; on ClickHouse Cloud each lightweight UPDATE
-    is a patch part and the cost is per statement, not per row.
+A totals row reaches the fold's read some time after its `bumped_at` was
+stamped (another replica learns of a part late, and a long insert stamps
+before it commits). The watermark trails the earliest read of the pass by
+`usage_fold_visibility_lag_seconds`, and every cursor the pass saves keeps
+that window, so the next pass, or a new leader, reads a row that appeared up
+to the lag late.
 
-The watermark is process-local and retains the boundary second. Every pass
-compares totals with the destination counters: a concurrent full-version
-insert can carry counts read before a fold and must be repaired even when
-no usage timestamp changes. This is eventual reconciliation, not an atomic
-update of future versions. A cold start begins at the earliest discrepancy
-instead of the epoch. A cursor on bumped_at, fixed-width identity digests,
-and memory_id pages through ties and is saved in worker_status when the time
-budget is spent. Digests keep supported identity sizes within its cursor limit.
+The totals' `bumped_at` is the time a usage event reached ClickHouse, not the
+`ts` it was recorded at, so an event that lands late (a flush requeued while
+ClickHouse refused inserts) still moves its memory past the watermark and is
+folded on the next pass.
 """
 
 from __future__ import annotations
@@ -71,38 +83,39 @@ import hashlib
 import json
 import logging
 import time
+from collections.abc import Iterable
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 from clickhouse_connect.driver.external import ExternalData
 
-from server.core import ch_params, pg
-from server.core.ch_names import split_table
+from server.core import ch_params, org_registry, pg
 from server.core.datetimes import UNIX_EPOCH
+from server.memory.store.usage import (
+    LABEL_KEPT,
+    USAGE_WINDOW,
+    newest_key_ids,
+    record_usage_for_rows,
+    usage_window_params,
+)
 from server.settings import settings
 from server.workers import pass_context
 from server.workers.status import record_pass
 
 log = logging.getLogger(__name__)
 
-# Rows per UPDATE statement; keeps the transform() arrays and the IN list bounded.
-UPDATE_CHUNK_ROWS = 500
-# ClickHouse error codes that mean "lightweight UPDATE is not available here"
-# (syntax / support disabled / not implemented). Only these earn the ALTER
-# UPDATE fallback; a read-only replica (242), a Keeper session (999) or an
-# unfinished load (341) is a transient the next pass retries — turning it into
-# a heavy mutation queued in Keeper makes a Keeper incident worse.
-_LIGHTWEIGHT_UNSUPPORTED_CODES = (48, 62, 344)
+# Memories per write statement (a Postgres counter fold, a reinforcement insert).
+WRITE_CHUNK_ROWS = 500
 
 _UINT32_MAX = 2**32 - 1
 
 _Cursor = tuple[datetime, str, str, str]
-# Empty cursors preserve the supervisor's last value; an epoch cursor resets it.
-_RESET_CURSOR = json.dumps((UNIX_EPOCH.isoformat(), "", "", ""))
+_START: _Cursor = (UNIX_EPOCH, "", "", "")
 
 _watermark: datetime = UNIX_EPOCH
-_watermark_derived: bool = False
+_watermark_resumed: bool = False
 
 
 class _CHClient(Protocol):
@@ -111,7 +124,11 @@ class _CHClient(Protocol):
     ) -> dict[str, Any] | None: ...
 
     async def query_all(
-        self, sql: str, params: dict[str, Any] | None = None
+        self,
+        sql: str,
+        params: dict[str, Any] | None = None,
+        *,
+        settings: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]: ...
 
     async def execute(
@@ -128,6 +145,8 @@ class _CHClient(Protocol):
         table: str,
         rows: list[dict[str, Any]],
         settings: dict[str, Any] | None = None,
+        *,
+        required_columns: AbstractSet[str] = ...,
     ) -> None: ...
 
 
@@ -139,7 +158,7 @@ class UsageFoldConfig:
     pass_time_budget_seconds: float = field(
         default_factory=lambda: settings.memory_usage_fold_pass_time_budget_s
     )
-    update_chunk_rows: int = UPDATE_CHUNK_ROWS
+    write_chunk_rows: int = WRITE_CHUNK_ROWS
 
 
 @dataclass
@@ -152,9 +171,9 @@ class UsageFoldResult:
     batches: int = 0
     statements: int = 0
     watermark: datetime = UNIX_EPOCH
-    # Unfinished mutations seen on the destination table when the pass was
-    # skipped for backpressure (0 = the pass ran).
-    skipped_pending_mutations: int = 0
+    # The earliest ClickHouse clock a batch of this pass read at: the watermark trails it
+    # by `usage_fold_visibility_lag_seconds`.
+    read_floor: datetime | None = None
     # The `acted` derivation of this pass — (run, key) pairs
     # the join found, events emitted, the statement's wall clock.
     acted_candidates: int = 0
@@ -164,10 +183,10 @@ class UsageFoldResult:
 
 def reset_watermark() -> None:
     """Reset the process-local watermarks (boot state). Test hook."""
-    global _watermark, _watermark_derived, _acted_watermark, _acted_watermark_derived
+    global _watermark, _watermark_resumed, _acted_watermark, _acted_watermark_derived
     global _credits_warned
     _watermark = UNIX_EPOCH
-    _watermark_derived = False
+    _watermark_resumed = False
     _acted_watermark = UNIX_EPOCH
     _acted_watermark_derived = False
     _acted_recent.clear()
@@ -189,45 +208,6 @@ def _utc(dt: datetime | None) -> datetime:
 
 def _u32(n: int) -> int:
     return max(0, min(int(n), _UINT32_MAX))
-
-
-def _lightweight_unsupported(e: BaseException) -> bool:
-    """True only when the server says lightweight UPDATE itself is
-    unavailable. Anything else — read-only replica, Keeper session, load
-    still in progress, a genuine SQL error in our statement — propagates so the
-    pass fails closed and retries next time from the same watermark."""
-    msg = str(e)
-    return any(f"Code: {code}." in msg for code in _LIGHTWEIGHT_UNSUPPORTED_CODES)
-
-
-async def _apply_update(
-    ch: _CHClient, table: str, set_clause: str, where: str, params: dict[str, Any]
-) -> None:
-    """Lightweight UPDATE; ALTER UPDATE only where lightweight is unsupported."""
-    try:
-        await ch.execute(f"UPDATE {table} SET {set_clause} WHERE {where}", params=params)
-    except Exception as e:
-        if not _lightweight_unsupported(e):
-            raise
-        await ch.execute(
-            f"ALTER TABLE {table} UPDATE {set_clause} WHERE {where} SETTINGS mutations_sync = 0",
-            params=params,
-        )
-
-
-async def _pending_mutations(ch: _CHClient, table: str) -> int:
-    """Unfinished mutations on `table` at the connected replica; 0 when the
-    probe itself fails (never block folding on an observability read)."""
-    db, name = split_table(table)
-    try:
-        row = await ch.query_one(
-            "SELECT count() AS n FROM system.mutations "
-            "WHERE database = {db:String} AND table = {t:String} AND NOT is_done",
-            params={"db": db, "t": name},
-        )
-    except Exception:  # noqa: BLE001 — a failed probe must not stop the fold
-        return 0
-    return int((row or {}).get("n") or 0)
 
 
 def _used_weight() -> int:
@@ -252,6 +232,11 @@ def _harm_weight() -> int:
     return _used_weight() if raw is None else max(0, int(raw))
 
 
+def _visibility_lag() -> timedelta:
+    """How long a totals row may take to show to the fold's read after its stamp."""
+    return timedelta(seconds=int(settings.usage_fold_visibility_lag_seconds))
+
+
 def _chunks(items: list[Any], size: int) -> list[list[Any]]:
     size = max(1, int(size))
     return [items[i : i + size] for i in range(0, len(items), size)]
@@ -267,11 +252,16 @@ class _Target:
     agent: str
     user_id: str
     memory_key: str
-    evidence: int  # loom.memory.evidence_count floor (1 + evidence_total)
-    recall: int  # loom.memory.recall_count floor
-    last_recalled: datetime  # UNIX_EPOCH when never recalled
     reinforcement: int | None  # None: no reinforcing activity, embeddings untouched
     last_activity: datetime
+    # The totals as read, which the reinforcement row carries for `memory.list` by score
+    # and the stack's recent section (`usage_counters.folded_join`).
+    evidence_total: int
+    recall_total: int
+    last_recalled: datetime
+    # The write-time base of a memory whose credits all left the usage window: it replaces
+    # only a row folded for this memory (`_keep_own_resets`).
+    resets: bool
 
 
 # A row's _fold_key in SQL.
@@ -301,14 +291,28 @@ def _cursor_identity(org: Any, namespace: Any, memory_id: Any) -> tuple[str, str
     )
 
 
-def _scope_params(keys: list[tuple[str, str, str]]) -> dict[str, Any]:
-    """`_FOLD_SCOPE`'s parameters. `keys` stays in the caller's order: the UPDATE's
-    transform() pairs it with the targets by position."""
+def _scope_params(
+    keys: list[tuple[str, str, str]], *, now: datetime | None = None
+) -> dict[str, Any]:
+    """`IDENTITY_STATEMENT`'s parameters: `_FOLD_SCOPE`'s, and the usage window as of
+    `now` (this process's clock by default)."""
     return {
         "pairs": sorted({(org, ns) for org, ns, _ in keys}),
         "ids": sorted({mid for _, _, mid in keys}),
         "keys": keys,
+        **usage_window_params(now),
     }
+
+
+def _counters(row: dict[str, Any]) -> tuple[int, int, datetime | None]:
+    """A totals row's counters as the Postgres counter rows take them: evidence_count,
+    recall_count and last_recalled_at, None when never recalled."""
+    last_recalled = _utc(row.get("last_recalled"))
+    return (
+        _u32(1 + int(row.get("evidence_total") or 0)),
+        _u32(int(row.get("recall_total") or 0)),
+        None if last_recalled <= UNIX_EPOCH else last_recalled,
+    )
 
 
 def _targets(
@@ -318,6 +322,7 @@ def _targets(
     used_w = _used_weight()
     used_cited_w = _used_cited_weight()
     harm_w = _harm_weight()
+    windowed = settings.retention_memory_usage_events_days > 0
     for row in rows:
         recall_total = int(row.get("recall_total") or 0)
         evidence_total = int(row.get("evidence_total") or 0)
@@ -326,112 +331,129 @@ def _targets(
         last_recalled = _utc(row.get("last_recalled"))
         # Every key holding the id in that namespace (one restored into itself under
         # another agent holds two): the totals cannot tell them apart.
-        for ident in by_id.get(_fold_key(row["org"], row["namespace"], row["memory_id"]), []):
+        for ident in by_id.get(_fold_key(row["org"], row["namespace"], row["mid"]), []):
             # memory.ask's cited-key credit rides the identity row
             # (the totals view maps only `used` into used_count; `used_cited` is
             # summed from the events beside the identity read, one statement).
             used_cited_total = int(ident.get("used_cited_total") or 0)
-            # Harm counts as activity so the floor below is applied, not skipped.
+            retracted = int(ident.get("retractions") or 0) > 0
+            # Harm counts as activity so the floor below is applied, not skipped; a
+            # retraction does too, so a memory whose every credit it cancelled gets
+            # its base back instead of keeping the last folded boost.
             reinforcing = (
                 recall_total > 0
                 or evidence_total > 0
                 or used_total > 0
                 or used_cited_total > 0
                 or harm_total > 0
+                or retracted
             )
+            # A memory's clock is its newest credit that still counts: neither a
+            # compensation nor the label it cancelled is activity. A retracted memory's
+            # clock is at least its own last write (each memory.set restamps it), so a
+            # retraction never lifts the boost it lowers. The totals' `bumped_at` is when
+            # the events arrived, not when they were recorded, so it is not a clock.
+            credited = _utc(ident.get("last_credited"))
+            if retracted:
+                credited = max(credited, _utc(ident.get("written_at")))
             base_rc = int(ident.get("reinforcement_count") or 1)
+            reinforcement: int | None = None
+            resets = windowed and not reinforcing
+            if reinforcing:
+                reinforcement = _u32(
+                    max(
+                        base_rc,
+                        base_rc
+                        + recall_total
+                        + evidence_total
+                        + used_w * used_total
+                        + used_cited_w * used_cited_total
+                        - harm_w * harm_total,
+                    )
+                )
+            elif resets:
+                # Credits that left the usage window boost the memory no longer: its
+                # write-time base and own write, as a memory never credited reads.
+                reinforcement = base_rc
+                credited = _utc(ident.get("written_at"))
             out.append(
                 _Target(
-                    memory_id=str(row["memory_id"]),
+                    memory_id=str(row["mid"]),
                     org=str(ident["org"]),
                     namespace=str(ident["namespace"]),
                     agent=str(ident["agent"]),
                     user_id=str(ident["user_id"]),
                     memory_key=str(ident["memory_key"]),
-                    evidence=_u32(1 + evidence_total),
-                    recall=_u32(recall_total),
-                    last_recalled=last_recalled,
                     # Harm subtracts, floored at the write-time base: a memory the
                     # agent relied on in failed runs loses the reinforcement it
                     # earned, never its cosine rank, and is never deleted here.
-                    reinforcement=(
-                        _u32(
-                            max(
-                                base_rc,
-                                base_rc
-                                + recall_total
-                                + evidence_total
-                                + used_w * used_total
-                                + used_cited_w * used_cited_total
-                                - harm_w * harm_total,
-                            )
-                        )
-                        if reinforcing
-                        else None
-                    ),
+                    reinforcement=reinforcement,
                     # Both recall AND positive-outcome (evidence) feed the
-                    # search-side reinforcement signal; last_reinforced_at tracks
-                    # the most recent reinforcing activity of either kind, which
-                    # the rank's efficacy-decay term reads.
-                    last_activity=max(last_recalled, _utc(row.get("bumped"))),
+                    # search-side reinforcement signal; last_reinforced_at, which
+                    # the rank's efficacy-decay term reads, is the later of the
+                    # last recall and the memory's clock above.
+                    last_activity=max(last_recalled, credited),
+                    evidence_total=_u32(evidence_total),
+                    recall_total=_u32(recall_total),
+                    last_recalled=last_recalled,
+                    resets=resets,
                 )
             )
     return out
 
 
-async def _fold_memory_rows(ch: _CHClient, targets: list[_Target], chunk: int) -> int:
-    """loom.memory: one UPDATE per chunk of memories, across every (org, namespace)."""
-    # A memory two keys hold is one entry: its counters come from its totals alone.
-    memories = {_fold_key(t.org, t.namespace, t.memory_id): t for t in targets}
-    statements = 0
-    for batch in _chunks(list(memories), chunk):
-        # Cut again by the keys' rendered size: org and namespace names have no fixed width.
-        for keys in ch_params.chunks(batch):
-            await _update_memory_counters(ch, [memories[k] for k in keys])
-            statements += 1
-    return statements
+# The memory each fold identity's newest reinforcement row was folded for, a read by the
+# table's sort key.
+FOLDED_FOR_STATEMENT = """
+SELECT org, namespace, agent, user_id, memory_key,
+       toString(argMax(memory_id, version)) AS mid
+FROM loom.memory_reinforcement
+WHERE (org, namespace, agent, user_id, memory_key)
+      IN {idents:Array(Tuple(String, String, String, String, String))}
+GROUP BY org, namespace, agent, user_id, memory_key
+"""
 
 
-async def _update_memory_counters(ch: _CHClient, part: list[_Target]) -> None:
-    """One UPDATE of `part`'s counters, then the same onto the Postgres heads."""
-    keys = [_fold_key(t.org, t.namespace, t.memory_id) for t in part]
-    pick = f"transform({_FOLD_KEY_SQL}, {{keys:Array(Tuple(String, String, String))}}, "
-    # last_recalled_at is Nullable: never-recalled rows must stay NULL,
-    # so the sentinel epoch means "leave the column alone".
-    lra = f"{pick}{{lras:Array(DateTime)}}, toDateTime(0))"
-    set_clause = (
-        f"evidence_count = greatest(evidence_count, {pick}{{evs:Array(UInt32)}}, toUInt32(0))), "
-        f"recall_count = greatest(recall_count, {pick}{{rcls:Array(UInt32)}}, toUInt32(0))), "
-        f"last_recalled_at = multiIf({lra} = toDateTime(0), last_recalled_at, "
-        f"last_recalled_at IS NULL, {lra}, greatest(last_recalled_at, {lra}))"
-    )
-    await _apply_update(
-        ch,
-        "loom.memory",
-        set_clause,
-        f"{_FOLD_SCOPE} AND tombstoned_at IS NULL",
-        {
-            **_scope_params(keys),
-            "evs": [t.evidence for t in part],
-            "rcls": [t.recall for t in part],
-            "lras": [t.last_recalled for t in part],
-        },
-    )
-    if pg.enabled():
-        from server.memory.store import pg_memory
+def _identity(t: _Target) -> tuple[str, str, str, str, str]:
+    return t.org, t.namespace, t.agent, t.user_id, t.memory_key
 
+
+async def _keep_own_resets(ch: _CHClient, targets: list[_Target]) -> None:
+    """Drop each reset whose identity another target of the batch folds with reinforcing
+    activity, or whose row was folded for another memory, or for none. A key written in
+    two sessions is two memories under one identity: the one with nothing left in the
+    window must not take the other's boost away."""
+    # The table does not hold the boosts this batch is about to write.
+    folding = {_identity(t) for t in targets if t.reinforcement is not None and not t.resets}
+    for t in targets:
+        if t.resets and _identity(t) in folding:
+            t.reinforcement = None
+    idents = sorted({_identity(t) for t in targets if t.resets and t.reinforcement is not None})
+    if not idents:
+        return
+    folded: dict[tuple[str, str, str, str, str], str] = {}
+    for part in ch_params.chunks(idents):
+        for r in await ch.query_all(FOLDED_FOR_STATEMENT, params={"idents": part}):
+            org, ns, agent, user, key = (
+                str(r[c]) for c in ("org", "namespace", "agent", "user_id", "memory_key")
+            )
+            folded[(org, ns, agent, user, key)] = str(r["mid"])
+    for t in targets:
+        if t.resets and folded.get(_identity(t)) != t.memory_id:
+            t.reinforcement = None
+
+
+async def _fold_postgres_counters(rows: list[dict[str, Any]], chunk: int) -> None:
+    """Raise the batch's counters in Postgres's counter rows straight from its totals
+    rows, one statement per chunk. `pg_memory.fold_usage` keys them by (org, namespace,
+    memory_id) and checks the live head itself, so no identity read is needed."""
+    if not pg.enabled():
+        return
+    from server.memory.store import pg_memory
+
+    for part in _chunks(rows, chunk):
         await pg_memory.fold_usage(
-            [
-                (
-                    t.org,
-                    t.namespace,
-                    t.memory_id,
-                    t.evidence,
-                    t.recall,
-                    None if t.last_recalled == UNIX_EPOCH else t.last_recalled,
-                )
-                for t in part
-            ]
+            [(str(r["org"]), str(r["namespace"]), str(r["mid"]), *_counters(r)) for r in part]
         )
 
 
@@ -460,9 +482,11 @@ async def _fold_reinforcement_rows(ch: _CHClient, targets: list[_Target], chunk:
                 user_id=t.user_id,
                 memory_key=t.memory_key,
                 reinforcement_count=int(t.reinforcement or 1),
-                last_reinforced_at=t.last_activity.replace(tzinfo=None)
-                if t.last_activity.tzinfo is not None
-                else t.last_activity,
+                last_reinforced_at=t.last_activity.replace(tzinfo=None),
+                memory_id=t.memory_id,
+                evidence_total=t.evidence_total,
+                recall_total=t.recall_total,
+                last_recalled_at=t.last_recalled.replace(tzinfo=None),
             )
             for t in part
         ]
@@ -471,60 +495,111 @@ async def _fold_reinforcement_rows(ch: _CHClient, targets: list[_Target], chunk:
     return statements
 
 
-async def _derive_watermark(ch: _CHClient, hwm: datetime) -> datetime:
-    """Reconcile from the earliest totals row ahead of a live memory. Targets
-    are absolute, so the join is exact for the two counters that live on
-    `loom.memory`; `used`-only activity has no destination counter there
-    and re-folds when its row is next bumped. With no discrepancy, retain the
-    high water mark's second for usage that becomes visible after this read."""
-    row = await ch.query_one(
-        f"""
-        SELECT min(t.bumped) AS first_unfolded
-        FROM (
-            SELECT org, namespace, memory_id,
-                   sum(recall_count)   AS recall_total,
-                   sum(evidence_count) AS evidence_total,
-                   max(last_recalled_at) AS last_recalled,
-                   max(bumped_at)      AS bumped
-            FROM loom.memory_usage_totals
-            GROUP BY org, namespace, memory_id
-        ) AS t
-        INNER JOIN (
-            SELECT org, namespace, memory_id, recall_count, evidence_count, last_recalled_at
-            FROM loom.memory FINAL
-            WHERE tombstoned_at IS NULL
-        ) AS m ON m.org = t.org AND m.namespace = t.namespace AND m.memory_id = t.memory_id
-        WHERE least(t.recall_total, {_UINT32_MAX}) > m.recall_count
-           OR (1 + least(t.evidence_total, {_UINT32_MAX - 1})) > m.evidence_count
-           OR t.last_recalled > coalesce(m.last_recalled_at, toDateTime(0))
-        """
-    )
-    first = _utc((row or {}).get("first_unfolded"))
-    if first <= UNIX_EPOCH:
-        return max(UNIX_EPOCH, hwm - timedelta(seconds=1))
-    return first - timedelta(seconds=1)
-
-
 # The identity read of a batch: each (org, namespace, memory_id)'s keys, fold identity
-# and write-time base. The totals view (memory_usage_totals_mv) maps only `used` into
-# used_count, so memory.ask's `used_cited` credit is summed here from the events table.
+# and write-time base. The totals view maps only `used` into used_count, so memory.ask's
+# `used_cited` credit is summed here, beside run.retract_credit's compensations: their
+# count, and the newest `credited_at` of a credit other than a recall that still counts,
+# the memory's last activity beside its last recall. These read the credits inside the
+# usage window (`usage.USAGE_WINDOW`); the totals keep their whole history.
 IDENTITY_STATEMENT = f"""
         SELECT toString(m.memory_id) AS mid, m.org AS org, m.namespace AS namespace,
                m.agent AS agent, m.user_id AS user_id, m.memory_key AS memory_key,
                m.reinforcement_count AS reinforcement_count,
-               coalesce(c.used_cited_total, 0) AS used_cited_total
+               coalesce(c.used_cited_total, 0) AS used_cited_total,
+               coalesce(c.retractions, 0) AS retractions,
+               coalesce(c.last_credited, toDateTime(0)) AS last_credited,
+               -- the memory's own write: the clock of a retracted memory nothing else counts for
+               m.last_reinforced_at AS written_at
         FROM (
-            SELECT memory_id, org, namespace, agent, user_id, memory_key, reinforcement_count
+            SELECT memory_id, org, namespace, agent, user_id, memory_key, reinforcement_count,
+                   last_reinforced_at
             FROM loom.memory FINAL
             WHERE {_FOLD_SCOPE} AND tombstoned_at IS NULL
         ) AS m
         LEFT JOIN (
-            SELECT org, namespace, memory_id, sum(event_count) AS used_cited_total
-            FROM loom.memory_usage_events
-            WHERE {_FOLD_SCOPE} AND event_type = 'used_cited'
+            SELECT org, namespace, memory_id,
+                   sumIf(net, event_type = 'used_cited') AS used_cited_total,
+                   sum(cancels) AS retractions,
+                   maxIf(newest, net > 0) AS last_credited
+            FROM (
+                SELECT org, namespace, memory_id, event_type,
+                       if((memory_id, event_type, credited_at)
+                              IN (SELECT memory_id, event_type, credited_at
+                                  FROM loom.memory_usage_events
+                                  PREWHERE event_count < 0 OR ts > credited_at
+                                  WHERE {_FOLD_SCOPE} AND {USAGE_WINDOW}),
+                          credited_at,
+                          toDateTime(0)) AS credit,
+                       max(credited_at) AS newest,
+                       sum(event_count) AS net, countIf(event_count < 0) AS cancels
+                FROM loom.memory_usage_events
+                -- Recalls, most of the events, are neither a credit nor a compensation, and
+                -- their newest time is the totals' last_recalled, which the clock already takes.
+                PREWHERE event_type != 'recall'
+                WHERE {_FOLD_SCOPE} AND {USAGE_WINDOW}
+                -- A credit time a compensation or a put-back names (a row other than a
+                -- label) nets on its own, so a cancelled label adds no time, and counts
+                -- only while it holds its label; any other event is never cancelled and
+                -- sums once per memory and kind. The match is on the kind and the credit
+                -- time alone: a user erasure rewrites a label's run and principal one part
+                -- at a time, so a label and its compensation can differ there for a while.
+                -- It leaves out org and namespace too: another scope's event of a shared id
+                -- is at most netted on its own, which gives the same answer.
+                GROUP BY org, namespace, memory_id, event_type, credit
+                HAVING credit = toDateTime(0) OR {LABEL_KEPT}
+            )
             GROUP BY org, namespace, memory_id
         ) AS c ON c.org = m.org AND c.namespace = m.namespace AND c.memory_id = m.memory_id
 """
+
+
+# Past every `bumped_at` a DateTime holds: the cut of a batch that reaches the newest row.
+NO_CUT = datetime(2106, 1, 1, tzinfo=UTC)
+
+# Where a batch's pick ends: the stamp of the `lim`-th totals row from `pick_from` in the
+# by_bumped projection's order, and the ClickHouse clock the batch reads at. An
+# aggregate with no GROUP BY, so it always returns one row, even for no totals.
+CUT_STATEMENT = """
+SELECT count() AS n, max(b) AS last, now() AS read_at
+FROM (SELECT bumped_at AS b FROM loom.memory_usage_totals
+      WHERE bumped_at >= {pick_from:DateTime}
+      ORDER BY bumped_at LIMIT {lim:UInt32})
+"""
+
+# The pick only chooses ids; the outer read sums every part row by key, so totals stay
+# absolute (docs/architecture/clickhouse.md).
+TOTALS_STATEMENT = """
+SELECT org, namespace, toString(memory_id) AS mid,
+       sum(recall_count)     AS recall_total,
+       sum(evidence_count)   AS evidence_total,
+       sum(used_count)       AS used_total,
+       sum(harm_count)       AS harm_total,
+       max(last_recalled_at) AS last_recalled,
+       max(bumped_at)        AS bumped
+FROM loom.memory_usage_totals
+WHERE (org, namespace, memory_id) IN (
+    SELECT org, namespace, memory_id FROM loom.memory_usage_totals
+    WHERE bumped_at >= {pick_from:DateTime} AND bumped_at < {cut:DateTime})
+GROUP BY org, namespace, memory_id
+HAVING bumped < {cut:DateTime}
+   AND (bumped, hex(SHA256(org)), hex(SHA256(namespace)), mid)
+       > {after:Tuple(DateTime, String, String, String)}
+ORDER BY bumped ASC, hex(SHA256(org)) ASC, hex(SHA256(namespace)) ASC, mid ASC
+LIMIT {lim:UInt32}
+"""
+
+
+async def _batch_cut(ch: _CHClient, pick_from: datetime, lim: int) -> tuple[datetime, datetime]:
+    """The batch's cut and its read time. The cut is the second after the `lim`-th totals
+    row from `pick_from`, NO_CUT when fewer rows are left; the tie cursor pages a cut
+    second that holds more than `lim` memories."""
+    row = await ch.query_one(CUT_STATEMENT, params={"pick_from": pick_from, "lim": lim})
+    if row is None:
+        raise RuntimeError("usage fold: the cut statement returned no row")
+    cut = NO_CUT
+    if int(row["n"]) >= lim:
+        cut = _utc(row["last"]) + timedelta(seconds=1)
+    return cut, _utc(row["read_at"])
 
 
 async def _fold_batch(
@@ -533,93 +608,100 @@ async def _fold_batch(
     result: UsageFoldResult,
     after: _Cursor,
 ) -> _Cursor | None:
-    """Fold one batch; return its tie-break cursor if more rows may remain."""
+    """Fold one batch; return the cursor the next batch reads from, None when the pass
+    has read every row past the watermark."""
     global _watermark
-    # Backpressure: while the destination already carries a
-    # queue of unfinished mutations, folding more only lengthens it. Skip the
-    # pass; the watermark stays, so the next pass folds the same rows.
-    pending = await _pending_mutations(ch, "loom.memory")
-    if pending > settings.memory_usage_fold_max_pending_mutations:
-        result.skipped_pending_mutations = pending
-        log.warning(
-            "usage_fold: %d unfinished mutations on loom.memory "
-            "(cap %d); skipping this pass, watermark held at %s",
-            pending,
-            settings.memory_usage_fold_max_pending_mutations,
-            _watermark.isoformat(),
-        )
+    # An org that is not active on this cell is not folded: the cursor passes its rows,
+    # and a later bump folds their absolute totals. A shut gate folds nothing.
+    refused = await org_registry.work_refused()
+    if refused is None:
         return None
-    # Absolute totals per memory. The HAVING filter must come AFTER
-    # the GROUP BY (a row-level bumped_at predicate would drop the
-    # older unmerged SummingMergeTree part-rows of a freshly-bumped
-    # memory and undercount its total).
-    rows = await ch.query_all(
-        """
-        SELECT org, namespace, toString(memory_id) AS memory_id,
-               sum(recall_count)     AS recall_total,
-               sum(evidence_count)   AS evidence_total,
-               sum(used_count)       AS used_total,
-               sum(harm_count)       AS harm_total,
-               max(last_recalled_at) AS last_recalled,
-               max(bumped_at)        AS bumped
-        FROM loom.memory_usage_totals
-        GROUP BY org, namespace, memory_id
-        HAVING bumped > {wm:DateTime}
-           AND (bumped, hex(SHA256(org)), hex(SHA256(namespace)), memory_id)
-               > {after:Tuple(DateTime, String, String, String)}
-        ORDER BY bumped ASC, hex(SHA256(org)) ASC, hex(SHA256(namespace)) ASC, memory_id ASC
-        LIMIT {lim:UInt32}
-        """,
-        params={"wm": _watermark, "after": after, "lim": int(cfg.max_memories_per_pass)},
+    lim = int(cfg.max_memories_per_pass)
+    pick_from = max(_watermark + timedelta(seconds=1), after[0])
+    cut, read_at = await _batch_cut(ch, pick_from, lim)
+    # Every batch's read time counts, one that returns no rows too.
+    result.read_floor = read_at if result.read_floor is None else min(result.read_floor, read_at)
+    batch = await ch.query_all(
+        TOTALS_STATEMENT,
+        params={"pick_from": pick_from, "cut": cut, "after": after, "lim": lim},
     )
-    result.candidates += len(rows)
-    if not rows:
-        return None
-    result.batches += 1
+    result.candidates += len(batch)
+    if batch:
+        result.batches += 1
+    rows = [r for r in batch if org_registry.takes_work(str(r["org"]), refused)]
+    # Each store folds the batch whatever the other does: a failure of either holds the
+    # watermark, and the next pass folds the batch into both again (a fixed point).
+    pg_failure: Exception | None = None
+    try:
+        await _fold_postgres_counters(rows, cfg.write_chunk_rows)
+    except Exception as e:  # noqa: BLE001 — ClickHouse still folds the batch; raised below
+        log.warning("usage fold: postgres fold failed: %s", e)
+        pg_failure = e
 
     # Resolve each (org, namespace, memory_id) to the keys holding it, with their
     # write-time reinforcement base, via loom.memory FINAL (loom.memory_reinforcement is
     # keyed by the identity tuple, not memory_id).
     by_id: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
-    for keys in ch_params.chunks(
-        [_fold_key(r["org"], r["namespace"], r["memory_id"]) for r in rows]
-    ):
+    for keys in ch_params.chunks([_fold_key(r["org"], r["namespace"], r["mid"]) for r in rows]):
         for r in await ch.query_all(IDENTITY_STATEMENT, params=_scope_params(keys)):
             by_id.setdefault(_fold_key(r["org"], r["namespace"], r["mid"]), []).append(r)
     targets = _targets(rows, by_id)
-    skipped = sum(_fold_key(r["org"], r["namespace"], r["memory_id"]) not in by_id for r in rows)
+    await _keep_own_resets(ch, targets)
+    skipped = sum(_fold_key(r["org"], r["namespace"], r["mid"]) not in by_id for r in rows)
     result.skipped_no_memory += skipped
 
     if targets:
-        result.statements += await _fold_memory_rows(ch, targets, cfg.update_chunk_rows)
-        result.statements += await _fold_reinforcement_rows(ch, targets, cfg.update_chunk_rows)
+        result.statements += await _fold_reinforcement_rows(ch, targets, cfg.write_chunk_rows)
         result.folded += len(rows) - skipped
+    if pg_failure is not None:
+        raise pg_failure
 
-    # Advance the watermark only after every fold in the batch landed — a
-    # partial batch re-folds from the old watermark, which is safe because
-    # targets are absolute.
-    cursor = max(
-        (_utc(r["bumped"]), *_cursor_identity(r["org"], r["namespace"], r["memory_id"]))
-        for r in rows
-    )
-    # Every batch retains the boundary second for the next pass. The cursor
-    # makes progress within this pass without dropping ties past the LIMIT.
-    _watermark = max(UNIX_EPOCH, cursor[0] - timedelta(seconds=1))
-    return cursor if len(rows) >= int(cfg.max_memories_per_pass) else None
+    # The watermark moves only after every fold landed; `folded_to` is the last second
+    # this batch read in full (a full batch's last second may have more ties).
+    cursor: _Cursor | None = None
+    folded_to = _watermark
+    if len(batch) >= lim:
+        cursor = max(
+            (_utc(r["bumped"]), *_cursor_identity(r["org"], r["namespace"], r["mid"]))
+            for r in batch
+        )
+        folded_to = cursor[0] - timedelta(seconds=1)
+    elif cut < NO_CUT:
+        cursor = (cut, "", "", "")
+        folded_to = cut - timedelta(seconds=1)
+    elif batch:
+        folded_to = max(_utc(r["bumped"]) for r in batch) - timedelta(seconds=1)
+    # A row no batch saw yet was stamped after the pass's earliest read less the lag.
+    _watermark = max(UNIX_EPOCH, min(folded_to, result.read_floor - _visibility_lag()))
+    return cursor
 
 
-def _resume_after(watermark: datetime) -> _Cursor:
-    """Resume a partial scan unless reconciliation found an earlier second."""
+def _resume_text(after: _Cursor | None) -> str:
+    """The cursor run_pass saves, which a new leader's cold start resumes from: `after`
+    itself while the watermark is its boundary second (a second with more ties than one
+    pass folds still moves on), else the watermark's next second, so the new leader
+    re-reads the visibility window this process would."""
+    if after is not None and _watermark == after[0] - timedelta(seconds=1):
+        return json.dumps((after[0].isoformat(), *after[1:]))
+    return json.dumps(((_watermark + timedelta(seconds=1)).isoformat(), "", "", ""))
+
+
+def parse_saved_cursor(text: str) -> _Cursor | None:
+    """The cursor a pass saved as `text`; None for none, or for a text cut short."""
     try:
-        saved = json.loads(pass_context.resume_cursor() or "[]")
+        saved = json.loads(text or "[]")
         if isinstance(saved, list) and len(saved) == 4 and all(isinstance(v, str) for v in saved):
             at, org_hash, namespace_hash, mid = saved
-            bumped = _utc(datetime.fromisoformat(at))
-            if bumped > UNIX_EPOCH and bumped - timedelta(seconds=1) <= watermark:
-                return bumped, org_hash, namespace_hash, mid
+            return _utc(datetime.fromisoformat(at)), org_hash, namespace_hash, mid
     except ValueError:
-        pass  # A truncated cursor restarts from destination reconciliation.
-    return UNIX_EPOCH, "", "", ""
+        pass
+    return None
+
+
+def _saved_cursor() -> _Cursor:
+    """The cursor the last pass saved; the start of the totals when there is none (a
+    truncated cursor restarts from the start)."""
+    return parse_saved_cursor(pass_context.resume_cursor()) or _START
 
 
 # ---------------------------------------------------------------- acted
@@ -631,10 +713,10 @@ def _resume_after(watermark: datetime) -> _Cursor:
 # the canonical of a `duplicate` row it wrote (a restatement under a run
 # inserts, so the pointer exists), or superseded through a write. One
 # statement per pass joins memory_exposures.returned_keys (the read side,
-# keyed by run) to memory_versions(run_id) (the write side); the events go
-# through record_usage_for_keys, the key→id funnel, one
-# call per (org, agent). event_type is LowCardinality(String), so no DDL;
-# the totals view ignores this kind, so ranking is untouched.
+# keyed by run) to memory_versions(run_id) (the write side); the keys resolve to
+# ids through newest_key_ids, the key→id funnel, one call per org.
+# event_type is LowCardinality(String), so no DDL; the totals view ignores this
+# kind, so ranking is untouched.
 #
 # The watermark is on the write's created_at, process-local like the fold's;
 # on a cold start it is the last `acted` event's time (else a day back). The
@@ -653,8 +735,10 @@ ACTED_WRITE_LAG_SECONDS = 120
 
 _acted_watermark: datetime = UNIX_EPOCH
 _acted_watermark_derived: bool = False
-# (org, namespace, run_id, key) credited inside the current lag window.
-_acted_recent: set[tuple[str, str, str, str]] = set()
+# (org, namespace, run_id, key) of an acted write.
+_Pair = tuple[str, str, str, str]
+# The pairs credited inside the current lag window.
+_acted_recent: set[_Pair] = set()
 _credits_warned = False
 
 ACTED_CREDITS_TABLE = "loom.usage_acted_credits"
@@ -750,10 +834,80 @@ def _warn_credits_once(what: str, e: BaseException) -> None:
         )
 
 
-def _pair_sha256(pair: tuple[str, str, str, str]) -> str:
+def _pair_sha256(pair: _Pair) -> str:
     """A credit mark names its (org, namespace, run, key) by hash only, so the
     table holds no memory content for the erasure saga to chase."""
     return hashlib.sha256("\x00".join(pair).encode()).hexdigest()
+
+
+async def _lookup_org_ids(
+    ch: _CHClient, pairs: Iterable[_Pair], pass_budget_s: float
+) -> dict[str, list[dict[str, Any]]]:
+    """The ids each org's keys resolve to, one lookup per org, none started once the lookups
+    have run for a quarter of the pass's time budget. The orgs whose lookup failed are tried
+    once more after the others; an org missing from the answer failed twice or was skipped
+    when the budget ran out."""
+    keys_by_org: dict[str, dict[str, set[str]]] = {}
+    for org, ns, _run, key in pairs:
+        keys_by_org.setdefault(org, {}).setdefault(ns, set()).add(key)
+    deadline = time.monotonic() + pass_budget_s / 4
+    ids: dict[str, list[dict[str, Any]]] = {}
+    errors: dict[str, Exception] = {}
+
+    async def look_up(orgs: Iterable[str]) -> list[str]:
+        """Look each org up while the budget lasts; the orgs whose lookup failed."""
+        failed = []
+        for org in orgs:
+            if time.monotonic() >= deadline:
+                break
+            pass_context.check_stop()
+            try:
+                ids[org] = await newest_key_ids(org, keys_by_org[org], ch=ch)
+            except Exception as e:  # noqa: BLE001 — the fold goes on without this org's credits
+                if not errors:  # an outage fails every org: one line, the counts below
+                    log.warning("usage fold: acted id lookup failed for org %s: %s", org, e)
+                errors[org] = e
+                failed.append(org)
+        return failed
+
+    failed = await look_up(keys_by_org)
+    failed_twice = await look_up(failed)
+    for org in failed_twice:
+        pass_context.note_failure(errors[org], "acted lookup")
+    skipped = len(keys_by_org) - len(ids) - len(failed_twice)
+    if skipped:
+        spent = TimeoutError("acted lookups spent their share of the pass budget")
+        pass_context.note_failure(spent, "acted lookup budget")
+    if failed_twice or skipped:
+        log.warning(
+            "usage fold: acted pairs of %d of %d orgs left uncredited: %d failed twice, "
+            "%d skipped when the budget ran out",
+            len(failed_twice) + skipped,
+            len(keys_by_org),
+            len(failed_twice),
+            skipped,
+        )
+    return ids
+
+
+def _credits_to_give(
+    pending: dict[tuple[str, str], list[tuple[_Pair, dict[str, Any]]]],
+    ids_by_org: dict[str, list[dict[str, Any]]],
+    taken: AbstractSet[str],
+) -> tuple[list[dict[str, Any]], list[tuple[str, str, list[dict[str, Any]]]]]:
+    """The credit marks to write and, per (org, agent), the ids its events carry: the
+    pending pairs of the orgs whose lookup answered, less those some leader marked."""
+    marks: list[dict[str, Any]] = []
+    emits: list[tuple[str, str, list[dict[str, Any]]]] = []
+    for (org, agent), bucket in pending.items():
+        if org not in ids_by_org:
+            continue
+        ours = [(pair, mark) for pair, mark in bucket if mark["pair_sha256"] not in taken]
+        keys = {(pair[1], pair[3]) for pair, _mark in ours}
+        marks.extend(mark for _pair, mark in ours)
+        ids = [r for r in ids_by_org[org] if (str(r["namespace"]), str(r["memory_key"])) in keys]
+        emits.append((org, agent, ids))
+    return marks, emits
 
 
 async def _credited_pairs(ch: _CHClient, since: datetime) -> set[str]:
@@ -788,10 +942,12 @@ async def acted_pass(
     ch: _CHClient,
     result: UsageFoldResult | None = None,
     *,
+    pass_budget_s: float,
     now: datetime | None = None,
 ) -> UsageFoldResult:
-    """Derive and emit this pass's `acted` events. One join
-    statement, one key→id resolution per (org, agent), buffered inserts."""
+    """Derive and emit this pass's `acted` events. One join statement, one key→id
+    lookup per org (two for a failed one), none started once the lookups have run for a
+    quarter of `pass_budget_s`, buffered inserts."""
     global _acted_watermark, _acted_watermark_derived, _acted_recent
     result = result or UsageFoldResult()
     now = now or datetime.now(UTC)
@@ -800,6 +956,11 @@ async def acted_pass(
         _acted_watermark = await _derive_acted_watermark(ch, now)
         _acted_watermark_derived = True
         log.info("usage fold: acted watermark derived as %s", _acted_watermark.isoformat())
+    # An org that is not active on this cell gets no credit: the watermark passes its rows.
+    # A shut gate credits nothing and keeps the watermark.
+    refused = await org_registry.work_refused()
+    if refused is None:
+        return result
     since = _acted_watermark
     rows = await ch.query_all(
         ACTED_STATEMENT,
@@ -810,46 +971,58 @@ async def acted_pass(
         },
     )
     result.acted_candidates += len(rows)
-    credited = await _credited_pairs(ch, since) if rows else set()
-    seen_now: set[tuple[str, str, str, str]] = set()
-    by_org_agent: dict[tuple[str, str], dict[str, list[str]]] = {}
-    marks: list[dict[str, Any]] = []
-    for r in rows:
+    rows_taken = [r for r in rows if org_registry.takes_work(str(r["org"]), refused)]
+    seen_now: set[_Pair] = set()
+    # Per (org, agent): its pairs not credited by this process, each with its credit mark.
+    pending: dict[tuple[str, str], list[tuple[_Pair, dict[str, Any]]]] = {}
+    for r in rows_taken:
         pair = (str(r["org"]), str(r["namespace"]), str(r["run_id"]), str(r["acted_key"]))
         seen_now.add(pair)
-        digest = _pair_sha256(pair)
-        if pair in _acted_recent or digest in credited:
+        if pair in _acted_recent:
             continue
-        credited.add(digest)
-        marks.append(
-            {
-                "pair_sha256": digest,
-                "first_write": _utc(r.get("first_write")).replace(tzinfo=None),
-            }
-        )
-        bucket = by_org_agent.setdefault((pair[0], str(r.get("agent") or "")), {})
-        keys = bucket.setdefault(pair[1], [])
-        if pair[3] not in keys:
-            keys.append(pair[3])
+        mark = {
+            "pair_sha256": _pair_sha256(pair),
+            "first_write": _utc(r.get("first_write")).replace(tzinfo=None),
+        }
+        org_agent = (pair[0], str(r.get("agent") or ""))
+        pending.setdefault(org_agent, []).append((pair, mark))
+    new_pairs = [pair for bucket in pending.values() for pair, _mark in bucket]
+    ids_by_org = await _lookup_org_ids(ch, new_pairs, pass_budget_s)
+    # An org's pairs without ids stay unmarked for the next pass, which re-reads only past
+    # the new watermark: ACTED_WRITE_LAG_SECONDS back, or a full page's last second if that
+    # is earlier, or, once a page that one second fills is ACTED_WRITE_LAG_SECONDS old,
+    # nothing of it. Its older pairs are lost.
+    seen_now -= {pair for pair in new_pairs if pair[0] not in ids_by_org}
+    # The marks are read after the lookups, so they also hold what a leader overlapping
+    # this one marked meanwhile: those credits are its own.
+    taken = await _credited_pairs(ch, since) if ids_by_org else set()
+    marks, emits = _credits_to_give(pending, ids_by_org, taken)
+    # A leader stopped during the lookups or the marks read writes no mark and no event: the
+    # read's answer, empty when it fails, may predate a new leader's marks.
+    pass_context.check_stop()
     if marks:
         await _record_credits(ch, marks)
-    if by_org_agent:
-        from server.memory.store.usage import record_usage_for_keys
-
-        for (org, agent), ns_keys in by_org_agent.items():
-            result.acted_emitted += await record_usage_for_keys(
-                org, ns_keys, event_type="acted", agent=agent, ch=ch
+    # A pass that stops between the marks and the events loses those credits.
+    for org, agent, ids in emits:
+        result.acted_emitted += await record_usage_for_rows(
+            org, ids, event_type="acted", agent=agent, ch=ch
+        )
+    lagged = now - timedelta(seconds=ACTED_WRITE_LAG_SECONDS)
+    if len(rows) >= settings.memory_usage_fold_acted_max_rows_per_pass:
+        # Every pair before the last write's second is on the page; that second may be cut.
+        # A page that one second fills moves past it once that second is
+        # ACTED_WRITE_LAG_SECONDS old, leaving any more of its pairs uncredited.
+        last_write = max(_utc(r.get("first_write")) for r in rows)
+        cut = last_write - timedelta(seconds=1)
+        lagged = min(lagged, cut if cut > since else last_write)
+        if lagged == last_write:
+            log.warning(
+                "usage fold: a page of %d acted pairs all from the second at %s; any more in "
+                "that second go uncredited (raise LOOM_MEMORY_USAGE_FOLD_ACTED_MAX_ROWS_PER_PASS)",
+                settings.memory_usage_fold_acted_max_rows_per_pass,
+                last_write.isoformat(),
             )
-    full = len(rows) >= settings.memory_usage_fold_acted_max_rows_per_pass
-    if full:
-        # A full page: hold the watermark at the last write credited so the
-        # next pass continues from there (the remembered pairs stop the
-        # overlap from double-crediting).
-        last_write = max((_utc(r.get("first_write")) for r in rows), default=since)
-        new_wm = last_write - timedelta(seconds=ACTED_WRITE_LAG_SECONDS)
-        _acted_watermark = new_wm if new_wm > since else since
-    else:
-        _acted_watermark = max(since, now - timedelta(seconds=ACTED_WRITE_LAG_SECONDS))
+    _acted_watermark = max(since, lagged)
     _acted_recent = seen_now
     result.acted_ms = int((time.monotonic() - started) * 1000)
     return result
@@ -859,8 +1032,8 @@ async def run_pass(
     cfg: UsageFoldConfig | None = None,
     ch: _CHClient | None = None,
 ) -> UsageFoldResult:
-    """Reconcile destination counters, then fold batches within the time budget."""
-    global _watermark, _watermark_derived
+    """Fold batches from the saved cursor on, within the time budget."""
+    global _watermark, _watermark_resumed
     cfg = cfg or UsageFoldConfig()
     result = UsageFoldResult(watermark=_watermark)
     started = time.monotonic()
@@ -886,38 +1059,38 @@ async def run_pass(
         # its own tables and fails open — a broken join must not stop the
         # fold, and vice versa; a failed one makes the pass partial.
         try:
-            await acted_pass(ch, result)
+            await acted_pass(ch, result, pass_budget_s=cfg.pass_time_budget_seconds)
         except Exception as e:  # noqa: BLE001 — telemetry never stops the fold
             log.warning("usage fold: acted pass failed (non-fatal): %s", e)
             pass_context.note_failure(e, "acted")
 
-        # Only an empty totals table can skip destination reconciliation: a
-        # stale version may have replaced folded counts without another event.
-        probe = await ch.query_one("SELECT max(bumped_at) AS hwm FROM loom.memory_usage_totals")
-        hwm = _utc((probe or {}).get("hwm"))
-        if hwm <= UNIX_EPOCH:
-            pass_context.set_cursor(_RESET_CURSOR)
-            return _done({"candidates": 0, "folded": 0, "skipped_no_memory": 0})
-
-        resume = await _derive_watermark(ch, hwm)
-        _watermark = min(_watermark, resume) if _watermark_derived else resume
-        _watermark_derived = True
-
-        after = _resume_after(_watermark)
-        if after[0] > UNIX_EPOCH:
-            _watermark = min(_watermark, after[0] - timedelta(seconds=1))
-        pass_context.set_cursor(json.dumps((after[0].isoformat(), *after[1:])))
+        # A new leader starts where the last pass's saved cursor left off, and a saved
+        # cursor behind this process's watermark (another leader's that stopped short of
+        # it) takes the watermark back to it; a later one is skipped. A cursor at the
+        # epoch (none saved, or N-1's over empty totals) saves no watermark, so it keeps
+        # the one this process has.
+        saved = _saved_cursor()
+        if not _watermark_resumed or saved[0] - timedelta(seconds=1) <= _watermark:
+            after = saved
+            if saved[0] > UNIX_EPOCH:
+                _watermark = saved[0] - timedelta(seconds=1)
+        else:
+            after = _START
+        _watermark_resumed = True
+        # Every cursor saved keeps the window: the supervisor writes the last one when
+        # the pass ends, raises, is stopped or is cut at its deadline.
+        pass_context.set_cursor(_resume_text(after))
         while True:
             pass_context.check_stop()
             cursor = await _fold_batch(ch, cfg, result, after)
+            pass_context.set_cursor(_resume_text(cursor))
             if cursor is None:
-                if not result.skipped_pending_mutations:
-                    pass_context.set_cursor(_RESET_CURSOR)
                 break
             after = cursor
-            pass_context.set_cursor(json.dumps((after[0].isoformat(), *after[1:])))
             if time.monotonic() - started >= float(cfg.pass_time_budget_seconds):
                 log.info("usage fold: time budget spent, resuming next pass")
+                # A failed `acted` leg never stops the fold, so the fold keeps its pace.
+                pass_context.mark_behind(despite_failures=True)
                 break
 
         log.info(
@@ -944,12 +1117,17 @@ async def run_pass(
 
 __all__ = [
     "ACTED_STATEMENT",
+    "CUT_STATEMENT",
+    "FOLDED_FOR_STATEMENT",
     "IDENTITY_STATEMENT",
+    "NO_CUT",
+    "TOTALS_STATEMENT",
     "UsageFoldConfig",
     "UsageFoldResult",
     "acted_pass",
     "current_acted_watermark",
     "current_watermark",
+    "parse_saved_cursor",
     "reset_watermark",
     "run_pass",
 ]

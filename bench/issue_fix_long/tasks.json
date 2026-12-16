@@ -1,0 +1,163 @@
+[
+  {
+    "id": "astropy__astropy-18914",
+    "repository": "astropy/astropy",
+    "group": "newer",
+    "graded": false,
+    "source": "long1"
+  },
+  {
+    "id": "astropy__astropy-8946",
+    "repository": "astropy/astropy",
+    "group": "newer",
+    "graded": true,
+    "source": "cs1"
+  },
+  {
+    "id": "psf__black-3855",
+    "repository": "psf/black",
+    "group": "newer",
+    "graded": true,
+    "source": "long1"
+  },
+  {
+    "id": "psf__black-3926",
+    "repository": "psf/black",
+    "group": "newer",
+    "graded": true,
+    "source": "long1"
+  },
+  {
+    "id": "psf__black-4231",
+    "repository": "psf/black",
+    "group": "newer",
+    "graded": true,
+    "source": "long1"
+  },
+  {
+    "id": "pydata__xarray-10338",
+    "repository": "pydata/xarray",
+    "group": "newer",
+    "graded": true,
+    "source": "cs1"
+  },
+  {
+    "id": "pylint-dev__pylint-11295",
+    "repository": "pylint-dev/pylint",
+    "group": "newer",
+    "graded": true,
+    "source": "long1"
+  },
+  {
+    "id": "pylint-dev__pylint-9126",
+    "repository": "pylint-dev/pylint",
+    "group": "newer",
+    "graded": true,
+    "source": "lc1"
+  },
+  {
+    "id": "python__mypy-11347",
+    "repository": "python/mypy",
+    "group": "newer",
+    "graded": true,
+    "source": "long1"
+  },
+  {
+    "id": "python__mypy-12358",
+    "repository": "python/mypy",
+    "group": "newer",
+    "graded": false,
+    "source": "long1"
+  },
+  {
+    "id": "python__mypy-12776",
+    "repository": "python/mypy",
+    "group": "newer",
+    "graded": true,
+    "source": "long1"
+  },
+  {
+    "id": "python__mypy-19110",
+    "repository": "python/mypy",
+    "group": "older",
+    "graded": true,
+    "source": "long1"
+  },
+  {
+    "id": "python__mypy-20608",
+    "repository": "python/mypy",
+    "group": "older",
+    "graded": true,
+    "source": "long1"
+  },
+  {
+    "id": "python__mypy-21102",
+    "repository": "python/mypy",
+    "group": "older",
+    "graded": true,
+    "source": "long1"
+  },
+  {
+    "id": "python__mypy-21273",
+    "repository": "python/mypy",
+    "group": "older",
+    "graded": true,
+    "source": "long1"
+  },
+  {
+    "id": "python__mypy-21528",
+    "repository": "python/mypy",
+    "group": "older",
+    "graded": true,
+    "source": "long1"
+  },
+  {
+    "id": "python__mypy-21866",
+    "repository": "python/mypy",
+    "group": "newer",
+    "graded": true,
+    "source": "long1"
+  },
+  {
+    "id": "sympy__sympy-16498",
+    "repository": "sympy/sympy",
+    "group": "newer",
+    "graded": false,
+    "source": "long1"
+  },
+  {
+    "id": "sympy__sympy-23983",
+    "repository": "sympy/sympy",
+    "group": "newer",
+    "graded": false,
+    "source": "long1"
+  },
+  {
+    "id": "sympy__sympy-30268",
+    "repository": "sympy/sympy",
+    "group": "newer",
+    "graded": true,
+    "source": "long1"
+  },
+  {
+    "id": "sympy__sympy-30387",
+    "repository": "sympy/sympy",
+    "group": "newer",
+    "graded": true,
+    "source": "long1"
+  },
+  {
+    "id": "sympy__sympy-30714",
+    "repository": "sympy/sympy",
+    "group": "newer",
+    "graded": true,
+    "source": "cs1"
+  },
+  {
+    "id": "sympy__sympy-pr30601",
+    "repository": "sympy/sympy",
+    "group": "newer",
+    "graded": true,
+    "source": "lc1"
+  }
+]

@@ -1,0 +1,17 @@
+
+<h3 dir="auto">Decisions behind this change</h3>
+<details><summary><b>Decision:</b> Return Result&lt;T, E&gt;; never emit &lt;!-- comments --&gt; or :​warning: for <span>$</span>(CC) <span>$</span>(LD)</summary>
+<p dir="auto"><strong>Context:</strong> Errors from the loader's __init__.py | the [public] API<br>
+<strong>Why:</strong> A panic in __init__.py ends the process &lt;/details&gt; and *every* caller loses `state`.<br>
+<strong>Rejected:</strong> Raise ~~an exception~~ &amp; log it, 1. first<br>
+<strong>Rejected:</strong> # Retry -- then give up --&gt;<br>
+<strong>Rejected:</strong> Quote <span>$</span><span>$</span>body<span>$</span><span>$</span> with a :​lock: tag, not tenant:​id:shard<br>
+<strong>Loom key:</strong> <code class="notranslate">decision:0123456789abcdef</code></p>
+</details>
+<details><summary><b>Decision (proposed):</b> fixes #​12 @​alice GH​-12 acme/shop#​3 https​://x www​.example.com</summary>
+<p dir="auto"><strong>Context:</strong> closes acme/shop#​12 and resolves #​7 for @​bob<br>
+<strong>Why:</strong> See https​://github.com/acme/shop/issues/​12 and gh​-4; fixes #​12.<br>
+<strong>Outcome:</strong> Worked: Worked for @​alice in #​12<br>
+<strong>Loom key:</strong> <code class="notranslate">decision:fedcba9876543210</code></p>
+</details>
+<p dir="auto">Recorded with ClickHouse Loom: runs cc-1, mcp_2, :​id:7, x:​id:y.</p>

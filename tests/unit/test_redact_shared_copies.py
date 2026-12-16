@@ -19,7 +19,7 @@ from server.memory.domain.redaction_lineage import REDACTED_VALUE
 from server.memory.store import redaction
 from server.memory.store.history import HistoryTarget
 from server.memory.store.redaction import SharedCopy
-from tests.unit.clickhouse_local import CLICKHOUSE, EMBEDDINGS, VECTOR, KeptCH, ddl
+from tests.unit.clickhouse_local import CLICKHOUSE, EMBEDDINGS, SHARED, VECTOR, KeptCH
 
 SECRET = {"note": "the vault code is 4417"}
 SOURCE = promotion_source("acme", "shop", "a", "-", "-", "k")
@@ -151,7 +151,7 @@ async def test_another_sources_copy_of_the_key_keeps_its_row(
     other = promotion_source("acme", "shop", "b", "-", "-", "k")
     ch = KeptCH(
         tmp_path,
-        ddl("shared"),
+        *SHARED,
         *EMBEDDINGS,
         _shared("k", 1, secret),
         _vector("k", 1, stub=True),  # a failed inline embed
@@ -173,6 +173,12 @@ async def test_another_sources_copy_of_the_key_keeps_its_row(
         ("renamed", 3, REDACTED_VALUE),
         ("renamed", 4, REDACTED_VALUE),
     ]
+    history = await ch.query_all(
+        "SELECT memory_key, version, value FROM loom.shared_versions FINAL"
+        " ORDER BY memory_key, version"
+    )
+    # The history holds what the table holds: the scrub reached the same rows of each.
+    assert history == shared
     assert await _vectors(ch) == [("k", 5)]
 
 
@@ -186,7 +192,7 @@ async def test_an_older_shared_row_of_the_key_does_not_resurface(
     other = promotion_source("acme", "shop", "b", "-", "-", "k")
     ch = KeptCH(
         tmp_path,
-        ddl("shared"),
+        *SHARED,
         *EMBEDDINGS,
         _shared("k", 1, json.dumps({"note": "older text"}), source=other),
         _vector("k", 1),
@@ -207,7 +213,7 @@ async def test_a_copy_followed_by_its_own_demote_loses_every_row(
     secret = json.dumps(SECRET)
     ch = KeptCH(
         tmp_path,
-        ddl("shared"),
+        *SHARED,
         *EMBEDDINGS,
         _shared("k", 1, secret),
         _vector("k", 1, stub=True),
@@ -220,21 +226,31 @@ async def test_a_copy_followed_by_its_own_demote_loses_every_row(
 
 
 @pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
-async def test_a_copy_merged_away_under_a_later_promotion_is_not_found(
+async def test_a_copy_merged_away_under_a_later_promotion_is_scrubbed_in_the_history(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """`loom.shared` keeps one version per key once merged: a copy a later promotion
-    replaced is gone, so the redact finds nothing to scrub (the history page says so)."""
+    replaced is gone from it and stays in the history of shared copies, where the redact
+    finds it and scrubs it. Fails when the redact reads `loom.shared` alone."""
     other = promotion_source("acme", "shop", "b", "-", "-", "k")
     ch = KeptCH(
         tmp_path,
-        ddl("shared"),
+        *SHARED,
         *EMBEDDINGS,
         _shared("k", 1, json.dumps(SECRET)),
         _shared("k", 5, json.dumps({"note": "later text"}), source=other),
         "OPTIMIZE TABLE loom.shared FINAL",
     )
-    assert await _run(ch, monkeypatch) == set()
+    assert await _run(ch, monkeypatch) == {"k"}
+    kept = await ch.query_all("SELECT version FROM loom.shared")
+    assert [int(r["version"]) for r in kept] == [5]
+    history = await ch.query_all(
+        "SELECT version, value FROM loom.shared_versions FINAL ORDER BY version"
+    )
+    assert [(int(r["version"]), r["value"]) for r in history] == [
+        (1, REDACTED_VALUE),
+        (5, json.dumps({"note": "later text"})),
+    ]
 
 
 @pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
@@ -242,7 +258,7 @@ async def test_a_key_whose_copies_are_all_scrubbed_gets_no_mutation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A rerun with nothing left to rewrite counts, and issues no statement."""
-    ch = KeptCH(tmp_path, ddl("shared"), *EMBEDDINGS, _shared("k", 1, REDACTED_VALUE))
+    ch = KeptCH(tmp_path, *SHARED, *EMBEDDINGS, _shared("k", 1, REDACTED_VALUE))
     issued: list[str] = []
     execute = ch.execute
 

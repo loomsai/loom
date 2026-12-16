@@ -200,6 +200,19 @@ def test_a_group_grant_on_a_parent_reaches_its_child(org_state: dict[str, Any]) 
     assert _shared(_user("alice")) == ["col-q3", "col-q3-docs"]
 
 
+def test_a_subjects_grants_alone_reach_a_collection_through_a_group_and_a_parent(
+    org_state: dict[str, Any],
+) -> None:
+    """What an invitation's maker holds: the role `sharing.roles` reads, with no token."""
+    from server.auth.authz import subject_grant_role
+
+    org_state["grants"] = {"group:finance": {"col-q3": 3}}
+    role = asyncio.run(subject_grant_role(ORG, "col-q3-docs", "user:alice"))
+    assert role is Role.ADMIN
+    assert asyncio.run(subject_grant_role(ORG, "col-q3-docs", "user:bob")) is None
+    assert asyncio.run(subject_grant_role(ORG, "col-gone", "user:alice")) is None
+
+
 def test_the_best_role_of_every_principal_wins(org_state: dict[str, Any]) -> None:
     org_state["grants"] = {"group:finance": {"col-q3": 1}, "user:alice": {"col-q3-docs": 2}}
     assert _role(_user("alice"), "col-q3-docs") is Role.WRITER
@@ -527,7 +540,7 @@ def test_an_end_user_gets_no_directory_self_service() -> None:
 def test_an_erasure_rewrite_outranks_a_row_versioned_by_a_faster_clock() -> None:
     from server.erasure.store import steps_principals
 
-    assert steps_principals._NEW_VERSION.startswith("greatest(version + 1,")
+    assert steps_principals.NEW_VERSION.startswith("greatest(version + 1,")
 
 
 # ── principals, erasure and the transports ───────────────────────────────
@@ -635,10 +648,10 @@ def test_a_grant_to_a_principal_in_another_case_is_refused(subject: str) -> None
     """In another case, or after a `/` (the shape of an end user's revocation
     key): no token carries such a subject, so no grant names one."""
     from server.core.errors import ValidationError
-    from server.identity.app.grants import _enforce_principal_target
+    from server.identity.app.grants import enforce_principal_target
 
     with pytest.raises(ValidationError, match="well-formed principal"):
-        _enforce_principal_target("col-hr", subject)
+        enforce_principal_target("col-hr", subject)
 
 
 @pytest.mark.parametrize(
@@ -721,9 +734,7 @@ async def test_an_end_user_token_is_served_only_where_end_users_are(
 
     from server.auth import bearer
 
-    monkeypatch.setattr(
-        bearer, "verify_bearer", AsyncMock(side_effect=lambda _token: _user("alice"))
-    )
+    monkeypatch.setattr(bearer, "verify_bearer", AsyncMock(return_value=_user("alice")))
     with pytest.raises(HTTPException) as refused:
         (await bearer.verify_bearer_header("Bearer eu"))
     assert refused.value.status_code == 403
@@ -738,9 +749,7 @@ async def test_the_op_endpoint_runs_an_end_user_token_as_its_user(
     from server.auth import bearer
     from server.transport import http
 
-    monkeypatch.setattr(
-        bearer, "verify_bearer", AsyncMock(side_effect=lambda _token: _user("alice", "helper"))
-    )
+    monkeypatch.setattr(bearer, "verify_bearer", AsyncMock(return_value=_user("alice", "helper")))
     auth = await http._extract_auth(SimpleNamespace(headers={"Authorization": "Bearer eu"}))  # type: ignore[arg-type]
     assert auth is not None and (auth.subject, auth.agent_principal) == (
         "user:alice",
@@ -1208,11 +1217,11 @@ def test_a_grant_to_everyone_reaches_every_member_of_the_org(org_state: dict[str
 def test_everyone_holds_grants_on_collections_only_and_no_token_is_it() -> None:
     from server.core.errors import ValidationError
     from server.core.principals import is_reserved_subject
-    from server.identity.app.grants import _enforce_principal_target
+    from server.identity.app.grants import enforce_principal_target
 
-    _enforce_principal_target("col-hr", "everyone")
+    enforce_principal_target("col-hr", "everyone")
     with pytest.raises(ValidationError, match="collections only"):
-        _enforce_principal_target("team", "everyone")
+        enforce_principal_target("team", "everyone")
     assert is_reserved_subject("Everyone"), "no token, in any case, is everyone"
 
 
@@ -1316,86 +1325,6 @@ def test_an_end_user_token_carries_a_jti() -> None:
         verify_token(token)
 
 
-def test_an_end_user_issuer_s_keys_come_from_its_jwks(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Until the first fetch of its JWKS lands, its tokens are answered retry
-    (503); a fetched key verifies them."""
-    from cryptography.hazmat.primitives.serialization import load_pem_public_key
-
-    from server.auth import end_user_keys
-    from server.auth.jwt import AuthUnavailable
-    from server.settings import settings
-
-    monkeypatch.setattr(
-        settings,
-        "jwt_end_user_issuers_json",
-        end_user_issuer.issuers_setting(_PUBLIC, keys={}, jwks_url="https://chat.example/jwks"),
-    )
-    end_user_keys.clear()
-    try:
-        with pytest.raises(AuthUnavailable):
-            verify_token(_token())
-        end_user_keys._keys[end_user_issuer.ISSUER] = {
-            end_user_issuer.KID: load_pem_public_key(_PUBLIC.encode())
-        }
-        assert verify_token(_token()).subject == "user:u-1"
-    finally:
-        end_user_keys.clear()
-
-
-def test_an_end_user_issuer_s_jwks_is_fetched_and_a_failed_fetch_keeps_the_last_keys(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import asyncio
-    import base64
-
-    import httpx
-    from cryptography.hazmat.primitives.serialization import load_pem_public_key
-
-    from server.auth import end_user_keys
-    from server.settings import settings
-
-    numbers = load_pem_public_key(_PUBLIC.encode()).public_numbers()  # type: ignore[union-attr]
-
-    def b64(n: int) -> str:
-        return (
-            base64.urlsafe_b64encode(n.to_bytes((n.bit_length() + 7) // 8, "big"))
-            .rstrip(b"=")
-            .decode()
-        )
-
-    jwk = {
-        "kty": "RSA",
-        "kid": end_user_issuer.KID,
-        "use": "sig",
-        "n": b64(numbers.n),
-        "e": b64(numbers.e),
-    }
-    answers = [httpx.Response(200, json={"keys": [jwk]}), httpx.Response(500)]
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert str(request.url) == "https://chat.example/jwks"
-        return answers.pop(0)
-
-    real = httpx.AsyncClient
-    monkeypatch.setattr(
-        httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw)
-    )
-    monkeypatch.setattr(
-        settings,
-        "jwt_end_user_issuers_json",
-        end_user_issuer.issuers_setting(_PUBLIC, keys={}, jwks_url="https://chat.example/jwks"),
-    )
-    end_user_keys.clear()
-    try:
-        asyncio.run(end_user_keys.refresh())
-        assert end_user_keys.key(end_user_issuer.ISSUER, end_user_issuer.KID) is not None
-        asyncio.run(end_user_keys.refresh())
-        assert end_user_keys.key(end_user_issuer.ISSUER, end_user_issuer.KID) is not None
-        assert verify_token(_token()).subject == "user:u-1"
-    finally:
-        end_user_keys.clear()
-
-
 @pytest.mark.parametrize(
     ("end_user", "asked", "read"),
     [(True, None, "this"), (True, "all_mine", "all_mine"), (False, None, "all_mine")],
@@ -1442,96 +1371,6 @@ def test_an_end_user_s_search_reads_its_namespace_unless_it_asks_for_more(
     assert scopes == [read]
 
 
-def test_an_end_user_issuer_s_jwks_is_refetched_every_refresh_period(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from server.auth import end_user_keys
-    from server.settings import settings
-
-    monkeypatch.setattr(settings, "jwt_end_user_jwks_refresh_seconds", 42.0)
-    # Every issuer's keys are at hand, so the loop keeps the full period.
-    monkeypatch.setattr(
-        settings, "jwt_end_user_issuers_json", end_user_issuer.issuers_setting(_PUBLIC)
-    )
-    end_user_keys.clear()
-    slept: list[float] = []
-
-    class _Done(Exception):
-        pass
-
-    async def _sleep(seconds: float) -> None:
-        slept.append(seconds)
-
-    async def _refresh(**_k: Any) -> None:
-        if len(slept) == 2:
-            raise _Done
-
-    monkeypatch.setattr(end_user_keys.asyncio, "sleep", _sleep)
-    monkeypatch.setattr(end_user_keys, "refresh", _refresh)
-
-    async def _run() -> None:
-        with pytest.raises(_Done):
-            await end_user_keys.start_refresh_loop()
-
-    asyncio.run(_run())
-    assert slept == [42.0, 42.0]
-
-
-def test_a_failed_first_jwks_fetch_is_retried_within_seconds(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Until an issuer's first fetch lands its tokens are refused (503), so the
-    loop retries every 2 s, not every refresh period."""
-    from cryptography.hazmat.primitives.serialization import load_pem_public_key
-
-    from server.auth import end_user_keys
-    from server.settings import settings
-
-    monkeypatch.setattr(
-        settings,
-        "jwt_end_user_issuers_json",
-        end_user_issuer.issuers_setting(_PUBLIC, keys={}, jwks_url="https://chat.example/jwks"),
-    )
-    monkeypatch.setattr(settings, "jwt_end_user_jwks_refresh_seconds", 300.0)
-    slept: list[float] = []
-    fetches = 0
-    asked: list[dict[str, Any]] = []
-
-    class _Done(Exception):
-        pass
-
-    async def _sleep(seconds: float) -> None:
-        slept.append(seconds)
-
-    async def _refresh(**_k: Any) -> None:
-        nonlocal fetches
-        asked.append(_k)
-        fetches += 1
-        if fetches == 2:  # the retry lands
-            end_user_keys._keys[end_user_issuer.ISSUER] = {
-                end_user_issuer.KID: load_pem_public_key(_PUBLIC.encode())
-            }
-        if fetches == 3:
-            raise _Done
-
-    monkeypatch.setattr(end_user_keys.asyncio, "sleep", _sleep)
-    monkeypatch.setattr(end_user_keys, "refresh", _refresh)
-    end_user_keys.clear()
-
-    async def _run() -> None:
-        with pytest.raises(_Done):
-            await end_user_keys.start_refresh_loop()
-
-    try:
-        asyncio.run(_run())
-        assert slept == [2.0, 2.0, 300.0]
-        # The fast retries fetch only the issuers still unloaded.
-        assert asked == [{"unloaded_only": True}, {"unloaded_only": True}, {}]
-        assert verify_token(_token()).subject == "user:u-1"
-    finally:
-        end_user_keys.clear()
-
-
 def test_a_user_in_many_groups_reaches_a_grant_of_the_last_one(org_state: dict[str, Any]) -> None:
     """Grant maps are read in batches; every principal's still counts."""
     groups = [f"group:g{i}" for i in range(12)]
@@ -1559,133 +1398,6 @@ def test_one_key_is_never_both_an_end_user_and_a_federated_key() -> None:
         jwt_end_user_issuers_json=end_user_issuer.issuers_setting(_PUBLIC),
         jwt_public_keys_json=json.dumps({"gateway-1": other}),
     )
-
-
-def test_a_fetched_key_that_is_a_federated_one_is_dropped_and_issuers_fetch_side_by_side(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import json
-
-    from cryptography.hazmat.primitives.serialization import load_pem_public_key
-
-    from server.auth import end_user_keys
-    from server.settings import settings
-
-    other_private, other_public = end_user_issuer.new_key()
-    del other_private
-    issuers = json.loads(
-        end_user_issuer.issuers_setting(_PUBLIC, keys={}, jwks_url="https://a.example/jwks")
-    )
-    issuers["second"] = {"orgs": ["zeta"], "jwks_url": "https://b.example/jwks"}
-    monkeypatch.setattr(settings, "jwt_end_user_issuers_json", json.dumps(issuers))
-    monkeypatch.setattr(settings, "jwt_public_keys_json", json.dumps({"gw": other_public}))
-    in_flight = peak = 0
-
-    class _Set:
-        def __init__(self, keys: list[Any]) -> None:
-            self.keys = keys
-
-    class _Key:
-        def __init__(self, kid: str, pem: str) -> None:
-            self.key_id, self.key = kid, load_pem_public_key(pem.encode())
-
-    async def _fetch_json(url: str) -> dict[str, Any]:
-        nonlocal in_flight, peak
-        in_flight += 1
-        peak = max(peak, in_flight)
-        await asyncio.sleep(0.05)
-        in_flight -= 1
-        return {"url": url}
-
-    class _Response:
-        def __init__(self, url: str) -> None:
-            self.url = url
-
-        def raise_for_status(self) -> None:
-            return None
-
-        def json(self) -> dict[str, str]:
-            return {"url": self.url}
-
-    class _Client:
-        def __init__(self, **_k: Any) -> None:
-            pass
-
-        async def __aenter__(self) -> _Client:
-            return self
-
-        async def __aexit__(self, *_a: Any) -> None:
-            return None
-
-        async def get(self, url: str) -> _Response:
-            await _fetch_json(url)
-            return _Response(url)
-
-    def _from_dict(body: dict[str, str]) -> _Set:
-        if "a.example" in body["url"]:
-            return _Set([_Key(end_user_issuer.KID, _PUBLIC), _Key("leaked", other_public)])
-        return _Set([_Key("b-1", _PUBLIC)])
-
-    monkeypatch.setattr(end_user_keys.httpx, "AsyncClient", _Client)
-    monkeypatch.setattr(end_user_keys.jwt.PyJWKSet, "from_dict", staticmethod(_from_dict))
-    end_user_keys.clear()
-    try:
-        asyncio.run(end_user_keys.refresh())
-        assert peak == 2, "the issuers are fetched side by side"
-        assert end_user_keys.key(end_user_issuer.ISSUER, end_user_issuer.KID) is not None
-        assert end_user_keys.key(end_user_issuer.ISSUER, "leaked") is None
-        assert end_user_keys.loaded("second")
-    finally:
-        end_user_keys.clear()
-
-
-def test_an_issuer_that_never_loads_leaves_the_others_on_their_period(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A dead `jwks_url` is retried every 2 s, and every issuer still gets its
-    full fetch each period, so one that rotates keeps working."""
-    import json
-
-    from server.auth import end_user_keys
-    from server.settings import settings
-
-    issuers = json.loads(
-        end_user_issuer.issuers_setting(_PUBLIC, keys={}, jwks_url="https://a.example/jwks")
-    )
-    issuers["dead"] = {"orgs": ["zeta"], "jwks_url": "https://dead.example/jwks"}
-    monkeypatch.setattr(settings, "jwt_end_user_issuers_json", json.dumps(issuers))
-    monkeypatch.setattr(settings, "jwt_end_user_jwks_refresh_seconds", 10.0)
-    clock = [0.0]
-    asked: list[dict[str, Any]] = []
-
-    class _Done(Exception):
-        pass
-
-    async def _sleep(seconds: float) -> None:
-        clock[0] += seconds
-
-    async def _refresh(**kw: Any) -> None:
-        asked.append(kw)
-        end_user_keys._keys[end_user_issuer.ISSUER] = {}  # the live one is loaded
-        if len(asked) == 6:
-            raise _Done
-
-    monkeypatch.setattr(end_user_keys, "_now", lambda: clock[0])
-    monkeypatch.setattr(end_user_keys.asyncio, "sleep", _sleep)
-    monkeypatch.setattr(end_user_keys, "refresh", _refresh)
-    end_user_keys.clear()
-    end_user_keys._keys[end_user_issuer.ISSUER] = {}
-
-    async def _run() -> None:
-        with pytest.raises(_Done):
-            await end_user_keys.start_refresh_loop()
-
-    try:
-        asyncio.run(_run())
-    finally:
-        end_user_keys.clear()
-    fast = {"unloaded_only": True}
-    assert asked == [fast, fast, fast, fast, {}, fast], "a full fetch every 10 s"
 
 
 def test_an_end_user_s_subject_revocation_names_its_org(monkeypatch: pytest.MonkeyPatch) -> None:

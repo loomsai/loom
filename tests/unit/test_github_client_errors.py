@@ -96,7 +96,7 @@ async def test_an_object_endpoint_answering_a_list_is_a_github_error(
     with pytest.raises(github.GitHubError, match="expected a JSON object"):
         await github.pr_head_and_base("o/r", "tok", 7)
     with pytest.raises(github.GitHubError, match="expected a JSON object"):
-        await github.merged_prs_window("o/r", "tok", "2026-01-01")
+        [pr async for pr in github.merged_prs_window("o/r", "tok", "2026-01-01")]
 
 
 @pytest.mark.asyncio

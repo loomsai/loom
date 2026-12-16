@@ -491,6 +491,31 @@ def test_a_synthesizer_sees_the_chunk_and_its_source_not_the_bookkeeping() -> No
         assert key not in text
 
 
+def test_a_node_carries_the_stale_signal_and_the_model_reads_its_state_and_note() -> None:
+    guidance: Any = {"next_step": "recheck_source", "reasons": ["code_recheck_needed"]}
+    stale = dataclasses.replace(
+        _chunk("doc://refunds", 0, "Annual plans refund pro rata."),
+        code_state="changed",
+        stale_note=" (code_state=changed) (the body of refund_amount changed in 4f1c2a9b0d3e)",
+        use_guidance=guidance,
+    )
+    fresh = dataclasses.replace(_chunk("doc://faq", 1, "text"), code_state="fresh")
+    agent = SimpleNamespace(namespace="support", knowledge=_FakeKnowledge([stale, fresh]))
+    first, second = (n.node for n in asyncio.run(LoomRetriever(agent).aretrieve("refunds")))
+    assert first.metadata["code_state"] == "changed"
+    assert first.metadata["stale_note"] == stale.stale_note
+    assert first.metadata["use_guidance"] == guidance
+    for_model = first.get_content(metadata_mode=MetadataMode.LLM)
+    assert "code_state: changed" in for_model and stale.stale_note in for_model
+    assert "recheck_source" not in for_model  # the guidance is for the program
+    embedded = first.get_content(metadata_mode=MetadataMode.EMBED)
+    assert "code_state" not in embedded and "4f1c2a9b0d3e" not in embedded
+    assert "recheck_source" not in embedded
+    # Only what the hit carries: this one has a state and no note or guidance.
+    assert second.metadata["code_state"] == "fresh"
+    assert "stale_note" not in second.metadata and "use_guidance" not in second.metadata
+
+
 def test_a_chunk_without_a_section_sends_no_section_line() -> None:
     hit = dataclasses.replace(_chunk("doc://notes", 0, "Plain text."), section="")
     agent = SimpleNamespace(namespace="support", knowledge=_FakeKnowledge([hit]))

@@ -403,3 +403,26 @@ def test_every_download_is_unsniffable_and_sandboxed(
                 "sandbox; default-src 'none'; frame-ancestors 'none'"
             ]
             assert r.headers["x-frame-options"] == "DENY"
+
+
+def test_a_withheld_copy_answers_as_a_missing_document(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when the download of a copy of a source nobody verified within the bound
+    reads the stored document, or answers anything but the 404 of an address that
+    holds nothing."""
+    from tests.unit.withheld_copies import refuse_reads, withhold
+
+    _serve(monkeypatch, None)
+    missing = client.get(URL)
+    assert missing.status_code == 404
+
+    uri = withhold("acme", "team-alerts")
+    _serve(monkeypatch, _row(source_uri=uri))
+    refuse_reads(monkeypatch, documents_repo, "get_one")
+    r = client.get(
+        "/v1/knowledge.download",
+        params={"org": "acme", "namespace": "team-alerts", "source_uri": uri},
+    )
+    assert (r.status_code, r.json()) == (404, missing.json())
+    assert r.json()["detail"]["code"] == "NOT_FOUND"

@@ -3,7 +3,9 @@
 Each automatic path that retires rows (`status='superseded'`) records them once,
 after the retirement: one hash-only `memory.auto_supersede` audit row per
 `MAX_ENTRIES` rows, naming each row, the row it retired behind and the reason.
-`memory.restore` undoes one. See "Automatic retirements" in
+`memory.restore` undoes one. A row whose standing is above the row that would retire it
+is left live instead: the pair is flagged for review and the refusal recorded
+(`refuse_outranked`). See "Automatic retirements" in
 docs/features/memory/conflicts-and-refusal.md."""
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ from server.memory.api.models_crud import (
     MemoryAutoRetirementsOutput,
 )
 from server.memory.app.projection_errors import ProjectionScope
+from server.memory.domain import standing
 from server.memory.domain.temporal_sql import LIVE_STATUSES
 
 if TYPE_CHECKING:
@@ -35,6 +38,15 @@ SAME_KEY_NEWEST_WINS = "same_key_newest_wins"
 CONFLICT_RESOLVER = "conflict_resolver"
 NEWEST_WINS_CONTRADICTION = "newest_wins_contradiction"
 VALUE_UPDATE = "value_update"
+# Not automatic: a writer's keep in review of a session memory supersedes the rows it was
+# shown the memory replaces (`proposals._retire_replaced`).
+KEPT_IN_REVIEW = "kept_in_review"
+
+# A retirement a path refused: the rows it left live, each flagged for review beside the
+# row that would have retired it.
+REFUSED_EVENT_TYPE = "memory.auto_supersede_refused"
+# Why: the retiring row's standing is below the row's (`server.memory.domain.standing`).
+LOWER_STANDING_SUCCESSOR = "lower_standing_successor"
 
 # The most retired rows one audit row lists; more are split across several rows.
 MAX_ENTRIES = 200  # not a setting: the size of one stored audit row
@@ -56,7 +68,14 @@ _ENTRY_FIELDS = (
     "judge_confidence",
     "judge_model",
     "judge_prompt_version",
+    "applied_policy",
+    "winner_capture_origin",
+    "retired_capture_origin",
 )
+
+
+# What a refused retirement's entry takes from the row left live.
+_KEPT_FIELDS = ("memory_id", "memory_key", "agent", "user_id", "session_id")
 
 
 def retired_entry(row: Mapping[str, Any] | Any, **extra: Any) -> dict[str, str]:
@@ -80,18 +99,28 @@ class RetirementTracker:
 
     Pass `skip`, `written` and `unconfirmed` to `supersede_duplicates` /
     `write_versions_by_ids`. `skip` refuses a row `base` refuses
-    (`server.memory.domain.lock`), a pinned row and a row that is no longer live
-    (`LIVE_STATUSES`); `written` hears the rows whose retirement the re-read confirmed,
-    `unconfirmed` those it could not tell about. `retired(victims)` keeps the victims
-    among both, the second marked `unconfirmed`, so a refused, vanished, overtaken or
-    never-written row is never recorded. `rows` holds the written rows themselves, for
-    a caller with no victim list of its own."""
+    (`server.memory.domain.lock`), a pinned row, a row that is no longer live
+    (`LIVE_STATUSES`) and a row whose standing is above the row it would retire behind
+    (`behind`: victim id -> that row's standing, from `app.standing.behind`; a victim
+    it does not name is judged against the lowest). `written` hears the rows whose
+    retirement the re-read confirmed, `unconfirmed` those it could not tell about.
+    `retired(victims)` keeps the victims among both, the second marked `unconfirmed`,
+    so a refused, vanished, overtaken or never-written row is never recorded. `rows`
+    holds the written rows themselves, for a caller with no victim list of its own;
+    `outranked` the rows left live for their standing, for `refuse_outranked`."""
 
-    def __init__(self, base: Callable[[MemoryRow], bool] | None = None) -> None:
+    def __init__(
+        self,
+        base: Callable[[MemoryRow], bool] | None = None,
+        *,
+        behind: Mapping[str, float] | None = None,
+    ) -> None:
         self._base = base
+        self._behind = behind or {}
         self.ids: set[str] = set()
         self.unconfirmed_ids: set[str] = set()
         self.rows: list[Mapping[str, Any]] = []
+        self.outranked: list[MemoryRow] = []
 
     def skip(self, row: MemoryRow) -> bool:
         # Only a live row moves to `superseded`; any other is already retired (or
@@ -101,7 +130,14 @@ class RetirementTracker:
         # A pin is a write-time invariant: nothing automatic retires a pinned row.
         if row.pinned:
             return True
-        return self._base is not None and self._base(row)
+        if self._base is not None and self._base(row):
+            return True
+        # A lower-standing source does not retire a higher-standing row on its own.
+        successor = self._behind.get(str(row.memory_id), standing.LOWEST)
+        if standing.outranks(standing.of_row(row), successor):
+            self.outranked.append(row)
+            return True
+        return False
 
     def written(self, rows: Iterable[Mapping[str, Any]]) -> None:
         rows = list(rows)
@@ -125,6 +161,93 @@ class RetirementTracker:
             elif mid in self.unconfirmed_ids:
                 out.append({**v, "unconfirmed": True})
         return out
+
+
+def kept_entries(
+    outranked: Iterable[Any], victims: Iterable[Mapping[str, Any]]
+) -> list[dict[str, str]]:
+    """The record entries of the rows a path left live for their standing
+    (`RetirementTracker.outranked`): ids, keys and identity, with the row each would
+    have retired behind (`victims` name it as `superseded_by` / `superseded_by_key`). A
+    row already under review beside that row is left out: nothing changed for it."""
+    behind = {str(v.get("memory_id") or ""): v for v in victims}
+    out: list[dict[str, str]] = []
+    for row in outranked:
+        victim = behind.get(str(row.memory_id), {})
+        successor = str(victim.get("superseded_by") or "")
+        if row.status == "conflicted" and successor in {str(x) for x in row.conflict_with}:
+            continue
+        out.append(
+            kept_entry(
+                row, successor=successor, successor_key=str(victim.get("superseded_by_key") or "")
+            )
+        )
+    return out
+
+
+def kept_entry(
+    row: Mapping[str, Any] | Any, *, successor: str, successor_key: str
+) -> dict[str, str]:
+    """The record entry of one row left live (a dict or a `MemoryRow`): its id, key and
+    identity, and the row that would have retired it. Never the value."""
+    entry = {f: str(standing.field(row, f) or "") for f in _KEPT_FIELDS}
+    entry |= {"successor": successor, "successor_key": successor_key}
+    return {k: v for k, v in entry.items() if v}
+
+
+async def refuse_outranked(
+    *, org: str, namespace: str, kept: Sequence[Mapping[str, str]], path: str
+) -> None:
+    """What a refused retirement leaves (`kept`: `kept_entries`): each row and the row
+    that would have retired it are flagged `conflicted` for review, then recorded
+    (`record_refusals`). Nothing kept writes nothing. Never raises: both rows stay live
+    either way."""
+    from server.memory.app.conflicts import mark_peers_conflicted
+
+    by_successor: dict[str, list[str]] = {}
+    for entry in kept:
+        if entry.get("successor"):
+            by_successor.setdefault(entry["successor"], []).append(entry["memory_id"])
+    for successor, peer_ids in by_successor.items():
+        try:
+            await mark_peers_conflicted(
+                org=org, new_memory_id=successor, peer_ids=peer_ids, namespace=namespace
+            )
+        except Exception as e:  # noqa: BLE001 — the rows stay live; the record still names them
+            log.warning("auto_resolution: flagging a refused retirement failed: %s", e)
+    await record_refusals(org=org, namespace=namespace, kept=kept, path=path)
+
+
+async def record_refusals(
+    *, org: str, namespace: str, kept: Sequence[Mapping[str, str]], path: str
+) -> None:
+    """One hash-only `memory.auto_supersede_refused` audit row per `MAX_ENTRIES` rows a
+    path left live: ids, keys and identity, the row each would have retired behind, the
+    reason (`lower_standing_successor`) and the path that refused (its own retirement
+    reason). Never raises: nothing retired, so no repair is owed the record."""
+    from server.memory.app.provenance import writer_actor
+    from server.observability import audit as _audit
+
+    actor = writer_actor(fallback="process:loom") or "process:loom"
+    for start in range(0, len(kept), MAX_ENTRIES):
+        chunk = [dict(e) for e in kept[start : start + MAX_ENTRIES]]
+        subject = {
+            "reason": LOWER_STANDING_SUCCESSOR,
+            "path": path,
+            "count": len(chunk),
+            "kept": chunk,
+        }
+        try:
+            await _audit.emit(
+                REFUSED_EVENT_TYPE,
+                org=org,
+                namespace=namespace,
+                actor=actor,
+                subject=subject,
+                request_id=_request_id(),
+            )
+        except Exception as e:  # noqa: BLE001 — nothing retired: the record is best effort
+            log.warning("auto_resolution: audit emit failed (non-fatal): %s", e)
 
 
 def _request_id() -> str:

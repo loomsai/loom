@@ -69,8 +69,8 @@ export function saveOnboarding(subject: string, place: string, state: Onboarding
 /**
  * A "new user" for the checklist: the current namespace holds no memories, AND (with
  * auth on) `list_mine` shows only the auto-claimed personal namespace, or nothing at all.
- * With auth off the server serves one namespace and `list_mine` is never read, so an
- * empty namespace is enough. Both inputs are `null` while unknown — a failed or
+ * With auth off every namespace `list_mine` names is the single user's own, and none is
+ * `personal-*`, so an empty namespace is enough. Both inputs are `null` while unknown — a failed or
  * unfinished read never shows a checklist to someone who is not new.
  */
 export function shouldShowGettingStarted(args: {

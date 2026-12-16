@@ -4,7 +4,15 @@ import { Button } from "@clickhouse/click-ui/Button";
 import { Icon } from "@clickhouse/click-ui/Icon";
 import { IconButton } from "../../components/IconButton";
 import { DirectionIcon, directionWord } from "./Direction";
-import { relationLabel, shorten, type Selection, type VisibleTree, type WalkModel, type XNode } from "./model";
+import {
+  edgeSource,
+  relationLabel,
+  shorten,
+  type Selection,
+  type VisibleTree,
+  type WalkModel,
+  type XNode,
+} from "./model";
 
 /**
  * Outline — the walk as a tree a keyboard can read. One row per drawn node in tree order,
@@ -193,6 +201,7 @@ export function Outline({
                 else refs.current.delete(n.entity);
               }}
               role="treeitem"
+              data-entity={n.entity}
               aria-level={n.hop + 1}
               aria-selected={isSelected}
               data-edge-selected={edgeSelected || undefined}
@@ -223,9 +232,7 @@ export function Outline({
                 <div className="flex items-center gap-1 min-w-0">
                   {isSeed ? <span className="text-xs text-text-muted shrink-0">seed</span> : null}
                   <span className={`truncate text-sm text-text ${isSelected ? "font-semibold" : ""}`}>{n.entity}</span>
-                  {pinned.has(n.entity) && (
-                    <Icon name="pin" size="xs" aria-hidden="true" className="shrink-0" color="var(--color-accent)" />
-                  )}
+                  {pinned.has(n.entity) && <Icon name="pin" size="xs" aria-hidden="true" className="shrink-0" />}
                   {hidden > 0 && (
                     <Badge text={`+${hidden}`} state="neutral" size="sm" className="inline-flex shrink-0" />
                   )}
@@ -243,7 +250,7 @@ export function Outline({
                       ) : (
                         relation
                       )}{" "}
-                      with {shorten(parent, 20)}
+                      with {shorten(edgeSource(n) ?? parent, 20)}
                     </span>
                   ) : (
                     <span className="tabular-nums shrink-0">hop {n.hop}</span>
@@ -286,7 +293,7 @@ export function Outline({
               )}
               {parent && (
                 <IconButton
-                  label={`Select the edge: ${relation} with ${parent}`}
+                  label={`Select the edge: ${relation} with ${edgeSource(n) ?? parent}`}
                   onClick={() => onSelect(edgeSelected ? null : { kind: "edge", parent, child: n.entity })}
                   icon="share-network"
                   size="sm"

@@ -8,6 +8,7 @@ import { invalidateSharedCollections } from "../lib/collectionPlaces";
 import { toast } from "../components/Toast";
 import { Modal, ModalFooter } from "../components/ui/Modal";
 import { Alert } from "../components/ui";
+import { ImportedCopiesNote, useImportedCopies } from "./ImportedCopiesNote";
 
 // A Select value for "no parent": Click UI's Select takes no empty value.
 const TOP = "__top__";
@@ -51,6 +52,8 @@ export function MoveCollectionDialog({
   }, [all]);
   const repeated = useMemo(() => repeatedTitles(parents), [parents]);
   const self = collectionTitle(collection);
+  // What the collection's sources imported, read once when the dialog opens.
+  const copies = useImportedCopies(org, collection.namespace, true);
 
   const submit = async () => {
     setBusy(true);
@@ -82,7 +85,13 @@ export function MoveCollectionDialog({
         }}
       >
         <div className="space-y-4">
-          <p className="text-sm text-text-muted">{moveEffect(collection.parent, target, parentOf, shown)}</p>
+          <div>
+            <p className="text-sm text-text-muted">{moveEffect(collection.parent, target, parentOf, shown)}</p>
+            {/* At the top level nobody gains access, so the move opens no imported copy. */}
+            {target && (
+              <ImportedCopiesNote copies={copies} who={`Everyone who reaches ${shown(target)}`} noun="collection" />
+            )}
+          </div>
           <Select id="move-collection-parent" label="Inside" value={parent} onSelect={setParent} showSearch>
             <Select.Item value={TOP}>Top level</Select.Item>
             {parents

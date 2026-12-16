@@ -56,18 +56,18 @@ def latest(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
             version = row["version"]
             state, proof = row["state"], row["host_proof"]
         except (KeyError, TypeError, ValueError):
-            raise cell_control._refused("participant census contains an unreadable row") from None
+            raise cell_control.refused("participant census contains an unreadable row") from None
         if (
             type(version) is not int
             or version <= 0
             or state not in ("running", "drained", "retired")
             or not isinstance(proof, str)
         ):
-            raise cell_control._refused("participant census contains an unreadable row")
+            raise cell_control.refused("participant census contains an unreadable row")
         previous = out.get(identity)
         observed = seen.get((identity, version))
         if observed is not None and observed != (state, proof):
-            raise cell_control._refused(f"participant {identity} has conflicting equal versions")
+            raise cell_control.refused(f"participant {identity} has conflicting equal versions")
         seen[(identity, version)] = (state, proof)
         if previous is None or int(previous["version"]) < version:
             out[identity] = dict(row)
@@ -86,7 +86,7 @@ async def census(ch: Any) -> dict[str, dict[str, Any]]:
     """Synchronize after the durable cutoff; every configured replica must answer."""
     topology = await read_topology(ch)
     if topology.cluster and not topology.entries:
-        raise cell_control._refused("participant census cannot resolve the configured cluster")
+        raise cell_control.refused("participant census cannot resolve the configured cluster")
     if problems := topology.refusals():
         raise Refused(problems)
     names = await cell_catalog.host_names(ch, topology) if topology.multi else {}
@@ -104,10 +104,10 @@ async def census(ch: Any) -> dict[str, dict[str, Any]]:
         {"db": database},
     )
     if not tables or any(len(rows) != 1 for rows in tables.values()):
-        raise cell_control._refused("participant table is missing from a configured replica")
+        raise cell_control.refused("participant table is missing from a configured replica")
     engines = {str(rows[0]["engine"]) for rows in tables.values()}
     if len(engines) != 1 or not next(iter(engines)).endswith("MergeTree"):
-        raise cell_control._refused(
+        raise cell_control.refused(
             "participant replicas have unreadable or different table engines"
         )
     engine = next(iter(engines))
@@ -126,7 +126,7 @@ async def census(ch: Any) -> dict[str, dict[str, Any]]:
         if any(len(value) != 1 for value in rows.values()) or cell_catalog.extra_replicas(
             row for value in rows.values() for row in value
         ):
-            raise cell_control._refused("participant replica set includes an unverified replica")
+            raise cell_control.refused("participant replica set includes an unverified replica")
         budget = cell_sync.Budget(cell_control.TRANSACTION_S)
         await cell_sync._system(
             ch,
@@ -181,12 +181,9 @@ async def replacement(
 ) -> bool:
     reader = CompleteReads(ch)
     live = await instances.read_live(reader, all_deployments=True)
-    reported = await reader.query_all(
-        f"SELECT instance_id, cell, tenancy_mode, fingerprint FROM {instances.CELL_TABLE} "
-        "WHERE has({ids:Array(String)}, instance_id)",
-        {"ids": [str(row["instance_id"]) for row in live]},
+    by_instance = await instances.read_cell_rows(
+        [str(row["instance_id"]) for row in live], run.owner.conn
     )
-    by_instance = {str(row["instance_id"]): row for row in reported}
     for instance in live:
         beat = by_instance.get(str(instance["instance_id"]))
         if not beat or not instance["serving"] or beat["cell"] != run.args.cell:
@@ -242,7 +239,7 @@ async def settle(run: Any, target: dict[str, Any]) -> None:
                 return
             if time.monotonic() >= deadline:
                 blocked = ", ".join(remaining) or "no captured participant remains"
-                raise cell_control._refused(
+                raise cell_control.refused(
                     f"participant turnover incomplete ({blocked}); "
                     f"serving target replacement={live}. "
                     "Directory stays dual and local acceptance stays single. Online finalization "

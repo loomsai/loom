@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import unicodedata
+from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from server.identity.domain.collection_names import SHAPING
+from server.knowledge.api.models_anchors import ClientChannelIn, DocumentRulesOut
+from server.operations.base import MCP_HIDDEN
 
 # Format characters a title keeps: the joiners emoji and some scripts need, the soft
 # hyphen, and the tag characters of subdivision flags. When titles are compared the soft
@@ -101,6 +104,87 @@ class CollectionMoveOutput(BaseModel):
     moved: bool  # False when it already sat there
 
 
+class CollectionBudgetSetInput(BaseModel):
+    """Change only a collection's spend caps and warning destination."""
+
+    org: str
+    namespace: str
+    daily_cost_cap_usd: float | None = Field(
+        default=None,
+        ge=0,
+        le=1_000_000,
+        allow_inf_nan=False,
+        description="Collection cap in USD over the current hour and the 24 before it, at "
+        "most 1,000,000; 0 inherits the server default, omit keeps it, null is refused.",
+    )
+    daily_user_cost_cap_usd: float | None = Field(
+        default=None,
+        ge=0,
+        le=1_000_000,
+        allow_inf_nan=False,
+        description="Named-user cap in USD over the current hour and the 24 before it, at "
+        "most 1,000,000; 0 inherits the server default, omit keeps it, null is refused.",
+    )
+    budget_alert_inbox: str | None = Field(
+        default=None,
+        max_length=128,
+        description="An existing task inbox owned by this collection; "
+        "'' disables warnings, omit keeps it, null is refused.",
+    )
+
+
+class CollectionBudgetSetOutput(BaseModel):
+    namespace: str
+    changed: bool = Field(
+        description="Whether the stored policy differed and a new row was written."
+    )
+    daily_cost_cap_usd: float = Field(
+        description="The stored collection cap; 0 inherits the default."
+    )
+    daily_user_cost_cap_usd: float = Field(
+        description="The stored named-user cap; 0 inherits the default."
+    )
+    budget_alert_inbox: str = Field(description="The stored warning inbox; '' sends no warnings.")
+
+
+class CollectionDocumentRulesSetInput(BaseModel):
+    """Set a collection's rules for its documents: Agent drafts, protected prefixes,
+    automatic anchors and the repository its documents describe. They cover this
+    collection only, not the collections inside it. A person's change only."""
+
+    org: str
+    # A collection (a `col-` name); a namespace takes its rules on `namespace.register`.
+    namespace: str
+    # Agent drafts: `agent_drafts` holds an agent's text edit of a published document here
+    # as a draft a person publishes or rejects, and refuses its other changes to one; `off`
+    # publishes them. None keeps the stored value.
+    document_review: Literal["off", "agent_drafts"] | None = None
+    # The address prefixes under which only a person may change a document, created or
+    # existing ('' covers every document): the whole list, replacing the stored one. None
+    # keeps the stored list.
+    protected_prefixes: list[str] | None = Field(default=None, max_length=20)
+    # Whether names written as code in this collection's documents become anchors
+    # (automatic anchors). None keeps the stored value; a fresh collection has them on.
+    document_auto_anchors: bool | None = None
+    # The repository this collection's documents describe when they name none themselves:
+    # a repository id, `owner/name` or a remote URL the caller reads. '' clears it; None
+    # keeps the stored value.
+    document_repo: str | None = Field(default=None, max_length=256)
+    # The client the person set the rules from, for the audit row.
+    client_channel: ClientChannelIn = Field(default="http", json_schema_extra=MCP_HIDDEN)
+
+
+class CollectionDocumentRulesSetOutput(BaseModel):
+    namespace: str
+    # The collection's rules as stored after the call.
+    rules: DocumentRulesOut
+    # The collections inside this one, at any depth, that the caller reaches and that lack
+    # a rule this call set (a prefix or Agent drafts they do not hold, another automatic
+    # anchors switch or repository), nearest first, then by name, at most 100: the rules
+    # cover this collection only.
+    children_without: list[str]
+
+
 class CollectionListInput(BaseModel):
     """List the collections the caller can read, by name."""
 
@@ -127,6 +211,15 @@ class _CollectionEntry(BaseModel):
         description="Live documents directly in this collection, excluding children; "
         "null unless requested.",
     )
+    in_sessions: bool | None = Field(
+        default=None,
+        description="Whether you took the collection up, so the coding plugins' file hook "
+        "offers its documents; null when the state could not be read, or where the "
+        "knowledge fan-out does not read collections of its kind.",
+    )
+    # The collection's rules for its documents (`collection.document_rules_set`); null
+    # when it holds none, or they could not be read.
+    document_rules: DocumentRulesOut | None = None
 
 
 class CollectionListOutput(BaseModel):
@@ -157,6 +250,8 @@ class CollectionDeleteOutput(BaseModel):
     )
     erasure_status: str = Field(
         default="",
-        description="That erasure's outcome: `completed`, or `failed` while the recovery "
-        "worker retries it.",
+        description="That erasure's outcome: `completed`, `failed` while the recovery "
+        "worker retries it, or `in_progress` while another run of it is still at work or "
+        "when the call stopped it a minute before its write deadline, for the recovery "
+        "worker to resume once its row is stale.",
     )

@@ -4,10 +4,13 @@ parses, and none grants or carries more than Loom needs."""
 from __future__ import annotations
 
 import re
+import shutil
+import subprocess
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
+import yaml
 
 CFG = Path(__file__).resolve().parents[2] / "deploy" / "clickhouse-config"
 
@@ -77,26 +80,93 @@ def test_the_reader_profile_caps_equal_the_caller_shaped_defaults(
     assert float(profile.findtext(f"constraints/{ch_setting}/min") or "nan") == min_
 
 
-SYSTEM_LOGS = ("query_log", "text_log")
+# The logs the file bounds: two that can quote a statement's values, and others that
+# grow while the server runs, which the image also keeps with no TTL.
+SYSTEM_LOGS = (
+    "query_log",
+    "query_views_log",
+    "query_metric_log",
+    "text_log",
+    "trace_log",
+    "part_log",
+    "metric_log",
+    "asynchronous_metric_log",
+    "error_log",
+)
 
 
-def _log_ttls(root: ET.Element) -> dict[str, str | None]:
-    return {log: root.findtext(f"{log}/ttl") for log in SYSTEM_LOGS}
+def _canonical_system_logs(xml: str | None = None) -> str:
+    """The file, or a copy of it, without its comments and layout."""
+    if xml is None:
+        return ET.canonicalize(from_file=CFG / "system_logs.xml", strip_text=True)
+    return ET.canonicalize(xml, strip_text=True)
 
 
-def test_query_and_text_logs_keep_30_days() -> None:
+def test_each_bounded_log_keeps_30_days() -> None:
     """A refused statement's error can quote a metadata value, and erasure reaches
-    neither log, so the bundled server bounds both."""
-    ttls = _log_ttls(ET.parse(CFG / "system_logs.xml").getroot())
+    neither query_log nor text_log; the others grow by the statement, the second or
+    the part.
+    A block turns its log on where it was off, so the file names no other log."""
+    root = ET.parse(CFG / "system_logs.xml").getroot()
+    ttls = {log.tag: log.findtext("ttl") for log in root}
     assert ttls == dict.fromkeys(SYSTEM_LOGS, "event_date + INTERVAL 30 DAY DELETE")
 
 
-def test_the_helm_dev_clickhouse_keeps_the_same_log_retention() -> None:
-    template = CFG.parent / "helm" / "loom" / "templates" / "dev-clickhouse.yaml"
-    text = template.read_text(encoding="utf-8")
-    block = re.search(r"^  system_logs\.xml: \|\n((?:    .*\n)+)", text, re.M)
+def test_the_text_log_keeps_information_and_above() -> None:
+    """At the default trace level nearly every row is Trace or Debug; the server's
+    log file still keeps them."""
+    root = ET.parse(CFG / "system_logs.xml").getroot()
+    assert root.findtext("text_log/level") == "information"
+
+
+def test_the_helm_dev_clickhouse_keeps_the_same_system_logs() -> None:
+    templates = CFG.parent / "helm" / "loom" / "templates"
+    config = (templates / "dev-clickhouse-config.yaml").read_text(encoding="utf-8")
+    pod = (templates / "dev-clickhouse.yaml").read_text(encoding="utf-8")
+    block = re.search(r"^  system_logs\.xml: \|\n((?:    .*\n)+)", config, re.M)
     assert block, "the dev ClickHouse ConfigMap has no system_logs.xml"
-    assert "mountPath: /etc/clickhouse-server/config.d/system_logs.xml" in text
-    assert "subPath: system_logs.xml" in text
-    helm = ET.fromstring(block.group(1))
-    assert _log_ttls(helm) == _log_ttls(ET.parse(CFG / "system_logs.xml").getroot())
+    assert "mountPath: /etc/clickhouse-server/config.d/system_logs.xml" in pod
+    assert "subPath: system_logs.xml" in pod
+    assert _canonical_system_logs(block.group(1)) == _canonical_system_logs()
+
+
+def _dev_clickhouse_checksum(chart: Path) -> str:
+    args = ["helm", "template", "loom", str(chart), "-f", str(chart / "values-kind.yaml")]
+    args += [
+        "--set",
+        "secrets.jwtSecret=" + "x" * 32,
+        "--show-only",
+        "templates/dev-clickhouse.yaml",
+    ]
+    out = subprocess.run(args, capture_output=True, text=True, timeout=60, check=True).stdout
+    (pod,) = [doc for doc in yaml.safe_load_all(out) if doc and doc["kind"] == "StatefulSet"]
+    return str(pod["spec"]["template"]["metadata"]["annotations"]["checksum/config"])
+
+
+@pytest.mark.skipif(not shutil.which("helm"), reason="needs helm")
+def test_the_helm_dev_clickhouse_rolls_when_its_configuration_changes(tmp_path: Path) -> None:
+    """ClickHouse reads its configuration only when it starts, and a subPath mount
+    never sees an update: a change to the ConfigMap's data rolls the pod, and a
+    release that changes nothing in it does not."""
+    chart = tmp_path / "loom"
+    shutil.copytree(CFG.parent / "helm" / "loom", chart)
+    before = _dev_clickhouse_checksum(chart)
+    meta = chart / "Chart.yaml"
+    text = meta.read_text(encoding="utf-8")
+    version = re.sub(r"^(version|appVersion): .*$", r"\1: 0.0.1", text, flags=re.M)
+    meta.write_text(version, encoding="utf-8")
+    assert _dev_clickhouse_checksum(chart) == before
+    config = chart / "templates" / "dev-clickhouse-config.yaml"
+    text = config.read_text(encoding="utf-8")
+    config.write_text(text.replace("INTERVAL 30 DAY", "INTERVAL 31 DAY", 1), encoding="utf-8")
+    assert _dev_clickhouse_checksum(chart) != before
+
+
+def test_the_deployment_guide_shows_the_same_system_logs() -> None:
+    """A self-managed server takes the guide's copy of the file."""
+    guide = CFG.parents[1] / "docs" / "operations" / "deployment.md"
+    _, heading, section = guide.read_text(encoding="utf-8").partition("\n### Log retention\n")
+    assert heading, "the deployment guide has no log retention section"
+    block = re.search(r"^```xml\n(.*?)^```$", section, re.M | re.S)
+    assert block, "the log retention section shows no system_logs.xml"
+    assert _canonical_system_logs(block.group(1)) == _canonical_system_logs()

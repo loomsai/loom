@@ -38,22 +38,21 @@ import dataclasses
 import hashlib
 import json
 import logging
+import math
 import re
 import time
 from collections.abc import Callable, Mapping
 from typing import Any
 from urllib.parse import urlsplit
 
-from server.core import pg, readiness, scim_tokens
+from server.core import org_registry, pg, readiness, scim_tokens
+from server.core.cell_identity import NAME
 from server.core.errors import caller_text
 from server.settings import Settings, settings
 from server.settings.catalog import is_http_url
 
 log = logging.getLogger(__name__)
 
-# A cell's name: compared exactly, unique in the directory, and the middle field
-# of the cell's SCIM tokens, so it holds no `_`.
-NAME = re.compile(r"[a-z0-9-]{1,32}")
 # A credential's SHA-256 as the directory and the router's settings keep it.
 SHA256 = re.compile(r"[0-9a-f]{64}")
 # The largest placement quota: the directory keeps it in a bigint.
@@ -70,6 +69,9 @@ ATTACH_LOCK_KEY = 0x6C6F6F6D_61746368  # "loomatch"
 
 # Orgs that name no tenant: deployment-wide rows and the token defaults.
 ORG_FREE = frozenset({"", "-", "*"})
+
+# Holds an org on this cell: a placement's, and the org directory's sync worker's.
+TENANCY_ADD = "INSERT INTO loom.tenancy (org) VALUES ($1) ON CONFLICT (org) DO NOTHING"
 
 
 def named_org(value: Any) -> str | None:
@@ -105,10 +107,10 @@ DEFAULTS: dict[str, Any] = {
     "scim": False,
     "bearer_issuers": [],
     "configured_orgs": [],
-    "end_user_orgs": [],
     "deployment_id": "",
     "bucket": "",
     "bucket_prefix": "",
+    "org_host_suffix": "",
 }
 
 MODES = ("recording", "enforced")
@@ -183,12 +185,10 @@ def fingerprint(deployment_id: str) -> dict[str, Any]:
     return fingerprint_for(settings, deployment_id, _code_repo_orgs())
 
 
-def fingerprint_for(config: Settings, deployment_id: str, code_orgs: set[str]) -> dict[str, Any]:
-    """The same fingerprint for an explicit, validated configuration."""
-    public = config.public_base_url
-    end_users = config.end_user_issuers()
-    bucket = config.document_s3_bucket
-    configured = {
+def configured_orgs(config: Settings, code_orgs: set[str]) -> set[str]:
+    """The orgs a configuration names: where sign-ins and sign-ups land, and the code and
+    tracker orgs."""
+    return {
         o
         for o in (
             config.oidc_jit_org,
@@ -199,19 +199,34 @@ def fingerprint_for(config: Settings, deployment_id: str, code_orgs: set[str]) -
         )
         if o
     }
+
+
+def configured_orgs_here() -> set[str]:
+    """`configured_orgs` of this process."""
+    return configured_orgs(settings, _code_repo_orgs())
+
+
+def fingerprint_for(config: Settings, deployment_id: str, code_orgs: set[str]) -> dict[str, Any]:
+    """The same fingerprint for an explicit, validated configuration."""
+    public = config.public_base_url
+    bucket = config.document_s3_bucket
+    configured = configured_orgs(config, code_orgs)
     return {
         "public_host": normalise_host(public),
         "oauth_issuer_host": normalise_host(config.oauth_issuer or public),
         "oidc_issuer": config.oidc_issuer.rstrip("/"),
         "oidc_client_id": config.oidc_client_id,
         "scim": bool(config.scim_token.strip()),
-        "bearer_issuers": sorted(config.trusted_issuers() | set(end_users)),
+        # Loom's own and the federated issuers. An end-user token goes by its `org` claim
+        # to the org's cell, so one end-user issuer may serve orgs on every cell.
+        "bearer_issuers": sorted(config.trusted_issuers()),
         "configured_orgs": sorted(configured),
-        "end_user_orgs": sorted({o for spec in end_users.values() for o in spec.orgs}),
         "deployment_id": deployment_id,
         "bucket": bucket,
         # Without a bucket the prefix stores nothing and takes part in no check.
         "bucket_prefix": config.document_s3_prefix if bucket else "",
+        # The router sends this cell its orgs' hosts once it carries the router's suffix.
+        "org_host_suffix": normalise_host(config.org_host_suffix) if config.org_host_suffix else "",
     }
 
 
@@ -275,6 +290,20 @@ _deployment_id = ""
 # first read lands it is gated. Unset in a process that reads nothing (a CLI, the
 # workers child with LOOM_CELL unset), whose unread view is `open`.
 _awaiting_first_read = False
+# One cell-state read at a time: two in flight would land in either order.
+_reading = asyncio.Lock()
+# How often a call refused for want of a registry row may read the cell state early.
+EARLY_READ_EVERY_S = 1.0  # not a setting: bounds the reads unknown orgs can cause
+_early: asyncio.Task[bool] | None = None
+_early_at = -math.inf
+_now = time.monotonic  # the clock of the view, its stale bound and the early read
+_sleep = asyncio.sleep
+
+
+def _reset_for_tests() -> None:
+    global _reading, _early, _early_at
+    _reading = asyncio.Lock()  # a lock is bound to one event loop
+    _early, _early_at = None, -math.inf
 
 
 def discard_inherited_view() -> None:
@@ -321,15 +350,14 @@ def rows_read() -> bool:
 
 def marked() -> bool | None:
     """Whether this process's pooled sessions keep the tenancy marker, as the last read
-    found it (`refresh`); None until a read lands, so under the ClickHouse authority, where
-    nothing is read, always None."""
+    found it (`refresh`); None until a read lands."""
     return _view.marked
 
 
 def reported_mode() -> str:
     """The state a heartbeat reports as its tenancy mode: the state the last read rows make
     (`open`, `recording`, `enforced` or `partial`; a later cell's `recording` reads
-    `enforced`), '' only before a read lands or in a process that never reads them."""
+    `enforced`), '' only before the first read lands."""
     return _view.state() if rows_read() else ""
 
 
@@ -371,7 +399,7 @@ def gate_reason() -> str:
     # Checked on every call, before the verdict kept for this read: time moves on. A
     # failed read trusts the last rows as long as a revocation snapshot is trusted.
     max_age = float(settings.jwt_revocation_max_stale_seconds)
-    if view.read_at is not None and (age := time.monotonic() - view.read_at) > max_age:
+    if view.read_at is not None and (age := _now() - view.read_at) > max_age:
         return (
             f"the cell's rows were last read {age:.0f} s ago, more than "
             "LOOM_JWT_REVOCATION_MAX_STALE_SECONDS" + (f" ({view.error})" if view.error else "")
@@ -477,7 +505,8 @@ def _judge(view: _View) -> str:
     if not (matches(fields, view.current) or matches(fields, view.next)):
         return (
             "this process's configuration matches neither value of its cell's own row "
-            f"(fingerprint {digest(fields)}); see loom doctor"
+            f"(fingerprint {digest(fields)}); stage this configuration, or a new build's "
+            "fingerprint of an unchanged one, with `loom cell update --config`; see loom doctor"
         )
     return ""
 
@@ -487,7 +516,7 @@ def readiness_check() -> readiness.CheckResult:
     return readiness.result(not reason, reason)
 
 
-_READ = (
+READ = (
     "SELECT (SELECT row_to_json(f) FROM (SELECT is_first, cell FROM loom.cell_first) f) AS first, "
     "(SELECT mode FROM loom.tenancy_mode) AS mode, "
     "(SELECT row_to_json(s) FROM (SELECT current_fp, next_fp FROM loom.cell_self) s) AS own, "
@@ -502,7 +531,7 @@ _READ = (
 # `LOOM_CELL` unset (whose role holds column grants only): the state verdict needs no
 # fingerprint, so a `loom.cell_self` value that does not decode fails neither a boot's
 # trigger pass nor a doctor run.
-_STATE = (
+STATE_READ = (
     "SELECT (SELECT is_first FROM loom.cell_first) AS is_first, "
     "(SELECT cell FROM loom.cell_first) AS cell, "
     "(SELECT mode FROM loom.tenancy_mode) AS mode, "
@@ -518,7 +547,7 @@ async def read_state(conn: Any) -> str:
 
 async def read_state_and_first(conn: Any) -> tuple[str, tuple[bool, str] | None]:
     """The state and full immutable first identity from the same statement."""
-    row = await conn.fetchrow(_STATE)
+    row = await conn.fetchrow(STATE_READ)
     first = None if row["is_first"] is None else (bool(row["is_first"]), str(row["cell"]))
     found = state(
         first=first,
@@ -549,33 +578,95 @@ async def read_state_if_present(conn: Any) -> tuple[str, str]:
 
 
 async def refresh() -> bool:
-    """Read the state rows and the session's marker in one statement: on a cell after RESET
-    ALL in the same transaction (`pg.fetchrow_reset`), so the marker read is the startup
-    value of the server connection the read ran on; with LOOM_CELL unset a plain read,
-    where no marker is sent and `marked` reads false. A failed read, or rows that do not
-    decode, keeps the last view and is retried on schedule."""
+    """Read the state rows (`_read_state`), one read at a time, and in a process that holds
+    the org registry apply and acknowledge what it found. A failed read or acknowledgement
+    keeps the last view (cells.md, "The org registry"); the loop retries on schedule."""
+    async with _reading:
+        return await _read_and_apply()
+
+
+async def _read_and_apply() -> bool:
+    """`refresh`'s read, for a caller that holds `_reading`."""
     global _view
+    # The view's time is the read's start, so a read stalled before it lands (process
+    # stopped, loop blocked) is aged by the stall.
+    started = _now()
     try:
-        read = pg.fetchrow_reset if settings.cell else pg.fetchrow
-        _view = _decoded(await read(_READ))
+        row, found = await _read_state()
+        view = _decoded(row, started)
     except Exception as e:  # noqa: BLE001 — a failed read keeps the last rows; the gate holds
         # The reason reaches callers in a 503: only what a caller may see.
         _view = dataclasses.replace(_view, error=caller_text(e))
         log.warning("cell state: read failed, keeping the last rows: %s", e)
         return False
+    if found is not None:
+        org_registry.apply(found)
+        if not await org_registry.acknowledge():
+            _view = dataclasses.replace(_view, error="the org registry read is not acknowledged")
+            return False
+    _view = view
     return True
+
+
+async def _read_state() -> tuple[Any, org_registry.RegistryRead | None]:
+    """`READ`'s row, and what the org registry read found in a process that holds it. On a
+    cell the row is read after RESET ALL, so the marker read is the server connection's
+    startup value; with LOOM_CELL unset no marker is sent and `marked` reads false."""
+    if not settings.cell:
+        return await pg.fetchrow(READ), None
+    if not org_registry.holds():
+        return await pg.fetchrow_reset(READ), None
+    await org_registry.enroll()
+    async with pg.reset_transaction() as conn:
+        return await conn.fetchrow(READ), await org_registry.read(conn)
+
+
+async def read_again() -> bool:
+    """Wait for a cell-state read that starts after this call, shared by every caller
+    waiting for it and at most one per `EARLY_READ_EVERY_S`, and return whether it landed
+    (`refresh`): an org created a moment ago is read before a call naming it is refused.
+    The read waits for connections as background work does, so a caller stops waiting
+    after the window and three connection waits of its own (enrolment, read,
+    acknowledgement) and reads False; the read goes on for the others."""
+    global _early
+    if _early is None:
+        from server.core.background import create_deferred_task
+
+        _early = create_deferred_task(_read_early(), name="cell-early-read")
+        _early.add_done_callback(_early_done)
+    try:
+        async with asyncio.timeout(EARLY_READ_EVERY_S + 3 * pg.acquire_wait_s()):
+            return await asyncio.shield(_early)
+    except TimeoutError:
+        return False
+
+
+async def _read_early() -> bool:
+    global _early, _early_at
+    await _sleep(max(0.0, _early_at + EARLY_READ_EVERY_S - _now()))
+    async with _reading:
+        # The read starts now: every caller until here shares it, a later one waits for
+        # the next.
+        _early, _early_at = None, _now()
+        return await _read_and_apply()
+
+
+def _early_done(task: asyncio.Task[bool]) -> None:
+    global _early
+    if _early is task:  # cancelled before it held the lock
+        _early = None
 
 
 class MalformedRow(ValueError):
     """A cell row whose value is not the shape this build reads."""
 
 
-def _decoded(row: Any) -> _View:
-    """`_READ`'s one row (a SELECT with no FROM always returns one)."""
+def _decoded(row: Any, read_at: float) -> _View:
+    """`READ`'s one row (a SELECT with no FROM always returns one), read at `read_at`."""
     first = json_object(row["first"])
     own = json_object(row["own"])
     return _View(
-        read_at=time.monotonic(),
+        read_at=read_at,
         first=(bool(first["is_first"]), str(first["cell"])) if first else None,
         mode=str(row["mode"] or ""),
         current=json_object(own.get("current_fp")) if own else None,
@@ -608,22 +699,35 @@ def start_refresh_loop() -> asyncio.Task[None]:
     return asyncio.get_running_loop().create_task(_run(), name="loom-cell-refresh")
 
 
+NEEDS_POSTGRES = "LOOM_CELL needs LOOM_STORAGE_AUTHORITY=postgres"
+
+
 def settings_problem() -> str:
     """Why this process must not start with its cell settings ('' when it may). Run in
     the lifespan."""
-    if settings.cell_probe_port and settings.storage_authority != "postgres":
+    if settings.cell_probe_port and not pg.enabled():
         return "LOOM_CELL_PROBE_PORT needs LOOM_STORAGE_AUTHORITY=postgres"
     if settings.cell_probe_port and not settings.auth_actually_required():
         # With auth off the main port answers only its own hosts (DNS rebinding), so the
         # probe route would not answer attach's host check; a cell needs auth anyway.
         return "LOOM_CELL_PROBE_PORT needs authentication on (a cell needs it)"
     name = settings.cell
+    if settings.org_registry_required and not name:
+        return (
+            "LOOM_ORG_REGISTRY_REQUIRED needs the router's org directory: LOOM_CELL set, "
+            "with LOOM_STORAGE_AUTHORITY=postgres (a single-cell router is enough)"
+        )
+    if settings.self_signup_new_org and not name and pg.enabled():
+        return (
+            "LOOM_SELF_SIGNUP_NEW_ORG under LOOM_STORAGE_AUTHORITY=postgres needs the router's "
+            "org directory: LOOM_CELL set (a single-cell router is enough)"
+        )
     if not name:
         return ""
     if not NAME.fullmatch(name):
         return f"LOOM_CELL={name!r} is not 1 to 32 of a-z, 0-9 and '-'"
-    if settings.storage_authority != "postgres":
-        return "LOOM_CELL needs LOOM_STORAGE_AUTHORITY=postgres"
+    if not pg.enabled():
+        return NEEDS_POSTGRES
     if not settings.auth_actually_required() or settings.mcp_auth_mode == "open":
         return "LOOM_CELL needs authentication on every transport (LOOM_MCP_AUTH_MODE not open)"
     if not normalise_host(settings.public_base_url):
@@ -640,6 +744,15 @@ def settings_problem() -> str:
             "LOOM_CELL_ROUTER_URL is not an http(s) URL with a host, a port at most 65535 "
             "and no '?' or '#'"
         )
+    if settings.org_registry_required:
+        from server.core import org_names
+
+        # A required registry admits only orgs with a row, and only names the rule accepts
+        # get one: a pattern no such name can match would admit nobody.
+        for spec in settings.end_user_issuers().values():
+            for pattern in spec.orgs:
+                if pattern.endswith("*") and (reason := org_names.pattern_refusal(pattern)):
+                    return f"LOOM_ORG_REGISTRY_REQUIRED: {reason}"
     return ""
 
 

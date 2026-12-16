@@ -51,9 +51,26 @@ def test_note_is_bounded_and_clears():
     assert current_budget_shape() == ""
 
 
-def test_code_symbol_prices_the_ranked_and_brief_shapes():
+def test_code_symbol_prices_the_ranked_brief_lead_and_group_shapes():
     op = next(o for o in ALL_OPERATIONS if o.name == "code.symbol")
-    assert op.shape_budgets_p99_ms == {"ranked": 3000, "uses_brief": 1500}
+    assert op.shape_budgets_p99_ms == {
+        "group": 3500,
+        "lead": 600,
+        "ranked": 3000,
+        "uses_brief": 1500,
+    }
+
+
+def test_run_active_prices_its_presence_and_intents_reads_as_shapes():
+    # the org-wide read of other namespaces' runs by repository, which a call that asks
+    # for presence adds to the namespaces' read; and the listed runs' intents and
+    # overlaps, which a call with `with_intents` adds, with or without presence
+    op = next(o for o in ALL_OPERATIONS if o.name == "run.active")
+    assert op.shape_budgets_p99_ms == {"presence": 800, "intents": 1500}
+    note_budget_shape("presence")
+    assert declared_budget_ms("run.active", op.budget_p99_ms) == 800
+    note_budget_shape("intents")
+    assert declared_budget_ms("run.active", op.budget_p99_ms) == 1500
 
 
 @pytest.mark.parametrize(
@@ -100,7 +117,12 @@ async def test_catalogue_lists_shape_budgets():
     from server.main import list_operations
 
     rows = {r["name"]: r for r in await list_operations()}
-    assert rows["code.symbol"]["shape_budgets_p99_ms"] == {"ranked": 3000, "uses_brief": 1500}
+    assert rows["code.symbol"]["shape_budgets_p99_ms"] == {
+        "group": 3500,
+        "lead": 600,
+        "ranked": 3000,
+        "uses_brief": 1500,
+    }
     assert rows["memory.search"]["shape_budgets_p99_ms"] == {}
 
 
@@ -135,4 +157,9 @@ def test_capabilities_catalogue_lists_shape_budgets():
     from server.operations.capabilities import capability_snapshot
 
     ops = capability_snapshot()["ops"]
-    assert ops["code.symbol"]["shape_budgets_p99_ms"] == {"ranked": 3000, "uses_brief": 1500}
+    assert ops["code.symbol"]["shape_budgets_p99_ms"] == {
+        "group": 3500,
+        "lead": 600,
+        "ranked": 3000,
+        "uses_brief": 1500,
+    }

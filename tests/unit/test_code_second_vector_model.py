@@ -315,7 +315,13 @@ def test_memo_key_separates_the_arms() -> None:
     from server.code.api.models_search import CodeSearchInput
     from server.code.app import search_memo as memo
 
-    base = dict(embedding_model="m", rerank="", token_budget=3000, recent_dirs=[])
+    base = dict(
+        embedding_model="m",
+        rerank="",
+        token_budget=3000,
+        recent_dirs=[],
+        thresholds=(0.3, 0.2, 0.6),
+    )
     a = memo.key_for(CodeSearchInput(query="q"), **base)
     b = memo.key_for(CodeSearchInput(query="q", vector_model="static:tiny"), **base)
     c = memo.key_for(

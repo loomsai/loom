@@ -22,6 +22,7 @@ import pytest
 import server.tracker.store.source as src
 import server.tracker.store.source.qa_intel as qi
 from server.erasure.store import census as erasure_census
+from server.observability import degradations
 from server.settings import settings
 from server.tracker.api.models import TrackerSimilarInput
 from server.tracker.app import embed_index as ei
@@ -1310,21 +1311,25 @@ async def test_a_catch_up_past_its_budget_answers_from_the_table_and_lands_in_th
     monkeypatch.setattr(tsrc, "tracker_source", lambda org, ns: s)
     monkeypatch.setattr(settings, "tracker_similar_catch_up_budget_ms", 0, raising=False)
     leg["cursors"] = _Cursors({"issue": T0})
+    degradations.begin()
     out = await tsim.handle_tracker_similar(
         TrackerSimilarInput(org=ORG, namespace=NS, issue_number=119601, legs=["vector"])
     )
     assert out.legs["vector"] == "served" and [i["number"] for i in out.items] == [116490]
     assert out.query["fresh_pending"] is True and out.query["fresh_items"] == 0
+    assert degradations.current() == ["tracker: vector_fresh_pending (TimeoutError)"]
     assert len(tsim._BACKGROUND) == 1
     await asyncio.gather(*tsim._BACKGROUND)
     assert not tsim._BACKGROUND and [r["number"] for r in leg["repo"].inserted] == [120001]
     # with the budget: waited for, the fresh row is in the answer
     monkeypatch.setattr(settings, "tracker_similar_catch_up_budget_ms", 5000, raising=False)
     leg["repo"].digests.clear()
+    degradations.begin()
     out = await tsim.handle_tracker_similar(
         TrackerSimilarInput(org=ORG, namespace=NS, issue_number=119601, legs=["vector"])
     )
     assert out.query["fresh_items"] == 1 and "fresh_pending" not in out.query
+    assert degradations.current() == []
     assert {i["number"] for i in out.items} == {116490, 120001}
 
 

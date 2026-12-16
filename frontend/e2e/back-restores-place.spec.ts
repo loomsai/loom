@@ -13,7 +13,12 @@ const ENTITY = "rate limiting";
 /** memory.get, memory.related and facts.related for a memory that names two entities. */
 async function entityApi(page: Page) {
   await page.route("**/v1/memory.get", async (route) => {
-    const body = route.request().postDataJSON() as { memory_key: string };
+    const body = route.request().postDataJSON() as {
+      memory_key: string;
+      agent?: string;
+      user_id?: string;
+      session_id?: string;
+    };
     await route.fulfill({
       status: 200,
       contentType: "application/json",
@@ -29,7 +34,10 @@ async function entityApi(page: Page) {
         created_at: "2026-09-19T00:00:00Z",
         updated_at: "2026-09-19T00:00:00Z",
         status: "active",
-        agent: "alert-bot",
+        // the selected writer, so the inspector finds the row it asked for
+        agent: body.agent ?? "alert-bot",
+        user_id: body.user_id ?? "-",
+        session_id: body.session_id ?? "-",
         entities: [ENTITY, "redis"],
         recall_count: 0,
         last_recalled_at: null,
@@ -163,6 +171,205 @@ for (const width of [1400, 375]) {
       expect(await violations(page)).toEqual([]);
       await page.screenshot({ path: testInfo.outputPath(`drawer-more-${width}.png`) });
     });
+  });
+}
+
+// A search hit of another namespace opens its memory there, and the memory's source
+// conversation opens in Conversations as a new entry that names the thread's namespace while
+// the page keeps its own. Back returns to the drawer; Forward reopens the thread, read in its
+// namespace again. Found by the Memories search, the entry is another page's; found by the
+// header's search on Conversations, it is a move inside one page.
+for (const from of ["Memories", "Conversations"] as const) {
+  test(`Back and Forward reopen a conversation opened from another namespace's memory, found on ${from}`, async ({
+    page,
+  }) => {
+    const OTHER = "shared-notes";
+    const KEY = "notes/deploy-window";
+    const THREAD = "t-42";
+    const TITLE = "Deploy window chat";
+    const writer = { agent: "notes-bot", user_id: "u-1", session_id: "s-1" };
+    const mine = (namespace: string, role: string) => ({
+      namespace,
+      role,
+      status: "active",
+      visibility: "private",
+      kind: "memory",
+      description: "",
+      joined_at: "2026-01-01T00:00:00Z",
+      is_new: false,
+    });
+    await installApi(page, {
+      memoryRows: 3,
+      claims: [NAMESPACE, OTHER],
+      mine: [mine(NAMESPACE, "admin"), mine(OTHER, "writer")],
+    });
+    await page.route("**/v1/memory.search", (route) =>
+      route.fulfill({
+        json: {
+          embedding_model: "e2e",
+          results: [
+            {
+              ...writer,
+              memory_key: KEY,
+              memory_type: "semantic",
+              namespace: OTHER,
+              version_text: "1",
+              content_excerpt: "The deploy window is Tuesday at ten.",
+              distance: 0.3,
+              similarity: 0.72,
+              rank_score: 0.81,
+              confidence: 1,
+            },
+          ],
+        },
+      }),
+    );
+    // The hit's row is read in its own namespace; no row of the page's holds the typed text.
+    await page.route("**/v1/memory.list", (route) => {
+      const body = route.request().postDataJSON() as { namespace?: string; contains?: string };
+      if (body.namespace === OTHER)
+        return route.fulfill({
+          json: {
+            entries: [
+              {
+                ...writer,
+                memory_id: "00000000-0000-0000-0002-000000000000",
+                memory_key: KEY,
+                memory_type: "semantic",
+                confidence: 1,
+                version: 1,
+                version_text: "1",
+                created_at: "2026-09-19T00:00:00Z",
+                expires_at: null,
+                pinned: false,
+                tags: [],
+                namespace: OTHER,
+                org: "acme",
+                verification: "none",
+                verified_by: null,
+                value: "The deploy window is Tuesday at ten.",
+              },
+            ],
+            total: 1,
+            today: 0,
+            truncated: false,
+            namespace_version: "1",
+          },
+        });
+      if (body.contains) return route.fulfill({ json: { entries: [], total: 0, today: 0, truncated: false } });
+      return route.fallback();
+    });
+    const reads: { op: string; namespace: string }[] = [];
+    const read = (op: string, body: { namespace?: string }) => reads.push({ op, namespace: body.namespace ?? "" });
+    await page.route("**/v1/memory.get", (route) => {
+      const body = route.request().postDataJSON() as { namespace?: string; memory_key: string };
+      read("memory.get", body);
+      return route.fulfill({
+        json: {
+          ...writer,
+          found: true,
+          memory_key: body.memory_key,
+          value: "The deploy window is Tuesday at ten.",
+          memory_type: "semantic",
+          confidence: 1,
+          version: 1,
+          pinned: false,
+          tags: [],
+          created_at: "2026-09-19T00:00:00Z",
+          updated_at: "2026-09-19T00:00:00Z",
+          status: "active",
+          entities: [],
+          recall_count: 0,
+          last_recalled_at: null,
+        },
+      });
+    });
+    await page.route("**/v1/memory.provenance", (route) =>
+      route.fulfill({
+        json: {
+          found: true,
+          source_kind: "conversation",
+          thread_exists: true,
+          thread_id: THREAD,
+          thread_title: TITLE,
+          agent: writer.agent,
+          links: [],
+        },
+      }),
+    );
+    await page.route("**/v1/conversation.get", (route) => {
+      read("conversation.get", route.request().postDataJSON() as { namespace?: string });
+      return route.fulfill({
+        json: {
+          found: true,
+          thread_id: THREAD,
+          title: TITLE,
+          agent: writer.agent,
+          msg_count: 1,
+          created_at: null,
+          updated_at: null,
+          messages: [
+            {
+              msg_id: "m1",
+              agent: writer.agent,
+              role: "user",
+              content: "When is the deploy window?",
+              ts: "2026-09-18T09:00:00Z",
+            },
+          ],
+          next_cursor: null,
+        },
+      });
+    });
+
+    if (from === "Memories") {
+      await page.goto("/memories", { waitUntil: "domcontentloaded" });
+      await page.getByRole("textbox", { name: "Search memories" }).fill("deploy window");
+      await page.locator(`main [data-memory-key="${KEY}"]`).getByRole("button", { name: KEY }).click();
+    } else {
+      await page.goto("/conversations", { waitUntil: "domcontentloaded" });
+      await page.getByRole("combobox", { name: "Search Loom" }).fill("deploy window");
+      await page
+        .locator("[data-header-search-panel]")
+        .getByRole("option", { name: new RegExp(KEY) })
+        .click();
+    }
+    const drawer = page.getByRole("dialog", { name: KEY });
+    await expect(drawer.getByText("The deploy window is Tuesday at ten.")).toBeVisible();
+    await drawer.getByRole("button", { name: /Provenance/ }).click();
+    await drawer.getByRole("button", { name: TITLE }).click();
+    const thread = page.getByRole("dialog", { name: TITLE });
+    await expect(thread.getByText("When is the deploy window?")).toBeVisible();
+    await thread.getByRole("link", { name: "Open in Conversations" }).click();
+
+    // The entry names the thread and its namespace; the header still names the page's own
+    // (found by its label: the replay is modal, so the header is out of the accessibility tree).
+    const there = new RegExp(`/conversations\\?namespace=${OTHER}&thread=${THREAD}$`);
+    const picker = page.locator(`header [aria-label="Namespace: ${NAMESPACE}"]`);
+    await expect(page).toHaveURL(there);
+    await expect(thread.getByText("When is the deploy window?")).toBeVisible();
+    await expect(thread.getByText(`namespace ${OTHER}`)).toBeVisible();
+    await expect(picker).toHaveCount(1);
+
+    await page.goBack();
+    await expect(page).toHaveURL(
+      new RegExp(
+        from === "Memories" ? `/memories\\?namespace=${NAMESPACE}&` : `/conversations\\?namespace=${NAMESPACE}$`,
+      ),
+    );
+    await expect(drawer.getByText("The deploy window is Tuesday at ten.")).toBeVisible();
+    await expect(thread).toBeHidden();
+
+    const before = reads.length;
+    await page.goForward();
+    await expect(page).toHaveURL(there);
+    await expect(thread.getByText("When is the deploy window?")).toBeVisible();
+    await expect(thread.getByText(`namespace ${OTHER}`)).toBeVisible();
+    await expect(drawer).toBeHidden();
+    await expect(picker).toHaveCount(1);
+    expect(reads.slice(before)).toEqual([{ op: "conversation.get", namespace: OTHER }]);
+    // Every read of the memory and of its conversation asked the namespace the hit came from.
+    expect(reads.filter((r) => r.namespace !== OTHER)).toEqual([]);
   });
 }
 

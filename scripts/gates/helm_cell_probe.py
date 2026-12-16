@@ -61,7 +61,8 @@ def _probe_service(docs: list[dict[str, Any]]) -> dict[str, Any]:
     services = [
         d
         for d in docs
-        if d["kind"] == "Service" and any(p["name"] == PORT_NAME for p in d["spec"]["ports"])
+        if d["kind"] == "Service"
+        and any(p["name"] == PORT_NAME for p in d["spec"].get("ports", []))
     ]
     assert len(services) == 1, services
     return services[0]
@@ -84,7 +85,7 @@ def _check_enabled(docs: list[dict[str, Any]], port: int, *, workers: bool) -> N
     }
     wanted = {"Deployment/loom"}
     if workers:
-        wanted.add("Deployment/loom-workers")
+        wanted.add("StatefulSet/loom-workers")
     pods = loom_pods(docs)
     assert wanted <= pods.keys()
     selected = {
@@ -106,7 +107,7 @@ def _check_enabled(docs: list[dict[str, Any]], port: int, *, workers: bool) -> N
             else:
                 assert not probe_ports, (name, probe_ports)
                 assert ENDPOINT_LABEL not in pod["metadata"]["labels"], name
-    for suffix in ("extractor", "librechat", "librechat-mongo"):
+    for suffix in ("extractor",):
         for doc in docs:
             if (
                 doc["kind"] in ("Deployment", "StatefulSet")
@@ -128,21 +129,24 @@ def check_probe_is_off_by_default_even_with_other_env_sources(workers: bool) -> 
     assert not any(
         d["kind"] == "Service" and d["metadata"]["name"] == "loom-cell-probe" for d in docs
     )
+    checked = set()
     for name, pod in loom_pods(docs).items():
         assert ENDPOINT_LABEL not in pod["metadata"]["labels"], name
         for container in pod["spec"]["containers"]:
             assert not any(p["name"] == PORT_NAME for p in container.get("ports", []))
-            if name.startswith("Deployment/"):
+            if name.startswith(("Deployment/", "StatefulSet/")):
                 _env(container, "0")
                 assert {"configMapRef": {"name": "operator-settings"}} in container["envFrom"]
+                checked.add(name)
+    assert ("StatefulSet/loom-workers" in checked) == workers, checked
 
 
 def check_probe_selects_every_listener_workload_and_no_hook_or_test_pod(workers: bool) -> None:
     docs = _render(
         *sets(
             *EVERYTHING,
-            "assistant.enabled=true",
-            "assistant.existingSecret=ci",
+            "assistant.nativeEnabled=true",
+            "env.LOOM_ASSISTANT_PROVIDER=fake",
             f"workers.enabled={str(workers).lower()}",
             f"cellProbe.port={ENABLED}",
         )
@@ -165,18 +169,18 @@ def check_probe_changes_no_traffic_route_or_network_policy(
                 d for d in rendered if d["kind"] == kind
             ]
         assert _object(before, "Service", "loom") == _object(rendered, "Service", "loom")
-    for name in ("loom", "loom-workers"):
-        original = _object(before, "Deployment", name)["spec"]["selector"]
+    for kind, name in (("Deployment", "loom"), ("StatefulSet", "loom-workers")):
+        original = _object(before, kind, name)["spec"]["selector"]
         for rendered, enabled in ((before, False), (after, True), (changed, True)):
-            deployment = _object(rendered, "Deployment", name)["spec"]
-            selector = deployment["selector"]
+            workload = _object(rendered, kind, name)["spec"]
+            selector = workload["selector"]
             assert selector == original, (name, selector, original)
             assert ENDPOINT_LABEL not in selector.get("matchLabels", {})
             assert all(
                 expression["key"] != ENDPOINT_LABEL
                 for expression in selector.get("matchExpressions", [])
             )
-            labels = deployment["template"]["metadata"]["labels"]
+            labels = workload["template"]["metadata"]["labels"]
             if enabled:
                 assert labels[ENDPOINT_LABEL] == "true"
             else:
@@ -215,7 +219,7 @@ def check_the_explicit_port_takes_precedence_over_env_from(port: int) -> None:
         "--set-json",
         'envFrom=[{"secretRef":{"name":"operator-settings"}}]',
     )
-    for name in ("Deployment/loom", "Deployment/loom-workers"):
+    for name in ("Deployment/loom", "StatefulSet/loom-workers"):
         container = loom_pods(docs)[name]["spec"]["containers"][0]
         _env(container, str(port))
         assert container["envFrom"] == [
@@ -352,6 +356,7 @@ def main() -> None:
         ("values-kind.yaml",),
         ("values-eks.yaml",),
         ("values-eks.yaml", "values-clickhouse-cloud.yaml"),
+        ("values-eks.yaml", "values-clickhouse-cloud.yaml", "values-cell.yaml"),
     ):
         for policy in (False, True):
             check_probe_changes_no_traffic_route_or_network_policy(overlay, policy)

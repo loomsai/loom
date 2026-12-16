@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from server.code.app.index import tier_health as recorder
+from server.code.app.index.tier_lags import max_age_s
 from server.code.domain.index import tier_health
 from server.observability.problems import HealthState, collect_problems
 from server.settings import settings
@@ -68,19 +69,17 @@ def test_a_tier_failing_for_hours_warns_however_few_passes_ran() -> None:
 TIP, HEAD, SCIP = "c" * 40, "b" * 40, "a" * 40
 
 
-def _state(*, tip: str = TIP) -> dict[str, dict[str, Any]]:
-    """An entry's state with a status snapshot published against `TIP`."""
-    snap = {
-        "clone_head": TIP,
-        "git_head": HEAD,
-        "fast_tier_lag": 7,
-        "compiler_tiers": [{"watermark_key": "scip_commit", "commit": SCIP, "lag": 413}],
-    }
+def _state(*, tip: str = TIP, fetched: datetime | None = None) -> dict[str, dict[str, Any]]:
+    """An entry's state with the lags its ingest pass counted against `TIP`."""
+    from server.code.domain.index.tier_lags import TierLags
+
+    lags = TierLags(TIP, {"git_head": (HEAD, 7), "scip_commit": (SCIP, 413)})
+    at = (fetched or datetime.now(UTC)).replace(tzinfo=None)
     return {
-        "clone_head": {"value": tip, "detail": "main"},
+        "clone_head": {"value": tip, "detail": "main", "updated_at": at},
         "git_head": {"value": HEAD},
         "scip_commit": {"value": SCIP},
-        "status_snapshot": {"value": json.dumps(snap)},
+        "tier_lags": {"value": lags.to_json()},
     }
 
 
@@ -88,19 +87,20 @@ def _state(*, tip: str = TIP) -> dict[str, dict[str, Any]]:
     ("tier", "lag"),
     [("ingest", 7), ("clang", 413), ("clang_full", 413), ("python", -1), ("fetch", -1)],
 )
-def test_the_lag_is_the_one_the_published_status_counts(tier: str, lag: int) -> None:
+def test_the_lag_is_the_one_the_ingest_pass_counted(tier: str, lag: int) -> None:
     assert recorder._published_lag(_state(), tier) == lag
 
 
-def test_a_fetch_since_the_snapshot_keeps_its_lag_as_a_lower_bound() -> None:
-    # the tip moved on (it only advances); the watermark did not: still 413 or more behind
-    assert recorder._published_lag(_state(tip="d" * 40), "clang") == 413
+def test_a_lag_counted_against_another_tip_or_a_stale_fetch_is_unknown() -> None:
+    assert recorder._published_lag(_state(tip="d" * 40), "clang") == -1
+    stale = datetime.now(UTC) - timedelta(seconds=max_age_s() + 60)
+    assert recorder._published_lag(_state(fetched=stale), "clang") == -1
 
 
-def test_a_watermark_moved_since_the_snapshot_gives_no_lag() -> None:
+def test_a_watermark_moved_since_the_count_is_advancing() -> None:
     state = _state()
     state["scip_commit"] = {"value": "e" * 40}
-    assert recorder._published_lag(state, "clang") == -1
+    assert recorder._published_lag(state, "clang") == 0
 
 
 class _Cfg:
@@ -113,10 +113,26 @@ class _Store:
         self.rows, self.states = rows, states
         self.fail = False
 
-    async def state_rows_with_prefix(self, prefix: str) -> list[dict[str, Any]]:
+    async def tier_records(self, prefix: str) -> list[dict[str, Any]]:
+        """What the statement returns: each record that holds a value, with a failing
+        one's value."""
         if self.fail:
             raise RuntimeError("clickhouse down")
-        return [r for r in self.rows if str(r["state_key"]).startswith(prefix)]
+        out = []
+        for r in self.rows:
+            key, value = str(r["state_key"]), str(r["state_value"])
+            if not key.startswith(prefix) or not value:
+                continue
+            failing = value if json.loads(value).get("state") == "failing" else ""
+            out.append(
+                {
+                    "org": r["org"],
+                    "namespace": r["namespace"],
+                    "tier": key[len(prefix) :],
+                    "failing": failing,
+                }
+            )
+        return out
 
     async def all_state_many(self, pairs: list[tuple[str, str]]) -> dict[tuple[str, str], Any]:
         return {p: self.states.get(p, {}) for p in pairs}
@@ -171,6 +187,47 @@ async def test_the_snapshot_holds_the_failing_tiers_with_their_lag_and_keeps_it_
     assert recorder._FAILING == snap
     rows = recorder.problem_rows(T0 + timedelta(hours=2))
     assert rows is not None and rows[0]["severity"] == "error" and rows[0]["kind"] == "credential"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("storage", "off", "reported"),
+    [
+        ("chdb", ["code_scip_py_delta_enabled"], ["clang", "clang_full"]),
+        # The weekly full run alone: `clang` is the delta worker's record, and nothing
+        # that writes it runs.
+        ("chdb", ["code_scip_delta_enabled"], ["clang_full", "python"]),
+        # A web pod with the tiers off still reports what its workers pod records.
+        (
+            "clickhouse",
+            ["code_scip_py_delta_enabled", "code_scip_delta_enabled"],
+            ["clang", "clang_full", "python"],
+        ),
+    ],
+    ids=["lite-python-off", "lite-clang-delta-off", "server"],
+)
+async def test_lite_reports_no_failure_of_a_tier_it_switched_off(
+    monkeypatch: pytest.MonkeyPatch, storage: str, off: list[str], reported: list[str]
+) -> None:
+    monkeypatch.setattr(settings, "storage", storage)
+    for switch in off:
+        monkeypatch.setattr(settings, switch, False)
+    store = _Store(
+        [_row("code-a", tier, _failing(4)) for tier in ("python", "clang", "clang_full")],
+        {("o", "code-a"): _state()},
+    )
+    monkeypatch.setattr("server.code.store.index.CodeRepo", lambda ch=None: store)
+    monkeypatch.setattr("server.code.domain.index.repos.configured_repos", lambda: [_Cfg("code-a")])
+
+    async def restricted_set(org: str) -> frozenset[str]:
+        return frozenset()
+
+    monkeypatch.setattr(
+        "server.identity.app.namespace_classification.restricted_set", restricted_set
+    )
+    monkeypatch.setattr("server.code.app.index.repo_registry.registry_read", lambda: True)
+    await recorder.refresh_failing()
+    assert [f.health.tier for f in recorder._FAILING or ()] == reported
 
 
 def _problem(rows: tuple[dict[str, Any], ...] | None) -> list[Any]:
@@ -732,6 +789,17 @@ def test_a_linked_or_changed_file_reads_refused_with_its_own_fix() -> None:
         health = _failing_with(recorder.error_text(FileRefused(text)))
         assert health.kind == "file_refused", text
         assert health.fix.startswith("The tier refused a file it reads"), text
+
+
+def test_a_held_runs_record_gets_the_fix_of_the_refusal_it_carries() -> None:
+    held = "TierDegraded: svc: delta refused at cccccccccccc; held until its inputs change"
+    for cause, start in (
+        ("svc.json is a symlink or a symlink loop; not read", "The tier refused a file it reads"),
+        ("svc.json is 9 bytes; max 8", "The compiler tier's delta is larger"),
+        ("", "The compiler tier refused a delta and holds its run"),
+    ):
+        text = f"{held}\nFileRefused: /w/scip_go_delta_x/{cause}" if cause else held
+        assert tier_health.fix_for("file_refused", text).startswith(start), cause
 
 
 def test_a_harness_failure_quotes_the_tools_last_line() -> None:

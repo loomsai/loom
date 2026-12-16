@@ -1,0 +1,14 @@
+{
+  "curator_note": {
+    "note": "Archive each published report as a spreadsheet beside its figures."
+  },
+  "reviewer_note": {
+    "note": "Send the finished summary to the finance channel before Monday noon."
+  },
+  "overwrite": {
+    "term": "active account",
+    "aliases": ["active accounts"],
+    "body": "An account with a paid plan, whether or not it signed in during the reporting week.",
+    "source_column": "paid_accounts"
+  }
+}

@@ -80,8 +80,22 @@ def test_only_the_org_level_listings_are_deployment_scoped() -> None:
     # namespace.
     # Collections are listed and made by grant, not by a namespace the call
     # names; a scoped token reaches them no further than its claim.
+    # The deployment's incidents name no namespace; the handler reads the org's
+    # request counts only for a token over every namespace of its org.
+    # A repository group names namespaces only its handlers can authorize: the list
+    # gates each member for its caller, and set and delete need admin on every member.
+    # The code index's agent-use report and its session list may name no namespace (a
+    # group, or every repository): their handlers read only the repositories the caller
+    # reads, and on a group only when the caller reads every member. A session's timeline
+    # names none: its handler reads the session's rows on the repositories the caller reads.
     assert scoped == [
+        "code.agent_sessions",
+        "code.agent_use",
+        "code.repo_group.delete",
+        "code.repo_group.list",
+        "code.repo_group.set",
         "code.repos",
+        "code.session_timeline",
         "collection.create",
         "collection.list",
         "grants.pending_for_me",
@@ -91,6 +105,7 @@ def test_only_the_org_level_listings_are_deployment_scoped() -> None:
         "namespace.browse",
         "namespace.list_mine",
         "ops.capabilities",
+        "ops.incidents",
         "tracker.contract",
         "tracker.source.check",
         "tracker.source.list",

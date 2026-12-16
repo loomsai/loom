@@ -139,6 +139,84 @@ describe("Recall history rows", () => {
   });
 });
 
+// An empty history names its one cause from the server's `empty_reason`, never a guess
+// between two.
+describe("Recall history empty state", () => {
+  const LOG_OFF = "This deployment does not record searches. An operator can turn that on in Deployment settings.";
+  const OWN_ROWS = "No search of yours in this window. An admin of this namespace sees everyone's.";
+  const NOTHING = "Nothing was searched in this window.";
+  const GUESS = /Either nothing has been searched/;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    useStore.setState({
+      authed: true,
+      identity: { org: "dev", namespace: "ns", agent: "loom-ui" },
+      view: "recall",
+    });
+  });
+  afterEach(() => {
+    cleanup();
+    useStore.setState({ identity: null, recallRunFilter: null });
+  });
+
+  it("says the log is off", async () => {
+    listSearchTraceLog.mockResolvedValue({ rows: [], empty_reason: "log_off" });
+    await openHistory();
+    expect(await screen.findByText(LOG_OFF)).toBeInTheDocument();
+    expect(screen.queryByText(GUESS)).toBeNull();
+    expect(screen.queryByText(NOTHING)).toBeNull();
+  });
+
+  it("says a reader sees only their own searches", async () => {
+    listSearchTraceLog.mockResolvedValue({ rows: [], empty_reason: "own_rows_only" });
+    await openHistory();
+    expect(await screen.findByText(OWN_ROWS)).toBeInTheDocument();
+    expect(screen.queryByText(GUESS)).toBeNull();
+    expect(screen.queryByText(NOTHING)).toBeNull();
+  });
+
+  it("says nothing was searched", async () => {
+    listSearchTraceLog.mockResolvedValue({ rows: [], empty_reason: "" });
+    await openHistory();
+    expect(await screen.findByText(NOTHING)).toBeInTheDocument();
+    expect(screen.queryByText(GUESS)).toBeNull();
+  });
+
+  // A server one build behind sends no reason, and a later one may send a code this page
+  // has no words for: both read as nothing searched, never as a failed read.
+  it.each([
+    ["an answer without a reason", { rows: [] }],
+    ["a reason it has no words for", { rows: [], empty_reason: "a_later_reason" }],
+  ])("reads %s as nothing searched", async (_name, answer) => {
+    listSearchTraceLog.mockResolvedValue(answer);
+    await openHistory();
+    expect(await screen.findByText(NOTHING)).toBeInTheDocument();
+    expect(screen.queryByText("Couldn't load recorded searches")).toBeNull();
+  });
+
+  it("under a run keeps the run sentence only when the server names no reason", async () => {
+    const RUN = /the agent tags it with the run/;
+    useStore.setState({ recallRunFilter: "r-1" });
+    listSearchTraceLog.mockResolvedValue({ rows: [], empty_reason: "" });
+    render(<RecallLab />);
+    expect(await screen.findByText(RUN)).toBeInTheDocument();
+    expect(screen.queryByText(NOTHING)).toBeNull();
+
+    // Each change of run reads again.
+    listSearchTraceLog.mockResolvedValue({ rows: [], empty_reason: "log_off" });
+    act(() => useStore.setState({ recallRunFilter: "r-2" }));
+    expect(await screen.findByText(LOG_OFF)).toBeInTheDocument();
+    expect(screen.queryByText(RUN)).toBeNull();
+
+    listSearchTraceLog.mockResolvedValue({ rows: [], empty_reason: "own_rows_only" });
+    act(() => useStore.setState({ recallRunFilter: "r-3" }));
+    expect(await screen.findByText(OWN_ROWS)).toBeInTheDocument();
+    expect(screen.queryByText(RUN)).toBeNull();
+    expect(screen.getByText("No recorded searches under this run")).toBeInTheDocument();
+  });
+});
+
 // A failed read is the list's error state, with its request id and a Retry that reads again.
 describe("Recall history errors", () => {
   beforeEach(() => {

@@ -6,6 +6,8 @@ import asyncio
 from typing import Any
 from unittest.mock import patch
 
+import pytest
+
 from server.settings import settings
 
 ROWS = [
@@ -78,7 +80,7 @@ class _FakeRepo:
         self.calls.append(list(paths))
         return [r for r in ROWS if r["path"] in paths]
 
-    async def types_for_paths(self, org, ns, paths, *, limit=400):
+    async def types_for_paths(self, org, ns, paths, *, limit=400, with_revision=False):
         self.type_calls = getattr(self, "type_calls", []) + [list(paths)]
         return [r for r in TYPE_ROWS if r["path"] in paths]
 
@@ -203,6 +205,71 @@ def test_default_mode_has_no_body_fields(monkeypatch):
     assert "body" not in out.results[0] and out.bodies_returned == 0 and out.tokens_returned == 0
 
 
+@pytest.mark.parametrize("token_budget", [0, 1])
+def test_enclosing_decorator_and_def_share_one_retained_body(monkeypatch, token_budget):
+    from server.code.api.models_navigation import CodeEnclosingInput
+    from server.code.app.symbol import enclosing as h
+
+    monkeypatch.setattr(settings, "code_intel_enabled", True)
+    monkeypatch.setattr(settings, "embedding_model", "fake-ngram-1024")
+    decorator = "@command()\n@option(\n    callback=verify,\n)\n"
+    definition = "def run():\n    return 42\n"
+    lookup = {
+        "kind": "function",
+        "path": "cli.py",
+        "name": "run",
+        "qualified_name": "cli::run",
+        "symbol_id": "run-id",
+        "start_line": 8,
+        "end_line": 9,
+    }
+
+    class Repo(_FakeRepo):
+        async def functions_for_paths(self, *args, **kwargs):
+            return [lookup]
+
+        async def function_chunk_starts(self, org, ns, model, keys, *, revisions=None):
+            assert keys == [("cli.py", "run-id", 8)]
+            return {("cli.py", "run-id", 2): 1, ("cli.py", "run-id", 8): 4}
+
+        async def source_chunks_for_span(self, org, ns, path, start, end, model):
+            assert (path, start, end) == ("cli.py", 4, 9)
+            return [
+                {
+                    "kind": "function",
+                    "start_line": 4,
+                    "end_line": 9,
+                    "content": decorator + definition,
+                }
+            ]
+
+    locations = ["cli.py:9", "cli.py:6", "cli.py:3"]
+    with patch.object(h, "CodeRepo", Repo), patch.object(h, "index_as_of", new=_as_of):
+        result = asyncio.run(
+            h.handle_code_enclosing(
+                CodeEnclosingInput(
+                    org="o",
+                    namespace="n",
+                    locations=locations,
+                    include_body=True,
+                    token_budget=token_budget,
+                )
+            )
+        )
+
+    body_hit, decorator_hit, file_scope = result.results
+    assert body_hit["start_line"] == decorator_hit["start_line"] == 4
+    if token_budget:
+        assert result.bodies_returned == 0 and result.bodies_elided == 1
+        assert decorator_hit["body"] == ""
+        assert decorator_hit["next"] == 'code.enclosing(locations=["cli.py:4"], include_body=true)'
+    else:
+        assert result.bodies_returned == 1 and result.bodies_elided == 0
+        assert body_hit["body"] == decorator_hit["body"] == decorator + definition
+    assert file_scope["symbol"] == ""
+    assert lookup["start_line"] == 8
+
+
 def test_line_in_a_class_body_falls_back_to_the_type(monkeypatch):
     """A member declaration in a header sits in no function; the class whose
     body holds it is the enclosing scope, with kind saying so. The type read
@@ -264,6 +331,7 @@ def _edge(frm, to, frm_name, to_name, tier="scip", conf=1.0, line=1):
         "path": "src/X.cpp",
         "line": line,
         "confidence": conf,
+        "own": 1,  # a callee read marks its rows: this namespace indexes its libraries too
     }
 
 
@@ -333,6 +401,7 @@ class _GraphRepo(_FakeRepo):
         limit=200,
         min_confidence=0.0,
         per_match=None,
+        own_first=False,
     ):
         self.edge_calls.append(
             {
@@ -506,3 +575,15 @@ def test_module_of():
     assert module_of("src/Foo.cpp") == "src"
     assert module_of("base/poco/Foundation/src/x.cpp") == "base/poco"
     assert module_of("Foo.cpp") == ""
+
+
+def test_unlimited_enclosing_keeps_all_distinct_bodies(monkeypatch):
+    monkeypatch.setattr(settings, "code_intel_enabled", True)
+    monkeypatch.setattr(settings, "code_org", "o")
+    monkeypatch.setattr(settings, "code_namespace", "n")
+    out, _fake, fetched = _run_bodies(
+        ["src/Foo.cpp:12", "src/Foo.cpp:22", "src/Other.cpp:3"], budget=0
+    )
+    assert out.bodies_returned == 3 and out.bodies_elided == 0
+    assert all(row["body"] and not row["body_elided"] for row in out.results)
+    assert len(fetched) == 3

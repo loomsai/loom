@@ -48,6 +48,7 @@ def _ctx(inp: MemorySearchInput) -> Any:
 @pytest.fixture
 def aggregate(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     import server.memory.app.retrieval as ms
+    import server.memory.app.search_llm as sllm
 
     calls: list[dict[str, Any]] = []
 
@@ -56,7 +57,11 @@ def aggregate(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
         rows = _matching(kw)
         return {"value": sum(r["value"] for r in rows), "count": len(rows)}
 
+    async def _synonyms(verb: str, **kw: Any) -> list[str]:
+        return ["spent"]
+
     monkeypatch.setattr(ms, "fetch_derived_aggregate", _fetch)
+    monkeypatch.setattr(sllm, "expand_verb_synonyms", _synonyms)
     monkeypatch.setattr(computed, "get_client", lambda: None)
     return calls
 

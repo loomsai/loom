@@ -29,6 +29,7 @@ import logging
 import time
 from typing import Any
 
+from server.core.ttl_cache import MISS, TtlCache
 from server.settings import settings
 
 log = logging.getLogger(__name__)
@@ -38,21 +39,23 @@ log = logging.getLogger(__name__)
 # is not a surprise. Shorter would put a query on the hot path for no real gain;
 # longer starts to feel like the setting is ignored.
 _TTL_S = 60.0
-# Bounded so a hostile or buggy caller cannot grow this without limit. On overflow
-# the whole cache is dropped rather than evicting one entry: a miss costs one query
-# and re-populates, and the alternative is tracking LRU order for a map that is one
-# row per tenant in practice.
-_MAX_ENTRIES = 5000
 
-# (org, namespace) -> (expires_at_monotonic, consent | None)
-_cache: dict[tuple[str, str], tuple[float, bool | None]] = {}
+# (org, namespace) -> consent or None, kept _TTL_S from its read's start
+_cache: TtlCache[tuple[str, str], bool | None] = TtlCache(
+    _TTL_S, name="observability.capture_consent", maxsize=5000
+)
+
+
+# Capture levels, least to most permissive: a read spanning several namespaces
+# captures at the first of these any one of them resolves to.
+LEVELS = ("off", "query", "all")
 
 
 def global_default() -> str:
     """The operator's level for namespaces that have not decided."""
     level = str(settings.langfuse_capture_io_level)
     # Fail closed on an unrecognised or empty value rather than assuming the permissive end.
-    return level if level in ("off", "query", "all") else "off"
+    return level if level in LEVELS else "off"
 
 
 def _level_for(override: bool | None) -> str:
@@ -72,21 +75,22 @@ async def resolve(org: str, namespace: str) -> str:
         return global_default()
 
     key = (org, namespace)
-    now = time.monotonic()
-    hit = _cache.get(key)
-    if hit is not None and hit[0] > now:
-        return _level_for(hit[1])
+    hit = _cache.get(key, MISS)
+    if hit is not MISS:
+        return _level_for(hit)
 
+    started = time.monotonic()
     override = await _load(org, namespace)
-    if len(_cache) >= _MAX_ENTRIES:
-        _cache.clear()
-    _cache[key] = (now + _TTL_S, override)
+    _cache.put(key, override, started=started)
     return _level_for(override)
 
 
-# Least to most permissive: a read spanning several namespaces captures at the
-# first of these any one of them resolves to.
-_BY_RESTRICTION = ("off", "query", "all")
+async def resolve_or_off(org: str, namespace: str) -> str:
+    """`resolve`, failing closed to "off" when consent cannot be read."""
+    try:
+        return await resolve(org, namespace)
+    except Exception:  # noqa: BLE001 — fail closed, not open
+        return "off"
 
 
 async def resolve_most_restrictive(org: str, namespaces: list[str]) -> str:
@@ -102,7 +106,7 @@ async def resolve_most_restrictive(org: str, namespaces: list[str]) -> str:
     if not unique:
         return global_default()
     levels = await asyncio.gather(*(resolve(org, ns) for ns in unique))
-    return min(levels, key=_BY_RESTRICTION.index)
+    return min(levels, key=LEVELS.index)
 
 
 async def narrow_to(org: str, namespaces: list[str]) -> None:
@@ -182,4 +186,12 @@ def status() -> dict[str, Any]:
     return {"cached_namespaces": len(_cache), "global_default": global_default()}
 
 
-__all__ = ["global_default", "invalidate", "resolve", "resolve_most_restrictive", "status"]
+__all__ = [
+    "LEVELS",
+    "global_default",
+    "invalidate",
+    "resolve",
+    "resolve_most_restrictive",
+    "resolve_or_off",
+    "status",
+]

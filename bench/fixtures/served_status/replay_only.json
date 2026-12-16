@@ -1,0 +1,66 @@
+{
+ "org": "",
+ "namespace": "",
+ "questions": [
+  {
+   "query": "which herb terrace at Eldermere harvests purple carrots",
+   "gold_keys": [],
+   "target": "ssf-orp-001"
+  },
+  {
+   "query": "which night oven at Rowanholt proves lemon curd buns",
+   "gold_keys": [],
+   "target": "ssf-orp-002"
+  },
+  {
+   "query": "which clock vault at Garnethollow logs meteor showers",
+   "gold_keys": [],
+   "target": "ssf-orp-003"
+  },
+  {
+   "query": "which children's corner at Elderford photographs wax cylinder recordings",
+   "gold_keys": [],
+   "target": "ssf-orp-004"
+  },
+  {
+   "query": "which mail boat at Pellgate unloads boxed beehives",
+   "gold_keys": [],
+   "target": "ssf-orp-005"
+  },
+  {
+   "query": "which glasshouse at Teaselfen waters ghost orchids",
+   "gold_keys": [],
+   "target": "ssf-orp-006"
+  },
+  {
+   "query": "which bread van at Gorsethorpe decorates cardamom knots",
+   "gold_keys": [],
+   "target": "ssf-orp-007"
+  },
+  {
+   "query": "which plate archive at Thistlehollow logs variable stars",
+   "gold_keys": [],
+   "target": "ssf-pro-001"
+  },
+  {
+   "query": "which bindery at Alderley returns glass lantern slides",
+   "gold_keys": [],
+   "target": "ssf-pro-002"
+  },
+  {
+   "query": "which river taxi at Ospreystead collects bundles of willow rods",
+   "gold_keys": [],
+   "target": "ssf-pro-003"
+  },
+  {
+   "query": "which kitchen plot at Elderthorpe grows purple carrots",
+   "gold_keys": [],
+   "target": "ssf-pro-004"
+  },
+  {
+   "query": "which cake stall at Birchwick decorates walnut scones",
+   "gold_keys": [],
+   "target": "ssf-pro-005"
+  }
+ ]
+}

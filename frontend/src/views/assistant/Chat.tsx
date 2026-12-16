@@ -311,6 +311,7 @@ export function AssistantChat({
                             askAgain={canAskWithSources ? () => askAgain(t, true) : undefined}
                             numbers={numbers}
                             idPrefix={rowPrefix}
+                            namespace={namespace}
                           />
                         )}
                         {t.state === "stopped" && <p className="text-xs text-text-muted mt-1">Stopped.</p>}

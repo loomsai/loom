@@ -9,6 +9,7 @@ import json
 import pytest
 
 from server.memory.app import pending_evidence as P
+from server.observability import degradations
 
 
 def _batch(
@@ -52,8 +53,16 @@ def test_rank_picks_the_turns_that_share_words_with_the_question() -> None:
         t.score >= 1 for t in P.rank_pending_turns("cache", batches)
     )
     assert P.rank_pending_turns("", batches) == []
-    # malformed payloads are skipped, not raised
-    assert P.rank_pending_turns("cache cap", [{"queue_id": "x", "payload": "{not json"}]) == []
+    # a malformed payload is skipped, not raised, and named
+    with degradations.unit():
+        assert P.rank_pending_turns("cache cap", [{"queue_id": "x", "payload": "{not json"}]) == []
+        assert degradations.current() == ["memory.ask: pending_batch_dropped (JSONDecodeError)"]
+    for payload in ('{"messages": "hi"}', "[1]"):
+        with degradations.unit():
+            assert P.rank_pending_turns("cache cap", [{"queue_id": "x", "payload": payload}]) == []
+            assert degradations.current() == [
+                "memory.ask: pending_batch_dropped (messages is not a list)"
+            ]
 
 
 def test_hits_carry_key_source_session_and_label() -> None:

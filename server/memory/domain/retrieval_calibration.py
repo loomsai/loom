@@ -44,11 +44,6 @@ def calibrate_retrieval(
     # `abstain`. 0.35 is the memory plane's cut-off; the code plane passes
     # its own setting.
     confidence_abstain_below: float = 0.35,
-    # The confidences from which the risk reads "medium" and "low". These are
-    # the memory plane's; the code plane passes its own, because code
-    # embeddings score lower cosines for an equally right hit.
-    medium_risk_from: float = 0.55,
-    low_risk_from: float = 0.75,
 ) -> RetrievalCalibration:
     """Return calibrated confidence and risk label for a search result set."""
 
@@ -92,9 +87,9 @@ def calibrate_retrieval(
     confidence = max(0.0, min(score, 1.0))
     if top_similarity < abstain_threshold or confidence < confidence_abstain_below:
         risk = "abstain"
-    elif confidence < medium_risk_from:
+    elif confidence < 0.55:
         risk = "high"
-    elif confidence < low_risk_from:
+    elif confidence < 0.75:
         risk = "medium"
     else:
         risk = "low"
@@ -241,6 +236,7 @@ def finalize_abstain(
     abstain_threshold: float,
     no_match_reason: str = "nothing matched the query above the noise floor",
     grounding_reason: str | None = None,
+    low_confidence_reason: str = "calibrated retrieval confidence is too low",
 ) -> tuple[bool, str, str]:
     """Shared abstain envelope for any retrieval plane.
 
@@ -259,6 +255,9 @@ def finalize_abstain(
     on-topic same-domain neighbour that names none of the identifiers the query
     asked about. It ranks below the empty/weak-hit gates (those already abstain
     for a stronger reason) and above the calibrator's verdict.
+
+    `low_confidence_reason` names the score the calibrator's verdict was taken on, for
+    a plane that reports another number as its confidence.
     """
     if top_similarity is None:
         return (True, "no_match", no_match_reason)
@@ -276,7 +275,7 @@ def finalize_abstain(
         return (
             True,
             "low_calibrated_confidence",
-            "calibrated retrieval confidence is too low for a grounded answer: "
+            f"{low_confidence_reason} for a grounded answer: "
             + str(getattr(calibration, "explanation", "")),
         )
     return False, "", ""

@@ -6,11 +6,12 @@ no port, no serving lifespan, only what the workers use (`server/worker_main.py`
 the child's composition root).
 
 The parent writes the lease's deadline (on the host's monotonic clock, which
-both processes share) down a pipe every second; the deadline stops moving
-once the lease is no longer fresh. The child's passes stop at that deadline,
-as they would in the parent, and the child is gone by the deadline plus the
-drain time (T/6): it exits by itself then, the parent kills it then, and the
-kernel kills it when the parent dies. The pipe closing stops it too.
+both processes share) and its term's token (`-` for none) down a pipe every
+second; the deadline stops moving once the lease is no longer fresh. The
+child's passes stop at that deadline, as they would in the parent, and the
+child is gone by the deadline plus the drain time (T/6): it exits by itself
+then, the parent kills it then, and the kernel kills it when the parent dies.
+The pipe closing stops it too.
 
 The child's event loop writes a beat down a second pipe every second; a child
 whose beats stopped (a hung loop) is not `task_alive` in /v1/health.
@@ -30,6 +31,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 
+from server.core.election_fence import Term
 from server.core.errors import error_kind
 from server.settings import settings
 from server.workers import leader
@@ -94,7 +96,12 @@ class ChildWorkers:
         kill_at = min(self._deadline + drain_timeout_s, time.monotonic() + STOP_TIMEOUT_S)
         if self._watch is not None:
             self._watch.cancel()
-            await asyncio.gather(self._watch, return_exceptions=True)
+            try:
+                await asyncio.gather(self._watch, return_exceptions=True)
+            except asyncio.CancelledError:
+                # Cancellation can arrive before _reap owns the child's cleanup.
+                self._kill_and_close(self._proc)
+                raise
         await self._reap(kill_at)
 
     def status(self) -> list[dict[str, object]]:
@@ -238,13 +245,16 @@ class ChildWorkers:
             log.warning("reaped workers child retirement remains unproved")
 
     def _send_deadline(self) -> None:
-        """Send the lease deadline; it moves only while the lease is fresh."""
+        """Send the lease deadline, which moves only while the lease is fresh, and the
+        held term's token."""
         if self._lease.fresh():
             self._deadline = time.monotonic() + self._lease.remaining_s()
         if self._write_fd is None:
             return
+        token = self._lease.token
+        line = f"{self._deadline!r} {'-' if token is None else token}\n"
         with contextlib.suppress(BlockingIOError, BrokenPipeError, OSError):
-            os.write(self._write_fd, f"{self._deadline!r}\n".encode())
+            os.write(self._write_fd, line.encode())
 
     def _read_beats(self) -> None:
         assert self._alive_fd is not None
@@ -297,12 +307,18 @@ class ChildWorkers:
                 await proc.wait()
                 await self._retire_child(proc, kill_at)
         finally:
-            if proc is not None and proc.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    proc.kill()  # a cancelled stop
-            if proc is not None:
-                self.last_exit = proc.returncode
-            self._close_pipe()
+            self._kill_and_close(proc)
+
+    def _kill_and_close(self, proc: asyncio.subprocess.Process | None) -> None:
+        """SIGKILL the child if it still runs (a cancelled stop), without waiting;
+        record the exit code it has so far (None right after the kill) and close
+        its pipes."""
+        if proc is not None and proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+        if proc is not None:
+            self.last_exit = proc.returncode
+        self._close_pipe()
 
 
 def child_argv(lease_fd: int, alive_fd: int) -> list[str]:
@@ -323,6 +339,17 @@ def child_env(parent: Mapping[str, str]) -> dict[str, str]:
     env = dict(parent)
     env["LOOM_BACKGROUND_WORKERS"] = "on"
     env["LOOM_WORKERS_PROCESS"] = "inline"
+    # The child's own Postgres sizes, which a cell's connection budget counts apart.
+    for name, size in (
+        ("LOOM_PG_POOL_MAX_SIZE", settings.workers_child_pg_pool_max_size),
+        ("LOOM_PG_DEDICATED_MAX_SESSIONS", settings.workers_child_pg_dedicated_max_sessions),
+        (
+            "LOOM_PG_DEDICATED_LONG_MAX_SESSIONS",
+            settings.workers_child_pg_dedicated_long_max_sessions,
+        ),
+    ):
+        if size:
+            env[name] = str(size)
     return env
 
 
@@ -351,8 +378,10 @@ def current_runner() -> WorkerSupervisor | ChildWorkers:
 
 class ChildLease:
     """The child's view of the parent's lease: `fresh()` until the deadline
-    the parent last sent. `held` is False: the leader's duties (tracker rows,
-    retention, the published config) stay with the parent."""
+    the parent last sent, and `token`, the term's the parent last sent (None
+    before its first line, and while the parent holds none). `held` is False:
+    the leader's duties (tracker rows, retention, the published config) stay
+    with the parent."""
 
     def __init__(self) -> None:
         self.held = False
@@ -360,6 +389,7 @@ class ChildLease:
         self.given_up = ""
         self.reason = f"workers child of pid {os.getppid()}"
         self.deadline = time.monotonic()
+        self.token: int | None = None
 
     def remaining_s(self) -> float:
         return self.deadline - time.monotonic()
@@ -367,14 +397,21 @@ class ChildLease:
     def fresh(self) -> bool:
         return self.remaining_s() > 0
 
+    def term(self) -> Term:
+        """The parent's term as its last line gave it, fenced: a child runs only under an
+        `auto` holder, and a new term stops it first, so it sees one token."""
+        return Term(self.token)
+
 
 def read_deadlines(fd: int, lease: ChildLease, on_eof: Callable[[], None]) -> None:
-    """Thread: keep `lease.deadline` at the last value the parent wrote. EOF
-    means the parent exited: the lease is stale and the child stops."""
+    """Thread: keep `lease.deadline` and `lease.token` at the last line the parent
+    wrote. EOF means the parent exited: the lease is stale and the child stops."""
     with os.fdopen(fd, "rb") as pipe:
         for line in pipe:
             with contextlib.suppress(ValueError):
-                lease.deadline = float(line)
+                deadline, _, token = line.decode().partition(" ")
+                lease.deadline = float(deadline)
+                lease.token = None if token.strip() in ("", "-") else int(token)
     lease.deadline = min(lease.deadline, time.monotonic())
     on_eof()
 

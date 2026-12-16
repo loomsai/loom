@@ -5,13 +5,14 @@ import { Button } from "@clickhouse/click-ui/Button";
 import { Icon, type IconName } from "@clickhouse/click-ui/Icon";
 import { Popover } from "@clickhouse/click-ui/Popover";
 import { SearchField } from "@clickhouse/click-ui/SearchField";
+import { SuggestedUse } from "./DisputeChip";
 import {
   listMemories,
   browseNamespaces,
   listKnowledge,
   listProfile,
   searchMemory,
-  setSavedNamespace,
+  type Identity,
   type MemoryListEntry,
   type MyNamespaceEntry,
   type BrowseEntry,
@@ -19,15 +20,18 @@ import {
   type ProfileEntry,
   type SearchHit,
 } from "../api";
-import { isCollectionName } from "../lib/namespace";
+import { isCollectionName, withReached } from "../lib/namespace";
+import { namesWriter, resolveSearchWriter, rowIdOf, type SearchWriter } from "../lib/memoriesSearch";
 import { sharedMine } from "../lib/sharedReads";
-import { useStore } from "../lib/state";
+import { savePick, useStore } from "../lib/state";
 import { useAbortableEffect } from "../lib/hooks";
 import { displayAgent, sentenceCase } from "../lib/format";
 import { Loading, TagList } from "./ui";
 import { toast, toastError } from "./Toast";
 import { openAssistantSoon, useDock } from "../lib/assistantDock";
 import { readsAsQuestion } from "../lib/readsAsQuestion";
+import { humanizeError } from "../lib/errorWords";
+import { ApiError } from "../lib/errors";
 import { ASK_PLACEHOLDER, SEARCH_PLACEHOLDER, offersAsk } from "../lib/searchAsk";
 import { MAX_MESSAGE_CHARS, pageContext, withContext } from "../views/assistant/pageContext";
 
@@ -41,6 +45,11 @@ const SearchAnswer = lazy(() => loadSearchAnswer().then((m) => ({ default: m.Sea
 const MEMORY_TOP_K = 8;
 const MEMORY_DEBOUNCE_MS = 200;
 const MEMORY_MIN_CHARS = 2;
+// The refusal names request fields the header has no control for; the Memories list's agent
+// filter is the narrowing an operator can make here.
+const SCOPE_TOO_LARGE_LINE = "This namespace is too large to search whole; filter the Memories list by agent.";
+
+type HeaderHit = SearchHit & { inspectWriter?: SearchWriter };
 
 interface NsRow {
   namespace: string;
@@ -96,11 +105,30 @@ export function HeaderSearch({
   // Three newest rows for the empty-state "Recent memories" group; the
   // memory group itself comes from memory.search below.
   const [recent, setRecent] = useState<MemoryListEntry[]>([]);
-  const [hits, setHits] = useState<SearchHit[]>([]);
+  const [hits, setHits] = useState<HeaderHit[]>([]);
   const [searching, setSearching] = useState(false);
+  // The line saying why the memory search failed, shown in place of its hits; a new query
+  // clears it.
+  const [memoryError, setMemoryError] = useState<string | null>(null);
   const [docs, setDocs] = useState<KnowledgeEntry[]>([]);
   const [profileSections, setProfileSections] = useState<ProfileEntry[]>([]);
-  const [nsRows, setNsRows] = useState<NsRow[]>([]);
+  // A row opens under the header's namespace, so the rows read in another are not this
+  // one's to open: they go during render, before a click could open the old namespace's
+  // key, document or profile section under the new one.
+  const namespaceKey = identity ? `${identity.org}/${identity.namespace}` : "";
+  const [rowsFor, setRowsFor] = useState(namespaceKey);
+  if (rowsFor !== namespaceKey) {
+    setRowsFor(namespaceKey);
+    setRecent([]);
+    setHits([]);
+    setDocs([]);
+    setProfileSections([]);
+  }
+  const [nsLists, setNsLists] = useState<{ mine: MyNamespaceEntry[]; browse: BrowseEntry[] }>({
+    mine: [],
+    browse: [],
+  });
+  const reached = useStore((s) => s.reachedNamespaces);
   // Once asked, the card leads the popover, above the listbox (a listbox holds options
   // alone), and the results stay under it; other text is another question.
   const [asked, setAsked] = useState<CardAsk | null>(null);
@@ -114,10 +142,17 @@ export function HeaderSearch({
   // (palette closed mid-flight) clears its stamp so the next open retries.
   const catalogFor = useRef<string | null>(null);
   const nsFor = useRef<string | null>(null);
+  // The rows went with the namespace they were read in, so the next open reads again: a
+  // switch away and back with the palette closed leaves no stamp for rows that are gone.
+  useEffect(() => {
+    catalogFor.current = null;
+  }, [namespaceKey]);
 
   useAbortableEffect(
     (signal, live) => {
       if (!open || !identity) return;
+      // No namespace picked: no documents, profile or memories to list (each op requires one).
+      if (!identity.namespace) return;
       const key = `${identity.org}/${identity.namespace}`;
       if (catalogFor.current === key) return;
       catalogFor.current = key;
@@ -161,40 +196,45 @@ export function HeaderSearch({
       Promise.all([
         sharedMine(identity.org).catch(() => [] as MyNamespaceEntry[]),
         browseNamespaces(identity.org, { limit: 100, signal }).catch(() => [] as BrowseEntry[]),
-      ]).then(([mineIn, browseIn]) => {
+      ]).then(([listed, browse]) => {
         if (!live()) {
           if (nsFor.current === key) nsFor.current = null;
           return;
         }
-        let mine = mineIn;
-        let browse = browseIn;
-        // Repositories (kind = code) are not memory identities: they live in
-        // the Repositories section and never appear as a namespace to switch
-        // into or join from here. Nor does a collection: the Library opens it.
-        mine = mine.filter((m) => m.kind !== "code" && !isCollectionName(m.namespace));
-        browse = browse.filter((b) => b.kind !== "code"); // the server lists no collection here
-        const mineSet = new Set(mine.map((m) => m.namespace));
-        const all: NsRow[] = mine.map((m) => ({
-          namespace: m.namespace,
-          visibility: m.visibility || "private",
-          description: m.description || "",
-          joined: true,
-        }));
-        for (const b of browse) {
-          if (mineSet.has(b.namespace)) continue;
-          all.push({
-            namespace: b.namespace,
-            visibility: "public",
-            description: b.description || "",
-            member_count: b.member_count,
-            joined: false,
-          });
-        }
-        setNsRows(all);
+        setNsLists({ mine: listed, browse });
       });
     },
     [open, identity?.org],
   );
+
+  // Merged at render, so a reached namespace leaves Jump to once whoami loses platform_admin.
+  const nsRows = useMemo(() => {
+    // Repositories (kind = code) are not memory identities: they live in
+    // the Repositories section and never appear as a namespace to switch
+    // into or join from here. Nor does a collection: the Library opens it.
+    const joined = withReached(nsLists.mine, reached).filter(
+      (m) => m.kind !== "code" && !isCollectionName(m.namespace),
+    );
+    const browse = nsLists.browse.filter((b) => b.kind !== "code"); // the server lists no collection here
+    const joinedSet = new Set(joined.map((m) => m.namespace));
+    const all: NsRow[] = joined.map((m) => ({
+      namespace: m.namespace,
+      visibility: m.visibility || "private",
+      description: m.description || "",
+      joined: true,
+    }));
+    for (const b of browse) {
+      if (joinedSet.has(b.namespace)) continue;
+      all.push({
+        namespace: b.namespace,
+        visibility: "public",
+        description: b.description || "",
+        member_count: b.member_count,
+        joined: false,
+      });
+    }
+    return all;
+  }, [nsLists, reached]);
 
   useEffect(() => {
     if (!autoFocus) return;
@@ -276,7 +316,8 @@ export function HeaderSearch({
   const memoryTags = parsed.tags.join("\u0000");
   useAbortableEffect(
     (signal, live) => {
-      if (!identity || memoryQuery.length < MEMORY_MIN_CHARS) {
+      setMemoryError(null);
+      if (!identity?.namespace || memoryQuery.length < MEMORY_MIN_CHARS) {
         setHits([]);
         setSearching(false);
         return;
@@ -286,11 +327,34 @@ export function HeaderSearch({
       window.setTimeout(() => {
         if (!live()) return;
         searchMemory(identity, memoryQuery, { top_k: MEMORY_TOP_K, tags, signal })
-          .then((r) => {
-            if (live()) setHits(r.results || []);
+          .then(async (r) => {
+            if (!live()) return;
+            const results = r.results || [];
+            setHits(
+              results.map((hit) => ({
+                ...hit,
+                inspectWriter: namesWriter(hit) && !hit.memory_key.startsWith("chunk:") ? hit : undefined,
+              })),
+            );
+            setSearching(false);
+            await Promise.all(
+              results.map(async (hit, index) => {
+                if (namesWriter(hit)) return;
+                const writer = await resolveSearchWriter(identity, hit, signal);
+                if (live() && writer) {
+                  setHits((shown) => shown.map((row, i) => (i === index ? { ...row, inspectWriter: writer } : row)));
+                }
+              }),
+            );
           })
-          .catch(() => {
-            if (live()) setHits([]);
+          .catch((e) => {
+            if (!live()) return;
+            setHits([]);
+            setMemoryError(
+              e instanceof ApiError && e.code === "SCOPE_TOO_LARGE"
+                ? SCOPE_TOO_LARGE_LINE
+                : `Memory search failed: ${humanizeError(e, { bare: true, read: true })}`,
+            );
           })
           .finally(() => {
             if (live()) setSearching(false);
@@ -330,20 +394,46 @@ export function HeaderSearch({
 
   // A namespace switch keeps the page: the view re-reads under the new namespace, and the
   // toast says what changed (a switch never also moves the person to another view). The
-  // switch itself drops the URL keys that name an object of the namespace left.
+  // switch itself drops the URL keys that name an object of the namespace left. The toast
+  // follows the identity this search asked for becoming the store's, not the request: a
+  // page that holds unsent work asks first, and may keep its namespace. Another control's
+  // switch to the same namespace sets an identity of its own, which is not said here.
+  const switchingTo = useRef<Identity | null>(null);
+  useEffect(() => {
+    if (identity && switchingTo.current === identity) toast(`Switched to ${identity.namespace}`, "info");
+    switchingTo.current = null;
+  }, [identity]);
   const switchNs = (ns: string) => {
     if (!identity) return;
-    setIdentity({ ...identity, namespace: ns });
-    setSavedNamespace(ns);
-    toast(`Switched to ${ns}`, "info");
+    const next = { ...identity, namespace: ns };
+    switchingTo.current = next;
+    setIdentity(next);
+    savePick(ns);
     setOpen(false);
     setQ("");
   };
 
-  const openMemory = (e: Pick<MemoryListEntry, "memory_key" | "agent">) => {
-    inspect(e.memory_key, { agent: e.agent });
+  // A row opens as the one written by its agent, user and session: another session's row of
+  // the same key is not it. A listed row that names no writer (an older server) opens by key,
+  // as before. A ranked hit opens only after its writer is known.
+  const openMemory = (
+    e: Pick<MemoryListEntry, "memory_key" | "agent" | "user_id" | "session_id"> & { namespace?: string },
+  ) => {
+    inspect(
+      e.memory_key,
+      namesWriter(e)
+        ? {
+            agent: e.agent,
+            userId: e.user_id,
+            sessionId: e.session_id,
+            namespace: e.namespace || identity?.namespace,
+            exact: true,
+          }
+        : { agent: e.agent || "" },
+    );
     setOpen(false);
   };
+  const openHit = (h: HeaderHit) => h.inspectWriter && openMemory({ memory_key: h.memory_key, ...h.inspectWriter });
 
   const openDocument = (d: KnowledgeEntry) => {
     openDoc(d.source_uri);
@@ -398,7 +488,7 @@ export function HeaderSearch({
     | { kind: "recent"; mem: MemoryListEntry }
     | { kind: "ns"; ns: NsRow }
     | { kind: "profile"; section: ProfileEntry }
-    | { kind: "mem"; mem: SearchHit }
+    | { kind: "mem"; mem: HeaderHit }
     | { kind: "doc"; doc: KnowledgeEntry };
   const activations: Activation[] = useMemo(
     () => [
@@ -491,7 +581,7 @@ export function HeaderSearch({
     else if (a.kind === "recent") openMemory(a.mem);
     else if (a.kind === "ns") switchNs(a.ns.namespace);
     else if (a.kind === "profile") openProfileSection(a.section.label);
-    else if (a.kind === "mem") openMemory({ memory_key: a.mem.memory_key, agent: a.mem.agent || "" });
+    else if (a.kind === "mem") openHit(a.mem);
     else if (a.kind === "doc") openDocument(a.doc);
   };
 
@@ -551,8 +641,10 @@ export function HeaderSearch({
   const status = (
     <>
       {/* With Ask AI offered, a miss is no dead end: no "No matches" or filter tips. */}
+      {q.length > 0 && memoryError && <div className="pb-1.5 text-xs text-text-muted">{memoryError}</div>}
       {q.length > 0 &&
         !hasResults &&
+        !memoryError &&
         (memoryPending ? <Searching /> : !cardShown && !askRowShown && <NoResults q={q} />)}
 
       {hasResults && (
@@ -687,7 +779,7 @@ export function HeaderSearch({
                 {recentShown.map((e, i) => (
                   <button
                     type="button"
-                    key={`${e.agent}::${e.memory_key}`}
+                    key={namesWriter(e) ? rowIdOf(identity?.namespace ?? "", e) : offRecent + i}
                     {...optionProps(offRecent + i)}
                     onClick={() => openMemory(e)}
                   >
@@ -769,9 +861,10 @@ export function HeaderSearch({
                   return (
                     <button
                       type="button"
-                      key={`${e.agent || ""}::${e.memory_key}`}
+                      key={namesWriter(e) ? rowIdOf(identity?.namespace ?? "", e) : idx}
                       {...optionProps(idx)}
-                      onClick={() => openMemory({ memory_key: e.memory_key, agent: e.agent || "" })}
+                      aria-disabled={!e.inspectWriter || undefined}
+                      onClick={() => openHit(e)}
                     >
                       <div className="flex items-center gap-2 min-w-0">
                         <TypeIcon kind="memory" />
@@ -782,6 +875,8 @@ export function HeaderSearch({
                         {e.agent ? `${displayAgent(e.agent)} · ` : ""}
                         {e.content_excerpt || "(empty)"}
                       </div>
+                      <SuggestedUse hit={e} />
+                      {!e.inspectWriter && <div className="pl-6 text-xs text-text-muted">Preview only</div>}
                     </button>
                   );
                 })}

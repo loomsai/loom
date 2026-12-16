@@ -1,0 +1,122 @@
+{{- if .Values.sync.enabled }}
+{{- $name := printf "%s-sync" (include "loom-source-worker.name" .) }}
+{{- $sync := .Values.sync }}
+{{- /* An empty peer list would render as "all destinations", so each is required here
+as in the schema, which a Helm run can skip. */}}
+{{- if not $sync.network.dns.nameservers }}
+{{- fail "source sync needs at least one DNS nameserver" }}
+{{- end }}
+{{- if not (or $sync.network.httpsCidrs $sync.network.httpsPods) }}
+{{- fail "source sync needs at least one HTTPS egress destination" }}
+{{- end }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace | quote }}
+automountServiceAccountToken: false
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace | quote }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "loom-source-worker.syncSelector" . | nindent 6 }}
+  # No ingress rule: the sync worker listens to nothing.
+  policyTypes: [Ingress, Egress]
+  egress:
+    {{- include "loom-source-worker.egress" $sync.network | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace | quote }}
+spec:
+  # One turn at a time a process: a second replica only claims what the first left.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "loom-source-worker.syncSelector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "loom-source-worker.syncSelector" . | nindent 8 }}
+    spec:
+      os:
+        name: linux
+      nodeSelector:
+        kubernetes.io/os: linux
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # Above the worker's wait for one op's answer: a stop ends after the op in flight.
+      terminationGracePeriodSeconds: 150
+      dnsPolicy: None
+      dnsConfig:
+        nameservers:
+          {{- range $sync.network.dns.nameservers }}
+          - {{ include "loom-source-worker.ipv4Address" . | quote }}
+          {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: source-sync
+          image: {{ $sync.image | quote }}
+          command: [python, -IBu, -m, loom_source_worker.sync_main]
+          env:
+            - name: LOOM_SOURCE_SYNC_CONFIG
+              value: /etc/loom-source-sync/settings/config.json
+          securityContext:
+            {{- include "loom-source-worker.containerSecurity" . | nindent 12 }}
+          resources:
+            requests: {cpu: 100m, memory: 128Mi, ephemeral-storage: 8Mi}
+            limits: {cpu: "1", memory: 512Mi, ephemeral-storage: 16Mi}
+          volumeMounts:
+            - name: settings
+              mountPath: /etc/loom-source-sync/settings
+              readOnly: true
+            - name: profiles
+              mountPath: /etc/loom-source-sync/profiles
+              readOnly: true
+            - name: credentials
+              mountPath: /run/loom-source-sync/credentials
+              readOnly: true
+      volumes:
+        - name: settings
+          configMap:
+            name: {{ $sync.inputs.configMap | quote }}
+            optional: false
+            defaultMode: 288
+        - name: profiles
+          configMap:
+            name: {{ $sync.inputs.profilesConfigMap | quote }}
+            optional: false
+            defaultMode: 288
+        - name: credentials
+          {{- /* One worker-only directory holds the Loom token and the readers'
+          credential files. */}}
+          projected:
+            defaultMode: 288
+            sources:
+              - secret:
+                  name: {{ $sync.inputs.tokenSecret | quote }}
+                  optional: false
+                  items:
+                    - {key: loom-token, path: loom-token}
+              {{- with $sync.inputs.credentialsSecret }}
+              - secret:
+                  name: {{ . | quote }}
+                  optional: false
+              {{- end }}
+{{- end }}

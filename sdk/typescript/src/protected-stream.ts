@@ -1,6 +1,8 @@
 import {
   boundProtection,
+  decodeAnswer,
   observeResponse,
+  parseAnswer,
   refuseResponse,
   type SessionProtection,
   SessionProtectionUnavailable,
@@ -149,7 +151,7 @@ export async function protectEventStream(
   async function observe(frame: Uint8Array): Promise<void> {
     let text: string;
     try {
-      text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(frame);
+      text = decodeAnswer(frame);
     } catch {
       throw new SessionProtectionUnavailable();
     }
@@ -161,7 +163,7 @@ export async function protectEventStream(
     if (data === undefined || data === "[DONE]") return;
     let value: unknown;
     try {
-      value = JSON.parse(data);
+      value = parseAnswer(data);
     } catch {
       throw new SessionProtectionUnavailable();
     }

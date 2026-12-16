@@ -4,6 +4,8 @@ manifests, and each compiler-tier worker owns an entry only for its own."""
 
 from __future__ import annotations
 
+import re
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -24,6 +26,7 @@ def test_manifests_name_their_producers() -> None:
     # a vendored library's CMake file is not the repository's build
     assert pi.infer_producers(["contrib/zlib/CMakeLists.txt", "src/a.cpp"]) == []
     assert pi.infer_producers(["pyproject.toml", "pkg/a.py"]) == ["python"]
+    assert pi.infer_producers(["pom.xml", "src/main/java/A.java"]) == ["jvm"]
     # a platform monorepo names several tiers, in one stable order
     assert pi.infer_producers(["svc/go.mod", "ui/package.json", "pyproject.toml"]) == [
         "go",
@@ -145,3 +148,20 @@ def test_registry_entry_gets_its_own_checkout(monkeypatch, tmp_path) -> None:
     checkout, _bare, missing = resolve_checkout(cfg, "python")
     assert missing is None and (checkout / ".git").is_dir()  # created on first use
     assert not (tmp_path / "checkout").exists()
+
+
+def test_the_dashboard_producer_options_are_all_registrable() -> None:
+    """The Add-repository dialog must not offer a producer the server refuses:
+    picking one sends it to `code.repo_add`, where a Literal validation error
+    would strand the form. The options live in the frontend; this check keeps
+    them a subset of the server's registration contract."""
+    root = Path(__file__).resolve().parents[2]
+    view = (root / "frontend/src/views/Code.tsx").read_text()
+    block = view.split("const PRODUCERS:", 1)[1].split("];", 1)[0]
+    options = re.findall(r'\{ value: "([^"]*)", label:', block)
+    assert options  # the list is present and readable
+    for producer in options:
+        assert (
+            CodeRepoAddInput(org="o", repo="acme/x", scip_producer=producer).scip_producer
+            == producer
+        ), producer

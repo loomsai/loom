@@ -11,6 +11,7 @@
  * UI never has to show a status code followed by a JSON blob again.
  */
 import { isRecord } from "./guards";
+import { observe } from "./sessionProtection";
 
 export class ApiError extends Error {
   readonly status: number;
@@ -50,6 +51,12 @@ export class ApiError extends Error {
     this.detail = opts.detail ?? {};
     this.retryAfter = opts.retryAfter ?? 0;
   }
+}
+
+/** The request id to print under an error for support, or "" when the
+ *  failure carried none (a network error, a non-ApiError throw). */
+export function errorRequestId(err: unknown): string {
+  return err instanceof ApiError ? err.requestId : "";
 }
 
 export interface ParsedErrorBody {
@@ -112,6 +119,12 @@ export async function apiErrorFromResponse(r: Response): Promise<ApiError> {
     text = await r.text();
   } catch {
     /* body unreadable — status alone */
+  }
+  try {
+    // A refusal of a marked request carries the server's privacy flag beside `detail`.
+    observe(JSON.parse(text));
+  } catch {
+    /* not JSON: no flag to read */
   }
   const parsed = parseErrorBody(text);
   return new ApiError({

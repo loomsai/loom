@@ -1,0 +1,94 @@
+# promtool tests for rules/auth.rules.yaml, run by `make check-alerts` against the
+# rendered rules (scripts/gates/alerts_promtool.py). Every series carries the job a
+# release named loom in namespace loom exports under, and every attribute its
+# instrument records.
+rule_files:
+  - alerts.rules.yaml
+evaluation_interval: 1m
+tests:
+  - name: a surging trust, read on the workers-lease holder
+    interval: 1m
+    input_series:
+      - series: loom_auth_trusts_surging{job="loom/loom.loom",instance="loom-workers-0:7"}
+        values: 0x10 1x20
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LoomAgentTrustSurging
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: LoomAgentTrustSurging
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+            exp_annotations:
+              summary: 1 workload trusts make agents faster than a fleet grows
+              description: "A trust made LOOM_OTEL_TRUST_SURGE_AGENTS agents or more in the last LOOM_OTEL_TRUST_SURGE_WINDOW_S seconds: a leaked issuer key or a runaway control plane."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomagenttrustsurging
+  - name: no trust surging
+    interval: 1m
+    input_series:
+      - series: loom_auth_trusts_surging{job="loom/loom.loom",instance="loom-workers-0:7"}
+        values: 0x30
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LoomAgentTrustSurging
+        exp_alerts: []
+  - name: 600 sign-ups an hour across two web pods
+    interval: 1m
+    input_series:
+      - series: loom_signup_orgs_created_total{job="loom/loom.loom",instance="loom-web-1:12"}
+        values: 0+5x120
+      - series: loom_signup_orgs_created_total{job="loom/loom.loom",instance="loom-web-2:12"}
+        values: 0+5x120
+    alert_rule_test:
+      - eval_time: 90m
+        alertname: LoomSignupFlood
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+            exp_annotations:
+              summary: Self-service sign-ups created 600 orgs in the last hour
+              description: "Faster than real onboarding: a scripted sign-up across many mailboxes and domains. LOOM_SELF_SIGNUP_NEW_ORG=false, a runtime override, stops new sign-ups at once."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomsignupflood
+  - name: 360 sign-ups an hour fire nothing
+    interval: 1m
+    input_series:
+      - series: loom_signup_orgs_created_total{job="loom/loom.loom",instance="loom-web-1:12"}
+        values: 0+3x120
+      - series: loom_signup_orgs_created_total{job="loom/loom.loom",instance="loom-web-2:12"}
+        values: 0+3x120
+    alert_rule_test:
+      - eval_time: 90m
+        alertname: LoomSignupFlood
+        exp_alerts: []
+  - name: 600 personal orgs an hour across two web pods
+    interval: 1m
+    input_series:
+      - series: loom_signin_jit_orgs_created_total{job="loom/loom.loom",instance="loom-web-1:12"}
+        values: 0+5x120
+      - series: loom_signin_jit_orgs_created_total{job="loom/loom.loom",instance="loom-web-2:12"}
+        values: 0+5x120
+    alert_rule_test:
+      - eval_time: 90m
+        alertname: LoomJitOrgFlood
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+            exp_annotations:
+              summary: Platform sign-ins created 600 personal orgs in the last hour
+              description: "Faster than real onboarding: scripted sign-ins with many verified addresses. oidc_jit_org_mode=fixed and a restart stop new personal orgs."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomjitorgflood
+  - name: 360 personal orgs an hour fire nothing
+    interval: 1m
+    input_series:
+      - series: loom_signin_jit_orgs_created_total{job="loom/loom.loom",instance="loom-web-1:12"}
+        values: 0+3x120
+      - series: loom_signin_jit_orgs_created_total{job="loom/loom.loom",instance="loom-web-2:12"}
+        values: 0+3x120
+    alert_rule_test:
+      - eval_time: 90m
+        alertname: LoomJitOrgFlood
+        exp_alerts: []

@@ -20,8 +20,8 @@ Needs no provider and no Loom server, only ClickHouse 26.8 or later (the `Quanti
 codec) that you started for this, and the `clickhouse-connect` package. It writes
 the `vb_*` tables into `--database` (created if missing, left in place) and drops the
 tables at the end, failed runs included, unless `--keep`. The run in
-docs/architecture/clickhouse.md#why-there-is-no-vector-index takes about 40 minutes and
-about 15 GiB of disk once merged. The peak can reach about 30 GiB: each
+docs/architecture/clickhouse.md#where-there-is-a-vector-index-and-why-not-elsewhere
+takes about 40 minutes and about 15 GiB of disk once merged. The peak can reach about 30 GiB: each
 `OPTIMIZE ... FINAL` keeps the parts it replaced for `old_parts_lifetime` (480 s by
 default). `dev/ci_start_clickhouse.sh` starts a ClickHouse with user `loom`,
 password `loomdev`:
@@ -30,7 +30,7 @@ password `loomdev`:
         bash dev/ci_start_clickhouse.sh
     PYTHONPATH=$PWD .venv/bin/python bench/vector_index_vs_exact.py \
         --port 18433 --user loom --password loomdev --rows 1000000 --dim 1536 --build
-    docker rm -f ch-vbench
+    docker rm -f -v ch-vbench
 """
 
 from __future__ import annotations

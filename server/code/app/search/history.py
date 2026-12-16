@@ -11,9 +11,10 @@ from typing import Any
 from server.code.app import history as code_history
 from server.code.app.search.state import _model_name, _SearchState
 from server.code.app.spans import code_span, span_attrs
-from server.code.domain.units import CodeUnit, budget_units
+from server.code.domain.units import CodeUnit, budget_units, remaining_token_budget
 from server.code.store.index import CodeRepo
 from server.core import bm25
+from server.observability import degradations
 from server.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -85,6 +86,7 @@ async def _history_leg(
                     )
                 )
         except Exception as e:  # noqa: BLE001 — history is a vote, never a gate
+            degradations.partial("code_index", "history_leg_dropped", e)
             logger.warning("code.search history leg failed: %s", e)
             rows = []
         span_attrs(sp, results=len(rows), prs=history_stats["prs"], files=history_stats["files"])
@@ -153,6 +155,7 @@ async def _history_route_units(
                     paths,
                 )
         except Exception as e:  # noqa: BLE001 — the section is additive, never a gate
+            degradations.partial("code_index", "history_route_dropped", e)
             logger.warning("code.search history route failed: %s", e)
             st.history_section = history_section = {
                 "intent": intent.kind,
@@ -183,12 +186,12 @@ def _serve_history_anchors(
         [], history_units, top_k
     )
     result.route = f"history_{intent.kind}" if intent is not None else result.route
-    section_tokens = code_history.section_tokens(history_section)
-    history_section["tokens"] = section_tokens
+    history_section = code_history.fit_section_budget(history_section, token_budget)
+    section_tokens = int(history_section.get("tokens", 0))
     result.history = history_section
     with code_span("search.bodies", route=result.route):
         result.units, result.tokens_returned = budget_units(
-            ranked_h[:top_k], max(200, token_budget - section_tokens), bodies=bodies
+            ranked_h[:top_k], remaining_token_budget(token_budget, section_tokens), bodies=bodies
         )
         result.tokens_returned += section_tokens
     result.retrieval_risk = "medium"

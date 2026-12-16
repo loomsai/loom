@@ -1,10 +1,16 @@
+---
+description: ClickHouse Loom stores memory, documents and a code index for coding agents. This page says when that server is the right one to run.
+seo:
+  title: "ClickHouse Loom: when it fits"
+---
+
 # Overview
 
-Loom is a server that stores memory, documents, conversations, an entity graph and a
-code index for AI agents, as rows in ClickHouse, with
+ClickHouse Loom is a server that stores memory, documents, conversations, an entity graph and a
+code index for coding agents, as rows in ClickHouse, with
 [Postgres](../operations/postgres.md) as an option for live memory and knowledge state.
-Agents and people reach it over MCP, HTTP, the Python and TypeScript SDKs, and the
-dashboard. It is Apache-2.0. This page helps you decide whether it fits.
+Agents and people reach it over MCP, HTTP, the Python, TypeScript and Rust SDKs,
+and the dashboard. It is Apache-2.0. This page helps you decide whether it fits.
 
 ## What it does
 
@@ -26,9 +32,9 @@ dashboard. It is Apache-2.0. This page helps you decide whether it fits.
 Memory and the code index are separate planes on one server. Use either alone or both.
 Memory needs a server and a writer token. The code index also needs a repository added
 (`LOOM_CODE_REPOS_JSON`, or **Repositories → Add repository** in the dashboard where the
-[repository-job sandbox](../operations/code-index-operations.md#repository-job-sandbox) runs) and
-`LOOM_CODE_INGEST_ENABLED=true`. The [Claude Code and Codex plugins](connect-a-coding-agent.md)
-use both.
+[repository-job sandbox](../operations/code-index-operations.md#repository-job-sandbox) runs);
+the `code_ingest` worker, on by default, then follows every push. The
+[Claude Code and Codex plugins](connect-a-coding-agent.md) use both.
 
 ## Where namespaces fit
 
@@ -127,4 +133,4 @@ Two or more answers in the right-hand column mean Loom is probably the wrong too
 [Evaluate Loom](evaluate.md) separates a product smoke test from a real quality
 evaluation. [Quickstart](quickstart.md) runs the local stack.
 [Deployment](../operations/deployment.md) runs it for a team. The
-[documentation map](../index.md) lists every page in reading order.
+[documentation home](../index.md) links to guides, features, and reference pages.

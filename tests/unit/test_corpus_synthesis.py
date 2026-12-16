@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from types import SimpleNamespace
 from typing import Any
 
@@ -73,14 +74,34 @@ class _LLM:
 
 
 def _patch_reads(monkeypatch: pytest.MonkeyPatch, rows_for: Any) -> None:
-    """knowledge.synthesize under no cost cap, reading `rows_for(uri)` for each document."""
+    """knowledge.synthesize under no cost cap, reading `rows_for(uri)` for each document:
+    rows as the store lists them, at the address read and of one version, which is what
+    the served-chunk check reads of each."""
     from server.knowledge.store import chunks as knowledge_repo
+
+    written = datetime(2026, 1, 1)
 
     async def _over_cap(org: str, ns: str, *, user_id: str = "") -> bool:
         return False
 
-    async def _list(org: str, ns: str, uri: str, *, embedding_model: str, ch: Any = None):
-        return rows_for(uri)
+    async def _list(
+        org: str, ns: str, uri: str, *, embedding_model: str, ch: Any = None
+    ) -> list[knowledge_repo.ChunkRow]:
+        return [
+            knowledge_repo.ChunkRow(
+                org=org,
+                namespace=ns,
+                source_uri=uri,
+                chunk_idx=r.chunk_idx,
+                content=r.content,
+                chunk_metadata=r.chunk_metadata,
+                ingested_at=written,
+                embedding_model=embedding_model,
+                created_at=written,
+                doc_version=1,
+            )
+            for r in rows_for(uri)
+        ]
 
     monkeypatch.setattr("server.observability.budget.namespace_over_cap", _over_cap)
     monkeypatch.setattr(

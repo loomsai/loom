@@ -188,6 +188,9 @@ MISSES = [
 
 
 class _FakeRepo:
+    async def scip_stale_sample(self, org, ns, tier=None, *, limit=3):
+        return set(getattr(self, "marks", set()))
+
     def __init__(
         self,
         defs: list[dict[str, Any]],
@@ -237,7 +240,9 @@ class _FakeRepo:
             raise RuntimeError("edges table unavailable")
         return [e for e in self.edges if e["to_symbol_id"] in ids][:limit]
 
-    async def live_call_misses_for_names(self, org, ns, names, *, limit=2000):
+    async def live_call_misses_for_names(
+        self, org, ns, names, *, limit=2000, production_only=False
+    ):
         self.calls.append(("live_call_misses_for_names", (list(names), limit)))
         return [m for m in self.misses if m["callee_name"] in names][:limit]
 
@@ -341,7 +346,7 @@ def test_one_definition_carries_the_compact_block():
 def test_no_block_unless_uses_brief_asks_for_it():
     repo = _FakeRepo(ONE)
     plain = _run(repo, name="DB::Foo::bar", uses_brief=False)
-    assert plain.uses == [] and "edges_for_symbols" not in _ops(repo)
+    assert plain.uses is None and "edges_for_symbols" not in _ops(repo)
     asked = _run(_FakeRepo(ONE), name="DB::Foo::bar", uses_brief=True)
     assert isinstance(asked.uses, dict) and asked.uses["count"] == 4 and asked.uses_tokens > 0
     # the full `uses=true` list takes precedence over the brief flag
@@ -358,6 +363,11 @@ def test_exact_only_when_every_seed_file_is_compiler_indexed():
     covered = [ONE[0], {**ONE[1], "path": "src/Foo.cpp", "start_line": 10}]
     out = _run(_FakeRepo(covered, misses=[]), name="DB::Foo::bar")
     assert out.uses["epistemic"] == "exact" and out.uses["count"] == 3
+    # a file the compiler tier skipped, anywhere in the namespace, may hold a caller
+    repo = _FakeRepo(covered, misses=[])
+    repo.marks = {"src/Skipped.cpp"}
+    out = _run(repo, name="DB::Foo::bar")
+    assert out.uses["epistemic"] == "lower_bound" and out.uses["count"] == 3
 
 
 def test_a_hub_floor_counts_a_site_both_tiers_saw_once():
@@ -377,9 +387,12 @@ def test_a_hub_floor_counts_a_site_both_tiers_saw_once():
 def test_several_definitions_carry_no_block():
     repo = _FakeRepo(MANY)
     out = _run(repo, name="listFiles")
-    assert out.uses == [] and out.uses_tokens == 0
+    assert out.uses_tokens == 0
     assert "edges_for_symbols" not in _ops(repo) and "live_call_misses_for_names" not in _ops(repo)
-    assert "uses_tokens" not in out.model_dump(mode="json")
+    dump = out.model_dump(mode="json")
+    assert "uses_tokens" not in dump
+    # no block is not an empty list: the reply names why none was built
+    assert "uses" not in dump and dump["uses_skipped"] == "several_definitions"
 
 
 def test_overloads_are_several():
@@ -392,10 +405,11 @@ def test_overloads_are_several():
 def test_uses_false_skips_the_block_and_matches_the_unasked_payload():
     on = _run(_FakeRepo(ONE), name="DB::Foo::bar", uses=False)
     off = _run(_FakeRepo(ONE), name="DB::Foo::bar", uses_brief=False)
-    assert on.uses == [] and _dump(on) == _dump(off)
+    assert on.uses is None and _dump(on) == _dump(off)
     dump = off.model_dump(mode="json")
     assert "uses_tokens" not in dump and "picked_by" not in dump
-    assert dump["uses"] == [] and dump["uses_truncated"] is False
+    assert "uses" not in dump and "uses_skipped" not in dump
+    assert dump["uses_truncated"] is False
 
 
 def test_uses_true_is_the_full_list():
@@ -590,6 +604,32 @@ def test_a_type_brings_its_mentions_not_the_call_graph():
     assert uses_mod.is_type(TYPE_ROW) and not uses_mod.is_type(ONE)
     # the read is scoped to the definition's language, noise paths excluded
     assert repo.scope.langs == ("cpp",) and "ci/**" in repo.scope.exclude_globs
+
+
+def test_a_swift_extension_brings_its_types_mentions():
+    # an extension in another file than its type answers alone, and is used where the
+    # type is named; beside the type's own row the rows are still a type
+    ext = [{**TYPE_ROW[0], "kind": "type_extension", "signature": "extension ChunkBuffer"}]
+    repo = _TypeRepo(ext, edges=[], misses=[])
+    assert _run(repo, name="ChunkBuffer").uses["count"] == 3 and "grep_chunks" in _ops(repo)
+    assert uses_mod.is_type([{"kind": "struct"}, {"kind": "type_extension"}])
+
+
+def test_a_types_unread_mentions_are_not_a_read_that_found_none():
+    class _Down(_FakeRepo):
+        async def grep_chunks(self, org, ns, pattern, **kw):
+            raise RuntimeError("chunks table unavailable")
+
+    # the base repo's read answers and finds no line
+    found_none = _run(_FakeRepo(TYPE_ROW, edges=[], misses=[]), name="ChunkBuffer").uses
+    assert found_none["count"] == 0 and "note" not in found_none
+    failed = _run(_Down(TYPE_ROW, edges=[], misses=[]), name="ChunkBuffer")
+    assert failed.definitions and failed.uses == {**found_none, "note": "uses read failed"}
+    # a one-character name is not searched
+    one_letter = [{**TYPE_ROW[0], "qualified_name": "DB::T", "name": "T"}]
+    repo = _FakeRepo(one_letter, edges=[], misses=[])
+    assert _run(repo, name="T").uses == {**found_none, "note": "name is not searched"}
+    assert "grep_chunks" not in _ops(repo)
 
 
 def test_route_names_the_block():
@@ -802,3 +842,82 @@ def test_prefer_scip_edges_folds_the_tiers_differing_spellings() -> None:
         ("scip", "svc/kms/aws.go"),
         ("treesitter", "svc/kms/gcp.go"),
     ]
+
+
+def test_prefer_scip_edges_preserves_distinct_relations_at_one_site() -> None:
+    compiler = {
+        "tier": "scip",
+        "edge_kind": "calls",
+        "path": "src/requests.py",
+        "line": 18,
+        "from_qualified_name": "requests::dispatch",
+        "to_qualified_name": "request::Request::blueprints",
+    }
+    parser_call = {**compiler, "tier": "treesitter"}
+    parser_read = {**parser_call, "edge_kind": "reads"}
+    compiler_read = {**compiler, "edge_kind": "reads"}
+
+    assert prefer_scip_edges([compiler, parser_call, parser_read]) == [compiler, parser_read]
+    assert prefer_scip_edges([compiler_read, parser_read, parser_call]) == [
+        compiler_read,
+        parser_call,
+    ]
+
+
+def test_a_compact_uses_block_can_be_withheld_by_an_explicit_token_cap():
+    limited = _run(_FakeRepo(ONE), name="DB::Foo::bar", token_budget=1)
+    assert limited.tokens_returned <= 1
+    assert limited.uses is None and limited.uses_tokens == 0 and limited.uses_truncated
+    unlimited = _run(_FakeRepo(ONE), name="DB::Foo::bar", token_budget=0)
+    assert isinstance(unlimited.uses, dict) and unlimited.uses_tokens > 1
+    assert unlimited.definitions and all(not unit.elided for unit in unlimited.definitions)
+
+
+def test_the_block_of_a_joined_row_reads_both_tiers_ids():
+    """A `path:line` answers a definition both tiers hold as the compiler row with the
+    parser id in `tier_ids`; parser-tier call edges point at that id, so the block reads
+    every id a walk from the row seeds, as the lead's callers leg does."""
+    from server.code.app import symbol_uses
+
+    class _Repo:
+        def __init__(self) -> None:
+            self.asked: dict[str, list[str]] = {}
+
+        async def symbol_stats(self, org, ns, ids):
+            self.asked["stats"] = list(ids)
+            return {}
+
+        async def edges_for_symbols(self, org, ns, ids, *, direction, limit, production_only=False):
+            self.asked["callers"] = list(ids)
+            return [
+                {
+                    "from_symbol_id": "u",
+                    "to_symbol_id": "c1",
+                    "from_qualified_name": "DB::use",
+                    "to_qualified_name": "DB::executeQuery",
+                    "path": "src/Use.cpp",
+                    "line": 7,
+                    "tier": "scip",
+                    "edge_kind": "calls",
+                    "confidence": 1.0,
+                }
+            ]
+
+        async def live_call_misses_for_names(self, org, ns, names, *, limit, production_only=False):
+            return []
+
+    row = {
+        "symbol_id": "p",
+        "qualified_name": "DB::executeQuery",
+        "name": "executeQuery",
+        "kind": "function",
+        "path": "src/executeQuery.cpp",
+        "start_line": 20,
+        "end_line": 40,
+        "tier": "scip",
+        "tier_ids": ["p", "c1"],
+    }
+    repo = _Repo()
+    block, _ = asyncio.run(symbol_uses.uses_brief(repo, "o", "n", [row]))
+    assert repo.asked == {"stats": ["p", "c1"], "callers": ["p", "c1"]}
+    assert block["count"] == 1 and block["top"][0]["caller"] == "DB::use"

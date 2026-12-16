@@ -159,12 +159,13 @@ def test_a_tracker_read_with_an_absent_org_takes_the_tracker_org(
     from server.transport.gates import authz_target, with_target
 
     op = OPERATIONS_BY_NAME["tracker.item"]
-    body = {"org": "-", "namespace": "-", "numbers": [1]}
+    body = {"org": "-", "namespace": "qa-team", "numbers": [1]}
     inp = TrackerItemInput.model_validate(_resolved(op, body))
     target = authz_target(op, org=inp.org, namespace=inp.namespace, auth=None)
     out = with_target(op, inp, target)
-    # The org takes the tracker plane's; a tracker namespace has no plane default.
-    assert (out.org, out.namespace) == ("trackers", "-")
+    assert (out.org, out.namespace) == ("trackers", "qa-team")
+    # A tracker namespace has no plane default: a "-" one is missing, for validation to name.
+    assert "namespace" not in _resolved(op, {**body, "namespace": "-"})
 
 
 def test_an_org_wide_token_naming_a_dash_org_with_a_namespace_is_incomplete() -> None:
@@ -417,6 +418,7 @@ def test_an_mcp_dash_org_takes_the_callers_default_org(monkeypatch: pytest.Monke
         dataclasses.replace(mcp_call.TOOLS_BY_NAME[tool], handler=_handler),
     )
     monkeypatch.setattr(mcp_call, "_caller_defaults", _defaults)
+    monkeypatch.setattr(settings, "self_signup_org", "acme")  # the org-wide token's default
     RecordingCH(strict=False).install(monkeypatch)
     auth = verify_token(
         mint_token(subject="ops", org="*", namespaces=["*"], roles=["admin"], ttl_seconds=300)
@@ -447,7 +449,7 @@ def test_a_padded_org_or_namespace_runs_stripped(seen: list[tuple[str, str, str]
 def test_the_ledger_records_a_padded_name_stripped() -> None:
     from server.transport._common import ledger_identity
 
-    row = ledger_identity({"org": " globex ", "namespace": " ns1 "})
+    row = ledger_identity("memory.set", {"org": " globex ", "namespace": " ns1 "})
     assert (row["org"], row["namespace"]) == ("globex", "ns1")
 
 

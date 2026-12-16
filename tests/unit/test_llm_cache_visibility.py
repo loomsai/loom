@@ -112,7 +112,10 @@ class _CH:
         self.calls.append((flat, dict(params or {})))
         if "cache_hits" in flat and "agent_cost_rollup_daily" not in flat and "count()" not in flat:
             return self.cache_rows
-        return self.rows
+        return [{"is_mark": False, **r} for r in self.rows]
+
+    async def query_one(self, sql, params=None):
+        return {"this_month": date(2026, 9, 1), "marks": []}
 
 
 def _run(monkeypatch, ch: _CH, **kw) -> Any:

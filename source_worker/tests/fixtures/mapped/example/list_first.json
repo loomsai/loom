@@ -1,0 +1,13 @@
+{
+  "name": "query-collection",
+  "arguments": { "data": { "collection_id": "scope-0001", "page_size": 2 } },
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"results\":[{\"id\":\"doc-0001\",\"title\":\"Deploy runbook\",\"url\":\"https://docs.example.test/doc-0001\",\"last_edited_time\":\"2026-03-01T10:00:00.000Z\"},{\"id\":\"doc-0002\",\"title\":\"Paging policy\",\"url\":\"https://docs.example.test/doc-0002\",\"last_edited_time\":\"2026-03-02T11:30:00.000Z\"}],\"has_more\":true,\"next_cursor\":\"cursor-0001\"}"
+      }
+    ],
+    "isError": false
+  }
+}

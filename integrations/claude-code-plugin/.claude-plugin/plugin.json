@@ -1,12 +1,12 @@
 {
-  "name": "loom",
+  "name": "clickhouse-loom",
   "displayName": "ClickHouse Loom",
-  "version": "1.2.45",
-  "description": "Shared long-term memory and code intelligence for Claude Code, self-hosted on ClickHouse. MCP tools to save and recall decisions, preferences and corrections across sessions and teammates; lifecycle hooks that capture each session with no model call; a code index that answers where-is, who-calls and blast-radius questions with line-accurate units instead of whole-file reads.",
+  "version": "1.2.527",
+  "description": "ClickHouse Loom: memory for coding agents, linked to your code. Shared long-term memory and a code index for Claude Code, self-hosted on ClickHouse. MCP tools to save and recall decisions, preferences and corrections across sessions and teammates; lifecycle hooks that capture each session with no model call; a code index that answers where-is, who-calls and blast-radius questions with line-accurate units instead of whole-file reads.",
   "author": {
     "name": "ClickHouse"
   },
-  "homepage": "https://clickhouse.github.io/loom/",
+  "homepage": "https://loom.clickhouse.com/docs/",
   "repository": "https://github.com/ClickHouse/loom",
   "license": "Apache-2.0",
   "keywords": [
@@ -22,15 +22,15 @@
     "self-hosted"
   ],
   "icon": "./assets/icon.png",
-  "documentationUrl": "https://clickhouse.github.io/loom/features/integrations/claude-code/",
+  "documentationUrl": "https://loom.clickhouse.com/docs/features/integrations/claude-code/",
   "supportUrl": "https://github.com/ClickHouse/loom/issues",
-  "privacyPolicyUrl": "https://clickhouse.github.io/loom/features/integrations/claude-code/#data-handling",
+  "privacyPolicyUrl": "https://loom.clickhouse.com/docs/features/integrations/claude-code/#data-handling",
   "userConfig": {
     "server_url": {
       "type": "string",
-      "title": "Loom server URL",
-      "description": "Where the Loom control plane answers (no trailing slash). Leave the default to use $LOOM_BASE_URL, else http://localhost:7777.",
-      "default": "${LOOM_BASE_URL:-http://localhost:7777}"
+      "title": "Loom MCP endpoint",
+      "description": "Full MCP endpoint, including /mcp and any reverse-proxy prefix. With schema_profile=plugin, set mode=memory or mode=code to use one plane, or omit mode to use both. LOOM_BASE_URL sets the default control-plane base.",
+      "default": "${LOOM_BASE_URL:-http://localhost:7777}/mcp?toolset=coding&schema_profile=plugin"
     },
     "token": {
       "type": "string",
@@ -38,17 +38,83 @@
       "sensitive": true,
       "description": "A writer token from Settings \u2192 Tokens in the dashboard, `loom mint-token`, or `loom init --agent`. Leave empty to use $LOOM_API_KEY, ~/.loom/config.json or ~/.loom/token."
     },
-    "toolset": {
-      "type": "string",
-      "title": "MCP toolset",
-      "description": "Which Loom tools the session lists: `coding` (default \u2014 memory, code tools, duplicate check, bisect candidates, PR check, blast radius) or a `+` union such as `coding+tracker` for the whole tracker plane. Every op stays callable by name.",
-      "default": "coding"
-    },
     "local_first": {
       "type": "boolean",
       "title": "Local-first code search",
       "description": "Off by default. On: search the working tree with grep/Read and use the code index only when this checkout is exactly at the indexed commit (LOOM_CODE_LOCAL_FIRST=on does the same).",
       "default": false
+    },
+    "capture_review": {
+      "type": "boolean",
+      "title": "Hold session memories for review",
+      "description": "Off by default. On: in a namespace that is yours alone (with a token that acts as you), memories Loom learns from your sessions are not used until you keep them (what your agent saves on purpose is not held); ones offered to you and left for 14 days are dropped. Saying \"hold Loom memories\" or \"stop holding Loom memories\" in a session overrides this, and LOOM_CAPTURE_REVIEW overrides both.",
+      "default": false
+    },
+    "prompt_pack": {
+      "type": "string",
+      "title": "Code pointers with a prompt",
+      "description": "`auto` (default): where the Loom this install talks to holds this checkout's own repository (the one at its `origin` remote) in its code index, each prompt is searched there by the first 2,000 characters of its search text (the request on one line, without the heading lines of a filled-in form and the sentences that only instruct the agent) and up to three pointers (paths and line ranges) are added to the request; anywhere else no prompt text is sent to the code index. `on`: each prompt is searched in whatever index Loom matches to the checkout, a fork's parent's or the configured `code_repo`'s too. `off`: never, as is any other value except `true`, `yes` and `1`, which read as `on` (LOOM_PROMPT_PACK does the same). Off stops the pointers: a bug report keeps its test cost, command conventions and command cost lines. /clickhouse-loom:loom-status says why pointers do or do not arrive. Run /clickhouse-loom:loom-setup after a change: the repository's instruction block follows this option and the index.",
+      "default": "auto"
+    },
+    "prompt_recall": {
+      "type": "string",
+      "title": "Memory recall with a prompt",
+      "description": "`first` (default): the first qualifying prompt of a session is searched in Loom's memory, and what is found is added to the request. `on`: every qualifying prompt. `off`: none, as is any other value except `true`, `yes` and `1`, which read as `on` (LOOM_PROMPT_RECALL does the same). Not used in `code` mode.",
+      "default": "first"
+    },
+    "prompt_context": {
+      "type": "boolean",
+      "title": "Add Loom's context to a prompt",
+      "description": "On by default. Off: the plugin adds nothing to a prompt and sends its text to no lookup, whatever `prompt_pack` and `prompt_recall` say: no code pointers, no test cost, command conventions or command cost line and no memory recall. For a session whose prompt already carries Loom's answer, such as a pipeline that calls Loom through the SDK and builds the prompt itself (LOOM_PROMPT_CONTEXT=off does the same for one session).",
+      "default": true
+    },
+    "stop_test_gate": {
+      "type": "boolean",
+      "title": "Hold a stop until tests ran",
+      "description": "Off by default. On: in an indexed repository, the end of a session that changed code and ran no test since is held once, with the tests the code index links to the change (LOOM_TEST_GATE=stop does the same). A held stop costs the session at least one more model request. Off, an edited file's own test is still named on the tool call that edited it.",
+      "default": false
+    },
+    "test_report": {
+      "type": "boolean",
+      "title": "pytest failure reasons, test cost, command conventions and command cost",
+      "description": "On by default. In a checkout that configures pytest, the plugin adds its result-file option to PYTEST_ADDOPTS for the session's shell commands (--junitxml, to a private file in the temp directory, with -o junit_family=xunit1), and after a test command whose visible output names no failure's reason it adds a digest of that file to the tool result, at most 700 characters. pytest names the file in one line of its summary on a run that is not quiet (-q). No request is sent for the digest and nothing of it is stored. With the memory plane on, what a whole pytest run of one test file cost (its path, the number of cases and the seconds) is kept as one memory row a repository when it took a minute or more, and a later bug report in that repository carries it as one line, with or without code pointers. Also with the memory plane on, on a POSIX host, the flags that sessions add to a command they had already run are counted from the session's shell commands, with or without pytest (a program's name, a flag's word or a hash of the program's name and the word, and three counts of sessions, one memory row a repository), and a later bug report carries a line for a flag three or more sessions added. There too, a shell call that took a minute or more is noted by the names of the programs it ran and its seconds (one memory row a repository), and a later bug report says what such a call can take. These lines are read from memory and need no code index: `prompt_pack` off keeps them, and `prompt_context` off stops them, the count and the note. Where the test cost line names a timeout a call can ask for, a shell call that runs that file whole with a shorter one is given it before it runs; the command is unchanged. Off: no option, no digest, no test cost, no command conventions, no command cost and no timeout given, from the session's next start (LOOM_TEST_REPORT=off does the same).",
+      "default": true
+    },
+    "record_sessions": {
+      "type": "boolean",
+      "title": "Keep full session transcripts",
+      "description": "Off: Loom still keeps the prompts and replies it learns memories from (secrets removed, no tool output), and you and your agent can search them by words. On: Loom also keeps every turn as it happens, with titles, on the Conversations page, searchable by meaning. Applies only to a namespace that is yours alone; a shared namespace's recording is its admin's switch. Turn it off any time on the Conversations page, or ask your agent to stop recording.",
+      "default": false
+    },
+    "native_memory": {
+      "type": "string",
+      "title": "Native memory",
+      "description": "both: keep Claude Code auto memory beside Loom; session start then says nothing about it except once when it is newly turned on or written while settings say off.",
+      "default": ""
+    },
+    "user_corrections": {
+      "type": "boolean",
+      "title": "Count user corrections",
+      "description": "Note the turns where you correct the agent and offer to pin a repeated correction; teammates see totals only.",
+      "default": true
+    },
+    "run_presence": {
+      "type": "boolean",
+      "title": "Share my runs' presence",
+      "description": "On by default. The server's setting decides who sees the presence of your active Loom runs, maintainers of the repository by default: you, the agent, client and namespace, the branch, files and symbols, the state (working, waiting, stuck), check results, the number of open questions and PR numbers; for runs linked to your PRs, also their start, outcome and requirement ids. Never goals, summaries, replies or commands. Off shares none, for runs you start from then on (LOOM_RUN_PRESENCE=off does the same).",
+      "default": true
+    },
+    "capture_asked_decisions": {
+      "type": "boolean",
+      "title": "Record answers to the agent's questions",
+      "description": "On by default. When the agent asks you a question in the session and you answer it, Loom records the question, your answer and the other options as a decision every reader of the namespace sees, also while conversation recording is off; deleting your data does not remove it, deleting the namespace's does. Never off the record. While recording is off, nothing is recorded until a session start told you once. Off records none (LOOM_CAPTURE_ASKED_DECISIONS=off does the same).",
+      "default": true
+    },
+    "pr_decisions": {
+      "type": "boolean",
+      "title": "Decisions block offers",
+      "description": "On by default. After a `gh pr create` or `gh pr edit` of a PR in the session's repository, the agent is offered the PR's Loom decisions block: the current decisions of the runs behind the PR, added at the end of its description by a command the agent runs on a private repository and shows you first on a public repository or one whose visibility gh does not report. Off: no offers. LOOM_PR_DECISIONS=off, or \"pr_decisions\": \"off\" in ~/.loom/config.json, does the same and comes first.",
+      "default": true
     },
     "code_repo": {
       "type": "string",

@@ -6,12 +6,15 @@ reports the stale attestation as a warning naming the key; re-verify makes
 it `human` again against the new content; revoke returns it to `none`.
 Under a person's JWT the actor is `human:<subject>` (the body's `actor` is
 ignored); under a service-account token it is `process:<subject>` — a bot
-cannot attest as a human.
+cannot attest as a human. A token whose only authority is the writer role on
+one namespace attests there, and a row past its expiry takes no attestation.
 """
 
 from __future__ import annotations
 
+import asyncio
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -36,6 +39,22 @@ def _human_token(*, org: str, namespaces: list[str], subject: str) -> str:
         roles=["writer"],
         ttl_seconds=600,
         is_service_account=False,
+    )
+
+
+def _scoped_token(*, org: str, namespace: str, subject: str) -> str:
+    """A service account's token with no flat role: the writer role on one namespace
+    is all it holds."""
+    from server.auth.jwt import mint_token
+
+    return mint_token(
+        subject=subject,
+        org=org,
+        namespaces=[namespace],
+        roles=[],
+        ns_roles={namespace: "writer"},
+        ttl_seconds=600,
+        is_service_account=True,
     )
 
 
@@ -75,9 +94,10 @@ async def test_attestation_follows_the_content(control_plane_url, mint_test_toke
         # the attestation rides every version row: content hash unchanged
         assert got["content_sha256"] == w["content_sha256"]
 
-        # re-verify by the same actor is a no-op
+        # a re-verify by the same actor writes a fresh attestation
         again = await a.memory.verify("deploy_window")
-        assert again["found"] and again["changed"] is False and again["verification"] == "human"
+        assert again["found"] and again["changed"] and again["verification"] == "human"
+        assert (await a.memory.get("deploy_window"))["verified_at"] >= got["verified_at"]
 
         # an edit voids it without touching the attestation columns
         upd = await a.memory.update_by_id(w["memory_id"], "Fridays are fine now.")
@@ -188,3 +208,106 @@ async def test_a_set_or_bulk_set_revision_keeps_the_attestation_as_stale(
             got = await a.memory.get(key)
             assert got["verification"] == "stale", key
             assert got["verified_by"] == "human:alice", key
+
+
+@pytest.mark.asyncio
+async def test_verify_refuses_the_hash_of_an_edited_row(control_plane_url) -> None:
+    """`if_match_sha256` names the content the caller read: after an edit that hash
+    attests nothing and revokes nothing, and the row keeps the state it had."""
+    from loom import Agent, PreconditionFailed
+
+    ns = f"vf-{uuid.uuid4().hex[:6]}"
+    tok = _human_token(org=ORG, namespaces=[ns], subject="alice")
+    async with Agent(
+        org=ORG, namespace=ns, agent="t", base_url=control_plane_url, api_key=tok
+    ) as a:
+        w = await a.memory.set("on_call", "Rota A covers weekends.", memory_type="semantic")
+        read = w["content_sha256"]
+        upd = await a.memory.update_by_id(w["memory_id"], "Rota B covers weekends.")
+        live = upd["content_sha256"]
+        assert upd["updated"] and live != read
+
+        with pytest.raises(PreconditionFailed) as refused:
+            await a.memory.verify("on_call", if_match_sha256=read)
+        assert refused.value.current_sha256 == live
+        got = await a.memory.get("on_call")
+        assert got["verification"] == "none" and got["verified_by"] == ""
+        assert got["content_sha256"] == live and got["version"] == upd["new_version"]
+
+        v = await a.memory.verify(memory_id=w["memory_id"], if_match_sha256=live)
+        assert v["found"] and v["changed"] and v["verification"] == "human"
+        assert v["verified_by"] == "human:alice" and v["content_sha256"] == live
+
+        with pytest.raises(PreconditionFailed) as refused:
+            await a.memory.verify("on_call", revoke=True, if_match_sha256=read)
+        assert refused.value.current_sha256 == live
+        got = await a.memory.get("on_call")
+        assert got["verification"] == "human" and got["verified_by"] == "human:alice"
+        assert got["content_sha256"] == live and got["version"] == v["version"]
+
+
+@pytest.mark.asyncio
+async def test_a_token_scoped_to_one_namespace_attests_by_key_and_by_id(
+    control_plane_url,
+) -> None:
+    """A service account that holds writer on one namespace and no flat role attests the
+    row it wrote, addressed either way, and the row reads attested by that process."""
+    from loom import Agent
+
+    ns = f"vf-{uuid.uuid4().hex[:6]}"
+    tok = _scoped_token(org=ORG, namespace=ns, subject="sa:alerts-bot")
+    async with Agent(
+        org=ORG, namespace=ns, agent="t", base_url=control_plane_url, api_key=tok
+    ) as a:
+        w = await a.memory.set(
+            "paging_policy", "Page the on-call for a P1 only.", memory_type="semantic"
+        )
+        by_key = await a.memory.verify("paging_policy")
+        assert by_key["found"] and by_key["changed"] and by_key["verification"] == "process"
+        assert by_key["verified_by"] == "process:sa:alerts-bot"
+        assert (by_key["memory_id"], by_key["namespace"]) == (w["memory_id"], ns)
+
+        by_id = await a.memory.verify(memory_id=w["memory_id"])
+        assert by_id["found"] and by_id["changed"] and by_id["verification"] == "process"
+        assert by_id["verified_by"] == "process:sa:alerts-bot"
+        assert (by_id["memory_key"], by_id["namespace"]) == ("paging_policy", ns)
+        assert by_id["version"] > by_key["version"] > w["version"]
+
+        got = await a.memory.get("paging_policy")
+        assert got["verification"] == "process"
+        assert got["verified_by"] == "process:sa:alerts-bot" and got["verified_at"]
+        assert got["version"] == by_id["version"]
+        assert got["content_sha256"] == w["content_sha256"] == by_id["content_sha256"]
+
+
+@pytest.mark.asyncio
+async def test_a_row_past_its_expiry_takes_no_attestation(control_plane_url) -> None:
+    """Once `memory.get` no longer finds a row whose expiry passed, `memory.verify`
+    answers `found=false` by key and by id, for an attestation and a revoke, and the row
+    keeps the version the set wrote."""
+    from loom import Agent
+
+    ns = f"vf-{uuid.uuid4().hex[:6]}"
+    tok = _human_token(org=ORG, namespaces=[ns], subject="alice")
+    async with Agent(
+        org=ORG, namespace=ns, agent="t", base_url=control_plane_url, api_key=tok
+    ) as a:
+        w = await a.memory.set(
+            "standup_room", "Room 4 this week.", memory_type="semantic", ttl_seconds=1
+        )
+        deadline = time.monotonic() + 30
+        while await a.memory.get("standup_room"):
+            assert time.monotonic() < deadline, "the row was still served 30 s after its expiry"
+            await asyncio.sleep(0.5)
+
+        for revoke in (False, True):
+            by_key = await a.memory.verify("standup_room", revoke=revoke)
+            by_id = await a.memory.verify(memory_id=w["memory_id"], revoke=revoke)
+            for answer in (by_key, by_id):
+                assert answer["found"] is False and answer["changed"] is False
+                assert answer["verified_by"] == "" and answer["memory_id"] == ""
+
+        served = await a.memory.get_by_id(w["memory_id"])
+        if served is not None:  # a read by id may still serve the row
+            assert served["verified_by"] == "" and served["verification"] == "none"
+            assert served["version"] == w["version"]

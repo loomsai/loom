@@ -146,12 +146,38 @@ def test_memory_apply_audit_row_keeps_the_keys_it_named(monkeypatch) -> None:
         target={"keys": ["k1", "k2"]},
         action="delete",
         reason=SECRET,
+    )
+    subject = _audited_subject(monkeypatch, "memory.apply", body)
+    assert subject["target"]["keys"] == ["k1", "k2"] and subject["target"]["rows"] is None
+    assert (subject["action"], subject["dry_run"]) == ("delete", True)
+    assert subject["reason"] == _digest(SECRET)
+
+
+def test_memory_apply_audit_row_keeps_the_rows_it_named(monkeypatch) -> None:
+    """An enforcing call's audit row names each row it was asked to change: the key and
+    the version as decimal text. The default subject would hash the list whole and name
+    no key; the reason stays a hash."""
+    big = 2**53 + 1
+    body = MemoryApplyInput(
+        org="o",
+        namespace="n",
+        agent="a",
+        target={
+            "rows": [{"memory_key": "k1", "version": big}, {"memory_key": "k2", "version": "7"}]
+        },
+        action="delete",
+        reason=SECRET,
         dry_run=False,
     )
     subject = _audited_subject(monkeypatch, "memory.apply", body)
-    assert subject["target"]["keys"] == ["k1", "k2"]
+    assert subject["target"]["rows"] == [
+        {"memory_key": "k1", "version": str(big)},
+        {"memory_key": "k2", "version": "7"},
+    ]
+    assert subject["target"]["keys"] is None
     assert (subject["action"], subject["dry_run"]) == ("delete", False)
     assert subject["reason"] == _digest(SECRET)
+    assert SECRET not in json.dumps(subject)
 
 
 def test_a_free_form_dict_is_hashed_whole(monkeypatch) -> None:

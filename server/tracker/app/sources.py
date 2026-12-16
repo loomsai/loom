@@ -15,15 +15,24 @@ import asyncio
 import dataclasses
 import logging
 import re
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Literal
 
 from server.auth import authz
 from server.auth.context import current_auth, current_caller
-from server.auth.grant_claims import accounts_change
-from server.core.errors import AuthInsufficientError, ValidationError, caller_text
+from server.auth.grant_claims import accounts_change, to_its_end_within_claims
+from server.auth.single_user import acting_subject
+from server.core.datetimes import utc_now
+from server.core.errors import (
+    AuthInsufficientError,
+    LegalHoldError,
+    ValidationError,
+    caller_text,
+)
 from server.identity.api.models import NamespaceDeleteInput
 from server.identity.app import namespace as namespace_ops
-from server.operations.base import Role
+from server.observability import degradations
+from server.operations.base import Role, rank_role
 from server.settings import settings
 from server.tracker.api.models import (
     TrackerContractInput,
@@ -50,6 +59,7 @@ from server.tracker.store.source import contract_reports
 
 if TYPE_CHECKING:
     from server.auth.jwt import AuthInfo
+    from server.core.grant_cache import GrantMap
 
 logger = logging.getLogger(__name__)
 
@@ -121,8 +131,38 @@ async def _caller_grants(org: str, subject: str, names: list[str]) -> dict[str, 
     return out
 
 
+async def _creator_grants(org: str) -> GrantMap | None:
+    """The live grants of the creator the caller reads through: a delegated token's
+    `creator`, whose grant its gate checks (`authz._check_delegated`), else an inheriting
+    service account's (`service_accounts.inheriting_creator`); None for any other caller or
+    a failed read, which reads as no inheritance, as the gate's own does."""
+    from server.auth.service_accounts import inheriting_creator
+    from server.core import grant_cache
+
+    auth = current_auth()
+    if auth is None:
+        return None
+    try:
+        creator = auth.creator or await inheriting_creator(org, auth.subject)
+        return await grant_cache.grant_map(org, creator) if creator else None
+    except Exception as e:  # noqa: BLE001 — the listing must not fail on the creator's grants
+        degradations.partial("tracker", "inherited_roles_unread", e)
+        return None
+
+
 CONTRACT_SNAPSHOT_KEY = "qa_contract_snapshot"  # storage key
 FRESHNESS_SNAPSHOT_KEY = "qa_freshness_snapshot"
+FEED_STATE_KEY = "feed"  # storage key
+# How a failed feed run ended. The row and the wire carry one of these, never an
+# exception's text: a refusal can name a key file, a host or a repository.
+FEED_ERROR_CODES: tuple[str, ...] = (
+    "credential",
+    "provider",
+    "capacity",
+    "refused",
+    "timeout",
+    "internal",
+)
 
 
 async def _published(
@@ -180,6 +220,81 @@ def _source_ns(name: str) -> str:
     return f"tracker-source:{name}"
 
 
+async def record_feed_run(org: str, name: str, *, provider: str, ok: bool, error: str = "") -> None:
+    """Store how the source's last feed run ended: one row per source, replaced by the
+    next run of any of its repositories. `error` is "" for a run that ended without one,
+    else a code of `FEED_ERROR_CODES`. A failed write raises: the caller decides what an
+    unreported run means."""
+    import json
+
+    from server.code.app.reads import code_index
+
+    # The check keeps an exception's text out of the row whatever a caller passes.
+    if error not in (("",) if ok else FEED_ERROR_CODES):
+        raise ValueError("unknown feed error code")
+    value = {
+        "provider": provider,
+        "last_run_at": utc_now().replace(microsecond=0).isoformat(),
+        "ok": ok,
+        "error": error,
+    }
+    await code_index().set_state(
+        org,
+        _source_ns(name),
+        FEED_STATE_KEY,
+        json.dumps(value),
+        detail="the last tracker feed run",
+    )
+
+
+def _feed_view(entry: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """The stored feed report as a row serves it: its four keys, typed, and nothing else
+    of the stored value. None when no run was reported: no row, an emptied one, or a
+    value that is not a JSON object."""
+    import json
+
+    raw = str((entry or {}).get("value") or "")
+    if not raw:
+        return None
+    try:
+        stored = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(stored, dict):
+        return None
+    return {
+        "provider": str(stored.get("provider") or ""),
+        "last_run_at": str(stored.get("last_run_at") or ""),
+        "ok": stored.get("ok") is True,
+        "error": str(stored.get("error") or ""),
+    }
+
+
+async def _feed_views(org: str, names: list[str]) -> dict[str, dict[str, Any] | None] | None:
+    """Each source's feed report, in one state read for the whole listing. None when the
+    read failed: the rows then carry no `feed`, which says not known, where a `feed` of
+    None says no run was reported."""
+    from server.code.app.reads import code_index
+
+    try:
+        states = await code_index().all_state_many([(org, _source_ns(n)) for n in names])
+    except Exception as e:  # noqa: BLE001 — the listing must not fail on the feed report
+        degradations.partial("tracker", "feed_unread", e)
+        return None
+    return {n: _feed_view(states.get((org, _source_ns(n)), {}).get(FEED_STATE_KEY)) for n in names}
+
+
+async def _forget_feed(org: str, name: str) -> None:
+    """Empty a retired source's feed report with a newer empty row, which reads as no
+    run reported; a later source of the same name starts without it."""
+    from server.code.app.reads import code_index
+
+    try:
+        await code_index().set_state(org, _source_ns(name), FEED_STATE_KEY, "")
+    except Exception as e:  # noqa: BLE001 — the source is retired either way
+        logger.warning("tracker.source.remove: feed report of %s/%s not cleared: %s", org, name, e)
+
+
 async def _contract_view(
     name: str, database: str, configured: bool, org: str = ""
 ) -> dict[str, Any]:
@@ -200,6 +315,7 @@ async def _contract_view(
             )
             checked_here = rep is not None
         except Exception as e:  # noqa: BLE001 — the card says "unchecked", not a 500
+            degradations.partial("tracker", "contract_unchecked", e)
             logger.info("tracker.source.list: contract check of %r did not answer: %s", name, e)
             rep = None
     if rep is None:
@@ -264,6 +380,7 @@ async def _freshness(org: str, namespace: str) -> dict[str, Any]:
             timeout=settings.tracker_freshness_budget_s,
         )
     except Exception as e:  # noqa: BLE001 — freshness is advisory
+        degradations.partial("tracker", "freshness_unread", e)
         logger.info("tracker.source.list: freshness of %s/%s did not answer: %s", org, namespace, e)
         return {}
     if isinstance(out, dict) and out:
@@ -272,7 +389,11 @@ async def _freshness(org: str, namespace: str) -> dict[str, Any]:
 
 
 def _namespace_view(
-    entry: Any, row: dict[str, Any] | None, grant: dict[str, str] | None
+    org: str,
+    entry: Any,
+    row: dict[str, Any] | None,
+    grant: dict[str, str] | None,
+    creator_grants: GrantMap | None,
 ) -> dict[str, Any]:
     from server.identity.domain.join_policy import effective_join_policy
 
@@ -298,7 +419,43 @@ def _namespace_view(
         "registered": registered,
         "member_role": (grant or {}).get("role", ""),
         "pending_role": (grant or {}).get("pending_role", ""),
+        "held_role": _held(org, entry.namespace, classification, grant, creator_grants),
     }
+
+
+def _held(
+    org: str,
+    namespace: str,
+    classification: str,
+    grant: dict[str, str] | None,
+    creator_grants: GrantMap | None,
+) -> str:
+    """`_namespace_view`'s `held_role`: the role the caller holds the namespace with. A
+    delegated token's is the role its gate admits it at (`authz.delegated_role`): its
+    creator's live grant within the token's own claim, and on a restricted namespace also at
+    most the token's own grant. Any other caller's is its own active grant, else, off a
+    restricted namespace, an inheriting service account's creator's (`authz._lookup_grant`);
+    a restricted namespace's gate also needs the token to name it. "" for none."""
+    from server.identity.app.namespace_classification import is_restricted_cached
+
+    own = (grant or {}).get("role", "")
+    restricted = classification == "restricted" or is_restricted_cached(org, namespace)
+    creator = None if creator_grants is None else rank_role(creator_grants.rank(namespace) or 0)
+    auth = current_auth()
+    if auth is not None and auth.creator:
+        role = authz.delegated_role(
+            auth,
+            org,
+            namespace,
+            creator=creator,
+            own=authz.grant_role(own),
+            restricted=restricted,
+        )
+    elif own:
+        return own
+    else:
+        role = None if restricted else creator
+    return "" if role is None else role.name.lower()
 
 
 async def handle_tracker_source_list(input: TrackerSourceListInput) -> TrackerSourceListOutput:
@@ -315,20 +472,23 @@ async def handle_tracker_source_list(input: TrackerSourceListInput) -> TrackerSo
     # here without waiting for this process's next tracker read; `fresh` (the page right after
     # its own add) forces a consistent re-read
     await registry_sources.refresh_db_sources(force=bool(input.fresh))
-    subject, _ = current_caller()
+    subject = acting_subject()
     eps = sources.endpoints()
     entries = sources.namespace_entries()
     names = sorted(entries)
-    rows, grants = await asyncio.gather(
-        _directory_rows(input.org, names), _caller_grants(input.org, subject, names)
-    )
     source_names = sorted(set(eps) | {e.source for e in entries.values()})
+    rows, grants, creator_grants, feeds = await asyncio.gather(
+        _directory_rows(input.org, names),
+        _caller_grants(input.org, subject, names),
+        _creator_grants(input.org),
+        _feed_views(input.org, source_names),
+    )
     out: list[dict[str, Any]] = []
     for name in source_names:
         ep = eps.get(name)
         configured = ep is not None and sources.credential_configured(name)
         ns_views = [
-            _namespace_view(e, rows.get(ns), grants.get(ns))
+            _namespace_view(input.org, e, rows.get(ns), grants.get(ns), creator_grants)
             for ns, e in sorted(entries.items())
             if e.source == name
         ]
@@ -353,6 +513,8 @@ async def handle_tracker_source_list(input: TrackerSourceListInput) -> TrackerSo
                 # mapping (no secret in it: table and column names), or loom's views
                 "mode": "mapping" if (ep is not None and ep.mapping_json) else "views",
                 "mapping": _mapping_view(ep.mapping_json if ep is not None else ""),
+                # The last feed run (None: none was reported); left out when unread.
+                **({} if feeds is None else {"feed": feeds.get(name)}),
             }
         )
     return TrackerSourceListOutput(
@@ -426,9 +588,34 @@ def _namespace_specs(input: Any) -> list[dict[str, Any]]:
     return specs
 
 
-async def _refuse_taken(org: str, namespace: str) -> None:
-    if await _namespace_taken(org, namespace):
-        raise ValidationError(f"{namespace} is already in use", code="NAMESPACE_TAKEN")
+async def _admit_namespace(org: str, spec: dict[str, Any]) -> dict[str, Any] | None:
+    """Refuse a namespace in use, and a standard one over a soft-deleted restricted name:
+    the name keeps its restriction (`take_back.kept_join_rule`), and a tracker
+    namespace's restriction also decides what its source reads. Returns the soft-deleted
+    row the add takes the name back from, or None."""
+    from server.identity.app.registration import namespace_row
+    from server.identity.domain.take_back import kept_join_rule, soft_deleted
+
+    ns = spec["namespace"]
+    if await _namespace_taken(org, ns):
+        raise ValidationError(f"{ns} is already in use", code="NAMESPACE_TAKEN")
+    row = await namespace_row(org, ns)
+    if not spec["restricted"] and kept_join_rule(row):
+        raise ValidationError(
+            f"{ns} was restricted: add it with restricted: true, or name another namespace",
+            code="BAD_NAMESPACE",
+        )
+    return row if soft_deleted(row) else None
+
+
+def _join_policy(spec: dict[str, Any], replaces: dict[str, Any] | None) -> str:
+    """A namespace's join rule: `approval` for a restricted one, or the `closed` rule of
+    the soft-deleted row it takes back; the spec's own rule, `open` by default, otherwise."""
+    from server.identity.domain.take_back import kept_join_rule
+
+    if spec["restricted"]:
+        return kept_join_rule(replaces) or "approval"
+    return str(spec["join_policy"] or "open")
 
 
 async def _namespace_taken(org: str, namespace: str) -> bool:
@@ -437,7 +624,7 @@ async def _namespace_taken(org: str, namespace: str) -> bool:
 
     if namespace in sources.namespace_entries():
         return True
-    return not await namespace_claimable(org, namespace)
+    return not await namespace_claimable(org, namespace, kinds=("tracker", "qa"))
 
 
 async def _probe_or_refuse(
@@ -550,30 +737,30 @@ async def _make_admin(org: str, namespace: str, subject: str) -> None:
     await grant_self_admin(org, namespace, subject)
 
 
-async def _register_namespaces(org: str, specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+async def _register_namespaces(
+    org: str, specs: list[dict[str, Any]], taken_back: dict[str, dict[str, Any] | None]
+) -> None:
+    """Write the directory rows `_planned_namespaces` answers. `taken_back`: each
+    namespace's soft-deleted row the add takes back (`_admit_namespace`)."""
     from server.tracker.app.registry import ensure_tracker_registered
 
-    out: list[dict[str, Any]] = []
     for spec in specs:
-        classification = "restricted" if spec["restricted"] else "standard"
-        join_policy = "approval" if spec["restricted"] else (spec["join_policy"] or "open")
+        replaces = taken_back.get(spec["namespace"])
         await ensure_tracker_registered(
-            org, spec["namespace"], classification=classification, join_policy=join_policy
+            org,
+            spec["namespace"],
+            classification="restricted" if spec["restricted"] else "standard",
+            join_policy=_join_policy(spec, replaces),
+            taken_back=replaces is not None,
         )
-        out.append(
-            {
-                "namespace": spec["namespace"],
-                "repos": spec["repos"],
-                "classification": classification,
-                "join_policy": join_policy,
-            }
-        )
-    return out
 
 
-async def _admissible(input: Any) -> tuple[str, list[dict[str, Any]]]:
+async def _admissible(
+    input: Any,
+) -> tuple[str, list[dict[str, Any]], dict[str, dict[str, Any] | None]]:
     """The checks of `tracker.source.add` that read only loom: self-service,
-    org, name, namespaces, no clash, the quota. Returns (name, specs)."""
+    org, name, namespaces, no clash, the quota. Returns (name, specs, the soft-deleted
+    rows taken back)."""
     from server.settings import settings
     from server.tracker.app import registry_sources
     from server.tracker.domain import sources
@@ -602,8 +789,7 @@ async def _admissible(input: Any) -> tuple[str, list[dict[str, Any]]]:
         raise ValidationError(
             f"a tracker source named {name!r} already exists", code="SOURCE_EXISTS"
         )
-    for spec in specs:
-        await _refuse_taken(input.org, spec["namespace"])
+    taken_back = {spec["namespace"]: await _admit_namespace(input.org, spec) for spec in specs}
     cap = int(settings.tracker_self_service_max_sources)
     if await registry_sources.active_count(input.org) >= cap:
         raise ValidationError(
@@ -611,11 +797,13 @@ async def _admissible(input: Any) -> tuple[str, list[dict[str, Any]]]:
             "operator to raise LOOM_TRACKER_SELF_SERVICE_MAX_SOURCES",
             code="SOURCE_QUOTA",
         )
-    return name, specs
+    return name, specs, taken_back
 
 
-def _planned_namespaces(specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """What `_register_namespaces` would write, said without writing it."""
+def _planned_namespaces(
+    specs: list[dict[str, Any]], taken_back: dict[str, dict[str, Any] | None]
+) -> list[dict[str, Any]]:
+    """What `_register_namespaces` writes: the answer of an add and of its dry run."""
     out: list[dict[str, Any]] = []
     for spec in specs:
         restricted = bool(spec["restricted"])
@@ -624,7 +812,7 @@ def _planned_namespaces(specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "namespace": spec["namespace"],
                 "repos": spec["repos"],
                 "classification": "restricted" if restricted else "standard",
-                "join_policy": "approval" if restricted else (spec["join_policy"] or "open"),
+                "join_policy": _join_policy(spec, taken_back.get(spec["namespace"])),
             }
         )
     return out
@@ -634,7 +822,7 @@ async def handle_tracker_source_add(input: TrackerSourceAddInput) -> TrackerSour
     from server.tracker.app import registry_sources
     from server.tracker.domain import sources
 
-    name, specs = await _admissible(input)
+    name, specs, taken_back = await _admissible(input)
     host = sources.host_of(str(input.host))
     dry_run = bool(input.dry_run)
     mp = _parsed_mapping(input.mapping)
@@ -649,7 +837,7 @@ async def handle_tracker_source_add(input: TrackerSourceAddInput) -> TrackerSour
         refuse_contract=not dry_run,
         mapping=mp,
     )
-    subject, _ = current_caller()
+    subject = acting_subject()
     if dry_run:
         # Every gate ran, nothing was written; a failing schema
         # comes back with the views that would meet the contract
@@ -657,7 +845,7 @@ async def handle_tracker_source_add(input: TrackerSourceAddInput) -> TrackerSour
             name=name,
             host=host,
             database=str(input.database),
-            namespaces=_planned_namespaces(specs),
+            namespaces=_planned_namespaces(specs, taken_back),
             contract=report.to_dict(),
             roles=list(probe.grants.roles),
             my_role="admin" if subject else "",
@@ -687,21 +875,40 @@ async def handle_tracker_source_add(input: TrackerSourceAddInput) -> TrackerSour
     )
     # Checked again under the account claims sign-up and register hold: the probe took time.
     async with accounts_change(input.org, [spec["namespace"] for spec in specs]):
-        for spec in specs:
-            await _refuse_taken(input.org, spec["namespace"])
+        taken_back = {spec["namespace"]: await _admit_namespace(input.org, spec) for spec in specs}
         # The grants first: a replica that has not loaded the source yet sees them in use.
         if subject:
             for spec in specs:
                 await _make_admin(input.org, spec["namespace"], subject)
-        await registry_sources.insert_source(src)
+        # A name taken back before the source: no pass writes its soft-deleted row again.
+        back = [spec for spec in specs if taken_back[spec["namespace"]] is not None]
+        stored = False
+
+        async def _store() -> None:
+            nonlocal stored
+            await _register_namespaces(input.org, back, taken_back)
+            await registry_sources.insert_source(src)
+            stored = True
+
+        # To its end within the claims: a put-back is sent only once the take-backs ended,
+        # and an add cut short once its source landed keeps the names.
+        try:
+            await to_its_end_within_claims(_store(), name=f"tracker.source.add {name}")
+        except BaseException:
+            if not stored:  # deleted again, so the add can be retried
+                from server.identity.app.registration import put_back
+
+                await put_back(taken_back.values())
+            raise
         await registry_sources.refresh_db_sources(force=True)
         contract_reports.remember(name, report)
-        registered = await _register_namespaces(input.org, specs)
+        fresh = [spec for spec in specs if taken_back[spec["namespace"]] is None]
+        await _register_namespaces(input.org, fresh, taken_back)
     return TrackerSourceAddOutput(
         name=name,
         host=host,
         database=str(input.database),
-        namespaces=registered,
+        namespaces=_planned_namespaces(specs, taken_back),
         contract=report.to_dict(),
         roles=list(probe.grants.roles),
         my_role="admin" if subject else "",
@@ -840,13 +1047,11 @@ async def _authority(org: str, name: str, need: Need) -> Any:
         return src  # auth off: dev mode
     subject, _ = current_caller()
     # Names no namespace: the caller may not see them all.
-    refusal = AuthInsufficientError(
-        f"principal {subject!r} does not administer tracker source {name!r}"
-    )
+    refusal = f"principal {subject!r} does not administer tracker source {name!r}"
     if not src.namespaces:
         # A row whose namespaces did not parse names none, and nobody
         # administers none (`all([])` would admit it).
-        raise refusal
+        raise AuthInsufficientError(refusal)
     admitted: list[bool] = []
     failed: list[bool] = []
     for ns, spec in sorted(src.namespaces.items()):
@@ -857,7 +1062,13 @@ async def _authority(org: str, name: str, need: Need) -> Any:
         # The server's refusal only when the reads that failed decided it.
         if _decides(need, [a or f for a, f in zip(admitted, failed, strict=True)]):
             note_answered_unverified()
-        raise refusal
+        # The note where the role wielded would administer what `need` names.
+        wielded = [
+            a or await authz.wielding_admits_read(auth, Role.ADMIN, org, ns)
+            for a, ns in zip(admitted, sorted(src.namespaces), strict=True)
+        ]
+        noted = _decides(need, wielded)
+        raise AuthInsufficientError(authz.unwielded_note(refusal, noted, auth))
     return src
 
 
@@ -893,7 +1104,7 @@ async def _admits(auth: AuthInfo, org: str, namespace: str, *, flagged: bool) ->
 async def _administers_restricted(auth: AuthInfo, org: str, namespace: str) -> bool:
     """`authz._check_restricted` at admin, mirrored rule for rule but the naming
     rule; the rules and why: docs/architecture/security.md, Restricted namespaces."""
-    from server.auth.delegation import ceiling_role, creator_account_active
+    from server.auth.delegation import creator_account_active, write_ceiling
 
     if not settings.restricted_serve or auth.org != org:
         return False
@@ -901,9 +1112,7 @@ async def _administers_restricted(auth: AuthInfo, org: str, namespace: str) -> b
     # subject's: it is held to the naming rule the subject's registration lifts.
     if auth.impersonated_by and not authz.names_namespace(auth, org, namespace):
         return False
-    if auth.write_namespaces and not auth.can_write(org, namespace):
-        return False
-    own = ceiling_role(auth, org, namespace, write=True)
+    own = write_ceiling(auth, org, namespace)
     if own is None or own.value < Role.ADMIN.value:
         return False
     if not await _holds_admin(org, namespace, auth.subject):
@@ -1043,7 +1252,9 @@ async def handle_tracker_source_remove(
     deactivated = await registry_sources.deactivate_source(input.org, name)
     await registry_sources.refresh_db_sources(force=True)
     await qa_intel.forget(name)
+    await _forget_feed(input.org, name)
     retired: list[str] = []
+    held: list[str] = []
     for ns in sorted(src.namespaces):
         try:
             out = await namespace_ops.handle_namespace_delete(
@@ -1051,11 +1262,18 @@ async def handle_tracker_source_remove(
             )
             if getattr(out, "deleted", False):
                 retired.append(ns)
+        except LegalHoldError:
+            held.append(ns)  # kept with its documents while the hold is active
         except Exception as e:  # noqa: BLE001 — the source is retired either way
             logger.warning(
                 "tracker.source.remove: namespace %s/%s not retired: %s", input.org, ns, e
             )
-    return TrackerSourceRemoveOutput(name=name, deactivated=deactivated, namespaces_retired=retired)
+    return TrackerSourceRemoveOutput(
+        name=name,
+        deactivated=deactivated,
+        namespaces_retired=retired,
+        namespaces_under_legal_hold=held,
+    )
 
 
 __all__ = [
@@ -1067,6 +1285,7 @@ __all__ = [
     "handle_tracker_source_list",
     "handle_tracker_source_remove",
     "handle_tracker_source_rotate",
+    "record_feed_run",
     "source_add_audit_subject",
     "source_rotate_audit_subject",
 ]

@@ -141,16 +141,16 @@ def _fact_intent_boosts(q: SearchQuery, params: dict[str, Any]) -> tuple[str, st
 def _fact_boost_terms(q: SearchQuery, params: dict[str, Any]) -> _FactRankTerms:
     """Phase 2 of `vector_search`: every additive boost / demotion term, as
     SQL, with its parameters bound into `params`."""
-    # Entity-filter boost: fractional overlap (3-of-3 ranks above 1-of-3),
-    # capped at 0.5.
+    # Entity-filter boost: the share of the filter's entities the row names (3-of-3
+    # ranks above 1-of-3), capped at 0.5. The names of one cluster are one entity, so a
+    # cluster's many names do not shrink the share of the others.
     entity_boost_expr = "0.0"
     if q.entity_filter:
-        _raw_ents = [t.lower() for t in q.entity_filter]
         entity_boost_expr = (
-            "0.5 * length(arrayIntersect(e.entities, {ents:Array(String)})) "
-            "/ greatest(toFloat32(length({ents:Array(String)})), 1.0)"
+            "0.5 * arrayCount(g -> hasAny(e.entities, g), {ent_groups:Array(Array(String))}) "
+            "/ greatest(toFloat32(length({ent_groups:Array(Array(String))})), 1.0)"
         )
-        params["ents"] = _raw_ents
+        params["ent_groups"] = q.entity_groups_lower()
 
     # Soft-metadata boosts (mirror entity_boost): when the caller opts into
     # tags_soft / category_soft, tag / category overlap becomes an additive rank
@@ -300,6 +300,22 @@ def _personalize_fact_terms(q: SearchQuery, params: dict[str, Any], t: _FactRank
     t.trust_boost_expr = trust_boost_expr
 
 
+# bm25_hybrid's semantic-neighbour bound, on the bare value distance.
+NEIGHBOUR_WITHIN = "value_distance < 0.6"
+
+
+def token_or_neighbour(neighbour: str = NEIGHBOUR_WITHIN) -> str:
+    """bm25_hybrid's predicate: a row that holds a query token, or a strong semantic
+    neighbour. `neighbour` tests the second half: the row's own distance, or the set of
+    near rows `_fact_leg_sql` reads from the codes (`_nearest_within_sql`)."""
+    return (
+        "(hasAnyTokens(e.content_excerpt_lc, {query_tokens:Array(String)}) "
+        "OR hasAnyTokens(e.content_excerpt_stem, {query_stem_tokens:Array(String)}) "
+        "OR hasAnyTokens(e.content_excerpt_lemma, {query_lemma_tokens:Array(String)}) "
+        f"OR {neighbour})"
+    )
+
+
 def _bm25_hybrid_rank_score(
     q: SearchQuery, where: list[str], params: dict[str, Any], t: _FactRankTerms
 ) -> str:
@@ -341,15 +357,11 @@ def _bm25_hybrid_rank_score(
         f"{t.chronological_boost_expr} + "
         f"{t.preference_boost_expr}"
     )
-    # Match on any query token OR a strong semantic neighbour (distance
-    # < 0.6); the OR keeps semantic-only hits the hybrid score should
-    # still surface.
-    where.append(
-        "(hasAnyTokens(e.content_excerpt_lc, {query_tokens:Array(String)}) "
-        "OR hasAnyTokens(e.content_excerpt_stem, {query_stem_tokens:Array(String)}) "
-        "OR hasAnyTokens(e.content_excerpt_lemma, {query_lemma_tokens:Array(String)}) "
-        "OR cosineDistance(e.embedding, {q:Array(Float32)}) < 0.6)"
-    )
+    # Match on any query token OR a strong semantic neighbour (value
+    # distance < 0.6); the OR keeps semantic-only hits the hybrid score
+    # should still surface. The fact statement (fact_sql) selects
+    # `value_distance` in every mode.
+    where.append(token_or_neighbour())
     return rank_score_expr
 
 
@@ -453,6 +465,7 @@ def _fact_mode_rank_score(
         # but overlap fraction drives ranking.
         params["tag_filter"] = list(q.tags)
         params["ent_filter"] = [t.lower() for t in q.entity_filter]
+        params["ent_groups"] = q.entity_groups_lower()
         tag_overlap = (
             (
                 "length(arrayIntersect(e.tags, {tag_filter:Array(String)})) / "
@@ -463,8 +476,8 @@ def _fact_mode_rank_score(
         )
         ent_overlap = (
             (
-                "length(arrayIntersect(e.entities, {ent_filter:Array(String)})) / "
-                "greatest(length({ent_filter:Array(String)}), 1)"
+                "arrayCount(g -> hasAny(e.entities, g), {ent_groups:Array(Array(String))}) / "
+                "greatest(length({ent_groups:Array(Array(String))}), 1)"
             )
             if q.entity_filter
             else "0.0"

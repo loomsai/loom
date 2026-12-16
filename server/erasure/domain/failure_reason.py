@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import json
 
+from server.code.domain.repo_groups import EDIT_OPS, scoped_audit_subject
 from server.core.errors import stored_caller_text
+from server.memory.domain.copy_rules import RUN_EVENT, scoped_run_subject
 
 # The failure_reason prefix of the recovery worker's terminal row: a saga at
 # its attempts budget whose row does not start with it was never abandoned.
@@ -55,9 +57,38 @@ def shown_reason(reason: str) -> str:
 _REASON_FIELDS = {"erasure.failed": "error", "erasure.abandoned": "last_error"}
 
 
-def caller_audit_subject(event_type: str, subject: str) -> str:
-    """An audit row's subject as `audit.list` and `erasure.export` return it: an
-    erasure's failure reason cut by `shown_reason`, any other subject as stored."""
+def caller_audit_subject(
+    event_type: str,
+    subject: str,
+    *,
+    readable_sources: frozenset[str] = frozenset(),
+    listed_members: frozenset[str] = frozenset(),
+) -> str:
+    """An audit row's subject as `audit.list`, `erasure.export` and a snapshot's audit
+    tail return it: an erasure's failure reason cut by `shown_reason`, a copy rule
+    run's subject by who reads its source, a repository group edit's by which of its
+    members `code.repos` lists to the caller, any other subject as stored.
+
+    A run's subject counts the memories of the rule's source namespace. It is answered
+    as stored, byte for byte, only when its `from_namespace` is in `readable_sources`,
+    the source namespaces the caller reads. Otherwise the counts are withheld
+    (`scoped_run_subject`), and a subject that is not a JSON object is withheld whole:
+    its source cannot be read from it. A group edit's subject names only the members
+    in `listed_members` and counts the others (`scoped_audit_subject`). Each default
+    withholds."""
+    if event_type in EDIT_OPS:
+        return scoped_audit_subject(subject, listed_members)
+    if event_type == RUN_EVENT:
+        try:
+            run = json.loads(subject)
+        except ValueError:
+            run = None
+        if not isinstance(run, dict):
+            return json.dumps(scoped_run_subject({}), sort_keys=True)
+        source = run.get("from_namespace")
+        if isinstance(source, str) and source in readable_sources:
+            return subject
+        return json.dumps(scoped_run_subject(run), sort_keys=True)
     field = _REASON_FIELDS.get(event_type)
     if field is None:
         return subject

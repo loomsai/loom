@@ -33,7 +33,7 @@ export interface XNode {
   valid_from: string;
   valid_to: string;
   community_id: number | null;
-  /** Chain from the seed to this node, seed first. */
+  /** The chain to this node: the stored name of the seed its first edge is on, then each node by its `entity`. */
   path: string[];
   /** The node before it on the path; null for the seed only. */
   parent: string | null;
@@ -69,9 +69,17 @@ export function hasEdgeFilters(f: EdgeFilters): boolean {
   return f.relations.size > 0 || f.provenance.size > 0;
 }
 
+// A first-hop node hangs off the root whichever spelling of the seed its edge is stored
+// on: `path[0]` names that spelling, which is not the node's place in the tree.
 function parentFromPath(n: TraversalNode, seed: string): string {
   const p = n.path || [];
-  return p.length >= 2 ? p[p.length - 2] : seed;
+  return p.length > 2 ? p[p.length - 2] : seed;
+}
+
+/** The node the edge to `n` leaves from: its parent node's name, or for a first-hop node
+ *  the stored name of the seed its edge is on. Shown wherever an edge is named. */
+export function edgeSource(n: Pick<XNode, "path" | "parent">): string | null {
+  return n.path.at(-2) ?? n.parent;
 }
 
 /** A `facts.traverse` result as a model. The seed is the tree's root and is
@@ -201,7 +209,7 @@ export function visibleNodes(m: WalkModel, f: EdgeFilters, collapsed: Set<string
   for (const p of pinned) {
     const n = m.nodes.get(p);
     if (!n) continue;
-    for (const e of n.path) if (e !== m.seed) keep.add(e);
+    for (const e of n.path.slice(1)) keep.add(e);
   }
   const passes = new Map<string, boolean>();
   const passChain = (n: XNode): boolean => {

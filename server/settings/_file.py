@@ -36,7 +36,9 @@ class SettingsFileError(ValueError):
 
 
 # `<<` (a merge) and `=` (the value key) are rewritten by the flatten itself.
-_YAML_SPECIAL_KEYS = frozenset({"tag:yaml.org,2002:merge", "tag:yaml.org,2002:value"})
+_YAML_MERGE = "tag:yaml.org,2002:merge"
+_YAML_VALUE = "tag:yaml.org,2002:value"
+_YAML_SPECIAL_KEYS = frozenset({_YAML_MERGE, _YAML_VALUE})
 
 
 def _load_yaml(f: Any) -> Any:
@@ -54,7 +56,37 @@ def _load_yaml(f: Any) -> Any:
             if node not in self._checked:
                 self._checked.add(node)
                 _own_keys_once(self, node)
-            super().flatten_mapping(node)
+            _merge(self, node)
+
+    # The merge-key spec's order: own keys win, then the first source of `<<: [...]`.
+    # The pairs go lowest first, since the constructor keeps the last of a key.
+    def _merge(loader: _Strict, node: yaml.MappingNode) -> None:
+        merged: list[tuple[yaml.Node, yaml.Node]] = []
+        own: list[tuple[yaml.Node, yaml.Node]] = []
+        for key_node, value_node in node.value:
+            if key_node.tag != _YAML_MERGE:
+                if key_node.tag == _YAML_VALUE:
+                    key_node.tag = "tag:yaml.org,2002:str"
+                own.append((key_node, value_node))
+                continue
+            if isinstance(value_node, yaml.SequenceNode):
+                sources, expected = value_node.value, "a mapping"
+            else:
+                sources, expected = [value_node], "a mapping or list of mappings"
+            pairs: list[list[tuple[yaml.Node, yaml.Node]]] = []
+            for source in sources:  # in document order, so an error names the first bad one
+                if not isinstance(source, yaml.MappingNode):
+                    raise yaml.constructor.ConstructorError(
+                        "while constructing a mapping",
+                        node.start_mark,
+                        f"expected {expected} for merging, but found {source.id}",
+                        source.start_mark,
+                    )
+                loader.flatten_mapping(source)
+                pairs.append(source.value)
+            for source_pairs in reversed(pairs):
+                merged.extend(source_pairs)
+        node.value = merged + own
 
     def _own_keys_once(loader: _Strict, node: yaml.MappingNode) -> None:
         seen: set[Any] = set()

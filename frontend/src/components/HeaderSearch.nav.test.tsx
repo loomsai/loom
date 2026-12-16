@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "../test/rtl";
+import { act, render, screen, waitFor } from "../test/rtl";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useStore } from "../lib/state";
@@ -56,6 +56,48 @@ describe("HeaderSearch namespace switch", () => {
     expect(useStore.getState().view).toBe("knowledge");
     expect(location.pathname).toBe("/library");
     expect(toast).toHaveBeenCalledWith("Switched to team-alerts", "info");
+  });
+
+  // Fails if the toast says a switch that has not happened: a page holding unsent work
+  // asks before the namespace changes, and may keep it.
+  it("says the switch when the namespace changes, not when it is asked for", async () => {
+    const setIdentity = useStore.getState().setIdentity;
+    let answer = () => {};
+    // A page that asks first: the switch waits for its answer.
+    useStore.setState({ setIdentity: (next) => void (answer = () => setIdentity(next)) });
+    try {
+      const user = userEvent.setup();
+      render(<HeaderSearch />);
+      await user.type(screen.getByRole("combobox", { name: "Search Loom" }), "alerts");
+      await user.click(await screen.findByRole("option", { name: /team-alerts/ }));
+      expect(useStore.getState().identity?.namespace).toBe("team");
+      expect(toast).not.toHaveBeenCalled();
+      act(() => answer());
+      await waitFor(() => expect(toast).toHaveBeenCalledWith("Switched to team-alerts", "info"));
+    } finally {
+      useStore.setState({ setIdentity });
+    }
+  });
+
+  // Fails if a switch the page kept from happening is said later, when another control
+  // makes the same switch and says nothing itself.
+  it("does not say a switch another control made after its own was kept from happening", async () => {
+    const setIdentity = useStore.getState().setIdentity;
+    // A page that asks first, and keeps its namespace.
+    useStore.setState({ setIdentity: () => {} });
+    try {
+      const user = userEvent.setup();
+      render(<HeaderSearch />);
+      await user.type(screen.getByRole("combobox", { name: "Search Loom" }), "alerts");
+      await user.click(await screen.findByRole("option", { name: /team-alerts/ }));
+      expect(useStore.getState().identity?.namespace).toBe("team");
+      // The namespace picker's switch to the namespace the search asked for.
+      act(() => setIdentity({ org: "dev", namespace: "team-alerts", agent: "dashboard" }));
+      expect(useStore.getState().identity?.namespace).toBe("team-alerts");
+      expect(toast).not.toHaveBeenCalled();
+    } finally {
+      useStore.setState({ setIdentity });
+    }
   });
 
   it("drops the URL keys that name an object of the namespace it left, and keeps the entry's state", async () => {

@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 
 import server.memory.app.handlers as mem_handlers
+from server.core import usage_counters
 from server.memory.api.models_common import MemorySetPeer, set_next_hint, set_peer_excerpt
 from server.memory.api.models_crud import MemorySetInput, MemorySetOutput
 from server.memory.app import conflicts as cf
@@ -25,6 +26,8 @@ from server.memory.app import stack as _stack_mod
 from server.memory.app import write as write_mod
 from server.memory.domain.conflicts import ConflictPeer, ConflictResult
 from server.memory.store import MemoryRow
+from server.memory.store import reads as memory_reads
+from server.memory.store.rows import identity_key
 from server.observability.event_args import project_result
 
 _NOW = datetime(2026, 9, 14, 12, 0, 0)
@@ -34,16 +37,24 @@ _PEER_ID = "33333333-3333-3333-3333-333333333333"
 class _CH:
     def __init__(self) -> None:
         self.inserts: list[tuple[str, list[dict[str, Any]]]] = []
+        self.heads = {}
+        self.usage_totals: list[dict[str, Any]] = []
 
     async def insert(self, table: str, rows: list[dict[str, Any]], **_: Any) -> None:
         """The graph-write marks a scheduled projection flushes are not the write under test."""
         if table not in ("loom.namespace_write_marks", "loom.graph_projections"):
             self.inserts.append((table, rows))
+        if table == "loom.memory":
+            self.heads.update({identity_key(row): dict(row) for row in rows})
 
     async def query_one(self, *_: Any, **__: Any) -> dict[str, Any] | None:
         return None
 
-    async def query_all(self, *_: Any, **__: Any) -> list[dict[str, Any]]:
+    async def query_all(self, sql: str, params: Any = None, **__: Any) -> list[dict[str, Any]]:
+        if "FROM loom.memory FINAL" in sql and "keys" in (params or {}):
+            return [self.heads[key] for key in params["keys"] if key in self.heads]
+        if sql == usage_counters.TOTALS_BY_ID:
+            return self.usage_totals
         return []
 
     async def execute(self, *_: Any, **__: Any) -> None:
@@ -131,8 +142,11 @@ def _wire(
     async def _none(*_: Any, **__: Any) -> None:
         return None
 
-    async def _by_id(*_: Any, **__: Any) -> MemoryRow | None:
-        return existing_by_id
+    async def _by_id(*_: Any, include_usage_totals: bool = False, **__: Any) -> MemoryRow | None:
+        if existing_by_id is None or not include_usage_totals:
+            return existing_by_id
+        [raised] = await memory_reads.overlay_usage_totals_many([existing_by_id], ch=ch)
+        return raised
 
     monkeypatch.setattr("server.memory.store.get_by_key", _none)
     monkeypatch.setattr("server.memory.store.get_by_id", _by_id)
@@ -153,6 +167,7 @@ def _wire(
         return "hash"
 
     monkeypatch.setattr("server.observability.audit.emit", _audit)
+    monkeypatch.setattr("server.observability.audit.emit_strict", _audit)
 
     async def _usage(**kw: Any) -> None:
         calls.usage.append(kw)
@@ -279,6 +294,31 @@ async def test_a_conflict_write_carries_verdict_peers_and_the_update_hint(monkey
 
 
 @pytest.mark.asyncio
+async def test_a_refused_substitution_answers_conflict_with_only_the_peers_left_live(
+    monkeypatch,
+) -> None:
+    # Two refined peers: one retires, the other outranks the new row and is left live.
+    kept_id = "44444444-4444-4444-4444-444444444444"
+    retired = _peer(similarity=0.97)
+    kept = _peer(memory_id=kept_id, memory_key="deploy_day_ops", similarity=0.9)
+    _wire(
+        monkeypatch,
+        ConflictResult(verdict="refines", peers=[retired, kept], refined_peers=[retired, kept]),
+    )
+
+    async def _refuse_one(*, refused: list[str], **_: Any) -> int:
+        refused.append(kept_id)
+        return 1
+
+    monkeypatch.setattr(cf, "apply_refines", _refuse_one)
+    out = await write_mod.handle_memory_set(_input())
+    assert out.conflict_verdict == "conflict"
+    assert [p.memory_id for p in out.peers] == [kept_id]
+    assert "memory.update(memory_key='deploy_day_ops'" in out.next
+    assert "'deploy_day'" not in out.next, "the retired row is not offered for an update"
+
+
+@pytest.mark.asyncio
 async def test_a_clear_write_has_an_empty_next_and_no_peers(monkeypatch) -> None:
     ch, _ = _wire(monkeypatch, ConflictResult(verdict="clear", peers=[]))
     out = await write_mod.handle_memory_set(_input())
@@ -307,7 +347,7 @@ async def test_a_merge_is_a_noop_with_an_evidence_event(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_repeated_merge_names_memory_pin(monkeypatch) -> None:
+async def test_a_repeated_merge_names_a_pinned_set(monkeypatch) -> None:
     _, _ = _wire(
         monkeypatch,
         ConflictResult(
@@ -316,7 +356,25 @@ async def test_a_repeated_merge_names_memory_pin(monkeypatch) -> None:
         existing_by_id=_existing_row(evidence_count=3),
     )
     out = await write_mod.handle_memory_set(_input())
-    assert "memory.pin(memory_key='deploy_day'" in out.next
+    assert "memory.set(memory_key='deploy_day', value=..., pinned=true)" in out.next
+
+
+@pytest.mark.asyncio
+async def test_a_merge_after_an_unfolded_merge_names_a_pinned_set(monkeypatch) -> None:
+    """The row still holds its write's count; an earlier merge's evidence event in the
+    usage totals is enough to make this merge a repeat."""
+    ch, _ = _wire(
+        monkeypatch,
+        ConflictResult(
+            verdict="merge", peers=[_peer(similarity=0.99)], existing_memory_id=_PEER_ID
+        ),
+        existing_by_id=_existing_row(evidence_count=1),
+    )
+    ch.usage_totals = [
+        {"memory_id": _PEER_ID, "evidence_count": 1, "recall_count": 0, "last_recalled_at": None}
+    ]
+    out = await write_mod.handle_memory_set(_input())
+    assert "memory.set(memory_key='deploy_day', value=..., pinned=true)" in out.next
 
 
 @pytest.mark.asyncio
@@ -329,7 +387,7 @@ async def test_a_merge_without_cosine_peers_names_the_row_it_merged_into(monkeyp
     out = await write_mod.handle_memory_set(_input())
     assert [p.memory_key for p in out.peers] == ["deploy_day"]
     assert out.peers[0].excerpt == "Deploys happen on Tuesday" and out.peers[0].similarity == 1.0
-    assert "memory.pin" in out.next
+    assert "pinned=true" in out.next
 
 
 @pytest.mark.asyncio
@@ -379,14 +437,16 @@ def test_next_hint_is_empty_on_the_common_cases() -> None:
     assert set_next_hint("merge", [peer]) == ""
     assert set_next_hint("conflict", []) == ""
     assert "memory.update(memory_key='k'" in set_next_hint("conflict", [peer])
-    assert "memory.pin(memory_key='k'" in set_next_hint("merge", [peer], repeated_merge=True)
+    assert "memory.set(memory_key='k', value=..., pinned=true)" in set_next_hint(
+        "merge", [peer], repeated_merge=True
+    )
     unlinked = set_next_hint("merge", [peer], relations_unlinked=True)
     # Restating them would merge again: no call is suggested.
     assert (
         unlinked == "verdict=merge: relations not linked: this merged into a row that is not yours."
     )
     both = set_next_hint("merge", [peer], repeated_merge=True, relations_unlinked=True)
-    assert both.startswith(unlinked) and "memory.pin(memory_key='k'" in both
+    assert both.startswith(unlinked) and "pinned=true" in both
     assert both.count("verdict=merge") == 1
 
 
@@ -431,3 +491,145 @@ def test_set_input_dry_run_defaults_off_and_output_defaults_are_empty() -> None:
     out = MemorySetOutput(version=1)
     assert out.conflict_verdict == "" and out.peers == [] and out.next == ""
     assert out.noop is False and out.dry_run is False
+
+
+@pytest.mark.asyncio
+async def test_only_a_stored_write_is_judged_against_the_scan_ceiling(monkeypatch) -> None:
+    from server.memory.app import scan_ceiling
+
+    flagged: list[tuple[str, str]] = []
+    monkeypatch.setattr(scan_ceiling, "flag_write", lambda org, ns: flagged.append((org, ns)))
+    ch, _ = _wire(monkeypatch, ConflictResult(verdict="clear", peers=[]))
+    await write_mod.handle_memory_set(_input(dry_run=True))
+    assert flagged == [] and ch.inserts == []
+    await write_mod.handle_memory_set(_input())
+    assert flagged == [("test", "personal")] and ch.inserts
+    # a merge stores nothing either
+    _wire(
+        monkeypatch,
+        ConflictResult(
+            verdict="merge", peers=[_peer(similarity=0.99)], existing_memory_id=_PEER_ID
+        ),
+        existing_by_id=_existing_row(),
+    )
+    assert (await write_mod.handle_memory_set(_input())).noop
+    assert flagged == [("test", "personal")]
+
+
+# --- the restate probe: the replaced value's restatements (`restates`) ---------
+
+_OWN_ID = "55555555-5555-5555-5555-555555555555"
+
+
+class _CountingEmbedder(_Embedder):
+    """Each provider request recorded."""
+
+    def __init__(self) -> None:
+        self.requests: list[list[str]] = []
+
+    async def embed_many(self, texts: list[str]) -> list[list[float]]:
+        self.requests.append(list(texts))
+        return [[float(i), 0.0, 0.0, 1.0] for i in range(len(texts))]
+
+
+def _revise(monkeypatch: pytest.MonkeyPatch, **cfg: Any) -> tuple[_CountingEmbedder, list[Any]]:
+    """`_wire` with a live row of `release_day` under the key, a counting embedder, the
+    write config `cfg` when given, and the restate probes the write ran."""
+    from server.memory.app import restates
+    from server.memory.domain.conflicts import WriteConfig
+
+    _wire(monkeypatch, ConflictResult(verdict="clear", peers=[]))
+    head = _existing_row().model_copy(
+        update={"memory_id": _OWN_ID, "memory_key": "release_day", "content_sha256": "sha-t"}
+    )
+
+    async def by_key(*_: Any, **__: Any) -> MemoryRow | None:
+        return head
+
+    monkeypatch.setattr("server.memory.store.get_by_key", by_key)
+    embedder = _CountingEmbedder()
+    monkeypatch.setattr(mem_handlers, "get_embedder", lambda: embedder)
+    monkeypatch.setattr(set_commit, "get_embedder", lambda: embedder)
+    if cfg:
+
+        async def prefetch(*_: Any) -> WriteConfig:
+            return WriteConfig(**cfg)
+
+        monkeypatch.setattr(cf, "prefetch_write_config", prefetch)
+    probes: list[Any] = []
+
+    async def read(probe: Any, *_: Any) -> list[dict[str, Any]]:
+        probes.append(probe)
+        return []
+
+    monkeypatch.setattr(restates, "_read_restaters", read)
+    return embedder, probes
+
+
+@pytest.mark.asyncio
+async def test_a_revision_embeds_the_replaced_value_in_the_same_request(monkeypatch) -> None:
+    embedder, probes = _revise(monkeypatch)
+    out = await write_mod.handle_memory_set(_input())
+    assert out.memory_id == _OWN_ID
+    (request,) = embedder.requests  # value, key, then the replaced value
+    assert len(request) == 3 and "Thursday" in request[0] and "Tuesday" in request[-1]
+    (probe,) = probes
+    assert (probe.successor_id, probe.successor_key, probe.op) == (
+        _OWN_ID,
+        "release_day",
+        "memory.set",
+    )
+    assert probe.new_value == '"Deploys happen on Thursday"' and probe.retired_sha == "sha-t"
+    assert probe.retired_embedding == [2.0, 0.0, 0.0, 1.0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["new_key", "dry_run", "proposal"])
+async def test_a_new_key_dry_run_or_proposal_embeds_no_replaced_value(
+    monkeypatch, case: str
+) -> None:
+    embedder, probes = _revise(monkeypatch)
+    if case == "new_key":
+
+        async def no_head(*_: Any, **__: Any) -> None:
+            return None
+
+        monkeypatch.setattr("server.memory.store.get_by_key", no_head)
+    await write_mod.handle_memory_set(
+        _input(dry_run=case == "dry_run", proposed=case == "proposal")
+    )
+    assert embedder.requests and all(len(r) <= 2 for r in embedder.requests)
+    assert all("Tuesday" not in text for r in embedder.requests for text in r)
+    assert probes == []
+
+
+@pytest.mark.asyncio
+async def test_a_retyped_set_probes_the_type_it_replaced_and_the_new_one(monkeypatch) -> None:
+    _, probes = _revise(monkeypatch)
+    await write_mod.handle_memory_set(_input(memory_type="preference"))
+    (probe,) = probes
+    assert (probe.retired_type, probe.successor_type) == ("semantic", "preference")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("memory_type", ["episodic", "profile"])
+async def test_a_set_retyped_to_a_type_with_no_vectors_probes_nothing(
+    monkeypatch, memory_type: str
+) -> None:
+    """A row with no vector is compared with no other: the plain insert embeds nothing,
+    the replaced value included, and runs no probe."""
+    embedder, probes = _revise(monkeypatch)
+    out = await write_mod.handle_memory_set(_input(memory_type=memory_type))
+    assert out.memory_id == _OWN_ID and out.version > 0
+    assert embedder.requests == [] and probes == []
+
+
+@pytest.mark.asyncio
+async def test_the_probe_reuses_the_write_config(monkeypatch) -> None:
+    from server.memory.domain.conflicts import WriteConfig
+
+    cfg = {"threshold": 0.8, "policy": "auto_reinforce", "allowlisted": {}}
+    _, probes = _revise(monkeypatch, memory_type="semantic", **cfg)
+    await write_mod.handle_memory_set(_input())
+    (probe,) = probes
+    assert probe.cfg == WriteConfig(memory_type="semantic", **cfg)

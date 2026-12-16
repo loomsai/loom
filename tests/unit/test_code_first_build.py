@@ -199,12 +199,22 @@ class _Repo:
     def __init__(self) -> None:
         self.ledger: dict[int, dict[str, Any]] = {}
         self.calls: list[tuple[int, str]] = []
+        # namespace -> its indexed head; none = nothing indexed, nothing to bound
+        self.heads: dict[str, str] = {}
+        # changes the ledger holds that merged after the indexed head
+        self.later: dict[int, dict[str, Any]] = {}
 
-    async def pr_merge_facts(self, org, ns, *, pr_number=0, merge_sha=""):
-        self.calls.append((pr_number, merge_sha))
+    async def all_state(self, org, ns):
+        head = self.heads.get(ns, "")
+        return {"git_head": {"value": head}} if head else {}
+
+    async def pr_merge_facts(self, org, ns, *, pr_number=0, merge_sha="", within_head=True):
+        if within_head:
+            self.calls.append((pr_number, merge_sha))
+        rows = self.ledger if within_head else {**self.ledger, **self.later}
         if pr_number:
-            return self.ledger.get(pr_number)
-        for row in self.ledger.values():
+            return rows.get(pr_number)
+        for row in rows.values():
             if row["merge_sha"].decode() == merge_sha:
                 return row
         return None
@@ -268,8 +278,9 @@ class _Git:
 
 @pytest.fixture
 def wired(monkeypatch):
-    from server.code.app.index import mirrors
+    from server.code.app.index import commit_coverage, mirrors
 
+    commit_coverage.reset()  # the ancestry answers are remembered per (mirror, commit, head)
     repo, git, src = _Repo(), _Git(), _Source()
     monkeypatch.setattr(mirrors, "_present", lambda cfg: True)
     monkeypatch.setattr(h, "CodeRepo", lambda: repo)
@@ -431,13 +442,36 @@ async def test_every_missing_input_is_a_named_cause(wired) -> None:
 
 @pytest.mark.asyncio
 async def test_a_host_without_the_mirror_names_the_gap_in_causes(wired, monkeypatch) -> None:
-    async def _cloning(cfg, op, *, head=""):
+    async def _cloning(cfg, *, op="", head=""):
         return "", "no_git_mirror: cloning o/code-r"
 
-    monkeypatch.setattr(h, "history_git_dir", _cloning)
+    monkeypatch.setattr(h, "history_dir", _cloning)
     out = await h.handle_code_first_build(CodeFirstBuildInput(org=ORG, namespace=NS, sha=MERGE))
     assert not out.mirror_known
     assert out.causes[-1] == "no_git_mirror: cloning o/code-r"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("org", "ns"), [("other-org", NS), (ORG, "code-unlisted")], ids=["other_org", "same_org"]
+)
+async def test_a_namespace_no_entry_indexes_reads_no_mirror(wired, monkeypatch, org, ns) -> None:
+    """ORG/NS is the scalar entry (`LOOM_CODE_*`). A namespace no entry indexes reads none
+    of its mirror and names why; the scalar entry's own namespace still reads it."""
+    import server.code.domain.index.repos as repos
+    from server.settings import settings
+    from tests.unit.code_fixtures import repo_config
+
+    _, git, _, _ = wired
+    scalar = repo_config(org=ORG, namespace=NS, git_dir="/mirror.git", git_branch="master")
+    monkeypatch.setattr(repos, "configured_repos", lambda: [scalar])
+    monkeypatch.setattr(settings, "code_org", ORG)
+    monkeypatch.setattr(settings, "code_namespace", NS)
+    out = await h.handle_code_first_build(CodeFirstBuildInput(org=org, namespace=ns, sha=MERGE))
+    assert not out.mirror_known and git.calls == []
+    assert out.causes[-1] == "no_git_mirror: the namespace has no repository entry"
+    out = await h.handle_code_first_build(CodeFirstBuildInput(org=ORG, namespace=NS, sha=MERGE))
+    assert out.mirror_known and git.calls
 
 
 @pytest.mark.asyncio
@@ -448,6 +482,101 @@ async def test_a_release_branch_sha_names_its_namespace(wired) -> None:
     assert out.verdict == "built" and out.first_build["minor_version"] == "26.3"
     assert out.containing_namespaces == ["code-clickhouse-26-3"]
     assert out.nearest_namespace == "code-clickhouse-26-3"
+
+
+def _readable(monkeypatch: pytest.MonkeyPatch, *namespaces: str) -> None:
+    """The caller may read these namespaces besides the one it addressed."""
+    from server.auth import authz
+
+    async def _reach(org, ns, role):
+        return ns in namespaces
+
+    monkeypatch.setattr(authz, "row_reach", _reach)
+
+
+def _answer(out: Any) -> dict[str, Any]:
+    return out.model_dump(exclude={"trace_run_id", "sha"})
+
+
+@pytest.mark.asyncio
+async def test_a_commit_the_indexed_head_does_not_contain_is_a_sha_nobody_knows(
+    wired, monkeypatch
+) -> None:
+    """The mirror holds NEXT, merged after the commit the namespace indexes. The answer
+    is the one for a sha the mirror lacks: no full sha, no commit time, no branch, and
+    the ledger is not asked by a sha the mirror did not expand. The head itself and
+    what it contains answer as before."""
+    repo, git, src, _ = wired
+    _readable(monkeypatch)
+    repo.heads = {NS: MERGE}
+    unknown = await h.handle_code_first_build(
+        CodeFirstBuildInput(org=ORG, namespace=NS, sha="f" * 10)
+    )
+    repo.calls.clear()
+    later = await h.handle_code_first_build(
+        CodeFirstBuildInput(org=ORG, namespace=NS, sha=NEXT[:10])
+    )
+    assert later.sha == NEXT[:10] and not later.mirror_known and not later.ledger_known
+    assert (later.verdict, later.causes) == ("unknown", ["sha_unknown"])
+    assert later.commit_time == "" and later.containing_branches == []
+    assert later.containing_namespaces == [] and later.nearest_namespace == ""
+    assert _answer(later) == _answer(unknown)
+    assert repo.calls == [(0, "")], "the ledger is keyed by a full sha"
+    assert ("branch", NEXT) not in git.calls
+
+    # The tracker's runs name the later change, by its commit and by its PR. It is not
+    # asked about a change the ledger or the mirror holds outside the head.
+    repo.later[118800] = {"pr_number": 118800, "merge_sha": NEXT.encode(), "merged_at": T0}
+    src.naming = [_row(NEXT, MERGE, 118800, 30)]
+    never = await h.handle_code_first_build(
+        CodeFirstBuildInput(org=ORG, namespace=NS, pr_number=424242)
+    )
+    src.calls.clear()
+    for subject in ({"sha": NEXT}, {"sha": NEXT[:10]}, {"pr_number": 118800}):
+        out = await h.handle_code_first_build(CodeFirstBuildInput(org=ORG, namespace=NS, **subject))
+        assert (out.verdict, out.causes) == ("unknown", ["sha_unknown"]), subject
+        assert out.first_build == {} and out.own_builds == [] and not out.ledger_known
+    assert src.calls == [], "no tracker read for a change outside the head"
+    assert out.model_dump(exclude={"trace_run_id", "pr_number"}) == never.model_dump(
+        exclude={"trace_run_id", "pr_number"}
+    )
+    src.naming = []
+
+    for inside in (MERGE, STALE):
+        out = await h.handle_code_first_build(
+            CodeFirstBuildInput(org=ORG, namespace=NS, sha=inside[:10])
+        )
+        assert out.sha == inside and out.mirror_known and out.containing_branches == ["master"]
+
+    async def _unread(org, ns):
+        raise RuntimeError("state read failed")
+
+    # A head that cannot be read is not "nothing indexed": the read fails, unanswered.
+    monkeypatch.setattr(repo, "all_state", _unread)
+    with pytest.raises(RuntimeError, match="state read failed"):
+        await h.handle_code_first_build(CodeFirstBuildInput(org=ORG, namespace=NS, sha=NEXT))
+
+
+@pytest.mark.asyncio
+async def test_a_commit_of_another_branch_is_known_through_a_namespace_the_caller_reads(
+    wired, monkeypatch
+) -> None:
+    """A release-branch commit asked of the trunk: the trunk's head does not contain it,
+    the release namespace's does. It is known when the caller may read that namespace,
+    which would answer the same, and a sha nobody knows when it may not."""
+    repo, _git, _src, _ = wired
+    repo.heads = {NS: MERGE, "code-clickhouse-26-3": REL}
+    _readable(monkeypatch, "code-clickhouse-26-3")
+    out = await h.handle_code_first_build(CodeFirstBuildInput(org=ORG, namespace=NS, sha=REL))
+    assert out.mirror_known and out.containing_namespaces == ["code-clickhouse-26-3"]
+
+    from server.code.app.index import commit_coverage
+
+    commit_coverage.reset()
+    _readable(monkeypatch)
+    out = await h.handle_code_first_build(CodeFirstBuildInput(org=ORG, namespace=NS, sha=REL))
+    assert not out.mirror_known and out.containing_namespaces == []
+    assert (out.verdict, out.causes) == ("unknown", ["sha_unknown"])
 
 
 def test_sdk_and_mcp_surfaces_name_the_op() -> None:

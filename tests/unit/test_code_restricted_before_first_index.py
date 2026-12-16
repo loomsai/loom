@@ -42,11 +42,21 @@ async def _pr_history_pass(cfg: Any, repo: AsyncMock) -> list[str]:
         called.append("items")
         return []
 
+    async def _window(*_a: Any, **_k: Any) -> Any:
+        called.append("window")
+        for pr in ():
+            yield pr
+
     with (
         patch("server.code.store.index.CodeRepo", return_value=repo),
         patch("server.code.domain.index.repos.configured_repos", return_value=[cfg]),
         patch("server.clients.github.merged_prs_since", _prs),
         patch("server.clients.github.github_items_since", _items),
+        patch("server.clients.github.merged_prs_window", _window),
+        patch.object(w, "asyncio", SimpleNamespace(sleep=AsyncMock())),  # search pacing
+        patch.object(w, "_walked", []),
+        patch.object(w, "_searched", {}),
+        patch("server.code.app.index.erasing.being_erased", AsyncMock(return_value=False)),
     ):
         await w.run_pass()
     return called
@@ -64,9 +74,9 @@ async def test_pr_history_writes_nothing_for_a_configured_entry_before_its_first
 @pytest.mark.asyncio
 async def test_pr_history_syncs_an_indexed_entry_and_a_self_service_one() -> None:
     indexed = repo_config(repo="Org/Private", github_token="tok")
-    assert "pulls" in await _pr_history_pass(indexed, _repo("a" * 40))
+    assert {"pulls", "window"} <= set(await _pr_history_pass(indexed, _repo("a" * 40)))
     added = repo_config(repo="Org/Added", github_token="tok", source="registry")
-    assert "pulls" in await _pr_history_pass(added, _repo(""))
+    assert {"pulls", "window"} <= set(await _pr_history_pass(added, _repo("")))
 
 
 def _mirror(tmp_path: Any) -> str:
@@ -269,6 +279,49 @@ def test_every_compiler_checkout_is_private_with_no_shared_gid(
         checkout, _bare, missing = resolve_checkout(cfg, "go")
         assert missing is None and (checkout / ".git").is_dir()
         assert _mode(str(checkout)) == 0o700  # git init keeps the directory's mode
+
+
+def test_restricted_entry_jvm_checkout_is_private(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No build file infers the JVM tier, so the producers inference knows leave its
+    checkout out; restrict_entry walks every compiler tier's."""
+    from server.code.app.index import bootstrap
+
+    monkeypatch.setattr("server.settings.settings.code_repos_shared_gid", None)
+    checkout = tmp_path / "co"
+    cfg = repo_config(
+        git_dir=_mirror(tmp_path),
+        scip_checkout_dir=str(checkout),
+        scip_producer="go",
+        scip_extra_producers=("jvm",),
+        classification="restricted",
+    )
+    jvm = tmp_path / "co.jvm"
+    jvm.mkdir()
+    os.chmod(jvm, 0o755)
+    bootstrap.restrict_entry(cfg)
+    assert _mode(str(jvm)) == 0o700
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_restricted_entry_go_cache_is_private(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch, shared: bool
+) -> None:
+    """A Go pass before entries were marked left its module cache entry world-readable:
+    restrict_entry takes the entry's cache directory back to 0700, the mode the Go tier
+    sets, also where its group is code_repos_shared_gid (which gives a mirror 2770)."""
+    from server.code.app.index import bootstrap
+
+    gid = tmp_path.stat().st_gid if shared else None
+    monkeypatch.setattr("server.settings.settings.code_repos_shared_gid", gid)
+    monkeypatch.setattr("server.settings.settings.code_scip_go_modcache", str(tmp_path / "gomod"))
+    cfg = repo_config(git_dir=_mirror(tmp_path), scip_producer="go", classification="restricted")
+    entry = tmp_path / "gomod" / cfg.org / cfg.namespace
+    (entry / "mod").mkdir(parents=True)
+    os.chmod(entry, 0o755)
+    bootstrap.restrict_entry(cfg)
+    assert _mode(str(entry)) == 0o700
 
 
 @pytest.mark.asyncio

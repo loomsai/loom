@@ -8,8 +8,11 @@ import asyncio
 import contextlib
 import hashlib
 import logging
+import math
 import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
+from typing import Any
 from urllib.parse import quote
 
 from server.code.api.models_ingest import (
@@ -21,36 +24,162 @@ from server.code.api.models_ingest import (
     CodeScipStatusOutput,
 )
 from server.code.app.common import invalidate_index_as_of, require_code_intel, resolve_code_identity
+from server.code.app.index import erasing
+from server.code.app.index.entry_lock import entry_lease_ttl_s
 from server.code.app.spans import set_code_span_attributes
 from server.code.domain.index.blame_range import sha_text
 from server.code.store.index import CodeRepo
-from server.core import leases
+from server.core import errors, leases, pg
 from server.core.background import TaskSet
 from server.core.errors import LoomServerError, NotFoundError, ValidationError, stored_caller_text
+from server.core.ttl_cache import TtlCache
 from server.settings import settings
 
 logger = logging.getLogger(__name__)
 
 
-_REFRESH_LOCKS: dict[tuple[str, str], asyncio.Lock] = {}
+# (org, ns) -> the lock a refresh here holds. One dropped while held lets one more trigger
+# past it to the lease.
+_REFRESH_LOCKS: TtlCache[tuple[str, str], asyncio.Lock] = TtlCache(
+    math.inf, name="code.refresh_locks", maxsize=10_000
+)
 _REFRESH_TASKS = TaskSet()
-# A refresh holds the namespace's lease while it runs, so CI calls that land on
-# different replicas run one pass, not one each; a dead holder's lease expires.
-_LEASE_TTL_S = 120  # not a setting: the lease takeover protocol between replicas
+
+
+# A refresh holds the namespace's lease while it runs. ClickHouse-only, CI calls that land
+# on different replicas then run one pass, not one each; in Postgres mode the ingest pass
+# holds it too, for each entry it runs, so that pass and a refresh never index one entry at
+# once. A dead holder's lease expires after the entry lock's TTL (`entry_lease_ttl_s`).
+def refresh_lease_name(org: str, ns: str) -> str:
+    return f"code_refresh:{quote(org, safe='')}/{quote(ns, safe='')}"
 
 
 async def _take_lease(org: str, ns: str) -> leases.Lease | None:
-    """The namespace's deployment-wide refresh lease; None when ClickHouse cannot be
-    asked (the process lock alone). LeaseBusy when another process holds it."""
-    name = f"code_refresh:{quote(org, safe='')}/{quote(ns, safe='')}"
+    """ClickHouse-only, the namespace's deployment-wide refresh lease, without waiting;
+    None when the store cannot be asked (the process lock alone). LeaseBusy when another
+    process holds it."""
+    name = refresh_lease_name(org, ns)
     try:
-        lease = await leases.take(name, ttl_s=_LEASE_TTL_S)
+        lease = await leases.take(name, ttl_s=entry_lease_ttl_s())
     except leases.LeaseUnavailable as e:
         logger.warning("code.refresh lease %s: %s", name, e.__cause__ or e)
         return None
     if lease is None:
         raise leases.LeaseBusy(name)
     return lease
+
+
+def _renewed(lease: leases.Lease | None) -> contextlib.AbstractAsyncContextManager[object]:
+    """`lease` renewed for the block and released after; nothing without one."""
+    return lease.renewed() if lease is not None else contextlib.nullcontext()
+
+
+@contextlib.asynccontextmanager
+async def _held_taken(lock: asyncio.Lock, lease: leases.Lease | None) -> AsyncIterator[bool]:
+    """ClickHouse-only, the lease taken before, renewed (and released) from before the
+    lock wait, so a refresh cancelled while it waits gives it up too, then the lock."""
+    async with _renewed(lease), lock:
+        yield True
+
+
+@contextlib.asynccontextmanager
+async def _held_waited(org: str, ns: str, lock: asyncio.Lock, wait_s: float) -> AsyncIterator[bool]:
+    """In Postgres mode, the lock, so a trigger here meanwhile answers `already_running`,
+    then the refresh lease once its holder gives it up, within `wait_s`; False when it
+    stayed held. LeaseUnavailable when the store did not answer: the refresh runs no pass
+    then, as the ingest pass runs no entry whose lease it could not take."""
+    async with lock:
+        name = refresh_lease_name(org, ns)
+        lease = await leases.take(name, ttl_s=entry_lease_ttl_s(), wait_s=wait_s)
+        if lease is None:
+            yield False
+            return
+        async with lease.renewed():
+            yield True
+
+
+async def _settle_links(org: str, ns: str, by: float) -> None:
+    """Follow the namespace's memory links and document anchors to the head the pass
+    indexed, together, until loop time `by`, so their state is current when the refresh
+    answers, not a worker interval later. Never raises."""
+    await asyncio.gather(_settle_memory(org, ns, by), _settle_documents(org, ns, by))
+
+
+async def _settle_memory(org: str, ns: str, by: float) -> None:
+    """The memory link recheck until `by`: links another pass is checking, a recheck that
+    fails and one cut at `by` are left to the link worker's next pass."""
+    from server.memory.app import code_link_recheck
+
+    await _settled(
+        "memory links", org, ns, by, lambda: code_link_recheck.recheck_repository(org, ns)
+    )
+
+
+async def _settle_documents(org: str, ns: str, by: float) -> None:
+    """The document anchor follow until `by`, left to the anchor worker as the memory leg
+    leaves its links."""
+    from server.knowledge.app import anchor_pass
+
+    await _settled("document anchors", org, ns, by, lambda: anchor_pass.follow_repository(org, ns))
+
+
+async def _settled(
+    what: str, org: str, ns: str, by: float, follow: Callable[[], Awaitable[Any]]
+) -> None:
+    from server.workers.status import log_pass_errors
+
+    cut = asyncio.timeout_at(by)
+    try:
+        async with cut:
+            result = await follow()
+    except leases.LeaseBusy:
+        logger.info("code.refresh(%s/%s): another pass is checking the %s", org, ns, what)
+    except Exception:
+        # the index is refreshed either way: the refresh answers for that alone
+        if cut.expired():
+            logger.warning("code.refresh(%s/%s): the %s check was cut short", org, ns, what)
+        else:
+            logger.exception("code.refresh(%s/%s): the %s check failed", org, ns, what)
+    else:
+        if result is not None:
+            log_pass_errors(logger, f"code.refresh({org}/{ns}) {what}", result.errors)
+
+
+async def _refresh_pass(org: str, ns: str) -> None:
+    """The ingest pass of the namespace, as a refresh runs it."""
+    from server.code.app.index.ingest_pass import run_pass
+
+    result = await run_pass(org, ns)
+    # The freshness envelope (as_of, 30 s cache) must not lag its own refresh.
+    invalidate_index_as_of(org, ns)
+    logger.info(
+        "code.refresh(%s/%s): ingested %d commit(s), head %s",
+        org,
+        ns,
+        result.commits,
+        result.head[:12],
+    )
+
+
+async def _one_refresh(
+    org: str, ns: str, held: contextlib.AbstractAsyncContextManager[bool]
+) -> bool:
+    """Whether a refresh's ingest pass ran to its end, under `held` (`_held_taken`,
+    `_held_waited`). An error taking `held` goes up: no pass ran."""
+    try:
+        async with held as free:
+            if not free:
+                logger.info("code.refresh(%s/%s): the lease stayed held; no pass ran", org, ns)
+                return False
+            try:
+                await _refresh_pass(org, ns)
+            except Exception:
+                logger.exception("code.refresh: ingest pass failed")
+                return False
+    except leases.LeaseLost:
+        logger.warning("code.refresh(%s/%s): lease lost; the pass stopped", org, ns)
+        return False
+    return True
 
 
 async def handle_code_refresh(input: CodeRefreshInput) -> CodeRefreshOutput:
@@ -61,25 +190,44 @@ async def handle_code_refresh(input: CodeRefreshInput) -> CodeRefreshOutput:
     agents see the new code in seconds instead of waiting out the poll
     interval. Runs the SAME ingest pass the worker runs (same watermark,
     same idempotent upserts), scoped to the addressed namespace, under the
-    namespace's lease across every replica — concurrent triggers for one
-    namespace coalesce wherever they land, and a trigger racing the poller is
-    harmless. A mirror this host lacks is cloned in the background, not in the pass.
+    namespace's lease across every replica. ClickHouse-only, concurrent triggers for
+    one namespace coalesce wherever they land, and a trigger racing the poller runs
+    beside it, harmlessly. In Postgres mode the poller's pass holds the lease of each
+    entry it runs, and may have fetched before the push: a trigger waits for the lease,
+    whoever holds it, then runs its own pass, so only triggers on one replica coalesce;
+    with `wait`, a wait the lease store cannot answer fails the call (503).
+    A mirror this host lacks is cloned in the background, not in the pass.
+    A pass that ran to its end is followed by the recheck of the memories linked to the
+    namespace's code (`_settle_links`), inside the wait when the caller waits.
 
     Only a CONFIGURED namespace can be refreshed: the addressed identity
     must match a repo entry (scalar config or LOOM_CODE_REPOS_JSON), else
     404. Branch choice lives in that config — CI can fire for any push,
-    but only branches an operator configured ever get indexed.
+    but only branches an operator configured ever get indexed. An entry another
+    Loom instance indexes is refused (`INDEXED_ELSEWHERE`): this deployment runs
+    no pass for it, and nothing is written.
 
     Works even when the poller worker is disabled, so a deployment can be
     trigger-only (LOOM_CODE_INGEST_ENABLED=false + CI calls after merge).
     """
-    from server.code.app.index.ingest_pass import run_pass
-    from server.code.domain.index.repos import repo_for_namespace
+    from server.code.domain.index.repos import (
+        INDEXED_ELSEWHERE,
+        externally_indexed,
+        repo_for_namespace,
+    )
 
     require_code_intel()
     org, ns = resolve_code_identity(input.org, input.namespace)
-    if repo_for_namespace(org, ns) is None:
+    cfg = repo_for_namespace(org, ns)
+    if cfg is None:
         raise NotFoundError(f"namespace {org}/{ns} is not configured for code indexing")
+    if externally_indexed(cfg):
+        raise ValidationError(
+            f"{org}/{ns} {INDEXED_ELSEWHERE}: this deployment runs no ingest pass for it",
+            code="INDEXED_ELSEWHERE",
+        )
+    if await erasing.being_erased(org, ns):
+        raise errors.ErasureRunningError(f"{org}/{ns} is being erased; refresh it after that")
     repo = CodeRepo()
     head_before = await repo.get_state(org, ns, "git_head")
     # Durable "CI reached us" breadcrumb. The poller keeps the index fresh
@@ -97,48 +245,40 @@ async def handle_code_refresh(input: CodeRefreshInput) -> CodeRefreshOutput:
         ),
     )
 
-    lock = _REFRESH_LOCKS.setdefault((org, ns), asyncio.Lock())
-    try:
-        # A fast answer for a pass already running here, not exclusion: two triggers
-        # can both get past it; the lease, or without one the lock, orders them.
-        if lock.locked():
-            raise leases.LeaseBusy(f"code_refresh:{org}/{ns}")
-        lease = await _take_lease(org, ns)
-    except leases.LeaseBusy:
-        return CodeRefreshOutput(
-            triggered=False,
-            already_running=True,
-            head_before=head_before,
-        )
-
-    async def _pass() -> None:
-        result = await run_pass(org, ns)
-        # The freshness envelope (as_of, 30 s cache) must not lag its own refresh.
-        invalidate_index_as_of(org, ns)
-        logger.info(
-            "code.refresh(%s/%s): ingested %d commit(s), head %s",
-            org,
-            ns,
-            result.commits,
-            result.head[:12],
-        )
-
-    async def _one_pass() -> None:
-        # Renewed (and released) from before the lock wait, so a pass cancelled
-        # while it waits gives the lease up too.
-        held: contextlib.AbstractAsyncContextManager[object] = (
-            lease.renewed() if lease is not None else contextlib.nullcontext()
-        )
+    lock = _REFRESH_LOCKS.get((org, ns))
+    if lock is None:
+        lock = asyncio.Lock()
+        _REFRESH_LOCKS.put((org, ns), lock)
+    already_running = CodeRefreshOutput(
+        triggered=False,
+        already_running=True,
+        head_before=head_before,
+    )
+    # A fast answer for a pass already running or waiting here, not exclusion: two
+    # triggers can both get past it; the lease, or without one the lock, orders them.
+    if lock.locked():
+        return already_running
+    lease: leases.Lease | None = None
+    if not pg.enabled():
         try:
-            async with held, lock:
-                await _pass()
-        except leases.LeaseLost:
-            logger.warning("code.refresh(%s/%s): lease lost; the pass stopped", org, ns)
-        except Exception:
-            logger.exception("code.refresh: ingest pass failed")
+            lease = await _take_lease(org, ns)
+        except leases.LeaseBusy:
+            return already_running
 
+    def held(wait_s: float) -> contextlib.AbstractAsyncContextManager[bool]:
+        if pg.enabled():
+            return _held_waited(org, ns, lock, wait_s)
+        return _held_taken(lock, lease)
+
+    loop = asyncio.get_running_loop()
     if input.wait:
-        await asyncio.wait_for(_one_pass(), timeout=input.wait_timeout_seconds)
+        # the links are followed in what the pass leaves of the wait, and never fail it
+        wait_ends = loop.time() + input.wait_timeout_seconds
+        # the wait for a pass that holds the lease counts against the timeout too; a wait
+        # the lease store does not answer fails the call (503), so CI sends it again
+        one = _one_refresh(org, ns, held(math.inf))
+        if await asyncio.wait_for(one, timeout=input.wait_timeout_seconds):
+            await _settle_links(org, ns, wait_ends)
         head_after = await repo.get_state(org, ns, "git_head")
         return CodeRefreshOutput(
             triggered=True,
@@ -147,7 +287,25 @@ async def handle_code_refresh(input: CodeRefreshInput) -> CodeRefreshOutput:
             head_after=head_after,
         )
 
-    _REFRESH_TASKS.spawn(_one_pass(), name="code-refresh")
+    async def _in_background() -> None:
+        from server.workers.registry import pass_deadline_seconds
+
+        try:
+            # as long as the poller's pass may hold the lease
+            ran = await _one_refresh(org, ns, held(pass_deadline_seconds("code_ingest")))
+        except leases.LeaseUnavailable as e:
+            logger.warning(
+                "code.refresh(%s/%s): the lease store did not answer; no pass ran: %s",
+                org,
+                ns,
+                e.__cause__ or e,
+            )
+            return
+        if ran:
+            # for as long as a pass of the link worker may run
+            await _settle_links(org, ns, loop.time() + settings.memory_code_links_max_pass_seconds)
+
+    _REFRESH_TASKS.spawn(_in_background(), name="code-refresh")
     return CodeRefreshOutput(
         triggered=True,
         already_running=False,

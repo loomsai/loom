@@ -7,3 +7,7 @@ integrations/grep-shim/bin/* -text
 integrations/cline/hooks/* -text
 integrations/*/skills/** -text
 skills/** -text
+# A sealed text is compared by its SHA-256, so its bytes never convert.
+bench/issue_fix_long/preregistration.txt -text
+bench/issue_fix_long/preregistration-full.txt -text
+bench/results/issue_fix_long.txt -text

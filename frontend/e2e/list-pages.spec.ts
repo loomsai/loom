@@ -244,6 +244,10 @@ for (const width of [375, 700, 1400]) {
             results: [0, 1].map((i) => ({
               memory_key: `alerts/2026-09-19/000${i}`,
               memory_type: "semantic",
+              agent: i === 0 ? "ingest-lane-partition-watchdog-agent" : "alert-bot",
+              user_id: "-",
+              session_id: "-",
+              version_text: "1",
               content_excerpt: "",
               distance: 0.3,
               similarity: 0.72 - i * 0.1,
@@ -439,6 +443,127 @@ test("the Profile's sections are a list with a selection toolbar", async ({ page
   await boxes.nth(2).click({ modifiers: ["Shift"] });
   await expect(page.getByRole("search", { name: "Search and filters" })).toContainText("3 selected");
   expect(await violations(page)).toEqual([]);
+});
+
+// The review a selection's Change… opens on /memories: a label, a lock or a lowered
+// confidence of the ticked rows. Each of the three forms is a state of its own, so each is
+// audited; the page's fixture has no answer for the preview, so the case gives one.
+test("a selection's Change… previews a label, passes axe and returns the focus", async ({ page }) => {
+  await open(page, "/memories");
+  const posted: unknown[] = [];
+  // Every posted key would change, at the version the fixture's rows list.
+  await page.route("**/v1/memory.apply", async (route) => {
+    const body = route.request().postDataJSON() as { target: { keys: string[] } };
+    posted.push(body);
+    const rows = body.target.keys.map((memory_key) => ({
+      memory_key,
+      status: "would_apply",
+      version_text: "1",
+      detail: "",
+      pinned: false,
+      verified: false,
+      has_files: false,
+    }));
+    await route.fulfill({
+      json: {
+        dry_run: true,
+        matched: rows.length,
+        applied: 0,
+        would_apply: rows.length,
+        refused: 0,
+        noop: 0,
+        failed: 0,
+        truncated: false,
+        protected: { pinned: 0, verified: 0, has_files: 0 },
+        rows,
+      },
+    });
+  });
+  const boxes = page.locator("main .list-row").getByRole("checkbox");
+  await boxes.nth(0).click();
+  await boxes.nth(1).click();
+  const bar = page.getByRole("search", { name: "Search and filters" });
+  const change = bar.getByRole("button", { name: "Change…", exact: true });
+  await change.click();
+  const dialog = page.getByRole("dialog", { name: "Label 2 memories" });
+  const option = (name: string) => page.getByRole("radio", { name, exact: true });
+  await expect(option("Label")).toBeFocused();
+
+  await option("Lock").click();
+  await expect(page.getByRole("dialog", { name: "Lock 2 memories" })).toBeVisible();
+  await option("For").click();
+  await expect(page.getByLabel("Lock for")).toBeVisible();
+  expect(await violations(page), "the Lock form").toEqual([]);
+  await option("Lower confidence").click();
+  await expect(page.getByRole("dialog", { name: "Lower the confidence of 2 memories" })).toBeVisible();
+  expect(await violations(page), "the Lower confidence form").toEqual([]);
+  await option("Label").click();
+
+  await dialog.getByLabel("Tags (comma-separated)").fill("q3, stale");
+  await dialog.getByLabel("Reason").fill("quarter close");
+  await dialog.getByRole("button", { name: "Preview", exact: true }).click();
+  const table = dialog.getByRole("table", { name: "Selected memories" });
+  await expect(table.getByRole("row").filter({ hasText: "Will label" })).toHaveCount(2);
+  await expect(dialog.getByRole("button", { name: "Apply to 2 memories" })).toBeEnabled();
+  expect(await violations(page), "the Label form with its preview").toEqual([]);
+  expect(posted.length).toBeGreaterThan(0);
+  for (const body of posted)
+    expect(body).toMatchObject({ dry_run: true, action: "label", label: { tags: ["q3", "stale"], mode: "add" } });
+
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(change).toBeFocused();
+  await expect(bar).toContainText("2 selected");
+});
+
+// Pin, Change…, Expire… and Delete… beside the widest count a page gives. The actions fold
+// into the Actions menu on the bar's own width, so the case finds the narrowest viewport
+// that draws the four inline and reads the fit there: no viewport or sidebar width is assumed.
+test("the four bulk actions fit the Memories toolbar", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("loom_page_size_memories_v1", "100"));
+  await installApi(page, { memoryRows: 100 });
+  await page.goto("/memories");
+  await expect(page.locator(LOADED_ROW).first()).toBeVisible();
+  await page.locator("main .list-row").getByRole("checkbox").first().click();
+  const bar = page.getByRole("search", { name: "Search and filters" });
+  await bar.getByRole("checkbox", { name: /^Select all/ }).click();
+  await expect(bar).toContainText("100 selected");
+  const change = bar.getByRole("button", { name: "Change…", exact: true });
+  const menu = bar.getByRole("button", { name: "Actions", exact: true });
+  const fits = async (width: number) => {
+    await expect
+      .poll(() => bar.evaluate((el) => el.scrollWidth - el.clientWidth), { message: `overflow at ${width} px` })
+      .toBeLessThanOrEqual(1);
+    expect((await bar.boundingBox())?.height, `height at ${width} px`).toBe(48);
+  };
+  let folded = 0;
+  for (const width of [768, 800, 900, 1280]) {
+    await page.setViewportSize({ width, height: 900 });
+    await fits(width);
+    if (await change.isVisible()) {
+      await expect(menu).toBeHidden();
+      continue;
+    }
+    folded = width;
+    await menu.click();
+    await expect(page.getByRole("menuitem", { name: "Change…" })).toBeVisible();
+    await page.keyboard.press("Escape");
+  }
+  expect(folded, "a width at which the actions fold").toBeGreaterThan(0);
+  // From the widest width that folds, a pixel at a time, to the first that does not.
+  let width = folded;
+  await page.setViewportSize({ width, height: 900 });
+  await expect(change).toBeHidden();
+  while (!(await change.isVisible()) && width < folded + 200) {
+    width += 1;
+    await page.setViewportSize({ width, height: 900 });
+  }
+  await fits(width);
+  for (const name of ["Pin", "Change…", "Expire…", "Delete…"])
+    await expect(bar.getByRole("button", { name, exact: true })).toBeVisible();
+  await expect(menu).toBeHidden();
+  const barWidth = Math.round((await bar.boundingBox())?.width ?? 0);
+  test.info().annotations.push({ type: "narrowest_inline", description: `viewport ${width} px, bar ${barWidth} px` });
 });
 
 // The Recall Lab bar rules use Click UI's radius tokens, not raw 4 px and 2 px (the

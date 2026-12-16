@@ -235,6 +235,17 @@ def prec_env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     monkeypatch.setattr(repo, "_default_client", lambda: _CH())
     monkeypatch.setattr(settings, "memory_ask_precedents", True)
     monkeypatch.setattr("server.memory.app.ask.handler._schedule_cited_used", lambda *a, **k: None)
+    # A store that answers: a read that fails here would make every answer a fallback's.
+    from server.memory.app.ask.context_blocks import AskKnowledge
+
+    async def no_pending(**_k: Any) -> int:
+        return 0
+
+    async def no_knowledge(*_a: Any, **_k: Any) -> AskKnowledge:
+        return AskKnowledge()
+
+    monkeypatch.setattr("server.memory.app.pending_disclosure.pending_extraction", no_pending)
+    monkeypatch.setattr("server.memory.app.ask.pipeline.knowledge_passages", no_knowledge)
     return env
 
 
@@ -331,6 +342,108 @@ async def test_flag_off_and_per_request_false_are_strict_noops(
     # per-request True opts in over the off flag
     await _ask(precedents=True)
     assert len(prec_env.inserts) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_window_row_whose_upstream_changed_is_named_and_keeps_no_precedent(
+    prec_env,
+) -> None:
+    """A row a memory it rests on changed under (`upstream_changed`) is marked in the
+    synthesis window and named in `upstream_changed_keys`. The answer written over it
+    neither reuses the precedent the same window stored before the change, nor is stored:
+    settling the note changes no row of the window."""
+    first = await _ask()
+    assert first.upstream_changed_keys == [] and len(prec_env.inserts) == 1
+    prec_env.hits[0].upstream_changed = True
+    out = await _ask()
+    assert out.source == "synthesized" and len(prec_env.llm.calls) == 2
+    assert len(prec_env.inserts) == 1
+    assert out.upstream_changed_keys == ["m1"]
+    window = prec_env.llm.calls[-1][1]
+    line = next(ln for ln in window.splitlines() if "[m1]" in ln)
+    assert "rests on a memory that changed after this one was written" in line
+    assert "rests on a memory that changed" not in next(
+        ln for ln in window.splitlines() if "[m2]" in ln
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_answer_a_fallback_served_is_no_precedent(
+    prec_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its reuse would serve the smaller answer without the `degraded` that named it."""
+    import server.memory.app.search as hsearch
+    from server.observability import degradations
+    from tests.unit.test_memory_ask import _search_output
+
+    async def degraded_search(search_input: Any):
+        degradations.partial("memory.search", "lexical_leg_dropped", ConnectionError())
+        return _search_output(list(prec_env.hits))
+
+    monkeypatch.setattr(hsearch, "handle_memory_search", degraded_search)
+    degradations.begin()
+    out = await _ask()
+    assert out.source == "synthesized" and prec_env.inserts == []
+
+
+@pytest.mark.asyncio
+async def test_an_answer_whose_code_search_cut_its_literal_read_is_no_precedent(
+    prec_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cut names nothing, but a later ask's grounding may read the definition it
+    dropped, so the answer is not kept for reuse."""
+    import server.memory.app.code_grounding as grounding
+    from server.code.app.search import definitions
+    from server.observability import degradations
+
+    class _Slow:
+        async def literal_function_chunks(self, *a: Any, **k: Any) -> list[Any]:
+            await asyncio.sleep(60)
+            return []
+
+    async def grounded(query: str, search_input: Any, pool: list[Any], settings: Any):
+        with degradations.unit():  # the code.search run the grounding calls
+            work: dict[str, int] = {}
+            literal = ["quota-exceeded"]
+            await definitions._literal_leg(
+                _Slow(),
+                "o",
+                "n",
+                "m",
+                literal,
+                seconds=0.001,
+                work=work,
+                path_prefix="",
+                scope=None,
+            )
+        return pool
+
+    monkeypatch.setattr(grounding, "apply_code_grounding", grounded)
+    degradations.begin()
+    out = await _ask()
+    assert out.source == "synthesized" and prec_env.inserts == []
+    assert degradations.current() == []
+
+
+@pytest.mark.asyncio
+async def test_an_answer_whose_code_grant_was_unread_is_no_precedent(
+    prec_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bound code index's grant could not be read, so the answer lacks the grounding
+    the caller may be allowed: it says so and is not stored."""
+    import server.auth.authz as authz
+    from server.observability import degradations
+    from server.settings import settings
+
+    async def _unverified(*a: Any, **k: Any) -> None:
+        return None
+
+    monkeypatch.setattr(settings, "memory_ask_code_namespace", "code-x")
+    monkeypatch.setattr(authz, "row_reach", _unverified)
+    degradations.begin()
+    out = await _ask()
+    assert out.source == "synthesized" and prec_env.inserts == []
+    assert "identity: code_grounding_unverified" in degradations.current()
 
 
 @pytest.mark.asyncio

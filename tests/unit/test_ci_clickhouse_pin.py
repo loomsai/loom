@@ -3,17 +3,33 @@
 The unit job copies its clickhouse binary out of that image, so the
 clickhouse-local checks and the integration server parse the same SQL, and
 `latest` moving mid-run cannot split them. A release bundle names the release
-its run migrated, schema-checked and smoke-tested.
+its run migrated, schema-checked and smoke-tested. One CI job takes the other
+release the run resolved, the newest patch of the oldest minor Loom runs on, and
+runs the integration cases marked `oldest_clickhouse` on it.
 """
 
 from __future__ import annotations
 
+import os
+import re
+import shutil
+import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
+import pytest
 import yaml
 
-WORKFLOWS = Path(__file__).resolve().parents[2] / ".github" / "workflows"
+from server.core.schema.preflight import MIN_VERSION
+
+ROOT = Path(__file__).resolve().parents[2]
+WORKFLOWS = ROOT / ".github" / "workflows"
+LOOKUP = Path("dev") / "clickhouse_release.sh"
+PREFLIGHT = Path("server") / "core" / "schema" / "preflight.py"
 RESOLVED = "${{ needs.clickhouse.outputs.image }}"
+OLDEST = "${{ needs.clickhouse.outputs.oldest_image }}"
+OLDEST_JOB = "integration-oldest"
+FLOOR = ".".join(map(str, MIN_VERSION))
 
 
 def _jobs(name: str) -> dict[str, dict]:
@@ -42,10 +58,11 @@ def test_ci_jobs_that_run_clickhouse_take_the_resolved_release() -> None:
             for s in job["steps"]
         )
     }
-    assert {"unit", "schema-check", "integration"} <= set(jobs)
+    assert {"unit", "schema-check", "integration", OLDEST_JOB} <= set(jobs)
     for name, job in jobs.items():
         assert "clickhouse" in _needs(job), name
-        assert _env(job)["LOOM_CLICKHOUSE_IMAGE"] == RESOLVED, name
+        release = OLDEST if name == OLDEST_JOB else RESOLVED
+        assert _env(job)["LOOM_CLICKHOUSE_IMAGE"] == release, name
 
 
 def test_no_ci_job_names_a_clickhouse_image_itself() -> None:
@@ -66,7 +83,7 @@ def test_the_release_bundle_and_its_smoke_take_the_checked_release() -> None:
 
 def test_a_failed_lookup_fails_its_step() -> None:
     """`echo "image=$(…)"` exits 0 when the lookup fails; an assignment does not."""
-    for name in ("ci.yml", "release.yml", "docker-smoke.yml"):
+    for name in ("ci.yml", "release.yml", "docker-smoke.yml", "cell-nightly.yml"):
         for line in (WORKFLOWS / name).read_text().splitlines():
             if '>> "$GITHUB_OUTPUT"' in line:
                 assert "$(" not in line, (name, line)
@@ -75,7 +92,7 @@ def test_a_failed_lookup_fails_its_step() -> None:
 def test_the_release_checks_its_clickhouse_before_pinning_it() -> None:
     job = _jobs("release.yml")["clickhouse"]
     script = "\n".join(step.get("run", "") for step in job["steps"])
-    assert "server.core.schema.migrate" in script and "make schema-check" in script
+    assert "server.cli migrate" in script and "make schema-check" in script
     assert "clickhouse" in _needs(_jobs("release.yml")["verify"])
 
 
@@ -94,3 +111,118 @@ def test_a_dispatch_names_its_clickhouse_through_the_environment() -> None:
     assert step["env"]["CLICKHOUSE_IMAGE"] == "${{ inputs.clickhouse_image }}"
     assert "inputs." not in step["run"]
     assert "scripts/release/release_clickhouse.sh" in step["run"]
+
+
+def test_the_clickhouse_job_resolves_the_oldest_release_too() -> None:
+    """Fails when the job has no `oldest_image` output or never looks that release up."""
+    job = _jobs("ci.yml")["clickhouse"]
+    assert job["outputs"]["oldest_image"] == "${{ steps.resolve.outputs.oldest_image }}"
+    (step,) = [s for s in job["steps"] if s.get("id") == "resolve"]
+    assert "oldest_image=$(bash dev/clickhouse_release.sh oldest)" in step["run"]
+    assert 'echo "oldest_image=$oldest_image" >> "$GITHUB_OUTPUT"' in step["run"]
+
+
+def test_the_oldest_job_runs_the_marked_cases_in_the_integration_posture() -> None:
+    """Fails when the job's environment differs from the integration job's by more than
+    the release, when it tests before it migrated and booted, or when it runs another
+    selection than the marker's."""
+    jobs = _jobs("ci.yml")
+    job = jobs[OLDEST_JOB]
+    assert job["env"] == {**jobs["integration"]["env"], "LOOM_CLICKHOUSE_IMAGE": OLDEST}
+    scripts = [step.get("run", "") for step in job["steps"]]
+    words = ("ci_start_clickhouse.sh", "server.cli migrate", "scripts/serve.sh", "pytest ")
+    at = [next(i for i, script in enumerate(scripts) if word in script) for word in words]
+    assert at == sorted(at)
+    assert scripts[at[-1]].split()[:2] == ["pytest", "tests/integration"]
+    assert "-m oldest_clickhouse" in scripts[at[-1]]
+
+
+Lookup = Callable[..., subprocess.CompletedProcess[str]]
+
+
+@pytest.fixture
+def asked(tmp_path: Path) -> Path:
+    """The file the stub `docker` appends each image it is asked about to."""
+    return tmp_path / "asked"
+
+
+@pytest.fixture
+def lookup(tmp_path: Path, asked: Path) -> Lookup:
+    """Run a copy of the lookup script beside a copy of the preflight module (or the text
+    `floor` gives it), with a `docker` on PATH that answers `version` for any image."""
+    tree = tmp_path / "tree"
+    for path in (LOOKUP, PREFLIGHT):
+        (tree / path).parent.mkdir(parents=True)
+        shutil.copy(ROOT / path, tree / path)
+    docker = tmp_path / "bin" / "docker"
+    docker.parent.mkdir()
+    # Called as: docker buildx imagetools inspect <image> --format <template>
+    docker.write_text('#!/bin/sh\necho "$4" >> "$STUB_ASKED"\necho "$STUB_VERSION"\n')
+    docker.chmod(0o755)
+
+    def run(*args: str, version: str, floor: str | None = None) -> subprocess.CompletedProcess[str]:
+        if floor is not None:
+            (tree / PREFLIGHT).write_text(floor)
+        env = {
+            **os.environ,
+            "PATH": f"{docker.parent}{os.pathsep}{os.environ['PATH']}",
+            "STUB_ASKED": str(asked),
+            "STUB_VERSION": version,
+        }
+        return subprocess.run(
+            ["bash", str(tree / LOOKUP), *args], env=env, capture_output=True, text=True
+        )
+
+    return run
+
+
+def test_the_oldest_release_is_the_newest_patch_of_the_floor_preflight_names(
+    lookup: Lookup, asked: Path
+) -> None:
+    """Fails when the script cannot read the `MIN_VERSION` line as the module writes it,
+    or asks the registry about another tag than that minor's."""
+    result = lookup("oldest", version=f"{FLOOR}.5.143")
+    assert result.stdout == f"clickhouse/clickhouse-server:{FLOOR}.5.143\n", result.stderr
+    assert asked.read_text().split() == [f"clickhouse/clickhouse-server:{FLOOR}"]
+
+
+def test_the_floor_is_read_from_min_version_and_never_from_the_script(
+    lookup: Lookup, asked: Path
+) -> None:
+    """Fails when the script holds a release of its own: a floor that moves in the
+    preflight module would leave the job on the release the script names."""
+    result = lookup("oldest", version="31.2.7.9", floor="MIN_VERSION = (31, 2)\n")
+    assert result.stdout == "clickhouse/clickhouse-server:31.2.7.9\n", result.stderr
+    assert asked.read_text().split() == ["clickhouse/clickhouse-server:31.2"]
+    assert not re.search(r"\d+\.\d+", (ROOT / LOOKUP).read_text())
+
+
+@pytest.mark.parametrize("version", ["31.3.1.1", "31.20.1.1", "3112.1.1", "31.2.1", "head", ""])
+def test_a_minor_tag_that_names_no_release_of_that_minor_is_refused(
+    lookup: Lookup, version: str
+) -> None:
+    result = lookup("oldest", version=version, floor="MIN_VERSION = (31, 2)\n")
+    assert (result.returncode, result.stdout) == (1, "")
+    assert "clickhouse/clickhouse-server:31.2 names no release version" in result.stderr
+
+
+def test_a_floor_the_script_cannot_read_fails_before_any_lookup(
+    lookup: Lookup, asked: Path
+) -> None:
+    result = lookup("oldest", version="31.2.7.9", floor="MIN_VERSION: tuple = (31, 2)\n")
+    assert (result.returncode, result.stdout) == (1, "")
+    assert "MIN_VERSION" in result.stderr and not asked.exists()
+
+
+def test_without_an_argument_the_release_latest_names_is_printed(
+    lookup: Lookup, asked: Path
+) -> None:
+    result = lookup(version="31.9.18.11")
+    assert result.stdout == "clickhouse/clickhouse-server:31.9.18.11\n", result.stderr
+    assert asked.read_text().split() == ["clickhouse/clickhouse-server:latest"]
+
+
+def test_an_argument_the_script_does_not_know_is_a_usage_error(lookup: Lookup, asked: Path) -> None:
+    result = lookup("newest", version="31.9.18.11")
+    assert (result.returncode, result.stdout) == (2, "")
+    assert not asked.exists()

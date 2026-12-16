@@ -28,6 +28,7 @@ from server.code.api.models_symbol import (
     CodeCandidateSiteWire,
 )
 from server.code.domain.extract.treesitter import lang_for_path
+from server.observability import degradations
 
 if TYPE_CHECKING:
     from server.code.store.index import CodeRepo
@@ -186,6 +187,7 @@ async def caller_candidates(
     try:
         rows = await repo.live_call_misses_for_names(org, ns, names, limit=CANDIDATE_READ_CAP)
     except Exception as e:  # noqa: BLE001 — a disclosure never fails the answer
+        degradations.partial("code_index", "candidate_sites_unread", e)
         logger.debug("candidate-site read skipped: %s", e)
         return _block(
             [],
@@ -263,7 +265,8 @@ async def callee_candidates(
     for path in paths:
         try:
             rows = await repo.live_call_misses_for_path(org, ns, path)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001 — a disclosure never fails the answer
+            degradations.partial("code_index", "candidate_sites_unread", e)
             logger.debug("candidate-site read skipped: %s", e)
             failed = True
             continue
@@ -333,7 +336,8 @@ async def overrides_of(
             edge_kinds=["overrides"],
             limit=OVERRIDE_FANOUT_CAP + 1,
         )
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001 — the direct callers are served without them
+        degradations.partial("code_index", "override_callers_dropped", e)
         logger.debug("overrides read skipped: %s", e)
         return [], False
     out: list[dict[str, Any]] = []

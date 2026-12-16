@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import stat
@@ -18,10 +19,52 @@ from pathlib import Path
 
 import pytest
 from loom import credentials
+from loom._address import SERVER_PLACEHOLDER, server_shown
 
 ROOT = Path(__file__).resolve().parents[2]
 CREDENTIALS_TS = ROOT / "sdk" / "typescript" / "src" / "credentials.ts"
+ADDRESS_TS = CREDENTIALS_TS.with_name("address.ts")
 SERVER = "https://loom.example"
+
+# A server address as a text of either SDK shows it. A host in upper case, a default
+# port and a scheme in upper case are left out: the Python rule writes them as its HTTP
+# library does, the TypeScript rule as given.
+_SHOWN = "https://loom.example/base"
+_ADDRESS_SHOWN = {
+    _SHOWN: _SHOWN,
+    "https://ci:made-up@loom.example/base": _SHOWN,
+    "https://made-up@loom.example/base": _SHOWN,
+    "https://me@corp:made-up@loom.example/base": _SHOWN,
+    "https://loom.example/base?key=word": _SHOWN,
+    "https://loom.example/base#frag": _SHOWN,
+    "https://loom.example/base?": _SHOWN,
+    "https://loom.example/base#": _SHOWN,
+    "https://ci:made-up@loom.example/base?key=word#frag": _SHOWN,
+    "https://loom.example/@team": SERVER_PLACEHOLDER,
+    "https://ci:8443/made-up@loom.example": SERVER_PLACEHOLDER,
+    "https://ci:made-up@loom.example:port": SERVER_PLACEHOLDER,
+    "ci:made-up@loom.example": SERVER_PLACEHOLDER,
+    "not a url?x": SERVER_PLACEHOLDER,
+    "not a url": "not a url",
+    "https://loom.example/%40team": "https://loom.example/%40team",
+}
+
+# Where a text of the TypeScript sign-in and of the Ruby client is written, with the
+# names a server address is read under there.
+_RUBY = ROOT / "sdk" / "ruby" / "lib" / "clickhouse" / "loom"
+_RUBY_ADDRESS = r"#\{(?:@base_url|base_url|provider\.origin)\}"
+_ADDRESS_TEXTS = {
+    CREDENTIALS_TS: r"\$\{(?:server|entry\.server|this\.server|base)\}",
+    _RUBY / "client.rb": _RUBY_ADDRESS,
+    _RUBY / "credentials.rb": _RUBY_ADDRESS,
+    _RUBY / "configuration.rb": _RUBY_ADDRESS,
+}
+# `login` prints the address it signs in at, which it refuses unless the rule shows it
+# as given.
+_CHECKED = {
+    'if (missing.length) throw new LoomError(`${base} answered a sign-in without ${missing.join(", ")}`);',
+    "echo(`Signed in to ${base} as ${info.subject} (${info.org}).`);",
+}
 
 # The source imports its siblings as `./errors.js`, as the compiler wants:
 # resolve each to the `.ts` file beside it.
@@ -111,6 +154,50 @@ def _run(argv: list[str], home: Path) -> str:
     done = subprocess.run(argv, env=_env(home), capture_output=True, text=True, timeout=60)
     assert done.returncode == 0, done.stderr
     return done.stdout.strip().splitlines()[-1]
+
+
+def test_typescript_shows_a_server_address_as_python_does(home, tmp_path) -> None:
+    """Fails when the TypeScript `serverShown` and the Python `server_shown` show an
+    address differently, or either shows more of it than scheme, host, port and path:
+    the two SDKs name the server of one stored session."""
+    given = list(_ADDRESS_SHOWN)
+    out = _run(
+        _script(
+            tmp_path,
+            f"""
+            const {{ serverShown }} = await import({json.dumps(ADDRESS_TS.as_uri())});
+            console.log(JSON.stringify({json.dumps(given)}.map(serverShown)));
+            """,
+        ),
+        home,
+    )
+    assert dict(zip(given, json.loads(out), strict=True)) == _ADDRESS_SHOWN
+    assert {address: server_shown(address) for address in given} == _ADDRESS_SHOWN
+
+
+def test_the_sign_in_and_the_ruby_client_show_a_server_address_through_the_rule() -> None:
+    """A template of `credentials.ts`, or a string of the Ruby client, its credentials
+    or its configuration, that interpolates a server address builds the address of a
+    request: the value opens the string and `/` follows. A text shows the address
+    through `serverShown` or `server_shown`.
+
+    Fails when a message, a string form or a printed line formats a server address as
+    given, and names its `file:line`. Not seen here, and held by the cases of each
+    text: an address read under another name, a text joined without an interpolation,
+    and a text that opens with the address and a `/`, whatever follows the route."""
+    texts, checked = [], set()
+    for source, address in _ADDRESS_TEXTS.items():
+        for number, line in enumerate(source.read_text(encoding="utf-8").splitlines(), 1):
+            for found in re.finditer(address, line):
+                opens = line[: found.start()].endswith(("`", '"'))
+                if opens and line[found.end() :].startswith("/"):
+                    continue
+                if line.strip() in _CHECKED:
+                    checked.add(line.strip())
+                else:
+                    texts.append(f"{source.relative_to(ROOT)}:{number}")
+    assert texts == []
+    assert checked == _CHECKED
 
 
 def test_a_session_python_stored_is_used_by_typescript(home, tmp_path) -> None:

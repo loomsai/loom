@@ -33,6 +33,7 @@ def test_probe_selects_every_listener_workload_and_no_hook_or_test_pod(workers: 
         ("values-kind.yaml",),
         ("values-eks.yaml",),
         ("values-eks.yaml", "values-clickhouse-cloud.yaml"),
+        ("values-eks.yaml", "values-clickhouse-cloud.yaml", "values-cell.yaml"),
     ],
 )
 @pytest.mark.parametrize("policy", [False, True])

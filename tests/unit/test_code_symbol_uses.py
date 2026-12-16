@@ -1,7 +1,9 @@
 """code.symbol(uses=true): the definition and the lines that
 mention its name in one call. Flag off leaves the served fields untouched;
 flag on greps the bare name the way code.grep does, attaches the enclosing
-scope, drops the definition's own span, caps and says when it capped."""
+scope, drops the definition's own span, caps and says when it capped. `uses`
+is on the wire only when a read answered, so an empty list means the read
+found no line."""
 
 from __future__ import annotations
 
@@ -82,22 +84,27 @@ CHUNKS = [
 
 
 class _FakeRepo:
-    def __init__(self, chunks: list[dict[str, Any]] | None = None) -> None:
+    def __init__(
+        self,
+        chunks: list[dict[str, Any]] | None = None,
+        defs: list[dict[str, Any]] | None = None,
+    ) -> None:
         self.chunks = CHUNKS if chunks is None else chunks
+        self.defs = DEFS if defs is None else defs
         self.grep_calls: list[tuple[str, dict[str, Any]]] = []
         self.fail_grep = False
 
     async def symbols_by_name(self, org, ns, name, limit=10):
-        return list(DEFS)
+        return list(self.defs)
 
     async def symbols_by_ids(self, org, ns, ids):
-        return [r for r in DEFS if r["symbol_id"] in ids]
+        return [r for r in self.defs if r["symbol_id"] in ids]
 
     async def symbols_fuzzy(self, org, ns, needle, *, limit=25):
         return []
 
     async def functions_for_paths(self, org, ns, paths, *, limit=400, **_kw):
-        return [r for r in DEFS if r["path"] in paths]
+        return [r for r in self.defs if r["path"] in paths]
 
     async def grep_chunks(self, org, ns, pattern, **kw):
         self.grep_calls.append((pattern, kw))
@@ -116,8 +123,8 @@ def _intel_on(monkeypatch):
     monkeypatch.setattr(settings, "code_namespace", "n")
 
 
-def _run(repo: _FakeRepo, **fields: Any) -> Any:
-    from server.code.api.models_symbol import CodeSymbolInput
+def _run(repo: _FakeRepo, *, edit: bool = False, **fields: Any) -> Any:
+    from server.code.api.models_symbol import CodeEditContextInput, CodeSymbolInput
     from server.code.app.symbol import outline
     from server.code.app.symbol import symbol as h
 
@@ -131,6 +138,10 @@ def _run(repo: _FakeRepo, **fields: Any) -> Any:
             patch.object(outline, "symbol_body", new=body),
             patch.object(h, "schedule_code_trace", new=lambda **k: None),
         ):
+            if edit:
+                return await h.handle_code_edit_context(
+                    CodeEditContextInput(include_lessons=False, **fields)
+                )
             return await h.handle_code_symbol(
                 CodeSymbolInput(
                     include_history=False,
@@ -151,13 +162,19 @@ def test_flag_off_serves_the_same_fields_and_never_greps():
     repo = _FakeRepo()
     out = _run(repo, name="DB::Foo::bar")
     assert repo.grep_calls == [], "the flag off must not read the chunk table"
-    assert out.uses == [] and out.uses_truncated is False
-    # every other field is unchanged: the same call without the two uses
-    # fields in the model dump is the plain response
+    # no read ran, so no list: an empty one would say a read found nothing
     dump = out.model_dump(mode="json")
-    old_shape = {k: v for k, v in dump.items() if k not in {"uses", "uses_truncated"}}
-    assert set(dump) - set(old_shape) == {"uses", "uses_truncated"}
-    assert old_shape["definitions"] and old_shape["tokens_returned"] > 0
+    assert "uses" not in dump and "uses_skipped" not in dump
+    assert dump["uses_truncated"] is False
+    assert dump["definitions"] and dump["tokens_returned"] > 0
+
+
+def test_a_read_that_finds_no_line_serves_an_empty_list():
+    repo = _FakeRepo([])
+    dump = _run(repo, name="DB::Foo::bar", uses=True).model_dump(mode="json")
+    assert [p for p, _ in repo.grep_calls] == ["bar"]
+    assert dump["uses"] == [] and dump["uses_truncated"] is False
+    assert "uses_skipped" not in dump
 
 
 def test_flag_on_returns_uses_with_scope_minus_definition_spans():
@@ -281,11 +298,48 @@ def test_path_line_lookup_greps_the_resolved_names_not_the_location():
     assert ("src/Use.cpp", 42) in _keys(out.uses)
 
 
-def test_uses_leg_failure_is_never_fatal():
+def test_a_failed_read_ships_the_definition_and_no_empty_list():
     repo = _FakeRepo()
     repo.fail_grep = True
     out = _run(repo, name="DB::Foo::bar", uses=True)
-    assert out.definitions and out.uses == [] and out.uses_truncated is False
+    dump = out.model_dump(mode="json")
+    assert out.definitions, "the uses leg is never fatal"
+    assert "uses" not in dump and dump["uses_skipped"] == "read_failed"
+
+
+def test_a_name_the_read_cannot_search_for_is_not_an_empty_list():
+    one_letter = [{**DEFS[0], "qualified_name": "f", "name": "f"}]
+    repo = _FakeRepo(defs=one_letter)
+    dump = _run(repo, name="f", uses=True).model_dump(mode="json")
+    assert repo.grep_calls == [], "a one-character name is not searched"
+    assert "uses" not in dump and dump["uses_skipped"] == "unsearchable_name"
+
+
+def test_an_unresolved_name_carries_no_uses():
+    dump = _run(_FakeRepo(defs=[]), name="DB::Nope::bar", uses=True).model_dump(mode="json")
+    assert dump["definitions"] == [] and "uses" not in dump
+
+
+def test_the_mcp_text_has_a_uses_key_only_when_a_read_answered():
+    """Over MCP a top-level empty list survives the trim, so `uses: []` beside a
+    definition whose uses nobody read says that nothing uses it."""
+    from server.transport.lean_results import mcp_op_result
+
+    unread = {
+        "code.symbol": _run(_FakeRepo(), name="DB::Foo::bar"),
+        "code.edit_context": _run(_FakeRepo(), edit=True, name="DB::Foo::bar"),
+    }
+    for op, out in unread.items():
+        assert out.definitions
+        assert "uses" not in mcp_op_result(op, out.model_dump(mode="json"), {}, None), op
+    none_found = _run(_FakeRepo([]), name="DB::Foo::bar", uses=True)
+    lean = mcp_op_result("code.symbol", none_found.model_dump(mode="json"), {"uses": True}, None)
+    assert lean["uses"] == [], "a read that found no line says so"
+    failed = _FakeRepo()
+    failed.fail_grep = True
+    out = _run(failed, name="DB::Foo::bar", uses=True)
+    lean = mcp_op_result("code.symbol", out.model_dump(mode="json"), {"uses": True}, None)
+    assert "uses" not in lean and lean["uses_skipped"] == "read_failed"
 
 
 def test_bare_names_skip_lambdas_and_dedupe():

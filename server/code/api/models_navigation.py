@@ -57,9 +57,8 @@ class CodeOutlineInput(_CodeIdentity, _ResultLessons):
     # Declaration kinds to list (`function`, `class`, `job`, …); the default covers every kind
     # the symbol table records for code, SQL tests, build files and data models.
     kinds: list[str] = Field(default_factory=lambda: list(OUTLINE_DEFAULT_KINDS), max_length=16)
-    # Whole-row budgeted: an entry ships complete (signature included) or
-    # not at all; the first elided entry names its own code.symbol call.
-    token_budget: int = Field(default=1500, ge=200, le=12000)
+    # Estimated-token cap on whole outline entries; 0 (default) is unlimited.
+    token_budget: int = Field(default=0, ge=0)
 
 
 class CodeOutlineOutput(_LessonsOut):
@@ -116,7 +115,7 @@ class CodeOutlineOutput(_LessonsOut):
 # ============================================================
 
 
-class CodeEnclosingInput(_CodeIdentity):
+class CodeEnclosingInput(_CodeIdentity, _ResultLessons):
     """Batched `path:line` -> enclosing function. Built for the grep shim:
     real grep stays exact, then ONE round-trip names the function every hit
     sits in — the "which function is this line in?" question that otherwise
@@ -124,29 +123,48 @@ class CodeEnclosingInput(_CodeIdentity):
     comments that cite `path:line`."""
 
     # "src/Foo.cpp:123" — repo-relative path, 1-based line.
-    locations: list[str] = Field(min_length=1, max_length=200)
+    locations: list[str] = Field(
+        min_length=1,
+        max_length=200,
+        description="Repo-relative path:line locations to resolve together.",
+    )
     # include_body: ship the enclosing function's whole body with each resolved
     # location, so a grep hit becomes the function it sits in without a follow-up
     # code.symbol or a file read (most index answers are otherwise followed by a read of
     # the same span). Bodies are fetched once per distinct symbol — ten hits in one
-    # function cost one body — and fill by first appearance until token_budget is spent;
+    # function cost one fetch — and fill by first appearance until token_budget is spent;
     # the rest ship elided with the pasteable `next` escalation. Default off: the grep
     # shim only wants the name on every line.
-    include_body: bool = False
-    # With `include_body`: token budget for the bodies (200..12000); bodies past it ship elided.
-    token_budget: int = Field(default=4000, ge=200, le=12000)
+    include_body: bool = Field(
+        default=False,
+        description="Include retained enclosing source per location; default false.",
+    )
+    # Estimated-token cap on included bodies; 0 (default) is unlimited.
+    token_budget: int = Field(
+        default=0,
+        ge=0,
+        description="Estimated tokens for body content; zero is unlimited (default).",
+    )
     # neighbours: a graph evidence block per distinct enclosing function:
     # up to neighbour_k callers, callees (compiler tier preferred, symbols
     # outside the repo dropped, parser guesses below 0.8 confidence dropped)
     # and mapped tests, the module (top two directory segments) and the
     # epistemic envelope. Presentation only — it never enters a rank. At
     # most 20 anchors per call; None = off.
-    neighbours: bool | None = None
+    neighbours: bool | None = Field(
+        default=None,
+        description="Attach callers, callees and mapped tests per function; default off.",
+    )
     # With `neighbours`: at most this many callers and callees per function (1..20).
-    neighbour_k: int = Field(default=5, ge=1, le=20)
+    neighbour_k: int = Field(
+        default=5,
+        ge=1,
+        le=20,
+        description="Maximum callers and callees per function; default five.",
+    )
 
 
-class CodeEnclosingOutput(BaseModel):
+class CodeEnclosingOutput(_LessonsOut):
     # one entry per input location, input order preserved:
     # {path, line, symbol, symbol_id, qualified_name, signature, tier, kind,
     #  start_line, end_line}
@@ -157,7 +175,7 @@ class CodeEnclosingOutput(BaseModel):
     # (file scope, unindexed path, or the index has not caught up).
     # With include_body, resolved entries add {body, body_elided, next}:
     # body is the whole unit ("" when elided for budget), next is the
-    # code.symbol call that fetches it.
+    # lookup that fetches it.
     results: list[dict[str, Any]]
     # Locations that landed inside a function, type, or document section.
     resolved: int
@@ -198,18 +216,21 @@ class CodeTraceInput(_CodeIdentity):
     index can't resolve are returned unresolved, never dropped: the frame
     ORDER is the diagnostic artifact."""
 
-    # The stack trace or backtrace text; qualified `a::b` names and C/C++ `dir/file.cpp:N`
-    # locations are read as frames (`std::`, `boost::`, `absl::`, `__*` frames skipped).
+    # The stack trace or backtrace text; qualified `a::b` names, C/C++ `dir/file.cpp:N`
+    # locations and Python `File "dir/file.py", line N, in name` frames are read as frames
+    # (`std::`, `boost::`, `absl::`, `__*` frames skipped).
     trace: str = Field(min_length=1, max_length=100_000)
-    # Resolve at most this many distinct frames, in trace order (1..40).
+    # Resolve at most this many distinct frames, in trace order (1..40): the first of a
+    # native backtrace, the last of a Python traceback, which prints its innermost frame last.
     max_frames: int = Field(default=15, ge=1, le=40)
-    # Token budget for `definitions` (200..12000); units past it are dropped.
-    token_budget: int = Field(default=3000, ge=200, le=12000)
+    # Estimated-token cap on definitions; 0 (default) is unlimited.
+    token_budget: int = Field(default=0, ge=0)
 
 
 class CodeTraceOutput(BaseModel):
-    # One entry per recognized frame, trace order: {frame, qualified_name,
-    # path, line, symbol_id, resolved}.
+    # One entry per recognized frame, trace order: {frame, qualified_name, path, line,
+    # symbol_id, resolved}; `frame` is the frame as read (a Python frame as
+    # `dir/file.py:N in name`), the other fields its definition's.
     frames: list[dict[str, Any]]
     # The resolved definitions, whole units within `token_budget`.
     definitions: list[CodeUnit]

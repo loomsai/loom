@@ -30,6 +30,7 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from server.auth.directory import ClassificationUnavailable
+from server.core.logging_config import log_value
 
 if TYPE_CHECKING:
     from server.auth.jwt import AuthInfo
@@ -46,11 +47,15 @@ _TTL_S = 30.0
 
 # org -> (expires_at_monotonic, frozenset of restricted namespaces)
 _cache: dict[str, tuple[float, frozenset[str]]] = {}
+# org -> namespaces whose directory row's rule is `closed`, from the read that fills `_cache`
+# and kept as long (`may_be_closed`).
+_closed: dict[str, frozenset[str]] = {}
 
 
 def reset() -> None:
     """Drop every entry. For tests and an operator-facing cache flush."""
     _cache.clear()
+    _closed.clear()
 
 
 def note_restricted(org: str, namespace: str) -> None:
@@ -75,7 +80,8 @@ def config_classification(org: str, namespace: str) -> str:
 
 
 async def restricted_set(org: str) -> frozenset[str]:
-    """Namespaces of `org` whose directory row says `restricted`."""
+    """Namespaces of `org` whose directory row says `restricted`. The same read notes the
+    rows whose rule is `closed` (`may_be_closed`)."""
     now = time.monotonic()
     hit = _cache.get(org)
     if hit is not None and hit[0] > now:
@@ -86,15 +92,17 @@ async def restricted_set(org: str) -> frozenset[str]:
     client = get_client()
     if getattr(client, "_client", "absent") is None:
         # A process that never connected (a unit test, an offline CLI) has no
-        # directory and therefore no directory-restricted namespaces. Only a
+        # directory and therefore no directory-restricted (or closed) namespaces. Only a
         # connection that FAILS is an outage; see the module docstring.
+        _closed[org] = frozenset()
         return frozenset()
     try:
         rows = await client.query_all(
             """
-            SELECT namespace
+            SELECT namespace, classification = 'restricted' AS restricted,
+                   join_policy = 'closed' AS closed
             FROM loom.namespaces FINAL
-            WHERE org = {org:String} AND classification = 'restricted'
+            WHERE org = {org:String} AND (classification = 'restricted' OR join_policy = 'closed')
             """,
             params={"org": org},
         )
@@ -103,17 +111,33 @@ async def restricted_set(org: str) -> frozenset[str]:
             log.warning(
                 "namespace classification lookup failed for org %s; serving the "
                 "last good snapshot (%d restricted): %s",
-                org,
+                log_value(org),
                 len(hit[1]),
-                e,
+                log_value(e),
             )
             return hit[1]
-        log.error("namespace classification lookup failed for org %s with no snapshot: %s", org, e)
+        log.error(
+            "namespace classification lookup failed for org %s with no snapshot: %s",
+            log_value(org),
+            log_value(e),
+        )
         raise ClassificationUnavailable(str(e)) from e
 
-    names = frozenset(str(r["namespace"]) for r in rows if r.get("namespace"))
+    rows = [r for r in rows if r.get("namespace")]
+    names = frozenset(str(r["namespace"]) for r in rows if r["restricted"])
+    _closed[org] = frozenset(str(r["namespace"]) for r in rows if r["closed"])
     _cache[org] = (time.monotonic() + _TTL_S, names)
     return names
+
+
+def may_be_closed(org: str, namespace: str) -> bool:
+    """Whether (org, namespace)'s directory row may say `closed`: the org's snapshot
+    (`restricted_set`, stale or not) lists it, or there is none, so the rule is unknown.
+    No I/O. For a refusal's join hint, which on a closed repository would tell a caller
+    with no grant or request there that the name exists, where `namespace.join` and
+    `code.repos` answer it as absent."""
+    closed = _closed.get(org)
+    return closed is None or namespace in closed
 
 
 def is_restricted_cached(org: str, namespace: str) -> bool:
@@ -167,6 +191,7 @@ __all__ = [
     "is_restricted",
     "is_restricted_cached",
     "may_administer",
+    "may_be_closed",
     "note_restricted",
     "reset",
     "restricted_set",

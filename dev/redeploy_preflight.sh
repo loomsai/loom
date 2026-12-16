@@ -25,7 +25,7 @@
 # Overrides (tests, other hosts):
 #   LOOM_PREFLIGHT_HEALTH_URL  default http://localhost:7777/v1/health
 #   LOOM_PREFLIGHT_PORT        default 7777
-#   LOOM_PREFLIGHT_MIGRATE     command run for step 3 (default: python -m server.core.schema.migrate --dry-run)
+#   LOOM_PREFLIGHT_MIGRATE     command run for step 3 (default: python -m server.cli migrate --dry-run)
 #   PYTHON                     interpreter for the migrate step (default .venv/bin/python, else python3)
 
 set -uo pipefail
@@ -125,7 +125,7 @@ fi
 
 # ---- 3. migrate dry-run ----------------------------------------------------
 echo "==> preflight 3/3: schema ledger vs repo (dry-run, nothing applied)"
-migrate_cmd="${LOOM_PREFLIGHT_MIGRATE:-$PYTHON -m server.core.schema.migrate --dry-run}"
+migrate_cmd="${LOOM_PREFLIGHT_MIGRATE:-$PYTHON -m server.cli migrate --dry-run}"
 if [[ "$strict" -eq 1 ]]; then migrate_cmd="$migrate_cmd --strict"; fi
 if (cd "$REPO" && eval "$migrate_cmd") 2>&1 | sed 's/^/  /'; then
   :

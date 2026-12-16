@@ -1,5 +1,6 @@
 """loom.runtime_overrides: limits and settings an operator sets at runtime through
-`/v1/admin/ratelimit.set`, `/v1/admin/budget.set` and `/v1/admin/settings.set`.
+`/v1/admin/ratelimit.set`, `/v1/admin/budget.set`, `/v1/admin/settings.set`,
+`/v1/admin/tenant_quota.set` and `/v1/admin/tenant_inflight.set`.
 
 The admin route writes the row, then applies it in its own process; every
 process re-reads the table every `runtime_overrides_refresh_seconds`, so an
@@ -16,6 +17,7 @@ from typing import Any
 
 from server.core.ch_errors import error_code
 from server.core.errors import BackendUnavailableError, LoomServerError
+from server.core.logging_config import log_value
 from server.core.repo_base import _CHClient, _default_client
 
 logger = logging.getLogger("loom.runtime_overrides")
@@ -29,6 +31,11 @@ BUDGET_OP = "budget.op"
 BUDGET_CONSUMER = "budget.consumer"
 # key (field,) → the value of a LIVE setting (server.core.settings_overrides)
 SETTING = "setting"
+# key (org, unit) → {"limit": int}: an org's own limit on what it holds (server.core.org_quota)
+TENANT_QUOTA = "tenant.quota"
+# key (org,) → {"per_process": int}: an org's in-flight request cap per process
+# (server.core.tenant_slots)
+TENANT_INFLIGHT = "tenant.inflight"
 
 Snapshot = dict[str, dict[tuple[str, ...], Any]]
 
@@ -90,7 +97,9 @@ async def _write(
     except LoomServerError:
         raise  # already typed: unreachable or timed out
     except Exception as e:  # a refusal is the caller's 409, anything else a 503
-        logger.warning("runtime override %s %s not stored: %s", kind, key, e)
+        logger.warning(
+            "runtime override %s %s not stored: %s", log_value(kind), log_value(key), log_value(e)
+        )
         if error_code(e) in _REFUSED_CODES:
             raise OverrideNotStoredError(
                 "the override was not stored: ClickHouse refused the write to "

@@ -1,0 +1,518 @@
+# promtool tests for rules/objectives.rules.yaml, run by `make check-alerts` against the
+# rendered rules (scripts/gates/alerts_promtool.py), which runs them again with
+# LoomLatencyBudgetFastBurn at critical. Every series carries the job a release named loom
+# in namespace loom exports under, and every attribute its instrument records but those a
+# case's name says it leaves out.
+rule_files:
+  - alerts.rules.yaml
+evaluation_interval: 1m
+tests:
+  - name: "latency fast burn: 20% of write calls over budget"
+    interval: 1m
+    input_series:
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+80x480
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="true"}
+        values: 0+20x480
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: LoomLatencyBudgetFastBurn
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              loom_slo_class: write
+            exp_annotations:
+              summary: write calls spend their latency budget 14.4 times too fast
+              description: "Over the last hour and the last 5 minutes more than 14.4% of the class's ok calls ran past their op's latency budget, against the 1% a 99% objective allows: 2% of 30 days' error budget in one hour."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomlatencybudgetfastburn
+  - name: "latency within the objective: 1% over budget"
+    interval: 1m
+    input_series:
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+99x480
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="true"}
+        values: 0+1x480
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: LoomLatencyBudgetFastBurn
+        exp_alerts: []
+      - eval_time: 7h
+        alertname: LoomLatencyBudgetSlowBurn
+        exp_alerts: []
+  - name: "latency slow burn: 8% over budget, no fast burn"
+    interval: 1m
+    input_series:
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.search",loom_transport="http",loom_slo_class="search",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+92x480
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.search",loom_transport="http",loom_slo_class="search",loom_status_class="ok",loom_over_budget="true"}
+        values: 0+8x480
+    alert_rule_test:
+      - eval_time: 7h
+        alertname: LoomLatencyBudgetFastBurn
+        exp_alerts: []
+      - eval_time: 7h
+        alertname: LoomLatencyBudgetSlowBurn
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              loom_slo_class: search
+            exp_annotations:
+              summary: search calls spend their latency budget 6 times too fast
+              description: "Over the last 6 hours and the last 30 minutes more than 6% of the class's ok calls ran past their op's latency budget, against the 1% a 99% objective allows: 5% of 30 days' error budget in 6 hours."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomlatencybudgetslowburn
+  - name: "latency: one burning class names only itself"
+    interval: 1m
+    input_series:
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.get",loom_transport="http",loom_slo_class="read",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+70x480
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.get",loom_transport="http",loom_slo_class="read",loom_status_class="ok",loom_over_budget="true"}
+        values: 0+30x480
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+99x480
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="true"}
+        values: 0+1x480
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: LoomLatencyBudgetFastBurn
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              loom_slo_class: read
+            exp_annotations:
+              summary: read calls spend their latency budget 14.4 times too fast
+              description: "Over the last hour and the last 5 minutes more than 14.4% of the class's ok calls ran past their op's latency budget, against the 1% a 99% objective allows: 2% of 30 days' error budget in one hour."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomlatencybudgetfastburn
+  - name: "latency: under 20 ok calls an hour gives no fast burn, even all over budget"
+    interval: 1m
+    input_series:
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="true"}
+        values: 0+0.25x480
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: LoomLatencyBudgetFastBurn
+        exp_alerts: []
+      - eval_time: 7h
+        alertname: LoomLatencyBudgetSlowBurn
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              loom_slo_class: write
+            exp_annotations:
+              summary: write calls spend their latency budget 6 times too fast
+              description: "Over the last 6 hours and the last 30 minutes more than 6% of the class's ok calls ran past their op's latency budget, against the 1% a 99% objective allows: 5% of 30 days' error budget in 6 hours."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomlatencybudgetslowburn
+  - name: "latency: under 20 ok calls in 6 hours is quiet, even all over budget"
+    interval: 1m
+    input_series:
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="true"}
+        values: 0+0.01x480
+    alert_rule_test:
+      - eval_time: 7h
+        alertname: LoomLatencyBudgetFastBurn
+        exp_alerts: []
+      - eval_time: 7h
+        alertname: LoomLatencyBudgetSlowBurn
+        exp_alerts: []
+  - name: "latency: no over-budget series"
+    interval: 1m
+    input_series:
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+100x480
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: LoomLatencyBudgetFastBurn
+        exp_alerts: []
+      - eval_time: 7h
+        alertname: LoomLatencyBudgetSlowBurn
+        exp_alerts: []
+  - name: "refusals do not dilute the latency ratio: 20% of ok calls over budget beside as many client errors"
+    interval: 1m
+    input_series:
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+40x480
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="true"}
+        values: 0+10x480
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="client",loom_over_budget="false"}
+        values: 0+50x480
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: LoomLatencyBudgetFastBurn
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              loom_slo_class: write
+            exp_annotations:
+              summary: write calls spend their latency budget 14.4 times too fast
+              description: "Over the last hour and the last 5 minutes more than 14.4% of the class's ok calls ran past their op's latency budget, against the 1% a 99% objective allows: 2% of 30 days' error budget in one hour."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomlatencybudgetfastburn
+  - name: the latency fast burn stops within 10 minutes of recovery
+    interval: 1m
+    input_series:
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+80x70 5699+99x60
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="true"}
+        values: 0+20x70 1401+1x60
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: LoomLatencyBudgetFastBurn
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              loom_slo_class: write
+            exp_annotations:
+              summary: write calls spend their latency budget 14.4 times too fast
+              description: "Over the last hour and the last 5 minutes more than 14.4% of the class's ok calls ran past their op's latency budget, against the 1% a 99% objective allows: 2% of 30 days' error budget in one hour."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomlatencybudgetfastburn
+      - eval_time: 80m
+        alertname: LoomLatencyBudgetFastBurn
+        exp_alerts: []
+  - name: ok calls without loom_over_budget dilute the ratio, never raise it
+    interval: 1m
+    input_series:
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok"}
+        values: 0+100x480
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+80x480
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="true"}
+        values: 0+20x480
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: LoomLatencyBudgetFastBurn
+        exp_alerts: []
+      - eval_time: 7h
+        alertname: LoomLatencyBudgetSlowBurn
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              loom_slo_class: write
+            exp_annotations:
+              summary: write calls spend their latency budget 6 times too fast
+              description: "Over the last 6 hours and the last 30 minutes more than 6% of the class's ok calls ran past their op's latency budget, against the 1% a 99% objective allows: 5% of 30 days' error budget in 6 hours."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomlatencybudgetslowburn
+  - name: "latency: a 10-minute spike to 50% over budget, 1% before and after, fires neither burn"
+    interval: 1m
+    input_series:
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+99x110 10940+50x9 11489+99x30
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="true"}
+        values: 0+1x110 160+50x9 611+1x30
+    alert_rule_test:
+      - eval_time: 120m
+        alertname: LoomLatencyBudgetFastBurn
+        exp_alerts: []
+      - eval_time: 140m
+        alertname: LoomLatencyBudgetSlowBurn
+        exp_alerts: []
+  - name: the latency slow burn stops within 30 minutes of recovery
+    interval: 1m
+    input_series:
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+92x120 11139+99x40
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="true"}
+        values: 0+8x120 961+1x40
+    alert_rule_test:
+      - eval_time: 2h
+        alertname: LoomLatencyBudgetSlowBurn
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              loom_slo_class: write
+            exp_annotations:
+              summary: write calls spend their latency budget 6 times too fast
+              description: "Over the last 6 hours and the last 30 minutes more than 6% of the class's ok calls ran past their op's latency budget, against the 1% a 99% objective allows: 5% of 30 days' error budget in 6 hours."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomlatencybudgetslowburn
+      - eval_time: 2h30m
+        alertname: LoomLatencyBudgetSlowBurn
+        exp_alerts: []
+  - name: "server fault fast burn: 2% of requests failing"
+    interval: 1m
+    input_series:
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+98x480
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="server",loom_over_budget="false"}
+        values: 0+2x480
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: LoomServerFaultFastBurn
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: loom/loom.loom
+            exp_annotations:
+              summary: Server faults spend the 99.9% objective's budget 14.4 times too fast
+              description: "Over the last hour and the last 5 minutes more than 1.44% of requests failed on the server, with at least 5 such failures in the hour: 2% of 30 days' error budget in one hour. GET /v1/health names the failing dependency."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomserverfaultfastburn
+  - name: "server faults within the objective: 0.05% failing"
+    interval: 1m
+    input_series:
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+1999x480
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="server",loom_over_budget="false"}
+        values: 0+1x480
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: LoomServerFaultFastBurn
+        exp_alerts: []
+      - eval_time: 7h
+        alertname: LoomServerFaultSlowBurn
+        exp_alerts: []
+  - name: "server fault slow burn: 0.8% failing, no page"
+    interval: 1m
+    input_series:
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+992x480
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="server",loom_over_budget="false"}
+        values: 0+8x480
+    alert_rule_test:
+      - eval_time: 7h
+        alertname: LoomServerFaultFastBurn
+        exp_alerts: []
+      - eval_time: 7h
+        alertname: LoomServerFaultSlowBurn
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+            exp_annotations:
+              summary: Server faults spend the 99.9% objective's budget 6 times too fast
+              description: "Over the last 6 hours and the last 30 minutes more than 0.6% of requests failed on the server, with at least 5 such failures in 6 hours: 5% of 30 days' error budget in 6 hours."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomserverfaultslowburn
+  - name: client refusals burn no server-fault budget
+    interval: 1m
+    input_series:
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+50x480
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="client",loom_over_budget="false"}
+        values: 0+50x480
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: LoomServerFaultFastBurn
+        exp_alerts: []
+      - eval_time: 7h
+        alertname: LoomServerFaultSlowBurn
+        exp_alerts: []
+  - name: one server fault on a quiet deployment is under the 5-fault minimum
+    interval: 1m
+    input_series:
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+0.5x120
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="server",loom_over_budget="false"}
+        values: 0x59 1x60
+    alert_rule_test:
+      - eval_time: 65m
+        alertname: LoomServerFaultFastBurn
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: LoomServerFaultSlowBurn
+        exp_alerts: []
+  - name: "server faults: a 10-minute spike to 5%, none before or after, fires neither burn"
+    interval: 1m
+    input_series:
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+100x110 11095+95x9 12050+100x30
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="server",loom_over_budget="false"}
+        values: 0x110 5+5x9 50x30
+    alert_rule_test:
+      - eval_time: 120m
+        alertname: LoomServerFaultFastBurn
+        exp_alerts: []
+      - eval_time: 140m
+        alertname: LoomServerFaultSlowBurn
+        exp_alerts: []
+  - name: the server-fault burns stop once the faults stop
+    interval: 1m
+    input_series:
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+98x120 11860+100x40
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="server",loom_over_budget="false"}
+        values: 0+2x120 240x40
+    alert_rule_test:
+      - eval_time: 2h
+        alertname: LoomServerFaultFastBurn
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: loom/loom.loom
+            exp_annotations:
+              summary: Server faults spend the 99.9% objective's budget 14.4 times too fast
+              description: "Over the last hour and the last 5 minutes more than 1.44% of requests failed on the server, with at least 5 such failures in the hour: 2% of 30 days' error budget in one hour. GET /v1/health names the failing dependency."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomserverfaultfastburn
+      - eval_time: 2h10m
+        alertname: LoomServerFaultFastBurn
+        exp_alerts: []
+      - eval_time: 2h
+        alertname: LoomServerFaultSlowBurn
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+            exp_annotations:
+              summary: Server faults spend the 99.9% objective's budget 6 times too fast
+              description: "Over the last 6 hours and the last 30 minutes more than 0.6% of requests failed on the server, with at least 5 such failures in 6 hours: 5% of 30 days' error budget in 6 hours."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomserverfaultslowburn
+      - eval_time: 2h30m
+        alertname: LoomServerFaultSlowBurn
+        exp_alerts: []
+  - name: "server faults: 4 in an hour at 10% is under the 5-fault minimum"
+    interval: 1m
+    input_series:
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+0.6x80
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="server",loom_over_budget="false"}
+        values: 0+0.0666667x80
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: LoomServerFaultFastBurn
+        exp_alerts: []
+  - name: "server faults: 6 in an hour at 10%"
+    interval: 1m
+    input_series:
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+0.9x80
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="server",loom_over_budget="false"}
+        values: 0+0.1x80
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: LoomServerFaultFastBurn
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: loom/loom.loom
+            exp_annotations:
+              summary: Server faults spend the 99.9% objective's budget 14.4 times too fast
+              description: "Over the last hour and the last 5 minutes more than 1.44% of requests failed on the server, with at least 5 such failures in the hour: 2% of 30 days' error budget in one hour. GET /v1/health names the failing dependency."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomserverfaultfastburn
+  - name: unavailable auth refusals on ops count in both terms, expired ones in neither
+    interval: 1m
+    input_series:
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+9.5x40
+      - series: loom_auth_refusals_total{job="loom/loom.loom",instance="loom-web-1:12",reason="unavailable",loom_transport="http",loom_surface="op"}
+        values: 0+0.6x40
+      - series: loom_auth_refusals_total{job="loom/loom.loom",instance="loom-web-1:12",reason="expired",loom_transport="http",loom_surface="op"}
+        values: 0+50x40
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: LoomServerFaultFastBurn
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: loom/loom.loom
+            exp_annotations:
+              summary: Server faults spend the 99.9% objective's budget 14.4 times too fast
+              description: "Over the last hour and the last 5 minutes more than 1.44% of requests failed on the server, with at least 5 such failures in the hour: 2% of 30 days' error budget in one hour. GET /v1/health names the failing dependency."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomserverfaultfastburn
+  - name: unavailable auth refusals off the op surface are left out
+    interval: 1m
+    input_series:
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+9.5x40
+      - series: loom_auth_refusals_total{job="loom/loom.loom",instance="loom-web-1:12",reason="unavailable",loom_transport="http",loom_surface="other"}
+        values: 0+0.6x40
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: LoomServerFaultFastBurn
+        exp_alerts: []
+  - name: every request refused by an unloaded revocation list
+    interval: 1m
+    input_series:
+      - series: loom_auth_refusals_total{job="loom/loom.loom",instance="loom-web-1:12",reason="unavailable",loom_transport="http",loom_surface="op"}
+        values: 0+1x40
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: LoomServerFaultFastBurn
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: loom/loom.loom
+            exp_annotations:
+              summary: Server faults spend the 99.9% objective's budget 14.4 times too fast
+              description: "Over the last hour and the last 5 minutes more than 1.44% of requests failed on the server, with at least 5 such failures in the hour: 2% of 30 days' error budget in one hour. GET /v1/health names the failing dependency."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomserverfaultfastburn
+  - name: a drifted process
+    interval: 1m
+    input_series:
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+5x40
+      - series: loom_process_refusals_total{job="loom/loom.loom",instance="loom-web-1:12",loom_error_code="CONFIG_DRIFT",loom_transport="http",loom_surface="op"}
+        values: 0+1x40
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: LoomServerFaultFastBurn
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: loom/loom.loom
+            exp_annotations:
+              summary: Server faults spend the 99.9% objective's budget 14.4 times too fast
+              description: "Over the last hour and the last 5 minutes more than 1.44% of requests failed on the server, with at least 5 such failures in the hour: 2% of 30 days' error budget in one hour. GET /v1/health names the failing dependency."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomserverfaultfastburn
+  - name: a stopping process alone is no fault
+    interval: 1m
+    input_series:
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+5x40
+      - series: loom_process_refusals_total{job="loom/loom.loom",instance="loom-web-1:12",loom_error_code="PROCESS_STOPPING",loom_transport="http",loom_surface="op"}
+        values: 0+5x40
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: LoomServerFaultFastBurn
+        exp_alerts: []
+  - name: requests without a status class count in neither term
+    interval: 1m
+    input_series:
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+99x40
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="server",loom_over_budget="false"}
+        values: 0+1x40
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-2:12",loom_operation="memory.set",loom_transport="http",success="false",loom_error_code="INTERNAL_ERROR"}
+        values: 0+50x40
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: LoomServerFaultFastBurn
+        exp_alerts: []
+  - name: another release at 50% beside this one at 1%
+    interval: 1m
+    input_series:
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+99x40
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="server",loom_over_budget="false"}
+        values: 0+1x40
+      - series: loom_requests_total{job="loom/other",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+50x40
+      - series: loom_requests_total{job="loom/other",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="server",loom_over_budget="false"}
+        values: 0+50x40
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: LoomServerFaultFastBurn
+        exp_alerts: []
+  - name: this release at 6% beside another at 50%
+    interval: 1m
+    input_series:
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+94x40
+      - series: loom_requests_total{job="loom/loom.loom",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="server",loom_over_budget="false"}
+        values: 0+6x40
+      - series: loom_requests_total{job="loom/other",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="ok",loom_over_budget="false"}
+        values: 0+50x40
+      - series: loom_requests_total{job="loom/other",instance="loom-web-1:12",loom_operation="memory.set",loom_transport="http",loom_slo_class="write",loom_status_class="server",loom_over_budget="false"}
+        values: 0+50x40
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: LoomServerFaultFastBurn
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: loom/loom.loom
+            exp_annotations:
+              summary: Server faults spend the 99.9% objective's budget 14.4 times too fast
+              description: "Over the last hour and the last 5 minutes more than 1.44% of requests failed on the server, with at least 5 such failures in the hour: 2% of 30 days' error budget in one hour. GET /v1/health names the failing dependency."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomserverfaultfastburn

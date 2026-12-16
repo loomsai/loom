@@ -30,6 +30,8 @@ describe("NamespaceNoAccess", () => {
       myNamespaces: [],
       view: "memories",
       namespacePickerOpen: false,
+      whoami: null,
+      reachRefused: null,
     });
   });
   afterEach(() => cleanup());
@@ -43,6 +45,28 @@ describe("NamespaceNoAccess", () => {
     expect(screen.getByText(/Until then you can keep working in team\.$/)).toBeInTheDocument();
     expect(document.title).toBe("No access to group-b-shared · Loom");
     expect(await axeViolations(container)).toEqual([]);
+  });
+
+  it("tells a platform admin to check the name, as its role reaches all but a restricted namespace that is not a repository, and passes axe", async () => {
+    useStore.setState({ reachRefused: "group-b-shared" });
+    const { container } = render(<NamespaceNoAccess namespace="group-b-shared" />);
+    expect(
+      screen.getByRole("heading", { level: 2, name: "Loom finds no namespace by this name that your role reaches" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Check the name. A restricted namespace other than a repository also needs a grant and a token that names it. You can keep working in team.",
+      ),
+    ).toBeInTheDocument();
+    expect(await axeViolations(container)).toEqual([]);
+  });
+
+  it("keeps an account's words when it gains the platform admin role after boot denied the link", () => {
+    useStore.setState({ whoami: { authenticated: true, subject: "ada", org: "dev", roles: ["PLATFORM_ADMIN"] } });
+    render(<NamespaceNoAccess namespace="group-b-shared" />);
+    expect(
+      screen.getByRole("heading", { level: 2, name: "Your account cannot read this namespace" }),
+    ).toBeInTheDocument();
   });
 
   it("Continue leaves it for the namespace under it, in place, and drops what the link named", async () => {

@@ -1,6 +1,8 @@
 import { cleanup, render, screen, within } from "../../test/rtl";
+import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Citation } from "../../api/assistantChat";
+import { useStore } from "../../lib/state";
 import { Sources, sourceName, supportLabel } from "./Sources";
 
 const cite = (verified: boolean, kind = "memory"): Citation => ({
@@ -73,7 +75,7 @@ describe("Sources", () => {
   it.each([
     ["memory", "[memory:billing/invoices@v3]", "billing/invoices", "Memory billing/invoices, version 3"],
     ["doc", "[doc:spec.pdf § Billing]", "spec.pdf § Billing", "Document spec.pdf § Billing"],
-    ["help", "[help:guides/x.md § Y]", "guides/x.md § Y", "Help page guides/x.md § Y"],
+    ["help", "[help:guides/x.md § Y]", "guides/x.md § Y", "Docs page guides/x.md § Y"],
     ["code", "[code:server/a.py:3]", "server/a.py:3", "Code server/a.py:3"],
   ] as const)("names a %s citation as the reader knows it", (kind, text, name, detail) => {
     const named = sourceName({ kind, text, verified: true, reason: "", ref: "" });
@@ -101,5 +103,54 @@ describe("Sources", () => {
     render(<Sources citations={[v(2), v(3)]} support="supported" answer={1} />);
     const rows = within(screen.getByRole("list", { name: "Sources" })).getAllByRole("listitem");
     expect(rows.map((r) => r.textContent)).toEqual(["billing/invoices, version 2", "billing/invoices, version 3"]);
+  });
+});
+
+// The drawer and the Library read the header's namespace: a source of a conversation about
+// another would open that namespace's row of the same name, or none.
+describe("Sources of a conversation about another namespace than the header's", () => {
+  const found = (kind: string, text: string, ref: string): Citation => ({
+    kind,
+    text,
+    verified: true,
+    reason: "",
+    ref,
+  });
+  const cited = [
+    found("memory", "[memory:billing/invoices@v3]", "billing/invoices"),
+    found("doc", "[doc:spec.pdf § Billing]", "spec.pdf"),
+    found("help", "[help:guides/x.md § Y]", "guides/x.md"),
+  ];
+  const header = (namespace: string) =>
+    useStore.setState({
+      identity: { org: "dev", namespace, agent: "loom-ui" },
+      inspectedMemoryKey: null,
+      pendingDocSourceUri: null,
+    });
+  afterEach(() => {
+    useStore.setState({ identity: null, inspectedMemoryKey: null, pendingDocSourceUri: null });
+  });
+
+  it("names its memories and documents as text; a docs page stays a link", () => {
+    header("now");
+    render(<Sources citations={cited} support="supported" answer={1} namespace="old" />);
+    const sources = screen.getByRole("list", { name: "Sources" });
+    expect(
+      within(sources)
+        .getAllByRole("listitem")
+        .map((r) => r.textContent),
+    ).toEqual(["billing/invoices", "spec.pdf § Billing", "guides/x.md § Y (opens in a new tab)"]);
+    expect(within(sources).queryByRole("button")).toBeNull();
+    expect(within(sources).getByRole("link", { name: /guides\/x\.md § Y/ })).toBeInTheDocument();
+  });
+
+  it("opens them once the header shows the conversation's namespace", async () => {
+    header("old");
+    render(<Sources citations={cited} support="supported" answer={1} namespace="old" />);
+    const sources = screen.getByRole("list", { name: "Sources" });
+    await userEvent.click(within(sources).getByRole("button", { name: "billing/invoices" }));
+    expect(useStore.getState()).toMatchObject({ inspectedMemoryKey: "billing/invoices", inspectedAgent: "*" });
+    await userEvent.click(within(sources).getByRole("button", { name: "spec.pdf § Billing" }));
+    expect(useStore.getState().pendingDocSourceUri).toBe("spec.pdf");
   });
 });

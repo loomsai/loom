@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import { Button } from "@clickhouse/click-ui/Button";
 import { TextField } from "@clickhouse/click-ui/TextField";
 import {
+  type ChecksHeld,
   REEMBED_LIMIT,
   SWEEP_LIMIT,
   expireAdapterFacts,
@@ -12,11 +13,13 @@ import {
   sweepExpired,
 } from "../../api/maintenance";
 import { useIdentity } from "../../lib/state";
+import { docsUrl } from "../../lib/docsLinks";
 import { saveJson } from "../../lib/download";
 import { listTimeTitle } from "../../lib/format";
 import { confirmAction } from "../../components/ConfirmDialog";
+import { countRestingOn, rollbackAdds } from "../../lib/upstream";
 import { toast, toastError } from "../../components/Toast";
-import { Panel, SectionHeading, Unavailable } from "../../components/ui";
+import { Alert, ExternalLink, Panel, SectionHeading, Unavailable } from "../../components/ui";
 import { DateTimeField } from "../../flows/TaskDialogFrame";
 
 /**
@@ -28,8 +31,13 @@ import { DateTimeField } from "../../flows/TaskDialogFrame";
 export function RepairsPanel({ unavailable = null }: { unavailable?: string | null }) {
   const identity = useIdentity();
   const [busy, setBusy] = useState(false);
+  // Where the last re-embed run stopped, so the next one goes on below it, past any memory
+  // the provider refused. The panel is mounted per org and namespace (its key in Health).
+  const reembedFrom = useRef<string | null>(null);
   const [adapter, setAdapter] = useState("");
   const [asOf, setAsOf] = useState("");
+  // What the last rollback preview said a required regression suite holds; null when none.
+  const [held, setHeld] = useState<{ entries: ChecksHeld[]; total: number } | null>(null);
   const restoreInput = useRef<HTMLInputElement>(null);
 
   const run = async (work: () => Promise<void>) => {
@@ -78,15 +86,25 @@ export function RepairsPanel({ unavailable = null }: { unavailable?: string | nu
   const reembed = () =>
     run(async () => {
       const ok = await confirmAction({
-        title: `Re-embed the memories in ${identity.namespace} made by another embedding model?`,
+        title: `Re-embed the memories in ${identity.namespace} with no vector of the current embedding model?`,
         message: `Up to ${REEMBED_LIMIT} memories a run.`,
         confirmLabel: "Re-embed",
       });
       if (!ok) return;
-      const r = await reembedMemories(identity);
-      if (r.processed === 0) return toast(`No memory here needs re-embedding with ${r.target_model}.`, "info");
-      const rest = r.processed === REEMBED_LIMIT ? "; run it again for the rest" : "";
-      toast(`Re-embedded ${r.processed} with ${r.target_model}${rest}`, "ok");
+      const from = reembedFrom.current ?? undefined;
+      reembedFrom.current = null; // a failed run, a refused cursor among them, starts over at the newest
+      const r = await reembedMemories(identity, from);
+      reembedFrom.current = r.next_cursor;
+      if (!r.processed && !r.left_out && !r.next_cursor)
+        return toast(
+          from
+            ? "This run reached the oldest memory; the next one starts again at the newest."
+            : `No memory here needs re-embedding with ${r.target_model}.`,
+          "info",
+        );
+      const refused = r.left_out ? `; left out ${r.left_out} that ${r.target_model} does not take` : "";
+      const rest = r.next_cursor ? "; run it again for the rest" : "";
+      toast(`Re-embedded ${r.processed} with ${r.target_model}${refused}${rest}`, r.left_out ? "info" : "ok");
     });
 
   const expire = () =>
@@ -107,12 +125,22 @@ export function RepairsPanel({ unavailable = null }: { unavailable?: string | nu
   const rollback = () =>
     run(async () => {
       const at = new Date(asOf).toISOString();
+      setHeld(null);
       const preview = await rollbackNamespace(identity, at, true);
       if (preview.reinstate + preview.remove === 0) return toast("Every memory already stands as it did then.", "info");
+      // The apply would be refused whole: the panel says which memories, and asks nothing.
+      const total = preview.held_total ?? 0;
+      if (total > 0) return setHeld({ entries: preview.held ?? [], total });
       const more = preview.truncated ? " (the first 5,000 keys)" : "";
+      // What rests on the rows it changes, counted over the preview's sample of them.
+      const keys = (preview.sample ?? []).map((m) => m.memory_key);
+      const resting = keys.length > 0 ? await countRestingOn(identity, keys) : null;
+      const changed = preview.reinstate + preview.remove;
       const ok = await confirmAction({
         title: `Roll ${identity.namespace} back to ${asOf.replace("T", " ")}?`,
-        message: `${preview.reinstate} memories go back to their version then and ${preview.remove} created since are deleted${more}.`,
+        message: `${preview.reinstate} memories go back to their version then and ${preview.remove} created since are deleted${more}.${
+          resting ? ` ${rollbackAdds(resting.n, resting.atLeast || changed > keys.length)}` : ""
+        }`,
         confirmLabel: "Roll back",
         danger: true,
       });
@@ -191,7 +219,16 @@ export function RepairsPanel({ unavailable = null }: { unavailable?: string | nu
       <Panel>
         <SectionHeading label="Roll back" level={2} caption="Every memory back to how it stood at a time." />
         <div className="mt-2 flex flex-wrap items-end gap-2">
-          <DateTimeField id="repair-as-of" label="As of" value={asOf} onChange={setAsOf} disabled={!!unavailable} />
+          <DateTimeField
+            id="repair-as-of"
+            label="As of"
+            value={asOf}
+            onChange={(v) => {
+              setAsOf(v);
+              setHeld(null);
+            }}
+            disabled={!!unavailable}
+          />
           <Unavailable reason={unavailable}>
             <Button
               type="danger"
@@ -203,6 +240,36 @@ export function RepairsPanel({ unavailable = null }: { unavailable?: string | nu
             </Button>
           </Unavailable>
         </div>
+        {held && (
+          <Alert
+            role="alert"
+            state="danger"
+            className="mt-3"
+            text={
+              <div className="space-y-1">
+                <p className="m-0">
+                  Not rolled back: a required regression suite holds {held.total} of these memories. Have the suite's
+                  runner record passing results for each content hash, or turn the requirement off on the suite's page,
+                  then roll back again.
+                </p>
+                <div>
+                  <ExternalLink href={docsUrl("features/regression-suites.md", "record-results-from-a-runner")}>
+                    How a runner records results
+                  </ExternalLink>
+                </div>
+                <ul className="m-0 list-none space-y-0.5 p-0">
+                  {held.entries.map((h, i) => (
+                    // Keyed by position: two entries can be alike, and the list is replaced whole.
+                    <li key={i} className="break-all">
+                      {heldLine(h)}
+                    </li>
+                  ))}
+                  {held.total > held.entries.length && <li>and {held.total - held.entries.length} more</li>}
+                </ul>
+              </div>
+            }
+          />
+        )}
       </Panel>
       <Panel>
         <SectionHeading label="Snapshot" level={2} caption="The namespace's memories, types and grants as one file." />
@@ -265,6 +332,14 @@ function restoreWarning(payload: unknown, here: { org: string; namespace: string
     return `${taken} It is a snapshot of ${name}: its memories are written here, and its members get the grants they had there.`;
   }
   return `${taken} Its memories replace their current versions here, deleted ones come back, and its grants are active again, including any revoked since.`;
+}
+
+/** One held memory: its key, the suite and revision that hold it, the state of its checks
+ *  when the caller may read it, and the hash to record results under when it is served. */
+function heldLine(h: ChecksHeld): string {
+  const state = h.state ? `, ${h.state}` : "";
+  const hash = h.content_sha256 ? `, content hash ${h.content_sha256}` : "";
+  return `${h.memory_key}: suite ${h.suite}, revision ${h.revision}${state}${hash}`;
 }
 
 /** A mirror failure reads `mirror:<n> keys: <ErrorType>`; the toast shows the type. */

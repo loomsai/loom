@@ -82,7 +82,8 @@ export class ErrorBoundary extends Component<Props, State> {
 export async function buildDiagnostics(error: Error | null, info: ErrorInfo | null): Promise<string> {
   const lines = [
     `Loom dashboard error — ${new Date().toISOString()}`,
-    `route: ${location.pathname}${location.search}${location.hash}`,
+    // Not the fragment: an invitation link's secret rides there until the page takes it.
+    `route: ${location.pathname}${location.search}`,
     `build: ${await buildCommit()}`,
     `user agent: ${navigator.userAgent}`,
     "",

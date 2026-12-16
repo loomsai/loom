@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { ATTENTIONS, ATTENTION_META, type Attention } from "../../lib/tasks";
 
 /**
@@ -6,20 +7,23 @@ import { ATTENTIONS, ATTENTION_META, type Attention } from "../../lib/tasks";
  * as Click UI's small BigStat (its label, value, stroke and radius; styles.css `.tq-tile`)
  * because a BigStat cannot be a button. The number is the signal: no dot, and a zero is
  * muted. Before the rows load, or when the read failed, a tile shows "–", never a zero.
+ * `questions` is the fifth tile (`QuestionsTile`), when the page counts questions.
  */
 export function AttentionTiles({
   counts,
   active,
   onToggle,
+  questions,
 }: {
   /** Null while the rows are loading or could not be read. */
   counts: Record<Attention, number> | null;
   active: Attention | null;
   onToggle: (k: Attention) => void;
+  questions?: ReactNode;
 }) {
   return (
     // biome-ignore lint/a11y/useSemanticElements: a labelled cluster of toggle tiles, not form fields
-    <div className="tq-attn" role="group" aria-label="Needs you">
+    <div className="tq-attn" role="group" aria-label="Needs you" data-tiles={questions ? 5 : 4}>
       {ATTENTIONS.map((k) => {
         const n = counts?.[k];
         const meta = ATTENTION_META[k];
@@ -41,6 +45,7 @@ export function AttentionTiles({
           </button>
         );
       })}
+      {questions}
     </div>
   );
 }

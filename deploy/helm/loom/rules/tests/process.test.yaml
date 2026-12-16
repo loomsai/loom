@@ -1,0 +1,102 @@
+# promtool tests for rules/process.rules.yaml, run by `make check-alerts` against the
+# rendered rules (scripts/gates/alerts_promtool.py). Every series carries the job a
+# release named loom in namespace loom exports under, and every attribute its
+# instrument records.
+rule_files:
+  - alerts.rules.yaml
+evaluation_interval: 1m
+tests:
+  - name: this release stops exporting while another release still does
+    interval: 1m
+    input_series:
+      - series: loom_process_open_fds_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 100x10
+      - series: loom_process_open_fds_ratio{job="loom/other",instance="web-1"}
+        values: 100x40
+    alert_rule_test:
+      - eval_time: 33m
+        alertname: LoomTelemetryAbsent
+        exp_alerts: []
+      - eval_time: 36m
+        alertname: LoomTelemetryAbsent
+        exp_alerts:
+          - exp_labels:
+              severity: high
+              job: loom/loom.loom
+            exp_annotations:
+              summary: No process of this release exports metrics
+              description: "Prometheus received no loom.process.open_fds point under this release's job: the pods are down, their OTLP export fails, or they export under another service name."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomtelemetryabsent
+  - name: a release that has not exported yet, still booting
+    interval: 1m
+    input_series:
+      - series: loom_process_open_fds_ratio{job="loom/other",instance="loom-other-1:12"}
+        values: 100x40
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: LoomTelemetryAbsent
+        exp_alerts: []
+      - eval_time: 14m
+        alertname: LoomTelemetryAbsent
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: LoomTelemetryAbsent
+        exp_alerts:
+          - exp_labels:
+              severity: high
+              job: loom/loom.loom
+            exp_annotations:
+              summary: No process of this release exports metrics
+              description: "Prometheus received no loom.process.open_fds point under this release's job: the pods are down, their OTLP export fails, or they export under another service name."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomtelemetryabsent
+  - name: one instance of this release still exports
+    interval: 1m
+    input_series:
+      - series: loom_process_open_fds_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 100x10
+      - series: loom_process_open_fds_ratio{job="loom/loom.loom",instance="web-2"}
+        values: 100x40
+    alert_rule_test:
+      - eval_time: 21m
+        alertname: LoomTelemetryAbsent
+        exp_alerts: []
+      - eval_time: 38m
+        alertname: LoomTelemetryAbsent
+        exp_alerts: []
+  - name: 600 of 1,024 descriptors on one instance, 100 on the other
+    interval: 1m
+    input_series:
+      - series: loom_process_open_fds_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 600x30
+      - series: loom_process_fd_limit_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 1024x30
+      - series: loom_process_open_fds_ratio{job="loom/loom.loom",instance="web-2"}
+        values: 100x30
+      - series: loom_process_fd_limit_ratio{job="loom/loom.loom",instance="web-2"}
+        values: 1024x30
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LoomFileDescriptorsHigh
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: LoomFileDescriptorsHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              instance: web-1
+            exp_annotations:
+              summary: web-1 holds more than half its file-descriptor limit
+              description: A rising count is a leak; at the limit every new connection and file open fails with EMFILE.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomfiledescriptorshigh
+  - name: 400 of 1,024 descriptors
+    interval: 1m
+    input_series:
+      - series: loom_process_open_fds_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 400x30
+      - series: loom_process_fd_limit_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 1024x30
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LoomFileDescriptorsHigh
+        exp_alerts: []

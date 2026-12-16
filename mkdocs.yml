@@ -1,15 +1,16 @@
-# The documentation site, built from docs/ by .github/workflows/docs-site.yml.
+# Legacy documentation configuration used by the translation parser.
 site_name: ClickHouse Loom
-site_url: https://clickhouse.github.io/loom/
+site_url: https://loom.clickhouse.com/docs/
 site_description: >-
-  Self-hosted MCP server that gives AI agents shared long-term memory, document search
-  with citations and a code index, stored in ClickHouse.
+  ClickHouse Loom: memory for coding agents, linked to your code. An open-source,
+  self-hosted server a team's coding agents share. A lesson that names a function
+  or file is linked to that code. Long-term memory, document search with citations, and a code
+  index, stored in ClickHouse.
 repo_url: https://github.com/ClickHouse/loom
 edit_uri: edit/main/docs/
 docs_dir: docs
 theme:
   name: material
-  custom_dir: scripts/docs_site/overrides
   features: [navigation.sections, search.suggest, content.code.copy, content.action.edit]
 markdown_extensions:
   - admonition
@@ -21,9 +22,6 @@ markdown_extensions:
         - name: mermaid
           class: mermaid
           format: !!python/name:pymdownx.superfences.fence_code_format
-hooks:
-  - scripts/docs_site/locales.py
-  - scripts/docs_site/hooks.py
 validation:
   links:
     not_found: warn

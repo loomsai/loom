@@ -17,7 +17,9 @@ from typing import Any
 
 from server.cli._ch import OrgFree, reads, revokes, run_connected, writes
 from server.cli._client import token_path
+from server.core import principals
 from server.core.pg import AuthorityMismatch
+from server.core.retirement import unfinished
 
 
 async def _claim_release_answer() -> str:
@@ -159,8 +161,12 @@ def _invalid_namespace_names(names: list[str]) -> list[str]:
 
 def _cmd_mint_token(args: argparse.Namespace) -> int:
     from server.auth import keyring
-    from server.core.principals import RESERVED_SUBJECT, is_reserved_subject
+    from server.core.principals import BLANK_SUBJECT, RESERVED_SUBJECT, is_reserved_subject
 
+    if not args.subject or args.subject != args.subject.strip():
+        # Before the keyring read, as for a reserved subject below.
+        print(f"  ✗ {BLANK_SUBJECT}: {args.subject!r}", file=sys.stderr)
+        return 2
     if is_reserved_subject(args.subject):
         # Before the keyring read: no such token can be minted, connected or not.
         print(f"  ✗ {RESERVED_SUBJECT}: {args.subject!r}", file=sys.stderr)
@@ -186,7 +192,7 @@ def _cmd_mint_token(args: argparse.Namespace) -> int:
             return 1
         # Keyring reads can wait; signing must use a current accepting view too.
         await check_acceptance(orgs=(args.org,))
-        minted = _mint_token(args)
+        minted = await _mint_token(args)
         if isinstance(minted, int):
             return minted
         token, summary = minted
@@ -199,7 +205,9 @@ def _cmd_mint_token(args: argparse.Namespace) -> int:
         return run_connected(_go, orgs=(args.org,))
     except AuthorityMismatch:
         raise
-    except Exception as e:  # noqa: BLE001 — a mint without verified enrollment is refused
+    except Exception as e:  # a mint without verified enrollment is refused
+        if unfinished(e):
+            raise  # `_dispatch` prints it
         print(
             f"  ✗ token mint did not complete in its enrolled scope: {type(e).__name__}",
             file=sys.stderr,
@@ -207,7 +215,7 @@ def _cmd_mint_token(args: argparse.Namespace) -> int:
         return 1
 
 
-def _mint_token(args: argparse.Namespace) -> tuple[str, dict[str, Any]] | int:
+async def _mint_token(args: argparse.Namespace) -> tuple[str, dict[str, Any]] | int:
     """Build and sign only inside the command's enrolled admission scope."""
     from server.auth.authz import GRANT_ROLES
     from server.auth.jwt import mint_token, new_jti
@@ -249,6 +257,11 @@ def _mint_token(args: argparse.Namespace) -> tuple[str, dict[str, Any]] | int:
             if ns not in ns_roles:
                 ordered_ns.append(ns)
             ns_roles[ns] = role
+        saves_to = await _saves_to(
+            args, namespaces=ordered_ns, roles=[], ns_roles=ns_roles, ttl_seconds=ttl_seconds
+        )
+        if isinstance(saves_to, int):
+            return saves_to
         token = mint_token(
             subject=args.subject,
             org=args.org,
@@ -262,6 +275,7 @@ def _mint_token(args: argparse.Namespace) -> tuple[str, dict[str, Any]] | int:
             traffic_class=args.traffic_class,
             consumer=args.consumer,
             jti=jti,
+            saves_to=saves_to or None,
         )
         summary = {
             "token": token,
@@ -276,9 +290,10 @@ def _mint_token(args: argparse.Namespace) -> tuple[str, dict[str, Any]] | int:
             "read_user_id": args.read_user_id or "",
             "traffic_class": args.traffic_class or "",
             "consumer": args.consumer or "",
+            "saves_to": saves_to,
         }
     else:
-        if args.platform_admin:  # the role reaches every namespace unless told otherwise
+        if args.platform_admin:  # a `*` claim: its own org's repositories, beside the role's reach
             namespaces = namespaces or ["*"]
         if not namespaces:
             print(
@@ -287,6 +302,11 @@ def _mint_token(args: argparse.Namespace) -> tuple[str, dict[str, Any]] | int:
             )
             return 2
         roles = ["platform_admin"] if args.platform_admin else args.roles
+        saves_to = await _saves_to(
+            args, namespaces=namespaces, roles=roles, ns_roles=None, ttl_seconds=ttl_seconds
+        )
+        if isinstance(saves_to, int):
+            return saves_to
         token = mint_token(
             subject=args.subject,
             org=args.org,
@@ -299,6 +319,7 @@ def _mint_token(args: argparse.Namespace) -> tuple[str, dict[str, Any]] | int:
             traffic_class=args.traffic_class,
             consumer=args.consumer,
             jti=jti,
+            saves_to=saves_to or None,
         )
         summary = {
             "token": token,
@@ -313,9 +334,70 @@ def _mint_token(args: argparse.Namespace) -> tuple[str, dict[str, Any]] | int:
             "read_user_id": args.read_user_id or "",
             "traffic_class": args.traffic_class or "",
             "consumer": args.consumer or "",
+            "saves_to": saves_to,
         }
 
     return token, summary
+
+
+async def _saves_to(
+    args: argparse.Namespace,
+    *,
+    namespaces: list[str],
+    roles: list[str],
+    ns_roles: dict[str, str] | None,
+    ttl_seconds: int | None,
+) -> str | int:
+    """Where the token's calls that name no namespace save: `--saves-to`, checked
+    against the claims about to be signed by the two functions the mint routes use,
+    or "" without the flag, which reads and imports nothing. A refusal prints its
+    line and answers the exit status: 2 for a value the flags make wrong, 1 for a
+    namespace directory that could not be read, so no target is signed on a guess."""
+    if args.saves_to is None:
+        return ""
+    if not args.saves_to.strip():
+        print("  ✗ --saves-to needs a namespace name", file=sys.stderr)
+        return 2
+    if args.org == "*":  # its directory reads as empty, where every name counts as memory
+        print(
+            "  ✗ --saves-to needs one org: no namespace directory can be read for '*'",
+            file=sys.stderr,
+        )
+        return 2
+    from fastapi import HTTPException
+
+    from server.auth.delegation import Delegated
+    from server.core.errors import BackendUnavailableError
+    from server.identity.app.token_saves_to import asked_saves_to, saves_to_target
+
+    try:
+        asked = asked_saves_to(args.saves_to, everything="*" in namespaces)
+        delegated = Delegated(
+            org=args.org,
+            namespaces=namespaces,
+            roles=roles,
+            ns_roles=ns_roles,
+            write_namespaces=None,
+            read_scope=args.read_scope or "",
+            read_user_id=args.read_user_id or "",
+            ttl_seconds=ttl_seconds,
+            parents=[],
+            parent_subjects=[],
+            parent_iats=[],
+            creator="",
+            is_service_account=args.service_account,
+        )
+        return (await saves_to_target(args.org, delegated, asked)).saves_to
+    except HTTPException as e:  # the routes' refusal: its message is the line
+        message = e.detail["message"] if isinstance(e.detail, dict) else e.detail
+        print(f"  ✗ --saves-to: {message}", file=sys.stderr)
+        return 2
+    except BackendUnavailableError:
+        print(
+            "  ✗ --saves-to: the namespace directory could not be read; no token",
+            file=sys.stderr,
+        )
+        return 1
 
 
 # not a setting: the longest a minted platform-admin token may live; longer is a bot's job
@@ -563,7 +645,7 @@ def _cmd_revoke_token(args: argparse.Namespace) -> int:
         return 2
     subject = (args.subject or "").strip()
     end_user_org = org_of_end_user_revocation(subject)
-    problem = subject_revocation.refusal(subject) if args.subject is not None else None
+    problem = principals.revocation_refusal(subject) if args.subject is not None else None
     if problem:
         print(f"  ✗ {problem}", file=sys.stderr)
         return 2
@@ -622,7 +704,9 @@ def _cmd_revoke_token(args: argparse.Namespace) -> int:
         )
     except AuthorityMismatch:
         raise  # a shell configured for another deployment: its own one-line refusal
-    except Exception as e:  # noqa: BLE001 — a revocation that did not land must say so
+    except Exception as e:  # a revocation that did not land must say so
+        if unfinished(e):
+            raise  # `_dispatch` prints it
         print(f"  ✗ revocation not recorded: {type(e).__name__}: {e}", file=sys.stderr)
         return 1
 
@@ -713,10 +797,11 @@ def _print_revocations(rows: list[dict[str, Any]], *, as_json: bool) -> int:
         f"{'jti / sub':<40} {'revoked_at':<20} {'expires_at':<20} "
         f"{'issued_before':<20} revoked_by  reason"
     )
-    marks = {"cutoff": "cutoff→", "scim": "scim→"}
+    marks = {"cutoff": "cutoff→", "scim": "scim→", "org_admin": "org_admin→"}
     for r in rows:
         before = r.get("issued_before")
-        key = marks.get(str(r.get("kind")), "") + str(r.get("jti", ""))
+        org = f"{r['org']}/" if r.get("org") else ""
+        key = marks.get(str(r.get("kind")), "") + org + str(r.get("jti", ""))
         print(
             f"{key:<40} {str(r.get('revoked_at', ''))[:19]:<20} "
             f"{str(r.get('expires_at', ''))[:19]:<20} "
@@ -785,8 +870,8 @@ def _add_mint_token_parser(sub: Any) -> None:
     p_mint = sub.add_parser(
         "mint-token", help="Mint a JWT locally (requires LOOM_JWT_SECRET and verified stores)."
     )
-    p_mint.add_argument("--subject", required=True)
-    p_mint.add_argument("--org", required=True)
+    p_mint.add_argument("--subject", required=True, help="The token's subject (sub claim).")
+    p_mint.add_argument("--org", required=True, help="The org the token belongs to.")
     p_mint.add_argument(
         "--namespaces",
         nargs="+",
@@ -795,15 +880,20 @@ def _add_mint_token_parser(sub: Any) -> None:
         "for wildcard. Mutually exclusive with --namespace-role.",
     )
     p_mint.add_argument(
-        "--roles", nargs="+", default=["writer"], choices=["viewer", "writer", "admin"]
+        "--roles",
+        nargs="+",
+        default=["writer"],
+        choices=["viewer", "writer", "admin"],
+        help="Roles the token grants (default writer).",
     )
     p_mint.add_argument(
         "--platform-admin",
         action="store_true",
         help="Mint the platform_admin role, which spans every org, instead of --roles: "
         "for a service account (--subject sa:<name>, never an agent's) and with --ttl-days "
-        "(at most 90); each mint is audited, and the token covers every namespace unless "
-        "--namespaces names some.",
+        "(at most 90); each mint is audited. The token reads, writes and administers every "
+        "standard namespace of every org whatever --namespaces names: that claim (default '*') "
+        "adds only what a claim covers, such as its own org's repositories.",
     )
     p_mint.add_argument(
         "--namespace-role",
@@ -814,6 +904,15 @@ def _add_mint_token_parser(sub: Any) -> None:
         "(first = searched first). e.g. --namespace-role priv=admin "
         "--namespace-role pub=viewer. Emits an ns_roles claim (a scoped token: "
         "restricted to these namespaces, ordered, per-namespace roles).",
+    )
+    p_mint.add_argument(
+        "--saves-to",
+        default=None,
+        metavar="NAMESPACE",
+        help="Where the token's calls that name no namespace save: a memory namespace "
+        "the token names (through --namespaces or --namespace-role) and may write, "
+        "signed into the token. Not with --namespaces '*': name the namespace before "
+        "'*' instead. Omit to sign no such claim.",
     )
     p_mint.add_argument(
         "--ttl-days",

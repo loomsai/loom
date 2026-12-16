@@ -23,8 +23,7 @@ denied and bypass calls, and — live — the outline the redirect names served
 for each denied whole-file read.
 
 Outcome feedback: the fixture's decisions are posted as `code.outcome
-shunt_hit` / `shunt_pass` rows under the bench's consumer (the plugin's own
-ledger path).
+shunt_hit` / `shunt_pass` rows under the bench's consumer.
 
     python bench/acceptance/plugin.py --base-url http://127.0.0.1:7893 --token-file bench.token
     python bench/acceptance/plugin.py --dry     # hook fixture + replay only, no server
@@ -74,7 +73,7 @@ const out = [];
 for (const c of fx.cases) {
   const ctx = { ...c.ctx, prefixes: fx.prefixes };
   const r = c.tool === 'Grep' ? m.classifyGrep(ctx) : m.classifyRead(ctx, fx.max_lines);
-  out.push({ id: c.id, reason: r.reason, deny: r.deny ? r.deny.slice(0, 80) : null });
+  out.push({ id: c.id, reason: r.reason });
 }
 process.stdout.write(JSON.stringify(out));
 """
@@ -246,9 +245,9 @@ async def post_hook_outcomes(
     fixture: dict[str, Any],
     decisions: list[dict[str, Any]],
 ) -> int:
-    """The fixture's decisions as the plugin's own ledger rows: one
-    `shunt_hit` per deny (targets = the tool), one `shunt_pass` per pass
-    with the reason as `source`."""
+    """The fixture's decisions as `code.outcome` rows: one `shunt_hit` per
+    deny (targets = the tool), one `shunt_pass` per pass with the reason as
+    `source`."""
     posted = 0
     tools = {str(c["id"]): str(c["tool"]) for c in fixture.get("cases") or []}
     lines = {str(c["id"]): int(c["ctx"].get("lineCount") or 0) for c in fixture.get("cases") or []}

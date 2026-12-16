@@ -201,5 +201,6 @@ def _is_fast_posture(input: MemorySearchInput) -> bool:
 def _is_llm_free(input: MemorySearchInput) -> bool:
     """True when the read makes no LLM call: under the fast posture, when the
     caller asked for an LLM-free read (context.pack) whatever its recipe, or
-    while reads are LLM-free (`LOOM_READS_LLM_FREE`)."""
+    while reads are LLM-free (`LOOM_READS_LLM_FREE`). Set expansion reads it too:
+    its phrases call no LLM, but each is another embedding and another leg."""
     return _is_fast_posture(input) or input._llm_free or reads_llm_free()

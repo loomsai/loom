@@ -57,8 +57,12 @@ async def test_reader_evidence_follows_account_and_link_lifecycle(monkeypatch) -
         await sso_links.unlink("claimed@example.com", [(org, "password-owner")], "operator")
         assert not (await reader_identity.resolve_reader(org, "password-owner", ch=ch)).emails
 
-        # JIT's actual provisioning path writes the verified passwordless contact.
-        identity = await jit._provision_jit(org, "signed@example.com", "u-signed")
+        # JIT's provisioning path, gates and email claim included, writes the verified
+        # passwordless contact.
+        monkeypatch.setattr(settings, "oidc_jit_provision", True)
+        monkeypatch.setattr(settings, "oidc_jit_org", org)
+        monkeypatch.setattr(settings, "oidc_jit_email_domains", "")
+        identity = await jit.jit_provision_for_email("signed@example.com")
         assert identity is not None
         owner = identity[0]
         reader = await reader_identity.resolve_reader(org, "signed@example.com", ch=ch)

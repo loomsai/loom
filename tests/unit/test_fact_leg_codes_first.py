@@ -39,7 +39,7 @@ async def test_defaults_render_one_unpinned_final_statement(
     pin line."""
     from server.settings import settings
 
-    assert settings.memory_search_fact_leg_max_threads == 0
+    assert settings.memory_search_scan_max_threads == 0
     ch = StubCH()
     ch.query_all_returns.append([_hit()])
     await vector_search(_q(search_mode="semantic", execution_planes=["fact"]), ch=ch)
@@ -51,7 +51,7 @@ async def test_defaults_render_one_unpinned_final_statement(
     assert "max_threads" not in sql
     assert "vector_search_use_quantized_codes" not in sql  # codes mode pinned off above
     # Pin 4: the same text, the only difference being the pin line.
-    monkeypatch.setattr(settings, "memory_search_fact_leg_max_threads", 4, raising=False)
+    monkeypatch.setattr(settings, "memory_search_scan_max_threads", 4, raising=False)
     ch2 = StubCH()
     ch2.query_all_returns.append([_hit()])
     await vector_search(_q(search_mode="semantic", execution_planes=["fact"]), ch=ch2)
@@ -69,7 +69,7 @@ async def test_main_statement_thread_pin_follows_the_setting(
 ) -> None:
     from server.settings import settings
 
-    monkeypatch.setattr(settings, "memory_search_fact_leg_max_threads", pin, raising=False)
+    monkeypatch.setattr(settings, "memory_search_scan_max_threads", pin, raising=False)
     ch = StubCH()
     ch.query_all_returns.append([_hit()])
     await vector_search(_q(search_mode="semantic", execution_planes=["fact"]), ch=ch)

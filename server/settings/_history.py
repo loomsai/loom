@@ -60,13 +60,212 @@ DEFAULT_CHANGES: tuple[DefaultChange, ...] = (
         ),
     ),
     DefaultChange(
-        version="1.3.1",
+        version="1.3.0",
         name="mcp_always_load_tools",
         old="code.search,code.symbol",
         new="",
         why=(
             "Leave tool loading to the host so sessions do not need unused code schemas "
             "upfront. Set an explicit operation list to request eager loading."
+        ),
+    ),
+    DefaultChange(
+        version="1.4.0",
+        name="mcp_always_load_tools",
+        old="",
+        new="search.query,code.search,code.symbol,loom_op",
+        why=(
+            "Expose search and operation discovery without a preliminary tool lookup; "
+            "other schemas stay under client discovery. An explicit list selects entrypoints, "
+            "and an empty value leaves loading to the host."
+        ),
+    ),
+    DefaultChange(
+        version="1.4.0",
+        name="code_ask_token_budget",
+        old=4000,
+        new=0,
+        why=(
+            "Return selected retrieval context without an implicit token cap; "
+            "positive values opt in to a cap."
+        ),
+    ),
+    DefaultChange(
+        version="1.4.0",
+        name="code_result_lessons_tokens",
+        old=250,
+        new=0,
+        why=(
+            "Return selected retrieval context without an implicit token cap; "
+            "positive values opt in to a cap."
+        ),
+    ),
+    DefaultChange(
+        version="1.4.0",
+        name="memory_ask_code_symbol_token_budget",
+        old=400,
+        new=0,
+        why=(
+            "Return selected retrieval context without an implicit token cap; "
+            "positive values opt in to a cap."
+        ),
+    ),
+    DefaultChange(
+        version="1.4.0",
+        name="memory_ask_code_search_token_budget",
+        old=1400,
+        new=0,
+        why=(
+            "Return selected retrieval context without an implicit token cap; "
+            "positive values opt in to a cap."
+        ),
+    ),
+    DefaultChange(
+        version="1.4.0",
+        name="code_review_brief_rationale_tokens",
+        old=250,
+        new=0,
+        why="Return selected review rationale without an implicit token cap.",
+    ),
+    DefaultChange(
+        version="1.4.0",
+        name="mcp_always_load_tools",
+        old="search.query,code.search,code.symbol,loom_op",
+        new="search.query,code.search,code.symbol,code.grep,loom_op",
+        why=(
+            "Make literal code search callable without a preliminary tool lookup. "
+            "An explicit list still replaces the defaults; an empty value leaves "
+            "loading to the host."
+        ),
+    ),
+    DefaultChange(
+        version="1.4.0",
+        name="mcp_always_load_tools",
+        old="search.query,code.search,code.symbol,code.grep,loom_op",
+        new="auto",
+        why=(
+            "Keep source lookups upfront on the coding toolset. General search and the "
+            "dispatcher are available through discovery. Other toolsets retain their "
+            "entrypoints. Explicit lists and empty values retain their meaning."
+        ),
+    ),
+    DefaultChange(
+        version="1.4.0",
+        name="code_ingest_enabled",
+        old=False,
+        new=True,
+        why=(
+            "A configured repository is fetched and indexed after every push without a "
+            "setting: a deployment that never set the variable starts polling its "
+            "repositories and embedding what changed. A deployment that indexes only "
+            "when CI calls `code.refresh` sets it to false."
+        ),
+    ),
+    DefaultChange(
+        version="1.4.0",
+        name="code_search_medium_risk_from",
+        old=0.4,
+        new=0.35,
+        why=(
+            "code.search's `retrieval_confidence` is computed on a new scale: the vector "
+            "leg's best cosine read between the embedder's calibrated abstain threshold "
+            "and its cosine of a confident hit. On it about half of the measured prompts "
+            "sent to another repository's index scored under 0.35. A deployment that set "
+            "the variable for the old scale should unset it."
+        ),
+    ),
+    DefaultChange(
+        version="1.4.0",
+        name="code_search_low_risk_from",
+        old=0.55,
+        new=0.7,
+        why=(
+            "On the new `retrieval_confidence` scale low risk starts close to the cosine "
+            "of a confident hit. A prompt about other code usually scores lower; about "
+            "one in five sent to another repository's index still read low. A deployment "
+            "that set the variable for the old scale should unset it, and one that set "
+            "the plugins' `LOOM_PROMPT_PACK_MIN_CONF` should pick a value on the new scale."
+        ),
+    ),
+    DefaultChange(
+        version="1.5.0",
+        name="namespace_autoregister_skip_prefixes",
+        old="namespace.,code.,admin.,ops.,grants.,policy.,blacklist.,erasure.",
+        new="namespace.,code.,admin.,ops.,grants.,policy.,blacklist.,erasure.,stewardship.",
+        why=(
+            "A refused `stewardship.assign` on a name nobody registered no longer registers "
+            "the namespace: assigning a steward is an act on a namespace, as a grant is. A "
+            "deployment that sets the variable keeps its own list and should add "
+            "`stewardship.`."
+        ),
+    ),
+    DefaultChange(
+        version="1.5.0",
+        name="pg_pool_min_size",
+        old=2,
+        new=0,
+        why=(
+            "A process opens its pooled Postgres connections when it first needs them, so "
+            "a cell's connection budget counts the most each process can open, not the "
+            "ones it keeps idle. The first statement after an idle spell pays the connect."
+        ),
+    ),
+    DefaultChange(
+        version="1.5.0",
+        name="observe_skip_tools",
+        old=(
+            "mcp__loom__*,mcp__plugin_loom*,loom_memory_*,loom_knowledge_*,loom_search,"
+            "loom_observe*,loom_procedure_*,loom_context_*,loom_ask,ToolSearch,ListAgents,"
+            "ListMcpResourcesTool,ReadMcpResourceTool,ReadMcpResourceDirTool,AskUserQuestion,"
+            "TodoWrite,Skill,EnterPlanMode,ExitPlanMode,EnterWorktree,ExitWorktree"
+        ),
+        new=(
+            "mcp__loom__*,mcp__plugin_clickhouse-loom*,mcp__plugin_loom*,loom_memory_*,"
+            "loom_knowledge_*,loom_search,loom_observe*,loom_procedure_*,loom_context_*,"
+            "loom_ask,ToolSearch,ListAgents,ListMcpResourcesTool,ReadMcpResourceTool,"
+            "ReadMcpResourceDirTool,AskUserQuestion,TodoWrite,Skill,EnterPlanMode,"
+            "ExitPlanMode,EnterWorktree,ExitWorktree"
+        ),
+        why=(
+            "Claude Code names this plugin's tools mcp__plugin_clickhouse-loom_loom__*, "
+            "which mcp__plugin_loom* does not match. mcp__plugin_loom* stays, so "
+            "mcp__plugin_loom_loom__* from the Codex plugin and from a Claude Code "
+            "install recorded as loom@loom is still stored content-less. A deployment "
+            "that sets LOOM_OBSERVE_SKIP_TOOLS keeps its own list and should add "
+            "mcp__plugin_clickhouse-loom*."
+        ),
+    ),
+    DefaultChange(
+        version="1.5.0",
+        name="conversation_search_excerpt_chars",
+        old=240,
+        new=200,
+        why=(
+            "A centred 200-character excerpt carries the match; the prompt budget holds more turns."
+        ),
+    ),
+    DefaultChange(
+        version="1.5.0",
+        name="pg_publish_interval_ms",
+        old=250,
+        new=100,
+        why=(
+            "Under the Postgres authority the publication lanes send every memory write, so "
+            "a write waits up to one lane pass for its first send; a cell's two lanes at "
+            "100 ms still send at most 20 inserts a second into each memory table."
+        ),
+    ),
+    DefaultChange(
+        version="1.5.0",
+        name="code_scip_jvm_delta_enabled",
+        old=False,
+        new=True,
+        why=(
+            "The JVM compiler-tier worker runs the repository's Maven build once per touched "
+            "root, names a failed build's cause and owner, and keeps each entry's dependency "
+            "caches across passes, so it is on wherever the other compiler tiers are; Loom "
+            "Lite keeps it off. Stop host runs of the JVM upload harness before the upgrade: "
+            "an upload now yields to the worker where it runs."
         ),
     ),
 )

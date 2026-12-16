@@ -149,12 +149,15 @@ async def test_get_by_key_can_overlay_usage_totals() -> None:
 
     ch = StubCH()
     ch.query_one_returns.append(_sample_row())
-    ch.query_one_returns.append(
-        {
-            "evidence_count": 4,
-            "recall_count": 7,
-            "last_recalled_at": datetime(2026, 5, 20, 9, 0, 0),
-        }
+    ch.query_all_returns.append(
+        [
+            {
+                "memory_id": "11111111-2222-3333-4444-555555555555",
+                "evidence_count": 4,
+                "recall_count": 7,
+                "last_recalled_at": datetime(2026, 5, 20, 9, 0, 0),
+            }
+        ]
     )
     identity = Identity(
         org="clickhouse",
@@ -172,12 +175,40 @@ async def test_get_by_key_can_overlay_usage_totals() -> None:
     )
 
     assert row is not None
-    assert row.evidence_count == 4
+    # The write's own credit plus four evidence events.
+    assert row.evidence_count == 5
     assert row.recall_count == 7
     assert row.last_recalled_at == datetime(2026, 5, 20, 9, 0, 0)
-    usage_sql, usage_params = ch.query_one_calls[1]
+    [(usage_sql, usage_params)] = ch.query_all_calls
     assert "FROM loom.memory_usage_totals" in usage_sql
-    assert usage_params["mid"] == "11111111-2222-3333-4444-555555555555"
+    assert usage_params["ids"] == ["11111111-2222-3333-4444-555555555555"]
+
+
+@pytest.mark.asyncio
+async def test_a_usage_totals_read_that_fails_keeps_the_rows_counters_and_says_so() -> None:
+    from server.memory.store.reads import overlay_usage_totals_many
+    from server.observability import degradations
+
+    class _Down(StubCH):
+        async def query_one(self, sql: str, params: dict[str, Any] | None = None):
+            if "memory_usage_totals" in sql:
+                raise ConnectionError("totals unread")
+            return await super().query_one(sql, params)
+
+        async def query_all(self, sql: str, params: dict[str, Any] | None = None):
+            raise ConnectionError("totals unread")
+
+    ch = _Down()
+    ch.query_one_returns.append(_sample_row())
+    identity = Identity(org="clickhouse", namespace="personal-alice", agent="claude-desktop")
+    row = await get_by_key(
+        identity, "deploy_window", ch=ch, include_usage_totals=True, scope=WHOLE_NAMESPACE
+    )
+    assert row is not None and row.recall_count == 0
+    assert degradations.current() == ["memory: usage_totals_unread (ConnectionError)"]
+    degradations.begin()  # the two reads note alike: each is checked on its own
+    assert await overlay_usage_totals_many([row], ch=ch) == [row]
+    assert degradations.current() == ["memory: usage_totals_unread (ConnectionError)"]
 
 
 @pytest.mark.asyncio

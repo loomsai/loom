@@ -17,6 +17,7 @@ import server.transport._common as common
 from server.auth.context import set_current_auth
 from server.auth.jwt import AuthInfo
 from server.core.hashing import sha256_value
+from server.identity.domain.read_scope import WHOLE_NAMESPACE
 from server.memory import store as memory_repo
 from server.memory.api.models_lifecycle import MemoryCopyToInput, MemoryCrossPromoteInput
 from server.memory.app import copy_ops, triple_projections
@@ -130,6 +131,43 @@ async def test_copy_to_audits_the_rationale_as_a_hash(emitted: list[dict[str, An
     (row,) = [r for r in emitted if r["event_type"] == "memory.copy_to"]
     _no_text(row["subject"], _RATIONALE, "4417")
     assert row["subject"]["rationale"] == _hashed(_RATIONALE)
+
+
+@pytest.mark.asyncio
+async def test_a_copy_a_rule_proposed_audits_the_rule_and_no_text(
+    monkeypatch: pytest.MonkeyPatch, emitted: list[dict[str, Any]]
+) -> None:
+    async def _no_head(keys: Any, **kw: Any) -> dict[Any, Any]:
+        return {}
+
+    async def _inserted(rows: Any, read: Any, **kw: Any) -> int:
+        return 0
+
+    monkeypatch.setattr(memory_repo, "memory_rows_by_identity_keys", _no_head)
+    monkeypatch.setattr(memory_repo, "insert_versions_over_heads", _inserted)
+    out = await copy_ops.copy_one(
+        _row("A"),
+        namespace="B",
+        origin="copy_rule:shared@2",
+        selects=lambda src: True,
+        scope=WHOLE_NAMESPACE,
+        actor="human:alice",
+        audit_actor="sa:scheduler",
+        trigger="request",
+        now=datetime(2026, 9, 13),
+        ch=object(),
+    )
+    (row,) = [r for r in emitted if r["event_type"] == "memory.copy_to"]
+    _no_text(row["subject"], "vault", "4417")
+    # The row is the asker's, and its subject names the rule and the owner it ran for.
+    assert row["actor"] == "sa:scheduler" and out.target_memory_id == str(_TARGET_MID)
+    assert (row["subject"]["proposed"], row["subject"]["copy_rule"]) == (True, "shared@2")
+    ran_for = {name: row["subject"][name] for name in ("trigger", "executed_as", "authorized_by")}
+    assert ran_for == {
+        "trigger": "request",
+        "executed_as": "copy_rule:shared@2",
+        "authorized_by": "alice",
+    }
 
 
 @pytest.mark.asyncio

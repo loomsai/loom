@@ -14,6 +14,9 @@ from server.knowledge.api.models_knowledge import KnowledgeListInput
 from server.knowledge.app import source_documents
 from server.knowledge.app.source_access import Admitted
 from server.knowledge.domain.serving import Serving
+from server.knowledge.domain.sources import SYNC_WORKER_ACTOR
+from server.knowledge.domain.text_owner import TextOwner
+from server.observability import degradations
 
 NOW = datetime(2025, 1, 1, tzinfo=UTC)
 NS = "acl-" + "1" * 24
@@ -52,11 +55,13 @@ def world(monkeypatch):
             "namespace": namespace,
             "source_uri": stored,
             "version": 10,
+            "content_sha256": "",
             "revision": 0,
             "title": title or stored,
             "description": "Description",
             "tags": ["source-id:" + sid, *tags],
             "ingested_at": NOW + timedelta(seconds=stamp),
+            "dated_at": NOW + timedelta(seconds=stamp),
             "superseded_at": None,
             "blob_path": "",
             "blob_size": 0,
@@ -334,9 +339,11 @@ async def test_discovery_failure_marks_unread_and_never_reads_selected_fields(wo
     add("gdrive:a", 100)
     state.stream_error = RuntimeError("private candidate failure")
     mark = []
-    monkeypatch.setattr(request_work, "mark_mirrored", lambda **kwargs: mark.append(kwargs))
+    monkeypatch.setattr(request_work, "mark_mirrored", lambda: mark.append(True))
+    degradations.begin()
     assert await collect(world) == []
-    assert plan.failed and plan.unread and mark == [{"unread": True}]
+    assert plan.failed and plan.unread and mark == [True]
+    assert degradations.current() == ["knowledge: mirror_unread"]
     source_documents.store.list_projection.assert_not_awaited()
 
 
@@ -345,8 +352,10 @@ async def test_conditional_failure_keeps_all_fixed_discovery_but_does_not_mark_u
     for index in range(130):
         add(f"gdrive:{index:04d}", 100)
     state.conditional_error = True
+    degradations.begin()
     assert await collect(world) == []
     assert state.discovered == 130 and plan.failed and not plan.unread
+    assert degradations.current() == []  # a candidate's read: no marker
     source_documents.store.list_projection.assert_not_awaited()
 
 
@@ -375,6 +384,20 @@ async def test_native_fragment_uri_and_public_tags_are_projected_only_from_admit
     )
     assert row["namespace"] == "team" and row["source_uri"] == "gdrive:a#native"
     assert row["tags"] == ["wanted", "second"]
+
+
+async def test_a_copy_lists_its_text_as_changed_at_its_source(world):
+    """Fails when a mirrored list row drops what tells a source's copy: the address it is
+    served at names no source, so its stored actor and source name reach `text_owner`,
+    and its marks are read at the address it is stored at."""
+    from server.knowledge.app import list_living
+
+    state, _plan, add = world
+    key = add("gdrive:a", 100)
+    state.docs[key] |= {"actor": SYNC_WORKER_ACTOR, "format": "pdf", "source_name": "Drive"}
+    [row] = await collect(world)
+    assert row["source_uri"] == "gdrive:a" and list_living.stored_at(row) == key
+    assert list_living._owner(row, {}) == TextOwner(kind="source", source_name="Drive")
 
 
 async def test_empty_uri_prefix_does_not_override_a_nonempty_filter(world):

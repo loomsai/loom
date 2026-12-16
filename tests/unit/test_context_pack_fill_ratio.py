@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from server.memory.api.models_context import ContextPackInput
+from server.memory.api.models_search import MemorySearchOutput
 from server.memory.app.context_pack import handle_context_pack
 from tests.unit.checked_pack_fakes import install_pack_target
 
@@ -25,19 +26,20 @@ def _stub_everything_but_memories(monkeypatch: pytest.MonkeyPatch) -> None:
         "server.memory.app.profile.handle_profile_render",
         "server.memory.app.procedure.handle_procedure_match",
         "server.knowledge.app.knowledge_search.handle_knowledge_search",
-        "server.knowledge.app.conversations.handle_conversation_search",
+        "server.knowledge.app.session_search.search",
     ):
         install_pack_target(monkeypatch, target, _dead)
 
 
 def _memories(n: int, width: int) -> Any:
     async def _h(*a: Any, **k: Any) -> Any:
-        return NS(
+        return MemorySearchOutput.model_construct(
             results=[
                 NS(
                     namespace="ns",
                     memory_key=f"m{i}",
                     content_excerpt="x" * width,
+                    _row_tags=(),
                     source="fact",
                     source_resource_id="",
                     rank_score=0.9,
@@ -90,7 +92,7 @@ def test_section_fill_ratio_exceeds_one_when_the_body_was_cut(
         "server.memory.app.profile.handle_profile_render",
         "server.memory.app.search.handle_memory_search",
         "server.knowledge.app.knowledge_search.handle_knowledge_search",
-        "server.knowledge.app.conversations.handle_conversation_search",
+        "server.knowledge.app.session_search.search",
     ):
         install_pack_target(monkeypatch, target, _dead)
 

@@ -5,12 +5,15 @@ brief states."""
 from __future__ import annotations
 
 import logging
+import math
 import re
 import time
 from collections.abc import Callable
 from typing import Any
 
 from server.code.app.index.review_brief import FAILED, NOT_BOUND, RESTRICTED, SERVED
+from server.core.ttl_cache import TtlCache
+from server.observability import degradations
 from server.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -23,8 +26,11 @@ LEDGER_ABSENT = "absent"
 # Candidates one first-parent grep may return: `--grep` matches the whole
 # message, so a merge whose BODY cites `(#N)` can precede the merge OF #N.
 _MIRROR_LOG_CANDIDATES = 8
-_MIRROR_CACHE_MAX = 4096
-_mirror_cache: dict[tuple[str, str, int], tuple[float, dict[str, Any] | None]] = {}
+# (mirror, branch, PR) -> (read at, the merge's facts or None): a hit forever, a miss for
+# `code_review_brief_mirror_miss_ttl_s` (live, so a reader checks a miss's age too).
+_mirror_cache: TtlCache[tuple[str, str, int], tuple[float, dict[str, Any] | None]] = TtlCache(
+    math.inf, name="code.mirror_pr_facts", maxsize=4096
+)
 _MERGE_SUBJECT_RE = re.compile(r"^Merge pull request #\d+ from \S+\s*$")
 
 
@@ -40,7 +46,7 @@ def merge_title(subject: str, body: str) -> str:
     return subject[:200]
 
 
-def _parse_log_records(text: str) -> list[tuple[str, str, str]]:
+def parse_log_records(text: str) -> list[tuple[str, str, str]]:
     """(sha, subject, body) per `--format=%H%x00%s%x00%b%x1e` record."""
     out: list[tuple[str, str, str]] = []
     for rec in text.split("\x1e"):
@@ -100,13 +106,12 @@ async def mirror_merge_facts(
             branch,
             timeout_s=timeout_s,
         )
-        for sha, subject, body in _parse_log_records(text):
+        for sha, subject, body in parse_log_records(text):
             if pr_number_of(subject) == n:
                 facts = await _commit_facts(git_dir, sha, subject, body)
                 break
-    if len(_mirror_cache) >= _MIRROR_CACHE_MAX:
-        _mirror_cache.pop(next(iter(_mirror_cache)))
-    _mirror_cache[key] = (now(), facts)
+    miss_ttl = settings.code_review_brief_mirror_miss_ttl_s if facts is None else None
+    _mirror_cache.put(key, (now(), facts), ttl_s=miss_ttl)
     return facts
 
 
@@ -116,11 +121,13 @@ async def mirror_commit_facts(
     *,
     timeout_s: float = 20.0,
 ) -> dict[str, Any] | None:
-    """The same facts for a merge commit named by sha (a `merge_sha`-only
-    read with no ledger row): None when the sha is not a commit or its
-    subject names no PR."""
+    """The same facts for a merge commit named by sha (a read or a stored row that
+    names the commit, when the ledger has no row): None when the mirror holds no such
+    commit or its subject names no PR. A mirror git cannot read raises."""
     from server.code.app.index import gitrepo
 
+    if not await gitrepo.holds_commit(git_dir, sha, timeout_s=timeout_s):
+        return None  # read, and no such commit: a miss, not a failed mirror
     text = await gitrepo.run(
         git_dir,
         "log",
@@ -129,7 +136,7 @@ async def mirror_commit_facts(
         sha,
         timeout_s=timeout_s,
     )
-    for full, subject, body in _parse_log_records(text):
+    for full, subject, body in parse_log_records(text):
         facts = await _commit_facts(git_dir, full, subject, body)
         return facts if facts["pr_number"] else None
     return None
@@ -165,15 +172,16 @@ async def tracker_pr_facts(org: str, ns: str, pr_number: int) -> tuple[str, dict
 
 async def mirror_provenance(org: str, ns: str, facts: dict[str, Any]) -> dict[str, Any]:
     """The disclosure a mirror-built brief carries in its payload: where the
-    merge commit, files and title came from, the reviewers when the QA
-    record has them. The QA title, when there is one, replaces the merge
+    merge commit, files and title came from, the reviewers when the tracker
+    record has them. The tracker title, when there is one, replaces the merge
     commit's in `facts` (the body's first line is the title as the author
-    typed it at merge time; QA carries the PR's current one). QA failing is
-    a fact on the record, never a failed brief."""
+    typed it at merge time; the tracker carries the PR's current one). The
+    tracker failing is a fact on the record, never a failed brief."""
     try:
         tracker_status, tracker_row = await tracker_pr_facts(org, ns, int(facts["pr_number"]))
-    except Exception as e:  # noqa: BLE001 — the brief stands without the reviewers
-        logger.info("review_brief: qa facts for PR %s failed: %s", facts.get("pr_number"), e)
+    except Exception as e:  # noqa: BLE001 — the brief stands without the reviewers, unstored
+        logger.info("review_brief: tracker facts for PR %s failed: %s", facts.get("pr_number"), e)
+        degradations.partial("code.review_brief", "reviewers_unread", e)
         tracker_status, tracker_row = FAILED, {}
     title_from = "tracker" if tracker_row.get("title") else "mirror"
     if title_from == "tracker":
@@ -181,7 +189,9 @@ async def mirror_provenance(org: str, ns: str, facts: dict[str, Any]) -> dict[st
     return {
         "source": BUILT_FROM_MIRROR,
         "ledger": LEDGER_ABSENT,
-        "merge_commit": "mirror_first_parent",
+        # a commit the read or the stored row names is taken as named; a PR's number is
+        # placed on the mirror's first-parent chain
+        "merge_commit": "named_commit" if facts.get("named_commit") else "mirror_first_parent",
         "files": "mirror_diff",
         "title": title_from,
         "tracker": tracker_status,

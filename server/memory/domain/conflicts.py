@@ -6,11 +6,12 @@ reads are server/memory/app/conflicts.py."""
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
-from datetime import datetime
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta
 from typing import Any
 
-from server.memory.domain.memory_types import DEFINITION
+from server.core.datetimes import to_naive_utc
+from server.memory.domain.memory_types import JUDGED_ALONE_TYPES
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,26 @@ class ConflictPeer:
     # retires the peer only if this is not later than the new row's own valid_at —
     # arrival order is the clock only when the calendar cannot tell.
     valid_at: datetime | None = None
+    # The peer reads undecided (`memory_stage`): an idea nobody decided is no rule to
+    # contradict, so a write's verdict and its resolver mark leave it out.
+    undecided: bool = False
+
+
+def conflict_peer(row: Any) -> ConflictPeer:
+    """A stored row as the peer a retirement names (`conflicts.apply_refines`): its id,
+    key, embedding identity and pin. A peer named by a decision, not by a similarity
+    search, so its similarity is 1."""
+    return ConflictPeer(
+        memory_id=str(row.memory_id),
+        memory_key=str(row.memory_key),
+        similarity=1.0,
+        pinned=bool(row.pinned),
+        canonical="",
+        agent=str(row.agent),
+        user_id=str(row.user_id),
+        session_id=str(row.session_id),
+        run_id=str(getattr(row, "run_id", "-") or "-"),
+    )
 
 
 @dataclass(frozen=True)
@@ -64,6 +85,10 @@ class ConflictResult:
     # The conflict resolver owes this write a judgement: a `conflict`, or a `clear`
     # with a peer between the resolver floor and the conflict threshold.
     review: bool = False
+    # The memory ids of the rows of the write's scope the verdict was reached on: a
+    # batch's commit sends a gap that changed one back to its verdicts
+    # (`pg_admission.batch_gap_check`).
+    read_ids: frozenset[str] = frozenset()
 
 
 # The namespace conflict policy under which the gate never reaches a verdict against a
@@ -281,8 +306,8 @@ def intra_batch_supersessions(
     n = len(values)
     for j in range(n):
         vj = values[j] or ""
-        if not vj or (types and j < len(types) and types[j] == DEFINITION):
-            continue  # two definitions are two terms
+        if not vj or (types and j < len(types) and types[j] in JUDGED_ALONE_TYPES):
+            continue  # judged alone: two definitions are two terms, two hypotheses two claims
         for i in range(j):
             if types and i < len(types) and j < len(types) and types[i] != types[j]:
                 continue
@@ -336,6 +361,15 @@ def stamp_intra_batch_supersessions(
     return out
 
 
+def refused_refines(result: ConflictResult, refused: list[str]) -> ConflictResult:
+    """A `refines` verdict as it landed: `conflict` with the peers left live once any
+    of them was not retired (`refused`: their ids, flagged for review instead)."""
+    if not refused:
+        return result
+    kept = [p for p in result.refined_peers if p.memory_id in refused]
+    return replace(result, verdict="conflict", peers=kept, refined_peers=[])
+
+
 def canonical(text: str) -> str:
     """Lowercase, collapse whitespace, strip punctuation.
 
@@ -354,17 +388,26 @@ def query_max_distance(threshold: float) -> float:
 
 
 def _as_datetime(v: Any) -> datetime | None:
-    if isinstance(v, datetime):
-        return v.replace(tzinfo=None) if v.tzinfo is not None else v
-    return None
+    """`v` as naive UTC, the form stored peers' dates come in; None when not a datetime."""
+    return to_naive_utc(v) if isinstance(v, datetime) else None
+
+
+def conflict_date(valid_at: datetime | None, valid_to: datetime | None) -> datetime | None:
+    """The date a new fact is ordered against its peers by: its start; else, for a fact
+    with an end and no start, a second before that end, so a peer that starts at or after
+    the end (the fact that replaced it, or a later plan) is later: `later_valid_peers`
+    lists it, and the substitution check keeps it as a conflict."""
+    if valid_at is not None or valid_to is None:
+        return valid_at
+    return valid_to - timedelta(seconds=1)
 
 
 def later_valid_peers(
     peers: list[ConflictPeer], new_valid_at: datetime | None
 ) -> list[ConflictPeer]:
-    """The contradicted peers whose fact is dated AFTER the new row's.
-    Both dates must be known; a peer or a new row without a `valid_at` falls back to
-    arrival order and is never in this list."""
+    """The contradicted peers whose fact is dated AFTER the new row's (`conflict_date`).
+    Both dates must be known; a peer without a `valid_at`, or a new row with no date,
+    falls back to arrival order and is never in this list."""
     if new_valid_at is None:
         return []
     ref = _as_datetime(new_valid_at)
@@ -430,6 +473,14 @@ def substitution_result(
     return ConflictResult(verdict="refines", peers=peers, refined_peers=subst)
 
 
+def pair_exempts(kept: tuple[str, str], written_sha256: str, peer_sha256: str) -> bool:
+    """Whether an allowed pair exempts a write from the check against one peer row.
+    `kept` is the pair's recorded hashes, the written key's first: a pair recorded
+    without hashes exempts any text, and one with hashes only the two texts it was
+    allowed for. A pair that holds one hash exempts nothing."""
+    return not any(kept) or (all(kept) and kept == (written_sha256, peer_sha256))
+
+
 @dataclass(frozen=True)
 class WriteConfig:
     """The per-namespace reads a point write makes before its statement,
@@ -439,7 +490,8 @@ class WriteConfig:
     threshold: float | None = None
     duplicate_threshold: float | None = None
     policy: str | None = None
-    allowlisted: set[str] | None = None
+    # Peer key to the hashes its allowed pair holds, the written key's first.
+    allowlisted: dict[str, tuple[str, str]] | None = None
     type_config: Any = None
     memory_type: str = ""
 

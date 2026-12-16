@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 from server.code.app.index.ingest_parse import parse_file
 from server.code.domain.extract.edges_treesitter import extract_edges_and_misses
 from server.code.domain.extract.ts_reexports import declared_name, reexport_steps, resolve_export
@@ -62,7 +64,10 @@ def test_an_ambiguous_name_through_a_barrel_binds_to_the_declaring_module() -> N
     ]
 
 
-def test_the_ingest_builds_chains_from_the_live_texts() -> None:
+@pytest.mark.parametrize("dropped", [False, True])
+def test_the_ingest_builds_chains_from_the_live_texts(dropped: bool) -> None:
+    """Also when the live set left the cache between the file's imports and its chains:
+    the chains read it again."""
     from server.code.app.index import ingest_edges, ingest_resolve
 
     class _Repo:
@@ -83,6 +88,8 @@ def test_the_ingest_builds_chains_from_the_live_texts() -> None:
         b"import { isTable, toText } from '@langfuse/shared';\nexport function use() { return isTable(toText(1)); }\n",
     )
     asyncio.run(ingest_resolve._resolve_lane_includes(_Repo(), "o", "n", pf))  # type: ignore[arg-type]
+    if dropped:
+        ingest_resolve._LIVE_PATHS_CACHE.clear()
     chains = asyncio.run(ingest_edges._reexport_chains(_Repo(), "o", "n", pf))  # type: ignore[arg-type]
     assert chains == {
         "isTable": ("packages.shared.src.constants", "isTable"),

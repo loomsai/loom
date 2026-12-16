@@ -195,6 +195,23 @@ async def test_a_typed_update_carries_the_scope_run_unless_it_names_one(agent: A
     assert t.payload("/v1/memory.update")["run_id"] == "run-9"
 
 
+async def test_a_brief_save_names_the_scope_run_unless_it_names_one(agent: Agent) -> None:
+    t: Any = agent.transport
+    async with agent.run_scope(goal="g"):
+        await agent.briefs.save("b")
+        assert t.payload("/v1/session.brief_save")["run_id"] == "run-1"
+        await agent.briefs.save("b", run_id="run-9")
+        assert t.payload("/v1/session.brief_save")["run_id"] == "run-9"
+        await agent.briefs.save("b", run_id="-")
+        assert t.payload("/v1/session.brief_save")["run_id"] == "-"
+        await agent.client.session.brief_save({"brief_key": "b"})
+        assert t.payload("/v1/session.brief_save")["run_id"] == "run-1"
+    await agent.briefs.save("b")
+    assert "run_id" not in t.payload("/v1/session.brief_save")
+    await agent.briefs.save("b", run_id="run-9")
+    assert t.payload("/v1/session.brief_save")["run_id"] == "run-9"
+
+
 async def test_call_keeps_an_explicit_run_id_and_reads_are_not_stamped(agent: Agent) -> None:
     t: Any = agent.transport
     async with agent.run_scope(goal="g"):
@@ -215,3 +232,113 @@ async def test_every_ask_entry_point_credits_the_cited_keys(agent: Agent, entry:
         else:
             await agent.memory.ask("q")
     assert t.payload("/v1/run.complete")["memories_used"] == ["m1"]
+
+
+# ------------------------------------------------------- the version beside each key
+
+# A memory version: the write time of its row in nanoseconds, above 2^53.
+V = 1_765_432_100_123_456_789
+
+
+def _asks(t: Any, *answers: dict[str, Any]) -> None:
+    """Make the transport answer each `memory.ask` with the next of `answers`."""
+    queue = list(answers)
+    answered = t.post
+
+    async def post(op_path, payload, idempotency_key=None, *, timeout_s=None):
+        if op_path != "/v1/memory.ask":
+            return await answered(op_path, payload, idempotency_key, timeout_s=timeout_s)
+        t.calls.append((op_path, payload))
+        return {"source": "synthesized", "abstain": False, "answer": "x", **queue.pop(0)}
+
+    t.post = post  # type: ignore[method-assign]
+
+
+async def test_a_cited_key_takes_the_answers_version(agent: Agent) -> None:
+    t: Any = agent.transport
+    _asks(
+        t,
+        {"memory_keys": ["m1", "m2"], "memory_key_versions": [str(V), "0"]},
+        # a later answer cites m1 at another version: the first one recorded stays
+        {"memory_keys": ["m1", "m3"], "memory_key_versions": [str(V + 5), str(V + 7)]},
+        # an answer of a server that sends no versions, and one whose list is short
+        {"memory_keys": ["m4"]},
+        {"memory_keys": ["m5", "m6"], "memory_key_versions": [str(V + 9)]},
+    )
+    async with agent.run_scope(goal="g"):
+        for _ in range(4):
+            await agent.memory.ask("q")
+    done = t.payload("/v1/run.complete")
+    assert done["memories_used"] == ["m1", "m2", "m3", "m4", "m5", "m6"]
+    # Decimal text, parallel to the keys: a JSON number would round a version.
+    assert done["used_versions"] == [str(V), "0", str(V + 7), "0", "0", "0"]
+
+
+async def test_used_takes_a_key_or_a_hit(agent: Agent) -> None:
+    t: Any = agent.transport
+    async with agent.run_scope(goal="g") as run:
+        run.used("plain", {"memory_key": "hit", "version": V, "value": "x"})
+        run.used({"memory_key": "text", "version": str(V + 1)})
+        run.used({"memory_key": "no-version"}, {"version": V}, {"memory_key": ""})
+        # the first version recorded for a key stays
+        run.used({"memory_key": "hit", "version": V + 9})
+    done = t.payload("/v1/run.complete")
+    assert done["memories_used"] == ["plain", "hit", "text", "no-version"]
+    assert done["used_versions"] == ["0", str(V), str(V + 1), "0"]
+
+
+async def test_a_zero_version_is_sent_as_unknown(agent: Agent) -> None:
+    t: Any = agent.transport
+    async with agent.run_scope(goal="g") as run:
+        run.used(
+            {"memory_key": "zero", "version": 0},
+            {"memory_key": "none", "version": None},
+            {"memory_key": "words", "version": "latest"},
+            {"memory_key": "negative", "version": -4},
+            {"memory_key": "rounded", "version": 1.7654321001234568e18},
+            {"memory_key": "flag", "version": True},
+            {"memory_key": "known", "version": V},
+        )
+        run.delivered("zero", "known", "rounded", "flag")
+    done = t.payload("/v1/run.complete")
+    # The delivered filter drops a key with its version; an unknown one is sent as "0",
+    # and so is a value the server would refuse the whole close for.
+    assert done["memories_used"] == ["zero", "rounded", "flag", "known"]
+    assert done["used_versions"] == ["0", "0", "0", str(V)]
+
+
+async def test_a_block_that_names_no_version_sends_no_field(agent: Agent) -> None:
+    t: Any = agent.transport
+    async with agent.run_scope(goal="g") as run:
+        await agent.memory.ask("q")  # an answer with no `memory_key_versions`
+        run.used("k", {"memory_key": "hit", "version": 0})
+    done = t.payload("/v1/run.complete")
+    assert done["memories_used"] == ["m1", "k", "hit"]
+    assert "used_versions" not in done
+    # The helper's own call sends the list as decimal text, and none when not given.
+    await agent.run.complete("r1", memories_used=["a", "b"], used_versions=[V, "0"])
+    assert t.payload("/v1/run.complete")["used_versions"] == [str(V), "0"]
+    await agent.run.complete("r1", memories_used=["a"])
+    assert "used_versions" not in t.payload("/v1/run.complete")
+
+
+async def test_the_scope_sends_its_requirements_and_the_summary_the_block_set(
+    agent: Agent,
+) -> None:
+    t: Any = agent.transport
+    requirements = [{"id": "R1", "text": "CI is green"}]
+    async with agent.run_scope(goal="fix CI", requirements=requirements) as run:
+        run.summary = {"done": "pinned the image", "dropped": ["a retry loop"]}
+    assert t.payload("/v1/run.begin")["requirements"] == requirements
+    assert t.payload("/v1/run.complete")["summary"] == {
+        "done": "pinned the image",
+        "dropped": ["a retry loop"],
+    }
+
+
+async def test_a_scope_without_them_sends_neither_field(agent: Agent) -> None:
+    t: Any = agent.transport
+    async with agent.run_scope(goal="fix CI"):
+        pass
+    assert "requirements" not in t.payload("/v1/run.begin")
+    assert "summary" not in t.payload("/v1/run.complete")

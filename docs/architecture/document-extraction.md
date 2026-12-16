@@ -62,19 +62,19 @@ artifact whose flag disagrees is refused. A field the contract does not name is 
 artifact by the SHA-256 of its own serialization, not the service's bytes.
 
 **Isolation in the reference extractor.** Every `/v1` call carries `Authorization: Bearer <token>`; the service
-refuses to start without a token of at least 16 characters. Each extraction runs in a child process, and before the
-child reads the source:
+refuses to start without a token of at least 16 characters. Each extraction runs in a child process, and on Linux,
+before the child reads the source:
 
-| The child                                | How                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| has no environment                       | started with only `PYTHONPATH`, `PATH` and `LC_ALL`, so the token is not in it                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| cannot read the service or another child | the service and every child are non-dumpable (`PR_SET_DUMPABLE`), so a process of the same user cannot read their environment, memory or open files through `/proc` or ptrace                                                                                                                                                                                                                                                                                                                                                                     |
-| has bounded resources                    | address space (`LOOM_EXTRACTOR_MEMORY_MB`), CPU seconds, a file size of 0 (it can create empty files, not write to one), no core dump                                                                                                                                                                                                                                                                                                                                                                                                             |
-| starts no process                        | `RLIMIT_NPROC` 0, so nothing a parser starts outlives the extraction; a child still running at a timeout, a disconnect or a cancel is killed with its process group before its slot is freed                                                                                                                                                                                                                                                                                                                                                      |
-| opens no socket                          | a seccomp filter set after no-new-privileges makes `socket`, `socketpair` and `io_uring_setup` fail with EPERM, and `ptrace`, `process_vm_readv`, `process_vm_writev` and `pidfd_getfd` too (x86_64 and aarch64; the service refuses to start on another architecture), so it reaches no address, the Loom server on its network included. A concurrent sibling stays writable through `/proc/<pid>/mem` until it is non-dumpable, so with `LOOM_EXTRACTOR_CONCURRENCY` above 1 a taken-over child could still patch one before it filters itself |
-| gains no privilege on exec               | `PR_SET_NO_NEW_PRIVS` in the service and in each child, so no setuid binary or file capability raises one                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| loads only the package                   | runs in `/` with `-P`, so no current or script directory is on `sys.path`; the package and its dependencies are installed read-only to the service's user, as a file of its own on `sys.path` could change what every later child imports                                                                                                                                                                                                                                                                                                         |
-| shows no request                         | its command line holds only its limits; the file's name and options come on stdin                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| The child                                | How                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| has no environment                       | started with only `PYTHONPATH`, `PATH` and `LC_ALL`, so the token is not in it                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| cannot read the service or another child | the service and every child are non-dumpable (`PR_SET_DUMPABLE`), so a process of the same user cannot read their environment, memory or open files through `/proc` or ptrace                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| has bounded resources                    | address space (`LOOM_EXTRACTOR_MEMORY_MB`), CPU seconds, a file size of 0 (it can create empty files, not write to one), no core dump                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| starts no process                        | `RLIMIT_NPROC` 0, so nothing a parser starts outlives the extraction; a child still running at a timeout, a disconnect or a cancel is killed with its process group before its slot is freed                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| opens no socket                          | a seccomp filter set after no-new-privileges makes `socket`, `socketpair` and `io_uring_setup` fail with EPERM, and `ptrace`, `process_vm_readv`, `process_vm_writev`, `pidfd_getfd` and System V IPC (`shmget`, `shmat`, `semop`, `msgrcv` and the rest, whose keys and ids name another process's shared memory, which Landlock does not cover) too (x86_64 and aarch64; the service refuses to start on another architecture), so it reaches no address, the Loom server on its network included. A concurrent sibling stays writable through `/proc/<pid>/mem` until it is non-dumpable, so with `LOOM_EXTRACTOR_CONCURRENCY` above 1 a taken-over child could still patch one before it filters itself |
+| gains no privilege on exec               | `PR_SET_NO_NEW_PRIVS` in the service and in each child, so no setuid binary or file capability raises one                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| loads only the package                   | runs in `/` with `-P`, so no current or script directory is on `sys.path`; the package and its dependencies are installed read-only to the service's user, as a file of its own on `sys.path` could change what every later child imports                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| shows no request                         | its command line holds only its limits; the file's name and options come on stdin                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
 The service kills a child at the wall-clock timeout, when its caller disconnects or when its output passes the artifact
 bound, and reads a source only once one of its `LOOM_EXTRACTOR_CONCURRENCY` slots is free, so that bound covers the
@@ -82,20 +82,53 @@ originals held in memory too. The slots are one by default: a child is readable 
 start until it makes itself non-dumpable, so a child a hostile source has taken over could open a concurrent child's
 source in that moment. Scale with service replicas, not slots. The kernel does not hold root, or a process with
 `CAP_SYS_RESOURCE` or `CAP_SYS_ADMIN`, to the process limit, so the service refuses to start as root or with either
-capability permitted. A child is not denied reads of the file system in its process: the container it runs in is what
-denies those. The service refuses to start on an architecture its socket filter does not cover. The settings are in
-[`extractor/README.md`](../../extractor/README.md).
+capability permitted. In the image a child is not denied reads of the file system in its process: the container it runs
+in holds no file of anyone's. Where a supervisor runs it as a user with files of their own, as
+[Loom Lite](loom-lite.md#the-extractor) does,
+`LOOM_EXTRACTOR_PRIVATE_DIR` names the directory that holds their data, and each child applies a Landlock ruleset
+to itself before it reads the source: it reads only under the directories Python loads it from (the interpreter's and
+the environment's prefixes, the standard library, site-packages and the package's own directory, never a directory at or
+above the home directory or the private one, or inside the private one), `/usr`, `/lib`, `/lib64`, `/etc`,
+`/proc/self`, `/sys/devices/system/cpu`, `/dev/null`, `/dev/zero` and the random devices (not the rest of `/dev`, where
+the user's POSIX shared memory and terminals are), writes only to `/dev/null`, and creates, removes or executes
+nothing. On Linux 6.12 or later (Landlock ABI 6) the ruleset also scopes signals, so a child signals no process but
+itself; on an older kernel a child can still signal (and kill) the user's other processes, the supervisor included.
+With that setting the service refuses to start on a kernel without Landlock (Linux 5.13 or later, with it in the
+kernel's `lsm=` list), with a private directory at, above or under one of those system directories, which a Landlock
+ruleset cannot close, and with one inside a directory a child loads Python from (site-packages, the standard library,
+the package's own directory), which the child would then not read, so it could import none of its parsers. On either
+system it refuses a private directory that holds a directory a child loads Python from (a Homebrew prefix that holds
+its Python, say), as no extraction could then load its parsers. The service refuses to start on an architecture its
+socket filter does not cover. A refused start writes why to stderr and exits 78 (`EX_CONFIG`), which a supervisor
+reads as a start that would refuse again. The settings are in [`extractor/README.md`](../../extractor/README.md).
+
+macOS has no seccomp, no-new-privileges or non-dumpable flag, and its kernel takes no address-space limit. There each
+child applies a Seatbelt profile to itself (`sandbox_init`) before it reads the source, with or without
+`LOOM_EXTRACTOR_PRIVATE_DIR`: it refuses any network use, a new process (fork and exec), a Mach service lookup (DNS and
+the user directory among them), any file write, another process's POSIX or System V shared memory, opening a device
+driver (IOKit), a signal to another process, and another process's arguments and environment (`kern.procargs2`, where
+the service's token is). It reads files only under the directories Python loads it from (chosen as on Linux, so not
+every `sys.path` entry: an editable install puts its checkout there; unlike Linux, a directory that holds the private
+one stays, as the profile denies the private directory last), `/System/Library`, `/usr/lib`, `/usr/share`,
+`/private/etc`, the time zone database, `/dev/null`, `/dev/zero` and the random devices, and Homebrew's installed
+software under `/opt/homebrew` and `/usr/local` (its `Cellar`, `opt`, `lib` and `share`, where Tesseract is, not its
+`var` or `etc`), and none under `LOOM_EXTRACTOR_PRIVATE_DIR`, wherever it is: the user's home directory, temporary
+files, the shared user folder, the volumes under `/System/Volumes` and other volumes stay closed to it. The service
+applies the profile in a throwaway child at start and refuses to start where it does not apply. The CPU,
+file-size and core-dump limits hold as on Linux; the process limit stops a new process but not a thread, which macOS
+does not count there. The service reads each child's physical footprint every 10 ms and kills one past
+`LOOM_EXTRACTOR_MEMORY_MB`.
 
 ## The artifact
 
-| Part       | Holds                                                                                                                                                                                                                                                                                                   |
-| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `blocks`   | the source's structure in order: `heading`, `paragraph`, `list`, `code`, `sql_statement`, `toml_table`, `toml_key`, ...; each with its text, locator, section path and parent                                                                                                                           |
-| `tables`   | the tables a source holds: each a name, typed columns, its rows of values, a header row count and a locator (CSV, XLSX, PDF, Parquet)                                                                                                                                                                   |
-| `coverage` | the unit the format is made of (`lines`, `statements`, `keys`, `chars`, `pages`, `paragraphs`, `slides`, `rows`), how many there are, how many extracted, each failed unit with its reason, and each capability lost                                                                                    |
-| `warnings` | facts a reader should see, such as an ambiguous SQL dialect                                                                                                                                                                                                                                             |
-| `options`  | the overrides the parse ran with (`sql_dialect` for SQL only, `encoding` by its codec name)                                                                                                                                                                                                             |
-| `attrs`    | format facts (`dialect`, `dialect_source`, `dialect_candidates`; an HTML page's or a PDF's `title`; a PDF's `pages` and `furniture`, a deck's `slides`, a workbook's `sheets`; `images_unread`, the PDF pages or PPTX slides of text whose pictures, charts, diagrams or embedded objects are not read) |
+| Part       | Holds                                                                                                                                                                                                                                                                                                                                                                                                                |
+| ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `blocks`   | the source's structure in order: `heading`, `paragraph`, `list`, `code`, `sql_statement`, `toml_table`, `toml_key`, ...; each with its text, locator, section path and parent                                                                                                                                                                                                                                        |
+| `tables`   | the tables a source holds: each a name, typed columns, its rows of values, a header row count and a locator (CSV, XLSX, PDF, Parquet)                                                                                                                                                                                                                                                                                |
+| `coverage` | the unit the format is made of (`lines`, `statements`, `keys`, `chars`, `pages`, `paragraphs`, `slides`, `rows`), how many there are, how many extracted, each failed unit with its reason, and each capability lost                                                                                                                                                                                                 |
+| `warnings` | facts a reader should see, such as an ambiguous SQL dialect                                                                                                                                                                                                                                                                                                                                                          |
+| `options`  | the overrides the parse ran with (`sql_dialect` for SQL only, `encoding` by its codec name)                                                                                                                                                                                                                                                                                                                          |
+| `attrs`    | format facts (`dialect`, `dialect_source`, `dialect_candidates`; an HTML page's or a PDF's `title`; a PDF's `pages` and `furniture`, a deck's `slides`, a workbook's `sheets`; `images_unread`, the PDF pages or PPTX slides of text whose pictures, charts, diagrams or embedded objects are not read; `hidden_checked`, whether a DOCX, HTML or PDF parser checked the whole file for [hidden text](#hidden-text)) |
 
 A block's `id` is `b<ordinal>`, stable within its artifact. `keys` are the exact names a reader can look the block up
 by: the objects a SQL statement creates, writes and reads, and its columns (for a statement sqlglot cannot parse, every
@@ -303,7 +336,8 @@ read is a failed unit, not the file; a failed page's outline headings still open
 map gives no Unicode character (a lone surrogate) is read as U+FFFD, with a warning naming its page. A PDF that opens
 only with a password is `unsupported_format`.
 
-**OCR.** The extractor image installs Tesseract's and Leptonica's libraries and Tesseract's English model
+**OCR.** The extractor image installs Tesseract's and Leptonica's libraries and Tesseract's English model (on a host,
+Debian's `libtesseract5` and `tesseract-ocr-eng`, or Homebrew's `tesseract` on a Mac, from either Homebrew prefix)
 (`LOOM_EXTRACTOR_OCR_LANGUAGES` names others the image holds; the service refuses to start when one is missing, and says
 once when the libraries are not installed); the extraction child loads them in its own process through ctypes
 (`extractor/loom_extractor/ocr.py`), as it may start no program, with OpenMP held to one thread, and on the first
@@ -423,8 +457,9 @@ the whole first row meets the rule too, and heads every name (`Sales 2025 / Regi
 is all text under merges covering every column it fills (`Name` over `Alice | Smith`): nothing tells it from names under
 the groups, so it is read as the second header row, and the columns keep those names until the sheet is changed. A
 merged range fills no row past the last one held, and a merge that would add rows past those a table holds stops there
-and is a failed unit. A row or cell that names no position takes the one after the one before it. A hidden sheet is read
-and marked `attrs.hidden`, and a damaged sheet, or one whose root is no worksheet (another namespace), fails alone;
+and is a failed unit. A row or cell that names no position takes the one after the one before it. A hidden sheet is read,
+its heading, its rows' blocks and its table marked `attrs.hidden`, and a damaged sheet, or one whose root is no worksheet
+(another namespace), fails alone;
 shared strings or styles that cannot be read to their end keep what was read, and the artifact loses `shared_strings` or
 `number_formats`.
 
@@ -490,6 +525,96 @@ sheet of 100,000 by 20 numbers (62 MB inflated, 4 MB zipped) extracts in about 9
 1,024 characters is left out and the first 10,000 kept, and the section path keeps its first 64 entries, each cut to 500
 characters. A block it cut is marked (`attrs.keys_truncated`, `attrs.section_truncated`) and the artifact's
 `coverage.lost` names what it lost (`exact_keys`, `section_path`); the block's text and locator still hold all of it.
+
+## Hidden text
+
+An original can hold text its reader never sees: a Word run set vanished, an element styled `display:none`, PDF text
+drawn invisibly. Its extracted text holds that text like any other, so the reference extractor marks it where the format
+says it is hidden, and declares that it does (`hidden_text: true` in its capabilities). Hidden text is lifted out of the
+block that holds it into a `paragraph` block of its own right after that block, one for each run of one reason, marked
+`attrs.hidden_text` with its `reason` and its `place` (where a person finds it in the original). The block it came from
+keeps the text the file shows (`A B`, not `A H B`). A heading whose text is all hidden is no heading: its text is a hidden
+paragraph and opens no section, so hidden text never reaches a section path. The artifact's `attrs.hidden_checked` says
+whether the parser checked the whole file, with a warning naming what it could not check. The rules read the bytes
+alone, with fixed thresholds that no setting changes, so the same bytes give the same marks.
+
+| Format | Hidden text                                                                                                                                                                                                                                                                                                                            | Place                                                                                 | Not checked when                                              |
+| ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| DOCX   | a run set vanished (`vanish`), special-vanished (`spec_vanish`) or web-hidden (`web_hidden`); one of 2 points or less (`tiny_font`); one whose colour is under 1.2:1 against its background (`low_contrast`)                                                                                                                           | `paragraph N` (the body's paragraphs with text), `table N`, `footnote N`, `endnote N` | its styles part cannot be read                                |
+| HTML   | an element with a `hidden` attribute (`hidden_attribute`), or an inline style of `display:none` (`display_none`), `visibility:hidden` (`visibility_hidden`), a zero `font-size` (`font_size_zero`), a zero `opacity` (`opacity_zero`), or a text colour under 1.2:1 against its background or transparent (`color_matches_background`) | `line N`                                                                              | its elements nest past 1,024 or as the reader does not follow |
+| PDF    | text drawn in render mode 3, which neither fills nor strokes (`render_mode_invisible`), unless it lies over a scan                                                                                                                                                                                                                     | `page N`                                                                              | a page's drawing cannot be read whole                         |
+
+**DOCX.** A run's properties resolve as Word resolves them: the run's own, then its character style's `basedOn` chain,
+its paragraph style's (the default paragraph style's for a paragraph that names none), then the document defaults. Set
+on the run, `w:vanish` is absolute; between styles it is a toggle, so a character style that sets it shows a run its
+paragraph style hides. A web-hidden run of digits, roman numerals and spacing alone is text: Word hides a table of
+contents' page numbers that way. A colour is judged against the run's highlight, its shading, its paragraph's shading
+(its own, then its style's), its table cell's, its table's, the page colour (`w:background`, which Word shows only when
+the settings turn `w:displayBackgroundShape` on), else white. A shading paints its fill under a clear pattern and its
+colour when solid; any other pattern (a blend, stripes) leaves the background unknown, and text over it is not judged.
+Which cells a table style shades is not read, so in a table whose style sets any shading the background of a cell with
+none of its own is unknown. Only a colour with a hex value is judged: `auto` and a theme colour that carries no value
+are not, and neither is text in a text box, whose shape's fill is not read. A run set vanished or special-vanished hides
+all it holds, a text box it anchors included. The paragraph mark's properties hide no text (a run-in heading sets
+`specVanish` there), and a run of spacing alone hides nothing.
+
+**HTML.** The `hidden` attribute hides an element unless its value is exactly `until-found` (the browser's find shows
+it) or an inline `display` shows the element: HTML hides it with its own `[hidden] { display: none }`, which an inline
+style overrides, while `revert` and a value CSS drops leave it hidden. The elements that hold text and HTML's own
+stylesheet does not display (`datalist`, `noembed`, `noframes`, `rp`, a `dialog` without `open`) are hidden as
+`display:none` on the same terms. `display:none`, `opacity:0` and `hidden` hide the whole subtree; a descendant's
+`visibility:visible` shows it again under `visibility:hidden` or `collapse`, and a descendant's own absolute size
+under a zero font size (one relative to a zero size, `2em` or `150%`, stays zero). The
+size is that of `font-size` or of a `font` shorthand (`font:0/0 a`), whichever is declared last. Text is judged in the
+colour that fills it: a `-webkit-text-fill-color`, else its `color`, set inline or by a `<font color>` or `<body text>`
+read as HTML reads those attributes (`fff` is #0f0f0f). Text a `-webkit-text-stroke` of some width outlines is hidden
+only when its outline, in `-webkit-text-stroke-color` or else the text colour, cannot be seen either. Both are judged
+against the nearest background an element or an ancestor sets inline: the colour of `background-color` or `background`,
+whichever is declared last (`currentcolor` is the element's text colour), else the `bgcolor` of a table's element or the
+body. A page that holds no stylesheet is black on white; a `<style>` element or a stylesheet `<link>` may set any
+element's colours, so with one the text colour and the background are known only where they are set inline. A link (an
+`a` with an `href`), `mark`, a dialog and the form controls that hold text have colours of the browser's own: their text
+colour is known only where it is set inline, and so is their background, a link's aside. A background image
+(`background-image`, an image in `background`, the `background` attribute of a table's element or the body), a gradient
+or a value the reader does not resolve (`var()`) leaves the background unknown, and text over it is not judged by
+colour. Neither is text under a background clipped to the text (`background-clip: text`, gradient text). An element
+whose `role` is `tabpanel` is not hidden by its own `hidden`, `display:none` or `visibility:hidden`, as a documentation
+site's inactive tab writes it: its text is the page's. Every declaration of an inline style is read as CSS reads it:
+comments part tokens, escapes are decoded (`n\one` is `none`) and `!important` is dropped. Styles follow the elements as
+HTML builds them: the end tags HTML lets a writer leave out are implied, an end tag or an implied end closes nothing
+across HTML's scopes (a table, a cell, a button, a list, MathML's text elements), so a stray one never ends a hidden
+element early, an `option` ends only an `option` that is the innermost open element, and a slash ends no element that is
+not void (`<span hidden/>` hides what follows it up to `</span>`). A table ends an open `p` unless the page is in quirks
+mode (no doctype, a doctype naming no `html`, or a transitional HTML 4.01 one without its system identifier). Text and
+elements a table holds outside its cells read under the table's parent, where HTML puts them, and a formatting element
+(`b`, `font`) that a block closed is opened again before the next text, as HTML opens it, until its own end tag or the
+end of its cell. A later `<html>` or `<body>` start tag gives the page's one element of that name each attribute it
+lacks, as HTML does, so its styles hold for the whole page. Where the reader does not follow the nesting the page is not
+checked: a formatting element's end tag that crosses a block (HTML moves the block out of it), more than 64 formatting
+elements left open, a table in an open `p` under a doctype whose mode is not known, a later `<html>` or `<body>` whose
+attributes restyle text already read or elements open, and past 1,024 open elements, where an element is read under the
+styles of the deepest one followed and, once one reads as hidden, the rest of the page reads as hidden too, since end
+tags that deep are counted, not matched.
+
+**PDF.** The render mode is graphics state: `q` and `Q` save and restore it, and a form XObject draws in its own. A `Tr`
+operand written as a real number is cut to a whole one (`3.0` is 3), and one outside 0 to 7 leaves the mode as it was,
+as PDF viewers read them. pypdf hands a line's text over in one piece, so a piece drawn partly invisibly is hidden whole,
+invisible spaces included. It also hands text over while an operator runs (where the text's direction changes, and the
+line before a `'` or `"`), and a piece handed over while an invisible operator runs is hidden with it. Invisible text
+over a scan is the scan's text layer and is read as text: a scan is an image of 50 pixels per inch or more (a one-pixel
+image stretched over a page is none) under which any visible text, such as a stamp, a filing header or a page number
+added to the scan, holds under a tenth of the invisible text's characters. So invisible text over an image of its own,
+with little visible text over that image, reads as text, by design: a scanned page stays readable, OCR's text layers
+included. A page's hidden lines are one block after its other blocks, and a page read as its text layer reads its
+visible lines and, as rotated paragraphs, its visible text in another direction. A page whose drawing could not be read
+whole, or past 2,000,000 tests of a run against a picture, keeps its invisible text over no known scan as text. Colour
+is not read.
+
+Not detected: styles from a stylesheet or a class, `aria-hidden`, a closed `<details>`, render mode 7 and colour in a
+PDF, Markdown comments, Unicode tag characters, and text drawn in an image. A PPTX hidden slide and an XLSX hidden sheet
+are no hidden text: their blocks are read and labelled `attrs.hidden`. Nothing judges what hidden text says. The parsers
+that mark it name it in their versions (DOCX 5, HTML 3, PDF 5, XLSX 3), so an extraction with them is a new artifact
+generation of the same source revision.
 
 ## Qualification
 
@@ -855,3 +980,4 @@ runs alone (`LOOM_EXTRACTOR_CONCURRENCY` 1, the default) ([deployment](../operat
 | SQL                        | `extractor/loom_extractor/sql.py` (`extract_sql`, `detect_dialect`)                             |
 | TOML                       | `extractor/loom_extractor/tomlfile.py`                                                          |
 | Markdown, plain text, HTML | `extractor/loom_extractor/text.py`, heading rules in `markdown.py`                              |
+| HTML hidden text           | `extractor/loom_extractor/htmltree.py` (`Tree`), styles in `htmlstyle.py` (`declared`, `Css`)   |

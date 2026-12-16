@@ -1,0 +1,59 @@
+{"kind":"identifier","query":"What does the index_age panel measure?","gold":["index_age"]}
+{"kind":"paraphrase","query":"How old is the parser watermark in each namespace?","gold":["index_age"]}
+{"kind":"identifier","query":"What does the compiler_age panel measure?","gold":["compiler_age"]}
+{"kind":"paraphrase","query":"Where can I compare the ages in seconds of the two compiler watermarks?","gold":["compiler_age"]}
+{"kind":"identifier","query":"What does the index_lag panel measure?","gold":["index_lag"]}
+{"kind":"paraphrase","query":"How many commits separate the indexed revision from the branch tip?","gold":["index_lag"]}
+{"kind":"identifier","query":"What does the scip_lag panel measure?","gold":["scip_lag"]}
+{"kind":"paraphrase","query":"Which plot compares the compiler's commit position against the fast index?","gold":["scip_lag"]}
+{"kind":"identifier","query":"What does the tier_lag_seconds panel measure?","gold":["tier_lag_seconds"]}
+{"kind":"paraphrase","query":"How long has the oldest unprocessed commit been waiting for a tier?","gold":["tier_lag_seconds"]}
+{"kind":"identifier","query":"What does the tier_failing panel measure?","gold":["tier_failing"]}
+{"kind":"paraphrase","query":"Which chart identifies a specific namespace and tier failing pass after pass?","gold":["tier_failing"]}
+{"kind":"identifier","query":"What does the stale_files panel measure?","gold":["stale_files"]}
+{"kind":"paraphrase","query":"How many indexed paths still describe the file before its last edit?","gold":["stale_files"]}
+{"kind":"identifier","query":"What does the pr_cursor_age panel measure?","gold":["pr_cursor_age"]}
+{"kind":"paraphrase","query":"How old is the cursor for indexing pull request history?","gold":["pr_cursor_age"]}
+{"kind":"identifier","query":"What does the files_errored panel measure?","gold":["files_errored"]}
+{"kind":"paraphrase","query":"Which panel counts files that could not be indexed?","gold":["files_errored"]}
+{"kind":"identifier","query":"What does the ops_rate panel measure?","gold":["ops_rate"]}
+{"kind":"paraphrase","query":"How many calls did each code operation receive in a five minute window?","gold":["ops_rate"]}
+{"kind":"identifier","query":"What does the agents panel measure?","gold":["agents"]}
+{"kind":"paraphrase","query":"Where can I break down call counts, latency and abstentions by consumer?","gold":["agents"]}
+{"kind":"identifier","query":"What does the ops_latency panel measure?","gold":["ops_latency"]}
+{"kind":"paraphrase","query":"Which chart compares the median and 95th percentile of each operation to its time budget?","gold":["ops_latency"]}
+{"kind":"identifier","query":"What does the ops_waterfall panel measure?","gold":["ops_waterfall"]}
+{"kind":"paraphrase","query":"How do I tell which child span takes most of a callers lookup?","gold":["ops_waterfall"]}
+{"kind":"identifier","query":"What does the errors panel measure?","gold":["errors"]}
+{"kind":"paraphrase","query":"Where can I break down unsuccessful code requests by status?","gold":["errors"]}
+{"kind":"identifier","query":"What does the stale_share panel measure?","gold":["stale_share"]}
+{"kind":"paraphrase","query":"What fraction of answers were served using an out-of-date index?","gold":["stale_share"]}
+{"kind":"identifier","query":"What does the abstain_rate panel measure?","gold":["abstain_rate"]}
+{"kind":"paraphrase","query":"For each operation, how often did it abstain or return ambiguity?","gold":["abstain_rate"]}
+{"kind":"identifier","query":"What does the code_search_quality panel measure?","gold":["code_search_quality"]}
+{"kind":"paraphrase","query":"Which chart tracks the average similarity of the first code search hit?","gold":["code_search_quality"]}
+{"kind":"identifier","query":"What does the worker_passes panel measure?","gold":["worker_passes"]}
+{"kind":"paraphrase","query":"Can I see completed worker passes broken down by outcome?","gold":["worker_passes"]}
+{"kind":"identifier","query":"What does the worker_failure_streak panel measure?","gold":["worker_failure_streak"]}
+{"kind":"paraphrase","query":"Where do I see a sequence of consecutive worker failures?","gold":["worker_failure_streak"]}
+{"kind":"identifier","query":"What does the shunt_savings panel measure?","gold":["shunt_savings"]}
+{"kind":"paraphrase","query":"How many tokens did the shunt save per day?","gold":["shunt_savings"]}
+{"kind":"identifier","query":"What does the outcome_loop panel measure?","gold":["outcome_loop"]}
+{"kind":"paraphrase","query":"Which panel relates subsequent feedback to traced answers for each consumer?","gold":["outcome_loop"]}
+{"kind":"identifier","query":"What does the llm_spend panel measure?","gold":["llm_spend"]}
+{"kind":"paraphrase","query":"Which chart attributes dollar spend on language models to pipeline stages?","gold":["llm_spend"]}
+{"kind":"alert","query":"code index stale","gold":["index_lag"]}
+{"kind":"alert","query":"compiler tier stale","gold":["scip_lag"]}
+{"kind":"alert","query":"code tier lag","gold":["tier_lag_seconds"]}
+{"kind":"alert","query":"code tier failing","gold":["tier_failing"]}
+{"kind":"alert","query":"code index content drift","gold":["stale_files"]}
+{"kind":"alert","query":"code retrieval quality collapse","gold":["code_search_quality"]}
+{"kind":"alert","query":"code worker failing","gold":["worker_failure_streak"]}
+{"kind":"compound","query":"Report index_age together with index_lag.","gold":["index_age","index_lag"]}
+{"kind":"compound","query":"Compare ops_latency and ops_waterfall.","gold":["ops_latency","ops_waterfall"]}
+{"kind":"compound","query":"Show stale_files alongside stale_share.","gold":["stale_files","stale_share"]}
+{"kind":"compound","query":"What do worker_passes and worker_failure_streak each count?","gold":["worker_passes","worker_failure_streak"]}
+{"kind":"incidental","query":"For agents complaining about obsolete answers, which chart measures the share served from a stale index?","gold":["stale_share"]}
+{"kind":"incidental","query":"When agents spend too much on models, where can I see the dollar cost split by stage?","gold":["llm_spend"]}
+{"kind":"incidental","query":"If errors occur repeatedly in a background worker, where can I see the length of its failure streak?","gold":["worker_failure_streak"]}
+{"kind":"incidental","query":"After agents flag wrong source lines, where can I count indexed paths older than the last edit?","gold":["stale_files"]}

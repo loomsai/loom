@@ -1,9 +1,9 @@
 {
   "name": "loom-code-skill",
-  "version": "1.3.0",
-  "description": "Code search and code intelligence for repositories in a Loom code index (the loom-code Agent Skill: code.* first, then read only that), and the loom Agent Skill: how an agent uses Loom. Skills only, no hooks.",
+  "version": "1.4.1",
+  "description": "ClickHouse Loom skills: memory for coding agents, linked to your code. Code search for repositories in a Loom code index (the loom-code Agent Skill), what to save and how (loom-memory), why Loom is quiet (loom-status), and the loom Agent Skill: how an agent uses Loom. Skills only, no hooks.",
   "author": { "name": "ClickHouse" },
-  "homepage": "https://clickhouse.github.io/loom/",
+  "homepage": "https://loom.clickhouse.com/docs/",
   "repository": "https://github.com/ClickHouse/loom",
   "license": "Apache-2.0",
   "keywords": ["code-intelligence", "code-search", "agent-memory", "mcp", "clickhouse", "agent", "skill"],

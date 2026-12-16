@@ -6,13 +6,21 @@ so a part imports and collects only its own files, and `deselect` drops what a f
 or node id named on the command line still brought in. A part holds whole files, so a
 module-scoped fixture is built once, in one part.
 
-Files are dealt heaviest first to the lightest part. A file's weight is the seconds
-`tests/shard_weights.json` records for it; a file it does not list weighs its test
-functions times the seconds a recorded test function takes on average (one second
-each when nothing is recorded). The weights only balance the parts: every process
+A file under a path pytest's `--ignore` names is left out of the split, as pytest leaves
+it out of the run. Files are dealt heaviest first to the lightest part. A file's weight
+is the seconds `tests/shard_weights.json` records for it; a file it does not list weighs
+its test functions times the seconds a recorded test function takes on average (one
+second each when nothing is recorded). The weights only balance the parts: every process
 given the same files and weights computes the same split, and each file lands in
-exactly one part. `python -m tests._shards <junit xml>...` rewrites the weights
-from a run's JUnit reports.
+exactly one part. `python -m tests._shards <junit xml>...` merges a run's JUnit
+reports into the weights: the seconds of each file the reports name, the recorded
+seconds of the rest, and no entry for a file that no longer exists. A run of one
+suite, or one with a part that wrote no report, therefore keeps the other files'
+weights.
+
+`LOOM_TEST_SHARD_WEIGHTS` names another weights file, relative to the checkout, for
+parts whose files take other seconds than the integration parts': the Postgres storage
+parts read and merge `tests/shard_weights_postgres.json`.
 """
 
 from __future__ import annotations
@@ -43,6 +51,13 @@ def parse(spec: str) -> tuple[int, int]:
     if not 1 <= k <= n:
         raise ValueError(f"LOOM_TEST_SHARD={spec!r}: k must be between 1 and n")
     return k, n
+
+
+def weights_file() -> Path:
+    """The weights a split reads and a merge rewrites: the file LOOM_TEST_SHARD_WEIGHTS
+    names, else `WEIGHTS`."""
+    name = os.environ.get("LOOM_TEST_SHARD_WEIGHTS", "")
+    return ROOT / name if name else WEIGHTS
 
 
 def assign(weights: Mapping[str, float], parts: int) -> dict[str, int]:
@@ -87,10 +102,12 @@ def test_files(paths: list[Path]) -> list[Path]:
 class Split:
     """The files of the requested part, worked out once per session (`requested`)."""
 
-    def __init__(self, k: int, n: int, args: list[Path]) -> None:
-        files = test_files(args)
+    def __init__(
+        self, k: int, n: int, args: list[Path], ignore_paths: tuple[Path, ...] = ()
+    ) -> None:
+        files = [f for f in test_files(args) if not any(f.is_relative_to(p) for p in ignore_paths)]
         sources = {_name(f): f.read_text(encoding="utf-8", errors="replace") for f in files}
-        recorded = json.loads(WEIGHTS.read_text())
+        recorded = json.loads(weights_file().read_text())
         part = assign(weigh(sources, recorded), n)
         self.walked = set(part)
         self.kept = {name for name, p in part.items() if p == k}
@@ -120,7 +137,8 @@ def requested(config: pytest.Config) -> Split | None:
         raise pytest.UsageError(str(e)) from e
     if _SPLIT not in config.stash:
         args = [Path(a.split("::", 1)[0]).resolve() for a in config.args]
-        config.stash[_SPLIT] = Split(k, n, args)
+        ignore_paths = tuple(Path(p).resolve() for p in config.getoption("ignore") or [])
+        config.stash[_SPLIT] = Split(k, n, args, ignore_paths)
     return config.stash[_SPLIT]
 
 
@@ -182,7 +200,22 @@ def _module_file(classname: str) -> str | None:
     return None
 
 
+def merge(recorded: Mapping[str, float], measured: Mapping[str, float]) -> dict[str, float]:
+    """The weights after a run, in name order: the `measured` seconds of the files
+    its reports name, the `recorded` seconds of the rest, and no entry for a file
+    that no longer exists."""
+    merged = {**recorded, **measured}
+    return {name: merged[name] for name in sorted(merged) if (ROOT / name).is_file()}
+
+
+def rewrite(reports: list[Path]) -> None:
+    """Merge the seconds of JUnit `reports` into the weights file (`weights_file()`)."""
+    weights = weights_file()
+    merged = merge(json.loads(weights.read_text()), record(reports))
+    weights.write_text(json.dumps(merged, indent=2) + "\n")
+
+
 if __name__ == "__main__":
     if not sys.argv[1:]:
         sys.exit("usage: python -m tests._shards <junit xml>...")
-    WEIGHTS.write_text(json.dumps(record([Path(p) for p in sys.argv[1:]]), indent=2) + "\n")
+    rewrite([Path(p) for p in sys.argv[1:]])

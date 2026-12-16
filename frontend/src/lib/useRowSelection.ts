@@ -4,16 +4,33 @@ import { useKeyboard } from "./hooks";
 export interface RowSelection {
   /** The selected keys among the rows on the page, in no particular order. */
   selected: ReadonlySet<string>;
-  /** Toggle one row; with `range` (a Shift-click), select every row from the last one
-   *  toggled to this one instead. */
+  /** Toggle one row (with `groupOf`, none while another row of its group is selected); with
+   *  `range` (a Shift-click), select every row from the last one toggled to this one
+   *  instead, with `groupOf` one of each group. */
   toggle: (key: string, range?: boolean) => void;
-  /** Every row on the page is selected (and there is one). */
+  /** Every row on the page is selected (and there is one); with `groupOf`, one of each group. */
   allSelected: boolean;
-  /** Select every row on the page, or clear them all once they are. */
+  /** How many rows the select-all checkbox takes: every row, with `groupOf` one of each group. */
+  selectableCount: number;
+  /** Select every row on the page, with `groupOf` one of each group, or clear them all once
+   *  they are. */
   toggleAll: () => void;
   clear: () => void;
   /** Unselect these rows, the rest staying selected (a bulk write that went through for some). */
   drop: (keys: readonly string[]) => void;
+}
+
+/** The group of a row on a page that names none: the row alone. */
+const alone = (key: string) => key;
+
+/** Adds each of `more` to `next`, in its order, unless a row of its group is there already. */
+function add(next: Set<string>, more: readonly string[], group: (key: string) => string) {
+  const held = new Set([...next].map(group));
+  for (const key of more) {
+    if (held.has(group(key))) continue;
+    held.add(group(key));
+    next.add(key);
+  }
 }
 
 /**
@@ -24,8 +41,15 @@ export interface RowSelection {
  * page). `keys` are the page's rows in their order on screen; a selected row that leaves the
  * page (a new page, a search) leaves the selection, so a bulk action only ever acts on rows
  * in view.
+ *
+ * `groupOf` names a row's group, for a bulk action that takes one row of each: a tick, a
+ * range and the select-all checkbox pass over a row while another row of its group is
+ * selected. A range takes the row clicked before any other row of its group.
  */
-export function useRowSelection(keys: readonly string[], { enabled = true }: { enabled?: boolean } = {}): RowSelection {
+export function useRowSelection(
+  keys: readonly string[],
+  { enabled = true, groupOf = alone }: { enabled?: boolean; groupOf?: (key: string) => string } = {},
+): RowSelection {
   const [picked, setPicked] = useState<ReadonlySet<string>>(new Set());
   const onPage = useMemo(() => new Set(keys), [keys]);
   const selected = useMemo(() => {
@@ -41,6 +65,8 @@ export function useRowSelection(keys: readonly string[], { enabled = true }: { e
   keysRef.current = keys;
   const selectedRef = useRef(selected);
   selectedRef.current = selected;
+  const groupRef = useRef(groupOf);
+  groupRef.current = groupOf;
   const anchor = useRef<string | null>(null);
 
   const toggle = useCallback((key: string, range = false) => {
@@ -50,11 +76,14 @@ export function useRowSelection(keys: readonly string[], { enabled = true }: { e
     const to = all.indexOf(key);
     if (range && from >= 0 && to >= 0) {
       const [lo, hi] = from < to ? [from, to] : [to, from];
-      for (const k of all.slice(lo, hi + 1)) next.add(k);
+      const group = groupRef.current;
+      // Of the rows of the clicked row's group, the range holds the clicked one alone.
+      const span = all.slice(lo, hi + 1).filter((k) => k === key || group(k) !== group(key));
+      add(next, span, group);
     } else if (next.has(key)) {
       next.delete(key);
     } else {
-      next.add(key);
+      add(next, [key], groupRef.current);
     }
     anchor.current = key;
     setPicked(next);
@@ -72,15 +101,19 @@ export function useRowSelection(keys: readonly string[], { enabled = true }: { e
     setPicked((prev) => new Set([...prev].filter((k) => !out.has(k))));
   }, []);
 
-  const allSelected = keys.length > 0 && selected.size === keys.length;
+  const selectableCount = useMemo(() => new Set(keys.map(groupOf)).size, [keys, groupOf]);
+  const allSelected = keys.length > 0 && selected.size === selectableCount;
   const toggleAll = useCallback(() => {
     anchor.current = null;
     const all = keysRef.current;
-    setPicked(selectedRef.current.size === all.length ? new Set() : new Set(all));
+    const next = new Set(selectedRef.current);
+    add(next, all, groupRef.current);
+    // Nothing was left to take: every row that can be selected is, so the click clears them.
+    setPicked(next.size === selectedRef.current.size ? new Set() : new Set(all.filter((k) => next.has(k))));
   }, []);
 
   const escape = useMemo(() => ({ Escape: clear }), [clear]);
   useKeyboard(escape, enabled && selected.size > 0);
 
-  return { selected, toggle, allSelected, toggleAll, clear, drop };
+  return { selected, toggle, allSelected, selectableCount, toggleAll, clear, drop };
 }

@@ -38,13 +38,17 @@ sections are the tool's account of the meeting and stay content; the transcript 
 clock-time segments), the template around it (the invite header, next steps, action
 items, attendees, the tool's footer) and unanswered open questions are noise, each
 unless it records a decision.
+
+A title Loom writes for a Zoom transcript (its listing name, its topic and start, or an
+erasure's neutral title) never marks notes (`loom_titled`): the sections alone decide,
+as for a Zoom transcript before topic titles.
 """
 
 from __future__ import annotations
 
 import re
 
-from server.knowledge.domain.chunking import closes_fence, fence_marker
+from server.knowledge.domain.section_split import closes_fence, fence_marker
 
 # A choice a team states for itself: "we'll go with", "we're switching to", "we picked",
 # "let's use". A bare "we keep" is left out: "suggested we keep X" proposes, not decides.
@@ -212,25 +216,37 @@ _ESCAPED = re.compile(r"\\([^\w\s])")
 _RULE = re.compile(r"^[\s|:\-=*_]*$")
 
 
-def is_noise(title: str, section_path: tuple[str, ...], text: str) -> bool:
+def is_noise(
+    title: str, section_path: tuple[str, ...], text: str, *, loom_titled: bool = False
+) -> bool:
     """Whether one section is noise: `text` under the heading path `section_path` in the
-    document titled `title`."""
+    document titled `title`. `loom_titled`: the title is one Loom wrote for a Zoom
+    instance (its listing name, its topic and start, or an erasure's neutral title),
+    which never marks notes: the sections alone decide, as for a Zoom transcript before
+    topic titles."""
     headings = tuple(_plain(h) for h in section_path)
     # A document stored with no title is named by its first heading.
     name = _plain(title) if title else (headings[0] if headings else "")
     below = _below_title(name, headings)
-    dated = bool(_NOTES_TITLE.search(name)) or (
-        bool(_MEETING_TITLE.search(name))
-        # A running notes page dates each meeting in its top heading below the title.
-        and bool(below)
-        and bool(_DATE_HEADING.match(below[0]))
+    dated = not loom_titled and (
+        bool(_NOTES_TITLE.search(name))
+        or (
+            bool(_MEETING_TITLE.search(name))
+            # A running notes page dates each meeting in its top heading below the title.
+            and bool(below)
+            and bool(_DATE_HEADING.match(below[0]))
+        )
     )
     # A transcript names a recording whatever else the title says; "notes by" also signs a
     # person's notes, so it needs a meeting word and no design-document word.
     design = bool(_DESIGN_TITLE.search(name))
-    recorded = bool(_RECORDED_STAMP.search(name)) and bool(
-        _TRANSCRIPT_MARK.search(name)
-        or (_NOTES_BY_MARK.search(name) and _MEETING_TITLE.search(name) and not design)
+    recorded = (
+        not loom_titled
+        and bool(_RECORDED_STAMP.search(name))
+        and bool(
+            _TRANSCRIPT_MARK.search(name)
+            or (_NOTES_BY_MARK.search(name) and _MEETING_TITLE.search(name) and not design)
+        )
     )
     notes = recorded or (dated and not design)
     prose, code = _lines(text)

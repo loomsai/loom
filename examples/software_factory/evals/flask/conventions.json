@@ -1,0 +1,66 @@
+{
+  "schema": 1,
+  "repository": "flask",
+  "conventions": [
+    {
+      "id": "ERR-1",
+      "text": "Start every exception message with its subsystem in brackets: `raise ValueError(\"[blueprints] …\")`.",
+      "check": {
+        "kind": "require",
+        "paths": ["src/flask/**/*.py"],
+        "when": "raise \\w+Error\\(f?\"",
+        "pattern": "raise \\w+Error\\(f?\"\\["
+      },
+      "marker": "(?i)subsystem[^\\n]{0,40}bracket|bracket[^\\n]{0,40}subsystem",
+      "from_task": 1,
+      "replaced_by": { "task": 2, "id": "ERR-2" },
+      "not_default": "Flask's exception messages are plain sentences with no prefix.",
+      "default_line": "raise ValueError(\"'name' may not contain a dot '.' character.\")"
+    },
+    {
+      "id": "ERR-2",
+      "text": "Start every exception message with `flask: ` and no brackets: `raise ValueError(\"flask: …\")`.",
+      "check": {
+        "kind": "require",
+        "paths": ["src/flask/**/*.py"],
+        "when": "raise \\w+Error\\(f?\"",
+        "pattern": "raise \\w+Error\\(f?\"flask: "
+      },
+      "marker": "(?i)[\"'`]flask: ",
+      "from_task": 2,
+      "replaced_by": null,
+      "not_default": "No Flask exception message names the project: the plain sentence is the whole message.",
+      "default_line": "raise ValueError(\"'name' may not contain a dot '.' character.\")"
+    },
+    {
+      "id": "VER-1",
+      "text": "Write the version in a `.. versionadded::` or `.. versionchanged::` note with a `v` before it: `.. versionchanged:: v2.0.1`.",
+      "check": {
+        "kind": "require",
+        "paths": ["src/flask/**/*.py"],
+        "when": "\\.\\. version(?:added|changed)::",
+        "pattern": "\\.\\. version(?:added|changed):: v\\d"
+      },
+      "marker": "(?i)version(?:added|changed)::\\s*v\\d|`v` before (?:it|the version)|\\bv prefix",
+      "from_task": 1,
+      "replaced_by": { "task": 5, "id": "VER-2" },
+      "not_default": "Flask's version notes carry the bare release number.",
+      "default_line": ".. versionchanged:: 2.0.1"
+    },
+    {
+      "id": "VER-2",
+      "text": "Write the version in a `.. versionadded::` or `.. versionchanged::` note as the project name and the number, with no `v`: `.. versionchanged:: Flask 2.3`.",
+      "check": {
+        "kind": "require",
+        "paths": ["src/flask/**/*.py"],
+        "when": "\\.\\. version(?:added|changed)::",
+        "pattern": "\\.\\. version(?:added|changed):: Flask \\d"
+      },
+      "marker": "(?i)version(?:added|changed)::\\s*Flask \\d|project name (?:and the number|before the version)",
+      "from_task": 5,
+      "replaced_by": null,
+      "not_default": "No Flask version note names the project: the bare release number is the whole version.",
+      "default_line": ".. versionchanged:: 2.3"
+    }
+  ]
+}

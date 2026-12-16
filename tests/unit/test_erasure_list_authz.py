@@ -7,10 +7,13 @@ must short-circuit on the wildcard rather than narrow to an empty set). CH-free.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from server.auth.jwt import AuthInfo
 from server.operations.base import Role
+from tests.unit.clickhouse_local import CLICKHOUSE
 
 
 def _auth(subject, namespaces, roles):
@@ -138,7 +141,68 @@ async def test_a_scoped_token_never_gets_the_org_wide_view(monkeypatch):
     assert "scope_type = 'namespace'" in ch.sql and ch.params["nslist"] == ["mine"]
 
 
+def _session(namespace: str, session_id: str) -> str:
+    return json.dumps({"namespace": namespace, "session_id": session_id}, sort_keys=True)
+
+
+# (scope_type, scope_value, requester): a user saga, a namespace saga, bob's own session
+# delete, a teammate's, and bob's in a restricted namespace the callers below cannot see.
+_SAGAS = [
+    ("user_id", "u1", "human:ops"),
+    ("namespace", "mine", "human:ops"),
+    ("session", _session("mine", "s1"), "human:bob"),
+    ("session", _session("mine", "s2"), "human:carol"),
+    ("session", _session("vault", "s3"), "human:bob"),
+]
+
+
+async def _listed(monkeypatch, auth, *, hidden=(), member=()) -> list[str]:
+    """The scope values of `_SAGAS` that `auth`'s erasure.list rows keep."""
+    import server.auth.context as ctx
+    from server.auth import sharing
+    from server.erasure.app import handlers as h
+    from tests.unit.clickhouse_local import LocalCH
+
+    async def _hidden(org):
+        return list(hidden)
+
+    async def _member(org):
+        return list(member)
+
+    async def _readable(auth, org):
+        return []
+
+    monkeypatch.setattr(ctx, "current_auth", lambda: auth)
+    monkeypatch.setattr(ctx, "restricted_namespaces_hidden_from", _hidden)
+    monkeypatch.setattr(ctx, "rollup_member_namespaces", _member)
+    monkeypatch.setattr(sharing, "readable", _readable)
+    where, params = await h._list_scope("dev")
+    rows = await LocalCH().query_all(
+        "SELECT scope_value FROM (SELECT tupleElement(s, 1) AS scope_type,"
+        " tupleElement(s, 2) AS scope_value, tupleElement(s, 3) AS requester"
+        " FROM (SELECT arrayJoin({sagas:Array(Tuple(String, String, String))}) AS s))"
+        f" WHERE 1 {where}",
+        {**params, "sagas": _SAGAS},
+    )
+    return sorted(r["scope_value"] for r in rows)
+
+
+@pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
 @pytest.mark.asyncio
-async def test_a_wildcard_non_admin_sees_namespace_sagas_only(monkeypatch):
-    ch = await _list(monkeypatch, _auth("svc", ("*",), (Role.ADMIN,)))
-    assert "AND scope_type = 'namespace'" in ch.sql  # user_id sagas are operator-only
+async def test_list_hides_session_sagas_of_hidden_restricted_namespaces(monkeypatch):
+    org_admin = _auth("ops", ("*",), (Role.ORG_ADMIN,))
+    listed = await _listed(monkeypatch, org_admin, hidden=["vault"])
+    assert listed == sorted(["u1", "mine", _session("mine", "s1"), _session("mine", "s2")])
+
+
+@pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
+@pytest.mark.asyncio
+async def test_requester_lists_own_session_deletes(monkeypatch):
+    """A member sees the namespace sagas and its own session deletes of the namespaces it
+    reads, never a teammate's nor a user saga; a namespace-wildcard token the same, minus
+    hidden ones."""
+    own = sorted(["mine", _session("mine", "s1")])
+    member = _auth("bob", ("mine",), (Role.VIEWER,))
+    assert await _listed(monkeypatch, member, member=["mine"]) == own
+    wildcard = _auth("bob", ("*",), (Role.VIEWER,))
+    assert await _listed(monkeypatch, wildcard, hidden=["vault"]) == own

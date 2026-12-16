@@ -513,11 +513,11 @@ async def test_an_answer_that_abstains_on_its_dataset_reads_no_document(
 ) -> None:
     read: list[str] = []
 
-    async def _chunks(org: str, ns: str, uri: str) -> list[Any]:
+    async def _chunks(org: str, ns: str, uri: str, **_: Any) -> tuple[list[Any], int]:
         read.append(uri)
-        return []
+        return [], 0
 
-    monkeypatch.setattr("server.knowledge.app.synthesize.document_chunks", _chunks)
+    monkeypatch.setattr("server.knowledge.app.synthesize.served_chunks", _chunks)
     llm = _LLM(['{"ambiguous": "Gross or net?"}'])
     Stores(monkeypatch, llm)
     out = await _synthesize(source_uris=["doc://policy"])

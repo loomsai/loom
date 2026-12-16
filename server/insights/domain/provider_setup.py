@@ -1,7 +1,12 @@
 """Pure model-setting policy for single-provider onboarding."""
 
+import json
 from collections.abc import Mapping, Sequence
 from typing import Any
+
+# A rebuild's checkpointed steps, in order. Publish renames live tables first;
+# cleanup and activate run only after every table was replaced.
+REBUILD_PHASES = ("drain", "snapshot", "rebuild", "verify", "publish", "cleanup", "activate")
 
 
 def committed_configuration(rows: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
@@ -10,11 +15,18 @@ def committed_configuration(rows: Sequence[dict[str, Any]]) -> dict[str, Any] | 
 
 
 def pending_configuration(rows: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
-    """A failed rebuild still owns the transition until explicitly recovered."""
+    """A failed rebuild still owns the transition until it is retried or discarded."""
     return next(
         (row for row in rows if row["state"] in ("queued", "rebuilding", "validating", "failed")),
         None,
     )
+
+
+def pending_refusal(pending: Mapping[str, Any]) -> str:
+    """Why a save or reset waits for the pending transition."""
+    if pending["state"] == "failed":
+        return "A failed model change is pending; retry or discard it in Admin > Models"
+    return "Another model configuration is being applied"
 
 
 def committed_descendant(rows: Sequence[dict[str, Any]], latest: str, ancestor: str) -> bool:
@@ -31,6 +43,40 @@ def committed_descendant(rows: Sequence[dict[str, Any]], latest: str, ancestor: 
         seen.add(latest)
         latest = str(by_id[latest].get("parent_id", ""))
     return False
+
+
+def failed_phase(row: Mapping[str, Any]) -> str:
+    """The step a failed rebuild stopped at; a row that never checkpointed stopped at
+    drain. ValueError when the checkpoint cannot be read."""
+    progress = json.loads(row["progress"] or "{}")
+    phase = progress.get("phase", "drain") if isinstance(progress, dict) else None
+    if phase not in REBUILD_PHASES:
+        raise ValueError("Unreadable rebuild checkpoint")
+    return str(phase)
+
+
+def discarded_row(
+    failed: Mapping[str, Any], parent: Mapping[str, Any] | None, version: int
+) -> dict[str, Any]:
+    """The failed transition's own id, committed again as the configuration in force.
+
+    Every build reopens admission only for a committed descendant of the id it
+    holds, so the failed id itself is rewritten. The parent's rebuild manifest and
+    recipe are never copied: serving settings follow `parent_id` to them.
+    """
+    row = {**failed, "error_code": "", "version": version}
+    if parent is None:
+        return {
+            **row,
+            "state": "environment",
+            "envelope": "",
+            "progress": '{"action": "environment"}',
+        }
+    if parent["state"] == "active":
+        return {**row, "state": "active", "envelope": parent["envelope"], "progress": "{}"}
+    progress = json.loads(parent["progress"] or "{}")
+    kept = {key: progress[key] for key in ("action", "environment") if key in progress}
+    return {**row, "state": "environment", "envelope": "", "progress": json.dumps(kept)}
 
 
 def llm_setup_settings(
@@ -61,6 +107,7 @@ def llm_setup_settings(
             "code_search_concept_expand_model",
             "code_bisect_llm_rerank_model",
             "code_summary_model",
+            "code_draft_doc_model",
             "tracker_dupcheck_rerank_model",
             "tracker_dupcheck_judge_model",
             "retrieval_judge_model",

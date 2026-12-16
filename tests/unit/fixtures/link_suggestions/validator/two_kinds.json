@@ -1,0 +1,25 @@
+{
+  "case": "A row takes one kind per reply: a second kind is left out, the same kind again is a duplicate whatever its status, and a kind left out first does not count as one.",
+  "new_rows": [
+    {"label": "N1", "key": "import_transactions", "value": "The import may be slow because each row opens its own transaction.", "tags": ["source_role:user"]},
+    {"label": "N2", "key": "import_timed", "value": "Timed the import of ten thousand rows: it took four minutes.", "tags": ["source_role:user"]}
+  ],
+  "candidates": [],
+  "reply": {
+    "kinds": [
+      {"row": "N1", "kind": "hypothesis", "status": "open", "reason": "It is an unsettled claim."},
+      {"row": "N1", "kind": "requirement", "status": "", "reason": "It is a rule."},
+      {"row": "N2", "kind": "experiment", "status": "open", "reason": "It is a run."},
+      {"row": "N2", "kind": "experiment", "status": "done", "reason": "It is a run with a result."},
+      {"row": "N2", "kind": "experiment", "status": "planned", "reason": "The same kind again."}
+    ],
+    "links": []
+  },
+  "expect": {
+    "kept": [
+      {"type": "kind", "memory": "N1", "target": null, "from": "N1", "to": null, "relation": "", "kind": "hypothesis", "status": "open", "said_by": "user"},
+      {"type": "kind", "memory": "N2", "target": null, "from": "N2", "to": null, "relation": "", "kind": "experiment", "status": "done", "said_by": "user"}
+    ],
+    "drops": {"two_kinds": 1, "status": 1, "duplicate": 1}
+  }
+}

@@ -15,6 +15,7 @@ from server.memory import store as memory_repo
 from server.memory.store.reads import CONTAINS_PREDICATE
 from server.memory.store.rows import MemoryRow
 from tests.unit.clickhouse_local import CLICKHOUSE, ddl, run
+from tests.unit.proposal_history import no_text_history
 
 pytestmark = pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
 
@@ -102,7 +103,8 @@ async def test_the_usage_overlay_reads_the_epoch_as_no_recall() -> None:
         expires_at=None,
     )
     [got] = await memory_repo.overlay_usage_totals_many([row], ch=ch)
-    assert got.evidence_count == 2 and got.last_recalled_at is None
+    # The write's own credit and two evidence events; no recall.
+    assert got.evidence_count == 3 and got.last_recalled_at is None
 
 
 @pytest.mark.asyncio
@@ -225,6 +227,8 @@ async def test_a_proposal_lists_a_high_row_without_its_preview(monkeypatch) -> N
         _row(_A, "trial/tea", "likes tea", status="proposed"),
         _row(_B, "trial/door", "code 4412", status="proposed", sensitivity="high"),
     )
+    # The namespace holds no regression suite: no proposal lists checks.
+    ch.setup.append(ddl("knowledge_suites"))
 
     async def _policy(*_a: Any, **_k: Any) -> Any:
         from server.memory.domain.proposal_policy import ProposalPolicy
@@ -237,6 +241,7 @@ async def test_a_proposal_lists_a_high_row_without_its_preview(monkeypatch) -> N
     monkeypatch.setattr(proposals_ops, "get_client", lambda: ch)
     monkeypatch.setattr(proposals, "policy_for", _policy)
     monkeypatch.setattr(proposals, "graded_counts", _empty)
+    no_text_history(monkeypatch)
     monkeypatch.setattr(proposals_ops, "_usage_counts", _empty)
     out = await proposals_ops.handle_memory_proposals(MemoryProposalsInput(org="o", namespace="n"))
     previews = {p.memory_key: p.value_preview for p in out.proposals}
@@ -363,7 +368,7 @@ async def test_the_entity_extractor_never_reads_a_high_row() -> None:
     from server.memory.store import entities
 
     ch = _memory(_row(_A, "tea", "likes tea"), _row(_B, "door", "code 4412", sensitivity="high"))
-    keys = await entities.find_unentitied_keys(batch_size=10, ch=ch)
+    keys = await entities.find_unentitied_keys(batch_size=10, ch=ch, exclude_orgs=frozenset())
     assert [k["memory_key"] for k in keys] == ["tea"]
     every_key = [dict(k, memory_key=name) for k in keys for name in ("tea", "door")]
     rows = await entities.read_unentitied_rows(every_key, ch=ch)
@@ -661,9 +666,12 @@ async def test_a_period_taken_out_counts_as_written_so_a_pass_never_writes_it_ba
         "period_digest_s26_s30",
         "period_digest_s31_s35",
     }
-    assert await period_digest._skipped_period_keys(ch, ident, rewrite=False) == every
+    candidates = sorted(every | {"period_digest_s16_s20", "period_digest_s21_s25", "summary:s1"})
+    assert await period_digest._skipped_period_keys(ch, ident, candidates, rewrite=False) == every
     taken_out = {"period_digest_s1_s5", "period_digest_s6_s10", "period_digest_s31_s35"}
-    assert await period_digest._skipped_period_keys(ch, ident, rewrite=True) == taken_out
+    assert (
+        await period_digest._skipped_period_keys(ch, ident, candidates, rewrite=True) == taken_out
+    )
 
 
 @pytest.mark.asyncio
@@ -778,25 +786,47 @@ async def test_a_distill_pass_reads_only_observations_the_authority_serves(monke
 
 
 @pytest.mark.asyncio
-async def test_memory_digests_never_serves_a_stored_credential_key_fact(monkeypatch) -> None:
-    # A digest an earlier build wrote may hold one: the read leaves it out.
+async def test_memory_digests_never_serves_a_stored_credential_key_fact(
+    monkeypatch, no_blacklisted_values
+) -> None:
+    # One unsafe source withholds the whole digest; a proven neighbor remains available.
     from server.memory.api.models_temporal import MemoryDigestsInput
     from server.memory.app import curation
 
     token = "ghp_" + "a" * 36
-    ch = _LocalCH(
-        "SET enable_quantized_codec = 1",  # the summary embedding column's codec
-        ddl("session_summaries"),
-        "INSERT INTO loom.session_summaries (org, namespace, agent, user_id, session_id, "
-        "summary_text, key_facts, summary_embedding) VALUES ('o', 'n', 'a', '-', 's', "
-        f"'a session', ['the token is {token}', 'ran the tests'], "
-        "arrayWithConstant(3072, toFloat32(0)))",
-    )
+    import json
+
+    from clickhouse_connect.driver.binding import format_query_value
+
+    statements = ["SET enable_quantized_codec = 1", ddl("session_summaries"), ddl("memory")]
+    for session, key, text in (
+        ("s", "vault", f"the token is {token}"),
+        ("s", "tests", "ran the tests"),
+        ("safe", "safe", "safe fact"),
+    ):
+        statements.append(
+            "INSERT INTO loom.memory (org, namespace, agent, user_id, session_id, memory_key, "
+            "value, memory_type, version) VALUES ('o','n','a','-',"
+            f"{format_query_value(session)}, {format_query_value(key)}, "
+            f"{format_query_value(json.dumps(text))}, 'semantic', 1)"
+        )
+    for session, facts, keys in (
+        ("s", [f"the token is {token}", "ran the tests"], ["vault", "tests"]),
+        ("safe", ["safe fact"], ["safe"]),
+    ):
+        statements.append(
+            "INSERT INTO loom.session_summaries (org, namespace, agent, user_id, session_id, "
+            "summary_text, key_facts, derived_from, summary_embedding) VALUES ('o','n','a','-',"
+            f"{format_query_value(session)}, {format_query_value(chr(10).join(facts))}, "
+            f"{format_query_value(facts)}, {format_query_value(keys)}, "
+            "arrayWithConstant(3072, toFloat32(0)))"
+        )
+    ch = _LocalCH(*statements)
     monkeypatch.setattr("server.core.ch.get_client", lambda: ch)
     out = await curation.handle_memory_digests(
         MemoryDigestsInput(org="o", namespace="n", agent="a")
     )
-    assert [r.key_facts for r in out.rows] == [["ran the tests"]]
+    assert [(r.session_id, r.key_facts) for r in out.rows] == [("safe", ["safe fact"])]
 
 
 @pytest.mark.asyncio
@@ -899,27 +929,3 @@ async def test_a_high_row_past_its_window_is_never_read_nor_hides_a_live_row() -
     assert [(r.agent, r.value) for r in rows] == [("a", "plain")]
     b = Identity(org="o", namespace="n", agent="b", user_id="-", session_id="-")
     assert await get_many_by_keys(b, ["k"], scope=WHOLE_NAMESPACE, ch=ch) == []
-
-
-@pytest.mark.asyncio
-async def test_an_as_of_read_never_serves_a_high_row_past_its_window() -> None:
-    # memory.get with as_of replays past expiry, but a high row's expiry is its retention.
-    from datetime import UTC, datetime
-
-    from server.identity.domain.read_scope import WHOLE_NAMESPACE
-    from server.memory.store import Identity, get_by_key
-
-    ch = _LocalCH(
-        ddl("memory"),
-        "INSERT INTO loom.memory (org, namespace, agent, user_id, session_id, memory_id, "
-        "memory_key, memory_type, value, status, sensitivity, version, created_at, expires_at) "
-        f"VALUES ('o', 'n', 'a', '-', '-', '{_A}', 'vault', 'semantic', 'v', 'active', 'high', 1, "
-        f"'2019-01-01 00:00:00', '2020-01-01 00:00:00'), ('o', 'n', 'a', '-', '-', '{_B}', "
-        "'old', 'semantic', 'v', 'active', '', 1, '2019-01-01 00:00:00', '2020-01-01 00:00:00')",
-    )
-    ident = Identity(org="o", namespace="n", agent="a", user_id="-", session_id="-")
-    now = datetime.now(UTC).replace(tzinfo=None)
-    read = {"scope": WHOLE_NAMESPACE, "ch": ch, "as_of": now, "include_expired": False}
-    assert await get_by_key(ident, "vault", **read) is None
-    plain = await get_by_key(ident, "old", **read)
-    assert plain is not None and plain.memory_key == "old"

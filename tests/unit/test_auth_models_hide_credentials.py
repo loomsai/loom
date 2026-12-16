@@ -1,6 +1,6 @@
-"""The sign-in and sign-up models keep their credentials out of `repr`, so a
-model that reaches a log line or a traceback never prints a password, a
-token or a claim code; the wire shape is unchanged."""
+"""The sign-in, sign-up and invitation models keep their credentials out of `repr`, so
+a model that reaches a log line or a traceback never prints a password, a token, a claim
+code or an invitation's secret; the wire shape is unchanged."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from datetime import datetime
 
 from server.auth.login import LoginInput, LoginOutput
 from server.auth.self_signup import AgentSignupOutput, SelfSignupInput, SelfSignupOutput
+from server.identity.api.models_grants import GrantsAcceptInviteInput, GrantsInviteOutput
 
 _CANARY = "canary-credential-0123456789"
 
@@ -28,6 +29,10 @@ def test_credentials_stay_out_of_repr_and_in_the_payload() -> None:
             claim_code=_CANARY + "-code",
             claim_url="https://loom.example/",
         ),
+        # An invitation's secret admits whoever holds it, and the link carries it.
+        GrantsAcceptInviteInput(org="o", namespace="n", secret=_CANARY),
+        GrantsInviteOutput(outcome="invited", role="writer", link_path=_CANARY),
+        GrantsInviteOutput(outcome="invited", role="writer", url=_CANARY),
     ]
     for m in models:
         assert _CANARY not in repr(m) and _CANARY not in str(m), type(m).__name__

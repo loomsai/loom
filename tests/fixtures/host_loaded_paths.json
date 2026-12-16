@@ -1,0 +1,28 @@
+{
+  "about": "Which repository paths each coding-agent client loads by itself. server/memory/domain/instruction_lines.py (HOST_LOADED) and the plugins' copy both pass every case; an unknown client loads a path either client loads.",
+  "cases": [
+    {"path": "CLAUDE.md", "claude-code": true, "codex": false},
+    {"path": "CLAUDE.local.md", "claude-code": true, "codex": false},
+    {"path": ".claude/CLAUDE.md", "claude-code": true, "codex": false},
+    {"path": "services/api/CLAUDE.md", "claude-code": true, "codex": false},
+    {"path": "services/api/CLAUDE.local.md", "claude-code": true, "codex": false},
+    {"path": ".claude/rules/sql.md", "claude-code": true, "codex": false},
+    {"path": ".claude/rules/area/deep.md", "claude-code": true, "codex": false},
+    {"path": "AGENTS.md", "claude-code": false, "codex": true},
+    {"path": "AGENTS.override.md", "claude-code": false, "codex": true},
+    {"path": "sub/dir/AGENTS.md", "claude-code": false, "codex": true},
+    {"path": ".claude/AGENTS.md", "claude-code": false, "codex": true},
+    {"path": "sub/AGENTS.override.md", "claude-code": false, "codex": true},
+    {"path": "GEMINI.md", "claude-code": false, "codex": false},
+    {"path": "README.md", "claude-code": false, "codex": false},
+    {"path": "agents.md", "claude-code": false, "codex": false},
+    {"path": "claude.md", "claude-code": false, "codex": false},
+    {"path": "CLAUDE.md.bak", "claude-code": false, "codex": false},
+    {"path": "docs/AGENTS.md.bak", "claude-code": false, "codex": false},
+    {"path": "CLAUDE.local.md.orig", "claude-code": false, "codex": false},
+    {"path": ".claude/skills/x/SKILL.md", "claude-code": false, "codex": false},
+    {"path": ".claude/rules/notes.txt", "claude-code": false, "codex": false},
+    {"path": "docs/.claude/rules/sql.md", "claude-code": false, "codex": false},
+    {"path": "", "claude-code": false, "codex": false}
+  ]
+}

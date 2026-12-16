@@ -79,7 +79,11 @@ async def test_title_leg_exposes_only_public_scalar_identity(world):
         "revision",
         "ingested_at",
         "proof",
+        "stored_at",
     }
+    # Where the copy is stored, read only inside the private scope the title was read in
+    # (its turn map's key), never answered.
+    assert titles[0].stored_at[1].startswith("gdrive:file0#native#")
     store.list_projection.assert_not_awaited()
     store.list_chunk_count.assert_not_awaited()
 

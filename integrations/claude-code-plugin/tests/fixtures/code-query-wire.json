@@ -11,7 +11,8 @@
       "include_history": false,
       "include_examples": false,
       "uses": false,
-      "uses_brief": false
+      "uses_brief": false,
+      "lead": false
     },
     "code.callers": {
       "org": "o",
@@ -38,12 +39,14 @@
       "route": "hybrid",
       "abstain": false,
       "retrieval_confidence": 0.8,
+      "retrieval_risk": "low",
       "results": [
         {
           "path": "src/parser.py",
           "start_line": 10,
           "end_line": 14,
           "symbol": "Parser.parse_record",
+          "kind": "function",
           "signature": "(value)"
         }
       ]
@@ -132,7 +135,8 @@
       "include_history": false,
       "include_examples": false,
       "uses": false,
-      "uses_brief": false
+      "uses_brief": false,
+      "lead": false
     },
     "response": {
       "definitions": [
@@ -148,6 +152,84 @@
       ],
       "ambiguous": false,
       "tokens_returned": 120
+    }
+  },
+  "primer_bundle": {
+    "count": {
+      "request": {
+        "org": "o",
+        "namespace": "code-x",
+        "prefix": "",
+        "token_budget": 2000,
+        "consumer": "claude-code-session-start",
+        "count_only": true
+      },
+      "response": {
+        "results": [],
+        "as_of": {
+          "branch": "main",
+          "git_head": "5f3c0d9a2b7e41c8a6d0f1e2b3c4d5e6f7a8b9c0",
+          "lag_commits": 0,
+          "stale": false,
+          "status": "fresh"
+        },
+        "counts": {
+          "total_tokens": 40,
+          "files": 3,
+          "children": [],
+          "children_more": 0,
+          "budget": 2000,
+          "fits": true
+        }
+      }
+    },
+    "bundle": {
+      "request": {
+        "org": "o",
+        "namespace": "code-x",
+        "prefix": "",
+        "token_budget": 2000,
+        "consumer": "claude-code-session-start"
+      },
+      "response": {
+        "results": [],
+        "as_of": {
+          "branch": "main",
+          "git_head": "5f3c0d9a2b7e41c8a6d0f1e2b3c4d5e6f7a8b9c0",
+          "lag_commits": 0,
+          "stale": false,
+          "status": "fresh"
+        },
+        "bundle": {
+          "summary": "2 files whole and 1 outline, 40 tokens",
+          "files": [
+            {
+              "path": "src/a.py",
+              "blob": "a1",
+              "mode": "full",
+              "tokens": 5,
+              "text": "def a():\n    pass\n"
+            },
+            {
+              "path": "src/b.py",
+              "blob": "b1",
+              "mode": "full",
+              "tokens": 5,
+              "text": "def b():\n    pass\n"
+            },
+            {
+              "path": "src/c.py",
+              "blob": "c1",
+              "mode": "outline",
+              "tokens": 4,
+              "text": "1-2 function c()"
+            }
+          ],
+          "total_tokens": 40,
+          "budget": 2000,
+          "fill": 1.0
+        }
+      }
     }
   }
 }

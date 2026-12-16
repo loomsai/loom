@@ -6,13 +6,25 @@ dicts; the handler builds the wire Pydantic shape on top.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 from server.core.ch_names import SCHEMA, database, logical, telemetry_database
 from server.core.event_source import ALL_EVENTS
-from server.core.naming import not_mirror_sql
+from server.core.naming import not_reserved_sql
 from server.core.repo_base import _CHClient, _default_client
 from server.observability.store.event_reads import MASKED_EVENTS
+
+# A read kept to the orgs its caller may read (`orgs`); a read given None reads every org.
+_IN_ORGS = "org IN {orgs:Array(String)}"
+
+
+def _orgs_filter(orgs: Sequence[str] | None) -> tuple[str, dict[str, Any]]:
+    """The `AND` term and parameters that keep a read to `orgs`; nothing for None."""
+    if orgs is None:
+        return "", {}
+    return f" AND {_IN_ORGS}", {"orgs": list(orgs)}
+
 
 # ----------------------------------------------------------------------
 # Schema.status — diff migrations against system.tables
@@ -47,11 +59,12 @@ async def audit_summary(
     namespace: str | None = None,
     ch: _CHClient | None = None,
 ) -> list[dict[str, Any]]:
-    """Aggregate audit_log by event_type over a window."""
+    """Aggregate audit_log by org and event_type over a window; the caller sums each
+    event type over the orgs it may read."""
     ch = ch or _default_client()
     where = [
         "ts >= toDateTime64(now() - INTERVAL {since:UInt32} SECOND, 3, 'UTC')",
-        not_mirror_sql(),
+        not_reserved_sql(),
     ]
     params: dict[str, Any] = {"since": int(since_seconds)}
     if org:
@@ -62,14 +75,14 @@ async def audit_summary(
         params["p_ns"] = namespace
     return await ch.query_all(
         f"""
-        SELECT event_type,
+        SELECT org,
+               event_type,
                count() AS cnt,
                min(ts) AS first_ts,
                max(ts) AS last_ts
         FROM loom.audit_log
         WHERE {" AND ".join(where)}
-        GROUP BY event_type
-        ORDER BY cnt DESC
+        GROUP BY org, event_type
         """,
         params=params,
     )
@@ -98,23 +111,34 @@ async def events_tail(
     since_seconds: int,
     limit: int,
     *,
+    orgs: Sequence[str] | None = None,
     filters: dict[str, str | bool] | None = None,
     operator: bool = False,
     ch: _CHClient | None = None,
 ) -> list[dict[str, Any]]:
-    """Recent rows from loom.agent_events for live debugging.
+    """Recent rows from loom.agent_events for live debugging, of `orgs` (None: every org).
 
-    `filters` keys: org, namespace, agent, operation (str), success (bool).
+    `filters` keys: namespace, agent, operation (str), success (bool).
     Unknown keys are ignored — caller validates.
+
+    `pack_tokens` and `pack_sections` are the size a `context.pack` row recorded
+    (`event_args._pack_size_columns`): the count when the stored text is digits, and the
+    sections whose value is digits (a pair the map's bound cut is not). NULL and an empty
+    map on any other row.
     """
+    if orgs is not None and not orgs:
+        return []  # no org to read
     ch = ch or _default_client()
     where = [
         "ts >= toDateTime64(now() - INTERVAL {since:UInt32} SECOND, 3, 'UTC')",
-        not_mirror_sql(),
+        not_reserved_sql(),
     ]
     params: dict[str, Any] = {"since": int(since_seconds), "lim": int(limit)}
+    if orgs is not None:
+        where.append(_IN_ORGS)
+        params["orgs"] = list(orgs)
     filters = filters or {}
-    for key in ("org", "namespace", "agent", "operation"):
+    for key in ("namespace", "agent", "operation"):
         val = filters.get(key)
         if val:
             where.append(f"{key} = {{p_{key}:String}}")
@@ -125,7 +149,13 @@ async def events_tail(
     return await ch.query_all(
         f"""
         SELECT ts, org, namespace, agent, operation, latency_ms,
-               success, error_code, request_id, trace_id
+               success, error_code, request_id, trace_id,
+               if(match(args['out_pack_tokens'], '^[0-9]+$'),
+                  toUInt64OrNull(args['out_pack_tokens']), NULL) AS pack_tokens,
+               mapApply((k, v) -> (k, toUInt64OrZero(v)),
+                        mapFilter((k, v) -> match(v, '^[0-9]+$'),
+                                  extractKeyValuePairs(args['out_pack_sections'], '=', ',')))
+                   AS pack_sections
         FROM {ALL_EVENTS if operator else MASKED_EVENTS}
         WHERE {" AND ".join(where)}
         ORDER BY ts DESC
@@ -144,20 +174,20 @@ async def budget_violations(
     since_seconds: int,
     limit: int,
     *,
-    org: str | None = None,
+    orgs: Sequence[str] | None = None,
     ch: _CHClient | None = None,
 ) -> list[dict[str, Any]]:
+    """The violations of `orgs` (None: every org)."""
+    if orgs is not None and not orgs:
+        return []  # no org to read
     ch = ch or _default_client()
-    extra_where = ""
-    params: dict[str, Any] = {"since": int(since_seconds), "lim": int(limit)}
-    if org:
-        extra_where += " AND org = {org:String}"
-        params["org"] = org
+    extra_where, params = _orgs_filter(orgs)
+    params.update(since=int(since_seconds), lim=int(limit))
     return await ch.query_all(budget_violations_sql(extra_where), params=params)
 
 
 def budget_violations_sql(extra_where: str = "") -> str:
-    """The `memory.budget_violations` read: budget violations are
+    """The `/v1/admin/budget.violations` read: budget violations are
     `budget_violation` events on the loom.events stream, the reading in the
     JSON payload, identity typed. Sorting key
     `(org, namespace, kind, ts)`: an org-scoped read is a key-range scan."""
@@ -173,7 +203,7 @@ def budget_violations_sql(extra_where: str = "") -> str:
         FROM loom.events
         WHERE kind = 'budget_violation'
           AND ts >= toDateTime64(now() - INTERVAL {{since:UInt32}} SECOND, 3, 'UTC')
-          AND {not_mirror_sql()}
+          AND {not_reserved_sql()}
           {extra_where}
         GROUP BY namespace, operation
         ORDER BY violations DESC
@@ -190,7 +220,7 @@ async def consumers(
     since_seconds: int,
     limit: int,
     *,
-    org: str | None = None,
+    orgs: Sequence[str] | None = None,
     operator: bool = False,
     ch: _CHClient | None = None,
 ) -> list[dict[str, Any]]:
@@ -202,12 +232,11 @@ async def consumers(
     `claimed_spend_usd` count the rows whose tag a token claim bound
     (`args['consumer_source'] = 'claimed'`); the rest were the request's own
     word or the subject class."""
+    if orgs is not None and not orgs:
+        return []  # no org to read
     ch = ch or _default_client()
-    extra_where = ""
-    params: dict[str, Any] = {"since": int(since_seconds), "lim": int(limit)}
-    if org:
-        extra_where += " AND org = {org:String}"
-        params["org"] = org
+    extra_where, params = _orgs_filter(orgs)
+    params.update(since=int(since_seconds), lim=int(limit))
     consumer_key = _CONSUMER_KEY
     return await ch.query_all(
         f"""
@@ -230,7 +259,7 @@ async def consumers(
         WHERE kind = 'request'
           {"" if operator else "AND mirror_marked = 0"}
           AND ts >= toDateTime64(now() - INTERVAL {{since:UInt32}} SECOND, 3, 'UTC')
-          AND {not_mirror_sql()}
+          AND {not_reserved_sql()}
           {extra_where}
         GROUP BY consumer_key
         ORDER BY calls DESC
@@ -249,7 +278,7 @@ async def consumer_tagging(
     since_seconds: int,
     limit: int,
     *,
-    org: str | None = None,
+    orgs: Sequence[str] | None = None,
     operator: bool = False,
     ch: _CHClient | None = None,
 ) -> list[dict[str, Any]]:
@@ -257,12 +286,11 @@ async def consumer_tagging(
     written under — how many request rows carried an explicit `consumer` tag
     and how many fell back to the subject class, so a client that tags only
     some of its calls reads as one row with a ratio, not two consumers."""
+    if orgs is not None and not orgs:
+        return []  # no org to read
     ch = ch or _default_client()
-    extra_where = ""
-    params: dict[str, Any] = {"since": int(since_seconds), "lim": int(limit)}
-    if org:
-        extra_where += " AND org = {org:String}"
-        params["org"] = org
+    extra_where, params = _orgs_filter(orgs)
+    params.update(since=int(since_seconds), lim=int(limit))
     consumer_key = _CONSUMER_KEY
     return await ch.query_all(
         f"""
@@ -281,7 +309,7 @@ async def consumer_tagging(
         WHERE kind = 'request'
           {"" if operator else "AND mirror_marked = 0"}
           AND ts >= toDateTime64(now() - INTERVAL {{since:UInt32}} SECOND, 3, 'UTC')
-          AND {not_mirror_sql()}
+          AND {not_reserved_sql()}
           {extra_where}
         GROUP BY org, agent
         ORDER BY calls DESC
@@ -295,18 +323,17 @@ async def consumer_outcomes(
     since_seconds: int,
     limit: int,
     *,
-    org: str | None = None,
+    orgs: Sequence[str] | None = None,
     ch: _CHClient | None = None,
 ) -> list[dict[str, Any]]:
     """Outcome feedback per client over a window: the `source` a code.outcome
     row names is the consumer tag by convention (plugin_hook, the shunt, an
     external client's name), so the two sides join by name."""
+    if orgs is not None and not orgs:
+        return []  # no org to read
     ch = ch or _default_client()
-    extra_where = ""
-    params: dict[str, Any] = {"since": int(since_seconds), "lim": int(limit)}
-    if org:
-        extra_where += " AND org = {org:String}"
-        params["org"] = org
+    extra_where, params = _orgs_filter(orgs)
+    params.update(since=int(since_seconds), lim=int(limit))
     return await ch.query_all(
         f"""
         SELECT source                                              AS consumer_key,
@@ -317,13 +344,74 @@ async def consumer_outcomes(
                sum(tokens_saved)                                    AS tokens_saved
         FROM loom.code_search_outcome
         WHERE ts >= toDateTime(now() - INTERVAL {{since:UInt32}} SECOND, 'UTC')
-          AND {not_mirror_sql()}
+          AND {not_reserved_sql()}
           {extra_where}
         GROUP BY source
         ORDER BY outcome_rows DESC
         LIMIT {{lim:UInt32}}
         """,
         params=params,
+    )
+
+
+# ----------------------------------------------------------------------
+# The orgs a platform-admin read naming no org would read: each is checked for
+# the caller first, and the read keeps to the ones that pass
+# (`admin_routes.admitted_orgs`).
+# ----------------------------------------------------------------------
+
+
+async def _orgs(sql: str, since_seconds: int, ch: _CHClient | None) -> list[str]:
+    ch = ch or _default_client()
+    rows = await ch.query_all(sql, params={"since": int(since_seconds)})
+    return [str(r["org"]) for r in rows]
+
+
+async def event_orgs(since_seconds: int, *, ch: _CHClient | None = None) -> list[str]:
+    """The orgs `events_tail` reads over the window."""
+    return await _orgs(
+        f"""
+        SELECT DISTINCT org FROM {ALL_EVENTS}
+        WHERE ts >= toDateTime64(now() - INTERVAL {{since:UInt32}} SECOND, 3, 'UTC')
+          AND {not_reserved_sql()}
+        """,
+        since_seconds,
+        ch,
+    )
+
+
+async def budget_violation_orgs(since_seconds: int, *, ch: _CHClient | None = None) -> list[str]:
+    """The orgs `budget_violations` reads over the window."""
+    return await _orgs(
+        f"""
+        SELECT DISTINCT org FROM loom.events
+        WHERE kind = 'budget_violation'
+          AND ts >= toDateTime64(now() - INTERVAL {{since:UInt32}} SECOND, 3, 'UTC')
+          AND {not_reserved_sql()}
+        """,
+        since_seconds,
+        ch,
+    )
+
+
+async def consumer_orgs(since_seconds: int, *, ch: _CHClient | None = None) -> list[str]:
+    """The orgs `consumers`, `consumer_tagging` and `consumer_outcomes` read over the
+    window."""
+    return await _orgs(
+        f"""
+        SELECT DISTINCT org FROM (
+            SELECT org FROM {ALL_EVENTS}
+            WHERE kind = 'request'
+              AND ts >= toDateTime64(now() - INTERVAL {{since:UInt32}} SECOND, 3, 'UTC')
+              AND {not_reserved_sql()}
+            UNION ALL
+            SELECT org FROM loom.code_search_outcome
+            WHERE ts >= toDateTime(now() - INTERVAL {{since:UInt32}} SECOND, 'UTC')
+              AND {not_reserved_sql()}
+        )
+        """,
+        since_seconds,
+        ch,
     )
 
 
@@ -337,11 +425,17 @@ async def fleet_cost(
     top_n: int,
     group_by: str,
     *,
+    orgs: Sequence[str] | None = None,
     operator: bool = False,
     ch: _CHClient | None = None,
 ) -> list[dict[str, Any]]:
-    """Top-N rollup over agent_events. group_by ∈ {namespace, agent, org}."""
+    """Top-N rollup over agent_events of `orgs` (None: every org). group_by ∈ {namespace,
+    agent, org}."""
+    if orgs is not None and not orgs:
+        return []  # no org to read
     ch = ch or _default_client()
+    extra_where, params = _orgs_filter(orgs)
+    params.update(since=int(since_seconds), top_n=int(top_n))
     namespaces_select = (
         ", uniqExact(namespace) AS namespaces_distinct" if group_by != "namespace" else ""
     )
@@ -354,11 +448,12 @@ async def fleet_cost(
             uniqExact(operation)   AS ops_distinct
             {namespaces_select}
         FROM {ALL_EVENTS if operator else MASKED_EVENTS}
-        WHERE ts >= now() - INTERVAL {{since:UInt32}} SECOND AND {not_mirror_sql()}
+        WHERE ts >= now() - INTERVAL {{since:UInt32}} SECOND AND {not_reserved_sql()}
           {"" if operator else "AND mirror_marked = 0"}
+          {extra_where}
         GROUP BY {group_by}
         ORDER BY total_cost_usd DESC
         LIMIT {{top_n:UInt32}}
         """,
-        params={"since": int(since_seconds), "top_n": int(top_n)},
+        params=params,
     )

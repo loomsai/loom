@@ -1,4 +1,4 @@
-.PHONY: bootstrap dev dev-cloud down down-all migrate migrate-status migrate-dry schema-dump schema-check bench-matrix server frontend-build frontend-dev init onboard test test-unit test-integration test-sdk-adapters test-mixed-version test-unit-cov ingest bench bench-quick bench-algorithm-gate bench-quality-gate bench-code-intel-dry bench-code-portability-dry bench-code-intel bench-code-legs bench-clickgap-replay lint format format-check typecheck mypy-gate install clean bench-clickgap-golden
+.PHONY: bootstrap dev dev-cloud down down-all migrate migrate-status migrate-dry schema-dump schema-check bench-matrix server frontend-build frontend-dev init onboard test test-unit test-integration test-integration-lite test-sdk-adapters test-mixed-version write-shapes write-parity test-unit-cov ingest bench bench-quick bench-algorithm-gate bench-capture-precision bench-quality-gate bench-revision bench-revision-dry bench-raw-vs-extracted bench-code-intel-dry bench-code-portability-dry bench-code-intel bench-code-legs bench-clickgap-replay bench-living-docs lint format format-check typecheck mypy-gate install clean bench-clickgap-golden check-alerts
 
 # Interpreter for the python-invoking targets: the local .venv, which CI also
 # builds from uv.lock (`uv sync --locked`).
@@ -62,13 +62,13 @@ down-all: bootstrap
 # Reads LOOM_CH_* from the environment (same shape .env uses).
 # Records each applied filename in loom._migrations so re-runs skip cleanly.
 migrate:
-	@$(PYTHON) -m server.core.schema.migrate
+	@$(PYTHON) -m server.cli migrate
 
 migrate-status:
-	@$(PYTHON) -m server.core.schema.migrate --status
+	@$(PYTHON) -m server.cli migrate --status
 
 migrate-dry:
-	@$(PYTHON) -m server.core.schema.migrate --dry-run
+	@$(PYTHON) -m server.cli migrate --dry-run
 
 # Regenerate schemas/schema.sql from a fresh ClickHouse (the version CI pins)
 # with every migration applied. A failed dump leaves the file as it was.
@@ -93,15 +93,19 @@ bench-matrix:
 # deployment refuses to boot unlabelled; this is the label its ledger rows
 # and spans carry. Override: `LOOM_INSTANCE_LABEL=dev:me:7777 make server`.
 # Binds LOOM_BIND_HOST (loopback by default); forwarded headers are honoured
-# only from LOOM_TRUSTED_PROXIES.
+# only from LOOM_TRUSTED_PROXIES, read as the server reads it (environment, env
+# file, then settings file; server/settings/launch.py) so uvicorn trusts the
+# peers the settings name. `python` and `uvicorn` both come from PATH (the active
+# venv), so the resolver runs in the interpreter that serves.
 # A dev server is outside any deployment, where `auto` runs no workers: it runs its
 # own (`on`) unless LOOM_BACKGROUND_WORKERS says otherwise.
 server:
+	resolved=$$(python -m server.settings.launch trusted_proxies) && eval "$$resolved" && \
 	LOOM_INSTANCE_LABEL="$${LOOM_INSTANCE_LABEL:-dev:make-server:7777}" \
 	LOOM_BACKGROUND_WORKERS="$${LOOM_BACKGROUND_WORKERS:-on}" \
 	LOOM_BIND_HOST="$${LOOM_BIND_HOST:-127.0.0.1}" \
 		uvicorn server.main:app --host "$${LOOM_BIND_HOST:-127.0.0.1}" --port 7777 --reload --reload-dir server \
-		--loop "$${LOOM_UVICORN_LOOP:-asyncio}" --forwarded-allow-ips "$${LOOM_TRUSTED_PROXIES:-127.0.0.1}" --timeout-graceful-shutdown 10
+		--loop "$${LOOM_UVICORN_LOOP:-asyncio}" --forwarded-allow-ips "$${launch_trusted_proxies:-127.0.0.1}" --timeout-graceful-shutdown 10
 
 # Build the React/Vite dashboard. Output lands in frontend/dist/
 # which the server picks up automatically. Required before `make server`
@@ -141,6 +145,18 @@ test-unit:
 
 test-integration:
 	$(PYTHON) -m pytest tests/integration -v
+
+# The integration suite against Loom Lite (tests/integration/_lite_server.py): a Lite
+# process from source on a fresh directory, with its own extractor; needs chdb-core.
+# ARGS replaces the pytest arguments (default: what CI's auth-off parts run, on every
+# core).
+LITE_IT_ARGS = tests/integration -q -n auto \
+	--ignore=tests/integration/test_mirror_checked_search_http.py \
+	--ignore=tests/integration/test_mirror_checked_list_http.py \
+	--ignore=tests/integration/test_cross_principal_leakage.py \
+	--ignore=tests/integration/test_read_scope_isolation.py
+test-integration-lite:
+	$(PYTHON) -m tests.integration._lite_server $(or $(ARGS),$(LITE_IT_ARGS))
 
 # The adapters whose framework is an SDK extra (tests in sdk/python/tests), each
 # with the framework its extra names, in a venv of its own: a framework's
@@ -182,6 +198,24 @@ test-sdk-adapter-%:
 # instead).
 test-mixed-version:
 	$(PYTHON) scripts/gates/mixed_version.py $(if $(BASE),--base $(BASE),) $(if $(REQUIRE),--require,)
+
+# Rewrites the statement-shape snapshots of the storage authority the server at
+# LOOM_BASE_URL runs (tests/snapshots/mode_shapes/<authority>/): the ClickHouse
+# statements of each write and of each read sent with no time field. Fails and writes
+# no file against a server that lists no code repository (LOOM_CODE_ORG,
+# LOOM_CODE_NAMESPACE and LOOM_CODE_REPO as .github/workflows/ci.yml sets them):
+# memory.search reads a hit's code links only where one is configured.
+write-shapes:
+	LOOM_UPDATE_WRITE_SHAPES=1 $(PYTHON) -m pytest tests/integration/test_write_statement_shapes.py -q
+
+# Write latency of the working tree against BASE (default the merge base with
+# origin/main), per op and mode, under each storage authority or the one AUTHORITY
+# names (clickhouse, postgres), on stores the run starts and removes (docker): a noise
+# check first, then six interleaved pairs held to the bar. OUT names the JSON.
+write-parity:
+	PYTHONPATH=$(CURDIR) $(PYTHON) bench/write_parity.py \
+		--out $(or $(OUT),bench/out/write_parity.json) $(if $(BASE),--base $(BASE),) \
+		$(if $(AUTHORITY),--authority $(AUTHORITY),)
 
 # Unit suite + coverage, as the CI `unit` parts and `unit-coverage` measure it
 # together: branch coverage, the 40% floor, then the per-module floors.
@@ -251,6 +285,17 @@ bench-algorithm-gate:
 		--dataset bench/fixtures/graph_regressions.json \
 		--out /tmp/loom_graph_gate_$$(date +%s).csv
 
+# Capture precision: coding sessions through the plugin's own body builder, scored without a judge.
+# A real-provider run that spends provider money, never CI; CI runs its scorer offline
+# (tests/unit/test_capture_precision.py). The script reads LOOM_TOKEN (an org-admin token for the
+# bench org) and LOOM_ENV_FILE (the server's env file) from the environment; make passes both
+# when they are given on its command line:
+#   make bench-capture-precision LOOM_BASE_URL=... LOOM_TOKEN=... LOOM_ENV_FILE=...
+bench-capture-precision:
+	@$(BENCH_PYTHON) bench/capture_precision.py \
+		--base-url $(or $(LOOM_BASE_URL),http://localhost:7777) \
+		--out /tmp/loom_capture_precision_$$(date +%s).csv
+
 # Retrieval-quality release gate. Fails (exit 1) when recall falls under the
 # recorded baseline, so a ranking regression can block a release instead of being
 # noticed later on a dashboard.
@@ -270,6 +315,119 @@ bench-quality-gate:
 		--top-k 10 \
 		--min-recall $(or $(MIN_RECALL),0.80) \
 		--out /tmp/loom_quality_gate_$$(date +%s).csv
+
+# Corrections and time: four harnesses on one generated corpus, the episodes of
+# bench/pi_llm.py. A real-provider run, never CI: the defaults write 400
+# namespaces and send 8,400 memory.ask calls, each question once right after
+# the last write and once after the store settled, and at least 2,000
+# memory.statuses reads.
+#   make bench-revision EPISODES=5        # what ran, before the full run
+#   make bench-revision OUT=/tmp/revision ORG=dev DEPTHS=1,2,5,10 REPEATS=3
+# The legs run in one shell that continues past a leg that exits non-zero,
+# prints each leg's exit code on its last line and exits 1 if any was not 0.
+# pi_llm.py exits 0 only when the settled arm's gate reads pass: 1 for fail,
+# 3 for unresolved or withheld. pi_llm.py and fama_forgetting.py
+# call the server (LOOM_BASE_URL, and an org-admin LOOM_API_KEY for the
+# erasure); models_used, forget_switch_eval.py and the audit inside pi_llm.py
+# read the server's .env at the repository root. The audit's judge needs
+# OPENAI_API_KEY: pi_llm.py exits 2 before its first write without it.
+REVISION_DEPTHS = 1,2,5,10
+REVISION_PI_LLM = bench/pi_llm.py --namespace bench-revision \
+	--kinds current,current_2hop,asof,asof_2hop \
+	--depths $(or $(DEPTHS),$(REVISION_DEPTHS)) --episodes $(or $(EPISODES),100) \
+	--repeats $(or $(REPEATS),3) --gate --gate-min-delta -4
+
+bench-revision:
+	@out=$(or $(OUT),/tmp/loom_revision_$$(date +%s)); mkdir -p $$out; \
+	$(BENCH_PYTHON) -m bench.models_used --out $$out/models.json; models=$$?; \
+	$(BENCH_PYTHON) $(REVISION_PI_LLM) \
+		--base-url $(or $(LOOM_BASE_URL),http://localhost:7777) --org $(or $(ORG),dev) \
+		--out $$out/pi_llm.jsonl --audit-out $$out/supersession_audit.json; pi=$$?; \
+	$(BENCH_PYTHON) bench/fama_forgetting.py \
+		--base-url $(or $(LOOM_BASE_URL),http://localhost:7777) --org $(or $(ORG),dev) \
+		--episodes $(or $(EPISODES),100) --out $$out/fama_forgetting.csv; fama=$$?; \
+	$(BENCH_PYTHON) bench/forget_switch_eval.py --corpus-episodes $(or $(EPISODES),100) \
+		--runs $(or $(REPEATS),3) --out $$out/forget_switch_eval.json; switch=$$?; \
+	echo "bench-revision: artifacts in $$out"; \
+	echo "bench-revision: exit codes models_used=$$models pi_llm=$$pi" \
+		"fama_forgetting=$$fama forget_switch_eval=$$switch"; \
+	[ "$$models$$pi$$fama$$switch" = 0000 ]
+
+# The pi_llm.py leg with scripted readers in place of the server: the flags,
+# the scorer, the gate and the artifact writer, offline.
+bench-revision-dry:
+	@out=$(or $(OUT),/tmp/loom_revision_dry_$$(date +%s)); mkdir -p $$out; \
+	$(BENCH_PYTHON) $(REVISION_PI_LLM) --dry --out $$out/pi_llm.jsonl
+
+# Raw sessions vs extracted memory: pilot, LongMemEval-S, BEAM, in that order. A real-provider run,
+# never CI. DRY=1 writes and prints every stage's plan offline. STAGE=pilot|lme|beam runs one stage,
+# which refuses unless the previous stage's record reads healthy; STAGE=<stage> RESUME=1 continues
+# that stage's interrupted run in its folder. Needs LOOM_ENV_FILE (the server's env file),
+# LOOM_API_KEY (the measurement token) and ANTHROPIC_API_KEY; docs/benchmarks/running.md has the
+# runbook. MAX_SPEND_USD is one cap for the STAGE run (both BEAM runs); without it each run's cap
+# is its own plan's high estimate (BEAM 100K: plus the 500K spend). On a resume it may only lower
+# the cap the run started with. MODEL and ORG go into the plans (DRY=1); a STAGE run takes them
+# from its plan and checks them only when set. A finished stage runs again after its folder is
+# moved aside (mv OUT/lme OUT/lme.1); BEAM's two folders move together. The 100K run starts only
+# on a healthy 500K record, and once the 500K run has a record, only with RESUME=1.
+# BEAM reads its chats from OUT/beam-data (<scale>/<n>/chat.json), so a resume finds them again.
+RVE_MODEL = $(or $(MODEL),claude-sonnet-5-5)
+RVE_OUT = $(or $(OUT),/tmp/loom_raw_vs_extracted)
+RVE_ORG = $(or $(ORG),dev)
+RVE_URL = $(or $(LOOM_BASE_URL),http://localhost:7777)
+RVE_CAP = $(if $(MAX_SPEND_USD),--max-spend-usd $(MAX_SPEND_USD))
+RVE_ARGS = --answerer agent --base-url $(RVE_URL)
+RVE_PLAN_ARGS = $(RVE_ARGS) --model $(RVE_MODEL) --org $(RVE_ORG)
+RVE_RUN_ARGS = $(RVE_ARGS) $(if $(MODEL),--model $(MODEL)) $(if $(ORG),--org $(ORG))
+RVE_BEAM_DATA = --data-dir $(RVE_OUT)/beam-data
+RVE_LME_DRY = $(BENCH_PYTHON) bench/longmemeval.py $(RVE_PLAN_ARGS)
+RVE_BEAM_DRY = $(BENCH_PYTHON) bench/beam.py $(RVE_BEAM_DATA) $(RVE_PLAN_ARGS)
+RVE_LME = $(BENCH_PYTHON) bench/longmemeval.py $(RVE_RUN_ARGS)
+RVE_BEAM = $(BENCH_PYTHON) bench/beam.py $(RVE_BEAM_DATA) $(RVE_RUN_ARGS)
+RVE_CHECK = $(BENCH_PYTHON) -m bench.raw_sessions stage-check
+RVE_100K = $(RVE_BEAM) --plan $(RVE_OUT)/plan-beam-100k.json $(RVE_CAP) \
+	--spent-before $(RVE_OUT)/beam-500k/record.json --out $(RVE_OUT)/beam-100k
+# A harness exit of 0 is not a healthy record (an isolated arm's failed proof exits 0), so the
+# 500K record is checked before every 100K start.
+RVE_AFTER_500K = $(RVE_CHECK) $(RVE_OUT)/beam-500k/record.json || { s=$$?; \
+	echo "stage beam: the 500K run did not end healthy, so 100K does not start; see the stage-check lines above; to run the 500K run again, move beam-500k aside and run STAGE=beam (\"Running a stage again\" in docs/benchmarks/running.md)"; \
+	exit $$s; }; $(RVE_100K)
+bench-raw-vs-extracted:
+	@mkdir -p $(RVE_OUT); \
+	if [ -n "$(DRY)" ]; then \
+	  if [ -n "$(MAX_SPEND_USD)$(RESUME)" ]; then \
+	    echo "MAX_SPEND_USD and RESUME apply to a STAGE run; DRY=1 only writes plans, each with its own high estimate"; exit 2; fi; \
+	  $(RVE_LME_DRY) --stage pilot --limit 30 --no-aa --dry --plan-out $(RVE_OUT)/plan-pilot.json && \
+	  $(RVE_LME_DRY) --stage lme --limit 0 --listing-ab --full-context --dry --plan-out $(RVE_OUT)/plan-lme.json && \
+	  $(RVE_BEAM_DRY) --stage beam --scale 500K --dry --plan-out $(RVE_OUT)/plan-beam-500k.json && \
+	  $(RVE_BEAM_DRY) --stage beam --scale 100K --dry --plan-out $(RVE_OUT)/plan-beam-100k.json && \
+	  echo "stages: pilot -> lme -> beam (beam skipped when lme reads raw clearly worse and both is not clearly best)"; \
+	  exit $$?; fi; \
+	case "$(STAGE)$(if $(RESUME),:resume)" in \
+	  pilot) $(RVE_LME) --plan $(RVE_OUT)/plan-pilot.json --transcripts 10 $(RVE_CAP) --out $(RVE_OUT)/pilot ;; \
+	  lme)   $(RVE_CHECK) $(RVE_OUT)/pilot/record.json || { s=$$?; echo "stage lme refused: see the stage-check lines above"; exit $$s; }; \
+	         $(RVE_LME) --plan $(RVE_OUT)/plan-lme.json $(RVE_CAP) --out $(RVE_OUT)/lme ;; \
+	  beam)  $(RVE_CHECK) $(RVE_OUT)/lme/record.json; s=$$?; \
+	         if [ $$s = 4 ]; then exit 0; fi; \
+	         if [ $$s != 0 ]; then echo "stage beam refused: see the stage-check lines above"; exit $$s; fi; \
+	         if [ -f $(RVE_OUT)/beam-500k/record.json ] && [ ! -f $(RVE_OUT)/beam-100k/record.json ]; then \
+	           echo "stage beam: the 500K run finished ($(RVE_OUT)/beam-500k/record.json) and the 100K run did not; start or continue it with make bench-raw-vs-extracted STAGE=beam RESUME=1 OUT=$(RVE_OUT) LOOM_BASE_URL=$(RVE_URL)$(if $(MAX_SPEND_USD), MAX_SPEND_USD=$(MAX_SPEND_USD)); to run both BEAM runs again instead, see \"Running a stage again\" in docs/benchmarks/running.md"; \
+	           exit 2; fi; \
+	         $(RVE_BEAM) --plan $(RVE_OUT)/plan-beam-500k.json $(RVE_CAP) --out $(RVE_OUT)/beam-500k || exit $$?; \
+	         $(RVE_AFTER_500K) ;; \
+	  pilot:resume) $(RVE_LME) --resume $(RVE_OUT)/pilot $(RVE_CAP) ;; \
+	  lme:resume)   $(RVE_LME) --resume $(RVE_OUT)/lme $(RVE_CAP) ;; \
+	  beam:resume) \
+	    if [ ! -f $(RVE_OUT)/beam-500k/record.json ]; then \
+	      $(RVE_BEAM) --resume $(RVE_OUT)/beam-500k $(RVE_CAP) || exit $$?; $(RVE_AFTER_500K); \
+	    elif [ -f $(RVE_OUT)/beam-100k/record.json ]; then \
+	      echo "stage beam: both BEAM runs wrote their records; nothing to resume; to run both again, see \"Running a stage again\" in docs/benchmarks/running.md"; exit 2; \
+	    elif [ -f $(RVE_OUT)/beam-100k/run.json ]; then \
+	      $(RVE_BEAM) --resume $(RVE_OUT)/beam-100k $(RVE_CAP); \
+	    else \
+	      $(RVE_AFTER_500K); fi ;; \
+	  *) echo "set STAGE=pilot|lme|beam (add RESUME=1 to continue an interrupted one), or DRY=1"; exit 2 ;; \
+	esac
 
 # Code-intelligence gates (real-provider deployment; NEVER CI — the CI
 # embedder is fake, and a green gate on fake embeddings is worse than none).
@@ -305,6 +463,21 @@ bench-code-legs:
 			--compare-extra "$$arm" --track-misses || rc=1; \
 	done; exit $$rc
 
+# Living documents release replay (bench/living_docs/README.md): the history replay of at
+# least three repositories on a private ClickHouse, then the top-3 search replay on its final
+# state. It indexes for hours, so it runs only on request; with the fake embedder and LLM in
+# the env file it calls no provider. A killed run continues where it stopped. The labels and
+# their score follow by hand (bench/living_docs_label.py):
+#   make bench-living-docs REPOS="mono=<url> lib=<url> svc=<url>" LOOM_ENV_FILE=<its .env>
+bench-living-docs:
+	@test -n "$(LOOM_ENV_FILE)" || (echo "LOOM_ENV_FILE must name the private ClickHouse's env file"; exit 1)
+	@$(BENCH_PYTHON) bench/living_docs_replay.py --env-file $(LOOM_ENV_FILE) \
+		--out $(or $(OUT),/tmp/loom_living_docs) --work $(or $(WORK),/tmp/loom_living_docs_work) \
+		$(foreach r,$(REPOS),--repo $(r))
+	@$(BENCH_PYTHON) bench/living_docs_search_replay.py \
+		--env-file $(LOOM_ENV_FILE) --replay $(or $(OUT),/tmp/loom_living_docs) \
+		--seed $(or $(SEED),7) $(if $(CAPTURED),--captured $(CAPTURED))
+
 bench-clickgap-replay:
 	@$(BENCH_PYTHON) bench/clickgap_code_replay.py \
 		--data $(or $(REPLAY_DATA),/tmp/bench/clickgap_prs.jsonl) \
@@ -314,9 +487,11 @@ bench-clickgap-replay:
 		--max-mean-tokens $(or $(MAX_MEAN_TOKENS),4000)
 
 # Hygiene: the CI lint job's checks, minus formatting and types (format-check,
-# typecheck). Every generated file with a --check (SDK tables, Codex plugin
-# copies, the configuration and docs/reference tables, the reach manifest) must match its
-# source; regenerate with the script named in the failure.
+# typecheck). Every generated file with a --check (SDK tables, the SDK's copy of the
+# section split, the plugins' copy of the `loom pr decisions` lines, Codex plugin
+# copies, the served skills, the configuration and docs/reference tables, the reach
+# manifest, the plugin eval's tool definitions, the invisible-character fixture) must
+# match its source; regenerate with the script named in the failure.
 lint:
 	$(PYTHON) -m ruff check server extractor sdk/python tests scripts .claude
 	$(PYTHON) scripts/gates/function_length_gate.py
@@ -324,13 +499,23 @@ lint:
 	$(PYTHON) scripts/codegen/sdk_py_gen.py --check
 	$(PYTHON) scripts/codegen/sdk_py_client_gen.py --check
 	$(PYTHON) scripts/codegen/sdk_py_admin_gen.py --check
+	$(PYTHON) scripts/codegen/sdk_section_split.py --check
 	$(PYTHON) scripts/codegen/sdk_ts_gen.py --check
+	$(PYTHON) scripts/codegen/sdk_rb_gen.py --check
+	$(PYTHON) scripts/codegen/sdk_rust_gen.py --check
+	$(PYTHON) scripts/codegen/sdk_rust_gen.py --fixtures --check
+	$(PYTHON) scripts/codegen/sdk_go_gen.py --check
+	$(PYTHON) scripts/codegen/pr_lines.py --check
 	$(PYTHON) scripts/codegen/agent_plugin_sync.py --check
+	$(PYTHON) scripts/codegen/standalone_skills.py --check
+	$(PYTHON) scripts/codegen/served_skills.py --check
 	$(PYTHON) scripts/codegen/settings_reference.py --check
 	$(PYTHON) scripts/codegen/settings_schema.py --check
 	$(PYTHON) scripts/codegen/settings_example.py --check
 	$(PYTHON) scripts/codegen/docs_reference.py --check
 	$(PYTHON) scripts/codegen/op_reach_census.py --check
+	$(PYTHON) scripts/codegen/plugin_eval_tools.py --check
+	$(PYTHON) scripts/codegen/invisible_chars.py --check
 	$(BIOME) lint frontend/src
 
 # Formatting: ruff (Python), Biome (JS/TS/JSON/CSS), Prettier (Markdown/YAML),
@@ -367,6 +552,11 @@ typecheck: mypy-gate
 # past the committed baseline, scripts/gates/mypy_baseline.json; `--update` lowers it.
 mypy-gate:
 	$(PYTHON) scripts/gates/mypy_gate.py
+
+# The chart's alert rules under promtool: renders deploy/helm/loom's rules and runs
+# rules/tests/*.test.yaml against them. Needs helm and promtool on PATH.
+check-alerts:
+	$(PYTHON) -m scripts.gates.alerts_promtool
 
 install:
 	pip install -e ".[dev]"

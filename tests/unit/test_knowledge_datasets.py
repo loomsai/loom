@@ -436,7 +436,7 @@ class Stores:
 
 @pytest.fixture
 def stores(monkeypatch: pytest.MonkeyPatch) -> Stores:
-    from server.knowledge.app import ingest_run
+    from server.knowledge.app import source_claims
     from server.knowledge.store import blobs
     from server.knowledge.store import documents as documents_repo
 
@@ -450,6 +450,8 @@ def stores(monkeypatch: pytest.MonkeyPatch) -> Stores:
         return SimpleNamespace(
             version=s.doc_version, revision=3, format="csv", agent="a", user_id="u",
             session_id="-", actor="user:u", source_class="imported", doc_id="doc-1",
+            source_uri=uri, tags=[], metadata="{}", ingestion_id="i-1", superseded_at=None,
+            protected_by="", protected_at=None,
         )  # fmt: skip
 
     async def at_version(
@@ -496,7 +498,7 @@ def stores(monkeypatch: pytest.MonkeyPatch) -> Stores:
 
     monkeypatch.setattr(blobs, "locate", locate)
     monkeypatch.setattr(blobs, "read", read)
-    monkeypatch.setattr(ingest_run, "claim_source", claim)
+    monkeypatch.setattr(source_claims, "claim_source", claim)
     monkeypatch.setattr("server.memory.app.provenance.writer_actor", lambda: "user:approver")
     job = {
         "org": "o",
@@ -974,3 +976,24 @@ def test_a_publish_passes_its_held_job_to_every_catalog_write(
         )  # fmt: skip
     )
     assert jobs and set(jobs) == {key} and len(jobs) == 2 * len(ART.tables)
+
+
+def test_a_withheld_copy_answers_as_a_missing_document(
+    stores: Stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when the datasets of a copy of a source nobody verified within the bound
+    are read or approved: both answer as for an absent document, and the document is
+    not read."""
+    from server.knowledge.store import documents as documents_repo
+    from tests.unit.withheld_copies import refuse_reads, withhold
+
+    stores.doc_version = 0
+    absent = _get(), _run_approve(_approve_input(stores))
+    assert not absent[0].found and not absent[1].found
+    stores.doc_version = 100
+
+    uri = withhold("o", "ns")
+    wanted = _approve_input(stores, source_uri=uri)
+    refuse_reads(monkeypatch, documents_repo, "get_one")
+    assert (_get(source_uri=uri), _run_approve(wanted)) == absent
+    assert len(stores.served(100)) == 1 and stores.forgotten == []

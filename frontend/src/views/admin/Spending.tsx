@@ -19,7 +19,7 @@ import {
 import { useStore, useIdentity } from "../../lib/state";
 import { hasOrgAdminClaim } from "../../lib/role";
 import { canUpdateNamespace, restrictedReason } from "../../lib/namespaceUpdate";
-import { needsRole, useNamespaceRoleRead } from "../../lib/namespaceRole";
+import { NO_NAMESPACE_PICKED, needsRole, useNamespaceRoleRead } from "../../lib/namespaceRole";
 import { holdsDirectRow, roleGap, scopedUnseen, serverDecides, unreadLine } from "../../lib/callReason";
 import { invalidateShared, sharedBudgetStatus } from "../../lib/sharedReads";
 import { useGrantRows } from "../../lib/useGrantRows";
@@ -67,7 +67,7 @@ export function Spending() {
   const [rows, setRows] = useState<CostRow[] | null>(null);
   const [budget, setBudget] = useState<BudgetStatus | null>(null);
   const [orgBudget, setOrgBudget] = useState<BudgetStatus | null>(null);
-  const [breakdown, setBreakdown] = useState<Breakdown>("operation");
+  const [pickedBreakdown, setPickedBreakdown] = useState<Breakdown>("operation");
   // The breakdown the rows on screen were read by: another one's rows are not drawn under
   // the toolbar, which stays (with its focused Select) while the new pivot reads.
   const [rowsBy, setRowsBy] = useState<Breakdown | null>(null);
@@ -84,6 +84,11 @@ export function Spending() {
   // anyone below, resolve_org_scope narrows it to their own namespaces, so we
   // don't offer it.
   const isOrgAdmin = hasOrgAdminClaim(whoami);
+  // With no namespace picked the org-wide breakdown is the only one with a scope, so an org
+  // admin reads that and anyone else reads nothing.
+  const breakdown: Breakdown = identity.namespace ? pickedBreakdown : "namespace";
+  const readsUsage = !!identity.namespace || isOrgAdmin;
+  const where = BREAKDOWN_QUERY[breakdown].orgWide ? "the org" : "this namespace";
   // The cap editor round-trips namespace.register, whose update path needs ADMIN on the
   // namespace or the owner of an auto-registered row, and on a restricted row a named,
   // directly granted admin; the row says which (owner, tags, classification).
@@ -94,6 +99,7 @@ export function Spending() {
   useAbortableEffect(
     (signal, live) => {
       setNsRowRead("pending");
+      if (!identity.namespace) return;
       getNamespace({ org: identity.org, namespace: identity.namespace }, { signal })
         .then((n) => {
           if (!live()) return;
@@ -147,6 +153,9 @@ export function Spending() {
   useAbortableEffect(
     (signal, live) => {
       setError(null);
+      // With no namespace only the org-wide breakdown reads; the server scopes it to the
+      // namespaces the caller reads (`resolve_org_scope`).
+      if (!readsUsage) return;
       listCostRollup(
         { org: identity.org, namespace: identity.namespace },
         { days: 7, ...BREAKDOWN_QUERY[breakdown], signal },
@@ -161,7 +170,7 @@ export function Spending() {
           if (live()) setError(e);
         });
     },
-    [identity.org, identity.namespace, breakdown, reload],
+    [identity.org, identity.namespace, breakdown, readsUsage, reload],
   );
 
   // Bumped after a cap save: the bars re-read the server's answer instead of guessing it.
@@ -170,14 +179,16 @@ export function Spending() {
     (signal, live) => {
       setBudget(null);
       setOrgBudget(null);
-      // The sidebar's poll and this page share one read.
-      sharedBudgetStatus({ org: identity.org, namespace: identity.namespace })
-        .then((b) => {
-          if (live()) setBudget(b);
-        })
-        .catch(() => {
-          if (live()) setBudget(null);
-        });
+      // The sidebar's poll and this page share one read. With no namespace picked there is no
+      // namespace's cap to show or edit; the org's spend still shows.
+      if (identity.namespace)
+        sharedBudgetStatus({ org: identity.org, namespace: identity.namespace })
+          .then((b) => {
+            if (live()) setBudget(b);
+          })
+          .catch(() => {
+            if (live()) setBudget(null);
+          });
       getOrgBudgetStatus({ org: identity.org }, { signal })
         .then((b) => {
           if (live()) setOrgBudget(b);
@@ -248,7 +259,10 @@ export function Spending() {
 
   return (
     <PageContainer>
-      <PageHeader title="Usage">
+      <PageHeader
+        title="Usage"
+        description="Track model spend by agent and operation and see how much of the daily cap is used."
+      >
         <ScopeBadge kind="namespace" value={identity.namespace} />
       </PageHeader>
 
@@ -300,7 +314,8 @@ export function Spending() {
           )}
           <div className="mt-2 flex items-baseline justify-between gap-3">
             <div className="text-xs text-text-muted leading-relaxed">
-              Rolling 24h sum of upstream model and embedding cost on this namespace. {COST_CAP_EFFECT}
+              Upstream model and embedding cost on this namespace over the current hour and the 24 before it.{" "}
+              {COST_CAP_EFFECT}
             </div>
             <BudgetCapEditor
               org={identity.org}
@@ -313,8 +328,17 @@ export function Spending() {
         </div>
       )}
 
+      {/* With no namespace picked an org admin reads the org's usage, badged as the org's. */}
+      {!identity.namespace &&
+        (readsUsage ? (
+          <div className="mb-3">
+            <ScopeBadge kind="org" value={identity.org} />
+          </div>
+        ) : (
+          <p className="m-0 text-sm text-text-muted">{NO_NAMESPACE_PICKED}</p>
+        ))}
       {!!error && <ListState kind="error" things="usage" error={error} onRetry={() => setReload((n) => n + 1)} />}
-      {!error && rows === null && (
+      {!error && rows === null && readsUsage && (
         <LoadingSkeleton label="Loading usage">
           <Skeleton className="h-40 w-full" />
         </LoadingSkeleton>
@@ -324,7 +348,7 @@ export function Spending() {
           kind="empty"
           icon="dollar"
           title="No operations recorded"
-          description="No API calls against this namespace in the last 7 days. Activity (reads + LLM-touching writes) shows up here once your agent runs."
+          description={`No API calls against ${where} in the last 7 days. Activity (reads + LLM-touching writes) shows up here once your agent runs.`}
         />
       )}
       {rows !== null && rows.length > 0 && totalCost === 0 && totalTokens === 0 && totalEmbedTokens === 0 && (
@@ -336,8 +360,8 @@ export function Spending() {
             <>
               <strong>$0 in this window.</strong> The {totalOps.toLocaleString()} operations counted are all read-only
               API calls (memory listing, audit reads, etc.) that don't hit a paid provider. Cost shows up here once Loom
-              makes a model or embedding call for this namespace (indexing memories, extracting entities, answering
-              questions, summarising code).
+              makes a model or embedding call for {where} (indexing memories, extracting entities, answering questions,
+              summarising code).
             </>
           }
         />
@@ -406,14 +430,15 @@ export function Spending() {
             <Select
               value={breakdown}
               onSelect={(value) => {
-                if (isBreakdown(value)) setBreakdown(value);
+                if (isBreakdown(value)) setPickedBreakdown(value);
               }}
               triggerProps={{ "aria-label": "Break down by" }}
               className={phone ? "min-w-0 flex-1" : "w-60 shrink-0"}
             >
-              <Select.Item value="operation">By operation</Select.Item>
-              <Select.Item value="agent">By agent</Select.Item>
-              <Select.Item value="user">By user</Select.Item>
+              {/* With no namespace picked only the org-wide breakdown has a scope to read. */}
+              {!!identity.namespace && <Select.Item value="operation">By operation</Select.Item>}
+              {!!identity.namespace && <Select.Item value="agent">By agent</Select.Item>}
+              {!!identity.namespace && <Select.Item value="user">By user</Select.Item>}
               {isOrgAdmin && <Select.Item value="namespace">By namespace (org-wide)</Select.Item>}
             </Select>
             {!phone && allOps}
@@ -484,7 +509,7 @@ export function Spending() {
         </>
       )}
       {/* Keyed so one namespace's spend never paints under another's badge. */}
-      <AgentSpend key={rowsKey} />
+      {identity.namespace && <AgentSpend key={rowsKey} />}
     </PageContainer>
   );
 }

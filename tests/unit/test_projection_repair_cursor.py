@@ -16,6 +16,7 @@ def _failure(i: int, *, at: datetime | None = None, failure_id: str | None = Non
         failure_id=failure_id or f"00000000-0000-0000-0000-{i:012d}",
         created_at=at or datetime(2026, 1, 1) + timedelta(seconds=i),
         projection="memory_chunks",
+        org="o",
     )
 
 
@@ -157,7 +158,9 @@ async def test_scan_uses_the_same_native_key_for_comparison_and_order(after):
     ch = CH()
     at = datetime(2026, 1, 1)
     failure_id = "00000000-0000-0001-0000-000000000000"
-    await pf.scan_active_projection_failures(after=(at, failure_id) if after else None, ch=ch)
+    await pf.scan_active_projection_failures(
+        after=(at, failure_id) if after else None, ch=ch, exclude_orgs=frozenset()
+    )
     assert "ORDER BY f.created_at ASC, f.failure_id ASC" in ch.sql
     assert "held" not in ch.params
     # Intents a retry leaves alone within their grace hold no place in the page.
@@ -216,7 +219,9 @@ async def test_scan_pages_timestamp_ties_in_clickhouse_uuid_order():
     after = None
     found = []
     for _ in range(3):
-        page = await pf.scan_active_projection_failures(limit=2, after=after, ch=CH())
+        page = await pf.scan_active_projection_failures(
+            limit=2, after=after, ch=CH(), exclude_orgs=frozenset()
+        )
         found.extend(row.failure_id for row in page)
         if not page:
             break

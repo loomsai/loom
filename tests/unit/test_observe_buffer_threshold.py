@@ -46,7 +46,7 @@ def test_ready_sessions_come_first_and_buffer_sessions_fill_up_to_the_cap(
     cfg = ObserveExtractConfig(
         max_sessions_per_pass=2, buffer_chars=6000, buffer_min_observations=8
     )
-    out = asyncio.run(find_ready_sessions(cfg, ch=ch))
+    out = asyncio.run(find_ready_sessions(cfg, ch=ch, refused=()))
     assert [(s["session_id"], s["trigger"]) for s in out] == [("s1", "ready"), ("s2", "buffer")]
     assert len(ch.calls) == 2
     sql, params = ch.calls[1]
@@ -61,12 +61,12 @@ def test_buffer_disabled_by_default_issues_one_query(monkeypatch: pytest.MonkeyP
 
     monkeypatch.setattr(settings, "observe_extract_buffer_chars", 0)
     ch = _CH(ready=[_sess("s1")], big=[_sess("s9", chars=99999)])
-    out = asyncio.run(find_ready_sessions(ObserveExtractConfig(), ch=ch))
+    out = asyncio.run(find_ready_sessions(ObserveExtractConfig(), ch=ch, refused=()))
     assert [s["session_id"] for s in out] == ["s1"] and len(ch.calls) == 1
     # setting drives the threshold when the config leaves it None
     monkeypatch.setattr(settings, "observe_extract_buffer_chars", 5000)
     ch = _CH(ready=[], big=[_sess("s9", chars=99999)])
-    out = asyncio.run(find_ready_sessions(ObserveExtractConfig(), ch=ch))
+    out = asyncio.run(find_ready_sessions(ObserveExtractConfig(), ch=ch, refused=()))
     assert [(s["session_id"], s["trigger"]) for s in out] == [("s9", "buffer")]
 
 

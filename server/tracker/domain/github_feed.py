@@ -1,10 +1,12 @@
-"""Bounded transformations for the team's GitHub record."""
+"""Bounded transformations for the team's tracker record, shared by its GitHub and Linear
+providers."""
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
 from server.core.github_values import PAGE_SIZE
@@ -16,10 +18,49 @@ from server.tracker.domain.columns import COLUMNS_READ
 
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 SECRET_PURPOSE = "tracker-github-feed"
+# not a setting: a document's text stays under the document upload bound of 4,000,000 bytes.
+DOCUMENT_MAX_BYTES = 3_900_000
+
+
+class Scan(NamedTuple):
+    """One stream's scan as a provider hands it to the engine."""
+
+    rows_read: int
+    records: dict[str, list[dict[str, Any]]]  # rows to publish, by feed table
+    retracted: list[int]  # items retracted upstream, whose stored comments lose their text
+    cursor: Any  # the stream's next cursor, or None to keep the stored one
 
 
 class FeedCapacityError(RuntimeError):
     """The bounded scan cannot complete its current timestamp boundary."""
+
+
+FILTER_KINDS = ("label", "login")
+
+
+class Filters(NamedTuple):
+    """The feed's two ignore lists, as the composer applies them."""
+
+    labels: frozenset[str] = frozenset()
+    logins: frozenset[str] = frozenset()
+
+
+def filter_changes(
+    add: dict[str, list[str]], remove: dict[str, list[str]]
+) -> dict[tuple[str, str], int]:
+    """The requested changes of the ignore lists: each `(kind, value)` with the `deleted`
+    mark its row takes. A value matches a stored label or login exactly, so one that no
+    stored row can hold is refused, as is one both added and removed."""
+    changes: dict[tuple[str, str], int] = {}
+    for deleted, values in ((0, add), (1, remove)):
+        for kind in FILTER_KINDS:
+            for value in values.get(kind) or ():
+                # A stored label or login holds at most 256 characters.
+                if not 1 <= len(value) <= 256:
+                    raise FeedInputError("an ignored label or login is 1 to 256 characters")
+                if changes.setdefault((kind, value), deleted) != deleted:
+                    raise FeedInputError("a label or login is both added and removed")
+    return changes
 
 
 def writer_grants(lines: list[str], database: str) -> None:
@@ -81,7 +122,7 @@ def next_cursor(
     return max(previous or EPOCH, boundary)
 
 
-def _default(family: str) -> Any:
+def column_default(family: str) -> Any:
     if family.startswith("Array("):
         return []
     if family == "String":
@@ -93,7 +134,7 @@ def _default(family: str) -> Any:
     return 0
 
 
-def _names(value: Any, key: str) -> list[str]:
+def names(value: Any, key: str) -> list[str]:
     if not isinstance(value, list):
         return []
     return [str(row.get(key) or "")[:256] for row in value if isinstance(row, dict)][:100]
@@ -103,7 +144,7 @@ def item_row(repo: str, data: dict[str, Any], *, is_pr: bool) -> dict[str, Any]:
     repo = repository(repo)
     number = positive_id(data.get("number"))
     kind = "github_pr" if is_pr else "github_issue"
-    row = {name: _default(family) for name, family in COLUMNS_READ[kind + "s"].items()}
+    row = {name: column_default(family) for name, family in COLUMNS_READ[kind + "s"].items()}
     source_id = f"{repo}#{number}"
     user = data.get("user") or {}
     row.update(
@@ -133,8 +174,8 @@ def item_row(repo: str, data: dict[str, Any], *, is_pr: bool) -> dict[str, Any]:
         )
     else:
         row.update(
-            labels=_names(data.get("labels"), "name"),
-            assignees=_names(data.get("assignees"), "login"),
+            labels=names(data.get("labels"), "name"),
+            assignees=names(data.get("assignees"), "login"),
             state_reason=str(data.get("state_reason") or "")[:64],
         )
     return row
@@ -168,4 +209,85 @@ def comment_row(repo: str, data: dict[str, Any], *, review: bool) -> dict[str, A
         author=str((data.get("user") or {}).get("login") or "")[:256],
         created_at=timestamp(data.get("created_at")),
         updated_at=timestamp(data.get("updated_at")),
+    )
+
+
+def utc(value: datetime) -> datetime:
+    """A stored time in UTC; the record's client returns it without a zone."""
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+def _omitted(count: int) -> str:
+    return f"{count} earlier comment{' is' if count == 1 else 's are'} not included."
+
+
+def document_row(
+    issue: dict[str, Any],
+    comments: list[dict[str, Any]],
+    *,
+    private: bool,
+    observed: datetime,
+    ignored: Filters,
+) -> dict[str, Any]:
+    """One issue as one document, from its stored row and its stored comments: the title,
+    a line of state and labels, the whole body, then every comment under its author and
+    time, oldest first. Over `DOCUMENT_MAX_BYTES` the earliest comments are left out and
+    one line says how many. An issue whose stored row holds no title, body or author was
+    retracted upstream: its document is empty and marked deleted. So is the document of
+    an issue that carries a label of `ignored` or whose author is one of its logins, and
+    a comment by one of those logins is left out of the text."""
+    gone = (
+        not (issue["title"] or issue["body"] or issue["author"])
+        or issue["author"] in ignored.logins
+        or not ignored.labels.isdisjoint(issue["labels"])
+    )
+    state = "open" if utc(issue["closed_at"]) == EPOCH else "closed"
+    said = sorted(
+        (
+            comment
+            for comment in comments
+            if (comment["body"] or comment["author"]) and comment["author"] not in ignored.logins
+        ),
+        key=lambda comment: (utc(comment["created_at"]), comment["comment_id"]),
+    )
+    text, omitted = "", 0
+    if not gone:
+        reason = f" ({issue['state_reason']})" if issue["state_reason"] else ""
+        labels = f" Labels: {', '.join(issue['labels'])}." if issue["labels"] else ""
+        head = f"{issue['title']}\nState: {state}{reason}.{labels}"
+        if issue["body"]:
+            head += "\n\n" + issue["body"]
+        blocks = [
+            f"{comment['author'] or 'unknown'} commented at "
+            f"{utc(comment['created_at']).strftime('%Y-%m-%dT%H:%M:%SZ')}:\n{comment['body']}"
+            for comment in said
+        ]
+        # Each part after the head costs its text and the blank line before it. The line
+        # that counts the comments left out is paid for only when one is left out.
+        costs = [len(block.encode()) + 2 for block in blocks]
+        room = DOCUMENT_MAX_BYTES - len(head.encode())
+        if sum(costs) > room:
+            room -= len(_omitted(len(blocks)).encode()) + 2
+            while costs and room >= costs[-1]:
+                room -= costs.pop()
+            omitted = len(costs)
+        text = "\n\n".join([head, *([_omitted(omitted)] if omitted else []), *blocks[omitted:]])
+    return dict(
+        number=issue["number"],
+        item_id=issue["source_id"],
+        title="" if gone else issue["title"],
+        body=text,
+        link=issue["url"],
+        labels=[] if gone else list(issue["labels"]),
+        state=state,
+        created_at=utc(issue["created_at"]),
+        updated_at=max(utc(row["updated_at"]) for row in (issue, *said)),
+        content_sha256=hashlib.sha256(text.encode()).hexdigest(),
+        comments_omitted=omitted,
+        # The most restrictive classification of the observation, the issue and its comments.
+        is_private=int(
+            private or int(issue["is_private"]) or any(int(c["is_private"]) for c in comments)
+        ),
+        visibility_checked_at=observed.replace(microsecond=0),
+        deleted=int(gone),
     )

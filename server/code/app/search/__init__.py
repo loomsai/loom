@@ -12,7 +12,8 @@ Pipeline:
   3. Calibrated abstention via the shared retrieval_calibration module —
      "no strong match, use grep" beats a plausible wrong snippet.
   4. Personalization strictly as a tie-break (<5% relative score gap),
-     never crossing risk bands, always logged in score_explanation.
+     never crossing risk bands, always logged in score_explanation. It runs
+     before a reranker and stands only for the units the reranker did not order.
   5. Token budgeting: whole units only; overflow units return elided
      (signature + pointer).
 
@@ -31,7 +32,7 @@ Modules, each importing only from those listed before it:
 - `gather`: route 2's legs, run beside each other under the budget.
 - `fusion`: RRF or comparable-score fusion, and leg provenance.
 - `calibrate`: calibration and abstention on the raw fusion.
-- `rerank`: the optional rerank pass.
+- `rerank`: the optional rerank pass, and the cause sentence after a confident pick.
 - `rank`: fused rows to ranked units through every prior.
 - `track`: the track_path diagnostic.
 - `serve`: the page, the history section, the score explanation.

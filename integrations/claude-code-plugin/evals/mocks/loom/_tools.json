@@ -1,0 +1,599 @@
+{
+  "tools": [
+    {
+      "name": "loom_decision_record",
+      "description": "Record a choice between options: the outcome, why, and each rejected option as '<option>, because <why it was rejected>', with the files it is about. A team decision goes in the repository's trunk code namespace; if that write is refused, in this session's namespace.",
+      "inputSchema": {
+        "properties": {
+          "namespace": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "category": {
+            "maxLength": 120,
+            "minLength": 1,
+            "type": "string"
+          },
+          "scenario": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "reasoning": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "outcome": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "alternatives": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 10,
+            "type": "array"
+          },
+          "confidence": {
+            "default": 0.0,
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "stage": {
+            "default": "decided",
+            "enum": [
+              "decided",
+              "proposed"
+            ],
+            "type": "string"
+          },
+          "decision_maker": {
+            "maxLength": 200,
+            "type": "string"
+          },
+          "caused_by": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 20,
+            "type": "array"
+          },
+          "influenced_by": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 20,
+            "type": "array"
+          },
+          "depends_on": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 20,
+            "type": "array"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 16,
+            "type": "array"
+          },
+          "valid_at": {
+            "type": "string"
+          },
+          "files": {
+            "items": {
+              "maxLength": 1024,
+              "type": "string"
+            },
+            "maxItems": 32,
+            "type": "array"
+          },
+          "source_resource_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "category",
+          "scenario",
+          "reasoning",
+          "outcome"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "loom_memory_delete",
+      "description": "WHAT: Tombstone a memory by key (14-day recovery in the dashboard). The row is found across every agent and session in the namespace; `found: false` = no live row — `tombstoned: false` is never success. WHEN: Explicit user request — 'forget that I…', 'delete X in Loom'.",
+      "inputSchema": {
+        "properties": {
+          "namespace": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "memory_key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "memory_key"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "loom_memory_get",
+      "description": "WHAT: Fetch one memory by exact `memory_key`. WHEN: The user names a key explicitly ('what is foo_bar in Loom?', 'show me the value of user_employer'). The response shape includes `found: true/false` + `value`.",
+      "inputSchema": {
+        "properties": {
+          "namespace": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "memory_key": {
+            "type": "string"
+          },
+          "if_version": {
+            "type": [
+              "integer",
+              "string"
+            ]
+          },
+          "include_recall_breakdown": {
+            "type": "boolean"
+          },
+          "known_as_of": {
+            "type": "string",
+            "description": "Record time: answer as a read at that instant would have."
+          },
+          "as_of": {
+            "type": "string",
+            "description": "World time: answer what held on that date."
+          },
+          "fields": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 64,
+            "type": "array"
+          },
+          "follow": {
+            "type": "boolean"
+          },
+          "agent": {
+            "type": "string",
+            "description": "The agent the read is about, as a search hit's `next` names it."
+          },
+          "user_id": {
+            "type": "string",
+            "description": "The row's user, as a search hit's `next` names it."
+          },
+          "session_id": {
+            "type": "string",
+            "description": "The row's session, as a search hit's `next` names it."
+          }
+        },
+        "required": [
+          "memory_key"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "loom_memory_set",
+      "description": "Save a durable fact to Loom, which teammates and the user's other tools share.",
+      "inputSchema": {
+        "properties": {
+          "namespace": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "memory_key": {
+            "type": "string"
+          },
+          "memory_type": {
+            "default": "semantic",
+            "type": "string"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "type": "object"
+              },
+              {
+                "items": {},
+                "type": "array"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": [
+                  "integer",
+                  "string"
+                ]
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "boolean"
+              }
+            ]
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "entities": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "files": {
+            "items": {
+              "maxLength": 1024,
+              "type": "string"
+            },
+            "maxItems": 32,
+            "type": "array"
+          },
+          "confidence": {
+            "default": 1.0,
+            "type": "number"
+          },
+          "source_resource_id": {
+            "type": "string"
+          },
+          "ttl_seconds": {
+            "type": [
+              "integer",
+              "string"
+            ]
+          },
+          "clear_expiry": {
+            "type": "boolean"
+          },
+          "on_expire": {
+            "enum": [
+              "",
+              "tombstone",
+              "demote",
+              "anonymize"
+            ],
+            "type": "string"
+          },
+          "expire_reason": {
+            "maxLength": 512,
+            "type": "string"
+          },
+          "valid_at": {
+            "type": "string"
+          },
+          "valid_to": {
+            "type": "string"
+          },
+          "pinned": {
+            "description": "Keep a standing fact ('always remember X') over later conflicting writes; default false.",
+            "type": "boolean"
+          },
+          "if_match_sha256": {
+            "type": "string"
+          },
+          "sensitivity": {
+            "enum": [
+              "",
+              "low",
+              "medium",
+              "high"
+            ],
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "proposed": {
+            "type": "boolean"
+          },
+          "citations": {
+            "description": "With `proposed`, up to 10 quotes the proposal rests on, each a document reference and the quoted words; default none.",
+            "items": {
+              "$ref": "#/$defs/Citation"
+            },
+            "maxItems": 10,
+            "type": "array"
+          }
+        },
+        "required": [
+          "memory_key",
+          "value"
+        ],
+        "type": "object",
+        "$defs": {
+          "Citation": {
+            "description": "One citation to check: a reference and either the quoted words or a token.",
+            "properties": {
+              "ref": {
+                "$ref": "#/$defs/CitationRef",
+                "description": "The document revision the citation names."
+              },
+              "quote": {
+                "description": "The quoted words, at least 12 characters, matched exactly and on whole words at their edges",
+                "maxLength": 2000,
+                "type": "string"
+              },
+              "recheck": {
+                "description": "The `recheck` value an earlier `found` answer returned, sent back unchanged to check the same passage again without the…",
+                "type": "string"
+              }
+            },
+            "required": [
+              "ref"
+            ],
+            "type": "object"
+          },
+          "CitationRef": {
+            "description": "What a citation points at: one revision of one document.",
+            "properties": {
+              "kind": {
+                "default": "document",
+                "description": "What the citation points at; only `document` is checked, any other kind answers `unchecked`.",
+                "maxLength": 32,
+                "type": "string"
+              },
+              "namespace": {
+                "description": "The namespace that holds the document: a knowledge hit's `namespace`; empty means the request's",
+                "maxLength": 128,
+                "type": "string"
+              },
+              "key": {
+                "description": "The document's address: a knowledge hit's `source_uri`.",
+                "maxLength": 100000,
+                "minLength": 1,
+                "type": "string"
+              },
+              "version": {
+                "default": 0,
+                "description": "The revision the quote was read from: a knowledge hit's `revision`; 0 means not recorded.",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "string"
+                ]
+              },
+              "sha256": {
+                "description": "The `text_sha256` an earlier `found` answer returned for this document",
+                "type": "string"
+              }
+            },
+            "required": [
+              "key"
+            ],
+            "type": "object"
+          }
+        }
+      }
+    },
+    {
+      "name": "loom_memory_update",
+      "description": "Update a saved fact by memory_key: the operation for \"the fact changed or got more specific\".",
+      "inputSchema": {
+        "properties": {
+          "namespace": {
+            "type": "string"
+          },
+          "memory_key": {
+            "type": "string"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "type": "object"
+              },
+              {
+                "items": {},
+                "type": "array"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": [
+                  "integer",
+                  "string"
+                ]
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "run_id": {
+            "maxLength": 128,
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "concepts": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "confidence": {
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "reason": {
+            "maxLength": 500,
+            "type": "string"
+          },
+          "if_match_sha256": {
+            "type": "string"
+          },
+          "char_limit": {
+            "type": [
+              "integer",
+              "string"
+            ]
+          },
+          "revive": {
+            "type": "boolean"
+          },
+          "entities": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "memory_key"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "loom_op",
+      "description": "Run a Loom op by its dotted name: {\"op\": \"help\", \"query\": \"<words>\"} finds ops and arguments; then {\"op\": \"memory.related\", \"arguments\": {\"memory_key\": \"deploy_day\"}}. \"(via loom_op)\" routes here.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "op": {
+            "type": "string",
+            "description": "A dotted op name, or \"help\"."
+          },
+          "arguments": {
+            "type": "object",
+            "description": "The op's own arguments."
+          },
+          "query": {
+            "type": "string",
+            "description": "With op=\"help\": words matched against op names and purposes."
+          }
+        },
+        "required": [
+          "op"
+        ]
+      }
+    },
+    {
+      "name": "loom_search",
+      "description": "Unified search across the user's Loom content — memory (facts, preferences, decisions), profile, knowledge, past conversations and readable issues and pull requests — one round-trip; under a code scope, also the repository's docs and decisions.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "phrase": {
+            "type": "string",
+            "description": "Exact phrase past-session turns must hold (an error string, a flag)."
+          },
+          "top_k": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "default": 5,
+            "minimum": 1,
+            "maximum": 100
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Filter memory and knowledge by ANY supplied tag; profile, conversations and tracker search ignore tags."
+          },
+          "recipe": {
+            "type": "string",
+            "enum": [
+              "",
+              "fast",
+              "balanced",
+              "quality",
+              "verbatim",
+              "code",
+              "temporal",
+              "graph"
+            ],
+            "description": "Retrieval profile."
+          },
+          "page": {
+            "type": "string",
+            "description": "`memory.next_page` of a previous response."
+          },
+          "explain": {
+            "type": "boolean",
+            "description": "A `why:` note per memory hit: its ranking terms and provenance."
+          },
+          "live": {
+            "type": "boolean",
+            "description": "Search the asker's connected sources without storing results."
+          },
+          "reviewed_only": {
+            "type": "boolean",
+            "description": "Only memory another person verified."
+          },
+          "include_scoped": {
+            "type": "boolean",
+            "description": "Also memories kept for one session, branch or person; true when the user means this task, session or branch."
+          },
+          "known_as_of": {
+            "type": "string",
+            "description": "ISO time: answer from what was recorded by then."
+          },
+          "as_of": {
+            "type": "string",
+            "description": "ISO date: answer about what held on that date."
+          },
+          "bodies": {
+            "type": "string",
+            "enum": [
+              "full",
+              "excerpt",
+              "none",
+              "unit"
+            ],
+            "default": "excerpt",
+            "description": "Memory: excerpt (200 chars), full (1,200 chars; a summary its head), unit (whole values within 4,000 tokens)"
+          }
+        },
+        "required": [
+          "query"
+        ]
+      }
+    }
+  ]
+}

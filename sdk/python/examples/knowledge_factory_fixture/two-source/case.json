@@ -1,0 +1,93 @@
+{
+  "collections": [
+    {
+      "name": "metrics-glossary",
+      "documents": [
+        {
+          "id": "active-account-definition",
+          "source_uri": "urn:loom:example:kf:two-source:metrics-glossary",
+          "title": "Metrics glossary",
+          "file": "metrics-glossary.md"
+        }
+      ]
+    },
+    {
+      "name": "reporting-procedures",
+      "documents": [
+        {
+          "id": "weekly-report-rule",
+          "source_uri": "urn:loom:example:kf:two-source:reporting-procedures",
+          "title": "Reporting procedures",
+          "file": "reporting-procedures.md"
+        }
+      ]
+    },
+    {
+      "name": "hr-private",
+      "documents": [
+        {
+          "id": "staffing-note",
+          "source_uri": "urn:loom:example:kf:two-source:hr-private",
+          "title": "Staffing note",
+          "file": "hr-private.md"
+        }
+      ]
+    }
+  ],
+  "questions": [
+    {
+      "id": "weekly-report",
+      "text": "How does the weekly account report define an active account, and to which accounts does the definition apply?",
+      "audience": ["metrics-glossary", "reporting-procedures"],
+      "parts": [
+        {
+          "part": "definition",
+          "requires": {
+            "collection": "metrics-glossary",
+            "document": "active-account-definition",
+            "quote": "An active account is an account that signed in at least once in the reporting week."
+          }
+        },
+        {
+          "part": "threshold",
+          "requires": {
+            "collection": "reporting-procedures",
+            "document": "weekly-report-rule",
+            "quote": "Apply the active account definition only to accounts that are at least 30 days old."
+          }
+        }
+      ]
+    },
+    {
+      "id": "weekly-report-wider",
+      "text": "How does the weekly account report define an active account, to which accounts does the definition apply, and who prepares the report?",
+      "audience": ["metrics-glossary", "reporting-procedures", "hr-private"],
+      "parts": [
+        {
+          "part": "definition",
+          "requires": {
+            "collection": "metrics-glossary",
+            "document": "active-account-definition",
+            "quote": "An active account is an account that signed in at least once in the reporting week."
+          }
+        },
+        {
+          "part": "threshold",
+          "requires": {
+            "collection": "reporting-procedures",
+            "document": "weekly-report-rule",
+            "quote": "Apply the active account definition only to accounts that are at least 30 days old."
+          }
+        },
+        {
+          "part": "staffing",
+          "requires": {
+            "collection": "hr-private",
+            "document": "staffing-note",
+            "quote": "Two analysts prepare the weekly account report."
+          }
+        }
+      ]
+    }
+  ]
+}

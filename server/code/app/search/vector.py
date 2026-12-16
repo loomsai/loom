@@ -13,6 +13,7 @@ from server.code.app.spans import code_span, span_attrs
 from server.code.domain.search_scope import SearchScope
 from server.code.store.index import CodeRepo
 from server.llm import customer
+from server.observability import degradations
 from server.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -163,6 +164,8 @@ async def _vector_leg_rows(
             raise
         except Exception as e:  # noqa: BLE001 — lexical-only degrade
             logger.warning("code.search vector leg failed: %s", e)
+            # An embedder failure is already counted by the embedder's client.
+            degradations.partial("code_index", "vector_leg_dropped", e)
             work["vector_leg_failed"] = 1
         span_attrs(sp, results=len(rows))
     return rows, qvec

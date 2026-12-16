@@ -1,0 +1,10 @@
+{
+  "session_id": "0b9d3c1e-cc01",
+  "transcript_path": "{cwd}/transcript.jsonl",
+  "cwd": "{cwd}",
+  "permission_mode": "default",
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Grep",
+  "tool_input": { "pattern": "f1", "path": "src/a.cpp", "-n": true },
+  "tool_use_id": "toolu_02grep"
+}

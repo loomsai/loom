@@ -159,7 +159,7 @@ def _input(call: dict[str, Any]) -> Any:
         "mode": call["m"],
         "path_prefix": call["path_prefix"] or "",
     }
-    for k in ("regex", "case_sensitive", "limit", "neighbours"):
+    for k in ("regex", "case_sensitive", "limit", "neighbours", "include_body", "lead"):
         if k in args and args[k] is not None:
             kw[k] = args[k]
     return CodeGrepInput(**kw)
@@ -266,6 +266,10 @@ def main() -> None:
     quiet_writes()
     if args.cold:
         cold_reads()
+
+    # the server's boot import: a call that imports the registry itself (the `lead`
+    # legs' policy gate) would time the import
+    import server.operations.registry  # noqa: F401
 
     async def go() -> list[dict[str, Any]]:
         from server.code.app.index.repo_registry import read_registry_or_exit

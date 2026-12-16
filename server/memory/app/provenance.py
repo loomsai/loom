@@ -6,7 +6,12 @@ are server.memory.domain.provenance."""
 from __future__ import annotations
 
 from server.memory.domain import trust
-from server.memory.domain.provenance import pipeline_actor_var
+from server.memory.domain.provenance import (
+    pipeline_actor_var,
+    pipeline_capture_origin_var,
+    pipeline_session_owner_var,
+)
+from server.settings import settings
 
 
 def writer_actor(fallback: str = "") -> str:
@@ -23,3 +28,99 @@ def writer_actor(fallback: str = "") -> str:
     if not subject:
         return pipeline_actor_var.get() or fallback or ""
     return trust.actor_for(subject, is_service_account=bool(auth.is_service_account))
+
+
+def others_writer(actor: str) -> str:
+    """The writer a line names for a served row the caller did not write: `actor`, or
+    "unknown" when the row records none, on a server with sign-in. "" for the caller's
+    own row, and on every server without sign-in, where every row is the one user's and
+    a direct write records no actor."""
+    if not settings.auth_actually_required():
+        return ""
+    mine = writer_actor()
+    return "" if mine and actor == mine else (actor or "unknown")
+
+
+def session_owner() -> str:
+    """Whom a raw turn (a conversation row, its embedding, an evidence row) belongs to, as
+    `kind:subject`: the person behind the credential (`person_behind`: a sign-in, a personal
+    token, a root user token) as `human:<subject>`; otherwise `writer_actor()`, the token's
+    own actor. With no auth bound (a deferred replay), the owner the enclosing pipeline
+    stage carries, else `writer_actor()`. Reads no table, so it cannot fail."""
+    from server.auth.context import current_auth
+    from server.auth.own_namespace import person_behind
+
+    auth = current_auth()
+    if auth is None:
+        return pipeline_session_owner_var.get() or writer_actor()
+    person = person_behind(auth)
+    return trust.actor_for(person, is_service_account=False) if person else writer_actor()
+
+
+def capture_origin() -> str:
+    """The integration origin bound to the verified token, else the one the enclosing
+    pipeline acts for (`pipeline_actor`); request fields never set it."""
+    from server.auth.context import current_auth
+
+    auth = current_auth()
+    if auth is None:
+        return pipeline_capture_origin_var.get()
+    # `verify_token` refuses a token whose claim names no known integration.
+    return str(getattr(auth, "capture_origin", "") or "")
+
+
+def revision_capture_origin(existing_sha256: str, new_sha256: str) -> str | None:
+    """The writer's verified origin for a changed value; None for an unchanged one, which
+    keeps the row's own (`rows.build_revision_row`)."""
+    return capture_origin() if existing_sha256 != new_sha256 else None
+
+
+def acting_actor() -> str:
+    """`writer_actor()`, else who acts for the single user of a server only this machine
+    reaches (`server.auth.single_user`): the person, `human:you`, on the user's own call
+    over HTTP from this machine (`deciding_actor`); the user's agent, `process:you`, on
+    any other call, as a token that stands for no person writes as `process:<subject>`.
+    The name a correction, a copy, a copy rule's proposals and a knowledge document's
+    rows (`server.knowledge.app.document_rules.review_actor`) are recorded under. Other
+    row stamps keep `writer_actor`."""
+    from server.auth.single_user import single_user_subject
+
+    actor = deciding_actor()
+    if actor:
+        return actor
+    you = single_user_subject()
+    return trust.actor_for(you, is_service_account=True) if you else ""
+
+
+def deciding_actor() -> str:
+    """`writer_actor()`, else the single user deciding from the HTTP op transport of a
+    server only this machine reaches (`human:you`,
+    `server.auth.single_user.single_user_person`): the name a decision on content (a
+    skill's publish, reject or archive, a proposal's or a candidate's decision) is
+    recorded under. A call without a token over MCP or from another host is no person,
+    and its decision names no one, as before."""
+    from server.auth.single_user import single_user_person
+
+    actor = writer_actor()
+    if actor:
+        return actor
+    you = single_user_person()
+    return trust.actor_for(you, is_service_account=False) if you else ""
+
+
+def label_actor() -> str:
+    """The principal an agent's usage label (`used`, `evidence`, `harm`) is stamped
+    with: the token's actor, '-' with no auth. Never '', which marks the server's own
+    usage events, so a caller's retraction never reaches them. Case-folded
+    (`trust.fold_principal`): a subject is one principal in any case, so
+    `run.retract_credit` and a user erasure match the spellings, folded the same way,
+    exactly and through the `actor` index."""
+    return trust.fold_principal(writer_actor() or "-")
+
+
+def setter_actor() -> str:
+    """The principal a setting records as its setter (a repository's automatic-anchor
+    switches): `writer_actor()`, case-folded as `label_actor` is, so a user erasure finds
+    it exactly among the user's folded spellings
+    (`server.erasure.store.predicates.label_actors`)."""
+    return trust.fold_principal(writer_actor())

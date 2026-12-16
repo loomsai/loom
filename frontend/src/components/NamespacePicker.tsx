@@ -2,59 +2,29 @@ import { Suspense, forwardRef, lazy, useEffect, useRef, useState, type Component
 import { Badge } from "@clickhouse/click-ui/Badge";
 import { Icon } from "@clickhouse/click-ui/Icon";
 import { Popover } from "@clickhouse/click-ui/Popover";
-import { markNamespaceSeen, setSavedNamespace, isAuthDisabled } from "../api";
+import { markNamespaceSeen } from "../api";
+import type { PickerDialogOpen } from "./NamespacePickerList";
 import { invalidateShared } from "../lib/sharedReads";
-import { useStore } from "../lib/state";
+import { savePick, useStore } from "../lib/state";
 import { WILDCARD_NAMESPACE } from "../lib/namespace";
 import { Loading } from "./ui";
 import { PopoverTrigger } from "./ui/Menu";
-import { TextClamp, useClamped } from "./ui/TextClamp";
+import { useClamped } from "./ui/useClamped";
 import { Tip } from "./ui/Tooltip";
-// The create dialog loads when first opened.
-const CreateNamespaceDialog = lazy(() =>
-  import("../flows/CreateNamespaceDialog").then((m) => ({ default: m.CreateNamespaceDialog })),
-);
 // The open panel (search, list, footer) is drawn only once the picker opens: its code loads
 // on idle after first paint, or at that first open.
 const loadList = () => import("./NamespacePickerList");
 const NamespacePickerList = lazy(() => loadList().then((m) => ({ default: m.NamespacePickerList })));
+// The footer's dialogs live in the panel's module, so the shell carries none of their code.
+const PickerDialog = lazy(() => loadList().then((m) => ({ default: m.PickerDialog })));
 
 /**
  * Namespace picker — searchable, sectioned, click-to-open. A flat hover-dropdown works for
  * ~3 namespaces and is unusable past ~20: the open panel (`NamespacePickerList`) sections
- * and groups them.
+ * and groups them. With auth off it lists the single user's namespaces the same way, and a
+ * pick stays in this browser (`setSavedNamespace`).
  */
 export function NamespacePicker() {
-  const identity = useStore((s) => s.identity);
-
-  // Auth-disabled mode serves exactly one namespace (LOOM_DEFAULT_NAMESPACE):
-  // there is nothing to switch to (list_mine has no grants/JWT to build a
-  // list from), and a pick would persist server-side to `loom.user_state` —
-  // which would silently retarget MCP/SDK writes while the dashboard snapped back to the
-  // default. Render the namespace as static context. The menu is its own component so
-  // every hook in it runs unconditionally.
-  if (isAuthDisabled()) {
-    return <StaticNamespace name={identity?.namespace ?? "local"} />;
-  }
-  return <NamespacePickerMenu />;
-}
-
-// The word is shown from xl: narrower, the header search and the picker share the row and
-// the word would leave the name no width. Below xl it is screen-reader text on the static
-// label; the picker's trigger is named by its aria-label and hides this span.
-const NS_LABEL = "sr-only xl:not-sr-only text-text-muted";
-
-/** The one namespace, not a control. A cut name is focusable, whole in a tooltip. */
-function StaticNamespace({ name }: { name: string }) {
-  return (
-    <div className="inline-flex items-center gap-1.5 max-w-full min-w-0 h-8 px-3 text-sm text-text">
-      <span className={NS_LABEL}>Namespace</span>
-      <TextClamp text={name} reach="tooltip" className="font-medium" />
-    </div>
-  );
-}
-
-function NamespacePickerMenu() {
   const whoami = useStore((s) => s.whoami);
   const identity = useStore((s) => s.identity);
   const setIdentity = useStore((s) => s.setIdentity);
@@ -62,7 +32,7 @@ function NamespacePickerMenu() {
   const openNamespacePicker = useStore((s) => s.openNamespacePicker);
   const stored = useStore((s) => s.myNamespaces);
   const [open, setOpen] = useState(false);
-  const [createOpen, setCreateOpen] = useState(false);
+  const [dialog, setDialog] = useState<PickerDialogOpen | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
 
@@ -96,18 +66,29 @@ function NamespacePickerMenu() {
 
   const onPick = (ns: string) => {
     if (!identity) return;
-    // A just-shared namespace is badged New until it is picked here once. Read the store
-    // now, not this render's copy, so a list read that landed since is kept.
+    // Picking a namespace takes it up: one not in the caller's sessions is badged until it
+    // is picked here once. A namespace a token inherits is its creator's to take up, so a
+    // pick marks nothing for it. Read the store now, not this render's copy, so a list
+    // read that landed since is kept.
     const { myNamespaces, setMyNamespaces } = useStore.getState();
-    if (myNamespaces?.find((r) => r.namespace === ns)?.is_new) {
-      setMyNamespaces(myNamespaces.map((r) => (r.namespace === ns ? { ...r, is_new: false } : r)));
+    const picked = myNamespaces?.find((r) => r.namespace === ns);
+    const takesUp = picked?.in_sessions === false && !picked.inherited;
+    if (myNamespaces && picked && (picked.is_new || takesUp)) {
+      const taken = { ...picked, is_new: false, ...(takesUp ? { in_sessions: true } : {}) };
+      setMyNamespaces(myNamespaces.map((r) => (r === picked ? taken : r)));
       markNamespaceSeen(identity.org, ns)
         .then(() => invalidateShared("mine:"))
-        // The badge is a convenience: after a failed mark it comes back on the next list read.
-        .catch(() => {});
+        // A visit that was not recorded took nothing up: the row this pick wrote says what it
+        // said before. A row written since holds a newer answer and stays.
+        .catch(() => {
+          const now = useStore.getState();
+          if (now.myNamespaces?.includes(taken)) {
+            now.setMyNamespaces(now.myNamespaces.map((r) => (r === taken ? picked : r)));
+          }
+        });
     }
     setIdentity({ ...identity, namespace: ns });
-    setSavedNamespace(ns);
+    savePick(ns);
     setOpen(false);
   };
 
@@ -129,7 +110,8 @@ function NamespacePickerMenu() {
           e.preventDefault();
           triggerRef.current?.focus();
         }}
-        className="w-[360px] max-w-[calc(100vw-16px)] max-h-[480px] flex flex-col gap-2"
+        // 512 px: the list keeps its room beside the footer's five rows.
+        className="w-[360px] max-w-[calc(100vw-16px)] max-h-[512px] flex flex-col gap-2"
       >
         <Suspense fallback={<Loading label="Loading namespaces" />}>
           <NamespacePickerList
@@ -139,30 +121,27 @@ function NamespacePickerMenu() {
             onClose={() => setOpen(false)}
             onCreate={() => {
               setOpen(false);
-              setCreateOpen(true);
+              setDialog({ create: true });
+            }}
+            onInvite={(ns, kind) => {
+              setOpen(false);
+              setDialog({ invite: ns, kind });
             }}
           />
         </Suspense>
       </Popover.Content>
-      {createOpen && (
+      {dialog && (
         <Suspense fallback={null}>
-          <CreateNamespaceDialog
-            open={createOpen}
-            onOpenChange={setCreateOpen}
-            onCreated={(ns) => {
-              // Switch to the just-created namespace; the next open reads list_mine afresh,
-              // with the new admin grant.
-              if (!identity) return;
-              setIdentity({ ...identity, namespace: ns });
-              setSavedNamespace(ns);
-              invalidateShared("mine:");
-            }}
-          />
+          <PickerDialog dialog={dialog} onClose={() => setDialog(null)} triggerRef={triggerRef} />
         </Suspense>
       )}
     </Popover>
   );
 }
+
+// The word is shown from xl: narrower, the header search and the picker share the row and
+// the word would leave the name no width. The trigger is named by its aria-label and hides it.
+const NS_LABEL = "sr-only xl:not-sr-only text-text-muted";
 
 /** The picker's button. A cut name is whole in a tooltip on hover and focus, shut while the
  *  panel is open. Inside the popover's trigger, so the popover's `data-state` wins. */
@@ -173,28 +152,30 @@ const NamespaceTrigger = forwardRef<
   const [nameEl, setNameEl] = useState<HTMLElement | null>(null);
   const cut = useClamped(nameEl, name);
   return (
-    <Tip content={name} disabled={!cut || panelOpen}>
+    // The tooltip only repeats the name the label already says.
+    <Tip content={name} disabled={!cut || panelOpen} describes={false}>
       <button
         ref={ref}
         type="button"
-        className="inline-flex items-center gap-1.5 max-w-full min-w-0 h-8 px-2 sm:px-3 rounded-sm hover:bg-surface-2 transition-colors text-sm text-text"
+        className="workspace-namespace inline-flex items-center gap-1.5 max-w-full min-w-0 h-8 px-2 sm:px-3 rounded-sm hover:bg-surface-2 transition-colors text-sm text-text"
         aria-label={`Namespace: ${name}${isCode ? ", repository" : ""}`}
         {...rest}
-        // The tooltip only repeats the name the label already says.
-        aria-describedby={undefined}
       >
         {isCode ? (
           <Icon name="code" size="sm" aria-hidden="true" />
         ) : (
-          <span className={NS_LABEL} aria-hidden="true">
-            Namespace
-          </span>
+          <>
+            <Icon name="cards" size="sm" aria-hidden="true" className="shrink-0 max-[359px]:hidden xl:hidden" />
+            <span className={NS_LABEL} aria-hidden="true">
+              Namespace
+            </span>
+          </>
         )}
         <span ref={setNameEl} className="font-medium truncate">
           {name}
         </span>
         {isCode && <Badge text="code" state="neutral" size="sm" aria-hidden="true" />}
-        <Icon name="chevron-down" size="xs" aria-hidden="true" />
+        <Icon name="chevron-down" size="xs" aria-hidden="true" className="shrink-0" />
       </button>
     </Tip>
   );

@@ -8,9 +8,13 @@ This is the fleet tier for the served response: the shape of the query-embedding
 applied one level up.
 
   key      sha256 over every request field that shapes the result plus the
-           embedding model and the effective reranker — never over fields
-           that are attribution only (agent, consumer). `user_id` enters
-           only through the recent-directory prior it selects.
+           embedding model, the effective reranker and the thresholds the search
+           applies (`resolve_code_thresholds`: a `code.calibrate`, or a sibling
+           branch's, moves them, and the explanation, the abstain verdict and
+           the confidence the memo replays were computed with them), named at the
+           precision the verdict compares them — never over fields that are
+           attribution only (agent, consumer). `user_id` enters only through the
+           recent-directory prior it selects.
   get      one point read under the identity prefix, bounded by the
            read-side TTL; fail-open to a computed search.
   put      fire-and-forget async insert after a computed search; a lost
@@ -52,6 +56,8 @@ _TASKS = TaskSet()
 # (agent, consumer) or identity (org, namespace: part of the table key).
 _SHAPING_FIELDS = (
     "query",
+    # the text the definition leg reads: its line breaks are part of what it says
+    "report",
     "top_k",
     "path_prefix",
     "min_fan_in",
@@ -110,6 +116,7 @@ def key_for(
     rerank: str,
     token_budget: int,
     recent_dirs: list[str],
+    thresholds: tuple[float, float, float],
 ) -> str:
     parts: dict[str, Any] = {f: getattr(inp, f, None) for f in _SHAPING_FIELDS}
     parts["query"] = " ".join(str(parts["query"]).split())
@@ -126,6 +133,12 @@ def key_for(
         rerank=rerank,
         token_budget=int(token_budget),
         recent_dirs=sorted(recent_dirs),
+        # The threshold as the verdict compares it: `finalize_abstain` switches on
+        # `top_similarity < abstain_threshold`, so two values inside the fourth decimal
+        # are two verdicts for a top hit between them, and a memo computed under one must
+        # not replay under the other. `float` normalises a Decimal or a numpy scalar to
+        # the double its comparison used; json writes a float's repr, which round-trips.
+        thresholds=[float(t) for t in thresholds],
     )
     return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()
 

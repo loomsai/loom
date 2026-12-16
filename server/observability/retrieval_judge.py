@@ -37,6 +37,7 @@ from typing import Any
 
 from server.core.llm_free import reads_llm_free
 from server.llm import customer
+from server.observability import capture_consent
 from server.observability.worker_queue import LoopBoundQueue
 from server.settings import settings
 from server.settings.budgets import llm_max_tokens
@@ -154,12 +155,7 @@ async def _review_payload(
     Fails closed with the consent module, so an unresolvable namespace stamps
     nothing rather than defaulting to disclosure.
     """
-    try:
-        from server.observability.capture_consent import resolve
-
-        level = await resolve(org, namespace)
-    except Exception:  # noqa: BLE001 — fail CLOSED: no consent answer means no review payload
-        return {}
+    level = await capture_consent.resolve_or_off(org, namespace)
     if level == "off":
         return {}
     out: dict[str, Any] = {"review_query": query[:_REVIEW_QUERY_CHARS]}
@@ -350,12 +346,7 @@ async def _judge_one(item: dict[str, Any]) -> None:
     # judged namespace's consent. With no explicit level `set_identity` falls back
     # to the operator default, which would override a namespace's opt-out. Fails
     # closed like the transports: unresolvable consent captures nothing.
-    try:
-        from server.observability import capture_consent as _consent
-
-        capture_level = await _consent.resolve(item["org"], item["namespace"])
-    except Exception:  # noqa: BLE001 — fail closed, not open
-        capture_level = "off"
+    capture_level = await capture_consent.resolve_or_off(item["org"], item["namespace"])
     set_identity(
         org=item["org"],
         namespace=item["namespace"],
@@ -407,7 +398,6 @@ async def _judge_one(item: dict[str, Any]) -> None:
         _m.record_judged_relevance(
             relevance=relevance,
             verdict=verdict,
-            namespace=item["namespace"],
             scheme=JUDGE_SCHEME,
         )
     except Exception:  # noqa: BLE001 — the metric is additive to the score

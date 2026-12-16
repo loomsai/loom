@@ -3,12 +3,17 @@ server.memory.api.models_<group> modules."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import secrets
+import string
 from datetime import UTC, datetime
 from typing import Any
 
+from server.core import usage_counters, write_deadline
 from server.core.datetimes import naive_utc_now
+from server.core.errors import RequestDeadlineError, ValidationError
 from server.core.naming import named
 from server.embedding.documents import document_vectors
 from server.identity.app.request_scope import request_scope
@@ -37,11 +42,14 @@ from server.memory.api.models_temporal import (
     MemoryOutcomeRunInput,
     MemoryOutcomeRunOutput,
 )
+from server.memory.app.provenance import label_actor
 from server.memory.domain.lock import refuses_retirement
-from server.memory.store import categories
+from server.memory.store import ReindexPosition, categories
 from server.memory.store.lifecycle import reject_by_identity
 from server.memory.store.pg_memory import AdmissionContendedError
 from server.memory.store.rows import identity_key
+from server.memory.store.usage import rejection_count
+from server.observability.run_context import current_ledger_run, ledger_run_for
 
 log = logging.getLogger(__name__)
 
@@ -74,7 +82,7 @@ async def handle_memory_outcome(input: MemoryOutcomeInput) -> MemoryOutcomeOutpu
             org=input.org,
             namespace=input.namespace,
             agent=input.agent or "*",
-            user_id=input.user_id or "-",
+            user_id=input.user_id,
             session_id="-",
         )
         row = await memory_repo.get_by_key(
@@ -85,6 +93,9 @@ async def handle_memory_outcome(input: MemoryOutcomeInput) -> MemoryOutcomeOutpu
     if row is None:
         return MemoryOutcomeOutput(recorded=False, evidence_count_after=0)
     memory_id = str(row.memory_id)
+    # The label belongs to the run the transport bound this request to, if any, and to
+    # the caller's principal: `run.retract_credit` cancels it by either.
+    run_id, actor = current_ledger_run(), label_actor()
 
     if input.outcome in ("positive", "used"):
         try:
@@ -96,6 +107,8 @@ async def handle_memory_outcome(input: MemoryOutcomeInput) -> MemoryOutcomeOutpu
                 # positive outcome (promote gate + reinforcement).
                 event_type="evidence" if input.outcome == "positive" else "used",
                 event_count=int(input.weight),
+                run_id=run_id,
+                actor=actor,
                 ch=ch,
             )
         except Exception:  # noqa: BLE001 — a failed usage write reports recorded=False
@@ -117,6 +130,8 @@ async def handle_memory_outcome(input: MemoryOutcomeInput) -> MemoryOutcomeOutpu
                 namespace=input.namespace,
                 event_type="harm",
                 event_count=int(input.weight),
+                run_id=run_id,
+                actor=actor,
                 ch=ch,
             )
         except Exception as e:  # noqa: BLE001 — best effort, the audit row stands
@@ -140,15 +155,10 @@ async def handle_memory_outcome(input: MemoryOutcomeInput) -> MemoryOutcomeOutpu
                 ],
                 settings={"async_insert": 0, "wait_for_async_insert": 1},
             )
-            cnt = await ch.query_one(
-                "SELECT sum(event_count) AS n FROM loom.memory_usage_events "
-                "WHERE org = {org:String} AND namespace = {ns:String} "
-                "AND memory_id = {mid:String} AND event_type = 'rejection'",
-                params={"org": input.org, "ns": input.namespace, "mid": memory_id},
-            )
+            rejections = await rejection_count(input.org, input.namespace, memory_id, ch=ch)
             # A locked memory, or a definition's namespace-wide row, is not quarantined; the
             # reject skips every copy that is either.
-            if int((cnt or {}).get("n") or 0) >= threshold and not refuses_retirement(row):
+            if rejections >= threshold and not refuses_retirement(row):
                 # The row resolved above, as the authority holds it.
                 try:
                     rejected = await reject_by_identity(
@@ -157,7 +167,7 @@ async def handle_memory_outcome(input: MemoryOutcomeInput) -> MemoryOutcomeOutpu
                         row.agent,
                         row.user_id,
                         row.memory_key,
-                        f"auto-quarantine: {int((cnt or {}).get('n') or 0)} negative outcomes",
+                        f"auto-quarantine: {rejections} negative outcomes",
                         skip=refuses_retirement,
                         ch=ch,
                     )
@@ -169,26 +179,15 @@ async def handle_memory_outcome(input: MemoryOutcomeInput) -> MemoryOutcomeOutpu
                     # next negative outcome over the threshold quarantines the key.
                     log.warning("memory.outcome: quarantine of %s contended, left", memory_id)
 
-    usage = await ch.query_one(
-        """
-        SELECT sum(evidence_count) AS evidence_count
-        FROM loom.memory_usage_totals
-        WHERE org = {org:String} AND namespace = {ns:String}
-          AND memory_id = {mid:String}
-        """,
-        params={
-            "org": input.org,
-            "ns": input.namespace,
-            "mid": memory_id,
-        },
-    )
-    evidence_count = int((usage or {}).get("evidence_count") or 0)
+    # The evidence count memory.get serves: the row's raised to its usage totals.
+    totals = await memory_repo.usage_totals_by_id(input.org, input.namespace, [memory_id], ch=ch)
+    raised = usage_counters.raised({"evidence_count": row.evidence_count}, totals.get(memory_id))
     from server.memory.app.recall_credit import note_closer_from_request
 
     note_closer_from_request(input.org)  # this consumer closes loops
     return MemoryOutcomeOutput(
         recorded=True,
-        evidence_count_after=evidence_count,
+        evidence_count_after=raised["evidence_count"],
         quarantined=quarantined,
     )
 
@@ -196,10 +195,18 @@ async def handle_memory_outcome(input: MemoryOutcomeInput) -> MemoryOutcomeOutpu
 async def handle_memory_reject(
     input: MemoryRejectInput,
 ) -> MemoryRejectOutput:
-    """Mark a memory's live rows 'rejected' (`reject_by_identity`)."""
+    """Mark a memory's live rows 'rejected' (`reject_by_identity`). The decision
+    extractor's rows are refused before any write: decision.review marks a mined decision
+    wrong, with a record of who marked it and the quote refused with it."""
 
     from server.core.ch import get_client
+    from server.memory.domain.lineage import EXTRACTOR_AGENT
+    from server.memory.domain.review_copy import ERROR_COPY
+    from server.memory.domain.review_state import USE_DECISION_REVIEW
 
+    if (input.agent, input.user_id) == (EXTRACTOR_AGENT, "-"):
+        reason = USE_DECISION_REVIEW
+        raise ValidationError(ERROR_COPY[reason], reason=reason, field="agent")
     await reject_by_identity(
         input.org,
         input.namespace,
@@ -321,9 +328,134 @@ async def _recheck_reindexed_heads(
         await memory_repo.retire_copies_under_unembedded_heads(out, ch=ch)
 
 
+# What the identity in a reindex cursor is sealed for.
+_REINDEX_POSITION = "memory.reindex position"
+
+# The keys of a reindex page's row that are not copied into its embedding row as read: the
+# version read and the page position (`created_at_s`) are not columns, and the excerpt, hash
+# and attestation are recomputed from the stored value, as memory.set computes them.
+_REINDEX_KEYS_NOT_COPIED = frozenset(
+    {"memory_version", "created_at_s", "content_excerpt", "content_sha256", "verified"}
+)
+
+
+def _reindex_cursor(p: ReindexPosition, scope: tuple[str, ...]) -> str:
+    """The bound cursor of a reindex position, its identity sealed: a cursor names no
+    key or user."""
+    from server.core.cursors import encode_bound_cursor
+    from server.core.secrets_at_rest import seal
+
+    at = datetime.fromtimestamp(p.at, UTC)
+    identity = json.dumps([p.agent, p.user, p.session, p.key])
+    return encode_bound_cursor(scope, at, seal(_REINDEX_POSITION, identity))
+
+
+def _reindex_position(cursor: str, scope: tuple[str, ...]) -> ReindexPosition:
+    """The position a reindex cursor names; one this op did not issue for the org and
+    namespace is the caller's error (422)."""
+    from server.core.cursors import decode_bound_cursor, not_issued
+    from server.core.secrets_at_rest import open_sealed
+
+    at, extra = decode_bound_cursor(cursor, scope)
+    try:
+        agent, user, session, key = (
+            str(v) for v in json.loads(open_sealed(_REINDEX_POSITION, extra) or "")
+        )
+    except (ValueError, TypeError):
+        raise not_issued() from None
+    return ReindexPosition(int(at.timestamp()), agent, user, session, key)
+
+
+def _refused_text(e: Exception) -> str:
+    """Why `e` may be about one text, for the log, or "" when it is every row's: too long
+    for the model by the embedder's own count (its class), or the provider's status for a
+    400, 413 or 422 whose body does not name the key, or for any 403 (a proxy in front of
+    the provider can answer one text's content 403; the probe in `_page_vectors` tells an
+    account refused everything apart). Anything else (a refused key, a hold, an outage, a
+    malformed answer, missing credentials) is every row's."""
+    from server.clients._http_errors import refused_key
+    from server.embedding._provider import EmbedderInputTooLarge
+
+    if isinstance(e, EmbedderInputTooLarge):
+        return type(e).__name__
+    status = getattr(getattr(e, "response", None), "status_code", None)
+    return str(status) if status in (400, 403, 413, 422) and not refused_key(e) else ""
+
+
+async def _page_vectors(
+    embedder: Any, texts: list[tuple[str, str, str]]
+) -> list[tuple[list[float], list[float]] | None]:
+    """Each row's (vector, key-axis vector) of a reindex page, from its `_reindex_texts`:
+    one batch of the value texts, then the key texts that exist (memory.set embeds both),
+    strictly paired back. A batch refused for one of its texts (`_refused_text`) is split
+    in halves until each refused text is alone, so k refused texts cost about 2k·log2(n)
+    calls and only their rows are left out (None), all of them if need be: a memory the
+    embedding worker marked failed may be refused again, and the walk goes on past it.
+    The first refusal from the provider embeds a random lowercase word first, which no
+    cache answers and no content filter takes for a credential or a number: a provider that
+    refuses it too refuses every request (an unknown model, a parameter it does not take,
+    an account without access), and that fails the call.
+    Any other failure fails the call too, so the caller runs the same cursor again
+    instead of walking past rows nothing embedded.
+    The embedding stops `HANDOFF_BEFORE_DEADLINE_S` before the request's write deadline,
+    as an erasure's steps do, so the page's writes still start in time: the answer is then
+    the rows decided by that point, the first ones of the page, in order. With that much
+    left or less it does not start, and the answer is empty."""
+    from server.embedding._provider import EmbedderInputTooLarge
+
+    out: list[tuple[list[float], list[float]] | None] = []
+    probed = False
+    reason = ""
+
+    async def vectors(part: list[tuple[str, str, str]]) -> None:
+        nonlocal probed, reason
+        keyed = [i for i, (_e, _t, key) in enumerate(part) if key]
+        try:
+            got = await document_vectors(
+                embedder, [t for _e, t, _k in part] + [part[i][2] for i in keyed]
+            )
+        except Exception as e:  # only a refused text is split out; anything else fails the call
+            if not (why := _refused_text(e)):
+                raise
+            reason = reason or why
+            if not probed and not isinstance(e, EmbedderInputTooLarge):
+                probed = True
+                word = "".join(secrets.choice(string.ascii_lowercase) for _ in range(8))
+                await document_vectors(embedder, [word])
+            if len(part) == 1:
+                out.append(None)
+                return
+            half = len(part) // 2
+            await vectors(part[:half])
+            await vectors(part[half:])
+            return
+        key_vecs = {i: got[len(part) + j] for j, i in enumerate(keyed)}
+        out.extend((got[i], key_vecs.get(i, [])) for i in range(len(part)))
+
+    left = write_deadline.left_s()
+    handoff = write_deadline.HANDOFF_BEFORE_DEADLINE_S
+    if left is not None and left <= handoff:
+        return out  # not started: no embedder call, whose answer could start a late write
+    stop = asyncio.timeout(None if left is None else left - handoff)
+    try:
+        async with stop:
+            await vectors(texts)
+    except TimeoutError:
+        if not stop.expired():
+            raise  # the provider's own timeout fails the call
+        log.warning(
+            "memory.reindex: the write deadline ended the page after %d of %d rows",
+            len(out),
+            len(texts),
+        )
+    if left_out := out.count(None):
+        log.warning("memory.reindex: %d of %d rows left out (%s)", left_out, len(texts), reason)
+    return out
+
+
 async def handle_memory_reindex(input: MemoryReindexInput) -> MemoryReindexOutput:
-    """Re-embed a namespace's memories whose vectors were made by another embedding model (or all of
-    them with `force`)."""
+    """Re-embed a namespace's memories with no vector of the current embedding model (another
+    model's, or a stub waiting or marked failed), or all of them with `force`, a page a call."""
     import server.memory.store as memory_repo
     from server.core.ch import get_client
     from server.embedding import get_embedder
@@ -331,14 +463,19 @@ async def handle_memory_reindex(input: MemoryReindexInput) -> MemoryReindexOutpu
     embedder = get_embedder()
     ch = get_client()
     target_model = embedder.model_name
-    rows = await memory_repo.find_memories_to_reindex(
+    # A walk reads under one `force`: a cursor read back under the other would skip rows.
+    scope = ("memory.reindex", input.org, input.namespace, "force" if input.force else "fill")
+    rows, position = await memory_repo.find_memories_to_reindex(
         input.org,
         input.namespace,
         embedding_model=target_model,
         force=input.force,
         limit=input.limit,
+        after=_reindex_position(input.cursor, scope) if input.cursor else None,
         ch=ch,
     )
+    # By rows read, not admitted: a refused insert must not end or repeat the walk.
+    next_cursor = _reindex_cursor(position, scope) if position else None
 
     if not rows:
         return MemoryReindexOutput(
@@ -349,12 +486,16 @@ async def handle_memory_reindex(input: MemoryReindexInput) -> MemoryReindexOutpu
         )
 
     texts = [_reindex_texts(r) for r in rows]
-    # One batch: every value text, then the key texts that exist (memory.set
-    # embeds both), strictly paired back.
-    keyed = [i for i, (_e, _t, key) in enumerate(texts) if key]
-    batch = [t for _e, t, _k in texts] + [texts[i][2] for i in keyed]
-    vectors = await document_vectors(embedder, batch)
-    key_vecs: dict[int, list[float]] = {i: vectors[len(rows) + j] for j, i in enumerate(keyed)}
+    paired = await _page_vectors(embedder, texts)
+    if not paired:
+        raise RequestDeadlineError(
+            "memory.reindex neither embedded nor left out a memory before the request's "
+            "write deadline; retry it, with a smaller limit if it fails again"
+        )
+    if len(paired) < len(rows):  # the deadline ended the page: the next call goes on from here
+        rows, texts = rows[: len(paired)], texts[: len(paired)]
+        next_cursor = _reindex_cursor(ReindexPosition.of(rows[-1]), scope)
+    embedded = [(r, t, v) for r, t, v in zip(rows, texts, paired, strict=True) if v is not None]
 
     # The embedding row mirrors its memory row (status, validity, provenance,
     # facets): a row built from defaults would serve a superseded fact as
@@ -362,27 +503,37 @@ async def handle_memory_reindex(input: MemoryReindexInput) -> MemoryReindexOutpu
     # memory.set's, so a reindexed row sits where the same row written fresh
     # would; a key without axis text gets memory.set's zero vector at dim 0.
     embedding_rows = []
-    for i, r in enumerate(rows):
-        key_vec = key_vecs.get(i, [])
+    for r, (excerpt, _t, _k), (vec, key_vec) in embedded:
+        from server.core.hashing import hash_text, served_row_value, sha256_value
+
+        canonical_hash = sha256_value(served_row_value({"value": r["content_excerpt"]}))
         embedding_rows.append(
             memory_repo.build_embedding_row(
-                **{k: v for k, v in r.items() if k not in ("memory_version", "content_excerpt")},
-                content_excerpt=texts[i][0],
+                **{k: v for k, v in r.items() if k not in _REINDEX_KEYS_NOT_COPIED},
+                content_sha256=canonical_hash,
+                verified=int(
+                    bool(r.get("verified")) and hash_text(r.get("content_sha256")) == canonical_hash
+                ),
+                content_excerpt=excerpt,
                 embedding_model=target_model,
                 embedding_dim=embedder.dim,
-                embedding=vectors[i],
+                embedding=vec,
                 memory_key_embedding=list(key_vec) or [0.0] * embedder.dim,
                 memory_key_embedding_dim=embedder.dim if key_vec else 0,
                 embed_attempts=1,
             )
         )
-    await memory_repo.insert_embedding_rows(embedding_rows, ch=ch)
-    await _recheck_reindexed_heads(rows, embedding_rows, ch=ch, model=target_model)
+    admitted = await memory_repo.insert_embedding_rows(embedding_rows, ch=ch)
+    await _recheck_reindexed_heads(
+        [r for r, _t, _v in embedded], embedding_rows, ch=ch, model=target_model
+    )
     # One above versions read before the embed call: under the BM25 watermark.
-    await memory_repo.index_late_rows(embedding_rows, ch=ch)
+    await memory_repo.index_late_rows(admitted, ch=ch)
 
     return MemoryReindexOutput(
-        processed=len(embedding_rows),
+        processed=len(admitted),
+        left_out=paired.count(None),
+        next_cursor=next_cursor,
         skipped_already_current=0,
         target_model=target_model,
         target_dim=embedder.dim,
@@ -396,11 +547,9 @@ async def handle_memory_resolve_orphan_duplicates(
 
     Scans for active-head rows stuck at status='duplicate' whose canonical is
     gone (duplicate_of empty, or pointing at a memory that's no longer a live
-    active head), then re-emits each with status='active' — carrying every
-    column forward via the RMT version-re-emit path (conflicts_repo.
-    mark_active_by_ids → memory_repo.write_versions_by_ids). Reused rather than
-    a bespoke writer because the need is identical to the conflicts 'contract'/
-    'allow' status flip: re-emit the same rows active, nothing else changes.
+    active head), then re-emits each with status='active', carrying every
+    column forward (conflicts_repo.mark_active_by_ids →
+    memory_repo.write_versions_by_ids).
 
     `dry_run=True` returns the candidates without writing. Idempotent: a
     re-activated row is no longer status='duplicate', so a re-run finds nothing.
@@ -497,36 +646,35 @@ async def _open_conflict_for_edge(org: str, namespace: str, from_key: str, to_ke
     return verdict == "conflict"
 
 
-async def handle_memory_link(input: MemoryLinkInput) -> MemoryLinkOutput:
-    """Insert one row into loom.operator_edges, carrying its justification
-    (explanation / evidence / confidence / run_id) and a canonical verb; a
-    `contradicts` edge between two memories also opens a conflict."""
-
-    from server.auth.context import current_auth
+async def link_edge(*rows: dict[str, Any]) -> None:
+    """Insert `loom.operator_edges` rows in one insert: every edge write goes through here
+    (a link, a re-affirm, a re-point, a decision's premise, the edges a move carries)."""
     from server.core.ch import get_client
-    from server.memory.domain.edge_relations import canonical_edge
+    from server.core.ch_writes import batched_insert_settings
 
-    ch = get_client()
-    author = ""
+    await get_client().insert("loom.operator_edges", list(rows), settings=batched_insert_settings())
+
+
+def edge_author() -> str:
+    """The calling token's subject, which an edge it writes names as its author; "" for
+    a caller with no auth context."""
+    from server.auth.context import current_auth
+
     try:
         auth = current_auth()
-        author = (auth.subject if auth else "") or ""
-    except Exception:  # noqa: BLE001 — background callers have no auth context
-        # Background callers (workers, CLI) may not have an auth context.
-        pass
+    except Exception:  # noqa: BLE001 — background callers (workers, CLI) have no auth context
+        return ""
+    return (auth.subject if auth else "") or ""
 
-    # An edge without a verb is a co-occurrence, which loom.entity_edges already records, and
-    # most authored edges arrive without one. Store the honest fallback and say so on the
-    # output, so the row can guide a read and the ledger can count the habit.
-    from_key, to_key, relation, relation_defaulted = canonical_edge(
-        input.from_key, input.to_key, input.relation
-    )
-    evidence = [
-        str(e).strip()[:_EDGE_EVIDENCE_ITEM_LIMIT] for e in (input.evidence or []) if str(e).strip()
-    ]
 
+def edge_row(
+    input: MemoryLinkInput, from_key: str, to_key: str, relation: str, author: str
+) -> dict[str, Any]:
+    """The `loom.operator_edges` row a call's own fields make, declared now. A write of a
+    live `depends_on` or `derived_from` edge keeps the stored `declared_at` instead
+    (`upstream_settle.plan_link`, `kind_edges.link_structural`)."""
     now = naive_utc_now()
-    row = {
+    return {
         "org": input.org,
         "namespace": input.namespace,
         "from_key": from_key,
@@ -534,30 +682,68 @@ async def handle_memory_link(input: MemoryLinkInput) -> MemoryLinkOutput:
         "relation": relation,
         "label": input.label,
         "explanation": input.explanation.strip(),
-        "evidence": evidence,
+        "evidence": [
+            str(e).strip()[:_EDGE_EVIDENCE_ITEM_LIMIT]
+            for e in (input.evidence or [])
+            if str(e).strip()
+        ],
         "confidence": float(input.confidence),
         "weight": float(input.weight),
         "author": author,
         "run_id": (input.run_id or "-").strip() or "-",
         "created_at": now,
         "tombstoned_at": now if input.tombstone else None,
+        # `operator_edges.watched_edge_rows` selects every column written here: a copy of a
+        # stored edge spreads its row, and a column left out would be written as its default.
+        "declared_at": now,
     }
-    await ch.insert("loom.operator_edges", [row])
 
-    conflict_opened = False
-    if relation == "contradicts" and not input.tombstone and from_key != to_key:
-        conflict_opened = await _open_conflict_for_edge(
-            input.org, input.namespace, from_key, to_key
-        )
-    return MemoryLinkOutput(
+
+async def handle_memory_link(input: MemoryLinkInput) -> MemoryLinkOutput:
+    """Insert one row into loom.operator_edges, carrying its justification
+    (explanation / evidence / confidence / run_id) and a canonical verb; a
+    `contradicts` edge between two memories also opens a conflict. A watched edge
+    (`depends_on`, `derived_from`) and a re-affirm read the stored edges and the keys' rows
+    first, to answer what the write settles (`upstream_settle`)."""
+    from server.memory.app import upstream_settle
+    from server.memory.domain.edge_relations import canonical_edge
+    from server.memory.domain.upstream import watches_upstream
+
+    # An edge without a verb is a co-occurrence, which loom.entity_edges already records, and
+    # most authored edges arrive without one. Store the honest fallback and say so on the
+    # output, so the row can guide a read and the ledger can count the habit.
+    from_key, to_key, relation, relation_defaulted = canonical_edge(
+        input.from_key, input.to_key, input.relation
+    )
+    successor_key = input.successor_key or None
+    upstream_settle.refuse_fields(
+        reaffirm=input.reaffirm,
+        tombstone=input.tombstone,
+        to_key=to_key,
+        successor_key=successor_key,
+    )
+    row = edge_row(input, from_key, to_key, relation, edge_author())
+    out = MemoryLinkOutput(
         linked=not input.tombstone,
         from_key=from_key,
         to_key=to_key,
         relation=relation,
         confidence=float(input.confidence),
-        conflict_opened=conflict_opened,
         relation_defaulted=relation_defaulted,
     )
+    if input.reaffirm or watches_upstream(relation, from_key, row["run_id"]):
+        plan = await upstream_settle.plan_link(
+            row, reaffirm=input.reaffirm, successor_key=successor_key
+        )
+        for written in plan.writes:
+            await link_edge(written)
+        return plan.answer(out)
+    await link_edge(row)
+    if relation == "contradicts" and not input.tombstone and from_key != to_key:
+        out.conflict_opened = await _open_conflict_for_edge(
+            input.org, input.namespace, from_key, to_key
+        )
+    return out
 
 
 async def handle_memory_assign_category(
@@ -639,6 +825,9 @@ async def handle_memory_outcome_run(input: MemoryOutcomeRunInput) -> MemoryOutco
     )
     applied = 0
     event_type = {"positive": "evidence", "used": "used", "negative": "harm"}[input.outcome]
+    # The labels belong to the run named (else the one the transport bound) and the
+    # caller's principal: `run.retract_credit` cancels them by either.
+    run_id, actor = ledger_run_for(input.run_id), label_actor()
     for r in id_rows:
         try:
             await memory_repo.record_usage_event(
@@ -647,6 +836,8 @@ async def handle_memory_outcome_run(input: MemoryOutcomeRunInput) -> MemoryOutco
                 namespace=input.namespace,
                 event_type=event_type,
                 event_count=int(input.weight),
+                run_id=run_id,
+                actor=actor,
                 ch=ch,
             )
             applied += 1

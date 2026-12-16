@@ -412,6 +412,97 @@ def test_redaction_and_levels() -> None:
     assert any(isinstance(h, logging.NullHandler) for h in logger.handlers)
 
 
+# A header, its value and the text a log line shows for it. The TypeScript and Ruby
+# clients' suites hold the same rows (`sdk/typescript/src/logging.test.ts`,
+# `sdk/ruby/test/logging_test.rb`).
+SHOWN = [
+    ("Authorization", "Bearer made-up-token-0001", "Bearer …0001"),
+    ("Authorization", "Basic bWFkZTp1cC1wYXNzd29yZA==", "Basic …"),
+    ("Proxy-Authorization", "Basic bWFkZTp1cC1wYXNzd29yZA==", "Basic …"),
+    ("Proxy-Authorization", "basic bWFkZTp1cC1wYXNzd29yZA==", "basic …"),
+    ("AUTHORIZATION", "Bearer made-up-token-0001", "Bearer …0001"),
+    ("Authorization", "bearer made-up-token-0001", "bearer …0001"),
+    ("Authorization", "Token made-up-token-0001", "Token …0001"),
+    ("Authorization", "Digest made-up-digest-0001", "…0001"),
+    ("Authorization", "Bearer made up token", "Bearer …"),
+    ("Authorization", "Bearer made up tok", "Bearer …"),
+    ("Authorization", "Bearer\tmade-up-token-0001", "Bearer …0001"),
+    ("Authorization", "Bearer  made-up-token-0001", "Bearer …0001"),
+    ("Authorization", "Bearer made-up\ntoken-0001", "Bearer …0001"),
+    ("Authorization", "made-up-token-0001", "…0001"),
+    ("Authorization", "Bearer", "…"),
+    ("Proxy-Authorization", "made-up-token-0001", "…0001"),
+    ("Proxy-Authorization", "made-up-secret-0001 x", "…"),
+    ("Proxy-Authorization", "made-up-first made-up-second made-up-third", "…hird"),
+    ("X-Api-Key", "made-up-key-0001", "…0001"),
+    ("X-Api-Key ", "made-up-key-0001", "…0001"),
+    ("X-Api-Key", "  made-up-key-0001\n", "…0001"),
+    ("X-Api-Key", "12345678 ", "…"),
+    ("X-Api-Key", "", "…"),
+    ("X-Api-Key", "made-up-first made-up-second", "…cond"),
+    ("X-Api-Key", "made-up-first\nmade-up-second", "…cond"),
+    ("X-Api-Key", "made-up-first\tmade-up-second", "…cond"),
+    ("X-Api-Key", "made-up-first made-up-second made-up-third", "…hird"),
+    ("x-api-key", "made-up-first made-up-second", "…cond"),
+    ("X-API-KEY", "made-up-first made-up-second", "…cond"),
+    ("X-Api-Key", "a b", "…"),
+    ("X-Api-Key", "k1 abcd5678", "…"),
+    ("Cookie", "sid=made-up-1", "…up-1"),
+    ("Cookie", "sid=ab=cd=made-up-0001", "…0001"),
+    ("Cookie", "sid=made-up-1; t=made-up-2", "…up-2"),
+    ("Cookie", "sid=made-up-1; t=made-up-2; u=made-up-3", "…up-3"),
+    ("COOKIE", "sid=made-up-1; t=made-up-2", "…up-2"),
+    ("Cookie", "theme=dark; sid=wxyz", "…"),
+    ("Cookie", "sid=made-up-1; t=1", "…"),
+    ("Set-Cookie", "sid=made-up-1; HttpOnly", "…"),
+    ("Set-Cookie", "sid=made-up-1; Path=/; HttpOnly", "…"),
+    ("X-Loom-On-Behalf-Of", "made-up-subject", "made-up-subject"),
+    ("Idempotency-Key", "made-up-idem-0001", "made-up-idem-0001"),
+]
+
+
+@pytest.mark.parametrize(("name", "value", "shown"), SHOWN)
+def test_a_log_line_shows_a_header_as_its_row_says(name: str, value: str, shown: str) -> None:
+    assert redact_header_value(name, value) == shown
+
+
+def test_a_basic_credential_in_free_text_shows_no_character_of_its_value() -> None:
+    assert (
+        redact_text("retrying with Authorization: Basic bWFkZTp1cC1wYXNzd29yZA==")
+        == "retrying with Authorization: Basic …"
+    )
+
+
+async def test_the_debug_line_shows_a_key_or_cookie_header_by_its_last_four_characters(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    t = Transport("http://x", api_key=KEY)
+    _mock(t, lambda req: httpx.Response(200, json={"ok": True}))
+    with caplog.at_level(logging.DEBUG, logger="loom"):
+        await t.post_with_meta(
+            "/v1/memory.get",
+            {},
+            extra_headers={
+                "X-Api-Key": "made-up-first made-up-second",
+                "Cookie": "sid=made-up-1; t=made-up-2",
+                "Proxy-Authorization": "Basic bWFkZTp1cC1wYXNzd29yZA==",
+            },
+        )
+    await t.close()
+    debug = [r for r in caplog.records if r.name == "loom" and r.levelno == logging.DEBUG]
+    assert len(debug) == 1 and isinstance(debug[0].args, tuple)
+    # The mapping the line was handed: a scheme word for the two authorization headers alone.
+    headers = debug[0].args[-1]
+    assert isinstance(headers, dict)
+    assert headers["X-Api-Key"] == "…cond"
+    assert headers["Cookie"] == "…up-2"
+    assert headers["Proxy-Authorization"] == "Basic …"
+    assert headers["authorization"] == "Bearer …1234"
+    for r in caplog.records:
+        for part in ("made-up-first", "sid=made-up-1"):
+            assert part not in r.getMessage() and part not in repr(r.args)
+
+
 @pytest.mark.parametrize("level", [logging.DEBUG, logging.INFO, logging.WARNING, logging.ERROR])
 async def test_the_key_never_reaches_a_record_at_any_level(
     level: int, caplog: pytest.LogCaptureFixture, sleeps: list[float]

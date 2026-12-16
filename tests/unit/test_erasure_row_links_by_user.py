@@ -40,7 +40,7 @@ async def test_a_users_row_links_are_deleted_by_the_user_they_carry(
     for t, where, params in deletes:
         by_table.setdefault(t, []).append((where, params))
     # a summary of the user's memories carries its writer's user: matched by its id
-    for table in ("loom.entity_triple_rows", "loom.entity_edge_rows"):
+    for table in steps_graph.ROW_LINK_TABLES:
         assert by_table[table] == [
             ("user_id = {uid:String}", {"uid": "u1"}),
             ("(namespace, memory_id) IN {ids:Array(Tuple(String, UUID))}", {"ids": [("ns", "s1")]}),

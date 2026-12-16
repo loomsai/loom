@@ -368,6 +368,12 @@ class _Repo:
     async def test_map_for(self, *a, **k):
         return []
 
+    async def test_files_calling(self, org, ns, definitions, *, limit):
+        return []
+
+    async def coverage_files_for(self, org, ns, paths):
+        return {}
+
     async def pr_history_for(self, *a, **k):
         return []
 
@@ -380,7 +386,7 @@ class _Repo:
 
 @pytest.fixture
 def repo(monkeypatch):
-    from server.code.app.symbol import graph, impact
+    from server.code.app.symbol import coverage, graph, impact
 
     r = _Repo()
     for m in (graph, impact):
@@ -390,8 +396,10 @@ def repo(monkeypatch):
         monkeypatch.setattr(m, "schedule_code_trace", lambda **k: None)
         monkeypatch.setattr(m, "_dispatch_seeds", _none_rows)
         monkeypatch.setattr(m, "_declined_safe", _zero_pair)
-        monkeypatch.setattr(m, "_scip_coverage", _empty_set)
         monkeypatch.setattr(m, "_dispatch_missing", _false)
+    # graph reads coverage by its own name; impact through `_coverage_and_marks`
+    monkeypatch.setattr(graph, "_scip_coverage", _empty_set)
+    monkeypatch.setattr(coverage, "_scip_coverage", _empty_set)
     monkeypatch.setattr(graph, "_candidate_block", _none)
     # the walk stays on resolved edges: dispatch widening is not this file's subject
     monkeypatch.setattr(graph, "_widening", lambda _inp: (False, 0.2))

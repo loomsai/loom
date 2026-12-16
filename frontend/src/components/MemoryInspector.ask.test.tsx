@@ -135,7 +135,7 @@ describe("Ask about this in the memory drawer", () => {
   it("closes the drawer, opens the panel with the memory in the chip and the focus in its field", async () => {
     const user = await openDrawer();
     await user.click(footer().getByRole("button", { name: "Ask AI about this memory" }));
-    await waitFor(() => expect(screen.getByLabelText("Question")).toHaveFocus(), { timeout: 3000 });
+    await waitFor(() => expect(screen.getByLabelText("Question")).toHaveFocus());
     expect(screen.queryByText("the public API allows 100 requests a minute")).not.toBeInTheDocument();
     expect(useDock.getState().open).toBe(true);
     expect(useDock.getState().item).toMatchObject({
@@ -190,6 +190,24 @@ describe("Ask about this in the memory drawer", () => {
     expect(useDock.getState().item?.line).toBe(
       'memory "api/rate-limit" (agent "claude-desktop", user "u-42", session "s-7")',
     );
+  });
+
+  it("is unavailable for a memory read in another namespace than the page's", async () => {
+    const user = userEvent.setup();
+    render(
+      <MemoryInspector
+        identity={{ ...identity, namespace: "elsewhere" }}
+        memoryKey="api/rate-limit"
+        onClose={() => {}}
+        onChanged={() => {}}
+      />,
+    );
+    await screen.findByText("the public API allows 100 requests a minute");
+    const ask = footer().getByRole("button", { name: "Ask AI about this memory" });
+    expect(ask).toHaveAttribute("aria-disabled", "true");
+    await user.click(ask);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(useDock.getState().item).toBeNull();
   });
 
   it("is unavailable on a header namespace that holds no memories (the Graph opens the drawer there)", async () => {

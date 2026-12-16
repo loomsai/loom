@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import posixpath
 import re
 import time
@@ -25,6 +26,7 @@ from server.code.domain.extract.bounded_parse import ParseTimeout
 from server.code.domain.extract.edges_treesitter import HeaderDecls, remainder_ctor_sites
 from server.code.domain.extract.lane_units import ancestor_dirs
 from server.code.domain.extract.treesitter import _INCLUDE_RE, ParsedFile
+from server.core.ttl_cache import MISS, TtlCache
 from server.settings import settings
 
 logger = logging.getLogger("loom.code_index.ingest")
@@ -33,8 +35,11 @@ logger = logging.getLogger("loom.code_index.ingest")
 HEADER_EXTS = (".h", ".hpp", ".hh", ".hxx")
 _SOURCE_EXTS = (".cpp", ".cc", ".cxx")
 _HEADER_CAP = 12  # headers read per source file, sibling included
-_HEADER_CACHE_MAX = 4096
-_header_cache: dict[tuple[str, str, str], str | None] = {}
+# (org, ns, path) -> the header's text, None when the index holds none (or parsing it ran
+# out of time); kept until a write to the path forgets it.
+_header_cache: TtlCache[tuple[str, str, str], str | None] = TtlCache(
+    math.inf, name="code.header_texts", maxsize=4096
+)
 
 
 def headers_first(paths: list[str]) -> list[str]:
@@ -45,6 +50,12 @@ def headers_first(paths: list[str]) -> list[str]:
 
 def forget_header(org: str, ns: str, path: str) -> None:
     _header_cache.pop((org, ns, path), None)
+
+
+def forget_headers() -> None:
+    """Forget every header text this process read, for a process whose headers another
+    one wrote (a `loom code backfill --workers` process moving to its next pass)."""
+    _header_cache.clear()
 
 
 def include_candidates(from_path: str, include: str) -> list[str]:
@@ -98,13 +109,12 @@ async def _header_text(repo: Any, org: str, ns: str, path: str) -> tuple[str | N
     """(text, read from the database?) — None when the index holds no live
     chunk of the path."""
     key = (org, ns, path)
-    if key in _header_cache:
-        return _header_cache[key], False
+    hit = _header_cache.get(key, MISS)
+    if hit is not MISS:
+        return hit, False
     rows = await repo.chunks_of_path(org, ns, path, limit=2000)
     text = header_text_of_chunks(rows) if rows else None
-    if len(_header_cache) >= _HEADER_CACHE_MAX:
-        _header_cache.pop(next(iter(_header_cache)))
-    _header_cache[key] = text
+    _header_cache.put(key, text)
     return text, True
 
 
@@ -176,6 +186,9 @@ async def header_context(
     present = await repo.live_paths_present(org, ns, siblings)
     queue: list[str] = [p for p in siblings if p in present]
     sibling_set = set(queue)
+    # each sibling header's own `#include` list: the field types of `Foo.h`'s class are in
+    # the headers `Foo.h` includes
+    sibling_includes: dict[str, tuple[str, ...]] = {}
     includes_done = False
     hd = HeaderDecls()
     read = 0
@@ -192,7 +205,7 @@ async def header_context(
             # live there; the source's own includes name what its bodies use
             more: list[str] = []
             for hp in sorted(sibling_set):
-                more.extend(_sibling_includes.get((org, ns, hp), ()))
+                more.extend(sibling_includes.get(hp, ()))
             more.extend(pf.includes)
             for hp in await _present_includes(repo, org, ns, path, more):
                 if hp not in hd.paths and hp not in sibling_set:
@@ -207,10 +220,10 @@ async def header_context(
         cost, timed_out = await asyncio.to_thread(_add_header, hd, hp, text)
         spent += cost
         if timed_out:
-            _header_cache[(org, ns, hp)] = None  # read as not indexed, not parsed again
+            _header_cache.put((org, ns, hp), None)  # read as not indexed, not parsed again
             continue
         if hp in sibling_set:
-            _sibling_includes[(org, ns, hp)] = tuple(_INCLUDE_RE.findall(text))
+            sibling_includes[hp] = tuple(_INCLUDE_RE.findall(text))
         if not _needs_header(pf, hd):
             break
     stats.header_paths = tuple(hd.paths)
@@ -228,8 +241,3 @@ def _add_header(hd: HeaderDecls, path: str, text: str) -> tuple[float, bool]:
     except ParseTimeout:
         return settings.code_parse_timeout_s, True
     return 2 * (time.thread_time() - start), False
-
-
-# the sibling header's own `#include` list, kept beside its text: the field
-# types of `Foo.h`'s class are in the headers `Foo.h` includes
-_sibling_includes: dict[tuple[str, str, str], tuple[str, ...]] = {}

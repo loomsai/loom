@@ -26,6 +26,11 @@ _NOW = 1_800_000_000 * 1_000_000_000
 _S = 1_000_000_000
 
 
+def _table(sql: str) -> str:
+    """The table a late-row statement folds into."""
+    return sql.split("INSERT INTO loom.", 1)[1].split()[0]
+
+
 def _row(**kw: Any) -> dict[str, Any]:
     base = {"org": "o", "namespace": "n", "agent": "a", "user_id": "u", "session_id": "s"}
     return {**base, "memory_key": "k", "embedding_dim": 3, "tombstoned_at": None, **kw}
@@ -42,7 +47,7 @@ def test_only_live_vector_rows_older_than_half_the_lag_are_late() -> None:
 
 
 @pytest.mark.asyncio
-async def test_late_rows_are_folded_with_both_views_statements_and_errors_are_logged() -> None:
+async def test_late_rows_are_folded_with_every_views_statement_and_errors_are_logged() -> None:
     calls: list[tuple[str, Any]] = []
 
     class _CH:
@@ -51,11 +56,12 @@ async def test_late_rows_are_folded_with_both_views_statements_and_errors_are_lo
 
     old = _row(version=1)  # drawn long ago
     assert await bm25_stats.index_late_rows([old, _row(version=10**30)], ch=_CH()) == 1
-    assert [("memory_doc_stats" in sql, "memory_term_freq" in sql) for sql, _ in calls] == [
-        (True, False),
-        (False, True),
+    assert [_table(sql) for sql, _ in calls] == [
+        "memory_doc_stats",
+        "memory_term_freq",
+        "memory_spelling_freq",
     ]
-    assert calls[0][1]["keys"] == [("o", "n", "a", "u", "s", "k")]
+    assert all(p["keys"] == [("o", "n", "a", "u", "s", "k")] for _, p in calls)
 
     class _Down:
         async def execute(self, *_a: Any, **_k: Any) -> None:
@@ -65,31 +71,31 @@ async def test_late_rows_are_folded_with_both_views_statements_and_errors_are_lo
 
 
 @pytest.mark.asyncio
-async def test_both_statements_run_at_once_and_one_failing_waits_for_the_other(caplog) -> None:
-    """Concurrent, and the call ends only after both have: shutdown's drain must not
-    close the client under the statement that is still running."""
+async def test_the_statements_run_at_once_and_one_failing_waits_for_the_others(caplog) -> None:
+    """Concurrent, and the call ends only after all have: shutdown's drain must not
+    close the client under a statement that is still running."""
     import asyncio
 
     started: list[str] = []
     finished: list[str] = []
-    both_started = asyncio.Event()
+    all_started = asyncio.Event()
 
     class _CH:
         async def execute(self, sql: str, params: Any = None) -> None:
-            table = "doc_stats" if "memory_doc_stats" in sql else "term_freq"
+            table = _table(sql)
             started.append(table)
-            if len(started) == 2:
-                both_started.set()
-            await asyncio.wait_for(both_started.wait(), timeout=5)
-            if table == "doc_stats":
+            if len(started) == 3:
+                all_started.set()
+            await asyncio.wait_for(all_started.wait(), timeout=5)
+            if table == "memory_doc_stats":
                 raise RuntimeError("memory limit")
             await asyncio.sleep(0.05)
             finished.append(table)
 
     with caplog.at_level("WARNING", logger=bm25_stats._log.name):
         assert await bm25_stats.index_late_rows([_row(version=1)], ch=_CH()) == 0
-    assert sorted(started) == ["doc_stats", "term_freq"]
-    assert finished == ["term_freq"]
+    assert sorted(started) == ["memory_doc_stats", "memory_spelling_freq", "memory_term_freq"]
+    assert sorted(finished) == ["memory_spelling_freq", "memory_term_freq"]
     (warning,) = [r.getMessage() for r in caplog.records]
     assert "memory_doc_stats" in warning and "memory limit" in warning
 
@@ -174,7 +180,11 @@ async def test_the_bulk_insert_and_the_worker_fill_index_their_late_rows(monkeyp
 
     monkeypatch.setattr(memory_repo, "index_late_rows", _index)
     monkeypatch.setattr(memory_repo, "insert_memory_versions", _noop)
-    monkeypatch.setattr(memory_repo, "insert_embedding_rows", _noop)
+
+    async def _insert(rows: Any, **_: Any) -> Any:
+        return rows
+
+    monkeypatch.setattr(memory_repo, "insert_embedding_rows", _insert)
     monkeypatch.setattr(memory_repo, "retire_vectors_for_keys", _noop)
     state = _BulkWriteState()
     state.memory_rows.append({**_row(), "memory_type": "semantic", "sensitivity": "", "version": 1})
@@ -204,16 +214,17 @@ async def test_the_bulk_insert_and_the_worker_fill_index_their_late_rows(monkeyp
     async def _none(**_k: Any) -> list[Any]:
         return []
 
-    async def _insert(rows: Any, **_k: Any) -> None:
+    async def _insert(rows: Any, **_k: Any) -> Any:
         if rows:
             order.append("insert")
+        return rows
 
     async def _index_after(rows: Any, **_k: Any) -> int:
         order.append("index")
         return 0
 
-    async def _embed(_e: Any, texts: list[str]) -> list[tuple[list[float], str]]:
-        return [([0.1, 0.2, 0.3], "") for _ in texts]
+    async def _embed(_e: Any, texts: list[str], out: list[Any]) -> None:
+        out.extend(([0.1, 0.2, 0.3], "") for _ in texts)
 
     class _Embedder:
         model_name, dim = "fake", 3
@@ -251,11 +262,11 @@ async def test_the_dim0_repair_and_reindex_index_their_late_rows(monkeypatch) ->
         handed.extend(r["memory_key"] for r in rows)
         return 0
 
-    async def _noop(*_a: Any, **_k: Any) -> Any:
-        return 0
+    async def _insert(rows: Any, **_k: Any) -> Any:
+        return rows
 
     monkeypatch.setattr(bm25_stats, "index_late_rows", _index)
-    monkeypatch.setattr(memory_repo, "insert_embedding_rows", _noop)
+    monkeypatch.setattr(memory_repo, "insert_embedding_rows", _insert)
     await integrity.repair_dim0_rows(
         [{**_row(memory_key="dim0"), "embedding": [0.1, 0.2], "version": 1}], ch=object()
     )

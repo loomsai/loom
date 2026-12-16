@@ -30,6 +30,7 @@ from server.code.app.search import gather as cs_gather
 from server.code.app.search import rerank as cs_rerank
 from server.code.app.search.rerank import _rerank_stage
 from server.code.app.search.voting import _voting_leg_config
+from server.observability import degradations
 from server.settings import settings
 
 _UNIT = dict(
@@ -156,18 +157,25 @@ def _run(
         patch("server.llm.client.get_llm_client_for_model", lambda m: _LLM()),
     ):
         t0 = time.perf_counter()
-        res = asyncio.run(
-            cs.search(
-                repo,
-                "o",
-                "n",
-                query=kw.pop("query", _QUESTION),
-                top_k=5,
-                embedder=_Embedder(),
-                **kw,
-            )
-        )
+        res = asyncio.run(_search(repo, **kw))
     return repo, res, time.perf_counter() - t0
+
+
+# The `degraded` entries of the last `_run`.
+_NOTES: list[str] = []
+
+
+def _llm_notes() -> list[str]:
+    # The fake repo reads no fan-in, which adds its own entry.
+    return [n for n in _NOTES if n.startswith("llm:")]
+
+
+async def _search(repo: _Repo, **kw: Any) -> Any:
+    res = await cs.search(
+        repo, "o", "n", query=kw.pop("query", _QUESTION), top_k=5, embedder=_Embedder(), **kw
+    )
+    _NOTES[:] = degradations.current()
+    return res
 
 
 # ---- llm_legs -------------------------------------------------------------------------------
@@ -267,8 +275,15 @@ def test_no_deadline_is_served_as_before() -> None:
 
 
 def test_grace_bounds_hyde_past_the_plain_legs() -> None:
-    _, res, wall = _run(llm_delay=2.0, grace_ms=100)
-    assert wall < 1.0 and res.legs_timed_out == ["hyde"] and res.epistemic == "partial"
+    """The grace is a fixed bound: a HyDE leg it cuts, with no deadline or with time
+    left, is named in `degraded`; one a deadline cuts first is the budget working."""
+    for deadline_ms in (None, 5000):
+        _, res, wall = _run(llm_delay=2.0, grace_ms=100, deadline_ms=deadline_ms)
+        assert wall < 1.0 and res.legs_timed_out == ["hyde"] and res.epistemic == "partial"
+        assert _llm_notes() == ["llm: hyde_leg_dropped (past its grace)"]
+    with patch.object(cs_gather, "MODEL_LEG_MIN_MS", 0):
+        _, res, _ = _run(llm_delay=2.0, grace_ms=5000, deadline_ms=400)
+    assert res.legs_timed_out == ["hyde"] and _llm_notes() == []
 
 
 def test_the_deadline_waits_for_the_first_content_leg() -> None:
@@ -324,7 +339,10 @@ def test_rerank_is_skipped_on_a_short_budget_and_cut_at_what_is_left(monkeypatch
 
     def stage(ms: int | None) -> tuple[list[Any], Any]:
         res = cs.CodeSearchResult(budget=code_deadline.start(ms))
-        out = asyncio.run(_rerank_stage("builtin:openai", "q", list(units), {}, res, prose=True))
+        out, reranked = asyncio.run(
+            _rerank_stage(("builtin:openai", 50, 300, None), "q", list(units), {}, res)
+        )
+        assert reranked == frozenset(), "no unit is named as reranked when the call did not finish"
         return out, res
 
     out, res = stage(300)  # 200 ms after the page reserve: not started
@@ -405,7 +423,7 @@ def test_one_provider_embed_across_vector_prefix_twin_and_cards_and_a_cache_hit(
     served = CachedEmbedder()
     twin = PrefixEmbedder(base=served, spec="prefix:2:text-embedding-3-large")
     monkeypatch.setattr(settings, "embedding_cache_shared", False)
-    monkeypatch.setattr(_cache._cache, "_store", type(_cache._cache._store)())
+    _cache._cache.clear()
     monkeypatch.setattr("server.embedding.embedder.get_secondary_embedder", lambda spec: twin)
 
     def one_search(repo: _Repo) -> Any:
@@ -457,6 +475,7 @@ def test_llm_legs_none_is_its_own_memo_key_and_auto_keeps_the_old_one() -> None:
             rerank="",
             token_budget=3000,
             recent_dirs=[],
+            thresholds=(0.3, 0.2, 0.6),
         )
 
     assert key() == key(llm_legs="auto") == key(deadline_ms=500)
@@ -483,7 +502,7 @@ def test_code_search_prices_each_shape() -> None:
     from server.operations.registry import OPERATIONS_BY_NAME
 
     op = OPERATIONS_BY_NAME["code.search"]
-    assert set(op.shape_budgets_p99_ms) == {"hybrid", "hybrid_hyde"}
+    assert set(op.shape_budgets_p99_ms) == {"group", "hybrid", "hybrid_hyde"}
     # the base prices the exact symbol route: the cheapest shape
     assert (
         op.budget_p99_ms
@@ -583,7 +602,7 @@ def _handle(monkeypatch, repo: _HandlerRepo, **kw: Any) -> tuple[dict[str, Any],
         return {"commit": "c" * 40}
 
     async def _thresholds(org, ns):
-        return 0.30, 0.22
+        return 0.30, 0.22, 0.62
 
     monkeypatch.setattr(h, "index_as_of", _as_of)
     monkeypatch.setattr(h, "resolve_code_thresholds", _thresholds)

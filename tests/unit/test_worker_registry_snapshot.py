@@ -3,7 +3,7 @@
 `enabled_workers` turns settings into the supervised worker list: which
 workers run, in which order, at which cadence, with which deadline, idle
 sleep and first-pass hook. A refactor of how it is written must not move
-any of that, so this test builds the list under three settings profiles and
+any of that, so this test builds the list under four settings profiles and
 compares every `WorkerSpec` field against `snapshots/worker_registry.json`:
 
   - ``defaults``: every worker switch and cadence at its declared default (the
@@ -11,7 +11,12 @@ compares every `WorkerSpec` field against `snapshots/worker_registry.json`:
   - ``all_on``: every ``*_enabled`` flag on;
   - ``production``: the worker switches a production `.env` sets (booleans only,
     copied into `_PRODUCTION_FLAGS`) on a real LLM provider, everything else at its
-    default.
+    default;
+  - ``postgres_cell``: every ``*_enabled`` flag on, on a cell under the Postgres
+    authority, so each Postgres-only and cell-only row is pinned in the mode it runs in.
+
+The first three run under the ClickHouse authority with no cell, set here so the
+snapshot does not follow the test environment.
 
 Callables are named by ``__module__:__qualname__``. A closure's qualname
 carries the function it is defined in (``<fn>.<locals>.``), which is where
@@ -108,13 +113,19 @@ def _snapshot_specs() -> list[dict[str, Any]]:
     return rows
 
 
+_CLICKHOUSE = {"storage_authority": "clickhouse", "cell": ""}
+_POSTGRES_CELL = {"storage_authority": "postgres", "cell": "c1"}
+
+
 def _profiles() -> dict[str, dict[str, Any]]:
     base = {name: _default(name) for name in _worker_fields()}
     all_on = {**base, **{n: True for n in base if n.endswith("_enabled")}}
+    production = {**base, **_PRODUCTION_FLAGS}
     return {
-        "defaults": base,
-        "all_on": all_on,
-        "production": {**base, **_PRODUCTION_FLAGS},
+        "defaults": {**base, **_CLICKHOUSE},
+        "all_on": {**all_on, **_CLICKHOUSE},
+        "production": {**production, **_CLICKHOUSE},
+        "postgres_cell": {**all_on, **_POSTGRES_CELL},
     }
 
 

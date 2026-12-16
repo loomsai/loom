@@ -1,0 +1,72 @@
+# Loom Lite: one install of everything `loom lite` runs. A package of metadata alone:
+# the server wheel (clickhouse-loom-server) carries the code, the dashboard, the
+# migrations, the docs and the reference extractor; this names it with the extras Lite
+# runs and the chDB engine, and pins every package beneath them to the lock
+# (hatch_build.py).
+[project]
+name = "clickhouse-loom-lite"
+version = "1.4.1"
+description = "Loom Lite: ClickHouse Loom for one user on this machine, with no Docker and no database to run. Memory linked to code, a code index, document search, decision records, and run history, on embedded chDB."
+requires-python = ">=3.12"
+license = "Apache-2.0"
+readme = "README.md"
+authors = [{ name = "ClickHouse, Inc." }]
+keywords = [
+  "loom",
+  "clickhouse",
+  "chdb",
+  "mcp",
+  "agent-memory",
+  "ai-agents",
+  "rag",
+  "coding-agents",
+  "claude-code",
+  "codex",
+  "cursor",
+  "code-index",
+  "memory-linked-to-code",
+  "decision-records",
+  "mcp-server",
+]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Environment :: Web Environment",
+  "Intended Audience :: Developers",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Database",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dynamic = ["dependencies"]
+
+[project.urls]
+Homepage = "https://github.com/ClickHouse/loom"
+Documentation = "https://github.com/ClickHouse/loom/blob/main/docs/architecture/loom-lite.md"
+Issues = "https://github.com/ClickHouse/loom/issues"
+
+[project.scripts]
+clickhouse-loom-lite = "server.cli._entrypoint:lite_main"
+
+[build-system]
+requires = ["hatchling", "uv"]
+build-backend = "hatchling.build"
+
+[tool.hatch.metadata.hooks.custom]
+requires = [
+  # The server with the extractor's parsers, the local embedder, the code index's
+  # parsers and boto3 (the S3 document store, Bedrock), as the image has them
+  # (scripts/release/prepare.py keeps this version the release's).
+  "clickhouse-loom-server[extractor,local-embedder,code,aws]==1.4.1",
+  # The engine: its embedded Keeper and a server UUID (server/core/chdb.py MIN_CHDB_CORE).
+  "chdb-core==26.11.2",
+]
+# lemmagen3, the lemma leg's irregular forms (went/go), publishes no Linux arm64 wheel:
+# there Lite writes content_excerpt_lemma as plain lowercase tokens.
+platform_extras = { lemma = "sys_platform == 'darwin' or (sys_platform == 'linux' and platform_machine == 'x86_64')" }
+
+[tool.hatch.build.targets.wheel]
+# No files of its own: an empty wheel with the metadata above.
+bypass-selection = true

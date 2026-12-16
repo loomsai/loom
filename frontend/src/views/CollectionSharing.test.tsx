@@ -22,6 +22,23 @@ const api = vi.hoisted(() => ({
   isAuthDisabled: vi.fn(() => false),
 }));
 vi.mock("../api", async (importOriginal) => ({ ...(await importOriginal<typeof import("../api")>()), ...api }));
+// A person is added through grants.invite; a principal through grants.create.
+const invites = vi.hoisted(() => ({
+  invite: vi.fn(async (_id: unknown, subject: string, role: string) => ({
+    outcome: "granted" as const,
+    role,
+    subject,
+    invite_id: "",
+    link_path: "",
+    url: "",
+    expires_at: null,
+    emailed: false,
+  })),
+}));
+vi.mock("../api/invites", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../api/invites")>()),
+  ...invites,
+}));
 vi.mock("../components/ConfirmDialog", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../components/ConfirmDialog")>()),
   confirmAction: async () => true,
@@ -629,7 +646,7 @@ describe("the collection header", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Add member" }));
     fireEvent.change(within(dialog).getByRole("textbox"), { target: { value: "bob" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "Add" }));
-    await waitFor(() => expect(api.createGrant).toHaveBeenCalled());
+    await waitFor(() => expect(invites.invite).toHaveBeenCalled());
     let answer: (v: unknown) => void = () => {};
     api.listGrants.mockReturnValue(new Promise((r) => (answer = r)));
     fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
@@ -712,7 +729,7 @@ describe("the collection header", () => {
     fireEvent.click(await within(dialog).findByRole("button", { name: "Add member" }));
     fireEvent.change(within(dialog).getByRole("textbox"), { target: { value: "bob" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "Add" }));
-    await waitFor(() => expect(api.createGrant).toHaveBeenCalled());
+    await waitFor(() => expect(invites.invite).toHaveBeenCalled());
     const through = await within(dialog).findByRole("region", { name: "Also can see it, through Engineering" });
     fireEvent.click(within(through).getByRole("link", { name: "Engineering" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());

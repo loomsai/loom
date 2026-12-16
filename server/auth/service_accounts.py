@@ -5,7 +5,7 @@ A service-account token (`sa:` subject) carries no grants of its own. Its
 `loom.service_accounts` row names who created it and whether it inherits
 that creator's live grants (`inherit_creator_grants`: true for a token
 minted from the dashboard's Settings, false for an agent-signup token). The gate
-and every namespace listing read this one row through `sa_creator`, so
+and every namespace listing read this one row through `inheriting_creator`, so
 they agree on what the token may read. A revoked row is written through
 `revoked_row`, here so the SCIM deactivation can write one too.
 """
@@ -21,6 +21,8 @@ from typing import Any
 
 from server.auth.fail_closed import note_unreadable
 from server.core.datetimes import as_aware_utc
+from server.core.logging_config import log_value
+from server.core.ttl_cache import TtlCache
 from server.settings import settings
 
 log = logging.getLogger(__name__)
@@ -37,12 +39,12 @@ class SACreator:
     kind: str = ""
 
 
-# (org, sa_subject) -> (time.monotonic() of the read, its creator). Kept for
-# the revocation refresh interval, as `delegation._creator_account` keeps the
-# creator's account; a revoke also revokes the token by subject at once. The
-# cap bounds it.
-_creators: dict[tuple[str, str], tuple[float, SACreator]] = {}
-_CREATOR_CACHE_MAX = 4096
+# (org, sa_subject) -> its creator. Kept for the revocation refresh interval, as
+# `delegation._creator_account` keeps the creator's account; a revoke also revokes the
+# token by subject at once.
+_creators: TtlCache[tuple[str, str], SACreator] = TtlCache(
+    lambda: settings.jwt_revocation_cache_ttl_seconds, name="auth.sa_creators", maxsize=10_000
+)
 
 
 async def agent_signup_tokens(org: str, namespace: str, *, ch: Any | None = None) -> set[str]:
@@ -65,23 +67,33 @@ async def agent_signup_tokens(org: str, namespace: str, *, ch: Any | None = None
     return {str(r["sa_subject"]) for r in rows}
 
 
-async def sa_creator(org: str, sa_subject: str, *, ch: Any | None = None) -> SACreator | None:
-    """The creator of the unrevoked service account `sa_subject` in `org`;
-    None for a subject that is not one, a row with no creator, or a failed
-    read (fail closed: no inheritance). A found row is cached for the
-    revocation refresh interval; a miss or a failed read is not."""
+class RegistryUnreadable(Exception):
+    """The service-account registry could not be read."""
+
+
+async def read_sa_creator(org: str, sa_subject: str, *, ch: Any | None = None) -> SACreator | None:
+    """The creator of the unrevoked service account `sa_subject` in `org`; None for a
+    subject that is not one or a row with no creator. Raises `RegistryUnreadable` where
+    the read fails, for a caller that must not take a failed read for an account with no
+    creator. A found row is cached for the revocation refresh interval; a miss or a failed
+    read is not."""
     if not sa_subject.startswith("sa:"):
         return None
     key = (org, sa_subject)
     hit = _creators.get(key)
-    if hit is not None and time.monotonic() - hit[0] < settings.jwt_revocation_cache_ttl_seconds:
-        return hit[1]
+    if hit is not None:
+        return hit
     try:
         row = await _creator_row(org, sa_subject, ch=ch)
-    except Exception as e:  # noqa: BLE001 — a failed read inherits nothing (fail closed)
-        log.warning("service_accounts lookup failed for %s/%s: %s", org, sa_subject, e)
+    except Exception as e:  # every read failure reaches the caller as RegistryUnreadable
+        log.warning(
+            "service_accounts lookup failed for %s/%s: %s",
+            log_value(org),
+            log_value(sa_subject),
+            log_value(e),
+        )
         note_unreadable()
-        return None
+        raise RegistryUnreadable("the service-account registry could not be read") from e
     if row is not None and row["revoked_at"] is not None:
         return None
     creator = str((row or {}).get("created_by") or "")
@@ -92,9 +104,7 @@ async def sa_creator(org: str, sa_subject: str, *, ch: Any | None = None) -> SAC
         inherits=bool((row or {}).get("inherit_creator_grants")),
         kind=str((row or {}).get("kind") or ""),
     )
-    if len(_creators) >= _CREATOR_CACHE_MAX:
-        _creators.clear()
-    _creators[key] = (time.monotonic(), found)
+    _creators.put(key, found)
     return found
 
 
@@ -128,10 +138,69 @@ async def _creator_row(
     return row
 
 
+# (org, person) -> the `sa:` subjects of the unrevoked tokens the person made that read
+# through the person's grants. Kept as `_creators` is, for the revocation refresh interval.
+_inheriting_tokens: TtlCache[tuple[str, str], frozenset[str]] = TtlCache(
+    lambda: settings.jwt_revocation_cache_ttl_seconds,
+    name="auth.inheriting_tokens",
+    maxsize=10_000,
+)
+# not a setting: a person's own tokens; past it the newest are listed, never more
+_INHERITING_TOKENS_MAX = 1000
+
+
+async def inheriting_tokens_of(org: str, person: str, *, ch: Any | None = None) -> frozenset[str]:
+    """The `sa:` subjects of the unrevoked tokens `person` made in `org` that read through
+    the person's live grants (`inherit_creator_grants`): the person's own general tokens.
+    Raises `RegistryUnreadable` where the read fails, which is not cached; an answer is."""
+    key = (org, person)
+    hit = _inheriting_tokens.get(key)
+    if hit is not None:
+        return hit
+    if ch is None:
+        from server.core.ch import get_client
+
+        ch = get_client()
+    try:
+        rows = await ch.query_all(
+            """
+            SELECT sa_subject FROM loom.service_accounts FINAL
+            WHERE org = {org:String} AND lowerUTF8(created_by) = lowerUTF8({person:String})
+              AND inherit_creator_grants AND revoked_at IS NULL
+            ORDER BY created_at DESC
+            LIMIT {n:UInt32}
+            """,
+            params={"org": org, "person": person, "n": _INHERITING_TOKENS_MAX},
+        )
+    except Exception as e:  # every read failure reaches the caller as RegistryUnreadable
+        log.warning(
+            "service_accounts tokens of %s/%s unread: %s",
+            log_value(org),
+            log_value(person),
+            log_value(e),
+        )
+        raise RegistryUnreadable("the service-account registry could not be read") from e
+    found = frozenset(str(r["sa_subject"]) for r in rows)
+    _inheriting_tokens.put(key, found)
+    return found
+
+
 async def inheriting_creator(org: str, sa_subject: str, *, ch: Any | None = None) -> str | None:
     """The creator whose live grants `sa_subject` reads through, or None: the
-    account does not inherit, has no creator, or is its own creator."""
-    sa = await sa_creator(org, sa_subject, ch=ch)
+    account does not inherit, has no creator, or is its own creator, or the read
+    failed (fail closed: no inheritance)."""
+    try:
+        return await read_inheriting_creator(org, sa_subject, ch=ch)
+    except RegistryUnreadable:
+        return None
+
+
+async def read_inheriting_creator(
+    org: str, sa_subject: str, *, ch: Any | None = None
+) -> str | None:
+    """`inheriting_creator`, raising `RegistryUnreadable` where the read fails, for a
+    caller that writes on the answer."""
+    sa = await read_sa_creator(org, sa_subject, ch=ch)
     if sa is None or not sa.inherits or sa.subject == sa_subject:
         return None
     return sa.subject
@@ -242,7 +311,7 @@ async def _add_lineage(
         lineage = sorted({*row["lineage"], *above})
         # Every column carried, past the version read, as `revoked_row` does.
         version = max(time.time_ns(), int(row["version"]) + 1)
-        with identity_write():
+        with identity_write(org):
             await ch.insert(
                 "loom.service_accounts", [{**row, "lineage": lineage, "version": version}]
             )
@@ -373,7 +442,7 @@ async def _revoke_all(
             revoked_copy = revoked_row(
                 row, revoked_at=naive_utc_now_seconds(), revoked_by=revoked_by
             )
-            with identity_write():
+            with identity_write(org):
                 await ch.insert("loom.service_accounts", [revoked_copy])
             return str(row["sa_subject"])
 
@@ -386,10 +455,12 @@ async def _revoke_all(
 
 
 __all__ = [
+    "RegistryUnreadable",
     "SACreator",
     "hand_down_lineage",
     "inheriting_creator",
+    "read_inheriting_creator",
+    "read_sa_creator",
     "revoke_created_by",
     "revoked_row",
-    "sa_creator",
 ]

@@ -10,7 +10,7 @@ import pytest
 
 from server.core import pg
 
-pytestmark = pytest.mark.asyncio
+pytestmark = pytest.mark.asyncio(loop_scope="function")
 
 
 class Connection:
@@ -45,19 +45,19 @@ async def test_expired_deadline_aborts_without_starting_close() -> None:
     assert conn.aborted and not conn.timeouts
 
 
-async def test_close_timeout_aborts_within_the_original_deadline() -> None:
+async def test_close_timeout_aborts_within_the_original_deadline(pg_clock) -> None:
     conn = Connection()
-    started = time.monotonic()
+    end = pg_clock() + 0.03
     with pytest.raises(TimeoutError):
-        await pg.close_owned(conn, end=started + 0.03)
-    assert conn.aborted and time.monotonic() - started < 0.3
+        await pg.close_owned(conn, end=end)
+    assert conn.started.is_set() and conn.aborted and pg_clock() == end
 
 
-async def test_outer_signals_do_not_abort_pending_public_close() -> None:
+async def test_outer_signals_do_not_abort_pending_public_close(pg_clock) -> None:
     conn = Connection()
-    task = asyncio.create_task(pg.close_owned(conn, end=time.monotonic() + 0.5))
+    task = asyncio.create_task(pg.close_owned(conn, end=pg_clock() + 0.5))
     try:
-        await conn.started.wait()
+        await asyncio.wait_for(conn.started.wait(), 1)
         task.cancel("first close interruption")
         await asyncio.sleep(0)
         task.cancel("second close interruption")
@@ -68,7 +68,7 @@ async def test_outer_signals_do_not_abort_pending_public_close() -> None:
         with pytest.raises(asyncio.CancelledError, match="first close interruption"):
             await task
         assert not conn.aborted
-        assert len(conn.timeouts) == 1
+        assert conn.timeouts == [0.5]  # the close got the whole budget
     finally:
         conn.finished.set()
         await asyncio.gather(task, return_exceptions=True)
@@ -79,10 +79,13 @@ async def test_self_cancelled_close_child_does_not_spin_to_deadline() -> None:
         async def close(self, **_: Any) -> None:
             raise asyncio.CancelledError("close child cancelled")
 
+    # The wall clock, not pg_clock: a close that spins never lets the manual clock move, so it
+    # would hang there. A spinning close runs to the 10 s deadline and a working one returns at
+    # once, so 5 s leaves room for a pause.
     started = time.monotonic()
     with pytest.raises(asyncio.CancelledError, match="close child cancelled"):
         await pg.close_owned(SelfCancelled(), end=started + 10)
-    assert time.monotonic() - started < 0.3
+    assert time.monotonic() - started < 5
 
 
 @pytest.mark.parametrize(
@@ -108,6 +111,8 @@ async def test_first_outer_cancel_survives_a_later_close_failure(later: BaseExce
 
     async def captured() -> BaseException | None:
         try:
+            # The wall clock, as in the spin test: the CancelledError case is a self-cancelled
+            # child, so a close that spun on it would hang pg_clock.
             await pg.close_owned(conn, end=time.monotonic() + 10)
         except BaseException as error:  # noqa: BLE001 — keep native failures inside the test task.
             return error
@@ -115,7 +120,7 @@ async def test_first_outer_cancel_survives_a_later_close_failure(later: BaseExce
 
     task = asyncio.create_task(captured())
     try:
-        await conn.started.wait()
+        await asyncio.wait_for(conn.started.wait(), 5)
         task.cancel("first close interruption")
         await asyncio.sleep(0)
         assert not task.done()
@@ -125,7 +130,7 @@ async def test_first_outer_cancel_survives_a_later_close_failure(later: BaseExce
         result = await task
         assert isinstance(result, asyncio.CancelledError)
         assert str(result) == "first close interruption"
-        assert time.monotonic() - started < 0.3
+        assert time.monotonic() - started < 5  # the failed close aborted, not at its 10 s deadline
         assert conn.aborted
     finally:
         conn.finished.set()
@@ -148,10 +153,11 @@ async def test_abort_failure_cannot_replace_the_close_failure(abort_error: BaseE
     assert result.value is original
 
 
-async def test_second_cancellation_waits_for_the_original_cleanup_end() -> None:
+async def test_second_cancellation_waits_for_the_original_cleanup_end(pg_clock) -> None:
     conn = Connection()
     supervisor_started = asyncio.Event()
     original = asyncio.CancelledError("operation cancelled")
+    end = pg_clock() + 0.03
 
     async def supervisor() -> None:
         try:
@@ -159,21 +165,27 @@ async def test_second_cancellation_waits_for_the_original_cleanup_end() -> None:
             await asyncio.Future()
         except asyncio.CancelledError:
             try:
-                await pg.close_owned(conn, end=time.monotonic() + 0.03)
+                await pg.close_owned(conn, end=end)
             except BaseException:  # noqa: BLE001 — preserve the original cancellation.
                 pass
             raise original from None
 
     task = asyncio.create_task(supervisor())
-    await supervisor_started.wait()
-    task.cancel()
-    await asyncio.wait_for(conn.started.wait(), 1)
-    task.cancel()
-    await asyncio.sleep(0)
-    assert not conn.aborted
-    with pytest.raises(asyncio.CancelledError, match="operation cancelled"):
-        await asyncio.wait_for(task, 0.3)
-    assert conn.aborted
+    try:
+        await supervisor_started.wait()
+        task.cancel()
+        await asyncio.wait_for(conn.started.wait(), 1)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not conn.aborted
+        # Not wait_for: on its timeout it would wait for a task built to outlast a cancel.
+        done, _ = await asyncio.wait({task}, timeout=0.3)
+        assert task in done and conn.aborted and pg_clock() == end  # the original deadline
+        with pytest.raises(asyncio.CancelledError, match="operation cancelled"):
+            await task
+    finally:
+        conn.finished.set()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def test_failed_public_close_aborts_and_reports_failure() -> None:
@@ -187,7 +199,7 @@ async def test_failed_public_close_aborts_and_reports_failure() -> None:
     assert conn.aborted
 
 
-async def test_expired_close_child_exception_is_retrieved() -> None:
+async def test_expired_close_child_exception_is_retrieved(pg_clock) -> None:
     release = asyncio.Event()
     errors: list[dict[str, Any]] = []
 
@@ -206,8 +218,8 @@ async def test_expired_close_child_exception_is_retrieved() -> None:
     loop.set_exception_handler(lambda _, context: errors.append(context))
     try:
         with pytest.raises(TimeoutError):
-            await pg.close_owned(conn, end=time.monotonic() + 0.01)
-        assert conn.aborted
+            await pg.close_owned(conn, end=pg_clock() + 0.01)
+        assert conn.started.is_set() and conn.aborted  # the close ran, then the deadline cut it
         release.set()
         await asyncio.sleep(0)
         await asyncio.sleep(0)
@@ -266,7 +278,7 @@ async def test_successful_migration_still_reports_context_exit_failure(
 
 @pytest.mark.parametrize("cancel_work", [False, True])
 async def test_second_cancellation_during_migration_context_exit_keeps_first_failure(
-    monkeypatch, tmp_path, cancel_work
+    monkeypatch, tmp_path, cancel_work, pg_clock
 ) -> None:
     import contextlib
 
@@ -298,21 +310,22 @@ async def test_second_cancellation_during_migration_context_exit_keeps_first_fai
     monkeypatch.setattr(pg, "_RELEASE_TIMEOUT_S", 0.1)
     task = asyncio.create_task(pg_migrate.migrate(tmp_path, connect=connect, schema="test"))
     await asyncio.wait_for(started.wait(), 1)
-    before = time.monotonic()
+    before = pg_clock()
     if cancel_work:
         task.cancel("first cancellation")
     await asyncio.wait_for(exiting.wait(), 1)
     task.cancel("second cancellation")
+    done, _ = await asyncio.wait({task}, timeout=0.3)
+    assert task in done and pg_clock() == before  # ended without waiting out a deadline
     with pytest.raises(BaseException) as result:
-        await asyncio.wait_for(task, 0.3)
-    assert time.monotonic() - before < 0.3
+        await task
     assert result.value is observed[0]
     assert (
         isinstance(result.value, asyncio.CancelledError)
         if cancel_work
         else result.value is original
     )
-    assert len(conn.timeouts) == 1
+    assert conn.timeouts == [pytest.approx(0.1)]
     assert conn.aborted
 
 
@@ -336,12 +349,12 @@ async def test_failed_migration_abort_preserves_first_and_finishes_context(
         error(original_kind, "migration failed"),
         error(abort_kind, "abort failed"),
     )
-    events, first, exits, ends, retrieved, triples = [], [], [], [], [], []
+    events, first, exits, ends, retrieved, triples, closed_at = [], [], [], [], [], [], []
     conn = Connection()
     real_wait, real_failed, real_retrieve = (
         asyncio.wait,
         pg_migrate._failed_migration,
-        pg._retrieve_task,
+        pg.retrieve_task,
     )
 
     class Context:
@@ -360,6 +373,7 @@ async def test_failed_migration_abort_preserves_first_and_finishes_context(
     async def close(_conn, *, end):
         assert _conn is conn
         ends.append(end)
+        closed_at.append(time.monotonic())
         events.append("close")
 
     async def failed(cm, actual_conn, task, observed, end):
@@ -368,7 +382,8 @@ async def test_failed_migration_abort_preserves_first_and_finishes_context(
         return await real_failed(cm, actual_conn, task, observed, end)
 
     async def wait(tasks, *, timeout):  # noqa: ASYNC109 — asyncio.wait test seam.
-        assert 0 <= timeout <= max(0, ends[0] - time.monotonic()) + 0.01
+        # The code reads its clock after close, so a pause in between cannot break this.
+        assert 0 <= timeout <= max(0, ends[0] - closed_at[0])
         if seam == "reap" and "reap" not in events:
             events.append("reap")
             raise asyncio.CancelledError("second signal during reap")
@@ -387,7 +402,7 @@ async def test_failed_migration_abort_preserves_first_and_finishes_context(
     monkeypatch.setattr(pg, "close_owned", close)
     monkeypatch.setattr(conn, "terminate", abort)
     monkeypatch.setattr(asyncio, "wait", wait)
-    monkeypatch.setattr(pg, "_retrieve_task", retrieve)
+    monkeypatch.setattr(pg, "retrieve_task", retrieve)
     try:
         await pg_migrate.migrate(tmp_path, connect=Context, schema="test")
     except BaseException as observed:  # noqa: BLE001 — native test failures must remain inert.

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from server.core import org_registry
 from server.core.repo_base import _CHClient, _default_client
 
 
@@ -50,11 +51,20 @@ async def list_active(
     (org, namespace, schema hash) in `waiting`, so the limit counts only
     namespaces a pass can run; a new schema hash ends the wait."""
     ch = ch or _default_client()
+    params: dict[str, Any] = {
+        "a_org": after[0] if after else "",
+        "a_ns": after[1] if after else "",
+        "o_org": only[0] if only else "",
+        "o_ns": only[1] if only else "",
+        "waiting": list(waiting or []),
+        "lim": int(limit),
+    }
+    off = org_registry.ch_refused_sql("s.org", exclude_orgs, params, "off")
     rows: list[dict[str, Any]] = await ch.query_all(
         "SELECT s.org AS org, s.namespace AS namespace, s.schema_json AS schema_json, "
         "s.schema_sha256 AS schema_sha256 "
         "FROM loom.profile_schemas AS s FINAL "
-        "WHERE s.tombstoned_at IS NULL AND NOT has({off:Array(String)}, s.org) "
+        f"WHERE s.tombstoned_at IS NULL{off} "
         # A deactivated namespace waits; one never registered has no row and is served.
         "AND (s.org, s.namespace) NOT IN "
         "(SELECT org, namespace FROM loom.namespaces FINAL WHERE active = false) "
@@ -64,14 +74,6 @@ async def list_active(
         # Those after the cursor first (false sorts first), then from the start.
         "ORDER BY (s.org, s.namespace) <= ({a_org:String}, {a_ns:String}), s.org, s.namespace "
         "LIMIT {lim:UInt32}",
-        params={
-            "off": exclude_orgs,
-            "a_org": after[0] if after else "",
-            "a_ns": after[1] if after else "",
-            "o_org": only[0] if only else "",
-            "o_ns": only[1] if only else "",
-            "waiting": list(waiting or []),
-            "lim": int(limit),
-        },
+        params=params,
     )
     return rows

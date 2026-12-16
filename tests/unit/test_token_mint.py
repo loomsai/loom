@@ -73,11 +73,81 @@ def grants(monkeypatch: pytest.MonkeyPatch) -> dict[tuple[str, str, str], Role]:
 
 
 async def _setup(monkeypatch: pytest.MonkeyPatch, caller: AuthInfo, body: dict) -> dict[str, Any]:
-    monkeypatch.setattr(
-        "server.auth.bearer.verify_bearer", AsyncMock(side_effect=lambda token: caller)
-    )
+    monkeypatch.setattr("server.auth.bearer.verify_bearer", AsyncMock(return_value=caller))
     request: Any = SimpleNamespace(headers={"Authorization": "Bearer t"}, state=SimpleNamespace())
     return await me.me_service_accounts_create(request, body)
+
+
+@pytest.mark.asyncio
+async def test_capture_issuance_reports_unverified_authorization_as_unavailable(
+    monkeypatch: pytest.MonkeyPatch, grants: dict
+) -> None:
+    from server.auth.fail_closed import note_unreadable
+    from server.core.errors import BackendUnavailableError
+
+    async def unreadable_check(*args: Any, **kwargs: Any) -> None:
+        note_unreadable()
+        raise PermissionError("authorization could not be verified")
+
+    monkeypatch.setattr(authz, "_check_authorized_claims", unreadable_check)
+    with pytest.raises(BackendUnavailableError):
+        await _setup(
+            monkeypatch,
+            _caller(),
+            {"namespaces": [{"namespace": "a", "role": "writer"}], "capture_origin": "codex"},
+        )
+    assert not saved
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("admin", [False, True])
+async def test_only_an_admin_of_the_namespace_issues_a_captured_credential(
+    monkeypatch: pytest.MonkeyPatch, grants: dict, admin: bool
+) -> None:
+    async def admin_of(org: str, namespace: str, subject: str) -> bool:
+        return admin
+
+    monkeypatch.setattr(me.me_callers, "caller_admin_of", admin_of)
+    grants[("o", "a", "alice")] = Role.ADMIN if admin else Role.WRITER
+    body = {"namespaces": [{"namespace": "a", "role": "writer"}], "capture_origin": "codex"}
+    if not admin:
+        with pytest.raises(HTTPException) as err:
+            await _setup(monkeypatch, _caller(), body)
+        assert err.value.status_code == 403 and not saved
+        return
+    out = await _setup(monkeypatch, _caller(), body)
+    assert verify_token(out["token"]).capture_origin == "codex" and saved
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("origin", "roles", "parent", "personal", "auth"),
+    [
+        ("cursor", {"a": "writer"}, {}, False, True),
+        ("codex", {"*": "writer"}, {}, False, True),
+        ("codex", {"a": "writer", "b": "writer"}, {}, False, True),
+        ("codex", {"a": "viewer"}, {}, False, True),
+        ("codex", {"a": "admin"}, {}, False, True),
+        ("codex", {"a": "writer"}, {}, True, True),
+        ("codex", {"a": "writer"}, {}, False, False),
+        ("codex", {"a": "writer"}, {"capture_origin": "claude-code"}, False, True),
+    ],
+    ids=["unknown", "star", "two", "viewer", "admin", "personal", "auth_off", "captured_parent"],
+)
+async def test_a_captured_credential_outside_one_writer_namespace_is_a_422(
+    monkeypatch: pytest.MonkeyPatch,
+    origin: str,
+    roles: dict[str, str | None],
+    parent: dict[str, Any],
+    personal: bool,
+    auth: bool,
+) -> None:
+    admin_check = AsyncMock(return_value=True)
+    monkeypatch.setattr(me.me_callers, "caller_admin_of", admin_check)
+    monkeypatch.setattr(type(settings), "auth_actually_required", lambda self: auth)
+    with pytest.raises(HTTPException) as err:
+        await me._check_capture_credential(origin, _caller(**parent), roles, personal=personal)
+    assert err.value.status_code == 422 and not admin_check.called
 
 
 def _caller(**kw: Any) -> AuthInfo:
@@ -114,6 +184,7 @@ async def test_the_default_token_follows_live_grants_and_drops_org_wide_roles(
         "vscode",
         "cline",
         "windsurf",
+        "devin",
         "zed",
         "gemini",
         "opencode",
@@ -366,15 +437,18 @@ async def test_a_namespace_named_before_star_is_where_it_saves(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error", ["BackendUnavailableError", "BackendTimeoutError", "OverloadedError"]
+)
 async def test_an_unreadable_default_still_hands_over_the_saved_token(
-    monkeypatch: pytest.MonkeyPatch, grants: dict
+    monkeypatch: pytest.MonkeyPatch, grants: dict, error: str
 ) -> None:
-    # The token is minted and listed before its default is asked: a 503 then
+    # The token is minted and listed before its default is asked: a 503 or 504 then
     # would leave it unseen and a retry would mint another.
-    from server.core.errors import BackendUnavailableError
+    from server.core import errors
 
     async def unreadable(auth: Any, org: str) -> str:
-        raise BackendUnavailableError("grants could not be read")
+        raise getattr(errors, error)("grants could not be read")
 
     monkeypatch.setattr(me, "default_namespace", unreadable)
     out = await _setup(monkeypatch, _caller(), {})
@@ -494,8 +568,11 @@ async def test_the_identity_saves_to_reads_is_the_one_the_token_verifies_as(
         delegated = dataclasses.replace(delegated, saves_to="a")
     verified = verify_token(delegated.mint("sa:cursor-ab12cd"))
     built = delegated.as_auth("sa:cursor-ab12cd")
-    # Set at verification only: the token's id and its iat/exp.
-    minted_only = {"token_id", "issued_at", "expires_at"}
+    # Verification attaches both token metadata and the checked signing-key identity.
+    minted_only = {"token_id", "issued_at", "expires_at", "signing_authority"}
+    assert built.signing_authority is None
+    assert isinstance(verified.signing_authority, jwt_mod.SigningAuthority)
+    assert verified.signing_authority.current()
     for field in dataclasses.fields(AuthInfo):
         if field.name not in minted_only:
             assert getattr(built, field.name) == getattr(verified, field.name), field.name

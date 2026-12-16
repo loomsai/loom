@@ -2,8 +2,8 @@
 
 A sorting key or a partition key is CREATE-only: ClickHouse changes neither in
 place (it only appends new columns to a sorting key). The new layout needs a
-new table, the rows copied into it, and `EXCHANGE TABLES`. A copy at boot is
-not acceptable, so a migration only declares the target:
+new table, the rows copied into it, and `EXCHANGE TABLES`. On a server a copy at
+boot is not acceptable, so a migration only declares the target:
 
     -- loom: rebuild-if-empty code_test_facets
     CREATE TABLE loom.code_test_facets ( ...every column... ) ... ORDER BY (...);
@@ -14,15 +14,20 @@ operator tool (`scripts/ops/table_rebuild.py`) both read it from the file.
 What the runner does with each declared table:
 
 - its live sorting and partition key already match the target (the operator
-  ran the tool first): nothing, and the file records;
+  ran the tool first): nothing, and the file records; on chDB, a `<t>_rebuild`
+  a stopped boot left in the old layout is dropped;
 - it is empty (a fresh install): a twin with the target DDL is exchanged in and
   the old, empty table dropped, which is instant;
-- it holds rows: the file fails, naming the tool. A boot never copies rows.
+- it holds rows: the file fails, naming the tool. A boot never copies rows,
+  except on chDB (Loom Lite): one process opens the store and nothing else
+  writes while it boots, so the runner copies the rows into the twin itself.
 
 The target must restate the live table's columns exactly (names, types,
 defaults, codecs): the swap changes where rows sit, not what a serving build
 reads or writes, so it stays additive. Both the runner and the tool check it
-against the live table before any exchange.
+against the live table before any exchange. The target states a vector column
+plain; the twin takes the live column's type and codec (`twin_ddl`), which the
+install decided.
 """
 
 from __future__ import annotations
@@ -39,6 +44,13 @@ from typing import Any
 
 from server.core.paths import MIGRATIONS_DIR
 from server.core.schema.journal import sorted_migrations, split_statements
+from server.core.schema.vector_codec_ddl import (
+    CODEC_SETTINGS_SQL,
+    CODED_TABLES,
+    CodecSettings,
+    statement_settings,
+    vector_column_re,
+)
 
 TWIN_SUFFIX = "_rebuild"
 PRE_SUFFIX = "_pre_rebuild"  # the old table after the tool's swap, kept for rollback
@@ -47,7 +59,9 @@ TOOL = "scripts/ops/table_rebuild.py"
 _DIRECTIVE_RE = re.compile(
     r"^--[ \t]*loom:[ \t]*rebuild-if-empty[ \t]+(\w+)[ \t]*(?:--.*)?$", re.MULTILINE
 )
-_TARGET_RE = re.compile(r"^\s*CREATE\s+TABLE\s+loom\.(\w+)\s*\(", re.IGNORECASE)
+_CREATE_RE = re.compile(
+    r"^\s*CREATE\s+TABLE\s+(IF\s+NOT\s+EXISTS\s+)?loom\.(\w+)\s*\(", re.IGNORECASE
+)
 _ORDER_RE = re.compile(r"^\s*ORDER BY\s+(.+?)\s*$", re.MULTILINE)
 _PARTITION_RE = re.compile(r"^\s*PARTITION BY\s+(.+?)\s*$", re.MULTILINE)
 CONSISTENT = {"select_sequential_consistency": 1}
@@ -72,8 +86,14 @@ def declared_tables(sql: str) -> list[str]:
 
 def target_table(stmt: str) -> str | None:
     """`x` for a bare `CREATE TABLE loom.x (` statement (no IF NOT EXISTS), else None."""
-    m = _TARGET_RE.match(stmt)
-    return m.group(1) if m else None
+    m = _CREATE_RE.match(stmt)
+    return m.group(2) if m and not m.group(1) else None
+
+
+def created_table(stmt: str) -> str | None:
+    """`x` for a `CREATE TABLE [IF NOT EXISTS] loom.x (` statement, else None."""
+    m = _CREATE_RE.match(stmt)
+    return m.group(2) if m else None
 
 
 def _split_top(expr: str) -> list[str]:
@@ -121,6 +141,14 @@ def layout_of(stmt: str) -> Layout:
     )
 
 
+def without_partition_key(stmt: str) -> str:
+    """`stmt` without the `PARTITION BY` line `layout_of` reads; unchanged if it has none."""
+    part = _PARTITION_RE.search(stmt)
+    if part is None:
+        return stmt
+    return stmt[: part.start()] + stmt[part.end() :].removeprefix("\n")
+
+
 def twin_statement(stmt: str, table: str, twin: str) -> str:
     """The target statement creating `loom.<twin>` instead of `loom.<table>`."""
     pat = rf"(CREATE\s+TABLE\s+loom\.){re.escape(table)}\b"
@@ -128,6 +156,26 @@ def twin_statement(stmt: str, table: str, twin: str) -> str:
     if n != 1:
         raise ValueError(f"not the target statement of loom.{table}")
     return out
+
+
+def twin_ddl(ch: Any, table: str, stmt: str) -> tuple[str, dict[str, int]]:
+    """The statement creating `loom.<table>_rebuild` from the target, and the
+    settings to send with it. Each vector column takes the live column's type
+    and codec: the runner codes it at install time where the server allows
+    (`vector_codec_ddl`), so the file cannot state it."""
+    if table in CODED_TABLES:
+        live = columns(ch, table)
+        for name in CODED_TABLES[table][0]:
+            found = vector_column_re(name).search(stmt)
+            if found and name in live:
+                col_type, codec = live[name][0], live[name][3]
+                restated = f"`{name}` {col_type}{found.group(1)}" + (f" {codec}" if codec else "")
+                stmt = stmt[: found.start()] + restated + stmt[found.end() :]
+    settings: dict[str, int] = {}
+    if "Quantized(" in stmt:
+        rows = ch.query(CODEC_SETTINGS_SQL).result_rows
+        settings = statement_settings(stmt, CodecSettings.from_rows(rows))
+    return twin_statement(stmt, table, table + TWIN_SUFFIX), settings
 
 
 def find_target(table: str, mig_dir: Path = MIGRATIONS_DIR) -> tuple[str, str]:
@@ -210,18 +258,27 @@ def state(ch: Any, table: str, stmt: str) -> tuple[str, int]:
 
 
 def preflight(ch: Any, sql: str) -> dict[str, tuple[str, int]]:
-    """The state of every table `sql` declares; raises RebuildBlocked naming
-    every table that holds rows in the old layout."""
+    """The state of every table `sql` declares. On a server it raises
+    RebuildBlocked naming every table that holds rows in the old layout."""
     tables = declared_tables(sql)
     targets = {t: s for s in split_statements(sql) if (t := target_table(s)) in tables}
     missing = [t for t in tables if t not in targets]
     if missing:
         raise ValueError(f"rebuild-if-empty without a `CREATE TABLE loom.<t>` target: {missing}")
     states = {t: state(ch, t, targets[t]) for t in tables}
+    copies = copies_at_boot()
     for t, (s, n) in states.items():
-        print(f"    · loom.{t}: " + _STATE_TEXT[s].format(n=n))
+        text = _STATE_TEXT[s].format(n=n)
+        if s == "blocked" and copies:
+            text += "; a boot on chDB copies them into the target layout"
+        if s == "matches" and copies and has_old_twin(ch, t, targets[t]):
+            text = (
+                "already has the target layout; the old table a stopped boot left, "
+                f"loom.{t}{TWIN_SUFFIX}, is dropped"
+            )
+        print(f"    · loom.{t}: {text}")
     blocked = {t: n for t, (s, n) in states.items() if s == "blocked"}
-    if blocked:
+    if blocked and not copies:
         raise RebuildBlocked(
             "these tables hold rows in the old layout: "
             + ", ".join(f"loom.{t} ({n} rows)" for t, n in blocked.items())
@@ -240,28 +297,63 @@ _STATE_TEXT = {
 }
 
 
+def copies_at_boot() -> bool:
+    """chDB (Loom Lite): one process opens the store, there is no replica and no
+    rolling deploy, and nothing writes while it boots, so the runner copies a
+    declared table's rows itself. Lite ships no operator tool to run first."""
+    from server.settings import settings
+
+    return settings.storage == "chdb"
+
+
+def has_old_twin(ch: Any, table: str, stmt: str) -> bool:
+    """Whether `<table>_rebuild` exists in a layout other than the target."""
+    return live_layout(ch, table + TWIN_SUFFIX) not in (None, layout_of(stmt))
+
+
 def apply(ch: Any, table: str, stmt: str) -> None:
-    """Bring one declared table to its target layout without copying rows."""
+    """Bring one declared table to its target layout. Only on chDB does it copy
+    rows (`copies_at_boot`)."""
     kind, _ = state(ch, table, stmt)
+    twin = table + TWIN_SUFFIX
+    copies = copies_at_boot()
     if kind == "matches":
+        if copies and has_old_twin(ch, table, stmt):
+            # The old table of a boot that stopped after its exchange, with every row.
+            # On a server it is the operator tool's, kept for `--rollback`.
+            ch.command(f"DROP TABLE loom.{twin} SYNC")
         return
     if kind == "missing":
         ch.command(stmt)
         return
-    if kind == "blocked":
+    if kind == "blocked" and not copies:
         raise RebuildBlocked(
             f"loom.{table} holds rows; run {TOOL} --table {table} --dry-run, then --yes, first"
         )
+    create, settings = twin_ddl(ch, table, stmt)
+    exchange_twin(ch, table, create, settings, copy_rows=kind == "blocked")
+
+
+def exchange_twin(
+    ch: Any, table: str, create: str, settings: dict[str, int], *, copy_rows: bool = False
+) -> None:
+    """Create `loom.<table>_rebuild` with `create`, exchange it in and drop the old
+    table. `copy_rows` copies the table's rows into the twin first (chDB only,
+    `copies_at_boot`); without it the table is empty."""
     twin = table + TWIN_SUFFIX
+    copies = copies_at_boot()
     if live_layout(ch, twin) is not None:
-        if row_count(ch, twin):
+        # On chDB that twin is the copy of a boot that stopped before its exchange.
+        if row_count(ch, twin) and not copies:
             raise RebuildBlocked(f"loom.{twin} holds rows: a {TOOL} run is in progress")
         ch.command(f"DROP TABLE loom.{twin} SYNC")
-    ch.command(twin_statement(stmt, table, twin))
+    ch.command(create, settings=settings or None)
     same_columns(ch, table, twin)
+    if copy_rows:
+        ch.command(copy_sql(table, twin, insertable_columns(ch, table)))
     ch.command(f"EXCHANGE TABLES loom.{table} AND loom.{twin}")
-    # A write that raced the exchange sits in the old table; move it over.
-    if row_count(ch, twin):
+    # A write that raced the exchange of an empty table sits in the old one; move it over.
+    if not copy_rows and row_count(ch, twin):
         ch.command(copy_sql(twin, table, insertable_columns(ch, table)))
     ch.command(f"DROP TABLE loom.{twin} SYNC")
 
@@ -327,12 +419,22 @@ def table_row(ch: Any, name: str) -> tuple[str, str, Any] | None:
     return (str(rows[0][0]), str(rows[0][1]), rows[0][2]) if rows else None
 
 
+def flush_async_queue(ch: Any, table: str) -> None:
+    """Write out the inserts of `loom.<table>` still in the async insert queue. chDB
+    (`LOOM_STORAGE=chdb`) starts no queue and refuses the flush: there an
+    `async_insert=1` insert has been written by the time it returns."""
+    from server.settings import settings
+
+    if settings.storage != "chdb":
+        ch.command(f"SYSTEM FLUSH ASYNC INSERT QUEUE loom.{table}")
+
+
 def swap_in(ch: Any, table: str) -> None:
     """Exchange the twin in and rename the old table to the rollback copy, the
     two statements under held signals; then stop the copy's merges."""
     twin, pre = table + TWIN_SUFFIX, table + PRE_SUFFIX
     try:  # an insert still in the async queue at the swap fails with code 741
-        ch.command(f"SYSTEM FLUSH ASYNC INSERT QUEUE loom.{table}")
+        flush_async_queue(ch, table)
     except Exception as e:  # noqa: BLE001 - a narrower window, not a precondition
         log("could not flush the async insert queue:", str(e)[:120])
     with signals_deferred():

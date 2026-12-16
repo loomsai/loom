@@ -10,10 +10,13 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any, NamedTuple
 
+from server.core import pg
 from server.core.ch_params import fitting
+from server.core.hashing import hash_text
 from server.core.repo_base import query_all_sliced
 from server.memory.app.retrieval.side_legs import exclude_pooled
 from server.memory.app.set_chunks import set_chunk_identities
+from server.memory.domain.context_block import hit_date_key
 from server.memory.domain.search_parsing import _iso_date
 from server.memory.domain.search_sql import _build_where
 from server.memory.domain.search_types import (
@@ -28,7 +31,9 @@ from server.memory.domain.search_types import (
     row_identity,
     row_key_of,
 )
+from server.memory.store import pg_memory
 from server.memory.store.rows import parse_memory_value
+from server.observability import degradations
 from server.settings import settings
 
 log = logging.getLogger("server.memory.app.retrieval")
@@ -74,6 +79,7 @@ async def _recency_backfill(
             e.user_id AS user_id,
             e.session_id AS session_id,
             e.version AS version,
+            e.content_sha256 AS content_sha256,
             e.tags AS tags
         FROM loom.memory_embeddings AS e FINAL
         WHERE {" AND ".join(where)}
@@ -85,6 +91,7 @@ async def _recency_backfill(
     try:
         rows = await ch.query_all(sql, params=params)
     except Exception as e:  # noqa: BLE001 — an additive leg fails open
+        degradations.partial("memory.search", "recency_backfill_dropped", e)
         log.warning("recency backfill failed (fail-open): %s", e)
         return hits
     floor = min((float(h.rank_score or 0.0) for h in hits), default=0.0)
@@ -108,6 +115,7 @@ async def _recency_backfill(
                 session_id=str(r.get("session_id") or ""),
                 identity=row_identity(r),
                 version=int(r.get("version") or 0),
+                content_sha256=hash_text(r.get("content_sha256")),
                 tags=[str(t) for t in (r.get("tags") or []) if t],
                 score_components={"recency_backfill": 1.0, "rank_score": float(floor)},
             )
@@ -295,6 +303,7 @@ async def _set_chunk_rows(
         )
         values = await _row_values(ch, q, served)
     except Exception as e:  # noqa: BLE001 — naming a chunk's row never fails a search
+        degradations.partial("memory.search", "set_chunks_dropped", e)
         log.warning("set chunk rows read failed; this pool's set chunks are dropped: %s", e)
         return {}
     by_writer: dict[tuple[str, str, str], list[ChunkId]] = {}
@@ -326,7 +335,15 @@ async def _row_values(
     ch: _CHClient, q: SearchQuery, rows: list[dict[str, Any]]
 ) -> dict[RowKey, tuple[str, str]]:
     """The current stored value text and memory_type of each live row, read by
-    `loom.memory`'s sort-key prefix a form field at a time."""
+    `loom.memory`'s sort-key prefix a form field at a time; under Postgres from the
+    rows' heads."""
+    keys = sorted({(r["agent"], r["user_id"], r["session_id"], r["memory_key"]) for r in rows})
+    if pg.enabled():
+        heads = await pg_memory.heads_by_keys([(q.org, q.namespace, *k) for k in keys])
+        return {
+            row_key_of(q.namespace, h): (str(h["value"]), str(h["memory_type"]))
+            for h in heads.values()
+        }
     sql = """
         SELECT agent, user_id, session_id, memory_key, memory_type, value
         FROM loom.memory FINAL
@@ -336,7 +353,6 @@ async def _row_values(
               IN {rows:Array(Tuple(String, String, String, String))}
           AND tombstoned_at IS NULL
     """
-    keys = sorted({(r["agent"], r["user_id"], r["session_id"], r["memory_key"]) for r in rows})
     found = await query_all_sliced(ch, sql, {"org": q.org, "ns": q.namespace, "rows": keys}, "rows")
     return {row_key_of(q.namespace, r): (str(r["value"]), str(r["memory_type"])) for r in found}
 
@@ -376,24 +392,13 @@ def effective_chunk_floor(min_share: float, max_share: float) -> float:
     return max(0.0, min(float(min_share), float(max_share)))
 
 
-def _hit_date_key(h: Any) -> str:
-    """A sortable date for one hit: `valid_at`, else the event anchor, else
-    `created_at`, normalised to `YYYY-MM-DD HH:MM:SS`; '' when undated (the
-    epoch sentinel the chunk leg emits for an undated row counts as undated)."""
-    for attr in ("valid_at", "temporal_anchor", "created_at"):
-        raw = str(getattr(h, attr, "") or "").strip().replace("T", " ")
-        if raw and not raw.startswith("1970-01-01"):
-            return raw[:19]
-    return ""
-
-
 def recency_pool_scores(hits: Sequence[Any], *, weight: float) -> list[float]:
     """Rank-relative recency over one pool, one boost per
     input position. The newest dated hit gains `weight`, each older date
     half of the one before it; hits sharing a date share a rank; an undated
     hit gains nothing. A pool with fewer than two dated hits has no order
     to express and gains nothing. Pure."""
-    dated = [(i, _hit_date_key(h)) for i, h in enumerate(hits)]
+    dated = [(i, hit_date_key(h)) for i, h in enumerate(hits)]
     dated = [(i, d) for i, d in dated if d]
     distinct = sorted({d for _i, d in dated}, reverse=True)
     if weight <= 0.0 or len(distinct) < 2:

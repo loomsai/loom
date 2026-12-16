@@ -69,3 +69,9 @@ class PushStatusOutput(BaseModel):
     verification_token: str = Field(default="", repr=False)
     channels: int = 0
     expires_at: float = 0
+    last_delivery_at: str = Field(
+        default="",
+        description="When a verified change notification last recorded a sync request for "
+        "this source, ISO UTC; a notification that joined a waiting request does not move "
+        "it; empty when none has.",
+    )

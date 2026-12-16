@@ -1,7 +1,8 @@
-import { cleanup, render, screen, waitFor, within } from "../test/rtl";
+import { act, cleanup, render, screen, waitFor, within } from "../test/rtl";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MemoryListEntry, MyNamespaceEntry, WhoAmI } from "../api";
+import { openMemoriesSearching } from "../lib/memoriesSearch";
 import { useStore } from "../lib/state";
 import { resetNamespaceRoleCache } from "../lib/namespaceRole";
 import { Recent } from "./Recent";
@@ -84,7 +85,13 @@ describe("Memories: filtering by tags", () => {
   });
   afterEach(() => {
     cleanup();
-    useStore.setState({ whoami: null, myNamespaces: null, identity: null, memoryTagFilter: null });
+    useStore.setState({
+      whoami: null,
+      myNamespaces: null,
+      identity: null,
+      memoryTagFilter: null,
+      pendingMemoriesSearch: undefined,
+    });
   });
 
   async function openMemories() {
@@ -136,6 +143,23 @@ describe("Memories: filtering by tags", () => {
     await openMemories();
     expect(shown()).toEqual(["both", "storage_only"]);
     expect(screen.getByLabelText("Search memories")).toHaveValue("tag:storage");
+  });
+
+  // Fails if the search an assistant card opens Memories with is not applied, on the way
+  // in or with the list already drawn, or is applied a second time.
+  it("a search another surface opens the page with replaces the search, once", async () => {
+    const open = () => openMemoriesSearching("agent:claude-desktop", () => useStore.getState().navigate("memories"));
+    open();
+    await openMemories();
+    const search = screen.getByLabelText("Search memories");
+    expect(search).toHaveValue("agent:claude-desktop");
+    expect(useStore.getState().pendingMemoriesSearch).toBeUndefined();
+
+    await userEvent.clear(search);
+    await userEvent.type(search, "tag:storage");
+    act(open);
+    expect(search).toHaveValue("agent:claude-desktop");
+    expect(useStore.getState().pendingMemoriesSearch).toBeUndefined();
   });
 
   // The namespace holds more than a page: the filter is asked of the server, so a match

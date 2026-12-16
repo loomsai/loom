@@ -124,7 +124,7 @@ export function signupName({ user, host, client }) {
 export async function ensureCredential({
   env = process.env,
   paths = {},
-  fetchImpl = fetch,
+  fetchImpl,
   hasToken = false,
   client = "claude-code",
   serverUrl,
@@ -141,7 +141,7 @@ export async function ensureCredential({
 } = {}) {
   const plan = planSignup(env, { hasToken });
   if (!plan.run) return { status: hasToken ? "present" : "off", reason: plan.reason };
-  const base = String(serverUrl || "").replace(/\/+$/, "");
+  const base = String(serverUrl || "");
   if (!base) return { status: "error", reason: "no server url" };
   const configPath = paths.configPath || loomConfigPath(env);
   const dir = dirname(configPath);
@@ -226,7 +226,7 @@ export function renderFirstSessionNotice(result, serverUrl) {
     case "unavailable":
       return (
         `Loom: no credential, and ${base} does not offer self-signup. Tell the user once: get a token at ` +
-        `${base}/ (Settings → Tokens), then \`claude plugin install loom@loom --config token=…\` or save it to ~/.loom/token.`
+        `${base}/ (Settings → Tokens), then \`claude plugin install clickhouse-loom@loom --config token=…\` or save it to ~/.loom/token.`
       );
     case "rate_limited":
       return `Loom: no credential; ${base} rate-limited sign-up for this address — the next session retries.`;

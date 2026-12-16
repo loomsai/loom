@@ -1,24 +1,32 @@
-"""loom.graph_projections: the graph projections in flight and each namespace's last
-graph write, read by every process.
+"""The graph projections in flight and each namespace's last graph write, read by every
+process, in the store of the deployment's authority.
 
-Every stamp is the server's clock (`now64(3)`), so no Loom host's clock decides
-when a walk is stale or when a row goes stale. The table is a KeeperMap
-(`KeeperLayout`): a projection holds one of `SLOTS` keys of its namespace, claimed by
-a strict INSERT and deleted at its end, or left to go stale when its begin is
-uncertain; one more key holds the namespace's last graph write, raised by a
-version-checked UPDATE. A walk reads only its namespace's keys, by primary key, from
-the one Keeper every replica shares (read-after-write across replicas needs the
-Keeper's `quorum_reads`: docs/architecture/clickhouse.md).
+`loom.graph_inflight` and `loom.graph_writes` (`PostgresLayout`) under the Postgres
+authority: a projection is a row keyed by a random token, deleted at its end whatever its
+begin answered, and a namespace's writes raise its `generation` by one, stamped by the
+Postgres clock (docs/architecture/rolling-upgrades.md, "The entity graph's marks in
+Postgres").
+
+`loom.graph_projections` (`KeeperLayout`) under the ClickHouse authority: every stamp is
+the ClickHouse server's clock (`now64(3)`), so no Loom host's clock decides when a walk
+is stale or when a row goes stale. The table is a KeeperMap: a projection holds one of
+`SLOTS` keys of its namespace, claimed by a strict INSERT and deleted at its end, or left
+to go stale when its begin is uncertain; one more key holds the namespace's last graph
+write, raised by a version-checked UPDATE. A walk reads only its namespace's keys, by
+primary key, from the one Keeper every replica shares (read-after-write across replicas
+needs the Keeper's `quorum_reads`: docs/architecture/clickhouse.md).
 """
 
 from __future__ import annotations
 
 import asyncio
 import random
+import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from server.core import pg
 from server.core.datetimes import as_aware_utc
 from server.core.leases import key_exists, lost_race
 from server.core.repo_base import _CHClient, _default_client
@@ -35,12 +43,14 @@ _SEP = "\x1f"
 
 @dataclass(frozen=True)
 class Snapshot:
-    """One read of a namespace: the server's clock at the read, the projections in
-    flight (begun in the last `stale_s`), and the last graph write recorded."""
+    """One read of a namespace: the store's clock at the read, the projections in flight
+    (begun in the last `stale_s`), the last graph write recorded, and in Postgres the
+    namespace's write generation (0 before its first write)."""
 
     now: datetime
     busy: frozenset[str]
     written: datetime | None
+    generation: int | None = None
 
 
 class BeginUncertain(Exception):
@@ -238,16 +248,81 @@ class KeeperLayout:
         return Snapshot(now=now, busy=frozenset(busy), written=written)
 
 
+class PostgresLayout:
+    """`loom.graph_inflight` and `loom.graph_writes`, one pooled statement per call. A
+    walk reads its namespace's rows by primary-key prefix, so there is no slot cap."""
+
+    _BEGIN = """
+        WITH stale AS (
+            DELETE FROM loom.graph_inflight
+            WHERE org = $1 AND namespace = $2
+              AND started_at < clock_timestamp() - make_interval(secs => $4)
+        )
+        INSERT INTO loom.graph_inflight (org, namespace, token) VALUES ($1, $2, $3)
+    """
+    _END = "DELETE FROM loom.graph_inflight WHERE org = $1 AND namespace = $2 AND token = $3"
+    # Rows are locked in byte order, so two flushes over the same namespaces never
+    # wait on each other in a cycle.
+    _NOTE = """
+        INSERT INTO loom.graph_writes AS w (org, namespace, generation, written_at)
+        SELECT k.org, k.namespace, 1, clock_timestamp()
+        FROM unnest($1::text[], $2::text[]) AS k (org, namespace)
+        ORDER BY k.org COLLATE "C", k.namespace COLLATE "C"
+        ON CONFLICT (org, namespace) DO UPDATE
+        SET generation = w.generation + 1,
+            written_at = greatest(w.written_at, clock_timestamp())
+    """
+    _SNAPSHOT = """
+        SELECT clock_timestamp() AS now, w.generation, w.written_at,
+               ARRAY(
+                   SELECT i.token::text FROM loom.graph_inflight i
+                   WHERE i.org = $1 AND i.namespace = $2
+                     AND i.started_at > clock_timestamp() - make_interval(secs => $3)
+               ) AS busy
+        FROM (VALUES (1)) AS one (x)
+        LEFT JOIN loom.graph_writes w ON w.org = $1 AND w.namespace = $2
+    """
+
+    async def begin(self, org: str, namespace: str, *, stale_s: float) -> str:
+        token = str(uuid.uuid4())
+        try:
+            await pg.execute(self._BEGIN, org, namespace, uuid.UUID(token), float(stale_s))
+        except Exception as e:
+            raise BeginUncertain(token, e) from e
+        return token
+
+    async def end(self, org: str, namespace: str, token: str) -> None:
+        # Always safe: no other projection holds this row's fresh token, and a row that
+        # was never inserted or was cleared as stale matches nothing.
+        await pg.execute(self._END, org, namespace, uuid.UUID(token))
+
+    async def note_writes(self, keys: list[tuple[str, str]]) -> None:
+        unique = sorted(set(keys))  # ON CONFLICT cannot update one row twice
+        if unique:
+            await pg.execute(self._NOTE, [o for o, _ in unique], [n for _, n in unique])
+
+    async def snapshot(self, org: str, namespace: str, *, stale_s: float) -> Snapshot:
+        row = await pg.fetchrow(self._SNAPSHOT, org, namespace, float(stale_s))
+        return Snapshot(
+            now=as_aware_utc(row["now"]) or datetime.min,
+            busy=frozenset(str(t) for t in row["busy"] or ()),
+            written=as_aware_utc(row["written_at"]),
+            generation=int(row["generation"] or 0),
+        )
+
+
 _layout = KeeperLayout()
+_pg_layout = PostgresLayout()
 
 
 async def begin(
     org: str, namespace: str, *, stale_s: float, ch: _CHClient | None = None
 ) -> str | None:
-    """Record a projection of (org, namespace) in flight; its token, or None when
-    none was recorded. Raises `BeginUncertain` when it may have been."""
-    ch = ch or _default_client()
-    return await _layout.begin(ch, org, namespace, stale_s=stale_s)
+    """Record a projection of (org, namespace) in flight; its token, or None when none
+    was recorded. Raises `BeginUncertain` when it may have been."""
+    if pg.enabled():
+        return await _pg_layout.begin(org, namespace, stale_s=stale_s)
+    return await _layout.begin(ch or _default_client(), org, namespace, stale_s=stale_s)
 
 
 async def end(
@@ -260,24 +335,30 @@ async def end(
     certain: bool = True,
     ch: _CHClient | None = None,
 ) -> None:
-    """The projection `token` ended `held_s` after its begin (`certain`: the begin
-    is known to have committed). The caller records its write first (`note_writes`)."""
+    """The projection `token` ended `held_s` after its begin (`certain`: the begin is
+    known to have committed; both matter only to the KeeperMap, whose slots are reused).
+    The caller records its write first (`note_writes`)."""
+    if pg.enabled():
+        await _pg_layout.end(org, namespace, token)
+        return
     ch = ch or _default_client()
-    layout = _layout
-    await layout.end(ch, org, namespace, token, held_s=held_s, stale_s=stale_s, certain=certain)
+    await _layout.end(ch, org, namespace, token, held_s=held_s, stale_s=stale_s, certain=certain)
 
 
 async def note_writes(keys: list[tuple[str, str]], *, ch: _CHClient | None = None) -> None:
-    """Each (org, namespace) in `keys` was written to now (the server's clock)."""
-    ch = ch or _default_client()
-    await _layout.note_writes(ch, keys)
+    """Each (org, namespace) in `keys` was written to now (the store's clock)."""
+    if pg.enabled():
+        await _pg_layout.note_writes(keys)
+        return
+    await _layout.note_writes(ch or _default_client(), keys)
 
 
 async def snapshot(
     org: str, namespace: str, *, stale_s: float, ch: _CHClient | None = None
 ) -> Snapshot:
-    ch = ch or _default_client()
-    return await _layout.snapshot(ch, org, namespace, stale_s=stale_s)
+    if pg.enabled():
+        return await _pg_layout.snapshot(org, namespace, stale_s=stale_s)
+    return await _layout.snapshot(ch or _default_client(), org, namespace, stale_s=stale_s)
 
 
 def _reset_for_tests() -> None:

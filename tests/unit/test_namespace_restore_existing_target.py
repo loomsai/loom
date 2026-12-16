@@ -550,3 +550,162 @@ async def test_a_restore_records_itself_after_its_memories_commit(wire, monkeypa
     assert out.restored is True and out.publication_pending is True
     counts = {"memories": 1, "types": 0, "grants": 0, "erased_skipped": 0}
     assert order == ["memories:1", f"audit:{counts}"]
+
+
+# ------------------------------------------------- a required regression suite
+
+_HELD_KEY, _HELD_TEXT = "metric/net_revenue/definition", "Net revenue is gross less refunds."
+
+
+def _held_restore(wire: Any, monkeypatch: pytest.MonkeyPatch, **memory: Any) -> tuple[Any, ...]:
+    """An administrator's restore of one memory under a key a required suite covers
+    with no results recorded, into the soft-deleted target. Returns the client, the
+    input, the batches handed to the insert and the audit rows written."""
+    from server.identity.api.models import _SnapshotMemoryRow
+    from server.memory.app import snapshot_rows
+    from server.memory.domain.suite_gate import Check, SuiteAnswer
+    from server.memory.store import suite_gate
+    from server.observability import audit as _audit
+
+    install, grants = wire
+    grants[(ORG, NS, "owner@x")] = Role.ADMIN
+    ch = install(_deleted_row(), "owner@x", Role.ADMIN)
+    set_current_auth(
+        AuthInfo(
+            subject="owner@x",
+            org=ORG,
+            namespaces=(NS,),
+            roles=(Role.ADMIN,),
+            is_service_account=False,
+        )
+    )
+
+    async def _reader(org: str, namespace: str, pairs: Any, _ch: Any) -> SuiteAnswer:
+        named = [(org, namespace, key, sha) for key, sha in pairs]
+        return SuiteAnswer(frozenset(named), {p: Check("finance", 2, "missing") for p in named})
+
+    written: list[int] = []
+    audited: list[dict[str, Any]] = []
+
+    async def _insert(rows: Any, *, ch: Any) -> bool:
+        written.append(len(rows))
+        return False
+
+    async def _record(*_a: Any, subject: dict[str, Any], **_k: Any) -> str:
+        audited.append(subject)
+        return ""
+
+    monkeypatch.setattr(suite_gate, "_reader", _reader)
+    monkeypatch.setattr(snapshot_rows, "insert_version_rows", _insert)
+    monkeypatch.setattr(_audit, "emit_strict", _record)
+    row = {
+        "memory_id": "33333333-3333-3333-3333-333333333333",
+        "agent": "a",
+        "user_id": "-",
+        "session_id": "-",
+        "run_id": "-",
+        "memory_key": _HELD_KEY,
+        "memory_type": "semantic",
+        "value": json.dumps(_HELD_TEXT),
+        "confidence": 1.0,
+        "source_trace": "",
+        "pinned": False,
+        **memory,
+    }
+    inp = _restore_input()
+    payload = inp.payload.model_copy(
+        update={"memories": [_SnapshotMemoryRow(**row)], "memory_count": 1}
+    )
+    return ch, inp.model_copy(update={"payload": payload}), written, audited
+
+
+@pytest.mark.asyncio
+@pytest.mark.suite_gate
+async def test_a_restore_a_required_suite_holds_changes_no_namespace_row_and_no_grant(
+    wire, monkeypatch
+) -> None:
+    """Fails when a restore a required suite refuses reactivates its soft-deleted
+    target, writes the caller's grant, writes a memory or records itself as done: the
+    same snapshot could then not be restored once results exist."""
+    from server.core.errors import ChecksRequiredError
+    from server.core.hashing import sha256_value
+
+    ch, inp, written, audited = _held_restore(wire, monkeypatch)
+
+    with pytest.raises(ChecksRequiredError) as refused:
+        await namespace_snapshot.handle_namespace_restore(inp)
+
+    assert (ch.inserts, written, audited) == ([], [], [])
+    assert refused.value.extra["held_total"] == 1
+    assert refused.value.extra["held"] == [
+        {
+            "memory_key": _HELD_KEY,
+            "suite": "finance",
+            "revision": 2,
+            "state": "missing",
+            "passed": 0,
+            "failed": 0,
+            "unavailable": 0,
+            "content_sha256": sha256_value(_HELD_TEXT),
+        }
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.suite_gate
+async def test_a_restore_of_text_the_target_serves_is_not_held(wire, monkeypatch) -> None:
+    """Fails when a restore of the text a covered key already serves is refused: it
+    serves no new text, whatever the suite holds for it."""
+    import server.memory.store as store
+
+    ch, inp, written, audited = _held_restore(wire, monkeypatch)
+    read: list[Any] = []
+
+    async def _heads(keys: list[Any], **_: Any) -> dict[Any, Any]:
+        read.extend(keys)
+        return {
+            k: store.MemoryRow(
+                memory_id="44444444-4444-4444-4444-444444444444",
+                org=ORG,
+                namespace=NS,
+                agent="a",
+                user_id="-",
+                session_id="-",
+                memory_key=_HELD_KEY,
+                memory_type="semantic",
+                value=_HELD_TEXT,
+                confidence=1.0,
+                version=7,
+                pinned=True,
+                created_at=BORN,
+                expires_at=None,
+            )
+            for k in keys
+        }
+
+    monkeypatch.setattr(store, "memory_rows_by_identity_keys", _heads)
+
+    out = await namespace_snapshot.handle_namespace_restore(inp)
+
+    assert out.restored is True and written == [1] and len(audited) == 1
+    # Only the head of the row the suites would hold is read.
+    assert read == [(ORG, NS, "a", "-", "-", _HELD_KEY)]
+    assert [r["active"] for r in ch.rows_for("loom.namespaces")] == [True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.suite_gate
+async def test_a_restore_refusal_carries_the_hash_of_a_high_row(wire, monkeypatch) -> None:
+    """Fails when the refusal withholds the content hash of a held row graded `high`:
+    the payload carried the row's value, and results are recorded under that hash."""
+    from server.core.errors import ChecksRequiredError
+    from server.core.hashing import sha256_value
+
+    _ch, inp, _written, _audited = _held_restore(wire, monkeypatch, sensitivity="high")
+
+    with pytest.raises(ChecksRequiredError) as refused:
+        await namespace_snapshot.handle_namespace_restore(inp)
+
+    (entry,) = refused.value.extra["held"]
+    assert entry["content_sha256"] == sha256_value(_HELD_TEXT)
+    assert sha256_value(_HELD_TEXT) in refused.value.message

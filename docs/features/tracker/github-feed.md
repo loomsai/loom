@@ -34,13 +34,15 @@ loom tracker-feed init --org acme --host record.example --database team_feed \
   --writer-user feed_writer
 ```
 
-Initialization creates `github_issues`, `github_prs` and `edges` as definer views.
-Grant the reader access only to those views:
+Initialization creates `github_issues`, `github_prs`, `edges` and
+[`documents`](#issue-documents) as definer views. Grant the reader access only to those
+views:
 
 ```sql
 GRANT SELECT ON team_feed.github_issues TO feed_reader;
 GRANT SELECT ON team_feed.github_prs TO feed_reader;
 GRANT SELECT ON team_feed.edges TO feed_reader;
+GRANT SELECT ON team_feed.documents TO feed_reader;
 ```
 
 [Register the tracker source](record-contract.md#adding-a-tracker-source) in views mode
@@ -52,10 +54,66 @@ setting; production connections use HTTPS.
 
 ## Configure and schedule a repository
 
-Create a read-only fine-grained token or App installation token restricted to the
-repositories being copied. It needs Metadata, Issues and Pull requests read permissions.
-`--read-only-token` is the operator's permission attestation; the CLI cannot certify the
-absence of write grants from a successful request or token prefix.
+The feed reads a repository with one of two credentials: an application key, from which
+every run mints its own token, or a sealed read-only token. Copied repository identities
+keep the spelling in the registered source's allowlist, so namespace filters match even
+if API capitalization differs.
+
+### With an application key
+
+Create a GitHub App whose repository permissions are Metadata, Issues and Pull requests,
+all read-only, and install it on the repository's owner. Mount its private key as a file
+through the scheduler's secret facility, then configure one allowlisted repository and
+schedule `sync` with the same three values:
+
+```bash
+loom tracker-feed configure --org acme --source widgets --repo acme/widgets \
+  --writer-user feed_writer --max-pages 5 \
+  --app-id 123456 --installation-id 7654321 --app-key-file /run/secrets/feed-app.pem
+loom tracker-feed sync --org acme --source widgets --repo acme/widgets \
+  --writer-user feed_writer \
+  --app-id 123456 --installation-id 7654321 --app-key-file /run/secrets/feed-app.pem
+```
+
+`--app-id` is the application's id or client id and `--installation-id` the id of its
+installation on the owner. Each value can come from its variable instead:
+`LOOM_TRACKER_FEED_APP_ID`, `LOOM_TRACKER_FEED_INSTALLATION_ID` and
+`LOOM_TRACKER_FEED_APP_KEY_FILE`. A flag wins over its variable.
+
+At each run the job reads the key file, signs an assertion that lasts ten minutes and
+asks for an [installation token](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation)
+restricted to the configured repository. That token expires after one hour and a run
+lasts at most 120 seconds, so nothing refreshes a token between runs. The key and the
+token stay in the job's memory: neither is written to the record, to ClickHouse or to a
+log. The record stores nothing about the application, and the repository's row holds no
+sealed token.
+
+- A token whose permissions include anything but read, or that states no permissions,
+  is refused before any read. Remove the write permission from the application.
+- A missing value among the three, or a key file that is missing, unreadable or empty,
+  refuses the run before it connects to anything. Such a run hides nothing: the
+  repository's rows stay visible until their visibility observation expires, as for
+  any feed that stops.
+- When GitHub refuses the token during a run, the run mints one more token and scans
+  the interrupted stream again from its stored cursor. A second refusal fails the run.
+- Given the three values, a run ignores a token sealed for the repository and says so in
+  one line on standard error. Run `configure` with the three values to remove the
+  sealed token. `configure` given a token as well, by `--read-only-token`, `--token-env`
+  or a set token variable, seals none and names the variable it did not read in one
+  line on standard error.
+- A repository with no sealed token needs a record of schema version 3 or later. Run
+  the same `init` command again to upgrade an older record, after every scheduled feed
+  job runs a build that reads the current version, 5: an older job refuses the upgraded
+  record.
+- The three values apply to GitHub repositories. A [Linear team](linear-feed.md) given
+  them is refused.
+
+### With a sealed token
+
+Create a read-only fine-grained token restricted to the repositories being copied. It
+needs Metadata, Issues and Pull requests read permissions. `--read-only-token` is the
+operator's permission attestation; the CLI cannot certify the absence of write grants
+from a successful request or token prefix.
 
 Supply that token as `LOOM_TRACKER_FEED_GITHUB_TOKEN` through the secret facility, then
 configure one allowlisted repository:
@@ -69,14 +127,11 @@ loom tracker-feed sync --org acme --source widgets --repo acme/widgets \
 
 Configuration seals the token in the team's feed database. Sync needs the writer
 password and deployment secret root; it does not need the token environment variable.
-Copied repository identities keep the spelling in the registered source's allowlist,
-so namespace filters match even if API capitalization differs.
-App installation tokens [expire after one hour](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation).
-An external secret process must refresh the installation token and rerun `configure`
-before expiry. The feed does not issue or refresh installation tokens.
 Use `--writer-password-env` or `--token-env` to select another credential variable.
 During a root-secret rotation, successful metadata writes reseal credentials opened by
 `LOOM_JWT_SECRET_PREVIOUS`. Complete a successful turn before retiring the previous root.
+
+### Schedule
 
 Schedule `sync` every five minutes or more frequently. Visibility observations expire
 after 15 minutes, hiding the repository if checks stop succeeding. Each job has a
@@ -97,7 +152,7 @@ replica at different times. This is a polling observation with a bounded expiry,
 rather than an instant permission mirror. Normal tracker privacy and direct grant
 checks still apply.
 
-When a repository becomes public, configuration or sync resets its cursors and
+When a repository becomes public, configuration or sync resets its stream cursors and
 scheduled turns replay all streams within the same page budget. An item becomes public
 after its row and stored comments have been refreshed under public observations.
 Deleted upstream rows require erasure of the retained copies; replay cannot refresh them.
@@ -108,11 +163,138 @@ unknown when the source does not provide that evidence.
 The views' `updated_at` tracks item and comment publication in the record, so a comment
 imported after its item remains visible to incremental tracker reads.
 
-Incremental lists do not report deletions. To erase copied content, stop every scheduled
-writer, erase the affected raw rows, comments and repository configuration or cursors,
-and exclude the repository before restarting. Dropping a Loom namespace removes Loom's
-derived data; it does not erase the team's database or backups. Initialization binds a
-record to one deployment and organization. Use a separate record for another deployment.
+## Issue documents
 
+The tracker views serve a cut of each issue: enough to answer which issue is like
+another. The record also holds every issue whole. `feed_documents` has one row per
+issue, and the `documents` view serves it:
+
+| Column                        | Holds                                                                                                               |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `item_id`                     | `<repository>#<number>`, the issue's one address                                                                    |
+| `repository`, `title`, `link` | the repository as the allowlist spells it, the title, the issue's page                                              |
+| `body`                        | the title, one line of state and labels, the whole body, then every comment under its author and time, oldest first |
+| `tags`                        | the labels, then `state:open` or `state:closed`                                                                     |
+| `created_at`, `updated_at`    | the issue's creation, and the latest change to it or to a comment                                                   |
+| `changed_at`                  | when the row was last written in the record; a reader lists by it                                                   |
+| `content_sha256`              | the SHA-256 of `body`; it changes when the text does and not otherwise                                              |
+| `is_private`                  | 1 when the repository, the issue or one of its comments was observed private                                        |
+| `deleted`                     | 1 for an issue retracted upstream or [ignored](#ignored-labels-and-logins), whose `body` is empty                   |
+| `fresh_until`                 | the repository's visibility expiry; after it, the rows are stale                                                    |
+
+`sync` composes the documents of the issues it changed in the same run: the issues it
+wrote and the issues whose comments it wrote. It makes no further request, because the
+text comes from the rows the record already holds. A pull request is not a document. A
+repository with no issue has no row.
+
+The only bound is the size of one document. The body is always kept whole. When the
+text would pass 3,900,000 bytes, the earliest comments are left out, one line before
+the comments says how many, and the row's `comments_omitted` holds that count. An issue
+is never split over several documents.
+
+A run that observes the repository private writes every document of that repository
+that is still stored public again as private, with the time of the observation, so
+`changed_at` moves for each. With none left it reads the documents' keys, no body, and
+writes nothing. A hidden repository keeps its rows; their `fresh_until` is in the past.
+When the repository is public again, a document stays private until a `sync` reads its
+issue or one of its comments again. A rebuild writes a private document as private,
+since it reads nothing from the provider.
+
+`documents` reports on the rows and composes them again:
+
+```bash
+loom tracker-feed documents --org acme --source widgets --writer-user feed_writer
+loom tracker-feed documents --org acme --source widgets --repo acme/widgets \
+  --writer-user feed_writer --rebuild
+```
+
+The output names, for each configured repository of the source, the number of documents
+that are not deleted and the rebuild cursor, with the record's schema version. Without
+`--repo` it covers every configured repository in the source's allowlist. `--rebuild`
+composes every document again from the stored rows, 500 issues at a time, and keeps
+the last issue number it wrote as a cursor in the repository's row. A rebuild that is
+cut resumes after that number on the next `--rebuild`. It repeats at most the last
+batch, and a repeated document replaces itself. A finished rebuild removes the cursor.
+A `sync` of a repository whose row holds a rebuild cursor also goes on with that
+rebuild after its streams: it starts no batch after its 120-second limit and leaves
+the rest to the next turn.
+
+A rebuild and `sync` share the record's one writer lease, which a job takes without
+waiting. A `sync` that fetched before a rebuild batch publishes after it. A `sync`
+that publishes while a batch holds the lease is refused with `FenceUnavailableError`,
+for any repository of the record: it writes nothing, keeps its cursor and repeats the
+scan at its next turn. A rebuild that meets a publication is refused the same way and
+resumes from its cursor on the next `--rebuild` or the repository's next `sync`. A
+`sync` refused at a publication does not renew the repository's visibility, so a
+repository whose every turn is refused for 15 minutes is hidden until its next turn
+succeeds. A `sync` refused while it goes on with a rebuild has already published its
+streams and renewed the visibility; the turn fails and the next one resumes. A rebuild
+holds the lease for most of its run. On a large record, rebuild one repository at a
+time with `--repo`, and check between rebuilds that `sync` succeeds.
+
+The documents need a record of schema version 4 or later. Run the same `init` command
+again to upgrade an older record, after every scheduled feed job runs a build that
+reads the current version, and grant the reader the `documents` view. Until then
+`sync` keeps writing the tracker rows and composes no document.
+
+### Ignored labels and logins
+
+Issues opened by automation, and issues under labels such as spam or duplicates, are
+noise in a document search. `ignore` keeps two lists in the record, one of labels and
+one of logins, and the documents leave out what they name:
+
+```bash
+loom tracker-feed ignore --org acme --source widgets --writer-user feed_writer \
+  --label spam --label duplicate --login release-bot
+loom tracker-feed ignore --org acme --source widgets --writer-user feed_writer \
+  --remove-label duplicate
+loom tracker-feed ignore --org acme --source widgets --writer-user feed_writer
+```
+
+- An issue that carries an ignored label, or whose author is an ignored login, is
+  written with `deleted = 1`, an empty `title` and `body` and no label. A reader takes
+  it for a document that is gone.
+- A comment by an ignored login is left out of the text of every other issue, so the
+  document's `content_sha256` changes. The line that counts comments left out for size
+  does not count it.
+- `--label` and `--login` put a value on its list, and `--remove-label` and
+  `--remove-login` take one off. Each flag repeats. A value matches a stored label or
+  login whole and in the same case, and holds 1 to 256 characters. The two lists hold
+  at most 1,000 values together.
+- The lists belong to the record. They apply to every repository in it, of either
+  provider. For a Linear team a login is the display name the record stores as the
+  author of an issue or a comment.
+
+Every run prints both lists as JSON, with the record's schema version. Beside each
+value, `documents_hidden` is the number of stored issues that carry the label or that
+the login wrote. A run with no list flag changes nothing and prints the same report.
+
+A change of either list writes no document. It sets the rebuild cursor of every
+repository of the record to its first issue. The next `sync` of a repository, or
+`documents --rebuild`, then composes that repository's documents again under the
+changed lists. `documents` shows a `rebuild_cursor` until the repository is done. A
+value taken off a list brings its documents back the same way. A run that names only
+values already on their list, or already off it, changes nothing.
+
+The lists reach the documents only. The tracker's own rows and views keep every issue
+and comment, so tracker reads and their vectors are unchanged. The lists need a record
+of schema version 5: run the same `init` command again, after every scheduled feed job
+runs a build that reads version 5. Until then the documents hold every issue.
+
+The feed needs a registered tracker source. A deployment that wants the documents and
+not the tracker's own vectors sets `LOOM_TRACKER_EMBED_ENABLED=false`, which stops the
+tracker embedding pass.
+
+Incremental lists do not report deletions. To erase copied content, stop every scheduled
+writer, erase the affected raw rows, comments, issue documents (`feed_documents`) and
+repository configuration, cursors and provider marker (`feed_providers`), and exclude
+the repository before restarting. `feed_documents` is the team's to erase: Loom's erasure
+does not reach the record. The ignore lists (`feed_filters`) hold labels and logins,
+which name accounts, and are the team's to erase with the rest.
+Dropping a Loom namespace removes Loom's derived data; it does not erase the team's
+database or backups. Initialization binds a record to one deployment and organization.
+Use a separate record for another deployment.
+
+The same record can also hold Linear teams; see the [Linear feed](linear-feed.md).
 See the [feed architecture](../../architecture/github-feed.md) for cursor boundaries,
 concurrency and ownership.

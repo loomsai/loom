@@ -1,0 +1,409 @@
+{
+  "dataset": "bench/fixtures/service_notes_typed.jsonl",
+  "plan": {
+    "arms": [
+      "loom-extract",
+      "loom-typed",
+      "loom-typed-aa"
+    ],
+    "repeats": 2
+  },
+  "arms": [
+    {
+      "arm": "loom-extract",
+      "available": true,
+      "notes": 3,
+      "skipped": [],
+      "layout": "note",
+      "repeat": 0,
+      "loom_calls": {
+        "plain-002": {
+          "tokens_in": 900,
+          "tokens_out": 40,
+          "written": 1,
+          "types_degraded": []
+        },
+        "negated-011": {
+          "tokens_in": 900,
+          "tokens_out": 40,
+          "written": 1,
+          "types_degraded": []
+        },
+        "cue_free-person-007": {
+          "tokens_in": 900,
+          "tokens_out": 40,
+          "written": 1,
+          "types_degraded": []
+        }
+      },
+      "loom_entities": {
+        "plain-002": {
+          "audit-postgre": "",
+          "eu-west-2": "",
+          "risk team": ""
+        },
+        "negated-011": {
+          "billing-worker": "",
+          "notification-service": ""
+        },
+        "cue_free-person-007": {
+          "auth-gateway": "",
+          "jona": ""
+        }
+      },
+      "loom_triples": {
+        "plain-002": [
+          [
+            "audit-postgre",
+            "depend_on",
+            "x"
+          ]
+        ],
+        "negated-011": [
+          [
+            "notification-service",
+            "depend_on",
+            "x"
+          ]
+        ],
+        "cue_free-person-007": [
+          [
+            "jona",
+            "depend_on",
+            "x"
+          ]
+        ]
+      }
+    },
+    {
+      "arm": "loom-typed",
+      "available": true,
+      "notes": 3,
+      "skipped": [],
+      "layout": "note",
+      "repeat": 0,
+      "loom_calls": {
+        "plain-002": {
+          "tokens_in": 1200,
+          "tokens_out": 40,
+          "written": 1,
+          "types_degraded": []
+        },
+        "negated-011": {
+          "tokens_in": 1200,
+          "tokens_out": 40,
+          "written": 1,
+          "types_degraded": []
+        },
+        "cue_free-person-007": {
+          "tokens_in": 1200,
+          "tokens_out": 40,
+          "written": 1,
+          "types_degraded": []
+        }
+      },
+      "loom_entities": {
+        "plain-002": {
+          "audit-postgre": "service",
+          "eu-west-2": "",
+          "risk team": ""
+        },
+        "negated-011": {
+          "billing-worker": "",
+          "notification-service": "service"
+        },
+        "cue_free-person-007": {
+          "auth-gateway": "",
+          "jona": "service"
+        }
+      },
+      "loom_triples": {
+        "plain-002": [
+          [
+            "audit-postgre",
+            "depend_on",
+            "x"
+          ]
+        ],
+        "negated-011": [
+          [
+            "notification-service",
+            "depend_on",
+            "x"
+          ]
+        ],
+        "cue_free-person-007": [
+          [
+            "jona",
+            "depend_on",
+            "x"
+          ]
+        ]
+      }
+    },
+    {
+      "arm": "loom-typed-aa",
+      "available": true,
+      "notes": 3,
+      "skipped": [],
+      "layout": "note",
+      "repeat": 0,
+      "loom_calls": {
+        "plain-002": {
+          "tokens_in": 1200,
+          "tokens_out": 40,
+          "written": 1,
+          "types_degraded": []
+        },
+        "negated-011": {
+          "tokens_in": 1200,
+          "tokens_out": 40,
+          "written": 1,
+          "types_degraded": []
+        },
+        "cue_free-person-007": {
+          "tokens_in": 1200,
+          "tokens_out": 40,
+          "written": 1,
+          "types_degraded": []
+        }
+      },
+      "loom_entities": {
+        "plain-002": {
+          "audit-postgre": "service",
+          "eu-west-2": "",
+          "risk team": ""
+        },
+        "negated-011": {
+          "billing-worker": "",
+          "notification-service": "service"
+        },
+        "cue_free-person-007": {
+          "auth-gateway": "",
+          "jona": "service"
+        }
+      },
+      "loom_triples": {
+        "plain-002": [
+          [
+            "audit-postgre",
+            "depend_on",
+            "x"
+          ]
+        ],
+        "negated-011": [
+          [
+            "notification-service",
+            "depend_on",
+            "x"
+          ]
+        ],
+        "cue_free-person-007": [
+          [
+            "jona",
+            "depend_on",
+            "x"
+          ]
+        ]
+      }
+    },
+    {
+      "arm": "loom-extract",
+      "available": true,
+      "notes": 3,
+      "skipped": [],
+      "layout": "note",
+      "repeat": 1,
+      "loom_calls": {
+        "plain-002": {
+          "tokens_in": 900,
+          "tokens_out": 40,
+          "written": 1,
+          "types_degraded": []
+        },
+        "negated-011": {
+          "tokens_in": 900,
+          "tokens_out": 40,
+          "written": 1,
+          "types_degraded": []
+        },
+        "cue_free-person-007": {
+          "tokens_in": 900,
+          "tokens_out": 40,
+          "written": 1,
+          "types_degraded": []
+        }
+      },
+      "loom_entities": {
+        "plain-002": {
+          "audit-postgre": "",
+          "eu-west-2": "",
+          "risk team": ""
+        },
+        "negated-011": {
+          "billing-worker": "",
+          "notification-service": ""
+        },
+        "cue_free-person-007": {
+          "auth-gateway": "",
+          "jona": ""
+        }
+      },
+      "loom_triples": {
+        "plain-002": [
+          [
+            "audit-postgre",
+            "depend_on",
+            "x"
+          ]
+        ],
+        "negated-011": [
+          [
+            "notification-service",
+            "depend_on",
+            "x"
+          ]
+        ],
+        "cue_free-person-007": [
+          [
+            "jona",
+            "depend_on",
+            "x"
+          ]
+        ]
+      }
+    },
+    {
+      "arm": "loom-typed",
+      "available": true,
+      "notes": 3,
+      "skipped": [],
+      "layout": "note",
+      "repeat": 1,
+      "loom_calls": {
+        "plain-002": {
+          "tokens_in": 1200,
+          "tokens_out": 40,
+          "written": 1,
+          "types_degraded": []
+        },
+        "negated-011": {
+          "tokens_in": 1200,
+          "tokens_out": 40,
+          "written": 1,
+          "types_degraded": []
+        },
+        "cue_free-person-007": {
+          "tokens_in": 1200,
+          "tokens_out": 40,
+          "written": 1,
+          "types_degraded": []
+        }
+      },
+      "loom_entities": {
+        "plain-002": {
+          "audit-postgre": "service",
+          "eu-west-2": "",
+          "risk team": ""
+        },
+        "negated-011": {
+          "billing-worker": "",
+          "notification-service": "service"
+        },
+        "cue_free-person-007": {
+          "auth-gateway": "",
+          "jona": "service"
+        }
+      },
+      "loom_triples": {
+        "plain-002": [
+          [
+            "audit-postgre",
+            "depend_on",
+            "x"
+          ]
+        ],
+        "negated-011": [
+          [
+            "notification-service",
+            "depend_on",
+            "x"
+          ]
+        ],
+        "cue_free-person-007": [
+          [
+            "jona",
+            "depend_on",
+            "x"
+          ]
+        ]
+      }
+    },
+    {
+      "arm": "loom-typed-aa",
+      "available": true,
+      "notes": 3,
+      "skipped": [],
+      "layout": "note",
+      "repeat": 1,
+      "loom_calls": {
+        "plain-002": {
+          "tokens_in": 1200,
+          "tokens_out": 40,
+          "written": 1,
+          "types_degraded": []
+        },
+        "negated-011": {
+          "tokens_in": 1200,
+          "tokens_out": 40,
+          "written": 1,
+          "types_degraded": []
+        },
+        "cue_free-person-007": {
+          "tokens_in": 1200,
+          "tokens_out": 40,
+          "written": 1,
+          "types_degraded": []
+        }
+      },
+      "loom_entities": {
+        "plain-002": {
+          "audit-postgre": "service",
+          "eu-west-2": "",
+          "risk team": ""
+        },
+        "negated-011": {
+          "billing-worker": "",
+          "notification-service": "service"
+        },
+        "cue_free-person-007": {
+          "auth-gateway": "",
+          "jona": "service"
+        }
+      },
+      "loom_triples": {
+        "plain-002": [
+          [
+            "audit-postgre",
+            "depend_on",
+            "x"
+          ]
+        ],
+        "negated-011": [
+          [
+            "notification-service",
+            "depend_on",
+            "x"
+          ]
+        ],
+        "cue_free-person-007": [
+          [
+            "jona",
+            "depend_on",
+            "x"
+          ]
+        ]
+      }
+    }
+  ]
+}

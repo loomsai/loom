@@ -1,0 +1,80 @@
+name: MCP source worker qualification
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/mcp-source-worker.yml
+      - source_worker/**
+      - pyproject.toml
+  pull_request:
+    paths:
+      - .github/workflows/mcp-source-worker.yml
+      - source_worker/**
+      - pyproject.toml
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  protocol:
+    name: Installed external worker (${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+          # The root pyproject carries the lint and type-check configuration.
+          sparse-checkout: |
+            /source_worker/
+            /pyproject.toml
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.19"
+          enable-cache: false
+      - name: Build and install the worker wheel
+        # The tests run against the dependency set the image ships: exactly the lock.
+        run: |
+          uv build --wheel source_worker --out-dir "$RUNNER_TEMP/source-worker-wheel"
+          uv venv "$RUNNER_TEMP/source-worker"
+          uv export --frozen --project source_worker --no-emit-project \
+            -o "$RUNNER_TEMP/source-worker-locked.txt"
+          uv pip install --python "$RUNNER_TEMP/source-worker/bin/python" \
+            -r "$RUNNER_TEMP/source-worker-locked.txt"
+          uv pip install --python "$RUNNER_TEMP/source-worker/bin/python" --no-deps \
+            "$RUNNER_TEMP/source-worker-wheel"/*.whl
+          uv pip install --python "$RUNNER_TEMP/source-worker/bin/python" pytest==9.2.0 pytest-asyncio==1.5.0 \
+            ruff==0.16.9 mypy==2.3.1 types-jsonschema==4.26.0.20261006
+      - name: Lint and type-check the worker
+        run: |
+          "$RUNNER_TEMP/source-worker/bin/ruff" check source_worker
+          "$RUNNER_TEMP/source-worker/bin/mypy" --strict source_worker/loom_source_worker
+      - name: Verify the installed worker with owned SDK servers
+        run: |
+          git rev-parse HEAD
+          "$RUNNER_TEMP/source-worker/bin/python" -m pytest -q source_worker/tests
+      - name: Verify the installed worker over owned TLS sockets
+        if: runner.environment == 'github-hosted'
+        timeout-minutes: 2
+        env:
+          QUALIFICATION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          LOOM_SOURCE_WORKER_REAL_TLS: "1"
+        run: |
+          test "$GITHUB_ACTIONS" = true
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$QUALIFICATION_SHA"
+          "$RUNNER_TEMP/source-worker/bin/python" -I -m pytest -q source_worker/qualification/test_real_tls.py

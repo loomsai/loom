@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -65,7 +66,7 @@ def test_record_drop_buffers_a_bounded_row_and_ticks_the_counter(
     )
     assert len(row["item"]) == drops._ITEM_MAX_LEN
     assert row["ts"] is not None
-    assert ticks == [{"namespace": "n", "stage": "extract.judge", "reason": "wrong", "n": 2}]
+    assert ticks == [{"stage": "extract.judge", "reason": "wrong", "n": 2}]
 
 
 def test_record_drop_ignores_non_positive_n() -> None:
@@ -200,12 +201,80 @@ async def test_pipeline_records_a_budget_miss_once_per_call(
 
 
 @pytest.mark.asyncio
+async def test_pipeline_records_the_verifier_drops_by_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The facts the durability verifier removes are counted in the ledger under stage
+    extract.verify, one row per reason. The reason is the class of the drop alone: the
+    model's own words for a non-durable fact reach no column, and neither does the key
+    of a removed fact."""
+    from server.memory.app import pipeline as mp
+    from server.memory.app.pipeline_state import WorkflowState
+    from tests.unit.test_durability_verifier import _Scripted
+
+    why = "a status snapshot: stale by tomorrow"
+    answer = {
+        "verdicts": [
+            {"i": 0, "keep": False, "why": why},
+            *({"i": i, "keep": True} for i in (1, 2, 3)),
+            {"i": 4, "keep": False, "why": why},
+        ],
+        "same_claim": [{"members": [1, 2], "best": 2}],
+        "stored": [{"i": 3, "s": 0}],
+    }
+
+    async def _near(state, facts):
+        stored = SimpleNamespace(memory_id="m1", value="The list has an entry.")
+        return [[], [], [], [stored], []]
+
+    reinforced: list[str] = []
+
+    async def _reinforce(state, memory_ids):
+        reinforced.extend(memory_ids)
+
+    monkeypatch.setattr(mp, "_verify_clients", lambda state: [_Scripted(answer)])
+    monkeypatch.setattr(mp, "_stored_neighbours", _near)
+    monkeypatch.setattr(mp, "_reinforce_restated", _reinforce)
+    state = await mp._step_verify_durable(
+        WorkflowState(
+            org="o",
+            namespace="n",
+            agent="a",
+            messages=[],
+            extra_tags=["source:claude-code"],
+            extracted_facts=[
+                {"key": "k0", "value": "The build is green right now."},
+                {"key": "k1", "value": "A claim."},
+                {"key": "k2", "value": "A long, complete claim."},
+                {"key": "k3", "value": "The list has a new entry."},
+                {"key": "k4", "value": "The tests pass at the moment."},
+            ],
+        ),
+        {},
+    )
+    rows = [
+        (r["org"], r["namespace"], r["stage"], r["reason"], r["item"], r["n"])
+        for r in drops._peek_for_tests()
+    ]
+    assert rows == [
+        ("o", "n", "extract.verify", "non_durable", "", 2),
+        ("o", "n", "extract.verify", "same_claim", "", 1),
+        ("o", "n", "extract.verify", "already_stored", "", 1),
+    ]
+    # Beside the rows, the step's own results: `k2` alone goes on to the write, four facts
+    # are counted as skipped, and the id of the stored memory that `k3` restated is passed
+    # on for reinforcement.
+    assert [f["key"] for f in state.extracted_facts] == ["k2"] and state.skipped_unverified == 4
+    assert reinforced == ["m1"]
+
+
+@pytest.mark.asyncio
 async def test_pipeline_records_key_collision(monkeypatch: pytest.MonkeyPatch) -> None:
     from server.memory.app import bulk_set as bulk_set_mod
     from server.memory.app.pipeline import _step_bulk_write
     from server.memory.app.pipeline_state import WorkflowState
 
-    async def _bulk(bulk_input):
+    async def _bulk(bulk_input, **_kw: Any):
         class _Out:
             written: list = []
             skipped_blacklisted: list = []
@@ -296,6 +365,19 @@ async def test_consolidate_records_failed_merge(monkeypatch: pytest.MonkeyPatch)
     assert set(rows[0]["item"].split(",")) == {"dog_name", "dog_food"}
 
 
+@pytest.mark.asyncio
+async def test_consolidate_records_a_refused_merge_under_its_own_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A merge the guard refused as lossy is a `failed` run in the run ledger and a
+    `refused_lossy` drop here: the drop's reason is the cause."""
+    from tests.unit.test_memory_consolidate_handler import _runs, _unmerged_run
+
+    ch = await _unmerged_run(monkeypatch, lossy=True)
+    assert [r["status"] for r in _runs(ch)] == ["failed"]
+    assert _pairs() == [("consolidate.merge", "refused_lossy")]
+
+
 async def handle_consolidate(inp):
     from server.memory.app.consolidate import handle_memory_consolidate
 
@@ -303,6 +385,7 @@ async def handle_consolidate(inp):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("no_blacklisted_values")
 async def test_schema_mode_records_stubbed_fields(monkeypatch: pytest.MonkeyPatch) -> None:
     import server.memory.app.extract.handler as mx
     from server.llm.client import LLMResult
@@ -312,7 +395,7 @@ async def test_schema_mode_records_stubbed_fields(monkeypatch: pytest.MonkeyPatc
 
     _stub_projections(monkeypatch)
 
-    async def _fake_bulk(bulk_input):
+    async def _fake_bulk(bulk_input, **_kw: Any):
         class _Out:
             written: list = []
             skipped_blacklisted: list = []

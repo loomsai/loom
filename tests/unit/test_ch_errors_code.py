@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from server.core.ch_errors import error_code, error_name
+from clickhouse_connect.driver.exceptions import DatabaseError
+
+from server.core.ch_errors import error_code, error_name, is_too_many_queries
 
 
 def test_error_code_reads_the_server_code_or_none() -> None:
@@ -24,3 +26,11 @@ def test_error_name_reads_the_name_before_the_version_or_none() -> None:
         "(NETWORK_ERROR) (version 26.10.2.93). (ALL_CONNECTION_TRIES_FAILED) (version 26.10.2.93)"
     )
     assert (error_code(nested), error_name(nested)) == (279, "ALL_CONNECTION_TRIES_FAILED")
+
+
+def test_too_many_queries_is_the_drivers_error_with_that_code_only() -> None:
+    busy = "Code: 202. DB::Exception: Too many simultaneous queries. Maximum: 100"
+    assert is_too_many_queries(DatabaseError(busy))
+    # Another error that quotes the text is not ClickHouse's answer.
+    assert not is_too_many_queries(RuntimeError(busy))
+    assert not is_too_many_queries(DatabaseError("Code: 242. DB::Exception: Table is readonly"))

@@ -22,8 +22,10 @@
  */
 
 import type { AccountClient } from "./account.js";
+import { checkOpName } from "./address.js";
 import { LoomClient, type LoomClientOptions, type OpInput, type OpOutput } from "./client.js";
 import type { OpName } from "./generated/ops.js";
+import { blockFor, searchRequest } from "./pointers.js";
 import { envVar, scriptName } from "./runtime.js";
 import { Session, type SessionOptions } from "./session.js";
 import { AgentTools, type AgentToolsOptions } from "./tools.js";
@@ -173,12 +175,18 @@ export class Agent {
   /**
    * Call any op with the identity filled in. Fields the op's input does not
    * declare are dropped by the server's model, so stamping all six is safe
-   * for every op; the ones you pass in `body` win.
+   * for every op; the ones you pass in `body` win. A `scope.runId` also labels
+   * the call (`X-Loom-Run-Id`), so an op with no `run_id` field is recorded under
+   * the run; `opts.runId` labels a call without putting the run in its body,
+   * where on a read it would filter to the run's own rows.
    */
-  call<K extends OpName>(name: K, body: Body<K>, scope: Scope = {}, opts?: CallOptions): Promise<OpOutput<K>> {
+  async call<K extends OpName>(name: K, body: Body<K>, scope: Scope = {}, opts?: CallOptions): Promise<OpOutput<K>> {
+    // Before the mentor brief can start: a refused name sends nothing.
+    checkOpName(name);
     if (name !== "mentor.brief") this.startMentorBrief();
     const input = { ...this.identity(scope), ...(body as object) } as OpInput<K>;
-    return this.client.call(name, input, opts);
+    const runId = opts?.runId ?? scope.runId;
+    return this.client.call(name, input, runId === undefined ? opts : { ...opts, runId });
   }
 
   // ---- the memory verbs an agent loop uses -----------------------------------
@@ -223,6 +231,31 @@ export class Agent {
   /** One budgeted block of everything relevant for a prompt (`context.pack`). */
   contextPack(body: Body<"context.pack"> = {} as Body<"context.pack">, scope: Scope = {}) {
     return this.call("context.pack", body, scope);
+  }
+
+  /**
+   * The code pointer block for a task prompt, to put above it before a coding agent
+   * starts, built by the rule of the coding-agent plugins' prompt hook: the same query,
+   * and the same gate and text for the same answer. `""` when the index does not stand
+   * behind its answer or the prompt is one the hook sends no pointer search for. A
+   * plugin also sends a request of several lines with its lines, so its answer for such
+   * a prompt can differ. One `code.search` on the code namespace `namespace` with no
+   * reranker and no model-backed leg; with `serverDefaults` the search runs the ones
+   * the deployment configures, a model call each for every block. It sends at most
+   * 2,000 characters of the request inside the prompt, with credentials replaced
+   * (`pointerRequest(prompt)` is the body). `topK` is the most pointers listed (1 to 5,
+   * default 3); `checkoutPrefix` is written before each path (`repo/`); `org` is the
+   * namespace's org when it is not this Agent's.
+   */
+  async pointerBlock(
+    prompt: string,
+    opts: { namespace: string; topK?: number; checkoutPrefix?: string; org?: string; serverDefaults?: boolean },
+  ): Promise<string> {
+    const request = searchRequest(prompt, { topK: opts.topK, serverDefaults: opts.serverDefaults });
+    if (!request) return "";
+    const scope = { namespace: opts.namespace, ...(opts.org ? { org: opts.org } : {}) };
+    const reply = await this.call("code.search", { ...request, ...scope } as Body<"code.search">);
+    return blockFor(prompt, request, reply, { checkoutPrefix: opts.checkoutPrefix });
   }
 
   /**

@@ -20,7 +20,6 @@ each of its tokens holds the platform_admin role, which spans every org.
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import hashlib
 import json
@@ -34,6 +33,7 @@ import jwt
 
 from server.auth.keyring import MIN_RSA_BITS
 from server.core.ch import get_client, own_write_reads
+from server.core.errors import GrantBusyError
 from server.core.versions import next_version
 
 log = logging.getLogger(__name__)
@@ -113,6 +113,12 @@ class Refused(Exception):
 
 def subject(name: str) -> str:
     return f"sa:{name}"
+
+
+def moved(name: str) -> GrantBusyError:
+    """A replace moved bot `name` to another org after its org was admitted or read: the
+    caller retries, and the org it is in then is admitted or read."""
+    return GrantBusyError(f"bot {name!r} moved to another org; send this again")
 
 
 async def get(name: str, *, active_only: bool = True, ch: Any = None) -> Machine | None:
@@ -380,21 +386,26 @@ def _unverified(token: str) -> dict[str, Any]:
 
 async def _signed(token: str, m: Machine) -> dict[str, Any]:
     """The token's claims, its signature checked with the keys `m` takes."""
-    from server.auth import oidc
+    from server.auth import issuer_keys, oidc
 
     try:
         jwks_uri = m["jwks_uri"] or await _jwks_uri(m["issuer"])
-        key = await asyncio.to_thread(oidc.signing_key, jwks_uri, token)
+        kid = jwt.get_unverified_header(token).get("kid")
+        found = await issuer_keys.key_for(
+            jwks_uri, kid if isinstance(kid, str) else "", sign_in=False
+        )
+        if found is None:
+            raise jwt.InvalidTokenError(f"the issuer has no signing key {kid!r}")
         claims: dict[str, Any] = jwt.decode(
             token,
-            key,
+            found.key,
             algorithms=_WORKLOAD_ALGORITHMS,
             audience=m["audience"],
             issuer=m["issuer"],
             options={"require": ["exp", "iat", "iss", "aud", "sub"]},
             leeway=_LEEWAY_S,
         )
-    except (httpx.HTTPError, jwt.PyJWKClientConnectionError, _Undiscovered) as e:
+    except (*oidc.PROVIDER_AWAY, _Undiscovered) as e:
         # The answer is unauthenticated: the keys' URL and the network error are logged.
         log.warning(
             "workload token: the issuer's keys could not be read: %s: %s", type(e).__name__, e

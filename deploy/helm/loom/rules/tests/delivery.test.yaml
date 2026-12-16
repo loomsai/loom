@@ -1,0 +1,264 @@
+# promtool tests for rules/delivery.rules.yaml, run by `make check-alerts` against the
+# rendered rules (scripts/gates/alerts_promtool.py). Every series carries the job a
+# release named loom in namespace loom exports under, and every attribute its
+# instrument records.
+rule_files:
+  - alerts.rules.yaml
+evaluation_interval: 1m
+tests:
+  - name: deadlines for two ops in two traffic classes on two instances
+    interval: 1m
+    input_series:
+      - series: loom_pg_search_wait_ms_milliseconds_count{job="loom/loom.loom",instance="web-1",loom_operation="memory.search",outcome="deadline",loom_traffic_class="interactive"}
+        values: 0+1x30
+      - series: loom_pg_search_wait_ms_milliseconds_count{job="loom/loom.loom",instance="web-2",loom_operation="memory.ask",outcome="deadline",loom_traffic_class="batch"}
+        values: 0+1x30
+      - series: loom_pg_search_wait_ms_milliseconds_count{job="loom/loom.loom",instance="web-1",loom_operation="memory.search",outcome="passed",loom_traffic_class="interactive"}
+        values: 0+1x30
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: LoomSearchWaitDeadline
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: LoomSearchWaitDeadline
+        exp_alerts:
+          - exp_labels:
+              severity: high
+              job: loom/loom.loom
+            exp_annotations:
+              summary: Reads waited out the projection deadline and answered 503 PROJECTION_BEHIND
+              description: A read found earlier writes not yet in ClickHouse and waited past LOOM_PG_PROJECTION_WAIT_MS for 5 minutes running.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomsearchwaitdeadline
+  - name: reads that waited and passed
+    interval: 1m
+    input_series:
+      - series: loom_pg_search_wait_ms_milliseconds_count{job="loom/loom.loom",instance="web-1",loom_operation="memory.search",outcome="passed",loom_traffic_class="interactive"}
+        values: 0+1x30
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: LoomSearchWaitDeadline
+        exp_alerts: []
+  - name: the oldest pending delivery 3 s old on two processes for a minute
+    interval: 1m
+    input_series:
+      - series: loom_pg_oldest_pending_age_s_seconds{job="loom/loom.loom",instance="web-1",source="memory"}
+        values: 3x30
+      - series: loom_pg_oldest_pending_age_s_seconds{job="loom/loom.loom",instance="web-2",source="memory"}
+        values: 3x30
+    alert_rule_test:
+      - eval_time: 0m
+        alertname: LoomDeliveryBehind
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: LoomDeliveryBehind
+        exp_alerts:
+          - exp_labels:
+              severity: high
+              job: loom/loom.loom
+            exp_annotations:
+              summary: The oldest pending memory delivery is older than its target
+              description: "Writes are not reaching ClickHouse: it refuses or does not answer the inserts, or no publication lane runs."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomdeliverybehind
+  - name: the oldest pending delivery 2 s old, and 6 s old for one reading after a writer stopped
+    interval: 1m
+    input_series:
+      - series: loom_pg_oldest_pending_age_s_seconds{job="loom/loom.loom",instance="web-1",source="memory"}
+        values: 2x10 6 2x10
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: LoomDeliveryBehind
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: LoomDeliveryBehind
+        exp_alerts: []
+  - name: a parked delivery
+    interval: 1m
+    input_series:
+      - series: loom_pg_backlog_ratio{job="loom/loom.loom",instance="web-1",source="memory",state="pending"}
+        values: 3x30
+      - series: loom_pg_backlog_ratio{job="loom/loom.loom",instance="web-1",source="memory",state="parked"}
+        values: 1x30
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: LoomDeliveryParked
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: LoomDeliveryParked
+        exp_alerts:
+          - exp_labels:
+              severity: high
+              job: loom/loom.loom
+            exp_annotations:
+              summary: A delivery to ClickHouse is parked
+              description: ClickHouse kept refusing a delivery, or a restore reconcile holds one; its last_error says which.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomdeliveryparked
+  - name: nothing parked
+    interval: 1m
+    input_series:
+      - series: loom_pg_backlog_ratio{job="loom/loom.loom",instance="web-1",source="memory",state="pending"}
+        values: 3x30
+      - series: loom_pg_backlog_ratio{job="loom/loom.loom",instance="web-1",source="memory",state="parked"}
+        values: "0x30"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: LoomDeliveryParked
+        exp_alerts: []
+  - name: 101 isolated deliveries for 5 minutes
+    interval: 1m
+    input_series:
+      - series: loom_pg_isolated_deliveries_ratio{job="loom/loom.loom",instance="workers-1"}
+        values: 101x20
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: LoomDeliveriesIsolated
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: LoomDeliveriesIsolated
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+            exp_annotations:
+              summary: More than 100 memory deliveries are sent alone
+              description: "ClickHouse fails some rows while others land: a row-specific or partial failure."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomdeliveriesisolated
+  - name: 100 isolated deliveries
+    interval: 1m
+    input_series:
+      - series: loom_pg_isolated_deliveries_ratio{job="loom/loom.loom",instance="workers-1"}
+        values: 100x20
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: LoomDeliveriesIsolated
+        exp_alerts: []
+  - name: a lane slot with no holder for 21 s, seen by one of two processes
+    interval: 1m
+    input_series:
+      - series: loom_pg_publish_lane_unheld_s_seconds{job="loom/loom.loom",instance="web-1"}
+        values: 0 21 0
+      - series: loom_pg_publish_lane_unheld_s_seconds{job="loom/loom.loom",instance="web-2"}
+        values: 0 2 0
+    alert_rule_test:
+      - eval_time: 0m
+        alertname: LoomPublishLaneUnheld
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: LoomPublishLaneUnheld
+        exp_alerts:
+          - exp_labels:
+              severity: high
+              job: loom/loom.loom
+            exp_annotations:
+              summary: A publication lane slot has had no holder for more than 20 seconds
+              description: "Fewer lanes than LOOM_PG_PUBLISH_LANES publish what the writers left: no process takes the slot."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loompublishlaneunheld
+      - eval_time: 2m
+        alertname: LoomPublishLaneUnheld
+        exp_alerts: []
+  - name: a lane slot with no holder for 19 s
+    interval: 1m
+    input_series:
+      - series: loom_pg_publish_lane_unheld_s_seconds{job="loom/loom.loom",instance="web-1"}
+        values: 19x10
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LoomPublishLaneUnheld
+        exp_alerts: []
+  - name: the oldest unconfirmed marker 61 s old
+    interval: 1m
+    input_series:
+      - series: loom_pg_unconfirmed_oldest_age_s_seconds{job="loom/loom.loom",instance="web-1"}
+        values: 61x5
+      - series: loom_pg_unconfirmed_oldest_age_s_seconds{job="loom/loom.loom",instance="web-2"}
+        values: 1x5
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: LoomUnconfirmedMarkersOld
+        exp_alerts:
+          - exp_labels:
+              severity: high
+              job: loom/loom.loom
+            exp_annotations:
+              summary: An unconfirmed marker is older than 60 seconds
+              description: "A replica has not shown a published row for a minute; searches in its namespace wait for it, then answer 503 PROJECTION_BEHIND, or read sequentially on SharedMergeTree."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomunconfirmedmarkersold
+  - name: the oldest unconfirmed marker 59 s old
+    interval: 1m
+    input_series:
+      - series: loom_pg_unconfirmed_oldest_age_s_seconds{job="loom/loom.loom",instance="web-1"}
+        values: 59x5
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: LoomUnconfirmedMarkersOld
+        exp_alerts: []
+  - name: no backlog reading for three export periods
+    interval: 1m
+    input_series:
+      - series: loom_process_open_fds_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 100x40
+      - series: loom_pg_backlog_ratio{job="loom/loom.loom",instance="web-1",source="memory",state="pending"}
+        values: "0x20"
+      - series: loom_pg_backlog_ratio{job="loom/loom.loom",instance="web-1",source="memory",state="parked"}
+        values: "0x20"
+    alert_rule_test:
+      - eval_time: 22m
+        alertname: LoomBacklogNotRead
+        exp_alerts: []
+      - eval_time: 24m
+        alertname: LoomBacklogNotRead
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+            exp_annotations:
+              summary: No process has read the delivery backlog for three export periods
+              description: The backlog read fails, no delivery pass starts, or passes start too far apart.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loombacklognotread
+  - name: no backlog reading yet while the release boots
+    interval: 1m
+    input_series:
+      - series: loom_pg_backlog_ratio{job="loom/other",instance="loom-other-1:12",source="memory",state="pending"}
+        values: "0x30"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: LoomBacklogNotRead
+        exp_alerts: []
+      - eval_time: 14m
+        alertname: LoomBacklogNotRead
+        exp_alerts: []
+  - name: the release exports its telemetry but has not read the backlog yet
+    interval: 1m
+    input_series:
+      - series: loom_process_open_fds_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 100x30
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: LoomBacklogNotRead
+        exp_alerts: []
+      - eval_time: 14m
+        alertname: LoomBacklogNotRead
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: LoomBacklogNotRead
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+            exp_annotations:
+              summary: No process has read the delivery backlog for three export periods
+              description: The backlog read fails, no delivery pass starts, or passes start too far apart.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loombacklognotread
+  - name: the whole release stops exporting
+    interval: 1m
+    input_series:
+      - series: loom_process_open_fds_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 100x20
+      - series: loom_pg_backlog_ratio{job="loom/loom.loom",instance="web-1",source="memory",state="pending"}
+        values: "0x20"
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: LoomBacklogNotRead
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: LoomBacklogNotRead
+        exp_alerts: []

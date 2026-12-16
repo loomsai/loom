@@ -44,14 +44,14 @@ async def read(conn: Any, name: str) -> State:
         or row["cell"] != name
         or row["mode"] not in ("recording", "enforced")
     ):
-        raise cell_control._refused(
+        raise cell_control.refused(
             "update needs complete prepared state naming this cell; prepare or restore it first"
         )
     current, pending = cell.json_object(row["current_fp"]), cell.json_object(row["next_fp"])
     if not fingerprints.readable(current) or (
         pending is not None and not fingerprints.readable(pending)
     ):
-        raise cell_control._refused("update needs readable local current/next fingerprints")
+        raise cell_control.refused("update needs readable local current/next fingerprints")
     assert current is not None
     return State(
         str(row["deployment_id"]),
@@ -68,7 +68,7 @@ def paired(state: State, registered: dict[str, Any]) -> None:
         state.deployment_id != registered["deployment_id"]
         or state.is_first != registered["is_first"]
     ):
-        raise cell_control._refused(
+        raise cell_control.refused(
             "the prepared local identity differs from the directory registration"
         )
     if registered["current_fp"] is not None:
@@ -82,7 +82,7 @@ def paired(state: State, registered: dict[str, Any]) -> None:
             for value in (state.current, state.pending)
             if value is not None
         ):
-            raise cell_control._refused(
+            raise cell_control.refused(
                 "local fingerprints differ from the directory reservation; restore the "
                 "recorded pair"
             )
@@ -103,7 +103,7 @@ async def write(
         await cell_control.paired(conn, registered)
         actual = await read(conn, expected.cell)
         if actual.identity() != expected.identity():
-            raise cell_control._refused(
+            raise cell_control.refused(
                 "local acceptance changed; stop and rerun with fresh observations"
             )
         if placed_orgs:
@@ -118,9 +118,16 @@ async def write(
             pending,
         )
         if result != "UPDATE 1":
-            raise cell_control._refused(
+            raise cell_control.refused(
                 "local acceptance row disappeared; restore it before updating"
             )
         return await read(conn, expected.cell)
 
     return await owner.transaction(change)
+
+
+async def backfilled(conn: Any) -> bool:
+    """Whether the org backfill closed on this cell: every org placed here has its
+    directory and registry rows, so none of its org hosts answers 421 for want of one."""
+    at = await conn.fetchval("SELECT backfilled_at FROM loom.org_registry_state")
+    return at is not None

@@ -19,18 +19,19 @@ export function hostEnv(env) {
   return out;
 }
 
-/** Run `fn` with this process's temp directory at `tmp`, for helpers that
- *  read os.tmpdir() in process; the old values are back once `fn` (or the
+/** Run `fn` with this process's environment variables set as `vars` names
+ *  them (`undefined` unsets one); the old values are back once `fn` (or the
  *  promise it returns) settles. */
-export function withTmpdir(tmp, fn) {
-  const names = WINDOWS ? ["TMPDIR", "TEMP", "TMP"] : ["TMPDIR"];
-  const saved = names.map((n) => process.env[n]);
-  const restore = () =>
-    names.forEach((n, i) => {
-      if (saved[i] === undefined) delete process.env[n];
-      else process.env[n] = saved[i];
-    });
-  for (const n of names) process.env[n] = tmp;
+export function withEnv(vars, fn) {
+  const put = (values) => {
+    for (const [k, v] of Object.entries(values)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  };
+  const saved = Object.fromEntries(Object.keys(vars).map((k) => [k, process.env[k]]));
+  const restore = () => put(saved);
+  put(vars);
   let result;
   try {
     result = fn();
@@ -41,6 +42,13 @@ export function withTmpdir(tmp, fn) {
   if (result && typeof result.then === "function") return result.finally(restore);
   restore();
   return result;
+}
+
+/** Run `fn` with this process's temp directory at `tmp`, for helpers that
+ *  read os.tmpdir() in process. */
+export function withTmpdir(tmp, fn) {
+  const names = WINDOWS ? ["TMPDIR", "TEMP", "TMP"] : ["TMPDIR"];
+  return withEnv(Object.fromEntries(names.map((n) => [n, tmp])), fn);
 }
 
 /** Assert `file`'s permission bits are `mode`, where there are any: NTFS has

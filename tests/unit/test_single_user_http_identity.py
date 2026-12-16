@@ -235,6 +235,63 @@ def test_a_code_or_tracker_op_keeps_its_plane_org(seen: Seen) -> None:
         assert filled == args
 
 
+@pytest.mark.parametrize("tracker_org", ["", "acme"])
+@pytest.mark.parametrize("body", [{"numbers": [1]}, {"namespace": "tracker-x", "numbers": [1]}])
+def test_a_tracker_call_reaches_its_handler_over_mcp_as_over_http(
+    seen: Seen, monkeypatch: pytest.MonkeyPatch, tracker_org: str, body: dict[str, Any]
+) -> None:
+    """A tracker call with no token keeps the plane's identity on both transports: MCP
+    fills in neither the install's org nor its memory namespace, so the handler gets the
+    same input, and a call naming no namespace fails validation naming it on both."""
+    from server.transport import mcp_call
+
+    monkeypatch.setattr(settings, "tracker_org", tracker_org)
+    monkeypatch.setattr(settings, "code_org", "")
+    op = OPERATIONS_BY_NAME["tracker.item"]
+    monkeypatch.setitem(
+        mcp_call.TOOLS_BY_NAME, op.mcp_tool_name, dataclasses.replace(op, handler=_record)
+    )
+    http = _post(op.name, body)
+    over_http = list(seen)
+    seen.clear()
+    params = {"name": op.mcp_tool_name, "arguments": dict(body)}
+    mcp = asyncio.run(mcp_call._call_tool(1, params, auth=None))
+    assert seen == over_http
+    if not over_http:
+        assert _missing(http) == {"namespace"}
+        refused = mcp["result"]["structuredContent"]
+        assert refused["code"] == "VALIDATION_FAILED"
+        assert [list(e["loc"]) for e in refused["errors"]] == [["namespace"]]
+
+
+@pytest.mark.parametrize("op_name", ["tracker.contract", "tracker.source.list"])
+@pytest.mark.parametrize(("tracker_org", "org"), [("acme", "acme"), ("", "dev")])
+def test_a_tracker_op_whose_org_is_required_runs_over_mcp_where_the_tracker_lives(
+    seen: Seen, monkeypatch: pytest.MonkeyPatch, op_name: str, tracker_org: str, org: str
+) -> None:
+    """Over HTTP a call to a tracker op whose org is required names it. MCP hides `org`
+    from the tool, so a call with no token gets the org the tracker's sources live in,
+    where its other ops act: the tracker org, else the install's."""
+    from server.transport import mcp_call
+
+    ran: list[str] = []
+
+    async def _org_of(inp: Any) -> Any:
+        ran.append(inp.org)
+        raise RuntimeError("recorded; the handler's answer is not under test")
+
+    monkeypatch.setattr(settings, "tracker_org", tracker_org)
+    monkeypatch.setattr(settings, "code_org", "")
+    op = OPERATIONS_BY_NAME[op_name]
+    monkeypatch.setitem(
+        mcp_call.TOOLS_BY_NAME, op.mcp_tool_name, dataclasses.replace(op, handler=_org_of)
+    )
+    assert _missing(_post(op.name, {})) == {"org"}
+    params = {"name": op.mcp_tool_name, "arguments": {}}
+    asyncio.run(mcp_call._call_tool(1, params, auth=None))
+    assert ran == [org]
+
+
 @pytest.mark.parametrize("value", [0, False, [], {}])
 def test_a_value_that_is_not_an_identity_is_left_for_validation(seen: Seen, value: Any) -> None:
     _missing(_post("memory.set", {"namespace": value, "memory_key": "k", "value": "v"}))

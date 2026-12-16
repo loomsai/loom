@@ -47,6 +47,8 @@ def world(monkeypatch):
                     "revision": 0,
                 }
             ),
+            "hidden_reason": "",
+            "hidden": 0,
         },
     )
 
@@ -107,7 +109,9 @@ async def test_ordinary_outline_wins_as_a_complete_copy(world, monkeypatch):
     input, _plan, phases = world
     documents.get_one.side_effect = None
     documents.get_one.return_value = SimpleNamespace(title="Ordinary title")
-    row = SimpleNamespace(chunk_idx=0, content="Ordinary section.", chunk_metadata="{}")
+    row = SimpleNamespace(
+        chunk_idx=0, content="Ordinary section.", chunk_metadata="{}", hidden=0, hidden_reason=""
+    )
     monkeypatch.setattr(chunk_store, "list_for_doc", AsyncMock(return_value=[row]))
     monkeypatch.setattr(app.pg_serving, "keep_served", AsyncMock(return_value=([row], 0)))
     result = await app.handle_knowledge_outline(input)

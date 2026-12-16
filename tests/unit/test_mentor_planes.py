@@ -36,6 +36,40 @@ def test_known_plane_names_a_plane_or_none() -> None:
     assert known_plane("nothing.here") is None
 
 
+def test_skill_task_and_inbox_ops_have_a_plane() -> None:
+    from server.operations.registry import ALL_OPERATIONS
+
+    assert known_plane("skill.get") == "skills"
+    assert known_plane("task.pull") == "tasks"
+    assert known_plane("inbox.list") == "tasks"
+    family = {"skill": "skills", "task": "tasks", "inbox": "tasks"}
+    seen: set[str] = set()
+    for op in ALL_OPERATIONS:
+        first = op.name.split(".", 1)[0]
+        if first in family:
+            seen.add(first)
+            assert known_plane(op.name) == family[first], op.name
+    # Positive control: the registry serves ops of all three families.
+    assert seen == set(family)
+    # A prefix ends at a dot.
+    for other in ("tasks.pull", "skills.get", "inboxes.list"):
+        assert known_plane(other) is None, other
+    for plane in ("skills", "tasks"):
+        assert plane in NAMES
+        assert not mentor_rules.plane_mentored(plane), plane
+
+
+def test_the_rows_of_one_plane_agree() -> None:
+    # A plane with two prefixes (records, tasks) is listed once, from its first row: a second
+    # row with another text or flag would never be read.
+    rows: dict[str, set[tuple[str, bool]]] = {}
+    for _, plane, when, mentored in PLANES:
+        rows.setdefault(plane, set()).add((when, mentored))
+    # Positive control: some plane has more than one row.
+    assert len(PLANES) > len(rows)
+    assert {plane for plane, texts in rows.items() if len(texts) > 1} == set()
+
+
 def _rule_op_literals() -> set[str]:
     """Every string in the rules' module shaped like an op name: what a hint's ops can hold."""
     tree = ast.parse(Path(mentor_rules.__file__).read_text(encoding="utf-8"))

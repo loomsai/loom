@@ -1,0 +1,23 @@
+{
+  "case": "A link between a row the person said and one the assistant said is said by both.",
+  "new_rows": [
+    {"label": "N1", "key": "index_claim", "value": "A lazy index may slow the first search.", "tags": ["source_role:user"]},
+    {"label": "N2", "key": "index_timed", "value": "Timed the first search with a lazy index: no slower than with a warm one.", "tags": ["source_role:assistant"]}
+  ],
+  "candidates": [],
+  "reply": {
+    "kinds": [
+      {"row": "N1", "kind": "hypothesis", "status": "open", "reason": "It is an unsettled claim."}
+    ],
+    "links": [
+      {"from": "N2", "to": "N1", "quote": "no slower than with a warm one", "reason": "The timing shows no slowdown.", "relation": "refutes"}
+    ]
+  },
+  "expect": {
+    "kept": [
+      {"type": "kind", "memory": "N1", "target": null, "from": "N1", "to": null, "relation": "", "kind": "hypothesis", "status": "open", "said_by": "user"},
+      {"type": "link", "memory": "N2", "target": "N1", "from": "N2", "to": "N1", "relation": "refutes", "kind": "", "status": "", "said_by": "mixed"}
+    ],
+    "drops": {}
+  }
+}

@@ -5,15 +5,21 @@ the translations after it lands."""
 
 from __future__ import annotations
 
+import bisect
+import itertools
 import pathlib
 import re
 import subprocess
 import sys
+import tomllib
 import types
 from collections import Counter
+from typing import NamedTuple
 
 import pytest
+from markdown_it.token import Token
 
+from scripts.i18n import chunks
 from scripts.i18n import translate as t
 from tests.unit import markdown_links
 
@@ -24,6 +30,182 @@ ROOT = t.ROOT
 def test_page_requests_reconstruct_the_anchored_source(source: str) -> None:
     text, _ = t.prepare(source, t.LANGUAGES[0])
     assert "\n".join(t.english_requests(text)) == t.anchor_headings(text, Counter())
+
+
+class _Span(NamedTuple):
+    """A span the pipeline's pairing must match: a code span Markdown reads, or a pair the
+    pipeline makes inside code, an HTML block or inline HTML, where Markdown reads none. It
+    holds the lines the pipeline's span must start on, the block-quote depth whose markers
+    Markdown dropped, and the code."""
+
+    first: int
+    last: int
+    depth: int
+    code: str
+
+
+def _code(code: str, depth: int = 0) -> str:
+    # Whitespace collapsed, as the translation check compares code. markdown-it drops up to
+    # `depth` block-quote markers, at any indent, from a span's later lines, and in a table
+    # cell takes a backslash off any run before a pipe: both sides drop the whole run.
+    code = re.sub(rf"\n(?:[ \t]*>[ \t]?){{0,{depth}}}", "\n", code)
+    return " ".join(re.sub(r"\\+\|", "|", code).split())
+
+
+def _expected_spans(tokens: list[Token], lines: list[str]) -> list[_Span]:
+    """The spans a page's pairing must match, in order, for the page's masked `lines`."""
+    spans, depth = [], 0
+    for token in tokens:
+        depth += {"blockquote_open": 1, "blockquote_close": -1}.get(token.type, 0)
+        # Markdown pairs nothing in a code or HTML block; the pipeline pairs what is unmasked.
+        if token.type in {"fence", "code_block", "html_block"}:
+            block = "\n".join(lines[slice(*token.map)])
+            for m in chunks.CODE_SPAN.finditer(block):
+                line = token.map[0] + 1 + block.count("\n", 0, m.start())
+                spans.append(_Span(line, line, 0, m[2]))
+        children = list(token.children or [])
+        while children:
+            child = children.pop(0)
+            children[:0] = child.children or []  # an image's alt text holds its own spans
+            if child.type == "code_inline":
+                spans.append(_Span(token.map[0] + 1, token.map[1], depth, child.content))
+            elif child.type == "html_inline":
+                spans += [
+                    _Span(token.map[0] + 1, token.map[1], depth, m[2])
+                    for m in chunks.CODE_SPAN.finditer(child.content)
+                ]
+    return spans
+
+
+def _first_mispaired_line(text: str) -> int | None:
+    """The first line where backticks, paired page-wide as the chunker (code blocks masked) or
+    the translation check (fences masked) pairs them, differ from Markdown's code spans. A
+    pipeline span matches only with the same code inside the same block; a span Markdown reads
+    inline counts at its block's first line, so the line never comes after the difference.
+    Backticks Markdown reads as no span outside code and HTML count as a difference, such as
+    escaped ones or those in a link destination or title, an autolink, a link reference
+    definition or a table cell past the header's column count."""
+    _, tokens = chunks._github_parse(text)
+    without_code_blocks = list(text)
+    for a, b in chunks._code_blocks(text):
+        without_code_blocks[a:b] = ["\n" if c == "\n" else " " for c in text[a:b]]
+    without_fences = "\n".join(
+        " " * len(s) if fenced else s for s, fenced in chunks.outside_fences(text)
+    )
+    # Both maskings keep every newline in place, so one list of newline offsets gives a line
+    # for either.
+    newlines = [m.start() for m in re.finditer("\n", text)]
+    reported = []
+    for masked in ("".join(without_code_blocks), without_fences):
+        expected = _expected_spans(tokens, masked.split("\n"))
+        for got, want in itertools.zip_longest(chunks.CODE_SPAN.finditer(masked), expected):
+            # The pipeline span's line, or Markdown's span's once the pipeline has none left.
+            at = bisect.bisect_left(newlines, got.start()) + 1 if got else want.first
+            if (
+                got
+                and want
+                and want.first <= at <= want.last
+                and _code(got[2], want.depth) == _code(want.code)
+            ):
+                continue
+            reported.append(min(at, want.first) if want else at)
+            break
+    return min(reported, default=None)
+
+
+@pytest.mark.parametrize(
+    ("text", "line"),
+    [
+        pytest.param(
+            "| A | B |\n| --- | --- |\n| `a` | Use a ```mermaid block. |\n| `b` | x |\n",
+            3,
+            id="stray-pairs-across-a-table-row",
+        ),
+        pytest.param(
+            "| A | B |\n| --- | --- |\n| `w` | z |\n| `x` | Use a ``` block, then `y`. |\n",
+            4,
+            id="stray-pairs-inside-its-own-last-row",
+        ),
+        pytest.param(
+            "Use ``` here and\n`a` there.\n\nSee `b`.\n", 1, id="stray-in-a-wrapped-paragraph"
+        ),
+        pytest.param("- `a` and ```\n- `b`\n", 1, id="stray-before-a-tight-list-item"),
+        pytest.param(
+            "Text `a`.\n\n    x = `\n\nMore `b` and `c`.\n", 3, id="backtick-in-indented-code"
+        ),
+        pytest.param("- `a\n  <summary>` b\n", 1, id="continuation-line-read-as-html"),
+        pytest.param(
+            "See `a`.\n\n```` ``` ```` is not a fence.\n\nThen `b`.\n",
+            3,
+            id="line-only-the-translation-check-takes-for-a-fence",
+        ),
+        pytest.param(
+            "<div>\n~~~\n</div>\n\nStray ` here.\n\n<div>\n~~~\n</div>\n\nThen `x`.\n",
+            5,
+            id="stray-only-the-chunker-masking-reaches",
+        ),
+        pytest.param(
+            "<div>\n~~~\n</div>\n\nUse `x`.\n\n<div>\n~~~\n</div>\n\nThen `x`.\n",
+            5,
+            id="hidden-span-whose-code-repeats-later",
+        ),
+        pytest.param(
+            "    x = `\n\nStray ` here.\n\nThen `b`.\n", 1, id="earlier-line-of-the-two-maskings"
+        ),
+        pytest.param("Text\n```` ``` ```` more.\n", 1, id="false-fence-opener-inside-a-paragraph"),
+        pytest.param(
+            "See `a`.\n\n    ```\n\nThen `b`.\n", 5, id="false-fence-opener-above-the-block"
+        ),
+        pytest.param("[`x`]: /url\n\nSee [`x`].\n", 1, id="reference-definition-label"),
+        pytest.param("| A | B |\n| --- | --- |\n| `a` | b | `c` |\n", 3, id="cell-past-the-header"),
+        pytest.param("Type \\`x\\` to quote.\n", 1, id="escaped-backticks"),
+        pytest.param(
+            '[x](a "the `y` field") and <http://a`b`c>\n', 1, id="link-title-and-autolink"
+        ),
+        pytest.param("Run `a\n- b` here.\n", 1, id="span-wrapped-onto-a-list-item"),
+        pytest.param(
+            "| A | B |\n| --- | --- |\n| `a | b` |\n", 3, id="unescaped-pipe-in-cell-code"
+        ),
+        pytest.param("```\na ` b\n\nc\n```\n\nText `d`.\n", None, id="lone-backtick-in-a-fence"),
+        pytest.param(
+            "!!! note\n    Use `a` here.\n\n<!-- From `x`. -->\n\n| `a \\| b` |\n| --- |\n",
+            None,
+            id="admonition-html-comment-and-escaped-pipe",
+        ),
+        pytest.param("| `a\\\\|b` |\n| --- |\n", None, id="backslash-run-before-a-pipe-in-a-cell"),
+        pytest.param(
+            "![The `x` panel](a.png) and <!-- `y` --> then `z`.\n",
+            None,
+            id="image-alt-text-and-inline-html",
+        ),
+        pytest.param("Use `` `a` `` and `b\n  c` here.\n", None, id="padded-and-wrapped-spans"),
+        pytest.param("Text.\n\n    x = `y`\n", None, id="pair-inside-indented-code"),
+        pytest.param("> ```\n> a `b` c\n> ```\n", None, id="pair-inside-a-quoted-fence"),
+        pytest.param(
+            "> Use `a\n> b` here.\n\n> > `c\n> > d` and `e\n>     >= f`\n",
+            None,
+            id="spans-wrapped-in-block-quotes",
+        ),
+        pytest.param("Use `x\n    >= y` here.\n", None, id="wrapped-line-starting-with-gt"),
+        pytest.param("> > `a\n> b` here.\n", None, id="lazy-line-in-a-nested-quote"),
+    ],
+)
+def test_the_first_mispaired_line_is_reported(text: str, line: int | None) -> None:
+    assert _first_mispaired_line(text) == line
+
+
+@pytest.mark.parametrize("source", t.sources())
+def test_backticks_pair_as_markdown_reads_them(source: str) -> None:
+    line = _first_mispaired_line((ROOT / source).read_text())
+    assert line is None, (
+        f"{source}:{line}: backticks pair unlike Markdown in the block that holds this line; "
+        "the cause is in that block or above it. Causes include a stray or escaped backtick; a "
+        "code span that wraps onto a line starting a list item, heading, block quote or HTML; an "
+        "unescaped | in code in a table cell (write \\|); an indented code block holding a "
+        "backtick (fence it); a line starting with ``` or ~~~ that opens no fence; and backticks "
+        "in a link target or title, an autolink, a reference definition or a table cell past the "
+        "header's column count. In a generated reference, fix the source."
+    )
 
 
 def test_a_short_page_goes_in_one_request_and_a_long_one_by_section() -> None:
@@ -471,10 +653,10 @@ def test_a_new_language_is_linked_from_every_readme_without_translating(
 
 
 def test_translated_readme_links_to_its_existing_site_landing(tmp_path, monkeypatch) -> None:
-    from scripts.docs_site import indexnow
+    from scripts.i18n import site
 
     monkeypatch.setattr(t, "ROOT", tmp_path)
-    monkeypatch.setattr(indexnow, "SITE", "https://example.com/docs/")
+    monkeypatch.setattr(site, "SITE", "https://example.com/docs/")
     for source in ("README.md", "docs/index.md", "docs/use-cases/index.md"):
         path = tmp_path / source
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -501,14 +683,13 @@ def test_translated_readme_links_to_its_existing_site_landing(tmp_path, monkeypa
     assert "https://example.com" not in t.language_line("i18n/es/README.md")
 
 
-def test_generated_readme_uses_the_same_site_base_as_mkdocs() -> None:
-    import yaml
+def test_generated_readme_uses_the_documentation_site_base() -> None:
+    from scripts.i18n import site
 
-    from scripts.docs_site import indexnow
-
-    config = yaml.compose((ROOT / "mkdocs.yml").read_text())
-    site_url = next(value.value for key, value in config.value if key.value == "site_url")
-    assert site_url == indexnow.SITE
+    config = (ROOT / "docs/blume.config.ts").read_text()
+    assert "site: new URL(siteUrl).origin" in config
+    assert 'base: "/docs"' in config
+    assert site.SITE == "https://loom.clickhouse.com/docs/"
 
 
 @pytest.mark.parametrize(
@@ -529,11 +710,11 @@ def test_readme_keeps_a_native_site_link_without_a_translated_index(
 ) -> None:
     from html.parser import HTMLParser
 
-    from scripts.docs_site import indexnow, locales
+    from scripts.i18n import site
 
     class Links(HTMLParser):
         def handle_starttag(self, tag, attrs):
-            if tag == "a" and dict(attrs).get("href", "").startswith(indexnow.SITE):
+            if tag == "a" and dict(attrs).get("href", "").startswith(site.SITE):
                 links.append(dict(attrs))
 
     monkeypatch.setattr(t, "ROOT", tmp_path)
@@ -545,11 +726,10 @@ def test_readme_keeps_a_native_site_link_without_a_translated_index(
         target = tmp_path / t.target_path(language.code, source)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(t.header(source, language, t.DEFAULT_MODEL, t.blob(source)) + "# Loom\n")
-    uri = locales.landing_uri(language.code, locales.translations(tmp_path))
-    assert uri == language.code + "/" + expected
+    assert site.landing_sources(sources)[0] == expected
     links = []
     Links().feed(t.language_line("i18n/ja/README.md"))
-    assert links == [{"href": indexnow.SITE + "ja/" + route}]
+    assert links == [{"href": site.SITE + "ja/" + route}]
 
 
 def _translations() -> list[tuple[str, t.Language]]:
@@ -600,8 +780,55 @@ def test_async_check_still_rejects_a_missing_anchor(
     assert "which has no such anchor" in capsys.readouterr().out
 
 
+@pytest.fixture
+def stale_page(update_repository: None, capsys: pytest.CaptureFixture[str]) -> pathlib.Path:
+    """The Japanese `docs/a.md`, translated before its English page gained a link to
+    `docs/b.md` ahead of the two links whose text is that file's name."""
+    ja = t.LANGUAGES[1]
+    (t.ROOT / "README.md").unlink()  # it has no language line for `check` to compare
+    english = t.ROOT / "docs/a.md"
+    english.write_text("# Start\n\nSee [b.md](b.md) and [b.md](b.md).\n")
+    text, line = t.prepare("docs/a.md", ja)
+    body = "\n".join(t.english_requests(text)).replace("# Start", "# 開始")
+    page = t.ROOT / t.target_path(ja.code, "docs/a.md")
+    page.parent.mkdir(parents=True)
+    page.write_text(t.render("docs/a.md", ja, body, line, t.DEFAULT_MODEL))
+    assert t.check(skip_stale=True) == 0, capsys.readouterr().out
+    english.write_text(
+        "# Start\n\nRead [the other page](b.md).\n\nSee [b.md](b.md) and [b.md](b.md).\n"
+    )
+    return page
+
+
+def test_a_stale_page_passes_check_after_its_english_page_gains_a_link_to_a_file_it_names(
+    stale_page: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert t.check(skip_stale=True) == 0, capsys.readouterr().out
+
+
+def test_the_same_page_stamped_with_the_current_english_page_fails_check(
+    stale_page: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    text = stale_page.read_text()
+    stamp = t.STAMP.match(text)
+    assert stamp
+    stale_page.write_text(text.replace(stamp[2], t.blob("docs/a.md"), 1))
+    assert t.check(skip_stale=True) == 1
+    assert "protected source strings ('link'," in capsys.readouterr().out
+
+
+def test_a_stale_page_still_fails_check_on_a_link_to_a_file_that_does_not_exist(
+    stale_page: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with stale_page.open("a") as stream:
+        stream.write("[c](c.md)\n")
+    assert t.check(skip_stale=True) == 1
+    assert "links to c.md, which does not exist" in capsys.readouterr().out
+
+
 def test_the_committed_translations_pass_check() -> None:
-    """Fresh or not, every committed page keeps its links, anchors and translated labels."""
+    """Every committed page keeps its stamp, banner, links and anchors; a page stamped with
+    the current English page keeps its translated labels too."""
     assert t.check(skip_stale=True) == 0
 
 
@@ -700,6 +927,28 @@ def test_a_missing_region_or_package_stops_with_what_to_do(
     monkeypatch.setitem(sys.modules, "anthropic", None)
     with pytest.raises(SystemExit, match="scripts/i18n/requirements.txt"):
         t.bedrock_client()
+
+
+def _pins(lines: list[str]) -> dict[str, str]:
+    """{package: version} of the `name==version` lines, names normalized as PEP 503 does."""
+    found = (re.match(r"([\w.-]+)==(\S+)", x.strip()) for x in lines)
+    return {re.sub(r"[-_.]+", "-", m[1]).lower(): m[2] for m in found if m}
+
+
+@pytest.mark.parametrize("runtime", ["scripts/i18n", "scripts/docs_site"])
+def test_the_translation_runtime_pins_the_parsers_these_tests_run(runtime: str) -> None:
+    """Dependabot bumps the dev extra these tests run under, not the runtimes the i18n
+    workflow's jobs install; a package both pin has one version."""
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+    dev = _pins(project["optional-dependencies"]["dev"])
+    installed = _pins((ROOT / runtime / "requirements.txt").read_text().splitlines())
+    shared = {name: (version, dev[name]) for name, version in installed.items() if name in dev}
+    assert "markdown-it-py" in shared
+    assert {n: v for n, v in shared.items() if v[0] != v[1]} == {}, (
+        f"set {runtime}/requirements.in to the dev extra's versions, then recompile "
+        "requirements.txt with the command at its top, any --exclude-newer moved past the "
+        "new release"
+    )
 
 
 def test_a_lost_connection_is_retried_up_to_four_attempts(monkeypatch: pytest.MonkeyPatch) -> None:

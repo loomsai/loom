@@ -9,6 +9,7 @@ import contextlib
 import fcntl
 import os
 import shutil
+import stat
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -55,6 +56,12 @@ def test_lock_path_is_one_file_per_entry(tmp_path) -> None:
     # Dots and slashes are encoded, so no two entries share a file.
     assert entry_lock_path("a.b", "c") != entry_lock_path("a", "b.c")
     assert "/" not in entry_lock_path("acme", "x/y").name
+
+
+@pytest.mark.asyncio
+async def test_new_entry_lock_does_not_grant_access_to_other_users() -> None:
+    async with entry_lock("acme", "code-web", wait=False) as path:
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
 @pytest.mark.asyncio
@@ -298,7 +305,7 @@ async def test_another_hosts_pass_holds_the_entry_through_clickhouse(keeper) -> 
 @pytest.mark.asyncio
 async def test_the_entry_key_is_held_for_the_block_and_deleted_after(keeper) -> None:
     async with entry_lock("acme", "code-web", wait=False):
-        assert keeper.keys[_NAME]["ttl"] == 120
+        assert keeper.keys[_NAME]["ttl"] == 180
     assert keeper.keys == {}
 
 
@@ -353,7 +360,7 @@ async def test_a_cancelled_wait_for_the_entry_takes_no_key(keeper) -> None:
 async def test_a_lost_entry_lease_stops_the_pass(keeper, monkeypatch) -> None:
     from server.code.app.index import entry_lock as el
 
-    monkeypatch.setattr(el, "ENTRY_LEASE_TTL_S", 0.6)
+    monkeypatch.setattr(el, "entry_lease_ttl_s", lambda: 0.6)
     ran_on = False
     with pytest.raises(el.EntryLockLost):
         async with entry_lock("acme", "code-web", wait=False):
@@ -481,6 +488,97 @@ def test_entry_lock_with_a_tier_records_the_commands_exit_while_holding_the_entr
     assert json.loads(value)["kind"] == "network"
 
 
+_JVM_YIELD = ">> code-web: the code_scip_jvm_delta worker owns the jvm tier — skipping"
+_PYTHON_YIELD = ">> code-web: the code_scip_py_delta worker owns the python tier — skipping"
+
+
+class _Stored:
+    """A store holding one failing `tier_health:<tier>` record, the worker's."""
+
+    state: dict[str, str] = {}
+    writes: list[str] = []
+
+    async def get_state(self, org: str, ns: str, key: str) -> str:
+        return self.state.get(key, "")
+
+    async def set_state(self, org: str, ns: str, key: str, value: str, detail: str = "") -> None:
+        self.writes.append(key)
+        self.state[key] = value
+
+
+_STORED_ERROR = "harness exit 1: boom"
+
+
+def _locked_run(monkeypatch, tier: str, lines: list[str], rc: int) -> str:
+    """Run `entry-lock --tier` over a command printing `lines` and exiting `rc`, with
+    a failing record stored for `tier`; returns the record after it."""
+    import sys
+    from datetime import UTC, datetime
+
+    from server.cli import code_scip
+    from server.code.domain.index import tier_health
+
+    key = tier_health.state_key(tier)
+    stored = tier_health.failed(None, tier, _STORED_ERROR, datetime(2026, 1, 1, tzinfo=UTC))
+    monkeypatch.setattr(_Stored, "state", {key: stored.to_json()})
+    monkeypatch.setattr(_Stored, "writes", [])
+    monkeypatch.setattr("server.code.store.index.CodeRepo", _Stored)
+    script = f"import sys; print(*{lines!r}, sep='\\n'); sys.exit({rc})"
+    args = argparse.Namespace(
+        org="acme", namespace="code-web", tier=tier, command=[sys.executable, "-c", script]
+    )
+    assert asyncio.run(code_scip._entry_locked(args)) == rc
+    return _Stored.state[key]
+
+
+def _assert_record_unchanged(tier: str, after: str) -> None:
+    from server.code.domain.index import tier_health
+
+    assert _Stored.writes == []
+    parsed = tier_health.parse(tier, after)
+    assert parsed is not None and parsed.failing and parsed.failed_passes == 1
+    assert parsed.error == _STORED_ERROR
+
+
+def test_a_yielding_jvm_upload_records_nothing(monkeypatch) -> None:
+    """A run whose last line is the JVM worker's yield line, exiting 0, leaves the
+    worker's failing record as it was: the run built nothing, so it proves nothing."""
+    after = _locked_run(monkeypatch, "jvm", ["reading the entry", _JVM_YIELD], 0)
+    _assert_record_unchanged("jvm", after)
+
+
+def test_a_yielding_python_upload_records_nothing(monkeypatch) -> None:
+    """The line run_python_delta.sh prints when its worker owns the entry: the same."""
+    after = _locked_run(monkeypatch, "python", [_PYTHON_YIELD], 0)
+    _assert_record_unchanged("python", after)
+
+
+def test_a_clean_exit_without_a_yield_records_ok(monkeypatch) -> None:
+    from server.code.domain.index import tier_health
+
+    after = _locked_run(monkeypatch, "jvm", ["jvm delta built"], 0)
+    parsed = tier_health.parse("jvm", after)
+    assert parsed is not None and parsed.state == "ok"
+
+
+def test_a_yield_line_not_last_records_ok(monkeypatch) -> None:
+    """Only the last line yields: a run that printed the line and went on is a run."""
+    from server.code.domain.index import tier_health
+
+    after = _locked_run(monkeypatch, "jvm", [_JVM_YIELD, "jvm delta built"], 0)
+    parsed = tier_health.parse("jvm", after)
+    assert parsed is not None and parsed.state == "ok"
+
+
+def test_a_failed_exit_with_a_yield_line_records_failing(monkeypatch) -> None:
+    from server.code.domain.index import tier_health
+
+    after = _locked_run(monkeypatch, "jvm", [_JVM_YIELD], 1)
+    assert _Stored.writes == ["tier_health:jvm"]
+    parsed = tier_health.parse("jvm", after)
+    assert parsed is not None and parsed.failing and parsed.failed_passes == 2
+
+
 @pytest.mark.parametrize("tier", ["", "python"])
 def test_entry_lock_wrapper_kills_the_command_group_when_the_lease_is_lost(
     keeper, monkeypatch, tmp_path, tier
@@ -494,7 +592,7 @@ def test_entry_lock_wrapper_kills_the_command_group_when_the_lease_is_lost(
     from server.cli import code_scip
     from server.code.app.index import entry_lock as el
 
-    monkeypatch.setattr(el, "ENTRY_LEASE_TTL_S", 0.6)
+    monkeypatch.setattr(el, "entry_lease_ttl_s", lambda: 0.6)
     monkeypatch.setattr(code_scip, "_ENTRY_STOP_GRACE_S", 60.0)
     pidfile = tmp_path / "child.pid"
     # A grandchild that ignores SIGTERM: killed at once, no grace to write in.
@@ -567,6 +665,9 @@ class _IndexRepo:
     async def set_state(self, org, ns, key, value, detail="") -> None:
         self.states.append(key)
 
+    async def scip_stale_marks(self, org: str, ns: str, tier: str) -> set[str]:
+        return set()
+
 
 def _delta() -> Any:
     from server.code.app.index.scip_delta import ScipDelta
@@ -593,7 +694,7 @@ async def test_apply_delta_publishes_rows_and_watermarks_while_held(monkeypatch)
     monkeypatch.setattr(scip_delta, "_path_refusal", lambda *a: lambda p: False)
     repo = _IndexRepo()
     with _inside_lease(HeldLease()):
-        await scip_delta.apply_delta(repo, "acme", "code-web", _delta())  # type: ignore[arg-type]
+        await scip_delta.apply_delta(repo, "acme", "code-web", _delta(), tier="clang")  # type: ignore[arg-type]
     assert repo.inserted and repo.states
 
 
@@ -608,7 +709,7 @@ async def test_a_lease_lost_mid_round_publishes_no_row_or_watermark(monkeypatch)
     lease = HeldLease()
     repo = _IndexRepo(on_read=lambda: setattr(lease, "lost", True))
     with _inside_lease(lease), pytest.raises(EntryLockLost):
-        await scip_delta.apply_delta(repo, "acme", "code-web", _delta())  # type: ignore[arg-type]
+        await scip_delta.apply_delta(repo, "acme", "code-web", _delta(), tier="clang")  # type: ignore[arg-type]
     assert repo.inserted == [] and repo.states == []
 
 

@@ -21,9 +21,12 @@ audit_list = Operation(
     # namespaces. ADMIN+namespace-authz would have blocked legitimate
     # cross-namespace reads by the operator.
     required_role=Role.VIEWER,
-    # Handler does its own namespace scoping; transport-level check
-    # would reject the namespace=None (org-wide) case before reaching it.
+    # The op lists rows of every namespace the caller reads, so the transport has no one
+    # namespace to check: the handler authorizes a named namespace and scopes the read
+    # that names none. A token scoped to namespaces passes the gate on its best role in
+    # the org.
     skip_namespace_authz=True,
+    row_scoped=True,
     audit=False,  # querying audit shouldn't itself flood the audit log
 )
 

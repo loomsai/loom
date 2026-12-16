@@ -82,7 +82,6 @@ def test_one_bad_batch_entry_keeps_the_others(monkeypatch: pytest.MonkeyPatch) -
         [1],
         {"name": "loom_memory_get", "arguments": "x"},
         {"name": "loom_op", "arguments": "x"},
-        {"name": "loom_op", "arguments": {"op": "memory.get", "arguments": 4}},
     ],
 )
 def test_non_object_params_or_arguments_are_invalid_params(
@@ -92,10 +91,28 @@ def test_non_object_params_or_arguments_are_invalid_params(
     r = client.post("/mcp", json=_call(params), headers=_headers(auth))
     assert r.status_code == 200, r.text
     frame = r.json()
-    if "error" in frame:
-        assert frame["id"] == 9 and frame["error"]["code"] == INVALID_PARAMS
-    else:  # loom_op drops a non-object inner `arguments`; the op then validates
-        assert frame["result"]["isError"] is True
+    assert frame["id"] == 9 and frame["error"]["code"] == INVALID_PARAMS
+
+
+@pytest.mark.parametrize("auth", [False, True])
+@pytest.mark.parametrize(
+    ("inner", "code"),
+    [
+        ({"op": "memory.get", "arguments": '{"memory_key": "a"}'}, "VALIDATION_FAILED"),
+        ({"op": "memory.get", "args": {"memory_key": "a"}}, "UNKNOWN_ARGUMENT"),
+    ],
+)
+def test_a_loom_op_envelope_the_model_got_wrong_is_a_refused_tool_result(
+    monkeypatch: pytest.MonkeyPatch, auth: bool, inner: dict[str, Any], code: str
+) -> None:
+    # The model wrote the envelope, so the refusal is a tool result it reads and
+    # retries from; a JSON-RPC error frame reaches it, in some clients, as "Mcp error".
+    client = _client(monkeypatch, auth=auth)
+    params = {"name": "loom_op", "arguments": inner}
+    r = client.post("/mcp", json=_call(params), headers=_headers(auth))
+    assert r.status_code == 200, r.text
+    result = r.json()["result"]
+    assert result["isError"] and result["structuredContent"]["code"] == code
 
 
 def test_non_object_params_on_other_methods(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -114,13 +131,13 @@ def test_a_batch_past_its_cap_or_empty_is_refused_before_any_entry_runs(
 
     client = _client(monkeypatch, auth=auth)
     ran: list[Any] = []
-    handle = mcp_mod._handle_request
+    dispatch = mcp_mod._dispatch_request
 
     async def counted(*args: Any, **kwargs: Any) -> Any:
         ran.append(1)
-        return await handle(*args, **kwargs)
+        return await dispatch(*args, **kwargs)
 
-    monkeypatch.setattr(mcp_mod, "_handle_request", counted)
+    monkeypatch.setattr(mcp_mod, "_dispatch_request", counted)
     ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
     for body in ([ping] * (MAX_BATCH_ENTRIES + 1), []):
         r = client.post("/mcp", json=body, headers=_headers(auth))

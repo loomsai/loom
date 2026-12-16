@@ -1,12 +1,12 @@
 """A user erasure removes what was derived from a consolidated summary of the user's
 memories along with the summary: its version history, its verbatim chunks and entity
-vectors, the graph rows extracted from it and the namespace-wide copies promoted from it,
-tombstoning or purging, a summary written late or a link delete reopened too; the residue
-census counts the same rows. A summary that folded none of the user's memories keeps
-all of them, a rebuilt summary keeps the versions that no longer name the user, and so
-do a triple or an edge another user's memory also carries and another identity's rows
-at the summary's key. In-process against a live ClickHouse; skips without
-LOOM_CH_HOST."""
+vectors, the graph rows extracted from it and the namespace-wide copies promoted from it, a
+summary written late, a link delete reopened or a saga resumed past its search-row step
+too; the residue census counts the same rows.
+A summary that folded none of the user's memories keeps all of them, a rebuilt summary keeps
+the versions that no longer name the user, and so do a triple or an edge another user's
+memory also carries and another identity's rows at the summary's key. In-process against a
+live ClickHouse; skips without LOOM_CH_HOST."""
 
 from __future__ import annotations
 
@@ -19,6 +19,8 @@ from typing import Any
 import pytest
 
 from server.core.ch import get_client
+from server.erasure.api.erasure import ErasureRequestInput
+from server.erasure.app.saga import begin_erasure, run_saga
 from server.erasure.app.saga_steps import USER_STEPS
 from server.erasure.store import census as erasure_census
 from server.erasure.store import mutations as erasure_mutations
@@ -33,6 +35,9 @@ _SUMMARY_ID = "00000000-0000-4000-8000-000000000001"
 _BOB_SUMMARY_ID = "00000000-0000-4000-8000-000000000002"
 _VECTOR = [0.0] * 3072
 _COUNTED = {
+    # the copies of alice's row and of the summary, and their search rows
+    "loom.shared": 2,
+    "loom.memory_embeddings": 2,
     "loom.memory_versions": 3,  # alice's row, the summary's, the rebuilt one's first
     "loom.memory_chunks": 1,
     # alice's link, the summary's three, the rebuilt summary's from its old text
@@ -47,7 +52,7 @@ _COUNTED = {
 _COVERED = {
     "memory.tombstone",
     "consolidated.tombstone",
-    "shared_embeddings.tombstone",
+    "memory_embeddings.tombstone",
     "shared.tombstone",
     "memory_chunks.tombstone",
     "entity_vectors.delete",
@@ -228,15 +233,12 @@ async def _run(steps: Any, org: str, ch: Any) -> None:
             await step(org, "alice", ch=ch)
 
 
-@pytest.mark.parametrize("purge", [False, True])
-async def test_what_a_summary_of_the_users_memories_fed_leaves_with_it(
-    ch_client, ch, purge: bool
-) -> None:
+async def test_what_a_summary_of_the_users_memories_fed_leaves_with_it(ch_client, ch) -> None:
     org = unique_org("ersumdv")
     _seed(ch_client, org)
     _seed_shared(ch_client, org)
     _seed_shared(ch_client, org, ("user_diet",), user="alice")  # a copy of her own row
-    with erasure_mutations.purge_scope(purge), erasure_mutations.saga_scope(f"erasure-{org}"):
+    with erasure_mutations.saga_scope(f"erasure-{org}"):
         before = await erasure_census.residue_census(
             org, "user_id", "alice", ch=ch, spellings=["alice"]
         )
@@ -256,8 +258,7 @@ async def test_what_a_summary_of_the_users_memories_fed_leaves_with_it(
         "carol:topic-diets:1",
     ]
     chunks = f"SELECT concat(user_id, ':', parent_memory_key) FROM loom.memory_chunks FINAL{_WHERE}"
-    live = _column(ch_client, org, chunks + " AND tombstoned_at IS NULL")
-    assert live == ["-:topic-bob", "carol:topic-diets"]
+    assert _column(ch_client, org, chunks) == ["-:topic-bob", "carol:topic-diets"]
     assert _column(ch_client, org, f"SELECT subject FROM loom.entity_triples{_WHERE}") == ["bob"]
     links = f"SELECT memory_key FROM loom.entity_triple_memories{_WHERE}"
     assert _column(ch_client, org, links) == ["bob-diet"]
@@ -274,13 +275,10 @@ async def test_what_a_summary_of_the_users_memories_fed_leaves_with_it(
     assert _column(ch_client, org, communities) == ["fish"]
     vectors = f"SELECT concat(user_id, ':', memory_key) FROM loom.entity_vectors{_WHERE}"
     assert _column(ch_client, org, vectors) == ["-:topic-bob", "carol:topic-diets"]
-    shared = f"SELECT memory_key FROM loom.shared FINAL{_WHERE} AND tombstoned_at IS NULL"
+    shared = f"SELECT memory_key FROM loom.shared FINAL{_WHERE}"
     assert _column(ch_client, org, shared) == ["topic-bob"]
     shared = f"SELECT memory_key FROM loom.memory_embeddings FINAL{_WHERE} AND scope = 'shared'"
-    assert _column(ch_client, org, f"{shared} AND tombstoned_at IS NULL") == ["topic-bob"]
-    assert _column(ch_client, org, shared) == (
-        ["topic-bob"] if purge else ["topic-bob", "topic-diets", "user_diet"]
-    )
+    assert _column(ch_client, org, shared) == ["topic-bob"]
 
 
 async def test_a_reopened_link_delete_takes_the_triples_its_links_alone_held(ch_client, ch) -> None:
@@ -301,14 +299,13 @@ async def test_a_reopened_link_delete_takes_the_triples_its_links_alone_held(ch_
     assert _column(ch_client, org, triples) == ["bob"]
 
 
-async def test_a_purge_takes_what_a_summary_written_late_fed(ch_client, ch) -> None:
+async def test_memory_retire_takes_what_a_summary_written_late_fed(ch_client, ch) -> None:
     """A summary of alice's memory written after the steps that delete what summaries
-    fed: in a purge `memory.retire` deletes the rows that name it, so it takes what it
-    fed first."""
+    fed: `memory.retire` deletes the rows that name it, so it takes what it fed first."""
     org = unique_org("ersumlt")
     _seed(ch_client, org)
     late = "00000000-0000-4000-8000-000000000004"
-    with erasure_mutations.purge_scope(True), erasure_mutations.saga_scope(f"erasure-{org}"):
+    with erasure_mutations.saga_scope(f"erasure-{org}"):
         await _run(_STEPS[:-1], org, ch)
         row = [org, "ns", "a", "-", "-", "topic-late", "fact", "alice is vegetarian", 1]
         row += [["consolidated", "src:user_diet"], late]
@@ -358,40 +355,11 @@ async def test_a_purge_takes_what_a_summary_written_late_fed(ch_client, ch) -> N
     assert late not in _column(ch_client, org, rows)
 
 
-async def test_outside_a_purge_a_late_summary_reopens_its_steps(ch_client, ch) -> None:
-    """A summary of alice's memory written after `memory.retire`, outside a purge: its
-    rows stay readable, so the census counts it, and the steps it reopens retire it."""
-    org = unique_org("ersumtl")
-    _seed(ch_client, org)
-    row = [org, "ns", "a", "-", "-", "topic-late", "fact", "alice is vegetarian", 1]
-    row += [["consolidated", "src:user_diet"], "00000000-0000-4000-8000-000000000004"]
-    with erasure_mutations.saga_scope(f"erasure-{org}"):
-        await _run(_STEPS, org, ch)
-        _insert(ch_client, "loom.memory", _MEMORY_COLS, [row])
-        _seed_shared(ch_client, org, ("topic-late",))  # and promoted at once
-        residue = await erasure_census.residue_census(
-            org, "user_id", "alice", ch=ch, spellings=["alice"]
-        )
-        assert (residue["loom.memory"], residue["loom.memory_versions"]) == (1, 1)
-        reopened = erasure_census.steps_to_reopen(residue, "user_id")
-        assert {"memory_versions.delete", "memory.retire"} <= reopened
-        await _run([s for s in _STEPS if s[0] in reopened], org, ch)
-        after = await erasure_census.residue_census(
-            org, "user_id", "alice", ch=ch, spellings=["alice"]
-        )
-    assert (after["loom.memory"], after["loom.memory_versions"]) == (0, 0)
-    # loom.shared is not counted: memory.retire takes the copy
-    shared = f"SELECT memory_key FROM loom.shared FINAL{_WHERE} AND tombstoned_at IS NULL"
-    assert "topic-late" not in _column(ch_client, org, shared)
-    vectors = f"SELECT memory_key FROM loom.memory_embeddings FINAL{_WHERE} AND scope = 'shared'"
-    assert "topic-late" not in _column(ch_client, org, f"{vectors} AND tombstoned_at IS NULL")
-
-
 async def test_a_wildcard_promote_names_its_source_and_the_users_erasure_finds_it(
     ch_client, ch, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """`memory.promote` with `agent="*"` reads alice's row; the stored copy names that
-    row, so her erasure tombstones it."""
+    row, so her erasure deletes it."""
     from server.memory.api.models_lifecycle import MemoryPromoteInput
     from server.memory.app import promote
 
@@ -407,3 +375,38 @@ async def test_a_wildcard_promote_names_its_source_and_the_users_erasure_finds_i
         await _run([s for s in _STEPS if s[0] == "shared.tombstone"], org, ch)
     live = f"SELECT memory_key FROM loom.shared FINAL{_WHERE} AND tombstoned_at IS NULL"
     assert _column(ch_client, org, live) == []
+
+
+async def test_a_saga_resumed_past_the_search_row_step_takes_the_copies_rows(ch_client, ch) -> None:
+    """A saga resumed with a checkpoint through `working_memory.tombstone` from a build
+    whose `memory_embeddings.tombstone` took only the user's own search rows:
+    `shared.tombstone` deletes the copies' search rows before the copies, the only rows
+    any later step or the census finds them through."""
+    org = unique_org("ersumrs")
+    row = [org, "ns", "a", "alice", "-", "user_diet", "fact", "alice is vegetarian", 1, []]
+    row += ["00000000-0000-4000-8000-00000000000a", datetime(2026, 1, 1)]
+    _insert(ch_client, "loom.memory", [*_MEMORY_COLS, "tombstoned_at"], [row])
+    # what `code_links.delete` removed: the link queue row the insert above wrote
+    ch_client.command(
+        "DELETE FROM loom.memory_code_link_queue WHERE org = {org:String}",
+        parameters={"org": org},
+    )
+    _seed_shared(ch_client, org, ("user_diet",), user="alice")
+    request, ledger_row, erasure_id, now = await begin_erasure(
+        ErasureRequestInput(org=org, scope_type="user_id", scope_value="alice", requester="it")
+    )
+    # that build's user steps through `working_memory.tombstone`
+    done = {"memory.refusals", "pg_memory.delete", "memory.refusals.delivered"}
+    done |= {"pg_knowledge.delete", "memory.tombstone", "memory_embeddings.tombstone"}
+    done |= {"consolidated.tombstone", "code_links.delete", "working_memory.tombstone"}
+    out = await run_saga(
+        input=request,
+        row=ledger_row,
+        erasure_id=erasure_id,
+        requested_at=now,
+        previously_completed=done,
+    )
+    assert out.status == "completed", out.residue
+    copies = f"SELECT memory_key FROM loom.memory_embeddings{_WHERE} AND scope = 'shared'"
+    assert _column(ch_client, org, copies) == []
+    assert _column(ch_client, org, f"SELECT memory_key FROM loom.shared{_WHERE}") == []

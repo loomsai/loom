@@ -21,6 +21,7 @@ import asyncio
 import dataclasses
 import logging
 import re
+from collections.abc import Callable
 from typing import Any, Literal, NamedTuple
 
 from server.core import cell, pg, readiness
@@ -35,11 +36,13 @@ TENANCY_FUNCTION = "loom.tenancy_refuse_unmarked"
 TENANCY_TRIGGER = "tenancy_record"
 CELL_FIRST_TRIGGERS = ("cell_first_immutable", "cell_first_no_truncate")
 # Org-keyed tables the org triggers skip: the cell's own tenancy rows (`tenancy_record`
-# guards them instead), and the idempotency rows keyed by the caller's token org (a platform
-# admin's replay row for its home org is not refused). Outside the guard is not outside the
-# first attach: its org scan (`server/cli/cell_scan.py`) reads every table with an `org`
-# column, these included, and places the orgs it finds.
-EXCLUDED = frozenset({"tenancy", "idempotency", "idempotency_fences"})
+# guards them instead), the idempotency rows keyed by the caller's token org (a platform
+# admin's replay row for its home org is not refused), and the org registry's replica,
+# copied from the router directory, which also holds orgs this cell no longer serves.
+# Outside the guard is not outside the first attach: its org scan
+# (`server/cli/cell_scan.py`) reads every table with an `org` column, the registry's
+# replica aside, and places the orgs it finds.
+EXCLUDED = frozenset({"tenancy", "idempotency", "idempotency_fences", "orgs"})
 # A table's DDL waits this long for its lock a try, LOCK_ATTEMPTS tries LOCK_RETRY_S
 # apart: a boot never queues behind a long transaction (and every write of the table
 # behind it; readers do not wait on its lock).
@@ -48,8 +51,8 @@ LOCK_ATTEMPTS = 3  # not a setting: a boot's tries per table, then it serves wit
 LOCK_RETRY_S = 1.0  # not a setting: the pause between them
 
 # Ordinary and partitioned tables in schema loom with a live `org` column. A partition
-# is left out: its parent is named unsupported, and guarding some partitions would leave
-# one attached later unguarded until a boot.
+# is left out: its parent's triggers guard it, since Postgres gives every partition, one
+# created or attached later included, a clone of each row trigger of its parent.
 ORG_TABLES = """
 SELECT c.relname, c.relkind::text AS relkind, pg_has_role(c.relowner, 'USAGE') AS owned
 FROM pg_class c
@@ -60,14 +63,19 @@ WHERE n.nspname = 'loom' AND c.relkind IN ('r', 'p') AND NOT c.relispartition
 ORDER BY c.relname
 """
 
+# The named triggers of the tables in schema loom, but a partition's clones: with each,
+# the partitions whose clone of it is not at origin (`clones_off`).
 _TRIGGERS = """
 SELECT c.relname, t.tgname, t.tgenabled::text AS enabled, t.tgtype::int AS tgtype,
        t.tgfoid::int8 AS function_oid,
-       t.tgfoid::regprocedure::text AS function, pg_get_triggerdef(t.oid) AS definition
+       t.tgfoid::regprocedure::text AS function, pg_get_triggerdef(t.oid) AS definition,
+       ARRAY(SELECT p.relname::text FROM pg_trigger k JOIN pg_class p ON p.oid = k.tgrelid
+             WHERE k.tgparentid = t.oid AND k.tgenabled <> 'O' ORDER BY 1) AS clones_off
 FROM pg_trigger t
 JOIN pg_class c ON c.oid = t.tgrelid
 JOIN pg_namespace n ON n.oid = c.relnamespace
-WHERE n.nspname = 'loom' AND NOT t.tgisinternal AND t.tgname = ANY($1::text[])
+WHERE n.nspname = 'loom' AND NOT t.tgisinternal AND t.tgparentid = 0
+  AND t.tgname = ANY($1::text[])
 """
 
 _FUNCTION = """
@@ -125,35 +133,50 @@ def _when(event: str) -> str:
     return f"({_UNMARKED})"
 
 
-_ON_TABLE = re.compile(r" ON \S+ FOR EACH ROW ")
+_ON_TABLE = re.compile(r" ON \S+ FOR EACH ")
 
 
 def definition_shape(definition: str) -> str:
     """A trigger's definition as `pg_get_triggerdef` prints it, its table left out: its
     timing, events (with any column list), level, WHEN and function."""
-    return _ON_TABLE.sub(" ON - FOR EACH ROW ", definition, count=1)
+    return _ON_TABLE.sub(" ON - FOR EACH ", definition, count=1)
 
 
-async def expected_definitions(conn: Any, names: tuple[str, ...]) -> dict[str, str]:
-    """Each named trigger's definition, as this server prints the one `_create` writes, its
+async def expected_definitions(
+    conn: Any, names: tuple[str, ...], create: Callable[[str, str], str]
+) -> dict[str, str]:
+    """Each named trigger's definition, as this server prints the one `create` writes, its
     table left out: read from triggers created on a temporary table in a transaction rolled
     back."""
     tx = conn.transaction()
     await tx.start()
     try:
-        await conn.execute("CREATE TEMP TABLE loom_when_probe (org text)")
+        await conn.execute("CREATE TEMP TABLE loom_trigger_probe (org text)")
         out = {}
         for name in names:
-            await conn.execute(_create("loom_when_probe", name))
+            await conn.execute(create("loom_trigger_probe", name))
             definition = await conn.fetchval(
                 "SELECT pg_get_triggerdef(oid) FROM pg_trigger "
-                "WHERE tgrelid = 'loom_when_probe'::regclass AND tgname = $1",
+                "WHERE tgrelid = 'loom_trigger_probe'::regclass AND tgname = $1",
                 name,
             )
             out[name] = definition_shape(definition)
         return out
     finally:
         await tx.rollback()
+
+
+# The first guards as migration 008 creates them: when each fires and at what level.
+_FIRST_FIRES = {
+    "cell_first_immutable": "UPDATE OR DELETE ON {table} FOR EACH ROW",
+    "cell_first_no_truncate": "TRUNCATE ON {table} FOR EACH STATEMENT",
+}
+
+
+def _create_first(qualified: str, name: str) -> str:
+    """The CREATE TRIGGER for the first guard `name` on the table `qualified` names."""
+    fires = _FIRST_FIRES[name].format(table=qualified)
+    return f"CREATE TRIGGER {name} BEFORE {fires} EXECUTE FUNCTION loom.cell_first_immutable()"
 
 
 def expected_functions(function: str) -> list[tuple[str, list[str]]]:
@@ -169,17 +192,19 @@ def expected_functions(function: str) -> list[tuple[str, list[str]]]:
         found = pattern.search(f.read_text())
         if found is None:  # a file that does not define it, or only alters or drops it
             continue
-        out.append((found["body"], [f"search_path={found['path'].strip()}"]))
+        path = found["path"]
+        out.append((found["body"], [f"search_path={path.strip()}"] if path else []))
     if not out:
         raise RuntimeError(f"no migration defines {function}()")
     return out
 
 
 def _function_sql(function: str) -> re.Pattern[str]:
-    """A function's definition in a migration file: its search_path and $$-quoted body."""
+    """A function's definition in a migration file: its search_path, if it sets one, and
+    $$-quoted body."""
     return re.compile(
         rf"CREATE OR REPLACE FUNCTION {re.escape(function)}\(\)[^$]*?"
-        r"SET search_path = (?P<path>[^\n]+)\s+AS \$\$(?P<body>.*?)\$\$",
+        r"(?:SET search_path = (?P<path>[^\n]+)\s+)?AS \$\$(?P<body>.*?)\$\$",
         re.S,
     )
 
@@ -206,8 +231,8 @@ def _create(qualified: str, name: str) -> str:
 
 
 def _guarded(rows: list[Any]) -> list[Any]:
-    """The org tables the triggers guard: ordinary ones, but the exclusions."""
-    return [r for r in rows if r["relkind"] == "r" and r["relname"] not in EXCLUDED]
+    """The org tables the triggers guard: every one but the exclusions."""
+    return [r for r in rows if r["relname"] not in EXCLUDED]
 
 
 def _planned(rows: list[Any]) -> list[tuple[Any, tuple[str, ...]]]:
@@ -244,12 +269,6 @@ async def ensure(conn: Any) -> None:
     if state != "enforced":
         return
     tables = await conn.fetch(ORG_TABLES)
-    for r in tables:
-        if r["relkind"] == "p":
-            # No trigger guards it: named here as missing() names it.
-            log.warning(
-                "cell triggers: loom.%s is partitioned: unsupported, unguarded", r["relname"]
-            )
     present = await _triggers(conn, (*ORG_TRIGGERS, TENANCY_TRIGGER))
     for r, names in _planned(tables):
         if sqls := _table_statements(r["relname"], names, present):
@@ -285,6 +304,31 @@ async def ensure_table(
     state = await cell.read_state(conn)
     if state != "enforced" and not (recording_first and state == "recording"):
         raise RuntimeError(f"cell triggers: not created in state {state!r}")
+    return await _ensure_planned_table(conn, table, lock_timeout, attempts)
+
+
+async def ensure_restore_missing_own_table(
+    conn: Any,
+    table: str,
+    *,
+    cell_name: str,
+    is_first: bool,
+) -> Outcome:
+    """A stopped restore adds backstops without inventing an absent own approval. The
+    restore's state repair has already written the mode (a later cell's as `enforced`)."""
+    row = await conn.fetchrow(cell.STATE_READ)
+    if (
+        row["cell"] != cell_name
+        or row["is_first"] != is_first
+        or row["has_own"]
+        or row["mode"] not in cell.MODES
+        or (not is_first and row["mode"] != "enforced")
+    ):
+        raise RuntimeError("cell restore triggers require exactly first/mode with own absent")
+    return await _ensure_planned_table(conn, table, LOCK_TIMEOUT, 1)
+
+
+async def _ensure_planned_table(conn: Any, table: str, lock_timeout: str, attempts: int) -> Outcome:
     planned = [
         (r, names) for r, names in _planned(await conn.fetch(ORG_TABLES)) if r["relname"] == table
     ]
@@ -306,7 +350,8 @@ def _table_statements(
         row = present.get((table, name))
         if row is None:
             out.append(_create(f"loom.{_ident(table)}", name))
-        elif row["enabled"] != "O":
+        elif row["enabled"] != "O" or row.get("clones_off"):
+            # On a partitioned table it enables every partition's clone too.
             out.append(f"ALTER TABLE loom.{_ident(table)} ENABLE TRIGGER {name}")
     return out
 
@@ -412,9 +457,6 @@ async def missing(conn: Any) -> list[Defect]:
     """What this cell's triggers and functions lack, read with the migrating role."""
     found: list[Defect] = []
     tables = await conn.fetch(ORG_TABLES)
-    for r in tables:
-        if r["relkind"] == "p":
-            found.append(Defect("partitioned", f"loom.{r['relname']} is partitioned: unsupported"))
     present = await _triggers(conn, (*ORG_TRIGGERS, TENANCY_TRIGGER))
     fn = await conn.fetchrow(_FUNCTION, f"{FUNCTION}()")
     tenancy_fn = await conn.fetchrow(_FUNCTION, f"{TENANCY_FUNCTION}()")
@@ -429,7 +471,7 @@ async def missing(conn: Any) -> list[Defect]:
     expected = None
     if comparable:
         try:
-            expected = await expected_definitions(conn, comparable)
+            expected = await expected_definitions(conn, comparable, _create)
         except Exception as e:  # noqa: BLE001 — the other checks stand without the compare
             found.append(
                 Defect("definition", f"trigger definitions not compared: {type(e).__name__}")
@@ -448,6 +490,10 @@ async def missing(conn: Any) -> list[Defect]:
             if row["enabled"] != "O":
                 found.append(
                     Defect("enabled", f"loom.{table}: {name} is {row['enabled']!r}, not 'O'")
+                )
+            for partition in row.get("clones_off") or ():
+                found.append(
+                    Defect("enabled", f"loom.{partition}: {name} of loom.{table} is not 'O'")
                 )
             if (
                 expected is not None
@@ -478,6 +524,42 @@ async def missing(conn: Any) -> list[Defect]:
         elif row["enabled"] != "A":
             found.append(
                 Defect("cell_first", f"loom.cell_first: {name} is {row['enabled']!r}, not 'A'")
+            )
+    return found
+
+
+async def first_missing(conn: Any) -> list[Defect]:
+    """Restore verifies the immutable first guards' definitions and function too;
+    missing() reports an absent or disabled guard."""
+    function = "loom.cell_first_immutable"
+    fn = await conn.fetchrow(_FUNCTION, function + "()")
+    found = _function_defects(function, fn)
+    if fn is not None and not await conn.fetchval(
+        "SELECT p.prorettype = 'trigger'::regtype AND l.lanname = 'plpgsql' "
+        "FROM pg_proc p JOIN pg_language l ON l.oid=p.prolang WHERE p.oid=$1",
+        fn["oid"],
+    ):
+        found.append(Defect("cell_first", "loom.cell_first: immutable function has another type"))
+    if found:  # the probe creates triggers on the function, which needs it sound
+        return found
+    first = await _triggers(conn, CELL_FIRST_TRIGGERS)
+    # As in missing(): a role that may not create a temporary table cannot compare, and the
+    # guards then count as unverified.
+    expected = None
+    try:
+        expected = await expected_definitions(conn, CELL_FIRST_TRIGGERS, _create_first)
+    except Exception as e:  # noqa: BLE001 — an unverified guard is a defect, not a crash
+        found.append(
+            Defect("cell_first", f"first guard definitions not compared: {type(e).__name__}")
+        )
+    for name in CELL_FIRST_TRIGGERS:
+        row = first.get(("cell_first", name))
+        if row is not None and (
+            row["function_oid"] != fn["oid"]
+            or (expected is not None and definition_shape(row["definition"]) != expected[name])
+        ):
+            found.append(
+                Defect("cell_first", f"loom.cell_first: {name} has another definition or function")
             )
     return found
 

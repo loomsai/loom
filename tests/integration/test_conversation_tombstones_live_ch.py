@@ -95,6 +95,11 @@ async def _rows(ch: Any, s: dict[str, str]) -> list[tuple[str, str, bool]]:
     return [(r["msg_id"], r["content_excerpt"], bool(r["live"])) for r in rows]
 
 
+async def _tombstone(ch: Any, s: dict[str, str], agent: str, when: datetime = T0) -> None:
+    """Tombstone `agent`'s turn "1" and its embedding, as compaction does."""
+    await repo.tombstone_messages(s["org"], s["ns"], agent, s["tid"], ["1"], when=when, ch=ch)
+
+
 class _PassThrough:
     """Passes every statement through to ClickHouse; a test overrides `execute`."""
 
@@ -158,57 +163,8 @@ async def test_a_peer_row_written_after_the_tombstone_stays_live(ch, scope) -> N
         await _embedding(ch, scope, "b", "1", "theirs", later)
 
     when = datetime.now(UTC).replace(tzinfo=None)
-    await repo.tombstone_thread(
-        scope["org"], scope["ns"], "a", scope["tid"], when=when, ch=_AfterFirstPass(ch, peer)
-    )
+    await _tombstone(_AfterFirstPass(ch, peer), scope, "a", when=when)
     assert await _rows(ch, scope) == [("1", "theirs", True)]
-
-
-@pytest.mark.asyncio
-async def test_a_turn_appended_during_the_delete_leaves_search(ch, scope) -> None:
-    """The agent's own turn whose message lands before the messages mutation and whose
-    embedding lands after the first embeddings pass is tombstoned by the second."""
-    await _message(ch, scope, "a", "1", "first", T0)
-    await _embedding(ch, scope, "a", "1", "first", T0)
-
-    async def append() -> None:
-        later = T0 + timedelta(seconds=5)
-        await _message(ch, scope, "a", "2", "second", later)
-        await _embedding(ch, scope, "a", "2", "second", later)
-
-    when = datetime.now(UTC).replace(tzinfo=None)
-    out = await repo.tombstone_thread(
-        scope["org"], scope["ns"], "a", scope["tid"], when=when, ch=_AfterFirstPass(ch, append)
-    )
-    assert out["loom.conversations"] == 2  # the mid-delete turn's message was caught too
-    assert out["loom.conversation_embeddings"] == 2
-    assert await _rows(ch, scope) == [("1", "first", False), ("2", "second", False)]
-
-
-@pytest.mark.asyncio
-async def test_a_turn_appended_after_the_messages_mutation_stays_out_of_search(ch, scope) -> None:
-    """The agent's own turn whose message lands after the delete's messages mutation
-    stays live, but its embedding, landing before the last pass, is tombstoned: a turn
-    of a deleted thread does not come back through search."""
-    await _message(ch, scope, "a", "1", "first", T0)
-
-    async def append() -> None:
-        later = T0 + timedelta(seconds=5)
-        await _message(ch, scope, "a", "2", "second", later)
-        await _embedding(ch, scope, "a", "2", "second", later)
-
-    when = datetime.now(UTC).replace(tzinfo=None)
-    await repo.tombstone_thread(
-        scope["org"],
-        scope["ns"],
-        "a",
-        scope["tid"],
-        when=when,
-        ch=_AfterFirstPass(ch, append, after_mutation=True),
-    )
-    live = await repo.live_messages(scope["org"], scope["ns"], "a", scope["tid"], ch=ch)
-    assert [m["msg_id"] for m in live] == ["2"]
-    assert await _rows(ch, scope) == [("2", "second", False)]
 
 
 @pytest.mark.asyncio
@@ -236,18 +192,11 @@ async def test_a_turn_embedded_during_compaction_leaves_search(ch, scope) -> Non
 @pytest.mark.asyncio
 async def test_an_orphan_embedding_goes_although_a_peer_reused_its_id(ch, scope) -> None:
     """This agent's embedding whose message row is gone is its own, whatever another
-    agent logged under the same msg_id: the delete tombstones it."""
+    agent logged under the same msg_id: the tombstone takes it."""
     await _embedding(ch, scope, "a", "1", "mine", T0)
     await _message(ch, scope, "b", "1", "an unrelated tool turn", T0 - timedelta(seconds=5))
 
-    await repo.tombstone_thread(
-        scope["org"],
-        scope["ns"],
-        "a",
-        scope["tid"],
-        when=datetime.now(UTC).replace(tzinfo=None),
-        ch=ch,
-    )
+    await _tombstone(ch, scope, "a", when=datetime.now(UTC).replace(tzinfo=None))
     assert await _rows(ch, scope) == [("1", "mine", False)]
 
 
@@ -270,14 +219,16 @@ def _stored(s: dict[str, str], mid: str, text: str) -> tuple[Any, Any]:
 
 
 @pytest.mark.asyncio
-async def test_an_embedding_stored_after_the_delete_is_tombstoned_by_its_writer(ch, scope) -> None:
-    """The message lands before the delete and its embedding after the delete's last
-    pass: the writer's re-check in `_store_embedding` tombstones the embedding."""
+async def test_an_embedding_stored_after_the_tombstone_is_tombstoned_by_its_writer(
+    ch, scope
+) -> None:
+    """The message lands before the tombstone and its embedding after its last pass: the
+    writer's re-check in `_store_embedding` tombstones the embedding."""
     from server.knowledge.app.conversations import _store_embedding
 
     await _message(ch, scope, "a", "1", "late", T0)
     now = datetime.now(UTC).replace(tzinfo=None)
-    await repo.tombstone_thread(scope["org"], scope["ns"], "a", scope["tid"], when=now, ch=ch)
+    await _tombstone(ch, scope, "a", when=now)
     msg, embedded = _stored(scope, "1", "late")
     await _store_embedding(msg, embedded)
     assert await _rows(ch, scope) == [("1", "late", False)]
@@ -294,7 +245,7 @@ async def test_a_live_turn_keeps_its_embedding_after_the_recheck(ch, scope) -> N
 
 
 @pytest.mark.asyncio
-async def test_a_shared_row_with_a_short_excerpt_survives_the_delete(ch, scope) -> None:
+async def test_a_shared_row_with_a_short_excerpt_survives_the_tombstone(ch, scope) -> None:
     """A row embedded when excerpts held 240 characters still matches a peer's live
     copy of a longer turn: the shared row stays."""
     text = "deploy " * 100
@@ -302,21 +253,21 @@ async def test_a_shared_row_with_a_short_excerpt_survives_the_delete(ch, scope) 
     await _message(ch, scope, "b", "1", text, T0)
     await _embedding(ch, scope, "b", "1", text[:240], T0)
     now = datetime.now(UTC).replace(tzinfo=None)
-    await repo.tombstone_thread(scope["org"], scope["ns"], "a", scope["tid"], when=now, ch=ch)
+    await _tombstone(ch, scope, "a", when=now)
     assert await _rows(ch, scope) == [("1", text[:240], True)]
 
 
 @pytest.mark.asyncio
 async def test_a_peer_turn_sharing_only_a_prefix_does_not_keep_the_row(ch, scope) -> None:
     """A peer's different turn under the same msg_id that shares the first 240
-    characters does not match a row holding the full excerpt: the delete takes it."""
+    characters does not match a row holding the full excerpt: the tombstone takes it."""
     head = "deploy " * 40
     mine, theirs = head + "to friday", head + "to monday"
     await _message(ch, scope, "a", "1", mine, T0)
     await _message(ch, scope, "b", "1", theirs, T0)
     await _embedding(ch, scope, "a", "1", mine, T0)
     now = datetime.now(UTC).replace(tzinfo=None)
-    await repo.tombstone_thread(scope["org"], scope["ns"], "a", scope["tid"], when=now, ch=ch)
+    await _tombstone(ch, scope, "a", when=now)
     assert await _rows(ch, scope) == [("1", mine, False)]
 
 
@@ -344,22 +295,16 @@ async def test_a_kept_row_passes_to_the_agent_that_still_holds_the_turn(ch, scop
             ch=ch,
         )
     await _embedding(ch, scope, "a", "1", "shared", T0, role="assistant")
-    for tombstone in (
-        lambda: repo.tombstone_messages(
-            scope["org"], scope["ns"], "a", scope["tid"], ["1"], when=T0, ch=ch
-        ),
-        lambda: repo.tombstone_thread(scope["org"], scope["ns"], "a", scope["tid"], when=T0, ch=ch),
-    ):
-        await tombstone()
-        rows = await ch.query_all(
-            "SELECT agent, role, run_id, user_id, tombstoned_at IS NULL AS live "
-            "FROM loom.conversation_embeddings FINAL WHERE org = {org:String} "
-            "AND namespace = {ns:String} AND thread_id = {tid:String}",
-            params={"org": scope["org"], "ns": scope["ns"], "tid": scope["tid"]},
-        )
-        assert [
-            (r["agent"], r["role"], r["run_id"], r["user_id"], bool(r["live"])) for r in rows
-        ] == [("b", "user", "run-b", "user-b", True)]
+    await _tombstone(ch, scope, "a")
+    rows = await ch.query_all(
+        "SELECT agent, role, run_id, user_id, tombstoned_at IS NULL AS live "
+        "FROM loom.conversation_embeddings FINAL WHERE org = {org:String} "
+        "AND namespace = {ns:String} AND thread_id = {tid:String}",
+        params={"org": scope["org"], "ns": scope["ns"], "tid": scope["tid"]},
+    )
+    assert [(r["agent"], r["role"], r["run_id"], r["user_id"], bool(r["live"])) for r in rows] == [
+        ("b", "user", "run-b", "user-b", True)
+    ]
 
 
 @pytest.mark.asyncio
@@ -458,7 +403,7 @@ async def test_a_summary_leads_the_turns_at_its_ts(ch, scope) -> None:
 
 class _LateReconcile(_PassThrough):
     """Runs the first embeddings reconcile as a read, then `meanwhile`, then the write
-    of what it read: a reconcile whose rows land after another agent's whole delete."""
+    of what it read: a reconcile whose rows land after another agent's tombstone."""
 
     def __init__(self, ch: Any, meanwhile: Any) -> None:
         super().__init__(ch)
@@ -478,7 +423,7 @@ class _LateReconcile(_PassThrough):
 
 @pytest.mark.asyncio
 async def test_two_agents_deleting_a_shared_turn_at_once_both_remove_it(ch, scope) -> None:
-    """A's first reconcile reads B's copy as live, B's whole delete runs (keeping the
+    """A's first reconcile reads B's copy as live, B's tombstone runs (keeping the
     row for A's still-live copy), then A's reconcile lands it under B: A's next read
     finds B holds no live copy and tombstones it, so the turn leaves search."""
     await _message(ch, scope, "a", "1", "shared", T0)
@@ -487,11 +432,9 @@ async def test_two_agents_deleting_a_shared_turn_at_once_both_remove_it(ch, scop
     when = datetime.now(UTC).replace(tzinfo=None)
 
     async def b_deletes() -> None:
-        await repo.tombstone_thread(scope["org"], scope["ns"], "b", scope["tid"], when=when, ch=ch)
+        await _tombstone(ch, scope, "b", when=when)
 
-    await repo.tombstone_thread(
-        scope["org"], scope["ns"], "a", scope["tid"], when=when, ch=_LateReconcile(ch, b_deletes)
-    )
+    await _tombstone(_LateReconcile(ch, b_deletes), scope, "a", when=when)
     assert await _rows(ch, scope) == [("1", "shared", False)]
 
 
@@ -526,7 +469,7 @@ async def test_a_late_handoff_after_the_peer_hands_the_row_back_still_ends_tombs
     ch, scope
 ) -> None:
     """A hands the row to B; B's first pass hands it back (A's copy is still live);
-    A's second reconcile reads B's copy as live and lands after B's whole delete. A
+    A's second reconcile reads B's copy as live and lands after B's tombstone. A
     reconcile repeats until a later read finds no unheld row, so the turn both agents
     removed leaves search."""
     await _message(ch, scope, "a", "1", "shared", T0)
@@ -536,20 +479,13 @@ async def test_a_late_handoff_after_the_peer_hands_the_row_back_still_ends_tombs
 
     async def b_first_pass() -> None:
         await repo.tombstone_embeddings(
-            scope["org"], scope["ns"], "b", scope["tid"], msg_ids=None, when=when, ch=ch
+            scope["org"], scope["ns"], "b", scope["tid"], msg_ids=["1"], when=when, ch=ch
         )
 
     async def b_deletes() -> None:
-        await repo.tombstone_thread(scope["org"], scope["ns"], "b", scope["tid"], when=when, ch=ch)
+        await _tombstone(ch, scope, "b", when=when)
 
-    await repo.tombstone_thread(
-        scope["org"],
-        scope["ns"],
-        "a",
-        scope["tid"],
-        when=when,
-        ch=_PingPong(ch, b_first_pass, b_deletes),
-    )
+    await _tombstone(_PingPong(ch, b_first_pass, b_deletes), scope, "a", when=when)
     assert await _rows(ch, scope) == [("1", "shared", False)]
 
 
@@ -563,12 +499,12 @@ async def _holders(ch: Any, s: dict[str, str]) -> list[tuple[str, bool]]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("whole_delete", [True, False])
+@pytest.mark.parametrize("with_messages", [True, False])
 async def test_a_late_reconcile_to_a_removed_peer_passes_to_the_one_left(
-    ch, scope, whole_delete
+    ch, scope, with_messages
 ) -> None:
     """Three agents hold the turn. A's reconcile reads B's copy as live and lands after
-    B's whole delete: the row ends with C, the one agent still holding it, not with B.
+    B's tombstone: the row ends with C, the one agent still holding it, not with B.
     A single pass shows the re-read alone catches it, with no later pass to help."""
     for agent in "abc":
         await _message(ch, scope, agent, "1", "shared", T0 + timedelta(seconds="cba".index(agent)))
@@ -576,44 +512,40 @@ async def test_a_late_reconcile_to_a_removed_peer_passes_to_the_one_left(
     when = datetime.now(UTC).replace(tzinfo=None)
 
     async def b_deletes() -> None:
-        await repo.tombstone_thread(scope["org"], scope["ns"], "b", scope["tid"], when=when, ch=ch)
+        await _tombstone(ch, scope, "b", when=when)
 
     late = _LateReconcile(ch, b_deletes)
-    if whole_delete:
-        await repo.tombstone_thread(
-            scope["org"], scope["ns"], "a", scope["tid"], when=when, ch=late
-        )
+    if with_messages:
+        await _tombstone(late, scope, "a", when=when)
     else:
         await repo.tombstone_embeddings(
-            scope["org"], scope["ns"], "a", scope["tid"], msg_ids=None, when=when, ch=late
+            scope["org"], scope["ns"], "a", scope["tid"], msg_ids=["1"], when=when, ch=late
         )
     assert await _holders(ch, scope) == [("c", True)]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("whole_delete", [True, False])
+@pytest.mark.parametrize("with_messages", [True, False])
 async def test_a_late_reconcile_of_an_orphan_row_passes_to_the_one_left(
-    ch, scope, whole_delete
+    ch, scope, with_messages
 ) -> None:
-    """A's message row is gone (the retention TTL), so A's delete selects the row
-    through its agent alone. A's reconcile hands it to B and lands after B's whole
-    delete: the re-read still covers the row, which ends with C."""
+    """A's message row is gone (the retention TTL), so A's tombstone selects the row
+    through its agent alone. A's reconcile hands it to B and lands after B's tombstone:
+    the re-read still covers the row, which ends with C."""
     for agent in "bc":
         await _message(ch, scope, agent, "1", "shared", T0 + timedelta(seconds="cb".index(agent)))
     await _embedding(ch, scope, "a", "1", "shared", T0)
     when = datetime.now(UTC).replace(tzinfo=None)
 
     async def b_deletes() -> None:
-        await repo.tombstone_thread(scope["org"], scope["ns"], "b", scope["tid"], when=when, ch=ch)
+        await _tombstone(ch, scope, "b", when=when)
 
     late = _LateReconcile(ch, b_deletes)
-    if whole_delete:
-        await repo.tombstone_thread(
-            scope["org"], scope["ns"], "a", scope["tid"], when=when, ch=late
-        )
+    if with_messages:
+        await _tombstone(late, scope, "a", when=when)
     else:
         await repo.tombstone_embeddings(
-            scope["org"], scope["ns"], "a", scope["tid"], msg_ids=None, when=when, ch=late
+            scope["org"], scope["ns"], "a", scope["tid"], msg_ids=["1"], when=when, ch=late
         )
     assert await _holders(ch, scope) == [("c", True)]
 
@@ -629,8 +561,8 @@ class _LateThenFail(_LateReconcile):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["orphan", "legacy", "expired"])
-async def test_a_resent_delete_finishes_a_row_a_late_handoff_left(ch, scope, case) -> None:
-    """A's reconcile hands the row to B and lands after B's whole delete, then A's call
+async def test_a_resent_tombstone_finishes_a_row_a_late_handoff_left(ch, scope, case) -> None:
+    """A's reconcile hands the row to B and lands after B's tombstone, then A's call
     fails before its re-read. The resend finds the row, held by B that deleted its
     copy, and passes it to C. `orphan`: A's message row is gone, so the row matches
     neither A's agent nor A's turns. `legacy`: the row holds the first 240 characters
@@ -645,12 +577,10 @@ async def test_a_resent_delete_finishes_a_row_a_late_handoff_left(ch, scope, cas
     when = datetime.now(UTC).replace(tzinfo=None)
 
     async def b_deletes() -> None:
-        await repo.tombstone_thread(scope["org"], scope["ns"], "b", scope["tid"], when=when, ch=ch)
+        await _tombstone(ch, scope, "b", when=when)
 
     with pytest.raises(RuntimeError):
-        await repo.tombstone_thread(
-            scope["org"], scope["ns"], "a", scope["tid"], when=when, ch=_LateThenFail(ch, b_deletes)
-        )
+        await _tombstone(_LateThenFail(ch, b_deletes), scope, "a", when=when)
     assert await _holders(ch, scope) == [("b", True)]
     if case == "expired":
         await ch.execute(
@@ -658,7 +588,7 @@ async def test_a_resent_delete_finishes_a_row_a_late_handoff_left(ch, scope, cas
             " AND namespace = {ns:String} AND agent = 'b' SETTINGS mutations_sync = 2",
             {"org": scope["org"], "ns": scope["ns"]},
         )
-    await repo.tombstone_thread(scope["org"], scope["ns"], "a", scope["tid"], when=when, ch=ch)
+    await _tombstone(ch, scope, "a", when=when)
     assert await _holders(ch, scope) == [("c", True)]
 
 
@@ -671,52 +601,46 @@ async def test_a_short_excerpt_passes_only_to_a_copy_of_the_whole_embedded_text(
 ) -> None:
     """A row holding the first 240 characters of A's turn was built from up to 2,048.
     A peer's turn that shares only those 240 characters is a different text, so the
-    delete tombstones the row; a copy of the whole turn takes it."""
+    tombstone takes the row; a copy of the whole turn takes it over."""
     head = "deploy " * 40
     await _message(ch, scope, "a", "1", head + "to friday", T0)
     await _message(ch, scope, "b", "1", head + theirs, T0)
     await _embedding(ch, scope, "a", "1", head[:240], T0)
-    await repo.tombstone_thread(scope["org"], scope["ns"], "a", scope["tid"], when=T0, ch=ch)
+    await _tombstone(ch, scope, "a")
     assert await _holders(ch, scope) == [holder]
 
 
 @pytest.mark.asyncio
 async def test_a_short_excerpt_with_no_message_to_check_passes_to_nobody(ch, scope) -> None:
     """A's message row is gone, so nothing shows what built A's 240-character row: the
-    delete tombstones it rather than pass it to a peer sharing those characters."""
+    tombstone takes it rather than pass it to a peer sharing those characters."""
     head = "deploy " * 40
     await _message(ch, scope, "b", "1", head[:240], T0)
     await _embedding(ch, scope, "a", "1", head[:240], T0)
-    await repo.tombstone_thread(scope["org"], scope["ns"], "a", scope["tid"], when=T0, ch=ch)
+    await _tombstone(ch, scope, "a")
     assert await _holders(ch, scope) == [("a", False)]
 
 
 @pytest.mark.asyncio
 async def test_a_peer_with_an_empty_agent_name_keeps_the_row(ch, scope) -> None:
     """An empty agent name is accepted, so a peer logged under it holds the turn: the
-    delete hands the row to it instead of tombstoning it."""
+    tombstone hands the row to it instead of tombstoning it."""
     await _message(ch, scope, "", "1", "shared", T0)
     await _message(ch, scope, "a", "1", "shared", T0)
     await _embedding(ch, scope, "a", "1", "shared", T0)
-    await repo.tombstone_thread(scope["org"], scope["ns"], "a", scope["tid"], when=T0, ch=ch)
+    await _tombstone(ch, scope, "a")
     assert await _holders(ch, scope) == [("", True)]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("role", ["tool", "system"])
-@pytest.mark.parametrize("op", ["delete", "compact"])
-async def test_a_transcript_only_peer_turn_does_not_keep_the_row(ch, scope, role, op) -> None:
+async def test_a_transcript_only_peer_turn_does_not_keep_the_row(ch, scope, role) -> None:
     """A peer's tool or system turn with the same id and text is not indexed, so it
-    does not keep this agent's row: the delete or compaction tombstones it."""
+    does not keep this agent's row: the tombstone takes it."""
     await _message(ch, scope, "a", "1", "same text", T0, role="assistant")
     await _message(ch, scope, "b", "1", "same text", T0, role=role)
     await _embedding(ch, scope, "a", "1", "same text", T0, role="assistant")
-    if op == "delete":
-        await repo.tombstone_thread(scope["org"], scope["ns"], "a", scope["tid"], when=T0, ch=ch)
-    else:
-        await repo.tombstone_messages(
-            scope["org"], scope["ns"], "a", scope["tid"], ["1"], when=T0, ch=ch
-        )
+    await _tombstone(ch, scope, "a")
     assert await _holders(ch, scope) == [("a", False)]
 
 
@@ -729,7 +653,7 @@ async def test_a_peer_compaction_summary_keeps_the_row(ch, scope) -> None:
         ch, scope, "b", "1", "summary", T0, role="system", metadata='{"compacted_from": ["0"]}'
     )
     await _embedding(ch, scope, "a", "1", "summary", T0, role="system")
-    await repo.tombstone_thread(scope["org"], scope["ns"], "a", scope["tid"], when=T0, ch=ch)
+    await _tombstone(ch, scope, "a")
     assert await _holders(ch, scope) == [("b", True)]
 
 
@@ -759,14 +683,3 @@ async def test_a_compaction_of_long_msg_ids_binds_them_in_slices(ch, scope) -> N
         params={"org": scope["org"], "ns": scope["ns"], "tid": scope["tid"]},
     )
     assert left["n"] == 0
-
-
-@pytest.mark.asyncio
-async def test_a_delete_of_long_msg_ids_tombstones_every_turn(ch, scope) -> None:
-    """The same 300 live turns, deleted as a whole thread: every embedding is
-    tombstoned and counted."""
-    await _long_turns(ch, scope)
-    now = datetime.now(UTC).replace(tzinfo=None)
-    out = await repo.tombstone_thread(scope["org"], scope["ns"], "a", scope["tid"], when=now, ch=ch)
-    assert out["loom.conversation_embeddings"] == 300
-    assert {live for _, _, live in await _rows(ch, scope)} == {False}

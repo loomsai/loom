@@ -247,11 +247,17 @@ def test_missing_merge_sweep_walks_the_ledger_and_wraps(monkeypatch) -> None:
 # ------------------------------------------------------------------ the ledger column
 
 
-def test_github_row_carries_base_ref() -> None:
-    from server.clients.github import pr_base_ref
+def test_github_row_carries_base_and_head_refs() -> None:
+    from server.clients.github import pr_base_ref, pr_head_ref
 
     assert pr_base_ref({"base": {"ref": "backport/26.3/118740"}}) == "backport/26.3/118740"
     assert pr_base_ref({"base": None}) == "" and pr_base_ref({}) == ""
+    same = {"repo": {"id": 7}}  # the head branch is in the base repository
+    assert pr_head_ref({"head": {"ref": "feat/auth-tokens", **same}, "base": same}) == (
+        "feat/auth-tokens"
+    )
+    assert pr_head_ref({"head": {"ref": "x" * 300, **same}, "base": same}) == "x" * 200
+    assert pr_head_ref({"head": None}) == "" and pr_head_ref({}) == ""
 
 
 def test_pr_history_row_writes_target_branch_and_defaults_empty() -> None:
@@ -267,8 +273,9 @@ def test_pr_history_row_writes_target_branch_and_defaults_empty() -> None:
         files=["src/a.cpp"],
         merged_at=None,
         target_branch="26.3",
+        head_ref="feat/auth-tokens",
     )
-    assert row["target_branch"] == "26.3"
+    assert row["target_branch"] == "26.3" and row["head_ref"] == "feat/auth-tokens"
     plain = pr_history_row(
         org="o",
         namespace="n",
@@ -280,6 +287,7 @@ def test_pr_history_row_writes_target_branch_and_defaults_empty() -> None:
         merged_at=None,
     )
     assert plain["target_branch"] == "" and "target_branch" in cr.CODE_PR_COLS
+    assert plain["head_ref"] == "" and "head_ref" in cr.CODE_PR_COLS
 
 
 class _CH:

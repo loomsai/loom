@@ -49,6 +49,7 @@ class CostSummaryInput(BaseModel):
     group_by: list[GroupDim] = Field(
         default_factory=_default_group_by,
         description="Dimensions to GROUP BY. Defaults to operation-level rollup.",
+        fail_fast=True,
     )
     agent: str | None = None
     # Only this op name (for example 'memory.ask'); None counts every op.
@@ -124,7 +125,7 @@ class CostSummaryOutput(BaseModel):
 class BudgetStatusInput(BaseModel):
     org: str
     namespace: str | None = None
-    # Named end user's rolling-24h budget within namespace; omitted returns namespace totals.
+    # Named end user's daily budget within namespace; omitted returns namespace totals.
     user_id: str | None = None
 
 
@@ -132,8 +133,9 @@ class BudgetStatusOutput(BaseModel):
     namespace: str
     # The selected logical end user, or None for namespace and org totals.
     user_id: str | None = None
-    # Rolling 24h upstream spend in USD; user mode returns null unless the caller is a
-    # platform admin without namespace-role restrictions.
+    # Upstream spend in USD over the current hour and the 24 before it (org-wide: the last
+    # 24 hours); user mode returns null unless the caller is a platform admin without
+    # namespace-role restrictions.
     spent_24h_usd: float | None
     # Effective namespace or named-user cap: namespace override, else server default.
     # 0.0 means uncapped; org-wide rollups are always uncapped.
@@ -219,6 +221,7 @@ class CostAgentSummaryInput(BaseModel):
     group_by: list[AgentGroupDim] = Field(
         default=["model"],
         description="Dimensions to GROUP BY. Defaults to a per-model rollup.",
+        fail_fast=True,
     )
     agent: str | None = None
     consumer: str | None = None

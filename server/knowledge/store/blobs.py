@@ -18,7 +18,9 @@ finds no document naming a fresh original may be racing that write.
 
 Every S3 write is a new object, written before the row that names it; an object
 no row names (a replaced row's, a write whose row never landed) is the sweep's
-once it is older than the same age.
+once it is older than the same age. An end user's write records the object's
+location (`loom.blob_uploads`) before it stores the object, so another user's
+erasure, which deletes the objects of that user's originals, keeps it.
 
 The move of originals to the bucket (`server/knowledge/app/originals.py`) deletes
 only what it wrote: an object of its own that no row names, at once, and, after an
@@ -43,7 +45,7 @@ from server.core.ch import sequential_reads
 from server.core.ch_params import chunks
 from server.core.repo_base import _CHClient, _default_client
 from server.knowledge.store.documents import LIVE_ORIGINAL_SQL
-from server.knowledge.store.ingestions import HELD_SQL
+from server.knowledge.store.ingestions import held_sql
 from server.settings import DOCUMENT_UPLOAD_BUDGET_S, settings
 
 log = logging.getLogger(__name__)
@@ -82,8 +84,9 @@ async def put(
 ) -> str:
     """Store `data` and return its sha256, the document's `blob_path`. Committed
     before it returns: the document row that names it is written next. An end
-    user's upload is recorded first (`loom.blob_uploads`), so their erasure
-    finds every original they stored; a write the store then fails keeps that
+    user's upload is recorded first (`loom.blob_uploads`), with the object it is
+    about to store, so their erasure finds every original they stored and another
+    user's erasure keeps that object; a write the store then fails keeps that
     record (no content), which a concurrent upload of the same bytes may need. With
     the S3 store the object is written before its catalog row, so a row never names
     an object that is not there, under a transfer slot held for the object alone;
@@ -99,7 +102,7 @@ async def put(
         if settings.document_object_store == "s3"
         else None
     )
-    await _record_upload(org, namespace, sha, uploader, ch)
+    await _record_upload(org, namespace, sha, uploader, "" if loc is None else loc.uri(), ch)
     if loc is None:
         row.update(data=data, location="")
     else:
@@ -118,14 +121,20 @@ async def put(
     return sha
 
 
-async def _record_upload(org: str, namespace: str, sha: str, uploader: str, ch: _CHClient) -> None:
-    """Who uploaded the original, for their erasure; none for a service's write."""
+async def _record_upload(
+    org: str, namespace: str, sha: str, uploader: str, location: str, ch: _CHClient
+) -> None:
+    """Who uploaded the original, for their erasure, and the object the upload stores
+    ('' for bytes held in ClickHouse); none for a service's write."""
     if uploader not in ("", "-"):
-        await ch.insert(
-            UPLOADS,
-            [{"org": org, "namespace": namespace, "sha256": sha, "user_id": uploader}],
-            settings={"async_insert": 0},
-        )
+        row = {
+            "org": org,
+            "namespace": namespace,
+            "sha256": sha,
+            "user_id": uploader,
+            "location": location,
+        }
+        await ch.insert(UPLOADS, [row], settings={"async_insert": 0})
 
 
 async def copy_held(
@@ -142,7 +151,7 @@ async def copy_held(
     `namespace` (`Stored.location` empty), copied inside ClickHouse, as a fresh upload
     there (`put`). Whether a whole copy landed."""
     ch = ch or _default_client()
-    await _record_upload(org, to_namespace, sha, uploader, ch)
+    await _record_upload(org, to_namespace, sha, uploader, "", ch)
     params = {"org": org, "ns": namespace, "sha": sha, "to_ns": to_namespace}
     # Picked in an inner query: an outer WHERE would read the replaced `namespace`.
     await ch.execute(
@@ -300,18 +309,19 @@ async def needed(
     its original or its extraction artifact), or held by an unexpired upload, an open
     ingestion or an unpublished commit (`owed_originals`). The rest are the sweep's
     (`unreferenced`). One ClickHouse read for a page of the walk, after the Postgres
-    read of the owed originals under that authority."""
+    reads of the owed originals and the uploads under that authority."""
     ch = ch or _default_client()
     if not shas:
         return set()
     owed = await owed_originals(org, namespace) & set(shas)
+    owed |= await uploads_holding(org, namespace, shas)
     with sequential_reads():
         rows = await ch.query_all(
             "SELECT sha FROM ("
             " SELECT arrayJoin([blob_path, artifact_sha256]) AS sha FROM loom.documents FINAL"
             f" WHERE {_NS} AND {LIVE_ORIGINAL_SQL}"
             "  AND (blob_path IN {shas:Array(String)} OR artifact_sha256 IN {shas:Array(String)})"
-            f" UNION DISTINCT SELECT sha FROM ({HELD_SQL})"
+            f" UNION DISTINCT SELECT sha FROM ({held_sql()})"
             ") WHERE sha IN {shas:Array(String)}",
             params={"org": org, "ns": namespace, "shas": shas},
         )
@@ -492,9 +502,11 @@ async def unreferenced(
     live document names (as its original or as its extraction artifact), no unexpired
     upload or open ingestion needs, and nothing has written for `min_age_s`: those of
     deleted and re-uploaded documents, of documents retention removed, and of uploads
-    never ingested. Under the Postgres authority the sweep also spares what unpublished
-    commits name (`owed_originals`, read before this): read sequentially consistent then,
-    so a row published since that read is seen here."""
+    never ingested. Under the Postgres authority the uploads are Postgres's, so this reads
+    the open ingestions alone, and the sweep also spares what unpublished commits name
+    (`owed_originals`, read before this) and what unexpired uploads hold
+    (`uploads_holding`, read after this): read sequentially consistent then, so a row
+    published since the first read is seen here."""
     from server.core import pg
 
     ch = ch or _default_client()
@@ -508,7 +520,7 @@ async def unreferenced(
                   SELECT arrayJoin([blob_path, artifact_sha256]) FROM loom.documents FINAL
                   WHERE org = {{org:String}} AND namespace = {{ns:String}} AND {LIVE_ORIGINAL_SQL}
               )
-              AND toString(sha256) NOT IN ({HELD_SQL})
+              AND toString(sha256) NOT IN ({held_sql()})
             GROUP BY sha256
             HAVING max(created_at) < now64(3) - INTERVAL {{age:UInt32}} SECOND
             ORDER BY sha256
@@ -537,6 +549,19 @@ async def owed_originals(org: str, namespace: str) -> set[str]:
     from server.knowledge.store import pg_documents
 
     return await pg_documents.owed_originals(org, namespace)
+
+
+async def uploads_holding(org: str, namespace: str, shas: list[str]) -> set[str]:
+    """Under the Postgres authority, which of `shas` the namespace's unexpired uploads hold:
+    there `unreferenced` and `needed` leave the uploads out, and a page's shas are bound
+    into Postgres, never the uploads' into ClickHouse."""
+    from server.core import pg
+
+    if not pg.enabled():
+        return set()
+    from server.knowledge.store import pg_uploads
+
+    return await pg_uploads.held_among(org, namespace, shas)
 
 
 async def _named(

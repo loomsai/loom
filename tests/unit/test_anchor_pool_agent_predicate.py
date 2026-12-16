@@ -114,22 +114,18 @@ def test_anchor_pool_serves_what_the_key_match_arm_serves() -> None:
 
 
 def test_every_additive_arm_keeps_the_fact_legs_liveness_window() -> None:
-    """An expired row, or one whose stated validity has ended, is served by no leg; under
-    an as-of replay the validity window is the as-of predicate's, so only expiry stays."""
-    from datetime import UTC, datetime
-
+    """An expired row, or one whose stated validity has ended, is served by no leg."""
     from server.memory.app.search.sql import _digest_descent_where
 
     expiry, validity = "expires_at IS NULL OR", "valid_to IS NULL OR"
     for build in (_anchor_pool_where, _key_match_where, _digest_descent_where):
         live = " AND ".join(build(_inp(), {}))
         assert expiry in live and validity in live, build.__name__
-        replay = " AND ".join(build(_inp(as_of=datetime(2026, 1, 1, tzinfo=UTC)), {}))
-        assert expiry in replay and validity not in replay, build.__name__
 
 
 def test_anchor_pool_statement_selects_the_rows_agent_and_scope() -> None:
-    sql = anchor_pool_sql(" AND ".join(_anchor_pool_where(_inp(agent="bot"), {})))
+    sql = anchor_pool_sql(" AND ".join(_anchor_pool_where(_inp(agent="bot"), {})), 30)
+    assert sql.count("e.session_id AS session_id") == 1
     assert "e.agent AS agent" in sql and "e.scope AS scope" in sql
     assert AGENT in sql
 
@@ -201,12 +197,16 @@ async def test_an_anchor_row_carries_its_version(monkeypatch) -> None:
         actual_work={},
         namespaces=["n"],
         effective_entity_filter=["alice"],
+        entity_filter_by_ns={},
         resolved_dates=[],
         query_vec=[0.1],
         embedder=SimpleNamespace(model_name="m"),
     )
     await _run_anchor_pool(ctx)
     assert [(h._row_identity, h.version) for h in ctx.all_hits] == [(("a", "u", "s2"), 9)]
+    (hit,) = ctx.all_hits
+    wire = hit.model_dump()
+    assert (wire["agent"], wire["user_id"], wire["session_id"]) == ("a", "u", "s2")
 
 
 async def test_an_anchor_row_of_another_writer_joins_though_its_excerpt_matches(
@@ -240,6 +240,7 @@ async def test_an_anchor_row_of_another_writer_joins_though_its_excerpt_matches(
         actual_work={},
         namespaces=["n"],
         effective_entity_filter=["alice"],
+        entity_filter_by_ns={},
         resolved_dates=[],
         query_vec=[0.1],
         embedder=SimpleNamespace(model_name="m"),

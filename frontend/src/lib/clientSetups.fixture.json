@@ -39,11 +39,22 @@
           "mcp_servers": {
             "loom": {
               "url": "http://x/mcp?toolset=coding",
-              "bearer_token_env_var": "LOOM_API_KEY"
+              "bearer_token_env_var": "LOOM_API_KEY",
+              "tools": {
+                "loom_code_read": {
+                  "output_token_limit": 25000
+                },
+                "loom_code_rename_plan": {
+                  "output_token_limit": 25000
+                },
+                "loom_op": {
+                  "output_token_limit": 25000
+                }
+              }
             }
           }
         },
-        "config_toml": "[mcp_servers.loom]\nurl = \"http://x/mcp?toolset=coding\"\nbearer_token_env_var = \"LOOM_API_KEY\"\n",
+        "config_toml": "[mcp_servers.loom]\nurl = \"http://x/mcp?toolset=coding\"\nbearer_token_env_var = \"LOOM_API_KEY\"\n\n[mcp_servers.loom.tools.loom_code_read]\noutput_token_limit = 25000\n\n[mcp_servers.loom.tools.loom_code_rename_plan]\noutput_token_limit = 25000\n\n[mcp_servers.loom.tools.loom_op]\noutput_token_limit = 25000\n",
         "command": "codex mcp add loom --url \"http://x/mcp?toolset=coding\" --bearer-token-env-var LOOM_API_KEY",
         "env": {
           "LOOM_API_KEY": "T"
@@ -97,6 +108,22 @@
         "env": {}
       },
       "windsurf": {
+        "config_key": "mcpServers",
+        "config": {
+          "mcpServers": {
+            "loom": {
+              "url": "http://x/mcp",
+              "headers": {
+                "Authorization": "Bearer T"
+              }
+            }
+          }
+        },
+        "config_toml": "",
+        "command": "",
+        "env": {}
+      },
+      "devin": {
         "config_key": "mcpServers",
         "config": {
           "mcpServers": {
@@ -205,11 +232,22 @@
           "mcp_servers": {
             "loom": {
               "url": "http://x/mcp?a=1&toolset=coding",
-              "bearer_token_env_var": "LOOM_API_KEY"
+              "bearer_token_env_var": "LOOM_API_KEY",
+              "tools": {
+                "loom_code_read": {
+                  "output_token_limit": 25000
+                },
+                "loom_code_rename_plan": {
+                  "output_token_limit": 25000
+                },
+                "loom_op": {
+                  "output_token_limit": 25000
+                }
+              }
             }
           }
         },
-        "config_toml": "[mcp_servers.loom]\nurl = \"http://x/mcp?a=1&toolset=coding\"\nbearer_token_env_var = \"LOOM_API_KEY\"\n",
+        "config_toml": "[mcp_servers.loom]\nurl = \"http://x/mcp?a=1&toolset=coding\"\nbearer_token_env_var = \"LOOM_API_KEY\"\n\n[mcp_servers.loom.tools.loom_code_read]\noutput_token_limit = 25000\n\n[mcp_servers.loom.tools.loom_code_rename_plan]\noutput_token_limit = 25000\n\n[mcp_servers.loom.tools.loom_op]\noutput_token_limit = 25000\n",
         "command": "codex mcp add loom --url \"http://x/mcp?a=1&toolset=coding\" --bearer-token-env-var LOOM_API_KEY",
         "env": {
           "LOOM_API_KEY": "T"
@@ -263,6 +301,22 @@
         "env": {}
       },
       "windsurf": {
+        "config_key": "mcpServers",
+        "config": {
+          "mcpServers": {
+            "loom": {
+              "url": "http://x/mcp?a=1",
+              "headers": {
+                "Authorization": "Bearer T"
+              }
+            }
+          }
+        },
+        "config_toml": "",
+        "command": "",
+        "env": {}
+      },
+      "devin": {
         "config_key": "mcpServers",
         "config": {
           "mcpServers": {
@@ -378,11 +432,22 @@
           "mcp_servers": {
             "loom": {
               "url": "http://x/mcp?mytoolset=x&toolset=coding",
-              "bearer_token_env_var": "LOOM_API_KEY"
+              "bearer_token_env_var": "LOOM_API_KEY",
+              "tools": {
+                "loom_code_read": {
+                  "output_token_limit": 25000
+                },
+                "loom_code_rename_plan": {
+                  "output_token_limit": 25000
+                },
+                "loom_op": {
+                  "output_token_limit": 25000
+                }
+              }
             }
           }
         },
-        "config_toml": "[mcp_servers.loom]\nurl = \"http://x/mcp?mytoolset=x&toolset=coding\"\nbearer_token_env_var = \"LOOM_API_KEY\"\n",
+        "config_toml": "[mcp_servers.loom]\nurl = \"http://x/mcp?mytoolset=x&toolset=coding\"\nbearer_token_env_var = \"LOOM_API_KEY\"\n\n[mcp_servers.loom.tools.loom_code_read]\noutput_token_limit = 25000\n\n[mcp_servers.loom.tools.loom_code_rename_plan]\noutput_token_limit = 25000\n\n[mcp_servers.loom.tools.loom_op]\noutput_token_limit = 25000\n",
         "command": "codex mcp add loom --url \"http://x/mcp?mytoolset=x&toolset=coding\" --bearer-token-env-var LOOM_API_KEY",
         "env": {
           "LOOM_API_KEY": "T"
@@ -443,6 +508,22 @@
         "env": {}
       },
       "windsurf": {
+        "config_key": "mcpServers",
+        "config": {
+          "mcpServers": {
+            "loom": {
+              "url": "http://x/mcp?mytoolset=x",
+              "headers": {
+                "Authorization": "Bearer T"
+              }
+            }
+          }
+        },
+        "config_toml": "",
+        "command": "",
+        "env": {}
+      },
+      "devin": {
         "config_key": "mcpServers",
         "config": {
           "mcpServers": {

@@ -41,11 +41,34 @@ CLASS_USER = "user"
 CLASS_ANONYMOUS = "anonymous"
 
 # The consumers that inspect a namespace on a person's behalf rather than use it: the
-# dashboard and the assistant toolset (`?toolset=assistant`). Usage reports leave their
+# dashboard, the assistant toolset (`?toolset=assistant`) and the command line's
+# inspection commands (`loom skill show`, `loom skill diff`). Usage reports leave their
 # calls out of the counts they grade, so looking at a namespace does not change its grade.
 UI_CONSUMER = "loom-ui"
 ASSISTANT_CONSUMER = "loom-assistant"
-INSPECTOR_CONSUMERS: tuple[str, ...] = (UI_CONSUMER, ASSISTANT_CONSUMER)
+CLI_INSPECT_CONSUMER = "loom-cli-inspect"
+INSPECTOR_CONSUMERS: tuple[str, ...] = (UI_CONSUMER, ASSISTANT_CONSUMER, CLI_INSPECT_CONSUMER)
+# The command line: run by a person at a terminal, or by an agent in its shell, which
+# speaks for the agent (a decision it records is not a person's answer).
+CLI_CONSUMER = "loom-cli"
+CLI_AGENT_CONSUMER = "loom-cli-agent"
+# The context pack an MCP `initialize` runs for the caller to list its workspace's pinned
+# and newest memories in the instructions (`server.transport.mcp._with_startup_recall`).
+STARTUP_RECALL_CONSUMER = "loom-startup-recall"
+# True inside that pack's own task, which sets it: a property of the call, never the
+# self-reported `consumer` argument, so a client's call naming that consumer is not it.
+# The recall opens no session run, writes no ledger row and gets no mentor hint.
+_startup_recall: ContextVar[bool] = ContextVar("loom_startup_recall", default=False)
+
+
+def mark_startup_recall() -> None:
+    _startup_recall.set(True)
+
+
+def startup_recall() -> bool:
+    """True while serving the startup recall an MCP `initialize` runs."""
+    return _startup_recall.get()
+
 
 # Where the consumer value came from.
 SOURCE_CLAIMED = "claimed"
@@ -137,11 +160,15 @@ __all__ = [
     "CLASS_ANONYMOUS",
     "CLASS_SERVICE_ACCOUNT",
     "CLASS_USER",
+    "CLI_AGENT_CONSUMER",
+    "CLI_CONSUMER",
+    "CLI_INSPECT_CONSUMER",
     "CONSUMER_MAX_CHARS",
     "INSPECTOR_CONSUMERS",
     "SOURCE_CLAIMED",
     "SOURCE_CLASS",
     "SOURCE_SELF_REPORTED",
+    "STARTUP_RECALL_CONSUMER",
     "UI_CONSUMER",
     "bind_current_consumer",
     "claim_consumer",
@@ -149,7 +176,9 @@ __all__ = [
     "current_consumer",
     "current_consumer_source",
     "explicit_consumer",
+    "mark_startup_recall",
     "resolve_consumer_and_source",
     "set_current_consumer",
+    "startup_recall",
     "subject_class",
 ]

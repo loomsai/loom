@@ -21,21 +21,23 @@ import pytest
 from server.code.app.index import scip_full, untrusted_files
 from server.code.app.index import typescript_dependencies as deps
 from server.code.app.index.delta_file import open_delta
+from server.code.app.index.output_mask import Unmasked
 from server.code.app.index.scip_delta import ScipApplyStats
 from server.code.app.index.untrusted_files import FileRefused, read_bounded
 from server.code.domain.index.tier_health import STATE_PREFIX
 from server.code.workers import scip_delta, scip_go_delta, scip_py_delta, scip_ts_delta
 from server.settings import settings
-from tests.unit.code_fixtures import repo_config
+from tests.unit.code_fixtures import ample_disk_space, repo_config
 from tests.unit.git_repo import git
 
 _DELTA = {"delta_version": 1, "commit": "b" * 40, "files": []}
 
 
 def _watermark_unmoved(repo: Any) -> None:
-    """No state write but the failed pass's tier-health record: the watermark stays."""
+    """No state write but the failed pass's tier-health record and a refused delta's
+    hold (`compiler_tier.refusal_held`): the watermark stays."""
     keys = [c.args[2] for c in repo.set_state.await_args_list]
-    assert keys and all(k.startswith(STATE_PREFIX) for k in keys), keys
+    assert keys and all(k.startswith(STATE_PREFIX) or k.endswith("_refused") for k in keys), keys
 
 
 def _secret(tmp_path: Path) -> Path:
@@ -325,14 +327,17 @@ def _host(monkeypatch, tmp_path: Path, worker: Any) -> None:
     (tmp_path / "repo.git").mkdir()
     monkeypatch.setattr(worker.settings, "code_scip_checkout_dir", str(tmp_path / "checkout"))
     monkeypatch.setattr(worker.settings, "code_git_dir", str(tmp_path / "repo.git"))
-    monkeypatch.setattr(worker, "git", AsyncMock())
+    # The clang worker moves its checkout through the shared helper; the language
+    # workers still shell out to git themselves.
+    seam = "move_checkout" if hasattr(worker, "move_checkout") else "git"
+    monkeypatch.setattr(worker, seam, AsyncMock())
 
 
 def _refused(res: Any, apply: AsyncMock, repo: AsyncMock) -> None:
     assert res.deltas_applied == 0 and res.errors, res.errors
     assert "FileRefused" in res.errors[0]
     apply.assert_not_awaited()
-    _watermark_unmoved(repo)  # the next pass retries
+    _watermark_unmoved(repo)
 
 
 @pytest.mark.asyncio
@@ -344,7 +349,7 @@ async def test_the_typescript_tier_refuses_a_linked_delta(
     monkeypatch.setattr(scip_ts_delta.settings, "code_scip_typescript_path", "/bin/sh")
     monkeypatch.setattr(scip_ts_delta, "prepare_dependencies", AsyncMock())
 
-    async def harness(co, base, head, delta_path, projects=()):
+    async def harness(co, base, head, delta_path, projects=(), **_):
         delta_path.symlink_to(target)
 
     monkeypatch.setattr(scip_ts_delta, "_run_harness", harness)
@@ -382,7 +387,7 @@ async def test_the_python_tier_refuses_an_over_count_delta_before_parsing(
     monkeypatch.setattr(scip_py_delta.settings, "code_scip_python_path", "/bin/sh")
     monkeypatch.setattr(settings, "code_scip_delta_max_nodes", 10)
 
-    async def harness(co, base, head, delta_path):
+    async def harness(co, base, head, delta_path, **_):
         delta_path.write_bytes(body)
 
     monkeypatch.setattr(scip_py_delta, "_run_harness", harness)
@@ -399,7 +404,7 @@ async def test_an_invalid_delta_fails_the_pass_with_a_short_error(monkeypatch, t
     _host(monkeypatch, tmp_path, scip_py_delta)
     monkeypatch.setattr(scip_py_delta.settings, "code_scip_python_path", "/bin/sh")
 
-    async def harness(co, base, head, delta_path):
+    async def harness(co, base, head, delta_path, **_):
         delta_path.write_bytes(b'{"commit":"c","files":[' + b",".join([b"0"] * 100_000) + b"]}")
 
     monkeypatch.setattr(scip_py_delta, "_run_harness", harness)
@@ -416,7 +421,7 @@ async def test_the_python_tier_refuses_a_delta_directory(monkeypatch, tmp_path: 
     _host(monkeypatch, tmp_path, scip_py_delta)
     monkeypatch.setattr(scip_py_delta.settings, "code_scip_python_path", "/bin/sh")
 
-    async def harness(co, base, head, delta_path):
+    async def harness(co, base, head, delta_path, **_):
         delta_path.mkdir()
 
     monkeypatch.setattr(scip_py_delta, "_run_harness", harness)
@@ -430,7 +435,7 @@ async def test_the_python_tier_refuses_a_linked_delta(monkeypatch, tmp_path: Pat
     _host(monkeypatch, tmp_path, scip_py_delta)
     monkeypatch.setattr(scip_py_delta.settings, "code_scip_python_path", "/bin/sh")
 
-    async def harness(co, base, head, delta_path):
+    async def harness(co, base, head, delta_path, **_):
         delta_path.symlink_to(target)
 
     monkeypatch.setattr(scip_py_delta, "_run_harness", harness)
@@ -447,7 +452,7 @@ async def test_the_go_tier_refuses_a_linked_module_delta(
 
     async def harness(co, base, head, out_dir, modules, cfg):
         (out_dir / "svc.json").symlink_to(target)
-        return ""
+        return Unmasked(b"")
 
     monkeypatch.setattr(scip_go_delta, "_run_harness", harness)
     res, apply, repo = await _run(scip_go_delta, _entry("go"), {"git_head": "b" * 40})
@@ -461,7 +466,7 @@ async def test_the_go_tier_refuses_more_deltas_than_modules(monkeypatch, tmp_pat
     async def harness(co, base, head, out_dir, modules, cfg):
         for name in ("svc.json", "extra.json"):
             (out_dir / name).write_text(json.dumps(_DELTA))
-        return ""
+        return Unmasked(b"")
 
     monkeypatch.setattr(scip_go_delta, "_run_harness", harness)
     res, apply, repo = await _run(scip_go_delta, _entry("go"), {"git_head": "b" * 40})
@@ -477,7 +482,7 @@ async def test_the_go_tier_applies_the_root_module_delta(monkeypatch, tmp_path: 
 
     async def harness(co, base, head, out_dir, modules, cfg):
         (out_dir / ".json").write_text(json.dumps(_DELTA))  # the harness's name for prefix ""
-        return ""
+        return Unmasked(b"")
 
     monkeypatch.setattr(scip_go_delta, "_run_harness", harness)
     res, apply, repo = await _run(scip_go_delta, _entry("go"), {"git_head": "b" * 40})
@@ -495,7 +500,7 @@ async def test_a_go_window_refuses_more_deltas_than_its_modules(monkeypatch, tmp
         assert base == "a" * 40 and modules == ["svc"]  # a window, not a full run
         for name in ("svc.json", "extra.json"):
             (out_dir / name).write_text(json.dumps(_DELTA))
-        return ""
+        return Unmasked(b"")
 
     monkeypatch.setattr(scip_go_delta, "_run_harness", harness)
     state = {"git_head": "b" * 40, "scip_commit_go": "a" * 40}
@@ -515,7 +520,7 @@ async def test_a_go_window_refuses_a_linked_delta(monkeypatch, tmp_path, target)
     async def harness(co, base, head, out_dir, modules, cfg):
         assert base == "a" * 40 and modules == ["svc"]  # a window, not a full run
         (out_dir / "svc.json").symlink_to(target)
-        return ""
+        return Unmasked(b"")
 
     monkeypatch.setattr(scip_go_delta, "_run_harness", harness)
     state = {"git_head": "b" * 40, "scip_commit_go": "a" * 40}
@@ -541,7 +546,7 @@ async def test_the_clang_tier_refuses_a_linked_delta(monkeypatch, tmp_path: Path
 
     async def harness(script, checkout, args, env, **kw):
         os.symlink(target, env["DELTA_OUT"])
-        return 0, ""
+        return 0, "", Unmasked(b"")
 
     monkeypatch.setattr(scip_delta, "run_harness", harness)
     state = {"git_head": "b" * 40, "scip_commit": "a" * 40}
@@ -553,12 +558,12 @@ async def test_the_clang_tier_refuses_a_linked_delta(monkeypatch, tmp_path: Path
 async def test_the_clang_tier_with_no_delta_advances_the_watermark(monkeypatch, tmp_path) -> None:
     _clang_host(monkeypatch, tmp_path)
     # the harness exits 0 and writes no delta: no C++ translation unit changed
-    monkeypatch.setattr(scip_delta, "run_harness", AsyncMock(return_value=(0, "")))
+    monkeypatch.setattr(scip_delta, "run_harness", AsyncMock(return_value=(0, "", Unmasked(b""))))
     state = {"git_head": "b" * 40, "scip_commit": "a" * 40}
     res, apply, repo = await _run(scip_delta, _entry("clang"), state)
     assert not res.errors, res.errors
     apply.assert_not_awaited()
-    repo.set_state.assert_awaited_with("org", "code-clang", "scip_commit", "b" * 40)
+    repo.set_state.assert_any_await("org", "code-clang", "scip_commit", "b" * 40)
 
 
 def _clang_host(monkeypatch, tmp_path: Path) -> None:
@@ -571,7 +576,14 @@ def _clang_host(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr(scip_delta.settings, "code_scip_clang_path", str(tmp_path / "scip-clang"))
 
 
+@pytest.fixture
+def _full_index_space(monkeypatch):
+    # These file-validation cases need a known filesystem input to reach the delta.
+    ample_disk_space(monkeypatch)
+
+
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("_full_index_space")
 @pytest.mark.parametrize("target", _LINK_TARGETS)
 async def test_the_full_index_refuses_a_linked_delta_and_keeps_no_copy(
     monkeypatch, tmp_path: Path, target
@@ -580,7 +592,7 @@ async def test_the_full_index_refuses_a_linked_delta_and_keeps_no_copy(
 
     async def harness(checkout, clang, delta_path, **kw):
         delta_path.symlink_to(target)
-        return 0, ""
+        return 0, "", Unmasked(b"")
 
     monkeypatch.setattr(scip_full, "run_full_harness", harness)
     apply = AsyncMock()
@@ -595,6 +607,7 @@ async def test_the_full_index_refuses_a_linked_delta_and_keeps_no_copy(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("_full_index_space")
 async def test_the_full_index_reads_and_keeps_a_plain_delta(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr(scip_full, "move_checkout", AsyncMock())
     monkeypatch.setattr(scip_full, "check_held", lambda: None)
@@ -602,7 +615,7 @@ async def test_the_full_index_reads_and_keeps_a_plain_delta(monkeypatch, tmp_pat
 
     async def harness(checkout, clang, delta_path, **kw):
         delta_path.write_text(json.dumps(_DELTA))
-        return 0, "ok"
+        return 0, "ok", Unmasked(b"ok")
 
     monkeypatch.setattr(scip_full, "run_full_harness", harness)
     apply = AsyncMock(return_value=ScipApplyStats())
@@ -616,6 +629,7 @@ async def test_the_full_index_reads_and_keeps_a_plain_delta(monkeypatch, tmp_pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("_full_index_space")
 async def test_the_full_index_keeps_an_invalid_delta_for_inspection(
     monkeypatch, tmp_path: Path
 ) -> None:
@@ -624,7 +638,7 @@ async def test_the_full_index_keeps_an_invalid_delta_for_inspection(
 
     async def harness(checkout, clang, delta_path, **kw):
         delta_path.write_text('{"commit":"c","files":[0]}')
-        return 0, "ok"
+        return 0, "ok", Unmasked(b"ok")
 
     monkeypatch.setattr(scip_full, "run_full_harness", harness)
     kept = tmp_path / "kept.json"

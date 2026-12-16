@@ -21,12 +21,12 @@ from server.code.api.models_common import _CodeIdentity
 SHUNT_OUTCOME_ACTIONS: frozenset[str] = frozenset({"shunt_hit", "shunt_pass"})
 
 
-# Why the loom-code-shunt hook let a call through. A shunt_pass row carries
+# Why the code hook let a call through. A shunt_pass row carries
 # one of these in `source`, one row per reason per batch, so `GROUP BY source`
 # answers: what share of pass decisions — and of the tokens they let into the context — is the
 # modified-file rule the working-tree overlay would address. Closed set,
 # LowCardinality-friendly; the plugin holds the same list
-# (integrations/claude-code-plugin/lib/code-shunt.mjs PASS_REASONS), and
+# (integrations/claude-code-plugin/lib/code-contract.mjs RAN_LOCALLY_REASONS), and
 # tests/unit/test_code_observability.py asserts the two agree.
 SHUNT_PASS_REASONS: frozenset[str] = frozenset(
     {
@@ -49,6 +49,22 @@ SHUNT_PASS_REASONS: frozenset[str] = frozenset(
         # A denial whose per-session budget spend could not be written (the counts file
         # cannot be kept), let through rather than deny every such call
         "budget_unrecorded",
+        # A Bash command of several parts, never refused: a refusal withholds every part
+        "compound_command",
+        # The index did not answer the lookup in full, so there was nothing to refuse with
+        "index_unanswered",
+        # A commit since the base changed the file, so it differs from the indexed commit
+        "changed_since_index",
+        # No base commit both the checkout and the server hold: nothing in the checkout
+        # is answered
+        "index_base_unknown",
+        # Too many files differ from the indexed commit to list: nothing in the checkout
+        # is answered
+        "base_diff_capped",
+        # The call repeats one the hook answered, or works around that answer
+        "repeat_allowed",
+        # LOOM_CODE_SHUNT, local-first or `git config loom.codeShunt` turned the hook off
+        "shunt_off",
     }
 )
 
@@ -118,7 +134,7 @@ class CodeOutcomeInput(_CodeIdentity):
     ]
     # opened_file: the paths read (matched to the trace's returned paths); shunt_*: one tool
     # name per decision. At most 50 are stored.
-    targets: list[str] = Field(default_factory=list)
+    targets: list[str] = Field(default_factory=list, fail_fast=True)
     # Who / why. Retrieval outcomes: the client (plugin_hook | clickgap |
     # manual). shunt_hit: the client (claude-code-shunt | bench-shunt-tokens).
     # shunt_pass: the PASS REASON from SHUNT_PASS_REASONS; any other value

@@ -16,28 +16,65 @@ or above, audited, or marked ``writes``) refuses a key that is a close match
 for one of its fields (`refusal`): the caller meant that field, and the write
 it would have made is not the one it asked for. Every other unknown key is
 served and reported — a client a release behind the server keeps working.
+
+The names a call may carry (`known_fields`, `TRANSPORT_KEYS`, `IDENTITY_KEYS`) are
+defined in `server.operations.arguments`, which `skill.check` reads too.
+
+MCP's `loom_search` answer names one more: the `namespace` the screen dropped from the
+call (`search_ignored_block`).
+
+An identity field UTF-8 cannot encode is refused by name (`unencodable_identity`).
+
+A call whose unread argument names cannot all be listed is refused
+(`unlisted_names_refusal`), so `ignored_args` always names every key the op did not read.
+
+An argument nested deeper than `MAX_NESTING` is refused by name (`nesting_refusal`), and
+an answer nested deeper than the encoder writes is served cut and noted (`served`).
 """
 
 from __future__ import annotations
 
 import difflib
-from functools import lru_cache
+import json
+from collections.abc import Iterable, Iterator
+from contextvars import ContextVar
 from typing import Any
+from urllib.parse import quote
 
-from pydantic import AliasChoices, AliasPath, BaseModel
+from pydantic import BaseModel, TypeAdapter
 
-# Keys the transports read off the raw arguments themselves (consumer,
-# traffic class, explain for the MCP lean shape, and the idempotency key MCP
-# pops before validation). Never "ignored".
-TRANSPORT_KEYS: frozenset[str] = frozenset(
-    {"consumer", "traffic_class", "explain", "_idempotency_key", "idempotency_key"}
-)
-# The identity tuple (and the run a call joins). The SDKs and the dashboard client
-# send it on every call whatever the op takes, so naming them on each answer
-# would be noise, not a lost write.
-IDENTITY_KEYS: frozenset[str] = frozenset(
-    {"org", "namespace", "agent", "user_id", "session_id", "run_id"}
-)
+from server.core.errors import ValidationError
+from server.core.hashing import valid_unicode
+from server.core.nesting import ANSWER_CUT, ANSWER_WRAP, MAX_NESTING, cut_copy, nests_past
+from server.operations.arguments import IDENTITY_KEYS, TRANSPORT_KEYS, known_fields
+
+
+def asks_namespace(op_name: str) -> bool:
+    """Whether MCP asks a call of `op_name` for its `namespace` instead of filling it: a
+    tracker op's names a tracker index, which no default fills (a code op's comes from the
+    connection's code scope or the code plane). The listed schema, `loom_op` help, the
+    validation feedback and the defaults fill read it."""
+    return op_name.startswith("tracker.")
+
+
+def unencodable_identity(args: Any) -> ValidationError | None:
+    """The 422 for a call whose identity field holds a lone surrogate (half of a UTF-16
+    pair, which JSON can carry and UTF-8 cannot encode), else None. It names the first
+    such field in alphabetical order and never the value: no stored row holds such a
+    name, and no ledger row can carry it. A value that is not a string is the model's to
+    refuse."""
+    if not isinstance(args, dict):
+        return None
+    for name in sorted(IDENTITY_KEYS):
+        value = args.get(name)
+        if isinstance(value, str) and not valid_unicode(value):
+            return ValidationError(
+                f"`{name}` holds a lone surrogate (half of a UTF-16 pair), which UTF-8 "
+                "cannot encode",
+                field=name,
+            )
+    return None
+
 
 # difflib ratio at or above which an unknown key is read as a misspelling of
 # a field ("namepsace" → "namespace", "tag" → "tags", "memory_keys" →
@@ -45,44 +82,90 @@ IDENTITY_KEYS: frozenset[str] = frozenset(
 CLOSE_MATCH_CUTOFF = 0.8
 
 
-def _alias_names(alias: Any) -> list[str]:
-    if isinstance(alias, str):
-        return [alias]
-    if isinstance(alias, AliasChoices):
-        out: list[str] = []
-        for choice in alias.choices:
-            out.extend(_alias_names(choice))
-        return out
-    if isinstance(alias, AliasPath):
-        first = alias.path[0] if alias.path else None
-        return [first] if isinstance(first, str) else []
-    return []
-
-
-@lru_cache(maxsize=2048)
-def known_fields(model: type[BaseModel]) -> frozenset[str] | None:
-    """Every key `model` reads at the top level — field names and their
-    aliases — or None when the model keeps extras itself (``extra='allow'``)
-    or refuses them (``extra='forbid'``), where nothing is silently lost."""
-    if model.model_config.get("extra") in ("allow", "forbid"):
-        return None
-    names: set[str] = set()
-    for name, info in model.model_fields.items():
-        names.add(name)
-        names.update(_alias_names(info.alias))
-        names.update(_alias_names(info.validation_alias))
-    return frozenset(names)
+def _unknown(model: type[BaseModel], args: Any) -> Iterator[str]:
+    """The top-level keys of `args` that `model` would silently drop, in the call's order."""
+    if not isinstance(args, dict) or not args:
+        return
+    known = known_fields(model)
+    if known is None:
+        return
+    skip = TRANSPORT_KEYS | IDENTITY_KEYS
+    yield from (k for k in args if isinstance(k, str) and k not in known and k not in skip)
 
 
 def unknown_args(model: type[BaseModel], args: Any) -> list[str]:
-    """The top-level keys of `args` that `model` would silently drop."""
-    if not isinstance(args, dict) or not args:
-        return []
-    known = known_fields(model)
-    if known is None:
-        return []
-    skip = TRANSPORT_KEYS | IDENTITY_KEYS
-    return sorted(k for k in args if isinstance(k, str) and k not in known and k not in skip)
+    """The top-level keys of `args` that `model` would silently drop, sorted."""
+    return sorted(_unknown(model, args))
+
+
+# The bytes of names an answer lists. A response head then fits one 4,096-byte page for an
+# answer that lists 2,046 bytes of unread names after 900 of the op's own unapplied fields:
+# measured with the headers the app and the ASGI server set on every answer, the
+# `Content-Encoding` and `Vary` of a compressed answer, and the transport's own at their
+# largest (`tests/unit/test_argument_names_listed.py`).
+_LISTED_NAME_BYTES = 2048
+UNLISTED_NAMES_ERROR = (
+    "The call holds argument names the operation does not read that are empty, not valid "
+    "UTF-8 or too long to list; nothing ran"
+)
+
+
+def bounded_json_string_size(value: str, budget: int) -> int | None:
+    """The value's escaped JSON size, or None if it cannot be echoed."""
+    if len(value) > budget:
+        return None
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    size = len(json.dumps(value, ensure_ascii=True))
+    return size if size <= budget else None
+
+
+# The ", " between echoed names, counted for each name.
+_NAME_SEPARATOR_BYTES = 2
+
+
+def names_fit(names: Iterable[str]) -> bool:
+    """Whether `names` can be listed: none is empty, each encodes as UTF-8, and together
+    they stay within `_LISTED_NAME_BYTES`, a name counted as the longer of its escaped JSON
+    form and its percent-encoded header form. An empty name has no header form: a header
+    of it alone is no header. It reads no name after the first that does not fit."""
+    budget = _LISTED_NAME_BYTES
+    for name in names:
+        size = bounded_json_string_size(name, budget - _NAME_SEPARATOR_BYTES) if name else None
+        if size is None:
+            return False
+        size = max(size, len(quote(name, safe="")))
+        if size > budget - _NAME_SEPARATOR_BYTES:
+            return False
+        budget -= size + _NAME_SEPARATOR_BYTES
+    return True
+
+
+# What an answer says where a name the caller chose cannot be listed.
+NAME_NOT_SHOWN = "(name not shown)"
+
+
+def shown_name(name: Any) -> str | None:
+    """`name` when an answer may repeat it: a string that can be listed (`names_fit`),
+    whole. None for any other value: a name is never cut."""
+    return name if isinstance(name, str) and names_fit((name,)) else None
+
+
+def quoted_name(name: Any) -> str:
+    """The name as an answer's sentence holds it: quoted, or `NAME_NOT_SHOWN`."""
+    shown = shown_name(name)
+    return NAME_NOT_SHOWN if shown is None else repr(shown)
+
+
+def unlisted_names_refusal(op: Any, args: Any) -> dict[str, Any] | None:
+    """The 422 detail for a call whose unread argument names cannot all be listed
+    (`names_fit`), else None. Every op, read or write. It names no key: `ignored_args`
+    and `X-Loom-Ignored-Args` list every unread name of a call that is served."""
+    if names_fit(_unknown(op.input_model, args)):
+        return None
+    return ValidationError(UNLISTED_NAMES_ERROR).to_detail()
 
 
 # Synonyms models send for a field the op has (seen in session transcripts
@@ -158,6 +241,24 @@ def ignored_block(op: Any, args: Any) -> dict[str, Any]:
     return block
 
 
+# Whether the MCP screen dropped this call's `namespace`: `loom_search` reads the
+# caller's home and own memory namespaces, never one it names
+# (`server.transport.mcp_auth._screen_tool_call`, which sets it for every call).
+SEARCH_NAMESPACE_DROPPED: ContextVar[bool] = ContextVar(
+    "loom_search_namespace_dropped", default=False
+)
+
+
+def search_ignored_block(op: Any, args: Any) -> dict[str, Any]:
+    """`ignored_block` for a `loom_search` call over MCP, with the `namespace` the screen
+    dropped named first. `namespace` is an identity key, which `unknown_args` never names,
+    so it cannot be there twice."""
+    block = ignored_block(op, args)
+    if not SEARCH_NAMESPACE_DROPPED.get():
+        return block
+    return {**block, "ignored_args": ["namespace", *block.get("ignored_args", [])]}
+
+
 def refusal(op: Any, block: dict[str, Any]) -> dict[str, Any] | None:
     """The 422 detail for a write whose unknown key is a close match for a
     field it has, else None (the call is served and the block reported)."""
@@ -193,30 +294,95 @@ def _merged(own: list[Any], unknown: list[str]) -> list[str]:
 
 
 class ArgumentRefused:
-    """A write's close-match unknown key, raised by the transports as a 422."""
+    """A refusal made before validation (an argument nested too deep, unread argument
+    names that cannot all be listed, a time field the op cannot honour, a write's
+    close-match unknown key), raised by the transports as a 422."""
 
-    def __init__(self, detail: dict[str, Any]) -> None:
+    def __init__(self, detail: dict[str, Any], *, bodiless: bool = False) -> None:
         self._detail = detail
+        self._bodiless = bodiless
 
     def error_detail(self) -> dict[str, Any]:
         return dict(self._detail)
 
+    def ledger_body(self, body: dict[str, Any]) -> dict[str, Any]:
+        """The body the refusal's row is filed with: `body`, or none when an op that
+        retains no payload refuses names that cannot be listed. That row holds no identity
+        field and no argument of the body: it names the token's org, and keeps the
+        `consumer` tag the transport read, as every row does."""
+        return {} if self._bodiless else body
 
-def named_argument_error(op: Any, args: Any) -> Any:
-    """The 422 a call must answer before validation, or None: a write's
-    misspelled argument."""
-    refused = refusal(op, ignored_block(op, args))
+
+# The fields that ask for an answer at another time. An op without one of them would
+# serve today's state and only name the field in `ignored_args`.
+PAST_TIME_FIELDS: tuple[str, ...] = ("known_as_of", "as_of", "as_of_basis")
+
+
+def past_time_refusal(op: Any, args: Any) -> dict[str, Any] | None:
+    """The 422 detail for a call that carries a non-null time field the op's input has no
+    field for, else None. Read and write ops alike: a time the op cannot honour is
+    refused, never dropped."""
+    if not isinstance(args, dict):
+        return None
+    known = known_fields(op.input_model, include_forbidden=True)
+    if known is None:
+        return None
+    named = [k for k in PAST_TIME_FIELDS if args.get(k) is not None and k not in known]
+    if not named:
+        return None
+    return {
+        "code": "PAST_TIME_UNSUPPORTED",
+        "message": (
+            f"{op.name} cannot answer for another time: it has no argument "
+            f"{', '.join(repr(k) for k in named)}. Send the call without "
+            f"{'it' if len(named) == 1 else 'them'} to read today's state."
+        ),
+        "unsupported_args": named,
+    }
+
+
+def nesting_refusal(op: Any, args: Any) -> dict[str, Any] | None:
+    """The 422 detail for a call with an argument that nests arrays and objects more than
+    `MAX_NESTING` deep, each dot in an object's key counted as a level (`nests_past`),
+    else None. Every op, read or write, and an argument the op has no field for alike. It
+    names the first such argument in sorted order and never its value. A name that cannot
+    be echoed (`names_fit`) is not named."""
+    if not isinstance(args, dict):
+        return None
+    for name in sorted(args):
+        if not nests_past(args[name], MAX_NESTING):
+            continue
+        told = f"nests arrays and objects more than {MAX_NESTING} deep"
+        if not names_fit([name]):
+            return ValidationError(f"{op.name}: an argument {told}").to_detail()
+        return ValidationError(f"{op.name}: argument {name!r} {told}", field=name).to_detail()
+    return None
+
+
+def named_argument_error(op: Any, args: Any) -> ArgumentRefused | None:
+    """The 422 a call must answer before validation, or None: an argument nested too
+    deep, unread argument names that cannot all be listed, a time field the op cannot
+    honour, or a write's misspelled argument. Every builder after the second reads names
+    that can be listed. The second is filed with no body by an op that retains no
+    payload (`ArgumentRefused.ledger_body`)."""
+    refused = nesting_refusal(op, args)
+    if refused is None and (refused := unlisted_names_refusal(op, args)) is not None:
+        return ArgumentRefused(refused, bodiless=op.retains_no_payload)
+    refused = refused or past_time_refusal(op, args) or refusal(op, ignored_block(op, args))
     return ArgumentRefused(refused) if refused is not None else None
 
 
 _NOTED: set[tuple[str, str]] = set()
 
 
-def _note(op_name: str, keys: list[str]) -> None:
+def _note(op: Any, keys: list[str]) -> None:
     """One INFO line per (op, key) per process: the operator sees which
     clients lose which fields without a line per call."""
     import logging
 
+    if op.retains_no_payload:
+        return
+    op_name = op.name
     fresh = [k for k in keys if (op_name, k) not in _NOTED]
     if not fresh:
         return
@@ -227,18 +393,66 @@ def _note(op_name: str, keys: list[str]) -> None:
     )
 
 
+_ANY = TypeAdapter[Any](Any)
+# The note of an answer served cut, as `degraded` lists it.
+_NESTING_CUT = "answer: nesting_cut"
+
+
+def _json_dump(result: Any) -> Any:
+    """`result` in JSON mode, by the encoder the route itself uses, dumped inside
+    `ANSWER_WRAP` arrays: an answer the route's own encode would refuse for its depth
+    is refused here."""
+    wrapped = result
+    for _ in range(ANSWER_WRAP):
+        wrapped = [wrapped]
+    body = _ANY.dump_python(wrapped, mode="json")
+    for _ in range(ANSWER_WRAP):
+        body = body[0]
+    return body
+
+
+def served(result: Any) -> tuple[Any, Any]:
+    """The result an answer is built from and its JSON-mode dump. An answer nested deeper
+    than the encoder writes is served from a copy in which every array and object below
+    level `ANSWER_CUT` is null (the answer object is level 1), noted
+    `answer: nesting_cut`: an argument nests at most `MAX_NESTING`, so only a value stored
+    without that bound is cut, and what is left of it is deeper than a write accepts. The
+    handler's result is not changed. Any other encode error is raised as it is. A result
+    that is no model is returned as it is."""
+    from server.observability import degradations
+
+    if not hasattr(result, "model_dump"):
+        return result, result
+    try:
+        return result, _json_dump(result)
+    except ValueError:
+        kept, cut = cut_copy(result, ANSWER_CUT)
+        if not cut:
+            raise
+        degradations.partial("answer", "nesting_cut")
+        return kept, _json_dump(kept)
+
+
+def served_cut(body: Any) -> bool:
+    """Whether `body` is the dump of an answer `served` cut, by its note: a replay knows
+    the answer by its stored body alone."""
+    return isinstance(body, dict) and _NESTING_CUT in (body.get("degraded") or ())
+
+
 def response_body(op: Any, args: Any, result: Any) -> Any:
     """The dumped result a transport returns, with `ignored_args` /
-    `did_you_mean` when the call carried keys the op does not read."""
+    `did_you_mean` when the call carried keys the op does not read, and `degraded`
+    when the request served a fallback or a partial read."""
     from server.core.request_work import flag_response
+    from server.observability.degradations import on_response
     from server.transport.epoch_nulls import scrub
 
-    body = result.model_dump(mode="json") if hasattr(result, "model_dump") else result
+    _, body = served(result)
     body = scrub(op.output_model, body)  # a zero date is "never"
     block = ignored_block(op, args)
     if block:
-        _note(op.name, block["ignored_args"])
-    body = attach(body, block)
+        _note(op, block["ignored_args"])
+    body = on_response(attach(body, block))
     return flag_response(body) if isinstance(body, dict) else body
 
 
@@ -250,4 +464,6 @@ def header_value(op: Any, args: Any, result: Any) -> str:
         if isinstance(result, dict)
         else getattr(result, "ignored_args", None)
     )
-    return ",".join(_merged(own or [], unknown_args(op.input_model, args)))
+    return ",".join(
+        quote(name, safe="") for name in _merged(own or [], unknown_args(op.input_model, args))
+    )

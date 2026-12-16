@@ -25,9 +25,13 @@ class _Repo:
         return self.chunks
 
     async def live_chunk_index_for_path(self, *_: Any):
-        # The reconcile reads only ids and spans …
+        # The reconcile reads only ids, spans and the rows a doc stands on …
         return [
-            {k: r[k] for k in ("chunk_id", "start_line", "end_line", "kind", "version") if k in r}
+            {
+                k: r[k]
+                for k in ("chunk_id", "start_line", "end_line", "kind", "doc_lines", "version")
+                if k in r
+            }
             for r in self.chunks
         ]
 
@@ -40,6 +44,9 @@ class _Repo:
         return self.symbols
 
     async def live_edges_for_path(self, *_: Any):
+        return []
+
+    async def live_contracts_for_path(self, *_: Any):
         return []
 
     async def name_candidates(self, *_: Any):
@@ -154,6 +161,9 @@ async def test_scip_tier_rewrites_moved_symbol_and_keeps_unmoved():
             "path": "src/x.cpp",
             "tier": "scip",
             "signature": "void a()",
+            "name": "a",
+            "decl_paths": [],
+            "doc_comment": "",
         },
         {
             "qualified_name": "DB::b",
@@ -164,6 +174,9 @@ async def test_scip_tier_rewrites_moved_symbol_and_keeps_unmoved():
             "path": "src/x.cpp",
             "tier": "scip",
             "signature": "void b()",
+            "name": "b",
+            "decl_paths": [],
+            "doc_comment": "",
         },  # stale: moved 25 -> 30
     ]
     repo = _Repo(symbols=live)

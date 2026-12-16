@@ -49,6 +49,10 @@ LANG_EXTENSIONS: dict[str, tuple[str, ...]] = {
     "rust": (".rs",),
     "java": (".java",),
     "kotlin": (".kt", ".kts"),
+    "csharp": (".cs",),
+    "swift": (".swift",),
+    "php": (".php",),
+    "scala": (".scala", ".sc"),
     "sql": (".sql",),
     "sh": (".sh", ".bash", ".zsh"),
     "md": (".md", ".markdown"),
@@ -65,6 +69,10 @@ LANG_EXTENSIONS: dict[str, tuple[str, ...]] = {
 }
 
 
+# not a setting: a glob longer than this is refused before it is compiled to RE2
+GLOB_CHARS_MAX = 200
+
+
 def glob_to_re2(glob: str) -> str:
     """rg-style glob → anchored RE2 for `multiMatchAny(path, ...)`.
 
@@ -76,8 +84,8 @@ def glob_to_re2(glob: str) -> str:
     g = glob.strip()
     if not g:
         raise ValidationError("empty glob")
-    if len(g) > 200:
-        raise ValidationError("glob longer than 200 chars")
+    if len(g) > GLOB_CHARS_MAX:
+        raise ValidationError(f"glob longer than {GLOB_CHARS_MAX} chars")
     anchored_root = g.startswith("/")
     g = g.lstrip("/")
     leading_any_dir = g.startswith("**/")
@@ -138,6 +146,30 @@ def glob_to_re2(glob: str) -> str:
     return "(?:^|/)" + core + "$"
 
 
+def split_globs(csv: str) -> list[str]:
+    """A comma-separated glob list → its globs, trimmed. A comma inside `{...}` or
+    `[...]` belongs to that glob (`clients/{web,mobile}/api.py` is one), the way
+    `glob_to_re2` reads it. An unclosed `{` takes the rest of the list, which
+    `glob_to_re2` then refuses. An unclosed `[` is a literal there, so a `]` that
+    only follows a `/` is a later glob's and does not close it."""
+    out: list[str] = []
+    start = depth = i = 0
+    while i < len(csv):
+        c = csv[i]
+        if c == "[" and (j := csv.find("]", i + 1)) > 0 and "/" not in csv[i:j]:
+            i = j
+        elif c == "{":
+            depth += 1
+        elif c == "}" and depth:
+            depth -= 1
+        elif c == "," and not depth:
+            out.append(csv[start:i])
+            start = i + 1
+        i += 1
+    out.append(csv[start:])
+    return [g for g in (g.strip() for g in out) if g]
+
+
 def extensions_for(langs: list[str]) -> list[str]:
     """Union of the extension sets behind `langs`; unknown names refused
     with the known list so an agent can correct itself in one round."""
@@ -168,6 +200,7 @@ class SearchScope:
     path_globs_re: tuple[str, ...] = ()
     exclude_globs_re: tuple[str, ...] = ()
     extensions: tuple[str, ...] = ()
+    exact_path: str = ""
     # the request's own spellings, for explanations and memo keys
     path_globs: tuple[str, ...] = field(default=(), compare=False)
     exclude_globs: tuple[str, ...] = field(default=(), compare=False)
@@ -179,7 +212,9 @@ class SearchScope:
 
     @property
     def has_path_filters(self) -> bool:
-        return bool(self.path_globs_re or self.exclude_globs_re or self.extensions)
+        return bool(
+            self.exact_path or self.path_globs_re or self.exclude_globs_re or self.extensions
+        )
 
     @property
     def constrained(self) -> bool:
@@ -216,6 +251,9 @@ class SearchScope:
     def path_conditions(self) -> tuple[list[str], dict[str, Any]]:
         conds: list[str] = []
         params: dict[str, Any] = {}
+        if self.exact_path:
+            conds.append("path = {sc_path:String}")
+            params["sc_path"] = self.exact_path
         if self.path_globs_re:
             conds.append("multiMatchAny(path, {sc_globs:Array(String)})")
             params["sc_globs"] = list(self.path_globs_re)

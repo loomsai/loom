@@ -7,7 +7,7 @@ row, not what that agent or session can read, so a view filtered on it never sta
 everything the subject knows. The ledger calls filed under the subject say what was
 attempted and what succeeded in the window, nothing more. The settings section reads
 the namespace guide and categories, and the operator extraction policy only for a
-caller who may read it (an org admin).
+caller who may read it (the org's admin or an admin of the namespace).
 
 It changes nothing it reads: plain reads of the namespace's rows, ledger, directory row,
 guide, categories, grants and extraction policy, and no recall credit. Its one write is
@@ -45,10 +45,12 @@ from server.memory.api.models_inspect import (
     MemoryInspectOutput,
 )
 from server.memory.app import extraction_policy
+from server.memory.app.decision_trust import apply_page_trust
 from server.memory.app.exposure_ledger import record_exposure
 from server.memory.app.finding_evidence import IDENTITY, revisions_for
 from server.memory.app.search import pg_validation
 from server.memory.store import inspect as store
+from server.observability import degradations
 from server.observability.consumer import INSPECTOR_CONSUMERS
 from server.settings import settings
 
@@ -130,6 +132,9 @@ class _Inspect:
             return await read()
         except Exception as exc:  # noqa: BLE001 — a read-only report; one section must not sink the rest
             log.warning("memory.inspect %s skipped: %s", section, exc)
+            degradations.partial(
+                "memory.inspect", "section_skipped", f"{section}: {type(exc).__name__}"
+            )
             self.skipped.append(f"{section}: {type(exc).__name__}")
             return default
 
@@ -198,6 +203,14 @@ class _Inspect:
                 )
                 for r in newest
             ]
+            # A listed decision's trust fields, one read for the sample.
+            await apply_page_trust(
+                i.org,
+                [
+                    (row, {**r, "memory_id": str(r["id"])})
+                    for row, r in zip(out.newest, newest, strict=True)
+                ],
+            )
         out.complete = self.published and counted and len(out.newest) >= out.live_rows
         return out
 

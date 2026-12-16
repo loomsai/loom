@@ -15,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -401,3 +402,56 @@ async def test_run_list_q_matches_goal_run_id_or_agent_in_any_case(control_plane
     assert [r["run_id"] for r in by_run_id["runs"]] == [plain] and by_run_id["total"] == 1
     assert [r["run_id"] for r in by_agent["runs"]] == [graded] and by_agent["total"] == 1
     assert nothing["runs"] == [] and nothing["total"] == 0
+
+
+@pytest.mark.asyncio
+async def test_store_writes_visible_to_owner_and_admin_only(
+    control_plane_url: str, mint_test_token: Any
+) -> None:
+    """A coding session's store-write counts are its person's and the namespace's admins'
+    to see: another member's run.get and run.list carry none, and the owner the client
+    sent is replaced by the caller."""
+    from tests.integration._resources import unique_org
+
+    org, ns = unique_org("store-writes"), "coding"
+
+    def person(email: str, *roles: str) -> str:
+        return mint_test_token(
+            org=org, namespaces=[ns], roles=list(roles), subject=email, is_service_account=False
+        )
+
+    ana = person("ana@example.com", "writer")
+    ben = person("ben@example.com", "writer")
+    carol = person("carol@example.com", "admin", "writer")
+    run_id = f"cc-{uuid.uuid4().hex}"
+    counts = {"client": "claude-code", "loom": 3, "native": 1, "harness": 0}
+    async with httpx.AsyncClient(base_url=control_plane_url, timeout=30) as http:
+
+        async def post(token: str, op: str, body: dict[str, Any]) -> dict[str, Any]:
+            r = await http.post(
+                f"/v1/{op}",
+                json={"org": org, "namespace": ns, **body},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert r.status_code == 200, r.text
+            return dict(r.json())
+
+        async def seen(token: str) -> tuple[Any, Any]:
+            """The counts run.get and run.list show `token`'s holder."""
+            got = await post(token, "run.get", {"run_id": run_id})
+            listed = await post(token, "run.list", {})
+            (row,) = [r for r in listed["runs"] if r["run_id"] == run_id]
+            return got["run"]["metadata"].get("store_writes"), row["metadata"].get("store_writes")
+
+        await post(ana, "run.begin", {"agent": "claude-code", "goal": "fix CI", "run_id": run_id})
+        forged = {**counts, "owner": "person:0000000000000000"}
+        await post(
+            ana,
+            "run.complete",
+            {"run_id": run_id, "status": "completed", "metadata": {"store_writes": forged}},
+        )
+        mine, listed = await seen(ana)
+        assert mine == listed and {k: mine[k] for k in counts} == counts
+        assert mine["owner"].startswith("person:") and mine["owner"] != forged["owner"]
+        assert await seen(carol) == (mine, mine)
+        assert await seen(ben) == (None, None)

@@ -32,13 +32,16 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import math
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from server.code.domain.units import CodeUnit, unit_from_chunk
+from server.code.store.index import CodeRepo
+from server.core import bm25
 from server.embedding.normalize import normalize_whitespace
+from server.observability import degradations
 
 logger = logging.getLogger(__name__)
 
@@ -205,6 +208,13 @@ async def history_for_numbers(
     }
 
 
+async def merged_prs_files(org: str, namespace: str, prs: Sequence[int]) -> dict[int, list[str]]:
+    """The stored changed paths of the merged PRs among `prs` in code namespace
+    `namespace`, in one read; a PR with no merged row (an open one) is absent."""
+    rows = await CodeRepo().merged_prs_full(org, namespace, list(prs))
+    return {int(r["pr_number"]): [str(f) for f in r["files"]] for r in rows}
+
+
 async def _tracker_facts(org: str, ns: str, nums: list[int]) -> dict[int, dict[str, Any]]:
     try:
         from server.tracker.app.binding import authorized_tracker_namespace
@@ -215,6 +225,7 @@ async def _tracker_facts(org: str, ns: str, nums: list[int]) -> dict[int, dict[s
             return {}
         return await tracker_facts_for_numbers(org, tracker_ns, nums)
     except Exception as e:  # noqa: BLE001 — additive
+        degradations.partial("tracker", "history_facts_dropped", e)
         logger.debug("qa history enrichment skipped: %s", e)
         return {}
 
@@ -242,7 +253,7 @@ async def history_for_phrase(
     )
     if n_prs <= 0 or n_prs < min_prs:
         return {"intent": "phrase", "items": [], "prs": [], "skipped": "sparse", "n_prs": n_prs}
-    idfs = [math.log(1.0 + (n_prs - df + 0.5) / (df + 0.5)) for df in dfs]
+    idfs = [bm25.idf(df, n_prs) for df in dfs]
     rows = await repo.pr_history_search(
         org,
         ns,
@@ -264,6 +275,18 @@ def section_tokens(section: dict[str, Any]) -> int:
     if not section:
         return 0
     return max(1, len(json.dumps(section, default=str, separators=(",", ":"))) // 4)
+
+
+def fit_section_budget(section: dict[str, Any], budget: int) -> dict[str, Any]:
+    """Keep a whole history section only when it fits; zero is unlimited."""
+    if not section:
+        return {}
+    fitted = {key: value for key, value in section.items() if key != "tokens"}
+    # Count the counter itself with enough digits for any value within the cap.
+    cost = section_tokens({**fitted, "tokens": budget or section_tokens(fitted)})
+    if budget and cost > budget:
+        return {}
+    return {**fitted, "tokens": cost}
 
 
 def anchor_paths(section: dict[str, Any], prefixes: list[str], *, max_files: int) -> list[str]:

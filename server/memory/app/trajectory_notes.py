@@ -38,6 +38,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from server.core.ch_writes import batched_insert_settings
 from server.core.datetimes import naive_utc_now
 from server.llm import customer
 from server.memory.api.models_crud import MemoryDeleteInput, MemorySetInput
@@ -517,7 +518,7 @@ async def distill_events(
                 from server.core.ch import get_client
 
                 ch = get_client()
-            await ch.insert("loom.operator_edges", edge_rows)
+            await ch.insert("loom.operator_edges", edge_rows, settings=batched_insert_settings())
             res.edges_written = len(edge_rows)
         except Exception as e:  # noqa: BLE001 — recorded in failures
             res.failures.append(f"edges: {type(e).__name__}: {e}")

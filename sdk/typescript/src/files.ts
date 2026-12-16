@@ -55,7 +55,8 @@ export type IngestFileInput = Omit<IngestInput, "upload_id" | "title"> & {
   data: FileData;
   filename: string;
   contentType?: string;
-  /** Default: the file name less its extension, as the ingest CLI titles it. */
+  /** Default: the file name less its extension, as the ingest CLI titles it; for a
+   *  `.transcript.json` file, the file's own `title`, else its name. */
   title?: string;
   /** Wait for the job to end (default) or return `knowledge.ingest`'s answer. */
   wait?: boolean;
@@ -106,8 +107,15 @@ async function sha256Hex(bytes: Uint8Array): Promise<string> {
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-function stem(filename: string): string {
+/** The name of a transcript upload in Loom's JSON form, whose file carries its own title. */
+const TRANSCRIPT_JSON = ".transcript.json";
+
+/** The title `ingestFile` gives a file when its caller gives none: its name less the
+ *  extension; "" for a `.transcript.json` file, which the server titles by the file's own
+ *  `title`, else by its name. */
+function defaultTitle(filename: string): string {
   const name = filename.replace(/\\/g, "/").split("/").pop() ?? filename;
+  if (name.toLowerCase().endsWith(TRANSCRIPT_JSON)) return "";
   const dot = name.lastIndexOf(".");
   return dot > 0 ? name.slice(0, dot) : name;
 }
@@ -168,7 +176,7 @@ export function knowledgeFiles(transport: Transport): KnowledgeFiles {
     const up = await upload(fields, data, filename, { ...call, contentType });
     const job = await transport.post<OpOutput<"knowledge.ingest">>(
       "knowledge.ingest",
-      { ...fields, title: fields.title ?? stem(filename), upload_id: up.upload_id },
+      { ...fields, title: fields.title ?? defaultTitle(filename), upload_id: up.upload_id },
       call,
     );
     if (!wait) return job;

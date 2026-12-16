@@ -14,6 +14,8 @@ import pytest
 
 from server.code.store import index as cr
 from server.code.store.index import status as code_status
+from server.core import pg
+from tests.unit import clickhouse_local
 
 
 class _CH:
@@ -67,7 +69,10 @@ async def test_all_state_many_reads_every_namespace_in_one_statement() -> None:
     out = await repo.all_state_many([("o", "a"), ("o", "b"), ("o", "empty")])
     assert len(ch.sqls) == 1
     assert "(org, namespace) IN {pairs:Array(Tuple(String, String))}" in ch.sqls[0]
-    assert ch.params[0] == {"pairs": [("o", "a"), ("o", "b"), ("o", "empty")]}
+    assert ch.params[0] == {
+        "pairs": [("o", "a"), ("o", "b"), ("o", "empty")],
+        "stale": "scip_stale:",
+    }
     assert out[("o", "a")]["git_head"]["value"] == "aaa"
     assert out[("o", "a")]["table_counts"]["detail"] == "aaa||"
     assert out[("o", "b")] == {"git_head": {"value": "bbb", "detail": "", "updated_at": "t"}}
@@ -144,3 +149,32 @@ async def test_code_repos_hands_each_status_its_state(monkeypatch: pytest.Monkey
         ("o", "a", "a"),
         ("o", "b", "b"),
     ]
+
+
+class _LocalCH:
+    """loom.code_index_state on clickhouse-local, holding a code row and a document
+    source's sync row."""
+
+    async def query_all(self, sql: str, params: Any = None) -> list[dict[str, Any]]:
+        setup = [
+            clickhouse_local.ddl("code_index_state"),
+            "INSERT INTO loom.code_index_state (org, namespace, state_key, state_value) VALUES "
+            "('o', 'a', 'git_head', 'aaa'), ('o', 'a', 'knowledge_source:drive', 'stamp')",
+        ]
+        return clickhouse_local.run(setup, sql, params)
+
+
+@pytest.mark.skipif(clickhouse_local.CLICKHOUSE is None, reason="clickhouse binary not installed")
+@pytest.mark.parametrize("postgres", [True, False])
+@pytest.mark.asyncio
+async def test_postgres_mode_leaves_the_document_sources_sync_rows_out(
+    monkeypatch: pytest.MonkeyPatch, postgres: bool
+) -> None:
+    """Under the Postgres authority a sync row here is a frozen copy the boot copy read,
+    which the state `code.index_status` and `code.repos` serve leaves out; ClickHouse-only
+    serves it as before."""
+    monkeypatch.setattr(pg, "enabled", lambda: postgres)
+    repo = cr.CodeRepo(_LocalCH())  # type: ignore[arg-type]
+    keys = {"git_head"} if postgres else {"git_head", "knowledge_source:drive"}
+    assert set(await repo.all_state("o", "a")) == keys
+    assert set((await repo.all_state_many([("o", "a")]))[("o", "a")]) == keys

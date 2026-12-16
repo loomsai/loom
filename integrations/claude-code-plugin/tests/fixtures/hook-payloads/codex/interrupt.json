@@ -1,0 +1,9 @@
+{
+  "session_id": "01a275f9-eb55-7833-a1ed-a5b924ce75a4",
+  "turn_id": "01a275f9-eb62-7d21-b6bd-c06f28ea6d63",
+  "transcript_path": "{home}/.codex/sessions/rollout-cx03.jsonl",
+  "cwd": "{cwd}",
+  "hook_event_name": "Interrupt",
+  "model": "{model}",
+  "permission_mode": "bypassPermissions"
+}

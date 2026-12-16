@@ -48,12 +48,17 @@ def _wire_namespaces(
     async def _scope(org, n, role=None, *, hides_answer=True):
         return n in readable or n in code_readable
 
-    monkeypatch.setattr("server.auth.authz.row_in_scope", _scope)
+    monkeypatch.setattr("server.auth.authz.row_reach", _scope)
 
     async def _kinds(org):
         return {"code-clickhouse": "code", "code-example-private": "code", "alice": "memory"}
 
     monkeypatch.setattr("server.identity.app.namespace_kinds.kind_map", _kinds)
+
+    async def _none_deleted(org):
+        return frozenset()
+
+    monkeypatch.setattr("server.identity.app.namespace_kinds.deleted", _none_deleted)
 
 
 @pytest.mark.asyncio
@@ -74,6 +79,21 @@ async def test_a_restricted_record_needs_its_own_grant(monkeypatch) -> None:
     )
     # reading the private repository does not open the restricted tracker record; the public one opens
     assert await fo.readable_tracker_namespaces(ORG, "", [], 4) == [PUB]
+
+
+@pytest.mark.asyncio
+async def test_the_sweep_passes_over_a_soft_deleted_record(monkeypatch) -> None:
+    _wire_namespaces(monkeypatch, readable={PRIV, PUB})
+
+    async def _deleted(org):
+        return frozenset({PRIV})
+
+    monkeypatch.setattr("server.identity.app.namespace_kinds.deleted", _deleted)
+    # a sign-in that administers it names it, yet only a check that names it reads it
+    assert await fo.readable_tracker_namespaces(ORG, "", [], 4) == [PUB]
+    assert await fo.readable_tracker_namespaces(ORG, "", [], 4, linked=[PRIV]) == [PUB]
+    assert await fo.readable_tracker_namespaces(ORG, "", [PRIV], 4) == [PRIV]
+    assert await fo.readable_tracker_namespaces(ORG, PRIV, [], 4) == [PRIV, PUB]
 
 
 @pytest.mark.asyncio
@@ -473,6 +493,71 @@ async def test_an_answer_computed_before_the_code_registry_is_read_is_not_rememb
     assert remembered == ["code-example-private"]
 
 
+def _remembering(monkeypatch) -> list[str]:
+    """A check bound to the private record whose namespaces answer at once; the list fills
+    with each namespace `remember_answer` keeps."""
+    from server.code.domain.index import repos
+
+    async def _bind(input):
+        return input.model_copy(update={"namespace": PRIV})
+
+    async def _one(input, wall, **_kw):
+        return _out("none", [])
+
+    remembered: list[str] = []
+    monkeypatch.setattr(tcommon, "_bound_input", _bind)
+    monkeypatch.setattr(tcommon, "_with_default_org", lambda i: i)
+    monkeypatch.setattr(hd, "_check_one", _one)
+    monkeypatch.setattr(hd, "remember_answer", lambda org, ns, text, out: remembered.append(ns))
+    monkeypatch.setattr(settings, "code_self_service_enabled", True)
+    monkeypatch.setattr(repos, "_registry_loaded", True)
+    return remembered
+
+
+@pytest.mark.asyncio
+async def test_a_note_the_request_held_before_the_check_does_not_stop_its_memo(
+    monkeypatch,
+) -> None:
+    from server.observability import degradations
+
+    _wire_namespaces(monkeypatch, readable={PRIV, PUB})
+    remembered = _remembering(monkeypatch)
+    degradations.begin()
+    degradations.partial("memory", "earlier_step_dropped")
+    await hd.handle_tracker_duplicate_check(
+        TrackerDuplicateCheckInput(
+            org=ORG, namespace="code-example-private", title="x", related_prs=False
+        )
+    )
+    assert remembered == ["code-example-private"]
+    assert degradations.current() == ["memory: earlier_step_dropped"]
+
+
+@pytest.mark.asyncio
+async def test_a_target_the_gate_could_not_verify_keeps_the_answer_out_of_the_memo(
+    monkeypatch,
+) -> None:
+    """The public record's grant, and its repository's, could not be read: the check
+    answers without it, says so, and is not kept for `code.bisect_candidates`."""
+    from server.observability import degradations
+
+    _wire_namespaces(monkeypatch, readable={PRIV})
+
+    async def _unverified(org, n, role=None, *, hides_answer=True):
+        return True if n == PRIV else None
+
+    monkeypatch.setattr("server.auth.authz.row_reach", _unverified)
+    remembered = _remembering(monkeypatch)
+    degradations.begin()
+    await hd.handle_tracker_duplicate_check(
+        TrackerDuplicateCheckInput(
+            org=ORG, namespace="code-example-private", title="x", related_prs=False
+        )
+    )
+    assert "identity: tracker_unverified" in degradations.current()
+    assert remembered == []
+
+
 @pytest.mark.asyncio
 async def test_prepared_duplicate_targets_do_not_discover_new_bindings(monkeypatch) -> None:
     from unittest.mock import AsyncMock
@@ -509,3 +594,30 @@ async def test_prepared_duplicate_targets_do_not_discover_new_bindings(monkeypat
     monkeypatch.setattr(hd, "_with_links", links)
     await hd.execute_duplicate_check(plan)
     assert [i.namespace for i in checked.await_args.args[0]] == [PUB]
+
+
+@pytest.mark.asyncio
+async def test_a_record_whose_grant_could_not_be_read_is_left_out_and_noted(monkeypatch) -> None:
+    from server.auth import fail_closed
+    from server.core import request_work
+    from server.observability import degradations
+
+    _wire_namespaces(monkeypatch, readable=set(), code_readable={"code-clickhouse"})
+    priv: list[bool | None] = [None]
+
+    async def _reach(org, n, role=None):
+        if n in (PRIV, PUB):
+            return priv[0] if n == PRIV else None
+        return n == "code-clickhouse"
+
+    monkeypatch.setattr("server.auth.authz.row_reach", _reach)
+    request_work.begin()
+    degradations.begin()
+    # the public record still opens through its repository; the restricted one is noted
+    assert await fo.readable_tracker_namespaces(ORG, "", [], 4) == [PUB]
+    assert degradations.current() == ["identity: tracker_unverified"]
+    assert not fail_closed.answered_unverified()
+    priv[0] = False  # a plain refusal is no note
+    degradations.begin()
+    assert await fo.readable_tracker_namespaces(ORG, "", [], 4) == [PUB]
+    assert degradations.current() == []

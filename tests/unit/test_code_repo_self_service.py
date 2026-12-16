@@ -11,6 +11,7 @@ import pwd
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -24,7 +25,7 @@ from server.code.api.models_repos import (
     CodeRepoAddInput,
     CodeRepoRemoteBranchesInput,
 )
-from server.core.errors import AuthInsufficientError, ValidationError
+from server.core.errors import AuthInsufficientError, RepoQuotaError, ValidationError
 from server.operations.base import Role
 
 # The scalar code repository these tests model (none is configured by default).
@@ -371,11 +372,44 @@ async def test_code_repo_add_refusals_are_sentences(plane, monkeypatch: pytest.M
     monkeypatch.setattr(reg, "remote_has_branch", no_remote_job)
     monkeypatch.setattr(reg, "remote_branches", no_remote_job)
     for branch in ("main", ""):  # a blank branch would ask the remote for its default
-        with pytest.raises(ValidationError) as ei:
+        with pytest.raises(RepoQuotaError) as quota:
             await admin.handle_code_repo_add(
                 CodeRepoAddInput(org=ORG, repo="acme/fourth", branch=branch, branches=["dev"])
             )
-        assert ei.value.to_detail()["code"] == "REPO_QUOTA"
+        assert quota.value.to_detail()["code"] == "REPO_QUOTA"
+
+
+@pytest.mark.asyncio
+async def test_an_orgs_own_repo_limit_replaces_the_cap_and_is_checked_again_before_the_register(
+    plane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`/v1/admin/tenant_quota.set` (unit `code_repos`) lifts one org past
+    `code_self_service_max_repos`; another add that takes the last place while this one
+    asks the remote leaves it refused, with nothing registered."""
+    from server.core import org_quota
+
+    org_quota.reset()
+    org_quota.set_limit(ORG, org_quota.CODE_REPOS, 4)
+    plane.ch.count = 3
+    real_remote = reg.remote_has_branch
+    asked: list[int] = []
+
+    async def another_add_lands(*a: Any, **kw: Any) -> str:
+        asked.append(plane.ch.count)  # 3 of 4: past the first check
+        plane.ch.count = 4
+        return await real_remote(*a, **kw)
+
+    monkeypatch.setattr(reg, "remote_has_branch", another_add_lands)
+    try:
+        with pytest.raises(RepoQuotaError) as quota:
+            await admin.handle_code_repo_add(
+                CodeRepoAddInput(org=ORG, repo="acme/fourth", branch="main")
+            )
+        assert quota.value.status_code == 409 and quota.value.extra["limit"] == 4
+        assert asked == [3]
+        assert not [t for t, _ in plane.ch.inserted if t == "loom.code_repos"]
+    finally:
+        org_quota.reset()
 
 
 @pytest.mark.asyncio
@@ -400,6 +434,41 @@ async def test_code_repo_add_is_refused_without_the_sandbox(plane, monkeypatch, 
         assert "ask the operator" in detail["message"]
         assert ("LOOM_CODE_REPOS_JSON" in detail["message"]) == (not required)
     assert plane.ch.inserted == []
+
+
+@pytest.mark.asyncio
+async def test_an_ssh_remote_is_refused_before_any_job_where_the_macos_sandbox_runs(
+    plane, monkeypatch
+) -> None:
+    """Under the macOS profile ssh cannot look its own user up, so an add, a branch of an
+    ssh entry and the branch list are refused with the reason, before a remote job and
+    with nothing registered."""
+    from server.code.app.index import sandbox
+
+    ssh = "git@github.com:acme/widgets.git"
+    monkeypatch.setattr(sandbox, "_SEATBELT", False)  # registered where bwrap runs
+    await admin.handle_code_repo_add(CodeRepoAddInput(org=ORG, repo=ssh, branch="main"))
+    registered = list(plane.ch.inserted)
+    monkeypatch.setattr(sandbox, "_SEATBELT", True)
+
+    async def no_remote_job(*_a: Any, **_k: Any) -> str:
+        raise AssertionError("an unreachable remote runs no job")
+
+    monkeypatch.setattr(reg, "remote_has_branch", no_remote_job)
+    monkeypatch.setattr(reg, "remote_branches", no_remote_job)
+    for call in (
+        admin.handle_code_repo_add(CodeRepoAddInput(org=ORG, repo=f"{ssh[:-4]}2", branch="main")),
+        admin.handle_code_repo_remote_branches(CodeRepoRemoteBranchesInput(org=ORG, repo=ssh)),
+        admin.handle_code_repo_add_branch(
+            CodeRepoAddBranchInput(org=ORG, namespace="code-widgets", branch="dev")
+        ),
+    ):
+        with pytest.raises(ValidationError) as ei:
+            await call
+        detail = ei.value.to_detail()
+        assert detail["code"] == "REMOTE_REFUSED"
+        assert detail["message"] == sandbox.SEATBELT_SSH_REFUSAL
+    assert plane.ch.inserted == registered
 
 
 @pytest.mark.asyncio
@@ -571,14 +640,12 @@ async def test_platform_admin_only_passes_a_call_without_a_principal_where_auth_
 
 
 @pytest.mark.asyncio
-async def test_platform_admin_only_refuses_an_mcp_call_without_a_principal_where_auth_is_on(
+async def test_platform_admin_only_refuses_a_call_without_a_principal_where_auth_is_on(
     plane, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An MCP endpoint in `open` mode runs a call that sent no bearer with no
-    principal, on a deployment whose auth is on. Such a caller is no platform admin:
-    each of the three ops answers the authorization error before the sandbox probe
-    and any remote job, as it does to a member."""
-    import server.transport.mcp_call as mcp_call
+    """A call that reaches a handler with no principal, on a deployment whose auth is
+    on, is no platform admin's: each of the three ops answers the authorization error
+    before the sandbox probe and any remote job, as it does to a member."""
     from server.code.app.index import sandbox
     from server.settings import settings
 
@@ -590,25 +657,26 @@ async def test_platform_admin_only_refuses_an_mcp_call_without_a_principal_where
 
     monkeypatch.setattr(settings, "auth_required", True)
     monkeypatch.setattr(settings, "identity_provider", "")
-    monkeypatch.setattr(settings, "mcp_auth_mode", "open")
     monkeypatch.setattr(settings, "code_self_service_platform_admin_only", True)
     monkeypatch.setattr(sandbox, "sandbox_available", no_probe)
     monkeypatch.setattr(reg, "remote_has_branch", no_remote_job)
     monkeypatch.setattr(reg, "remote_branches", no_remote_job)
-    calls = {
-        "loom_code_repo_remote_branches": {"org": ORG, "repo": "acme/widgets"},
-        "loom_code_repo_add": {"org": ORG, "repo": "acme/widgets", "branch": "main"},
-        "loom_code_repo_add_branch": {
-            "org": ORG,
-            "namespace": "code-clickhouse",
-            "branch": "26.8",
-        },
-    }
-    for tool, arguments in calls.items():
-        answer = (await mcp_call._call_tool(1, {"name": tool, "arguments": arguments}))["result"]
-        refusal = answer["structuredContent"]
-        assert answer["isError"] is True and refusal["code"] == "AUTH_INSUFFICIENT", tool
-        assert "LOOM_CODE_SELF_SERVICE_PLATFORM_ADMIN_ONLY" in refusal["message"]
+    set_current_auth(None)
+    calls = [
+        (
+            admin.handle_code_repo_remote_branches,
+            CodeRepoRemoteBranchesInput(org=ORG, repo="acme/widgets"),
+        ),
+        (admin.handle_code_repo_add, CodeRepoAddInput(org=ORG, repo="acme/widgets", branch="main")),
+        (
+            admin.handle_code_repo_add_branch,
+            CodeRepoAddBranchInput(org=ORG, namespace="code-clickhouse", branch="26.8"),
+        ),
+    ]
+    for handler, request in calls:
+        with pytest.raises(AuthInsufficientError) as ei:
+            await handler(request)
+        assert "LOOM_CODE_SELF_SERVICE_PLATFORM_ADMIN_ONLY" in ei.value.to_detail()["message"]
     assert not [t for t, _ in plane.ch.inserted if t in ("loom.code_repos", "loom.namespaces")]
 
 
@@ -687,6 +755,7 @@ async def test_code_repo_add_branch_inherits_the_repository(plane) -> None:
     rows = [r for t, rows in plane.ch.inserted if t == "loom.code_repos" for r in rows]
     assert rows[-1]["path_prefixes"] == ["src/"] and rows[-1]["git_branch"] == "release/1.2"
     assert [r["row_kind"] for r in rows] == ["page", "page"]
+    assert [r["base_namespace"] for r in rows] == ["", "code-widgets"]
     with pytest.raises(ValidationError) as ei:
         await admin.handle_code_repo_add_branch(
             CodeRepoAddBranchInput(org=ORG, namespace="not-a-repo", branch="x")
@@ -1189,6 +1258,51 @@ async def test_an_extra_branch_past_the_quota_runs_no_remote_job(
 
 
 @pytest.mark.asyncio
+async def test_an_add_taking_back_a_restricted_name_registers_its_other_branches_restricted(
+    plane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The other branches take the rule the first one was registered with, as
+    `code.repo.add_branch` gives a branch of a restricted repository."""
+    from datetime import datetime
+
+    import server.identity.app.namespace_classification as nc
+
+    first, other = (
+        reg.namespace_for("acme/widgets", "main"),
+        reg.namespace_for("acme/widgets", "dev"),
+    )
+    deleted = {
+        "org": ORG,
+        "namespace": first,
+        "kind": "code",
+        "active": False,
+        "classification": "restricted",
+        "join_policy": "approval",
+        "updated_at": datetime(2026, 1, 1),
+    }
+
+    async def _row(org: str, namespace: str, **_: Any) -> dict[str, Any] | None:
+        return deleted if namespace == first else None
+
+    monkeypatch.setattr("server.identity.app.registration.namespace_row", _row)
+    monkeypatch.setattr(admin, "_namespace_taken", AsyncMock(return_value=False))
+    try:
+        out = await admin.handle_code_repo_add(
+            CodeRepoAddInput(org=ORG, repo="acme/widgets", branch="main", branches=["dev"])
+        )
+    finally:  # the take-back notes the names restricted in this process's snapshot
+        nc.reset()
+    assert [a["branch"] for a in out.also] == ["dev"]
+    entries = {
+        r["namespace"]: (r["classification"], r["join_policy"])
+        for t, rows in plane.ch.inserted
+        if t == "loom.code_repos"
+        for r in rows
+    }
+    assert entries == {first: ("restricted", "approval"), other: ("restricted", "approval")}
+
+
+@pytest.mark.asyncio
 async def test_add_sees_an_entry_another_replica_registered_moments_ago(plane) -> None:
     """The duplicate check reads the registry afresh: an entry written by another
     replica inside the refresh interval is found under another spelling."""
@@ -1372,7 +1486,7 @@ async def test_remote_branches_lists_a_branch_held_under_another_name_without_it
     async def _in_scope(org: str, ns: str, *a: Any, **k: Any) -> bool:
         return ns == "code-ch"
 
-    monkeypatch.setattr(authz, "row_in_scope", _in_scope)
+    monkeypatch.setattr(authz, "row_reach", _in_scope)
     out = await admin.handle_code_repo_remote_branches(
         NS(org=ORG, repo="https://github.com/clickhouse/ClickHouse.git", access_token="")
     )
@@ -1381,6 +1495,20 @@ async def test_remote_branches_lists_a_branch_held_under_another_name_without_it
         {"branch": "master", "namespace": "code-ch"},
     ]
     assert "26.3" not in out.suggested
+
+    async def _unverified(org: str, ns: str, *a: Any, **k: Any) -> bool | None:
+        return True if ns == "code-ch" else None
+
+    # a grant that could not be read: the namespace is not named, and the answer says so
+    from server.observability import degradations
+
+    monkeypatch.setattr(authz, "row_reach", _unverified)
+    degradations.begin()
+    out = await admin.handle_code_repo_remote_branches(
+        NS(org=ORG, repo="https://github.com/clickhouse/ClickHouse.git", access_token="")
+    )
+    assert out.indexed[0] == {"branch": "26.3", "namespace": ""}
+    assert degradations.current() == ["identity: branch_namespace_unverified"]
 
 
 @pytest.mark.asyncio
@@ -1433,11 +1561,12 @@ async def test_a_remote_check_runs_in_the_sandbox_without_the_servers_ssh_identi
         seen.update(argv=list(argv), env=dict(env))
         return SimpleNamespace()
 
-    async def _result(proc: Any, job: Any) -> Any:
+    async def _result(proc: Any, job: Any, secrets: Any) -> Any:
         return JobResult(0, b"abc123\trefs/heads/main\n", b"")
 
     monkeypatch.setenv("SSH_AUTH_SOCK", "/run/user/1000/agent.sock")
     monkeypatch.setattr(sandbox, "sandbox_available", lambda: True)
+    monkeypatch.setattr(sandbox, "_SEATBELT", False)  # bwrap's mounts, on any host
     monkeypatch.setattr(sandbox, "_seccomp_fd", lambda: os.open(os.devnull, os.O_RDONLY))
     monkeypatch.setattr(asyncio, "create_subprocess_exec", _exec)
     monkeypatch.setattr(sandbox, "_result", _result)
@@ -1619,3 +1748,233 @@ def test_a_git_proxy_identity_outside_its_shape_is_refused_on_the_wire(identity:
         with pytest.raises(WireError, match="git_proxy_identity"):
             model(org=ORG, repo="acme/widgets", git_proxy_identity=identity)
         assert model(org=ORG, repo="acme/widgets").git_proxy_identity == ""
+
+
+# --- a branch added from the page reuses its source's vectors -----------------------------
+
+
+def test_row_to_config_reuses_the_vectors_of_the_namespace_a_branch_was_added_from() -> None:
+    assert reg.row_to_config(_row()).embed_reuse_from == ""
+    assert reg.row_to_config(_row(base_namespace="")).embed_reuse_from == ""
+    assert (
+        reg.row_to_config(_row(base_namespace="code-acme-main")).embed_reuse_from
+        == "code-acme-main"
+    )
+
+
+class _SliceRepo:
+    """Enough of the code repository for the real `index_slice` and `ingest_file`: the chunk
+    rows written are kept, and a vector lookup in another namespace reads what `held` keeps
+    for it."""
+
+    def __init__(self, held: dict[str, list[dict[str, Any]]] | None = None) -> None:
+        self.state: dict[str, str] = {}
+        self.chunks: list[dict[str, Any]] = []
+        self.held = held or {}
+
+    async def get_state(self, org: str, ns: str, key: str) -> str:
+        return self.state.get(key, "")
+
+    async def set_state(self, org: str, ns: str, key: str, value: str, **_: Any) -> None:
+        self.state[key] = value
+
+    async def chunk_embed_coverage(self, org: str, ns: str) -> tuple[int, int]:
+        return (len(self.chunks), len(self.chunks))
+
+    async def insert_rows(self, table: str, rows: list[dict[str, Any]]) -> None:
+        if table == "code_chunks":
+            self.chunks.extend(rows)
+
+    async def embeddings_for_texts(
+        self, org: str, ns: str, *, embedding_model: str, path: str, content_hashes: list[str]
+    ) -> list[dict[str, Any]]:
+        return [r for r in self.held.get(ns, []) if r["path"] == path]
+
+    async def name_candidates(self, *_: Any, **__: Any) -> dict[str, Any]:
+        return {}
+
+    def __getattr__(self, name: str) -> Any:
+        if not name.startswith("live_") and name != "chunks_full_by_ids":
+            raise AttributeError(name)
+
+        async def nothing(*_: Any, **__: Any) -> Any:
+            return {} if name.endswith("_for_paths") else []
+
+        return nothing
+
+
+class _CountingEmbedder:
+    model_name, dim = "m", 4
+
+    def __init__(self, value: float) -> None:
+        self.value = value
+        self.texts: list[str] = []
+
+    async def embed_many(self, texts: list[str]) -> list[list[float]]:
+        self.texts.extend(texts)
+        return [[self.value] * 4 for _ in texts]
+
+
+@pytest.mark.asyncio
+async def test_a_branch_added_from_the_page_embeds_no_chunk_its_source_holds(
+    plane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server.code.app.index import bootstrap as bs
+    from server.code.app.index import denylist as dl
+    from server.code.app.index import gitrepo, ingest_headers
+    from server.embedding import embedder as emb
+    from server.settings import settings
+
+    async def ls_tree(git_dir: str, head: str, prefixes: Any) -> list[str]:
+        return ["a.py"]
+
+    async def show_file(git_dir: str, head: str, path: str, max_bytes: int = 0) -> bytes:
+        return b"def f():\n    return 1\n"
+
+    async def no_denylist(cfg: Any, head: str, show: Any) -> None:
+        return None
+
+    async def stamps(repo: Any, org: str, ns: str) -> None:
+        return None
+
+    monkeypatch.setattr(gitrepo, "ls_tree", ls_tree)
+    monkeypatch.setattr(gitrepo, "show_file", show_file)
+    monkeypatch.setattr(dl, "load_denylist", no_denylist)
+    monkeypatch.setattr(ingest_headers, "headers_first", lambda paths: list(paths))
+    monkeypatch.setattr(bs, "record_backfill_stamps", stamps)
+    monkeypatch.setattr(settings, "code_ingest_round_files", 0)
+    monkeypatch.setattr(settings, "code_ingest_dependents_enabled", False)
+    bs.reset_embed_breaker()
+
+    async def first_index(cfg: Any, repo: _SliceRepo, embedder: _CountingEmbedder) -> None:
+        monkeypatch.setattr(emb, "get_embedder", lambda: embedder)
+        monkeypatch.setattr(bs, "bootstrap_embedder", lambda: embedder)
+        progress = await bs.index_slice(cfg, repo, "f" * 40)
+        assert progress["stage"] in ("ready", "embedding")
+
+    await admin.handle_code_repo_add(
+        CodeRepoAddInput(org=ORG, repo="acme/widgets", branch="main", join_policy="open")
+    )
+    out = await admin.handle_code_repo_add_branch(
+        CodeRepoAddBranchInput(org=ORG, namespace="code-widgets", branch="release/1.2")
+    )
+    source = repos.repo_for_namespace(ORG, "code-widgets")
+    branch = repos.repo_for_namespace(ORG, out.namespace)
+    assert source is not None and branch is not None
+    assert (source.embed_reuse_from, branch.embed_reuse_from) == ("", "code-widgets")
+
+    source_repo, source_embedder = _SliceRepo(), _CountingEmbedder(0.25)
+    await first_index(source, source_repo, source_embedder)
+    assert source_embedder.texts and source_repo.chunks, "the source embeds its own chunks"
+
+    # The branch holds the same file: every chunk has a twin in the source.
+    branch_repo = _SliceRepo({"code-widgets": source_repo.chunks})
+    branch_embedder = _CountingEmbedder(0.75)
+    await first_index(branch, branch_repo, branch_embedder)
+    assert branch_embedder.texts == []
+    assert [c["embedding"] for c in branch_repo.chunks] == [
+        c["embedding"] for c in source_repo.chunks
+    ]
+
+
+def test_the_embed_exclude_of_a_row_reaches_its_entry() -> None:
+    assert reg.row_to_config(_row(embed_exclude=["b/**", "a/**"])).embed_exclude == (
+        "b/**",
+        "a/**",
+    )
+    assert reg.row_to_config(_row()).embed_exclude == ()
+
+
+_INDEXING_FIELDS = {
+    "embed_exclude": ["bench/**"],
+    "forge": "forgejo",
+    "depends_on": ["code-other"],
+    "scip_extra_producers": ["typescript"],
+    "scip_ts_projects": ["web"],
+    "include_contrib": 1,
+    "include_contrib_paths": ["contrib/weave"],
+    "ignore_file": ".indexignore",
+}
+
+
+@pytest.mark.asyncio
+async def test_a_branch_of_an_operator_entry_is_registered_with_its_indexing_rules(
+    plane, monkeypatch
+) -> None:
+    """The row `code.repo.add_branch` writes carries how the entry it came from is indexed:
+    an operator entry spells the whole tree and can switch compiler tiers off, take in
+    `contrib/` paths, name other namespaces its calls resolve into and embed-exclude globs.
+    Passing only four fields to `_register` left every one of these at a row's default, so
+    the branch embedded what its source excludes and ran tiers its source does not."""
+    from server.settings import settings
+
+    monkeypatch.setattr(
+        settings,
+        "code_repos_json",
+        json.dumps(
+            [
+                {
+                    "namespace": "code-clickhouse",
+                    "repo": "ClickHouse/ClickHouse",
+                    "path_prefixes": "src/",
+                    "exclude": ["src/gen/**"],
+                    "embed_exclude": _INDEXING_FIELDS["embed_exclude"],
+                    "exclude_generated": True,
+                    "scip_producer": "python",
+                    "scip_extra_producers": _INDEXING_FIELDS["scip_extra_producers"],
+                    "scip_ts_projects": _INDEXING_FIELDS["scip_ts_projects"],
+                    "include_contrib": True,
+                    "include_contrib_paths": _INDEXING_FIELDS["include_contrib_paths"],
+                    "ignore_file": _INDEXING_FIELDS["ignore_file"],
+                    "depends_on": _INDEXING_FIELDS["depends_on"],
+                    "forge": _INDEXING_FIELDS["forge"],
+                }
+            ]
+        ),
+    )
+    reg.reset_for_tests()
+    await admin.handle_code_repo_add_branch(
+        CodeRepoAddBranchInput(org=ORG, namespace="code-clickhouse", branch="feat")
+    )
+    rows = [r for t, rows in plane.ch.inserted if t == "loom.code_repos" for r in rows]
+    row = rows[-1]
+    assert row["path_prefixes"] == ["src/"] and row["exclude"] == ["src/gen/**"]
+    assert row["scip_producer"] == "python"
+    for field, value in _INDEXING_FIELDS.items():
+        assert row[field] == value, field
+
+
+def test_the_registry_read_names_the_indexing_columns() -> None:
+    from server.code.store.index.code_repos import CodeReposMixin
+
+    seen: list[str] = []
+
+    class _Recorder:
+        async def query_all(self, sql: str, *_a: Any, **_k: Any) -> list[dict[str, Any]]:
+            seen.append(sql)
+            return []
+
+    repo = CodeReposMixin.__new__(CodeReposMixin)
+    repo._ch = _Recorder()  # type: ignore[attr-defined]
+    asyncio.run(repo.registry_rows())
+    for field in _INDEXING_FIELDS:
+        assert field in seen[0], field
+
+
+def test_the_indexing_fields_of_a_row_reach_its_entry() -> None:
+    row = _row(
+        embed_exclude=["bench/**"],
+        forge="forgejo",
+        depends_on=["code-other"],
+        scip_extra_producers=["typescript"],
+        scip_ts_projects=["web"],
+        include_contrib=1,
+        include_contrib_paths=["contrib/weave"],
+        ignore_file=".indexignore",
+    )
+    cfg = reg.row_to_config(row)
+    assert cfg.embed_exclude == ("bench/**",)
+    assert (cfg.forge, cfg.depends_on) == ("forgejo", ("code-other",))
+    assert (cfg.scip_extra_producers, cfg.scip_ts_projects) == (("typescript",), ("web",))
+    assert cfg.include_contrib and cfg.include_contrib_paths == ("contrib/weave",)
+    assert cfg.ignore_file == ".indexignore"

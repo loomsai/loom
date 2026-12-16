@@ -5,10 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Any
 
+from server.core.datetimes import parse_iso_dt
 from server.knowledge.app.search import ChunkHit, _provenance, _structure, fuse_rrf
 from server.knowledge.app.source_access import Admitted
 from server.knowledge.app.source_search import Hydrated
 from server.knowledge.domain.document_access import public_tags
+from server.knowledge.domain.search_order import newest_first
 from server.knowledge.store.source_candidates import Leg
 
 
@@ -47,7 +49,8 @@ def _mirror_hit(item: Hydrated, leg: Leg) -> ChunkHit:
         score=lexical if leg == "lexical" else 1.0 - distance,
         keys_matched=tuple(candidate["matched"]),
         ingested_at=row.get("ingested_at"),
-        **_structure(row.get("chunk_metadata")),
+        dated_at=parse_iso_dt(candidate.get("dated_at")),
+        **_structure(row),
         **_provenance(row),
     )
 
@@ -59,6 +62,21 @@ def _order(hit: ChunkHit, leg: Leg) -> tuple[Any, ...]:
     if leg == "keys":
         return (-len(hit.keys_matched), *key)
     return key
+
+
+def _newest(pool: list[ChunkHit], proofs: dict[Any, Admitted]) -> list[ChunkHit]:
+    """The ordinary page and the mirrored one of a search ordered by date as one list,
+    in the order each statement gave its own: newest first, then the address a hit is
+    served under (a copy's original namespace and address), descending; a document's
+    newer version first, then its first chunk."""
+
+    def key(hit: ChunkHit) -> tuple[Any, ...]:
+        proof = proofs.get(_key(hit))
+        namespace = hit.namespace if proof is None else proof.namespace
+        address = hit.source_uri if proof is None else hit.source_uri.rsplit("#", 1)[0]
+        return (*newest_first(hit.dated_at, namespace, address, hit.doc_version), -hit.chunk_idx)
+
+    return sorted(pool, key=key, reverse=True)
 
 
 def rank(
@@ -85,7 +103,12 @@ def rank(
             pools[leg].append(hit)
     if not proofs:
         return [RankedHit(hit) for hit in fallback]
-    pools = {leg: sorted(pool, key=lambda hit: _order(hit, leg)) for leg, pool in pools.items()}
+    pools = {
+        leg: _newest(pool, proofs)
+        if leg == "recent"
+        else sorted(pool, key=lambda hit: _order(hit, leg))
+        for leg, pool in pools.items()
+    }
     if len(legs) == 1:
         ranked = pools[legs[0]]
     else:
@@ -96,7 +119,6 @@ def rank(
             keyed=pools.get("keys", []),
             top_k=sum(map(len, pools.values())),
             w_lex=lexical_weight,
-            by_version=True,
         )
     out, seen = [], set()
     for hit in ranked:
@@ -107,6 +129,7 @@ def rank(
                 namespace=proof.namespace,
                 source_uri=hit.source_uri.rsplit("#", 1)[0],
                 tags=public_tags(hit.tags),
+                stored_at=(hit.namespace, hit.source_uri),
             )
         key = (hit.namespace, hit.source_uri, hit.chunk_idx)
         if key not in seen:

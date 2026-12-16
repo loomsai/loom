@@ -472,7 +472,7 @@ async def phase_replay(
             )
         return closure, deps
 
-    dep_mod.run_for_commit = run_tagged  # _resolve_dependents imports it per call
+    dep_mod.run_for_commit = run_tagged  # resolve_dependents imports it per call
     try:
         base = st.base_sha if start == 0 else st.replay_shas[start - 1]
         for i in range(start, len(st.replay_shas)):

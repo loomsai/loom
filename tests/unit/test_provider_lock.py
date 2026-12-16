@@ -46,3 +46,25 @@ async def test_a_lost_lock_cancels_the_block(ch, monkeypatch):
             await asyncio.sleep(2)
             wrote = True
     assert not wrote
+
+
+async def test_a_waiter_hears_the_holder_once(ch, monkeypatch):
+    """Polled several times, one holder is reported once."""
+    monkeypatch.setattr(provider_lock, "holder_stopped", _never_stopped)
+    ch.seed(provider_lock.LOCK_NAME, "other/1")
+    seen: list[str] = []
+    with pytest.raises(provider_lock.ConfigurationLockUnavailable):
+        async with provider_lock.configuration_lock(wait_s=1.2, on_wait=seen.append):
+            pytest.fail("must not save without the shared lock")
+    assert seen == ["other/1"]
+
+
+async def test_a_free_lock_reports_no_holder(ch):
+    seen: list[str] = []
+    async with provider_lock.configuration_lock(on_wait=seen.append):
+        pass
+    assert seen == []
+
+
+async def _never_stopped(holder: str) -> bool:
+    return False

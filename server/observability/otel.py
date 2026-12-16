@@ -29,6 +29,9 @@ from typing import Any
 
 from server.core.ch_names import otel_table
 from server.core.diagnostics import public_only
+from server.core.naming import org_or_sentinel
+from server.observability import invocation
+from server.observability.metrics import TRANSPORTS
 from server.observability.otel_exporters import (
     _SPAN_SCHEDULE_DELAY_MS,
     _make_clickhouse_log_exporter,
@@ -49,8 +52,10 @@ _tracer_provider: Any = None
 _logger_provider: Any = None
 _log_handler: Any = None
 _meter_provider: Any = None
+_metrics_started = False
 _request_counter: Any = None
 _request_duration: Any = None
+_request_errors: Any = None
 _langfuse_processor: Any = None
 
 
@@ -71,8 +76,9 @@ def _parse_headers(raw: str) -> dict[str, str]:
 SERVICE_NAMESPACE = "loom"
 
 # Authentication URLs carry codes and state in their query strings; whatever the
-# setting says, they never go into a trace.
-_SIGN_IN_URLS = "/oauth/,/v1/connect/"
+# setting says, they never go into a trace. `/worker-connect/` covers the two routes and
+# the dashboard address a worker profile's authorization server redirects to.
+_SIGN_IN_URLS = "/oauth/,/v1/connect/,/worker-connect/"
 
 
 def _fastapi_excluded_urls() -> str:
@@ -275,7 +281,7 @@ def _make_metric_exporter(exporter_mode: str, endpoint: str) -> Any:
 def _init_metrics(resource: Any, exporter_mode: str, endpoint: str) -> None:
     """The MeterProvider, the per-op request instruments, the domain metrics and
     the state gauges. Never raises: metrics must not stop startup."""
-    global _meter_provider, _request_counter, _request_duration
+    global _meter_provider, _metrics_started
     try:
         from opentelemetry import metrics
         from opentelemetry.sdk.metrics import MeterProvider
@@ -292,18 +298,10 @@ def _init_metrics(resource: Any, exporter_mode: str, endpoint: str) -> None:
             views=_quality_histogram_views(),
         )
         metrics.set_meter_provider(_meter_provider)
+        _metrics_started = True
         # The scope name stays "loom.handlers": dashboards and alerts filter on it.
         meter = metrics.get_meter("loom.handlers")
-        _request_counter = meter.create_counter(
-            name="loom.requests",
-            description="Count of Loom operations processed",
-            unit="1",
-        )
-        _request_duration = meter.create_histogram(
-            name="loom.request.duration",
-            description="Wall-clock duration of Loom operations",
-            unit="ms",
-        )
+        init_request_instruments(meter)
         # Domain metrics (retrieval quality, lifecycle) + state gauges.
         # Kept in separate modules so cardinality rules live in one place;
         # see server/observability/metrics.py for why.
@@ -383,6 +381,12 @@ def _instrument_http(app: Any | None, exporter_mode: str, endpoint: str) -> None
         log.warning("HTTPXClientInstrumentor failed: %s", e)
 
 
+def metrics_on() -> bool:
+    """Whether this process exports metrics (`_init_metrics` made its provider), even
+    after `shutdown` flushed them."""
+    return _metrics_started
+
+
 def shutdown() -> None:
     """Flush pending spans + logs + metrics before process exit. Called from lifespan."""
     global _tracer_provider, _logger_provider, _meter_provider
@@ -443,38 +447,79 @@ def langfuse_processor_status() -> dict[str, Any]:
     }
 
 
+def init_request_instruments(meter: Any) -> None:
+    """The request instruments, ticked from the ledger row of every request
+    `loom_telemetry.sli_minute` counts (`ledger._record_request`)."""
+    global _request_counter, _request_duration, _request_errors
+    _request_counter = meter.create_counter(
+        name="loom.requests",
+        description=(
+            "Requests, by operation, transport, SLO class, status class and whether an ok"
+            " call passed its latency budget"
+        ),
+        unit="1",
+    )
+    _request_duration = meter.create_histogram(
+        name="loom.request.duration",
+        description="Wall-clock duration of requests (refusals too: filter status class ok)",
+        unit="ms",
+    )
+    _request_errors = meter.create_counter(
+        name="loom.request.errors",
+        description="Requests that did not end ok, by error code, transport and status class",
+        unit="1",
+    )
+
+
 @public_only
 def record_op(
     op_name: str,
     *,
-    namespace: str,
-    success: bool,
+    transport: str,
+    slo_class: str,
+    status_class: str,
     duration_ms: float,
-    transport: str = "http",
+    budget_ms: int,
     error_code: str = "",
 ) -> None:
-    """Emit one metric tick per Loom op. No-op when OTel metrics disabled.
+    """One request on `loom.requests` and `loom.request.duration`, and on
+    `loom.request.errors` when its status class is not ok. No-op when OTel metrics are
+    disabled.
 
-    `transport` is a bounded enum (http|mcp). Without it the HTTP dashboard and
-    agent traffic land in the same series and become impossible to tell apart —
-    which defeats the point of instrumenting both, since the question worth
-    asking is whether agents see different retrieval quality than the UI.
-    `error_code` names a failure's code ("" on success) on `loom.requests`, so a
-    503 PROJECTION_BEHIND or PUBLICATION_PENDING rate reads as callers saw it.
+    Every attribute is closed, so the series are bounded by the registry: ops x 3
+    transports x 3 status classes (the SLO class is a function of the op), and on the
+    counter `loom.over_budget` splits ok in two. The ledger ticks only a row with an SLO
+    class, which only a registered op has. The error code sits on its own instrument,
+    without the op, so however many codes the server raises an overflow can never reach the
+    status-class counts the server-fault SLO reads.
+
+    `loom.over_budget` is `sli_minute.slow`'s predicate: "true" for an ok call whose
+    duration passes `budget_ms`, the budget its ledger row is judged by, else "false". The
+    latency objective's burn-rate rules read it.
     """
     try:
+        transport = transport if transport in TRANSPORTS else "other"
         attrs = {
             "loom.operation": op_name,
-            "loom.namespace": namespace,
-            "loom.transport": transport if transport in ("http", "mcp") else "other",
-            "success": "true" if success else "false",
+            "loom.transport": transport,
+            "loom.slo_class": slo_class,
+            "loom.status_class": status_class,
         }
         if _request_counter is not None:
-            # The error code on the counter only: a closed set, the codes Loom's errors carry,
-            # which would multiply the duration histogram's series for no reader.
-            _request_counter.add(1, attributes={**attrs, "loom.error_code": error_code})
+            over = status_class == "ok" and duration_ms > budget_ms
+            counted = {**attrs, "loom.over_budget": "true" if over else "false"}
+            _request_counter.add(1, attributes=counted)
         if _request_duration is not None:
             _request_duration.record(duration_ms, attributes=attrs)
+        if _request_errors is not None and status_class != "ok":
+            _request_errors.add(
+                1,
+                attributes={
+                    "loom.error_code": error_code,
+                    "loom.transport": transport,
+                    "loom.status_class": status_class,
+                },
+            )
     except Exception:  # noqa: BLE001 — telemetry must never fail a request
         pass
 
@@ -547,14 +592,16 @@ def worker_pass_span(name: str) -> Any:
 
         @contextlib.contextmanager
         def _cm() -> Iterator[Any]:
-            with tracer.start_as_current_span(f"worker.{name}.pass") as span:
-                try:
-                    span.set_attribute("loom.worker", name)
-                    span.set_attribute("loom.operation", f"worker.{name}")
-                    span.set_attribute("langfuse.trace.name", f"worker.{name}")
-                except Exception:  # noqa: BLE001 — span attrs must not fail the pass
-                    pass
-                yield span
+            with invocation.bind({"origin": "worker", "caller_type": "worker"}):
+                with tracer.start_as_current_span(f"worker.{name}.pass") as span:
+                    try:
+                        span.set_attribute("loom.worker", name)
+                        span.set_attribute("loom.operation", f"worker.{name}")
+                        span.set_attribute("langfuse.trace.name", f"worker.{name}")
+                        invocation.stamp(span)
+                    except Exception:  # noqa: BLE001 — span attrs must not fail the pass
+                        pass
+                    yield span
 
         return _cm()
     except Exception:  # noqa: BLE001 — tracing must never fail the pass
@@ -572,11 +619,11 @@ def set_loom_attributes(
     session_id: str | None = None,
     capture_level: str = "",
 ) -> None:
-    """Set loom.* attributes on the currently-active span.
+    """Set loom.* attributes on the active span and the span a call runs under.
 
-    Called from `_make_endpoint` so every span carries enough identity
-    to filter in HyperDX by tenant or op. No-op when no span is
-    active (OTel disabled or exporter unconfigured).
+    Called by the transports for each call: stamps the call span and the span
+    it runs under, so both filter in HyperDX by tenant or op. No-op when no
+    span is active (OTel disabled or exporter unconfigured).
 
     Also publishes the identity to a ContextVar that the spans the request opens
     read (each model-call span, and with Langfuse configured every span).
@@ -594,9 +641,10 @@ def set_loom_attributes(
             user_id=user_id or "",
             session_id=session_id or "",
             operation=op_name,
-            # Resolved by the caller (async, TTL-cached) so the LLM path never
-            # queries for it. Empty means unresolved, which falls back to the
-            # operator level rather than inventing a consent decision.
+            # Before the handler the transports pass "off" and grant the
+            # namespace's level after the replay gate (`genai.set_capture_level`);
+            # later calls pass the level in force. Empty falls back to the
+            # operator level.
             capture_level=capture_level,
         )
     except Exception:  # noqa: BLE001 — identity is additive; never fail a request
@@ -604,35 +652,50 @@ def set_loom_attributes(
     try:
         from opentelemetry import trace
 
-        span = trace.get_current_span()
-        if span is None or not span.is_recording():
-            return
-        span.set_attribute("loom.operation", op_name)
-        span.set_attribute("loom.org", org)
-        span.set_attribute("loom.namespace", namespace)
-        span.set_attribute("loom.agent", agent)
-        span.set_attribute("loom.request_id", request_id)
-        if user_id:
-            span.set_attribute("loom.user_id", user_id)
-            # OTel semconv attribute — HyperDX filters by user out of the box.
-            span.set_attribute("enduser.id", user_id)
-            # Langfuse groups traces by its own key.
-            span.set_attribute("langfuse.user.id", user_id)
-        if session_id:
-            span.set_attribute("loom.session_id", session_id)
-            # The real conversation session from `identity`, not the tenant
-            # triple: otherwise every conversation would read as one session per
-            # agent, and per-conversation drill-down would be impossible.
-            span.set_attribute("langfuse.session.id", session_id)
-        span.set_attribute("langfuse.trace.tags", [f"org:{org}", f"namespace:{namespace}"])
-        # Name the trace explicitly. Left implicit, Langfuse names it after the
-        # root span — which is the ASGI span (`POST /v1/memory.search`) and, when
-        # children arrive in an earlier batch than the root, nothing at all (a
-        # correct trace with an EMPTY name). The loom operation is both stable
-        # and more useful than the HTTP route.
-        span.set_attribute("langfuse.trace.name", op_name)
+        # The span a call runs under is stamped too, so ClickStack's per-span
+        # erasure finds it by the same identity as the call's own trace.
+        for span in (trace.get_current_span(), invocation.enclosing_span()):
+            if span is None or not span.is_recording():
+                continue
+            span.set_attribute("loom.operation", op_name)
+            span.set_attribute("loom.org", org)
+            span.set_attribute("loom.namespace", namespace)
+            span.set_attribute("loom.agent", agent)
+            span.set_attribute("loom.request_id", request_id)
+            if user_id:
+                span.set_attribute("loom.user_id", user_id)
+                # OTel semconv attribute — HyperDX filters by user out of the box.
+                span.set_attribute("enduser.id", user_id)
+                # Langfuse groups traces by its own key.
+                span.set_attribute("langfuse.user.id", user_id)
+            if session_id:
+                span.set_attribute("loom.session_id", session_id)
+                # The real conversation session from `identity`, not the tenant
+                # triple: otherwise every conversation would read as one session per
+                # agent, and per-conversation drill-down would be impossible.
+                span.set_attribute("langfuse.session.id", session_id)
+            span.set_attribute("langfuse.trace.tags", [f"org:{org}", f"namespace:{namespace}"])
+            # Name the trace explicitly: left implicit, a trace whose children
+            # arrive before its root gets an empty name.
+            span.set_attribute("langfuse.trace.name", op_name)
     except Exception:  # noqa: BLE001 — trace attrs must never fail a request
         pass
+
+
+def stamp_token_identity(auth: Any, operation: str, request_id: str = "") -> None:
+    """Make an early refusal findable by the token's org and subject; the
+    requested namespace is not trusted yet."""
+    if auth is None:
+        return
+    set_loom_attributes(
+        op_name=operation,
+        org=org_or_sentinel(auth.org),
+        namespace="-",
+        agent="-",
+        user_id=auth.subject,
+        request_id=request_id,
+        capture_level="off",
+    )
 
 
 def _quality_histogram_views() -> list[Any]:
@@ -729,6 +792,7 @@ def set_search_attributes(
 
 __all__ = [
     "init_otel",
+    "init_request_instruments",
     "record_op",
     "langfuse_processor_status",
     "set_loom_attributes",

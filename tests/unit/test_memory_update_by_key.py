@@ -15,6 +15,7 @@ import pytest
 from fastapi import HTTPException
 
 from server.core import pg_lease
+from server.core.hashing import served_content_sha256
 from server.memory.api.models_crud import MemoryUpdateInput
 from server.memory.app import handlers as mem_handlers
 from server.memory.app import restore as _restore_mod
@@ -201,7 +202,9 @@ async def test_an_update_left_pending_still_follows_what_it_retired(
     async def _pending(*_: Any, **__: Any) -> Any:
         return pg_lease.PublicationPending()
 
-    async def _retires(org: str, existing: Any, value: str, ch: Any, policy: Any, follows: Any):
+    async def _retires(
+        org: str, existing: Any, value: str, tags: Any, ch: Any, policy: Any, follows: Any, **_: Any
+    ):
         follows.append(Follow("loser-id", _ID_A))
 
     monkeypatch.setattr(update_mod, "_land_revision", _pending)
@@ -263,7 +266,8 @@ async def test_identity_fields_narrow_the_resolution(wired) -> None:
 
 @pytest.mark.asyncio
 async def test_hash_precondition_passes_through_to_the_write_path(wired) -> None:
-    ch = wired([_cand(_ID_A)], _row())
+    row = _row()
+    ch = wired([_cand(_ID_A)], row)
     with pytest.raises(HTTPException) as e:
         await update_mod.handle_memory_update(
             MemoryUpdateInput(
@@ -275,6 +279,38 @@ async def test_hash_precondition_passes_through_to_the_write_path(wired) -> None
             )
         )
     assert e.value.status_code == 409 and e.value.detail["code"] == "PRECONDITION_FAILED"
+    assert e.value.detail["current_sha256"] == served_content_sha256(row.value)
+    assert ch.inserts == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("op", ["memory.update", "memory.update_by_id"])
+async def test_a_stale_hash_over_a_high_row_is_refused_without_its_hash(wired, op: str) -> None:
+    # A refusal leaves no audit row: the hash of a `high` row comes from a read by key.
+    from server.memory.api.models_crud import MemoryUpdateByIdInput
+
+    row = _row(sensitivity="high")
+    ch = wired([_cand(_ID_A)], row)
+    with pytest.raises(HTTPException) as e:
+        if op == "memory.update":
+            await update_mod.handle_memory_update(
+                MemoryUpdateInput(
+                    org="test",
+                    namespace="personal",
+                    memory_key="deploy_day",
+                    value="x",
+                    if_match_sha256="0" * 64,
+                )
+            )
+        else:
+            await update_mod.handle_memory_update_by_id(
+                MemoryUpdateByIdInput(
+                    org="test", memory_id=_ID_A, value="x", if_match_sha256="0" * 64
+                )
+            )
+    assert e.value.status_code == 409 and e.value.detail["code"] == "PRECONDITION_FAILED"
+    assert e.value.detail["current_sha256"] == ""
+    assert served_content_sha256(row.value) not in e.value.detail["message"]
     assert ch.inserts == []
 
 
@@ -570,11 +606,10 @@ async def test_a_conditional_revision_audits_the_head_it_wrote_from(
     describes that head's version, not the row read before the lock."""
     import json
 
-    from server.core.hashing import served_content_sha256
     from server.memory.api.models_crud import MemoryUpdateByIdInput
 
     stale, head = _row(source_class="observed"), _row(source_class="derived")
-    ch = audited([], stale)
+    ch = audited([], head)  # the store holds the head the re-read returns
     reads = iter([stale, head])
 
     async def _get_by_id(memory_id: str, **_: Any) -> MemoryRow:

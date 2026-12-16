@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { listTime, listTimeTitle, parseChTime } from "./format";
+import { listTime, listTimeTitle } from "./format";
+import { parseChTime } from "./chTime";
 
 // One date rule for every list row: how long ago within the week, then the
 // day, with the year only when it is not this one.

@@ -1,19 +1,24 @@
 """Pasted links to a document store's folders, files, pages and projects, turned
 into a source's items (`knowledge.source.parse_links`, and the `links` of add and
-update). Pure: no request to any store, so a link is read by its form alone.
+update), and a link to one document turned into the addresses it may be stored at
+(`document_addresses`). Pure: no request to any store, so a link is read by its form
+alone.
 
 A link of another host, with no id, or to something the sync does not read (a
-spreadsheet, a single issue) is `unreadable`, with the reason.
+spreadsheet, a single issue, a Slack message or direct message) is `unreadable`, with
+the reason.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from server.core.errors import BadConfigError
+from server.knowledge.domain import slack
 from server.knowledge.domain.sources import parse_items
 
 _DRIVE_FOLDER_RE = re.compile(r"/drive(?:/u/\d+)?(?:/mobile)?/folders/([^/]+)")
@@ -26,6 +31,13 @@ _LINEAR_RE = re.compile(r"/[^/]+/(project|issue|document|team|view)/([^/]+)")
 _LINEAR_SLUG_RE = re.compile(r"(?:.*-)?([0-9a-f]{12})")
 _NOTION_HOSTS = {"notion.so", "www.notion.so"}
 _DOCS_UNREAD = {"spreadsheets": "a spreadsheet", "forms": "a form", "drawings": "a drawing"}
+_TEAM_ID_RE = re.compile(r"T[A-Z0-9]{6,20}")
+_GOOGLE_DOCS = {"document", "presentation"}
+
+MAX_SLACK_TEAMS = 20  # not a setting: the Slack workspaces one namespace's sources read
+# Not a setting: the candidates one value names, its link forms and two Slack addresses
+# for each workspace.
+MAX_DOCUMENT_ADDRESSES = 6 + 2 * MAX_SLACK_TEAMS
 
 
 @dataclass(frozen=True)
@@ -66,6 +78,8 @@ def _parse(link: str) -> ParsedLink:
         found = _notion(path, query)
     elif host == "linear.app":
         found = _linear(path)
+    elif host == "app.slack.com" or host.endswith(".slack.com"):
+        found = _slack(text)
     else:
         return ParsedLink(link, unreadable=f"{host or 'no host'}: not a store a source reads")
     if isinstance(found, str):
@@ -127,4 +141,90 @@ def _linear(path: str) -> tuple[str, dict[str, Any]] | str:
     return "linear", {"type": "project", "slug_id": slug.group(1)}
 
 
-__all__ = ["ParsedLink", "parse_links"]
+def _slack(url: str) -> tuple[str, dict[str, Any]] | str:
+    link = slack.parse_link(url)
+    if isinstance(link, str):
+        return link
+    if link.ts:
+        return (
+            "a message link; link the channel (…/archives/C…), or exclude the thread with an "
+            "exclusion rule"
+        )
+    return "slack", {"type": "channel", "id": link.channel_id}
+
+
+def slack_link_addresses(link: str, team_id: str) -> tuple[str, ...]:
+    """The addresses a message permalink may name in workspace `team_id`: its thread's,
+    then its UTC day's channel-day, since only the store knows which form holds it. A
+    reply's permalink names its thread through `thread_ts`. () for a channel link, a
+    refused link, another workspace's link and a team id that is no workspace's."""
+    parsed = slack.parse_link(link.strip())
+    if isinstance(parsed, str) or not parsed.ts or not _TEAM_ID_RE.fullmatch(team_id):
+        return ()
+    if parsed.team_id and parsed.team_id != team_id:
+        return ()
+    at = slack.parse_ts(parsed.ts)
+    if at is None:
+        return ()
+    return (
+        slack.thread_address(team_id, parsed.channel_id, parsed.thread_ts or parsed.ts),
+        slack.day_address(team_id, parsed.channel_id, at.date()),
+    )
+
+
+def is_slack_message_link(value: str) -> bool:
+    """Whether `value` is a link to one Slack message, which only a workspace's team id
+    turns into an address."""
+    link = slack.parse_link(value.strip())
+    return not isinstance(link, str) and bool(link.ts)
+
+
+def document_addresses(value: str, *, slack_team_ids: Sequence[str] = ()) -> list[str]:
+    """The addresses `value` may name a stored document by, most likely first, each once,
+    MAX_DOCUMENT_ADDRESSES at most: the value as typed, a web link without its query and
+    fragment (`source_sync.source_uri_of`), a Docs or Slides link's `/edit` and `/view`
+    forms, a Drive file link's `/view` and `/edit` forms, and a Slack message link's
+    thread and channel-day addresses in each workspace of `slack_team_ids`. A person
+    pastes any form of a link, while a document and its audit rows hold the stored one.
+    A Zoom link maps to nothing more: no link a person holds names a transcript's
+    recording instance."""
+    typed = value.strip()
+    found = [typed, _without_query(typed)]
+    found += _google_forms(typed)
+    for team_id in slack_team_ids[:MAX_SLACK_TEAMS]:
+        found += slack_link_addresses(typed, team_id)
+    return [a for a in dict.fromkeys(found) if a][:MAX_DOCUMENT_ADDRESSES]
+
+
+def _without_query(value: str) -> str:
+    """A web link without its query and fragment; '' for any other value, whose `?` or
+    `#` may be part of a stored address (`notes/what?.md`)."""
+    scheme = value.partition("://")[0].lower()
+    return value.split("#", 1)[0].split("?", 1)[0] if scheme in ("http", "https") else ""
+
+
+def _google_forms(link: str) -> list[str]:
+    """A Docs or Slides link's stored forms, then a Drive file link's; [] for any other."""
+    try:
+        url = urlsplit(link if "://" in link else f"https://{link}")
+    except ValueError:
+        return []
+    host, path = (url.hostname or "").lower(), url.path.rstrip("/")
+    if host == "docs.google.com" and (m := _DOCS_RE.match(path)) and m.group(1) in _GOOGLE_DOCS:
+        base = f"https://docs.google.com/{m.group(1)}/d/{m.group(2)}"
+        return [f"{base}/edit", f"{base}/view"]
+    if host == "drive.google.com" and (m := _DRIVE_FILE_RE.match(path)):
+        base = f"https://drive.google.com/file/d/{m.group(1)}"
+        return [f"{base}/view", f"{base}/edit"]
+    return []
+
+
+__all__ = [
+    "MAX_DOCUMENT_ADDRESSES",
+    "MAX_SLACK_TEAMS",
+    "ParsedLink",
+    "document_addresses",
+    "is_slack_message_link",
+    "parse_links",
+    "slack_link_addresses",
+]

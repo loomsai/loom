@@ -12,8 +12,9 @@ from typing import Any
 
 from server.core.grant_sql import LIVE_GRANT
 from server.core.repo_base import _CHClient, _default_client
+from server.erasure.domain.scopes import ERASED
 from server.memory.domain.memory_types import NON_SEARCHABLE_TYPES
-from server.memory.domain.namespace_shapes import STRUCTURED_TYPES
+from server.memory.domain.namespace_shapes import HOOK_READ_KEYS, STRUCTURED_TYPES
 from server.memory.domain.temporal_sql import served_status_sql
 from server.memory.domain.transcript_rows import TRANSCRIPT_ROW_SQL as _TRANSCRIPT_ROW
 from server.observability.consumer import INSPECTOR_CONSUMERS
@@ -30,8 +31,8 @@ _COORD_SEGMENTS = ("lease", "lock", "freeze", "claim")
 
 _SCOPE = "org = {org:String} AND namespace = {ns:String}"
 _WIN = "ts >= now() - INTERVAL {win:UInt32} SECOND"
-# The dashboard's and the assistant's calls inspect a namespace on a person's behalf;
-# they are not the agent's own use of Loom.
+# The inspectors' calls (`INSPECTOR_CONSUMERS`) look at a namespace on a person's
+# behalf; they are not the agent's own use of Loom.
 _AGENT_CALL = "consumer NOT IN {inspectors:Array(String)}"
 _LEDGER_AGENT = (
     f"FROM {MASKED_EVENTS} WHERE {_SCOPE} AND agent = {{agent:String}} AND {_WIN} "
@@ -40,6 +41,22 @@ _LEDGER_AGENT = (
 _LEDGER_NS = (
     f"FROM {MASKED_EVENTS} WHERE {_SCOPE} AND {_WIN} AND kind != 'worker' AND {_AGENT_CALL}"
 )
+# A coding-agent plugin's prompt hook reads a repository's test cost row and its command
+# conventions row by their keys under the session's agent, whatever that agent does
+# (`HOOK_READ_KEYS`): counted among the agent's exact-key reads they would grade the agent
+# by the plugin it runs. A read is known by the key it names, as in `namespace.audit`: the
+# column over HTTP, the argument over MCP. The hook names no session, so the reads grouped
+# by session do not hold it.
+_NOT_HOOK_READ = (
+    "NOT (operation = 'memory.get' "
+    "AND match(if(memory_key != '', memory_key, args['memory_key']), {hook_keys:String}))"
+)
+# The `code.*` calls a model makes itself, over MCP, in a code namespace. Such a call names
+# no agent, so the agent's rows (`_LEDGER_AGENT`) never hold it: it is known by the verified
+# token subject. A plugin hook's `code.*` calls carry the same subject over HTTP, every
+# session, whatever the model does: counted, they would hide that the model never asks the
+# code index.
+_CODE_CALL = "startsWith(operation, 'code.') AND transport = 'mcp'"
 # A session the client named. '-' and '*' are what the transports write
 # when a call names none; a week of such calls is not one session.
 _REAL_SESSION = "session_id NOT IN ('', '-', '*')"
@@ -89,6 +106,7 @@ class ProfileReads:
             "ns": namespace,
             "agent": agent,
             "inspectors": list(INSPECTOR_CONSUMERS),
+            "hook_keys": HOOK_READ_KEYS,
             "win": int(window_seconds),
             "ttl": int(limits["ttl"]),
             "tracker_re": _TRACKER_TAG_RE,
@@ -115,9 +133,25 @@ class ProfileReads:
     # -- the agent's own calls ------------------------------------------------
 
     async def op_counts(self) -> dict[str, int]:
+        """The agent's calls by operation, a plugin hook's reads of its two rows left out."""
         rows = await self._rows(
-            f"SELECT operation, count() AS n {_LEDGER_AGENT} "
+            f"SELECT operation, count() AS n {_LEDGER_AGENT} AND {_NOT_HOOK_READ} "
             "GROUP BY operation ORDER BY n DESC LIMIT 400"
+        )
+        return {str(r["operation"]): int(r["n"]) for r in rows}
+
+    async def code_calls(self, namespaces: list[str], subjects: list[str]) -> dict[str, int]:
+        """The `code.*` calls these subjects made in these code namespaces, by operation.
+        The agent's own namespace and name are left out: `op_counts` holds those rows."""
+        rows = await self._rows(
+            f"SELECT operation, count() AS n FROM {MASKED_EVENTS} "
+            "WHERE org = {org:String} AND namespace IN {code_ns:Array(String)} "
+            f"AND subject IN {{subjects:Array(String)}} AND {_CODE_CALL} AND {_WIN} "
+            f"AND kind != 'worker' AND {_AGENT_CALL} "
+            "AND NOT (namespace = {ns:String} AND agent = {agent:String}) "
+            "GROUP BY operation ORDER BY n DESC LIMIT 400",
+            code_ns=namespaces,
+            subjects=subjects,
         )
         return {str(r["operation"]): int(r["n"]) for r in rows}
 
@@ -215,7 +249,8 @@ class ProfileReads:
 
     async def key_reads(self) -> dict[str, int]:
         """Keys the agent's successful gets asked for and missed (the ledger's
-        `out_found`, `out_found_n` / `out_missing_n`)."""
+        `out_found`, `out_found_n` / `out_missing_n`), a plugin hook's read of one of
+        its two rows left out."""
         m = await self._one(
             f"""
             SELECT sumIf(if(args['out_found'] != '', 1,
@@ -225,13 +260,14 @@ class ProfileReads:
                    sumIf(if(args['out_found'] = 'false', 1,
                             toUInt64OrZero(args['out_missing_n'])),
                          operation IN {_in(self.gets)}) AS keys_missed
-            {_LEDGER_AGENT} AND success = 1
+            {_LEDGER_AGENT} AND success = 1 AND {_NOT_HOOK_READ}
             """
         )
         return {k: int(m.get(k) or 0) for k in ("keys_asked", "keys_missed")}
 
     async def hot_keys(self) -> dict[str, Any]:
-        """The key set and the key read most often within one named session."""
+        """The key set and the key read most often within one named session. A key a user
+        erasure scrubbed is no key: its rows are left out."""
         r = await self._one(
             f"""
             SELECT maxIf(n, op_class = 'set') AS max_sets_one_key,
@@ -242,11 +278,12 @@ class ProfileReads:
                 SELECT session_id, memory_key,
                        if(operation IN {_in(self.sets)}, 'set', 'get') AS op_class,
                        count() AS n
-                {_LEDGER_AGENT} AND memory_key != '' AND {_REAL_SESSION}
+                {_LEDGER_AGENT} AND memory_key NOT IN ('', {{erased:String}}) AND {_REAL_SESSION}
                   AND operation IN {_in(self.sets + self.gets)}
                 GROUP BY session_id, memory_key, op_class
             )
-            """
+            """,
+            erased=ERASED,
         )
         return {
             "max_sets_one_key": int(r.get("max_sets_one_key") or 0),
@@ -593,7 +630,7 @@ async def reported_keys(
         SELECT uniqExact(k) AS n FROM (
             SELECT k FROM ({_CREDITED_KEYS}) WHERE NOT startsWith(k, 'chunk:')
             UNION ALL
-            -- A memory's key never changes across its versions, so any version answers.
+            -- A memory key never changes across its versions, so any version answers.
             SELECT memory_key AS k FROM loom.memory
             WHERE {_SCOPE} AND memory_id IN (
                 SELECT toUUIDOrZero(args['memory_id']) FROM {MASKED_EVENTS}

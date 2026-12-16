@@ -62,6 +62,28 @@ def test_every_op_the_guide_names_carries_its_experimental_and_not_on_mcp_marker
             assert bool(hidden) == (name in _MCP_HIDDEN_OPS), name
 
 
+def test_the_guide_reads_a_proposed_receipt() -> None:
+    """Fails when "Read every answer" has no row for a `memory.set` the review rule
+    stored as a proposal, under the code the server puts in `advisories`: the row above
+    it reads an advisory about the value's shape, so without this one an agent has no
+    reading of a write that only waits for an admin. Fails too when the row sends the
+    agent to another op than the one the server's refusal over an accepted fact names."""
+    from server.memory.domain import review_policy
+
+    code = review_policy.SET_ADVISORY.split(":", 1)[0]
+    table = re.search(
+        r"^## Read every answer\n(.*?)(?=^## )", _guide("skill").text, re.DOTALL | re.MULTILINE
+    )
+    assert table, 'the guide has no section "Read every answer"'
+    rows = [line for line in table.group(1).splitlines() if f"`{code}`" in line]
+    assert len(rows) == 1, f"one row reads `{code}`, not {len(rows)}"
+    seen, _means, do = (cell.strip() for cell in rows[0].strip("|").split("|"))
+    for needed in ('`status: "proposed"`', "`advisories`", "`memory.set`"):
+        assert needed in seen, f"the row's first cell lacks {needed}"
+    (op,) = _named_ops(do)
+    assert f"`{op}`" in review_policy.SET_OVER_FACT, f"the server's refusal does not name {op}"
+
+
 # Every kind of token that may read the guide, with the roles the server gives it
 # (an end user's: server/auth/jwt.py; an end user reaches it over HTTP, not MCP).
 _CALLERS = {

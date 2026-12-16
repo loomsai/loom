@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from server.memory.api.models_ask import MemoryAskInput, MemoryAskOutput
-from server.memory.app.ask.context_blocks import knowledge_block_text, knowledge_passages
+from server.memory.app.ask.context_blocks import AskBlock, knowledge_block, knowledge_passages
 from tests.unit.ask_knowledge_fake import checked_reply
 from tests.unit.ask_knowledge_fake import ordinary_knowledge_scope as ordinary_knowledge_scope
 
@@ -21,20 +21,20 @@ def _hit(src: str, idx: int, content: str, title: str = "") -> SimpleNamespace:
 
 
 def test_block_renders_labelled_bounded_passages() -> None:
-    assert knowledge_block_text([]) == ""
-    assert knowledge_block_text([_hit("a.md", 0, "   ")]) == ""
-    block = knowledge_block_text(
-        [
-            _hit("docs/a.md", 3, "Frank Zappa died in Los Angeles.", title="Biography"),
-            _hit("docs/b.md", 0, "x" * 2000),
-        ]
-    )
+    assert knowledge_block([]) == ("", [])
+    assert knowledge_block([_hit("a.md", 0, "   ")]) == ("", [])
+    shown = [
+        _hit("docs/a.md", 3, "Frank Zappa died in Los Angeles.", title="Biography"),
+        _hit("docs/b.md", 0, "x" * 2000),
+    ]
+    block, kept = knowledge_block(shown)
+    assert kept == shown
     lines = block.split("\n")
     assert lines[0].startswith("KNOWLEDGE PASSAGES")
     assert lines[1] == "[knowledge:docs/a.md#3] (Biography) Frank Zappa died in Los Angeles."
     assert lines[2].startswith("[knowledge:docs/b.md#0] ") and lines[2].endswith("…[truncated]")
     assert len(lines[2]) < 900
-    many = knowledge_block_text([_hit("d.md", i, "y" * 700) for i in range(40)])
+    many, _kept = knowledge_block([_hit("d.md", i, "y" * 700) for i in range(40)])
     assert (
         len(many) <= 6000 + 80
         and "[knowledge:d.md#0]" in many
@@ -46,7 +46,7 @@ def test_block_renders_labelled_bounded_passages() -> None:
 async def test_passages_follow_the_switch_and_fail_open(monkeypatch) -> None:
 
     si = SimpleNamespace(org="o", namespace="n", agent="*", query="q")
-    assert await (await knowledge_passages(si, "q", enabled=False)).current() == ("", 0)
+    assert await (await knowledge_passages(si, "q", enabled=False)).current() == AskBlock()
 
     async def boom(_request, _plan):
         raise RuntimeError("plane down")
@@ -54,7 +54,7 @@ async def test_passages_follow_the_switch_and_fail_open(monkeypatch) -> None:
     import server.knowledge.app.knowledge_search as kh
 
     monkeypatch.setattr(kh, "run_checked_search", boom)
-    assert await (await knowledge_passages(si, "q", enabled=True)).current() == ("", 0)
+    assert await (await knowledge_passages(si, "q", enabled=True)).current() == AskBlock()
 
     async def ok(request, _plan):
         inp = request.input
@@ -62,8 +62,9 @@ async def test_passages_follow_the_switch_and_fail_open(monkeypatch) -> None:
         return checked_reply(SimpleNamespace(results=[_hit("a.md", 1, "A passage.")]))
 
     monkeypatch.setattr(kh, "run_checked_search", ok)
-    block, n = await (await knowledge_passages(si, "q", enabled=True)).current()
-    assert n == 1 and "[knowledge:a.md#1] A passage." in block
+    block = await (await knowledge_passages(si, "q", enabled=True)).current()
+    assert block.hits == 1 and "[knowledge:a.md#1] A passage." in block.text
+    assert [(h.source_uri, h.chunk_idx) for h in block.passages] == [("a.md", 1)]
 
 
 def test_request_and_output_fields() -> None:

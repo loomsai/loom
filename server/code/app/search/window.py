@@ -7,12 +7,13 @@ import logging
 
 from server.code.app import fan_in as code_fan_in
 from server.code.app import history as code_history
-from server.code.app.search.priors import _TEST_INTENT_TOKENS
+from server.code.app.search.priors import asks_for_tests
 from server.code.app.search.state import _POOL_KEEP, _SearchState
 from server.code.app.spans import code_span, span_attrs
-from server.code.domain.extract.tokenize import code_tokens
+from server.code.domain.idents import embedded_idents
 from server.code.domain.units import CodeUnit
 from server.code.store.index import CodeRepo
+from server.observability import degradations
 from server.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -33,11 +34,12 @@ async def _order_window(
     exclude_unit_ids: list[str] | None,
 ) -> list[CodeUnit]:
     """After relevance: history anchors, the caller's fan-in ordering and
-    floor, the seen-set, per-symbol diversity (sets `result.pool`) and the
-    per-file saturation; returns the ordered list the page is cut from."""
+    floor, the seen-set, per-symbol diversity and per-file saturation;
+    retains the final order in `result.pool` for continuation pages."""
     result, work, constrained = st.result, st.work, st.constrained
     history_units, history_section = st.history_units, st.history_section
     fan_in_explain = st.fan_in_explain
+    first = ranked[0].unit_id if ranked else ""
     # ---- history anchors: the section's PR files rise through the lift
     # shape — a file already in the window stays where the ranking put it, an absent one
     # enters at rank 1, nothing is dropped. Applied AFTER every relevance prior (the
@@ -63,6 +65,7 @@ async def _order_window(
                 ranked, hub_added = code_fan_in.merge_hubs(ranked, hubs)
                 span_attrs(sp, results=hub_added)
         except Exception as e:  # noqa: BLE001 — the pool still sorts
+            degradations.partial("code_index", "fan_in_hubs_dropped", e)
             logger.debug("fan-in hub candidates skipped: %s", e)
     if min_fan_in > 0:
         ranked = [u for u in ranked if u.fan_in >= min_fan_in]
@@ -97,26 +100,40 @@ async def _order_window(
     if exclude_unit_ids:
         ranked = _exclude(ranked, exclude_unit_ids, work)
     ranked = _diversify(ranked, top_k)
-    result.pool = ranked[:_POOL_KEEP]
 
     # ---- per-file saturation (code_search_file_saturation; 0 = off): the 2nd, 3rd...
     # unit from one path decays by decay^excess so a single file cannot fill the window
     # (10.6% of hybrid searches returned every hit from one file). The file's BEST unit
     # is never touched — coherence above lifted it, saturation only spreads the slots
     # behind it — so the top slot cannot move. Counted before the cut whether or not it
-    # runs, so an off arm still reports how often the window was saturable.
+    # runs, so an off arm still reports how often the window was saturable. Every unit
+    # up to the last one a reranker ordered keeps the place the stages above gave it:
+    # the units after it are spread, and with none after it saturation is skipped.
     work["same_path_in_topk"] = _same_path_in_window(ranked, top_k)
     decay = float(settings.code_search_file_saturation)
     saturation_explain = ""
     if 0.0 < decay < 1.0:
-        skip = _saturation_skip_reason(route=result.route, path_prefix=path_prefix, query=query)
+        skip = _saturation_skip_reason(
+            route=result.route, path_prefix=path_prefix, query=query, head=ranked[:top_k]
+        )
+        fixed = 1 + max((i for i, u in enumerate(ranked) if u.unit_id in st.reranked), default=-1)
+        if not skip and fixed and fixed == len(ranked):
+            skip = "reranked"
         if skip:
             saturation_explain = f"saturation=skipped({skip})"
         else:
-            ranked, moved = _saturate_files(ranked, decay, top_k)
+            ranked, moved = _saturate_files(ranked, decay, top_k, fixed)
             work["saturation_moved"] = moved
-            saturation_explain = f"saturation={decay:g}"
+            saturation_explain = f"saturation={decay:g}" + ("(below_reranked)" if fixed else "")
 
+    # The listwise pick's word is of the ranking it handed in, its first pick first: a
+    # window that serves another unit first (an anchor, the seen-set, the fan-in floor or
+    # order) carries no word.
+    if result.pick_confidence and (not ranked or ranked[0].unit_id != first):
+        result.pick_confidence = ""
+
+    # Cursor offsets must address the order used for the served page.
+    result.pool = ranked[:_POOL_KEEP]
     st.fan_in_explain, st.saturation_explain = fan_in_explain, saturation_explain
     return ranked
 
@@ -144,10 +161,6 @@ def _diversify(ranked: list[CodeUnit], top_k: int) -> list[CodeUnit]:
     return unique + dupes
 
 
-def _has_test_intent(query: str) -> bool:
-    return bool(frozenset(code_tokens(query)) & _TEST_INTENT_TOKENS)
-
-
 def _same_path_in_window(ranked: list[CodeUnit], top_k: int) -> int:
     """Units in the top-k window that share a path with an earlier unit in
     it — the slots saturation would touch. 0 = the window is already one
@@ -161,37 +174,52 @@ def _same_path_in_window(ranked: list[CodeUnit], top_k: int) -> int:
     return n
 
 
-def _saturation_skip_reason(*, route: str, path_prefix: str, query: str) -> str:
+def _saturation_skip_reason(
+    *, route: str, path_prefix: str, query: str, head: list[CodeUnit] | None = None
+) -> str:
     """Where several units of one file ARE the answer, saturation is off:
     a path_prefix scopes the search to a subtree the asker chose; a
     symbol-shaped query asks for one identifier's definition and uses,
     which live together; a test-intent query wants the cases of one test
-    file."""
+    file. A natural-language query naming an identifier found in the
+    relevance window has the same locality as the symbol route."""
     if path_prefix:
         return "path_prefix"
     if route.startswith("symbol"):
         return "symbol"
-    if _has_test_intent(query):
+    if asks_for_tests(query):
         return "test_intent"
+    named = embedded_idents(query)
+    if named and any(
+        named.intersection(c.lstrip("~").lower() for c in unit.symbol.split("::"))
+        for unit in head or []
+    ):
+        return "named_symbol"
     return ""
 
 
-def _saturate_files(ranked: list[CodeUnit], decay: float, top_k: int) -> tuple[list[CodeUnit], int]:
+def _saturate_files(
+    ranked: list[CodeUnit], decay: float, top_k: int, fixed: int = 0
+) -> tuple[list[CodeUnit], int]:
     """Multiply the 2nd, 3rd... unit of each path by decay^excess and re-sort (stable,
     so equal scores keep fusion order). Multiplicative and only ever downward on a
     file's non-best units: relevance still decides (additive terms outgrew the usable
     score band), the best unit per file keeps the coherence lift, and the top slot never
-    moves. Returns the new order and how many of the top-k slots changed occupant."""
+    moves. The first `fixed` units keep their place and their scores: they end at the
+    last unit a reranker ordered, and it changes no score, so a sort by score would undo
+    its order.
+    Their files still count for the units after them. Returns the new order and how
+    many of the top-k slots changed occupant."""
     seen: dict[str, int] = {}
     out: list[CodeUnit] = []
-    for u in ranked:
+    for i, u in enumerate(ranked):
         excess = seen.get(u.path, 0)
         seen[u.path] = excess + 1
-        if excess:
+        if excess and i >= fixed:
             out.append(u.model_copy(update={"score": round(u.score * decay**excess, 6)}))
         else:
             out.append(u)
-    out.sort(key=lambda u: -u.score)
+    out[fixed:] = sorted(out[fixed:], key=lambda u: -u.score)
     before = [(u.path, u.start_line, u.unit_id) for u in ranked[:top_k]]
     after = [(u.path, u.start_line, u.unit_id) for u in out[:top_k]]
     moved = sum(1 for a, b in zip(before, after, strict=False) if a != b)

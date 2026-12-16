@@ -64,6 +64,7 @@ class _CH:
         self.params: list[dict[str, Any]] = []  # each query's parameters, in order
         self.behind: set[str] = set()  # tables the replica answering a read has not caught up
         self.no_probes = False  # the probe read finds no full-length vector
+        self.twin_hits = 20  # of the exact read's 20 rows, the ones the twin's codes keep
         self.db_engine = "Atomic"  # the engine of the database the run's tables are in
 
     def query(self, sql: str, parameters: Any = None, settings: Any = None) -> _R:
@@ -122,6 +123,8 @@ class _CH:
             has_probe = self.t[name]["rows"] and not self.no_probes
             return _R([("o", "n", [0.5] * DIM)] if has_probe else [])
         if "round(cosineDistance" in sql:
+            if "_rebuild " in sql:
+                return _R([(0.1,)] * self.twin_hits + [(0.9,)] * (20 - self.twin_hits))
             return _R([(0.1,)] * 20)
         if "INTERVAL 1 HOUR" in sql:
             return _R([(0,)])
@@ -861,6 +864,25 @@ def test_an_empty_source_is_rebuilt_without_probes(capsys: Any) -> None:
     out = capsys.readouterr().out
     assert "recall gate: loom.memory_chunks holds no rows, nothing to probe" in out
     assert any(c.startswith("EXCHANGE") for c in ch.commands)
+
+
+@pytest.mark.parametrize(
+    ("kept", "mean_bar", "code"),
+    [(20, None, tr.OK), (19, None, tr.GATE_FAILED), (19, 0.95, tr.OK)],
+)
+def test_the_recall_gate_is_the_recall_probes_bar(
+    kept: int, mean_bar: float | None, code: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A probe that keeps 19 of 20 rows meets MIN_RECALL but not MEAN_RECALL: the run
+    stops before the swap, and passes once the recall probe's bar allows it."""
+    from scripts.ops import vector_codes_recall
+
+    if mean_bar is not None:
+        monkeypatch.setattr(vector_codes_recall, "MEAN_RECALL", mean_bar)
+    ch = _CH(memory_chunks=_live())
+    ch.twin_hits = kept
+    assert _run(ch, "--yes") == code
+    assert any(c.startswith("EXCHANGE") for c in ch.commands) is (code == tr.OK)
 
 
 def test_a_source_with_rows_but_no_probe_fails_the_gate(capsys: Any) -> None:
@@ -1756,3 +1778,22 @@ def test_drop_pre_rebuild_checks_that_cannot_run_keep_the_copy_without_a_rollbac
     assert "the checks could not run (Not enough privileges)" in out
     summary = json.loads(out.rsplit("summary ", 1)[1])
     assert "--rollback" not in summary["next"] and "--drop-pre-rebuild" in summary["next"]
+
+
+class _ChdbCH(_CH):
+    """chDB (Loom Lite): it starts no async insert queue and refuses to flush one."""
+
+    def command(self, stmt: str, parameters: Any = None, settings: Any = None) -> None:
+        if stmt.startswith("SYSTEM FLUSH ASYNC INSERT QUEUE"):
+            raise RuntimeError("Code: 36. Cannot flush asynchronous insert queue")
+        super().command(stmt, parameters, settings)
+
+
+def test_lite_rebuilds_with_no_async_queue_to_flush(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The preflight's drain, the drain before the swap and the swap skip the flush on
+    chDB: an async insert there was written when it returned."""
+    monkeypatch.setattr(loom_settings, "storage", "chdb")
+    ch = _ChdbCH(memory_chunks=_live())
+    assert _run(ch, "--yes") == tr.OK
+    assert "EXCHANGE TABLES loom.memory_chunks AND loom.memory_chunks_rebuild" in ch.sequence
+    assert not any(s.startswith("SYSTEM FLUSH") for s in ch.sequence)

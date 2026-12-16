@@ -12,6 +12,7 @@ from server.knowledge.api.models_knowledge import (
     _KnowledgeChunkCluster,
     _KnowledgeDocCluster,
 )
+from server.knowledge.app import copy_freshness, document_rules, source_claims
 
 
 async def handle_knowledge_dedup_list(
@@ -20,10 +21,14 @@ async def handle_knowledge_dedup_list(
     """List cross-URI doc + optional chunk duplicate clusters."""
     from server.knowledge.store import chunks as knowledge_repo
 
+    # The copies of an assigned source nobody verified within the bound are in no
+    # cluster and in no count.
+    withheld = await copy_freshness.withheld(input.org, [input.namespace])
     doc_rows = await knowledge_repo.find_doc_duplicate_clusters(
         input.org,
         input.namespace,
         limit=input.limit,
+        exclude=withheld.sql,
     )
     doc_clusters = [
         _KnowledgeDocCluster(
@@ -48,6 +53,7 @@ async def handle_knowledge_dedup_list(
             input.org,
             input.namespace,
             limit=input.limit,
+            exclude=withheld.sql,
         )
         chunk_clusters = [
             _KnowledgeChunkCluster(
@@ -94,12 +100,23 @@ async def handle_knowledge_dedup_resolve(
 
     target_uri = input.duplicate_uri if input.decision == "keep_canonical" else input.canonical_uri
     now = datetime.now(UTC).replace(tzinfo=None)
-    await knowledge_repo.mark_doc_superseded(
-        input.org,
-        input.namespace,
-        target_uri,
-        when=now,
-    )
+    # Under the source's claim, as every write of it: the retirement never lands between
+    # another write's chunks and its row.
+    async with source_claims.holding_source(input.org, input.namespace, target_uri):
+        # An agent's retirement of a protected document is refused (423), judged on the
+        # head read under the claim, as every other write judges it.
+        heads = await source_claims.heads_under_claim(
+            input.org, input.namespace, {target_uri: None}
+        )
+        await document_rules.judge(
+            "knowledge.dedup_resolve",
+            org=input.org,
+            namespace=input.namespace,
+            uri=target_uri,
+            actor=document_rules.review_actor(),
+            prior=heads.rows[target_uri],
+        )
+        await knowledge_repo.mark_doc_superseded(input.org, input.namespace, target_uri, when=now)
 
     return KnowledgeDedupResolveOutput(
         canonical_uri=input.canonical_uri,

@@ -89,6 +89,7 @@ def _fail(monkeypatch: pytest.MonkeyPatch, e: BaseException) -> tuple[dict[str, 
     class _Op:
         name = "memory.delete"
         idempotent = True
+        read_only = False
 
     out = mcp_outcome._handler_failed(
         e,
@@ -123,7 +124,7 @@ def test_a_refusal_is_an_iserror_result_recorded_under_its_code(
 
 def test_a_bug_stays_a_json_rpc_error_recorded_as_internal(monkeypatch: pytest.MonkeyPatch) -> None:
     out, events = _fail(monkeypatch, ValueError("oops"))
-    assert out["error"]["message"] == "tool execution failed: internal error; request_id=rid"
+    assert out["error"]["code"] == -32000 and "result" not in out
     assert events[0]["error_code"] == "INTERNAL_ERROR"
     data = classify_tool_errors(out)["error"]["data"]
     assert (data["code"], data["category"], data["retryable"]) == (
@@ -205,8 +206,8 @@ def test_a_named_5xx_keeps_its_code_and_hint(
     that code rather than INTERNAL_ERROR."""
     out, events = _fail(monkeypatch, e)
     err = out["error"]
-    assert err["message"].startswith(f"tool execution failed: {code}: ")
-    assert err["message"].endswith("; request_id=rid")
+    assert err["message"].startswith(f"memory.delete failed. {code}: ")
+    assert err["message"].endswith("(request_id=rid)")
     assert err["data"]["code"] == code and err["data"]["status"] in (503, 504)
     assert extra.items() <= err["data"].items()
     assert err["data"]["request_id"] == "rid" and err["data"]["tool"] == "loom_memory_delete"
@@ -241,7 +242,6 @@ def test_http_and_mcp_carry_the_same_detail_for_a_loom_error() -> None:
     )
     mp = pytest.MonkeyPatch()
     mp.setattr(http_mod, "_emit_event", lambda *a, **k: None)
-    mp.setattr(http_mod, "_record_failure", lambda *a, **k: None)
     try:
         with pytest.raises(_HTTPException) as got:
             asyncio.run(
@@ -259,14 +259,14 @@ def test_http_and_mcp_carry_the_same_detail_for_a_loom_error() -> None:
     )
 
 
-def test_a_role_refusal_names_the_role_the_catalogue_names() -> None:
+async def test_a_role_refusal_names_the_role_the_catalogue_names() -> None:
     """`required_role` on MCP's role refusal is the role's name, as
     ops.capabilities and the action schema spell it — not the IntEnum's
     ordinal ("30"), which tells a model nothing."""
     from server.operations.registry import OPERATIONS_BY_NAME
 
     op = OPERATIONS_BY_NAME["memory.clear"]
-    out = mcp_call._forbidden_result(op, PermissionError("no"), None, "o", "n")
+    out = await mcp_call.forbidden_result(op, PermissionError("no"), None, "o", "n")
     assert out["isError"] is True
     assert out["structuredContent"]["code"] == "AUTH_INSUFFICIENT"
     assert out["structuredContent"]["required_role"] == op.required_role.name == "ADMIN"

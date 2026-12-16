@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "link_origins": ["https://docs.example.test"],
+  "limits": { "max_result_bytes": 200000, "max_text_bytes": 100000, "max_pages_per_turn": 8 },
+  "fetch": {
+    "tool": "fetch-page",
+    "definition_sha256": "d5f14277945babd5d66d2a2fec17a556dc9c6fec7b81a81ed677eb1cf44cb3fe",
+    "arguments": { "id": { "$value": "document_id" } },
+    "result": "text",
+    "text_frame": { "start": "<content>\n", "end": "\n</content>" },
+    "title_regex": "<title>(.*?)</title>",
+    "link_template": "https://docs.example.test/{id}",
+    "truncated_marker": "truncated=\"true\""
+  },
+  "list": {
+    "tool": "query-collection",
+    "definition_sha256": "8c6ac6beda13dd62a605d2d2efd2d325f4cf6456a9b008f18bdbf27b381a85b7",
+    "arguments": {
+      "data": {
+        "collection_id": { "$value": "scope" },
+        "edited_on_or_after": { "$value": "since" },
+        "start_cursor": { "$value": "cursor" },
+        "page_size": 2
+      }
+    },
+    "result": "json_text",
+    "items_path": ["results"],
+    "id_path": ["id"],
+    "revision_path": ["last_edited_time"],
+    "modified_path": ["last_edited_time"],
+    "title_path": ["title"],
+    "link_path": ["url"],
+    "next_cursor_path": ["next_cursor"],
+    "complete": true,
+    "changed_since": true
+  },
+  "removed": {
+    "mode": "fetch_not_found",
+    "not_found": { "is_error": true, "text_prefix": "Not found:" }
+  },
+  "denied": { "is_error": true, "text_prefix": "Forbidden:" }
+}

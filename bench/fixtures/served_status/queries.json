@@ -1,0 +1,307 @@
+{
+ "org": "",
+ "namespace": "",
+ "questions": [
+  {
+   "query": "which children's corner at Ploverholt displays knitting pattern folios",
+   "gold_keys": [
+    "ssf-can-001"
+   ],
+   "target": "ssf-dup-001"
+  },
+  {
+   "query": "which harbour tug at Fernthorpe tows bicycles with flat tyres",
+   "gold_keys": [
+    "ssf-can-002"
+   ],
+   "target": "ssf-dup-002"
+  },
+  {
+   "query": "which kitchen plot at Wrenfen grows alpine strawberries",
+   "gold_keys": [
+    "ssf-can-003"
+   ],
+   "target": "ssf-dup-003"
+  },
+  {
+   "query": "which pastry counter at Thistleby freezes poppy seed rolls",
+   "gold_keys": [
+    "ssf-can-004"
+   ],
+   "target": "ssf-dup-004"
+  },
+  {
+   "query": "which sundial lawn at Wrenwick tracks planetary transits",
+   "gold_keys": [
+    "ssf-can-005"
+   ],
+   "target": "ssf-dup-005"
+  },
+  {
+   "query": "which children's corner at Bramblehollow lends pressed seaweed albums",
+   "gold_keys": [
+    "ssf-can-006"
+   ],
+   "target": "ssf-dup-006"
+  },
+  {
+   "query": "which cargo skiff at Brackhollow tows rolls of sailcloth",
+   "gold_keys": [
+    "ssf-can-007"
+   ],
+   "target": "ssf-dup-007"
+  },
+  {
+   "query": "which glasshouse at Orielfen waters alpine strawberries",
+   "gold_keys": [
+    "ssf-dst-001"
+   ],
+   "target": "ssf-mov-001"
+  },
+  {
+   "query": "which pastry counter at Ivyley sells cardamom knots",
+   "gold_keys": [
+    "ssf-dst-002"
+   ],
+   "target": "ssf-mov-002"
+  },
+  {
+   "query": "which radio dish at Rookwick logs aurora curtains",
+   "gold_keys": [
+    "ssf-dst-003"
+   ],
+   "target": "ssf-mov-003"
+  },
+  {
+   "query": "which map archive at Medlarby lends illustrated beetle guides",
+   "gold_keys": [
+    "ssf-dst-004"
+   ],
+   "target": "ssf-mov-004"
+  },
+  {
+   "query": "which night barge at Dunlinhollow collects bicycles with flat tyres",
+   "gold_keys": [
+    "ssf-dst-005"
+   ],
+   "target": "ssf-mov-005"
+  },
+  {
+   "query": "which rose arbour at Lindenthorpe propagates blue poppies",
+   "gold_keys": [
+    "ssf-dst-006"
+   ],
+   "target": "ssf-mov-006"
+  },
+  {
+   "query": "which pastry counter at Quillgate decorates plum dumplings",
+   "gold_keys": [
+    "ssf-dst-007"
+   ],
+   "target": "ssf-mov-007"
+  },
+  {
+   "query": "which night barge at Umberholt unloads barrels of cider vinegar",
+   "gold_keys": [
+    "ssf-cfl-001"
+   ],
+   "target": "ssf-cfl-001"
+  },
+  {
+   "query": "which night barge at Wickenfen unloads barrels of cider vinegar",
+   "gold_keys": [
+    "ssf-cfl-002"
+   ],
+   "target": "ssf-cfl-002"
+  },
+  {
+   "query": "which glasshouse at Hazelley grafts black tomatoes",
+   "gold_keys": [
+    "ssf-cfl-003"
+   ],
+   "target": "ssf-cfl-003"
+  },
+  {
+   "query": "which glasshouse at Marrowwick grafts black tomatoes",
+   "gold_keys": [
+    "ssf-cfl-004"
+   ],
+   "target": "ssf-cfl-004"
+  },
+  {
+   "query": "which bread van at Elderby sells cardamom knots",
+   "gold_keys": [
+    "ssf-cfl-005"
+   ],
+   "target": "ssf-cfl-005"
+  },
+  {
+   "query": "which bread van at Ospreymere sells cardamom knots",
+   "gold_keys": [
+    "ssf-cfl-006"
+   ],
+   "target": "ssf-cfl-006"
+  },
+  {
+   "query": "which biscuit tin shop at Kestrelholt decorates plum dumplings",
+   "gold_keys": [
+    "ssf-sup-001"
+   ],
+   "target": "ssf-sup-001"
+  },
+  {
+   "query": "which plate archive at Gorsestead logs aurora curtains",
+   "gold_keys": [
+    "ssf-sup-002"
+   ],
+   "target": "ssf-sup-002"
+  },
+  {
+   "query": "which bindery at Nettlegate keeps knitting pattern folios",
+   "gold_keys": [
+    "ssf-sup-003"
+   ],
+   "target": "ssf-sup-003"
+  },
+  {
+   "query": "which harbour tug at Wrenmere carries spare engine pistons",
+   "gold_keys": [
+    "ssf-sup-004"
+   ],
+   "target": "ssf-sup-004"
+  },
+  {
+   "query": "which potting shed at Juniperhollow harvests black tomatoes",
+   "gold_keys": [
+    "ssf-sup-005"
+   ],
+   "target": "ssf-sup-005"
+  },
+  {
+   "query": "which lending desk at Thistleford catalogues leather recipe ledgers",
+   "gold_keys": [
+    "ssf-act-001"
+   ]
+  },
+  {
+   "query": "which rare book vault at Rookfen photographs glass lantern slides",
+   "gold_keys": [
+    "ssf-act-011"
+   ]
+  },
+  {
+   "query": "which rare book vault at Brambleley returns knitting pattern folios",
+   "gold_keys": [
+    "ssf-act-021"
+   ]
+  },
+  {
+   "query": "which reading room at Garnetthorpe photographs wax cylinder recordings",
+   "gold_keys": [
+    "ssf-act-031"
+   ]
+  },
+  {
+   "query": "which music library at Teaselwick stores hand-drawn tide charts",
+   "gold_keys": [
+    "ssf-act-041"
+   ]
+  },
+  {
+   "query": "which lending desk at Garnetstead repairs brass telescopes",
+   "gold_keys": [
+    "ssf-act-051"
+   ]
+  },
+  {
+   "query": "which map archive at Kestrelley stores parchment weather diaries",
+   "gold_keys": [
+    "ssf-act-061"
+   ]
+  },
+  {
+   "query": "which reading room at Brackwick returns hand-drawn tide charts",
+   "gold_keys": [
+    "ssf-act-071"
+   ]
+  },
+  {
+   "query": "which lending desk at Orielcombe keeps hand-drawn tide charts",
+   "gold_keys": [
+    "ssf-act-081"
+   ]
+  },
+  {
+   "query": "which lending desk at Brackley photographs leather recipe ledgers",
+   "gold_keys": [
+    "ssf-act-091"
+   ]
+  },
+  {
+   "query": "which map archive at Wickencombe stores glass lantern slides",
+   "gold_keys": [
+    "ssf-act-101"
+   ]
+  },
+  {
+   "query": "which bindery at Larchford returns illustrated beetle guides",
+   "gold_keys": [
+    "ssf-act-111"
+   ]
+  },
+  {
+   "query": "which lending desk at Pellley stores brass telescopes",
+   "gold_keys": [
+    "ssf-act-121"
+   ]
+  },
+  {
+   "query": "which map archive at Yarrowby displays parchment weather diaries",
+   "gold_keys": [
+    "ssf-act-131"
+   ]
+  },
+  {
+   "query": "which reading room at Kestrelwick catalogues glass lantern slides",
+   "gold_keys": [
+    "ssf-act-141"
+   ]
+  },
+  {
+   "query": "which bindery at Hazelstead repairs brass telescopes",
+   "gold_keys": [
+    "ssf-act-151"
+   ]
+  },
+  {
+   "query": "which periodicals wing at Umbermere repairs wax cylinder recordings",
+   "gold_keys": [
+    "ssf-act-161"
+   ]
+  },
+  {
+   "query": "which lending desk at Pellcombe photographs illustrated beetle guides",
+   "gold_keys": [
+    "ssf-act-171"
+   ]
+  },
+  {
+   "query": "which rare book vault at Brambleford photographs folded parish maps",
+   "gold_keys": [
+    "ssf-act-181"
+   ]
+  },
+  {
+   "query": "which map archive at Vetchstead catalogues illustrated beetle guides",
+   "gold_keys": [
+    "ssf-act-191"
+   ]
+  },
+  {
+   "query": "which lending desk at Lindenhollow repairs illustrated beetle guides",
+   "gold_keys": [
+    "ssf-act-201"
+   ]
+  }
+ ]
+}

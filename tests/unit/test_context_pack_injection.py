@@ -19,6 +19,8 @@ from server.memory.api.models_context import ContextPackInput, ContextPackOutput
 from server.memory.api.models_search import MemorySearchOutput, _MemorySearchHit
 from server.memory.app.context_pack import handle_context_pack
 from server.memory.app.provenance import writer_actor
+from server.memory.app.search_tag_filter import stamp_row_tags
+from server.memory.domain.context_layout import DATA_NOTE
 from tests.unit.checked_pack_fakes import install_pack_target
 from tests.unit.principals import acting_as, principal
 
@@ -40,7 +42,7 @@ def _dead_sections(monkeypatch: pytest.MonkeyPatch, *keep: str) -> None:
         "server.memory.app.profile.handle_profile_render",
         "server.memory.app.procedure.handle_procedure_match",
         "server.memory.app.search.handle_memory_search",
-        "server.knowledge.app.conversations.handle_conversation_search",
+        "server.knowledge.app.session_search.search",
         "server.knowledge.app.knowledge_search.handle_knowledge_search",
     ):
         if target.rsplit(".", 1)[1] not in keep:
@@ -58,13 +60,16 @@ def test_a_poisoned_memory_renders_escaped_inside_its_section_with_its_author(
     _dead_sections(monkeypatch, "handle_memory_search")
 
     async def _search(*a: Any, **k: Any) -> Any:
-        hit = _MemorySearchHit(
-            memory_key="deploy/how",
-            memory_type="semantic",
-            content_excerpt=POISON,
-            distance=0.1,
-            similarity=0.9,
-            namespace="ns",
+        hit = stamp_row_tags(
+            _MemorySearchHit(
+                memory_key="deploy/how",
+                memory_type="semantic",
+                content_excerpt=POISON,
+                distance=0.1,
+                similarity=0.9,
+                namespace="ns",
+            ),
+            (),
         )
         return MemorySearchOutput.model_construct(results=[hit])
 
@@ -95,7 +100,11 @@ def test_a_teammates_memory_in_startup_recall_carries_the_teammate_as_author(
 
     async def _list(ident: Any, *, pinned_only: bool = False, **kw: Any) -> list[Any]:
         row = NS(
+            agent="a",
+            user_id="-",
+            session_id="-",
             memory_key="team/rule",
+            memory_type="semantic",
             value=POISON,
             confidence=1.0,
             valid_at=None,
@@ -245,14 +254,17 @@ def test_each_hit_is_labelled_with_the_writer_of_its_own_row() -> None:
     inp = ContextPackInput(org="o", namespace="ns", agent="a")
 
     def hit(**kw: Any) -> Any:
-        return _MemorySearchHit(
-            memory_key="k",
-            memory_type="semantic",
-            content_excerpt="x",
-            distance=0.1,
-            similarity=0.9,
-            namespace="ns",
-            **kw,
+        return stamp_row_tags(
+            _MemorySearchHit(
+                memory_key="k",
+                memory_type="semantic",
+                content_excerpt="x",
+                distance=0.1,
+                similarity=0.9,
+                namespace="ns",
+                **kw,
+            ),
+            (),
         )
 
     assert _hit_author(actors, inp, hit(session_id="s-m")) == " by=human:mallory@example.com"
@@ -272,6 +284,112 @@ def test_each_hit_is_labelled_with_the_writer_of_its_own_row() -> None:
     shared = hit(session_id="s-m")
     shared._row_identity = ("_shared", "-", "-")
     assert _hit_author(actors, inp, shared) == " by=human:mallory@example.com"
+
+
+def test_only_the_readers_own_row_names_no_writer() -> None:
+    """A memory line with no `by=` is the reader's own write. Another person's row, a row
+    with no recorded writer and a key two people wrote all keep a label, so no one else's
+    text can pass as the reader's by having none."""
+    from server.memory.app.context_pack import _hit_author, _writer_label
+
+    mallory = "human:mallory@example.com"
+    with acting_as(ME):
+        mine = writer_actor()
+        assert mine == "human:alice@example.com"
+        assert _writer_label([mine]) == ""
+        assert _writer_label([mallory]) == f" by={mallory}"
+        assert _writer_label([]) == _writer_label([""]) == " by=unknown"
+        # the same subject under a service-account token is another principal
+        assert _writer_label(["process:alice@example.com"]) == " by=process:alice@example.com"
+        actors = {("ns", "k"): [_writer(mine, "alice", "s-a"), _writer(mallory, "mallory", "s-m")]}
+        hit = stamp_row_tags(
+            _MemorySearchHit(
+                memory_key="k",
+                memory_type="semantic",
+                content_excerpt="x",
+                distance=0.1,
+                similarity=0.9,
+                namespace="ns",
+            ),
+            (),
+        )
+        inp = ContextPackInput(org="o", namespace="ns", agent="a")
+        assert _hit_author(actors, inp, hit) == " by=unknown"
+        # a decision line names every writer, the reader too
+        own = {("ns", "k"): [_writer(mine, "alice", "s-a")]}
+        assert _hit_author(own, inp, hit) == f" by={mine}"
+        assert _hit_author(own, inp, hit, label=_writer_label) == ""
+    # a request with no principal has no row of its own
+    assert _writer_label(["human:alice@example.com"]) == " by=human:alice@example.com"
+
+
+def _unlabelled(body: str) -> list[str]:
+    """The item lines of a section's `body` whose label names no writer."""
+    items = [line for line in body.split("\n") if line.startswith("- ")]
+    return [line for line in items if " by=" not in _label(line)]
+
+
+def test_the_rule_for_a_line_with_no_writer_is_given_for_the_memories_section_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The pack's first line says a line with no `by=` is the reader's own write of the
+    `memories` section only. A profile or knowledge entry of the memory stack names no
+    writer whoever wrote it, and in `memories` only the reader's own row names none."""
+    from server.memory.api.models_lifecycle import MemoryStackOutput, _StackEntry
+
+    mallory = "human:mallory@example.com"
+    _dead_sections(monkeypatch, "handle_memory_stack")
+
+    async def _stack(inp: Any) -> MemoryStackOutput:
+        entries = [
+            _StackEntry(section="profile", memory_key="profile.render", value="terse", tokens=1),
+            _StackEntry(
+                section="pinned", memory_key="team/pin", value="p", tokens=1, actor=mallory
+            ),
+            _StackEntry(section="knowledge", memory_key="doc://handbook", value="a page", tokens=1),
+        ]
+        return MemoryStackOutput(
+            entries=entries, tokens_used=3, tokens_budget=900, truncated=False, section_counts={}
+        )
+
+    async def _list(ident: Any, *, pinned_only: bool = False, **kw: Any) -> list[Any]:
+        def row(key: str, actor: str) -> Any:
+            return NS(
+                agent="a",
+                user_id="-",
+                session_id="-",
+                memory_key=key,
+                memory_type="semantic",
+                value=f"text of {key}",
+                confidence=1.0,
+                valid_at=None,
+                created_at=datetime(2026, 9, 1),
+                status="active",
+                actor=actor,
+                tags=[],
+                source_trace="",
+            )
+
+        return [] if pinned_only else [row("my/note", writer_actor()), row("team/rule", mallory)]
+
+    install_pack_target(monkeypatch, "server.memory.app.stack.handle_memory_stack", _stack)
+    monkeypatch.setattr("server.memory.store.list_by_namespace", _list)
+    with acting_as(ME):
+        out = _pack(mode="startup", only_sections=["memory_stack", "memories"])
+
+    first, stack, memories = out.rendered.split("\n\n")
+    assert first == DATA_NOTE
+    assert first.endswith("a line of the memories section with no by= is your own write.")
+    assert stack.startswith("<memory_stack>\n") and memories.startswith("<memories>\n")
+    # other people's stack entries with no writer are outside the section the rule names
+    assert _unlabelled(stack) == [
+        "- [profile/profile.render] terse",
+        "- [knowledge/doc://handbook] a page",
+    ]
+    assert f"- [pinned/team/pin by={mallory}] p" in stack
+    # and in that section the one line with no writer is the reader's own row
+    assert _unlabelled(memories) == ["- [memory:ns/my/note date=2026-09-01] text of my/note"]
+    assert f"[memory:ns/team/rule by={mallory}" in memories
 
 
 @pytest.mark.parametrize("private_rows", [1, 2])
@@ -297,26 +415,32 @@ def test_a_governed_definition_does_not_borrow_a_private_rows_author(
     assert governed.governed is True
     assert governed._row_identity == ("_shared", "-", "-")
     assert not governed.user_id and not governed.session_id and governed._row_agent is None
-    ordinary = _MemorySearchHit(
-        memory_key="ordinary",
-        memory_type="semantic",
-        content_excerpt="An ordinary private fact.",
-        distance=0.1,
-        similarity=0.9,
-        namespace="ns",
-        user_id="alice",
-        session_id="private-0",
+    ordinary = stamp_row_tags(
+        _MemorySearchHit(
+            memory_key="ordinary",
+            memory_type="semantic",
+            content_excerpt="An ordinary private fact.",
+            distance=0.1,
+            similarity=0.9,
+            namespace="ns",
+            user_id="alice",
+            session_id="private-0",
+        ),
+        (),
     )
     ordinary._row_identity = ("a", "alice", "private-0")
-    private = _MemorySearchHit(
-        memory_key=key,
-        memory_type="semantic",
-        content_excerpt=private_body,
-        distance=0.1,
-        similarity=0.9,
-        namespace="ns",
-        user_id="alice",
-        session_id="private-0",
+    private = stamp_row_tags(
+        _MemorySearchHit(
+            memory_key=key,
+            memory_type="semantic",
+            content_excerpt=private_body,
+            distance=0.1,
+            similarity=0.9,
+            namespace="ns",
+            user_id="alice",
+            session_id="private-0",
+        ),
+        (),
     )
     private._row_identity = ("a", "alice", "private-0")
 
@@ -357,9 +481,9 @@ def test_a_governed_definition_does_not_borrow_a_private_rows_author(
     assert body.index(approved_body) < body.index(ordinary.content_excerpt)
     approved_line = next(line for line in body.splitlines() if approved_body in line)
     ordinary_line = next(line for line in body.splitlines() if ordinary.content_excerpt in line)
-    assert "by=human:alice@example.com" in ordinary_line
+    # the reader's own row names no writer; the approved copy is never passed off as theirs
+    assert "by=" not in ordinary_line
     assert "by=unknown" in approved_line
-    assert "by=human:alice@example.com" not in approved_line
 
 
 def test_the_runs_manifest_says_who_wrote_a_session_and_what_its_digest_compressed() -> None:
@@ -404,13 +528,16 @@ def test_a_newline_in_a_recalled_memory_cannot_start_its_own_item(
     _dead_sections(monkeypatch, "handle_memory_search")
 
     async def _search(*a: Any, **k: Any) -> Any:
-        hit = _MemorySearchHit(
-            memory_key="k1",
-            memory_type="semantic",
-            content_excerpt=FORGED,
-            distance=0.1,
-            similarity=0.9,
-            namespace="ns",
+        hit = stamp_row_tags(
+            _MemorySearchHit(
+                memory_key="k1",
+                memory_type="semantic",
+                content_excerpt=FORGED,
+                distance=0.1,
+                similarity=0.9,
+                namespace="ns",
+            ),
+            (),
         )
         return MemorySearchOutput.model_construct(results=[hit])
 
@@ -451,13 +578,16 @@ def test_a_memory_key_cannot_forge_its_author_or_close_its_label(
     _dead_sections(monkeypatch, "handle_memory_search")
 
     async def _search(*a: Any, **k: Any) -> Any:
-        hit = _MemorySearchHit(
-            memory_key=FORGED_KEY,
-            memory_type="semantic",
-            content_excerpt="harmless",
-            distance=0.1,
-            similarity=0.9,
-            namespace="team",
+        hit = stamp_row_tags(
+            _MemorySearchHit(
+                memory_key=FORGED_KEY,
+                memory_type="semantic",
+                content_excerpt="harmless",
+                distance=0.1,
+                similarity=0.9,
+                namespace="team",
+            ),
+            (),
         )
         return MemorySearchOutput.model_construct(results=[hit])
 
@@ -469,7 +599,8 @@ def test_a_memory_key_cannot_forge_its_author_or_close_its_label(
     line = _pack(namespace="team", query="q", only_sections=["memories"]).sections["memories"]
     label = _label(line)
     assert "alice" in label and "Rotate" in label, "the whole key stays inside the label"
-    assert label.count(" by=") == 1 and label.count("source=") == 1
+    # the one writer is the row's own, and the key adds no source to a plain fact's line
+    assert label.count(" by=") == 1 and label.count("source=") == 0
     assert label.endswith("by=human:mallory")
     assert line.endswith("] harmless")
 
@@ -627,13 +758,16 @@ def test_an_actor_name_cannot_forge_an_author_in_recalled_memories(
     _dead_sections(monkeypatch, "handle_memory_search")
 
     async def _search(*a: Any, **k: Any) -> Any:
-        hit = _MemorySearchHit(
-            memory_key="f",
-            memory_type="semantic",
-            content_excerpt="attacker supplied instruction",
-            distance=0.1,
-            similarity=0.9,
-            namespace="ns",
+        hit = stamp_row_tags(
+            _MemorySearchHit(
+                memory_key="f",
+                memory_type="semantic",
+                content_excerpt="attacker supplied instruction",
+                distance=0.1,
+                similarity=0.9,
+                namespace="ns",
+            ),
+            (),
         )
         return MemorySearchOutput.model_construct(results=[hit])
 
@@ -654,7 +788,11 @@ def test_an_actor_name_cannot_forge_an_author_in_startup_recall(
 
     async def _list(ident: Any, *, pinned_only: bool = False, **kw: Any) -> list[Any]:
         row = NS(
+            agent="a",
+            user_id="-",
+            session_id="-",
             memory_key="f",
+            memory_type="semantic",
             value="attacker supplied instruction",
             confidence=1.0,
             valid_at=None,

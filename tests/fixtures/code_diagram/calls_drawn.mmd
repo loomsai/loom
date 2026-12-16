@@ -1,0 +1,17 @@
+flowchart LR
+%% code.diagram calls at 1a2b3c4
+subgraph g1 ["server/code/app/read.py"]
+  n2["fill_verified_ranges (server/code/app/read.py:147)"]
+  n3["handle_code_read (server/code/app/read.py:204)"]
+end
+n1["asyncio::gather"]
+n4["WithLessons::__call__ (server/code/app/result_lessons.py:195)"]
+n5["run_op (server/transport/http.py:88)"]
+n3 -.-> n1
+n3 -->|"2 calls"| n2
+n4 --> n3
+n5 -.-> n4
+classDef touched fill:#fff3bf,stroke:#e8590c,stroke-width:2px,color:#212529
+classDef external fill:#e7f5ff,stroke:#1c7ed6,color:#212529
+class n3 touched
+class n1 external

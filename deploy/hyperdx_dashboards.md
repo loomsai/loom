@@ -162,14 +162,10 @@ Paste into HyperDX → Dashboards → new chart → SQL panel.
 
 ### The two traps these queries avoid
 
-1. **`SpanName LIKE 'POST /v1/%'` also matches ASGI child spans.**
-   FastAPI auto-instrumentation emits `POST /v1/memory.get http send` and
-   `… http receive` alongside the real parent span — typically two child
-   spans per real `memory.get` call, so any
-   `count()`/`avg()` over that filter is ~3x inflated and "slowest
-   traces" fills with 0.02ms rows. The discriminator is
-   `mapContains(SpanAttributes, 'loom.operation')`: only the parent span
-   carries `loom.*` attributes (set in `set_loom_attributes`).
+1. **A call can produce multiple spans.** The HTTP request span is a
+   separate root, and provider children can also carry `loom.operation`.
+   For counts and durations, select call roots with
+   `SpanAttributes['loom.call.root'] = 'true'`.
 
 2. **Both Loom metrics are CUMULATIVE** (`AggregationTemporality = 2`,
    OTel Python's default). `sum(Value)` over a window sums running
@@ -205,7 +201,7 @@ Attributes, StartTimeUnix)`: a cumulative series' start time is the moment its
 process first observed it, so it separates the four workers that share one
 container `HOSTNAME` (and any restart starts a new series). Checked against
 `loom.search.top_similarity` for `memory.search` per 30 min over 3 h: this form
-read 39 / 26 / 27 / 16 searches, matching the `memory.search` root spans
+read 39 / 26 / 27 / 16 searches, matching the `memory.search` call roots
 exactly; the within-bucket form without `StartTimeUnix` read 276 / 291 / 312 /
 322 — seven times the traffic, from mixing four processes' totals.
 
@@ -226,8 +222,9 @@ differences consecutive points. The two Memory Health SQL tiles ("Mean top
 similarity", "Mean retrieval confidence") take the SQL below. The counter panels are labelled "rate/volume", not "exact",
 because a reset loses the interval in which it happened.
 
-Where an exact count matters, prefer **traces** — one parent span per request,
-with `Duration` carrying the true per-request value.
+Where an exact count matters, prefer **traces** — one call root
+(`SpanAttributes['loom.call.root'] = 'true'`) per call, with `Duration` carrying
+the true per-call value.
 
 ### Retrieval quality trend — the flagship panel
 
@@ -289,12 +286,16 @@ boundary change silently mixes both; prefer the mean across such a change.
 
 `loom.transport` separates agent traffic (`mcp`) from the dashboard (`http`) —
 the question worth asking is whether agents see different behaviour than the UI.
+`loom.status_class` says whose fault a failure was: `client` (a refusal the caller
+caused) or `server`. A success answered as if refused, because a read it needed failed,
+is a `server` row too.
 
 ```sql
 SELECT Attributes['loom.operation'] AS op,
        Attributes['loom.transport'] AS transport,
-       sum(d)                                        AS calls,
-       sumIf(d, Attributes['success'] = 'false')     AS errors
+       sum(d)                                                    AS calls,
+       sumIf(d, Attributes['loom.status_class'] = 'server')     AS server_errors,
+       sumIf(d, Attributes['loom.status_class'] = 'client')     AS refusals
 FROM (
     -- per-series step: reads cumulative and delta rows alike
     SELECT Attributes,
@@ -308,6 +309,11 @@ FROM (
 )
 GROUP BY op, transport HAVING calls > 0 ORDER BY calls DESC
 ```
+
+The error codes are on `loom.request.errors`, by `loom.error_code`, `loom.transport` and
+`loom.status_class`, with no operation: read it with the same step query and
+`MetricName = 'loom.request.errors'`, grouped by `Attributes['loom.error_code']`. A
+code per operation is in `loom_telemetry.sli_minute` and `loom.agent_events`.
 
 Expect `grants.list` / `namespace.list_mine` / `cost.budget_status` to dominate —
 that is the dashboard polling, not user traffic. Filter them out when
@@ -325,15 +331,14 @@ GROUP BY MetricName ORDER BY MetricName
 ```
 
 Four single-stat tiles: `loom.embed.pending` (worker backlog — non-zero means
-accepted-but-unsearchable memories), `loom.vectors.total` (brute-force scan cost grows
-with it), `loom.ch.mutations_pending` (a stuck `ALTER`),
+accepted-but-unsearchable memories), `loom.vectors.stored_rows` (the rows a brute-force scan
+reads; its cost grows with them), `loom.ch.mutations_pending` (a stuck `ALTER`),
 `loom.langfuse.breaker` (0 closed / 1 half-open / 2 open).
 
 ### Spend and token burn
 
 ```sql
-SELECT Attributes['loom.namespace'] AS ns,
-       Attributes['loom.operation'] AS op,
+SELECT Attributes['loom.operation'] AS op,
        round(sum(d), 6) AS cost_usd
 FROM (
     -- per-series step: reads cumulative and delta rows alike
@@ -346,8 +351,12 @@ FROM (
       AND TimeUnix > now() - INTERVAL 24 HOUR
     WINDOW w AS (PARTITION BY ResourceAttributes, Attributes, StartTimeUnix ORDER BY TimeUnix)
 )
-GROUP BY ns, op HAVING cost_usd > 0 ORDER BY cost_usd DESC
+GROUP BY op HAVING cost_usd > 0 ORDER BY cost_usd DESC
 ```
+
+The spend metrics carry no namespace. Spend per tenant is `cost.summary`, which reads
+`loom.agent_cost_rollup_daily`
+([cost and usage](../docs/features/observability/cost-and-usage.md#costsummary)).
 
 Swap `loom.cost.usd` for `loom.tokens` and group by `Attributes['kind']`
 (`embed` / `llm_input` / `llm_output`). `loom.agent_events.upstream_cost_usd`
@@ -416,42 +425,60 @@ reached:
 -- Total per series, NOT a windowed delta. loom.memory.writes is CUMULATIVE by
 -- default and re-exports the same value every minute, so a
 -- windowed delta is 0 for any series that did not change inside the window.
--- Combined with `HAVING > 0` that hides exactly the namespaces this panel exists
+-- Combined with `HAVING > 0` that hides exactly the outcomes this panel exists
 -- to surface: one blacklisted write 20 hours ago exports Value=1 forever,
 -- deltas to 0, and disappears — indistinguishable from no traffic. With delta
 -- rows (AggregationTemporality = 1) the total is the sum of the increments.
-SELECT Attributes['outcome']        AS outcome,
-       Attributes['loom.namespace'] AS ns,
-       if(any(AggregationTemporality) = 1, sum(Value), max(Value)) AS writes_total
-FROM default.otel_metrics_sum
-WHERE MetricName = 'loom.memory.writes'
-  AND TimeUnix > now() - INTERVAL 24 HOUR
-GROUP BY outcome, ns
+SELECT outcome, sum(total) AS writes_total
+FROM (
+    SELECT Attributes['outcome'] AS outcome,
+           if(any(AggregationTemporality) = 1, sum(Value), max(Value)) AS total
+    FROM default.otel_metrics_sum
+    WHERE MetricName = 'loom.memory.writes'
+      AND TimeUnix > now() - INTERVAL 24 HOUR
+    GROUP BY outcome, ResourceAttributes['service.instance.id']
+)
+GROUP BY outcome
 ORDER BY writes_total DESC
 ```
 
-`writes_total` counts from the exporting process's start, so it resets on
-redeploy — read it as "what has this namespace done since the last restart",
+`writes_total` counts from each exporting process's start, so it resets on
+redeploy — read it as "what the deployment has done since the last restart",
 and use a time-series tile if you need rate. For a windowed count prefer the
 `increase` aggregation in a builder tile, which is reset-aware, over hand-rolled
 `max - min`.
 
-Outcome is a five-value enum set in `memory/app/handlers._count_write`:
+The metric carries no namespace. One namespace's writes are its `memory.set` rows in
+`loom.agent_events`, a refusal by its error code (`PINNED_CONFLICT`, `BLACKLISTED`,
+`CHAR_LIMIT_EXCEEDED`, `PRECONDITION_FAILED`):
 
-| Outcome               | Means                                                                                                                                                                                        |
-| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `created`             | first write to this `memory_key` — genuinely new knowledge                                                                                                                                   |
-| `updated`             | a new version of a key that already existed                                                                                                                                                  |
-| `merged`              | canonical-form match — caller restated something Loom already knew, **no row inserted**                                                                                                      |
-| `duplicate`           | very-high similarity but canonical mismatch; inserted with `status='duplicate'`                                                                                                              |
-| `conflicted`          | close-but-different peers; inserted and both sides flagged                                                                                                                                   |
-| `rejected`            | a pinned peer blocked the write (409 PINNED_CONFLICT)                                                                                                                                        |
-| `blacklisted`         | value matched a blacklist pattern (422 BLACKLISTED)                                                                                                                                          |
-| `too_large`           | value exceeded `char_limit` (422 CHAR_LIMIT_EXCEEDED)                                                                                                                                        |
-| `precondition_failed` | `if_match_sha256` did not match the live row (409)                                                                                                                                           |
-| `error`               | any other `HTTPException` — a CH outage or a namespace-config bug, deliberately NOT labelled `rejected` so an infrastructure failure is not read as a policy refusal                         |
-| `unchanged`           | bulk/extract path only: a byte-identical restatement skipped by the re-ingest gate. Distinct from `merged`, which is a canonical-form conflict merge on the point path                       |
-| `unknown`             | bulk/extract path only: the existing-key lookup failed (fail-open), so created-vs-updated is not knowable. Non-zero here means the panel below is under-reporting, not that nothing happened |
+```sql
+SELECT if(success, 'ok', error_code) AS outcome, count() AS writes
+FROM loom.agent_events
+WHERE org = 'my-org' AND namespace = 'my-namespace'
+  AND operation = 'memory.set' AND ts > now() - INTERVAL 24 HOUR
+GROUP BY outcome
+ORDER BY writes DESC
+```
+
+The row outcomes of the batch write path (`memory.bulk_set`, `memory.set_from_messages`,
+`memory.import`) are counted only deployment-wide.
+
+Outcome is an eleven-value enum set in `memory/app/set_commit.count_write`:
+
+| Outcome               | Means                                                                                                                                                                  |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `created`             | first write to this `memory_key` — genuinely new knowledge                                                                                                             |
+| `updated`             | a new version of a key that already existed                                                                                                                            |
+| `merged`              | canonical-form match — caller restated something Loom already knew, **no row inserted**                                                                                |
+| `duplicate`           | very-high similarity but canonical mismatch; inserted with `status='duplicate'`                                                                                        |
+| `conflicted`          | close-but-different peers; inserted and both sides flagged                                                                                                             |
+| `rejected`            | a pinned peer blocked the write (409 PINNED_CONFLICT)                                                                                                                  |
+| `blacklisted`         | value matched a blacklist pattern (422 BLACKLISTED)                                                                                                                    |
+| `too_large`           | value exceeded `char_limit` (422 CHAR_LIMIT_EXCEEDED)                                                                                                                  |
+| `precondition_failed` | `if_match_sha256` did not match the live row (409)                                                                                                                     |
+| `error`               | any other `HTTPException` — a CH outage or a namespace-config bug, deliberately NOT labelled `rejected` so an infrastructure failure is not read as a policy refusal   |
+| `unchanged`           | bulk/extract path only: a byte-identical restatement skipped by the re-ingest gate. Distinct from `merged`, which is a canonical-form conflict merge on the point path |
 
 The four refusal outcomes are mapped once at the handler boundary from the
 `code` in the raised `HTTPException` (`_WRITE_OUTCOME_BY_ERROR_CODE`), not
@@ -510,36 +537,40 @@ SELECT
     count() / 60 AS rps
 FROM default.otel_traces
 WHERE Timestamp > now() - INTERVAL 1 HOUR
-  AND mapContains(SpanAttributes, 'loom.operation')
+  AND SpanAttributes['loom.call.root'] = 'true'
 GROUP BY time, op
 ORDER BY time ASC
 ```
 
-Time-series chart, group by `op`. Exact — one parent span per request.
+Time-series chart, group by `op`. Counts exported call attempts, including
+each MCP tool call in a batch. Sampling and export filters can reduce coverage.
 
 <details>
-<summary>Counter-based alternative (needs cumulative deltas)</summary>
+<summary>Counter-based alternative</summary>
 
 ```sql
-SELECT
-    time,
-    op,
-    greatest(cum - lagInFrame(cum, 1) OVER (PARTITION BY op ORDER BY time), 0) / 60 AS rps
+SELECT toStartOfMinute(TimeUnix) AS time,
+       Attributes['loom.operation'] AS op,
+       sum(d) / 60 AS rps
 FROM (
-    SELECT
-        toStartOfMinute(TimeUnix) AS time,
-        Attributes['loom.operation'] AS op,
-        max(Value) AS cum
+    -- per-series step: reads cumulative and delta rows alike
+    SELECT TimeUnix, Attributes,
+           if(AggregationTemporality = 1, Value,
+              if(Value < lagInFrame(Value, 1, Value) OVER w, Value,
+                 Value - lagInFrame(Value, 1, Value) OVER w)) AS d
     FROM default.otel_metrics_sum
     WHERE MetricName = 'loom.requests'
       AND TimeUnix > now() - INTERVAL 1 HOUR
-    GROUP BY time, op
+    WINDOW w AS (PARTITION BY ResourceAttributes, Attributes, StartTimeUnix ORDER BY TimeUnix)
 )
+GROUP BY time, op
 ORDER BY time ASC
 ```
 
-`greatest(…, 0)` discards the negative delta produced when the counter
-resets on process restart.
+Each series (a process, transport, status class and `loom.over_budget` value) is
+stepped on its own before the sum, as in the calls and errors query above. A cumulative
+series' first export in the range is its baseline, a restarted process's included, so a
+restart loses the calls made before the new process's first export.
 </details>
 
 ---
@@ -555,14 +586,17 @@ SELECT
     quantile(0.99)(Duration / 1e6) AS p99_ms
 FROM default.otel_traces
 WHERE Timestamp > now() - INTERVAL 1 HOUR
-  AND mapContains(SpanAttributes, 'loom.operation')
+  AND SpanAttributes['loom.call.root'] = 'true'
 GROUP BY time, op
 ORDER BY time ASC
 ```
 
-True percentiles over per-request durations. For a mean from the
-histogram instead, delta `Sum` and `Count` across buckets — do not
-`quantile()` them.
+Percentiles over call durations: the call's gates, its handler and the
+rows written after it. The request span (`SpanKind = 'Server'` with
+`SpanAttributes['loom.call.enclosing'] = 'true'`; MCP batch entries
+carry the attribute too) adds response serialization and tail writes,
+the latency a client sees. For a mean from the histogram instead, delta
+`Sum` and `Count` across buckets — do not `quantile()` them.
 
 ---
 
@@ -575,14 +609,17 @@ SELECT
     countIf(StatusCode = 'Error') / count() AS error_rate
 FROM default.otel_traces
 WHERE Timestamp > now() - INTERVAL 1 HOUR
-  AND mapContains(SpanAttributes, 'loom.operation')
+  AND SpanAttributes['loom.call.root'] = 'true'
 GROUP BY time, op
 ORDER BY time ASC
 ```
 
+Errors and timeouts only. Refusals, including capacity refusals such as
+`OVERLOADED`, are counted by `SpanAttributes['loom.call.outcome']`.
+
 ---
 
-### 4. Slowest requests (last hour)
+### 4. Slowest calls (last hour)
 
 ```sql
 SELECT
@@ -593,14 +630,14 @@ SELECT
     TraceId
 FROM default.otel_traces
 WHERE Timestamp > now() - INTERVAL 1 HOUR
-  AND mapContains(SpanAttributes, 'loom.operation')
+  AND SpanAttributes['loom.call.root'] = 'true'
 ORDER BY Duration DESC
 LIMIT 20
 ```
 
-Table panel. Click TraceId → drills into the trace waterfall (the child
-spans excluded above are exactly what the waterfall shows: `embed.compute`,
-`ch.insert.memory`, `ch.insert.memory_embeddings`, …).
+Table panel, by call duration. Click TraceId → drills into the trace
+waterfall (the child spans excluded above are exactly what the waterfall
+shows: `embed.compute`, `ch.insert.memory`, `ch.insert.memory_embeddings`, …).
 
 ---
 
@@ -614,8 +651,8 @@ SELECT
     avg(Duration) / 1e6 AS avg_ms
 FROM default.otel_traces
 WHERE Timestamp > now() - INTERVAL 1 HOUR
-  AND mapContains(SpanAttributes, 'loom.operation')
-  AND SpanAttributes['loom.namespace'] != ''
+  AND SpanAttributes['loom.call.root'] = 'true'
+  AND SpanAttributes['loom.namespace'] NOT IN ('', '-')
 GROUP BY namespace, op
 ORDER BY calls DESC
 LIMIT 50
@@ -666,13 +703,17 @@ vs clickstack.delete_user) is the long-tail of the cascade.
 
 ### 8. Saved searches (HyperDX → Search → save query)
 
-| Name               | Query bar                                                             |
-| ------------------ | --------------------------------------------------------------------- |
-| Loom errors        | `SeverityText:ERROR service.name:loom`                                |
-| Request spans only | `SpanAttributes['loom.operation']:*`                                  |
-| One tenant         | `SpanAttributes['loom.namespace']:eng-tooling`                        |
-| One user           | `enduser.id:<your-user-id>`                                           |
-| Slow knowledge.add | `SpanAttributes['loom.operation']:knowledge.add Duration:>1000000000` |
+| Name               | Query bar                                                                                                   |
+| ------------------ | ----------------------------------------------------------------------------------------------------------- |
+| Loom errors        | `SeverityText:ERROR service.name:<service>`                                                                 |
+| Call spans only    | `SpanAttributes['loom.call.root']:true`                                                                     |
+| One tenant         | `SpanAttributes['loom.namespace']:eng-tooling`                                                              |
+| One user           | `enduser.id:<your-user-id>`                                                                                 |
+| Slow knowledge.add | `SpanAttributes['loom.call.root']:true SpanAttributes['loom.operation']:knowledge.add Duration:>1000000000` |
+
+`<service>` is the pods' `service.name`: `<fullname>.<namespace>` for a Helm release, or
+its `otelServiceName`, and `loom` outside the chart. With another name the search matches
+nothing whatever is logged.
 
 "Loom errors" is empty until something actually logs at ERROR — the
 handler is attached at INFO, so a healthy service shows only
@@ -720,23 +761,36 @@ provisioned, find its id with `clickstack_search_dashboards` by the spec's
 `name` and save over it. Do not edit tiles in the UI
 without changing the JSON — the JSON is what the next person will rebuild from.
 
+The code-tier tiles count entries, never which entry, and each computes its
+PrometheusRule's condition at the chart's default floors, so its alert compares one value
+with a fixed threshold. A board saved from an earlier spec may carry the alerts "code
+index stale", "compiler tier stale", "code tier lag", "code tier failing" and "code index
+content drift" on tiles that no longer read data; delete them by name before saving the
+new ones, since a saved alert outlives its tile.
+
 What the tiles answer, in the order they sit on the board:
 
-| Tile                                                                | Question it answers                                                                           | Signal                                                                                                                                                                   |
-| ------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Fast-tier index age, compiler-tier age (C++, Python), PR-cursor age | Is the index current, per namespace?                                                          | `loom.code.index_age_seconds`, `loom.code.scip_age_seconds`, `loom.code.scip_py_age_seconds`, `loom.code.pr_cursor_age_seconds` gauges, attribute `loom.namespace`       |
-| Tier lag (s), by namespace and tier                                 | Has every tier reached new merges, and since when not?                                        | `loom.code.tier_lag_seconds{tier}`: age of the oldest commit the tier has not reached; alert "code tier lag" at 1800 s                                                   |
-| Files the indexer could not process                                 | Is anything being dropped at ingest?                                                          | `loom.code.files_errored` gauge; the same number `code.coverage` and the dashboard's Health page show                                                                    |
-| Code ops per 5 min; p50/p95/p99 per op                              | Who is calling what, and is each op inside its `budget_p99_ms`?                               | root spans with `loom.operation LIKE 'code.%'`                                                                                                                           |
-| Where code.callers spends its time                                  | Which leg is slow: resolve, dispatch, edge walk?                                              | child spans `code.<op>.<leg>`                                                                                                                                            |
-| Failed code requests                                                | 4xx/5xx by op and status                                                                      | `http.status_code` on root spans (and `loom.requests{success=false}` once the HTTP transport records failures)                                                           |
-| Share of answers served from a stale index                          | How often did an agent get an answer more than `LOOM_CODE_STALE_AFTER_COMMITS` behind master? | `loom.code.stale` span attribute                                                                                                                                         |
-| Abstain / ambiguous rate by op                                      | Is the index refusing more than usual?                                                        | `loom.code_search_trace`, benches filtered out by `consumer`                                                                                                             |
-| code.search top cosine similarity                                   | The flagship retrieval-quality line, code edition                                             | `loom.search.top_similarity{loom.operation='code.search'}` — populated from the response-level `top_similarity` because code hits carry RRF scores, not cosine distances |
-| Worker passes by outcome; consecutive failures                      | Are the code workers running and succeeding?                                                  | `loom.worker.passes{worker,outcome}`, `loom.worker.consecutive_failures{worker}` (metric attributes are unprefixed; spans carry `loom.worker`)                           |
-| Token shunt hits, passes, tokens saved                              | Is the Claude Code plugin's shunt actually saving tokens in production?                       | `loom.code_search_outcome` actions `shunt_hit` / `shunt_pass`, column `tokens_saved`                                                                                     |
-| Feedback loop: outcomes per traced answer                           | Is anyone closing the loop?                                                                   | `code_search_trace ⋈ code_search_outcome` on `trace_run_id`, by consumer                                                                                                 |
-| Code-plane LLM spend by stage                                       | What do describe, summary, answer, expand and rerank cost?                                    | `gen_ai.usage.cost` on `llm.code_*` generation spans                                                                                                                     |
+| Tile                                                     | Question it answers                                                                           | Signal                                                                                                                                                                       |
+| -------------------------------------------------------- | --------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Entries behind, by tier                                  | Is a tier falling behind the branches it follows on many entries?                             | `loom.code.tiers_behind` over `loom.code.tiers_measured`, past the entry and org floors; alert "code tiers behind" (`LoomCodeTiersBehind`)                                   |
+| Entries with no known lag, by tier                       | Can the behind tile see every entry?                                                          | `loom.code.tiers_unmeasured` over `loom.code.tier_entries`; alert "code tier lags unmeasured" (`LoomCodeTierLagsUnmeasured`)                                                 |
+| Failing entries, operator-side or shared causes, by tier | Are many entries failing a tier for a cause the operator owns or may own?                     | `loom.code.tiers_failing{owner=~"operator\|shared"}` over `loom.code.tier_entries`; alert "code tiers failing" (`LoomCodeTiersFailing`)                                      |
+| Failing entries by tier, owner and kind                  | Which kind fails, and across how many orgs?                                                   | `loom.code.tiers_failing` by `owner` and `kind`, beside `loom.code.tiers_failing_orgs` over `loom.code.tier_orgs`; `code.repos` and `/v1/health` name each entry and its fix |
+| Entries with stale files                                 | Is content drift outpacing repair?                                                            | `loom.code.entries_with_stale_files` over ingest's `loom.code.tier_entries`; alert "code index content drift"                                                                |
+| Memory links behind                                      | Do memory links follow the index?                                                             | `loom.memory.code_link_repos_behind` beside `loom.memory.code_link_repos`                                                                                                    |
+| Code ops per 5 min; p50/p95/p99 per op                   | Who is calling what, and is each op inside its `budget_p99_ms`?                               | call roots (`loom.call.root=true`) with `loom.operation LIKE 'code.%'`                                                                                                       |
+| Where code.callers spends its time                       | Which leg is slow: resolve, dispatch, edge walk?                                              | child spans `code.<op>.<leg>`                                                                                                                                                |
+| Failed code calls                                        | Which code calls ended in an error, refusal, or timeout?                                      | `loom.call.outcome` on call roots (`loom.call.root=true`), grouped by operation and outcome                                                                                  |
+| Share of answers served from a stale index               | How often did an agent get an answer more than `LOOM_CODE_STALE_AFTER_COMMITS` behind master? | `loom.code.stale` span attribute                                                                                                                                             |
+| Abstain / ambiguous rate by op                           | Is the index refusing more than usual?                                                        | `loom.code_search_trace`, benches filtered out by `consumer`                                                                                                                 |
+| code.search top cosine similarity                        | The flagship retrieval-quality line, code edition                                             | `loom.search.top_similarity{loom.operation='code.search'}` — populated from the response-level `top_similarity` because code hits carry RRF scores, not cosine distances     |
+| Worker passes by outcome; consecutive failures           | Are the code workers running and succeeding?                                                  | `loom.worker.passes{worker,outcome}`, `loom.worker.consecutive_failures{worker}` (metric attributes are unprefixed; spans carry `loom.worker`)                               |
+| Token shunt hits, passes, tokens saved                   | Is the Claude Code plugin's shunt actually saving tokens in production?                       | `loom.code_search_outcome` actions `shunt_hit` / `shunt_pass`, column `tokens_saved`                                                                                         |
+| Code hook decisions per day, by client                   | What do code hooks decide about local reads and searches, per client?                         | `loom.code_hook_events` by `client` and `decision`, read with `FINAL`                                                                                                        |
+| Answered share of eligible calls per week, by client     | Of the calls the index could answer, how many did it answer in full?                          | `loom.code_hook_events`: `answered` over `answered` plus `no_full_answer`, by `client`                                                                                       |
+| Direct code calls with a session, by client              | Do the agents' own code calls name their session, so the adoption report can count them?      | `loom.code_search_trace` calls not from a hook or a worker: the share with a `session_id`, by `client`, benches filtered out by `consumer`                                   |
+| Feedback loop: outcomes per traced answer                | Is anyone closing the loop?                                                                   | `code_search_trace ⋈ code_search_outcome` on `trace_run_id`, by consumer                                                                                                     |
+| Code-plane LLM spend by stage                            | What do describe, summary, answer, expand and rerank cost?                                    | `gen_ai.usage.cost` on `llm.code_*` generation spans                                                                                                                         |
 
 Joining a Langfuse trace to its loom row: `code_search_trace.otel_trace_id`
 is the 32-hex OTel trace id, which Langfuse shows as the trace id, and

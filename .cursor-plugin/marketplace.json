@@ -2,13 +2,13 @@
   "name": "clickhouse-loom",
   "owner": { "name": "ClickHouse" },
   "metadata": {
-    "description": "ClickHouse Loom: shared long-term memory and code intelligence for AI coding agents, self-hosted."
+    "description": "ClickHouse Loom: memory for coding agents, linked to your code. Shared long-term memory and a code index, self-hosted."
   },
   "plugins": [
     {
       "name": "clickhouse-loom",
       "source": "./",
-      "description": "Shared long-term memory, document search and a code index for Cursor from a self-hosted Loom server, over MCP, with the loom and loom-code skills."
+      "description": "ClickHouse Loom: memory for coding agents, linked to your code. Shared long-term memory, document search and a code index for Cursor from a self-hosted server, over MCP, with the loom, loom-memory, loom-code and loom-status skills."
     }
   ]
 }

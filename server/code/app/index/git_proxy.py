@@ -9,21 +9,22 @@ identity what the job may reach and with which credential.
 `sandbox.run_job` calls `job_env` for a job that carries `NetworkGit`, on its
 plain-process branch only. The proxy's password is read from its file for that one job
 and lives in that one child's environment: it reaches no argv, no stored git config, no
-`auth_env` (which build harnesses copy) and no sandboxed job, and `redact` takes it out
-of what git says before anything is logged or recorded. A job that cannot go through
-the proxy is refused (`GitProxyRefused`): git never connects directly while the setting
-is set. A job the proxy itself refuses fails as git fails; `refused_by_proxy` names the
-proxy for the callers that show a fixed reason in place of git's words.
+`auth_env` (which build harnesses copy) and no sandboxed job, and `run_job` takes its
+spellings (`output_mask.spellings`) out of what git says before anything is logged or
+recorded. A job that cannot go through the proxy is refused (`GitProxyRefused`): git
+never connects directly while the setting is set. A job the proxy itself refuses fails
+as git fails; `refused_by_proxy` names the proxy for the callers that show a fixed
+reason in place of git's words.
 """
 
 from __future__ import annotations
 
 import asyncio
-import base64
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 from urllib.parse import quote, urlsplit
 
+from server.code.app.index import output_mask
 from server.code.domain.index import tier_health
 from server.code.domain.index.state import (
     GIT_PROXY_IDENTITY_REFUSAL,
@@ -87,14 +88,7 @@ async def job_env(
         add_git_config(out, "http.proxySSLCAInfo", settings.code_git_proxy_tls_ca_file)
     # ssh has no HTTP proxy: a submodule or redirect that names it would connect directly.
     add_git_config(out, "protocol.ssh.allow", "never")
-    return out, _secret_forms(identity, token)
-
-
-def redact(output: bytes, secrets: Sequence[bytes]) -> bytes:
-    """`output` with every spelling in `secrets` replaced."""
-    for secret in secrets:
-        output = output.replace(secret, REDACTED)
-    return output
+    return out, output_mask.spellings(token, user=identity)
 
 
 def refused_by_proxy(git_output: str) -> str:
@@ -130,23 +124,11 @@ def _proxy_url(identity: str, token: str) -> str:
     return f"{parts.scheme}://{quote(identity, safe='')}:{quote(token, safe='')}@{parts.netloc}"
 
 
-def _secret_forms(identity: str, token: str) -> tuple[bytes, ...]:
-    """The spellings of the password a git child could print: as its file holds it,
-    percent-encoded as in `http.proxy`, and inside the Basic pair of the
-    Proxy-Authorization header. Longest first, so no spelling is cut by a shorter one."""
-    if not token:
-        return ()
-    basic = base64.b64encode(f"{identity}:{token}".encode()).decode()
-    forms = {token, quote(token, safe=""), basic}
-    return tuple(sorted((form.encode() for form in forms), key=len, reverse=True))
-
-
 __all__ = [
     "REDACTED",
     "GitProxyRefused",
     "NetworkGit",
     "configured",
     "job_env",
-    "redact",
     "refused_by_proxy",
 ]

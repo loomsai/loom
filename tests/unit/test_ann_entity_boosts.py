@@ -191,3 +191,21 @@ async def test_no_query_entities_skips_clickhouse_entirely(monkeypatch) -> None:
     )
     assert out == {}
     assert ch.calls == []
+
+
+@pytest.mark.asyncio
+async def test_each_entity_reads_only_the_namespaces_given_for_it(monkeypatch) -> None:
+    """An entity one searched namespace hides is read in the others only; one hidden in
+    every namespace is not read. Fails when every entity reads every namespace."""
+    ch = _StubCH([])
+    _patch_client(monkeypatch, ch)
+    await _ann_entity_boosts(
+        org="o",
+        namespaces=["me", "team"],
+        agent="a",
+        user_id="u",
+        query_entities=["todo", "acme", "misc"],
+        embedder=_StubEmbedder(),
+        namespaces_of={"todo": ["team"], "misc": []},
+    )
+    assert sorted(p["namespaces"] for _, p in ch.calls) == [["me", "team"], ["team"]]

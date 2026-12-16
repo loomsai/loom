@@ -10,6 +10,7 @@ Two properties matter:
 from __future__ import annotations
 
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -101,8 +102,8 @@ async def test_expiry_requeries(patch_ch, monkeypatch) -> None:
     await nv.visibility_map("org", ["pub"])
     assert ch.calls == 1
     # Advance past the TTL without sleeping.
-    real = nv.time.monotonic
-    monkeypatch.setattr(nv.time, "monotonic", lambda: real() + nv._TTL_S + 1)
+    later = time.monotonic() + nv._TTL_S + 1
+    monkeypatch.setattr(time, "monotonic", lambda: later)
     await nv.visibility_map("org", ["pub"])
     assert ch.calls == 2
 
@@ -151,9 +152,24 @@ async def test_orgs_do_not_share_entries(patch_ch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_overflow_drops_cache_rather_than_growing(patch_ch, monkeypatch) -> None:
-    monkeypatch.setattr(nv, "_MAX_ENTRIES", 3)
+async def test_the_cache_stays_within_its_cap(patch_ch, monkeypatch) -> None:
+    monkeypatch.setattr(nv._cache, "_maxsize", 3)
     patch_ch(_FakeCH([{"namespace": f"n{i}", "visibility": "public"} for i in range(6)]))
     await nv.visibility_map("org", ["n0", "n1"])
     await nv.visibility_map("org", ["n2", "n3", "n4"])
     assert len(nv._cache) <= 3
+
+
+@pytest.mark.asyncio
+async def test_past_its_cap_a_recent_namespace_still_answers_from_memory(
+    patch_ch, monkeypatch
+) -> None:
+    monkeypatch.setattr(nv._cache, "_maxsize", 2)
+    ch = patch_ch(_FakeCH([{"namespace": f"n{i}", "visibility": "public"} for i in range(3)]))
+    for ns in ("n0", "n1", "n0", "n2"):
+        await nv.visibility_map("org", [ns])
+    calls = ch.calls
+    await nv.visibility_map("org", ["n0", "n2"])
+    assert ch.calls == calls
+    await nv.visibility_map("org", ["n1"])
+    assert ch.calls == calls + 1

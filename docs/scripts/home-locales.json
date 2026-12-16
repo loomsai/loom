@@ -1,0 +1,35 @@
+{
+  "en": {
+    "name": "English",
+    "href": "/",
+    "enterprise": "/enterprise",
+    "knowledgeFactory": "/knowledge-factory"
+  },
+  "ar": { "name": "العربية", "href": "/ar", "enterprise": "/ar/enterprise" },
+  "cs": { "name": "Čeština", "href": "/cs" },
+  "de": { "name": "Deutsch", "href": "/de", "enterprise": "/de/enterprise" },
+  "es": {
+    "name": "Español",
+    "href": "/es",
+    "enterprise": "/es/enterprise",
+    "knowledgeFactory": "/es/knowledge-factory"
+  },
+  "fr": { "name": "Français", "href": "/fr", "enterprise": "/fr/enterprise" },
+  "hi": { "name": "हिन्दी", "href": "/hi", "enterprise": "/hi/enterprise" },
+  "id": { "name": "Bahasa Indonesia", "href": "/id" },
+  "it": { "name": "Italiano", "href": "/it" },
+  "ja": { "name": "日本語", "href": "/ja", "enterprise": "/ja/enterprise" },
+  "ko": { "name": "한국어", "href": "/ko", "enterprise": "/ko/enterprise" },
+  "pl": { "name": "Polski", "href": "/pl" },
+  "pt-BR": { "name": "Português (Brasil)", "href": "/pt-BR", "enterprise": "/pt-BR/enterprise" },
+  "ru": { "name": "Русский", "href": "/ru" },
+  "tr": { "name": "Türkçe", "href": "/tr" },
+  "vi": { "name": "Tiếng Việt", "href": "/vi" },
+  "zh-CN": {
+    "name": "简体中文",
+    "href": "/zh-CN",
+    "enterprise": "/zh-CN/enterprise",
+    "knowledgeFactory": "/zh-CN/knowledge-factory"
+  },
+  "zh-Hant": { "name": "繁體中文", "href": "/zh-Hant", "enterprise": "/zh-Hant/enterprise" }
+}

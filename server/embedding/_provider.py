@@ -69,13 +69,20 @@ def count_tokens(text: str) -> int:
     return len(enc.encode(text)) if enc is not None else len(text) // 4 + 1
 
 
-def check_size(text: str, limit: int, model: str) -> None:
+def check_size(text: str, limit: int, model: str) -> int:
+    """Refuses `text` past `limit` tokens by `count_tokens`; returns the tokens the request
+    budget counts for it: tiktoken's count, else its UTF-8 bytes.
+
+    Without tiktoken the bytes are an upper bound on the cl100k count, because a byte-level
+    BPE token holds at least one byte, where the len/4 estimate counts Chinese, Japanese or
+    Korean text at about a quarter of its tokens."""
     n = count_tokens(text)
     if n > limit:
         raise EmbedderInputTooLarge(
             f"input is {n} tokens; {model} max is {limit}. "
             "Chunk the text or use a model with a larger context window."
         )
+    return n if _encoder() is not None else len(text.encode())
 
 
 def split_cached(
@@ -84,7 +91,7 @@ def split_cached(
     """`(results, misses, hit_texts)` for a batch: `results[i]` is filled from
     the process cache where it can be, `misses` are the `(index, text)` pairs
     left for the provider."""
-    from server.embedding._cache import _cache, batch_key
+    from server.embedding._cache import batch_key, lookup
     from server.observability.genai import request_org
 
     results: list[list[float] | None] = [None] * len(texts)
@@ -94,7 +101,7 @@ def split_cached(
     if not org:  # no org to scope by: nothing is shared
         return results, list(enumerate(texts)), hits
     for i, t in enumerate(texts):
-        cached = _cache.get(batch_key(model, t, org))
+        cached = lookup(batch_key(model, t, org))
         if cached is None:
             misses.append((i, t))
         else:
@@ -107,12 +114,12 @@ def store(
     model: str, results: list[list[float] | None], index: int, text: str, vec: list[float]
 ) -> None:
     """Put one validated provider vector in its batch slot and the process cache."""
-    from server.embedding._cache import _cache, batch_key
+    from server.embedding._cache import batch_key, keep
     from server.observability.genai import request_org
 
     results[index] = vec
     if org := request_org():
-        _cache.put(batch_key(model, text, org), vec)
+        keep(batch_key(model, text, org), vec)
 
 
 def filled(results: list[list[float] | None]) -> list[list[float]]:

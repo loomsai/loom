@@ -1,0 +1,81 @@
+# Supervised background workers and what the lease holder's integrity census finds. A
+# failure streak counts passes, not minutes, so an hourly worker fires on its third failed
+# pass as a frequent one does.
+groups:
+  - name: loom-workers
+    rules:
+      - alert: LoomWorkerFailing
+        expr: max by (worker) (loom_worker_consecutive_failures_ratio{job="__JOB__"}) >= 3
+        labels:
+          severity: warning
+          job: __JOB__
+        annotations:
+          summary: "The {{ $labels.worker }} worker failed three passes in a row"
+          description: "The supervisor logs '{{ $labels.worker }}: DEGRADED' at this streak. /v1/admin/workers.status names its last pass, the process that ran it and its error."
+          runbook_url: __RUNBOOK_URL__#loomworkerfailing
+      # A frequent worker failing on and off, whose streak keeps resetting.
+      - alert: LoomWorkerFailingOften
+        expr: |
+          (
+            sum by (worker) (increase(loom_worker_passes_total{job="__JOB__",outcome="failure"}[30m])) >= 5
+            and
+            sum by (worker) (increase(loom_worker_passes_total{job="__JOB__",outcome="failure"}[30m]))
+              > 0.5 * sum by (worker) (increase(loom_worker_passes_total{job="__JOB__"}[30m]))
+          )
+          unless on (worker)
+          max by (worker) (loom_worker_consecutive_failures_ratio{job="__JOB__"}) >= 3
+        labels:
+          severity: warning
+          job: __JOB__
+        annotations:
+          summary: "The {{ $labels.worker }} worker failed more than half its passes in 30 minutes"
+          description: "At least 5 failed passes in 30 minutes, without three in a row. /v1/admin/workers.status and the worker's log lines name the errors."
+          runbook_url: __RUNBOOK_URL__#loomworkerfailingoften
+      # Every process reports the lag from the verifier's durable progress row, so the
+      # series grows when the process running the verifier wedges or none runs it.
+      - alert: LoomAuditVerifyBehind
+        expr: max(loom_audit_verify_lag_seconds{job="__JOB__"}) > 14400
+        for: 30m
+        labels:
+          severity: warning
+          job: __JOB__
+        annotations:
+          summary: "Audit rows older than four hours are not verified yet"
+          description: "The audit verifier has not verified the audit windows of the last {{ $value | humanizeDuration }}."
+          runbook_url: __RUNBOOK_URL__#loomauditverifybehind
+      # The census walks every org on the workers-lease holder, and each gauge here holds
+      # what it found until a repair clears it. Five gauges stay out. graph_facts_unlinked
+      # counts what the last relink pass fixed. divergent_entities counts search documents
+      # an entity write could not see yet, which the entity extractor's heal copies every
+      # entity_heal_interval_seconds. tombstone_status_drift, active_past_valid_to and
+      # orphan_graph_namespaces read above 0 on ordinary data with no repair: an expired
+      # memory's tombstone keeps its status, nothing retires a row past its valid_to, and
+      # deletes keep entity edges, so a namespace whose memories and documents are all gone
+      # counts as an orphan graph.
+      - alert: LoomIntegrityInvariantBroken
+        expr: |
+          max(loom_integrity_orphan_vectors_ratio{job="__JOB__"}) > 0
+          or max(loom_integrity_live_ns_unregistered_ratio{job="__JOB__"}) > 0
+          or max(loom_integrity_live_rows_unregistered_ratio{job="__JOB__"}) > 0
+          or max(loom_integrity_dim0_with_vector_ratio{job="__JOB__"}) > 0
+          or max(loom_integrity_high_with_embedding_ratio{job="__JOB__"}) > 0
+        labels:
+          severity: warning
+          job: __JOB__
+        annotations:
+          summary: "The integrity census found stored data that breaks an invariant"
+          description: "One of the integrity gauges that read 0 on sound data is above 0: a defect that already happened and will not drain. The gauge's row in the integrity table names its repair."
+          runbook_url: __RUNBOOK_URL__#loomintegrityinvariantbroken
+      # The oldest follow time of the active Slack sources: a daily walk or a recent reply
+      # round that has not finished in 26 hours, past the bound a source keeps while every
+      # pass turns it.
+      - alert: LoomSlackFollowBehind
+        expr: max(loom_knowledge_slack_follow_lag_seconds{job="__JOB__"}) > 93600
+        for: 1h
+        labels:
+          severity: warning
+          job: __JOB__
+        annotations:
+          summary: "A Slack source has not followed Slack's deletions and edits for more than 26 hours"
+          description: "knowledge.source.list names it: slack_changes_reflected_at or slack_reply_edits_reflected_at in its sync block is older than 26 hours. Its turns may be rate limited, failing, or larger than their share of the pass (raise knowledge_source_sync_max_pass_seconds). The deployment may hold more Slack sources than one pass turns: about 5 typical sources per Slack app token and 80 in all at the defaults; split a token's sources over more Slack apps, or raise knowledge_source_sync_max_pass_seconds (each 600 s adds about 5 sources per token). Its daily walk lists every message since each channel was added and grows with the source's age: lower knowledge_source_sync_full_interval_seconds so walks start sooner (every source then lists in full more often)."
+          runbook_url: __RUNBOOK_URL__#loomslackfollowbehind

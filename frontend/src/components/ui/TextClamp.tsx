@@ -1,6 +1,7 @@
-import { useLayoutEffect, useState, type CSSProperties } from "react";
+import { useState, type CSSProperties } from "react";
 import { Button } from "@clickhouse/click-ui/Button";
 import { TipTarget } from "./TipTarget";
+import { useClamped } from "./useClamped";
 
 /**
  * TextClamp — n lines of text with the full text always reachable. A silent ellipsis on
@@ -38,26 +39,6 @@ function clampStyle(lines: number): CSSProperties {
     overflow: "hidden",
     overflowWrap: "anywhere",
   };
-}
-
-/**
- * Whether `el`'s text overflows its box, measured and re-measured as the box resizes or
- * `content` changes. Pass the element through a state ref (`ref={setEl}`), so a remount
- * (a tooltip wrapped round it) measures the new element. With `null` it keeps the last
- * answer.
- */
-export function useClamped(el: HTMLElement | null, content: string): boolean {
-  const [clamped, setClamped] = useState(false);
-  useLayoutEffect(() => {
-    if (!el) return;
-    const measure = () => setClamped(el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1);
-    measure();
-    if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(measure);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [el, content]);
-  return clamped;
 }
 
 export function TextClamp({ text, lines = 1, max, reach, mono = false, className = "" }: TextClampProps) {

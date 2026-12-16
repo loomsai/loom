@@ -14,6 +14,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from server.knowledge.domain import hidden_text
 from server.knowledge.domain.extract import Artifact
 
 # Consecutive bare numeric tokens at which a run is a diagram's cell values, not text.
@@ -136,21 +137,24 @@ def _fence(text: str, lang: str) -> str:
     return f"{ticks}{lang}\n{text}\n{ticks}"
 
 
-def artifact_markdown(artifact: Artifact) -> str:
+def artifact_markdown(artifact: Artifact) -> hidden_text.Rendered:
     """An extraction artifact's blocks as Markdown: a heading at its depth, code and
-    SQL fenced, every other block as its text."""
+    SQL fenced, every other block as its text; with the spans of the blocks the
+    original hid (`hidden_text.join_parts`)."""
     parts = []
     for block in artifact.blocks:
         text = block.text.strip("\n")
         if not text.strip():
             continue
         if block.type == "heading":
-            parts.append("#" * min(6, max(1, block.depth)) + " " + text.strip())
+            text = "#" * min(6, max(1, block.depth)) + " " + text.strip()
         elif block.type in _FENCED:
-            parts.append(_fence(text, _FENCED[block.type]))
+            text = _fence(text, _FENCED[block.type])
         else:
-            parts.append(text.strip())
-    return "\n\n".join(parts)
+            text = text.strip()
+        mark = hidden_text.block_mark(artifact.format, block.attrs, block.locator)
+        parts.append(hidden_text.Part(text, *(mark or ("", "")), key=block.id))
+    return hidden_text.join_parts(parts)
 
 
 _HEADINGS = {"heading_1": 1, "heading_2": 2, "heading_3": 3, "heading_4": 4}

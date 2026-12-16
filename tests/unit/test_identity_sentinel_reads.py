@@ -18,8 +18,15 @@ from server.knowledge.store import conversations as conversation_repo
 from server.memory.api.models_temporal import MemoryDigestsInput
 from server.tasks.api.models_run import RunGradeInput, RunListInput
 from server.tasks.store import runs as runs_store
+from tests.unit.session_reach_fakes import no_directory_rows
 
 _ID = {"org": "o", "namespace": "ns"}
+
+
+@pytest.fixture(autouse=True)
+def _no_namespace_directory(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Session reach reads the namespace directory; these tests have none."""
+    monkeypatch.setattr(conversation_repo, "session_reach_rows", no_directory_rows)
 
 
 @pytest.mark.parametrize(
@@ -53,51 +60,38 @@ async def test_conversation_list_reads_run_sentinel_as_no_run_filter(monkeypatch
     assert seen == {"run_id": None}
 
 
+async def _captured_search(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    from server.knowledge.app import session_search
+
+    seen: list[Any] = []
+
+    async def search(q: Any) -> Any:
+        seen.append(q)
+        return session_search.SessionPage(hits=[])
+
+    monkeypatch.setattr(session_search, "search", search)
+    return seen
+
+
 async def test_conversation_search_reads_the_sentinels_as_unset(monkeypatch):
-    seen: dict[str, Any] = {}
-
-    class _NoEmbedder:
-        model_name = "m"
-
-        async def embed(self, _text: str) -> list[float]:
-            raise RuntimeError("no embedder")
-
-    async def search_substring(*_a: Any, run_id: Any = None, user_id: Any = None, **_k: Any):
-        seen.update(run_id=run_id, user_id=user_id)
-        return []
-
-    monkeypatch.setattr(conv, "get_embedder", lambda: _NoEmbedder())
-    monkeypatch.setattr(conversation_repo, "search_substring", search_substring)
+    seen = await _captured_search(monkeypatch)
     await conv.handle_conversation_search(
         ConversationSearchInput(**_ID, agent="w", query="q", run_id="-", user_id="-")
     )
-    assert seen == {"run_id": None, "user_id": None}
+    assert (seen[0].run_id, seen[0].user_id) == (None, None)
 
 
 async def test_saved_message_search_keeps_its_owner_exact(monkeypatch):
     """The saved-message search shares the search path, but its user_id is the owner."""
     from server.knowledge.api.models_conversations import ConversationSearchSavedMessagesInput
 
-    seen: dict[str, Any] = {}
-
-    class _NoEmbedder:
-        model_name = "m"
-
-        async def embed(self, _text: str) -> list[float]:
-            raise RuntimeError("no embedder")
-
-    async def search_substring(*_a: Any, user_id: Any = None, **_k: Any):
-        seen["user_id"] = user_id
-        return []
-
-    monkeypatch.setattr(conv, "get_embedder", lambda: _NoEmbedder())
-    monkeypatch.setattr(conversation_repo, "search_substring", search_substring)
+    seen = await _captured_search(monkeypatch)
     await conv.handle_conversation_search_saved_messages(
         ConversationSearchSavedMessagesInput(
             **_ID, agent="w", query="q", user_id="-", search_mode="semantic"
         )
     )
-    assert seen == {"user_id": "-"}
+    assert seen[0].user_id == "-"
 
 
 @pytest.mark.parametrize(("sent", "stored"), [("-", "run-7"), (None, "run-7"), ("", "-")])

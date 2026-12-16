@@ -17,6 +17,7 @@ import pytest
 import server.code.app.backport as h
 import server.tracker.app.binding as binding
 from server.code.api.models_history import CodeBackportGapInput
+from server.observability import degradations
 from server.settings import settings
 from server.tracker.domain import backport as bp
 from server.tracker.domain import patch_presence as pp
@@ -635,6 +636,7 @@ async def test_exact_deadline_and_error_are_symbol_only_never_a_verdict(wired, m
     monkeypatch.setattr(settings, "code_backport_patch_budget_ms", 50)
     repo = _Broken(CHUNKS, slow="code-clickhouse-26-8")
     wired(_Source(sections=[DIFF_SRC]), repo)
+    degradations.begin()
     out = await h.handle_code_backport_gap(
         CodeBackportGapInput(
             org=ORG,
@@ -649,6 +651,11 @@ async def test_exact_deadline_and_error_are_symbol_only_never_a_verdict(wired, m
     assert by["26.8"]["presence"]["patch"]["reason"] == "deadline"
     assert by["26.2"]["presence"]["patch"]["reason"] == "error:RuntimeError"
     assert (by["26.6"]["verdict"], by["26.6"]["epistemic"]) == ("gap", "exact")
+    # the stage's wall is a fixed setting, so a cut is a slow read and is named
+    assert {
+        "code_index: patch_presence_unread (RuntimeError)",
+        "code_index: patch_presence_timed_out",
+    } <= set(degradations.current())
 
 
 @pytest.mark.asyncio

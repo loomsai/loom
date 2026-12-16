@@ -86,6 +86,16 @@ def test_sections_distinct_in_read_order_documents_only_capped_at_five() -> None
     ], "one read, both tiers' ids, reads edges only"
 
 
+def test_a_joined_row_reads_the_sections_citing_its_parser_id() -> None:
+    """A `path:line` answers a definition both tiers hold as one compiler row with the
+    parser id in `tier_ids`; a document's `reads` edge can point at the parser id."""
+    repo = _Repo([_edge("docs.design::Design::Commit path", "a", "docs/design.md", 40)])
+    joined = [{"symbol_id": "a2", "qualified_name": "DB::Foo::bar", "tier_ids": ["a2", "a"]}]
+    out = asyncio.run(documented_in_for(repo, "o", "n", joined))
+    assert [d["section"] for d in out] == ["docs.design::Design::Commit path"]
+    assert repo.calls[0]["ids"] == ["a2", "a"]
+
+
 def test_no_rows_no_read_and_the_field_defaults_empty() -> None:
     repo = _Repo([])
     assert asyncio.run(documented_in_for(repo, "o", "n", [])) == [] and repo.calls == []

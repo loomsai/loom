@@ -1,0 +1,63 @@
+---
+import { activityPoints, type ChartGrain } from "../lib/adoption-chart-series.mjs";
+import AdoptionMetricPair from "./AdoptionMetricPair.astro";
+
+interface Props {
+  rows: {
+    period: string;
+    operations: number;
+    active: number | null;
+    days_reported: number;
+    complete_days_reported?: number;
+    current: boolean;
+    active_accounts?: number | null;
+    accounts_days_reported?: number;
+  }[];
+  grain: ChartGrain;
+  rangeStart?: string;
+  rangeEnd?: string;
+  view: "activity" | "accounts" | "requests";
+  firstAccountReport?: string;
+}
+
+const { rows, grain, rangeStart, rangeEnd, view, firstAccountReport } = Astro.props;
+const accountPoints = activityPoints(rows, "active_accounts", grain, "accounts_days_reported");
+---
+
+{view === "activity" && (
+  <AdoptionMetricPair
+    label="Active installations"
+    description="Distinct installations with a successful request."
+    rows={activityPoints(rows, "active", grain)}
+    {grain}
+    kind="gauge"
+    axisStart={rangeStart}
+    axisEnd={rangeEnd}
+  />
+)}
+{view === "requests" && (
+  <AdoptionMetricPair
+    label="Successful requests"
+    rows={activityPoints(rows, "operations", grain)}
+    {grain}
+    growthLabel="Cumulative requests"
+    growthFirst
+    axisStart={rangeStart}
+    axisEnd={rangeEnd}
+  />
+)}
+{view === "accounts" && (
+    <AdoptionMetricPair
+      label="Active users"
+      description={
+        "Authenticated users with successful requests, including service identities." +
+        (firstAccountReport ? ` The first reported count in this window was on ${firstAccountReport} UTC.` : "")
+      }
+      observedLabel={grain === "day" ? "Daily active users" : "Peak daily active users"}
+      rows={accountPoints}
+      {grain}
+      kind="gauge"
+      axisStart={rangeStart}
+      axisEnd={rangeEnd}
+    />
+  )}

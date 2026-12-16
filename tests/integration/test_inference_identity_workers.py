@@ -36,7 +36,9 @@ async def test_an_older_worker_reclaims_a_hold_when_its_lease_ends(
         scope=WHOLE_NAMESPACE,
         ch=ch,
     )
-    claimed = await queue.claim_batch(limit=1, lease_seconds=60, org_filter=org, ch=ch)
+    claimed = await queue.claim_batch(
+        limit=1, lease_seconds=60, org_filter=org, ch=ch, exclude_orgs=()
+    )
     await queue.mark_held(claimed[0], reason="refused", seconds=60, ch=ch)
     old_selection = """
         SELECT queue_id FROM loom.memory_extraction_queue FINAL
@@ -59,7 +61,13 @@ async def test_an_older_worker_reclaims_a_hold_when_its_lease_ends(
     assert response.status_code == 200, response.text
     assert response.json()["pending"] == 1
     monkeypatch.setattr(queue, "_now", lambda: datetime.now(UTC) - timedelta(seconds=1))
-    await queue.mark_held(claimed[0], reason="refused", seconds=0, ch=ch)
+    current = await ch.query_one(
+        f"SELECT {', '.join(queue.COLUMNS)} FROM loom.memory_extraction_queue FINAL "
+        "WHERE org={org:String} AND queue_id={qid:String}",
+        params={"org": org, "qid": claimed[0]["queue_id"]},
+    )
+    assert current is not None
+    await queue.mark_held(current, reason="refused", seconds=0, ch=ch)
     assert len(await ch.query_all(old_selection, params={"org": org})) == 1
 
 
@@ -101,6 +109,6 @@ async def test_held_stubs_are_excluded_before_the_candidate_limit() -> None:
     )
     await ch.insert("loom.memory_embeddings", rows)
     found = await memory_repo.find_embedding_stubs(
-        batch_size=2, max_attempts=5, org_filter=org, ch=ch
+        batch_size=2, max_attempts=5, org_filter=org, ch=ch, exclude_orgs=frozenset()
     )
     assert [r["memory_key"] for r in found] == ["healthy"]

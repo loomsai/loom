@@ -12,6 +12,14 @@ import pytest
 from server.knowledge.workers import query_history as worker
 from server.workers import pass_context
 
+# The four keys a group carries beside its text: what the source's log recorded.
+_LISTS = {
+    "read_tables": ["d.t"],
+    "tables_capped": 0,
+    "read_columns": ["d.t.x"],
+    "columns_capped": 0,
+}
+
 
 @pytest.fixture
 def source(monkeypatch: pytest.MonkeyPatch) -> Any:
@@ -74,7 +82,13 @@ async def test_live_threshold_increase_invalidates_inflight_group(
     monkeypatch: pytest.MonkeyPatch,
     during_model: bool,
 ) -> None:
-    group = {"query_hash": 1, "template_hash": 2, "users": 3, "sql": "SELECT sum(x) FROM t"}
+    group = {
+        "query_hash": 1,
+        "template_hash": 2,
+        "users": 3,
+        "sql": "SELECT sum(x) FROM t",
+        **_LISTS,
+    }
 
     async def read(row: Any) -> Any:
         if not during_model:
@@ -110,7 +124,9 @@ async def test_gap_draft_invalidates_evidence_when_live_threshold_increases(
     monkeypatch.setattr(
         gap_drafts.repo, "gap_for_draft", AsyncMock(return_value={"head": "revenue", "samples": []})
     )
-    monkeypatch.setattr(gap_drafts.repo, "draft_queries", AsyncMock(return_value=["revenue"]))
+    monkeypatch.setattr(
+        gap_drafts.repo, "draft_queries", AsyncMock(return_value=[("revenue", 3, 0)])
+    )
 
     async def draft(*args: Any, **kwargs: Any) -> str:
         assert await kwargs["still_valid"]()
@@ -130,13 +146,55 @@ async def test_source_stops_at_the_configured_draft_limit(
 ) -> None:
     monkeypatch.setattr(worker.settings, "knowledge_query_history_max_drafts", 1)
     groups = [
-        {"query_hash": i, "template_hash": i, "users": 3, "sql": "SELECT x FROM t"} for i in [1, 2]
+        {"query_hash": i, "template_hash": i, "users": 3, "sql": "SELECT x FROM t", **_LISTS}
+        for i in [1, 2]
     ]
     monkeypatch.setattr(worker, "read_groups", AsyncMock(return_value=groups))
     model = AsyncMock(return_value="candidate")
     monkeypatch.setattr(worker, "draft", model)
     assert await worker._source(source, time.monotonic() + 30) == 1
     assert model.await_count == 1
+
+
+@pytest.mark.parametrize("capped", [(0, 0), (1, 0), (0, 1)])
+async def test_source_stores_the_log_lists_and_sends_the_model_only_the_sql(
+    source: Any, monkeypatch: pytest.MonkeyPatch, capped: tuple[int, int]
+) -> None:
+    sql = "SELECT sum(x) FROM t"
+    group = {
+        "query_hash": 1,
+        "template_hash": 2,
+        "users": 3,
+        "sql": sql,
+        # As the driver returns them: sequences and UInt8 flags.
+        "read_tables": ("d.t", "d.base"),
+        "tables_capped": capped[0],
+        "read_columns": ("d.t.x",),
+        "columns_capped": capped[1],
+    }
+    monkeypatch.setattr(worker, "read_groups", AsyncMock(return_value=[group]))
+    model = AsyncMock(return_value="candidate")
+    monkeypatch.setattr(worker, "draft", model)
+    assert await worker._source(source, time.monotonic() + 30) == 1
+    sent = model.await_args.kwargs
+    assert sent["evidence"] == {"sql": sql}
+    stored = sent["rests_on"]
+    assert list(stored.items()) == [
+        ("sql", sql),
+        ("lists_from", "query_log"),
+        ("tables_capped", bool(capped[0])),
+        ("columns_capped", bool(capped[1])),
+        ("tables", ["d.t", "d.base"]),
+        ("columns", ["d.t.x"]),
+    ]
+    assert [type(stored[key]) for key in ("tables_capped", "columns_capped")] == [bool, bool]
+    assert [type(stored[key]) for key in ("tables", "columns")] == [list, list]
+    log = (
+        "The SQL, tables and columns come from the source's query log, "
+        "for the latest run of this query."
+    )
+    cut = " A list is cut at its limit: the source read more than it names."
+    assert sent["note"] == log + (cut if any(capped) else "")
 
 
 async def test_pass_bounds_source_selection_and_starts_no_work_after_its_deadline(
@@ -147,7 +205,7 @@ async def test_pass_bounds_source_selection_and_starts_no_work_after_its_deadlin
     monkeypatch.setattr(worker.settings, "knowledge_query_history_max_sources", 2)
     monkeypatch.setattr(worker.settings, "knowledge_query_history_max_pass_seconds", 6.0)
 
-    async def loaded(*args: Any) -> Any:
+    async def loaded(*args: Any, **kwargs: Any) -> Any:
         clock["now"] = 104.0
         return [source]
 
@@ -172,3 +230,24 @@ def test_query_history_registry_uses_the_configured_cadence_and_deadline(
     assert spec.interval_seconds == 1234
     assert spec.max_pass_seconds == 90.0
     assert spec.pass_callable is worker.run_pass
+
+
+async def test_the_worker_never_selects_a_check_only_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when the worker's selection lacks the conjunct that leaves out a source
+    registered for schema checks only: such a source would be read for drafts and start
+    a model call nobody asked for."""
+    from tests.unit.ch_fake import RecordingCH
+
+    ch = RecordingCH(strict=False)
+    monkeypatch.setattr(worker.repo, "_default_client", lambda: ch)
+    await worker.repo.active_after(str(uuid.UUID(int=0)), 5, refused=())
+    [statement] = ch.calls
+    sql, params = statement.sql, statement.params
+    where = sql.split(" WHERE ", 1)[1]
+    assert where == (
+        "source_id > {after:UUID} AND tombstoned_at IS NULL AND query_log = 1 "
+        "ORDER BY source_id LIMIT {lim:UInt32}"
+    )
+    assert params == {"after": str(uuid.UUID(int=0)), "lim": 5}

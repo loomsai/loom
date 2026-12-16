@@ -18,6 +18,7 @@ import pytest
 import yaml
 
 from tests.unit import git_repo
+from tests.unit.tracked_files import tracked
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -124,6 +125,66 @@ def test_a_bump_moves_every_version_and_nothing_else(tmp_path: Path) -> None:
     for path in ("frontend/package-lock.json", "sdk/typescript/package-lock.json"):
         data = json.loads((root / path).read_text())
         assert data["version"] == data["packages"][""]["version"] == target
+
+
+def test_a_bump_to_a_longer_version_keeps_every_later_pin_whole(tmp_path: Path) -> None:
+    """A file's pins are rewritten from its end, so a version of another length never moves
+    a span still to be rewritten."""
+    root = _copy(tmp_path)
+    current = prepare.read(prepare.SERVER)
+    major, minor, patch = prepare.parse(current)
+    target = f"{major}.{minor}.1{patch}"  # above the current version, and one digit longer
+    chart = prepare.read(prepare.CHART)
+    prepare.bump(target, prepare.planned_chart(target, current, chart, root), root)
+    counts = []
+    for pin in [p for p in prepare.PINS if p.every]:
+        before = prepare._matches(pin, (ROOT / pin.path).read_text())
+        after = prepare._matches(pin, (root / pin.path).read_text())
+        assert len(after) == len(before), pin.path
+        assert {m["v"] for m in after} == {target}, pin.path
+        counts.append(len(after))
+    assert max(counts) > 1  # a file with several pins, where a shifted span would show
+
+
+def test_a_pin_found_everywhere_names_one_version_at_least_once(tmp_path: Path) -> None:
+    pin = prepare.Pin("doc.md", r"pkg==(?P<v>\d+\.\d+\.\d+)", every=True)
+    (tmp_path / "doc.md").write_text("pkg==1.4.1\npkg==1.4.1\n")
+    assert prepare.read(pin, tmp_path) == "1.4.1"
+    (tmp_path / "doc.md").write_text("pkg==1.4.0\npkg==1.4.1\n")
+    with pytest.raises(prepare.PinError, match="names 1.4.0, 1.4.1, not one version"):
+        prepare.read(pin, tmp_path)
+    (tmp_path / "doc.md").write_text("no install line\n")
+    with pytest.raises(prepare.PinError, match="matches 0 times, not at least once"):
+        prepare.read(pin, tmp_path)
+
+
+def test_a_doc_pin_on_another_version_is_refused_by_validate(tmp_path: Path) -> None:
+    root = _copy(tmp_path)
+    docs = root / prepare._FRAMEWORKS
+    current = prepare.read(prepare.SERVER, root)
+    docs.write_text(docs.read_text() + "\npip install clickhouse-loom==0.0.1\n")
+    with pytest.raises(
+        prepare.PinError, match=f"names 0.0.1, {re.escape(current)}, not one version"
+    ):
+        prepare.validate(current, root)
+
+
+def test_every_install_pin_in_the_docs_is_one_the_bump_moves() -> None:
+    """An install command naming a version outside `PINS` would stay on the old one."""
+    install = re.compile(r"clickhouse-loom(?:\[[^\]]*\])?==\d|@clickhouse/loom@\d|--ref v\d")
+    moved: dict[str, set[int]] = {}
+    for pin in prepare.PINS:
+        text = (ROOT / pin.path).read_text()
+        found = re.finditer(pin.pattern, text, re.MULTILINE)
+        moved.setdefault(pin.path, set()).update(m.start("v") for m in found)
+    pages = [ROOT / "README.md", *(ROOT / p for p in tracked("docs") if p.endswith(".md"))]
+    stray = []
+    for page in pages:
+        path, text = page.relative_to(ROOT).as_posix(), page.read_text()
+        for m in install.finditer(text):
+            if m.end() - 1 not in moved.get(path, set()):  # the version's first digit
+                stray.append(f"{path}:{text.count('\n', 0, m.start()) + 1}")
+    assert not stray
 
 
 def test_a_version_already_tagged_is_refused(tmp_path: Path) -> None:
@@ -418,10 +479,12 @@ def test_the_notes_group_entries_in_the_templates_order() -> None:
     ) in text
     assert "### Operator steps\n\n- #4: set Y\n" in text
     assert text.count("What changed for clients") == 1
-    # The wire diff's own sections sit under the notes' section.
+    # The wire diff's own sections sit under the notes' section, and the marker
+    # release.yml reads up to ends it.
     assert text.endswith(
         "### What changed for clients since v1.1.0\n\n"
-        "#### Changed operations\n- `memory.set`: field `x` added\n"
+        "#### Changed operations\n- `memory.set`: field `x` added\n\n"
+        "<!-- end release notes -->"
     )
 
 
@@ -727,8 +790,15 @@ def test_a_candidate_comes_before_its_final_and_the_final_goes_where_it_was_soak
     git_repo.git(tmp_path, "tag", "v1.2.0")
     error = prepare.check_tag("1.2.0", tmp_path)
     assert error and "v1.2.0 is not on v1.2.0-rc.1's commit" in error
-    assert ":refs/tags/v1.2.0) and tag it on v1.2.0-rc.1's commit" in error
-    assert "delete v1.2.0-rc.1 (git push origin :refs/tags/v1.2.0-rc.1) if it is a stray" in error
+    assert error.endswith(
+        "If no v1.2.0 run passed its version job, the release run published nothing: add"
+        " v1.2.0 to UNRELEASED in scripts/release/prepare.py and release the next patch from"
+        ' the commit that should ship. Otherwise "Re-run failed jobs" on that run skips this'
+        " check. What the re-run cannot publish (a scan finding or a build that needs a fix, a"
+        ' refused ClickHouse downgrade, a run past 30 days or after "Re-run all jobs") ships as'
+        " the next patch, with v1.2.0 in UNRELEASED if the run published nothing"
+    )
+    assert "refs/tags" not in error  # a v* tag is never deleted
     git_repo.git(tmp_path, "tag", "v1.2.0-rc.2")  # the fix soaked as rc.2: its commit is HEAD
     assert prepare.check_tag("1.2.0", tmp_path) is None
 
@@ -963,11 +1033,100 @@ def test_the_github_release_notes_start_at_the_previous_final() -> None:
     (checks,) = [s for s in job["steps"] if s.get("id") == "checks"]
     assert 'previous=$(python3 scripts/release/prepare.py previous "$VERSION")' in checks["run"]
     (create,) = [
-        s
-        for s in workflow["jobs"]["github-release"]["steps"]
-        if s.get("uses", "").startswith("softprops/action-gh-release@")
+        step
+        for step in workflow["jobs"]["github-release"]["steps"]
+        if step.get("id") == "publish-release"
     ]
-    assert create["with"]["previous_tag"] == "${{ needs.version.outputs.previous }}"
+    assert create["env"]["PREVIOUS_TAG"] == "${{ needs.version.outputs.previous }}"
+    assert job["outputs"]["previous_version"] == "${{ steps.checks.outputs.previous_version }}"
+    assert 'echo "previous_version=${previous#v}" >> "$GITHUB_OUTPUT"' in checks["run"]
+    # The outside check upgrades from that final.
+    outside = workflow["jobs"]["release-check"]["with"]
+    assert outside["previous_version"] == "${{ needs.version.outputs.previous_version }}"
+
+
+@pytest.mark.parametrize("outcome", ["absent", "draft", "lookup-error", "publish-error"])
+def test_publish_release_reuses_existing_draft(tmp_path: Path, outcome: str) -> None:
+    steps = _release_workflow()["jobs"]["github-release"]["steps"]
+    (probe,) = [step for step in steps if step.get("id") == "existing"]
+    (publish,) = [step for step in steps if step.get("id") == "publish-release"]
+    files = [
+        "release/python/clickhouse-loom.whl",
+        "release/npm/clickhouse-loom.tgz",
+        "release/plugins/loom.zip",
+        "release/skills/loom-skills.zip",
+        "release/stack/loom-stack.tar.gz",
+        "release/agent/agent-setup.txt",
+    ]
+    for name in files:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    gh = tmp_path / "gh"
+    gh.write_text(
+        """#!/bin/bash
+if [ "$1 $2" = 'api graphql' ]; then
+  case $RELEASE_OUTCOME in
+    draft) echo true; exit 0 ;;
+    lookup-error) echo 'release API unavailable' >&2; exit 1 ;;
+    *) echo false; exit 0 ;;
+  esac
+fi
+printf '%s\\n' "$*" >> "$GH_CALLS"
+if [ "$1 $2" = 'release edit' ] && [ "$RELEASE_OUTCOME" = publish-error ]; then
+  exit 1
+fi
+"""
+    )
+    gh.chmod(0o755)
+    # release_body.sh has its own tests (test_release_notes_step.py).
+    body = tmp_path / "scripts/release/release_body.sh"
+    body.parent.mkdir(parents=True)
+    body.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$GH_CALLS"\n')
+    body.chmod(0o755)
+    calls = tmp_path / "calls"
+    env = dict(
+        os.environ,
+        PATH=str(tmp_path) + os.pathsep + os.environ["PATH"],
+        GH_CALLS=str(calls),
+        GITHUB_REF_NAME="v1.3.0",
+        GITHUB_REPOSITORY="ClickHouse/loom",
+        PREVIOUS_TAG="v1.2.9",
+        RELEASE_OUTCOME=outcome,
+        GITHUB_OUTPUT=str(tmp_path / "output"),
+        PRERELEASE="false",
+        LATEST="true",
+        RUNNER_TEMP=str(tmp_path),
+    )
+    found = subprocess.run(
+        ["bash", "-e", "-c", probe["run"]], env=env, cwd=tmp_path, capture_output=True
+    )
+    if outcome == "lookup-error":
+        assert found.returncode != 0
+        assert not Path(env["GITHUB_OUTPUT"]).exists()
+        return
+    assert found.returncode == 0, found.stderr
+    env["VERSION_EXISTS"] = Path(env["GITHUB_OUTPUT"]).read_text().strip().split("=", 1)[1]
+    result = subprocess.run(
+        ["bash", "-e", "-c", publish["run"]], env=env, cwd=tmp_path, capture_output=True
+    )
+    assert result.returncode == int(outcome == "publish-error"), result.stderr
+    *notes, assets, edit = calls.read_text().splitlines()
+    assert edit.startswith("release edit v1.3.0 ")
+    assert "--latest=true" in edit
+    assert "--draft=false" in edit
+    assert all(name in assets for name in files)
+    if outcome == "draft":
+        assert assets.startswith("release upload v1.3.0 ")
+        assert "--clobber" in assets
+        assert notes == []
+        assert "--notes" not in assets + edit
+    else:
+        body = f"{tmp_path}/release-body.md"
+        assert notes == [f"{tmp_path}/reviewed-release-notes.md {body}"]
+        assert assets.startswith("release create v1.3.0 ")
+        assert "--draft --verify-tag" in assets
+        assert f"--notes-file {body}" in assets
 
 
 def test_a_tag_whose_files_name_another_release_is_an_error_on_the_server_file(
@@ -1062,7 +1221,7 @@ def test_a_chart_unreadable_at_a_tag_names_the_tag(
     [("v1.2.0-rc.1", "v1.2.0-rc.2"), ("v1.2.0-rc.2", "v1.2.0-rc.1")],
     ids=["soaked before the final", "pushed after the final"],
 )
-def test_a_candidate_below_the_finals_is_not_told_to_delete_itself(
+def test_a_candidate_below_the_finals_has_nothing_to_run(
     tmp_path: Path, first: str, second: str
 ) -> None:
     """rc.1 on another commit than rc.2 and the final: git cannot tell an older
@@ -1083,7 +1242,7 @@ def test_a_candidate_below_the_finals_is_not_told_to_delete_itself(
     assert prepare.check_tag("1.2.0", tmp_path) is None  # the final's runs still pass
 
 
-def test_every_stray_above_the_finals_candidate_is_told_to_go(tmp_path: Path) -> None:
+def test_every_stray_above_the_finals_candidate_is_refused_and_stays(tmp_path: Path) -> None:
     """rc.3 and rc.4 pushed after the final on rc.2: rc.3 is not an older candidate."""
     git_repo.git(tmp_path, "init", "-q")
     _commit(tmp_path, "rc.2")
@@ -1095,10 +1254,11 @@ def test_every_stray_above_the_finals_candidate_is_told_to_go(tmp_path: Path) ->
     for n in (3, 4):
         git_repo.git(tmp_path, "checkout", "-q", f"v1.2.0-rc.{n}")
         error = prepare.check_tag(f"1.2.0-rc.{n}", tmp_path)
-        assert error and f":refs/tags/v1.2.0-rc.{n}" in error  # the stray tag to delete
+        assert error and f"v1.2.0-rc.{n} is not run and its tag stays" in error
+        assert "refs/tags" not in error
     git_repo.git(tmp_path, "checkout", "-q", "v1.2.0")
     error = prepare.check_tag("1.2.0", tmp_path)
-    assert error and "v1.2.0 is not on v1.2.0-rc.4's commit" in error  # until it is deleted
+    assert error and "v1.2.0 is not on v1.2.0-rc.4's commit" in error  # the strays' tags stay
 
 
 def test_a_candidate_is_compared_with_the_highest_on_the_finals_commit(tmp_path: Path) -> None:
@@ -1132,7 +1292,7 @@ def test_either_candidate_on_the_finals_commit_is_told_to_run_the_final(tmp_path
     assert prepare.check_tag("1.2.0", tmp_path) is None  # they leave the final's runs alone
 
 
-def test_a_soaked_candidate_run_again_after_its_final_is_not_told_to_delete_itself(
+def test_a_soaked_candidate_run_again_after_its_final_is_told_to_run_the_final(
     tmp_path: Path,
 ) -> None:
     git_repo.git(tmp_path, "init", "-q")
@@ -1148,7 +1308,5 @@ def test_a_soaked_candidate_run_again_after_its_final_is_not_told_to_delete_itse
     git_repo.git(tmp_path, "tag", "v1.2.0-rc.3")  # a stray, on another commit than the final
     error = prepare.check_tag("1.2.0-rc.3", tmp_path)
     assert error and "v1.2.0 is already tagged" in error
-    assert ":refs/tags/v1.2.0-rc.3" in error  # the stray tag to delete
-    assert error.endswith(
-        "when v1.2.0's run published nothing, delete v1.2.0 instead (git push origin :refs/tags/v1.2.0)"
-    )
+    assert "v1.2.0-rc.3 is not run and its tag stays" in error
+    assert "If no v1.2.0 run passed its version job, the release run published nothing" in error

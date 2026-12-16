@@ -23,9 +23,11 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal, TypedDict, cast
 
+from server.core import org_registry
 from server.core.datetimes import naive_utc_now_seconds
 from server.knowledge.domain.conversations import (
     metadata_object,
+    readable_metadata,
     title_refused,
     with_title_refused,
 )
@@ -73,6 +75,8 @@ class ConversationTitlerResult:
     refused: int = 0
     skipped_titled: int = 0
     skipped_deleted: int = 0
+    # Threads whose stored metadata ClickHouse cannot read: a refusal mark would replace it.
+    skipped_unreadable: int = 0
     errors: int = 0
 
 
@@ -192,11 +196,16 @@ async def run_pass(cfg: ConversationTitlerConfig | None = None) -> ConversationT
 
         # Recent threads with enough turns in opted-in namespaces. Over-fetch
         # (many already have titles) and stop once the cap's model calls are made.
+        refused = await org_registry.work_refused()
+        if refused is None:  # a shut cell gate: nothing may be taken
+            rec.outcome = {"candidates": 0, "titled": 0}
+            return result
         rows = await conversation_repo.titler_candidates(
             window_hours=int(cfg.window_hours),
             min_turns=int(cfg.min_turns),
             limit=int(max(1, cfg.max_threads_per_pass) * 5),
-            exclude_orgs=await customer.switched_off_orgs(),  # theirs wait, taking no slot
+            # theirs wait, taking no slot
+            exclude_orgs=await customer.switched_off_orgs() | set(refused),
         )
         candidates = cast(list[TitleCandidate], rows)
         stored = await conversation_repo.thread_rows(
@@ -207,6 +216,8 @@ async def run_pass(cfg: ConversationTitlerConfig | None = None) -> ConversationT
             # takes a slot.
             if result.titled + result.refused >= cfg.max_threads_per_pass:
                 break
+            if not org_registry.takes_work(str(row["org"]), refused):
+                continue
             try:
                 # Re-checked on the row itself: the scan's exclusion ran on
                 # a merge state the row read may have moved past.
@@ -221,6 +232,9 @@ async def run_pass(cfg: ConversationTitlerConfig | None = None) -> ConversationT
                     or title_refused(existing.get("metadata"))
                 ):
                     result.skipped_titled += 1
+                    continue
+                if existing is not None and readable_metadata(existing.get("metadata")) is None:
+                    result.skipped_unreadable += 1
                     continue
                 made = await _make_title(row, cfg, llm, existing)
                 if made == "titled":
@@ -241,6 +255,7 @@ async def run_pass(cfg: ConversationTitlerConfig | None = None) -> ConversationT
             "refused": result.refused,
             "skipped_titled": result.skipped_titled,
             "skipped_deleted": result.skipped_deleted,
+            "skipped_unreadable": result.skipped_unreadable,
             "errors": result.errors,
         }
     return result

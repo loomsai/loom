@@ -15,9 +15,12 @@ from typing import Any
 
 import pytest
 
+from server.core import ttl_cache
 from server.identity.app import namespace_audit as na
 from server.memory.app import namespace_health as nh
+from server.observability import degradations
 from server.settings import settings
+from tests.unit.clock_fake import ManualClock
 
 
 class _CH:
@@ -147,21 +150,168 @@ def test_full_audit_with_sample_limit_zero_keeps_totals_and_drops_samples(
     assert out.criticals >= 2 and not out.healthy
 
 
-def test_service_caches_by_ttl_with_an_injected_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> ManualClock:
+    c = ManualClock(t=1000.0)
+    for mod in (ttl_cache, nh):
+        monkeypatch.setattr(mod, "time", c)
+    return c
+
+
+def test_service_caches_by_ttl(monkeypatch: pytest.MonkeyPatch, clock: ManualClock) -> None:
     ch = _wire(monkeypatch, _SICK)
-    t = [1000.0]
-    clock = lambda: t[0]  # noqa: E731
-    first = asyncio.run(nh.namespace_health("o", "ns", clock=clock))
-    n = len(ch.sqls)
-    t[0] += 3599.0
-    again = asyncio.run(nh.namespace_health("o", "ns", clock=clock))
-    assert again is first and len(ch.sqls) == n  # served from the cache
-    t[0] += 2.0
-    third = asyncio.run(nh.namespace_health("o", "ns", clock=clock))
-    assert third is not first and len(ch.sqls) == 2 * n  # TTL passed: recomputed
-    # Another namespace is its own entry.
-    asyncio.run(nh.namespace_health("o", "other", clock=clock))
-    assert len(ch.sqls) == 3 * n
+
+    async def packs() -> None:
+        first = await nh.namespace_health("o", "ns")
+        n = len(ch.sqls)
+        clock.advance(3599.0)
+        again = await nh.namespace_health("o", "ns")
+        assert again is first and len(ch.sqls) == n  # served from the cache
+        clock.advance(2.0)
+        # TTL passed: no pack waits for the audit; the old answer serves while one
+        # recompute replaces it.
+        assert await nh.namespace_health("o", "ns") is first
+        assert await nh.namespace_health("o", "ns") is first
+        await asyncio.gather(*nh._computing._running.values())
+        assert len(ch.sqls) == 2 * n
+        assert await nh.namespace_health("o", "ns") is not first
+        # Another namespace is its own entry.
+        await nh.namespace_health("o", "other")
+        assert len(ch.sqls) == 3 * n
+
+    asyncio.run(packs())
+
+
+def test_an_answer_two_ttls_old_is_not_served(
+    monkeypatch: pytest.MonkeyPatch, clock: ManualClock
+) -> None:
+    """A namespace whose packs are hours apart waits for a new audit rather than open with
+    an advisory the user may have acted on since."""
+    ch = _wire(monkeypatch, _SICK)
+
+    async def packs() -> None:
+        first = await nh.namespace_health("o", "ns")
+        n = len(ch.sqls)
+        clock.advance(2 * 3600 + 1)
+        assert await nh.namespace_health("o", "ns") is not first
+        assert len(ch.sqls) == 2 * n
+
+    asyncio.run(packs())
+
+
+def test_a_failed_refresh_keeps_the_health_it_was_to_replace(
+    monkeypatch: pytest.MonkeyPatch, clock: ManualClock
+) -> None:
+    """The past-due answer was good enough to serve while the audit ran, so a refused audit
+    keeps it, without a note, and tries again after the failure's TTL; the kept answer still
+    ends at twice its life, and the pack then waits for the audit and hears of the failure."""
+    ch = _wire(monkeypatch, _SICK)
+    retry = 300
+    monkeypatch.setattr(settings, "memory_namespace_health_failure_ttl_s", retry)
+
+    async def refreshes_done() -> None:
+        await asyncio.gather(*nh._computing._running.values())
+
+    async def packs() -> None:
+        first = await nh.namespace_health("o", "ns")
+        computed_at = clock.t
+        ch.by_marker = {**ch.by_marker, M_LIVE: RuntimeError("ch down")}
+        clock.advance(3601)
+        assert await nh.namespace_health("o", "ns") is first
+        await refreshes_done()
+        degradations.begin()
+        assert await nh.namespace_health("o", "ns") is first
+        assert degradations.current() == []
+        n = len(ch.sqls)
+        clock.advance(retry + 1)
+        assert await nh.namespace_health("o", "ns") is first
+        await refreshes_done()
+        assert len(ch.sqls) > n  # retried after the failure's TTL
+        while clock.t < computed_at + 2 * 3600 + retry:
+            clock.advance(retry - 1)
+            got = await nh.namespace_health("o", "ns")
+            assert got is (first if clock.t < computed_at + 2 * 3600 else None), clock.t
+            await refreshes_done()
+        assert "context.pack: namespace_health_dropped" in str(degradations.current())
+
+    asyncio.run(packs())
+
+
+def test_a_cut_pack_leaves_the_shared_audit_to_the_others(monkeypatch: pytest.MonkeyPatch) -> None:
+    gate: dict[str, asyncio.Event] = {}
+
+    class _Blocked(_CH):
+        async def query_all(self, sql: str, params: dict[str, Any] | None = None):
+            gate["auditing"].set()
+            await gate["released"].wait()
+            return await super().query_all(sql, params)
+
+    ch = _Blocked(_SICK)
+    monkeypatch.setattr(na, "get_client", lambda: ch)
+
+    async def packs() -> None:
+        gate.update(auditing=asyncio.Event(), released=asyncio.Event())
+        first = asyncio.create_task(nh.namespace_health("o", "ns"))
+        second = asyncio.create_task(nh.namespace_health("o", "ns"))
+        await gate["auditing"].wait()
+        first.cancel()
+        await asyncio.sleep(0)
+        gate["released"].set()
+        assert await second is not None
+        assert first.cancelled() and ("o", "ns") in nh._cache
+
+    asyncio.run(packs())
+
+
+def test_the_audit_runs_outside_the_packs_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every pack of the namespace reads the audit's answer: it carries its own tag, the
+    org's quota key and no pack's deadline."""
+    from server.core import ch as ch_mod
+
+    seen: dict[str, Any] = {}
+
+    class _Seen(_CH):
+        async def query_all(self, sql: str, params: dict[str, Any] | None = None):
+            seen.update(
+                quota=ch_mod.quota_key_var.get(),
+                tag=ch_mod.current_query_tag(),
+                timeout=ch_mod.statement_timeout_var.get(),
+            )
+            return await super().query_all(sql, params)
+
+    ch = _Seen(_SICK)
+    monkeypatch.setattr(na, "get_client", lambda: ch)
+
+    async def pack() -> str:
+        ch_mod.set_quota_key("o:alice")
+        ch_mod.set_query_tag("context.pack req-1")
+        with ch_mod.statement_timeout(0.5):
+            await nh.namespace_health("o", "ns")
+        return ch_mod.current_query_tag()
+
+    assert asyncio.run(pack()) == "context.pack req-1"
+    assert seen == {"quota": "o:", "tag": "memory.namespace_health", "timeout": 0.0}
+
+
+def test_first_packs_at_once_share_one_audit(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _Slow(_CH):
+        async def query_all(self, sql: str, params: dict[str, Any] | None = None):
+            await asyncio.sleep(0)
+            return await super().query_all(sql, params)
+
+        async def query_one(self, sql: str, params: dict[str, Any] | None = None):
+            await asyncio.sleep(0)
+            return await super().query_one(sql, params)
+
+    ch = _Slow(_SICK)
+    monkeypatch.setattr(na, "get_client", lambda: ch)
+
+    async def packs() -> list[Any]:
+        return await asyncio.gather(*(nh.namespace_health("o", "ns") for _ in range(3)))
+
+    first, second, third = asyncio.run(packs())
+    assert first is not None and first is second is third
+    assert len(ch.sqls) == 6
 
 
 def test_zero_ttl_disables_without_touching_the_store(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -172,18 +322,26 @@ def test_zero_ttl_disables_without_touching_the_store(monkeypatch: pytest.Monkey
 
 
 def test_lookup_failure_returns_none_never_raises_and_is_held_briefly(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, clock: ManualClock
 ) -> None:
     ch = _wire(monkeypatch, {M_LIVE: RuntimeError("ch down")})
-    t = [0.0]
-    clock = lambda: t[0]  # noqa: E731
-    assert asyncio.run(nh.namespace_health("o", "ns", clock=clock)) is None
+    assert asyncio.run(nh.namespace_health("o", "ns")) is None
     n = len(ch.sqls)
-    t[0] += settings.memory_namespace_health_failure_ttl_s - 1
-    assert asyncio.run(nh.namespace_health("o", "ns", clock=clock)) is None
+    clock.advance(settings.memory_namespace_health_failure_ttl_s - 1)
+    degradations.begin()
+    assert asyncio.run(nh.namespace_health("o", "ns")) is None
     assert len(ch.sqls) == n  # the failure is remembered, not retried on every pack
-    t[0] += 2
-    asyncio.run(nh.namespace_health("o", "ns", clock=clock))
+    # and every pack it answers says so
+    assert [d.split(" (")[0] for d in degradations.current()] == [
+        "context.pack: namespace_health_dropped"
+    ]
+    clock.advance(2)
+
+    async def retried() -> None:
+        await nh.namespace_health("o", "ns")
+        await asyncio.gather(*nh._computing._running.values())
+
+    asyncio.run(retried())
     assert len(ch.sqls) > n
 
     # A client that cannot even be built is the same answer.
@@ -197,10 +355,10 @@ def test_lookup_failure_returns_none_never_raises_and_is_held_briefly(
 
 def test_cache_is_size_capped(monkeypatch: pytest.MonkeyPatch) -> None:
     _wire(monkeypatch, _WELL)
-    monkeypatch.setattr(nh, "CACHE_MAX_ENTRIES", 3)
+    monkeypatch.setattr(nh._cache, "_maxsize", 3)
     for i in range(5):
         asyncio.run(nh.namespace_health("o", f"ns{i}"))
-    assert len(nh._cache) == 3
+    assert len(nh._cache) == 3 and ("o", "ns0") not in nh._cache
 
 
 def test_healthy_namespace_renders_nothing(monkeypatch: pytest.MonkeyPatch) -> None:

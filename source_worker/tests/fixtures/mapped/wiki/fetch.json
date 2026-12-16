@@ -1,0 +1,28 @@
+{
+  "name": "get-page",
+  "arguments": {
+    "title": "doc-0001",
+    "metadata": true
+  },
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "Latest revision ID: 56\nPage ID: 2\nTitle: doc-0001\nLatest revision timestamp: 2026-12-06T10:52:09Z\nContent model: wikitext\nSize: 70\nSections:\n- 0 (Lead)\nURL: https://wiki.example.test/index.php/doc-0001\nSource:\n\nBerth 1 is checked at the start of each watch.\n\nThe lamp was replaced.\n\nWiki: wiki.example.test"
+      }
+    ],
+    "isError": false,
+    "structuredContent": {
+      "latestRevisionId": 56,
+      "pageId": 2,
+      "title": "doc-0001",
+      "latestRevisionTimestamp": "2026-12-06T10:52:09Z",
+      "contentModel": "wikitext",
+      "size": 70,
+      "sections": ["0 (Lead)"],
+      "url": "https://wiki.example.test/index.php/doc-0001",
+      "source": "Berth 1 is checked at the start of each watch.\n\nThe lamp was replaced.",
+      "wiki": "wiki.example.test"
+    }
+  }
+}

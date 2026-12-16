@@ -11,6 +11,8 @@ import logging
 import time
 from typing import Any
 
+from server.core.ch_errors import error_code
+from server.observability import degradations
 from server.tracker.domain.contract import (
     ALIASES,
     OPTIONAL,
@@ -24,6 +26,10 @@ from server.tracker.domain.contract import (
 from server.tracker.store.source import contract_reports as reports
 
 log = logging.getLogger("loom.tracker.contract")
+
+
+# UNKNOWN_TABLE, UNKNOWN_DATABASE: the table is not there, which the contract answers.
+_ABSENT_CODES = frozenset({60, 81})
 
 
 def _tables_of_interest() -> list[str]:
@@ -69,6 +75,8 @@ async def describe(
                 _q(f"DESCRIBE TABLE {database}.{table}"), timeout=budget_s
             )
         except Exception as e:  # noqa: BLE001 — an unknown table is "missing"
+            if error_code(e) not in _ABSENT_CODES:  # a read that failed, not an answer
+                degradations.partial("tracker", "contract_table_undescribed", e)
             log.info("contract[%s] DESCRIBE %s.%s: %s", credential, database, table, e)
             continue
         out[table] = {str(r.get("name") or ""): str(r.get("type") or "") for r in desc}

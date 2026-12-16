@@ -355,3 +355,69 @@ def test_the_view_refresh_gauges_name_the_rollup_with_its_database(ch_client) ->
     rows = ch_client.query(_VIEW_REFRESH_SQL, parameters=database_parameters()).result_rows
     views = {row[0] for row in rows}
     assert "loom_telemetry.sli_minute_refresh" in views
+
+
+@pytest.mark.asyncio
+async def test_the_request_counter_counts_the_rows_the_rollup_counts(
+    ch_client, monkeypatch
+) -> None:
+    """Rows that end ok, client and server, a marked one, a mirror's and one with no
+    SLO class, written as the ledger writes them: `loom.requests` per (operation,
+    transport, status class) equals what `sli_minute` folds."""
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+    from server.observability import ledger, otel
+    from server.transport._common import sli_columns
+
+    memory = InMemoryMetricReader()
+    for name in ("_request_counter", "_request_duration", "_request_errors"):
+        monkeypatch.setattr(otel, name, None)
+    otel.init_request_instruments(MeterProvider(metric_readers=[memory]).get_meter("test"))
+    written: list = []
+    monkeypatch.setattr(ledger, "_dispatch_event", lambda e: written.append(e) or True)
+    org = unique_org("sli-metric")
+
+    def _emit(op: str, transport: str, namespace: str = "n", **kw) -> None:
+        kw.setdefault("success", True)
+        kw.setdefault("error_code", "")
+        identity = {"org": org, "namespace": namespace, "agent": "a", "user_id": "-",
+                    "session_id": "-"}  # fmt: skip
+        ledger.emit_agent_event(op_name=op, identity=identity, request_id=uuid.uuid4().hex,
+                                latency_ms=20, **sli_columns(op, transport), **kw)  # fmt: skip
+
+    _emit("memory.get", "http")
+    _emit("memory.get", "http")
+    _emit("memory.get", "mcp", success=False, error_code="VALIDATION_FAILED")
+    _emit("memory.set", "http", success=False, error_code="INTERNAL_ERROR", error=RuntimeError())
+    _emit("memory.set", "http", namespace="acl-" + "0" * 24)  # a mirror's
+    _emit("mcp.initialize", "mcp")  # no SLO class
+    monkeypatch.setattr("server.core.request_work.mirror_marked", lambda: True)
+    _emit("memory.set", "http")  # marked
+    # A marked or mirror row lands in the private table, as the ledger writes it.
+    private = [e.mirror_marked or e.namespace.startswith("acl-") for e in written]
+    for table, wanted in (("loom.agent_events", False), ("loom.agent_events_private", True)):
+        rows = [e.to_row() for e, p in zip(written, private, strict=True) if p == wanted]
+        ch_client.insert(table, [list(r.values()) for r in rows], column_names=list(rows[0]))
+    await _rolled_once(ch_client, org, 4)
+    folded = ch_client.query(
+        "SELECT operation, transport, sum(requests), sum(server_errors), sum(client_errors) "
+        "FROM loom_telemetry.sli_minute WHERE org = {org:String} "
+        "GROUP BY operation, transport ORDER BY operation, transport",
+        parameters={"org": org},
+    ).result_rows
+    counted: dict[tuple[str, str], list[int]] = {}
+    for rm in memory.get_metrics_data().resource_metrics:
+        for sm in rm.scope_metrics:
+            for metric in sm.metrics:
+                if metric.name != "loom.requests":
+                    continue
+                for p in metric.data.data_points:
+                    a = p.attributes
+                    got = counted.setdefault((a["loom.operation"], a["loom.transport"]), [0, 0, 0])
+                    got[0] += p.value
+                    got[1] += p.value if a["loom.status_class"] == "server" else 0
+                    got[2] += p.value if a["loom.status_class"] == "client" else 0
+    assert [(op, t, *n) for (op, t), n in sorted(counted.items())] == [tuple(r) for r in folded]
+    assert folded == [("memory.get", "http", 2, 0, 0), ("memory.get", "mcp", 1, 0, 1),
+                      ("memory.set", "http", 1, 1, 0)]  # fmt: skip

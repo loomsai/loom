@@ -11,6 +11,9 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from server.memory.api.models_common import MemoryType, _Identity
+from server.memory.api.models_identity import IdentityEntry, OmitsEmptyIdentity
+from server.memory.api.models_trust import DecisionTrustOptional
+from server.memory.api.models_upstream import NotLive, SettledNote
 from server.operations.base import MCP_HIDDEN
 
 
@@ -241,26 +244,34 @@ class MemoryRelatedInput(_Identity):
     memory_key: str
     # At most this many related memories (1–100), most shared entities first.
     top_k: int = Field(default=10, ge=1, le=100)
-    # Min overlapping entities to qualify. 1 = any shared entity.
+    # Min shared source entities to qualify (a cluster counts once). 1 = any shared entity.
     min_overlap: int = Field(default=1, ge=1, le=32)
 
 
-class _MemoryRelatedHit(BaseModel):
+class _MemoryRelatedHit(DecisionTrustOptional):
     memory_key: str
     memory_type: MemoryType
     content_excerpt: str
+    # The source entities the row shares, each counted once whichever name of its
+    # cluster in the namespace's identity the row holds.
     overlap_count: int
+    # The stored names the row shares with the source entities' clusters.
     shared_entities: list[str]
 
 
-class MemoryRelatedOutput(BaseModel):
-    # Live memories sharing entities with the source (the source excluded), by overlap.
+class MemoryRelatedOutput(OmitsEmptyIdentity):
+    # Live memories sharing entities with the source (the source excluded), by overlap,
+    # without a match whose listed version was gone before its excerpt was read. Such a
+    # match's key was written again, or erased, while the read ran.
     results: list[_MemoryRelatedHit]
     # The entities on the source row; empty when it is missing or has none.
     source_entities: list[str]
     # Reason code when results=[] for a precondition (not an empty result set):
     # "source_not_found" | "source_has_no_entities".
     reason: str = ""
+    # The source entities the namespace's identity widened to more stored names, or
+    # that a person hides (they share nothing); omitted otherwise.
+    identity: list[IdentityEntry] | None = None
 
 
 class MemoryLinkInput(BaseModel):
@@ -270,6 +281,12 @@ class MemoryLinkInput(BaseModel):
     the text never makes explicit. Symmetric reads — graph-mode search UNIONs
     operator_edges with entity_edges. Pass tombstone=True to rescind a prior
     link (row kept for audit; reads filter tombstoned_at IS NULL).
+
+    A `depends_on` or `derived_from` edge is watched: when the memory at to_key
+    changes after the memory at from_key was written or confirmed, reads of the
+    from_key memory name the change. Writing such an edge again (a re-link or a
+    re-affirm), re-pointing it or removing it settles that note for every row at
+    from_key, and the answer lists what it settled in `notes_settled`.
     """
 
     org: str
@@ -280,11 +297,16 @@ class MemoryLinkInput(BaseModel):
     # The edge's object endpoint (a memory key or an entity string).
     to_key: str
     # Relation verb, canonicalized on write (memory/domain/edge_relations.py):
-    # supports, depends_on, caused, contradicts, refines, implements,
-    # validates, supersedes, blocks, fixes, derived_from, related_to. Other
-    # verbs pass through normalized; an EMPTY relation is stored as related_to
-    # and flagged on the output. Direction matters: from_key
-    # is the subject ("A supersedes B").
+    # supports, refutes, tests, depends_on, caused, influenced, contradicts,
+    # refines, implements, validates, supersedes, blocks, fixes, derived_from,
+    # precedes, related_to.
+    # `refutes` is evidence against to_key and opens no conflict; `contradicts`
+    # opens one. Other verbs pass through normalized (`from` is its own verb,
+    # not derived_from); an EMPTY relation is stored as related_to and flagged
+    # on the output.
+    # Direction matters: from_key is the subject ("A supersedes B", "A
+    # depends_on B"). Lineage nobody should watch is written as related_to
+    # with a label.
     relation: str = ""
     # Free-text label stored on the edge and returned by memory.provenance.
     label: str = ""
@@ -301,6 +323,26 @@ class MemoryLinkInput(BaseModel):
     run_id: str = "-"
     weight: float = 1.0  # edge strength; higher = stronger preference at graph-mode rank time
     tombstone: bool = False  # rescind a prior edge (writes a tombstone row)
+    # Write the live depends_on or derived_from edge (from_key, to_key, relation) again
+    # with every stored field and its declaring author and a new write time, which
+    # settles its note. The call's label, explanation, evidence, confidence, weight and
+    # run_id are not read. 404 when no such live edge exists; not with tombstone.
+    reaffirm: bool = False
+    # With reaffirm: the key of the row that replaced the upstream, from an
+    # `upstream_changes` entry's `successor.key`. Writes the edge to it and removes the
+    # edge to to_key once no live row remains there and every replacement is rested on.
+    successor_key: str | None = None
+
+
+class KeptOldEdge(BaseModel):
+    """Why a re-point kept the edge to the old upstream key, re-affirmed."""
+
+    # live_rows_remain: another row at to_key is still live; other_successors: rows at
+    # to_key were replaced at other keys too.
+    reason: Literal["live_rows_remain", "other_successors"]
+    # The keys of the other replacements the edge does not rest on yet: send the same
+    # call with each as successor_key.
+    other_successors: list[str] = Field(default_factory=list)
 
 
 class MemoryLinkOutput(BaseModel):
@@ -320,6 +362,23 @@ class MemoryLinkOutput(BaseModel):
     # The caller passed no relation; the row was stored as `related_to`.
     # Rides the ledger as out_relation_defaulted.
     relation_defaulted: bool = False
+    # The edge written raises a note when the memory at to_key changes: a depends_on or
+    # derived_from edge, other than a run reflection's.
+    watches_upstream: bool = False
+    # Each upstream change this write cleared, with every row at from_key it cleared it
+    # on; empty when nothing was flagged. A read in the next few seconds may still show a
+    # note listed here: do not send the call again.
+    notes_settled: list[SettledNote] = Field(default_factory=list)
+    # Upstream keys an edge now points at that have memory history and no live row: rest
+    # on the successor_key instead, where there is one.
+    upstream_not_live: list[NotLive] = Field(default_factory=list)
+    # No memory has ever been written at to_key: check it for a typo. The edge raises
+    # nothing until the key is written, and its first write raises nothing.
+    upstream_unknown: bool = False
+    # The key a reaffirm with successor_key moved the edge to.
+    repointed_to: str | None = None
+    # A re-point kept the edge to to_key, re-affirmed; null otherwise.
+    kept_old_edge: KeptOldEdge | None = None
 
 
 class MemoryAssignCategoryInput(BaseModel):

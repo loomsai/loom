@@ -6,6 +6,8 @@ SessionEnd, zero model tokens on the client) or from sections an agent wrote
 itself. `session.brief_get` hands the brief to the session that carries the
 work on; `session.brief_list` shows which briefs a namespace holds;
 `session.brief_delete` removes one at its writer's request.
+`session.brief_close` closes or reopens a workstream brief (`work/<name>`), a person's
+act that no brief save undoes.
 
 A brief is working state, not retrieval memory: it is never embedded, ranked
 or returned by `memory.search`. It is namespace-scoped, so any agent that
@@ -15,20 +17,24 @@ reads the namespace — a teammate, Codex after Claude Code — can resume it.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
 from server.memory.api.models_common import _Identity
 from server.memory.domain.session_brief import (
+    BRIEF_KEY_PATTERN,
     STORED_KEY_MAX,
     STORED_KEY_PATTERN,
+    BriefCheckout,
     BriefEvent,
     BriefSections,
 )
 from server.operations.base import MCP_HIDDEN
 
 MAX_EVENTS = 4000
+# Each prefix is one primary-key range of the list's read.
+KEY_PREFIXES_MAX = 4
 _KEY_OR_EMPTY = r"^$|" + STORED_KEY_PATTERN
 
 Trigger = Literal["precompact", "session_end", "stop", "manual", "model"]
@@ -38,6 +44,10 @@ class SessionBriefSaveInput(_Identity):
     """Revise (or start) one brief. Give `events` (what happened since the
     last save) or `sections` (a brief you wrote yourself), or both."""
 
+    # The run the session works under, in this namespace: the done items and dead ends
+    # this save adds to the brief join its change summary, unless run.complete sent that
+    # summary. Empty or "-" names none.
+    run_id: str = Field(default="", max_length=128, json_schema_extra=MCP_HIDDEN)
     # The brief's address in the namespace. Empty = `auto/<project>/<branch>`
     # (every session on the same line of work revises the same brief), or
     # `session/<session_id>` when neither is known.
@@ -52,19 +62,23 @@ class SessionBriefSaveInput(_Identity):
     branch: str = Field(default="", max_length=200)
     # Commit the checkout was at when saving; empty keeps the stored value.
     head_sha: str = Field(default="", max_length=64)
+    # Local Git observations for this save. Omit when the checkout is unknown.
+    checkout: BriefCheckout | None = Field(default=None, json_schema_extra=MCP_HIDDEN)
     # What prompted the save: `manual` and `model` always save; the automatic `precompact`,
     # `session_end` and `stop` store nothing while the namespace's recording is off.
     trigger: Trigger = "manual"
     # What happened since the last save (at most 4000 events), condensed into the revision.
-    events: list[BriefEvent] = Field(default_factory=list, max_length=MAX_EVENTS)
-    # A brief the calling agent wrote from its own context: the filled
-    # sections replace the stored ones (decisions / dead ends append).
+    events: list[BriefEvent] = Field(default_factory=list, max_length=MAX_EVENTS, fail_fast=True)
+    # A brief the calling agent wrote from its own context: filled sections
+    # replace the stored ones, constraints and pointers merge into them, and
+    # decisions, dead ends and done items append.
     sections: BriefSections | None = None
     # Opaque client position the events end at (a transcript line index). A
     # save repeating the previous save's session and cursor is a retry and
     # writes nothing.
     event_cursor: str = Field(default="", max_length=200, json_schema_extra=MCP_HIDDEN)
-    # Compare-and-set: refuse (409) unless the stored revision is this one.
+    # Refuse (409) unless the stored revision is this one, read again under the
+    # brief's claim just before the insert.
     if_revision: int | None = Field(default=None, ge=0, json_schema_extra=MCP_HIDDEN)
     # Force the deterministic builder (False) or the model (True); None =
     # the deployment setting. Under an operator's extraction policy the builder
@@ -114,6 +128,7 @@ class SessionBriefGetInput(_Identity):
 
     # The brief to load; takes precedence over `from_session` and `project`.
     # A namespace-wide token may pass a `~<user>~…` key as session.brief_list shows it.
+    # An owner-scoped token may pass its own stored key when reading a snapshot.
     brief_key: str = Field(default="", max_length=STORED_KEY_MAX, pattern=_KEY_OR_EMPTY)
     # Load the newest brief this session id contributed to.
     from_session: str = Field(default="", max_length=200)
@@ -122,6 +137,10 @@ class SessionBriefGetInput(_Identity):
     project: str = Field(default="", max_length=120)
     # 0 = the current revision; N = that revision from the history.
     revision: int = Field(default=0, ge=0)
+    # The stored snapshot identifier. A handoff uses it with revision.
+    snapshot_id: str = Field(
+        default="", pattern=r"^(?:[1-9][0-9]{0,19}\.[0-9a-f]{64})?$", json_schema_extra=MCP_HIDDEN
+    )
     # Also return the structured `sections`; False returns only `rendered`.
     include_sections: bool = Field(default=False, json_schema_extra=MCP_HIDDEN)
     # Append the client's own summary from its last
@@ -136,7 +155,12 @@ class SessionBriefGetOutput(BaseModel):
     brief_key: str = ""
     # The revision returned (the current one unless `revision` was asked for).
     revision: int = 0
-    # The brief as text, with the client's compaction summary appended when `full`.
+    # The stored version and content digest of the returned snapshot.
+    snapshot_id: str = ""
+    # The stored key used to address this snapshot across caller scopes.
+    snapshot_key: str = ""
+    # The brief as text: for a workstream brief (`work/<name>`) a first line names it, its
+    # state and its branches; the client's compaction summary is appended when `full`.
     rendered: str = ""
     # The structured brief; None unless `include_sections` was set.
     sections: BriefSections | None = None
@@ -170,6 +194,14 @@ class SessionBriefGetOutput(BaseModel):
     brief_chars: int = 0
     # True when the brief was deleted by its writer; nothing else is served then.
     deleted: bool = False
+    # When a person closed this workstream brief; None while open and for any other brief.
+    closed_at: datetime | None = None
+    # Who closed it, as `actor` reads.
+    closed_by: str = ""
+    # The branches its revisions were saved from since it was created, first reached first.
+    branches: list[str] = Field(default_factory=list)
+    # The repositories its revisions were saved from since it was created, first reached first.
+    repos: list[str] = Field(default_factory=list)
 
 
 class SessionBriefListInput(_Identity):
@@ -181,6 +213,23 @@ class SessionBriefListInput(_Identity):
     from_session: str = Field(default="", max_length=200, json_schema_extra=MCP_HIDDEN)
     # At most this many briefs (1-50).
     limit: int = Field(default=10, ge=1, le=50)
+    # Only briefs whose key starts with one of these (at most 4), such as `work/`; empty = every
+    # key.
+    key_prefixes: list[Annotated[str, Field(pattern=BRIEF_KEY_PATTERN)]] = Field(
+        default_factory=list, max_length=KEY_PREFIXES_MAX
+    )
+    # `open` leaves out closed workstreams, `closed` keeps only them; `any` = both.
+    state: Literal["any", "open", "closed"] = "any"
+    # Only briefs saved from this repository: the newest save's, or with `branch` the repository
+    # of that branch's revision.
+    repo: str = Field(default="", max_length=300)
+    # Only briefs with a revision saved from this branch (and `repo`, when given) since the brief
+    # was created; a revision that stores no branch never matches, though `branches` adds the
+    # head's, and `HEAD` matches but is never in `branches`.
+    branch: str = Field(default="", max_length=200)
+    # Only briefs saved within this many days: with `branch`, a revision from it; else the newest
+    # save. 0 = any age.
+    saved_within_days: int = Field(default=0, ge=0, le=365)
 
 
 class SessionBriefSummary(BaseModel):
@@ -197,6 +246,25 @@ class SessionBriefSummary(BaseModel):
     updated_at: datetime | None = None
     age_seconds: int = 0
     brief_chars: int = 0
+    # Repository of the newest save.
+    repo: str = ""
+    # How many branches its revisions were saved from since it was created.
+    branches_count: int = 0
+    # Those branches, first reached first, at most 10.
+    branches: list[str] = Field(default_factory=list)
+    # The repositories its revisions were saved from since it was created, first reached first,
+    # at most 5.
+    repos: list[str] = Field(default_factory=list)
+    # When a person closed this workstream brief; None while open and for any other brief.
+    closed_at: datetime | None = None
+    # Who closed it, as `actor` reads.
+    closed_by: str = ""
+    # When the newest revision from the requested `branch` (and `repo`) was saved; None without
+    # `branch`.
+    branch_saved_at: datetime | None = None
+    # True when the caller saved the newest revision, and for every brief on a server without
+    # sign-in.
+    mine: bool = False
 
 
 class SessionBriefListOutput(BaseModel):
@@ -218,3 +286,24 @@ class SessionBriefDeleteOutput(BaseModel):
     brief_key: str
     # The revision the brief was at when deleted; 0 when nothing was deleted.
     revision: int = 0
+
+
+class SessionBriefCloseInput(_Identity):
+    """Close a workstream brief (`work/<name>`) or reopen it. A person's act: MCP refuses it."""
+
+    # The workstream brief, as session.brief_list shows it.
+    brief_key: str = Field(..., min_length=1, max_length=STORED_KEY_MAX, pattern=STORED_KEY_PATTERN)
+    # `closed` records a person's close of the workstream; `open` reopens it. No brief save
+    # changes it.
+    state: Literal["closed", "open"]
+
+
+class SessionBriefCloseOutput(BaseModel):
+    # Echo of the input `brief_key`.
+    brief_key: str
+    # The state now recorded.
+    state: Literal["closed", "open"]
+    # When the state was recorded.
+    at: datetime
+    # The principal that recorded it (`human:<subject>` or `process:<subject>`).
+    by: str = ""

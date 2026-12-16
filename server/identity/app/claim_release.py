@@ -19,12 +19,13 @@ from typing import Annotated, Any
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from server.auth import agents, aliases, machines, revocation, sso_links
+from server.auth import agents, aliases, identity_index, machines, revocation, sso_links
 from server.auth.sharing import is_collection
 from server.core import grant_cache
 from server.core.ch import CHClient, get_client
 from server.core.errors import BackendUnavailableError
-from server.identity.app import account_admin
+from server.core.logging_config import log_value
+from server.identity.app import account_admin, namespace_kinds
 from server.identity.app.namespace_classification import may_administer
 from server.identity.app.registration import namespace_row
 from server.identity.app.restricted_access import note_restricted_access
@@ -128,9 +129,9 @@ async def release_claim(
             log.warning(
                 "claim_release: %s/%s failed after its row was rewritten; "
                 "retry it to end its bots' tokens: %s",
-                org,
-                namespace,
-                e,
+                log_value(org),
+                log_value(namespace),
+                log_value(e),
             )
         if isinstance(e, BackendUnavailableError):
             raise BackendUnavailableError(
@@ -141,7 +142,9 @@ async def release_claim(
         raise
     if released is None:
         return None
-    out, cutoff = released
+    out, cutoff, email = released
+    # Outside the claim: the router call is no part of the account's change.
+    await identity_index.account_gone(email, org)
     if cutoff is not None:
         # Waited out like a bot replace or disable, so an exchange right after
         # is not refused as revoked; outside the claim, which is not held for it.
@@ -151,7 +154,9 @@ async def release_claim(
 
 async def _release(
     org: str, namespace: str, reason: str, actor_subject: str, ch: CHClient, rewritten: list[bool]
-) -> tuple[ClaimReleaseOutput, datetime | None] | None:
+) -> tuple[ClaimReleaseOutput, datetime | None, str] | None:
+    """The release under the account's claim: its answer, its bots' cutoff and the contact
+    email it cleared."""
     # SELECT * so the release row mirrors EVERY column forward: loom.namespaces is
     # ReplacingMergeTree(updated_at), and an omitted column would reset to its schema
     # default under FINAL (a restricted namespace would read back as standard).
@@ -222,8 +227,9 @@ async def _release(
     row["description"] = f"Released by {actor_subject}" + (f" ({reason})" if reason else "")
     row["updated_at"] = max(now, existing.get("updated_at") or now)
     rewritten.append(True)
-    with identity_write():
+    with identity_write(org):
         await ch.insert("loom.namespaces", [row])
+    namespace_kinds.forget(org, namespace)  # its fan-outs here stop reading it at once
 
     # A bot's exchange reads its live namespaces sequentially, so no token
     # issued from here on carries this one: the bots' cutoff is taken now.
@@ -238,10 +244,10 @@ async def _release(
     aliases.invalidate(org, [previous_owner, str(existing.get("contact_email") or "")])
 
     log.info(
-        "claim_release: %s released by %s (was owned by %r, %d grants revoked)",
-        namespace,
-        actor_subject,
-        previous_owner,
+        "claim_release: %s released by %s (was owned by %s, %d grants revoked)",
+        log_value(namespace),
+        log_value(actor_subject),
+        log_value(repr(previous_owner)),
         grants_count,
     )
 
@@ -251,7 +257,7 @@ async def _release(
         previous_owner=previous_owner,
         grants_revoked=grants_count,
     )
-    return out, cutoff
+    return out, cutoff, str(existing.get("contact_email") or "")
 
 
 def _agent_owner(row: dict[str, Any]) -> str:

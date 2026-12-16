@@ -5,6 +5,7 @@ and nothing at all for a standard namespace."""
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 
 import pytest
 
@@ -107,6 +108,36 @@ async def test_note_restricted_access_writes_one_row(monkeypatch) -> None:
         "token_id": "jti-1",
         "roles": ["viewer"],
     }
+
+
+@pytest.mark.asyncio
+async def test_the_row_of_a_platform_admin_not_wielded_records_the_counted_roles(
+    monkeypatch,
+) -> None:
+    """A third-party client's session lists `platform_admin` as minted; the row also says
+    the checks counted writer, so an auditor sees no platform authority admitted it."""
+    rows = []
+
+    async def _emit(event_type, **kw):
+        rows.append(kw["subject"])
+        return "hash"
+
+    monkeypatch.setattr("server.observability.audit.emit", _emit)
+    session = AuthInfo(
+        subject="ops@example.com",
+        org=ORG,
+        namespaces=("personal",),
+        roles=(Role.PLATFORM_ADMIN,),
+        is_service_account=False,
+        session_id="family-1",
+    )
+    first_party = dataclasses.replace(session, first_party=True)
+    for auth in (session, first_party):
+        assert await ra.note_restricted_access(
+            auth, op="code.search", org=ORG, namespace=NS, transport="mcp"
+        )
+    assert rows[0]["roles"] == ["platform_admin"] and rows[0]["wielded_roles"] == ["writer"]
+    assert rows[1]["roles"] == ["platform_admin"] and "wielded_roles" not in rows[1]
 
 
 @pytest.mark.asyncio

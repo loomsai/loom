@@ -29,7 +29,8 @@ ALLOW: dict[str, str] = {
     # Receive the fact leg's already-built clauses (run_id included by
     # `_build_where`) as arguments; they compose, they do not filter.
     "_fact_leg_sql": "vector_search's SQL phase: receives the `where` list _build_where built there (run included)",
-    "key_axis_auto": "corpus-shape probe: key reuse over the whole namespace, no rows read out",
+    "_nearest_within_sql": "bm25_hybrid's neighbour test inside _fact_leg_sql: receives that statement's own PREWHERE and WHERE (run included)",
+    "_probe_key_reuse": "the key-axis corpus-shape probe: key reuse over the whole namespace, no rows read out",
     "_chunk_candidates_sql": "receives the chunk leg's predicates (run included) as a string",
     "_chunk_overlap_join": (
         "the entity-overlap join over the parents' embedding rows: joined onto chunks the "
@@ -47,6 +48,7 @@ ALLOW: dict[str, str] = {
     "_apply_mention_boost": "re-reads keys already in the scoped pool to count mentions; serves no new row",
     "read_row_tags": "re-reads pooled / served keys for their `tags` — include_tags and the hard tag belt; serves no new row",
     "_chunk_parent_pred": "builds the chunk leg's parent semi-join predicate — narrows the leg that already carries `c.run_id`; serves no row itself",
+    "_unserved_parent_pred": "builds the chunk leg's unserved-parent exclusion for _chunk_parent_pred — narrows the leg that already carries `c.run_id`; serves no row itself",
     # Statement builders: the predicates arrive as `where_sql`
     # from `_anchor_pool_where` / `_digest_descent_where`, which carry the run.
     "anchor_pool_sql": "renders the anchor pool's statement over a where_sql built by _anchor_pool_where (run predicate there)",
@@ -135,4 +137,4 @@ def test_every_merge_verdict_consults_the_run() -> None:
         for n, seg in functions
         if n.name != "merge_or_run_duplicate" and "merge_or_run_duplicate(" in seg
     ]
-    assert {"check_on_commit"} <= set(callers), callers
+    assert {"_verdict_on"} <= set(callers), callers

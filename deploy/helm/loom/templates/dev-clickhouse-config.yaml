@@ -1,0 +1,56 @@
+{{- if .Values.devClickhouse.enabled }}
+{{- $name := include "loom.chHost" . }}
+{{- /* The dev ClickHouse's configuration: the keeper, access-control and
+system-log files of deploy/clickhouse-config, and MergeTree defaults. No
+lemmatizer, so the migrations skip the NLP columns. */}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "loom.labels" . | nindent 4 }}
+    app.kubernetes.io/component: clickhouse
+data:
+  keeper.xml: |
+    <clickhouse>
+      <keeper_server>
+        <tcp_port>9181</tcp_port>
+        <server_id>1</server_id>
+        <log_storage_path>/var/lib/clickhouse/coordination/log</log_storage_path>
+        <snapshot_storage_path>/var/lib/clickhouse/coordination/snapshots</snapshot_storage_path>
+        <raft_configuration>
+          <server><id>1</id><hostname>localhost</hostname><port>9234</port></server>
+        </raft_configuration>
+      </keeper_server>
+      <zookeeper>
+        <node><host>localhost</host><port>9181</port></node>
+      </zookeeper>
+      <keeper_map_path_prefix>/keeper_map_tables</keeper_map_path_prefix>
+    </clickhouse>
+  access_control.xml: |
+    <clickhouse>
+      <access_control_improvements>
+        <users_without_row_policies_can_read_rows>false</users_without_row_policies_can_read_rows>
+      </access_control_improvements>
+    </clickhouse>
+  system_logs.xml: |
+    <clickhouse>
+      <query_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></query_log>
+      <query_views_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></query_views_log>
+      <query_metric_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></query_metric_log>
+      <text_log><level>information</level><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></text_log>
+      <trace_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></trace_log>
+      <part_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></part_log>
+      <metric_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></metric_log>
+      <asynchronous_metric_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></asynchronous_metric_log>
+      <error_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></error_log>
+    </clickhouse>
+  merge_tree_settings.xml: |
+    <clickhouse>
+      <merge_tree>
+        <enable_block_number_column>1</enable_block_number_column>
+        <enable_block_offset_column>1</enable_block_offset_column>
+        <non_replicated_deduplication_window>1000</non_replicated_deduplication_window>
+      </merge_tree>
+    </clickhouse>
+{{- end }}

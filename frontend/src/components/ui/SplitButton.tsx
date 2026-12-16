@@ -7,7 +7,7 @@ export type SplitButtonProps = ComponentProps<typeof ClickSplitButton> & {
 };
 
 /**
- * SplitButton — Click UI's, secondary by default. Click UI 0.13 draws the menu half as a
+ * SplitButton — Click UI's, secondary by default. Click UI 0.16 draws the menu half as a
  * `div` with no role, no tab stop and a chevron named "chevron-down", so a keyboard cannot
  * reach the menu and a screen reader hears nothing useful. This names it, makes it a
  * focusable button (Radix's trigger already opens on Enter, Space and ArrowDown) and hides

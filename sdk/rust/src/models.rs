@@ -156,6 +156,19 @@ pub struct SearchHit {
     pub created_at: String,
     #[serde(default)]
     pub code_state: String,
+    /// The commit that put `code_state` at changed, unresolved or missing; empty for any
+    /// other state, and when no commit is known.
+    #[serde(default)]
+    pub code_changed_since: String,
+    /// The commit the hit's worst link was anchored at: the repository's indexed head
+    /// when the memory was linked or last re-anchored; empty for a hit with no link.
+    #[serde(default)]
+    pub code_rev: String,
+    /// The hit's links whose code is now at another path or symbol than the memory was
+    /// written against, each with where it is and what the text still calls it
+    /// (`was_path`, `was_symbol`); empty for nearly every hit.
+    #[serde(default)]
+    pub code_moved: Vec<crate::wire_models::CodeLink>,
     #[serde(default)]
     pub body_truncated: bool,
     #[serde(default)]
@@ -179,6 +192,16 @@ pub struct SearchHit {
     #[serde(default)]
     pub score_components: std::collections::HashMap<String, f64>,
     pub resolved_from: Option<String>,
+    /// Where a decision came from: meeting, chat, document or recorded; empty on any
+    /// other row.
+    #[serde(default)]
+    pub origin: String,
+    /// Whether a person stands behind a decision at its current content; a meeting or chat
+    /// decision whose state is unconfirmed is a lead to check. None on any other row.
+    pub confirmation: Option<crate::wire_models::Confirmation>,
+    /// A meeting decision's words to check against the recording.
+    #[serde(default)]
+    pub check_flags: Vec<crate::wire_models::CheckFlagOut>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -231,4 +254,66 @@ fn default_true() -> bool {
 
 fn default_source() -> String {
     "fact".into()
+}
+
+macro_rules! option_setter {
+    ($name:ident, $ty:ty) => {
+        pub fn $name(mut self, value: $ty) -> Self {
+            self.$name = Some(value);
+            self
+        }
+    };
+}
+
+macro_rules! string_setter {
+    ($name:ident) => {
+        pub fn $name(mut self, value: impl Into<String>) -> Self {
+            self.$name = Some(value.into());
+            self
+        }
+    };
+}
+
+macro_rules! tags_setter {
+    () => {
+        pub fn tags(mut self, tags: impl IntoIterator<Item = impl Into<String>>) -> Self {
+            self.tags = Some(tags.into_iter().map(Into::into).collect());
+            self
+        }
+    };
+}
+
+impl SetRequest {
+    string_setter!(memory_type);
+    tags_setter!();
+    option_setter!(ttl_seconds, i64);
+    option_setter!(confidence, f64);
+    string_setter!(if_match_sha256);
+
+    pub async fn send(
+        self,
+        client: &crate::Client,
+        options: crate::CallOptions,
+    ) -> Result<crate::CallResult<SetResponse>, crate::CallFailure> {
+        client.set_with_options(self, options).await
+    }
+}
+
+impl SearchRequest {
+    option_setter!(top_k, u32);
+    tags_setter!();
+    string_setter!(memory_type);
+    string_setter!(search_mode);
+    string_setter!(agent_id);
+    string_setter!(namespace_scope);
+    string_setter!(user_id);
+    string_setter!(session_id);
+
+    pub async fn send(
+        self,
+        client: &crate::Client,
+        options: crate::CallOptions,
+    ) -> Result<crate::CallResult<SearchResponse>, crate::CallFailure> {
+        client.search_with_options(self, options).await
+    }
 }

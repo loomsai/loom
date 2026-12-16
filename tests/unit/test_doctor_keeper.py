@@ -43,3 +43,18 @@ def test_an_unreadable_catalog_warns() -> None:
         mp.setattr(doctor, "_doctor_ch_query", boom)
         assert doctor._doctor_keeper_check(SimpleNamespace())[1] == doctor.WARN
     assert "keeper" in [n for n, _, _ in doctor._doctor_ch_read_checks(None)]
+
+
+@pytest.mark.parametrize(
+    ("enabled", "says"),
+    [(False, "leases and claims are KeeperMap keys"), (True, "the boot migrator's lock")],
+)
+def test_the_pass_line_names_what_keeper_holds(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool, says: str
+) -> None:
+    from server.core import pg
+
+    monkeypatch.setattr(pg, "enabled", lambda: enabled)
+    monkeypatch.setattr(doctor, "_doctor_ch_query", lambda *_: [_ZK, _LOCK])
+    _, grade, detail = doctor._doctor_keeper_check(SimpleNamespace())
+    assert grade == doctor.PASS and says in detail

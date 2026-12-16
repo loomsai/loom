@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -45,16 +46,16 @@ from server.code.app.common import (
     resolve_code_identity,
     schedule_code_trace,
 )
-from server.code.app.index import gitrepo, merge_shas, mirrors
+from server.code.app.index import gitrepo, history_bound, merge_shas, mirrors
 from server.code.app.index.bootstrap import history_enabled
 from server.code.app.spans import code_span, set_code_span_attributes
-from server.code.app.ttl_cache import TtlCache
 from server.code.domain.index import blame_introduced as intro
 from server.code.domain.index import blame_range as br
 from server.code.domain.index import symbol_history as sh
 from server.code.domain.index.compiler_tiers import state_value
-from server.code.domain.index.repos import default_git_dir
 from server.code.store.index import CodeRepo
+from server.core.ttl_cache import TtlCache
+from server.observability import degradations
 from server.settings import settings
 from server.tracker.domain import bisect as bi
 
@@ -65,20 +66,24 @@ _RELEASE_BASIS = "branch-cut tags (v<minor>.1.1-new dates); backport titles"
 # (git_dir, kind, key...) -> value; blame text, window graphs and branch points,
 # each `code_blame_cache_ttl_s`
 _CACHE: TtlCache[tuple[Any, ...], Any] = TtlCache(
-    lambda: settings.code_blame_cache_ttl_s, maxsize=512
+    lambda: settings.code_blame_cache_ttl_s, name="code.blame", maxsize=512
 )
 
 
 # (git_dir, base sha) -> (tip, the `base..tip` graph): the widest window read so
 # far for that base. History does not change, so a narrower window is derived from
 # it in memory (`br.subgraph`) and a newer tip adds only its own commits.
-_WIDE: dict[tuple[str, str], tuple[str, br.WindowGraph]] = {}
-# Bases held at once (each a graph of up to `code_blame_max_graph_commits` commits); a caller's
-# good_version picks the base, so the least recently used one is dropped.
-_WIDE_MAX = 4
+# Four bases are held at once (each a graph of up to `code_blame_max_graph_commits` commits);
+# a caller's good_version picks the base, so the least recently used one is dropped.
+_WIDE: TtlCache[tuple[str, str], tuple[str, br.WindowGraph]] = TtlCache(
+    math.inf, name="code.blame_wide", maxsize=4
+)
 # One build per (git_dir, base) at a time: concurrent ranges of one bisect (same
-# base, same parent) wait for the first instead of each walking history.
-_WIDE_LOCKS: dict[tuple[str, str], asyncio.Lock] = {}
+# base, same parent) wait for the first instead of each walking history. A lock dropped
+# while held lets one more build start beside it.
+_WIDE_LOCKS: TtlCache[tuple[str, str], asyncio.Lock] = TtlCache(
+    math.inf, name="code.blame_wide_locks", maxsize=1024
+)
 
 
 def reset_cache_for_tests() -> None:
@@ -134,37 +139,85 @@ def repo_siblings(org: str, ns: str) -> tuple[Any, list[Any]]:
     return mine, [c for c in cfgs if c.org == org and c.git_dir == mine.git_dir]
 
 
-async def history_git_dir(cfg: Any, op: str, *, head: str = "") -> tuple[str, str]:
-    """`mirrors.history_dir` for a read of `op`, the scalar entry's mirror when no
-    entry indexes the namespace."""
-    if cfg is None:
-        return default_git_dir(), ""
-    return await mirrors.history_dir(cfg, op=op, head=head)
-
-
 async def _namespace_head(repo: CodeRepo, org: str, ns: str) -> str:
     try:
         state = await repo.all_state(org, ns)
     except Exception as e:  # noqa: BLE001 — the mirror's ref is the fallback
+        degradations.partial("code_index", "branch_head_unread", e)
         logger.debug("blame_range: state read failed for %s: %s", ns, e)
         return ""
     return state_value(state, "git_head")
 
 
+async def indexed_head(repo: CodeRepo, org: str, ns: str) -> str:
+    """The namespace's indexed head for a bound; '' when nothing is indexed. A state read
+    that fails raises: only a namespace known to have no head is left unbounded."""
+    return state_value(await repo.all_state(org, ns), "git_head")
+
+
+class IndexedView:
+    """The commits a read through one namespace may answer about: those its indexed
+    head contains and, on the same mirror, those the indexed head of a namespace the
+    caller may read contains (a release-branch commit asked of the trunk, which that
+    branch's own namespace would answer too). The mirror's refs run ahead of an index
+    of an older commit; a commit outside the view reads as one the mirror lacks. The
+    other namespaces' heads are read once, and only when the own head does not hold
+    the commit. A head the caller read already is taken when it is set; an empty one
+    may be a read that failed, so it is read again here, where a failed read raises."""
+
+    def __init__(
+        self,
+        repo: CodeRepo,
+        org: str,
+        ns: str,
+        git_dir: str,
+        siblings: list[Any],
+        *,
+        head: str | None = None,
+    ) -> None:
+        self._repo, self._org, self._ns, self._git_dir = repo, org, ns, git_dir
+        self._others = [c.namespace for c in siblings if c.namespace != ns]
+        self._head = head or None
+        self._other_heads: list[str] | None = None
+
+    async def head(self) -> str:
+        """The namespace's indexed head; '' when nothing is indexed."""
+        if self._head is None:
+            self._head = await indexed_head(self._repo, self._org, self._ns)
+        return self._head
+
+    async def holds(self, sha: str) -> bool:
+        if await history_bound.contains(self._git_dir, await self.head(), sha):
+            return True
+        if self._other_heads is None:
+            readable, _skipped = await fanout.readable_subset(self._org, self._others)
+            heads = await asyncio.gather(
+                *(_namespace_head(self._repo, self._org, n) for n in readable)
+            )
+            self._other_heads = [h for h in heads if h]
+        for head in self._other_heads:
+            if await history_bound.contains(self._git_dir, head, sha):
+                return True
+        return False
+
+
 async def _resolve_ref(
-    repo: CodeRepo, org: str, git_dir: str, siblings: list[Any], text: str
+    repo: CodeRepo, org: str, git_dir: str, siblings: list[Any], text: str, view: IndexedView
 ) -> tuple[str, str]:
     """(sha, source) for one window end. A release minor resolves to the
     branch namespace's recorded head when one is configured, indexed and
     readable by the caller, else to the mirror's branch or `-new` tag; a
-    build to its tag; a sha through rev-parse."""
+    build to its tag; a sha through rev-parse. A commit read from the mirror
+    resolves only inside `view`: the first of a ref's candidates that is."""
     kind, value = br.classify_ref(text)
     if kind == "sha":
         try:
             out = await gitrepo.run(git_dir, "rev-parse", "--verify", "-q", f"{value}^{{commit}}")
-            return out.strip(), "sha"
-        except gitrepo.GitError:
+        except gitrepo.GitError as e:
+            if e.returncode != 1:  # 1: no such commit
+                degradations.partial("git_mirror", "window_unread", e)
             return "", ""
+        return (out.strip(), "sha") if await view.holds(out.strip()) else ("", "")
     if kind == "minor":
         branch_ns = next((c.namespace for c in siblings if c.git_branch == value), "")
         if branch_ns:
@@ -179,13 +232,17 @@ async def _resolve_ref(
         return "", ""
     try:
         text_out = await gitrepo.run(git_dir, "for-each-ref", "--format=%(objectname)", *patterns)
-    except gitrepo.GitError:
+    except gitrepo.GitError as e:
+        degradations.partial("git_mirror", "window_unread", e)
         return "", ""
-    shas = [line.strip() for line in text_out.splitlines() if line.strip()]
-    return (shas[0], "mirror_ref") if shas else ("", "")
+    for sha in (line.strip() for line in text_out.splitlines()):
+        if sha and await view.holds(sha):
+            return sha, "mirror_ref"
+    return "", ""
 
 
-async def _branch_points(git_dir: str) -> list[tuple[str, int, str]]:
+async def _branch_points(git_dir: str, effect: str) -> list[tuple[str, int, str]]:
+    """The release cuts, oldest first; a failed read notes `git_mirror: <effect>`."""
     key = (git_dir, "branch_points")
     hit = _CACHE.get(key)
     if hit is not None:
@@ -199,6 +256,7 @@ async def _branch_points(git_dir: str) -> list[tuple[str, int, str]]:
         )
     except gitrepo.GitError as e:
         logger.info("blame_range: branch points unread: %s", e)
+        degradations.partial("git_mirror", effect, e)
         return []
     points = br.parse_branch_points(text)
     _CACHE.put(key, points)
@@ -215,28 +273,35 @@ async def _resolve_window(
     inp: Any,
     head: str | None = None,
 ) -> Window:
-    """The blame window; `head`, when read already, is the namespace's indexed head."""
+    """The blame window; `head`, when read already, is the namespace's indexed head. An
+    end outside what the namespace's index holds does not resolve (`IndexedView`)."""
     w = Window(from_ref=inp.from_sha or inp.from_version, to_ref=inp.to_sha or inp.to_version)
+    view = IndexedView(repo, org, ns, git_dir, siblings, head=head)
     if w.to_ref:
-        w.to_sha, src = await _resolve_ref(repo, org, git_dir, siblings, w.to_ref)
+        w.to_sha, src = await _resolve_ref(repo, org, git_dir, siblings, w.to_ref, view)
         w.sources["to"] = src
     else:
-        w.to_sha = head if head is not None else await _namespace_head(repo, org, ns)
+        w.to_sha = await view.head()
         w.sources["to"] = "namespace_head"
-        if not w.to_sha and cfg is not None:
+        if not w.to_sha:  # nothing indexed yet: the mirror's branch
             try:
-                w.to_sha = await gitrepo.head_sha(git_dir, cfg.git_branch)
+                w.to_sha = await gitrepo.branch_tip(git_dir, cfg.git_branch)
+            except gitrepo.GitError as e:
+                degradations.partial("git_mirror", "window_unread", e)
+            if w.to_sha:
                 w.sources["to"] = "mirror_ref"
-            except gitrepo.GitError:
-                w.to_sha = ""
     if not w.to_sha:
         w.error = f"to did not resolve: {w.to_ref or '(namespace head)'}"
         return w
     if w.from_ref:
-        w.from_sha, src = await _resolve_ref(repo, org, git_dir, siblings, w.from_ref)
+        w.from_sha, src = await _resolve_ref(repo, org, git_dir, siblings, w.from_ref, view)
         w.sources["from"] = src
     else:
-        points = await _branch_points(git_dir)
+        points = await _branch_points(git_dir, "window_unread")
+        # The default start is a cut of this namespace's own history: one later than
+        # its head is no start for a window that ends at the head.
+        if points and not await history_bound.contains(git_dir, await view.head(), points[0][2]):
+            points = []
         w.from_sha = points[0][2] if points else ""
         w.from_ref = f"v{points[0][0]}.1.1-new" if points else ""
         w.sources["from"] = "default"
@@ -244,13 +309,17 @@ async def _resolve_window(
         w.error = f"from did not resolve: {w.from_ref or '(no release cut known)'}"
         return w
     try:
-        w.base_sha = (await gitrepo.run(git_dir, "merge-base", w.from_sha, w.to_sha)).strip()
+        w.base_sha = await gitrepo.merge_base(git_dir, w.from_sha, w.to_sha)
+        if not w.base_sha:
+            w.error = "from and to share no history"
+            return w
         times = await gitrepo.run(
             git_dir, "log", "--no-walk", "--format=%H %ct", w.base_sha, w.to_sha
         )
     except gitrepo.GitError as e:
         # git's stderr can name the mirror's path on this host: logged, not returned.
         logger.info("blame window commits unread: %s", e)
+        degradations.partial("git_mirror", "window_unread", e)
         w.error = "window commits unread"
         return w
     pairs = [ln.split() for ln in times.splitlines()]
@@ -268,7 +337,10 @@ async def _graph(git_dir: str, w: Window) -> br.WindowGraph:
     if hit is not None:
         return hit
     wide_key = (git_dir, w.base_sha)
-    lock = _WIDE_LOCKS.setdefault(wide_key, asyncio.Lock())
+    lock = _WIDE_LOCKS.get(wide_key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _WIDE_LOCKS.put(wide_key, lock)
     async with lock:
         hit = _CACHE.get(key)
         if hit is None:
@@ -280,9 +352,8 @@ async def _graph(git_dir: str, w: Window) -> br.WindowGraph:
 async def _window_graph(git_dir: str, w: Window, wide_key: tuple[str, str]) -> br.WindowGraph:
     """`base..to` from the widest graph held for `base` when it holds `to` or its tip
     is an ancestor of `to` (then only `^tip to` is read); a full read otherwise."""
-    held = _WIDE.pop(wide_key, None)
+    held = _WIDE.get(wide_key)
     if held is not None:
-        _WIDE[wide_key] = held  # most recently used last
         tip, wide = held
         sub = br.subgraph(wide, w.to_sha)
         if sub is not None:
@@ -293,19 +364,12 @@ async def _window_graph(git_dir: str, w: Window, wide_key: tuple[str, str]) -> b
             )
             grown = br.merge_graphs(wide, newer, w.to_sha)
             if not grown.truncated:
-                _hold(wide_key, w.to_sha, grown)
+                _WIDE.put(wide_key, (w.to_sha, grown))
             return grown
     g = br.parse_graph(await _rev_list(git_dir, f"{w.base_sha}..{w.to_sha}"), w.to_sha)
     if not g.truncated and (held is None or len(g.parents) > len(held[1].parents)):
-        _hold(wide_key, w.to_sha, g)
+        _WIDE.put(wide_key, (w.to_sha, g))
     return g
-
-
-def _hold(wide_key: tuple[str, str], tip: str, graph: br.WindowGraph) -> None:
-    _WIDE.pop(wide_key, None)
-    _WIDE[wide_key] = (tip, graph)
-    while len(_WIDE) > _WIDE_MAX:
-        _WIDE.pop(next(iter(_WIDE)))
 
 
 async def _rev_list(git_dir: str, *revs: str) -> str:
@@ -368,8 +432,13 @@ async def _blame_leg(git_dir: str, path: str, w: Window, start: int, end: int) -
         msg = str(e)
         if "no such path" in msg:
             leg.error = "no_such_path"
-        else:
-            leg.error = "timeout" if "timed out" in msg else "git_error"
+        elif "has only" in msg:  # git's answer: the range starts past the file's end
+            leg.error = "range_past_end"
+        elif isinstance(e, gitrepo.GitTimedOut):  # a limit: the same blame runs out again
+            leg.error = "timeout"
+        else:  # the blame or its window graph
+            leg.error = "git_error"
+            degradations.partial("git_mirror", "blame_unread", e)
         logger.info("blame_range: blame leg failed (%s): %s", leg.error, msg[:200])
     leg.ms = int((time.monotonic() - t0) * 1000)
     return leg
@@ -415,6 +484,7 @@ async def _ledger_leg(
     ok = True
     for res in results:
         if isinstance(res, BaseException):
+            degradations.partial("code_index", "merge_ledger_unread", res)  # beside `failed`
             logger.info("blame_range: ledger read failed: %s", res)
             ok = False
             continue
@@ -444,6 +514,7 @@ async def _tracker_side(
         )
     except TrackerUnavailable as e:
         logger.info("blame_range: qa unavailable on %s (%s)", tracker_ns, e)
+        degradations.partial("tracker", "blame_facts_unread", e)
         return {}, [], tracker_ns, False
     return facts, edges, tracker_ns, True
 
@@ -451,12 +522,12 @@ async def _tracker_side(
 def _fold_tracker(
     candidates: list[br.Candidate], facts: dict[int, dict[str, Any]], edges: list[dict[str, Any]]
 ) -> None:
-    from server.code.domain.index.symbol_history import _num
+    from server.code.domain.index.symbol_history import ref_number
 
     caused: dict[int, list[int]] = {}
     fixes: dict[int, list[int]] = {}
     for e in edges:
-        src, dst = _num(str(e.get("src_ref") or "")), _num(str(e.get("dst_ref") or ""))
+        src, dst = ref_number(str(e.get("src_ref") or "")), ref_number(str(e.get("dst_ref") or ""))
         rel, direction = str(e.get("rel_type") or ""), str(e.get("direction") or "")
         if src and dst and rel == "caused_by" and direction == "in":
             caused.setdefault(src, []).append(dst)
@@ -521,17 +592,24 @@ async def _symbol_and_comments(
         repo.review_comments_for(org, ns, [path], limit=120, humans_only=True),
         return_exceptions=True,
     )
-    rows: list[dict[str, Any]] = [] if isinstance(got[0], BaseException) else list(got[0])
-    comments: list[dict[str, Any]] = [] if isinstance(got[1], BaseException) else list(got[1])
-    for name, res in (("functions", got[0]), ("review comments", got[1])):
+    halves: list[list[dict[str, Any]]] = []
+    for name, res in (("enclosing_function", got[0]), ("review_comments", got[1])):
         if isinstance(res, BaseException):
+            degradations.partial("code_index", f"{name}_unread", res)
             logger.info("blame_range: %s read failed: %s", name, res)
+            res = []
+        halves.append(list(res))
+    rows, comments = halves
     sym = intro.enclosing_symbol(rows, start, end)
     return (dict(sym) if sym else {}), comments
 
 
 async def _no_symbol() -> tuple[dict[str, Any], list[dict[str, Any]]]:
     return {}, []
+
+
+async def _no_points() -> list[tuple[str, int, str]]:
+    return []
 
 
 def _order_view(candidates: list[br.Candidate]) -> list[dict[str, Any]]:
@@ -553,7 +631,7 @@ async def diff_kind(
     """(classify_diff of the PR's change to `path` (one path, or the tuple of paths a bisect
     candidate is judged on), whether its hunks land in the function named by `frames`,
     whether a git call ran): one `git diff -w -U0 <sha>^1 <sha> -- <paths>`, cached; a
-    failing call marks nothing."""
+    failing call marks nothing, and a failed read that is not a timeout is noted."""
     paths = (path,) if isinstance(path, str) else tuple(path)
     key = (git_dir, "diff", sha, paths)
     text: str | None = _CACHE.get(key)
@@ -573,6 +651,8 @@ async def diff_kind(
                 timeout_s=settings.code_blame_introduced_diff_timeout_s,
             )
         except gitrepo.GitError as e:
+            if not isinstance(e, gitrepo.GitTimedOut):
+                degradations.partial("git_mirror", "change_diff_unread", e)
             logger.info("blame_range: diff of %s failed: %s", sha[:12], str(e)[:160])
             return "", None, True
         _CACHE.put(key, text)
@@ -589,6 +669,7 @@ async def _issue_titles(
         items = await repo.items_by_number(org, ns, nums)
     except Exception as e:  # noqa: BLE001 — a promotion source, not a leg
         logger.info("blame_range: issue titles unread: %s", e)
+        degradations.partial("tracker", "issue_titles_unread", e)
         return {}
     return {n: str(r.get("title") or "") for n, r in items.items()}
 
@@ -682,7 +763,10 @@ async def _introduced_stage(
     return ranked, out
 
 
-async def handle_code_blame_range(input: Any) -> Any:
+async def handle_code_blame_range(input: Any, *, lines_only: bool = False) -> Any:
+    """`code.blame_range`. `lines_only`, for an in-process caller that keeps only the pull
+    requests and their lines (code.why): no tracker facts and no release points are read,
+    and no trace row is written, since the caller traces its own call."""
     require_code_intel()
     started = time.monotonic()
     org, ns = resolve_code_identity(input.org, input.namespace)
@@ -694,8 +778,7 @@ async def handle_code_blame_range(input: Any) -> Any:
         if cfg is not None and not (input.to_sha or input.to_version)
         else None
     )
-    git_dir, gap = await history_git_dir(cfg, "code.blame_range", head=head or "")
-    gh_repo = (cfg.repo if cfg is not None else "") or settings.code_repo
+    git_dir, gap = await mirrors.history_dir(cfg, op="code.blame_range", head=head or "")
     path = input.path.strip().lstrip("/")
     start, end, truncated = br.clamp_range(input.start_line, input.end_line)
     stage = str(getattr(input, "stage", "") or intro.STAGE_INTRODUCED)
@@ -725,6 +808,7 @@ async def handle_code_blame_range(input: Any) -> Any:
             qa=("", False),
             started=started,
             trace_run_id=trace_run_id,
+            traced=not lines_only,
             output_cls=CodeBlameRangeOutput,
             branch_points=[],
             stage_leg=stage_leg,
@@ -740,7 +824,7 @@ async def handle_code_blame_range(input: Any) -> Any:
             _ledger_leg(repo, org, ns, siblings, path, w),
             _blame_leg(git_dir, path, w, start, end),
             _indexed(repo, org, ns, path),
-            _branch_points(git_dir),
+            _no_points() if lines_only else _branch_points(git_dir, "release_points_unread"),
             _symbol_and_comments(repo, org, ns, path, start, end) if introduced else _no_symbol(),
         )
     stage_leg.comments = comments
@@ -761,13 +845,15 @@ async def handle_code_blame_range(input: Any) -> Any:
         ledger_rows,
         range_len=end - start + 1,
         branch_points=points,
-        repo=gh_repo,
+        repo=cfg.repo,  # past the window: only an entry's namespace has a mirror
+        git_remote=cfg.git_remote,
+        pr_source=cfg.pr_source,
         limit=max(input.limit, intro.STAGE_POOL) if introduced else input.limit,
     )
     await fill_merge_shas(git_dir, w.to_sha, candidates)
     tracker_ns, qa_ok = "", False
     facts: dict[int, dict[str, Any]] = {}
-    if candidates:
+    if candidates and not lines_only:
         with code_span("blame_range.qa", seeds=len(candidates)):
             facts, edges, tracker_ns, qa_ok = await _tracker_side(
                 org,
@@ -815,6 +901,7 @@ async def handle_code_blame_range(input: Any) -> Any:
         qa=(tracker_ns, qa_ok),
         started=started,
         trace_run_id=trace_run_id,
+        traced=not lines_only,
         output_cls=CodeBlameRangeOutput,
         branch_points=points,
         stage_leg=stage_leg,
@@ -863,6 +950,7 @@ async def _indexed(repo: CodeRepo, org: str, ns: str, path: str) -> bool:
     try:
         return path in await repo.live_paths_present(org, ns, [path])
     except Exception as e:  # noqa: BLE001 — a fact for the verdict, not a leg
+        degradations.partial("code_index", "path_presence_unread", e)
         logger.debug("blame_range: live_paths_present failed: %s", e)
         return False
 
@@ -884,6 +972,7 @@ def _finish(
     qa: tuple[str, bool],
     started: float,
     trace_run_id: str,
+    traced: bool,
     output_cls: Any,
     branch_points: list[tuple[str, int, str]],
     stage_leg: IntroducedLeg,
@@ -910,27 +999,28 @@ def _finish(
     latest = 0
     if blamed:
         latest = max(blamed, key=lambda c: (br.unix_of(c.merged_at), c.pr_number)).pr_number
-    schedule_code_trace(
-        org=org,
-        ns=ns,
-        op="code.blame_range",
-        query=f"{path}:{start}-{end}",
-        route="blame",
-        returned_ids=[f"pr:{c.pr_number}" for c in candidates],
-        returned_paths=[path],
-        returned_scores=[float(c.lines_blamed) for c in candidates],
-        top_k=inp.limit,
-        tokens_returned=0,
-        abstain=verdict == br.UNKNOWN,
-        retrieval_risk="low",
-        embedding_model="",
-        started_monotonic=started,
-        trace_run_id=trace_run_id,
-        consumer=inp.consumer,
-        agent=inp.agent,
-        user_id=inp.user_id,
-        verdict=verdict,
-    )
+    if traced:
+        schedule_code_trace(
+            org=org,
+            ns=ns,
+            op="code.blame_range",
+            query=f"{path}:{start}-{end}",
+            route="blame",
+            returned_ids=[f"pr:{c.pr_number}" for c in candidates],
+            returned_paths=[path],
+            returned_scores=[float(c.lines_blamed) for c in candidates],
+            top_k=inp.limit,
+            tokens_returned=0,
+            abstain=verdict == br.UNKNOWN,
+            retrieval_risk="low",
+            embedding_model="",
+            started_monotonic=started,
+            trace_run_id=trace_run_id,
+            consumer=inp.consumer,
+            agent=inp.agent,
+            user_id=inp.user_id,
+            verdict=verdict,
+        )
     set_code_span_attributes(route="blame", results=len(candidates), consumer=inp.consumer)
     return output_cls(
         verdict=verdict,
@@ -952,6 +1042,7 @@ def _finish(
         last_touched=list(stage_leg.last_touched),
         symbol=dict(stage_leg.symbol),
         lines=att.as_counts(),
+        unmapped_commits=list(att.unmapped_commits),
         legs={
             "blame": {
                 "status": "ok" if leg.ok else (leg.error or "skipped"),

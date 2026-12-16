@@ -1,4 +1,4 @@
-"""Unit tests for server/knowledge/app/conversation_search.py."""
+"""Unit tests for server/knowledge/app/conversation_search.py, the meaning leg."""
 
 from __future__ import annotations
 
@@ -13,8 +13,16 @@ from server.knowledge.app.conversation_search import (
     ConversationVectorQuery,
     vector_search,
 )
-from server.memory.domain.sensitivity import HELD_MARGIN
 from tests.unit._fake_credentials import AWS_KEY_ID, OPENAI_KEY
+from tests.unit.session_reach_fakes import everyone, no_directory_rows
+
+
+@pytest.fixture(autouse=True)
+def _no_namespace_directory(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Session reach reads the namespace directory; these tests have none."""
+    from server.knowledge.store import conversations as conversation_repo
+
+    monkeypatch.setattr(conversation_repo, "session_reach_rows", no_directory_rows)
 
 
 class StubCH:
@@ -36,6 +44,7 @@ def _q(**overrides) -> ConversationVectorQuery:
         "query_vec": [0.1] * 1536,
         "top_k": 10,
         "scope": WHOLE_NAMESPACE,
+        "reach": everyone("ns"),
     }
     base.update(overrides)
     return ConversationVectorQuery(**base)
@@ -46,7 +55,7 @@ def _row() -> dict[str, Any]:
         "thread_id": "t-1",
         "msg_id": "m-7",
         "role": "user",
-        "embedded_text": "deploy soon? " + "x" * 300,
+        "writer": "human:me@x",
         "ts": datetime(2026, 5, 17, 10, 0, tzinfo=UTC),
         "distance": 0.18,
     }
@@ -68,9 +77,10 @@ async def test_vector_search_default_filters_and_order() -> None:
     # Relevance gate: rows beyond max_distance are dropped in SQL.
     assert "cosineDistance(embedding, {q:Array(Float32)}) <= {maxd:Float64}" in sql
     assert params["model"] == "text-embedding-3-small"
+    # Only what the user and the assistant said; keys and the writer, no text.
+    assert "role IN ('user', 'assistant')" in sql
+    assert "SELECT thread_id, msg_id, role, ts, writer," in " ".join(sql.split())
     assert len(out) == 1 and isinstance(out[0], ConversationHit)
-    # The row stores the embedded text; a hit shows its first 240 characters.
-    assert out[0].content_excerpt == ("deploy soon? " + "x" * 300)[:240]
 
 
 @pytest.mark.asyncio
@@ -167,103 +177,6 @@ async def test_tolerates_non_datetime_ts_in_tie_break() -> None:
 
 
 @pytest.mark.asyncio
-async def test_the_substring_fallback_cuts_a_hit_as_the_vector_path_does(monkeypatch) -> None:
-    """With the embedder down, a hit is the turn's first 240 characters, no ellipsis."""
-    from server.knowledge.api.models_conversations import ConversationSearchInput
-    from server.knowledge.app import conversations as h
-    from server.knowledge.store import conversations as conversation_repo
-
-    content = "deploy " * 100  # 700 characters
-
-    async def fake_search_substring(*a, **k):
-        return [
-            conversation_repo.MessageRow(
-                org="o",
-                namespace="ns",
-                agent="a",
-                thread_id="t",
-                msg_id="m1",
-                role="user",
-                content=content,
-                ts=datetime(2026, 5, 17, 10, 0, tzinfo=UTC),
-            )
-        ]
-
-    monkeypatch.setattr(conversation_repo, "search_substring", fake_search_substring)
-    out = await h._search_substring_fallback(
-        ConversationSearchInput(org="o", namespace="ns", agent="a", query="deploy"),
-        ["ns"],
-        [],
-        scope=WHOLE_NAMESPACE,
-        saved_only=False,
-    )
-    [hit] = out.hits
-    assert hit.content_excerpt == content[:240]
-
-
-@pytest.mark.asyncio
-async def test_vector_search_holds_back_a_row_whose_text_reads_as_a_credential() -> None:
-    """An embedding row an earlier build wrote for a credential turn is never a hit, even
-    when the credential sits past the excerpt a hit shows."""
-    ch = StubCH()
-    ch.query_all_returns.append(
-        [
-            {
-                **_row(),
-                "msg_id": "m-key",
-                "embedded_text": "deploy soon? " + "x" * 300 + " " + AWS_KEY_ID,
-            },
-            {**_row(), "msg_id": "m-plain"},
-        ]
-    )
-    out = await vector_search(_q(), ch=ch)
-    assert [h.msg_id for h in out] == ["m-plain"]
-
-
-@pytest.mark.asyncio
-async def test_the_substring_fallback_holds_back_a_turn_that_reads_as_a_credential(
-    monkeypatch,
-) -> None:
-    """Spare rows are read, so a held-back turn does not leave the page short."""
-    from server.knowledge.api.models_conversations import ConversationSearchInput
-    from server.knowledge.app import conversations as h
-    from server.knowledge.store import conversations as conversation_repo
-
-    def turn(msg_id: str, content: str):
-        return conversation_repo.MessageRow(
-            org="o",
-            namespace="ns",
-            agent="a",
-            thread_id="t",
-            msg_id=msg_id,
-            role="user",
-            content=content,
-            ts=datetime(2026, 5, 17, 10, 0, tzinfo=UTC),
-        )
-
-    limits: list[int] = []
-
-    async def fake_search_substring(*a, limit, **k):
-        limits.append(limit)
-        return [
-            turn("m-key", "deploy with " + OPENAI_KEY),
-            turn("m2", "deploy"),
-            turn("m3", "deploy again"),
-        ]
-
-    monkeypatch.setattr(conversation_repo, "search_substring", fake_search_substring)
-    out = await h._search_substring_fallback(
-        ConversationSearchInput(org="o", namespace="ns", agent="a", query="deploy", top_k=2),
-        ["ns"],
-        [],
-        scope=WHOLE_NAMESPACE,
-        saved_only=False,
-    )
-    assert [hit.msg_id for hit in out.hits] == ["m2", "m3"]
-    assert limits == [2 + HELD_MARGIN]
-
-
-@pytest.mark.asyncio
 async def test_the_thread_list_shows_no_text_of_a_last_turn_that_reads_as_a_credential(
     monkeypatch,
 ) -> None:
@@ -304,48 +217,6 @@ async def test_the_thread_list_shows_no_text_of_a_last_turn_that_reads_as_a_cred
     ]
 
 
-@pytest.mark.asyncio
-async def test_a_live_excerpt_length_reaches_both_cuts(monkeypatch) -> None:
-    """conversation_search_excerpt_chars is read per search, by the vector path and the
-    fallback alike."""
-    from server.knowledge.api.models_conversations import ConversationSearchInput
-    from server.knowledge.app import conversations as h
-    from server.knowledge.store import conversations as conversation_repo
-    from server.settings import settings
-
-    monkeypatch.setattr(settings, "conversation_search_excerpt_chars", 12)
-    ch = StubCH()
-    ch.query_all_returns.append([_row()])
-    [hit] = await vector_search(_q(), ch=ch)
-    assert hit.content_excerpt == _row()["embedded_text"][:12]
-
-    content = "deploy " * 100
-
-    async def fake_search_substring(*a, **k):
-        return [
-            conversation_repo.MessageRow(
-                org="o",
-                namespace="ns",
-                agent="a",
-                thread_id="t",
-                msg_id="m1",
-                role="user",
-                content=content,
-                ts=datetime(2026, 5, 17, 10, 0, tzinfo=UTC),
-            )
-        ]
-
-    monkeypatch.setattr(conversation_repo, "search_substring", fake_search_substring)
-    out = await h._search_substring_fallback(
-        ConversationSearchInput(org="o", namespace="ns", agent="a", query="deploy"),
-        ["ns"],
-        [],
-        scope=WHOLE_NAMESPACE,
-        saved_only=False,
-    )
-    assert out.hits[0].content_excerpt == content[:12]
-
-
 def test_the_excerpt_setting_is_bounded_by_what_a_row_stores() -> None:
     """server.settings cannot import the knowledge plane, so the bound is a copy."""
     from annotated_types import Le
@@ -368,3 +239,25 @@ async def test_a_bounded_scope_rides_the_vector_statement() -> None:
     sql, params = ch.query_all_calls[0]
     assert "user_id = {scope_uid:String}" in sql
     assert params["scope_uid"] == "u-1"
+
+
+@pytest.mark.asyncio
+async def test_a_window_and_the_phrase_turns_ride_the_vector_statement() -> None:
+    ch = StubCH()
+    await vector_search(
+        _q(
+            since=datetime(2026, 11, 1, tzinfo=UTC),
+            until=datetime(2026, 11, 1, 23, 59, 59, 999000, tzinfo=UTC),
+            keys=[("t-1", "m-7")],
+            named_session=True,
+        ),
+        ch=ch,
+    )
+    sql, params = ch.query_all_calls[0]
+    assert (
+        "ts >= {since:DateTime64(3, 'UTC')}" in sql and "ts <= {until:DateTime64(3, 'UTC')}" in sql
+    )
+    assert params["until"] == "2026-11-01 23:59:59.999"
+    assert "(thread_id, msg_id) IN {keys:Array(Tuple(String, String))}" in sql
+    assert params["keys"] == [("t-1", "m-7")]
+    assert "thread_id NOT IN ('', '-')" in sql

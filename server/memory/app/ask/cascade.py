@@ -15,11 +15,13 @@ from server.knowledge.app.source_corpus import LostCorpus
 from server.memory.app.ask.identifiers import _technical_identifiers
 from server.memory.app.ask.pool import _AskRun
 from server.memory.app.ask.reader import _AskReader
-from server.memory.app.ask.result import _by_keys, _keys_cited, _keys_of
+from server.memory.app.ask.result import _keys_cited, _keys_of
 from server.memory.app.ask.retrieval_legs import _order_window_turns
 from server.memory.app.ask.source_context import cancel_and_drain
 from server.memory.app.ask.state import _LAST_SYNTH_MODEL, _retain_task_result
 from server.memory.app.ask.synthesis import _not_recorded_second, _synthesize
+from server.memory.domain.ask_definitions import evidence_rows, holds_definitions_of_one_name
+from server.observability import degradations
 
 
 @dataclass(slots=True)
@@ -59,7 +61,6 @@ def _route_tier(
     llm_cheap: Any,
     llm_mid: Any,
     hedge_ident: str,
-    as_of: Any,
     budget_ratio: float,
     route_prior: str | None,
     route_prior_max_cheap: float | None,
@@ -96,7 +97,6 @@ def _route_tier(
                     len(str(getattr(m, "content_excerpt", "") or "")) for m in run.memories
                 )
                 // 4,
-                as_of=as_of is not None,
                 budget_ratio=float(budget_ratio or 0.0),
                 query=run.query_text,
             ),
@@ -270,7 +270,6 @@ async def _first_answer(run: _AskRun, reader: _AskReader, ans: _AskAnswer, *, ll
                 run.memories,
                 reader.answer_chars,
                 hedge_ident=reader.hedge_ident,
-                as_of=reader.as_of,
                 stage="ask_synthesize_strong",
                 recent_block=reader.recent_block,
                 presupposition=reader.presupposition,
@@ -384,7 +383,6 @@ async def _deep_answer(
                 run.memories + extra,
                 reader.answer_chars,
                 hedge_ident=reader.hedge_ident,
-                as_of=reader.as_of,
                 stage="ask_synthesize_deep",
                 recent_block=reader.recent_block,
                 presupposition=reader.presupposition,
@@ -569,7 +567,7 @@ async def _audit_answer(
             llm_cheap if llm_cheap is not None else llm,
             question,
             ans.answer,
-            _by_keys(run.memories, ans.cited),
+            evidence_rows(run.memories, ans.cited),
         )
 
         async def _deferred_judge() -> Any:
@@ -577,7 +575,9 @@ async def _audit_answer(
 
     elif bool(_settings.memory_ask_consistency_check) and _cons_mode != "deferred":
         judge = llm_cheap if llm_cheap is not None else llm
-        verdict = await _ac.check(judge, question, ans.answer, _by_keys(run.memories, ans.cited))
+        verdict = await _ac.check(
+            judge, question, ans.answer, evidence_rows(run.memories, ans.cited)
+        )
 
     # Fall back to citing all grounding memories when the model emitted no
     # parseable markers.
@@ -608,11 +608,19 @@ async def _audit_answer(
     # window. The write hashes the window off the request path.
     if codes_only():
         return verdict, note, premise_text, None
+    # An answer a fallback served is no precedent: its reuse would drop the `degraded`.
+    # Nor is one a cut read built (a code grounding search's literal read), nor one over
+    # definitions of one name: a second claim written, or an exception recorded or
+    # removed, changes the right answer and no row of the window. Nor one over a row a
+    # memory it rests on changed under: settling that note changes no row either.
     _precedent_eligible = bool(
         precedent_key
         and marked_cited
+        and not holds_definitions_of_one_name(run.memories)
+        and not any(getattr(m, "upstream_changed", None) for m in run.memories)
         and not ans.deep_fired
         and not _policy.cheap_answer_failed(ans.answer, ans.cited)
+        and degradations.keepable()
     )
     _prec_synth_model = _LAST_SYNTH_MODEL.get() or str(getattr(ans.client, "model", "") or "")
     _prec_cited, _prec_answer = list(ans.cited), ans.answer

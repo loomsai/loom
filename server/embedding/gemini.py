@@ -3,9 +3,9 @@ GOOGLE_API_KEY.
 
 Generative Language API: `:embedContent` for one text, `:batchEmbedContents`
 for a batch. The key rides the `x-goog-api-key` header, never the URL, so it
-stays out of request logs. Responses carry no usage block: billed tokens are
-always 0, and the token count is a cl100k estimate used only for the size
-guard and the cache-savings figure.
+stays out of request logs. Responses carry no usage block, so each call is
+reported (`report_embed`) at a cl100k count of what it sent, marked estimated;
+the same count is the size guard and the cache-savings figure.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from typing import Any, ClassVar
 
 from server.clients._http import get_model_client as _http_client
 from server.clients._http_errors import raise_for_status_with_detail as _raise_for_status
+from server.clients._retry import unavailable_after_retries
 from server.core.provider_keys import provider_key
 from server.embedding._cache import cached_embed, last_tier
 from server.embedding._provider import (
@@ -27,6 +28,7 @@ from server.embedding._provider import (
     vector,
 )
 from server.llm import customer
+from server.observability.cost_accumulator import report_embed
 from server.observability.genai import embedding_span
 from server.observability.provider_health import recording
 
@@ -38,6 +40,8 @@ _HEALTH = "gemini:embeddings"
 
 
 class GeminiEmbedder:
+    # The module that reports this client's usage (usage meter).
+    usage_reporter: ClassVar[str] = "server.embedding.gemini"
     # The most tokens one input may hold; a longer one is refused before the call.
     max_input_tokens: ClassVar[int] = _MAX_INPUT_TOKENS
     DEFAULT_DIMS: ClassVar[dict[str, int]] = {
@@ -93,13 +97,15 @@ class GeminiEmbedder:
         # is the caller's to fix, not a provider failure for /v1/health to report.
         who = await customer.require()
         check_size(text, _MAX_INPUT_TOKENS, "gemini-embedding-001")
-        with recording(_HEALTH):
+        with unavailable_after_retries("gemini", self.model_name), recording(_HEALTH):
             return await self._embed_one_raw_inner(text, who)
 
     async def _embed_one_raw_inner(self, text: str, who: customer.Customer) -> list[float]:
         async for attempt in retrying():
             with attempt:
                 data = await self._post(self._endpoint, self._content_request(text), who)
+                # Billed once answered, whether or not the answer then parses.
+                report_embed(self.model_name, self._count_tokens(text), estimated=True)
                 return vector(data["embedding"]["values"], self.dim)
         raise RuntimeError("embedding retry loop exited without result")
 
@@ -145,10 +151,12 @@ class GeminiEmbedder:
             for _, text in batch:
                 check_size(text, _MAX_INPUT_TOKENS, "gemini-embedding-001")
             payload: dict[str, object] = {"requests": [self._content_request(t) for _, t in batch]}
-            with recording(_HEALTH):
+            with unavailable_after_retries("gemini", self.model_name), recording(_HEALTH):
                 async for attempt in retrying():
                     with attempt:
                         data = await self._post(self._batch_endpoint, payload, who)
+                        sent = sum(self._count_tokens(text) for _, text in batch)
+                        report_embed(self.model_name, sent, estimated=True)
                 # batchEmbedContents answers in request order with no per-entry
                 # index, so map by position; a short answer is a hard failure,
                 # never a silent misalignment.

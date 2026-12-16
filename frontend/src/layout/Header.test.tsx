@@ -102,6 +102,8 @@ describe("Header", () => {
     await waitFor(() => expect(listMine).toHaveBeenCalled());
     await userEvent.setup().hover(screen.getByRole("button", { name: "New" }));
     expect(await screen.findByRole("tooltip")).toHaveTextContent("New");
+    // the tooltip only repeats the name: it is not read again as the description
+    expect(screen.getByRole("button", { name: "New" })).not.toHaveAttribute("aria-describedby");
   });
 
   it("keeps New's focus when the window crosses lg and its tooltip comes or goes", async () => {
@@ -146,6 +148,40 @@ describe("Header", () => {
     expect(listMine.mock.calls.length).toBeLessThanOrEqual(1);
   });
 
+  // Fails if a repository's trunk offers a memory or a document its review leaves out, to a
+  // maintainer as a live menu, or to a reader as "Needs writer", a role a repository never
+  // grants.
+  for (const role of ["viewer", "admin"] as const) {
+    it(`leaves New out on a repository's trunk (${role})`, async () => {
+      const trunk: MyNamespaceEntry = { ...jwtOnly[0], namespace: "code-shop", role, kind: "code" };
+      listMine.mockResolvedValue([trunk]);
+      useStore.setState({
+        identity: { ...identity, namespace: "code-shop" },
+        myNamespaces: [trunk],
+        whoami: { authenticated: true, subject: "maya", org: "dev", roles: [], namespaces: ["code-shop"] },
+      });
+      render(<Header />);
+      // The role comes from the store's rows at once: no list_mine read to wait for.
+      await act(async () => {});
+      expect(screen.queryByRole("button", { name: "New" })).toBeNull();
+      expect(screen.queryByText(/Needs writer/)).toBeNull();
+    });
+  }
+
+  // Fails if a dialog opened on a memory namespace stays open, adding there, after a switch
+  // to a code namespace.
+  it("closes an open New dialog on a switch to a code namespace", async () => {
+    listMine.mockResolvedValue(jwtOnly);
+    useStore.setState({ whoami: { authenticated: true, subject: "w@example.com", org: "dev", roles: ["WRITER"] } });
+    useNewDialogs.setState({ memory: true });
+    render(<Header />);
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+    const code: MyNamespaceEntry = { ...jwtOnly[0], namespace: "code-shop", kind: "code" };
+    act(() => useStore.setState({ identity: { ...identity, namespace: "code-shop" }, myNamespaces: [code] }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(useNewDialogs.getState().memory).toBe(false);
+  });
+
   it("never locks New while the role is unknown", async () => {
     listMine.mockRejectedValue(new Error("offline"));
     useStore.setState({ whoami: { authenticated: true, subject: "w@example.com", org: "dev", roles: ["WRITER"] } });
@@ -156,16 +192,17 @@ describe("Header", () => {
 
   // The placeholder drawn before the search's body loads makes the body's checks, the
   // token's claims included, so it does not change when the body arrives.
-  it("offers asking in the search's placeholder only where the search will, not with auth off", () => {
+  it("offers asking in the search's placeholder only where the search will, with auth off too", () => {
     viewport = 1440;
     auth.off = false;
     listMine.mockResolvedValue(jwtOnly);
     const { unmount } = render(<Header />);
     expect(screen.getByLabelText("Search Loom")).toHaveAttribute("placeholder", "Search or ask a question");
     unmount();
+    // With auth off Ask AI answers as the single user.
     auth.off = true;
     const again = render(<Header />);
-    expect(screen.getByLabelText("Search Loom")).toHaveAttribute("placeholder", "Search profile, memories, library…");
+    expect(screen.getByLabelText("Search Loom")).toHaveAttribute("placeholder", "Search or ask a question");
     again.unmount();
     // An org-wide token keeps the assistant from answering, so the search won't offer it.
     auth.off = false;
@@ -278,6 +315,41 @@ it("names the account menu after the signed-in subject and org", async () => {
   const menu = await screen.findByRole("menu", { name: "Signed in as w@example.com, org dev" });
   expect(screen.getByText("Signed in as").closest("[aria-hidden='true']")).not.toBeNull();
   expect(menu).toContainElement(screen.getByRole("menuitem", { name: "Settings" }));
+});
+
+// With auth off nobody signs in: the menu says the page acts as the single user, and has
+// no Sign out, which would end no session, even with a token stored here (boot signs it out).
+it("says sign-in is off and offers no Sign out, with auth off", async () => {
+  auth.off = true;
+  listMine.mockResolvedValue(jwtOnly);
+  useStore.setState({
+    whoami: { authenticated: true, subject: "you", org: "acme", roles: ["PLATFORM_ADMIN"], namespaces: ["local"] },
+  });
+  const { unmount } = render(<Header />);
+  await userEvent.click(screen.getByRole("button", { name: "Account: you" }));
+  const menu = await screen.findByRole("menu", { name: "Sign-in is off. Acting as you, org acme" });
+  expect(menu).toContainElement(screen.getByRole("menuitem", { name: "Settings" }));
+  expect(screen.queryByRole("menuitem", { name: "Sign out" })).toBeNull();
+  expect(screen.queryByText("Signed in as")).toBeNull();
+  unmount();
+  localStorage.setItem("loom_token_v1", "leftover.token.sig");
+  try {
+    render(<Header />);
+    await userEvent.click(screen.getByRole("button", { name: "Account: you" }));
+    await screen.findByRole("menu");
+    expect(screen.queryByRole("menuitem", { name: "Sign out" })).toBeNull();
+  } finally {
+    localStorage.removeItem("loom_token_v1");
+  }
+});
+
+it("offers Sign out to a signed-in person", async () => {
+  listMine.mockResolvedValue(jwtOnly);
+  useStore.setState({ whoami: { authenticated: true, subject: "w@example.com", org: "dev", roles: ["WRITER"] } });
+  render(<Header />);
+  await userEvent.click(screen.getByRole("button", { name: "Account: w@example.com" }));
+  await screen.findByRole("menu");
+  expect(screen.getByRole("menuitem", { name: "Sign out" })).toBeInTheDocument();
 });
 
 // A header menu's trigger keeps the menu's open state, which its open style reads, also

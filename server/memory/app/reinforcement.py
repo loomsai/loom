@@ -39,6 +39,11 @@ REINFORCEMENT_PERSISTED_COLS: dict[str, Any] = {
     "memory_key": "",
     "reinforcement_count": 1,
     "last_reinforced_at": None,
+    # The usage totals of the memory the row was folded for (`usage_counters.folded_join`).
+    "memory_id": "00000000-0000-0000-0000-000000000000",
+    "evidence_total": 0,
+    "recall_total": 0,
+    "last_recalled_at": datetime(1970, 1, 1),  # never recalled
     "version": 0,
 }
 

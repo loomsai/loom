@@ -1,0 +1,5 @@
+-- No statement: this file raises the build's schema version past the first build that
+-- knows the `slack` source kind (`SLACK_SOURCE_MIGRATION` in
+-- server/knowledge/domain/sources.py). knowledge.source.add and knowledge.source.update
+-- write a `slack` source only once every live process runs this version
+-- (`machines.fleet_at`): an older build's sync would run its folder turn on such a row.

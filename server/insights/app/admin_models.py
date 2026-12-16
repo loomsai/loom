@@ -72,10 +72,42 @@ class RatelimitSetInput(BaseModel):
     namespace: str | None = None
     org: str | None = None
     op_class: str
-    # Finite: stored and adopted by every process.
-    capacity: float | None = Field(None, gt=0, allow_inf_nan=False)
+    # Finite: stored and adopted by every process. At least the one token a call costs.
+    capacity: float | None = Field(None, ge=1, allow_inf_nan=False)
     rate: float | None = Field(None, ge=0, allow_inf_nan=False)
     clear: bool = False
+
+
+class TenantQuotaSetInput(BaseModel):
+    """Install an org's own limit on one unit ({org, unit, limit}), or remove it so the
+    deployment's default applies again ({org, unit, clear: true})."""
+
+    org: str = Field(min_length=1, max_length=256)
+    # memories and documents: live heads; code_repos: active repository indexes.
+    unit: Literal["memories", "documents", "code_repos"]
+    limit: int | None = Field(None, ge=1, le=2**53)
+    clear: bool = False
+
+    @model_validator(mode="after")
+    def _limit_or_clear(self) -> TenantQuotaSetInput:
+        if self.clear == (self.limit is not None):
+            raise ValueError("exactly one of limit or clear: true")
+        return self
+
+
+class TenantInflightSetInput(BaseModel):
+    """Install an org's own in-flight request cap per process ({org, per_process}), or
+    remove it so the deployment's formula applies again ({org, clear: true})."""
+
+    org: str = Field(min_length=1, max_length=256)
+    per_process: int | None = Field(None, ge=1, le=100_000)
+    clear: bool = False
+
+    @model_validator(mode="after")
+    def _cap_or_clear(self) -> TenantInflightSetInput:
+        if self.clear == (self.per_process is not None):
+            raise ValueError("exactly one of per_process or clear: true")
+        return self
 
 
 class SettingsListInput(BaseModel):
@@ -220,6 +252,12 @@ class EventTailRow(BaseModel):
     error_code: str
     request_id: str
     trace_id: str
+    # The size a `context.pack` row recorded, in tokens: the pack as returned, and each
+    # section's own estimate by name, taken before the pack was cut to its budget. Both
+    # are null on a row of another operation, on a pack row that holds no size, and on a
+    # row marked private.
+    pack_tokens: int | None = None
+    pack_sections: dict[str, int] | None = None
 
 
 class EventsTailOutput(BaseModel):
@@ -321,6 +359,28 @@ class RatelimitSetOutput(BaseModel):
     cleared: bool | None = None
 
 
+class TenantQuotaSetOutput(BaseModel):
+    ok: bool
+    org: str
+    unit: str
+    # The org's own limit now; null once cleared (the default applies).
+    limit: int | None
+    # The org's own limit before; null when the default applied.
+    previous: int | None
+
+
+class TenantInflightSetOutput(BaseModel):
+    ok: bool
+    org: str
+    # The org's own cap now; null once cleared (the formula applies).
+    per_process: int | None
+    # The org's own cap before; null when the formula applied.
+    previous: int | None
+    # The request cap the answering process applies to the org now: its own cap held to
+    # the request pool less the tenant reserve, or the formula's share; 0 = no cap.
+    applied: int
+
+
 class SettingRow(BaseModel):
     name: str
     env: str
@@ -340,6 +400,15 @@ class SettingRow(BaseModel):
 
 class SettingsListOutput(BaseModel):
     settings: list[SettingRow]
+
+
+class CellSettingRow(SettingRow):
+    # True: `value` is the first characters of a longer text value.
+    value_truncated: bool
+
+
+class CellSettingsListOutput(BaseModel):
+    settings: list[CellSettingRow]
 
 
 class SettingsHistoryInput(BaseModel):
@@ -367,10 +436,47 @@ class SettingsHistoryOutput(BaseModel):
     changes: list[SettingChange]
 
 
+class CellSettingChange(SettingChange):
+    # True: `value` (or `previous`) is the first characters of its longer JSON text.
+    value_truncated: bool
+    previous_truncated: bool
+
+
+class CellSettingsHistoryOutput(BaseModel):
+    changes: list[CellSettingChange]
+
+
+class SettingWarningSource(BaseModel):
+    org: str
+    namespace: str
+    name: str
+    # Seconds between the source's last two turns that ended without an error.
+    gap_seconds: int
+
+
+class SettingWarning(BaseModel):
+    """What a stored change means for sources already there. `bound_shorter_than_turns`:
+    a copy bound is now shorter than the time between the turns of `sources` and of
+    `more` others, so their copies are withheld or deleted between turns.
+    `interval_reaches_bound`: the full sync interval is now at or above a copy bound.
+    `advice_unavailable`: the change is stored and the sources could not be checked."""
+
+    code: Literal["bound_shorter_than_turns", "interval_reaches_bound", "advice_unavailable"]
+    setting: str
+    # The value before the change and where it came from: undo by setting it back when
+    # `previous_source` is `override`, by a reset when it is another source.
+    previous: Any = None
+    previous_source: str | None = None
+    sources: list[SettingWarningSource] = []
+    # Sources outside the bound beyond the ones named.
+    more: int = 0
+
+
 class SettingSetOutput(BaseModel):
     ok: bool
     # None after clearing the override of a setting this build does not have.
     setting: SettingRow | None
+    warnings: list[SettingWarning] = []
 
 
 class FleetCostRow(BaseModel):

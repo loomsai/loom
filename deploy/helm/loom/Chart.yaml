@@ -2,10 +2,10 @@ apiVersion: v2
 name: loom
 description: Loom on Kubernetes, N identical replicas over one ClickHouse service.
 type: application
-version: 0.3.0
-appVersion: "1.3.0"
+version: 0.4.0
+appVersion: "1.4.1"
 kubeVersion: ">=1.27.0-0"
-home: https://clickhouse.github.io/loom/
+home: https://loom.clickhouse.com/docs/
 sources:
   - https://github.com/ClickHouse/loom
 keywords:

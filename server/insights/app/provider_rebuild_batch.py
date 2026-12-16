@@ -6,11 +6,13 @@ full rows only after the entire batch validates. Source rows stay untouched.
 """
 
 import asyncio
+import logging
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from server.code.domain.extract.lang_reference import unembedded_by_design
 from server.core.repo_base import _CHClient
 from server.embedding.embedder import Embedder
 from server.insights.domain.provider_rebuild import EMBEDDING_SURFACES
@@ -43,9 +45,22 @@ SPECIAL_TEXT_TABLES = frozenset({"categories", "chunks", "code_chunks", "qa_item
 PASSAGE_TABLES = frozenset({"conversation_embeddings", "memory_chunks", "session_summaries"})
 _CALL_BATCH = 64
 
+log = logging.getLogger(__name__)
+
+
+def _types(error: BaseException) -> str:
+    """The error's type, or a group's leaf types (a raw target's TaskGroup raises one)."""
+    if isinstance(error, BaseExceptionGroup):
+        return ", ".join(sorted({_types(child) for child in error.exceptions}))
+    return f"{type(error).__module__}.{type(error).__qualname__}"
+
 
 class RebuildBatchError(ValueError):
     """A safe status code, never source content or an upstream provider body."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
 
 
 @dataclass(frozen=True)
@@ -168,8 +183,10 @@ def _inputs(
     for index, row in enumerate(rows):
         if "embedding_model" not in row or any(column not in row for column in columns):
             raise RebuildBatchError("incomplete_source_row")
-        if row.get("tombstoned_at") is not None:
-            continue
+        if row.get("tombstoned_at") is not None or unembedded_by_design(
+            row.get("embed_last_error")
+        ):
+            continue  # a code row left without a vector on purpose stays without one
         text = _source_text(table, row, index, source_texts)
         if table in PASSAGE_TABLES and (index in held or reads_high(text)):
             continue
@@ -237,6 +254,8 @@ def _empty_target_row(table: str, row: Mapping[str, Any], model: str) -> dict[st
     }.items():
         if name in result:
             result[name] = value
+    if unembedded_by_design(row.get("embed_last_error")):
+        result["embed_last_error"] = row["embed_last_error"]
     return result
 
 
@@ -258,8 +277,10 @@ async def rebuild_batch(
     and accepts it. A memory chunk stored without a vector is staged without one
     too when a key touches it in the text it makes with the run of its session's
     chunks without a vector around it: the write path held it as part of a key
-    cut across chunks. Any other row stored without a vector (a failed embed, or a row a
-    rebuild staged while its org's model calls were off) is embedded.
+    cut across chunks. A code row marked unembedded by design (a reference fixture, an
+    `embed_exclude` path) is staged without a vector and keeps its marker. Any other row
+    stored without a vector (a failed embed, or a row a rebuild staged while its org's
+    model calls were off) is embedded.
 
     The caller must hydrate tracker text from its source and supply every stored
     column. Tombstones remain tombstones and are never sent to the provider.
@@ -295,7 +316,9 @@ async def rebuild_batch(
                 break
             except customer.SwitchUnread:
                 raise  # not a provider failure: the step waits for the switch to be read
-            except Exception:  # noqa: BLE001 — provider errors must not expose keys or source text in status
+            except Exception as error:  # noqa: BLE001 — provider errors must not expose keys or source text in status
+                # The types alone: a message can quote a provider's response or stored text.
+                log.warning("embedding provider failed in a rebuild batch (%s)", _types(error))
                 raise RebuildBatchError("embedding_provider_failed") from None
             _validate_vectors(produced, len(part), target.dim)
             for i, vector in zip(part, produced, strict=True):

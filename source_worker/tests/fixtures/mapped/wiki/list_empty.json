@@ -1,0 +1,19 @@
+{
+  "name": "get-recent-changes",
+  "arguments": {
+    "user": "scope-0002"
+  },
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "Changes: (none)\nWiki: wiki.example.test"
+      }
+    ],
+    "isError": false,
+    "structuredContent": {
+      "changes": [],
+      "wiki": "wiki.example.test"
+    }
+  }
+}

@@ -34,6 +34,10 @@ Two commands do the work:
 `version`. A re-import supersedes under `ReplacingMergeTree(version)` and the row count stays
 the same.
 
+A run over a lesson already imported keeps its pin, its review status and its character
+limit, so a rejected lesson stays rejected. The stored rejection reason is kept while the
+export holds the text that was rejected; a lesson imported with other text stores none.
+
 ## 1. Dry-run
 
 No writes. The dry run checks that every timestamp parses, prints the kind → type and TTL
@@ -58,6 +62,12 @@ loom import-clickgap \
   --sqlite .../memory.db --org <org> --namespace clickgap --agent clickgap
 ```
 
+Under the Postgres memory authority (`LOOM_STORAGE_AUTHORITY=postgres`), run it while a Loom
+server of the deployment is up: each batch commits to Postgres and waits for the server's
+publication lanes to send it to ClickHouse. With no server up, the first batch answers
+`PUBLICATION_PENDING` after `LOOM_PG_REQUEST_LEASE_SECONDS` and the import stops; what it
+committed is published once a server starts, and a second run writes the rest.
+
 `--agent` defaults to `clickgap`; `--batch-size` sets rows per ClickHouse insert (default
 1000). The verification block at the end prints, and fails the run (exit 1) on:
 
@@ -65,6 +75,13 @@ loom import-clickgap \
 - wrong-model embedding rows (must be 0);
 - the permanent (no-TTL) row count;
 - the highest `recall_count`, read back.
+
+Before its first write the importer asks whether a
+[required regression suite](../architecture/regression-suites.md#a-batch-write) of the
+destination holds any lesson. If one does, it prints how many of the lessons are held,
+writes nothing and exits 1. Record passing results for those lessons
+(`knowledge.suites.submit_results`), or import into a namespace whose required suites do
+not cover `lesson_` keys, then run it again.
 
 `lesson_recalls` (the per-recall event log) is **not** imported by default: the
 denormalized `recall_count` columns already carry the ranking signal. Pass

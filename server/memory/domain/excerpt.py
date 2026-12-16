@@ -6,6 +6,8 @@ limit and shape.
 
 from __future__ import annotations
 
+import json
+
 from server.memory.domain.import_keys import is_import_key
 from server.settings import settings
 
@@ -44,3 +46,27 @@ def build_excerpt(
         budget = max(0, limit - len(suffix))
         return serialized_value[:budget] + suffix
     return serialized_value[:limit]
+
+
+def _readable_json(raw: str) -> str:
+    """Render a complete JSON preview without asking the model to decode escapes."""
+    if "\\u" not in raw or not raw.startswith(('"', "{", "[")):
+        return raw
+    try:
+        value = json.loads(raw)
+        if not isinstance(value, (str, dict, list)):
+            return raw
+        readable = json.dumps(value, ensure_ascii=False)
+        # A lone surrogate is valid escaped JSON, but not valid UTF-8.
+        readable.encode("utf-8")
+    except (ValueError, RecursionError):
+        return raw
+    return readable
+
+
+def readable_excerpt(excerpt: str, *, memory_key: str = "") -> str:
+    """Render a model-facing excerpt while preserving its retrieval key."""
+    suffix = f" (#{memory_key})" if memory_key else ""
+    if suffix and excerpt.endswith(suffix):
+        return _readable_json(excerpt.removesuffix(suffix)) + suffix
+    return _readable_json(excerpt)

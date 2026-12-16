@@ -14,11 +14,13 @@ import {
   bindableRecords,
   contractRows,
   defaultNamespaceFor,
+  FILLS_NOTE,
   parseClickHouseUrl,
   sourceAddBody,
   sourceFormProblems,
   templatesFile,
   trackerStatus,
+  UNFILLED_NOTE,
   type InspectedTable,
   type SourceMapping,
   type TrackerContractCatalogue,
@@ -393,6 +395,31 @@ describe("Add a tracker", () => {
     expect(await axeViolations(document.body)).toEqual([]);
   });
 
+  it("connect: says what fills the database and links to the docs", async () => {
+    render(
+      <RegisterTrackerSourceDialog
+        open
+        org="dev"
+        repo="Acme/kj"
+        takenNames={[]}
+        onOpenChange={() => {}}
+        onRegistered={() => {}}
+      />,
+    );
+    const d = await screen.findByRole("dialog");
+    expect(within(d).getByText(FILLS_NOTE)).toBeInTheDocument();
+    // The sentence describes the field; the link is its own stop after it.
+    expect(within(d).getByLabelText(/^Database/)).toHaveAccessibleDescription(FILLS_NOTE);
+    const link = within(d).getByRole("link", { name: "Set up a feed (opens in a new tab)" });
+    expect(link).toHaveAttribute(
+      "href",
+      "https://loom.clickhouse.com/docs/features/tracker/overview#what-fills-a-tracker",
+    );
+    expect(link).toHaveAttribute("target", "_blank");
+    expect(unlabeledControls(document.body)).toEqual([]);
+    expect(await axeViolations(document.body)).toEqual([]);
+  });
+
   it("connect: the proposed name follows the repository chips", async () => {
     render(
       <RegisterTrackerSourceDialog
@@ -452,6 +479,30 @@ describe("Add a tracker", () => {
     expect(vi.mocked(addTrackerSource).mock.calls[0][0]).not.toHaveProperty("mapping");
   });
 
+  it("the done step says the admins of a closed namespace add its readers", async () => {
+    vi.mocked(inspectTrackerSource).mockResolvedValueOnce({
+      ...INSPECTED,
+      proposal: { mode: "views", roles: {}, fields: {}, mapping: null },
+    });
+    const namespaces: TrackerSourceAddResult["namespaces"] = [
+      { namespace: "tracker-kj", repos: ["Acme/kj"], classification: "restricted", join_policy: "closed" },
+    ];
+    vi.mocked(addTrackerSource)
+      .mockResolvedValueOnce(result({ namespaces }))
+      .mockResolvedValueOnce(result({ namespaces, dry_run: false, written: true }));
+    render(
+      <RegisterTrackerSourceDialog open org="dev" repo="Acme/kj" onOpenChange={() => {}} onRegistered={() => {}} />,
+    );
+    await toMap();
+    fireEvent.click(screen.getByRole("button", { name: /^Check$/ }));
+    expect(await screen.findByText("Ready to add. Nothing has been saved yet.")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Add and link Acme/kj" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Add and link Acme/kj" }));
+    expect(await screen.findByText(/^Admins add readers to/)).toHaveTextContent(
+      "Admins add readers to tracker-kj (private, closed). You are its admin.",
+    );
+  });
+
   it("check writes nothing and says what loom can do; Add sends the checked mapping; a changed mapping must be checked again", async () => {
     const onRegistered = vi.fn();
     vi.mocked(addTrackerSource)
@@ -484,6 +535,9 @@ describe("Add a tracker", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: "Add and link Acme/kj" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "Add and link Acme/kj" }));
     expect(await screen.findByText("kj is connected")).toBeInTheDocument();
+    expect(screen.getByText(/^Readers join/)).toHaveTextContent(
+      "Readers join tracker-kj (public, joins at once). You are its admin.",
+    );
     expect(onRegistered).toHaveBeenCalledWith("tracker-kj", expect.objectContaining({ written: true }));
     expect(vi.mocked(addTrackerSource).mock.calls[2][0]).toMatchObject({
       dry_run: false,
@@ -626,8 +680,11 @@ describe("the Trackers list", () => {
     expect(await axeViolations(document.body)).toEqual([]);
   });
 
-  it("disables the verbs a writer session cannot use on a private tracker, and says why", () => {
-    useStore.setState({ whoami: { authenticated: true, subject: "ann", org: "dev", roles: ["writer"] } });
+  it.each([
+    ["a writer session", { roles: ["writer"] }],
+    ["a token holding platform_admin without wielding it", { roles: ["PLATFORM_ADMIN"], wielded_roles: ["WRITER"] }],
+  ])("disables the verbs %s cannot use on a private tracker, and says why", (_, claims) => {
+    useStore.setState({ whoami: { authenticated: true, subject: "ann", org: "dev", ...claims } });
     const priv = { ...src().namespaces[0], namespace: "tracker-kj-private", classification: "restricted" as const };
     try {
       render(
@@ -671,6 +728,44 @@ describe("the Trackers list", () => {
       expect(screen.queryByRole("button", { name })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Check now" }));
     await waitFor(() => expect(checkTrackerSource).toHaveBeenCalledWith("dev", "kj"));
+  });
+
+  const panel = (s: TrackerSource) =>
+    render(
+      <main>
+        <TrackersPanel org="dev" sources={[s]} selfService loading={false} onAdd={() => {}} onChanged={() => {}} />
+      </main>,
+    );
+  const EMPTY = { issues: 0, prs: 0, last_refresh_at: "" };
+
+  it("a tracker with no rows and no reported feed run says nothing fills it yet; axe-clean", async () => {
+    panel(src({ feed: null, freshness: EMPTY }));
+    const row = screen.getByRole("listitem");
+    expect(within(row).getByText("Nothing fills it yet")).toBeInTheDocument();
+    expect(within(row).getByText(UNFILLED_NOTE)).toBeInTheDocument();
+    // The state and the counts stay as they were.
+    expect(within(row).getByText("ready")).toBeInTheDocument();
+    expect(within(row).getByText(/0 issues · 0 PRs/)).toBeInTheDocument();
+    expect(await axeViolations(document.body)).toEqual([]);
+  });
+
+  it.each([
+    [
+      "a reported run",
+      { feed: { provider: "github", last_run_at: "2026-09-16T17:27:00+00:00", ok: true, error: "" }, freshness: EMPTY },
+    ],
+    ["rows", { feed: null }],
+  ] as const)("a tracker with %s shows no warning", (_, over) => {
+    panel(src(over));
+    expect(screen.queryByText("Nothing fills it yet")).toBeNull();
+    expect(screen.queryByText(UNFILLED_NOTE)).toBeNull();
+  });
+
+  it("a server that sends no feed report shows no warning on an empty tracker", () => {
+    panel(src({ freshness: EMPTY }));
+    expect(screen.getByText(/0 issues · 0 PRs/)).toBeInTheDocument();
+    expect(screen.queryByText("Nothing fills it yet")).toBeNull();
+    expect(screen.queryByText(UNFILLED_NOTE)).toBeNull();
   });
 
   it("with none connected, says how and offers the one button", () => {

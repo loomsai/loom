@@ -6,7 +6,7 @@ swap the embedder and the distribution shifts, so a fixed floor stops
 filtering noise and starts filtering legitimate hits. A percentile of
 the embedder's actual distribution is embedder-invariant.
 
-At boot, probe three corpora and derive gates from the right one:
+At boot, probe these corpora and derive gates from the right one:
   - PARAPHRASE PAIRS → write-time gates (conflict, duplicate): the
     statement-vs-statement shape a racing write has.
   - QUESTION→FACT PAIRS → read-time trigger gates (rerank_skip,
@@ -14,6 +14,11 @@ At boot, probe three corpora and derive gates from the right one:
     question→fact pair, which cosines well below paraphrase pairs.
   - DISTRACTOR PAIRS → filter gates (noise_floor, abstain): the 90th
     percentile marks where similarity stops being meaningful.
+  - RULE PARAPHRASE and RULE DISTRACTOR PAIRS → the instructions plan's
+    close cut (instruction_close_threshold): a short instruction-file rule
+    against a reworded memory of it, and against another rule of such a file.
+    Rule lines are reworded harder than memory-shaped paraphrases, so the
+    conflict gate lets most reworded rules through.
 
 `LOOM_ADAPTIVE_THRESHOLDS` defaults to true. Fake/dev embedders and probe
 failures return None, so gates fall through to the scalar settings.
@@ -27,13 +32,17 @@ import json
 import logging
 import math
 import time
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, fields
 from datetime import UTC, datetime
 from typing import Any, Literal
 
 from server.core import readiness
+from server.core.errors import caller_text
+from server.core.ttl_cache import TtlCache
 from server.llm import customer
 from server.memory.store.rows import next_version
+from server.observability import degradations
 from server.settings import settings
 
 log = logging.getLogger(__name__)
@@ -168,6 +177,185 @@ DISTRACTOR_PAIRS: list[tuple[str, str]] = [
 ]
 
 
+# A rule as a coding agent's instruction file states it, and a memory of the same
+# rule in the words a session captured. Written for calibration only: the
+# restatement fixture (tests/unit/fixtures/instruction_restatement_pairs.json)
+# stays the independent gate, and a test keeps the two apart.
+RULE_PARAPHRASE_PAIRS: list[tuple[str, str]] = [
+    # git
+    ("Run the unit tests before pushing.", "Tests have to pass locally before a push."),
+    (
+        "Never force-push to a shared branch.",
+        "Force pushes are off limits on branches other people use.",
+    ),
+    (
+        "Write commit subjects in the imperative mood.",
+        "Commit messages start with a verb in the imperative, like Add or Fix.",
+    ),
+    (
+        "Rebase on main before you ask for a review.",
+        "Branches get rebased onto main before a review is requested.",
+    ),
+    ("Keep each commit to one logical change.", "A commit should hold a single logical change."),
+    # tests
+    (
+        "Add a regression test with every bug fix.",
+        "Every bug fix comes with a test that would have caught it.",
+    ),
+    (
+        "Mock network calls in unit tests.",
+        "Unit tests stub out HTTP calls instead of reaching the network.",
+    ),
+    (
+        "Name test files after the module they cover.",
+        "A test file is named after the module it tests.",
+    ),
+    (
+        "Keep each unit test under one second.",
+        "Unit tests are expected to finish in under a second each.",
+    ),
+    # SQL
+    (
+        "Every migration must be reversible.",
+        "Migrations need a down step so they can be rolled back.",
+    ),
+    ("Index every foreign key column.", "Foreign key columns always get an index."),
+    (
+        "Avoid SELECT * in application queries.",
+        "Application queries list the columns they need rather than selecting everything.",
+    ),
+    (
+        "Wrap multi-statement writes in a transaction.",
+        "Writes that span several statements run inside one transaction.",
+    ),
+    # formatting
+    (
+        "Format Python with black before committing.",
+        "Python code is run through black ahead of every commit.",
+    ),
+    (
+        "Indent with four spaces, never tabs.",
+        "Indentation is four spaces; tab characters are not used.",
+    ),
+    ("Keep lines under 100 characters.", "The maximum line length is 100 characters."),
+    ("Sort imports with isort.", "Import order is decided by isort."),
+    # deploys
+    (
+        "Deploy to staging before production.",
+        "Changes go out to staging first and only then to production.",
+    ),
+    ("Do not deploy on Fridays.", "Friday deploys are not allowed."),
+    ("Tag every release with its semantic version.", "Each release gets a semver tag."),
+    (
+        "Roll back a failed deploy before you investigate it.",
+        "When a deploy breaks, revert it first and dig into the cause afterwards.",
+    ),
+    # dependencies
+    (
+        "Pin every dependency to an exact version.",
+        "Dependency versions are pinned exactly, with no ranges.",
+    ),
+    (
+        "Commit the lockfile with every dependency change.",
+        "A dependency change has to include the updated lockfile.",
+    ),
+    (
+        "Use pnpm, not npm, for JavaScript packages.",
+        "JavaScript packages are installed with pnpm instead of npm.",
+    ),
+    (
+        "Ask before adding a new third-party library.",
+        "New third-party libraries need sign-off before they are added.",
+    ),
+    # naming
+    (
+        "Use snake_case for Python functions and variables.",
+        "Python functions and variables are named in snake_case.",
+    ),
+    (
+        "Prefix private helpers with an underscore.",
+        "Private helper functions start with an underscore.",
+    ),
+    (
+        "Name booleans as yes/no questions, such as is_ready.",
+        "Boolean variables read like a question, for example is_ready.",
+    ),
+    # reviews
+    (
+        "Every pull request needs one approval before merge.",
+        "A PR can be merged only after someone approves it.",
+    ),
+    (
+        "Answer every review comment before merging.",
+        "All review comments get a reply before the merge.",
+    ),
+    (
+        "Keep pull requests under 400 changed lines.",
+        "PRs should stay below roughly 400 lines of diff.",
+    ),
+    # docs
+    (
+        "Update the changelog for every user-facing change.",
+        "User-visible changes are noted in the changelog.",
+    ),
+    ("Give every public function a docstring.", "Public functions all need docstrings."),
+    (
+        "Keep the README setup steps working.",
+        "The setup instructions in the README must stay accurate.",
+    ),
+    # secrets and configuration
+    ("Never log secrets or access tokens.", "Tokens and other secrets must not show up in logs."),
+    (
+        "Read configuration from environment variables.",
+        "Config comes from env vars, not values hardcoded in the source.",
+    ),
+]
+
+
+# Two different rules of one instruction file: the same register and vocabulary,
+# another instruction. Their 90th percentile floors the close cut, so an embedder
+# that scores any two rules high does not list every rule close.
+RULE_DISTRACTOR_PAIRS: list[tuple[str, str]] = [
+    ("Run the unit tests before pushing.", "Write commit subjects in the imperative mood."),
+    ("Never force-push to a shared branch.", "Keep each commit to one logical change."),
+    ("Rebase on main before you ask for a review.", "Tag every release with its semantic version."),
+    ("Mock network calls in unit tests.", "Name test files after the module they cover."),
+    ("Add a regression test with every bug fix.", "Keep each unit test under one second."),
+    ("Every migration must be reversible.", "Avoid SELECT * in application queries."),
+    ("Index every foreign key column.", "Wrap multi-statement writes in a transaction."),
+    (
+        "Format Python with black before committing.",
+        "Use snake_case for Python functions and variables.",
+    ),
+    ("Keep lines under 100 characters.", "Sort imports with isort."),
+    ("Indent with four spaces, never tabs.", "Prefix private helpers with an underscore."),
+    ("Deploy to staging before production.", "Pin every dependency to an exact version."),
+    ("Do not deploy on Fridays.", "Roll back a failed deploy before you investigate it."),
+    (
+        "Commit the lockfile with every dependency change.",
+        "Ask before adding a new third-party library.",
+    ),
+    ("Use pnpm, not npm, for JavaScript packages.", "Format Python with black before committing."),
+    (
+        "Name booleans as yes/no questions, such as is_ready.",
+        "Give every public function a docstring.",
+    ),
+    (
+        "Every pull request needs one approval before merge.",
+        "Keep pull requests under 400 changed lines.",
+    ),
+    (
+        "Answer every review comment before merging.",
+        "Update the changelog for every user-facing change.",
+    ),
+    ("Keep the README setup steps working.", "Never log secrets or access tokens."),
+    ("Read configuration from environment variables.", "Avoid SELECT * in application queries."),
+    ("Run the unit tests before pushing.", "Deploy to staging before production."),
+    ("Never log secrets or access tokens.", "Index every foreign key column."),
+    ("Keep pull requests under 400 changed lines.", "Keep each commit to one logical change."),
+]
+
+
 def _cosine(a: list[float], b: list[float]) -> float:
     """Cosine similarity; 0 on zero-norm or mismatched-length inputs."""
     if not a or not b or len(a) != len(b):
@@ -180,7 +368,7 @@ def _cosine(a: list[float], b: list[float]) -> float:
     return dot / (na * nb)
 
 
-def _percentile(values: list[float], p: float) -> float:
+def _percentile(values: Sequence[float], p: float) -> float:
     """`p`-th percentile, linear interpolation between ranks; 0 on empty."""
     if not values:
         return 0.0
@@ -228,6 +416,11 @@ class CalibrationResult:
     question_fact_p25: float = 0.0
     question_fact_p50: float = 0.0
     question_fact_p75: float = 0.0
+    # The instructions plan's close cut and the two rule percentiles it comes from.
+    # 0.0 on a calibration published before them: the plan then keeps the conflict gate.
+    rule_paraphrase_p10: float = 0.0
+    rule_distractor_p90: float = 0.0
+    instruction_close_threshold: float = 0.0
 
 
 def derive_thresholds(
@@ -236,13 +429,20 @@ def derive_thresholds(
     distractor_cosines: list[float],
     *,
     embedder_model: str,
+    cap_at_answers: bool = False,
+    rule_paraphrase_cosines: Sequence[float] = (),
+    rule_distractor_cosines: Sequence[float] = (),
 ) -> CalibrationResult:
     """Pure derivation: probe cosine distributions → CalibrationResult.
 
     Filter gates (noise_floor, abstain) anchor to the distractor
     distribution; read-time trigger gates (rerank_skip, hyde,
     query_rewrite) to question→fact; write-time gates (conflict,
-    duplicate) to paraphrase.
+    duplicate) to paraphrase; the instructions close cut to the rule
+    pairs (0.0 when they were not probed). `cap_at_answers` keeps abstain at most the
+    question→fact 10th percentile, with the floor 0.05 under it, before the
+    trigger gates are clamped to that floor, unless the distractors' 90th
+    percentile reaches the question→fact 75th.
     """
     sim_p10 = _percentile(similar_cosines, 10)
     sim_p25 = _percentile(similar_cosines, 25)
@@ -259,6 +459,11 @@ def derive_thresholds(
     # legitimate hits under the floor.
     noise_floor = dist_p90 + 0.02
     abstain_threshold = noise_floor + 0.05
+    # Units of one code repository share its vocabulary, so an unrelated unit scores
+    # close to the right one, and the distractors alone would abstain on many answers.
+    # Distractors over most answers mean no cosine separates them: no cap, no scale.
+    if cap_at_answers and qf_p10 < abstain_threshold and dist_p90 < qf_p75:
+        abstain_threshold, noise_floor = qf_p10, qf_p10 - 0.05
 
     # Trigger gates can't fire below the floor (sub-floor hits already
     # dropped), so clamp each to floor + margin; the max() chain keeps
@@ -271,6 +476,14 @@ def derive_thresholds(
 
     conflict_threshold = sim_p50
     duplicate_threshold = sim_p75
+
+    # The close cut lists a reworded rule (most rule paraphrases reach their p10),
+    # floored just above where different rules of one file stop (distractor p90).
+    rule_p10 = _percentile(rule_paraphrase_cosines, 10)
+    rule_dist_p90 = _percentile(rule_distractor_cosines, 90)
+    instruction_close_threshold = 0.0
+    if rule_paraphrase_cosines and rule_distractor_cosines:
+        instruction_close_threshold = max(rule_p10, rule_dist_p90 + 0.02)
 
     return CalibrationResult(
         similar_pairs_n=len(similar_cosines),
@@ -295,7 +508,23 @@ def derive_thresholds(
         question_fact_p25=qf_p25,
         question_fact_p50=qf_p50,
         question_fact_p75=qf_p75,
+        rule_paraphrase_p10=rule_p10,
+        rule_distractor_p90=rule_dist_p90,
+        instruction_close_threshold=instruction_close_threshold,
     )
+
+
+def _root(error: BaseException) -> BaseException:
+    """The first failure inside nested task groups."""
+    while isinstance(error, BaseExceptionGroup):
+        error = error.exceptions[0]
+    return error
+
+
+# not a setting: code.calibrate sends up to 1,000 pairs a phase through the model client
+# every search embeds its query on; 16 calls in flight a calibration leave it the rest of
+# its connections.
+_PROBE_PAIRS_IN_FLIGHT = 8
 
 
 async def calibrate_embedder(
@@ -304,19 +533,21 @@ async def calibrate_embedder(
     question_fact_pairs: list[tuple[str, str]] | None = None,
     *,
     paraphrase_pair_purpose: Literal["document_document", "query_document"] = "document_document",
+    cap_at_answers: bool = False,
 ) -> CalibrationResult | None:
     """Probe the configured embedder and compute percentile-based
     thresholds. Returns None on probe failure (gates fall through to
     scalar settings).
 
     Each corpus arg: None → module-level default corpus; a custom list →
-    per-namespace operator-shipped corpus. The operator corpus carries
-    only similar/distractor pairs, so per-NS probes keep the module
-    question→fact corpus — the question-vs-fact register gap is a
-    property of the embedder, not the domain vocabulary. Ordinary memory
-    paraphrases use document/document vectors. Code calibration explicitly
-    supplies query/document positives for both positive distributions.
+    `code.calibrate`'s probes (the namespace's own or the fixed corpus), which
+    supplies the paraphrase, question→fact and distractor corpora and passes its
+    query/document positives as both positive distributions. The module rule
+    corpora stay built in. Ordinary memory paraphrases use document/document
+    vectors. Rule pairs are always document/document: the instructions plan
+    embeds both the rule and the file line as documents.
     """
+    from server.embedding.documents import embed_shrinking
     from server.embedding.embedder import get_embedder
 
     para = paraphrase_pairs if paraphrase_pairs is not None else PARAPHRASE_PAIRS
@@ -347,40 +578,59 @@ async def calibrate_embedder(
         )
         return None
 
+    in_flight = asyncio.Semaphore(_PROBE_PAIRS_IN_FLIGHT)
+
     async def _embed_pair(a: str, b: str, *, query: bool) -> float:
         # The recalibration worker's fixed pairs are the deployment's; code.calibrate
-        # probes a namespace's corpus under its request's org, which wins.
-        with customer.system():
-            if query:
-                va, documents = await asyncio.gather(embedder.embed(a), embedder.embed_many([b]))
-                vb = documents[0]
-            else:
-                va, vb = await embedder.embed_many([a, b])
-        return _cosine(va, vb)
+        # probes a namespace's corpus under its request's org, which wins. A document
+        # the provider refuses as too long is halved, as ingest halves one before storing.
+        # The pair owns both calls: one that fails cancels and joins the other before
+        # the pair, and so the semaphore slot, is released.
+        async with in_flight:
+            with customer.system():
+                async with asyncio.TaskGroup() as calls:
+                    va = calls.create_task(
+                        embedder.embed(a) if query else embed_shrinking(embedder, a)
+                    )
+                    vb = calls.create_task(embed_shrinking(embedder, b))
+        return _cosine(va.result(), vb.result())
+
+    # Code calibration passes its positives as both positive corpora: each pair is
+    # embedded once.
+    measured: dict[tuple[str, str, bool], float] = {}
+
+    async def _cosines(pairs: list[tuple[str, str]], *, query: bool) -> list[float]:
+        todo = dict.fromkeys((a, b, query) for a, b in pairs if (a, b, query) not in measured)
+        # A failed pair cancels the rest of the phase instead of leaving it running.
+        async with asyncio.TaskGroup() as group:
+            tasks = {key: group.create_task(_embed_pair(*key[:2], query=query)) for key in todo}
+        measured.update({key: task.result() for key, task in tasks.items()})
+        return [measured[(a, b, query)] for a, b in pairs]
 
     try:
-        similar_cosines = await asyncio.gather(
-            *(_embed_pair(a, b, query=paraphrase_pair_purpose == "query_document") for a, b in para)
-        )
-        question_fact_cosines = await asyncio.gather(
-            *(_embed_pair(a, b, query=True) for a, b in qf)
-        )
-        distractor_cosines = await asyncio.gather(*(_embed_pair(a, b, query=True) for a, b in dist))
+        similar_cosines = await _cosines(para, query=paraphrase_pair_purpose == "query_document")
+        question_fact_cosines = await _cosines(qf, query=True)
+        distractor_cosines = await _cosines(dist, query=True)
+        rule_paraphrase_cosines = await _cosines(RULE_PARAPHRASE_PAIRS, query=False)
+        rule_distractor_cosines = await _cosines(RULE_DISTRACTOR_PAIRS, query=False)
     except Exception as e:  # noqa: BLE001 — a failed probe: the scalar gates serve
-        log.warning("calibration: probe failed (%s); falling back to scalar settings", e)
+        log.warning("calibration: probe failed (%s); falling back to scalar settings", _root(e))
         return None
 
     result = derive_thresholds(
-        list(similar_cosines),
-        list(question_fact_cosines),
-        list(distractor_cosines),
+        similar_cosines,
+        question_fact_cosines,
+        distractor_cosines,
         embedder_model=embedder.model_name,
+        cap_at_answers=cap_at_answers,
+        rule_paraphrase_cosines=rule_paraphrase_cosines,
+        rule_distractor_cosines=rule_distractor_cosines,
     )
     log.info(
         "calibration: embedder=%s similar_p50=%.3f question_fact_p25=%.3f "
         "question_fact_p50=%.3f question_fact_p75=%.3f distractor_p90=%.3f "
         "→ noise_floor=%.3f rerank_skip=%.3f hyde_fallback=%.3f "
-        "query_rewrite=%.3f abstain=%.3f",
+        "query_rewrite=%.3f abstain=%.3f instruction_close=%.3f",
         result.embedder_model,
         result.similar_p50,
         result.question_fact_p25,
@@ -392,6 +642,7 @@ async def calibrate_embedder(
         result.hyde_fallback_threshold,
         result.query_rewrite_threshold,
         result.abstain_threshold,
+        result.instruction_close_threshold,
     )
     return result
 
@@ -408,10 +659,14 @@ _calibration_hash = ""
 # CH down): one WARNING per process, then the local probe serves.
 _shared_read_warned = False
 
-# Per-namespace overrides, populated lazily by get_namespace_calibration.
-_ns_overrides: dict[tuple[str, str], CalibrationResult | None] = {}
-_ns_negative_at: dict[tuple[str, str], float] = {}
-_ns_found_at: dict[tuple[str, str], float] = {}
+# Per-namespace overrides, populated lazily by get_namespace_calibration: (org, namespace)
+# -> (read at, the override or None, the failed read's text or ""). A None (no row, or a
+# failed read) is kept for the miss TTL; each reader checks the stamp against the live TTL.
+_ns_calibrations: TtlCache[tuple[str, str], tuple[float, CalibrationResult | None, str]] = TtlCache(
+    lambda: settings.memory_calibration_namespace_ttl_s,
+    name="memory.namespace_calibrations",
+    maxsize=50_000,
+)
 
 
 def get_calibration() -> CalibrationResult | None:
@@ -471,9 +726,9 @@ def _served_model() -> str:
 
 
 def shared_key(model: str) -> str:
-    """The shared calibration's key: `model` and its embedding space's
-    fingerprint, so the same label at another width or endpoint is probed, not
-    adopted."""
+    """The key a calibration is stored under, the shared one and a namespace's:
+    `model` and its embedding space's fingerprint, so the same label at another
+    width or endpoint is probed, not adopted."""
     from server.core import embedding_space
 
     values = {**settings.model_dump(include=set(embedding_space.FIELDS)), "embedding_model": model}
@@ -621,20 +876,18 @@ def stop_refresh_loop() -> None:
 
 def clear_ns_overrides() -> None:
     """Drop the per-NS cache so the next read fetches fresh from CH."""
-    global _ns_overrides
-    _ns_overrides = {}
-    _ns_negative_at.clear()
-    _ns_found_at.clear()
+    _ns_calibrations.clear()
 
 
 def namespace_calibration_row(org: str, namespace: str, c: CalibrationResult) -> dict[str, Any]:
     """One `loom.namespace_calibration_result` row (ReplacingMergeTree(version)) for
-    `c`: what `get_namespace_calibration` reads back. The nanosecond version makes a
-    re-run replace the prior result. `persist_namespace_calibration` writes it."""
+    `c`: what `get_namespace_calibration` reads back. `embedder_model` holds the
+    space's key (`shared_key`). The nanosecond version makes a re-run replace the
+    prior result. `persist_namespace_calibration` writes it."""
     return {
         "org": org,
         "namespace": namespace,
-        "embedder_model": c.embedder_model,
+        "embedder_model": shared_key(c.embedder_model),
         "similar_p10": c.similar_p10,
         "similar_p25": c.similar_p25,
         "similar_p50": c.similar_p50,
@@ -650,6 +903,9 @@ def namespace_calibration_row(org: str, namespace: str, c: CalibrationResult) ->
         "duplicate_threshold": c.duplicate_threshold,
         "similar_pairs_n": c.similar_pairs_n,
         "distractor_pairs_n": c.distractor_pairs_n,
+        "rule_paraphrase_p10": c.rule_paraphrase_p10,
+        "rule_distractor_p90": c.rule_distractor_p90,
+        "instruction_close_threshold": c.instruction_close_threshold,
         "calibrated_at": datetime.now(UTC),
         "version": next_version(),
     }
@@ -666,6 +922,45 @@ async def persist_namespace_calibration(org: str, namespace: str, c: Calibration
     clear_ns_overrides()
 
 
+def _row_names_served_space(stored: str, served: str) -> bool:
+    """Whether a namespace row's `embedder_model` is the served embedding space's.
+
+    A fingerprinted value is compared by `shared_key`. A bare label is a row the build
+    before the fingerprint wrote: it keeps serving when the label is the served one, so
+    a replica of that build and this one read the same thresholds through a rolling
+    upgrade. Such a row cannot tell an endpoint or width change under the same label;
+    the next calibration of the namespace (`code.calibrate`, or the worker when it is
+    enabled) writes the fingerprinted value and ends that blind spot.
+    """
+    return stored in (shared_key(served), served)
+
+
+async def get_namespace_calibration_stored_key(org: str, namespace: str) -> str | None:
+    """`embedder_model` exactly as the namespace's row stores it — a bare served label
+    for a row written before the fingerprint, or `shared_key` — or None without a row.
+
+    `get_namespace_calibration` answers whether the row serves, which accepts a bare
+    label; the `code_calibration` worker asks this instead, so a row that does not
+    record its embedding space is probed and rewritten under the key.
+    """
+    try:
+        from server.core.ch import get_client
+
+        row = await get_client().query_one(
+            """
+            SELECT embedder_model
+            FROM loom.namespace_calibration_result FINAL
+            WHERE org = {org:String} AND namespace = {ns:String}
+            LIMIT 1
+            """,
+            params={"org": org, "ns": namespace},
+        )
+    except Exception as e:  # noqa: BLE001 — no row read: the worker may calibrate
+        log.debug("ns calibration key lookup failed (%s); treating as missing", e)
+        return None
+    return str(row["embedder_model"]) if row is not None else None
+
+
 async def get_namespace_calibration(org: str, namespace: str) -> CalibrationResult | None:
     """Per-namespace calibration override from
     `loom.namespace_calibration_result`, else None (caller falls through
@@ -673,18 +968,16 @@ async def get_namespace_calibration(org: str, namespace: str) -> CalibrationResu
     `memory_calibration_namespace_ttl_s`, so a row written on another replica serves here within it.
     """
     key = (org, namespace)
-    if key in _ns_overrides:
-        cached = _ns_overrides[key]
+    hit = _ns_calibrations.get(key)
+    if hit is not None:
+        at, cached, failure = hit
+        age = time.monotonic() - at
         if cached is not None:
-            if (
-                time.monotonic() - _ns_found_at.get(key, 0.0)
-                < settings.memory_calibration_namespace_ttl_s
-            ):
+            if age < settings.memory_calibration_namespace_ttl_s:
                 return cached
-        elif (
-            time.monotonic() - _ns_negative_at.get(key, 0.0)
-            < settings.memory_calibration_namespace_miss_ttl_s
-        ):
+        elif age < settings.memory_calibration_namespace_miss_ttl_s:
+            if failure:  # each read served from a failed lookup names it
+                degradations.partial("memory", "namespace_calibration_unread", failure)
             return None
 
     try:
@@ -700,7 +993,8 @@ async def get_namespace_calibration(org: str, namespace: str) -> CalibrationResu
                 noise_floor, rerank_skip_above, hyde_fallback_threshold,
                 query_rewrite_threshold, abstain_threshold,
                 conflict_threshold, duplicate_threshold,
-                similar_pairs_n, distractor_pairs_n
+                similar_pairs_n, distractor_pairs_n,
+                rule_paraphrase_p10, rule_distractor_p90, instruction_close_threshold
             FROM loom.namespace_calibration_result FINAL
             WHERE org = {org:String} AND namespace = {ns:String}
             LIMIT 1
@@ -711,13 +1005,16 @@ async def get_namespace_calibration(org: str, namespace: str) -> CalibrationResu
         # Table missing or CH down — cache None so we don't hammer CH
         # on every search.
         log.debug("ns calibration lookup failed (%s); caching None briefly", e)
-        _ns_overrides[key] = None
-        _ns_negative_at[key] = time.monotonic()
+        degradations.partial("memory", "namespace_calibration_unread", e)
+        _miss(key, caller_text(e))
         return None
 
-    if row is None:
-        _ns_overrides[key] = None
-        _ns_negative_at[key] = time.monotonic()
+    # A row written under another embedding space (another model, or the same label at
+    # another endpoint or width) describes another cosine scale: it reads as missing, so
+    # the cluster calibration serves until the namespace is recalibrated.
+    served = _served_model()
+    if row is None or not _row_names_served_space(str(row["embedder_model"]), served):
+        _miss(key, "")
         return None
 
     result = CalibrationResult(
@@ -736,12 +1033,19 @@ async def get_namespace_calibration(org: str, namespace: str) -> CalibrationResu
         abstain_threshold=float(row["abstain_threshold"]),
         conflict_threshold=float(row["conflict_threshold"]),
         duplicate_threshold=float(row["duplicate_threshold"]),
-        embedder_model=str(row["embedder_model"]),
+        embedder_model=served,
         is_fake=False,
+        rule_paraphrase_p10=float(row["rule_paraphrase_p10"]),
+        rule_distractor_p90=float(row["rule_distractor_p90"]),
+        instruction_close_threshold=float(row["instruction_close_threshold"]),
     )
-    _ns_overrides[key] = result
-    _ns_found_at[key] = time.monotonic()
+    _ns_calibrations.put(key, (time.monotonic(), result, ""))
     return result
+
+
+def _miss(key: tuple[str, str], failure: str) -> None:
+    ttl = settings.memory_calibration_namespace_miss_ttl_s
+    _ns_calibrations.put(key, (time.monotonic(), None, failure), ttl_s=ttl)
 
 
 # Effective-threshold helpers. Resolution: per-namespace override →
@@ -772,6 +1076,13 @@ def effective_hyde_fallback_threshold(
 ) -> float:
     c = calibration if calibration is not None else _calibration
     return c.hyde_fallback_threshold if c is not None else scalar_fallback
+
+
+def effective_rerank_skip_above(
+    scalar_fallback: float, calibration: CalibrationResult | None = None
+) -> float:
+    c = calibration if calibration is not None else _calibration
+    return c.rerank_skip_above if c is not None else scalar_fallback
 
 
 def effective_abstain_threshold(
